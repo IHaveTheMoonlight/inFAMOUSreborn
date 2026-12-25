@@ -214,6 +214,8 @@ priv fn find_proton_or_wine() -> (str, Vec<str>, bool) needs { std.sys.Env, std.
 
 priv fn find_game_exe_dir(repo_dir: str) -> str needs { std.sys.Fs } {
     let candidates: Vec<str> = [
+        "$repo_dir/infamous-recomp/build-install",
+        "infamous-recomp/build-install",
         "$repo_dir/infamous-recomp/build-win",
         "infamous-recomp/build-win",
         ".",
@@ -225,7 +227,7 @@ priv fn find_game_exe_dir(repo_dir: str) -> str needs { std.sys.Fs } {
             return candidates[i].clone()
         }
     }
-    "$repo_dir/infamous-recomp/build-win"
+    "$repo_dir/infamous-recomp/build-install"
 }
 
 priv fn sync_text_file(path: str, content: str) needs { std.sys.Fs } {
@@ -240,7 +242,7 @@ pub fn launch_hybrid_game(
     mod_cfg: BloodModuleConfig,
     timeout_sec: u64,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? "/home/cammie/Documents/coding/inFAMOUSreborn"
+    let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? "."
     let exe_dir = find_game_exe_dir(repo_dir)
     let exe_path = "$exe_dir/inFamousRecomp.exe"
     let has_exe = (try std.sys.Fs.exists(exe_path)).ok() ?? false

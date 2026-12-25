@@ -413,14 +413,6 @@ static void hle_guest_write(void* d, const void* srcbuf, int fill, u32 size)
 {
     if (__builtin_expect(!size, 0)) return;
     uint32_t ea = (uint32_t)((uint8_t*)d - vm_base);
-    { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
-      const u32 p0 = ea >> 12, p1 = (u32)(((u64)ea + size - 1u) >> 12);
-      if (__builtin_expect(p0 == p1, 1)) {
-          if (__builtin_expect(g_rsx_watch_pg[p0] == 1u, 0)) rsx_watch_on_write(ea, size);
-      } else {
-          for (u32 pg = p0; pg <= p1 && pg < (1u << 20); pg++)
-              if (__builtin_expect(g_rsx_watch_pg[pg] == 1u, 0)) { rsx_watch_on_write(ea, size); break; }
-      } }
     int any = hle_span_any_reserved(ea, size);
     if (__builtin_expect(size <= 4096u && dep_trace_on(), 0)) {
         if (srcbuf) dep_note_span(ea, (const uint8_t*)d, (const uint8_t*)srcbuf, size, 6, 0, size);
@@ -435,6 +427,15 @@ static void hle_guest_write(void* d, const void* srcbuf, int fill, u32 size)
     } else {
         if (srcbuf) memmove(d, srcbuf, size); else memset(d, fill, size);
     }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+      const u32 p0 = ea >> 12, p1 = (u32)(((u64)ea + size - 1u) >> 12);
+      if (__builtin_expect(p0 == p1, 1)) {
+          if (__builtin_expect(g_rsx_watch_pg[p0] == 1u, 0)) rsx_watch_on_write(ea, size);
+      } else {
+          for (u32 pg = p0; pg <= p1 && pg < (1u << 20); pg++)
+              if (__builtin_expect(g_rsx_watch_pg[pg] == 1u, 0)) { rsx_watch_on_write(ea, size); break; }
+      } }
 }
 
 void* _sys_memset(void* dst, s32 val, u32 size)

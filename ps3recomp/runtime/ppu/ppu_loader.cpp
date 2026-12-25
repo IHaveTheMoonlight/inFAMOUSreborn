@@ -2277,15 +2277,20 @@ extern "C" void ppu_stvx16(uint32_t ea, const void* src)
 extern "C" unsigned char g_rsx_watch_pg[];
 extern "C" void rsx_watch_on_write(uint32_t ea, uint32_t size);
 static inline void ppu_rsx_watch_check(uint32_t ea, uint32_t size) {
-    if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, size);
+    if (!size) return;
+    const uint32_t p0 = ea >> 12;
+    const uint32_t p1 = (uint32_t)(((uint64_t)ea + size - 1u) >> 12);
+    if (__builtin_expect(g_rsx_watch_pg[p0] == 1u || (p1 != p0 && g_rsx_watch_pg[p1] == 1u), 0))
+        rsx_watch_on_write(ea, size);
 }
 extern "C" void ppu_dcbz128(uint32_t ea)
 {
     ea &= ~0x7Fu;
     if (vm_oob(ea, 128)) return;
-    ppu_rsx_watch_check(ea, 128);
     static const uint8_t z[128] = {0};
     VM_WRITE_COH(ea, z, 128);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    ppu_rsx_watch_check(ea, 128);
 }
 /* v32 FREEZE ROOT CAUSE: inFamous' CTaskMgr (func_002CF5C8 @ 0x2CFC74) appends a job and
  * bumps the dependency counter -- the HIGH HALFWORD of `CCCC wid05` -- with a plain
@@ -2336,11 +2341,11 @@ __attribute__((preserve_most)) uint8_t  ppu_slow_r8 (uint64_t a) { return vm_rea
 __attribute__((preserve_most)) uint16_t ppu_slow_r16(uint64_t a) { return vm_read16(a); }
 __attribute__((preserve_most)) uint32_t ppu_slow_r32(uint64_t a) { return vm_read32(a); }
 __attribute__((preserve_most)) uint64_t ppu_slow_r64(uint64_t a) { return vm_read64(a); }
-__attribute__((preserve_most)) void ppu_slow_w8 (uint64_t a, uint8_t v)  { ppu_rsx_watch_check((uint32_t)a, 1); vm_write8(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w16(uint64_t a, uint16_t v) { ppu_rsx_watch_check((uint32_t)a, 2); vm_write16(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w32(uint64_t a, uint32_t v) { ppu_rsx_watch_check((uint32_t)a, 4); vm_write32(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w64(uint64_t a, uint64_t v) { ppu_rsx_watch_check((uint32_t)a, 8); vm_write64(a, v); }
-__attribute__((preserve_most)) void ppu_slow_stvx16(uint32_t ea, const void* src) { ppu_rsx_watch_check(ea & ~0xFu, 16); ppu_stvx16(ea, src); }
+__attribute__((preserve_most)) void ppu_slow_w8 (uint64_t a, uint8_t v)  { vm_write8(a, v);  __atomic_thread_fence(__ATOMIC_SEQ_CST); ppu_rsx_watch_check((uint32_t)a, 1); }
+__attribute__((preserve_most)) void ppu_slow_w16(uint64_t a, uint16_t v) { vm_write16(a, v); __atomic_thread_fence(__ATOMIC_SEQ_CST); ppu_rsx_watch_check((uint32_t)a, 2); }
+__attribute__((preserve_most)) void ppu_slow_w32(uint64_t a, uint32_t v) { vm_write32(a, v); __atomic_thread_fence(__ATOMIC_SEQ_CST); ppu_rsx_watch_check((uint32_t)a, 4); }
+__attribute__((preserve_most)) void ppu_slow_w64(uint64_t a, uint64_t v) { vm_write64(a, v); __atomic_thread_fence(__ATOMIC_SEQ_CST); ppu_rsx_watch_check((uint32_t)a, 8); }
+__attribute__((preserve_most)) void ppu_slow_stvx16(uint32_t ea, const void* src) { ppu_stvx16(ea, src); __atomic_thread_fence(__ATOMIC_SEQ_CST); ppu_rsx_watch_check(ea & ~0xFu, 16); }
 }
 #endif
 

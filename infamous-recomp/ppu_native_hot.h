@@ -129,6 +129,10 @@ static inline void pnh_st32_raw(uint8_t* b, uint32_t a, uint32_t v) {
     uint32_t w = PNH_BSWAP32(v);
     memcpy(b + a, &w, 4);
 }
+static inline void pnh_st64_raw(uint8_t* b, uint32_t a, uint64_t v) {
+    uint64_t w = PNH_BSWAP64(v);
+    memcpy(b + a, &w, 8);
+}
 static inline void pnh_stf32_raw(uint8_t* b, uint32_t a, float f) {
     uint32_t u; memcpy(&u, &f, 4);
     pnh_st32_raw(b, a, u);
@@ -348,11 +352,9 @@ static inline pnh_f4 pnh_vmin_f4(pnh_f4 a, pnh_f4 b) {
 static inline float pnh_hsum3(pnh_f4 v) { return (v.x + v.y) + v.z; }
 #endif
 
-static inline uint32_t pnh_bsp_node_ea(uint8_t* vmb, uint32_t tree_ea, uint32_t max_node_ea, int16_t idx) {
+static inline uint32_t pnh_bsp_node_ea_base(uint32_t nodes_base, uint32_t max_node_ea, int16_t idx) {
     if (idx < 0) return 0u;
-    uint32_t u = (uint32_t)(int32_t)idx;
-    uint32_t nodes_base = pnh_ld32(vmb, tree_ea + 8u);
-    uint32_t cand = ((u << 3) - (u << 1)) + nodes_base;
+    uint32_t cand = nodes_base + (uint32_t)(int32_t)idx * 6u;
     return (cand < max_node_ea) ? cand : 0u;
 }
 
@@ -407,41 +409,45 @@ static inline int ppu_native_00369118(ppu_context* ctx) {
     uint32_t xer = ctx->xer;
     uint32_t cr  = ctx->cr;
 
+    /* Ordered largest-first: 32 bytes (2 entries/cache line) vs 48 bytes before. */
     typedef struct {
-        uint32_t node;
-        uint8_t  flag;
-        float    t_val;
-        uint32_t plane_ea;
 #if PNH_USE_SSE41
         __m128i  plane_raw;
 #else
         pnh_u128 plane_raw;
 #endif
+        uint32_t node;
+        uint32_t plane_ea;
+        float    t_val;
+        uint8_t  flag;
     } pnh_bsp_entry;
 
     pnh_bsp_entry stack[256];
-    stack[0].node = 0u;
-    stack[0].flag = 0u;
-    stack[0].t_val = 1.0f;
-    stack[0].plane_ea = 0u;
 #if PNH_USE_SSE41
     stack[0].plane_raw = zero_i;
 #else
     stack[0].plane_raw = zero_u;
 #endif
+    stack[0].node = 0u;
+    stack[0].plane_ea = 0u;
+    stack[0].t_val = 1.0f;
+    stack[0].flag = 0u;
     uint32_t sp = 0u;
 
+    /* Hoist tree pointers across internal node traversal; reload after leaf writes for aliasing safety. */
+    uint32_t planes_base = pnh_ld32(vmb, tree_ea);
+    uint32_t nodes_base  = pnh_ld32(vmb, tree_ea + 8u);
     int16_t root_idx = (int16_t)pnh_ld16(vmb, tree_ea + 0x18u);
     pnh_bsp_entry cur;
-    cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, root_idx);
-    cur.flag = 0u;
-    cur.t_val = 0.0f;
-    cur.plane_ea = 0u;
 #if PNH_USE_SSE41
     cur.plane_raw = zero_i;
 #else
     cur.plane_raw = zero_u;
 #endif
+    cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, root_idx);
+    cur.plane_ea = 0u;
+    cur.t_val = 0.0f;
+    cur.flag = 0u;
 
     uint32_t out_ptr = out_base;
     uint32_t last_out = 0u;
@@ -449,7 +455,6 @@ static inline int ppu_native_00369118(ppu_context* ctx) {
     for (;;) {
         if (cur.node != 0u) {
             const uint32_t node_ea = cur.node;
-            const uint32_t planes_base = pnh_ld32(vmb, tree_ea);
             const uint32_t plane_idx = (uint32_t)pnh_ld16(vmb, node_ea);
             const uint32_t plane_ea = planes_base + (plane_idx << 4);
             if (PNH_UNLIKELY(!pnh_ld_vx_ok(plane_ea))) return 0;
@@ -464,75 +469,72 @@ static inline int ppu_native_00369118(ppu_context* ctx) {
             const float pw = pnh_lane0(pnh_splat_lane3(plane_f));
             const float d0 = pnh_hsum3(pnh_madd_f4(plane_f, p0_raw, zero)) - pw;
             const float d1 = pnh_hsum3(pnh_madd_f4(plane_f, p1_raw, zero)) - pw;
-            const double d0_d = (double)d0;
-            const double d1_d = (double)d1;
 
-            /* Exact branch semantics of loc_00369234..loc_00369690 (compares vs +eps). */
+            /* Exact branch semantics of loc_00369234..loc_00369690 (float32 widens losslessly to f64). */
             int split = 0;
             int go_back = 0;
-            if (d0_d > eps_d) {
-                if (d1_d < eps_d) split = 1;
+            if (d0 > eps) {
+                if (d1 < eps) split = 1;
                 else go_back = 1;
-            } else if (d1_d > eps_d) {
-                if (d0_d < eps_d) split = 1;
+            } else if (d1 > eps) {
+                if (d0 < eps) split = 1;
                 else go_back = 1;
             }
 
             if (!split) {
                 if (go_back) {
                     int16_t bi = (int16_t)pnh_ld16(vmb, node_ea + 4u);
-                    cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, bi);
+                    cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, bi);
                     cur.flag = 0u;
                 } else {
                     int16_t fi = (int16_t)pnh_ld16(vmb, node_ea + 2u);
-                    cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, fi);
+                    cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, fi);
                     cur.flag = 1u;
                 }
             } else {
                 const float diff = pnh_fsub_f32(d0, d1);
                 const float t = pnh_fdiv_f32(d0, diff);
-                const double t_d = (double)t;
-                const uint8_t r0_flag = (fabs(d0_d) > fabs(d1_d))
-                    ? ((d0_d > eps_d) ? 0u : 1u)
-                    : ((d1_d > eps_d) ? 1u : 0u);
+                const uint8_t r0_flag = (fabsf(d0) > fabsf(d1))
+                    ? ((d0 > eps) ? 0u : 1u)
+                    : ((d1 > eps) ? 1u : 0u);
 
-                if ((double)cur.t_val < t_d) {
-                    if ((double)stack[sp].t_val > t_d) {
+                if (cur.t_val < t) {
+                    if (stack[sp].t_val > t) {
                         if (PNH_UNLIKELY(sp + 1u >= 256u)) return 0;
                         sp++;
-                        stack[sp].t_val = t;
                         stack[sp].plane_raw = plane_raw;
                         stack[sp].plane_ea = plane_ea;
+                        stack[sp].t_val = t;
                         if (r0_flag == 0u) {
                             stack[sp].flag = 1u;
-                            stack[sp].node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
-                            cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
+                            stack[sp].node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
+                            cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
                             cur.flag = 0u;
                         } else {
                             stack[sp].flag = 0u;
-                            stack[sp].node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
-                            cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
+                            stack[sp].node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
+                            cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
                             cur.flag = 1u;
                         }
                     } else if (r0_flag != 0u) {
-                        cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
+                        cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
                         cur.flag = 1u;
                     } else {
-                        cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
+                        cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
                         cur.flag = 0u;
                     }
                 } else if (r0_flag != 0u) {
-                    cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
+                    cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 4u));
                     cur.flag = 0u;
                 } else {
-                    cur.node = pnh_bsp_node_ea(vmb, tree_ea, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
+                    cur.node = pnh_bsp_node_ea_base(nodes_base, max_node_ea, (int16_t)pnh_ld16(vmb, node_ea + 2u));
                     cur.flag = 1u;
                 }
             }
         } else {
             /* Leaf reached (cur.node == 0). */
             if (cur.flag != 0u) {
-                if (last_out != 0u && (double)cur.t_val == (double)pnh_ldf32(vmb, last_out + 0x44u)) {
+                if (last_out != 0u && cur.t_val == pnh_ldf32(vmb, last_out + 0x44u)) {
                     /* Merge adjacent co-boundary interval into last_out. */
                     const float t_end = stack[sp].t_val;
                     const float omt = pnh_fsub_f32(1.0f, t_end);
@@ -561,6 +563,8 @@ static inline int ppu_native_00369118(ppu_context* ctx) {
                         pnh_stf32(vmb, last_out + 0x44u, t_end);
                         pnh_st32 (vmb, last_out + 0x50u, stack[sp].plane_ea);
                     }
+                    planes_base = pnh_ld32(vmb, tree_ea);
+                    nodes_base  = pnh_ld32(vmb, tree_ea + 8u);
                 } else {
                     const int32_t sh = pnh_sraw32(&xer, (int32_t)(out_ptr - out_base), 4);
                     const int32_t count = (int32_t)((uint32_t)sh * inv7);
@@ -585,25 +589,30 @@ static inline int ppu_native_00369118(ppu_context* ctx) {
                         pnh_madd_f4(p1_raw, pnh_splat_f4(t1), zero));
 
                     if (pnh_st_range_ok(out_ptr, out_ptr + 0x6Fu)) {
+                        uint32_t t0_bits, t1_bits;
+                        memcpy(&t0_bits, &t0, 4);
+                        memcpy(&t1_bits, &t1, 4);
+                        const uint32_t be_t0 = PNH_BSWAP32(t0_bits);
+                        const uint32_t be_t1 = PNH_BSWAP32(t1_bits);
+                        const uint32_t be_p0 = PNH_BSWAP32(cur.plane_ea);
+                        const uint32_t be_p1 = PNH_BSWAP32(stack[sp].plane_ea);
                         pnh_st_f4_raw(vmb, out_ptr + 0x00u, p_start);
                         pnh_st_f4_raw(vmb, out_ptr + 0x10u, p_end);
 #if PNH_USE_SSE41
                         pnh_st_i_raw(vmb, out_ptr + 0x20u, cur.plane_raw);
                         pnh_st_i_raw(vmb, out_ptr + 0x30u, stack[sp].plane_raw);
-                        pnh_st_i_raw(vmb, out_ptr + 0x40u, zero_i);
-                        pnh_st_i_raw(vmb, out_ptr + 0x50u, zero_i);
+                        pnh_st_i_raw(vmb, out_ptr + 0x40u, _mm_setr_epi32((int)be_t0, (int)be_t1, 0, (int)be_p0));
+                        pnh_st_i_raw(vmb, out_ptr + 0x50u, _mm_setr_epi32((int)be_p1, 0, 0, 0));
                         pnh_st_i_raw(vmb, out_ptr + 0x60u, zero_i);
 #else
+                        const uint32_t w40[4] = { be_t0, be_t1, 0u, be_p0 };
+                        const uint32_t w50[4] = { be_p1, 0u, 0u, 0u };
                         pnh_st_u_raw(vmb, out_ptr + 0x20u, cur.plane_raw);
                         pnh_st_u_raw(vmb, out_ptr + 0x30u, stack[sp].plane_raw);
-                        pnh_st_u_raw(vmb, out_ptr + 0x40u, zero_u);
-                        pnh_st_u_raw(vmb, out_ptr + 0x50u, zero_u);
+                        memcpy(vmb + out_ptr + 0x40u, w40, 16);
+                        memcpy(vmb + out_ptr + 0x50u, w50, 16);
                         pnh_st_u_raw(vmb, out_ptr + 0x60u, zero_u);
 #endif
-                        pnh_stf32_raw(vmb, out_ptr + 0x40u, t0);
-                        pnh_stf32_raw(vmb, out_ptr + 0x44u, t1);
-                        pnh_st32_raw (vmb, out_ptr + 0x4Cu, cur.plane_ea);
-                        pnh_st32_raw (vmb, out_ptr + 0x50u, stack[sp].plane_ea);
                     } else {
 #if PNH_USE_SSE41
                         __m128i ps_i = pnh_f4_to_i(p_start);
@@ -631,6 +640,8 @@ static inline int ppu_native_00369118(ppu_context* ctx) {
                         pnh_st32 (vmb, out_ptr + 0x4Cu, cur.plane_ea);
                         pnh_st32 (vmb, out_ptr + 0x50u, stack[sp].plane_ea);
                     }
+                    planes_base = pnh_ld32(vmb, tree_ea);
+                    nodes_base  = pnh_ld32(vmb, tree_ea + 8u);
                     last_out = out_ptr;
                     out_ptr += 0x70u;
                 }
@@ -673,7 +684,6 @@ static inline int ppu_native_00337030(ppu_context* ctx) {
     if (PNH_UNLIKELY(!pnh_ld_vx_ok(w_const_ea))) return 0;
 
     const float eps = pnh_ldf32(vmb, toc_ptr - 0x7FE8u);
-    const double eps_d = (double)eps;
     const pnh_f4 w_splat = pnh_splat_f4(pnh_ldf32(vmb, w_const_ea & ~0xFu));
     const pnh_f4 p_lo = pnh_set_w(pnh_ld_f4(vmb, aabb_ea), w_splat);
     const pnh_f4 p_hi = pnh_set_w(pnh_ld_f4(vmb, aabb_ea + 0x10u), w_splat);
@@ -689,16 +699,30 @@ static inline int ppu_native_00337030(ppu_context* ctx) {
         const float  pw = pnh_lane0(pnh_splat_lane3(plane));
         const pnh_f4 m_lo = pnh_madd_f4(plane, p_lo, zero);
         const pnh_f4 m_hi = pnh_madd_f4(plane, p_hi, zero);
-        /* Operand order (m_lo, m_hi) matches lifted v241_vmax/vmin signed-zero & NaN. */
+#if PNH_USE_SSE41
+        /* Ordered fast path: for non-NaN lanes, _mm_max_ps/_mm_min_ps match pnh_vmax/vmin up to
+         * +/-0.0 sign, which is invisible to hsum3-pw and >/< compares. Any NaN in lanes 0..2
+         * makes both d_min and d_max NaN (both compares false -> straddle branch). */
+        const int unord = _mm_movemask_ps(_mm_cmpunord_ps(m_lo, m_hi)) & 7;
+        const pnh_f4 v_hi = _mm_max_ps(m_lo, m_hi);
+        const pnh_f4 v_lo = _mm_min_ps(m_lo, m_hi);
+        const float  d_min = pnh_hsum3(v_lo) - pw;
+        const float  d_max = pnh_hsum3(v_hi) - pw;
+        if (PNH_LIKELY(unord == 0) && d_min > eps) {
+#else
         const pnh_f4 v_hi = pnh_vmax_f4(m_lo, m_hi);
         const pnh_f4 v_lo = pnh_vmin_f4(m_lo, m_hi);
         const float  d_min = pnh_hsum3(v_lo) - pw;
         const float  d_max = pnh_hsum3(v_hi) - pw;
-
-        if ((double)d_min > eps_d) {
+        if (d_min > eps) {
+#endif
             node_ea = pnh_ld32(vmb, node_ea + 0x14u);
             if (node_ea == 0u) { result = 1; break; }
-        } else if ((double)d_max < eps_d) {
+#if PNH_USE_SSE41
+        } else if (PNH_LIKELY(unord == 0) && d_max < eps) {
+#else
+        } else if (d_max < eps) {
+#endif
             node_ea = pnh_ld32(vmb, node_ea + 0x10u);
             if (node_ea == 0u) {
                 if (sp == 0u) { result = 0; break; }
@@ -706,8 +730,15 @@ static inline int ppu_native_00337030(ppu_context* ctx) {
                 node_ea = stack[sp];
             }
         } else {
-            const uint32_t left = pnh_ld32(vmb, node_ea + 0x10u);
-            const uint32_t right = pnh_ld32(vmb, node_ea + 0x14u);
+            uint32_t left, right;
+            if (PNH_LIKELY(node_ea <= 0xDFFFFFE0u)) {
+                const uint64_t lr = pnh_ld64(vmb, node_ea + 0x10u);
+                left  = (uint32_t)(lr >> 32);
+                right = (uint32_t)lr;
+            } else {
+                left  = pnh_ld32(vmb, node_ea + 0x10u);
+                right = pnh_ld32(vmb, node_ea + 0x14u);
+            }
             if (left != 0u) {
                 if (PNH_UNLIKELY(sp >= 64u)) return 0;
                 stack[sp++] = left;
@@ -736,8 +767,15 @@ static inline int ppu_native_00385700(ppu_context* ctx) {
     const uint32_t mat_ea  = (uint32_t)ctx->gpr[5];
 
     const uint32_t toc_ptr = pnh_ld32(vmb, (uint32_t)ctx->gpr[2] - 0x7A00u);
-    const uint32_t one_ea  = pnh_ld32(vmb, toc_ptr - 0x7DB8u);
-    const uint32_t half_ea = pnh_ld32(vmb, toc_ptr - 0x7DBCu);
+    uint32_t half_ea, one_ea;
+    if (PNH_LIKELY(toc_ptr >= 0x7DC0u && toc_ptr < 0xE0000000u)) {
+        const uint64_t ho = pnh_ld64(vmb, toc_ptr - 0x7DBCu);
+        half_ea = (uint32_t)(ho >> 32);
+        one_ea  = (uint32_t)ho;
+    } else {
+        one_ea  = pnh_ld32(vmb, toc_ptr - 0x7DB8u);
+        half_ea = pnh_ld32(vmb, toc_ptr - 0x7DBCu);
+    }
     if (PNH_UNLIKELY(!pnh_ld_vx_ok(aabb_ea) || !pnh_ld_vx_ok(aabb_ea + 0x10u) ||
                      !pnh_ld_vx_ok(mat_ea)  || !pnh_ld_vx_ok(mat_ea + 0x10u)  ||
                      !pnh_ld_vx_ok(mat_ea + 0x20u) || !pnh_ld_vx_ok(mat_ea + 0x30u) ||
@@ -811,49 +849,35 @@ static inline int ppu_native_00385700(ppu_context* ctx) {
 static inline int ppu_native_002AF2F8(ppu_context* ctx) {
     if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
     uint8_t* const vmb = vm_base;
-    const uint64_t orig_r1  = ctx->gpr[1];
-    const uint32_t orig_r2  = (uint32_t)ctx->gpr[2];
-    const uint32_t orig_r3  = (uint32_t)ctx->gpr[3];
-    const uint32_t orig_r4  = (uint32_t)ctx->gpr[4];
-    const uint64_t orig_lr  = ctx->lr;
-    const uint64_t sav_r26  = ctx->gpr[26];
-    const uint64_t sav_r27  = ctx->gpr[27];
-    const uint64_t sav_r28  = ctx->gpr[28];
-    const uint64_t sav_r29  = ctx->gpr[29];
-    const uint64_t sav_r30  = ctx->gpr[30];
-    const uint64_t sav_r31  = ctx->gpr[31];
-#if PNH_USE_SSE41
-    const __m128i sav_v28 = _mm_loadu_si128((const __m128i*)ctx->vr[28].b);
-    const __m128i sav_v29 = _mm_loadu_si128((const __m128i*)ctx->vr[29].b);
-    const __m128i sav_v30 = _mm_loadu_si128((const __m128i*)ctx->vr[30].b);
-    const __m128i sav_v31 = _mm_loadu_si128((const __m128i*)ctx->vr[31].b);
-    const __m128i zero_i  = _mm_setzero_si128();
-#else
-    pnh_u128 sav_v28, sav_v29, sav_v30, sav_v31;
-    memcpy(sav_v28.b, ctx->vr[28].b, 16);
-    memcpy(sav_v29.b, ctx->vr[29].b, 16);
-    memcpy(sav_v30.b, ctx->vr[30].b, 16);
-    memcpy(sav_v31.b, ctx->vr[31].b, 16);
-#endif
+    const uint64_t orig_r1 = ctx->gpr[1];
+    const uint32_t orig_r2 = (uint32_t)ctx->gpr[2];
+    const uint32_t orig_r3 = (uint32_t)ctx->gpr[3];
+    const uint32_t orig_r4 = (uint32_t)ctx->gpr[4];
 
-    const uint32_t r30_toc  = pnh_ld32(vmb, orig_r2 - 0x7BC4u);
-    const uint32_t vr28_ea  = pnh_ld32(vmb, orig_r3 + 0xF8u) + 0x70u;
-    const uint32_t qs_ea    = pnh_ld32(vmb, orig_r3 + 0x148u) + 0x20u;
+    const uint32_t vr28_ea = pnh_ld32(vmb, orig_r3 + 0xF8u) + 0x70u;
+    const uint32_t qs_ea   = pnh_ld32(vmb, orig_r3 + 0x148u) + 0x20u;
     if (PNH_UNLIKELY(!pnh_ld_vx_ok(vr28_ea) || !pnh_ld_vx_ok(qs_ea))) return 0;
 
-    uint32_t r27_const = pnh_ld32(vmb, r30_toc - 0x7FCCu);
-    uint32_t r28_base  = orig_r3 + 0x360u;
 #if PNH_USE_SSE41
-    __m128i vr28_i = pnh_ldvx_raw_i(vmb, vr28_ea);
+    const __m128i zero_i = _mm_setzero_si128();
     __m128i qs_i   = pnh_ldvx_raw_i(vmb, qs_ea);
     pnh_f4  q_sph  = pnh_i_to_f4(qs_i);
+    __m128i vr28_i = zero_i;
+    __m128i sav_v28 = zero_i, sav_v29 = zero_i, sav_v30 = zero_i, sav_v31 = zero_i;
 #else
-    pnh_u128 vr28_u = pnh_ldvx_raw_u(vmb, vr28_ea);
-    pnh_u128 qs_u   = pnh_ldvx_raw_u(vmb, qs_ea);
-    pnh_f4   q_sph  = pnh_u128_to_f4(qs_u);
+    pnh_u128 qs_u  = pnh_ldvx_raw_u(vmb, qs_ea);
+    pnh_f4   q_sph = pnh_u128_to_f4(qs_u);
+    pnh_u128 vr28_u = { {0} };
+    pnh_u128 sav_v28 = { {0} }, sav_v29 = { {0} }, sav_v30 = { {0} }, sav_v31 = { {0} };
 #endif
-    pnh_f4 q_rad = pnh_splat_lane3(q_sph);
     const pnh_f4 zero = pnh_zero_f4();
+    float  q_rad_s = pnh_lane0(pnh_splat_lane3(q_sph));
+    pnh_f4 q_rad   = zero;
+
+    /* Lazy-initialized on the first surviving hit so 0-hit calls skip 12+ loads. */
+    uint64_t orig_lr = 0u;
+    uint64_t sav_r26 = 0u, sav_r27 = 0u, sav_r28 = 0u, sav_r29 = 0u, sav_r30 = 0u, sav_r31 = 0u;
+    uint32_t r30_toc = 0u, r27_const = 0u, r28_base = 0u;
 
     uint32_t cur = pnh_ld32(vmb, orig_r4 + 0x80u);
     uint32_t cr  = ctx->cr;
@@ -864,50 +888,131 @@ static inline int ppu_native_002AF2F8(ppu_context* ctx) {
             if (!frame_pushed) return 0;
         }
         uint32_t next_ea = pnh_ld32(vmb, cur + 0x94u);
+#if PNH_USE_SSE41
+        if (PNH_LIKELY(next_ea != 0u && next_ea < 0xE0000000u))
+            _mm_prefetch((const char*)(vmb + next_ea + 0x80u), _MM_HINT_T0);
+#endif
         const pnh_f4 cand = pnh_ld_f4(vmb, cur + 0x80u);
         const pnh_f4 diff = pnh_sub_f4(q_sph, cand);
         const pnh_f4 d2v  = pnh_madd_f4(diff, diff, zero);
-        const pnh_f4 rsum = pnh_add_f4(q_rad, pnh_splat_lane3(cand));
-        const pnh_f4 rsq  = pnh_madd_f4(rsum, rsum, zero);
+        const float rsum_s   = q_rad_s + pnh_lane0(pnh_splat_lane3(cand));
+        const float r_sum_sq = rsum_s * rsum_s + 0.0f;
         const float dist_sq  = pnh_hsum3(d2v);
-        const float r_sum_sq = pnh_lane0(rsq);
 
         if (r_sum_sq > dist_sq) {
             const uint32_t obj_ea = pnh_ld32(vmb, cur + 0xA0u);
             const uint32_t flags  = pnh_ld32(vmb, obj_ea + 0x60u) & 1u;
             if (flags != 0u) {
                 if (!frame_pushed) {
+                    orig_lr = ctx->lr;
+                    sav_r26 = ctx->gpr[26];
+                    sav_r27 = ctx->gpr[27];
+                    sav_r28 = ctx->gpr[28];
+                    sav_r29 = ctx->gpr[29];
+                    sav_r30 = ctx->gpr[30];
+                    sav_r31 = ctx->gpr[31];
+                    r30_toc   = pnh_ld32(vmb, orig_r2 - 0x7BC4u);
+                    r27_const = pnh_ld32(vmb, r30_toc - 0x7FCCu);
+                    r28_base  = orig_r3 + 0x360u;
+                    q_rad     = pnh_splat_f4(q_rad_s);
+#if PNH_USE_SSE41
+                    sav_v28 = _mm_loadu_si128((const __m128i*)ctx->vr[28].b);
+                    sav_v29 = _mm_loadu_si128((const __m128i*)ctx->vr[29].b);
+                    sav_v30 = _mm_loadu_si128((const __m128i*)ctx->vr[30].b);
+                    sav_v31 = _mm_loadu_si128((const __m128i*)ctx->vr[31].b);
+                    vr28_i  = pnh_ldvx_raw_i(vmb, vr28_ea);
+#else
+                    memcpy(sav_v28.b, ctx->vr[28].b, 16);
+                    memcpy(sav_v29.b, ctx->vr[29].b, 16);
+                    memcpy(sav_v30.b, ctx->vr[30].b, 16);
+                    memcpy(sav_v31.b, ctx->vr[31].b, 16);
+                    vr28_u = pnh_ldvx_raw_u(vmb, vr28_ea);
+#endif
                     const uint64_t fr1 = orig_r1 - 0x100ULL;
                     const uint32_t f32 = (uint32_t)fr1;
                     pnh_st64(vmb, f32, orig_r1);
+                    if (PNH_LIKELY((f32 & 0xFu) == 0u) && pnh_st_range_ok(f32 + 0x80u, f32 + 0xFFu)) {
 #if PNH_USE_SSE41
-                    pnh_stvx16(vmb, f32 + 0x80u, &sav_v28);
-                    pnh_stvx16(vmb, f32 + 0x90u, &sav_v29);
-                    pnh_stvx16(vmb, f32 + 0xA0u, &sav_v30);
-                    pnh_stvx16(vmb, f32 + 0xB0u, &sav_v31);
+                        pnh_st_i_raw(vmb, f32 + 0x80u, sav_v28);
+                        pnh_st_i_raw(vmb, f32 + 0x90u, sav_v29);
+                        pnh_st_i_raw(vmb, f32 + 0xA0u, sav_v30);
+                        pnh_st_i_raw(vmb, f32 + 0xB0u, sav_v31);
 #else
-                    pnh_stvx16(vmb, f32 + 0x80u, sav_v28.b);
-                    pnh_stvx16(vmb, f32 + 0x90u, sav_v29.b);
-                    pnh_stvx16(vmb, f32 + 0xA0u, sav_v30.b);
-                    pnh_stvx16(vmb, f32 + 0xB0u, sav_v31.b);
+                        pnh_st_u_raw(vmb, f32 + 0x80u, sav_v28);
+                        pnh_st_u_raw(vmb, f32 + 0x90u, sav_v29);
+                        pnh_st_u_raw(vmb, f32 + 0xA0u, sav_v30);
+                        pnh_st_u_raw(vmb, f32 + 0xB0u, sav_v31);
 #endif
-                    pnh_st64(vmb, f32 + 0xD0u, sav_r26);
-                    pnh_st64(vmb, f32 + 0xD8u, sav_r27);
-                    pnh_st64(vmb, f32 + 0xE0u, sav_r28);
-                    pnh_st64(vmb, f32 + 0xE8u, sav_r29);
-                    pnh_st64(vmb, f32 + 0xF0u, sav_r30);
-                    pnh_st64(vmb, f32 + 0xF8u, sav_r31);
+                        pnh_st64_raw(vmb, f32 + 0xD0u, sav_r26);
+                        pnh_st64_raw(vmb, f32 + 0xD8u, sav_r27);
+                        pnh_st64_raw(vmb, f32 + 0xE0u, sav_r28);
+                        pnh_st64_raw(vmb, f32 + 0xE8u, sav_r29);
+                        pnh_st64_raw(vmb, f32 + 0xF0u, sav_r30);
+                        pnh_st64_raw(vmb, f32 + 0xF8u, sav_r31);
+                    } else {
+#if PNH_USE_SSE41
+                        pnh_stvx16(vmb, f32 + 0x80u, &sav_v28);
+                        pnh_stvx16(vmb, f32 + 0x90u, &sav_v29);
+                        pnh_stvx16(vmb, f32 + 0xA0u, &sav_v30);
+                        pnh_stvx16(vmb, f32 + 0xB0u, &sav_v31);
+#else
+                        pnh_stvx16(vmb, f32 + 0x80u, sav_v28.b);
+                        pnh_stvx16(vmb, f32 + 0x90u, sav_v29.b);
+                        pnh_stvx16(vmb, f32 + 0xA0u, sav_v30.b);
+                        pnh_stvx16(vmb, f32 + 0xB0u, sav_v31.b);
+#endif
+                        pnh_st64(vmb, f32 + 0xD0u, sav_r26);
+                        pnh_st64(vmb, f32 + 0xD8u, sav_r27);
+                        pnh_st64(vmb, f32 + 0xE0u, sav_r28);
+                        pnh_st64(vmb, f32 + 0xE8u, sav_r29);
+                        pnh_st64(vmb, f32 + 0xF0u, sav_r30);
+                        pnh_st64(vmb, f32 + 0xF8u, sav_r31);
+                    }
                     ctx->gpr[1] = fr1;
                     frame_pushed = 1;
                 }
                 const uint32_t f32 = (uint32_t)ctx->gpr[1];
-                const float f0  = pnh_ldf32(vmb, r27_const + 0xCu);
-                const float f13 = pnh_ldf32(vmb, r27_const + 0x8u);
-                pnh_stf32(vmb, f32 + 0x70u, f13);
-                pnh_stf32(vmb, f32 + 0x74u, f0);
-                pnh_stf32(vmb, f32 + 0x78u, f0);
-                pnh_stf32(vmb, f32 + 0x7Cu, f0);
-                memcpy(ctx->vr[3].b, vmb + ((f32 + 0x70u) & ~0xFu), 16);
+                uint32_t u13, u0;
+                if (PNH_LIKELY(r27_const <= 0xDFFFFFE0u)) {
+                    const uint64_t f13_f0 = pnh_ld64(vmb, r27_const + 0x8u);
+                    u13 = (uint32_t)(f13_f0 >> 32);
+                    u0  = (uint32_t)f13_f0;
+                } else {
+                    u13 = pnh_ld32(vmb, r27_const + 0x8u);
+                    u0  = pnh_ld32(vmb, r27_const + 0xCu);
+                }
+                float f13, f0;
+                memcpy(&f13, &u13, 4);
+                memcpy(&f0, &u0, 4);
+                const uint32_t be13 = PNH_BSWAP32(u13);
+                const uint32_t be0  = PNH_BSWAP32(u0);
+#if PNH_USE_SSE41
+                const __m128i vr3_i = _mm_setr_epi32((int)be13, (int)be0, (int)be0, (int)be0);
+                _mm_storeu_si128((__m128i*)ctx->vr[3].b, vr3_i);
+                if (PNH_LIKELY((f32 & 0xFu) == 0u) && pnh_st_range_ok(f32 + 0x70u, f32 + 0x7Fu)) {
+                    pnh_st_i_raw(vmb, f32 + 0x70u, vr3_i);
+                } else {
+                    pnh_st32(vmb, f32 + 0x70u, u13);
+                    pnh_st32(vmb, f32 + 0x74u, u0);
+                    pnh_st32(vmb, f32 + 0x78u, u0);
+                    pnh_st32(vmb, f32 + 0x7Cu, u0);
+                    if (PNH_UNLIKELY((f32 & 0xFu) != 0u))
+                        memcpy(ctx->vr[3].b, vmb + ((f32 + 0x70u) & ~0xFu), 16);
+                }
+#else
+                const uint32_t vr3_w[4] = { be13, be0, be0, be0 };
+                memcpy(ctx->vr[3].b, vr3_w, 16);
+                if (PNH_LIKELY((f32 & 0xFu) == 0u) && pnh_st_range_ok(f32 + 0x70u, f32 + 0x7Fu)) {
+                    memcpy(vmb + f32 + 0x70u, vr3_w, 16);
+                } else {
+                    pnh_st32(vmb, f32 + 0x70u, u13);
+                    pnh_st32(vmb, f32 + 0x74u, u0);
+                    pnh_st32(vmb, f32 + 0x78u, u0);
+                    pnh_st32(vmb, f32 + 0x7Cu, u0);
+                    if (PNH_UNLIKELY((f32 & 0xFu) != 0u))
+                        memcpy(ctx->vr[3].b, vmb + ((f32 + 0x70u) & ~0xFu), 16);
+                }
+#endif
 
                 /* Exact register state expected by func_0011F230 at 0x002AF40C. */
                 ctx->gpr[0]  = 1u;
@@ -962,16 +1067,18 @@ static inline int ppu_native_002AF2F8(ppu_context* ctx) {
                 r28_base  = (uint32_t)ctx->gpr[28];
                 cr = ctx->cr;
 #if PNH_USE_SSE41
-                vr28_i = _mm_loadu_si128((const __m128i*)ctx->vr[28].b);
-                qs_i   = _mm_loadu_si128((const __m128i*)ctx->vr[31].b);
-                q_sph  = pnh_i_to_f4(qs_i);
-                q_rad  = pnh_i_to_f4(_mm_loadu_si128((const __m128i*)ctx->vr[30].b));
+                vr28_i  = _mm_loadu_si128((const __m128i*)ctx->vr[28].b);
+                qs_i    = _mm_loadu_si128((const __m128i*)ctx->vr[31].b);
+                q_sph   = pnh_i_to_f4(qs_i);
+                q_rad   = pnh_i_to_f4(_mm_loadu_si128((const __m128i*)ctx->vr[30].b));
+                q_rad_s = pnh_lane0(q_rad);
 #else
                 memcpy(vr28_u.b, ctx->vr[28].b, 16);
                 memcpy(qs_u.b, ctx->vr[31].b, 16);
                 q_sph = pnh_u128_to_f4(qs_u);
                 pnh_u128 qr2_u; memcpy(qr2_u.b, ctx->vr[30].b, 16);
-                q_rad = pnh_u128_to_f4(qr2_u);
+                q_rad   = pnh_u128_to_f4(qr2_u);
+                q_rad_s = pnh_lane0(q_rad);
 #endif
                 /* Re-read next pointer from *(r31) in case callback mutated list. */
                 next_ea = pnh_ld32(vmb, (uint32_t)ctx->gpr[31]);
@@ -1007,9 +1114,10 @@ static inline int ppu_native_002AF2F8(ppu_context* ctx) {
     } else {
         ctx->gpr[3] = (uint64_t)orig_r3;
 #if PNH_USE_SSE41
-        _mm_storeu_si128((__m128i*)ctx->vr[2].b, vr28_i);
+        _mm_storeu_si128((__m128i*)ctx->vr[2].b, pnh_ldvx_raw_i(vmb, vr28_ea));
 #else
-        memcpy(ctx->vr[2].b, vr28_u.b, 16);
+        pnh_u128 v2_u = pnh_ldvx_raw_u(vmb, vr28_ea);
+        memcpy(ctx->vr[2].b, v2_u.b, 16);
 #endif
     }
     ctx->gpr[9]  = 0u;

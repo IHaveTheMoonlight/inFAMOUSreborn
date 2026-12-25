@@ -1,0 +1,2197 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// PS3 Network, NetCtl, HTTP/HTTPS/SSL, RUDP, and BSD sys_net HLE (pure Blood)
+// Offline-by-default so titles never stall waiting on PSN. Configurable online
+// mode and deterministic localhost/mock HTTP support for testing & local tools.
+// ============================================================================
+
+// --- cellNet / cellNetCtl Error Codes (0x801301xx) ---
+pub const CELL_NET_ERROR_NOT_INITIALIZED: i32 = -2146238207
+pub const CELL_NET_ERROR_ALREADY_INITIALIZED: i32 = -2146238206
+pub const CELL_NET_ERROR_INVALID_ARG: i32 = -2146238205
+pub const CELL_NET_ERROR_NO_MEMORY: i32 = -2146238204
+
+pub const CELL_NET_CTL_ERROR_NOT_INITIALIZED: i32 = -2146238207
+pub const CELL_NET_CTL_ERROR_NOT_TERMINATED: i32 = -2146238206
+pub const CELL_NET_CTL_ERROR_HANDLER_MAX: i32 = -2146238205
+pub const CELL_NET_CTL_ERROR_ID_NOT_FOUND: i32 = -2146238204
+pub const CELL_NET_CTL_ERROR_INVALID_ID: i32 = -2146238203
+pub const CELL_NET_CTL_ERROR_INVALID_CODE: i32 = -2146238202
+pub const CELL_NET_CTL_ERROR_INVALID_ADDR: i32 = -2146238201
+pub const CELL_NET_CTL_ERROR_NOT_CONNECTED: i32 = -2146238200
+pub const CELL_NET_CTL_ERROR_NOT_AVAIL: i32 = -2146238199
+pub const CELL_NET_CTL_ERROR_INVALID_TYPE: i32 = -2146238198
+pub const CELL_NET_CTL_ERROR_INVALID_SIZE: i32 = -2146238197
+pub const CELL_NET_CTL_ERROR_DIALOG_CANCELED: i32 = -2146238064
+pub const CELL_NET_CTL_ERROR_DIALOG_ABORTED: i32 = -2146238063
+
+// --- cellNetCtl States / Info / Constants ---
+pub const CELL_NET_CTL_STATE_DISCONNECTED: i32 = 0
+pub const CELL_NET_CTL_STATE_CONNECTING: i32 = 1
+pub const CELL_NET_CTL_STATE_IP_OBTAINING: i32 = 2
+pub const CELL_NET_CTL_STATE_IP_OBTAINED: i32 = 3
+
+pub const CELL_NET_CTL_NATINFO_NAT_TYPE_1: u32 = 1u32
+pub const CELL_NET_CTL_NATINFO_NAT_TYPE_2: u32 = 2u32
+pub const CELL_NET_CTL_NATINFO_NAT_TYPE_3: u32 = 3u32
+
+pub const CELL_NET_CTL_INFO_DEVICE: i32 = 1
+pub const CELL_NET_CTL_INFO_ETHER_ADDR: i32 = 2
+pub const CELL_NET_CTL_INFO_MTU: i32 = 3
+pub const CELL_NET_CTL_INFO_LINK: i32 = 4
+pub const CELL_NET_CTL_INFO_LINK_TYPE: i32 = 5
+pub const CELL_NET_CTL_INFO_BSSID: i32 = 6
+pub const CELL_NET_CTL_INFO_SSID: i32 = 7
+pub const CELL_NET_CTL_INFO_WLAN_SECURITY: i32 = 8
+pub const CELL_NET_CTL_INFO_8021X_TYPE: i32 = 9
+pub const CELL_NET_CTL_INFO_8021X_AUTH_NAME: i32 = 10
+pub const CELL_NET_CTL_INFO_RSSI: i32 = 11
+pub const CELL_NET_CTL_INFO_CHANNEL: i32 = 12
+pub const CELL_NET_CTL_INFO_IP_CONFIG: i32 = 13
+pub const CELL_NET_CTL_INFO_DHCP_HOSTNAME: i32 = 14
+pub const CELL_NET_CTL_INFO_PPPOE_AUTH_NAME: i32 = 15
+pub const CELL_NET_CTL_INFO_IP_ADDRESS: i32 = 16
+pub const CELL_NET_CTL_INFO_NETMASK: i32 = 17
+pub const CELL_NET_CTL_INFO_DEFAULT_ROUTE: i32 = 18
+pub const CELL_NET_CTL_INFO_PRIMARY_DNS: i32 = 19
+pub const CELL_NET_CTL_INFO_SECONDARY_DNS: i32 = 20
+pub const CELL_NET_CTL_INFO_HTTP_PROXY_CONFIG: i32 = 21
+pub const CELL_NET_CTL_INFO_HTTP_PROXY_SERVER: i32 = 22
+pub const CELL_NET_CTL_INFO_HTTP_PROXY_PORT: i32 = 23
+pub const CELL_NET_CTL_INFO_UPNP_CONFIG: i32 = 24
+
+pub const CELL_NET_CTL_DEVICE_WIRED: u32 = 0u32
+pub const CELL_NET_CTL_DEVICE_WIRELESS: u32 = 1u32
+pub const CELL_NET_CTL_LINK_DISCONNECTED: u32 = 0u32
+pub const CELL_NET_CTL_LINK_CONNECTED: u32 = 1u32
+pub const CELL_NET_CTL_LINK_TYPE_1000BASE_FULL: u32 = 5u32
+pub const CELL_NET_CTL_HANDLER_MAX: u64 = 3u64
+pub const CELL_NET_CTL_INFO_SIZE: u64 = 256u64
+pub const CELL_NET_CTL_NATINFO_SIZE: u32 = 20u32
+
+pub const CELL_SYSUTIL_NET_CTL_NETSTART_LOADED: u32 = 0x0801u32
+pub const CELL_SYSUTIL_NET_CTL_NETSTART_FINISHED: u32 = 0x0802u32
+pub const CELL_SYSUTIL_NET_CTL_NETSTART_UNLOADED: u32 = 0x0803u32
+
+// --- sys_net BSD errno & socket constants ---
+pub const SYS_NET_EBADF: i32 = 9
+pub const SYS_NET_ENOMEM: i32 = 12
+pub const SYS_NET_EINVAL: i32 = 22
+pub const SYS_NET_EWOULDBLOCK: i32 = 35
+pub const SYS_NET_EINPROGRESS: i32 = 36
+pub const SYS_NET_EALREADY: i32 = 37
+pub const SYS_NET_ENOTSOCK: i32 = 38
+pub const SYS_NET_EMSGSIZE: i32 = 40
+pub const SYS_NET_EADDRINUSE: i32 = 48
+pub const SYS_NET_EADDRNOTAVAIL: i32 = 49
+pub const SYS_NET_ENETUNREACH: i32 = 51
+pub const SYS_NET_ECONNABORTED: i32 = 53
+pub const SYS_NET_ECONNRESET: i32 = 54
+pub const SYS_NET_EISCONN: i32 = 56
+pub const SYS_NET_ENOTCONN: i32 = 57
+pub const SYS_NET_ETIMEDOUT: i32 = 60
+pub const SYS_NET_ECONNREFUSED: i32 = 61
+pub const SYS_NET_EHOSTUNREACH: i32 = 65
+
+pub const SYS_NET_AF_INET: u8 = 2u8
+pub const SYS_NET_SOCK_STREAM: i32 = 1
+pub const SYS_NET_SOCK_DGRAM: i32 = 2
+pub const SYS_NET_SOCK_DGRAM_P2P: i32 = 6
+pub const SYS_NET_SOCK_STREAM_P2P: i32 = 10
+pub const SYS_NET_IPPROTO_IP: i32 = 0
+pub const SYS_NET_IPPROTO_TCP: i32 = 6
+pub const SYS_NET_IPPROTO_UDP: i32 = 17
+
+pub const SYS_NET_SOL_SOCKET: i32 = 0xFFFF
+pub const SYS_NET_SO_REUSEADDR: i32 = 0x0004
+pub const SYS_NET_SO_KEEPALIVE: i32 = 0x0008
+pub const SYS_NET_SO_BROADCAST: i32 = 0x0020
+pub const SYS_NET_SO_LINGER: i32 = 0x0080
+pub const SYS_NET_SO_REUSEPORT: i32 = 0x0200
+pub const SYS_NET_SO_SNDBUF: i32 = 0x1001
+pub const SYS_NET_SO_RCVBUF: i32 = 0x1002
+pub const SYS_NET_SO_SNDTIMEO: i32 = 0x1005
+pub const SYS_NET_SO_RCVTIMEO: i32 = 0x1006
+pub const SYS_NET_SO_ERROR: i32 = 0x1007
+pub const SYS_NET_SO_TYPE: i32 = 0x1008
+pub const SYS_NET_SO_NBIO: i32 = 0x1100
+pub const SYS_NET_SO_USECRYPTO: i32 = 0x1101
+pub const SYS_NET_SO_USESIGNATURE: i32 = 0x1102
+
+pub const SYS_NET_MSG_PEEK: i32 = 0x02
+pub const SYS_NET_MSG_WAITALL: i32 = 0x40
+pub const SYS_NET_MSG_DONTWAIT: i32 = 0x80
+
+pub const SYS_NET_POLLIN: i16 = 0x0001
+pub const SYS_NET_POLLOUT: i16 = 0x0004
+pub const SYS_NET_POLLERR: i16 = 0x0008
+pub const SYS_NET_POLLHUP: i16 = 0x0010
+pub const SYS_NET_POLLNVAL: i16 = 0x0020
+
+pub const SYS_NET_MAX_SOCKETS: u64 = 128u64
+pub const CELL_NET_MAX_RESOLVERS: u64 = 8u64
+
+// --- cellHttp Error Codes (0x807101xx) ---
+pub const CELL_HTTP_ERROR_NOT_INITIALIZED: i32 = -2140077823
+pub const CELL_HTTP_ERROR_ALREADY_INITIALIZED: i32 = -2140077822
+pub const CELL_HTTP_ERROR_NO_MEMORY: i32 = -2140077821
+pub const CELL_HTTP_ERROR_NOT_FOUND: i32 = -2140077820
+pub const CELL_HTTP_ERROR_INVALID_PARAMETER: i32 = -2140077819
+pub const CELL_HTTP_ERROR_NO_BUFFER: i32 = -2140077818
+pub const CELL_HTTP_ERROR_CONNECTION_FAILED: i32 = -2140077817
+pub const CELL_HTTP_ERROR_SEND_FAILED: i32 = -2140077816
+pub const CELL_HTTP_ERROR_RECV_FAILED: i32 = -2140077815
+pub const CELL_HTTP_ERROR_TIMEOUT: i32 = -2140077814
+pub const CELL_HTTP_ERROR_INVALID_URL: i32 = -2140077813
+pub const CELL_HTTP_ERROR_ABORTED: i32 = -2140077812
+pub const CELL_HTTP_ERROR_UNKNOWN: i32 = -2140077569
+
+pub const CELL_HTTP_MAX_CLIENTS: u64 = 8u64
+pub const CELL_HTTP_MAX_TRANSACTIONS: u64 = 32u64
+pub const CELL_HTTP_MAX_CUSTOM_HEADERS: u64 = 16u64
+
+pub const CELL_HTTP_STATUS_OK: i32 = 200
+pub const CELL_HTTP_STATUS_NOT_FOUND: i32 = 404
+pub const CELL_HTTP_STATUS_SERVICE_UNAVAIL: i32 = 503
+
+// --- cellHttpUtil Error Codes (0x807110xx) ---
+pub const CELL_HTTP_UTIL_ERROR_INVALID_PARAM: i32 = -2140073983
+pub const CELL_HTTP_UTIL_ERROR_NO_MEMORY: i32 = -2140073982
+pub const CELL_HTTP_UTIL_ERROR_NO_BUFFER: i32 = -2140073981
+pub const CELL_HTTP_UTIL_ERROR_PARSE_FAILED: i32 = -2140073980
+
+// CellHttpUtilUri field offsets in guest memory (total 2708 bytes)
+pub const HTTP_UTIL_URI_OFF_SCHEME: u32 = 0u32
+pub const HTTP_UTIL_URI_OFF_HOST: u32 = 16u32
+pub const HTTP_UTIL_URI_OFF_PATH: u32 = 272u32
+pub const HTTP_UTIL_URI_OFF_QUERY: u32 = 1296u32
+pub const HTTP_UTIL_URI_OFF_FRAGMENT: u32 = 2320u32
+pub const HTTP_UTIL_URI_OFF_USER: u32 = 2576u32
+pub const HTTP_UTIL_URI_OFF_PASS: u32 = 2640u32
+pub const HTTP_UTIL_URI_OFF_PORT: u32 = 2704u32
+
+// --- cellHttps Error Codes (0x807111xx) ---
+pub const CELL_HTTPS_ERROR_NOT_INITIALIZED: i32 = -2140073727
+pub const CELL_HTTPS_ERROR_ALREADY_INITIALIZED: i32 = -2140073726
+pub const CELL_HTTPS_ERROR_INVALID_ARGUMENT: i32 = -2140073725
+pub const CELL_HTTPS_ERROR_OUT_OF_MEMORY: i32 = -2140073724
+pub const CELL_HTTPS_ERROR_SSL_FAILURE: i32 = -2140073723
+pub const CELL_HTTPS_ERROR_CERT_VERIFY_FAILED: i32 = -2140073722
+pub const CELL_HTTPS_ERROR_NOT_SUPPORTED: i32 = -2140073721
+
+pub const CELL_HTTPS_CERT_TYPE_X509: u32 = 0u32
+pub const CELL_HTTPS_CERT_TYPE_PKCS12: u32 = 1u32
+pub const CELL_HTTPS_MAX_HANDLES: u64 = 8u64
+
+// --- cellSsl Error Codes (0x807201xx) ---
+pub const CELL_SSL_ERROR_NOT_INITIALIZED: i32 = -2140012287
+pub const CELL_SSL_ERROR_ALREADY_INITIALIZED: i32 = -2140012286
+pub const CELL_SSL_ERROR_INVALID_ARG: i32 = -2140012285
+pub const CELL_SSL_ERROR_NO_MEMORY: i32 = -2140012284
+pub const CELL_SSL_ERROR_HANDSHAKE_FAILED: i32 = -2140012283
+pub const CELL_SSL_ERROR_NOT_CONNECTED: i32 = -2140012282
+
+// --- cellRudp Error Codes (0x807700xx) ---
+pub const CELL_RUDP_ERROR_NOT_INITIALIZED: i32 = -2139684863
+pub const CELL_RUDP_ERROR_ALREADY_INITIALIZED: i32 = -2139684862
+pub const CELL_RUDP_ERROR_INVALID_ARGUMENT: i32 = -2139684861
+pub const CELL_RUDP_ERROR_OUT_OF_MEMORY: i32 = -2139684860
+pub const CELL_RUDP_ERROR_NOT_CONNECTED: i32 = -2139684859
+pub const CELL_RUDP_ERROR_CTX_NOT_FOUND: i32 = -2139684858
+pub const CELL_RUDP_ERROR_TIMEOUT: i32 = -2139684857
+pub const CELL_RUDP_ERROR_WOULDBLOCK: i32 = -2139684856
+
+pub const CELL_RUDP_CTX_MAX: u64 = 8u64
+pub const CELL_RUDP_STATE_IDLE: i32 = 0
+pub const CELL_RUDP_STATE_CONNECTING: i32 = 1
+pub const CELL_RUDP_STATE_CONNECTED: i32 = 2
+pub const CELL_RUDP_STATE_CLOSING: i32 = 3
+
+// ============================================================================
+// Data Structures
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct NetCtlHandlerSlot {
+    pub in_use: bool = false
+    pub handler_ea: u32 = 0u32
+    pub arg_ea: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct ResolverSlot {
+    pub in_use: bool = false
+    pub resolved_addr: u32 = 0u32
+    pub done: bool = false
+}
+
+pub struct NetSocketSlot {
+    pub in_use: bool = false
+    pub domain: i32 = 0
+    pub sock_type: i32 = 0
+    pub protocol: i32 = 0
+    pub nonblocking: bool = false
+    pub bound: bool = false
+    pub listening: bool = false
+    pub connected: bool = false
+    pub local_addr: u32 = 0u32
+    pub local_port: u16 = 0u16
+    pub peer_addr: u32 = 0u32
+    pub peer_port: u16 = 0u16
+    pub reuse_addr: bool = false
+    pub keep_alive: bool = false
+    pub broadcast: bool = false
+    pub snd_buf: u32 = 65536u32
+    pub rcv_buf: u32 = 65536u32
+    pub snd_timeo_us: u32 = 0u32
+    pub rcv_timeo_us: u32 = 0u32
+    pub last_error: i32 = 0
+    pub rx_queue: Vec<u8>
+}
+
+pub fn NetSocketSlot.empty() -> NetSocketSlot {
+    NetSocketSlot {
+        in_use: false,
+        domain: 0,
+        sock_type: 0,
+        protocol: 0,
+        nonblocking: false,
+        bound: false,
+        listening: false,
+        connected: false,
+        local_addr: 0u32,
+        local_port: 0u16,
+        peer_addr: 0u32,
+        peer_port: 0u16,
+        reuse_addr: false,
+        keep_alive: false,
+        broadcast: false,
+        snd_buf: 65536u32,
+        rcv_buf: 65536u32,
+        snd_timeo_us: 0u32,
+        rcv_timeo_us: 0u32,
+        last_error: 0,
+        rx_queue: [],
+    }
+}
+
+pub struct HttpUri {
+    pub scheme: str
+    pub username: str
+    pub password: str
+    pub hostname: str
+    pub port: u32
+    pub path: str
+    pub query: str
+    pub fragment: str
+}
+
+pub fn HttpUri.empty() -> HttpUri {
+    HttpUri {
+        scheme: "",
+        username: "",
+        password: "",
+        hostname: "",
+        port: 0u32,
+        path: "/",
+        query: "",
+        fragment: "",
+    }
+}
+
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Copy, Eq)
+pub struct HttpClientSlot {
+    pub in_use: bool = false
+    pub resolve_timeout: u32 = 30000000u32
+    pub connect_timeout: u32 = 30000000u32
+    pub send_timeout: u32 = 30000000u32
+    pub recv_timeout: u32 = 30000000u32
+}
+
+pub struct HttpTransSlot {
+    pub in_use: bool = false
+    pub client_id: u32 = 0u32
+    pub method: str
+    pub uri: HttpUri
+    pub status_code: i32 = 0
+    pub content_length: u64 = 0u64
+    pub content_length_known: bool = false
+    pub request_content_length: u64 = 0u64
+    pub request_content_length_set: bool = false
+    pub aborted: bool = false
+    pub request_sent: bool = false
+    pub request_body: Vec<u8>
+    pub response_body: Vec<u8>
+    pub response_cursor: u64 = 0u64
+    pub headers: Vec<HttpHeader>
+    pub resolve_timeout: u32 = 30000000u32
+    pub connect_timeout: u32 = 30000000u32
+    pub send_timeout: u32 = 30000000u32
+    pub recv_timeout: u32 = 30000000u32
+}
+
+pub fn HttpTransSlot.empty() -> HttpTransSlot {
+    HttpTransSlot {
+        in_use: false,
+        client_id: 0u32,
+        method: "",
+        uri: HttpUri.empty(),
+        status_code: 0,
+        content_length: 0u64,
+        content_length_known: false,
+        request_content_length: 0u64,
+        request_content_length_set: false,
+        aborted: false,
+        request_sent: false,
+        request_body: [],
+        response_body: [],
+        response_cursor: 0u64,
+        headers: [],
+        resolve_timeout: 30000000u32,
+        connect_timeout: 30000000u32,
+        send_timeout: 30000000u32,
+        recv_timeout: 30000000u32,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct HttpsSlot {
+    pub in_use: bool = false
+    pub ssl_version: u32 = 1u32
+    pub verify_peer: u32 = 0u32
+    pub verify_host: u32 = 0u32
+    pub has_ca_cert: bool = false
+    pub has_client_cert: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct RudpCtxSlot {
+    pub in_use: bool = false
+    pub state: i32 = 0
+    pub local_port: u16 = 0u16
+    pub handler_ea: u32 = 0u32
+    pub arg_ea: u32 = 0u32
+}
+
+pub struct NetRuntime {
+    // sys_net
+    pub sys_net_initialized: bool
+    pub sockets: Vec<NetSocketSlot>
+    pub last_errno: i32
+    pub errno_ea: u32
+    pub ntoa_ea: u32
+    pub hostent_ea: u32
+
+    // cellNet
+    pub net_initialized: bool
+    pub resolvers: Vec<ResolverSlot>
+
+    // cellNetCtl (offline by default to avoid stalling games waiting on PSN)
+    pub netctl_initialized: bool
+    pub online_mode: bool
+    pub local_ip: str
+    pub netmask: str
+    pub default_route: str
+    pub primary_dns: str
+    pub secondary_dns: str
+    pub netctl_handlers: Vec<NetCtlHandlerSlot>
+    pub netstart_events: Vec<u32>
+
+    // cellHttp
+    pub http_initialized: bool
+    pub http_clients: Vec<HttpClientSlot>
+    pub http_transactions: Vec<HttpTransSlot>
+    pub mock_http_enabled: bool
+    pub mock_http_status: i32
+    pub mock_http_body: Vec<u8>
+
+    // cellHttps
+    pub https_initialized: bool
+    pub https_slots: Vec<HttpsSlot>
+
+    // cellSsl
+    pub ssl_initialized: bool
+    pub ssl_rng_state: u64
+
+    // cellRudp
+    pub rudp_initialized: bool
+    pub rudp_contexts: Vec<RudpCtxSlot>
+}
+
+pub fn NetRuntime.new() -> NetRuntime {
+    let sockets = Vec.with_capacity<NetSocketSlot>(SYS_NET_MAX_SOCKETS)
+    for _i in 0u64..SYS_NET_MAX_SOCKETS {
+        sockets.push(NetSocketSlot.empty())
+    }
+    let resolvers = Vec.with_capacity<ResolverSlot>(CELL_NET_MAX_RESOLVERS)
+    for _i in 0u64..CELL_NET_MAX_RESOLVERS {
+        resolvers.push(ResolverSlot {})
+    }
+    let handlers = Vec.with_capacity<NetCtlHandlerSlot>(CELL_NET_CTL_HANDLER_MAX)
+    for _i in 0u64..CELL_NET_CTL_HANDLER_MAX {
+        handlers.push(NetCtlHandlerSlot {})
+    }
+    let clients = Vec.with_capacity<HttpClientSlot>(CELL_HTTP_MAX_CLIENTS)
+    for _i in 0u64..CELL_HTTP_MAX_CLIENTS {
+        clients.push(HttpClientSlot {})
+    }
+    let trans = Vec.with_capacity<HttpTransSlot>(CELL_HTTP_MAX_TRANSACTIONS)
+    for _i in 0u64..CELL_HTTP_MAX_TRANSACTIONS {
+        trans.push(HttpTransSlot.empty())
+    }
+    let https_slots = Vec.with_capacity<HttpsSlot>(CELL_HTTPS_MAX_HANDLES)
+    for _i in 0u64..CELL_HTTPS_MAX_HANDLES {
+        https_slots.push(HttpsSlot {})
+    }
+    let rudp_ctx = Vec.with_capacity<RudpCtxSlot>(CELL_RUDP_CTX_MAX)
+    for _i in 0u64..CELL_RUDP_CTX_MAX {
+        rudp_ctx.push(RudpCtxSlot {})
+    }
+    NetRuntime {
+        sys_net_initialized: false,
+        sockets,
+        last_errno: 0,
+        errno_ea: 0u32,
+        ntoa_ea: 0u32,
+        hostent_ea: 0u32,
+        net_initialized: false,
+        resolvers,
+        netctl_initialized: false,
+        online_mode: false,
+        local_ip: "127.0.0.1",
+        netmask: "255.255.255.0",
+        default_route: "192.168.1.1",
+        primary_dns: "8.8.8.8",
+        secondary_dns: "8.8.4.4",
+        netctl_handlers: handlers,
+        netstart_events: [],
+        http_initialized: false,
+        http_clients: clients,
+        http_transactions: trans,
+        mock_http_enabled: false,
+        mock_http_status: CELL_HTTP_STATUS_OK,
+        mock_http_body: [],
+        https_initialized: false,
+        https_slots,
+        ssl_initialized: false,
+        ssl_rng_state: 0x243F6A8885A308D3u64,
+        rudp_initialized: false,
+        rudp_contexts: rudp_ctx,
+    }
+}
+
+pub fn NetRuntime.set_online(mut rt: NetRuntime, online: bool) {
+    rt.online_mode = online
+}
+
+pub fn NetRuntime.set_local_ip(mut rt: NetRuntime, ip: str) {
+    rt.local_ip = ip.clone()
+}
+
+pub fn NetRuntime.set_mock_http_response(mut rt: NetRuntime, status: i32, body: [u8]) {
+    rt.mock_http_enabled = true
+    rt.mock_http_status = status
+    rt.mock_http_body.clear()
+    for i in 0u64..body.len() {
+        rt.mock_http_body.push(body[i])
+    }
+}
+
+pub fn NetRuntime.clear_mock_http_response(mut rt: NetRuntime) {
+    rt.mock_http_enabled = false
+    rt.mock_http_status = CELL_HTTP_STATUS_OK
+    rt.mock_http_body.clear()
+}
+
+pub fn NetRuntime.drain_netstart_events(mut rt: NetRuntime) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(rt.netstart_events.len())
+    for i in 0u64..rt.netstart_events.len() {
+        out.push(rt.netstart_events[i])
+    }
+    rt.netstart_events.clear()
+    out
+}
+
+// ============================================================================
+// sys_net (BSD Socket Table + Localhost Scratch)
+// ============================================================================
+
+priv fn sys_net_fail(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, err: i32) -> i32 {
+    rt.last_errno = err
+    if rt.errno_ea != 0u32 {
+        vm.write_u32(rt.errno_ea, i32_to_u32_bits(err))
+    }
+    -1
+}
+
+priv fn sys_net_valid_fd(rt: NetRuntime, s: i32) -> bool {
+    if s <= 0 || s.to_u64() >= SYS_NET_MAX_SOCKETS { return false }
+    rt.sockets[s.to_u64()].in_use
+}
+
+priv fn sys_net_is_localhost(addr: u32) -> bool {
+    addr == 0x7F000001u32 || addr == 0u32
+}
+
+pub fn NetRuntime.sys_net_initialize_network_ex(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, _param_ea: u32) -> i32 {
+    if !rt.sys_net_initialized {
+        for i in 0u64..SYS_NET_MAX_SOCKETS {
+            rt.sockets[i] = NetSocketSlot.empty()
+        }
+        rt.sys_net_initialized = true
+    }
+    if rt.errno_ea == 0u32 {
+        rt.errno_ea = vm.alloc_main(16u32, 16u32)
+        if rt.errno_ea != 0u32 {
+            vm.write_u32(rt.errno_ea, 0u32)
+        }
+    }
+    if rt.ntoa_ea == 0u32 {
+        rt.ntoa_ea = vm.alloc_main(32u32, 16u32)
+    }
+    if rt.hostent_ea == 0u32 {
+        rt.hostent_ea = vm.alloc_main(320u32, 16u32)
+    }
+    rt.last_errno = 0
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.sys_net_finalize_network(mut rt: NetRuntime) -> i32 {
+    for i in 1u64..SYS_NET_MAX_SOCKETS {
+        rt.sockets[i] = NetSocketSlot.empty()
+    }
+    rt.sys_net_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.sys_net_errno_loc(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm) -> u32 {
+    if rt.errno_ea == 0u32 {
+        rt.errno_ea = vm.alloc_main(16u32, 16u32)
+        if rt.errno_ea != 0u32 {
+            vm.write_u32(rt.errno_ea, i32_to_u32_bits(rt.last_errno))
+        }
+    }
+    rt.errno_ea
+}
+
+pub fn NetRuntime.sys_net_bnet_socket(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, domain: i32, sock_type: i32, protocol: i32) -> i32 {
+    if !rt.sys_net_initialized {
+        let _ = rt.sys_net_initialize_network_ex(mut vm, 0u32)
+    }
+    if domain != SYS_NET_AF_INET.to_i32() {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EINVAL)
+    }
+    // fd 0 is reserved: titles treat 0 as "no socket".
+    for i in 1u64..SYS_NET_MAX_SOCKETS {
+        if !rt.sockets[i].in_use {
+            let slot = NetSocketSlot.empty()
+            slot.in_use = true
+            slot.domain = domain
+            slot.sock_type = sock_type
+            slot.protocol = protocol
+            rt.sockets[i] = move slot
+            return i.to_i32()
+        }
+    }
+    sys_net_fail(mut rt, mut vm, SYS_NET_ENOMEM)
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_bind(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, addr_ea: u32, addrlen: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    if addr_ea == 0u32 || addrlen < 8u32 {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EINVAL)
+    }
+    let port = vm.read_u16(addr_ea + 2u32)
+    let addr = vm.read_u32(addr_ea + 4u32)
+    let idx = s.to_u64()
+    rt.sockets[idx].local_addr = if addr == 0u32 { 0x7F000001u32 } else { addr }
+    rt.sockets[idx].local_port = if port == 0u16 { (49152u32 + s.to_u32()).to_u16() } else { port }
+    rt.sockets[idx].bound = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.sys_net_bnet_listen(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, _backlog: i32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    rt.sockets[s.to_u64()].listening = true
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_accept(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, _addr_ea: u32, _addrlen_ea: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    sys_net_fail(mut rt, mut vm, SYS_NET_EWOULDBLOCK)
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_connect(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, addr_ea: u32, addrlen: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    if addr_ea == 0u32 || addrlen < 8u32 {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EINVAL)
+    }
+    let port = vm.read_u16(addr_ea + 2u32)
+    let addr = vm.read_u32(addr_ea + 4u32)
+    let idx = s.to_u64()
+    if sys_net_is_localhost(addr) || rt.online_mode {
+        rt.sockets[idx].peer_addr = if addr == 0u32 { 0x7F000001u32 } else { addr }
+        rt.sockets[idx].peer_port = port
+        rt.sockets[idx].connected = true
+        return ps3_core.CELL_OK
+    }
+    if rt.sockets[idx].nonblocking {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EINPROGRESS)
+    }
+    sys_net_fail(mut rt, mut vm, SYS_NET_ENETUNREACH)
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_send(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, buf_ea: u32, len: u32, _flags: i32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    let idx = s.to_u64()
+    if !rt.sockets[idx].connected {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_ENOTCONN)
+    }
+    if buf_ea == 0u32 && len > 0u32 {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EINVAL)
+    }
+    // Loopback echo when connected to localhost so local socket tests work cleanly.
+    if sys_net_is_localhost(rt.sockets[idx].peer_addr) {
+        for i in 0u64..len.to_u64() {
+            rt.sockets[idx].rx_queue.push(vm.read_u8(buf_ea + i.to_u32()))
+        }
+        return len.to_i32()
+    }
+    sys_net_fail(mut rt, mut vm, SYS_NET_ECONNRESET)
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_sendto(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, buf_ea: u32, len: u32, _flags: i32, to_ea: u32, tolen: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    if to_ea == 0u32 || tolen < 8u32 {
+        return rt.sys_net_bnet_send(mut vm, s, buf_ea, len, _flags)
+    }
+    let dest = vm.read_u32(to_ea + 4u32)
+    if sys_net_is_localhost(dest) {
+        let idx = s.to_u64()
+        for i in 0u64..len.to_u64() {
+            rt.sockets[idx].rx_queue.push(vm.read_u8(buf_ea + i.to_u32()))
+        }
+        return len.to_i32()
+    }
+    sys_net_fail(mut rt, mut vm, SYS_NET_ENETUNREACH)
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_recv(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, buf_ea: u32, len: u32, flags: i32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    let idx = s.to_u64()
+    let avail = rt.sockets[idx].rx_queue.len()
+    if avail == 0u64 {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EWOULDBLOCK)
+    }
+    let take = if avail < len.to_u64() { avail } else { len.to_u64() }
+    for i in 0u64..take {
+        vm.write_u8(buf_ea + i.to_u32(), rt.sockets[idx].rx_queue[i])
+    }
+    if (flags & SYS_NET_MSG_PEEK) == 0 {
+        let remain = avail - take
+        let next_q = Vec.with_capacity<u8>(remain)
+        for i in take..avail {
+            next_q.push(rt.sockets[idx].rx_queue[i])
+        }
+        rt.sockets[idx].rx_queue = move next_q
+    }
+    take.to_i32()
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_recvfrom(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, buf_ea: u32, len: u32, flags: i32, from_ea: u32, fromlen_ea: u32) -> i32 {
+    let n = rt.sys_net_bnet_recv(mut vm, s, buf_ea, len, flags)
+    if n >= 0 {
+        let idx = s.to_u64()
+        let peer_addr = if rt.sockets[idx].peer_addr != 0u32 { rt.sockets[idx].peer_addr } else { 0x7F000001u32 }
+        let peer_port = rt.sockets[idx].peer_port
+        if from_ea != 0u32 {
+            vm.memset(from_ea, 0u8, 16u64)
+            vm.write_u8(from_ea, 16u8)
+            vm.write_u8(from_ea + 1u32, SYS_NET_AF_INET)
+            vm.write_u16(from_ea + 2u32, peer_port)
+            vm.write_u32(from_ea + 4u32, peer_addr)
+        }
+        if fromlen_ea != 0u32 {
+            vm.write_u32(fromlen_ea, 16u32)
+        }
+    }
+    n
+}
+
+pub fn NetRuntime.sys_net_bnet_shutdown(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, _how: i32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    rt.sockets[s.to_u64()].connected = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.sys_net_bnet_close(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    rt.sockets[s.to_u64()] = NetSocketSlot.empty()
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.sys_net_bnet_setsockopt(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, level: i32, optname: i32, optval_ea: u32, optlen: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    let idx = s.to_u64()
+    if level == SYS_NET_SOL_SOCKET && optval_ea != 0u32 && optlen >= 4u32 {
+        let v = vm.read_u32(optval_ea)
+        match optname {
+            SYS_NET_SO_NBIO => rt.sockets[idx].nonblocking = v != 0u32,
+            SYS_NET_SO_REUSEADDR => rt.sockets[idx].reuse_addr = v != 0u32,
+            SYS_NET_SO_KEEPALIVE => rt.sockets[idx].keep_alive = v != 0u32,
+            SYS_NET_SO_BROADCAST => rt.sockets[idx].broadcast = v != 0u32,
+            SYS_NET_SO_SNDBUF => rt.sockets[idx].snd_buf = v,
+            SYS_NET_SO_RCVBUF => rt.sockets[idx].rcv_buf = v,
+            SYS_NET_SO_SNDTIMEO => rt.sockets[idx].snd_timeo_us = v,
+            SYS_NET_SO_RCVTIMEO => rt.sockets[idx].rcv_timeo_us = v,
+            _ => (),
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.sys_net_bnet_getsockopt(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, level: i32, optname: i32, optval_ea: u32, optlen_ea: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    if optval_ea == 0u32 || optlen_ea == 0u32 {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EINVAL)
+    }
+    let idx = s.to_u64()
+    if level == SYS_NET_SOL_SOCKET {
+        let out: u32 = match optname {
+            SYS_NET_SO_NBIO => if rt.sockets[idx].nonblocking { 1u32 } else { 0u32 },
+            SYS_NET_SO_REUSEADDR => if rt.sockets[idx].reuse_addr { 1u32 } else { 0u32 },
+            SYS_NET_SO_KEEPALIVE => if rt.sockets[idx].keep_alive { 1u32 } else { 0u32 },
+            SYS_NET_SO_BROADCAST => if rt.sockets[idx].broadcast { 1u32 } else { 0u32 },
+            SYS_NET_SO_SNDBUF => rt.sockets[idx].snd_buf,
+            SYS_NET_SO_RCVBUF => rt.sockets[idx].rcv_buf,
+            SYS_NET_SO_ERROR => i32_to_u32_bits(rt.sockets[idx].last_error),
+            SYS_NET_SO_TYPE => i32_to_u32_bits(rt.sockets[idx].sock_type),
+            _ => 0u32,
+        }
+        vm.write_u32(optval_ea, out)
+        vm.write_u32(optlen_ea, 4u32)
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+priv fn write_sockaddr_guest(mut vm: ps3_vm.GuestVm, addr_ea: u32, len_ea: u32, ip: u32, port: u16) {
+    if addr_ea != 0u32 {
+        vm.memset(addr_ea, 0u8, 16u64)
+        vm.write_u8(addr_ea, 16u8)
+        vm.write_u8(addr_ea + 1u32, SYS_NET_AF_INET)
+        vm.write_u16(addr_ea + 2u32, port)
+        vm.write_u32(addr_ea + 4u32, ip)
+    }
+    if len_ea != 0u32 {
+        vm.write_u32(len_ea, 16u32)
+    }
+}
+
+pub fn NetRuntime.sys_net_bnet_getsockname(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, addr_ea: u32, len_ea: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    let idx = s.to_u64()
+    write_sockaddr_guest(mut vm, addr_ea, len_ea, rt.sockets[idx].local_addr, rt.sockets[idx].local_port)
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.sys_net_bnet_getpeername(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, s: i32, addr_ea: u32, len_ea: u32) -> i32 {
+    if !sys_net_valid_fd(rt, s) {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_EBADF)
+    }
+    let idx = s.to_u64()
+    if !rt.sockets[idx].connected {
+        return sys_net_fail(mut rt, mut vm, SYS_NET_ENOTCONN)
+    }
+    write_sockaddr_guest(mut vm, addr_ea, len_ea, rt.sockets[idx].peer_addr, rt.sockets[idx].peer_port)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_poll(rt: NetRuntime, mut vm: ps3_vm.GuestVm, fds_ea: u32, nfds: u32, _timeout_ms: i32) -> i32 {
+    if nfds == 0u32 || fds_ea == 0u32 { return 0 }
+    let ready: i32 = 0
+    for i in 0u64..nfds.to_u64() {
+        let entry_ea = fds_ea + (i * 8u64).to_u32()
+        let fd = vm.read_u32(entry_ea).to_i32()
+        let events = vm.read_u16(entry_ea + 4u32).to_i16()
+        let revents: i16 = 0
+        if !sys_net_valid_fd(rt, fd) {
+            revents = SYS_NET_POLLNVAL
+        } else {
+            let idx = fd.to_u64()
+            if (events & SYS_NET_POLLIN) != 0 && rt.sockets[idx].rx_queue.len() > 0u64 {
+                revents = revents | SYS_NET_POLLIN
+            }
+            if (events & SYS_NET_POLLOUT) != 0 && rt.sockets[idx].connected {
+                revents = revents | SYS_NET_POLLOUT
+            }
+        }
+        vm.write_u16(entry_ea + 6u32, revents.to_u16())
+        if revents != 0 {
+            ready = ready + 1
+        }
+    }
+    ready
+}
+
+pub fn NetRuntime.sys_net_bnet_select(_rt: NetRuntime, _nfds: i32, _readfds_ea: u32, _writefds_ea: u32, _exceptfds_ea: u32, _timeout_ea: u32) -> i32 {
+    0
+}
+
+pub fn NetRuntime.sys_net_bnet_inet_aton(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, cp_ea: u32, inp_ea: u32) -> i32 {
+    if cp_ea == 0u32 { return 0 }
+    let s = vm.read_cstr(cp_ea, 64u64)
+    match parse_ipv4(s) {
+        .Some(ip) => {
+            if inp_ea != 0u32 {
+                vm.write_u32(inp_ea, ip)
+            }
+            1
+        }
+        .None => 0,
+    }
+}
+
+pub fn NetRuntime.sys_net_bnet_inet_addr(_rt: NetRuntime, vm: ps3_vm.GuestVm, cp_ea: u32) -> u32 {
+    if cp_ea == 0u32 { return 0xFFFFFFFFu32 }
+    let s = vm.read_cstr(cp_ea, 64u64)
+    parse_ipv4(s) ?? 0xFFFFFFFFu32
+}
+
+pub fn NetRuntime.sys_net_bnet_inet_ntoa(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, addr: u32) -> u32 {
+    if rt.ntoa_ea == 0u32 {
+        rt.ntoa_ea = vm.alloc_main(32u32, 16u32)
+    }
+    if rt.ntoa_ea != 0u32 {
+        write_fixed_cstr(mut vm, rt.ntoa_ea, format_ipv4(addr), 32u64)
+    }
+    rt.ntoa_ea
+}
+
+@overflow(wrap)
+pub fn NetRuntime.sys_net_bnet_gethostbyname(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, name_ea: u32) -> u32 {
+    if name_ea == 0u32 { return 0u32 }
+    let name = vm.read_cstr(name_ea, 255u64)
+    let resolved: Option<u32> = if str_eq_ascii_ci(name, "localhost") {
+        .Some(0x7F000001u32)
+    } else {
+        parse_ipv4(name)
+    }
+    let .Some(ip) = resolved else { return 0u32 }
+    if rt.hostent_ea == 0u32 {
+        rt.hostent_ea = vm.alloc_main(320u32, 16u32)
+    }
+    let base = rt.hostent_ea
+    if base == 0u32 { return 0u32 }
+    vm.memset(base, 0u8, 320u64)
+    let aliases_ea = base + 32u32
+    let addr_list_ea = base + 40u32
+    let addr_ea = base + 48u32
+    let hname_ea = base + 64u32
+    write_fixed_cstr(mut vm, hname_ea, name, 256u64)
+    vm.write_u32(addr_ea, ip)
+    vm.write_u32(addr_list_ea, addr_ea)
+    vm.write_u32(addr_list_ea + 4u32, 0u32)
+    vm.write_u32(aliases_ea, 0u32)
+    vm.write_u32(base + 0u32, hname_ea)
+    vm.write_u32(base + 4u32, aliases_ea)
+    vm.write_u32(base + 8u32, SYS_NET_AF_INET.to_u32())
+    vm.write_u32(base + 12u32, 4u32)
+    vm.write_u32(base + 16u32, addr_list_ea)
+    base
+}
+
+// ============================================================================
+// cellNet (High-Level Init & DNS Resolver)
+// ============================================================================
+
+pub fn NetRuntime.cell_net_initialize(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm) -> i32 {
+    if rt.net_initialized {
+        return CELL_NET_ERROR_ALREADY_INITIALIZED
+    }
+    if !rt.sys_net_initialized {
+        let _ = rt.sys_net_initialize_network_ex(mut vm, 0u32)
+    }
+    for i in 0u64..CELL_NET_MAX_RESOLVERS {
+        rt.resolvers[i] = ResolverSlot {}
+    }
+    rt.net_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_net_finalize(mut rt: NetRuntime) -> i32 {
+    if !rt.net_initialized {
+        return CELL_NET_ERROR_NOT_INITIALIZED
+    }
+    rt.net_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_net_resolver_create(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, resolver_id_ea: u32) -> i32 {
+    if resolver_id_ea == 0u32 {
+        return CELL_NET_ERROR_INVALID_ARG
+    }
+    for i in 0u64..CELL_NET_MAX_RESOLVERS {
+        if !rt.resolvers[i].in_use {
+            rt.resolvers[i] = ResolverSlot { in_use: true, resolved_addr: 0u32, done: false }
+            vm.write_u32(resolver_id_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_NET_ERROR_NO_MEMORY
+}
+
+pub fn NetRuntime.cell_net_resolver_destroy(mut rt: NetRuntime, resolver_id: u32) -> i32 {
+    let idx = resolver_id.to_u64()
+    if idx >= CELL_NET_MAX_RESOLVERS || !rt.resolvers[idx].in_use {
+        return CELL_NET_ERROR_INVALID_ARG
+    }
+    rt.resolvers[idx] = ResolverSlot {}
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_net_resolver_start_asyn_dns(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, resolver_id: u32, hostname: str, addr_ea: u32, _timeout: u32) -> i32 {
+    let idx = resolver_id.to_u64()
+    if idx >= CELL_NET_MAX_RESOLVERS || !rt.resolvers[idx].in_use || addr_ea == 0u32 {
+        return CELL_NET_ERROR_INVALID_ARG
+    }
+    let resolved: Option<u32> = if str_eq_ascii_ci(hostname, "localhost") {
+        .Some(0x7F000001u32)
+    } else {
+        parse_ipv4(hostname)
+    }
+    match resolved {
+        .Some(ip) => {
+            vm.write_u32(addr_ea, ip)
+            rt.resolvers[idx].resolved_addr = ip
+            rt.resolvers[idx].done = true
+            ps3_core.CELL_OK
+        }
+        .None => {
+            rt.resolvers[idx].done = true
+            CELL_NET_ERROR_INVALID_ARG
+        }
+    }
+}
+
+pub fn NetRuntime.cell_net_resolver_poll_dns(rt: NetRuntime, mut vm: ps3_vm.GuestVm, resolver_id: u32, result_ea: u32) -> i32 {
+    let idx = resolver_id.to_u64()
+    if idx >= CELL_NET_MAX_RESOLVERS || !rt.resolvers[idx].in_use {
+        return CELL_NET_ERROR_INVALID_ARG
+    }
+    if result_ea != 0u32 {
+        vm.write_u32(result_ea, if rt.resolvers[idx].done { 0u32 } else { 1u32 })
+    }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellNetCtl (Connection State, Info, NAT, Handlers, NetStartDialog)
+// ============================================================================
+
+pub fn NetRuntime.cell_net_ctl_init(mut rt: NetRuntime) -> i32 {
+    if rt.netctl_initialized {
+        return CELL_NET_CTL_ERROR_NOT_TERMINATED
+    }
+    for i in 0u64..CELL_NET_CTL_HANDLER_MAX {
+        rt.netctl_handlers[i] = NetCtlHandlerSlot {}
+    }
+    rt.netctl_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_net_ctl_term(mut rt: NetRuntime) {
+    for i in 0u64..CELL_NET_CTL_HANDLER_MAX {
+        rt.netctl_handlers[i] = NetCtlHandlerSlot {}
+    }
+    rt.netctl_initialized = false
+}
+
+pub fn NetRuntime.cell_net_ctl_get_state(rt: NetRuntime, mut vm: ps3_vm.GuestVm, state_ea: u32) -> i32 {
+    if !rt.netctl_initialized {
+        return CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    }
+    if state_ea == 0u32 {
+        return CELL_NET_CTL_ERROR_INVALID_ADDR
+    }
+    if !rt.online_mode {
+        // Matches ps3recomp: write Disconnected AND fail so polling loops take offline path.
+        vm.write_u32(state_ea, CELL_NET_CTL_STATE_DISCONNECTED.to_u32())
+        return CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    }
+    vm.write_u32(state_ea, CELL_NET_CTL_STATE_IP_OBTAINED.to_u32())
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NetRuntime.cell_net_ctl_get_info(rt: NetRuntime, mut vm: ps3_vm.GuestVm, code: i32, info_ea: u32) -> i32 {
+    if !rt.netctl_initialized {
+        return CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    }
+    if info_ea == 0u32 {
+        return CELL_NET_CTL_ERROR_INVALID_ADDR
+    }
+    vm.memset(info_ea, 0u8, CELL_NET_CTL_INFO_SIZE)
+    match code {
+        CELL_NET_CTL_INFO_DEVICE => vm.write_u32(info_ea, CELL_NET_CTL_DEVICE_WIRED),
+        CELL_NET_CTL_INFO_ETHER_ADDR => {
+            // Sony OUI 00:04:1F:AB:CD:EF
+            vm.write_u8(info_ea + 0u32, 0x00u8)
+            vm.write_u8(info_ea + 1u32, 0x04u8)
+            vm.write_u8(info_ea + 2u32, 0x1Fu8)
+            vm.write_u8(info_ea + 3u32, 0xABu8)
+            vm.write_u8(info_ea + 4u32, 0xCDu8)
+            vm.write_u8(info_ea + 5u32, 0xEFu8)
+        }
+        CELL_NET_CTL_INFO_MTU => vm.write_u32(info_ea, 1500u32),
+        CELL_NET_CTL_INFO_LINK => vm.write_u32(info_ea, if rt.online_mode { CELL_NET_CTL_LINK_CONNECTED } else { CELL_NET_CTL_LINK_DISCONNECTED }),
+        CELL_NET_CTL_INFO_LINK_TYPE => vm.write_u32(info_ea, CELL_NET_CTL_LINK_TYPE_1000BASE_FULL),
+        CELL_NET_CTL_INFO_BSSID => (),
+        CELL_NET_CTL_INFO_SSID => (),
+        CELL_NET_CTL_INFO_WLAN_SECURITY => vm.write_u32(info_ea, 0u32),
+        CELL_NET_CTL_INFO_8021X_TYPE => vm.write_u32(info_ea, 0u32),
+        CELL_NET_CTL_INFO_8021X_AUTH_NAME => (),
+        CELL_NET_CTL_INFO_RSSI => vm.write_u8(info_ea, 0u8),
+        CELL_NET_CTL_INFO_CHANNEL => vm.write_u8(info_ea, 0u8),
+        CELL_NET_CTL_INFO_IP_CONFIG => vm.write_u32(info_ea, 0u32), // DHCP
+        CELL_NET_CTL_INFO_DHCP_HOSTNAME => write_fixed_cstr(mut vm, info_ea, "ps3-blood", 256u64),
+        CELL_NET_CTL_INFO_PPPOE_AUTH_NAME => (),
+        CELL_NET_CTL_INFO_IP_ADDRESS => write_fixed_cstr(mut vm, info_ea, rt.local_ip, 16u64),
+        CELL_NET_CTL_INFO_NETMASK => write_fixed_cstr(mut vm, info_ea, rt.netmask, 16u64),
+        CELL_NET_CTL_INFO_DEFAULT_ROUTE => write_fixed_cstr(mut vm, info_ea, rt.default_route, 16u64),
+        CELL_NET_CTL_INFO_PRIMARY_DNS => write_fixed_cstr(mut vm, info_ea, rt.primary_dns, 16u64),
+        CELL_NET_CTL_INFO_SECONDARY_DNS => write_fixed_cstr(mut vm, info_ea, rt.secondary_dns, 16u64),
+        CELL_NET_CTL_INFO_HTTP_PROXY_CONFIG => vm.write_u32(info_ea, 0u32), // disabled
+        CELL_NET_CTL_INFO_HTTP_PROXY_SERVER => (),
+        CELL_NET_CTL_INFO_HTTP_PROXY_PORT => vm.write_u16(info_ea, 0u16),
+        CELL_NET_CTL_INFO_UPNP_CONFIG => vm.write_u32(info_ea, 1u32), // enabled
+        _ => return CELL_NET_CTL_ERROR_INVALID_CODE,
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NetRuntime.cell_net_ctl_get_nat_info(rt: NetRuntime, mut vm: ps3_vm.GuestVm, nat_info_ea: u32) -> i32 {
+    if !rt.netctl_initialized {
+        return CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    }
+    if nat_info_ea == 0u32 {
+        return CELL_NET_CTL_ERROR_INVALID_ADDR
+    }
+    // 20-byte CellNetCtlNatInfo layout verified against DWARF:
+    // size@0, upnp_status@4, stun_status@8, nat_type@12, mapped_addr@16
+    vm.write_u32(nat_info_ea + 0u32, CELL_NET_CTL_NATINFO_SIZE)
+    vm.write_u32(nat_info_ea + 4u32, 0u32)
+    vm.write_u32(nat_info_ea + 8u32, 0u32)
+    vm.write_u32(nat_info_ea + 12u32, CELL_NET_CTL_NATINFO_NAT_TYPE_2)
+    vm.write_u32(nat_info_ea + 16u32, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_net_ctl_add_handler(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, handler_ea: u32, arg_ea: u32, hid_ea: u32) -> i32 {
+    if !rt.netctl_initialized {
+        return CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    }
+    if handler_ea == 0u32 || hid_ea == 0u32 {
+        return CELL_NET_CTL_ERROR_INVALID_ADDR
+    }
+    for i in 0u64..CELL_NET_CTL_HANDLER_MAX {
+        if !rt.netctl_handlers[i].in_use {
+            rt.netctl_handlers[i] = NetCtlHandlerSlot { in_use: true, handler_ea, arg_ea }
+            vm.write_u32(hid_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_NET_CTL_ERROR_HANDLER_MAX
+}
+
+pub fn NetRuntime.cell_net_ctl_del_handler(mut rt: NetRuntime, hid: i32) -> i32 {
+    if !rt.netctl_initialized {
+        return CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    }
+    if hid < 0 || hid.to_u64() >= CELL_NET_CTL_HANDLER_MAX {
+        return CELL_NET_CTL_ERROR_INVALID_ID
+    }
+    let idx = hid.to_u64()
+    if !rt.netctl_handlers[idx].in_use {
+        return CELL_NET_CTL_ERROR_ID_NOT_FOUND
+    }
+    rt.netctl_handlers[idx] = NetCtlHandlerSlot {}
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_net_ctl_net_start_dialog_load_async(mut rt: NetRuntime, _param_ea: u32) -> i32 {
+    rt.netstart_events.push(CELL_SYSUTIL_NET_CTL_NETSTART_LOADED)
+    rt.netstart_events.push(CELL_SYSUTIL_NET_CTL_NETSTART_FINISHED)
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_net_ctl_net_start_dialog_abort_async(_rt: NetRuntime) -> i32 {
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NetRuntime.cell_net_ctl_net_start_dialog_unload_async(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, result_ea: u32) -> i32 {
+    if result_ea != 0u32 {
+        vm.write_u32(result_ea + 4u32, 0u32) // 0 = connected / OK
+    }
+    rt.netstart_events.push(CELL_SYSUTIL_NET_CTL_NETSTART_UNLOADED)
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellHttpUtil (Full RFC 3986 URI Parser, Builder, Percent-Codec, Base64)
+// ============================================================================
+
+priv fn is_valid_scheme_byte(c: u8, first: bool) -> bool {
+    if first {
+        return ascii_is_alpha(c)
+    }
+    ascii_is_alnum(c) || c == 43u8 || c == 45u8 || c == 46u8 // + - .
+}
+
+priv fn default_port_for_scheme(scheme: str) -> u32 {
+    if str_eq_ascii_ci(scheme, "https") || str_eq_ascii_ci(scheme, "wss") {
+        443u32
+    } else if str_eq_ascii_ci(scheme, "http") || str_eq_ascii_ci(scheme, "ws") {
+        80u32
+    } else if str_eq_ascii_ci(scheme, "ftp") {
+        21u32
+    } else {
+        0u32
+    }
+}
+
+// Full RFC 3986 URI parser supporting scheme, userinfo, IPv4/reg-name/IPv6
+// literal hosts, port validation (0..65535), path, query, and fragment.
+pub fn parse_uri_rfc3986(url: str) -> Result<HttpUri, i32> {
+    let raw: [u8] = url
+    if raw.len() == 0u64 {
+        return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+    }
+    let out = HttpUri.empty()
+    let pos: u64 = 0u64
+    let has_authority = false
+
+    // 1. Scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+    let colon_pos: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 58u8 { // ':'
+            colon_pos = .Some(i)
+            break
+        }
+        if c == 47u8 || c == 63u8 || c == 35u8 { // '/' '?' '#'
+            break
+        }
+    }
+    if colon_pos is .Some(cp) {
+        if cp == 0u64 {
+            return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+        }
+        for i in 0u64..cp {
+            if !is_valid_scheme_byte(raw[i], i == 0u64) {
+                return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+            }
+        }
+        out.scheme = str_to_ascii_lower(bytes_range_to_str(raw, 0u64, cp))
+        pos = cp + 1u64
+    }
+
+    // 2. Authority: "//" [ userinfo "@" ] host [ ":" port ]
+    if pos + 1u64 < raw.len() && raw[pos] == 47u8 && raw[pos + 1u64] == 47u8 {
+        has_authority = true
+        pos = pos + 2u64
+        let auth_end = pos
+        while auth_end < raw.len() && raw[auth_end] != 47u8 && raw[auth_end] != 63u8 && raw[auth_end] != 35u8 {
+            auth_end = auth_end + 1u64
+        }
+
+        // Split optional userinfo at the last '@' inside authority
+        let at_pos: Option<u64> = .None
+        for i in pos..auth_end {
+            if raw[i] == 64u8 { // '@'
+                at_pos = .Some(i)
+            }
+        }
+        let host_start = pos
+        if at_pos is .Some(ap) {
+            let user_colon: Option<u64> = .None
+            for i in pos..ap {
+                if raw[i] == 58u8 {
+                    user_colon = .Some(i)
+                    break
+                }
+            }
+            match user_colon {
+                .Some(uc) => {
+                    out.username = bytes_range_to_str(raw, pos, uc)
+                    out.password = bytes_range_to_str(raw, uc + 1u64, ap)
+                }
+                .None => {
+                    out.username = bytes_range_to_str(raw, pos, ap)
+                }
+            }
+            host_start = ap + 1u64
+        }
+
+        // Parse IPv6 literal "[...]" or regular hostname / IPv4
+        if host_start < auth_end && raw[host_start] == 91u8 { // '['
+            let close_bracket: Option<u64> = .None
+            for i in (host_start + 1u64)..auth_end {
+                if raw[i] == 93u8 { // ']'
+                    close_bracket = .Some(i)
+                    break
+                }
+            }
+            let .Some(cb) = close_bracket else {
+                return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+            }
+            if cb == host_start + 1u64 {
+                return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+            }
+            out.hostname = bytes_range_to_str(raw, host_start + 1u64, cb)
+            if cb + 1u64 < auth_end {
+                if raw[cb + 1u64] != 58u8 {
+                    return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+                }
+                let p_start = cb + 2u64
+                if p_start < auth_end {
+                    let .Some(p) = parse_u32_dec_slice(raw, p_start, auth_end) else {
+                        return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+                    }
+                    if p > 65535u32 {
+                        return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+                    }
+                    out.port = p
+                }
+            } else {
+                out.port = default_port_for_scheme(out.scheme)
+            }
+        } else {
+            let port_colon: Option<u64> = .None
+            for i in host_start..auth_end {
+                if raw[i] == 58u8 {
+                    port_colon = .Some(i)
+                }
+            }
+            match port_colon {
+                .Some(pc) => {
+                    out.hostname = bytes_range_to_str(raw, host_start, pc)
+                    let p_start = pc + 1u64
+                    if p_start < auth_end {
+                        let .Some(p) = parse_u32_dec_slice(raw, p_start, auth_end) else {
+                            return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+                        }
+                        if p > 65535u32 {
+                            return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+                        }
+                        out.port = p
+                    } else {
+                        out.port = default_port_for_scheme(out.scheme)
+                    }
+                }
+                .None => {
+                    out.hostname = bytes_range_to_str(raw, host_start, auth_end)
+                    out.port = default_port_for_scheme(out.scheme)
+                }
+            }
+        }
+        pos = auth_end
+    } else if out.scheme != "" {
+        out.port = default_port_for_scheme(out.scheme)
+    }
+
+    // 3. Path
+    if pos < raw.len() && raw[pos] != 63u8 && raw[pos] != 35u8 {
+        let path_end = pos
+        while path_end < raw.len() && raw[path_end] != 63u8 && raw[path_end] != 35u8 {
+            path_end = path_end + 1u64
+        }
+        out.path = bytes_range_to_str(raw, pos, path_end)
+        pos = path_end
+    } else if has_authority {
+        out.path = "/"
+    } else {
+        out.path = ""
+    }
+
+    // 4. Query
+    if pos < raw.len() && raw[pos] == 63u8 { // '?'
+        pos = pos + 1u64
+        let q_end = pos
+        while q_end < raw.len() && raw[q_end] != 35u8 {
+            q_end = q_end + 1u64
+        }
+        out.query = bytes_range_to_str(raw, pos, q_end)
+        pos = q_end
+    }
+
+    // 5. Fragment
+    if pos < raw.len() && raw[pos] == 35u8 { // '#'
+        pos = pos + 1u64
+        out.fragment = bytes_range_to_str(raw, pos, raw.len())
+    }
+
+    .Ok(move out)
+}
+
+pub fn build_uri_rfc3986(uri: HttpUri) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    let scheme = if uri.scheme != "" { uri.scheme } else { "http" }
+    b.push_str(scheme)
+    b.push_str("://")
+    if uri.username != "" {
+        b.push_str(uri.username)
+        if uri.password != "" {
+            b.push_byte(58u8)
+            b.push_str(uri.password)
+        }
+        b.push_byte(64u8)
+    }
+    let is_ipv6 = false
+    let hraw: [u8] = uri.hostname
+    for i in 0u64..hraw.len() {
+        if hraw[i] == 58u8 {
+            is_ipv6 = true
+            break
+        }
+    }
+    if is_ipv6 {
+        b.push_byte(91u8)
+        b.push_str(uri.hostname)
+        b.push_byte(93u8)
+    } else {
+        b.push_str(uri.hostname)
+    }
+    let def_port = default_port_for_scheme(scheme)
+    if uri.port != 0u32 && uri.port != def_port {
+        b.push_byte(58u8)
+        push_u32_dec(mut b, uri.port)
+    }
+    if uri.path != "" {
+        b.push_str(uri.path)
+    } else {
+        b.push_byte(47u8)
+    }
+    if uri.query != "" {
+        b.push_byte(63u8)
+        b.push_str(uri.query)
+    }
+    if uri.fragment != "" {
+        b.push_byte(35u8)
+        b.push_str(uri.fragment)
+    }
+    b.into_str_lossy()
+}
+
+pub fn NetRuntime.cell_http_util_parse_uri(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, uri_ea: u32, url_ea: u32, _pool_ea: u32, _pool_size: u32, required_ea: u32) -> i32 {
+    if uri_ea == 0u32 || url_ea == 0u32 {
+        return CELL_HTTP_UTIL_ERROR_INVALID_PARAM
+    }
+    let url = vm.read_cstr(url_ea, 2048u64)
+    let .Ok(parsed) = parse_uri_rfc3986(url) else {
+        return CELL_HTTP_UTIL_ERROR_PARSE_FAILED
+    }
+    write_fixed_cstr(mut vm, uri_ea + HTTP_UTIL_URI_OFF_SCHEME, parsed.scheme, 16u64)
+    write_fixed_cstr(mut vm, uri_ea + HTTP_UTIL_URI_OFF_HOST, parsed.hostname, 256u64)
+    write_fixed_cstr(mut vm, uri_ea + HTTP_UTIL_URI_OFF_PATH, parsed.path, 1024u64)
+    write_fixed_cstr(mut vm, uri_ea + HTTP_UTIL_URI_OFF_QUERY, parsed.query, 1024u64)
+    write_fixed_cstr(mut vm, uri_ea + HTTP_UTIL_URI_OFF_FRAGMENT, parsed.fragment, 256u64)
+    write_fixed_cstr(mut vm, uri_ea + HTTP_UTIL_URI_OFF_USER, parsed.username, 64u64)
+    write_fixed_cstr(mut vm, uri_ea + HTTP_UTIL_URI_OFF_PASS, parsed.password, 64u64)
+    vm.write_u32(uri_ea + HTTP_UTIL_URI_OFF_PORT, parsed.port)
+    if required_ea != 0u32 {
+        vm.write_u32(required_ea, 2708u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_util_build_uri(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, url_buf_ea: u32, url_buf_size: u32, uri_ea: u32, written_ea: u32) -> i32 {
+    if url_buf_ea == 0u32 || uri_ea == 0u32 {
+        return CELL_HTTP_UTIL_ERROR_INVALID_PARAM
+    }
+    let u = HttpUri {
+        scheme: vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_SCHEME, 16u64),
+        hostname: vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_HOST, 256u64),
+        path: vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_PATH, 1024u64),
+        query: vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_QUERY, 1024u64),
+        fragment: vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_FRAGMENT, 256u64),
+        username: vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_USER, 64u64),
+        password: vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_PASS, 64u64),
+        port: vm.read_u32(uri_ea + HTTP_UTIL_URI_OFF_PORT),
+    }
+    let built = build_uri_rfc3986(u)
+    let raw: [u8] = built
+    if raw.len() >= url_buf_size.to_u64() {
+        return CELL_HTTP_UTIL_ERROR_NO_BUFFER
+    }
+    vm.write_cstr(url_buf_ea, built)
+    if written_ea != 0u32 {
+        vm.write_u32(written_ea, raw.len().to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn http_escape_uri_bytes(src: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(src.len() * 3u64)
+    for i in 0u64..src.len() {
+        let c = src[i]
+        if is_rfc3986_unreserved(c) {
+            b.push_byte(c)
+        } else {
+            b.push_byte(37u8) // '%'
+            b.push_byte(hex_upper_char(c >> 4u8))
+            b.push_byte(hex_upper_char(c & 0xFu8))
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn http_unescape_uri_bytes(src: str) -> Vec<u8> {
+    let raw: [u8] = src
+    let out = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 37u8 && i + 2u64 < raw.len() {
+            let hi = hex_digit_val(raw[i + 1u64])
+            let lo = hex_digit_val(raw[i + 2u64])
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo).to_u8())
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push(raw[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn http_form_url_encode(key: str, value: str) -> str {
+    let k: [u8] = key
+    let v: [u8] = value
+    let b = std.bytes.Bytes.new()
+    b.push_str(http_escape_uri_bytes(k))
+    b.push_byte(61u8) // '='
+    b.push_str(http_escape_uri_bytes(v))
+    b.into_str_lossy()
+}
+
+priv fn b64_enc_char(v: u32) -> u8 {
+    let idx = v & 63u32
+    if idx < 26u32 { (65u32 + idx).to_u8() }
+    else if idx < 52u32 { (97u32 + (idx - 26u32)).to_u8() }
+    else if idx < 62u32 { (48u32 + (idx - 52u32)).to_u8() }
+    else if idx == 62u32 { 43u8 } // '+'
+    else { 47u8 } // '/'
+}
+
+priv fn b64_dec_char(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8).to_i32() }
+    if c >= 97u8 && c <= 122u8 { return (c - 97u8 + 26u8).to_i32() }
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8 + 52u8).to_i32() }
+    if c == 43u8 { return 62 }
+    if c == 47u8 { return 63 }
+    -1
+}
+
+@overflow(wrap)
+pub fn http_base64_encode(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(((data.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let n = data[i].to_u32() << 16u32
+        if i + 1u64 < data.len() { n = n | (data[i + 1u64].to_u32() << 8u32) }
+        if i + 2u64 < data.len() { n = n | data[i + 2u64].to_u32() }
+        b.push_byte(b64_enc_char(n >> 18u32))
+        b.push_byte(b64_enc_char(n >> 12u32))
+        b.push_byte(if i + 1u64 < data.len() { b64_enc_char(n >> 6u32) } else { 61u8 })
+        b.push_byte(if i + 2u64 < data.len() { b64_enc_char(n) } else { 61u8 })
+        i = i + 3u64
+    }
+    b.into_str_lossy()
+}
+
+@overflow(wrap)
+pub fn http_base64_decode(encoded: str) -> Result<Vec<u8>, i32> {
+    let raw: [u8] = encoded
+    let out = Vec.with_capacity<u8>((raw.len() / 4u64) * 3u64 + 3u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let a = b64_dec_char(raw[i])
+        let b = if i + 1u64 < raw.len() { b64_dec_char(raw[i + 1u64]) } else { -1 }
+        let c = if i + 2u64 < raw.len() { b64_dec_char(raw[i + 2u64]) } else { -1 }
+        let d = if i + 3u64 < raw.len() { b64_dec_char(raw[i + 3u64]) } else { -1 }
+        if a < 0 || b < 0 {
+            return .Err(CELL_HTTP_UTIL_ERROR_PARSE_FAILED)
+        }
+        let triple = (a.to_u32() << 18u32) | (b.to_u32() << 12u32)
+        if c >= 0 { triple = triple | (c.to_u32() << 6u32) }
+        if d >= 0 { triple = triple | d.to_u32() }
+        out.push(((triple >> 16u32) & 0xFFu32).to_u8())
+        if c >= 0 { out.push(((triple >> 8u32) & 0xFFu32).to_u8()) }
+        if d >= 0 { out.push((triple & 0xFFu32).to_u8()) }
+        i = i + 4u64
+    }
+    .Ok(move out)
+}
+
+pub fn NetRuntime.cell_http_util_escape_uri(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, out_size: u32, src_ea: u32, src_size: u32, written_ea: u32) -> i32 {
+    if out_ea == 0u32 || src_ea == 0u32 {
+        return CELL_HTTP_UTIL_ERROR_INVALID_PARAM
+    }
+    let src = vm.read_bytes(src_ea, src_size.to_u64())
+    let esc = http_escape_uri_bytes(src.view_of())
+    let raw: [u8] = esc
+    if raw.len() > out_size.to_u64() {
+        return CELL_HTTP_UTIL_ERROR_NO_BUFFER
+    }
+    vm.write_bytes(out_ea, raw)
+    if raw.len() < out_size.to_u64() {
+        vm.write_u8(out_ea + raw.len().to_u32(), 0u8)
+    }
+    if written_ea != 0u32 {
+        vm.write_u32(written_ea, raw.len().to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_util_unescape_uri(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, out_size: u32, src_ea: u32, required_ea: u32) -> i32 {
+    if src_ea == 0u32 || (out_ea == 0u32 && required_ea == 0u32) {
+        return CELL_HTTP_UTIL_ERROR_INVALID_PARAM
+    }
+    let src = vm.read_cstr(src_ea, 4096u64)
+    let dec = http_unescape_uri_bytes(src)
+    if out_ea != 0u32 {
+        if dec.len() > out_size.to_u64() {
+            return CELL_HTTP_UTIL_ERROR_NO_BUFFER
+        }
+        vm.write_bytes(out_ea, dec.view_of())
+    }
+    if required_ea != 0u32 {
+        vm.write_u32(required_ea, dec.len().to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_util_form_url_encode(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, out_size: u32, key_ea: u32, val_ea: u32, written_ea: u32) -> i32 {
+    if out_ea == 0u32 || key_ea == 0u32 || val_ea == 0u32 {
+        return CELL_HTTP_UTIL_ERROR_INVALID_PARAM
+    }
+    let key = vm.read_cstr(key_ea, 1024u64)
+    let val = vm.read_cstr(val_ea, 1024u64)
+    let enc = http_form_url_encode(key, val)
+    let raw: [u8] = enc
+    if raw.len() > out_size.to_u64() {
+        return CELL_HTTP_UTIL_ERROR_NO_BUFFER
+    }
+    vm.write_bytes(out_ea, raw)
+    if raw.len() < out_size.to_u64() {
+        vm.write_u8(out_ea + raw.len().to_u32(), 0u8)
+    }
+    if written_ea != 0u32 {
+        vm.write_u32(written_ea, raw.len().to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_util_base64_encode(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, out_size: u32, data_ea: u32, data_size: u32, written_ea: u32) -> i32 {
+    if out_ea == 0u32 || data_ea == 0u32 {
+        return CELL_HTTP_UTIL_ERROR_INVALID_PARAM
+    }
+    let data = vm.read_bytes(data_ea, data_size.to_u64())
+    let enc = http_base64_encode(data.view_of())
+    let raw: [u8] = enc
+    if raw.len() >= out_size.to_u64() {
+        return CELL_HTTP_UTIL_ERROR_NO_BUFFER
+    }
+    vm.write_cstr(out_ea, enc)
+    if written_ea != 0u32 {
+        vm.write_u32(written_ea, raw.len().to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_util_base64_decode(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, out_size: u32, enc_ea: u32, enc_len: u32, written_ea: u32) -> i32 {
+    if out_ea == 0u32 || enc_ea == 0u32 {
+        return CELL_HTTP_UTIL_ERROR_INVALID_PARAM
+    }
+    let raw = vm.read_bytes(enc_ea, enc_len.to_u64())
+    let enc = bytes_range_to_str(raw.view_of(), 0u64, raw.len())
+    let .Ok(dec) = http_base64_decode(enc) else {
+        return CELL_HTTP_UTIL_ERROR_PARSE_FAILED
+    }
+    if dec.len() > out_size.to_u64() {
+        return CELL_HTTP_UTIL_ERROR_NO_BUFFER
+    }
+    vm.write_bytes(out_ea, dec.view_of())
+    if written_ea != 0u32 {
+        vm.write_u32(written_ea, dec.len().to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellHttp (Clients, Transactions, Headers, Timeouts, UriParse, Mock Recv)
+// ============================================================================
+
+pub fn NetRuntime.cell_http_init(mut rt: NetRuntime, _pool_ea: u32, _pool_size: u32) -> i32 {
+    if rt.http_initialized {
+        return CELL_HTTP_ERROR_ALREADY_INITIALIZED
+    }
+    for i in 0u64..CELL_HTTP_MAX_CLIENTS {
+        rt.http_clients[i] = HttpClientSlot {}
+    }
+    for i in 0u64..CELL_HTTP_MAX_TRANSACTIONS {
+        rt.http_transactions[i] = HttpTransSlot.empty()
+    }
+    rt.http_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_end(mut rt: NetRuntime) -> i32 {
+    if !rt.http_initialized {
+        return CELL_HTTP_ERROR_NOT_INITIALIZED
+    }
+    for i in 0u64..CELL_HTTP_MAX_CLIENTS {
+        rt.http_clients[i] = HttpClientSlot {}
+    }
+    for i in 0u64..CELL_HTTP_MAX_TRANSACTIONS {
+        rt.http_transactions[i] = HttpTransSlot.empty()
+    }
+    rt.http_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_uri_parse(rt: NetRuntime, mut vm: ps3_vm.GuestVm, uri_ea: u32, url_ea: u32, pool_ea: u32, pool_size: u32, required_ea: u32) -> i32 {
+    rt.cell_http_util_parse_uri(mut vm, uri_ea, url_ea, pool_ea, pool_size, required_ea)
+}
+
+pub fn NetRuntime.cell_http_create_client(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, client_id_ea: u32) -> i32 {
+    if !rt.http_initialized {
+        return CELL_HTTP_ERROR_NOT_INITIALIZED
+    }
+    if client_id_ea == 0u32 {
+        return CELL_HTTP_ERROR_INVALID_PARAMETER
+    }
+    for i in 0u64..CELL_HTTP_MAX_CLIENTS {
+        if !rt.http_clients[i].in_use {
+            rt.http_clients[i] = HttpClientSlot { in_use: true }
+            vm.write_u32(client_id_ea, (i + 1u64).to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_HTTP_ERROR_NO_MEMORY
+}
+
+pub fn NetRuntime.cell_http_destroy_client(mut rt: NetRuntime, client_id: u32) -> i32 {
+    if !rt.http_initialized {
+        return CELL_HTTP_ERROR_NOT_INITIALIZED
+    }
+    if client_id == 0u32 || client_id.to_u64() > CELL_HTTP_MAX_CLIENTS {
+        return CELL_HTTP_ERROR_INVALID_PARAMETER
+    }
+    let idx = (client_id - 1u32).to_u64()
+    if !rt.http_clients[idx].in_use {
+        return CELL_HTTP_ERROR_NOT_FOUND
+    }
+    for t in 0u64..CELL_HTTP_MAX_TRANSACTIONS {
+        if rt.http_transactions[t].in_use && rt.http_transactions[t].client_id == client_id {
+            rt.http_transactions[t] = HttpTransSlot.empty()
+        }
+    }
+    rt.http_clients[idx] = HttpClientSlot {}
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_create_transaction(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, trans_id_ea: u32, client_id: u32, method: str, move uri: HttpUri) -> i32 {
+    if !rt.http_initialized {
+        return CELL_HTTP_ERROR_NOT_INITIALIZED
+    }
+    if trans_id_ea == 0u32 || client_id == 0u32 || client_id.to_u64() > CELL_HTTP_MAX_CLIENTS {
+        return CELL_HTTP_ERROR_INVALID_PARAMETER
+    }
+    let cidx = (client_id - 1u32).to_u64()
+    if !rt.http_clients[cidx].in_use {
+        return CELL_HTTP_ERROR_NOT_FOUND
+    }
+    if uri.hostname == "" {
+        return CELL_HTTP_ERROR_INVALID_URL
+    }
+    for i in 0u64..CELL_HTTP_MAX_TRANSACTIONS {
+        if !rt.http_transactions[i].in_use {
+            let slot = HttpTransSlot.empty()
+            slot.in_use = true
+            slot.client_id = client_id
+            slot.method = if method != "" { method.clone() } else { "GET" }
+            slot.uri = move uri
+            slot.resolve_timeout = rt.http_clients[cidx].resolve_timeout
+            slot.connect_timeout = rt.http_clients[cidx].connect_timeout
+            slot.send_timeout = rt.http_clients[cidx].send_timeout
+            slot.recv_timeout = rt.http_clients[cidx].recv_timeout
+            rt.http_transactions[i] = move slot
+            vm.write_u32(trans_id_ea, (i + 1u64).to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_HTTP_ERROR_NO_MEMORY
+}
+
+priv fn http_valid_trans(rt: NetRuntime, trans_id: u32) -> Option<u64> {
+    if trans_id == 0u32 || trans_id.to_u64() > CELL_HTTP_MAX_TRANSACTIONS {
+        return .None
+    }
+    let idx = (trans_id - 1u32).to_u64()
+    if !rt.http_transactions[idx].in_use {
+        return .None
+    }
+    .Some(idx)
+}
+
+pub fn NetRuntime.cell_http_destroy_transaction(mut rt: NetRuntime, trans_id: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    rt.http_transactions[idx] = HttpTransSlot.empty()
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_send_request(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, trans_id: u32, buf_ea: u32, size: u32, sent_ea: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    if rt.http_transactions[idx].aborted { return CELL_HTTP_ERROR_ABORTED }
+    if buf_ea != 0u32 && size > 0u32 {
+        let body = vm.read_bytes(buf_ea, size.to_u64())
+        for i in 0u64..body.len() {
+            rt.http_transactions[idx].request_body.push(body[i])
+        }
+    }
+    if sent_ea != 0u32 {
+        vm.write_u32(sent_ea, size)
+    }
+    rt.http_transactions[idx].request_sent = true
+    let is_local = str_eq_ascii_ci(rt.http_transactions[idx].uri.hostname, "localhost")
+        || rt.http_transactions[idx].uri.hostname == "127.0.0.1"
+    if rt.mock_http_enabled && (is_local || rt.online_mode) {
+        rt.http_transactions[idx].status_code = rt.mock_http_status
+        rt.http_transactions[idx].content_length = rt.mock_http_body.len()
+        rt.http_transactions[idx].content_length_known = true
+        rt.http_transactions[idx].response_body.clear()
+        for i in 0u64..rt.mock_http_body.len() {
+            rt.http_transactions[idx].response_body.push(rt.mock_http_body[i])
+        }
+        rt.http_transactions[idx].response_cursor = 0u64
+        return ps3_core.CELL_OK
+    }
+    if !rt.online_mode && !is_local {
+        return CELL_HTTP_ERROR_CONNECTION_FAILED
+    }
+    CELL_HTTP_ERROR_CONNECTION_FAILED
+}
+
+pub fn NetRuntime.cell_http_recv_response(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, trans_id: u32, buf_ea: u32, size: u32, received_ea: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    if rt.http_transactions[idx].aborted { return CELL_HTTP_ERROR_ABORTED }
+    let total = rt.http_transactions[idx].response_body.len()
+    let cur = rt.http_transactions[idx].response_cursor
+    if cur >= total {
+        if received_ea != 0u32 { vm.write_u32(received_ea, 0u32) }
+        return ps3_core.CELL_OK
+    }
+    let rem = total - cur
+    let n = if rem < size.to_u64() { rem } else { size.to_u64() }
+    if buf_ea != 0u32 {
+        for i in 0u64..n {
+            vm.write_u8(buf_ea + i.to_u32(), rt.http_transactions[idx].response_body[cur + i])
+        }
+    }
+    rt.http_transactions[idx].response_cursor = cur + n
+    if received_ea != 0u32 {
+        vm.write_u32(received_ea, n.to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_get_response_content_length(rt: NetRuntime, mut vm: ps3_vm.GuestVm, trans_id: u32, len_ea: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    if len_ea == 0u32 { return CELL_HTTP_ERROR_INVALID_PARAMETER }
+    vm.write_u64(len_ea, if rt.http_transactions[idx].content_length_known { rt.http_transactions[idx].content_length } else { 0u64 })
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_get_status_code(rt: NetRuntime, mut vm: ps3_vm.GuestVm, trans_id: u32, code_ea: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    if code_ea == 0u32 { return CELL_HTTP_ERROR_INVALID_PARAMETER }
+    vm.write_u32(code_ea, i32_to_u32_bits(rt.http_transactions[idx].status_code))
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_set_resolve_timeout(mut rt: NetRuntime, trans_id: u32, usec: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    rt.http_transactions[idx].resolve_timeout = usec
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_set_connect_timeout(mut rt: NetRuntime, trans_id: u32, usec: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    rt.http_transactions[idx].connect_timeout = usec
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_set_send_timeout(mut rt: NetRuntime, trans_id: u32, usec: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    rt.http_transactions[idx].send_timeout = usec
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_set_recv_timeout(mut rt: NetRuntime, trans_id: u32, usec: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    rt.http_transactions[idx].recv_timeout = usec
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_set_request_content_length(mut rt: NetRuntime, trans_id: u32, length: u64) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    rt.http_transactions[idx].request_content_length = length
+    rt.http_transactions[idx].request_content_length_set = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_add_request_header(mut rt: NetRuntime, trans_id: u32, name: str, value: str) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    if name == "" { return CELL_HTTP_ERROR_INVALID_PARAMETER }
+    if rt.http_transactions[idx].headers.len() >= CELL_HTTP_MAX_CUSTOM_HEADERS {
+        return CELL_HTTP_ERROR_NO_MEMORY
+    }
+    rt.http_transactions[idx].headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_http_abort_transaction(mut rt: NetRuntime, trans_id: u32) -> i32 {
+    if !rt.http_initialized { return CELL_HTTP_ERROR_NOT_INITIALIZED }
+    let .Some(idx) = http_valid_trans(rt, trans_id) else { return CELL_HTTP_ERROR_NOT_FOUND }
+    rt.http_transactions[idx].aborted = true
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellHttps
+// ============================================================================
+
+pub fn NetRuntime.cell_https_init(mut rt: NetRuntime, _ca_cert_num: u32, _ca_list_ea: u32) -> i32 {
+    if rt.https_initialized {
+        return CELL_HTTPS_ERROR_ALREADY_INITIALIZED
+    }
+    for i in 0u64..CELL_HTTPS_MAX_HANDLES {
+        rt.https_slots[i] = HttpsSlot {}
+    }
+    rt.https_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_https_end(mut rt: NetRuntime) -> i32 {
+    if !rt.https_initialized {
+        return CELL_HTTPS_ERROR_NOT_INITIALIZED
+    }
+    rt.https_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.https_create_handle(mut rt: NetRuntime) -> Result<u32, i32> {
+    if !rt.https_initialized { return .Err(CELL_HTTPS_ERROR_NOT_INITIALIZED) }
+    for i in 0u64..CELL_HTTPS_MAX_HANDLES {
+        if !rt.https_slots[i].in_use {
+            rt.https_slots[i] = HttpsSlot { in_use: true }
+            return .Ok(i.to_u32())
+        }
+    }
+    .Err(CELL_HTTPS_ERROR_OUT_OF_MEMORY)
+}
+
+pub fn NetRuntime.cell_https_set_ca_cert(mut rt: NetRuntime, handle: u32, _cert_ea: u32, _cert_size: u32, cert_type: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_HTTPS_MAX_HANDLES || !rt.https_slots[idx].in_use {
+        return CELL_HTTPS_ERROR_INVALID_ARGUMENT
+    }
+    if cert_type != CELL_HTTPS_CERT_TYPE_X509 && cert_type != CELL_HTTPS_CERT_TYPE_PKCS12 {
+        return CELL_HTTPS_ERROR_INVALID_ARGUMENT
+    }
+    rt.https_slots[idx].has_ca_cert = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_https_set_client_cert(mut rt: NetRuntime, handle: u32, _cert_ea: u32, _cert_size: u32, _key_ea: u32, _key_size: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_HTTPS_MAX_HANDLES || !rt.https_slots[idx].in_use {
+        return CELL_HTTPS_ERROR_INVALID_ARGUMENT
+    }
+    rt.https_slots[idx].has_client_cert = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_https_clear_certs(mut rt: NetRuntime, handle: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_HTTPS_MAX_HANDLES || !rt.https_slots[idx].in_use {
+        return CELL_HTTPS_ERROR_INVALID_ARGUMENT
+    }
+    rt.https_slots[idx].has_ca_cert = false
+    rt.https_slots[idx].has_client_cert = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_https_set_verify_level(mut rt: NetRuntime, handle: u32, verify_peer: u32, verify_host: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_HTTPS_MAX_HANDLES || !rt.https_slots[idx].in_use {
+        return CELL_HTTPS_ERROR_INVALID_ARGUMENT
+    }
+    rt.https_slots[idx].verify_peer = verify_peer
+    rt.https_slots[idx].verify_host = verify_host
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_https_get_cert_info(rt: NetRuntime, mut vm: ps3_vm.GuestVm, handle: u32, info_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_HTTPS_MAX_HANDLES || !rt.https_slots[idx].in_use || info_ea == 0u32 {
+        return CELL_HTTPS_ERROR_INVALID_ARGUMENT
+    }
+    vm.memset(info_ea, 0u8, 36u64)
+    CELL_HTTPS_ERROR_NOT_SUPPORTED
+}
+
+// ============================================================================
+// cellSsl
+// ============================================================================
+
+pub fn NetRuntime.cell_ssl_init(mut rt: NetRuntime, _pool_ea: u32, _pool_size: u32) -> i32 {
+    if rt.ssl_initialized {
+        return CELL_SSL_ERROR_ALREADY_INITIALIZED
+    }
+    rt.ssl_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_ssl_end(mut rt: NetRuntime) -> i32 {
+    if !rt.ssl_initialized {
+        return CELL_SSL_ERROR_NOT_INITIALIZED
+    }
+    rt.ssl_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_ssl_certificate_loader(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, _flags: u64, _buf_ea: u32, _size: u32, required_ea: u32) -> i32 {
+    if required_ea != 0u32 {
+        vm.write_u32(required_ea, 0u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_ssl_cert_get_serial_number(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, _cert_id: u32, serial_ea: u32, serial_size_ea: u32) -> i32 {
+    if serial_ea == 0u32 || serial_size_ea == 0u32 {
+        return CELL_SSL_ERROR_INVALID_ARG
+    }
+    if vm.read_u32(serial_size_ea) >= 4u32 {
+        vm.write_u8(serial_ea + 0u32, 0x01u8)
+        vm.write_u8(serial_ea + 1u32, 0x00u8)
+        vm.write_u8(serial_ea + 2u32, 0x00u8)
+        vm.write_u8(serial_ea + 3u32, 0x01u8)
+        vm.write_u32(serial_size_ea, 4u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_ssl_cert_get_public_key(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, _cert_id: u32, _key_ea: u32, key_size_ea: u32) -> i32 {
+    if key_size_ea != 0u32 {
+        vm.write_u32(key_size_ea, 0u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_ssl_cert_get_not_before(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, _cert_id: u32, time_ea: u32) -> i32 {
+    if time_ea == 0u32 { return CELL_SSL_ERROR_INVALID_ARG }
+    vm.write_u64(time_ea, 0u64)
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_ssl_cert_get_not_after(_rt: NetRuntime, mut vm: ps3_vm.GuestVm, _cert_id: u32, time_ea: u32) -> i32 {
+    if time_ea == 0u32 { return CELL_SSL_ERROR_INVALID_ARG }
+    vm.write_u64(time_ea, 0xFFFFFFFFFFFFFFFFu64)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NetRuntime.cell_ssl_get_random_number(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, buf_ea: u32, size: u32) -> i32 {
+    if buf_ea == 0u32 || size == 0u32 {
+        return CELL_SSL_ERROR_INVALID_ARG
+    }
+    for i in 0u64..size.to_u64() {
+        rt.ssl_rng_state = splitmix64_next(rt.ssl_rng_state)
+        let mixed = splitmix64_mix(rt.ssl_rng_state)
+        vm.write_u8(buf_ea + i.to_u32(), (mixed & 0xFFu64).to_u8())
+    }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellRudp (Reliable UDP Offline Context Manager)
+// ============================================================================
+
+pub fn NetRuntime.cell_rudp_init(mut rt: NetRuntime, _max_contexts: u32) -> i32 {
+    if rt.rudp_initialized {
+        return CELL_RUDP_ERROR_ALREADY_INITIALIZED
+    }
+    for i in 0u64..CELL_RUDP_CTX_MAX {
+        rt.rudp_contexts[i] = RudpCtxSlot {}
+    }
+    rt.rudp_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_rudp_end(mut rt: NetRuntime) -> i32 {
+    rt.rudp_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_rudp_create_context(mut rt: NetRuntime, mut vm: ps3_vm.GuestVm, _opt_ea: u32, handler_ea: u32, arg_ea: u32, ctx_id_ea: u32) -> i32 {
+    if !rt.rudp_initialized { return CELL_RUDP_ERROR_NOT_INITIALIZED }
+    if ctx_id_ea == 0u32 { return CELL_RUDP_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..CELL_RUDP_CTX_MAX {
+        if !rt.rudp_contexts[i].in_use {
+            rt.rudp_contexts[i] = RudpCtxSlot {
+                in_use: true,
+                state: CELL_RUDP_STATE_IDLE,
+                local_port: 0u16,
+                handler_ea,
+                arg_ea,
+            }
+            vm.write_u32(ctx_id_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_RUDP_ERROR_OUT_OF_MEMORY
+}
+
+pub fn NetRuntime.cell_rudp_destroy_context(mut rt: NetRuntime, ctx_id: u32) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    rt.rudp_contexts[idx] = RudpCtxSlot {}
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_rudp_bind(mut rt: NetRuntime, ctx_id: u32, port: u16) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    rt.rudp_contexts[idx].local_port = port
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_rudp_connect(rt: NetRuntime, ctx_id: u32, _addr: u32, _port: u16) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    CELL_RUDP_ERROR_NOT_CONNECTED
+}
+
+pub fn NetRuntime.cell_rudp_close(mut rt: NetRuntime, ctx_id: u32) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    rt.rudp_contexts[idx].state = CELL_RUDP_STATE_IDLE
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_rudp_send(rt: NetRuntime, ctx_id: u32, _data_ea: u32, _size: u32) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    CELL_RUDP_ERROR_NOT_CONNECTED
+}
+
+pub fn NetRuntime.cell_rudp_recv(rt: NetRuntime, mut vm: ps3_vm.GuestVm, ctx_id: u32, _data_ea: u32, _size: u32, received_ea: u32) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    if received_ea != 0u32 { vm.write_u32(received_ea, 0u32) }
+    CELL_RUDP_ERROR_NOT_CONNECTED
+}
+
+pub fn NetRuntime.cell_rudp_get_state(rt: NetRuntime, mut vm: ps3_vm.GuestVm, ctx_id: u32, state_ea: u32) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    if state_ea == 0u32 { return CELL_RUDP_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(state_ea, i32_to_u32_bits(rt.rudp_contexts[idx].state))
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_rudp_flush(rt: NetRuntime, ctx_id: u32) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NetRuntime.cell_rudp_poll(rt: NetRuntime, mut vm: ps3_vm.GuestVm, ctx_id: u32, _events: i32, revents_ea: u32, _timeout_ms: u32) -> i32 {
+    let idx = ctx_id.to_u64()
+    if idx >= CELL_RUDP_CTX_MAX || !rt.rudp_contexts[idx].in_use {
+        return CELL_RUDP_ERROR_CTX_NOT_FOUND
+    }
+    if revents_ea != 0u32 { vm.write_u32(revents_ea, 0u32) }
+    ps3_core.CELL_OK
+}

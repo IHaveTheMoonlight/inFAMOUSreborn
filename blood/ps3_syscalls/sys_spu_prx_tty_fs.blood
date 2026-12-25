@@ -1,0 +1,1768 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// sys_spu (156..194, 250, 251) & sys_raw_spu (150..154, 160..163)
+// ============================================================================
+
+priv fn find_spu_group(kernel: Lv2Kernel, gid: u32) -> Option<u64> {
+    for i in 0u64..kernel.spu_groups.len() {
+        if kernel.spu_groups[i].active && kernel.spu_groups[i].id == gid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_spu_thread(kernel: Lv2Kernel, tid: u32) -> Option<u64> {
+    for i in 0u64..kernel.spu_threads.len() {
+        if kernel.spu_threads[i].active && kernel.spu_threads[i].tid == tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_spu_ls(mut kernel: Lv2Kernel, idx: u64) {
+    if kernel.spu_threads[idx].ls_allocated { return }
+    let ls = Vec.with_capacity<u8>(ps3_cpu_state.SPU_LS_SIZE)
+    for _i in 0u64..ps3_cpu_state.SPU_LS_SIZE {
+        ls.push(0u8)
+    }
+    kernel.spu_threads[idx].ls = move ls
+    kernel.spu_threads[idx].ls_allocated = true
+}
+
+pub fn sys_spu_initialize(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let max_usable = ctx.arg(0u64).to_u32()
+    let max_raw = ctx.arg(1u64).to_u32()
+    if max_usable > 6u32 || max_raw > 5u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    kernel.spu_initialized = true
+    kernel.spu_max_usable = max_usable
+    kernel.spu_max_raw = max_raw
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+@overflow(wrap)
+priv fn spu_parse_elf_into_image(mut kernel: Lv2Kernel, mut vm: ps3_vm.GuestVm, img_ea: u32, src_ea: u32) -> i32 {
+    if img_ea == 0u32 || src_ea == 0u32 {
+        return ps3_core.CELL_EFAULT
+    }
+    let m0 = vm.read_u8(src_ea + 0u32)
+    let m1 = vm.read_u8(src_ea + 1u32)
+    let m2 = vm.read_u8(src_ea + 2u32)
+    let m3 = vm.read_u8(src_ea + 3u32)
+    if !(m0 == 0x7Fu8 && m1 == 0x45u8 && m2 == 0x4Cu8 && m3 == 0x46u8) {
+        vm.memset(img_ea, 0u8, 16u64)
+        return ps3_core.CELL_ENOEXEC
+    }
+    let entry = vm.read_u32(src_ea + 0x18u32)
+    let phoff = vm.read_u32(src_ea + 0x1Cu32)
+    let phentsz_raw = vm.read_u16(src_ea + 0x2Au32).to_u32()
+    let phentsz = if phentsz_raw == 0u32 { 0x20u32 } else { phentsz_raw }
+    let phnum = vm.read_u16(src_ea + 0x2Cu32).to_u32()
+
+    let segs_ea = kernel.spu_seg_bump
+    let nsegs: u32 = 0u32
+    for i in 0u32..phnum {
+        if nsegs >= 32u32 { break }
+        let ph = phoff + i * phentsz
+        if vm.read_u32(src_ea + ph) != 1u32 { continue }
+        let p_off = vm.read_u32(src_ea + ph + 0x04u32)
+        let p_va = vm.read_u32(src_ea + ph + 0x08u32)
+        let p_fsz = vm.read_u32(src_ea + ph + 0x10u32)
+        let p_msz = vm.read_u32(src_ea + ph + 0x14u32)
+
+        let seg = segs_ea + nsegs * 0x18u32
+        vm.write_u32(seg + 0x00u32, SPU_SEGMENT_TYPE_COPY)
+        vm.write_u32(seg + 0x04u32, p_va)
+        vm.write_u32(seg + 0x08u32, p_fsz)
+        vm.write_u32(seg + 0x0Cu32, 0u32)
+        vm.write_u32(seg + 0x10u32, src_ea + p_off)
+        vm.write_u32(seg + 0x14u32, src_ea + p_off)
+        nsegs = nsegs + 1u32
+
+        if p_msz > p_fsz && nsegs < 32u32 {
+            let bseg = segs_ea + nsegs * 0x18u32
+            vm.write_u32(bseg + 0x00u32, SPU_SEGMENT_TYPE_FILL)
+            vm.write_u32(bseg + 0x04u32, p_va + p_fsz)
+            vm.write_u32(bseg + 0x08u32, p_msz - p_fsz)
+            vm.write_u32(bseg + 0x0Cu32, 0u32)
+            vm.write_u32(bseg + 0x10u32, 0u32)
+            vm.write_u32(bseg + 0x14u32, 0u32)
+            nsegs = nsegs + 1u32
+        }
+    }
+    kernel.spu_seg_bump = segs_ea + nsegs * 0x18u32
+    if kernel.spu_seg_bump >= SPU_SEG_SCRATCH_END {
+        kernel.spu_seg_bump = SPU_SEG_SCRATCH_BASE
+    }
+    vm.write_u32(img_ea + 0x00u32, SPU_IMAGE_TYPE_USER)
+    vm.write_u32(img_ea + 0x04u32, entry)
+    vm.write_u32(img_ea + 0x08u32, if nsegs > 0u32 { segs_ea } else { 0u32 })
+    vm.write_u32(img_ea + 0x0Cu32, nsegs)
+    ps3_core.CELL_OK
+}
+
+// r3 = sys_spu_image_t* img_out, r4 = path_ptr (loads from VFS if mounted)
+pub fn sys_spu_image_open(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let img_ea = ctx.arg(0u64).to_u32()
+    let path_ea = ctx.arg(1u64).to_u32()
+    if img_ea != 0u32 {
+        vm.memset(img_ea, 0u8, 16u64)
+        vm.write_u32(img_ea + 0u32, SPU_IMAGE_TYPE_USER)
+    }
+    if path_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    let path = vm.read_cstr(path_ea, 256u64)
+    let vidx_opt = find_vfs_file(kernel, path)
+    let .Some(vidx) = vidx_opt else {
+        return set_ret(mut ctx, ps3_core.CELL_ENOENT)
+    }
+    let data = kernel.vfs_files[vidx].data.view_of()
+    let staged_ea = 0x0D800000u32
+    vm.write_bytes(staged_ea, data)
+    let rc = spu_parse_elf_into_image(mut kernel, mut vm, img_ea, staged_ea)
+    set_ret(mut ctx, rc)
+}
+
+pub fn sys_spu_image_import(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let img_ea = ctx.arg(0u64).to_u32()
+    let src_ea = ctx.arg(1u64).to_u32()
+    let rc = spu_parse_elf_into_image(mut kernel, mut vm, img_ea, src_ea)
+    set_ret(mut ctx, rc)
+}
+
+pub fn sys_spu_image_close(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_image_get_segments(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let img_ea = ctx.arg(0u64).to_u32()
+    if img_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    let nsegs = vm.read_u32(img_ea + 0x0Cu32)
+    set_ret(mut ctx, nsegs.to_i32())
+}
+
+// r3 = u32* group_id_out, r4 = num_threads, r5 = prio, r6 = attr_ptr
+pub fn sys_spu_thread_group_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_ea = ctx.arg(0u64).to_u32()
+    let num_in = ctx.arg(1u64).to_u32()
+    let prio = ctx.arg(2u64).to_i32()
+    let attr_ea = ctx.arg(3u64).to_u32()
+
+    let num = if num_in > 8u32 { 8u32 } else { num_in }
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.spu_groups.len() {
+        if !kernel.spu_groups[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.spu_groups.len() >= SYS_SPU_GROUP_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.spu_groups.len()
+            kernel.spu_groups.push(SpuGroupInfo {})
+            idx
+        },
+    }
+
+    let gname = ""
+    let gtype = 0i32
+    if attr_ea != 0u32 {
+        let nsize = vm.read_u32(attr_ea + 0u32)
+        let name_ea = vm.read_u32(attr_ea + 4u32)
+        gtype = vm.read_u32(attr_ea + 8u32).to_i32()
+        if nsize > 0u32 && name_ea != 0u32 {
+            gname = vm.read_cstr(name_ea, nsize.to_u64())
+        }
+    }
+
+    let gid = kernel.next_spu_group_id
+    kernel.next_spu_group_id = kernel.next_spu_group_id + 1u32
+    let ports: Vec<u32> = []
+    for _p in 0u64..64u64 {
+        ports.push(0u32)
+    }
+
+    kernel.spu_groups[slot].active = true
+    kernel.spu_groups[slot].id = gid
+    kernel.spu_groups[slot].name = gname
+    kernel.spu_groups[slot].num_threads = num
+    kernel.spu_groups[slot].priority = prio
+    kernel.spu_groups[slot].group_type = gtype
+    kernel.spu_groups[slot].state = SPU_GROUP_STATE_INITIALIZED
+    kernel.spu_groups[slot].cause = SPU_GROUP_CAUSE_NONE
+    kernel.spu_groups[slot].exit_status = 0i32
+    kernel.spu_groups[slot].event_queue_id = 0u32
+    kernel.spu_groups[slot].thread_ids.clear()
+    kernel.spu_groups[slot].user_event_ports = move ports
+
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, gid)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.spu_groups[gidx].state == SPU_GROUP_STATE_RUNNING {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    for i in 0u64..kernel.spu_threads.len() {
+        if kernel.spu_threads[i].active && kernel.spu_threads[i].group_id == gid {
+            kernel.spu_threads[i].active = false
+            kernel.spu_threads[i].running = false
+            kernel.spu_threads[i].ls_allocated = false
+            kernel.spu_threads[i].ls = []
+        }
+    }
+    kernel.spu_groups[gidx].active = false
+    kernel.spu_groups[gidx].thread_ids.clear()
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_start(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_groups[gidx].state = SPU_GROUP_STATE_RUNNING
+    kernel.spu_groups[gidx].cause = SPU_GROUP_CAUSE_NONE
+    for i in 0u64..kernel.spu_threads.len() {
+        if kernel.spu_threads[i].active && kernel.spu_threads[i].group_id == gid {
+            kernel.spu_threads[i].running = true
+        }
+    }
+    let eq = kernel.spu_groups[gidx].event_queue_id
+    if eq != 0u32 {
+        let _ = kernel.event_queue_push_by_id(eq, SYS_SPU_THREAD_GROUP_EVENT_RUN, gid.to_u64(), 0u64, 0u64)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_suspend(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_groups[gidx].state = SPU_GROUP_STATE_SUSPENDED
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_resume(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.spu_groups[gidx].state == SPU_GROUP_STATE_SUSPENDED {
+        kernel.spu_groups[gidx].state = SPU_GROUP_STATE_RUNNING
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_yield(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    kernel.yield_count = kernel.yield_count + 1u64
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_terminate(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let status = ctx.arg(1u64).to_i32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_groups[gidx].state = SPU_GROUP_STATE_STOPPED
+    kernel.spu_groups[gidx].cause = SPU_GROUP_CAUSE_TERMINATED
+    kernel.spu_groups[gidx].exit_status = status
+    for i in 0u64..kernel.spu_threads.len() {
+        if kernel.spu_threads[i].active && kernel.spu_threads[i].group_id == gid {
+            kernel.spu_threads[i].running = false
+            kernel.spu_threads[i].exit_status = status
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_exit(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let status = ctx.arg(1u64).to_i32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_groups[gidx].state = SPU_GROUP_STATE_STOPPED
+    kernel.spu_groups[gidx].cause = SPU_GROUP_CAUSE_GROUP_EXIT
+    kernel.spu_groups[gidx].exit_status = status
+    for i in 0u64..kernel.spu_threads.len() {
+        if kernel.spu_threads[i].active && kernel.spu_threads[i].group_id == gid {
+            kernel.spu_threads[i].running = false
+            kernel.spu_threads[i].exit_status = status
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = group_id, r4 = u32* cause_out, r5 = s32* status_out
+pub fn sys_spu_thread_group_join(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let cause_ea = ctx.arg(1u64).to_u32()
+    let status_ea = ctx.arg(2u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.spu_groups[gidx].state == SPU_GROUP_STATE_RUNNING {
+        let worst: i32 = 0i32
+        for i in 0u64..kernel.spu_threads.len() {
+            if kernel.spu_threads[i].active && kernel.spu_threads[i].group_id == gid {
+                kernel.spu_threads[i].running = false
+                if kernel.spu_threads[i].exit_status < worst {
+                    worst = kernel.spu_threads[i].exit_status
+                }
+            }
+        }
+        if kernel.spu_groups[gidx].cause != SPU_GROUP_CAUSE_GROUP_EXIT
+            && kernel.spu_groups[gidx].cause != SPU_GROUP_CAUSE_TERMINATED
+        {
+            kernel.spu_groups[gidx].cause = SPU_GROUP_CAUSE_ALL_THREADS_EXIT
+            kernel.spu_groups[gidx].exit_status = worst
+        }
+        kernel.spu_groups[gidx].state = SPU_GROUP_STATE_STOPPED
+    } else if kernel.spu_groups[gidx].state == SPU_GROUP_STATE_INITIALIZED
+        || kernel.spu_groups[gidx].state == SPU_GROUP_STATE_READY
+    {
+        kernel.spu_groups[gidx].state = SPU_GROUP_STATE_STOPPED
+    }
+    let cause = kernel.spu_groups[gidx].cause
+    let status = kernel.spu_groups[gidx].exit_status
+    let eq = kernel.spu_groups[gidx].event_queue_id
+    if eq != 0u32 {
+        let _ = kernel.event_queue_push_by_id(eq, gid.to_u64(), status.to_i64().to_u64(), cause.to_u64(), 0u64)
+    }
+    if cause_ea != 0u32 {
+        vm.write_u32(cause_ea, cause)
+    }
+    if status_ea != 0u32 {
+        vm.write_u32(status_ea, status.to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_set_priority(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let prio = ctx.arg(1u64).to_i32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_groups[gidx].priority = prio
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_get_priority(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let out_ea = ctx.arg(1u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, kernel.spu_groups[gidx].priority.to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = u32* tid_out, r4 = group_id, r5 = thread_num, r6 = img_ea, r7 = attr_ea, r8 = args_ea
+pub fn sys_spu_thread_initialize(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_tid_ea = ctx.arg(0u64).to_u32()
+    let group_id = ctx.arg(1u64).to_u32()
+    let thread_num = ctx.arg(2u64).to_u32()
+    let img_ea = ctx.arg(3u64).to_u32()
+    let attr_ea = ctx.arg(4u64).to_u32()
+    let args_ea = ctx.arg(5u64).to_u32()
+
+    let .Some(gidx) = find_spu_group(kernel, group_id) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.spu_threads.len() {
+        if !kernel.spu_threads[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.spu_threads.len() >= SYS_SPU_THREAD_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.spu_threads.len()
+            kernel.spu_threads.push(SpuThreadInfo {})
+            idx
+        },
+    }
+
+    let tid = kernel.next_spu_thread_id
+    kernel.next_spu_thread_id = kernel.next_spu_thread_id + 1u32
+    let entry = if img_ea != 0u32 { vm.read_u32(img_ea + 4u32) } else { 0u32 }
+    let tname = ""
+    if attr_ea != 0u32 {
+        let name_ea = vm.read_u32(attr_ea + 0u32)
+        let name_len = vm.read_u32(attr_ea + 4u32)
+        if name_ea != 0u32 && name_len > 0u32 {
+            tname = vm.read_cstr(name_ea, name_len.to_u64())
+        }
+    }
+    let a0 = if args_ea != 0u32 { vm.read_u64(args_ea + 0u32) } else { 0u64 }
+    let a1 = if args_ea != 0u32 { vm.read_u64(args_ea + 8u32) } else { 0u64 }
+    let a2 = if args_ea != 0u32 { vm.read_u64(args_ea + 16u32) } else { 0u64 }
+    let a3 = if args_ea != 0u32 { vm.read_u64(args_ea + 24u32) } else { 0u64 }
+
+    kernel.spu_threads[slot].active = true
+    kernel.spu_threads[slot].tid = tid
+    kernel.spu_threads[slot].group_id = group_id
+    kernel.spu_threads[slot].index = thread_num
+    kernel.spu_threads[slot].name = tname
+    kernel.spu_threads[slot].img_ea = img_ea
+    kernel.spu_threads[slot].entry_point = entry
+    kernel.spu_threads[slot].args_ea = args_ea
+    kernel.spu_threads[slot].args = [a0, a1, a2, a3]
+    kernel.spu_threads[slot].running = false
+    kernel.spu_threads[slot].exit_status = 0i32
+    kernel.spu_threads[slot].spu_cfg = 0u32
+    kernel.spu_threads[slot].in_mbox.clear()
+    kernel.spu_threads[slot].out_mbox.clear()
+    kernel.spu_threads[slot].evt_binds.clear()
+    kernel.spu_threads[slot].recv_binds.clear()
+    kernel.spu_threads[slot].connected_queue = 0u32
+
+    kernel.spu_groups[gidx].thread_ids.push(tid)
+    kernel.spu_groups[gidx].state = SPU_GROUP_STATE_READY
+    if out_tid_ea != 0u32 {
+        vm.write_u32(out_tid_ea, tid)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_set_argument(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let args_ea = ctx.arg(1u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_threads[idx].args_ea = args_ea
+    if args_ea != 0u32 {
+        kernel.spu_threads[idx].args = [
+            vm.read_u64(args_ea + 0u32),
+            vm.read_u64(args_ea + 8u32),
+            vm.read_u64(args_ea + 16u32),
+            vm.read_u64(args_ea + 24u32),
+        ]
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_get_exit_status(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let status_ea = ctx.arg(1u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.spu_threads[idx].running {
+        return set_ret(mut ctx, ps3_core.CELL_ESTAT)
+    }
+    if status_ea != 0u32 {
+        vm.write_u32(status_ea, kernel.spu_threads[idx].exit_status.to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = tid, r4 = ls_offset, r5 = value, r6 = type (1/2/4/8)
+@overflow(wrap)
+pub fn sys_spu_thread_write_ls(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let off = ctx.arg(1u64).to_u32()
+    let val = ctx.arg(2u64)
+    let ty = ctx.arg(3u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if ty != 1u32 && ty != 2u32 && ty != 4u32 && ty != 8u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if (off.to_u64() + ty.to_u64()) > ps3_cpu_state.SPU_LS_SIZE {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    ensure_spu_ls(mut kernel, idx)
+    let base = off.to_u64()
+    match ty {
+        1u32 => {
+            kernel.spu_threads[idx].ls[base] = val.to_u8()
+        },
+        2u32 => {
+            kernel.spu_threads[idx].ls[base] = (val >> 8u64).to_u8()
+            kernel.spu_threads[idx].ls[base + 1u64] = val.to_u8()
+        },
+        4u32 => {
+            for k in 0u64..4u64 {
+                let sh = (3u64 - k) * 8u64
+                kernel.spu_threads[idx].ls[base + k] = (val >> sh).to_u8()
+            }
+        },
+        _ => {
+            for k in 0u64..8u64 {
+                let sh = (7u64 - k) * 8u64
+                kernel.spu_threads[idx].ls[base + k] = (val >> sh).to_u8()
+            }
+        },
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = tid, r4 = ls_offset, r5 = u64* value_out, r6 = type (1/2/4/8)
+@overflow(wrap)
+pub fn sys_spu_thread_read_ls(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let off = ctx.arg(1u64).to_u32()
+    let out_ea = ctx.arg(2u64).to_u32()
+    let ty = ctx.arg(3u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if out_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    if ty != 1u32 && ty != 2u32 && ty != 4u32 && ty != 8u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if (off.to_u64() + ty.to_u64()) > ps3_cpu_state.SPU_LS_SIZE {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    ensure_spu_ls(mut kernel, idx)
+    let base = off.to_u64()
+    let val: u64 = 0u64
+    for k in 0u64..ty.to_u64() {
+        val = (val << 8u64) | kernel.spu_threads[idx].ls[base + k].to_u64()
+    }
+    vm.write_u64(out_ea, val)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+@overflow(wrap)
+pub fn sys_spu_thread_write_snr(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let num = ctx.arg(1u64).to_u32()
+    let val = ctx.arg(2u64).to_u32()
+    if num > 1u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let or_mode = ((kernel.spu_threads[idx].spu_cfg >> num) & 1u32) != 0u32
+    if num == 0u32 {
+        if or_mode && kernel.spu_threads[idx].snr1_pending {
+            kernel.spu_threads[idx].snr1 = kernel.spu_threads[idx].snr1 | val
+        } else {
+            kernel.spu_threads[idx].snr1 = val
+        }
+        kernel.spu_threads[idx].snr1_pending = true
+    } else {
+        if or_mode && kernel.spu_threads[idx].snr2_pending {
+            kernel.spu_threads[idx].snr2 = kernel.spu_threads[idx].snr2 | val
+        } else {
+            kernel.spu_threads[idx].snr2 = val
+        }
+        kernel.spu_threads[idx].snr2_pending = true
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_set_spu_cfg(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let cfg = ctx.arg(1u64)
+    if (cfg & (0x3u64 ^ 0xFFFFFFFFFFFFFFFFu64)) != 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_threads[idx].spu_cfg = cfg.to_u32()
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_get_spu_cfg(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    ctx.gpr[4] = kernel.spu_threads[idx].spu_cfg.to_u64()
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_write_spu_mb(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let val = ctx.arg(1u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.spu_threads[idx].in_mbox.len() >= 4u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.spu_threads[idx].in_mbox.push(val)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_connect_event(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let eq = ctx.arg(1u64).to_u32()
+    let spup = ctx.arg(3u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.spu_threads[idx].connected_queue == 0u32 {
+        kernel.spu_threads[idx].connected_queue = eq
+        kernel.spu_threads[idx].connect_spup = spup
+    }
+    for i in 0u64..kernel.spu_threads[idx].evt_binds.len() {
+        if kernel.spu_threads[idx].evt_binds[i].spup == spup {
+            kernel.spu_threads[idx].evt_binds[i].queue_id = eq
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+    }
+    kernel.spu_threads[idx].evt_binds.push(SpuEvtBind { spup, queue_id: eq })
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_disconnect_event(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let spup = ctx.arg(2u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    for i in 0u64..kernel.spu_threads[idx].evt_binds.len() {
+        if kernel.spu_threads[idx].evt_binds[i].spup == spup {
+            kernel.spu_threads[idx].evt_binds[i].queue_id = 0u32
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_connect_event(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let eq = ctx.arg(1u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_groups[gidx].event_queue_id = eq
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_group_disconnect_event(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.spu_groups[gidx].event_queue_id = 0u32
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+@overflow(wrap)
+pub fn sys_spu_thread_group_connect_event_all_threads(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let gid = ctx.arg(0u64).to_u32()
+    let eq = ctx.arg(1u64).to_u32()
+    let req = ctx.arg(2u64)
+    let out_ea = ctx.arg(3u64).to_u32()
+    let .Some(gidx) = find_spu_group(kernel, gid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if req == 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if out_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    for port in 0u64..64u64 {
+        if (req & (1u64 << port)) != 0u64 && kernel.spu_groups[gidx].user_event_ports[port] == 0u32 {
+            kernel.spu_groups[gidx].user_event_ports[port] = eq
+            vm.write_u8(out_ea, port.to_u8())
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_EISCONN)
+}
+
+pub fn sys_spu_thread_bind_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let eq = ctx.arg(1u64).to_u32()
+    let spuq_num = ctx.arg(2u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    for i in 0u64..kernel.spu_threads[idx].recv_binds.len() {
+        if kernel.spu_threads[idx].recv_binds[i].spuq_num == spuq_num {
+            kernel.spu_threads[idx].recv_binds[i].queue_id = eq
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+    }
+    kernel.spu_threads[idx].recv_binds.push(SpuRecvBind { spuq_num, queue_id: eq })
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_spu_thread_unbind_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let spuq_num = ctx.arg(1u64).to_u32()
+    let .Some(idx) = find_spu_thread(kernel, tid) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    for i in 0u64..kernel.spu_threads[idx].recv_binds.len() {
+        if kernel.spu_threads[idx].recv_binds[i].spuq_num == spuq_num {
+            kernel.spu_threads[idx].recv_binds[i].queue_id = 0u32
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// Raw SPUs (150..154, 160, 161, 163)
+pub fn sys_raw_spu_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id_ea = ctx.arg(0u64).to_u32()
+    for i in 0u64..kernel.raw_spus.len() {
+        if !kernel.raw_spus[i].active {
+            kernel.raw_spus[i].active = true
+            kernel.raw_spus[i].int_mask = 0u32
+            kernel.raw_spus[i].int_stat = 0u32
+            kernel.raw_spus[i].intrtag = 0u32
+            let base = kernel.raw_spus[i].base
+            let _ = vm.map_region(base, SPU_RAW_STRIDE, ps3_vm.PROT_RW)
+            if id_ea != 0u32 {
+                vm.write_u32(id_ea, i.to_u32())
+            }
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+}
+
+pub fn sys_raw_spu_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64)
+    if id >= kernel.raw_spus.len() || !kernel.raw_spus[id].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.raw_spus[id].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+@overflow(wrap)
+pub fn sys_raw_spu_create_interrupt_tag(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id = ctx.arg(0u64)
+    let class_id = ctx.arg(1u64).to_u32()
+    let out_ea = ctx.arg(3u64).to_u32()
+    if id >= kernel.raw_spus.len() || !kernel.raw_spus[id].active {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let tag = 0x52000000u32 | (id.to_u32() << 8u32) | (class_id & 0xFFu32)
+    kernel.raw_spus[id].intrtag = tag
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, tag)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_raw_spu_set_int_mask(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64)
+    let mask = ctx.arg(2u64).to_u32()
+    if id >= kernel.raw_spus.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    kernel.raw_spus[id].int_mask = mask
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_raw_spu_get_int_mask(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id = ctx.arg(0u64)
+    let out_ea = ctx.arg(2u64).to_u32()
+    if id >= kernel.raw_spus.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if out_ea != 0u32 {
+        vm.write_u64(out_ea, kernel.raw_spus[id].int_mask.to_u64())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+@overflow(wrap)
+pub fn sys_raw_spu_set_int_stat(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64)
+    let stat = ctx.arg(2u64).to_u32()
+    if id >= kernel.raw_spus.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    kernel.raw_spus[id].int_stat = kernel.raw_spus[id].int_stat & (stat ^ 0xFFFFFFFFu32)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+@overflow(wrap)
+pub fn sys_raw_spu_get_int_stat(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id = ctx.arg(0u64)
+    let out_ea = ctx.arg(2u64).to_u32()
+    if id >= kernel.raw_spus.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if out_ea != 0u32 {
+        let v = kernel.raw_spus[id].int_stat & kernel.raw_spus[id].int_mask
+        vm.write_u64(out_ea, v.to_u64())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_raw_spu_read_puint_mb(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_ea = ctx.arg(1u64).to_u32()
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, 0u32)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_prx (461, 480..496)
+// ============================================================================
+
+priv fn find_prx_module(kernel: Lv2Kernel, id: u32) -> Option<u64> {
+    for i in 0u64..kernel.prx_modules.len() {
+        if kernel.prx_modules[i].active && kernel.prx_modules[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn extract_basename(path: str) -> str {
+    let raw: [u8] = path
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == 0x2Fu8 || raw[i] == 0x5Cu8 {
+            start = i + 1u64
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..raw.len() {
+        out.push_byte(raw[i])
+    }
+    (try out.to_str()).ok() ?? path
+}
+
+// r3 = path_ptr, r4 = flags, r5 = opt_ptr -> returns prx_id in r3
+pub fn sys_prx_load_module(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let path_ea = ctx.arg(0u64).to_u32()
+    let flags = ctx.arg(1u64)
+    if path_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    let path = vm.read_cstr(path_ea, 256u64)
+    let name = extract_basename(path)
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.prx_modules.len() {
+        if !kernel.prx_modules[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.prx_modules.len() >= SYS_PRX_MODULE_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+            }
+            let idx = kernel.prx_modules.len()
+            kernel.prx_modules.push(PrxModuleInfo {})
+            idx
+        },
+    }
+    let id = kernel.next_prx_id
+    kernel.next_prx_id = kernel.next_prx_id + 1u32
+    kernel.prx_modules[slot] = PrxModuleInfo {
+        active: true,
+        id,
+        name,
+        path,
+        version_major: 1u8,
+        version_minor: 0u8,
+        started: false,
+        base_addr: 0x01000000u32 + (slot.to_u32() * 0x10000u32),
+        seg_size: 0x10000u32,
+        entry_addr: 0u32,
+        start_addr: 0u32,
+        stop_addr: 0u32,
+        user_flags: flags,
+    }
+    set_ret(mut ctx, id.to_i32())
+}
+
+pub fn sys_prx_start_module(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let .Some(idx) = find_prx_module(kernel, id) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.prx_modules[idx].started = true
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_stop_module(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let .Some(idx) = find_prx_module(kernel, id) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.prx_modules[idx].started = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_unload_module(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let .Some(idx) = find_prx_module(kernel, id) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.prx_modules[idx].active = false
+    kernel.prx_modules[idx].started = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_register_module(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let name_ea = ctx.arg(0u64).to_u32()
+    let name = if name_ea != 0u32 { vm.read_cstr(name_ea, 64u64) } else { "prx_mod" }
+    let id = kernel.next_prx_id
+    kernel.next_prx_id = kernel.next_prx_id + 1u32
+    kernel.prx_modules.push(PrxModuleInfo {
+        active: true,
+        id,
+        name: name.clone(),
+        path: name,
+        version_major: 1u8,
+        version_minor: 0u8,
+        started: true,
+        base_addr: 0u32,
+        seg_size: 0u32,
+        entry_addr: 0u32,
+        start_addr: 0u32,
+        stop_addr: 0u32,
+        user_flags: 0u64,
+    })
+    set_ret(mut ctx, id.to_i32())
+}
+
+pub fn sys_prx_query_module(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if find_prx_module(kernel, id) is .Some(_) {
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    set_ret(mut ctx, ps3_core.CELL_ESRCH)
+}
+
+// r3 = lib_info_ptr (BE: +0 name_ptr or name[28], simple bridge accepts C-string name)
+pub fn sys_prx_register_library(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let lib_ea = ctx.arg(0u64).to_u32()
+    let name = if lib_ea != 0u32 { vm.read_cstr(lib_ea, 32u64) } else { "lib" }
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.prx_libraries.len() {
+        if !kernel.prx_libraries[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.prx_libraries.len() >= SYS_PRX_LIBRARY_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+            }
+            let idx = kernel.prx_libraries.len()
+            kernel.prx_libraries.push(PrxLibraryInfo {})
+            idx
+        },
+    }
+    let id = kernel.next_prx_lib_id
+    kernel.next_prx_lib_id = kernel.next_prx_lib_id + 1u32
+    kernel.prx_libraries[slot] = PrxLibraryInfo {
+        active: true,
+        id,
+        name,
+        module_id: 0u32,
+        version: 0x0100u16,
+        attribute: 0u16,
+        linked: true,
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_unregister_library(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let lib_ea = ctx.arg(0u64).to_u32()
+    let name = if lib_ea != 0u32 { vm.read_cstr(lib_ea, 32u64) } else { "" }
+    for i in 0u64..kernel.prx_libraries.len() {
+        if kernel.prx_libraries[i].active && kernel.prx_libraries[i].name == name {
+            kernel.prx_libraries[i].active = false
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_link_library(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_unlink_library(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_query_library(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_ea = ctx.arg(1u64).to_u32()
+    let active_n: u32 = 0u32
+    for i in 0u64..kernel.prx_libraries.len() {
+        if kernel.prx_libraries[i].active { active_n = active_n + 1u32 }
+    }
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, active_n)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = flags, r4 = sys_prx_get_module_list_t* info (BE: +0 size, +4 max, +8 count, +12 idlist_ptr)
+pub fn sys_prx_get_module_list(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let info_ea = ctx.arg(1u64).to_u32()
+    if info_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    let max_n = vm.read_u32(info_ea + 4u32)
+    let idlist_ea = vm.read_u32(info_ea + 12u32)
+    let written: u32 = 0u32
+    for i in 0u64..kernel.prx_modules.len() {
+        if !kernel.prx_modules[i].active { continue }
+        if written < max_n && idlist_ea != 0u32 {
+            vm.write_u32(idlist_ea + written * 4u32, kernel.prx_modules[i].id)
+        }
+        written = written + 1u32
+    }
+    vm.write_u32(info_ea + 8u32, written)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = id, r4 = flags, r5 = sys_prx_module_info_t* out (BE: +0 size, +4 name[30], +34 version[2], ...)
+pub fn sys_prx_get_module_info(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let out_ea = ctx.arg(2u64).to_u32()
+    let .Some(idx) = find_prx_module(kernel, id) else {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if out_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    let name = kernel.prx_modules[idx].name
+    let raw: [u8] = name
+    let n = if raw.len() < 29u64 { raw.len() } else { 29u64 }
+    vm.memset(out_ea + 4u32, 0u8, 30u64)
+    for i in 0u64..n {
+        vm.write_u8(out_ea + 4u32 + i.to_u32(), raw[i])
+    }
+    vm.write_u8(out_ea + 34u32, kernel.prx_modules[idx].version_major)
+    vm.write_u8(out_ea + 35u32, kernel.prx_modules[idx].version_minor)
+    vm.write_u32(out_ea + 36u32, kernel.prx_modules[idx].base_addr)
+    vm.write_u32(out_ea + 40u32, kernel.prx_modules[idx].seg_size)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_prx_get_module_id_by_name(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let name_ea = ctx.arg(0u64).to_u32()
+    if name_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EFAULT)
+    }
+    let name = vm.read_cstr(name_ea, 64u64)
+    for i in 0u64..kernel.prx_modules.len() {
+        if kernel.prx_modules[i].active && kernel.prx_modules[i].name == name {
+            return set_ret(mut ctx, kernel.prx_modules[i].id.to_i32())
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_ESRCH)
+}
+
+@overflow(wrap)
+pub fn sys_prx_get_module_id_by_address(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    for i in 0u64..kernel.prx_modules.len() {
+        if kernel.prx_modules[i].active {
+            let b = kernel.prx_modules[i].base_addr
+            let s = kernel.prx_modules[i].seg_size
+            if addr >= b && addr < (b + s) {
+                return set_ret(mut ctx, kernel.prx_modules[i].id.to_i32())
+            }
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_ESRCH)
+}
+
+// ============================================================================
+// sys_tty (402, 403, 988)
+// ============================================================================
+
+pub fn Lv2Kernel.tty_output_str(kernel: Lv2Kernel) -> str {
+    (try kernel.tty_out.to_str()).ok() ?? ""
+}
+
+pub fn Lv2Kernel.tty_stdout_str(kernel: Lv2Kernel) -> str {
+    (try kernel.tty_stdout.to_str()).ok() ?? ""
+}
+
+pub fn Lv2Kernel.tty_stderr_str(kernel: Lv2Kernel) -> str {
+    (try kernel.tty_stderr.to_str()).ok() ?? ""
+}
+
+pub fn Lv2Kernel.tty_clear(mut kernel: Lv2Kernel) {
+    kernel.tty_out.clear()
+    kernel.tty_stdout.clear()
+    kernel.tty_stderr.clear()
+}
+
+pub fn Lv2Kernel.tty_push_input(mut kernel: Lv2Kernel, s: str) {
+    kernel.tty_in.push_str(s)
+}
+
+// r3 = ch, r4 = buf_ea, r5 = len, r6 = u32* read_len_out
+pub fn sys_tty_read(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let buf_ea = ctx.arg(1u64).to_u32()
+    let len = ctx.arg(2u64)
+    let pread_ea = ctx.arg(3u64).to_u32()
+
+    let avail = if kernel.tty_in_pos < kernel.tty_in.len() {
+        kernel.tty_in.len() - kernel.tty_in_pos
+    } else {
+        0u64
+    }
+    let n = if len < avail { len } else { avail }
+    if buf_ea != 0u32 && n > 0u64 {
+        let raw = kernel.tty_in.view_of()
+        for i in 0u64..n {
+            vm.write_u8(buf_ea + i.to_u32(), raw[kernel.tty_in_pos + i])
+        }
+        kernel.tty_in_pos = kernel.tty_in_pos + n
+    }
+    if pread_ea != 0u32 {
+        vm.write_u32(pread_ea, n.to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = ch (1=stdout, 2=stderr), r4 = buf_ea, r5 = len, r6 = u32* written_len_out
+pub fn sys_tty_write(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let ch = ctx.arg(0u64).to_u32()
+    let buf_ea = ctx.arg(1u64).to_u32()
+    let len = ctx.arg(2u64).to_u32()
+    let pwr_ea = ctx.arg(3u64).to_u32()
+
+    if buf_ea != 0u32 && len > 0u32 {
+        let chunk = vm.read_bytes(buf_ea, len.to_u64())
+        let raw = chunk.view_of()
+        kernel.tty_out.push_bytes(raw)
+        if ch == 2u32 {
+            kernel.tty_stderr.push_bytes(raw)
+        } else {
+            kernel.tty_stdout.push_bytes(raw)
+        }
+    }
+    if pwr_ea != 0u32 {
+        vm.write_u32(pwr_ea, len)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_fs Virtual Bridge & Host Helpers (801..841)
+// ============================================================================
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len() > sb.len() { return false }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+priv fn str_slice(s: str, from: u64, to: u64) -> str {
+    let sb: [u8] = s
+    let end = if to > sb.len() { sb.len() } else { to }
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < end {
+        out.push_byte(sb[i])
+        i = i + 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn str_find_sub(s: str, needle: str) -> Option<u64> {
+    let sb: [u8] = s
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return .Some(0u64) }
+    if nb.len() > sb.len() { return .None }
+    let limit = sb.len() - nb.len() + 1u64
+    for i in 0u64..limit {
+        let ok = true
+        for j in 0u64..nb.len() {
+            if sb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+pub fn sys_fs_translate_path(kernel: Lv2Kernel, ps3_path: str) -> str {
+    if kernel.fs_hdd0_root.len() > 0u64 && str_starts_with(ps3_path, "/dev_hdd0/") {
+        let rel = str_slice(ps3_path, 10u64, ps3_path.len())
+        let b = std.bytes.Bytes.new()
+        b.push_str(kernel.fs_hdd0_root)
+        b.push_byte(0x2Fu8)
+        b.push_str(rel)
+        return (try b.to_str()).ok() ?? ps3_path
+    }
+    if kernel.fs_flash_root.len() > 0u64 && str_starts_with(ps3_path, "/dev_flash/") {
+        let rel = str_slice(ps3_path, 11u64, ps3_path.len())
+        let b = std.bytes.Bytes.new()
+        b.push_str(kernel.fs_flash_root)
+        b.push_byte(0x2Fu8)
+        b.push_str(rel)
+        return (try b.to_str()).ok() ?? ps3_path
+    }
+    let rel = ps3_path.clone()
+    if str_find_sub(ps3_path, "USRDIR/") is .Some(pos) {
+        rel = str_slice(ps3_path, pos, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/dev_bdvd/") {
+        rel = str_slice(ps3_path, 10u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/app_home/") {
+        rel = str_slice(ps3_path, 10u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/dev_hdd0/") {
+        rel = str_slice(ps3_path, 10u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/dev_hdd1/") {
+        rel = str_slice(ps3_path, 10u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/dev_flash/") {
+        rel = str_slice(ps3_path, 11u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/host_root/") {
+        rel = str_slice(ps3_path, 11u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/dev_usb000/") {
+        rel = str_slice(ps3_path, 12u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/dev_usb/") {
+        rel = str_slice(ps3_path, 9u64, ps3_path.len())
+    } else if str_starts_with(ps3_path, "/") {
+        rel = str_slice(ps3_path, 1u64, ps3_path.len())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(kernel.fs_root)
+    b.push_byte(0x2Fu8)
+    b.push_str(rel)
+    (try b.to_str()).ok() ?? ps3_path
+}
+
+priv fn find_vfs_file(kernel: Lv2Kernel, path: str) -> Option<u64> {
+    for i in 0u64..kernel.vfs_files.len() {
+        if kernel.vfs_files[i].active && kernel.vfs_files[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Lv2Kernel.mount_vfs_file(mut kernel: Lv2Kernel, path: str, data: [u8]) {
+    let vec = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() {
+        vec.push(data[i])
+    }
+    if find_vfs_file(kernel, path) is .Some(idx) {
+        kernel.vfs_files[idx].data = move vec
+        kernel.vfs_files[idx].is_dir = false
+        kernel.vfs_files[idx].mtime = kernel.epoch_sec_base + (kernel.now_usec / 1000000u64)
+        return
+    }
+    kernel.vfs_files.push(VfsFileEntry {
+        active: true,
+        path: path.clone(),
+        is_dir: false,
+        data: move vec,
+        mtime: kernel.epoch_sec_base + (kernel.now_usec / 1000000u64),
+        writable: true,
+    })
+}
+
+pub fn Lv2Kernel.mount_vfs_dir(mut kernel: Lv2Kernel, path: str) {
+    if find_vfs_file(kernel, path) is .Some(idx) {
+        kernel.vfs_files[idx].is_dir = true
+        return
+    }
+    kernel.vfs_files.push(VfsFileEntry {
+        active: true,
+        path: path.clone(),
+        is_dir: true,
+        data: [],
+        mtime: kernel.epoch_sec_base + (kernel.now_usec / 1000000u64),
+        writable: true,
+    })
+}
+
+pub fn Lv2Kernel.mount_host_file(mut kernel: Lv2Kernel, vfs_path: str, host_path: str) -> i32 needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(host_path)
+    match res {
+        .Ok(bytes) => {
+            kernel.mount_vfs_file(vfs_path, bytes.view_of())
+            ps3_core.CELL_OK
+        },
+        .Err(_) => ps3_core.CELL_ENOENT,
+    }
+}
+
+priv fn write_cell_fs_stat(mut vm: ps3_vm.GuestVm, stat_ea: u32, is_dir: bool, size: u64, mtime: u64) {
+    let base_mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH | CELL_FS_S_IWUSR
+    let mode = if is_dir { base_mode | CELL_FS_S_IFDIR | CELL_FS_S_IXUSR } else { base_mode | CELL_FS_S_IFREG }
+    // Exact 52-byte CellFsStat layout (RPCS3 verified, no pad after gid)
+    vm.write_u32(stat_ea + 0x00u32, mode)
+    vm.write_u32(stat_ea + 0x04u32, 0u32)
+    vm.write_u32(stat_ea + 0x08u32, 0u32)
+    vm.write_u64(stat_ea + 0x0Cu32, mtime)
+    vm.write_u64(stat_ea + 0x14u32, mtime)
+    vm.write_u64(stat_ea + 0x1Cu32, mtime)
+    vm.write_u64(stat_ea + 0x24u32, size)
+    vm.write_u64(stat_ea + 0x2Cu32, 4096u64)
+}
+
+// r3 = path_ptr, r4 = flags, r5 = s32* fd_out, r6 = mode
+pub fn sys_fs_open(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let path_ea = ctx.arg(0u64).to_u32()
+    let flags = ctx.arg(1u64).to_i32()
+    let fd_out = ctx.arg(2u64).to_u32()
+    if path_ea == 0u32 || fd_out == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let path = vm.read_cstr(path_ea, 512u64)
+    let vidx_opt = find_vfs_file(kernel, path)
+    let vidx: u64 = match vidx_opt {
+        .Some(i) => {
+            if kernel.vfs_files[i].is_dir {
+                return set_ret(mut ctx, ps3_core.CELL_EISDIR)
+            }
+            if (flags & CELL_FS_O_TRUNC) != 0i32 {
+                kernel.vfs_files[i].data.clear()
+            }
+            i
+        },
+        .None => {
+            if (flags & CELL_FS_O_CREAT) == 0i32 {
+                return set_ret(mut ctx, ps3_core.CELL_ENOENT)
+            }
+            let idx = kernel.vfs_files.len()
+            kernel.vfs_files.push(VfsFileEntry {
+                active: true,
+                path: path.clone(),
+                is_dir: false,
+                data: [],
+                mtime: kernel.epoch_sec_base + (kernel.now_usec / 1000000u64),
+                writable: true,
+            })
+            idx
+        },
+    }
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.fs_fds.len() {
+        if !kernel.fs_fds[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.fs_fds.len() >= SYS_FS_FD_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EMFILE)
+            }
+            let idx = kernel.fs_fds.len()
+            kernel.fs_fds.push(FsFdInfo {})
+            idx
+        },
+    }
+
+    let start_pos = if (flags & CELL_FS_O_APPEND) != 0i32 { kernel.vfs_files[vidx].data.len() } else { 0u64 }
+    kernel.fs_fds[slot] = FsFdInfo {
+        active: true,
+        vfs_idx: vidx.to_i32(),
+        path,
+        flags,
+        pos: start_pos,
+    }
+    vm.write_u32(fd_out, (slot + 3u64).to_u32())
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = fd, r4 = buf_ea, r5 = size, r6 = u64* nread_out
+pub fn sys_fs_read(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let fd = ctx.arg(0u64).to_i32()
+    let buf_ea = ctx.arg(1u64).to_u32()
+    let size = ctx.arg(2u64)
+    let nread_ea = ctx.arg(3u64).to_u32()
+    if fd < 3i32 || (fd - 3i32).to_u64() >= kernel.fs_fds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (fd - 3i32).to_u64()
+    if !kernel.fs_fds[slot].active || kernel.fs_fds[slot].vfs_idx < 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let vidx = kernel.fs_fds[slot].vfs_idx.to_u64()
+    let pos = kernel.fs_fds[slot].pos
+    let flen = kernel.vfs_files[vidx].data.len()
+    let avail = if pos < flen { flen - pos } else { 0u64 }
+    let n = if size < avail { size } else { avail }
+    if buf_ea != 0u32 && n > 0u64 {
+        for i in 0u64..n {
+            vm.write_u8(buf_ea + i.to_u32(), kernel.vfs_files[vidx].data[pos + i])
+        }
+        kernel.fs_fds[slot].pos = pos + n
+    }
+    if nread_ea != 0u32 {
+        vm.write_u64(nread_ea, n)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = fd, r4 = buf_ea, r5 = size, r6 = u64* nwritten_out
+pub fn sys_fs_write(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let fd = ctx.arg(0u64).to_i32()
+    let buf_ea = ctx.arg(1u64).to_u32()
+    let size = ctx.arg(2u64)
+    let nwr_ea = ctx.arg(3u64).to_u32()
+    if fd < 3i32 || (fd - 3i32).to_u64() >= kernel.fs_fds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (fd - 3i32).to_u64()
+    if !kernel.fs_fds[slot].active || kernel.fs_fds[slot].vfs_idx < 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let vidx = kernel.fs_fds[slot].vfs_idx.to_u64()
+    let pos = if (kernel.fs_fds[slot].flags & CELL_FS_O_APPEND) != 0i32 {
+        kernel.vfs_files[vidx].data.len()
+    } else {
+        kernel.fs_fds[slot].pos
+    }
+    let chunk = vm.read_bytes(buf_ea, size)
+    while kernel.vfs_files[vidx].data.len() < pos {
+        kernel.vfs_files[vidx].data.push(0u8)
+    }
+    for i in 0u64..size {
+        let at = pos + i
+        if at < kernel.vfs_files[vidx].data.len() {
+            kernel.vfs_files[vidx].data[at] = chunk[i]
+        } else {
+            kernel.vfs_files[vidx].data.push(chunk[i])
+        }
+    }
+    kernel.fs_fds[slot].pos = pos + size
+    if nwr_ea != 0u32 {
+        vm.write_u64(nwr_ea, size)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_close(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let fd = ctx.arg(0u64).to_i32()
+    if fd < 3i32 || (fd - 3i32).to_u64() >= kernel.fs_fds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (fd - 3i32).to_u64()
+    if !kernel.fs_fds[slot].active {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    kernel.fs_fds[slot].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = fd, r4 = offset(s64), r5 = whence, r6 = u64* pos_out
+pub fn sys_fs_lseek(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let fd = ctx.arg(0u64).to_i32()
+    let offset = ctx.arg(1u64).to_i64()
+    let whence = ctx.arg(2u64).to_i32()
+    let pos_ea = ctx.arg(3u64).to_u32()
+    if fd < 3i32 || (fd - 3i32).to_u64() >= kernel.fs_fds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (fd - 3i32).to_u64()
+    if !kernel.fs_fds[slot].active || kernel.fs_fds[slot].vfs_idx < 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let vidx = kernel.fs_fds[slot].vfs_idx.to_u64()
+    let flen = kernel.vfs_files[vidx].data.len().to_i64()
+    let base: i64 = match whence {
+        0i32 => 0i64,
+        1i32 => kernel.fs_fds[slot].pos.to_i64(),
+        2i32 => flen,
+        _ => return set_ret(mut ctx, ps3_core.CELL_EINVAL),
+    }
+    let next = base + offset
+    if next < 0i64 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    kernel.fs_fds[slot].pos = next.to_u64()
+    if pos_ea != 0u32 {
+        vm.write_u64(pos_ea, next.to_u64())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = path_ptr, r4 = CellFsStat* out
+pub fn sys_fs_stat(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let path_ea = ctx.arg(0u64).to_u32()
+    let stat_ea = ctx.arg(1u64).to_u32()
+    if path_ea == 0u32 || stat_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let path = vm.read_cstr(path_ea, 512u64)
+    let .Some(vidx) = find_vfs_file(kernel, path) else {
+        return set_ret(mut ctx, ps3_core.CELL_ENOENT)
+    }
+    write_cell_fs_stat(mut vm, stat_ea, kernel.vfs_files[vidx].is_dir, kernel.vfs_files[vidx].data.len(), kernel.vfs_files[vidx].mtime)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_fstat(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let fd = ctx.arg(0u64).to_i32()
+    let stat_ea = ctx.arg(1u64).to_u32()
+    if fd < 3i32 || (fd - 3i32).to_u64() >= kernel.fs_fds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (fd - 3i32).to_u64()
+    if !kernel.fs_fds[slot].active || kernel.fs_fds[slot].vfs_idx < 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let vidx = kernel.fs_fds[slot].vfs_idx.to_u64()
+    if stat_ea != 0u32 {
+        write_cell_fs_stat(mut vm, stat_ea, kernel.vfs_files[vidx].is_dir, kernel.vfs_files[vidx].data.len(), kernel.vfs_files[vidx].mtime)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+priv fn ensure_trailing_slash(dir: str) -> str {
+    let raw: [u8] = dir
+    if raw.len() == 0u64 { return "/" }
+    if raw[raw.len() - 1u64] == 0x2Fu8 { return dir.clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str(dir)
+    b.push_byte(0x2Fu8)
+    (try b.to_str()).ok() ?? dir
+}
+
+// r3 = path_ptr, r4 = s32* dir_fd_out
+pub fn sys_fs_opendir(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let path_ea = ctx.arg(0u64).to_u32()
+    let fd_out = ctx.arg(1u64).to_u32()
+    if path_ea == 0u32 || fd_out == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let dir_path = vm.read_cstr(path_ea, 512u64)
+    let prefix = ensure_trailing_slash(dir_path)
+    let exists = false
+    let entries: Vec<str> = []
+    let is_dirs: Vec<bool> = []
+    for i in 0u64..kernel.vfs_files.len() {
+        if !kernel.vfs_files[i].active { continue }
+        let p = kernel.vfs_files[i].path
+        if p == dir_path && kernel.vfs_files[i].is_dir {
+            exists = true
+        } else if str_starts_with(p, prefix) && p.len() > prefix.len() {
+            exists = true
+            let rest = str_slice(p, prefix.len(), p.len())
+            if str_find_sub(rest, "/") is .None {
+                entries.push(rest)
+                is_dirs.push(kernel.vfs_files[i].is_dir)
+            }
+        }
+    }
+    if !exists {
+        return set_ret(mut ctx, ps3_core.CELL_ENOENT)
+    }
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.fs_dirs.len() {
+        if !kernel.fs_dirs[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.fs_dirs.len() >= SYS_FS_DIR_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+            }
+            let idx = kernel.fs_dirs.len()
+            kernel.fs_dirs.push(FsDirInfo {})
+            idx
+        },
+    }
+    kernel.fs_dirs[slot] = FsDirInfo {
+        active: true,
+        path: dir_path,
+        entries: move entries,
+        entry_is_dir: move is_dirs,
+        cursor: 0u64,
+    }
+    vm.write_u32(fd_out, (slot + 1u64).to_u32())
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = dir_fd, r4 = CellFsDirent* out, r5 = u64* nread_out
+pub fn sys_fs_readdir(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let dir_fd = ctx.arg(0u64).to_i32()
+    let dirent_ea = ctx.arg(1u64).to_u32()
+    let nread_ea = ctx.arg(2u64).to_u32()
+    if dir_fd <= 0i32 || (dir_fd - 1i32).to_u64() >= kernel.fs_dirs.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (dir_fd - 1i32).to_u64()
+    if !kernel.fs_dirs[slot].active {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let cur = kernel.fs_dirs[slot].cursor
+    if cur >= kernel.fs_dirs[slot].entries.len() {
+        if nread_ea != 0u32 {
+            vm.write_u64(nread_ea, 0u64)
+        }
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    let name = kernel.fs_dirs[slot].entries[cur]
+    let is_dir = kernel.fs_dirs[slot].entry_is_dir[cur]
+    kernel.fs_dirs[slot].cursor = cur + 1u64
+    let raw: [u8] = name
+    let namlen = if raw.len() > 255u64 { 255u64 } else { raw.len() }
+    if dirent_ea != 0u32 {
+        vm.write_u8(dirent_ea + 0u32, if is_dir { CELL_FS_TYPE_DIRECTORY } else { CELL_FS_TYPE_REGULAR })
+        vm.write_u8(dirent_ea + 1u32, namlen.to_u8())
+        for i in 0u64..namlen {
+            vm.write_u8(dirent_ea + 2u32 + i.to_u32(), raw[i])
+        }
+        vm.write_u8(dirent_ea + 2u32 + namlen.to_u32(), 0u8)
+    }
+    if nread_ea != 0u32 {
+        vm.write_u64(nread_ea, namlen + 2u64)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_closedir(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let dir_fd = ctx.arg(0u64).to_i32()
+    if dir_fd <= 0i32 || (dir_fd - 1i32).to_u64() >= kernel.fs_dirs.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (dir_fd - 1i32).to_u64()
+    if !kernel.fs_dirs[slot].active {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    kernel.fs_dirs[slot].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_mkdir(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let path_ea = ctx.arg(0u64).to_u32()
+    if path_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let path = vm.read_cstr(path_ea, 512u64)
+    if find_vfs_file(kernel, path) is .Some(_) {
+        return set_ret(mut ctx, ps3_core.CELL_EEXIST)
+    }
+    kernel.mount_vfs_dir(path)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_rename(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let old_ea = ctx.arg(0u64).to_u32()
+    let new_ea = ctx.arg(1u64).to_u32()
+    if old_ea == 0u32 || new_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let old_p = vm.read_cstr(old_ea, 512u64)
+    let new_p = vm.read_cstr(new_ea, 512u64)
+    let .Some(idx) = find_vfs_file(kernel, old_p) else {
+        return set_ret(mut ctx, ps3_core.CELL_ENOENT)
+    }
+    kernel.vfs_files[idx].path = new_p
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_unlink(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let path_ea = ctx.arg(0u64).to_u32()
+    if path_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let path = vm.read_cstr(path_ea, 512u64)
+    let .Some(idx) = find_vfs_file(kernel, path) else {
+        return set_ret(mut ctx, ps3_core.CELL_ENOENT)
+    }
+    kernel.vfs_files[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_rmdir(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) -> i32 {
+    let path_ea = ctx.arg(0u64).to_u32()
+    if path_ea == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let path = vm.read_cstr(path_ea, 512u64)
+    let .Some(idx) = find_vfs_file(kernel, path) else {
+        return set_ret(mut ctx, ps3_core.CELL_ENOENT)
+    }
+    kernel.vfs_files[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_ftruncate(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let fd = ctx.arg(0u64).to_i32()
+    let size = ctx.arg(1u64)
+    if fd < 3i32 || (fd - 3i32).to_u64() >= kernel.fs_fds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let slot = (fd - 3i32).to_u64()
+    if !kernel.fs_fds[slot].active || kernel.fs_fds[slot].vfs_idx < 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_EBADF)
+    }
+    let vidx = kernel.fs_fds[slot].vfs_idx.to_u64()
+    while kernel.vfs_files[vidx].data.len() > size {
+        let _ = try kernel.vfs_files[vidx].data.pop()
+    }
+    while kernel.vfs_files[vidx].data.len() < size {
+        kernel.vfs_files[vidx].data.push(0u8)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_fget_block_size(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let blk_ea = ctx.arg(1u64).to_u32()
+    let sec_ea = ctx.arg(2u64).to_u32()
+    if blk_ea != 0u32 { vm.write_u64(blk_ea, 4096u64) }
+    if sec_ea != 0u32 { vm.write_u64(sec_ea, 512u64) }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_fs_get_block_size(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let blk_ea = ctx.arg(1u64).to_u32()
+    let sec_ea = ctx.arg(2u64).to_u32()
+    if blk_ea != 0u32 { vm.write_u64(blk_ea, 4096u64) }
+    if sec_ea != 0u32 { vm.write_u64(sec_ea, 512u64) }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}

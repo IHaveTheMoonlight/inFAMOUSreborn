@@ -1,0 +1,772 @@
+namespace infamous_game
+
+// ============================================================================
+// inFamous Runtime Configuration (config.toml + settings.ini + env overrides)
+// Ported from infamous-recomp/config.toml, main.cpp, infamous_clock_probe.h,
+// car_v233.h, and stubs.cpp
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum GraphicsBackend {
+    Auto
+    D3d12
+    Metal
+    Vulkan
+    NullHeadless
+}
+
+@derive(Copy, Eq)
+pub enum AudioBackend {
+    Auto
+    Wasapi
+    Sdl
+    Null
+}
+
+@derive(Copy, Eq)
+pub enum VsyncMode {
+    On
+    Off
+    Adaptive
+}
+
+@derive(Copy, Eq)
+pub enum UpscaleMode {
+    Off
+    Fsr
+    Fsr2
+    Fsr3
+    Bilinear
+    Nearest
+}
+
+@derive(Copy, Eq)
+pub enum ModuleMode {
+    Hle
+    Lle
+    Auto
+}
+
+pub fn UpscaleMode.parse(s: str) -> UpscaleMode {
+    let t: view str = std.text.trim_view(s)
+    let v: str = t.to_owned()
+    if str_eq_ci_cfg(v, "fsr") || str_eq_ci_cfg(v, "fsr1") || v == "1" {
+        return .Fsr
+    }
+    if str_eq_ci_cfg(v, "fsr2") || v == "2" {
+        return .Fsr2
+    }
+    if str_eq_ci_cfg(v, "fsr3") || v == "3" {
+        return .Fsr3
+    }
+    if str_eq_ci_cfg(v, "bilinear") || v == "4" {
+        return .Bilinear
+    }
+    if str_eq_ci_cfg(v, "nearest") || v == "5" {
+        return .Nearest
+    }
+    .Off
+}
+
+pub fn UpscaleMode.as_str(m: UpscaleMode) -> str {
+    match m {
+        .Off => "off",
+        .Fsr => "fsr",
+        .Fsr2 => "fsr2",
+        .Fsr3 => "fsr3",
+        .Bilinear => "bilinear",
+        .Nearest => "nearest",
+    }
+}
+
+pub fn VsyncMode.as_str(m: VsyncMode) -> str {
+    match m {
+        .On => "on",
+        .Off => "off",
+        .Adaptive => "adaptive",
+    }
+}
+
+pub struct GameConfig {
+    // Metadata & paths (config.toml [input]/[output])
+    pub title: str
+    pub title_id: str
+    pub elf_path: str
+    pub sfo_path: str
+    pub vfs_root: str
+    pub output_dir: str
+    pub func_prefix: str
+    pub generate_func_table: bool
+
+    // Display & graphics (config.toml [graphics] + settings.ini)
+    pub graphics_backend: GraphicsBackend
+    pub width: u32
+    pub height: u32
+    pub fullscreen: bool
+    pub vsync: VsyncMode
+    pub present_vsync: bool
+    pub fps_cap: i32
+    pub fps_cap_key: bool
+    pub scale_factor: u32
+    pub res_scale: f32
+    pub shadows: bool
+    pub tex_aniso: u32
+    pub tex_mips: bool
+    pub kbm_glyphs: bool
+    pub pad_mouse_speed: f32
+
+    // Post-processing / upscaling / frame gen
+    pub upscale_mode: UpscaleMode
+    pub frame_gen: bool
+    pub depth_blur: bool
+    pub depth_blur_smooth: f32
+
+    // Language (BCES00220 EU multi-language)
+    pub lang: GameLang
+    pub ps3_lang: i32
+
+    // Parked-car & traffic spawner knobs (car_v233.h)
+    pub car_park_scale: f32
+    pub car_park_modes: u32
+    pub car_dist_scale: f32
+    pub car_traffic_radius: f32
+    pub car_spawn_min_dist: f32
+    pub car_spawn_vis_radius: f32
+    pub car_vis: bool
+    pub car_v233_phase: bool
+
+    // LOD scaling & adaptive LOD (infamous_clock_probe.h)
+    pub lod_class_scale: f32
+    pub lod_dist_scale: f32
+    pub adapt_lod: bool
+    pub adapt_lod_min: f32
+    pub adapt_lod_lo_fps: f32
+    pub adapt_lod_hi_fps: f32
+    pub adapt_lod_sec: f32
+    pub adapt_lod_tau: f32
+    pub adapt_lod_phase: i32
+
+    // Animation LOD (stubs.cpp v216)
+    pub anim_lod: bool
+    pub anim_lod_max: u32
+    pub anim_lod_all: bool
+    pub anim_lod_player_pos: bool
+    pub anim_lod_dump: bool
+
+    // Trainer & overlay / diagnostics
+    pub trainer: bool
+    pub pause_native: bool
+    pub heartbeat: bool
+    pub sim_trace: bool
+    pub cell_probe: bool
+    pub rsx_idle_sleep: bool
+    pub rsx_idle_ms: u32
+    pub close_keeps_running: bool
+    pub stdout_unbuffered: bool
+    pub log_async: bool
+    pub log_async_phase: i32
+    pub low_cpu: bool
+    pub movie_pool_wait_ms: u32
+    pub fast_host: bool
+    pub ps3_affinity_mask: u64
+    pub hangdump_spec: str
+    pub lwcond_strict_lr: str
+
+    // SPU / movie defaults (main.cpp)
+    pub rd_spu_interp: bool
+    pub rd_spu_persist: bool
+    pub spu_lifted_recv: bool
+    pub spu_fast_tail: bool
+    pub infamous_bink_completion: bool
+
+    // Memory & threading (config.toml [memory]/[threading])
+    pub main_ram_mb: u32
+    pub vram_mb: u32
+    pub thread_stack_kb: u32
+    pub max_ppu_threads: u32
+    pub max_spu_threads: u32
+    pub use_host_threads: bool
+
+    // Audio (config.toml [audio])
+    pub audio_backend: AudioBackend
+    pub sample_rate: u32
+    pub buffer_size: u32
+
+    // Debug (config.toml [debug])
+    pub log_hle_calls: bool
+    pub log_missing_nids: bool
+    pub break_on_unimplemented: bool
+    pub dump_disassembly: bool
+    pub breakpoint_address: u32
+
+    // Bookkeeping
+    pub ini_values_loaded: u32
+}
+
+pub fn default_graphics_backend() -> GraphicsBackend {
+    if ps3_core.is_windows() {
+        .D3d12
+    } else if std.os.target() is .MacOs {
+        .Metal
+    } else {
+        .NullHeadless
+    }
+}
+
+pub fn default_audio_backend() -> AudioBackend {
+    if ps3_core.is_windows() {
+        .Wasapi
+    } else {
+        .Sdl
+    }
+}
+
+pub fn GameConfig.default() -> GameConfig {
+    GameConfig {
+        title: "inFamous (BCES00220)",
+        title_id: "BCES00220",
+        elf_path: "../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf",
+        sfo_path: "../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PARAM.SFO",
+        vfs_root: ".",
+        output_dir: "recompiled/",
+        func_prefix: "recomp_",
+        generate_func_table: true,
+
+        graphics_backend: default_graphics_backend(),
+        width: 1280u32,
+        height: 720u32,
+        fullscreen: false,
+        vsync: .On,
+        present_vsync: true,
+        fps_cap: 0,
+        fps_cap_key: false,
+        scale_factor: 1u32,
+        res_scale: 1.0f32,
+        shadows: true,
+        tex_aniso: 1u32,
+        tex_mips: true,
+        kbm_glyphs: false,
+        pad_mouse_speed: 1.0f32,
+
+        upscale_mode: .Off,
+        frame_gen: false,
+        depth_blur: true,
+        depth_blur_smooth: 1.0f32,
+
+        lang: .En,
+        ps3_lang: CELL_SYSUTIL_LANG_ENGLISH_US,
+
+        car_park_scale: 1.0f32,
+        car_park_modes: 7u32,
+        car_dist_scale: 1.0f32,
+        car_traffic_radius: 0.0f32,
+        car_spawn_min_dist: 0.0f32,
+        car_spawn_vis_radius: 0.0f32,
+        car_vis: false,
+        car_v233_phase: false,
+
+        lod_class_scale: 1.0f32,
+        lod_dist_scale: 1.0f32,
+        adapt_lod: false,
+        adapt_lod_min: 1.0f32,
+        adapt_lod_lo_fps: 58.0f32,
+        adapt_lod_hi_fps: 64.0f32,
+        adapt_lod_sec: 2.0f32,
+        adapt_lod_tau: 30.0f32,
+        adapt_lod_phase: -1,
+
+        anim_lod: false,
+        anim_lod_max: 0x30u32,
+        anim_lod_all: false,
+        anim_lod_player_pos: true,
+        anim_lod_dump: false,
+
+        trainer: true,
+        pause_native: true,
+        heartbeat: true,
+        sim_trace: false,
+        cell_probe: true,
+        rsx_idle_sleep: false,
+        rsx_idle_ms: 1u32,
+        close_keeps_running: false,
+        stdout_unbuffered: false,
+        log_async: false,
+        log_async_phase: -1,
+        low_cpu: false,
+        movie_pool_wait_ms: 0u32,
+        fast_host: false,
+        ps3_affinity_mask: 0u64,
+        hangdump_spec: "",
+        lwcond_strict_lr: "18631C,18638C",
+
+        rd_spu_interp: true,
+        rd_spu_persist: true,
+        spu_lifted_recv: true,
+        spu_fast_tail: true,
+        infamous_bink_completion: true,
+
+        main_ram_mb: 256u32,
+        vram_mb: 256u32,
+        thread_stack_kb: 1024u32,
+        max_ppu_threads: 64u32,
+        max_spu_threads: 6u32,
+        use_host_threads: true,
+
+        audio_backend: default_audio_backend(),
+        sample_rate: 48000u32,
+        buffer_size: 512u32,
+
+        log_hle_calls: true,
+        log_missing_nids: true,
+        break_on_unimplemented: false,
+        dump_disassembly: false,
+        breakpoint_address: 0u32,
+
+        ini_values_loaded: 0u32,
+    }
+}
+
+priv fn str_eq_ci_cfg(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca = std.text.byte(a, i)
+        let cb = std.text.byte(b, i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn parse_flag(s: str, default_val: bool) -> bool {
+    let t: view str = std.text.trim_view(s)
+    let v: str = t.to_owned()
+    if v == "1" || str_eq_ci_cfg(v, "true") || str_eq_ci_cfg(v, "on") || str_eq_ci_cfg(v, "yes") {
+        true
+    } else if v == "0" || str_eq_ci_cfg(v, "false") || str_eq_ci_cfg(v, "off") || str_eq_ci_cfg(v, "no") {
+        false
+    } else {
+        default_val
+    }
+}
+
+priv fn parse_f32_or(s: str, fallback: f32) -> f32 {
+    let t: view str = std.text.trim_view(s)
+    (try std.num.parse_f32(t.to_owned())).ok() ?? fallback
+}
+
+priv fn parse_u32_or(s: str, fallback: u32) -> u32 {
+    let t: view str = std.text.trim_view(s)
+    (try std.num.parse_u32(t.to_owned())).ok() ?? fallback
+}
+
+priv fn parse_i32_or(s: str, fallback: i32) -> i32 {
+    let t: view str = std.text.trim_view(s)
+    (try std.num.parse_i32(t.to_owned())).ok() ?? fallback
+}
+
+priv fn parse_u32_hex_or_dec(s: str, fallback: u32) -> u32 {
+    let t: view str = std.text.trim_view(s)
+    let v: str = t.to_owned()
+    if v.len() > 2u64 && std.text.byte(v, 0u64) == 48u8 && (std.text.byte(v, 1u64) == 120u8 || std.text.byte(v, 1u64) == 88u8) {
+        let rest: view str = v[2u64..]
+        return ((try std.num.parse_u64_radix(rest.to_owned(), 16u8)).ok() ?? fallback.to_u64()).to_u32()
+    }
+    parse_u32_or(v, fallback)
+}
+
+priv fn parse_u64_hex_or_dec(s: str, fallback: u64) -> u64 {
+    let t: view str = std.text.trim_view(s)
+    let v: str = t.to_owned()
+    if v.len() > 2u64 && std.text.byte(v, 0u64) == 48u8 && (std.text.byte(v, 1u64) == 120u8 || std.text.byte(v, 1u64) == 88u8) {
+        let rest: view str = v[2u64..]
+        return (try std.num.parse_u64_radix(rest.to_owned(), 16u8)).ok() ?? fallback
+    }
+    (try std.num.parse_u64_radix(v, 16u8)).ok() ?? fallback
+}
+
+/// Returns true if `key` is one of the 12 keys accepted by main.cpp load_settings_ini().
+pub fn is_settings_ini_key(key: str) -> bool {
+    match key {
+        "FULLSCREEN" | "PRESENT_VSYNC" | "UI_FPS_CAP" | "KBM_GLYPHS" | "PAD_MOUSE_SPEED" |
+        "RES_SCALE" | "SHADOWS" | "TEX_ANISO" | "TEX_MIPS" | "UPSCALER" | "FSR_FG" | "PS3_LANG" => true,
+        _ => false,
+    }
+}
+
+/// Strict whitelist parser matching main.cpp load_settings_ini().
+pub fn GameConfig.apply_settings_ini_kv(mut cfg: GameConfig, key: str, value: str) -> bool {
+    if !is_settings_ini_key(key) {
+        return false
+    }
+    cfg.apply_kv(key, value)
+}
+
+/// Applies the LOW_CPU=1 preset from main.cpp (wins over launcher defaults).
+pub fn GameConfig.apply_low_cpu_preset(mut cfg: GameConfig) {
+    cfg.low_cpu = true
+    cfg.anim_lod = true
+    cfg.adapt_lod = true
+    cfg.adapt_lod_min = 0.7f32
+}
+
+/// Applies any runtime configuration key/value pair (settings.ini or env var).
+pub fn GameConfig.apply_kv(mut cfg: GameConfig, raw_key: str, raw_val: str) -> bool {
+    let kt: view str = std.text.trim_view(raw_key)
+    let vt: view str = std.text.trim_view(raw_val)
+    let k: str = kt.to_owned()
+    let v: str = vt.to_owned()
+    match k {
+        "PS3_TITLE" => { if v.len() > 0u64 { cfg.title = v }; true },
+        "PS3_VFS_ROOT" => { if v.len() > 0u64 { cfg.vfs_root = v }; true },
+        "FULLSCREEN" => { cfg.fullscreen = parse_flag(v, cfg.fullscreen); true },
+        "PRESENT_VSYNC" => {
+            let on = parse_flag(v, cfg.present_vsync)
+            cfg.present_vsync = on
+            cfg.vsync = if on { .On } else { .Off }
+            true
+        },
+        "VSYNC" => {
+            if str_eq_ci_cfg(v, "adaptive") {
+                cfg.vsync = .Adaptive
+                cfg.present_vsync = true
+            } else {
+                let on = parse_flag(v, cfg.present_vsync)
+                cfg.present_vsync = on
+                cfg.vsync = if on { .On } else { .Off }
+            }
+            true
+        },
+        "WIDTH" => { cfg.width = parse_u32_or(v, cfg.width); true },
+        "HEIGHT" => { cfg.height = parse_u32_or(v, cfg.height); true },
+        "UI_FPS_CAP" => {
+            let cap = parse_i32_or(v, cfg.fps_cap)
+            cfg.fps_cap = if cap < 0 { 0 } else { cap }
+            true
+        },
+        "INFAMOUS_FPS_CAP" => {
+            let cap = parse_f32_or(v, cfg.fps_cap.to_f32())
+            if cap >= 5.0f32 && cap <= 240.0f32 {
+                cfg.fps_cap = cap.to_i32()
+            } else if cap == 0.0f32 {
+                cfg.fps_cap = 0
+            }
+            true
+        },
+        "INFAMOUS_FPS_CAP_KEY" => {
+            cfg.fps_cap_key = parse_flag(v, cfg.fps_cap_key)
+            if cfg.fps_cap_key && (cfg.fps_cap < 5 || cfg.fps_cap > 240) {
+                cfg.fps_cap = 30
+            }
+            true
+        },
+        "KBM_GLYPHS" => { cfg.kbm_glyphs = parse_flag(v, cfg.kbm_glyphs); true },
+        "PAD_MOUSE_SPEED" => {
+            let s = parse_f32_or(v, cfg.pad_mouse_speed)
+            if s > 0.0f32 && s <= 20.0f32 { cfg.pad_mouse_speed = s }
+            true
+        },
+        "RES_SCALE" => {
+            let s = parse_f32_or(v, cfg.res_scale)
+            if s >= 0.25f32 && s <= 4.0f32 {
+                cfg.res_scale = s
+                cfg.scale_factor = if s >= 1.0f32 { s.to_u32() } else { 1u32 }
+            }
+            true
+        },
+        "SHADOWS" => { cfg.shadows = parse_flag(v, cfg.shadows); true },
+        "TEX_ANISO" => {
+            let a = parse_u32_or(v, cfg.tex_aniso)
+            if a >= 1u32 && a <= 16u32 { cfg.tex_aniso = a }
+            true
+        },
+        "TEX_MIPS" => { cfg.tex_mips = parse_flag(v, cfg.tex_mips); true },
+        "UPSCALER" | "UPSCALE_MODE" => { cfg.upscale_mode = UpscaleMode.parse(v); true },
+        "FSR_FG" | "FRAME_GEN" => { cfg.frame_gen = parse_flag(v, cfg.frame_gen); true },
+        "DEPTH_BLUR" => { cfg.depth_blur = parse_flag(v, cfg.depth_blur); true },
+        "DEPTH_BLUR_SMOOTH" => {
+            let s = parse_f32_or(v, cfg.depth_blur_smooth)
+            if s >= 0.0f32 && s <= 16.0f32 { cfg.depth_blur_smooth = s }
+            true
+        },
+        "PS3_LANG" => {
+            if GameLang.parse(v) is .Some(gl) {
+                cfg.lang = gl
+                cfg.ps3_lang = gl.to_cell_sysutil_lang()
+            } else {
+                let code = parse_i32_or(v, cfg.ps3_lang)
+                cfg.ps3_lang = code
+                cfg.lang = GameLang.from_cell_sysutil_lang(code)
+            }
+            true
+        },
+        "CAR_PARK_SCALE" => {
+            let s = parse_f32_or(v, cfg.car_park_scale)
+            cfg.car_park_scale = if s >= 0.25f32 && s <= 8.0f32 { s } else { 1.0f32 }
+            true
+        },
+        "CAR_PARK_MODES" => {
+            cfg.car_park_modes = parse_u32_or(v, cfg.car_park_modes) & 0xFFu32
+            true
+        },
+        "CAR_DIST_SCALE" => {
+            let s = parse_f32_or(v, cfg.car_dist_scale)
+            cfg.car_dist_scale = if s > 0.05f32 && s < 20.0f32 { s } else { 1.0f32 }
+            true
+        },
+        "CAR_TRAFFIC_RADIUS" => {
+            let r = parse_f32_or(v, cfg.car_traffic_radius)
+            cfg.car_traffic_radius = if r > 100.0f32 && r < 200000.0f32 { r } else { 0.0f32 }
+            true
+        },
+        "CAR_SPAWN_MIN_DIST" => {
+            let d = parse_f32_or(v, cfg.car_spawn_min_dist)
+            cfg.car_spawn_min_dist = if d > 100.0f32 && d < 100000.0f32 { d } else { 0.0f32 }
+            true
+        },
+        "CAR_SPAWN_VIS_RADIUS" => {
+            let r = parse_f32_or(v, cfg.car_spawn_vis_radius)
+            cfg.car_spawn_vis_radius = if r > 10.0f32 && r < 50000.0f32 { r } else { 0.0f32 }
+            true
+        },
+        "CARVIS" => { cfg.car_vis = parse_flag(v, cfg.car_vis); true },
+        "CAR_V233_PHASE" => { cfg.car_v233_phase = parse_flag(v, cfg.car_v233_phase); true },
+        "LOD_CLASS_SCALE" => {
+            let s = parse_f32_or(v, cfg.lod_class_scale)
+            cfg.lod_class_scale = if s >= 0.25f32 && s <= 20.0f32 { s } else { 1.0f32 }
+            true
+        },
+        "LOD_DIST_SCALE" => {
+            let s = parse_f32_or(v, cfg.lod_dist_scale)
+            cfg.lod_dist_scale = if s >= 0.25f32 && s <= 20.0f32 { s } else { 1.0f32 }
+            true
+        },
+        "ADAPT_LOD" => { cfg.adapt_lod = parse_flag(v, cfg.adapt_lod); true },
+        "ADAPT_LOD_MIN" => { cfg.adapt_lod_min = parse_f32_or(v, cfg.adapt_lod_min); true },
+        "ADAPT_LOD_LO_FPS" => { cfg.adapt_lod_lo_fps = parse_f32_or(v, cfg.adapt_lod_lo_fps); true },
+        "ADAPT_LOD_HI_FPS" => { cfg.adapt_lod_hi_fps = parse_f32_or(v, cfg.adapt_lod_hi_fps); true },
+        "ADAPT_LOD_SEC" => { cfg.adapt_lod_sec = parse_f32_or(v, cfg.adapt_lod_sec); true },
+        "ADAPT_LOD_TAU" => { cfg.adapt_lod_tau = parse_f32_or(v, cfg.adapt_lod_tau); true },
+        "ADAPT_LOD_PHASE" => {
+            if v == "0" { cfg.adapt_lod_phase = 0 }
+            else if v == "1" { cfg.adapt_lod_phase = 1 }
+            else { cfg.adapt_lod_phase = -1 }
+            true
+        },
+        "ANIM_LOD" => { cfg.anim_lod = parse_flag(v, cfg.anim_lod); true },
+        "ANIM_LOD_MAX" => { cfg.anim_lod_max = parse_u32_hex_or_dec(v, cfg.anim_lod_max); true },
+        "ANIM_LOD_ALL" => { cfg.anim_lod_all = parse_flag(v, cfg.anim_lod_all); true },
+        "ANIM_LOD_PLAYER_POS" => { cfg.anim_lod_player_pos = parse_flag(v, cfg.anim_lod_player_pos); true },
+        "ANIM_LOD_DUMP" => { cfg.anim_lod_dump = parse_flag(v, cfg.anim_lod_dump); true },
+        "TRAINER" => { cfg.trainer = parse_flag(v, cfg.trainer); true },
+        "PAUSE_NATIVE" => { cfg.pause_native = parse_flag(v, cfg.pause_native); true },
+        "HEARTBEAT" => { cfg.heartbeat = parse_flag(v, cfg.heartbeat); true },
+        "INFAMOUS_SIM_TRACE" => { cfg.sim_trace = parse_flag(v, cfg.sim_trace); true },
+        "CELL_PROBE" => { cfg.cell_probe = parse_flag(v, cfg.cell_probe); true },
+        "RSX_IDLE_SLEEP" => { cfg.rsx_idle_sleep = parse_flag(v, cfg.rsx_idle_sleep); true },
+        "RSX_IDLE_MS" => {
+            let ms = parse_u32_or(v, cfg.rsx_idle_ms)
+            cfg.rsx_idle_ms = if ms < 1u32 { 1u32 } else { ms }
+            true
+        },
+        "CLOSE_KEEPS_RUNNING" => { cfg.close_keeps_running = parse_flag(v, cfg.close_keeps_running); true },
+        "PS3_STDOUT_UNBUFFERED" => { cfg.stdout_unbuffered = parse_flag(v, cfg.stdout_unbuffered); true },
+        "LOG_ASYNC" => { cfg.log_async = parse_flag(v, cfg.log_async); true },
+        "LOG_ASYNC_PHASE" => {
+            if v == "0" { cfg.log_async_phase = 0 }
+            else if v == "1" { cfg.log_async_phase = 1 }
+            else { cfg.log_async_phase = -1 }
+            true
+        },
+        "LOW_CPU" => {
+            if parse_flag(v, false) { cfg.apply_low_cpu_preset() }
+            else { cfg.low_cpu = false }
+            true
+        },
+        "INFAMOUS_MOVIE_POOL_WAIT_MS" => { cfg.movie_pool_wait_ms = parse_u32_or(v, cfg.movie_pool_wait_ms); true },
+        "PS3_FAST_HOST" => { cfg.fast_host = parse_flag(v, cfg.fast_host); true },
+        "PS3_AFFINITY" => { cfg.ps3_affinity_mask = parse_u64_hex_or_dec(v, cfg.ps3_affinity_mask); true },
+        "INFAMOUS_HANGDUMP" => { cfg.hangdump_spec = v; true },
+        "PS3_LWCOND_STRICT_LR" => { cfg.lwcond_strict_lr = v; true },
+        "RD_SPU_INTERP" => { cfg.rd_spu_interp = parse_flag(v, cfg.rd_spu_interp); true },
+        "RD_SPU_PERSIST" => { cfg.rd_spu_persist = parse_flag(v, cfg.rd_spu_persist); true },
+        "SPU_LIFTED_RECV" => { cfg.spu_lifted_recv = parse_flag(v, cfg.spu_lifted_recv); true },
+        "SPU_FAST_TAIL" => { cfg.spu_fast_tail = parse_flag(v, cfg.spu_fast_tail); true },
+        "INFAMOUS_BINK_COMPLETION" => { cfg.infamous_bink_completion = parse_flag(v, cfg.infamous_bink_completion); true },
+        "SAMPLE_RATE" => { cfg.sample_rate = parse_u32_or(v, cfg.sample_rate); true },
+        "BUFFER_SIZE" => { cfg.buffer_size = parse_u32_or(v, cfg.buffer_size); true },
+        _ => false,
+    }
+}
+
+/// Parses INI text (settings.ini style; also tolerates `[section]` lines, `;` and `#` comments, and CRLF).
+/// When `strict_settings_ini` is true, only the 12 keys from main.cpp's load_settings_ini() are accepted.
+/// Returns the number of applied settings.
+pub fn GameConfig.parse_ini_ex(mut cfg: GameConfig, text: str, strict_settings_ini: bool) -> u32 {
+    let loaded: u32 = 0u32
+    let pos: u64 = 0u64
+    let n = text.len()
+    while pos < n {
+        let start = pos
+        while pos < n && std.text.byte(text, pos) != 10u8 {
+            pos = pos + 1u64
+        }
+        let end = pos
+        if pos < n { pos = pos + 1u64 }
+        // Trim trailing '\r'
+        let line_end = if end > start && std.text.byte(text, end - 1u64) == 13u8 { end - 1u64 } else { end }
+        if line_end <= start { continue }
+        let line_v: view str = text[start..line_end]
+        let trimmed: view str = std.text.trim_view(line_v)
+        if trimmed.len() == 0u64 { continue }
+        let first = std.text.byte(trimmed, 0u64)
+        // Skip comments (';', '#') and section headers ('[')
+        if first == 59u8 || first == 35u8 || first == 91u8 { continue }
+        let line_s: str = trimmed.to_owned()
+        let eq_opt = (try std.text.find(line_s, "=")).ok()
+        if eq_opt is .Some(eq_idx) {
+            let key_s: str = {
+                let key_v: view str = line_s[0u64..eq_idx]
+                std.text.trim_view(key_v).to_owned()
+            }
+            let val_s: str = {
+                let val_v: view str = line_s[(eq_idx + 1u64)..]
+                std.text.trim_view(val_v).to_owned()
+            }
+            let ok = if strict_settings_ini {
+                cfg.apply_settings_ini_kv(key_s, val_s)
+            } else {
+                cfg.apply_kv(key_s, val_s)
+            }
+            if ok {
+                loaded = loaded + 1u32
+            }
+        }
+    }
+    if strict_settings_ini && !cfg.fps_cap_key {
+        // Matches main.cpp: the frame limiter hook must exist once settings.ini is loaded.
+        cfg.fps_cap_key = true
+    }
+    cfg.ini_values_loaded = cfg.ini_values_loaded + loaded
+    loaded
+}
+
+pub fn GameConfig.parse_ini(mut cfg: GameConfig, text: str) -> u32 {
+    cfg.parse_ini_ex(text, false)
+}
+
+pub fn GameConfig.parse_settings_ini(mut cfg: GameConfig, text: str) -> u32 {
+    cfg.parse_ini_ex(text, true)
+}
+
+/// Serializes the 12 settings.ini menu keys back to INI format.
+pub fn GameConfig.serialize_settings_ini(cfg: GameConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("FULLSCREEN=")
+    b.push_str(if cfg.fullscreen { "1" } else { "0" })
+    b.push_str("\nPRESENT_VSYNC=")
+    b.push_str(if cfg.present_vsync { "1" } else { "0" })
+    b.push_str("\nUI_FPS_CAP=")
+    b.push_i64(cfg.fps_cap.to_i64())
+    b.push_str("\nKBM_GLYPHS=")
+    b.push_str(if cfg.kbm_glyphs { "1" } else { "0" })
+    b.push_str("\nPAD_MOUSE_SPEED=")
+    push_f32_simple(mut b, cfg.pad_mouse_speed)
+    b.push_str("\nRES_SCALE=")
+    push_f32_simple(mut b, cfg.res_scale)
+    b.push_str("\nSHADOWS=")
+    b.push_str(if cfg.shadows { "1" } else { "0" })
+    b.push_str("\nTEX_ANISO=")
+    b.push_u64(cfg.tex_aniso.to_u64())
+    b.push_str("\nTEX_MIPS=")
+    b.push_str(if cfg.tex_mips { "1" } else { "0" })
+    b.push_str("\nUPSCALER=")
+    b.push_str(cfg.upscale_mode.as_str())
+    b.push_str("\nFSR_FG=")
+    b.push_str(if cfg.frame_gen { "1" } else { "0" })
+    b.push_str("\nPS3_LANG=")
+    b.push_i64(cfg.ps3_lang.to_i64())
+    b.push_byte(10u8)
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn push_f32_simple(mut b: std.bytes.Bytes, x: f32) {
+    let neg = x < 0.0f32
+    let ax = if neg { 0.0f32 - x } else { x }
+    if neg { b.push_byte(45u8) }
+    let scaled = std.f64.round_ties_even(ax.to_f64() * 100.0f64).to_i64()
+    let whole = scaled / 100i64
+    let frac = scaled % 100i64
+    b.push_i64(whole)
+    b.push_byte(46u8)
+    if frac < 10i64 { b.push_byte(48u8) }
+    b.push_i64(frac)
+}
+
+/// Loads settings.ini from disk using std.sys.Fs. Returns false if missing or unreadable.
+pub fn GameConfig.load_ini_file(mut cfg: GameConfig, path: str) -> bool needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if text_opt is .Some(text) {
+        let _ = cfg.parse_settings_ini(text)
+        return true
+    }
+    false
+}
+
+/// Loads recognized runtime env vars using std.sys.Env. Returns count applied.
+pub fn GameConfig.load_from_os_env(mut cfg: GameConfig) -> u32 needs { std.sys.Env } {
+    let keys: [str; 38] = [
+        "PS3_TITLE", "PS3_VFS_ROOT", "FULLSCREEN", "PRESENT_VSYNC", "VSYNC",
+        "WIDTH", "HEIGHT", "UI_FPS_CAP", "INFAMOUS_FPS_CAP", "INFAMOUS_FPS_CAP_KEY",
+        "KBM_GLYPHS", "PAD_MOUSE_SPEED", "RES_SCALE", "SHADOWS", "TEX_ANISO",
+        "TEX_MIPS", "UPSCALER", "UPSCALE_MODE", "FSR_FG", "FRAME_GEN",
+        "DEPTH_BLUR", "DEPTH_BLUR_SMOOTH", "PS3_LANG", "CAR_PARK_SCALE", "CAR_PARK_MODES",
+        "CAR_DIST_SCALE", "CAR_TRAFFIC_RADIUS", "CAR_SPAWN_MIN_DIST", "CAR_SPAWN_VIS_RADIUS",
+        "CARVIS", "CAR_V233_PHASE", "LOD_CLASS_SCALE", "LOD_DIST_SCALE", "ADAPT_LOD",
+        "TRAINER", "HEARTBEAT", "LOW_CPU", "INFAMOUS_SIM_TRACE",
+    ]
+    let applied: u32 = 0u32
+    for i in 0u64..38u64 {
+        let k = keys[i]
+        let v_opt = (try std.os.env(k)).ok()
+        if v_opt is .Some(v) {
+            if cfg.apply_kv(k, v) {
+                applied = applied + 1u32
+            }
+        }
+    }
+    applied
+}
+
+/// Exact port of main.cpp derive_vfs_root(eboot):
+/// <root>/PS3_GAME/USRDIR/EBOOT.elf -> <root>. Normalizes '\' to '/', strips 3 components.
+pub fn derive_vfs_root(eboot_path: str) -> str {
+    let norm = std.text.replace_ascii_byte(eboot_path, 92u8, 47u8)
+    let len = norm.len()
+    let strips = 0u32
+    while len > 0u64 && strips < 3u32 {
+        len = len - 1u64
+        if std.text.byte(norm, len) == 47u8 {
+            strips = strips + 1u32
+            if strips == 3u32 {
+                break
+            }
+        }
+    }
+    if strips < 3u32 || len == 0u64 {
+        return "."
+    }
+    let prefix: view str = norm[0u64..len]
+    prefix.to_owned()
+}
+
+/// Module mode table matching infamous-recomp/config.toml [modules].
+pub fn default_module_mode(module_name: str) -> ModuleMode {
+    match module_name {
+        "cellSysutil" | "cellSysmodule" | "sysPrxForUser" | "cellFs" | "cellPad" |
+        "cellAudio" | "cellGcmSys" | "cellSpurs" | "cellSync" | "cellSync2" |
+        "cellPngDec" | "cellJpgDec" | "cellFont" | "cellFreeType" | "cellL10n" |
+        "cellResc" | "cellSaveData" | "cellGame" | "cellNetCtl" | "cellSysutilNp" => .Hle,
+        _ => .Auto,
+    }
+}

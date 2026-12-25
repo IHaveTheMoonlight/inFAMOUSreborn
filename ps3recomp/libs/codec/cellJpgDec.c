@@ -12,6 +12,7 @@
 
 #include "cellJpgDec.h"
 #include "cellFs.h"
+#include "ps3emu/blood_hybrid.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -307,6 +308,21 @@ s32 cellJpgDecReadHeader(CellJpgDecMainHandle mainHandle,
     if (jpgdec_load_source(sub) < 0)
         return CELL_JPGDEC_ERROR_OPEN_FILE;
 
+    /* Native Blood v5 JPEG header parser (ps3_hle_codec, Module #16, zero shims) */
+    {
+        u32 bw = 0, bh = 0, bc = 0;
+        if (blood_hybrid_jpg_decode_info(sub->src_data, sub->src_size, &bw, &bh, &bc)) {
+            sub->info.imageWidth    = bw;
+            sub->info.imageHeight   = bh;
+            sub->info.numComponents = bc;
+            sub->info.colorSpace    = (bc == 1u) ? CELL_JPGDEC_GRAYSCALE : CELL_JPGDEC_RGB;
+            printf("[cellJpgDec]   %ux%u, %u components (Native Blood)\n", bw, bh, bc);
+            sub->header_read = 1;
+            jpgdec_info_store(JPG_EA(info), &sub->info);
+            return CELL_OK;
+        }
+    }
+
 #if JPGDEC_HAS_STB
     {
         int w, h, comp;
@@ -455,6 +471,43 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
     u32 datainfo_addr = (u32)(uintptr_t)dataInfo;
     if (!vm_base) return CELL_JPGDEC_ERROR_ARG;
     u8* data_host = vm_base + data_addr;
+
+    /* Native Blood v5 JPEG decoder (ps3_hle_codec, Module #16, zero shims) */
+    if (blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) && sub->info.imageWidth > 0 && sub->info.imageHeight > 0) {
+        u32 desired_comp;
+        switch (sub->in_param.outputColorSpace) {
+            case CELL_JPGDEC_GRAYSCALE: desired_comp = 1; break;
+            case CELL_JPGDEC_RGB:       desired_comp = 3; break;
+            case CELL_JPGDEC_RGBA:      desired_comp = 4; break;
+            case CELL_JPGDEC_ARGB:      desired_comp = 4; break;
+            default:                     desired_comp = 3; break;
+        }
+        u64 total_cap = (u64)sub->info.imageWidth * (u64)sub->info.imageHeight * (u64)desired_comp;
+        if (total_cap > 0 && total_cap <= (64ULL * 1024ULL * 1024ULL)) {
+            u8* pixels = (u8*)malloc((size_t)total_cap);
+            if (pixels) {
+                u32 bw = 0, bh = 0;
+                if (blood_hybrid_jpg_decode_rgba(sub->src_data, sub->src_size, desired_comp,
+                                                 pixels, (u32)total_cap, &bw, &bh)) {
+                    u32 total = bw * bh * desired_comp;
+                    if (sub->in_param.outputColorSpace == CELL_JPGDEC_ARGB && desired_comp == 4) {
+                        for (u32 i = 0; i < total; i += 4) {
+                            u8 r = pixels[i+0], g = pixels[i+1], b = pixels[i+2], a = pixels[i+3];
+                            pixels[i+0] = a; pixels[i+1] = r; pixels[i+2] = g; pixels[i+3] = b;
+                        }
+                    }
+                    memcpy(data_host, pixels, total);
+                    free(pixels);
+                    printf("[cellJpgDec]   decoded %ux%u (%u bytes) -> guest 0x%08X (Native Blood)\n",
+                           bw, bh, total, data_addr);
+                    if (datainfo_addr) vm_write32(datainfo_addr, CELL_JPGDEC_DEC_STATUS_FINISH);
+                    return CELL_OK;
+                }
+                free(pixels);
+                blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "jpg_decode");
+            }
+        }
+    }
 
 #if JPGDEC_HAS_STB
     {

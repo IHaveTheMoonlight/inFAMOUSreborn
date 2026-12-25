@@ -1,0 +1,844 @@
+namespace infamous_game
+
+// ============================================================================
+// Comprehensive Pure-Blood Test Suite for infamous_game
+// ============================================================================
+
+priv fn f32_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+priv fn f64_near(a: f64, b: f64, eps: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+priv fn seed_cole(mut vm: ps3_vm.GuestVm, cole: u32, hp: f32, max_hp: f32, energy: f32, max_energy: f32) {
+    // Seed 3 of 5 player slots so majority vote succeeds with 3 votes
+    vm.write_u32(TR_PLAYER_SLOTS[0], cole)
+    vm.write_u32(TR_PLAYER_SLOTS[1], cole)
+    vm.write_u32(TR_PLAYER_SLOTS[2], 0x11110000u32)
+    vm.write_u32(TR_PLAYER_SLOTS[3], cole)
+    vm.write_u32(TR_PLAYER_SLOTS[4], 0u32)
+    vm.write_u32(cole, TR_CLASS_COLE)
+    vm.write_f32(cole + TR_OFF_POS, 100.0f32)
+    vm.write_f32(cole + TR_OFF_POS + 4u32, 200.0f32)
+    vm.write_f32(cole + TR_OFF_POS + 8u32, 300.0f32)
+    vm.write_f32(cole + TR_OFF_POS + 12u32, 1.0f32)
+    vm.write_f32(cole + TR_OFF_HP_MAX, max_hp)
+    vm.write_f32(cole + TR_OFF_HP, hp)
+    vm.write_f32(cole + TR_OFF_ENERGY, energy)
+    vm.write_f32(cole + TR_OFF_ENERGY_MAX, max_energy)
+    vm.write_u32(cole + TR_OFF_TEAM, TR_DEFAULT_TEAM)
+}
+
+priv fn seed_actor(
+    mut vm: ps3_vm.GuestVm,
+    obj: u32,
+    vtable: u32,
+    hp: f32,
+    max_hp: f32,
+    rel_tab: u32,
+    rel_val: i32,
+) {
+    vm.write_u32(obj, vtable)
+    vm.write_f32(obj + TR_OFF_POS, 500.0f32)
+    vm.write_f32(obj + TR_OFF_POS + 4u32, 600.0f32)
+    vm.write_f32(obj + TR_OFF_POS + 8u32, 10.0f32)
+    vm.write_f32(obj + TR_OFF_POS + 12u32, 1.0f32)
+    vm.write_f32(obj + TR_OFF_HP_MAX, max_hp)
+    vm.write_f32(obj + TR_OFF_HP, hp)
+    vm.write_u32(rel_tab, TR_DEFAULT_TEAM)
+    vm.write_u32(rel_tab + 4u32, rel_val.to_u32())
+    vm.write_u32(obj + TR_OFF_REL, rel_tab)
+    vm.write_u32(obj + TR_OFF_REL + 4u32, 1u32)
+}
+
+priv fn seed_pause_script(mut vm: ps3_vm.GuestVm, anchor: u32, old_arr: u32) {
+    let aw: [u32; 9] = PM_ANCHOR_W
+    for i in 0u64..9u64 {
+        vm.write_u32(anchor + (i * 4u64).to_u32(), aw[i])
+    }
+    let ondef: [u32; 8] = [
+        0x4200001Cu32, 0x3B040000u32, 0x1C040004u32, 0x00000000u32,
+        0xA2040005u32, 0x00112233u32, 0x3A040000u32, 0x40080000u32,
+    ]
+    for i in 0u64..8u64 {
+        vm.write_u32(anchor + 0x130u32 + (i * 4u64).to_u32(), ondef[i])
+    }
+    let avq: [u32; 13] = [
+        0x01040400u32, 0x00019F4Cu32, 0x70000000u32, 0x3A0B0000u32,
+        0x4300002Cu32, 0x3B010000u32, 0x3B070000u32, 0x38041001u32,
+        0x00000000u32, 0x00445566u32, 0x01040400u32, 0x00000002u32,
+        0x70000000u32,
+    ]
+    for i in 0u64..13u64 {
+        vm.write_u32(anchor + 0x690u32 + (i * 4u64).to_u32(), avq[i])
+    }
+    let avd: [u32; 9] = [
+        0x01040400u32, 0x00018BDCu32, 0x70000000u32, 0x3A0B0000u32,
+        0x4300000Cu32, 0x02010000u32, 0x42000008u32, 0x02000000u32,
+        0x40080100u32,
+    ]
+    for i in 0u64..9u64 {
+        vm.write_u32(anchor + 0x728u32 + (i * 4u64).to_u32(), avd[i])
+    }
+    let bld: [u32; 24] = [
+        0x3B040000u32, 0x3B040000u32, 0x1C040004u32, 0x00000014u32,
+        0x22000401u32, 0x96000000u32, 0x3A040000u32, 0x0C040000u32,
+        0x00000018u32, 0x3B010000u32, 0x3B070000u32, 0x1C040004u32,
+        0x00000018u32, 0x01040400u32, 0x00000000u32, 0x6E000000u32,
+        0x3A0B0000u32, 0x9F000000u32, 0x00C700C7u32, 0x000C0018u32,
+        0x00000000u32, 0x00778899u32, 0x3A010000u32, 0x01040400u32,
+    ]
+    for i in 0u64..24u64 {
+        vm.write_u32(anchor + 0x85Cu32 + (i * 4u64).to_u32(), bld[i])
+    }
+    let as2: [u32; 20] = [
+        0x3B010000u32, 0x3B070000u32, 0x1C040004u32, 0x00000024u32,
+        0x3B040000u32, 0x3B040000u32, 0x1C040104u32, 0x00000054u32,
+        0x22000401u32, 0x96000000u32, 0x3A040000u32, 0x6C000000u32,
+        0x3A0B0000u32, 0x9F000000u32, 0x01F701F7u32, 0x0014003Du32,
+        0x00000000u32, 0x00AABBCCu32, 0x3A010000u32, 0x3B010000u32,
+    ]
+    for i in 0u64..20u64 {
+        vm.write_u32(anchor + 0x16B4u32 + (i * 4u64).to_u32(), as2[i])
+    }
+    let cmds8: [u32; 8] = PM_CMDS8
+    for i in 0u64..8u64 {
+        vm.write_u32(old_arr + (i * 4u64).to_u32(), cmds8[i])
+    }
+    vm.write_u32(anchor + 0x707Cu32, old_arr)
+    vm.write_u32(anchor + 0x7080u32, 8u32)
+    vm.write_u32(anchor + 0x7084u32, 7u32)
+}
+
+// ============================================================================
+// Package & Config Tests
+// ============================================================================
+
+test "package metadata and module modes match config.toml" {
+    assert package_ready()
+    assert game_title_id() == "BCES00220"
+    assert default_module_mode("cellSysutil") is .Hle
+    assert default_module_mode("cellSpurs") is .Hle
+    assert default_module_mode("cellGcmSys") is .Hle
+    assert default_module_mode("cellFs") is .Hle
+    assert default_module_mode("cellPad") is .Hle
+    assert default_module_mode("cellAudio") is .Hle
+    assert default_module_mode("unknownMod") is .Auto
+}
+
+test "GameConfig settings.ini strict whitelist and roundtrip" {
+    let cfg = GameConfig.default()
+    let ini = "; comment line\r\n# hash comment\r\nFULLSCREEN=1\r\nPRESENT_VSYNC=0\r\nUI_FPS_CAP=60\r\nKBM_GLYPHS=1\r\nPAD_MOUSE_SPEED=2.5\r\nRES_SCALE=1.5\r\nSHADOWS=0\r\nTEX_ANISO=8\r\nTEX_MIPS=0\r\nUPSCALER=fsr2\r\nFSR_FG=1\r\nPS3_LANG=4\r\nUNKNOWN_KEY=999\r\nTRAINER=0\r\n"
+    let loaded = cfg.parse_settings_ini(ini)
+    // Only the 12 whitelisted keys from main.cpp are accepted; TRAINER and UNKNOWN_KEY are rejected
+    assert loaded == 12u32
+    assert cfg.fullscreen
+    assert !cfg.present_vsync
+    assert cfg.vsync is .Off
+    assert cfg.fps_cap == 60
+    assert cfg.fps_cap_key
+    assert cfg.kbm_glyphs
+    assert f32_near(cfg.pad_mouse_speed, 2.5f32, 0.01f32)
+    assert f32_near(cfg.res_scale, 1.5f32, 0.01f32)
+    assert !cfg.shadows
+    assert cfg.tex_aniso == 8u32
+    assert !cfg.tex_mips
+    assert cfg.upscale_mode is .Fsr2
+    assert cfg.frame_gen
+    assert cfg.lang is .De
+    assert cfg.ps3_lang == 4
+    assert cfg.trainer
+
+    // Roundtrip serialize -> parse into fresh config
+    let text = cfg.serialize_settings_ini()
+    let cfg2 = GameConfig.default()
+    assert cfg2.parse_settings_ini(text) == 12u32
+    assert cfg2.fullscreen
+    assert cfg2.fps_cap == 60
+    assert cfg2.upscale_mode is .Fsr2
+    assert cfg2.frame_gen
+    assert cfg2.lang is .De
+}
+
+test "GameConfig env knobs depth blur LOD car scale trainer heartbeat and LOW_CPU" {
+    let cfg = GameConfig.default()
+    assert cfg.apply_kv("DEPTH_BLUR", "0")
+    assert cfg.apply_kv("DEPTH_BLUR_SMOOTH", "2.25")
+    assert cfg.apply_kv("CAR_PARK_SCALE", "3.5")
+    assert cfg.apply_kv("CAR_PARK_MODES", "5")
+    assert cfg.apply_kv("LOD_CLASS_SCALE", "2.0")
+    assert cfg.apply_kv("LOD_DIST_SCALE", "1.75")
+    assert cfg.apply_kv("TRAINER", "0")
+    assert cfg.apply_kv("UPSCALE_MODE", "fsr3")
+    assert cfg.apply_kv("FRAME_GEN", "1")
+    assert cfg.apply_kv("HEARTBEAT", "0")
+    assert cfg.apply_kv("PS3_LANG", "nl")
+    assert cfg.apply_kv("ANIM_LOD_MAX", "0x40")
+    assert cfg.apply_kv("PS3_AFFINITY", "0xFF")
+    assert !cfg.depth_blur
+    assert f32_near(cfg.depth_blur_smooth, 2.25f32, 0.001f32)
+    assert f32_near(cfg.car_park_scale, 3.5f32, 0.001f32)
+    assert cfg.car_park_modes == 5u32
+    assert f32_near(cfg.lod_class_scale, 2.0f32, 0.001f32)
+    assert f32_near(cfg.lod_dist_scale, 1.75f32, 0.001f32)
+    assert !cfg.trainer
+    assert cfg.upscale_mode is .Fsr3
+    assert cfg.frame_gen
+    assert !cfg.heartbeat
+    assert cfg.lang is .Nl
+    assert cfg.ps3_lang == 6
+    assert cfg.anim_lod_max == 0x40u32
+    assert cfg.ps3_affinity_mask == 0xFFu64
+
+    // Out-of-range CAR_PARK_SCALE clamps to 1.0
+    assert cfg.apply_kv("CAR_PARK_SCALE", "99.0")
+    assert f32_near(cfg.car_park_scale, 1.0f32, 0.001f32)
+
+    // LOW_CPU preset matches main.cpp
+    assert cfg.apply_kv("LOW_CPU", "1")
+    assert cfg.low_cpu
+    assert cfg.anim_lod
+    assert cfg.adapt_lod
+    assert f32_near(cfg.adapt_lod_min, 0.7f32, 0.001f32)
+
+    // VFS root derivation (POSIX and Windows separators)
+    assert derive_vfs_root("/games/inFamous/PS3_GAME/USRDIR/EBOOT.elf") == "/games/inFamous"
+    assert derive_vfs_root("C:\\Games\\inFamous\\PS3_GAME\\USRDIR\\EBOOT.elf") == "C:/Games/inFamous"
+    assert derive_vfs_root("EBOOT.elf") == "."
+}
+
+// ============================================================================
+// Multi-Language Tests (infamous_lang.h)
+// ============================================================================
+
+test "lang EU codes mapping and path generation" {
+    assert GameLang.En.is_eu_disc_lang()
+    assert GameLang.Fr.is_eu_disc_lang()
+    assert GameLang.De.is_eu_disc_lang()
+    assert GameLang.Es.is_eu_disc_lang()
+    assert GameLang.It.is_eu_disc_lang()
+    assert GameLang.Nl.is_eu_disc_lang()
+    assert !GameLang.Ru.is_eu_disc_lang()
+    assert GameLang.De.dialog_archive_path() == "dialog/archive/german.psarc"
+    assert GameLang.Nl.subtitles_path() == "movies/subtitles/dutch"
+
+    // Exact mapping quirks from infamous_lang.h
+    assert cell_lang_to_game_lang(10) == 11
+    assert cell_lang_to_game_lang(17) == 7
+    assert cell_lang_to_game_lang(18) == 17
+    assert cell_lang_to_game_lang(4) == 4
+    assert is_us_default_lang(1)
+    assert is_us_default_lang(2)
+    assert is_us_default_lang(3)
+    assert !is_us_default_lang(4)
+
+    assert GameLang.parse("DE") is .Some(.De)
+    assert GameLang.parse("Italian") is .Some(.It)
+    assert GameLang.parse("en-gb") is .Some(.EnGb)
+    assert GameLang.parse("6") is .Some(.Nl)
+    assert release_index_for_title_id("BCES00220") is .Some(1u32)
+    assert release_index_for_title_id("BLES00000") is .None
+}
+
+test "lang hook patches GuestVm table 0x00720868 for EU languages" {
+    let vm = ps3_vm.GuestVm.new()
+    seed_eu_release_lang_tables(mut vm, 0x00721000u32)
+
+    // German (4) redirects US list descriptor to release 1's entry holding 4
+    let hook = LangHookState.new()
+    let res = hook.on_system_language(mut vm, CELL_SYSUTIL_LANG_GERMAN)
+    assert res is .Applied { game_lang: 4, cell_lang: 4, release_idx: 1u32, entry_ea: _ }
+    assert vm.read_u32(LANG_LISTS_EA) == 1u32
+    let patched_ptr = vm.read_u32(LANG_LISTS_EA + 4u32)
+    assert vm.read_u32(patched_ptr) == 4u32
+    // Idempotent second call
+    assert hook.on_system_language(mut vm, CELL_SYSUTIL_LANG_ITALIAN) is .AlreadyApplied
+
+    // Dutch (6) redirects to release 3
+    let vm2 = ps3_vm.GuestVm.new()
+    seed_eu_release_lang_tables(mut vm2, 0x00721000u32)
+    let hook2 = LangHookState.new()
+    let res2 = hook2.on_system_language(mut vm2, CELL_SYSUTIL_LANG_DUTCH)
+    assert res2 is .Applied { game_lang: 6, cell_lang: 6, release_idx: 3u32, entry_ea: _ }
+    assert vm2.read_u32(vm2.read_u32(LANG_LISTS_EA + 4u32)) == 6u32
+
+    // US default languages (Fr=2) leave list unchanged
+    let vm3 = ps3_vm.GuestVm.new()
+    seed_eu_release_lang_tables(mut vm3, 0x00721000u32)
+    let hook3 = LangHookState.new()
+    assert hook3.on_system_language(mut vm3, CELL_SYSUTIL_LANG_FRENCH) is .UnchangedUsDefault
+    assert vm3.read_u32(LANG_LISTS_EA) == 3u32
+
+    // Layout mismatch guard when table isn't seeded
+    let empty_vm = ps3_vm.GuestVm.new()
+    let hook4 = LangHookState.new()
+    assert hook4.on_system_language(mut empty_vm, CELL_SYSUTIL_LANG_GERMAN) is .LayoutMismatch
+}
+
+// ============================================================================
+// F10 Trainer Tests (trainer.cpp)
+// ============================================================================
+
+test "trainer player vote god mode refill energy and max health" {
+    let vm = ps3_vm.GuestVm.new()
+    let cole = 0x12000000u32
+    seed_cole(mut vm, cole, 50.0f32, 100.0f32, 80.0f32, 225.0f32)
+    assert trainer_player_object(vm) == cole
+
+    let tr = TrainerState.new(true)
+    // Refill Health tops current HP up to max
+    tr.request_refill()
+    let r1 = tr.tick(mut vm, 1000u64)
+    assert r1.health_updated
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP), 100.0f32, 0.01f32)
+    assert tr.res_refill == 1
+
+    // God Mode keeps HP at max; Infinite Energy keeps Energy at 225
+    vm.write_f32(cole + TR_OFF_HP, 25.0f32)
+    tr.god_mode = true
+    tr.infinite_energy = true
+    let r2 = tr.tick(mut vm, 1016u64)
+    assert r2.health_updated
+    assert r2.energy_updated
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP), 100.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(cole + TR_OFF_ENERGY), 225.0f32, 0.01f32)
+
+    // Dead Cole (cur <= 0) is never revived
+    vm.write_f32(cole + TR_OFF_HP, 0.0f32)
+    tr.request_refill()
+    let _ = tr.tick(mut vm, 1032u64)
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP), 0.0f32, 0.01f32)
+    assert tr.res_refill == -1
+    vm.write_f32(cole + TR_OFF_HP, 100.0f32)
+
+    // Max Health x2 -> x5 -> x10 with upgrade non-compounding -> back to Game (x1)
+    tr.set_max_hp_index(1)
+    let _ = tr.tick(mut vm, 1048u64)
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP_MAX), 200.0f32, 0.01f32)
+    // Simulate game adding +25 upgrade on top of written 200 -> base becomes 125
+    vm.write_f32(cole + TR_OFF_HP_MAX, 225.0f32)
+    let _ = tr.tick(mut vm, 1064u64)
+    assert f32_near(tr.hp_base, 125.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP_MAX), 250.0f32, 0.01f32)
+    // Switch to x10 -> 125 * 10 = 1250
+    tr.set_max_hp_index(3)
+    let _ = tr.tick(mut vm, 1080u64)
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP_MAX), 1250.0f32, 0.01f32)
+    // Back to Game (x1) restores base 125 and clamps HP down
+    tr.set_max_hp_index(0)
+    let _ = tr.tick(mut vm, 1096u64)
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP_MAX), 125.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP), 125.0f32, 0.01f32)
+}
+
+test "trainer XP karma and kill enemies or civilians" {
+    let vm = ps3_vm.GuestVm.new()
+    let cole = 0x12000000u32
+    seed_cole(mut vm, cole, 100.0f32, 100.0f32, 225.0f32, 225.0f32)
+    vm.write_u32(TR_XP_EA, 2425u32)
+    vm.write_u32(TR_XP_TOTAL_EA, 5000u32)
+    vm.write_f32(TR_KARMA_EA, 361.0f32)
+
+    let tr = TrainerState.new(true)
+    tr.request_add_xp(2)
+    tr.request_karma(1)
+    let r = tr.tick(mut vm, 2000u64)
+    assert r.xp_updated
+    assert r.karma_updated
+    assert vm.read_u32(TR_XP_EA) == 4425u32
+    assert vm.read_u32(TR_XP_TOTAL_EA) == 7000u32
+    assert f32_near(vm.read_f32(TR_KARMA_EA), 461.0f32, 0.01f32)
+
+    tr.request_karma(-3)
+    let _ = tr.tick(mut vm, 2016u64)
+    assert f32_near(vm.read_f32(TR_KARMA_EA), 161.0f32, 0.01f32)
+
+    // Character list at 0x007BA070: enemy (rel=1), civilian (rel=6), inactive enemy, and Cole
+    let entries = 0x007B0000u32
+    let enemy = 0x13000000u32
+    let civ = 0x13001000u32
+    let inactive = 0x13002000u32
+    seed_actor(mut vm, enemy, TR_CLASS_ENEMY, 150.0f32, 150.0f32, 0x14000000u32, 1)
+    seed_actor(mut vm, civ, TR_CLASS_PED, 80.0f32, 80.0f32, 0x14000100u32, 6)
+    seed_actor(mut vm, inactive, TR_CLASS_ENEMY, 120.0f32, 120.0f32, 0x14000200u32, 1)
+
+    vm.write_u32(TR_CHAR_LIST_EA, entries)
+    vm.write_u32(TR_CHAR_LIST_EA + 4u32, 4u32)
+    vm.write_u32(entries, enemy)
+    vm.write_u32(entries + 8u32, 0x01000000u32)
+    vm.write_u32(entries + 12u32, civ)
+    vm.write_u32(entries + 20u32, 0x01000000u32)
+    vm.write_u32(entries + 24u32, inactive)
+    vm.write_u32(entries + 32u32, 0x00000000u32)
+    vm.write_u32(entries + 36u32, cole)
+    vm.write_u32(entries + 44u32, 0x01000000u32)
+
+    tr.request_kill_enemies()
+    let rk1 = tr.tick(mut vm, 2032u64)
+    assert rk1.enemies_killed == 1
+    assert vm.read_f32(enemy + TR_OFF_HP) <= -1000.0f32
+    assert f32_near(vm.read_f32(civ + TR_OFF_HP), 80.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(inactive + TR_OFF_HP), 120.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(cole + TR_OFF_HP), 100.0f32, 0.01f32)
+    assert tr.last_kill_events.len() == 1u64
+    assert f32_near(tr.last_kill_events[0].delta, -1150.0f32, 0.01f32)
+
+    tr.request_kill_civilians()
+    let rk2 = tr.tick(mut vm, 2048u64)
+    assert rk2.civilians_killed == 1
+    assert vm.read_f32(civ + TR_OFF_HP) <= -1000.0f32
+}
+
+test "trainer super speed hide cole player models and matrix inverse" {
+    let vm = ps3_vm.GuestVm.new()
+    let cole = 0x12000000u32
+    let comp = 0x12100000u32
+    seed_cole(mut vm, cole, 100.0f32, 100.0f32, 225.0f32, 225.0f32)
+    vm.write_u32(cole + TR_OFF_MOVE_COMP, comp)
+    vm.write_u32(comp + TR_MOVE_OWNER_OFF, cole)
+
+    // Super Speed x3 with velocity capping at 8000 cm/s and undo via move_pre
+    let tr = TrainerState.new(true)
+    tr.set_speed_index(3)
+    let (wx, wy) = tr.move_set(vm, comp, 300.0f32, 400.0f32)
+    assert f32_near(wx, 900.0f32, 0.01f32)
+    assert f32_near(wy, 1200.0f32, 0.01f32)
+    vm.write_f32(comp + TR_MOVE_VEL_OFF, wx)
+    vm.write_f32(comp + TR_MOVE_VEL_OFF + 4u32, wy)
+    tr.move_pre(mut vm, comp)
+    assert f32_near(vm.read_f32(comp + TR_MOVE_VEL_OFF), 300.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(comp + TR_MOVE_VEL_OFF + 4u32), 400.0f32, 0.01f32)
+
+    // Capped at 8000 cm/s when x5 exceeds limit
+    tr.set_speed_index(4)
+    let (cx, cy) = tr.move_set(vm, comp, 2000.0f32, 0.0f32)
+    assert f32_near(cx, 8000.0f32, 0.1f32)
+    assert f32_near(cy, 0.0f32, 0.1f32)
+
+    // Below min run deadzone (100 cm/s) unchanged
+    let (dx, dy) = tr.move_set(vm, comp, 50.0f32, 0.0f32)
+    assert f32_near(dx, 50.0f32, 0.01f32)
+    assert f32_near(dy, 0.0f32, 0.01f32)
+
+    // vr[2] PpuContext hook path
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.gpr[3] = comp.to_u64()
+    ctx.vr[2] = ps3_core.U128.from_f32s(400.0f32, 0.0f32, 0.0f32, 0.0f32)
+    tr.move_set_ctx(vm, mut ctx)
+    assert f32_near(ctx.vr[2].f32_lane(0u64), 2000.0f32, 0.01f32)
+
+    // Hide Cole removes draw & shadow slots
+    let toc_ptr = 0x00780000u32
+    let list_base = 0x00790000u32
+    let draw_hdr = list_base + 0x10000u32 - TR_DRAW_LIST_LO
+    let shadow_hdr = list_base + 0x10000u32 - TR_SHADOW_LIST_LO
+    let draw_arr = 0x15000000u32
+    let shadow_arr = 0x15001000u32
+    vm.write_u32(TR_TITLE_TOC - 0x7C0Cu32, toc_ptr)
+    vm.write_u32(toc_ptr - 0x7FD4u32, list_base)
+    vm.write_u32(draw_hdr, draw_arr)
+    vm.write_u32(draw_hdr + 4u32, 1u32)
+    vm.write_u32(draw_arr, cole + TR_OFF_DRAW_SLOT)
+    vm.write_u32(cole + TR_OFF_DRAW_SLOT + 4u32, 0u32)
+    vm.write_u32(shadow_hdr, shadow_arr)
+    vm.write_u32(shadow_hdr + 4u32, 1u32)
+    vm.write_u32(shadow_arr, cole + TR_OFF_SHADOW_SLOT)
+    vm.write_u32(cole + TR_OFF_SHADOW_SLOT + 4u32, 0u32)
+
+    tr.hide_cole = true
+    let rh = tr.tick(mut vm, 3000u64)
+    assert rh.cole_hidden
+    assert vm.read_u32(draw_arr) == 0u32
+    assert vm.read_u32(cole + TR_OFF_DRAW_SLOT + 4u32) == 0xFFFFFFFFu32
+    assert vm.read_u32(cole + TR_OFF_SHADOW_SLOT + 4u32) == 0xFFFFFFFFu32
+    tr.hide_cole = false
+    let ru = tr.tick(mut vm, 3016u64)
+    assert ru.refresh_requested
+
+    // Named Player Model OIDs match trainer.cpp exactly
+    let zeke = PlayerModelChoice.Zeke.char_spec()
+    assert zeke is .Some(GameCharSpec { name: "Zeke", pack_oid: 0x152u32, geom_oid: 0x1C4A4u32, phys_oid: 0x1C539u32 })
+    assert PlayerModelChoice.Trish.char_spec() is .Some(GameCharSpec { name: "Trish", pack_oid: 0x150u32, geom_oid: 0x1D5E3u32, phys_oid: 0x1D5BEu32 })
+    assert PlayerModelChoice.Kessler.char_spec() is .Some(GameCharSpec { name: "Kessler", pack_oid: 0x153u32, geom_oid: 0x21E00u32, phys_oid: 0x21DC8u32 })
+    assert PlayerModelChoice.Alden.char_spec() is .Some(GameCharSpec { name: "Alden", pack_oid: 0x147u32, geom_oid: 0x21579u32, phys_oid: 0x215B8u32 })
+    assert PlayerModelChoice.John.char_spec() is .Some(GameCharSpec { name: "John", pack_oid: 0x154u32, geom_oid: 0x21C29u32, phys_oid: 0x21C52u32 })
+    tr.set_player_model(.Kessler)
+    let _ = tr.tick(mut vm, 3032u64)
+    assert tr.requested_pack_oid == 0x153u32
+    assert tr.model_status == 3
+    assert tr.hud_line() is .Some(_)
+    assert TrainerState.row_count() == 19
+    assert tr.get_row(14, 3032u64) is .Some(_)
+
+    // Stand-in placement mirrors Cole's position & physics pos
+    let ped = 0x16000000u32
+    vm.write_f32(ped + TR_OFF_POS, 10.0f32)
+    vm.write_f32(ped + TR_OFF_PHYS_POS, 10.0f32)
+    vm.write_f32(ped + TR_OFF_PHYS_POS + 12u32, 1.0f32)
+    vm.write_f32(ped + TR_OFF_SCALE, 1.0f32)
+    vm.write_f32(cole + TR_OFF_QUAT + 12u32, 1.0f32)
+    trainer_standin_place(mut vm, ped, cole)
+    assert f32_near(vm.read_f32(ped + TR_OFF_POS), 100.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(ped + TR_OFF_PHYS_POS + 4u32), 200.0f32, 0.01f32)
+    assert f32_near(vm.read_f32(ped + TR_OFF_MTX_T + 8u32), 300.0f32, 0.01f32)
+
+    // 4x4 matrix inversion roundtrip
+    let m = M4.identity()
+    m.m[0][0] = 2.0f64
+    m.m[1][1] = 3.0f64
+    m.m[3][0] = 10.0f64
+    m.m[3][1] = -5.0f64
+    let inv_opt = m4_inv(m)
+    assert inv_opt is .Some(_)
+    let .Some(inv) = inv_opt else { return }
+    let prod = m4_mul(m, inv)
+    assert f64_near(prod.m[0][0], 1.0f64, 0.0001f64)
+    assert f64_near(prod.m[3][0], 0.0f64, 0.0001f64)
+}
+
+// ============================================================================
+// car_v233 Parked-Car & Traffic Scaling Tests
+// ============================================================================
+
+test "car_v233 spawner scaling traffic radius and dscale" {
+    let vm = ps3_vm.GuestVm.new()
+    seed_car_spawn_constants(mut vm)
+
+    let cfg = GameConfig.default()
+    let _ = cfg.apply_kv("CAR_PARK_SCALE", "2.5")
+    let _ = cfg.apply_kv("CAR_PARK_MODES", "7")
+    let _ = cfg.apply_kv("CAR_DIST_SCALE", "2.0")
+    let _ = cfg.apply_kv("CAR_TRAFFIC_RADIUS", "28000")
+    let _ = cfg.apply_kv("CAR_SPAWN_MIN_DIST", "9000")
+    let _ = cfg.apply_kv("CAR_SPAWN_VIS_RADIUS", "2000")
+    let _ = cfg.apply_kv("CARVIS", "1")
+    let _ = cfg.apply_kv("CAR_V233_PHASE", "1")
+
+    let cv = CarV233State.from_config(cfg)
+    assert cv.init_constants(vm)
+
+    // Parked-car spawner selective scaling: non-vehicle spawner returns 1.0, marked vehicle spawner returns 2.5
+    let lamp_pop = 0x22000000u32
+    let car_pop = 0x22001000u32
+    cv.pop.enter(lamp_pop)
+    assert f64_near(cv.pop.scale_mode(0), 1.0f64, 0.001f64)
+    cv.pop.leave()
+
+    cv.pop.enter(car_pop)
+    assert cv.pop.mark_vehicle()
+    assert f64_near(cv.pop.scale_mode(0), 2.5f64, 0.001f64)
+    assert f64_near(cv.pop.scale_mode(1), 2.5f64, 0.001f64)
+    assert f64_near(cv.pop.scale_mode(2), 2.5f64, 0.001f64)
+    assert cv.pop.seen_mask == 7u32
+    cv.pop.leave()
+
+    // TrafficManager + one active slot with vehicle model
+    let tm = 0x30000000u32
+    let slots = 0x30010000u32
+    let objs = 0x30020000u32
+    let veh_obj = 0x30030000u32
+    let veh_inst = 0x30040000u32
+    let parked_inst = 0x30050000u32
+    let veh_model = 0x30060000u32
+    vm.write_u32(EA_TRAFFIC_MANAGER_PTR, tm)
+    vm.write_f32(tm + TM_OFF_TRAFFIC_RADIUS, 14000.0f32)
+    vm.write_u32(tm + TM_OFF_SLOTS, slots)
+    vm.write_u32(tm + TM_OFF_SLOT_COUNT, 1u32)
+    vm.write_u32(tm + TM_OFF_OBJS, objs)
+    vm.write_u32(objs, veh_obj)
+    vm.write_u32(slots + SLOT_OFF_EMPTY, 0u32)
+    vm.write_f32(slots + SLOT_OFF_POS, 1000.0f32)
+    vm.write_u32(veh_obj + OBJ_OFF_INST, veh_inst)
+    vm.write_u32(veh_inst, veh_model)
+    vm.write_u32(parked_inst, veh_model)
+
+    // Even phase applies overrides
+    cv.frame_tick(mut vm, 1u32, 0)
+    assert f32_near(vm.read_f32(tm + TM_OFF_TRAFFIC_RADIUS), 28000.0f32, 0.1f32)
+    assert vm.read_u8(EA_TRAFFIC_DIRTY_BYTE) == 1u8
+    assert f32_near(vm.read_f32(EA_SPAWN_MIN2), 81000000.0f32, 1.0f32)
+    assert f32_near(vm.read_f32(EA_SPAWN_VISR), 2000.0f32, 0.1f32)
+    assert cv.spawn_n == 1u64
+    assert cv.active_slot_count() == 1u32
+
+    // dscale = 1 / 2^2 = 0.25 for traffic vehicle and parked car sharing model; 1.0 for unknown
+    assert f64_near(cv.dscale(vm, veh_inst, 0), 0.25f64, 0.001f64)
+    assert f64_near(cv.dscale(vm, parked_inst, 0), 0.25f64, 0.001f64)
+    assert f64_near(cv.dscale(vm, 0x30099000u32, 0), 1.0f64, 0.001f64)
+
+    // Odd phase reverts to game defaults
+    cv.frame_tick(mut vm, 2u32, 1)
+    assert f32_near(vm.read_f32(tm + TM_OFF_TRAFFIC_RADIUS), 14000.0f32, 0.1f32)
+    assert f32_near(vm.read_f32(EA_SPAWN_MIN2), 25000000.0f32, 1.0f32)
+    assert f64_near(cv.dscale(vm, veh_inst, 1), 1.0f64, 0.001f64)
+
+    // View angle directly ahead = 0 deg, directly behind = 180 deg
+    assert f32_near(car_view_angle(0.0f32, 0.0f32, 100.0f32, 0.0f32, 200.0f32, 0.0f32), 0.0f32, 0.1f32)
+    assert f32_near(car_view_angle(0.0f32, 0.0f32, 100.0f32, 0.0f32, -200.0f32, 0.0f32), 180.0f32, 0.1f32)
+}
+
+// ============================================================================
+// Clock Probe, Adaptive LOD & Frame Pacer Tests
+// ============================================================================
+
+test "clock_probe layout pacing adapt_lod frozen and heartbeat" {
+    let vm = ps3_vm.GuestVm.new()
+    seed_clock_layout(mut vm)
+    assert clock_layout_valid(vm)
+    assert is_scale_stopped(0u32)
+    assert is_scale_stopped(0x3B000000u32)
+    assert is_scale_stopped(0x7F800000u32)
+    assert !is_scale_stopped(std.f32.to_bits(1.0f32))
+
+    let cfg = GameConfig.default()
+    let _ = cfg.apply_kv("INFAMOUS_SIM_TRACE", "1")
+    let _ = cfg.apply_kv("INFAMOUS_FPS_CAP", "60")
+    let _ = cfg.apply_kv("LOD_CLASS_SCALE", "2.0")
+    let _ = cfg.apply_kv("ADAPT_LOD", "1")
+    let _ = cfg.apply_kv("ADAPT_LOD_MIN", "1.0")
+    let _ = cfg.apply_kv("HEARTBEAT", "1")
+
+    let fp = FramePacer.from_config(cfg)
+    assert fp.lodadapt.enabled
+    assert f32_near(fp.lodadapt.fmin, 0.5f32, 0.001f32)
+
+    // Store observer detects running -> stopped transition on channel 2
+    let ch2 = CLOCK_BASE_EA + CLOCK_FACTORS_OFF + 8u32
+    vm.write_u32(ch2, std.f32.to_bits(1.0f32))
+    assert fp.observe_store(vm, ch2, 0u32, 0x00123456u32, 1000000u64) is .Some(2u32)
+    assert fp.stop_transitions == 1u64
+    assert fp.changes[2].seen
+
+    // Frame cap returns non-zero sleep when called early
+    let w0 = fp.step_cap(1000000000u64, 0)
+    assert w0 == 0u64
+    let w1 = fp.step_cap(1005000000u64, 0)
+    assert w1 > 10000000u64
+
+    // NTSC 59.94 Hz vblank accumulator (3 * 16.683333 ms = 50.050 ms > 50.000 ms)
+    assert fp.tick_vblank_due(1000000000u64) == 1u32
+    assert fp.tick_vblank_due(1050000000u64) == 2u32
+    assert fp.tick_vblank_due(1050050000u64) == 1u32
+
+    // Heartbeat rolls over after 10 s
+    assert !fp.maybe_heartbeat(1000000000u64)
+    assert !fp.maybe_heartbeat(5000000000u64)
+    assert fp.maybe_heartbeat(12000000000u64)
+    assert fp.heartbeat.reports_emitted == 1u64
+
+    // Frozen world clock & pause probe
+    vm.write_u32(CLOCK_BASE_EA + CLOCK_WORLD_TICKS_OFF, 10u32)
+    vm.write_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF, 10u32)
+    assert !fp.poll_frozen(vm)
+    vm.write_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF, 15u32)
+    assert fp.poll_frozen(vm)
+
+    assert !fp.poll_paused(vm, 1000u64)
+    vm.write_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF, 16u32)
+    assert fp.poll_paused(vm, 1400u64)
+}
+
+// ============================================================================
+// Stubs, Pause Menu, Cell Probe & Anim LOD Tests
+// ============================================================================
+
+test "stubs PRX install pause menu patch trim movie pool and anim lod" {
+    let cfg = GameConfig.default()
+    let reg = StubRegistry.new()
+    reg.install_prx_modules(cfg)
+    assert reg.prx_installed
+    assert reg.trainer_installed
+    assert reg.find_nid_name(NID_CELL_SPURS_LFQUEUE_PUSH_BODY) is .Some("_cellSpursLFQueuePushBody")
+    assert reg.has_native_fn(PM_FN_SETTINGS)
+    assert reg.has_native_fn(PM_FN_QUIT)
+    assert reg.has_native_fn(PM_FN_TRIM)
+
+    let ctx = ps3_cpu_state.PpuContext.new()
+    reg.pm_native_settings(mut ctx)
+    assert reg.uiov_request == 1
+    reg.pm_native_quit(mut ctx)
+    assert reg.uiov_request == 2
+
+    // Patch pause-menu script and verify mismatch safety
+    let vm = ps3_vm.GuestVm.new()
+    assert !pm_patch_script(mut vm, 0x42000000u32)
+    seed_pause_script(mut vm, 0x4222AA84u32, 0x42300000u32)
+    assert pm_patch_script(mut vm, 0x4222AA84u32)
+    assert vm.read_u32(0x4222AA84u32 + 0x7080u32) == 9u32
+    assert vm.read_u32(0x4222AA84u32 + 0x16B4u32 + 4u32 + 7u32 * 4u32) == PM_OID_SETTINGS
+    assert vm.read_u32(0x4222AA84u32 + 0x16B4u32 + 4u32 + 8u32 * 4u32) == PM_OID_QUIT
+
+    // pm_native_trim drops Watch Movies (0x19F4A) and Dead Drops (0x19F49) to fit 7 rows
+    let args = 0x10000000u32
+    let hdr = 0x10001000u32
+    let data = 0x10002000u32
+    vm.write_u32(args, hdr)
+    vm.write_u32(hdr, data)
+    vm.write_u32(hdr + 4u32, 9u32)
+    let items: [u32; 9] = [
+        0x19F46u32, 0x19F47u32, 0x19F48u32, PM_OID_WATCH_MOVIES, PM_OID_DEAD_DROPS,
+        0x19F4Bu32, PM_OID_SAVED_DATA, PM_OID_SETTINGS, PM_OID_QUIT,
+    ]
+    for i in 0u64..9u64 {
+        vm.write_u32(data + (i * 4u64).to_u32(), items[i])
+    }
+    ctx.gpr[4] = args.to_u64()
+    let trimmed = reg.pm_native_trim(mut vm, mut ctx, 5000u64)
+    assert trimmed == 7u32
+    assert vm.read_u32(hdr + 4u32) == 7u32
+
+    // Language text patch in-place
+    let key_ea = 0x42400000u32
+    vm.write_cstr(key_ea, "u_menu_restart_demo")
+    vm.write_cstr(key_ea + 20u32, "Restart Demo")
+    assert pm_patch_lang_text(mut vm, key_ea, "u_menu_restart_demo", "Settings")
+    assert vm.read_cstr(key_ea + 20u32, 32u64) == "Settings"
+
+    // Movie pool guard
+    let player = 0x18000000u32
+    assert infamous_movie_pool(vm, player) == 0u32
+    assert infamous_movie_pool_should_wait(vm, player, 0u32, 100u32)
+    vm.write_u32(player + MOVIE_OFF_POOL, 0x19000000u32)
+    assert infamous_movie_pool(vm, player) == 0x19000000u32
+    assert !infamous_movie_pool_should_wait(vm, player, 0u32, 100u32)
+
+    // Cell streaming probe
+    let cp = CellProbeState.new(true)
+    let gbits = 0x1A000000u32
+    vm.write_u32(gbits, 0x0Fu32)
+    cp.record(gbits, 3, false, 1000000u64)
+    assert cp.waiting_count() == 1u32
+    cp.record(gbits, 3, true, 51000000u64)
+    assert cp.waiting_count() == 0u32
+    assert cp.became_ready == 1u64
+    assert f64_near(cp.wait_max_ms, 50.0f64, 0.1f64)
+    assert cp.ready_bit_count(vm) == 4u32
+
+    // Hangdump schedule parser
+    let hd = parse_hangdump_times("5, 15,30")
+    assert hd.len() == 3u64
+    assert hd[0] == 5u32
+    assert hd[1] == 15u32
+    assert hd[2] == 30u32
+
+    // Animation LOD with Cole guard
+    let al_cfg = GameConfig.default()
+    al_cfg.anim_lod = true
+    let al = AnimLodState.from_config(al_cfg)
+    let tr = TrainerState.new(true)
+    let obj_npc = 0x1B000000u32
+    let jo_npc = obj_npc + OFF_ANIM_JOB
+    vm.write_u32(jo_npc + 4u32, 0x20u32)
+    al.note(vm, jo_npc, ANIM_KICK_LR, 1u32, 0)
+    assert al.should_skip(vm, tr, obj_npc, 0u32, 0)
+    assert !al.should_skip(vm, tr, obj_npc, 1u32, 0)
+}
+
+// ============================================================================
+// SPU Workloads & WWS Jobmod Manifest Tests
+// ============================================================================
+
+test "spu_workloads registers all 9 images 18 hashes and 21 WWS jobmods" {
+    let reg = SpuWorkloadRegistry.new()
+    reg.register_all()
+    assert reg.workload_count() == 18u64
+    assert reg.jobmod_count() == 21u64
+    assert reg.clean_jobmod_count() == 12u64
+    assert reg.total_jobmod_funcs() == 9241u64
+    assert reg.find_jobmod_by_id(200) is .Some(0u64)
+    assert reg.jobmods[0].extra_offsets.len() == 1u64
+    assert reg.jobmods[0].extra_offsets[0] == 0x4DC8u32
+    assert reg.jobmods[3].extra_offsets.len() == 8u64
+
+    // Verify every jobmod entry satisfies entry == base + entry_off
+    for i in 0u64..reg.jobmod_count() {
+        let jm = reg.jobmods[i]
+        assert jm.base == SPU_JOBMOD_BASE_LS
+        assert jm.entry == jm.base + jm.entry_off
+    }
+
+    // Lookup pm_wwsjob by exact FNV-1a-64 hash
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let res = reg.dispatch_workload_by_hash(mut spu, 0x3F6FF898254AE757u64)
+    assert res.matched
+    assert res.image_id == 1
+    assert res.entry_pc == 0x00002BF0u32
+    assert res.name == "pm_wwsjob"
+    assert spu.status == ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+
+    // Dispatch world-cull jobmod_50f371dc382d_e3D90 (id 205) and verify LOD table scaling in LS
+    let cull_sig: [u8; 16] = [
+        0x43u8, 0x4Eu8, 0xC2u8, 0x02u8, 0x43u8, 0xDEu8, 0x22u8, 0x82u8,
+        0x42u8, 0x87u8, 0xD5u8, 0x02u8, 0x42u8, 0x96u8, 0xA5u8, 0x82u8,
+    ]
+    spu.ls_write_u32(SPU_JOBMOD_BASE_LS, SPU_LOD_TABLE_LS_MAGIC)
+    spu.ls_write_u32(SPU_JOBMOD_BASE_LS + 4u32, 2u32)
+    spu.ls_write_u32(SPU_JOBMOD_BASE_LS + 8u32, std.f32.to_bits(1000.0f32))
+    spu.ls_write_u32(SPU_JOBMOD_BASE_LS + 12u32, std.f32.to_bits(2500.0f32))
+
+    assert reg.note_overlay_dma(mut spu, cull_sig) is .Some(205)
+    let jres = reg.dispatch_jobmod(mut spu, cull_sig, 0.75f32)
+    assert jres.matched
+    assert jres.image_id == 205
+    assert jres.entry_pc == 32144u32
+    assert f32_near(jres.lod_factor_applied, 0.75f32, 0.001f32)
+    assert f32_near(std.f32.from_bits(spu.ls_read_u32(SPU_JOBMOD_BASE_LS + 8u32)), 750.0f32, 0.1f32)
+    assert f32_near(std.f32.from_bits(spu.ls_read_u32(SPU_JOBMOD_BASE_LS + 12u32)), 1875.0f32, 0.1f32)
+    assert reg.jobmod_runs == 1u64
+}
+
+// ============================================================================
+// InfamousSession Boot, Tick & Wave Smoke Lifecycle Tests
+// ============================================================================
+
+test "InfamousSession boot tick lifecycle and Wave smoke mode" {
+    let cfg = GameConfig.default()
+    let _ = cfg.apply_kv("INFAMOUS_FPS_CAP", "60")
+    let _ = cfg.apply_kv("CAR_PARK_SCALE", "2.0")
+
+    let sess = InfamousSession.new(move cfg)
+    assert sess.boot(0x00780010u32) == ps3_core.CELL_OK
+    assert sess.state is .Running
+    assert sess.vm.hle_inject_base == 0x20000000u32
+    assert sess.main_ctx.gpr[1] == 0x0FEFFFD0u64
+    assert sess.spu_registry.workload_count() == 18u64
+    assert sess.spu_registry.jobmod_count() == 21u64
+    assert sess.stubs.find_nid_name(NID_CELL_SPURS_LFQUEUE_PUSH_BODY) is .Some("_cellSpursLFQueuePushBody")
+    assert sess.is_headless() == ps3_core.is_linux()
+
+    // Seed Cole & language table, apply German, enable God Mode, tick frame with flip
+    seed_eu_release_lang_tables(mut sess.vm, 0x00721000u32)
+    assert sess.apply_system_language(CELL_SYSUTIL_LANG_GERMAN) is .Applied { game_lang: 4, cell_lang: 4, release_idx: 1u32, entry_ea: _ }
+    let cole = 0x12000000u32
+    seed_cole(mut sess.vm, cole, 40.0f32, 100.0f32, 50.0f32, 225.0f32)
+    sess.trainer.god_mode = true
+    sess.trainer.infinite_energy = true
+
+    sess.request_flip()
+    let ft = sess.tick_frame(1000000000u64)
+    assert ft.flipped
+    assert ft.vblanks_fired == 1u32
+    assert sess.frames_presented == 1u64
+    assert f32_near(sess.vm.read_f32(cole + TR_OFF_HP), 100.0f32, 0.01f32)
+    assert f32_near(sess.vm.read_f32(cole + TR_OFF_ENERGY), 225.0f32, 0.01f32)
+
+    // Exit semantics match main.cpp
+    assert sess.exit_code() == 0
+    sess.handle_window_close()
+    assert sess.window_closed
+    assert sess.state is .Exited
+    sess.sys_process_exit(42)
+    assert sess.exit_code() == 42
+
+    // Wave smoke mode (ps3recomp/wave/main.cpp)
+    let ws = InfamousSession.new_wave_smoke(move GameConfig.default())
+    assert ws.mode is .WaveSmoke
+    assert ws.cfg.title == "wave (ps3recomp)"
+    assert ws.boot(0x00010200u32) == ps3_core.CELL_OK
+    assert ws.spu_registry.workload_count() == 0u64
+    assert ws.stubs.find_nid_name(NID_CELL_SPURS_LFQUEUE_PUSH_BODY) is .Some("_cellSpursLFQueuePushBody")
+}

@@ -40,6 +40,7 @@
  * passthrough to <windows.h>; off Windows the toolkit's shim supplies the same
  * names over pthreads and mmap, so the call sites below are written once. */
 #include "win32_compat.h"
+#include "ps3emu/blood_hybrid.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -180,6 +181,16 @@ static void present_guest_frame(void)
     const int fw0 = g_fifo_where; g_fifo_where = 3;
     rsx_backend_present();
     g_fifo_where = fw0;
+    /* When uncapped (PRESENT_VSYNC=0), release pending flip status immediately
+     * instead of forcing the guest to wait up to 16 ms for the next vblank tick. */
+    {
+        static int s_uncapped_flip = -1;
+        if (s_uncapped_flip < 0) {
+            const char* e = getenv("PRESENT_VSYNC");
+            s_uncapped_flip = (e && *e == '1') ? 0 : 1;
+        }
+        if (s_uncapped_flip) cellGcmTickFlip();
+    }
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -577,7 +588,7 @@ static void load_settings_ini(void)
     if (!f) return;
     static const char* keys[] = { "FULLSCREEN", "PRESENT_VSYNC", "UI_FPS_CAP", "KBM_GLYPHS", "PAD_MOUSE_SPEED",
                                   "RES_SCALE", "SHADOWS", "TEX_ANISO", "TEX_MIPS",
-                                  "UPSCALER", "FSR_FG", "PS3_LANG" };   /* v243K menu rows (were silently dropped) */
+                                  "UPSCALER", "FSR_FG", "PS3_LANG", "SHOW_FPS" };   /* v243K + Blood launcher SHOW_FPS */
     char line[256]; int n = 0;
     while (fgets(line, sizeof line, f)) {
         char* eq = strchr(line, '='); if (!eq || line[0] == ';' || line[0] == '#') continue;
@@ -888,6 +899,7 @@ static void configure_stdout_buffering(void)
         setvbuf(stdout, stdout_buffer, _IOFBF, sizeof stdout_buffer);
     }
 }
+extern "C" volatile int g_uiov_show_fps;
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
@@ -904,8 +916,31 @@ int main(int argc, char** argv)
 #endif
     /* Must precede the first access to stdout (including the no-argument boot
      * messages below); changing buffering after I/O is undefined by stdio. */
+    if (const char* lf = getenv("INFAMOUS_LOG_FILE")) {
+        if (*lf) {
+            freopen(lf, "w", stderr);
+#ifdef _WIN32
+            _dup2(_fileno(stderr), _fileno(stdout));
+#else
+            freopen(lf, "a", stdout);
+#endif
+        }
+    }
     configure_stdout_buffering();
     load_settings_ini();
+    {
+        const char* sf = getenv("SHOW_FPS");
+        g_uiov_show_fps = (sf && sf[0] == '0') ? 0 : 1;
+    }
+    blood_hybrid_init();
+    atexit(blood_hybrid_shutdown);
+    if (blood_hybrid_enabled(BLOOD_MOD_NID_DB)) {
+        char n1[96] = {0}, n2[96] = {0};
+        if (blood_hybrid_resolve_nid(0x744680A2u, n1, sizeof n1) &&
+            blood_hybrid_resolve_nid(0xAA6269A8u, n2, sizeof n2)) {
+            fprintf(stderr, "[BLOOD-HYBRID] Live ps3_nid_db verified: 0x744680A2=%s, 0xAA6269A8=%s\n", n1, n2);
+        }
+    }
     /* v242B LOW_CPU=1 (default OFF): opt-in preset for weak CPUs. These are QUALITY levers -- the game looks/animates
      * differently from the default -- so the preset only exists for users who choose it:
      *   ANIM_LOD=1        (v216) low-detail skeletons (job size <= ANIM_LOD_MAX) update their animation every other

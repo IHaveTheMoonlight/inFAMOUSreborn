@@ -1,0 +1,9 @@
+namespace ps3_hle_audio
+
+pub fn package_ready() -> bool {
+    true
+}
+
+pub fn host_audio_backend_name() -> str {
+    backend_name(default_backend_kind())
+}

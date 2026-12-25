@@ -1,0 +1,337 @@
+namespace infamous_app
+
+// ============================================================================
+// Modular Blood <-> Legacy Subsystem Swap Registry (blood_modules.ini)
+//
+// Lets the user and developers swap individual subsystems from Legacy C++ to
+// Pure Blood as each Blood rewrite reaches live gameplay parity, while keeping
+// the real game 100% playable at every step.
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ExecMode {
+    Hybrid
+    BloodOnly
+}
+
+@derive(Copy, Eq)
+pub enum ModuleBackend {
+    Blood
+    Legacy
+}
+
+@derive(Copy, Eq)
+pub enum ModuleReadiness {
+    Ready
+    Wip
+}
+
+pub struct BloodModuleEntry {
+    pub key: str
+    pub label: str
+    pub desc: str
+    pub readiness: ModuleReadiness
+    pub default_backend: ModuleBackend
+    pub backend: ModuleBackend
+}
+
+pub struct BloodModuleConfig {
+    pub exec_mode: ExecMode
+    pub mangohud: bool
+    pub modules: Vec<BloodModuleEntry>
+}
+
+pub fn BloodModuleConfig.defaults() -> BloodModuleConfig {
+    let mods: Vec<BloodModuleEntry> = []
+    mods.push(BloodModuleEntry {
+        key: "launcher",
+        label: "Launcher UI",
+        desc: "Pure-Blood SDL3 Launcher window & PIC1.PNG decoder.",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "desktop_entry",
+        label: "Start Menu Entry",
+        desc: "Pure-Blood XDG/KDE .desktop & SVG icon installer.",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "settings_ini",
+        label: "Settings & Config",
+        desc: "Pure-Blood settings.ini & GameConfig serializer.",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "installer_doctor",
+        label: "Installer & Doctor",
+        desc: "Pure-Blood ISO extractor, patcher, SHA-256 & doctor CLI.",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "nid_db",
+        label: "PS3 NID Database",
+        desc: "Native Blood DLL: 1,723 SHA-1 verified NIDs (ps3_nid_db, 0 shims).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "rsx_vp_shader",
+        label: "RSX Vertex Shaders",
+        desc: "Native Blood DLL: NV40 VP -> HLSL in-process (ps3_rsx_shaders).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "rsx_fp_shader",
+        label: "RSX Fragment Shaders",
+        desc: "Native Blood DLL: NV40 FP -> HLSL in-process (ps3_rsx_shaders).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "sfo_crypto",
+        label: "PARAM.SFO & Crypto",
+        desc: "Native Blood DLL: binary PARAM.SFO & SHA-1/AES (ps3_core).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "fps_overlay_cfg",
+        label: "FPS & Hybrid HUD",
+        desc: "Live in-game FPS counter & Blood module status badge (F1).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "hle_fs",
+        label: "HLE Filesystem",
+        desc: "Native Blood DLL: PS3 VFS path join & normalizer (ps3_hle_fs, 0 shims).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "hle_system",
+        label: "HLE System/RTC/SFO",
+        desc: "Native Blood DLL: cellRtc calendar/tick & PARAM.SFO (ps3_hle_system).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "hle_spurs",
+        label: "HLE SPURS/Jobs",
+        desc: "Native Blood DLL: SPURS EventFlag matcher/dispatch (ps3_hle_spurs, 0 shims).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "hle_audio",
+        label: "HLE Audio Mixer",
+        desc: "Native Blood DLL: BE->LE 7.1/stereo SIMD mixer (ps3_hle_audio).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "hle_input",
+        label: "HLE Pad/KBM Input",
+        desc: "Native Blood DLL: DS3 stick deadzone & curve (ps3_hle_input, 0 shims).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "hle_codec_font",
+        label: "HLE Codec & Font",
+        desc: "Native Blood DLL: PNG/JPEG image decoders (ps3_hle_codec, 0 shims).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "syscalls_lv2",
+        label: "LV2 Kernel Syscalls",
+        desc: "Native Blood DLL: LV2 EventFlag & 79.8MHz timebase (ps3_syscalls, 0 shims).",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "rsx_renderer",
+        label: "RSX GPU Renderer",
+        desc: "Native Blood v6: RSX D3D12/vkd3d-proton backend & shader integration.",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    mods.push(BloodModuleEntry {
+        key: "ppu_spu_cpu",
+        label: "PPU/SPU Codegen",
+        desc: "Native Blood v6: PPU/SPU runtime & lifter module enabled by default.",
+        readiness: .Ready,
+        default_backend: .Blood,
+        backend: .Blood,
+    })
+    BloodModuleConfig {
+        exec_mode: .Hybrid,
+        mangohud: false,
+        modules: mods,
+    }
+}
+
+pub fn BloodModuleConfig.blood_count(cfg: BloodModuleConfig) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..cfg.modules.len() {
+        if cfg.modules[i].backend is .Blood {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn BloodModuleConfig.is_blood(cfg: BloodModuleConfig, key: str) -> bool {
+    for i in 0u64..cfg.modules.len() {
+        if cfg.modules[i].key == key {
+            return cfg.modules[i].backend is .Blood
+        }
+    }
+    false
+}
+
+pub fn BloodModuleConfig.restore_defaults(mut cfg: BloodModuleConfig) {
+    cfg.exec_mode = .Hybrid
+    cfg.mangohud = false
+    for i in 0u64..cfg.modules.len() {
+        cfg.modules[i].backend = cfg.modules[i].default_backend
+    }
+}
+
+pub fn BloodModuleConfig.load_ini(mut cfg: BloodModuleConfig, text: str) {
+    let schema: u32 = 0u32
+    let lines = text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 || line.starts_with(";") || line.starts_with("#") || line.starts_with("[") {
+            continue
+        }
+        let eq_opt = (try line.find("=")).ok()
+        let .Some(eq) = eq_opt else { continue }
+        let k = line[0u64..eq].trim()
+        let v = line[eq + 1u64..line.len()].trim()
+        if k == "schema" {
+            schema = ((try std.num.parse_u64(v)).ok() ?? 0u64).to_u32()
+        } else if k == "exec_mode" {
+            cfg.exec_mode = if v == "blood_only" { .BloodOnly } else { .Hybrid }
+        } else if k == "mangohud" {
+            cfg.mangohud = v == "1" || v == "true"
+        } else {
+            for m in 0u64..cfg.modules.len() {
+                if cfg.modules[m].key == k {
+                    cfg.modules[m].backend = if v == "blood" { .Blood } else { .Legacy }
+                }
+            }
+        }
+    }
+    // Auto-promote newly .Ready Native Blood modules (v3: hle_fs, hle_input; v4: hle_spurs, syscalls_lv2; v5: hle_codec_font; v6: rsx_renderer, ppu_spu_cpu)
+    if schema < 3u32 {
+        for m in 0u64..cfg.modules.len() {
+            if cfg.modules[m].key == "hle_fs" || cfg.modules[m].key == "hle_input" {
+                cfg.modules[m].backend = .Blood
+            }
+        }
+    }
+    if schema < 4u32 {
+        for m in 0u64..cfg.modules.len() {
+            if cfg.modules[m].key == "hle_spurs" || cfg.modules[m].key == "syscalls_lv2" {
+                cfg.modules[m].backend = .Blood
+            }
+        }
+    }
+    if schema < 5u32 {
+        for m in 0u64..cfg.modules.len() {
+            if cfg.modules[m].key == "hle_codec_font" {
+                cfg.modules[m].backend = .Blood
+            }
+        }
+    }
+    if schema < 6u32 {
+        for m in 0u64..cfg.modules.len() {
+            if cfg.modules[m].key == "rsx_renderer" || cfg.modules[m].key == "ppu_spu_cpu" {
+                cfg.modules[m].backend = .Blood
+            }
+        }
+    }
+}
+
+pub fn BloodModuleConfig.format_ini(cfg: BloodModuleConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("; inFamous Reborn — Modular Blood <-> Legacy Subsystem Registry\n")
+    b.push_str("; Flip any module between `blood` (Pure Blood rewrite) and `legacy` (original C++).\n\n")
+    b.push_str("[runtime]\n")
+    b.push_str("schema=6\n")
+    b.push_str("exec_mode=")
+    b.push_str(if cfg.exec_mode is .BloodOnly { "blood_only" } else { "hybrid" })
+    b.push_str("\n")
+    b.push_str("mangohud=")
+    b.push_str(if cfg.mangohud { "1" } else { "0" })
+    b.push_str("\n\n[modules]\n")
+    for i in 0u64..cfg.modules.len() {
+        b.push_str(cfg.modules[i].key)
+        b.push_str("=")
+        b.push_str(if cfg.modules[i].backend is .Blood { "blood" } else { "legacy" })
+        b.push_str("\n")
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn BloodModuleConfig.format_env_spec(cfg: BloodModuleConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    let first = true
+    for i in 0u64..cfg.modules.len() {
+        if cfg.modules[i].backend is .Blood {
+            if !first { b.push_str(",") }
+            b.push_str(cfg.modules[i].key)
+            first = false
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn BloodModuleConfig.format_badge(cfg: BloodModuleConfig) -> str {
+    let blood_n = cfg.blood_count()
+    let total_n = cfg.modules.len()
+    if blood_n == total_n {
+        "$blood_n/$total_n PURE BLOOD"
+    } else {
+        "BLOOD $blood_n/$total_n"
+    }
+}
+
+pub fn BloodModuleConfig.format_report(cfg: BloodModuleConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    let badge = cfg.format_badge()
+    let mode_s = if cfg.exec_mode is .BloodOnly { "blood_only" } else { "hybrid" }
+    b.push_str("inFamous Reborn Modules: $badge (schema=6, mode=$mode_s)\n")
+    for i in 0u64..cfg.modules.len() {
+        let m = cfg.modules[i]
+        let state = if m.backend is .Blood { "blood" } else { "legacy" }
+        let ready = if m.readiness is .Ready { "ready" } else { "wip" }
+        b.push_str("  ${m.key} = $state [$ready] — ${m.label}\n")
+    }
+    (try b.to_str()).ok() ?? ""
+}

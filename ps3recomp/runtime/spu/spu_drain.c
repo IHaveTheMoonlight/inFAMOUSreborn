@@ -166,6 +166,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
           if (on && spu_tailret_enabled()) on = 0;   /* SPU_TAILRET needs every hop in the drain */
           g_spu_dtail = on;
           fprintf(stderr, "[spu] v153 direct tail transfers: %s\n", on ? "ON" : "off"); }
+        spu_xfer_fast_refresh();
     }
     t_recent[t_recent_n++ & 31] = (uint32_t)ctx->pc & SPU_LS_MASK;
     extern void spu_check_stack_reset(spu_context*, void (*)(spu_context*));
@@ -257,15 +258,7 @@ void spu_task_launch_check(spu_context* ctx, void* fn)
         fprintf(stderr, "[pm-jobdrain] ring-full spin: marked %d pending records done\n", marked);
 }
 
-/* Restore the active image after a lifted call bracket. The brsl/bisl emission
- * saves image_id in a call-site local and hands it back here so an image
- * adopted inside the callee cannot leak into the caller's continuation. A
- * persistent LS-0xA00 workload module (module_img_a00) is re-applied since the
- * plain restore would undo it. */
-void spu_img_restore(spu_context* ctx, int32_t saved_img)
-{
-    ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
-}
+/* spu_img_restore is now static inline in spu_context.h (410M+ calls/min). */
 
 /* spu_ch_wake now has its real body in spu_channels.c (milestone 3). */
 
@@ -520,7 +513,7 @@ extern spu_drain_fn spu_lookup(uint32_t addr, int image_id);
  * clears drain_ret_pc. With no irq frame armed on the context and none registered on this thread
  * (spu_irq_live_drop would find nothing) that is exactly: clear drain_ret_pc and return. */
 static int s_drain_fastret = -1;
-static int spu_drain_fastret_init(void)
+static __attribute__((noinline)) int spu_drain_fastret_init(void)
 {
     const char* e = getenv("SPU_DRAIN_FASTRET");
     int on = (e && *e == '0') ? 0 : 1;
@@ -529,44 +522,44 @@ static int spu_drain_fastret_init(void)
     g_spu_drain_fastret_pub = on;   /* v176 */
     return on;
 }
-void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+static __attribute__((noinline)) void spu_drain_call_slow(spu_context* ctx, uint32_t ret_pc, void (*fn)(spu_context*))
 {
-    spu_depth_guard_fast(ctx);
-    if (!g_spu_trampoline_fn && ((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0 && g_irq_live_n == 0 && !ctx->irq_frame &&
-        __builtin_expect(s_drain_fastret != 0, 1) && (s_drain_fastret > 0 || spu_drain_fastret_init())) {
-        ctx->drain_ret_pc = 0;
-        return;
-    }
-    /* The frame an interrupt taken in THIS loop returns to. It stays armed
-     * after the handler's first host function returns -- the handler keeps
-     * running as trampolines of this loop -- until its iret fires or the
-     * loop exits, whichever first. */
+    /* The frame an interrupt taken in THIS loop returns to. Lazily initialized
+     * and registered only if an interrupt is actually taken here, avoiding
+     * g_irq_live scans on ordinary exits even inside an outer interrupt. */
     spu_irq_frame f;
-    f.prev = 0; f.depth = 0; f.image_id = 0;
-#define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; spu_irq_live_drop(&f); ctx->drain_ret_pc = 0; } while (0)
+    int f_armed = 0;
+#define SPU_DRAIN_POP_IRQ() do { \
+    if (__builtin_expect(f_armed, 0)) { \
+        if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; \
+        spu_irq_live_drop(&f); \
+        f_armed = 0; \
+    } \
+    ctx->drain_ret_pc = 0; \
+} while (0)
     for (;;) {
-        while (g_spu_trampoline_fn) {
-            if (g_spu_trampoline_fn == spu_indirect_branch &&
-                (ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+        while (fn) {
+            if (fn == spu_indirect_branch && ((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0) {
                 g_spu_trampoline_fn = 0;
                 SPU_DRAIN_POP_IRQ();
                 return;
             }
-            void (*fn)(spu_context*) = g_spu_trampoline_fn;
             g_spu_trampoline_fn = 0;
-            ctx->drain_ret_pc = return_pc & SPU_LS_MASK;   /* re-set: a nested drain changed it */
-            if (g_yz_lockstep_on) yz_lockstep_tick(ctx);
+run_fn:
+            ctx->drain_ret_pc = ret_pc;   /* re-set: a nested drain changed it */
+            if (__builtin_expect(g_yz_lockstep_on != 0, 0)) yz_lockstep_tick(ctx);
             spu_tlc(ctx, (void*)fn);
-            if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) {
+            if (__builtin_expect(ctx->int_enable && (ctx->event_status & ctx->event_mask), 0)) {
                 void (*vf)(spu_context*) = spu_take_interrupt(ctx, fn);
                 if (!ctx->int_enable) {   /* taken (a take clears the enable; a deferral leaves it) */
                     /* Interrupt taken here: this loop is the frame the iret
                      * comes back to, however deep the handler leaves from. */
-                    if (ctx->irq_frame != &f) {
+                    if (!f_armed || ctx->irq_frame != &f) {
                         f.prev = (spu_irq_frame*)ctx->irq_frame;
                         f.depth = ctx->host_depth;
                         f.image_id = ctx->image_id;
                         ctx->irq_frame = &f;
+                        f_armed = 1;
                     }
                     spu_irq_live_push(&f);
                     int sj;
@@ -588,42 +581,44 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
                         g_spu_trampoline_fn = spu_indirect_branch;
                         SPU_DRAIN_POP_IRQ();
                     }
+                    fn = g_spu_trampoline_fn;
                     continue;
                 }
             }
             fn(ctx);
+            fn = g_spu_trampoline_fn;
         }
-        if ((ctx->pc & SPU_LS_MASK) == (return_pc & SPU_LS_MASK)) {
+        if (((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0) {
             SPU_DRAIN_POP_IRQ();
             return;
         }
         {
             uint32_t pc = ctx->pc & SPU_LS_MASK;
 #if !defined(SPU_RESUME_OLD)
-            /* v184: resolve once with the lean resolver and queue the target itself (the trampoline loop does the
-             * per-hop work -- spu_tlc incl. the stack-reset check, interrupt check -- before calling it). Falls back
-             * to the old double resolve whenever the lean conditions do not hold. -DSPU_RESUME_OLD = old. */
+            /* v184: resolve once with the lean resolver and run the target directly
+             * (skipping TLS round-trip through g_spu_trampoline_fn and redundant ret_pc check). */
             { extern spu_drain_fn spu_ib_lean_resolve(spu_context*);
               spu_drain_fn lf = spu_ib_lean_resolve(ctx);
-              if (lf) {
-                  { static int _n = 0; if ((_n < 8 && _n++ < 8))
+              if (__builtin_expect(lf != 0, 1)) {
+                  { static int _n = 0; if (__builtin_expect(_n < 8, 0) && _n++ < 8)
                       fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d (v184 direct)\n",
-                              (unsigned)(return_pc & SPU_LS_MASK), pc, ctx->image_id, ctx->host_depth,
+                              (unsigned)ret_pc, pc, ctx->image_id, ctx->host_depth,
                               (int)ctx->resident_ovl); }
-                  g_spu_trampoline_fn = lf;
-                  continue;
+                  fn = lf;
+                  goto run_fn;
               } }
 #endif
             { extern void spu_wws_job_refresh_ovl(spu_context*, uint32_t);
               if (pc >= 0x4000) spu_wws_job_refresh_ovl(ctx, pc); }
-            spu_drain_fn fn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
-            if (!fn) fn = spu_lookup(pc, ctx->image_id);
-            if (fn) {
-                { static int _n = 0; if ((_n < 8 && _n++ < 8))
+            spu_drain_fn rfn = ctx->resident_ovl ? spu_lookup(pc, ctx->resident_ovl) : 0;
+            if (!rfn) rfn = spu_lookup(pc, ctx->image_id);
+            if (rfn) {
+                { static int _n = 0; if (__builtin_expect(_n < 8, 0) && _n++ < 8)
                     fprintf(stderr, "[spu] drain-resume return_pc=0x%05X at lifted entry 0x%05X img=%d depth=%d ovl=%d\n",
-                            (unsigned)(return_pc & SPU_LS_MASK), pc, ctx->image_id, ctx->host_depth,
+                            (unsigned)ret_pc, pc, ctx->image_id, ctx->host_depth,
                             (int)ctx->resident_ovl); }
-                g_spu_trampoline_fn = spu_indirect_branch;
+                fn = spu_indirect_branch;
+                g_spu_trampoline_fn = fn;
                 continue;
             }
         }
@@ -635,4 +630,22 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
         }
     }
 #undef SPU_DRAIN_POP_IRQ
+}
+void spu_drain_call(spu_context* ctx, uint32_t return_pc)
+{
+    spu_depth_guard_fast(ctx);
+    const uint32_t ret_pc = return_pc & SPU_LS_MASK;
+    void (*fn)(spu_context*) = g_spu_trampoline_fn;
+    if (__builtin_expect(!fn && ((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0 &&
+                         (s_drain_fastret > 0 || (s_drain_fastret < 0 && spu_drain_fastret_init())), 1)) {
+        ctx->drain_ret_pc = 0;
+        return;
+    }
+    /* Fast exit when SPU_RET returned at depth 0 straight to return_pc (0-frame leaf). */
+    if (__builtin_expect(fn == spu_indirect_branch && ((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0, 0)) {
+        g_spu_trampoline_fn = 0;
+        ctx->drain_ret_pc = 0;
+        return;
+    }
+    spu_drain_call_slow(ctx, ret_pc, fn);
 }

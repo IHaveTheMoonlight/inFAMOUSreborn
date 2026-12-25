@@ -1,0 +1,1263 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// SPURS Job Queue, Job Chain Traversal, Job Guard & Daisy Chain
+// Ports cellSpursJq.c, JobChain/JobGuard from cellSpurs.c, and cellDaisy.c
+// ============================================================================
+
+// Job Queue limits & constants
+pub const CELL_SPURS_JQ_JOB_TYPE_DEFAULT: u32 = 0u32
+pub const CELL_SPURS_JQ_JOB_TYPE_MEMORY: u32 = 1u32
+pub const CELL_SPURS_JQ_JOB_TYPE_GUARD: u32 = 2u32
+
+pub const CELL_SPURS_JQ_PRIORITY_HIGH: u8 = 0u8
+pub const CELL_SPURS_JQ_PRIORITY_NORMAL: u8 = 8u8
+pub const CELL_SPURS_JQ_PRIORITY_LOW: u8 = 15u8
+
+pub const CELL_SPURS_JQ_MAX_QUEUES: u64 = 16u64
+pub const CELL_SPURS_JQ_MAX_JOBS: u64 = 256u64
+pub const CELL_SPURS_MAX_JOBCHAINS: u64 = 32u64
+pub const CELL_SPURS_MAX_JOBGUARDS: u64 = 32u64
+
+// CellSpursJobHeader offsets (48 bytes)
+pub const JH_EA_BINARY: u32 = 0x00u32
+pub const JH_SIZE_BINARY: u32 = 0x08u32
+pub const JH_SIZE_DMA_LIST: u32 = 0x0Au32
+pub const JH_EA_HIGH_INPUT: u32 = 0x0Cu32
+pub const JH_USE_INOUT_BUF: u32 = 0x0Eu32
+pub const JH_SIZE_IN_OR_INOUT: u32 = 0x0Fu32
+pub const JH_SIZE_OUT: u32 = 0x10u32
+pub const JH_SIZE_STACK: u32 = 0x14u32
+pub const JH_SIZE_SCRATCH: u32 = 0x16u32
+pub const JH_SIZE_CACHE_DMA: u32 = 0x18u32
+pub const JH_SIZE_WORK_AREA: u32 = 0x1Au32
+pub const JH_JOB_TYPE: u32 = 0x2Cu32
+pub const JH_SIZE: u32 = 0x30u32
+
+// Standard job descriptor sizes
+pub const JOB64_SIZE: u32 = 64u32
+pub const JOB128_SIZE: u32 = 128u32
+pub const JOB256_SIZE: u32 = 256u32
+
+// JobChainAttribute BE offsets
+pub const JCATTR_REVISION: u32 = 0x00u32
+pub const JCATTR_SDKVERSION: u32 = 0x04u32
+pub const JCATTR_ENTRY: u32 = 0x08u32
+pub const JCATTR_SIZE_DESC: u32 = 0x0Cu32
+pub const JCATTR_MAX_GRAB: u32 = 0x0Eu32
+pub const JCATTR_PRIORITY: u32 = 0x10u32
+pub const JCATTR_MAX_CONT: u32 = 0x18u32
+pub const JCATTR_AUTO_RDY: u32 = 0x1Cu32
+pub const JCATTR_TAG1: u32 = 0x20u32
+pub const JCATTR_TAG2: u32 = 0x24u32
+pub const JCATTR_FIXED_MEM: u32 = 0x28u32
+pub const JCATTR_MAX_SIZE_D: u32 = 0x2Cu32
+pub const JCATTR_INIT_SPU: u32 = 0x30u32
+pub const JCATTR_NAME: u32 = 0x34u32
+
+// JobChain command opcodes (low 3 bits / low 7 bits)
+pub const JC_OP_JOB: u32 = 0u32
+pub const JC_OP_JTS_OR_RESET: u32 = 1u32
+pub const JC_OP_SYNC: u32 = 2u32
+pub const JC_OP_NEXT: u32 = 3u32
+pub const JC_OP_CALL: u32 = 4u32
+pub const JC_OP_FLUSH: u32 = 5u32
+pub const JC_OP_JOBLIST: u32 = 6u32
+pub const JC_OP_EXT: u32 = 7u32
+
+pub const JC_EXT_ABORT: u32 = 7u32        // 7 | (0 << 3)
+pub const JC_EXT_GUARD: u32 = 15u32       // 7 | (1 << 3)
+pub const JC_EXT_RET: u32 = 119u32        // 7 | (14 << 3)
+pub const JC_EXT_END: u32 = 127u32        // 7 | (15 << 3)
+
+// Helper command constructors (for building/testing job chains in guest RAM)
+@inline
+@overflow(wrap)
+pub fn jc_cmd_job(job_ea: u32) -> u64 { (job_ea & 0xFFFFFFF8u32).to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_jts() -> u64 { JC_OP_JTS_OR_RESET.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_reset_pc(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_JTS_OR_RESET.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_sync() -> u64 { JC_OP_SYNC.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_next(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_NEXT.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_call(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_CALL.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_flush() -> u64 { JC_OP_FLUSH.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_joblist(list_ea: u32, count: u32) -> u64 {
+    (count.to_u64() << 32u64) | (list_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_JOBLIST.to_u64()
+}
+@inline
+@overflow(wrap)
+pub fn jc_cmd_guard(guard_ea: u32) -> u64 { (guard_ea & 0xFFFFFF80u32).to_u64() | JC_EXT_GUARD.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_ret() -> u64 { JC_EXT_RET.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_end() -> u64 { JC_EXT_END.to_u64() }
+@inline
+@overflow(wrap)
+pub fn jc_cmd_abort() -> u64 { JC_EXT_ABORT.to_u64() }
+
+// ----------------------------------------------------------------------------
+// Job Descriptors & DMA List Extraction (JOB64 / JOB128 / JOB256)
+// ----------------------------------------------------------------------------
+@derive(Copy, Eq)
+pub struct DmaListEntry {
+    pub size: u32
+    pub stall: bool
+    pub ea: u32
+}
+
+pub struct DecodedJob {
+    pub job_ea: u32
+    pub desc_size: u32
+    pub ea_binary: u32
+    pub binary_flags: u32
+    pub size_binary: u32
+    pub size_dma_list: u32
+    pub size_out: u32
+    pub size_stack: u32
+    pub size_scratch: u32
+    pub size_work_area: u32
+    pub job_type: u8
+    pub dma_list: Vec<DmaListEntry>
+}
+
+// Decode a single 64-bit MFC DMA list element (high u32 = stall|size, low u32 = ea)
+@inline
+@overflow(wrap)
+pub fn decode_dma_list_element(raw: u64) -> DmaListEntry {
+    let hi = (raw >> 32u64).to_u32()
+    let lo = raw.to_u32()
+    DmaListEntry {
+        size: hi & 0x7FFFu32,
+        stall: (hi & 0x80000000u32) != 0u32,
+        ea: lo,
+    }
+}
+
+@overflow(wrap)
+pub fn read_dma_list_from_guest(vm: ps3_vm.GuestVm, list_ea: u32, byte_size: u32) -> Vec<DmaListEntry> {
+    let count = (byte_size / 8u32).to_u64()
+    let out = Vec.with_capacity<DmaListEntry>(count)
+    for i in 0u64..count {
+        let raw = vm.read_u64(list_ea + i.to_u32() * 8u32)
+        out.push(decode_dma_list_element(raw))
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn decode_job_descriptor(vm: ps3_vm.GuestVm, job_ea: u32, desc_size: u32) -> DecodedJob {
+    let eff_desc = if desc_size >= JOB256_SIZE {
+        JOB256_SIZE
+    } else if desc_size >= JOB128_SIZE {
+        JOB128_SIZE
+    } else {
+        JOB64_SIZE
+    }
+    let ea_bin_raw = vm.read_u64(job_ea + JH_EA_BINARY)
+    let ea_binary = (ea_bin_raw & 0xFFFFFFF8u64).to_u32()
+    let binary_flags = (ea_bin_raw & 7u64).to_u32()
+    let size_binary = vm.read_u16(job_ea + JH_SIZE_BINARY).to_u32() << 4u32
+    let size_dma_list = vm.read_u16(job_ea + JH_SIZE_DMA_LIST).to_u32()
+    let size_out = vm.read_u32(job_ea + JH_SIZE_OUT)
+    let size_stack = vm.read_u16(job_ea + JH_SIZE_STACK).to_u32()
+    let size_scratch = vm.read_u16(job_ea + JH_SIZE_SCRATCH).to_u32()
+    let size_work_area = vm.read_u16(job_ea + JH_SIZE_WORK_AREA).to_u32()
+    let job_type = vm.read_u8(job_ea + JH_JOB_TYPE)
+
+    let max_inline_bytes = eff_desc - JH_SIZE
+    let dma_bytes = if size_dma_list <= max_inline_bytes { size_dma_list } else { max_inline_bytes }
+    let dma_list = read_dma_list_from_guest(vm, job_ea + JH_SIZE, dma_bytes)
+
+    DecodedJob {
+        job_ea,
+        desc_size: eff_desc,
+        ea_binary,
+        binary_flags,
+        size_binary,
+        size_dma_list,
+        size_out,
+        size_stack,
+        size_scratch,
+        size_work_area,
+        job_type,
+        dma_list,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// JobChain & JobGuard Execution Engine
+// ----------------------------------------------------------------------------
+@derive(Copy, Eq)
+pub enum JobChainStopReason {
+    Ended
+    Aborted
+    WaitingGuard { guard_ea: u32 }
+    WaitingJts { pc: u32 }
+    StepLimit
+    NullReturn
+}
+
+pub struct JobChainTrace {
+    pub reason: JobChainStopReason
+    pub final_pc: u32
+    pub sync_count: u32
+    pub flush_count: u32
+    pub call_count: u32
+    pub ret_count: u32
+    pub next_count: u32
+    pub guard_count: u32
+    pub jobs: Vec<DecodedJob>
+}
+
+@derive(Copy, Eq)
+pub struct JobGuardSlot {
+    pub active: bool = false
+    pub ea: u32 = 0u32
+    pub count: u32 = 0u32
+    pub reset: u32 = 0u32
+    pub pending: u32 = 0u32
+    pub auto_reset: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct JobChainSlot {
+    pub active: bool = false
+    pub jc_ea: u32 = 0u32
+    pub spurs_ea: u32 = 0u32
+    pub entry_ea: u32 = 0u32
+    pub size_desc: u16 = 128u16
+    pub max_grab: u16 = 1u16
+    pub running: bool = false
+    pub run_count: u32 = 0u32
+    pub last_error: u32 = 0u32
+    pub name_ea: u32 = 0u32
+}
+
+pub struct SpursJobChainManager {
+    pub chains: [JobChainSlot; 32]
+    pub guards: [JobGuardSlot; 32]
+    pub chain_active_mask: u32
+    pub guard_active_mask: u32
+}
+
+pub fn SpursJobChainManager.new() -> SpursJobChainManager {
+    let ec = JobChainSlot {
+        active: false,
+        jc_ea: 0u32,
+        spurs_ea: 0u32,
+        entry_ea: 0u32,
+        size_desc: 128u16,
+        max_grab: 1u16,
+        running: false,
+        run_count: 0u32,
+        last_error: 0u32,
+        name_ea: 0u32,
+    }
+    let eg = JobGuardSlot {
+        active: false,
+        ea: 0u32,
+        count: 0u32,
+        reset: 0u32,
+        pending: 0u32,
+        auto_reset: false,
+    }
+    SpursJobChainManager {
+        chains: [ec; 32],
+        guards: [eg; 32],
+        chain_active_mask: 0u32,
+        guard_active_mask: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn find_guard(mgr: SpursJobChainManager, ea: u32) -> i32 {
+    let mask = mgr.guard_active_mask
+    while mask != 0u32 {
+        let i = std.u32.trailing_zeros(mask)
+        if mgr.guards[i.to_u64()].ea == ea {
+            return i.to_i32()
+        }
+        mask = mask & (mask - 1u32)
+    }
+    -1i32
+}
+
+@inline
+@overflow(wrap)
+priv fn find_chain(mgr: SpursJobChainManager, jc_ea: u32) -> i32 {
+    let mask = mgr.chain_active_mask
+    while mask != 0u32 {
+        let i = std.u32.trailing_zeros(mask)
+        if mgr.chains[i.to_u64()].jc_ea == jc_ea {
+            return i.to_i32()
+        }
+        mask = mask & (mask - 1u32)
+    }
+    -1i32
+}
+
+@overflow(wrap)
+pub fn job_chain_attribute_initialize(
+    mut vm: ps3_vm.GuestVm,
+    jm_revision: u32,
+    sdk_revision: u32,
+    attr_ea: u32,
+    entry_ea: u32,
+    size_job_descriptor: u32,
+    max_grabbed_job: u32,
+    prio_ea: u32,
+    max_contention: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + JCATTR_REVISION, jm_revision)
+    vm.write_u32(attr_ea + JCATTR_SDKVERSION, sdk_revision)
+    vm.write_u32(attr_ea + JCATTR_ENTRY, entry_ea)
+    vm.write_u32(
+        attr_ea + JCATTR_SIZE_DESC,
+        ((size_job_descriptor & 0xFFFFu32) << 16u32) | (max_grabbed_job & 0xFFFFu32),
+    )
+    for i in 0u32..8u32 {
+        let p = if prio_ea != 0u32 { vm.read_u8(prio_ea + i) } else { 0u8 }
+        vm.write_u8(attr_ea + JCATTR_PRIORITY + i, p)
+    }
+    vm.write_u32(attr_ea + JCATTR_MAX_CONT, max_contention)
+    vm.write_u32(attr_ea + JCATTR_AUTO_RDY, 0u32)
+    vm.write_u32(attr_ea + JCATTR_TAG1, 0u32)
+    vm.write_u32(attr_ea + JCATTR_TAG2, 0u32)
+    vm.write_u32(attr_ea + JCATTR_FIXED_MEM, 0u32)
+    vm.write_u32(attr_ea + JCATTR_MAX_SIZE_D, 0u32)
+    vm.write_u32(attr_ea + JCATTR_INIT_SPU, 0u32)
+    vm.write_u32(attr_ea + JCATTR_NAME, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn job_chain_attribute_set_name(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    name_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + JCATTR_NAME, name_ea)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursJobChainManager.create_job_chain(
+    mut mgr: SpursJobChainManager,
+    spurs_ea: u32,
+    jc_ea: u32,
+    entry_ea: u32,
+    size_desc: u16,
+    max_grab: u16,
+) -> i32 {
+    if jc_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let existing = find_chain(mgr, jc_ea)
+    let slot: i32 = if existing >= 0i32 {
+        existing
+    } else {
+        let free = mgr.chain_active_mask ^ 0xFFFFFFFFu32
+        if free == 0u32 { -1i32 } else { std.u32.trailing_zeros(free).to_i32() }
+    }
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_NOMEM }
+    mgr.chain_active_mask = mgr.chain_active_mask | (1u32 << slot.to_u32())
+    mgr.chains[slot.to_u64()] = JobChainSlot {
+        active: true,
+        jc_ea,
+        spurs_ea,
+        entry_ea,
+        size_desc,
+        max_grab,
+        running: false,
+        run_count: 0u32,
+        last_error: 0u32,
+        name_ea: 0u32,
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursJobChainManager.create_job_chain_with_attribute(
+    mut mgr: SpursJobChainManager,
+    vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    jc_ea: u32,
+    attr_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || jc_ea == 0u32 || attr_ea == 0u32 {
+        return CELL_SPURS_TASK_ERROR_NULL_POINTER
+    }
+    let entry = vm.read_u32(attr_ea + JCATTR_ENTRY)
+    let sd_mg = vm.read_u32(attr_ea + JCATTR_SIZE_DESC)
+    let name_ea = vm.read_u32(attr_ea + JCATTR_NAME)
+    let rc = mgr.create_job_chain(
+        spurs_ea,
+        jc_ea,
+        entry,
+        (sd_mg >> 16u32).to_u16(),
+        (sd_mg & 0xFFFFu32).to_u16(),
+    )
+    if rc == ps3_core.CELL_OK {
+        let idx = find_chain(mgr, jc_ea)
+        if idx >= 0i32 {
+            mgr.chains[idx.to_u64()].name_ea = name_ea
+        }
+    }
+    rc
+}
+
+@overflow(wrap)
+pub fn SpursJobChainManager.job_guard_initialize(
+    mut mgr: SpursJobChainManager,
+    mut vm: ps3_vm.GuestVm,
+    _jc_ea: u32,
+    guard_ea: u32,
+    notify_count: u32,
+    auto_reset: bool,
+) -> i32 {
+    if guard_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let existing = find_guard(mgr, guard_ea)
+    let slot: i32 = if existing >= 0i32 {
+        existing
+    } else {
+        let free = mgr.guard_active_mask ^ 0xFFFFFFFFu32
+        if free == 0u32 { -1i32 } else { std.u32.trailing_zeros(free).to_i32() }
+    }
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_AGAIN }
+    mgr.guard_active_mask = mgr.guard_active_mask | (1u32 << slot.to_u32())
+    mgr.guards[slot.to_u64()] = JobGuardSlot {
+        active: true,
+        ea: guard_ea,
+        count: notify_count,
+        reset: notify_count,
+        pending: 0u32,
+        auto_reset,
+    }
+    vm.write_u32(guard_ea, notify_count)
+    ps3_core.CELL_OK
+}
+
+pub fn SpursJobChainManager.job_guard_notify(
+    mut mgr: SpursJobChainManager,
+    mut vm: ps3_vm.GuestVm,
+    guard_ea: u32,
+) -> i32 {
+    let idx = find_guard(mgr, guard_ea)
+    if idx < 0i32 { return CELL_SPURS_TASK_ERROR_INVAL }
+    let i = idx.to_u64()
+    mgr.guards[i].pending = mgr.guards[i].pending + 1u32
+    let rem = if mgr.guards[i].pending >= mgr.guards[i].reset {
+        0u32
+    } else {
+        mgr.guards[i].reset - mgr.guards[i].pending
+    }
+    mgr.guards[i].count = rem
+    vm.write_u32(guard_ea, rem)
+    ps3_core.CELL_OK
+}
+
+pub fn SpursJobChainManager.job_guard_reset(
+    mut mgr: SpursJobChainManager,
+    mut vm: ps3_vm.GuestVm,
+    guard_ea: u32,
+) -> i32 {
+    let idx = find_guard(mgr, guard_ea)
+    if idx < 0i32 { return CELL_SPURS_TASK_ERROR_INVAL }
+    let i = idx.to_u64()
+    mgr.guards[i].count = mgr.guards[i].reset
+    vm.write_u32(guard_ea, mgr.guards[i].count)
+    ps3_core.CELL_OK
+}
+
+@inline
+priv fn job_guard_try_pass(
+    mut mgr: SpursJobChainManager,
+    mut vm: ps3_vm.GuestVm,
+    guard_ea: u32,
+) -> bool {
+    let idx = find_guard(mgr, guard_ea)
+    if idx < 0i32 { return true }
+    let i = idx.to_u64()
+    if mgr.guards[i].pending >= mgr.guards[i].reset {
+        mgr.guards[i].pending = mgr.guards[i].pending - mgr.guards[i].reset
+        if !mgr.guards[i].auto_reset {
+            mgr.guards[i].reset = 0u32
+        }
+        mgr.guards[i].count = mgr.guards[i].reset
+        vm.write_u32(guard_ea, mgr.guards[i].count)
+        return true
+    }
+    false
+}
+
+// Traverse a SPURS job chain command stream in guest RAM, decoding every JOB
+// descriptor and honoring JTS, RESET_PC, NEXT, CALL/RET (nested), SYNC, FLUSH,
+// JOBLIST, GUARD, ABORT, and END.
+@overflow(wrap)
+pub fn SpursJobChainManager.traverse_chain(
+    mut mgr: SpursJobChainManager,
+    mut vm: ps3_vm.GuestVm,
+    entry_ea: u32,
+    size_desc: u32,
+    max_steps: u32,
+) -> JobChainTrace {
+    let pc = entry_ea
+    let call_stack = Vec.with_capacity<u32>(8u64)
+    let jobs = Vec.with_capacity<DecodedJob>(16u64)
+    let sync_count: u32 = 0u32
+    let flush_count: u32 = 0u32
+    let call_count: u32 = 0u32
+    let ret_count: u32 = 0u32
+    let next_count: u32 = 0u32
+    let guard_count: u32 = 0u32
+    let steps: u32 = 0u32
+    let reason = JobChainStopReason.StepLimit
+
+    while steps < max_steps {
+        steps = steps + 1u32
+        let cmd = vm.read_u64(pc)
+        let op = (cmd & 7u64).to_u32()
+        let ext = (cmd & 127u64).to_u32()
+
+        if cmd != 0u64 && op == JC_OP_JOB {
+            let job_ea = (cmd & 0xFFFFFFF8u64).to_u32()
+            jobs.push(decode_job_descriptor(vm, job_ea, size_desc))
+            pc = pc + 8u32
+            continue
+        }
+        if op == JC_OP_JTS_OR_RESET {
+            let target = (cmd & 0xFFFFFFF8u64).to_u32()
+            if target == 0u32 {
+                reason = .WaitingJts { pc }
+                break
+            }
+            pc = target
+            continue
+        }
+        if op == JC_OP_SYNC {
+            sync_count = sync_count + 1u32
+            pc = pc + 8u32
+            continue
+        }
+        if op == JC_OP_NEXT {
+            next_count = next_count + 1u32
+            pc = (cmd & 0xFFFFFFF8u64).to_u32()
+            continue
+        }
+        if op == JC_OP_CALL {
+            call_count = call_count + 1u32
+            call_stack.push(pc + 8u32)
+            pc = (cmd & 0xFFFFFFF8u64).to_u32()
+            continue
+        }
+        if op == JC_OP_FLUSH {
+            flush_count = flush_count + 1u32
+            pc = pc + 8u32
+            continue
+        }
+        if op == JC_OP_JOBLIST {
+            let list_ea = (cmd & 0xFFFFFFF8u64).to_u32()
+            let count = (cmd >> 32u64).to_u32()
+            for j in 0u32..count {
+                let job_ea = vm.read_u32(list_ea + j * 4u32)
+                if job_ea != 0u32 {
+                    jobs.push(decode_job_descriptor(vm, job_ea, size_desc))
+                }
+            }
+            pc = pc + 8u32
+            continue
+        }
+        if op == JC_OP_EXT {
+            if ext == JC_EXT_END {
+                reason = .Ended
+                break
+            }
+            if ext == JC_EXT_RET {
+                ret_count = ret_count + 1u32
+                if call_stack.len() == 0u64 {
+                    reason = .NullReturn
+                    break
+                }
+                let ret_pc = call_stack.pop() ?? 0u32
+                pc = ret_pc
+                continue
+            }
+            if ext == JC_EXT_ABORT {
+                reason = .Aborted
+                break
+            }
+            if ext == JC_EXT_GUARD {
+                guard_count = guard_count + 1u32
+                let guard_ea = (cmd & 0xFFFFFF80u64).to_u32()
+                if !job_guard_try_pass(mut mgr, mut vm, guard_ea) {
+                    reason = .WaitingGuard { guard_ea }
+                    break
+                }
+                pc = pc + 8u32
+                continue
+            }
+        }
+        // NOP (0) or unrecognized extended command: advance
+        pc = pc + 8u32
+    }
+
+    JobChainTrace {
+        reason,
+        final_pc: pc,
+        sync_count,
+        flush_count,
+        call_count,
+        ret_count,
+        next_count,
+        guard_count,
+        jobs,
+    }
+}
+
+pub fn SpursJobChainManager.run_job_chain(
+    mut mgr: SpursJobChainManager,
+    mut spurs_rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    jc_ea: u32,
+    max_steps: u32,
+) -> Result<JobChainTrace, i32> {
+    let idx = find_chain(mgr, jc_ea)
+    if idx < 0i32 { return .Err(CELL_SPURS_TASK_ERROR_SRCH) }
+    let i = idx.to_u64()
+    mgr.chains[i].run_count = mgr.chains[i].run_count + 1u32
+    mgr.chains[i].running = true
+    let entry_ea = mgr.chains[i].entry_ea
+    let size_desc = mgr.chains[i].size_desc.to_u32()
+    let spurs_ea = mgr.chains[i].spurs_ea
+    let trace = mgr.traverse_chain(mut vm, entry_ea, size_desc, max_steps)
+    mgr.chains[i].running = false
+    if spurs_ea != 0u32 && trace.jobs.len() > 0u64 {
+        let _ = spurs_rt.push_event(spurs_ea, jc_ea.to_u64(), trace.jobs.len(), 0u64)
+    }
+    .Ok(trace)
+}
+
+pub fn SpursJobChainManager.shutdown_job_chain(mut mgr: SpursJobChainManager, jc_ea: u32) -> i32 {
+    let idx = find_chain(mgr, jc_ea)
+    if idx >= 0i32 {
+        mgr.chains[idx.to_u64()].running = false
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn SpursJobChainManager.join_job_chain(mgr: SpursJobChainManager, jc_ea: u32) -> i32 {
+    let idx = find_chain(mgr, jc_ea)
+    if idx >= 0i32 && mgr.chains[idx.to_u64()].running {
+        return CELL_SPURS_TASK_ERROR_AGAIN
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn SpursJobChainManager.get_error(mgr: SpursJobChainManager, mut vm: ps3_vm.GuestVm, jc_ea: u32, cause_out_ea: u32) -> i32 {
+    let idx = find_chain(mgr, jc_ea)
+    let err = if idx >= 0i32 { mgr.chains[idx.to_u64()].last_error } else { 0u32 }
+    if cause_out_ea != 0u32 {
+        vm.write_u32(cause_out_ea, err)
+    }
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// SPURS Job Queue (cellSpursJq.c port + real FIFO pop/sync)
+// ----------------------------------------------------------------------------
+pub const JQATTR_MAX_JOBS: u32 = 0x00u32
+pub const JQATTR_MAX_GRAB: u32 = 0x04u32
+pub const JQATTR_PRIORITIES: u32 = 0x08u32
+pub const JQATTR_FLAGS: u32 = 0x10u32
+
+@derive(Copy, Eq)
+pub struct QueuedJob {
+    pub id: u32
+    pub job_ea: u32
+    pub job_size: u32
+    pub tag: u32
+    pub completed: bool
+}
+
+pub struct SpursJobQueueSlot {
+    pub in_use: bool
+    pub max_jobs: u32
+    pub max_grab: u32
+    pub next_job_id: u32
+    pub submit_count: u32
+    pub complete_count: u32
+    pub pending: Vec<QueuedJob>
+    pub completed_ids: Vec<u32>
+    pub pending_head: u32
+    pub pending_tail: u32
+    pub pending_count: u32
+    pub completed_head: u32
+    pub completed_count: u32
+    pub last_completed_id: u32
+    pub completed_max_id: u32
+}
+
+@inline
+priv fn empty_queued_job() -> QueuedJob {
+    QueuedJob {
+        id: 0u32,
+        job_ea: 0u32,
+        job_size: 0u32,
+        tag: 0u32,
+        completed: false,
+    }
+}
+
+priv fn empty_jq_slot() -> SpursJobQueueSlot {
+    SpursJobQueueSlot {
+        in_use: false,
+        max_jobs: 0u32,
+        max_grab: 1u32,
+        next_job_id: 1u32,
+        submit_count: 0u32,
+        complete_count: 0u32,
+        pending: [],
+        completed_ids: [],
+        pending_head: 0u32,
+        pending_tail: 0u32,
+        pending_count: 0u32,
+        completed_head: 0u32,
+        completed_count: 0u32,
+        last_completed_id: 0u32,
+        completed_max_id: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn jq_next_idx(idx: u32, cap: u32) -> u32 {
+    let n = idx + 1u32
+    if n >= cap { 0u32 } else { n }
+}
+
+@inline
+@overflow(wrap)
+priv fn jq_prev_idx(idx: u32, cap: u32) -> u32 {
+    if idx == 0u32 { cap - 1u32 } else { idx - 1u32 }
+}
+
+pub struct SpursJobQueueManager {
+    pub queues: Vec<SpursJobQueueSlot>
+    pub in_use_mask: u32
+}
+
+pub fn SpursJobQueueManager.new() -> SpursJobQueueManager {
+    let queues = Vec.with_capacity<SpursJobQueueSlot>(CELL_SPURS_JQ_MAX_QUEUES)
+    for _i in 0u64..CELL_SPURS_JQ_MAX_QUEUES {
+        queues.push(empty_jq_slot())
+    }
+    SpursJobQueueManager { queues, in_use_mask: 0u32 }
+}
+
+pub fn job_queue_attribute_initialize(mut vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    vm.memset(attr_ea, 0u8, 0x24u64)
+    vm.write_u32(attr_ea + JQATTR_MAX_JOBS, 64u32)
+    vm.write_u32(attr_ea + JQATTR_MAX_GRAB, 1u32)
+    for i in 0u32..8u32 {
+        vm.write_u8(attr_ea + JQATTR_PRIORITIES + i, CELL_SPURS_JQ_PRIORITY_NORMAL)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn job_queue_attribute_set_max_grab(mut vm: ps3_vm.GuestVm, attr_ea: u32, max_grab: u32) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(attr_ea + JQATTR_MAX_GRAB, max_grab)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursJobQueueManager.create(
+    mut mgr: SpursJobQueueManager,
+    mut vm: ps3_vm.GuestVm,
+    jq_out_ea: u32,
+    attr_ea: u32,
+) -> i32 {
+    if jq_out_ea == 0u32 || attr_ea == 0u32 {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    let free = (mgr.in_use_mask ^ 0xFFFFu32) & 0xFFFFu32
+    if free == 0u32 { return CELL_SPURS_JQ_ERROR_OUT_OF_MEMORY }
+    let slot = std.u32.trailing_zeros(free)
+    let si = slot.to_u64()
+    let raw_max_jobs = vm.read_u32(attr_ea + JQATTR_MAX_JOBS)
+    let raw_max_grab = vm.read_u32(attr_ea + JQATTR_MAX_GRAB)
+    let max_jobs = if raw_max_jobs > 0u32 { raw_max_jobs } else { 64u32 }
+    let max_grab = if raw_max_grab > 0u32 { raw_max_grab } else { 1u32 }
+
+    // Pre-allocate ring buffers once on create so steady-state push/pop allocate 0 bytes.
+    // Reuse existing slot storage across destroy/create cycles.
+    if mgr.queues[si].pending.len() < max_jobs.to_u64() {
+        let need = max_jobs.to_u64() - mgr.queues[si].pending.len()
+        mgr.queues[si].pending.reserve(need)
+        for _k in 0u64..need {
+            mgr.queues[si].pending.push(empty_queued_job())
+        }
+    }
+    if mgr.queues[si].completed_ids.len() < CELL_SPURS_JQ_MAX_JOBS {
+        let need = CELL_SPURS_JQ_MAX_JOBS - mgr.queues[si].completed_ids.len()
+        mgr.queues[si].completed_ids.reserve(need)
+        for _k in 0u64..need {
+            mgr.queues[si].completed_ids.push(0u32)
+        }
+    }
+
+    mgr.queues[si].in_use = true
+    mgr.queues[si].max_jobs = max_jobs
+    mgr.queues[si].max_grab = max_grab
+    mgr.queues[si].next_job_id = 1u32
+    mgr.queues[si].submit_count = 0u32
+    mgr.queues[si].complete_count = 0u32
+    mgr.queues[si].pending_head = 0u32
+    mgr.queues[si].pending_tail = 0u32
+    mgr.queues[si].pending_count = 0u32
+    mgr.queues[si].completed_head = 0u32
+    mgr.queues[si].completed_count = 0u32
+    mgr.queues[si].last_completed_id = 0u32
+    mgr.queues[si].completed_max_id = 0u32
+    mgr.in_use_mask = mgr.in_use_mask | (1u32 << slot)
+    vm.write_u32(jq_out_ea, slot)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursJobQueueManager.destroy(mut mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32) -> i32 {
+    if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(jq_ea)
+    let si = slot.to_u64()
+    if si >= CELL_SPURS_JQ_MAX_QUEUES || !mgr.queues[si].in_use {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    // Keep pre-allocated ring capacities alive for zero-alloc slot reuse.
+    mgr.queues[si].in_use = false
+    mgr.queues[si].max_jobs = 0u32
+    mgr.queues[si].max_grab = 1u32
+    mgr.queues[si].next_job_id = 1u32
+    mgr.queues[si].submit_count = 0u32
+    mgr.queues[si].complete_count = 0u32
+    mgr.queues[si].pending_head = 0u32
+    mgr.queues[si].pending_tail = 0u32
+    mgr.queues[si].pending_count = 0u32
+    mgr.queues[si].completed_head = 0u32
+    mgr.queues[si].completed_count = 0u32
+    mgr.queues[si].last_completed_id = 0u32
+    mgr.queues[si].completed_max_id = 0u32
+    mgr.in_use_mask = mgr.in_use_mask & ((1u32 << slot) ^ 0xFFFFFFFFu32)
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+priv fn jq_record_completed(mut q: SpursJobQueueSlot, id: u32) {
+    let ring_mask = (CELL_SPURS_JQ_MAX_JOBS - 1u64).to_u32()
+    if q.completed_count < CELL_SPURS_JQ_MAX_JOBS.to_u32() {
+        let pos = (q.completed_head + q.completed_count) & ring_mask
+        q.completed_ids[pos.to_u64()] = id
+        q.completed_count = q.completed_count + 1u32
+    } else {
+        let pos = q.completed_head & ring_mask
+        q.completed_ids[pos.to_u64()] = id
+        q.completed_head = (q.completed_head + 1u32) & ring_mask
+    }
+    q.last_completed_id = id
+    if id > q.completed_max_id {
+        q.completed_max_id = id
+    }
+    q.complete_count = q.complete_count + 1u32
+}
+
+@inline
+@overflow(wrap)
+priv fn jq_is_completed(q: SpursJobQueueSlot, id: u32) -> bool {
+    if id == 0u32 || q.completed_count == 0u32 || id > q.completed_max_id {
+        return false
+    }
+    if q.last_completed_id == id {
+        return true
+    }
+    let ring_mask = (CELL_SPURS_JQ_MAX_JOBS - 1u64).to_u32()
+    let head = q.completed_head
+    let cnt = q.completed_count
+    // Scan newest-to-oldest for fast recent-job wait() hits.
+    for k in 0u32..cnt {
+        let pos = (head + cnt - 1u32 - k) & ring_mask
+        if q.completed_ids[pos.to_u64()] == id {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursJobQueueManager.push_id(
+    mut mgr: SpursJobQueueManager,
+    mut vm: ps3_vm.GuestVm,
+    jq_id: u32,
+    job_ea: u32,
+    job_size: u32,
+    tag: u32,
+    id_out_ea: u32,
+) -> i32 {
+    let slot = jq_id.to_u64()
+    if slot >= CELL_SPURS_JQ_MAX_QUEUES || !mgr.queues[slot].in_use {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    let cap = mgr.queues[slot].max_jobs
+    if mgr.queues[slot].pending_count >= cap {
+        return CELL_SPURS_JQ_ERROR_QUEUE_FULL
+    }
+    let id = mgr.queues[slot].next_job_id
+    let tail = mgr.queues[slot].pending_tail
+    mgr.queues[slot].next_job_id = id + 1u32
+    mgr.queues[slot].submit_count = mgr.queues[slot].submit_count + 1u32
+    mgr.queues[slot].pending[tail.to_u64()] = QueuedJob {
+        id,
+        job_ea,
+        job_size,
+        tag,
+        completed: false,
+    }
+    mgr.queues[slot].pending_tail = jq_next_idx(tail, cap)
+    mgr.queues[slot].pending_count = mgr.queues[slot].pending_count + 1u32
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, id)
+    }
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn SpursJobQueueManager.push(
+    mut mgr: SpursJobQueueManager,
+    mut vm: ps3_vm.GuestVm,
+    jq_ea: u32,
+    job_ea: u32,
+    job_size: u32,
+    tag: u32,
+    id_out_ea: u32,
+) -> i32 {
+    if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    mgr.push_id(mut vm, vm.read_u32(jq_ea), job_ea, job_size, tag, id_out_ea)
+}
+
+@inline
+pub fn SpursJobQueueManager.push_job256(
+    mut mgr: SpursJobQueueManager,
+    mut vm: ps3_vm.GuestVm,
+    jq_ea: u32,
+    job_ea: u32,
+    tag: u32,
+    id_out_ea: u32,
+) -> i32 {
+    mgr.push(mut vm, jq_ea, job_ea, JOB256_SIZE, tag, id_out_ea)
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursJobQueueManager.pop(mut mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32) -> Result<QueuedJob, i32> {
+    if jq_ea == 0u32 { return .Err(CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT) }
+    let slot = vm.read_u32(jq_ea).to_u64()
+    if slot >= CELL_SPURS_JQ_MAX_QUEUES || !mgr.queues[slot].in_use {
+        return .Err(CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT)
+    }
+    if mgr.queues[slot].pending_count == 0u32 {
+        return .Err(CELL_SPURS_JQ_ERROR_QUEUE_EMPTY)
+    }
+    let cap = mgr.queues[slot].max_jobs
+    let head = mgr.queues[slot].pending_head
+    let item = mgr.queues[slot].pending[head.to_u64()]
+    mgr.queues[slot].pending_head = jq_next_idx(head, cap)
+    mgr.queues[slot].pending_count = mgr.queues[slot].pending_count - 1u32
+    jq_record_completed(mut mgr.queues[slot], item.id)
+    .Ok(QueuedJob { completed: true, ..item })
+}
+
+// Drain & mark all pending jobs complete (sync barrier)
+@overflow(wrap)
+pub fn SpursJobQueueManager.sync(mut mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32) -> i32 {
+    if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(jq_ea).to_u64()
+    if slot >= CELL_SPURS_JQ_MAX_QUEUES || !mgr.queues[slot].in_use {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    let cap = mgr.queues[slot].max_jobs
+    let head = mgr.queues[slot].pending_head
+    let cnt = mgr.queues[slot].pending_count
+    let idx = head
+    for _k in 0u32..cnt {
+        let jid = mgr.queues[slot].pending[idx.to_u64()].id
+        jq_record_completed(mut mgr.queues[slot], jid)
+        idx = jq_next_idx(idx, cap)
+    }
+    mgr.queues[slot].pending_head = 0u32
+    mgr.queues[slot].pending_tail = 0u32
+    mgr.queues[slot].pending_count = 0u32
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn SpursJobQueueManager.port2_create(mut vm: ps3_vm.GuestVm, jq_ea: u32, port_out_ea: u32) -> i32 {
+    if jq_ea == 0u32 || port_out_ea == 0u32 {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    let jq_id = vm.read_u32(jq_ea)
+    vm.write_u32(port_out_ea, jq_id)
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursJobQueueManager.port2_push_sync(
+    mut mgr: SpursJobQueueManager,
+    mut vm: ps3_vm.GuestVm,
+    port_ea: u32,
+    job_ea: u32,
+    job_size: u32,
+    tag: u32,
+    id_out_ea: u32,
+) -> i32 {
+    if port_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    let jq_id = vm.read_u32(port_ea)
+    let rc = mgr.push_id(mut vm, jq_id, job_ea, job_size, tag, id_out_ea)
+    if rc != ps3_core.CELL_OK { return rc }
+    // Immediate sync completion for PushSync
+    let slot = jq_id.to_u64()
+    if mgr.queues[slot].pending_count > 0u32 {
+        let cap = mgr.queues[slot].max_jobs
+        let prev = jq_prev_idx(mgr.queues[slot].pending_tail, cap)
+        let jid = mgr.queues[slot].pending[prev.to_u64()].id
+        mgr.queues[slot].pending_tail = prev
+        mgr.queues[slot].pending_count = mgr.queues[slot].pending_count - 1u32
+        jq_record_completed(mut mgr.queues[slot], jid)
+    }
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn SpursJobQueueManager.wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32, job_id: u32) -> i32 {
+    if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(jq_ea).to_u64()
+    if slot >= CELL_SPURS_JQ_MAX_QUEUES || !mgr.queues[slot].in_use {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    if mgr.queues[slot].submit_count == 0u32 || !jq_is_completed(mgr.queues[slot], job_id) {
+        return CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND
+    }
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn SpursJobQueueManager.try_wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32, job_id: u32) -> i32 {
+    if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(jq_ea).to_u64()
+    if slot >= CELL_SPURS_JQ_MAX_QUEUES || !mgr.queues[slot].in_use {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    if mgr.queues[slot].submit_count == 0u32 || !jq_is_completed(mgr.queues[slot], job_id) {
+        return CELL_SPURS_JQ_ERROR_BUSY
+    }
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn SpursJobQueueManager.get_count(mgr: SpursJobQueueManager, mut vm: ps3_vm.GuestVm, jq_ea: u32, count_out_ea: u32) -> i32 {
+    if jq_ea == 0u32 || count_out_ea == 0u32 {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    let slot = vm.read_u32(jq_ea).to_u64()
+    if slot >= CELL_SPURS_JQ_MAX_QUEUES || !mgr.queues[slot].in_use {
+        return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT
+    }
+    vm.write_u32(count_out_ea, mgr.queues[slot].pending_count)
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// SPURS Daisy Chain (cellDaisy.c port)
+// ----------------------------------------------------------------------------
+pub const CELL_DAISY_MAX_PIPES: u64 = 32u64
+pub const CELL_DAISY_MAX_DEPTH: u32 = 256u32
+pub const CELL_DAISY_DIRECTION_PPU_TO_SPU: u32 = 0u32
+pub const CELL_DAISY_DIRECTION_SPU_TO_PPU: u32 = 1u32
+pub const CELL_DAISY_DIRECTION_SPU_TO_SPU: u32 = 2u32
+
+pub struct DaisyPipeSlot {
+    pub in_use: bool
+    pub direction: u32
+    pub entry_size: u32
+    pub depth: u32
+    pub head: u32
+    pub tail: u32
+    pub count: u32
+    pub ring: Vec<u8>
+}
+
+priv fn empty_daisy_slot() -> DaisyPipeSlot {
+    DaisyPipeSlot {
+        in_use: false,
+        direction: 0u32,
+        entry_size: 0u32,
+        depth: 0u32,
+        head: 0u32,
+        tail: 0u32,
+        count: 0u32,
+        ring: [],
+    }
+}
+
+pub struct DaisyManager {
+    pub pipes: Vec<DaisyPipeSlot>
+    pub in_use_mask: u32
+}
+
+pub fn DaisyManager.new() -> DaisyManager {
+    let pipes = Vec.with_capacity<DaisyPipeSlot>(CELL_DAISY_MAX_PIPES)
+    for _i in 0u64..CELL_DAISY_MAX_PIPES {
+        pipes.push(empty_daisy_slot())
+    }
+    DaisyManager { pipes, in_use_mask: 0u32 }
+}
+
+@overflow(wrap)
+pub fn DaisyManager.create_pipe(
+    mut mgr: DaisyManager,
+    mut vm: ps3_vm.GuestVm,
+    pipe_out_ea: u32,
+    direction: u32,
+    entry_size: u32,
+    depth: u32,
+) -> i32 {
+    if pipe_out_ea == 0u32 || entry_size == 0u32 || depth == 0u32 || depth > CELL_DAISY_MAX_DEPTH {
+        return CELL_DAISY_ERROR_INVALID_ARGUMENT
+    }
+    let free = mgr.in_use_mask ^ 0xFFFFFFFFu32
+    if free == 0u32 { return CELL_DAISY_ERROR_OUT_OF_MEMORY }
+    let slot = std.u32.trailing_zeros(free)
+    let si = slot.to_u64()
+    let total = entry_size.to_u64() * depth.to_u64()
+    if mgr.pipes[si].ring.len() < total {
+        let need = total - mgr.pipes[si].ring.len()
+        mgr.pipes[si].ring.reserve(need)
+        for _i in 0u64..need {
+            mgr.pipes[si].ring.push(0u8)
+        }
+    }
+    mgr.pipes[si].in_use = true
+    mgr.pipes[si].direction = direction
+    mgr.pipes[si].entry_size = entry_size
+    mgr.pipes[si].depth = depth
+    mgr.pipes[si].head = 0u32
+    mgr.pipes[si].tail = 0u32
+    mgr.pipes[si].count = 0u32
+    mgr.in_use_mask = mgr.in_use_mask | (1u32 << slot)
+    vm.write_u32(pipe_out_ea, slot)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn DaisyManager.destroy_pipe(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe_ea: u32) -> i32 {
+    if pipe_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(pipe_ea)
+    let si = slot.to_u64()
+    if si >= CELL_DAISY_MAX_PIPES || !mgr.pipes[si].in_use {
+        return CELL_DAISY_ERROR_INVALID_ARGUMENT
+    }
+    // Keep pre-allocated ring capacity alive for zero-alloc reuse.
+    mgr.pipes[si].in_use = false
+    mgr.pipes[si].direction = 0u32
+    mgr.pipes[si].entry_size = 0u32
+    mgr.pipes[si].depth = 0u32
+    mgr.pipes[si].head = 0u32
+    mgr.pipes[si].tail = 0u32
+    mgr.pipes[si].count = 0u32
+    mgr.in_use_mask = mgr.in_use_mask & ((1u32 << slot) ^ 0xFFFFFFFFu32)
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+pub fn DaisyManager.push(mut mgr: DaisyManager, vm: ps3_vm.GuestVm, pipe_ea: u32, data_ea: u32) -> i32 {
+    if pipe_ea == 0u32 || data_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(pipe_ea).to_u64()
+    if slot >= CELL_DAISY_MAX_PIPES || !mgr.pipes[slot].in_use {
+        return CELL_DAISY_ERROR_INVALID_ARGUMENT
+    }
+    let depth = mgr.pipes[slot].depth
+    if mgr.pipes[slot].count >= depth {
+        return CELL_DAISY_ERROR_QUEUE_FULL
+    }
+    let es = mgr.pipes[slot].entry_size
+    let tail = mgr.pipes[slot].tail
+    let base = (tail * es).to_u64()
+    for i in 0u32..es {
+        mgr.pipes[slot].ring[base + i.to_u64()] = vm.read_u8(data_ea + i)
+    }
+    mgr.pipes[slot].tail = jq_next_idx(tail, depth)
+    mgr.pipes[slot].count = mgr.pipes[slot].count + 1u32
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+pub fn DaisyManager.pop(mut mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, data_ea: u32) -> i32 {
+    if pipe_ea == 0u32 || data_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(pipe_ea).to_u64()
+    if slot >= CELL_DAISY_MAX_PIPES || !mgr.pipes[slot].in_use {
+        return CELL_DAISY_ERROR_INVALID_ARGUMENT
+    }
+    if mgr.pipes[slot].count == 0u32 {
+        return CELL_DAISY_ERROR_QUEUE_EMPTY
+    }
+    let depth = mgr.pipes[slot].depth
+    let es = mgr.pipes[slot].entry_size
+    let head = mgr.pipes[slot].head
+    let base = (head * es).to_u64()
+    let end = base + es.to_u64()
+    vm.write_bytes(data_ea, mgr.pipes[slot].ring.view_of()[base..end])
+    mgr.pipes[slot].head = jq_next_idx(head, depth)
+    mgr.pipes[slot].count = mgr.pipes[slot].count - 1u32
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn DaisyManager.get_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, count_out_ea: u32) -> i32 {
+    if pipe_ea == 0u32 || count_out_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(pipe_ea).to_u64()
+    if slot >= CELL_DAISY_MAX_PIPES || !mgr.pipes[slot].in_use {
+        return CELL_DAISY_ERROR_INVALID_ARGUMENT
+    }
+    vm.write_u32(count_out_ea, mgr.pipes[slot].count)
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn DaisyManager.get_free_count(mgr: DaisyManager, mut vm: ps3_vm.GuestVm, pipe_ea: u32, count_out_ea: u32) -> i32 {
+    if pipe_ea == 0u32 || count_out_ea == 0u32 { return CELL_DAISY_ERROR_INVALID_ARGUMENT }
+    let slot = vm.read_u32(pipe_ea).to_u64()
+    if slot >= CELL_DAISY_MAX_PIPES || !mgr.pipes[slot].in_use {
+        return CELL_DAISY_ERROR_INVALID_ARGUMENT
+    }
+    let free_n = mgr.pipes[slot].depth - mgr.pipes[slot].count
+    vm.write_u32(count_out_ea, free_n)
+    ps3_core.CELL_OK
+}

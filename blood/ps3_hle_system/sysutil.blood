@@ -1,0 +1,557 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// cellSysutil HLE — Callbacks, System Params, BGM, SysCache, Disc Boot
+// Ported from ps3recomp/libs/system/cellSysutil.{h,c}
+// ============================================================================
+
+// System parameter IDs (cellSysutilGetSystemParamInt)
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_LANG: i32 = 0x0111i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_ENTER_BUTTON_ASSIGN: i32 = 0x0112i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_DATE_FORMAT: i32 = 0x0114i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_TIME_FORMAT: i32 = 0x0115i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_TIMEZONE: i32 = 0x0116i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_SUMMERTIME: i32 = 0x0117i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_GAME_PARENTAL_LEVEL: i32 = 0x0121i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_GAME_PARENTAL_LEVEL0_RESTRICT: i32 = 0x0123i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USER_HAS_NP_ACCOUNT: i32 = 0x0141i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_CAMERA_PLFREQ: i32 = 0x0151i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_PAD_RUMBLE: i32 = 0x0152i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_KEYBOARD_TYPE: i32 = 0x0153i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_JAPANESE_KEYBOARD_ENTRY_METHOD: i32 = 0x0154i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_CHINESE_KEYBOARD_ENTRY_METHOD: i32 = 0x0155i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_PAD_AUTOOFF: i32 = 0x0156i32
+// Display / AV config parameter IDs
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_ASPECT_RATIO: i32 = 0x0161i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_VIDEO_FLAGS: i32 = 0x0162i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_AUDIO_FLAGS: i32 = 0x0163i32
+
+// System parameter string IDs (cellSysutilGetSystemParamString)
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME: i32 = 0x0113i32
+pub const CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME: i32 = 0x0131i32
+
+// Language constants
+pub const CELL_SYSUTIL_LANG_JAPANESE: i32 = 0i32
+pub const CELL_SYSUTIL_LANG_ENGLISH_US: i32 = 1i32
+pub const CELL_SYSUTIL_LANG_FRENCH: i32 = 2i32
+pub const CELL_SYSUTIL_LANG_SPANISH: i32 = 3i32
+pub const CELL_SYSUTIL_LANG_GERMAN: i32 = 4i32
+pub const CELL_SYSUTIL_LANG_ITALIAN: i32 = 5i32
+pub const CELL_SYSUTIL_LANG_DUTCH: i32 = 6i32
+pub const CELL_SYSUTIL_LANG_PORTUGUESE_PT: i32 = 7i32
+pub const CELL_SYSUTIL_LANG_RUSSIAN: i32 = 8i32
+pub const CELL_SYSUTIL_LANG_KOREAN: i32 = 9i32
+pub const CELL_SYSUTIL_LANG_CHINESE_T: i32 = 10i32
+pub const CELL_SYSUTIL_LANG_CHINESE_S: i32 = 11i32
+pub const CELL_SYSUTIL_LANG_FINNISH: i32 = 12i32
+pub const CELL_SYSUTIL_LANG_SWEDISH: i32 = 13i32
+pub const CELL_SYSUTIL_LANG_DANISH: i32 = 14i32
+pub const CELL_SYSUTIL_LANG_NORWEGIAN: i32 = 15i32
+pub const CELL_SYSUTIL_LANG_POLISH: i32 = 16i32
+pub const CELL_SYSUTIL_LANG_PORTUGUESE_BR: i32 = 17i32
+pub const CELL_SYSUTIL_LANG_ENGLISH_GB: i32 = 18i32
+pub const CELL_SYSUTIL_LANG_TURKISH: i32 = 19i32
+
+// Enter button assign
+pub const CELL_SYSUTIL_ENTER_BUTTON_ASSIGN_CIRCLE: i32 = 0i32
+pub const CELL_SYSUTIL_ENTER_BUTTON_ASSIGN_CROSS: i32 = 1i32
+
+// Callback status codes
+pub const CELL_SYSUTIL_REQUEST_EXITGAME: u32 = 0x0101u32
+pub const CELL_SYSUTIL_DRAWING_BEGIN: u32 = 0x0121u32
+pub const CELL_SYSUTIL_DRAWING_END: u32 = 0x0122u32
+pub const CELL_SYSUTIL_SYSTEM_MENU_OPEN: u32 = 0x0131u32
+pub const CELL_SYSUTIL_SYSTEM_MENU_CLOSE: u32 = 0x0132u32
+pub const CELL_SYSUTIL_BGMPLAYBACK_PLAY: u32 = 0x0141u32
+pub const CELL_SYSUTIL_BGMPLAYBACK_STOP: u32 = 0x0142u32
+pub const CELL_SYSUTIL_NP_INVITATION_SELECTED: u32 = 0x0151u32
+
+// Maximum callback slots & event ring size
+pub const CELL_SYSUTIL_MAX_CALLBACKS: u64 = 4u64
+pub const SYSUTIL_EVENT_QUEUE_SIZE: u64 = 32u64
+
+// BGM playback status
+pub const CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP: i32 = 0i32
+pub const CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY: i32 = 1i32
+pub const CELL_SYSUTIL_BGMPLAYBACK_STATUS_PAUSE: i32 = 2i32
+
+// System cache path size
+pub const CELL_SYSCACHE_PATH_MAX: u64 = 1055u64
+
+// Disc game types & error
+pub const CELL_DISCGAME_TYPE_DISC: u32 = 1u32
+pub const CELL_DISCGAME_TYPE_HDD: u32 = 2u32
+pub const CELL_DISCGAME_SYSP_TITLEID_SIZE: u64 = 10u64
+pub const CELL_DISCGAME_ERROR_NOT_DISCBOOT: i32 = -2147304190 // 0x8002BD02
+
+// Aspect ratio values (CELL_VIDEO_OUT_ASPECT_*)
+pub const CELL_SYSUTIL_ASPECT_AUTO: i32 = 0i32
+pub const CELL_SYSUTIL_ASPECT_4_3: i32 = 1i32
+pub const CELL_SYSUTIL_ASPECT_16_9: i32 = 2i32
+
+// Exact cellSysutil error codes (0x8002B0xx)
+pub const CELL_SYSUTIL_ERROR_TYPE: i32 = -2147307519  // 0x8002B001
+pub const CELL_SYSUTIL_ERROR_VALUE: i32 = -2147307518 // 0x8002B002
+pub const CELL_SYSUTIL_ERROR_SIZE: i32 = -2147307517  // 0x8002B003
+pub const CELL_SYSUTIL_ERROR_NUM: i32 = -2147307516   // 0x8002B004
+
+@derive(Copy, Eq)
+pub struct SysutilCallbackSlot {
+    pub guest_opd: u32
+    pub userdata: u32
+    pub registered: bool
+}
+
+@derive(Copy, Eq)
+pub struct SysutilEvent {
+    pub slot: i32
+    pub status: u32
+    pub param: u32
+}
+
+@derive(Copy, Eq)
+pub struct GuestCompletion {
+    pub opd: u32
+    pub args: [u64; 8]
+}
+
+// Unified callback dispatch record returned by check_callback_drain.
+// For slot events: is_completion = false, args = [status, param, userdata, 0...].
+// For deferred guest completions: is_completion = true, args = queued 8 regs.
+@derive(Copy, Eq)
+pub struct DispatchedCallback {
+    pub opd: u32
+    pub args: [u64; 8]
+    pub slot: i32
+    pub is_completion: bool
+}
+
+pub struct CellSysutilRuntime {
+    pub callbacks: Vec<SysutilCallbackSlot>
+    pub events: Vec<SysutilEvent>
+    pub completions: Vec<GuestCompletion>
+    pub pump_seen: bool
+    pub draining: bool
+
+    // System parameters
+    pub lang: i32
+    pub enter_button_assign: i32
+    pub date_format: i32
+    pub time_format: i32
+    pub timezone: i32
+    pub summertime: i32
+    pub game_parental_level: i32
+    pub game_parental_level0_restrict: i32
+    pub current_user_has_np_account: i32
+    pub camera_plfreq: i32
+    pub pad_rumble: i32
+    pub keyboard_type: i32
+    pub jp_keyboard_entry_method: i32
+    pub cn_keyboard_entry_method: i32
+    pub pad_autooff: i32
+    pub aspect_ratio: i32
+    pub video_flags: i32
+    pub audio_flags: i32
+    pub nickname: str
+    pub current_username: str
+
+    // BGM playback
+    pub bgm_enabled: i32
+    pub bgm_status: i32
+
+    // System cache
+    pub cache_path: str
+    pub cache_mounted: bool
+
+    // Disc boot & change callback
+    pub disc_boot: bool
+    pub disc_change_cb: u32
+    pub disc_change_arg: u32
+    pub license_area: i32
+}
+
+pub fn CellSysutilRuntime.new() -> CellSysutilRuntime {
+    let slots = Vec.with_capacity<SysutilCallbackSlot>(CELL_SYSUTIL_MAX_CALLBACKS)
+    for _i in 0u64..CELL_SYSUTIL_MAX_CALLBACKS {
+        slots.push(SysutilCallbackSlot { guest_opd: 0u32, userdata: 0u32, registered: false })
+    }
+    CellSysutilRuntime {
+        callbacks: slots,
+        events: [],
+        completions: [],
+        pump_seen: false,
+        draining: false,
+        lang: CELL_SYSUTIL_LANG_ENGLISH_US,
+        enter_button_assign: CELL_SYSUTIL_ENTER_BUTTON_ASSIGN_CROSS,
+        date_format: 0i32,
+        time_format: 0i32,
+        timezone: 0i32,
+        summertime: 0i32,
+        game_parental_level: 0i32,
+        game_parental_level0_restrict: 0i32,
+        current_user_has_np_account: 1i32,
+        camera_plfreq: 0i32,
+        pad_rumble: 1i32,
+        keyboard_type: 0i32,
+        jp_keyboard_entry_method: 0i32,
+        cn_keyboard_entry_method: 0i32,
+        pad_autooff: 0i32,
+        aspect_ratio: CELL_SYSUTIL_ASPECT_16_9,
+        video_flags: 0i32,
+        audio_flags: 0i32,
+        nickname: "ps3recomp_user",
+        current_username: "User",
+        bgm_enabled: 1i32,
+        bgm_status: CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP,
+        cache_path: "",
+        cache_mounted: false,
+        disc_boot: true,
+        disc_change_cb: 0u32,
+        disc_change_arg: 0u32,
+        license_area: 65i32, // 'A' for America
+    }
+}
+
+pub fn parse_sysutil_lang(s: str) -> Option<i32> {
+    if parse_i32_ascii(s) is .Some(n) {
+        if n >= 0i32 && n <= 19i32 {
+            return .Some(n)
+        }
+        return .None
+    }
+    if ascii_eq_ignore_case(s, "japanese") { return .Some(CELL_SYSUTIL_LANG_JAPANESE) }
+    if ascii_eq_ignore_case(s, "english") || ascii_eq_ignore_case(s, "english_us") { return .Some(CELL_SYSUTIL_LANG_ENGLISH_US) }
+    if ascii_eq_ignore_case(s, "french") { return .Some(CELL_SYSUTIL_LANG_FRENCH) }
+    if ascii_eq_ignore_case(s, "spanish") { return .Some(CELL_SYSUTIL_LANG_SPANISH) }
+    if ascii_eq_ignore_case(s, "german") { return .Some(CELL_SYSUTIL_LANG_GERMAN) }
+    if ascii_eq_ignore_case(s, "italian") { return .Some(CELL_SYSUTIL_LANG_ITALIAN) }
+    if ascii_eq_ignore_case(s, "dutch") { return .Some(CELL_SYSUTIL_LANG_DUTCH) }
+    if ascii_eq_ignore_case(s, "portuguese") || ascii_eq_ignore_case(s, "portuguese_pt") { return .Some(CELL_SYSUTIL_LANG_PORTUGUESE_PT) }
+    if ascii_eq_ignore_case(s, "russian") { return .Some(CELL_SYSUTIL_LANG_RUSSIAN) }
+    if ascii_eq_ignore_case(s, "korean") { return .Some(CELL_SYSUTIL_LANG_KOREAN) }
+    if ascii_eq_ignore_case(s, "chinese_t") { return .Some(CELL_SYSUTIL_LANG_CHINESE_T) }
+    if ascii_eq_ignore_case(s, "chinese_s") { return .Some(CELL_SYSUTIL_LANG_CHINESE_S) }
+    if ascii_eq_ignore_case(s, "finnish") { return .Some(CELL_SYSUTIL_LANG_FINNISH) }
+    if ascii_eq_ignore_case(s, "swedish") { return .Some(CELL_SYSUTIL_LANG_SWEDISH) }
+    if ascii_eq_ignore_case(s, "danish") { return .Some(CELL_SYSUTIL_LANG_DANISH) }
+    if ascii_eq_ignore_case(s, "norwegian") { return .Some(CELL_SYSUTIL_LANG_NORWEGIAN) }
+    if ascii_eq_ignore_case(s, "polish") { return .Some(CELL_SYSUTIL_LANG_POLISH) }
+    if ascii_eq_ignore_case(s, "portuguese_br") { return .Some(CELL_SYSUTIL_LANG_PORTUGUESE_BR) }
+    if ascii_eq_ignore_case(s, "english_gb") || ascii_eq_ignore_case(s, "british") { return .Some(CELL_SYSUTIL_LANG_ENGLISH_GB) }
+    if ascii_eq_ignore_case(s, "turkish") { return .Some(CELL_SYSUTIL_LANG_TURKISH) }
+    .None
+}
+
+pub fn CellSysutilRuntime.init_from_env(mut rt: CellSysutilRuntime) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PS3_LANG") is .Some(val) {
+        if parse_sysutil_lang(val) is .Some(code) {
+            rt.lang = code
+        }
+    }
+    if std.sys.Env.var_non_empty("PS3_DISCGAME_BOOT") is .Some(val) {
+        if parse_i32_ascii(val) is .Some(n) {
+            rt.disc_boot = n != 0i32
+        }
+    }
+}
+
+pub fn CellSysutilRuntime.register_callback(mut rt: CellSysutilRuntime, slot: i32, func_opd: u32, userdata: u32) -> i32 {
+    if slot < 0i32 || slot.to_u64() >= CELL_SYSUTIL_MAX_CALLBACKS {
+        return CELL_SYSUTIL_ERROR_NUM
+    }
+    let idx = slot.to_u64()
+    if func_opd == 0u32 {
+        // Null OPD clears the slot (observed in flOw and other titles)
+        rt.callbacks[idx] = SysutilCallbackSlot { guest_opd: 0u32, userdata: 0u32, registered: false }
+        return ps3_core.CELL_OK
+    }
+    rt.callbacks[idx] = SysutilCallbackSlot { guest_opd: func_opd, userdata, registered: true }
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.unregister_callback(mut rt: CellSysutilRuntime, slot: i32) -> i32 {
+    if slot < 0i32 || slot.to_u64() >= CELL_SYSUTIL_MAX_CALLBACKS {
+        return CELL_SYSUTIL_ERROR_NUM
+    }
+    rt.callbacks[slot.to_u64()] = SysutilCallbackSlot { guest_opd: 0u32, userdata: 0u32, registered: false }
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.queue_event(mut rt: CellSysutilRuntime, slot: i32, status: u32, param: u32) {
+    if rt.events.len() >= SYSUTIL_EVENT_QUEUE_SIZE {
+        return
+    }
+    rt.events.push(SysutilEvent { slot, status, param })
+}
+
+pub fn CellSysutilRuntime.queue_guest_callback_args(mut rt: CellSysutilRuntime, opd: u32, args: [u64; 8]) -> i32 {
+    if opd == 0u32 {
+        return ps3_core.CELL_OK
+    }
+    rt.completions.push(GuestCompletion { opd, args })
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.queue_guest_callback(mut rt: CellSysutilRuntime, opd: u32, arg0: u64, arg1: u64) -> i32 {
+    let args: [u64; 8] = [arg0, arg1, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    rt.queue_guest_callback_args(opd, args)
+}
+
+// Detaches one batch of deferred guest completions and all currently queued
+// sysutil slot events so callbacks may safely enqueue work for the next poll.
+pub fn CellSysutilRuntime.check_callback_drain(mut rt: CellSysutilRuntime) -> Vec<DispatchedCallback> {
+    let batch: Vec<DispatchedCallback> = []
+    if rt.draining {
+        return batch
+    }
+    rt.draining = true
+    rt.pump_seen = true
+
+    // 1. Detach deferred guest completions
+    let comp_count = rt.completions.len()
+    for i in 0u64..comp_count {
+        let c = rt.completions[i]
+        batch.push(DispatchedCallback {
+            opd: c.opd,
+            args: c.args,
+            slot: -1i32,
+            is_completion: true,
+        })
+    }
+    rt.completions.clear()
+
+    // 2. Detach queued slot events and resolve against registered slots
+    let ev_count = rt.events.len()
+    for i in 0u64..ev_count {
+        let e = rt.events[i]
+        if e.slot < 0i32 || e.slot.to_u64() >= CELL_SYSUTIL_MAX_CALLBACKS {
+            continue
+        }
+        let s = rt.callbacks[e.slot.to_u64()]
+        if !s.registered || s.guest_opd == 0u32 {
+            continue
+        }
+        let args: [u64; 8] = [
+            e.status.to_u64(),
+            e.param.to_u64(),
+            s.userdata.to_u64(),
+            0u64, 0u64, 0u64, 0u64, 0u64,
+        ]
+        batch.push(DispatchedCallback {
+            opd: s.guest_opd,
+            args,
+            slot: e.slot,
+            is_completion: false,
+        })
+    }
+    rt.events.clear()
+    rt.draining = false
+    batch
+}
+
+// Standard check_callback: returns CELL_OK and appends dispatched callbacks to out.
+// Matches C cellSysutilCheckCallback while allowing pure-Blood callers to execute
+// each guest OPD outside the runtime borrow.
+pub fn CellSysutilRuntime.check_callback(mut rt: CellSysutilRuntime, mut out: Vec<DispatchedCallback>) -> i32 {
+    let drained = rt.check_callback_drain()
+    for i in 0u64..drained.len() {
+        out.push(drained[i])
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.is_pump_seen(rt: CellSysutilRuntime) -> bool {
+    rt.pump_seen
+}
+
+pub fn CellSysutilRuntime.query_param_int(rt: CellSysutilRuntime, id: i32) -> i32 {
+    match id {
+        0x0111i32 => rt.lang,
+        0x0112i32 => rt.enter_button_assign,
+        0x0114i32 => rt.date_format,
+        0x0115i32 => rt.time_format,
+        0x0116i32 => rt.timezone,
+        0x0117i32 => rt.summertime,
+        0x0121i32 => rt.game_parental_level,
+        0x0123i32 => rt.game_parental_level0_restrict,
+        0x0141i32 => rt.current_user_has_np_account,
+        0x0151i32 => rt.camera_plfreq,
+        0x0152i32 => rt.pad_rumble,
+        0x0153i32 => rt.keyboard_type,
+        0x0154i32 => rt.jp_keyboard_entry_method,
+        0x0155i32 => rt.cn_keyboard_entry_method,
+        0x0156i32 => rt.pad_autooff,
+        0x0161i32 => rt.aspect_ratio,
+        0x0162i32 => rt.video_flags,
+        0x0163i32 => rt.audio_flags,
+        _ => 0i32,
+    }
+}
+
+pub fn CellSysutilRuntime.set_param_int(mut rt: CellSysutilRuntime, id: i32, value: i32) -> i32 {
+    match id {
+        0x0111i32 => { rt.lang = value; ps3_core.CELL_OK }
+        0x0112i32 => { rt.enter_button_assign = value; ps3_core.CELL_OK }
+        0x0114i32 => { rt.date_format = value; ps3_core.CELL_OK }
+        0x0115i32 => { rt.time_format = value; ps3_core.CELL_OK }
+        0x0116i32 => { rt.timezone = value; ps3_core.CELL_OK }
+        0x0117i32 => { rt.summertime = value; ps3_core.CELL_OK }
+        0x0121i32 => { rt.game_parental_level = value; ps3_core.CELL_OK }
+        0x0123i32 => { rt.game_parental_level0_restrict = value; ps3_core.CELL_OK }
+        0x0141i32 => { rt.current_user_has_np_account = value; ps3_core.CELL_OK }
+        0x0151i32 => { rt.camera_plfreq = value; ps3_core.CELL_OK }
+        0x0152i32 => { rt.pad_rumble = value; ps3_core.CELL_OK }
+        0x0153i32 => { rt.keyboard_type = value; ps3_core.CELL_OK }
+        0x0154i32 => { rt.jp_keyboard_entry_method = value; ps3_core.CELL_OK }
+        0x0155i32 => { rt.cn_keyboard_entry_method = value; ps3_core.CELL_OK }
+        0x0156i32 => { rt.pad_autooff = value; ps3_core.CELL_OK }
+        0x0161i32 => { rt.aspect_ratio = value; ps3_core.CELL_OK }
+        0x0162i32 => { rt.video_flags = value; ps3_core.CELL_OK }
+        0x0163i32 => { rt.audio_flags = value; ps3_core.CELL_OK }
+        _ => CELL_SYSUTIL_ERROR_VALUE,
+    }
+}
+
+pub fn CellSysutilRuntime.get_system_param_int(rt: CellSysutilRuntime, mut vm: ps3_vm.GuestVm, id: i32, value_ea: u32) -> i32 {
+    if value_ea == 0u32 {
+        return CELL_SYSUTIL_ERROR_VALUE
+    }
+    let v = rt.query_param_int(id)
+    vm.write_u32(value_ea, v.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.get_system_param_string(rt: CellSysutilRuntime, mut vm: ps3_vm.GuestVm, id: i32, buf_ea: u32, bufsize: u32) -> i32 {
+    if buf_ea == 0u32 || bufsize == 0u32 {
+        return CELL_SYSUTIL_ERROR_VALUE
+    }
+    let s = match id {
+        0x0113i32 => rt.nickname,
+        0x0131i32 => rt.current_username,
+        _ => "",
+    }
+    write_guest_fixed_str(mut vm, buf_ea, s, bufsize.to_u64())
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.set_param_string(mut rt: CellSysutilRuntime, id: i32, value: str) -> i32 {
+    match id {
+        0x0113i32 => { rt.nickname = value.clone(); ps3_core.CELL_OK }
+        0x0131i32 => { rt.current_username = value.clone(); ps3_core.CELL_OK }
+        _ => CELL_SYSUTIL_ERROR_VALUE,
+    }
+}
+
+// ============================================================================
+// BGM Playback Control
+// ============================================================================
+
+pub fn CellSysutilRuntime.enable_bgm_playback(mut rt: CellSysutilRuntime) -> i32 {
+    rt.bgm_enabled = 1i32
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.disable_bgm_playback(mut rt: CellSysutilRuntime) -> i32 {
+    rt.bgm_enabled = 0i32
+    rt.bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.get_bgm_playback_status(rt: CellSysutilRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32) -> i32 {
+    if out_ea == 0u32 {
+        return CELL_SYSUTIL_ERROR_VALUE
+    }
+    // CellSysutilBgmPlaybackStatus is 0x28 bytes big-endian:
+    //   +0x00 u8  playerState
+    //   +0x08 char contentId[16]
+    //   +0x20 s32 currentFadeRatio
+    vm.memset(out_ea, 0u8, 0x28u64)
+    vm.write_u8(out_ea, rt.bgm_status.to_u8())
+    vm.write_u32(out_ea + 0x20u32, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.set_bgm_playback_extra_param(_rt: CellSysutilRuntime, _param_ea: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.enable_bgm_playback_ex(mut rt: CellSysutilRuntime, _param: i32) -> i32 {
+    rt.bgm_enabled = 1i32
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.disable_bgm_playback_ex(mut rt: CellSysutilRuntime) -> i32 {
+    rt.bgm_enabled = 0i32
+    rt.bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// System Cache
+// ============================================================================
+
+pub fn CellSysutilRuntime.sys_cache_mount(mut rt: CellSysutilRuntime, mut vm: ps3_vm.GuestVm, param_ea: u32) -> i32 {
+    if param_ea == 0u32 {
+        return ps3_core.CELL_EINVAL
+    }
+    // CellSysCacheParam:
+    //   +0x00 char cacheId[32]        (IN)
+    //   +0x20 char getCachePath[136]  (OUT)
+    //   +0xA8 void* reserved
+    let cache_id = vm.read_cstr(param_ea, 32u64)
+    let full = path_join("/dev_hdd1/cache", cache_id)
+    rt.cache_path = full.clone()
+    rt.cache_mounted = true
+    write_guest_fixed_str(mut vm, param_ea + 0x20u32, full, 136u64)
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.sys_cache_clear(mut rt: CellSysutilRuntime) -> i32 {
+    rt.cache_mounted = false
+    rt.cache_path = ""
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// Disc Game Check
+// ============================================================================
+
+pub fn CellSysutilRuntime.disc_game_get_boot_disc_info(rt: CellSysutilRuntime, mut vm: ps3_vm.GuestVm, get_param_ea: u32, title_id: str) -> i32 {
+    if get_param_ea != 0u32 {
+        let tid = if title_id.len() == 0u64 { "GAME00000" } else { title_id }
+        write_guest_fixed_str(mut vm, get_param_ea, tid, CELL_DISCGAME_SYSP_TITLEID_SIZE)
+    }
+    if !rt.disc_boot {
+        return CELL_DISCGAME_ERROR_NOT_DISCBOOT
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.disc_game_register_disc_change_callback(mut rt: CellSysutilRuntime, cb_opd: u32, arg: u32) -> i32 {
+    rt.disc_change_cb = cb_opd
+    rt.disc_change_arg = arg
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysutilRuntime.disc_game_unregister_disc_change_callback(mut rt: CellSysutilRuntime) -> i32 {
+    rt.disc_change_cb = 0u32
+    rt.disc_change_arg = 0u32
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// Misc Utilities & cellSysutilNpEula
+// ============================================================================
+
+pub fn CellSysutilRuntime.get_license_area(rt: CellSysutilRuntime) -> i32 {
+    rt.license_area
+}
+
+pub fn CellSysutilRuntime.is_meeting_app(_rt: CellSysutilRuntime) -> i32 {
+    0i32
+}
+
+// cellSysutilNpEulaCheck — returns 1 (already accepted)
+pub fn np_eula_check(_cb_opd: u32, _arg: u32) -> i32 {
+    1i32
+}

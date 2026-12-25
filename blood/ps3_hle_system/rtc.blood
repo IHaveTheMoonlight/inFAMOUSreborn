@@ -1,0 +1,459 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// cellRtc HLE — Pure-Blood PS3 Epoch (0001-01-01) Clock & Calendar Math
+// Ported from ps3recomp/libs/system/cellRtc.{h,c}
+//
+// PS3 epoch: 0001-01-01 00:00:00.000000 UTC -> tick = 0
+// Unix epoch: 1970-01-01 00:00:00.000000 UTC -> 62135596800 seconds
+// Days between 0001-01-01 and 1970-01-01 = 719162
+// ============================================================================
+
+pub const CELL_RTC_UNIX_EPOCH_OFFSET: u64 = 62135596800u64
+pub const CELL_RTC_USEC_PER_SEC: u64 = 1000000u64
+pub const CELL_RTC_SEC_PER_DAY: i64 = 86400i64
+pub const CELL_RTC_DAYS_0001_TO_1970: i64 = 719162i64
+
+@derive(Copy, Eq)
+pub struct CellRtcTick {
+    pub tick: u64
+}
+
+@derive(Copy, Eq)
+pub struct CellRtcDateTime {
+    pub year: u16
+    pub month: u16
+    pub day: u16
+    pub hour: u16
+    pub minute: u16
+    pub second: u16
+    pub microsecond: u32
+}
+
+pub fn rtc_is_leap_year(year: i32) -> bool {
+    ((year % 4i32) == 0i32 && (year % 100i32) != 0i32) || (year % 400i32) == 0i32
+}
+
+pub fn rtc_get_days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1i32 => 31i32,
+        2i32 => if rtc_is_leap_year(year) { 29i32 } else { 28i32 },
+        3i32 => 31i32,
+        4i32 => 30i32,
+        5i32 => 31i32,
+        6i32 => 30i32,
+        7i32 => 31i32,
+        8i32 => 31i32,
+        9i32 => 30i32,
+        10i32 => 31i32,
+        11i32 => 30i32,
+        12i32 => 31i32,
+        _ => 0i32,
+    }
+}
+
+// Tomohiko Sakamoto's algorithm: 0=Sun, 1=Mon, ..., 6=Sat
+pub fn rtc_get_day_of_week(year: i32, month: i32, day: i32) -> i32 {
+    if month < 1i32 || month > 12i32 { return 0i32 }
+    let t: [i32; 12] = [0i32, 3i32, 2i32, 5i32, 0i32, 3i32, 5i32, 1i32, 4i32, 6i32, 2i32, 4i32]
+    let y = if month < 3i32 { year - 1i32 } else { year }
+    let v = (y + y / 4i32 - y / 100i32 + y / 400i32 + t[(month - 1i32).to_u64()] + day) % 7i32
+    if v < 0i32 { v + 7i32 } else { v }
+}
+
+// Howard Hinnant's proleptic Gregorian days_from_civil (1970-01-01 -> 0)
+pub fn rtc_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+// Howard Hinnant's proleptic Gregorian civil_from_days (0 -> 1970-01-01)
+pub fn rtc_civil_from_days(z: i64) -> (i32, u16, u16) {
+    let zz = z + 719468i64
+    let era = if zz >= 0i64 { zz } else { zz - 146096i64 } / 146097i64
+    let doe = zz - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    (year.to_i32(), m.to_u16(), d.to_u16())
+}
+
+pub fn rtc_unix_to_tick(unix_sec: i64) -> u64 {
+    let sec_since_ps3 = unix_sec + CELL_RTC_UNIX_EPOCH_OFFSET.to_i64()
+    if sec_since_ps3 <= 0i64 {
+        0u64
+    } else {
+        sec_since_ps3.to_u64() * CELL_RTC_USEC_PER_SEC
+    }
+}
+
+pub fn rtc_tick_to_unix(tick: u64) -> i64 {
+    (tick / CELL_RTC_USEC_PER_SEC).to_i64() - CELL_RTC_UNIX_EPOCH_OFFSET.to_i64()
+}
+
+pub fn rtc_datetime_to_tick(dt: CellRtcDateTime) -> u64 {
+    let days_from_unix = rtc_days_from_civil(dt.year.to_i64(), dt.month.to_i64(), dt.day.to_i64())
+    let days_from_ps3 = days_from_unix + CELL_RTC_DAYS_0001_TO_1970
+    if days_from_ps3 < 0i64 {
+        return 0u64
+    }
+    let sec_of_day = dt.hour.to_i64() * 3600i64 + dt.minute.to_i64() * 60i64 + dt.second.to_i64()
+    let total_sec = days_from_ps3 * CELL_RTC_SEC_PER_DAY + sec_of_day
+    total_sec.to_u64() * CELL_RTC_USEC_PER_SEC + dt.microsecond.to_u64()
+}
+
+pub fn rtc_tick_to_datetime(tick: u64) -> CellRtcDateTime {
+    let total_sec = tick / CELL_RTC_USEC_PER_SEC
+    let usec = (tick % CELL_RTC_USEC_PER_SEC).to_u32()
+    let days_from_ps3 = (total_sec / CELL_RTC_SEC_PER_DAY.to_u64()).to_i64()
+    let sec_of_day = total_sec % CELL_RTC_SEC_PER_DAY.to_u64()
+    let days_from_unix = days_from_ps3 - CELL_RTC_DAYS_0001_TO_1970
+    let (year, month, day) = rtc_civil_from_days(days_from_unix)
+    let hour = (sec_of_day / 3600u64).to_u16()
+    let rem = sec_of_day % 3600u64
+    let minute = (rem / 60u64).to_u16()
+    let second = (rem % 60u64).to_u16()
+    CellRtcDateTime {
+        year: if year < 0i32 { 0u16 } else { year.to_u16() },
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        microsecond: usec,
+    }
+}
+
+priv fn dow_name(dow: i32) -> str {
+    match dow {
+        0i32 => "Sun",
+        1i32 => "Mon",
+        2i32 => "Tue",
+        3i32 => "Wed",
+        4i32 => "Thu",
+        5i32 => "Fri",
+        6i32 => "Sat",
+        _ => "Sun",
+    }
+}
+
+priv fn month_name(m: u16) -> str {
+    match m {
+        1u16 => "Jan",
+        2u16 => "Feb",
+        3u16 => "Mar",
+        4u16 => "Apr",
+        5u16 => "May",
+        6u16 => "Jun",
+        7u16 => "Jul",
+        8u16 => "Aug",
+        9u16 => "Sep",
+        10u16 => "Oct",
+        11u16 => "Nov",
+        12u16 => "Dec",
+        _ => "Jan",
+    }
+}
+
+@overflow(wrap)
+pub fn rtc_tick_add_microseconds(tick: u64, add: i64) -> u64 {
+    (tick.to_i64() + add).to_u64()
+}
+
+pub fn rtc_tick_add_seconds(tick: u64, add: i64) -> u64 {
+    rtc_tick_add_microseconds(tick, add * CELL_RTC_USEC_PER_SEC.to_i64())
+}
+
+pub fn rtc_tick_add_minutes(tick: u64, add: i32) -> u64 {
+    rtc_tick_add_seconds(tick, add.to_i64() * 60i64)
+}
+
+pub fn rtc_tick_add_hours(tick: u64, add: i32) -> u64 {
+    rtc_tick_add_seconds(tick, add.to_i64() * 3600i64)
+}
+
+pub fn rtc_tick_add_days(tick: u64, add: i32) -> u64 {
+    rtc_tick_add_seconds(tick, add.to_i64() * CELL_RTC_SEC_PER_DAY)
+}
+
+pub fn rtc_tick_add_years(tick: u64, add: i32) -> u64 {
+    let dt = rtc_tick_to_datetime(tick)
+    let new_year = dt.year.to_i32() + add
+    let clamped_year = if new_year < 1i32 { 1i32 } else { new_year }
+    let day = if dt.month == 2u16 && dt.day == 29u16 && !rtc_is_leap_year(clamped_year) {
+        28u16
+    } else {
+        dt.day
+    }
+    rtc_datetime_to_tick(CellRtcDateTime {
+        year: clamped_year.to_u16(),
+        month: dt.month,
+        day,
+        hour: dt.hour,
+        minute: dt.minute,
+        second: dt.second,
+        microsecond: dt.microsecond,
+    })
+}
+
+pub fn rtc_tick_add_months(tick: u64, add: i32) -> u64 {
+    let dt = rtc_tick_to_datetime(tick)
+    let total_months = (dt.year.to_i32() - 1i32) * 12i32 + (dt.month.to_i32() - 1i32) + add
+    let clamped = if total_months < 0i32 { 0i32 } else { total_months }
+    let new_year = clamped / 12i32 + 1i32
+    let new_month = clamped % 12i32 + 1i32
+    let max_day = rtc_get_days_in_month(new_year, new_month)
+    let day = if dt.day.to_i32() > max_day { max_day.to_u16() } else { dt.day }
+    rtc_datetime_to_tick(CellRtcDateTime {
+        year: new_year.to_u16(),
+        month: new_month.to_u16(),
+        day,
+        hour: dt.hour,
+        minute: dt.minute,
+        second: dt.second,
+        microsecond: dt.microsecond,
+    })
+}
+
+pub fn rtc_format_rfc2822(tick: u64, tz_minutes: i32) -> str {
+    let shifted = rtc_tick_add_minutes(tick, tz_minutes)
+    let dt = rtc_tick_to_datetime(shifted)
+    let dow = rtc_get_day_of_week(dt.year.to_i32(), dt.month.to_i32(), dt.day.to_i32())
+    let abs_tz = if tz_minutes < 0i32 { -tz_minutes } else { tz_minutes }
+    let tz_h = (abs_tz / 60i32).to_u64()
+    let tz_m = (abs_tz % 60i32).to_u64()
+
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    out.push_str(dow_name(dow))
+    out.push_str(", ")
+    push_u64_padded(mut out, dt.day.to_u64(), 2u64)
+    out.push_byte(32u8)
+    out.push_str(month_name(dt.month))
+    out.push_byte(32u8)
+    push_u64_padded(mut out, dt.year.to_u64(), 4u64)
+    out.push_byte(32u8)
+    push_u64_padded(mut out, dt.hour.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_u64_padded(mut out, dt.minute.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_u64_padded(mut out, dt.second.to_u64(), 2u64)
+    out.push_byte(32u8)
+    out.push_byte(if tz_minutes >= 0i32 { 43u8 } else { 45u8 })
+    push_u64_padded(mut out, tz_h, 2u64)
+    push_u64_padded(mut out, tz_m, 2u64)
+    out.into_str_lossy()
+}
+
+pub fn rtc_format_rfc3339(tick: u64, tz_minutes: i32) -> str {
+    let shifted = rtc_tick_add_minutes(tick, tz_minutes)
+    let dt = rtc_tick_to_datetime(shifted)
+
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    push_u64_padded(mut out, dt.year.to_u64(), 4u64)
+    out.push_byte(45u8)
+    push_u64_padded(mut out, dt.month.to_u64(), 2u64)
+    out.push_byte(45u8)
+    push_u64_padded(mut out, dt.day.to_u64(), 2u64)
+    out.push_byte(84u8) // 'T'
+    push_u64_padded(mut out, dt.hour.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_u64_padded(mut out, dt.minute.to_u64(), 2u64)
+    out.push_byte(58u8)
+    push_u64_padded(mut out, dt.second.to_u64(), 2u64)
+    if tz_minutes == 0i32 {
+        out.push_byte(90u8) // 'Z'
+    } else {
+        let abs_tz = if tz_minutes < 0i32 { -tz_minutes } else { tz_minutes }
+        out.push_byte(if tz_minutes >= 0i32 { 43u8 } else { 45u8 })
+        push_u64_padded(mut out, (abs_tz / 60i32).to_u64(), 2u64)
+        out.push_byte(58u8)
+        push_u64_padded(mut out, (abs_tz % 60i32).to_u64(), 2u64)
+    }
+    out.into_str_lossy()
+}
+
+priv fn write_guest_dt(mut vm: ps3_vm.GuestVm, ea: u32, dt: CellRtcDateTime) {
+    vm.write_u16(ea, dt.year)
+    vm.write_u16(ea + 2u32, dt.month)
+    vm.write_u16(ea + 4u32, dt.day)
+    vm.write_u16(ea + 6u32, dt.hour)
+    vm.write_u16(ea + 8u32, dt.minute)
+    vm.write_u16(ea + 10u32, dt.second)
+    vm.write_u32(ea + 12u32, dt.microsecond)
+}
+
+priv fn read_guest_dt(vm: ps3_vm.GuestVm, ea: u32) -> CellRtcDateTime {
+    CellRtcDateTime {
+        year: vm.read_u16(ea),
+        month: vm.read_u16(ea + 2u32),
+        day: vm.read_u16(ea + 4u32),
+        hour: vm.read_u16(ea + 6u32),
+        minute: vm.read_u16(ea + 8u32),
+        second: vm.read_u16(ea + 10u32),
+        microsecond: vm.read_u32(ea + 12u32),
+    }
+}
+
+pub struct CellRtcRuntime {
+    pub tz_offset_minutes: i32
+    pub fixed_unix_usec: Option<u64>
+}
+
+pub fn CellRtcRuntime.new() -> CellRtcRuntime {
+    CellRtcRuntime {
+        tz_offset_minutes: 0i32,
+        fixed_unix_usec: .None,
+    }
+}
+
+pub fn CellRtcRuntime.set_timezone_offset(mut rt: CellRtcRuntime, minutes: i32) {
+    rt.tz_offset_minutes = minutes
+}
+
+pub fn CellRtcRuntime.set_fixed_unix_usec(mut rt: CellRtcRuntime, usec: u64) {
+    rt.fixed_unix_usec = .Some(usec)
+}
+
+pub fn CellRtcRuntime.clear_fixed_time(mut rt: CellRtcRuntime) {
+    rt.fixed_unix_usec = .None
+}
+
+pub fn CellRtcRuntime.host_unix_usec(rt: CellRtcRuntime) -> u64 needs { std.sys.Clock } {
+    if rt.fixed_unix_usec is .Some(v) {
+        return v
+    }
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1000i64).to_u64() }
+}
+
+pub fn CellRtcRuntime.current_tick_value(rt: CellRtcRuntime) -> u64 needs { std.sys.Clock } {
+    rt.host_unix_usec() + CELL_RTC_UNIX_EPOCH_OFFSET * CELL_RTC_USEC_PER_SEC
+}
+
+pub fn CellRtcRuntime.get_current_tick(rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, tick_ea: u32) -> i32 needs { std.sys.Clock } {
+    if tick_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(tick_ea, rt.current_tick_value())
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.get_current_clock(rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, clock_ea: u32, tz_minutes: i32) -> i32 needs { std.sys.Clock } {
+    if clock_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    let tick = rtc_tick_add_minutes(rt.current_tick_value(), tz_minutes)
+    write_guest_dt(mut vm, clock_ea, rtc_tick_to_datetime(tick))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.get_current_clock_local_time(rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, clock_ea: u32) -> i32 needs { std.sys.Clock } {
+    rt.get_current_clock(mut vm, clock_ea, rt.tz_offset_minutes)
+}
+
+pub fn CellRtcRuntime.get_current_clock_utc(rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, clock_ea: u32) -> i32 needs { std.sys.Clock } {
+    rt.get_current_clock(mut vm, clock_ea, 0i32)
+}
+
+pub fn CellRtcRuntime.get_time_t(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, tick_ea: u32, time_ea: u32) -> i32 {
+    if tick_ea == 0u32 || time_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    let unix_sec = rtc_tick_to_unix(vm.read_u64(tick_ea))
+    vm.write_u64(time_ea, unix_sec.to_u64())
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.set_time_t(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, tick_ea: u32, unix_time: i64) -> i32 {
+    if tick_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(tick_ea, rtc_unix_to_tick(unix_time))
+    ps3_core.CELL_OK
+}
+
+// Note PS3 SDK naming:
+//   cellRtcSetTick(dt, tick) -> converts tick INTO datetime
+//   cellRtcGetTick(dt, tick) -> converts datetime INTO tick
+pub fn CellRtcRuntime.set_tick(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, dt_ea: u32, tick_ea: u32) -> i32 {
+    if dt_ea == 0u32 || tick_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    write_guest_dt(mut vm, dt_ea, rtc_tick_to_datetime(vm.read_u64(tick_ea)))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.get_tick(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, dt_ea: u32, tick_ea: u32) -> i32 {
+    if dt_ea == 0u32 || tick_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(tick_ea, rtc_datetime_to_tick(read_guest_dt(vm, dt_ea)))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.tick_add_years(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, in_ea: u32, add: i32) -> i32 {
+    if out_ea == 0u32 || in_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(out_ea, rtc_tick_add_years(vm.read_u64(in_ea), add))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.tick_add_months(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, in_ea: u32, add: i32) -> i32 {
+    if out_ea == 0u32 || in_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(out_ea, rtc_tick_add_months(vm.read_u64(in_ea), add))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.tick_add_days(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, in_ea: u32, add: i32) -> i32 {
+    if out_ea == 0u32 || in_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(out_ea, rtc_tick_add_days(vm.read_u64(in_ea), add))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.tick_add_hours(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, in_ea: u32, add: i32) -> i32 {
+    if out_ea == 0u32 || in_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(out_ea, rtc_tick_add_hours(vm.read_u64(in_ea), add))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.tick_add_minutes(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, in_ea: u32, add: i32) -> i32 {
+    if out_ea == 0u32 || in_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(out_ea, rtc_tick_add_minutes(vm.read_u64(in_ea), add))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.tick_add_seconds(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, in_ea: u32, add: i64) -> i32 {
+    if out_ea == 0u32 || in_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(out_ea, rtc_tick_add_seconds(vm.read_u64(in_ea), add))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.tick_add_microseconds(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, in_ea: u32, add: i64) -> i32 {
+    if out_ea == 0u32 || in_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_u64(out_ea, rtc_tick_add_microseconds(vm.read_u64(in_ea), add))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.convert_local_time_to_utc(rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, local_ea: u32, utc_ea: u32) -> i32 {
+    if local_ea == 0u32 || utc_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    let local_tick = vm.read_u64(local_ea)
+    vm.write_u64(utc_ea, rtc_tick_add_minutes(local_tick, -rt.tz_offset_minutes))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.convert_utc_to_local_time(rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, utc_ea: u32, local_ea: u32) -> i32 {
+    if utc_ea == 0u32 || local_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    let utc_tick = vm.read_u64(utc_ea)
+    vm.write_u64(local_ea, rtc_tick_add_minutes(utc_tick, rt.tz_offset_minutes))
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.format_rfc2822_guest(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, tick_ea: u32, tz_minutes: i32) -> i32 {
+    if out_ea == 0u32 || tick_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    let s = rtc_format_rfc2822(vm.read_u64(tick_ea), tz_minutes)
+    vm.write_cstr(out_ea, s)
+    ps3_core.CELL_OK
+}
+
+pub fn CellRtcRuntime.format_rfc3339_guest(_rt: CellRtcRuntime, mut vm: ps3_vm.GuestVm, out_ea: u32, tick_ea: u32, tz_minutes: i32) -> i32 {
+    if out_ea == 0u32 || tick_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    let s = rtc_format_rfc3339(vm.read_u64(tick_ea), tz_minutes)
+    vm.write_cstr(out_ea, s)
+    ps3_core.CELL_OK
+}

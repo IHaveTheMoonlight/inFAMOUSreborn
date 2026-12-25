@@ -1,0 +1,383 @@
+namespace infamous_game
+
+// ============================================================================
+// inFamous (BCES00220) European Multi-Language Support
+// Ported from infamous-recomp/infamous_lang.h
+// ============================================================================
+
+pub const LANG_LISTS_EA: u32 = 0x00720868u32
+pub const LANG_RELEASES: u32 = 7u32
+pub const LANG_SHIPPED_COUNT: [u32; 7] = [3u32, 5u32, 1u32, 3u32, 3u32, 8u32, 9u32]
+
+// Known retail release title IDs matched by func_00089F80
+pub const TITLE_ID_US: str = "BCUS98119"
+pub const TITLE_ID_EU: str = "BCES00220"
+pub const TITLE_ID_EU_591: str = "BCES00591"
+pub const TITLE_ID_EU_609: str = "BCES00609"
+pub const TITLE_ID_ASIA: str = "BCAS20074"
+pub const TITLE_ID_TEST_010: str = "BCET00010"
+pub const TITLE_ID_TEST_220: str = "BCET00220"
+pub const TITLE_ID_PORT: str = "BLES00000"
+
+// CELL_SYSUTIL_LANG_* codes
+pub const CELL_SYSUTIL_LANG_JAPANESE: i32 = 0
+pub const CELL_SYSUTIL_LANG_ENGLISH_US: i32 = 1
+pub const CELL_SYSUTIL_LANG_FRENCH: i32 = 2
+pub const CELL_SYSUTIL_LANG_SPANISH: i32 = 3
+pub const CELL_SYSUTIL_LANG_GERMAN: i32 = 4
+pub const CELL_SYSUTIL_LANG_ITALIAN: i32 = 5
+pub const CELL_SYSUTIL_LANG_DUTCH: i32 = 6
+pub const CELL_SYSUTIL_LANG_PORTUGUESE_PT: i32 = 7
+pub const CELL_SYSUTIL_LANG_RUSSIAN: i32 = 8
+pub const CELL_SYSUTIL_LANG_KOREAN: i32 = 9
+pub const CELL_SYSUTIL_LANG_CHINESE_T: i32 = 10
+pub const CELL_SYSUTIL_LANG_CHINESE_S: i32 = 11
+pub const CELL_SYSUTIL_LANG_FINNISH: i32 = 12
+pub const CELL_SYSUTIL_LANG_SWEDISH: i32 = 13
+pub const CELL_SYSUTIL_LANG_DANISH: i32 = 14
+pub const CELL_SYSUTIL_LANG_NORWEGIAN: i32 = 15
+pub const CELL_SYSUTIL_LANG_POLISH: i32 = 16
+pub const CELL_SYSUTIL_LANG_PORTUGUESE_BR: i32 = 17
+pub const CELL_SYSUTIL_LANG_ENGLISH_GB: i32 = 18
+
+// Game-internal language IDs stored in the table at 0x00720868
+pub const GAME_LANG_ENGLISH: i32 = 1
+pub const GAME_LANG_FRENCH: i32 = 2
+pub const GAME_LANG_SPANISH: i32 = 3
+pub const GAME_LANG_GERMAN: i32 = 4
+pub const GAME_LANG_ITALIAN: i32 = 5
+pub const GAME_LANG_DUTCH: i32 = 6
+pub const GAME_LANG_PORTUGUESE: i32 = 7
+pub const GAME_LANG_RUSSIAN: i32 = 8
+pub const GAME_LANG_KOREAN: i32 = 9
+pub const GAME_LANG_CHINESE: i32 = 11
+pub const GAME_LANG_POLISH: i32 = 16
+pub const GAME_LANG_ENGLISH_UK: i32 = 17
+
+@derive(Copy, Eq)
+pub enum GameLang {
+    En
+    Fr
+    De
+    Es
+    It
+    Nl
+    Pt
+    Ru
+    Ko
+    Zh
+    Pl
+    EnGb
+}
+
+pub fn GameLang.code(lang: GameLang) -> str {
+    match lang {
+        .En => "en",
+        .Fr => "fr",
+        .De => "de",
+        .Es => "es",
+        .It => "it",
+        .Nl => "nl",
+        .Pt => "pt",
+        .Ru => "ru",
+        .Ko => "ko",
+        .Zh => "zh",
+        .Pl => "pl",
+        .EnGb => "en-gb",
+    }
+}
+
+pub fn GameLang.name(lang: GameLang) -> str {
+    match lang {
+        .En => "English",
+        .Fr => "French",
+        .De => "German",
+        .Es => "Spanish",
+        .It => "Italian",
+        .Nl => "Dutch",
+        .Pt => "Portuguese",
+        .Ru => "Russian",
+        .Ko => "Korean",
+        .Zh => "Chinese",
+        .Pl => "Polish",
+        .EnGb => "English (UK)",
+    }
+}
+
+pub fn GameLang.archive_name(lang: GameLang) -> str {
+    match lang {
+        .En => "english",
+        .Fr => "french",
+        .De => "german",
+        .Es => "spanish",
+        .It => "italian",
+        .Nl => "dutch",
+        .Pt => "portuguese",
+        .Ru => "russian",
+        .Ko => "korean",
+        .Zh => "chinese",
+        .Pl => "polish",
+        .EnGb => "english_uk",
+    }
+}
+
+pub fn GameLang.dialog_archive_path(lang: GameLang) -> str {
+    std.text.concat(std.text.concat("dialog/archive/", lang.archive_name()), ".psarc")
+}
+
+pub fn GameLang.subtitles_path(lang: GameLang) -> str {
+    std.text.concat("movies/subtitles/", lang.archive_name())
+}
+
+pub fn GameLang.is_eu_disc_lang(lang: GameLang) -> bool {
+    match lang {
+        .En | .Fr | .De | .Es | .It | .Nl => true,
+        _ => false,
+    }
+}
+
+pub fn GameLang.to_cell_sysutil_lang(lang: GameLang) -> i32 {
+    match lang {
+        .En => CELL_SYSUTIL_LANG_ENGLISH_US,
+        .Fr => CELL_SYSUTIL_LANG_FRENCH,
+        .De => CELL_SYSUTIL_LANG_GERMAN,
+        .Es => CELL_SYSUTIL_LANG_SPANISH,
+        .It => CELL_SYSUTIL_LANG_ITALIAN,
+        .Nl => CELL_SYSUTIL_LANG_DUTCH,
+        .Pt => CELL_SYSUTIL_LANG_PORTUGUESE_PT,
+        .Ru => CELL_SYSUTIL_LANG_RUSSIAN,
+        .Ko => CELL_SYSUTIL_LANG_KOREAN,
+        .Zh => CELL_SYSUTIL_LANG_CHINESE_S,
+        .Pl => CELL_SYSUTIL_LANG_POLISH,
+        .EnGb => CELL_SYSUTIL_LANG_ENGLISH_GB,
+    }
+}
+
+pub fn GameLang.to_game_lang_id(lang: GameLang) -> i32 {
+    cell_lang_to_game_lang(lang.to_cell_sysutil_lang())
+}
+
+pub fn GameLang.from_cell_sysutil_lang(cell: i32) -> GameLang {
+    match cell {
+        1 => .En,
+        2 => .Fr,
+        3 => .Es,
+        4 => .De,
+        5 => .It,
+        6 => .Nl,
+        7 | 17 => .Pt,
+        8 => .Ru,
+        9 => .Ko,
+        10 | 11 => .Zh,
+        16 => .Pl,
+        18 => .EnGb,
+        _ => .En,
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(std.text.byte(a, i)) != ascii_lower_byte(std.text.byte(b, i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn GameLang.parse(s: str) -> Option<GameLang> {
+    let t: view str = std.text.trim_view(s)
+    if t.len() == 0u64 { return .None }
+    let owned: str = t.to_owned()
+    if str_eq_ci(owned, "en") || str_eq_ci(owned, "eng") || str_eq_ci(owned, "english") || str_eq_ci(owned, "en-us") || owned == "1" {
+        return .Some(.En)
+    }
+    if str_eq_ci(owned, "fr") || str_eq_ci(owned, "fre") || str_eq_ci(owned, "french") || owned == "2" {
+        return .Some(.Fr)
+    }
+    if str_eq_ci(owned, "es") || str_eq_ci(owned, "spa") || str_eq_ci(owned, "spanish") || owned == "3" {
+        return .Some(.Es)
+    }
+    if str_eq_ci(owned, "de") || str_eq_ci(owned, "ger") || str_eq_ci(owned, "german") || owned == "4" {
+        return .Some(.De)
+    }
+    if str_eq_ci(owned, "it") || str_eq_ci(owned, "ita") || str_eq_ci(owned, "italian") || owned == "5" {
+        return .Some(.It)
+    }
+    if str_eq_ci(owned, "nl") || str_eq_ci(owned, "dut") || str_eq_ci(owned, "dutch") || owned == "6" {
+        return .Some(.Nl)
+    }
+    if str_eq_ci(owned, "pt") || str_eq_ci(owned, "por") || str_eq_ci(owned, "portuguese") || owned == "7" || owned == "17" {
+        return .Some(.Pt)
+    }
+    if str_eq_ci(owned, "ru") || str_eq_ci(owned, "rus") || str_eq_ci(owned, "russian") || owned == "8" {
+        return .Some(.Ru)
+    }
+    if str_eq_ci(owned, "ko") || str_eq_ci(owned, "kor") || str_eq_ci(owned, "korean") || owned == "9" {
+        return .Some(.Ko)
+    }
+    if str_eq_ci(owned, "zh") || str_eq_ci(owned, "chi") || str_eq_ci(owned, "chinese") || owned == "10" || owned == "11" {
+        return .Some(.Zh)
+    }
+    if str_eq_ci(owned, "pl") || str_eq_ci(owned, "pol") || str_eq_ci(owned, "polish") || owned == "16" {
+        return .Some(.Pl)
+    }
+    if str_eq_ci(owned, "en-gb") || str_eq_ci(owned, "en-uk") || str_eq_ci(owned, "english_uk") || owned == "18" {
+        return .Some(.EnGb)
+    }
+    .None
+}
+
+/// Exact mapping from infamous_lang.h:
+/// CELL_SYSUTIL_LANG_ -> game's internal number:
+/// same up to Polish (16), except Chinese (10 -> 11);
+/// Portuguese (Brazil) 17 -> 7; English (UK) 18 -> 17.
+pub fn cell_lang_to_game_lang(cell: i32) -> i32 {
+    if cell == CELL_SYSUTIL_LANG_ENGLISH_GB {
+        GAME_LANG_ENGLISH_UK
+    } else if cell == CELL_SYSUTIL_LANG_PORTUGUESE_BR {
+        GAME_LANG_PORTUGUESE
+    } else if cell == CELL_SYSUTIL_LANG_CHINESE_T {
+        GAME_LANG_CHINESE
+    } else {
+        cell
+    }
+}
+
+/// The US release list (index 0) ships English (1), French (2), and Spanish (3).
+pub fn is_us_default_lang(game_lang: i32) -> bool {
+    game_lang == GAME_LANG_ENGLISH || game_lang == GAME_LANG_FRENCH || game_lang == GAME_LANG_SPANISH
+}
+
+/// Returns release table index (0..6) matching func_00089F80, or None for unknown IDs (e.g. BLES00000).
+pub fn release_index_for_title_id(title_id: str) -> Option<u32> {
+    match title_id {
+        "BCUS98119" => .Some(0u32),
+        "BCES00220" => .Some(1u32),
+        "BCES00591" => .Some(2u32),
+        "BCES00609" => .Some(3u32),
+        "BCAS20074" => .Some(4u32),
+        "BCET00010" => .Some(5u32),
+        "BCET00220" => .Some(6u32),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum LangApplyResult {
+    UnchangedUsDefault
+    AlreadyApplied
+    LayoutMismatch
+    NotSupported { game_lang: i32 }
+    Applied { game_lang: i32, cell_lang: i32, release_idx: u32, entry_ea: u32 }
+}
+
+pub struct LangHookState {
+    pub done: bool
+    pub applied_game_lang: i32
+    pub applied_cell_lang: i32
+    pub applied_release: u32
+    pub applied_entry_ea: u32
+}
+
+pub fn LangHookState.new() -> LangHookState {
+    LangHookState {
+        done: false,
+        applied_game_lang: 0,
+        applied_cell_lang: 0,
+        applied_release: 0u32,
+        applied_entry_ea: 0u32,
+    }
+}
+
+/// Exact port of infamous_lang::on_system_language(int cell).
+/// Because the port reports BLES00000, the game picks release 0 (US: En, Fr, Es).
+/// For any other language, redirects release 0's {count, list} descriptor at 0x00720868
+/// to the single entry inside releases 1..6 holding the requested language ID.
+@overflow(wrap)
+pub fn LangHookState.on_system_language(
+    mut st: LangHookState,
+    mut vm: ps3_vm.GuestVm,
+    cell: i32,
+) -> LangApplyResult {
+    if st.done {
+        return .AlreadyApplied
+    }
+    st.done = true
+    let want = cell_lang_to_game_lang(cell)
+    if is_us_default_lang(want) {
+        st.applied_game_lang = want
+        st.applied_cell_lang = cell
+        return .UnchangedUsDefault
+    }
+    for r in 0u32..LANG_RELEASES {
+        if vm.read_u32(LANG_LISTS_EA + 8u32 * r) != LANG_SHIPPED_COUNT[r.to_u64()] {
+            return .LayoutMismatch
+        }
+    }
+    for r in 1u32..LANG_RELEASES {
+        let list_ea = vm.read_u32(LANG_LISTS_EA + 8u32 * r + 4u32)
+        let cnt = LANG_SHIPPED_COUNT[r.to_u64()]
+        for i in 0u32..cnt {
+            let entry_ea = list_ea + 4u32 * i
+            if vm.read_u32(entry_ea).to_i32() == want {
+                vm.write_u32(LANG_LISTS_EA + 4u32, entry_ea)
+                vm.write_u32(LANG_LISTS_EA, 1u32)
+                st.applied_game_lang = want
+                st.applied_cell_lang = cell
+                st.applied_release = r
+                st.applied_entry_ea = entry_ea
+                return .Applied {
+                    game_lang: want,
+                    cell_lang: cell,
+                    release_idx: r,
+                    entry_ea,
+                }
+            }
+        }
+    }
+    .NotSupported { game_lang: want }
+}
+
+/// Seeds the 7 release language tables at 0x00720868 in GuestVm (matching BCES00220 layout).
+/// Used for unit testing and standalone pre-boot simulation.
+@overflow(wrap)
+pub fn seed_eu_release_lang_tables(mut vm: ps3_vm.GuestVm, data_base: u32) {
+    let r0: [u32; 3] = [1u32, 2u32, 3u32]
+    let r1: [u32; 5] = [1u32, 2u32, 3u32, 4u32, 5u32]
+    let r2: [u32; 1] = [17u32]
+    let r3: [u32; 3] = [1u32, 6u32, 7u32]
+    let r4: [u32; 3] = [1u32, 9u32, 11u32]
+    let r5: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32]
+    let r6: [u32; 9] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 16u32]
+
+    let cursor = data_base
+    let p0 = cursor
+    for i in 0u64..3u64 { vm.write_u32(cursor, r0[i]); cursor = cursor + 4u32 }
+    let p1 = cursor
+    for i in 0u64..5u64 { vm.write_u32(cursor, r1[i]); cursor = cursor + 4u32 }
+    let p2 = cursor
+    for i in 0u64..1u64 { vm.write_u32(cursor, r2[i]); cursor = cursor + 4u32 }
+    let p3 = cursor
+    for i in 0u64..3u64 { vm.write_u32(cursor, r3[i]); cursor = cursor + 4u32 }
+    let p4 = cursor
+    for i in 0u64..3u64 { vm.write_u32(cursor, r4[i]); cursor = cursor + 4u32 }
+    let p5 = cursor
+    for i in 0u64..8u64 { vm.write_u32(cursor, r5[i]); cursor = cursor + 4u32 }
+    let p6 = cursor
+    for i in 0u64..9u64 { vm.write_u32(cursor, r6[i]); cursor = cursor + 4u32 }
+
+    let ptrs: [u32; 7] = [p0, p1, p2, p3, p4, p5, p6]
+    for r in 0u32..LANG_RELEASES {
+        vm.write_u32(LANG_LISTS_EA + 8u32 * r, LANG_SHIPPED_COUNT[r.to_u64()])
+        vm.write_u32(LANG_LISTS_EA + 8u32 * r + 4u32, ptrs[r.to_u64()])
+    }
+}

@@ -1,0 +1,28 @@
+namespace ps3_vm
+
+test "sparse 4GB GuestVm read/write across regions" {
+    let vm = GuestVm.new()
+    vm.write_u32(0x00010000u32, 0xDEADBEEFu32)
+    vm.write_u64(0xD0000100u32, 0x0102030405060708u64)
+    vm.write_f32(0x10000020u32, 3.5f32)
+    assert vm.read_u32(0x00010000u32) == 0xDEADBEEFu32
+    assert vm.read_u8(0x00010000u32) == 0xDEu8
+    assert vm.read_u8(0x00010003u32) == 0xEFu8
+    assert vm.read_u64(0xD0000100u32) == 0x0102030405060708u64
+    assert vm.read_f32(0x10000020u32) == 3.5f32
+    // Cross-chunk boundary write (0xFFFE..0x10002)
+    vm.write_u32(0x0001FFFEu32, 0xAABBCCDDu32)
+    assert vm.read_u32(0x0001FFFEu32) == 0xAABBCCDDu32
+    // C-string roundtrip
+    vm.write_cstr(0x00020000u32, "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN")
+    assert vm.read_cstr(0x00020000u32, 256u64) == "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN"
+}
+
+test "reservation invalidation on conflicting write" {
+    let vm = GuestVm.new()
+    let ep = vm.reserve_line(0x00010000u32)
+    assert vm.check_and_clear_reservation(0x00010000u32, ep)
+    let ep2 = vm.reserve_line(0x00010000u32)
+    vm.write_u32(0x00010004u32, 42u32)
+    assert !vm.check_and_clear_reservation(0x00010000u32, ep2)
+}

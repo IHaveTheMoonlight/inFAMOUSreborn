@@ -1,0 +1,832 @@
+namespace ps3_platform
+
+// ============================================================================
+// Pure-Blood Synchronization Primitives & Thread Registry Metadata
+// Ports: runtime/platform/posix_sem.h, darwin_compat.h, win32_compat.c
+//        (events, semaphores, waitable timers, rwlock, spinlock, threads)
+// ============================================================================
+
+// PS3 lv2 event-flag wait mode bits
+pub const SYS_EVENT_FLAG_WAIT_AND: u32 = 0x01u32
+pub const SYS_EVENT_FLAG_WAIT_OR: u32 = 0x02u32
+pub const SYS_EVENT_FLAG_WAIT_MODE_MASK: u32 = 0x0Fu32
+pub const SYS_EVENT_FLAG_WAIT_CLEAR: u32 = 0x10u32
+pub const SYS_EVENT_FLAG_WAIT_CLEAR_ALL: u32 = 0x20u32
+
+// ============================================================================
+// Counting Semaphore (wraps std.sync.Semaphore; enforces max permit bound)
+// ============================================================================
+
+pub struct Ps3Semaphore {
+    pub sem: std.sync.Semaphore
+    pub max_permits: u64
+    pub waiters: std.sync.Atomic<u64>
+}
+
+pub fn Ps3Semaphore.new(initial: u64, max_permits: u64) -> Ps3Semaphore {
+    let clamped_max = if max_permits == 0u64 { 1u64 } else { max_permits }
+    let clamped_init = if initial > clamped_max { clamped_max } else { initial }
+    Ps3Semaphore {
+        sem: std.sync.Semaphore.new(clamped_init),
+        max_permits: clamped_max,
+        waiters: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn Ps3Semaphore.value(s: Ps3Semaphore) -> u64 {
+    s.sem.available_permits()
+}
+
+pub fn Ps3Semaphore.waiter_count(s: Ps3Semaphore) -> u64 {
+    s.waiters.load(.Acquire)
+}
+
+pub fn Ps3Semaphore.try_wait(s: Ps3Semaphore) -> i32 {
+    if s.sem.try_acquire_one() {
+        ps3_core.CELL_OK
+    } else {
+        ps3_core.CELL_EAGAIN
+    }
+}
+
+pub fn Ps3Semaphore.wait(s: Ps3Semaphore) -> i32 {
+    let _ = s.waiters.fetch_add(1u64, .AcqRel)
+    s.sem.acquire(1u64)
+    let _ = s.waiters.fetch_sub(1u64, .AcqRel)
+    ps3_core.CELL_OK
+}
+
+pub fn Ps3Semaphore.timed_wait_ms(s: Ps3Semaphore, timeout_ms: u64) -> i32 {
+    if s.sem.try_acquire_one() {
+        return ps3_core.CELL_OK
+    }
+    if timeout_ms == 0u64 {
+        return ps3_core.CELL_ETIMEDOUT
+    }
+    let _ = s.waiters.fetch_add(1u64, .AcqRel)
+    let ok = s.sem.acquire_timeout(1u64, std.time.millis(timeout_ms.to_i64()))
+    let _ = s.waiters.fetch_sub(1u64, .AcqRel)
+    if ok { ps3_core.CELL_OK } else { ps3_core.CELL_ETIMEDOUT }
+}
+
+pub fn Ps3Semaphore.timed_wait_ns(s: Ps3Semaphore, timeout_ns: u64) -> i32 {
+    if s.sem.try_acquire_one() {
+        return ps3_core.CELL_OK
+    }
+    if timeout_ns == 0u64 {
+        return ps3_core.CELL_ETIMEDOUT
+    }
+    let _ = s.waiters.fetch_add(1u64, .AcqRel)
+    let ok = s.sem.acquire_timeout(1u64, std.time.nanos(timeout_ns))
+    let _ = s.waiters.fetch_sub(1u64, .AcqRel)
+    if ok { ps3_core.CELL_OK } else { ps3_core.CELL_ETIMEDOUT }
+}
+
+pub fn Ps3Semaphore.post(s: Ps3Semaphore, count: u64) -> i32 {
+    if count == 0u64 { return ps3_core.CELL_OK }
+    let cur = s.sem.available_permits()
+    if cur > s.max_permits || count > s.max_permits - cur {
+        return ps3_core.CELL_EBUSY
+    }
+    s.sem.release(count)
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// One-Shot WaitFlag Wrapper (wraps std.sync.WaitFlag)
+// ============================================================================
+
+pub struct Ps3WaitFlag {
+    pub flag: std.sync.WaitFlag
+}
+
+pub fn Ps3WaitFlag.new() -> Ps3WaitFlag {
+    Ps3WaitFlag { flag: std.sync.WaitFlag.new() }
+}
+
+pub fn Ps3WaitFlag.set(w: Ps3WaitFlag) {
+    w.flag.notify_all()
+}
+
+pub fn Ps3WaitFlag.is_set(w: Ps3WaitFlag) -> bool {
+    w.flag.is_set()
+}
+
+pub fn Ps3WaitFlag.wait_timeout_ns(w: Ps3WaitFlag, timeout_ns: u64) -> bool {
+    w.flag.wait_timeout(timeout_ns)
+}
+
+pub fn Ps3WaitFlag.wait_timeout_ms(w: Ps3WaitFlag, timeout_ms: u64) -> bool {
+    w.flag.wait_timeout(timeout_ms * NS_PER_MS)
+}
+
+pub fn Ps3WaitFlag.close(move w: Ps3WaitFlag) {
+    w.flag.close()
+}
+
+// ============================================================================
+// Reusable Generation-Counted Condition Variable (Atomic seq + Semaphore)
+// ============================================================================
+
+pub struct Ps3Condvar {
+    pub seq: std.sync.Atomic<u64>
+    pub waiters: std.sync.Atomic<u64>
+    pub sem: std.sync.Semaphore
+}
+
+pub fn Ps3Condvar.new() -> Ps3Condvar {
+    Ps3Condvar {
+        seq: std.sync.Atomic.new(0u64),
+        waiters: std.sync.Atomic.new(0u64),
+        sem: std.sync.Semaphore.new(0u64),
+    }
+}
+
+pub fn Ps3Condvar.snapshot_seq(cv: Ps3Condvar) -> u64 {
+    cv.seq.load(.Acquire)
+}
+
+pub fn Ps3Condvar.waiter_count(cv: Ps3Condvar) -> u64 {
+    cv.waiters.load(.Acquire)
+}
+
+@overflow(wrap)
+pub fn Ps3Condvar.signal(cv: Ps3Condvar) {
+    let _ = cv.seq.fetch_add(1u64, .AcqRel)
+    if cv.waiters.load(.Acquire) > 0u64 {
+        cv.sem.release(1u64)
+    }
+}
+
+@overflow(wrap)
+pub fn Ps3Condvar.broadcast(cv: Ps3Condvar) {
+    let _ = cv.seq.fetch_add(1u64, .AcqRel)
+    let w = cv.waiters.load(.Acquire)
+    if w > 0u64 {
+        cv.sem.release(w)
+    }
+}
+
+// Waits until seq advances beyond observed_seq or timeout_ns expires.
+// Returns true if woken by signal/broadcast, false on timeout.
+pub fn Ps3Condvar.wait_timeout_ns(cv: Ps3Condvar, observed_seq: u64, timeout_ns: u64) -> bool {
+    if cv.seq.load(.Acquire) != observed_seq {
+        return true
+    }
+    if timeout_ns == 0u64 {
+        return false
+    }
+    let start = std.sync.wait_clock_ns()
+    let deadline = start + timeout_ns
+    let _ = cv.waiters.fetch_add(1u64, .AcqRel)
+    let woken = false
+    while true {
+        if cv.seq.load(.Acquire) != observed_seq {
+            woken = true
+            break
+        }
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline {
+            break
+        }
+        let rem = deadline - now
+        let _ = cv.sem.acquire_timeout(1u64, std.time.nanos(rem))
+    }
+    let _ = cv.waiters.fetch_sub(1u64, .AcqRel)
+    // Drain any stale permit left after broadcast/race when no waiters remain.
+    if cv.waiters.load(.Acquire) == 0u64 {
+        while cv.sem.try_acquire_one() {
+            // drain
+        }
+    }
+    woken
+}
+
+// ============================================================================
+// Win32-Compatible Event (manual-reset or auto-reset, ports win32_compat.c)
+// ============================================================================
+
+pub struct Ps3Event {
+    pub manual_reset: bool
+    pub signaled: std.sync.Atomic<u32>
+    pub cv: Ps3Condvar
+}
+
+pub fn Ps3Event.new(manual_reset: bool, initial_state: bool) -> Ps3Event {
+    Ps3Event {
+        manual_reset,
+        signaled: std.sync.Atomic.new(if initial_state { 1u32 } else { 0u32 }),
+        cv: Ps3Condvar.new(),
+    }
+}
+
+pub fn Ps3Event.is_signaled(ev: Ps3Event) -> bool {
+    ev.signaled.load(.Acquire) != 0u32
+}
+
+pub fn Ps3Event.set(ev: Ps3Event) {
+    ev.signaled.store(1u32, .Release)
+    if ev.manual_reset {
+        ev.cv.broadcast()
+    } else {
+        ev.cv.signal()
+    }
+}
+
+pub fn Ps3Event.reset(ev: Ps3Event) {
+    ev.signaled.store(0u32, .Release)
+}
+
+pub fn Ps3Event.pulse(ev: Ps3Event) {
+    ev.signaled.store(1u32, .Release)
+    if ev.manual_reset {
+        ev.cv.broadcast()
+    } else {
+        ev.cv.signal()
+    }
+    ev.signaled.store(0u32, .Release)
+}
+
+priv fn try_consume_event(ev: Ps3Event) -> bool {
+    if ev.manual_reset {
+        return ev.signaled.load(.Acquire) != 0u32
+    }
+    let (_prev, ok) = ev.signaled.compare_exchange(1u32, 0u32, .AcqRel, .Acquire)
+    ok
+}
+
+// Returns WAIT_OBJECT_0 or WAIT_TIMEOUT (Win32 compatibility).
+pub fn Ps3Event.wait_timeout_ms(ev: Ps3Event, timeout_ms: u64) -> u32 {
+    if try_consume_event(ev) {
+        return WAIT_OBJECT_0
+    }
+    if timeout_ms == 0u64 {
+        return WAIT_TIMEOUT
+    }
+    let start = std.sync.wait_clock_ns()
+    let deadline = start + timeout_ms * NS_PER_MS
+    while true {
+        let token = ev.cv.snapshot_seq()
+        if try_consume_event(ev) {
+            return WAIT_OBJECT_0
+        }
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline {
+            return WAIT_TIMEOUT
+        }
+        let _ = ev.cv.wait_timeout_ns(token, deadline - now)
+    }
+    WAIT_TIMEOUT
+}
+
+// ============================================================================
+// PS3 64-bit Event Flag (sys_event_flag: AND/OR wait + CLEAR / CLEAR_ALL)
+// ============================================================================
+
+pub struct Ps3EventFlag {
+    pub pattern: std.sync.Atomic<u64>
+    pub canceled: std.sync.Atomic<u32>
+    pub cv: Ps3Condvar
+}
+
+pub fn Ps3EventFlag.new(initial_pattern: u64) -> Ps3EventFlag {
+    Ps3EventFlag {
+        pattern: std.sync.Atomic.new(initial_pattern),
+        canceled: std.sync.Atomic.new(0u32),
+        cv: Ps3Condvar.new(),
+    }
+}
+
+pub fn Ps3EventFlag.get(ef: Ps3EventFlag) -> u64 {
+    ef.pattern.load(.Acquire)
+}
+
+pub fn Ps3EventFlag.set(ef: Ps3EventFlag, bitptn: u64) -> i32 {
+    let _ = ef.pattern.fetch_or(bitptn, .AcqRel)
+    ef.cv.broadcast()
+    ps3_core.CELL_OK
+}
+
+// PS3 Lv-2 semantics: pattern &= keep_mask
+pub fn Ps3EventFlag.clear_mask(ef: Ps3EventFlag, keep_mask: u64) -> i32 {
+    let _ = ef.pattern.fetch_and(keep_mask, .AcqRel)
+    ps3_core.CELL_OK
+}
+
+// Convenience helper: clears specified bits (pattern &= ~bits_to_clear)
+@overflow(wrap)
+pub fn Ps3EventFlag.clear_bits(ef: Ps3EventFlag, bits_to_clear: u64) -> i32 {
+    let _ = ef.pattern.fetch_and(bits_to_clear ^ 0xFFFFFFFFFFFFFFFFu64, .AcqRel)
+    ps3_core.CELL_OK
+}
+
+pub fn Ps3EventFlag.cancel(ef: Ps3EventFlag) {
+    ef.canceled.store(1u32, .Release)
+    ef.cv.broadcast()
+}
+
+pub fn Ps3EventFlag.reset_cancel(ef: Ps3EventFlag) {
+    ef.canceled.store(0u32, .Release)
+}
+
+@overflow(wrap)
+priv fn event_flag_matches(pat: u64, bitptn: u64, mode: u32) -> bool {
+    let wait_mode = mode & SYS_EVENT_FLAG_WAIT_MODE_MASK
+    if wait_mode == SYS_EVENT_FLAG_WAIT_AND {
+        (pat & bitptn) == bitptn
+    } else if wait_mode == SYS_EVENT_FLAG_WAIT_OR {
+        (pat & bitptn) != 0u64
+    } else {
+        false
+    }
+}
+
+// Atomically tests and optionally clears according to mode. Returns (CELL_OK|CELL_EBUSY, observed_pattern).
+@overflow(wrap)
+pub fn Ps3EventFlag.poll(ef: Ps3EventFlag, bitptn: u64, mode: u32) -> (i32, u64) {
+    let wait_mode = mode & SYS_EVENT_FLAG_WAIT_MODE_MASK
+    if wait_mode != SYS_EVENT_FLAG_WAIT_AND && wait_mode != SYS_EVENT_FLAG_WAIT_OR {
+        return (ps3_core.CELL_EINVAL, ef.pattern.load(.Acquire))
+    }
+    loop (cur: u64 = ef.pattern.load(.Acquire)) {
+        if !event_flag_matches(cur, bitptn, mode) {
+            return (ps3_core.CELL_EBUSY, cur)
+        }
+        let next = if (mode & SYS_EVENT_FLAG_WAIT_CLEAR_ALL) != 0u32 {
+            0u64
+        } else if (mode & SYS_EVENT_FLAG_WAIT_CLEAR) != 0u32 {
+            cur & (bitptn ^ 0xFFFFFFFFFFFFFFFFu64)
+        } else {
+            cur
+        }
+        if next == cur {
+            return (ps3_core.CELL_OK, cur)
+        }
+        let (actual, ok) = ef.pattern.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok {
+            return (ps3_core.CELL_OK, cur)
+        }
+        continue(actual)
+    }
+    (ps3_core.CELL_EBUSY, 0u64)
+}
+
+pub fn Ps3EventFlag.wait_timeout_ms(ef: Ps3EventFlag, bitptn: u64, mode: u32, timeout_ms: u64) -> (i32, u64) {
+    let wait_mode = mode & SYS_EVENT_FLAG_WAIT_MODE_MASK
+    if wait_mode != SYS_EVENT_FLAG_WAIT_AND && wait_mode != SYS_EVENT_FLAG_WAIT_OR {
+        return (ps3_core.CELL_EINVAL, ef.pattern.load(.Acquire))
+    }
+    let start = std.sync.wait_clock_ns()
+    let deadline = start + timeout_ms * NS_PER_MS
+    while true {
+        if ef.canceled.load(.Acquire) != 0u32 {
+            return (ps3_core.CELL_ECANCELED, ef.pattern.load(.Acquire))
+        }
+        let token = ef.cv.snapshot_seq()
+        let (rc, observed) = ef.poll(bitptn, mode)
+        if rc == ps3_core.CELL_OK {
+            return (ps3_core.CELL_OK, observed)
+        }
+        if timeout_ms == 0u64 {
+            return (ps3_core.CELL_ETIMEDOUT, observed)
+        }
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline {
+            return (ps3_core.CELL_ETIMEDOUT, observed)
+        }
+        let _ = ef.cv.wait_timeout_ns(token, deadline - now)
+    }
+    (ps3_core.CELL_ETIMEDOUT, 0u64)
+}
+
+// ============================================================================
+// Writer-Preferring Reader-Writer Lock (pure atomic + Condvar)
+// state: 0 = unlocked, >0 = active readers, -1 = exclusive write lock
+// ============================================================================
+
+pub struct Ps3RwLock {
+    pub state: std.sync.Atomic<i64>
+    pub writers_waiting: std.sync.Atomic<u64>
+    pub cv: Ps3Condvar
+}
+
+pub fn Ps3RwLock.new() -> Ps3RwLock {
+    Ps3RwLock {
+        state: std.sync.Atomic.new(0i64),
+        writers_waiting: std.sync.Atomic.new(0u64),
+        cv: Ps3Condvar.new(),
+    }
+}
+
+pub fn Ps3RwLock.reader_count(rw: Ps3RwLock) -> u64 {
+    let s = rw.state.load(.Acquire)
+    if s > 0i64 { s.to_u64() } else { 0u64 }
+}
+
+pub fn Ps3RwLock.is_write_locked(rw: Ps3RwLock) -> bool {
+    rw.state.load(.Acquire) < 0i64
+}
+
+pub fn Ps3RwLock.is_locked(rw: Ps3RwLock) -> bool {
+    rw.state.load(.Acquire) != 0i64
+}
+
+pub fn Ps3RwLock.try_read_lock(rw: Ps3RwLock) -> bool {
+    if rw.writers_waiting.load(.Acquire) > 0u64 {
+        return false
+    }
+    loop (cur: i64 = rw.state.load(.Acquire)) {
+        if cur < 0i64 { return false }
+        let (actual, ok) = rw.state.compare_exchange(cur, cur + 1i64, .AcqRel, .Acquire)
+        if ok { return true }
+        if rw.writers_waiting.load(.Acquire) > 0u64 { return false }
+        continue(actual)
+    }
+    false
+}
+
+pub fn Ps3RwLock.read_lock_timeout_ms(rw: Ps3RwLock, timeout_ms: u64) -> i32 {
+    if rw.try_read_lock() { return ps3_core.CELL_OK }
+    if timeout_ms == 0u64 { return ps3_core.CELL_ETIMEDOUT }
+    let deadline = std.sync.wait_clock_ns() + timeout_ms * NS_PER_MS
+    while true {
+        let token = rw.cv.snapshot_seq()
+        if rw.try_read_lock() { return ps3_core.CELL_OK }
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline { return ps3_core.CELL_ETIMEDOUT }
+        let _ = rw.cv.wait_timeout_ns(token, deadline - now)
+    }
+    ps3_core.CELL_ETIMEDOUT
+}
+
+pub fn Ps3RwLock.read_unlock(rw: Ps3RwLock) -> i32 {
+    let prev = rw.state.fetch_sub(1i64, .AcqRel)
+    if prev <= 0i64 {
+        // Restore invalid decrement and signal misuse.
+        let _ = rw.state.fetch_add(1i64, .AcqRel)
+        return ps3_core.CELL_EPERM
+    }
+    if prev == 1i64 {
+        rw.cv.broadcast()
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn Ps3RwLock.try_write_lock(rw: Ps3RwLock) -> bool {
+    let (_actual, ok) = rw.state.compare_exchange(0i64, -1i64, .AcqRel, .Acquire)
+    ok
+}
+
+pub fn Ps3RwLock.write_lock_timeout_ms(rw: Ps3RwLock, timeout_ms: u64) -> i32 {
+    if rw.try_write_lock() { return ps3_core.CELL_OK }
+    if timeout_ms == 0u64 { return ps3_core.CELL_ETIMEDOUT }
+    let deadline = std.sync.wait_clock_ns() + timeout_ms * NS_PER_MS
+    let _ = rw.writers_waiting.fetch_add(1u64, .AcqRel)
+    let rc = ps3_core.CELL_ETIMEDOUT
+    while true {
+        let token = rw.cv.snapshot_seq()
+        if rw.try_write_lock() {
+            rc = ps3_core.CELL_OK
+            break
+        }
+        let now = std.sync.wait_clock_ns()
+        if now >= deadline {
+            break
+        }
+        let _ = rw.cv.wait_timeout_ns(token, deadline - now)
+    }
+    let _ = rw.writers_waiting.fetch_sub(1u64, .AcqRel)
+    if rc != ps3_core.CELL_OK {
+        rw.cv.broadcast()
+    }
+    rc
+}
+
+pub fn Ps3RwLock.write_unlock(rw: Ps3RwLock) -> i32 {
+    let (_actual, ok) = rw.state.compare_exchange(-1i64, 0i64, .AcqRel, .Acquire)
+    if !ok { return ps3_core.CELL_EPERM }
+    rw.cv.broadcast()
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// TTAS SpinLock (pure atomic, zero OS syscalls on uncontended path)
+// ============================================================================
+
+pub struct Ps3SpinLock {
+    pub locked: std.sync.Atomic<u32>
+    pub contention: std.sync.Atomic<u64>
+}
+
+pub fn Ps3SpinLock.new() -> Ps3SpinLock {
+    Ps3SpinLock {
+        locked: std.sync.Atomic.new(0u32),
+        contention: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn Ps3SpinLock.is_locked(sl: Ps3SpinLock) -> bool {
+    sl.locked.load(.Acquire) != 0u32
+}
+
+pub fn Ps3SpinLock.contention_count(sl: Ps3SpinLock) -> u64 {
+    sl.contention.load(.Relaxed)
+}
+
+pub fn Ps3SpinLock.try_lock(sl: Ps3SpinLock) -> bool {
+    let (_actual, ok) = sl.locked.compare_exchange(0u32, 1u32, .AcqRel, .Acquire)
+    ok
+}
+
+pub fn Ps3SpinLock.lock(sl: Ps3SpinLock) {
+    if sl.try_lock() { return }
+    let _ = sl.contention.fetch_add(1u64, .Relaxed)
+    while true {
+        while sl.locked.load(.Relaxed) != 0u32 {
+            std.sync.fence(.Acquire)
+        }
+        if sl.try_lock() { return }
+    }
+}
+
+pub fn Ps3SpinLock.unlock(sl: Ps3SpinLock) {
+    sl.locked.store(0u32, .Release)
+}
+
+// ============================================================================
+// Waitable Timer (ports win32_compat.c SetWaitableTimer / CancelWaitableTimer)
+// ============================================================================
+
+pub struct WaitableTimer {
+    pub manual_reset: bool
+    pub active: bool
+    pub signaled: bool
+    pub due_ns: u64
+    pub period_ns: u64
+}
+
+pub fn WaitableTimer.new(manual_reset: bool) -> WaitableTimer {
+    WaitableTimer {
+        manual_reset,
+        active: false,
+        signaled: false,
+        due_ns: 0u64,
+        period_ns: 0u64,
+    }
+}
+
+pub fn WaitableTimer.set(mut t: WaitableTimer, now_ns: u64, delay_ms: u64, period_ms: u64) {
+    t.active = true
+    t.signaled = false
+    t.due_ns = now_ns + delay_ms * NS_PER_MS
+    t.period_ns = period_ms * NS_PER_MS
+}
+
+pub fn WaitableTimer.cancel(mut t: WaitableTimer) {
+    t.active = false
+    t.period_ns = 0u64
+}
+
+pub fn WaitableTimer.is_signaled(t: WaitableTimer, now_ns: u64) -> bool {
+    if t.signaled { return true }
+    t.active && now_ns >= t.due_ns
+}
+
+pub fn WaitableTimer.poll_consume(mut t: WaitableTimer, now_ns: u64) -> bool {
+    if !t.is_signaled(now_ns) { return false }
+    if t.manual_reset {
+        t.signaled = true
+        return true
+    }
+    t.signaled = false
+    if t.active && t.period_ns > 0u64 {
+        let next = t.due_ns + t.period_ns
+        t.due_ns = if next <= now_ns { now_ns + t.period_ns } else { next }
+    } else {
+        t.active = false
+    }
+    true
+}
+
+// ============================================================================
+// Thread Metadata & Registry (ports win32_compat.c + host_posix.c)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ThreadState {
+    Created
+    Running
+    Waiting
+    Suspended
+    Exited
+    Detached
+    Joined
+}
+
+pub fn ThreadState.name(s: ThreadState) -> str {
+    match s {
+        .Created => "created",
+        .Running => "running",
+        .Waiting => "waiting",
+        .Suspended => "suspended",
+        .Exited => "exited",
+        .Detached => "detached",
+        .Joined => "joined",
+    }
+}
+
+pub struct ThreadMeta {
+    pub tid: u64
+    pub name: str
+    pub priority: i32
+    pub stack_addr: u32
+    pub stack_size: u32
+    pub host_stack_size: u64
+    pub entry_addr: u32
+    pub arg: u64
+    pub flags: u32
+    pub affinity_mask: u64
+    pub ideal_processor: u32
+    pub suspend_count: u32
+    pub exit_code: i64
+    pub state: ThreadState
+    pub is_main: bool
+    pub created_ns: u64
+    pub wait_object_id: u64
+    pub wait_syscall: u32
+}
+
+// Maps PS3 PPU priority (0 = highest .. 3071 = lowest) to Win32 priority band (-15..15)
+pub fn map_ps3_to_win32_priority(ps3_prio: i32) -> i32 {
+    if ps3_prio <= 100i32 { return THREAD_PRIORITY_TIME_CRITICAL }
+    if ps3_prio <= 500i32 { return THREAD_PRIORITY_HIGHEST }
+    if ps3_prio <= 900i32 { return THREAD_PRIORITY_ABOVE_NORMAL }
+    if ps3_prio <= 1500i32 { return THREAD_PRIORITY_NORMAL }
+    if ps3_prio <= 2200i32 { return THREAD_PRIORITY_BELOW_NORMAL }
+    if ps3_prio <= 2800i32 { return THREAD_PRIORITY_LOWEST }
+    THREAD_PRIORITY_IDLE
+}
+
+pub fn map_win32_to_ps3_priority(win_prio: i32) -> i32 {
+    if win_prio >= THREAD_PRIORITY_TIME_CRITICAL { return 50i32 }
+    if win_prio >= THREAD_PRIORITY_HIGHEST { return 400i32 }
+    if win_prio >= THREAD_PRIORITY_ABOVE_NORMAL { return 750i32 }
+    if win_prio == THREAD_PRIORITY_NORMAL { return 1000i32 }
+    if win_prio == THREAD_PRIORITY_BELOW_NORMAL { return 1800i32 }
+    if win_prio >= THREAD_PRIORITY_LOWEST { return 2500i32 }
+    3000i32
+}
+
+pub fn host_stack_meets_floor(host_stack_bytes: u64) -> bool {
+    host_stack_bytes >= HOST_STACK_FLOOR_BYTES
+}
+
+pub struct ThreadRegistry {
+    pub next_tid: u64
+    pub threads: Vec<ThreadMeta>
+}
+
+pub fn ThreadRegistry.new() -> ThreadRegistry {
+    ThreadRegistry {
+        next_tid: 1u64,
+        threads: [],
+    }
+}
+
+pub fn ThreadRegistry.register(
+    mut reg: ThreadRegistry,
+    name: str,
+    priority: i32,
+    stack_addr: u32,
+    stack_size: u32,
+    host_stack_size: u64,
+    entry_addr: u32,
+    arg: u64,
+    flags: u32,
+    is_main: bool,
+    created_ns: u64,
+) -> u64 {
+    let tid = reg.next_tid
+    reg.next_tid = reg.next_tid + 1u64
+    let initial_state = if (flags & CREATE_SUSPENDED) != 0u32 {
+        ThreadState.Suspended
+    } else if is_main {
+        ThreadState.Running
+    } else {
+        ThreadState.Created
+    }
+    let suspend_count = if (flags & CREATE_SUSPENDED) != 0u32 { 1u32 } else { 0u32 }
+    reg.threads.push(ThreadMeta {
+        tid,
+        name: name.clone(),
+        priority,
+        stack_addr,
+        stack_size,
+        host_stack_size,
+        entry_addr,
+        arg,
+        flags,
+        affinity_mask: 0xFFFFFFFFFFFFFFFFu64,
+        ideal_processor: 0u32,
+        suspend_count,
+        exit_code: 0i64,
+        state: initial_state,
+        is_main,
+        created_ns,
+        wait_object_id: 0u64,
+        wait_syscall: 0u32,
+    })
+    tid
+}
+
+priv fn find_thread_index(reg: ThreadRegistry, tid: u64) -> Option<u64> {
+    for i in 0u64..reg.threads.len() {
+        if reg.threads[i].tid == tid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ThreadRegistry.find_view(reg: ThreadRegistry, tid: u64) -> Option<view ThreadMeta> from { reg } {
+    let .Some(i) = find_thread_index(reg, tid) else { return .None }
+    .Some(reg.threads[i])
+}
+
+pub fn ThreadRegistry.set_state(mut reg: ThreadRegistry, tid: u64, state: ThreadState) -> bool {
+    let .Some(i) = find_thread_index(reg, tid) else { return false }
+    reg.threads[i].state = state
+    true
+}
+
+pub fn ThreadRegistry.set_wait_info(mut reg: ThreadRegistry, tid: u64, syscall_num: u32, wait_object_id: u64) -> bool {
+    let .Some(i) = find_thread_index(reg, tid) else { return false }
+    reg.threads[i].state = .Waiting
+    reg.threads[i].wait_syscall = syscall_num
+    reg.threads[i].wait_object_id = wait_object_id
+    true
+}
+
+pub fn ThreadRegistry.set_priority(mut reg: ThreadRegistry, tid: u64, prio: i32) -> bool {
+    let .Some(i) = find_thread_index(reg, tid) else { return false }
+    reg.threads[i].priority = prio
+    true
+}
+
+pub fn ThreadRegistry.set_affinity(mut reg: ThreadRegistry, tid: u64, mask: u64) -> Option<u64> {
+    let .Some(i) = find_thread_index(reg, tid) else { return .None }
+    let prev = reg.threads[i].affinity_mask
+    reg.threads[i].affinity_mask = mask
+    .Some(prev)
+}
+
+pub fn ThreadRegistry.suspend(mut reg: ThreadRegistry, tid: u64) -> Option<u32> {
+    let .Some(i) = find_thread_index(reg, tid) else { return .None }
+    let prev = reg.threads[i].suspend_count
+    reg.threads[i].suspend_count = prev + 1u32
+    reg.threads[i].state = .Suspended
+    .Some(prev)
+}
+
+pub fn ThreadRegistry.resume(mut reg: ThreadRegistry, tid: u64) -> Option<u32> {
+    let .Some(i) = find_thread_index(reg, tid) else { return .None }
+    let prev = reg.threads[i].suspend_count
+    if prev > 0u32 {
+        let next = prev - 1u32
+        reg.threads[i].suspend_count = next
+        if next == 0u32 && (reg.threads[i].state is .Suspended) {
+            reg.threads[i].state = .Running
+        }
+    }
+    .Some(prev)
+}
+
+pub fn ThreadRegistry.mark_exited(mut reg: ThreadRegistry, tid: u64, exit_code: i64) -> bool {
+    let .Some(i) = find_thread_index(reg, tid) else { return false }
+    reg.threads[i].exit_code = exit_code
+    reg.threads[i].state = .Exited
+    reg.threads[i].wait_syscall = 0u32
+    reg.threads[i].wait_object_id = 0u64
+    true
+}
+
+pub fn ThreadRegistry.unregister(mut reg: ThreadRegistry, tid: u64) -> bool {
+    let .Some(i) = find_thread_index(reg, tid) else { return false }
+    let _ = try reg.threads.remove(i)
+    true
+}
+
+pub fn ThreadRegistry.active_count(reg: ThreadRegistry) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..reg.threads.len() {
+        let st = reg.threads[i].state
+        if !(st is .Exited) && !(st is .Joined) {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+pub fn ThreadRegistry.count(reg: ThreadRegistry) -> u64 {
+    reg.threads.len()
+}

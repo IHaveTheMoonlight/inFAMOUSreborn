@@ -1,0 +1,977 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Platform Backend Selection (Linux native / Windows WASAPI / Headless ring)
+// ============================================================================
+
+pub fn backend_kind_for_target(os: std.os.Os) -> AudioBackendKind {
+    match os {
+        .Linux => .LinuxNative,
+        .Windows => .WindowsWasapi,
+        .MacOs | .Wasm => .HeadlessRing,
+    }
+}
+
+pub fn default_backend_kind() -> AudioBackendKind {
+    backend_kind_for_target(std.os.target())
+}
+
+pub fn backend_name(kind: AudioBackendKind) -> str {
+    match kind {
+        .HeadlessRing => "headless-ring",
+        .LinuxNative => "linux-native",
+        .WindowsWasapi => "windows-wasapi",
+    }
+}
+
+pub fn AudioBackendConfig.for_kind(kind: AudioBackendKind) -> AudioBackendConfig {
+    match kind {
+        .HeadlessRing => AudioBackendConfig {
+            kind: .HeadlessRing,
+            sample_rate: CELL_AUDIO_SAMPLE_RATE,
+            channels: 2u16,
+            block_frames: CELL_AUDIO_BLOCK_SAMPLES.to_u32(),
+            buffer_frames: (CELL_AUDIO_BLOCK_SAMPLES * 8u64).to_u32(),
+            autoconvert: false,
+            event_callback: false,
+            muted: false,
+        },
+        .LinuxNative => AudioBackendConfig {
+            kind: .LinuxNative,
+            sample_rate: CELL_AUDIO_SAMPLE_RATE,
+            channels: 2u16,
+            block_frames: CELL_AUDIO_BLOCK_SAMPLES.to_u32(),
+            buffer_frames: (CELL_AUDIO_BLOCK_SAMPLES * 4u64).to_u32(),
+            autoconvert: true,
+            event_callback: false,
+            muted: false,
+        },
+        .WindowsWasapi => AudioBackendConfig {
+            kind: .WindowsWasapi,
+            sample_rate: CELL_AUDIO_SAMPLE_RATE,
+            channels: 2u16,
+            block_frames: CELL_AUDIO_BLOCK_SAMPLES.to_u32(),
+            // 60 ms shared-mode buffer @ 48 kHz = 2880 frames (matches cellAudio.c v247)
+            buffer_frames: 2880u32,
+            autoconvert: true,
+            event_callback: true,
+            muted: false,
+        },
+    }
+}
+
+pub fn AudioBackendConfig.default_for_host() -> AudioBackendConfig {
+    AudioBackendConfig.for_kind(default_backend_kind())
+}
+
+// ============================================================================
+// Sample Utilities: Clipping, Downmixing, Sentinel Checks
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn apply_clip(x: f32, mode: ClipMode) -> (f32, bool) {
+    let v = if !std.f32.is_finite(x) { 0.0f32 } else { x }
+    match mode {
+        .HardClamp => {
+            if v > 1.0f32 {
+                return (1.0f32, true)
+            }
+            if v < -1.0f32 {
+                return (-1.0f32, true)
+            }
+            (v, false)
+        },
+        .SoftClip => {
+            let over = v > 1.0f32 || v < -1.0f32
+            (std.f32.tanh(v), over)
+        },
+    }
+}
+
+@inline
+pub fn downmix_8ch_frame(
+    fl: f32,
+    fr: f32,
+    center: f32,
+    lfe: f32,
+    rl: f32,
+    rr: f32,
+    sl: f32,
+    sr: f32,
+    profile: DownmixProfile,
+) -> (f32, f32) {
+    let c_coeff = match profile {
+        .Itu71 => ITU_COEFF_CENTER,
+        .LegacyCellAudio => LEGACY_COEFF_CENTER,
+    }
+    let lfe_coeff = match profile {
+        .Itu71 => ITU_COEFF_LFE,
+        .LegacyCellAudio => LEGACY_COEFF_LFE,
+    }
+    let r_coeff = match profile {
+        .Itu71 => ITU_COEFF_REAR,
+        .LegacyCellAudio => LEGACY_COEFF_REAR,
+    }
+    let s_coeff = match profile {
+        .Itu71 => ITU_COEFF_SIDE,
+        .LegacyCellAudio => LEGACY_COEFF_SIDE,
+    }
+    let c_mix = center * c_coeff + lfe * lfe_coeff
+    let left = fl + c_mix + rl * r_coeff + sl * s_coeff
+    let right = fr + c_mix + rr * r_coeff + sr * s_coeff
+    (left, right)
+}
+
+// ============================================================================
+// SIMD (std.simd.f32x4) Zero-Allocation Mixing, Gain & Clamping Kernels
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn sanitize_clamp_f32x4(v: simd<f32, 4>, vzero: simd<f32, 4>, vlo: simd<f32, 4>, vhi: simd<f32, 4>) -> (simd<f32, 4>, u64) {
+    // Finite iff (v - v) == 0.0 (NaN - NaN = NaN, Inf - Inf = NaN -> false).
+    // Preserves -0.0 and +0.0 identically while zeroing NaN and +/-Inf.
+    let vdiff = std.simd.f32x4.sub(v, v)
+    let clean = std.simd.f32x4.select(vdiff == vzero, v, vzero)
+    let clamped = std.simd.f32x4.min(std.simd.f32x4.max(clean, vlo), vhi)
+    let mask = std.simd.boolx4.bitmask(clamped != clean)
+    (clamped, std.u32.popcount(mask).to_u64())
+}
+
+// Accumulate `acc[i] = fma(src[i], gain, acc[i])` 4 floats per iteration, zero allocations.
+@overflow(wrap)
+pub fn mix_add_scaled_f32x4(mut acc: [f32], src: [f32], gain: f32) {
+    let n = if acc.len() < src.len() { acc.len() } else { src.len() }
+    if n == 0u64 || gain == 0.0f32 {
+        return
+    }
+    let vg = std.simd.f32x4.splat(gain)
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let va = std.simd.f32x4.load_slice(acc, i)
+        let vs = std.simd.f32x4.load_slice(src, i)
+        let vr = std.simd.f32x4.fma(vs, vg, va)
+        std.simd.f32x4.store_slice(vr, mut acc, i)
+        i = i + 4u64
+    }
+    while i < n {
+        acc[i] = std.f32.fma(src[i], gain, acc[i])
+        i = i + 1u64
+    }
+}
+
+// Apply constant gain and hard clamp [-1.0, 1.0] (with non-finite -> 0.0), 4 floats per iter.
+@overflow(wrap)
+pub fn apply_gain_clamp_f32x4(mut dst: [f32], src: [f32], gain: f32) -> u64 {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let vg = std.simd.f32x4.splat(gain)
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let vs = std.simd.f32x4.load_slice(src, i)
+        let scaled = std.simd.f32x4.mul(vs, vg)
+        let (clamped, cnt) = sanitize_clamp_f32x4(scaled, vzero, vlo, vhi)
+        std.simd.f32x4.store_slice(clamped, mut dst, i)
+        clipped = clipped + cnt
+        i = i + 4u64
+    }
+    while i < n {
+        let (c, did_clip) = apply_clip(src[i] * gain, .HardClamp)
+        dst[i] = c
+        if did_clip {
+            clipped = clipped + 1u64
+        }
+        i = i + 1u64
+    }
+    clipped
+}
+
+// Hard-clamp `buf` in-place to [-1.0, 1.0] (non-finite -> 0.0), returning clipped sample count.
+@overflow(wrap)
+pub fn clamp_hard_f32x4(mut buf: [f32]) -> u64 {
+    let n = buf.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let v = std.simd.f32x4.load_slice(buf, i)
+        let (clamped, cnt) = sanitize_clamp_f32x4(v, vzero, vlo, vhi)
+        std.simd.f32x4.store_slice(clamped, mut buf, i)
+        clipped = clipped + cnt
+        i = i + 4u64
+    }
+    while i < n {
+        let (c, did_clip) = apply_clip(buf[i], .HardClamp)
+        buf[i] = c
+        if did_clip {
+            clipped = clipped + 1u64
+        }
+        i = i + 1u64
+    }
+    clipped
+}
+
+// Apply a click-free linear stereo gain ramp `start_gain -> end_gain` across `dst.len() / 2` frames.
+@overflow(wrap)
+pub fn apply_stereo_gain_ramp_f32x4(mut dst: [f32], src: [f32], start_gain: f32, end_gain: f32) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let n_frames = n / 2u64
+    if n_frames == 0u64 {
+        return
+    }
+    if start_gain == end_gain {
+        let vg = std.simd.f32x4.splat(end_gain)
+        let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+        let i: u64 = 0u64
+        while i < end4 {
+            let vs = std.simd.f32x4.load_slice(src, i)
+            std.simd.f32x4.store_slice(std.simd.f32x4.mul(vs, vg), mut dst, i)
+            i = i + 4u64
+        }
+        while i < n {
+            dst[i] = src[i] * end_gain
+            i = i + 1u64
+        }
+        return
+    }
+    let delta = end_gain - start_gain
+    let inv_n = 1.0f32 / n_frames.to_f32()
+    let step = delta * inv_n
+    let step2 = step * 2.0f32
+    let vstep = std.simd.f32x4.splat(step2)
+    let vg = std.simd.f32x4.from_array([
+        start_gain + step,
+        start_gain + step,
+        start_gain + step2,
+        start_gain + step2,
+    ])
+    let n2 = n_frames * 2u64
+    let end4 = n2 & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let vs = std.simd.f32x4.load_slice(src, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(vs, vg), mut dst, i)
+        vg = std.simd.f32x4.add(vg, vstep)
+        i = i + 4u64
+    }
+    let f = i / 2u64
+    while f < n_frames {
+        let t = (f + 1u64).to_f32() * inv_n
+        let g = std.f32.fma(delta, t, start_gain)
+        dst[f * 2u64] = src[f * 2u64] * g
+        dst[f * 2u64 + 1u64] = src[f * 2u64 + 1u64] * g
+        f = f + 1u64
+    }
+}
+
+// Downmix an interleaved 8-channel block to stereo with gain, 2 stereo frames (4 floats) per iter.
+@overflow(wrap)
+pub fn downmix_8ch_block_f32x4(
+    mut out_stereo: [f32],
+    src_8ch: [f32],
+    n_frames: u64,
+    profile: DownmixProfile,
+    gain: f32,
+) {
+    let max_out = out_stereo.len() / 2u64
+    let max_in = src_8ch.len() / 8u64
+    let frames = if n_frames < max_out { n_frames } else { max_out }
+    let total = if frames < max_in { frames } else { max_in }
+    if total == 0u64 {
+        return
+    }
+    let c_coeff = match profile {
+        .Itu71 => ITU_COEFF_CENTER,
+        .LegacyCellAudio => LEGACY_COEFF_CENTER,
+    }
+    let lfe_coeff = match profile {
+        .Itu71 => ITU_COEFF_LFE,
+        .LegacyCellAudio => LEGACY_COEFF_LFE,
+    }
+    let r_coeff = match profile {
+        .Itu71 => ITU_COEFF_REAR,
+        .LegacyCellAudio => LEGACY_COEFF_REAR,
+    }
+    let s_coeff = match profile {
+        .Itu71 => ITU_COEFF_SIDE,
+        .LegacyCellAudio => LEGACY_COEFF_SIDE,
+    }
+    let vg = std.simd.f32x4.splat(gain)
+    let end2 = total & 0xFFFFFFFFFFFFFFFEu64
+    let f: u64 = 0u64
+    while f < end2 {
+        let base0 = f * 8u64
+        let base1 = base0 + 8u64
+        let (l0, r0) = downmix_8ch_frame(
+            src_8ch[base0], src_8ch[base0 + 1u64], src_8ch[base0 + 2u64], src_8ch[base0 + 3u64],
+            src_8ch[base0 + 4u64], src_8ch[base0 + 5u64], src_8ch[base0 + 6u64], src_8ch[base0 + 7u64],
+            profile,
+        )
+        let (l1, r1) = downmix_8ch_frame(
+            src_8ch[base1], src_8ch[base1 + 1u64], src_8ch[base1 + 2u64], src_8ch[base1 + 3u64],
+            src_8ch[base1 + 4u64], src_8ch[base1 + 5u64], src_8ch[base1 + 6u64], src_8ch[base1 + 7u64],
+            profile,
+        )
+        let v = std.simd.f32x4.mul(std.simd.f32x4.from_array([l0, r0, l1, r1]), vg)
+        std.simd.f32x4.store_slice(v, mut out_stereo, f * 2u64)
+        f = f + 2u64
+    }
+    if f < total {
+        let base = f * 8u64
+        let c_mix = std.f32.fma(src_8ch[base + 2u64], c_coeff, src_8ch[base + 3u64] * lfe_coeff)
+        let l = std.f32.fma(src_8ch[base + 6u64], s_coeff, std.f32.fma(src_8ch[base + 4u64], r_coeff, src_8ch[base] + c_mix))
+        let r = std.f32.fma(src_8ch[base + 7u64], s_coeff, std.f32.fma(src_8ch[base + 5u64], r_coeff, src_8ch[base + 1u64] + c_mix))
+        out_stereo[f * 2u64] = l * gain
+        out_stereo[f * 2u64 + 1u64] = r * gain
+    }
+}
+
+// Single-pass 8-port SIMD mixer with FMA accumulation, non-finite sanitization, and [-1.0, 1.0] hard clamp.
+// Zero heap allocations. Returns count of clipped samples.
+@overflow(wrap)
+pub fn mix_8port_block_f32x4(
+    mut out: [f32],
+    p0: [f32], g0: f32,
+    p1: [f32], g1: f32,
+    p2: [f32], g2: f32,
+    p3: [f32], g3: f32,
+    p4: [f32], g4: f32,
+    p5: [f32], g5: f32,
+    p6: [f32], g6: f32,
+    p7: [f32], g7: f32,
+) -> u64 {
+    let n = out.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+
+    let a0 = g0 != 0.0f32 && p0.len() >= n
+    let a1 = g1 != 0.0f32 && p1.len() >= n
+    let a2 = g2 != 0.0f32 && p2.len() >= n
+    let a3 = g3 != 0.0f32 && p3.len() >= n
+    let a4 = g4 != 0.0f32 && p4.len() >= n
+    let a5 = g5 != 0.0f32 && p5.len() >= n
+    let a6 = g6 != 0.0f32 && p6.len() >= n
+    let a7 = g7 != 0.0f32 && p7.len() >= n
+
+    let vg0 = std.simd.f32x4.splat(g0)
+    let vg1 = std.simd.f32x4.splat(g1)
+    let vg2 = std.simd.f32x4.splat(g2)
+    let vg3 = std.simd.f32x4.splat(g3)
+    let vg4 = std.simd.f32x4.splat(g4)
+    let vg5 = std.simd.f32x4.splat(g5)
+    let vg6 = std.simd.f32x4.splat(g6)
+    let vg7 = std.simd.f32x4.splat(g7)
+
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let acc = vzero
+        if a0 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p0, i), vg0, acc) }
+        if a1 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p1, i), vg1, acc) }
+        if a2 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p2, i), vg2, acc) }
+        if a3 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p3, i), vg3, acc) }
+        if a4 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p4, i), vg4, acc) }
+        if a5 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p5, i), vg5, acc) }
+        if a6 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p6, i), vg6, acc) }
+        if a7 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p7, i), vg7, acc) }
+        let (clamped, cnt) = sanitize_clamp_f32x4(acc, vzero, vlo, vhi)
+        std.simd.f32x4.store_slice(clamped, mut out, i)
+        clipped = clipped + cnt
+        i = i + 4u64
+    }
+    while i < n {
+        let s: f32 = 0.0f32
+        if a0 { s = std.f32.fma(p0[i], g0, s) }
+        if a1 { s = std.f32.fma(p1[i], g1, s) }
+        if a2 { s = std.f32.fma(p2[i], g2, s) }
+        if a3 { s = std.f32.fma(p3[i], g3, s) }
+        if a4 { s = std.f32.fma(p4[i], g4, s) }
+        if a5 { s = std.f32.fma(p5[i], g5, s) }
+        if a6 { s = std.f32.fma(p6[i], g6, s) }
+        if a7 { s = std.f32.fma(p7[i], g7, s) }
+        let (c, did_clip) = apply_clip(s, .HardClamp)
+        out[i] = c
+        if did_clip {
+            clipped = clipped + 1u64
+        }
+        i = i + 1u64
+    }
+    clipped
+}
+
+@inline
+@overflow(wrap)
+pub fn block_consume_index(read_index: u64, n_block: u64, lag_blocks: u64) -> u64 {
+    let nblk = if n_block == 0u64 { 1u64 } else { n_block }
+    let lag = lag_blocks % nblk
+    (read_index + nblk - lag) % nblk
+}
+
+@overflow(wrap)
+pub fn guest_block_is_empty(vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64) -> bool {
+    let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let ea = block_ea + (i * 4u64).to_u32()
+        let b0 = vm.read_u32(ea)
+        let b1 = vm.read_u32(ea + 4u32)
+        let b2 = vm.read_u32(ea + 8u32)
+        let b3 = vm.read_u32(ea + 12u32)
+        if ((b0 | b1 | b2 | b3) & 0x7FFFFFFFu32) != 0u32 {
+            return false
+        }
+        i = i + 4u64
+    }
+    while i < n_floats {
+        let bits = vm.read_u32(block_ea + (i * 4u64).to_u32())
+        if (bits & 0x7FFFFFFFu32) != 0u32 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn guest_block_is_unwritten(vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64) -> bool {
+    let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let ea = block_ea + (i * 4u64).to_u32()
+        let b0 = vm.read_u32(ea)
+        let b1 = vm.read_u32(ea + 4u32)
+        let b2 = vm.read_u32(ea + 8u32)
+        let b3 = vm.read_u32(ea + 12u32)
+        if b0 != AUDIO_SENTINEL_NEG_ZERO_BITS
+            || b1 != AUDIO_SENTINEL_NEG_ZERO_BITS
+            || b2 != AUDIO_SENTINEL_NEG_ZERO_BITS
+            || b3 != AUDIO_SENTINEL_NEG_ZERO_BITS
+        {
+            return false
+        }
+        i = i + 4u64
+    }
+    while i < n_floats {
+        let bits = vm.read_u32(block_ea + (i * 4u64).to_u32())
+        if bits != AUDIO_SENTINEL_NEG_ZERO_BITS {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn guest_block_clear(mut vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64, use_sentinel: bool) {
+    let fill = if use_sentinel { AUDIO_SENTINEL_NEG_ZERO_BITS } else { 0u32 }
+    let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let ea = block_ea + (i * 4u64).to_u32()
+        vm.write_u32(ea, fill)
+        vm.write_u32(ea + 4u32, fill)
+        vm.write_u32(ea + 8u32, fill)
+        vm.write_u32(ea + 12u32, fill)
+        i = i + 4u64
+    }
+    while i < n_floats {
+        vm.write_u32(block_ea + (i * 4u64).to_u32(), fill)
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// Packet Loss Concealment (PLC modes 1, 2, 3 from cellAudio.c v145..v147)
+// ============================================================================
+
+@inline
+priv fn plc3_gain(t: f32) -> f32 {
+    if t < 2.0f32 {
+        1.0f32
+    } else if t >= 3.0f32 {
+        0.0f32
+    } else {
+        3.0f32 - t
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn plc_wrap_pos(pos: u64, lp: u64) -> u64 {
+    let p = pos
+    while p >= lp {
+        p = p - lp
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn plc_find_best_lag(hist: [f32], hn: u64, min_lp: u64, max_lp: u64, tw: u64) -> u64 {
+    let et: f64 = 0.0f64
+    let base_a = (hn - tw) * 2u64
+    let tw2 = tw * 2u64
+    let i: u64 = 0u64
+    let end4 = tw2 & 0xFFFFFFFFFFFFFFFCu64
+    while i < end4 {
+        let a0 = hist[base_a + i].to_f64()
+        let a1 = hist[base_a + i + 1u64].to_f64()
+        let a2 = hist[base_a + i + 2u64].to_f64()
+        let a3 = hist[base_a + i + 3u64].to_f64()
+        et = std.f64.fma(a0, a0, et)
+        et = std.f64.fma(a1, a1, et)
+        et = std.f64.fma(a2, a2, et)
+        et = std.f64.fma(a3, a3, et)
+        i = i + 4u64
+    }
+    while i < tw2 {
+        let a = hist[base_a + i].to_f64()
+        et = std.f64.fma(a, a, et)
+        i = i + 1u64
+    }
+    let best_c: f32 = -2.0f32
+    let best_l: u64 = max_lp
+    let lp = min_lp
+    while lp <= max_lp {
+        let c: f64 = 0.0f64
+        let e: f64 = 0.0f64
+        let base_b = (hn - tw - lp) * 2u64
+        let j: u64 = 0u64
+        while j < end4 {
+            let a0 = hist[base_a + j].to_f64()
+            let a1 = hist[base_a + j + 1u64].to_f64()
+            let a2 = hist[base_a + j + 2u64].to_f64()
+            let a3 = hist[base_a + j + 3u64].to_f64()
+            let b0 = hist[base_b + j].to_f64()
+            let b1 = hist[base_b + j + 1u64].to_f64()
+            let b2 = hist[base_b + j + 2u64].to_f64()
+            let b3 = hist[base_b + j + 3u64].to_f64()
+            c = std.f64.fma(a0, b0, std.f64.fma(a1, b1, std.f64.fma(a2, b2, std.f64.fma(a3, b3, c))))
+            e = std.f64.fma(b0, b0, std.f64.fma(b1, b1, std.f64.fma(b2, b2, std.f64.fma(b3, b3, e))))
+            j = j + 4u64
+        }
+        while j < tw2 {
+            let a = hist[base_a + j].to_f64()
+            let b = hist[base_b + j].to_f64()
+            c = std.f64.fma(a, b, c)
+            e = std.f64.fma(b, b, e)
+            j = j + 1u64
+        }
+        let nc: f32 = if e > 0.000000000001f64 && et > 0.000000000001f64 {
+            (c / std.f64.sqrt(e * et)).to_f32()
+        } else {
+            0.0f32
+        }
+        if nc > best_c {
+            best_c = nc
+            best_l = lp
+        }
+        lp = lp + 1u64
+    }
+    best_l
+}
+
+@overflow(wrap)
+priv fn plc_push_history(mut plc: PlcPortState, block: [f32]) {
+    let ns = CELL_AUDIO_BLOCK_SAMPLES
+    let hn = AUDIO_PLC_HIST_BLOCKS * ns
+    let ns2 = ns * 2u64
+    let keep = (hn - ns) * 2u64
+    let h = plc.history.view_of_mut()
+    std.slice.copy_within(mut h, 0u64, ns2, keep)
+    std.slice.copy_from(mut h[keep..keep + ns2], block[0u64..ns2])
+    plc.has_history = true
+}
+
+pub fn apply_plc(
+    mut plc: PlcPortState,
+    mut block: Vec<f32>,
+    mode: PlcMode,
+    is_hole: bool,
+    blk_empty: bool,
+) -> (bool, bool) {
+    if mode is .Off {
+        return (false, false)
+    }
+    let ns = CELL_AUDIO_BLOCK_SAMPLES
+    let hn = AUDIO_PLC_HIST_BLOCKS * ns
+    let concealed = false
+    let faded_in = false
+
+    if is_hole {
+        let k = plc.run_blocks
+        match mode {
+            .Off => {},
+            .BlockRepeat => {
+                let tw: u64 = 64u64
+                let xf: u64 = 128u64
+                if k == 0u32 && plc.has_history {
+                    let best_l = plc_find_best_lag(plc.history.view_of(), hn, ns + xf, hn - tw, tw)
+                    plc.period_len = best_l
+                    plc.replay_pos = 0u64
+                    let last_idx = (hn - 1u64) * 2u64
+                    let join_idx = (hn - best_l - 1u64) * 2u64
+                    plc.dc_l = plc.history[last_idx] - plc.history[join_idx]
+                    plc.dc_r = plc.history[last_idx + 1u64] - plc.history[join_idx + 1u64]
+                    concealed = true
+                }
+                if plc.has_history && plc.period_len > 0u64 {
+                    let lp = plc.period_len
+                    for s in 0u64..ns {
+                        let pos = plc.replay_pos + s
+                        let src = hn - lp + pos
+                        while src >= hn {
+                            src = src - lp
+                        }
+                        let g = plc3_gain(k.to_f32() + s.to_f32() / ns.to_f32())
+                        let d0: f32 = 0.0f32
+                        let d1: f32 = 0.0f32
+                        if pos < 32u64 {
+                            let w = 1.0f32 - pos.to_f32() / 32.0f32
+                            d0 = plc.dc_l * w
+                            d1 = plc.dc_r * w
+                        }
+                        block[s * 2u64] = (plc.history[src * 2u64] + d0) * g
+                        block[s * 2u64 + 1u64] = (plc.history[src * 2u64 + 1u64] + d1) * g
+                    }
+                    plc.replay_pos = plc.replay_pos + ns
+                }
+            },
+            .PitchLoop => {
+                if k == 0u32 && plc.has_history {
+                    let best_l = plc_find_best_lag(plc.history.view_of(), hn, 40u64, 448u64, 64u64)
+                    plc.period_len = if best_l == 0u64 { ns } else { best_l }
+                    plc.replay_pos = 0u64
+                    concealed = true
+                }
+                if plc.has_history && plc.period_len > 0u64 {
+                    let lp = plc.period_len
+                    for s in 0u64..ns {
+                        let t = k.to_f32() + s.to_f32() / ns.to_f32()
+                        let g: f32 = if t < 2.0f32 {
+                            1.0f32
+                        } else if t >= 6.0f32 {
+                            0.0f32
+                        } else {
+                            1.0f32 - (t - 2.0f32) / 4.0f32
+                        }
+                        let src = hn - lp + (plc.replay_pos % lp)
+                        block[s * 2u64] = plc.history[src * 2u64] * g
+                        block[s * 2u64 + 1u64] = plc.history[src * 2u64 + 1u64] * g
+                        plc.replay_pos = plc.replay_pos + 1u64
+                    }
+                }
+            },
+            .ReverseFade => {
+                if k == 0u32 && plc.has_history {
+                    let last_base = (hn - ns) * 2u64
+                    for s in 0u64..ns {
+                        let g = 1.0f32 - (s + 1u64).to_f32() / ns.to_f32()
+                        let rev = (ns - 1u64 - s) * 2u64
+                        block[s * 2u64] = plc.history[last_base + rev] * g
+                        block[s * 2u64 + 1u64] = plc.history[last_base + rev + 1u64] * g
+                    }
+                    concealed = true
+                }
+            },
+        }
+        plc.run_blocks = plc.run_blocks + 1u32
+    } else if !blk_empty || plc.run_blocks > 0u32 {
+        if plc.run_blocks > 0u32 {
+            let lp = plc.period_len
+            let t0 = plc.run_blocks.to_f32()
+            match mode {
+                .Off => {},
+                .BlockRepeat => {
+                    let xf: u64 = 128u64
+                    for s in 0u64..xf {
+                        let phase = std.f64.PI * (s.to_f64() + 0.5f64) / xf.to_f64()
+                        let a = (0.5f64 - 0.5f64 * std.f64.cos(phase)).to_f32()
+                        let c0: f32 = 0.0f32
+                        let c1: f32 = 0.0f32
+                        if plc.has_history && lp > 0u64 {
+                            let src = hn - lp + plc.replay_pos + s
+                            while src >= hn {
+                                src = src - lp
+                            }
+                            let g = plc3_gain(t0 + s.to_f32() / ns.to_f32())
+                            c0 = plc.history[src * 2u64] * g
+                            c1 = plc.history[src * 2u64 + 1u64] * g
+                        }
+                        block[s * 2u64] = block[s * 2u64] * a + c0 * (1.0f32 - a)
+                        block[s * 2u64 + 1u64] = block[s * 2u64 + 1u64] * a + c1 * (1.0f32 - a)
+                    }
+                },
+                .PitchLoop => {
+                    let xf: u64 = 96u64
+                    for s in 0u64..xf {
+                        let a = (s + 1u64).to_f32() / (xf + 1u64).to_f32()
+                        let c0: f32 = 0.0f32
+                        let c1: f32 = 0.0f32
+                        if plc.has_history && lp > 0u64 {
+                            let t = t0 + s.to_f32() / ns.to_f32()
+                            let g: f32 = if t < 2.0f32 {
+                                1.0f32
+                            } else if t >= 6.0f32 {
+                                0.0f32
+                            } else {
+                                1.0f32 - (t - 2.0f32) / 4.0f32
+                            }
+                            let src = hn - lp + ((plc.replay_pos + s) % lp)
+                            c0 = plc.history[src * 2u64] * g
+                            c1 = plc.history[src * 2u64 + 1u64] * g
+                        }
+                        block[s * 2u64] = block[s * 2u64] * a + c0 * (1.0f32 - a)
+                        block[s * 2u64 + 1u64] = block[s * 2u64 + 1u64] * a + c1 * (1.0f32 - a)
+                    }
+                },
+                .ReverseFade => {
+                    for s in 0u64..64u64 {
+                        let g = (s + 1u64).to_f32() / 64.0f32
+                        block[s * 2u64] = block[s * 2u64] * g
+                        block[s * 2u64 + 1u64] = block[s * 2u64 + 1u64] * g
+                    }
+                },
+            }
+            faded_in = true
+        }
+        plc.run_blocks = 0u32
+        plc_push_history(mut plc, block.view_of())
+    }
+    (concealed, faded_in)
+}
+
+// ============================================================================
+// WSOLA Queue-Driven Time Stretcher (from cellAudio.c v148)
+// ============================================================================
+
+pub fn WsolaStretchState.new() -> WsolaStretchState {
+    let cap = AUDIO_STRETCH_INCAP * 2u64
+    let input = Vec.with_capacity<f32>(cap)
+    for _i in 0u64..cap {
+        input.push(0.0f32)
+    }
+    let out_len = CELL_AUDIO_BLOCK_SAMPLES * 2u64
+    let out_block = Vec.with_capacity<f32>(out_len)
+    for _i in 0u64..out_len {
+        out_block.push(0.0f32)
+    }
+    WsolaStretchState {
+        enabled: false,
+        max_ratio: 1.5f32,
+        lo_frames: 12u64 * CELL_AUDIO_BLOCK_SAMPLES,
+        min_frames: 3u64 * CELL_AUDIO_BLOCK_SAMPLES,
+        input,
+        base_frame: 0i64,
+        len_frames: 0u64,
+        tail_frame: 0i64,
+        out_block,
+        out_count: 0u64,
+        steps: 0u64,
+        stretched_steps: 0u64,
+        added_frames: 0u64,
+        ratio_sum: 0.0f64,
+        ratio_max: 1.0f32,
+    }
+}
+
+pub fn WsolaStretchState.reset(mut st: WsolaStretchState) {
+    st.base_frame = 0i64
+    st.len_frames = 0u64
+    st.tail_frame = 0i64
+    st.out_count = 0u64
+    st.steps = 0u64
+    st.stretched_steps = 0u64
+    st.added_frames = 0u64
+    st.ratio_sum = 0.0f64
+    st.ratio_max = 1.0f32
+}
+
+@overflow(wrap)
+priv fn wsola_emit_frames(mut st: WsolaStretchState, mut ring: AudioRingBuffer, frames: [f32], n_frames: u64) {
+    let ns = CELL_AUDIO_BLOCK_SAMPLES
+    let off: u64 = 0u64
+    let rem = n_frames
+    while rem > 0u64 {
+        let space = ns - st.out_count
+        let take = if space < rem { space } else { rem }
+        let dst_off = st.out_count * 2u64
+        let src_off = off * 2u64
+        let cnt = take * 2u64
+        let out_slice = st.out_block.view_of_mut()
+        let _ = std.slice.copy_from(mut out_slice[dst_off..dst_off + cnt], frames[src_off..src_off + cnt])
+        st.out_count = st.out_count + take
+        off = off + take
+        rem = rem - take
+        if st.out_count == ns {
+            let _ = ring.push_interleaved(st.out_block.view_of())
+            st.out_count = 0u64
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn WsolaStretchState.push_block(
+    mut st: WsolaStretchState,
+    mut ring: AudioRingBuffer,
+    blk: [f32],
+    queued_frames: u64,
+    allow_stretch: bool,
+) {
+    let ns = CELL_AUDIO_BLOCK_SAMPLES
+    let hs = AUDIO_STRETCH_HS
+    let ov = AUDIO_STRETCH_OV
+    let seek = AUDIO_STRETCH_SEEK
+
+    if st.len_frames + ns > AUDIO_STRETCH_INCAP {
+        let start = (st.tail_frame - st.base_frame).to_u64()
+        let end_rel = st.len_frames
+        if end_rel > start {
+            let count = end_rel - start
+            wsola_emit_frames(mut st, mut ring, st.input.view_of()[start * 2u64..end_rel * 2u64], count)
+        }
+        st.base_frame = st.base_frame + st.len_frames.to_i64()
+        st.len_frames = 0u64
+        st.tail_frame = st.base_frame
+    }
+
+    let base_dst = st.len_frames * 2u64
+    let ns2 = ns * 2u64
+    let in_mut = st.input.view_of_mut()
+    let _ = std.slice.copy_from(mut in_mut[base_dst..base_dst + ns2], blk[0u64..ns2])
+    st.len_frames = st.len_frames + ns
+
+    let q_cur = queued_frames
+    let rmax = std.f32.clamp(st.max_ratio, 1.0f32, 1.5f32)
+    while (st.tail_frame + (hs + ov).to_i64()) <= (st.base_frame + st.len_frames.to_i64()) {
+        let qe = q_cur + st.out_count
+        let r: f32 = 1.0f32
+        if allow_stretch && rmax > 1.0f32 && qe < st.lo_frames && st.lo_frames > st.min_frames {
+            let raw_f = (st.lo_frames - qe).to_f32() / (st.lo_frames - st.min_frames).to_f32()
+            let f = if raw_f > 1.0f32 { 1.0f32 } else { raw_f }
+            r = 1.0f32 + (rmax - 1.0f32) * f
+            if r < 1.02f32 {
+                r = 1.0f32
+            }
+        }
+        let chosen_q = st.tail_frame
+        if r > 1.0f32 {
+            let ha = (hs.to_f32() / r + 0.5f32).to_i64()
+            let nom = st.tail_frame - hs.to_i64() + ha
+            let gap = hs.to_i64() - ha
+            let lo_q = nom - seek.to_i64()
+            if lo_q < st.base_frame {
+                lo_q = st.base_frame
+            }
+            let half_gap = gap / 2i64
+            let hi_off = if half_gap < seek.to_i64() { half_gap } else { seek.to_i64() }
+            let hi_q = nom + hi_off
+            if hi_q >= lo_q {
+                let t_off = (st.tail_frame - st.base_frame).to_u64() * 2u64
+                let et: f64 = 0.0f64
+                let idx: u64 = 0u64
+                while idx < ov {
+                    let t0 = st.input[t_off + idx * 2u64].to_f64()
+                    let t1 = st.input[t_off + idx * 2u64 + 1u64].to_f64()
+                    et = std.f64.fma(t0, t0, std.f64.fma(t1, t1, et))
+                    idx = idx + 2u64
+                }
+                let best_c: f32 = -2.0f32
+                let best_q = hi_q
+                let cand = lo_q
+                while cand <= hi_q {
+                    let s_off = (cand - st.base_frame).to_u64() * 2u64
+                    let xc: f64 = 0.0f64
+                    let es: f64 = 0.0f64
+                    let j: u64 = 0u64
+                    while j < ov {
+                        let t0 = st.input[t_off + j * 2u64].to_f64()
+                        let t1 = st.input[t_off + j * 2u64 + 1u64].to_f64()
+                        let s0 = st.input[s_off + j * 2u64].to_f64()
+                        let s1 = st.input[s_off + j * 2u64 + 1u64].to_f64()
+                        xc = std.f64.fma(t0, s0, std.f64.fma(t1, s1, xc))
+                        es = std.f64.fma(s0, s0, std.f64.fma(s1, s1, es))
+                        j = j + 2u64
+                    }
+                    let nc: f32 = if es > 0.000000000001f64 && et > 0.000000000001f64 {
+                        (xc / std.f64.sqrt(es * et)).to_f32()
+                    } else {
+                        0.0f32
+                    }
+                    if nc > best_c {
+                        best_c = nc
+                        best_q = cand
+                    }
+                    cand = cand + 1i64
+                }
+                chosen_q = best_q
+            }
+        }
+
+        let q_rel = (chosen_q - st.base_frame).to_u64()
+        if chosen_q == st.tail_frame {
+            let s0 = q_rel * 2u64
+            wsola_emit_frames(mut st, mut ring, st.input.view_of()[s0..s0 + hs * 2u64], hs)
+        } else {
+            let t_rel = (st.tail_frame - st.base_frame).to_u64()
+            let xfade_chunk: [f32; 64] = [0.0f32; 64]
+            let pos: u64 = 0u64
+            let inv_ov = 1.0f64 / ov.to_f64()
+            while pos < ov {
+                let chunk_n = if ov - pos < 32u64 { ov - pos } else { 32u64 }
+                for k in 0u64..chunk_n {
+                    let i = pos + k
+                    let phase = std.f64.PI * (i.to_f64() + 0.5f64) * inv_ov
+                    let w = (0.5f64 - 0.5f64 * std.f64.cos(phase)).to_f32()
+                    let omw = 1.0f32 - w
+                    let t0 = st.input[(t_rel + i) * 2u64]
+                    let t1 = st.input[(t_rel + i) * 2u64 + 1u64]
+                    let s0 = st.input[(q_rel + i) * 2u64]
+                    let s1 = st.input[(q_rel + i) * 2u64 + 1u64]
+                    xfade_chunk[k * 2u64] = std.f32.fma(s0, w, t0 * omw)
+                    xfade_chunk[k * 2u64 + 1u64] = std.f32.fma(s1, w, t1 * omw)
+                }
+                wsola_emit_frames(mut st, mut ring, xfade_chunk[0u64..chunk_n * 2u64], chunk_n)
+                pos = pos + chunk_n
+            }
+            if hs > ov {
+                let tail_start = (q_rel + ov) * 2u64
+                let tail_frames = hs - ov
+                wsola_emit_frames(mut st, mut ring, st.input.view_of()[tail_start..tail_start + tail_frames * 2u64], tail_frames)
+            }
+            st.stretched_steps = st.stretched_steps + 1u64
+            if st.tail_frame > chosen_q {
+                st.added_frames = st.added_frames + (st.tail_frame - chosen_q).to_u64()
+            }
+        }
+        st.steps = st.steps + 1u64
+        st.ratio_sum = st.ratio_sum + r.to_f64()
+        if r > st.ratio_max {
+            st.ratio_max = r
+        }
+        q_cur = q_cur + hs
+        st.tail_frame = chosen_q + hs.to_i64()
+
+        if chosen_q > st.base_frame {
+            let drop = (chosen_q - st.base_frame).to_u64()
+            let remain = (st.len_frames - drop) * 2u64
+            let in_buf = st.input.view_of_mut()
+            std.slice.copy_within(mut in_buf, 0u64, drop * 2u64, remain)
+            st.base_frame = chosen_q
+            st.len_frames = st.len_frames - drop
+        }
+    }
+}

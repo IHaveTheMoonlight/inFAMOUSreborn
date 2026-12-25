@@ -1,0 +1,307 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// cellMic HLE State Machine (faithfully mirrors cellMic.c + optional virtual mic)
+// ============================================================================
+
+priv fn mic_empty_device() -> MicDeviceSlot {
+    MicDeviceSlot {
+        attached: false,
+        open: false,
+        started: false,
+        sample_rate: 0u32,
+        channels: 0u32,
+        dev_type: CELL_MIC_TYPE_UNKNOWN,
+        signal_state: 0i32,
+        signal_attr: [0u32; 8],
+        guid: 0u64,
+        capture_buf: [],
+        capture_pos: 0u64,
+    }
+}
+
+pub fn MicState.new() -> MicState {
+    let devs = Vec.with_capacity<MicDeviceSlot>(CELL_MIC_MAX_DEVICES)
+    for _i in 0u64..CELL_MIC_MAX_DEVICES {
+        devs.push(mic_empty_device())
+    }
+    MicState {
+        initialized: false,
+        devices: devs,
+        notify_callback_addr: 0u32,
+        notify_callback_arg: 0u32,
+    }
+}
+
+priv fn mic_valid_dev(dev_num: i32) -> bool {
+    dev_num >= 0i32 && dev_num.to_u64() < CELL_MIC_MAX_DEVICES
+}
+
+pub fn MicState.init(mut mic: MicState) -> i32 {
+    if mic.initialized {
+        return CELL_MIC_ERROR_ALREADY_INITIALIZED
+    }
+    mic.initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.end(mut mic: MicState) -> i32 {
+    for i in 0u64..CELL_MIC_MAX_DEVICES {
+        mic.devices[i].open = false
+        mic.devices[i].started = false
+    }
+    mic.notify_callback_addr = 0u32
+    mic.notify_callback_arg = 0u32
+    mic.initialized = false
+    ps3_core.CELL_OK
+}
+
+// Optional helper for tests or future Linux/Windows capture backends.
+pub fn MicState.attach_virtual_device(
+    mut mic: MicState,
+    dev_num: i32,
+    dev_type: i32,
+    sample_rate: u32,
+    channels: u32,
+    guid: u64,
+) -> i32 {
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    mic.devices[idx].attached = true
+    mic.devices[idx].open = false
+    mic.devices[idx].started = false
+    mic.devices[idx].dev_type = dev_type
+    mic.devices[idx].sample_rate = sample_rate
+    mic.devices[idx].channels = channels
+    mic.devices[idx].guid = guid
+    mic.devices[idx].capture_buf = []
+    mic.devices[idx].capture_pos = 0u64
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.detach_virtual_device(mut mic: MicState, dev_num: i32) -> i32 {
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    mic.devices[idx] = mic_empty_device()
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.feed_capture_bytes(mut mic: MicState, dev_num: i32, pcm: [u8]) -> i32 {
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    if !mic.devices[idx].attached {
+        return CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    }
+    for i in 0u64..pcm.len() {
+        mic.devices[idx].capture_buf.push(pcm[i])
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.open(mut mic: MicState, dev_num: i32, sample_rate: u32) -> i32 {
+    if !mic.initialized {
+        return CELL_MIC_ERROR_NOT_INITIALIZED
+    }
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    if !mic.devices[idx].attached {
+        return CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    }
+    if mic.devices[idx].open {
+        return CELL_MIC_ERROR_BUSY
+    }
+    mic.devices[idx].open = true
+    mic.devices[idx].sample_rate = sample_rate
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.close(mut mic: MicState, dev_num: i32) -> i32 {
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    mic.devices[idx].started = false
+    mic.devices[idx].open = false
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.start(mut mic: MicState, dev_num: i32) -> i32 {
+    if !mic.initialized {
+        return CELL_MIC_ERROR_NOT_INITIALIZED
+    }
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    if !mic.devices[idx].attached {
+        return CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    }
+    if !mic.devices[idx].open {
+        return CELL_MIC_ERROR_NOT_OPEN
+    }
+    mic.devices[idx].started = true
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.stop(mut mic: MicState, dev_num: i32) -> i32 {
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    mic.devices[idx].started = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MicState.read(
+    mut mic: MicState,
+    mut vm: ps3_vm.GuestVm,
+    dev_num: i32,
+    data_ea: u32,
+    max_bytes: u32,
+    read_bytes_ea: u32,
+) -> i32 {
+    if read_bytes_ea != 0u32 {
+        vm.write_u32(read_bytes_ea, 0u32)
+    }
+    if !mic.initialized {
+        return CELL_MIC_ERROR_NOT_INITIALIZED
+    }
+    if !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    if !mic.devices[idx].attached {
+        return CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    }
+    if !mic.devices[idx].open {
+        return CELL_MIC_ERROR_NOT_OPEN
+    }
+    if !mic.devices[idx].started {
+        return CELL_MIC_ERROR_NOT_STARTED
+    }
+    if data_ea == 0u32 || max_bytes == 0u32 {
+        return ps3_core.CELL_OK
+    }
+    let avail = mic.devices[idx].capture_buf.len() - mic.devices[idx].capture_pos
+    let to_copy = if avail < max_bytes.to_u64() { avail } else { max_bytes.to_u64() }
+    let base = mic.devices[idx].capture_pos
+    for i in 0u64..to_copy {
+        vm.write_u8(data_ea + i.to_u32(), mic.devices[idx].capture_buf[base + i])
+    }
+    mic.devices[idx].capture_pos = base + to_copy
+    if read_bytes_ea != 0u32 {
+        vm.write_u32(read_bytes_ea, to_copy.to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MicState.get_device_attr(
+    mic: MicState,
+    mut vm: ps3_vm.GuestVm,
+    dev_num: i32,
+    attr_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 || !mic_valid_dev(dev_num) {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let idx = dev_num.to_u64()
+    if !mic.devices[idx].attached {
+        return CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    }
+    vm.write_u32(attr_ea, mic.devices[idx].sample_rate)
+    vm.write_u32(attr_ea + 4u32, mic.devices[idx].channels)
+    vm.write_u32(attr_ea + 8u32, 0u32)
+    vm.write_u32(attr_ea + 12u32, 0u32)
+    vm.write_u32(attr_ea + 16u32, 0u32)
+    vm.write_u32(attr_ea + 20u32, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.is_attached(mic: MicState, dev_num: i32) -> i32 {
+    if !mic_valid_dev(dev_num) {
+        return 0i32
+    }
+    if mic.devices[dev_num.to_u64()].attached { 1i32 } else { 0i32 }
+}
+
+pub fn MicState.is_open(mic: MicState, dev_num: i32) -> i32 {
+    if !mic_valid_dev(dev_num) {
+        return 0i32
+    }
+    if mic.devices[dev_num.to_u64()].open { 1i32 } else { 0i32 }
+}
+
+pub fn MicState.get_type(mic: MicState, mut vm: ps3_vm.GuestVm, dev_num: i32, type_ea: u32) -> i32 {
+    if type_ea == 0u32 {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let t = if mic_valid_dev(dev_num) {
+        mic.devices[dev_num.to_u64()].dev_type
+    } else {
+        CELL_MIC_TYPE_UNKNOWN
+    }
+    vm.write_u32(type_ea, t.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.set_notify_callback(mut mic: MicState, callback_ea: u32, arg_ea: u32) -> i32 {
+    if !mic.initialized {
+        return CELL_MIC_ERROR_NOT_INITIALIZED
+    }
+    mic.notify_callback_addr = callback_ea
+    mic.notify_callback_arg = arg_ea
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.get_signal_state(
+    mic: MicState,
+    mut vm: ps3_vm.GuestVm,
+    dev_num: i32,
+    state_ea: u32,
+) -> i32 {
+    if state_ea == 0u32 {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let s = if mic_valid_dev(dev_num) {
+        mic.devices[dev_num.to_u64()].signal_state
+    } else {
+        0i32
+    }
+    vm.write_u32(state_ea, s.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.set_signal_attr(mut mic: MicState, dev_num: i32, attr: u32, value: u32) -> i32 {
+    if mic_valid_dev(dev_num) && attr < 8u32 {
+        mic.devices[dev_num.to_u64()].signal_attr[attr.to_u64()] = value
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn MicState.get_device_guid(
+    mic: MicState,
+    mut vm: ps3_vm.GuestVm,
+    dev_num: i32,
+    guid_ea: u32,
+) -> i32 {
+    if guid_ea == 0u32 {
+        return CELL_MIC_ERROR_INVALID_ARGUMENT
+    }
+    let g = if mic_valid_dev(dev_num) {
+        mic.devices[dev_num.to_u64()].guid
+    } else {
+        0u64
+    }
+    vm.write_u64(guid_ea, g)
+    ps3_core.CELL_OK
+}

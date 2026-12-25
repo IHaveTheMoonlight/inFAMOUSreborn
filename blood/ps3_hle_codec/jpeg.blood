@@ -1,0 +1,1558 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Pure-Blood Baseline JPEG Decoder & Encoder + cellJpgDec & cellJpgEnc HLE
+//
+// Features:
+//   - Full marker parser: SOI, APPn/COM, DQT (8/16-bit), SOF0/SOF2 (header),
+//     DHT (canonical Huffman builder), DRI (restart interval), SOS, EOI
+//   - Baseline SOF0 decoder: grayscale & YCbCr (4:4:4, 4:2:2, 4:2:0),
+//     byte unstuffing (FF 00), RST0..RST7 markers, zig-zag, dequantization,
+//     separable 8x8 2D IDCT, YCbCr -> RGB/RGBA/ARGB/Gray
+//   - Baseline JFIF encoder: ITU-T T.81 Annex K quantization tables scaled by
+//     quality (1..100), Annex K Huffman tables, separable 8x8 2D FDCT,
+//     DC DPCM + AC RLE Huffman coding with byte stuffing
+//   - Full PS3 cellJpgDec* & cellJpgEnc* GuestVm HLE API
+// ============================================================================
+
+// cellJpgDec error codes (CELL_ERROR_BASE_JPG = 0x80611300)
+pub const CELL_JPGDEC_ERROR_HEADER: i32 = -2141121791        // 0x80611301
+pub const CELL_JPGDEC_ERROR_STREAM_FORMAT: i32 = -2141121790 // 0x80611302
+pub const CELL_JPGDEC_ERROR_ARG: i32 = -2141121789           // 0x80611303
+pub const CELL_JPGDEC_ERROR_SEQ: i32 = -2141121788           // 0x80611304
+pub const CELL_JPGDEC_ERROR_BUSY: i32 = -2141121787          // 0x80611305
+pub const CELL_JPGDEC_ERROR_FATAL: i32 = -2141121786         // 0x80611306
+pub const CELL_JPGDEC_ERROR_OPEN_FILE: i32 = -2141121785     // 0x80611307
+
+pub const CELL_JPGDEC_FILE: u32 = 0u32
+pub const CELL_JPGDEC_BUFFER: u32 = 1u32
+
+pub const CELL_JPGDEC_GRAYSCALE: u32 = 1u32
+pub const CELL_JPGDEC_RGB: u32 = 2u32
+pub const CELL_JPGDEC_RGBA: u32 = 10u32
+pub const CELL_JPGDEC_ARGB: u32 = 20u32
+pub const CELL_JPGDEC_YCBCR: u32 = 40u32
+
+pub const CELL_JPGDEC_DEC_STATUS_FINISH: u32 = 0u32
+pub const CELL_JPGDEC_DEC_STATUS_STOP: u32 = 1u32
+
+pub const CELL_JPGDEC_MAX_HANDLES: u64 = 4u64
+pub const CELL_JPGDEC_MAX_SUBHANDLES: u64 = 8u64
+
+// cellJpgEnc error codes
+pub const CELL_JPGENC_ERROR_NOT_INITIALIZED: i32 = -2141122303  // 0x80611101
+pub const CELL_JPGENC_ERROR_INVALID_ARGUMENT: i32 = -2141122302 // 0x80611102
+pub const CELL_JPGENC_ERROR_OUT_OF_MEMORY: i32 = -2141122301    // 0x80611103
+pub const CELL_JPGENC_ERROR_NOT_SUPPORTED: i32 = -2141122300    // 0x80611104
+pub const CELL_JPGENC_ERROR_FATAL: i32 = -2141122299            // 0x80611105
+
+pub const CELL_JPGENC_HANDLE_MAX: u64 = 4u64
+
+pub const CELL_JPGENC_COLOR_SPACE_ARGB: u32 = 0u32
+pub const CELL_JPGENC_COLOR_SPACE_RGBA: u32 = 1u32
+pub const CELL_JPGENC_COLOR_SPACE_YCBCR: u32 = 2u32
+pub const CELL_JPGENC_COLOR_SPACE_GRAYSCALE: u32 = 3u32
+
+// Zig-zag scan order mapping scan index -> natural 8x8 index
+priv fn jpeg_zigzag(idx: u64) -> u64 {
+    let zz: [u64; 64] = [
+         0u64,  1u64,  8u64, 16u64,  9u64,  2u64,  3u64, 10u64,
+        17u64, 24u64, 32u64, 25u64, 18u64, 11u64,  4u64,  5u64,
+        12u64, 19u64, 26u64, 33u64, 40u64, 48u64, 41u64, 34u64,
+        27u64, 20u64, 13u64,  6u64,  7u64, 14u64, 21u64, 28u64,
+        35u64, 42u64, 49u64, 56u64, 57u64, 50u64, 43u64, 36u64,
+        29u64, 22u64, 15u64, 23u64, 30u64, 37u64, 44u64, 51u64,
+        58u64, 59u64, 52u64, 45u64, 38u64, 31u64, 39u64, 46u64,
+        53u64, 60u64, 61u64, 54u64, 47u64, 55u64, 62u64, 63u64,
+    ]
+    zz[idx]
+}
+
+// Standard ITU-T T.81 Annex K luminance quantization table (natural order)
+priv fn std_luma_qt() -> [i32; 64] {
+    [
+        16i32, 11i32, 10i32, 16i32,  24i32,  40i32,  51i32,  61i32,
+        12i32, 12i32, 14i32, 19i32,  26i32,  58i32,  60i32,  55i32,
+        14i32, 13i32, 16i32, 24i32,  40i32,  57i32,  69i32,  56i32,
+        14i32, 17i32, 22i32, 29i32,  51i32,  87i32,  80i32,  62i32,
+        18i32, 22i32, 37i32, 56i32,  68i32, 109i32, 103i32,  77i32,
+        24i32, 35i32, 55i32, 64i32,  81i32, 104i32, 113i32,  92i32,
+        49i32, 64i32, 78i32, 87i32, 103i32, 121i32, 120i32, 101i32,
+        72i32, 92i32, 95i32, 98i32, 112i32, 100i32, 103i32,  99i32,
+    ]
+}
+
+// Standard ITU-T T.81 Annex K chrominance quantization table (natural order)
+priv fn std_chroma_qt() -> [i32; 64] {
+    [
+        17i32, 18i32, 24i32, 47i32, 99i32, 99i32, 99i32, 99i32,
+        18i32, 21i32, 26i32, 66i32, 99i32, 99i32, 99i32, 99i32,
+        24i32, 26i32, 56i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+        47i32, 66i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+        99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+        99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+        99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+        99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32, 99i32,
+    ]
+}
+
+priv fn scale_qt(base: [i32; 64], quality: u32) -> [i32; 64] {
+    let q = if quality < 1u32 { 1u32 } else if quality > 100u32 { 100u32 } else { quality }
+    let scale = if q < 50u32 { 5000i32 / q.to_i32() } else { 200i32 - q.to_i32() * 2i32 }
+    let out: [i32; 64] = [1i32; 64]
+    for i in 0u64..64u64 {
+        let v = (base[i] * scale + 50i32) / 100i32
+        out[i] = if v < 1i32 { 1i32 } else if v > 255i32 { 255i32 } else { v }
+    }
+    out
+}
+
+// ============================================================================
+// JPEG Header & Image Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct JpgHeader {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub num_components: u32 = 0u32
+    pub color_space: u32 = CELL_JPGDEC_RGB
+    pub sof_marker: u8 = 0xC0u8
+}
+
+pub struct JpgImage {
+    pub header: JpgHeader
+    pub channels: u32
+    pub pixels: Vec<u8>
+}
+
+@overflow(wrap)
+pub fn jpg_decode_info(data: [u8]) -> Result<JpgHeader, i32> {
+    if data.len() < 4u64 || data[0] != 0xFFu8 || data[1] != 0xD8u8 {
+        return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+    }
+    let pos: u64 = 2u64
+    while pos + 2u64 <= data.len() {
+        if data[pos] != 0xFFu8 {
+            pos = pos + 1u64
+            continue
+        }
+        let marker = data[pos + 1u64]
+        if marker == 0xFFu8 || marker == 0x00u8 {
+            pos = pos + 1u64
+            continue
+        }
+        if marker == 0xD9u8 || marker == 0xDAu8 {
+            break
+        }
+        if marker >= 0xD0u8 && marker <= 0xD8u8 {
+            pos = pos + 2u64
+            continue
+        }
+        if pos + 4u64 > data.len() { break }
+        let seg_len = ps3_core.read_be_u16(data, pos + 2u64).to_u64()
+        if seg_len < 2u64 || pos + 2u64 + seg_len > data.len() {
+            return .Err(CELL_JPGDEC_ERROR_HEADER)
+        }
+        if marker == 0xC0u8 || marker == 0xC1u8 || marker == 0xC2u8 {
+            if seg_len < 8u64 {
+                return .Err(CELL_JPGDEC_ERROR_HEADER)
+            }
+            let h = ps3_core.read_be_u16(data, pos + 5u64).to_u32()
+            let w = ps3_core.read_be_u16(data, pos + 7u64).to_u32()
+            let c = data[pos + 9u64].to_u32()
+            let cs = if c == 1u32 { CELL_JPGDEC_GRAYSCALE } else { CELL_JPGDEC_RGB }
+            return .Ok(JpgHeader {
+                width: w,
+                height: h,
+                num_components: c,
+                color_space: cs,
+                sof_marker: marker,
+            })
+        }
+        pos = pos + 2u64 + seg_len
+    }
+    .Err(CELL_JPGDEC_ERROR_HEADER)
+}
+
+// ============================================================================
+// Separable 8x8 2D IDCT & FDCT (Pure Blood)
+// ============================================================================
+
+priv fn dct_cos_table() -> [f64; 64] {
+    let tbl: [f64; 64] = [0.0f64; 64]
+    for u in 0u64..8u64 {
+        let cu: f64 = if u == 0u64 { 0.7071067811865476f64 } else { 1.0f64 }
+        for x in 0u64..8u64 {
+            let angle = ((2u64 * x + 1u64).to_f64() * u.to_f64() * std.f64.PI) / 16.0f64
+            tbl[u * 8u64 + x] = cu * std.f64.cos(angle)
+        }
+    }
+    tbl
+}
+
+priv fn idct_8x8(coeffs: [f64; 64], ctbl: [f64; 64]) -> [i32; 64] {
+    let tmp: [f64; 64] = [0.0f64; 64]
+    // 1D IDCT on rows
+    for y in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            let sum = 0.0f64
+            for u in 0u64..8u64 {
+                sum = sum + coeffs[y * 8u64 + u] * ctbl[u * 8u64 + x]
+            }
+            tmp[y * 8u64 + x] = sum * 0.5f64
+        }
+    }
+    // 1D IDCT on columns + level shift (+128) + clamp [0, 255]
+    let out: [i32; 64] = [0i32; 64]
+    for y in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            let sum = 0.0f64
+            for v in 0u64..8u64 {
+                sum = sum + tmp[v * 8u64 + x] * ctbl[v * 8u64 + y]
+            }
+            let val = std.f64.round_ties_even(sum * 0.5f64 + 128.0f64).to_i32()
+            out[y * 8u64 + x] = if val < 0i32 { 0i32 } else if val > 255i32 { 255i32 } else { val }
+        }
+    }
+    out
+}
+
+priv fn fdct_8x8(pixels: [f64; 64], ctbl: [f64; 64]) -> [f64; 64] {
+    let tmp: [f64; 64] = [0.0f64; 64]
+    // 1D FDCT on rows
+    for y in 0u64..8u64 {
+        for u in 0u64..8u64 {
+            let sum = 0.0f64
+            for x in 0u64..8u64 {
+                sum = sum + pixels[y * 8u64 + x] * ctbl[u * 8u64 + x]
+            }
+            tmp[y * 8u64 + u] = sum * 0.5f64
+        }
+    }
+    // 1D FDCT on columns
+    let out: [f64; 64] = [0.0f64; 64]
+    for v in 0u64..8u64 {
+        for u in 0u64..8u64 {
+            let sum = 0.0f64
+            for y in 0u64..8u64 {
+                sum = sum + tmp[y * 8u64 + u] * ctbl[v * 8u64 + y]
+            }
+            out[v * 8u64 + u] = sum * 0.5f64
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Canonical Huffman Table & Bitstream Reader for Baseline JPEG
+// ============================================================================
+
+struct JpgHuffTable {
+    pub valid: bool
+    pub counts: [u8; 16]
+    pub max_code: [i32; 17]
+    pub min_code: [i32; 17]
+    pub val_offset: [u64; 17]
+    pub symbols: Vec<u8>
+}
+
+priv fn JpgHuffTable.empty() -> JpgHuffTable {
+    JpgHuffTable {
+        valid: false,
+        counts: [0u8; 16],
+        max_code: [-1i32; 17],
+        min_code: [0i32; 17],
+        val_offset: [0u64; 17],
+        symbols: [],
+    }
+}
+
+@overflow(wrap)
+priv fn JpgHuffTable.build(mut t: JpgHuffTable) {
+    let code: i32 = 0i32
+    let idx: u64 = 0u64
+    for bits in 1u64..=16u64 {
+        let cnt = t.counts[bits - 1u64].to_u64()
+        if cnt > 0u64 {
+            t.min_code[bits] = code
+            t.val_offset[bits] = idx
+            t.max_code[bits] = code + cnt.to_i32() - 1i32
+            code = code + cnt.to_i32()
+            idx = idx + cnt
+        } else {
+            t.max_code[bits] = -1i32
+        }
+        code = code << 1i32
+    }
+    t.valid = true
+}
+
+struct JpgBitReader {
+    pub pos: u64
+    pub bit_buf: u32
+    pub bit_cnt: u32
+    pub saw_eoi: bool
+}
+
+priv fn JpgBitReader.new(start: u64) -> JpgBitReader {
+    JpgBitReader {
+        pos: start,
+        bit_buf: 0u32,
+        bit_cnt: 0u32,
+        saw_eoi: false,
+    }
+}
+
+@overflow(wrap)
+priv fn JpgBitReader.next_byte(mut br: JpgBitReader, data: [u8]) -> u8 {
+    if br.pos >= data.len() {
+        br.saw_eoi = true
+        return 0u8
+    }
+    let b = data[br.pos]
+    br.pos = br.pos + 1u64
+    if b == 0xFFu8 {
+        while br.pos < data.len() && data[br.pos] == 0xFFu8 {
+            br.pos = br.pos + 1u64
+        }
+        if br.pos < data.len() {
+            let nxt = data[br.pos]
+            if nxt == 0x00u8 {
+                br.pos = br.pos + 1u64
+                return 0xFFu8
+            } else if nxt >= 0xD0u8 && nxt <= 0xD7u8 {
+                // Restart marker encountered unexpectedly inside read
+                br.pos = br.pos + 1u64
+                return 0u8
+            } else {
+                br.saw_eoi = true
+                br.pos = br.pos - 1u64
+                return 0u8
+            }
+        }
+    }
+    b
+}
+
+@overflow(wrap)
+priv fn JpgBitReader.read_bit(mut br: JpgBitReader, data: [u8]) -> u32 {
+    if br.bit_cnt == 0u32 {
+        let nb = br.next_byte(data)
+        br.bit_buf = nb.to_u32()
+        br.bit_cnt = 8u32
+    }
+    br.bit_cnt = br.bit_cnt - 1u32
+    (br.bit_buf >> br.bit_cnt) & 1u32
+}
+
+@overflow(wrap)
+priv fn JpgBitReader.read_bits(mut br: JpgBitReader, data: [u8], n: u32) -> u32 {
+    let val: u32 = 0u32
+    for _i in 0u32..n {
+        val = (val << 1u32) | br.read_bit(data)
+    }
+    val
+}
+
+@overflow(wrap)
+priv fn JpgBitReader.align_restart(mut br: JpgBitReader, data: [u8]) {
+    br.bit_buf = 0u32
+    br.bit_cnt = 0u32
+    while br.pos + 1u64 < data.len() {
+        if data[br.pos] == 0xFFu8 {
+            let m = data[br.pos + 1u64]
+            if m >= 0xD0u8 && m <= 0xD7u8 {
+                br.pos = br.pos + 2u64
+                return
+            }
+            if m == 0xD9u8 {
+                br.saw_eoi = true
+                return
+            }
+        }
+        br.pos = br.pos + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn huff_decode_sym(mut br: JpgBitReader, data: [u8], tbl: JpgHuffTable) -> Result<u8, i32> {
+    if !tbl.valid {
+        return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+    }
+    let code: i32 = 0i32
+    for bits in 1u64..=16u64 {
+        code = (code << 1i32) | br.read_bit(data).to_i32()
+        let mx = tbl.max_code[bits]
+        if mx >= 0i32 && code <= mx {
+            let idx = tbl.val_offset[bits] + (code - tbl.min_code[bits]).to_u64()
+            if idx >= tbl.symbols.len() {
+                return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+            }
+            return .Ok(tbl.symbols[idx])
+        }
+    }
+    .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+}
+
+@overflow(wrap)
+priv fn jpeg_extend(val: u32, nbits: u32) -> i32 {
+    if nbits == 0u32 { return 0i32 }
+    let half = 1u32 << (nbits - 1u32)
+    if val < half {
+        val.to_i32() - ((1u32 << nbits) - 1u32).to_i32()
+    } else {
+        val.to_i32()
+    }
+}
+
+@derive(Copy, Eq)
+struct JpgCompInfo {
+    pub id: u8 = 0u8
+    pub h_samp: u32 = 1u32
+    pub v_samp: u32 = 1u32
+    pub qt_id: u64 = 0u64
+    pub dc_id: u64 = 0u64
+    pub ac_id: u64 = 0u64
+    pub dc_pred: i32 = 0i32
+}
+
+priv fn clamp_u8(v: i32) -> u8 {
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+/// Full pure-Blood baseline JPEG decoder (SOF0).
+/// `desired_channels`: 1=Gray, 3=RGB, 4=RGBA (0 = natural from header).
+@overflow(wrap)
+pub fn jpg_decode(data: [u8], desired_channels: u32) -> Result<JpgImage, i32> {
+    if data.len() < 4u64 || data[0] != 0xFFu8 || data[1] != 0xD8u8 {
+        return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+    }
+
+    let qtables: [[i32; 64]; 4] = [[1i32; 64]; 4]
+    let dc_tables = [JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty()]
+    let ac_tables = [JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty(), JpgHuffTable.empty()]
+    let comps: [JpgCompInfo; 4] = [JpgCompInfo {}; 4]
+    let num_comp: u64 = 0u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let restart_interval: u32 = 0u32
+    let sof_seen = false
+    let sos_data_off: u64 = 0u64
+
+    let pos: u64 = 2u64
+    while pos + 2u64 <= data.len() {
+        if data[pos] != 0xFFu8 {
+            pos = pos + 1u64
+            continue
+        }
+        let marker = data[pos + 1u64]
+        if marker == 0xFFu8 || marker == 0x00u8 {
+            pos = pos + 1u64
+            continue
+        }
+        if marker == 0xD9u8 { break }
+        if marker >= 0xD0u8 && marker <= 0xD8u8 {
+            pos = pos + 2u64
+            continue
+        }
+        if pos + 4u64 > data.len() { break }
+        let seg_len = ps3_core.read_be_u16(data, pos + 2u64).to_u64()
+        let seg_start = pos + 4u64
+        let seg_end = pos + 2u64 + seg_len
+        if seg_len < 2u64 || seg_end > data.len() {
+            return .Err(CELL_JPGDEC_ERROR_HEADER)
+        }
+
+        if marker == 0xDBu8 {
+            // DQT
+            let p = seg_start
+            while p < seg_end {
+                let pq_tq = data[p]
+                p = p + 1u64
+                let precision = pq_tq >> 4u8
+                let tq = (pq_tq & 0x0Fu8).to_u64()
+                if tq >= 4u64 { return .Err(CELL_JPGDEC_ERROR_HEADER) }
+                for k in 0u64..64u64 {
+                    let v: i32 = if precision == 0u8 {
+                        if p >= seg_end { return .Err(CELL_JPGDEC_ERROR_HEADER) }
+                        let b = data[p].to_i32()
+                        p = p + 1u64
+                        b
+                    } else {
+                        if p + 2u64 > seg_end { return .Err(CELL_JPGDEC_ERROR_HEADER) }
+                        let w = ps3_core.read_be_u16(data, p).to_i32()
+                        p = p + 2u64
+                        w
+                    }
+                    qtables[tq][jpeg_zigzag(k)] = v
+                }
+            }
+        } else if marker == 0xC4u8 {
+            // DHT
+            let p = seg_start
+            while p < seg_end {
+                let tc_th = data[p]
+                p = p + 1u64
+                let tc = tc_th >> 4u8
+                let th = (tc_th & 0x0Fu8).to_u64()
+                if th >= 4u64 || p + 16u64 > seg_end {
+                    return .Err(CELL_JPGDEC_ERROR_HEADER)
+                }
+                let ht = JpgHuffTable.empty()
+                let total_sym: u64 = 0u64
+                for i in 0u64..16u64 {
+                    ht.counts[i] = data[p + i]
+                    total_sym = total_sym + data[p + i].to_u64()
+                }
+                p = p + 16u64
+                if p + total_sym > seg_end {
+                    return .Err(CELL_JPGDEC_ERROR_HEADER)
+                }
+                for i in 0u64..total_sym {
+                    ht.symbols.push(data[p + i])
+                }
+                p = p + total_sym
+                ht.build()
+                if tc == 0u8 {
+                    dc_tables[th] = move ht
+                } else {
+                    ac_tables[th] = move ht
+                }
+            }
+        } else if marker == 0xDDu8 {
+            if seg_len >= 4u64 {
+                restart_interval = ps3_core.read_be_u16(data, seg_start).to_u32()
+            }
+        } else if marker == 0xC0u8 || marker == 0xC1u8 {
+            if seg_len < 8u64 { return .Err(CELL_JPGDEC_ERROR_HEADER) }
+            let prec = data[seg_start]
+            if prec != 8u8 { return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT) }
+            height = ps3_core.read_be_u16(data, seg_start + 1u64).to_u32()
+            width = ps3_core.read_be_u16(data, seg_start + 3u64).to_u32()
+            num_comp = data[seg_start + 5u64].to_u64()
+            if num_comp != 1u64 && num_comp != 3u64 {
+                return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+            }
+            if seg_start + 6u64 + num_comp * 3u64 > seg_end {
+                return .Err(CELL_JPGDEC_ERROR_HEADER)
+            }
+            for c in 0u64..num_comp {
+                let b = seg_start + 6u64 + c * 3u64
+                let hv = data[b + 1u64]
+                comps[c] = JpgCompInfo {
+                    id: data[b],
+                    h_samp: ((hv >> 4u8) & 0x0Fu8).to_u32(),
+                    v_samp: (hv & 0x0Fu8).to_u32(),
+                    qt_id: data[b + 2u64].to_u64() & 3u64,
+                    dc_id: 0u64,
+                    ac_id: 0u64,
+                    dc_pred: 0i32,
+                }
+            }
+            sof_seen = true
+        } else if marker == 0xC2u8 {
+            // Progressive SOF2 not decoded to pixels here
+            return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+        } else if marker == 0xDAu8 {
+            if !sof_seen { return .Err(CELL_JPGDEC_ERROR_HEADER) }
+            let ns = data[seg_start].to_u64()
+            for s in 0u64..ns {
+                let b = seg_start + 1u64 + s * 2u64
+                if b + 1u64 >= seg_end { return .Err(CELL_JPGDEC_ERROR_HEADER) }
+                let cid = data[b]
+                let td_ta = data[b + 1u64]
+                for c in 0u64..num_comp {
+                    if comps[c].id == cid {
+                        comps[c].dc_id = ((td_ta >> 4u8) & 3u8).to_u64()
+                        comps[c].ac_id = (td_ta & 3u8).to_u64()
+                    }
+                }
+            }
+            sos_data_off = seg_end
+            break
+        }
+        pos = seg_end
+    }
+
+    if !sof_seen || sos_data_off == 0u64 || width == 0u32 || height == 0u32 {
+        return .Err(CELL_JPGDEC_ERROR_HEADER)
+    }
+
+    let max_h: u32 = 1u32
+    let max_v: u32 = 1u32
+    for c in 0u64..num_comp {
+        if comps[c].h_samp > max_h { max_h = comps[c].h_samp }
+        if comps[c].v_samp > max_v { max_v = comps[c].v_samp }
+    }
+    let mcu_w = max_h * 8u32
+    let mcu_h = max_v * 8u32
+    let mcus_x = (width + mcu_w - 1u32) / mcu_w
+    let mcus_y = (height + mcu_h - 1u32) / mcu_h
+
+    let out_ch: u32 = if desired_channels >= 1u32 && desired_channels <= 4u32 {
+        desired_channels
+    } else if num_comp == 1u64 {
+        1u32
+    } else {
+        3u32
+    }
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let pixels = Vec.with_capacity<u8>(w_u * h_u * out_ch.to_u64())
+    for _i in 0u64..(w_u * h_u * out_ch.to_u64()) {
+        pixels.push(0u8)
+    }
+
+    let ctbl = dct_cos_table()
+    let br = JpgBitReader.new(sos_data_off)
+    let mcu_idx: u32 = 0u32
+
+    // Buffers for up to 2x2 blocks per component within one MCU
+    let comp_bufs: [[i32; 256]; 3] = [[0i32; 256]; 3]
+
+    for my in 0u32..mcus_y {
+        for mx in 0u32..mcus_x {
+            if restart_interval > 0u32 && mcu_idx > 0u32 && (mcu_idx % restart_interval) == 0u32 {
+                br.align_restart(data)
+                for c in 0u64..num_comp {
+                    comps[c].dc_pred = 0i32
+                }
+            }
+            for c in 0u64..num_comp {
+                let hs = comps[c].h_samp
+                let vs = comps[c].v_samp
+                let qt = qtables[comps[c].qt_id]
+                let dc_t = dc_tables[comps[c].dc_id].clone()
+                let ac_t = ac_tables[comps[c].ac_id].clone()
+                let cw = hs * 8u32
+                for by in 0u32..vs {
+                    for bx in 0u32..hs {
+                        let coeffs: [f64; 64] = [0.0f64; 64]
+                        // DC coefficient
+                        let dc_res = huff_decode_sym(mut br, data, dc_t)
+                        let .Ok(dc_cat_b) = dc_res else {
+                            return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+                        }
+                        let dc_cat = dc_cat_b.to_u32()
+                        let dc_bits = if dc_cat > 0u32 { br.read_bits(data, dc_cat) } else { 0u32 }
+                        let dc_diff = jpeg_extend(dc_bits, dc_cat)
+                        comps[c].dc_pred = comps[c].dc_pred + dc_diff
+                        coeffs[0] = (comps[c].dc_pred * qt[0]).to_f64()
+
+                        // AC coefficients
+                        let k: u64 = 1u64
+                        while k < 64u64 {
+                            let ac_res = huff_decode_sym(mut br, data, ac_t)
+                            let .Ok(rs) = ac_res else {
+                                return .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
+                            }
+                            if rs == 0x00u8 { break } // EOB
+                            let run = (rs >> 4u8).to_u64()
+                            let sz = (rs & 0x0Fu8).to_u32()
+                            if rs == 0xF0u8 {
+                                k = k + 16u64
+                                continue
+                            }
+                            k = k + run
+                            if k >= 64u64 { break }
+                            let ac_bits = if sz > 0u32 { br.read_bits(data, sz) } else { 0u32 }
+                            let ac_val = jpeg_extend(ac_bits, sz)
+                            let nat = jpeg_zigzag(k)
+                            coeffs[nat] = (ac_val * qt[nat]).to_f64()
+                            k = k + 1u64
+                        }
+
+                        let block = idct_8x8(coeffs, ctbl)
+                        for py in 0u32..8u32 {
+                            for px in 0u32..8u32 {
+                                let dst_idx = ((by * 8u32 + py) * cw + (bx * 8u32 + px)).to_u64()
+                                if dst_idx < 256u64 {
+                                    comp_bufs[c][dst_idx] = block[(py * 8u32 + px).to_u64()]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Write MCU pixels with upsampling and YCbCr -> RGB conversion
+            for py in 0u32..mcu_h {
+                let y = my * mcu_h + py
+                if y >= height { break }
+                for px in 0u32..mcu_w {
+                    let x = mx * mcu_w + px
+                    if x >= width { break }
+                    let y_sx = (px * comps[0].h_samp) / max_h
+                    let y_sy = (py * comps[0].v_samp) / max_v
+                    let y_val = comp_bufs[0][(y_sy * comps[0].h_samp * 8u32 + y_sx).to_u64()]
+                    let r: u8 = 0u8
+                    let g: u8 = 0u8
+                    let b: u8 = 0u8
+                    if num_comp == 1u64 {
+                        let g8 = clamp_u8(y_val)
+                        r = g8
+                        g = g8
+                        b = g8
+                    } else {
+                        let cb_sx = (px * comps[1].h_samp) / max_h
+                        let cb_sy = (py * comps[1].v_samp) / max_v
+                        let cr_sx = (px * comps[2].h_samp) / max_h
+                        let cr_sy = (py * comps[2].v_samp) / max_v
+                        let cb = comp_bufs[1][(cb_sy * comps[1].h_samp * 8u32 + cb_sx).to_u64()].to_f64() - 128.0f64
+                        let cr = comp_bufs[2][(cr_sy * comps[2].h_samp * 8u32 + cr_sx).to_u64()].to_f64() - 128.0f64
+                        let yf = y_val.to_f64()
+                        r = clamp_u8(std.f64.round_ties_even(yf + 1.402f64 * cr).to_i32())
+                        g = clamp_u8(std.f64.round_ties_even(yf - 0.344136f64 * cb - 0.714136f64 * cr).to_i32())
+                        b = clamp_u8(std.f64.round_ties_even(yf + 1.772f64 * cb).to_i32())
+                    }
+                    let di = (y.to_u64() * w_u + x.to_u64()) * out_ch.to_u64()
+                    if out_ch == 1u32 {
+                        pixels[di] = ((r.to_u32() * 77u32 + g.to_u32() * 150u32 + b.to_u32() * 29u32) >> 8u32).to_u8()
+                    } else if out_ch == 2u32 {
+                        pixels[di] = ((r.to_u32() * 77u32 + g.to_u32() * 150u32 + b.to_u32() * 29u32) >> 8u32).to_u8()
+                        pixels[di + 1u64] = 255u8
+                    } else if out_ch == 3u32 {
+                        pixels[di] = r
+                        pixels[di + 1u64] = g
+                        pixels[di + 2u64] = b
+                    } else {
+                        pixels[di] = r
+                        pixels[di + 1u64] = g
+                        pixels[di + 2u64] = b
+                        pixels[di + 3u64] = 255u8
+                    }
+                }
+            }
+            mcu_idx = mcu_idx + 1u32
+        }
+    }
+
+    let hdr = JpgHeader {
+        width,
+        height,
+        num_components: num_comp.to_u32(),
+        color_space: if num_comp == 1u64 { CELL_JPGDEC_GRAYSCALE } else { CELL_JPGDEC_RGB },
+        sof_marker: 0xC0u8,
+    }
+    .Ok(JpgImage { header: hdr, channels: out_ch, pixels })
+}
+
+// ============================================================================
+// Pure-Blood Baseline JPEG Encoder (JFIF, 4:4:4 YCbCr / Grayscale)
+// ============================================================================
+
+struct JpgBitWriter {
+    pub out: std.bytes.Bytes
+    pub acc: u32
+    pub count: u32
+}
+
+priv fn JpgBitWriter.new() -> JpgBitWriter {
+    JpgBitWriter {
+        out: std.bytes.Bytes.new(),
+        acc: 0u32,
+        count: 0u32,
+    }
+}
+
+@overflow(wrap)
+priv fn JpgBitWriter.emit_byte(mut bw: JpgBitWriter, b: u8) {
+    bw.out.push_byte(b)
+    if b == 0xFFu8 {
+        bw.out.push_byte(0x00u8)
+    }
+}
+
+@overflow(wrap)
+priv fn JpgBitWriter.write_bits(mut bw: JpgBitWriter, code: u32, nbits: u32) {
+    if nbits == 0u32 { return }
+    let shift = nbits
+    while shift > 0u32 {
+        shift = shift - 1u32
+        let bit = (code >> shift) & 1u32
+        bw.acc = (bw.acc << 1u32) | bit
+        bw.count = bw.count + 1u32
+        if bw.count == 8u32 {
+            bw.emit_byte(bw.acc.to_u8())
+            bw.acc = 0u32
+            bw.count = 0u32
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn JpgBitWriter.flush(mut bw: JpgBitWriter) {
+    if bw.count > 0u32 {
+        let pad = 8u32 - bw.count
+        bw.write_bits((1u32 << pad) - 1u32, pad)
+    }
+}
+
+priv fn jpeg_category(val: i32) -> (u32, u32) {
+    if val == 0i32 { return (0u32, 0u32) }
+    let abs_v = if val < 0i32 { (0i32 - val).to_u32() } else { val.to_u32() }
+    let nbits: u32 = 0u32
+    let tmp = abs_v
+    while tmp > 0u32 {
+        nbits = nbits + 1u32
+        tmp = tmp >> 1u32
+    }
+    let bits: u32 = if val < 0i32 {
+        ((1u32 << nbits) - 1u32) - abs_v
+    } else {
+        abs_v
+    }
+    (nbits, bits)
+}
+
+@overflow(wrap)
+priv fn build_huff_enc_table(bits: [u8; 16], vals: [u8]) -> ([u32; 256], [u32; 256]) {
+    let codes: [u32; 256] = [0u32; 256]
+    let lens: [u32; 256] = [0u32; 256]
+    let code: u32 = 0u32
+    let vi: u64 = 0u64
+    for b in 0u64..16u64 {
+        let cnt = bits[b].to_u64()
+        for _j in 0u64..cnt {
+            let sym = vals[vi].to_u64()
+            codes[sym] = code
+            lens[sym] = (b + 1u64).to_u32()
+            code = code + 1u32
+            vi = vi + 1u64
+        }
+        code = code << 1u32
+    }
+    (codes, lens)
+}
+
+priv fn annex_k_dc_luma_bits() -> [u8; 16] {
+    [0u8, 1u8, 5u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+priv fn annex_k_dc_luma_vals() -> [u8; 12] {
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+}
+priv fn annex_k_dc_chroma_bits() -> [u8; 16] {
+    [0u8, 3u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+}
+priv fn annex_k_dc_chroma_vals() -> [u8; 12] {
+    [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8]
+}
+priv fn annex_k_ac_luma_bits() -> [u8; 16] {
+    [0u8, 2u8, 1u8, 3u8, 3u8, 2u8, 4u8, 3u8, 5u8, 5u8, 4u8, 4u8, 0u8, 0u8, 1u8, 125u8]
+}
+priv fn annex_k_ac_luma_vals() -> [u8; 162] {
+    [
+        0x01u8,0x02u8,0x03u8,0x00u8,0x04u8,0x11u8,0x05u8,0x12u8,0x21u8,0x31u8,0x41u8,0x06u8,0x13u8,0x51u8,0x61u8,0x07u8,
+        0x22u8,0x71u8,0x14u8,0x32u8,0x81u8,0x91u8,0xA1u8,0x08u8,0x23u8,0x42u8,0xB1u8,0xC1u8,0x15u8,0x52u8,0xD1u8,0xF0u8,
+        0x24u8,0x33u8,0x62u8,0x72u8,0x82u8,0x09u8,0x0Au8,0x16u8,0x17u8,0x18u8,0x19u8,0x1Au8,0x25u8,0x26u8,0x27u8,0x28u8,
+        0x29u8,0x2Au8,0x34u8,0x35u8,0x36u8,0x37u8,0x38u8,0x39u8,0x3Au8,0x43u8,0x44u8,0x45u8,0x46u8,0x47u8,0x48u8,0x49u8,
+        0x4Au8,0x53u8,0x54u8,0x55u8,0x56u8,0x57u8,0x58u8,0x59u8,0x5Au8,0x63u8,0x64u8,0x65u8,0x66u8,0x67u8,0x68u8,0x69u8,
+        0x6Au8,0x73u8,0x74u8,0x75u8,0x76u8,0x77u8,0x78u8,0x79u8,0x7Au8,0x83u8,0x84u8,0x85u8,0x86u8,0x87u8,0x88u8,0x89u8,
+        0x8Au8,0x92u8,0x93u8,0x94u8,0x95u8,0x96u8,0x97u8,0x98u8,0x99u8,0x9Au8,0xA2u8,0xA3u8,0xA4u8,0xA5u8,0xA6u8,0xA7u8,
+        0xA8u8,0xA9u8,0xAAu8,0xB2u8,0xB3u8,0xB4u8,0xB5u8,0xB6u8,0xB7u8,0xB8u8,0xB9u8,0xBAu8,0xC2u8,0xC3u8,0xC4u8,0xC5u8,
+        0xC6u8,0xC7u8,0xC8u8,0xC9u8,0xCAu8,0xD2u8,0xD3u8,0xD4u8,0xD5u8,0xD6u8,0xD7u8,0xD8u8,0xD9u8,0xDAu8,0xE1u8,0xE2u8,
+        0xE3u8,0xE4u8,0xE5u8,0xE6u8,0xE7u8,0xE8u8,0xE9u8,0xEAu8,0xF1u8,0xF2u8,0xF3u8,0xF4u8,0xF5u8,0xF6u8,0xF7u8,0xF8u8,
+        0xF9u8,0xFAu8,
+    ]
+}
+priv fn annex_k_ac_chroma_bits() -> [u8; 16] {
+    [0u8, 2u8, 1u8, 2u8, 4u8, 4u8, 3u8, 4u8, 7u8, 5u8, 4u8, 4u8, 0u8, 1u8, 2u8, 119u8]
+}
+priv fn annex_k_ac_chroma_vals() -> [u8; 162] {
+    [
+        0x00u8,0x01u8,0x02u8,0x03u8,0x11u8,0x04u8,0x05u8,0x21u8,0x31u8,0x06u8,0x12u8,0x41u8,0x51u8,0x07u8,0x61u8,0x71u8,
+        0x13u8,0x22u8,0x32u8,0x81u8,0x08u8,0x14u8,0x42u8,0x91u8,0xA1u8,0xB1u8,0xC1u8,0x09u8,0x23u8,0x33u8,0x52u8,0xF0u8,
+        0x15u8,0x62u8,0x72u8,0xD1u8,0x0Au8,0x16u8,0x24u8,0x34u8,0xE1u8,0x25u8,0xF1u8,0x17u8,0x18u8,0x19u8,0x1Au8,0x26u8,
+        0x27u8,0x28u8,0x29u8,0x2Au8,0x35u8,0x36u8,0x37u8,0x38u8,0x39u8,0x3Au8,0x43u8,0x44u8,0x45u8,0x46u8,0x47u8,0x48u8,
+        0x49u8,0x4Au8,0x53u8,0x54u8,0x55u8,0x56u8,0x57u8,0x58u8,0x59u8,0x5Au8,0x63u8,0x64u8,0x65u8,0x66u8,0x67u8,0x68u8,
+        0x69u8,0x6Au8,0x73u8,0x74u8,0x75u8,0x76u8,0x77u8,0x78u8,0x79u8,0x7Au8,0x82u8,0x83u8,0x84u8,0x85u8,0x86u8,0x87u8,
+        0x88u8,0x89u8,0x8Au8,0x92u8,0x93u8,0x94u8,0x95u8,0x96u8,0x97u8,0x98u8,0x99u8,0x9Au8,0xA2u8,0xA3u8,0xA4u8,0xA5u8,
+        0xA6u8,0xA7u8,0xA8u8,0xA9u8,0xAAu8,0xB2u8,0xB3u8,0xB4u8,0xB5u8,0xB6u8,0xB7u8,0xB8u8,0xB9u8,0xBAu8,0xC2u8,0xC3u8,
+        0xC4u8,0xC5u8,0xC6u8,0xC7u8,0xC8u8,0xC9u8,0xCAu8,0xD2u8,0xD3u8,0xD4u8,0xD5u8,0xD6u8,0xD7u8,0xD8u8,0xD9u8,0xDAu8,
+        0xE2u8,0xE3u8,0xE4u8,0xE5u8,0xE6u8,0xE7u8,0xE8u8,0xE9u8,0xEAu8,0xF2u8,0xF3u8,0xF4u8,0xF5u8,0xF6u8,0xF7u8,0xF8u8,
+        0xF9u8,0xFAu8,
+    ]
+}
+
+priv fn write_dqt(mut out: std.bytes.Bytes, id: u8, qt: [i32; 64]) {
+    out.push_byte(0xFFu8)
+    out.push_byte(0xDBu8)
+    out.push_u16_be(67u16)
+    out.push_byte(id)
+    for k in 0u64..64u64 {
+        out.push_byte(qt[jpeg_zigzag(k)].to_u8())
+    }
+}
+
+priv fn write_dht(mut out: std.bytes.Bytes, tc_th: u8, bits: [u8; 16], vals: [u8]) {
+    out.push_byte(0xFFu8)
+    out.push_byte(0xC4u8)
+    out.push_u16_be((2u64 + 1u64 + 16u64 + vals.len()).to_u16())
+    out.push_byte(tc_th)
+    out.push_bytes(bits)
+    out.push_bytes(vals)
+}
+
+priv fn encode_mcu_block(
+    mut bw: JpgBitWriter,
+    block_shifted: [f64; 64],
+    ctbl: [f64; 64],
+    qt: [i32; 64],
+    prev_dc: i32,
+    dc_codes: [u32; 256],
+    dc_lens: [u32; 256],
+    ac_codes: [u32; 256],
+    ac_lens: [u32; 256],
+) -> i32 {
+    let dct = fdct_8x8(block_shifted, ctbl)
+    let zz_q: [i32; 64] = [0i32; 64]
+    for k in 0u64..64u64 {
+        let nat = jpeg_zigzag(k)
+        zz_q[k] = std.f64.round_ties_even(dct[nat] / qt[nat].to_f64()).to_i32()
+    }
+    let dc = zz_q[0]
+    let diff = dc - prev_dc
+    let (dc_cat, dc_bits) = jpeg_category(diff)
+    bw.write_bits(dc_codes[dc_cat.to_u64()], dc_lens[dc_cat.to_u64()])
+    bw.write_bits(dc_bits, dc_cat)
+
+    let last_nz: u64 = 0u64
+    for k in 1u64..64u64 {
+        if zz_q[k] != 0i32 { last_nz = k }
+    }
+    let zero_run: u32 = 0u32
+    for k in 1u64..=last_nz {
+        let v = zz_q[k]
+        if v == 0i32 {
+            zero_run = zero_run + 1u32
+            if zero_run == 16u32 {
+                bw.write_bits(ac_codes[0xF0], ac_lens[0xF0])
+                zero_run = 0u32
+            }
+        } else {
+            let (ac_cat, ac_bits) = jpeg_category(v)
+            let sym = ((zero_run << 4u32) | ac_cat).to_u64()
+            bw.write_bits(ac_codes[sym], ac_lens[sym])
+            bw.write_bits(ac_bits, ac_cat)
+            zero_run = 0u32
+        }
+    }
+    if last_nz < 63u64 {
+        bw.write_bits(ac_codes[0x00], ac_lens[0x00])
+    }
+    dc
+}
+
+/// Encodes 8-bit Grayscale (`channels=1`) or RGB (`channels=3`) pixels to baseline JFIF JPEG.
+pub fn jpg_encode(pixels: [u8], width: u32, height: u32, channels: u32, quality: u32) -> Result<Vec<u8>, i32> {
+    if width == 0u32 || height == 0u32 || (channels != 1u32 && channels != 3u32) {
+        return .Err(CELL_JPGENC_ERROR_INVALID_ARGUMENT)
+    }
+    let need = width.to_u64() * height.to_u64() * channels.to_u64()
+    if pixels.len() < need {
+        return .Err(CELL_JPGENC_ERROR_INVALID_ARGUMENT)
+    }
+    let q = if quality == 0u32 { 85u32 } else if quality > 100u32 { 100u32 } else { quality }
+    let qt_y = scale_qt(std_luma_qt(), q)
+    let qt_c = scale_qt(std_chroma_qt(), q)
+
+    let dc_lb = annex_k_dc_luma_bits()
+    let dc_lv = annex_k_dc_luma_vals()
+    let ac_lb = annex_k_ac_luma_bits()
+    let ac_lv = annex_k_ac_luma_vals()
+    let dc_cb = annex_k_dc_chroma_bits()
+    let dc_cv = annex_k_dc_chroma_vals()
+    let ac_cb = annex_k_ac_chroma_bits()
+    let ac_cv = annex_k_ac_chroma_vals()
+
+    let (dc_lc, dc_ll) = build_huff_enc_table(dc_lb, dc_lv)
+    let (ac_lc, ac_ll) = build_huff_enc_table(ac_lb, ac_lv)
+    let (dc_cc, dc_cl) = build_huff_enc_table(dc_cb, dc_cv)
+    let (ac_cc, ac_cl) = build_huff_enc_table(ac_cb, ac_cv)
+
+    let hdr = std.bytes.Bytes.new()
+    // SOI
+    hdr.push_byte(0xFFu8)
+    hdr.push_byte(0xD8u8)
+    // APP0 JFIF
+    hdr.push_byte(0xFFu8)
+    hdr.push_byte(0xE0u8)
+    hdr.push_u16_be(16u16)
+    let jfif: [u8; 14] = [74u8, 70u8, 73u8, 70u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8]
+    hdr.push_bytes(jfif)
+    // DQT
+    write_dqt(mut hdr, 0u8, qt_y)
+    if channels == 3u32 {
+        write_dqt(mut hdr, 1u8, qt_c)
+    }
+    // SOF0
+    hdr.push_byte(0xFFu8)
+    hdr.push_byte(0xC0u8)
+    hdr.push_u16_be((8u32 + channels * 3u32).to_u16())
+    hdr.push_byte(8u8)
+    hdr.push_u16_be(height.to_u16())
+    hdr.push_u16_be(width.to_u16())
+    hdr.push_byte(channels.to_u8())
+    if channels == 1u32 {
+        hdr.push_byte(1u8)
+        hdr.push_byte(0x11u8)
+        hdr.push_byte(0u8)
+    } else {
+        hdr.push_byte(1u8)
+        hdr.push_byte(0x11u8)
+        hdr.push_byte(0u8)
+        hdr.push_byte(2u8)
+        hdr.push_byte(0x11u8)
+        hdr.push_byte(1u8)
+        hdr.push_byte(3u8)
+        hdr.push_byte(0x11u8)
+        hdr.push_byte(1u8)
+    }
+    // DHT
+    write_dht(mut hdr, 0x00u8, dc_lb, dc_lv)
+    write_dht(mut hdr, 0x10u8, ac_lb, ac_lv)
+    if channels == 3u32 {
+        write_dht(mut hdr, 0x01u8, dc_cb, dc_cv)
+        write_dht(mut hdr, 0x11u8, ac_cb, ac_cv)
+    }
+    // SOS
+    hdr.push_byte(0xFFu8)
+    hdr.push_byte(0xDAu8)
+    hdr.push_u16_be((6u32 + channels * 2u32).to_u16())
+    hdr.push_byte(channels.to_u8())
+    if channels == 1u32 {
+        hdr.push_byte(1u8)
+        hdr.push_byte(0x00u8)
+    } else {
+        hdr.push_byte(1u8)
+        hdr.push_byte(0x00u8)
+        hdr.push_byte(2u8)
+        hdr.push_byte(0x11u8)
+        hdr.push_byte(3u8)
+        hdr.push_byte(0x11u8)
+    }
+    hdr.push_byte(0u8)
+    hdr.push_byte(63u8)
+    hdr.push_byte(0u8)
+
+    let bw = JpgBitWriter.new()
+    let ctbl = dct_cos_table()
+    let dc_y: i32 = 0i32
+    let dc_cb_p: i32 = 0i32
+    let dc_cr_p: i32 = 0i32
+    let mcus_x = (width + 7u32) / 8u32
+    let mcus_y = (height + 7u32) / 8u32
+
+    for my in 0u32..mcus_y {
+        for mx in 0u32..mcus_x {
+            let yb: [f64; 64] = [0.0f64; 64]
+            let cbb: [f64; 64] = [0.0f64; 64]
+            let crb: [f64; 64] = [0.0f64; 64]
+            for py in 0u32..8u32 {
+                let sy = my * 8u32 + py
+                if sy >= height { sy = height - 1u32 }
+                for px in 0u32..8u32 {
+                    let sx = mx * 8u32 + px
+                    if sx >= width { sx = width - 1u32 }
+                    let pi = (sy.to_u64() * width.to_u64() + sx.to_u64()) * channels.to_u64()
+                    let bi = (py * 8u32 + px).to_u64()
+                    if channels == 1u32 {
+                        yb[bi] = pixels[pi].to_f64() - 128.0f64
+                    } else {
+                        let r = pixels[pi].to_f64()
+                        let g = pixels[pi + 1u64].to_f64()
+                        let b = pixels[pi + 2u64].to_f64()
+                        yb[bi] = (0.299f64 * r + 0.587f64 * g + 0.114f64 * b) - 128.0f64
+                        cbb[bi] = (-0.168736f64 * r - 0.331264f64 * g + 0.5f64 * b)
+                        crb[bi] = (0.5f64 * r - 0.418688f64 * g - 0.081312f64 * b)
+                    }
+                }
+            }
+            dc_y = encode_mcu_block(mut bw, yb, ctbl, qt_y, dc_y, dc_lc, dc_ll, ac_lc, ac_ll)
+            if channels == 3u32 {
+                dc_cb_p = encode_mcu_block(mut bw, cbb, ctbl, qt_c, dc_cb_p, dc_cc, dc_cl, ac_cc, ac_cl)
+                dc_cr_p = encode_mcu_block(mut bw, crb, ctbl, qt_c, dc_cr_p, dc_cc, dc_cl, ac_cc, ac_cl)
+            }
+        }
+    }
+    bw.flush()
+    hdr.push_bytes(bw.out.view_of())
+    // EOI
+    hdr.push_byte(0xFFu8)
+    hdr.push_byte(0xD9u8)
+    .Ok(hdr.into_vec())
+}
+
+// ============================================================================
+// cellJpgDec HLE State & API
+// ============================================================================
+
+pub struct JpgDecSubSlot {
+    pub in_use: bool
+    pub main_handle: u32
+    pub src_select: u32
+    pub file_name: str
+    pub file_offset: u64
+    pub file_size: u32
+    pub stream_ptr: u32
+    pub stream_size: u32
+    pub header_read: bool
+    pub param_set: bool
+    pub header: JpgHeader
+    pub output_color_space: u32
+    pub down_scale: u32
+    pub src_data: Vec<u8>
+}
+
+pub fn JpgDecSubSlot.empty() -> JpgDecSubSlot {
+    JpgDecSubSlot {
+        in_use: false,
+        main_handle: 0u32,
+        src_select: 0u32,
+        file_name: "",
+        file_offset: 0u64,
+        file_size: 0u32,
+        stream_ptr: 0u32,
+        stream_size: 0u32,
+        header_read: false,
+        param_set: false,
+        header: JpgHeader {},
+        output_color_space: CELL_JPGDEC_RGB,
+        down_scale: 1u32,
+        src_data: [],
+    }
+}
+
+pub struct JpgDecState {
+    pub main_in_use: [bool; 4]
+    pub subs: Vec<JpgDecSubSlot>
+    pub vfs: Map<str, Vec<u8>>
+}
+
+pub fn JpgDecState.new() -> JpgDecState {
+    let subs = Vec.with_capacity<JpgDecSubSlot>(CELL_JPGDEC_MAX_SUBHANDLES)
+    for _i in 0u64..CELL_JPGDEC_MAX_SUBHANDLES {
+        subs.push(JpgDecSubSlot.empty())
+    }
+    JpgDecState {
+        main_in_use: [false; 4],
+        subs,
+        vfs: Map.new(),
+    }
+}
+
+pub fn JpgDecState.register_file(mut st: JpgDecState, move path: str, move data: Vec<u8>) {
+    st.vfs.insert(move path, move data)
+}
+
+pub fn cell_jpg_dec_create(
+    mut st: JpgDecState,
+    mut vm: ps3_vm.GuestVm,
+    main_handle_addr: u32,
+    _thread_in_addr: u32,
+    thread_out_addr: u32,
+) -> i32 {
+    if main_handle_addr == 0u32 { return CELL_JPGDEC_ERROR_ARG }
+    for i in 0u64..CELL_JPGDEC_MAX_HANDLES {
+        if !st.main_in_use[i] {
+            st.main_in_use[i] = true
+            vm.write_u32(main_handle_addr, i.to_u32())
+            if thread_out_addr != 0u32 {
+                vm.write_u32(thread_out_addr, 0x00010000u32)
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_JPGDEC_ERROR_BUSY
+}
+
+pub fn cell_jpg_dec_destroy(mut st: JpgDecState, main_handle: u32) -> i32 {
+    let hi = main_handle.to_u64()
+    if hi >= CELL_JPGDEC_MAX_HANDLES || !st.main_in_use[hi] {
+        return CELL_JPGDEC_ERROR_ARG
+    }
+    for i in 0u64..CELL_JPGDEC_MAX_SUBHANDLES {
+        if st.subs[i].in_use && st.subs[i].main_handle == main_handle {
+            st.subs[i] = JpgDecSubSlot.empty()
+        }
+    }
+    st.main_in_use[hi] = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_jpg_dec_open(
+    mut st: JpgDecState,
+    mut vm: ps3_vm.GuestVm,
+    main_handle: u32,
+    sub_handle_addr: u32,
+    src_addr: u32,
+    open_info_addr: u32,
+) -> i32 {
+    let hi = main_handle.to_u64()
+    if hi >= CELL_JPGDEC_MAX_HANDLES || !st.main_in_use[hi] {
+        return CELL_JPGDEC_ERROR_SEQ
+    }
+    if sub_handle_addr == 0u32 || src_addr == 0u32 {
+        return CELL_JPGDEC_ERROR_ARG
+    }
+    let src_select = vm.read_u32(src_addr + 0u32)
+    let file_offset = vm.read_u64(src_addr + 1032u32)
+    let file_size = vm.read_u32(src_addr + 1040u32)
+    let stream_ptr = vm.read_u64(src_addr + 1048u32).to_u32()
+    let stream_size = vm.read_u32(src_addr + 1056u32)
+    let fname = if src_select == CELL_JPGDEC_FILE {
+        vm.read_cstr(src_addr + 4u32, 1024u64)
+    } else {
+        ""
+    }
+    for i in 0u64..CELL_JPGDEC_MAX_SUBHANDLES {
+        if !st.subs[i].in_use {
+            st.subs[i] = JpgDecSubSlot {
+                in_use: true,
+                main_handle,
+                src_select,
+                file_name: fname,
+                file_offset,
+                file_size,
+                stream_ptr,
+                stream_size,
+                header_read: false,
+                param_set: false,
+                header: JpgHeader {},
+                output_color_space: CELL_JPGDEC_RGB,
+                down_scale: 1u32,
+                src_data: [],
+            }
+            vm.write_u32(sub_handle_addr, i.to_u32())
+            if open_info_addr != 0u32 {
+                vm.write_u32(open_info_addr, 0u32)
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_JPGDEC_ERROR_BUSY
+}
+
+priv fn jpgdec_ensure_loaded(mut st: JpgDecState, si: u64, vm: ps3_vm.GuestVm) -> bool {
+    if st.subs[si].src_data.len() > 0u64 { return true }
+    if st.subs[si].src_select == CELL_JPGDEC_BUFFER {
+        let ptr = st.subs[si].stream_ptr
+        let sz = st.subs[si].stream_size.to_u64()
+        if ptr == 0u32 || sz == 0u64 { return false }
+        st.subs[si].src_data = vm.read_bytes(ptr, sz)
+        return true
+    }
+    if st.subs[si].src_select == CELL_JPGDEC_FILE {
+        let found = st.vfs.get_view(st.subs[si].file_name)
+        let .Some(bytes) = found else { return false }
+        let off = st.subs[si].file_offset
+        if off >= bytes.len() { return false }
+        let avail = bytes.len() - off
+        let req = st.subs[si].file_size.to_u64()
+        let take = if req > 0u64 && req < avail { req } else { avail }
+        let out = Vec.with_capacity<u8>(take)
+        for i in 0u64..take {
+            out.push(bytes[off + i])
+        }
+        st.subs[si].src_data = move out
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn cell_jpg_dec_read_header(
+    mut st: JpgDecState,
+    mut vm: ps3_vm.GuestVm,
+    _main_handle: u32,
+    sub_handle: u32,
+    info_addr: u32,
+) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_JPGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_JPGDEC_ERROR_SEQ
+    }
+    if info_addr == 0u32 { return CELL_JPGDEC_ERROR_ARG }
+    if !jpgdec_ensure_loaded(mut st, si, vm) {
+        return CELL_JPGDEC_ERROR_OPEN_FILE
+    }
+    let res = jpg_decode_info(st.subs[si].src_data.view_of())
+    let .Ok(hdr) = res else {
+        return res.err() ?? CELL_JPGDEC_ERROR_HEADER
+    }
+    st.subs[si].header = hdr
+    st.subs[si].header_read = true
+    vm.write_u32(info_addr + 0u32, hdr.width)
+    vm.write_u32(info_addr + 4u32, hdr.height)
+    vm.write_u32(info_addr + 8u32, hdr.num_components)
+    vm.write_u32(info_addr + 12u32, hdr.color_space)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_jpg_dec_set_parameter(
+    mut st: JpgDecState,
+    mut vm: ps3_vm.GuestVm,
+    _main_handle: u32,
+    sub_handle: u32,
+    in_param_addr: u32,
+    out_param_addr: u32,
+) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_JPGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_JPGDEC_ERROR_SEQ
+    }
+    if in_param_addr == 0u32 || out_param_addr == 0u32 {
+        return CELL_JPGDEC_ERROR_ARG
+    }
+    if !st.subs[si].header_read { return CELL_JPGDEC_ERROR_SEQ }
+    let raw_cs = vm.read_u32(in_param_addr + 8u32)
+    let raw_ds = vm.read_u32(in_param_addr + 12u32)
+    let (out_cs, out_comp): (u32, u32) = match raw_cs {
+        1 => (CELL_JPGDEC_GRAYSCALE, 1u32),
+        2 => (CELL_JPGDEC_RGB, 3u32),
+        10 => (CELL_JPGDEC_RGBA, 4u32),
+        20 => (CELL_JPGDEC_ARGB, 4u32),
+        _ => (CELL_JPGDEC_RGB, 3u32),
+    }
+    let ds = if raw_ds > 0u32 { raw_ds } else { 1u32 }
+    let out_w = st.subs[si].header.width / ds
+    let out_h = st.subs[si].header.height / ds
+    let fw = if out_w == 0u32 { 1u32 } else { out_w }
+    let fh = if out_h == 0u32 { 1u32 } else { out_h }
+
+    st.subs[si].output_color_space = out_cs
+    st.subs[si].down_scale = ds
+    st.subs[si].param_set = true
+
+    let width_byte = fw.to_u64() * out_comp.to_u64()
+    vm.write_u64(out_param_addr + 0u32, width_byte)
+    vm.write_u32(out_param_addr + 8u32, fw)
+    vm.write_u32(out_param_addr + 12u32, fh)
+    vm.write_u32(out_param_addr + 16u32, out_comp)
+    vm.write_u32(out_param_addr + 20u32, 0u32)
+    vm.write_u32(out_param_addr + 24u32, out_cs)
+    vm.write_u32(out_param_addr + 28u32, ds)
+    vm.write_u32(out_param_addr + 32u32, (width_byte * fh.to_u64()).to_u32())
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_jpg_dec_decode_data(
+    st: JpgDecState,
+    mut vm: ps3_vm.GuestVm,
+    _main_handle: u32,
+    sub_handle: u32,
+    data_addr: u32,
+    data_info_addr: u32,
+) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_JPGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_JPGDEC_ERROR_SEQ
+    }
+    if data_addr == 0u32 || data_info_addr == 0u32 {
+        return CELL_JPGDEC_ERROR_ARG
+    }
+    if !st.subs[si].header_read || !st.subs[si].param_set {
+        return CELL_JPGDEC_ERROR_SEQ
+    }
+    let out_cs = st.subs[si].output_color_space
+    let desired: u32 = match out_cs {
+        1 => 1u32,
+        2 => 3u32,
+        _ => 4u32,
+    }
+    let res = jpg_decode(st.subs[si].src_data.view_of(), desired)
+    let .Ok(img) = res else {
+        vm.write_u32(data_info_addr, CELL_JPGDEC_DEC_STATUS_STOP)
+        return res.err() ?? CELL_JPGDEC_ERROR_STREAM_FORMAT
+    }
+    let pixels = img.pixels.clone()
+    if out_cs == CELL_JPGDEC_ARGB && desired == 4u32 {
+        let count = pixels.len() / 4u64
+        for i in 0u64..count {
+            let b = i * 4u64
+            let r = pixels[b]
+            let g = pixels[b + 1u64]
+            let bl = pixels[b + 2u64]
+            let a = pixels[b + 3u64]
+            pixels[b] = a
+            pixels[b + 1u64] = r
+            pixels[b + 2u64] = g
+            pixels[b + 3u64] = bl
+        }
+    }
+    // Simple nearest-neighbor downscale if requested
+    let ds = st.subs[si].down_scale
+    if ds <= 1u32 {
+        vm.write_bytes(data_addr, pixels.view_of())
+    } else {
+        let sw = img.header.width
+        let sh = img.header.height
+        let dw = if sw / ds == 0u32 { 1u32 } else { sw / ds }
+        let dh = if sh / ds == 0u32 { 1u32 } else { sh / ds }
+        let dst = Vec.with_capacity<u8>(dw.to_u64() * dh.to_u64() * desired.to_u64())
+        for y in 0u32..dh {
+            for x in 0u32..dw {
+                let si_p = ((y * ds).to_u64() * sw.to_u64() + (x * ds).to_u64()) * desired.to_u64()
+                for c in 0u64..desired.to_u64() {
+                    dst.push(pixels[si_p + c])
+                }
+            }
+        }
+        vm.write_bytes(data_addr, dst.view_of())
+    }
+    vm.write_u32(data_info_addr, CELL_JPGDEC_DEC_STATUS_FINISH)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_jpg_dec_close(mut st: JpgDecState, _main_handle: u32, sub_handle: u32) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_JPGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_JPGDEC_ERROR_SEQ
+    }
+    st.subs[si] = JpgDecSubSlot.empty()
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellJpgEnc HLE State & API
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct JpgEncSlot {
+    pub in_use: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub color_space: u32 = 0u32
+    pub quality: u32 = 85u32
+}
+
+pub struct JpgEncState {
+    pub slots: [JpgEncSlot; 4]
+}
+
+pub fn JpgEncState.new() -> JpgEncState {
+    JpgEncState { slots: [JpgEncSlot {}; 4] }
+}
+
+pub fn cell_jpg_enc_query_attr(mut vm: ps3_vm.GuestVm, _param_addr: u32, work_mem_size_addr: u32) -> i32 {
+    if work_mem_size_addr == 0u32 { return CELL_JPGENC_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(work_mem_size_addr, 1048576u32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_jpg_enc_create(
+    mut st: JpgEncState,
+    mut vm: ps3_vm.GuestVm,
+    param_addr: u32,
+    handle_addr: u32,
+) -> i32 {
+    if param_addr == 0u32 || handle_addr == 0u32 {
+        return CELL_JPGENC_ERROR_INVALID_ARGUMENT
+    }
+    let width = vm.read_u32(param_addr + 0u32)
+    let height = vm.read_u32(param_addr + 4u32)
+    let color_space = vm.read_u32(param_addr + 8u32)
+    let q = vm.read_u32(param_addr + 12u32)
+    for i in 0u64..CELL_JPGENC_HANDLE_MAX {
+        if !st.slots[i].in_use {
+            st.slots[i] = JpgEncSlot {
+                in_use: true,
+                width,
+                height,
+                color_space,
+                quality: if q == 0u32 { 85u32 } else { q },
+            }
+            vm.write_u32(handle_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_JPGENC_ERROR_OUT_OF_MEMORY
+}
+
+pub fn cell_jpg_enc_destroy(mut st: JpgEncState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_JPGENC_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_JPGENC_ERROR_INVALID_ARGUMENT
+    }
+    st.slots[hi].in_use = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_jpg_enc_reset(st: JpgEncState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_JPGENC_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_JPGENC_ERROR_INVALID_ARGUMENT
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_jpg_enc_encode(
+    st: JpgEncState,
+    mut vm: ps3_vm.GuestVm,
+    handle: u32,
+    input_addr: u32,
+    output_info_addr: u32,
+    dst_buf_addr: u32,
+    dst_buf_cap: u32,
+) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_JPGENC_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_JPGENC_ERROR_INVALID_ARGUMENT
+    }
+    if input_addr == 0u32 || output_info_addr == 0u32 {
+        return CELL_JPGENC_ERROR_INVALID_ARGUMENT
+    }
+    let slot = st.slots[hi]
+    let count = slot.width.to_u64() * slot.height.to_u64()
+    let (ch, src_vec) = match slot.color_space {
+        0 => {
+            let raw = vm.read_bytes(input_addr, count * 4u64)
+            let rgb = Vec.with_capacity<u8>(count * 3u64)
+            for i in 0u64..count {
+                let b = i * 4u64
+                rgb.push(raw[b + 1u64])
+                rgb.push(raw[b + 2u64])
+                rgb.push(raw[b + 3u64])
+            }
+            (3u32, rgb)
+        }
+        1 => {
+            let raw = vm.read_bytes(input_addr, count * 4u64)
+            let rgb = Vec.with_capacity<u8>(count * 3u64)
+            for i in 0u64..count {
+                let b = i * 4u64
+                rgb.push(raw[b])
+                rgb.push(raw[b + 1u64])
+                rgb.push(raw[b + 2u64])
+            }
+            (3u32, rgb)
+        }
+        3 => {
+            let raw = vm.read_bytes(input_addr, count)
+            (1u32, raw)
+        }
+        _ => {
+            let raw = vm.read_bytes(input_addr, count * 3u64)
+            (3u32, raw)
+        }
+    }
+    let enc_res = jpg_encode(src_vec.view_of(), slot.width, slot.height, ch, slot.quality)
+    let .Ok(jpg_bytes) = enc_res else {
+        return enc_res.err() ?? CELL_JPGENC_ERROR_FATAL
+    }
+    let written_ptr: u32 = if dst_buf_addr != 0u32 && jpg_bytes.len() <= dst_buf_cap.to_u64() {
+        vm.write_bytes(dst_buf_addr, jpg_bytes.view_of())
+        dst_buf_addr
+    } else {
+        0u32
+    }
+    vm.write_u32(output_info_addr + 0u32, written_ptr)
+    vm.write_u32(output_info_addr + 4u32, jpg_bytes.len().to_u32())
+    ps3_core.CELL_OK
+}

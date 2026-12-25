@@ -1,0 +1,1239 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// Basic-Block CFG Builder, Liveness Analysis, Register-Caching Optimizer
+// & Lean Memory-Accessor Planner
+// Ported from ppu_regcache.py, ppu_regcache_v241.py, ppu_memacc_v243.py
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum CfgEdgeKind {
+    Fallthrough
+    Branch
+    CondBranch
+    JumpTable
+    Return
+    IndirectTail
+}
+
+@derive(Copy, Eq)
+pub struct CfgEdge {
+    pub target_addr: u32
+    pub target_bb: i32
+    pub kind: CfgEdgeKind
+}
+
+pub struct BasicBlock {
+    pub id: u64
+    pub start: u32
+    pub end: u32
+    pub insn_start: u64
+    pub insn_end: u64
+    pub succs: Vec<CfgEdge>
+    pub preds: Vec<u64>
+    pub has_call: bool
+    pub has_syscall: bool
+    pub has_indirect: bool
+    pub ends_with_return: bool
+    pub use_gpr: u32
+    pub def_gpr: u32
+    pub use_fpr: u32
+    pub def_fpr: u32
+    pub use_vr: u32
+    pub def_vr: u32
+    pub use_cr: bool
+    pub def_cr: bool
+    pub use_xer: bool
+    pub def_xer: bool
+    pub live_in_gpr: u32
+    pub live_out_gpr: u32
+    pub live_in_fpr: u32
+    pub live_out_fpr: u32
+    pub live_in_vr: u32
+    pub live_out_vr: u32
+}
+
+pub struct FuncCfg {
+    pub entry: u32
+    pub start: u32
+    pub end: u32
+    pub blocks: Vec<BasicBlock>
+    pub is_single_block: bool
+    pub has_back_edge: bool
+    pub insn_count: u64
+}
+
+@derive(Copy, Eq)
+pub enum RegKind {
+    Gpr
+    Fpr
+    Vr
+    Cr
+    Xer
+}
+
+@derive(Copy, Eq)
+pub struct RegId {
+    pub kind: RegKind
+    pub index: u8
+}
+
+pub struct RegCacheEntry {
+    pub reg: RegId
+    pub ref_count: u64
+    pub is_eager: bool
+    pub is_read: bool
+    pub is_written: bool
+    pub local_name: str
+}
+
+@derive(Copy, Eq)
+pub struct RegSyncPoint {
+    pub insn_idx: u64
+    pub addr: u32
+    pub is_call: bool
+    pub is_return: bool
+    pub is_conditional: bool
+    pub needs_drain: bool
+    pub spill_gpr_mask: u32
+    pub spill_fpr_mask: u32
+    pub spill_vr_mask: u32
+    pub spill_cr: bool
+    pub spill_xer: bool
+}
+
+pub struct RegCachePlan {
+    pub entries: Vec<RegCacheEntry>
+    pub cached_gpr_mask: u32
+    pub cached_fpr_mask: u32
+    pub cached_vr_mask: u32
+    pub cache_cr: bool
+    pub cache_xer: bool
+    pub eager_gpr_mask: u32
+    pub eager_fpr_mask: u32
+    pub eager_vr_mask: u32
+    pub eager_cr: bool
+    pub eager_xer: bool
+    pub sync_points: Vec<RegSyncPoint>
+    pub lazy_load_count: u64
+    pub spill_count: u64
+    pub fixpoint_iters: u64
+}
+
+pub struct MemLeanPlan {
+    pub eligible: bool
+    pub use_lean_accessors: bool
+    pub load_count: u64
+    pub store_count: u64
+    pub stvx_count: u64
+    pub atomic_count: u64
+    pub reason: str
+}
+
+// ============================================================================
+// Per-Instruction Register Use/Def Extraction
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct InsnRegEffects {
+    pub read_gpr: u32
+    pub write_gpr: u32
+    pub read_fpr: u32
+    pub write_fpr: u32
+    pub read_vr: u32
+    pub write_vr: u32
+    pub read_cr: bool
+    pub write_cr: bool
+    pub read_xer: bool
+    pub write_xer: bool
+    pub is_call: bool
+    pub is_syscall: bool
+    pub is_return: bool
+    pub is_indirect_jump: bool
+    pub is_indirect_call: bool
+    pub is_cond_branch: bool
+}
+
+@overflow(wrap)
+priv fn reg_bit(r: u8) -> u32 {
+    1u32 << (r & 31u8).to_u32()
+}
+
+@overflow(wrap)
+pub fn insn_reg_effects(ins: PpuInsn) -> InsnRegEffects {
+    let e = InsnRegEffects {
+        read_gpr: 0u32,
+        write_gpr: 0u32,
+        read_fpr: 0u32,
+        write_fpr: 0u32,
+        read_vr: 0u32,
+        write_vr: 0u32,
+        read_cr: false,
+        write_cr: false,
+        read_xer: false,
+        write_xer: false,
+        is_call: false,
+        is_syscall: false,
+        is_return: false,
+        is_indirect_jump: false,
+        is_indirect_call: false,
+        is_cond_branch: false,
+    }
+    let op = ins.opcode
+    let mn = ins.mnemonic
+
+    match ins.kind {
+        .Nop => return e,
+        .Syscall => {
+            e.is_syscall = true
+            e.is_call = true
+            return e
+        },
+        .Branch => return e,
+        .BranchLink => {
+            e.is_call = true
+            return e
+        },
+        .BranchCond => {
+            e.is_cond_branch = true
+            if (ins.bo & 0x10u8) == 0u8 { e.read_cr = true }
+            return e
+        },
+        .BranchCondLink => {
+            e.is_cond_branch = true
+            e.is_call = true
+            if (ins.bo & 0x10u8) == 0u8 { e.read_cr = true }
+            return e
+        },
+        .BranchLr => {
+            if ins.lk { e.is_indirect_call = true; e.is_call = true } else { e.is_return = true }
+            return e
+        },
+        .BranchCondLr => {
+            e.is_cond_branch = true
+            if (ins.bo & 0x10u8) == 0u8 { e.read_cr = true }
+            if ins.lk { e.is_indirect_call = true; e.is_call = true } else { e.is_return = true }
+            return e
+        },
+        .BranchCtr => {
+            if ins.lk { e.is_indirect_call = true; e.is_call = true } else { e.is_indirect_jump = true }
+            return e
+        },
+        .BranchCondCtr => {
+            e.is_cond_branch = true
+            if (ins.bo & 0x10u8) == 0u8 { e.read_cr = true }
+            if ins.lk { e.is_indirect_call = true; e.is_call = true } else { e.is_indirect_jump = true }
+            return e
+        },
+        .CrLogic => {
+            e.read_cr = true
+            e.write_cr = true
+            return e
+        },
+        .ArithImm => {
+            e.write_gpr = reg_bit(ins.rd)
+            if !((op == 14u8 || op == 15u8) && ins.ra == 0u8) {
+                e.read_gpr = reg_bit(ins.ra)
+            }
+            if op == 8u8 || op == 12u8 || op == 13u8 { e.write_xer = true }
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .ArithReg => {
+            e.write_gpr = reg_bit(ins.rd)
+            e.read_gpr = reg_bit(ins.ra)
+            let xo9 = ins.xo & 0x1FFu16
+            if !(xo9 == 202u16 || xo9 == 234u16 || xo9 == 200u16 || xo9 == 232u16 || xo9 == 104u16) {
+                e.read_gpr = e.read_gpr | reg_bit(ins.rb)
+            }
+            if xo9 == 10u16 || xo9 == 8u16 || xo9 == 138u16 || xo9 == 136u16 ||
+               xo9 == 202u16 || xo9 == 234u16 || xo9 == 200u16 || xo9 == 232u16 {
+                e.read_xer = true
+                e.write_xer = true
+            }
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .LogicImm => {
+            e.read_gpr = reg_bit(ins.rd)
+            e.write_gpr = reg_bit(ins.ra)
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .LogicReg => {
+            e.read_gpr = reg_bit(ins.rd)
+            if !(ins.xo == 954u16 || ins.xo == 922u16 || ins.xo == 986u16 || ins.xo == 26u16 || ins.xo == 58u16) {
+                e.read_gpr = e.read_gpr | reg_bit(ins.rb)
+            }
+            e.write_gpr = reg_bit(ins.ra)
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .ShiftRotate32 => {
+            e.read_gpr = reg_bit(ins.rd)
+            if op == 20u8 { e.read_gpr = e.read_gpr | reg_bit(ins.ra) }
+            if op == 23u8 || ins.xo == 24u16 || ins.xo == 536u16 || ins.xo == 792u16 {
+                e.read_gpr = e.read_gpr | reg_bit(ins.rb)
+            }
+            if ins.xo == 792u16 || ins.xo == 824u16 { e.write_xer = true }
+            e.write_gpr = reg_bit(ins.ra)
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .ShiftRotate64 => {
+            e.read_gpr = reg_bit(ins.rd)
+            if op == 30u8 && ins.xo == 3u16 { e.read_gpr = e.read_gpr | reg_bit(ins.ra) }
+            if (op == 30u8 && (ins.xo == 8u16 || ins.xo == 9u16)) ||
+               ins.xo == 27u16 || ins.xo == 539u16 || ins.xo == 794u16 {
+                e.read_gpr = e.read_gpr | reg_bit(ins.rb)
+            }
+            if ins.xo == 794u16 || ins.xo == 826u16 || ins.xo == 827u16 { e.write_xer = true }
+            e.write_gpr = reg_bit(ins.ra)
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .CompareImm => {
+            e.read_gpr = reg_bit(ins.ra)
+            e.read_xer = true
+            e.write_cr = true
+            return e
+        },
+        .CompareReg => {
+            e.read_gpr = reg_bit(ins.ra) | reg_bit(ins.rb)
+            e.read_xer = true
+            e.write_cr = true
+            return e
+        },
+        .Load => {
+            e.write_gpr = reg_bit(ins.rd)
+            if ins.ra != 0u8 {
+                e.read_gpr = reg_bit(ins.ra)
+                if op == 33u8 || op == 35u8 || op == 41u8 || op == 43u8 || (op == 58u8 && ins.xo == 1u16) {
+                    e.write_gpr = e.write_gpr | reg_bit(ins.ra)
+                }
+            }
+            return e
+        },
+        .Store => {
+            e.read_gpr = reg_bit(ins.rd)
+            if ins.ra != 0u8 {
+                e.read_gpr = e.read_gpr | reg_bit(ins.ra)
+                if op == 37u8 || op == 39u8 || op == 45u8 || (op == 62u8 && ins.xo == 1u16) {
+                    e.write_gpr = reg_bit(ins.ra)
+                }
+            }
+            return e
+        },
+        .LoadIndexed => {
+            e.write_gpr = reg_bit(ins.rd)
+            e.read_gpr = reg_bit(ins.rb)
+            if ins.ra != 0u8 {
+                e.read_gpr = e.read_gpr | reg_bit(ins.ra)
+                if ins.xo == 55u16 || ins.xo == 119u16 || ins.xo == 311u16 ||
+                   ins.xo == 375u16 || ins.xo == 53u16 || ins.xo == 373u16 {
+                    e.write_gpr = e.write_gpr | reg_bit(ins.ra)
+                }
+            }
+            return e
+        },
+        .StoreIndexed => {
+            e.read_gpr = reg_bit(ins.rd) | reg_bit(ins.rb)
+            if ins.ra != 0u8 {
+                e.read_gpr = e.read_gpr | reg_bit(ins.ra)
+                if ins.xo == 183u16 || ins.xo == 247u16 || ins.xo == 439u16 || ins.xo == 181u16 {
+                    e.write_gpr = reg_bit(ins.ra)
+                }
+            }
+            return e
+        },
+        .LoadReserve => {
+            e.write_gpr = reg_bit(ins.rd)
+            e.read_gpr = reg_bit(ins.rb)
+            if ins.ra != 0u8 { e.read_gpr = e.read_gpr | reg_bit(ins.ra) }
+            return e
+        },
+        .StoreConditional => {
+            e.read_gpr = reg_bit(ins.rd) | reg_bit(ins.rb)
+            if ins.ra != 0u8 { e.read_gpr = e.read_gpr | reg_bit(ins.ra) }
+            e.write_cr = true
+            return e
+        },
+        .LoadMultiple => {
+            if ins.ra != 0u8 { e.read_gpr = reg_bit(ins.ra) }
+            let start = ins.rd.to_u32()
+            for r in start..32u32 { e.write_gpr = e.write_gpr | (1u32 << r) }
+            return e
+        },
+        .StoreMultiple => {
+            if ins.ra != 0u8 { e.read_gpr = reg_bit(ins.ra) }
+            let start = ins.rd.to_u32()
+            for r in start..32u32 { e.read_gpr = e.read_gpr | (1u32 << r) }
+            return e
+        },
+        .FpLoad => {
+            e.write_fpr = reg_bit(ins.rd)
+            if op == 31u8 {
+                e.read_gpr = reg_bit(ins.rb)
+                if ins.ra != 0u8 {
+                    e.read_gpr = e.read_gpr | reg_bit(ins.ra)
+                    if ins.xo == 567u16 || ins.xo == 631u16 { e.write_gpr = reg_bit(ins.ra) }
+                }
+            } else if ins.ra != 0u8 {
+                e.read_gpr = reg_bit(ins.ra)
+                if op == 49u8 || op == 51u8 { e.write_gpr = reg_bit(ins.ra) }
+            }
+            return e
+        },
+        .FpStore => {
+            e.read_fpr = reg_bit(ins.rd)
+            if op == 31u8 {
+                e.read_gpr = reg_bit(ins.rb)
+                if ins.ra != 0u8 {
+                    e.read_gpr = e.read_gpr | reg_bit(ins.ra)
+                    if ins.xo == 695u16 || ins.xo == 759u16 { e.write_gpr = reg_bit(ins.ra) }
+                }
+            } else if ins.ra != 0u8 {
+                e.read_gpr = reg_bit(ins.ra)
+                if op == 53u8 || op == 55u8 { e.write_gpr = reg_bit(ins.ra) }
+            }
+            return e
+        },
+        .FpArith => {
+            e.write_fpr = reg_bit(ins.rd)
+            if ins.xo == 25u16 {
+                e.read_fpr = reg_bit(ins.ra) | reg_bit(ins.rc_reg)
+            } else if ins.xo == 29u16 || ins.xo == 28u16 || ins.xo == 31u16 || ins.xo == 30u16 || ins.xo == 23u16 {
+                e.read_fpr = reg_bit(ins.ra) | reg_bit(ins.rc_reg) | reg_bit(ins.rb)
+            } else if ins.xo == 22u16 || ins.xo == 24u16 || ins.xo == 26u16 {
+                e.read_fpr = reg_bit(ins.rb)
+            } else {
+                e.read_fpr = reg_bit(ins.ra) | reg_bit(ins.rb)
+            }
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .FpCompare => {
+            e.read_fpr = reg_bit(ins.ra) | reg_bit(ins.rb)
+            e.write_cr = true
+            return e
+        },
+        .FpMisc => {
+            if ins.xo != 711u16 && ins.xo != 64u16 && ins.xo != 70u16 && ins.xo != 38u16 && ins.xo != 134u16 {
+                e.write_fpr = reg_bit(ins.rd)
+            }
+            if ins.xo != 583u16 && ins.xo != 64u16 && ins.xo != 70u16 && ins.xo != 38u16 && ins.xo != 134u16 {
+                e.read_fpr = reg_bit(ins.rb)
+            }
+            if ins.xo == 64u16 || ins.rc { e.write_cr = true }
+            return e
+        },
+        .SprMove => {
+            if mn == "mfcr" {
+                e.read_cr = true
+                e.write_gpr = reg_bit(ins.rd)
+            } else if mn == "mtcr" || mn == "mtcrf" {
+                e.read_gpr = reg_bit(ins.rd)
+                if mn == "mtcrf" { e.read_cr = true }
+                e.write_cr = true
+            } else if mn == "mflr" || mn == "mfctr" || mn == "mftb" || mn == "mftbu" {
+                e.write_gpr = reg_bit(ins.rd)
+            } else if mn == "mfspr" {
+                e.write_gpr = reg_bit(ins.rd)
+                if ins.uimm == 1u32 { e.read_xer = true }
+            } else if mn == "mtspr" {
+                e.read_gpr = reg_bit(ins.rd)
+                if ins.uimm == 1u32 { e.write_xer = true }
+            } else {
+                e.read_gpr = reg_bit(ins.rd)
+            }
+            return e
+        },
+        .VmxLoad => {
+            e.write_vr = reg_bit(ins.rd)
+            e.read_gpr = reg_bit(ins.rb)
+            if ins.ra != 0u8 { e.read_gpr = e.read_gpr | reg_bit(ins.ra) }
+            return e
+        },
+        .VmxStore => {
+            e.read_vr = reg_bit(ins.rd)
+            e.read_gpr = reg_bit(ins.rb)
+            if ins.ra != 0u8 { e.read_gpr = e.read_gpr | reg_bit(ins.ra) }
+            return e
+        },
+        .VmxPerm => {
+            e.write_vr = reg_bit(ins.rd)
+            e.read_vr = reg_bit(ins.ra) | reg_bit(ins.rb)
+            if ins.xo != 44u16 { e.read_vr = e.read_vr | reg_bit(ins.rc_reg) }
+            return e
+        },
+        .VmxCompare => {
+            e.write_vr = reg_bit(ins.rd)
+            e.read_vr = reg_bit(ins.ra) | reg_bit(ins.rb)
+            if ins.rc { e.write_cr = true }
+            return e
+        },
+        .VmxSplat => {
+            e.write_vr = reg_bit(ins.rd)
+            if ins.xo == 524u16 || ins.xo == 588u16 || ins.xo == 652u16 {
+                e.read_vr = reg_bit(ins.rb)
+            }
+            return e
+        },
+        .VmxConvert => {
+            e.write_vr = reg_bit(ins.rd)
+            e.read_vr = reg_bit(ins.rb)
+            return e
+        },
+        .VmxAlu => {
+            e.write_vr = reg_bit(ins.rd)
+            e.read_vr = reg_bit(ins.ra) | reg_bit(ins.rb)
+            if ins.xo == 46u16 || ins.xo == 47u16 {
+                e.read_vr = e.read_vr | reg_bit(ins.rc_reg)
+            }
+            return e
+        },
+        .CacheSync => {
+            if ins.rb != 0u8 { e.read_gpr = reg_bit(ins.rb) }
+            if ins.ra != 0u8 { e.read_gpr = e.read_gpr | reg_bit(ins.ra) }
+            return e
+        },
+        .Trap => {
+            e.read_gpr = reg_bit(ins.ra)
+            if op == 31u8 { e.read_gpr = e.read_gpr | reg_bit(ins.rb) }
+            return e
+        },
+        .Unknown => return e,
+    }
+}
+
+// ============================================================================
+// Basic-Block CFG Builder
+// ============================================================================
+
+priv fn find_jt_for_addr(jump_tables: [JumpTable], addr: u32) -> Option<u64> {
+    for i in 0u64..jump_tables.len() {
+        if jump_tables[i].bctr_addr == addr {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn lookup_bb(addr_to_bb: Map<u32, u64>, addr: u32) -> i32 {
+    if (try addr_to_bb.get(addr)) is .Ok(id) {
+        return id.to_i32()
+    }
+    -1i32
+}
+
+@overflow(wrap)
+pub fn build_cfg(insns: [PpuInsn], entry: u32, jump_tables: [JumpTable]) -> FuncCfg {
+    let n = insns.len()
+    if n == 0u64 {
+        return FuncCfg {
+            entry,
+            start: entry,
+            end: entry,
+            blocks: [],
+            is_single_block: true,
+            has_back_edge: false,
+            insn_count: 0u64,
+        }
+    }
+    let fn_start = insns[0].addr
+    let fn_end = insns[n - 1u64].addr + 4u32
+
+    // Identify basic-block leader addresses
+    let leaders = Set.new<u32>()
+    let _ = leaders.insert(fn_start)
+    if entry >= fn_start && entry < fn_end {
+        let _ = leaders.insert(entry)
+    }
+
+    for i in 0u64..n {
+        let ins = insns[i]
+        let is_term = false
+        match ins.kind {
+            .Branch => {
+                if ins.has_branch_target && ins.branch_target >= fn_start && ins.branch_target < fn_end {
+                    let _ = leaders.insert(ins.branch_target)
+                }
+                is_term = true
+            },
+            .BranchCond => {
+                if ins.has_branch_target && ins.branch_target >= fn_start && ins.branch_target < fn_end {
+                    let _ = leaders.insert(ins.branch_target)
+                }
+                is_term = true
+            },
+            .BranchLr => { is_term = !ins.lk },
+            .BranchCondLr => { is_term = !ins.lk },
+            .BranchCtr => {
+                if !ins.lk {
+                    if find_jt_for_addr(jump_tables, ins.addr) is .Some(jti) {
+                        for k in 0u64..jump_tables[jti].targets.len() {
+                            let tgt = jump_tables[jti].targets[k]
+                            if tgt >= fn_start && tgt < fn_end {
+                                let _ = leaders.insert(tgt)
+                            }
+                        }
+                    }
+                    is_term = true
+                }
+            },
+            .BranchCondCtr => { is_term = !ins.lk },
+            _ => {},
+        }
+        if is_term && i + 1u64 < n {
+            let _ = leaders.insert(insns[i + 1u64].addr)
+        }
+    }
+
+    // Materialize blocks
+    let blocks: Vec<BasicBlock> = []
+    let addr_to_bb = Map.new<u32, u64>()
+    let i: u64 = 0u64
+    while i < n {
+        let bstart = insns[i].addr
+        let j = i + 1u64
+        while j < n && !leaders.contains(insns[j].addr) {
+            j = j + 1u64
+        }
+        let bend = insns[j - 1u64].addr + 4u32
+        let bb_id = blocks.len()
+        let _ = addr_to_bb.put(bstart, bb_id)
+
+        let use_g: u32 = 0u32
+        let def_g: u32 = 0u32
+        let use_f: u32 = 0u32
+        let def_f: u32 = 0u32
+        let use_v: u32 = 0u32
+        let def_v: u32 = 0u32
+        let use_cr = false
+        let def_cr = false
+        let use_xer = false
+        let def_xer = false
+        let has_call = false
+        let has_sys = false
+        let has_ind = false
+        let ends_ret = false
+
+        for k in i..j {
+            let eff = insn_reg_effects(insns[k])
+            use_g = use_g | (eff.read_gpr & (def_g ^ 0xFFFFFFFFu32))
+            def_g = def_g | eff.write_gpr
+            use_f = use_f | (eff.read_fpr & (def_f ^ 0xFFFFFFFFu32))
+            def_f = def_f | eff.write_fpr
+            use_v = use_v | (eff.read_vr & (def_v ^ 0xFFFFFFFFu32))
+            def_v = def_v | eff.write_vr
+            if eff.read_cr && !def_cr { use_cr = true }
+            if eff.write_cr { def_cr = true }
+            if eff.read_xer && !def_xer { use_xer = true }
+            if eff.write_xer { def_xer = true }
+            if eff.is_call { has_call = true }
+            if eff.is_syscall { has_sys = true }
+            if eff.is_indirect_call || eff.is_indirect_jump { has_ind = true }
+            if k == j - 1u64 && eff.is_return { ends_ret = true }
+        }
+
+        blocks.push(BasicBlock {
+            id: bb_id,
+            start: bstart,
+            end: bend,
+            insn_start: i,
+            insn_end: j,
+            succs: [],
+            preds: [],
+            has_call,
+            has_syscall: has_sys,
+            has_indirect: has_ind,
+            ends_with_return: ends_ret,
+            use_gpr: use_g,
+            def_gpr: def_g,
+            use_fpr: use_f,
+            def_fpr: def_f,
+            use_vr: use_v,
+            def_vr: def_v,
+            use_cr,
+            def_cr,
+            use_xer,
+            def_xer,
+            live_in_gpr: use_g,
+            live_out_gpr: 0u32,
+            live_in_fpr: use_f,
+            live_out_fpr: 0u32,
+            live_in_vr: use_v,
+            live_out_vr: 0u32,
+        })
+        i = j
+    }
+
+    // Wire edges
+    let has_back = false
+    for bi in 0u64..blocks.len() {
+        let last_idx = blocks[bi].insn_end - 1u64
+        let last = insns[last_idx]
+        let has_fall = bi + 1u64 < blocks.len()
+        let fall_addr: u32 = if has_fall { blocks[bi + 1u64].start } else { 0u32 }
+
+        match last.kind {
+            .Branch => {
+                if last.has_branch_target {
+                    let tbb = lookup_bb(addr_to_bb, last.branch_target)
+                    if tbb >= 0i32 && tbb.to_u64() <= bi { has_back = true }
+                    blocks[bi].succs.push(CfgEdge { target_addr: last.branch_target, target_bb: tbb, kind: .Branch })
+                    if tbb >= 0i32 { blocks[tbb.to_u64()].preds.push(bi) }
+                }
+            },
+            .BranchCond => {
+                if last.has_branch_target {
+                    let tbb = lookup_bb(addr_to_bb, last.branch_target)
+                    if tbb >= 0i32 && tbb.to_u64() <= bi { has_back = true }
+                    blocks[bi].succs.push(CfgEdge { target_addr: last.branch_target, target_bb: tbb, kind: .CondBranch })
+                    if tbb >= 0i32 { blocks[tbb.to_u64()].preds.push(bi) }
+                }
+                if has_fall {
+                    let fbb = (bi + 1u64).to_i32()
+                    blocks[bi].succs.push(CfgEdge { target_addr: fall_addr, target_bb: fbb, kind: .Fallthrough })
+                    blocks[bi + 1u64].preds.push(bi)
+                }
+            },
+            .BranchLr => {
+                if last.lk && has_fall {
+                    blocks[bi].succs.push(CfgEdge { target_addr: fall_addr, target_bb: (bi + 1u64).to_i32(), kind: .Fallthrough })
+                    blocks[bi + 1u64].preds.push(bi)
+                } else {
+                    blocks[bi].succs.push(CfgEdge { target_addr: 0u32, target_bb: -1i32, kind: .Return })
+                }
+            },
+            .BranchCondLr => {
+                if !last.lk {
+                    blocks[bi].succs.push(CfgEdge { target_addr: 0u32, target_bb: -1i32, kind: .Return })
+                }
+                if has_fall {
+                    blocks[bi].succs.push(CfgEdge { target_addr: fall_addr, target_bb: (bi + 1u64).to_i32(), kind: .Fallthrough })
+                    blocks[bi + 1u64].preds.push(bi)
+                }
+            },
+            .BranchCtr => {
+                if last.lk && has_fall {
+                    blocks[bi].succs.push(CfgEdge { target_addr: fall_addr, target_bb: (bi + 1u64).to_i32(), kind: .Fallthrough })
+                    blocks[bi + 1u64].preds.push(bi)
+                } else if find_jt_for_addr(jump_tables, last.addr) is .Some(jti) {
+                    let seen = Set.new<u32>()
+                    for k in 0u64..jump_tables[jti].targets.len() {
+                        let tgt = jump_tables[jti].targets[k]
+                        if seen.contains(tgt) { continue }
+                        let _ = seen.insert(tgt)
+                        let tbb = lookup_bb(addr_to_bb, tgt)
+                        if tbb >= 0i32 && tbb.to_u64() <= bi { has_back = true }
+                        blocks[bi].succs.push(CfgEdge { target_addr: tgt, target_bb: tbb, kind: .JumpTable })
+                        if tbb >= 0i32 { blocks[tbb.to_u64()].preds.push(bi) }
+                    }
+                } else {
+                    blocks[bi].succs.push(CfgEdge { target_addr: 0u32, target_bb: -1i32, kind: .IndirectTail })
+                }
+            },
+            .BranchCondCtr => {
+                if !last.lk {
+                    blocks[bi].succs.push(CfgEdge { target_addr: 0u32, target_bb: -1i32, kind: .IndirectTail })
+                }
+                if has_fall {
+                    blocks[bi].succs.push(CfgEdge { target_addr: fall_addr, target_bb: (bi + 1u64).to_i32(), kind: .Fallthrough })
+                    blocks[bi + 1u64].preds.push(bi)
+                }
+            },
+            _ => {
+                if has_fall {
+                    blocks[bi].succs.push(CfgEdge { target_addr: fall_addr, target_bb: (bi + 1u64).to_i32(), kind: .Fallthrough })
+                    blocks[bi + 1u64].preds.push(bi)
+                }
+            },
+        }
+    }
+
+    // Backward liveness dataflow fixpoint across basic blocks
+    let nb = blocks.len()
+    let changed = true
+    let iter_guard: u64 = 0u64
+    while changed && iter_guard < 128u64 {
+        changed = false
+        iter_guard = iter_guard + 1u64
+        let ri = nb
+        while ri > 0u64 {
+            ri = ri - 1u64
+            let out_g: u32 = 0u32
+            let out_f: u32 = 0u32
+            let out_v: u32 = 0u32
+            for si in 0u64..blocks[ri].succs.len() {
+                let tbb = blocks[ri].succs[si].target_bb
+                if tbb >= 0i32 {
+                    let ti = tbb.to_u64()
+                    out_g = out_g | blocks[ti].live_in_gpr
+                    out_f = out_f | blocks[ti].live_in_fpr
+                    out_v = out_v | blocks[ti].live_in_vr
+                }
+            }
+            let in_g = blocks[ri].use_gpr | (out_g & (blocks[ri].def_gpr ^ 0xFFFFFFFFu32))
+            let in_f = blocks[ri].use_fpr | (out_f & (blocks[ri].def_fpr ^ 0xFFFFFFFFu32))
+            let in_v = blocks[ri].use_vr | (out_v & (blocks[ri].def_vr ^ 0xFFFFFFFFu32))
+            if in_g != blocks[ri].live_in_gpr || out_g != blocks[ri].live_out_gpr ||
+               in_f != blocks[ri].live_in_fpr || out_f != blocks[ri].live_out_fpr ||
+               in_v != blocks[ri].live_in_vr || out_v != blocks[ri].live_out_vr {
+                blocks[ri].live_in_gpr = in_g
+                blocks[ri].live_out_gpr = out_g
+                blocks[ri].live_in_fpr = in_f
+                blocks[ri].live_out_fpr = out_f
+                blocks[ri].live_in_vr = in_v
+                blocks[ri].live_out_vr = out_v
+                changed = true
+            }
+        }
+    }
+
+    FuncCfg {
+        entry,
+        start: fn_start,
+        end: fn_end,
+        is_single_block: nb == 1u64,
+        blocks: move blocks,
+        has_back_edge: has_back,
+        insn_count: n,
+    }
+}
+
+// ============================================================================
+// Register-Caching Dataflow Optimizer (ppu_regcache.py + ppu_regcache_v241.py)
+// ============================================================================
+
+priv fn make_rc_name(prefix: str, idx: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_str(prefix)
+    b.push_u64(idx.to_u64())
+    b.into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn count_bits_u32(mask: u32) -> u64 {
+    std.u32.popcount(mask).to_u64()
+}
+
+@overflow(wrap)
+pub fn analyze_regcache(cfg: FuncCfg, insns: [PpuInsn], min_ref: u64, enable_vr: bool) -> RegCachePlan {
+    let gpr_refs: [u64; 32] = [0u64; 32]
+    let fpr_refs: [u64; 32] = [0u64; 32]
+    let vr_refs: [u64; 32] = [0u64; 32]
+    let gpr_rd: [bool; 32] = [false; 32]
+    let gpr_wr: [bool; 32] = [false; 32]
+    let fpr_rd: [bool; 32] = [false; 32]
+    let fpr_wr: [bool; 32] = [false; 32]
+    let vr_rd: [bool; 32] = [false; 32]
+    let vr_wr: [bool; 32] = [false; 32]
+    let cr_refs: u64 = 0u64
+    let xer_refs: u64 = 0u64
+    let cr_rd = false
+    let cr_wr = false
+    let xer_rd = false
+    let xer_wr = false
+
+    let effs: Vec<InsnRegEffects> = Vec.with_capacity<InsnRegEffects>(insns.len())
+    for i in 0u64..insns.len() {
+        let e = insn_reg_effects(insns[i])
+        let gmask = e.read_gpr | e.write_gpr
+        let fmask = e.read_fpr | e.write_fpr
+        let vmask = e.read_vr | e.write_vr
+        for r in 0u64..32u64 {
+            let b = 1u32 << r.to_u32()
+            if (gmask & b) != 0u32 { gpr_refs[r] = gpr_refs[r] + 1u64 }
+            if (e.read_gpr & b) != 0u32 { gpr_rd[r] = true }
+            if (e.write_gpr & b) != 0u32 { gpr_wr[r] = true }
+            if (fmask & b) != 0u32 { fpr_refs[r] = fpr_refs[r] + 1u64 }
+            if (e.read_fpr & b) != 0u32 { fpr_rd[r] = true }
+            if (e.write_fpr & b) != 0u32 { fpr_wr[r] = true }
+            if enable_vr {
+                if (vmask & b) != 0u32 { vr_refs[r] = vr_refs[r] + 1u64 }
+                if (e.read_vr & b) != 0u32 { vr_rd[r] = true }
+                if (e.write_vr & b) != 0u32 { vr_wr[r] = true }
+            }
+        }
+        if e.read_cr || e.write_cr { cr_refs = cr_refs + 1u64 }
+        if e.read_cr { cr_rd = true }
+        if e.write_cr { cr_wr = true }
+        if e.read_xer || e.write_xer { xer_refs = xer_refs + 1u64 }
+        if e.read_xer { xer_rd = true }
+        if e.write_xer { xer_wr = true }
+        effs.push(e)
+    }
+
+    let threshold = if min_ref == 0u64 { 1u64 } else { min_ref }
+    let cg: u32 = 0u32
+    let cf: u32 = 0u32
+    let cv: u32 = 0u32
+    for r in 0u64..32u64 {
+        let b = 1u32 << r.to_u32()
+        if gpr_refs[r] >= threshold { cg = cg | b }
+        if fpr_refs[r] >= threshold { cf = cf | b }
+        if enable_vr && vr_refs[r] >= threshold { cv = cv | b }
+    }
+    let ccr = cr_refs >= threshold
+    let cxer = xer_refs >= threshold
+
+    // Forward lazy-valid / may-dirty dataflow over basic blocks (ppu_regcache.py)
+    // Eager set E grows until no path can observe a register dirty-yet-stale.
+    let eg: u32 = 0u32
+    let ef: u32 = 0u32
+    let ev: u32 = 0u32
+    let ecr = false
+    let exer = false
+
+    let nb = cfg.blocks.len()
+    let iters: u64 = 0u64
+    let final_din_g: Vec<u32> = []
+    let final_din_f: Vec<u32> = []
+    let final_din_v: Vec<u32> = []
+    let final_din_cr: Vec<bool> = []
+    let final_din_xer: Vec<bool> = []
+    let lazy_loads: u64 = 0u64
+
+    if nb > 0u64 && (cg != 0u32 || cf != 0u32 || cv != 0u32 || ccr || cxer) {
+        let eff_view = effs.view_of()
+        let keep_going = true
+        while keep_going && iters < 32u64 {
+            iters = iters + 1u64
+            let vin_g = Vec.with_capacity<u32>(nb)
+            let din_g = Vec.with_capacity<u32>(nb)
+            let vin_f = Vec.with_capacity<u32>(nb)
+            let din_f = Vec.with_capacity<u32>(nb)
+            let vin_v = Vec.with_capacity<u32>(nb)
+            let din_v = Vec.with_capacity<u32>(nb)
+            let vin_cr = Vec.with_capacity<bool>(nb)
+            let din_cr = Vec.with_capacity<bool>(nb)
+            let vin_xer = Vec.with_capacity<bool>(nb)
+            let din_xer = Vec.with_capacity<bool>(nb)
+            let reach = Vec.with_capacity<bool>(nb)
+            for _bi in 0u64..nb {
+                vin_g.push(cg); din_g.push(0u32)
+                vin_f.push(cf); din_f.push(0u32)
+                vin_v.push(cv); din_v.push(0u32)
+                vin_cr.push(ccr); din_cr.push(false)
+                vin_xer.push(cxer); din_xer.push(false)
+                reach.push(false)
+            }
+            vin_g[0] = eg; vin_f[0] = ef; vin_v[0] = ev
+            vin_cr[0] = ecr; vin_xer[0] = exer
+            reach[0] = true
+
+            let conf_g: u32 = 0u32
+            let conf_f: u32 = 0u32
+            let conf_v: u32 = 0u32
+            let conf_cr = false
+            let conf_xer = false
+            let ll_cnt: u64 = 0u64
+
+            let df_changed = true
+            let df_guard: u64 = 0u64
+            while df_changed && df_guard < 64u64 {
+                df_changed = false
+                df_guard = df_guard + 1u64
+                for bi in 0u64..nb {
+                    if !reach[bi] { continue }
+                    let vg = vin_g[bi]; let dg = din_g[bi]
+                    let vf = vin_f[bi]; let df = din_f[bi]
+                    let vv = vin_v[bi]; let dv = din_v[bi]
+                    let vcr = vin_cr[bi]; let dcr = din_cr[bi]
+                    let vx = vin_xer[bi]; let dx = din_xer[bi]
+
+                    let b = cfg.blocks[bi]
+                    for k in b.insn_start..b.insn_end {
+                        let e = eff_view[k]
+                        let ng = (e.read_gpr & cg) & (vg ^ 0xFFFFFFFFu32)
+                        conf_g = conf_g | (ng & dg)
+                        vg = vg | ng
+                        ll_cnt = ll_cnt + count_bits_u32(ng & (dg ^ 0xFFFFFFFFu32))
+
+                        let nf = (e.read_fpr & cf) & (vf ^ 0xFFFFFFFFu32)
+                        conf_f = conf_f | (nf & df)
+                        vf = vf | nf
+                        ll_cnt = ll_cnt + count_bits_u32(nf & (df ^ 0xFFFFFFFFu32))
+
+                        let nv = (e.read_vr & cv) & (vv ^ 0xFFFFFFFFu32)
+                        conf_v = conf_v | (nv & dv)
+                        vv = vv | nv
+                        ll_cnt = ll_cnt + count_bits_u32(nv & (dv ^ 0xFFFFFFFFu32))
+
+                        if e.read_cr && ccr && !vcr {
+                            if dcr { conf_cr = true } else { ll_cnt = ll_cnt + 1u64 }
+                            vcr = true
+                        }
+                        if e.read_xer && cxer && !vx {
+                            if dx { conf_xer = true } else { ll_cnt = ll_cnt + 1u64 }
+                            vx = true
+                        }
+
+                        // Writes mark valid and dirty
+                        vg = vg | (e.write_gpr & cg); dg = dg | (e.write_gpr & cg)
+                        vf = vf | (e.write_fpr & cf); df = df | (e.write_fpr & cf)
+                        vv = vv | (e.write_vr & cv); dv = dv | (e.write_vr & cv)
+                        if e.write_cr && ccr { vcr = true; dcr = true }
+                        if e.write_xer && cxer { vx = true; dx = true }
+
+                        // Sync points (calls/syscalls/returns/indirect tail)
+                        if e.is_call || e.is_syscall || e.is_return || e.is_indirect_jump {
+                            conf_g = conf_g | (dg & (vg ^ 0xFFFFFFFFu32))
+                            conf_f = conf_f | (df & (vf ^ 0xFFFFFFFFu32))
+                            conf_v = conf_v | (dv & (vv ^ 0xFFFFFFFFu32))
+                            if dcr && !vcr { conf_cr = true }
+                            if dx && !vx { conf_xer = true }
+                            if e.is_cond_branch {
+                                vg = vg & eg; vf = vf & ef; vv = vv & ev
+                                vcr = vcr && ecr; vx = vx && exer
+                            } else {
+                                vg = eg; dg = 0u32
+                                vf = ef; df = 0u32
+                                vv = ev; dv = 0u32
+                                vcr = ecr; dcr = false
+                                vx = exer; dx = false
+                            }
+                        }
+                    }
+
+                    for si in 0u64..b.succs.len() {
+                        let tbb = b.succs[si].target_bb
+                        if tbb < 0i32 { continue }
+                        let ti = tbb.to_u64()
+                        let nvg = if reach[ti] { vin_g[ti] & vg } else { vg }
+                        let ndg = din_g[ti] | dg
+                        let nvf = if reach[ti] { vin_f[ti] & vf } else { vf }
+                        let ndf = din_f[ti] | df
+                        let nvv = if reach[ti] { vin_v[ti] & vv } else { vv }
+                        let ndv = din_v[ti] | dv
+                        let nvcr = if reach[ti] { vin_cr[ti] && vcr } else { vcr }
+                        let ndcr = din_cr[ti] || dcr
+                        let nvx = if reach[ti] { vin_xer[ti] && vx } else { vx }
+                        let ndx = din_xer[ti] || dx
+                        if !reach[ti] || nvg != vin_g[ti] || ndg != din_g[ti] ||
+                           nvf != vin_f[ti] || ndf != din_f[ti] ||
+                           nvv != vin_v[ti] || ndv != din_v[ti] ||
+                           nvcr != vin_cr[ti] || ndcr != din_cr[ti] ||
+                           nvx != vin_xer[ti] || ndx != din_xer[ti] {
+                            reach[ti] = true
+                            vin_g[ti] = nvg; din_g[ti] = ndg
+                            vin_f[ti] = nvf; din_f[ti] = ndf
+                            vin_v[ti] = nvv; din_v[ti] = ndv
+                            vin_cr[ti] = nvcr; din_cr[ti] = ndcr
+                            vin_xer[ti] = nvx; din_xer[ti] = ndx
+                            df_changed = true
+                        }
+                    }
+                }
+            }
+
+            let new_g = conf_g & (eg ^ 0xFFFFFFFFu32)
+            let new_f = conf_f & (ef ^ 0xFFFFFFFFu32)
+            let new_v = conf_v & (ev ^ 0xFFFFFFFFu32)
+            let new_cr = conf_cr && !ecr
+            let new_xer = conf_xer && !exer
+            lazy_loads = ll_cnt
+            final_din_g = move din_g
+            final_din_f = move din_f
+            final_din_v = move din_v
+            final_din_cr = move din_cr
+            final_din_xer = move din_xer
+            if new_g == 0u32 && new_f == 0u32 && new_v == 0u32 && !new_cr && !new_xer {
+                keep_going = false
+            } else {
+                eg = eg | new_g
+                ef = ef | new_f
+                ev = ev | new_v
+                ecr = ecr || new_cr
+                exer = exer || new_xer
+            }
+        }
+    }
+
+    // Collect sync points and spill masks
+    let syncs: Vec<RegSyncPoint> = []
+    let spills: u64 = 0u64
+    let eff_v2 = effs.view_of()
+    for bi in 0u64..nb {
+        let b = cfg.blocks[bi]
+        let dg = if bi < final_din_g.len() { final_din_g[bi] } else { 0u32 }
+        let df = if bi < final_din_f.len() { final_din_f[bi] } else { 0u32 }
+        let dv = if bi < final_din_v.len() { final_din_v[bi] } else { 0u32 }
+        let dcr = if bi < final_din_cr.len() { final_din_cr[bi] } else { false }
+        let dx = if bi < final_din_xer.len() { final_din_xer[bi] } else { false }
+        for k in b.insn_start..b.insn_end {
+            let e = eff_v2[k]
+            dg = dg | (e.write_gpr & cg)
+            df = df | (e.write_fpr & cf)
+            dv = dv | (e.write_vr & cv)
+            if e.write_cr && ccr { dcr = true }
+            if e.write_xer && cxer { dx = true }
+            if e.is_call || e.is_syscall || e.is_return || e.is_indirect_jump {
+                spills = spills + count_bits_u32(dg) + count_bits_u32(df) + count_bits_u32(dv)
+                if dcr { spills = spills + 1u64 }
+                if dx { spills = spills + 1u64 }
+                syncs.push(RegSyncPoint {
+                    insn_idx: k,
+                    addr: insns[k].addr,
+                    is_call: e.is_call || e.is_syscall,
+                    is_return: e.is_return,
+                    is_conditional: e.is_cond_branch,
+                    needs_drain: e.is_call || e.is_indirect_call,
+                    spill_gpr_mask: dg,
+                    spill_fpr_mask: df,
+                    spill_vr_mask: dv,
+                    spill_cr: dcr,
+                    spill_xer: dx,
+                })
+                if !e.is_cond_branch {
+                    dg = 0u32; df = 0u32; dv = 0u32; dcr = false; dx = false
+                }
+            }
+        }
+    }
+
+    // Build human-readable entry list
+    let entries: Vec<RegCacheEntry> = []
+    for r in 0u64..32u64 {
+        let bit = 1u32 << r.to_u32()
+        if (cg & bit) != 0u32 {
+            entries.push(RegCacheEntry {
+                reg: RegId { kind: .Gpr, index: r.to_u8() },
+                ref_count: gpr_refs[r],
+                is_eager: (eg & bit) != 0u32,
+                is_read: gpr_rd[r],
+                is_written: gpr_wr[r],
+                local_name: make_rc_name("rc_g", r.to_u8()),
+            })
+        }
+    }
+    for r in 0u64..32u64 {
+        let bit = 1u32 << r.to_u32()
+        if (cf & bit) != 0u32 {
+            entries.push(RegCacheEntry {
+                reg: RegId { kind: .Fpr, index: r.to_u8() },
+                ref_count: fpr_refs[r],
+                is_eager: (ef & bit) != 0u32,
+                is_read: fpr_rd[r],
+                is_written: fpr_wr[r],
+                local_name: make_rc_name("rc_f", r.to_u8()),
+            })
+        }
+    }
+    if enable_vr {
+        for r in 0u64..32u64 {
+            let bit = 1u32 << r.to_u32()
+            if (cv & bit) != 0u32 {
+                entries.push(RegCacheEntry {
+                    reg: RegId { kind: .Vr, index: r.to_u8() },
+                    ref_count: vr_refs[r],
+                    is_eager: (ev & bit) != 0u32,
+                    is_read: vr_rd[r],
+                    is_written: vr_wr[r],
+                    local_name: make_rc_name("rc_v", r.to_u8()),
+                })
+            }
+        }
+    }
+    if ccr {
+        entries.push(RegCacheEntry {
+            reg: RegId { kind: .Cr, index: 0u8 },
+            ref_count: cr_refs,
+            is_eager: ecr,
+            is_read: cr_rd,
+            is_written: cr_wr,
+            local_name: "rc_cr",
+        })
+    }
+    if cxer {
+        entries.push(RegCacheEntry {
+            reg: RegId { kind: .Xer, index: 0u8 },
+            ref_count: xer_refs,
+            is_eager: exer,
+            is_read: xer_rd,
+            is_written: xer_wr,
+            local_name: "rc_xer",
+        })
+    }
+
+    RegCachePlan {
+        entries,
+        cached_gpr_mask: cg,
+        cached_fpr_mask: cf,
+        cached_vr_mask: cv,
+        cache_cr: ccr,
+        cache_xer: cxer,
+        eager_gpr_mask: eg,
+        eager_fpr_mask: ef,
+        eager_vr_mask: ev,
+        eager_cr: ecr,
+        eager_xer: exer,
+        sync_points: syncs,
+        lazy_load_count: lazy_loads,
+        spill_count: spills,
+        fixpoint_iters: iters,
+    }
+}
+
+// ============================================================================
+// Lean Guest-Memory Accessor Planner (ppu_memacc_v243.py)
+// ============================================================================
+
+pub fn analyze_mem_lean(insns: [PpuInsn], hot_func: bool) -> MemLeanPlan {
+    let loads: u64 = 0u64
+    let stores: u64 = 0u64
+    let stvx: u64 = 0u64
+    let atomics: u64 = 0u64
+    for i in 0u64..insns.len() {
+        let ins = insns[i]
+        match ins.kind {
+            .Load => { loads = loads + 1u64 },
+            .LoadIndexed => { loads = loads + 1u64 },
+            .Store => { stores = stores + 1u64 },
+            .StoreIndexed => { stores = stores + 1u64 },
+            .LoadReserve => { atomics = atomics + 1u64 },
+            .StoreConditional => { atomics = atomics + 1u64 },
+            .VmxStore => {
+                if ins.mnemonic == "stvx" || ins.mnemonic == "stvxl" {
+                    stvx = stvx + 1u64
+                }
+                stores = stores + 1u64
+            },
+            .VmxLoad => { loads = loads + 1u64 },
+            _ => {},
+        }
+    }
+    let total_mem = loads + stores + atomics
+    if !hot_func {
+        return MemLeanPlan {
+            eligible: false,
+            use_lean_accessors: false,
+            load_count: loads,
+            store_count: stores,
+            stvx_count: stvx,
+            atomic_count: atomics,
+            reason: "not in hot list",
+        }
+    }
+    if atomics > 0u64 {
+        return MemLeanPlan {
+            eligible: false,
+            use_lean_accessors: false,
+            load_count: loads,
+            store_count: stores,
+            stvx_count: stvx,
+            atomic_count: atomics,
+            reason: "contains reservation atomics",
+        }
+    }
+    MemLeanPlan {
+        eligible: total_mem > 0u64,
+        use_lean_accessors: total_mem > 0u64,
+        load_count: loads,
+        store_count: stores,
+        stvx_count: stvx,
+        atomic_count: atomics,
+        reason: if total_mem > 0u64 { "lean fast-path eligible" } else { "no memory accesses" },
+    }
+}

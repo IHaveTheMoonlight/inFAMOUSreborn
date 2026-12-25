@@ -1,0 +1,2114 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// cellGcmSys Constants
+// ============================================================================
+
+pub const CELL_GCM_DISPLAY_HSYNC: u32 = 1u32
+pub const CELL_GCM_DISPLAY_VSYNC: u32 = 2u32
+
+pub const CELL_GCM_FLIP_STATUS_DONE: u32 = 0u32
+pub const CELL_GCM_FLIP_STATUS_WAITING: u32 = 1u32
+
+pub const CELL_GCM_SURFACE_X1R5G5B5_Z1R5G5B5: u32 = 1u32
+pub const CELL_GCM_SURFACE_X1R5G5B5_O1R5G5B5: u32 = 2u32
+pub const CELL_GCM_SURFACE_R5G6B5: u32 = 3u32
+pub const CELL_GCM_SURFACE_X8R8G8B8_Z8R8G8B8: u32 = 4u32
+pub const CELL_GCM_SURFACE_X8R8G8B8: u32 = 5u32
+pub const CELL_GCM_SURFACE_A8R8G8B8: u32 = 8u32
+pub const CELL_GCM_SURFACE_B8: u32 = 9u32
+pub const CELL_GCM_SURFACE_G8B8: u32 = 10u32
+pub const CELL_GCM_SURFACE_F_W16Z16Y16X16: u32 = 11u32
+pub const CELL_GCM_SURFACE_F_W32Z32Y32X32: u32 = 12u32
+pub const CELL_GCM_SURFACE_F_X32: u32 = 13u32
+pub const CELL_GCM_SURFACE_X8B8G8R8_Z8B8G8R8: u32 = 14u32
+pub const CELL_GCM_SURFACE_X8B8G8R8_O8B8G8R8: u32 = 15u32
+pub const CELL_GCM_SURFACE_A8B8G8R8: u32 = 16u32
+
+pub const CELL_GCM_SURFACE_Z16: u32 = 1u32
+pub const CELL_GCM_SURFACE_Z24S8: u32 = 2u32
+
+pub const CELL_GCM_MAX_DISPLAY_BUFFER_NUM: u64 = 8u64
+pub const CELL_GCM_MAX_TILE_COUNT: u64 = 15u64
+pub const CELL_GCM_MAX_ZCULL_COUNT: u64 = 8u64
+pub const CELL_GCM_MAX_REPORT_COUNT: u64 = 65536u64
+pub const CELL_GCM_MAX_LABEL_COUNT: u64 = 256u64
+pub const CELL_GCM_REPORT_DATA_SIZE: u32 = 16u32
+pub const CELL_GCM_MAX_IO_MAPPINGS: u64 = 16u64
+
+pub const CELL_GCM_LOCATION_LOCAL: u32 = 0u32
+pub const CELL_GCM_LOCATION_MAIN: u32 = 1u32
+
+pub const CELL_GCM_DEBUG_LEVEL0: u32 = 0u32
+pub const CELL_GCM_DEBUG_LEVEL1: u32 = 1u32
+pub const CELL_GCM_DEBUG_LEVEL2: u32 = 2u32
+
+pub const CELL_GCM_LOCAL_BASE_DEFAULT: u32 = 0xC0000000u32
+pub const CELL_GCM_LOCAL_SIZE_DEFAULT: u32 = 0x10000000u32
+pub const CELL_GCM_MEM_FREQ_DEFAULT: u32 = 650000000u32
+pub const CELL_GCM_CORE_FREQ_DEFAULT: u32 = 500000000u32
+
+// Guest HLE window layout relative to vm.hle_inject_base
+pub const GCM_LABEL_BASE_OFF: u32 = 0x0000u32
+pub const GCM_LABEL_STRIDE: u32 = 0x10u32
+pub const GCM_CONTROL_OFF: u32 = 0x2000u32
+pub const GCM_FIFO_CALLBACK_SENTINEL_OFF: u32 = 0x2F00u32
+pub const GCM_OFFSET_TABLE_IO_OFF: u32 = 0x3000u32
+pub const GCM_OFFSET_TABLE_EA_OFF: u32 = 0x5000u32
+pub const GCM_OFFSET_TABLE_PAGES: u64 = 4096u64
+
+// sys_rsx window offsets relative to vm.hle_inject_base
+pub const RSX_DEVICE_OFF: u32 = 0x30000u32
+pub const RSX_DRIVER_INFO_OFF: u32 = 0x31000u32
+pub const RSX_REPORTS_OFF: u32 = 0x38000u32
+pub const RSX_DRIVER_INFO_SZ: u32 = 0x7000u32
+pub const RSX_REPORTS_SZ: u32 = 0x8000u32
+pub const RSX_DI_HANDLERS: u32 = 0x12C0u32
+pub const RSX_DI_USER_CMD_PARAM: u32 = 0x12CCu32
+pub const RSX_DI_HANDLER_QUEUE: u32 = 0x12D0u32
+pub const RSX_DRIVER_VERSION: u32 = 0x211u32
+pub const RSX_GPU_VERSION: u32 = 0x5Cu32
+pub const RSX_CONTEXT_ID: u32 = 0x55555555u32
+pub const RSX_MEM_HANDLE: u32 = 0x5A5A0001u32
+
+pub const SYS_RSX_EVENT_VBLANK: u32 = 0x02u32
+pub const SYS_RSX_EVENT_FLIP: u32 = 0x04u32
+pub const SYS_RSX_EVENT_USER_CMD: u32 = 0x80u32
+
+// FIFO markers
+pub const GCM_FLIP_MARKER: u32 = 0xFEAD0100u32
+pub const GCM_FLIP_NOTE: u32 = 0xFEAE0100u32
+pub const GCM_FIFO_CATCHUP_BYTES: u32 = 0x10000u32
+pub const GCM_RECYCLE_SLACK: u32 = 0x1000u32
+pub const GCM_RECYCLE_MARGIN: u32 = 0x20000u32
+pub const GCM_FLIP_WRAP_BYTES: u32 = 0x40000u32
+pub const GCM_REF_QLEN: u64 = 4096u64
+pub const RSX_UPLOAD_LOG: u64 = 256u64
+
+// ============================================================================
+// GCM Structures
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct CellGcmDisplayInfo {
+    pub offset: u32 = 0u32
+    pub pitch: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct CellGcmConfig {
+    pub local_address: u32 = 0u32
+    pub io_address: u32 = 0u32
+    pub local_size: u32 = 0u32
+    pub io_size: u32 = 0u32
+    pub memory_frequency: u32 = 0u32
+    pub core_frequency: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct CellGcmTileInfo {
+    pub tile: u32 = 0u32
+    pub limit: u32 = 0u32
+    pub pitch: u32 = 0u32
+    pub format: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub size: u32 = 0u32
+    pub base: u32 = 0u32
+    pub bank: u32 = 0u32
+    pub bound: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct CellGcmZcullInfo {
+    pub offset: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub cull_start: u32 = 0u32
+    pub z_format: u32 = 0u32
+    pub aa_format: u32 = 0u32
+    pub zcull_dir: u32 = 0u32
+    pub zcull_format: u32 = 0u32
+    pub s_func: u32 = 0u32
+    pub s_ref: u32 = 0u32
+    pub s_mask: u32 = 0u32
+    pub bound: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct CellGcmReportData {
+    pub timestamp: u64 = 0u64
+    pub value: u32 = 0u32
+    pub pad: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct GcmIoMapping {
+    pub ea: u32 = 0u32
+    pub io: u32 = 0u32
+    pub size: u32 = 0u32
+    pub active: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct GcmUploadEntry {
+    pub dst: u32 = 0u32
+    pub size: u32 = 0u32
+    pub claimed: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct GcmPendingHandlers {
+    pub vblank_opd: u32
+    pub vblank_count: u32
+    pub flip_opd: u32
+    pub flip_fired: bool
+    pub user_opd: u32
+    pub user_cmd: u32
+    pub user_fired: bool
+}
+
+// ============================================================================
+// GcmState
+// ============================================================================
+
+pub struct GcmState {
+    pub initialized: bool
+    pub syscall_mode: bool
+    pub driver_info_ready: bool
+    pub driver_info_ea: u32
+
+    pub flip_mode: u32
+    pub flip_status: u32
+    pub flip_pending: bool
+    pub flip_request_count: u32
+    pub last_flip_off: u32
+    pub fifo_flip_off: u32
+    pub last_flip_time: u64
+    pub vblank_count: u32
+    pub debug_level: u32
+
+    pub display_buffers: [CellGcmDisplayInfo; 8]
+    pub display_buffer_set: [bool; 8]
+    pub current_display_buffer_id: u32
+
+    pub config: CellGcmConfig
+    pub local_mem_allocated: u32
+    pub io_alloc_next: u32
+    pub io_map_reserved: u32
+    pub default_fifo_size: u32
+    pub default_fifo_mode: i32
+    pub second_v_frequency: u32
+    pub vblank_frequency: u32
+
+    pub io_address_table: Vec<u16>
+    pub ea_address_table: Vec<u16>
+    pub local_offset_page: Vec<u8>
+    pub io_mappings: [GcmIoMapping; 16]
+    pub io_mapping_count: u32
+
+    pub gcm_context_ea: u32
+    pub gcm_ctx_out_ea: u32
+    pub fifo_getoff: u32
+    pub fifo_calloff: u32
+    pub last_ring_off: u32
+    pub fifo_drained_ea: u32
+    pub sema_offset: u32
+    pub sema_acquire_block: bool
+    pub subch1_2d: bool
+    pub flip_cb_on_tick_only: bool
+
+    pub ref_q: Vec<u32>
+    pub ref_qhead: u64
+    pub ref_qtail: u64
+    pub ref_pub_count: u64
+
+    pub flip_handler_opd: u32
+    pub vblank_handler_opd: u32
+    pub user_handler_opd: u32
+    pub second_v_handler_opd: u32
+    pub graphics_handler_opd: u32
+    pub queue_handler_opd: u32
+    pub handler_mask: u32
+    pub pending_events: u32
+    pub user_command: u32
+    pub user_pending: bool
+    pub user_pending_cmd: u32
+
+    pub tiles: [CellGcmTileInfo; 15]
+    pub zcull: [CellGcmZcullInfo; 8]
+    pub report_data: Vec<CellGcmReportData>
+    pub notify_data: Vec<u8>
+    pub labels: [u32; 256]
+
+    pub uploads: Vec<GcmUploadEntry>
+    pub upload_n: u64
+
+    pub spu_blk_start: [u32; 16]
+    pub spu_blk_end: [u32; 16]
+    pub spu_blk_w: u64
+    pub title_overran: bool
+
+    pub vblank_ticks_fired: u64
+    pub flip_ticks_fired: u64
+    pub isr_event_count: u64
+    pub last_isr_flags: u32
+    pub fifo_budget_per_pass: u32
+    pub clock_ns: u64
+    pub use_deterministic_clock: bool
+}
+
+pub fn GcmState.new() -> GcmState {
+    let io_tbl = Vec.with_capacity<u16>(65536u64)
+    let ea_tbl = Vec.with_capacity<u16>(65536u64)
+    for _i in 0u64..65536u64 {
+        io_tbl.push(0xFFFFu16)
+        ea_tbl.push(0xFFFFu16)
+    }
+
+    let loc_pages = Vec.with_capacity<u8>(1024u64)
+    for _i in 0u64..1024u64 {
+        loc_pages.push(0u8)
+    }
+
+    let ref_q = Vec.with_capacity<u32>(GCM_REF_QLEN)
+    for _i in 0u64..GCM_REF_QLEN {
+        ref_q.push(0u32)
+    }
+
+    let reports = Vec.with_capacity<CellGcmReportData>(CELL_GCM_MAX_REPORT_COUNT)
+    for _i in 0u64..CELL_GCM_MAX_REPORT_COUNT {
+        reports.push(CellGcmReportData { timestamp: 0u64, value: 0u32, pad: 0u32 })
+    }
+
+    let notify = Vec.with_capacity<u8>(256u64 * 16u64)
+    for _i in 0u64..(256u64 * 16u64) {
+        notify.push(0u8)
+    }
+
+    let uploads = Vec.with_capacity<GcmUploadEntry>(RSX_UPLOAD_LOG)
+    for _i in 0u64..RSX_UPLOAD_LOG {
+        uploads.push(GcmUploadEntry { dst: 0u32, size: 0u32, claimed: false })
+    }
+
+    GcmState {
+        initialized: false,
+        syscall_mode: false,
+        driver_info_ready: false,
+        driver_info_ea: 0u32,
+
+        flip_mode: CELL_GCM_DISPLAY_VSYNC,
+        flip_status: CELL_GCM_FLIP_STATUS_DONE,
+        flip_pending: false,
+        flip_request_count: 0u32,
+        last_flip_off: 0u32,
+        fifo_flip_off: 0u32,
+        last_flip_time: 0u64,
+        vblank_count: 0u32,
+        debug_level: CELL_GCM_DEBUG_LEVEL0,
+
+        display_buffers: [CellGcmDisplayInfo { offset: 0u32, pitch: 0u32, width: 0u32, height: 0u32 }; 8],
+        display_buffer_set: [false; 8],
+        current_display_buffer_id: 0u32,
+
+        config: CellGcmConfig {
+            local_address: 0u32, io_address: 0u32, local_size: 0u32,
+            io_size: 0u32, memory_frequency: 0u32, core_frequency: 0u32,
+        },
+        local_mem_allocated: 0u32,
+        io_alloc_next: 0u32,
+        io_map_reserved: 0u32,
+        default_fifo_size: 0x40000u32,
+        default_fifo_mode: 0i32,
+        second_v_frequency: 0u32,
+        vblank_frequency: 0u32,
+
+        io_address_table: io_tbl,
+        ea_address_table: ea_tbl,
+        local_offset_page: loc_pages,
+        io_mappings: [GcmIoMapping { ea: 0u32, io: 0u32, size: 0u32, active: false }; 16],
+        io_mapping_count: 0u32,
+
+        gcm_context_ea: 0u32,
+        gcm_ctx_out_ea: 0u32,
+        fifo_getoff: 0u32,
+        fifo_calloff: 0u32,
+        last_ring_off: 0u32,
+        fifo_drained_ea: 0u32,
+        sema_offset: 0u32,
+        sema_acquire_block: true,
+        subch1_2d: false,
+        flip_cb_on_tick_only: false,
+
+        ref_q,
+        ref_qhead: 0u64,
+        ref_qtail: 0u64,
+        ref_pub_count: 0u64,
+
+        flip_handler_opd: 0u32,
+        vblank_handler_opd: 0u32,
+        user_handler_opd: 0u32,
+        second_v_handler_opd: 0u32,
+        graphics_handler_opd: 0u32,
+        queue_handler_opd: 0u32,
+        handler_mask: 0u32,
+        pending_events: 0u32,
+        user_command: 0u32,
+        user_pending: false,
+        user_pending_cmd: 0u32,
+
+        tiles: [CellGcmTileInfo { tile: 0u32, limit: 0u32, pitch: 0u32, format: 0u32, offset: 0u32, size: 0u32, base: 0u32, bank: 0u32, bound: false }; 15],
+        zcull: [CellGcmZcullInfo { offset: 0u32, width: 0u32, height: 0u32, cull_start: 0u32, z_format: 0u32, aa_format: 0u32, zcull_dir: 0u32, zcull_format: 0u32, s_func: 0u32, s_ref: 0u32, s_mask: 0u32, bound: false }; 8],
+        report_data: reports,
+        notify_data: notify,
+        labels: [0u32; 256],
+
+        uploads,
+        upload_n: 0u64,
+
+        spu_blk_start: [0u32; 16],
+        spu_blk_end: [0u32; 16],
+        spu_blk_w: 0u64,
+        title_overran: false,
+
+        vblank_ticks_fired: 0u64,
+        flip_ticks_fired: 0u64,
+        isr_event_count: 0u64,
+        last_isr_flags: 0u32,
+        fifo_budget_per_pass: 0x100000u32,
+        clock_ns: 1000000u64,
+        use_deterministic_clock: false,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn next_timestamp_ns(mut gcm: GcmState) -> u64 {
+    if gcm.use_deterministic_clock {
+        gcm.clock_ns = gcm.clock_ns + 16666667u64
+        return gcm.clock_ns
+    }
+    rsx_now_ns()
+}
+
+// ============================================================================
+// Valid Tiled Pitches
+// ============================================================================
+
+priv fn lookup_tiled_pitch(size: u32) -> u32 {
+    if size == 0u32 { return 0u32 }
+    let pitches: [u32; 32] = [
+        0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32, 0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
+        0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32, 0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
+        0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32, 0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
+        0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32, 0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
+    ]
+    for i in 0u64..32u64 {
+        if pitches[i] >= size {
+            return pitches[i]
+        }
+    }
+    0u32
+}
+
+// ============================================================================
+// Offset Table & IO Mapping Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn populate_offset_table(mut gcm: GcmState, ea: u32, io: u32, size: u32) {
+    let pages = (size + 0xFFFFFu32) >> 20u32
+    let ea_page = ea >> 20u32
+    let io_page = io >> 20u32
+    for i in 0u32..pages {
+        let ep = (ea_page + i).to_u64()
+        let ip = (io_page + i).to_u64()
+        if ep < 65536u64 && ip < 65536u64 {
+            gcm.io_address_table[ep] = ip.to_u16()
+            gcm.ea_address_table[ip] = ep.to_u16()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn clear_offset_table(mut gcm: GcmState, ea: u32, io: u32, size: u32) {
+    let pages = (size + 0xFFFFFu32) >> 20u32
+    let ea_page = ea >> 20u32
+    let io_page = io >> 20u32
+    for i in 0u32..pages {
+        let ep = (ea_page + i).to_u64()
+        let ip = (io_page + i).to_u64()
+        if ep < 65536u64 && ip < 65536u64 {
+            gcm.io_address_table[ep] = 0xFFFFu16
+            gcm.ea_address_table[ip] = 0xFFFFu16
+        }
+    }
+}
+
+priv fn find_mapping_by_ea(gcm: GcmState, ea: u32) -> Option<u64> {
+    for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
+        if gcm.io_mappings[i].active && gcm.io_mappings[i].ea == ea {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_mapping_by_io(gcm: GcmState, io: u32) -> Option<u64> {
+    for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
+        if gcm.io_mappings[i].active && gcm.io_mappings[i].io == io {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_free_mapping(gcm: GcmState) -> Option<u64> {
+    for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
+        if !gcm.io_mappings[i].active {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn gcm_io_alloc(mut gcm: GcmState, size: u32) -> u32 {
+    if gcm.io_alloc_next == 0u32 {
+        gcm.io_alloc_next = (gcm.config.io_size + 0xFFFFFu32) & 0xFFF00000u32
+    }
+    if gcm.io_alloc_next < 0x100000u32 {
+        gcm.io_alloc_next = 0x100000u32
+    }
+    let io = gcm.io_alloc_next
+    gcm.io_alloc_next = gcm.io_alloc_next + ((size + 0xFFFFFu32) & 0xFFF00000u32)
+    io
+}
+
+@inline
+@overflow(wrap)
+pub fn GcmState.io_to_ea(gcm: GcmState, io: u32) -> u32 {
+    let page = (io >> 20u32).to_u64()
+    if page >= 65536u64 { return 0u32 }
+    let ea_page = gcm.ea_address_table[page]
+    if ea_page == 0xFFFFu16 { return 0u32 }
+    (ea_page.to_u32() << 20u32) | (io & 0xFFFFFu32)
+}
+
+@inline
+@overflow(wrap)
+pub fn GcmState.ea_to_io(gcm: GcmState, ea: u32) -> u32 {
+    let page = (ea >> 20u32).to_u64()
+    if page >= 65536u64 { return 0xFFFFFFFFu32 }
+    let io_page = gcm.io_address_table[page]
+    if io_page == 0xFFFFu16 { return 0xFFFFFFFFu32 }
+    (io_page.to_u32() << 20u32) | (ea & 0xFFFFFu32)
+}
+
+@overflow(wrap)
+pub fn GcmState.control_guest_addr(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
+    let _ = gcm
+    vm.hle_inject_base + GCM_CONTROL_OFF
+}
+
+@overflow(wrap)
+pub fn GcmState.label_guest_base(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
+    let _ = gcm
+    vm.hle_inject_base + GCM_LABEL_BASE_OFF
+}
+
+@overflow(wrap)
+pub fn GcmState.offset_table_io_addr(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
+    let _ = gcm
+    vm.hle_inject_base + GCM_OFFSET_TABLE_IO_OFF
+}
+
+@overflow(wrap)
+pub fn GcmState.offset_table_ea_addr(gcm: GcmState, vm: ps3_vm.GuestVm) -> u32 {
+    let _ = gcm
+    vm.hle_inject_base + GCM_OFFSET_TABLE_EA_OFF
+}
+
+@overflow(wrap)
+pub fn GcmState.publish_offset_tables(gcm: GcmState, mut vm: ps3_vm.GuestVm) {
+    let io_base = vm.hle_inject_base + GCM_OFFSET_TABLE_IO_OFF
+    let ea_base = vm.hle_inject_base + GCM_OFFSET_TABLE_EA_OFF
+    for i in 0u64..GCM_OFFSET_TABLE_PAGES {
+        let off = (i * 2u64).to_u32()
+        vm.write_u16(io_base + off, gcm.io_address_table[i])
+        vm.write_u16(ea_base + off, gcm.ea_address_table[i])
+    }
+}
+
+@overflow(wrap)
+priv fn update_handler_mask(mut gcm: GcmState, mut vm: ps3_vm.GuestVm) {
+    let m: u32 = 0u32
+    if gcm.vblank_handler_opd != 0u32 { m = m | SYS_RSX_EVENT_VBLANK }
+    if gcm.flip_handler_opd != 0u32 { m = m | SYS_RSX_EVENT_FLIP }
+    if gcm.user_handler_opd != 0u32 { m = m | SYS_RSX_EVENT_USER_CMD }
+    gcm.handler_mask = m
+    if gcm.driver_info_ea != 0u32 {
+        vm.write_u32(gcm.driver_info_ea + RSX_DI_HANDLERS, m)
+    }
+}
+
+// ============================================================================
+// Initialization & Configuration
+// ============================================================================
+
+@overflow(wrap)
+pub fn GcmState.init(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, cmd_size: u32, io_size: u32, io_address: u32) -> i32 {
+    let _ = cmd_size
+    if gcm.initialized {
+        return CELL_GCM_ERROR_FAILURE
+    }
+    for i in 0u64..65536u64 {
+        gcm.io_address_table[i] = 0xFFFFu16
+        gcm.ea_address_table[i] = 0xFFFFu16
+    }
+    for i in 0u64..1024u64 {
+        gcm.local_offset_page[i] = 0u8
+    }
+    for i in 0u64..CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
+        gcm.display_buffers[i] = CellGcmDisplayInfo { offset: 0u32, pitch: 0u32, width: 0u32, height: 0u32 }
+        gcm.display_buffer_set[i] = false
+    }
+    for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
+        gcm.io_mappings[i] = GcmIoMapping { ea: 0u32, io: 0u32, size: 0u32, active: false }
+    }
+    for i in 0u64..CELL_GCM_MAX_TILE_COUNT {
+        gcm.tiles[i] = CellGcmTileInfo { tile: 0u32, limit: 0u32, pitch: 0u32, format: 0u32, offset: 0u32, size: 0u32, base: 0u32, bank: 0u32, bound: false }
+    }
+    for i in 0u64..CELL_GCM_MAX_ZCULL_COUNT {
+        gcm.zcull[i] = CellGcmZcullInfo { offset: 0u32, width: 0u32, height: 0u32, cull_start: 0u32, z_format: 0u32, aa_format: 0u32, zcull_dir: 0u32, zcull_format: 0u32, s_func: 0u32, s_ref: 0u32, s_mask: 0u32, bound: false }
+    }
+    for i in 0u64..CELL_GCM_MAX_LABEL_COUNT {
+        gcm.labels[i] = 0u32
+    }
+
+    gcm.config = CellGcmConfig {
+        local_address: CELL_GCM_LOCAL_BASE_DEFAULT,
+        io_address,
+        local_size: CELL_GCM_LOCAL_SIZE_DEFAULT,
+        io_size,
+        memory_frequency: CELL_GCM_MEM_FREQ_DEFAULT,
+        core_frequency: CELL_GCM_CORE_FREQ_DEFAULT,
+    }
+    gcm.local_mem_allocated = 0u32
+    gcm.io_alloc_next = 0u32
+    gcm.io_mapping_count = 0u32
+    gcm.current_display_buffer_id = 0u32
+    gcm.flip_handler_opd = 0u32
+    gcm.vblank_handler_opd = 0u32
+    gcm.user_handler_opd = 0u32
+    gcm.second_v_handler_opd = 0u32
+    gcm.graphics_handler_opd = 0u32
+    gcm.queue_handler_opd = 0u32
+    gcm.handler_mask = 0u32
+    gcm.pending_events = 0u32
+    gcm.user_command = 0u32
+    gcm.user_pending = false
+    gcm.user_pending_cmd = 0u32
+    gcm.last_flip_time = next_timestamp_ns(mut gcm)
+    gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
+    gcm.flip_mode = CELL_GCM_DISPLAY_VSYNC
+    gcm.flip_pending = false
+    gcm.flip_request_count = 0u32
+    gcm.debug_level = CELL_GCM_DEBUG_LEVEL0
+    gcm.vblank_count = 0u32
+    gcm.io_map_reserved = 0u32
+    gcm.fifo_getoff = 0u32
+    gcm.fifo_calloff = 0u32
+    gcm.last_ring_off = 0u32
+    gcm.fifo_drained_ea = 0u32
+    gcm.ref_qhead = 0u64
+    gcm.ref_qtail = 0u64
+    gcm.title_overran = false
+
+    gcm.forget_spu_blocks()
+
+    if io_address != 0u32 && io_size > 0u32 {
+        populate_offset_table(mut gcm, io_address, 0u32, io_size)
+        gcm.io_mappings[0] = GcmIoMapping { ea: io_address, io: 0u32, size: io_size, active: true }
+        gcm.io_mapping_count = 1u32
+    }
+
+    // Inject label window (zeroed), control register (put/get/ref), and offset tables
+    let label_base = vm.hle_inject_base + GCM_LABEL_BASE_OFF
+    let _ = vm.map_region(label_base, 0x7000u32, ps3_vm.PROT_RW)
+    let ctrl_ea = vm.hle_inject_base + GCM_CONTROL_OFF
+    vm.write_u32(ctrl_ea, 0u32)
+    vm.write_u32(ctrl_ea + 4u32, 0u32)
+    vm.write_u32(ctrl_ea + 8u32, 0u32)
+    gcm.publish_offset_tables(mut vm)
+
+    gcm.initialized = true
+    ps3_core.CELL_OK
+}
+
+// Mirrors _cellGcmInitBody / cellGcmSetupContext:
+// CellGcmContextData layout: begin@+0, end@+4, current@+8, callback@+0xC
+@overflow(wrap)
+pub fn GcmState.setup_context(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ctx_out_addr: u32, cmd_size_in: u32, io_size_in: u32, io_addr_in: u32) -> u32 {
+    let cmd_size = if cmd_size_in < 0x10000u32 { 0x10000u32 } else { cmd_size_in }
+    let io_size = if io_size_in == 0u32 { 0x100000u32 } else { io_size_in }
+    let io_address = if io_addr_in == 0u32 {
+        vm.alloc_main(io_size, 0x100000u32)
+    } else {
+        io_addr_in
+    }
+    let _ = gcm.init(mut vm, cmd_size, io_size, io_address)
+    let cdata = vm.alloc_main(16u32, 16u32)
+    if cdata != 0u32 {
+        vm.write_u32(cdata + 0x0u32, io_address)
+        vm.write_u32(cdata + 0x4u32, io_address + cmd_size)
+        vm.write_u32(cdata + 0x8u32, io_address)
+        let opd = vm.alloc_main(8u32, 8u32)
+        if opd != 0u32 {
+            vm.write_u32(opd + 0x0u32, vm.hle_inject_base + GCM_FIFO_CALLBACK_SENTINEL_OFF)
+            vm.write_u32(opd + 0x4u32, 0u32)
+            vm.write_u32(cdata + 0xCu32, opd)
+        } else {
+            vm.write_u32(cdata + 0xCu32, 0u32)
+        }
+        if ctx_out_addr != 0u32 {
+            vm.write_u32(ctx_out_addr, cdata)
+        }
+        gcm.gcm_ctx_out_ea = ctx_out_addr
+        gcm.gcm_context_ea = cdata
+    }
+    cdata
+}
+
+@overflow(wrap)
+pub fn GcmState.get_configuration(gcm: GcmState, mut vm: ps3_vm.GuestVm, cfg_ea: u32) -> i32 {
+    if cfg_ea == 0u32 {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    vm.write_u32(cfg_ea + 0u32, gcm.config.local_address)
+    vm.write_u32(cfg_ea + 4u32, gcm.config.io_address)
+    vm.write_u32(cfg_ea + 8u32, gcm.config.local_size)
+    vm.write_u32(cfg_ea + 12u32, gcm.config.io_size)
+    vm.write_u32(cfg_ea + 16u32, gcm.config.memory_frequency)
+    vm.write_u32(cfg_ea + 20u32, gcm.config.core_frequency)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.get_offset_table(gcm: GcmState, mut vm: ps3_vm.GuestVm, table_ea: u32) -> i32 {
+    if table_ea == 0u32 {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    gcm.publish_offset_tables(mut vm)
+    vm.write_u32(table_ea + 0u32, vm.hle_inject_base + GCM_OFFSET_TABLE_IO_OFF)
+    vm.write_u32(table_ea + 4u32, vm.hle_inject_base + GCM_OFFSET_TABLE_EA_OFF)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.terminate(mut gcm: GcmState) {
+    gcm.initialized = false
+    gcm.syscall_mode = false
+    gcm.driver_info_ready = false
+    gcm.driver_info_ea = 0u32
+    gcm.flip_mode = CELL_GCM_DISPLAY_VSYNC
+    gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
+    gcm.flip_pending = false
+    gcm.debug_level = CELL_GCM_DEBUG_LEVEL0
+    gcm.vblank_count = 0u32
+    gcm.io_map_reserved = 0u32
+    gcm.default_fifo_mode = 0i32
+    gcm.user_command = 0u32
+    gcm.user_pending = false
+    gcm.user_pending_cmd = 0u32
+    gcm.local_mem_allocated = 0u32
+    gcm.io_alloc_next = 0u32
+    gcm.io_mapping_count = 0u32
+    gcm.current_display_buffer_id = 0u32
+    gcm.last_flip_time = 0u64
+    gcm.flip_handler_opd = 0u32
+    gcm.vblank_handler_opd = 0u32
+    gcm.user_handler_opd = 0u32
+    gcm.second_v_handler_opd = 0u32
+    gcm.graphics_handler_opd = 0u32
+    gcm.queue_handler_opd = 0u32
+    gcm.handler_mask = 0u32
+    gcm.pending_events = 0u32
+    gcm.gcm_context_ea = 0u32
+    gcm.gcm_ctx_out_ea = 0u32
+    gcm.fifo_getoff = 0u32
+    gcm.fifo_calloff = 0u32
+    for i in 0u64..65536u64 {
+        gcm.io_address_table[i] = 0xFFFFu16
+        gcm.ea_address_table[i] = 0xFFFFu16
+    }
+    for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
+        gcm.io_mappings[i] = GcmIoMapping { ea: 0u32, io: 0u32, size: 0u32, active: false }
+    }
+    for i in 0u64..CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
+        gcm.display_buffers[i] = CellGcmDisplayInfo { offset: 0u32, pitch: 0u32, width: 0u32, height: 0u32 }
+        gcm.display_buffer_set[i] = false
+    }
+    gcm.config = CellGcmConfig {
+        local_address: 0u32, io_address: 0u32, local_size: 0u32,
+        io_size: 0u32, memory_frequency: 0u32, core_frequency: 0u32,
+    }
+}
+
+// ============================================================================
+// Address Translation & IO Mapping
+// ============================================================================
+
+@overflow(wrap)
+pub fn GcmState.address_to_offset(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, address: u32, out_offset_ea: u32) -> i32 {
+    if out_offset_ea == 0u32 {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    // Local VRAM check
+    if address >= gcm.config.local_address &&
+       address.to_u64() < gcm.config.local_address.to_u64() + gcm.config.local_size.to_u64() {
+        let loff = address - gcm.config.local_address
+        let lpage = (loff >> 20u32).to_u64()
+        if lpage < 1024u64 {
+            gcm.local_offset_page[lpage] = 1u8
+        }
+        vm.write_u32(out_offset_ea, loff)
+        return ps3_core.CELL_OK
+    }
+    // IO-mapped main memory check
+    let page = (address >> 20u32).to_u64()
+    if page < 65536u64 && gcm.io_address_table[page] != 0xFFFFu16 {
+        let io_page = gcm.io_address_table[page].to_u32()
+        vm.write_u32(out_offset_ea, (io_page << 20u32) | (address & 0xFFFFFu32))
+        return ps3_core.CELL_OK
+    }
+    // Legacy initial IO region fallback
+    if gcm.config.io_address != 0u32 &&
+       address >= gcm.config.io_address &&
+       address.to_u64() < gcm.config.io_address.to_u64() + gcm.config.io_size.to_u64() {
+        vm.write_u32(out_offset_ea, address - gcm.config.io_address)
+        return ps3_core.CELL_OK
+    }
+    if address < 0x100000u32 {
+        vm.write_u32(out_offset_ea, 0u32)
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    let auto_limit = if gcm.config.local_address != 0u32 { gcm.config.local_address } else { 0x40000000u32 }
+    if address < auto_limit {
+        let ea_page = address & 0xFFF00000u32
+        let io = gcm_io_alloc(mut gcm, 0x100000u32)
+        populate_offset_table(mut gcm, ea_page, io, 0x100000u32)
+        let slot = find_free_mapping(gcm)
+        if slot is .Some(i) {
+            gcm.io_mappings[i] = GcmIoMapping { ea: ea_page, io, size: 0x100000u32, active: true }
+            gcm.io_mapping_count = gcm.io_mapping_count + 1u32
+        }
+        gcm.publish_offset_tables(mut vm)
+        vm.write_u32(out_offset_ea, io | (address & 0xFFFFFu32))
+        return ps3_core.CELL_OK
+    }
+    vm.write_u32(out_offset_ea, 0u32)
+    CELL_GCM_ERROR_FAILURE
+}
+
+@overflow(wrap)
+pub fn GcmState.map_main_memory(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ea: u32, size: u32, out_offset_ea: u32) -> i32 {
+    if out_offset_ea == 0u32 {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    if size == 0u32 || (size & 0xFFFFFu32) != 0u32 {
+        return CELL_GCM_ERROR_INVALID_ALIGNMENT
+    }
+    if (ea & 0xFFFFFu32) != 0u32 {
+        return CELL_GCM_ERROR_INVALID_ALIGNMENT
+    }
+    let slot = find_free_mapping(gcm)
+    let .Some(idx) = slot else {
+        return CELL_GCM_ERROR_FAILURE
+    }
+    let io_offset = gcm_io_alloc(mut gcm, size)
+    gcm.io_mappings[idx] = GcmIoMapping { ea, io: io_offset, size, active: true }
+    gcm.io_mapping_count = gcm.io_mapping_count + 1u32
+    populate_offset_table(mut gcm, ea, io_offset, size)
+    gcm.publish_offset_tables(mut vm)
+    vm.write_u32(out_offset_ea, io_offset)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.map_ea_io_address(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ea: u32, io: u32, size: u32) -> i32 {
+    if (ea & 0xFFFFFu32) != 0u32 || (io & 0xFFFFFu32) != 0u32 {
+        return CELL_GCM_ERROR_INVALID_ALIGNMENT
+    }
+    if size == 0u32 || (size & 0xFFFFFu32) != 0u32 {
+        return CELL_GCM_ERROR_INVALID_ALIGNMENT
+    }
+    if find_mapping_by_ea(gcm, ea) is .Some(_) {
+        return CELL_GCM_ERROR_ADDRESS_OVERWRAP
+    }
+    let slot = find_free_mapping(gcm)
+    let .Some(idx) = slot else {
+        return CELL_GCM_ERROR_FAILURE
+    }
+    gcm.io_mappings[idx] = GcmIoMapping { ea, io, size, active: true }
+    gcm.io_mapping_count = gcm.io_mapping_count + 1u32
+    populate_offset_table(mut gcm, ea, io, size)
+    gcm.publish_offset_tables(mut vm)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.unmap_ea_io_address(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ea: u32) -> i32 {
+    let slot = find_mapping_by_ea(gcm, ea)
+    let .Some(idx) = slot else {
+        return CELL_GCM_ERROR_FAILURE
+    }
+    let m = gcm.io_mappings[idx]
+    clear_offset_table(mut gcm, m.ea, m.io, m.size)
+    gcm.io_mappings[idx].active = false
+    gcm.io_mapping_count = gcm.io_mapping_count - 1u32
+    gcm.publish_offset_tables(mut vm)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.unmap_io_address(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, io: u32) -> i32 {
+    let slot = find_mapping_by_io(gcm, io)
+    let .Some(idx) = slot else {
+        return CELL_GCM_ERROR_FAILURE
+    }
+    let m = gcm.io_mappings[idx]
+    clear_offset_table(mut gcm, m.ea, m.io, m.size)
+    gcm.io_mappings[idx].active = false
+    gcm.io_mapping_count = gcm.io_mapping_count - 1u32
+    gcm.publish_offset_tables(mut vm)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.io_offset_to_address(gcm: GcmState, mut vm: ps3_vm.GuestVm, io_offset: u32, out_ea_ptr: u32) -> i32 {
+    if out_ea_ptr == 0u32 {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    let page = (io_offset >> 20u32).to_u64()
+    if page < 65536u64 && gcm.ea_address_table[page] != 0xFFFFu16 {
+        let ea_page = gcm.ea_address_table[page].to_u32()
+        vm.write_u32(out_ea_ptr, (ea_page << 20u32) | (io_offset & 0xFFFFFu32))
+        return ps3_core.CELL_OK
+    }
+    vm.write_u32(out_ea_ptr, 0u32)
+    CELL_GCM_ERROR_FAILURE
+}
+
+@inline
+@overflow(wrap)
+pub fn GcmState.resolve_offset(gcm: GcmState, offset: u32) -> u32 {
+    let page = (offset >> 20u32).to_u64()
+    if page < 1024u64 && gcm.local_offset_page[page] != 0u8 {
+        return gcm.config.local_address + offset
+    }
+    if page < 65536u64 {
+        let ea_page = gcm.ea_address_table[page]
+        if ea_page != 0u16 && ea_page != 0xFFFFu16 {
+            return (ea_page.to_u32() << 20u32) | (offset & 0xFFFFFu32)
+        }
+    }
+    gcm.config.local_address + offset
+}
+
+@inline
+@overflow(wrap)
+pub fn GcmState.resolve_io(gcm: GcmState, offset: u32) -> u32 {
+    let page = (offset >> 20u32).to_u64()
+    if page < 65536u64 {
+        let ea_page = gcm.ea_address_table[page]
+        if ea_page != 0u16 && ea_page != 0xFFFFu16 {
+            return (ea_page.to_u32() << 20u32) | (offset & 0xFFFFFu32)
+        }
+    }
+    0u32
+}
+
+@inline
+@overflow(wrap)
+pub fn GcmState.resolve_located(gcm: GcmState, local: bool, offset: u32) -> u32 {
+    if local {
+        return gcm.config.local_address + offset
+    }
+    gcm.resolve_offset(offset)
+}
+
+@overflow(wrap)
+pub fn GcmState.map_local_memory(gcm: GcmState, mut vm: ps3_vm.GuestVm, out_addr_ea: u32, out_size_ea: u32) -> i32 {
+    if out_addr_ea == 0u32 || out_size_ea == 0u32 {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    vm.write_u32(out_addr_ea, gcm.config.local_address)
+    vm.write_u32(out_size_ea, gcm.config.local_size)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.get_max_io_map_size(gcm: GcmState) -> u32 {
+    let total_io: u32 = 256u32 * 1024u32 * 1024u32
+    let used: u32 = 0u32
+    for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
+        if gcm.io_mappings[i].active {
+            used = used + gcm.io_mappings[i].size
+        }
+    }
+    if used < total_io { total_io - used } else { 0u32 }
+}
+
+pub fn GcmState.reserve_io_map_size(mut gcm: GcmState, size: u32) -> i32 {
+    let max_sz = gcm.get_max_io_map_size()
+    if size > max_sz - gcm.io_map_reserved {
+        return CELL_GCM_ERROR_FAILURE
+    }
+    gcm.io_map_reserved = gcm.io_map_reserved + size
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.unreserve_io_map_size(mut gcm: GcmState, size: u32) -> i32 {
+    if size > gcm.io_map_reserved {
+        return CELL_GCM_ERROR_FAILURE
+    }
+    gcm.io_map_reserved = gcm.io_map_reserved - size
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// Display Buffers, Flip Control & VBlank/Flip Handlers
+// ============================================================================
+
+pub fn GcmState.get_current_field(gcm: GcmState) -> u32 {
+    let _ = gcm
+    0u32
+}
+
+pub fn GcmState.set_flip_mode(mut gcm: GcmState, mode: u32) {
+    gcm.flip_mode = mode
+}
+
+pub fn GcmState.reset_flip_status(mut gcm: GcmState) {
+    gcm.flip_status = CELL_GCM_FLIP_STATUS_WAITING
+}
+
+pub fn GcmState.get_flip_status(gcm: GcmState) -> u32 {
+    gcm.flip_status
+}
+
+pub fn GcmState.set_flip_status(mut gcm: GcmState, status: u32) {
+    gcm.flip_status = status
+}
+
+pub fn GcmState.set_wait_flip(mut gcm: GcmState) {
+    gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
+}
+
+pub fn GcmState.set_wait_flip_unsafe(mut gcm: GcmState) {
+    gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
+}
+
+pub fn GcmState.set_display_buffer(mut gcm: GcmState, buffer_id: u32, offset: u32, pitch: u32, width: u32, height: u32) -> i32 {
+    let id = buffer_id.to_u64()
+    if id >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    gcm.display_buffers[id] = CellGcmDisplayInfo { offset, pitch, width, height }
+    gcm.display_buffer_set[id] = true
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.display_buffer_count(gcm: GcmState) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
+        if gcm.display_buffer_set[i] {
+            n = n + 1u32
+        }
+    }
+    n
+}
+
+pub fn GcmState.offset_is_display(gcm: GcmState, offset: u32) -> bool {
+    for i in 0u64..CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
+        if gcm.display_buffer_set[i] && gcm.display_buffers[i].offset == offset {
+            return true
+        }
+    }
+    false
+}
+
+pub fn GcmState.get_display_buffer_by_flip_index(gcm: GcmState, index: u32) -> CellGcmDisplayInfo {
+    let id = index.to_u64() % CELL_GCM_MAX_DISPLAY_BUFFER_NUM
+    gcm.display_buffers[id]
+}
+
+pub fn GcmState.get_display_info(gcm: GcmState, index: u32) -> Option<CellGcmDisplayInfo> {
+    let id = index.to_u64()
+    if id >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM {
+        return .None
+    }
+    .Some(gcm.display_buffers[id])
+}
+
+pub fn GcmState.get_current_display_buffer_id(gcm: GcmState) -> u32 {
+    gcm.current_display_buffer_id
+}
+
+pub fn GcmState.take_flip_pending(mut gcm: GcmState) -> bool {
+    let v = gcm.flip_pending
+    gcm.flip_pending = false
+    v
+}
+
+@overflow(wrap)
+pub fn GcmState.take_flip_pending_synced(mut gcm: GcmState, vm: ps3_vm.GuestVm) -> bool {
+    if !gcm.flip_pending { return false }
+    let ctrl = vm.hle_inject_base + GCM_CONTROL_OFF
+    let put = vm.read_u32(ctrl)
+    let get = vm.read_u32(ctrl + 4u32)
+    if get != put { return false }
+    gcm.flip_pending = false
+    true
+}
+
+@overflow(wrap)
+priv fn flip_note_into_fifo(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ctx_in: u32, buffer_id: u32) {
+    let ctx = if ctx_in != 0u32 { ctx_in } else { gcm.gcm_context_ea }
+    if ctx == 0u32 { return }
+    let end = vm.read_u32(ctx + 4u32)
+    let cur = vm.read_u32(ctx + 8u32)
+    let need = if ctx == gcm.gcm_context_ea { GCM_RECYCLE_SLACK } else { 16u32 }
+    if cur == 0u32 || cur + 4u32 + need > end || gcm.ea_to_io(cur) == 0xFFFFFFFFu32 {
+        return
+    }
+    vm.write_u32(cur, GCM_FLIP_NOTE | (buffer_id & 7u32))
+    vm.write_u32(ctx + 8u32, cur + 4u32)
+}
+
+@overflow(wrap)
+priv fn flip_into_fifo(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ctx: u32, buffer_id: u32) -> bool {
+    let id = buffer_id.to_u64()
+    if ctx == 0u32 || id >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM || !gcm.display_buffer_set[id] {
+        return false
+    }
+    let end = vm.read_u32(ctx + 4u32)
+    let cur = vm.read_u32(ctx + 8u32)
+    if cur + 8u32 + GCM_RECYCLE_SLACK > end || gcm.ea_to_io(cur) == 0xFFFFFFFFu32 {
+        return false
+    }
+    vm.write_u32(cur, GCM_FLIP_MARKER | buffer_id)
+    let begin = vm.read_u32(ctx)
+    let io_begin = gcm.ea_to_io(begin)
+    if end - (cur + 4u32) < GCM_FLIP_WRAP_BYTES && io_begin != 0xFFFFFFFFu32 &&
+       gcm.fifo_getoff >= io_begin + GCM_RECYCLE_MARGIN {
+        vm.write_u32(cur + 4u32, 0x20000000u32 | io_begin)
+        vm.write_u32(ctx + 8u32, begin)
+        return true
+    }
+    vm.write_u32(ctx + 8u32, cur + 4u32)
+    true
+}
+
+priv fn flip_request(mut gcm: GcmState, buffer_id: u32, in_fifo: bool) -> i32 {
+    let id = buffer_id.to_u64()
+    if id >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM || !gcm.display_buffer_set[id] {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    gcm.last_flip_off = gcm.display_buffers[id].offset
+    if !in_fifo {
+        gcm.current_display_buffer_id = buffer_id
+        gcm.flip_pending = true
+        gcm.flip_request_count = gcm.flip_request_count + 1u32
+    }
+    gcm.flip_status = CELL_GCM_FLIP_STATUS_WAITING
+    gcm.last_flip_time = next_timestamp_ns(mut gcm)
+    if gcm.flip_handler_opd != 0u32 && !gcm.flip_cb_on_tick_only {
+        gcm.pending_events = gcm.pending_events | 2u32
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.set_flip_command(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, buffer_id: u32) -> i32 {
+    let id = buffer_id.to_u64()
+    if id < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && gcm.display_buffer_set[id] {
+        flip_note_into_fifo(mut gcm, mut vm, 0u32, buffer_id)
+    }
+    flip_request(mut gcm, buffer_id, false)
+}
+
+pub fn GcmState.set_flip(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ctx_ea: u32, buffer_id: u32) -> i32 {
+    let id = buffer_id.to_u64()
+    if id < CELL_GCM_MAX_DISPLAY_BUFFER_NUM && gcm.display_buffer_set[id] {
+        flip_note_into_fifo(mut gcm, mut vm, ctx_ea, buffer_id)
+    }
+    flip_request(mut gcm, buffer_id, false)
+}
+
+pub fn GcmState.set_flip_command_internal(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ctx_ea: u32, buffer_id: u32) -> i32 {
+    if flip_into_fifo(mut gcm, mut vm, ctx_ea, buffer_id) {
+        return flip_request(mut gcm, buffer_id, true)
+    }
+    gcm.set_flip(mut vm, ctx_ea, buffer_id)
+}
+
+@overflow(wrap)
+pub fn GcmState.set_flip_command_with_wait_label(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, buffer_id: u32, label_index: u32, label_value: u32) -> i32 {
+    if label_index.to_u64() >= CELL_GCM_MAX_LABEL_COUNT {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    gcm.write_label(mut vm, label_index, label_value)
+    gcm.set_flip_command(mut vm, buffer_id)
+}
+
+pub fn GcmState.set_prepare_flip(mut gcm: GcmState, buffer_id: u32) -> i32 {
+    let id = buffer_id.to_u64()
+    if id >= CELL_GCM_MAX_DISPLAY_BUFFER_NUM || !gcm.display_buffer_set[id] {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    gcm.current_display_buffer_id = buffer_id
+    gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
+    gcm.flip_request_count = gcm.flip_request_count + 1u32
+    gcm.last_flip_time = next_timestamp_ns(mut gcm)
+    if gcm.flip_handler_opd != 0u32 && !gcm.flip_cb_on_tick_only {
+        gcm.pending_events = gcm.pending_events | 2u32
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.set_flip_immediate(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, buffer_id: u32) -> i32 {
+    gcm.set_flip_command(mut vm, buffer_id)
+}
+
+pub fn GcmState.set_flip_handler(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, opd: u32) {
+    gcm.flip_handler_opd = opd
+    update_handler_mask(mut gcm, mut vm)
+}
+
+pub fn GcmState.set_vblank_handler(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, opd: u32) {
+    gcm.vblank_handler_opd = opd
+    update_handler_mask(mut gcm, mut vm)
+}
+
+pub fn GcmState.set_second_v_handler(mut gcm: GcmState, opd: u32) {
+    gcm.second_v_handler_opd = opd
+}
+
+pub fn GcmState.set_user_handler(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, opd: u32) {
+    gcm.user_handler_opd = opd
+    update_handler_mask(mut gcm, mut vm)
+}
+
+pub fn GcmState.set_graphics_handler(mut gcm: GcmState, opd: u32) {
+    gcm.graphics_handler_opd = opd
+}
+
+pub fn GcmState.set_queue_handler(mut gcm: GcmState, opd: u32) {
+    gcm.queue_handler_opd = opd
+}
+
+pub fn GcmState.set_second_v_frequency(mut gcm: GcmState, freq: u32) {
+    gcm.second_v_frequency = freq
+}
+
+pub fn GcmState.set_vblank_frequency(mut gcm: GcmState, freq: u32) {
+    gcm.vblank_frequency = freq
+}
+
+pub fn GcmState.set_user_command(mut gcm: GcmState, cmd: u32) {
+    gcm.user_command = cmd
+}
+
+pub fn GcmState.queue_user_command(mut gcm: GcmState, cmd: u32) {
+    gcm.user_command = cmd
+    gcm.user_pending = true
+    gcm.user_pending_cmd = cmd
+}
+
+pub fn GcmState.get_last_flip_time(gcm: GcmState) -> u64 {
+    gcm.last_flip_time
+}
+
+pub fn GcmState.get_vblank_count(mut gcm: GcmState) -> u32 {
+    let v = gcm.vblank_count
+    gcm.vblank_count = gcm.vblank_count + 1u32
+    v
+}
+
+@overflow(wrap)
+pub fn GcmState.tick_vblank(mut gcm: GcmState) {
+    gcm.vblank_count = gcm.vblank_count + 1u32
+    gcm.pending_events = gcm.pending_events | 1u32
+    gcm.vblank_ticks_fired = gcm.vblank_ticks_fired + 1u64
+}
+
+@overflow(wrap)
+pub fn GcmState.tick_flip(mut gcm: GcmState) {
+    if gcm.flip_status == CELL_GCM_FLIP_STATUS_WAITING {
+        gcm.pending_events = gcm.pending_events | 2u32
+        gcm.flip_ticks_fired = gcm.flip_ticks_fired + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn GcmState.request_tick(mut gcm: GcmState, vm: ps3_vm.GuestVm, require_fifo_caught_up: bool) {
+    gcm.vblank_count = gcm.vblank_count + 1u32
+    if require_fifo_caught_up {
+        let put = vm.read_u32(vm.hle_inject_base + GCM_CONTROL_OFF)
+        if gcm.fifo_getoff == put {
+            gcm.pending_events = gcm.pending_events | 3u32
+        } else {
+            gcm.pending_events = gcm.pending_events | 1u32
+        }
+        return
+    }
+    gcm.pending_events = gcm.pending_events | 3u32
+}
+
+pub fn GcmState.pump_pending(mut gcm: GcmState) -> GcmPendingHandlers {
+    let p = gcm.pending_events
+    gcm.pending_events = 0u32
+    let user_fired = gcm.user_pending
+    let user_cmd = gcm.user_pending_cmd
+    gcm.user_pending = false
+    gcm.user_pending_cmd = 0u32
+
+    let flip_fired = (p & 2u32) != 0u32
+    if flip_fired {
+        gcm.flip_status = CELL_GCM_FLIP_STATUS_DONE
+    }
+
+    GcmPendingHandlers {
+        vblank_opd: if (p & 1u32) != 0u32 { gcm.vblank_handler_opd } else { 0u32 },
+        vblank_count: gcm.vblank_count,
+        flip_opd: if flip_fired { gcm.flip_handler_opd } else { 0u32 },
+        flip_fired,
+        user_opd: if user_fired { gcm.user_handler_opd } else { 0u32 },
+        user_cmd,
+        user_fired,
+    }
+}
+
+// ============================================================================
+// Labels, Reports, Timestamps, Tiles & Zcull
+// ============================================================================
+
+@overflow(wrap)
+pub fn GcmState.get_label_address(gcm: GcmState, vm: ps3_vm.GuestVm, index: u32) -> u32 {
+    let _ = gcm
+    if index.to_u64() >= CELL_GCM_MAX_LABEL_COUNT {
+        return 0u32
+    }
+    vm.hle_inject_base + GCM_LABEL_BASE_OFF + index * GCM_LABEL_STRIDE
+}
+
+@overflow(wrap)
+pub fn GcmState.read_label(gcm: GcmState, vm: ps3_vm.GuestVm, index: u32) -> u32 {
+    let addr = gcm.get_label_address(vm, index)
+    if addr == 0u32 { return 0u32 }
+    vm.read_u32(addr)
+}
+
+@overflow(wrap)
+pub fn GcmState.write_label(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, index: u32, value: u32) {
+    let addr = gcm.get_label_address(vm, index)
+    if addr == 0u32 { return }
+    gcm.labels[index.to_u64()] = value
+    vm.write_u32(addr, value)
+}
+
+pub fn GcmState.get_report(gcm: GcmState, report_type: u32, index: u32) -> u32 {
+    let _ = report_type
+    if index.to_u64() >= CELL_GCM_MAX_REPORT_COUNT {
+        return 0u32
+    }
+    gcm.report_data[index.to_u64()].value
+}
+
+pub fn GcmState.get_report_data(gcm: GcmState, index: u32) -> Option<CellGcmReportData> {
+    if index.to_u64() >= CELL_GCM_MAX_REPORT_COUNT {
+        return .None
+    }
+    .Some(gcm.report_data[index.to_u64()])
+}
+
+pub fn GcmState.get_report_data_location(gcm: GcmState, index: u32, location: u32) -> u32 {
+    let _ = location
+    gcm.get_report(0u32, index)
+}
+
+pub fn GcmState.get_timestamp(mut gcm: GcmState, index: u32) -> u64 {
+    if index.to_u64() >= CELL_GCM_MAX_REPORT_COUNT {
+        return 0u64
+    }
+    let ts = next_timestamp_ns(mut gcm)
+    gcm.report_data[index.to_u64()].timestamp = ts
+    ts
+}
+
+pub fn GcmState.get_timestamp_location(mut gcm: GcmState, index: u32, location: u32) -> u64 {
+    let _ = location
+    gcm.get_timestamp(index)
+}
+
+@overflow(wrap)
+pub fn GcmState.set_tile(mut gcm: GcmState, index: u8, location: u8, offset: u32, size: u32, pitch: u32, comp: u8, base: u16, bank: u8) -> i32 {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_TILE_COUNT {
+        return CELL_GCM_ERROR_INVALID_VALUE
+    }
+    gcm.tiles[idx] = CellGcmTileInfo {
+        tile: location.to_u32() | (pitch << 8u32),
+        limit: offset + size - 1u32,
+        pitch,
+        format: comp.to_u32(),
+        offset,
+        size,
+        base: base.to_u32(),
+        bank: bank.to_u32(),
+        bound: false,
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.set_tile_info(mut gcm: GcmState, index: u8, location: u8, offset: u32, size: u32, pitch: u32, comp: u8, base: u16, bank: u8) -> i32 {
+    gcm.set_tile(index, location, offset, size, pitch, comp, base, bank)
+}
+
+pub fn GcmState.bind_tile(mut gcm: GcmState, index: u8) -> i32 {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_TILE_COUNT { return CELL_GCM_ERROR_INVALID_VALUE }
+    gcm.tiles[idx].bound = true
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.unbind_tile(mut gcm: GcmState, index: u8) -> i32 {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_TILE_COUNT { return CELL_GCM_ERROR_INVALID_VALUE }
+    gcm.tiles[idx].bound = false
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.set_invalidate_tile(mut gcm: GcmState, index: u8) -> i32 {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_TILE_COUNT { return CELL_GCM_ERROR_INVALID_VALUE }
+    gcm.tiles[idx] = CellGcmTileInfo { tile: 0u32, limit: 0u32, pitch: 0u32, format: 0u32, offset: 0u32, size: 0u32, base: 0u32, bank: 0u32, bound: false }
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.get_tile_info(gcm: GcmState, index: u8) -> Option<CellGcmTileInfo> {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_TILE_COUNT { return .None }
+    .Some(gcm.tiles[idx])
+}
+
+pub fn GcmState.set_zcull(mut gcm: GcmState, index: u8, offset: u32, width: u32, height: u32, cull_start: u32, z_format: u32, aa_format: u32, zcull_dir: u32, zcull_format: u32, s_func: u32, s_ref: u32, s_mask: u32) -> i32 {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_ZCULL_COUNT { return CELL_GCM_ERROR_INVALID_VALUE }
+    gcm.zcull[idx] = CellGcmZcullInfo {
+        offset, width, height, cull_start, z_format, aa_format,
+        zcull_dir, zcull_format, s_func, s_ref, s_mask, bound: false,
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.bind_zcull(mut gcm: GcmState, index: u8) -> i32 {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_ZCULL_COUNT { return CELL_GCM_ERROR_INVALID_VALUE }
+    gcm.zcull[idx].bound = true
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.unbind_zcull(mut gcm: GcmState, index: u8) -> i32 {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_ZCULL_COUNT { return CELL_GCM_ERROR_INVALID_VALUE }
+    gcm.zcull[idx].bound = false
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.get_zcull_info(gcm: GcmState, index: u8) -> Option<CellGcmZcullInfo> {
+    let idx = index.to_u64()
+    if idx >= CELL_GCM_MAX_ZCULL_COUNT { return .None }
+    .Some(gcm.zcull[idx])
+}
+
+pub fn GcmState.get_tiled_pitch_size(gcm: GcmState, size: u32) -> u32 {
+    let _ = gcm
+    lookup_tiled_pitch(size)
+}
+
+pub fn GcmState.set_debug_output_level(mut gcm: GcmState, level: u32) {
+    gcm.debug_level = level
+}
+
+pub fn GcmState.set_default_fifo_size(mut gcm: GcmState, size: u32) -> i32 {
+    gcm.default_fifo_size = size
+    ps3_core.CELL_OK
+}
+
+pub fn GcmState.init_default_fifo_mode(mut gcm: GcmState, mode: i32) {
+    gcm.default_fifo_mode = mode
+}
+
+@overflow(wrap)
+pub fn GcmState.set_default_command_buffer(mut gcm: GcmState, mut vm: ps3_vm.GuestVm) {
+    let ctrl = vm.hle_inject_base + GCM_CONTROL_OFF
+    vm.write_u32(ctrl + 0u32, 0u32)
+    vm.write_u32(ctrl + 4u32, 0u32)
+    vm.write_u32(ctrl + 8u32, 0u32)
+    gcm.fifo_getoff = 0u32
+    gcm.fifo_calloff = 0u32
+}
+
+pub fn GcmState.get_default_command_word_size(gcm: GcmState) -> u32 {
+    let _ = gcm
+    0x400u32
+}
+
+pub fn GcmState.get_default_segment_word_size(gcm: GcmState) -> u32 {
+    let _ = gcm
+    0x100u32
+}
+
+// VRAM upload diagnostic registry
+@overflow(wrap)
+pub fn GcmState.note_vram_upload(mut gcm: GcmState, dst_ea: u32, size: u32) {
+    if size == 0u32 { return }
+    let idx = gcm.upload_n % RSX_UPLOAD_LOG
+    gcm.uploads[idx] = GcmUploadEntry { dst: dst_ea, size, claimed: false }
+    gcm.upload_n = gcm.upload_n + 1u64
+}
+
+@overflow(wrap)
+pub fn GcmState.find_vram_upload(mut gcm: GcmState, want: u32) -> u32 {
+    let n = if gcm.upload_n < RSX_UPLOAD_LOG { gcm.upload_n } else { RSX_UPLOAD_LOG }
+    let first = if gcm.upload_n > RSX_UPLOAD_LOG { gcm.upload_n - RSX_UPLOAD_LOG } else { 0u64 }
+    for i in 0u64..n {
+        let idx = (first + i) % RSX_UPLOAD_LOG
+        if gcm.uploads[idx].size == want && !gcm.uploads[idx].claimed {
+            gcm.uploads[idx].claimed = true
+            return gcm.uploads[idx].dst
+        }
+    }
+    0u32
+}
+
+pub fn GcmState.reset_upload_claims(mut gcm: GcmState) {
+    for i in 0u64..RSX_UPLOAD_LOG {
+        gcm.uploads[i].claimed = false
+    }
+}
+
+// ============================================================================
+// Fence Queue & SPU Pushbuffer Tracking
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn GcmState.ref_push(mut gcm: GcmState, value: u32) {
+    if gcm.ref_qtail - gcm.ref_qhead >= GCM_REF_QLEN {
+        gcm.ref_qhead = gcm.ref_qhead + 1u64
+    }
+    gcm.ref_q[gcm.ref_qtail % GCM_REF_QLEN] = value
+    gcm.ref_qtail = gcm.ref_qtail + 1u64
+}
+
+@overflow(wrap)
+pub fn GcmState.ref_publish_one(mut gcm: GcmState, mut vm: ps3_vm.GuestVm) -> bool {
+    let h = gcm.ref_qhead
+    if h == gcm.ref_qtail {
+        return false
+    }
+    let val = gcm.ref_q[h % GCM_REF_QLEN]
+    vm.write_u32(vm.hle_inject_base + GCM_CONTROL_OFF + 8u32, val)
+    gcm.ref_qhead = h + 1u64
+    gcm.ref_pub_count = gcm.ref_pub_count + 1u64
+    true
+}
+
+pub fn GcmState.ref_publish_all(mut gcm: GcmState, mut vm: ps3_vm.GuestVm) -> u64 {
+    let count: u64 = 0u64
+    while gcm.ref_publish_one(mut vm) {
+        count = count + 1u64
+    }
+    count
+}
+
+pub fn GcmState.forget_spu_blocks(mut gcm: GcmState) {
+    for i in 0u64..16u64 {
+        gcm.spu_blk_start[i] = 0u32
+        gcm.spu_blk_end[i] = 0u32
+    }
+    gcm.spu_blk_w = 0u64
+}
+
+@overflow(wrap)
+priv fn ea_to_io_range(gcm: GcmState, ea: u32) -> Option<(u32, u32)> {
+    for i in 0u64..CELL_GCM_MAX_IO_MAPPINGS {
+        let m = gcm.io_mappings[i]
+        if !m.active || m.size == 0u32 { continue }
+        if ea >= m.ea && ea.to_u64() < m.ea.to_u64() + m.size.to_u64() {
+            let room = m.ea + m.size - ea
+            return .Some((m.io + (ea - m.ea), room))
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn GcmState.note_spu_put(mut gcm: GcmState, ea: u32, size: u32) {
+    if size == 0u32 || size > 0x40000u32 { return }
+    let .Some((io, room)) = ea_to_io_range(gcm, ea) else { return }
+    if size > room { return }
+    let prev = (gcm.spu_blk_w + 15u64) % 16u64
+    if gcm.spu_blk_end[prev] == io {
+        gcm.spu_blk_end[prev] = io + size
+        return
+    }
+    gcm.spu_blk_start[gcm.spu_blk_w] = io
+    gcm.spu_blk_end[gcm.spu_blk_w] = io + size
+    gcm.spu_blk_w = (gcm.spu_blk_w + 1u64) % 16u64
+}
+
+@overflow(wrap)
+priv fn spu_block_for_put(gcm: GcmState, put: u32) -> u32 {
+    let best: u32 = 0xFFFFFFFFu32
+    let best_end: u32 = 0u32
+    for i in 0u64..16u64 {
+        let s = gcm.spu_blk_start[i]
+        let e = gcm.spu_blk_end[i]
+        if e == 0u32 || s >= put || e > put { continue }
+        if put - e > 0x40u32 { continue }
+        if e >= best_end {
+            best_end = e
+            best = s
+        }
+    }
+    best
+}
+
+@overflow(wrap)
+priv fn fifo_resync(mut gcm: GcmState, vm: ps3_vm.GuestVm, put: u32) {
+    let spu_land = spu_block_for_put(gcm, put)
+    let land = if spu_land != 0xFFFFFFFFu32 { spu_land } else { put }
+    let from = if gcm.fifo_getoff <= land { gcm.fifo_getoff } else { gcm.last_ring_off }
+    if from < land {
+        let cached_io_page: u32 = 0xFFFFFFFFu32
+        let cached_ea_base: u32 = 0u32
+        let io = from
+        while io + 8u32 <= land {
+            let p0 = io >> 20u32
+            if p0 != cached_io_page {
+                let ep = gcm.ea_address_table[p0.to_u64()]
+                cached_io_page = p0
+                cached_ea_base = if ep == 0xFFFFu16 { 0xFFFFFFFFu32 } else { ep.to_u32() << 20u32 }
+            }
+            let ea = if cached_ea_base == 0xFFFFFFFFu32 { 0u32 } else { cached_ea_base | (io & 0xFFFFFu32) }
+            if ea != 0u32 {
+                let w = vm.read_u32(ea)
+                if (w >> 29u32) == 0u32 && (w & 0x1FFCu32) == 0x0050u32 {
+                    let io1 = io + 4u32
+                    let p1 = io1 >> 20u32
+                    let dea = if p1 == cached_io_page {
+                        cached_ea_base | (io1 & 0xFFFFFu32)
+                    } else {
+                        gcm.io_to_ea(io1)
+                    }
+                    if dea != 0u32 {
+                        gcm.ref_push(vm.read_u32(dea))
+                    }
+                }
+            }
+            io = io + 4u32
+        }
+    }
+    gcm.fifo_getoff = land
+}
+
+// ============================================================================
+// NV40 / RSX FIFO Push-Buffer Command Processor
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn fifo_cached_io_to_ea(gcm: GcmState, io: u32, mut cached_page: u32, mut cached_base: u32) -> u32 {
+    let page = io >> 20u32
+    if page != cached_page {
+        cached_page = page
+        if page >= 65536u32 {
+            cached_base = 0xFFFFFFFFu32
+        } else {
+            let ea_page = gcm.ea_address_table[page.to_u64()]
+            cached_base = if ea_page == 0xFFFFu16 { 0xFFFFFFFFu32 } else { ea_page.to_u32() << 20u32 }
+        }
+    }
+    if cached_base == 0xFFFFFFFFu32 {
+        0u32
+    } else {
+        cached_base | (io & 0xFFFFFu32)
+    }
+}
+
+@overflow(wrap)
+pub fn rsx_process_fifo(mut gcm: GcmState, mut rsx: RsxState, mut vm: ps3_vm.GuestVm) -> u32 {
+    if gcm.gcm_context_ea == 0u32 && !gcm.syscall_mode {
+        return 0u32
+    }
+    let ctrl_ea = vm.hle_inject_base + GCM_CONTROL_OFF
+    let put = vm.read_u32(ctrl_ea)
+    let budget = gcm.fifo_budget_per_pass
+    let processed: u32 = 0u32
+    let stopped_on_flip = false
+    // 1 MB IO page -> EA base cache & 64 KB VM chunk cache (avoids N lookups/packet)
+    let cached_io_page: u32 = 0xFFFFFFFFu32
+    let cached_ea_base: u32 = 0xFFFFFFFFu32
+    let cached_vm_ci: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let cached_vm_slot: i32 = -1i32
+
+    while gcm.fifo_getoff != put && budget > 0u32 {
+        budget = budget - 1u32
+        let ea = fifo_cached_io_to_ea(gcm, gcm.fifo_getoff, mut cached_io_page, mut cached_ea_base)
+        if ea == 0u32 {
+            gcm.fifo_getoff = put
+            break
+        }
+        let w = vm.read_u32(ea)
+        if gcm.fifo_getoff < put {
+            gcm.last_ring_off = gcm.fifo_getoff + 4u32
+        }
+        let ptype = w >> 29u32
+
+        // Ordered flip note marker (no-op for RSX execution)
+        if (w & 0xFFFFFF00u32) == GCM_FLIP_NOTE {
+            let id = (w & 7u32).to_u64()
+            if gcm.display_buffer_set[id] {
+                gcm.fifo_flip_off = gcm.display_buffers[id].offset
+            }
+            gcm.fifo_getoff = gcm.fifo_getoff + 4u32
+            processed = processed + 1u32
+            continue
+        }
+
+        // Flip marker / driver flip word (0xFEADxxxx)
+        if (w & 0xFFFF0000u32) == 0xFEAD0000u32 {
+            gcm.fifo_getoff = gcm.fifo_getoff + 4u32
+            if (w & 0xFFFFFF00u32) == GCM_FLIP_MARKER {
+                let id = w & 7u32
+                gcm.current_display_buffer_id = id
+                if gcm.display_buffer_set[id.to_u64()] {
+                    gcm.fifo_flip_off = gcm.display_buffers[id.to_u64()].offset
+                }
+                gcm.flip_pending = true
+                gcm.flip_request_count = gcm.flip_request_count + 1u32
+            } else {
+                let _ = gcm.set_flip_command(mut vm, w & 0xFFu32)
+            }
+            processed = processed + 1u32
+            if put < gcm.fifo_getoff || put - gcm.fifo_getoff < GCM_FIFO_CATCHUP_BYTES {
+                stopped_on_flip = true
+                break
+            }
+            continue
+        }
+
+        // JUMP: 0x20000000 | target_io
+        if ptype == 1u32 {
+            let tgt = w & 0x1FFFFFFCu32
+            if fifo_cached_io_to_ea(gcm, tgt, mut cached_io_page, mut cached_ea_base) == 0u32 {
+                fifo_resync(mut gcm, vm, put)
+                break
+            }
+            if tgt == gcm.fifo_getoff {
+                if put != gcm.fifo_getoff {
+                    fifo_resync(mut gcm, vm, put)
+                }
+                break
+            }
+            gcm.fifo_getoff = tgt
+            processed = processed + 1u32
+            continue
+        }
+
+        // CALL: target_io | 0x2
+        if (w & 3u32) == 2u32 {
+            let tgt = w & 0x1FFFFFFCu32
+            if fifo_cached_io_to_ea(gcm, tgt, mut cached_io_page, mut cached_ea_base) == 0u32 {
+                fifo_resync(mut gcm, vm, put)
+                break
+            }
+            gcm.fifo_calloff = gcm.fifo_getoff + 4u32
+            gcm.fifo_getoff = tgt
+            processed = processed + 1u32
+            continue
+        }
+
+        // RET: 0x00020000
+        if w == 0x00020000u32 {
+            gcm.fifo_getoff = gcm.fifo_calloff
+            gcm.fifo_calloff = 0u32
+            processed = processed + 1u32
+            continue
+        }
+
+        // Incrementing (type 0) or non-incrementing (type 2) method packet
+        if ptype == 0u32 || ptype == 2u32 {
+            let count = (w >> 18u32) & 0x7FFu32
+            let method = w & 0x1FFCu32
+            let subch = (w >> 13u32) & 7u32
+            if count == 0u32 {
+                gcm.fifo_getoff = gcm.fifo_getoff + 4u32
+                continue
+            }
+
+            // NV406E semaphore OFFSET(0x64) / ACQUIRE(0x68) / RELEASE(0x6C)
+            if subch == 0u32 && (method == NV406E_SEMAPHORE_OFFSET ||
+                                 method == NV406E_SEMAPHORE_ACQUIRE ||
+                                 method == NV406E_SEMAPHORE_RELEASE) {
+                let sem_blocked = false
+                for i in 0u32..count {
+                    let dea = fifo_cached_io_to_ea(gcm, gcm.fifo_getoff + 4u32 + i * 4u32, mut cached_io_page, mut cached_ea_base)
+                    if dea == 0u32 { break }
+                    let m = if ptype == 0u32 { method + i * 4u32 } else { method }
+                    let v = vm.read_u32(dea)
+                    let la = vm.hle_inject_base + GCM_LABEL_BASE_OFF + (gcm.sema_offset & 0xFFFFu32)
+                    if m == NV406E_SEMAPHORE_OFFSET {
+                        gcm.sema_offset = v
+                    } else if m == NV406E_SEMAPHORE_RELEASE {
+                        vm.write_u32(la, v)
+                        let lidx = (gcm.sema_offset & 0xFF0u32) >> 4u32
+                        if lidx < 256u32 {
+                            gcm.labels[lidx.to_u64()] = v
+                        }
+                        if rsx.record_events {
+                            rsx.events.push(RsxEvent.LabelWrite { addr: la, value: v, raw: v })
+                        }
+                    } else if m == NV406E_SEMAPHORE_ACQUIRE {
+                        if gcm.sema_acquire_block && vm.read_u32(la) != v {
+                            sem_blocked = true
+                            break
+                        }
+                    }
+                    processed = processed + 1u32
+                }
+                if sem_blocked {
+                    break
+                }
+                gcm.fifo_getoff = gcm.fifo_getoff + 4u32 + count * 4u32
+                continue
+            }
+
+            // Single-IO-page & single-VM-chunk fast path for subchannel 0/1 packets
+            let is_rsx_subch = subch == 0u32 || (subch == 1u32 && !gcm.subch1_2d)
+            let io0 = gcm.fifo_getoff + 4u32
+            let io_last = gcm.fifo_getoff + count * 4u32
+            if is_rsx_subch && (io0 >> 20u32) == (io_last >> 20u32) {
+                let ea0 = fifo_cached_io_to_ea(gcm, io0, mut cached_io_page, mut cached_ea_base)
+                if ea0 != 0u32 {
+                    let ci = (ea0 >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+                    if ci != cached_vm_ci {
+                        let s = vm.page_dir[ci]
+                        if s >= 0i32 {
+                            cached_vm_ci = ci
+                            cached_vm_slot = s
+                        } else {
+                            cached_vm_ci = 0xFFFFFFFFFFFFFFFFu64
+                            cached_vm_slot = -1i32
+                        }
+                    }
+                    let off0 = (ea0 & ps3_vm.VM_CHUNK_MASK).to_u64()
+                    if cached_vm_slot >= 0i32 && off0 + count.to_u64() * 4u64 <= ps3_vm.VM_CHUNK_SIZE {
+                        let slot_u = cached_vm_slot.to_u64()
+                        if ptype == 0u32 {
+                            let handled = {
+                                let chunk = vm.chunks[slot_u].view_of()
+                                if process_transform_constants_packet(mut rsx, method, count, chunk, off0) {
+                                    true
+                                } else {
+                                    process_state_packet_fast(mut rsx, method, count, chunk, off0)
+                                }
+                            }
+                            if handled {
+                                processed = processed + count
+                                gcm.fifo_getoff = gcm.fifo_getoff + 4u32 + count * 4u32
+                                continue
+                            }
+                        } else if method == NV4097_DRAW_INDEX_ARRAY && count > 1u32 &&
+                                  rsx.primitive_type == RSX_PRIMITIVE_TRIANGLES {
+                            let i: u32 = 0u32
+                            while i < count {
+                                let consumed = {
+                                    let chunk = vm.chunks[slot_u].view_of()
+                                    coalesce_draw_index_packet(mut rsx, count, i, chunk, off0)
+                                }
+                                if consumed > 0u32 {
+                                    processed = processed + consumed
+                                    i = i + consumed
+                                    continue
+                                }
+                                let val = {
+                                    let chunk = vm.chunks[slot_u].view_of()
+                                    ps3_core.read_be_u32(chunk, off0 + i.to_u64() * 4u64)
+                                }
+                                let _ = rsx_process_method(mut rsx, mut vm, method, val)
+                                processed = processed + 1u32
+                                i = i + 1u32
+                            }
+                            gcm.fifo_getoff = gcm.fifo_getoff + 4u32 + count * 4u32
+                            continue
+                        }
+
+                        // Remaining subch 0/1 words still skip per-word IO & page_dir lookups
+                        for i in 0u32..count {
+                            let m = if ptype == 0u32 { method + i * 4u32 } else { method }
+                            let val = {
+                                let chunk = vm.chunks[slot_u].view_of()
+                                ps3_core.read_be_u32(chunk, off0 + i.to_u64() * 4u64)
+                            }
+                            let _ = rsx_process_method(mut rsx, mut vm, m, val)
+                            if m == NV406E_SET_REFERENCE {
+                                gcm.ref_push(rsx.last_reference)
+                            } else if m == NV4097_GET_REPORT {
+                                let idx = ((val & 0x00FFFFFFu32) >> 4u32).to_u64()
+                                let rtype = val >> 24u32
+                                if idx < CELL_GCM_MAX_REPORT_COUNT {
+                                    gcm.report_data[idx].timestamp = next_timestamp_ns(mut gcm)
+                                    gcm.report_data[idx].value = if rtype == 1u32 { 0xFFFFu32 } else { 0u32 }
+                                }
+                                if rsx.record_events {
+                                    rsx.events.push(RsxEvent.Report { report_type: rtype, index: idx.to_u32() })
+                                }
+                            }
+                            processed = processed + 1u32
+                        }
+                        gcm.fifo_getoff = gcm.fifo_getoff + 4u32 + count * 4u32
+                        continue
+                    }
+                }
+            }
+
+            // General subchannel methods (cross-page / cross-chunk / 2D / driver)
+            for i in 0u32..count {
+                let dea = fifo_cached_io_to_ea(gcm, gcm.fifo_getoff + 4u32 + i * 4u32, mut cached_io_page, mut cached_ea_base)
+                if dea == 0u32 { break }
+                let m = if ptype == 0u32 { method + i * 4u32 } else { method }
+                let val = vm.read_u32(dea)
+                let mfull = (subch << 13u32) | m
+                if mfull == GCM_SET_USER_COMMAND_0 || mfull == GCM_SET_USER_COMMAND_1 {
+                    gcm.queue_user_command(val)
+                    if rsx.record_events {
+                        rsx.events.push(RsxEvent.UserCmd { cmd: val })
+                    }
+                } else if mfull == GCM_FLIP_HEAD_0 || mfull == GCM_FLIP_HEAD_1 {
+                    let _ = gcm.set_flip_command(mut vm, val & 7u32)
+                    if rsx.record_events {
+                        rsx.events.push(RsxEvent.Flip { buffer_id: val & 7u32 })
+                    }
+                } else if is_rsx_subch {
+                    let _ = rsx_process_method(mut rsx, mut vm, m, val)
+                    if m == NV406E_SET_REFERENCE {
+                        gcm.ref_push(rsx.last_reference)
+                    } else if m == NV4097_GET_REPORT {
+                        let idx = ((val & 0x00FFFFFFu32) >> 4u32).to_u64()
+                        let rtype = val >> 24u32
+                        if idx < CELL_GCM_MAX_REPORT_COUNT {
+                            gcm.report_data[idx].timestamp = next_timestamp_ns(mut gcm)
+                            gcm.report_data[idx].value = if rtype == 1u32 { 0xFFFFu32 } else { 0u32 }
+                        }
+                        if rsx.record_events {
+                            rsx.events.push(RsxEvent.Report { report_type: rtype, index: idx.to_u32() })
+                        }
+                    }
+                } else {
+                    gcm_2d_method(mut rsx, mut gcm, mut vm, subch, m, val)
+                }
+                processed = processed + 1u32
+            }
+            gcm.fifo_getoff = gcm.fifo_getoff + 4u32 + count * 4u32
+            continue
+        }
+
+        // Unknown header word: skip
+        gcm.fifo_getoff = gcm.fifo_getoff + 4u32
+    }
+
+    // Auto-recycle overrun title ring
+    if gcm.gcm_ctx_out_ea != 0u32 {
+        let ctx = vm.read_u32(gcm.gcm_ctx_out_ea)
+        if ctx != 0u32 {
+            let begin = vm.read_u32(ctx + 0u32)
+            let end = vm.read_u32(ctx + 4u32)
+            let cur = vm.read_u32(ctx + 8u32)
+            let io_begin = if begin != 0u32 { gcm.ea_to_io(begin) } else { 0xFFFFFFFFu32 }
+            let head_consumed = io_begin != 0xFFFFFFFFu32 &&
+                (gcm.fifo_getoff == put || (gcm.fifo_getoff > io_begin && gcm.fifo_getoff - io_begin >= GCM_RECYCLE_MARGIN))
+            if stopped_on_flip && gcm.fifo_getoff != put {
+                head_consumed = false
+            }
+            if begin != 0u32 && end > begin && cur >= end {
+                head_consumed = true
+                gcm.title_overran = true
+            }
+            if begin != 0u32 && end > begin && cur >= begin && cur + GCM_RECYCLE_SLACK >= end &&
+               head_consumed && gcm.title_overran && io_begin != 0xFFFFFFFFu32 {
+                let jmp_at = if cur + 4u32 <= end { cur } else { end - 4u32 }
+                vm.write_u32(jmp_at, 0x20000000u32 | io_begin)
+                vm.write_u32(ctx + 8u32, begin)
+                vm.write_u32(ctrl_ea, io_begin)
+                gcm.fifo_getoff = io_begin
+            }
+        }
+    }
+
+    gcm.fifo_drained_ea = fifo_cached_io_to_ea(gcm, gcm.fifo_getoff, mut cached_io_page, mut cached_ea_base)
+    vm.write_u32(ctrl_ea + 4u32, gcm.fifo_getoff)
+    let _ = gcm.ref_publish_one(mut vm)
+    processed
+}
+
+@overflow(wrap)
+pub fn GcmState.fifo_recycle(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ctx_ea: u32) {
+    if ctx_ea == 0u32 { return }
+    let begin = vm.read_u32(ctx_ea + 0u32)
+    let current = vm.read_u32(ctx_ea + 8u32)
+    if current <= begin { return }
+    let io_begin = gcm.ea_to_io(begin)
+    if io_begin != 0xFFFFFFFFu32 {
+        vm.write_u32(current, 0x20000000u32 | io_begin)
+        vm.write_u32(vm.hle_inject_base + GCM_CONTROL_OFF, io_begin)
+    }
+    vm.write_u32(ctx_ea + 8u32, begin)
+    gcm.fifo_drained_ea = begin
+}
+
+// ============================================================================
+// sys_rsx_* Syscall Bridge
+// ============================================================================
+
+@overflow(wrap)
+pub fn GcmState.syscall_bringup(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, local_size: u32) -> u32 {
+    if !gcm.initialized {
+        let _ = gcm.init(mut vm, 0x10000u32, 0u32, 0u32)
+    }
+    if local_size != 0u32 {
+        gcm.config.local_size = local_size
+    }
+    gcm.syscall_mode = true
+    gcm.config.local_address
+}
+
+@overflow(wrap)
+pub fn GcmState.syscall_iomap(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, ea: u32, io: u32, size: u32) {
+    populate_offset_table(mut gcm, ea, io, size)
+    let slot = find_free_mapping(gcm)
+    if slot is .Some(idx) {
+        gcm.io_mappings[idx] = GcmIoMapping { ea, io, size, active: true }
+        gcm.io_mapping_count = gcm.io_mapping_count + 1u32
+    }
+    if gcm.config.io_size == 0u32 {
+        gcm.config.io_address = ea
+        gcm.config.io_size = size
+    }
+    gcm.publish_offset_tables(mut vm)
+}
+
+@overflow(wrap)
+pub fn GcmState.syscall_iounmap(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, io: u32, size: u32) {
+    let page = (io >> 20u32).to_u64()
+    if page < 65536u64 && gcm.ea_address_table[page] != 0xFFFFu16 {
+        let ea = gcm.ea_address_table[page].to_u32() << 20u32
+        clear_offset_table(mut gcm, ea, io, size)
+        gcm.publish_offset_tables(mut vm)
+    }
+}
+
+@overflow(wrap)
+pub fn GcmState.syscall_set_fifo(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, put: u32, get: u32) {
+    let ctrl = vm.hle_inject_base + GCM_CONTROL_OFF
+    vm.write_u32(ctrl + 0u32, put)
+    vm.write_u32(ctrl + 4u32, get)
+    gcm.fifo_getoff = get
+    gcm.fifo_calloff = 0u32
+}
+
+@overflow(wrap)
+priv fn sys_rsx_driver_info_init(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, local_size: u32) {
+    if gcm.driver_info_ready { return }
+    gcm.driver_info_ready = true
+    let di_ea = vm.hle_inject_base + RSX_DRIVER_INFO_OFF
+    let rep_ea = vm.hle_inject_base + RSX_REPORTS_OFF
+    let dev_ea = vm.hle_inject_base + RSX_DEVICE_OFF
+    let _ = vm.map_region(dev_ea, 0x10000u32, ps3_vm.PROT_RW)
+    gcm.driver_info_ea = di_ea
+    vm.write_u32(di_ea + 0x00u32, RSX_DRIVER_VERSION)
+    vm.write_u32(di_ea + 0x04u32, RSX_GPU_VERSION)
+    vm.write_u32(di_ea + 0x08u32, local_size)
+    vm.write_u32(di_ea + 0x0Cu32, 0u32)
+    vm.write_u32(di_ea + 0x10u32, CELL_GCM_CORE_FREQ_DEFAULT)
+    vm.write_u32(di_ea + 0x14u32, CELL_GCM_MEM_FREQ_DEFAULT)
+    vm.write_u32(di_ea + RSX_DI_HANDLER_QUEUE, 1u32)
+    let _ = rep_ea
+}
+
+@overflow(wrap)
+pub fn GcmState.sys_rsx_memory_allocate(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, h_ea: u32, addr_ea: u32, size: u32) -> i32 {
+    let local = gcm.syscall_bringup(mut vm, size)
+    sys_rsx_driver_info_init(mut gcm, mut vm, size)
+    if h_ea != 0u32 { vm.write_u32(h_ea, RSX_MEM_HANDLE) }
+    if addr_ea != 0u32 { vm.write_u64(addr_ea, local.to_u64()) }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.sys_rsx_context_allocate(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, id_ea: u32, dma_ea: u32, di_ea: u32, rep_ea: u32) -> i32 {
+    let _ = gcm.syscall_bringup(mut vm, 0u32)
+    sys_rsx_driver_info_init(mut gcm, mut vm, CELL_GCM_LOCAL_SIZE_DEFAULT)
+    let dma_control = gcm.control_guest_addr(vm) - 0x40u32
+    if id_ea != 0u32 { vm.write_u32(id_ea, RSX_CONTEXT_ID) }
+    if dma_ea != 0u32 { vm.write_u64(dma_ea, dma_control.to_u64()) }
+    if di_ea != 0u32 { vm.write_u64(di_ea, (vm.hle_inject_base + RSX_DRIVER_INFO_OFF).to_u64()) }
+    if rep_ea != 0u32 { vm.write_u64(rep_ea, (vm.hle_inject_base + RSX_REPORTS_OFF).to_u64()) }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.sys_rsx_context_attribute(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, pkt: u32, a3: u64, a4: u64, a5: u64) -> i32 {
+    if pkt == 0x001u32 {
+        gcm.syscall_set_fifo(mut vm, a3.to_u32(), a4.to_u32())
+        return ps3_core.CELL_OK
+    }
+    if pkt == 0x104u32 {
+        let id = (a3 & 0xFFu64).to_u32()
+        let width = (a4 >> 32u64).to_u32()
+        let height = a4.to_u32()
+        let pitch = (a5 >> 32u64).to_u32()
+        let offset = a5.to_u32()
+        return gcm.set_display_buffer(id, offset, pitch, width, height)
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.sys_rsx_device_map(gcm: GcmState, mut vm: ps3_vm.GuestVm, a_ea: u32, b_ea: u32, dev_id: u64) -> i32 {
+    let _ = gcm
+    if dev_id != 8u64 {
+        return ps3_core.CELL_EINVAL
+    }
+    if a_ea != 0u32 { vm.write_u64(a_ea, (vm.hle_inject_base + RSX_DEVICE_OFF).to_u64()) }
+    if b_ea != 0u32 { vm.write_u64(b_ea, 0u64) }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GcmState.sys_rsx_raise_user_cmd(mut gcm: GcmState, mut vm: ps3_vm.GuestVm, arg: u32) {
+    if gcm.driver_info_ea != 0u32 {
+        vm.write_u32(gcm.driver_info_ea + RSX_DI_USER_CMD_PARAM, arg)
+        let mask = vm.read_u32(gcm.driver_info_ea + RSX_DI_HANDLERS)
+        let flags = SYS_RSX_EVENT_USER_CMD & mask
+        if flags != 0u32 {
+            gcm.isr_event_count = gcm.isr_event_count + 1u64
+            gcm.last_isr_flags = flags
+        }
+    }
+}

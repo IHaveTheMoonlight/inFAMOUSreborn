@@ -1,0 +1,515 @@
+namespace ps3_platform
+
+// ============================================================================
+// Cross-Platform Path Normalization, VFS Mount Mapping, Dirent & Win32 Compat
+// Ports: runtime/platform/win32_compat.{h,c} (constants/FILETIME/prot),
+//        runtime/platform/win32_dirent.h, PS3 VFS path mapping
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum PathTarget {
+    Posix
+    Windows
+    Wine
+}
+
+pub fn host_path_target() -> PathTarget {
+    if std.os.target() is .Windows {
+        .Windows
+    } else {
+        .Posix
+    }
+}
+
+pub struct MountTable {
+    pub hdd0_root: str
+    pub hdd1_root: str
+    pub bdvd_root: str
+    pub app_home_root: str
+    pub flash_root: str
+    pub usb000_root: str
+    pub tmp_root: str
+    pub host_root: str
+    pub wine_drive: str
+}
+
+pub fn MountTable.default() -> MountTable {
+    MountTable {
+        hdd0_root: "./dev_hdd0",
+        hdd1_root: "./dev_hdd1",
+        bdvd_root: "./dev_bdvd",
+        app_home_root: "./app_home",
+        flash_root: "./dev_flash",
+        usb000_root: "./dev_usb000",
+        tmp_root: "./tmp",
+        host_root: ".",
+        wine_drive: "Z:",
+    }
+}
+
+pub fn MountTable.from_config(cfg: PlatformConfig) -> MountTable {
+    let vfs = if cfg.vfs_root.len() > 0u64 { cfg.vfs_root.clone() } else { "." }
+    MountTable {
+        hdd0_root: cfg.hdd0_root.clone(),
+        hdd1_root: cfg.hdd1_root.clone(),
+        bdvd_root: cfg.bdvd_root.clone(),
+        app_home_root: cfg.app_home_root.clone(),
+        flash_root: if vfs == "." { "./dev_flash" } else { "${vfs}/dev_flash" },
+        usb000_root: if vfs == "." { "./dev_usb000" } else { "${vfs}/dev_usb000" },
+        tmp_root: if vfs == "." { "./tmp" } else { "${vfs}/tmp" },
+        host_root: vfs,
+        wine_drive: if cfg.wine_drive_root.len() > 0u64 { cfg.wine_drive_root.clone() } else { "Z:" },
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn split_slashes_clean(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw_bytes: [u8] = raw
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..raw_bytes.len() {
+        let c = raw_bytes[i]
+        if c == 47u8 || c == 92u8 {
+            if cur.len() > 0u64 {
+                let seg = (try cur.to_str()).ok() ?? ""
+                if seg == "." {
+                    // drop current-dir segment
+                } else if seg == ".." {
+                    if out.len() > 0u64 {
+                        out.truncate(out.len() - 1u64)
+                    }
+                } else {
+                    out.push(seg)
+                }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    if cur.len() > 0u64 {
+        let seg = (try cur.to_str()).ok() ?? ""
+        if seg == "." {
+            // drop
+        } else if seg == ".." {
+            if out.len() > 0u64 {
+                out.truncate(out.len() - 1u64)
+            }
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+// Normalizes a PS3 virtual path into canonical slash-separated form starting with "/".
+// Collapses repeated "/" and "\", strips ".", resolves ".." safely without escaping "/".
+pub fn normalize_ps3_path(raw: str) -> str {
+    let parts = split_slashes_clean(raw)
+    if parts.len() == 0u64 { return "/" }
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    for i in 0u64..parts.len() {
+        b.push_byte(47u8)
+        b.push_str(parts[i])
+    }
+    (try b.to_str()).ok() ?? "/"
+}
+
+priv fn join_posix(root: str, rel_parts: [str]) -> str {
+    let b = std.bytes.Bytes.with_capacity(root.len() + 64u64)
+    let rb: [u8] = root
+    // Convert root backslashes to forward slashes and drop trailing slash (unless "/").
+    let end = rb.len()
+    while end > 1u64 && (rb[end - 1u64] == 47u8 || rb[end - 1u64] == 92u8) {
+        end = end - 1u64
+    }
+    for i in 0u64..end {
+        let c = rb[i]
+        b.push_byte(if c == 92u8 { 47u8 } else { c })
+    }
+    for i in 0u64..rel_parts.len() {
+        if b.len() > 0u64 && b.view_of()[b.len() - 1u64] != 47u8 {
+            b.push_byte(47u8)
+        }
+        b.push_str(rel_parts[i])
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn has_win_drive_prefix(s: str) -> bool {
+    let b: [u8] = s
+    b.len() >= 2u64 && is_ascii_alpha(b[0]) && b[1] == 58u8
+}
+
+// Converts a POSIX-style path to Windows backslash form (preserving drive prefixes / UNC).
+pub fn posix_to_windows_path(p: str) -> str {
+    let b: [u8] = p
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        out.push_byte(if c == 47u8 { 92u8 } else { c })
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+// Converts a host POSIX path to a Wine path (e.g., "/games/foo" -> "Z:\games\foo").
+// Leaves paths that already carry a Windows drive letter ("C:\...") normalized to backslashes.
+pub fn posix_to_wine_path(p: str, wine_drive: str) -> str {
+    if has_win_drive_prefix(p) {
+        return posix_to_windows_path(p)
+    }
+    let drive = if has_win_drive_prefix(wine_drive) {
+        let db: [u8] = wine_drive
+        let d = std.bytes.Bytes.with_capacity(2u64)
+        d.push_byte(ascii_upper(db[0]))
+        d.push_byte(58u8)
+        (try d.to_str()).ok() ?? "Z:"
+    } else {
+        "Z:"
+    }
+    let pb: [u8] = p
+    let out = std.bytes.Bytes.with_capacity(pb.len() + 6u64)
+    out.push_str(drive)
+    if pb.len() == 0u64 || (pb[0] != 47u8 && pb[0] != 92u8) {
+        out.push_byte(92u8)
+    }
+    for i in 0u64..pb.len() {
+        let c = pb[i]
+        out.push_byte(if c == 47u8 { 92u8 } else { c })
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+// Converts a Wine path (e.g., "Z:\home\user\game" or "z:/foo") back to POSIX "/home/user/game".
+// Drive letters other than Z: map to "/<lower-drive>_drive/..." unless already POSIX.
+pub fn wine_to_posix_path(p: str) -> str {
+    let pb: [u8] = p
+    if !has_win_drive_prefix(p) {
+        let out = std.bytes.Bytes.with_capacity(pb.len())
+        for i in 0u64..pb.len() {
+            let c = pb[i]
+            out.push_byte(if c == 92u8 { 47u8 } else { c })
+        }
+        return (try out.to_str()).ok() ?? ""
+    }
+    let drv = ascii_upper(pb[0])
+    let out = std.bytes.Bytes.with_capacity(pb.len() + 8u64)
+    if drv == 90u8 {
+        // Z: -> POSIX root "/"
+        if pb.len() <= 2u64 { return "/" }
+        if pb[2] != 47u8 && pb[2] != 92u8 {
+            out.push_byte(47u8)
+        }
+    } else {
+        out.push_byte(47u8)
+        out.push_byte(std.text.ascii_lower(drv))
+        out.push_str("_drive")
+        if pb.len() > 2u64 && pb[2] != 47u8 && pb[2] != 92u8 {
+            out.push_byte(47u8)
+        }
+    }
+    for i in 2u64..pb.len() {
+        let c = pb[i]
+        out.push_byte(if c == 92u8 { 47u8 } else { c })
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+pub fn format_path_for_target(posix_path: str, target: PathTarget, wine_drive: str) -> str {
+    match target {
+        .Posix => posix_path,
+        .Windows => posix_to_windows_path(posix_path),
+        .Wine => posix_to_wine_path(posix_path, wine_drive),
+    }
+}
+
+// Clamps ".." inside the device subtree so guest paths cannot escape the mount root.
+priv fn resolve_relative_after_device(raw_parts: [str], start_idx: u64) -> Vec<str> {
+    let rel: Vec<str> = []
+    for i in start_idx..raw_parts.len() {
+        let seg = raw_parts[i]
+        if seg == "." || seg.len() == 0u64 {
+            // skip
+        } else if seg == ".." {
+            if rel.len() > 0u64 {
+                rel.truncate(rel.len() - 1u64)
+            }
+        } else {
+            rel.push(seg.clone())
+        }
+    }
+    rel
+}
+
+priv fn split_raw_segments(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rb: [u8] = raw
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..rb.len() {
+        let c = rb[i]
+        if c == 47u8 || c == 92u8 {
+            if cur.len() > 0u64 {
+                out.push((try cur.to_str()).ok() ?? "")
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push((try cur.to_str()).ok() ?? "")
+    }
+    out
+}
+
+priv fn mount_root_for_device(table: MountTable, dev: str) -> Option<str> {
+    if std.text.eq_ignore_ascii_case(dev, "dev_hdd0") { return .Some(table.hdd0_root.clone()) }
+    if std.text.eq_ignore_ascii_case(dev, "dev_hdd1") { return .Some(table.hdd1_root.clone()) }
+    if std.text.eq_ignore_ascii_case(dev, "dev_bdvd") { return .Some(table.bdvd_root.clone()) }
+    if std.text.eq_ignore_ascii_case(dev, "app_home") { return .Some(table.app_home_root.clone()) }
+    if std.text.eq_ignore_ascii_case(dev, "dev_flash") { return .Some(table.flash_root.clone()) }
+    if std.text.eq_ignore_ascii_case(dev, "dev_usb000") { return .Some(table.usb000_root.clone()) }
+    if std.text.eq_ignore_ascii_case(dev, "tmp") { return .Some(table.tmp_root.clone()) }
+    if std.text.eq_ignore_ascii_case(dev, "host_root") { return .Some(table.host_root.clone()) }
+    .None
+}
+
+// Maps a PS3 guest path to a host path formatted for the selected PathTarget.
+// Prevents ".." escape outside the matched device root.
+pub fn map_guest_path_for(table: MountTable, guest_path: str, target: PathTarget) -> Result<str, i32> {
+    let trimmed = std.text.trim_view(guest_path)
+    if trimmed.len() == 0u64 {
+        return .Err(ps3_core.CELL_EINVAL)
+    }
+    let raw_segs = split_raw_segments(trimmed)
+    if raw_segs.len() == 0u64 {
+        return .Err(ps3_core.CELL_ENOENT)
+    }
+    let dev = raw_segs[0]
+    let .Some(root) = mount_root_for_device(table, dev) else {
+        return .Err(ps3_core.CELL_ENOENT)
+    }
+    let rel = resolve_relative_after_device(raw_segs.view_of(), 1u64)
+    let joined = join_posix(root, rel.view_of())
+    .Ok(format_path_for_target(joined, target, table.wine_drive))
+}
+
+pub fn map_guest_path(table: MountTable, guest_path: str) -> Result<str, i32> {
+    map_guest_path_for(table, guest_path, host_path_target())
+}
+
+// Pure case-insensitive component match helper: exact match wins over folded match.
+pub fn match_entry_case_insensitive(wanted: str, entries: [str]) -> Option<str> {
+    for i in 0u64..entries.len() {
+        if entries[i] == wanted {
+            return .Some(entries[i].clone())
+        }
+    }
+    for i in 0u64..entries.len() {
+        if std.text.eq_ignore_ascii_case(entries[i], wanted) {
+            return .Some(entries[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn resolve_case_insensitive_in_entries(parent: str, wanted_name: str, entries: [str], target: PathTarget) -> Option<str> {
+    let .Some(matched) = match_entry_case_insensitive(wanted_name, entries) else {
+        return .None
+    }
+    let rel: [str; 1] = [matched]
+    let joined = join_posix(parent, rel)
+    .Some(format_path_for_target(joined, target, "Z:"))
+}
+
+// Walks the host filesystem component-by-component using exact match first,
+// falling back to ASCII case-insensitive directory scan for PS3 compatibility on Linux.
+pub fn resolve_case_insensitive_fs(table: MountTable, guest_path: str) -> Result<str, i32> needs { std.sys.Fs } {
+    let raw_segs = split_raw_segments(std.text.trim_view(guest_path))
+    if raw_segs.len() == 0u64 {
+        return .Err(ps3_core.CELL_ENOENT)
+    }
+    let .Some(root) = mount_root_for_device(table, raw_segs[0]) else {
+        return .Err(ps3_core.CELL_ENOENT)
+    }
+    let rel = resolve_relative_after_device(raw_segs.view_of(), 1u64)
+    let cur = root
+    for i in 0u64..rel.len() {
+        let seg = rel[i].clone()
+        let one: [str; 1] = [seg.clone()]
+        let exact = join_posix(cur, one)
+        if (try std.sys.Fs.exists(exact)).ok() ?? false {
+            cur = exact
+        } else {
+            let listed = try std.sys.Fs.list(cur)
+            match listed {
+                .Err(_) => return .Err(ps3_core.CELL_ENOENT),
+                .Ok(entries) => {
+                    let names: Vec<str> = []
+                    for j in 0u64..entries.len() {
+                        names.push(entries[j].name.clone())
+                    }
+                    let .Some(found) = match_entry_case_insensitive(seg, names.view_of()) else {
+                        return .Err(ps3_core.CELL_ENOENT)
+                    }
+                    let fone: [str; 1] = [found]
+                    cur = join_posix(cur, fone)
+                },
+            }
+        }
+    }
+    .Ok(format_path_for_target(cur, host_path_target(), table.wine_drive))
+}
+
+// ============================================================================
+// Portable Dirent Wrapper (ports runtime/platform/win32_dirent.h)
+// ============================================================================
+
+pub struct DirentEntry {
+    pub name: str
+    pub is_dir: bool
+    pub is_file: bool
+}
+
+pub fn list_dir_portable(path: str) -> Result<Vec<DirentEntry>, i32> needs { std.sys.Fs } {
+    match try std.sys.Fs.list(path) {
+        .Err(_) => .Err(ps3_core.CELL_ENOENT),
+        .Ok(entries) => {
+            let out = Vec.with_capacity<DirentEntry>(entries.len())
+            for i in 0u64..entries.len() {
+                let e = entries[i]
+                out.push(DirentEntry {
+                    name: e.name,
+                    is_dir: e.kind is .Dir,
+                    is_file: e.kind is .File,
+                })
+            }
+            .Ok(out)
+        },
+    }
+}
+
+// ============================================================================
+// Win32 Compatibility Constants & Helpers (ports win32_compat.h / .c)
+// ============================================================================
+
+pub const WAIT_OBJECT_0: u32 = 0u32
+pub const WAIT_ABANDONED: u32 = 0x80u32
+pub const WAIT_TIMEOUT: u32 = 258u32
+pub const WAIT_FAILED: u32 = 0xFFFFFFFFu32
+pub const STILL_ACTIVE: u32 = 259u32
+
+pub const ERROR_SUCCESS: u32 = 0u32
+pub const ERROR_PATH_NOT_FOUND: u32 = 3u32
+pub const ERROR_ACCESS_DENIED: u32 = 5u32
+pub const ERROR_INVALID_HANDLE: u32 = 6u32
+pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8u32
+pub const ERROR_GEN_FAILURE: u32 = 31u32
+pub const ERROR_INVALID_PARAMETER: u32 = 87u32
+pub const ERROR_ALREADY_EXISTS: u32 = 183u32
+pub const ERROR_TIMEOUT: u32 = 1460u32
+
+pub const CREATE_SUSPENDED: u32 = 0x00000004u32
+pub const CREATE_EVENT_MANUAL_RESET: u32 = 0x00000001u32
+pub const CREATE_EVENT_INITIAL_SET: u32 = 0x00000002u32
+
+pub const THREAD_PRIORITY_IDLE: i32 = -15i32
+pub const THREAD_PRIORITY_LOWEST: i32 = -2i32
+pub const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1i32
+pub const THREAD_PRIORITY_NORMAL: i32 = 0i32
+pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1i32
+pub const THREAD_PRIORITY_HIGHEST: i32 = 2i32
+pub const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15i32
+
+pub const MEM_COMMIT: u32 = 0x00001000u32
+pub const MEM_RESERVE: u32 = 0x00002000u32
+pub const MEM_DECOMMIT: u32 = 0x00004000u32
+pub const MEM_RELEASE: u32 = 0x00008000u32
+pub const MEM_RESET: u32 = 0x00080000u32
+pub const MEM_TOP_DOWN: u32 = 0x00100000u32
+
+pub const PAGE_NOACCESS: u32 = 0x01u32
+pub const PAGE_READONLY: u32 = 0x02u32
+pub const PAGE_READWRITE: u32 = 0x04u32
+pub const PAGE_WRITECOPY: u32 = 0x08u32
+pub const PAGE_EXECUTE: u32 = 0x10u32
+pub const PAGE_EXECUTE_READ: u32 = 0x20u32
+pub const PAGE_EXECUTE_READWRITE: u32 = 0x40u32
+pub const PAGE_EXECUTE_WRITECOPY: u32 = 0x80u32
+pub const PAGE_GUARD: u32 = 0x100u32
+pub const PAGE_NOCACHE: u32 = 0x200u32
+
+// 100-ns intervals between 1601-01-01 and 1970-01-01 (Win32 FILETIME epoch offset)
+pub const FILETIME_UNIX_EPOCH_100NS: u64 = 116444736000000000u64
+
+@derive(Copy, Eq)
+pub struct FileTime {
+    pub low_date_time: u32
+    pub high_date_time: u32
+}
+
+@overflow(wrap)
+pub fn filetime_from_unix_ns(unix_ns: u64) -> FileTime {
+    let ticks_100ns = (unix_ns / 100u64) + FILETIME_UNIX_EPOCH_100NS
+    FileTime {
+        low_date_time: ticks_100ns.to_u32(),
+        high_date_time: (ticks_100ns >> 32u64).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn unix_ns_from_filetime(ft: FileTime) -> u64 {
+    let ticks_100ns = (ft.high_date_time.to_u64() << 32u64) | ft.low_date_time.to_u64()
+    if ticks_100ns <= FILETIME_UNIX_EPOCH_100NS {
+        return 0u64
+    }
+    (ticks_100ns - FILETIME_UNIX_EPOCH_100NS) * 100u64
+}
+
+pub fn prot_to_win_page(prot: u8) -> u32 {
+    let r = (prot & ps3_vm.PROT_READ) != 0u8
+    let w = (prot & ps3_vm.PROT_WRITE) != 0u8
+    let x = (prot & ps3_vm.PROT_EXEC) != 0u8
+    if x && w { return PAGE_EXECUTE_READWRITE }
+    if x && r { return PAGE_EXECUTE_READ }
+    if x { return PAGE_EXECUTE }
+    if w { return PAGE_READWRITE }
+    if r { return PAGE_READONLY }
+    PAGE_NOACCESS
+}
+
+pub fn win_page_to_prot(page: u32) -> u8 {
+    let base = page & 0xFFu32
+    match base {
+        0x02 => ps3_vm.PROT_READ,
+        0x04 => ps3_vm.PROT_RW,
+        0x08 => ps3_vm.PROT_RW,
+        0x10 => ps3_vm.PROT_EXEC,
+        0x20 => ps3_vm.PROT_READ | ps3_vm.PROT_EXEC,
+        0x40 => ps3_vm.PROT_RWX,
+        0x80 => ps3_vm.PROT_RWX,
+        _ => ps3_vm.PROT_NONE,
+    }
+}
+
+pub fn win_error_to_cell(err: u32) -> i32 {
+    match err {
+        0 => ps3_core.CELL_OK,
+        3 => ps3_core.CELL_ENOENT,
+        5 => ps3_core.CELL_EACCES,
+        6 => ps3_core.CELL_EBADF,
+        8 => ps3_core.CELL_ENOMEM,
+        31 => ps3_core.CELL_EIO,
+        87 => ps3_core.CELL_EINVAL,
+        183 => ps3_core.CELL_EEXIST,
+        1460 => ps3_core.CELL_ETIMEDOUT,
+        _ => ps3_core.CELL_EIO,
+    }
+}

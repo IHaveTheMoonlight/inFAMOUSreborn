@@ -1,0 +1,695 @@
+namespace ps3_hle_net_misc
+
+test "package_ready and top-level NetMiscRuntime init" {
+    assert package_ready()
+    let rt = NetMiscRuntime.new()
+    assert !rt.net.online_mode
+    assert rt.misc.license_area == CELL_LICENSE_AREA_E
+    assert rt.hw.cam_present
+}
+
+test "cellNetCtl offline vs online, info codes, NAT info, handlers, NetStartDialog" {
+    let vm = ps3_vm.GuestVm.new()
+    let net = NetRuntime.new()
+    let state_ea = vm.alloc_main(64u32, 16u32)
+    let info_ea = vm.alloc_main(256u32, 16u32)
+    let nat_ea = vm.alloc_main(32u32, 16u32)
+    let hid_ea = vm.alloc_main(16u32, 16u32)
+    let res_ea = vm.alloc_main(16u32, 16u32)
+
+    assert net.cell_net_ctl_get_state(mut vm, state_ea) == CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    assert net.cell_net_ctl_init() == ps3_core.CELL_OK
+    assert net.cell_net_ctl_init() == CELL_NET_CTL_ERROR_NOT_TERMINATED
+
+    // Offline default: writes Disconnected and fails query so games take offline path.
+    vm.write_u32(state_ea, 99u32)
+    assert net.cell_net_ctl_get_state(mut vm, state_ea) == CELL_NET_CTL_ERROR_NOT_INITIALIZED
+    assert vm.read_u32(state_ea) == CELL_NET_CTL_STATE_DISCONNECTED.to_u32()
+
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_LINK, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea) == CELL_NET_CTL_LINK_DISCONNECTED
+
+    // Configurable online mode
+    net.set_online(true)
+    net.set_local_ip("10.0.0.42")
+    assert net.cell_net_ctl_get_state(mut vm, state_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(state_ea) == CELL_NET_CTL_STATE_IP_OBTAINED.to_u32()
+
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_DEVICE, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea) == CELL_NET_CTL_DEVICE_WIRED
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_ETHER_ADDR, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u8(info_ea) == 0x00u8
+    assert vm.read_u8(info_ea + 1u32) == 0x04u8
+    assert vm.read_u8(info_ea + 2u32) == 0x1Fu8
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_MTU, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea) == 1500u32
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_LINK, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea) == CELL_NET_CTL_LINK_CONNECTED
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_IP_ADDRESS, info_ea) == ps3_core.CELL_OK
+    assert vm.read_cstr(info_ea, 16u64) == "10.0.0.42"
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_PRIMARY_DNS, info_ea) == ps3_core.CELL_OK
+    assert vm.read_cstr(info_ea, 16u64) == "8.8.8.8"
+    assert net.cell_net_ctl_get_info(mut vm, CELL_NET_CTL_INFO_UPNP_CONFIG, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea) == 1u32
+    assert net.cell_net_ctl_get_info(mut vm, 999, info_ea) == CELL_NET_CTL_ERROR_INVALID_CODE
+
+    // 20-byte NatInfo struct layout
+    assert net.cell_net_ctl_get_nat_info(mut vm, nat_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(nat_ea + 0u32) == 20u32
+    assert vm.read_u32(nat_ea + 12u32) == CELL_NET_CTL_NATINFO_NAT_TYPE_2
+    assert vm.read_u32(nat_ea + 16u32) == 0u32
+
+    // Handler registration limit = 3
+    assert net.cell_net_ctl_add_handler(mut vm, 0x1000u32, 0x2000u32, hid_ea) == ps3_core.CELL_OK
+    let h0 = vm.read_u32(hid_ea).to_i32()
+    assert net.cell_net_ctl_add_handler(mut vm, 0x1004u32, 0u32, hid_ea) == ps3_core.CELL_OK
+    assert net.cell_net_ctl_add_handler(mut vm, 0x1008u32, 0u32, hid_ea) == ps3_core.CELL_OK
+    assert net.cell_net_ctl_add_handler(mut vm, 0x100Cu32, 0u32, hid_ea) == CELL_NET_CTL_ERROR_HANDLER_MAX
+    assert net.cell_net_ctl_del_handler(h0) == ps3_core.CELL_OK
+    assert net.cell_net_ctl_del_handler(h0) == CELL_NET_CTL_ERROR_ID_NOT_FOUND
+
+    // NetStartDialog auto-completes with LOADED, FINISHED, UNLOADED
+    assert net.cell_net_ctl_net_start_dialog_load_async(0u32) == ps3_core.CELL_OK
+    vm.write_u32(res_ea + 4u32, 99u32)
+    assert net.cell_net_ctl_net_start_dialog_unload_async(mut vm, res_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(res_ea + 4u32) == 0u32
+    let evs = net.drain_netstart_events()
+    assert evs.len() == 3u64
+    assert evs[0] == CELL_SYSUTIL_NET_CTL_NETSTART_LOADED
+    assert evs[1] == CELL_SYSUTIL_NET_CTL_NETSTART_FINISHED
+    assert evs[2] == CELL_SYSUTIL_NET_CTL_NETSTART_UNLOADED
+
+    net.cell_net_ctl_term()
+}
+
+test "sys_net socket table, localhost loopback, errno cell, and cellNet DNS" {
+    let vm = ps3_vm.GuestVm.new()
+    let net = NetRuntime.new()
+    assert net.sys_net_initialize_network_ex(mut vm, 0u32) == ps3_core.CELL_OK
+
+    let errno_ea = net.sys_net_errno_loc(mut vm)
+    assert errno_ea != 0u32
+
+    let s = net.sys_net_bnet_socket(mut vm, SYS_NET_AF_INET.to_i32(), SYS_NET_SOCK_STREAM, SYS_NET_IPPROTO_TCP)
+    assert s >= 1
+
+    let addr_ea = vm.alloc_main(64u32, 16u32)
+    let buf_ea = vm.alloc_main(64u32, 16u32)
+    let rx_ea = vm.alloc_main(64u32, 16u32)
+    let opt_ea = vm.alloc_main(16u32, 16u32)
+    let optlen_ea = vm.alloc_main(16u32, 16u32)
+    let poll_ea = vm.alloc_main(32u32, 16u32)
+    let len_ea = vm.alloc_main(16u32, 16u32)
+
+    // Non-blocking option roundtrip
+    vm.write_u32(opt_ea, 1u32)
+    assert net.sys_net_bnet_setsockopt(mut vm, s, SYS_NET_SOL_SOCKET, SYS_NET_SO_NBIO, opt_ea, 4u32) == ps3_core.CELL_OK
+    vm.write_u32(opt_ea, 0u32)
+    assert net.sys_net_bnet_getsockopt(mut vm, s, SYS_NET_SOL_SOCKET, SYS_NET_SO_NBIO, opt_ea, optlen_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(opt_ea) == 1u32
+
+    // Bind & connect to 127.0.0.1:8080
+    vm.write_u8(addr_ea, 16u8)
+    vm.write_u8(addr_ea + 1u32, SYS_NET_AF_INET)
+    vm.write_u16(addr_ea + 2u32, 8080u16)
+    vm.write_u32(addr_ea + 4u32, 0x7F000001u32)
+    assert net.sys_net_bnet_bind(mut vm, s, addr_ea, 16u32) == ps3_core.CELL_OK
+    assert net.sys_net_bnet_listen(mut vm, s, 4) == ps3_core.CELL_OK
+    assert net.sys_net_bnet_connect(mut vm, s, addr_ea, 16u32) == ps3_core.CELL_OK
+
+    // Recv when empty sets BSD EWOULDBLOCK = 35
+    assert net.sys_net_bnet_recv(mut vm, s, rx_ea, 16u32, 0) == -1
+    assert vm.read_u32(errno_ea) == SYS_NET_EWOULDBLOCK.to_u32()
+
+    // Loopback send -> poll -> recv
+    vm.write_cstr(buf_ea, "HELLO")
+    assert net.sys_net_bnet_send(mut vm, s, buf_ea, 5u32, 0) == 5
+    vm.write_u32(poll_ea, s.to_u32())
+    vm.write_u16(poll_ea + 4u32, (SYS_NET_POLLIN | SYS_NET_POLLOUT).to_u16())
+    assert net.sys_net_bnet_poll(mut vm, poll_ea, 1u32, 0) == 1
+    assert (vm.read_u16(poll_ea + 6u32).to_i16() & SYS_NET_POLLIN) != 0
+    assert (vm.read_u16(poll_ea + 6u32).to_i16() & SYS_NET_POLLOUT) != 0
+
+    assert net.sys_net_bnet_recv(mut vm, s, rx_ea, 5u32, SYS_NET_MSG_PEEK) == 5
+    assert net.sys_net_bnet_recv(mut vm, s, rx_ea, 5u32, 0) == 5
+    vm.write_u8(rx_ea + 5u32, 0u8)
+    assert vm.read_cstr(rx_ea, 16u64) == "HELLO"
+
+    assert net.sys_net_bnet_getsockname(mut vm, s, rx_ea, len_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(rx_ea + 4u32) == 0x7F000001u32
+
+    // Address helpers & gethostbyname("localhost")
+    let host_ea = vm.alloc_main(64u32, 16u32)
+    vm.write_cstr(host_ea, "127.0.0.1")
+    assert net.sys_net_bnet_inet_addr(vm, host_ea) == 0x7F000001u32
+    assert net.sys_net_bnet_inet_aton(mut vm, host_ea, len_ea) == 1
+    assert vm.read_u32(len_ea) == 0x7F000001u32
+    let ntoa_ea = net.sys_net_bnet_inet_ntoa(mut vm, 0xC0A80164u32)
+    assert vm.read_cstr(ntoa_ea, 32u64) == "192.168.1.100"
+
+    vm.write_cstr(host_ea, "localhost")
+    let he_ea = net.sys_net_bnet_gethostbyname(mut vm, host_ea)
+    assert he_ea != 0u32
+    let addr_list_ea = vm.read_u32(he_ea + 16u32)
+    let first_addr_ea = vm.read_u32(addr_list_ea)
+    assert vm.read_u32(first_addr_ea) == 0x7F000001u32
+
+    // cellNet resolver
+    assert net.cell_net_initialize(mut vm) == ps3_core.CELL_OK
+    assert net.cell_net_resolver_create(mut vm, len_ea) == ps3_core.CELL_OK
+    let rid = vm.read_u32(len_ea)
+    assert net.cell_net_resolver_start_asyn_dns(mut vm, rid, "localhost", opt_ea, 1000u32) == ps3_core.CELL_OK
+    assert vm.read_u32(opt_ea) == 0x7F000001u32
+    assert net.cell_net_resolver_poll_dns(mut vm, rid, optlen_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(optlen_ea) == 0u32
+    assert net.cell_net_resolver_destroy(rid) == ps3_core.CELL_OK
+    assert net.sys_net_bnet_close(mut vm, s) == ps3_core.CELL_OK
+    assert net.cell_net_finalize() == ps3_core.CELL_OK
+    assert net.sys_net_finalize_network() == ps3_core.CELL_OK
+}
+
+test "cellHttpUtil RFC 3986 URI parser, builder, percent-codec, and Base64" {
+    // Full URI with userinfo, explicit port, path, query, fragment
+    let r1 = parse_uri_rfc3986("HTTPS://alice:secret@example.com:8443/api/v1/items?a=1&b=2#top")
+    assert r1 is .Ok(_)
+    let .Ok(u1) = r1 else { assert false; return }
+    assert u1.scheme == "https"
+    assert u1.username == "alice"
+    assert u1.password == "secret"
+    assert u1.hostname == "example.com"
+    assert u1.port == 8443u32
+    assert u1.path == "/api/v1/items"
+    assert u1.query == "a=1&b=2"
+    assert u1.fragment == "top"
+    assert build_uri_rfc3986(u1) == "https://alice:secret@example.com:8443/api/v1/items?a=1&b=2#top"
+
+    // Default ports and empty path normalization
+    let .Ok(u2) = parse_uri_rfc3986("http://localhost") else { assert false; return }
+    assert u2.hostname == "localhost"
+    assert u2.port == 80u32
+    assert u2.path == "/"
+    let .Ok(u3) = parse_uri_rfc3986("https://psn.example.org/status") else { assert false; return }
+    assert u3.port == 443u32
+    assert u3.path == "/status"
+
+    // IPv6 literal with port
+    let .Ok(u4) = parse_uri_rfc3986("http://[::1]:8080/ping?x=1") else { assert false; return }
+    assert u4.hostname == "::1"
+    assert u4.port == 8080u32
+    assert u4.path == "/ping"
+    assert u4.query == "x=1"
+    assert build_uri_rfc3986(u4) == "http://[::1]:8080/ping?x=1"
+
+    // Invalid URIs rejected
+    assert parse_uri_rfc3986("") is .Err(_)
+    assert parse_uri_rfc3986("1bad://host") is .Err(_)
+    assert parse_uri_rfc3986("http://host:99999/x") is .Err(_)
+    assert parse_uri_rfc3986("http://[::1/unclosed") is .Err(_)
+
+    // Guest memory ParseUri / BuildUri
+    let vm = ps3_vm.GuestVm.new()
+    let net = NetRuntime.new()
+    let url_ea = vm.alloc_main(256u32, 16u32)
+    let uri_ea = vm.alloc_main(2752u32, 16u32)
+    let out_ea = vm.alloc_main(512u32, 16u32)
+    let written_ea = vm.alloc_main(16u32, 16u32)
+    vm.write_cstr(url_ea, "http://127.0.0.1:9000/patch/info?v=2#eu")
+    assert net.cell_http_uri_parse(mut vm, uri_ea, url_ea, 0u32, 0u32, written_ea) == ps3_core.CELL_OK
+    assert vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_SCHEME, 16u64) == "http"
+    assert vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_HOST, 256u64) == "127.0.0.1"
+    assert vm.read_u32(uri_ea + HTTP_UTIL_URI_OFF_PORT) == 9000u32
+    assert vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_PATH, 1024u64) == "/patch/info"
+    assert vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_QUERY, 1024u64) == "v=2"
+    assert vm.read_cstr(uri_ea + HTTP_UTIL_URI_OFF_FRAGMENT, 256u64) == "eu"
+    assert net.cell_http_util_build_uri(mut vm, out_ea, 512u32, uri_ea, written_ea) == ps3_core.CELL_OK
+    assert vm.read_cstr(out_ea, 512u64) == "http://127.0.0.1:9000/patch/info?v=2#eu"
+
+    // Percent encoding / form urlencode / Base64
+    let sample: [u8] = "a b/c?d=1"
+    let esc = http_escape_uri_bytes(sample)
+    assert esc == "a%20b%2Fc%3Fd%3D1"
+    let dec = http_unescape_uri_bytes(esc)
+    assert dec.len() == sample.len()
+    assert http_form_url_encode("user name", "cole mcgrath") == "user%20name=cole%20mcgrath"
+
+    let b64_in: [u8] = "inFAMOUS"
+    let enc = http_base64_encode(b64_in)
+    assert enc == "aW5GQU1PVVM="
+    let .Ok(b64_out) = http_base64_decode(enc) else { assert false; return }
+    assert b64_out.len() == b64_in.len()
+    assert b64_out[0] == 105u8 // 'i'
+    assert b64_out[7] == 83u8  // 'S'
+}
+
+test "cellHttp, cellHttps, cellSsl, and cellRudp lifecycle" {
+    let vm = ps3_vm.GuestVm.new()
+    let net = NetRuntime.new()
+    let cid_ea = vm.alloc_main(16u32, 16u32)
+    let tid_ea = vm.alloc_main(16u32, 16u32)
+    let out_ea = vm.alloc_main(64u32, 16u32)
+    let n_ea = vm.alloc_main(16u32, 16u32)
+    let len_ea = vm.alloc_main(16u32, 16u32)
+
+    assert net.cell_http_init(0u32, 0u32) == ps3_core.CELL_OK
+    assert net.cell_http_init(0u32, 0u32) == CELL_HTTP_ERROR_ALREADY_INITIALIZED
+    assert net.cell_http_create_client(mut vm, cid_ea) == ps3_core.CELL_OK
+    let cid = vm.read_u32(cid_ea)
+    let .Ok(uri) = parse_uri_rfc3986("http://localhost:8080/hello") else { assert false; return }
+    assert net.cell_http_create_transaction(mut vm, tid_ea, cid, "GET", move uri) == ps3_core.CELL_OK
+    let tid = vm.read_u32(tid_ea)
+    assert net.cell_http_add_request_header(tid, "X-Test", "1") == ps3_core.CELL_OK
+    assert net.cell_http_set_connect_timeout(tid, 5000u32) == ps3_core.CELL_OK
+
+    let mock_body: [u8] = "OK-LOCAL"
+    net.set_mock_http_response(200, mock_body)
+    assert net.cell_http_send_request(mut vm, tid, 0u32, 0u32, n_ea) == ps3_core.CELL_OK
+    assert net.cell_http_get_status_code(mut vm, tid, n_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(n_ea) == 200u32
+    assert net.cell_http_get_response_content_length(mut vm, tid, len_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(len_ea) == 8u64
+    assert net.cell_http_recv_response(mut vm, tid, out_ea, 4u32, n_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(n_ea) == 4u32
+    assert net.cell_http_recv_response(mut vm, tid, out_ea + 4u32, 16u32, n_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(n_ea) == 4u32
+    vm.write_u8(out_ea + 8u32, 0u8)
+    assert vm.read_cstr(out_ea, 16u64) == "OK-LOCAL"
+
+    assert net.cell_http_abort_transaction(tid) == ps3_core.CELL_OK
+    assert net.cell_http_recv_response(mut vm, tid, out_ea, 4u32, n_ea) == CELL_HTTP_ERROR_ABORTED
+    assert net.cell_http_destroy_transaction(tid) == ps3_core.CELL_OK
+    assert net.cell_http_destroy_client(cid) == ps3_core.CELL_OK
+    assert net.cell_http_end() == ps3_core.CELL_OK
+
+    // HTTPS & SSL
+    assert net.cell_https_init(0u32, 0u32) == ps3_core.CELL_OK
+    let .Ok(hh) = net.https_create_handle() else { assert false; return }
+    assert net.cell_https_set_ca_cert(hh, 0u32, 0u32, CELL_HTTPS_CERT_TYPE_X509) == ps3_core.CELL_OK
+    assert net.cell_https_set_verify_level(hh, 1u32, 1u32) == ps3_core.CELL_OK
+    assert net.cell_https_get_cert_info(mut vm, hh, out_ea) == CELL_HTTPS_ERROR_NOT_SUPPORTED
+    assert net.cell_https_end() == ps3_core.CELL_OK
+
+    assert net.cell_ssl_init(0u32, 0u32) == ps3_core.CELL_OK
+    assert net.cell_ssl_get_random_number(mut vm, out_ea, 16u32) == ps3_core.CELL_OK
+    assert vm.read_u64(out_ea) != vm.read_u64(out_ea + 8u32)
+    assert net.cell_ssl_end() == ps3_core.CELL_OK
+
+    // RUDP
+    assert net.cell_rudp_init(4u32) == ps3_core.CELL_OK
+    assert net.cell_rudp_create_context(mut vm, 0u32, 0u32, 0u32, cid_ea) == ps3_core.CELL_OK
+    let rc = vm.read_u32(cid_ea)
+    assert net.cell_rudp_connect(rc, 0x7F000001u32, 1234u16) == CELL_RUDP_ERROR_NOT_CONNECTED
+    assert net.cell_rudp_get_state(mut vm, rc, n_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(n_ea) == 0u32
+    assert net.cell_rudp_destroy_context(rc) == ps3_core.CELL_OK
+    assert net.cell_rudp_end() == ps3_core.CELL_OK
+}
+
+test "sceNp offline lifecycle, sceNpTrophy, sceNpBasic, sceNpTus, and sceNpUtil" {
+    let vm = ps3_vm.GuestVm.new()
+    let np = NpRuntime.new()
+    let buf_ea = vm.alloc_main(1280u32, 16u32)
+    let out_ea = vm.alloc_main(64u32, 16u32)
+    let out2_ea = vm.alloc_main(64u32, 16u32)
+
+    np.sce_np_set_fake_username("ColeEU")
+    assert np.sce_np_init(131072u32, 0u32) == ps3_core.CELL_OK
+    assert np.sce_np_init(131072u32, 0u32) == SCE_NP_ERROR_ALREADY_INITIALIZED
+
+    // Manager status cleanly OFFLINE (-1)
+    assert np.sce_np_manager_get_status(mut vm, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea).to_i32() == SCE_NP_MANAGER_STATUS_OFFLINE
+    assert np.sce_np_manager_get_np_id(mut vm, buf_ea) == ps3_core.CELL_OK
+    assert vm.read_cstr(buf_ea, 17u64) == "ColeEU"
+    assert np.sce_np_manager_get_online_name(mut vm, buf_ea) == ps3_core.CELL_OK
+    assert vm.read_cstr(buf_ea, 48u64) == "ColeEU"
+    assert np.sce_np_get_account_region(mut vm, 0, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 0x4555u32 // 'EU'
+
+    // Score offline
+    assert np.sce_np_score_init() == ps3_core.CELL_OK
+    let tctx = np.sce_np_score_create_title_ctx(0u32, 0u32, 0u32)
+    assert tctx > 0
+    let trctx = np.sce_np_score_create_transaction_ctx(tctx)
+    assert trctx > tctx
+    assert np.sce_np_score_record_score(trctx, 1u32, 1000) == SCE_NP_ERROR_OFFLINE
+    assert np.sce_np_score_get_ranking_by_np_id(trctx, 1u32) == SCE_NP_ERROR_OFFLINE
+    assert np.sce_np_score_get_ranking_by_range(trctx, 1u32) == SCE_NP_ERROR_OFFLINE
+    assert np.sce_np_score_destroy_transaction_ctx(trctx) == ps3_core.CELL_OK
+    assert np.sce_np_score_destroy_title_ctx(tctx) == ps3_core.CELL_OK
+    assert np.sce_np_score_term() == ps3_core.CELL_OK
+
+    // Trophy lifecycle + JSON roundtrip
+    let comm_ea = vm.alloc_main(32u32, 16u32)
+    vm.write_cstr(comm_ea, "NPWR00492")
+    assert np.sce_np_trophy_init(0u32, 0u32, 0u32, 0u64) == ps3_core.CELL_OK
+    assert np.sce_np_trophy_create_context(mut vm, out_ea, comm_ea, 0u32, 0u64) == ps3_core.CELL_OK
+    let ctx = vm.read_u32(out_ea).to_i32()
+    assert ctx >= 1
+    assert np.sce_np_trophy_create_handle(mut vm, out_ea) == ps3_core.CELL_OK
+    let h = vm.read_u32(out_ea).to_i32()
+    assert h >= 1
+    assert np.sce_np_trophy_register_context(ctx, h, 0x00400000u32, 0x1234u32, 0u64) == ps3_core.CELL_OK
+    let tevs = np.drain_trophy_events()
+    assert tevs.len() == 2u64
+    assert tevs[0].status == SCE_NP_TROPHY_STATUS_INSTALLED
+    assert tevs[1].status == SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE
+
+    assert np.sce_np_trophy_get_required_disk_space(mut vm, ctx, h, out_ea, 0u64) == ps3_core.CELL_OK
+    assert vm.read_u64(out_ea) == 1048576u64
+
+    assert np.sce_np_trophy_unlock_trophy(mut vm, ctx, h, 5, out_ea) == ps3_core.CELL_OK
+    assert np.sce_np_trophy_unlock_trophy(mut vm, ctx, h, 5, out_ea) == SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED
+    assert vm.read_u32(out_ea).to_i32() == SCE_NP_TROPHY_INVALID_TROPHY_ID
+    assert np.sce_np_trophy_get_trophy_unlock_state(mut vm, ctx, h, buf_ea, out_ea) == ps3_core.CELL_OK
+    assert (vm.read_u32(buf_ea) & (1u32 << 5u32)) != 0u32
+    assert vm.read_u32(out_ea) == 128u32
+    let json = np.export_trophy_json(ctx)
+    assert np.sce_np_trophy_destroy_context(ctx) == ps3_core.CELL_OK
+    assert np.sce_np_trophy_create_context(mut vm, out_ea, comm_ea, 0u32, 0u64) == ps3_core.CELL_OK
+    let ctx2 = vm.read_u32(out_ea).to_i32()
+    assert np.import_trophy_json(ctx2, json) == 1u32
+    assert np.sce_np_trophy_term() == ps3_core.CELL_OK
+
+    // Basic exact NO_EVENT code 0x8002A66A
+    assert np.sce_np_basic_init(0u32, 0u32) == ps3_core.CELL_OK
+    assert np.sce_np_basic_get_event(0u32, 0u32, 0u32, 0u32).to_u32() == 0x8002A66Au32
+    assert np.sce_np_basic_get_friend_list_entry_count(mut vm, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 0u32
+    assert np.sce_np_basic_send_message(0u32, 0u32, 0u32) == SCE_NP_BASIC_ERROR_NOT_CONNECTED
+    assert np.sce_np_basic_term() == ps3_core.CELL_OK
+
+    // Commerce2, Signaling, Matching2, Clans, SNS
+    assert np.sce_np_commerce2_init() == ps3_core.CELL_OK
+    assert np.sce_np_commerce2_create_ctx(mut vm, 1u32, 0u32, out_ea) == ps3_core.CELL_OK
+    assert np.sce_np_commerce2_create_session_start(vm.read_u32(out_ea)) == SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+    assert np.sce_np_commerce2_term() == ps3_core.CELL_OK
+
+    assert np.sce_np_signaling_init() == ps3_core.CELL_OK
+    assert np.sce_np_signaling_get_local_net_info(mut vm, out_ea, out2_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 0x7F000001u32
+    assert np.sce_np_signaling_activate_connection(0u32, 0u32, 0u32) == SCE_NP_SIGNALING_ERROR_NOT_CONNECTED
+    assert np.sce_np_signaling_term() == ps3_core.CELL_OK
+
+    assert np.sce_np_matching2_init(0u32, 0, 0) == ps3_core.CELL_OK
+    assert np.sce_np_matching2_search_lobby(0u16, 0u32, 0u32) == SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE
+    assert np.sce_np_matching2_term() == ps3_core.CELL_OK
+
+    assert np.sce_np_clans_init() == ps3_core.CELL_OK
+    assert np.sce_np_clans_create_clan() == SCE_NP_CLANS_ERROR_NOT_CONNECTED
+    assert np.sce_np_clans_term() == ps3_core.CELL_OK
+
+    assert np.sce_np_sns_init() == ps3_core.CELL_OK
+    assert np.sce_np_sns_fb_check_this_user_account() == SCE_NP_SNS_ERROR_NOT_CONNECTED
+    assert np.sce_np_sns_term() == ps3_core.CELL_OK
+
+    // TUS variable & data roundtrip
+    assert np.sce_np_tus_init(0, 0, 0u32) == ps3_core.CELL_OK
+    assert np.sce_np_tus_create_ctx(mut vm, out_ea) == ps3_core.CELL_OK
+    let tus_ctx = vm.read_u32(out_ea)
+    assert np.sce_np_tus_add_and_get_variable(mut vm, tus_ctx, 2u32, 42, buf_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(buf_ea).to_i64() == 42
+    assert np.sce_np_tus_add_and_get_variable(mut vm, tus_ctx, 2u32, 8, buf_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(buf_ea).to_i64() == 50
+    let payload: [u8] = "TUS-BLOB"
+    vm.write_bytes(buf_ea, payload)
+    assert np.sce_np_tus_set_data(vm, tus_ctx, 3u32, buf_ea, 8u32, 0u32) == ps3_core.CELL_OK
+    assert np.sce_np_tus_get_data(mut vm, tus_ctx, 0u32, 3u32, buf_ea + 64u32, 16u32, out_ea, 0u32) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 8u32
+    vm.write_u8(buf_ea + 72u32, 0u8)
+    assert vm.read_cstr(buf_ea + 64u32, 16u64) == "TUS-BLOB"
+    assert np.sce_np_tus_term() == ps3_core.CELL_OK
+
+    // Util checks
+    assert np.sce_np_util_check_online_id("Cole_EU-1") == ps3_core.CELL_OK
+    assert np.sce_np_util_check_online_id("1bad") == SCE_NP_UTIL_ERROR_INVALID_ONLINE_ID
+    assert np.sce_np_util_bandwidth_test_get_status(mut vm, buf_ea) == ps3_core.CELL_OK
+    assert vm.read_f64(buf_ea) == 100000000.0f64
+    assert np.sce_np_util_get_parental_control_info(mut vm, out_ea, out2_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 18u32
+    assert vm.read_u32(out2_ea) == 0u32
+    assert np.sce_np_term() == ps3_core.CELL_OK
+}
+
+test "cellSheap coalescing allocator inside GuestVm" {
+    let vm = ps3_vm.GuestVm.new()
+    let misc = MiscRuntime.new()
+    let backing = vm.alloc_main(4096u32, 256u32)
+    let attr_ea = vm.alloc_main(64u32, 16u32)
+    let handle_ea = vm.alloc_main(16u32, 16u32)
+    let max_ea = vm.alloc_main(16u32, 16u32)
+    let free_ea = vm.alloc_main(16u32, 16u32)
+
+    vm.write_u32(attr_ea + 0u32, backing)
+    vm.write_u32(attr_ea + 4u32, 1024u32)
+    vm.write_u32(attr_ea + 8u32, 64u32)
+
+    assert misc.cell_sheap_initialize_keyed(mut vm, 0xCAFEu64, attr_ea, handle_ea) == ps3_core.CELL_OK
+    let h = vm.read_u32(handle_ea)
+    assert misc.sheap_find_by_key(0xCAFEu64) is .Some(_)
+
+    let p1 = misc.cell_sheap_allocate(h, 100u32) // rounds up to 128
+    let p2 = misc.cell_sheap_allocate(h, 256u32)
+    let p3 = misc.cell_sheap_allocate(h, 128u32)
+    assert p1 == backing
+    assert p2 == backing + 128u32
+    assert p3 == backing + 384u32
+    assert (p1 & 63u32) == 0u32
+    assert misc.sheap_used_blocks(h) == 3u64
+
+    // Write/read through GuestVm inside allocated slabs
+    vm.write_u32(p1, 0xDEADBEEFu32)
+    vm.write_u32(p2, 0x11223344u32)
+    assert vm.read_u32(p1) == 0xDEADBEEFu32
+    assert vm.read_u32(p2) == 0x11223344u32
+
+    // Free p1 and p2 -> must coalesce into 384-byte hole so a 320-byte alloc reuses backing!
+    assert misc.cell_sheap_free(h, p1) == ps3_core.CELL_OK
+    assert misc.cell_sheap_free(h, p2) == ps3_core.CELL_OK
+    let p4 = misc.cell_sheap_allocate(h, 320u32)
+    assert p4 == backing
+
+    // Free everything -> full 1024 bytes coalesced back
+    assert misc.cell_sheap_free(h, p3) == ps3_core.CELL_OK
+    assert misc.cell_sheap_free(h, p4) == ps3_core.CELL_OK
+    assert misc.cell_sheap_query_max(mut vm, h, max_ea) == ps3_core.CELL_OK
+    assert misc.cell_sheap_query_free(mut vm, h, free_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(max_ea) == 1024u32
+    assert vm.read_u32(free_ea) == 1024u32
+
+    // Over-allocation returns 0 (NULL)
+    assert misc.cell_sheap_allocate(h, 2048u32) == 0u32
+    assert misc.cell_sheap_free(h, backing + 999u32) == CELL_SHEAP_ERROR_INVAL
+    assert misc.cell_sheap_finalize(h) == ps3_core.CELL_OK
+}
+
+test "cellKey2char, cellOskDialog, and cellLicenseArea (SCEE Europe)" {
+    let vm = ps3_vm.GuestVm.new()
+    let misc = MiscRuntime.new()
+    let h_ea = vm.alloc_main(16u32, 16u32)
+    let ch_ea = vm.alloc_main(16u32, 16u32)
+    let num_ea = vm.alloc_main(16u32, 16u32)
+
+    // cellLicenseArea defaults to Europe (3) for BCES00220
+    assert misc.cell_license_area_check(mut vm, ch_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(ch_ea).to_i32() == CELL_LICENSE_AREA_E
+    assert misc.cell_license_area_get_area_code(mut vm, ch_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(ch_ea).to_i32() == CELL_LICENSE_AREA_E
+    assert misc.cell_license_area_is_valid(mut vm, CELL_LICENSE_AREA_E, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(num_ea) == 1u32
+
+    // cellKey2char US-101
+    assert misc.cell_key2_char_open(mut vm, CELL_KB_MAPPING_101, h_ea) == ps3_core.CELL_OK
+    let k_us = vm.read_u32(h_ea)
+    assert misc.cell_key2_char_key_code_to_char(mut vm, k_us, 0u32, 0u32, 0x04u16, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(num_ea) == 1u32
+    assert vm.read_u16(ch_ea) == 97u16 // 'a'
+    assert misc.cell_key2_char_key_code_to_char(mut vm, k_us, K2C_MKEY_L_SHIFT, 0u32, 0x04u16, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u16(ch_ea) == 65u16 // 'A'
+    assert misc.cell_key2_char_key_code_to_char(mut vm, k_us, K2C_MKEY_L_SHIFT, K2C_LED_CAPS_LOCK, 0x04u16, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u16(ch_ea) == 97u16 // Shift ^ Caps = 'a'
+    assert misc.cell_key2_char_key_code_to_char(mut vm, k_us, K2C_MKEY_R_SHIFT, 0u32, 0x1Eu16, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u16(ch_ea) == 33u16 // '!'
+    assert misc.cell_key2_char_key_code_to_char(mut vm, k_us, 0u32, 0u32, 0x28u16, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u16(ch_ea) == 10u16 // '\n'
+    assert misc.cell_key2_char_set_mode(k_us, 1) == ps3_core.CELL_OK
+    assert misc.cell_key2_char_get_mode(mut vm, k_us, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(num_ea) == 1u32
+
+    // German QWERTZ swaps Y (0x1C) -> 'z'
+    assert misc.cell_key2_char_open(mut vm, CELL_KB_MAPPING_GERMAN_GERMANY, h_ea) == ps3_core.CELL_OK
+    let k_de = vm.read_u32(h_ea)
+    assert misc.cell_key2_char_key_code_to_char(mut vm, k_de, 0u32, 0u32, 0x1Cu16, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u16(ch_ea) == 122u16 // 'z'
+
+    // UK Shift+3 = '£' (0x00A3)
+    assert misc.cell_key2_char_open(mut vm, CELL_KB_MAPPING_ENGLISH_UK, h_ea) == ps3_core.CELL_OK
+    let k_uk = vm.read_u32(h_ea)
+    assert misc.cell_key2_char_key_code_to_char(mut vm, k_uk, K2C_MKEY_L_SHIFT, 0u32, 0x20u16, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u16(ch_ea) == 0x00A3u16
+    assert misc.cell_key2_char_close(k_us) == ps3_core.CELL_OK
+    assert misc.cell_key2_char_close(k_de) == ps3_core.CELL_OK
+    assert misc.cell_key2_char_close(k_uk) == ps3_core.CELL_OK
+
+    // cellOskDialog auto-complete with UTF-16 BE output & events
+    let res_ea = vm.alloc_main(32u32, 16u32)
+    let str_ea = vm.alloc_main(128u32, 16u32)
+    vm.write_u32(res_ea + 8u32, str_ea)
+    misc.cell_osk_dialog_set_default_response("Empire")
+    assert misc.cell_osk_dialog_init(0u32) == ps3_core.CELL_OK
+    assert misc.cell_osk_dialog_get_size(mut vm, ch_ea, num_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(ch_ea) == 640u32
+    assert vm.read_u32(num_ea) == 240u32
+    assert misc.cell_osk_dialog_load_async(vm, 0u32, 0u32, 0u32) == ps3_core.CELL_OK
+    assert misc.cell_osk_dialog_unload_async(mut vm, res_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(res_ea + 0u32) == 0u32
+    assert vm.read_u32(res_ea + 4u32) == 6u32
+    assert utf16_to_ascii(read_utf16_be(vm, str_ea, 32u64).view_of()) == "Empire"
+    let oevs = misc.drain_osk_events()
+    assert oevs.len() == 3u64
+    assert oevs[0] == CELL_SYSUTIL_OSKDIALOG_LOADED
+    assert oevs[1] == CELL_SYSUTIL_OSKDIALOG_FINISHED
+    assert oevs[2] == CELL_SYSUTIL_OSKDIALOG_UNLOADED
+    // init_text fallback when default response is empty
+    misc.cell_osk_dialog_set_default_response("")
+    let field_ea = vm.alloc_main(16u32, 16u32)
+    let init_ea = vm.alloc_main(64u32, 16u32)
+    write_utf16_be_nul(mut vm, init_ea, ascii_to_utf16("Cole", 16u64).view_of())
+    vm.write_u32(field_ea + 0u32, 0u32)
+    vm.write_u32(field_ea + 4u32, init_ea)
+    vm.write_u32(field_ea + 8u32, 32u32)
+    assert misc.cell_osk_dialog_load_async(vm, 0u32, 0u32, field_ea) == ps3_core.CELL_OK
+    assert misc.cell_osk_dialog_get_input_text(mut vm, res_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(res_ea + 4u32) == 4u32
+    assert utf16_to_ascii(read_utf16_be(vm, str_ea, 16u64).view_of()) == "Cole"
+    assert misc.cell_osk_dialog_abort() == ps3_core.CELL_OK
+    assert misc.cell_osk_dialog_end() == ps3_core.CELL_OK
+}
+
+test "hardware HLE (cellCamera, cellGem, cellUsbd) and remaining misc modules" {
+    let vm = ps3_vm.GuestVm.new()
+    let hw = HardwareRuntime.new()
+    let misc = MiscRuntime.new()
+    let info_ea = vm.alloc_main(128u32, 16u32)
+    let out_ea = vm.alloc_main(32u32, 16u32)
+    let out2_ea = vm.alloc_main(32u32, 16u32)
+
+    // cellCamera virtual EyeToy2
+    assert hw.cell_camera_init() == ps3_core.CELL_OK
+    assert hw.cell_camera_is_attached(0) == 1
+    assert hw.cell_camera_get_type(mut vm, 0, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == CELL_CAMERA_TYPE_EYETOY2
+    assert hw.cell_camera_open_ex(mut vm, 0, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea + 12u32) == CAM_BUFFER_GUEST_EA
+    assert vm.read_u32(info_ea + 16u32) == CAM_FRAME_BYTES
+    assert hw.cell_camera_start(0) == ps3_core.CELL_OK
+    assert hw.cell_camera_read(mut vm, 0, out_ea, out2_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 1u32
+    assert vm.read_u32(out2_ea) == CAM_FRAME_BYTES
+    // Bouncing bright square starts at (5, 3) on frame 1 -> Bayer pixel = 250
+    assert vm.read_u8(CAM_BUFFER_GUEST_EA + 3u32 * CAM_WIDTH + 5u32) == 250u8
+    assert hw.cell_camera_close(0) == ps3_core.CELL_OK
+    hw.set_camera_present(false)
+    assert hw.cell_camera_open_ex(mut vm, 0, info_ea) == CELL_CAMERA_ERROR_DEVICE_NOT_FOUND
+    assert hw.cell_camera_end() == ps3_core.CELL_OK
+
+    // cellGem
+    vm.write_u32(info_ea + 4u32, 4u32)
+    assert hw.cell_gem_init(vm, info_ea) == ps3_core.CELL_OK
+    assert hw.cell_gem_get_info(mut vm, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea + 0u32) == 4u32
+    assert vm.read_u32(info_ea + 4u32) == 0u32
+    assert hw.cell_gem_get_state(0u32, 0u32, 0u64, info_ea) == CELL_GEM_ERROR_NOT_CONNECTED
+    assert hw.cell_gem_is_trackable_hue(10u32) == 1
+    assert hw.cell_gem_end() == ps3_core.CELL_OK
+
+    // cellUsbd device/pipe/LDD registry
+    let name_ea = vm.alloc_main(32u32, 16u32)
+    vm.write_cstr(name_ea, "test_ldd")
+    vm.write_u32(info_ea + 0u32, name_ea)
+    vm.write_u32(info_ea + 4u32, 0x1000u32)
+    vm.write_u32(info_ea + 8u32, 0x2000u32)
+    assert hw.cell_usbd_init() == ps3_core.CELL_OK
+    assert hw.cell_usbd_register_ldd(vm, info_ea) == ps3_core.CELL_OK
+    let .Ok(dev_id) = hw.usbd_attach_device(0x054Cu16, 0x0268u16, 3u8, 0u8, 0u8) else { assert false; return }
+    assert hw.cell_usbd_get_device_list(mut vm, info_ea, 4u32, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 1u32
+    assert vm.read_u16(info_ea + 4u32) == 0x054Cu16
+    assert hw.cell_usbd_open_pipe(mut vm, dev_id, 0x81u32, out_ea) == ps3_core.CELL_OK
+    let pid = vm.read_u32(out_ea)
+    assert hw.cell_usbd_bulk_transfer(mut vm, pid, 0u32, 0u32, out2_ea) == CELL_USBD_ERROR_TRANSFER
+    assert hw.cell_usbd_close_pipe(pid) == ps3_core.CELL_OK
+    assert hw.cell_usbd_unregister_ldd(info_ea) == ps3_core.CELL_OK
+    assert hw.cell_usbd_end() == ps3_core.CELL_OK
+
+    // Remaining misc modules smoke checks
+    assert misc.cell_audio_out_get_sound_availability(0u32, 0u32, CELL_AUDIO_OUT_FS_48KHZ, 0u32) == 6
+    assert misc.cell_audio_out_get_device_info(mut vm, 0u32, 0u32, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u8(info_ea + 1u32) == 3u8
+    assert misc.cell_video_out_set_gamma(0u32, 1.25f32) == ps3_core.CELL_OK
+    assert misc.cell_video_out_get_gamma(mut vm, 0u32, out_ea) == ps3_core.CELL_OK
+    assert vm.read_f32(out_ea) == 1.25f32
+
+    assert misc.cell_bgdl_init() == ps3_core.CELL_OK
+    assert misc.cell_bgdl_get_list(mut vm, 0u32, 0u32, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 0u32
+    assert misc.cell_bgdl_term() == ps3_core.CELL_OK
+
+    assert misc.cell_game_get_boot_game_info(mut vm, out_ea, 0u32, out2_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == CELL_GAME_GAMETYPE_DISC
+    misc.cell_game_exit_to_shelf()
+    assert misc.exit_requested
+
+    assert misc.cell_ime_jp_open(mut vm, 0u32, out_ea) == ps3_core.CELL_OK
+    let ih = vm.read_u32(out_ea)
+    assert misc.cell_ime_jp_add_char(ih, 0x3042u16) == ps3_core.CELL_OK
+    vm.write_u32(out2_ea, 4u32)
+    assert misc.cell_ime_jp_get_converted_string(mut vm, ih, info_ea, out2_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out2_ea) == 1u32
+    assert vm.read_u16(info_ea) == 0x3042u16
+    assert misc.cell_ime_jp_close(ih) == ps3_core.CELL_OK
+
+    assert misc.cell_ovis_init() == ps3_core.CELL_OK
+    assert misc.cell_ovis_create_overlay(mut vm, 0u32, 0u32, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 1u32
+    assert misc.cell_ovis_term() == ps3_core.CELL_OK
+
+    assert misc.cell_remote_play_init() == ps3_core.CELL_OK
+    assert misc.cell_remote_play_is_available() == 0
+    assert misc.cell_remote_play_end() == ps3_core.CELL_OK
+
+    assert misc.cell_subdisplay_init(0u32) == ps3_core.CELL_OK
+    assert misc.cell_subdisplay_get_required_memory(mut vm, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 1048576u32
+    assert misc.cell_subdisplay_is_connected() == 0
+    assert misc.cell_subdisplay_end() == ps3_core.CELL_OK
+
+    assert misc.cell_screenshot_enable() == ps3_core.CELL_OK
+    assert misc.cell_screenshot_set_overlay_image("/dev_hdd0", "ov.png", 10, 20) == ps3_core.CELL_OK
+    assert misc.screenshot_overlays.len() == 1u64
+    assert misc.cell_screenshot_disable() == ps3_core.CELL_OK
+
+    assert misc.cell_music_decode_init(0u32, 0u32) == ps3_core.CELL_OK
+    assert misc.cell_music_decode_finish() == ps3_core.CELL_OK
+    assert misc.cell_music_decode2_init(0u32, 0u32) == ps3_core.CELL_OK
+    vm.write_u32(out_ea, 0xCAFEBABEu32)
+    assert misc.cell_music_decode2_set_selection_context(vm, out_ea, 4u64) == ps3_core.CELL_OK
+    assert misc.cell_music_decode2_get_selection_context(mut vm, out2_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out2_ea) == 0xCAFEBABEu32
+    assert misc.cell_music_decode2_finalize() == ps3_core.CELL_OK
+    assert misc.cell_music_export_init() == ps3_core.CELL_OK
+    assert misc.cell_music_export_end() == ps3_core.CELL_OK
+    assert misc.cell_photo_export_init() == ps3_core.CELL_OK
+    assert misc.cell_photo_export_end() == ps3_core.CELL_OK
+    assert misc.cell_photo_import_init() == ps3_core.CELL_OK
+    assert misc.cell_photo_import_end() == ps3_core.CELL_OK
+    assert misc.cell_print_init() == ps3_core.CELL_OK
+    assert misc.cell_print_get_printer_count(mut vm, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 0u32
+    assert misc.cell_print_end() == ps3_core.CELL_OK
+    assert misc.cell_video_export_init() == ps3_core.CELL_OK
+    assert misc.cell_video_export_end() == ps3_core.CELL_OK
+    assert misc.cell_video_upload_init() == ps3_core.CELL_OK
+    assert misc.cell_video_upload_term() == ps3_core.CELL_OK
+    assert misc.cell_game_recording_init(0u32) == ps3_core.CELL_OK
+    assert misc.cell_game_recording_end() == ps3_core.CELL_OK
+}

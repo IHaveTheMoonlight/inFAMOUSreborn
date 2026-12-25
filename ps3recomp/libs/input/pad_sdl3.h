@@ -26,6 +26,9 @@ typedef struct PadSdlPad {
     uint16_t buttons;              /* CELL_PAD_CTRL_* */
     uint8_t  lx, ly, rx, ry;       /* 0..255, centre 128, up = 0 */
     uint8_t  l2, r2;               /* 0..255 */
+    uint16_t vendor_id;            /* USB/BT VID (e.g. 0x054C = Sony) */
+    uint16_t product_id;           /* USB/BT PID (e.g. 0x0CE6 = DualSense) */
+    uint8_t  touchpad_pressed;     /* 1 while PS4/PS5 touchpad click is held */
 } PadSdlPad;
 
 /* Host poll thread only: SDL init on first call, hot-plug, state, rumble and light bar. */

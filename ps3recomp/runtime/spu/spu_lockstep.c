@@ -98,6 +98,7 @@ static void ls_arm_now(void)
         fflush(stderr);
     }
     g_yz_lockstep_on = on;
+    spu_xfer_fast_refresh();
 }
 
 int yz_lockstep_enabled(void)

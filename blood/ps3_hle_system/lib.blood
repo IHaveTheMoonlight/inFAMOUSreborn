@@ -1,0 +1,328 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// PS3 System HLE Subsystem (Pure Blood v0.0.21)
+//
+// Aggregates:
+//   - CellSysmoduleRuntime (PRX module registry)
+//   - CellSysutilRuntime   (callbacks 0..3, deferred completions, sysparams,
+//                           BGM status, sysCache, disc boot info)
+//   - ParamSfo             (binary "\0PSF" parser & builder)
+//   - CellGameRuntime      (BootCheck, ContentPermit, DataCheck, Create/Delete,
+//                           PARAM.SFO params, HddGameCheck, ContentErrorDialog)
+//   - CellSaveDataRuntime  (Auto/Fixed/List save/load, Stat, FileOp, host FS
+//                           persistence with binary PARAM.SFO & PARAM.PFD)
+//   - CellTrophyRuntime    (sceNpTrophy contexts, handles, unlock, JSON store)
+//   - CellRtcRuntime       (PS3 epoch 0001-01-01 tick/calendar/RFC math)
+//   - CellMsgDialogRuntime (dialogs, progress bars, deferred answers)
+//   - CellUserInfoRuntime  (user stat/list/selection/home dir, 68-byte ABI)
+//   - SysInterruptRuntime  (interrupt tags & thread handles)
+//   - np_eula_check        (cellSysutilNpEulaCheck)
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// ============================================================================
+// Aggregate System HLE Container
+// ============================================================================
+
+pub struct SystemHle {
+    pub sysmodule: CellSysmoduleRuntime
+    pub sysutil: CellSysutilRuntime
+    pub game: CellGameRuntime
+    pub savedata: CellSaveDataRuntime
+    pub msg_dialog: CellMsgDialogRuntime
+    pub user_info: CellUserInfoRuntime
+    pub trophy: CellTrophyRuntime
+    pub rtc: CellRtcRuntime
+    pub interrupt: SysInterruptRuntime
+}
+
+pub fn SystemHle.new() -> SystemHle {
+    SystemHle {
+        sysmodule: CellSysmoduleRuntime.new(),
+        sysutil: CellSysutilRuntime.new(),
+        game: CellGameRuntime.new(),
+        savedata: CellSaveDataRuntime.new(),
+        msg_dialog: CellMsgDialogRuntime.new(),
+        user_info: CellUserInfoRuntime.new(),
+        trophy: CellTrophyRuntime.new(),
+        rtc: CellRtcRuntime.new(),
+        interrupt: SysInterruptRuntime.new(),
+    }
+}
+
+// ============================================================================
+// Shared Pure-Blood String / Byte / Path Helpers
+// ============================================================================
+
+pub fn path_sep() -> str {
+    if ps3_core.is_windows() { "\\" } else { "/" }
+}
+
+pub fn normalize_slashes(p: str) -> str {
+    let raw: [u8] = p
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 92u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    (try out.into_str()).ok() ?? ""
+}
+
+pub fn path_join(base: str, child: str) -> str {
+    if base.len() == 0u64 { return child.clone() }
+    if child.len() == 0u64 { return base.clone() }
+    let b: [u8] = base
+    let last = b[b.len() - 1u64]
+    let c: [u8] = child
+    let first = c[0u64]
+    let out = std.bytes.Bytes.with_capacity(b.len() + c.len() + 1u64)
+    out.push_bytes(b)
+    let has_end = (last == 47u8) || (last == 92u8)
+    let has_start = (first == 47u8) || (first == 92u8)
+    if has_end && has_start {
+        for i in 1u64..c.len() {
+            out.push_byte(c[i])
+        }
+    } else if !has_end && !has_start {
+        out.push_byte(47u8)
+        out.push_bytes(c)
+    } else {
+        out.push_bytes(c)
+    }
+    (try out.into_str()).ok() ?? ""
+}
+
+pub fn parent_path(p: str) -> str {
+    let raw: [u8] = p
+    if raw.len() == 0u64 { return "." }
+    let end = raw.len()
+    while end > 1u64 && (raw[end - 1u64] == 47u8 || raw[end - 1u64] == 92u8) {
+        end = end - 1u64
+    }
+    let idx: i64 = -1i64
+    for i in 0u64..end {
+        if raw[i] == 47u8 || raw[i] == 92u8 {
+            idx = i.to_i64()
+        }
+    }
+    if idx < 0i64 { return "." }
+    if idx == 0i64 { return "/" }
+    let out = std.bytes.Bytes.with_capacity(idx.to_u64())
+    for i in 0u64..idx.to_u64() {
+        out.push_byte(raw[i])
+    }
+    (try out.into_str()).ok() ?? "."
+}
+
+pub fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+pub fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        if ascii_lower_byte(ab[i]) != ascii_lower_byte(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn str_starts_with(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if pb.len() > sb.len() { return false }
+    for i in 0u64..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    true
+}
+
+pub fn str_contains_ci(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..nb.len() {
+            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn is_valid_entry_name(name: str, max_len: u64) -> bool {
+    let b: [u8] = name
+    if b.len() == 0u64 || b.len() >= max_len { return false }
+    if name == "." || name == ".." { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 0u8 || c == 47u8 || c == 92u8 { return false }
+    }
+    true
+}
+
+pub fn str_cmp_lex(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0u64..min_len {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+    }
+    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
+}
+
+pub fn str_slice_bytes(b: [u8], from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(if to > from { to - from } else { 0u64 })
+    for i in from..to {
+        out.push_byte(b[i])
+    }
+    out.into_str_lossy()
+}
+
+pub fn bytes_to_str_nul(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        if b[i] == 0u8 { break }
+        out.push_byte(b[i])
+    }
+    (try out.into_str()).ok() ?? ""
+}
+
+pub fn write_guest_fixed_str(mut vm: ps3_vm.GuestVm, addr: u32, s: str, cap: u64) {
+    if cap == 0u64 { return }
+    let raw: [u8] = s
+    let n = if raw.len() < cap - 1u64 { raw.len() } else { cap - 1u64 }
+    for i in 0u64..n {
+        vm.write_u8(addr + i.to_u32(), raw[i])
+    }
+    vm.write_u8(addr + n.to_u32(), 0u8)
+}
+
+pub fn write_guest_zero_padded_str(mut vm: ps3_vm.GuestVm, addr: u32, s: str, cap: u64) {
+    if cap == 0u64 { return }
+    vm.memset(addr, 0u8, cap)
+    write_guest_fixed_str(mut vm, addr, s, cap)
+}
+
+pub fn trim_ascii_ws(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    let end = b.len()
+    while start < end && (b[start] == 32u8 || b[start] == 9u8 || b[start] == 13u8 || b[start] == 10u8) {
+        start = start + 1u64
+    }
+    while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 13u8 || b[end - 1u64] == 10u8) {
+        end = end - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(b[i])
+    }
+    (try out.into_str()).ok() ?? ""
+}
+
+pub fn parse_u64_ascii(s: str) -> Option<u64> {
+    let b: [u8] = trim_ascii_ws(s)
+    if b.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn parse_i32_ascii(s: str) -> Option<i32> {
+    let b: [u8] = trim_ascii_ws(s)
+    if b.len() == 0u64 { return .None }
+    let neg = false
+    let start: u64 = 0u64
+    if b[0u64] == 45u8 {
+        neg = true
+        start = 1u64
+    } else if b[0u64] == 43u8 {
+        start = 1u64
+    }
+    if start >= b.len() { return .None }
+    let acc: i64 = 0i64
+    for i in start..b.len() {
+        let c = b[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        acc = acc * 10i64 + (c - 48u8).to_i64()
+        if acc > 2147483648i64 { return .None }
+    }
+    if neg {
+        let v = -acc
+        if v < -2147483648i64 { return .None }
+        .Some(v.to_i32())
+    } else {
+        if acc > 2147483647i64 { return .None }
+        .Some(acc.to_i32())
+    }
+}
+
+pub fn push_u64_padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let tmp = std.bytes.Bytes.new()
+    tmp.push_u64(value)
+    let len = tmp.len()
+    if len < width {
+        for _i in 0u64..(width - len) {
+            out.push_byte(48u8)
+        }
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+pub fn u64_to_str(value: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(value)
+    out.into_str_lossy()
+}
+
+pub fn i64_to_str(value: i64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_i64(value)
+    out.into_str_lossy()
+}
+
+pub fn fs_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat(path)
+    match res {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+pub fn fs_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.stat(path)
+    match res {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+pub fn fs_make_dir_all(path: str) -> bool needs { std.sys.Fs } {
+    let res = try std.sys.Fs.make_dir_all(path)
+    res.is_ok()
+}

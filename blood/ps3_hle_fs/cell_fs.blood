@@ -1,0 +1,1216 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Pure-Blood cellFs & cellFsUtility Runtime
+// Faithful port of ps3recomp/libs/filesystem/cellFs.c, cellFsUtility.c, and
+// ps3recomp/runtime/ppu/ppu_fs.cpp. Uses std.sys.Fs (works on Linux, Windows,
+// Wine, and std.sys.MemFs) + GuestVm big-endian struct serialization.
+// ============================================================================
+
+priv struct FsFileSlot {
+    pub in_use: bool = false
+    pub ps3_path: str = ""
+    pub host_path: str = ""
+    pub flags: i32 = 0i32
+    pub pos: u64 = 0u64
+    pub is_mem: bool = false
+    pub mem_data: Vec<u8> = []
+    pub mem_dirty_overlay: bool = false
+}
+
+priv struct FsDirSlot {
+    pub in_use: bool = false
+    pub host_path: str = ""
+    pub entries: Vec<CellFsDirent> = []
+    pub cursor: u64 = 0u64
+}
+
+pub struct AioCompletion {
+    pub id: i32
+    pub aio: CellFsAio
+    pub error: i32
+    pub nbytes: u64
+}
+
+pub struct CellFsRuntime {
+    pub vfs: VfsManager
+    priv files: Vec<FsFileSlot>
+    priv dirs: Vec<FsDirSlot>
+    pub io_buffer_addr: u32
+    pub io_buffer_size: u64
+    pub aio_initialized: bool
+    pub aio_buffer_addr: u32
+    pub aio_buffer_size: u64
+    pub aio_next_id: i32
+    pub aio_completions: Vec<AioCompletion>
+    pub auto_decrypt_npd: bool
+    pub block_size: u64
+    pub sector_size: u64
+    pub free_bytes_default: u64
+}
+
+pub fn CellFsRuntime.new(root_path: str) -> CellFsRuntime {
+    let files: Vec<FsFileSlot> = []
+    for _i in 0i32..CELL_FS_MAX_OPEN_FILES {
+        files.push(FsFileSlot {
+            in_use: false,
+            ps3_path: "",
+            host_path: "",
+            flags: 0i32,
+            pos: 0u64,
+            is_mem: false,
+            mem_data: [],
+            mem_dirty_overlay: false,
+        })
+    }
+    let dirs: Vec<FsDirSlot> = []
+    for _i in 0i32..CELL_FS_MAX_OPEN_DIRS {
+        dirs.push(FsDirSlot {
+            in_use: false,
+            host_path: "",
+            entries: [],
+            cursor: 0u64,
+        })
+    }
+    CellFsRuntime {
+        vfs: VfsManager.new(root_path),
+        files,
+        dirs,
+        io_buffer_addr: 0u32,
+        io_buffer_size: 0u64,
+        aio_initialized: false,
+        aio_buffer_addr: 0u32,
+        aio_buffer_size: 0u64,
+        aio_next_id: 1i32,
+        aio_completions: [],
+        auto_decrypt_npd: true,
+        block_size: CELL_FS_DEFAULT_BLKSIZE,
+        sector_size: CELL_FS_DEFAULT_SECTOR_SIZE,
+        free_bytes_default: 1073741824u64, // 1 GiB default matching cellFs.c
+    }
+}
+
+priv fn io_err_to_cell(err: std.sys.IoError) -> i32 {
+    match err.kind {
+        .NotFound => ps3_core.CELL_ENOENT,
+        .Denied => ps3_core.CELL_EPERM,
+        .Exists => ps3_core.CELL_EEXIST,
+        .NotDir => ps3_core.CELL_ENOTDIR,
+        .IsDir => ps3_core.CELL_EISDIR,
+        .Invalid => ps3_core.CELL_EINVAL,
+        .NotEmpty => ps3_core.CELL_ENOTEMPTY,
+        .TimedOut => ps3_core.CELL_ETIMEDOUT,
+        .WouldBlock => ps3_core.CELL_EAGAIN,
+        _ => ps3_core.CELL_EIO,
+    }
+}
+
+priv fn stat_to_cell_fs(st: std.sys.Stat, blksize: u64) -> CellFsStat {
+    let type_bits = match st.kind {
+        .Dir => CELL_FS_S_IFDIR,
+        .Symlink => CELL_FS_S_IFLNK,
+        _ => CELL_FS_S_IFREG,
+    }
+    let perm_bits = if st.mode != 0u16 {
+        st.mode.to_u32() & 0x0FFFu32
+    } else if st.kind is .Dir {
+        0x1EDu32 // 0755
+    } else {
+        0x1A4u32 // 0644
+    }
+    let mtime_sec: i64 = if st.modified.ns > 0i64 { st.modified.ns / 1000000000i64 } else { 0i64 }
+    let ctime_sec: i64 = if st.changed.ns > 0i64 { st.changed.ns / 1000000000i64 } else { mtime_sec }
+    CellFsStat {
+        st_mode: type_bits | perm_bits,
+        st_uid: 0i32,
+        st_gid: 0i32,
+        st_atime: mtime_sec,
+        st_mtime: mtime_sec,
+        st_ctime: ctime_sec,
+        st_size: st.len,
+        st_blksize: blksize,
+    }
+}
+
+priv fn CellFsRuntime.alloc_fd(mut rt: CellFsRuntime) -> i32 {
+    for i in CELL_FS_FIRST_FD..CELL_FS_MAX_OPEN_FILES {
+        if !rt.files[i.to_u64()].in_use {
+            return i
+        }
+    }
+    -1i32
+}
+
+priv fn CellFsRuntime.alloc_dir(mut rt: CellFsRuntime) -> i32 {
+    for i in 0i32..CELL_FS_MAX_OPEN_DIRS {
+        if !rt.dirs[i.to_u64()].in_use {
+            return i
+        }
+    }
+    -1i32
+}
+
+priv fn valid_fd(rt: CellFsRuntime, fd: i32) -> bool {
+    fd >= 0i32 && fd < CELL_FS_MAX_OPEN_FILES && rt.files[fd.to_u64()].in_use
+}
+
+priv fn valid_dir(rt: CellFsRuntime, dfd: i32) -> bool {
+    dfd >= 0i32 && dfd < CELL_FS_MAX_OPEN_DIRS && rt.dirs[dfd.to_u64()].in_use
+}
+
+priv fn ensure_parent_dirs_host(host_path: str) needs { std.sys.Fs } {
+    let parent = parent_dir_of(host_path)
+    if parent.len() > 0u64 && parent != "." && parent != "/" {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Core Host-Friendly File Operations (returning (i32, ...) or CELL_OK / CELL_E*)
+// ----------------------------------------------------------------------------
+
+pub fn CellFsRuntime.open(mut rt: CellFsRuntime, ps3_path: str, flags: i32, rif_key: Option<[u8; 16]>) -> (i32, i32) needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 {
+        return (ps3_core.CELL_EFAULT, -1i32)
+    }
+    let acc = flags & CELL_FS_O_ACCMODE
+    let want_creat = (flags & CELL_FS_O_CREAT) != 0i32
+    let want_excl = (flags & CELL_FS_O_EXCL) != 0i32
+    let want_trunc = (flags & CELL_FS_O_TRUNC) != 0i32
+
+    // 1. Check in-memory overlay first
+    if rt.vfs.overlay_exists(ps3_path) {
+        if want_creat && want_excl {
+            return (ps3_core.CELL_EEXIST, -1i32)
+        }
+        let slot_id = rt.alloc_fd()
+        if slot_id < 0i32 { return (CELL_FS_ERROR_EMFILE, -1i32) }
+        let buf = rt.vfs.overlay_get(ps3_path) ?? []
+        if want_trunc {
+            buf = []
+        }
+        if rt.auto_decrypt_npd && is_npd_bytes(buf.view_of()) {
+            let dec = try decrypt_edat_bytes(buf.view_of(), rif_key)
+            if dec is .Ok(plain) {
+                buf = plain
+            }
+        }
+        let init_pos: u64 = if (flags & CELL_FS_O_APPEND) != 0i32 { buf.len() } else { 0u64 }
+        rt.files[slot_id.to_u64()] = FsFileSlot {
+            in_use: true,
+            ps3_path: ps3_path.clone(),
+            host_path: "",
+            flags,
+            pos: init_pos,
+            is_mem: true,
+            mem_data: buf,
+            mem_dirty_overlay: true,
+        }
+        return (ps3_core.CELL_OK, slot_id)
+    }
+
+    // 2. Resolve host path (case-insensitive on Linux)
+    let .Some(host_path) = rt.vfs.resolve_host_path(ps3_path) else {
+        return (ps3_core.CELL_ENOENT, -1i32)
+    }
+
+    // Bare device root or directory -> EISDIR (matching ppu_fs.cpp)
+    if (try std.sys.Fs.stat(host_path)) is .Ok(st) {
+        if st.kind is .Dir {
+            return (ps3_core.CELL_EISDIR, -1i32)
+        }
+    }
+
+    if want_creat {
+        ensure_parent_dirs_host(host_path)
+    }
+
+    // Transparent NPDRM decryption for existing read-only NPD files
+    if rt.auto_decrypt_npd && acc == CELL_FS_O_RDONLY && !want_trunc && is_npd_file(host_path) {
+        if (try std.sys.Fs.read(host_path)) is .Ok(raw) {
+            let dec = try decrypt_edat_bytes(raw.view_of(), rif_key)
+            if dec is .Ok(plain) {
+                let slot_id = rt.alloc_fd()
+                if slot_id < 0i32 { return (CELL_FS_ERROR_EMFILE, -1i32) }
+                rt.files[slot_id.to_u64()] = FsFileSlot {
+                    in_use: true,
+                    ps3_path: ps3_path.clone(),
+                    host_path,
+                    flags,
+                    pos: 0u64,
+                    is_mem: true,
+                    mem_data: plain,
+                    mem_dirty_overlay: false,
+                }
+                return (ps3_core.CELL_OK, slot_id)
+            }
+        }
+    }
+
+    let how: std.sys.OpenHow = if want_creat && want_excl {
+        .ReadWriteCreateNew
+    } else if want_creat && want_trunc {
+        .ReadWriteCreateTrunc
+    } else if want_creat {
+        .ReadWriteCreate
+    } else if want_trunc {
+        .ReadWrite
+    } else if acc == CELL_FS_O_RDONLY {
+        .Read
+    } else if acc == CELL_FS_O_WRONLY {
+        .WriteOnly
+    } else {
+        .ReadWrite
+    }
+
+    let opened = try std.sys.Fs.open(host_path, how)
+    match opened {
+        .Err(e) => {
+            return (io_err_to_cell(e), -1i32)
+        }
+        .Ok(fd_handle) => {
+            if want_trunc && !want_creat {
+                let _ = try std.sys.Fs.truncate(fd_handle, 0u64)
+            }
+            let init_pos: u64 = if (flags & CELL_FS_O_APPEND) != 0i32 {
+                (try std.sys.Fs.size(fd_handle)).ok() ?? 0u64
+            } else {
+                0u64
+            }
+            let _ = try std.sys.Fs.close(move fd_handle)
+
+            let slot_id = rt.alloc_fd()
+            if slot_id < 0i32 {
+                return (CELL_FS_ERROR_EMFILE, -1i32)
+            }
+            rt.files[slot_id.to_u64()] = FsFileSlot {
+                in_use: true,
+                ps3_path: ps3_path.clone(),
+                host_path,
+                flags,
+                pos: init_pos,
+                is_mem: false,
+                mem_data: [],
+                mem_dirty_overlay: false,
+            }
+            (ps3_core.CELL_OK, slot_id)
+        }
+    }
+}
+
+pub fn CellFsRuntime.sdata_open(mut rt: CellFsRuntime, ps3_path: str, rif_key: Option<[u8; 16]>) -> (i32, i32) needs { std.sys.Fs } {
+    // Check overlay first
+    if rt.vfs.overlay_exists(ps3_path) {
+        let raw = rt.vfs.overlay_get(ps3_path) ?? []
+        let plain = if is_npd_bytes(raw.view_of()) {
+            let sd = try decrypt_sdata_bytes(raw.view_of())
+            if sd is .Ok(d) {
+                d
+            } else {
+                let ed = try decrypt_edat_bytes(raw.view_of(), rif_key)
+                if ed is .Ok(d2) { d2 } else { return (ps3_core.CELL_EAUTHFAIL, -1i32) }
+            }
+        } else {
+            raw
+        }
+        let slot_id = rt.alloc_fd()
+        if slot_id < 0i32 { return (CELL_FS_ERROR_EMFILE, -1i32) }
+        rt.files[slot_id.to_u64()] = FsFileSlot {
+            in_use: true,
+            ps3_path: ps3_path.clone(),
+            host_path: "",
+            flags: CELL_FS_O_RDONLY,
+            pos: 0u64,
+            is_mem: true,
+            mem_data: plain,
+            mem_dirty_overlay: false,
+        }
+        return (ps3_core.CELL_OK, slot_id)
+    }
+
+    let .Some(host_path) = rt.vfs.resolve_host_path(ps3_path) else {
+        return (ps3_core.CELL_ENOENT, -1i32)
+    }
+    let .Ok(raw) = (try std.sys.Fs.read(host_path)) else {
+        return (ps3_core.CELL_ENOENT, -1i32)
+    }
+    let plain = if is_npd_bytes(raw.view_of()) {
+        let sd = try decrypt_sdata_bytes(raw.view_of())
+        if sd is .Ok(d) {
+            d
+        } else {
+            let ed = try decrypt_edat_bytes(raw.view_of(), rif_key)
+            if ed is .Ok(d2) { d2 } else { return (ps3_core.CELL_EAUTHFAIL, -1i32) }
+        }
+    } else {
+        raw
+    }
+    let slot_id = rt.alloc_fd()
+    if slot_id < 0i32 { return (CELL_FS_ERROR_EMFILE, -1i32) }
+    rt.files[slot_id.to_u64()] = FsFileSlot {
+        in_use: true,
+        ps3_path: ps3_path.clone(),
+        host_path,
+        flags: CELL_FS_O_RDONLY,
+        pos: 0u64,
+        is_mem: true,
+        mem_data: plain,
+        mem_dirty_overlay: false,
+    }
+    (ps3_core.CELL_OK, slot_id)
+}
+
+pub fn CellFsRuntime.close(mut rt: CellFsRuntime, fd: i32) -> i32 {
+    if !valid_fd(rt, fd) {
+        return CELL_FS_ERROR_EBADF
+    }
+    let idx = fd.to_u64()
+    if rt.files[idx].is_mem && rt.files[idx].mem_dirty_overlay {
+        rt.vfs.overlay_put(rt.files[idx].ps3_path, rt.files[idx].mem_data.view_of())
+    }
+    rt.files[idx].in_use = false
+    rt.files[idx].mem_data = []
+    rt.files[idx].ps3_path = ""
+    rt.files[idx].host_path = ""
+    rt.files[idx].pos = 0u64
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.read_at_offset(rt: CellFsRuntime, fd: i32, offset: u64, nbytes: u64) -> (i32, Vec<u8>) needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return (CELL_FS_ERROR_EBADF, [])
+    }
+    let idx = fd.to_u64()
+    if rt.files[idx].is_mem {
+        let src = rt.files[idx].mem_data.view_of()
+        if offset >= src.len() || nbytes == 0u64 {
+            return (ps3_core.CELL_OK, [])
+        }
+        let avail = src.len() - offset
+        let take = if nbytes < avail { nbytes } else { avail }
+        let out = Vec.with_capacity<u8>(take)
+        for i in 0u64..take {
+            out.push(src[offset + i])
+        }
+        return (ps3_core.CELL_OK, out)
+    }
+    if nbytes == 0u64 {
+        return (ps3_core.CELL_OK, [])
+    }
+    let .Ok(fd_handle) = (try std.sys.Fs.open(rt.files[idx].host_path, .Read)) else {
+        return (ps3_core.CELL_EIO, [])
+    }
+    let buf = std.bytes.Bytes.with_capacity(nbytes)
+    let res = try std.sys.Fs.read_at(fd_handle, offset, nbytes, mut buf)
+    let _ = try std.sys.Fs.close(move fd_handle)
+    match res {
+        .Err(e) => (io_err_to_cell(e), []),
+        .Ok(_) => (ps3_core.CELL_OK, buf.into_vec()),
+    }
+}
+
+pub fn CellFsRuntime.write_at_offset(mut rt: CellFsRuntime, fd: i32, offset: u64, data: [u8]) -> (i32, u64) needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return (CELL_FS_ERROR_EBADF, 0u64)
+    }
+    let idx = fd.to_u64()
+    let acc = rt.files[idx].flags & CELL_FS_O_ACCMODE
+    if acc == CELL_FS_O_RDONLY {
+        return (ps3_core.CELL_EBADF, 0u64)
+    }
+    if rt.files[idx].is_mem {
+        let need_len = offset + data.len()
+        while rt.files[idx].mem_data.len() < need_len {
+            rt.files[idx].mem_data.push(0u8)
+        }
+        for i in 0u64..data.len() {
+            rt.files[idx].mem_data[offset + i] = data[i]
+        }
+        if rt.files[idx].mem_dirty_overlay {
+            rt.vfs.overlay_put(rt.files[idx].ps3_path, rt.files[idx].mem_data.view_of())
+        }
+        return (ps3_core.CELL_OK, data.len())
+    }
+    let .Ok(fd_handle) = (try std.sys.Fs.open(rt.files[idx].host_path, .ReadWrite)) else {
+        return (ps3_core.CELL_EIO, 0u64)
+    }
+    let res = try std.sys.Fs.write_at(fd_handle, offset, data)
+    let _ = try std.sys.Fs.close(move fd_handle)
+    match res {
+        .Err(e) => (io_err_to_cell(e), 0u64),
+        .Ok(n) => (ps3_core.CELL_OK, n),
+    }
+}
+
+pub fn CellFsRuntime.read(mut rt: CellFsRuntime, fd: i32, nbytes: u64) -> (i32, Vec<u8>) needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return (CELL_FS_ERROR_EBADF, [])
+    }
+    let off = rt.files[fd.to_u64()].pos
+    let (rc, data) = rt.read_at_offset(fd, off, nbytes)
+    if rc == ps3_core.CELL_OK {
+        rt.files[fd.to_u64()].pos = off + data.len()
+    }
+    (rc, data)
+}
+
+pub fn CellFsRuntime.write(mut rt: CellFsRuntime, fd: i32, data: [u8]) -> (i32, u64) needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return (CELL_FS_ERROR_EBADF, 0u64)
+    }
+    let idx = fd.to_u64()
+    let off = rt.files[idx].pos
+    if (rt.files[idx].flags & CELL_FS_O_APPEND) != 0i32 {
+        let (src, st) = rt.fstat(fd)
+        if src == ps3_core.CELL_OK {
+            off = st.st_size
+        }
+    }
+    let (rc, n) = rt.write_at_offset(fd, off, data)
+    if rc == ps3_core.CELL_OK {
+        rt.files[idx].pos = off + n
+    }
+    (rc, n)
+}
+
+pub fn CellFsRuntime.lseek(mut rt: CellFsRuntime, fd: i32, offset: i64, whence: i32) -> (i32, u64) needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return (CELL_FS_ERROR_EBADF, 0u64)
+    }
+    let idx = fd.to_u64()
+    let base: i64 = match whence {
+        0 => 0i64,
+        1 => rt.files[idx].pos.to_i64(),
+        2 => {
+            let (rc, st) = rt.fstat(fd)
+            if rc != ps3_core.CELL_OK { return (rc, 0u64) }
+            st.st_size.to_i64()
+        }
+        _ => { return (ps3_core.CELL_EINVAL, 0u64) }
+    }
+    let next = base + offset
+    if next < 0i64 {
+        return (ps3_core.CELL_EINVAL, 0u64)
+    }
+    rt.files[idx].pos = next.to_u64()
+    (ps3_core.CELL_OK, rt.files[idx].pos)
+}
+
+pub fn CellFsRuntime.fstat(rt: CellFsRuntime, fd: i32) -> (i32, CellFsStat) needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return (CELL_FS_ERROR_EBADF, CellFsStat.default_file(0u64))
+    }
+    let idx = fd.to_u64()
+    if rt.files[idx].is_mem {
+        return (ps3_core.CELL_OK, CellFsStat.default_file(rt.files[idx].mem_data.len()))
+    }
+    match (try std.sys.Fs.stat(rt.files[idx].host_path)) {
+        .Ok(st) => (ps3_core.CELL_OK, stat_to_cell_fs(st, rt.block_size)),
+        .Err(e) => (io_err_to_cell(e), CellFsStat.default_file(0u64)),
+    }
+}
+
+pub fn CellFsRuntime.stat(rt: CellFsRuntime, ps3_path: str) -> (i32, CellFsStat) needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 {
+        return (ps3_core.CELL_EFAULT, CellFsStat.default_file(0u64))
+    }
+    if rt.vfs.overlay_exists(ps3_path) {
+        let data = rt.vfs.overlay_get(ps3_path) ?? []
+        return (ps3_core.CELL_OK, CellFsStat.default_file(data.len()))
+    }
+    let .Some(host_path) = rt.vfs.resolve_host_path(ps3_path) else {
+        return (ps3_core.CELL_ENOENT, CellFsStat.default_file(0u64))
+    }
+    match (try std.sys.Fs.stat(host_path)) {
+        .Ok(st) => (ps3_core.CELL_OK, stat_to_cell_fs(st, rt.block_size)),
+        .Err(e) => (io_err_to_cell(e), CellFsStat.default_file(0u64)),
+    }
+}
+
+pub fn CellFsRuntime.truncate(mut rt: CellFsRuntime, ps3_path: str, size: u64) -> i32 needs { std.sys.Fs } {
+    if rt.vfs.overlay_exists(ps3_path) {
+        let buf = rt.vfs.overlay_get(ps3_path) ?? []
+        if size < buf.len() {
+            let trimmed = Vec.with_capacity<u8>(size)
+            for i in 0u64..size { trimmed.push(buf[i]) }
+            buf = trimmed
+        } else {
+            while buf.len() < size { buf.push(0u8) }
+        }
+        rt.vfs.overlay_put(ps3_path, buf.view_of())
+        return ps3_core.CELL_OK
+    }
+    let .Some(host_path) = rt.vfs.resolve_host_path(ps3_path) else {
+        return ps3_core.CELL_ENOENT
+    }
+    let .Ok(fd_handle) = (try std.sys.Fs.open(host_path, .ReadWrite)) else {
+        return ps3_core.CELL_ENOENT
+    }
+    let tr = try std.sys.Fs.truncate(fd_handle, size)
+    let _ = try std.sys.Fs.close(move fd_handle)
+    match tr {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(e) => io_err_to_cell(e),
+    }
+}
+
+pub fn CellFsRuntime.ftruncate(mut rt: CellFsRuntime, fd: i32, size: u64) -> i32 needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return CELL_FS_ERROR_EBADF
+    }
+    let idx = fd.to_u64()
+    if rt.files[idx].is_mem {
+        if size < rt.files[idx].mem_data.len() {
+            let trimmed = Vec.with_capacity<u8>(size)
+            for i in 0u64..size { trimmed.push(rt.files[idx].mem_data[i]) }
+            rt.files[idx].mem_data = trimmed
+        } else {
+            while rt.files[idx].mem_data.len() < size {
+                rt.files[idx].mem_data.push(0u8)
+            }
+        }
+        if rt.files[idx].mem_dirty_overlay {
+            rt.vfs.overlay_put(rt.files[idx].ps3_path, rt.files[idx].mem_data.view_of())
+        }
+        return ps3_core.CELL_OK
+    }
+    let .Ok(fd_handle) = (try std.sys.Fs.open(rt.files[idx].host_path, .ReadWrite)) else {
+        return ps3_core.CELL_EIO
+    }
+    let tr = try std.sys.Fs.truncate(fd_handle, size)
+    let _ = try std.sys.Fs.close(move fd_handle)
+    match tr {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(e) => io_err_to_cell(e),
+    }
+}
+
+pub fn CellFsRuntime.fsync(rt: CellFsRuntime, fd: i32) -> i32 needs { std.sys.Fs } {
+    if !valid_fd(rt, fd) {
+        return CELL_FS_ERROR_EBADF
+    }
+    let idx = fd.to_u64()
+    if rt.files[idx].is_mem {
+        return ps3_core.CELL_OK
+    }
+    let .Ok(fd_handle) = (try std.sys.Fs.open(rt.files[idx].host_path, .ReadWrite)) else {
+        return ps3_core.CELL_OK
+    }
+    let _ = try std.sys.Fs.sync(fd_handle, .Ordered)
+    let _ = try std.sys.Fs.close(move fd_handle)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.opendir(mut rt: CellFsRuntime, ps3_path: str) -> (i32, i32) needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 {
+        return (ps3_core.CELL_EFAULT, -1i32)
+    }
+    let entries: Vec<CellFsDirent> = []
+    let seen: Set<str> = Set.new()
+    let host_found = false
+    let host_path = ""
+
+    if rt.vfs.resolve_host_path(ps3_path) is .Some(hp) {
+        host_path = hp.clone()
+        if (try std.sys.Fs.list(hp)) is .Ok(list) {
+            host_found = true
+            for i in 0u64..list.len() {
+                let dtype = match list[i].kind {
+                    .Dir => CELL_FS_TYPE_DIRECTORY,
+                    .Symlink => CELL_FS_TYPE_SYMLINK,
+                    .File => CELL_FS_TYPE_REGULAR,
+                    _ => CELL_FS_TYPE_UNKNOWN,
+                }
+                seen.insert(ascii_to_lower(list[i].name))
+                entries.push(CellFsDirent { d_type: dtype, d_name: list[i].name.clone() })
+            }
+        }
+    }
+
+    let ov = rt.vfs.overlay_list_dir(ps3_path)
+    for i in 0u64..ov.len() {
+        let low = ascii_to_lower(ov[i])
+        if !seen.contains(low) {
+            seen.insert(low)
+            entries.push(CellFsDirent { d_type: CELL_FS_TYPE_REGULAR, d_name: ov[i].clone() })
+        }
+    }
+
+    if !host_found && ov.len() == 0u64 {
+        return (ps3_core.CELL_ENOENT, -1i32)
+    }
+
+    let slot_id = rt.alloc_dir()
+    if slot_id < 0i32 {
+        return (CELL_FS_ERROR_EMFILE, -1i32)
+    }
+    rt.dirs[slot_id.to_u64()] = FsDirSlot {
+        in_use: true,
+        host_path,
+        entries,
+        cursor: 0u64,
+    }
+    (ps3_core.CELL_OK, slot_id)
+}
+
+pub fn CellFsRuntime.readdir(mut rt: CellFsRuntime, dfd: i32) -> (i32, Option<CellFsDirent>) {
+    if !valid_dir(rt, dfd) {
+        return (CELL_FS_ERROR_EBADF, .None)
+    }
+    let idx = dfd.to_u64()
+    let cur = rt.dirs[idx].cursor
+    if cur >= rt.dirs[idx].entries.len() {
+        return (ps3_core.CELL_OK, .None)
+    }
+    let ent = rt.dirs[idx].entries[cur].clone()
+    rt.dirs[idx].cursor = cur + 1u64
+    (ps3_core.CELL_OK, .Some(ent))
+}
+
+pub fn CellFsRuntime.closedir(mut rt: CellFsRuntime, dfd: i32) -> i32 {
+    if !valid_dir(rt, dfd) {
+        return CELL_FS_ERROR_EBADF
+    }
+    let idx = dfd.to_u64()
+    rt.dirs[idx].in_use = false
+    rt.dirs[idx].entries = []
+    rt.dirs[idx].cursor = 0u64
+    rt.dirs[idx].host_path = ""
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.mkdir(rt: CellFsRuntime, ps3_path: str, _mode: u32) -> i32 needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return ps3_core.CELL_EFAULT }
+    let .Some(host_path) = rt.vfs.resolve_host_path(ps3_path) else {
+        return ps3_core.CELL_ENOENT
+    }
+    if ((try std.sys.Fs.exists(host_path)).ok() ?? false) {
+        return ps3_core.CELL_EEXIST
+    }
+    match (try std.sys.Fs.make_dir_all(host_path)) {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(e) => io_err_to_cell(e),
+    }
+}
+
+pub fn CellFsRuntime.rmdir(rt: CellFsRuntime, ps3_path: str) -> i32 needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return ps3_core.CELL_EFAULT }
+    let .Some(host_path) = rt.vfs.resolve_host_path(ps3_path) else {
+        return ps3_core.CELL_ENOENT
+    }
+    match (try std.sys.Fs.remove(host_path)) {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(e) => io_err_to_cell(e),
+    }
+}
+
+pub fn CellFsRuntime.unlink(mut rt: CellFsRuntime, ps3_path: str) -> i32 needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return ps3_core.CELL_EFAULT }
+    if rt.vfs.overlay_remove(ps3_path) {
+        return ps3_core.CELL_OK
+    }
+    let .Some(host_path) = rt.vfs.resolve_host_path(ps3_path) else {
+        return ps3_core.CELL_ENOENT
+    }
+    match (try std.sys.Fs.remove(host_path)) {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(e) => io_err_to_cell(e),
+    }
+}
+
+pub fn CellFsRuntime.rename(mut rt: CellFsRuntime, from_ps3: str, to_ps3: str) -> i32 needs { std.sys.Fs } {
+    if from_ps3.len() == 0u64 || to_ps3.len() == 0u64 { return ps3_core.CELL_EFAULT }
+    if rt.vfs.overlay_exists(from_ps3) {
+        let data = rt.vfs.overlay_get(from_ps3) ?? []
+        let _ = rt.vfs.overlay_remove(from_ps3)
+        rt.vfs.overlay_put(to_ps3, data.view_of())
+        return ps3_core.CELL_OK
+    }
+    let .Some(hfrom) = rt.vfs.resolve_host_path(from_ps3) else {
+        return ps3_core.CELL_ENOENT
+    }
+    let .Some(hto) = rt.vfs.resolve_host_path(to_ps3) else {
+        return ps3_core.CELL_ENOENT
+    }
+    ensure_parent_dirs_host(hto)
+    match (try std.sys.Fs.rename(hfrom, hto)) {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(e) => io_err_to_cell(e),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// GuestVm Big-Endian HLE Entry Points (exact PS3 cellFs ABI)
+// ----------------------------------------------------------------------------
+
+pub fn CellFsRuntime.cellFsOpen(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    path_ea: u32,
+    flags: i32,
+    fd_out_ea: u32,
+    _arg_ea: u32,
+    _arg_size: u64,
+) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 || fd_out_ea == 0u32 {
+        return ps3_core.CELL_EFAULT
+    }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    let (rc, fd) = rt.open(path, flags, .None)
+    if rc == ps3_core.CELL_OK {
+        vm.write_u32(fd_out_ea, fd.to_u32())
+    }
+    rc
+}
+
+pub fn CellFsRuntime.cellFsSdataOpen(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    path_ea: u32,
+    _flags: i32,
+    fd_out_ea: u32,
+    _arg_ea: u32,
+    _arg_size: u64,
+) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 || fd_out_ea == 0u32 {
+        return ps3_core.CELL_EFAULT
+    }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    let (rc, fd) = rt.sdata_open(path, .None)
+    if rc == ps3_core.CELL_OK {
+        vm.write_u32(fd_out_ea, fd.to_u32())
+    }
+    rc
+}
+
+pub fn CellFsRuntime.cellFsClose(mut rt: CellFsRuntime, fd: i32) -> i32 {
+    rt.close(fd)
+}
+
+pub fn CellFsRuntime.cellFsRead(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    fd: i32,
+    buf_ea: u32,
+    nbytes: u64,
+    nread_out_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if buf_ea == 0u32 && nbytes > 0u64 {
+        return ps3_core.CELL_EFAULT
+    }
+    let (rc, data) = rt.read(fd, nbytes)
+    if rc != ps3_core.CELL_OK {
+        return rc
+    }
+    if data.len() > 0u64 {
+        vm.write_bytes(buf_ea, data.view_of())
+    }
+    if nread_out_ea != 0u32 {
+        vm.write_u64(nread_out_ea, data.len())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsWrite(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    fd: i32,
+    buf_ea: u32,
+    nbytes: u64,
+    nwrite_out_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if buf_ea == 0u32 && nbytes > 0u64 {
+        return ps3_core.CELL_EFAULT
+    }
+    let data = vm.read_bytes(buf_ea, nbytes)
+    let (rc, nwritten) = rt.write(fd, data.view_of())
+    if rc != ps3_core.CELL_OK {
+        return rc
+    }
+    if nwrite_out_ea != 0u32 {
+        vm.write_u64(nwrite_out_ea, nwritten)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsReadWithOffset(
+    rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    fd: i32,
+    offset: u64,
+    buf_ea: u32,
+    nbytes: u64,
+    nread_out_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if buf_ea == 0u32 && nbytes > 0u64 {
+        return ps3_core.CELL_EFAULT
+    }
+    let (rc, data) = rt.read_at_offset(fd, offset, nbytes)
+    if rc != ps3_core.CELL_OK {
+        return rc
+    }
+    if data.len() > 0u64 {
+        vm.write_bytes(buf_ea, data.view_of())
+    }
+    if nread_out_ea != 0u32 {
+        vm.write_u64(nread_out_ea, data.len())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsWriteWithOffset(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    fd: i32,
+    offset: u64,
+    buf_ea: u32,
+    nbytes: u64,
+    nwrite_out_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if buf_ea == 0u32 && nbytes > 0u64 {
+        return ps3_core.CELL_EFAULT
+    }
+    let data = vm.read_bytes(buf_ea, nbytes)
+    let (rc, nwritten) = rt.write_at_offset(fd, offset, data.view_of())
+    if rc != ps3_core.CELL_OK {
+        return rc
+    }
+    if nwrite_out_ea != 0u32 {
+        vm.write_u64(nwrite_out_ea, nwritten)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsLseek(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    fd: i32,
+    offset: i64,
+    whence: i32,
+    pos_out_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    let (rc, pos) = rt.lseek(fd, offset, whence)
+    if rc == ps3_core.CELL_OK && pos_out_ea != 0u32 {
+        vm.write_u64(pos_out_ea, pos)
+    }
+    rc
+}
+
+pub fn CellFsRuntime.cellFsStat(
+    rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    path_ea: u32,
+    sb_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 || sb_ea == 0u32 {
+        return ps3_core.CELL_EFAULT
+    }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    let (rc, sb) = rt.stat(path)
+    if rc == ps3_core.CELL_OK {
+        write_cell_fs_stat(mut vm, sb_ea, sb)
+    }
+    rc
+}
+
+pub fn CellFsRuntime.cellFsFstat(
+    rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    fd: i32,
+    sb_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if sb_ea == 0u32 {
+        return ps3_core.CELL_EFAULT
+    }
+    let (rc, sb) = rt.fstat(fd)
+    if rc == ps3_core.CELL_OK {
+        write_cell_fs_stat(mut vm, sb_ea, sb)
+    }
+    rc
+}
+
+pub fn CellFsRuntime.cellFsOpendir(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    path_ea: u32,
+    fd_out_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 || fd_out_ea == 0u32 {
+        return ps3_core.CELL_EFAULT
+    }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    let (rc, dfd) = rt.opendir(path)
+    if rc == ps3_core.CELL_OK {
+        vm.write_u32(fd_out_ea, dfd.to_u32())
+    }
+    rc
+}
+
+pub fn CellFsRuntime.cellFsReaddir(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    dfd: i32,
+    entry_ea: u32,
+    nread_out_ea: u32,
+) -> i32 {
+    if entry_ea == 0u32 || nread_out_ea == 0u32 {
+        return ps3_core.CELL_EFAULT
+    }
+    let (rc, opt) = rt.readdir(dfd)
+    if rc != ps3_core.CELL_OK {
+        return rc
+    }
+    match opt {
+        .Some(ent) => {
+            write_cell_fs_dirent(mut vm, entry_ea, ent)
+            vm.write_u64(nread_out_ea, CELL_FS_DIRENT_SIZE.to_u64())
+        }
+        .None => {
+            vm.write_u64(nread_out_ea, 0u64)
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsClosedir(mut rt: CellFsRuntime, dfd: i32) -> i32 {
+    rt.closedir(dfd)
+}
+
+pub fn CellFsRuntime.cellFsMkdir(rt: CellFsRuntime, vm: ps3_vm.GuestVm, path_ea: u32, mode: u32) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    rt.mkdir(path, mode)
+}
+
+pub fn CellFsRuntime.cellFsRmdir(rt: CellFsRuntime, vm: ps3_vm.GuestVm, path_ea: u32) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    rt.rmdir(path)
+}
+
+pub fn CellFsRuntime.cellFsUnlink(mut rt: CellFsRuntime, vm: ps3_vm.GuestVm, path_ea: u32) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    rt.unlink(path)
+}
+
+pub fn CellFsRuntime.cellFsRename(mut rt: CellFsRuntime, vm: ps3_vm.GuestVm, from_ea: u32, to_ea: u32) -> i32 needs { std.sys.Fs } {
+    if from_ea == 0u32 || to_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    let from = vm.read_cstr(from_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    let to = vm.read_cstr(to_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    rt.rename(from, to)
+}
+
+pub fn CellFsRuntime.cellFsTruncate(mut rt: CellFsRuntime, vm: ps3_vm.GuestVm, path_ea: u32, size: u64) -> i32 needs { std.sys.Fs } {
+    if path_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    let path = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    rt.truncate(path, size)
+}
+
+pub fn CellFsRuntime.cellFsFtruncate(mut rt: CellFsRuntime, fd: i32, size: u64) -> i32 needs { std.sys.Fs } {
+    rt.ftruncate(fd, size)
+}
+
+pub fn CellFsRuntime.cellFsFsync(rt: CellFsRuntime, fd: i32) -> i32 needs { std.sys.Fs } {
+    rt.fsync(fd)
+}
+
+pub fn CellFsRuntime.cellFsChmod(_rt: CellFsRuntime, vm: ps3_vm.GuestVm, path_ea: u32, _mode: u32) -> i32 {
+    if path_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    let _ = vm.read_cstr(path_ea, CELL_FS_MAX_FS_PATH_LENGTH)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsAllocateFileAreaWithoutZeroFill(_rt: CellFsRuntime, _path_ea: u32, _size: u64) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsGetBlockSize(
+    rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    path_ea: u32,
+    sector_out_ea: u32,
+    block_out_ea: u32,
+) -> i32 {
+    if path_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    if sector_out_ea != 0u32 { vm.write_u64(sector_out_ea, rt.sector_size) }
+    if block_out_ea != 0u32 { vm.write_u64(block_out_ea, rt.block_size) }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsFGetBlockSize(
+    rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    fd: i32,
+    sector_out_ea: u32,
+    block_out_ea: u32,
+) -> i32 {
+    if !valid_fd(rt, fd) { return CELL_FS_ERROR_EBADF }
+    if sector_out_ea != 0u32 { vm.write_u64(sector_out_ea, rt.sector_size) }
+    if block_out_ea != 0u32 { vm.write_u64(block_out_ea, rt.block_size) }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsGetFreeSize(
+    rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    path_ea: u32,
+    block_size_out_ea: u32,
+    free_blocks_out_ea: u32,
+) -> i32 {
+    if path_ea == 0u32 { return ps3_core.CELL_EFAULT }
+    let bs = rt.block_size.to_u32()
+    if block_size_out_ea != 0u32 { vm.write_u32(block_size_out_ea, bs) }
+    if free_blocks_out_ea != 0u32 { vm.write_u64(free_blocks_out_ea, rt.free_bytes_default / rt.block_size) }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsSetIoBuffer(mut rt: CellFsRuntime, _fd: i32, buf_ea: u32, buf_size: u64) -> i32 {
+    rt.io_buffer_addr = buf_ea
+    rt.io_buffer_size = buf_size
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// cellFs AIO Subsystem (absolute offset I/O, preserves fd cursor!)
+// ----------------------------------------------------------------------------
+
+pub fn CellFsRuntime.cellFsAioInit(mut rt: CellFsRuntime, buf_ea: u32, buf_size: u64, _mount_ea: u32) -> i32 {
+    rt.aio_initialized = true
+    rt.aio_buffer_addr = buf_ea
+    rt.aio_buffer_size = buf_size
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsAioRead(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    aio_ea: u32,
+    id_out_ea: u32,
+) -> (i32, AioCompletion) needs { std.sys.Fs } {
+    let aio = read_cell_fs_aio(vm, aio_ea)
+    let id = rt.aio_next_id
+    rt.aio_next_id = rt.aio_next_id + 1i32
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, id.to_u32())
+    }
+    let (rc, data) = rt.read_at_offset(aio.fd, aio.offset, aio.size)
+    if rc == ps3_core.CELL_OK && data.len() > 0u64 && aio.buf != 0u32 {
+        vm.write_bytes(aio.buf, data.view_of())
+    }
+    let comp = AioCompletion {
+        id,
+        aio,
+        error: rc,
+        nbytes: data.len(),
+    }
+    rt.aio_completions.push(comp.clone())
+    (ps3_core.CELL_OK, comp)
+}
+
+pub fn CellFsRuntime.cellFsAioWrite(
+    mut rt: CellFsRuntime,
+    mut vm: ps3_vm.GuestVm,
+    aio_ea: u32,
+    id_out_ea: u32,
+) -> (i32, AioCompletion) needs { std.sys.Fs } {
+    let aio = read_cell_fs_aio(vm, aio_ea)
+    let id = rt.aio_next_id
+    rt.aio_next_id = rt.aio_next_id + 1i32
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, id.to_u32())
+    }
+    let data = if aio.buf != 0u32 && aio.size > 0u64 {
+        vm.read_bytes(aio.buf, aio.size)
+    } else {
+        []
+    }
+    let (rc, nwritten) = rt.write_at_offset(aio.fd, aio.offset, data.view_of())
+    let comp = AioCompletion {
+        id,
+        aio,
+        error: rc,
+        nbytes: nwritten,
+    }
+    rt.aio_completions.push(comp.clone())
+    (ps3_core.CELL_OK, comp)
+}
+
+pub fn CellFsRuntime.cellFsAioCancel(_rt: CellFsRuntime, _id: i32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn CellFsRuntime.cellFsAioFinish(mut rt: CellFsRuntime) -> i32 {
+    rt.aio_initialized = false
+    rt.aio_buffer_addr = 0u32
+    rt.aio_buffer_size = 0u64
+    rt.aio_completions = []
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// cellFsUtility HLE (port of ps3recomp/libs/filesystem/cellFsUtility.c)
+// ----------------------------------------------------------------------------
+
+pub fn CellFsRuntime.cellFsUtilMkdirAll(rt: CellFsRuntime, ps3_path: str, mode: u32) -> i32 needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return CELL_FS_UTIL_ERROR_INVALID_ARGUMENT }
+    let rc = rt.mkdir(ps3_path, mode)
+    if rc == ps3_core.CELL_EEXIST { ps3_core.CELL_OK } else { rc }
+}
+
+pub fn CellFsRuntime.cellFsUtilGetFileSize(rt: CellFsRuntime, ps3_path: str) -> (i32, u64) needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return (CELL_FS_UTIL_ERROR_INVALID_ARGUMENT, 0u64) }
+    let (rc, st) = rt.stat(ps3_path)
+    if rc != ps3_core.CELL_OK {
+        return (CELL_FS_UTIL_ERROR_NOT_FOUND, 0u64)
+    }
+    (ps3_core.CELL_OK, st.st_size)
+}
+
+pub fn CellFsRuntime.cellFsUtilReadFile(mut rt: CellFsRuntime, ps3_path: str, max_bytes: u64) -> (i32, Vec<u8>) needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return (CELL_FS_UTIL_ERROR_INVALID_ARGUMENT, []) }
+    let (orc, fd) = rt.open(ps3_path, CELL_FS_O_RDONLY, .None)
+    if orc != ps3_core.CELL_OK {
+        return (CELL_FS_UTIL_ERROR_NOT_FOUND, [])
+    }
+    let (rrc, data) = rt.read(fd, max_bytes)
+    let _ = rt.close(fd)
+    if rrc != ps3_core.CELL_OK {
+        return (CELL_FS_UTIL_ERROR_IO, [])
+    }
+    (ps3_core.CELL_OK, data)
+}
+
+pub fn CellFsRuntime.cellFsUtilWriteFile(mut rt: CellFsRuntime, ps3_path: str, data: [u8]) -> (i32, u64) needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return (CELL_FS_UTIL_ERROR_INVALID_ARGUMENT, 0u64) }
+    let (orc, fd) = rt.open(ps3_path, CELL_FS_O_WRONLY | CELL_FS_O_CREAT | CELL_FS_O_TRUNC, .None)
+    if orc != ps3_core.CELL_OK {
+        return (CELL_FS_UTIL_ERROR_IO, 0u64)
+    }
+    let (wrc, n) = rt.write(fd, data)
+    let _ = rt.close(fd)
+    if wrc != ps3_core.CELL_OK {
+        return (CELL_FS_UTIL_ERROR_IO, 0u64)
+    }
+    (ps3_core.CELL_OK, n)
+}
+
+pub fn CellFsRuntime.cellFsUtilCopyFile(mut rt: CellFsRuntime, src_ps3: str, dst_ps3: str) -> i32 needs { std.sys.Fs } {
+    if src_ps3.len() == 0u64 || dst_ps3.len() == 0u64 {
+        return CELL_FS_UTIL_ERROR_INVALID_ARGUMENT
+    }
+    let (src_rc, st) = rt.stat(src_ps3)
+    if src_rc != ps3_core.CELL_OK {
+        return CELL_FS_UTIL_ERROR_NOT_FOUND
+    }
+    let (rrc, data) = rt.cellFsUtilReadFile(src_ps3, st.st_size)
+    if rrc != ps3_core.CELL_OK { return rrc }
+    let (wrc, _n) = rt.cellFsUtilWriteFile(dst_ps3, data.view_of())
+    wrc
+}
+
+pub fn CellFsRuntime.cellFsUtilExists(rt: CellFsRuntime, ps3_path: str) -> bool needs { std.sys.Fs } {
+    if ps3_path.len() == 0u64 { return false }
+    let (rc, _st) = rt.stat(ps3_path)
+    rc == ps3_core.CELL_OK
+}

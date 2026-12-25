@@ -1,0 +1,937 @@
+namespace ps3_hle_font
+
+// ============================================================================
+// Pure-Blood TrueType (sfnt / ttc) Parser & Quadratic Bezier AA Rasterizer
+// Supports: head, hhea, hmtx, maxp, loca, cmap (fmt 0/4/6/12), glyf
+//           (simple + compound), kern (fmt 0).
+// ============================================================================
+
+pub const TTF_VMOVE: u8 = 1u8
+pub const TTF_VLINE: u8 = 2u8
+pub const TTF_VCURVE: u8 = 3u8
+
+@derive(Copy, Eq)
+pub struct TtfVMetrics {
+    pub ascent: i32
+    pub descent: i32
+    pub line_gap: i32
+}
+
+@derive(Copy, Eq)
+pub struct TtfHMetrics {
+    pub advance_width: i32
+    pub left_side_bearing: i32
+}
+
+@derive(Copy, Eq)
+pub struct TtfBox {
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+}
+
+@derive(Copy)
+pub struct TtfVertex {
+    pub kind: u8
+    pub x: f32
+    pub y: f32
+    pub cx: f32
+    pub cy: f32
+}
+
+pub struct TtfBitmap {
+    pub width: i32
+    pub height: i32
+    pub xoff: i32
+    pub yoff: i32
+    pub pixels: Vec<u8>
+}
+
+pub struct TtfFont {
+    pub data: Vec<u8>
+    pub font_start: u64
+    pub loca_off: u64
+    pub head_off: u64
+    pub glyf_off: u64
+    pub hhea_off: u64
+    pub hmtx_off: u64
+    pub cmap_off: u64
+    pub kern_off: u64
+    pub cmap_sub_off: u64
+    pub num_glyphs: u32
+    pub num_hmetrics: u32
+    pub index_to_loc_format: i32
+    pub units_per_em: i32
+    pub ascent: i32
+    pub descent: i32
+    pub line_gap: i32
+}
+
+@overflow(wrap)
+priv fn ttf_u16(d: [u8], off: u64) -> u16 {
+    if off + 2u64 > d.len() { return 0u16 }
+    ps3_core.read_be_u16(d, off)
+}
+
+@overflow(wrap)
+priv fn ttf_i16(d: [u8], off: u64) -> i32 {
+    ttf_u16(d, off).to_i16().to_i32()
+}
+
+@overflow(wrap)
+priv fn ttf_u32(d: [u8], off: u64) -> u32 {
+    if off + 4u64 > d.len() { return 0u32 }
+    ps3_core.read_be_u32(d, off)
+}
+
+@overflow(wrap)
+priv fn ttf_tag_eq(d: [u8], off: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> bool {
+    if off + 4u64 > d.len() { return false }
+    d[off] == t0 && d[off + 1u64] == t1 && d[off + 2u64] == t2 && d[off + 3u64] == t3
+}
+
+@overflow(wrap)
+priv fn ttf_find_table(d: [u8], font_start: u64, t0: u8, t1: u8, t2: u8, t3: u8) -> u64 {
+    if font_start + 12u64 > d.len() { return 0u64 }
+    let num_tables = ttf_u16(d, font_start + 4u64).to_u64()
+    let dir = font_start + 12u64
+    for i in 0u64..num_tables {
+        let rec = dir + i * 16u64
+        if rec + 16u64 > d.len() { return 0u64 }
+        if ttf_tag_eq(d, rec, t0, t1, t2, t3) {
+            return ttf_u32(d, rec + 8u64).to_u64()
+        }
+    }
+    0u64
+}
+
+@overflow(wrap)
+pub fn ttf_font_offset_for_index(data: [u8], index: u32) -> Option<u64> {
+    if data.len() < 12u64 { return .None }
+    let tag = ttf_u32(data, 0u64)
+    // Single TTF/OTF: 0x00010000, 'true' (0x74727565), 'OTTO' (0x4F54544F)
+    if tag == 0x00010000u32 || tag == 0x74727565u32 || tag == 0x4F54544Fu32 {
+        if index == 0u32 { return .Some(0u64) }
+        return .None
+    }
+    // TrueType Collection 'ttcf'
+    if tag == 0x74746366u32 {
+        let num_fonts = ttf_u32(data, 8u64)
+        if index >= num_fonts { return .None }
+        let entry = 12u64 + index.to_u64() * 4u64
+        if entry + 4u64 > data.len() { return .None }
+        return .Some(ttf_u32(data, entry).to_u64())
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn ttf_select_cmap_subtable(d: [u8], cmap_off: u64) -> u64 {
+    if cmap_off == 0u64 || cmap_off + 4u64 > d.len() { return 0u64 }
+    let num_tables = ttf_u16(d, cmap_off + 2u64).to_u64()
+    let best_off: u64 = 0u64
+    let best_score: i32 = -1i32
+    for i in 0u64..num_tables {
+        let rec = cmap_off + 4u64 + i * 8u64
+        if rec + 8u64 > d.len() { break }
+        let plat = ttf_u16(d, rec)
+        let enc = ttf_u16(d, rec + 2u64)
+        let sub_rel = ttf_u32(d, rec + 4u64).to_u64()
+        let sub = cmap_off + sub_rel
+        if sub + 4u64 > d.len() { continue }
+        let fmt = ttf_u16(d, sub)
+        if fmt != 0u16 && fmt != 4u16 && fmt != 6u16 && fmt != 12u16 { continue }
+        let score: i32 = if plat == 3u16 && enc == 10u16 {
+            100i32
+        } else if plat == 0u16 && enc == 4u16 {
+            95i32
+        } else if plat == 0u16 && enc == 3u16 {
+            90i32
+        } else if plat == 3u16 && enc == 1u16 {
+            85i32
+        } else if plat == 0u16 {
+            70i32
+        } else if plat == 1u16 && enc == 0u16 {
+            40i32
+        } else {
+            10i32
+        }
+        if score > best_score {
+            best_score = score
+            best_off = sub
+        }
+    }
+    best_off
+}
+
+@overflow(wrap)
+pub fn TtfFont.parse(src: [u8], font_index: u32) -> Option<TtfFont> {
+    let .Some(font_start) = ttf_font_offset_for_index(src, font_index) else {
+        return .None
+    }
+    let head = ttf_find_table(src, font_start, 0x68u8, 0x65u8, 0x61u8, 0x64u8) // "head"
+    let hhea = ttf_find_table(src, font_start, 0x68u8, 0x68u8, 0x65u8, 0x61u8) // "hhea"
+    let hmtx = ttf_find_table(src, font_start, 0x68u8, 0x6Du8, 0x74u8, 0x78u8) // "hmtx"
+    let maxp = ttf_find_table(src, font_start, 0x6Du8, 0x61u8, 0x78u8, 0x70u8) // "maxp"
+    let loca = ttf_find_table(src, font_start, 0x6Cu8, 0x6Fu8, 0x63u8, 0x61u8) // "loca"
+    let cmap = ttf_find_table(src, font_start, 0x63u8, 0x6Du8, 0x61u8, 0x70u8) // "cmap"
+    let glyf = ttf_find_table(src, font_start, 0x67u8, 0x6Cu8, 0x79u8, 0x66u8) // "glyf"
+    let kern = ttf_find_table(src, font_start, 0x6Bu8, 0x65u8, 0x72u8, 0x6Eu8) // "kern"
+
+    if head == 0u64 || hhea == 0u64 || hmtx == 0u64 || maxp == 0u64 || cmap == 0u64 {
+        return .None
+    }
+    if head + 52u64 > src.len() || hhea + 36u64 > src.len() || maxp + 6u64 > src.len() {
+        return .None
+    }
+
+    let units_per_em = ttf_u16(src, head + 18u64).to_i32()
+    if units_per_em <= 0i32 { return .None }
+    let idx_fmt = ttf_i16(src, head + 50u64)
+    let ascent = ttf_i16(src, hhea + 4u64)
+    let descent = ttf_i16(src, hhea + 6u64)
+    let line_gap = ttf_i16(src, hhea + 8u64)
+    let num_hmetrics = ttf_u16(src, hhea + 34u64).to_u32()
+    let num_glyphs = ttf_u16(src, maxp + 4u64).to_u32()
+    let cmap_sub = ttf_select_cmap_subtable(src, cmap)
+    if cmap_sub == 0u64 { return .None }
+
+    let copy = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() {
+        copy.push(src[i])
+    }
+
+    .Some(TtfFont {
+        data: copy,
+        font_start,
+        loca_off: loca,
+        head_off: head,
+        glyf_off: glyf,
+        hhea_off: hhea,
+        hmtx_off: hmtx,
+        cmap_off: cmap,
+        kern_off: kern,
+        cmap_sub_off: cmap_sub,
+        num_glyphs,
+        num_hmetrics,
+        index_to_loc_format: idx_fmt,
+        units_per_em,
+        ascent,
+        descent,
+        line_gap,
+    })
+}
+
+pub fn TtfFont.scale_for_pixel_height(font: TtfFont, pixel_height: f32) -> f32 {
+    let fheight = (font.ascent - font.descent).to_f32()
+    if fheight <= 0.0f32 {
+        return pixel_height / font.units_per_em.to_f32()
+    }
+    pixel_height / fheight
+}
+
+pub fn TtfFont.scale_for_em(font: TtfFont, pixel_em: f32) -> f32 {
+    pixel_em / font.units_per_em.to_f32()
+}
+
+pub fn TtfFont.get_vmetrics(font: TtfFont) -> TtfVMetrics {
+    TtfVMetrics { ascent: font.ascent, descent: font.descent, line_gap: font.line_gap }
+}
+
+@overflow(wrap)
+pub fn TtfFont.find_glyph_index(font: TtfFont, codepoint: u32) -> u32 {
+    let d = font.data.view_of()
+    let sub = font.cmap_sub_off
+    if sub == 0u64 || sub + 4u64 > d.len() { return 0u32 }
+    let fmt = ttf_u16(d, sub)
+
+    if fmt == 0u16 {
+        // Apple byte encoding
+        if codepoint < 256u32 && sub + 6u64 + codepoint.to_u64() < d.len() {
+            return d[sub + 6u64 + codepoint.to_u64()].to_u32()
+        }
+        return 0u32
+    }
+
+    if fmt == 6u16 {
+        // Trimmed table mapping
+        let first = ttf_u16(d, sub + 6u64).to_u32()
+        let count = ttf_u16(d, sub + 8u64).to_u32()
+        if codepoint >= first && codepoint < first + count {
+            let off = sub + 10u64 + (codepoint - first).to_u64() * 2u64
+            return ttf_u16(d, off).to_u32()
+        }
+        return 0u32
+    }
+
+    if fmt == 4u16 {
+        // Segment mapping to delta values (BMP)
+        if codepoint > 0xFFFFu32 { return 0u32 }
+        let seg_count_x2 = ttf_u16(d, sub + 6u64).to_u64()
+        let seg_count = seg_count_x2 >> 1u64
+        let end_count_off = sub + 14u64
+        let start_count_off = end_count_off + seg_count_x2 + 2u64
+        let id_delta_off = start_count_off + seg_count_x2
+        let id_range_off = id_delta_off + seg_count_x2
+        if id_range_off + seg_count_x2 > d.len() { return 0u32 }
+
+        let cp = codepoint.to_u16()
+        for i in 0u64..seg_count {
+            let end_c = ttf_u16(d, end_count_off + i * 2u64)
+            if cp <= end_c {
+                let start_c = ttf_u16(d, start_count_off + i * 2u64)
+                if cp < start_c { return 0u32 }
+                let range_val = ttf_u16(d, id_range_off + i * 2u64).to_u64()
+                let delta = ttf_i16(d, id_delta_off + i * 2u64)
+                if range_val == 0u64 {
+                    return ((codepoint.to_i32() + delta) & 0xFFFFi32).to_u32()
+                }
+                let glyph_off = id_range_off + i * 2u64 + range_val + (cp - start_c).to_u64() * 2u64
+                if glyph_off + 2u64 > d.len() { return 0u32 }
+                let gid = ttf_u16(d, glyph_off).to_u32()
+                if gid == 0u32 { return 0u32 }
+                return ((gid.to_i32() + delta) & 0xFFFFi32).to_u32()
+            }
+        }
+        return 0u32
+    }
+
+    if fmt == 12u16 {
+        // Segmented coverage (full Unicode)
+        if sub + 16u64 > d.len() { return 0u32 }
+        let num_groups = ttf_u32(d, sub + 12u64).to_u64()
+        let base = sub + 16u64
+        let lo: u64 = 0u64
+        let hi: u64 = num_groups
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1u64)
+            let g_off = base + mid * 12u64
+            if g_off + 12u64 > d.len() { return 0u32 }
+            let start_c = ttf_u32(d, g_off)
+            let end_c = ttf_u32(d, g_off + 4u64)
+            if codepoint < start_c {
+                hi = mid
+            } else if codepoint > end_c {
+                lo = mid + 1u64
+            } else {
+                let start_g = ttf_u32(d, g_off + 8u64)
+                return start_g + (codepoint - start_c)
+            }
+        }
+        return 0u32
+    }
+
+    0u32
+}
+
+@overflow(wrap)
+pub fn TtfFont.get_glyph_hmetrics(font: TtfFont, glyph_idx: u32) -> TtfHMetrics {
+    let d = font.data.view_of()
+    if font.num_hmetrics == 0u32 {
+        return TtfHMetrics { advance_width: 0i32, left_side_bearing: 0i32 }
+    }
+    if glyph_idx < font.num_hmetrics {
+        let off = font.hmtx_off + glyph_idx.to_u64() * 4u64
+        return TtfHMetrics {
+            advance_width: ttf_u16(d, off).to_i32(),
+            left_side_bearing: ttf_i16(d, off + 2u64),
+        }
+    }
+    let adv_off = font.hmtx_off + (font.num_hmetrics - 1u32).to_u64() * 4u64
+    let lsb_off = font.hmtx_off + font.num_hmetrics.to_u64() * 4u64 + (glyph_idx - font.num_hmetrics).to_u64() * 2u64
+    TtfHMetrics {
+        advance_width: ttf_u16(d, adv_off).to_i32(),
+        left_side_bearing: ttf_i16(d, lsb_off),
+    }
+}
+
+@overflow(wrap)
+pub fn TtfFont.get_glyph_kern_advance(font: TtfFont, g1: u32, g2: u32) -> i32 {
+    if font.kern_off == 0u64 { return 0i32 }
+    let d = font.data.view_of()
+    let k = font.kern_off
+    if k + 18u64 > d.len() { return 0i32 }
+    let num_tables = ttf_u16(d, k + 2u64)
+    if num_tables == 0u16 { return 0i32 }
+    // Subtable 0 header: version(2), length(2), coverage(2)
+    let cov = ttf_u16(d, k + 8u64)
+    // Require format 0 (high byte 0) and horizontal (bit 0 = 1)
+    if (cov & 0xFF01u16) != 0x0001u16 { return 0i32 }
+    let n_pairs = ttf_u16(d, k + 10u64).to_u64()
+    let needle = (g1 << 16u32) | (g2 & 0xFFFFu32)
+    let base = k + 18u64
+    let lo: u64 = 0u64
+    let hi: u64 = n_pairs
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let off = base + mid * 6u64
+        if off + 6u64 > d.len() { return 0i32 }
+        let pair = ttf_u32(d, off)
+        if needle < pair {
+            hi = mid
+        } else if needle > pair {
+            lo = mid + 1u64
+        } else {
+            return ttf_i16(d, off + 4u64)
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn ttf_glyph_offset(d: [u8], font: TtfFont, glyph_idx: u32) -> Option<u64> {
+    if font.glyf_off == 0u64 || font.loca_off == 0u64 { return .None }
+    if glyph_idx >= font.num_glyphs { return .None }
+    let g1: u64 = 0u64
+    let g2: u64 = 0u64
+    if font.index_to_loc_format == 0i32 {
+        let off = font.loca_off + glyph_idx.to_u64() * 2u64
+        if off + 4u64 > d.len() { return .None }
+        g1 = ttf_u16(d, off).to_u64() * 2u64
+        g2 = ttf_u16(d, off + 2u64).to_u64() * 2u64
+    } else {
+        let off = font.loca_off + glyph_idx.to_u64() * 4u64
+        if off + 8u64 > d.len() { return .None }
+        g1 = ttf_u32(d, off).to_u64()
+        g2 = ttf_u32(d, off + 4u64).to_u64()
+    }
+    if g1 == g2 { return .None } // empty glyph (e.g. space)
+    let abs_off = font.glyf_off + g1
+    if abs_off + 10u64 > d.len() { return .None }
+    .Some(abs_off)
+}
+
+@overflow(wrap)
+pub fn TtfFont.get_glyph_box(font: TtfFont, glyph_idx: u32) -> Option<TtfBox> {
+    let d = font.data.view_of()
+    let .Some(g) = ttf_glyph_offset(d, font, glyph_idx) else {
+        return .None
+    }
+    .Some(TtfBox {
+        x0: ttf_i16(d, g + 2u64),
+        y0: ttf_i16(d, g + 4u64),
+        x1: ttf_i16(d, g + 6u64),
+        y1: ttf_i16(d, g + 8u64),
+    })
+}
+
+pub fn TtfFont.get_glyph_bitmap_box(font: TtfFont, glyph_idx: u32, scale_x: f32, scale_y: f32) -> TtfBox {
+    let .Some(b) = font.get_glyph_box(glyph_idx) else {
+        return TtfBox { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 }
+    }
+    // Font Y axis is up, bitmap Y axis is down (matches stb_truetype)
+    let ix0 = std.f32.floor(b.x0.to_f32() * scale_x).to_i32()
+    let iy0 = std.f32.floor((-b.y1).to_f32() * scale_y).to_i32()
+    let ix1 = std.f32.ceil(b.x1.to_f32() * scale_x).to_i32()
+    let iy1 = std.f32.ceil((-b.y0).to_f32() * scale_y).to_i32()
+    TtfBox { x0: ix0, y0: iy0, x1: ix1, y1: iy1 }
+}
+
+priv fn push_curve_or_line(mut verts: Vec<TtfVertex>, x: f32, y: f32, cx: f32, cy: f32, was_off: bool) {
+    if was_off {
+        verts.push(TtfVertex { kind: TTF_VCURVE, x, y, cx, cy })
+    } else {
+        verts.push(TtfVertex { kind: TTF_VLINE, x, y, cx: 0.0f32, cy: 0.0f32 })
+    }
+}
+
+@overflow(wrap)
+priv fn ttf_close_contour(mut verts: Vec<TtfVertex>, sx: f32, sy: f32, scx: f32, scy: f32, cx: f32, cy: f32, start_off: bool, was_off: bool) {
+    if start_off {
+        if was_off {
+            verts.push(TtfVertex {
+                kind: TTF_VCURVE,
+                x: (cx + scx) * 0.5f32,
+                y: (cy + scy) * 0.5f32,
+                cx,
+                cy,
+            })
+        }
+        verts.push(TtfVertex { kind: TTF_VCURVE, x: sx, y: sy, cx: scx, cy: scy })
+    } else {
+        if was_off {
+            verts.push(TtfVertex { kind: TTF_VCURVE, x: sx, y: sy, cx, cy })
+        } else {
+            verts.push(TtfVertex { kind: TTF_VLINE, x: sx, y: sy, cx: 0.0f32, cy: 0.0f32 })
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ttf_append_glyph_shape(d: [u8], font: TtfFont, glyph_idx: u32, m0: f32, m1: f32, m2: f32, m3: f32, tx: f32, ty: f32, depth: i32, mut out: Vec<TtfVertex>) {
+    if depth > 8i32 { return }
+    let .Some(g) = ttf_glyph_offset(d, font, glyph_idx) else { return }
+    let num_contours = ttf_i16(d, g)
+
+    if num_contours > 0i32 {
+        let nc = num_contours.to_u64()
+        let end_pts_off = g + 10u64
+        if end_pts_off + nc * 2u64 + 2u64 > d.len() { return }
+        let last_end = ttf_u16(d, end_pts_off + (nc - 1u64) * 2u64).to_u64()
+        let n_pts = last_end + 1u64
+        let ins_len = ttf_u16(d, end_pts_off + nc * 2u64).to_u64()
+        let pos = end_pts_off + nc * 2u64 + 2u64 + ins_len
+        if pos > d.len() { return }
+
+        // Unpack flags
+        let flags = Vec.with_capacity<u8>(n_pts)
+        let flag_count: u64 = 0u64
+        let cur_flag: u8 = 0u8
+        while flags.len() < n_pts {
+            if flag_count == 0u64 {
+                if pos >= d.len() { return }
+                cur_flag = d[pos]
+                pos = pos + 1u64
+                if (cur_flag & 0x08u8) != 0u8 {
+                    if pos >= d.len() { return }
+                    flag_count = d[pos].to_u64()
+                    pos = pos + 1u64
+                }
+            } else {
+                flag_count = flag_count - 1u64
+            }
+            flags.push(cur_flag)
+        }
+
+        // Decode X coordinates (delta encoded)
+        let xs = Vec.with_capacity<i32>(n_pts)
+        let cur_x: i32 = 0i32
+        for i in 0u64..n_pts {
+            let fl = flags[i]
+            if (fl & 0x02u8) != 0u8 {
+                if pos >= d.len() { return }
+                let dx = d[pos].to_i32()
+                pos = pos + 1u64
+                if (fl & 0x10u8) != 0u8 { cur_x = cur_x + dx } else { cur_x = cur_x - dx }
+            } else if (fl & 0x10u8) == 0u8 {
+                if pos + 2u64 > d.len() { return }
+                cur_x = cur_x + ttf_i16(d, pos)
+                pos = pos + 2u64
+            }
+            xs.push(cur_x)
+        }
+
+        // Decode Y coordinates (delta encoded)
+        let ys = Vec.with_capacity<i32>(n_pts)
+        let cur_y: i32 = 0i32
+        for i in 0u64..n_pts {
+            let fl = flags[i]
+            if (fl & 0x04u8) != 0u8 {
+                if pos >= d.len() { return }
+                let dy = d[pos].to_i32()
+                pos = pos + 1u64
+                if (fl & 0x20u8) != 0u8 { cur_y = cur_y + dy } else { cur_y = cur_y - dy }
+            } else if (fl & 0x20u8) == 0u8 {
+                if pos + 2u64 > d.len() { return }
+                cur_y = cur_y + ttf_i16(d, pos)
+                pos = pos + 2u64
+            }
+            ys.push(cur_y)
+        }
+
+        // Convert each contour to VMOVE / VLINE / VCURVE vertices
+        let contour_start: u64 = 0u64
+        for c in 0u64..nc {
+            let contour_end = ttf_u16(d, end_pts_off + c * 2u64).to_u64()
+            if contour_end >= n_pts || contour_end < contour_start { break }
+
+            let fl0 = flags[contour_start]
+            let x0r = xs[contour_start].to_f32()
+            let y0r = ys[contour_start].to_f32()
+            let px0 = m0 * x0r + m2 * y0r + tx
+            let py0 = m1 * x0r + m3 * y0r + ty
+
+            let start_off = (fl0 & 1u8) == 0u8
+            let was_off = false
+            let cx: f32 = 0.0f32
+            let cy: f32 = 0.0f32
+            let sx = px0
+            let sy = py0
+            let scx: f32 = 0.0f32
+            let scy: f32 = 0.0f32
+            let first_idx = contour_start + 1u64
+
+            if start_off {
+                scx = px0
+                scy = py0
+                if contour_start < contour_end {
+                    let fln = flags[contour_end]
+                    let xnr = xs[contour_end].to_f32()
+                    let ynr = ys[contour_end].to_f32()
+                    let pxn = m0 * xnr + m2 * ynr + tx
+                    let pyn = m1 * xnr + m3 * ynr + ty
+                    if (fln & 1u8) != 0u8 {
+                        sx = pxn
+                        sy = pyn
+                    } else {
+                        sx = (px0 + pxn) * 0.5f32
+                        sy = (py0 + pyn) * 0.5f32
+                    }
+                }
+            }
+            out.push(TtfVertex { kind: TTF_VMOVE, x: sx, y: sy, cx: 0.0f32, cy: 0.0f32 })
+
+            for p in first_idx..=contour_end {
+                let fl = flags[p]
+                let xr = xs[p].to_f32()
+                let yr = ys[p].to_f32()
+                let px = m0 * xr + m2 * yr + tx
+                let py = m1 * xr + m3 * yr + ty
+                if (fl & 1u8) == 0u8 {
+                    if was_off {
+                        let mx = (cx + px) * 0.5f32
+                        let my = (cy + py) * 0.5f32
+                        out.push(TtfVertex { kind: TTF_VCURVE, x: mx, y: my, cx, cy })
+                    }
+                    cx = px
+                    cy = py
+                    was_off = true
+                } else {
+                    push_curve_or_line(mut out, px, py, cx, cy, was_off)
+                    was_off = false
+                }
+            }
+            ttf_close_contour(mut out, sx, sy, scx, scy, cx, cy, start_off, was_off)
+            contour_start = contour_end + 1u64
+        }
+        return
+    }
+
+    if num_contours == -1i32 {
+        // Compound glyph
+        let comp = g + 10u64
+        let more = true
+        while more {
+            if comp + 4u64 > d.len() { return }
+            let fl = ttf_u16(d, comp)
+            let sub_gid = ttf_u16(d, comp + 2u64).to_u32()
+            comp = comp + 4u64
+
+            let arg1: i32 = 0i32
+            let arg2: i32 = 0i32
+            if (fl & 0x01u16) != 0u16 {
+                if comp + 4u64 > d.len() { return }
+                arg1 = ttf_i16(d, comp)
+                arg2 = ttf_i16(d, comp + 2u64)
+                comp = comp + 4u64
+            } else {
+                if comp + 2u64 > d.len() { return }
+                arg1 = d[comp].to_i8().to_i32()
+                arg2 = d[comp + 1u64].to_i8().to_i32()
+                comp = comp + 2u64
+            }
+
+            let c0: f32 = 1.0f32
+            let c1: f32 = 0.0f32
+            let c2: f32 = 0.0f32
+            let c3: f32 = 1.0f32
+            if (fl & 0x08u16) != 0u16 {
+                // WE_HAVE_A_SCALE
+                let s = ttf_i16(d, comp).to_f32() / 16384.0f32
+                comp = comp + 2u64
+                c0 = s
+                c3 = s
+            } else if (fl & 0x40u16) != 0u16 {
+                // WE_HAVE_AN_X_AND_Y_SCALE
+                c0 = ttf_i16(d, comp).to_f32() / 16384.0f32
+                c3 = ttf_i16(d, comp + 2u64).to_f32() / 16384.0f32
+                comp = comp + 4u64
+            } else if (fl & 0x80u16) != 0u16 {
+                // WE_HAVE_A_TWO_BY_TWO
+                c0 = ttf_i16(d, comp).to_f32() / 16384.0f32
+                c1 = ttf_i16(d, comp + 2u64).to_f32() / 16384.0f32
+                c2 = ttf_i16(d, comp + 4u64).to_f32() / 16384.0f32
+                c3 = ttf_i16(d, comp + 6u64).to_f32() / 16384.0f32
+                comp = comp + 8u64
+            }
+
+            let ctx: f32 = 0.0f32
+            let cty: f32 = 0.0f32
+            if (fl & 0x02u16) != 0u16 {
+                ctx = arg1.to_f32()
+                cty = arg2.to_f32()
+            }
+
+            // Compose parent matrix M with component matrix C
+            let nm0 = m0 * c0 + m2 * c1
+            let nm1 = m1 * c0 + m3 * c1
+            let nm2 = m0 * c2 + m2 * c3
+            let nm3 = m1 * c2 + m3 * c3
+            let ntx = m0 * ctx + m2 * cty + tx
+            let nty = m1 * ctx + m3 * cty + ty
+
+            ttf_append_glyph_shape(d, font, sub_gid, nm0, nm1, nm2, nm3, ntx, nty, depth + 1i32, mut out)
+            more = (fl & 0x20u16) != 0u16
+        }
+    }
+}
+
+pub fn TtfFont.get_glyph_shape(font: TtfFont, glyph_idx: u32) -> Vec<TtfVertex> {
+    let out: Vec<TtfVertex> = []
+    let d = font.data.view_of()
+    ttf_append_glyph_shape(d, font, glyph_idx, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0i32, mut out)
+    out
+}
+
+// ============================================================================
+// Quadratic Bezier Flattening + Analytic 4x-Vertical Scanline AA Rasterizer
+// ============================================================================
+
+@derive(Copy)
+priv struct SegEdge {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+}
+
+@derive(Copy)
+priv struct QuadTask {
+    x0: f32
+    y0: f32
+    cx: f32
+    cy: f32
+    x1: f32
+    y1: f32
+    depth: i32
+}
+
+@derive(Copy)
+priv struct Crossing {
+    x: f32
+    dir: i32
+}
+
+priv fn flatten_quad(x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, flat_sq: f32, mut edges: Vec<SegEdge>) {
+    let stack: Vec<QuadTask> = []
+    stack.push(QuadTask { x0, y0, cx, cy, x1, y1, depth: 0i32 })
+    while stack.len() > 0u64 {
+        let .Ok(t) = try stack.pop() else { break }
+        let mx = (t.x0 + 2.0f32 * t.cx + t.x1) * 0.25f32
+        let my = (t.y0 + 2.0f32 * t.cy + t.y1) * 0.25f32
+        let dx = (t.x0 + t.x1) * 0.5f32 - mx
+        let dy = (t.y0 + t.y1) * 0.5f32 - my
+        let err_sq = dx * dx + dy * dy
+        if err_sq <= flat_sq || t.depth >= 10i32 {
+            if t.y0 != t.y1 {
+                edges.push(SegEdge { x0: t.x0, y0: t.y0, x1: t.x1, y1: t.y1 })
+            }
+        } else {
+            let ax = (t.x0 + t.cx) * 0.5f32
+            let ay = (t.y0 + t.cy) * 0.5f32
+            let bx = (t.cx + t.x1) * 0.5f32
+            let by = (t.cy + t.y1) * 0.5f32
+            let px = (ax + bx) * 0.5f32
+            let py = (ay + by) * 0.5f32
+            stack.push(QuadTask { x0: px, y0: py, cx: bx, cy: by, x1: t.x1, y1: t.y1, depth: t.depth + 1i32 })
+            stack.push(QuadTask { x0: t.x0, y0: t.y0, cx: ax, cy: ay, x1: px, y1: py, depth: t.depth + 1i32 })
+        }
+    }
+}
+
+/// Rasterize vector vertices (in font units or arbitrary space) into an 8-bit
+/// alpha buffer of size (w * h) using nonzero winding and 4x vertical subpixel
+/// analytic horizontal coverage.
+pub fn rasterize_vertices_aa(
+    verts: [TtfVertex],
+    scale_x: f32,
+    scale_y: f32,
+    x_off: f32,
+    y_off: f32,
+    slant: f32,
+    flip_y: bool,
+    w: i32,
+    h: i32,
+    mut out: Vec<u8>,
+) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let total = w.to_u64() * h.to_u64()
+    while out.len() < total {
+        out.push(0u8)
+    }
+
+    let y_sign: f32 = if flip_y { -1.0f32 } else { 1.0f32 }
+    let edges: Vec<SegEdge> = []
+    let flat_sq: f32 = 0.35f32 * 0.35f32
+
+    let sx: f32 = 0.0f32
+    let sy: f32 = 0.0f32
+    let cx: f32 = 0.0f32
+    let cy: f32 = 0.0f32
+    let have_start = false
+
+    for i in 0u64..verts.len() {
+        let v = verts[i]
+        let raw_y = v.y * y_sign * scale_y
+        let py = raw_y - y_off
+        let px = v.x * scale_x + slant * (-raw_y) - x_off
+
+        if v.kind == TTF_VMOVE {
+            if have_start && cy != sy {
+                edges.push(SegEdge { x0: cx, y0: cy, x1: sx, y1: sy })
+            }
+            sx = px
+            sy = py
+            cx = px
+            cy = py
+            have_start = true
+        } else if v.kind == TTF_VLINE {
+            if cy != py {
+                edges.push(SegEdge { x0: cx, y0: cy, x1: px, y1: py })
+            }
+            cx = px
+            cy = py
+        } else if v.kind == TTF_VCURVE {
+            let rcy = v.cy * y_sign * scale_y
+            let pcy = rcy - y_off
+            let pcx = v.cx * scale_x + slant * (-rcy) - x_off
+            flatten_quad(cx, cy, pcx, pcy, px, py, flat_sq, mut edges)
+            cx = px
+            cy = py
+        }
+    }
+    if have_start && cy != sy {
+        edges.push(SegEdge { x0: cx, y0: cy, x1: sx, y1: sy })
+    }
+
+    if edges.len() == 0u64 { return }
+
+    let row_cov = Vec.with_capacity<f32>(w.to_u64())
+    for _x in 0i32..w {
+        row_cov.push(0.0f32)
+    }
+    let crossings: Vec<Crossing> = []
+    let w_f = w.to_f32()
+
+    for py in 0i32..h {
+        for x in 0i32..w {
+            row_cov[x.to_u64()] = 0.0f32
+        }
+        // 4 vertical sub-scanlines per pixel row
+        for sub in 0i32..4i32 {
+            let scan_y = py.to_f32() + (sub.to_f32() + 0.5f32) * 0.25f32
+            crossings.truncate(0u64)
+
+            for ei in 0u64..edges.len() {
+                let e = edges[ei]
+                let down = e.y0 <= scan_y && e.y1 > scan_y
+                let up = e.y1 <= scan_y && e.y0 > scan_y
+                if down || up {
+                    let t = (scan_y - e.y0) / (e.y1 - e.y0)
+                    let xc = e.x0 + t * (e.x1 - e.x0)
+                    let dir: i32 = if down { 1i32 } else { -1i32 }
+                    crossings.push(Crossing { x: xc, dir })
+                }
+            }
+
+            // Insertion sort crossings by x
+            let nc = crossings.len()
+            for a in 1u64..nc {
+                let key = crossings[a]
+                let b = a
+                while b > 0u64 && crossings[b - 1u64].x > key.x {
+                    crossings[b] = crossings[b - 1u64]
+                    b = b - 1u64
+                }
+                crossings[b] = key
+            }
+
+            // Nonzero winding span integration
+            let winding: i32 = 0i32
+            let span_start: f32 = 0.0f32
+            for ci in 0u64..nc {
+                let cr = crossings[ci]
+                let prev_w = winding
+                winding = winding + cr.dir
+                if prev_w == 0i32 && winding != 0i32 {
+                    span_start = cr.x
+                } else if prev_w != 0i32 && winding == 0i32 {
+                    let x0 = std.f32.clamp(span_start, 0.0f32, w_f)
+                    let x1 = std.f32.clamp(cr.x, 0.0f32, w_f)
+                    if x1 > x0 {
+                        let ix0 = std.f32.floor(x0).to_i32()
+                        let ix1 = std.f32.floor(x1).to_i32()
+                        let px = ix0
+                        while px <= ix1 && px < w {
+                            let pl = px.to_f32()
+                            let pr = pl + 1.0f32
+                            let lo = if x0 > pl { x0 } else { pl }
+                            let hi = if x1 < pr { x1 } else { pr }
+                            if hi > lo {
+                                row_cov[px.to_u64()] = row_cov[px.to_u64()] + (hi - lo) * 0.25f32
+                            }
+                            px = px + 1i32
+                        }
+                    }
+                }
+            }
+        }
+
+        let row_base = py.to_u64() * w.to_u64()
+        for px in 0i32..w {
+            let cov = std.f32.clamp(row_cov[px.to_u64()] * 255.0f32, 0.0f32, 255.0f32)
+            out[row_base + px.to_u64()] = std.f32.round(cov).to_i32().to_u8()
+        }
+    }
+}
+
+/// Optional horizontal dilation pass to emulate synthetic bold (`effect_weight > 0`).
+priv fn dilate_alpha_horizontal(src: [u8], w: i32, h: i32, weight: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    let strength = std.f32.clamp(weight, 0.0f32, 1.0f32)
+    for y in 0i32..h {
+        let base = y.to_u64() * w.to_u64()
+        for x in 0i32..w {
+            let cur = src[base + x.to_u64()].to_f32()
+            let prev = if x > 0i32 { src[base + (x - 1i32).to_u64()].to_f32() } else { 0.0f32 }
+            let boosted = std.f32.max(cur, cur + prev * strength * 0.75f32)
+            out.push(std.f32.round(std.f32.clamp(boosted, 0.0f32, 255.0f32)).to_i32().to_u8())
+        }
+    }
+    out
+}
+
+pub fn TtfFont.rasterize_glyph(
+    font: TtfFont,
+    glyph_idx: u32,
+    scale_x: f32,
+    scale_y: f32,
+    slant: f32,
+    weight: f32,
+) -> TtfBitmap {
+    let bx = font.get_glyph_bitmap_box(glyph_idx, scale_x, scale_y)
+    let w = bx.x1 - bx.x0
+    let h = bx.y1 - bx.y0
+    if w <= 0i32 || h <= 0i32 {
+        return TtfBitmap { width: 0i32, height: 0i32, xoff: bx.x0, yoff: bx.y0, pixels: [] }
+    }
+    let extra_x: i32 = if slant != 0.0f32 {
+        std.f32.ceil(std.f32.abs(slant) * h.to_f32()).to_i32()
+    } else {
+        0i32
+    }
+    let pad_w = w + extra_x
+    let verts = font.get_glyph_shape(glyph_idx)
+    let pixels = Vec.with_capacity<u8>(pad_w.to_u64() * h.to_u64())
+    for _i in 0u64..(pad_w.to_u64() * h.to_u64()) {
+        pixels.push(0u8)
+    }
+    rasterize_vertices_aa(
+        verts.view_of(),
+        scale_x,
+        scale_y,
+        bx.x0.to_f32(),
+        bx.y0.to_f32(),
+        slant,
+        true,
+        pad_w,
+        h,
+        mut pixels,
+    )
+    if weight > 0.0f32 {
+        let bold = dilate_alpha_horizontal(pixels.view_of(), pad_w, h, weight)
+        return TtfBitmap { width: pad_w, height: h, xoff: bx.x0, yoff: bx.y0, pixels: bold }
+    }
+    TtfBitmap { width: pad_w, height: h, xoff: bx.x0, yoff: bx.y0, pixels }
+}

@@ -1,0 +1,421 @@
+namespace infamous_game
+
+// ============================================================================
+// Pure-Blood inFamous SPU Workload & WWS Jobmod Manifest Registry
+// Ported from:
+//   - infamous-recomp/spu/spu_workloads.c (9 SPU images, 18 FNV-1a-64 hashes)
+//   - infamous-recomp/spu/jobmods_register.c (21 WWS jobmods, IDs 200..220)
+//   - infamous-recomp/spu/jobmods_manifest.json
+//   - infamous-recomp/spu/jobmods_extra_map.json
+// ============================================================================
+
+pub const SPU_WORKLOAD_IMAGE_COUNT: u64 = 9u64
+pub const SPU_WORKLOAD_HASH_COUNT: u64 = 18u64
+pub const SPU_JOBMOD_COUNT: u64 = 21u64
+pub const SPU_JOBMOD_BASE_LS: u32 = 16384u32
+pub const SPU_JOBMOD_WORLD_CULL_ID: i32 = 205
+pub const SPU_LOD_TABLE_LS_MAGIC: u32 = 0x4C4F4431u32
+
+@derive(Copy, Eq)
+pub enum SpuWorkloadKind {
+    PmWwsJob
+    EngineImage
+    WorldCullLodJob
+    WwsJobGeneric
+}
+
+pub struct SpuWorkloadEntry {
+    pub hash: u64
+    pub image_id: i32
+    pub entry_pc: u32
+    pub name: str
+    pub is_text_hash: bool
+    pub kind: SpuWorkloadKind
+}
+
+pub struct JobmodEntry {
+    pub image_id: i32
+    pub name: str
+    pub base: u32
+    pub entry: u32
+    pub entry_off: u32
+    pub size: u32
+    pub funcs: u32
+    pub unsupported: u32
+    pub sig: [u8; 16]
+    pub extra_offsets: Vec<u32>
+}
+
+pub struct SpuDispatchResult {
+    pub matched: bool
+    pub image_id: i32
+    pub entry_pc: u32
+    pub name: str
+    pub stop_code: u32
+    pub runs: u64
+    pub lod_factor_applied: f32
+}
+
+pub struct SpuWorkloadRegistry {
+    pub workloads: Vec<SpuWorkloadEntry>
+    pub jobmods: Vec<JobmodEntry>
+    pub workload_runs: u64
+    pub jobmod_runs: u64
+    pub active_image_id: i32
+}
+
+pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
+    SpuWorkloadRegistry {
+        workloads: [],
+        jobmods: [],
+        workload_runs: 0u64,
+        jobmod_runs: 0u64,
+        active_image_id: 0,
+    }
+}
+
+priv fn add_wl(
+    mut r: SpuWorkloadRegistry,
+    hash: u64,
+    image_id: i32,
+    entry_pc: u32,
+    name: str,
+    is_text_hash: bool,
+    kind: SpuWorkloadKind,
+) {
+    r.workloads.push(SpuWorkloadEntry {
+        hash,
+        image_id,
+        entry_pc,
+        name: name.clone(),
+        is_text_hash,
+        kind,
+    })
+}
+
+/// Registers all 9 lifted SPU images (18 exact FNV-1a-64 hashes) from spu_workloads.c.
+pub fn SpuWorkloadRegistry.register_all_workloads(mut r: SpuWorkloadRegistry) {
+    add_wl(mut r, 0x3F6FF898254AE757u64, 1, 0x00002BF0u32, "pm_wwsjob", false, .PmWwsJob)
+    add_wl(mut r, 0x6FFFB30E41EE17BCu64, 1, 0x00002BF0u32, "pm_wwsjob.text", true, .PmWwsJob)
+    add_wl(mut r, 0x46624B53372D73AEu64, 2, 0x00003090u32, "spu_0000_at_005F6500", false, .EngineImage)
+    add_wl(mut r, 0x2FF6B73B4CAAC715u64, 2, 0x00003090u32, "spu_0000_at_005F6500.text", true, .EngineImage)
+    add_wl(mut r, 0xB87ED4F509D6DDE2u64, 3, 0x000000F0u32, "spu_0001_at_00674380", false, .EngineImage)
+    add_wl(mut r, 0x2202723B575E3C8Eu64, 3, 0x000000F0u32, "spu_0001_at_00674380.text", true, .EngineImage)
+    add_wl(mut r, 0xB556CB3CA854674Eu64, 4, 0x00004080u32, "spu_0002_at_0068FE00", false, .EngineImage)
+    add_wl(mut r, 0xF196B783E5663154u64, 4, 0x00004080u32, "spu_0002_at_0068FE00.text", true, .EngineImage)
+    add_wl(mut r, 0x8324B7E17EBA6047u64, 5, 0x00004080u32, "spu_0003_at_006A3800", false, .EngineImage)
+    add_wl(mut r, 0xE52EEB4200A0245Bu64, 5, 0x00004080u32, "spu_0003_at_006A3800.text", true, .EngineImage)
+    add_wl(mut r, 0xBF88754BAAAB88A5u64, 6, 0x00004080u32, "spu_0004_at_006BF480", false, .EngineImage)
+    add_wl(mut r, 0x391FDC64E7450A04u64, 6, 0x00004080u32, "spu_0004_at_006BF480.text", true, .EngineImage)
+    add_wl(mut r, 0xD8CA36C475EF1056u64, 7, 0x00016058u32, "spu_0005_at_006D7700", false, .EngineImage)
+    add_wl(mut r, 0x0876B4661DE8552Eu64, 7, 0x00016058u32, "spu_0005_at_006D7700.text", true, .EngineImage)
+    add_wl(mut r, 0x6279944FD0409ACCu64, 8, 0x0000DA70u32, "spu_0006_at_006F1E00", false, .EngineImage)
+    add_wl(mut r, 0xE1C4269677801070u64, 8, 0x0000DA70u32, "spu_0006_at_006F1E00.text", true, .EngineImage)
+    add_wl(mut r, 0x219EB49ABDC2FE65u64, 9, 0x00004080u32, "spu_0007_at_00700600", false, .EngineImage)
+    add_wl(mut r, 0xED2F48B7B9801EE9u64, 9, 0x00004080u32, "spu_0007_at_00700600.text", true, .EngineImage)
+}
+
+priv fn add_jm(
+    mut r: SpuWorkloadRegistry,
+    image_id: i32,
+    name: str,
+    entry: u32,
+    entry_off: u32,
+    size: u32,
+    funcs: u32,
+    unsupported: u32,
+    sig: [u8; 16],
+    move extra_offsets: Vec<u32>,
+) {
+    r.jobmods.push(JobmodEntry {
+        image_id,
+        name: name.clone(),
+        base: SPU_JOBMOD_BASE_LS,
+        entry,
+        entry_off,
+        size,
+        funcs,
+        unsupported,
+        sig,
+        extra_offsets,
+    })
+}
+
+/// Registers all 21 WWS jobmods (IDs 200..220) with exact 16-byte signatures,
+/// manifest metadata, and extra entry offsets from jobmods_extra_map.json.
+pub fn SpuWorkloadRegistry.register_all_jobmods(mut r: SpuWorkloadRegistry) {
+    add_jm(mut r, 200, "jobmod_0308a0f1346d_e4E10", 36368u32, 19984u32, 20800u32, 228u32, 0u32,
+        [0x43u8, 0x4Du8, 0x42u8, 0x02u8, 0x42u8, 0xD4u8, 0x40u8, 0x82u8, 0x43u8, 0x45u8, 0xA9u8, 0x02u8, 0x43u8, 0x86u8, 0x65u8, 0x82u8],
+        [0x4DC8u32])
+    add_jm(mut r, 201, "jobmod_153e826b5ad3_e64E0", 42208u32, 25824u32, 27568u32, 190u32, 0u32,
+        [0x43u8, 0xE9u8, 0xF4u8, 0x02u8, 0x43u8, 0x70u8, 0x6Cu8, 0x82u8, 0x42u8, 0x85u8, 0x85u8, 0x02u8, 0x43u8, 0x60u8, 0x23u8, 0x82u8],
+        [])
+    add_jm(mut r, 202, "jobmod_2e6aac472eee_eC2C0", 66240u32, 49856u32, 53952u32, 475u32, 18u32,
+        [0x42u8, 0xD6u8, 0x5Cu8, 0x02u8, 0x42u8, 0xB6u8, 0xBAu8, 0x82u8, 0x42u8, 0xEDu8, 0x23u8, 0x02u8, 0x43u8, 0x3Eu8, 0xCDu8, 0x82u8],
+        [0x98FCu32, 0xE120u32])
+    add_jm(mut r, 203, "jobmod_42f77b31ebf2_e0080", 16512u32, 128u32, 77312u32, 940u32, 524u32,
+        [0x43u8, 0x48u8, 0xFAu8, 0x02u8, 0x42u8, 0xDFu8, 0x38u8, 0x82u8, 0x43u8, 0xE0u8, 0x85u8, 0x02u8, 0x42u8, 0x3Du8, 0x59u8, 0x82u8],
+        [0x9D00u32, 0xA1F8u32, 0xA9C0u32, 0xB0B8u32, 0xBA80u32, 0x11B34u32, 0xBC80u32, 0x11B30u32])
+    add_jm(mut r, 204, "jobmod_44377568bd76_e0080", 16512u32, 128u32, 97136u32, 1048u32, 740u32,
+        [0x43u8, 0x91u8, 0x64u8, 0x02u8, 0x43u8, 0x1Du8, 0x98u8, 0x82u8, 0x42u8, 0xC6u8, 0xA5u8, 0x02u8, 0x42u8, 0xD7u8, 0xFFu8, 0x82u8],
+        [0x43A0u32, 0x4578u32, 0x133C0u32, 0x4238u32])
+    add_jm(mut r, 205, "jobmod_50f371dc382d_e3D90", 32144u32, 15760u32, 16992u32, 203u32, 0u32,
+        [0x43u8, 0x4Eu8, 0xC2u8, 0x02u8, 0x43u8, 0xDEu8, 0x22u8, 0x82u8, 0x42u8, 0x87u8, 0xD5u8, 0x02u8, 0x42u8, 0x96u8, 0xA5u8, 0x82u8],
+        [0x6CF8u32])
+    add_jm(mut r, 206, "jobmod_542edebc6499_e0080", 16512u32, 128u32, 109936u32, 1404u32, 779u32,
+        [0x43u8, 0xCBu8, 0xE2u8, 0x02u8, 0x43u8, 0x12u8, 0x0Eu8, 0x82u8, 0x42u8, 0x3Du8, 0x05u8, 0x02u8, 0x43u8, 0x37u8, 0xBDu8, 0x82u8],
+        [0x10FE0u32, 0x11368u32, 0x115A8u32, 0x11738u32, 0x11F70u32, 0x120C0u32, 0x18F90u32])
+    add_jm(mut r, 207, "jobmod_54e4b59fdaf0_e2128", 24872u32, 8488u32, 9424u32, 85u32, 0u32,
+        [0x42u8, 0x4Cu8, 0x4Eu8, 0x02u8, 0x42u8, 0xEAu8, 0x9Au8, 0x82u8, 0x43u8, 0xEDu8, 0x81u8, 0x02u8, 0x42u8, 0xA6u8, 0x6Bu8, 0x82u8],
+        [0x5760u32])
+    add_jm(mut r, 208, "jobmod_68fb7b34a4d0_e0080", 16512u32, 128u32, 32544u32, 573u32, 314u32,
+        [0x42u8, 0xB1u8, 0xB8u8, 0x02u8, 0x43u8, 0x08u8, 0x4Eu8, 0x82u8, 0x42u8, 0x34u8, 0x57u8, 0x02u8, 0x43u8, 0xE4u8, 0xB9u8, 0x82u8],
+        [0x41C8u32, 0x4240u32, 0x9B10u32])
+    add_jm(mut r, 209, "jobmod_6cbbde2f1bfc_e9D68", 56680u32, 40296u32, 43616u32, 244u32, 3u32,
+        [0x42u8, 0x31u8, 0xDAu8, 0x02u8, 0x42u8, 0xA5u8, 0x4Cu8, 0x82u8, 0x43u8, 0x5Du8, 0x45u8, 0x02u8, 0x43u8, 0x2Eu8, 0x69u8, 0x82u8],
+        [])
+    add_jm(mut r, 210, "jobmod_885c18ea5ccd_e4AE8", 35560u32, 19176u32, 20864u32, 174u32, 0u32,
+        [0x42u8, 0xB6u8, 0x8Cu8, 0x02u8, 0x42u8, 0xBAu8, 0xA0u8, 0x82u8, 0x43u8, 0x1Cu8, 0x3Fu8, 0x02u8, 0x43u8, 0x8Fu8, 0x77u8, 0x82u8],
+        [])
+    add_jm(mut r, 211, "jobmod_8be4e1baa334_e27D0", 26576u32, 10192u32, 11840u32, 165u32, 0u32,
+        [0x43u8, 0xABu8, 0xBCu8, 0x02u8, 0x42u8, 0x1Du8, 0xE2u8, 0x82u8, 0x42u8, 0x9Fu8, 0xB3u8, 0x02u8, 0x42u8, 0x24u8, 0xD7u8, 0x82u8],
+        [0x6388u32])
+    add_jm(mut r, 212, "jobmod_be8baeee50c2_e9A70", 55920u32, 39536u32, 55872u32, 701u32, 194u32,
+        [0x43u8, 0x71u8, 0xF4u8, 0x02u8, 0x42u8, 0xCEu8, 0x06u8, 0x82u8, 0x43u8, 0xEFu8, 0xCBu8, 0x02u8, 0x43u8, 0x95u8, 0xE9u8, 0x82u8],
+        [])
+    add_jm(mut r, 213, "jobmod_c4539324c102_eBAC8", 64200u32, 47816u32, 49728u32, 619u32, 6u32,
+        [0x43u8, 0xD6u8, 0x98u8, 0x02u8, 0x43u8, 0x77u8, 0x3Cu8, 0x82u8, 0x43u8, 0x6Fu8, 0xE5u8, 0x02u8, 0x42u8, 0xA0u8, 0xDFu8, 0x82u8],
+        [0xCD88u32])
+    add_jm(mut r, 214, "jobmod_c83dc5b0b7ee_e6790", 42896u32, 26512u32, 28240u32, 196u32, 0u32,
+        [0x43u8, 0x3Du8, 0xD2u8, 0x02u8, 0x43u8, 0xECu8, 0x76u8, 0x82u8, 0x43u8, 0x1Au8, 0x2Du8, 0x02u8, 0x43u8, 0x7Cu8, 0xDFu8, 0x82u8],
+        [0x8E38u32])
+    add_jm(mut r, 215, "jobmod_cbe85abb417c_e12058", 90200u32, 73816u32, 105008u32, 963u32, 308u32,
+        [0x43u8, 0x53u8, 0xEEu8, 0x02u8, 0x43u8, 0xE2u8, 0x3Au8, 0x82u8, 0x42u8, 0x84u8, 0xAFu8, 0x02u8, 0x43u8, 0x6Au8, 0x19u8, 0x82u8],
+        [])
+    add_jm(mut r, 216, "jobmod_cdea34a3d08b_e2728", 26408u32, 10024u32, 11232u32, 86u32, 0u32,
+        [0x43u8, 0x71u8, 0x52u8, 0x02u8, 0x42u8, 0xFBu8, 0xF0u8, 0x82u8, 0x43u8, 0xCCu8, 0x11u8, 0x02u8, 0x42u8, 0xC9u8, 0x37u8, 0x82u8],
+        [0x6318u32])
+    add_jm(mut r, 217, "jobmod_d3e362549616_e23F8", 25592u32, 9208u32, 10976u32, 114u32, 0u32,
+        [0x43u8, 0x59u8, 0xB4u8, 0x02u8, 0x42u8, 0xB7u8, 0xD6u8, 0x82u8, 0x43u8, 0x90u8, 0xA7u8, 0x02u8, 0x43u8, 0x8Au8, 0x1Fu8, 0x82u8],
+        [])
+    add_jm(mut r, 218, "jobmod_d46637430ef9_e5BB8", 39864u32, 23480u32, 25408u32, 224u32, 0u32,
+        [0x42u8, 0xADu8, 0x32u8, 0x02u8, 0x43u8, 0xB2u8, 0xF8u8, 0x82u8, 0x43u8, 0x7Au8, 0x91u8, 0x02u8, 0x42u8, 0xC2u8, 0xDBu8, 0x82u8],
+        [0x7B58u32])
+    add_jm(mut r, 219, "jobmod_dd9ad41fb76a_e0BE0", 19424u32, 3040u32, 3776u32, 53u32, 0u32,
+        [0x43u8, 0x50u8, 0x58u8, 0x02u8, 0x42u8, 0xEBu8, 0xC4u8, 0x82u8, 0x42u8, 0x79u8, 0x7Du8, 0x02u8, 0x43u8, 0xAAu8, 0x1Du8, 0x82u8],
+        [])
+    add_jm(mut r, 220, "jobmod_e8de8458194f_eDF40", 73536u32, 57152u32, 59056u32, 556u32, 0u32,
+        [0x42u8, 0x8Du8, 0x10u8, 0x02u8, 0x42u8, 0x80u8, 0x38u8, 0x82u8, 0x43u8, 0x06u8, 0xC5u8, 0x02u8, 0x43u8, 0xE3u8, 0x4Du8, 0x82u8],
+        [0x105A0u32, 0x10660u32, 0xF4C8u32])
+}
+
+pub fn SpuWorkloadRegistry.register_all(mut r: SpuWorkloadRegistry) {
+    r.register_all_workloads()
+    r.register_all_jobmods()
+    r.active_image_id = 0
+}
+
+pub fn SpuWorkloadRegistry.workload_count(r: SpuWorkloadRegistry) -> u64 {
+    r.workloads.len()
+}
+
+pub fn SpuWorkloadRegistry.jobmod_count(r: SpuWorkloadRegistry) -> u64 {
+    r.jobmods.len()
+}
+
+pub fn SpuWorkloadRegistry.total_jobmod_funcs(r: SpuWorkloadRegistry) -> u64 {
+    let sum: u64 = 0u64
+    for i in 0u64..r.jobmods.len() {
+        sum = sum + r.jobmods[i].funcs.to_u64()
+    }
+    sum
+}
+
+pub fn SpuWorkloadRegistry.clean_jobmod_count(r: SpuWorkloadRegistry) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0u64..r.jobmods.len() {
+        if r.jobmods[i].unsupported == 0u32 {
+            cnt = cnt + 1u64
+        }
+    }
+    cnt
+}
+
+pub fn SpuWorkloadRegistry.find_workload_by_hash(r: SpuWorkloadRegistry, hash: u64) -> Option<u64> {
+    for i in 0u64..r.workloads.len() {
+        if r.workloads[i].hash == hash {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SpuWorkloadRegistry.lookup_workload(r: SpuWorkloadRegistry, image_bytes: [u8]) -> Option<u64> {
+    let h = ps3_core.fnv1a_64(image_bytes)
+    r.find_workload_by_hash(h)
+}
+
+pub fn SpuWorkloadRegistry.find_jobmod_by_sig(r: SpuWorkloadRegistry, sig: [u8; 16]) -> Option<u64> {
+    for i in 0u64..r.jobmods.len() {
+        let matched = true
+        for j in 0u64..16u64 {
+            if r.jobmods[i].sig[j] != sig[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SpuWorkloadRegistry.find_jobmod_by_id(r: SpuWorkloadRegistry, image_id: i32) -> Option<u64> {
+    for i in 0u64..r.jobmods.len() {
+        if r.jobmods[i].image_id == image_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Port of spu_overlay_note_get(): matches the first 16 bytes of a DMA'd jobmod
+/// overlay against the 21 registered signatures and updates spu.image_id.
+pub fn SpuWorkloadRegistry.note_overlay_dma(
+    r: SpuWorkloadRegistry,
+    mut spu: ps3_cpu_state.SpuContext,
+    dma_bytes: [u8],
+) -> Option<i32> {
+    if dma_bytes.len() < 16u64 { return .None }
+    let sig: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        sig[i] = dma_bytes[i]
+    }
+    if r.find_jobmod_by_sig(sig) is .Some(idx) {
+        let id = r.jobmods[idx].image_id
+        spu.image_id = id
+        return .Some(id)
+    }
+    .None
+}
+
+/// Native pure-Blood SPU workload handler by image fingerprint.
+pub fn SpuWorkloadRegistry.dispatch_workload_by_hash(
+    mut r: SpuWorkloadRegistry,
+    mut spu: ps3_cpu_state.SpuContext,
+    hash: u64,
+) -> SpuDispatchResult {
+    let found = r.find_workload_by_hash(hash)
+    let .Some(idx) = found else {
+        return SpuDispatchResult {
+            matched: false,
+            image_id: 0,
+            entry_pc: 0u32,
+            name: "",
+            stop_code: 0u32,
+            runs: r.workload_runs,
+            lod_factor_applied: 1.0f32,
+        }
+    }
+    let id = r.workloads[idx].image_id
+    let entry = r.workloads[idx].entry_pc
+    let name = r.workloads[idx].name.clone()
+    r.active_image_id = id
+    r.workload_runs = r.workload_runs + 1u64
+    spu.image_id = id
+    spu.pc = entry
+    spu.stop_code = 0x2000u32 + id.to_u32()
+    spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+    SpuDispatchResult {
+        matched: true,
+        image_id: id,
+        entry_pc: entry,
+        name,
+        stop_code: spu.stop_code,
+        runs: r.workload_runs,
+        lod_factor_applied: 1.0f32,
+    }
+}
+
+pub fn SpuWorkloadRegistry.dispatch_workload(
+    mut r: SpuWorkloadRegistry,
+    mut spu: ps3_cpu_state.SpuContext,
+    image_bytes: [u8],
+) -> SpuDispatchResult {
+    let h = ps3_core.fnv1a_64(image_bytes)
+    r.dispatch_workload_by_hash(mut spu, h)
+}
+
+/// Native pure-Blood WWS jobmod handler.
+/// For world-cull jobmod_50f371dc382d_e3D90 (id 205), scales LOD switch table entries
+/// in SPU local store at 0x4000+ when header magic SPU_LOD_TABLE_LS_MAGIC is present.
+@overflow(wrap)
+pub fn SpuWorkloadRegistry.dispatch_jobmod(
+    mut r: SpuWorkloadRegistry,
+    mut spu: ps3_cpu_state.SpuContext,
+    job_bytes: [u8],
+    lod_factor: f32,
+) -> SpuDispatchResult {
+    if job_bytes.len() < 16u64 {
+        return SpuDispatchResult {
+            matched: false,
+            image_id: 0,
+            entry_pc: 0u32,
+            name: "",
+            stop_code: 0u32,
+            runs: r.jobmod_runs,
+            lod_factor_applied: 1.0f32,
+        }
+    }
+    let sig: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        sig[i] = job_bytes[i]
+    }
+    let found = r.find_jobmod_by_sig(sig)
+    let .Some(idx) = found else {
+        return SpuDispatchResult {
+            matched: false,
+            image_id: 0,
+            entry_pc: 0u32,
+            name: "",
+            stop_code: 0u32,
+            runs: r.jobmod_runs,
+            lod_factor_applied: 1.0f32,
+        }
+    }
+    let id = r.jobmods[idx].image_id
+    let entry = r.jobmods[idx].entry
+    let name = r.jobmods[idx].name.clone()
+    r.active_image_id = id
+    r.jobmod_runs = r.jobmod_runs + 1u64
+    spu.image_id = id
+    spu.pc = entry
+
+    let applied_lod: f32 = 1.0f32
+    if id == SPU_JOBMOD_WORLD_CULL_ID && lod_factor > 0.0f32 && lod_factor != 1.0f32 {
+        // World-cull LOD switch table hook (spu/jobmod_50f371dc382d_e3D90/lodx_v231.h)
+        if spu.ls_read_u32(SPU_JOBMOD_BASE_LS) == SPU_LOD_TABLE_LS_MAGIC {
+            let count = spu.ls_read_u32(SPU_JOBMOD_BASE_LS + 4u32)
+            let clamped = if count > 16u32 { 16u32 } else { count }
+            for i in 0u32..clamped {
+                let off = SPU_JOBMOD_BASE_LS + 8u32 + i * 4u32
+                let d = std.f32.from_bits(spu.ls_read_u32(off))
+                spu.ls_write_u32(off, std.f32.to_bits(d * lod_factor))
+            }
+            applied_lod = lod_factor
+        }
+    }
+
+    spu.stop_code = 0x2000u32 + id.to_u32()
+    spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+    SpuDispatchResult {
+        matched: true,
+        image_id: id,
+        entry_pc: entry,
+        name,
+        stop_code: spu.stop_code,
+        runs: r.jobmod_runs,
+        lod_factor_applied: applied_lod,
+    }
+}

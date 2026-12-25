@@ -1,0 +1,187 @@
+namespace infamous_app
+
+test "full 24-package pure-Blood integration selftest" {
+    let host = FullPs3Host.new(".", 320u32, 180u32)
+    let report = host.run_selftest()
+    assert report.contains("All 24 Blood packages wired: YES")
+    assert report.contains("hz=79800000")
+    assert host.fb.count_nonzero_pixels() > 1000u64
+    assert host.audio.ring.available_frames() == 256u64
+    assert host.nids.db.len() >= 1700u64
+}
+
+test "desktop entry and SVG icon generation" {
+    let svg = infamous_icon_svg()
+    assert svg.contains("<svg")
+    assert svg.contains("</svg>")
+    let entry = render_desktop_entry("/repo", "/repo/infamous-blood", "/repo/EBOOT.elf", "/icons/infamous-blood.svg")
+    assert entry.contains("Name=inFamous (Blood)")
+    assert entry.contains("launcher --elf")
+    assert entry.contains("Actions=DirectPlay;Bench;UncappedFPS;Selftest;Doctor;")
+}
+
+test "launcher settings INI roundtrip" {
+    let rows = build_launcher_rows()
+    assert rows.len() >= 10u64
+    load_launcher_ini(mut rows, "FULLSCREEN=1\nPRESENT_VSYNC=0\nUI_FPS_CAP=60\nPS3_LANG=french\nSHOW_FPS=1\n")
+    let cfg = rows_to_settings(rows.view_of(), "/game/EBOOT.elf")
+    assert cfg.fullscreen
+    assert !cfg.vsync
+    assert cfg.fps_cap == 60u32
+    assert cfg.lang == "french"
+    assert cfg.show_fps
+    let txt = format_launcher_ini(rows.view_of())
+    assert txt.contains("PS3_LANG=french")
+    assert txt.contains("UI_FPS_CAP=60")
+
+    // Verify Unlimited (0) and high-refresh caps (120 / 144 / 240) roundtrip cleanly
+    let rows2 = build_launcher_rows()
+    load_launcher_ini(mut rows2, "PRESENT_VSYNC=0\nUI_FPS_CAP=0\n")
+    let cfg_unlim = rows_to_settings(rows2.view_of(), "/game/EBOOT.elf")
+    assert !cfg_unlim.vsync
+    assert cfg_unlim.fps_cap == 0u32
+    assert cfg_unlim.shadows
+    assert cfg_unlim.tex_mips
+    assert cfg_unlim.depth_blur
+    assert cfg_unlim.rsx_rwatch
+    assert cfg_unlim.tex_rwatch
+    assert cfg_unlim.rsx_icache
+    assert cfg_unlim.spu_tsc_clock
+    assert !cfg_unlim.ps3_telem
+    assert !cfg_unlim.audio_mute
+
+    load_launcher_ini(mut rows2, "UI_FPS_CAP=144\nPS3_TELEM=1\nRSX_RWATCH=0\nTEX_RWATCH=0\nRSX_ICACHE=0\nSPU_TSC_CLOCK=0\nAUDIO_MUTE=1\n")
+    let cfg_144 = rows_to_settings(rows2.view_of(), "/game/EBOOT.elf")
+    assert cfg_144.fps_cap == 144u32
+    assert cfg_144.ps3_telem
+    assert !cfg_144.rsx_rwatch
+    assert !cfg_144.tex_rwatch
+    assert !cfg_144.rsx_icache
+    assert !cfg_144.spu_tsc_clock
+    assert cfg_144.audio_mute
+    let txt2 = format_launcher_ini(rows2.view_of())
+    assert txt2.contains("PS3_TELEM=1")
+    assert txt2.contains("RSX_RWATCH=0")
+    assert txt2.contains("TEX_RWATCH=0")
+    assert txt2.contains("RSX_ICACHE=0")
+    assert txt2.contains("SPU_TSC_CLOCK=0")
+    assert txt2.contains("AUDIO_MUTE=1")
+}
+
+test "launcher FPS cap quick-selector preset cycle" {
+    assert next_fps_cap_preset(0u32) == 240u32
+    assert next_fps_cap_preset(240u32) == 144u32
+    assert next_fps_cap_preset(144u32) == 120u32
+    assert next_fps_cap_preset(120u32) == 60u32
+    assert next_fps_cap_preset(60u32) == 0u32
+    assert next_fps_cap_preset(165u32) == 144u32
+    assert next_fps_cap_preset(50u32) == 0u32
+    assert next_fps_cap_preset(300u32) == 240u32
+
+    let rows = build_launcher_rows()
+    assert cycle_fps_cap_row(mut rows) == 240u32
+    assert rows_to_settings(rows.view_of(), "/game/EBOOT.elf").fps_cap == 240u32
+    assert cycle_fps_cap_row(mut rows) == 144u32
+    assert cycle_fps_cap_row(mut rows) == 120u32
+    assert cycle_fps_cap_row(mut rows) == 60u32
+    assert cycle_fps_cap_row(mut rows) == 0u32
+    let ini = format_launcher_ini(rows.view_of())
+    assert ini.contains("UI_FPS_CAP=0")
+}
+
+test "blood_modules INI roundtrip and live RPC bridge dispatch" {
+    let mcfg = BloodModuleConfig.defaults()
+    assert mcfg.modules.len() == 18u64
+    assert mcfg.blood_count() == 18u64
+    assert mcfg.format_badge() == "18/18 PURE BLOOD"
+    assert mcfg.format_report().contains("18/18 PURE BLOOD")
+    assert mcfg.is_blood("rsx_vp_shader")
+    assert mcfg.is_blood("rsx_fp_shader")
+    assert mcfg.is_blood("hle_audio")
+    assert mcfg.is_blood("hle_system")
+    assert mcfg.is_blood("hle_fs")
+    assert mcfg.is_blood("hle_input")
+    assert mcfg.is_blood("hle_spurs")
+    assert mcfg.is_blood("hle_codec_font")
+    assert mcfg.is_blood("syscalls_lv2")
+    assert mcfg.is_blood("rsx_renderer")
+    assert mcfg.is_blood("ppu_spu_cpu")
+
+    let ini = mcfg.format_ini()
+    assert ini.contains("schema=6")
+    assert ini.contains("rsx_vp_shader=blood")
+    assert ini.contains("rsx_renderer=blood")
+    assert ini.contains("ppu_spu_cpu=blood")
+
+    // schema=5 auto-promotes rsx_renderer & ppu_spu_cpu to Pure Blood
+    let mcfg_v5 = BloodModuleConfig.defaults()
+    mcfg_v5.load_ini("schema=5\nrsx_renderer=legacy\nppu_spu_cpu=legacy\n")
+    assert mcfg_v5.blood_count() == 18u64
+    assert mcfg_v5.is_blood("rsx_renderer")
+    assert mcfg_v5.is_blood("ppu_spu_cpu")
+
+    // schema=6 respects explicit user override to legacy
+    let mcfg2 = BloodModuleConfig.defaults()
+    mcfg2.load_ini("schema=6\nexec_mode=blood_only\nmangohud=1\nrsx_vp_shader=legacy\nrsx_renderer=legacy\nhle_fs=blood\n")
+    assert mcfg2.exec_mode is .BloodOnly
+    assert mcfg2.mangohud
+    assert !mcfg2.is_blood("rsx_vp_shader")
+    assert !mcfg2.is_blood("rsx_renderer")
+    assert mcfg2.format_badge() == "BLOOD 16/18"
+    assert mcfg2.is_blood("hle_fs")
+
+    // Verify real Pure-Blood RPC Bridge handlers directly
+    let st = BridgeState.new(9u32, 18u32)
+    let ping = st.dispatch(BH_OP_PING, 0u32, 0u32, [])
+    assert ping.status == 0i32
+    assert ping.out0 == 9u32
+    assert ping.out1 == 18u32
+
+    let nid_r = st.dispatch(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [])
+    assert nid_r.status == 0i32
+    let nid_name = (try std.text.from_utf8_slice(nid_r.payload.view_of())).ok() ?? ""
+    assert nid_name.contains("sys_initialize_tls")
+
+    let vp_bytes = ps3_rsx_shaders.test_vp_passthrough()
+    let vp_r = st.dispatch(BH_OP_RSX_VP_HLSL, 0u32, 0u32, vp_bytes.view_of())
+    assert vp_r.status > 0i32
+    let vp_hlsl = (try std.text.from_utf8_slice(vp_r.payload.view_of())).ok() ?? ""
+    assert vp_hlsl.contains("VSOutput main")
+
+    let fp_bytes = ps3_rsx_shaders.test_fp_mov_r0_col0(0xE4u32)
+    let fp_r = st.dispatch(BH_OP_RSX_FP_HLSL, 0u32, 0u32, fp_bytes.view_of())
+    assert fp_r.status > 0i32
+    let fp_hlsl = (try std.text.from_utf8_slice(fp_r.payload.view_of())).ok() ?? ""
+    assert fp_hlsl.contains("PSInput")
+}
+
+priv fn find_env_pair(pairs: [(str, str)], key: str) -> str {
+    for i in 0u64..pairs.len() {
+        if pairs[i].0 == key {
+            return pairs[i].1.clone()
+        }
+    }
+    ""
+}
+
+test "hybrid_runner Wave 30 SPURS and TEX_RWATCH defaults" {
+    assert DEFAULT_SPURS_PCORE_WIDS == "6,10"
+    assert DEFAULT_SPURS_HOT_WIDS == "2,6,10"
+    assert DEFAULT_TEX_RWATCH == "1"
+
+    let defaults = build_perf_defaults(
+        DEFAULT_SPURS_PCORE_WIDS,
+        DEFAULT_SPURS_HOT_WIDS,
+        DEFAULT_TEX_RWATCH,
+        "1",
+        "1",
+    )
+    assert find_env_pair(defaults.view_of(), "SPURS_PCORE_WIDS") == "6,10"
+    assert find_env_pair(defaults.view_of(), "SPURS_HOT_WIDS") == "2,6,10"
+    assert find_env_pair(defaults.view_of(), "TEX_RWATCH") == "1"
+
+    let custom = build_perf_defaults("1,6", "2,6,9", "0", "0", "0")
+    assert find_env_pair(custom.view_of(), "SPURS_PCORE_WIDS") == "1,6"
+    assert find_env_pair(custom.view_of(), "SPURS_HOT_WIDS") == "2,6,9"
+    assert find_env_pair(custom.view_of(), "TEX_RWATCH") == "0"
+}

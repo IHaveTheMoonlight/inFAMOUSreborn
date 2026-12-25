@@ -1,0 +1,62 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// PS3 Codec HLE Subsystem (100% Pure Blood, Zero C Shims)
+//
+// Modules in this package (shared namespace ps3_hle_codec):
+//   - png.blood   : Pure-Blood PNG decoder/encoder (all 5 filters, CRC-32,
+//                   deflate/inflate_zlib, PLTE/tRNS/Adam7) + cellPngDec/cellPngEnc
+//   - jpeg.blood  : Pure-Blood baseline JPEG decoder/encoder (DQT/DHT/SOF0/SOS,
+//                   2D FDCT/IDCT, YCbCr) + cellJpgDec/cellJpgEnc
+//   - gif.blood   : Pure-Blood GIF87a/89a LZW decoder (GCT/LCT, GCE transparency,
+//                   interlacing) + cellGifDec
+//   - atrac.blood : Pure-Blood RIFF/WAVE/AT3/AT3+ parser, bitstream reader,
+//                   IMDCT/windowed synthesis, gain comp, 48-tap IQMF + cellAtrac
+//   - adec.blood  : cellAdec (ATRAC3+/LPCM/AC3/MP3/AAC/CELP8), cellAdecAtrac3p,
+//                   cellAdecCelp8
+//   - video.blood : cellPamf, cellDmux (MPEG-PS/PAMF PES demuxer), cellVdec,
+//                   cellVdecDivx, cellVpost (YUV420/422->RGBA/ARGB + bilinear
+//                   scaling), cellSail (player state machine)
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+pub struct CodecSubsystem {
+    pub atrac: AtracState
+    pub adec: AdecState
+    pub adec_atrac3p: AdecAtrac3pState
+    pub adec_celp8: AdecCelp8State
+    pub vdec: VdecState
+    pub vdec_divx: VdecDivxState
+    pub vpost: VpostState
+    pub dmux: DmuxState
+    pub pamf: PamfState
+    pub sail: SailState
+    pub png_dec: PngDecState
+    pub png_enc: PngEncState
+    pub jpg_dec: JpgDecState
+    pub jpg_enc: JpgEncState
+    pub gif_dec: GifDecState
+}
+
+pub fn CodecSubsystem.new() -> CodecSubsystem {
+    CodecSubsystem {
+        atrac: AtracState.new(),
+        adec: AdecState.new(),
+        adec_atrac3p: AdecAtrac3pState.new(),
+        adec_celp8: AdecCelp8State.new(),
+        vdec: VdecState.new(),
+        vdec_divx: VdecDivxState.new(),
+        vpost: VpostState.new(),
+        dmux: DmuxState.new(),
+        pamf: PamfState.new(),
+        sail: SailState.new(),
+        png_dec: PngDecState.new(),
+        png_enc: PngEncState.new(),
+        jpg_dec: JpgDecState.new(),
+        jpg_enc: JpgEncState.new(),
+        gif_dec: GifDecState.new(),
+    }
+}

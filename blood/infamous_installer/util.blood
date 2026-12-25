@@ -1,0 +1,892 @@
+namespace infamous_installer.util
+
+/// Error carrying a human-readable message across the installer modules.
+pub struct InstallError {
+    pub msg: str
+}
+
+pub fn InstallError.new(move msg: str) -> InstallError {
+    InstallError { msg }
+}
+
+pub fn err(move msg: str) -> InstallError {
+    InstallError { msg }
+}
+
+pub fn io_err_msg(e: std.sys.IoError) -> str {
+    let k = e.kind.message()
+    if e.path.len() == 0 {
+        k
+    } else {
+        "${e.path}: $k"
+    }
+}
+
+pub fn ctx(prefix: str, e: InstallError) -> InstallError {
+    InstallError { msg: "$prefix: ${e.msg}" }
+}
+
+// ============================================================================
+// Console / log formatting
+// ============================================================================
+
+pub fn format_heading(s: str) -> str {
+    "\n==> $s"
+}
+
+pub fn format_info(s: str) -> str {
+    "    $s"
+}
+
+pub fn format_warn(s: str) -> str {
+    "    WARNING: $s"
+}
+
+pub fn println_str(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
+    b.push_str(s)
+    b.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+pub fn eprintln_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn heading(s: str) needs { std.sys.Stdio } {
+    println_str(format_heading(s))
+}
+
+pub fn info(s: str) needs { std.sys.Stdio } {
+    println_str(format_info(s))
+}
+
+pub fn warn(s: str) needs { std.sys.Stdio } {
+    println_str(format_warn(s))
+}
+
+// ============================================================================
+// Text, byte, and number helpers
+// ============================================================================
+
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+pub fn lower_ascii(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn upper_ascii(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    lower_ascii(hay).contains(lower_ascii(needle))
+}
+
+pub fn starts_with_ci(s: str, prefix: str) -> bool {
+    lower_ascii(s).starts_with(lower_ascii(prefix))
+}
+
+pub fn ends_with_ci(s: str, suffix: str) -> bool {
+    lower_ascii(s).ends_with(lower_ascii(suffix))
+}
+
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b)
+}
+
+pub fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if data[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn bytes_contains_sub(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    for i in 0u64..(last + 1) {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+pub fn slice_to_vec(xs: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        v.push(xs[i])
+    }
+    v
+}
+
+pub fn str_to_vec(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_vec()
+}
+
+pub fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        let mid: str = t[1..(t.len() - 1)]
+        mid.clone()
+    } else if t.len() >= 2 && t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'' {
+        let mid: str = t[1..(t.len() - 1)]
+        mid.clone()
+    } else {
+        t.clone()
+    }
+}
+
+pub fn trim_trailing_cr(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '\r' {
+        n -= 1
+    }
+    s[0..n]
+}
+
+pub fn trim_trailing_char(s: str, ch: u8) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == ch {
+        n -= 1
+    }
+    s[0..n]
+}
+
+pub fn trim_leading_char(s: str, ch: u8) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && s.byte(i) == ch {
+        i += 1
+    }
+    s[i..n]
+}
+
+pub fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn vec_contains_str_ci(xs: Vec<str>, target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if eq_ascii_ci(xs[i], target) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn join_strs(xs: Vec<str>, sep: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..xs.len() {
+        if i > 0 {
+            b.push_str(sep)
+        }
+        b.push_str(xs[i])
+    }
+    b.into_str_lossy()
+}
+
+pub fn parse_u64_radix(s: str, radix: u8) -> u64 fails { InstallError } {
+    let t = s.trim()
+    if t.len() == 0 {
+        fail err("empty integer")
+    }
+    let b = std.bytes.Bytes.with_capacity(t.len())
+    b.push_str(t)
+    let raw = b.view_of()
+    let at: u64 = 0
+    let val = std.bytes.parse_u64(raw, radix, mut at) catch {
+        std.Malformed => fail err("invalid integer '$t'"),
+        std.Overflow => fail err("integer overflow '$t'"),
+    }
+    if at != raw.len() {
+        fail err("invalid integer '$t'")
+    }
+    val
+}
+
+pub fn parse_u64_auto(s: str) -> u64 fails { InstallError } {
+    let t = s.trim()
+    if t.starts_with("0x") || t.starts_with("0X") {
+        parse_u64_radix(t[2..], 16u8)?
+    } else {
+        parse_u64_radix(t, 10u8)?
+    }
+}
+
+pub fn parse_i64_radix(s: str, radix: u8) -> i64 fails { InstallError } {
+    let t = s.trim()
+    if t.len() == 0 {
+        fail err("empty integer")
+    }
+    let b = std.bytes.Bytes.with_capacity(t.len())
+    b.push_str(t)
+    let raw = b.view_of()
+    let at: u64 = 0
+    let val = std.bytes.parse_i64(raw, radix, mut at) catch {
+        std.Malformed => fail err("invalid integer '$t'"),
+        std.Overflow => fail err("integer overflow '$t'"),
+    }
+    if at != raw.len() {
+        fail err("invalid integer '$t'")
+    }
+    val
+}
+
+pub fn strip_underscores(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c != '_' {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn human_bytes(n: u64) -> str {
+    let gib: u64 = 1073741824u64
+    let mib: u64 = 1048576u64
+    let kib: u64 = 1024u64
+    if n >= gib {
+        let v = std.text.fmt_f64_fixed(n.to_f64() / gib.to_f64(), 1)
+        "$v GB"
+    } else if n >= mib {
+        let v = std.text.fmt_f64_fixed(n.to_f64() / mib.to_f64(), 1)
+        "$v MB"
+    } else if n >= kib {
+        let v = std.text.fmt_f64_fixed(n.to_f64() / kib.to_f64(), 1)
+        "$v KB"
+    } else {
+        "$n B"
+    }
+}
+
+pub fn sort_strs(mut xs: Vec<str>) {
+    xs.sort_by { a, b => std.text.cmp(a, b) }
+}
+
+// ============================================================================
+// Path helpers (portable between Linux and Windows)
+// ============================================================================
+
+pub fn is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+pub fn to_forward_slashes(p: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0u64..p.len() {
+        let c = p.byte(i)
+        if c == '\\' {
+            b.push_byte('/')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn strip_win_verbatim(p: str) -> str {
+    if p.starts_with(r"\\?\UNC\") {
+        let rest: view str = p[8..]
+        "\\\\$rest"
+    } else if p.starts_with(r"\\?\") {
+        let rest: str = p[4..]
+        rest.clone()
+    } else {
+        p.clone()
+    }
+}
+
+pub fn is_abs_path(p: str) -> bool {
+    if p.len() == 0 {
+        return false
+    }
+    if p.byte(0) == '/' || p.byte(0) == '\\' {
+        return true
+    }
+    p.len() >= 3 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' && is_sep(p.byte(2))
+}
+
+pub fn join_slash(root: str, rel: str) -> str {
+    let cur = strip_win_verbatim(root)
+    let clean = to_forward_slashes(rel)
+    let parts = std.text.split(clean, "/")
+    let sep = if ps3_core.is_windows() { "\\" } else { "/" }
+    let out = std.bytes.Bytes.with_capacity(cur.len() + rel.len() + 4)
+    out.push_str(cur)
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.len() == 0 || seg == "." {
+            continue
+        }
+        if out.len() > 0 {
+            let last = out.byte(out.len() - 1)
+            if !is_sep(last) {
+                out.push_str(sep)
+            }
+        }
+        out.push_str(seg)
+    }
+    out.into_str_lossy()
+}
+
+pub fn parent_dir(p: str) -> Option<str> {
+    let n = p.len()
+    while n > 1 && is_sep(p.byte(n - 1)) {
+        n -= 1
+    }
+    if n == 0 {
+        return .None
+    }
+    let idx: u64 = n
+    while idx > 0 {
+        if is_sep(p.byte(idx - 1)) {
+            if idx == 1 {
+                let r: str = p[0..1]
+                return .Some(r.clone())
+            }
+            let r: str = p[0..(idx - 1)]
+            return .Some(r.clone())
+        }
+        idx -= 1
+    }
+    .None
+}
+
+pub fn file_name(p: str) -> str {
+    let n = p.len()
+    while n > 0 && is_sep(p.byte(n - 1)) {
+        n -= 1
+    }
+    if n == 0 {
+        return ""
+    }
+    let idx: u64 = n
+    while idx > 0 {
+        if is_sep(p.byte(idx - 1)) {
+            return p[idx..n]
+        }
+        idx -= 1
+    }
+    p[0..n]
+}
+
+pub fn file_stem(p: str) -> str {
+    let name = file_name(p)
+    let i = name.len()
+    while i > 0 {
+        let c = name.byte(i - 1)
+        if c == '.' {
+            if i == 1 {
+                return name
+            }
+            let r: str = name[0..(i - 1)]
+            return r.clone()
+        }
+        i -= 1
+    }
+    name
+}
+
+pub fn extension(p: str) -> str {
+    let name = file_name(p)
+    let i = name.len()
+    while i > 0 {
+        let c = name.byte(i - 1)
+        if c == '.' {
+            if i == 1 {
+                return ""
+            }
+            let r: str = name[i..name.len()]
+            return r.clone()
+        }
+        i -= 1
+    }
+    ""
+}
+
+pub fn with_extension(p: str, ext: str) -> str {
+    let stem = file_stem(p)
+    let base = match parent_dir(p) {
+        .Some(d) => join_slash(d, stem),
+        .None => stem.clone(),
+    }
+    if ext.len() == 0 {
+        base
+    } else {
+        "$base.$ext"
+    }
+}
+
+pub fn rel_slash(root: str, p: str) -> Option<str> {
+    let r = to_forward_slashes(strip_win_verbatim(root))
+    let q = to_forward_slashes(strip_win_verbatim(p))
+    let rn = trim_trailing_char(r, '/')
+    let qn = trim_trailing_char(q, '/')
+    if rn.len() == 0 {
+        let trimmed = trim_leading_char(qn, '/')
+        return .Some(trimmed.clone())
+    }
+    if qn == rn {
+        return .Some("")
+    }
+    let pref = "$rn/"
+    if qn.starts_with(pref) {
+        let tail: view str = qn[pref.len()..]
+        .Some(tail.to_owned())
+    } else {
+        .None
+    }
+}
+
+pub fn absolute_with_cwd(p: str, cwd: str) -> str {
+    let clean = strip_win_verbatim(p)
+    if is_abs_path(clean) {
+        std.path.normalize(clean)
+    } else {
+        std.path.normalize(join_slash(cwd, clean))
+    }
+}
+
+// ============================================================================
+// Glob matching (** = any segments, * / ? inside one segment, trailing / = dir/**)
+// ============================================================================
+
+priv fn seg_match_bytes(p: [u8], s: [u8]) -> bool {
+    let pi: u64 = 0
+    let si: u64 = 0
+    let has_star = false
+    let star: u64 = 0
+    let mark: u64 = 0
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || std.text.ascii_lower(p[pi]) == std.text.ascii_lower(s[si])) {
+            pi += 1
+            si += 1
+        } else if pi < p.len() && p[pi] == '*' {
+            has_star = true
+            star = pi
+            mark = si
+            pi += 1
+        } else if has_star {
+            pi = star + 1
+            mark += 1
+            si = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+priv fn split_nonempty_slash(s: str) -> Vec<str> {
+    let raw = std.text.split(to_forward_slashes(s), "/")
+    let out: Vec<str> = []
+    for i in 0u64..raw.len() {
+        if raw[i].len() > 0 {
+            out.push(raw[i].clone())
+        }
+    }
+    out
+}
+
+priv fn segs_match_at(pat: Vec<str>, pi: u64, segs: Vec<str>, si: u64) -> bool {
+    if pi >= pat.len() {
+        return si >= segs.len()
+    }
+    if pat[pi] == "**" {
+        let k = si
+        while k <= segs.len() {
+            if segs_match_at(pat, pi + 1, segs, k) {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if si >= segs.len() {
+        return false
+    }
+    let pb = std.bytes.Bytes.with_capacity(pat[pi].len())
+    pb.push_str(pat[pi])
+    let sb = std.bytes.Bytes.with_capacity(segs[si].len())
+    sb.push_str(segs[si])
+    if seg_match_bytes(pb.view_of(), sb.view_of()) {
+        segs_match_at(pat, pi + 1, segs, si + 1)
+    } else {
+        false
+    }
+}
+
+pub fn glob_match(pattern: str, path: str) -> bool {
+    let pat_s = if pattern.ends_with("/") {
+        "${pattern}**"
+    } else {
+        pattern
+    }
+    let p = split_nonempty_slash(pat_s)
+    let s = split_nonempty_slash(path)
+    segs_match_at(p, 0, s, 0)
+}
+
+pub fn any_match(patterns: Vec<str>, path: str) -> bool {
+    for i in 0u64..patterns.len() {
+        if glob_match(patterns[i], path) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn may_match_below_at(pat: Vec<str>, pi: u64, dir: Vec<str>, di: u64) -> bool {
+    if di >= dir.len() {
+        return true
+    }
+    if pi >= pat.len() {
+        return false
+    }
+    if pat[pi] == "**" {
+        return true
+    }
+    let pb = std.bytes.Bytes.with_capacity(pat[pi].len())
+    pb.push_str(pat[pi])
+    let db = std.bytes.Bytes.with_capacity(dir[di].len())
+    db.push_str(dir[di])
+    if seg_match_bytes(pb.view_of(), db.view_of()) {
+        may_match_below_at(pat, pi + 1, dir, di + 1)
+    } else {
+        false
+    }
+}
+
+pub fn may_match_below(pattern: str, dir: str) -> bool {
+    let pat_s = if pattern.ends_with("/") {
+        "${pattern}**"
+    } else {
+        pattern
+    }
+    let p = split_nonempty_slash(pat_s)
+    let d = split_nonempty_slash(dir)
+    may_match_below_at(p, 0, d, 0)
+}
+
+// ============================================================================
+// Filesystem helpers
+// ============================================================================
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    if st.kind is .File { return true }
+    if st.kind is .Symlink {
+        let resolved = std.sys.Fs.resolve(path) catch { _ => return false }
+        let rst = std.sys.Fs.stat(resolved) catch { _ => return false }
+        return rst.kind is .File
+    }
+    false
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return false }
+    st.kind is .Dir
+}
+
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    st.kind is .Symlink
+}
+
+pub fn file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return .None }
+    .Some(st.len)
+}
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { InstallError } {
+    std.sys.Fs.read(path) catch { e => fail err("reading $path: ${io_err_msg(e)}") }
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { InstallError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: ep } => fail err("reading $path: ${io_err_msg(std.sys.IoError { kind, path: ep })}"),
+        std.Malformed => fail err("reading $path: invalid UTF-8"),
+    }
+}
+
+pub fn ensure_parent(p: str) needs { std.sys.Fs } fails { InstallError } {
+    if parent_dir(p) is .Some(d) {
+        if d.len() > 0 {
+            std.sys.Fs.make_dir_all(d) catch { e => fail err("creating $d: ${io_err_msg(e)}") }
+        }
+    }
+}
+
+pub fn write_file(p: str, data: [u8]) needs { std.sys.Fs } fails { InstallError } {
+    ensure_parent(p)?
+    std.sys.Fs.write_atomic(p, data) catch { e => fail err("writing $p: ${io_err_msg(e)}") }
+}
+
+pub fn write_text(p: str, text: str) needs { std.sys.Fs } fails { InstallError } {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    write_file(p, b.view_of())?
+}
+
+pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { InstallError } {
+    ensure_parent(dst)?
+    let _ = std.sys.Fs.copy_file(src, dst) catch {
+        e => fail err("copying $src -> $dst: ${io_err_msg(e)}")
+    }
+}
+
+pub fn remove_file_quiet(p: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(p)
+}
+
+pub fn remove_tree_quiet(p: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(p)
+}
+
+pub fn walk_files(root: str, skip_dirs: Vec<str>, include_prune: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { InstallError } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() catch { _ => break }
+        let entries = std.sys.Fs.list(dir) catch {
+            e => match e.kind {
+                .NotFound => continue,
+                _ => fail err("reading directory $dir: ${io_err_msg(e)}"),
+            }
+        }
+        for i in 0u64..entries.len() {
+            let name = entries[i].name
+            let kind = entries[i].kind
+            if name == "." || name == ".." {
+                continue
+            }
+            if kind is .Symlink {
+                continue
+            }
+            let full = join_slash(dir, name)
+            let rel = match rel_slash(root, full) {
+                .Some(r) => r,
+                .None => continue,
+            }
+            if kind is .Dir {
+                if vec_contains_str_ci(skip_dirs, name) {
+                    continue
+                }
+                if include_prune.len() > 0 {
+                    let keep = false
+                    for j in 0u64..include_prune.len() {
+                        if may_match_below(include_prune[j], rel) {
+                            keep = true
+                            break
+                        }
+                    }
+                    if !keep {
+                        continue
+                    }
+                }
+                stack.push(full)
+            } else if kind is .File {
+                out.push(rel)
+            }
+        }
+    }
+    sort_strs(mut out)
+    out
+}
+
+pub fn select_files(
+    root: str,
+    include: Vec<str>,
+    exclude: Vec<str>,
+    skip_dirs: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { InstallError } {
+    let all = walk_files(root, skip_dirs, include)?
+    let out: Vec<str> = []
+    for i in 0u64..all.len() {
+        let f = all[i].clone()
+        if any_match(include, f) && !any_match(exclude, f) {
+            out.push(f)
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Process & environment helpers
+// ============================================================================
+
+pub fn show_cmd(program: str, args: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(program)
+    for i in 0u64..args.len() {
+        let a = args[i]
+        b.push_byte(' ')
+        if a.len() == 0 || a.contains(" ") {
+            b.push_byte('"')
+            b.push_str(a)
+            b.push_byte('"')
+        } else {
+            b.push_str(a)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn find_in_path_var(name: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
+    let sep = if ps3_core.is_windows() { ";" } else { ":" }
+    let dirs = std.text.split(path_var, sep)
+    let exts: Vec<str> = if ps3_core.is_windows() && extension(name).len() == 0 {
+        [".exe", ".cmd", ".bat"]
+    } else {
+        [""]
+    }
+    for i in 0u64..dirs.len() {
+        let d = trim_quotes(dirs[i])
+        if d.len() == 0 {
+            continue
+        }
+        for j in 0u64..exts.len() {
+            let cand = join_slash(d, "${name}${exts[j]}")
+            if is_file(cand) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+pub fn find_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(pv) = std.sys.Env.var("PATH") else { return .None }
+    find_in_path_var(name, pv)
+}
+
+pub fn capture_cmd(program: str, args: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    match out.status {
+        .Code { code } if code == 0 => .Some(out.stdout),
+        _ => .None,
+    }
+}
+
+pub fn run_cmd(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { InstallError } {
+    let shown = show_cmd(program, args)
+    let cmd = std.sys.command(program)
+    for i in 0u64..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail err("could not start: $shown (${io_err_msg(e)})")
+    }
+    match out.status {
+        .Code { code } if code == 0 => out.stdout,
+        .Code { code } => fail err("command failed ($code): $shown"),
+        .Signal { number } => fail err("command killed by signal $number: $shown"),
+        .Unknown => fail err("command failed: $shown"),
+    }
+}
+
+pub fn total_ram_bytes_from_meminfo(meminfo: str) -> Option<u64> {
+    let lines = std.text.lines(meminfo)
+    for i in 0u64..lines.len() {
+        let l = lines[i]
+        if l.starts_with("MemTotal:") {
+            let parts = std.text.split_whitespace(l)
+            if parts.len() >= 2 {
+                let kb = parse_u64_radix(parts[1], 10u8) catch { _ => return .None }
+                return .Some(kb * 1024)
+            }
+        }
+    }
+    .None
+}
+
+pub fn total_ram_bytes() -> Option<u64> needs { std.sys.Fs } {
+    if std.os.target() is .Linux {
+        let s = std.sys.Fs.read_text("/proc/meminfo") catch { _ => return .None }
+        total_ram_bytes_from_meminfo(s)
+    } else {
+        .None
+    }
+}
+
+pub fn free_space(p: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows {
+        return .None
+    }
+    let probe = p.clone()
+    let steps: u64 = 0
+    while steps < 32 && !is_dir(probe) && !is_file(probe) {
+        let .Some(par) = parent_dir(probe) else { return .None }
+        if par == probe {
+            break
+        }
+        probe = par
+        steps += 1
+    }
+    let .Some(out) = capture_cmd("df", ["-Pk", probe.clone()], "") else { return .None }
+    let lines = std.text.lines(out)
+    if lines.len() < 2 {
+        return .None
+    }
+    let parts = std.text.split_whitespace(lines[1])
+    if parts.len() < 4 {
+        return .None
+    }
+    let kb = parse_u64_radix(parts[3], 10u8) catch { _ => return .None }
+    .Some(kb * 1024)
+}
+
+pub fn current_dir_env() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        std.sys.Env.var("CD") ?? "."
+    } else {
+        std.sys.Env.var("PWD") ?? "."
+    }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("USERPROFILE") ?? (std.sys.Env.var("HOME") ?? ".")
+}

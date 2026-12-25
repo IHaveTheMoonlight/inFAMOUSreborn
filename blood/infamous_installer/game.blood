@@ -1,0 +1,639 @@
+namespace infamous_installer.game
+
+// Game disc validation (BCES00220), PARAM.SFO parser, ELF/SELF classifier,
+// WWS jobmod extractor, byte carver, and full settings.ini read/write model.
+
+pub struct SfoEntry {
+    pub key: str
+    pub value: str
+}
+
+pub struct Game {
+    pub root: str
+    pub usrdir: str
+    pub sfo: Vec<SfoEntry>
+}
+
+pub fn Game.sfo_get(g: Game, key: str) -> Option<str> {
+    for i in 0u64..g.sfo.len() {
+        if g.sfo[i].key == key {
+            return .Some(g.sfo[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Game.title_id(g: Game) -> str {
+    g.sfo_get("TITLE_ID") ?? "?"
+}
+
+pub fn Game.title(g: Game) -> str {
+    g.sfo_get("TITLE") ?? "?"
+}
+
+pub fn Game.eboot_bin(g: Game) -> str {
+    infamous_installer.util.join_slash(g.usrdir, "EBOOT.BIN")
+}
+
+pub fn Game.eboot_elf(g: Game) -> str {
+    infamous_installer.util.join_slash(g.usrdir, "EBOOT.elf")
+}
+
+pub fn sfo_get_list(entries: Vec<SfoEntry>, key: str) -> Option<str> {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn parse_sfo(d: [u8]) -> Option<Vec<SfoEntry>> {
+    if d.len() < 20 {
+        return .None
+    }
+    if d[0] != 0u8 || d[1] != 'P' || d[2] != 'S' || d[3] != 'F' {
+        return .None
+    }
+    let key_tab = ps3_core.read_le_u32(d, 8).to_u64()
+    let data_tab = ps3_core.read_le_u32(d, 12).to_u64()
+    let n_raw = ps3_core.read_le_u32(d, 16).to_u64()
+    let n = if n_raw < 1024 { n_raw } else { 1024 }
+    let out: Vec<SfoEntry> = []
+    for i in 0u64..n {
+        let e = 20 + i * 16
+        if e + 16 > d.len() {
+            return .None
+        }
+        let key_off = ps3_core.read_le_u16(d, e).to_u64()
+        let fmt = ps3_core.read_le_u16(d, e + 2)
+        let len = ps3_core.read_le_u32(d, e + 4).to_u64()
+        let data_off = ps3_core.read_le_u32(d, e + 12).to_u64()
+        let ks = key_tab + key_off
+        if ks >= d.len() {
+            return .None
+        }
+        let kend = ks
+        while kend < d.len() && d[kend] != 0u8 {
+            kend += 1
+        }
+        if kend >= d.len() {
+            return .None
+        }
+        let key = std.text.from_utf8_lossy(d[ks..kend])
+        let vs = data_tab + data_off
+        let ve = vs + len
+        if ve > d.len() {
+            return .None
+        }
+        let val = if fmt == 0x0404u16 && len >= 4 {
+            let num = ps3_core.read_le_u32(d, vs)
+            "$num"
+        } else {
+            let end_trim = ve
+            while end_trim > vs && d[end_trim - 1] == 0u8 {
+                end_trim -= 1
+            }
+            std.text.from_utf8_lossy(d[vs..end_trim])
+        }
+        out.push(SfoEntry { key, value: val })
+    }
+    out.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    .Some(out)
+}
+
+pub fn read_sfo(path: str) -> Vec<SfoEntry> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let d = infamous_installer.util.read_bytes(path)?
+    let .Some(sfo) = parse_sfo(d.view_of()) else {
+        fail infamous_installer.util.err("$path is not a valid PARAM.SFO")
+    }
+    sfo
+}
+
+pub fn locate(input: str) -> Game needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let cur = input.clone()
+    for _ in 0u64..4 {
+        let sfo_path = infamous_installer.util.join_slash(
+            infamous_installer.util.join_slash(cur, "PS3_GAME"),
+            "PARAM.SFO",
+        )
+        if infamous_installer.util.is_file(sfo_path) {
+            let usrdir = infamous_installer.util.join_slash(
+                infamous_installer.util.join_slash(cur, "PS3_GAME"),
+                "USRDIR",
+            )
+            if !infamous_installer.util.is_dir(usrdir) {
+                fail infamous_installer.util.err("$cur has no PS3_GAME/USRDIR folder")
+            }
+            let sfo = read_sfo(sfo_path)?
+            return Game { root: cur.clone(), usrdir, sfo }
+        }
+        let .Some(par) = infamous_installer.util.parent_dir(cur) else { break }
+        if par == cur {
+            break
+        }
+        cur = par
+    }
+    fail infamous_installer.util.err(
+        "could not find PS3_GAME/PARAM.SFO in or above $input.\n    Point the installer at the folder of your game dump (the one that contains PS3_GAME)."
+    )
+}
+
+pub fn validate_title_id(g: Game, expected_ids: Vec<str>, force: bool) fails { infamous_installer.util.InstallError } {
+    if expected_ids.len() == 0 {
+        return
+    }
+    let tid = g.title_id()
+    if infamous_installer.util.vec_contains_str(expected_ids, tid) {
+        return
+    }
+    if force {
+        return
+    }
+    let joined = infamous_installer.util.join_strs(expected_ids, ", ")
+    fail infamous_installer.util.err(
+        "this port is for ($joined), but the dump is ${g.title()} [$tid]. (--force tries anyway.)"
+    )
+}
+
+pub fn validate_bces00220(g: Game) fails { infamous_installer.util.InstallError } {
+    let ids: Vec<str> = ["BCES00220"]
+    validate_title_id(g, ids, false)?
+}
+
+@derive(Copy, Eq)
+pub enum ExecKind {
+    Elf
+    RetailSelf
+    DebugSelf
+    Unknown
+}
+
+pub fn ExecKind.name(k: ExecKind) -> str {
+    match k {
+        .Elf => "Elf",
+        .RetailSelf => "RetailSelf",
+        .DebugSelf => "DebugSelf",
+        .Unknown => "Unknown",
+    }
+}
+
+pub fn classify_bytes(h: [u8]) -> ExecKind {
+    if h.len() >= 4 && h[0] == 0x7Fu8 && h[1] == 'E' && h[2] == 'L' && h[3] == 'F' {
+        if h.len() >= 0x14 && h[4] == 2u8 && h[5] == 2u8 && ps3_core.read_be_u16(h, 0x12) == 21u16 {
+            return .Elf
+        }
+        return .Unknown
+    }
+    if h.len() >= 4 && h[0] == 'S' && h[1] == 'C' && h[2] == 'E' && h[3] == 0u8 {
+        if h.len() >= 10 && ps3_core.read_be_u16(h, 8) == 0x8000u16 {
+            return .DebugSelf
+        }
+        return .RetailSelf
+    }
+    .Unknown
+}
+
+pub fn classify(path: str) -> ExecKind needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => fail infamous_installer.util.err("opening $path: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let _ = std.sys.Fs.read_at(fd, 0, 64, mut buf) catch {
+        e => fail infamous_installer.util.err("reading $path: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    classify_bytes(buf.view_of())
+}
+
+pub fn manual_decrypt_help(bin_path: str) -> str {
+    "Your EBOOT.BIN is encrypted (a retail SELF). The installer needs the decrypted EBOOT.elf.\nEasiest: re-run with --rpcs3 \"<path to rpcs3>\" and the installer will ask RPCS3 to do it.\nOr by hand in RPCS3: Utilities -> Decrypt PS3 Binaries -> pick\n    $bin_path\nRPCS3 writes EBOOT.elf next to it; then run the installer again."
+}
+
+pub fn decrypt_with_rpcs3(rpcs3_path: str, bin_path: str) needs { std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let cwd = infamous_installer.util.parent_dir(rpcs3_path) ?? ""
+    let _ = infamous_installer.util.run_cmd(rpcs3_path, ["--decrypt", bin_path.clone()], cwd)?
+}
+
+/// Scans ELF bytes for embedded WWS job modules (`0xC0DEC0DE` magic at +0x20 with four leading `ila`).
+pub struct JobMod {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+pub fn extract_jobmods_bytes(d: [u8]) -> Vec<JobMod> fails { infamous_installer.util.InstallError } {
+    let out: Vec<JobMod> = []
+    let names: Vec<str> = []
+    let i: u64 = 0x20
+    while i + 4 <= d.len() {
+        if d[i] == 0xC0u8 && d[i + 1] == 0xDEu8 && d[i + 2] == 0xC0u8 && d[i + 3] == 0xDEu8 && ((i - 0x20) % 4) == 0 {
+            let start = i - 0x20
+            if start + 0x18 <= d.len() {
+                let entry = ps3_core.read_be_u32(d, start + 0x10)
+                let size = ps3_core.read_be_u32(d, start + 0x14).to_u64()
+                let ila = true
+                for k in 0u64..4 {
+                    let w = ps3_core.read_be_u32(d, start + 4 * k)
+                    if (w >> 25u32) != 0x21u32 {
+                        ila = false
+                        break
+                    }
+                }
+                if ila && size >= 0x24 && size <= 0x40000 && start + size <= d.len() && entry.to_u64() < size {
+                    let mod_slice = d[start..(start + size)]
+                    let h = infamous_installer.hash.sha1_hex(mod_slice)
+                    let h12: view str = h[0..12]
+                    let entry_hex = std.text.fmt_hex_u64_upper(entry.to_u64(), 4)
+                    let name = "jobmod_${h12}_e$entry_hex"
+                    if !infamous_installer.util.vec_contains_str(names, name) {
+                        names.push(name.clone())
+                        out.push(JobMod { name: name.clone(), data: infamous_installer.util.slice_to_vec(mod_slice) })
+                    }
+                    i = start + size
+                    continue
+                }
+            }
+        }
+        i += 4
+    }
+    if out.len() == 0 {
+        fail infamous_installer.util.err("no WWS job modules (C0DEC0DE) found")
+    }
+    out
+}
+
+pub fn extract_jobmods(elf_path: str, out_dir: str) -> Vec<str> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let d = infamous_installer.util.read_bytes(elf_path)?
+    let mods = extract_jobmods_bytes(d.view_of())?
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        e => fail infamous_installer.util.err("creating $out_dir: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    let names: Vec<str> = []
+    for i in 0u64..mods.len() {
+        let p = infamous_installer.util.join_slash(out_dir, "${mods[i].name}.bin")
+        infamous_installer.util.write_file(p, mods[i].data.view_of())?
+        names.push(mods[i].name.clone())
+    }
+    names
+}
+
+pub fn carve(src: str, offset: u64, len: u64, dst: str) needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let d = infamous_installer.util.read_bytes(src)?
+    if offset > d.len() || len > d.len() - offset {
+        fail infamous_installer.util.err("carve $offset+$len is past the end of $src (${d.len()} bytes)")
+    }
+    infamous_installer.util.write_file(dst, d.view_of()[offset..(offset + len)])?
+}
+
+// ============================================================================
+// settings.ini read / write model (matches infamous-launch.rs + extended knobs)
+// ============================================================================
+
+pub struct SettingRow {
+    pub key: str
+    pub label: str
+    pub hint: str
+    pub vals: Vec<str>
+    pub names: Vec<str>
+    pub fallback: u64
+}
+
+pub fn setting_rows() -> Vec<SettingRow> {
+    [
+        SettingRow {
+            key: "FULLSCREEN",
+            label: "Display Mode",
+            hint: "Also switchable in game with F11.",
+            vals: ["0", "1"],
+            names: ["Windowed", "Fullscreen"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "RES_SCALE",
+            label: "Resolution",
+            hint: "Internal rendering resolution.",
+            vals: ["1", "1.5", "2", "2.5", "3"],
+            names: ["720p", "1080p", "1440p", "1800p", "2160p (4K)"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "PRESENT_VSYNC",
+            label: "V-Sync",
+            hint: "Synchronise frames with the monitor's refresh rate.",
+            vals: ["0", "1"],
+            names: ["Off", "On"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "UI_FPS_CAP",
+            label: "Frame Rate Limit",
+            hint: "Upper limit for the frame rate.",
+            vals: ["0", "60", "50", "45", "40", "30"],
+            names: ["Off", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "UPSCALER",
+            label: "Upscaling",
+            hint: "NVIDIA DLSS needs an RTX GPU; AMD FSR works on any modern GPU.",
+            vals: ["off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance"],
+            names: ["Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "FSR_FG",
+            label: "Frame Generation",
+            hint: "AMD FSR frame generation.",
+            vals: ["0", "1"],
+            names: ["Off", "On (FSR)"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "SHADOWS",
+            label: "Shadows",
+            hint: "",
+            vals: ["1", "0"],
+            names: ["On", "Off"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "TEX_ANISO",
+            label: "Texture Filter",
+            hint: "",
+            vals: ["-1", "0", "4", "8", "16"],
+            names: ["Game Default", "Bilinear", "Anisotropic 4x", "Anisotropic 8x", "Anisotropic 16x"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "TEX_MIPS",
+            label: "Mipmaps",
+            hint: "",
+            vals: ["1", "0"],
+            names: ["On", "Off"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "DEPTH_BLUR",
+            label: "Depth Blur",
+            hint: "Depth-of-field blur post-process.",
+            vals: ["1", "0"],
+            names: ["On", "Off"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "CAR_PARK_SCALE",
+            label: "Car Park Scale",
+            hint: "Scaling multiplier for parked/LOD vehicles.",
+            vals: ["1.0", "1.25", "1.5", "2.0"],
+            names: ["1.0x", "1.25x", "1.5x", "2.0x"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "LOD_CLASS_SCALE",
+            label: "LOD Distance Scale",
+            hint: "Level-of-detail distance multiplier.",
+            vals: ["1.0", "1.25", "1.5", "2.0", "3.0"],
+            names: ["1.0x", "1.25x", "1.5x", "2.0x", "3.0x"],
+            fallback: 2,
+        },
+        SettingRow {
+            key: "KBM_GLYPHS",
+            label: "Button Prompts",
+            hint: "Automatic follows whichever device you used last.",
+            vals: ["1", "0", "2"],
+            names: ["Automatic", "Controller", "Keyboard & Mouse"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "PAD_MOUSE_SPEED",
+            label: "Mouse Speed",
+            hint: "",
+            vals: ["900", "650", "450", "325", "225"],
+            names: ["1 (Slow)", "2", "3", "4", "5 (Fast)"],
+            fallback: 2,
+        },
+        SettingRow {
+            key: "TRAINER",
+            label: "In-Game Trainer (F10)",
+            hint: "Toggle F10 trainer overlay.",
+            vals: ["1", "0"],
+            names: ["Enabled", "Disabled"],
+            fallback: 0,
+        },
+        SettingRow {
+            key: "PS3_LANG",
+            label: "Language",
+            hint: "Dialogue, subtitles and HUD. Korean and Chinese are text only.",
+            vals: ["english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t"],
+            names: ["English (US)", "English (UK)", "French", "German", "Italian", "Spanish", "Dutch", "Polish", "Portuguese", "Russian", "Korean (text)", "Chinese (text)"],
+            fallback: 0,
+        },
+    ]
+}
+
+pub fn ini_order() -> Vec<str> {
+    [
+        "FULLSCREEN",
+        "PRESENT_VSYNC",
+        "UI_FPS_CAP",
+        "KBM_GLYPHS",
+        "PAD_MOUSE_SPEED",
+        "RES_SCALE",
+        "SHADOWS",
+        "TEX_ANISO",
+        "TEX_MIPS",
+        "DEPTH_BLUR",
+        "CAR_PARK_SCALE",
+        "LOD_CLASS_SCALE",
+        "UPSCALER",
+        "FSR_FG",
+        "TRAINER",
+        "PS3_LANG",
+    ]
+}
+
+pub fn SettingRow.find_value(row: SettingRow, v: str) -> Option<u64> {
+    let t = v.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    for i in 0u64..row.vals.len() {
+        if row.vals[i] == t {
+            return .Some(i)
+        }
+    }
+    if row.key == "RES_SCALE" || row.key == "LOD_CLASS_SCALE" || row.key == "CAR_PARK_SCALE" {
+        let f = std.num.parse_f64(t) catch { _ => return .None }
+        for i in 0u64..row.vals.len() {
+            let rv = std.num.parse_f64(row.vals[i]) catch { _ => continue }
+            if std.f64.abs(rv - f) < 0.01 {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+pub struct IniEntry {
+    pub key: str
+    pub value: str
+}
+
+pub struct GameSettings {
+    pub fullscreen: bool
+    pub res_scale: str
+    pub vsync: bool
+    pub fps_cap: u32
+    pub language: str
+    pub depth_blur: bool
+    pub car_park_scale: str
+    pub lod_scale: str
+    pub upscaler: str
+    pub frame_gen: bool
+    pub trainer: bool
+    pub shadows: bool
+    pub tex_aniso: i32
+    pub tex_mips: bool
+    pub kbm_glyphs: u32
+    pub mouse_speed: u32
+    pub extra: Vec<IniEntry>
+}
+
+pub fn GameSettings.defaults() -> GameSettings {
+    GameSettings {
+        fullscreen: false,
+        res_scale: "1",
+        vsync: false,
+        fps_cap: 0u32,
+        language: "english",
+        depth_blur: true,
+        car_park_scale: "1.0",
+        lod_scale: "1.5",
+        upscaler: "off",
+        frame_gen: false,
+        trainer: true,
+        shadows: true,
+        tex_aniso: -1,
+        tex_mips: true,
+        kbm_glyphs: 1u32,
+        mouse_speed: 450u32,
+        extra: [],
+    }
+}
+
+pub fn parse_ini_pairs(text: str) -> Vec<IniEntry> {
+    let out: Vec<IniEntry> = []
+    let lines = std.text.lines(text)
+    for i in 0u64..lines.len() {
+        let l = infamous_installer.util.trim_trailing_cr(lines[i]).trim()
+        if l.len() == 0 || l.starts_with(";") || l.starts_with("#") {
+            continue
+        }
+        let pair = std.text.split_once(l, "=") catch { _ => continue }
+        let k = pair.before.trim()
+        let v = pair.after.trim()
+        if k.len() == 0 {
+            continue
+        }
+        let replaced = false
+        for j in 0u64..out.len() {
+            if out[j].key == k {
+                out[j] = IniEntry { key: k.clone(), value: v.clone() }
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            out.push(IniEntry { key: k.clone(), value: v.clone() })
+        }
+    }
+    out
+}
+
+pub fn GameSettings.from_ini(text: str) -> GameSettings {
+    let s = GameSettings.defaults()
+    let pairs = parse_ini_pairs(text)
+    for i in 0u64..pairs.len() {
+        let k = pairs[i].key.clone()
+        let v = pairs[i].value.clone()
+        match k {
+            "FULLSCREEN" => s.fullscreen = v == "1",
+            "RES_SCALE" => s.res_scale = v,
+            "PRESENT_VSYNC" => s.vsync = v == "1",
+            "UI_FPS_CAP" => s.fps_cap = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { _ => 0 }).to_u32(),
+            "PS3_LANG" => s.language = v,
+            "DEPTH_BLUR" => s.depth_blur = v != "0",
+            "CAR_PARK_SCALE" => s.car_park_scale = v,
+            "LOD_CLASS_SCALE" => s.lod_scale = v,
+            "UPSCALER" => s.upscaler = v,
+            "FSR_FG" => s.frame_gen = v == "1",
+            "TRAINER" => s.trainer = v != "0",
+            "SHADOWS" => s.shadows = v != "0",
+            "TEX_ANISO" => s.tex_aniso = (infamous_installer.util.parse_i64_radix(v, 10u8) catch { _ => -1 }).to_i32(),
+            "TEX_MIPS" => s.tex_mips = v != "0",
+            "KBM_GLYPHS" => s.kbm_glyphs = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { _ => 1 }).to_u32(),
+            "PAD_MOUSE_SPEED" => s.mouse_speed = (infamous_installer.util.parse_u64_radix(v, 10u8) catch { _ => 450 }).to_u32(),
+            _ => s.extra.push(IniEntry { key: k, value: v }),
+        }
+    }
+    s
+}
+
+priv fn bool_ini(b: bool) -> str {
+    if b { "1" } else { "0" }
+}
+
+pub fn GameSettings.to_ini(s: GameSettings) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("; inFamous recomp settings (written by infamous-installer / F10 menu). Loaded at startup; overrides the launcher.\n")
+    out.push_str("FULLSCREEN=${bool_ini(s.fullscreen)}\n")
+    out.push_str("PRESENT_VSYNC=${bool_ini(s.vsync)}\n")
+    out.push_str("UI_FPS_CAP=${s.fps_cap}\n")
+    out.push_str("KBM_GLYPHS=${s.kbm_glyphs}\n")
+    out.push_str("PAD_MOUSE_SPEED=${s.mouse_speed}\n")
+    out.push_str("RES_SCALE=${s.res_scale}\n")
+    out.push_str("SHADOWS=${bool_ini(s.shadows)}\n")
+    out.push_str("TEX_ANISO=${s.tex_aniso}\n")
+    out.push_str("TEX_MIPS=${bool_ini(s.tex_mips)}\n")
+    out.push_str("DEPTH_BLUR=${bool_ini(s.depth_blur)}\n")
+    out.push_str("CAR_PARK_SCALE=${s.car_park_scale}\n")
+    out.push_str("LOD_CLASS_SCALE=${s.lod_scale}\n")
+    out.push_str("UPSCALER=${s.upscaler}\n")
+    out.push_str("FSR_FG=${bool_ini(s.frame_gen)}\n")
+    out.push_str("TRAINER=${bool_ini(s.trainer)}\n")
+    out.push_str("PS3_LANG=${s.language}\n")
+    let extras = s.extra.clone()
+    extras.sort_by { a, b => std.text.cmp(a.key, b.key) }
+    for i in 0u64..extras.len() {
+        out.push_str("${extras[i].key}=${extras[i].value}\n")
+    }
+    out.into_str_lossy()
+}
+
+pub fn GameSettings.load(path: str) -> GameSettings needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch { _ => return GameSettings.defaults() }
+    GameSettings.from_ini(txt)
+}
+
+pub fn GameSettings.save(s: GameSettings, path: str) needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    infamous_installer.util.write_text(path, s.to_ini())?
+}
+
+pub fn GameSettings.set_extra(mut s: GameSettings, key: str, value: str) {
+    for i in 0u64..s.extra.len() {
+        if s.extra[i].key == key {
+            s.extra[i] = IniEntry { key: key.clone(), value: value.clone() }
+            return
+        }
+    }
+    s.extra.push(IniEntry { key: key.clone(), value: value.clone() })
+}
+
+pub fn GameSettings.get_extra(s: GameSettings, key: str) -> Option<str> {
+    for i in 0u64..s.extra.len() {
+        if s.extra[i].key == key {
+            return .Some(s.extra[i].value.clone())
+        }
+    }
+    .None
+}

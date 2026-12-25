@@ -1,0 +1,1702 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Video, Container & Player HLE Subsystem (100% Pure Blood)
+//   - cellPamf     : Big-endian PAMF header / stream / entry-point parser
+//   - cellDmux     : Real MPEG-PS / PAMF PES elementary stream demuxer
+//   - cellVdec     : Video decoder HLE + guest CellVdecPicItem marshalling
+//   - cellVdecDivx : DivX decoder HLE
+//   - cellVpost    : Real YUV420P/YUV422P -> RGBA8888/ARGB8888 conversion &
+//                    bilinear scaling in pure Blood
+//   - cellSail     : Full player lifecycle state machine & transition events
+// ============================================================================
+
+// ============================================================================
+// 1. cellPamf (PlayStation AV Media File)
+// ============================================================================
+
+pub const CELL_PAMF_ERROR_INVALID_ARG: i32 = -2141125887      // 0x80610301
+pub const CELL_PAMF_ERROR_INVALID_HEADER: i32 = -2141125886   // 0x80610302
+pub const CELL_PAMF_ERROR_STREAM_NOT_FOUND: i32 = -2141125885 // 0x80610303
+pub const CELL_PAMF_ERROR_EP_NOT_FOUND: i32 = -2141125884     // 0x80610304
+pub const CELL_PAMF_ERROR_NOT_AVAILABLE: i32 = -2141125883    // 0x80610305
+
+pub const CELL_PAMF_STREAM_TYPE_AVC: u8 = 0u8
+pub const CELL_PAMF_STREAM_TYPE_M2V: u8 = 1u8
+pub const CELL_PAMF_STREAM_TYPE_ATRAC3PLUS: u8 = 2u8
+pub const CELL_PAMF_STREAM_TYPE_PAMF_LPCM: u8 = 3u8
+pub const CELL_PAMF_STREAM_TYPE_AC3: u8 = 4u8
+pub const CELL_PAMF_STREAM_TYPE_USER_DATA: u8 = 5u8
+
+pub const CELL_PAMF_CODEC_TYPE_AVC: u8 = 0x1Bu8
+pub const CELL_PAMF_CODEC_TYPE_M2V: u8 = 0x02u8
+pub const CELL_PAMF_CODEC_TYPE_ATRAC3PLUS: u8 = 0xDCu8
+pub const CELL_PAMF_CODEC_TYPE_LPCM: u8 = 0x80u8
+pub const CELL_PAMF_CODEC_TYPE_AC3: u8 = 0x81u8
+
+pub const CELL_PAMF_MAGIC: u32 = 0x50414D46u32   // "PAMF"
+pub const CELL_PAMF_VERSION: u32 = 0x00040100u32 // v4.1.0
+
+pub const PAMF_OFF_MAGIC: u32 = 0x00u32
+pub const PAMF_OFF_VERSION: u32 = 0x04u32
+pub const PAMF_OFF_DATA_OFFSET: u32 = 0x08u32
+pub const PAMF_OFF_DATA_SIZE: u32 = 0x0Cu32
+pub const PAMF_OFF_STREAM_TABLE: u32 = 0x10u32
+pub const PAMF_OFF_NUM_STREAMS: u32 = 0x14u32
+pub const PAMF_OFF_PRESENT_START: u32 = 0x18u32
+pub const PAMF_OFF_PRESENT_END: u32 = 0x1Cu32
+pub const PAMF_OFF_MUX_RATE: u32 = 0x20u32
+pub const PAMF_OFF_EP_OFFSET: u32 = 0x24u32
+pub const PAMF_OFF_EP_COUNT: u32 = 0x28u32
+pub const PAMF_MIN_HEADER_SIZE: u32 = 0x2Cu32
+pub const PAMF_STREAM_DESC_SIZE: u32 = 24u32
+
+pub const PAMF_MAX_READERS: u64 = 8u64
+
+priv fn pamf_raw_type_to_sdk(raw_type: u8) -> i32 {
+    match raw_type {
+        1 => CELL_PAMF_STREAM_TYPE_AVC.to_i32(),
+        2 => CELL_PAMF_STREAM_TYPE_M2V.to_i32(),
+        3 => CELL_PAMF_STREAM_TYPE_ATRAC3PLUS.to_i32(),
+        4 => CELL_PAMF_STREAM_TYPE_AC3.to_i32(),
+        5 => CELL_PAMF_STREAM_TYPE_PAMF_LPCM.to_i32(),
+        6 => CELL_PAMF_STREAM_TYPE_USER_DATA.to_i32(),
+        _ => -1i32,
+    }
+}
+
+priv fn pamf_audio_sample_rate(code: u8) -> u32 {
+    match code {
+        1 => 44100u32,
+        2 => 48000u32,
+        _ => 48000u32,
+    }
+}
+
+priv fn pamf_audio_channels(code: u8) -> u8 {
+    match code {
+        1 => 1u8,
+        2 => 2u8,
+        6 => 6u8,
+        8 => 8u8,
+        _ => 2u8,
+    }
+}
+
+priv fn pamf_lpcm_bits(code: u8) -> u8 {
+    match code {
+        1 => 16u8,
+        2 => 24u8,
+        _ => 16u8,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PamfReaderSlot {
+    pub in_use: bool = false
+    pub reader_ea: u32 = 0u32
+    pub pamf_addr: u32 = 0u32
+    pub pamf_size: u32 = 0u32
+    pub data_offset: u32 = 0u32
+    pub data_size: u32 = 0u32
+    pub stream_table_offset: u32 = 0u32
+    pub num_streams: u8 = 0u8
+    pub current_stream: u8 = 0u8
+}
+
+pub struct PamfState {
+    pub readers: [PamfReaderSlot; 8]
+}
+
+pub fn PamfState.new() -> PamfState {
+    PamfState { readers: [PamfReaderSlot {}; 8] }
+}
+
+priv fn pamf_find_or_alloc(mut st: PamfState, ea: u32) -> i32 {
+    if ea == 0u32 { return -1i32 }
+    for i in 0u64..PAMF_MAX_READERS {
+        if st.readers[i].in_use && st.readers[i].reader_ea == ea {
+            return i.to_i32()
+        }
+    }
+    for i in 0u64..PAMF_MAX_READERS {
+        if !st.readers[i].in_use {
+            st.readers[i] = PamfReaderSlot { in_use: true, reader_ea: ea, ..PamfReaderSlot {} }
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+priv fn pamf_find(st: PamfState, ea: u32) -> i32 {
+    if ea == 0u32 { return -1i32 }
+    for i in 0u64..PAMF_MAX_READERS {
+        if st.readers[i].in_use && st.readers[i].reader_ea == ea {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+@overflow(wrap)
+pub fn cell_pamf_reader_initialize(
+    mut st: PamfState,
+    vm: ps3_vm.GuestVm,
+    reader_ea: u32,
+    pamf_addr: u32,
+    pamf_size: u32,
+    _attribute: u32,
+) -> i32 {
+    if reader_ea == 0u32 || pamf_addr == 0u32 || pamf_size < PAMF_MIN_HEADER_SIZE {
+        return CELL_PAMF_ERROR_INVALID_ARG
+    }
+    let magic = vm.read_u32(pamf_addr + PAMF_OFF_MAGIC)
+    if magic != CELL_PAMF_MAGIC {
+        return CELL_PAMF_ERROR_INVALID_HEADER
+    }
+    let idx = pamf_find_or_alloc(mut st, reader_ea)
+    if idx < 0i32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let si = idx.to_u64()
+    st.readers[si] = PamfReaderSlot {
+        in_use: true,
+        reader_ea,
+        pamf_addr,
+        pamf_size,
+        data_offset: vm.read_u32(pamf_addr + PAMF_OFF_DATA_OFFSET),
+        data_size: vm.read_u32(pamf_addr + PAMF_OFF_DATA_SIZE),
+        stream_table_offset: vm.read_u32(pamf_addr + PAMF_OFF_STREAM_TABLE),
+        num_streams: vm.read_u16(pamf_addr + PAMF_OFF_NUM_STREAMS).to_u8(),
+        current_stream: 0u8,
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_pamf_reader_get_presentation_start_time(st: PamfState, mut vm: ps3_vm.GuestVm, reader_ea: u32, out_addr: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 || out_addr == 0u32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let base = st.readers[idx.to_u64()].pamf_addr
+    vm.write_u64(out_addr, vm.read_u32(base + PAMF_OFF_PRESENT_START).to_u64())
+    ps3_core.CELL_OK
+}
+
+pub fn cell_pamf_reader_get_presentation_end_time(st: PamfState, mut vm: ps3_vm.GuestVm, reader_ea: u32, out_addr: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 || out_addr == 0u32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let base = st.readers[idx.to_u64()].pamf_addr
+    vm.write_u64(out_addr, vm.read_u32(base + PAMF_OFF_PRESENT_END).to_u64())
+    ps3_core.CELL_OK
+}
+
+pub fn cell_pamf_reader_get_mux_rate_bound(st: PamfState, vm: ps3_vm.GuestVm, reader_ea: u32) -> u32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 { return 0u32 }
+    vm.read_u32(st.readers[idx.to_u64()].pamf_addr + PAMF_OFF_MUX_RATE)
+}
+
+pub fn cell_pamf_reader_get_number_of_streams(st: PamfState, reader_ea: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    st.readers[idx.to_u64()].num_streams.to_i32()
+}
+
+@overflow(wrap)
+pub fn cell_pamf_reader_get_number_of_specific_streams(st: PamfState, vm: ps3_vm.GuestVm, reader_ea: u32, stream_type: u8) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let r = st.readers[idx.to_u64()]
+    let count: i32 = 0i32
+    for i in 0u32..r.num_streams.to_u32() {
+        let desc = r.pamf_addr + r.stream_table_offset + i * PAMF_STREAM_DESC_SIZE
+        let raw_t = vm.read_u8(desc)
+        if pamf_raw_type_to_sdk(raw_t) == stream_type.to_i32() {
+            count = count + 1i32
+        }
+    }
+    count
+}
+
+@overflow(wrap)
+pub fn cell_pamf_reader_set_stream_with_type(mut st: PamfState, vm: ps3_vm.GuestVm, reader_ea: u32, stream_type: u8, stream_index: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let si = idx.to_u64()
+    let r = st.readers[si]
+    let found: u32 = 0u32
+    for i in 0u32..r.num_streams.to_u32() {
+        let desc = r.pamf_addr + r.stream_table_offset + i * PAMF_STREAM_DESC_SIZE
+        let raw_t = vm.read_u8(desc)
+        if pamf_raw_type_to_sdk(raw_t) == stream_type.to_i32() {
+            if found == stream_index {
+                st.readers[si].current_stream = i.to_u8()
+                return ps3_core.CELL_OK
+            }
+            found = found + 1u32
+        }
+    }
+    CELL_PAMF_ERROR_STREAM_NOT_FOUND
+}
+
+pub fn cell_pamf_reader_set_stream_with_type_and_channel(mut st: PamfState, vm: ps3_vm.GuestVm, reader_ea: u32, stream_type: u8, channel: u32) -> i32 {
+    cell_pamf_reader_set_stream_with_type(mut st, vm, reader_ea, stream_type, channel)
+}
+
+pub fn cell_pamf_reader_set_stream_with_index(mut st: PamfState, reader_ea: u32, stream_index: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let si = idx.to_u64()
+    if stream_index >= st.readers[si].num_streams.to_u32() {
+        return CELL_PAMF_ERROR_STREAM_NOT_FOUND
+    }
+    st.readers[si].current_stream = stream_index.to_u8()
+    ps3_core.CELL_OK
+}
+
+pub fn cell_pamf_reader_get_stream_index(st: PamfState, reader_ea: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    st.readers[idx.to_u64()].current_stream.to_i32()
+}
+
+// Writes big-endian CellPamf*Info into guest memory
+@overflow(wrap)
+pub fn cell_pamf_reader_get_stream_info(
+    st: PamfState,
+    mut vm: ps3_vm.GuestVm,
+    reader_ea: u32,
+    info_addr: u32,
+    info_size: u32,
+) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 || info_addr == 0u32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let r = st.readers[idx.to_u64()]
+    if r.current_stream >= r.num_streams {
+        return CELL_PAMF_ERROR_STREAM_NOT_FOUND
+    }
+    let desc = r.pamf_addr + r.stream_table_offset + r.current_stream.to_u32() * PAMF_STREAM_DESC_SIZE
+    let sdk_type = pamf_raw_type_to_sdk(vm.read_u8(desc))
+    match sdk_type {
+        0 => {
+            // CellPamfAvcInfo (18 bytes)
+            if info_size >= 18u32 {
+                vm.memset(info_addr, 0u8, 18u64)
+                let b4 = vm.read_u8(desc + 4u32)
+                let b5 = vm.read_u8(desc + 5u32)
+                vm.write_u8(info_addr + 0u32, vm.read_u8(desc + 2u32))            // profileIdc
+                vm.write_u8(info_addr + 1u32, vm.read_u8(desc + 3u32))            // levelIdc
+                vm.write_u16(info_addr + 2u32, vm.read_u16(desc + 14u32))         // horizontalSize
+                vm.write_u16(info_addr + 4u32, vm.read_u16(desc + 16u32))         // verticalSize
+                vm.write_u8(info_addr + 6u32, vm.read_u8(desc + 18u32))           // cropLeft
+                vm.write_u8(info_addr + 7u32, vm.read_u8(desc + 19u32))           // cropRight
+                vm.write_u8(info_addr + 8u32, vm.read_u8(desc + 20u32))           // cropTop
+                vm.write_u8(info_addr + 9u32, vm.read_u8(desc + 21u32))           // cropBottom
+                vm.write_u8(info_addr + 10u32, (b4 >> 7u8) & 1u8)                 // frameMbsOnlyFlag
+                vm.write_u8(info_addr + 11u32, (b4 >> 6u8) & 1u8)                 // videoSignalInfoFlag
+                vm.write_u8(info_addr + 12u32, (b5 >> 4u8) & 0x0Fu8)              // frameRateCode
+                vm.write_u8(info_addr + 13u32, b5 & 0x0Fu8)                       // aspectRatioIdc
+                vm.write_u16(info_addr + 14u32, vm.read_u16(desc + 6u32))         // sarWidth
+                vm.write_u16(info_addr + 16u32, vm.read_u16(desc + 8u32))         // sarHeight
+            }
+            ps3_core.CELL_OK
+        }
+        2 => {
+            // CellPamfAtrac3plusInfo (8 bytes)
+            if info_size >= 5u32 {
+                vm.write_u32(info_addr + 0u32, pamf_audio_sample_rate(vm.read_u8(desc + 12u32)))
+                vm.write_u8(info_addr + 4u32, pamf_audio_channels(vm.read_u8(desc + 10u32)))
+            }
+            ps3_core.CELL_OK
+        }
+        3 => {
+            // CellPamfLpcmInfo (8 bytes)
+            if info_size >= 6u32 {
+                vm.write_u32(info_addr + 0u32, pamf_audio_sample_rate(vm.read_u8(desc + 12u32)))
+                vm.write_u8(info_addr + 4u32, pamf_audio_channels(vm.read_u8(desc + 10u32)))
+                vm.write_u8(info_addr + 5u32, pamf_lpcm_bits(vm.read_u8(desc + 11u32)))
+            }
+            ps3_core.CELL_OK
+        }
+        4 => {
+            // CellPamfAc3Info (8 bytes)
+            if info_size >= 5u32 {
+                vm.write_u32(info_addr + 0u32, pamf_audio_sample_rate(vm.read_u8(desc + 12u32)))
+                vm.write_u8(info_addr + 4u32, pamf_audio_channels(vm.read_u8(desc + 10u32)))
+            }
+            ps3_core.CELL_OK
+        }
+        _ => CELL_PAMF_ERROR_NOT_AVAILABLE,
+    }
+}
+
+pub fn cell_pamf_stream_type_to_es_filter_id(mut vm: ps3_vm.GuestVm, stream_type: u8, stream_index: u8, filter_id_addr: u32) -> i32 {
+    if filter_id_addr == 0u32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    vm.write_u8(filter_id_addr + 0u32, stream_type)
+    vm.write_u8(filter_id_addr + 1u32, stream_index)
+    vm.write_u8(filter_id_addr + 2u32, 0u8)
+    vm.write_u8(filter_id_addr + 3u32, 0u8)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_pamf_reader_get_number_of_ep(st: PamfState, mut vm: ps3_vm.GuestVm, reader_ea: u32, num_ep_addr: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 || num_ep_addr == 0u32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    vm.write_u32(num_ep_addr, vm.read_u32(st.readers[idx.to_u64()].pamf_addr + PAMF_OFF_EP_COUNT))
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_pamf_reader_get_ep(st: PamfState, mut vm: ps3_vm.GuestVm, reader_ea: u32, ep_index: u32, ep_addr: u32) -> i32 {
+    let idx = pamf_find(st, reader_ea)
+    if idx < 0i32 || ep_addr == 0u32 { return CELL_PAMF_ERROR_INVALID_ARG }
+    let base = st.readers[idx.to_u64()].pamf_addr
+    let ep_count = vm.read_u32(base + PAMF_OFF_EP_COUNT)
+    if ep_index >= ep_count {
+        return CELL_PAMF_ERROR_EP_NOT_FOUND
+    }
+    let ep_table = vm.read_u32(base + PAMF_OFF_EP_OFFSET)
+    let entry = base + ep_table + ep_index * 8u32
+    vm.write_u32(ep_addr + 0u32, vm.read_u32(entry + 0u32))
+    vm.write_u32(ep_addr + 4u32, vm.read_u32(entry + 4u32))
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// 2. cellDmux (Real MPEG-PS / PAMF Elementary Stream Demuxer)
+// ============================================================================
+
+pub const CELL_DMUX_ERROR_ARG: i32 = -2141126143   // 0x80610201
+pub const CELL_DMUX_ERROR_SEQ: i32 = -2141126142   // 0x80610202
+pub const CELL_DMUX_ERROR_BUSY: i32 = -2141126141  // 0x80610203
+pub const CELL_DMUX_ERROR_EMPTY: i32 = -2141126140 // 0x80610204
+pub const CELL_DMUX_ERROR_FATAL: i32 = -2141126139 // 0x80610205
+
+pub const CELL_DMUX_MAX_HANDLES: u64 = 8u64
+pub const CELL_DMUX_MAX_ES: u64 = 16u64
+pub const CELL_DMUX_TYPE_PAMF: u32 = 0u32
+
+pub const CELL_DMUX_MSG_TYPE_DEMUX_DONE: u32 = 0u32
+pub const CELL_DMUX_MSG_TYPE_FATAL_ERR: u32 = 1u32
+pub const CELL_DMUX_MSG_TYPE_PROG_END_CODE: u32 = 2u32
+pub const CELL_DMUX_ES_MSG_TYPE_AU_FOUND: u32 = 0u32
+pub const CELL_DMUX_ES_MSG_TYPE_FLUSH_DONE: u32 = 1u32
+
+pub const DMUX_SCRATCH_OFFSET: u32 = 0x52000u32
+
+@derive(Copy, Eq)
+pub struct DmuxAuInfo {
+    pub au_addr: u32 = 0u32
+    pub au_size: u32 = 0u32
+    pub pts: u64 = 0u64
+    pub dts: u64 = 0u64
+    pub user_data: u64 = 0u64
+    pub is_rap: u32 = 0u32
+    pub stream_id: u8 = 0u8
+    pub sub_stream_id: u8 = 0u8
+}
+
+@derive(Copy, Eq)
+pub struct DmuxEvent {
+    pub is_es: bool = false
+    pub dmux_handle: u32 = 0u32
+    pub es_handle: u32 = 0u32
+    pub msg_type: u32 = 0u32
+    pub msg_data: u32 = 0u32
+}
+
+pub struct DmuxSlot {
+    pub in_use: bool
+    pub stream_type: u32
+    pub cb_func: u32
+    pub cb_arg: u32
+    pub stream_addr: u32
+    pub stream_size: u32
+    pub user_data: u64
+    pub au_seq_no: u32
+}
+
+pub struct DmuxEsSlot {
+    pub in_use: bool
+    pub dmux_id: u32
+    pub filter_major: u8
+    pub filter_minor: u8
+    pub es_cb_func: u32
+    pub es_cb_arg: u32
+    pub queue: Vec<DmuxAuInfo>
+}
+
+pub struct DmuxState {
+    pub dmux: Vec<DmuxSlot>
+    pub es: Vec<DmuxEsSlot>
+    pub events: Vec<DmuxEvent>
+}
+
+pub fn DmuxState.new() -> DmuxState {
+    let dmux = Vec.with_capacity<DmuxSlot>(CELL_DMUX_MAX_HANDLES)
+    for _i in 0u64..CELL_DMUX_MAX_HANDLES {
+        dmux.push(DmuxSlot {
+            in_use: false,
+            stream_type: 0u32,
+            cb_func: 0u32,
+            cb_arg: 0u32,
+            stream_addr: 0u32,
+            stream_size: 0u32,
+            user_data: 0u64,
+            au_seq_no: 0u32,
+        })
+    }
+    let es = Vec.with_capacity<DmuxEsSlot>(CELL_DMUX_MAX_ES)
+    for _i in 0u64..CELL_DMUX_MAX_ES {
+        es.push(DmuxEsSlot {
+            in_use: false,
+            dmux_id: 0u32,
+            filter_major: 0u8,
+            filter_minor: 0u8,
+            es_cb_func: 0u32,
+            es_cb_arg: 0u32,
+            queue: [],
+        })
+    }
+    DmuxState { dmux, es, events: [] }
+}
+
+// Decodes a 33-bit 90 kHz MPEG-PS PTS or DTS timestamp from 5 bytes
+@overflow(wrap)
+priv fn parse_mpeg_ts(b: [u8], at: u64) -> u64 {
+    let p0 = ((b[at] >> 1u8) & 0x07u8).to_u64() << 30u64
+    let p1 = b[at + 1u64].to_u64() << 22u64
+    let p2 = ((b[at + 2u64] >> 1u8) & 0x7Fu8).to_u64() << 15u64
+    let p3 = b[at + 3u64].to_u64() << 7u64
+    let p4 = (b[at + 4u64] >> 1u8).to_u64()
+    p0 | p1 | p2 | p3 | p4
+}
+
+pub fn dmux_parse_mpeg_ps(data: [u8], base_addr: u32, user_data: u64) -> (Vec<DmuxAuInfo>, bool) {
+    let aus = Vec.new<DmuxAuInfo>()
+    let saw_prog_end = false
+    let pos: u64 = 0u64
+    while pos + 4u64 <= data.len() {
+        if data[pos] != 0x00u8 || data[pos + 1u64] != 0x00u8 || data[pos + 2u64] != 0x01u8 {
+            pos = pos + 1u64
+            continue
+        }
+        let sid = data[pos + 3u64]
+        if sid == 0xB9u8 {
+            // MPEG Program End code
+            saw_prog_end = true
+            pos = pos + 4u64
+            break
+        } else if sid == 0xBAu8 {
+            // Pack header (MPEG-2: 14 bytes + stuffing length in low 3 bits of byte 13)
+            if pos + 14u64 <= data.len() && (data[pos + 4u64] & 0xC0u8) == 0x40u8 {
+                let stuff = (data[pos + 13u64] & 0x07u8).to_u64()
+                pos = pos + 14u64 + stuff
+            } else {
+                pos = pos + 12u64
+            }
+        } else if sid == 0xBBu8 || sid == 0xBEu8 || sid == 0xBFu8 || sid == 0xBCu8 {
+            if pos + 6u64 > data.len() { break }
+            let plen = ps3_core.read_be_u16(data, pos + 4u64).to_u64()
+            pos = pos + 6u64 + plen
+        } else if (sid >= 0xC0u8 && sid <= 0xEFu8) || sid == 0xBDu8 {
+            // PES packet
+            if pos + 6u64 > data.len() { break }
+            let plen = ps3_core.read_be_u16(data, pos + 4u64).to_u64()
+            let pes_end = pos + 6u64 + plen
+            if plen == 0u64 || pes_end > data.len() { break }
+            let hdr_pos = pos + 6u64
+            let pts: u64 = 0u64
+            let dts: u64 = 0u64
+            let payload_start = hdr_pos
+            if hdr_pos + 3u64 <= pes_end && (data[hdr_pos] & 0xC0u8) == 0x80u8 {
+                let flags = data[hdr_pos + 1u64]
+                let hdr_data_len = data[hdr_pos + 2u64].to_u64()
+                let opt_pos = hdr_pos + 3u64
+                if (flags & 0xC0u8) == 0xC0u8 && opt_pos + 10u64 <= pes_end {
+                    pts = parse_mpeg_ts(data, opt_pos)
+                    dts = parse_mpeg_ts(data, opt_pos + 5u64)
+                } else if (flags & 0x80u8) != 0u8 && opt_pos + 5u64 <= pes_end {
+                    pts = parse_mpeg_ts(data, opt_pos)
+                    dts = pts
+                }
+                payload_start = opt_pos + hdr_data_len
+            }
+            let sub_sid: u8 = 0u8
+            if sid == 0xBDu8 && payload_start < pes_end {
+                sub_sid = data[payload_start]
+                payload_start = payload_start + 1u64
+            }
+            if payload_start <= pes_end {
+                let sz = (pes_end - payload_start).to_u32()
+                aus.push(DmuxAuInfo {
+                    au_addr: base_addr + payload_start.to_u32(),
+                    au_size: sz,
+                    pts,
+                    dts,
+                    user_data,
+                    is_rap: if aus.len() == 0u64 { 1u32 } else { 0u32 },
+                    stream_id: sid,
+                    sub_stream_id: sub_sid,
+                })
+            }
+            pos = pes_end
+        } else {
+            pos = pos + 4u64
+        }
+    }
+    (aus, saw_prog_end)
+}
+
+priv fn dmux_filter_matches(es: DmuxEsSlot, au: DmuxAuInfo) -> bool {
+    if es.filter_major == 0u8 { return true }
+    // Allow direct MPEG stream ID match or PAMF SDK type match
+    if es.filter_major == au.stream_id {
+        return es.filter_minor == 0u8 || es.filter_minor == au.sub_stream_id
+    }
+    if es.filter_major == 0xE0u8 && au.stream_id >= 0xE0u8 && au.stream_id <= 0xEFu8 { return true }
+    if es.filter_major == 0xC0u8 && au.stream_id >= 0xC0u8 && au.stream_id <= 0xDFu8 { return true }
+    false
+}
+
+pub fn cell_dmux_open(
+    mut st: DmuxState,
+    mut vm: ps3_vm.GuestVm,
+    type_addr: u32,
+    _res_addr: u32,
+    cb_func: u32,
+    cb_arg: u32,
+    handle_addr: u32,
+) -> i32 {
+    if type_addr == 0u32 || handle_addr == 0u32 {
+        return CELL_DMUX_ERROR_ARG
+    }
+    let stype = vm.read_u32(type_addr)
+    for i in 0u64..CELL_DMUX_MAX_HANDLES {
+        if !st.dmux[i].in_use {
+            st.dmux[i] = DmuxSlot {
+                in_use: true,
+                stream_type: stype,
+                cb_func,
+                cb_arg,
+                stream_addr: 0u32,
+                stream_size: 0u32,
+                user_data: 0u64,
+                au_seq_no: 0u32,
+            }
+            vm.write_u32(handle_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_DMUX_ERROR_BUSY
+}
+
+pub fn cell_dmux_close(mut st: DmuxState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_DMUX_MAX_HANDLES || !st.dmux[hi].in_use {
+        return CELL_DMUX_ERROR_ARG
+    }
+    for i in 0u64..CELL_DMUX_MAX_ES {
+        if st.es[i].in_use && st.es[i].dmux_id == handle {
+            st.es[i].in_use = false
+            st.es[i].queue.clear()
+        }
+    }
+    st.dmux[hi].in_use = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_dmux_enable_es(
+    mut st: DmuxState,
+    mut vm: ps3_vm.GuestVm,
+    handle: u32,
+    filter_id_addr: u32,
+    _es_res_addr: u32,
+    es_cb_func: u32,
+    es_cb_arg: u32,
+    es_handle_addr: u32,
+) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_DMUX_MAX_HANDLES || !st.dmux[hi].in_use || filter_id_addr == 0u32 || es_handle_addr == 0u32 {
+        return CELL_DMUX_ERROR_ARG
+    }
+    let maj = vm.read_u8(filter_id_addr + 0u32)
+    let min = vm.read_u8(filter_id_addr + 1u32)
+    for i in 0u64..CELL_DMUX_MAX_ES {
+        if !st.es[i].in_use {
+            st.es[i] = DmuxEsSlot {
+                in_use: true,
+                dmux_id: handle,
+                filter_major: maj,
+                filter_minor: min,
+                es_cb_func,
+                es_cb_arg,
+                queue: [],
+            }
+            vm.write_u32(es_handle_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_DMUX_ERROR_BUSY
+}
+
+pub fn cell_dmux_disable_es(mut st: DmuxState, es_handle: u32) -> i32 {
+    let ei = es_handle.to_u64()
+    if ei >= CELL_DMUX_MAX_ES || !st.es[ei].in_use {
+        return CELL_DMUX_ERROR_ARG
+    }
+    st.es[ei].in_use = false
+    st.es[ei].queue.clear()
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_dmux_set_stream(
+    mut st: DmuxState,
+    vm: ps3_vm.GuestVm,
+    handle: u32,
+    stream_addr: u32,
+    stream_size: u32,
+    discontinuity: bool,
+    user_data: u64,
+) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_DMUX_MAX_HANDLES || !st.dmux[hi].in_use {
+        return CELL_DMUX_ERROR_ARG
+    }
+    st.dmux[hi].stream_addr = stream_addr
+    st.dmux[hi].stream_size = stream_size
+    st.dmux[hi].user_data = user_data
+    if discontinuity {
+        st.dmux[hi].au_seq_no = 0u32
+        for i in 0u64..CELL_DMUX_MAX_ES {
+            if st.es[i].in_use && st.es[i].dmux_id == handle {
+                st.es[i].queue.clear()
+            }
+        }
+    }
+
+    let raw = if stream_addr != 0u32 && stream_size > 0u32 {
+        vm.read_bytes(stream_addr, stream_size.to_u64())
+    } else {
+        []
+    }
+    let (parsed_aus, saw_end) = dmux_parse_mpeg_ps(raw.view_of(), stream_addr, user_data)
+
+    if parsed_aus.len() > 0u64 {
+        for a in 0u64..parsed_aus.len() {
+            let au = parsed_aus[a]
+            for i in 0u64..CELL_DMUX_MAX_ES {
+                if st.es[i].in_use && st.es[i].dmux_id == handle && dmux_filter_matches(st.es[i], au) {
+                    st.es[i].queue.push(au)
+                    st.events.push(DmuxEvent {
+                        is_es: true,
+                        dmux_handle: handle,
+                        es_handle: i.to_u32(),
+                        msg_type: CELL_DMUX_ES_MSG_TYPE_AU_FOUND,
+                        msg_data: 0u32,
+                    })
+                }
+            }
+        }
+    } else {
+        // Fallback synthetic AU for raw non-PES buffers
+        let pts = st.dmux[hi].au_seq_no.to_u64() * 3003u64
+        let is_rap: u32 = if st.dmux[hi].au_seq_no == 0u32 { 1u32 } else { 0u32 }
+        let syn = DmuxAuInfo {
+            au_addr: stream_addr,
+            au_size: stream_size,
+            pts,
+            dts: pts,
+            user_data,
+            is_rap,
+            stream_id: 0u8,
+            sub_stream_id: 0u8,
+        }
+        for i in 0u64..CELL_DMUX_MAX_ES {
+            if st.es[i].in_use && st.es[i].dmux_id == handle {
+                st.es[i].queue.push(syn)
+                st.events.push(DmuxEvent {
+                    is_es: true,
+                    dmux_handle: handle,
+                    es_handle: i.to_u32(),
+                    msg_type: CELL_DMUX_ES_MSG_TYPE_AU_FOUND,
+                    msg_data: 0u32,
+                })
+            }
+        }
+    }
+    st.dmux[hi].au_seq_no = st.dmux[hi].au_seq_no + 1u32
+    if saw_end {
+        st.events.push(DmuxEvent {
+            is_es: false,
+            dmux_handle: handle,
+            es_handle: 0u32,
+            msg_type: CELL_DMUX_MSG_TYPE_PROG_END_CODE,
+            msg_data: 0u32,
+        })
+    }
+    st.events.push(DmuxEvent {
+        is_es: false,
+        dmux_handle: handle,
+        es_handle: 0u32,
+        msg_type: CELL_DMUX_MSG_TYPE_DEMUX_DONE,
+        msg_data: 0u32,
+    })
+    ps3_core.CELL_OK
+}
+
+pub fn cell_dmux_reset_stream(mut st: DmuxState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_DMUX_MAX_HANDLES || !st.dmux[hi].in_use {
+        return CELL_DMUX_ERROR_ARG
+    }
+    for i in 0u64..CELL_DMUX_MAX_ES {
+        if st.es[i].in_use && st.es[i].dmux_id == handle {
+            st.es[i].queue.clear()
+        }
+    }
+    st.dmux[hi].stream_addr = 0u32
+    st.dmux[hi].stream_size = 0u32
+    st.dmux[hi].au_seq_no = 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn cell_dmux_reset_stream_and_wait_done(mut st: DmuxState, handle: u32) -> i32 {
+    cell_dmux_reset_stream(mut st, handle)
+}
+
+@overflow(wrap)
+priv fn dmux_write_au_to_vm(mut vm: ps3_vm.GuestVm, es_handle: u32, au: DmuxAuInfo) -> u32 {
+    let ea = vm.hle_inject_base + DMUX_SCRATCH_OFFSET + es_handle * 0x40u32
+    vm.write_u32(ea + 0x00u32, au.au_addr)
+    vm.write_u32(ea + 0x04u32, au.au_size)
+    vm.write_u64(ea + 0x08u32, au.pts)
+    vm.write_u64(ea + 0x10u32, au.dts)
+    vm.write_u64(ea + 0x18u32, au.user_data)
+    vm.write_u32(ea + 0x20u32, au.is_rap)
+    vm.write_u32(ea + 0x24u32, 0u32)
+    ea
+}
+
+pub fn cell_dmux_get_au(st: DmuxState, mut vm: ps3_vm.GuestVm, es_handle: u32, au_info_out_addr: u32, au_num_addr: u32) -> i32 {
+    let ei = es_handle.to_u64()
+    if ei >= CELL_DMUX_MAX_ES || !st.es[ei].in_use {
+        return CELL_DMUX_ERROR_ARG
+    }
+    if st.es[ei].queue.len() == 0u64 {
+        return CELL_DMUX_ERROR_EMPTY
+    }
+    let ea = dmux_write_au_to_vm(mut vm, es_handle, st.es[ei].queue[0])
+    if au_info_out_addr != 0u32 { vm.write_u32(au_info_out_addr, ea) }
+    if au_num_addr != 0u32 { vm.write_u32(au_num_addr, 1u32) }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_dmux_peek_au(st: DmuxState, mut vm: ps3_vm.GuestVm, es_handle: u32, au_info_out_addr: u32, au_num_addr: u32) -> i32 {
+    cell_dmux_get_au(st, mut vm, es_handle, au_info_out_addr, au_num_addr)
+}
+
+pub fn cell_dmux_release_au(mut st: DmuxState, es_handle: u32) -> i32 {
+    let ei = es_handle.to_u64()
+    if ei >= CELL_DMUX_MAX_ES || !st.es[ei].in_use {
+        return CELL_DMUX_ERROR_ARG
+    }
+    if st.es[ei].queue.len() > 0u64 {
+        let next = Vec.with_capacity<DmuxAuInfo>(st.es[ei].queue.len() - 1u64)
+        for i in 1u64..st.es[ei].queue.len() {
+            next.push(st.es[ei].queue[i])
+        }
+        st.es[ei].queue = move next
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_dmux_flush_es(mut st: DmuxState, es_handle: u32) -> i32 {
+    let ei = es_handle.to_u64()
+    if ei >= CELL_DMUX_MAX_ES || !st.es[ei].in_use {
+        return CELL_DMUX_ERROR_ARG
+    }
+    st.es[ei].queue.clear()
+    st.events.push(DmuxEvent {
+        is_es: true,
+        dmux_handle: st.es[ei].dmux_id,
+        es_handle,
+        msg_type: CELL_DMUX_ES_MSG_TYPE_FLUSH_DONE,
+        msg_data: 0u32,
+    })
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// 3. cellVdec & cellVdecDivx
+// ============================================================================
+
+pub const CELL_VDEC_ERROR_ARG: i32 = -2141126399   // 0x80610101
+pub const CELL_VDEC_ERROR_SEQ: i32 = -2141126398   // 0x80610102
+pub const CELL_VDEC_ERROR_BUSY: i32 = -2141126397  // 0x80610103
+pub const CELL_VDEC_ERROR_EMPTY: i32 = -2141126396 // 0x80610104
+pub const CELL_VDEC_ERROR_AU: i32 = -2141126395    // 0x80610105
+pub const CELL_VDEC_ERROR_PIC: i32 = -2141126394   // 0x80610106
+pub const CELL_VDEC_ERROR_FATAL: i32 = -2141126393 // 0x80610107
+
+pub const CELL_VDEC_CODEC_TYPE_AVC: u32 = 1u32
+pub const CELL_VDEC_CODEC_TYPE_MPEG2: u32 = 2u32
+pub const CELL_VDEC_CODEC_TYPE_DIVX: u32 = 5u32
+
+pub const CELL_VDEC_PIC_FMT_YUV420P: u32 = 0u32
+pub const CELL_VDEC_PIC_FMT_ARGB8888: u32 = 1u32
+
+pub const CELL_VDEC_MSG_TYPE_AUDONE: u32 = 0u32
+pub const CELL_VDEC_MSG_TYPE_PICOUT: u32 = 1u32
+pub const CELL_VDEC_MSG_TYPE_SEQDONE: u32 = 2u32
+pub const CELL_VDEC_MSG_TYPE_ERROR: u32 = 3u32
+
+pub const MAX_VDEC: u64 = 4u64
+pub const VDEC_SCRATCH_OFFSET: u32 = 0x50000u32
+
+@derive(Copy, Eq)
+pub struct VdecEvent {
+    pub handle: u32 = 0u32
+    pub msg_type: u32 = 0u32
+    pub msg_data: i32 = 0i32
+    pub cb_func: u32 = 0u32
+    pub cb_arg: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct VdecSlot {
+    pub in_use: bool = false
+    pub codec_type: u32 = 0u32
+    pub cb_func: u32 = 0u32
+    pub cb_arg: u32 = 0u32
+    pub seq_started: bool = false
+    pub has_pic: bool = false
+    pub au_count: u32 = 0u32
+    pub pic_start_addr: u32 = 0u32
+    pub pic_size: u32 = 0u32
+    pub pic_pts: u64 = 0u64
+    pub pic_dts: u64 = 0u64
+    pub pic_user_data: u64 = 0u64
+    pub width: u16 = 1280u16
+    pub height: u16 = 720u16
+}
+
+pub struct VdecState {
+    pub slots: [VdecSlot; 4]
+    pub events: Vec<VdecEvent>
+}
+
+pub fn VdecState.new() -> VdecState {
+    VdecState { slots: [VdecSlot {}; 4], events: [] }
+}
+
+pub fn cell_vdec_query_attr(mut vm: ps3_vm.GuestVm, type_addr: u32, attr_addr: u32) -> i32 {
+    if type_addr == 0u32 || attr_addr == 0u32 { return CELL_VDEC_ERROR_ARG }
+    vm.write_u32(attr_addr + 0x0u32, 0x100000u32)
+    vm.write_u8(attr_addr + 0x4u32, 4u8)
+    vm.write_u32(attr_addr + 0x8u32, 0x00010000u32)
+    vm.write_u32(attr_addr + 0xCu32, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vdec_open(
+    mut st: VdecState,
+    mut vm: ps3_vm.GuestVm,
+    type_addr: u32,
+    _res_addr: u32,
+    cb_addr: u32,
+    handle_addr: u32,
+) -> i32 {
+    if type_addr == 0u32 || handle_addr == 0u32 { return CELL_VDEC_ERROR_ARG }
+    let codec_type = vm.read_u32(type_addr)
+    let cb_func: u32 = if cb_addr != 0u32 { vm.read_u32(cb_addr) } else { 0u32 }
+    let cb_arg: u32 = if cb_addr != 0u32 { vm.read_u32(cb_addr + 4u32) } else { 0u32 }
+    for i in 0u64..MAX_VDEC {
+        if !st.slots[i].in_use {
+            st.slots[i] = VdecSlot {
+                in_use: true,
+                codec_type,
+                cb_func,
+                cb_arg,
+                seq_started: false,
+                has_pic: false,
+                au_count: 0u32,
+                pic_start_addr: 0u32,
+                pic_size: 0u32,
+                pic_pts: 0u64,
+                pic_dts: 0u64,
+                pic_user_data: 0u64,
+                width: 1280u16,
+                height: 720u16,
+            }
+            vm.write_u32(handle_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_VDEC_ERROR_BUSY
+}
+
+pub fn cell_vdec_close(mut st: VdecState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= MAX_VDEC || !st.slots[hi].in_use { return CELL_VDEC_ERROR_ARG }
+    st.slots[hi].in_use = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vdec_start_seq(mut st: VdecState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= MAX_VDEC || !st.slots[hi].in_use { return CELL_VDEC_ERROR_ARG }
+    st.slots[hi].seq_started = true
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vdec_end_seq(mut st: VdecState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= MAX_VDEC || !st.slots[hi].in_use { return CELL_VDEC_ERROR_ARG }
+    st.slots[hi].seq_started = false
+    st.events.push(VdecEvent {
+        handle,
+        msg_type: CELL_VDEC_MSG_TYPE_SEQDONE,
+        msg_data: ps3_core.CELL_OK,
+        cb_func: st.slots[hi].cb_func,
+        cb_arg: st.slots[hi].cb_arg,
+    })
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vdec_decode_au(mut st: VdecState, vm: ps3_vm.GuestVm, handle: u32, _mode: i32, au_info_addr: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= MAX_VDEC || !st.slots[hi].in_use || au_info_addr == 0u32 {
+        return CELL_VDEC_ERROR_ARG
+    }
+    let start = vm.read_u32(au_info_addr + 0x00u32)
+    let sz = vm.read_u32(au_info_addr + 0x04u32)
+    let pts = vm.read_u64(au_info_addr + 0x08u32)
+    let dts = vm.read_u64(au_info_addr + 0x10u32)
+    let ud = vm.read_u64(au_info_addr + 0x18u32)
+
+    st.events.push(VdecEvent {
+        handle,
+        msg_type: CELL_VDEC_MSG_TYPE_AUDONE,
+        msg_data: ps3_core.CELL_OK,
+        cb_func: st.slots[hi].cb_func,
+        cb_arg: st.slots[hi].cb_arg,
+    })
+    st.slots[hi].au_count = st.slots[hi].au_count + 1u32
+    st.slots[hi].pic_start_addr = start
+    st.slots[hi].pic_size = sz
+    st.slots[hi].pic_pts = pts
+    st.slots[hi].pic_dts = dts
+    st.slots[hi].pic_user_data = ud
+    st.slots[hi].has_pic = true
+
+    st.events.push(VdecEvent {
+        handle,
+        msg_type: CELL_VDEC_MSG_TYPE_PICOUT,
+        msg_data: ps3_core.CELL_OK,
+        cb_func: st.slots[hi].cb_func,
+        cb_arg: st.slots[hi].cb_arg,
+    })
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_vdec_get_pic_item(st: VdecState, mut vm: ps3_vm.GuestVm, handle: u32, pic_item_out_addr: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= MAX_VDEC || !st.slots[hi].in_use || pic_item_out_addr == 0u32 {
+        return CELL_VDEC_ERROR_ARG
+    }
+    let v = st.slots[hi]
+    if !v.has_pic { return CELL_VDEC_ERROR_EMPTY }
+    let it = vm.hle_inject_base + VDEC_SCRATCH_OFFSET + handle * 0x100u32
+    let info = it + 0x80u32
+    vm.memset(it, 0u8, 0x100u64)
+    vm.write_u32(it + 0x00u32, v.codec_type)
+    vm.write_u32(it + 0x04u32, v.pic_start_addr)
+    vm.write_u32(it + 0x08u32, v.pic_size)
+    vm.write_u8(it + 0x0Cu32, 1u8)
+    vm.write_u64(it + 0x10u32, v.pic_pts)
+    vm.write_u64(it + 0x18u32, 0xFFFFFFFFFFFFFFFFu64)
+    vm.write_u64(it + 0x20u32, v.pic_dts)
+    vm.write_u64(it + 0x28u32, 0xFFFFFFFFFFFFFFFFu64)
+    vm.write_u64(it + 0x30u32, v.pic_user_data)
+    vm.write_u32(it + 0x40u32, 0u32)
+    vm.write_u32(it + 0x44u32, 0u32)
+    vm.write_u32(it + 0x48u32, info)
+    vm.write_u16(info + 0u32, v.width)
+    vm.write_u16(info + 2u32, v.height)
+    vm.write_u32(pic_item_out_addr, it)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_vdec_get_picture(mut st: VdecState, mut vm: ps3_vm.GuestVm, handle: u32, fmt_addr: u32, out_buf_addr: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= MAX_VDEC || !st.slots[hi].in_use || fmt_addr == 0u32 {
+        return CELL_VDEC_ERROR_ARG
+    }
+    if !st.slots[hi].has_pic { return CELL_VDEC_ERROR_EMPTY }
+    st.slots[hi].has_pic = false
+    if out_buf_addr == 0u32 { return ps3_core.CELL_OK }
+
+    let fmt_type = vm.read_u32(fmt_addr + 0u32)
+    let alpha = vm.read_u8(fmt_addr + 8u32)
+    let w = st.slots[hi].width.to_u64()
+    let h = st.slots[hi].height.to_u64()
+    if fmt_type == 0u32 || fmt_type == 1u32 {
+        let row = Vec.with_capacity<u8>(w * 4u64)
+        for _x in 0u64..w {
+            if fmt_type == 0u32 {
+                row.push(alpha)
+                row.push(0u8)
+                row.push(0u8)
+                row.push(0u8)
+            } else {
+                row.push(0u8)
+                row.push(0u8)
+                row.push(0u8)
+                row.push(alpha)
+            }
+        }
+        let rv = row.view_of()
+        let rb = (w * 4u64).to_u32()
+        for y in 0u32..h.to_u32() {
+            vm.write_bytes(out_buf_addr + y * rb, rv)
+        }
+    } else if fmt_type == 2u32 {
+        let row = Vec.with_capacity<u8>(w * 2u64)
+        for _x in 0u64..w {
+            row.push(0x80u8)
+            row.push(0x10u8)
+        }
+        let rv = row.view_of()
+        let rb = (w * 2u64).to_u32()
+        for y in 0u32..h.to_u32() {
+            vm.write_bytes(out_buf_addr + y * rb, rv)
+        }
+    } else {
+        vm.memset(out_buf_addr, 0x10u8, w * h)
+        vm.memset(out_buf_addr + (w * h).to_u32(), 0x80u8, (w * h) / 2u64)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vdec_set_frame_rate(st: VdecState, handle: u32, _frame_rate_code: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= MAX_VDEC || !st.slots[hi].in_use { return CELL_VDEC_ERROR_ARG }
+    ps3_core.CELL_OK
+}
+
+// cellVdecDivx
+pub const CELL_VDEC_DIVX_ERROR_NOT_INITIALIZED: i32 = -2141123327     // 0x80610D01
+pub const CELL_VDEC_DIVX_ERROR_ALREADY_INITIALIZED: i32 = -2141123326 // 0x80610D02
+pub const CELL_VDEC_DIVX_ERROR_INVALID_ARGUMENT: i32 = -2141123325    // 0x80610D03
+pub const CELL_VDEC_DIVX_ERROR_OUT_OF_MEMORY: i32 = -2141123324       // 0x80610D04
+pub const CELL_VDEC_DIVX_ERROR_DECODE_FAILED: i32 = -2141123323       // 0x80610D05
+pub const CELL_VDEC_DIVX_ERROR_NOT_SUPPORTED: i32 = -2141123322       // 0x80610D06
+pub const DIVX_MAX_HANDLES: u64 = 4u64
+
+@derive(Copy, Eq)
+pub struct DivxSlot {
+    pub in_use: bool = false
+    pub max_width: u32 = 1920u32
+    pub max_height: u32 = 1080u32
+}
+
+pub struct VdecDivxState {
+    pub slots: [DivxSlot; 4]
+}
+
+pub fn VdecDivxState.new() -> VdecDivxState {
+    VdecDivxState { slots: [DivxSlot {}; 4] }
+}
+
+pub fn cell_vdec_divx_open(mut st: VdecDivxState, mut vm: ps3_vm.GuestVm, cfg_addr: u32, handle_addr: u32) -> i32 {
+    if handle_addr == 0u32 { return CELL_VDEC_DIVX_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..DIVX_MAX_HANDLES {
+        if !st.slots[i].in_use {
+            let mw = if cfg_addr != 0u32 { vm.read_u32(cfg_addr + 4u32) } else { 1920u32 }
+            let mh = if cfg_addr != 0u32 { vm.read_u32(cfg_addr + 8u32) } else { 1080u32 }
+            st.slots[i] = DivxSlot { in_use: true, max_width: mw, max_height: mh }
+            vm.write_u32(handle_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_VDEC_DIVX_ERROR_OUT_OF_MEMORY
+}
+
+pub fn cell_vdec_divx_close(mut st: VdecDivxState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= DIVX_MAX_HANDLES || !st.slots[hi].in_use {
+        return CELL_VDEC_DIVX_ERROR_INVALID_ARGUMENT
+    }
+    st.slots[hi].in_use = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vdec_divx_decode(
+    st: VdecDivxState,
+    mut vm: ps3_vm.GuestVm,
+    handle: u32,
+    _au_addr: u32,
+    _au_size: u32,
+    pic_out_addr: u32,
+    pic_buf_size: u32,
+    info_addr: u32,
+) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= DIVX_MAX_HANDLES || !st.slots[hi].in_use {
+        return CELL_VDEC_DIVX_ERROR_INVALID_ARGUMENT
+    }
+    if pic_out_addr != 0u32 && pic_buf_size > 0u32 {
+        vm.memset(pic_out_addr, 0u8, pic_buf_size.to_u64())
+    }
+    if info_addr != 0u32 {
+        vm.memset(info_addr, 0u8, 32u64)
+        vm.write_u32(info_addr + 0u32, st.slots[hi].max_width)
+        vm.write_u32(info_addr + 4u32, st.slots[hi].max_height)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vdec_divx_reset(st: VdecDivxState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= DIVX_MAX_HANDLES || !st.slots[hi].in_use {
+        return CELL_VDEC_DIVX_ERROR_INVALID_ARGUMENT
+    }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// 4. cellVpost (Pure-Blood YUV420P/YUV422P -> RGBA8888/ARGB8888 + Bilinear Scaling)
+// ============================================================================
+
+pub const CELL_VPOST_ERROR_NOT_INITIALIZED: i32 = -2141126655     // 0x80610001
+pub const CELL_VPOST_ERROR_ALREADY_INITIALIZED: i32 = -2141126654 // 0x80610002
+pub const CELL_VPOST_ERROR_INVALID_ARGUMENT: i32 = -2141126653    // 0x80610003
+pub const CELL_VPOST_ERROR_OUT_OF_MEMORY: i32 = -2141126652       // 0x80610004
+pub const CELL_VPOST_ERROR_HANDLE_NOT_FOUND: i32 = -2141126651    // 0x80610005
+
+pub const CELL_VPOST_HANDLE_MAX: u64 = 4u64
+pub const CELL_VPOST_PIC_FMT_YUV420P: u32 = 0u32
+pub const CELL_VPOST_PIC_FMT_YUV422P: u32 = 1u32
+pub const CELL_VPOST_PIC_FMT_RGBA8888: u32 = 2u32
+pub const CELL_VPOST_PIC_FMT_ARGB8888: u32 = 3u32
+
+priv fn vpost_clamp_u8(v: i32) -> u8 {
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+/// Converts one BT.601 studio-swing (Y 16..235, U/V 16..240) pixel to (R, G, B).
+pub fn vpost_yuv_to_rgb(y_b: u8, u_b: u8, v_b: u8) -> (u8, u8, u8) {
+    let c = y_b.to_i32() - 16i32
+    let d = u_b.to_i32() - 128i32
+    let e = v_b.to_i32() - 128i32
+    let r = (298i32 * c + 409i32 * e + 128i32) >> 8i32
+    let g = (298i32 * c - 100i32 * d - 208i32 * e + 128i32) >> 8i32
+    let b = (298i32 * c + 516i32 * d + 128i32) >> 8i32
+    (vpost_clamp_u8(r), vpost_clamp_u8(g), vpost_clamp_u8(b))
+}
+
+priv fn vpost_sample_plane(src: [u8], base: u64, w: u32, h: u32, x: u32, y: u32) -> u8 {
+    let cx = if x >= w { w - 1u32 } else { x }
+    let cy = if y >= h { h - 1u32 } else { y }
+    let idx = base + cy.to_u64() * w.to_u64() + cx.to_u64()
+    if idx < src.len() { src[idx] } else { 0u8 }
+}
+
+priv fn vpost_bilinear_plane(src: [u8], base: u64, sw: u32, sh: u32, fx: f64, fy: f64) -> u8 {
+    let x0 = std.f64.floor(fx).to_i32()
+    let y0 = std.f64.floor(fy).to_i32()
+    let dx = fx - x0.to_f64()
+    let dy = fy - y0.to_f64()
+    let ix0: u32 = if x0 < 0i32 { 0u32 } else { x0.to_u32() }
+    let iy0: u32 = if y0 < 0i32 { 0u32 } else { y0.to_u32() }
+    let p00 = vpost_sample_plane(src, base, sw, sh, ix0, iy0).to_f64()
+    let p10 = vpost_sample_plane(src, base, sw, sh, ix0 + 1u32, iy0).to_f64()
+    let p01 = vpost_sample_plane(src, base, sw, sh, ix0, iy0 + 1u32).to_f64()
+    let p11 = vpost_sample_plane(src, base, sw, sh, ix0 + 1u32, iy0 + 1u32).to_f64()
+    let top = p00 * (1.0f64 - dx) + p10 * dx
+    let bot = p01 * (1.0f64 - dx) + p11 * dx
+    let val = std.f64.round_ties_even(top * (1.0f64 - dy) + bot * dy).to_i32()
+    vpost_clamp_u8(val)
+}
+
+/// Pure-Blood YUV420P / YUV422P -> RGBA8888 / ARGB8888 converter with bilinear scaling.
+pub fn vpost_convert_and_scale(
+    src: [u8],
+    in_w: u32,
+    in_h: u32,
+    in_fmt: u32,
+    out_w: u32,
+    out_h: u32,
+    out_fmt: u32,
+) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(out_w.to_u64() * out_h.to_u64() * 4u64)
+    if in_w == 0u32 || in_h == 0u32 || out_w == 0u32 || out_h == 0u32 {
+        return out
+    }
+    let sx_scale = if out_w > 1u32 && in_w > 1u32 { (in_w - 1u32).to_f64() / (out_w - 1u32).to_f64() } else { 0.0f64 }
+    let sy_scale = if out_h > 1u32 && in_h > 1u32 { (in_h - 1u32).to_f64() / (out_h - 1u32).to_f64() } else { 0.0f64 }
+
+    let y_sz = in_w.to_u64() * in_h.to_u64()
+    let cw = (in_w + 1u32) / 2u32
+    let ch = if in_fmt == CELL_VPOST_PIC_FMT_YUV422P { in_h } else { (in_h + 1u32) / 2u32 }
+    let u_base = y_sz
+    let v_base = y_sz + cw.to_u64() * ch.to_u64()
+
+    for dy in 0u32..out_h {
+        let fy = dy.to_f64() * sy_scale
+        for dx in 0u32..out_w {
+            let fx = dx.to_f64() * sx_scale
+            let r: u8 = 0u8
+            let g: u8 = 0u8
+            let b: u8 = 0u8
+            let a: u8 = 255u8
+            if in_fmt == CELL_VPOST_PIC_FMT_YUV420P || in_fmt == CELL_VPOST_PIC_FMT_YUV422P {
+                let yv = vpost_bilinear_plane(src, 0u64, in_w, in_h, fx, fy)
+                let cfx = fx * (cw.to_f64() / in_w.to_f64())
+                let cfy = fy * (ch.to_f64() / in_h.to_f64())
+                let uv = vpost_bilinear_plane(src, u_base, cw, ch, cfx, cfy)
+                let vv = vpost_bilinear_plane(src, v_base, cw, ch, cfx, cfy)
+                let (rr, gg, bb) = vpost_yuv_to_rgb(yv, uv, vv)
+                r = rr
+                g = gg
+                b = bb
+            } else {
+                let ix = std.f64.round_ties_even(fx).to_u32()
+                let iy = std.f64.round_ties_even(fy).to_u32()
+                let px = if ix >= in_w { in_w - 1u32 } else { ix }
+                let py = if iy >= in_h { in_h - 1u32 } else { iy }
+                let off = (py.to_u64() * in_w.to_u64() + px.to_u64()) * 4u64
+                if off + 3u64 < src.len() {
+                    if in_fmt == CELL_VPOST_PIC_FMT_ARGB8888 {
+                        a = src[off]
+                        r = src[off + 1u64]
+                        g = src[off + 2u64]
+                        b = src[off + 3u64]
+                    } else {
+                        r = src[off]
+                        g = src[off + 1u64]
+                        b = src[off + 2u64]
+                        a = src[off + 3u64]
+                    }
+                }
+            }
+            if out_fmt == CELL_VPOST_PIC_FMT_ARGB8888 {
+                out.push(a)
+                out.push(r)
+                out.push(g)
+                out.push(b)
+            } else {
+                out.push(r)
+                out.push(g)
+                out.push(b)
+                out.push(a)
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct VpostSlot {
+    pub in_use: bool = false
+    pub in_max_w: u32 = 0u32
+    pub in_max_h: u32 = 0u32
+    pub in_fmt: u32 = 0u32
+    pub out_max_w: u32 = 0u32
+    pub out_max_h: u32 = 0u32
+    pub out_fmt: u32 = 0u32
+}
+
+pub struct VpostState {
+    pub slots: [VpostSlot; 4]
+}
+
+pub fn VpostState.new() -> VpostState {
+    VpostState { slots: [VpostSlot {}; 4] }
+}
+
+pub fn cell_vpost_query(mut vm: ps3_vm.GuestVm, _cfg_addr: u32, mem_size_addr: u32) -> i32 {
+    if mem_size_addr == 0u32 { return CELL_VPOST_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(mem_size_addr, 1048576u32)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vpost_init(mut st: VpostState, mut vm: ps3_vm.GuestVm, cfg_addr: u32, _res_addr: u32, handle_addr: u32) -> i32 {
+    if cfg_addr == 0u32 || handle_addr == 0u32 { return CELL_VPOST_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..CELL_VPOST_HANDLE_MAX {
+        if !st.slots[i].in_use {
+            st.slots[i] = VpostSlot {
+                in_use: true,
+                in_max_w: vm.read_u32(cfg_addr + 0u32),
+                in_max_h: vm.read_u32(cfg_addr + 4u32),
+                in_fmt: vm.read_u32(cfg_addr + 8u32),
+                out_max_w: vm.read_u32(cfg_addr + 12u32),
+                out_max_h: vm.read_u32(cfg_addr + 16u32),
+                out_fmt: vm.read_u32(cfg_addr + 20u32),
+            }
+            vm.write_u32(handle_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_VPOST_ERROR_OUT_OF_MEMORY
+}
+
+pub fn cell_vpost_end(mut st: VpostState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_VPOST_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_VPOST_ERROR_HANDLE_NOT_FOUND
+    }
+    st.slots[hi].in_use = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_vpost_exec(
+    st: VpostState,
+    mut vm: ps3_vm.GuestVm,
+    handle: u32,
+    in_pic_addr: u32,
+    pic_info_addr: u32,
+    out_pic_addr: u32,
+    ctrl_param_addr: u32,
+) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_VPOST_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_VPOST_ERROR_HANDLE_NOT_FOUND
+    }
+    if pic_info_addr == 0u32 || ctrl_param_addr == 0u32 {
+        return CELL_VPOST_ERROR_INVALID_ARGUMENT
+    }
+    if in_pic_addr == 0u32 || out_pic_addr == 0u32 {
+        return ps3_core.CELL_OK
+    }
+    let in_w = vm.read_u32(pic_info_addr + 0u32)
+    let in_h = vm.read_u32(pic_info_addr + 4u32)
+    let in_fmt = vm.read_u32(pic_info_addr + 8u32)
+    let out_w = vm.read_u32(ctrl_param_addr + 0u32)
+    let out_h = vm.read_u32(ctrl_param_addr + 4u32)
+    let out_fmt = vm.read_u32(ctrl_param_addr + 8u32)
+
+    let cw = (in_w + 1u32) / 2u32
+    let ch = if in_fmt == CELL_VPOST_PIC_FMT_YUV422P { in_h } else { (in_h + 1u32) / 2u32 }
+    let src_len: u64 = if in_fmt == CELL_VPOST_PIC_FMT_YUV420P || in_fmt == CELL_VPOST_PIC_FMT_YUV422P {
+        in_w.to_u64() * in_h.to_u64() + 2u64 * cw.to_u64() * ch.to_u64()
+    } else {
+        in_w.to_u64() * in_h.to_u64() * 4u64
+    }
+    let src = vm.read_bytes(in_pic_addr, src_len)
+    let dst = vpost_convert_and_scale(src.view_of(), in_w, in_h, in_fmt, out_w, out_h, out_fmt)
+    vm.write_bytes(out_pic_addr, dst.view_of())
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// 5. cellSail (Player Lifecycle State Machine & Transition Notifications)
+// ============================================================================
+
+pub const CELL_SAIL_ERROR_NOT_INITIALIZED: i32 = -2141124863     // 0x80610701
+pub const CELL_SAIL_ERROR_ALREADY_INITIALIZED: i32 = -2141124862 // 0x80610702
+pub const CELL_SAIL_ERROR_INVALID_ARGUMENT: i32 = -2141124861    // 0x80610703
+pub const CELL_SAIL_ERROR_INVALID_STATE: i32 = -2141124860       // 0x80610704
+pub const CELL_SAIL_ERROR_NOT_SUPPORTED: i32 = -2141124859       // 0x80610705
+pub const CELL_SAIL_ERROR_NOT_FOUND: i32 = -2141124858           // 0x80610706
+pub const CELL_SAIL_ERROR_OUT_OF_MEMORY: i32 = -2141124857       // 0x80610707
+
+pub const CELL_SAIL_PLAYER_MAX: u64 = 4u64
+pub const CELL_SAIL_MAX_DESCRIPTORS: u64 = 16u64
+
+pub const CELL_SAIL_PLAYER_STATE_CLOSED: i32 = 0i32
+pub const CELL_SAIL_PLAYER_STATE_INITIALIZED: i32 = 1i32
+pub const CELL_SAIL_PLAYER_STATE_BOOT_TRANSITION: i32 = 2i32
+pub const CELL_SAIL_PLAYER_STATE_RUNNING: i32 = 3i32
+pub const CELL_SAIL_PLAYER_STATE_PAUSE: i32 = 4i32
+pub const CELL_SAIL_PLAYER_STATE_FINISHED: i32 = 5i32
+
+// SDK callback event numbering (cellSail.c)
+pub const SAIL_EV_CALL_COMPLETED: u32 = 2u32
+pub const SAIL_EV_STATE_CHANGED: u32 = 3u32
+pub const SAIL_CALL_BOOT: u32 = 1u32
+pub const SAIL_CALL_OPEN_STREAM: u32 = 2u32
+pub const SAIL_CALL_CLOSE_STREAM: u32 = 3u32
+pub const SAIL_CALL_START: u32 = 10u32
+pub const SAIL_CALL_STOP: u32 = 11u32
+
+pub const SAIL_ST_BOOT_TRANSITION: u64 = 1u64
+pub const SAIL_ST_CLOSED: u64 = 2u64
+pub const SAIL_ST_OPEN_TRANSITION: u64 = 3u64
+pub const SAIL_ST_OPENED: u64 = 4u64
+pub const SAIL_ST_START_TRANSITION: u64 = 5u64
+pub const SAIL_ST_RUNNING: u64 = 6u64
+pub const SAIL_ST_STOP_TRANSITION: u64 = 7u64
+pub const SAIL_ST_CLOSE_TRANSITION: u64 = 8u64
+
+@derive(Copy, Eq)
+pub struct SailEvent {
+    pub cb_ea: u32 = 0u32
+    pub arg_ea: u32 = 0u32
+    pub major: u32 = 0u32
+    pub minor: u32 = 0u32
+    pub param: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct SailPlayerSlot {
+    pub in_use: bool = false
+    pub self_ea: u32 = 0u32
+    pub allocator_ea: u32 = 0u32
+    pub callback_ea: u32 = 0u32
+    pub arg_ea: u32 = 0u32
+    pub state: i32 = 0i32
+    pub repeat_mode: i32 = 0i32
+}
+
+pub struct SailDescriptorSlot {
+    pub in_use: bool
+    pub stream_type: i32
+    pub player: u32
+    pub uri: str
+}
+
+pub struct SailState {
+    pub initialized: bool
+    pub players: [SailPlayerSlot; 4]
+    pub descs: Vec<SailDescriptorSlot>
+    pub events: Vec<SailEvent>
+}
+
+pub fn SailState.new() -> SailState {
+    let descs = Vec.with_capacity<SailDescriptorSlot>(CELL_SAIL_MAX_DESCRIPTORS)
+    for _i in 0u64..CELL_SAIL_MAX_DESCRIPTORS {
+        descs.push(SailDescriptorSlot { in_use: false, stream_type: 0i32, player: 0u32, uri: "" })
+    }
+    SailState {
+        initialized: false,
+        players: [SailPlayerSlot {}; 4],
+        descs,
+        events: [],
+    }
+}
+
+priv fn sail_find(st: SailState, self_ea: u32) -> i32 {
+    for i in 0u64..CELL_SAIL_PLAYER_MAX {
+        if st.players[i].in_use && st.players[i].self_ea == self_ea {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+priv fn sail_notify(mut st: SailState, slot: u64, major: u32, minor: u32, param: u64) {
+    let cb = st.players[slot].callback_ea
+    if cb == 0u32 { return }
+    st.events.push(SailEvent {
+        cb_ea: cb,
+        arg_ea: st.players[slot].arg_ea,
+        major,
+        minor,
+        param,
+    })
+}
+
+priv fn sail_emit_call(mut st: SailState, slot: u64, call: u32, via: u64, to: u64) {
+    sail_notify(mut st, slot, SAIL_EV_STATE_CHANGED, 0u32, via)
+    sail_notify(mut st, slot, SAIL_EV_CALL_COMPLETED, call, 0u64)
+    sail_notify(mut st, slot, SAIL_EV_STATE_CHANGED, 0u32, to)
+}
+
+pub fn cell_sail_init(mut st: SailState) -> i32 {
+    if st.initialized { return CELL_SAIL_ERROR_ALREADY_INITIALIZED }
+    st.players = [SailPlayerSlot {}; 4]
+    st.initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_term(mut st: SailState) -> i32 {
+    st.initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_initialize2(
+    mut st: SailState,
+    mut vm: ps3_vm.GuestVm,
+    p_self: u32,
+    p_allocator: u32,
+    p_callback: u32,
+    p_user_param: u32,
+    _p_attr: u32,
+    _p_res: u32,
+) -> i32 {
+    if p_self == 0u32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    vm.memset(p_self, 0u8, 0x200u64)
+    for i in 0u64..CELL_SAIL_PLAYER_MAX {
+        if !st.players[i].in_use {
+            st.players[i] = SailPlayerSlot {
+                in_use: true,
+                self_ea: p_self,
+                allocator_ea: p_allocator,
+                callback_ea: p_callback,
+                arg_ea: p_user_param,
+                state: CELL_SAIL_PLAYER_STATE_INITIALIZED,
+                repeat_mode: 0i32,
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_SAIL_ERROR_OUT_OF_MEMORY
+}
+
+pub fn cell_sail_player_destroy(mut st: SailState, handle: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    let si = idx.to_u64()
+    st.players[si].in_use = false
+    st.players[si].state = CELL_SAIL_PLAYER_STATE_CLOSED
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_boot(mut st: SailState, handle: u32, _user_param: u64) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    let si = idx.to_u64()
+    st.players[si].state = CELL_SAIL_PLAYER_STATE_RUNNING
+    sail_emit_call(mut st, si, SAIL_CALL_BOOT, SAIL_ST_BOOT_TRANSITION, SAIL_ST_CLOSED)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_open_stream(mut st: SailState, handle: u32, _path_addr: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    sail_emit_call(mut st, idx.to_u64(), SAIL_CALL_OPEN_STREAM, SAIL_ST_OPEN_TRANSITION, SAIL_ST_OPENED)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_close_stream(mut st: SailState, handle: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    sail_emit_call(mut st, idx.to_u64(), SAIL_CALL_CLOSE_STREAM, SAIL_ST_CLOSE_TRANSITION, SAIL_ST_CLOSED)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_start(mut st: SailState, handle: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    let si = idx.to_u64()
+    st.players[si].state = CELL_SAIL_PLAYER_STATE_FINISHED
+    sail_emit_call(mut st, si, SAIL_CALL_START, SAIL_ST_START_TRANSITION, SAIL_ST_RUNNING)
+    sail_notify(mut st, si, SAIL_EV_STATE_CHANGED, 0u32, SAIL_ST_STOP_TRANSITION)
+    sail_notify(mut st, si, SAIL_EV_STATE_CHANGED, 0u32, SAIL_ST_OPENED)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_stop(mut st: SailState, handle: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    let si = idx.to_u64()
+    st.players[si].state = CELL_SAIL_PLAYER_STATE_FINISHED
+    sail_emit_call(mut st, si, SAIL_CALL_STOP, SAIL_ST_STOP_TRANSITION, SAIL_ST_OPENED)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_pause(mut st: SailState, handle: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    st.players[idx.to_u64()].state = CELL_SAIL_PLAYER_STATE_PAUSE
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_get_state(st: SailState, mut vm: ps3_vm.GuestVm, handle: u32, state_addr: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 || state_addr == 0u32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(state_addr, st.players[idx.to_u64()].state.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_is_paused(st: SailState, handle: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return 0i32 }
+    if st.players[idx.to_u64()].state == CELL_SAIL_PLAYER_STATE_PAUSE { 1i32 } else { 0i32 }
+}
+
+pub fn cell_sail_player_set_repeat_mode(mut st: SailState, handle: u32, repeat_mode: i32, _cmd: u32) -> i32 {
+    let idx = sail_find(st, handle)
+    if idx < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    st.players[idx.to_u64()].repeat_mode = repeat_mode
+    repeat_mode // Real ABI returns the repeat mode in r3
+}
+
+pub fn cell_sail_player_set_sound_adapter(st: SailState, handle: u32, _idx: u32, _adapter: u32) -> i32 {
+    if sail_find(st, handle) < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_set_graphics_adapter(st: SailState, handle: u32, _idx: u32, _adapter: u32) -> i32 {
+    if sail_find(st, handle) < 0i32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_player_create_descriptor(
+    mut st: SailState,
+    mut vm: ps3_vm.GuestVm,
+    handle: u32,
+    stream_type: i32,
+    _media_info: u32,
+    uri_addr: u32,
+    desc_out_addr: u32,
+) -> i32 {
+    if desc_out_addr == 0u32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    let uri = if uri_addr != 0u32 { vm.read_cstr(uri_addr, 512u64) } else { "" }
+    for i in 0u64..CELL_SAIL_MAX_DESCRIPTORS {
+        if !st.descs[i].in_use {
+            st.descs[i] = SailDescriptorSlot { in_use: true, stream_type, player: handle, uri }
+            vm.write_u32(desc_out_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_SAIL_ERROR_OUT_OF_MEMORY
+}
+
+pub fn cell_sail_player_destroy_descriptor(mut st: SailState, _handle: u32, desc: u32) -> i32 {
+    let di = desc.to_u64()
+    if di >= CELL_SAIL_MAX_DESCRIPTORS || !st.descs[di].in_use { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    st.descs[di].in_use = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_descriptor_get_stream_type(st: SailState, mut vm: ps3_vm.GuestVm, desc: u32, type_addr: u32) -> i32 {
+    let di = desc.to_u64()
+    if di >= CELL_SAIL_MAX_DESCRIPTORS || !st.descs[di].in_use || type_addr == 0u32 {
+        return CELL_SAIL_ERROR_INVALID_ARGUMENT
+    }
+    vm.write_u32(type_addr, st.descs[di].stream_type.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_descriptor_get_uri(st: SailState, mut vm: ps3_vm.GuestVm, desc: u32, uri_addr: u32, max_len: u32) -> i32 {
+    let di = desc.to_u64()
+    if di >= CELL_SAIL_MAX_DESCRIPTORS || !st.descs[di].in_use || uri_addr == 0u32 || max_len == 0u32 {
+        return CELL_SAIL_ERROR_INVALID_ARGUMENT
+    }
+    vm.write_cstr(uri_addr, st.descs[di].uri)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_sound_adapter_initialize(mut vm: ps3_vm.GuestVm, p_self: u32, _p_cbs: u32, _p_arg: u32) -> i32 {
+    if p_self == 0u32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    vm.memset(p_self, 0u8, 0x100u64)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_graphics_adapter_initialize(mut vm: ps3_vm.GuestVm, p_self: u32, _p_cbs: u32, _p_arg: u32) -> i32 {
+    if p_self == 0u32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    vm.memset(p_self, 0u8, 0x100u64)
+    ps3_core.CELL_OK
+}
+
+pub fn cell_sail_mem_allocator_initialize(mut vm: ps3_vm.GuestVm, alloc_ea: u32, funcs_ea: u32) -> i32 {
+    if alloc_ea == 0u32 { return CELL_SAIL_ERROR_INVALID_ARGUMENT }
+    if funcs_ea != 0u32 {
+        vm.write_u32(alloc_ea + 0u32, vm.read_u32(funcs_ea + 0u32))
+        vm.write_u32(alloc_ea + 4u32, vm.read_u32(funcs_ea + 4u32))
+    }
+    ps3_core.CELL_OK
+}

@@ -1,0 +1,1292 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Pure-Blood PNG Decoder / Encoder + cellPngDec & cellPngEnc HLE
+//
+// Features:
+//   - IEEE 802.3 CRC-32 validation & generation
+//   - Full chunk walker: IHDR, PLTE, tRNS, multiple IDAT, IEND
+//   - Real zlib inflate/deflate via std.compress.deflate
+//   - All 5 PNG scanline filters: None(0), Sub(1), Up(2), Average(3), Paeth(4)
+//     plus adaptive filter selection(5) on encode
+//   - Color types: Grayscale(0), RGB(2), Indexed/PLTE(3), Gray+Alpha(4), RGBA(6)
+//   - Bit depths: 1, 2, 4, 8, 16 (normalized to 8-bit on decode)
+//   - Adam7 interlacing support
+//   - Full PS3 cellPngDec* & cellPngEnc* GuestVm HLE API
+// ============================================================================
+
+// cellPngDec error codes (CELL_ERROR_BASE_PNG = 0x80611200)
+pub const CELL_PNGDEC_ERROR_HEADER: i32 = -2141122047        // 0x80611201
+pub const CELL_PNGDEC_ERROR_STREAM_FORMAT: i32 = -2141122046 // 0x80611202
+pub const CELL_PNGDEC_ERROR_ARG: i32 = -2141122045           // 0x80611203
+pub const CELL_PNGDEC_ERROR_SEQ: i32 = -2141122044           // 0x80611204
+pub const CELL_PNGDEC_ERROR_BUSY: i32 = -2141122043          // 0x80611205
+pub const CELL_PNGDEC_ERROR_FATAL: i32 = -2141122042         // 0x80611206
+pub const CELL_PNGDEC_ERROR_OPEN_FILE: i32 = -2141122041     // 0x80611207
+pub const CELL_PNGDEC_ERROR_SPU_UNSUPPORT: i32 = -2141122040 // 0x80611208
+pub const CELL_PNGDEC_ERROR_CB_PARAM: i32 = -2141122039      // 0x80611209
+
+// cellPngDec source select
+pub const CELL_PNGDEC_FILE: u32 = 0u32
+pub const CELL_PNGDEC_BUFFER: u32 = 1u32
+
+// cellPngDec color spaces
+pub const CELL_PNGDEC_GRAYSCALE: u32 = 1u32
+pub const CELL_PNGDEC_RGB: u32 = 2u32
+pub const CELL_PNGDEC_PALETTE: u32 = 4u32
+pub const CELL_PNGDEC_GRAYSCALE_ALPHA: u32 = 9u32
+pub const CELL_PNGDEC_RGBA: u32 = 10u32
+pub const CELL_PNGDEC_ARGB: u32 = 20u32
+
+pub const CELL_PNGDEC_COLOR_SPACE_GRAYSCALE: u32 = 1u32
+pub const CELL_PNGDEC_COLOR_SPACE_RGB: u32 = 2u32
+pub const CELL_PNGDEC_COLOR_SPACE_RGBA: u32 = 10u32
+pub const CELL_PNGDEC_COLOR_SPACE_ARGB: u32 = 20u32
+
+pub const CELL_PNGDEC_DEC_STATUS_FINISH: u32 = 0u32
+pub const CELL_PNGDEC_DEC_STATUS_STOP: u32 = 1u32
+
+pub const CELL_PNGDEC_MAX_HANDLES: u64 = 4u64
+pub const CELL_PNGDEC_MAX_SUBHANDLES: u64 = 8u64
+
+// cellPngEnc error codes
+pub const CELL_PNGENC_ERROR_NOT_INITIALIZED: i32 = -2141122047  // 0x80611201
+pub const CELL_PNGENC_ERROR_INVALID_ARGUMENT: i32 = -2141122046 // 0x80611202
+pub const CELL_PNGENC_ERROR_OUT_OF_MEMORY: i32 = -2141122045    // 0x80611203
+pub const CELL_PNGENC_ERROR_NOT_SUPPORTED: i32 = -2141122044    // 0x80611204
+pub const CELL_PNGENC_ERROR_FATAL: i32 = -2141122043            // 0x80611205
+
+pub const CELL_PNGENC_HANDLE_MAX: u64 = 4u64
+
+pub const CELL_PNGENC_COLOR_SPACE_ARGB: u32 = 0u32
+pub const CELL_PNGENC_COLOR_SPACE_RGBA: u32 = 1u32
+pub const CELL_PNGENC_COLOR_SPACE_GRAYSCALE: u32 = 2u32
+pub const CELL_PNGENC_COLOR_SPACE_GRAYSCALE_A: u32 = 3u32
+
+pub const CELL_PNGENC_COMPRESS_NONE: u32 = 0u32
+pub const CELL_PNGENC_COMPRESS_DEFAULT: u32 = 6u32
+pub const CELL_PNGENC_COMPRESS_BEST: u32 = 9u32
+
+// PNG color type bytes (IHDR byte 9)
+pub const PNG_COLOR_GRAY: u8 = 0u8
+pub const PNG_COLOR_RGB: u8 = 2u8
+pub const PNG_COLOR_INDEXED: u8 = 3u8
+pub const PNG_COLOR_GRAY_ALPHA: u8 = 4u8
+pub const PNG_COLOR_RGBA: u8 = 6u8
+
+// PNG filter types
+pub const PNG_FILTER_NONE: u8 = 0u8
+pub const PNG_FILTER_SUB: u8 = 1u8
+pub const PNG_FILTER_UP: u8 = 2u8
+pub const PNG_FILTER_AVERAGE: u8 = 3u8
+pub const PNG_FILTER_PAETH: u8 = 4u8
+pub const PNG_FILTER_ADAPTIVE: u8 = 5u8
+
+// ============================================================================
+// IEEE 802.3 CRC-32 (Pure Blood)
+// ============================================================================
+
+@overflow(wrap)
+pub fn crc32_update(crc_init: u32, data: [u8]) -> u32 {
+    let crc = crc_init
+    for i in 0u64..data.len() {
+        crc = crc ^ data[i].to_u32()
+        for _b in 0u32..8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc
+}
+
+@overflow(wrap)
+pub fn crc32_bytes(data: [u8]) -> u32 {
+    crc32_update(0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+}
+
+// ============================================================================
+// PNG Core Structs
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PngHeader {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub bit_depth: u8 = 0u8
+    pub color_type: u8 = 0u8
+    pub compression: u8 = 0u8
+    pub filter: u8 = 0u8
+    pub interlace: u8 = 0u8
+    pub num_components: u32 = 0u32
+    pub color_space: u32 = 0u32
+}
+
+pub struct PngImage {
+    pub header: PngHeader
+    pub channels: u32
+    pub pixels: Vec<u8>
+}
+
+// ============================================================================
+// PNG Filter Helpers (RFC 2083 / ISO 15948)
+// ============================================================================
+
+@overflow(wrap)
+priv fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let ia = a.to_i32()
+    let ib = b.to_i32()
+    let ic = c.to_i32()
+    let p = ia + ib - ic
+    let pa = if p >= ia { p - ia } else { ia - p }
+    let pb = if p >= ib { p - ib } else { ib - p }
+    let pc = if p >= ic { p - ic } else { ic - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+@overflow(wrap)
+priv fn unfilter_scanline(filter: u8, bpp: u64, row: [u8], prev: [u8], has_prev: bool, mut dst: Vec<u8>) {
+    let n = row.len()
+    for i in 0u64..n {
+        let x = row[i]
+        let a: u8 = if i >= bpp { dst[dst.len() - bpp] } else { 0u8 }
+        let b: u8 = if has_prev { prev[i] } else { 0u8 }
+        let c: u8 = if has_prev && i >= bpp { prev[i - bpp] } else { 0u8 }
+        let out: u8 = match filter {
+            0 => x,
+            1 => x + a,
+            2 => x + b,
+            3 => x + (((a.to_u32() + b.to_u32()) >> 1u32).to_u8()),
+            4 => x + paeth_predictor(a, b, c),
+            _ => x,
+        }
+        dst.push(out)
+    }
+}
+
+@overflow(wrap)
+priv fn filter_byte(filter: u8, x: u8, a: u8, b: u8, c: u8) -> u8 {
+    match filter {
+        0 => x,
+        1 => x - a,
+        2 => x - b,
+        3 => x - (((a.to_u32() + b.to_u32()) >> 1u32).to_u8()),
+        4 => x - paeth_predictor(a, b, c),
+        _ => x,
+    }
+}
+
+@overflow(wrap)
+priv fn filter_score_byte(v: u8) -> u64 {
+    let s = v.to_i8().to_i32()
+    if s < 0i32 { (0i32 - s).to_u64() } else { s.to_u64() }
+}
+
+@overflow(wrap)
+priv fn choose_best_filter(row: [u8], prev: [u8], has_prev: bool, bpp: u64) -> u8 {
+    let best_f: u8 = 0u8
+    let best_score: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for f in 0u8..5u8 {
+        let score: u64 = 0u64
+        for i in 0u64..row.len() {
+            let a: u8 = if i >= bpp { row[i - bpp] } else { 0u8 }
+            let b: u8 = if has_prev { prev[i] } else { 0u8 }
+            let c: u8 = if has_prev && i >= bpp { prev[i - bpp] } else { 0u8 }
+            let fv = filter_byte(f, row[i], a, b, c)
+            score = score + filter_score_byte(fv)
+        }
+        if score < best_score {
+            best_score = score
+            best_f = f
+        }
+    }
+    best_f
+}
+
+priv fn png_sig_valid(data: [u8]) -> bool {
+    if data.len() < 8u64 { return false }
+    data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8 &&
+    data[4] == 0x0Du8 && data[5] == 0x0Au8 && data[6] == 0x1Au8 && data[7] == 0x0Au8
+}
+
+priv fn png_channels_of(color_type: u8) -> u32 {
+    match color_type {
+        0 => 1u32,
+        2 => 3u32,
+        3 => 1u32,
+        4 => 2u32,
+        6 => 4u32,
+        _ => 0u32,
+    }
+}
+
+priv fn png_color_space_of(color_type: u8) -> u32 {
+    match color_type {
+        0 => CELL_PNGDEC_GRAYSCALE,
+        2 => CELL_PNGDEC_RGB,
+        3 => CELL_PNGDEC_PALETTE,
+        4 => CELL_PNGDEC_GRAYSCALE_ALPHA,
+        6 => CELL_PNGDEC_RGBA,
+        _ => CELL_PNGDEC_RGBA,
+    }
+}
+
+priv fn png_bit_depth_valid(color_type: u8, bit_depth: u8) -> bool {
+    match color_type {
+        0 => bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8 || bit_depth == 16u8,
+        2 => bit_depth == 8u8 || bit_depth == 16u8,
+        3 => bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8,
+        4 => bit_depth == 8u8 || bit_depth == 16u8,
+        6 => bit_depth == 8u8 || bit_depth == 16u8,
+        _ => false,
+    }
+}
+
+@overflow(wrap)
+priv fn png_row_bytes(width: u32, color_type: u8, bit_depth: u8) -> u64 {
+    let ch = png_channels_of(color_type).to_u64()
+    let bits = width.to_u64() * ch * bit_depth.to_u64()
+    (bits + 7u64) >> 3u64
+}
+
+@overflow(wrap)
+priv fn png_bpp_bytes(color_type: u8, bit_depth: u8) -> u64 {
+    let ch = png_channels_of(color_type).to_u64()
+    let bits = ch * bit_depth.to_u64()
+    let bytes = (bits + 7u64) >> 3u64
+    if bytes == 0u64 { 1u64 } else { bytes }
+}
+
+// ============================================================================
+// Pure-Blood PNG Header Parser & Full Decoder
+// ============================================================================
+
+pub fn png_decode_info(data: [u8]) -> Result<PngHeader, i32> {
+    if !png_sig_valid(data) {
+        return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+    }
+    if data.len() < 33u64 {
+        return .Err(CELL_PNGDEC_ERROR_HEADER)
+    }
+    let chunk_len = ps3_core.read_be_u32(data, 8u64)
+    if chunk_len != 13u32 {
+        return .Err(CELL_PNGDEC_ERROR_HEADER)
+    }
+    if data[12] != 73u8 || data[13] != 72u8 || data[14] != 68u8 || data[15] != 82u8 {
+        return .Err(CELL_PNGDEC_ERROR_HEADER)
+    }
+    let w = ps3_core.read_be_u32(data, 16u64)
+    let h = ps3_core.read_be_u32(data, 20u64)
+    let bit_depth = data[24]
+    let color_type = data[25]
+    let compression = data[26]
+    let filter = data[27]
+    let interlace = data[28]
+    if w == 0u32 || h == 0u32 || compression != 0u8 || filter != 0u8 || interlace > 1u8 {
+        return .Err(CELL_PNGDEC_ERROR_HEADER)
+    }
+    if !png_bit_depth_valid(color_type, bit_depth) {
+        return .Err(CELL_PNGDEC_ERROR_HEADER)
+    }
+    let hdr = PngHeader {
+        width: w,
+        height: h,
+        bit_depth,
+        color_type,
+        compression,
+        filter,
+        interlace,
+        num_components: png_channels_of(color_type),
+        color_space: png_color_space_of(color_type),
+    }
+    .Ok(hdr)
+}
+
+@overflow(wrap)
+priv fn extract_sample_u8(row: [u8], bit_depth: u8, sample_idx: u64) -> u8 {
+    match bit_depth {
+        1 => {
+            let byte_v = row[sample_idx >> 3u64].to_u32()
+            let shift = 7u32 - (sample_idx & 7u64).to_u32()
+            (((byte_v >> shift) & 1u32) * 255u32).to_u8()
+        }
+        2 => {
+            let byte_v = row[sample_idx >> 2u64].to_u32()
+            let shift = (3u32 - (sample_idx & 3u64).to_u32()) * 2u32
+            (((byte_v >> shift) & 3u32) * 85u32).to_u8()
+        }
+        4 => {
+            let byte_v = row[sample_idx >> 1u64].to_u32()
+            let shift = (1u32 - (sample_idx & 1u64).to_u32()) * 4u32
+            (((byte_v >> shift) & 15u32) * 17u32).to_u8()
+        }
+        8 => row[sample_idx],
+        16 => row[sample_idx * 2u64],
+        _ => 0u8,
+    }
+}
+
+@overflow(wrap)
+priv fn extract_index_u8(row: [u8], bit_depth: u8, px: u64) -> u64 {
+    match bit_depth {
+        1 => {
+            let byte_v = row[px >> 3u64].to_u32()
+            let shift = 7u32 - (px & 7u64).to_u32()
+            ((byte_v >> shift) & 1u32).to_u64()
+        }
+        2 => {
+            let byte_v = row[px >> 2u64].to_u32()
+            let shift = (3u32 - (px & 3u64).to_u32()) * 2u32
+            ((byte_v >> shift) & 3u32).to_u64()
+        }
+        4 => {
+            let byte_v = row[px >> 1u64].to_u32()
+            let shift = (1u32 - (px & 1u64).to_u32()) * 4u32
+            ((byte_v >> shift) & 15u32).to_u64()
+        }
+        8 => row[px].to_u64(),
+        _ => 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn decode_pixel_rgba(
+    row: [u8],
+    px: u64,
+    color_type: u8,
+    bit_depth: u8,
+    palette: [u8],
+    trns: [u8],
+) -> (u8, u8, u8, u8) {
+    match color_type {
+        0 => {
+            let g = extract_sample_u8(row, bit_depth, px)
+            let a: u8 = if trns.len() >= 2u64 {
+                let raw_t = if bit_depth == 16u8 { trns[0] } else { trns[1] }
+                if g == raw_t { 0u8 } else { 255u8 }
+            } else {
+                255u8
+            }
+            (g, g, g, a)
+        }
+        2 => {
+            let base = px * 3u64
+            let r = extract_sample_u8(row, bit_depth, base)
+            let g = extract_sample_u8(row, bit_depth, base + 1u64)
+            let b = extract_sample_u8(row, bit_depth, base + 2u64)
+            let a: u8 = if trns.len() >= 6u64 {
+                let tr = if bit_depth == 16u8 { trns[0] } else { trns[1] }
+                let tg = if bit_depth == 16u8 { trns[2] } else { trns[3] }
+                let tb = if bit_depth == 16u8 { trns[4] } else { trns[5] }
+                if r == tr && g == tg && b == tb { 0u8 } else { 255u8 }
+            } else {
+                255u8
+            }
+            (r, g, b, a)
+        }
+        3 => {
+            let idx = extract_index_u8(row, bit_depth, px)
+            let p_off = idx * 3u64
+            if p_off + 2u64 < palette.len() {
+                let r = palette[p_off]
+                let g = palette[p_off + 1u64]
+                let b = palette[p_off + 2u64]
+                let a: u8 = if idx < trns.len() { trns[idx] } else { 255u8 }
+                (r, g, b, a)
+            } else {
+                (0u8, 0u8, 0u8, 255u8)
+            }
+        }
+        4 => {
+            let base = px * 2u64
+            let g = extract_sample_u8(row, bit_depth, base)
+            let a = extract_sample_u8(row, bit_depth, base + 1u64)
+            (g, g, g, a)
+        }
+        6 => {
+            let base = px * 4u64
+            let r = extract_sample_u8(row, bit_depth, base)
+            let g = extract_sample_u8(row, bit_depth, base + 1u64)
+            let b = extract_sample_u8(row, bit_depth, base + 2u64)
+            let a = extract_sample_u8(row, bit_depth, base + 3u64)
+            (r, g, b, a)
+        }
+        _ => (0u8, 0u8, 0u8, 255u8),
+    }
+}
+
+priv fn push_converted_pixel(mut out: Vec<u8>, r: u8, g: u8, b: u8, a: u8, desired: u32) {
+    match desired {
+        1 => {
+            let gray = ((r.to_u32() * 77u32 + g.to_u32() * 150u32 + b.to_u32() * 29u32) >> 8u32).to_u8()
+            out.push(gray)
+        }
+        2 => {
+            let gray = ((r.to_u32() * 77u32 + g.to_u32() * 150u32 + b.to_u32() * 29u32) >> 8u32).to_u8()
+            out.push(gray)
+            out.push(a)
+        }
+        3 => {
+            out.push(r)
+            out.push(g)
+            out.push(b)
+        }
+        _ => {
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(a)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn write_converted_pixel(mut out: Vec<u8>, idx: u64, r: u8, g: u8, b: u8, a: u8, desired: u32) {
+    let base = idx * desired.to_u64()
+    match desired {
+        1 => {
+            out[base] = ((r.to_u32() * 77u32 + g.to_u32() * 150u32 + b.to_u32() * 29u32) >> 8u32).to_u8()
+        }
+        2 => {
+            out[base] = ((r.to_u32() * 77u32 + g.to_u32() * 150u32 + b.to_u32() * 29u32) >> 8u32).to_u8()
+            out[base + 1u64] = a
+        }
+        3 => {
+            out[base] = r
+            out[base + 1u64] = g
+            out[base + 2u64] = b
+        }
+        _ => {
+            out[base] = r
+            out[base + 1u64] = g
+            out[base + 2u64] = b
+            out[base + 3u64] = a
+        }
+    }
+}
+
+/// Decodes a PNG byte buffer into 8-bit interleaved pixels with `desired_channels`
+/// (1=Gray, 2=GrayA, 3=RGB, 4=RGBA; 0=natural RGBA/RGB/GrayA/Gray from header).
+@overflow(wrap)
+pub fn png_decode(data: [u8], desired_channels: u32) -> Result<PngImage, i32> {
+    let hdr_res = png_decode_info(data)
+    let .Ok(hdr) = hdr_res else {
+        return .Err(hdr_res.err() ?? CELL_PNGDEC_ERROR_HEADER)
+    }
+
+    let palette = std.bytes.Bytes.new()
+    let trns = std.bytes.Bytes.new()
+    let idat = std.bytes.Bytes.new()
+    let seen_iend = false
+
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let len = ps3_core.read_be_u32(data, pos).to_u64()
+        let end_data = pos + 8u64 + len
+        if end_data + 4u64 > data.len() {
+            return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+        }
+        let c0 = data[pos + 4u64]
+        let c1 = data[pos + 5u64]
+        let c2 = data[pos + 6u64]
+        let c3 = data[pos + 7u64]
+        let stored_crc = ps3_core.read_be_u32(data, end_data)
+
+        // Verify CRC-32 for critical chunks (IHDR, PLTE, IDAT, IEND) and tRNS
+        let is_ihdr = c0 == 73u8 && c1 == 72u8 && c2 == 68u8 && c3 == 82u8
+        let is_plte = c0 == 80u8 && c1 == 76u8 && c2 == 84u8 && c3 == 69u8
+        let is_idat = c0 == 73u8 && c1 == 68u8 && c2 == 65u8 && c3 == 84u8
+        let is_iend = c0 == 73u8 && c1 == 69u8 && c2 == 78u8 && c3 == 68u8
+        let is_trns = c0 == 116u8 && c1 == 82u8 && c2 == 78u8 && c3 == 83u8
+
+        if is_ihdr || is_plte || is_idat || is_iend || is_trns {
+            let crc_buf = std.bytes.Bytes.with_capacity(4u64 + len)
+            crc_buf.push_byte(c0)
+            crc_buf.push_byte(c1)
+            crc_buf.push_byte(c2)
+            crc_buf.push_byte(c3)
+            for j in 0u64..len {
+                crc_buf.push_byte(data[pos + 8u64 + j])
+            }
+            let calc_crc = crc32_bytes(crc_buf.view_of())
+            if calc_crc != stored_crc {
+                return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+            }
+        }
+
+        if is_plte {
+            palette.clear()
+            for j in 0u64..len {
+                palette.push_byte(data[pos + 8u64 + j])
+            }
+        } else if is_trns {
+            trns.clear()
+            for j in 0u64..len {
+                trns.push_byte(data[pos + 8u64 + j])
+            }
+        } else if is_idat {
+            for j in 0u64..len {
+                idat.push_byte(data[pos + 8u64 + j])
+            }
+        } else if is_iend {
+            seen_iend = true
+            break
+        }
+
+        pos = end_data + 4u64
+    }
+
+    if !seen_iend || idat.len() == 0u64 {
+        return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+    }
+    if hdr.color_type == PNG_COLOR_INDEXED && palette.len() < 3u64 {
+        return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+    }
+
+    let opts = std.compress.deflate.Options.default()
+    let raw_opt = (try std.compress.deflate.inflate_zlib(idat.view_of(), opts)).ok()
+    let .Some(raw) = raw_opt else {
+        return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+    }
+
+    let out_ch: u32 = if desired_channels >= 1u32 && desired_channels <= 4u32 {
+        desired_channels
+    } else if hdr.color_type == PNG_COLOR_INDEXED {
+        if trns.len() > 0u64 { 4u32 } else { 3u32 }
+    } else {
+        hdr.num_components
+    }
+
+    let w = hdr.width.to_u64()
+    let h = hdr.height.to_u64()
+    let bpp = png_bpp_bytes(hdr.color_type, hdr.bit_depth)
+    let pal_view = palette.view_of()
+    let trns_view = trns.view_of()
+
+    if hdr.interlace == 0u8 {
+        let row_bytes = png_row_bytes(hdr.width, hdr.color_type, hdr.bit_depth)
+        let stride = row_bytes + 1u64
+        if raw.len() < stride * h {
+            return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+        }
+        let pixels = Vec.with_capacity<u8>(w * h * out_ch.to_u64())
+        let prev = Vec.with_capacity<u8>(row_bytes)
+        let cur = Vec.with_capacity<u8>(row_bytes)
+        let row_in = Vec.with_capacity<u8>(row_bytes)
+        for y in 0u64..h {
+            let off = y * stride
+            let filt = raw[off]
+            if filt > 4u8 {
+                return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+            }
+            row_in.clear()
+            for j in 0u64..row_bytes {
+                row_in.push(raw[off + 1u64 + j])
+            }
+            cur.clear()
+            unfilter_scanline(filt, bpp, row_in.view_of(), prev.view_of(), y > 0u64, mut cur)
+            let cur_v = cur.view_of()
+            for x in 0u64..w {
+                let (r, g, b, a) = decode_pixel_rgba(cur_v, x, hdr.color_type, hdr.bit_depth, pal_view, trns_view)
+                push_converted_pixel(mut pixels, r, g, b, a, out_ch)
+            }
+            prev.clear()
+            for j in 0u64..row_bytes {
+                prev.push(cur[j])
+            }
+        }
+        return .Ok(PngImage { header: hdr, channels: out_ch, pixels })
+    }
+
+    // Adam7 interlacing
+    let total_out = w * h * out_ch.to_u64()
+    let pixels = Vec.with_capacity<u8>(total_out)
+    for _i in 0u64..total_out {
+        pixels.push(0u8)
+    }
+    let start_x: [u64; 7] = [0u64, 4u64, 0u64, 2u64, 0u64, 1u64, 0u64]
+    let start_y: [u64; 7] = [0u64, 0u64, 4u64, 0u64, 2u64, 0u64, 1u64]
+    let step_x: [u64; 7]  = [8u64, 8u64, 4u64, 4u64, 2u64, 2u64, 1u64]
+    let step_y: [u64; 7]  = [8u64, 8u64, 8u64, 4u64, 4u64, 2u64, 2u64]
+
+    let raw_off: u64 = 0u64
+    let prev = Vec.new<u8>()
+    let cur = Vec.new<u8>()
+    let row_in = Vec.new<u8>()
+    for pass in 0u64..7u64 {
+        let sx = start_x[pass]
+        let sy = start_y[pass]
+        let dx = step_x[pass]
+        let dy = step_y[pass]
+        if sx >= w || sy >= h { continue }
+        let pw = (w - sx + dx - 1u64) / dx
+        let ph = (h - sy + dy - 1u64) / dy
+        let prb = png_row_bytes(pw.to_u32(), hdr.color_type, hdr.bit_depth)
+        prev.clear()
+        for py in 0u64..ph {
+            if raw_off + 1u64 + prb > raw.len() {
+                return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+            }
+            let filt = raw[raw_off]
+            if filt > 4u8 {
+                return .Err(CELL_PNGDEC_ERROR_STREAM_FORMAT)
+            }
+            row_in.clear()
+            for j in 0u64..prb {
+                row_in.push(raw[raw_off + 1u64 + j])
+            }
+            raw_off = raw_off + 1u64 + prb
+            cur.clear()
+            unfilter_scanline(filt, bpp, row_in.view_of(), prev.view_of(), py > 0u64, mut cur)
+            let cur_v = cur.view_of()
+            let dst_y = sy + py * dy
+            for px in 0u64..pw {
+                let dst_x = sx + px * dx
+                let (r, g, b, a) = decode_pixel_rgba(cur_v, px, hdr.color_type, hdr.bit_depth, pal_view, trns_view)
+                write_converted_pixel(mut pixels, dst_y * w + dst_x, r, g, b, a, out_ch)
+            }
+            prev.clear()
+            for j in 0u64..prb {
+                prev.push(cur[j])
+            }
+        }
+    }
+
+    .Ok(PngImage { header: hdr, channels: out_ch, pixels })
+}
+
+// ============================================================================
+// Pure-Blood PNG Encoder
+// ============================================================================
+
+@overflow(wrap)
+priv fn write_png_chunk(mut out: std.bytes.Bytes, t0: u8, t1: u8, t2: u8, t3: u8, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    crc_buf.push_byte(t0)
+    crc_buf.push_byte(t1)
+    crc_buf.push_byte(t2)
+    crc_buf.push_byte(t3)
+    crc_buf.push_bytes(payload)
+    out.push_bytes(crc_buf.view_of())
+    let crc = crc32_bytes(crc_buf.view_of())
+    out.push_u32_be(crc)
+}
+
+priv fn write_png_header(mut out: std.bytes.Bytes, width: u32, height: u32, bit_depth: u8, color_type: u8) {
+    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    out.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(width)
+    ihdr.push_u32_be(height)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8) // deflate
+    ihdr.push_byte(0u8) // adaptive filter method 0
+    ihdr.push_byte(0u8) // non-interlaced
+    write_png_chunk(mut out, 73u8, 72u8, 68u8, 82u8, ihdr.view_of())
+}
+
+@overflow(wrap)
+priv fn encode_filtered_scanlines(
+    pixels: [u8],
+    row_bytes: u64,
+    height: u64,
+    bpp: u64,
+    filter_mode: u8,
+) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity((row_bytes + 1u64) * height)
+    let prev = Vec.new<u8>()
+    let cur = Vec.with_capacity<u8>(row_bytes)
+    for y in 0u64..height {
+        cur.clear()
+        let base = y * row_bytes
+        for i in 0u64..row_bytes {
+            cur.push(pixels[base + i])
+        }
+        let cur_v = cur.view_of()
+        let prev_v = prev.view_of()
+        let f: u8 = if filter_mode <= 4u8 {
+            filter_mode
+        } else {
+            choose_best_filter(cur_v, prev_v, y > 0u64, bpp)
+        }
+        raw.push_byte(f)
+        for i in 0u64..row_bytes {
+            let a: u8 = if i >= bpp { cur[i - bpp] } else { 0u8 }
+            let b: u8 = if y > 0u64 { prev[i] } else { 0u8 }
+            let c: u8 = if y > 0u64 && i >= bpp { prev[i - bpp] } else { 0u8 }
+            raw.push_byte(filter_byte(f, cur[i], a, b, c))
+        }
+        prev.clear()
+        for i in 0u64..row_bytes {
+            prev.push(cur[i])
+        }
+    }
+    raw.into_vec()
+}
+
+/// Encodes 8-bit pixels to a PNG byte vector.
+/// `color_type`: PNG_COLOR_GRAY(0), PNG_COLOR_RGB(2), PNG_COLOR_GRAY_ALPHA(4), PNG_COLOR_RGBA(6)
+/// `filter_mode`: 0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth, 5=Adaptive
+pub fn png_encode(
+    pixels: [u8],
+    width: u32,
+    height: u32,
+    color_type: u8,
+    compression_level: u8,
+    filter_mode: u8,
+) -> Result<Vec<u8>, i32> {
+    if width == 0u32 || height == 0u32 {
+        return .Err(CELL_PNGENC_ERROR_INVALID_ARGUMENT)
+    }
+    let ch = png_channels_of(color_type)
+    if ch == 0u32 || color_type == PNG_COLOR_INDEXED {
+        return .Err(CELL_PNGENC_ERROR_NOT_SUPPORTED)
+    }
+    let row_bytes = width.to_u64() * ch.to_u64()
+    if pixels.len() < row_bytes * height.to_u64() {
+        return .Err(CELL_PNGENC_ERROR_INVALID_ARGUMENT)
+    }
+    let filtered = encode_filtered_scanlines(pixels, row_bytes, height.to_u64(), ch.to_u64(), filter_mode)
+    let lvl: u8 = if compression_level > 9u8 { 6u8 } else { compression_level }
+    let compressed = std.compress.deflate.deflate_zlib_level(filtered.view_of(), lvl)
+
+    let out = std.bytes.Bytes.with_capacity(64u64 + compressed.len())
+    write_png_header(mut out, width, height, 8u8, color_type)
+    write_png_chunk(mut out, 73u8, 68u8, 65u8, 84u8, compressed.view_of())
+    let empty: [u8; 0] = []
+    write_png_chunk(mut out, 73u8, 69u8, 78u8, 68u8, empty)
+    .Ok(out.into_vec())
+}
+
+/// Encodes an 8-bit indexed (palette) PNG with PLTE and optional tRNS chunk.
+pub fn png_encode_indexed(
+    indices: [u8],
+    width: u32,
+    height: u32,
+    palette_rgb: [u8],
+    trns_alpha: [u8],
+    compression_level: u8,
+    filter_mode: u8,
+) -> Result<Vec<u8>, i32> {
+    if width == 0u32 || height == 0u32 || palette_rgb.len() < 3u64 || (palette_rgb.len() % 3u64) != 0u64 {
+        return .Err(CELL_PNGENC_ERROR_INVALID_ARGUMENT)
+    }
+    let row_bytes = width.to_u64()
+    if indices.len() < row_bytes * height.to_u64() {
+        return .Err(CELL_PNGENC_ERROR_INVALID_ARGUMENT)
+    }
+    let filtered = encode_filtered_scanlines(indices, row_bytes, height.to_u64(), 1u64, filter_mode)
+    let lvl: u8 = if compression_level > 9u8 { 6u8 } else { compression_level }
+    let compressed = std.compress.deflate.deflate_zlib_level(filtered.view_of(), lvl)
+
+    let out = std.bytes.Bytes.with_capacity(64u64 + palette_rgb.len() + trns_alpha.len() + compressed.len())
+    write_png_header(mut out, width, height, 8u8, PNG_COLOR_INDEXED)
+    write_png_chunk(mut out, 80u8, 76u8, 84u8, 69u8, palette_rgb)
+    if trns_alpha.len() > 0u64 {
+        write_png_chunk(mut out, 116u8, 82u8, 78u8, 83u8, trns_alpha)
+    }
+    write_png_chunk(mut out, 73u8, 68u8, 65u8, 84u8, compressed.view_of())
+    let empty: [u8; 0] = []
+    write_png_chunk(mut out, 73u8, 69u8, 78u8, 68u8, empty)
+    .Ok(out.into_vec())
+}
+
+// ============================================================================
+// cellPngDec HLE State & API (GuestVm Big-Endian Marshalling)
+// ============================================================================
+
+pub struct PngDecSubSlot {
+    pub in_use: bool
+    pub main_handle: u32
+    pub src_select: u32
+    pub file_name: str
+    pub file_offset: u64
+    pub file_size: u32
+    pub stream_ptr: u32
+    pub stream_size: u32
+    pub header_read: bool
+    pub param_set: bool
+    pub header: PngHeader
+    pub output_color_space: u32
+    pub output_mode: u32
+    pub output_bit_depth: u32
+    pub src_data: Vec<u8>
+}
+
+pub fn PngDecSubSlot.empty() -> PngDecSubSlot {
+    PngDecSubSlot {
+        in_use: false,
+        main_handle: 0u32,
+        src_select: 0u32,
+        file_name: "",
+        file_offset: 0u64,
+        file_size: 0u32,
+        stream_ptr: 0u32,
+        stream_size: 0u32,
+        header_read: false,
+        param_set: false,
+        header: PngHeader {},
+        output_color_space: CELL_PNGDEC_COLOR_SPACE_RGBA,
+        output_mode: 0u32,
+        output_bit_depth: 8u32,
+        src_data: [],
+    }
+}
+
+pub struct PngDecState {
+    pub main_in_use: [bool; 4]
+    pub subs: Vec<PngDecSubSlot>
+    pub vfs: Map<str, Vec<u8>>
+}
+
+pub fn PngDecState.new() -> PngDecState {
+    let subs = Vec.with_capacity<PngDecSubSlot>(CELL_PNGDEC_MAX_SUBHANDLES)
+    for _i in 0u64..CELL_PNGDEC_MAX_SUBHANDLES {
+        subs.push(PngDecSubSlot.empty())
+    }
+    PngDecState {
+        main_in_use: [false; 4],
+        subs,
+        vfs: Map.new(),
+    }
+}
+
+pub fn PngDecState.register_file(mut st: PngDecState, move path: str, move data: Vec<u8>) {
+    st.vfs.insert(move path, move data)
+}
+
+pub fn cell_png_dec_create(
+    mut st: PngDecState,
+    mut vm: ps3_vm.GuestVm,
+    main_handle_addr: u32,
+    _thread_in_addr: u32,
+    thread_out_addr: u32,
+) -> i32 {
+    if main_handle_addr == 0u32 {
+        return CELL_PNGDEC_ERROR_ARG
+    }
+    for i in 0u64..CELL_PNGDEC_MAX_HANDLES {
+        if !st.main_in_use[i] {
+            st.main_in_use[i] = true
+            vm.write_u32(main_handle_addr, i.to_u32())
+            if thread_out_addr != 0u32 {
+                vm.write_u32(thread_out_addr, 0x00010000u32)
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_PNGDEC_ERROR_BUSY
+}
+
+pub fn cell_png_dec_destroy(mut st: PngDecState, main_handle: u32) -> i32 {
+    let hi = main_handle.to_u64()
+    if hi >= CELL_PNGDEC_MAX_HANDLES || !st.main_in_use[hi] {
+        return CELL_PNGDEC_ERROR_ARG
+    }
+    for i in 0u64..CELL_PNGDEC_MAX_SUBHANDLES {
+        if st.subs[i].in_use && st.subs[i].main_handle == main_handle {
+            st.subs[i] = PngDecSubSlot.empty()
+        }
+    }
+    st.main_in_use[hi] = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_png_dec_open(
+    mut st: PngDecState,
+    mut vm: ps3_vm.GuestVm,
+    main_handle: u32,
+    sub_handle_addr: u32,
+    src_addr: u32,
+    open_info_addr: u32,
+) -> i32 {
+    let hi = main_handle.to_u64()
+    if hi >= CELL_PNGDEC_MAX_HANDLES || !st.main_in_use[hi] {
+        return CELL_PNGDEC_ERROR_SEQ
+    }
+    if sub_handle_addr == 0u32 || src_addr == 0u32 {
+        return CELL_PNGDEC_ERROR_ARG
+    }
+    let src_select = vm.read_u32(src_addr)
+    let file_name_addr = vm.read_u32(src_addr + 4u32)
+    let file_offset = vm.read_u64(src_addr + 8u32)
+    let file_size = vm.read_u32(src_addr + 16u32)
+    let stream_ptr = vm.read_u32(src_addr + 20u32)
+    let stream_size = vm.read_u32(src_addr + 24u32)
+
+    for i in 0u64..CELL_PNGDEC_MAX_SUBHANDLES {
+        if !st.subs[i].in_use {
+            let fname = if src_select == CELL_PNGDEC_FILE && file_name_addr != 0u32 {
+                vm.read_cstr(file_name_addr, 1024u64)
+            } else {
+                ""
+            }
+            st.subs[i] = PngDecSubSlot {
+                in_use: true,
+                main_handle,
+                src_select,
+                file_name: fname,
+                file_offset,
+                file_size,
+                stream_ptr,
+                stream_size,
+                header_read: false,
+                param_set: false,
+                header: PngHeader {},
+                output_color_space: CELL_PNGDEC_COLOR_SPACE_RGBA,
+                output_mode: 0u32,
+                output_bit_depth: 8u32,
+                src_data: [],
+            }
+            vm.write_u32(sub_handle_addr, i.to_u32())
+            if open_info_addr != 0u32 {
+                vm.write_u32(open_info_addr, 0u32)
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_PNGDEC_ERROR_BUSY
+}
+
+priv fn pngdec_ensure_loaded(mut st: PngDecState, sub_idx: u64, vm: ps3_vm.GuestVm) -> bool {
+    if st.subs[sub_idx].src_data.len() > 0u64 {
+        return true
+    }
+    if st.subs[sub_idx].src_select == CELL_PNGDEC_BUFFER {
+        let ptr = st.subs[sub_idx].stream_ptr
+        let sz = st.subs[sub_idx].stream_size.to_u64()
+        if ptr == 0u32 || sz == 0u64 { return false }
+        st.subs[sub_idx].src_data = vm.read_bytes(ptr, sz)
+        return true
+    }
+    if st.subs[sub_idx].src_select == CELL_PNGDEC_FILE {
+        let found = st.vfs.get_view(st.subs[sub_idx].file_name)
+        let .Some(bytes) = found else { return false }
+        let off = st.subs[sub_idx].file_offset
+        if off >= bytes.len() { return false }
+        let avail = bytes.len() - off
+        let req = st.subs[sub_idx].file_size.to_u64()
+        let take = if req > 0u64 && req < avail { req } else { avail }
+        let out = Vec.with_capacity<u8>(take)
+        for i in 0u64..take {
+            out.push(bytes[off + i])
+        }
+        st.subs[sub_idx].src_data = move out
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn cell_png_dec_read_header(
+    mut st: PngDecState,
+    mut vm: ps3_vm.GuestVm,
+    _main_handle: u32,
+    sub_handle: u32,
+    info_addr: u32,
+) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_PNGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_PNGDEC_ERROR_SEQ
+    }
+    if info_addr == 0u32 {
+        return CELL_PNGDEC_ERROR_ARG
+    }
+    if !pngdec_ensure_loaded(mut st, si, vm) {
+        return CELL_PNGDEC_ERROR_OPEN_FILE
+    }
+    let res = png_decode_info(st.subs[si].src_data.view_of())
+    let .Ok(hdr) = res else {
+        return res.err() ?? CELL_PNGDEC_ERROR_HEADER
+    }
+    st.subs[si].header = hdr
+    st.subs[si].header_read = true
+    vm.write_u32(info_addr + 0u32, hdr.width)
+    vm.write_u32(info_addr + 4u32, hdr.height)
+    vm.write_u32(info_addr + 8u32, hdr.num_components)
+    vm.write_u32(info_addr + 12u32, hdr.color_space)
+    vm.write_u32(info_addr + 16u32, hdr.bit_depth.to_u32())
+    vm.write_u32(info_addr + 20u32, hdr.interlace.to_u32())
+    vm.write_u32(info_addr + 24u32, 0u32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_png_dec_set_parameter(
+    mut st: PngDecState,
+    mut vm: ps3_vm.GuestVm,
+    _main_handle: u32,
+    sub_handle: u32,
+    in_param_addr: u32,
+    out_param_addr: u32,
+) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_PNGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_PNGDEC_ERROR_SEQ
+    }
+    if in_param_addr == 0u32 || out_param_addr == 0u32 {
+        return CELL_PNGDEC_ERROR_ARG
+    }
+    if !st.subs[si].header_read {
+        return CELL_PNGDEC_ERROR_SEQ
+    }
+    let out_mode = vm.read_u32(in_param_addr + 4u32)
+    let raw_cs = vm.read_u32(in_param_addr + 8u32)
+    let out_bd = vm.read_u32(in_param_addr + 12u32)
+    let out_cs: u32 = match raw_cs {
+        1 => CELL_PNGDEC_COLOR_SPACE_GRAYSCALE,
+        2 => CELL_PNGDEC_COLOR_SPACE_RGB,
+        10 => CELL_PNGDEC_COLOR_SPACE_RGBA,
+        20 => CELL_PNGDEC_COLOR_SPACE_ARGB,
+        _ => CELL_PNGDEC_COLOR_SPACE_RGBA,
+    }
+    let out_comp: u32 = match out_cs {
+        1 => 1u32,
+        2 => 3u32,
+        _ => 4u32,
+    }
+    st.subs[si].output_mode = out_mode
+    st.subs[si].output_color_space = out_cs
+    st.subs[si].output_bit_depth = if out_bd == 0u32 { 8u32 } else { out_bd }
+    st.subs[si].param_set = true
+
+    let w = st.subs[si].header.width
+    let h = st.subs[si].header.height
+    let width_byte = w.to_u64() * out_comp.to_u64()
+    vm.write_u64(out_param_addr + 0u32, width_byte)
+    vm.write_u32(out_param_addr + 8u32, w)
+    vm.write_u32(out_param_addr + 12u32, h)
+    vm.write_u32(out_param_addr + 16u32, out_comp)
+    vm.write_u32(out_param_addr + 20u32, 8u32)
+    vm.write_u32(out_param_addr + 24u32, 0u32)
+    vm.write_u32(out_param_addr + 28u32, out_cs)
+    vm.write_u32(out_param_addr + 32u32, (width_byte * h.to_u64()).to_u32())
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_png_dec_decode_data(
+    mut st: PngDecState,
+    mut vm: ps3_vm.GuestVm,
+    _main_handle: u32,
+    sub_handle: u32,
+    data_addr: u32,
+    data_ctrl_addr: u32,
+    data_out_info_addr: u32,
+) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_PNGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_PNGDEC_ERROR_SEQ
+    }
+    if data_addr == 0u32 {
+        return CELL_PNGDEC_ERROR_ARG
+    }
+    if !st.subs[si].header_read || !st.subs[si].param_set {
+        return CELL_PNGDEC_ERROR_SEQ
+    }
+    let out_cs = st.subs[si].output_color_space
+    let desired: u32 = match out_cs {
+        1 => 1u32,
+        2 => 3u32,
+        _ => 4u32,
+    }
+    let res = png_decode(st.subs[si].src_data.view_of(), desired)
+    let .Ok(img) = res else {
+        if data_out_info_addr != 0u32 {
+            vm.write_u32(data_out_info_addr + 0u32, 0u32)
+            vm.write_u32(data_out_info_addr + 4u32, 0u32)
+            vm.write_u32(data_out_info_addr + 8u32, 0u32)
+            vm.write_u32(data_out_info_addr + 12u32, CELL_PNGDEC_DEC_STATUS_STOP)
+        }
+        return res.err() ?? CELL_PNGDEC_ERROR_STREAM_FORMAT
+    }
+
+    let pixels = img.pixels.clone()
+    if out_cs == CELL_PNGDEC_COLOR_SPACE_ARGB && desired == 4u32 {
+        let count = pixels.len() / 4u64
+        for i in 0u64..count {
+            let base = i * 4u64
+            let r = pixels[base]
+            let g = pixels[base + 1u64]
+            let b = pixels[base + 2u64]
+            let a = pixels[base + 3u64]
+            pixels[base] = a
+            pixels[base + 1u64] = r
+            pixels[base + 2u64] = g
+            pixels[base + 3u64] = b
+        }
+    }
+
+    let row_bytes = img.header.width.to_u64() * desired.to_u64()
+    let raw_pitch = if data_ctrl_addr != 0u32 { vm.read_u64(data_ctrl_addr) } else { 0u64 }
+    let dst_pitch = if raw_pitch >= row_bytes { raw_pitch } else { row_bytes }
+    let h = img.header.height.to_u64()
+    let pv = pixels.view_of()
+    for y in 0u64..h {
+        let src_off = y * row_bytes
+        let dst_ea = data_addr + (y * dst_pitch).to_u32()
+        for x in 0u64..row_bytes {
+            vm.write_u8(dst_ea + x.to_u32(), pv[src_off + x])
+        }
+    }
+
+    if data_out_info_addr != 0u32 {
+        vm.write_u32(data_out_info_addr + 0u32, 0u32)
+        vm.write_u32(data_out_info_addr + 4u32, 0u32)
+        vm.write_u32(data_out_info_addr + 8u32, 0u32)
+        vm.write_u32(data_out_info_addr + 12u32, CELL_PNGDEC_DEC_STATUS_FINISH)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn cell_png_dec_close(mut st: PngDecState, _main_handle: u32, sub_handle: u32) -> i32 {
+    let si = sub_handle.to_u64()
+    if si >= CELL_PNGDEC_MAX_SUBHANDLES || !st.subs[si].in_use {
+        return CELL_PNGDEC_ERROR_SEQ
+    }
+    st.subs[si] = PngDecSubSlot.empty()
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellPngEnc HLE State & API
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PngEncSlot {
+    pub in_use: bool = false
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub color_space: u32 = 0u32
+    pub compression_level: u32 = CELL_PNGENC_COMPRESS_DEFAULT
+}
+
+pub struct PngEncState {
+    pub slots: [PngEncSlot; 4]
+}
+
+pub fn PngEncState.new() -> PngEncState {
+    PngEncState {
+        slots: [PngEncSlot {}; 4],
+    }
+}
+
+pub fn cell_png_enc_query_attr(mut vm: ps3_vm.GuestVm, _param_addr: u32, work_mem_size_addr: u32) -> i32 {
+    if work_mem_size_addr == 0u32 {
+        return CELL_PNGENC_ERROR_INVALID_ARGUMENT
+    }
+    vm.write_u32(work_mem_size_addr, 1048576u32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_png_enc_create(
+    mut st: PngEncState,
+    mut vm: ps3_vm.GuestVm,
+    param_addr: u32,
+    handle_addr: u32,
+) -> i32 {
+    if param_addr == 0u32 || handle_addr == 0u32 {
+        return CELL_PNGENC_ERROR_INVALID_ARGUMENT
+    }
+    let width = vm.read_u32(param_addr + 0u32)
+    let height = vm.read_u32(param_addr + 4u32)
+    let color_space = vm.read_u32(param_addr + 8u32)
+    let comp = vm.read_u32(param_addr + 12u32)
+    for i in 0u64..CELL_PNGENC_HANDLE_MAX {
+        if !st.slots[i].in_use {
+            st.slots[i] = PngEncSlot {
+                in_use: true,
+                width,
+                height,
+                color_space,
+                compression_level: if comp > 9u32 { CELL_PNGENC_COMPRESS_DEFAULT } else { comp },
+            }
+            vm.write_u32(handle_addr, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_PNGENC_ERROR_OUT_OF_MEMORY
+}
+
+pub fn cell_png_enc_destroy(mut st: PngEncState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_PNGENC_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_PNGENC_ERROR_INVALID_ARGUMENT
+    }
+    st.slots[hi].in_use = false
+    ps3_core.CELL_OK
+}
+
+pub fn cell_png_enc_reset(st: PngEncState, handle: u32) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_PNGENC_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_PNGENC_ERROR_INVALID_ARGUMENT
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn cell_png_enc_encode(
+    st: PngEncState,
+    mut vm: ps3_vm.GuestVm,
+    handle: u32,
+    input_addr: u32,
+    output_info_addr: u32,
+    dst_buf_addr: u32,
+    dst_buf_cap: u32,
+) -> i32 {
+    let hi = handle.to_u64()
+    if hi >= CELL_PNGENC_HANDLE_MAX || !st.slots[hi].in_use {
+        return CELL_PNGENC_ERROR_INVALID_ARGUMENT
+    }
+    if input_addr == 0u32 || output_info_addr == 0u32 {
+        return CELL_PNGENC_ERROR_INVALID_ARGUMENT
+    }
+    let slot = st.slots[hi]
+    let (channels, ct): (u64, u8) = match slot.color_space {
+        0 => (4u64, PNG_COLOR_RGBA),
+        1 => (4u64, PNG_COLOR_RGBA),
+        3 => (2u64, PNG_COLOR_GRAY_ALPHA),
+        _ => (1u64, PNG_COLOR_GRAY),
+    }
+    let count = slot.width.to_u64() * slot.height.to_u64()
+    let raw = vm.read_bytes(input_addr, count * channels)
+    let src = if slot.color_space == CELL_PNGENC_COLOR_SPACE_ARGB {
+        let sw = Vec.with_capacity<u8>(count * 4u64)
+        for i in 0u64..count {
+            let b = i * 4u64
+            sw.push(raw[b + 1u64])
+            sw.push(raw[b + 2u64])
+            sw.push(raw[b + 3u64])
+            sw.push(raw[b])
+        }
+        sw
+    } else {
+        raw
+    }
+    let enc_res = png_encode(src.view_of(), slot.width, slot.height, ct, slot.compression_level.to_u8(), PNG_FILTER_ADAPTIVE)
+    let .Ok(png_bytes) = enc_res else {
+        return enc_res.err() ?? CELL_PNGENC_ERROR_FATAL
+    }
+    let written_ptr: u32 = if dst_buf_addr != 0u32 && png_bytes.len() <= dst_buf_cap.to_u64() {
+        vm.write_bytes(dst_buf_addr, png_bytes.view_of())
+        dst_buf_addr
+    } else {
+        0u32
+    }
+    vm.write_u32(output_info_addr + 0u32, written_ptr)
+    vm.write_u32(output_info_addr + 4u32, png_bytes.len().to_u32())
+    ps3_core.CELL_OK
+}

@@ -1,0 +1,1002 @@
+namespace ps3_ppu
+
+// ============================================================================
+// PPU Function Dispatch Table, OPD Fixups & Core PPC64 Interpreter
+// Executes lifted handlers, PRX exports, OPDs, and unlifted PPC64 code in Blood
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PpuOpdFixup {
+    pub opd: u32
+    pub code: u32
+    pub toc: u32
+}
+
+pub struct PpuDispatchTable {
+    pub funcs: Map<u32, fn(mut ps3_cpu_state.PpuContext, mut ps3_vm.GuestVm)>
+    pub names: Map<u32, str>
+    pub opd_fixups: Vec<PpuOpdFixup>
+    pub exports: PrxExportRegistry
+    pub syscall_handler: Option<fn(u64, mut ps3_cpu_state.PpuContext, mut ps3_vm.GuestVm) -> bool>
+}
+
+pub fn PpuDispatchTable.new() -> PpuDispatchTable {
+    PpuDispatchTable {
+        funcs: Map.new(),
+        names: Map.new(),
+        opd_fixups: [],
+        exports: PrxExportRegistry.new(),
+        syscall_handler: .None,
+    }
+}
+
+pub fn PpuDispatchTable.register(
+    mut dt: PpuDispatchTable,
+    guest_addr: u32,
+    func: fn(mut ps3_cpu_state.PpuContext, mut ps3_vm.GuestVm),
+    name: str,
+) {
+    dt.funcs.insert(guest_addr, move func)
+    dt.names.insert(guest_addr, name.clone())
+}
+
+pub fn PpuDispatchTable.lookup(
+    dt: PpuDispatchTable,
+    guest_addr: u32,
+) -> Option<fn(mut ps3_cpu_state.PpuContext, mut ps3_vm.GuestVm)> {
+    dt.funcs.get_cloned(guest_addr)
+}
+
+pub fn PpuDispatchTable.set_syscall_handler(
+    mut dt: PpuDispatchTable,
+    handler: fn(u64, mut ps3_cpu_state.PpuContext, mut ps3_vm.GuestVm) -> bool,
+) {
+    dt.syscall_handler = .Some(handler)
+}
+
+pub fn PpuDispatchTable.register_opd_fixup(mut dt: PpuDispatchTable, opd: u32, code: u32, toc: u32) {
+    if opd == 0u32 || code == 0u32 { return }
+    for i in 0u64..dt.opd_fixups.len() {
+        if dt.opd_fixups[i].opd == opd {
+            dt.opd_fixups[i] = PpuOpdFixup { opd, code, toc }
+            return
+        }
+    }
+    dt.opd_fixups.push(PpuOpdFixup { opd, code, toc })
+}
+
+// Resolve OPD descriptor {u32 code, u32 toc} with optional fixup fallback
+@overflow(wrap)
+pub fn PpuDispatchTable.resolve_opd(dt: PpuDispatchTable, vm: ps3_vm.GuestVm, opd: u32) -> (u32, u32, bool) {
+    if opd == 0u32 { return (0u32, 0u32, false) }
+    let code = vm.read_u32(opd)
+    let toc = vm.read_u32(opd + 4u32)
+    if dt.funcs.get_cloned(code) is .Some(_) {
+        return (code, toc, true)
+    }
+    for i in 0u64..dt.opd_fixups.len() {
+        if dt.opd_fixups[i].opd == opd {
+            return (dt.opd_fixups[i].code, dt.opd_fixups[i].toc, true)
+        }
+    }
+    (code, toc, code != 0u32)
+}
+
+// Indirect call through CTR (dispatches lifted function if registered)
+pub fn PpuDispatchTable.indirect_call(
+    dt: PpuDispatchTable,
+    mut ctx: ps3_cpu_state.PpuContext,
+    mut vm: ps3_vm.GuestVm,
+) -> bool {
+    let target = ctx.ctr.to_u32()
+    let .Some(f) = dt.lookup(target) else { return false }
+    ctx.cia = target.to_u64()
+    f(mut ctx, mut vm)
+    true
+}
+
+// Call guest function by OPD with up to 4 args; returns r3
+pub fn PpuDispatchTable.guest_call(
+    dt: PpuDispatchTable,
+    mut vm: ps3_vm.GuestVm,
+    opd_addr: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> Option<u64> {
+    let (code, toc, ok) = dt.resolve_opd(vm, opd_addr)
+    if !ok { return .None }
+    let .Some(f) = dt.lookup(code) else { return .None }
+    let scratch_ctx = ps3_cpu_state.PpuContext.new()
+    scratch_ctx.set_stack(0xCFFE0000u64, 0x10000u64)
+    scratch_ctx.gpr[2] = toc.to_u64()
+    scratch_ctx.gpr[3] = a0
+    scratch_ctx.gpr[4] = a1
+    scratch_ctx.gpr[5] = a2
+    scratch_ctx.gpr[6] = a3
+    scratch_ctx.gpr[13] = PPU_TLS_TP.to_u64()
+    scratch_ctx.cia = code.to_u64()
+    f(mut scratch_ctx, mut vm)
+    .Some(scratch_ctx.gpr[3])
+}
+
+// ============================================================================
+// Pure Blood PowerPC64 Instruction Interpreter
+// Covers core integer, rotate/mask, branch, SPR, load/store, atomic, FP & VMX
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum PpuInterpStatus {
+    Running
+    Halted
+    Returned
+    Syscall(u64)
+    Trap
+    InvalidOp(u32)
+    StepLimit
+}
+
+@overflow(wrap)
+priv fn branch_cond_ok(mut ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
+    let ctr_ok = if (bo & 0x04u32) != 0u32 {
+        true
+    } else {
+        ctx.ctr = ctx.ctr - 1u64
+        if (bo & 0x02u32) != 0u32 { ctx.ctr == 0u64 } else { ctx.ctr != 0u64 }
+    }
+    let cond_ok = if (bo & 0x10u32) != 0u32 {
+        true
+    } else {
+        let bit = ctx.cr_bit(bi)
+        if (bo & 0x08u32) != 0u32 { bit } else { !bit }
+    }
+    ctr_ok && cond_ok
+}
+
+@overflow(wrap)
+priv fn branch_cond_ok_no_ctr(ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
+    if (bo & 0x10u32) != 0u32 {
+        true
+    } else {
+        let bit = ctx.cr_bit(bi)
+        if (bo & 0x08u32) != 0u32 { bit } else { !bit }
+    }
+}
+
+@overflow(wrap)
+priv fn ra_or_zero(ctx: ps3_cpu_state.PpuContext, ra: u64) -> u64 {
+    if ra == 0u64 { 0u64 } else { ctx.gpr[ra] }
+}
+
+@overflow(wrap)
+priv fn sign_ext_26(v: u32) -> i64 {
+    if (v & 0x02000000u32) != 0u32 {
+        (v | 0xFC000000u32).to_i32().to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn sign_ext_16(v: u32) -> i64 {
+    v.to_u16().to_i16().to_i64()
+}
+
+@overflow(wrap)
+pub fn ppu_interp_step(
+    mut ctx: ps3_cpu_state.PpuContext,
+    mut vm: ps3_vm.GuestVm,
+    dt: PpuDispatchTable,
+) -> PpuInterpStatus {
+    if ctx.halted { return .Halted }
+    let pc = ctx.cia.to_u32()
+    let insn = vm.read_u32(pc)
+    let next_pc = pc + 4u32
+
+    let op = insn >> 26u32
+    let rd = ((insn >> 21u32) & 0x1Fu32).to_u64()
+    let rs = rd
+    let ra = ((insn >> 16u32) & 0x1Fu32).to_u64()
+    let rb = ((insn >> 11u32) & 0x1Fu32).to_u64()
+    let imm16 = (insn & 0xFFFFu32).to_u16()
+    let simm = sign_ext_16(insn & 0xFFFFu32)
+    let rc = (insn & 1u32) != 0u32
+    let bf = ((insn >> 23u32) & 7u32)
+
+    match op {
+        // td/tw immediate (trap)
+        2 | 3 => {
+            ctx.cia = next_pc.to_u64()
+            return .Trap
+        }
+        // VMX / AltiVec (opcode 4)
+        4 => {
+            let va = ra
+            let vb = rb
+            let vc = ((insn >> 6u32) & 0x1Fu32).to_u64()
+            let vx_lo6 = insn & 0x3Fu32
+            let vx_xo = insn & 0x7FFu32
+            match vx_lo6 {
+                42 => { ctx.vr[rd] = vmx_vsel(ctx.vr[va], ctx.vr[vb], ctx.vr[vc]) }
+                43 => { ctx.vr[rd] = vmx_vperm(ctx.vr[va], ctx.vr[vb], ctx.vr[vc]) }
+                44 => { ctx.vr[rd] = vmx_vsldoi(ctx.vr[va], ctx.vr[vb], ((insn >> 6u32) & 0xFu32)) }
+                46 => { ctx.vr[rd] = vmx_vmaddfp(ctx.vr[va], ctx.vr[vc], ctx.vr[vb]) }
+                47 => { ctx.vr[rd] = vmx_vnmsubfp(ctx.vr[va], ctx.vr[vc], ctx.vr[vb]) }
+                _ => {
+                    match vx_xo {
+                        0 => { ctx.vr[rd] = vmx_vaddubm(ctx.vr[va], ctx.vr[vb]) }
+                        10 => { ctx.vr[rd] = vmx_vaddfp(ctx.vr[va], ctx.vr[vb]) }
+                        12 => { ctx.vr[rd] = vmx_vmrghb(ctx.vr[va], ctx.vr[vb]) }
+                        64 => { ctx.vr[rd] = vmx_vadduhm(ctx.vr[va], ctx.vr[vb]) }
+                        74 => { ctx.vr[rd] = vmx_vsubfp(ctx.vr[va], ctx.vr[vb]) }
+                        76 => { ctx.vr[rd] = vmx_vmrghh(ctx.vr[va], ctx.vr[vb]) }
+                        128 => { ctx.vr[rd] = vmx_vadduwm(ctx.vr[va], ctx.vr[vb]) }
+                        140 => { ctx.vr[rd] = vmx_vmrghw(ctx.vr[va], ctx.vr[vb]) }
+                        134 | 1158 => {
+                            let m = vmx_vcmpequw(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = m
+                            if (insn & 0x400u32) != 0u32 { ctx.cr_set(6u32, vmx_cr6_from_mask(m)) }
+                        }
+                        198 | 1222 => {
+                            let m = vmx_vcmpeqfp(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = m
+                            if (insn & 0x400u32) != 0u32 { ctx.cr_set(6u32, vmx_cr6_from_mask(m)) }
+                        }
+                        266 => { ctx.vr[rd] = vmx_vrefp(ctx.vr[vb]) }
+                        268 => { ctx.vr[rd] = vmx_vmrglb(ctx.vr[va], ctx.vr[vb]) }
+                        330 => { ctx.vr[rd] = vmx_vrsqrtefp(ctx.vr[vb]) }
+                        332 => { ctx.vr[rd] = vmx_vmrglh(ctx.vr[va], ctx.vr[vb]) }
+                        396 => { ctx.vr[rd] = vmx_vmrglw(ctx.vr[va], ctx.vr[vb]) }
+                        454 | 1478 => {
+                            let m = vmx_vcmpgefp(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = m
+                            if (insn & 0x400u32) != 0u32 { ctx.cr_set(6u32, vmx_cr6_from_mask(m)) }
+                        }
+                        524 => { ctx.vr[rd] = vmx_vspltb(ctx.vr[vb], ra.to_u32()) }
+                        588 => { ctx.vr[rd] = vmx_vsplth(ctx.vr[vb], ra.to_u32()) }
+                        652 => { ctx.vr[rd] = vmx_vspltw(ctx.vr[vb], ra.to_u32()) }
+                        710 | 1734 => {
+                            let m = vmx_vcmpgtfp(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = m
+                            if (insn & 0x400u32) != 0u32 { ctx.cr_set(6u32, vmx_cr6_from_mask(m)) }
+                        }
+                        768 => {
+                            let (r, sat) = vmx_vaddsbs(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = r
+                            ppu_vscr_note_sat(mut ctx, sat)
+                        }
+                        778 => { ctx.vr[rd] = vmx_vcfux(ctx.vr[vb], ra.to_u32()) }
+                        780 => { ctx.vr[rd] = vmx_vspltisb(ra.to_u32()) }
+                        842 => { ctx.vr[rd] = vmx_vcfsx(ctx.vr[vb], ra.to_u32()) }
+                        844 => { ctx.vr[rd] = vmx_vspltish(ra.to_u32()) }
+                        896 => {
+                            let (r, sat) = vmx_vaddsws(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = r
+                            ppu_vscr_note_sat(mut ctx, sat)
+                        }
+                        906 => {
+                            let (r, sat) = vmx_vctuxs(ctx.vr[vb], ra.to_u32())
+                            ctx.vr[rd] = r
+                            ppu_vscr_note_sat(mut ctx, sat)
+                        }
+                        908 => { ctx.vr[rd] = vmx_vspltisw(ra.to_u32()) }
+                        966 | 1990 => {
+                            let m = vmx_vcmpbfp(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = m
+                            if (insn & 0x400u32) != 0u32 { ctx.cr_set(6u32, vmx_cr6_from_mask(m)) }
+                        }
+                        970 => {
+                            let (r, sat) = vmx_vctsxs(ctx.vr[vb], ra.to_u32())
+                            ctx.vr[rd] = r
+                            ppu_vscr_note_sat(mut ctx, sat)
+                        }
+                        1024 => { ctx.vr[rd] = vmx_vsububm(ctx.vr[va], ctx.vr[vb]) }
+                        1028 => { ctx.vr[rd] = vmx_vand(ctx.vr[va], ctx.vr[vb]) }
+                        1034 => { ctx.vr[rd] = vmx_vmaxfp(ctx.vr[va], ctx.vr[vb]) }
+                        1088 => { ctx.vr[rd] = vmx_vsubuhm(ctx.vr[va], ctx.vr[vb]) }
+                        1092 => { ctx.vr[rd] = vmx_vandc(ctx.vr[va], ctx.vr[vb]) }
+                        1098 => { ctx.vr[rd] = vmx_vminfp(ctx.vr[va], ctx.vr[vb]) }
+                        1152 => { ctx.vr[rd] = vmx_vsubuwm(ctx.vr[va], ctx.vr[vb]) }
+                        1156 => { ctx.vr[rd] = vmx_vor(ctx.vr[va], ctx.vr[vb]) }
+                        1220 => { ctx.vr[rd] = vmx_vxor(ctx.vr[va], ctx.vr[vb]) }
+                        1284 => { ctx.vr[rd] = vmx_vnor(ctx.vr[va], ctx.vr[vb]) }
+                        1792 => {
+                            let (r, sat) = vmx_vsubsbs(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = r
+                            ppu_vscr_note_sat(mut ctx, sat)
+                        }
+                        1920 => {
+                            let (r, sat) = vmx_vsubsws(ctx.vr[va], ctx.vr[vb])
+                            ctx.vr[rd] = r
+                            ppu_vscr_note_sat(mut ctx, sat)
+                        }
+                        _ => {
+                            ctx.cia = next_pc.to_u64()
+                            return .InvalidOp(insn)
+                        }
+                    }
+                }
+            }
+            ctx.cia = next_pc.to_u64()
+            return .Running
+        }
+        // mulli
+        7 => { ctx.gpr[rd] = mulli(ctx.gpr[ra], imm16) }
+        // subfic
+        8 => { ppu_subfic(mut ctx, rd, ra, imm16) }
+        // cmpli
+        10 => {
+            let l_bit = (insn >> 21u32) & 1u32
+            if l_bit != 0u32 {
+                ctx.cr_set_u64(bf, ctx.gpr[ra], imm16.to_u64())
+            } else {
+                ctx.cr_set_u32(bf, ctx.gpr[ra].to_u32(), imm16.to_u32())
+            }
+        }
+        // cmpi
+        11 => {
+            let l_bit = (insn >> 21u32) & 1u32
+            if l_bit != 0u32 {
+                ctx.cr_set_s64(bf, ctx.gpr[ra].to_i64(), simm)
+            } else {
+                ctx.cr_set_s32(bf, ctx.gpr[ra].to_i32(), simm.to_i32())
+            }
+        }
+        // addic / addic.
+        12 => { ppu_addic(mut ctx, rd, ra, imm16, false) }
+        13 => { ppu_addic(mut ctx, rd, ra, imm16, true) }
+        // addi
+        14 => { ctx.gpr[rd] = ra_or_zero(ctx, ra) + simm.to_u64() }
+        // addis
+        15 => { ctx.gpr[rd] = ra_or_zero(ctx, ra) + (simm << 16i64).to_u64() }
+        // bc / bca / bcl / bcla
+        16 => {
+            let bo = (insn >> 21u32) & 0x1Fu32
+            let bi = (insn >> 16u32) & 0x1Fu32
+            let aa = (insn & 2u32) != 0u32
+            let lk = (insn & 1u32) != 0u32
+            let bd = sign_ext_16(insn & 0xFFFCu32)
+            if lk { ctx.lr = next_pc.to_u64() }
+            if branch_cond_ok(mut ctx, bo, bi) {
+                let target = if aa { bd.to_u32() } else { (pc.to_i64() + bd).to_u32() }
+                ctx.cia = target.to_u64()
+            } else {
+                ctx.cia = next_pc.to_u64()
+            }
+            return .Running
+        }
+        // sc (syscall)
+        17 => {
+            ctx.cia = next_pc.to_u64()
+            let num = ctx.gpr[11]
+            if dt.syscall_handler is .Some(h) {
+                let cont = h(num, mut ctx, mut vm)
+                return if cont { .Running } else { .Halted }
+            }
+            return .Syscall(num)
+        }
+        // b / ba / bl / bla
+        18 => {
+            let li = sign_ext_26(insn & 0x03FFFFFCu32)
+            let aa = (insn & 2u32) != 0u32
+            let lk = (insn & 1u32) != 0u32
+            if lk { ctx.lr = next_pc.to_u64() }
+            let target = if aa { li.to_u32() } else { (pc.to_i64() + li).to_u32() }
+            ctx.cia = target.to_u64()
+            return .Running
+        }
+        // Group 19: bclr / bcctr / cr* / mcrf / isync
+        19 => {
+            let xo = (insn >> 1u32) & 0x3FFu32
+            let bo = (insn >> 21u32) & 0x1Fu32
+            let bi = (insn >> 16u32) & 0x1Fu32
+            let lk = (insn & 1u32) != 0u32
+            match xo {
+                0 => {
+                    let bfa = (insn >> 18u32) & 7u32
+                    ctx.cr_set(bf, ctx.cr_get(bfa))
+                }
+                16 => {
+                    // bclr / blr
+                    let ret_addr = ctx.lr
+                    if lk { ctx.lr = next_pc.to_u64() }
+                    if branch_cond_ok(mut ctx, bo, bi) {
+                        if ret_addr == 0u64 {
+                            ctx.cia = 0u64
+                            return .Returned
+                        }
+                        ctx.cia = ret_addr & 0xFFFFFFFCu64
+                        return .Running
+                    }
+                }
+                33 => { ctx.cr_set_bit(rd.to_u32(), !(ctx.cr_bit(ra.to_u32()) || ctx.cr_bit(rb.to_u32()))) }
+                129 => { ctx.cr_set_bit(rd.to_u32(), ctx.cr_bit(ra.to_u32()) && !ctx.cr_bit(rb.to_u32())) }
+                150 => {} // isync
+                193 => { ctx.cr_set_bit(rd.to_u32(), ctx.cr_bit(ra.to_u32()) != ctx.cr_bit(rb.to_u32())) }
+                225 => { ctx.cr_set_bit(rd.to_u32(), !(ctx.cr_bit(ra.to_u32()) && ctx.cr_bit(rb.to_u32()))) }
+                257 => { ctx.cr_set_bit(rd.to_u32(), ctx.cr_bit(ra.to_u32()) && ctx.cr_bit(rb.to_u32())) }
+                289 => { ctx.cr_set_bit(rd.to_u32(), ctx.cr_bit(ra.to_u32()) == ctx.cr_bit(rb.to_u32())) }
+                417 => { ctx.cr_set_bit(rd.to_u32(), ctx.cr_bit(ra.to_u32()) || !ctx.cr_bit(rb.to_u32())) }
+                449 => { ctx.cr_set_bit(rd.to_u32(), ctx.cr_bit(ra.to_u32()) || ctx.cr_bit(rb.to_u32())) }
+                528 => {
+                    // bcctr / bctr / bctrl
+                    let target = (ctx.ctr & 0xFFFFFFFCu64).to_u32()
+                    if lk { ctx.lr = next_pc.to_u64() }
+                    if branch_cond_ok_no_ctr(ctx, bo, bi) {
+                        if dt.lookup(target) is .Some(fn_ptr) {
+                            ctx.cia = target.to_u64()
+                            fn_ptr(mut ctx, mut vm)
+                            if lk { ctx.cia = next_pc.to_u64() }
+                            return .Running
+                        }
+                        if target == 0u32 {
+                            ctx.cia = 0u64
+                            return .Returned
+                        }
+                        ctx.cia = target.to_u64()
+                        return .Running
+                    }
+                }
+                _ => {
+                    ctx.cia = next_pc.to_u64()
+                    return .InvalidOp(insn)
+                }
+            }
+        }
+        // rlwimi
+        20 => {
+            let sh = (insn >> 11u32) & 0x1Fu32
+            let mb = (insn >> 6u32) & 0x1Fu32
+            let me = (insn >> 1u32) & 0x1Fu32
+            ppu_rlwimi(mut ctx, ra, rs, sh, mb, me, rc)
+        }
+        // rlwinm
+        21 => {
+            let sh = (insn >> 11u32) & 0x1Fu32
+            let mb = (insn >> 6u32) & 0x1Fu32
+            let me = (insn >> 1u32) & 0x1Fu32
+            ppu_rlwinm(mut ctx, ra, rs, sh, mb, me, rc)
+        }
+        // rlwnm
+        23 => {
+            let mb = (insn >> 6u32) & 0x1Fu32
+            let me = (insn >> 1u32) & 0x1Fu32
+            let r = rlwnm(ctx.gpr[rs].to_u32(), ctx.gpr[rb], mb, me)
+            ctx.gpr[ra] = r
+            if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+        }
+        // ori / oris / xori / xoris / andi. / andis.
+        24 => { ctx.gpr[ra] = ctx.gpr[rs] | imm16.to_u64() }
+        25 => { ctx.gpr[ra] = ctx.gpr[rs] | (imm16.to_u64() << 16u64) }
+        26 => { ctx.gpr[ra] = ctx.gpr[rs] ^ imm16.to_u64() }
+        27 => { ctx.gpr[ra] = ctx.gpr[rs] ^ (imm16.to_u64() << 16u64) }
+        28 => {
+            let r = ctx.gpr[rs] & imm16.to_u64()
+            ctx.gpr[ra] = r
+            ctx.cr_set_s64(0u32, r.to_i64(), 0i64)
+        }
+        29 => {
+            let r = ctx.gpr[rs] & (imm16.to_u64() << 16u64)
+            ctx.gpr[ra] = r
+            ctx.cr_set_s64(0u32, r.to_i64(), 0i64)
+        }
+        // Group 30: rldicl / rldicr / rldic / rldimi / rldcl / rldcr
+        30 => {
+            let md_op = (insn >> 2u32) & 7u32
+            let sh = ((insn >> 11u32) & 0x1Fu32) | (((insn >> 1u32) & 1u32) << 5u32)
+            let m = ((insn >> 6u32) & 0x1Fu32) | (((insn >> 5u32) & 1u32) << 5u32)
+            match md_op {
+                0 => { ppu_rldicl(mut ctx, ra, rs, sh, m, rc) }
+                1 => { ppu_rldicr(mut ctx, ra, rs, sh, m, rc) }
+                2 => { ppu_rldic(mut ctx, ra, rs, sh, m, rc) }
+                3 => { ppu_rldimi(mut ctx, ra, rs, sh, m, rc) }
+                _ => {
+                    let xo4 = (insn >> 1u32) & 0xFu32
+                    if xo4 == 8u32 {
+                        let r = rldcl(ctx.gpr[rs], ctx.gpr[rb], m)
+                        ctx.gpr[ra] = r
+                        if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                    } else if xo4 == 9u32 {
+                        let r = rldcr(ctx.gpr[rs], ctx.gpr[rb], m)
+                        ctx.gpr[ra] = r
+                        if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                    } else {
+                        ctx.cia = next_pc.to_u64()
+                        return .InvalidOp(insn)
+                    }
+                }
+            }
+        }
+        // Group 31: extended ALU, shifts, SPR, atomics, indexed loads/stores
+        31 => {
+            let xo10 = (insn >> 1u32) & 0x3FFu32
+            let xo9 = xo10 & 0x1FFu32
+            let oe = ((xo10 >> 9u32) & 1u32) != 0u32
+            match xo10 {
+                0 => {
+                    if ((insn >> 21u32) & 1u32) != 0u32 {
+                        ctx.cr_set_s64(bf, ctx.gpr[ra].to_i64(), ctx.gpr[rb].to_i64())
+                    } else {
+                        ctx.cr_set_s32(bf, ctx.gpr[ra].to_i32(), ctx.gpr[rb].to_i32())
+                    }
+                }
+                11 => {
+                    let r = mulhwu(ctx.gpr[ra], ctx.gpr[rb])
+                    ctx.gpr[rd] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                19 => {
+                    // mfcr / mfocrf
+                    ctx.gpr[rd] = ctx.cr.to_u64()
+                }
+                20 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = ppu_lwarx(mut ctx, mut vm, ea).to_u64()
+                }
+                21 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = vm.read_u64(ea)
+                }
+                23 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = vm.read_u32(ea).to_u64()
+                }
+                24 => {
+                    let r = slw_val(ctx.gpr[rs], ctx.gpr[rb])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                26 => {
+                    let r = cntlzw(ctx.gpr[rs].to_u32())
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                27 => {
+                    let r = sld_val(ctx.gpr[rs], ctx.gpr[rb])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                28 => {
+                    let r = ctx.gpr[rs] & ctx.gpr[rb]
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                32 => {
+                    if ((insn >> 21u32) & 1u32) != 0u32 {
+                        ctx.cr_set_u64(bf, ctx.gpr[ra], ctx.gpr[rb])
+                    } else {
+                        ctx.cr_set_u32(bf, ctx.gpr[ra].to_u32(), ctx.gpr[rb].to_u32())
+                    }
+                }
+                58 => {
+                    let r = cntlzd(ctx.gpr[rs])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                60 => {
+                    let r = ctx.gpr[rs] & (ctx.gpr[rb] ^ 0xFFFFFFFFFFFFFFFFu64)
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                73 => {
+                    let r = mulhd(ctx.gpr[ra], ctx.gpr[rb])
+                    ctx.gpr[rd] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                75 => {
+                    let r = mulhw(ctx.gpr[ra], ctx.gpr[rb])
+                    ctx.gpr[rd] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                9 => {
+                    let r = mulhdu(ctx.gpr[ra], ctx.gpr[rb])
+                    ctx.gpr[rd] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                84 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = ppu_ldarx(mut ctx, mut vm, ea)
+                }
+                87 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = vm.read_u8(ea).to_u64()
+                }
+                103 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ppu_lvx(mut ctx, vm, rd, ea)
+                }
+                124 => {
+                    let r = (ctx.gpr[rs] | ctx.gpr[rb]) ^ 0xFFFFFFFFFFFFFFFFu64
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                144 => {
+                    // mtcrf
+                    let fxm = (insn >> 12u32) & 0xFFu32
+                    for f in 0u32..8u32 {
+                        if ((fxm >> (7u32 - f)) & 1u32) != 0u32 {
+                            let nib = ((ctx.gpr[rs].to_u32() >> (28u32 - f * 4u32)) & 0xFu32).to_u8()
+                            ctx.cr_set(f, nib)
+                        }
+                    }
+                }
+                149 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    vm.write_u64(ea, ctx.gpr[rs])
+                }
+                150 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    let _ = ppu_stwcx(mut ctx, mut vm, ea, ctx.gpr[rs].to_u32())
+                }
+                151 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    vm.write_u32(ea, ctx.gpr[rs].to_u32())
+                }
+                214 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    let _ = ppu_stdcx(mut ctx, mut vm, ea, ctx.gpr[rs])
+                }
+                215 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    vm.write_u8(ea, ctx.gpr[rs].to_u8())
+                }
+                231 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ppu_stvx(ctx, mut vm, rs, ea)
+                }
+                279 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = vm.read_u16(ea).to_u64()
+                }
+                284 => {
+                    let r = (ctx.gpr[rs] ^ ctx.gpr[rb]) ^ 0xFFFFFFFFFFFFFFFFu64
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                316 => {
+                    let r = ctx.gpr[rs] ^ ctx.gpr[rb]
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                339 => {
+                    // mfspr
+                    let spr = (((insn >> 11u32) & 0x1Fu32) << 5u32) | ((insn >> 16u32) & 0x1Fu32)
+                    match spr {
+                        1 => { ctx.gpr[rd] = ctx.xer.to_u64() }
+                        8 => { ctx.gpr[rd] = ctx.lr }
+                        9 => { ctx.gpr[rd] = ctx.ctr }
+                        _ => { ctx.gpr[rd] = 0u64 }
+                    }
+                }
+                341 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = vm.read_u32(ea).to_i32().to_i64().to_u64()
+                }
+                343 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.gpr[rd] = vm.read_u16(ea).to_i16().to_i64().to_u64()
+                }
+                407 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    vm.write_u16(ea, ctx.gpr[rs].to_u16())
+                }
+                412 => {
+                    let r = ctx.gpr[rs] | (ctx.gpr[rb] ^ 0xFFFFFFFFFFFFFFFFu64)
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                826 | 827 => {
+                    // sradi (XO bits 21..29 = 413, sh[5] is bit 30 => xo10 = 826 or 827)
+                    let sh = ((insn >> 11u32) & 0x1Fu32) | (((insn >> 1u32) & 1u32) << 5u32)
+                    ppu_sradi(mut ctx, ra, rs, sh, rc)
+                }
+                444 => {
+                    let r = ctx.gpr[rs] | ctx.gpr[rb]
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                467 => {
+                    // mtspr
+                    let spr = (((insn >> 11u32) & 0x1Fu32) << 5u32) | ((insn >> 16u32) & 0x1Fu32)
+                    match spr {
+                        1 => { ctx.xer = ctx.gpr[rs].to_u32() }
+                        8 => { ctx.lr = ctx.gpr[rs] }
+                        9 => { ctx.ctr = ctx.gpr[rs] }
+                        _ => {}
+                    }
+                }
+                476 => {
+                    let r = (ctx.gpr[rs] & ctx.gpr[rb]) ^ 0xFFFFFFFFFFFFFFFFu64
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                535 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.fpr[rd] = vm.read_f32(ea).to_f64()
+                }
+                536 => {
+                    let r = srw_val(ctx.gpr[rs], ctx.gpr[rb])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                539 => {
+                    let r = srd_val(ctx.gpr[rs], ctx.gpr[rb])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                599 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    ctx.fpr[rd] = vm.read_f64(ea)
+                }
+                663 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    vm.write_f32(ea, ctx.fpr[rs].to_f32())
+                }
+                727 => {
+                    let ea = (ra_or_zero(ctx, ra) + ctx.gpr[rb]).to_u32()
+                    vm.write_f64(ea, ctx.fpr[rs])
+                }
+                792 => { ppu_sraw(mut ctx, ra, rs, rb, rc) }
+                794 => { ppu_srad(mut ctx, ra, rs, rb, rc) }
+                824 => {
+                    let sh = (insn >> 11u32) & 0x1Fu32
+                    ppu_srawi(mut ctx, ra, rs, sh, rc)
+                }
+                922 => {
+                    let r = extsh(ctx.gpr[rs])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                954 => {
+                    let r = extsb(ctx.gpr[rs])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                986 => {
+                    let r = extsw(ctx.gpr[rs])
+                    ctx.gpr[ra] = r
+                    if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                }
+                // Cache & barrier no-ops (dcbf, dcbst, dcbt, sync/lwsync, eieio, icbi, dcbtst)
+                54 | 86 | 246 | 278 | 598 | 854 | 982 => {}
+                _ => {
+                    match xo9 {
+                        8 => { ppu_subfc(mut ctx, rd, ra, rb, oe, rc) }
+                        10 => { ppu_addc(mut ctx, rd, ra, rb, oe, rc) }
+                        40 => { ppu_subf(mut ctx, rd, ra, rb, oe, rc) }
+                        104 => { ppu_neg(mut ctx, rd, ra, oe, rc) }
+                        136 => { ppu_subfe(mut ctx, rd, ra, rb, oe, rc) }
+                        138 => { ppu_adde(mut ctx, rd, ra, rb, oe, rc) }
+                        200 => { ppu_subfze(mut ctx, rd, ra, oe, rc) }
+                        202 => { ppu_addze(mut ctx, rd, ra, oe, rc) }
+                        232 => { ppu_subfme(mut ctx, rd, ra, oe, rc) }
+                        233 => {
+                            let r = mulld(ctx.gpr[ra], ctx.gpr[rb])
+                            ctx.gpr[rd] = r
+                            if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                        }
+                        234 => { ppu_addme(mut ctx, rd, ra, oe, rc) }
+                        235 => {
+                            let r = mullw(ctx.gpr[ra], ctx.gpr[rb])
+                            ctx.gpr[rd] = r
+                            if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                        }
+                        266 => { ppu_add(mut ctx, rd, ra, rb, oe, rc) }
+                        457 => {
+                            let r = divdu(ctx.gpr[ra], ctx.gpr[rb])
+                            ctx.gpr[rd] = r
+                            if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                        }
+                        459 => {
+                            let r = divwu(ctx.gpr[ra], ctx.gpr[rb])
+                            ctx.gpr[rd] = r
+                            if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                        }
+                        489 => {
+                            let r = divd(ctx.gpr[ra], ctx.gpr[rb])
+                            ctx.gpr[rd] = r
+                            if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                        }
+                        491 => {
+                            let r = divw(ctx.gpr[ra], ctx.gpr[rb])
+                            ctx.gpr[rd] = r
+                            if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
+                        }
+                        _ => {
+                            ctx.cia = next_pc.to_u64()
+                            return .InvalidOp(insn)
+                        }
+                    }
+                }
+            }
+        }
+        // D-form loads & stores
+        32 => { ctx.gpr[rd] = vm.read_u32((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32()).to_u64() }
+        33 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            ctx.gpr[rd] = vm.read_u32(ea).to_u64()
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        34 => { ctx.gpr[rd] = vm.read_u8((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32()).to_u64() }
+        35 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            ctx.gpr[rd] = vm.read_u8(ea).to_u64()
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        36 => { vm.write_u32((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32(), ctx.gpr[rs].to_u32()) }
+        37 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            vm.write_u32(ea, ctx.gpr[rs].to_u32())
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        38 => { vm.write_u8((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32(), ctx.gpr[rs].to_u8()) }
+        39 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            vm.write_u8(ea, ctx.gpr[rs].to_u8())
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        40 => { ctx.gpr[rd] = vm.read_u16((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32()).to_u64() }
+        41 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            ctx.gpr[rd] = vm.read_u16(ea).to_u64()
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        42 => { ctx.gpr[rd] = vm.read_u16((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32()).to_i16().to_i64().to_u64() }
+        43 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            ctx.gpr[rd] = vm.read_u16(ea).to_i16().to_i64().to_u64()
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        44 => { vm.write_u16((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32(), ctx.gpr[rs].to_u16()) }
+        45 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            vm.write_u16(ea, ctx.gpr[rs].to_u16())
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        48 => { ctx.fpr[rd] = vm.read_f32((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32()).to_f64() }
+        49 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            ctx.fpr[rd] = vm.read_f32(ea).to_f64()
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        50 => { ctx.fpr[rd] = vm.read_f64((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32()) }
+        51 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            ctx.fpr[rd] = vm.read_f64(ea)
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        52 => { vm.write_f32((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32(), ctx.fpr[rs].to_f32()) }
+        53 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            vm.write_f32(ea, ctx.fpr[rs].to_f32())
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        54 => { vm.write_f64((ra_or_zero(ctx, ra) + simm.to_u64()).to_u32(), ctx.fpr[rs]) }
+        55 => {
+            let ea = (ctx.gpr[ra] + simm.to_u64()).to_u32()
+            vm.write_f64(ea, ctx.fpr[rs])
+            ctx.gpr[ra] = ea.to_u64()
+        }
+        // DS-form: ld / ldu / lwa
+        58 => {
+            let ds_off = sign_ext_16(insn & 0xFFFCu32)
+            let ds_xo = insn & 3u32
+            let ea = (ra_or_zero(ctx, ra) + ds_off.to_u64()).to_u32()
+            match ds_xo {
+                0 => { ctx.gpr[rd] = vm.read_u64(ea) }
+                1 => {
+                    ctx.gpr[rd] = vm.read_u64(ea)
+                    ctx.gpr[ra] = ea.to_u64()
+                }
+                2 => { ctx.gpr[rd] = vm.read_u32(ea).to_i32().to_i64().to_u64() }
+                _ => {
+                    ctx.cia = next_pc.to_u64()
+                    return .InvalidOp(insn)
+                }
+            }
+        }
+        // Single-precision FP (opcode 59)
+        59 => {
+            let frc = ((insn >> 6u32) & 0x1Fu32).to_u64()
+            let xo5 = (insn >> 1u32) & 0x1Fu32
+            match xo5 {
+                18 => { ctx.fpr[rd] = ppu_fdivs(ctx.fpr[ra], ctx.fpr[rb]) }
+                20 => { ctx.fpr[rd] = ppu_fsubs(ctx.fpr[ra], ctx.fpr[rb]) }
+                21 => { ctx.fpr[rd] = ppu_fadds(ctx.fpr[ra], ctx.fpr[rb]) }
+                22 => { ctx.fpr[rd] = ppu_fsqrts(ctx.fpr[rb]) }
+                24 => { ctx.fpr[rd] = ppu_fres(ctx.fpr[rb]) }
+                25 => { ctx.fpr[rd] = ppu_fmuls(ctx.fpr[ra], ctx.fpr[frc]) }
+                28 => { ctx.fpr[rd] = ppu_fmsubs(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                29 => { ctx.fpr[rd] = ppu_fmadds(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                30 => { ctx.fpr[rd] = ppu_fnmsubs(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                31 => { ctx.fpr[rd] = ppu_fnmadds(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                _ => {
+                    ctx.cia = next_pc.to_u64()
+                    return .InvalidOp(insn)
+                }
+            }
+        }
+        // DS-form: std / stdu
+        62 => {
+            let ds_off = sign_ext_16(insn & 0xFFFCu32)
+            let ds_xo = insn & 3u32
+            let ea = (ra_or_zero(ctx, ra) + ds_off.to_u64()).to_u32()
+            match ds_xo {
+                0 => { vm.write_u64(ea, ctx.gpr[rs]) }
+                1 => {
+                    vm.write_u64(ea, ctx.gpr[rs])
+                    ctx.gpr[ra] = ea.to_u64()
+                }
+                _ => {
+                    ctx.cia = next_pc.to_u64()
+                    return .InvalidOp(insn)
+                }
+            }
+        }
+        // Double-precision FP (opcode 63)
+        63 => {
+            let frc = ((insn >> 6u32) & 0x1Fu32).to_u64()
+            let xo5 = (insn >> 1u32) & 0x1Fu32
+            let xo10 = (insn >> 1u32) & 0x3FFu32
+            match xo5 {
+                18 => { ctx.fpr[rd] = ppu_fdiv(ctx.fpr[ra], ctx.fpr[rb]) }
+                20 => { ctx.fpr[rd] = ppu_fsub(ctx.fpr[ra], ctx.fpr[rb]) }
+                21 => { ctx.fpr[rd] = ppu_fadd(ctx.fpr[ra], ctx.fpr[rb]) }
+                22 => { ctx.fpr[rd] = ppu_fsqrt(ctx.fpr[rb]) }
+                23 => { ctx.fpr[rd] = ppu_fsel(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                25 => { ctx.fpr[rd] = ppu_fmul(ctx.fpr[ra], ctx.fpr[frc]) }
+                26 => { ctx.fpr[rd] = ppu_frsqrte(ctx.fpr[rb]) }
+                28 => { ctx.fpr[rd] = ppu_fmsub(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                29 => { ctx.fpr[rd] = ppu_fmadd(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                30 => { ctx.fpr[rd] = ppu_fnmsub(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                31 => { ctx.fpr[rd] = ppu_fnmadd(ctx.fpr[ra], ctx.fpr[frc], ctx.fpr[rb]) }
+                _ => {
+                    match xo10 {
+                        0 | 32 => { ctx.cr_set_f64(bf, ctx.fpr[ra], ctx.fpr[rb]) }
+                        12 => { ctx.fpr[rd] = ppu_frsp(ctx.fpr[rb]) }
+                        14 => { ctx.fpr[rd] = std.f64.from_bits(ppu_f2i32(ctx.fpr[rb], true).to_u64()) }
+                        15 => { ctx.fpr[rd] = std.f64.from_bits(ppu_f2i32(ctx.fpr[rb], false).to_u64()) }
+                        40 => { ctx.fpr[rd] = ppu_fneg(ctx.fpr[rb]) }
+                        72 => { ctx.fpr[rd] = ctx.fpr[rb] }
+                        136 => { ctx.fpr[rd] = ppu_fnabs(ctx.fpr[rb]) }
+                        264 => { ctx.fpr[rd] = ppu_fabs(ctx.fpr[rb]) }
+                        583 => { ctx.fpr[rd] = std.f64.from_bits(ctx.fpscr.to_u64()) }
+                        711 => { ctx.fpscr = std.f64.to_bits(ctx.fpr[rb]).to_u32() }
+                        814 => { ctx.fpr[rd] = std.f64.from_bits(ppu_f2i64(ctx.fpr[rb], true)) }
+                        815 => { ctx.fpr[rd] = std.f64.from_bits(ppu_f2i64(ctx.fpr[rb], false)) }
+                        846 => { ctx.fpr[rd] = ppu_fcfid(std.f64.to_bits(ctx.fpr[rb])) }
+                        _ => {
+                            ctx.cia = next_pc.to_u64()
+                            return .InvalidOp(insn)
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            ctx.cia = next_pc.to_u64()
+            return .InvalidOp(insn)
+        }
+    }
+
+    ctx.cia = next_pc.to_u64()
+    .Running
+}
+
+// Constant-stack iterative interpreter loop
+pub fn ppu_interp_run(
+    mut ctx: ps3_cpu_state.PpuContext,
+    mut vm: ps3_vm.GuestVm,
+    dt: PpuDispatchTable,
+    max_steps: u64,
+) -> PpuInterpStatus {
+    loop (steps: u64 = 0u64) {
+        if steps >= max_steps { return .StepLimit }
+        let st = ppu_interp_step(mut ctx, mut vm, dt)
+        match st {
+            .Running => continue(steps + 1u64),
+            _ => return st,
+        }
+    }
+}

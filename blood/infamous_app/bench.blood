@@ -1,0 +1,943 @@
+namespace infamous_app
+
+// ============================================================================
+// Standalone Headless Performance Benchmark Suite (`infamous-blood bench`)
+//
+// Benchmarks EVERY hot subsystem WITHOUT booting inFamousRecomp.exe or opening
+// any window (0 GUI, 0 audio, deterministic, ~2-3 seconds).
+//
+// Usage:
+//   infamous-blood bench [--quick] [--json] [--filter SUBSTR]
+//                        [--save PATH] [--compare PATH]
+// ============================================================================
+
+pub struct BenchEntry {
+    pub name: str
+    pub category: str
+    pub iters: u64
+    pub total_ns: u64
+    pub ns_per_op: f64
+    pub ops_per_sec: f64
+    pub mb_per_sec: f64
+    pub allocs_per_op: f64
+    pub detail: str
+}
+
+priv fn fmt_f2(v: f64) -> str {
+    let neg = v < 0.0f64
+    let a = if neg { -v } else { v }
+    let scaled = (a * 100.0f64 + 0.5f64).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let p = if neg { "-" } else { "" }
+    let fz = if frac < 10u64 { "0" } else { "" }
+    "$p$whole.$fz$frac"
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    for _i in s.len()..width { b.push_byte(' ') }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(width)
+    for _i in s.len()..width { b.push_byte(' ') }
+    b.push_str(s)
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn make_entry(
+    name: str,
+    category: str,
+    iters: u64,
+    elapsed_ns: u64,
+    bytes_per_op: u64,
+    allocs_total: u64,
+    detail: str,
+) -> BenchEntry {
+    let ns_f = if elapsed_ns == 0u64 { 1.0f64 } else { elapsed_ns.to_f64() }
+    let it_f = if iters == 0u64 { 1.0f64 } else { iters.to_f64() }
+    let ns_op = ns_f / it_f
+    let ops_s = (it_f * 1_000_000_000.0f64) / ns_f
+    let mb_s = if bytes_per_op > 0u64 {
+        (it_f * bytes_per_op.to_f64() * 1_000_000_000.0f64) / (ns_f * 1_048_576.0f64)
+    } else {
+        0.0f64
+    }
+    let alloc_op = allocs_total.to_f64() / it_f
+    BenchEntry {
+        name: name.clone(),
+        category: category.clone(),
+        iters,
+        total_ns: elapsed_ns,
+        ns_per_op: ns_op,
+        ops_per_sec: ops_s,
+        mb_per_sec: mb_s,
+        allocs_per_op: alloc_op,
+        detail: detail.clone(),
+    }
+}
+
+// Build representative multi-instruction NV40 VP & FP shader programs matching real inFamous shaders
+priv fn build_bench_vp_shader() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let swz = ps3_rsx_shaders.test_vp_swz_ident()
+    let s_in0 = ps3_rsx_shaders.test_vp_src(ps3_rsx_shaders.VP_SRC_INPUT, 0u32, swz, false)
+    let s_c0 = ps3_rsx_shaders.test_vp_src(ps3_rsx_shaders.VP_SRC_CONST, 0u32, swz, false)
+    let s_t0 = ps3_rsx_shaders.test_vp_src(ps3_rsx_shaders.VP_SRC_TEMP, 0u32, swz, false)
+    // 16-instruction MVP + normal + UV + fog shader (typical inFamous world mesh VP)
+    for k in 0u32..4u32 {
+        ps3_rsx_shaders.test_vp_encode_vec_full(mut out, ps3_rsx_shaders.VP_VEC_DP4, 0u32, k, s_in0, s_c0, s_t0, 0u32, 0u32, 1u32 << k, false, true, false)
+    }
+    for k in 0u32..4u32 {
+        ps3_rsx_shaders.test_vp_encode_vec_full(mut out, ps3_rsx_shaders.VP_VEC_MAD, 1u32, 4u32 + k, s_in0, s_c0, s_t0, 1u32, 1u32, 0xFu32, true, true, false)
+    }
+    for k in 0u32..4u32 {
+        ps3_rsx_shaders.test_vp_encode_vec_full(mut out, ps3_rsx_shaders.VP_VEC_MUL, 2u32, 8u32 + k, s_in0, s_c0, s_t0, 7u32 + k, 2u32, 0xFu32, false, true, false)
+    }
+    ps3_rsx_shaders.test_vp_mov_out(mut out, 8u32, swz, 7u32, false)
+    ps3_rsx_shaders.test_vp_mov_out(mut out, 9u32, swz, 8u32, false)
+    ps3_rsx_shaders.test_vp_mov_out(mut out, 3u32, swz, 1u32, false)
+    ps3_rsx_shaders.test_vp_mov_out(mut out, 0u32, swz, 0u32, true)
+    out
+}
+
+priv fn build_bench_fp_shader() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let swz = ps3_rsx_shaders.test_fp_swz_ident()
+    let s_tc0 = ps3_rsx_shaders.test_fp_src(ps3_rsx_shaders.FP_REG_TYPE_INPUT, 0u32, false, swz, false)
+    let s_r0 = ps3_rsx_shaders.test_fp_src(ps3_rsx_shaders.FP_REG_TYPE_TEMP, 0u32, false, swz, false)
+    let s_r1 = ps3_rsx_shaders.test_fp_src(ps3_rsx_shaders.FP_REG_TYPE_TEMP, 1u32, false, swz, false)
+    let s_r2 = ps3_rsx_shaders.test_fp_src(ps3_rsx_shaders.FP_REG_TYPE_TEMP, 2u32, false, swz, false)
+    let s_k = ps3_rsx_shaders.test_fp_src(ps3_rsx_shaders.FP_REG_TYPE_CONST, 0u32, false, swz, false)
+
+    // 12-instruction textured + lighting + constant MAD fragment shader (typical inFamous G-buffer FP)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_TEX, 0u32, false, 0xFu32, ps3_rsx_shaders.FP_INPUT_TC0, 0u32, false, false), s_tc0, 0u32, 0u32)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_TEX, 1u32, false, 0xFu32, ps3_rsx_shaders.FP_INPUT_TC0 + 1u32, 1u32, false, false), s_tc0, 0u32, 0u32)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_MAD, 2u32, false, 0xFu32, 0u32, 0u32, false, false), s_r0, s_k, s_r1)
+    ps3_rsx_shaders.test_fp_push_const(mut out, 0.85f32, 0.90f32, 1.0f32, 1.0f32)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_DP3, 3u32, false, 0xFu32, 0u32, 0u32, true, false), s_r1, s_r2, 0u32)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_MUL, 2u32, false, 0xFu32, 0u32, 0u32, false, false), s_r2, s_r1, 0u32)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_MAD, 0u32, false, 0xFu32, 0u32, 0u32, true, false), s_r0, s_r2, s_k)
+    ps3_rsx_shaders.test_fp_push_const(mut out, 0.1f32, 0.12f32, 0.18f32, 0.0f32)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_ADD, 0u32, false, 0xFu32, 0u32, 0u32, true, false), s_r0, s_r1, 0u32)
+    ps3_rsx_shaders.test_fp_push_instr(mut out, ps3_rsx_shaders.test_fp_w0(ps3_rsx_shaders.FP_OP_LRP, 0u32, false, 0xFu32, 0u32, 0u32, true, true), s_r2, s_r0, s_r1)
+    out
+}
+
+priv fn should_run(name: str, filter: str) -> bool {
+    if filter.len() == 0u64 { return true }
+    name.contains(filter)
+}
+
+priv fn load_compare_map(path: str) -> Map<str, f64> needs { std.sys.Fs } {
+    let m = Map.new<str, f64>()
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(txt) = txt_opt else { return m }
+    let lines = txt.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let eq_opt = (try line.find("=")).ok()
+        let .Some(eq) = eq_opt else { continue }
+        let k = line[0u64..eq].trim()
+        let v_str = line[eq + 1u64..line.len()].trim()
+        if (try std.num.parse_f64(v_str)).ok() is .Some(v) {
+            m.insert(k.clone(), v)
+        }
+    }
+    m
+}
+
+priv fn save_bench_file(path: str, entries: [BenchEntry]) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# infamous-blood headless benchmark baseline (ns_per_op)\n")
+    for i in 0u64..entries.len() {
+        b.push_str(entries[i].name)
+        b.push_str("=")
+        b.push_str(fmt_f2(entries[i].ns_per_op))
+        b.push_str("\n")
+    }
+    let s = (try b.to_str()).ok() ?? ""
+    let raw: [u8] = s
+    let v = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { v.push(raw[i]) }
+    try {
+        std.sys.Fs.write(path, v)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn format_json(entries: [BenchEntry]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\n  \"benchmarks\": [\n")
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        b.push_str("    {\"name\":\"")
+        b.push_str(e.name)
+        b.push_str("\",\"category\":\"")
+        b.push_str(e.category)
+        b.push_str("\",\"iters\":")
+        b.push_u64(e.iters)
+        b.push_str(",\"ns_per_op\":")
+        b.push_str(fmt_f2(e.ns_per_op))
+        b.push_str(",\"ops_per_sec\":")
+        b.push_str(fmt_f2(e.ops_per_sec))
+        b.push_str(",\"mb_per_sec\":")
+        b.push_str(fmt_f2(e.mb_per_sec))
+        b.push_str(",\"allocs_per_op\":")
+        b.push_str(fmt_f2(e.allocs_per_op))
+        b.push_str("}")
+        if i + 1u64 < entries.len() { b.push_str(",") }
+        b.push_str("\n")
+    }
+    b.push_str("  ]\n}\n")
+    (try b.to_str()).ok() ?? "{}"
+}
+
+pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    let quick = false
+    let json_out = false
+    let filter: str = ""
+    let save_path: str = ""
+    let compare_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--quick" {
+            quick = true
+            i += 1u64
+        } else if a == "--json" {
+            json_out = true
+            i += 1u64
+        } else if a == "--filter" && i + 1u64 < args.len() {
+            filter = args[i + 1u64]
+            i += 2u64
+        } else if a == "--save" && i + 1u64 < args.len() {
+            save_path = args[i + 1u64]
+            i += 2u64
+        } else if a == "--compare" && i + 1u64 < args.len() {
+            compare_path = args[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let scale: u64 = if quick { 1u64 } else { 4u64 }
+    let results: Vec<BenchEntry> = []
+    let sink: u64 = 0u64
+
+    // ------------------------------------------------------------------------
+    // Suite 1: Recomp Lifted vs Fully Native Blood (Real #1-#4 SPU + PPU Hot Kernels)
+    // ------------------------------------------------------------------------
+    if should_run("spu_28F0_lifted", filter) {
+        let ctx = ps3_cpu_state.SpuContext.new(0u32)
+        let rt = ps3_spu.SpuRuntimeState.new()
+        let vm = ps3_vm.GuestVm.new()
+        ctx.gpr[4] = ps3_core.U128.splat_u32(0x17CCu32)
+        let iters = 25000u64 * scale
+        // Warmup
+        for _w in 0u64..1000u64 {
+            ctx.ls_write_u32(0x1290u32, 0u32)
+            infamous_recompiled.pmwws_spu_func_000028F0(mut ctx, mut rt, mut vm)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _it in 0u64..iters {
+            ctx.ls_write_u32(0x1290u32, 0u32)
+            for _k in 0u32..32u32 {
+                infamous_recompiled.pmwws_spu_func_000028F0(mut ctx, mut rt, mut vm)
+                sink = sink.wrapping_add(ctx.gpr[3].w0.to_u64())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("spu_28F0_lifted", "recomp_spu", iters, dt, 0u64, da, "32 DMA tags (lifted)"))
+    }
+
+    if should_run("spu_28F0_native_blood", filter) {
+        let ls = Vec.with_capacity<u8>(ps3_cpu_state.SPU_LS_SIZE)
+        for _z in 0u64..ps3_cpu_state.SPU_LS_SIZE { ls.push(0u8) }
+        let iters = 25000u64 * scale
+        for _w in 0u64..1000u64 {
+            ls[0x1290] = 0u8; ls[0x1291] = 0u8; ls[0x1292] = 0u8; ls[0x1293] = 0u8
+            let _ = infamous_recompiled.native_pm_wwsjob_alloc_dma_tag(mut ls)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _it in 0u64..iters {
+            let z = std.u32.black_box(0u32)
+            ls[0x1290] = z.to_u8(); ls[0x1291] = z.to_u8(); ls[0x1292] = z.to_u8(); ls[0x1293] = z.to_u8()
+            for _k in 0u32..32u32 {
+                let tag = infamous_recompiled.native_pm_wwsjob_alloc_dma_tag(mut ls)
+                sink = sink.wrapping_add(tag.to_u64())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("spu_28F0_native_blood", "recomp_spu", iters, dt, 0u64, da, "32 DMA tags (native Blood)"))
+    }
+
+    if should_run("spu_2930_lifted", filter) {
+        let ctx = ps3_cpu_state.SpuContext.new(0u32)
+        let rt = ps3_spu.SpuRuntimeState.new()
+        let vm = ps3_vm.GuestVm.new()
+        ctx.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+        let iters = 100000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            ctx.gpr[3] = ps3_core.U128.splat_u32((k & 127u64).to_u32())
+            ctx.gpr[4] = ps3_core.U128.splat_u32(64u32)
+            infamous_recompiled.pmwws_spu_func_00002930(mut ctx, mut rt, mut vm)
+            sink = sink.wrapping_add(ctx.gpr[3].w0.to_u64() ^ ctx.gpr[4].w0.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("spu_2930_lifted", "recomp_spu", iters, dt, 0u64, da, "256-bit mask (lifted)"))
+    }
+
+    if should_run("spu_2930_native_blood", filter) {
+        let iters = 100000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let s = std.u32.black_box((k & 127u64).to_u32())
+            let (m0, m1) = infamous_recompiled.native_pm_wwsjob_bitrange_mask(s, 64u32)
+            sink = sink.wrapping_add(m0.w0.to_u64() ^ m1.w0.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("spu_2930_native_blood", "recomp_spu", iters, dt, 0u64, da, "256-bit mask (native Blood)"))
+    }
+
+    if should_run("ppu_47B898_table_search_native", filter) {
+        let vm = ps3_vm.GuestVm.new()
+        let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+        vm.write_u32(0x01000000u32, 0x01000100u32)
+        vm.write_u32(0x01000004u32, 256u32)
+        for j in 0u32..256u32 {
+            vm.write_u32(0x01000100u32 + j * 4u32, 0x10000000u32 + j * 13u32)
+        }
+        vm.write_u32(0x01000010u32, 0x10000000u32 + 219u32 * 13u32)
+        let ctx = ps3_cpu_state.PpuContext.new()
+        let iters = 50000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            ctx.gpr[3] = 0x01000000u64
+            ctx.gpr[4] = 0x01000010u64
+            infamous_recompiled.ppu_native_0047B898(mut ctx, vm)
+            sink = sink.wrapping_add(ctx.gpr[3])
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("ppu_47B898_table_search_native", "recomp_ppu", iters, dt, 1024u64, da, "256-entry SIMD search"))
+    }
+
+    if should_run("native_simd_mvp_4096_verts", filter) {
+        let n: u64 = 4096u64
+        let src = Vec.with_capacity<f32>(n * 4u64)
+        let dst = Vec.with_capacity<f32>(n * 4u64)
+        for k in 0u64..(n * 4u64) {
+            src.push((k & 255u64).to_f32() * 0.01f32)
+            dst.push(0.0f32)
+        }
+        let mvp = infamous_recompiled.Mat4.from_rows(
+            [1.2f32, 0.1f32, -0.2f32, 0.0f32],
+            [-0.1f32, 1.3f32, 0.05f32, 0.0f32],
+            [0.2f32, -0.05f32, 1.0f32, 1.0f32],
+            [10.0f32, -4.0f32, 2.0f32, 1.0f32],
+        )
+        let iters = 2500u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            infamous_recompiled.native_vec4_transform_batch_simd(mvp, src.view_of(), mut dst, n)
+            sink = sink.wrapping_add(std.f32.to_bits(dst[0]).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("native_simd_mvp_4096_verts", "native_simd", iters, dt, n * 32u64, da, "4096 float4 verts"))
+    }
+
+    if should_run("native_simd_skin_2048_4bone", filter) {
+        let n: u64 = 2048u64
+        let bones: Vec<infamous_recompiled.Mat4> = []
+        for b in 0u64..64u64 {
+            let s = 1.0f32 + b.to_f32() * 0.001f32
+            bones.push(infamous_recompiled.Mat4.from_rows(
+                [s, 0.0f32, 0.0f32, 0.0f32],
+                [0.0f32, s, 0.0f32, 0.0f32],
+                [0.0f32, 0.0f32, s, 0.0f32],
+                [0.1f32, 0.2f32, 0.3f32, 1.0f32],
+            ))
+        }
+        let pos = Vec.with_capacity<f32>(n * 4u64)
+        let wts = Vec.with_capacity<f32>(n * 4u64)
+        let idx = Vec.with_capacity<u32>(n * 4u64)
+        let out_p = Vec.with_capacity<f32>(n * 4u64)
+        for k in 0u64..n {
+            pos.push(1.0f32); pos.push(2.0f32); pos.push(3.0f32); pos.push(1.0f32)
+            wts.push(0.5f32); wts.push(0.3f32); wts.push(0.15f32); wts.push(0.05f32)
+            idx.push((k & 63u64).to_u32()); idx.push(((k + 1u64) & 63u64).to_u32())
+            idx.push(((k + 2u64) & 63u64).to_u32()); idx.push(((k + 3u64) & 63u64).to_u32())
+            out_p.push(0.0f32); out_p.push(0.0f32); out_p.push(0.0f32); out_p.push(0.0f32)
+        }
+        let iters = 1000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            infamous_recompiled.native_skin_verts_4bone_simd(bones.view_of(), pos.view_of(), wts.view_of(), idx.view_of(), mut out_p, n)
+            sink = sink.wrapping_add(std.f32.to_bits(out_p[0]).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("native_simd_skin_2048_4bone", "native_simd", iters, dt, n * 64u64, da, "2048 verts x 4 bones"))
+    }
+
+    if should_run("native_simd_frustum_cull_4096", filter) {
+        let n: u64 = 4096u64
+        let planes: [simd<f32, 4>; 6] = [
+            std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 100.0f32]),
+            std.simd.f32x4.from_array([-1.0f32, 0.0f32, 0.0f32, 100.0f32]),
+            std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 100.0f32]),
+            std.simd.f32x4.from_array([0.0f32, -1.0f32, 0.0f32, 100.0f32]),
+            std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 200.0f32]),
+            std.simd.f32x4.from_array([0.0f32, 0.0f32, -1.0f32, 200.0f32]),
+        ]
+        let bmin = Vec.with_capacity<f32>(n * 4u64)
+        let bmax = Vec.with_capacity<f32>(n * 4u64)
+        let vis = Vec.with_capacity<u8>(n)
+        for k in 0u64..n {
+            let p = ((k & 511u64).to_f32() - 256.0f32)
+            bmin.push(p - 2.0f32); bmin.push(-2.0f32); bmin.push(-2.0f32); bmin.push(0.0f32)
+            bmax.push(p + 2.0f32); bmax.push(2.0f32); bmax.push(2.0f32); bmax.push(0.0f32)
+            vis.push(0u8)
+        }
+        let iters = 2000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let v = infamous_recompiled.native_frustum_cull_aabb_batch_simd(planes, bmin.view_of(), bmax.view_of(), mut vis, n)
+            sink = sink.wrapping_add(v)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("native_simd_frustum_cull_4096", "native_simd", iters, dt, n * 33u64, da, "4096 AABBs x 6 planes"))
+    }
+
+    if should_run("native_simd_rsx_vtx_bswap_64kb", filter) {
+        let vecs: u64 = 4096u64
+        let src = Vec.with_capacity<u8>(vecs * 16u64)
+        let dst = Vec.with_capacity<u8>(vecs * 16u64)
+        for k in 0u64..(vecs * 16u64) { src.push((k & 255u64).to_u8()); dst.push(0u8) }
+        let iters = 5000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            infamous_recompiled.native_rsx_vtx_bswap_unpack_simd(src.view_of(), mut dst, vecs)
+            sink = sink.wrapping_add(dst[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("native_simd_rsx_vtx_bswap_64kb", "native_simd", iters, dt, vecs * 16u64, da, "64 KB BE->LE pshufb"))
+    }
+
+    // ------------------------------------------------------------------------
+    // Suite 2: Pure-Blood RSX Vertex & Fragment Shader Decompiler (ps3_rsx_shaders)
+    // ------------------------------------------------------------------------
+    let vp_prog = build_bench_vp_shader()
+    let fp_prog = build_bench_fp_shader()
+
+    if should_run("rsx_vp_decompile_hlsl_cold", filter) {
+        let iters = 600u64 * scale
+        // Warmup
+        for _w in 0u64..20u64 {
+            let _ = ps3_rsx_shaders.vp_decompile_hlsl_ex(vp_prog.view_of(), 0u32, 0u32, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            if ps3_rsx_shaders.vp_decompile_hlsl_ex(vp_prog.view_of(), 0u32, 0u32, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) is .Ok(s) {
+                sink = sink.wrapping_add(s.len())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_vp_decompile_hlsl_cold", "rsx_shaders", iters, dt, vp_prog.len(), da, "16-op VP -> HLSL"))
+    }
+
+    if should_run("rsx_fp_decompile_hlsl_cold", filter) {
+        let iters = 600u64 * scale
+        for _w in 0u64..20u64 {
+            let _ = ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(fp_prog.view_of(), 0u32, 0u32)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            if ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(fp_prog.view_of(), 0u32, 0u32) is .Ok((s, kc)) {
+                sink = sink.wrapping_add(s.len() + kc.to_u64())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_fp_decompile_hlsl_cold", "rsx_shaders", iters, dt, fp_prog.len(), da, "10-op FP+K -> HLSL"))
+    }
+
+    // ------------------------------------------------------------------------
+    // Suite 3: Pure-Blood Live Hybrid RPC Bridge Dispatch (Warm + Loopback)
+    // ------------------------------------------------------------------------
+    if should_run("blood_bridge_dispatch_fp", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(8192u64)
+        let iters = 4000u64 * scale
+        let _ = st.dispatch_into(BH_OP_RSX_FP_HLSL, 0u32, 0x80000000u32, fp_prog.view_of(), mut frame_out)
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_RSX_FP_HLSL, 0u32, 0x80000000u32, fp_prog.view_of(), mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("blood_bridge_dispatch_fp", "blood_bridge", iters, dt, fp_prog.len(), da, "zero-alloc FP RPC frame"))
+    }
+
+    if should_run("blood_bridge_tcp_loopback", filter) {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let port_tx = port_ch.sink()
+        let iters = 800u64 * scale
+        let elapsed_tcp: u64 = 1u64
+        let allocs_tcp: u64 = 0u64
+        scope {
+            let srv = fork {
+                let tx = std.sync.Sink.share(port_tx)
+                let addr = std.sys.SocketAddr.localhost(0u16)
+                let lopts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 }
+                let lopt: Option<std.os.Fd> = try { .Some(std.sys.Net.listen(addr, lopts)?) } catch { std.sys.IoError { .. } => .None }
+                match lopt {
+                    .Some(lfd) => {
+                        let p = (try std.sys.Net.local_port(lfd)).ok() ?? 0u16
+                        let _ = tx.send(p)
+                        std.sync.Sink.release(move tx)
+                        serve_bridge_listener(move lfd, 9u32, 18u32)
+                    }
+                    .None => {
+                        let _ = tx.send(0u16)
+                        std.sync.Sink.release(move tx)
+                        (0u64, 0u64, 0u64, 0u64)
+                    }
+                }
+            }
+            let port: u16 = try { port_ch.recv()? } catch { std.sync.ChannelClosed => 0u16 }
+            if port > 0u16 {
+                let caddr = std.sys.SocketAddr.localhost(port)
+                let copt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(caddr, .None)?) } catch { std.sys.IoError { .. } => .None }
+                match copt {
+                    .Some(cfd) => {
+                        let req = std.bytes.Bytes.with_capacity(16u64)
+                        req.push_u32_le(BH_OP_NID_RESOLVE)
+                        req.push_u32_le(0x744680A2u32)
+                        req.push_u32_le(0u32)
+                        req.push_u32_le(0u32)
+                        let rhdr = std.bytes.Bytes.with_capacity(16u64)
+                        let rbody = std.bytes.Bytes.with_capacity(256u64)
+                        let a0 = std.perf.heap_allocs()
+                        let t0 = std.perf.now_ns()
+                        for _k in 0u64..iters {
+                            let _ = try std.sys.Net.send(cfd, req.view_of())
+                            rhdr.clear()
+                            while rhdr.len() < 16u64 {
+                                let rem = 16u64 - rhdr.len()
+                                let g = (try std.sys.Net.recv_upto(cfd, mut rhdr, rem)).ok() ?? 0u64
+                                if g == 0u64 { break }
+                            }
+                            let rlen = ps3_core.read_le_u32(rhdr.view_of(), 12u64).to_u64()
+                            rbody.clear()
+                            while rbody.len() < rlen {
+                                let rem = rlen - rbody.len()
+                                let g = (try std.sys.Net.recv_upto(cfd, mut rbody, rem)).ok() ?? 0u64
+                                if g == 0u64 { break }
+                            }
+                            sink = sink.wrapping_add(rbody.len())
+                        }
+                        elapsed_tcp = std.perf.now_ns() - t0
+                        allocs_tcp = std.perf.heap_allocs() - a0
+                        std.sys.Net.close_quiet(move cfd)
+                    }
+                    .None => {}
+                }
+                send_bridge_shutdown(port)
+            }
+            let _ = std.tasks.Task.join_ok(move srv)
+        }
+        std.sync.Sink.release(move port_tx)
+        std.sync.Channel.release(move port_ch)
+        results.push(make_entry("blood_bridge_tcp_loopback", "blood_bridge", iters, elapsed_tcp, 48u64, allocs_tcp, "127.0.0.1 NID RPC RTT"))
+    }
+
+    // ------------------------------------------------------------------------
+    // Suite 4: Pure-Blood Guest VM (ps3_vm) & SPU SIMD Micro-ops (ps3_spu)
+    // ------------------------------------------------------------------------
+    if should_run("ps3_vm_read_write_u128", filter) {
+        let vm = ps3_vm.GuestVm.new()
+        let _ = vm.map_region(0x02000000u32, 0x10000u32, ps3_vm.PROT_RW)
+        let iters = 150000u64 * scale
+        let v = ps3_core.U128.from_u32s(0x11223344u32, 0x55667788u32, 0x99AABBCCu32, 0xDDEEFF00u32)
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let ea = 0x02000000u32 + ((k.to_u32() & 2047u32) << 4u32)
+            vm.write_u128(ea, v)
+            let r = vm.read_u128(ea)
+            sink = sink.wrapping_add(r.w0.to_u64() ^ r.w3.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("ps3_vm_read_write_u128", "ps3_vm", iters, dt, 32u64, da, "16B write + 16B read"))
+    }
+
+    if should_run("ps3_spu_shufb_fma_mix", filter) {
+        let va = ps3_core.U128.from_f32s(1.25f32, -2.5f32, 3.75f32, 0.5f32)
+        let vb = ps3_core.U128.from_f32s(0.5f32, 1.5f32, -0.25f32, 2.0f32)
+        let vc = ps3_core.U128.from_u32s(0x00010203u32, 0x14151617u32, 0x80C0E00Fu32, 0x10111213u32)
+        let iters = 100000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let f = ps3_spu.spu_fma(va, vb, va)
+            let s = ps3_spu.spu_shufb(f, vb, vc)
+            let m = ps3_spu.spu_fsmbi(0xF0F0i32)
+            va = ps3_core.U128 { w0: s.w0 ^ m.w0, w1: f.w1, w2: f.w2, w3: f.w3 }
+            sink = sink.wrapping_add(va.w0.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("ps3_spu_shufb_fma_mix", "ps3_spu", iters, dt, 48u64, da, "fma + shufb + fsmbi"))
+    }
+
+    // ------------------------------------------------------------------------
+    // Suite 5: RSX 10,215-Draw Frame State Batching + New Swarm-Optimized Subsystems
+    // ------------------------------------------------------------------------
+    if should_run("rsx_10215_draw_frame_pipeline", filter) {
+        // Mirrors real inFamous Empire City frame: 10,215 draws with SRV hash + PSO dedup
+        let draws: u64 = 10215u64
+        let tex_keys = Vec.with_capacity<u64>(draws)
+        let pso_keys = Vec.with_capacity<u64>(draws)
+        for d in 0u64..draws {
+            // Realistic locality: ~90% SRV alias reuse, ~75% consecutive PSO runs
+            tex_keys.push((d / 10u64).wrapping_mul(0x9E3779B97F4A7C15u64))
+            pso_keys.push((d / 4u64).wrapping_mul(0x517CC1B727220A95u64))
+        }
+        let iters = 400u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _f in 0u64..iters {
+            let prev_pso: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let prev_srv: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let pso_binds: u64 = 0u64
+            let srv_binds: u64 = 0u64
+            for d in 0u64..draws {
+                let pk = pso_keys[d]
+                if pk != prev_pso {
+                    prev_pso = pk
+                    pso_binds += 1u64
+                }
+                let sk = tex_keys[d]
+                if sk != prev_srv {
+                    prev_srv = sk
+                    srv_binds += 1u64
+                }
+            }
+            sink = sink.wrapping_add(pso_binds + srv_binds)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_10215_draw_frame_pipeline", "rsx_pipeline", iters, dt, draws * 16u64, da, "10,215 draws/frame dedup"))
+    }
+
+    if should_run("ppu_3559D0_quat_xform_native", filter) {
+        let q = ps3_core.U128.from_f32s(0.1f32, 0.2f32, 0.3f32, 0.92736f32)
+        let ls = ps3_core.U128.from_f32s(1.5f32, 1.5f32, 1.5f32, 1.0f32)
+        let lo = ps3_core.U128.from_f32s(2.0f32, -1.0f32, 3.0f32, 0.0f32)
+        let pp = ps3_core.U128.from_f32s(0.5f32, 0.5f32, 0.5f32, 0.0f32)
+        let pt = ps3_core.U128.from_f32s(10.0f32, 20.0f32, 30.0f32, 1.0f32)
+        let one = ps3_core.U128.from_f32s(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        let iters = 100000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let qq = ps3_core.U128 { w0: std.u32.black_box(q.w0 ^ (k.to_u32() & 1u32)), w1: q.w1, w2: q.w2, w3: q.w3 }
+            let (r0, r1, r2, r3) = infamous_recompiled.native_ppu_003559D0_quat_to_xform(qq, ls, lo, pp, pt, one)
+            sink = sink.wrapping_add(r0.w0.to_u64() ^ r1.w1.to_u64() ^ r2.w2.to_u64() ^ r3.w0.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("ppu_3559D0_quat_xform_native", "native_recomp", iters, dt, 64u64, da, "PPU 003559D0 SIMD quat->mat4"))
+    }
+
+    if should_run("spu_5334_qaabb_cull_native", filter) {
+        let count: u64 = 1024u64
+        let qaabb = Vec.with_capacity<u8>(count * 8u64)
+        let vis = Vec.with_capacity<u8>(count)
+        for i in 0u64..count {
+            qaabb.push(0x01u8); qaabb.push(0x00u8)
+            qaabb.push(0x02u8); qaabb.push(0x00u8)
+            qaabb.push(0x03u8); qaabb.push(0x00u8)
+            qaabb.push(0x10u8); qaabb.push((i & 0x7Fu64).to_u8())
+            vis.push(0u8)
+        }
+        let planes: [simd<f32, 4>; 4] = [
+            std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 100.0f32]),
+            std.simd.f32x4.from_array([-1.0f32, 0.0f32, 0.0f32, 100.0f32]),
+            std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 100.0f32]),
+            std.simd.f32x4.from_array([0.0f32, -1.0f32, 0.0f32, 100.0f32]),
+        ]
+        let m = infamous_recompiled.Mat4.from_rows(
+            [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 1.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        )
+        let iters = 1000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let nvis = infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd(planes, m, qaabb.view_of(), mut vis.items.slice_mut(0u64, count), count)
+            sink = sink.wrapping_add(nvis)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("spu_5334_qaabb_cull_native", "native_recomp", iters, dt, count * 8u64, da, "SPU 5334 1024 QAABB OBB cull"))
+    }
+
+    if should_run("rsx_fp_scan_meta_zero_alloc", filter) {
+        let fp_ucode = build_bench_fp_shader()
+        let iters = 50000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let meta = ps3_rsx_shaders.fp_scan_meta_fast(fp_ucode.view_of())
+            sink = sink.wrapping_add(meta.code_hash.to_u64() ^ meta.tex_mask.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_fp_scan_meta_zero_alloc", "rsx_shaders", iters, dt, fp_ucode.len(), da, "zero-alloc FP meta/hash scan"))
+    }
+
+    if should_run("rsx_tex_morton_fast32_128x128", filter) {
+        let w: u32 = 128u32
+        let h: u32 = 128u32
+        let nbytes = (w * h * 4u32).to_u64()
+        let src = Vec.with_capacity<u8>(nbytes)
+        let dst = Vec.with_capacity<u8>(nbytes)
+        for i in 0u64..nbytes {
+            src.push((i & 0xFFu64).to_u8())
+            dst.push(0u8)
+        }
+        let tl = ps3_rsx_core.rsx_texture_layout(0x85u32, w, h)
+        let iters = 800u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let ok = ps3_rsx_core.rsx_texture_decode_fast32(mut dst.items.slice_mut(0u64, nbytes), w * 4u32, src.view_of(), w, h, tl, false)
+            sink = sink.wrapping_add(if ok { dst[0].to_u64() } else { 0u64 })
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_tex_morton_fast32_128x128", "rsx_core", iters, dt, nbytes, da, "128x128 swizzled ARGB decode"))
+    }
+
+    if should_run("rsx_fifo_tc_simd_packet", filter) {
+        let st = ps3_rsx_core.RsxState.new()
+        let pkt = Vec.with_capacity<u8>(128u64)
+        for i in 0u64..128u64 { pkt.push(((i * 37u64) & 0xFFu64).to_u8()) }
+        let iters = 100000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let ok = ps3_rsx_core.process_transform_constants_packet(mut st, 0x1F00u32, 32u32, pkt.view_of(), 0u64)
+            sink = sink.wrapping_add(if ok { st.vertex_constants_hi.to_u64() } else { 0u64 })
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_fifo_tc_simd_packet", "rsx_core", iters, dt, 128u64, da, "32x BE->LE SIMD const packet"))
+    }
+
+    if should_run("spu_dma_bulk_simd_4kb", filter) {
+        let vm = ps3_vm.GuestVm.new()
+        let _ = vm.map_region(0x03000000u32, 0x10000u32, ps3_vm.PROT_RW)
+        let spu = ps3_cpu_state.SpuContext.new(0u32)
+        let rt = ps3_spu.SpuRuntimeState.new()
+        spu.mfc_lsa = 0x1000u32
+        spu.mfc_eal = 0x03000000u32
+        spu.mfc_size = 4096u32
+        spu.mfc_tag = 0u32
+        let iters = 20000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let r1 = ps3_spu.mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GET_CMD)
+            let r2 = ps3_spu.mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD)
+            sink = sink.wrapping_add((r1 ^ r2).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("spu_dma_bulk_simd_4kb", "ps3_spu", iters, dt, 8192u64, da, "4KB GET + 4KB PUT SIMD DMA"))
+    }
+
+    if should_run("audio_mix_8port_simd_256", filter) {
+        let n: u64 = 512u64
+        let out = Vec.with_capacity<f32>(n)
+        let p0 = Vec.with_capacity<f32>(n)
+        let p1 = Vec.with_capacity<f32>(n)
+        let p2 = Vec.with_capacity<f32>(n)
+        let p3 = Vec.with_capacity<f32>(n)
+        for i in 0u64..n {
+            out.push(0.0f32)
+            p0.push(0.25f32); p1.push(-0.15f32); p2.push(0.30f32); p3.push(-0.20f32)
+        }
+        let empty: [f32; 0] = []
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let clips = ps3_hle_audio.mix_8port_block_f32x4(
+                mut out.items.slice_mut(0u64, n),
+                p0.view_of(), 0.8f32, p1.view_of(), 0.7f32,
+                p2.view_of(), 0.6f32, p3.view_of(), 0.5f32,
+                p0.view_of(), 0.4f32, p1.view_of(), 0.3f32,
+                empty, 0.0f32, empty, 0.0f32,
+            )
+            sink = sink.wrapping_add(clips + out[0].to_bits().to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("audio_mix_8port_simd_256", "ps3_hle_audio", iters, dt, n * 4u64 * 6u64, da, "256-frame stereo 8-port FMA"))
+    }
+
+    if should_run("ppu_0041D028_native_blood", filter) {
+        let vm = ps3_vm.GuestVm.new()
+        let mgr: u32 = 0x00160000u32
+        let base: u32 = 0x00161000u32
+        vm.write_u32(mgr, base)
+        let slot = base + 0x70u32
+        for i in 0u32..7u32 {
+            vm.write_u16(slot + 2u32 + (i << 1u32), (100u32 + i).to_u16())
+        }
+        let iters = 200000u64 * scale
+        let target: u32 = 100u32
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let done = infamous_recompiled.native_ppu_0041D028_lanes_done(vm, mgr, 3u32, target)
+            sink = sink.wrapping_add(done.to_u64())
+            target = 99u32 + ((target + 1u32) & 3u32)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("ppu_0041D028_native_blood", "infamous_recompiled", iters, dt, 18u64, da, "CTaskMgr 7-lane u16 min fence poll"))
+    }
+
+    if should_run("ppu_004BCB70_native_blood", filter) {
+        let vm = ps3_vm.GuestVm.new()
+        let vec_hdr: u32 = 0x00170000u32
+        let vec_data: u32 = 0x00170100u32
+        let val_ea: u32 = 0x00170020u32
+        vm.write_u32(vec_hdr, vec_data)
+        vm.write_u32(val_ea, 0xCAFEBABEu32)
+        let iters = 100000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            vm.write_u32(vec_hdr + 4u32, 0u32)
+            infamous_recompiled.native_ppu_004BCB70_fill_u32(mut vm, vec_hdr, 16i32, val_ea)
+            sink = sink.wrapping_add(vm.read_u32(vec_hdr + 4u32).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("ppu_004BCB70_native_blood", "infamous_recompiled", iters, dt, 64u64, da, "func_00287058 16x u32 ring fill"))
+    }
+
+    let _ = std.u64.black_box(sink)
+
+    if save_path.len() > 0u64 {
+        let _ = save_bench_file(save_path, results.view_of())
+    }
+
+    if json_out {
+        write_stdout(format_json(results.view_of()))
+        return 0u8
+    }
+
+    let cmp_map = if compare_path.len() > 0u64 { load_compare_map(compare_path) } else { Map.new<str, f64>() }
+    let has_cmp = cmp_map.len() > 0u64
+
+    write_stdout("=====================================================================================================\n")
+    write_stdout("  inFamous Reborn (Pure Blood) — Standalone Headless Performance Benchmark Suite (NO GAME BOOT)\n")
+    write_stdout("=====================================================================================================\n")
+    let hdr = "${pad_right("Benchmark", 32u64)} ${pad_left("ns/op", 11u64)} ${pad_left("ops/sec", 13u64)} ${pad_left("MB/s", 10u64)} ${pad_left("alloc/op", 9u64)}"
+    if has_cmp {
+        write_stdout("$hdr ${pad_left("vs baseline", 14u64)}  Notes\n")
+    } else {
+        write_stdout("$hdr  Notes\n")
+    }
+    write_stdout("-----------------------------------------------------------------------------------------------------\n")
+
+    let lifted_28f0: f64 = 0.0f64
+    let native_28f0: f64 = 0.0f64
+    let lifted_2930: f64 = 0.0f64
+    let native_2930: f64 = 0.0f64
+
+    for idx in 0u64..results.len() {
+        let e = results[idx]
+        if e.name == "spu_28F0_lifted" { lifted_28f0 = e.ns_per_op }
+        if e.name == "spu_28F0_native_blood" { native_28f0 = e.ns_per_op }
+        if e.name == "spu_2930_lifted" { lifted_2930 = e.ns_per_op }
+        if e.name == "spu_2930_native_blood" { native_2930 = e.ns_per_op }
+
+        let mb_str = if e.mb_per_sec > 0.0f64 { fmt_f2(e.mb_per_sec) } else { "-" }
+        let row = "${pad_right(e.name, 32u64)} ${pad_left(fmt_f2(e.ns_per_op), 11u64)} ${pad_left(fmt_f2(e.ops_per_sec), 13u64)} ${pad_left(mb_str, 10u64)} ${pad_left(fmt_f2(e.allocs_per_op), 9u64)}"
+        if has_cmp {
+            let cmp_s: str = match cmp_map.lookup(e.name) {
+                .Some(base_ns) => {
+                    if e.ns_per_op > 0.0f64 {
+                        let ratio = base_ns / e.ns_per_op
+                        "${fmt_f2(ratio)}x"
+                    } else {
+                        "-"
+                    }
+                }
+                .None => "-",
+            }
+            write_stdout("$row ${pad_left(cmp_s, 14u64)}  ${e.detail}\n")
+        } else {
+            write_stdout("$row  ${e.detail}\n")
+        }
+    }
+    write_stdout("-----------------------------------------------------------------------------------------------------\n")
+    if lifted_28f0 > 0.0f64 && native_28f0 > 0.0f64 {
+        let sp1 = lifted_28f0 / native_28f0
+        write_stdout("  Native Blood Recomp Speedup (SPU pm_wwsjob_000028F0 — #1 hot guest fn): ${fmt_f2(sp1)}x faster\n")
+    }
+    if lifted_2930 > 0.0f64 && native_2930 > 0.0f64 {
+        let sp2 = lifted_2930 / native_2930
+        write_stdout("  Native Blood Recomp Speedup (SPU pm_wwsjob_00002930 — 256b bitmask):    ${fmt_f2(sp2)}x faster\n")
+    }
+    if save_path.len() > 0u64 {
+        write_stdout("  Saved baseline -> $save_path\n")
+    }
+    write_stdout("=====================================================================================================\n")
+    0u8
+}

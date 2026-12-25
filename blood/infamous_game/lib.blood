@@ -1,0 +1,17 @@
+namespace infamous_game
+
+pub const GAME_TITLE: str = "inFamous (BCES00220)"
+pub const GAME_TITLE_ID: str = "BCES00220"
+pub const PACKAGE_VERSION: str = "0.1.0"
+
+pub fn package_ready() -> bool {
+    true
+}
+
+pub fn game_title_id() -> str {
+    GAME_TITLE_ID
+}
+
+pub fn game_version() -> str {
+    PACKAGE_VERSION
+}

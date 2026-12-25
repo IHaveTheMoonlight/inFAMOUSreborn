@@ -1,0 +1,1708 @@
+namespace ps3_spu
+
+// ============================================================================
+// Cell SPU 128-bit ISA Semantics Helpers (Pure Blood, std.simd + @overflow(wrap))
+//
+// Convention: ps3_core.U128 stores words in TRUE SPU big-endian order:
+//   w0 = bytes  0..3  (SPU preferred slot)
+//   w1 = bytes  4..7
+//   w2 = bytes  8..11
+//   w3 = bytes 12..15
+// Therefore BE byte P is U128.byte_be(v, P), BE halfword H is U128.half_be(v, H),
+// BE word i is U128.word(v, i), and BE doubleword d is hi_u64/lo_u64.
+// ============================================================================
+
+// ============================================================================
+// Internal Byte / Halfword / Doubleword Packing Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn from_be_halfs(h: [u16; 8]) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: (h[0].to_u32() << 16u32) | h[1].to_u32(),
+        w1: (h[2].to_u32() << 16u32) | h[3].to_u32(),
+        w2: (h[4].to_u32() << 16u32) | h[5].to_u32(),
+        w3: (h[6].to_u32() << 16u32) | h[7].to_u32(),
+    }
+}
+
+@overflow(wrap)
+priv fn to_be_halfs(v: ps3_core.U128) -> [u16; 8] {
+    [
+        (v.w0 >> 16u32).to_u16(), v.w0.to_u16(),
+        (v.w1 >> 16u32).to_u16(), v.w1.to_u16(),
+        (v.w2 >> 16u32).to_u16(), v.w2.to_u16(),
+        (v.w3 >> 16u32).to_u16(), v.w3.to_u16(),
+    ]
+}
+
+@overflow(wrap)
+priv fn lo_s16_of_word(w: u32) -> i32 {
+    w.to_u16().to_i16().to_i32()
+}
+
+@overflow(wrap)
+priv fn hi_s16_of_word(w: u32) -> i32 {
+    (w >> 16u32).to_u16().to_i16().to_i32()
+}
+
+@overflow(wrap)
+priv fn lo_u16_of_word(w: u32) -> u32 {
+    w & 0xFFFFu32
+}
+
+@overflow(wrap)
+priv fn hi_u16_of_word(w: u32) -> u32 {
+    (w >> 16u32) & 0xFFFFu32
+}
+
+@overflow(wrap)
+priv fn f64_p2(exp: i32) -> f64 {
+    let bits = (1023i32 + exp).to_i64().to_u64() << 52u64
+    std.f64.from_bits(bits)
+}
+
+@overflow(wrap)
+priv fn ldexp_f32(x: f32, exp: i32) -> f32 {
+    if x == 0.0f32 { return x }
+    let e = exp
+    if e > 127i32 {
+        return x * std.f32.from_bits(0x7F000000u32) * std.f32.exp2((e - 126i32).to_f32())
+    }
+    if e < -126i32 {
+        return (x.to_f64() * f64_p2(e)).to_f32()
+    }
+    let scale = std.f32.from_bits(((127i32 + e).to_u32()) << 23u32)
+    x * scale
+}
+
+// Approximate SPU extended-range float clamp: exponent 255 -> +-FLT_MAX
+@overflow(wrap)
+pub fn spu_xf(x: f32) -> f32 {
+    let u = std.f32.to_bits(x)
+    if (u & 0x7F800000u32) == 0x7F800000u32 {
+        return std.f32.from_bits((u & 0x80000000u32) | 0x7F7FFFFFu32)
+    }
+    x
+}
+
+@overflow(wrap)
+pub fn spu_xfv(a: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: std.f32.to_bits(spu_xf(std.f32.from_bits(a.w0))),
+        w1: std.f32.to_bits(spu_xf(std.f32.from_bits(a.w1))),
+        w2: std.f32.to_bits(spu_xf(std.f32.from_bits(a.w2))),
+        w3: std.f32.to_bits(spu_xf(std.f32.from_bits(a.w3))),
+    }
+}
+
+@overflow(wrap)
+priv fn qshl_bits(a: ps3_core.U128, sh_in: u32) -> ps3_core.U128 {
+    let sh = sh_in & 7u32
+    if sh == 0u32 { return a }
+    let hi = a.hi_u64()
+    let lo = a.lo_u64()
+    let rsh = 64u64 - sh.to_u64()
+    let nhi = (hi << sh.to_u64()) | (lo >> rsh)
+    let nlo = lo << sh.to_u64()
+    ps3_core.U128.from_u64s(nhi, nlo)
+}
+
+@overflow(wrap)
+priv fn qrotl_bits(a: ps3_core.U128, sh_in: u32) -> ps3_core.U128 {
+    let sh = sh_in & 7u32
+    if sh == 0u32 { return a }
+    let hi = a.hi_u64()
+    let lo = a.lo_u64()
+    let rsh = 64u64 - sh.to_u64()
+    let nhi = (hi << sh.to_u64()) | (lo >> rsh)
+    let nlo = (lo << sh.to_u64()) | (hi >> rsh)
+    ps3_core.U128.from_u64s(nhi, nlo)
+}
+
+@overflow(wrap)
+priv fn qshr_bits(a: ps3_core.U128, sh_in: u32) -> ps3_core.U128 {
+    let sh = sh_in & 7u32
+    if sh == 0u32 { return a }
+    let hi = a.hi_u64()
+    let lo = a.lo_u64()
+    let lsh = 64u64 - sh.to_u64()
+    let nlo = (lo >> sh.to_u64()) | (hi << lsh)
+    let nhi = hi >> sh.to_u64()
+    ps3_core.U128.from_u64s(nhi, nlo)
+}
+
+// ============================================================================
+// Constructors
+// ============================================================================
+
+pub fn spu_zero() -> ps3_core.U128 {
+    ps3_core.U128.zero()
+}
+
+pub fn spu_splat_u32(v: u32) -> ps3_core.U128 {
+    ps3_core.U128.splat_u32(v)
+}
+
+@overflow(wrap)
+pub fn spu_splat_u16(v: u16) -> ps3_core.U128 {
+    let w = (v.to_u32() << 16u32) | v.to_u32()
+    ps3_core.U128.splat_u32(w)
+}
+
+@overflow(wrap)
+pub fn spu_splat_u8(v: u8) -> ps3_core.U128 {
+    let b = v.to_u32()
+    let w = (b << 24u32) | (b << 16u32) | (b << 8u32) | b
+    ps3_core.U128.splat_u32(w)
+}
+
+// Preferred-slot scalar: value in word 0, remaining slots ZERO.
+pub fn spu_pref_u32(v: u32) -> ps3_core.U128 {
+    ps3_core.U128 { w0: v, w1: 0u32, w2: 0u32, w3: 0u32 }
+}
+
+// Link register for brsl/bisl/bisled: return PC in word 0, words 1..3 zero.
+pub fn spu_link(addr: u32) -> ps3_core.U128 {
+    spu_pref_u32(addr)
+}
+
+// ============================================================================
+// Immediates, Select-Mask Generators, and Insertion Control Generators
+// ============================================================================
+
+@overflow(wrap)
+pub fn spu_il(imm: i32) -> ps3_core.U128 {
+    ps3_core.U128.splat_u32(imm.to_u32())
+}
+
+@overflow(wrap)
+pub fn spu_ilh(imm: u16) -> ps3_core.U128 {
+    spu_splat_u16(imm)
+}
+
+@overflow(wrap)
+pub fn spu_ilhu(imm: u16) -> ps3_core.U128 {
+    ps3_core.U128.splat_u32(imm.to_u32() << 16u32)
+}
+
+@overflow(wrap)
+pub fn spu_ila(i18: u32) -> ps3_core.U128 {
+    ps3_core.U128.splat_u32(i18 & 0x3FFFFu32)
+}
+
+@overflow(wrap)
+pub fn spu_iohl(a: ps3_core.U128, imm: u16) -> ps3_core.U128 {
+    let m = imm.to_u32()
+    ps3_core.U128 { w0: a.w0 | m, w1: a.w1 | m, w2: a.w2 | m, w3: a.w3 | m }
+}
+
+priv const FSMBI_NIBBLE_LUT: [u32; 16] = [
+    0x00000000u32, 0x000000FFu32, 0x0000FF00u32, 0x0000FFFFu32,
+    0x00FF0000u32, 0x00FF00FFu32, 0x00FFFF00u32, 0x00FFFFFFu32,
+    0xFF000000u32, 0xFF0000FFu32, 0xFF00FF00u32, 0xFF00FFFFu32,
+    0xFFFF0000u32, 0xFFFF00FFu32, 0xFFFFFF00u32, 0xFFFFFFFFu32,
+]
+
+@inline
+@overflow(wrap)
+pub fn spu_fsmbi(imm: i32) -> ps3_core.U128 {
+    let v = imm.to_u32() & 0xFFFFu32
+    ps3_core.U128 {
+        w0: FSMBI_NIBBLE_LUT[(v >> 12u32).to_u64()],
+        w1: FSMBI_NIBBLE_LUT[((v >> 8u32) & 0xFu32).to_u64()],
+        w2: FSMBI_NIBBLE_LUT[((v >> 4u32) & 0xFu32).to_u64()],
+        w3: FSMBI_NIBBLE_LUT[(v & 0xFu32).to_u64()],
+    }
+}
+
+@overflow(wrap)
+pub fn spu_fsm(a: ps3_core.U128) -> ps3_core.U128 {
+    let v = a.w0 & 0xFu32
+    ps3_core.U128 {
+        w0: if (v & 8u32) != 0u32 { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if (v & 4u32) != 0u32 { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if (v & 2u32) != 0u32 { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if (v & 1u32) != 0u32 { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+@overflow(wrap)
+pub fn spu_fsmh(a: ps3_core.U128) -> ps3_core.U128 {
+    let v = a.w0 & 0xFFu32
+    let h: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        let bit = (v >> (7u32 - i.to_u32())) & 1u32
+        h[i] = if bit != 0u32 { 0xFFFFu16 } else { 0u16 }
+    }
+    from_be_halfs(h)
+}
+
+@overflow(wrap)
+pub fn spu_fsmb(a: ps3_core.U128) -> ps3_core.U128 {
+    spu_fsmbi((a.w0 & 0xFFFFu32).to_i32())
+}
+
+@overflow(wrap)
+priv fn cbd_pos(pos: i32) -> ps3_core.U128 {
+    let out: [u8; 16] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let p = (pos.to_u32() & 0xFu32).to_u64()
+    out[p] = 0x03u8
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+priv fn chd_pos(pos: i32) -> ps3_core.U128 {
+    let out: [u8; 16] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let p = (pos.to_u32() & 0xEu32).to_u64()
+    out[p] = 0x02u8
+    out[p + 1u64] = 0x03u8
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+priv fn cwd_pos(pos: i32) -> ps3_core.U128 {
+    let out: [u8; 16] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let p = (pos.to_u32() & 0xCu32).to_u64()
+    out[p] = 0x00u8
+    out[p + 1u64] = 0x01u8
+    out[p + 2u64] = 0x02u8
+    out[p + 3u64] = 0x03u8
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+priv fn cdd_pos(pos: i32) -> ps3_core.U128 {
+    let out: [u8; 16] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ]
+    let p = (pos.to_u32() & 0x8u32).to_u64()
+    for k in 0u64..8u64 {
+        out[p + k] = k.to_u8()
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+pub fn spu_cbd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    cbd_pos((a.w0 + i7.to_u32()).to_i32())
+}
+
+@overflow(wrap)
+pub fn spu_chd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    chd_pos((a.w0 + i7.to_u32()).to_i32())
+}
+
+@overflow(wrap)
+pub fn spu_cwd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    cwd_pos((a.w0 + i7.to_u32()).to_i32())
+}
+
+@overflow(wrap)
+pub fn spu_cdd(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    cdd_pos((a.w0 + i7.to_u32()).to_i32())
+}
+
+@overflow(wrap)
+pub fn spu_cbx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    cbd_pos((a.w0 + b.w0).to_i32())
+}
+
+@overflow(wrap)
+pub fn spu_chx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    chd_pos((a.w0 + b.w0).to_i32())
+}
+
+@overflow(wrap)
+pub fn spu_cwx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    cwd_pos((a.w0 + b.w0).to_i32())
+}
+
+@overflow(wrap)
+pub fn spu_cdx(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    cdd_pos((a.w0 + b.w0).to_i32())
+}
+
+// ============================================================================
+// Integer Arithmetic
+// ============================================================================
+
+@overflow(wrap)
+pub fn spu_a(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let s = std.simd.u32x4.wrapping_add(a.to_simd_u32x4(), b.to_simd_u32x4())
+    ps3_core.U128.from_simd_u32x4(s)
+}
+
+@overflow(wrap)
+pub fn spu_ai(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let s = std.simd.u32x4.wrapping_add(a.to_simd_u32x4(), std.simd.u32x4.splat(imm.to_u32()))
+    ps3_core.U128.from_simd_u32x4(s)
+}
+
+@overflow(wrap)
+pub fn spu_ah(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = ah[i] + bh[i]
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_ahi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let m = imm.to_u16()
+    let ah = to_be_halfs(a)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = ah[i] + m
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_sf(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let s = std.simd.u32x4.wrapping_sub(b.to_simd_u32x4(), a.to_simd_u32x4())
+    ps3_core.U128.from_simd_u32x4(s)
+}
+
+@overflow(wrap)
+pub fn spu_sfi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let s = std.simd.u32x4.wrapping_sub(std.simd.u32x4.splat(imm.to_u32()), a.to_simd_u32x4())
+    ps3_core.U128.from_simd_u32x4(s)
+}
+
+@overflow(wrap)
+pub fn spu_sfh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = bh[i] - ah[i]
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_sfhi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let m = imm.to_u16()
+    let ah = to_be_halfs(a)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = m - ah[i]
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_addx(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: a.w0 + b.w0 + (t.w0 & 1u32),
+        w1: a.w1 + b.w1 + (t.w1 & 1u32),
+        w2: a.w2 + b.w2 + (t.w2 & 1u32),
+        w3: a.w3 + b.w3 + (t.w3 & 1u32),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_sfx(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: b.w0 + (a.w0 ^ 0xFFFFFFFFu32) + (t.w0 & 1u32),
+        w1: b.w1 + (a.w1 ^ 0xFFFFFFFFu32) + (t.w1 & 1u32),
+        w2: b.w2 + (a.w2 ^ 0xFFFFFFFFu32) + (t.w2 & 1u32),
+        w3: b.w3 + (a.w3 ^ 0xFFFFFFFFu32) + (t.w3 & 1u32),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_cg(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: ((a.w0.to_u64() + b.w0.to_u64()) >> 32u64).to_u32(),
+        w1: ((a.w1.to_u64() + b.w1.to_u64()) >> 32u64).to_u32(),
+        w2: ((a.w2.to_u64() + b.w2.to_u64()) >> 32u64).to_u32(),
+        w3: ((a.w3.to_u64() + b.w3.to_u64()) >> 32u64).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_cgx(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: (((t.w0 & 1u32).to_u64() + a.w0.to_u64() + b.w0.to_u64()) >> 32u64).to_u32(),
+        w1: (((t.w1 & 1u32).to_u64() + a.w1.to_u64() + b.w1.to_u64()) >> 32u64).to_u32(),
+        w2: (((t.w2 & 1u32).to_u64() + a.w2.to_u64() + b.w2.to_u64()) >> 32u64).to_u32(),
+        w3: (((t.w3 & 1u32).to_u64() + a.w3.to_u64() + b.w3.to_u64()) >> 32u64).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_bg(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: ((b.w0.to_u64() + (a.w0 ^ 0xFFFFFFFFu32).to_u64() + 1u64) >> 32u64).to_u32(),
+        w1: ((b.w1.to_u64() + (a.w1 ^ 0xFFFFFFFFu32).to_u64() + 1u64) >> 32u64).to_u32(),
+        w2: ((b.w2.to_u64() + (a.w2 ^ 0xFFFFFFFFu32).to_u64() + 1u64) >> 32u64).to_u32(),
+        w3: ((b.w3.to_u64() + (a.w3 ^ 0xFFFFFFFFu32).to_u64() + 1u64) >> 32u64).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_bgx(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: ((b.w0.to_u64() + (a.w0 ^ 0xFFFFFFFFu32).to_u64() + (t.w0 & 1u32).to_u64()) >> 32u64).to_u32(),
+        w1: ((b.w1.to_u64() + (a.w1 ^ 0xFFFFFFFFu32).to_u64() + (t.w1 & 1u32).to_u64()) >> 32u64).to_u32(),
+        w2: ((b.w2.to_u64() + (a.w2 ^ 0xFFFFFFFFu32).to_u64() + (t.w2 & 1u32).to_u64()) >> 32u64).to_u32(),
+        w3: ((b.w3.to_u64() + (a.w3 ^ 0xFFFFFFFFu32).to_u64() + (t.w3 & 1u32).to_u64()) >> 32u64).to_u32(),
+    }
+}
+
+// ============================================================================
+// Bitwise Logic & Select
+// ============================================================================
+
+@overflow(wrap)
+pub fn spu_and(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.bit_and(a, b)
+}
+
+@overflow(wrap)
+pub fn spu_andi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let m = imm.to_u32()
+    ps3_core.U128 { w0: a.w0 & m, w1: a.w1 & m, w2: a.w2 & m, w3: a.w3 & m }
+}
+
+@overflow(wrap)
+pub fn spu_andhi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_and(a, spu_splat_u16(imm.to_u16()))
+}
+
+@overflow(wrap)
+pub fn spu_andbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_and(a, spu_splat_u8(imm.to_u8()))
+}
+
+@overflow(wrap)
+pub fn spu_andc(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: a.w0 & (b.w0 ^ 0xFFFFFFFFu32),
+        w1: a.w1 & (b.w1 ^ 0xFFFFFFFFu32),
+        w2: a.w2 & (b.w2 ^ 0xFFFFFFFFu32),
+        w3: a.w3 & (b.w3 ^ 0xFFFFFFFFu32),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_or(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.bit_or(a, b)
+}
+
+@overflow(wrap)
+pub fn spu_ori(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let m = imm.to_u32()
+    ps3_core.U128 { w0: a.w0 | m, w1: a.w1 | m, w2: a.w2 | m, w3: a.w3 | m }
+}
+
+@overflow(wrap)
+pub fn spu_orhi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_or(a, spu_splat_u16(imm.to_u16()))
+}
+
+@overflow(wrap)
+pub fn spu_orbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_or(a, spu_splat_u8(imm.to_u8()))
+}
+
+@overflow(wrap)
+pub fn spu_orc(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: a.w0 | (b.w0 ^ 0xFFFFFFFFu32),
+        w1: a.w1 | (b.w1 ^ 0xFFFFFFFFu32),
+        w2: a.w2 | (b.w2 ^ 0xFFFFFFFFu32),
+        w3: a.w3 | (b.w3 ^ 0xFFFFFFFFu32),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_xor(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.bit_xor(a, b)
+}
+
+@overflow(wrap)
+pub fn spu_xori(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let m = imm.to_u32()
+    ps3_core.U128 { w0: a.w0 ^ m, w1: a.w1 ^ m, w2: a.w2 ^ m, w3: a.w3 ^ m }
+}
+
+@overflow(wrap)
+pub fn spu_xorhi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_xor(a, spu_splat_u16(imm.to_u16()))
+}
+
+@overflow(wrap)
+pub fn spu_xorbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_xor(a, spu_splat_u8(imm.to_u8()))
+}
+
+@overflow(wrap)
+pub fn spu_nand(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.bit_not(ps3_core.U128.bit_and(a, b))
+}
+
+@overflow(wrap)
+pub fn spu_nor(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.bit_not(ps3_core.U128.bit_or(a, b))
+}
+
+@overflow(wrap)
+pub fn spu_eqv(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.bit_not(ps3_core.U128.bit_xor(a, b))
+}
+
+@overflow(wrap)
+pub fn spu_selb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: (a.w0 & (c.w0 ^ 0xFFFFFFFFu32)) | (b.w0 & c.w0),
+        w1: (a.w1 & (c.w1 ^ 0xFFFFFFFFu32)) | (b.w1 & c.w1),
+        w2: (a.w2 & (c.w2 ^ 0xFFFFFFFFu32)) | (b.w2 & c.w2),
+        w3: (a.w3 & (c.w3 ^ 0xFFFFFFFFu32)) | (b.w3 & c.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_orx(a: ps3_core.U128) -> ps3_core.U128 {
+    spu_pref_u32(a.w0 | a.w1 | a.w2 | a.w3)
+}
+
+// ============================================================================
+// Multiply Family (16x16 halfword lanes per Cell SPU ISA)
+// ============================================================================
+
+@overflow(wrap)
+pub fn spu_mpy(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: (lo_s16_of_word(a.w0) * lo_s16_of_word(b.w0)).to_u32(),
+        w1: (lo_s16_of_word(a.w1) * lo_s16_of_word(b.w1)).to_u32(),
+        w2: (lo_s16_of_word(a.w2) * lo_s16_of_word(b.w2)).to_u32(),
+        w3: (lo_s16_of_word(a.w3) * lo_s16_of_word(b.w3)).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyu(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: lo_u16_of_word(a.w0) * lo_u16_of_word(b.w0),
+        w1: lo_u16_of_word(a.w1) * lo_u16_of_word(b.w1),
+        w2: lo_u16_of_word(a.w2) * lo_u16_of_word(b.w2),
+        w3: lo_u16_of_word(a.w3) * lo_u16_of_word(b.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let m = imm.to_i16().to_i32()
+    ps3_core.U128 {
+        w0: (lo_s16_of_word(a.w0) * m).to_u32(),
+        w1: (lo_s16_of_word(a.w1) * m).to_u32(),
+        w2: (lo_s16_of_word(a.w2) * m).to_u32(),
+        w3: (lo_s16_of_word(a.w3) * m).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyui(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    let m = imm.to_u16().to_u32()
+    ps3_core.U128 {
+        w0: lo_u16_of_word(a.w0) * m,
+        w1: lo_u16_of_word(a.w1) * m,
+        w2: lo_u16_of_word(a.w2) * m,
+        w3: lo_u16_of_word(a.w3) * m,
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpya(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: ((lo_s16_of_word(a.w0) * lo_s16_of_word(b.w0)) + c.w0.to_i32()).to_u32(),
+        w1: ((lo_s16_of_word(a.w1) * lo_s16_of_word(b.w1)) + c.w1.to_i32()).to_u32(),
+        w2: ((lo_s16_of_word(a.w2) * lo_s16_of_word(b.w2)) + c.w2.to_i32()).to_u32(),
+        w3: ((lo_s16_of_word(a.w3) * lo_s16_of_word(b.w3)) + c.w3.to_i32()).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: ((hi_s16_of_word(a.w0) * lo_s16_of_word(b.w0)) << 16i32).to_u32(),
+        w1: ((hi_s16_of_word(a.w1) * lo_s16_of_word(b.w1)) << 16i32).to_u32(),
+        w2: ((hi_s16_of_word(a.w2) * lo_s16_of_word(b.w2)) << 16i32).to_u32(),
+        w3: ((hi_s16_of_word(a.w3) * lo_s16_of_word(b.w3)) << 16i32).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyhh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: (hi_s16_of_word(a.w0) * hi_s16_of_word(b.w0)).to_u32(),
+        w1: (hi_s16_of_word(a.w1) * hi_s16_of_word(b.w1)).to_u32(),
+        w2: (hi_s16_of_word(a.w2) * hi_s16_of_word(b.w2)).to_u32(),
+        w3: (hi_s16_of_word(a.w3) * hi_s16_of_word(b.w3)).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyhhu(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: hi_u16_of_word(a.w0) * hi_u16_of_word(b.w0),
+        w1: hi_u16_of_word(a.w1) * hi_u16_of_word(b.w1),
+        w2: hi_u16_of_word(a.w2) * hi_u16_of_word(b.w2),
+        w3: hi_u16_of_word(a.w3) * hi_u16_of_word(b.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyhha(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: (t.w0.to_i32() + (hi_s16_of_word(a.w0) * hi_s16_of_word(b.w0))).to_u32(),
+        w1: (t.w1.to_i32() + (hi_s16_of_word(a.w1) * hi_s16_of_word(b.w1))).to_u32(),
+        w2: (t.w2.to_i32() + (hi_s16_of_word(a.w2) * hi_s16_of_word(b.w2))).to_u32(),
+        w3: (t.w3.to_i32() + (hi_s16_of_word(a.w3) * hi_s16_of_word(b.w3))).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpyhhau(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: t.w0 + (hi_u16_of_word(a.w0) * hi_u16_of_word(b.w0)),
+        w1: t.w1 + (hi_u16_of_word(a.w1) * hi_u16_of_word(b.w1)),
+        w2: t.w2 + (hi_u16_of_word(a.w2) * hi_u16_of_word(b.w2)),
+        w3: t.w3 + (hi_u16_of_word(a.w3) * hi_u16_of_word(b.w3)),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mpys(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: ((lo_s16_of_word(a.w0) * lo_s16_of_word(b.w0)) >> 16i32).to_i16().to_i32().to_u32(),
+        w1: ((lo_s16_of_word(a.w1) * lo_s16_of_word(b.w1)) >> 16i32).to_i16().to_i32().to_u32(),
+        w2: ((lo_s16_of_word(a.w2) * lo_s16_of_word(b.w2)) >> 16i32).to_i16().to_i32().to_u32(),
+        w3: ((lo_s16_of_word(a.w3) * lo_s16_of_word(b.w3)) >> 16i32).to_i16().to_i32().to_u32(),
+    }
+}
+
+// ============================================================================
+// Bit Count, Gather, Byte Average / AbsDiff / Sum, Sign Extension
+// ============================================================================
+
+@overflow(wrap)
+pub fn spu_clz(a: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: if a.w0 == 0u32 { 32u32 } else { std.u32.leading_zeros(a.w0) },
+        w1: if a.w1 == 0u32 { 32u32 } else { std.u32.leading_zeros(a.w1) },
+        w2: if a.w2 == 0u32 { 32u32 } else { std.u32.leading_zeros(a.w2) },
+        w3: if a.w3 == 0u32 { 32u32 } else { std.u32.leading_zeros(a.w3) },
+    }
+}
+
+@overflow(wrap)
+pub fn spu_cntb(a: ps3_core.U128) -> ps3_core.U128 {
+    let pop = std.simd.u8x16.popcount(a.to_simd_u8x16())
+    ps3_core.U128.from_simd_u8x16(pop)
+}
+
+@overflow(wrap)
+pub fn spu_gb(a: ps3_core.U128) -> ps3_core.U128 {
+    let v = ((a.w0 & 1u32) << 3u32) | ((a.w1 & 1u32) << 2u32) | ((a.w2 & 1u32) << 1u32) | (a.w3 & 1u32)
+    spu_pref_u32(v)
+}
+
+@overflow(wrap)
+pub fn spu_gbh(a: ps3_core.U128) -> ps3_core.U128 {
+    let h = to_be_halfs(a)
+    let v: u32 = 0u32
+    for i in 0u64..8u64 {
+        v = v | ((h[i].to_u32() & 1u32) << (7u32 - i.to_u32()))
+    }
+    spu_pref_u32(v)
+}
+
+@overflow(wrap)
+pub fn spu_gbb(a: ps3_core.U128) -> ps3_core.U128 {
+    let b = a.to_be_bytes()
+    let v: u32 = 0u32
+    for i in 0u64..16u64 {
+        v = v | ((b[i].to_u32() & 1u32) << (15u32 - i.to_u32()))
+    }
+    spu_pref_u32(v)
+}
+
+@overflow(wrap)
+pub fn spu_avgb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ab = a.to_be_bytes()
+    let bb = b.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = ((ab[i].to_u32() + bb[i].to_u32() + 1u32) >> 1u32).to_u8()
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+pub fn spu_absdb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ab = a.to_be_bytes()
+    let bb = b.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = if ab[i] > bb[i] { ab[i] - bb[i] } else { bb[i] - ab[i] }
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+priv fn sumb_word(wa: u32, wb: u32) -> u32 {
+    let sa = ((wa >> 24u32) & 0xFFu32) + ((wa >> 16u32) & 0xFFu32) + ((wa >> 8u32) & 0xFFu32) + (wa & 0xFFu32)
+    let sb = ((wb >> 24u32) & 0xFFu32) + ((wb >> 16u32) & 0xFFu32) + ((wb >> 8u32) & 0xFFu32) + (wb & 0xFFu32)
+    (sb << 16u32) | sa
+}
+
+@overflow(wrap)
+pub fn spu_sumb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: sumb_word(a.w0, b.w0),
+        w1: sumb_word(a.w1, b.w1),
+        w2: sumb_word(a.w2, b.w2),
+        w3: sumb_word(a.w3, b.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_xsbh(a: ps3_core.U128) -> ps3_core.U128 {
+    let b = a.to_be_bytes()
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = b[i * 2u64 + 1u64].to_i8().to_i16().to_u16()
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_xshw(a: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: lo_s16_of_word(a.w0).to_u32(),
+        w1: lo_s16_of_word(a.w1).to_u32(),
+        w2: lo_s16_of_word(a.w2).to_u32(),
+        w3: lo_s16_of_word(a.w3).to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_xswd(a: ps3_core.U128) -> ps3_core.U128 {
+    let v0 = a.w1.to_i32()
+    let v1 = a.w3.to_i32()
+    ps3_core.U128 {
+        w0: (v0 >> 31i32).to_u32(),
+        w1: a.w1,
+        w2: (v1 >> 31i32).to_u32(),
+        w3: a.w3,
+    }
+}
+
+// ============================================================================
+// Comparisons (all-ones / all-zeros per lane)
+// ============================================================================
+
+pub fn spu_ceq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: if a.w0 == b.w0 { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if a.w1 == b.w1 { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if a.w2 == b.w2 { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if a.w3 == b.w3 { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+@overflow(wrap)
+pub fn spu_ceqi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_ceq(a, ps3_core.U128.splat_u32(imm.to_u32()))
+}
+
+pub fn spu_ceqh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = if ah[i] == bh[i] { 0xFFFFu16 } else { 0u16 }
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_ceqhi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_ceqh(a, spu_splat_u16(imm.to_u16()))
+}
+
+pub fn spu_ceqb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ab = a.to_be_bytes()
+    let bb = b.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = if ab[i] == bb[i] { 0xFFu8 } else { 0u8 }
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+pub fn spu_ceqbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_ceqb(a, spu_splat_u8(imm.to_u8()))
+}
+
+@overflow(wrap)
+pub fn spu_cgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: if a.w0.to_i32() > b.w0.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if a.w1.to_i32() > b.w1.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if a.w2.to_i32() > b.w2.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if a.w3.to_i32() > b.w3.to_i32() { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+@overflow(wrap)
+pub fn spu_cgti(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_cgt(a, ps3_core.U128.splat_u32(imm.to_u32()))
+}
+
+@overflow(wrap)
+pub fn spu_cgth(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = if ah[i].to_i16() > bh[i].to_i16() { 0xFFFFu16 } else { 0u16 }
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_cgthi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_cgth(a, spu_splat_u16(imm.to_i16().to_u16()))
+}
+
+@overflow(wrap)
+pub fn spu_cgtb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ab = a.to_be_bytes()
+    let bb = b.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = if ab[i].to_i8() > bb[i].to_i8() { 0xFFu8 } else { 0u8 }
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+pub fn spu_cgtbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_cgtb(a, spu_splat_u8(imm.to_i8().to_u8()))
+}
+
+pub fn spu_clgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: if a.w0 > b.w0 { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if a.w1 > b.w1 { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if a.w2 > b.w2 { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if a.w3 > b.w3 { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+@overflow(wrap)
+pub fn spu_clgti(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_clgt(a, ps3_core.U128.splat_u32(imm.to_u32()))
+}
+
+pub fn spu_clgth(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = if ah[i] > bh[i] { 0xFFFFu16 } else { 0u16 }
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_clgthi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_clgth(a, spu_splat_u16(imm.to_u16()))
+}
+
+pub fn spu_clgtb(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ab = a.to_be_bytes()
+    let bb = b.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = if ab[i] > bb[i] { 0xFFu8 } else { 0u8 }
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+pub fn spu_clgtbi(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    spu_clgtb(a, spu_splat_u8(imm.to_u8()))
+}
+
+// ============================================================================
+// Shifts, Rotates, and Byte Permutes (shufb via std.simd.u8x16.swizzle)
+// ============================================================================
+
+@overflow(wrap)
+priv fn shl_u32(v: u32, sh_raw: u32) -> u32 {
+    let sh = sh_raw & 0x3Fu32
+    if sh > 31u32 { 0u32 } else { v << sh }
+}
+
+@overflow(wrap)
+priv fn shr_u32(v: u32, sh_raw: u32) -> u32 {
+    let sh = sh_raw & 0x3Fu32
+    if sh > 31u32 { 0u32 } else { v >> sh }
+}
+
+@overflow(wrap)
+priv fn sar_u32(v: u32, sh_raw: u32) -> u32 {
+    let sh = sh_raw & 0x3Fu32
+    let sv = v.to_i32()
+    if sh > 31u32 { (sv >> 31i32).to_u32() } else { (sv >> sh.to_i32()).to_u32() }
+}
+
+@overflow(wrap)
+priv fn rotl_u32(v: u32, sh_raw: u32) -> u32 {
+    let sh = sh_raw & 31u32
+    if sh == 0u32 { v } else { std.u32.rotate_left(v, sh) }
+}
+
+@overflow(wrap)
+priv fn shl_u16(v: u16, sh_raw: u32) -> u16 {
+    let sh = sh_raw & 0x1Fu32
+    if sh > 15u32 { 0u16 } else { (v.to_u32() << sh).to_u16() }
+}
+
+@overflow(wrap)
+priv fn shr_u16(v: u16, sh_raw: u32) -> u16 {
+    let sh = sh_raw & 0x1Fu32
+    if sh > 15u32 { 0u16 } else { (v.to_u32() >> sh).to_u16() }
+}
+
+@overflow(wrap)
+priv fn sar_u16(v: u16, sh_raw: u32) -> u16 {
+    let sh = sh_raw & 0x1Fu32
+    let sv = v.to_i16().to_i32()
+    if sh > 15u32 { (sv >> 15i32).to_u16() } else { (sv >> sh.to_i32()).to_u16() }
+}
+
+@overflow(wrap)
+priv fn rotl_u16(v: u16, sh_raw: u32) -> u16 {
+    let sh = sh_raw & 15u32
+    if sh == 0u32 {
+        v
+    } else {
+        let u = v.to_u32()
+        ((u << sh) | (u >> (16u32 - sh))).to_u16()
+    }
+}
+
+@overflow(wrap)
+pub fn spu_shl(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: shl_u32(a.w0, b.w0),
+        w1: shl_u32(a.w1, b.w1),
+        w2: shl_u32(a.w2, b.w2),
+        w3: shl_u32(a.w3, b.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_shli(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    let s = sh.to_u32()
+    ps3_core.U128 {
+        w0: shl_u32(a.w0, s),
+        w1: shl_u32(a.w1, s),
+        w2: shl_u32(a.w2, s),
+        w3: shl_u32(a.w3, s),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_shlh(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = shl_u16(ah[i], bh[i].to_u32())
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_shlhi(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = shl_u16(ah[i], sh.to_u32())
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_rot(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: rotl_u32(a.w0, b.w0),
+        w1: rotl_u32(a.w1, b.w1),
+        w2: rotl_u32(a.w2, b.w2),
+        w3: rotl_u32(a.w3, b.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_roti(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    let s = sh.to_u32()
+    ps3_core.U128 {
+        w0: rotl_u32(a.w0, s),
+        w1: rotl_u32(a.w1, s),
+        w2: rotl_u32(a.w2, s),
+        w3: rotl_u32(a.w3, s),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_roth(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = rotl_u16(ah[i], bh[i].to_u32())
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_rothi(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = rotl_u16(ah[i], sh.to_u32())
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_rotm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: shr_u32(a.w0, 0u32 - b.w0),
+        w1: shr_u32(a.w1, 0u32 - b.w1),
+        w2: shr_u32(a.w2, 0u32 - b.w2),
+        w3: shr_u32(a.w3, 0u32 - b.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_rotmi(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    let sh = (0i32 - i7).to_u32()
+    ps3_core.U128 {
+        w0: shr_u32(a.w0, sh),
+        w1: shr_u32(a.w1, sh),
+        w2: shr_u32(a.w2, sh),
+        w3: shr_u32(a.w3, sh),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_rothm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = shr_u16(ah[i], 0u32 - bh[i].to_u32())
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_rothmi(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    let sh = (0i32 - i7).to_u32()
+    let ah = to_be_halfs(a)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = shr_u16(ah[i], sh)
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_rotma(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: sar_u32(a.w0, 0u32 - b.w0),
+        w1: sar_u32(a.w1, 0u32 - b.w1),
+        w2: sar_u32(a.w2, 0u32 - b.w2),
+        w3: sar_u32(a.w3, 0u32 - b.w3),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_rotmai(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    let sh = (0i32 - i7).to_u32()
+    ps3_core.U128 {
+        w0: sar_u32(a.w0, sh),
+        w1: sar_u32(a.w1, sh),
+        w2: sar_u32(a.w2, sh),
+        w3: sar_u32(a.w3, sh),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_rotmah(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ah = to_be_halfs(a)
+    let bh = to_be_halfs(b)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = sar_u16(ah[i], 0u32 - bh[i].to_u32())
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+pub fn spu_rotmahi(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    let sh = (0i32 - i7).to_u32()
+    let ah = to_be_halfs(a)
+    let out: [u16; 8] = [0u16; 8]
+    for i in 0u64..8u64 {
+        out[i] = sar_u16(ah[i], sh)
+    }
+    from_be_halfs(out)
+}
+
+@overflow(wrap)
+priv fn rotqby_amt(a: ps3_core.U128, sh_raw: u32) -> ps3_core.U128 {
+    let sh = (sh_raw & 0x0Fu32).to_u64()
+    if sh == 0u64 { return a }
+    let idx: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        idx[i] = ((i + sh) & 0x0Fu64).to_u8()
+    }
+    let out = std.simd.u8x16.swizzle(a.to_simd_u8x16(), std.simd.u8x16.from_array(idx))
+    ps3_core.U128.from_simd_u8x16(out)
+}
+
+@overflow(wrap)
+pub fn spu_rotqby(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    rotqby_amt(a, b.w0)
+}
+
+@overflow(wrap)
+pub fn spu_rotqbyi(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    rotqby_amt(a, sh.to_u32())
+}
+
+@overflow(wrap)
+pub fn spu_rotqbybi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    rotqby_amt(a, b.w0 >> 3u32)
+}
+
+@overflow(wrap)
+pub fn spu_rotqbi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    qrotl_bits(a, b.w0)
+}
+
+@overflow(wrap)
+pub fn spu_rotqbii(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    qrotl_bits(a, sh.to_u32())
+}
+
+@overflow(wrap)
+priv fn rotqmby_amt(a: ps3_core.U128, sh_raw: u32) -> ps3_core.U128 {
+    let sh = (sh_raw & 0x1Fu32).to_u64()
+    if sh >= 16u64 { return spu_zero() }
+    if sh == 0u64 { return a }
+    let ab = a.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for i in sh..16u64 {
+        out[i] = ab[i - sh]
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+pub fn spu_rotqmby(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    rotqmby_amt(a, 0u32 - b.w0)
+}
+
+@overflow(wrap)
+pub fn spu_rotqmbyi(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    rotqmby_amt(a, (0i32 - i7).to_u32())
+}
+
+@overflow(wrap)
+pub fn spu_rotqmbybi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    rotqmby_amt(a, 0u32 - (b.w0.to_i32() >> 3i32).to_u32())
+}
+
+@overflow(wrap)
+pub fn spu_rotqmbi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    qshr_bits(a, 0u32 - b.w0)
+}
+
+@overflow(wrap)
+pub fn spu_rotqmbii(a: ps3_core.U128, i7: i32) -> ps3_core.U128 {
+    qshr_bits(a, (0i32 - i7).to_u32())
+}
+
+@overflow(wrap)
+priv fn shlqby_amt(a: ps3_core.U128, sh_raw: u32) -> ps3_core.U128 {
+    let sh = (sh_raw & 0x1Fu32).to_u64()
+    if sh >= 16u64 { return spu_zero() }
+    if sh == 0u64 { return a }
+    let ab = a.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..(16u64 - sh) {
+        out[i] = ab[i + sh]
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+@overflow(wrap)
+pub fn spu_shlqby(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    shlqby_amt(a, b.w0)
+}
+
+@overflow(wrap)
+pub fn spu_shlqbyi(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    shlqby_amt(a, sh.to_u32())
+}
+
+@overflow(wrap)
+pub fn spu_shlqbybi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    shlqby_amt(a, b.w0 >> 3u32)
+}
+
+@overflow(wrap)
+pub fn spu_shlqbi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    qshl_bits(a, b.w0)
+}
+
+@overflow(wrap)
+pub fn spu_shlqbii(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    qshl_bits(a, sh.to_u32())
+}
+
+// SPU shufb special selector rules per Cell BE ISA:
+//   sel & 0xE0 == 0xE0 -> 0x80
+//   sel & 0xC0 == 0xC0 -> 0xFF
+//   sel & 0xC0 == 0x80 -> 0x00
+//   otherwise          -> concat{a, b}[sel & 0x1F]
+// Uses std.simd.u8x16.swizzle with indices masked to 0..15 for portable SIMD.
+@overflow(wrap)
+@inline
+@overflow(wrap)
+pub fn spu_shufb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    // 100% branchless pure std.simd.u8x16 shuffle (pshufb + blendv, zero scalar loops)
+    let idx_v = (ps3_core.U128 {
+        w0: c.w0 & 0x0F0F0F0Fu32,
+        w1: c.w1 & 0x0F0F0F0Fu32,
+        w2: c.w2 & 0x0F0F0F0Fu32,
+        w3: c.w3 & 0x0F0F0F0Fu32,
+    }).to_simd_u8x16()
+    let from_a = std.simd.u8x16.swizzle(a.to_simd_u8x16(), idx_v)
+    let from_b = std.simd.u8x16.swizzle(b.to_simd_u8x16(), idx_v)
+    let bit4_v = (ps3_core.U128 {
+        w0: c.w0 & 0x10101010u32,
+        w1: c.w1 & 0x10101010u32,
+        w2: c.w2 & 0x10101010u32,
+        w3: c.w3 & 0x10101010u32,
+    }).to_simd_u8x16()
+    let picked = std.simd.u8x16.select(
+        std.simd.u8x16.in_range(bit4_v, 0x10u8, 0x10u8),
+        from_b,
+        from_a,
+    )
+    let cv = c.to_simd_u8x16()
+    let r1 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0x80u8, 0xBFu8), std.simd.u8x16.splat(0x00u8), picked)
+    let r2 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0xC0u8, 0xDFu8), std.simd.u8x16.splat(0xFFu8), r1)
+    let r3 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0xE0u8, 0xFFu8), std.simd.u8x16.splat(0x80u8), r2)
+    ps3_core.U128.from_simd_u8x16(r3)
+}
+
+@overflow(wrap)
+pub fn spu_shufb_ref(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    let ab = a.to_be_bytes()
+    let bb = b.to_be_bytes()
+    let cb = c.to_be_bytes()
+    let out: [u8; 16] = [0u8; 16]
+    for t in 0u64..16u64 {
+        let s = cb[t]
+        if (s & 0xE0u8) == 0xE0u8 {
+            out[t] = 0x80u8
+        } else if (s & 0xC0u8) == 0xC0u8 {
+            out[t] = 0xFFu8
+        } else if (s & 0xC0u8) == 0x80u8 {
+            out[t] = 0x00u8
+        } else {
+            let sel = (s & 0x1Fu8).to_u64()
+            out[t] = if sel < 16u64 { ab[sel] } else { bb[sel - 16u64] }
+        }
+    }
+    ps3_core.U128.from_be_bytes(out)
+}
+
+// ============================================================================
+// Single-Precision Floating-Point (f32x4 + approximate xfloat clamping)
+// ============================================================================
+
+@inline
+priv fn f32x4_xfloat(v: ps3_core.U128) -> simd<f32, 4> {
+    spu_xfv(v).to_simd_f32x4()
+}
+
+@inline
+pub fn spu_fa(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.from_simd_f32x4(std.simd.f32x4.add(f32x4_xfloat(a), f32x4_xfloat(b)))
+}
+
+@inline
+pub fn spu_fs(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.from_simd_f32x4(std.simd.f32x4.sub(f32x4_xfloat(a), f32x4_xfloat(b)))
+}
+
+@inline
+pub fn spu_fm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.from_simd_f32x4(std.simd.f32x4.mul(f32x4_xfloat(a), f32x4_xfloat(b)))
+}
+
+@inline
+pub fn spu_fma(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128.from_simd_f32x4(std.simd.f32x4.fma(f32x4_xfloat(a), f32x4_xfloat(b), f32x4_xfloat(c)))
+}
+
+@inline
+pub fn spu_fms(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    let nc = std.simd.f32x4.neg(f32x4_xfloat(c))
+    ps3_core.U128.from_simd_f32x4(std.simd.f32x4.fma(f32x4_xfloat(a), f32x4_xfloat(b), nc))
+}
+
+@inline
+pub fn spu_fnms(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
+    let nb = std.simd.f32x4.neg(f32x4_xfloat(b))
+    ps3_core.U128.from_simd_f32x4(std.simd.f32x4.fma(f32x4_xfloat(a), nb, f32x4_xfloat(c)))
+}
+
+priv const SPU_FREST_FRACTION_LUT: [u32; 32] = [
+    0x7FFBE0u32, 0x7F87A6u32, 0x70EF72u32, 0x708B40u32, 0x638B12u32, 0x633AEAu32, 0x5792C4u32, 0x574AA0u32,
+    0x4CCA7Eu32, 0x4C9262u32, 0x430A44u32, 0x42D62Au32, 0x3A2E12u32, 0x39FDFAu32, 0x3215E4u32, 0x31F1D2u32,
+    0x2AA9BEu32, 0x2A85ACu32, 0x23D59Au32, 0x23BD8Eu32, 0x1D8576u32, 0x1D8576u32, 0x17AD5Au32, 0x17AD5Au32,
+    0x124543u32, 0x124543u32, 0x0D392Du32, 0x0D392Du32, 0x08851Au32, 0x08851Au32, 0x041D07u32, 0x041D07u32,
+]
+
+priv const SPU_FRSQEST_FRACTION_LUT: [u32; 64] = [
+    0x350160u32, 0x34E954u32, 0x2F993Du32, 0x2F993Du32, 0x2AA523u32, 0x2AA523u32, 0x26190Du32, 0x26190Du32,
+    0x21E4F9u32, 0x21E4F9u32, 0x1E00E9u32, 0x1E00E9u32, 0x1A5CD9u32, 0x1A5CD9u32, 0x16F8CBu32, 0x16F8CBu32,
+    0x13CCC0u32, 0x13CCC0u32, 0x10CCB3u32, 0x10CCB3u32, 0x0E00AAu32, 0x0E00AAu32, 0x0B58A1u32, 0x0B58A1u32,
+    0x08D498u32, 0x08D498u32, 0x067491u32, 0x067491u32, 0x043089u32, 0x043089u32, 0x020C83u32, 0x020C83u32,
+    0x7FFDF4u32, 0x7FD1DEu32, 0x7859C8u32, 0x783DBAu32, 0x71559Cu32, 0x71559Cu32, 0x6AE57Cu32, 0x6AE57Cu32,
+    0x64F561u32, 0x64F561u32, 0x5F7149u32, 0x5F7149u32, 0x5A4D33u32, 0x5A4D33u32, 0x55811Fu32, 0x55811Fu32,
+    0x51050Fu32, 0x51050Fu32, 0x4CC8FEu32, 0x4CC8FEu32, 0x48D0F0u32, 0x48D0F0u32, 0x4510E4u32, 0x4510E4u32,
+    0x4180D7u32, 0x4180D7u32, 0x3E24CCu32, 0x3E24CCu32, 0x3AF4C3u32, 0x3AF4C3u32, 0x37E8BAu32, 0x37E8BAu32,
+]
+
+@overflow(wrap)
+priv fn frest_lane(bits: u32) -> u32 {
+    let sign = bits & 0x80000000u32
+    let exp = (bits >> 23u32) & 0xFFu32
+    if exp == 0u32 {
+        return sign | 0x7FFFFFFFu32
+    }
+    let fi = ((bits >> 18u32) & 0x1Fu32).to_u64()
+    let rexp = if exp >= 253u32 { 0u32 } else { 253u32 - exp }
+    let frac = SPU_FREST_FRACTION_LUT[fi] & 0x7FFFFFu32
+    sign | (rexp << 23u32) | frac
+}
+
+@overflow(wrap)
+pub fn spu_frest(a: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: frest_lane(a.w0),
+        w1: frest_lane(a.w1),
+        w2: frest_lane(a.w2),
+        w3: frest_lane(a.w3),
+    }
+}
+
+@overflow(wrap)
+priv fn frsqest_lane(bits: u32) -> u32 {
+    let exp = (bits >> 23u32) & 0xFFu32
+    let fi = ((bits >> 18u32) & 0x3Fu32).to_u64()
+    let rexp = if exp == 0u32 { 0xFFu32 } else { 190u32 - ((exp + 1u32) >> 1u32) }
+    let frac = SPU_FRSQEST_FRACTION_LUT[fi] & 0x7FFFFFu32
+    (rexp << 23u32) | frac
+}
+
+@overflow(wrap)
+pub fn spu_frsqest(a: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: frsqest_lane(a.w0),
+        w1: frsqest_lane(a.w1),
+        w2: frsqest_lane(a.w2),
+        w3: frsqest_lane(a.w3),
+    }
+}
+
+@overflow(wrap)
+priv fn fi_lane(ra: u32, rb: u32) -> u32 {
+    let exp = ((rb >> 23u32) & 0xFFu32).to_i32()
+    let base = std.f32.from_bits(rb & 0xFFFFFC00u32)
+    let step_frac = (rb & 0x3FFu32).to_f32()
+    let step_mag = ldexp_f32(step_frac, exp - 127i32 - 13i32)
+    let step = if base < 0.0f32 { 0.0f32 - step_mag } else { step_mag }
+    let y = ldexp_f32((ra & 0x7FFFFu32).to_f32(), -19i32)
+    std.f32.to_bits(base - step * y)
+}
+
+@overflow(wrap)
+pub fn spu_fi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: fi_lane(a.w0, b.w0),
+        w1: fi_lane(a.w1, b.w1),
+        w2: fi_lane(a.w2, b.w2),
+        w3: fi_lane(a.w3, b.w3),
+    }
+}
+
+pub fn spu_fceq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ax = spu_xfv(a)
+    let bx = spu_xfv(b)
+    ps3_core.U128 {
+        w0: if std.f32.from_bits(ax.w0) == std.f32.from_bits(bx.w0) { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if std.f32.from_bits(ax.w1) == std.f32.from_bits(bx.w1) { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if std.f32.from_bits(ax.w2) == std.f32.from_bits(bx.w2) { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if std.f32.from_bits(ax.w3) == std.f32.from_bits(bx.w3) { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+pub fn spu_fcmeq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ax = std.simd.f32x4.to_array(std.simd.f32x4.abs(f32x4_xfloat(a)))
+    let bx = std.simd.f32x4.to_array(std.simd.f32x4.abs(f32x4_xfloat(b)))
+    ps3_core.U128 {
+        w0: if ax[0] == bx[0] { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if ax[1] == bx[1] { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if ax[2] == bx[2] { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if ax[3] == bx[3] { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+pub fn spu_fcgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ax = spu_xfv(a)
+    let bx = spu_xfv(b)
+    ps3_core.U128 {
+        w0: if std.f32.from_bits(ax.w0) > std.f32.from_bits(bx.w0) { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if std.f32.from_bits(ax.w1) > std.f32.from_bits(bx.w1) { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if std.f32.from_bits(ax.w2) > std.f32.from_bits(bx.w2) { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if std.f32.from_bits(ax.w3) > std.f32.from_bits(bx.w3) { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+pub fn spu_fcmgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ax = std.simd.f32x4.to_array(std.simd.f32x4.abs(f32x4_xfloat(a)))
+    let bx = std.simd.f32x4.to_array(std.simd.f32x4.abs(f32x4_xfloat(b)))
+    ps3_core.U128 {
+        w0: if ax[0] > bx[0] { 0xFFFFFFFFu32 } else { 0u32 },
+        w1: if ax[1] > bx[1] { 0xFFFFFFFFu32 } else { 0u32 },
+        w2: if ax[2] > bx[2] { 0xFFFFFFFFu32 } else { 0u32 },
+        w3: if ax[3] > bx[3] { 0xFFFFFFFFu32 } else { 0u32 },
+    }
+}
+
+@overflow(wrap)
+priv fn cflts_lane(w: u32, scale: f64) -> u32 {
+    let v = spu_xf(std.f32.from_bits(w)).to_f64() * scale
+    if std.f64.is_nan(v) { return 0u32 }
+    if v >= 2147483647.0f64 { return 0x7FFFFFFFu32 }
+    if v <= -2147483648.0f64 { return 0x80000000u32 }
+    v.to_i32().to_u32()
+}
+
+@overflow(wrap)
+pub fn spu_cflts(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
+    let scale = f64_p2(173i32 - i8_val)
+    ps3_core.U128 {
+        w0: cflts_lane(a.w0, scale),
+        w1: cflts_lane(a.w1, scale),
+        w2: cflts_lane(a.w2, scale),
+        w3: cflts_lane(a.w3, scale),
+    }
+}
+
+@overflow(wrap)
+priv fn cfltu_lane(w: u32, scale: f64) -> u32 {
+    let v = spu_xf(std.f32.from_bits(w)).to_f64() * scale
+    if std.f64.is_nan(v) || v <= 0.0f64 { return 0u32 }
+    if v >= 4294967295.0f64 { return 0xFFFFFFFFu32 }
+    v.to_u32()
+}
+
+@overflow(wrap)
+pub fn spu_cfltu(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
+    let scale = f64_p2(173i32 - i8_val)
+    ps3_core.U128 {
+        w0: cfltu_lane(a.w0, scale),
+        w1: cfltu_lane(a.w1, scale),
+        w2: cfltu_lane(a.w2, scale),
+        w3: cfltu_lane(a.w3, scale),
+    }
+}
+
+@overflow(wrap)
+pub fn spu_csflt(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
+    let scale = f64_p2(i8_val - 155i32)
+    ps3_core.U128.from_f32s(
+        (a.w0.to_i32().to_f64() * scale).to_f32(),
+        (a.w1.to_i32().to_f64() * scale).to_f32(),
+        (a.w2.to_i32().to_f64() * scale).to_f32(),
+        (a.w3.to_i32().to_f64() * scale).to_f32(),
+    )
+}
+
+@overflow(wrap)
+pub fn spu_cuflt(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
+    let scale = f64_p2(i8_val - 155i32)
+    ps3_core.U128.from_f32s(
+        (a.w0.to_f64() * scale).to_f32(),
+        (a.w1.to_f64() * scale).to_f32(),
+        (a.w2.to_f64() * scale).to_f32(),
+        (a.w3.to_f64() * scale).to_f32(),
+    )
+}
+
+pub fn spu_fscrrd() -> ps3_core.U128 {
+    spu_zero()
+}
+
+pub fn spu_mfspr() -> ps3_core.U128 {
+    spu_zero()
+}
+
+// ============================================================================
+// Double-Precision Floating-Point (f64x2)
+// Doubleword 0 = (w0, w1); Doubleword 1 = (w2, w3).
+// ============================================================================
+
+priv fn to_f64x2(v: ps3_core.U128) -> simd<f64, 2> {
+    std.simd.f64x2.from_array([v.f64_lane(0u64), v.f64_lane(1u64)])
+}
+
+priv fn from_f64x2(s: simd<f64, 2>) -> ps3_core.U128 {
+    let a = std.simd.f64x2.to_array(s)
+    ps3_core.U128.from_u64s(std.f64.to_bits(a[0]), std.f64.to_bits(a[1]))
+}
+
+pub fn spu_dfa(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    from_f64x2(std.simd.f64x2.add(to_f64x2(a), to_f64x2(b)))
+}
+
+pub fn spu_dfs(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    from_f64x2(std.simd.f64x2.sub(to_f64x2(a), to_f64x2(b)))
+}
+
+pub fn spu_dfm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    from_f64x2(std.simd.f64x2.mul(to_f64x2(a), to_f64x2(b)))
+}
+
+pub fn spu_dfma(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    from_f64x2(std.simd.f64x2.fma(to_f64x2(a), to_f64x2(b), to_f64x2(t)))
+}
+
+pub fn spu_dfms(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    let nt = std.simd.f64x2.neg(to_f64x2(t))
+    from_f64x2(std.simd.f64x2.fma(to_f64x2(a), to_f64x2(b), nt))
+}
+
+pub fn spu_dfnms(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    let nb = std.simd.f64x2.neg(to_f64x2(b))
+    from_f64x2(std.simd.f64x2.fma(to_f64x2(a), nb, to_f64x2(t)))
+}
+
+pub fn spu_dfnma(a: ps3_core.U128, b: ps3_core.U128, t: ps3_core.U128) -> ps3_core.U128 {
+    let sum = std.simd.f64x2.fma(to_f64x2(a), to_f64x2(b), to_f64x2(t))
+    from_f64x2(std.simd.f64x2.neg(sum))
+}
+
+pub fn spu_dfceq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let m0 = if a.f64_lane(0u64) == b.f64_lane(0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    let m1 = if a.f64_lane(1u64) == b.f64_lane(1u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    ps3_core.U128.from_u64s(m0, m1)
+}
+
+pub fn spu_dfcmeq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ax = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(a)))
+    let bx = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(b)))
+    let m0 = if ax[0] == bx[0] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    let m1 = if ax[1] == bx[1] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    ps3_core.U128.from_u64s(m0, m1)
+}
+
+pub fn spu_dfcgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let m0 = if a.f64_lane(0u64) > b.f64_lane(0u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    let m1 = if a.f64_lane(1u64) > b.f64_lane(1u64) { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    ps3_core.U128.from_u64s(m0, m1)
+}
+
+pub fn spu_dfcmgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let ax = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(a)))
+    let bx = std.simd.f64x2.to_array(std.simd.f64x2.abs(to_f64x2(b)))
+    let m0 = if ax[0] > bx[0] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    let m1 = if ax[1] > bx[1] { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+    ps3_core.U128.from_u64s(m0, m1)
+}
+
+@overflow(wrap)
+priv fn dftsv_lane(v: u64, imm: i32) -> u64 {
+    let neg = (v >> 63u64) != 0u64
+    let e = (v >> 52u64) & 0x7FFu64
+    let f = v & 0xFFFFFFFFFFFFFu64
+    let m = imm.to_u32()
+    let hit = if e == 0x7FFu64 && f != 0u64 {
+        (m & 0x40u32) != 0u32
+    } else if e == 0x7FFu64 {
+        (m & (if neg { 0x10u32 } else { 0x20u32 })) != 0u32
+    } else if e == 0u64 && f == 0u64 {
+        (m & (if neg { 0x04u32 } else { 0x08u32 })) != 0u32
+    } else if e == 0u64 {
+        (m & (if neg { 0x01u32 } else { 0x02u32 })) != 0u32
+    } else {
+        false
+    }
+    if hit { 0xFFFFFFFFFFFFFFFFu64 } else { 0u64 }
+}
+
+@overflow(wrap)
+pub fn spu_dftsv(a: ps3_core.U128, imm: i32) -> ps3_core.U128 {
+    ps3_core.U128.from_u64s(dftsv_lane(a.hi_u64(), imm), dftsv_lane(a.lo_u64(), imm))
+}
+
+// Convert preferred singleword lanes (w0, w2) to doublewords (d0, d1).
+pub fn spu_fesd(a: ps3_core.U128) -> ps3_core.U128 {
+    let d0 = std.f32.from_bits(a.w0).to_f64()
+    let d1 = std.f32.from_bits(a.w2).to_f64()
+    ps3_core.U128.from_u64s(std.f64.to_bits(d0), std.f64.to_bits(d1))
+}
+
+// Round doublewords (d0, d1) to preferred singleword lanes (w0, w2); w1, w3 = 0.
+pub fn spu_frds(a: ps3_core.U128) -> ps3_core.U128 {
+    let f0 = a.f64_lane(0u64).to_f32()
+    let f1 = a.f64_lane(1u64).to_f32()
+    ps3_core.U128 {
+        w0: std.f32.to_bits(f0),
+        w1: 0u32,
+        w2: std.f32.to_bits(f1),
+        w3: 0u32,
+    }
+}

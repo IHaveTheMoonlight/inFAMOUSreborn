@@ -1,0 +1,1815 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// NV47xx / NV4097 / NV406E Method Register Constants
+// ============================================================================
+
+pub const NV406E_SET_REFERENCE: u32 = 0x00000050u32
+pub const NV406E_SEMAPHORE_OFFSET: u32 = 0x00000064u32
+pub const NV406E_SEMAPHORE_ACQUIRE: u32 = 0x00000068u32
+pub const NV406E_SEMAPHORE_RELEASE: u32 = 0x0000006Cu32
+
+pub const NV4097_NO_OPERATION: u32 = 0x00000100u32
+pub const NV4097_SET_CONTEXT_DMA_COLOR_B: u32 = 0x0000018Cu32
+pub const NV4097_SET_CONTEXT_DMA_COLOR_A: u32 = 0x00000194u32
+pub const NV4097_SET_CONTEXT_DMA_ZETA: u32 = 0x00000198u32
+pub const NV4097_SET_CONTEXT_DMA_COLOR_C: u32 = 0x000001B4u32
+pub const NV4097_SET_CONTEXT_DMA_COLOR_D: u32 = 0x000001B8u32
+
+pub const CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER: u32 = 0xFEED0000u32
+pub const CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER: u32 = 0xFEED0001u32
+
+pub const NV4097_SET_SURFACE_CLIP_HORIZONTAL: u32 = 0x00000200u32
+pub const NV4097_SET_SURFACE_CLIP_VERTICAL: u32 = 0x00000204u32
+pub const NV4097_SET_SURFACE_FORMAT: u32 = 0x00000208u32
+pub const NV4097_SET_SURFACE_PITCH_A: u32 = 0x0000020Cu32
+pub const NV4097_SET_SURFACE_COLOR_AOFFSET: u32 = 0x00000210u32
+pub const NV4097_SET_SURFACE_ZETA_OFFSET: u32 = 0x00000214u32
+pub const NV4097_SET_SURFACE_COLOR_BOFFSET: u32 = 0x00000218u32
+pub const NV4097_SET_SURFACE_PITCH_B: u32 = 0x0000021Cu32
+pub const NV4097_SET_SURFACE_COLOR_TARGET: u32 = 0x00000220u32
+pub const NV4097_SET_SURFACE_PITCH_Z: u32 = 0x0000022Cu32
+pub const NV4097_SET_SURFACE_PITCH_C: u32 = 0x00000280u32
+pub const NV4097_SET_SURFACE_PITCH_D: u32 = 0x00000284u32
+pub const NV4097_SET_SURFACE_COLOR_COFFSET: u32 = 0x00000288u32
+pub const NV4097_SET_SURFACE_COLOR_DOFFSET: u32 = 0x0000028Cu32
+
+pub const CELL_GCM_SURFACE_TARGET_NONE: u32 = 0x00u32
+pub const CELL_GCM_SURFACE_TARGET_0: u32 = 0x01u32
+pub const CELL_GCM_SURFACE_TARGET_1: u32 = 0x02u32
+pub const CELL_GCM_SURFACE_TARGET_MRT1: u32 = 0x13u32
+pub const CELL_GCM_SURFACE_TARGET_MRT2: u32 = 0x17u32
+pub const CELL_GCM_SURFACE_TARGET_MRT3: u32 = 0x1Fu32
+
+// Alpha test, blend, color mask, stencil
+pub const NV4097_SET_ALPHA_TEST_ENABLE: u32 = 0x00000304u32
+pub const NV4097_SET_ALPHA_FUNC: u32 = 0x00000308u32
+pub const NV4097_SET_ALPHA_REF: u32 = 0x0000030Cu32
+pub const NV4097_SET_BLEND_ENABLE: u32 = 0x00000310u32
+pub const NV4097_SET_BLEND_FUNC_SFACTOR: u32 = 0x00000314u32
+pub const NV4097_SET_BLEND_FUNC_DFACTOR: u32 = 0x00000318u32
+pub const NV4097_SET_BLEND_COLOR: u32 = 0x0000031Cu32
+pub const NV4097_SET_BLEND_EQUATION: u32 = 0x00000320u32
+pub const NV4097_SET_COLOR_MASK: u32 = 0x00000324u32
+pub const NV4097_SET_STENCIL_TEST_ENABLE: u32 = 0x00000328u32
+pub const NV4097_SET_STENCIL_MASK: u32 = 0x0000032Cu32
+pub const NV4097_SET_STENCIL_FUNC: u32 = 0x00000330u32
+pub const NV4097_SET_STENCIL_FUNC_REF: u32 = 0x00000334u32
+pub const NV4097_SET_STENCIL_FUNC_MASK: u32 = 0x00000338u32
+pub const NV4097_SET_STENCIL_OP_FAIL: u32 = 0x0000033Cu32
+pub const NV4097_SET_STENCIL_OP_ZFAIL: u32 = 0x00000340u32
+pub const NV4097_SET_STENCIL_OP_ZPASS: u32 = 0x00000344u32
+pub const NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE: u32 = 0x00000348u32
+pub const NV4097_SET_BACK_STENCIL_MASK: u32 = 0x0000034Cu32
+pub const NV4097_SET_BACK_STENCIL_FUNC: u32 = 0x00000350u32
+pub const NV4097_SET_BACK_STENCIL_FUNC_REF: u32 = 0x00000354u32
+pub const NV4097_SET_BACK_STENCIL_FUNC_MASK: u32 = 0x00000358u32
+pub const NV4097_SET_BACK_STENCIL_OP_FAIL: u32 = 0x0000035Cu32
+pub const NV4097_SET_BACK_STENCIL_OP_ZFAIL: u32 = 0x00000360u32
+pub const NV4097_SET_BACK_STENCIL_OP_ZPASS: u32 = 0x00000364u32
+pub const NV4097_SET_BLEND_ENABLE_MRT: u32 = 0x0000036Cu32
+pub const NV4097_SET_COLOR_MASK_MRT: u32 = 0x00000370u32
+pub const NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE: u32 = 0x00000380u32
+pub const NV4097_SET_DEPTH_BOUNDS_MIN: u32 = 0x00000384u32
+pub const NV4097_SET_DEPTH_BOUNDS_MAX: u32 = 0x00000388u32
+pub const NV4097_SET_CLIP_MIN: u32 = 0x00000394u32
+pub const NV4097_SET_CLIP_MAX: u32 = 0x00000398u32
+
+// Scissor, fog, shader, vertex textures, viewport, depth
+pub const NV4097_SET_SCISSOR_HORIZONTAL: u32 = 0x000008C0u32
+pub const NV4097_SET_SCISSOR_VERTICAL: u32 = 0x000008C4u32
+pub const NV4097_SET_FOG_MODE: u32 = 0x000008CCu32
+pub const NV4097_SET_FOG_PARAMS: u32 = 0x000008D0u32
+pub const NV4097_SET_SHADER_PROGRAM: u32 = 0x000008E4u32
+
+pub const NV4097_SET_VERTEX_TEXTURE_OFFSET: u32 = 0x00000900u32
+pub const NV4097_SET_VERTEX_TEXTURE_FORMAT: u32 = 0x00000904u32
+pub const NV4097_SET_VERTEX_TEXTURE_ADDRESS: u32 = 0x00000908u32
+pub const NV4097_SET_VERTEX_TEXTURE_CONTROL0: u32 = 0x0000090Cu32
+pub const NV4097_SET_VERTEX_TEXTURE_CONTROL3: u32 = 0x00000910u32
+pub const NV4097_SET_VERTEX_TEXTURE_FILTER: u32 = 0x00000914u32
+pub const NV4097_SET_VERTEX_TEXTURE_IMAGE_RECT: u32 = 0x00000918u32
+pub const NV4097_SET_VERTEX_TEXTURE_BORDER_COLOR: u32 = 0x0000091Cu32
+
+pub const NV4097_SET_VIEWPORT_HORIZONTAL: u32 = 0x00000A00u32
+pub const NV4097_SET_VIEWPORT_VERTICAL: u32 = 0x00000A04u32
+pub const NV4097_SET_VIEWPORT_OFFSET: u32 = 0x00000A20u32
+pub const NV4097_SET_VIEWPORT_SCALE: u32 = 0x00000A30u32
+pub const NV4097_SET_DEPTH_FUNC: u32 = 0x00000A6Cu32
+pub const NV4097_SET_DEPTH_MASK: u32 = 0x00000A70u32
+pub const NV4097_SET_DEPTH_TEST_ENABLE: u32 = 0x00000A74u32
+
+pub const NV4097_SET_TRANSFORM_PROGRAM: u32 = 0x00000B80u32
+
+// Vertex data arrays & draw commands
+pub const NV4097_SET_VERTEX_DATA_ARRAY_OFFSET: u32 = 0x00001680u32
+pub const NV4097_INVALIDATE_VERTEX_CACHE_FILE: u32 = 0x00001714u32
+pub const NV4097_SET_VERTEX_DATA_BASE_OFFSET: u32 = 0x00001738u32
+pub const NV4097_SET_VERTEX_DATA_BASE_INDEX: u32 = 0x0000173Cu32
+pub const NV4097_SET_VERTEX_DATA_ARRAY_FORMAT: u32 = 0x00001740u32
+
+pub const NV4097_GET_REPORT: u32 = 0x00001800u32
+pub const NV4097_SET_BEGIN_END: u32 = 0x00001808u32
+pub const NV4097_DRAW_ARRAYS: u32 = 0x00001814u32
+pub const NV4097_INLINE_ARRAY: u32 = 0x00001818u32
+pub const NV4097_SET_INDEX_ARRAY_ADDRESS: u32 = 0x0000181Cu32
+pub const NV4097_SET_INDEX_ARRAY_DMA: u32 = 0x00001820u32
+pub const NV4097_DRAW_INDEX_ARRAY: u32 = 0x00001824u32
+pub const NV4097_SET_CULL_FACE: u32 = 0x00001830u32
+pub const NV4097_SET_FRONT_FACE: u32 = 0x00001834u32
+pub const NV4097_SET_CULL_FACE_ENABLE: u32 = 0x0000183Cu32
+pub const NV4097_SET_TEXTURE_CONTROL3: u32 = 0x00001840u32
+
+// Fragment textures (16 units, 0x20 stride)
+pub const NV4097_SET_TEXTURE_OFFSET: u32 = 0x00001A00u32
+pub const NV4097_SET_TEXTURE_FORMAT: u32 = 0x00001A04u32
+pub const NV4097_SET_TEXTURE_ADDRESS: u32 = 0x00001A08u32
+pub const NV4097_SET_TEXTURE_CONTROL0: u32 = 0x00001A0Cu32
+pub const NV4097_SET_TEXTURE_CONTROL1: u32 = 0x00001A10u32
+pub const NV4097_SET_TEXTURE_FILTER: u32 = 0x00001A14u32
+pub const NV4097_SET_TEXTURE_IMAGE_RECT: u32 = 0x00001A18u32
+pub const NV4097_SET_TEXTURE_BORDER_COLOR: u32 = 0x00001A1Cu32
+
+pub const NV4097_SET_VERTEX_DATA4F_M: u32 = 0x00001C00u32
+pub const NV4097_SET_SHADER_CONTROL: u32 = 0x00001D60u32
+pub const CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS: u32 = 0x00000040u32
+pub const NV4097_SET_SEMAPHORE_OFFSET: u32 = 0x00001D6Cu32
+pub const NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE: u32 = 0x00001D70u32
+pub const NV4097_TEXTURE_READ_SEMAPHORE_RELEASE: u32 = 0x00001D74u32
+pub const NV4097_SET_ANTI_ALIASING_CONTROL: u32 = 0x00001D7Cu32
+pub const NV4097_SET_ZSTENCIL_CLEAR_VALUE: u32 = 0x00001D8Cu32
+pub const NV4097_SET_COLOR_CLEAR_VALUE: u32 = 0x00001D90u32
+pub const NV4097_CLEAR_SURFACE: u32 = 0x00001D94u32
+pub const NV4097_SET_RESTART_INDEX_ENABLE: u32 = 0x00001DACu32
+pub const NV4097_SET_RESTART_INDEX: u32 = 0x00001DB0u32
+
+pub const NV4097_SET_TRANSFORM_PROGRAM_LOAD: u32 = 0x00001E9Cu32
+pub const NV4097_SET_TRANSFORM_PROGRAM_START: u32 = 0x00001EA0u32
+pub const NV4097_SET_TRANSFORM_CONSTANT_LOAD: u32 = 0x00001EFCu32
+pub const NV4097_SET_TRANSFORM_CONSTANT: u32 = 0x00001F00u32
+pub const NV4097_SET_FREQUENCY_DIVIDER_OPERATION: u32 = 0x00001FC0u32
+pub const NV4097_SET_VERTEX_ATTRIB_INPUT_MASK: u32 = 0x00001FF0u32
+pub const NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK: u32 = 0x00001FF4u32
+
+// Driver methods (full subchannel+method)
+pub const GCM_FLIP_HEAD_0: u32 = 0x0000E920u32
+pub const GCM_FLIP_HEAD_1: u32 = 0x0000E924u32
+pub const GCM_DRIVER_FLIP: u32 = 0x0000E944u32
+pub const GCM_SET_USER_COMMAND_0: u32 = 0x0000EB00u32
+pub const GCM_SET_USER_COMMAND_1: u32 = 0x0000EB04u32
+
+// Primitive types
+pub const RSX_PRIMITIVE_POINTS: u32 = 1u32
+pub const RSX_PRIMITIVE_LINES: u32 = 2u32
+pub const RSX_PRIMITIVE_LINE_LOOP: u32 = 3u32
+pub const RSX_PRIMITIVE_LINE_STRIP: u32 = 4u32
+pub const RSX_PRIMITIVE_TRIANGLES: u32 = 5u32
+pub const RSX_PRIMITIVE_TRIANGLE_STRIP: u32 = 6u32
+pub const RSX_PRIMITIVE_TRIANGLE_FAN: u32 = 7u32
+pub const RSX_PRIMITIVE_QUADS: u32 = 8u32
+pub const RSX_PRIMITIVE_QUAD_STRIP: u32 = 9u32
+pub const RSX_PRIMITIVE_POLYGON: u32 = 10u32
+
+pub const RSX_MAX_TEXTURES: u64 = 16u64
+pub const RSX_MAX_VERTEX_TEXTURES: u64 = 4u64
+pub const RSX_MAX_VERTEX_ATTRIBS: u64 = 16u64
+pub const RSX_MAX_RENDER_TARGETS: u64 = 4u64
+pub const RSX_MAX_VERTEX_CONSTANTS: u64 = 512u64
+pub const RSX_IMM_MAX_VERTS: u64 = 256u64
+pub const RSX_VP_UCODE_MAX_BYTES: u64 = 16384u64
+pub const RSX_INLINE_MAX_BYTES: u64 = 65536u64
+
+// ============================================================================
+// RSX Event Log (Backend-Independent Command Record)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum RsxEvent {
+    Clear { mask: u32, color: u32, depth: f32, stencil: u8 }
+    Begin { primitive: u32 }
+    End { primitive: u32 }
+    DrawArrays { primitive: u32, first: u32, count: u32, imm_active: bool }
+    DrawIndexed { primitive: u32, first: u32, count: u32, index_offset: u32, index_dma: u32 }
+    InlineArray { primitive: u32, byte_len: u32 }
+    LabelWrite { addr: u32, value: u32, raw: u32 }
+    Reference { value: u32 }
+    Flip { buffer_id: u32 }
+    UserCmd { cmd: u32 }
+    Report { report_type: u32, index: u32 }
+}
+
+// ============================================================================
+// RSX Sub-State Structs
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct RsxTextureState {
+    pub offset: u32 = 0u32
+    pub format: u32 = 0u32
+    pub address: u32 = 0u32
+    pub control0: u32 = 0u32
+    pub control1: u32 = 0u32
+    pub filter: u32 = 0u32
+    pub image_rect: u32 = 0u32
+    pub border_color: u32 = 0u32
+    pub control3: u32 = 0u32
+    pub dirty: bool = false
+}
+
+pub fn RsxTextureState.new() -> RsxTextureState {
+    RsxTextureState {
+        offset: 0u32, format: 0u32, address: 0u32, control0: 0u32,
+        control1: 0u32, filter: 0u32, image_rect: 0u32, border_color: 0u32,
+        control3: 0u32, dirty: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RsxVertexAttrib {
+    pub format: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub stride: u32 = 0u32
+    pub size: u32 = 0u32
+    pub vtype: u32 = 0u32
+    pub frequency: u32 = 0u32
+    pub enabled: bool = false
+}
+
+pub fn RsxVertexAttrib.new() -> RsxVertexAttrib {
+    RsxVertexAttrib {
+        format: 0u32, offset: 0u32, stride: 0u32, size: 0u32,
+        vtype: 0u32, frequency: 0u32, enabled: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Nv3062State {
+    pub dst_dma: u32 = 0u32
+    pub color_fmt: u32 = 0u32
+    pub pitch: u32 = 0u32
+    pub dst_offset: u32 = 0u32
+    pub point: u32 = 0u32
+    pub size_out: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct Nv3089State {
+    pub src_dma: u32 = 0u32
+    pub dst_surf: u32 = 0u32
+    pub fmt: u32 = 0u32
+    pub op: u32 = 0u32
+    pub clip_pt: u32 = 0u32
+    pub clip_sz: u32 = 0u32
+    pub out_pt: u32 = 0u32
+    pub out_sz: u32 = 0u32
+    pub ds_dx: u32 = 0u32
+    pub dt_dy: u32 = 0u32
+    pub in_sz: u32 = 0u32
+    pub in_fmt: u32 = 0u32
+    pub in_off: u32 = 0u32
+    pub in_uv: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct Nv309eState {
+    pub fmt: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub active: bool = false
+    pub subch: i32 = 0i32
+}
+
+// ============================================================================
+// Main RSX State Struct
+// ============================================================================
+
+pub struct RsxState {
+    // Render targets
+    pub surface_format: u32
+    pub surface_color_offset: [u32; 4]
+    pub surface_color_pitch: [u32; 4]
+    pub surface_color_dma: [u32; 4]
+    pub surface_zeta_offset: u32
+    pub surface_zeta_pitch: u32
+    pub surface_zeta_dma: u32
+    pub surface_clip_x: u32
+    pub surface_clip_y: u32
+    pub surface_clip_w: u32
+    pub surface_clip_h: u32
+    pub color_target: u32
+
+    // Viewport
+    pub viewport_x: u32
+    pub viewport_y: u32
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub clip_min: f32
+    pub clip_max: f32
+    pub viewport_offset: [f32; 4]
+    pub viewport_scale: [f32; 4]
+
+    // Scissor
+    pub scissor_x: u32
+    pub scissor_y: u32
+    pub scissor_w: u32
+    pub scissor_h: u32
+
+    // Clear
+    pub color_clear_value: u32
+    pub zstencil_clear_value: u32
+
+    // Blend
+    pub blend_enable: bool
+    pub blend_sfactor: u32
+    pub blend_dfactor: u32
+    pub blend_equation: u32
+    pub blend_color: u32
+    pub blend_enable_mrt: u32
+
+    // Depth & depth bounds
+    pub depth_test_enable: bool
+    pub depth_func: u32
+    pub depth_mask: bool
+    pub depth_bounds_enable: bool
+    pub depth_bounds_min: f32
+    pub depth_bounds_max: f32
+
+    // Stencil (front & two-sided back)
+    pub stencil_test_enable: bool
+    pub stencil_func: u32
+    pub stencil_ref: u32
+    pub stencil_mask: u32
+    pub stencil_op_fail: u32
+    pub stencil_op_zfail: u32
+    pub stencil_op_zpass: u32
+    pub stencil_wmask: u32
+    pub stencil2_enable: bool
+    pub bstencil_wmask: u32
+    pub bstencil_func: u32
+    pub bstencil_ref: u32
+    pub bstencil_mask: u32
+    pub bstencil_op_fail: u32
+    pub bstencil_op_zfail: u32
+    pub bstencil_op_zpass: u32
+
+    // Culling
+    pub cull_face_enable: bool
+    pub cull_face: u32
+    pub front_face: u32
+
+    // Color mask & MRT
+    pub color_mask: u32
+    pub color_mask_mrt: u32
+    pub mrt_seen: u32
+
+    // Alpha test
+    pub alpha_test_enable: bool
+    pub alpha_func: u32
+    pub alpha_ref: u32
+
+    // AA control & fog
+    pub aa_control: u32
+    pub fog_mode: u32
+    pub fog_param: [f32; 2]
+
+    // Textures & vertex textures
+    pub textures: [RsxTextureState; 16]
+    pub vertex_textures: [RsxTextureState; 4]
+
+    // Vertex attributes, defaults & instancing
+    pub vertex_attribs: [RsxVertexAttrib; 16]
+    pub vertex_data4f: [[f32; 4]; 16]
+    pub vertex_data_base_offset: u32
+    pub vertex_data_base_index: u32
+    pub frequency_divider_op: u32
+
+    // Primitive restart
+    pub restart_index_enable: bool
+    pub restart_index: u32
+
+    // Immediate mode & inline array
+    pub primitive_type: u32
+    pub in_begin_end: bool
+    pub begin_epoch: u32
+    pub imm_count: u32
+    pub imm_active: bool
+    // Flattened [RSX_IMM_MAX_VERTS * 16 * 4] floats on heap to keep struct small
+    pub imm_verts: Vec<f32>
+    pub inline_data: Vec<u8>
+    pub inline_dropped: u32
+
+    // Index array
+    pub index_array_offset: u32
+    pub index_array_dma: u32
+
+    // Shaders & programs
+    pub shader_program: u32
+    pub shader_control: u32
+    pub fragment_program_addr: u32
+    pub vertex_attrib_input_mask: u32
+    pub vertex_attrib_output_mask: u32
+    pub transform_program_load: u32
+    pub transform_program_start: u32
+    pub transform_constant_load: u32
+
+    // Vertex constants [512 * 4] flattened on heap
+    pub vertex_constants: Vec<f32>
+    pub vertex_constants_lo: u32
+    pub vertex_constants_hi: u32
+    pub vertex_constants_dirty: bool
+
+    // VP microcode (up to 1024 instructions * 16 bytes = 16 KB)
+    pub vp_ucode: Vec<u8>
+    pub vp_ucode_write: u32
+    pub vp_ucode_bytes: u32
+    pub vp_gen: u32
+    pub vp_dirty: bool
+
+    // Sync / semaphore state
+    pub last_reference: u32
+    pub sema_offset: u32
+    pub backend_sema_offset: u32
+
+    // 2D engine state
+    pub gcm2d: Nv3062State
+    pub nv3089: Nv3089State
+    pub nv309e: Nv309eState
+
+    // Dirty flags
+    pub surface_dirty: bool
+    pub viewport_dirty: bool
+    pub blend_dirty: bool
+    pub depth_dirty: bool
+    pub stencil_dirty: bool
+    pub color_mask_dirty: bool
+    pub alpha_dirty: bool
+    pub shader_dirty: bool
+    pub texture_dirty: bool
+    pub vertex_dirty: bool
+
+    // Frame accounting
+    pub frame_draws: u32
+    pub frame_verts: u32
+    pub frame_xverts: u32
+    pub frame_pbytes: u64
+
+    // Recorded events for headless inspection / backend consumption
+    pub events: Vec<RsxEvent>
+    pub record_events: bool
+}
+
+pub fn RsxState.new() -> RsxState {
+    let imm_len = RSX_IMM_MAX_VERTS * RSX_MAX_VERTEX_ATTRIBS * 4u64
+    let imm = Vec.with_capacity<f32>(imm_len)
+    for _i in 0u64..imm_len {
+        imm.push(0.0f32)
+    }
+
+    let const_len = RSX_MAX_VERTEX_CONSTANTS * 4u64
+    let vc = Vec.with_capacity<f32>(const_len)
+    for _i in 0u64..const_len {
+        vc.push(0.0f32)
+    }
+
+    let vp = Vec.with_capacity<u8>(RSX_VP_UCODE_MAX_BYTES)
+    for _i in 0u64..RSX_VP_UCODE_MAX_BYTES {
+        vp.push(0u8)
+    }
+
+    let vd = [[0.0f32; 4]; 16]
+    for i in 0u64..16u64 {
+        vd[i][3] = 1.0f32
+    }
+
+    RsxState {
+        surface_format: 0u32,
+        surface_color_offset: [0u32; 4],
+        surface_color_pitch: [0u32; 4],
+        surface_color_dma: [CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER; 4],
+        surface_zeta_offset: 0u32,
+        surface_zeta_pitch: 0u32,
+        surface_zeta_dma: CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER,
+        surface_clip_x: 0u32,
+        surface_clip_y: 0u32,
+        surface_clip_w: 0u32,
+        surface_clip_h: 0u32,
+        color_target: 0u32,
+
+        viewport_x: 0u32,
+        viewport_y: 0u32,
+        viewport_w: 1280u32,
+        viewport_h: 720u32,
+        clip_min: 0.0f32,
+        clip_max: 1.0f32,
+        viewport_offset: [0.0f32; 4],
+        viewport_scale: [1.0f32, 1.0f32, 1.0f32, 1.0f32],
+
+        scissor_x: 0u32,
+        scissor_y: 0u32,
+        scissor_w: 4096u32,
+        scissor_h: 4096u32,
+
+        color_clear_value: 0u32,
+        zstencil_clear_value: 0xFFFFFF00u32,
+
+        blend_enable: false,
+        blend_sfactor: 0u32,
+        blend_dfactor: 0u32,
+        blend_equation: 0u32,
+        blend_color: 0u32,
+        blend_enable_mrt: 0u32,
+
+        depth_test_enable: false,
+        depth_func: 1u32,
+        depth_mask: true,
+        depth_bounds_enable: false,
+        depth_bounds_min: 0.0f32,
+        depth_bounds_max: 1.0f32,
+
+        stencil_test_enable: false,
+        stencil_func: 0x0207u32,
+        stencil_ref: 0u32,
+        stencil_mask: 0xFFu32,
+        stencil_op_fail: 0x1E00u32,
+        stencil_op_zfail: 0x1E00u32,
+        stencil_op_zpass: 0x1E00u32,
+        stencil_wmask: 0xFFu32,
+        stencil2_enable: false,
+        bstencil_wmask: 0xFFu32,
+        bstencil_func: 0x0207u32,
+        bstencil_ref: 0u32,
+        bstencil_mask: 0xFFu32,
+        bstencil_op_fail: 0x1E00u32,
+        bstencil_op_zfail: 0x1E00u32,
+        bstencil_op_zpass: 0x1E00u32,
+
+        cull_face_enable: false,
+        cull_face: 1u32,
+        front_face: 0u32,
+
+        color_mask: 0x01010101u32,
+        color_mask_mrt: 0u32,
+        mrt_seen: 0u32,
+
+        alpha_test_enable: false,
+        alpha_func: 0x0207u32,
+        alpha_ref: 0u32,
+
+        aa_control: 0xFFFF0000u32,
+        fog_mode: 0u32,
+        fog_param: [0.0f32; 2],
+
+        textures: [RsxTextureState.new(); 16],
+        vertex_textures: [RsxTextureState.new(); 4],
+
+        vertex_attribs: [RsxVertexAttrib.new(); 16],
+        vertex_data4f: vd,
+        vertex_data_base_offset: 0u32,
+        vertex_data_base_index: 0u32,
+        frequency_divider_op: 0u32,
+
+        restart_index_enable: false,
+        restart_index: 0u32,
+
+        primitive_type: 0u32,
+        in_begin_end: false,
+        begin_epoch: 0u32,
+        imm_count: 0u32,
+        imm_active: false,
+        imm_verts: imm,
+        inline_data: [],
+        inline_dropped: 0u32,
+
+        index_array_offset: 0u32,
+        index_array_dma: 0u32,
+
+        shader_program: 0u32,
+        shader_control: CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS,
+        fragment_program_addr: 0u32,
+        vertex_attrib_input_mask: 0u32,
+        vertex_attrib_output_mask: 0u32,
+        transform_program_load: 0u32,
+        transform_program_start: 0u32,
+        transform_constant_load: 0u32,
+
+        vertex_constants: vc,
+        vertex_constants_lo: 0u32,
+        vertex_constants_hi: 0u32,
+        vertex_constants_dirty: false,
+
+        vp_ucode: vp,
+        vp_ucode_write: 0u32,
+        vp_ucode_bytes: 0u32,
+        vp_gen: 1u32,
+        vp_dirty: false,
+
+        last_reference: 0u32,
+        sema_offset: 0u32,
+        backend_sema_offset: 0u32,
+
+        gcm2d: Nv3062State { dst_dma: 0u32, color_fmt: 0u32, pitch: 0u32, dst_offset: 0u32, point: 0u32, size_out: 0u32 },
+        nv3089: Nv3089State {
+            src_dma: 0u32, dst_surf: 0u32, fmt: 0u32, op: 0u32,
+            clip_pt: 0u32, clip_sz: 0u32, out_pt: 0u32, out_sz: 0u32,
+            ds_dx: 0u32, dt_dy: 0u32, in_sz: 0u32, in_fmt: 0u32,
+            in_off: 0u32, in_uv: 0u32,
+        },
+        nv309e: Nv309eState { fmt: 0u32, offset: 0u32, active: false, subch: 0i32 },
+
+        surface_dirty: true,
+        viewport_dirty: true,
+        blend_dirty: true,
+        depth_dirty: true,
+        stencil_dirty: true,
+        color_mask_dirty: true,
+        alpha_dirty: true,
+        shader_dirty: true,
+        texture_dirty: true,
+        vertex_dirty: true,
+
+        frame_draws: 0u32,
+        frame_verts: 0u32,
+        frame_xverts: 0u32,
+        frame_pbytes: 0u64,
+
+        events: [],
+        record_events: true,
+    }
+}
+
+pub fn rsx_state_init(mut state: RsxState) {
+    state = RsxState.new()
+}
+
+pub fn RsxState.clear_events(mut state: RsxState) {
+    state.events.clear()
+}
+
+@inline
+priv fn push_event(mut state: RsxState, ev: RsxEvent) {
+    if state.record_events {
+        state.events.push(ev)
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn RsxState.imm_get(state: RsxState, vert: u32, attr: u64, lane: u64) -> f32 {
+    let idx = vert.to_u64() * 64u64 + (attr & 15u64) * 4u64 + (lane & 3u64)
+    state.imm_verts[idx]
+}
+
+@inline
+@overflow(wrap)
+priv fn imm_capture_vertex(mut state: RsxState) {
+    if state.imm_count.to_u64() >= RSX_IMM_MAX_VERTS {
+        return
+    }
+    let base = state.imm_count.to_u64() * 64u64
+    for a in 0u64..16u64 {
+        let ab = base + a * 4u64
+        for l in 0u64..4u64 {
+            state.imm_verts[ab + l] = state.vertex_data4f[a][l]
+        }
+    }
+    state.imm_count = state.imm_count + 1u32
+}
+
+@inline
+@overflow(wrap)
+pub fn RsxState.get_constant(state: RsxState, slot: u64) -> [f32; 4] {
+    if slot >= RSX_MAX_VERTEX_CONSTANTS {
+        return [0.0f32; 4]
+    }
+    let base = slot * 4u64
+    [
+        state.vertex_constants[base],
+        state.vertex_constants[base + 1u64],
+        state.vertex_constants[base + 2u64],
+        state.vertex_constants[base + 3u64],
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn frame_vert_account(mut state: RsxState, count: u32) {
+    let x: u32 = match state.primitive_type {
+        8 => (count >> 2u32) * 6u32,
+        6 => if count >= 3u32 { 3u32 * (count - 2u32) } else { 0u32 },
+        7 => if count >= 3u32 { 3u32 * (count - 2u32) } else { 0u32 },
+        _ => count,
+    }
+    let hi: u64 = 0u64
+    for i in 0u64..16u64 {
+        if state.vertex_attribs[i].enabled {
+            hi = i
+        }
+    }
+    state.frame_verts = state.frame_verts + count
+    state.frame_xverts = state.frame_xverts + x
+    state.frame_pbytes = state.frame_pbytes + x.to_u64() * 16u64 * (hi + 1u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn process_surface_method(mut state: RsxState, method: u32, data: u32) -> i32 {
+    match method {
+        0x0208 => { state.surface_format = data; state.surface_dirty = true; 0i32 },
+        0x0200 => {
+            state.surface_clip_x = data & 0xFFFFu32
+            state.surface_clip_w = (data >> 16u32) & 0xFFFFu32
+            state.surface_dirty = true
+            0i32
+        },
+        0x0204 => {
+            state.surface_clip_y = data & 0xFFFFu32
+            state.surface_clip_h = (data >> 16u32) & 0xFFFFu32
+            state.surface_dirty = true
+            0i32
+        },
+        0x0210 => { state.surface_color_offset[0] = data; state.surface_dirty = true; 0i32 },
+        0x0218 => { state.surface_color_offset[1] = data; state.surface_dirty = true; 0i32 },
+        0x0288 => { state.surface_color_offset[2] = data; state.surface_dirty = true; 0i32 },
+        0x028C => { state.surface_color_offset[3] = data; state.surface_dirty = true; 0i32 },
+        0x0214 => { state.surface_zeta_offset = data; state.surface_dirty = true; 0i32 },
+        0x0220 => { state.color_target = data; state.surface_dirty = true; 0i32 },
+        0x020C => { state.surface_color_pitch[0] = data; 0i32 },
+        0x021C => { state.surface_color_pitch[1] = data; 0i32 },
+        0x0280 => { state.surface_color_pitch[2] = data; 0i32 },
+        0x0284 => { state.surface_color_pitch[3] = data; 0i32 },
+        0x022C => { state.surface_zeta_pitch = data; 0i32 },
+        _ => -1i32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn process_texture_method(mut state: RsxState, method: u32, data: u32) -> i32 {
+    let base = method - NV4097_SET_TEXTURE_OFFSET
+    let unit = (base >> 5u32).to_u64()
+    let reg = base & 0x1Fu32
+    if unit >= RSX_MAX_TEXTURES {
+        return -1i32
+    }
+    match reg {
+        0x00 => { state.textures[unit].offset = data },
+        0x04 => { state.textures[unit].format = data },
+        0x08 => { state.textures[unit].address = data },
+        0x0C => { state.textures[unit].control0 = data },
+        0x10 => { state.textures[unit].control1 = data },
+        0x14 => { state.textures[unit].filter = data },
+        0x18 => { state.textures[unit].image_rect = data },
+        0x1C => { state.textures[unit].border_color = data },
+        _ => { return -1i32 },
+    }
+    state.textures[unit].dirty = true
+    state.texture_dirty = true
+    0i32
+}
+
+@inline
+@overflow(wrap)
+priv fn process_vertex_texture_method(mut state: RsxState, method: u32, data: u32) -> i32 {
+    let base = method - NV4097_SET_VERTEX_TEXTURE_OFFSET
+    let unit = (base >> 5u32).to_u64()
+    let reg = base & 0x1Fu32
+    if unit >= RSX_MAX_VERTEX_TEXTURES {
+        return -1i32
+    }
+    match reg {
+        0x00 => { state.vertex_textures[unit].offset = data },
+        0x04 => { state.vertex_textures[unit].format = data },
+        0x08 => { state.vertex_textures[unit].address = data },
+        0x0C => { state.vertex_textures[unit].control0 = data },
+        0x10 => { state.vertex_textures[unit].control3 = data },
+        0x14 => { state.vertex_textures[unit].filter = data },
+        0x18 => { state.vertex_textures[unit].image_rect = data },
+        0x1C => { state.vertex_textures[unit].border_color = data },
+        _ => { return -1i32 },
+    }
+    state.vertex_textures[unit].dirty = true
+    state.texture_dirty = true
+    0i32
+}
+
+@inline
+@overflow(wrap)
+priv fn process_texture_control3(mut state: RsxState, method: u32, data: u32) -> i32 {
+    let unit = ((method - NV4097_SET_TEXTURE_CONTROL3) >> 2u32).to_u64()
+    if unit >= RSX_MAX_TEXTURES {
+        return -1i32
+    }
+    state.textures[unit].control3 = data
+    state.textures[unit].dirty = true
+    state.texture_dirty = true
+    0i32
+}
+
+@inline
+@overflow(wrap)
+priv fn process_vertex_attrib_method(mut state: RsxState, method: u32, data: u32) -> i32 {
+    if method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
+       method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 64u32 {
+        let index = ((method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2u32).to_u64()
+        let vtype = data & 0xFu32
+        let size = (data >> 4u32) & 0xFu32
+        let stride = (data >> 8u32) & 0xFFu32
+        let freq = (data >> 16u32) & 0xFFFFu32
+        state.vertex_attribs[index].vtype = vtype
+        state.vertex_attribs[index].size = size
+        state.vertex_attribs[index].stride = stride
+        state.vertex_attribs[index].frequency = freq
+        state.vertex_attribs[index].enabled = size != 0u32
+        state.vertex_attribs[index].format = data
+        state.vertex_dirty = true
+        return 0i32
+    }
+    if method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
+       method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 64u32 {
+        let index = ((method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2u32).to_u64()
+        state.vertex_attribs[index].offset = data
+        state.vertex_dirty = true
+        return 0i32
+    }
+    -1i32
+}
+
+@inline
+@overflow(wrap)
+priv fn flush_dirty_flags(mut state: RsxState) {
+    state.surface_dirty = false
+    state.viewport_dirty = false
+    state.blend_dirty = false
+    state.depth_dirty = false
+    state.stencil_dirty = false
+    state.color_mask_dirty = false
+    state.alpha_dirty = false
+    state.shader_dirty = false
+    state.vertex_dirty = false
+    state.texture_dirty = false
+    for i in 0u64..RSX_MAX_TEXTURES {
+        state.textures[i].dirty = false
+    }
+}
+
+// Process a single NV47xx/NV4097/NV406E method call.
+// Returns 0 on success, -1 if method is unrecognized.
+@overflow(wrap)
+pub fn rsx_process_method(mut state: RsxState, mut vm: ps3_vm.GuestVm, method: u32, data: u32) -> i32 {
+    if method == NV4097_NO_OPERATION {
+        return 0i32
+    }
+    if method == NV4097_INVALIDATE_VERTEX_CACHE_FILE {
+        return 0i32
+    }
+    if method == NV4097_SET_FREQUENCY_DIVIDER_OPERATION {
+        state.frequency_divider_op = data
+        return 0i32
+    }
+    if method == NV4097_SET_VERTEX_DATA_BASE_OFFSET {
+        state.vertex_data_base_offset = data
+        return 0i32
+    }
+    if method == NV4097_SET_VERTEX_DATA_BASE_INDEX {
+        state.vertex_data_base_index = data
+        return 0i32
+    }
+
+    // Back-end write label / semaphore (bytes 0<->2 swap quirk on 0x1D70)
+    if method == NV4097_SET_SEMAPHORE_OFFSET {
+        state.backend_sema_offset = data
+        return 0i32
+    }
+    if method == NV4097_BACK_END_WRITE_SEMAPHORE_RELEASE {
+        let swapped = (data & 0xFF00FF00u32) | ((data >> 16u32) & 0xFFu32) | ((data & 0xFFu32) << 16u32)
+        let addr = vm.hle_inject_base + (state.backend_sema_offset & 0x00FFFFFFu32)
+        vm.write_u32(addr, swapped)
+        push_event(mut state, RsxEvent.LabelWrite { addr, value: swapped, raw: data })
+        return 0i32
+    }
+    if method == NV4097_TEXTURE_READ_SEMAPHORE_RELEASE {
+        let addr = vm.hle_inject_base + (state.backend_sema_offset & 0x00FFFFFFu32)
+        vm.write_u32(addr, data)
+        push_event(mut state, RsxEvent.LabelWrite { addr, value: data, raw: data })
+        return 0i32
+    }
+
+    // Context DMA handles for color targets / zeta
+    if method == NV4097_SET_CONTEXT_DMA_COLOR_A { state.surface_color_dma[0] = data; state.surface_dirty = true; return 0i32 }
+    if method == NV4097_SET_CONTEXT_DMA_COLOR_B { state.surface_color_dma[1] = data; state.surface_dirty = true; return 0i32 }
+    if method == NV4097_SET_CONTEXT_DMA_COLOR_C { state.surface_color_dma[2] = data; state.surface_dirty = true; return 0i32 }
+    if method == NV4097_SET_CONTEXT_DMA_COLOR_D { state.surface_color_dma[3] = data; state.surface_dirty = true; return 0i32 }
+    if method == NV4097_SET_CONTEXT_DMA_ZETA { state.surface_zeta_dma = data; state.surface_dirty = true; return 0i32 }
+
+    // Surface methods
+    if (method >= 0x0200u32 && method <= 0x023Cu32) || (method >= 0x0280u32 && method <= 0x028Cu32) {
+        return process_surface_method(mut state, method, data)
+    }
+
+    // Fragment textures: 0x1A00..0x1BFF
+    if method >= NV4097_SET_TEXTURE_OFFSET && method < NV4097_SET_TEXTURE_OFFSET + 16u32 * 0x20u32 {
+        return process_texture_method(mut state, method, data)
+    }
+
+    // Fragment texture CONTROL3: 0x1840..0x187C
+    if method >= NV4097_SET_TEXTURE_CONTROL3 && method < NV4097_SET_TEXTURE_CONTROL3 + 16u32 * 4u32 {
+        return process_texture_control3(mut state, method, data)
+    }
+
+    // Vertex textures: 0x0900..0x097C
+    if method >= NV4097_SET_VERTEX_TEXTURE_OFFSET && method < NV4097_SET_VERTEX_TEXTURE_OFFSET + 4u32 * 0x20u32 {
+        return process_vertex_texture_method(mut state, method, data)
+    }
+
+    // Vertex attributes: FORMAT 0x1740..0x177C, OFFSET 0x1680..0x16BC
+    if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT && method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 64u32) ||
+       (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET && method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 64u32) {
+        return process_vertex_attrib_method(mut state, method, data)
+    }
+
+    // Viewport offset / scale / bounds
+    if method >= NV4097_SET_VIEWPORT_OFFSET && method < NV4097_SET_VIEWPORT_OFFSET + 16u32 {
+        let lane = ((method - NV4097_SET_VIEWPORT_OFFSET) >> 2u32).to_u64()
+        state.viewport_offset[lane] = std.f32.from_bits(data)
+        state.viewport_dirty = true
+        return 0i32
+    }
+    if method >= NV4097_SET_VIEWPORT_SCALE && method < NV4097_SET_VIEWPORT_SCALE + 16u32 {
+        let lane = ((method - NV4097_SET_VIEWPORT_SCALE) >> 2u32).to_u64()
+        state.viewport_scale[lane] = std.f32.from_bits(data)
+        state.viewport_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_VIEWPORT_HORIZONTAL {
+        state.viewport_x = data & 0xFFFFu32
+        state.viewport_w = (data >> 16u32) & 0xFFFFu32
+        state.viewport_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_VIEWPORT_VERTICAL {
+        state.viewport_y = data & 0xFFFFu32
+        state.viewport_h = (data >> 16u32) & 0xFFFFu32
+        state.viewport_dirty = true
+        return 0i32
+    }
+
+    // Anti-aliasing, MRT color mask / blend
+    if method == NV4097_SET_ANTI_ALIASING_CONTROL {
+        state.aa_control = data
+        return 0i32
+    }
+    if method == NV4097_SET_COLOR_MASK_MRT {
+        state.color_mask_mrt = data
+        state.mrt_seen = state.mrt_seen | 1u32
+        state.color_mask_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_BLEND_ENABLE_MRT {
+        state.blend_enable_mrt = data
+        state.mrt_seen = state.mrt_seen | 2u32
+        state.blend_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_COLOR_MASK {
+        state.color_mask = data
+        state.color_mask_dirty = true
+        return 0i32
+    }
+
+    // Alpha test
+    if method == NV4097_SET_ALPHA_TEST_ENABLE { state.alpha_test_enable = data != 0u32; state.alpha_dirty = true; return 0i32 }
+    if method == NV4097_SET_ALPHA_FUNC { state.alpha_func = data; state.alpha_dirty = true; return 0i32 }
+    if method == NV4097_SET_ALPHA_REF { state.alpha_ref = data; state.alpha_dirty = true; return 0i32 }
+
+    // Clear
+    if method == NV4097_SET_COLOR_CLEAR_VALUE { state.color_clear_value = data; return 0i32 }
+    if method == NV4097_SET_ZSTENCIL_CLEAR_VALUE { state.zstencil_clear_value = data; return 0i32 }
+    if method == NV4097_CLEAR_SURFACE {
+        let depth = (state.zstencil_clear_value >> 8u32).to_f32() / 16777215.0f32
+        let stencil = (state.zstencil_clear_value & 0xFFu32).to_u8()
+        push_event(mut state, RsxEvent.Clear {
+            mask: data,
+            color: state.color_clear_value,
+            depth,
+            stencil,
+        })
+        return 0i32
+    }
+
+    // Blend
+    if method == NV4097_SET_BLEND_ENABLE { state.blend_enable = data != 0u32; state.blend_dirty = true; return 0i32 }
+    if method == NV4097_SET_BLEND_FUNC_SFACTOR { state.blend_sfactor = data; state.blend_dirty = true; return 0i32 }
+    if method == NV4097_SET_BLEND_FUNC_DFACTOR { state.blend_dfactor = data; state.blend_dirty = true; return 0i32 }
+    if method == NV4097_SET_BLEND_COLOR { state.blend_color = data; state.blend_dirty = true; return 0i32 }
+    if method == NV4097_SET_BLEND_EQUATION { state.blend_equation = data; state.blend_dirty = true; return 0i32 }
+
+    // Depth & depth range & depth bounds
+    if method == NV4097_SET_DEPTH_TEST_ENABLE { state.depth_test_enable = data != 0u32; state.depth_dirty = true; return 0i32 }
+    if method == NV4097_SET_DEPTH_FUNC { state.depth_func = data; state.depth_dirty = true; return 0i32 }
+    if method == NV4097_SET_DEPTH_MASK { state.depth_mask = data != 0u32; state.depth_dirty = true; return 0i32 }
+    if method == NV4097_SET_CLIP_MIN { state.clip_min = std.f32.from_bits(data); return 0i32 }
+    if method == NV4097_SET_CLIP_MAX { state.clip_max = std.f32.from_bits(data); return 0i32 }
+    if method == NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE { state.depth_bounds_enable = data != 0u32; state.depth_dirty = true; return 0i32 }
+    if method == NV4097_SET_DEPTH_BOUNDS_MIN { state.depth_bounds_min = std.f32.from_bits(data); state.depth_dirty = true; return 0i32 }
+    if method == NV4097_SET_DEPTH_BOUNDS_MAX { state.depth_bounds_max = std.f32.from_bits(data); state.depth_dirty = true; return 0i32 }
+
+    // Stencil (front & two-sided back)
+    if method == NV4097_SET_STENCIL_MASK { state.stencil_wmask = data; state.stencil_dirty = true; return 0i32 }
+    if method >= NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE && method <= NV4097_SET_BACK_STENCIL_OP_ZPASS {
+        match method {
+            0x0348 => { state.stencil2_enable = data != 0u32 },
+            0x034C => { state.bstencil_wmask = data },
+            0x0350 => { state.bstencil_func = data },
+            0x0354 => { state.bstencil_ref = data },
+            0x0358 => { state.bstencil_mask = data },
+            0x035C => { state.bstencil_op_fail = data },
+            0x0360 => { state.bstencil_op_zfail = data },
+            0x0364 => { state.bstencil_op_zpass = data },
+            _ => {},
+        }
+        state.stencil_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_STENCIL_TEST_ENABLE { state.stencil_test_enable = data != 0u32; state.stencil_dirty = true; return 0i32 }
+    if method == NV4097_SET_STENCIL_FUNC { state.stencil_func = data; state.stencil_dirty = true; return 0i32 }
+    if method == NV4097_SET_STENCIL_FUNC_REF { state.stencil_ref = data; state.stencil_dirty = true; return 0i32 }
+    if method == NV4097_SET_STENCIL_FUNC_MASK { state.stencil_mask = data; state.stencil_dirty = true; return 0i32 }
+    if method == NV4097_SET_STENCIL_OP_FAIL { state.stencil_op_fail = data; state.stencil_dirty = true; return 0i32 }
+    if method == NV4097_SET_STENCIL_OP_ZFAIL { state.stencil_op_zfail = data; state.stencil_dirty = true; return 0i32 }
+    if method == NV4097_SET_STENCIL_OP_ZPASS { state.stencil_op_zpass = data; state.stencil_dirty = true; return 0i32 }
+
+    // Culling
+    if method == NV4097_SET_CULL_FACE_ENABLE { state.cull_face_enable = data != 0u32; return 0i32 }
+    if method == NV4097_SET_CULL_FACE { state.cull_face = data; return 0i32 }
+    if method == NV4097_SET_FRONT_FACE { state.front_face = data; return 0i32 }
+
+    // Primitive restart
+    if method == NV4097_SET_RESTART_INDEX_ENABLE { state.restart_index_enable = data != 0u32; return 0i32 }
+    if method == NV4097_SET_RESTART_INDEX { state.restart_index = data; return 0i32 }
+
+    // Fog
+    if method == NV4097_SET_FOG_MODE { state.fog_mode = data; return 0i32 }
+    if method == NV4097_SET_FOG_PARAMS || method == NV4097_SET_FOG_PARAMS + 4u32 {
+        let lane = ((method - NV4097_SET_FOG_PARAMS) >> 2u32).to_u64()
+        state.fog_param[lane] = std.f32.from_bits(data)
+        return 0i32
+    }
+
+    // Shader programs
+    if method == NV4097_SET_SHADER_PROGRAM {
+        state.shader_program = data
+        state.fragment_program_addr = data & 0xFFFFFFFCu32
+        state.shader_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_SHADER_CONTROL {
+        state.shader_control = data
+        state.shader_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_TRANSFORM_PROGRAM_LOAD {
+        state.transform_program_load = data
+        state.vp_ucode_write = data * 16u32
+        state.shader_dirty = true
+        return 0i32
+    }
+    if method == NV4097_SET_TRANSFORM_PROGRAM_START {
+        if state.transform_program_start != data {
+            state.vp_dirty = true
+        }
+        state.transform_program_start = data
+        state.shader_dirty = true
+        return 0i32
+    }
+    if method >= NV4097_SET_TRANSFORM_PROGRAM && method < NV4097_SET_TRANSFORM_PROGRAM + 128u32 {
+        let w = state.vp_ucode_write.to_u64()
+        if w + 4u64 <= RSX_VP_UCODE_MAX_BYTES {
+            let b0 = data.to_u8()
+            let b1 = (data >> 8u32).to_u8()
+            let b2 = (data >> 16u32).to_u8()
+            let b3 = (data >> 24u32).to_u8()
+            let changed = state.vp_ucode[w] != b0 || state.vp_ucode[w + 1u64] != b1 ||
+                          state.vp_ucode[w + 2u64] != b2 || state.vp_ucode[w + 3u64] != b3 ||
+                          (w + 4u64 > state.vp_ucode_bytes.to_u64())
+            if changed {
+                state.vp_gen = state.vp_gen + 1u32
+            }
+            state.vp_ucode[w] = b0
+            state.vp_ucode[w + 1u64] = b1
+            state.vp_ucode[w + 2u64] = b2
+            state.vp_ucode[w + 3u64] = b3
+            let nw = (w + 4u64).to_u32()
+            state.vp_ucode_write = nw
+            if nw > state.vp_ucode_bytes {
+                state.vp_ucode_bytes = nw
+            }
+            state.vp_dirty = true
+        }
+        return 0i32
+    }
+    if method == NV4097_SET_VERTEX_ATTRIB_INPUT_MASK {
+        state.vertex_attrib_input_mask = data
+        return 0i32
+    }
+    if method == NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK {
+        state.vertex_attrib_output_mask = data
+        return 0i32
+    }
+
+    // Immediate / constant vertex attributes (2F, 4UB, 4F)
+    if method >= 0x1880u32 && method < 0x1880u32 + 128u32 {
+        let idx = ((method - 0x1880u32) >> 3u32).to_u64()
+        let lane = (((method - 0x1880u32) >> 2u32) & 1u32).to_u64()
+        state.vertex_data4f[idx][lane] = std.f32.from_bits(data)
+        if lane == 1u64 {
+            state.vertex_data4f[idx][2] = 0.0f32
+            state.vertex_data4f[idx][3] = 1.0f32
+        }
+        if idx == 0u64 && lane == 1u64 && state.in_begin_end {
+            imm_capture_vertex(mut state)
+        }
+        return 0i32
+    }
+    if method >= 0x1940u32 && method < 0x1940u32 + 64u32 {
+        let idx = ((method - 0x1940u32) >> 2u32).to_u64()
+        state.vertex_data4f[idx][0] = ((data >> 24u32) & 0xFFu32).to_f32() / 255.0f32
+        state.vertex_data4f[idx][1] = ((data >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+        state.vertex_data4f[idx][2] = ((data >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+        state.vertex_data4f[idx][3] = (data & 0xFFu32).to_f32() / 255.0f32
+        return 0i32
+    }
+    if method >= NV4097_SET_VERTEX_DATA4F_M && method < NV4097_SET_VERTEX_DATA4F_M + 256u32 {
+        let idx = ((method - NV4097_SET_VERTEX_DATA4F_M) >> 4u32).to_u64()
+        let lane = (((method - NV4097_SET_VERTEX_DATA4F_M) >> 2u32) & 3u32).to_u64()
+        state.vertex_data4f[idx][lane] = std.f32.from_bits(data)
+        if idx == 0u64 && lane == 3u64 && state.in_begin_end {
+            imm_capture_vertex(mut state)
+        }
+        return 0i32
+    }
+
+    // Transform constants
+    if method == NV4097_SET_TRANSFORM_CONSTANT_LOAD {
+        state.transform_constant_load = data
+        return 0i32
+    }
+    if method >= NV4097_SET_TRANSFORM_CONSTANT && method < NV4097_SET_TRANSFORM_CONSTANT + 256u32 {
+        let reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2u32
+        let slot = state.transform_constant_load + (reg_offset >> 2u32)
+        let lane = reg_offset & 3u32
+        if slot.to_u64() < RSX_MAX_VERTEX_CONSTANTS {
+            let f = std.f32.from_bits(data)
+            state.vertex_constants[slot.to_u64() * 4u64 + lane.to_u64()] = f
+            if !state.vertex_constants_dirty {
+                state.vertex_constants_lo = slot
+                state.vertex_constants_hi = slot
+                state.vertex_constants_dirty = true
+            } else {
+                if slot < state.vertex_constants_lo { state.vertex_constants_lo = slot }
+                if slot > state.vertex_constants_hi { state.vertex_constants_hi = slot }
+            }
+        }
+        return 0i32
+    }
+
+    // Inline vertex stream
+    if method == NV4097_INLINE_ARRAY {
+        if state.inline_data.len() + 4u64 <= RSX_INLINE_MAX_BYTES {
+            state.inline_data.push((data >> 24u32).to_u8())
+            state.inline_data.push((data >> 16u32).to_u8())
+            state.inline_data.push((data >> 8u32).to_u8())
+            state.inline_data.push(data.to_u8())
+        } else if state.inline_data.len() > 0u64 {
+            state.inline_data.clear()
+            state.inline_dropped = state.inline_dropped + 1u32
+        }
+        return 0i32
+    }
+
+    // Begin / End
+    if method == NV4097_SET_BEGIN_END {
+        if data != 0u32 {
+            state.primitive_type = data
+            state.in_begin_end = true
+            state.begin_epoch = state.begin_epoch + 1u32
+            state.frame_draws = state.frame_draws + 1u32
+            state.imm_count = 0u32
+            state.inline_data.clear()
+            flush_dirty_flags(mut state)
+            push_event(mut state, RsxEvent.Begin { primitive: data })
+        } else {
+            state.in_begin_end = false
+            if state.inline_data.len() > 0u64 {
+                push_event(mut state, RsxEvent.InlineArray {
+                    primitive: state.primitive_type,
+                    byte_len: state.inline_data.len().to_u32(),
+                })
+            }
+            if state.imm_count > 0u32 {
+                state.imm_active = true
+                push_event(mut state, RsxEvent.DrawArrays {
+                    primitive: state.primitive_type,
+                    first: 0u32,
+                    count: state.imm_count,
+                    imm_active: true,
+                })
+                state.imm_active = false
+                state.vertex_dirty = true
+            }
+            state.imm_count = 0u32
+            push_event(mut state, RsxEvent.End { primitive: state.primitive_type })
+        }
+        return 0i32
+    }
+
+    // Draw arrays / indexed
+    if method == NV4097_DRAW_ARRAYS {
+        let first = data & 0x00FFFFFFu32
+        let count = ((data >> 24u32) & 0xFFu32) + 1u32
+        frame_vert_account(mut state, count)
+        push_event(mut state, RsxEvent.DrawArrays {
+            primitive: state.primitive_type,
+            first,
+            count,
+            imm_active: false,
+        })
+        return 0i32
+    }
+    if method == NV4097_SET_INDEX_ARRAY_ADDRESS {
+        state.index_array_offset = data
+        return 0i32
+    }
+    if method == NV4097_SET_INDEX_ARRAY_DMA {
+        state.index_array_dma = data
+        return 0i32
+    }
+    if method == NV4097_DRAW_INDEX_ARRAY {
+        let first = data & 0x00FFFFFFu32
+        let count = ((data >> 24u32) & 0xFFu32) + 1u32
+        frame_vert_account(mut state, count)
+        push_event(mut state, RsxEvent.DrawIndexed {
+            primitive: state.primitive_type,
+            first,
+            count,
+            index_offset: state.index_array_offset,
+            index_dma: state.index_array_dma,
+        })
+        return 0i32
+    }
+
+    // Scissor
+    if method == NV4097_SET_SCISSOR_HORIZONTAL {
+        state.scissor_x = data & 0xFFFFu32
+        state.scissor_w = (data >> 16u32) & 0xFFFFu32
+        return 0i32
+    }
+    if method == NV4097_SET_SCISSOR_VERTICAL {
+        state.scissor_y = data & 0xFFFFu32
+        state.scissor_h = (data >> 16u32) & 0xFFFFu32
+        return 0i32
+    }
+
+    // NV406E_SET_REFERENCE
+    if method == NV406E_SET_REFERENCE {
+        state.last_reference = data
+        push_event(mut state, RsxEvent.Reference { value: data })
+        return 0i32
+    }
+
+    // Immediate flip head methods
+    if method == GCM_FLIP_HEAD_0 || method == GCM_FLIP_HEAD_1 {
+        push_event(mut state, RsxEvent.Flip { buffer_id: data & 7u32 })
+        return 0i32
+    }
+
+    -1i32
+}
+
+// ============================================================================
+// Fast Direct State-Packet Batch Handlers (GCM_TC_FAST / TC_VEC /
+// GCM_STATE_PACKET / GCM_STATE_PACKET2 / DCOAL)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn swizzle_be_u32x4(src_be: [u8], off: u64, sw32: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, off), sw32)
+}
+
+// Fast incrementing transform-constant packet upload (0x1EFC..0x1F7C).
+// Bulk-swaps big-endian guest words to host little-endian floats 4-wide using
+// std.simd.u8x16.swizzle and updates the dirty slot range once per packet.
+// Returns true if the packet was wholly consumed, false to fall back per-word.
+@inline
+@overflow(wrap)
+pub fn process_transform_constants_packet(mut state: RsxState, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
+    if count == 0u32 || (method & 3u32) != 0u32 {
+        return false
+    }
+    if method < NV4097_SET_TRANSFORM_CONSTANT_LOAD || method > 0x1F7Cu32 {
+        return false
+    }
+    if count - 1u32 > ((0x1F7Cu32 - method) >> 2u32) {
+        return false
+    }
+    let byte_len = count.to_u64() * 4u64
+    if src_off > src_be.len() || byte_len > src_be.len() - src_off {
+        return false
+    }
+
+    let i0: u32 = 0u32
+    let ld = state.transform_constant_load
+    if method == NV4097_SET_TRANSFORM_CONSTANT_LOAD {
+        ld = ps3_core.read_be_u32(src_be, src_off)
+        i0 = 1u32
+    }
+    // Fall back for u32 wrap-around edge case if load >= 512
+    if ld >= RSX_MAX_VERTEX_CONSTANTS.to_u32() {
+        return false
+    }
+    state.transform_constant_load = ld
+    if i0 >= count {
+        return true
+    }
+
+    let r0 = (method + i0 * 4u32 - NV4097_SET_TRANSFORM_CONSTANT) >> 2u32
+    let base = ld * 4u32 + r0
+    let max_floats = (RSX_MAX_VERTEX_CONSTANTS * 4u64).to_u32()
+    if base >= max_floats {
+        return true
+    }
+    let avail = count - i0
+    let room = max_floats - base
+    let n = if avail < room { avail } else { room }
+    if n == 0u32 {
+        return true
+    }
+
+    let sw32 = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let sp = src_off + i0.to_u64() * 4u64
+    let base_u = base.to_u64()
+    let dst = state.vertex_constants.items.slice_mut(0u64, RSX_MAX_VERTEX_CONSTANTS * 4u64)
+
+    let k: u32 = 0u32
+    while k + 4u32 <= n {
+        let swapped = swizzle_be_u32x4(src_be, sp + k.to_u64() * 4u64, sw32)
+        let b = std.simd.u8x16.to_array(swapped)
+        let w0 = b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32) | (b[3].to_u32() << 24u32)
+        let w1 = b[4].to_u32() | (b[5].to_u32() << 8u32) | (b[6].to_u32() << 16u32) | (b[7].to_u32() << 24u32)
+        let w2 = b[8].to_u32() | (b[9].to_u32() << 8u32) | (b[10].to_u32() << 16u32) | (b[11].to_u32() << 24u32)
+        let w3 = b[12].to_u32() | (b[13].to_u32() << 8u32) | (b[14].to_u32() << 16u32) | (b[15].to_u32() << 24u32)
+        let v = std.simd.f32x4.from_array([
+            std.f32.from_bits(w0),
+            std.f32.from_bits(w1),
+            std.f32.from_bits(w2),
+            std.f32.from_bits(w3),
+        ])
+        std.simd.f32x4.store_slice(v, mut dst, base_u + k.to_u64())
+        k = k + 4u32
+    }
+    while k < n {
+        let raw = ps3_core.read_be_u32(src_be, sp + k.to_u64() * 4u64)
+        dst[base_u + k.to_u64()] = std.f32.from_bits(raw)
+        k = k + 1u32
+    }
+
+    let s0 = base >> 2u32
+    let s1 = (base + n - 1u32) >> 2u32
+    if !state.vertex_constants_dirty {
+        state.vertex_constants_lo = s0
+        state.vertex_constants_hi = s1
+        state.vertex_constants_dirty = true
+    } else {
+        if s0 < state.vertex_constants_lo { state.vertex_constants_lo = s0 }
+        if s1 > state.vertex_constants_hi { state.vertex_constants_hi = s1 }
+    }
+    true
+}
+
+// Fast direct incrementing-packet handler for pure-assignment RSX state ranges:
+//   - SET_VERTEX_DATA_ARRAY_OFFSET  (0x1680..0x16BC)
+//   - SET_VERTEX_DATA_ARRAY_FORMAT  (0x1740..0x177C)
+//   - SET_TEXTURE_OFFSET..BORDER    (0x1A00..0x1BFC)
+//   - SET_TEXTURE_CONTROL3          (0x1840..0x187C)
+//   - SET_TRANSFORM_PROGRAM         (0x0B80..0x0BFC)
+// Updates dirty flags once per packet instead of per word while keeping
+// per-word vp_gen bump semantics 100% bit-exact.
+@inline
+@overflow(wrap)
+pub fn process_state_packet_fast(mut state: RsxState, method: u32, count: u32, src_be: [u8], src_off: u64) -> bool {
+    if count == 0u32 || (method & 3u32) != 0u32 {
+        return false
+    }
+    let byte_len = count.to_u64() * 4u64
+    if src_off > src_be.len() || byte_len > src_be.len() - src_off {
+        return false
+    }
+
+    // Vertex data array offsets: 0x1680..0x16BC
+    if method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
+       method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 64u32 {
+        let max_last = NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 60u32
+        if count - 1u32 > ((max_last - method) >> 2u32) {
+            return false
+        }
+        let idx0 = ((method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2u32).to_u64()
+        for i in 0u32..count {
+            let d = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
+            state.vertex_attribs[idx0 + i.to_u64()].offset = d
+        }
+        state.vertex_dirty = true
+        return true
+    }
+
+    // Vertex data array formats: 0x1740..0x177C
+    if method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
+       method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 64u32 {
+        let max_last = NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 60u32
+        if count - 1u32 > ((max_last - method) >> 2u32) {
+            return false
+        }
+        let idx0 = ((method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2u32).to_u64()
+        for i in 0u32..count {
+            let d = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
+            let idx = idx0 + i.to_u64()
+            let size = (d >> 4u32) & 0xFu32
+            state.vertex_attribs[idx].vtype = d & 0xFu32
+            state.vertex_attribs[idx].size = size
+            state.vertex_attribs[idx].stride = (d >> 8u32) & 0xFFu32
+            state.vertex_attribs[idx].frequency = (d >> 16u32) & 0xFFFFu32
+            state.vertex_attribs[idx].enabled = size != 0u32
+            state.vertex_attribs[idx].format = d
+        }
+        state.vertex_dirty = true
+        return true
+    }
+
+    // Fragment texture descriptors: 0x1A00..0x1BFC (16 units * 0x20 bytes)
+    if method >= NV4097_SET_TEXTURE_OFFSET &&
+       method < NV4097_SET_TEXTURE_OFFSET + 16u32 * 0x20u32 {
+        let max_last = NV4097_SET_TEXTURE_OFFSET + 16u32 * 0x20u32 - 4u32
+        if count - 1u32 > ((max_last - method) >> 2u32) {
+            return false
+        }
+        let base0 = method - NV4097_SET_TEXTURE_OFFSET
+        for i in 0u32..count {
+            let b = base0 + i * 4u32
+            let unit = (b >> 5u32).to_u64()
+            let reg = b & 0x1Fu32
+            let d = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
+            match reg {
+                0x00 => { state.textures[unit].offset = d },
+                0x04 => { state.textures[unit].format = d },
+                0x08 => { state.textures[unit].address = d },
+                0x0C => { state.textures[unit].control0 = d },
+                0x10 => { state.textures[unit].control1 = d },
+                0x14 => { state.textures[unit].filter = d },
+                0x18 => { state.textures[unit].image_rect = d },
+                0x1C => { state.textures[unit].border_color = d },
+                _ => {},
+            }
+            state.textures[unit].dirty = true
+        }
+        state.texture_dirty = true
+        return true
+    }
+
+    // Fragment texture CONTROL3: 0x1840..0x187C
+    if method >= NV4097_SET_TEXTURE_CONTROL3 &&
+       method < NV4097_SET_TEXTURE_CONTROL3 + 16u32 * 4u32 {
+        let max_last = NV4097_SET_TEXTURE_CONTROL3 + 16u32 * 4u32 - 4u32
+        if count - 1u32 > ((max_last - method) >> 2u32) {
+            return false
+        }
+        let unit0 = ((method - NV4097_SET_TEXTURE_CONTROL3) >> 2u32).to_u64()
+        for i in 0u32..count {
+            let unit = unit0 + i.to_u64()
+            state.textures[unit].control3 = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
+            state.textures[unit].dirty = true
+        }
+        state.texture_dirty = true
+        return true
+    }
+
+    // Transform program microcode upload: 0x0B80..0x0BFC
+    if method >= NV4097_SET_TRANSFORM_PROGRAM &&
+       method < NV4097_SET_TRANSFORM_PROGRAM + 128u32 {
+        let max_last = NV4097_SET_TRANSFORM_PROGRAM + 124u32
+        if count - 1u32 > ((max_last - method) >> 2u32) {
+            return false
+        }
+        let vp = state.vp_ucode.items.slice_mut(0u64, RSX_VP_UCODE_MAX_BYTES)
+        let w = state.vp_ucode_write.to_u64()
+        let vp_bytes = state.vp_ucode_bytes.to_u64()
+        let gen = state.vp_gen
+        let any_written = false
+        let sw32 = std.simd.u8x16.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let i: u32 = 0u32
+        while i + 4u32 <= count && w + 16u64 <= RSX_VP_UCODE_MAX_BYTES {
+            let swapped = swizzle_be_u32x4(src_be, src_off + i.to_u64() * 4u64, sw32)
+            let b = std.simd.u8x16.to_array(swapped)
+            for l in 0u64..4u64 {
+                let lw = w + l * 4u64
+                let lb = l * 4u64
+                let changed = vp[lw] != b[lb] || vp[lw + 1u64] != b[lb + 1u64] ||
+                              vp[lw + 2u64] != b[lb + 2u64] || vp[lw + 3u64] != b[lb + 3u64] ||
+                              (lw + 4u64 > vp_bytes)
+                if changed {
+                    gen = gen + 1u32
+                }
+                if lw + 4u64 > vp_bytes {
+                    vp_bytes = lw + 4u64
+                }
+            }
+            std.simd.u8x16.store(swapped, mut vp, w)
+            w = w + 16u64
+            i = i + 4u32
+            any_written = true
+        }
+        while i < count {
+            if w + 4u64 <= RSX_VP_UCODE_MAX_BYTES {
+                let d = ps3_core.read_be_u32(src_be, src_off + i.to_u64() * 4u64)
+                let b0 = d.to_u8()
+                let b1 = (d >> 8u32).to_u8()
+                let b2 = (d >> 16u32).to_u8()
+                let b3 = (d >> 24u32).to_u8()
+                let changed = vp[w] != b0 || vp[w + 1u64] != b1 ||
+                              vp[w + 2u64] != b2 || vp[w + 3u64] != b3 ||
+                              (w + 4u64 > vp_bytes)
+                if changed {
+                    gen = gen + 1u32
+                }
+                vp[w] = b0
+                vp[w + 1u64] = b1
+                vp[w + 2u64] = b2
+                vp[w + 3u64] = b3
+                w = w + 4u64
+                if w > vp_bytes {
+                    vp_bytes = w
+                }
+                any_written = true
+            }
+            i = i + 1u32
+        }
+        state.vp_gen = gen
+        state.vp_ucode_write = w.to_u32()
+        state.vp_ucode_bytes = vp_bytes.to_u32()
+        if any_written {
+            state.vp_dirty = true
+        }
+        return true
+    }
+
+    false
+}
+
+// Coalesce consecutive non-incrementing 256-index DRAW_INDEX_ARRAY words
+// (TRIANGLES only) into a single DrawIndexed event with identical accounting.
+// Returns the number of packet words consumed (> 1) when coalesced, or 0 to
+// fall back to single-word dispatch.
+@inline
+@overflow(wrap)
+pub fn coalesce_draw_index_packet(mut state: RsxState, count: u32, start_idx: u32, src_be: [u8], src_off: u64) -> u32 {
+    if state.primitive_type != RSX_PRIMITIVE_TRIANGLES {
+        return 0u32
+    }
+    if start_idx + 1u32 >= count {
+        return 0u32
+    }
+    let byte_len = count.to_u64() * 4u64
+    if src_off > src_be.len() || byte_len > src_be.len() - src_off {
+        return 0u32
+    }
+    let d0 = ps3_core.read_be_u32(src_be, src_off + start_idx.to_u64() * 4u64)
+    if ((d0 >> 24u32) & 0xFFu32) != 0xFFu32 {
+        return 0u32
+    }
+    let f0 = d0 & 0x00FFFFFFu32
+    let tot: u32 = 256u32
+    let lastc: u32 = 256u32
+    let j = start_idx
+    while j + 1u32 < count && lastc == 256u32 {
+        let d2 = ps3_core.read_be_u32(src_be, src_off + (j + 1u32).to_u64() * 4u64)
+        if (d2 & 0x00FFFFFFu32) != f0 + tot {
+            break
+        }
+        lastc = ((d2 >> 24u32) & 0xFFu32) + 1u32
+        tot = tot + lastc
+        j = j + 1u32
+    }
+    if j <= start_idx {
+        return 0u32
+    }
+    frame_vert_account(mut state, tot)
+    push_event(mut state, RsxEvent.DrawIndexed {
+        primitive: state.primitive_type,
+        first: f0,
+        count: tot,
+        index_offset: state.index_array_offset,
+        index_dma: state.index_array_dma,
+    })
+    j - start_idx + 1u32
+}
+
+// Process a flat slice of NV47xx command words (type 0 inc / type 2 non-inc).
+// Stops on jump/call/return; for full FIFO traversal with jump/call/ret,
+// use rsx_process_fifo in gcm_sys.blood.
+@overflow(wrap)
+pub fn rsx_process_command_buffer(mut state: RsxState, mut vm: ps3_vm.GuestVm, buf: [u32]) -> i32 {
+    let methods_processed: i32 = 0i32
+    let pos: u64 = 0u64
+    let count = buf.len()
+    while pos < count {
+        let header = buf[pos]
+        pos = pos + 1u64
+        let ptype = (header >> 29u32) & 7u32
+        if header == 0x00020000u32 {
+            break
+        }
+        if (header & 3u32) == 2u32 {
+            break
+        }
+        if ptype == 0u32 || ptype == 2u32 {
+            let method = ((header >> 2u32) & 0x7FFu32) << 2u32
+            let num_data = ((header >> 18u32) & 0x7FFu32).to_u64()
+            let increasing = ptype == 0u32
+            let i: u64 = 0u64
+            while i < num_data && pos < count {
+                let data = buf[pos]
+                pos = pos + 1u64
+                let m = if increasing { method + (i.to_u32() * 4u32) } else { method }
+                let _ = rsx_process_method(mut state, mut vm, m, data)
+                methods_processed = methods_processed + 1i32
+                i = i + 1u64
+            }
+        } else {
+            break
+        }
+    }
+    methods_processed
+}
+
+// ============================================================================
+// 2D Transfer Engines (NV3062 / NV308A / NV309E / NV3089)
+// ============================================================================
+
+@overflow(wrap)
+priv fn nv309e_swz_offset(x: u32, y: u32, l2w: u32, l2h: u32) -> u32 {
+    let n = if l2w < l2h { l2w } else { l2h }
+    let off: u32 = 0u32
+    for i in 0u32..n {
+        off = off | (((x >> i) & 1u32) << (2u32 * i)) | (((y >> i) & 1u32) << (2u32 * i + 1u32))
+    }
+    if l2w > l2h {
+        off = off | ((x >> n) << (2u32 * n))
+    } else if l2h > l2w {
+        off = off | ((y >> n) << (2u32 * n))
+    }
+    off
+}
+
+@overflow(wrap)
+pub fn nv3089_blit(mut rsx: RsxState, mut gcm: GcmState, mut vm: ps3_vm.GuestVm) {
+    let out_w = rsx.nv3089.out_sz & 0xFFFFu32
+    let out_h = rsx.nv3089.out_sz >> 16u32
+    let out_x = rsx.nv3089.out_pt & 0xFFFFu32
+    let out_y = rsx.nv3089.out_pt >> 16u32
+    let in_pitch = rsx.nv3089.in_fmt & 0xFFFFu32
+    let dst_pitch = rsx.gcm2d.pitch >> 16u32
+    if out_w == 0u32 || out_h == 0u32 || in_pitch == 0u32 || dst_pitch == 0u32 {
+        return
+    }
+    let f = rsx.nv3089.fmt & 0xFFu32
+    let l2w = (rsx.nv309e.fmt >> 16u32) & 0xFFu32
+    let l2h = (rsx.nv309e.fmt >> 24u32) & 0xFFu32
+    if f == 3u32 && rsx.nv309e.active && rsx.nv309e.offset != 0u32 &&
+       (1u32 << l2w) == out_w && (1u32 << l2h) == out_h {
+        let sl = rsx.nv3089.src_dma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER
+        let src2 = gcm.resolve_located(sl, rsx.nv3089.in_off)
+        let dst2 = gcm.resolve_located(true, rsx.nv309e.offset)
+        let u0b = (rsx.nv3089.in_uv & 0xFFFFu32).to_u64()
+        let v0b = (rsx.nv3089.in_uv >> 16u32).to_u64()
+        for y in 0u32..out_h {
+            let sv = (v0b << 8u64) + y.to_u64() * rsx.nv3089.dt_dy.to_u64()
+            let sy = (sv >> 20u64).to_u32()
+            for x in 0u32..out_w {
+                let su = (u0b << 8u64) + x.to_u64() * rsx.nv3089.ds_dx.to_u64()
+                let sx = (su >> 20u64).to_u32()
+                let s_ea = src2 + sy * in_pitch + sx * 4u32
+                let d_ea = dst2 + nv309e_swz_offset(x, y, l2w, l2h) * 4u32
+                vm.write_u32(d_ea, vm.read_u32(s_ea))
+            }
+        }
+        return
+    }
+    if f != 3u32 && f != 7u32 && f != 8u32 && f != 0xDu32 {
+        return
+    }
+    let src_local = rsx.nv3089.src_dma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER
+    let dst_local = rsx.gcm2d.dst_dma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER
+    let src = gcm.resolve_located(src_local, rsx.nv3089.in_off)
+    let dst = gcm.resolve_located(dst_local, rsx.gcm2d.dst_offset)
+    let u0 = (rsx.nv3089.in_uv & 0xFFFFu32).to_u64()
+    let v0 = (rsx.nv3089.in_uv >> 16u32).to_u64()
+    let cx0 = rsx.nv3089.clip_pt & 0xFFFFu32
+    let cy0 = rsx.nv3089.clip_pt >> 16u32
+    let cw = rsx.nv3089.clip_sz & 0xFFFFu32
+    let ch = rsx.nv3089.clip_sz >> 16u32
+    let cx1 = if cw != 0u32 { cx0 + cw } else { 0xFFFFFFFFu32 }
+    let cy1 = if ch != 0u32 { cy0 + ch } else { 0xFFFFFFFFu32 }
+    let sbpp: u32 = if f == 7u32 { 2u32 } else if f == 8u32 { 1u32 } else { 4u32 }
+    let dbpp: u32 = if rsx.gcm2d.color_fmt == 4u32 { 2u32 } else if rsx.gcm2d.color_fmt == 1u32 { 1u32 } else { 4u32 }
+    let bpp = if sbpp == dbpp { sbpp } else { 4u32 }
+    for y in 0u32..out_h {
+        let dy = out_y + y
+        if dy < cy0 || dy >= cy1 { continue }
+        let sv = (v0 << 8u64) + y.to_u64() * rsx.nv3089.dt_dy.to_u64()
+        let sy = (sv >> 20u64).to_u32()
+        for x in 0u32..out_w {
+            let dx = out_x + x
+            if dx < cx0 || dx >= cx1 { continue }
+            let su = (u0 << 8u64) + x.to_u64() * rsx.nv3089.ds_dx.to_u64()
+            let sx = (su >> 20u64).to_u32()
+            let s_ea = src + sy * in_pitch + sx * bpp
+            let d_ea = dst + dy * dst_pitch + dx * bpp
+            if bpp == 4u32 {
+                vm.write_u32(d_ea, vm.read_u32(s_ea))
+            } else if bpp == 2u32 {
+                vm.write_u16(d_ea, vm.read_u16(s_ea))
+            } else {
+                vm.write_u8(d_ea, vm.read_u8(s_ea))
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn gcm_2d_method(mut rsx: RsxState, mut gcm: GcmState, mut vm: ps3_vm.GuestVm, subch: u32, method: u32, data: u32) {
+    if subch == 2u32 || subch == 3u32 {
+        match method {
+            0x0184 => { rsx.gcm2d.dst_dma = data },
+            0x0188 => { rsx.gcm2d.dst_dma = data },
+            0x0300 => { rsx.gcm2d.color_fmt = data },
+            0x0304 => { rsx.gcm2d.pitch = data },
+            0x030C => { rsx.gcm2d.dst_offset = data },
+            _ => {},
+        }
+        return
+    }
+    if subch == 4u32 || subch == 5u32 {
+        if method == 0x0300u32 {
+            rsx.nv309e.fmt = data
+            rsx.nv309e.active = true
+            rsx.nv309e.subch = subch.to_i32()
+            return
+        }
+        if method == 0x0304u32 && rsx.nv309e.active && rsx.nv309e.subch == subch.to_i32() {
+            rsx.nv309e.offset = data
+            return
+        }
+        match method {
+            0x0304 => { rsx.gcm2d.point = data; return },
+            0x0308 => { rsx.gcm2d.size_out = data; return },
+            0x030C => { return },
+            _ => {},
+        }
+        if method >= 0x0400u32 && method <= 0x07FCu32 {
+            let idx = (method - 0x0400u32) >> 2u32
+            let px = (rsx.gcm2d.point & 0xFFFFu32) + idx
+            let py = rsx.gcm2d.point >> 16u32
+            let dst_pitch = rsx.gcm2d.pitch >> 16u32
+            let local = rsx.gcm2d.dst_dma != CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER
+            let base = gcm.resolve_located(local, rsx.gcm2d.dst_offset)
+            vm.write_u32(base + py * dst_pitch + px * 4u32, data)
+            return
+        }
+        return
+    }
+    if subch == 6u32 || subch == 7u32 {
+        match method {
+            0x0184 => { rsx.nv3089.src_dma = data },
+            0x0198 => { rsx.nv3089.dst_surf = data },
+            0x0300 => { rsx.nv3089.fmt = data },
+            0x0304 => { rsx.nv3089.op = data },
+            0x0308 => { rsx.nv3089.clip_pt = data },
+            0x030C => { rsx.nv3089.clip_sz = data },
+            0x0310 => { rsx.nv3089.out_pt = data },
+            0x0314 => { rsx.nv3089.out_sz = data },
+            0x0318 => { rsx.nv3089.ds_dx = data },
+            0x031C => { rsx.nv3089.dt_dy = data },
+            0x0400 => { rsx.nv3089.in_sz = data },
+            0x0404 => { rsx.nv3089.in_fmt = data },
+            0x0408 => { rsx.nv3089.in_off = data },
+            0x040C => {
+                rsx.nv3089.in_uv = data
+                nv3089_blit(mut rsx, mut gcm, mut vm)
+            },
+            _ => {},
+        }
+    }
+}

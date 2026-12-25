@@ -1,0 +1,970 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// NV40 Fragment Program (FP) 128-bit Instruction Decoder & Hashing
+//
+// Faithful pure-Blood port of ps3recomp/libs/video/rsx_fp_decompiler.{h,c}.
+// Guest memory words are big-endian with 16-bit halfwords swapped; fp_read_word
+// restores host instruction word order.
+// ============================================================================
+
+pub const FP_MAX_INLINE_CONSTANTS: u32 = 2048u32
+pub const FP_MAX_TEMPS: u32 = 48u32
+pub const FP_MAX_COLOR_TARGETS: u32 = 4u32
+pub const FP_MAX_TEX_UNITS: u32 = 16u32
+pub const FP_MAX_BLOCKS: u32 = 32u32
+
+// SHADER_CONTROL flags (NV4097_SET_SHADER_CONTROL reg 0x1D60)
+pub const FP_CTRL_AUTO: u32 = 0xFFFFFFFFu32
+pub const FP_CTRL_32BIT_EXPORTS: u32 = 0x40u32
+pub const FP_CTRL_DEPTH_EXPORT: u32 = 0x0Eu32
+
+// DWORD 0 (OPDEST) bitfields
+pub const FP_END: u32 = 1u32
+pub const FP_OUT_REG_SHIFT: u32 = 1u32
+pub const FP_OUT_REG_MASK: u32 = 63u32 << 1u32
+pub const FP_OUT_HALF: u32 = 1u32 << 7u32
+pub const FP_COND_WRITE: u32 = 1u32 << 8u32
+pub const FP_OUT_MASK_SHIFT: u32 = 9u32
+pub const FP_INPUT_SRC_SHIFT: u32 = 13u32
+pub const FP_INPUT_SRC_MASK: u32 = 15u32 << 13u32
+pub const FP_TEX_UNIT_SHIFT: u32 = 17u32
+pub const FP_TEX_UNIT_MASK: u32 = 15u32 << 17u32
+pub const FP_PRECISION_SHIFT: u32 = 22u32
+pub const FP_PRECISION_MASK: u32 = 3u32 << 22u32
+pub const FP_OPCODE_SHIFT: u32 = 24u32
+pub const FP_OPCODE_MASK: u32 = 0x3Fu32 << 24u32
+pub const FP_OUT_NONE: u32 = 1u32 << 30u32
+pub const FP_OUT_SAT: u32 = 1u32 << 31u32
+
+// DWORD 1/2/3 (SRC0/1/2) bitfields
+pub const FP_REG_TYPE_MASK: u32 = 3u32
+pub const FP_REG_TYPE_TEMP: u32 = 0u32
+pub const FP_REG_TYPE_INPUT: u32 = 1u32
+pub const FP_REG_TYPE_CONST: u32 = 2u32
+pub const FP_SRC_REG_SHIFT: u32 = 2u32
+pub const FP_SRC_REG_MASK: u32 = 63u32 << 2u32
+pub const FP_SRC_HALF: u32 = 1u32 << 8u32
+pub const FP_SRC_SWZ_SHIFT: u32 = 9u32
+pub const FP_SRC_NEGATE: u32 = 1u32 << 17u32
+pub const FP_SRC0_ABS: u32 = 1u32 << 29u32
+pub const FP_SRC1_ABS: u32 = 1u32 << 18u32
+pub const FP_RES_SCALE_SHIFT: u32 = 28u32
+pub const FP_BRANCH: u32 = 1u32 << 31u32
+
+// Execution condition / CC fields (DWORD 1)
+pub const FP_EXEC_IF_LT: u32 = 1u32 << 18u32
+pub const FP_EXEC_IF_EQ: u32 = 1u32 << 19u32
+pub const FP_EXEC_IF_GR: u32 = 1u32 << 20u32
+pub const FP_COND_SWZ_SHIFT: u32 = 21u32
+pub const FP_COND_MOD_REG: u32 = 1u32 << 30u32
+pub const FP_COND_REG: u32 = 1u32 << 31u32
+
+// Interpolated input sources (OPDEST.INPUT_SRC)
+pub const FP_INPUT_WPOS: u32 = 0x0u32
+pub const FP_INPUT_COL0: u32 = 0x1u32
+pub const FP_INPUT_COL1: u32 = 0x2u32
+pub const FP_INPUT_FOGC: u32 = 0x3u32
+pub const FP_INPUT_TC0: u32 = 0x4u32
+pub const FP_INPUT_TC7: u32 = 0xBu32
+pub const FP_INPUT_FACING: u32 = 0xEu32
+
+// NV40 Fragment Program opcodes (6-bit)
+pub const FP_OP_NOP: u32 = 0x00u32
+pub const FP_OP_MOV: u32 = 0x01u32
+pub const FP_OP_MUL: u32 = 0x02u32
+pub const FP_OP_ADD: u32 = 0x03u32
+pub const FP_OP_MAD: u32 = 0x04u32
+pub const FP_OP_DP3: u32 = 0x05u32
+pub const FP_OP_DP4: u32 = 0x06u32
+pub const FP_OP_DST: u32 = 0x07u32
+pub const FP_OP_MIN: u32 = 0x08u32
+pub const FP_OP_MAX: u32 = 0x09u32
+pub const FP_OP_SLT: u32 = 0x0Au32
+pub const FP_OP_SGE: u32 = 0x0Bu32
+pub const FP_OP_SLE: u32 = 0x0Cu32
+pub const FP_OP_SGT: u32 = 0x0Du32
+pub const FP_OP_SNE: u32 = 0x0Eu32
+pub const FP_OP_SEQ: u32 = 0x0Fu32
+pub const FP_OP_FRC: u32 = 0x10u32
+pub const FP_OP_FLR: u32 = 0x11u32
+pub const FP_OP_KIL: u32 = 0x12u32
+pub const FP_OP_PK4B: u32 = 0x13u32
+pub const FP_OP_UP4B: u32 = 0x14u32
+pub const FP_OP_DDX: u32 = 0x15u32
+pub const FP_OP_DDY: u32 = 0x16u32
+pub const FP_OP_TEX: u32 = 0x17u32
+pub const FP_OP_TXP: u32 = 0x18u32
+pub const FP_OP_TXD: u32 = 0x19u32
+pub const FP_OP_RCP: u32 = 0x1Au32
+pub const FP_OP_RSQ: u32 = 0x1Bu32
+pub const FP_OP_EX2: u32 = 0x1Cu32
+pub const FP_OP_LG2: u32 = 0x1Du32
+pub const FP_OP_LIT: u32 = 0x1Eu32
+pub const FP_OP_LRP: u32 = 0x1Fu32
+pub const FP_OP_STR: u32 = 0x20u32
+pub const FP_OP_SFL: u32 = 0x21u32
+pub const FP_OP_COS: u32 = 0x22u32
+pub const FP_OP_SIN: u32 = 0x23u32
+pub const FP_OP_PK2H: u32 = 0x24u32
+pub const FP_OP_UP2H: u32 = 0x25u32
+pub const FP_OP_POW: u32 = 0x26u32
+pub const FP_OP_PK4UB: u32 = 0x27u32
+pub const FP_OP_UP4UB: u32 = 0x28u32
+pub const FP_OP_PK2US: u32 = 0x29u32
+pub const FP_OP_UP2US: u32 = 0x2Au32
+pub const FP_OP_BEM: u32 = 0x2Bu32
+pub const FP_OP_PKG: u32 = 0x2Cu32
+pub const FP_OP_UPG: u32 = 0x2Du32
+pub const FP_OP_DP2A: u32 = 0x2Eu32
+pub const FP_OP_TXL: u32 = 0x2Fu32
+pub const FP_OP_TXB: u32 = 0x31u32
+pub const FP_OP_RFL: u32 = 0x36u32
+pub const FP_OP_DP2: u32 = 0x38u32
+pub const FP_OP_NRM: u32 = 0x39u32
+pub const FP_OP_DIV: u32 = 0x3Au32
+pub const FP_OP_DIVSQ: u32 = 0x3Bu32
+pub const FP_OP_LIF: u32 = 0x3Cu32
+pub const FP_OP_FENCT: u32 = 0x3Du32
+pub const FP_OP_FENCB: u32 = 0x3Eu32
+
+// Aliases matching NV40 / RPCS3 naming
+pub const FP_OP_PK4: u32 = FP_OP_PK4B
+pub const FP_OP_UP4: u32 = FP_OP_UP4B
+pub const FP_OP_PK2: u32 = FP_OP_PK2H
+pub const FP_OP_UP2: u32 = FP_OP_UP2H
+pub const FP_OP_PKB: u32 = FP_OP_PK4UB
+pub const FP_OP_UPB: u32 = FP_OP_UP4UB
+pub const FP_OP_PK16: u32 = FP_OP_PK2US
+pub const FP_OP_UP16: u32 = FP_OP_UP2US
+
+// Branch opcodes (when DWORD2 bit 31 FP_BRANCH is set)
+pub const FP_BR_BRK: u32 = 0x00u32
+pub const FP_BR_CAL: u32 = 0x01u32
+pub const FP_BR_IFE: u32 = 0x02u32
+pub const FP_BR_LOOP: u32 = 0x03u32
+pub const FP_BR_REP: u32 = 0x04u32
+pub const FP_BR_RET: u32 = 0x05u32
+
+pub fn fp_opcode_name(op: u32) -> str {
+    match op {
+        0x00 => "NOP",
+        0x01 => "MOV",
+        0x02 => "MUL",
+        0x03 => "ADD",
+        0x04 => "MAD",
+        0x05 => "DP3",
+        0x06 => "DP4",
+        0x07 => "DST",
+        0x08 => "MIN",
+        0x09 => "MAX",
+        0x0A => "SLT",
+        0x0B => "SGE",
+        0x0C => "SLE",
+        0x0D => "SGT",
+        0x0E => "SNE",
+        0x0F => "SEQ",
+        0x10 => "FRC",
+        0x11 => "FLR",
+        0x12 => "KIL",
+        0x13 => "PK4B",
+        0x14 => "UP4B",
+        0x15 => "DDX",
+        0x16 => "DDY",
+        0x17 => "TEX",
+        0x18 => "TXP",
+        0x19 => "TXD",
+        0x1A => "RCP",
+        0x1B => "RSQ",
+        0x1C => "EX2",
+        0x1D => "LG2",
+        0x1E => "LIT",
+        0x1F => "LRP",
+        0x20 => "STR",
+        0x21 => "SFL",
+        0x22 => "COS",
+        0x23 => "SIN",
+        0x24 => "PK2H",
+        0x25 => "UP2H",
+        0x26 => "POW",
+        0x27 => "PK4UB",
+        0x28 => "UP4UB",
+        0x29 => "PK2US",
+        0x2A => "UP2US",
+        0x2B => "BEM",
+        0x2C => "PKG",
+        0x2D => "UPG",
+        0x2E => "DP2A",
+        0x2F => "TXL",
+        0x31 => "TXB",
+        0x36 => "RFL",
+        0x38 => "DP2",
+        0x39 => "NRM",
+        0x3A => "DIV",
+        0x3B => "DIVSQ",
+        0x3C => "LIF",
+        0x3D => "FENCT",
+        0x3E => "FENCB",
+        _ => "?",
+    }
+}
+
+pub fn fp_branch_name(op: u32) -> str {
+    match op {
+        0x00 => "BRK",
+        0x01 => "CAL",
+        0x02 => "IFE",
+        0x03 => "LOOP",
+        0x04 => "REP",
+        0x05 => "RET",
+        _ => "?",
+    }
+}
+
+@inline
+pub fn fp_export_reg(half: bool, target: u32) -> u32 {
+    if !half {
+        match target {
+            0 => 0u32,
+            1 => 2u32,
+            2 => 3u32,
+            _ => 4u32,
+        }
+    } else {
+        match target {
+            0 => 0u32,
+            1 => 4u32,
+            2 => 6u32,
+            _ => 8u32,
+        }
+    }
+}
+
+@inline
+pub fn fp_export_target(reg_idx: u32, half: bool) -> i32 {
+    if !half {
+        match reg_idx {
+            0 => 0,
+            2 => 1,
+            3 => 2,
+            4 => 3,
+            _ => -1,
+        }
+    } else {
+        match reg_idx {
+            0 => 0,
+            4 => 1,
+            6 => 2,
+            8 => 3,
+            _ => -1,
+        }
+    }
+}
+
+@inline
+pub fn fp_scale_factor(res_scale: u32) -> f32 {
+    match res_scale & 7u32 {
+        1 => 2.0f32,
+        2 => 4.0f32,
+        3 => 8.0f32,
+        5 => 0.5f32,
+        6 => 0.25f32,
+        7 => 0.125f32,
+        _ => 1.0f32,
+    }
+}
+
+pub fn fp_scale_suffix(res_scale: u32) -> str {
+    match res_scale & 7u32 {
+        1 => " * 2.0",
+        2 => " * 4.0",
+        3 => " * 8.0",
+        5 => " / 2.0",
+        6 => " / 4.0",
+        7 => " / 8.0",
+        _ => "",
+    }
+}
+
+// Read one FP word from PS3 guest memory: big-endian u32 followed by 16-bit half-word swap.
+@inline
+@overflow(wrap)
+pub fn fp_read_word(b: [u8], at: u64) -> u32 {
+    let be = ps3_core.read_be_u32(b, at)
+    (be << 16u32) | (be >> 16u32)
+}
+
+// Write one host-order FP word into PS3 guest memory format (16-bit half-word swap + big-endian).
+@inline
+@overflow(wrap)
+pub fn fp_write_word(mut b: [u8], at: u64, host_word: u32) {
+    let be = (host_word << 16u32) | (host_word >> 16u32)
+    ps3_core.write_be_u32(mut b, at, be)
+}
+
+// Sanitize inline FP constant word: returns (word, was_nonfinite).
+@inline
+pub fn fp_sanitize_constant_word(w: u32) -> (u32, bool) {
+    let f = std.f32.from_bits(w)
+    if f == f && f <= 3.0e38f32 && f >= -3.0e38f32 {
+        (w, false)
+    } else {
+        (0u32, true)
+    }
+}
+
+@inline
+pub fn fp_has_const_word(w1: u32, w2: u32, w3: u32) -> bool {
+    (w1 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST ||
+    (w2 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST ||
+    (w3 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_fnv1a_32_feed16(h: u32, b: [u8], at: u64) -> u32 {
+    let acc = h
+    for i in 0u64..16u64 {
+        acc = (acc ^ b[at + i].to_u32()) * FNV1A_32_PRIME
+    }
+    acc
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_fnv1a_64_feed16(h: u64, b: [u8], at: u64) -> u64 {
+    let acc = h
+    for i in 0u64..16u64 {
+        acc = (acc ^ b[at + i].to_u64()) * FNV1A_64_PRIME
+    }
+    acc
+}
+
+@derive(Copy, Eq)
+pub struct FpScanMeta {
+    pub code_hash: u32 = 0u32
+    pub full_hash: u32 = 0u32
+    pub const_count: u32 = 0u32
+    pub tex_mask: u32 = 0u32
+    pub used_bytes: u32 = 0u32
+    pub insn_count: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct FpSrc {
+    pub reg_type: u32 = 0u32
+    pub index: u32 = 0u32
+    pub half: bool = false
+    pub swz_x: u32 = 0u32
+    pub swz_y: u32 = 1u32
+    pub swz_z: u32 = 2u32
+    pub swz_w: u32 = 3u32
+    pub negate: bool = false
+    pub abs: bool = false
+}
+
+@derive(Copy)
+pub struct FpInstr {
+    pub byte_off: u32 = 0u32
+    pub next_off: u32 = 0u32
+    pub w0: u32 = 0u32
+    pub w1: u32 = 0u32
+    pub w2: u32 = 0u32
+    pub w3: u32 = 0u32
+    pub opcode: u32 = 0u32
+    pub dst_idx: u32 = 0u32
+    pub dst_half: bool = false
+    pub out_none: bool = false
+    pub saturate: bool = false
+    pub set_cond: bool = false
+    pub mask_x: bool = false
+    pub mask_y: bool = false
+    pub mask_z: bool = false
+    pub mask_w: bool = false
+    pub input_src: u32 = 0u32
+    pub tex_unit: u32 = 0u32
+    pub precision: u32 = 0u32
+    pub is_branch: bool = false
+    pub is_end: bool = false
+    pub exec_lt: bool = true
+    pub exec_eq: bool = true
+    pub exec_gr: bool = true
+    pub cc_read: u32 = 0u32
+    pub cc_write: u32 = 0u32
+    pub cond_swz_x: u32 = 0u32
+    pub cond_swz_y: u32 = 1u32
+    pub cond_swz_z: u32 = 2u32
+    pub cond_swz_w: u32 = 3u32
+    pub res_scale: u32 = 0u32
+    pub src0: FpSrc = FpSrc {}
+    pub src1: FpSrc = FpSrc {}
+    pub src2: FpSrc = FpSrc {}
+    pub has_const: bool = false
+    pub const_slot: u32 = 0u32
+    pub const_val: Vec4 = Vec4 {}
+    pub else_off: u32 = 0u32
+    pub end_off: u32 = 0u32
+    pub loop_init: u32 = 0u32
+    pub loop_end: u32 = 0u32
+    pub loop_inc: u32 = 1u32
+}
+
+pub struct FpConstantBlock {
+    pub values: Vec<[u32; 4]>
+    pub floats: Vec<Vec4>
+    pub nonfinite_count: u64 = 0u64
+}
+
+pub struct FpProgram {
+    pub instrs: Vec<FpInstr>
+    pub constants: Vec<Vec4>
+    pub nonfinite_constants: u64 = 0u64
+    pub ctrl: u32 = 0xFFFFFFFFu32
+    pub half_exports: bool = false
+    pub target_count: u32 = 1u32
+    pub writes_r1: bool = false
+    pub depth_out: bool = false
+    pub tex_mask: u32 = 0u32
+    pub has_branch: bool = false
+    pub program_bytes: u32 = 0u32
+    pub structural_hash: u64 = 0u64
+}
+
+@inline
+@overflow(wrap)
+pub fn fp_decode_src(w: u32, abs_bit: bool) -> FpSrc {
+    FpSrc {
+        reg_type: w & FP_REG_TYPE_MASK,
+        index: (w & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT,
+        half: (w & FP_SRC_HALF) != 0u32,
+        swz_x: (w >> (FP_SRC_SWZ_SHIFT + 0u32)) & 3u32,
+        swz_y: (w >> (FP_SRC_SWZ_SHIFT + 2u32)) & 3u32,
+        swz_z: (w >> (FP_SRC_SWZ_SHIFT + 4u32)) & 3u32,
+        swz_w: (w >> (FP_SRC_SWZ_SHIFT + 6u32)) & 3u32,
+        negate: (w & FP_SRC_NEGATE) != 0u32,
+        abs: abs_bit,
+    }
+}
+
+@inline
+pub fn fp_effective_mask(ins: FpInstr) -> (bool, bool, bool, bool) {
+    if !ins.mask_x && !ins.mask_y && !ins.mask_z && !ins.mask_w {
+        (true, true, true, true)
+    } else {
+        (ins.mask_x, ins.mask_y, ins.mask_z, ins.mask_w)
+    }
+}
+
+@inline
+pub fn fp_instr_is_uncond(ins: FpInstr) -> bool {
+    ins.exec_lt && ins.exec_eq && ins.exec_gr
+}
+
+@inline
+pub fn fp_instr_is_never(ins: FpInstr) -> bool {
+    !ins.exec_lt && !ins.exec_eq && !ins.exec_gr
+}
+
+pub fn fp_instr_cmp_op(ins: FpInstr) -> str {
+    if ins.exec_gr && ins.exec_eq {
+        ">="
+    } else if ins.exec_lt && ins.exec_eq {
+        "<="
+    } else if ins.exec_gr && ins.exec_lt {
+        "!="
+    } else if ins.exec_gr {
+        ">"
+    } else if ins.exec_lt {
+        "<"
+    } else {
+        "=="
+    }
+}
+
+@inline
+pub fn fp_instr_cond_bits(ins: FpInstr) -> u32 {
+    let b: u32 = 0u32
+    if ins.exec_lt { b |= 1u32 }
+    if ins.exec_eq { b |= 2u32 }
+    if ins.exec_gr { b |= 4u32 }
+    b
+}
+
+@inline
+pub fn fp_instr_cond_swz(ins: FpInstr, lane: u32) -> u32 {
+    match lane & 3u32 {
+        0 => ins.cond_swz_x,
+        1 => ins.cond_swz_y,
+        2 => ins.cond_swz_z,
+        _ => ins.cond_swz_w,
+    }
+}
+
+pub fn fp_program_size(ucode: [u8]) -> u32 {
+    let off: u64 = 0u64
+    while off + 16u64 <= ucode.len() {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        off += 16u64
+        if fp_has_const_word(w1, w2, w3) {
+            if off + 16u64 <= ucode.len() {
+                off += 16u64
+            }
+        }
+        if (w0 & FP_END) != 0u32 {
+            return off.to_u32()
+        }
+    }
+    0u32
+}
+
+@overflow(wrap)
+pub fn fp_texture_mask(ucode: [u8]) -> u32 {
+    let mask: u32 = 0u32
+    let off: u64 = 0u64
+    while off + 16u64 <= ucode.len() {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+        if (w2 & FP_BRANCH) != 0u32 {
+            return 0xFFFFu32
+        }
+        if op == FP_OP_TEX || op == FP_OP_TXP || op == FP_OP_TXD || op == FP_OP_TXL || op == FP_OP_TXB {
+            let unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+            mask |= 1u32 << unit
+        }
+        off += 16u64
+        if fp_has_const_word(w1, w2, w3) {
+            if off + 16u64 > ucode.len() {
+                return 0xFFFFu32
+            }
+            off += 16u64
+        }
+        if (w0 & FP_END) != 0u32 {
+            return mask
+        }
+    }
+    0xFFFFu32
+}
+
+pub fn fp_collect_constants(ucode: [u8]) -> Result<FpConstantBlock, str> {
+    let est_consts = ucode.len() / 32u64
+    let cap_consts = if est_consts > FP_MAX_INLINE_CONSTANTS.to_u64() { FP_MAX_INLINE_CONSTANTS.to_u64() } else { est_consts }
+    let values: Vec<[u32; 4]> = Vec.with_capacity(cap_consts)
+    let floats: Vec<Vec4> = Vec.with_capacity(cap_consts)
+    let nonfinite_count: u64 = 0u64
+    let off: u64 = 0u64
+    while off + 16u64 <= ucode.len() {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        off += 16u64
+        if fp_has_const_word(w1, w2, w3) {
+            if off + 16u64 > ucode.len() || values.len() >= FP_MAX_INLINE_CONSTANTS.to_u64() {
+                return .Err("FP inline constant truncated or exceeded limit")
+            }
+            let (c0, nf0) = fp_sanitize_constant_word(fp_read_word(ucode, off))
+            let (c1, nf1) = fp_sanitize_constant_word(fp_read_word(ucode, off + 4u64))
+            let (c2, nf2) = fp_sanitize_constant_word(fp_read_word(ucode, off + 8u64))
+            let (c3, nf3) = fp_sanitize_constant_word(fp_read_word(ucode, off + 12u64))
+            if nf0 { nonfinite_count += 1u64 }
+            if nf1 { nonfinite_count += 1u64 }
+            if nf2 { nonfinite_count += 1u64 }
+            if nf3 { nonfinite_count += 1u64 }
+            values.push([c0, c1, c2, c3])
+            floats.push(Vec4.new(
+                std.f32.from_bits(c0),
+                std.f32.from_bits(c1),
+                std.f32.from_bits(c2),
+                std.f32.from_bits(c3),
+            ))
+            off += 16u64
+        }
+        if (w0 & FP_END) != 0u32 {
+            return .Ok(FpConstantBlock { values, floats, nonfinite_count })
+        }
+    }
+    .Err("FP program is not terminated with FP_END")
+}
+
+// Per-draw constant extractor matching rsx_fp_extract_consts (skips branch words).
+pub fn fp_extract_consts(ucode: [u8]) -> Vec<Vec4> {
+    let est_consts = ucode.len() / 32u64
+    let cap_consts = if est_consts > FP_MAX_INLINE_CONSTANTS.to_u64() { FP_MAX_INLINE_CONSTANTS.to_u64() } else { est_consts }
+    let out: Vec<Vec4> = Vec.with_capacity(cap_consts)
+    let off: u64 = 0u64
+    while off + 16u64 <= ucode.len() {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        off += 16u64
+        let is_branch = (w2 & FP_BRANCH) != 0u32
+        if !is_branch && fp_has_const_word(w1, w2, w3) {
+            if off + 16u64 <= ucode.len() {
+                let (c0, _) = fp_sanitize_constant_word(fp_read_word(ucode, off))
+                let (c1, _) = fp_sanitize_constant_word(fp_read_word(ucode, off + 4u64))
+                let (c2, _) = fp_sanitize_constant_word(fp_read_word(ucode, off + 8u64))
+                let (c3, _) = fp_sanitize_constant_word(fp_read_word(ucode, off + 12u64))
+                out.push(Vec4.new(
+                    std.f32.from_bits(c0),
+                    std.f32.from_bits(c1),
+                    std.f32.from_bits(c2),
+                    std.f32.from_bits(c3),
+                ))
+                off += 16u64
+            } else {
+                out.push(Vec4.zero())
+            }
+        }
+        if (w0 & FP_END) != 0u32 {
+            break
+        }
+    }
+    out
+}
+
+// Canonical structural hash: hashes instruction bytes only, skipping inline CONST slots.
+@overflow(wrap)
+pub fn fp_structural_hash(ucode: [u8], seed: u64) -> u64 {
+    let h = fnv1a_64_feed_u32(seed, 0x31535046u32) // "FPS1"
+    let off: u64 = 0u64
+    let instr_count: u32 = 0u32
+    let const_count: u32 = 0u32
+    while off + 16u64 <= ucode.len() {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        h = fp_fnv1a_64_feed16(h, ucode, off)
+        instr_count += 1u32
+        off += 16u64
+        if fp_has_const_word(w1, w2, w3) {
+            if off + 16u64 > ucode.len() || const_count >= FP_MAX_INLINE_CONSTANTS {
+                return 0u64
+            }
+            const_count += 1u32
+            off += 16u64
+        }
+        if (w0 & FP_END) != 0u32 {
+            h = fnv1a_64_feed_u32(h, instr_count)
+            h = fnv1a_64_feed_u32(h, const_count)
+            return h
+        }
+    }
+    0u64
+}
+
+@overflow(wrap)
+pub fn fp_literal_source_hash(ucode: [u8], seed: u64) -> u64 {
+    let structural = fp_structural_hash(ucode, seed)
+    if structural == 0u64 {
+        return 0u64
+    }
+    let .Ok(consts) = fp_collect_constants(ucode) else { return 0u64 }
+    let h = structural
+    for i in 0u64..consts.floats.len() {
+        let v = consts.floats[i]
+        let lit: str = "float4("
+        lit.push(fmt_shader_f32(v.x))
+        lit.push(",")
+        lit.push(fmt_shader_f32(v.y))
+        lit.push(",")
+        lit.push(fmt_shader_f32(v.z))
+        lit.push(",")
+        lit.push(fmt_shader_f32(v.w))
+        lit.push(")")
+        h = fnv1a_64_feed(h, lit)
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fp_code_hash(ucode: [u8]) -> u32 {
+    let h: u32 = FNV1A_32_OFFSET
+    let off: u64 = 0u64
+    while off + 16u64 <= ucode.len() {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        h = fp_fnv1a_32_feed16(h, ucode, off)
+        off += 16u64
+        let is_branch = (w2 & FP_BRANCH) != 0u32
+        if !is_branch && fp_has_const_word(w1, w2, w3) {
+            off += 16u64
+        }
+        if (w0 & FP_END) != 0u32 {
+            break
+        }
+    }
+    h
+}
+
+// Zero-allocation single-pass NV40 FP metadata scanner directly over raw [u8].
+@overflow(wrap)
+pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
+    let code_h: u32 = FNV1A_32_OFFSET
+    let full_h: u32 = FNV1A_32_OFFSET
+    let const_count: u32 = 0u32
+    let tex_mask: u32 = 0u32
+    let insn_count: u32 = 0u32
+    let has_branch = false
+    let ended = false
+    let off: u64 = 0u64
+    let len = ucode.len()
+
+    while off + 16u64 <= len {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        code_h = fp_fnv1a_32_feed16(code_h, ucode, off)
+        full_h = fp_fnv1a_32_feed16(full_h, ucode, off)
+        insn_count += 1u32
+        off += 16u64
+
+        let is_branch = (w2 & FP_BRANCH) != 0u32
+        if is_branch {
+            has_branch = true
+        } else {
+            let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+            if op == FP_OP_TEX || op == FP_OP_TXP || op == FP_OP_TXD || op == FP_OP_TXL || op == FP_OP_TXB {
+                let unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+                tex_mask |= 1u32 << unit
+            }
+            if fp_has_const_word(w1, w2, w3) {
+                if off + 16u64 > len || const_count >= FP_MAX_INLINE_CONSTANTS {
+                    return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
+                }
+                full_h = fp_fnv1a_32_feed16(full_h, ucode, off)
+                const_count += 1u32
+                off += 16u64
+            }
+        }
+        if (w0 & FP_END) != 0u32 {
+            ended = true
+            break
+        }
+    }
+
+    if !ended {
+        return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
+    }
+    if has_branch {
+        tex_mask = 0xFFFFu32
+    }
+    FpScanMeta {
+        code_hash: code_h,
+        full_hash: full_h,
+        const_count,
+        tex_mask,
+        used_bytes: off.to_u32(),
+        insn_count,
+    }
+}
+
+@overflow(wrap)
+pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
+    let est_instrs = ucode.len() / 16u64
+    let cap_instrs = if est_instrs > 4096u64 { 4096u64 } else { est_instrs }
+    let est_consts = ucode.len() / 32u64
+    let cap_consts = if est_consts > FP_MAX_INLINE_CONSTANTS.to_u64() { FP_MAX_INLINE_CONSTANTS.to_u64() } else { est_consts }
+    let instrs: Vec<FpInstr> = Vec.with_capacity(cap_instrs)
+    let constants: Vec<Vec4> = Vec.with_capacity(cap_consts)
+    let nonfinite_constants: u64 = 0u64
+    let wrote_r: [bool; 4] = [false, false, false, false]
+    let wrote_h: [bool; 4] = [false, false, false, false]
+    let writes_r1 = false
+    let tex_mask: u32 = 0u32
+    let has_branch = false
+
+    let off: u64 = 0u64
+    let ended = false
+    let struct_h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535046u32)
+    let const_count: u32 = 0u32
+
+    while off + 16u64 <= ucode.len() {
+        let byte_off = off.to_u32()
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        struct_h = fp_fnv1a_64_feed16(struct_h, ucode, off)
+        off += 16u64
+
+        let opcode = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+        let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
+        let dst_half = (w0 & FP_OUT_HALF) != 0u32
+        let out_none = (w0 & FP_OUT_NONE) != 0u32
+        let saturate = (w0 & FP_OUT_SAT) != 0u32
+        let set_cond = (w0 & FP_COND_WRITE) != 0u32
+        let is_branch = (w2 & FP_BRANCH) != 0u32
+        let tex_unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+
+        let s0 = fp_decode_src(w1, (w1 & FP_SRC0_ABS) != 0u32)
+        let s1 = fp_decode_src(w2, (w2 & FP_SRC1_ABS) != 0u32)
+        let s2 = fp_decode_src(w3, false)
+
+        let has_const = false
+        let const_slot: u32 = 0u32
+        let const_val = Vec4.zero()
+        if s0.reg_type == FP_REG_TYPE_CONST || s1.reg_type == FP_REG_TYPE_CONST || s2.reg_type == FP_REG_TYPE_CONST {
+            if off + 16u64 <= ucode.len() {
+                if constants.len() >= FP_MAX_INLINE_CONSTANTS.to_u64() {
+                    return .Err("FP program exceeds FP_MAX_INLINE_CONSTANTS")
+                }
+                let (c0, nf0) = fp_sanitize_constant_word(fp_read_word(ucode, off))
+                let (c1, nf1) = fp_sanitize_constant_word(fp_read_word(ucode, off + 4u64))
+                let (c2, nf2) = fp_sanitize_constant_word(fp_read_word(ucode, off + 8u64))
+                let (c3, nf3) = fp_sanitize_constant_word(fp_read_word(ucode, off + 12u64))
+                if nf0 { nonfinite_constants += 1u64 }
+                if nf1 { nonfinite_constants += 1u64 }
+                if nf2 { nonfinite_constants += 1u64 }
+                if nf3 { nonfinite_constants += 1u64 }
+                const_val = Vec4.new(
+                    std.f32.from_bits(c0),
+                    std.f32.from_bits(c1),
+                    std.f32.from_bits(c2),
+                    std.f32.from_bits(c3),
+                )
+                off += 16u64
+            }
+            const_slot = const_count
+            constants.push(const_val)
+            const_count += 1u32
+            has_const = true
+        }
+
+        if is_branch {
+            has_branch = true
+        } else {
+            if opcode == FP_OP_TEX || opcode == FP_OP_TXP || opcode == FP_OP_TXD || opcode == FP_OP_TXL || opcode == FP_OP_TXB {
+                tex_mask |= 1u32 << tex_unit
+            }
+            if !out_none && opcode != FP_OP_NOP && opcode != FP_OP_KIL && opcode != FP_OP_FENCT && opcode != FP_OP_FENCB {
+                let target = fp_export_target(dst_idx, dst_half)
+                if target >= 0 {
+                    if dst_half {
+                        wrote_h[target.to_u64()] = true
+                    } else {
+                        wrote_r[target.to_u64()] = true
+                    }
+                }
+                if !dst_half && dst_idx == 1u32 {
+                    writes_r1 = true
+                }
+            }
+            if !s0.half && s0.reg_type == FP_REG_TYPE_TEMP && s0.index == 1u32 { writes_r1 = true }
+            if !s1.half && s1.reg_type == FP_REG_TYPE_TEMP && s1.index == 1u32 { writes_r1 = true }
+            if !s2.half && s2.reg_type == FP_REG_TYPE_TEMP && s2.index == 1u32 { writes_r1 = true }
+        }
+
+        let end_off: u32 = if is_branch { (w3 & 0x7FFFFFFFu32) << 2u32 } else { 0u32 }
+        let else_off: u32 = if is_branch && opcode == FP_BR_IFE { (w2 & 0x7FFFFFFFu32) << 2u32 } else { 0u32 }
+        let loop_end: u32 = if is_branch && (opcode == FP_BR_LOOP || opcode == FP_BR_REP) { (w2 >> 2u32) & 0xFFu32 } else { 0u32 }
+        let loop_init: u32 = if is_branch && (opcode == FP_BR_LOOP || opcode == FP_BR_REP) { (w2 >> 10u32) & 0xFFu32 } else { 0u32 }
+        let raw_inc: u32 = if is_branch && (opcode == FP_BR_LOOP || opcode == FP_BR_REP) { (w2 >> 19u32) & 0xFFu32 } else { 1u32 }
+        let loop_inc: u32 = if raw_inc == 0u32 { 1u32 } else { raw_inc }
+
+        instrs.push(FpInstr {
+            byte_off,
+            next_off: off.to_u32(),
+            w0,
+            w1,
+            w2,
+            w3,
+            opcode,
+            dst_idx,
+            dst_half,
+            out_none,
+            saturate,
+            set_cond,
+            mask_x: (w0 & (1u32 << (FP_OUT_MASK_SHIFT + 0u32))) != 0u32,
+            mask_y: (w0 & (1u32 << (FP_OUT_MASK_SHIFT + 1u32))) != 0u32,
+            mask_z: (w0 & (1u32 << (FP_OUT_MASK_SHIFT + 2u32))) != 0u32,
+            mask_w: (w0 & (1u32 << (FP_OUT_MASK_SHIFT + 3u32))) != 0u32,
+            input_src: (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT,
+            tex_unit,
+            precision: (w0 & FP_PRECISION_MASK) >> FP_PRECISION_SHIFT,
+            is_branch,
+            is_end: (w0 & FP_END) != 0u32,
+            exec_lt: (w1 & FP_EXEC_IF_LT) != 0u32,
+            exec_eq: (w1 & FP_EXEC_IF_EQ) != 0u32,
+            exec_gr: (w1 & FP_EXEC_IF_GR) != 0u32,
+            cc_read: if (w1 & FP_COND_REG) != 0u32 { 1u32 } else { 0u32 },
+            cc_write: if (w1 & FP_COND_MOD_REG) != 0u32 { 1u32 } else { 0u32 },
+            cond_swz_x: (w1 >> (FP_COND_SWZ_SHIFT + 0u32)) & 3u32,
+            cond_swz_y: (w1 >> (FP_COND_SWZ_SHIFT + 2u32)) & 3u32,
+            cond_swz_z: (w1 >> (FP_COND_SWZ_SHIFT + 4u32)) & 3u32,
+            cond_swz_w: (w1 >> (FP_COND_SWZ_SHIFT + 6u32)) & 3u32,
+            res_scale: (w2 >> FP_RES_SCALE_SHIFT) & 7u32,
+            src0: s0,
+            src1: s1,
+            src2: s2,
+            has_const,
+            const_slot,
+            const_val,
+            else_off,
+            end_off,
+            loop_init,
+            loop_end,
+            loop_inc,
+        })
+
+        if (w0 & FP_END) != 0u32 {
+            ended = true
+            break
+        }
+    }
+
+    if !ended {
+        return .Err("FP program is not terminated with FP_END")
+    }
+    if has_branch {
+        tex_mask = 0xFFFFu32
+    }
+
+    let half_exports: bool = if ctrl == FP_CTRL_AUTO {
+        !(wrote_r[0] || !wrote_h[0])
+    } else {
+        (ctrl & FP_CTRL_32BIT_EXPORTS) == 0u32
+    }
+
+    let target_count: u32 = 1u32
+    let t: u32 = 3u32
+    while t >= 1u32 {
+        let written = if half_exports { wrote_h[t.to_u64()] } else { wrote_r[t.to_u64()] }
+        if written {
+            target_count = t + 1u32
+            break
+        }
+        t -= 1u32
+    }
+
+    let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
+    let depth_out = depth_ctrl && writes_r1
+
+    struct_h = fnv1a_64_feed_u32(struct_h, instrs.len().to_u32())
+    struct_h = fnv1a_64_feed_u32(struct_h, const_count)
+
+    .Ok(FpProgram {
+        instrs,
+        constants,
+        nonfinite_constants,
+        ctrl,
+        half_exports,
+        target_count,
+        writes_r1,
+        depth_out,
+        tex_mask,
+        has_branch,
+        program_bytes: off.to_u32(),
+        structural_hash: struct_h,
+    })
+}

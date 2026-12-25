@@ -1,0 +1,479 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Fast Packet Dispatch, SIMD Transform Constants, Coalesced Draw &
+// Cached FIFO Walker Tests
+// ============================================================================
+
+@overflow(wrap)
+priv fn push_be_u32(mut dst: Vec<u8>, v: u32) {
+    dst.push((v >> 24u32).to_u8())
+    dst.push((v >> 16u32).to_u8())
+    dst.push((v >> 8u32).to_u8())
+    dst.push(v.to_u8())
+}
+
+@overflow(wrap)
+priv fn words_to_be_bytes(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 4u64)
+    for i in 0u64..words.len() {
+        push_be_u32(mut out, words[i])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fifo_perf_emit_inc(mut vm: ps3_vm.GuestVm, cur_in: u32, method: u32, words: [u32]) -> u32 {
+    let cur = cur_in
+    let hdr = (words.len().to_u32() << 18u32) | (method & 0x1FFCu32)
+    vm.write_u32(cur, hdr)
+    cur = cur + 4u32
+    for i in 0u64..words.len() {
+        vm.write_u32(cur, words[i])
+        cur = cur + 4u32
+    }
+    cur
+}
+
+@overflow(wrap)
+priv fn fifo_perf_emit_non_inc(mut vm: ps3_vm.GuestVm, cur_in: u32, method: u32, words: [u32]) -> u32 {
+    let cur = cur_in
+    let hdr = 0x40000000u32 | (words.len().to_u32() << 18u32) | (method & 0x1FFCu32)
+    vm.write_u32(cur, hdr)
+    cur = cur + 4u32
+    for i in 0u64..words.len() {
+        vm.write_u32(cur, words[i])
+        cur = cur + 4u32
+    }
+    cur
+}
+
+priv fn assert_rsx_constants_eq(a: RsxState, b: RsxState) {
+    assert a.transform_constant_load == b.transform_constant_load
+    assert a.vertex_constants_dirty == b.vertex_constants_dirty
+    assert a.vertex_constants_lo == b.vertex_constants_lo
+    assert a.vertex_constants_hi == b.vertex_constants_hi
+    for i in 0u64..(RSX_MAX_VERTEX_CONSTANTS * 4u64) {
+        assert std.f32.to_bits(a.vertex_constants[i]) == std.f32.to_bits(b.vertex_constants[i])
+    }
+}
+
+priv fn assert_rsx_state_eq(a: RsxState, b: RsxState) {
+    assert_rsx_constants_eq(a, b)
+    assert a.vertex_dirty == b.vertex_dirty
+    assert a.texture_dirty == b.texture_dirty
+    assert a.vp_dirty == b.vp_dirty
+    assert a.vp_gen == b.vp_gen
+    assert a.vp_ucode_write == b.vp_ucode_write
+    assert a.vp_ucode_bytes == b.vp_ucode_bytes
+    assert a.frame_verts == b.frame_verts
+    assert a.frame_xverts == b.frame_xverts
+    assert a.frame_pbytes == b.frame_pbytes
+    for i in 0u64..RSX_MAX_VERTEX_ATTRIBS {
+        assert a.vertex_attribs[i] == b.vertex_attribs[i]
+    }
+    for i in 0u64..RSX_MAX_TEXTURES {
+        assert a.textures[i] == b.textures[i]
+    }
+    for i in 0u64..RSX_VP_UCODE_MAX_BYTES {
+        assert a.vp_ucode[i] == b.vp_ucode[i]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tc_fast(mut state: RsxState, method: u32, count: u32, src_be: [u8]) -> bool {
+    process_transform_constants_packet(mut state, method, count, src_be, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_state_fast(mut state: RsxState, method: u32, count: u32, src_be: [u8]) -> bool {
+    process_state_packet_fast(mut state, method, count, src_be, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_dcoal(mut state: RsxState, count: u32, src_be: [u8]) -> u32 {
+    coalesce_draw_index_packet(mut state, count, 0u32, src_be, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_dsp_tc(mut rsx: RsxDispatch, method: u32, count: u32, src_be: [u8]) -> bool {
+    dsp_process_transform_constants_packet(mut rsx, method, count, src_be, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_dsp_state(mut rsx: RsxDispatch, method: u32, count: u32, src_be: [u8]) -> bool {
+    dsp_process_state_packet_fast(mut rsx, method, count, src_be, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_dsp_dcoal(mut rsx: RsxDispatch, count: u32, src_be: [u8]) -> u32 {
+    dsp_coalesce_draw_index_packet(mut rsx, count, 0u32, src_be, 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fifo_pass(mut gcm: GcmState, mut rsx: RsxState, mut vm: ps3_vm.GuestVm) -> u32 {
+    rsx_process_fifo(mut gcm, mut rsx, mut vm)
+}
+
+test "fifo_perf_transform_constants_packet_exact_and_zero_alloc" {
+    let vm = ps3_vm.GuestVm.new()
+    let slow = RsxState.new()
+    let fast = RsxState.new()
+
+    // Case 1: LOAD + 10 words (2x SIMD 4-wide + 2 scalar tail), including -0.0 & NaN bit pattern
+    let words1: [u32; 11] = [
+        42u32,
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(-0.0f32),
+        0x7FC01234u32,
+        std.f32.to_bits(3.5f32),
+        std.f32.to_bits(-123.25f32),
+        0x00000001u32,
+        std.f32.to_bits(42.0f32),
+        std.f32.to_bits(0.125f32),
+        std.f32.to_bits(999.0f32),
+        std.f32.to_bits(-7.0f32),
+    ]
+    let bytes1 = words_to_be_bytes(words1)
+    for i in 0u64..words1.len() {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TRANSFORM_CONSTANT_LOAD + i.to_u32() * 4u32, words1[i])
+    }
+    assert zero_alloc_tc_fast(mut fast, NV4097_SET_TRANSFORM_CONSTANT_LOAD, words1.len().to_u32(), bytes1.view_of())
+    assert_rsx_constants_eq(slow, fast)
+
+    // Case 2: Unaligned start register (0x1F04) updating dirty lo/hi window
+    fast.transform_constant_load = 10u32
+    slow.transform_constant_load = 10u32
+    let words2: [u32; 7] = [
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32,
+        0x40A00000u32, 0x40C00000u32, 0x40E00000u32,
+    ]
+    let bytes2 = words_to_be_bytes(words2)
+    for i in 0u64..words2.len() {
+        let _ = rsx_process_method(mut slow, mut vm, 0x1F04u32 + i.to_u32() * 4u32, words2[i])
+    }
+    assert zero_alloc_tc_fast(mut fast, 0x1F04u32, words2.len().to_u32(), bytes2.view_of())
+    assert_rsx_constants_eq(slow, fast)
+
+    // Case 3: Slot clipping past 511
+    let words3: [u32; 9] = [
+        511u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32,
+        0x41000000u32, 0x41100000u32, 0x41200000u32, 0x41300000u32,
+    ]
+    let bytes3 = words_to_be_bytes(words3)
+    for i in 0u64..words3.len() {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TRANSFORM_CONSTANT_LOAD + i.to_u32() * 4u32, words3[i])
+    }
+    assert zero_alloc_tc_fast(mut fast, NV4097_SET_TRANSFORM_CONSTANT_LOAD, words3.len().to_u32(), bytes3.view_of())
+    assert_rsx_constants_eq(slow, fast)
+
+    // Case 4: Boundary crossing into 0x1F80 must decline (return false)
+    let words4: [u32; 3] = [1u32, 2u32, 3u32]
+    let bytes4 = words_to_be_bytes(words4)
+    assert !process_transform_constants_packet(mut fast, 0x1F78u32, 3u32, bytes4.view_of(), 0u64)
+
+    // Case 5: load >= 512 must decline so caller uses wrap-around fallback
+    let words5: [u32; 2] = [600u32, 0x3F800000u32]
+    let bytes5 = words_to_be_bytes(words5)
+    assert !process_transform_constants_packet(mut fast, NV4097_SET_TRANSFORM_CONSTANT_LOAD, 2u32, bytes5.view_of(), 0u64)
+
+    // Case 6: 1-word LOAD-only packet
+    let words6: [u32; 1] = [123u32]
+    let bytes6 = words_to_be_bytes(words6)
+    let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TRANSFORM_CONSTANT_LOAD, 123u32)
+    assert zero_alloc_tc_fast(mut fast, NV4097_SET_TRANSFORM_CONSTANT_LOAD, 1u32, bytes6.view_of())
+    assert_rsx_constants_eq(slow, fast)
+}
+
+test "fifo_perf_state_packet_fast_all_ranges_exact_and_zero_alloc" {
+    let vm = ps3_vm.GuestVm.new()
+    let slow = RsxState.new()
+    let fast = RsxState.new()
+    slow.vertex_dirty = false
+    fast.vertex_dirty = false
+    slow.texture_dirty = false
+    fast.texture_dirty = false
+    slow.vp_dirty = false
+    fast.vp_dirty = false
+
+    // 1. Vertex data array offsets
+    let voff: [u32; 6] = [0x1000u32, 0x2000u32, 0x80003000u32, 0x4000u32, 0x5000u32, 0x6000u32]
+    let voff_b = words_to_be_bytes(voff)
+    for i in 0u64..voff.len() {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8u32 + i.to_u32() * 4u32, voff[i])
+    }
+    assert zero_alloc_state_fast(mut fast, NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8u32, voff.len().to_u32(), voff_b.view_of())
+    assert_rsx_state_eq(slow, fast)
+
+    // 2. Vertex data array formats
+    let vfmt: [u32; 4] = [0x00011032u32, 0x00000000u32, 0x00022044u32, 0x00050C21u32]
+    let vfmt_b = words_to_be_bytes(vfmt)
+    for i in 0u64..vfmt.len() {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 4u32 + i.to_u32() * 4u32, vfmt[i])
+    }
+    assert zero_alloc_state_fast(mut fast, NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 4u32, vfmt.len().to_u32(), vfmt_b.view_of())
+    assert_rsx_state_eq(slow, fast)
+
+    // 3. Fragment textures spanning across unit 1 into unit 2 (12 words)
+    let tex_w: [u32; 12] = [
+        0x00100000u32, 0x00048501u32, 0x00010101u32, 0x80000000u32,
+        0x0000AAE4u32, 0x02022000u32, 0x04000200u32, 0xFF00FF00u32,
+        0x00200000u32, 0x00028602u32, 0x00030303u32, 0x80001000u32,
+    ]
+    let tex_b = words_to_be_bytes(tex_w)
+    let tex_m = NV4097_SET_TEXTURE_OFFSET + 0x20u32
+    for i in 0u64..tex_w.len() {
+        let _ = rsx_process_method(mut slow, mut vm, tex_m + i.to_u32() * 4u32, tex_w[i])
+    }
+    assert zero_alloc_state_fast(mut fast, tex_m, tex_w.len().to_u32(), tex_b.view_of())
+    assert_rsx_state_eq(slow, fast)
+
+    // 4. Fragment texture CONTROL3
+    let c3_w: [u32; 5] = [0x00100200u32, 0x00200400u32, 0x00300800u32, 0x00401000u32, 0x00502000u32]
+    let c3_b = words_to_be_bytes(c3_w)
+    for i in 0u64..c3_w.len() {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TEXTURE_CONTROL3 + 12u32 + i.to_u32() * 4u32, c3_w[i])
+    }
+    assert zero_alloc_state_fast(mut fast, NV4097_SET_TEXTURE_CONTROL3 + 12u32, c3_w.len().to_u32(), c3_b.view_of())
+    assert_rsx_state_eq(slow, fast)
+
+    // 5. Transform program words (10 words: 2x SIMD 4-wide + 2 tail), then partial re-upload to test exact vp_gen
+    let vp1: [u32; 10] = [
+        0x11223344u32, 0x55667788u32, 0x99AABBCCu32, 0xDDEEFF00u32,
+        0x01020304u32, 0xA5A5A5A5u32, 0xDEADBEEFu32, 0xCAFEBABEu32,
+        0x12345678u32, 0x87654321u32,
+    ]
+    let vp1_b = words_to_be_bytes(vp1)
+    let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TRANSFORM_PROGRAM_LOAD, 2u32)
+    let _ = rsx_process_method(mut fast, mut vm, NV4097_SET_TRANSFORM_PROGRAM_LOAD, 2u32)
+    for i in 0u64..vp1.len() {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TRANSFORM_PROGRAM + i.to_u32() * 4u32, vp1[i])
+    }
+    assert zero_alloc_state_fast(mut fast, NV4097_SET_TRANSFORM_PROGRAM, vp1.len().to_u32(), vp1_b.view_of())
+    assert_rsx_state_eq(slow, fast)
+
+    // Re-upload at slot 2 with only 2 of 6 words changed -> vp_gen must bump by exactly 2
+    let vp2: [u32; 6] = [
+        0x11223344u32, 0x55660000u32, 0x99AABBCCu32, 0xDDEEFF00u32,
+        0x01020304u32, 0xFFFFFFFFu32,
+    ]
+    let vp2_b = words_to_be_bytes(vp2)
+    let gen_before = fast.vp_gen
+    let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TRANSFORM_PROGRAM_LOAD, 2u32)
+    let _ = rsx_process_method(mut fast, mut vm, NV4097_SET_TRANSFORM_PROGRAM_LOAD, 2u32)
+    for i in 0u64..vp2.len() {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_TRANSFORM_PROGRAM + i.to_u32() * 4u32, vp2[i])
+    }
+    assert zero_alloc_state_fast(mut fast, NV4097_SET_TRANSFORM_PROGRAM, vp2.len().to_u32(), vp2_b.view_of())
+    assert fast.vp_gen == gen_before + 2u32
+    assert_rsx_state_eq(slow, fast)
+
+    // Out-of-range method declines cleanly
+    assert !process_state_packet_fast(mut fast, NV4097_CLEAR_SURFACE, 1u32, voff_b.view_of(), 0u64)
+}
+
+test "fifo_perf_coalesce_draw_index_packet_and_zero_alloc" {
+    let vm = ps3_vm.GuestVm.new()
+    let slow = RsxState.new()
+    let fast = RsxState.new()
+    slow.events = Vec.with_capacity<RsxEvent>(16u64)
+    fast.events = Vec.with_capacity<RsxEvent>(16u64)
+
+    let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8u32, 0x00001032u32)
+    let _ = rsx_process_method(mut fast, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 8u32, 0x00001032u32)
+    let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_INDEX_ARRAY_ADDRESS, 0x00400000u32)
+    let _ = rsx_process_method(mut fast, mut vm, NV4097_SET_INDEX_ARRAY_ADDRESS, 0x00400000u32)
+    let _ = rsx_process_method(mut slow, mut vm, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES)
+    let _ = rsx_process_method(mut fast, mut vm, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES)
+    slow.clear_events()
+    fast.clear_events()
+
+    // Contiguous run: [100..356), [356..612), [612..700) -> 1 draw (first=100, count=600)
+    // Followed by non-contiguous word [900..940) -> left uncoalesced at index 3
+    let draw_w: [u32; 4] = [
+        (255u32 << 24u32) | 100u32,
+        (255u32 << 24u32) | 356u32,
+        (87u32 << 24u32) | 612u32,
+        (39u32 << 24u32) | 900u32,
+    ]
+    let draw_b = words_to_be_bytes(draw_w)
+    for i in 0u64..3u64 {
+        let _ = rsx_process_method(mut slow, mut vm, NV4097_DRAW_INDEX_ARRAY, draw_w[i])
+    }
+    let consumed = zero_alloc_dcoal(mut fast, draw_w.len().to_u32(), draw_b.view_of())
+    assert consumed == 3u32
+    assert fast.events.len() == 1u64
+    assert fast.events[0] == RsxEvent.DrawIndexed {
+        primitive: RSX_PRIMITIVE_TRIANGLES,
+        first: 100u32,
+        count: 600u32,
+        index_offset: 0x00400000u32,
+        index_dma: 0u32,
+    }
+    assert fast.frame_verts == slow.frame_verts
+    assert fast.frame_xverts == slow.frame_xverts
+    assert fast.frame_pbytes == slow.frame_pbytes
+
+    // Tail word at index 3 is not coalesced
+    assert coalesce_draw_index_packet(mut fast, draw_w.len().to_u32(), 3u32, draw_b.view_of(), 0u64) == 0u32
+
+    // Non-triangle primitive (TRIANGLE_STRIP) must NOT coalesce
+    fast.primitive_type = RSX_PRIMITIVE_TRIANGLE_STRIP
+    assert coalesce_draw_index_packet(mut fast, draw_w.len().to_u32(), 0u32, draw_b.view_of(), 0u64) == 0u32
+}
+
+test "fifo_perf_dispatch_fast_paths_exact_and_zero_alloc" {
+    let slow = RsxDispatch.new()
+    let fast = RsxDispatch.new()
+    slow.events = Vec.with_capacity<RsxDispatchEvent>(8u64)
+    fast.events = Vec.with_capacity<RsxDispatchEvent>(8u64)
+
+    // Transform constants (LOAD + 10 words)
+    let tc_w: [u32; 11] = [
+        7u32,
+        0x3F800000u32, 0x40000000u32, 0x40400000u32, 0x40800000u32,
+        0x40A00000u32, 0x40C00000u32, 0x40E00000u32, 0x41000000u32,
+        0x41100000u32, 0x41200000u32,
+    ]
+    let tc_b = words_to_be_bytes(tc_w)
+    for i in 0u64..tc_w.len() {
+        rsx_dispatch_method(mut slow, NV4097_SET_TRANSFORM_CONSTANT_LOAD + i.to_u32() * 4u32, tc_w[i])
+    }
+    assert zero_alloc_dsp_tc(mut fast, NV4097_SET_TRANSFORM_CONSTANT_LOAD, tc_w.len().to_u32(), tc_b.view_of())
+
+    // Vertex offsets + formats + textures + control3 + transform program
+    let vp_w: [u32; 9] = [10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32, 17u32, 18u32]
+    let vp_b = words_to_be_bytes(vp_w)
+    rsx_dispatch_method(mut slow, NV4097_SET_TRANSFORM_PROGRAM_LOAD, 3u32)
+    rsx_dispatch_method(mut fast, NV4097_SET_TRANSFORM_PROGRAM_LOAD, 3u32)
+    for i in 0u64..vp_w.len() {
+        rsx_dispatch_method(mut slow, NV4097_SET_TRANSFORM_PROGRAM + i.to_u32() * 4u32, vp_w[i])
+    }
+    assert zero_alloc_dsp_state(mut fast, NV4097_SET_TRANSFORM_PROGRAM, vp_w.len().to_u32(), vp_b.view_of())
+
+    let tex_w: [u32; 8] = [0x100u32, 0x200u32, 0x300u32, 0x80000000u32, 0x500u32, 0x600u32, 0x02000100u32, 0xFFFFFFFFu32]
+    let tex_b = words_to_be_bytes(tex_w)
+    for i in 0u64..tex_w.len() {
+        rsx_dispatch_method(mut slow, NV4097_SET_TEXTURE_OFFSET + i.to_u32() * 4u32, tex_w[i])
+    }
+    assert zero_alloc_dsp_state(mut fast, NV4097_SET_TEXTURE_OFFSET, tex_w.len().to_u32(), tex_b.view_of())
+
+    for i in 0u64..RSX_DSP_NUM_REGS {
+        assert fast.regs[i] == slow.regs[i]
+        assert fast.seen[i] == slow.seen[i]
+    }
+    for i in 0u64..(RSX_DSP_NUM_CONSTANTS * 4u64) {
+        assert fast.constants[i] == slow.constants[i]
+    }
+    for i in 0u64..RSX_DSP_VP_WORDS {
+        assert fast.vp[i] == slow.vp[i]
+    }
+
+    // Coalesced draw index array
+    rsx_dispatch_method(mut slow, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES)
+    rsx_dispatch_method(mut fast, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES)
+    let dw: [u32; 3] = [
+        (255u32 << 24u32) | 0u32,
+        (255u32 << 24u32) | 256u32,
+        (63u32 << 24u32) | 512u32,
+    ]
+    let db = words_to_be_bytes(dw)
+    for i in 0u64..dw.len() {
+        rsx_dispatch_method(mut slow, NV4097_DRAW_INDEX_ARRAY, dw[i])
+    }
+    assert zero_alloc_dsp_dcoal(mut fast, dw.len().to_u32(), db.view_of()) == 3u32
+    let draw_idx = (NV4097_DRAW_INDEX_ARRAY >> 2u32).to_u64()
+    assert fast.seen[draw_idx] == slow.seen[draw_idx]
+    assert fast.regs[draw_idx] == slow.regs[draw_idx]
+    assert fast.events[fast.events.len() - 1u64] == RsxDispatchEvent.DrawIndexArray { first: 0u32, count: 576u32 }
+}
+
+test "fifo_perf_rsx_process_fifo_cached_and_chunk_boundary_zero_alloc" {
+    let vm = ps3_vm.GuestVm.new()
+    let gcm = GcmState.new()
+    let rsx = RsxState.new()
+    let ref_rsx = RsxState.new()
+    rsx.record_events = true
+    rsx.events = Vec.with_capacity<RsxEvent>(32u64)
+    ref_rsx.events = Vec.with_capacity<RsxEvent>(32u64)
+
+    let io_base = vm.alloc_main(0x200000u32, 0x100000u32)
+    assert gcm.init(mut vm, 0x100000u32, 0x200000u32, io_base) == ps3_core.CELL_OK
+    gcm.syscall_mode = true
+
+    // Emit packets inside chunk 0 AND one packet straddling the 64 KB chunk boundary (0xFFFC -> 0x10008)
+    let cur = io_base
+    let tc_pkt: [u32; 9] = [
+        4u32,
+        std.f32.to_bits(1.0f32), std.f32.to_bits(2.0f32), std.f32.to_bits(3.0f32), std.f32.to_bits(4.0f32),
+        std.f32.to_bits(5.0f32), std.f32.to_bits(6.0f32), std.f32.to_bits(7.0f32), std.f32.to_bits(8.0f32),
+    ]
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_TRANSFORM_CONSTANT_LOAD, tc_pkt)
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_VERTEX_DATA_ARRAY_FORMAT, [0x00001032u32, 0x00000822u32])
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_TEXTURE_OFFSET, [0x00080000u32, 0x00018501u32, 0x00010101u32, 0x80000000u32])
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_TEXTURE_CONTROL3, [0x00100400u32, 0x00200800u32])
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_TRANSFORM_PROGRAM_LOAD, [0u32])
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_TRANSFORM_PROGRAM, [0x11111111u32, 0x22222222u32, 0x33333333u32, 0x44444444u32, 0x55555555u32])
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_BEGIN_END, [RSX_PRIMITIVE_TRIANGLES])
+    cur = fifo_perf_emit_non_inc(mut vm, cur, NV4097_DRAW_INDEX_ARRAY, [
+        (255u32 << 24u32) | 0u32,
+        (255u32 << 24u32) | 256u32,
+        (43u32 << 24u32) | 512u32,
+    ])
+    cur = fifo_perf_emit_inc(mut vm, cur, NV4097_SET_BEGIN_END, [0u32])
+
+    // Jump right before the 64 KB chunk boundary so the next packet spans chunks 0 and 1
+    let boundary_ea = io_base + 0xFFF8u32
+    let boundary_io = 0xFFF8u32
+    vm.write_u32(cur, 0x20000000u32 | boundary_io)
+    let end_ea = fifo_perf_emit_inc(mut vm, boundary_ea, NV4097_SET_VERTEX_DATA_ARRAY_OFFSET, [0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32])
+
+    let put = end_ea - io_base
+    vm.write_u32(vm.hle_inject_base + GCM_CONTROL_OFF, put)
+
+    // Run FIFO through zero-allocation wrapper
+    let processed = zero_alloc_fifo_pass(mut gcm, mut rsx, mut vm)
+    assert processed > 0u32
+    assert gcm.fifo_getoff == put
+
+    // Verify exact match against reference word-by-word execution
+    for i in 0u64..tc_pkt.len() {
+        let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TRANSFORM_CONSTANT_LOAD + i.to_u32() * 4u32, tc_pkt[i])
+    }
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_FORMAT, 0x00001032u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + 4u32, 0x00000822u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TEXTURE_OFFSET, 0x00080000u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TEXTURE_OFFSET + 4u32, 0x00018501u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TEXTURE_OFFSET + 8u32, 0x00010101u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TEXTURE_OFFSET + 12u32, 0x80000000u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TEXTURE_CONTROL3, 0x00100400u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TEXTURE_CONTROL3 + 4u32, 0x00200800u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TRANSFORM_PROGRAM_LOAD, 0u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TRANSFORM_PROGRAM, 0x11111111u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TRANSFORM_PROGRAM + 4u32, 0x22222222u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TRANSFORM_PROGRAM + 8u32, 0x33333333u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TRANSFORM_PROGRAM + 12u32, 0x44444444u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_TRANSFORM_PROGRAM + 16u32, 0x55555555u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_BEGIN_END, RSX_PRIMITIVE_TRIANGLES)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_DRAW_INDEX_ARRAY, (255u32 << 24u32) | 0u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_DRAW_INDEX_ARRAY, (255u32 << 24u32) | 256u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_DRAW_INDEX_ARRAY, (43u32 << 24u32) | 512u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_BEGIN_END, 0u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_OFFSET, 0x1000u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 4u32, 0x2000u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 8u32, 0x3000u32)
+    let _ = rsx_process_method(mut ref_rsx, mut vm, NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + 12u32, 0x4000u32)
+
+    assert_rsx_state_eq(ref_rsx, rsx)
+    assert rsx.events.len() == 3u64
+    assert rsx.events[0] == RsxEvent.Begin { primitive: RSX_PRIMITIVE_TRIANGLES }
+    assert rsx.events[1] == RsxEvent.DrawIndexed {
+        primitive: RSX_PRIMITIVE_TRIANGLES,
+        first: 0u32,
+        count: 556u32,
+        index_offset: 0u32,
+        index_dma: 0u32,
+    }
+    assert rsx.events[2] == RsxEvent.End { primitive: RSX_PRIMITIVE_TRIANGLES }
+}

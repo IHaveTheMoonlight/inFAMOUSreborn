@@ -1,0 +1,284 @@
+namespace ps3_hle_net_misc
+
+// Shared pure-Blood byte, string, UTF-16, IPv4, PRNG, and guest-memory helpers.
+
+@overflow(wrap)
+pub fn u32_to_i32_bits(v: u32) -> i32 {
+    v.to_i32()
+}
+
+@overflow(wrap)
+pub fn i32_to_u32_bits(v: i32) -> u32 {
+    v.to_u32()
+}
+
+@overflow(wrap)
+pub fn write_fixed_cstr(mut vm: ps3_vm.GuestVm, addr: u32, s: str, max_bytes: u64) {
+    if addr == 0u32 || max_bytes == 0u64 { return }
+    let raw: [u8] = s
+    let copy_len = if raw.len() < max_bytes { raw.len() } else { max_bytes - 1u64 }
+    for i in 0u64..copy_len {
+        vm.write_u8(addr + i.to_u32(), raw[i])
+    }
+    for i in copy_len..max_bytes {
+        vm.write_u8(addr + i.to_u32(), 0u8)
+    }
+}
+
+pub fn bytes_range_to_str(raw: [u8], start: u64, end: u64) -> str {
+    if end <= start || start >= raw.len() { return "" }
+    let clamped_end = if end > raw.len() { raw.len() } else { end }
+    let b = std.bytes.Bytes.with_capacity(clamped_end - start)
+    for i in start..clamped_end {
+        b.push_byte(raw[i])
+    }
+    b.into_str_lossy()
+}
+
+pub fn truncate_str(s: str, max_len: u64) -> str {
+    let raw: [u8] = s
+    if raw.len() <= max_len { return s.clone() }
+    bytes_range_to_str(raw, 0u64, max_len)
+}
+
+pub fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+pub fn ascii_is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+pub fn ascii_is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+pub fn ascii_is_alnum(c: u8) -> bool {
+    ascii_is_alpha(c) || ascii_is_digit(c)
+}
+
+pub fn str_to_ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        b.push_byte(ascii_lower_byte(raw[i]))
+    }
+    b.into_str_lossy()
+}
+
+pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    let ra: [u8] = a
+    let rb: [u8] = b
+    if ra.len() != rb.len() { return false }
+    for i in 0u64..ra.len() {
+        if ascii_lower_byte(ra[i]) != ascii_lower_byte(rb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let limit = h.len() - n.len() + 1u64
+    for i in 0u64..limit {
+        let matched = true
+        for j in 0u64..n.len() {
+            if ascii_lower_byte(h[i + j]) != ascii_lower_byte(n[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+pub fn trim_ascii_whitespace(s: str) -> str {
+    let raw: [u8] = s
+    let start: u64 = 0u64
+    while start < raw.len() && (raw[start] == 32u8 || raw[start] == 9u8 || raw[start] == 13u8 || raw[start] == 10u8) {
+        start = start + 1u64
+    }
+    let end: u64 = raw.len()
+    while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8 || raw[end - 1u64] == 13u8 || raw[end - 1u64] == 10u8) {
+        end = end - 1u64
+    }
+    bytes_range_to_str(raw, start, end)
+}
+
+pub fn hex_digit_val(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
+    if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
+    if c >= 97u8 && c <= 102u8 { return (c - 97u8 + 10u8).to_i32() }
+    -1i32
+}
+
+pub fn hex_upper_char(nibble: u8) -> u8 {
+    let n = nibble & 0xFu8
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+pub fn is_rfc3986_unreserved(c: u8) -> bool {
+    if ascii_is_alnum(c) { return true }
+    c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8 // - _ . ~
+}
+
+pub fn push_u32_dec(mut b: std.bytes.Bytes, v: u32) {
+    if v == 0u32 {
+        b.push_byte(48u8)
+        return
+    }
+    let tmp: [u8; 10] = [0u8; 10]
+    let n = v
+    let count: u64 = 0u64
+    while n > 0u32 {
+        tmp[count] = (48u32 + (n % 10u32)).to_u8()
+        n = n / 10u32
+        count = count + 1u64
+    }
+    for i in 0u64..count {
+        b.push_byte(tmp[count - 1u64 - i])
+    }
+}
+
+pub fn u32_to_dec(v: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    push_u32_dec(mut b, v)
+    b.into_str_lossy()
+}
+
+pub fn parse_u32_dec_slice(raw: [u8], start: u64, end: u64) -> Option<u32> {
+    if end <= start || end > raw.len() { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let c = raw[i]
+        if !ascii_is_digit(c) { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > 0xFFFFFFFFu64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+pub fn parse_u64_dec_slice(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start || end > raw.len() { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let c = raw[i]
+        if !ascii_is_digit(c) { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+@overflow(wrap)
+pub fn parse_ipv4(s: str) -> Option<u32> {
+    let raw: [u8] = s
+    if raw.len() == 0u64 { return .None }
+    let parts: [u32; 4] = [0u32; 4]
+    let part_idx: u64 = 0u64
+    let seg_start: u64 = 0u64
+    for i in 0u64..=raw.len() {
+        let at_end = i == raw.len()
+        let is_dot = !at_end && raw[i] == 46u8
+        if at_end || is_dot {
+            if part_idx >= 4u64 { return .None }
+            let .Some(val) = parse_u32_dec_slice(raw, seg_start, i) else { return .None }
+            if val > 255u32 { return .None }
+            parts[part_idx] = val
+            part_idx = part_idx + 1u64
+            seg_start = i + 1u64
+        }
+    }
+    if part_idx != 4u64 { return .None }
+    .Some((parts[0] << 24u32) | (parts[1] << 16u32) | (parts[2] << 8u32) | parts[3])
+}
+
+@overflow(wrap)
+pub fn format_ipv4(addr: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    push_u32_dec(mut b, (addr >> 24u32) & 0xFFu32)
+    b.push_byte(46u8)
+    push_u32_dec(mut b, (addr >> 16u32) & 0xFFu32)
+    b.push_byte(46u8)
+    push_u32_dec(mut b, (addr >> 8u32) & 0xFFu32)
+    b.push_byte(46u8)
+    push_u32_dec(mut b, addr & 0xFFu32)
+    b.into_str_lossy()
+}
+
+pub fn ascii_to_utf16(s: str, max_chars: u64) -> Vec<u16> {
+    let raw: [u8] = s
+    let n = if raw.len() < max_chars { raw.len() } else { max_chars }
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        out.push(raw[i].to_u16())
+    }
+    out
+}
+
+pub fn utf16_to_ascii(chars: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(chars.len())
+    for i in 0u64..chars.len() {
+        let ch = chars[i]
+        if ch == 0u16 { break }
+        if ch < 128u16 {
+            b.push_byte(ch.to_u8())
+        } else {
+            b.push_byte(63u8) // '?'
+        }
+    }
+    b.into_str_lossy()
+}
+
+@overflow(wrap)
+pub fn read_utf16_be(vm: ps3_vm.GuestVm, addr: u32, max_chars: u64) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    if addr == 0u32 { return out }
+    for i in 0u64..max_chars {
+        let c = vm.read_u16(addr + (i * 2u64).to_u32())
+        if c == 0u16 { break }
+        out.push(c)
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn write_utf16_be_nul(mut vm: ps3_vm.GuestVm, addr: u32, chars: [u16]) {
+    if addr == 0u32 { return }
+    for i in 0u64..chars.len() {
+        vm.write_u16(addr + (i * 2u64).to_u32(), chars[i])
+    }
+    vm.write_u16(addr + (chars.len() * 2u64).to_u32(), 0u16)
+}
+
+@overflow(wrap)
+pub fn splitmix64_next(state: u64) -> u64 {
+    let s = state + 0x9E3779B97F4A7C15u64
+    s
+}
+
+@overflow(wrap)
+pub fn splitmix64_mix(state: u64) -> u64 {
+    let z = state
+    z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+pub fn align_up_u32(val: u32, align: u32) -> u32 {
+    ps3_vm.align_up(val, align)
+}
+
+pub fn is_pow2_u32(val: u32) -> bool {
+    val != 0u32 && (val & (val - 1u32)) == 0u32
+}

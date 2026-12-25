@@ -1,0 +1,264 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Differential Bit-Exactness, IEEE-754 Accuracy, and Zero-Alloc Budget Tests
+// for spu_native_hot.blood
+// ============================================================================
+
+test "spu_native_hot pmwws_native_00002C60 matches lifted pmwws_spu_func_00002C60" {
+    let ctx_l = ps3_cpu_state.SpuContext.new(0u32)
+    let ctx_n = ps3_cpu_state.SpuContext.new(0u32)
+    let rt_l = ps3_spu.SpuRuntimeState.new()
+    let vm_l = ps3_vm.GuestVm.new()
+
+    let states: [u32; 6] = [0u32, 1u32, 2u32, 3u32, 0x00010000u32, 0xFFFF0000u32]
+    for i in 0u64..6u64 {
+        let val = ps3_core.U128.from_u32s(states[i], 0x11223344u32, 0x55667788u32, 0x99AABBCCu32)
+        ctx_l.ls_write128(0x12A0u32, val)
+        ctx_n.ls_write128(0x12A0u32, val)
+
+        pmwws_spu_func_00002C60(mut ctx_l, mut rt_l, mut vm_l)
+        let active = pmwws_native_00002C60(mut ctx_n)
+        assert active == ((states[i] & 0xFFFFu32) != 0u32)
+        assert ctx_n.pc == ctx_l.pc
+        assert ctx_n.gpr[2] == ctx_l.gpr[2]
+    }
+}
+
+test "spu_native_hot pmwws_native_00002BF0 matches lifted pmwws_spu_func_00002BF0 bit-for-bit" {
+    let ctx_l = ps3_cpu_state.SpuContext.new(0u32)
+    let ctx_n = ps3_cpu_state.SpuContext.new(0u32)
+    let rt_l = ps3_spu.SpuRuntimeState.new()
+    let rt_n = ps3_spu.SpuRuntimeState.new()
+    let vm_l = ps3_vm.GuestVm.new()
+    let vm_n = ps3_vm.GuestVm.new()
+
+    let seed4 = ps3_core.U128.from_u32s(0u32, 0x12345678u32, 0x9ABCDEF0u32, 0x0F0E0D0Cu32)
+    ctx_l.gpr[4] = seed4
+    ctx_n.gpr[4] = seed4
+    let c1c0 = ps3_core.U128.from_u32s(0xAAAAAAAAu32, 0xBBBBBBBBu32, 0xCCCCCCCCu32, 0xDDDDDDDDu32)
+    let c1d0 = ps3_core.U128.from_u32s(0x11111111u32, 0x22222222u32, 0x33333333u32, 0x44444444u32)
+    ctx_l.ls_write128(0x1C0u32, c1c0)
+    ctx_n.ls_write128(0x1C0u32, c1c0)
+    ctx_l.ls_write128(0x1D0u32, c1d0)
+    ctx_n.ls_write128(0x1D0u32, c1d0)
+
+    pmwws_spu_func_00002BF0(mut ctx_l, mut rt_l, mut vm_l)
+    pmwws_native_00002BF0(mut ctx_n, mut rt_n, mut vm_n)
+
+    assert ctx_n.pc == ctx_l.pc
+    assert ctx_n.pc == 0x2C60u32
+    for g in 0u64..128u64 {
+        assert ctx_n.gpr[g] == ctx_l.gpr[g]
+    }
+    let addrs: [u32; 14] = [
+        0x0u32, 0xD80u32, 0xD90u32, 0xDB0u32, 0xDC0u32, 0xDD0u32,
+        0x12C0u32, 0x1300u32, 0x1330u32, 0x13F0u32, 0x1400u32,
+        0x14A0u32, 0x14E0u32, 0x3E000u32,
+    ]
+    for i in 0u64..14u64 {
+        assert ctx_n.ls_read128(addrs[i]) == ctx_l.ls_read128(addrs[i])
+    }
+}
+
+test "spu_native_hot pmwws_native_00002D40 matches lifted pmwws_spu_func_00002D40 bit-for-bit" {
+    let ctx_l = ps3_cpu_state.SpuContext.new(0u32)
+    let ctx_n = ps3_cpu_state.SpuContext.new(0u32)
+    let rt_l = ps3_spu.SpuRuntimeState.new()
+    let rt_n = ps3_spu.SpuRuntimeState.new()
+    let vm_l = ps3_vm.GuestVm.new()
+    let vm_n = ps3_vm.GuestVm.new()
+
+    // Case 1: empty ring (LS[0xDC0] == 0 && LS[0xDD0] == 0)
+    let d80 = ps3_core.U128.splat_u32(0x0B48u32)
+    ctx_l.ls_write128(0xD80u32, d80)
+    ctx_n.ls_write128(0xD80u32, d80)
+    ctx_l.ls_write128(0xDC0u32, ps3_core.U128.splat_u32(0u32))
+    ctx_n.ls_write128(0xDC0u32, ps3_core.U128.splat_u32(0u32))
+    ctx_l.ls_write128(0xDD0u32, ps3_core.U128.splat_u32(0u32))
+    ctx_n.ls_write128(0xDD0u32, ps3_core.U128.splat_u32(0u32))
+
+    pmwws_spu_func_00002D40(mut ctx_l, mut rt_l, mut vm_l)
+    pmwws_native_00002D40(mut ctx_n, mut rt_n, mut vm_n)
+
+    assert ctx_n.pc == ctx_l.pc
+    assert ctx_n.pc == 0x2D58u32
+    for g in 0u64..128u64 {
+        assert ctx_n.gpr[g] == ctx_l.gpr[g]
+    }
+    assert ctx_n.ls_read128(0xD80u32) == ctx_l.ls_read128(0xD80u32)
+
+    // Case 2: active ring (LS[0xDC0] != 0)
+    ctx_l.ls_write128(0xDC0u32, ps3_core.U128.splat_u32(1u32))
+    ctx_n.ls_write128(0xDC0u32, ps3_core.U128.splat_u32(1u32))
+    pmwws_spu_func_00002D40(mut ctx_l, mut rt_l, mut vm_l)
+    pmwws_native_00002D40(mut ctx_n, mut rt_n, mut vm_n)
+    assert ctx_n.pc == ctx_l.pc
+    for g in 0u64..128u64 {
+        assert ctx_n.gpr[g] == ctx_l.gpr[g]
+    }
+}
+
+test "spu_native_hot jobmod_69f0 f16->f32, bucket index, xform+recip, and int3 unpack are exact" {
+    // 1. Half-precision -> single-precision bit-exact check (0x9390):
+    //    0.0, -0.0, 1.0, -2.0, 0.5, 65504.0, subnormal 0x0001
+    let src_h: [u16; 8] = [
+        0x0000u16, 0x8000u16, 0x3C00u16, 0xC000u16,
+        0x3800u16, 0x7BFFu16, 0x0001u16, 0x4200u16,
+    ]
+    let dst_f: [f32; 8] = [0.0f32; 8]
+    native_jobmod_69f0_f16_to_f32_batch_simd(src_h, mut dst_f, 8u64)
+    assert std.f32.to_bits(dst_f[0]) == 0x00000000u32
+    assert std.f32.to_bits(dst_f[1]) == 0x80000000u32
+    assert dst_f[2] == 1.0f32
+    assert dst_f[3] == -2.0f32
+    assert dst_f[4] == 0.5f32
+    assert dst_f[5] == 65504.0f32
+    // SPU 0x9390 keeps exp=0 and shifts mant<<13
+    assert std.f32.to_bits(dst_f[6]) == (1u32 << 13u32)
+    assert dst_f[7] == 3.0f32
+
+    // 2. Bucket index: f16(1.0) * 1440.0 + 0.5 = 1440.5 -> 1440 + base(7) = 1447
+    assert native_jobmod_69f0_bucket_index(0x3C00u16, 7u32) == 1447i32
+    //    f16(0.5) * 1440.0 + 0.5 = 720.5 -> 720 + base(3) = 723
+    assert native_jobmod_69f0_bucket_index(0x3800u16, 3u32) == 723i32
+    //    f16(0.0) * 1440.0 + 0.5 = 0.5 -> 0 + base(10) = 10
+    assert native_jobmod_69f0_bucket_index(0x0000u16, 10u32) == 10i32
+
+    // 3. Affine xform + NR reciprocal (0x69F0 + 0x6B10)
+    let m = Mat4.from_rows(
+        [1.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 2.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 3.0f32, 0.0f32],
+        [1.0f32, 2.0f32, 3.0f32, 0.0f32],
+    )
+    let pts: [f32; 4] = [2.0f32, 3.0f32, 4.0f32, 1.0f32]
+    let dscale = std.simd.f32x4.splat(2.0f32)
+    let bias: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    let denom: [f32; 1] = [2.0f32]
+    let delta: [i32; 1] = [262144i32] // 2^18 -> 1.0 after csflt(_, 155)
+    let out_pos: [f32; 4] = [0.0f32; 4]
+    let out_t: [f32; 1] = [0.0f32; 1]
+    native_jobmod_69f0_xform_and_recip_simd(m, pts, dscale, bias, denom, delta, mut out_pos, mut out_t, 1u64)
+    // w = (3, 8, 15, 0), pos = 2*w + 1 = (7, 17, 31, 0)
+    assert out_pos[0] == 7.0f32
+    assert out_pos[1] == 17.0f32
+    assert out_pos[2] == 31.0f32
+    let expected_t = 0.5f32 * std.f32.from_bits(0x3A360B60u32)
+    assert std.f32.abs(out_t[0] - expected_t) <= 1.0e-9f32
+
+    // 4. BE 3x signed i16 unpack (0x9888): -1, 0x1234, -32768
+    let b3: [u8; 6] = [0xFFu8, 0xFFu8, 0x12u8, 0x34u8, 0x80u8, 0x00u8]
+    let u3 = native_jobmod_69f0_unpack_int3_s16_be(b3, 0u64)
+    assert u3[0] == -1i32
+    assert u3[1] == 0x1234i32
+    assert u3[2] == -32768i32
+}
+
+test "spu_native_hot jobmod_fbf0 sdiv/mod and jobmod_b668 cross3+pack72 are exact" {
+    // 1. Signed div/mod matching SPU 0xFD68 software division loop
+    let cases: [(i32, i32, i32, i32); 7] = [
+        (0i32, 3i32, 0i32, 0i32),
+        (10i32, 3i32, 3i32, 1i32),
+        (-10i32, 3i32, -3i32, -1i32),
+        (10i32, -3i32, -3i32, 1i32),
+        (-10i32, -3i32, 3i32, -1i32),
+        (2147483647i32, 3i32, 715827882i32, 1i32),
+        (-2147483648i32, -1i32, -2147483648i32, 0i32),
+    ]
+    for i in 0u64..7u64 {
+        let (n, d, eq, er) = cases[i]
+        let (q, r) = native_jobmod_fbf0_sdiv_mod(n, d)
+        assert q == eq
+        assert r == er
+    }
+    let (ea_off, dma_sz) = native_jobmod_fbf0_slot_addr(4i32, 17u32)
+    // (4 + 1) % 3 = 2 -> 21888 + 1024 = 22912; (17 + 15) & ~15 = 32
+    assert ea_off == 22912u32
+    assert dma_sz == 32u32
+    assert native_jobmod_fbf0_select_active_mask(0u8, 0xFFu32, 7u32)
+    assert native_jobmod_fbf0_select_active_mask(1u8, 0x60u32, 3u32)
+    assert !native_jobmod_fbf0_select_active_mask(1u8, 0x40u32, 3u32)
+
+    // 2. 0xB834 orthogonal basis cross-product cofactors & determinant
+    let ex = std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let ey = std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    let ez = std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    let (c0, c1, c2, det) = native_jobmod_b668_cross3_det_simd(ex, ey, ez)
+    assert std.simd.f32x4.lane(c0, 2u64) == 1.0f32
+    assert std.simd.f32x4.lane(c1, 1u64) == 1.0f32
+    assert std.simd.f32x4.lane(c2, 0u64) == 1.0f32
+    assert det == 1.0f32
+
+    // 3. 0xB688 72-byte BE record packer + bounds check
+    let buf: [u8; 72] = [0u8; 72]
+    let short_buf: [u8; 40] = [0u8; 40]
+    let id = Mat4.identity()
+    assert !native_jobmod_b668_pack_record72(mut short_buf, 0u64, 0xCAFEBABEu32, id)
+    assert native_jobmod_b668_pack_record72(mut buf, 0u64, 0xCAFEBABEu32, id)
+    assert ps3_core.read_be_u32(buf, 0u64) == 0x00441EFCu32
+    assert ps3_core.read_be_u32(buf, 4u64) == 0xCAFEBABEu32
+    assert std.f32.from_bits(ps3_core.read_be_u32(buf, 8u64)) == 1.0f32
+    assert std.f32.from_bits(ps3_core.read_be_u32(buf, 68u64)) == 1.0f32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn spu_native_hot_zero_alloc_check(
+    planes: [simd<f32, 4>; 4],
+    m: Mat4,
+    qaabb: [u8],
+    mut vis: [u8],
+    mut node_out: [u8],
+    src_h: [u16],
+    mut dst_f: [f32],
+) -> u64 {
+    native_jobmod_69f0_f16_to_f32_batch_simd(src_h, mut dst_f, 4u64)
+    let xformed = native_jobmod_55b0_xform_affine_node_simd(
+        m,
+        [1.0f32, 2.0f32, 3.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+    )
+    let _ = native_jobmod_55b0_pack_node64_be(mut node_out, 0u64, xformed)
+    native_jobmod_5334_cull_qaabb_batch_simd(planes, m, qaabb, mut vis, 2u64)
+}
+
+test "spu_native_hot jobmod_5334, jobmod_55b0 run exact with ZERO heap allocations" {
+    // qAABB #0: sx=18 (scale=1.0), center=(0,0,0), sy=18, ext=(1,1,1) -> [-1,1]^3 (visible)
+    // qAABB #1: sx=18, center=(50,0,0), sy=18, ext=(1,1,1) -> [49,51]x[-1,1]^2 (culled)
+    let qaabb: [u8; 16] = [
+        18u8, 0u8, 0u8, 0u8, 18u8, 1u8, 1u8, 1u8,
+        18u8, 50u8, 0u8, 0u8, 18u8, 1u8, 1u8, 1u8,
+    ]
+    let (mn0, mx0) = native_jobmod_5334_unpack_qaabb_simd(qaabb, 0u64)
+    assert std.simd.f32x4.lane(mn0, 0u64) == -1.0f32
+    assert std.simd.f32x4.lane(mx0, 0u64) == 1.0f32
+
+    let planes: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([-1.0f32, 0.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, -1.0f32, 0.0f32, 10.0f32]),
+    ]
+    let m = Mat4.from_rows(
+        [2.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 3.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 4.0f32, 0.0f32],
+        [1.0f32, 2.0f32, 3.0f32, 1.0f32],
+    )
+    let vis: [u8; 2] = [0u8; 2]
+    let node_out: [u8; 64] = [0u8; 64]
+    let src_h: [u16; 4] = [0x3C00u16, 0x4000u16, 0x4200u16, 0x4400u16]
+    let dst_f: [f32; 4] = [0.0f32; 4]
+
+    let nvis = spu_native_hot_zero_alloc_check(planes, m, qaabb, mut vis, mut node_out, src_h, mut dst_f)
+    assert nvis == 1u64
+    assert vis[0] == 1u8
+    assert vis[1] == 0u8
+    // 0x55B0 pos = (1*2+1, 2*3+2, 3*4+3) = (3, 8, 15)
+    assert std.f32.from_bits(ps3_core.read_be_u32(node_out, 48u64)) == 3.0f32
+    assert std.f32.from_bits(ps3_core.read_be_u32(node_out, 52u64)) == 8.0f32
+    assert std.f32.from_bits(ps3_core.read_be_u32(node_out, 56u64)) == 15.0f32
+    assert spu_native_hot_count() == 16u64
+}

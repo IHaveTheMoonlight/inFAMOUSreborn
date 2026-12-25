@@ -1,0 +1,390 @@
+namespace ps3_cpu_state
+
+// ============================================================================
+// PPU Architectural State (Cell Broadband Engine PowerPC64)
+// ============================================================================
+
+pub const PPU_CR_LT: u8 = 0x8u8
+pub const PPU_CR_GT: u8 = 0x4u8
+pub const PPU_CR_EQ: u8 = 0x2u8
+pub const PPU_CR_SO: u8 = 0x1u8
+
+pub const PPU_XER_SO: u32 = 0x80000000u32
+pub const PPU_XER_OV: u32 = 0x40000000u32
+pub const PPU_XER_CA: u32 = 0x20000000u32
+
+pub const PPU_VSCR_NJ: u32 = 0x00010000u32
+pub const PPU_VSCR_SAT: u32 = 0x00000001u32
+
+pub struct PpuContext {
+    pub gpr: [u64; 32]
+    pub fpr: [f64; 32]
+    pub vr: [ps3_core.U128; 32]
+    pub cr: u32
+    pub lr: u64
+    pub ctr: u64
+    pub xer: u32
+    pub fpscr: u32
+    pub vscr: u32
+    pub cia: u64
+    pub thread_id: u64
+    pub reserve_addr: u64
+    pub reserve_value: u64
+    pub reserve_epoch: u64
+    pub reserve_valid: bool
+    pub halted: bool
+    pub exit_code: i32
+    pub trampoline_fn: u32
+}
+
+pub fn PpuContext.new() -> PpuContext {
+    PpuContext {
+        gpr: [0u64; 32],
+        fpr: [0.0f64; 32],
+        vr: [ps3_core.U128.zero(); 32],
+        cr: 0u32,
+        lr: 0u64,
+        ctr: 0u64,
+        xer: 0u32,
+        fpscr: 0u32,
+        vscr: 0u32,
+        cia: 0u64,
+        thread_id: 1u64,
+        reserve_addr: 0u64,
+        reserve_value: 0u64,
+        reserve_epoch: 0u64,
+        reserve_valid: false,
+        halted: false,
+        exit_code: 0i32,
+        trampoline_fn: 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn PpuContext.cr_get(ctx: PpuContext, field: u32) -> u8 {
+    let shift = 28u32 - ((field & 7u32) * 4u32)
+    ((ctx.cr >> shift) & 0xFu32).to_u8()
+}
+
+@overflow(wrap)
+pub fn PpuContext.cr_set(mut ctx: PpuContext, field: u32, value: u8) {
+    let shift = 28u32 - ((field & 7u32) * 4u32)
+    let mask = (0xFu32 << shift) ^ 0xFFFFFFFFu32
+    ctx.cr = (ctx.cr & mask) | ((value & 0xFu8).to_u32() << shift)
+}
+
+@overflow(wrap)
+pub fn PpuContext.cr_bit(ctx: PpuContext, bit: u32) -> bool {
+    let shift = 31u32 - (bit & 31u32)
+    ((ctx.cr >> shift) & 1u32) != 0u32
+}
+
+@overflow(wrap)
+pub fn PpuContext.cr_set_bit(mut ctx: PpuContext, bit: u32, val: bool) {
+    let shift = 31u32 - (bit & 31u32)
+    let mask = 1u32 << shift
+    if val {
+        ctx.cr = ctx.cr | mask
+    } else {
+        ctx.cr = ctx.cr & (mask ^ 0xFFFFFFFFu32)
+    }
+}
+
+pub fn PpuContext.cr_set_s64(mut ctx: PpuContext, field: u32, a: i64, b: i64) {
+    let val: u8 = if a < b { PPU_CR_LT } else if a > b { PPU_CR_GT } else { PPU_CR_EQ }
+    let so: u8 = if (ctx.xer & PPU_XER_SO) != 0u32 { PPU_CR_SO } else { 0u8 }
+    ctx.cr_set(field, val | so)
+}
+
+pub fn PpuContext.cr_set_u64(mut ctx: PpuContext, field: u32, a: u64, b: u64) {
+    let val: u8 = if a < b { PPU_CR_LT } else if a > b { PPU_CR_GT } else { PPU_CR_EQ }
+    let so: u8 = if (ctx.xer & PPU_XER_SO) != 0u32 { PPU_CR_SO } else { 0u8 }
+    ctx.cr_set(field, val | so)
+}
+
+pub fn PpuContext.cr_set_s32(mut ctx: PpuContext, field: u32, a: i32, b: i32) {
+    ctx.cr_set_s64(field, a.to_i64(), b.to_i64())
+}
+
+pub fn PpuContext.cr_set_u32(mut ctx: PpuContext, field: u32, a: u32, b: u32) {
+    ctx.cr_set_u64(field, a.to_u64(), b.to_u64())
+}
+
+pub fn PpuContext.cr_set_f64(mut ctx: PpuContext, field: u32, a: f64, b: f64) {
+    let val: u8 = if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        PPU_CR_SO
+    } else if a < b {
+        PPU_CR_LT
+    } else if a > b {
+        PPU_CR_GT
+    } else {
+        PPU_CR_EQ
+    }
+    ctx.cr_set(field, val)
+}
+
+pub fn PpuContext.xer_ca(ctx: PpuContext) -> bool {
+    (ctx.xer & PPU_XER_CA) != 0u32
+}
+
+pub fn PpuContext.xer_ov(ctx: PpuContext) -> bool {
+    (ctx.xer & PPU_XER_OV) != 0u32
+}
+
+pub fn PpuContext.xer_so(ctx: PpuContext) -> bool {
+    (ctx.xer & PPU_XER_SO) != 0u32
+}
+
+@overflow(wrap)
+pub fn PpuContext.xer_set_ca(mut ctx: PpuContext, ca: bool) {
+    if ca {
+        ctx.xer = ctx.xer | PPU_XER_CA
+    } else {
+        ctx.xer = ctx.xer & (PPU_XER_CA ^ 0xFFFFFFFFu32)
+    }
+}
+
+@overflow(wrap)
+pub fn PpuContext.xer_set_ov(mut ctx: PpuContext, ov: bool) {
+    if ov {
+        ctx.xer = ctx.xer | PPU_XER_OV | PPU_XER_SO
+    } else {
+        ctx.xer = ctx.xer & (PPU_XER_OV ^ 0xFFFFFFFFu32)
+    }
+}
+
+@overflow(wrap)
+pub fn PpuContext.set_stack(mut ctx: PpuContext, stack_base: u64, stack_size: u64) {
+    let sp = (stack_base + stack_size - 48u64) & 0xFFFFFFFFFFFFFFF0u64
+    ctx.gpr[1] = sp
+}
+
+pub fn PpuContext.arg(ctx: PpuContext, idx: u64) -> u64 {
+    ctx.gpr[3u64 + (idx & 7u64)]
+}
+
+pub fn PpuContext.set_ret(mut ctx: PpuContext, val: u64) {
+    ctx.gpr[3] = val
+}
+
+pub fn PpuContext.set_ret_i32(mut ctx: PpuContext, val: i32) {
+    ctx.gpr[3] = val.to_i64().to_u64()
+}
+
+// ============================================================================
+// SPU Architectural State (Cell Synergistic Processing Unit)
+// ============================================================================
+
+pub const SPU_LS_SIZE: u64 = 262144u64
+pub const SPU_LS_MASK: u32 = 0x3FFFFu32
+pub const SPU_CHANNEL_CAP: u64 = 64u64
+pub const SPU_IN_MBOX_HW_DEPTH: u32 = 4u32
+
+pub const SPU_STATUS_STOPPED: u32 = 0x0u32
+pub const SPU_STATUS_RUNNING: u32 = 0x1u32
+pub const SPU_STATUS_STOPPED_BY_STOP: u32 = 0x2u32
+pub const SPU_STATUS_STOPPED_BY_HALT: u32 = 0x4u32
+pub const SPU_STATUS_WAITING_CHANNEL: u32 = 0x8u32
+pub const SPU_STATUS_SINGLE_STEP: u32 = 0x10u32
+
+// SPU channel IDs
+pub const SPU_RD_EVENT_STAT: u32 = 0u32
+pub const SPU_WR_EVENT_MASK: u32 = 1u32
+pub const SPU_WR_EVENT_ACK: u32 = 2u32
+pub const SPU_RD_SIG_NOTIFY1: u32 = 3u32
+pub const SPU_RD_SIG_NOTIFY2: u32 = 4u32
+pub const SPU_WR_DEC: u32 = 7u32
+pub const SPU_RD_DEC: u32 = 8u32
+pub const SPU_RD_EVENT_MASK: u32 = 11u32
+pub const SPU_RD_MACH_STAT: u32 = 13u32
+pub const SPU_WR_SRR0: u32 = 14u32
+pub const SPU_RD_SRR0: u32 = 15u32
+pub const SPU_WR_OUT_MBOX: u32 = 28u32
+pub const SPU_RD_IN_MBOX: u32 = 29u32
+pub const SPU_WR_OUT_INTR_MBOX: u32 = 30u32
+
+// MFC channel IDs
+pub const MFC_WR_MS_SYNC_REQ: u32 = 9u32
+pub const MFC_RD_TAG_MASK: u32 = 12u32
+pub const MFC_LSA: u32 = 16u32
+pub const MFC_EAH: u32 = 17u32
+pub const MFC_EAL: u32 = 18u32
+pub const MFC_SIZE: u32 = 19u32
+pub const MFC_TAG_ID: u32 = 20u32
+pub const MFC_CMD: u32 = 21u32
+pub const MFC_WR_TAG_MASK: u32 = 22u32
+pub const MFC_WR_TAG_UPDATE: u32 = 23u32
+pub const MFC_RD_TAG_STAT: u32 = 24u32
+pub const MFC_RD_LIST_STALL_STAT: u32 = 25u32
+pub const MFC_WR_LIST_STALL_ACK: u32 = 26u32
+pub const MFC_RD_ATOMIC_STAT: u32 = 27u32
+
+// MFC DMA command opcodes
+pub const MFC_PUT_CMD: u32 = 0x20u32
+pub const MFC_PUTB_CMD: u32 = 0x21u32
+pub const MFC_PUTF_CMD: u32 = 0x22u32
+pub const MFC_GET_CMD: u32 = 0x40u32
+pub const MFC_GETB_CMD: u32 = 0x41u32
+pub const MFC_GETF_CMD: u32 = 0x42u32
+pub const MFC_PUTL_CMD: u32 = 0x24u32
+pub const MFC_PUTLB_CMD: u32 = 0x25u32
+pub const MFC_PUTLF_CMD: u32 = 0x26u32
+pub const MFC_GETL_CMD: u32 = 0x44u32
+pub const MFC_GETLB_CMD: u32 = 0x45u32
+pub const MFC_GETLF_CMD: u32 = 0x46u32
+pub const MFC_SNDSIG_CMD: u32 = 0xA0u32
+pub const MFC_BARRIER_CMD: u32 = 0xC0u32
+pub const MFC_EIEIO_CMD: u32 = 0xC8u32
+pub const MFC_SYNC_CMD: u32 = 0xCCu32
+pub const MFC_GETLLAR_CMD: u32 = 0xD0u32
+pub const MFC_PUTLLC_CMD: u32 = 0xB4u32
+pub const MFC_PUTLLUC_CMD: u32 = 0xB0u32
+pub const MFC_PUTQLLUC_CMD: u32 = 0xB8u32
+
+pub struct SpuChannel {
+    pub q: [u32; 64]
+    pub head: u32
+    pub count: u32
+}
+
+pub fn SpuChannel.new() -> SpuChannel {
+    SpuChannel {
+        q: [0u32; 64],
+        head: 0u32,
+        count: 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn SpuChannel.push(mut ch: SpuChannel, val: u32) -> bool {
+    if ch.count >= 64u32 { return false }
+    let idx = ((ch.head + ch.count) & 63u32).to_u64()
+    ch.q[idx] = val
+    ch.count = ch.count + 1u32
+    true
+}
+
+@overflow(wrap)
+pub fn SpuChannel.pop(mut ch: SpuChannel) -> Option<u32> {
+    if ch.count == 0u32 { return .None }
+    let v = ch.q[(ch.head & 63u32).to_u64()]
+    ch.head = (ch.head + 1u32) & 63u32
+    ch.count = ch.count - 1u32
+    .Some(v)
+}
+
+pub struct SpuContext {
+    pub gpr: [ps3_core.U128; 128]
+    pub ls: Vec<u8>
+    pub pc: u32
+    pub status: u32
+    pub stop_code: u32
+    pub spu_id: u32
+    pub spu_group_id: u32
+    pub image_id: i32
+    pub park_on_empty_inmbox: bool
+    pub decrementer: u32
+    pub dec_base_ns: u64
+    pub srr0: u32
+    pub event_status: u32
+    pub event_mask: u32
+    pub ch_out_mbox: SpuChannel
+    pub ch_in_mbox: SpuChannel
+    pub ch_out_intr_mbox: SpuChannel
+    pub ch_sig_notify1: SpuChannel
+    pub ch_sig_notify2: SpuChannel
+    pub rcv_evt: [u32; 4]
+    pub rcv_evt_n: u32
+    pub rcv_evt_i: u32
+    pub mfc_lsa: u32
+    pub mfc_eah: u32
+    pub mfc_eal: u32
+    pub mfc_size: u32
+    pub mfc_tag: u32
+    pub mfc_tag_mask: u32
+    pub mfc_tag_stat: u32
+    pub mfc_atomic_stat: u32
+    pub reserve_ea: u32
+    pub reserve_valid: bool
+    pub reserve_epoch: u64
+    pub frag_delta: u32
+}
+
+pub fn SpuContext.new(spu_id: u32) -> SpuContext {
+    let ls = Vec.with_capacity<u8>(SPU_LS_SIZE)
+    for _i in 0u64..SPU_LS_SIZE {
+        ls.push(0u8)
+    }
+    SpuContext {
+        gpr: [ps3_core.U128.zero(); 128],
+        ls,
+        pc: 0u32,
+        status: SPU_STATUS_STOPPED,
+        stop_code: 0u32,
+        spu_id,
+        spu_group_id: 0u32,
+        image_id: 0i32,
+        park_on_empty_inmbox: false,
+        decrementer: 0xFFFFFFFFu32,
+        dec_base_ns: 0u64,
+        srr0: 0u32,
+        event_status: 0u32,
+        event_mask: 0u32,
+        ch_out_mbox: SpuChannel.new(),
+        ch_in_mbox: SpuChannel.new(),
+        ch_out_intr_mbox: SpuChannel.new(),
+        ch_sig_notify1: SpuChannel.new(),
+        ch_sig_notify2: SpuChannel.new(),
+        rcv_evt: [0u32; 4],
+        rcv_evt_n: 0u32,
+        rcv_evt_i: 0u32,
+        mfc_lsa: 0u32,
+        mfc_eah: 0u32,
+        mfc_eal: 0u32,
+        mfc_size: 0u32,
+        mfc_tag: 0u32,
+        mfc_tag_mask: 0u32,
+        mfc_tag_stat: 0u32,
+        mfc_atomic_stat: 0u32,
+        reserve_ea: 0u32,
+        reserve_valid: false,
+        reserve_epoch: 0u64,
+        frag_delta: 0u32,
+    }
+}
+
+@overflow(wrap)
+pub fn SpuContext.ls_read_u32(ctx: SpuContext, lsa: u32) -> u32 {
+    let a = (lsa & 0x3FFFCu32).to_u64()
+    ps3_core.read_be_u32(ctx.ls.view_of(), a)
+}
+
+@overflow(wrap)
+pub fn SpuContext.ls_write_u32(mut ctx: SpuContext, lsa: u32, val: u32) {
+    let a = (lsa & 0x3FFFCu32).to_u64()
+    ctx.ls[a] = (val >> 24u32).to_u8()
+    ctx.ls[a + 1u64] = (val >> 16u32).to_u8()
+    ctx.ls[a + 2u64] = (val >> 8u32).to_u8()
+    ctx.ls[a + 3u64] = val.to_u8()
+}
+
+@overflow(wrap)
+pub fn SpuContext.ls_read128(ctx: SpuContext, lsa: u32) -> ps3_core.U128 {
+    let a = (lsa & 0x3FFF0u32).to_u64()
+    let raw = ctx.ls.view_of()
+    ps3_core.U128 {
+        w0: ps3_core.read_be_u32(raw, a),
+        w1: ps3_core.read_be_u32(raw, a + 4u64),
+        w2: ps3_core.read_be_u32(raw, a + 8u64),
+        w3: ps3_core.read_be_u32(raw, a + 12u64),
+    }
+}
+
+@overflow(wrap)
+pub fn SpuContext.ls_write128(mut ctx: SpuContext, lsa: u32, val: ps3_core.U128) {
+    let a = lsa & 0x3FFF0u32
+    ctx.ls_write_u32(a, val.w0)
+    ctx.ls_write_u32(a + 4u32, val.w1)
+    ctx.ls_write_u32(a + 8u32, val.w2)
+    ctx.ls_write_u32(a + 12u32, val.w3)
+}

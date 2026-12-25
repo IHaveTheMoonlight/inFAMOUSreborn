@@ -35,16 +35,38 @@ def main():
     if mode not in ('ab', 'all'):
         raise SystemExit('ppu_memacc_v243: --mode must be ab or all (got %r)' % mode)
     names = set()
+    all_funcs = False
     for ln in open(opts['--list'], encoding='utf-8', errors='replace'):
         ln = ln.split('#', 1)[0].strip()
-        if ln: names.add(ln.split()[0])
+        if ln == '*': all_funcs = True
+        elif ln: names.add(ln.split()[0])
     hdr = opts['--hdr'].replace('\\', '/')
     L = open(src, encoding='utf-8', errors='replace').read().split('\n')
-    sig = re.compile(r'^void (func_[0-9A-Fa-z_]+)\(ppu_context\* ctx\) \{')
+    sig = re.compile(r'^void (func_[0-9A-Fa-z_]+)\(ppu_context\*(?:\s+__restrict)?\s+ctx\) \{')
     defs = {}
     for i, l in enumerate(L):
         m = sig.match(l)
         if m: defs[m.group(1)] = i
+    if all_funcs and mode == 'all':
+        o = []; inc_done = False; lean_on = False; nt = 0
+        for l in L:
+            if not inc_done and l.startswith('#include "ppu_recomp.h"'):
+                o.append(l); o.append('#include "%s"   /* v243A ppu_memacc_v243.py (ALL funcs) */' % hdr); inc_done = True; continue
+            m = sig.match(l)
+            if m:
+                if not lean_on:
+                    o.extend(LEAN_ON)
+                    lean_on = True
+                nt += 1
+            o.append(l)
+        if lean_on:
+            o.extend(LEAN_OFF)
+        if nt and not inc_done:
+            raise SystemExit('ppu_memacc_v243: no #include "ppu_recomp.h" line in ' + src)
+        open(dst, 'w', encoding='utf-8', newline='\n').write('\n'.join(o))
+        if '--stats' in opts:
+            print('%s: v243A memlean ALL-TU direct bodies %d functions' % (src, nt))
+        return
     targets = set()
     for n in names:
         if n + '__n' in defs: targets.add(n + '__n')

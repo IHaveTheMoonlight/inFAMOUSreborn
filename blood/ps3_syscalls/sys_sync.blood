@@ -1,0 +1,1075 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// Helpers: thread priority lookup & waiter ordering
+// ============================================================================
+
+priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
+    for i in 0u64..kernel.threads.len() {
+        if kernel.threads[i].active && kernel.threads[i].id == tid {
+            return kernel.threads[i].priority
+        }
+    }
+    1000i32
+}
+
+priv fn insert_waiter(mut waiters: Vec<u64>, kernel: Lv2Kernel, protocol: u32, tid: u64) {
+    for i in 0u64..waiters.len() {
+        if waiters[i] == tid { return }
+    }
+    if protocol == SYS_SYNC_FIFO {
+        waiters.push(tid)
+        return
+    }
+    let prio = thread_priority(kernel, tid)
+    let insert_at = waiters.len()
+    for i in 0u64..waiters.len() {
+        if prio < thread_priority(kernel, waiters[i]) {
+            insert_at = i
+            break
+        }
+    }
+    waiters.push(tid)
+    let j = waiters.len() - 1u64
+    while j > insert_at {
+        let tmp = waiters[j - 1u64]
+        waiters[j - 1u64] = waiters[j]
+        waiters[j] = tmp
+        j = j - 1u64
+    }
+}
+
+priv fn remove_waiter(mut waiters: Vec<u64>, tid: u64) {
+    let found: Option<u64> = .None
+    for i in 0u64..waiters.len() {
+        if waiters[i] == tid {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return }
+    let i = idx
+    while i + 1u64 < waiters.len() {
+        waiters[i] = waiters[i + 1u64]
+        i = i + 1u64
+    }
+    let _ = try waiters.pop()
+}
+
+// ============================================================================
+// sys_mutex (100..104) — recursive + FIFO/priority + owner tracking
+// ============================================================================
+
+// r3 = u32* mutex_id_out, r4 = sys_mutex_attribute_t* attr
+// attr layout (BE): +0 protocol(u32), +4 recursive(u32), +8 pshared(u32),
+//                   +12 adaptive(u32), +16 key(u64), +24 name[8] (or flags@24)
+pub fn sys_mutex_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id_out_ea = ctx.arg(0u64).to_u32()
+    let attr_ea = ctx.arg(1u64).to_u32()
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.mutexes.len() {
+        if !kernel.mutexes[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.mutexes.len() >= SYS_MUTEX_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.mutexes.len()
+            kernel.mutexes.push(MutexInfo {})
+            idx
+        },
+    }
+
+    let protocol = SYS_SYNC_PRIORITY
+    let recursive = false
+    let pshared = 0u32
+    let adaptive = 0u32
+    let key = 0u64
+    let flags = 0i32
+    let name = ""
+
+    if attr_ea != 0u32 {
+        protocol = vm.read_u32(attr_ea + 0u32)
+        if protocol == 0u32 { protocol = SYS_SYNC_PRIORITY }
+        let rec_val = vm.read_u32(attr_ea + 4u32)
+        recursive = rec_val == SYS_SYNC_RECURSIVE
+        pshared = vm.read_u32(attr_ea + 8u32)
+        adaptive = vm.read_u32(attr_ea + 12u32)
+        key = vm.read_u64(attr_ea + 16u32)
+        flags = vm.read_u32(attr_ea + 24u32).to_i32()
+        name = read_guest_name8(vm, attr_ea + 32u32)
+        if name.len() == 0u64 {
+            name = read_guest_name8(vm, attr_ea + 24u32)
+        }
+    }
+
+    kernel.mutexes[slot].active = true
+    kernel.mutexes[slot].protocol = protocol
+    kernel.mutexes[slot].recursive = recursive
+    kernel.mutexes[slot].pshared = pshared
+    kernel.mutexes[slot].adaptive = adaptive
+    kernel.mutexes[slot].key = key
+    kernel.mutexes[slot].flags = flags
+    kernel.mutexes[slot].name = name
+    kernel.mutexes[slot].owner_tid = 0u64
+    kernel.mutexes[slot].lock_count = 0i32
+    kernel.mutexes[slot].waiters.clear()
+
+    let mutex_id = (slot + 1u64).to_u32()
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, mutex_id)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_mutex_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let mutex_id = ctx.arg(0u64).to_u32()
+    if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (mutex_id - 1u32).to_u64()
+    if !kernel.mutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.mutexes[idx].lock_count > 0i32 || kernel.mutexes[idx].waiters.len() > 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.mutexes[idx].active = false
+    kernel.mutexes[idx].owner_tid = 0u64
+    kernel.mutexes[idx].lock_count = 0i32
+    kernel.mutexes[idx].waiters.clear()
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_mutex_lock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let mutex_id = ctx.arg(0u64).to_u32()
+    let timeout_us = ctx.arg(1u64)
+    if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (mutex_id - 1u32).to_u64()
+    if !kernel.mutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let tid = ctx.thread_id
+    if kernel.mutexes[idx].lock_count == 0i32 {
+        kernel.mutexes[idx].owner_tid = tid
+        kernel.mutexes[idx].lock_count = 1i32
+        remove_waiter(mut kernel.mutexes[idx].waiters, tid)
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    if kernel.mutexes[idx].owner_tid == tid {
+        if kernel.mutexes[idx].recursive {
+            kernel.mutexes[idx].lock_count = kernel.mutexes[idx].lock_count + 1i32
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+        return set_ret(mut ctx, ps3_core.CELL_EMUTEX_DEADLK)
+    }
+    if timeout_us > 0u64 {
+        kernel.now_usec = kernel.now_usec + timeout_us
+        return set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
+    }
+    let proto = kernel.mutexes[idx].protocol
+    let prio = thread_priority(kernel, tid)
+    let exists = false
+    for i in 0u64..kernel.mutexes[idx].waiters.len() {
+        if kernel.mutexes[idx].waiters[i] == tid {
+            exists = true
+            break
+        }
+    }
+    if !exists {
+        if proto == SYS_SYNC_FIFO {
+            kernel.mutexes[idx].waiters.push(tid)
+        } else {
+            let insert_at = kernel.mutexes[idx].waiters.len()
+            for i in 0u64..kernel.mutexes[idx].waiters.len() {
+                if prio < thread_priority(kernel, kernel.mutexes[idx].waiters[i]) {
+                    insert_at = i
+                    break
+                }
+            }
+            kernel.mutexes[idx].waiters.push(tid)
+            let j = kernel.mutexes[idx].waiters.len() - 1u64
+            while j > insert_at {
+                let tmp = kernel.mutexes[idx].waiters[j - 1u64]
+                kernel.mutexes[idx].waiters[j - 1u64] = kernel.mutexes[idx].waiters[j]
+                kernel.mutexes[idx].waiters[j] = tmp
+                j = j - 1u64
+            }
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_EBUSY)
+}
+
+pub fn sys_mutex_trylock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let mutex_id = ctx.arg(0u64).to_u32()
+    if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (mutex_id - 1u32).to_u64()
+    if !kernel.mutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let tid = ctx.thread_id
+    if kernel.mutexes[idx].lock_count == 0i32 {
+        kernel.mutexes[idx].owner_tid = tid
+        kernel.mutexes[idx].lock_count = 1i32
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    if kernel.mutexes[idx].owner_tid == tid {
+        if kernel.mutexes[idx].recursive {
+            kernel.mutexes[idx].lock_count = kernel.mutexes[idx].lock_count + 1i32
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+        return set_ret(mut ctx, ps3_core.CELL_EMUTEX_DEADLK)
+    }
+    set_ret(mut ctx, ps3_core.CELL_EBUSY)
+}
+
+pub fn sys_mutex_unlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let mutex_id = ctx.arg(0u64).to_u32()
+    if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (mutex_id - 1u32).to_u64()
+    if !kernel.mutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.mutexes[idx].lock_count == 0i32 || kernel.mutexes[idx].owner_tid != ctx.thread_id {
+        return set_ret(mut ctx, ps3_core.CELL_EMUTEX_UNLOCK_NOT_OWNED)
+    }
+    kernel.mutexes[idx].lock_count = kernel.mutexes[idx].lock_count - 1i32
+    if kernel.mutexes[idx].lock_count == 0i32 {
+        if kernel.mutexes[idx].waiters.len() > 0u64 {
+            let next_tid = kernel.mutexes[idx].waiters[0]
+            remove_waiter(mut kernel.mutexes[idx].waiters, next_tid)
+            kernel.mutexes[idx].owner_tid = next_tid
+            kernel.mutexes[idx].lock_count = 1i32
+        } else {
+            kernel.mutexes[idx].owner_tid = 0u64
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_cond (105..110) — explicit waiter queue + recursive depth restore
+// ============================================================================
+
+// r3 = u32* cond_id_out, r4 = mutex_id, r5 = sys_cond_attribute_t* attr
+pub fn sys_cond_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_ea = ctx.arg(0u64).to_u32()
+    let mutex_id = ctx.arg(1u64).to_u32()
+    let attr_ea = ctx.arg(2u64).to_u32()
+
+    if mutex_id == 0u32 || mutex_id.to_u64() > kernel.mutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if !kernel.mutexes[(mutex_id - 1u32).to_u64()].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.conds.len() {
+        if !kernel.conds[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.conds.len() >= SYS_COND_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.conds.len()
+            kernel.conds.push(CondInfo {})
+            idx
+        },
+    }
+
+    let key = 0u64
+    let name = ""
+    if attr_ea != 0u32 {
+        key = vm.read_u64(attr_ea + 8u32)
+        name = read_guest_name8(vm, attr_ea + 8u32)
+    }
+
+    kernel.conds[slot].active = true
+    kernel.conds[slot].mutex_id = mutex_id
+    kernel.conds[slot].key = key
+    kernel.conds[slot].name = name
+    kernel.conds[slot].waiters.clear()
+
+    let cond_id = (slot + 1u64).to_u32()
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, cond_id)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_cond_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let cond_id = ctx.arg(0u64).to_u32()
+    if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (cond_id - 1u32).to_u64()
+    if !kernel.conds[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.conds[idx].waiters.len() > 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.conds[idx].active = false
+    kernel.conds[idx].mutex_id = 0u32
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// Cooperative wait helpers for multi-PPU schedulers and deterministic testing
+pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) -> i32 {
+    if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
+        return ps3_core.CELL_ESRCH
+    }
+    let cidx = (cond_id - 1u32).to_u64()
+    if !kernel.conds[cidx].active {
+        return ps3_core.CELL_ESRCH
+    }
+    let mid = kernel.conds[cidx].mutex_id
+    if mid == 0u32 || mid.to_u64() > kernel.mutexes.len() {
+        return ps3_core.CELL_ESRCH
+    }
+    let midx = (mid - 1u32).to_u64()
+    if !kernel.mutexes[midx].active {
+        return ps3_core.CELL_ESRCH
+    }
+    if kernel.mutexes[midx].owner_tid != tid || kernel.mutexes[midx].lock_count <= 0i32 {
+        return ps3_core.CELL_ECOND_NOT_OWNED
+    }
+    let saved_depth = kernel.mutexes[midx].lock_count
+    let prio = thread_priority(kernel, tid)
+    let proto = kernel.mutexes[midx].protocol
+
+    // Release mutex while parked (handoff to next waiter if any)
+    if kernel.mutexes[midx].waiters.len() > 0u64 {
+        let next_tid = kernel.mutexes[midx].waiters[0]
+        remove_waiter(mut kernel.mutexes[midx].waiters, next_tid)
+        kernel.mutexes[midx].owner_tid = next_tid
+        kernel.mutexes[midx].lock_count = 1i32
+    } else {
+        kernel.mutexes[midx].owner_tid = 0u64
+        kernel.mutexes[midx].lock_count = 0i32
+    }
+
+    let w = CondWaiter { tid, priority: prio, signalled: false, saved_lock_count: saved_depth }
+    if proto == SYS_SYNC_FIFO {
+        kernel.conds[cidx].waiters.push(w)
+    } else {
+        let insert_at = kernel.conds[cidx].waiters.len()
+        for i in 0u64..kernel.conds[cidx].waiters.len() {
+            if prio < kernel.conds[cidx].waiters[i].priority {
+                insert_at = i
+                break
+            }
+        }
+        kernel.conds[cidx].waiters.push(w)
+        let j = kernel.conds[cidx].waiters.len() - 1u64
+        while j > insert_at {
+            let tmp = kernel.conds[cidx].waiters[j - 1u64]
+            kernel.conds[cidx].waiters[j - 1u64] = kernel.conds[cidx].waiters[j]
+            kernel.conds[cidx].waiters[j] = tmp
+            j = j - 1u64
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn Lv2Kernel.cond_complete_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) -> i32 {
+    if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
+        return ps3_core.CELL_ESRCH
+    }
+    let cidx = (cond_id - 1u32).to_u64()
+    if !kernel.conds[cidx].active {
+        return ps3_core.CELL_ESRCH
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..kernel.conds[cidx].waiters.len() {
+        if kernel.conds[cidx].waiters[i].tid == tid {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(widx) = found else { return ps3_core.CELL_ESRCH }
+    if !kernel.conds[cidx].waiters[widx].signalled {
+        return ps3_core.CELL_EAGAIN
+    }
+    let saved_depth = kernel.conds[cidx].waiters[widx].saved_lock_count
+    let mid = kernel.conds[cidx].mutex_id
+    let i = widx
+    while i + 1u64 < kernel.conds[cidx].waiters.len() {
+        kernel.conds[cidx].waiters[i] = kernel.conds[cidx].waiters[i + 1u64]
+        i = i + 1u64
+    }
+    let _ = try kernel.conds[cidx].waiters.pop()
+    let midx = (mid - 1u32).to_u64()
+    kernel.mutexes[midx].owner_tid = tid
+    kernel.mutexes[midx].lock_count = saved_depth
+    ps3_core.CELL_OK
+}
+
+// r3 = cond_id, r4 = timeout_usec
+pub fn sys_cond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let cond_id = ctx.arg(0u64).to_u32()
+    let timeout_us = ctx.arg(1u64)
+    if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let cidx = (cond_id - 1u32).to_u64()
+    if !kernel.conds[cidx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let tid = ctx.thread_id
+    // If a cooperative waiter was already signalled, complete the wait now
+    for i in 0u64..kernel.conds[cidx].waiters.len() {
+        if kernel.conds[cidx].waiters[i].tid == tid && kernel.conds[cidx].waiters[i].signalled {
+            let rc = kernel.cond_complete_wait(cond_id, tid)
+            return set_ret(mut ctx, rc)
+        }
+    }
+    let mid = kernel.conds[cidx].mutex_id
+    if mid == 0u32 || mid.to_u64() > kernel.mutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let midx = (mid - 1u32).to_u64()
+    if !kernel.mutexes[midx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.mutexes[midx].owner_tid != tid || kernel.mutexes[midx].lock_count <= 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_ECOND_NOT_OWNED)
+    }
+    if timeout_us > 0u64 {
+        kernel.now_usec = kernel.now_usec + timeout_us
+    }
+    set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
+}
+
+priv fn cond_signal_impl(mut kernel: Lv2Kernel, cond_id: u32, all: bool, target_tid: Option<u64>) -> i32 {
+    if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
+        return ps3_core.CELL_ESRCH
+    }
+    let cidx = (cond_id - 1u32).to_u64()
+    if !kernel.conds[cidx].active {
+        return ps3_core.CELL_ESRCH
+    }
+    match target_tid {
+        .Some(tid) => {
+            for i in 0u64..kernel.conds[cidx].waiters.len() {
+                if kernel.conds[cidx].waiters[i].tid == tid && !kernel.conds[cidx].waiters[i].signalled {
+                    kernel.conds[cidx].waiters[i].signalled = true
+                    break
+                }
+            }
+        },
+        .None => {
+            for i in 0u64..kernel.conds[cidx].waiters.len() {
+                if !kernel.conds[cidx].waiters[i].signalled {
+                    kernel.conds[cidx].waiters[i].signalled = true
+                    if !all { break }
+                }
+            }
+        },
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn sys_cond_signal(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let rc = cond_signal_impl(mut kernel, ctx.arg(0u64).to_u32(), false, .None)
+    set_ret(mut ctx, rc)
+}
+
+pub fn sys_cond_signal_all(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let rc = cond_signal_impl(mut kernel, ctx.arg(0u64).to_u32(), true, .None)
+    set_ret(mut ctx, rc)
+}
+
+pub fn sys_cond_signal_to(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let rc = cond_signal_impl(mut kernel, ctx.arg(0u64).to_u32(), false, .Some(ctx.arg(1u64)))
+    set_ret(mut ctx, rc)
+}
+
+// ============================================================================
+// sys_lwmutex (95..99) & sys_lwcond (111..117)
+// ============================================================================
+
+pub fn sys_lwmutex_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id_out_ea = ctx.arg(0u64).to_u32()
+    let attr_ea = ctx.arg(2u64).to_u32()
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.lwmutexes.len() {
+        if !kernel.lwmutexes[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.lwmutexes.len() >= SYS_LWMUTEX_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.lwmutexes.len()
+            kernel.lwmutexes.push(LwMutexInfo {})
+            idx
+        },
+    }
+    let proto = SYS_SYNC_PRIORITY
+    let recursive = false
+    let name = ""
+    if attr_ea != 0u32 {
+        proto = vm.read_u32(attr_ea)
+        recursive = vm.read_u32(attr_ea + 4u32) == SYS_SYNC_RECURSIVE
+        name = read_guest_name8(vm, attr_ea + 8u32)
+    }
+    kernel.lwmutexes[slot].active = true
+    kernel.lwmutexes[slot].protocol = proto
+    kernel.lwmutexes[slot].recursive = recursive
+    kernel.lwmutexes[slot].name = name
+    kernel.lwmutexes[slot].owner_tid = 0u64
+    kernel.lwmutexes[slot].lock_count = 0i32
+    kernel.lwmutexes[slot].attr_ea = attr_ea
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, (slot + 1u64).to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_lwmutex_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.lwmutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwmutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.lwmutexes[idx].active = false
+    kernel.lwmutexes[idx].owner_tid = 0u64
+    kernel.lwmutexes[idx].lock_count = 0i32
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_lwmutex_lock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let timeout_us = ctx.arg(1u64)
+    if id == 0u32 || id.to_u64() > kernel.lwmutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwmutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.lwmutexes[idx].lock_count == 0i32 {
+        kernel.lwmutexes[idx].owner_tid = ctx.thread_id
+        kernel.lwmutexes[idx].lock_count = 1i32
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    if kernel.lwmutexes[idx].owner_tid == ctx.thread_id {
+        if kernel.lwmutexes[idx].recursive {
+            kernel.lwmutexes[idx].lock_count = kernel.lwmutexes[idx].lock_count + 1i32
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+        return set_ret(mut ctx, ps3_core.CELL_EMUTEX_DEADLK)
+    }
+    if timeout_us > 0u64 {
+        kernel.now_usec = kernel.now_usec + timeout_us
+        return set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
+    }
+    set_ret(mut ctx, ps3_core.CELL_EBUSY)
+}
+
+pub fn sys_lwmutex_trylock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.lwmutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwmutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.lwmutexes[idx].lock_count == 0i32 {
+        kernel.lwmutexes[idx].owner_tid = ctx.thread_id
+        kernel.lwmutexes[idx].lock_count = 1i32
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    if kernel.lwmutexes[idx].owner_tid == ctx.thread_id && kernel.lwmutexes[idx].recursive {
+        kernel.lwmutexes[idx].lock_count = kernel.lwmutexes[idx].lock_count + 1i32
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    set_ret(mut ctx, ps3_core.CELL_EBUSY)
+}
+
+pub fn sys_lwmutex_unlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.lwmutexes.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwmutexes[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.lwmutexes[idx].lock_count == 0i32 || kernel.lwmutexes[idx].owner_tid != ctx.thread_id {
+        return set_ret(mut ctx, ps3_core.CELL_EMUTEX_UNLOCK_NOT_OWNED)
+    }
+    kernel.lwmutexes[idx].lock_count = kernel.lwmutexes[idx].lock_count - 1i32
+    if kernel.lwmutexes[idx].lock_count == 0i32 {
+        kernel.lwmutexes[idx].owner_tid = 0u64
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_lwcond_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id_out_ea = ctx.arg(0u64).to_u32()
+    let lwm_id = ctx.arg(1u64).to_u32()
+    let attr_ea = ctx.arg(2u64).to_u32()
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.lwconds.len() {
+        if !kernel.lwconds[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.lwconds.len() >= SYS_LWCOND_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.lwconds.len()
+            kernel.lwconds.push(LwCondInfo {})
+            idx
+        },
+    }
+    kernel.lwconds[slot].active = true
+    kernel.lwconds[slot].lwmutex_id = lwm_id
+    kernel.lwconds[slot].name = read_guest_name8(vm, attr_ea)
+    kernel.lwconds[slot].waiters.clear()
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, (slot + 1u64).to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_lwcond_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwconds[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.lwconds[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_lwcond_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let timeout_us = ctx.arg(1u64)
+    if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if !kernel.lwconds[(id - 1u32).to_u64()].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if timeout_us > 0u64 {
+        kernel.now_usec = kernel.now_usec + timeout_us
+    }
+    set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
+}
+
+pub fn sys_lwcond_signal(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwconds[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    for i in 0u64..kernel.lwconds[idx].waiters.len() {
+        if !kernel.lwconds[idx].waiters[i].signalled {
+            kernel.lwconds[idx].waiters[i].signalled = true
+            break
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_lwcond_signal_all(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwconds[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    for i in 0u64..kernel.lwconds[idx].waiters.len() {
+        kernel.lwconds[idx].waiters[i].signalled = true
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_lwcond_signal_to(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let target = ctx.arg(1u64)
+    if id == 0u32 || id.to_u64() > kernel.lwconds.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.lwconds[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    for i in 0u64..kernel.lwconds[idx].waiters.len() {
+        if kernel.lwconds[idx].waiters[i].tid == target {
+            kernel.lwconds[idx].waiters[i].signalled = true
+            break
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_rwlock (120..127, 148)
+// ============================================================================
+
+pub fn sys_rwlock_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id_out_ea = ctx.arg(0u64).to_u32()
+    let attr_ea = ctx.arg(1u64).to_u32()
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.rwlocks.len() {
+        if !kernel.rwlocks[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.rwlocks.len() >= SYS_RWLOCK_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.rwlocks.len()
+            kernel.rwlocks.push(RwLockInfo {})
+            idx
+        },
+    }
+
+    let proto = SYS_SYNC_PRIORITY
+    let name = ""
+    if attr_ea != 0u32 {
+        proto = vm.read_u32(attr_ea)
+        if proto == 0u32 { proto = SYS_SYNC_PRIORITY }
+        name = read_guest_name8(vm, attr_ea + 8u32)
+    }
+
+    kernel.rwlocks[slot].active = true
+    kernel.rwlocks[slot].protocol = proto
+    kernel.rwlocks[slot].name = name
+    kernel.rwlocks[slot].readers.clear()
+    kernel.rwlocks[slot].writer_tid = 0u64
+
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, (slot + 1u64).to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_rwlock_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.rwlocks[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.rwlocks[idx].writer_tid != 0u64 || kernel.rwlocks[idx].readers.len() > 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.rwlocks[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_rwlock_rlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let timeout_us = ctx.arg(1u64)
+    if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.rwlocks[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.rwlocks[idx].writer_tid != 0u64 {
+        if kernel.rwlocks[idx].writer_tid == ctx.thread_id {
+            return set_ret(mut ctx, ps3_core.CELL_EDEADLK)
+        }
+        if timeout_us > 0u64 {
+            kernel.now_usec = kernel.now_usec + timeout_us
+            return set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
+        }
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.rwlocks[idx].readers.push(ctx.thread_id)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_rwlock_tryrlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.rwlocks[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.rwlocks[idx].writer_tid != 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.rwlocks[idx].readers.push(ctx.thread_id)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_rwlock_runlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.rwlocks[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let tid = ctx.thread_id
+    let found = false
+    for i in 0u64..kernel.rwlocks[idx].readers.len() {
+        if kernel.rwlocks[idx].readers[i] == tid {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return set_ret(mut ctx, ps3_core.CELL_EPERM)
+    }
+    remove_waiter(mut kernel.rwlocks[idx].readers, tid)
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_rwlock_wlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    let timeout_us = ctx.arg(1u64)
+    if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.rwlocks[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.rwlocks[idx].writer_tid == ctx.thread_id {
+        return set_ret(mut ctx, ps3_core.CELL_EDEADLK)
+    }
+    if kernel.rwlocks[idx].writer_tid != 0u64 || kernel.rwlocks[idx].readers.len() > 0u64 {
+        if timeout_us > 0u64 {
+            kernel.now_usec = kernel.now_usec + timeout_us
+            return set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
+        }
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.rwlocks[idx].writer_tid = ctx.thread_id
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_rwlock_trywlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.rwlocks[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.rwlocks[idx].writer_tid == ctx.thread_id {
+        return set_ret(mut ctx, ps3_core.CELL_EDEADLK)
+    }
+    if kernel.rwlocks[idx].writer_tid != 0u64 || kernel.rwlocks[idx].readers.len() > 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.rwlocks[idx].writer_tid = ctx.thread_id
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_rwlock_wunlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let id = ctx.arg(0u64).to_u32()
+    if id == 0u32 || id.to_u64() > kernel.rwlocks.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (id - 1u32).to_u64()
+    if !kernel.rwlocks[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.rwlocks[idx].writer_tid != ctx.thread_id {
+        return set_ret(mut ctx, ps3_core.CELL_EPERM)
+    }
+    kernel.rwlocks[idx].writer_tid = 0u64
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_semaphore (90..94, 114)
+// ============================================================================
+
+// r3 = u32* sem_id_out, r4 = attr_ptr, r5 = initial, r6 = max_val
+pub fn sys_semaphore_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let id_out_ea = ctx.arg(0u64).to_u32()
+    let attr_ea = ctx.arg(1u64).to_u32()
+    let initial = ctx.arg(2u64).to_i32()
+    let max_val = ctx.arg(3u64).to_i32()
+
+    if max_val <= 0i32 || initial < 0i32 || initial > max_val {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.semaphores.len() {
+        if !kernel.semaphores[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.semaphores.len() >= SYS_SEMAPHORE_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.semaphores.len()
+            kernel.semaphores.push(SemaphoreInfo {})
+            idx
+        },
+    }
+
+    let proto = SYS_SYNC_PRIORITY
+    let name = ""
+    if attr_ea != 0u32 {
+        proto = vm.read_u32(attr_ea)
+        if proto == 0u32 { proto = SYS_SYNC_PRIORITY }
+        name = read_guest_name8(vm, attr_ea + 8u32)
+    }
+
+    kernel.semaphores[slot].active = true
+    kernel.semaphores[slot].protocol = proto
+    kernel.semaphores[slot].name = name
+    kernel.semaphores[slot].value = initial
+    kernel.semaphores[slot].max_value = max_val
+    kernel.semaphores[slot].waiters.clear()
+
+    if id_out_ea != 0u32 {
+        vm.write_u32(id_out_ea, (slot + 1u64).to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_semaphore_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let sem_id = ctx.arg(0u64).to_u32()
+    if sem_id == 0u32 || sem_id.to_u64() > kernel.semaphores.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (sem_id - 1u32).to_u64()
+    if !kernel.semaphores[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.semaphores[idx].waiters.len() > 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.semaphores[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_semaphore_wait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let sem_id = ctx.arg(0u64).to_u32()
+    let timeout_us = ctx.arg(1u64)
+    if sem_id == 0u32 || sem_id.to_u64() > kernel.semaphores.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (sem_id - 1u32).to_u64()
+    if !kernel.semaphores[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.semaphores[idx].value > 0i32 {
+        kernel.semaphores[idx].value = kernel.semaphores[idx].value - 1i32
+        return set_ret(mut ctx, ps3_core.CELL_OK)
+    }
+    if timeout_us > 0u64 {
+        kernel.now_usec = kernel.now_usec + timeout_us
+    }
+    set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
+}
+
+pub fn sys_semaphore_trywait(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let sem_id = ctx.arg(0u64).to_u32()
+    if sem_id == 0u32 || sem_id.to_u64() > kernel.semaphores.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (sem_id - 1u32).to_u64()
+    if !kernel.semaphores[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.semaphores[idx].value <= 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.semaphores[idx].value = kernel.semaphores[idx].value - 1i32
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_semaphore_post(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let sem_id = ctx.arg(0u64).to_u32()
+    let count = ctx.arg(1u64).to_i32()
+    if sem_id == 0u32 || sem_id.to_u64() > kernel.semaphores.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if count <= 0i32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let idx = (sem_id - 1u32).to_u64()
+    if !kernel.semaphores[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if (kernel.semaphores[idx].value.to_i64() + count.to_i64()) > kernel.semaphores[idx].max_value.to_i64() {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.semaphores[idx].value = kernel.semaphores[idx].value + count
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_semaphore_get_value(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let sem_id = ctx.arg(0u64).to_u32()
+    let out_ea = ctx.arg(1u64).to_u32()
+    if sem_id == 0u32 || sem_id.to_u64() > kernel.semaphores.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (sem_id - 1u32).to_u64()
+    if !kernel.semaphores[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, kernel.semaphores[idx].value.to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}

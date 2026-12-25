@@ -1,0 +1,316 @@
+namespace ps3_nid_db
+
+test "package_ready_and_suffix_constants" {
+    assert package_ready()
+    assert PS3_NID_SUFFIX.len() == 16u64
+    assert PS3_NID_SUFFIX[0] == 0x67u8
+    assert PS3_NID_SUFFIX[15] == 0x1Au8
+}
+
+test "compute_nid_matches_canonical_ps3_vectors" {
+    assert compute_nid("_cellGcmInitBody") == 0x15BAE46Bu32
+    assert compute_nid("cellGcmSetFlipMode") == 0x4AE8D215u32
+    assert compute_nid("cellGcmSetDisplayBuffer") == 0xA53D12AEu32
+    assert compute_nid("cellSysutilCheckCallback") == 0x189A74DAu32
+    assert compute_nid("cellSaveDataListAutoLoad") == 0x21425307u32
+    assert compute_nid("_cellSpursLFQueuePushBody") == 0x8A85674Du32
+    assert compute_nid("sys_initialize_tls") == 0x744680A2u32
+    assert compute_nid("_sys_process_atexitspawn") == 0x2C847572u32
+    assert compute_nid("_sys_process_at_Exitspawn") == 0x96328741u32
+    assert compute_nid("sys_ppu_thread_once") == 0xA3E3BE68u32
+    assert compute_nid("sys_spu_image_close") == 0xE0DA8EFDu32
+    assert compute_nid("socketselect") == 0x3F09E20Au32
+    assert compute_nid("sys_net_open_dump") == 0xAB447704u32
+    assert compute_nid("sys_net_close_dump") == 0x44328AA2u32
+    assert compute_nid("sys_net_read_dump") == 0x89C9917Cu32
+    assert compute_nid("cellFsOpen") == 0x718BF5F8u32
+    assert compute_nid("cellAudioInit") == 0x0B168F92u32
+    assert compute_nid("cellPadInit") == 0x1CF98800u32
+    assert compute_nid("cellNetCtlInit") == 0xBD5A59FCu32
+    assert compute_nid("sceNpDrmIsAvailable") == 0xAD218FAFu32
+
+    // compute_nid_ex with PS3_NID_SUFFIX matches compute_nid exactly
+    assert compute_nid_ex("_cellGcmInitBody", PS3_NID_SUFFIX) == compute_nid("_cellGcmInitBody")
+    // compute_nid_ex with a different salt produces a different NID
+    let custom_salt: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    assert compute_nid_ex("_cellGcmInitBody", custom_salt) != compute_nid("_cellGcmInitBody")
+}
+
+test "format_nid_hex_formatting" {
+    assert format_nid_hex(0x00000000u32) == "0x00000000"
+    assert format_nid_hex(0x15BAE46Bu32) == "0x15BAE46B"
+    assert format_nid_hex(0xFFFFFFFFu32) == "0xFFFFFFFF"
+    assert format_nid_hex(0x00000ABCu32) == "0x00000ABC"
+}
+
+test "builtin_db_sha1_parity_across_all_entries" {
+    let db = NidDatabase.builtin()
+    assert db.len() >= 1700u64
+    assert db.module_count() >= 90u64
+    assert db.verify_all_nids() == 0u64
+
+    // Confirm zero duplicate NIDs between by_nid map and entries vec
+    assert db.by_nid.len() == db.len()
+}
+
+test "builtin_db_contains_all_required_firmware_modules" {
+    let db = NidDatabase.builtin()
+    let required: [str; 58] = [
+        "cellGcmSys", "cellVideoOut", "cellResc", "cellSysutil", "cellSysmodule",
+        "cellFs", "cellAudio", "cellPad", "cellKb", "cellMouse",
+        "cellSpurs", "cellSpursJq", "cellSync", "cellSync2", "cellFiber",
+        "cellFont", "cellFontFT", "cellFreeType", "cellL10n",
+        "cellAtrac", "cellAdec", "cellVdec", "cellDmux", "cellPamf",
+        "cellSail", "cellVpost", "cellPngDec", "cellJpgDec", "cellGifDec",
+        "cellGame", "cellSaveData", "cellRtc", "cellNetCtl", "cellHttp",
+        "sceNp", "sceNp2", "sceNpBasic", "sceNpClans", "sceNpCommerce",
+        "sceNpCommerce2", "sceNpMatching2", "sceNpSignaling", "sceNpSns",
+        "sceNpTrophy", "sceNpTus", "sceNpUtil",
+        "sys_net", "sys_io", "sysPrxForUser", "sys_lv2dbg",
+        "cellUserInfo", "cellMsgDialog", "cellOskDialog", "cellSheap",
+        "cellKey2char", "cellLicenseArea", "cellScreenshot", "cellCamera",
+    ]
+    for i in 0u64..required.len() {
+        assert db.has_module(required[i])
+        let entries = db.module_entries(required[i])
+        assert entries.len() > 0u64
+    }
+    assert db.has_module("cellUsbd")
+    assert db.module_entries("cellUsbd").len() > 0u64
+}
+
+test "builtin_db_contains_sysprx_crt_and_core_apis" {
+    let db = NidDatabase.builtin()
+    let syms: [str; 26] = [
+        "_sys_malloc", "_sys_free", "_sys_memalign", "_sys_calloc", "_sys_realloc",
+        "_sys_printf", "_sys_sprintf", "_sys_snprintf",
+        "sys_initialize_tls", "sys_ppu_thread_create", "sys_ppu_thread_exit",
+        "sys_lwmutex_create", "sys_lwmutex_lock", "sys_lwmutex_trylock",
+        "sys_lwmutex_unlock", "sys_lwmutex_destroy",
+        "sys_lwcond_create", "sys_lwcond_wait", "sys_lwcond_signal",
+        "sys_lwcond_signal_all", "sys_lwcond_destroy",
+        "sys_spu_image_import", "sys_spu_image_open", "sys_spu_image_close",
+        "sys_prx_load_module", "sys_process_exit",
+    ]
+    for i in 0u64..syms.len() {
+        let e = db.lookup_mod_name("sysPrxForUser", syms[i])
+        assert e is .Some(_)
+        if e is .Some(entry) {
+            assert entry.nid == compute_nid(syms[i])
+            assert entry.category == .System
+        }
+    }
+}
+
+test "builtin_db_lookups_and_categories" {
+    let db = NidDatabase.builtin()
+    let gcm = db.lookup_nid(0x15BAE46Bu32)
+    assert gcm is .Some(_)
+    if gcm is .Some(e) {
+        assert e.module == "cellGcmSys"
+        assert e.name == "_cellGcmInitBody"
+        assert e.category == .Graphics
+    }
+
+    assert db.lookup_name("_cellGcmInitBody") is .Some(0x15BAE46Bu32)
+    assert db.lookup_nid(0xDEADBEEFu32) is .None
+    assert db.lookup_name("nonexistent_ps3_api") is .None
+
+    let sys_io_entries = db.module_entries("sys_io")
+    assert sys_io_entries.len() >= 30u64
+
+    let sys_fs_entries = db.module_entries("sys_fs")
+    assert sys_fs_entries.len() >= 40u64
+
+    let gfx_entries = db.entries_in_category(.Graphics)
+    assert gfx_entries.len() >= 100u64
+
+    let batch = db.resolve_batch([0x15BAE46Bu32, 0xDEADBEEFu32, 0x718BF5F8u32])
+    assert batch.len() == 3u64
+    assert batch[0] is .Some("cellGcmSys::_cellGcmInitBody")
+    assert batch[1] is .None
+    assert batch[2] is .Some("cellFs::cellFsOpen")
+
+    let summary = db.format_summary()
+    assert summary.len() > 100u64
+}
+
+test "infamous_imported_nids_coverage" {
+    let db = NidDatabase.builtin()
+    let nids = infamous_imported_nids()
+    assert nids.len() == 194u64
+
+    let resolved: u64 = 0u64
+    let unresolved: u64 = 0u64
+    let saw_known_unknown = false
+    for i in 0u64..nids.len() {
+        let nid = nids[i]
+        if db.lookup_nid(nid) is .Some(e) {
+            assert compute_nid(e.name) == nid
+            resolved = resolved + 1u64
+        } else {
+            unresolved = unresolved + 1u64
+            if nid == INFAMOUS_UNKNOWN_NID_A9B0C1D9 {
+                saw_known_unknown = true
+            }
+        }
+    }
+    assert resolved == 193u64
+    assert unresolved == 1u64
+    assert saw_known_unknown
+}
+
+test "registry_modules_lifecycle_vars_and_overrides" {
+    let reg = HleModuleRegistry.with_builtin_db()
+    let m = HleModule.new("cellGcmSys")
+    let nid_init = m.register_func("_cellGcmInitBody", 10u32, true)
+    let nid_var = m.register_var("cellGcmGlobalVar", 99u32)
+    assert nid_init == 0x15BAE46Bu32
+    reg.register_module(move m)
+
+    // Unloaded module should not resolve
+    assert reg.resolve_func(nid_init) is .None
+    assert reg.resolve_var(nid_var) is .None
+
+    assert reg.load_module("cellGcmSys") == ps3_core.CELL_OK
+    assert reg.load_module("doesNotExist") == ps3_core.CELL_ENOENT
+
+    let f = reg.resolve_func(nid_init)
+    assert f is .Some(_)
+    if f is .Some(res) {
+        assert res.module == "cellGcmSys"
+        assert res.name == "_cellGcmInitBody"
+        assert res.handler_id == 10u32
+        assert res.ctx_aware
+    }
+
+    let v = reg.resolve_var(nid_var)
+    assert v is .Some(_)
+    if v is .Some(res) {
+        assert res.is_var
+        assert res.handler_id == 99u32
+    }
+
+    let by_mn = reg.lookup_by_module_and_name("cellGcmSys", "_cellGcmInitBody")
+    assert by_mn is .Some(_)
+    assert reg.lookup_by_module_and_name("cellFs", "_cellGcmInitBody") is .None
+
+    // Override wins over module export
+    reg.override_nid(nid_init, "title_hook", "custom_gcm_init", 777u32, true)
+    let ov = reg.resolve_func(nid_init)
+    assert ov is .Some(_)
+    if ov is .Some(res) {
+        assert res.handler_id == 777u32
+        assert res.module == "title_hook"
+    }
+
+    assert reg.unload_module("cellGcmSys") == ps3_core.CELL_OK
+    assert reg.resolve_var(nid_var) is .None
+}
+
+test "bind_import_stub_writes_be_ppc_trampoline_and_tracks_unknowns" {
+    let reg = HleModuleRegistry.with_builtin_db()
+    let m = HleModule.new("cellFs")
+    m.loaded = true
+    let nid_open = m.register_func("cellFsOpen", 42u32, false)
+    reg.register_module(move m)
+
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x00550000u32, 0x10000u32, ps3_vm.PROT_RWX)
+
+    // Invalid stub addresses fail cleanly
+    assert reg.bind_import_stub(mut vm, 0u32, nid_open) == ps3_core.CELL_EINVAL
+    assert reg.bind_import_stub(mut vm, 0x00550002u32, nid_open) == ps3_core.CELL_EINVAL
+
+    // Resolved stub binding
+    let stub_ok: u32 = 0x00550100u32
+    assert reg.bind_import_stub(mut vm, stub_ok, nid_open) == ps3_core.CELL_OK
+    assert decode_import_stub(vm, stub_ok) is .Some(0x718BF5F8u32)
+    assert vm.read_u32(stub_ok + 8u32) == PPU_OP_SC
+    assert vm.read_u32(stub_ok + 12u32) == PPU_OP_BLR
+
+    let b_ok = reg.lookup_stub(stub_ok)
+    assert b_ok is .Some(_)
+    if b_ok is .Some(sb) {
+        assert sb.resolved
+        assert sb.handler_id == 42u32
+        assert sb.module == "cellFs"
+        assert sb.name == "cellFsOpen"
+    }
+
+    // Known-in-DB but unregistered NID records unknown with symbol info
+    let stub_unreg: u32 = 0x00550120u32
+    let nid_unreg: u32 = 0x15BAE46Bu32
+    assert reg.bind_import_stub(mut vm, stub_unreg, nid_unreg) == ps3_core.CELL_ENOENT
+    assert decode_import_stub(vm, stub_unreg) is .Some(0x15BAE46Bu32)
+    assert reg.unknown_nid_count() == 1u64
+    assert reg.unknown_nid_hits(nid_unreg) == 1u64
+
+    // Completely unknown inFamous NID increments hit count cleanly
+    let stub_unk: u32 = 0x00550140u32
+    assert reg.bind_import_stub(mut vm, stub_unk, INFAMOUS_UNKNOWN_NID_A9B0C1D9) == ps3_core.CELL_ENOENT
+    let _ = reg.record_unknown_nid(INFAMOUS_UNKNOWN_NID_A9B0C1D9, stub_unk)
+    assert reg.unknown_nid_count() == 2u64
+    assert reg.unknown_nid_hits(INFAMOUS_UNKNOWN_NID_A9B0C1D9) == 2u64
+
+    let report = reg.format_unknown_nids_report()
+    assert report.contains("Unresolved NIDs: 2")
+    assert report.contains("0x15BAE46B")
+    assert report.contains("cellGcmSys::_cellGcmInitBody")
+    assert report.contains("0xA9B0C1D9")
+    assert report.contains("(unknown)")
+}
+
+test "generate_blood_nid_table_emits_deterministic_dispatch_code" {
+    let reg = HleModuleRegistry.new(NidDatabase.builtin())
+    let m_fs = HleModule.new("cellFs")
+    m_fs.loaded = true
+    m_fs.register_fnid(0x718BF5F8u32, "cellFsOpen", 1u32, false)
+    m_fs.register_fnid(0x2CB51F0Du32, "cellFsClose", 2u32, false)
+    reg.register_module(move m_fs)
+
+    let m_gcm = HleModule.new("cellGcmSys")
+    m_gcm.loaded = true
+    m_gcm.register_fnid(0x15BAE46Bu32, "_cellGcmInitBody", 3u32, true)
+    reg.register_module(move m_gcm)
+
+    let code1 = reg.generate_blood_nid_table("ps3_hle_gen", "dispatch_nid")
+    let code2 = reg.generate_blood_nid_table("ps3_hle_gen", "dispatch_nid")
+    assert code1 == code2
+    assert code1.contains("namespace ps3_hle_gen")
+    assert code1.contains("pub const GENERATED_NID_COUNT: u64 = 3u64")
+    assert code1.contains("pub fn dispatch_nid(")
+    assert code1.contains("0x15BAE46Bu32 => {")
+    assert code1.contains("0x2CB51F0Du32 => {")
+    assert code1.contains("0x718BF5F8u32 => {")
+    assert code1.contains("cellGcmSys::_cellGcmInitBody")
+    assert code1.contains("cellFs::cellFsOpen")
+    assert code1.contains("cellFs::cellFsClose")
+    assert code1.contains("reg.record_unknown_nid(nid, ctx.cia.to_u32())")
+    assert code1.contains("pub fn register_all_hle_nids(")
+
+    // Subset generator directly from NidDatabase
+    let db_code = reg.db.generate_blood_nid_table(["cellSysmodule"], "sysmod_gen", "dispatch_sysmod")
+    assert db_code.contains("namespace sysmod_gen")
+    assert db_code.contains("cellSysmodule::cellSysmoduleLoadModule")
+    assert db_code.contains("cellSysmodule::cellSysmoduleUnloadModule")
+
+    // Empty registry produces valid 0-entry table
+    let empty_reg = HleModuleRegistry.new(NidDatabase.new())
+    let empty_code = empty_reg.generate_blood_nid_table("empty_gen", "dispatch_empty")
+    assert empty_code.contains("GENERATED_NID_COUNT: u64 = 0u64")
+}
+
+test "register_all_from_db_populates_every_module" {
+    let reg = HleModuleRegistry.with_builtin_db()
+    let registered = reg.register_all_from_db()
+    assert registered == reg.db.len()
+    assert reg.modules.len() == reg.db.module_count()
+    let r = reg.resolve_func(0x15BAE46Bu32)
+    assert r is .Some(_)
+    if r is .Some(res) {
+        assert res.module == "cellGcmSys"
+        assert res.name == "_cellGcmInitBody"
+        assert res.handler_id > 0u32
+    }
+}

@@ -1,0 +1,1437 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// SPURS Core Runtime (cellSpurs.c port)
+// Manages SPURS instances, workloads, Lv2 event queue attachments, and
+// 128-byte big-endian CellSpursEventFlag structures in GuestVm.
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SpursInst {
+    pub ea: u32 = 0u32
+    pub n_spus: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub spu_priority: i32 = 0i32
+    pub ppu_priority: i32 = 0i32
+    pub exit_if_no_work: u8 = 0u8
+    pub exception_handler_ea: u32 = 0u32
+    pub exception_arg_ea: u32 = 0u32
+    pub prefix: [u8; 16] = [0u8; 16]
+    pub prefix_len: u32 = 0u32
+    pub kernel_live: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct SpursWorkload {
+    pub in_use: bool = false
+    pub wid: u32 = 0u32
+    pub spurs_ea: u32 = 0u32
+    pub pm_ea: u32 = 0u32
+    pub size_pm: u32 = 0u32
+    pub data: u64 = 0u64
+    pub priority: [u8; 8] = [0u8; 8]
+    pub min_contention: u32 = 1u32
+    pub max_contention: u32 = 1u32
+    pub ready_count: u32 = 0u32
+    pub started: bool = false
+    pub generation: u64 = 0u64
+    pub name_class_ea: u32 = 0u32
+    pub name_inst_ea: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct SpursEventQueueAttachment {
+    pub active: bool = false
+    pub spurs_ea: u32 = 0u32
+    pub queue_id: u32 = 0u32
+    pub port: u8 = 0u8
+    pub is_dynamic: bool = false
+    pub canceled: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct SpursEventRecord {
+    pub queue_id: u32 = 0u32
+    pub port: u8 = 0u8
+    pub data1: u64 = 0u64
+    pub data2: u64 = 0u64
+    pub data3: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct SpursEventFlagSlot {
+    pub initialized: bool = false
+    pub ea: u32 = 0u32
+    pub taskset_ea: u32 = 0u32
+    pub clear_mode: u32 = 0u32
+    pub direction: u32 = 0u32
+    pub attached_queue_id: u32 = 0u32
+    pub attached_port: u32 = 0u32
+    pub has_attached_queue: bool = false
+    pub wake_count: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct WokenTask {
+    pub taskset_ea: u32 = 0u32
+    pub task_id: u32 = 0u32
+    pub flag_ea: u32 = 0u32
+    pub bits: u16 = 0u16
+}
+
+@derive(Copy, Eq)
+pub struct SpursInfo {
+    pub n_spus: u32 = 0u32
+    pub spu_group_id: u32 = 0u32
+    pub ppu_thread_id: u32 = 0u32
+    pub n_workloads: u32 = 0u32
+    pub flags: u32 = 0u32
+}
+
+pub struct SpursRuntime {
+    pub instances: [SpursInst; 4]
+    pub workloads: [SpursWorkload; 16]
+    pub event_queues: [SpursEventQueueAttachment; 8]
+    pub event_log: Vec<SpursEventRecord>
+    pub event_flags: [SpursEventFlagSlot; 64]
+    pub woken_tasks: Vec<WokenTask>
+    pub wakeup_count: u64
+    pub strict_lifecycle: bool
+    pub inst_in_use_mask: u32
+    pub workload_in_use_mask: u32
+    pub workload_ready_mask: u32
+    pub eq_active_mask: u32
+    pub ef_init_mask: u64
+}
+
+pub fn SpursRuntime.new() -> SpursRuntime {
+    let empty_inst = SpursInst {
+        ea: 0u32,
+        n_spus: 0u32,
+        flags: 0u32,
+        spu_priority: 0i32,
+        ppu_priority: 0i32,
+        exit_if_no_work: 0u8,
+        exception_handler_ea: 0u32,
+        exception_arg_ea: 0u32,
+        prefix: [0u8; 16],
+        prefix_len: 0u32,
+        kernel_live: false,
+    }
+    let empty_wkl = SpursWorkload {
+        in_use: false,
+        wid: 0u32,
+        spurs_ea: 0u32,
+        pm_ea: 0u32,
+        size_pm: 0u32,
+        data: 0u64,
+        priority: [0u8; 8],
+        min_contention: 1u32,
+        max_contention: 1u32,
+        ready_count: 0u32,
+        started: false,
+        generation: 0u64,
+        name_class_ea: 0u32,
+        name_inst_ea: 0u32,
+    }
+    let empty_eq = SpursEventQueueAttachment {
+        active: false,
+        spurs_ea: 0u32,
+        queue_id: 0u32,
+        port: 0u8,
+        is_dynamic: false,
+        canceled: false,
+    }
+    let empty_ef = SpursEventFlagSlot {
+        initialized: false,
+        ea: 0u32,
+        taskset_ea: 0u32,
+        clear_mode: 0u32,
+        direction: 0u32,
+        attached_queue_id: 0u32,
+        attached_port: 0u32,
+        has_attached_queue: false,
+        wake_count: 0u64,
+    }
+    SpursRuntime {
+        instances: [empty_inst; 4],
+        workloads: [empty_wkl; 16],
+        event_queues: [empty_eq; 8],
+        event_log: Vec.with_capacity<SpursEventRecord>(32u64),
+        event_flags: [empty_ef; 64],
+        woken_tasks: Vec.with_capacity<WokenTask>(16u64),
+        wakeup_count: 0u64,
+        strict_lifecycle: false,
+        inst_in_use_mask: 0u32,
+        workload_in_use_mask: 0u32,
+        workload_ready_mask: 0u32,
+        eq_active_mask: 0u32,
+        ef_init_mask: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn find_inst(rt: SpursRuntime, ea: u32) -> i32 {
+    if ea == 0u32 { return -1i32 }
+    let mask = rt.inst_in_use_mask & 0xFu32
+    while mask != 0u32 {
+        let idx = std.u32.trailing_zeros(mask)
+        if rt.instances[idx.to_u64()].ea == ea {
+            return idx.to_i32()
+        }
+        mask = mask & (mask - 1u32)
+    }
+    -1i32
+}
+
+@inline
+@overflow(wrap)
+priv fn find_ef(rt: SpursRuntime, ea: u32) -> i32 {
+    let mask = rt.ef_init_mask
+    while mask != 0u64 {
+        let idx = std.u64.trailing_zeros(mask)
+        if rt.event_flags[idx].ea == ea {
+            return idx.to_i32()
+        }
+        mask = std.u64.clear_lowest(mask)
+    }
+    -1i32
+}
+
+@inline
+@overflow(wrap)
+priv fn alloc_ef(mut rt: SpursRuntime, ea: u32) -> i32 {
+    let existing = find_ef(rt, ea)
+    if existing >= 0i32 {
+        return existing
+    }
+    let free = rt.ef_init_mask ^ std.u64.MAX
+    if free == 0u64 { return -1i32 }
+    let idx = std.u64.trailing_zeros(free)
+    rt.ef_init_mask = rt.ef_init_mask | (1u64 << idx)
+    rt.event_flags[idx] = SpursEventFlagSlot {
+        initialized: true,
+        ea,
+        taskset_ea: 0u32,
+        clear_mode: 0u32,
+        direction: 0u32,
+        attached_queue_id: 0u32,
+        attached_port: 0u32,
+        has_attached_queue: false,
+        wake_count: 0u64,
+    }
+    idx.to_i32()
+}
+
+@inline
+@overflow(wrap)
+priv fn set_wkl_enabled_bit(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32, enabled: bool) {
+    let byte_ea = spurs_ea + SPURS_WKL_ENABLED + (wid >> 3u32)
+    let mask = (0x80u32 >> (wid & 7u32)).to_u8()
+    let cur = vm.read_u8(byte_ea)
+    if enabled {
+        vm.write_u8(byte_ea, cur | mask)
+    } else {
+        vm.write_u8(byte_ea, cur & (mask ^ 0xFFu8))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn clamp_ready_count(value: u32) -> u32 {
+    if value > 255u32 { 255u32 } else { value }
+}
+
+@inline
+@overflow(wrap)
+priv fn write_ready_count(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    clamped: u32,
+) {
+    rt.workloads[wid.to_u64()].ready_count = clamped
+    let bit = 1u32 << wid
+    if clamped != 0u32 {
+        rt.workload_ready_mask = rt.workload_ready_mask | bit
+    } else {
+        rt.workload_ready_mask = rt.workload_ready_mask & (bit ^ 0xFFFFFFFFu32)
+    }
+    vm.write_u8(spurs_ea + SPURS_WKL_READY1 + wid, clamped.to_u8())
+}
+
+// Select highest-priority (lowest numeric priority value, tie-breaking by lowest
+// workload id) ready workload bound to spurs_ea for spu_num using O(set bits)
+// bitmask scanning over workload_ready_mask. Returns -1 if none are ready.
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.select_ready_workload(rt: SpursRuntime, spurs_ea: u32, spu_num: u32) -> i32 {
+    if spurs_ea == 0u32 || spu_num >= 8u32 { return -1i32 }
+    let mask = rt.workload_ready_mask & rt.workload_in_use_mask & 0xFFFFu32
+    let spu_idx = spu_num.to_u64()
+    let best_wid: i32 = -1i32
+    let best_prio: u32 = 256u32
+    while mask != 0u32 {
+        let wid = std.u32.trailing_zeros(mask)
+        let wi = wid.to_u64()
+        if rt.workloads[wi].spurs_ea == spurs_ea && rt.workloads[wi].ready_count != 0u32 {
+            let p = rt.workloads[wi].priority[spu_idx].to_u32()
+            if p < best_prio {
+                best_prio = p
+                best_wid = wid.to_i32()
+            }
+        }
+        mask = mask & (mask - 1u32)
+    }
+    best_wid
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.set_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) {
+    if spurs_ea == 0u32 || wid >= 16u32 { return }
+    let byte_ea = spurs_ea + SPURS_WKL_SIGNAL1 + (wid >> 3u32)
+    let mask = (0x80u32 >> (wid & 7u32)).to_u8()
+    vm.write_u8(byte_ea, vm.read_u8(byte_ea) | mask)
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.clear_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) {
+    if spurs_ea == 0u32 || wid >= 16u32 { return }
+    let byte_ea = spurs_ea + SPURS_WKL_SIGNAL1 + (wid >> 3u32)
+    let mask = (0x80u32 >> (wid & 7u32)).to_u8()
+    vm.write_u8(byte_ea, vm.read_u8(byte_ea) & (mask ^ 0xFFu8))
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.recv_workload_flag(vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) -> u64 {
+    if spurs_ea == 0u32 || wid >= 16u32 { return 0xFFFFFFFFFFFFFFFFu64 }
+    vm.read_u64(spurs_ea + SPURS_WKL_FLAG)
+}
+
+// ----------------------------------------------------------------------------
+// CellSpursAttribute helpers
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+pub fn spurs_attribute_initialize(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    n_spus: i32,
+    spu_priority: i32,
+    ppu_priority: i32,
+    exit_if_no_work: u8,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    vm.memset(attr_ea, 0u8, SPURS_ATTR_SIZE.to_u64())
+    let clamped: u32 = if n_spus > 0i32 && n_spus.to_u64() <= CELL_SPURS_MAX_SPU {
+        n_spus.to_u32()
+    } else {
+        1u32
+    }
+    vm.write_u32(attr_ea + SPURS_ATTR_NSPUS, clamped)
+    for i in 0u32..8u32 {
+        vm.write_u32(attr_ea + SPURS_ATTR_SPU_PRIO + i * 4u32, spu_priority.to_u32())
+    }
+    let flags: u32 = if exit_if_no_work != 0u8 { 1u32 } else { 0u32 }
+    vm.write_u32(attr_ea + SPURS_ATTR_FLAGS, flags | ((ppu_priority.to_u32() & 0xFFFFu32) << 16u32))
+    ps3_core.CELL_OK
+}
+
+pub fn spurs_attribute_initialize_sdk(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    _revision: u32,
+    _sdk_version: u32,
+    n_spus: i32,
+    spu_priority: i32,
+    ppu_priority: i32,
+    exit_if_no_work: u8,
+) -> i32 {
+    spurs_attribute_initialize(mut vm, attr_ea, n_spus, spu_priority, ppu_priority, exit_if_no_work)
+}
+
+@overflow(wrap)
+pub fn spurs_attribute_set_name_prefix(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    prefix_ea: u32,
+    size: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if prefix_ea != 0u32 && size > 0u32 {
+        let copy_len = if size < 16u32 { size } else { 15u32 }
+        for i in 0u32..copy_len {
+            let b = vm.read_u8(prefix_ea + i)
+            vm.write_u8(attr_ea + SPURS_ATTR_PREFIX + i, b)
+        }
+        vm.write_u8(attr_ea + SPURS_ATTR_PREFIX + copy_len, 0u8)
+        vm.write_u32(attr_ea + SPURS_ATTR_PREFIX_SIZE, copy_len)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn spurs_attribute_set_spu_thread_group_type(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    group_type: i32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + SPURS_ATTR_GROUP_TYPE, group_type.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn spurs_attribute_enable_spu_printf_if_available(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + SPURS_ATTR_SPU_PRINTF, 1u32)
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// SPURS core init / finalize / info
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+priv fn spurs_init_common(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    n_spus: u32,
+    spu_prio: i32,
+    ppu_prio: i32,
+    exit_if_no_work: u8,
+    prefix: [u8; 16],
+    prefix_len: u32,
+) -> i32 {
+    let slot = find_inst(rt, spurs_ea)
+    let idx: i32 = if slot >= 0i32 {
+        slot
+    } else {
+        let free = (rt.inst_in_use_mask ^ 0xFu32) & 0xFu32
+        if free == 0u32 { -1i32 } else { std.u32.trailing_zeros(free).to_i32() }
+    }
+    if idx < 0i32 { return CELL_SPURS_CORE_ERROR_NOMEM }
+
+    let clamped_spus = if n_spus > 0u32 && n_spus.to_u64() <= CELL_SPURS_MAX_SPU {
+        n_spus
+    } else {
+        1u32
+    }
+    let flags: u32 = if exit_if_no_work != 0u8 { 1u32 } else { 0u32 }
+    rt.inst_in_use_mask = rt.inst_in_use_mask | (1u32 << idx.to_u32())
+    rt.instances[idx.to_u64()] = SpursInst {
+        ea: spurs_ea,
+        n_spus: clamped_spus,
+        flags,
+        spu_priority: spu_prio,
+        ppu_priority: ppu_prio,
+        exit_if_no_work,
+        exception_handler_ea: 0u32,
+        exception_arg_ea: 0u32,
+        prefix,
+        prefix_len,
+        kernel_live: true,
+    }
+
+    // Write real 4096-byte BE CellSpurs instance layout in guest RAM
+    vm.memset(spurs_ea, 0u8, SPURS_INST_SIZE.to_u64())
+    vm.write_u8(spurs_ea + SPURS_NSPUS, clamped_spus.to_u8())
+    vm.write_u64(spurs_ea + SPURS_WKL_FLAG, 0xFFFFFFFFFFFFFFFFu64)
+    ps3_core.CELL_OK
+}
+
+pub fn SpursRuntime.cell_spurs_initialize(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    n_spus: i32,
+    spu_priority: i32,
+    ppu_priority: i32,
+    exit_if_no_work: u8,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    let n = if n_spus > 0i32 { n_spus.to_u32() } else { 1u32 }
+    spurs_init_common(
+        mut rt,
+        mut vm,
+        spurs_ea,
+        n,
+        spu_priority,
+        ppu_priority,
+        exit_if_no_work,
+        [0u8; 16],
+        0u32,
+    )
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.cell_spurs_initialize_with_attribute(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    attr_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    let n_spus = vm.read_u32(attr_ea + SPURS_ATTR_NSPUS)
+    let spu_prio = vm.read_u32(attr_ea + SPURS_ATTR_SPU_PRIO).to_i32()
+    let raw_flags = vm.read_u32(attr_ea + SPURS_ATTR_FLAGS)
+    let exit_flag = (raw_flags & 1u32).to_u8()
+    let ppu_prio = (raw_flags >> 16u32).to_i32()
+    let plen = vm.read_u32(attr_ea + SPURS_ATTR_PREFIX_SIZE)
+    let capped_len = if plen < 16u32 { plen } else { 15u32 }
+    let prefix: [u8; 16] = [0u8; 16]
+    for i in 0u64..15u64 {
+        let b = vm.read_u8(attr_ea + SPURS_ATTR_PREFIX + i.to_u32())
+        prefix[i] = b
+        if b == 0u8 { break }
+    }
+    spurs_init_common(
+        mut rt,
+        mut vm,
+        spurs_ea,
+        n_spus,
+        spu_prio,
+        ppu_prio,
+        exit_flag,
+        prefix,
+        capped_len,
+    )
+}
+
+@overflow(wrap)
+priv fn cancel_attached_queues(mut rt: SpursRuntime, spurs_ea: u32) {
+    let mask = rt.eq_active_mask & 0xFFu32
+    while mask != 0u32 {
+        let i = std.u32.trailing_zeros(mask).to_u64()
+        if rt.event_queues[i].spurs_ea == spurs_ea {
+            rt.event_queues[i].canceled = true
+        }
+        mask = mask & (mask - 1u32)
+    }
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.cell_spurs_finalize(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    cancel_attached_queues(mut rt, spurs_ea)
+    let slot = find_inst(rt, spurs_ea)
+    if slot < 0i32 { return CELL_SPURS_CORE_ERROR_STAT }
+    let mask = rt.workload_in_use_mask & 0xFFFFu32
+    while mask != 0u32 {
+        let wid = std.u32.trailing_zeros(mask)
+        let i = wid.to_u64()
+        if rt.workloads[i].spurs_ea == spurs_ea {
+            set_wkl_enabled_bit(mut vm, spurs_ea, wid, false)
+            vm.write_u8(spurs_ea + SPURS_WKL_STATE1 + wid, WKL_ST_NONE)
+            rt.workloads[i].in_use = false
+            rt.workloads[i].started = false
+            rt.workloads[i].ready_count = 0u32
+            let clr = (1u32 << wid) ^ 0xFFFFFFFFu32
+            rt.workload_in_use_mask = rt.workload_in_use_mask & clr
+            rt.workload_ready_mask = rt.workload_ready_mask & clr
+        }
+        mask = mask & (mask - 1u32)
+    }
+    rt.instances[slot.to_u64()].ea = 0u32
+    rt.instances[slot.to_u64()].kernel_live = false
+    rt.inst_in_use_mask = rt.inst_in_use_mask & ((1u32 << slot.to_u32()) ^ 0xFFFFFFFFu32)
+    ps3_core.CELL_OK
+}
+
+pub fn SpursRuntime.get_num_spu_thread(
+    rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    n_threads_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || n_threads_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    let slot = find_inst(rt, spurs_ea)
+    if slot < 0i32 { return CELL_SPURS_CORE_ERROR_STAT }
+    vm.write_u32(n_threads_ea, rt.instances[slot.to_u64()].n_spus)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.get_info(
+    rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    info_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || info_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    let slot = find_inst(rt, spurs_ea)
+    let n_spus: u32 = if slot >= 0i32 { rt.instances[slot.to_u64()].n_spus } else { 1u32 }
+    let wkl_count: u32 = 0u32
+    let mask = rt.workload_in_use_mask & 0xFFFFu32
+    while mask != 0u32 {
+        let i = std.u32.trailing_zeros(mask).to_u64()
+        if rt.workloads[i].spurs_ea == spurs_ea {
+            wkl_count = wkl_count + 1u32
+        }
+        mask = mask & (mask - 1u32)
+    }
+    for o in 0u32..10u32 {
+        vm.write_u32(info_ea + o * 4u32, 0u32)
+    }
+    vm.write_u32(info_ea + 0x00u32, n_spus)
+    vm.write_u32(info_ea + 0x04u32, wkl_count)
+    if slot >= 0i32 {
+        vm.write_u32(info_ea + 0x08u32, rt.instances[slot.to_u64()].flags)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn SpursRuntime.set_exception_event_handler(
+    mut rt: SpursRuntime,
+    spurs_ea: u32,
+    handler_ea: u32,
+    arg_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    let slot = find_inst(rt, spurs_ea)
+    if slot < 0i32 { return CELL_SPURS_CORE_ERROR_STAT }
+    rt.instances[slot.to_u64()].exception_handler_ea = handler_ea
+    rt.instances[slot.to_u64()].exception_arg_ea = arg_ea
+    ps3_core.CELL_OK
+}
+
+pub fn SpursRuntime.request_idle_spu(rt: SpursRuntime, spurs_ea: u32) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if find_inst(rt, spurs_ea) < 0i32 { return CELL_SPURS_CORE_ERROR_STAT }
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// Lv2 Event Queue attachment & event delivery
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+pub fn SpursRuntime.attach_lv2_event_queue(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    queue_id: u32,
+    port_out_ea: u32,
+    is_dynamic: bool,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if find_inst(rt, spurs_ea) < 0i32 { return CELL_SPURS_CORE_ERROR_STAT }
+
+    let active_mask = rt.eq_active_mask & 0xFFu32
+    while active_mask != 0u32 {
+        let i = std.u32.trailing_zeros(active_mask).to_u64()
+        if rt.event_queues[i].spurs_ea == spurs_ea && rt.event_queues[i].queue_id == queue_id {
+            rt.event_queues[i].canceled = false
+            if port_out_ea != 0u32 {
+                vm.write_u8(port_out_ea, rt.event_queues[i].port)
+            }
+            return ps3_core.CELL_OK
+        }
+        active_mask = active_mask & (active_mask - 1u32)
+    }
+    let free = (rt.eq_active_mask ^ 0xFFu32) & 0xFFu32
+    if free == 0u32 { return CELL_SPURS_CORE_ERROR_NOMEM }
+    let idx = std.u32.trailing_zeros(free)
+    let port = idx.to_u8()
+    rt.eq_active_mask = rt.eq_active_mask | (1u32 << idx)
+    rt.event_queues[idx.to_u64()] = SpursEventQueueAttachment {
+        active: true,
+        spurs_ea,
+        queue_id,
+        port,
+        is_dynamic,
+        canceled: false,
+    }
+    if port_out_ea != 0u32 {
+        vm.write_u8(port_out_ea, port)
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.detach_lv2_event_queue(
+    mut rt: SpursRuntime,
+    spurs_ea: u32,
+    port: u8,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    let idx = port.to_u64()
+    if idx >= CELL_SPURS_MAX_EVENT_QUEUES { return CELL_SPURS_CORE_ERROR_INVAL }
+    if !rt.event_queues[idx].active || rt.event_queues[idx].spurs_ea != spurs_ea {
+        return CELL_SPURS_CORE_ERROR_SRCH
+    }
+    rt.event_queues[idx].active = false
+    rt.event_queues[idx].canceled = false
+    rt.eq_active_mask = rt.eq_active_mask & ((1u32 << port.to_u32()) ^ 0xFFFFFFFFu32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.push_event(
+    mut rt: SpursRuntime,
+    spurs_ea: u32,
+    data1: u64,
+    data2: u64,
+    data3: u64,
+) -> u32 {
+    let pushed: u32 = 0u32
+    let mask = rt.eq_active_mask & 0xFFu32
+    while mask != 0u32 {
+        let i = std.u32.trailing_zeros(mask).to_u64()
+        if !rt.event_queues[i].canceled && rt.event_queues[i].spurs_ea == spurs_ea {
+            rt.event_log.push(SpursEventRecord {
+                queue_id: rt.event_queues[i].queue_id,
+                port: rt.event_queues[i].port,
+                data1,
+                data2,
+                data3,
+            })
+            pushed = pushed + 1u32
+        }
+        mask = mask & (mask - 1u32)
+    }
+    pushed
+}
+
+pub fn SpursRuntime.pop_event(mut rt: SpursRuntime, queue_id: u32) -> Option<SpursEventRecord> {
+    let n = rt.event_log.len()
+    if n == 0u64 { return .None }
+    let found: i32 = -1i32
+    for i in 0u64..n {
+        if rt.event_log[i].queue_id == queue_id {
+            found = i.to_i32()
+            break
+        }
+    }
+    if found < 0i32 { return .None }
+    let idx = found.to_u64()
+    let rec = rt.event_log[idx]
+    let last = n - 1u64
+    for j in idx..last {
+        rt.event_log[j] = rt.event_log[j + 1u64]
+    }
+    rt.event_log.truncate(last)
+    .Some(rec)
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.is_queue_canceled(rt: SpursRuntime, queue_id: u32) -> bool {
+    let mask = rt.eq_active_mask & 0xFFu32
+    while mask != 0u32 {
+        let i = std.u32.trailing_zeros(mask).to_u64()
+        if rt.event_queues[i].queue_id == queue_id && rt.event_queues[i].canceled {
+            return true
+        }
+        mask = mask & (mask - 1u32)
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// Workload Management
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+pub fn spurs_workload_attribute_initialize(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    revision: u32,
+    sdk_version: u32,
+    pm_ea: u32,
+    size_pm: u32,
+    data: u64,
+    prio_ea: u32,
+    min_contention: u32,
+    max_contention: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + WKATTR_REVISION, revision)
+    vm.write_u32(attr_ea + WKATTR_SDKVERSION, sdk_version)
+    vm.write_u32(attr_ea + WKATTR_PM, pm_ea)
+    vm.write_u32(attr_ea + WKATTR_SIZE, size_pm)
+    vm.write_u64(attr_ea + WKATTR_DATA, data)
+    for i in 0u32..8u32 {
+        let p = if prio_ea != 0u32 { vm.read_u8(prio_ea + i) } else { 0u8 }
+        vm.write_u8(attr_ea + WKATTR_PRIORITY + i, p)
+    }
+    vm.write_u32(attr_ea + WKATTR_MIN_CONT, min_contention)
+    vm.write_u32(attr_ea + WKATTR_MAX_CONT, max_contention)
+    vm.write_u32(attr_ea + WKATTR_NAME_CLASS, 0u32)
+    vm.write_u32(attr_ea + WKATTR_NAME_INST, 0u32)
+    vm.write_u32(attr_ea + WKATTR_HOOK, 0u32)
+    vm.write_u32(attr_ea + WKATTR_HOOK_ARG, 0u32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn spurs_workload_attribute_set_name(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    name_class_ea: u32,
+    name_inst_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + WKATTR_NAME_CLASS, name_class_ea)
+    vm.write_u32(attr_ea + WKATTR_NAME_INST, name_inst_ea)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.add_workload(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid_out_ea: u32,
+    pm_ea: u32,
+    size_pm: u32,
+    data: u64,
+    prio_ea: u32,
+    min_contention: u32,
+    max_contention: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || wid_out_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if find_inst(rt, spurs_ea) < 0i32 { return CELL_SPURS_CORE_ERROR_STAT }
+
+    let free = (rt.workload_in_use_mask ^ 0xFFFFu32) & 0xFFFFu32
+    if free == 0u32 { return CELL_SPURS_CORE_ERROR_NOMEM }
+    let wid = std.u32.trailing_zeros(free)
+    let i = wid.to_u64()
+    vm.write_u8(spurs_ea + SPURS_WKL_STATE1 + wid, WKL_ST_PREPARING)
+    vm.write_u8(spurs_ea + SPURS_WKL_READY1 + wid, 0u8)
+    vm.write_u8(spurs_ea + SPURS_WKL_IDLE2 + wid, 0u8)
+    vm.write_u8(spurs_ea + SPURS_WKL_CURCONT + wid, 0u8)
+    vm.write_u8(spurs_ea + SPURS_WKL_STATUS1 + wid, 0u8)
+    vm.write_u8(spurs_ea + SPURS_WKL_EVENT1 + wid, 0u8)
+    SpursRuntime.clear_workload_signal(mut vm, spurs_ea, wid)
+
+    let prio: [u8; 8] = [0u8; 8]
+    if prio_ea != 0u32 {
+        for b in 0u64..8u64 {
+            prio[b] = vm.read_u8(prio_ea + b.to_u32())
+        }
+    }
+    let min_c = if min_contention > 0u32 { min_contention } else { 1u32 }
+    let max_c = if max_contention > 0u32 { max_contention } else { 1u32 }
+    let gen = rt.workloads[i].generation + 1u64
+    let bit = 1u32 << wid
+    rt.workload_in_use_mask = rt.workload_in_use_mask | bit
+    rt.workload_ready_mask = rt.workload_ready_mask & (bit ^ 0xFFFFFFFFu32)
+    rt.workloads[i] = SpursWorkload {
+        in_use: true,
+        wid,
+        spurs_ea,
+        pm_ea,
+        size_pm,
+        data,
+        priority: prio,
+        min_contention: min_c,
+        max_contention: max_c,
+        ready_count: 0u32,
+        started: false,
+        generation: gen,
+        name_class_ea: 0u32,
+        name_inst_ea: 0u32,
+    }
+
+    // Publish workload in real BE CellSpurs instance memory
+    let info = spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ
+    vm.write_u64(info + 0x00u32, pm_ea.to_u64())
+    vm.write_u64(info + 0x08u32, data)
+    vm.write_u32(info + 0x10u32, size_pm)
+    vm.write_u32(info + 0x14u32, wid << 24u32)
+    for b in 0u32..8u32 {
+        vm.write_u8(info + 0x18u32 + b, prio[b.to_u64()])
+    }
+    vm.write_u8(spurs_ea + SPURS_WKL_MINCONT + wid, min_c.to_u8())
+    vm.write_u8(spurs_ea + SPURS_WKL_MAXCONT + wid, max_c.to_u8())
+    set_wkl_enabled_bit(mut vm, spurs_ea, wid, true)
+    vm.write_u8(spurs_ea + SPURS_WKL_STATE1 + wid, WKL_ST_RUNNABLE)
+    vm.write_u8(spurs_ea + SPURS_SYSSRV_MSG, 0xFFu8)
+    vm.write_u32(wid_out_ea, wid)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.add_workload_with_attribute(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid_out_ea: u32,
+    attr_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    let pm_ea = vm.read_u32(attr_ea + WKATTR_PM)
+    let pm_sz = vm.read_u32(attr_ea + WKATTR_SIZE)
+    let data = vm.read_u64(attr_ea + WKATTR_DATA)
+    let min_c = vm.read_u32(attr_ea + WKATTR_MIN_CONT)
+    let max_c = vm.read_u32(attr_ea + WKATTR_MAX_CONT)
+    let nm_cls = vm.read_u32(attr_ea + WKATTR_NAME_CLASS)
+    let nm_ins = vm.read_u32(attr_ea + WKATTR_NAME_INST)
+    let rc = rt.add_workload(
+        mut vm,
+        spurs_ea,
+        wid_out_ea,
+        pm_ea,
+        pm_sz,
+        data,
+        attr_ea + WKATTR_PRIORITY,
+        min_c,
+        max_c,
+    )
+    if rc == ps3_core.CELL_OK {
+        let wid = vm.read_u32(wid_out_ea).to_u64()
+        rt.workloads[wid].name_class_ea = nm_cls
+        rt.workloads[wid].name_inst_ea = nm_ins
+    }
+    rc
+}
+
+pub fn SpursRuntime.shutdown_workload(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return SPURS_PM_ERR_NULL }
+    if wid.to_u64() >= CELL_SPURS_MAX_WORKLOAD { return SPURS_PM_ERR_INVAL }
+    let i = wid.to_u64()
+    if !rt.workloads[i].in_use || rt.workloads[i].spurs_ea != spurs_ea {
+        return SPURS_PM_ERR_STAT
+    }
+    let st = vm.read_u8(spurs_ea + SPURS_WKL_STATE1 + wid)
+    if st == WKL_ST_SHUTTING_DOWN || st == WKL_ST_REMOVABLE {
+        return ps3_core.CELL_OK
+    }
+    if st != WKL_ST_RUNNABLE {
+        return SPURS_PM_ERR_STAT
+    }
+    vm.write_u8(spurs_ea + SPURS_WKL_STATE1 + wid, WKL_ST_SHUTTING_DOWN)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.wait_for_workload_shutdown(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return SPURS_PM_ERR_NULL }
+    if wid.to_u64() >= CELL_SPURS_MAX_WORKLOAD { return SPURS_PM_ERR_INVAL }
+    let i = wid.to_u64()
+    let en = (vm.read_u32(spurs_ea + SPURS_WKL_ENABLED) >> (31u32 - wid)) & 1u32
+    if !rt.workloads[i].in_use || en == 0u32 {
+        return SPURS_PM_ERR_SRCH
+    }
+    let st = vm.read_u8(spurs_ea + SPURS_WKL_STATE1 + wid)
+    if st == WKL_ST_RUNNABLE { return SPURS_PM_ERR_STAT }
+    if st == WKL_ST_SHUTTING_DOWN {
+        vm.write_u8(spurs_ea + SPURS_WKL_STATE1 + wid, WKL_ST_REMOVABLE)
+        vm.write_u8(spurs_ea + SPURS_WKL_STATUS1 + wid, 0u8)
+        let ev = vm.read_u8(spurs_ea + SPURS_WKL_EVENT1 + wid)
+        vm.write_u8(spurs_ea + SPURS_WKL_EVENT1 + wid, ev | 1u8)
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.remove_workload(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid.to_u64() >= CELL_SPURS_MAX_WORKLOAD { return CELL_SPURS_CORE_ERROR_INVAL }
+    let i = wid.to_u64()
+    if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_SRCH }
+    if rt.workloads[i].spurs_ea != spurs_ea { return SPURS_PM_ERR_SRCH }
+
+    let st = vm.read_u8(spurs_ea + SPURS_WKL_STATE1 + wid)
+    if st == WKL_ST_RUNNABLE {
+        if rt.strict_lifecycle {
+            return SPURS_PM_ERR_STAT
+        }
+        let _ = rt.shutdown_workload(mut vm, spurs_ea, wid)
+        let _ = rt.wait_for_workload_shutdown(mut vm, spurs_ea, wid)
+    } else if st == WKL_ST_SHUTTING_DOWN {
+        vm.write_u8(spurs_ea + SPURS_WKL_STATE1 + wid, WKL_ST_REMOVABLE)
+        vm.write_u8(spurs_ea + SPURS_WKL_STATUS1 + wid, 0u8)
+        let ev = vm.read_u8(spurs_ea + SPURS_WKL_EVENT1 + wid)
+        vm.write_u8(spurs_ea + SPURS_WKL_EVENT1 + wid, ev | 1u8)
+    }
+    let st2 = vm.read_u8(spurs_ea + SPURS_WKL_STATE1 + wid)
+    if st2 != WKL_ST_REMOVABLE {
+        return SPURS_PM_ERR_STAT
+    }
+    vm.write_u8(spurs_ea + SPURS_WKL_STATE1 + wid, WKL_ST_NONE)
+    set_wkl_enabled_bit(mut vm, spurs_ea, wid, false)
+    vm.write_u8(spurs_ea + SPURS_WKL_READY1 + wid, 0u8)
+    vm.write_u8(spurs_ea + SPURS_WKL_CURCONT + wid, 0u8)
+    SpursRuntime.clear_workload_signal(mut vm, spurs_ea, wid)
+    rt.workloads[i].in_use = false
+    rt.workloads[i].started = false
+    rt.workloads[i].ready_count = 0u32
+    let clr = (1u32 << wid) ^ 0xFFFFFFFFu32
+    rt.workload_in_use_mask = rt.workload_in_use_mask & clr
+    rt.workload_ready_mask = rt.workload_ready_mask & clr
+    ps3_core.CELL_OK
+}
+
+pub fn SpursRuntime.set_max_contention(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    max_contention: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid.to_u64() >= CELL_SPURS_MAX_WORKLOAD { return CELL_SPURS_CORE_ERROR_INVAL }
+    let i = wid.to_u64()
+    if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_SRCH }
+    rt.workloads[i].max_contention = max_contention
+    vm.write_u8(spurs_ea + SPURS_WKL_MAXCONT + wid, max_contention.to_u8())
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.set_priorities(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    prio_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || prio_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid.to_u64() >= CELL_SPURS_MAX_WORKLOAD { return CELL_SPURS_CORE_ERROR_INVAL }
+    let i = wid.to_u64()
+    if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_SRCH }
+    let info = spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ
+    for b in 0u64..8u64 {
+        let p = vm.read_u8(prio_ea + b.to_u32())
+        rt.workloads[i].priority[b] = p
+        vm.write_u8(info + 0x18u32 + b.to_u32(), p)
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.get_workload_info(
+    rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    info_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || info_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid.to_u64() >= CELL_SPURS_MAX_WORKLOAD { return CELL_SPURS_CORE_ERROR_INVAL }
+    let i = wid.to_u64()
+    if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_INVAL }
+
+    for o in 0u32..12u32 {
+        vm.write_u32(info_ea + o * 4u32, 0u32)
+    }
+    vm.write_u64(info_ea + 0x00u32, rt.workloads[i].data)
+    for b in 0u64..8u64 {
+        vm.write_u8(info_ea + 0x08u32 + b.to_u32(), rt.workloads[i].priority[b])
+    }
+    vm.write_u32(info_ea + 0x10u32, rt.workloads[i].pm_ea)
+    vm.write_u32(info_ea + 0x14u32, rt.workloads[i].size_pm)
+    vm.write_u32(info_ea + 0x18u32, rt.workloads[i].name_class_ea)
+    vm.write_u32(info_ea + 0x1Cu32, rt.workloads[i].name_inst_ea)
+    vm.write_u8(info_ea + 0x20u32, vm.read_u8(spurs_ea + SPURS_WKL_CURCONT + wid))
+    vm.write_u8(info_ea + 0x21u32, rt.workloads[i].min_contention.to_u8())
+    vm.write_u8(info_ea + 0x22u32, rt.workloads[i].max_contention.to_u8())
+    vm.write_u8(info_ea + 0x23u32, vm.read_u8(spurs_ea + SPURS_WKL_READY1 + wid))
+    vm.write_u8(info_ea + 0x24u32, vm.read_u8(spurs_ea + SPURS_WKL_IDLE2 + wid))
+    let sig = vm.read_u32(spurs_ea + SPURS_WKL_SIGNAL1) >> 16u32
+    let has_sig: u8 = if (sig & (0x8000u32 >> wid)) != 0u32 { 1u8 } else { 0u8 }
+    vm.write_u8(info_ea + 0x25u32, has_sig)
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// ReadyCount & WakeUp
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.ready_count_store(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    value: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid >= 16u32 { return CELL_SPURS_CORE_ERROR_INVAL }
+    if (rt.workload_in_use_mask & (1u32 << wid)) == 0u32 { return CELL_SPURS_CORE_ERROR_SRCH }
+    write_ready_count(mut rt, mut vm, spurs_ea, wid, clamp_ready_count(value))
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.ready_count_add(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    delta: i32,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid >= 16u32 { return CELL_SPURS_CORE_ERROR_INVAL }
+    if (rt.workload_in_use_mask & (1u32 << wid)) == 0u32 { return CELL_SPURS_CORE_ERROR_SRCH }
+    let cur = rt.workloads[wid.to_u64()].ready_count.to_i32()
+    let next = cur + delta
+    let clamped = if next < 0i32 { 0u32 } else if next > 255i32 { 255u32 } else { next.to_u32() }
+    write_ready_count(mut rt, mut vm, spurs_ea, wid, clamped)
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.ready_count_swap(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    old_out_ea: u32,
+    value: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || old_out_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid >= 16u32 { return CELL_SPURS_CORE_ERROR_INVAL }
+    if (rt.workload_in_use_mask & (1u32 << wid)) == 0u32 { return CELL_SPURS_CORE_ERROR_SRCH }
+    vm.write_u32(old_out_ea, rt.workloads[wid.to_u64()].ready_count)
+    write_ready_count(mut rt, mut vm, spurs_ea, wid, clamp_ready_count(value))
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+pub fn SpursRuntime.ready_count_compare_and_swap(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    old_out_ea: u32,
+    compare: u32,
+    value: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || old_out_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if wid >= 16u32 { return CELL_SPURS_CORE_ERROR_INVAL }
+    if (rt.workload_in_use_mask & (1u32 << wid)) == 0u32 { return CELL_SPURS_CORE_ERROR_SRCH }
+    let cur = rt.workloads[wid.to_u64()].ready_count
+    vm.write_u32(old_out_ea, cur)
+    if cur == compare {
+        write_ready_count(mut rt, mut vm, spurs_ea, wid, clamp_ready_count(value))
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.wake_up(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+) -> i32 {
+    if spurs_ea == 0u32 { return CELL_SPURS_CORE_ERROR_NULL_POINTER }
+    if find_inst(rt, spurs_ea) < 0i32 { return CELL_SPURS_CORE_ERROR_STAT }
+    rt.wakeup_count = rt.wakeup_count + 1u64
+    let mask = rt.workload_in_use_mask & 0xFFFFu32
+    while mask != 0u32 {
+        let wid = std.u32.trailing_zeros(mask)
+        let i = wid.to_u64()
+        if rt.workloads[i].spurs_ea == spurs_ea && !rt.workloads[i].started {
+            if rt.workloads[i].pm_ea != 0u32 && rt.workloads[i].size_pm != 0u32 {
+                rt.workloads[i].started = true
+                let cur_status = vm.read_u8(spurs_ea + SPURS_WKL_STATUS1 + wid)
+                vm.write_u8(spurs_ea + SPURS_WKL_STATUS1 + wid, cur_status | 1u8)
+            }
+        }
+        mask = mask & (mask - 1u32)
+    }
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// Event Flags (real 128-byte big-endian guest layout + wait slots + Lv2 queue)
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+pub fn SpursRuntime.event_flag_initialize(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    flag_ea: u32,
+    clear_mode: u32,
+    direction: u32,
+) -> i32 {
+    if flag_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    if (flag_ea & 0x7Fu32) != 0u32 { return CELL_SPURS_TASK_ERROR_ALIGN }
+    if clear_mode > CELL_SPURS_EVENT_FLAG_CLEAR_MANUAL || direction > CELL_SPURS_EVENT_FLAG_ANY2ANY {
+        return CELL_SPURS_TASK_ERROR_INVAL
+    }
+
+    let slot = alloc_ef(mut rt, flag_ea)
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_NOMEM }
+
+    vm.memset(flag_ea, 0u8, EF_GUEST_SIZE.to_u64())
+    vm.write_u8(flag_ea + EF_DIRECTION, direction.to_u8())
+    vm.write_u8(flag_ea + EF_CLEAR_MODE, clear_mode.to_u8())
+    vm.write_u8(flag_ea + EF_IS_IWL, 0u8)
+    vm.write_u64(flag_ea + EF_ADDR, taskset_ea.to_u64())
+
+    rt.event_flags[slot.to_u64()] = SpursEventFlagSlot {
+        initialized: true,
+        ea: flag_ea,
+        taskset_ea,
+        clear_mode,
+        direction,
+        attached_queue_id: 0u32,
+        attached_port: 0u32,
+        has_attached_queue: false,
+        wake_count: 0u64,
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.event_flag_attach_lv2_event_queue(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    queue_id: u32,
+    port_id: u32,
+) -> i32 {
+    if flag_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let slot = find_ef(rt, flag_ea)
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+    let idx = slot.to_u64()
+    rt.event_flags[idx].attached_queue_id = queue_id
+    rt.event_flags[idx].attached_port = port_id
+    rt.event_flags[idx].has_attached_queue = true
+    vm.write_u32(flag_ea + EF_EVENT_PORT_ID, port_id)
+    vm.write_u32(flag_ea + EF_EVENT_QUEUE_ID, queue_id)
+    ps3_core.CELL_OK
+}
+
+pub fn SpursRuntime.event_flag_detach_lv2_event_queue(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+) -> i32 {
+    if flag_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let slot = find_ef(rt, flag_ea)
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+    let idx = slot.to_u64()
+    rt.event_flags[idx].has_attached_queue = false
+    rt.event_flags[idx].attached_queue_id = 0u32
+    rt.event_flags[idx].attached_port = 0u32
+    vm.write_u32(flag_ea + EF_EVENT_PORT_ID, 0u32)
+    vm.write_u32(flag_ea + EF_EVENT_QUEUE_ID, 0u32)
+    ps3_core.CELL_OK
+}
+
+// Register an SPU task into one of the 16 wait slots in the BE CellSpursEventFlag.
+@overflow(wrap)
+pub fn SpursRuntime.event_flag_register_spu_wait(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    task_id: u32,
+    wkl_id: u32,
+    mask: u16,
+    wait_mode: u32,
+) -> Result<u32, i32> {
+    if flag_ea == 0u32 { return .Err(CELL_SPURS_TASK_ERROR_NULL_POINTER) }
+    let slot = alloc_ef(mut rt, flag_ea)
+    if slot < 0i32 { return .Err(CELL_SPURS_TASK_ERROR_NOMEM) }
+
+    let used = vm.read_u16(flag_ea + EF_SPU_USED_SLOTS)
+    let free = (used.to_u32() ^ 0xFFFFu32) & 0xFFFFu32
+    if free == 0u32 { return .Err(CELL_SPURS_TASK_ERROR_BUSY) }
+
+    let s = std.u32.leading_zeros(free << 16u32)
+    let bit = (0x8000u32 >> s).to_u16()
+    vm.write_u16(flag_ea + EF_SPU_USED_SLOTS, used | bit)
+    let cur_mode = vm.read_u16(flag_ea + EF_SPU_WAIT_MODE)
+    if wait_mode == CELL_SPURS_EVENT_FLAG_AND {
+        vm.write_u16(flag_ea + EF_SPU_WAIT_MODE, cur_mode | bit)
+    } else {
+        vm.write_u16(flag_ea + EF_SPU_WAIT_MODE, cur_mode & (bit ^ 0xFFFFu16))
+    }
+    vm.write_u16(flag_ea + EF_SPU_WAIT_MASK_ARR + s * 2u32, mask)
+    vm.write_u16(flag_ea + EF_PENDING_RECV_EVT + s * 2u32, 0u16)
+    vm.write_u8(flag_ea + EF_WAITING_TASK_ID + s, task_id.to_u8())
+    vm.write_u8(flag_ea + EF_WAITING_WKL_ID + s, wkl_id.to_u8())
+    .Ok(s)
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.event_flag_set(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    bits: u16,
+) -> i32 {
+    if flag_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let slot = alloc_ef(mut rt, flag_ea)
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+
+    let events = vm.read_u16(flag_ea + EF_EVENTS)
+    let updated = events | bits
+    let prev_pending = vm.read_u16(flag_ea + EF_SPU_PENDING_RECV)
+    let used = vm.read_u16(flag_ea + EF_SPU_USED_SLOTS) & (prev_pending ^ 0xFFFFu16)
+    let wait_mode = vm.read_u16(flag_ea + EF_SPU_WAIT_MODE)
+    let events_to_clear: u16 = 0u16
+    let pending_recv: u16 = 0u16
+
+    // Scan only active waiting slots via MSB-first leading_zeros
+    let scan = used.to_u32() << 16u32
+    while scan != 0u32 {
+        let su = std.u32.leading_zeros(scan)
+        let bit = (0x8000u32 >> su).to_u16()
+        scan = scan ^ (0x80000000u32 >> su)
+        let mask = vm.read_u16(flag_ea + EF_SPU_WAIT_MASK_ARR + su * 2u32)
+        let rel = updated & mask
+        let mode_and = (wait_mode & bit) != 0u16
+        if ((mask & (rel ^ 0xFFFFu16)) == 0u16) || (!mode_and && rel != 0u16) {
+            events_to_clear = events_to_clear | rel
+            pending_recv = pending_recv | bit
+            vm.write_u16(flag_ea + EF_PENDING_RECV_EVT + su * 2u32, rel)
+        }
+    }
+
+    let final_events = if pending_recv != 0u16 {
+        vm.write_u16(flag_ea + EF_SPU_PENDING_RECV, prev_pending | pending_recv)
+        if vm.read_u8(flag_ea + EF_CLEAR_MODE).to_u32() == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO {
+            updated & (events_to_clear ^ 0xFFFFu16)
+        } else {
+            updated
+        }
+    } else {
+        updated
+    }
+    vm.write_u16(flag_ea + EF_EVENTS, final_events)
+
+    if pending_recv != 0u16 {
+        let taskset_ea = vm.read_u64(flag_ea + EF_ADDR).to_u32()
+        let wake_scan = pending_recv.to_u32() << 16u32
+        while wake_scan != 0u32 {
+            let su = std.u32.leading_zeros(wake_scan)
+            wake_scan = wake_scan ^ (0x80000000u32 >> su)
+            let task_id = vm.read_u8(flag_ea + EF_WAITING_TASK_ID + su).to_u32()
+            let rel = vm.read_u16(flag_ea + EF_PENDING_RECV_EVT + su * 2u32)
+            rt.woken_tasks.push(WokenTask { taskset_ea, task_id, flag_ea, bits: rel })
+            rt.event_flags[slot.to_u64()].wake_count = rt.event_flags[slot.to_u64()].wake_count + 1u64
+        }
+    }
+
+    let idx = slot.to_u64()
+    if rt.event_flags[idx].has_attached_queue {
+        rt.event_log.push(SpursEventRecord {
+            queue_id: rt.event_flags[idx].attached_queue_id,
+            port: rt.event_flags[idx].attached_port.to_u8(),
+            data1: flag_ea.to_u64(),
+            data2: bits.to_u64(),
+            data3: final_events.to_u64(),
+        })
+    }
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+priv fn ef_check_and_consume(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    bits_ea: u32,
+    mode: u32,
+    miss_err: i32,
+) -> i32 {
+    if flag_ea == 0u32 || bits_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let slot = alloc_ef(mut rt, flag_ea)
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+
+    let pattern = vm.read_u16(bits_ea)
+    let current = vm.read_u16(flag_ea + EF_EVENTS)
+    let satisfied = if mode == CELL_SPURS_EVENT_FLAG_AND {
+        (current & pattern) == pattern
+    } else {
+        (current & pattern) != 0u16
+    }
+    if !satisfied {
+        return miss_err
+    }
+
+    vm.write_u16(bits_ea, current)
+    let received = if mode == CELL_SPURS_EVENT_FLAG_AND { pattern } else { current & pattern }
+    if vm.read_u8(flag_ea + EF_CLEAR_MODE).to_u32() == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO {
+        vm.write_u16(flag_ea + EF_EVENTS, current & (received ^ 0xFFFFu16))
+    }
+    ps3_core.CELL_OK
+}
+
+// Non-blocking deterministic wait: returns CELL_OK when satisfied, AGAIN otherwise.
+pub fn SpursRuntime.event_flag_wait(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    bits_ea: u32,
+    mode: u32,
+) -> i32 {
+    ef_check_and_consume(mut rt, mut vm, flag_ea, bits_ea, mode, CELL_SPURS_TASK_ERROR_AGAIN)
+}
+
+pub fn SpursRuntime.event_flag_try_wait(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    bits_ea: u32,
+    mode: u32,
+) -> i32 {
+    ef_check_and_consume(mut rt, mut vm, flag_ea, bits_ea, mode, CELL_SPURS_TASK_ERROR_BUSY)
+}
+
+@overflow(wrap)
+pub fn SpursRuntime.event_flag_clear(
+    mut rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    bits: u16,
+) -> i32 {
+    if flag_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let slot = alloc_ef(mut rt, flag_ea)
+    if slot < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+    let cur = vm.read_u16(flag_ea + EF_EVENTS)
+    vm.write_u16(flag_ea + EF_EVENTS, cur & (bits ^ 0xFFFFu16))
+    ps3_core.CELL_OK
+}
+
+pub fn event_flag_get_direction(
+    mut vm: ps3_vm.GuestVm,
+    flag_ea: u32,
+    dir_out_ea: u32,
+) -> i32 {
+    if flag_ea == 0u32 || dir_out_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    vm.write_u32(dir_out_ea, vm.read_u8(flag_ea + EF_DIRECTION).to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn SpursRuntime.drain_woken_tasks(mut rt: SpursRuntime) -> Vec<WokenTask> {
+    let n = rt.woken_tasks.len()
+    if n == 0u64 { return [] }
+    let out = Vec.with_capacity<WokenTask>(n)
+    for i in 0u64..n {
+        out.push(rt.woken_tasks[i])
+    }
+    rt.woken_tasks.clear()
+    out
+}

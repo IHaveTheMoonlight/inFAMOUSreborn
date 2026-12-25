@@ -1,0 +1,255 @@
+namespace infamous_installer.setup
+
+// Pure-Blood setup engine (no GUI dependencies), mirroring installer/src/setup.rs.
+
+pub enum CheckStatus {
+    Unknown
+    Checking
+    Ok(str)
+    Missing(str)
+    Installing(str)
+}
+
+pub enum GameSource {
+    Iso { path: str, key: Option<str> }
+    Folder(str)
+}
+
+pub struct GameInfo {
+    pub title: str
+    pub title_id: str
+    pub copy_bytes: u64
+    pub encrypted: bool
+    pub needs_rpcs3: bool
+}
+
+pub enum GameProblem {
+    NeedsKey
+    BadKey
+    WrongGame { title: str, title_id: str }
+    Other(str)
+}
+
+pub fn GameProblem.display(p: GameProblem) -> str {
+    match p {
+        .NeedsKey => "This disc image is encrypted. Choose its disc key (.dkey) file.",
+        .BadKey => "That disc key doesn't belong to this disc image.",
+        .WrongGame { title, title_id } => "This is $title [$title_id], not the game this port is for.",
+        .Other(s) => s.clone(),
+    }
+}
+
+pub fn check_game(src: GameSource, title_ids: Vec<str>) -> Result<GameInfo, GameProblem> needs { std.sys.Fs } {
+    match src {
+        .Iso { path, key } => {
+            let key_bytes: Option<[u8; 16]> = match key {
+                .Some(kp) => {
+                    let k = infamous_installer.iso.read_key_file(kp) catch {
+                        e => return .Err(.Other(e.msg))
+                    }
+                    .Some(k)
+                }
+                .None => .None,
+            }
+            let img = infamous_installer.iso.open_ready(path, key_bytes) catch {
+                e => {
+                    if e.msg.contains("needs its disc key") {
+                        return .Err(.NeedsKey)
+                    }
+                    if e.msg.contains("does not fit") {
+                        return .Err(.BadKey)
+                    }
+                    return .Err(.Other(e.msg))
+                }
+            }
+            let .Some(sfo_ent) = img.find("PS3_GAME/PARAM.SFO") else {
+                return .Err(.Other("This is not a PS3 game disc (no PS3_GAME/PARAM.SFO)."))
+            }
+            let sfo_bytes = img.read_file(sfo_ent) catch {
+                e => return .Err(.Other(e.msg))
+            }
+            let .Some(sfo) = infamous_installer.game.parse_sfo(sfo_bytes.view_of()) else {
+                return .Err(.Other("The disc's PARAM.SFO is unreadable."))
+            }
+            let title = infamous_installer.game.sfo_get_list(sfo, "TITLE") ?? "?"
+            let title_id = infamous_installer.game.sfo_get_list(sfo, "TITLE_ID") ?? "?"
+            if title_ids.len() > 0 && !infamous_installer.util.vec_contains_str(title_ids, title_id) {
+                return .Err(.WrongGame { title, title_id })
+            }
+            let size: u64 = 0
+            for i in 0u64..img.files.len() {
+                let p = infamous_installer.util.upper_ascii(img.files[i].path)
+                if !p.starts_with("PS3_UPDATE/") {
+                    size += img.files[i].size
+                }
+            }
+            .Ok(GameInfo { title, title_id, copy_bytes: size, encrypted: img.decrypting, needs_rpcs3: true })
+        }
+        .Folder(dir) => {
+            let g = infamous_installer.game.locate(dir) catch {
+                e => return .Err(.Other(e.msg))
+            }
+            let elf_ok = (infamous_installer.game.classify(g.eboot_elf()) catch { _ => .Unknown }) is .Elf
+            let bin_kind = infamous_installer.game.classify(g.eboot_bin()) catch { _ => .Unknown }
+            let bin_plain = bin_kind is .Elf | .DebugSelf
+            let title = g.title()
+            let title_id = g.title_id()
+            if title_ids.len() > 0 && !infamous_installer.util.vec_contains_str(title_ids, title_id) {
+                return .Err(.WrongGame { title, title_id })
+            }
+            .Ok(GameInfo { title, title_id, copy_bytes: 0, encrypted: false, needs_rpcs3: !(elf_ok || bin_plain) })
+        }
+    }
+}
+
+pub fn default_location(title: str) -> str needs { std.sys.Env } {
+    let home = infamous_installer.util.home_dir()
+    infamous_installer.util.join_slash(home, "Games/$title PC")
+}
+
+pub fn space_needed(payload_bytes: u64, game_bytes: u64) -> u64 {
+    payload_bytes + game_bytes + 6442450944u64
+}
+
+pub fn is_installed(dir: str) -> bool needs { std.sys.Fs } {
+    let ext = if ps3_core.is_windows() { ".exe" } else { "" }
+    let cli = infamous_installer.util.join_slash(dir, "installer/infamous-installer$ext")
+    let st = infamous_installer.util.join_slash(dir, ".installer/state")
+    infamous_installer.util.is_file(cli) && infamous_installer.util.is_file(st)
+}
+
+pub struct UpdateInfo {
+    pub available: bool
+    pub files: u64
+    pub bytes: u64
+    pub version: str
+}
+
+pub fn parse_update_check_line(text: str) -> Option<UpdateInfo> {
+    let lines = std.text.lines(text)
+    for i in 0u64..lines.len() {
+        let l = infamous_installer.util.trim_trailing_cr(lines[i])
+        if l.starts_with("UPDATE-CHECK ") {
+            let f = std.text.split_whitespace(l)
+            if f.len() >= 5 {
+                let ver_len = if f[2].len() < 10 { f[2].len() } else { 10 }
+                let ver: view str = f[2][0..ver_len]
+                let files = infamous_installer.util.parse_u64_radix(f[3], 10u8) catch { _ => 0 }
+                let bytes = infamous_installer.util.parse_u64_radix(f[4], 10u8) catch { _ => 0 }
+                return .Some(UpdateInfo {
+                    available: f[1] == "available",
+                    files,
+                    bytes,
+                    version: ver.to_owned(),
+                })
+            }
+        }
+    }
+    .None
+}
+
+pub struct PhaseInfo {
+    pub fraction: f32
+    pub label: str
+}
+
+pub fn phase_for(heading: str) -> Option<PhaseInfo> {
+    if heading.starts_with("[") {
+        let pair = std.text.split_once(heading[1..], "]") catch { _ => return .None }
+        let nm = std.text.split_once(pair.before, "/") catch { _ => return .None }
+        let n = infamous_installer.util.parse_u64_radix(nm.before.trim(), 10u8) catch { _ => return .None }
+        let m = infamous_installer.util.parse_u64_radix(nm.after.trim(), 10u8) catch { _ => return .None }
+        let denom = if m > 0 { m.to_f32() } else { 1.0f32 }
+        let num = if n > 0 { (n - 1).to_f32() } else { 0.0f32 }
+        let frac = 0.27f32 + 0.26f32 * num / denom
+        return .Some(PhaseInfo {
+            fraction: frac,
+            label: "Rebuilding the game code: ${pair.after.trim()}",
+        })
+    }
+    match heading {
+        "Python" => .Some(PhaseInfo { fraction: 0.25f32, label: "Setting up Python" }),
+        "Blood Toolchain" => .Some(PhaseInfo { fraction: 0.25f32, label: "Checking Blood toolchain" }),
+        "Game files" => .Some(PhaseInfo { fraction: 0.25f32, label: "Checking your game" }),
+        "Checking the generated sources" => .Some(PhaseInfo { fraction: 0.26f32, label: "Checking for an earlier installation" }),
+        "Executable" => .Some(PhaseInfo { fraction: 0.26f32, label: "Unlocking the game's program file" }),
+        "Regenerating the game code from your files" => .Some(PhaseInfo { fraction: 0.27f32, label: "Rebuilding the game code" }),
+        "Applying the port's patches" => .Some(PhaseInfo { fraction: 0.53f32, label: "Applying the PC port's changes" }),
+        "Compiler" => .Some(PhaseInfo { fraction: 0.55f32, label: "Preparing the compiler" }),
+        "Configuring (CMake)" => .Some(PhaseInfo { fraction: 0.57f32, label: "Preparing the build" }),
+        "Done" => .Some(PhaseInfo { fraction: 0.99f32, label: "Finishing" }),
+        "Checking for updates" => .Some(PhaseInfo { fraction: 0.02f32, label: "Checking GitHub for a new version" }),
+        "Downloading the update" => .Some(PhaseInfo { fraction: 0.05f32, label: "Downloading the changed files" }),
+        "Up to date" => .Some(PhaseInfo { fraction: 0.99f32, label: "Already up to date" }),
+        _ if heading.starts_with("Compiling") => .Some(PhaseInfo { fraction: 0.58f32, label: "Compiling the game (the long part)" }),
+        _ => .None,
+    }
+}
+
+pub fn is_internal_document_name(name: str) -> bool {
+    let l = infamous_installer.util.lower_ascii(name)
+    l.contains("handoff") || l.starts_with("agents_") || l.starts_with("coord_") || l.starts_with("thread_perf")
+}
+
+/// Removes maintainer-only coordination documents left behind by older packages.
+pub fn remove_internal_documents(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let removed: Vec<str> = []
+    let roots: Vec<str> = [
+        infamous_installer.util.join_slash(root, "infamous-recomp"),
+        infamous_installer.util.join_slash(root, ".installer"),
+    ]
+    let stack: Vec<str> = roots
+    while stack.len() > 0 {
+        let dir = stack.pop() catch { _ => break }
+        let entries = std.sys.Fs.list(dir) catch { _ => continue }
+        for i in 0u64..entries.len() {
+            let name = entries[i].name
+            if name == "." || name == ".." {
+                continue
+            }
+            let p = infamous_installer.util.join_slash(dir, name)
+            match entries[i].kind {
+                .Dir => stack.push(p),
+                .File => {
+                    if is_internal_document_name(name) {
+                        std.sys.Fs.remove(p) catch { _ => continue }
+                        removed.push(p)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    removed
+}
+
+pub enum SetupSource {
+    Embedded(str)
+    Checkout { root: str, files: Vec<str> }
+}
+
+pub fn place_files(src: SetupSource, dest: str) -> Vec<str> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    match src {
+        .Embedded(exe) => {
+            let .Some(pl) = infamous_installer.payload.Payload.open(exe)? else {
+                fail infamous_installer.util.err("this setup program carries no port files")
+            }
+            let names = pl.names()?
+            let _ = pl.extract(dest)?
+            names.clone()
+        }
+        .Checkout { root, files } => {
+            let placed: Vec<str> = []
+            for i in 0u64..files.len() {
+                let rel = files[i].clone()
+                let from = infamous_installer.util.join_slash(root, rel)
+                let to = infamous_installer.util.join_slash(dest, rel)
+                if from != to {
+                    infamous_installer.util.copy_file(from, to)?
+                }
+                placed.push(rel)
+            }
+            placed
+        }
+    }
+}

@@ -1,0 +1,388 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// Pure-Blood PS3 PARAM.SFO ("\0PSF") Binary Parser & Builder
+//
+// All fields in PARAM.SFO are LITTLE-ENDIAN:
+//   Header (0x14 bytes):
+//     +0x00 u8  magic[4]       = { 0x00, 'P', 'S', 'F' }
+//     +0x04 u32 version        = 0x00000101
+//     +0x08 u32 key_table_off
+//     +0x0C u32 data_table_off
+//     +0x10 u32 num_entries
+//   Index Entry (0x10 bytes each):
+//     +0x00 u16 key_offset     (relative to key_table_off)
+//     +0x02 u16 data_fmt       (0x0004=utf8_special, 0x0204=utf8, 0x0404=int32)
+//     +0x04 u32 data_len
+//     +0x08 u32 data_max_len
+//     +0x0C u32 data_offset    (relative to data_table_off)
+// ============================================================================
+
+pub const SFO_VERSION_1_1: u32 = 0x00000101u32
+pub const SFO_FMT_UTF8_SPECIAL: u16 = 0x0004u16
+pub const SFO_FMT_UTF8: u16 = 0x0204u16
+pub const SFO_FMT_INT32: u16 = 0x0404u16
+pub const SFO_HEADER_SIZE: u64 = 20u64
+pub const SFO_ENTRY_SIZE: u64 = 16u64
+pub const SFO_MAX_FILE_SIZE: u64 = 1048576u64
+
+pub struct SfoEntry {
+    pub key: str
+    pub fmt: u16
+    pub data_len: u32
+    pub data_max_len: u32
+    pub data: Vec<u8>
+}
+
+pub struct ParamSfo {
+    pub version: u32
+    pub entries: Vec<SfoEntry>
+}
+
+pub fn ParamSfo.new() -> ParamSfo {
+    ParamSfo {
+        version: SFO_VERSION_1_1,
+        entries: [],
+    }
+}
+
+priv fn align_up_u64(v: u64, align: u64) -> u64 {
+    if align <= 1u64 { return v }
+    let rem = v % align
+    if rem == 0u64 { v } else { v + (align - rem) }
+}
+
+priv fn sfo_find_index(sfo: ParamSfo, key: str) -> i64 {
+    for i in 0u64..sfo.entries.len() {
+        if sfo.entries[i].key == key {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn ParamSfo.len(sfo: ParamSfo) -> u64 {
+    sfo.entries.len()
+}
+
+pub fn ParamSfo.contains(sfo: ParamSfo, key: str) -> bool {
+    sfo_find_index(sfo, key) >= 0i64
+}
+
+pub fn ParamSfo.remove(mut sfo: ParamSfo, key: str) -> bool {
+    let idx = sfo_find_index(sfo, key)
+    if idx < 0i64 { return false }
+    let new_entries: Vec<SfoEntry> = []
+    let drop_i = idx.to_u64()
+    for i in 0u64..sfo.entries.len() {
+        if i != drop_i {
+            let e = sfo.entries[i]
+            let copy_data: Vec<u8> = []
+            for j in 0u64..e.data.len() {
+                copy_data.push(e.data[j])
+            }
+            new_entries.push(SfoEntry {
+                key: e.key,
+                fmt: e.fmt,
+                data_len: e.data_len,
+                data_max_len: e.data_max_len,
+                data: copy_data,
+            })
+        }
+    }
+    sfo.entries = move new_entries
+    true
+}
+
+priv fn sfo_set_entry(mut sfo: ParamSfo, key: str, fmt: u16, data_len: u32, data_max_len: u32, move data: Vec<u8>) {
+    let idx = sfo_find_index(sfo, key)
+    let entry = SfoEntry {
+        key: key.clone(),
+        fmt,
+        data_len,
+        data_max_len,
+        data,
+    }
+    if idx >= 0i64 {
+        sfo.entries[idx.to_u64()] = move entry
+    } else {
+        sfo.entries.push(move entry)
+    }
+}
+
+pub fn ParamSfo.set_utf8_max(mut sfo: ParamSfo, key: str, value: str, max_len: u32) {
+    let raw: [u8] = value
+    let want_max = if max_len == 0u32 {
+        align_up_u64(raw.len() + 1u64, 4u64).to_u32()
+    } else {
+        max_len
+    }
+    let max_u64 = want_max.to_u64()
+    let copy_len = if raw.len() < max_u64 {
+        raw.len()
+    } else if max_u64 > 0u64 {
+        max_u64 - 1u64
+    } else {
+        0u64
+    }
+    let data = Vec.with_capacity<u8>(max_u64)
+    for i in 0u64..copy_len {
+        data.push(raw[i])
+    }
+    let data_len = if copy_len < max_u64 {
+        data.push(0u8)
+        (copy_len + 1u64).to_u32()
+    } else {
+        copy_len.to_u32()
+    }
+    while data.len() < max_u64 {
+        data.push(0u8)
+    }
+    sfo_set_entry(mut sfo, key, SFO_FMT_UTF8, data_len, want_max, move data)
+}
+
+pub fn ParamSfo.set_utf8(mut sfo: ParamSfo, key: str, value: str) {
+    sfo.set_utf8_max(key, value, 0u32)
+}
+
+pub fn ParamSfo.set_utf8_special(mut sfo: ParamSfo, key: str, bytes: [u8], max_len: u32) {
+    let want_max = if max_len == 0u32 {
+        align_up_u64(bytes.len(), 4u64).to_u32()
+    } else {
+        max_len
+    }
+    let max_u64 = want_max.to_u64()
+    let copy_len = if bytes.len() < max_u64 { bytes.len() } else { max_u64 }
+    let data = Vec.with_capacity<u8>(max_u64)
+    for i in 0u64..copy_len {
+        data.push(bytes[i])
+    }
+    while data.len() < max_u64 {
+        data.push(0u8)
+    }
+    sfo_set_entry(mut sfo, key, SFO_FMT_UTF8_SPECIAL, copy_len.to_u32(), want_max, move data)
+}
+
+@overflow(wrap)
+pub fn ParamSfo.set_int32(mut sfo: ParamSfo, key: str, value: u32) {
+    let data = Vec.with_capacity<u8>(4u64)
+    data.push(value.to_u8())
+    data.push((value >> 8u32).to_u8())
+    data.push((value >> 16u32).to_u8())
+    data.push((value >> 24u32).to_u8())
+    sfo_set_entry(mut sfo, key, SFO_FMT_INT32, 4u32, 4u32, move data)
+}
+
+pub fn ParamSfo.get_string(sfo: ParamSfo, key: str) -> Option<str> {
+    let idx = sfo_find_index(sfo, key)
+    if idx < 0i64 { return .None }
+    let e = sfo.entries[idx.to_u64()]
+    if e.fmt == SFO_FMT_INT32 {
+        return .None
+    }
+    let limit = if e.data_len.to_u64() < e.data.len() { e.data_len.to_u64() } else { e.data.len() }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b = e.data[i]
+        if b == 0u8 { break }
+        out.push_byte(b)
+    }
+    .Some(out.into_str_lossy())
+}
+
+pub fn ParamSfo.get_bytes(sfo: ParamSfo, key: str) -> Option<Vec<u8>> {
+    let idx = sfo_find_index(sfo, key)
+    if idx < 0i64 { return .None }
+    let e = sfo.entries[idx.to_u64()]
+    let limit = if e.data_len.to_u64() < e.data.len() { e.data_len.to_u64() } else { e.data.len() }
+    let out = Vec.with_capacity<u8>(limit)
+    for i in 0u64..limit {
+        out.push(e.data[i])
+    }
+    .Some(move out)
+}
+
+pub fn ParamSfo.get_int(sfo: ParamSfo, key: str) -> Option<u32> {
+    let idx = sfo_find_index(sfo, key)
+    if idx < 0i64 { return .None }
+    let e = sfo.entries[idx.to_u64()]
+    if e.fmt != SFO_FMT_INT32 || e.data.len() < 4u64 {
+        return .None
+    }
+    .Some(ps3_core.read_le_u32(e.data.view_of(), 0u64))
+}
+
+pub fn ParamSfo.get_fmt(sfo: ParamSfo, key: str) -> Option<u16> {
+    let idx = sfo_find_index(sfo, key)
+    if idx < 0i64 { return .None }
+    .Some(sfo.entries[idx.to_u64()].fmt)
+}
+
+// Build canonical PS3 PARAM.SFO binary (sorted keys, 4-byte aligned tables)
+pub fn ParamSfo.encode(sfo: ParamSfo) -> Vec<u8> {
+    let n = sfo.entries.len()
+
+    // Compute sorted permutation of entry indices (insertion sort)
+    let order = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        order.push(i)
+    }
+    for i in 1u64..n {
+        let key_idx = order[i]
+        let key_str = sfo.entries[key_idx].key
+        let j = i
+        while j > 0u64 && str_cmp_lex(sfo.entries[order[j - 1u64]].key, key_str) > 0i32 {
+            order[j] = order[j - 1u64]
+            j = j - 1u64
+        }
+        order[j] = key_idx
+    }
+
+    // Build key table & record key offsets
+    let key_table = std.bytes.Bytes.new()
+    let key_offsets = Vec.with_capacity<u16>(n)
+    for i in 0u64..n {
+        let e = sfo.entries[order[i]]
+        key_offsets.push(key_table.len().to_u16())
+        key_table.push_str(e.key)
+        key_table.push_byte(0u8)
+    }
+    while (key_table.len() & 3u64) != 0u64 {
+        key_table.push_byte(0u8)
+    }
+
+    let key_table_off = SFO_HEADER_SIZE + n * SFO_ENTRY_SIZE
+    let data_table_off = key_table_off + key_table.len()
+
+    // Build data table & record data offsets
+    let data_table = std.bytes.Bytes.new()
+    let data_offsets = Vec.with_capacity<u32>(n)
+    let max_lens = Vec.with_capacity<u32>(n)
+    for i in 0u64..n {
+        let e = sfo.entries[order[i]]
+        data_offsets.push(data_table.len().to_u32())
+        let raw_max = if e.data_max_len.to_u64() >= e.data.len() {
+            e.data_max_len.to_u64()
+        } else {
+            e.data.len()
+        }
+        let padded_max = align_up_u64(raw_max, 4u64)
+        max_lens.push(padded_max.to_u32())
+        let copy_n = if e.data.len() < padded_max { e.data.len() } else { padded_max }
+        for j in 0u64..copy_n {
+            data_table.push_byte(e.data[j])
+        }
+        for _j in copy_n..padded_max {
+            data_table.push_byte(0u8)
+        }
+    }
+
+    // Emit full SFO binary
+    let out = std.bytes.Bytes.with_capacity(data_table_off + data_table.len())
+    // Magic "\0PSF"
+    out.push_byte(0x00u8)
+    out.push_byte(0x50u8)
+    out.push_byte(0x53u8)
+    out.push_byte(0x46u8)
+    out.push_u32_le(sfo.version)
+    out.push_u32_le(key_table_off.to_u32())
+    out.push_u32_le(data_table_off.to_u32())
+    out.push_u32_le(n.to_u32())
+
+    for i in 0u64..n {
+        let e = sfo.entries[order[i]]
+        out.push_u16_le(key_offsets[i])
+        out.push_u16_le(e.fmt)
+        out.push_u32_le(e.data_len)
+        out.push_u32_le(max_lens[i])
+        out.push_u32_le(data_offsets[i])
+    }
+
+    out.push_bytes(key_table.view_of())
+    out.push_bytes(data_table.view_of())
+    out.into_vec()
+}
+
+// Parse binary PS3 PARAM.SFO with full bounds checking
+pub fn ParamSfo.decode(raw: [u8]) -> Result<ParamSfo, i32> {
+    if raw.len() < SFO_HEADER_SIZE || raw.len() > SFO_MAX_FILE_SIZE {
+        return .Err(ps3_core.CELL_EINVAL)
+    }
+    if raw[0u64] != 0x00u8 || raw[1u64] != 0x50u8 || raw[2u64] != 0x53u8 || raw[3u64] != 0x46u8 {
+        return .Err(ps3_core.CELL_EINVAL)
+    }
+    let version = ps3_core.read_le_u32(raw, 4u64)
+    let key_table_off = ps3_core.read_le_u32(raw, 8u64).to_u64()
+    let data_table_off = ps3_core.read_le_u32(raw, 12u64).to_u64()
+    let num_entries = ps3_core.read_le_u32(raw, 16u64).to_u64()
+
+    if key_table_off > raw.len() || data_table_off > raw.len() {
+        return .Err(ps3_core.CELL_EINVAL)
+    }
+    if num_entries > (raw.len() - SFO_HEADER_SIZE) / SFO_ENTRY_SIZE {
+        return .Err(ps3_core.CELL_EINVAL)
+    }
+
+    let sfo = ParamSfo { version, entries: Vec.with_capacity<SfoEntry>(num_entries) }
+    for i in 0u64..num_entries {
+        let base = SFO_HEADER_SIZE + i * SFO_ENTRY_SIZE
+        let key_rel = ps3_core.read_le_u16(raw, base).to_u64()
+        let fmt = ps3_core.read_le_u16(raw, base + 2u64)
+        let data_len = ps3_core.read_le_u32(raw, base + 4u64)
+        let data_max_len = ps3_core.read_le_u32(raw, base + 8u64)
+        let data_rel = ps3_core.read_le_u32(raw, base + 12u64).to_u64()
+
+        let key_abs = key_table_off + key_rel
+        if key_abs >= raw.len() {
+            return .Err(ps3_core.CELL_EINVAL)
+        }
+        let key_end = key_abs
+        while key_end < raw.len() && raw[key_end] != 0u8 {
+            key_end = key_end + 1u64
+        }
+        let key_bytes = std.bytes.Bytes.with_capacity(key_end - key_abs)
+        for k in key_abs..key_end {
+            key_bytes.push_byte(raw[k])
+        }
+        let key = key_bytes.into_str_lossy()
+
+        let data_abs = data_table_off + data_rel
+        if data_abs > raw.len() {
+            return .Err(ps3_core.CELL_EINVAL)
+        }
+        let avail = raw.len() - data_abs
+        let store_len = if data_max_len.to_u64() >= data_len.to_u64() {
+            data_max_len.to_u64()
+        } else {
+            data_len.to_u64()
+        }
+        let clamped_store = if store_len <= avail { store_len } else { avail }
+        let clamped_len = if data_len.to_u64() <= clamped_store { data_len } else { clamped_store.to_u32() }
+        let data = Vec.with_capacity<u8>(clamped_store)
+        for d in 0u64..clamped_store {
+            data.push(raw[data_abs + d])
+        }
+        sfo.entries.push(SfoEntry {
+            key,
+            fmt,
+            data_len: clamped_len,
+            data_max_len: clamped_store.to_u32(),
+            data,
+        })
+    }
+    .Ok(move sfo)
+}
+
+pub fn ParamSfo.load_file(path: str) -> Result<ParamSfo, i32> needs { std.sys.Fs } {
+    let res = try std.sys.Fs.read(path)
+    match res {
+        .Ok(bytes) => ParamSfo.decode(bytes.view_of()),
+        .Err(_) => .Err(ps3_core.CELL_ENOENT),
+    }
+}
+
+pub fn ParamSfo.save_file(sfo: ParamSfo, path: str) -> i32 needs { std.sys.Fs } {
+    let encoded = sfo.encode()
+    let res = try std.sys.Fs.write(path, encoded)
+    if res.is_ok() { ps3_core.CELL_OK } else { ps3_core.CELL_EIO }
+}

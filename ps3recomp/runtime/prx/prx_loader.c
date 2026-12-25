@@ -24,6 +24,26 @@ typedef struct { uint32_t nid; uint32_t guest_addr; } prx_export_reg_entry;
 static prx_export_reg_entry s_export_reg[PRX_EXPORT_REG_CAP];
 static uint32_t             s_export_reg_n = 0;
 
+/* O(1) open-addressed hash table for prx_resolve_export (called on every HLE call). */
+#define PRX_HASH_SZ   2048u
+#define PRX_HASH_MASK (PRX_HASH_SZ - 1u)
+static prx_export_reg_entry s_export_ht[PRX_HASH_SZ];
+static uint8_t              s_export_ht_occ[PRX_HASH_SZ];
+
+static inline void prx_ht_put(uint32_t nid, uint32_t guest_addr)
+{
+    uint32_t h = (nid * 2654435761u) & PRX_HASH_MASK;
+    for (uint32_t p = 0; p < PRX_HASH_SZ; p++) {
+        uint32_t idx = (h + p) & PRX_HASH_MASK;
+        if (!s_export_ht_occ[idx] || s_export_ht[idx].nid == nid) {
+            s_export_ht[idx].nid = nid;
+            s_export_ht[idx].guest_addr = guest_addr;
+            s_export_ht_occ[idx] = 1;
+            return;
+        }
+    }
+}
+
 static void prx_export_register(uint32_t nid, uint32_t guest_addr)
 {
     /* Last writer wins if two modules export the same NID (matches the PS3
@@ -31,20 +51,26 @@ static void prx_export_register(uint32_t nid, uint32_t guest_addr)
     for (uint32_t i = 0; i < s_export_reg_n; i++) {
         if (s_export_reg[i].nid == nid) {
             s_export_reg[i].guest_addr = guest_addr;
+            prx_ht_put(nid, guest_addr);
             return;
         }
     }
-    if (s_export_reg_n < PRX_EXPORT_REG_CAP)
+    if (s_export_reg_n < PRX_EXPORT_REG_CAP) {
         s_export_reg[s_export_reg_n++] = (prx_export_reg_entry){ nid, guest_addr };
-    else
+        prx_ht_put(nid, guest_addr);
+    } else
         fprintf(stderr, "[prx] export registry full, dropping NID 0x%08X\n", nid);
 }
 
 uint32_t prx_resolve_export(uint32_t nid)
 {
-    for (uint32_t i = 0; i < s_export_reg_n; i++)
-        if (s_export_reg[i].nid == nid)
-            return s_export_reg[i].guest_addr;
+    if (__builtin_expect(s_export_reg_n == 0u, 1)) return 0;
+    uint32_t h = (nid * 2654435761u) & PRX_HASH_MASK;
+    for (uint32_t p = 0; p < PRX_HASH_SZ; p++) {
+        uint32_t idx = (h + p) & PRX_HASH_MASK;
+        if (!s_export_ht_occ[idx]) return 0;
+        if (s_export_ht[idx].nid == nid) return s_export_ht[idx].guest_addr;
+    }
     return 0;
 }
 

@@ -1,0 +1,460 @@
+namespace infamous_installer.toolchain
+
+// Pure-Blood toolchain discovery, doctor diagnostics (Linux native + Windows/Wine
+// cross-build readiness), and Blood build command generation (replacing CMake/MSVC/Python).
+
+pub enum ToolStatus {
+    Ok(str)
+    Missing(str)
+    Note(str)
+}
+
+pub struct DoctorItem {
+    pub category: str
+    pub name: str
+    pub status: ToolStatus
+    pub required: bool
+}
+
+pub struct DoctorReport {
+    pub target: str
+    pub items: Vec<DoctorItem>
+    pub all_ok: bool
+}
+
+pub struct BloodToolchain {
+    pub blood_bin: str
+    pub blood_version: str
+    pub target_os: str
+    pub has_wine: bool
+    pub wine_bin: str
+    pub has_mingw: bool
+    pub mingw_bin: str
+    pub has_llvm_objcopy: bool
+    pub has_python: bool
+    pub python_bin: str
+    pub has_curl: bool
+    pub has_unzip: bool
+}
+
+pub fn detect_blood_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let exe = if ps3_core.is_windows() { "blood.exe" } else { "blood" }
+    if infamous_installer.util.find_in_path(exe) is .Some(p) {
+        return .Some(p)
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cand = infamous_installer.util.join_slash(home, ".blood/bin/$exe")
+        if infamous_installer.util.is_file(cand) {
+            return .Some(cand)
+        }
+    }
+    if std.sys.Env.var("USERPROFILE") is .Some(up) {
+        let cand = infamous_installer.util.join_slash(up, ".blood/bin/$exe")
+        if infamous_installer.util.is_file(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn detect_blood_version(blood_bin: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = infamous_installer.util.capture_cmd(blood_bin, ["--version"], "") else {
+        return .None
+    }
+    let trimmed = out.trim()
+    if trimmed.len() == 0 { .None } else { .Some(trimmed) }
+}
+
+pub fn detect_wine_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if infamous_installer.util.find_in_path("wine64") is .Some(p) {
+        return .Some(p)
+    }
+    infamous_installer.util.find_in_path("wine")
+}
+
+pub fn detect_mingw_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if infamous_installer.util.find_in_path("x86_64-w64-mingw32-gcc") is .Some(p) {
+        return .Some(p)
+    }
+    infamous_installer.util.find_in_path("x86_64-w64-mingw32-clang")
+}
+
+pub fn detect_python_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cands: Vec<str> = if ps3_core.is_windows() {
+        ["python.exe", "python3.exe", "py.exe"]
+    } else {
+        ["python3", "python"]
+    }
+    for i in 0u64..cands.len() {
+        if infamous_installer.util.find_in_path(cands[i]) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+pub fn detect_toolchain() -> BloodToolchain needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let blood_opt = detect_blood_bin()
+    let blood_bin = blood_opt ?? ""
+    let blood_version = if blood_bin.len() > 0 {
+        detect_blood_version(blood_bin) ?? "unknown"
+    } else {
+        ""
+    }
+    let wine_opt = detect_wine_bin()
+    let mingw_opt = detect_mingw_bin()
+    let py_opt = detect_python_bin()
+    let has_objcopy = (infamous_installer.util.find_in_path("llvm-objcopy") is .Some(_))
+        || (infamous_installer.util.find_in_path("objcopy") is .Some(_))
+    let has_curl = infamous_installer.util.find_in_path(if ps3_core.is_windows() { "curl.exe" } else { "curl" }) is .Some(_)
+    let has_unzip = (infamous_installer.util.find_in_path("unzip") is .Some(_))
+        || (infamous_installer.util.find_in_path(if ps3_core.is_windows() { "tar.exe" } else { "bsdtar" }) is .Some(_))
+    BloodToolchain {
+        blood_bin,
+        blood_version,
+        target_os: ps3_core.target_name(),
+        has_wine: wine_opt is .Some(_),
+        wine_bin: wine_opt ?? "",
+        has_mingw: mingw_opt is .Some(_),
+        mingw_bin: mingw_opt ?? "",
+        has_llvm_objcopy: has_objcopy,
+        has_python: py_opt is .Some(_),
+        python_bin: py_opt ?? "",
+        has_curl,
+        has_unzip,
+    }
+}
+
+pub fn default_build_jobs_for_ram(ram_bytes: Option<u64>, cpus: u64) -> u64 {
+    let eff_cpus = if cpus == 0 { 4 } else { cpus }
+    let cap = if eff_cpus < 8 { eff_cpus } else { 8 }
+    match ram_bytes {
+        .Some(r) => {
+            let jobs = r / 4294967296u64
+            if jobs < 1 {
+                1
+            } else if jobs > cap {
+                cap
+            } else {
+                jobs
+            }
+        }
+        .None => if eff_cpus < 4 { eff_cpus } else { 4 },
+    }
+}
+
+pub fn default_build_jobs() -> u64 needs { std.sys.Fs } {
+    default_build_jobs_for_ram(infamous_installer.util.total_ram_bytes(), 4)
+}
+
+/// Pure-Blood build command arguments (replaces CMake/MSVC/Ninja invocation).
+pub fn blood_build_args(pkg_dir: str, release: bool, target_triple: str, db_path: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if db_path.len() > 0 {
+        args.push("--db")
+        args.push(db_path.clone())
+    }
+    args.push("build")
+    if release {
+        args.push("--release")
+    }
+    if target_triple.len() > 0 {
+        args.push("--target")
+        args.push(target_triple.clone())
+    }
+    args.push(pkg_dir.clone())
+    args
+}
+
+pub fn blood_check_args(pkg_dir: str, db_path: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if db_path.len() > 0 {
+        args.push("--db")
+        args.push(db_path.clone())
+    }
+    args.push("check")
+    args.push(pkg_dir.clone())
+    args
+}
+
+pub fn blood_test_args(pkg_dir: str, db_path: str) -> Vec<str> {
+    let args: Vec<str> = []
+    if db_path.len() > 0 {
+        args.push("--db")
+        args.push(db_path.clone())
+    }
+    args.push("test")
+    args.push(pkg_dir.clone())
+    args
+}
+
+pub fn blood_target_for_windows() -> str {
+    "x86_64-pc-windows-gnu"
+}
+
+pub fn blood_target_for_linux() -> str {
+    "x86_64-unknown-linux-gnu"
+}
+
+/// Runs environment doctor checks (Blood compiler, Wine/Windows cross-build readiness,
+/// update tools, patch set lock, RAM, optional game dump validation).
+pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tc = detect_toolchain()
+    let items: Vec<DoctorItem> = []
+    let all_ok = true
+
+    // 1. Blood compiler (required — pure Blood replaces CMake/MSVC/Python)
+    if tc.blood_bin.len() > 0 {
+        items.push(DoctorItem {
+            category: "Blood Toolchain",
+            name: "blood",
+            status: .Ok("${tc.blood_version} (${tc.blood_bin})"),
+            required: true,
+        })
+    } else {
+        all_ok = false
+        items.push(DoctorItem {
+            category: "Blood Toolchain",
+            name: "blood",
+            status: .Missing("blood compiler not found on PATH or ~/.blood/bin"),
+            required: true,
+        })
+    }
+
+    // Check Blood workspace directory if root provided
+    if root.len() > 0 {
+        let ws = infamous_installer.util.join_slash(root, "workspace.blood")
+        if infamous_installer.util.is_file(ws) {
+            items.push(DoctorItem {
+                category: "Blood Toolchain",
+                name: "workspace.blood",
+                status: .Ok(ws),
+                required: false,
+            })
+        } else {
+            items.push(DoctorItem {
+                category: "Blood Toolchain",
+                name: "workspace.blood",
+                status: .Note("no workspace.blood at $root (standalone or legacy checkout)"),
+                required: false,
+            })
+        }
+    }
+
+    let _ = db_path
+
+    // 2. Host target + Wine / Windows cross-build readiness
+    items.push(DoctorItem {
+        category: "Platform",
+        name: "host-target",
+        status: .Ok(tc.target_os.clone()),
+        required: true,
+    })
+    if ps3_core.is_linux() {
+        if tc.has_wine {
+            items.push(DoctorItem {
+                category: "Windows Cross-Build",
+                name: "wine",
+                status: .Ok("Wine available (${tc.wine_bin}) for testing Windows builds"),
+                required: false,
+            })
+        } else {
+            items.push(DoctorItem {
+                category: "Windows Cross-Build",
+                name: "wine",
+                status: .Note("wine not found (optional on Linux; install wine to test Windows builds)"),
+                required: false,
+            })
+        }
+        if tc.has_mingw {
+            items.push(DoctorItem {
+                category: "Windows Cross-Build",
+                name: "mingw",
+                status: .Ok("MinGW-w64 available (${tc.mingw_bin})"),
+                required: false,
+            })
+        } else {
+            items.push(DoctorItem {
+                category: "Windows Cross-Build",
+                name: "mingw",
+                status: .Note("x86_64-w64-mingw32-gcc not found (optional; needed for Windows cross-linking)"),
+                required: false,
+            })
+        }
+    } else if ps3_core.is_windows() {
+        items.push(DoctorItem {
+            category: "Windows Cross-Build",
+            name: "native-windows",
+            status: .Ok("running natively on Windows"),
+            required: false,
+        })
+    }
+
+    // 3. Optional updater / legacy helper tools
+    if tc.has_curl {
+        items.push(DoctorItem {
+            category: "Tools",
+            name: "curl",
+            status: .Ok("curl available (for GitHub updates)"),
+            required: false,
+        })
+    } else {
+        items.push(DoctorItem {
+            category: "Tools",
+            name: "curl",
+            status: .Note("curl not found (needed only for `update` command)"),
+            required: false,
+        })
+    }
+    if tc.has_python {
+        items.push(DoctorItem {
+            category: "Tools",
+            name: "python",
+            status: .Ok("optional legacy helper python (${tc.python_bin})"),
+            required: false,
+        })
+    } else {
+        items.push(DoctorItem {
+            category: "Tools",
+            name: "python",
+            status: .Note("not installed (not required for pure-Blood builds)"),
+            required: false,
+        })
+    }
+
+    // 4. System RAM
+    if infamous_installer.util.total_ram_bytes() is .Some(ram) {
+        let jobs = default_build_jobs_for_ram(.Some(ram), 4)
+        items.push(DoctorItem {
+            category: "System",
+            name: "memory",
+            status: .Ok("${infamous_installer.util.human_bytes(ram)} (recommended build_jobs: $jobs)"),
+            required: false,
+        })
+    }
+
+    // 5. Patch set lock check
+    if root.len() > 0 {
+        let lock_path = infamous_installer.util.join_slash(root, "installer/generated.lock")
+        let lock_opt = infamous_installer.lock.Lock.load(lock_path) catch {
+            e => {
+                items.push(DoctorItem {
+                    category: "Patch Set",
+                    name: "generated.lock",
+                    status: .Missing(e.msg),
+                    required: false,
+                })
+                .None
+            }
+        }
+        if lock_opt is .Some(l) {
+            items.push(DoctorItem {
+                category: "Patch Set",
+                name: "generated.lock",
+                status: .Ok("${l.files.len()} generated file(s) described"),
+                required: false,
+            })
+        }
+    }
+
+    // 6. Optional game directory validation
+    if game_dir is .Some(gd) {
+        let g_opt: Option<infamous_installer.game.Game> = .None
+        let g_err: str = ""
+        let located = infamous_installer.game.locate(gd) catch {
+            e => {
+                g_err = e.msg
+                infamous_installer.game.Game { root: "", usrdir: "", sfo: [] }
+            }
+        }
+        if g_err.len() > 0 {
+            all_ok = false
+            items.push(DoctorItem {
+                category: "Game",
+                name: "dump",
+                status: .Missing(g_err),
+                required: true,
+            })
+        } else {
+            g_opt = .Some(located)
+        }
+        if g_opt is .Some(g) {
+            let tid = g.title_id()
+            let title = g.title()
+            items.push(DoctorItem {
+                category: "Game",
+                name: "PARAM.SFO",
+                status: .Ok("$title [$tid] at ${g.root}"),
+                required: true,
+            })
+            let elf = g.eboot_elf()
+            if infamous_installer.util.is_file(elf) {
+                let kind = infamous_installer.game.classify(elf) catch { _ => .Unknown }
+                if kind is .Elf {
+                    items.push(DoctorItem {
+                        category: "Game",
+                        name: "EBOOT.elf",
+                        status: .Ok("decrypted PPC64 ELF present"),
+                        required: false,
+                    })
+                } else {
+                    items.push(DoctorItem {
+                        category: "Game",
+                        name: "EBOOT.elf",
+                        status: .Note("exists with kind ${kind.name()}"),
+                        required: false,
+                    })
+                }
+            } else {
+                let bin = g.eboot_bin()
+                if infamous_installer.util.is_file(bin) {
+                    let kind = infamous_installer.game.classify(bin) catch { _ => .Unknown }
+                    items.push(DoctorItem {
+                        category: "Game",
+                        name: "EBOOT.BIN",
+                        status: .Note("kind ${kind.name()} (decrypt to EBOOT.elf if RetailSelf)"),
+                        required: false,
+                    })
+                } else {
+                    items.push(DoctorItem {
+                        category: "Game",
+                        name: "EBOOT",
+                        status: .Missing("neither EBOOT.elf nor EBOOT.BIN found in ${g.usrdir}"),
+                        required: true,
+                    })
+                    all_ok = false
+                }
+            }
+        }
+    }
+
+    DoctorReport { target: tc.target_os, items, all_ok }
+}
+
+pub fn format_doctor_report(rep: DoctorReport) -> str {
+    let out = std.bytes.Bytes.new()
+    let last_cat = ""
+    for i in 0u64..rep.items.len() {
+        let cat = rep.items[i].category.clone()
+        let name = rep.items[i].name.clone()
+        if cat != last_cat {
+            last_cat = cat.clone()
+            out.push_str(infamous_installer.util.format_heading(last_cat))
+            out.push_byte('\n')
+        }
+        let msg_s = match rep.items[i].status {
+            .Ok(msg) => "OK       $name: $msg",
+            .Missing(msg) => "MISSING  $name: $msg",
+            .Note(msg) => "NOTE     $name: $msg",
+        }
+        out.push_str(infamous_installer.util.format_info(msg_s))
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    if rep.all_ok {
+        out.push_str("Everything required for pure-Blood build on ${rep.target} is ready.\n")
+    } else {
+        out.push_str("Some required components are missing (see above).\n")
+    }
+    out.into_str_lossy()
+}

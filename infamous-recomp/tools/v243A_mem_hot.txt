@@ -1,4 +1,6 @@
-# v243A PORT_PPU_MEMLEAN=AB twin list: hot main-thread functions (b910 [PROF-FN] main + v241B_vr_hot.txt rows), base names
+# v243A/v245 PORT_PPU_MEMLEAN=ALL: '*' enables direct lean guest accessors across ALL lifted PPU functions
+# (safe because v243a_lean_require() validates the exact standard fast memory model before guest execution).
+*
 func_00010FF8
 func_0001A580
 func_0001DE70

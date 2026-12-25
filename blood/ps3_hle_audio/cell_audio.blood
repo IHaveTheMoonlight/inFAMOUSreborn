@@ -1,0 +1,880 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// AudioRuntime: Full Pure-Blood cellAudio HLE + Multi-Port Mixer
+// ============================================================================
+
+pub fn AudioRuntime.new() -> AudioRuntime {
+    AudioRuntime.with_backend(AudioBackendConfig.default_for_host(), AUDIO_DEFAULT_FIFO_BLOCKS * CELL_AUDIO_BLOCK_SAMPLES)
+}
+
+pub fn AudioRuntime.new_headless(ring_capacity_frames: u64) -> AudioRuntime {
+    AudioRuntime.with_backend(AudioBackendConfig.for_kind(.HeadlessRing), ring_capacity_frames)
+}
+
+pub fn AudioRuntime.with_backend(backend: AudioBackendConfig, ring_capacity_frames: u64) -> AudioRuntime {
+    let ports = Vec.with_capacity<AudioPortSlot>(CELL_AUDIO_PORT_MAX)
+    for _i in 0u64..CELL_AUDIO_PORT_MAX {
+        ports.push(AudioPortSlot.empty())
+    }
+    let queues = Vec.with_capacity<AudioNotifySlot>(CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES)
+    for _i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        queues.push(AudioNotifySlot.empty())
+    }
+    let mix_len = CELL_AUDIO_BLOCK_SAMPLES * 2u64
+    let mix_buf = Vec.with_capacity<f32>(mix_len)
+    for _i in 0u64..mix_len {
+        mix_buf.push(0.0f32)
+    }
+    AudioRuntime {
+        initialized: false,
+        backend,
+        ports,
+        notify_queues: queues,
+        next_notify_key: 0x8000000000000001u64,
+        next_notify_qid: 1u32,
+        start_us: 0u64,
+        mix_buffer: mix_buf,
+        ring: AudioRingBuffer.new(ring_capacity_frames),
+        downmix_profile: .Itu71,
+        clip_mode: .HardClamp,
+        plc_mode: .Off,
+        sentinel_enabled: false,
+        clear_on_consume: true,
+        lag_blocks: 0u64,
+        stall_max: AUDIO_DEFAULT_STALL_MAX,
+        personal_device: [0i32; 8],
+        stretch: WsolaStretchState.new(),
+        stats: AudioStats.zero(),
+        giveup_count_window: 0u32,
+    }
+}
+
+pub fn AudioRuntime.backend_kind(rt: AudioRuntime) -> AudioBackendKind {
+    rt.backend.kind
+}
+
+pub fn AudioRuntime.set_backend(mut rt: AudioRuntime, backend: AudioBackendConfig) {
+    rt.backend = backend
+}
+
+pub fn AudioRuntime.set_downmix_profile(mut rt: AudioRuntime, profile: DownmixProfile) {
+    rt.downmix_profile = profile
+}
+
+pub fn AudioRuntime.set_clip_mode(mut rt: AudioRuntime, mode: ClipMode) {
+    rt.clip_mode = mode
+}
+
+pub fn AudioRuntime.set_plc_mode(mut rt: AudioRuntime, mode: PlcMode) {
+    rt.plc_mode = mode
+}
+
+pub fn AudioRuntime.set_sentinel_enabled(mut rt: AudioRuntime, enabled: bool) {
+    rt.sentinel_enabled = enabled
+}
+
+pub fn AudioRuntime.set_clear_on_consume(mut rt: AudioRuntime, enabled: bool) {
+    rt.clear_on_consume = enabled
+}
+
+pub fn AudioRuntime.set_lag_blocks(mut rt: AudioRuntime, lag: u64) {
+    rt.lag_blocks = if lag > 4u64 { 4u64 } else { lag }
+}
+
+pub fn AudioRuntime.set_stretch_enabled(mut rt: AudioRuntime, enabled: bool) {
+    rt.stretch.enabled = enabled
+}
+
+pub fn AudioRuntime.set_start_us(mut rt: AudioRuntime, start_us: u64) {
+    rt.start_us = start_us
+}
+
+pub fn AudioRuntime.set_muted(mut rt: AudioRuntime, muted: bool) {
+    rt.backend.muted = muted
+}
+
+// ============================================================================
+// cellAudio API Surface
+// ============================================================================
+
+pub fn AudioRuntime.init(mut rt: AudioRuntime) -> i32 {
+    if rt.initialized {
+        return CELL_AUDIO_ERROR_ALREADY_INIT
+    }
+    for i in 0u64..CELL_AUDIO_PORT_MAX {
+        rt.ports[i].reset()
+    }
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        rt.notify_queues[i].in_use = false
+        rt.notify_queues[i].queue_id = 0u32
+        rt.notify_queues[i].key = 0u64
+        rt.notify_queues[i].events = []
+        rt.notify_queues[i].dropped_events = 0u64
+    }
+    rt.next_notify_key = 0x8000000000000001u64
+    rt.next_notify_qid = 1u32
+    rt.ring.clear()
+    rt.ring.total_written = 0u64
+    rt.ring.total_read = 0u64
+    rt.ring.dropped_frames = 0u64
+    rt.stretch.reset()
+    rt.stats = AudioStats.zero()
+    rt.giveup_count_window = 0u32
+    rt.personal_device = [0i32; 8]
+    rt.initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.init_with_clock(mut rt: AudioRuntime, now_us: u64) -> i32 {
+    let rc = rt.init()
+    if rc == ps3_core.CELL_OK {
+        rt.start_us = now_us
+    }
+    rc
+}
+
+pub fn AudioRuntime.quit(mut rt: AudioRuntime) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    for i in 0u64..CELL_AUDIO_PORT_MAX {
+        rt.ports[i].reset()
+    }
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        rt.notify_queues[i].in_use = false
+        rt.notify_queues[i].queue_id = 0u32
+        rt.notify_queues[i].key = 0u64
+        rt.notify_queues[i].events = []
+    }
+    rt.initialized = false
+    ps3_core.CELL_OK
+}
+
+priv fn resolve_initial_level(attr: u64, raw_level: f32) -> f32 {
+    let finite_level = if std.f32.is_finite(raw_level) { raw_level } else { 1.0f32 }
+    if (attr & CELL_AUDIO_PORTATTR_INITLEVEL) != 0u64 {
+        return std.f32.clamp(finite_level, 0.0f32, 1.0f32)
+    }
+    if finite_level <= 0.0f32 {
+        return 1.0f32
+    }
+    if finite_level > 1.0f32 {
+        return 1.0f32
+    }
+    finite_level
+}
+
+@overflow(wrap)
+pub fn AudioRuntime.port_open_param(
+    mut rt: AudioRuntime,
+    mut vm: ps3_vm.GuestVm,
+    param: AudioPortParam,
+) -> Result<u32, i32> {
+    if !rt.initialized {
+        return .Err(CELL_AUDIO_ERROR_NOT_INIT)
+    }
+    let nch = param.n_channel
+    let nblk = param.n_block
+    if nch != CELL_AUDIO_PORT_2CH && nch != CELL_AUDIO_PORT_8CH {
+        return .Err(CELL_AUDIO_ERROR_PARAM)
+    }
+    if nblk != CELL_AUDIO_BLOCK_8 && nblk != CELL_AUDIO_BLOCK_16 && nblk != CELL_AUDIO_BLOCK_32 {
+        return .Err(CELL_AUDIO_ERROR_PARAM)
+    }
+
+    let found: i32 = -1i32
+    for i in 0u64..CELL_AUDIO_PORT_MAX {
+        if !rt.ports[i].in_use {
+            found = i.to_i32()
+            break
+        }
+    }
+    if found < 0i32 {
+        return .Err(CELL_AUDIO_ERROR_PORT_FULL)
+    }
+
+    let slot_idx = found.to_u64()
+    let buf_samples = nblk * CELL_AUDIO_BLOCK_SAMPLES * nch
+    let buf_size = (buf_samples * 4u64).to_u32()
+
+    let guest_buf = AUDIO_GUEST_REGION_BASE + found.to_u32() * AUDIO_PORT_WINDOW_STRIDE
+    let guest_ridx = guest_buf + AUDIO_PORT_RIDX_OFFSET
+
+    let rc1 = vm.map_region(guest_buf, buf_size, ps3_vm.PROT_RW)
+    if rc1 != ps3_core.CELL_OK {
+        return .Err(CELL_AUDIO_ERROR_AUDIOSYSTEM)
+    }
+    let rc2 = vm.map_region(guest_ridx, ps3_vm.VM_PAGE_SIZE, ps3_vm.PROT_RW)
+    if rc2 != ps3_core.CELL_OK {
+        return .Err(CELL_AUDIO_ERROR_AUDIOSYSTEM)
+    }
+
+    guest_block_clear(mut vm, guest_buf, buf_samples, false)
+    vm.write_u64(guest_ridx, 0u64)
+
+    let init_level = resolve_initial_level(param.attr, param.level)
+    let stored_param = AudioPortParam {
+        n_channel: nch,
+        n_block: nblk,
+        attr: param.attr,
+        level: init_level,
+    }
+    rt.ports[slot_idx].reset()
+    rt.ports[slot_idx].in_use = true
+    rt.ports[slot_idx].running = false
+    rt.ports[slot_idx].param = stored_param
+    rt.ports[slot_idx].current_level = init_level
+    rt.ports[slot_idx].target_level = init_level
+    rt.ports[slot_idx].buf_size = buf_size
+    rt.ports[slot_idx].port_addr = guest_buf
+    rt.ports[slot_idx].read_idx_addr = guest_ridx
+
+    .Ok(found.to_u32())
+}
+
+@overflow(wrap)
+pub fn AudioRuntime.port_open(
+    mut rt: AudioRuntime,
+    mut vm: ps3_vm.GuestVm,
+    param_ea: u32,
+    port_num_ea: u32,
+) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if param_ea == 0u32 || port_num_ea == 0u32 {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let nch = vm.read_u64(param_ea)
+    let nblk = vm.read_u64(param_ea + 8u32)
+    let attr = vm.read_u64(param_ea + 16u32)
+    let level = vm.read_f32(param_ea + 24u32)
+    let param = AudioPortParam { n_channel: nch, n_block: nblk, attr, level }
+    match rt.port_open_param(mut vm, param) {
+        .Ok(port_num) => {
+            vm.write_u32(port_num_ea, port_num)
+            ps3_core.CELL_OK
+        },
+        .Err(err) => err,
+    }
+}
+
+pub fn AudioRuntime.port_close(mut rt: AudioRuntime, port_num: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    let idx = port_num.to_u64()
+    if !rt.ports[idx].in_use {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    rt.ports[idx].reset()
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.port_start(mut rt: AudioRuntime, port_num: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    let idx = port_num.to_u64()
+    if !rt.ports[idx].in_use {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    if rt.ports[idx].running {
+        return CELL_AUDIO_ERROR_PORT_ALREADY_RUN
+    }
+    rt.ports[idx].running = true
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.port_stop(mut rt: AudioRuntime, port_num: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    let idx = port_num.to_u64()
+    if !rt.ports[idx].in_use {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    if !rt.ports[idx].running {
+        return CELL_AUDIO_ERROR_PORT_NOT_RUN
+    }
+    rt.ports[idx].running = false
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.set_port_level(mut rt: AudioRuntime, port_num: u32, level: f32) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    let idx = port_num.to_u64()
+    if !rt.ports[idx].in_use {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    if !std.f32.is_finite(level) {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let clamped = std.f32.clamp(level, 0.0f32, 1.0f32)
+    rt.ports[idx].target_level = clamped
+    rt.ports[idx].param.level = clamped
+    if !rt.ports[idx].running {
+        rt.ports[idx].current_level = clamped
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.set_port_level_immediate(mut rt: AudioRuntime, port_num: u32, level: f32) -> i32 {
+    let rc = rt.set_port_level(port_num, level)
+    if rc == ps3_core.CELL_OK {
+        let idx = port_num.to_u64()
+        rt.ports[idx].current_level = rt.ports[idx].target_level
+    }
+    rc
+}
+
+pub fn AudioRuntime.get_port_config_host(rt: AudioRuntime, port_num: u32) -> Result<AudioPortConfig, i32> {
+    if !rt.initialized {
+        return .Err(CELL_AUDIO_ERROR_NOT_INIT)
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return .Err(CELL_AUDIO_ERROR_PORT_NOT_OPEN)
+    }
+    let idx = port_num.to_u64()
+    if !rt.ports[idx].in_use {
+        return .Err(CELL_AUDIO_ERROR_PORT_NOT_OPEN)
+    }
+    let status = if rt.ports[idx].running { CELL_AUDIO_STATUS_RUN } else { CELL_AUDIO_STATUS_READY }
+    .Ok(AudioPortConfig {
+        read_index_addr: rt.ports[idx].read_idx_addr,
+        status,
+        n_channel: rt.ports[idx].param.n_channel,
+        n_block: rt.ports[idx].param.n_block,
+        port_size: rt.ports[idx].buf_size,
+        port_addr: rt.ports[idx].port_addr,
+    })
+}
+
+// 32-bit PPU ABI layout matching cellAudio.c:
+//   readIndexAddr: u32 @ 0
+//   status:        u32 @ 4
+//   nChannel:      u64 @ 8
+//   nBlock:        u64 @ 16
+//   portSize:      u32 @ 24
+//   portAddr:      u32 @ 28
+@overflow(wrap)
+pub fn AudioRuntime.get_port_config(
+    rt: AudioRuntime,
+    mut vm: ps3_vm.GuestVm,
+    port_num: u32,
+    config_ea: u32,
+) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    if !rt.ports[port_num.to_u64()].in_use {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    if config_ea == 0u32 {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    match rt.get_port_config_host(port_num) {
+        .Ok(cfg) => {
+            vm.write_u32(config_ea, cfg.read_index_addr)
+            vm.write_u32(config_ea + 4u32, cfg.status)
+            vm.write_u64(config_ea + 8u32, cfg.n_channel)
+            vm.write_u64(config_ea + 16u32, cfg.n_block)
+            vm.write_u32(config_ea + 24u32, cfg.port_size)
+            vm.write_u32(config_ea + 28u32, cfg.port_addr)
+            ps3_core.CELL_OK
+        },
+        .Err(err) => err,
+    }
+}
+
+pub fn AudioRuntime.port_get_status(
+    rt: AudioRuntime,
+    mut vm: ps3_vm.GuestVm,
+    port_num: u32,
+    status_ea: u32,
+) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX || status_ea == 0u32 {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let idx = port_num.to_u64()
+    let status = if !rt.ports[idx].in_use {
+        CELL_AUDIO_STATUS_CLOSE
+    } else if rt.ports[idx].running {
+        CELL_AUDIO_STATUS_RUN
+    } else {
+        CELL_AUDIO_STATUS_READY
+    }
+    vm.write_u32(status_ea, status)
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.get_port_block_tag(
+    rt: AudioRuntime,
+    mut vm: ps3_vm.GuestVm,
+    port_num: u32,
+    block_no: u64,
+    tag_ea: u32,
+) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let idx = port_num.to_u64()
+    if !rt.ports[idx].in_use {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    if tag_ea == 0u32 {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let nblk = if rt.ports[idx].param.n_block == 0u64 { 1u64 } else { rt.ports[idx].param.n_block }
+    if block_no >= nblk {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let ridx = rt.ports[idx].read_index
+    let rem = ridx % nblk
+    let tag = ridx + block_no - rem
+    if block_no < rem {
+        tag = tag + nblk
+    }
+    vm.write_u64(tag_ea, tag)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn AudioRuntime.get_port_timestamp(
+    rt: AudioRuntime,
+    mut vm: ps3_vm.GuestVm,
+    port_num: u32,
+    tag: u64,
+    stamp_ea: u32,
+) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if port_num.to_u64() >= CELL_AUDIO_PORT_MAX {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let idx = port_num.to_u64()
+    if !rt.ports[idx].in_use {
+        return CELL_AUDIO_ERROR_PORT_NOT_OPEN
+    }
+    if stamp_ea == 0u32 {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let global_counter = rt.ports[idx].read_index
+    if tag > global_counter {
+        return CELL_AUDIO_ERROR_TAG_NOT_FOUND
+    }
+    // 256000000 / 48000 simplifies identically to 16000 / 3
+    let stamp = rt.start_us + (tag * 16000u64) / 3u64
+    vm.write_u64(stamp_ea, stamp)
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// Notify Event Queue Integration
+// ============================================================================
+
+@overflow(wrap)
+pub fn AudioRuntime.create_notify_event_queue(
+    mut rt: AudioRuntime,
+    mut vm: ps3_vm.GuestVm,
+    id_ea: u32,
+    key_ea: u32,
+) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    if id_ea == 0u32 || key_ea == 0u32 {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let slot: i32 = -1i32
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if !rt.notify_queues[i].in_use {
+            slot = i.to_i32()
+            break
+        }
+    }
+    if slot < 0i32 {
+        return CELL_AUDIO_ERROR_PARAM
+    }
+    let k = rt.next_notify_key
+    rt.next_notify_key = rt.next_notify_key + 1u64
+    let qid = rt.next_notify_qid
+    rt.next_notify_qid = rt.next_notify_qid + 1u32
+    if qid == 0u32 {
+        return CELL_AUDIO_ERROR_EVENT_QUEUE
+    }
+    let si = slot.to_u64()
+    rt.notify_queues[si].in_use = true
+    rt.notify_queues[si].queue_id = qid
+    rt.notify_queues[si].key = k
+    rt.notify_queues[si].capacity = 8u32
+    rt.notify_queues[si].events = []
+    rt.notify_queues[si].dropped_events = 0u64
+
+    vm.write_u32(id_ea, qid)
+    vm.write_u64(key_ea, k)
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.set_notify_event_queue(mut rt: AudioRuntime, key: u64) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if !rt.notify_queues[i].in_use {
+            let qid = rt.next_notify_qid
+            rt.next_notify_qid = rt.next_notify_qid + 1u32
+            rt.notify_queues[i].in_use = true
+            rt.notify_queues[i].queue_id = qid
+            rt.notify_queues[i].key = key
+            rt.notify_queues[i].capacity = 8u32
+            rt.notify_queues[i].events = []
+            rt.notify_queues[i].dropped_events = 0u64
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_AUDIO_ERROR_PARAM
+}
+
+pub fn AudioRuntime.remove_notify_event_queue(mut rt: AudioRuntime, key: u64) -> i32 {
+    if !rt.initialized {
+        return CELL_AUDIO_ERROR_NOT_INIT
+    }
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if rt.notify_queues[i].in_use && rt.notify_queues[i].key == key {
+            rt.notify_queues[i].in_use = false
+            rt.notify_queues[i].queue_id = 0u32
+            rt.notify_queues[i].key = 0u64
+            rt.notify_queues[i].events = []
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_AUDIO_ERROR_PARAM
+}
+
+pub fn AudioRuntime.is_notify_key(rt: AudioRuntime, key: u64) -> bool {
+    if key == 0u64 {
+        return false
+    }
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if rt.notify_queues[i].in_use && rt.notify_queues[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AudioRuntime.notify_event_queues(mut rt: AudioRuntime) {
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if !rt.notify_queues[i].in_use {
+            continue
+        }
+        let cap = rt.notify_queues[i].capacity.to_u64()
+        if rt.notify_queues[i].events.len() >= cap {
+            rt.notify_queues[i].dropped_events = rt.notify_queues[i].dropped_events + 1u64
+            continue
+        }
+        let ev = NotifyEvent {
+            source: rt.notify_queues[i].key,
+            data1: CELL_AUDIO_EVENT_MIX,
+            data2: 0u64,
+            data3: 0u64,
+        }
+        rt.notify_queues[i].events.push(ev)
+    }
+}
+
+pub fn AudioRuntime.poll_notify_event_by_key(mut rt: AudioRuntime, key: u64) -> Option<NotifyEvent> {
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if rt.notify_queues[i].in_use && rt.notify_queues[i].key == key {
+            if rt.notify_queues[i].events.len() == 0u64 {
+                return .None
+            }
+            let first = rt.notify_queues[i].events[0]
+            rt.notify_queues[i].events.reverse()
+            let _ = try rt.notify_queues[i].events.pop()
+            rt.notify_queues[i].events.reverse()
+            return .Some(first)
+        }
+    }
+    .None
+}
+
+pub fn AudioRuntime.poll_notify_event_by_id(mut rt: AudioRuntime, queue_id: u32) -> Option<NotifyEvent> {
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if rt.notify_queues[i].in_use && rt.notify_queues[i].queue_id == queue_id {
+            if rt.notify_queues[i].events.len() == 0u64 {
+                return .None
+            }
+            let first = rt.notify_queues[i].events[0]
+            rt.notify_queues[i].events.reverse()
+            let _ = try rt.notify_queues[i].events.pop()
+            rt.notify_queues[i].events.reverse()
+            return .Some(first)
+        }
+    }
+    .None
+}
+
+pub fn AudioRuntime.pending_notify_events(rt: AudioRuntime, key: u64) -> u64 {
+    for i in 0u64..CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES {
+        if rt.notify_queues[i].in_use && rt.notify_queues[i].key == key {
+            return rt.notify_queues[i].events.len()
+        }
+    }
+    0u64
+}
+
+pub fn AudioRuntime.set_personal_device(mut rt: AudioRuntime, stream: i32, device: i32) -> i32 {
+    if stream >= 0i32 && stream < 8i32 {
+        rt.personal_device[stream.to_u64()] = device
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn AudioRuntime.unset_personal_device(mut rt: AudioRuntime, stream: i32) -> i32 {
+    if stream >= 0i32 && stream < 8i32 {
+        rt.personal_device[stream.to_u64()] = 0i32
+    }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// Multi-Port Real-Time Audio Mixer (mix_block / mix_one_block)
+// ============================================================================
+
+@overflow(wrap)
+pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u64 {
+    let ns = CELL_AUDIO_BLOCK_SAMPLES
+    let stereo_len = ns * 2u64
+    for i in 0u64..stereo_len {
+        rt.mix_buffer[i] = 0.0f32
+    }
+
+    for p in 0u64..CELL_AUDIO_PORT_MAX {
+        if !rt.ports[p].in_use || rt.ports[p].port_addr == 0u32 {
+            continue
+        }
+        let nch = rt.ports[p].param.n_channel
+        let nblk = rt.ports[p].param.n_block
+        if nch == 0u64 || nblk == 0u64 {
+            continue
+        }
+
+        if !rt.ports[p].running {
+            if !rt.ports[p].warned_unstarted_data {
+                let total_floats = nblk * ns * nch
+                let probe_step: u64 = 64u64
+                let s: u64 = 0u64
+                while s < total_floats {
+                    let bits = vm.read_u32(rt.ports[p].port_addr + (s * 4u64).to_u32())
+                    if (bits & 0x7FFFFFFFu32) != 0u32 {
+                        rt.ports[p].warned_unstarted_data = true
+                        break
+                    }
+                    s = s + probe_step
+                }
+            }
+            continue
+        }
+
+        let start_lvl = std.f32.clamp(rt.ports[p].current_level, 0.0f32, 1.0f32)
+        let end_lvl = std.f32.clamp(rt.ports[p].target_level, 0.0f32, 1.0f32)
+        let ramping = start_lvl != end_lvl
+
+        let block_idx = block_consume_index(rt.ports[p].read_index, nblk, rt.lag_blocks)
+        let block_floats = ns * nch
+        let block_bytes = (block_idx * block_floats * 4u64).to_u32()
+        let block_ea = rt.ports[p].port_addr + block_bytes
+
+        let blk_empty = guest_block_is_empty(vm, block_ea, block_floats)
+        let missing = if rt.sentinel_enabled {
+            guest_block_is_unwritten(vm, block_ea, block_floats)
+        } else {
+            blk_empty
+        }
+        let hole = rt.ports[p].recent_activity > 0i32 && missing
+        let stall = false
+
+        if hole && rt.sentinel_enabled {
+            if rt.ports[p].stall_run < rt.stall_max {
+                stall = true
+                rt.ports[p].stall_run = rt.ports[p].stall_run + 1u32
+                rt.stats.stalled_blocks = rt.stats.stalled_blocks + 1u64
+            } else {
+                rt.ports[p].stall_run = 0u32
+                rt.ports[p].recent_activity = 0i32
+                rt.stats.stall_giveups = rt.stats.stall_giveups + 1u64
+                rt.giveup_count_window = rt.giveup_count_window + 1u32
+                if rt.giveup_count_window >= 3u32 {
+                    rt.sentinel_enabled = false
+                    for q in 0u64..CELL_AUDIO_PORT_MAX {
+                        if !rt.ports[q].in_use || rt.ports[q].port_addr == 0u32 {
+                            continue
+                        }
+                        let q_total = rt.ports[q].param.n_block * ns * rt.ports[q].param.n_channel
+                        for fi in 0u64..q_total {
+                            let ea = rt.ports[q].port_addr + (fi * 4u64).to_u32()
+                            if vm.read_u32(ea) == AUDIO_SENTINEL_NEG_ZERO_BITS {
+                                vm.write_u32(ea, 0u32)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if !hole {
+            rt.ports[p].stall_run = 0u32
+        }
+
+        let port_tmp = Vec.with_capacity<f32>(stereo_len)
+        for s in 0u64..ns {
+            let level = if ramping {
+                let t = (s + 1u64).to_f32() / ns.to_f32()
+                start_lvl + (end_lvl - start_lvl) * t
+            } else {
+                end_lvl
+            }
+            let frame_ea = block_ea + (s * nch * 4u64).to_u32()
+            let left: f32 = 0.0f32
+            let right: f32 = 0.0f32
+            if nch >= 8u64 {
+                let fl = vm.read_f32(frame_ea)
+                let fr = vm.read_f32(frame_ea + 4u32)
+                let cc = vm.read_f32(frame_ea + 8u32)
+                let lfe = vm.read_f32(frame_ea + 12u32)
+                let rl = vm.read_f32(frame_ea + 16u32)
+                let rr = vm.read_f32(frame_ea + 20u32)
+                let sl = vm.read_f32(frame_ea + 24u32)
+                let sr = vm.read_f32(frame_ea + 28u32)
+                let (dl, dr) = downmix_8ch_frame(fl, fr, cc, lfe, rl, rr, sl, sr, rt.downmix_profile)
+                left = dl * level
+                right = dr * level
+            } else if nch >= 2u64 {
+                left = vm.read_f32(frame_ea) * level
+                right = vm.read_f32(frame_ea + 4u32) * level
+            } else {
+                let mono = vm.read_f32(frame_ea) * level
+                left = mono
+                right = mono
+            }
+            port_tmp.push(left)
+            port_tmp.push(right)
+        }
+        rt.ports[p].current_level = end_lvl
+
+        if !(rt.plc_mode is .Off) {
+            let (concealed, faded_in) = apply_plc(mut rt.ports[p].plc, mut port_tmp, rt.plc_mode, hole, blk_empty)
+            if concealed {
+                rt.stats.plc_conceals = rt.stats.plc_conceals + 1u64
+            }
+            if faded_in {
+                rt.stats.plc_fadeins = rt.stats.plc_fadeins + 1u64
+            }
+        }
+
+        for s in 0u64..stereo_len {
+            rt.mix_buffer[s] = rt.mix_buffer[s] + port_tmp[s]
+        }
+
+        if hole {
+            rt.stats.late_gaps = rt.stats.late_gaps + 1u64
+        }
+        if stall {
+            continue
+        }
+
+        if !blk_empty {
+            rt.ports[p].recent_activity = 64i32
+        } else if rt.ports[p].recent_activity > 0i32 {
+            rt.ports[p].recent_activity = rt.ports[p].recent_activity - 1i32
+        }
+
+        if rt.clear_on_consume {
+            guest_block_clear(mut vm, block_ea, block_floats, rt.sentinel_enabled)
+        }
+
+        // Advance monotonic read_index and publish wrapped ring slot atomically via GuestVm.
+        rt.ports[p].read_index = rt.ports[p].read_index + 1u64
+        if rt.ports[p].read_idx_addr != 0u32 {
+            let slot_idx = rt.ports[p].read_index % nblk
+            let _ = vm.reserve_line(rt.ports[p].read_idx_addr)
+            vm.write_u64(rt.ports[p].read_idx_addr, slot_idx)
+        }
+    }
+
+    let nonzero = false
+    for i in 0u64..stereo_len {
+        let raw = if rt.backend.muted { 0.0f32 } else { rt.mix_buffer[i] }
+        let (clipped, did_clip) = apply_clip(raw, rt.clip_mode)
+        if did_clip {
+            rt.stats.clipped_samples = rt.stats.clipped_samples + 1u64
+        }
+        if clipped != 0.0f32 {
+            nonzero = true
+        }
+        rt.mix_buffer[i] = clipped
+    }
+
+    rt.stats.blocks_mixed = rt.stats.blocks_mixed + 1u64
+    if !nonzero {
+        rt.stats.silent_blocks = rt.stats.silent_blocks + 1u64
+    }
+
+    let pushed_frames: u64 = 0u64
+    if rt.stretch.enabled {
+        let before = rt.ring.total_written
+        let q = rt.ring.available_frames()
+        rt.stretch.push_block(mut rt.ring, rt.mix_buffer.view_of(), q, true)
+        pushed_frames = rt.ring.total_written - before
+    } else {
+        pushed_frames = rt.ring.push_interleaved(rt.mix_buffer.view_of())
+    }
+
+    rt.notify_event_queues()
+    pushed_frames
+}
+
+pub fn AudioRuntime.mix_one_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u64 {
+    rt.mix_block(mut vm)
+}
+
+pub fn AudioRuntime.write_ring_wav_pcm16(
+    rt: AudioRuntime,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let samples = rt.ring.peek_all()
+    write_wav_pcm16(path, samples.view_of(), rt.backend.sample_rate, rt.backend.channels)?
+}
+
+pub fn AudioRuntime.write_ring_wav_f32(
+    rt: AudioRuntime,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let samples = rt.ring.peek_all()
+    write_wav_f32(path, samples.view_of(), rt.backend.sample_rate, rt.backend.channels)?
+}

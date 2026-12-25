@@ -1,0 +1,982 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// cellPad HLE — Constants & Error Codes
+// ============================================================================
+
+pub const CELL_PAD_ERROR_FATAL: i32 = -2146299647             // 0x80121101
+pub const CELL_PAD_ERROR_INVALID_PARAMETER: i32 = -2146299646 // 0x80121102
+pub const CELL_PAD_ERROR_ALREADY_OPENED: i32 = -2146299645    // 0x80121103
+pub const CELL_PAD_ERROR_NOT_OPENED: i32 = -2146299644        // 0x80121104
+pub const CELL_PAD_ERROR_NO_DEVICE: i32 = -2146299643         // 0x80121105
+
+pub const CELL_PAD_MAX_PORT_NUM: u32 = 7u32
+pub const CELL_PAD_MAX_CODES: u32 = 64u32
+pub const CELL_MAX_PADS: u32 = 127u32
+pub const PAD_MAX_HOST_PORTS: u32 = 4u32
+
+// Digital button bitmask constants (packed u16: DIGITAL1 = low byte, DIGITAL2 = high byte)
+pub const CELL_PAD_CTRL_SELECT: u16 = 0x0001u16
+pub const CELL_PAD_CTRL_L3: u16 = 0x0002u16
+pub const CELL_PAD_CTRL_R3: u16 = 0x0004u16
+pub const CELL_PAD_CTRL_START: u16 = 0x0008u16
+pub const CELL_PAD_CTRL_UP: u16 = 0x0010u16
+pub const CELL_PAD_CTRL_RIGHT: u16 = 0x0020u16
+pub const CELL_PAD_CTRL_DOWN: u16 = 0x0040u16
+pub const CELL_PAD_CTRL_LEFT: u16 = 0x0080u16
+pub const CELL_PAD_CTRL_L2: u16 = 0x0100u16
+pub const CELL_PAD_CTRL_R2: u16 = 0x0200u16
+pub const CELL_PAD_CTRL_L1: u16 = 0x0400u16
+pub const CELL_PAD_CTRL_R1: u16 = 0x0800u16
+pub const CELL_PAD_CTRL_TRIANGLE: u16 = 0x1000u16
+pub const CELL_PAD_CTRL_CIRCLE: u16 = 0x2000u16
+pub const CELL_PAD_CTRL_CROSS: u16 = 0x4000u16
+pub const CELL_PAD_CTRL_SQUARE: u16 = 0x8000u16
+
+// PS button constant (matches cellPad.h; tracked separately so it does not alias L2 in packed u16)
+pub const CELL_PAD_CTRL_PS: u16 = 0x0001u16
+
+// Port setting flags
+pub const CELL_PAD_SETTING_PRESS_OFF: u32 = 0u32
+pub const CELL_PAD_SETTING_SENSOR_OFF: u32 = 0u32
+pub const CELL_PAD_SETTING_PRESS_ON: u32 = 0x02u32
+pub const CELL_PAD_SETTING_SENSOR_ON: u32 = 0x04u32
+
+// Port status flags
+pub const CELL_PAD_STATUS_DISCONNECTED: u32 = 0u32
+pub const CELL_PAD_STATUS_CONNECTED: u32 = 1u32
+pub const CELL_PAD_STATUS_ASSIGN_CHANGES: u32 = 2u32
+
+// Device types
+pub const CELL_PAD_DEV_TYPE_STANDARD: u32 = 0u32
+pub const CELL_PAD_DEV_TYPE_BD_REMOCON: u32 = 4u32
+pub const CELL_PAD_DEV_TYPE_LDD: u32 = 5u32
+
+// Peripheral class types
+pub const CELL_PAD_PCLASS_TYPE_STANDARD: u32 = 0u32
+
+// Device capability flags
+pub const CELL_PAD_CAPABILITY_PS3_CONFORMITY: u32 = 0x01u32
+pub const CELL_PAD_CAPABILITY_PRESS_MODE: u32 = 0x02u32
+pub const CELL_PAD_CAPABILITY_SENSOR_MODE: u32 = 0x04u32
+pub const CELL_PAD_CAPABILITY_HP_ANALOG_STICK: u32 = 0x08u32
+pub const CELL_PAD_CAPABILITY_ACTUATOR: u32 = 0x10u32
+
+pub const CELL_PAD_STANDARD_CAPS: u32 = 0x1Fu32
+
+// Standard data lengths
+pub const CELL_PAD_LEN_NO_CHANGE: i32 = 0i32
+pub const CELL_PAD_LEN_CHANGE_DEFAULT: i32 = 8i32
+pub const CELL_PAD_LEN_CHANGE_PRESS_ON: i32 = 24i32
+pub const CELL_PAD_LEN_CHANGE_SENSOR_ON: i32 = 28i32
+
+// Offsets into CellPadData.button[]
+pub const CELL_PAD_BTN_OFFSET_DIGITAL1: u64 = 2u64
+pub const CELL_PAD_BTN_OFFSET_DIGITAL2: u64 = 3u64
+pub const CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X: u64 = 4u64
+pub const CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y: u64 = 5u64
+pub const CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X: u64 = 6u64
+pub const CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y: u64 = 7u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_RIGHT: u64 = 8u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_LEFT: u64 = 9u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_UP: u64 = 10u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_DOWN: u64 = 11u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE: u64 = 12u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_CIRCLE: u64 = 13u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_CROSS: u64 = 14u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_SQUARE: u64 = 15u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_L1: u64 = 16u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_R1: u64 = 17u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_L2: u64 = 18u64
+pub const CELL_PAD_BTN_OFFSET_PRESS_R2: u64 = 19u64
+pub const CELL_PAD_BTN_OFFSET_SENSOR_X: u64 = 20u64
+pub const CELL_PAD_BTN_OFFSET_SENSOR_Y: u64 = 21u64
+pub const CELL_PAD_BTN_OFFSET_SENSOR_Z: u64 = 22u64
+pub const CELL_PAD_BTN_OFFSET_SENSOR_G: u64 = 23u64
+
+// Actuator (rumble) parameters
+pub const CELL_PAD_ACTUATOR_MAX: u64 = 2u64
+pub const CELL_PAD_ACTUATOR_PARAM_SMALL: u64 = 0u64
+pub const CELL_PAD_ACTUATOR_PARAM_LARGE: u64 = 1u64
+
+// Guest struct offsets / sizes (big-endian)
+pub const CELL_PAD_DATA_SIZE: u32 = 132u32       // len(4) + button[64](128)
+pub const CELL_PAD_INFO1_VENDOR_OFF: u32 = 0x00Cu32
+pub const CELL_PAD_INFO1_PRODUCT_OFF: u32 = 0x10Au32
+pub const CELL_PAD_INFO1_STATUS_OFF: u32 = 0x208u32
+pub const CELL_PAD_INFO1_SIZE: u32 = 0x287u32
+pub const CELL_PAD_INFO2_SIZE: u32 = 124u32
+pub const CELL_PAD_PERIPH_INFO_SIZE: u32 = 180u32
+
+// Default XInput deadzone / trigger thresholds
+pub const PAD_STICK_DEADZONE: i16 = 7849i16
+pub const PAD_TRIGGER_THRESHOLD: u8 = 30u8
+pub const PAD_POLL_INTERVAL_MS: u64 = 4u64
+
+// Sony USB IDs for virtual DualShock 3
+pub const SONY_VENDOR_ID: u16 = 0x054Cu16
+pub const DS3_PRODUCT_ID: u16 = 0x0268u16
+
+// Dialog/overlay pad gate modes
+pub const PAD_GATE_OPEN: u8 = 0u8
+pub const PAD_GATE_BLOCK_NEUTRAL: u8 = 1u8
+pub const PAD_GATE_CONSUME_LATCH: u8 = 2u8
+
+// Default Sixaxis rest sensor values
+pub const SENSOR_REST_X: u16 = 512u16
+pub const SENSOR_REST_Y: u16 = 399u16
+pub const SENSOR_REST_Z: u16 = 512u16
+pub const SENSOR_REST_G: u16 = 512u16
+
+// ============================================================================
+// Pad Data Structures
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PadHostState {
+    pub connected: bool = false
+    pub buttons: u16 = 0u16
+    pub ps_button: bool = false
+    pub analog_lx: u8 = 128u8
+    pub analog_ly: u8 = 128u8
+    pub analog_rx: u8 = 128u8
+    pub analog_ry: u8 = 128u8
+    pub trigger_l2: u8 = 0u8
+    pub trigger_r2: u8 = 0u8
+    pub press_right: u8 = 0u8
+    pub press_left: u8 = 0u8
+    pub press_up: u8 = 0u8
+    pub press_down: u8 = 0u8
+    pub press_triangle: u8 = 0u8
+    pub press_circle: u8 = 0u8
+    pub press_cross: u8 = 0u8
+    pub press_square: u8 = 0u8
+    pub press_l1: u8 = 0u8
+    pub press_r1: u8 = 0u8
+    pub sensor_x: u16 = 512u16
+    pub sensor_y: u16 = 399u16
+    pub sensor_z: u16 = 512u16
+    pub sensor_g: u16 = 512u16
+}
+
+pub fn PadHostState.neutral(connected: bool) -> PadHostState {
+    PadHostState {
+        connected,
+        buttons: 0u16,
+        ps_button: false,
+        analog_lx: 128u8,
+        analog_ly: 128u8,
+        analog_rx: 128u8,
+        analog_ry: 128u8,
+        trigger_l2: 0u8,
+        trigger_r2: 0u8,
+        press_right: 0u8,
+        press_left: 0u8,
+        press_up: 0u8,
+        press_down: 0u8,
+        press_triangle: 0u8,
+        press_circle: 0u8,
+        press_cross: 0u8,
+        press_square: 0u8,
+        press_l1: 0u8,
+        press_r1: 0u8,
+        sensor_x: SENSOR_REST_X,
+        sensor_y: SENSOR_REST_Y,
+        sensor_z: SENSOR_REST_Z,
+        sensor_g: SENSOR_REST_G,
+    }
+}
+
+@overflow(wrap)
+pub fn PadHostState.sync_digital_pressures(mut st: PadHostState) {
+    let b = st.buttons
+    st.press_up = if (b & CELL_PAD_CTRL_UP) != 0u16 { 255u8 } else { 0u8 }
+    st.press_down = if (b & CELL_PAD_CTRL_DOWN) != 0u16 { 255u8 } else { 0u8 }
+    st.press_left = if (b & CELL_PAD_CTRL_LEFT) != 0u16 { 255u8 } else { 0u8 }
+    st.press_right = if (b & CELL_PAD_CTRL_RIGHT) != 0u16 { 255u8 } else { 0u8 }
+    st.press_triangle = if (b & CELL_PAD_CTRL_TRIANGLE) != 0u16 { 255u8 } else { 0u8 }
+    st.press_circle = if (b & CELL_PAD_CTRL_CIRCLE) != 0u16 { 255u8 } else { 0u8 }
+    st.press_cross = if (b & CELL_PAD_CTRL_CROSS) != 0u16 { 255u8 } else { 0u8 }
+    st.press_square = if (b & CELL_PAD_CTRL_SQUARE) != 0u16 { 255u8 } else { 0u8 }
+    st.press_l1 = if (b & CELL_PAD_CTRL_L1) != 0u16 { 255u8 } else { 0u8 }
+    st.press_r1 = if (b & CELL_PAD_CTRL_R1) != 0u16 { 255u8 } else { 0u8 }
+}
+
+@derive(Copy, Eq)
+pub struct CellPadData {
+    pub len: i32 = 0i32
+    pub button: [u16; 64] = [0u16; 64]
+}
+
+pub fn CellPadData.zero() -> CellPadData {
+    CellPadData {
+        len: 0i32,
+        button: [0u16; 64],
+    }
+}
+
+@overflow(wrap)
+pub fn CellPadData.write_guest(data: CellPadData, mut vm: ps3_vm.GuestVm, ea: u32) {
+    vm.write_u32(ea, data.len.to_u32())
+    for i in 0u64..64u64 {
+        vm.write_u16(ea + 4u32 + (i * 2u64).to_u32(), data.button[i])
+    }
+}
+
+@overflow(wrap)
+pub fn CellPadData.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadData {
+    let out = CellPadData.zero()
+    out.len = vm.read_u32(ea).to_i32()
+    for i in 0u64..64u64 {
+        out.button[i] = vm.read_u16(ea + 4u32 + (i * 2u64).to_u32())
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct CellPadInfo2 {
+    pub max_connect: u32 = 0u32
+    pub now_connect: u32 = 0u32
+    pub system_info: u32 = 0u32
+    pub port_status: [u32; 7] = [0u32; 7]
+    pub port_setting: [u32; 7] = [0u32; 7]
+    pub device_capability: [u32; 7] = [0u32; 7]
+    pub device_type: [u32; 7] = [0u32; 7]
+}
+
+pub fn CellPadInfo2.zero() -> CellPadInfo2 {
+    CellPadInfo2 {
+        max_connect: 0u32,
+        now_connect: 0u32,
+        system_info: 0u32,
+        port_status: [0u32; 7],
+        port_setting: [0u32; 7],
+        device_capability: [0u32; 7],
+        device_type: [0u32; 7],
+    }
+}
+
+@overflow(wrap)
+pub fn CellPadInfo2.write_guest(info: CellPadInfo2, mut vm: ps3_vm.GuestVm, ea: u32) {
+    vm.write_u32(ea + 0u32, info.max_connect)
+    vm.write_u32(ea + 4u32, info.now_connect)
+    vm.write_u32(ea + 8u32, info.system_info)
+    for i in 0u64..7u64 {
+        let off = (i * 4u64).to_u32()
+        vm.write_u32(ea + 12u32 + off, info.port_status[i])
+        vm.write_u32(ea + 40u32 + off, info.port_setting[i])
+        vm.write_u32(ea + 68u32 + off, info.device_capability[i])
+        vm.write_u32(ea + 96u32 + off, info.device_type[i])
+    }
+}
+
+@overflow(wrap)
+pub fn CellPadInfo2.read_guest(vm: ps3_vm.GuestVm, ea: u32) -> CellPadInfo2 {
+    let info = CellPadInfo2.zero()
+    info.max_connect = vm.read_u32(ea + 0u32)
+    info.now_connect = vm.read_u32(ea + 4u32)
+    info.system_info = vm.read_u32(ea + 8u32)
+    for i in 0u64..7u64 {
+        let off = (i * 4u64).to_u32()
+        info.port_status[i] = vm.read_u32(ea + 12u32 + off)
+        info.port_setting[i] = vm.read_u32(ea + 40u32 + off)
+        info.device_capability[i] = vm.read_u32(ea + 68u32 + off)
+        info.device_type[i] = vm.read_u32(ea + 96u32 + off)
+    }
+    info
+}
+
+@derive(Copy, Eq)
+pub struct CellPadPeriphInfo {
+    pub max_connect: u32 = 0u32
+    pub now_connect: u32 = 0u32
+    pub system_info: u32 = 0u32
+    pub port_status: [u32; 7] = [0u32; 7]
+    pub port_setting: [u32; 7] = [0u32; 7]
+    pub device_capability: [u32; 7] = [0u32; 7]
+    pub device_type: [u32; 7] = [0u32; 7]
+    pub pclass_type: [u32; 7] = [0u32; 7]
+    pub pclass_profile: [u32; 7] = [0u32; 7]
+}
+
+@overflow(wrap)
+pub fn CellPadPeriphInfo.write_guest(info: CellPadPeriphInfo, mut vm: ps3_vm.GuestVm, ea: u32) {
+    vm.write_u32(ea + 0u32, info.max_connect)
+    vm.write_u32(ea + 4u32, info.now_connect)
+    vm.write_u32(ea + 8u32, info.system_info)
+    for i in 0u64..7u64 {
+        let off = (i * 4u64).to_u32()
+        vm.write_u32(ea + 12u32 + off, info.port_status[i])
+        vm.write_u32(ea + 40u32 + off, info.port_setting[i])
+        vm.write_u32(ea + 68u32 + off, info.device_capability[i])
+        vm.write_u32(ea + 96u32 + off, info.device_type[i])
+        vm.write_u32(ea + 124u32 + off, info.pclass_type[i])
+        vm.write_u32(ea + 152u32 + off, info.pclass_profile[i])
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CellPadActParam {
+    pub small_motor: u8 = 0u8
+    pub large_motor: u8 = 0u8
+}
+
+@derive(Copy, Eq)
+pub struct PadOverride {
+    pub buttons_or: u16 = 0u16
+    pub stick_active: bool = false
+    pub lx: u8 = 128u8
+    pub ly: u8 = 128u8
+    pub rx: u8 = 128u8
+    pub ry: u8 = 128u8
+}
+
+@derive(Copy, Eq)
+pub struct RumbleState {
+    pub small_motor: u8 = 0u8
+    pub large_motor: u8 = 0u8
+    pub small_u16: u16 = 0u16
+    pub large_u16: u16 = 0u16
+    pub update_count: u64 = 0u64
+}
+
+// ============================================================================
+// XInput / SDL3 Analog & Rumble Conversion Helpers
+// ============================================================================
+
+pub fn pad_axis_from_float(v: f32) -> u8 {
+    let clamped = if v > 127.0f32 { 127.0f32 } else if v < -127.0f32 { -127.0f32 } else { v }
+    let rounded = if clamped >= 0.0f32 { (clamped + 0.5f32).to_i32() } else { (clamped - 0.5f32).to_i32() }
+    let r = 128i32 + rounded
+    if r < 0i32 { 0u8 } else if r > 255i32 { 255u8 } else { r.to_u8() }
+}
+
+pub fn xinput_stick_to_u8(raw: i16, deadzone: i16) -> u8 {
+    let r = raw.to_i32()
+    let dz = deadzone.to_i32()
+    let denom = (32767i32 - dz).to_f32()
+    let normalized = if r > dz {
+        (r - dz).to_f32() / denom
+    } else if r < -dz {
+        (r + dz).to_f32() / denom
+    } else {
+        0.0f32
+    }
+    let val = (normalized * 127.0f32).to_i32() + 128i32
+    if val < 0i32 { 0u8 } else if val > 255i32 { 255u8 } else { val.to_u8() }
+}
+
+// Reflect about 128 (256 - x), NOT 255 - x: avoids aliasing center 128 -> 127.
+pub fn xinput_stick_y_to_u8(raw: i16, deadzone: i16) -> u8 {
+    let u = xinput_stick_to_u8(raw, deadzone).to_i32()
+    let reflected = 256i32 - u
+    if reflected < 0i32 { 0u8 } else if reflected > 255i32 { 255u8 } else { reflected.to_u8() }
+}
+
+// Radial deadzone rescaling from pad_sdl3.c so full deflection remains reachable.
+pub fn sdl_radial_stick_to_u8(x: i16, y: i16, deadzone: f32) -> (u8, u8) {
+    let fx = x.to_f32() / 32767.0f32
+    let fy = y.to_f32() / 32767.0f32
+    let m = std.f32.sqrt(fx * fx + fy * fy)
+    let ox_f = 0.0f32
+    let oy_f = 0.0f32
+    if m > deadzone && deadzone < 1.0f32 {
+        let k0 = (m - deadzone) / (1.0f32 - deadzone) / m
+        let k = if k0 * m > 1.0f32 { 1.0f32 / m } else { k0 }
+        ox_f = fx * k
+        oy_f = fy * k
+    }
+    let ox_i = 128i32 + std.f32.round_ties_even(ox_f * 127.0f32).to_i32()
+    let oy_i = 128i32 + std.f32.round_ties_even(oy_f * 127.0f32).to_i32()
+    let ox = if ox_i < 0i32 { 0u8 } else if ox_i > 255i32 { 255u8 } else { ox_i.to_u8() }
+    let oy = if oy_i < 0i32 { 0u8 } else if oy_i > 255i32 { 255u8 } else { oy_i.to_u8() }
+    (ox, oy)
+}
+
+pub fn sdl_trigger_to_u8(raw: i16) -> u8 {
+    if raw <= 0i16 { return 0u8 }
+    let v = (raw.to_i32() * 255i32 + 16383i32) / 32767i32
+    if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
+}
+
+@overflow(wrap)
+pub fn rumble_motor_to_u16(motor: u8) -> u16 {
+    motor.to_u16() * 257u16
+}
+
+// ============================================================================
+// CellPadRuntime — 7-port PS3 libpad HLE state machine
+// ============================================================================
+
+pub struct CellPadRuntime {
+    pub initialized: bool = false
+    pub max_connect: u32 = 0u32
+    pub port_setting: [u32; 7]
+    pub port_status: [u32; 7]
+    pub device_type: [u32; 7]
+    pub device_capability: [u32; 7]
+    pub host_state: [PadHostState; 7]
+    pub data_fresh: [bool; 7]
+    pub latch: [u16; 7]
+    pub ldd_registered: [bool; 7]
+    pub rumble: [RumbleState; 7]
+    pub rumble_enabled: bool = true
+    pub always_change: bool = false
+    pub pad_gate_mode: u8 = 0u8
+    pub lightbar_rgb: u32 = 0u32
+    pub last_poll_ms: u64 = 0u64
+    pub get_data_calls: u64 = 0u64
+    pub title_lstick_x: u8 = 128u8
+    pub title_lstick_y: u8 = 128u8
+    pub title_digital: u16 = 0u16
+    pub override_state: PadOverride
+}
+
+pub fn CellPadRuntime.new() -> CellPadRuntime {
+    let hs = [PadHostState.neutral(false); 7]
+    CellPadRuntime {
+        initialized: false,
+        max_connect: 0u32,
+        port_setting: [0u32; 7],
+        port_status: [0u32; 7],
+        device_type: [CELL_PAD_DEV_TYPE_STANDARD; 7],
+        device_capability: [CELL_PAD_STANDARD_CAPS; 7],
+        host_state: hs,
+        data_fresh: [true; 7],
+        latch: [0u16; 7],
+        ldd_registered: [false; 7],
+        rumble: [RumbleState { small_motor: 0u8, large_motor: 0u8, small_u16: 0u16, large_u16: 0u16, update_count: 0u64 }; 7],
+        rumble_enabled: true,
+        always_change: false,
+        pad_gate_mode: PAD_GATE_OPEN,
+        lightbar_rgb: 0u32,
+        last_poll_ms: 0u64,
+        get_data_calls: 0u64,
+        title_lstick_x: 128u8,
+        title_lstick_y: 128u8,
+        title_digital: 0u16,
+        override_state: PadOverride { buttons_or: 0u16, stick_active: false, lx: 128u8, ly: 128u8, rx: 128u8, ry: 128u8 },
+    }
+}
+
+pub fn CellPadRuntime.init(mut rt: CellPadRuntime, max_connect: u32) -> i32 {
+    if rt.initialized {
+        return CELL_PAD_ERROR_ALREADY_OPENED
+    }
+    // Match cellPad.c: accept up to 127 (CELL_MAX_PADS) and clamp to 7 ports (Resistance: FoM fix).
+    if max_connect == 0u32 || max_connect > CELL_MAX_PADS {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    rt.initialized = true
+    rt.max_connect = if max_connect > CELL_PAD_MAX_PORT_NUM { CELL_PAD_MAX_PORT_NUM } else { max_connect }
+    for i in 0u64..7u64 {
+        rt.port_setting[i] = 0u32
+        rt.port_status[i] = CELL_PAD_STATUS_DISCONNECTED
+        rt.device_type[i] = CELL_PAD_DEV_TYPE_STANDARD
+        rt.device_capability[i] = CELL_PAD_STANDARD_CAPS
+        rt.host_state[i] = PadHostState.neutral(false)
+        rt.data_fresh[i] = true
+        rt.latch[i] = 0u16
+        rt.ldd_registered[i] = false
+        rt.rumble[i] = RumbleState { small_motor: 0u8, large_motor: 0u8, small_u16: 0u16, large_u16: 0u16, update_count: 0u64 }
+    }
+    rt.last_poll_ms = 0u64
+    rt.get_data_calls = 0u64
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.end(mut rt: CellPadRuntime) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    rt.initialized = false
+    rt.max_connect = 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.clear_buf(mut rt: CellPadRuntime, port_no: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    rt.latch[idx] = 0u16
+    rt.data_fresh[idx] = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellPadRuntime.push_host_state(mut rt: CellPadRuntime, port_no: u32, state: PadHostState, now_ms: u64) {
+    if port_no >= CELL_PAD_MAX_PORT_NUM { return }
+    let idx = port_no.to_u64()
+    let prev_connected = rt.host_state[idx].connected
+    rt.host_state[idx] = state
+    if state.connected != prev_connected {
+        rt.port_status[idx] = if state.connected { CELL_PAD_STATUS_CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES } else { CELL_PAD_STATUS_ASSIGN_CHANGES }
+    } else if state.connected {
+        rt.port_status[idx] = CELL_PAD_STATUS_CONNECTED
+    } else if !rt.ldd_registered[idx] {
+        rt.port_status[idx] = CELL_PAD_STATUS_DISCONNECTED
+    }
+    if state.buttons != 0u16 {
+        rt.latch[idx] = rt.latch[idx] | state.buttons
+    }
+    rt.data_fresh[idx] = true
+    rt.last_poll_ms = now_ms
+}
+
+pub fn CellPadRuntime.mark_all_fresh(mut rt: CellPadRuntime, now_ms: u64) {
+    for i in 0u64..7u64 {
+        rt.data_fresh[i] = true
+    }
+    rt.last_poll_ms = now_ms
+}
+
+priv fn CellPadRuntime.is_port_present(rt: CellPadRuntime, port_no: u32) -> bool {
+    if port_no >= rt.max_connect || port_no >= CELL_PAD_MAX_PORT_NUM {
+        return false
+    }
+    let idx = port_no.to_u64()
+    // Virtual pad always present on port 0 so games waiting on controller detect can proceed.
+    rt.host_state[idx].connected || rt.ldd_registered[idx] || port_no == 0u32
+}
+
+priv fn apply_pressure_floor(mut data: CellPadData) {
+    let d1 = data.button[CELL_PAD_BTN_OFFSET_DIGITAL1]
+    let d2 = data.button[CELL_PAD_BTN_OFFSET_DIGITAL2]
+    if (d1 & 0x20u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] = 255u16 }
+    if (d1 & 0x80u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] = 255u16 }
+    if (d1 & 0x10u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_UP] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_UP] = 255u16 }
+    if (d1 & 0x40u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] = 255u16 }
+    if (d2 & 0x10u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = 255u16 }
+    if (d2 & 0x20u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] = 255u16 }
+    if (d2 & 0x40u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] = 255u16 }
+    if (d2 & 0x80u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE] = 255u16 }
+    if (d2 & 0x04u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_L1] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_L1] = 255u16 }
+    if (d2 & 0x08u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_R1] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_R1] = 255u16 }
+    if (d2 & 0x01u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_L2] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_L2] = 255u16 }
+    if (d2 & 0x02u16) != 0u16 && data.button[CELL_PAD_BTN_OFFSET_PRESS_R2] < 255u16 { data.button[CELL_PAD_BTN_OFFSET_PRESS_R2] = 255u16 }
+}
+
+@overflow(wrap)
+pub fn CellPadRuntime.build_pad_data(mut rt: CellPadRuntime, port_no: u32) -> CellPadData {
+    let data = CellPadData.zero()
+    let idx = port_no.to_u64()
+    if !rt.is_port_present(port_no) {
+        return data
+    }
+
+    let hs = rt.host_state[idx]
+    let gate = rt.pad_gate_mode
+    let gate_blocked = gate == PAD_GATE_BLOCK_NEUTRAL
+    if gate != PAD_GATE_OPEN {
+        rt.latch[idx] = 0u16
+    }
+    if gate_blocked {
+        hs = PadHostState.neutral(hs.connected || port_no == 0u32)
+    }
+
+    let setting = rt.port_setting[idx]
+    let len = if (setting & CELL_PAD_SETTING_SENSOR_ON) != 0u32 {
+        CELL_PAD_LEN_CHANGE_SENSOR_ON
+    } else if (setting & CELL_PAD_SETTING_PRESS_ON) != 0u32 {
+        CELL_PAD_LEN_CHANGE_PRESS_ON
+    } else {
+        CELL_PAD_LEN_CHANGE_DEFAULT
+    }
+
+    data.len = len
+    // button[0] MUST remain 0 (GH3 drops packets with non-zero button[0]).
+    // button[1] encodes DS3 mode nibble (0x7) in high nibble and len/2 in low nibble.
+    data.button[0] = 0u16
+    data.button[1] = (0x70u32 | ((len.to_u32() / 2u32) & 0xFu32)).to_u16()
+
+    let latched: u16 = if gate_blocked { 0u16 } else { rt.latch[idx] }
+    let eff_btns: u16 = hs.buttons | latched | (if port_no == 0u32 && !gate_blocked { rt.override_state.buttons_or } else { 0u16 })
+    data.button[CELL_PAD_BTN_OFFSET_DIGITAL1] = eff_btns & 0xFFu16
+    data.button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (eff_btns >> 8u16) & 0xFFu16
+
+    if port_no == 0u32 && !gate_blocked && rt.override_state.stick_active {
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = rt.override_state.rx.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = rt.override_state.ry.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = rt.override_state.lx.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = rt.override_state.ly.to_u16()
+    } else {
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = hs.analog_rx.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = hs.analog_ry.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = hs.analog_lx.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = hs.analog_ly.to_u16()
+    }
+
+    if port_no == 0u32 {
+        rt.title_lstick_x = data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X].to_u8()
+        rt.title_lstick_y = data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y].to_u8()
+        rt.title_digital = ((data.button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFFu16) << 8u16) | (data.button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFFu16)
+    }
+
+    if (setting & CELL_PAD_SETTING_PRESS_ON) != 0u32 {
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT] = hs.press_right.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_LEFT] = hs.press_left.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_UP] = hs.press_up.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_DOWN] = hs.press_down.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE] = hs.press_triangle.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] = hs.press_circle.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] = hs.press_cross.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE] = hs.press_square.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_L1] = hs.press_l1.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_R1] = hs.press_r1.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_L2] = hs.trigger_l2.to_u16()
+        data.button[CELL_PAD_BTN_OFFSET_PRESS_R2] = hs.trigger_r2.to_u16()
+        apply_pressure_floor(mut data)
+    }
+
+    if (setting & CELL_PAD_SETTING_SENSOR_ON) != 0u32 {
+        data.button[CELL_PAD_BTN_OFFSET_SENSOR_X] = hs.sensor_x
+        data.button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = hs.sensor_y
+        data.button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = hs.sensor_z
+        data.button[CELL_PAD_BTN_OFFSET_SENSOR_G] = hs.sensor_g
+    }
+
+    if !rt.always_change && data.len > 0i32 {
+        if !rt.data_fresh[idx] {
+            data.len = CELL_PAD_LEN_NO_CHANGE
+        } else {
+            rt.data_fresh[idx] = false
+        }
+    }
+    if data.len > 0i32 {
+        rt.latch[idx] = 0u16
+    }
+
+    data
+}
+
+pub fn CellPadRuntime.get_data(mut rt: CellPadRuntime, mut vm: ps3_vm.GuestVm, port_no: u32, data_ea: u32) -> i32 {
+    rt.get_data_calls = rt.get_data_calls + 1u64
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= rt.max_connect || data_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let data = rt.build_pad_data(port_no)
+    data.write_guest(mut vm, data_ea)
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.get_data_extra(mut rt: CellPadRuntime, mut vm: ps3_vm.GuestVm, port_no: u32, device_type_ea: u32, data_ea: u32) -> i32 {
+    rt.get_data_calls = rt.get_data_calls + 1u64
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= rt.max_connect || data_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    if !rt.is_port_present(port_no) {
+        if device_type_ea != 0u32 {
+            vm.write_u32(device_type_ea, 0u32)
+        }
+        CellPadData.zero().write_guest(mut vm, data_ea)
+        return CELL_PAD_ERROR_NO_DEVICE
+    }
+    let idx = port_no.to_u64()
+    if device_type_ea != 0u32 {
+        vm.write_u32(device_type_ea, rt.device_type[idx])
+    }
+    let data = rt.build_pad_data(port_no)
+    data.write_guest(mut vm, data_ea)
+    ps3_core.CELL_OK
+}
+
+// CellPadInfo (v1 API, NID 0x3AAAD464): CELL_MAX_PADS = 127 array sizing
+@overflow(wrap)
+pub fn CellPadRuntime.get_info(rt: CellPadRuntime, mut vm: ps3_vm.GuestVm, info_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if info_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    vm.memset(info_ea, 0u8, CELL_PAD_INFO1_SIZE.to_u64())
+    let connected: u32 = 0u32
+    for i in 0u32..CELL_PAD_MAX_PORT_NUM {
+        let on = rt.is_port_present(i)
+        if on {
+            connected = connected + 1u32
+            vm.write_u16(info_ea + CELL_PAD_INFO1_VENDOR_OFF + i * 2u32, SONY_VENDOR_ID)
+            vm.write_u16(info_ea + CELL_PAD_INFO1_PRODUCT_OFF + i * 2u32, DS3_PRODUCT_ID)
+            vm.write_u8(info_ea + CELL_PAD_INFO1_STATUS_OFF + i, CELL_PAD_STATUS_CONNECTED.to_u8())
+        }
+    }
+    vm.write_u32(info_ea + 0u32, rt.max_connect)
+    vm.write_u32(info_ea + 4u32, connected)
+    vm.write_u32(info_ea + 8u32, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.get_info2(rt: CellPadRuntime, mut vm: ps3_vm.GuestVm, info_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if info_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let info = CellPadInfo2.zero()
+    info.max_connect = rt.max_connect
+    info.system_info = 0u32
+    let connected: u32 = 0u32
+    for i in 0u32..CELL_PAD_MAX_PORT_NUM {
+        let idx = i.to_u64()
+        if rt.is_port_present(i) {
+            info.port_status[idx] = CELL_PAD_STATUS_CONNECTED
+            info.port_setting[idx] = rt.port_setting[idx]
+            info.device_capability[idx] = rt.device_capability[idx]
+            info.device_type[idx] = rt.device_type[idx]
+            connected = connected + 1u32
+        } else {
+            info.port_status[idx] = CELL_PAD_STATUS_DISCONNECTED
+        }
+    }
+    info.now_connect = connected
+    info.write_guest(mut vm, info_ea)
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.periph_get_info(rt: CellPadRuntime, mut vm: ps3_vm.GuestVm, info_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if info_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let info = CellPadPeriphInfo {
+        max_connect: rt.max_connect,
+        now_connect: 0u32,
+        system_info: 0u32,
+        port_status: [0u32; 7],
+        port_setting: [0u32; 7],
+        device_capability: [0u32; 7],
+        device_type: [0u32; 7],
+        pclass_type: [CELL_PAD_PCLASS_TYPE_STANDARD; 7],
+        pclass_profile: [0u32; 7],
+    }
+    let connected: u32 = 0u32
+    for i in 0u32..CELL_PAD_MAX_PORT_NUM {
+        let idx = i.to_u64()
+        if rt.is_port_present(i) {
+            info.port_status[idx] = CELL_PAD_STATUS_CONNECTED
+            info.port_setting[idx] = rt.port_setting[idx]
+            info.device_capability[idx] = rt.device_capability[idx]
+            info.device_type[idx] = rt.device_type[idx]
+            info.pclass_type[idx] = CELL_PAD_PCLASS_TYPE_STANDARD
+            info.pclass_profile[idx] = 0u32
+            connected = connected + 1u32
+        }
+    }
+    info.now_connect = connected
+    info.write_guest(mut vm, info_ea)
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.set_port_setting(mut rt: CellPadRuntime, port_no: u32, setting: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    rt.port_setting[port_no.to_u64()] = setting
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.info_press_mode(rt: CellPadRuntime, port_no: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    1i32
+}
+
+@overflow(wrap)
+pub fn CellPadRuntime.set_press_mode(mut rt: CellPadRuntime, port_no: u32, mode: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    if mode != 0u32 {
+        rt.port_setting[idx] = rt.port_setting[idx] | CELL_PAD_SETTING_PRESS_ON
+    } else {
+        rt.port_setting[idx] = rt.port_setting[idx] & (CELL_PAD_SETTING_PRESS_ON ^ 0xFFFFFFFFu32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.info_sensor_mode(rt: CellPadRuntime, port_no: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    1i32
+}
+
+@overflow(wrap)
+pub fn CellPadRuntime.set_sensor_mode(mut rt: CellPadRuntime, port_no: u32, mode: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    if mode != 0u32 {
+        rt.port_setting[idx] = rt.port_setting[idx] | CELL_PAD_SETTING_SENSOR_ON
+    } else {
+        rt.port_setting[idx] = rt.port_setting[idx] & (CELL_PAD_SETTING_SENSOR_ON ^ 0xFFFFFFFFu32)
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellPadRuntime.get_capability_info(rt: CellPadRuntime, mut vm: ps3_vm.GuestVm, port_no: u32, info_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM || info_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    vm.memset(info_ea, 0u8, (CELL_PAD_MAX_CODES * 4u32).to_u64())
+    vm.write_u32(info_ea, rt.device_capability[port_no.to_u64()])
+    ps3_core.CELL_OK
+}
+
+pub fn CellPadRuntime.set_act_direct(mut rt: CellPadRuntime, vm: ps3_vm.GuestVm, port_no: u32, param_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if port_no >= CELL_PAD_MAX_PORT_NUM || param_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    if !rt.rumble_enabled {
+        return ps3_core.CELL_OK
+    }
+    let small = vm.read_u8(param_ea + CELL_PAD_ACTUATOR_PARAM_SMALL.to_u32())
+    let large = vm.read_u8(param_ea + CELL_PAD_ACTUATOR_PARAM_LARGE.to_u32())
+    // Match libpad / pad_sdl3.c: small motor is binary (0 or 1 -> 0 or 255), large motor is 0..255.
+    let small_norm: u8 = if small != 0u8 { 255u8 } else { 0u8 }
+    let idx = port_no.to_u64()
+    let prev = rt.rumble[idx]
+    rt.rumble[idx] = RumbleState {
+        small_motor: small,
+        large_motor: large,
+        small_u16: rumble_motor_to_u16(small_norm),
+        large_u16: rumble_motor_to_u16(large),
+        update_count: prev.update_count + 1u64,
+    }
+    ps3_core.CELL_OK
+}
+
+// Registers a virtual Logical Device Driver (LDD) controller on the first free slot.
+// Returns the assigned port number (>= 0) on success, or a negative CELL_PAD_ERROR_*.
+pub fn CellPadRuntime.ldd_register_controller(mut rt: CellPadRuntime) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    // Prefer ports 1..max_connect-1 if port 0 is already occupied by a host/virtual pad.
+    let start: u32 = if rt.host_state[0].connected || rt.ldd_registered[0] { 1u32 } else { 0u32 }
+    for i in start..rt.max_connect {
+        let idx = i.to_u64()
+        if !rt.ldd_registered[idx] && !rt.host_state[idx].connected {
+            rt.ldd_registered[idx] = true
+            rt.device_type[idx] = CELL_PAD_DEV_TYPE_LDD
+            rt.device_capability[idx] = CELL_PAD_CAPABILITY_PS3_CONFORMITY
+                | CELL_PAD_CAPABILITY_PRESS_MODE
+                | CELL_PAD_CAPABILITY_SENSOR_MODE
+            rt.port_status[idx] = CELL_PAD_STATUS_CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES
+            rt.host_state[idx] = PadHostState.neutral(true)
+            rt.data_fresh[idx] = true
+            return i.to_i32()
+        }
+    }
+    CELL_PAD_ERROR_NO_DEVICE
+}
+
+pub fn CellPadRuntime.ldd_unregister_controller(mut rt: CellPadRuntime, handle: i32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if handle < 0i32 || handle.to_u32() >= CELL_PAD_MAX_PORT_NUM {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let idx = handle.to_u64()
+    if !rt.ldd_registered[idx] {
+        return CELL_PAD_ERROR_NO_DEVICE
+    }
+    rt.ldd_registered[idx] = false
+    rt.device_type[idx] = CELL_PAD_DEV_TYPE_STANDARD
+    rt.device_capability[idx] = CELL_PAD_STANDARD_CAPS
+    rt.host_state[idx] = PadHostState.neutral(false)
+    rt.port_status[idx] = CELL_PAD_STATUS_ASSIGN_CHANGES
+    rt.data_fresh[idx] = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellPadRuntime.ldd_data_insert(mut rt: CellPadRuntime, vm: ps3_vm.GuestVm, handle: i32, data_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_PAD_ERROR_NOT_OPENED
+    }
+    if handle < 0i32 || handle.to_u32() >= CELL_PAD_MAX_PORT_NUM || data_ea == 0u32 {
+        return CELL_PAD_ERROR_INVALID_PARAMETER
+    }
+    let idx = handle.to_u64()
+    if !rt.ldd_registered[idx] {
+        return CELL_PAD_ERROR_NO_DEVICE
+    }
+    let data = CellPadData.read_guest(vm, data_ea)
+    let st = PadHostState.neutral(true)
+    st.buttons = (data.button[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFFu16)
+        | ((data.button[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFFu16) << 8u16)
+    st.analog_rx = data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X].to_u8()
+    st.analog_ry = data.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y].to_u8()
+    st.analog_lx = data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X].to_u8()
+    st.analog_ly = data.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y].to_u8()
+    if data.len >= CELL_PAD_LEN_CHANGE_PRESS_ON {
+        st.press_right = data.button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT].to_u8()
+        st.press_left = data.button[CELL_PAD_BTN_OFFSET_PRESS_LEFT].to_u8()
+        st.press_up = data.button[CELL_PAD_BTN_OFFSET_PRESS_UP].to_u8()
+        st.press_down = data.button[CELL_PAD_BTN_OFFSET_PRESS_DOWN].to_u8()
+        st.press_triangle = data.button[CELL_PAD_BTN_OFFSET_PRESS_TRIANGLE].to_u8()
+        st.press_circle = data.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE].to_u8()
+        st.press_cross = data.button[CELL_PAD_BTN_OFFSET_PRESS_CROSS].to_u8()
+        st.press_square = data.button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE].to_u8()
+        st.press_l1 = data.button[CELL_PAD_BTN_OFFSET_PRESS_L1].to_u8()
+        st.press_r1 = data.button[CELL_PAD_BTN_OFFSET_PRESS_R1].to_u8()
+        st.trigger_l2 = data.button[CELL_PAD_BTN_OFFSET_PRESS_L2].to_u8()
+        st.trigger_r2 = data.button[CELL_PAD_BTN_OFFSET_PRESS_R2].to_u8()
+    } else {
+        st.sync_digital_pressures()
+        st.trigger_l2 = if (st.buttons & CELL_PAD_CTRL_L2) != 0u16 { 255u8 } else { 0u8 }
+        st.trigger_r2 = if (st.buttons & CELL_PAD_CTRL_R2) != 0u16 { 255u8 } else { 0u8 }
+    }
+    if data.len >= CELL_PAD_LEN_CHANGE_SENSOR_ON {
+        st.sensor_x = data.button[CELL_PAD_BTN_OFFSET_SENSOR_X]
+        st.sensor_y = data.button[CELL_PAD_BTN_OFFSET_SENSOR_Y]
+        st.sensor_z = data.button[CELL_PAD_BTN_OFFSET_SENSOR_Z]
+        st.sensor_g = data.button[CELL_PAD_BTN_OFFSET_SENSOR_G]
+    }
+    rt.host_state[idx] = st
+    if st.buttons != 0u16 {
+        rt.latch[idx] = rt.latch[idx] | st.buttons
+    }
+    rt.data_fresh[idx] = true
+    ps3_core.CELL_OK
+}

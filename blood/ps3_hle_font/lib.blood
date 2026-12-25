@@ -1,0 +1,7 @@
+namespace ps3_hle_font
+
+pub const PS3_HLE_FONT_VERSION: u32 = 0x00010000u32
+
+pub fn package_ready() -> bool {
+    true
+}

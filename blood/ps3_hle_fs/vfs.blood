@@ -1,0 +1,731 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Pure-Blood PS3 Virtual Filesystem Mount Manager (VfsManager)
+// - Maps PS3 mount points (/dev_bdvd, /dev_hdd0, /dev_hdd1, /dev_flash,
+//   /app_home, /host_root, /dev_usb000, /dev_usb) to host directories
+// - Supports bare device roots, slash normalization, safe `..` clamping,
+//   and PS3_GAME fallback
+// - Linux case-insensitive segment-by-segment path resolution via std.sys.Fs
+//   (works cleanly on Linux ext4/btrfs, std.sys.MemFs, and Windows/Wine)
+// - In-memory overlay layer for virtual/patched/decrypted files
+// ============================================================================
+
+pub struct VfsMount {
+    pub ps3_prefix: str
+    pub host_path: str
+}
+
+pub struct VfsManager {
+    pub root_path: str
+    pub mounts: Vec<VfsMount>
+    pub case_insensitive: bool
+    pub enable_ps3_game_fallback: bool
+    pub overlay_files: Map<str, Vec<u8>>
+}
+
+@inline
+priv fn norm_slash_byte(b: u8) -> u8 {
+    if b == 92u8 { 47u8 } else { b }
+}
+
+@inline
+priv fn is_slash_byte(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+priv fn has_backslash(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        if raw[i] == 92u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_trailing_slash(p: str) -> str {
+    let raw: [u8] = p
+    let n = raw.len()
+    if n == 0u64 { return "/" }
+    if !has_backslash(raw) && raw[n - 1u64] == 47u8 {
+        return p.clone()
+    }
+    let last = raw[n - 1u64]
+    let need_slash = last != 47u8 && last != 92u8
+    let out = std.bytes.Bytes.with_capacity(n + (if need_slash { 1u64 } else { 0u64 }))
+    if has_backslash(raw) {
+        for i in 0u64..n {
+            out.push_byte(norm_slash_byte(raw[i]))
+        }
+    } else {
+        out.push_bytes(raw)
+    }
+    if need_slash {
+        out.push_byte(47u8)
+    }
+    out.into_str_lossy()
+}
+
+priv fn trim_trailing_slashes(p: str) -> str {
+    let raw: [u8] = p
+    let end = raw.len()
+    while end > 1u64 && is_slash_byte(raw[end - 1u64]) {
+        end = end - 1u64
+    }
+    if !has_backslash(raw[0u64..end]) {
+        if end == raw.len() {
+            return p.clone()
+        }
+        return std.text.from_utf8_lossy(raw[0u64..end])
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0u64..end {
+        out.push_byte(norm_slash_byte(raw[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn normalize_slashes(p: str) -> str {
+    let raw: [u8] = p
+    if !has_backslash(raw) {
+        return p.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(norm_slash_byte(raw[i]))
+    }
+    out.into_str_lossy()
+}
+
+// Fast check: true if `raw` has no '\', no leading/trailing '/', no '//', and no '.'/'..' segments.
+priv fn is_clean_rel_bytes(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n == 0u64 {
+        return true
+    }
+    if is_slash_byte(raw[0]) || is_slash_byte(raw[n - 1u64]) {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    for i in 0u64..n {
+        let ch = raw[i]
+        if ch == 92u8 {
+            return false
+        }
+        if ch == 47u8 {
+            let slen = i - seg_start
+            if slen == 0u64 {
+                return false
+            }
+            if slen == 1u64 && raw[seg_start] == 46u8 {
+                return false
+            }
+            if slen == 2u64 && raw[seg_start] == 46u8 && raw[seg_start + 1u64] == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    let tail_len = n - seg_start
+    if tail_len == 1u64 && raw[seg_start] == 46u8 {
+        return false
+    }
+    if tail_len == 2u64 && raw[seg_start] == 46u8 && raw[seg_start + 1u64] == 46u8 {
+        return false
+    }
+    true
+}
+
+// Fast check: true if `raw` is already a canonical lowercase PS3 key ("/a/b/c", no '\', no '//', no '.'/'..', no A-Z).
+priv fn is_clean_lower_ps3_key(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n == 0u64 || raw[0] != 47u8 {
+        return false
+    }
+    if n == 1u64 {
+        return true
+    }
+    if raw[n - 1u64] == 47u8 {
+        return false
+    }
+    let seg_start: u64 = 1u64
+    for i in 1u64..n {
+        let ch = raw[i]
+        if ch == 92u8 || (ch >= 65u8 && ch <= 90u8) {
+            return false
+        }
+        if ch == 47u8 {
+            let slen = i - seg_start
+            if slen == 0u64 {
+                return false
+            }
+            if slen == 1u64 && raw[seg_start] == 46u8 {
+                return false
+            }
+            if slen == 2u64 && raw[seg_start] == 46u8 && raw[seg_start + 1u64] == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    let tail_len = n - seg_start
+    if tail_len == 1u64 && raw[seg_start] == 46u8 {
+        return false
+    }
+    if tail_len == 2u64 && raw[seg_start] == 46u8 && raw[seg_start + 1u64] == 46u8 {
+        return false
+    }
+    true
+}
+
+// Push normalized relative path bytes directly into `out`, avoiding any intermediate Vec<str>.
+priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase: bool) {
+    let n = raw.len()
+    if n == 0u64 {
+        return
+    }
+    // Fast path: already clean relative path, single bulk copy if case unchanged.
+    if !lowercase && is_clean_rel_bytes(raw) {
+        out.push_bytes(raw)
+        return
+    }
+    // Store (start, end) byte-range pairs in a flat Vec<u64> (zero Vec<str> allocations).
+    let ranges: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_slash_byte(raw[i]) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_slash_byte(raw[i]) {
+            i = i + 1u64
+        }
+        let slen = i - start
+        if slen == 1u64 && raw[start] == 46u8 {
+            continue
+        }
+        if slen == 2u64 && raw[start] == 46u8 && raw[start + 1u64] == 46u8 {
+            if ranges.len() >= 2u64 {
+                let _ = try ranges.pop()
+                let _ = try ranges.pop()
+            }
+            continue
+        }
+        ranges.push(start)
+        ranges.push(i)
+    }
+    let idx: u64 = 0u64
+    while idx < ranges.len() {
+        if idx > 0u64 {
+            out.push_byte(47u8)
+        }
+        let s = ranges[idx]
+        let e = ranges[idx + 1u64]
+        if lowercase {
+            for k in s..e {
+                out.push_byte(ascii_lower_byte(raw[k]))
+            }
+        } else {
+            out.push_bytes(raw[s..e])
+        }
+        idx = idx + 2u64
+    }
+}
+
+priv fn split_segments(p: str) -> Vec<str> {
+    let raw: [u8] = p
+    let n = raw.len()
+    let segs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_slash_byte(raw[i]) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_slash_byte(raw[i]) {
+            i = i + 1u64
+        }
+        segs.push(std.text.from_utf8_lossy(raw[start..i]))
+    }
+    segs
+}
+
+priv fn normalize_rel_path(rel: str) -> str {
+    let raw: [u8] = rel
+    if is_clean_rel_bytes(raw) {
+        return rel.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    push_normalized_rel_bytes(mut out, raw, false)
+    out.into_str_lossy()
+}
+
+priv fn normalize_ps3_key(ps3_path: str) -> str {
+    let raw: [u8] = ps3_path
+    if is_clean_lower_ps3_key(raw) {
+        return ps3_path.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(1u64 + raw.len())
+    out.push_byte(47u8)
+    push_normalized_rel_bytes(mut out, raw, true)
+    out.into_str_lossy()
+}
+
+priv fn join_host_path_bytes(base: str, rel_raw: [u8]) -> str {
+    let b_raw: [u8] = base
+    let b_end = b_raw.len()
+    while b_end > 1u64 && is_slash_byte(b_raw[b_end - 1u64]) {
+        b_end = b_end - 1u64
+    }
+    let b_slice = b_raw[0u64..b_end]
+    let b_is_root = b_end == 1u64 && b_slice[0] == 47u8
+    let b_dirty = has_backslash(b_slice)
+
+    if rel_raw.len() == 0u64 {
+        if !b_dirty {
+            if b_end == b_raw.len() {
+                return base.clone()
+            }
+            return std.text.from_utf8_lossy(b_slice)
+        }
+        let out = std.bytes.Bytes.with_capacity(b_end)
+        for i in 0u64..b_end {
+            out.push_byte(norm_slash_byte(b_slice[i]))
+        }
+        return out.into_str_lossy()
+    }
+
+    let r_clean = is_clean_rel_bytes(rel_raw)
+    let out = std.bytes.Bytes.with_capacity(b_end + 1u64 + rel_raw.len())
+    if b_is_root {
+        out.push_byte(47u8)
+    } else if b_dirty {
+        for i in 0u64..b_end {
+            out.push_byte(norm_slash_byte(b_slice[i]))
+        }
+        out.push_byte(47u8)
+    } else {
+        out.push_bytes(b_slice)
+        out.push_byte(47u8)
+    }
+    let base_mark = out.len()
+    if r_clean {
+        out.push_bytes(rel_raw)
+    } else {
+        push_normalized_rel_bytes(mut out, rel_raw, false)
+    }
+    // If normalized remainder ended up empty (e.g. "." or "../../"), trim the trailing '/' we added.
+    if out.len() == base_mark && !b_is_root {
+        let len_no_slash = base_mark - 1u64
+        return std.text.from_utf8_lossy(out.view_of()[0u64..len_no_slash])
+    }
+    out.into_str_lossy()
+}
+
+priv fn join_host_path(base: str, rel: str) -> str {
+    let rel_raw: [u8] = rel
+    join_host_path_bytes(base, rel_raw)
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let raw: [u8] = path
+    let end = raw.len()
+    while end > 1u64 && is_slash_byte(raw[end - 1u64]) {
+        end = end - 1u64
+    }
+    let idx: i64 = -1i64
+    for i in 0u64..end {
+        if is_slash_byte(raw[i]) {
+            idx = i.to_i64()
+        }
+    }
+    if idx < 0i64 {
+        return "."
+    }
+    if idx == 0i64 {
+        return "/"
+    }
+    let p_end = idx.to_u64()
+    if !has_backslash(raw[0u64..p_end]) {
+        return std.text.from_utf8_lossy(raw[0u64..p_end])
+    }
+    let out = std.bytes.Bytes.with_capacity(p_end)
+    for i in 0u64..p_end {
+        out.push_byte(norm_slash_byte(raw[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn base_name_of(path: str) -> str {
+    let raw: [u8] = path
+    let end = raw.len()
+    while end > 1u64 && is_slash_byte(raw[end - 1u64]) {
+        end = end - 1u64
+    }
+    let idx: i64 = -1i64
+    for i in 0u64..end {
+        if is_slash_byte(raw[i]) {
+            idx = i.to_i64()
+        }
+    }
+    let start = if idx < 0i64 { 0u64 } else { idx.to_u64() + 1u64 }
+    if start == 0u64 && end == raw.len() {
+        return path.clone()
+    }
+    std.text.from_utf8_lossy(raw[start..end])
+}
+
+@inline
+priv fn is_windows_drive_prefix(s: str) -> bool {
+    let raw: [u8] = s
+    raw.len() == 2u64 && raw[1] == 58u8 // e.g. "C:"
+}
+
+pub fn VfsManager.new(root_path: str) -> VfsManager {
+    let mgr = VfsManager {
+        root_path: if root_path.len() == 0u64 { "." } else { trim_trailing_slashes(root_path) },
+        mounts: [],
+        case_insensitive: true,
+        enable_ps3_game_fallback: true,
+        overlay_files: Map.new(),
+    }
+    // Default mount table mirroring cellFs.c + ppu_fs.cpp
+    mgr.add_mount("/dev_bdvd/", "gamedata/dev_bdvd/")
+    mgr.add_mount("/dev_hdd0/", "gamedata/dev_hdd0/")
+    mgr.add_mount("/dev_hdd1/", "gamedata/dev_hdd1/")
+    mgr.add_mount("/dev_flash/", "gamedata/dev_flash/")
+    mgr.add_mount("/app_home/", "gamedata/app_home/")
+    mgr.add_mount("/host_root/", "gamedata/host_root/")
+    mgr.add_mount("/dev_usb000/", "gamedata/dev_usb/")
+    mgr.add_mount("/dev_usb/", "gamedata/dev_usb/")
+    mgr
+}
+
+pub fn VfsManager.set_root_path(mut vfs: VfsManager, root_path: str) {
+    vfs.root_path = if root_path.len() == 0u64 { "." } else { trim_trailing_slashes(root_path) }
+}
+
+pub fn VfsManager.add_mount(mut vfs: VfsManager, ps3_prefix: str, host_path: str) {
+    let pref = ensure_trailing_slash(ps3_prefix)
+    let hpath = normalize_slashes(host_path)
+    for i in 0u64..vfs.mounts.len() {
+        if eq_ignore_ascii_case(vfs.mounts[i].ps3_prefix, pref) {
+            vfs.mounts[i] = VfsMount { ps3_prefix: pref, host_path: hpath }
+            return
+        }
+    }
+    vfs.mounts.push(VfsMount { ps3_prefix: pref, host_path: hpath })
+}
+
+pub fn VfsManager.remove_mount(mut vfs: VfsManager, ps3_prefix: str) -> bool {
+    let pref = ensure_trailing_slash(ps3_prefix)
+    let next: Vec<VfsMount> = []
+    let removed = false
+    for i in 0u64..vfs.mounts.len() {
+        if eq_ignore_ascii_case(vfs.mounts[i].ps3_prefix, pref) {
+            removed = true
+        } else {
+            next.push(vfs.mounts[i].clone())
+        }
+    }
+    vfs.mounts = next
+    removed
+}
+
+pub fn VfsManager.has_mount(vfs: VfsManager, ps3_prefix: str) -> bool {
+    let pref = ensure_trailing_slash(ps3_prefix)
+    for i in 0u64..vfs.mounts.len() {
+        if eq_ignore_ascii_case(vfs.mounts[i].ps3_prefix, pref) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn VfsManager.list_mounts(vfs: VfsManager) -> Vec<VfsMount> {
+    let out = Vec.with_capacity<VfsMount>(vfs.mounts.len())
+    for i in 0u64..vfs.mounts.len() {
+        out.push(vfs.mounts[i].clone())
+    }
+    out
+}
+
+@inline
+priv fn is_absolute_host_path(p: str) -> bool {
+    let raw: [u8] = p
+    if raw.len() == 0u64 { return false }
+    if raw[0] == 47u8 { return true }
+    raw.len() >= 2u64 && raw[1] == 58u8
+}
+
+// Compare `ps3_raw` (treating a missing leading slash as present and '\' as '/') against `pref_raw[0..plen]`
+// case-insensitively with zero allocations.
+@inline
+priv fn mount_prefix_matches(ps3_raw: [u8], has_leading_slash: bool, pref_raw: [u8], plen: u64) -> bool {
+    let vlen = if has_leading_slash { ps3_raw.len() } else { ps3_raw.len() + 1u64 }
+    if vlen < plen {
+        return false
+    }
+    let start_k: u64 = 0u64
+    if !has_leading_slash {
+        if plen > 0u64 && pref_raw[0] != 47u8 {
+            return false
+        }
+        start_k = 1u64
+    }
+    for k in start_k..plen {
+        let b = if has_leading_slash { ps3_raw[k] } else { ps3_raw[k - 1u64] }
+        if ascii_lower_byte(norm_slash_byte(b)) != ascii_lower_byte(pref_raw[k]) {
+            return false
+        }
+    }
+    true
+}
+
+// Pure lexical translation from a PS3 virtual path to a host path.
+// Matches cellfs_translate_path in cellFs.c (longest-prefix + bare-root support).
+pub fn VfsManager.translate_path(vfs: VfsManager, ps3_path: str) -> Option<str> {
+    let raw: [u8] = ps3_path
+    let rlen = raw.len()
+    if rlen == 0u64 {
+        return .None
+    }
+    let has_leading_slash = is_slash_byte(raw[0])
+    let vlen = if has_leading_slash { rlen } else { rlen + 1u64 }
+
+    let best: i64 = -1i64
+    let best_len: u64 = 0u64
+    let n_mounts = vfs.mounts.len()
+
+    for i in 0u64..n_mounts {
+        let pref_raw: [u8] = vfs.mounts[i].ps3_prefix
+        let plen = pref_raw.len()
+
+        // Full prefix match (e.g. "/dev_bdvd/...")
+        if plen > best_len && vlen >= plen {
+            if mount_prefix_matches(raw, has_leading_slash, pref_raw, plen) {
+                best = i.to_i64()
+                best_len = plen
+                continue
+            }
+        }
+        // Bare root match (e.g. "/dev_bdvd" -> "/dev_bdvd/")
+        if plen > 1u64 && pref_raw[plen - 1u64] == 47u8 {
+            let bare_len = plen - 1u64
+            if bare_len > best_len && vlen == bare_len {
+                if mount_prefix_matches(raw, has_leading_slash, pref_raw, bare_len) {
+                    best = i.to_i64()
+                    best_len = bare_len
+                }
+            }
+        }
+    }
+
+    if best < 0i64 {
+        return .None
+    }
+
+    let m = vfs.mounts[best.to_u64()]
+    let rel_start = if has_leading_slash { best_len } else { if best_len > 0u64 { best_len - 1u64 } else { 0u64 } }
+    let rel_slice = if rel_start < rlen { raw[rel_start..rlen] } else { raw[0u64..0u64] }
+    let mount_base = if is_absolute_host_path(m.host_path) {
+        m.host_path.clone()
+    } else {
+        join_host_path(vfs.root_path, m.host_path)
+    }
+    .Some(join_host_path_bytes(mount_base, rel_slice))
+}
+
+// Walk each path segment against std.sys.Fs.list() for Linux case-insensitive matching.
+// Preserves the requested leaf name if the final component does not exist yet (for O_CREAT/mkdir).
+pub fn resolve_case_insensitive_path(host_path: str) -> str needs { std.sys.Fs } {
+    let norm = trim_trailing_slashes(host_path)
+    if ((try std.sys.Fs.exists(norm)).ok() ?? false) {
+        return norm
+    }
+    let is_abs = starts_with_bytes(norm, "/")
+    let segs = split_segments(norm)
+    if segs.len() == 0u64 {
+        return norm
+    }
+
+    let cur = if is_abs {
+        "/"
+    } else if is_windows_drive_prefix(segs[0]) {
+        segs[0].clone()
+    } else {
+        "."
+    }
+    let start_idx: u64 = if !is_abs && is_windows_drive_prefix(segs[0]) { 1u64 } else { 0u64 }
+
+    for i in start_idx..segs.len() {
+        let want = segs[i]
+        let candidate = join_host_path(cur, want)
+        if ((try std.sys.Fs.exists(candidate)).ok() ?? false) {
+            cur = candidate
+            continue
+        }
+        let matched = want.clone()
+        let listing = (try std.sys.Fs.list(cur)).ok()
+        if listing is .Some(entries) {
+            for j in 0u64..entries.len() {
+                if eq_ignore_ascii_case(entries[j].name, want) {
+                    matched = entries[j].name.clone()
+                    break
+                }
+            }
+        }
+        cur = join_host_path(cur, matched)
+    }
+    cur
+}
+
+// Resolve a PS3 path to a real host path, applying case-insensitive segment matching
+// and optional PS3_GAME fallback (mirroring ps3_vfs_ps3game_fallback in ps3recomp).
+pub fn VfsManager.resolve_host_path(vfs: VfsManager, ps3_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(mapped) = vfs.translate_path(ps3_path) else {
+        return .None
+    }
+    let resolved = if vfs.case_insensitive {
+        resolve_case_insensitive_path(mapped)
+    } else {
+        mapped
+    }
+    if ((try std.sys.Fs.exists(resolved)).ok() ?? false) {
+        return .Some(resolved)
+    }
+
+    // Fallback: if path contains "/PS3_GAME/", also try stripping "/PS3_GAME"
+    // or vice-versa when a title directory is mounted directly at USRDIR's parent.
+    if vfs.enable_ps3_game_fallback {
+        let lower = ascii_to_lower(mapped)
+        if str_contains(lower, "/ps3_game/") {
+            let stripped = strip_segment(mapped, "PS3_GAME")
+            let alt = if vfs.case_insensitive {
+                resolve_case_insensitive_path(stripped)
+            } else {
+                stripped
+            }
+            if ((try std.sys.Fs.exists(alt)).ok() ?? false) {
+                return .Some(alt)
+            }
+        }
+    }
+    .Some(resolved)
+}
+
+priv fn strip_segment(path: str, target_seg: str) -> str {
+    let raw: [u8] = path
+    let n = raw.len()
+    let t_raw: [u8] = target_seg
+    let t_len = t_raw.len()
+    let is_abs = n > 0u64 && is_slash_byte(raw[0])
+    let out = std.bytes.Bytes.with_capacity(n)
+    if is_abs {
+        out.push_byte(47u8)
+    }
+    let wrote = false
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_slash_byte(raw[i]) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && !is_slash_byte(raw[i]) {
+            i = i + 1u64
+        }
+        let slen = i - start
+        if slen == t_len {
+            let is_match = true
+            for k in 0u64..t_len {
+                if ascii_lower_byte(raw[start + k]) != ascii_lower_byte(t_raw[k]) {
+                    is_match = false
+                    break
+                }
+            }
+            if is_match {
+                continue
+            }
+        }
+        if wrote {
+            out.push_byte(47u8)
+        }
+        out.push_bytes(raw[start..i])
+        wrote = true
+    }
+    out.into_str_lossy()
+}
+
+// ----------------------------------------------------------------------------
+// In-Memory Overlay API (for virtual test files, decrypted assets, overrides)
+// ----------------------------------------------------------------------------
+
+pub fn VfsManager.overlay_put(mut vfs: VfsManager, ps3_path: str, data: [u8]) {
+    let key = normalize_ps3_key(ps3_path)
+    vfs.overlay_files.insert(move key, vec_clone_bytes(data))
+}
+
+pub fn VfsManager.overlay_get(vfs: VfsManager, ps3_path: str) -> Option<Vec<u8>> {
+    let raw: [u8] = ps3_path
+    if is_clean_lower_ps3_key(raw) {
+        return vfs.overlay_files.get_cloned_str(ps3_path)
+    }
+    let key = normalize_ps3_key(ps3_path)
+    vfs.overlay_files.get_cloned_str(key)
+}
+
+pub fn VfsManager.overlay_remove(mut vfs: VfsManager, ps3_path: str) -> bool {
+    let raw: [u8] = ps3_path
+    if is_clean_lower_ps3_key(raw) {
+        return vfs.overlay_files.remove(ps3_path) is .Some(_)
+    }
+    let key = normalize_ps3_key(ps3_path)
+    vfs.overlay_files.remove(key) is .Some(_)
+}
+
+pub fn VfsManager.overlay_exists(vfs: VfsManager, ps3_path: str) -> bool {
+    let raw: [u8] = ps3_path
+    if is_clean_lower_ps3_key(raw) {
+        return vfs.overlay_files.contains_str(ps3_path)
+    }
+    let key = normalize_ps3_key(ps3_path)
+    vfs.overlay_files.contains_str(key)
+}
+
+pub fn VfsManager.overlay_list_dir(vfs: VfsManager, ps3_dir: str) -> Vec<str> {
+    let dir_key = normalize_ps3_key(ps3_dir)
+    let prefix = if dir_key == "/" { "/" } else { ensure_trailing_slash(dir_key) }
+    let plen = prefix.len()
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for (k, _v) in vfs.overlay_files.entries() {
+        if starts_with_bytes(k, prefix) && k.len() > plen {
+            let k_raw: [u8] = k
+            let start = plen
+            while start < k_raw.len() && is_slash_byte(k_raw[start]) {
+                start = start + 1u64
+            }
+            let end = start
+            while end < k_raw.len() && !is_slash_byte(k_raw[end]) {
+                end = end + 1u64
+            }
+            if end > start {
+                let name = std.text.from_utf8_lossy(k_raw[start..end])
+                if !seen.contains(name) {
+                    seen.insert(name.clone())
+                    out.push(name)
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,694 @@
+namespace ps3_hle_input
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "error codes match ps3_core module bases" {
+    assert CELL_PAD_ERROR_FATAL == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_PAD, 0x01u32)
+    assert CELL_PAD_ERROR_INVALID_PARAMETER == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_PAD, 0x02u32)
+    assert CELL_PAD_ERROR_ALREADY_OPENED == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_PAD, 0x03u32)
+    assert CELL_PAD_ERROR_NOT_OPENED == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_PAD, 0x04u32)
+    assert CELL_PAD_ERROR_NO_DEVICE == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_PAD, 0x05u32)
+
+    assert CELL_KB_ERROR_FATAL == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_KB, 0x01u32)
+    assert CELL_KB_ERROR_INVALID_PARAMETER == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_KB, 0x02u32)
+    assert CELL_KB_ERROR_ALREADY_INITIALIZED == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_KB, 0x03u32)
+    assert CELL_KB_ERROR_UNINITIALIZED == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_KB, 0x04u32)
+    assert CELL_KB_ERROR_NO_DEVICE == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_KB, 0x05u32)
+
+    assert CELL_MOUSE_ERROR_FATAL == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_MOUSE, 0x01u32)
+    assert CELL_MOUSE_ERROR_INVALID_PARAMETER == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_MOUSE, 0x02u32)
+    assert CELL_MOUSE_ERROR_ALREADY_INITIALIZED == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_MOUSE, 0x03u32)
+    assert CELL_MOUSE_ERROR_UNINITIALIZED == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_MOUSE, 0x04u32)
+    assert CELL_MOUSE_ERROR_NO_DEVICE == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_MOUSE, 0x05u32)
+    assert package_ready()
+}
+
+test "cellPad init clamping, info v1/v2/periph, and capability marshaling" {
+    let vm = ps3_vm.GuestVm.new()
+    let pad = CellPadRuntime.new()
+    let info1_ea = vm.alloc_main(1024u32, 16u32)
+    let info2_ea = vm.alloc_main(256u32, 16u32)
+    let periph_ea = vm.alloc_main(256u32, 16u32)
+    let cap_ea = vm.alloc_main(256u32, 16u32)
+
+    assert pad.get_info2(mut vm, info2_ea) == CELL_PAD_ERROR_NOT_OPENED
+    assert pad.init(0u32) == CELL_PAD_ERROR_INVALID_PARAMETER
+    assert pad.init(128u32) == CELL_PAD_ERROR_INVALID_PARAMETER
+    // Resistance: Fall of Man requests 8 -> clamped to 7.
+    assert pad.init(8u32) == ps3_core.CELL_OK
+    assert pad.max_connect == CELL_PAD_MAX_PORT_NUM
+    assert pad.init(4u32) == CELL_PAD_ERROR_ALREADY_OPENED
+
+    // Virtual pad on port 0 is always reported connected; connect port 2 as well.
+    let p2 = PadHostState.neutral(true)
+    pad.push_host_state(2u32, p2, 10u64)
+
+    assert pad.get_info(mut vm, info1_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info1_ea + 0x00u32) == 7u32
+    assert vm.read_u32(info1_ea + 0x04u32) == 2u32
+    assert vm.read_u16(info1_ea + CELL_PAD_INFO1_VENDOR_OFF) == SONY_VENDOR_ID
+    assert vm.read_u16(info1_ea + CELL_PAD_INFO1_PRODUCT_OFF) == DS3_PRODUCT_ID
+    assert vm.read_u8(info1_ea + CELL_PAD_INFO1_STATUS_OFF + 0u32) == CELL_PAD_STATUS_CONNECTED.to_u8()
+    assert vm.read_u8(info1_ea + CELL_PAD_INFO1_STATUS_OFF + 1u32) == 0u8
+    assert vm.read_u8(info1_ea + CELL_PAD_INFO1_STATUS_OFF + 2u32) == CELL_PAD_STATUS_CONNECTED.to_u8()
+
+    assert pad.get_info2(mut vm, info2_ea) == ps3_core.CELL_OK
+    let info2 = CellPadInfo2.read_guest(vm, info2_ea)
+    assert info2.max_connect == 7u32
+    assert info2.now_connect == 2u32
+    assert info2.port_status[0] == CELL_PAD_STATUS_CONNECTED
+    assert info2.port_status[1] == CELL_PAD_STATUS_DISCONNECTED
+    assert info2.port_status[2] == CELL_PAD_STATUS_CONNECTED
+    assert info2.device_capability[0] == CELL_PAD_STANDARD_CAPS
+    assert info2.device_type[0] == CELL_PAD_DEV_TYPE_STANDARD
+
+    assert pad.periph_get_info(mut vm, periph_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(periph_ea + 0u32) == 7u32
+    assert vm.read_u32(periph_ea + 4u32) == 2u32
+    assert vm.read_u32(periph_ea + 124u32) == CELL_PAD_PCLASS_TYPE_STANDARD
+    assert vm.read_u32(periph_ea + 152u32) == 0u32
+
+    assert pad.get_capability_info(mut vm, 0u32, cap_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(cap_ea) == CELL_PAD_STANDARD_CAPS
+    assert vm.read_u32(cap_ea + 4u32) == 0u32
+
+    assert pad.end() == ps3_core.CELL_OK
+    assert pad.end() == CELL_PAD_ERROR_NOT_OPENED
+}
+
+test "CellPadData big-endian serialization with sticks, pressures, and Sixaxis sensors" {
+    let vm = ps3_vm.GuestVm.new()
+    let pad = CellPadRuntime.new()
+    let data_ea = vm.alloc_main(256u32, 16u32)
+    let dev_ea = vm.alloc_main(16u32, 16u32)
+
+    assert pad.init(4u32) == ps3_core.CELL_OK
+    assert pad.info_press_mode(0u32) == 1i32
+    assert pad.info_sensor_mode(0u32) == 1i32
+    assert pad.set_port_setting(0u32, CELL_PAD_SETTING_PRESS_ON | CELL_PAD_SETTING_SENSOR_ON) == ps3_core.CELL_OK
+
+    let hs = PadHostState.neutral(true)
+    hs.buttons = CELL_PAD_CTRL_START | CELL_PAD_CTRL_UP | CELL_PAD_CTRL_CROSS | CELL_PAD_CTRL_R1 | CELL_PAD_CTRL_L2
+    hs.analog_rx = 200u8
+    hs.analog_ry = 40u8
+    hs.analog_lx = 90u8
+    hs.analog_ly = 175u8
+    hs.trigger_l2 = 180u8
+    hs.trigger_r2 = 77u8
+    hs.press_cross = 120u8 // digital bit set -> floored to 255
+    hs.sensor_x = 530u16
+    hs.sensor_y = 405u16
+    hs.sensor_z = 490u16
+    hs.sensor_g = 518u16
+    pad.push_host_state(0u32, hs, 100u64)
+
+    assert pad.get_data_extra(mut vm, 0u32, dev_ea, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(dev_ea) == CELL_PAD_DEV_TYPE_STANDARD
+
+    // Verify raw big-endian bytes in guest VM
+    assert vm.read_u32(data_ea) == CELL_PAD_LEN_CHANGE_SENSOR_ON.to_u32()
+    assert vm.read_u8(data_ea + 0u32) == 0u8
+    assert vm.read_u8(data_ea + 3u32) == 28u8
+
+    let rt = CellPadData.read_guest(vm, data_ea)
+    assert rt.len == CELL_PAD_LEN_CHANGE_SENSOR_ON
+    assert rt.button[0] == 0u16
+    assert rt.button[1] == 0x7Eu16 // 0x70 | (28 / 2)
+    assert rt.button[CELL_PAD_BTN_OFFSET_DIGITAL1] == (CELL_PAD_CTRL_START | CELL_PAD_CTRL_UP)
+    assert rt.button[CELL_PAD_BTN_OFFSET_DIGITAL2] == ((CELL_PAD_CTRL_CROSS | CELL_PAD_CTRL_R1 | CELL_PAD_CTRL_L2) >> 8u16)
+    assert rt.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] == 200u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] == 40u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] == 90u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] == 175u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_PRESS_UP] == 255u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_PRESS_CROSS] == 255u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_PRESS_R1] == 255u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_PRESS_L2] == 255u16 // digital L2 bit floors pressure to 255
+    assert rt.button[CELL_PAD_BTN_OFFSET_PRESS_R2] == 77u16  // analog-only trigger keeps raw pressure
+    assert rt.button[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] == 0u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_SENSOR_X] == 530u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_SENSOR_Y] == 405u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_SENSOR_Z] == 490u16
+    assert rt.button[CELL_PAD_BTN_OFFSET_SENSOR_G] == 518u16
+
+    // Second read without a fresh host poll returns len == 0 so guest drain loops terminate.
+    assert pad.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea) == 0u32
+
+    // PRESS_ON alone yields len == 24 and button[1] == 0x7C.
+    assert pad.set_port_setting(0u32, CELL_PAD_SETTING_PRESS_ON) == ps3_core.CELL_OK
+    pad.mark_all_fresh(110u64)
+    assert pad.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    let press_only = CellPadData.read_guest(vm, data_ea)
+    assert press_only.len == CELL_PAD_LEN_CHANGE_PRESS_ON
+    assert press_only.button[1] == 0x7Cu16
+    assert press_only.button[CELL_PAD_BTN_OFFSET_SENSOR_X] == 0u16
+
+    // Disconnected port returns CELL_PAD_ERROR_NO_DEVICE from get_data_extra.
+    assert pad.get_data_extra(mut vm, 1u32, dev_ea, data_ea) == CELL_PAD_ERROR_NO_DEVICE
+    assert vm.read_u32(data_ea) == 0u32
+
+    // always_change restores continuous packets.
+    pad.always_change = true
+    assert pad.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea) == 24u32
+}
+
+test "press latch, dialog pad gate, press mode toggle, rumble, and LDD controllers" {
+    let vm = ps3_vm.GuestVm.new()
+    let sys = InputSystem.headless()
+    let data_ea = vm.alloc_main(256u32, 16u32)
+    let act_ea = vm.alloc_main(16u32, 16u32)
+    let ldd_ea = vm.alloc_main(256u32, 16u32)
+
+    assert sys.pad.init(4u32) == ps3_core.CELL_OK
+    assert sys.pad.set_press_mode(0u32, 1u32) == ps3_core.CELL_OK
+    assert (sys.pad.port_setting[0] & CELL_PAD_SETTING_PRESS_ON) != 0u32
+    assert sys.pad.set_press_mode(0u32, 0u32) == ps3_core.CELL_OK
+    assert (sys.pad.port_setting[0] & CELL_PAD_SETTING_PRESS_ON) == 0u32
+
+    // Tap START between reads -> released before guest calls get_data -> latch preserves it.
+    let down = PadHostState.neutral(true)
+    down.buttons = CELL_PAD_CTRL_START
+    sys.pad.push_host_state(0u32, down, 10u64)
+    sys.pad.push_host_state(0u32, PadHostState.neutral(true), 14u64)
+    assert sys.pad.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    let d1 = CellPadData.read_guest(vm, data_ea)
+    assert d1.len == CELL_PAD_LEN_CHANGE_DEFAULT
+    assert d1.button[CELL_PAD_BTN_OFFSET_DIGITAL1] == CELL_PAD_CTRL_START
+
+    // Next fresh neutral packet does not replay START.
+    sys.pad.mark_all_fresh(20u64)
+    assert sys.pad.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    let d2 = CellPadData.read_guest(vm, data_ea)
+    assert d2.button[CELL_PAD_BTN_OFFSET_DIGITAL1] == 0u16
+
+    // Dialog pad gate blocks held + latched inputs and returns neutral pad.
+    let held = PadHostState.neutral(true)
+    held.buttons = CELL_PAD_CTRL_CROSS
+    held.analog_lx = 250u8
+    sys.pad.push_host_state(0u32, held, 30u64)
+    sys.pad.pad_gate_mode = PAD_GATE_BLOCK_NEUTRAL
+    assert sys.pad.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    let gated = CellPadData.read_guest(vm, data_ea)
+    assert gated.button[CELL_PAD_BTN_OFFSET_DIGITAL2] == 0u16
+    assert gated.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] == 128u16
+    sys.pad.pad_gate_mode = PAD_GATE_OPEN
+
+    // clear_buf clears latch and freshness.
+    sys.pad.push_host_state(0u32, held, 35u64)
+    assert sys.pad.clear_buf(0u32) == ps3_core.CELL_OK
+    assert sys.pad.latch[0] == 0u16
+    assert !sys.pad.data_fresh[0]
+
+    // Rumble motors via set_act_direct_and_dispatch.
+    vm.write_u8(act_ea + 0u32, 1u8)   // small motor (binary on)
+    vm.write_u8(act_ea + 1u32, 128u8) // large motor (proportional)
+    assert sys.set_act_direct_and_dispatch(vm, 0u32, act_ea, 50u64) == ps3_core.CELL_OK
+    assert sys.pad.rumble[0].small_u16 == 65535u16
+    assert sys.pad.rumble[0].large_u16 == (128u16 * 257u16)
+    assert sys.backend.rumble_log.len() == 1u64
+    assert sys.backend.rumble_log[0].large_u16 == 32896u16
+
+    // Disabled rumble suppresses motor updates.
+    sys.pad.rumble_enabled = false
+    vm.write_u8(act_ea + 1u32, 255u8)
+    assert sys.set_act_direct_and_dispatch(vm, 0u32, act_ea, 60u64) == ps3_core.CELL_OK
+    assert sys.pad.rumble[0].large_motor == 128u8
+    assert sys.backend.rumble_log.len() == 1u64
+
+    // LDD controller register / data insert / read / unregister.
+    let ldd_port = sys.pad.ldd_register_controller()
+    assert ldd_port == 1i32
+    let ld = CellPadData.zero()
+    ld.len = CELL_PAD_LEN_CHANGE_DEFAULT
+    ld.button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (CELL_PAD_CTRL_SQUARE >> 8u16)
+    ld.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = 220u16
+    ld.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = 128u16
+    ld.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = 128u16
+    ld.button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = 128u16
+    ld.write_guest(mut vm, ldd_ea)
+    assert sys.pad.ldd_data_insert(vm, ldd_port, ldd_ea) == ps3_core.CELL_OK
+    assert sys.pad.get_data(mut vm, ldd_port.to_u32(), data_ea) == ps3_core.CELL_OK
+    let ldd_out = CellPadData.read_guest(vm, data_ea)
+    assert ldd_out.button[CELL_PAD_BTN_OFFSET_DIGITAL2] == (CELL_PAD_CTRL_SQUARE >> 8u16)
+    assert ldd_out.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] == 220u16
+    assert sys.pad.ldd_unregister_controller(ldd_port) == ps3_core.CELL_OK
+    assert sys.pad.ldd_unregister_controller(ldd_port) == CELL_PAD_ERROR_NO_DEVICE
+}
+
+test "XInput and SDL3 stick conversions preserve center 128 and radial full scale" {
+    // Y-axis reflection uses 256 - x so center stays 128 (never 127).
+    assert xinput_stick_to_u8(0i16, PAD_STICK_DEADZONE) == 128u8
+    assert xinput_stick_y_to_u8(0i16, PAD_STICK_DEADZONE) == 128u8
+    assert xinput_stick_to_u8(3000i16, PAD_STICK_DEADZONE) == 128u8
+    assert xinput_stick_y_to_u8(32767i16, PAD_STICK_DEADZONE) == 1u8
+    assert xinput_stick_y_to_u8(-32767i16, PAD_STICK_DEADZONE) == 255u8
+
+    let (cx, cy) = sdl_radial_stick_to_u8(1500i16, -1500i16, 0.10f32)
+    assert cx == 128u8
+    assert cy == 128u8
+    let (fx, fy) = sdl_radial_stick_to_u8(32767i16, 0i16, 0.10f32)
+    assert fx == 255u8
+    assert fy == 128u8
+    assert sdl_trigger_to_u8(0i16) == 0u8
+    assert sdl_trigger_to_u8(32767i16) == 255u8
+}
+
+test "KBM to DualShock mapping, diagonal normalization, pause menu latch, and map mode" {
+    let tr = KbmTranslator.new(KbmConfig.default())
+
+    // Walk forward (W) = deflection 64 up (128 - 64 = 64) + Jump (Space) + Shoot (LMB)
+    let f = KbmInputFrame.empty()
+    f.set_key(HostKey.W, true)
+    f.set_key(HostKey.Space, true)
+    f.set_key(HostKey.MouseLeft, true)
+    f.set_key(HostKey.MouseRight, true)
+    f.set_key(HostKey.F, true)
+    f.set_key(HostKey.E, true)
+    f.set_key(HostKey.C, true)
+    f.set_key(HostKey.Q, true)
+    f.set_key(HostKey.R, true)
+    f.set_key(HostKey.Ctrl, true)
+    let hs = tr.translate_frame(f, 100u64, false, PadHostState.neutral(false))
+    assert hs.analog_lx == 128u8
+    assert hs.analog_ly == 64u8
+    assert (hs.buttons & CELL_PAD_CTRL_CROSS) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_R1) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_L1) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_SQUARE) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_TRIANGLE) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_CIRCLE) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_L2) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_R2) != 0u16
+    assert (hs.buttons & CELL_PAD_CTRL_UP) != 0u16
+    assert hs.trigger_l2 == 255u8
+    assert hs.trigger_r2 == 255u8
+    assert hs.press_cross == 255u8
+    assert tr.capture.captured
+
+    // Sprint diagonal (W + D + Shift): normalized by 0.7071 -> ~90 offset => lx ~ 218, ly ~ 38.
+    let f2 = KbmInputFrame.empty()
+    f2.set_key(HostKey.W, true)
+    f2.set_key(HostKey.D, true)
+    f2.set_key(HostKey.Shift, true)
+    let hs2 = tr.translate_frame(f2, 116u64, false, PadHostState.neutral(false))
+    assert hs2.analog_lx >= 216u8 && hs2.analog_lx <= 220u8
+    assert hs2.analog_ly >= 36u8 && hs2.analog_ly <= 40u8
+
+    // Pause started while W is still held: W keeps game meaning (not UP!).
+    let f_pause = KbmInputFrame.empty()
+    f_pause.paused_now = true
+    f_pause.set_key(HostKey.W, true)
+    f_pause.set_key(HostKey.Enter, true)
+    f_pause.set_key(HostKey.Backspace, true)
+    let hs_pause = tr.translate_frame(f_pause, 132u64, false, PadHostState.neutral(false))
+    assert (hs_pause.buttons & CELL_PAD_CTRL_UP) == 0u16
+    assert (hs_pause.buttons & CELL_PAD_CTRL_CROSS) != 0u16
+    assert (hs_pause.buttons & CELL_PAD_CTRL_CIRCLE) != 0u16
+
+    // Release and press W while paused -> now navigates menu as UP.
+    let f_rel = KbmInputFrame.empty()
+    f_rel.paused_now = true
+    let _ = tr.translate_frame(f_rel, 148u64, false, PadHostState.neutral(false))
+    f_rel.set_key(HostKey.W, true)
+    let hs_up = tr.translate_frame(f_rel, 164u64, false, PadHostState.neutral(false))
+    assert (hs_up.buttons & CELL_PAD_CTRL_UP) != 0u16
+
+    // Leaving pause automatically clears menu_free; Tab enters map mode with wheel zoom.
+    tr.set_menu_free(true)
+    let f_unpause = KbmInputFrame.empty()
+    f_unpause.paused_now = false
+    f_unpause.set_key(HostKey.Tab, true)
+    f_unpause.mouse_dx = 10i32
+    f_unpause.wheel_delta = 1i32
+    let hs_map = tr.translate_frame(f_unpause, 200u64, false, PadHostState.neutral(false))
+    assert !tr.capture.menu_free
+    assert tr.capture.map_active
+    assert hs_map.analog_lx > 128u8 // mouse pans left stick on map
+    assert hs_map.analog_ry == 1u8  // positive wheel zooms to -127 => 1
+
+    // Close map mode (release and tap Tab) and clear smoothed mouse before testing merge mode.
+    let _ = tr.translate_frame(KbmInputFrame.empty(), 204u64, false, PadHostState.neutral(false))
+    let f_close_map = KbmInputFrame.empty()
+    f_close_map.set_key(HostKey.Tab, true)
+    let _ = tr.translate_frame(f_close_map, 208u64, false, PadHostState.neutral(false))
+    assert !tr.capture.map_active
+
+    // Merge mode preserves controller sticks when KBM is idle, ORs keys in.
+    tr.smooth_mx = 0.0f32
+    tr.smooth_my = 0.0f32
+    let pad_base = PadHostState.neutral(true)
+    pad_base.buttons = CELL_PAD_CTRL_L1
+    pad_base.analog_lx = 200u8
+    pad_base.analog_ry = 60u8
+    let f_merge = KbmInputFrame.empty()
+    f_merge.set_key(HostKey.Space, true)
+    let hs_merged = tr.translate_frame(f_merge, 216u64, true, pad_base)
+    assert hs_merged.buttons == (CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_CROSS)
+    assert hs_merged.analog_lx == 200u8
+    assert hs_merged.analog_ry == 60u8
+
+    // Legacy keyboard mode maps arrows/Z/X/A/S/Q/W/1/2.
+    let leg_cfg = KbmConfig.default()
+    leg_cfg.legacy_mode = true
+    let leg_tr = KbmTranslator.new(leg_cfg)
+    let f_leg = KbmInputFrame.empty()
+    f_leg.set_key(HostKey.Left, true)
+    f_leg.set_key(HostKey.Z, true)
+    f_leg.set_key(HostKey.Key1, true)
+    let hs_leg = leg_tr.translate_frame(f_leg, 232u64, false, PadHostState.neutral(false))
+    assert (hs_leg.buttons & CELL_PAD_CTRL_LEFT) != 0u16
+    assert (hs_leg.buttons & CELL_PAD_CTRL_CROSS) != 0u16
+    assert (hs_leg.buttons & CELL_PAD_CTRL_L2) != 0u16
+    assert hs_leg.analog_lx == 0u8
+}
+
+test "mouse delta curve, direct velocity injection, raw turn, spring clear, and lstick fallback" {
+    let vm = ps3_vm.GuestVm.new()
+    let ctrl_ea = vm.alloc_main(512u32, 16u32)
+    let cam_ea = vm.alloc_main(1024u32, 16u32)
+    vm.write_u32(ctrl_ea + CTRL_OFF_PORT, 0u32)
+    for i in 0u32..12u32 {
+        vm.write_u32(cam_ea + CAM_OFF_SPRING_BASE + i * 4u32, 0x3F800000u32)
+    }
+
+    let cfg = KbmConfig.default()
+    cfg.mouse_sens = 4.0f32
+    cfg.mouse_deadzone = 20.0f32
+    cfg.mouse_smoothing = 0.5f32
+    cfg.mouse_speed = 500.0f32
+    cfg.mouse_linear_precomp = true
+    cfg.invert_y = false
+    let tr = KbmTranslator.new(cfg)
+
+    // Frame 1: dx=10, dy=-5 -> smooth_mx=40, rx=20+40=60 => 188; smooth_my=-20, ry=-20-20=-40 => 88
+    let f = KbmInputFrame.empty()
+    f.mouse_dx = 10i32
+    f.mouse_dy = -5i32
+    let hs1 = tr.translate_frame(f, 100u64, false, PadHostState.neutral(false))
+    assert hs1.analog_rx == 188u8
+    assert hs1.analog_ry == 88u8
+
+    // Frame 2: zero delta decays smoothed right stick by smoothing factor (0.5).
+    let f_zero = KbmInputFrame.empty()
+    let hs2 = tr.translate_frame(f_zero, 116u64, false, PadHostState.neutral(false))
+    assert hs2.analog_rx == 168u8 // 128 + 20 + 20
+    assert hs2.analog_ry == 98u8  // 128 - 20 - 10
+
+    // Direct mouse velocity injection: dx=10 over dt=0.02s => 500 px/s => v=1.0; sqrt(1)=1.0.
+    // dy=-5 over dt=0.02s => +250 px/s (mouse up -> stick up +) => v=0.5; sqrt(0.5)~0.7071.
+    assert tr.inject_mouse_to_guest(mut vm, ctrl_ea, 0.02f32, 120u64, false)
+    let rx_f = vm.read_f32(ctrl_ea + CTRL_OFF_RSTICK_X)
+    let ry_f = vm.read_f32(ctrl_ea + CTRL_OFF_RSTICK_Y)
+    assert approx_eq(rx_f, 1.0f32, 0.001f32)
+    assert approx_eq(ry_f * std.f32.abs(ry_f), 0.5f32, 0.001f32) // cancels game's v*|v| getter!
+    assert tr.mouse_raw_turn_active(200u64)
+    assert !tr.mouse_raw_turn_active(600u64)
+    assert tr.clear_cam_spring(mut vm, cam_ea, 180u64)
+    assert vm.read_u32(cam_ea + CAM_OFF_SPRING_BASE) == 0u32
+    assert vm.read_u32(cam_ea + CAM_OFF_SPRING_BASE + 44u32) == 0u32
+
+    // v236 mouse -> left stick fallback when no camera reads right stick for 6 frames.
+    let f_move = KbmInputFrame.empty()
+    f_move.mouse_dx = 8i32
+    for step in 0u32..8u32 {
+        let _ = tr.translate_frame(f_move, 1000u64 + step.to_u64() * 16u64, false, PadHostState.neutral(false))
+        let _ = tr.inject_mouse_to_guest(mut vm, ctrl_ea, 0.016f32, 1000u64 + step.to_u64() * 16u64, false)
+    }
+    assert tr.lstick_active
+    assert vm.read_f32(ctrl_ea + CTRL_OFF_LSTICK_MAG) > 0.0f32
+    assert vm.read_f32(ctrl_ea + CTRL_OFF_LSTICK_X) > 0.0f32
+
+    // First camera read of right stick ends left-stick fallback immediately.
+    tr.note_rstick_read(0x73FECu32, 1u32, 0u32)
+    let _ = tr.translate_frame(f_move, 1200u64, false, PadHostState.neutral(false))
+    let _ = tr.inject_mouse_to_guest(mut vm, ctrl_ea, 0.016f32, 1200u64, false)
+    assert !tr.lstick_active
+
+    // Non-linear response curve exponent + invert_y.
+    let inv_cfg = KbmConfig.default()
+    inv_cfg.mouse_sens = 63.5f32
+    inv_cfg.mouse_deadzone = 0.0f32
+    inv_cfg.mouse_smoothing = 0.0f32
+    inv_cfg.mouse_curve_exp = 2.0f32
+    inv_cfg.invert_y = true
+    let inv_tr = KbmTranslator.new(inv_cfg)
+    let f_inv = KbmInputFrame.empty()
+    f_inv.mouse_dx = 1i32
+    f_inv.mouse_dy = 1i32
+    let hs_inv = inv_tr.translate_frame(f_inv, 100u64, false, PadHostState.neutral(false))
+    // 63.5 / 127 = 0.5 -> 0.5^2 * 127 = 31.75 -> rounded 32; invert_y flips dy +1 -> -32
+    assert hs_inv.analog_rx == 160u8
+    assert hs_inv.analog_ry == 96u8
+}
+
+test "mouse capture release rules and automatic active-device switching" {
+    let tr = KbmTranslator.new(KbmConfig.default())
+
+    // Initial captured state on focused window.
+    let f = KbmInputFrame.empty()
+    let _ = tr.translate_frame(f, 0u64, false, PadHostState.neutral(false))
+    assert tr.capture.captured
+    assert tr.active_device is .KeyboardMouse
+
+    // Gamepad stick drift below threshold (12000) does NOT switch device.
+    tr.note_gamepad_raw(0u16, 4000i16, -2000i16, 0i16, 0i16)
+    assert tr.active_device is .KeyboardMouse
+
+    // Real gamepad button press switches to Gamepad.
+    tr.note_gamepad_raw(CELL_PAD_CTRL_CROSS, 0i16, 0i16, 0i16, 0i16)
+    assert tr.active_device is .Gamepad
+
+    // Tiny mouse jitter (|dx|+|dy| <= 3) does NOT switch back to KBM.
+    let f_jit = KbmInputFrame.empty()
+    f_jit.mouse_dx = 2i32
+    f_jit.mouse_dy = 1i32
+    let _ = tr.translate_frame(f_jit, 16u64, true, PadHostState.neutral(true))
+    assert tr.active_device is .Gamepad
+
+    // Meaningful mouse move (> 3) switches back to KBM.
+    let f_big = KbmInputFrame.empty()
+    f_big.mouse_dx = 5i32
+    let _ = tr.translate_frame(f_big, 32u64, true, PadHostState.neutral(true))
+    assert tr.active_device is .KeyboardMouse
+
+    // Native dialog / settings menu / Alt release mouse capture cleanly.
+    let f_dlg = KbmInputFrame.empty()
+    f_dlg.native_dialog_open = true
+    let _ = tr.translate_frame(f_dlg, 48u64, false, PadHostState.neutral(false))
+    assert !tr.capture.captured
+
+    let f_set = KbmInputFrame.empty()
+    f_set.settings_menu_open = true
+    let _ = tr.translate_frame(f_set, 64u64, false, PadHostState.neutral(false))
+    assert !tr.capture.captured
+
+    let f_alt = KbmInputFrame.empty()
+    f_alt.set_key(HostKey.Alt, true)
+    let _ = tr.translate_frame(f_alt, 80u64, false, PadHostState.neutral(false))
+    assert !tr.capture.captured
+
+    // Esc toggles menu_free; recapturing LMB does NOT fire R1 until released.
+    let f_esc = KbmInputFrame.empty()
+    f_esc.set_key(HostKey.Escape, true)
+    let _ = tr.translate_frame(f_esc, 96u64, false, PadHostState.neutral(false))
+    assert tr.capture.menu_free
+    assert !tr.capture.captured
+
+    let f_click = KbmInputFrame.empty()
+    f_click.set_key(HostKey.MouseLeft, true)
+    let hs_recap = tr.translate_frame(f_click, 112u64, false, PadHostState.neutral(false))
+    assert !tr.capture.menu_free
+    assert tr.capture.lmb_block
+    assert (hs_recap.buttons & CELL_PAD_CTRL_R1) == 0u16
+}
+
+test "cellKb modes, modifiers, LEDs, guest layouts, and raw-to-ASCII conversion" {
+    let vm = ps3_vm.GuestVm.new()
+    let kb = CellKbRuntime.new()
+    let info_ea = vm.alloc_main(64u32, 16u32)
+    let data_ea = vm.alloc_main(256u32, 16u32)
+
+    assert kb.get_info(mut vm, info_ea) == CELL_KB_ERROR_UNINITIALIZED
+    assert kb.init(0u32) == CELL_KB_ERROR_INVALID_PARAMETER
+    assert kb.init(2u32) == ps3_core.CELL_OK
+    assert kb.init(1u32) == CELL_KB_ERROR_ALREADY_INITIALIZED
+
+    // Port 0 connected by default; byte status array at +0x0C.
+    assert kb.get_info(mut vm, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea + 0u32) == 2u32
+    assert vm.read_u32(info_ea + 4u32) == 1u32
+    assert vm.read_u8(info_ea + 0x0Cu32) == CELL_KB_STATUS_CONNECTED
+    assert vm.read_u8(info_ea + 0x0Du32) == CELL_KB_STATUS_DISCONNECTED
+
+    // Raw/ASCII conversion checks including Shift, CapsLock, Ctrl, NumLock, punctuation.
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, 0u32, 0u32, CELL_KEYC_A) == 0x61u16 // 'a'
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, CELL_KB_MKEY_L_SHIFT, 0u32, CELL_KEYC_A) == 0x41u16 // 'A'
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, 0u32, CELL_KB_LED_CAPS_LOCK, CELL_KEYC_A) == 0x41u16
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, CELL_KB_MKEY_L_SHIFT, CELL_KB_LED_CAPS_LOCK, CELL_KEYC_A) == 0x61u16
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, CELL_KB_MKEY_L_CTRL, 0u32, CELL_KEYC_A) == 1u16
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, CELL_KB_MKEY_R_SHIFT, 0u32, CELL_KEYC_1) == 0x21u16 // '!'
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, 0u32, 0u32, CELL_KEYC_SLASH) == 0x2Fu16 // '/'
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, CELL_KB_MKEY_L_SHIFT, 0u32, CELL_KEYC_SLASH) == 0x3Fu16 // '?'
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, 0u32, CELL_KB_LED_NUM_LOCK, CELL_KEYC_KPAD_5) == 0x35u16 // '5'
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, 0u32, 0u32, CELL_KEYC_KPAD_5) == (CELL_KB_RAWDAT | CELL_KEYC_KPAD_5)
+    assert CellKbRuntime.cnv_raw_code(CELL_KB_MAPPING_101, 0u32, 0u32, CELL_KEYC_F1) == (CELL_KB_RAWDAT | CELL_KEYC_F1)
+
+    // PACKET mode with ASCII conversion + Shift modifier + CapsLock LED toggle.
+    assert kb.set_read_mode(0u32, CELL_KB_RMODE_PACKET) == ps3_core.CELL_OK
+    assert kb.set_code_type(0u32, CELL_KB_CODETYPE_ASCII) == ps3_core.CELL_OK
+    kb.key_event(0u32, CELL_KEYC_CAPS_LOCK, true)
+    kb.key_event(0u32, CELL_KEYC_L_SHIFT, true)
+    kb.key_event(0u32, CELL_KEYC_H, true)
+    kb.key_event(0u32, CELL_KEYC_I, true)
+    assert kb.read(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea + 0x00u32) == CELL_KB_LED_CAPS_LOCK
+    assert vm.read_u32(data_ea + 0x04u32) == CELL_KB_MKEY_L_SHIFT
+    assert vm.read_u32(data_ea + 0x08u32) == 4u32 // CAPS + L_SHIFT + H + I
+    assert vm.read_u16(data_ea + 0x0Cu32 + 4u32) == 0x48u16 // 'H'
+    assert vm.read_u16(data_ea + 0x0Cu32 + 6u32) == 0x49u16 // 'I'
+
+    // Packet buffer cleared after read.
+    assert kb.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea + 0x08u32) == 0u32
+
+    // INPUTCHAR mode with RAW codes.
+    kb.key_event(0u32, CELL_KEYC_L_SHIFT, false)
+    assert kb.clear_buf(0u32) == ps3_core.CELL_OK
+    assert kb.set_read_mode(0u32, CELL_KB_RMODE_INPUTCHAR) == ps3_core.CELL_OK
+    assert kb.set_code_type(0u32, CELL_KB_CODETYPE_RAW) == ps3_core.CELL_OK
+    kb.key_event(0u32, CELL_KEYC_Z, true)
+    assert kb.read(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea + 0x08u32) == 1u32
+    assert vm.read_u16(data_ea + 0x0Cu32) == CELL_KEYC_Z
+
+    // Disconnected keyboard port 1 returns CELL_KB_ERROR_NO_DEVICE.
+    assert kb.read(mut vm, 1u32, data_ea) == CELL_KB_ERROR_NO_DEVICE
+    assert vm.read_u32(data_ea + 0x08u32) == 0u32
+    assert kb.end() == ps3_core.CELL_OK
+}
+
+test "cellMouse delta accumulation, clamping, ring buffer list, info layout, and tablet mode" {
+    let vm = ps3_vm.GuestVm.new()
+    let ms = CellMouseRuntime.new()
+    let info_ea = vm.alloc_main(1024u32, 16u32)
+    let data_ea = vm.alloc_main(64u32, 16u32)
+    let list_ea = vm.alloc_main(128u32, 16u32)
+
+    assert ms.init(2u32) == ps3_core.CELL_OK
+    // Starts disconnected until host reports a mouse event.
+    assert ms.get_data(mut vm, 0u32, data_ea) == CELL_MOUSE_ERROR_NO_DEVICE
+    assert ms.set_tablet_mode(0u32, CELL_MOUSE_MODE_ABSOLUTE) == ps3_core.CELL_OK
+    assert ms.set_tablet_mode(0u32, 9u32) == CELL_MOUSE_ERROR_INVALID_PARAMETER
+
+    // Accumulate deltas beyond s8 limits -> clamped to 127 / -128.
+    ms.move_event(0u32, 80i8, -90i8)
+    ms.move_event(0u32, 70i8, -60i8)
+    ms.wheel_event(0u32, 3i8)
+    ms.wheel_event(0u32, -1i8)
+    ms.button_event(0u32, CELL_MOUSE_BUTTON_1 | CELL_MOUSE_BUTTON_2, true)
+
+    assert ms.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u8(data_ea + 0u32) == 1u8
+    assert vm.read_u8(data_ea + 1u32) == (CELL_MOUSE_BUTTON_1 | CELL_MOUSE_BUTTON_2)
+    assert vm.read_u8(data_ea + 2u32).to_i8() == 127i8
+    assert vm.read_u8(data_ea + 3u32).to_i8() == -128i8
+    assert vm.read_u8(data_ea + 4u32).to_i8() == 2i8
+
+    // Next read sees updated=0 and zeroed deltas.
+    assert ms.get_data(mut vm, 0u32, data_ea) == ps3_core.CELL_OK
+    assert vm.read_u8(data_ea + 0u32) == 0u8
+    assert vm.read_u8(data_ea + 2u32) == 0u8
+
+    // Verify 647-byte BE CellMouseInfo layout.
+    assert ms.get_info(mut vm, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea + 0u32) == 2u32
+    assert vm.read_u32(info_ea + 4u32) == 1u32
+    assert vm.read_u16(info_ea + MOUSE_INFO_VENDOR_OFF) == 0x054Cu16
+    assert vm.read_u16(info_ea + MOUSE_INFO_PRODUCT_OFF) == 0x0001u16
+    assert vm.read_u8(info_ea + MOUSE_INFO_STATUS_OFF) == CELL_MOUSE_STATUS_CONNECTED
+    assert vm.read_u8(info_ea + MOUSE_INFO_STATUS_OFF + 1u32) == CELL_MOUSE_STATUS_DISCONNECTED
+
+    // Buffered data list with multiple samples.
+    ms.move_event(0u32, 5i8, 6i8)
+    ms.push_sample(0u32)
+    ms.move_event(0u32, -4i8, 2i8)
+    assert ms.get_data_list(mut vm, 0u32, list_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(list_ea + 0u32) == 2u32
+    assert vm.read_u8(list_ea + 4u32 + 2u32).to_i8() == 5i8
+    assert vm.read_u8(list_ea + 4u32 + 3u32).to_i8() == 6i8
+    assert vm.read_u8(list_ea + 12u32 + 2u32).to_i8() == -4i8
+    assert vm.read_u8(list_ea + 12u32 + 3u32).to_i8() == 2i8
+
+    // Ring wrap past CELL_MOUSE_MAX_DATA_LIST_NUM (8) retains newest 8 samples in FIFO order.
+    for s in 1i8..11i8 {
+        ms.move_event(0u32, s, 0i8)
+        ms.push_sample(0u32)
+    }
+    assert ms.get_data_list(mut vm, 0u32, list_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(list_ea + 0u32) == CELL_MOUSE_MAX_DATA_LIST_NUM
+    assert vm.read_u8(list_ea + 4u32 + 2u32).to_i8() == 3i8
+    assert vm.read_u8(list_ea + 4u32 + 7u32 * 8u32 + 2u32).to_i8() == 10i8
+
+    assert ms.clear_buf(0u32) == ps3_core.CELL_OK
+    assert ms.end() == ps3_core.CELL_OK
+}
+
+test "platform backend selection, XInput backoff, script parsing, and headless stepping" {
+    let vm = ps3_vm.GuestVm.new()
+    let sys = InputSystem.for_target()
+    if std.os.target() is .Linux {
+        assert sys.backend.kind is .LinuxEvdev
+        assert sys.backend.evdev_paths.len() > 0u64
+    } else if std.os.target() is .Windows {
+        assert sys.backend.kind is .WindowsXInput
+    } else {
+        assert sys.backend.kind is .HeadlessScripted
+    }
+
+    // XInput empty-slot reprobe throttling (v221B).
+    assert sys.backend.should_probe_xinput_slot(1u32, 0u64)
+    sys.backend.record_xinput_probe(1u32, false, 100u64)
+    assert !sys.backend.should_probe_xinput_slot(1u32, 500u64)
+    assert sys.backend.should_probe_xinput_slot(1u32, 1100u64)
+
+    // Headless scripted end-to-end execution for pad, kb, and mouse.
+    let hs = InputSystem.headless()
+    assert hs.pad.init(4u32) == ps3_core.CELL_OK
+    assert hs.kb.init(2u32) == ps3_core.CELL_OK
+    assert hs.mouse.init(2u32) == ps3_core.CELL_OK
+
+    assert hs.backend.load_pad_script("0.5:0x0008,1.0:0x4000", 2u32) == 2u64
+    assert hs.backend.load_pad_stick("200,50,128,128,0.4,1.2")
+    hs.backend.enqueue_key(500u64, 0u32, CELL_KEYC_A, true)
+    hs.backend.enqueue_mouse(500u64, 0u32, 12i8, -6i8, 1i8, CELL_MOUSE_BUTTON_1, true)
+
+    let pad_ea = vm.alloc_main(256u32, 16u32)
+    let kb_ea = vm.alloc_main(256u32, 16u32)
+    let ms_ea = vm.alloc_main(64u32, 16u32)
+
+    hs.step_backend(500u64)
+    assert hs.pad.get_data(mut vm, 0u32, pad_ea) == ps3_core.CELL_OK
+    let pd = CellPadData.read_guest(vm, pad_ea)
+    assert pd.button[CELL_PAD_BTN_OFFSET_DIGITAL1] == CELL_PAD_CTRL_START
+    assert pd.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] == 200u16
+    assert pd.button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] == 50u16
+
+    assert hs.kb.read(mut vm, 0u32, kb_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(kb_ea + 0x08u32) == 1u32
+    assert vm.read_u16(kb_ea + 0x0Cu32) == 0x61u16 // 'a'
+
+    assert hs.mouse.get_data(mut vm, 0u32, ms_ea) == ps3_core.CELL_OK
+    assert vm.read_u8(ms_ea + 1u32) == CELL_MOUSE_BUTTON_1
+    assert vm.read_u8(ms_ea + 2u32).to_i8() == 12i8
+    assert vm.read_u8(ms_ea + 3u32).to_i8() == -6i8
+    assert vm.read_u8(ms_ea + 4u32).to_i8() == 1i8
+
+    hs.step_backend(1000u64)
+    assert hs.pad.get_data(mut vm, 0u32, pad_ea) == ps3_core.CELL_OK
+    let pd2 = CellPadData.read_guest(vm, pad_ea)
+    assert pd2.button[CELL_PAD_BTN_OFFSET_DIGITAL2] == (CELL_PAD_CTRL_CROSS >> 8u16)
+}

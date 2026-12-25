@@ -299,16 +299,32 @@ static void pm_thread()
                         if (pm_match(ea, PM_ANCHOR_W, 9)) { A = ea; script_done = pm_patch_script(ea); }
                     }
                 }
-                if (!(lq && ls))
-                    for (uint8_t* q = (rb < p ? p : rb); q + 96 < re; q++) {
-                        if (q[0] != 'u' || q[1] != '_' || q[2] != 'm') continue;
-                        if (!std::memcmp(q, k_q, sizeof k_q)) { if (pm_patch_lang_at(q, sizeof k_q - 1, "Quit Game")) { lq = true; std::fprintf(stderr, "[pausemenu] text Quit Game @0x%08X\n", (uint32_t)(q - vm_base)); } }
-                        else if (!std::memcmp(q, k_s, sizeof k_s)) { if (pm_patch_lang_at(q, sizeof k_s - 1, "Settings")) { ls = true; std::fprintf(stderr, "[pausemenu] text Settings @0x%08X\n", (uint32_t)(q - vm_base)); } }
+                if (!(lq && ls)) {
+                    uint8_t* q = (rb < p ? p : rb);
+                    uint8_t* lim = (re > q + 96) ? (re - 96) : q;
+                    while (q < lim && !(lq && ls)) {
+                        uint8_t* hit = (uint8_t*)std::memchr(q, 'u', (size_t)(lim - q));
+                        if (!hit) break;
+                        if (hit[1] == '_' && hit[2] == 'm') {
+                            if (!lq && !std::memcmp(hit, k_q, sizeof k_q)) {
+                                if (pm_patch_lang_at(hit, sizeof k_q - 1, "Quit Game")) {
+                                    lq = true;
+                                    std::fprintf(stderr, "[pausemenu] text Quit Game @0x%08X\n", (uint32_t)(hit - vm_base));
+                                }
+                            } else if (!ls && !std::memcmp(hit, k_s, sizeof k_s)) {
+                                if (pm_patch_lang_at(hit, sizeof k_s - 1, "Settings")) {
+                                    ls = true;
+                                    std::fprintf(stderr, "[pausemenu] text Settings @0x%08X\n", (uint32_t)(hit - vm_base));
+                                }
+                            }
+                        }
+                        q = hit + 1;
                     }
+                }
             }
             p = rb + m.size;
         }
-        if (!(script_done && lq && ls)) std::this_thread::sleep_for(seconds(2));
+        if (!(script_done && lq && ls)) std::this_thread::sleep_for(seconds(5));
     }
     std::fprintf(stderr, "[pausemenu] done: script %s, %d texts\n", script_done ? "ok" : "NOT FOUND", (int)lq + (int)ls);
 }

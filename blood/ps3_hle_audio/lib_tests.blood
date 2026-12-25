@@ -1,0 +1,864 @@
+namespace ps3_hle_audio
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let diff = a - b
+    let ad = if diff < 0.0f32 { 0.0f32 - diff } else { diff }
+    ad <= eps
+}
+
+@overflow(wrap)
+priv fn write_be_f32_block(
+    mut vm: ps3_vm.GuestVm,
+    port_addr: u32,
+    block_idx: u64,
+    n_ch: u64,
+    frame_vals: [f32],
+) {
+    let ns = CELL_AUDIO_BLOCK_SAMPLES
+    let base = port_addr + (block_idx * ns * n_ch * 4u64).to_u32()
+    for s in 0u64..ns {
+        for c in 0u64..n_ch {
+            let ea = base + ((s * n_ch + c) * 4u64).to_u32()
+            vm.write_f32(ea, frame_vals[c])
+        }
+    }
+}
+
+test "error codes match ps3_core.module_error and backend selection" {
+    assert CELL_AUDIO_ERROR_ALREADY_INIT == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x01u32)
+    assert CELL_AUDIO_ERROR_AUDIOSYSTEM == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x02u32)
+    assert CELL_AUDIO_ERROR_NOT_INIT == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x03u32)
+    assert CELL_AUDIO_ERROR_PARAM == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x04u32)
+    assert CELL_AUDIO_ERROR_PORT_FULL == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x05u32)
+    assert CELL_AUDIO_ERROR_PORT_ALREADY_RUN == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x06u32)
+    assert CELL_AUDIO_ERROR_PORT_NOT_OPEN == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x07u32)
+    assert CELL_AUDIO_ERROR_PORT_NOT_RUN == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x08u32)
+    assert CELL_AUDIO_ERROR_EVENT_QUEUE == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x09u32)
+    assert CELL_AUDIO_ERROR_TAG_NOT_FOUND == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_AUDIO, 0x0Au32)
+
+    assert CELL_MIC_ERROR_NOT_INITIALIZED == ps3_core.module_error(CELL_ERROR_BASE_MIC, 0x01u32)
+    assert CELL_MIC_ERROR_ALREADY_INITIALIZED == ps3_core.module_error(CELL_ERROR_BASE_MIC, 0x02u32)
+    assert CELL_MIC_ERROR_DEVICE_NOT_FOUND == ps3_core.module_error(CELL_ERROR_BASE_MIC, 0x04u32)
+    assert CELL_MIC_ERROR_BUSY == ps3_core.module_error(CELL_ERROR_BASE_MIC, 0x07u32)
+
+    assert CELL_VOICE_ERROR_NOT_INITIALIZED == ps3_core.module_error(CELL_ERROR_BASE_VOICE, 0x01u32)
+    assert CELL_VOICE_ERROR_ALREADY_INITIALIZED == ps3_core.module_error(CELL_ERROR_BASE_VOICE, 0x02u32)
+    assert CELL_VOICE_ERROR_PORT_NOT_FOUND == ps3_core.module_error(CELL_ERROR_BASE_VOICE, 0x04u32)
+    assert CELL_VOICE_ERROR_OUT_OF_MEMORY == ps3_core.module_error(CELL_ERROR_BASE_VOICE, 0x05u32)
+
+    assert backend_kind_for_target(.Linux) is .LinuxNative
+    assert backend_kind_for_target(.Windows) is .WindowsWasapi
+    assert backend_kind_for_target(.MacOs) is .HeadlessRing
+    assert backend_kind_for_target(.Wasm) is .HeadlessRing
+    assert backend_name(.HeadlessRing) == "headless-ring"
+    assert backend_name(.LinuxNative) == "linux-native"
+    assert backend_name(.WindowsWasapi) == "windows-wasapi"
+    assert package_ready()
+    let wasapi = AudioBackendConfig.for_kind(.WindowsWasapi)
+    assert wasapi.autoconvert && wasapi.event_callback && wasapi.buffer_frames == 2880u32
+}
+
+// Direct faithful port of ps3recomp/libs/audio/tests/test_audio_ring.c
+test "port of test_audio_ring.c: 3 ring sizes, 3 wraps each, 8 ports, tags, timestamps" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = AudioRuntime.new_headless(16384u64)
+
+    // Part 1: 8ch port ring wrapping for blocks = 8, 16, 32 across 3 full cycles each.
+    let sizes: [u64; 3] = [8u64, 16u64, 32u64]
+    for si in 0u64..3u64 {
+        let blocks = sizes[si]
+        rt.ports[0].reset()
+        rt.ports[0].in_use = true
+        rt.ports[0].running = true
+        rt.ports[0].param = AudioPortParam { n_channel: 8u64, n_block: blocks, attr: 0u64, level: 1.0f32 }
+        rt.ports[0].current_level = 1.0f32
+        rt.ports[0].target_level = 1.0f32
+        rt.ports[0].port_addr = 0x58000000u32
+        rt.ports[0].read_idx_addr = 16u32
+        let buf_bytes = (blocks * CELL_AUDIO_BLOCK_SAMPLES * 8u64 * 4u64).to_u32()
+        assert vm.map_region(0x58000000u32, buf_bytes, ps3_vm.PROT_RW) == ps3_core.CELL_OK
+        vm.write_u64(16u32, 0u64)
+
+        let total_iters = blocks * 3u64
+        for i in 1u64..=total_iters {
+            let _ = rt.mix_one_block(mut vm)
+            assert rt.ports[0].read_index == i
+            assert vm.read_u64(16u32) == (i % blocks)
+        }
+    }
+
+    // Part 2: Open all 8 ports via guest memory param struct; verify non-overlap and isolation.
+    rt = AudioRuntime.new_headless(16384u64)
+    assert rt.init_with_clock(1000000u64) == ps3_core.CELL_OK
+    assert rt.init() == CELL_AUDIO_ERROR_ALREADY_INIT
+
+    vm.write_u64(0x100u32, 8u64)
+    vm.write_u64(0x108u32, 32u64)
+    vm.write_u64(0x60000000u32, 0x123456789ABCDEF0u64)
+
+    for i in 0u64..CELL_AUDIO_PORT_MAX {
+        assert rt.port_open(mut vm, 0x100u32, 0x200u32) == ps3_core.CELL_OK
+        assert vm.read_u32(0x200u32) == i.to_u32()
+        assert rt.ports[i].port_addr >= 0x58000000u32
+        assert (rt.ports[i].read_idx_addr + 8u32) <= 0x59000000u32
+        if i > 0u64 {
+            assert rt.ports[i].port_addr > rt.ports[i - 1u64].read_idx_addr
+        }
+    }
+    // 9th open must fail with PORT_FULL
+    assert rt.port_open(mut vm, 0x100u32, 0x200u32) == CELL_AUDIO_ERROR_PORT_FULL
+    // sys_vm region untouched
+    assert vm.read_u64(0x60000000u32) == 0x123456789ABCDEF0u64
+
+    // Close and reopen port 0: reuses same guest storage, starts READY (not running).
+    let first = rt.ports[0].port_addr
+    assert rt.port_close(0u32) == ps3_core.CELL_OK
+    assert rt.port_open(mut vm, 0x100u32, 0x200u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x200u32) == 0u32
+    assert rt.ports[0].port_addr == first
+    assert !rt.ports[0].running
+    let _ = rt.mix_one_block(mut vm)
+    assert vm.read_u64(rt.ports[0].read_idx_addr) == 0u64
+
+    // Start, duplicate start, block tag & timestamp checks.
+    assert rt.port_start(0u32) == ps3_core.CELL_OK
+    assert rt.port_start(0u32) == CELL_AUDIO_ERROR_PORT_ALREADY_RUN
+    rt.ports[0].read_index = 35u64
+    rt.set_start_us(1000000u64)
+    assert rt.get_port_block_tag(mut vm, 0u32, 3u64, 0x300u32) == ps3_core.CELL_OK
+    assert vm.read_u64(0x300u32) == 35u64
+    assert rt.get_port_timestamp(mut vm, 0u32, 35u64, 0x308u32) == ps3_core.CELL_OK
+    assert vm.read_u64(0x308u32) == (1000000u64 + (35u64 * 256000000u64) / 48000u64)
+    assert rt.get_port_timestamp(mut vm, 0u32, 36u64, 0x308u32) == CELL_AUDIO_ERROR_TAG_NOT_FOUND
+    assert rt.get_port_block_tag(mut vm, 0u32, 32u64, 0x300u32) == CELL_AUDIO_ERROR_PARAM
+
+    // Wrap-around tag: blockNo=2 < read_index%32 (=3) -> 35 + 2 - 3 + 32 = 66
+    assert rt.get_port_block_tag(mut vm, 0u32, 2u64, 0x300u32) == ps3_core.CELL_OK
+    assert vm.read_u64(0x300u32) == 66u64
+
+    assert rt.port_stop(0u32) == ps3_core.CELL_OK
+    assert rt.port_stop(0u32) == CELL_AUDIO_ERROR_PORT_NOT_RUN
+    assert rt.quit() == ps3_core.CELL_OK
+    assert rt.quit() == CELL_AUDIO_ERROR_NOT_INIT
+}
+
+test "cellAudio get_port_config 32-bit PPU ABI layout and port status" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = AudioRuntime.new_headless(4096u64)
+
+    assert rt.port_open(mut vm, 0x100u32, 0x200u32) == CELL_AUDIO_ERROR_NOT_INIT
+    assert rt.init() == ps3_core.CELL_OK
+
+    // Invalid channel/block/null params
+    assert rt.port_open(mut vm, 0u32, 0x200u32) == CELL_AUDIO_ERROR_PARAM
+    vm.write_u64(0x100u32, 4u64)
+    vm.write_u64(0x108u32, 8u64)
+    assert rt.port_open(mut vm, 0x100u32, 0x200u32) == CELL_AUDIO_ERROR_PARAM
+    vm.write_u64(0x100u32, 2u64)
+    vm.write_u64(0x108u32, 12u64)
+    assert rt.port_open(mut vm, 0x100u32, 0x200u32) == CELL_AUDIO_ERROR_PARAM
+
+    // Status before open = CLOSE
+    assert rt.port_get_status(mut vm, 0u32, 0x400u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x400u32) == CELL_AUDIO_STATUS_CLOSE
+
+    // Valid 2ch 16-block port
+    vm.write_u64(0x100u32, CELL_AUDIO_PORT_2CH)
+    vm.write_u64(0x108u32, CELL_AUDIO_BLOCK_16)
+    vm.write_u64(0x110u32, 0u64)
+    vm.write_f32(0x118u32, 0.0f32)
+    assert rt.port_open(mut vm, 0x100u32, 0x200u32) == ps3_core.CELL_OK
+    let port = vm.read_u32(0x200u32)
+    assert port == 0u32
+
+    assert rt.get_port_config(mut vm, port, 0x500u32) == ps3_core.CELL_OK
+    let expected_size = (16u64 * CELL_AUDIO_BLOCK_SAMPLES * 2u64 * 4u64).to_u32()
+    assert vm.read_u32(0x500u32) == rt.ports[0].read_idx_addr
+    assert vm.read_u32(0x504u32) == CELL_AUDIO_STATUS_READY
+    assert vm.read_u64(0x508u32) == CELL_AUDIO_PORT_2CH
+    assert vm.read_u64(0x510u32) == CELL_AUDIO_BLOCK_16
+    assert vm.read_u32(0x518u32) == expected_size
+    assert vm.read_u32(0x51Cu32) == rt.ports[0].port_addr
+
+    assert rt.port_start(port) == ps3_core.CELL_OK
+    assert rt.get_port_config(mut vm, port, 0x500u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x504u32) == CELL_AUDIO_STATUS_RUN
+    assert rt.port_get_status(mut vm, port, 0x400u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x400u32) == CELL_AUDIO_STATUS_RUN
+}
+
+test "multi-port 2ch + 8ch ITU downmix, legacy downmix, and block clearing" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = AudioRuntime.new_headless(4096u64)
+    assert rt.init() == ps3_core.CELL_OK
+
+    let p0 = match rt.port_open_param(mut vm, AudioPortParam.new(2u64, 8u64, 0u64, 1.0f32)) {
+        .Ok(id) => id,
+        .Err(_) => 99u32,
+    }
+    let p1 = match rt.port_open_param(mut vm, AudioPortParam.new(8u64, 8u64, 0u64, 1.0f32)) {
+        .Ok(id) => id,
+        .Err(_) => 99u32,
+    }
+    assert p0 == 0u32 && p1 == 1u32
+    assert rt.port_start(p0) == ps3_core.CELL_OK
+    assert rt.port_start(p1) == ps3_core.CELL_OK
+
+    // Port 0 (2ch): L=0.20, R=0.10
+    let p0_frame: [f32; 2] = [0.20f32, 0.10f32]
+    write_be_f32_block(mut vm, rt.ports[0].port_addr, 0u64, 2u64, p0_frame)
+
+    // Port 1 (8ch): FL=0.10, FR=0.20, C=0.20, LFE=0.10, RL=0.10, RR=0.0, SL=0.0, SR=0.10
+    let p1_frame: [f32; 8] = [0.10f32, 0.20f32, 0.20f32, 0.10f32, 0.10f32, 0.0f32, 0.0f32, 0.10f32]
+    write_be_f32_block(mut vm, rt.ports[1].port_addr, 0u64, 8u64, p1_frame)
+
+    let pushed = rt.mix_block(mut vm)
+    assert pushed == CELL_AUDIO_BLOCK_SAMPLES
+    assert rt.ring.available_frames() == CELL_AUDIO_BLOCK_SAMPLES
+    assert vm.read_u64(rt.ports[0].read_idx_addr) == 1u64
+    assert vm.read_u64(rt.ports[1].read_idx_addr) == 1u64
+
+    // Consumed block 0 should be cleared to 0.0f32.
+    assert vm.read_u32(rt.ports[0].port_addr) == 0u32
+    assert vm.read_u32(rt.ports[1].port_addr) == 0u32
+
+    let out = rt.ring.drain_all()
+    let expected_l = 0.20f32 + 0.10f32 + 0.20f32 * ITU_COEFF_CENTER + 0.10f32 * ITU_COEFF_LFE + 0.10f32 * ITU_COEFF_REAR
+    let expected_r = 0.10f32 + 0.20f32 + 0.20f32 * ITU_COEFF_CENTER + 0.10f32 * ITU_COEFF_LFE + 0.10f32 * ITU_COEFF_SIDE
+    assert approx_eq(out[0], expected_l, 0.0001f32)
+    assert approx_eq(out[1], expected_r, 0.0001f32)
+    assert approx_eq(out[510], expected_l, 0.0001f32)
+    assert approx_eq(out[511], expected_r, 0.0001f32)
+
+    // Verify legacy cellAudio.c downmix profile on block 1.
+    rt.set_downmix_profile(.LegacyCellAudio)
+    write_be_f32_block(mut vm, rt.ports[1].port_addr, 1u64, 8u64, p1_frame)
+    let _ = rt.mix_block(mut vm)
+    let out2 = rt.ring.drain_all()
+    let leg_l = 0.10f32 + 0.20f32 * 0.707f32 + 0.10f32 * 0.5f32 + 0.10f32 * 0.5f32
+    let leg_r = 0.20f32 + 0.20f32 * 0.707f32 + 0.10f32 * 0.5f32 + 0.10f32 * 0.3f32
+    assert approx_eq(out2[0], leg_l, 0.0001f32)
+    assert approx_eq(out2[1], leg_r, 0.0001f32)
+}
+
+test "level attenuation, INITLEVEL mute, gain ramp, and hard/soft clipping" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = AudioRuntime.new_headless(4096u64)
+    assert rt.init() == ps3_core.CELL_OK
+
+    // INITLEVEL with 0.0 stays muted; without INITLEVEL 0.0 defaults to 1.0.
+    let p_muted = match rt.port_open_param(mut vm, AudioPortParam.new(2u64, 8u64, CELL_AUDIO_PORTATTR_INITLEVEL, 0.0f32)) {
+        .Ok(id) => id,
+        .Err(_) => 99u32,
+    }
+    let p_main = match rt.port_open_param(mut vm, AudioPortParam.new(2u64, 8u64, 0u64, 0.0f32)) {
+        .Ok(id) => id,
+        .Err(_) => 99u32,
+    }
+    assert approx_eq(rt.ports[p_muted.to_u64()].current_level, 0.0f32, 0.00001f32)
+    assert approx_eq(rt.ports[p_main.to_u64()].current_level, 1.0f32, 0.00001f32)
+
+    assert rt.port_start(p_muted) == ps3_core.CELL_OK
+    assert rt.port_start(p_main) == ps3_core.CELL_OK
+
+    let loud_frame: [f32; 2] = [0.8f32, -0.8f32]
+    write_be_f32_block(mut vm, rt.ports[p_muted.to_u64()].port_addr, 0u64, 2u64, loud_frame)
+    write_be_f32_block(mut vm, rt.ports[p_main.to_u64()].port_addr, 0u64, 2u64, loud_frame)
+
+    // Smooth gain ramp while running: 1.0 -> 0.5 across block 0
+    assert rt.set_port_level(p_main, 0.5f32) == ps3_core.CELL_OK
+    let _ = rt.mix_block(mut vm)
+    let ramped = rt.ring.drain_all()
+    let expected_first = 0.8f32 * (1.0f32 - 0.5f32 / 256.0f32)
+    let expected_last = 0.8f32 * 0.5f32
+    assert approx_eq(ramped[0], expected_first, 0.0005f32)
+    assert approx_eq(ramped[510], expected_last, 0.0005f32)
+
+    // Next block stays steady at 0.5.
+    write_be_f32_block(mut vm, rt.ports[p_main.to_u64()].port_addr, 1u64, 2u64, loud_frame)
+    let _ = rt.mix_block(mut vm)
+    let steady = rt.ring.drain_all()
+    assert approx_eq(steady[0], 0.4f32, 0.0001f32)
+    assert approx_eq(steady[1], -0.4f32, 0.0001f32)
+
+    // Hard clipping + NaN sanitization
+    assert rt.set_port_level_immediate(p_main, 1.0f32) == ps3_core.CELL_OK
+    let clip_frame: [f32; 2] = [2.5f32, -3.0f32]
+    write_be_f32_block(mut vm, rt.ports[p_main.to_u64()].port_addr, 2u64, 2u64, clip_frame)
+    vm.write_u32(rt.ports[p_main.to_u64()].port_addr + 2u32 * 256u32 * 8u32, 0x7FC00000u32) // NaN on sample 0 L
+    let _ = rt.mix_block(mut vm)
+    let hc = rt.ring.drain_all()
+    assert approx_eq(hc[0], 0.0f32, 0.00001f32)
+    assert approx_eq(hc[1], -1.0f32, 0.00001f32)
+    assert approx_eq(hc[2], 1.0f32, 0.00001f32)
+    assert rt.stats.clipped_samples == 511u64
+
+    // Soft clipping via tanh
+    rt.set_clip_mode(.SoftClip)
+    write_be_f32_block(mut vm, rt.ports[p_main.to_u64()].port_addr, 3u64, 2u64, clip_frame)
+    let _ = rt.mix_block(mut vm)
+    let sc = rt.ring.drain_all()
+    assert sc[0] > 0.98f32 && sc[0] < 1.0f32
+    assert sc[1] < -0.99f32 && sc[1] > -1.0f32
+    assert approx_eq(sc[0], std.f32.tanh(2.5f32), 0.0001f32)
+}
+
+test "AudioRingBuffer wrap, drop-oldest, drop-newest, peek, and notify queues" {
+    let rb = AudioRingBuffer.new(4u64)
+    assert rb.is_empty()
+    assert rb.free_frames() == 4u64
+    assert rb.push_frame(1.0f32, -1.0f32)
+    assert rb.push_frame(2.0f32, -2.0f32)
+    assert rb.push_frame(3.0f32, -3.0f32)
+    assert rb.push_frame(4.0f32, -4.0f32)
+    assert rb.is_full()
+    // Drop oldest on overflow -> frame 1 evicted, frame 5 kept
+    assert rb.push_frame(5.0f32, -5.0f32)
+    assert rb.dropped_frames == 1u64
+    let peeked = rb.peek_all()
+    assert peeked.len() == 8u64
+    assert approx_eq(peeked[0], 2.0f32, 0.0001f32)
+    assert approx_eq(peeked[6], 5.0f32, 0.0001f32)
+    // Drop newest mode
+    rb.drop_oldest_on_overflow = false
+    assert !rb.push_frame(6.0f32, -6.0f32)
+    assert rb.dropped_frames == 2u64
+    let popped = rb.pop_frames(2u64)
+    assert approx_eq(popped[0], 2.0f32, 0.0001f32)
+    assert approx_eq(popped[2], 3.0f32, 0.0001f32)
+    assert rb.available_frames() == 2u64
+    rb.clear()
+    assert rb.is_empty()
+
+    // Notify event queue integration
+    let vm = ps3_vm.GuestVm.new()
+    let rt = AudioRuntime.new_headless(4096u64)
+    assert rt.init() == ps3_core.CELL_OK
+    assert rt.create_notify_event_queue(mut vm, 0x700u32, 0x708u32) == ps3_core.CELL_OK
+    let qid = vm.read_u32(0x700u32)
+    let key = vm.read_u64(0x708u32)
+    assert qid > 0u32
+    assert rt.is_notify_key(key)
+    assert !rt.is_notify_key(0u64)
+
+    for _i in 0u64..10u64 {
+        let _ = rt.mix_block(mut vm)
+    }
+    // Capacity is 8 -> 2 events dropped
+    assert rt.pending_notify_events(key) == 8u64
+    assert rt.notify_queues[0].dropped_events == 2u64
+    let ev_opt = rt.poll_notify_event_by_id(qid)
+    assert ev_opt is .Some(ev) && ev.source == key && ev.data1 == CELL_AUDIO_EVENT_MIX
+    assert rt.pending_notify_events(key) == 7u64
+    assert rt.remove_notify_event_queue(key) == ps3_core.CELL_OK
+    assert !rt.is_notify_key(key)
+    assert rt.set_notify_event_queue(0x9999u64) == ps3_core.CELL_OK
+    assert rt.is_notify_key(0x9999u64)
+}
+
+test "sentinel stall, PLC modes, and WSOLA time stretch" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = AudioRuntime.new_headless(8192u64)
+    assert rt.init() == ps3_core.CELL_OK
+    rt.set_sentinel_enabled(true)
+    rt.set_plc_mode(.BlockRepeat)
+    rt.stall_max = 2u32
+
+    let p0 = match rt.port_open_param(mut vm, AudioPortParam.new(2u64, 8u64, 0u64, 1.0f32)) {
+        .Ok(id) => id,
+        .Err(_) => 99u32,
+    }
+    assert rt.port_start(p0) == ps3_core.CELL_OK
+    let addr = rt.ports[0].port_addr
+
+    // Write a non-zero sine block 0 and consume it (clears to -0.0 sentinel).
+    for s in 0u64..CELL_AUDIO_BLOCK_SAMPLES {
+        let v = std.f32.sin(s.to_f32() * 0.1f32) * 0.5f32
+        vm.write_f32(addr + (s * 8u64).to_u32(), v)
+        vm.write_f32(addr + (s * 8u64 + 4u64).to_u32(), v)
+    }
+    // Mark block 1 as unwritten sentinel (-0.0f).
+    guest_block_clear(mut vm, addr + (CELL_AUDIO_BLOCK_SAMPLES * 8u64).to_u32(), CELL_AUDIO_BLOCK_SAMPLES * 2u64, true)
+
+    let _ = rt.mix_block(mut vm)
+    assert rt.ports[0].read_index == 1u64
+    assert vm.read_u32(addr) == AUDIO_SENTINEL_NEG_ZERO_BITS
+
+    // Block 1 is sentinel -> stalls read_index and invokes PLC concealment.
+    let _ = rt.mix_block(mut vm)
+    assert rt.ports[0].read_index == 1u64
+    assert rt.stats.stalled_blocks == 1u64
+    assert rt.stats.plc_conceals == 1u64
+
+    // WSOLA stretch: push 8 blocks at low queue level, confirm frames are emitted and stretched.
+    let st = WsolaStretchState.new()
+    st.enabled = true
+    let ring = AudioRingBuffer.new(16384u64)
+    let blk: Vec<f32> = []
+    for s in 0u64..CELL_AUDIO_BLOCK_SAMPLES {
+        let v = std.f32.sin(s.to_f32() * 0.08f32) * 0.4f32
+        blk.push(v)
+        blk.push(v)
+    }
+    for _i in 0u64..10u64 {
+        st.push_block(mut ring, blk.view_of(), 0u64, true)
+    }
+    assert st.steps > 0u64
+    assert st.stretched_steps > 0u64
+    assert ring.available_frames() > 0u64
+}
+
+test "WAV PCM16 and IEEE Float32 encoding headers and sample payloads" {
+    let samples: [f32; 4] = [0.0f32, 1.0f32, -1.0f32, 0.5f32]
+
+    let wav16 = encode_wav_pcm16(samples, 48000u32, 2u16)
+    let b16 = wav16.view_of()
+    assert b16.len() == 52u64
+    assert b16[0] == 82u8 && b16[1] == 73u8 && b16[2] == 70u8 && b16[3] == 70u8 // "RIFF"
+    assert ps3_core.read_le_u32(b16, 4u64) == 44u32
+    assert b16[8] == 87u8 && b16[9] == 65u8 && b16[10] == 86u8 && b16[11] == 69u8 // "WAVE"
+    assert ps3_core.read_le_u32(b16, 16u64) == 16u32
+    assert ps3_core.read_le_u16(b16, 20u64) == 1u16 // PCM
+    assert ps3_core.read_le_u16(b16, 22u64) == 2u16 // stereo
+    assert ps3_core.read_le_u32(b16, 24u64) == 48000u32
+    assert ps3_core.read_le_u32(b16, 28u64) == 192000u32
+    assert ps3_core.read_le_u16(b16, 32u64) == 4u16
+    assert ps3_core.read_le_u16(b16, 34u64) == 16u16
+    assert b16[36] == 100u8 && b16[37] == 97u8 && b16[38] == 116u8 && b16[39] == 97u8 // "data"
+    assert ps3_core.read_le_u32(b16, 40u64) == 8u32
+    assert ps3_core.read_le_u16(b16, 44u64).to_i16() == 0i16
+    assert ps3_core.read_le_u16(b16, 46u64).to_i16() == 32767i16
+    assert ps3_core.read_le_u16(b16, 48u64).to_i16() == -32768i16
+    assert ps3_core.read_le_u16(b16, 50u64).to_i16() == 16384i16
+
+    let wav32 = encode_wav_f32(samples, 48000u32, 2u16)
+    let b32 = wav32.view_of()
+    assert b32.len() == 60u64
+    assert ps3_core.read_le_u32(b32, 4u64) == 52u32
+    assert ps3_core.read_le_u16(b32, 20u64) == 3u16 // IEEE float
+    assert ps3_core.read_le_u32(b32, 28u64) == 384000u32
+    assert ps3_core.read_le_u16(b32, 32u64) == 8u16
+    assert ps3_core.read_le_u16(b32, 34u64) == 32u16
+    assert ps3_core.read_le_u32(b32, 40u64) == 16u32
+    assert std.f32.from_bits(ps3_core.read_le_u32(b32, 44u64)) == 0.0f32
+    assert std.f32.from_bits(ps3_core.read_le_u32(b32, 48u64)) == 1.0f32
+    assert std.f32.from_bits(ps3_core.read_le_u32(b32, 52u64)) == -1.0f32
+    assert std.f32.from_bits(ps3_core.read_le_u32(b32, 56u64)) == 0.5f32
+}
+
+test "write_wav_pcm16 and write_wav_f32 roundtrip on filesystem" {
+    provide { std.sys.SystemFs } {
+        let p16 = "/tmp/blood_ps3_audio_test_pcm16.wav"
+        let p32 = "/tmp/blood_ps3_audio_test_f32.wav"
+        let samples: [f32; 4] = [0.25f32, -0.25f32, 0.5f32, -0.5f32]
+        assert (try write_wav_pcm16(p16, samples, 48000u32, 2u16)).is_ok()
+        assert (try write_wav_f32(p32, samples, 48000u32, 2u16)).is_ok()
+
+        let read16 = (try std.sys.Fs.read(p16)).ok() ?? []
+        let read32 = (try std.sys.Fs.read(p32)).ok() ?? []
+        assert read16.len() == 52u64
+        assert read32.len() == 60u64
+        assert ps3_core.read_le_u16(read16.view_of(), 20u64) == 1u16
+        assert ps3_core.read_le_u16(read32.view_of(), 20u64) == 3u16
+        let _ = try std.sys.Fs.remove(p16)
+        let _ = try std.sys.Fs.remove(p32)
+    }
+}
+
+test "cellMic lifecycle: unattached stubs and virtual microphone capture" {
+    let vm = ps3_vm.GuestVm.new()
+    let mic = MicState.new()
+
+    assert mic.open(0i32, CELL_MIC_SAMPLE_RATE_48000) == CELL_MIC_ERROR_NOT_INITIALIZED
+    assert mic.set_notify_callback(0x1000u32, 0x2000u32) == CELL_MIC_ERROR_NOT_INITIALIZED
+
+    assert mic.init() == ps3_core.CELL_OK
+    assert mic.init() == CELL_MIC_ERROR_ALREADY_INITIALIZED
+    assert mic.is_attached(0i32) == 0i32
+    assert mic.is_open(0i32) == 0i32
+    assert mic.open(0i32, CELL_MIC_SAMPLE_RATE_48000) == CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    assert mic.open(9i32, CELL_MIC_SAMPLE_RATE_48000) == CELL_MIC_ERROR_INVALID_ARGUMENT
+    assert mic.start(0i32) == CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    assert mic.close(0i32) == ps3_core.CELL_OK
+    assert mic.stop(0i32) == ps3_core.CELL_OK
+    assert mic.read(mut vm, 0i32, 0x800u32, 16u32, 0x820u32) == CELL_MIC_ERROR_DEVICE_NOT_FOUND
+    assert vm.read_u32(0x820u32) == 0u32
+    assert mic.get_type(mut vm, 0i32, 0x824u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x824u32) == CELL_MIC_TYPE_UNKNOWN.to_u32()
+    assert mic.get_signal_state(mut vm, 0i32, 0x828u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x828u32) == 0u32
+    assert mic.get_device_guid(mut vm, 0i32, 0x830u32) == ps3_core.CELL_OK
+    assert vm.read_u64(0x830u32) == 0u64
+    assert mic.set_notify_callback(0x1234u32, 0x5678u32) == ps3_core.CELL_OK
+    assert mic.set_signal_attr(0i32, 1u32, 42u32) == ps3_core.CELL_OK
+
+    // Virtual device attach/open/start/read/stop/close/detach
+    assert mic.attach_virtual_device(0i32, CELL_MIC_TYPE_USBAUDIO, CELL_MIC_SAMPLE_RATE_16000, 1u32, 0xCAFEBABE00112233u64) == ps3_core.CELL_OK
+    assert mic.is_attached(0i32) == 1i32
+    assert mic.start(0i32) == CELL_MIC_ERROR_NOT_OPEN
+    assert mic.open(0i32, CELL_MIC_SAMPLE_RATE_16000) == ps3_core.CELL_OK
+    assert mic.is_open(0i32) == 1i32
+    assert mic.open(0i32, CELL_MIC_SAMPLE_RATE_16000) == CELL_MIC_ERROR_BUSY
+    assert mic.read(mut vm, 0i32, 0x800u32, 4u32, 0x820u32) == CELL_MIC_ERROR_NOT_STARTED
+    assert mic.start(0i32) == ps3_core.CELL_OK
+
+    let pcm: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+    assert mic.feed_capture_bytes(0i32, pcm) == ps3_core.CELL_OK
+    assert mic.read(mut vm, 0i32, 0x800u32, 8u32, 0x820u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x820u32) == 4u32
+    assert vm.read_u8(0x800u32) == 0x11u8 && vm.read_u8(0x803u32) == 0x44u8
+    assert mic.get_device_attr(mut vm, 0i32, 0x840u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x840u32) == CELL_MIC_SAMPLE_RATE_16000
+    assert vm.read_u32(0x844u32) == 1u32
+    assert mic.get_device_guid(mut vm, 0i32, 0x830u32) == ps3_core.CELL_OK
+    assert vm.read_u64(0x830u32) == 0xCAFEBABE00112233u64
+    assert mic.stop(0i32) == ps3_core.CELL_OK
+    assert mic.close(0i32) == ps3_core.CELL_OK
+    assert mic.detach_virtual_device(0i32) == ps3_core.CELL_OK
+    assert mic.end() == ps3_core.CELL_OK
+}
+
+test "cellVoice lifecycle: 16 ports, connect, info roundtrip, bitstream stubs" {
+    let vm = ps3_vm.GuestVm.new()
+    let vs = VoiceState.new()
+
+    assert vs.start() == CELL_VOICE_ERROR_NOT_INITIALIZED
+    assert vs.create_port(mut vm, 0x900u32, 0x940u32) == CELL_VOICE_ERROR_NOT_INITIALIZED
+
+    vm.write_u32(0x8E0u32, 1u32) // appType
+    vm.write_u32(0x8E8u32, 100u32) // version
+    assert vs.init(vm, 0x8E0u32) == ps3_core.CELL_OK
+    assert vs.init(vm, 0x8E0u32) == CELL_VOICE_ERROR_ALREADY_INITIALIZED
+
+    // Populate a VoicePortParam at 0x900
+    vm.write_u32(0x900u32, CELL_VOICE_PORT_IN_MIC)
+    vm.write_u32(0x904u32, 256u32)
+    vm.write_u32(0x908u32, CELL_VOICE_BITRATE_14400)
+    vm.write_u32(0x90Cu32, 16000u32)
+    vm.write_u32(0x910u32, 100u32)
+
+    for i in 0u64..CELL_VOICE_PORT_MAX {
+        assert vs.create_port(mut vm, 0x900u32, 0x940u32) == ps3_core.CELL_OK
+        assert vm.read_u32(0x940u32) == i.to_u32()
+    }
+    assert vs.create_port(mut vm, 0x900u32, 0x940u32) == CELL_VOICE_ERROR_OUT_OF_MEMORY
+
+    assert vs.get_port_info(mut vm, 0u32, 0x960u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x960u32) == CELL_VOICE_PORT_IN_MIC
+    assert vm.read_u32(0x964u32) == 256u32
+    assert vm.read_u32(0x968u32) == CELL_VOICE_BITRATE_14400
+    assert vm.read_u32(0x96Cu32) == 16000u32
+    assert vm.read_u32(0x970u32) == 100u32
+
+    assert vs.connect_iport_to_oport(0u32, 1u32) == ps3_core.CELL_OK
+    assert vs.ports[0].connected_ports.len() == 1u64
+    assert vs.disconnect_iport_from_oport(0u32, 1u32) == ps3_core.CELL_OK
+    assert vs.ports[0].connected_ports.len() == 0u64
+
+    assert vs.start() == ps3_core.CELL_OK
+    assert vs.started
+    assert vs.set_notify_event_type(0x05u32, 1u32) == ps3_core.CELL_OK
+    assert vs.notify_event_mask == 0x05u32
+    assert vs.set_mute_flag(0u32, 1u32) == ps3_core.CELL_OK
+    assert vs.ports[0].muted
+    assert vs.set_volume(0u32, 0.75f32) == ps3_core.CELL_OK
+    assert approx_eq(vs.ports[0].gain, 0.75f32, 0.0001f32)
+    assert vs.set_callback(0xABCDu32, 0x1234u32) == ps3_core.CELL_OK
+
+    vm.write_u32(0x980u32, 128u32)
+    assert vs.write_to_iport(mut vm, 0u32, 0xA00u32, 0x980u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x980u32) == 0u32
+    assert vs.discarded_bytes == 128u64
+
+    vm.write_u32(0x984u32, 64u32)
+    assert vs.read_from_oport(mut vm, 1u32, 0xA00u32, 0x984u32) == ps3_core.CELL_OK
+    assert vm.read_u32(0x984u32) == 0u32
+
+    assert vs.stop() == ps3_core.CELL_OK
+    assert !vs.started
+    assert vs.delete_port(0u32) == ps3_core.CELL_OK
+    assert vs.delete_port(0u32) == CELL_VOICE_ERROR_PORT_NOT_FOUND
+    assert vs.end() == ps3_core.CELL_OK
+}
+
+test "PLC ReverseFade/PitchLoop fade-in recovery, sentinel give-up, lag, mute, and ring WAV capture" {
+    // ReverseFade + PitchLoop hole concealment and fade-in recovery
+    let modes: [PlcMode; 2] = [.ReverseFade, .PitchLoop]
+    for mi in 0u64..2u64 {
+        let vm = ps3_vm.GuestVm.new()
+        let rt = AudioRuntime.new_headless(8192u64)
+        assert rt.init() == ps3_core.CELL_OK
+        rt.set_sentinel_enabled(true)
+        rt.set_plc_mode(modes[mi])
+        let p0 = match rt.port_open_param(mut vm, AudioPortParam.new(2u64, 8u64, 0u64, 1.0f32)) {
+            .Ok(id) => id,
+            .Err(_) => 99u32,
+        }
+        assert rt.port_start(p0) == ps3_core.CELL_OK
+        let addr = rt.ports[0].port_addr
+        let stride = (CELL_AUDIO_BLOCK_SAMPLES * 2u64 * 4u64).to_u32()
+
+        // Block 0: non-zero audio; Block 1: sentinel hole; Block 2: recovered audio.
+        let tone: [f32; 2] = [0.4f32, -0.4f32]
+        write_be_f32_block(mut vm, addr, 0u64, 2u64, tone)
+        guest_block_clear(mut vm, addr + stride, CELL_AUDIO_BLOCK_SAMPLES * 2u64, true)
+        write_be_f32_block(mut vm, addr, 2u64, 2u64, tone)
+
+        let _ = rt.mix_block(mut vm)
+        assert rt.ports[0].read_index == 1u64
+
+        // Stall on block 1 triggers concealment
+        let _ = rt.mix_block(mut vm)
+        assert rt.stats.plc_conceals == 1u64
+        assert rt.stats.stalled_blocks == 1u64
+
+        // Now producer delivers block 1 -> triggers fade-in recovery
+        write_be_f32_block(mut vm, addr, 1u64, 2u64, tone)
+        let _ = rt.mix_block(mut vm)
+        assert rt.stats.plc_fadeins == 1u64
+        assert rt.ports[0].read_index == 2u64
+    }
+
+    // Sentinel auto-disable after 3 stall give-ups
+    let vm2 = ps3_vm.GuestVm.new()
+    let rt2 = AudioRuntime.new_headless(8192u64)
+    assert rt2.init() == ps3_core.CELL_OK
+    rt2.set_sentinel_enabled(true)
+    rt2.stall_max = 0u32
+    let p2 = match rt2.port_open_param(mut vm2, AudioPortParam.new(2u64, 8u64, 0u64, 1.0f32)) {
+        .Ok(id) => id,
+        .Err(_) => 99u32,
+    }
+    assert rt2.port_start(p2) == ps3_core.CELL_OK
+    let addr2 = rt2.ports[0].port_addr
+    let tone2: [f32; 2] = [0.25f32, 0.25f32]
+    for g in 0u64..3u64 {
+        let cur = rt2.ports[0].read_index % 8u64
+        let nxt = (cur + 1u64) % 8u64
+        write_be_f32_block(mut vm2, addr2, cur, 2u64, tone2)
+        guest_block_clear(mut vm2, addr2 + (nxt * CELL_AUDIO_BLOCK_SAMPLES * 8u64).to_u32(), CELL_AUDIO_BLOCK_SAMPLES * 2u64, true)
+        let _ = rt2.mix_block(mut vm2)
+        let _ = rt2.mix_block(mut vm2)
+        let _ = g
+    }
+    assert !rt2.sentinel_enabled
+    assert rt2.stats.stall_giveups == 3u64
+    // Scrubbed sentinel slot should now be +0.0f (0u32)
+    assert vm2.read_u32(addr2) == 0u32
+
+    // Consumption lag, mute, personal device, poll_notify_event_by_key, and ring WAV capture
+    let vm3 = ps3_vm.GuestVm.new()
+    let rt3 = AudioRuntime.new_headless(4096u64)
+    assert rt3.init() == ps3_core.CELL_OK
+    assert rt3.set_personal_device(0i32, 2i32) == ps3_core.CELL_OK
+    assert rt3.personal_device[0] == 2i32
+    assert rt3.unset_personal_device(0i32) == ps3_core.CELL_OK
+    assert rt3.personal_device[0] == 0i32
+
+    assert rt3.create_notify_event_queue(mut vm3, 0x710u32, 0x718u32) == ps3_core.CELL_OK
+    let key3 = vm3.read_u64(0x718u32)
+
+    let p3 = match rt3.port_open_param(mut vm3, AudioPortParam.new(2u64, 8u64, 0u64, 1.0f32)) {
+        .Ok(id) => id,
+        .Err(_) => 99u32,
+    }
+    assert rt3.port_start(p3) == ps3_core.CELL_OK
+    rt3.set_lag_blocks(1u64)
+    // read_index = 0, lag = 1 -> consumes block 7
+    let lag_tone: [f32; 2] = [0.6f32, -0.3f32]
+    write_be_f32_block(mut vm3, rt3.ports[0].port_addr, 7u64, 2u64, lag_tone)
+    let _ = rt3.mix_block(mut vm3)
+    let lag_out = rt3.ring.peek_all()
+    assert approx_eq(lag_out[0], 0.6f32, 0.0001f32)
+    assert approx_eq(lag_out[1], -0.3f32, 0.0001f32)
+    assert rt3.poll_notify_event_by_key(key3) is .Some(ev) && ev.source == key3
+
+    // Muted block outputs silence
+    rt3.set_muted(true)
+    rt3.set_lag_blocks(0u64)
+    write_be_f32_block(mut vm3, rt3.ports[0].port_addr, 1u64, 2u64, lag_tone)
+    rt3.ring.clear()
+    let _ = rt3.mix_block(mut vm3)
+    let muted_out = rt3.ring.peek_all()
+    assert muted_out[0] == 0.0f32 && muted_out[1] == 0.0f32
+
+    provide { std.sys.SystemFs } {
+        let wp16 = "/tmp/blood_ps3_audio_ring_16.wav"
+        let wp32 = "/tmp/blood_ps3_audio_ring_32.wav"
+        assert (try rt3.write_ring_wav_pcm16(wp16)).is_ok()
+        assert (try rt3.write_ring_wav_f32(wp32)).is_ok()
+        let d16 = (try std.sys.Fs.read(wp16)).ok() ?? []
+        let d32 = (try std.sys.Fs.read(wp32)).ok() ?? []
+        assert d16.len() == 44u64 + CELL_AUDIO_BLOCK_SAMPLES * 2u64 * 2u64
+        assert d32.len() == 44u64 + CELL_AUDIO_BLOCK_SAMPLES * 2u64 * 4u64
+        let _ = try std.sys.Fs.remove(wp16)
+        let _ = try std.sys.Fs.remove(wp32)
+    }
+}
+
+// ============================================================================
+// SIMD (f32x4) Zero-Alloc Budget & Numerical Accuracy Tests
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_audio_dsp(
+    mut out: [f32],
+    mut ramp_dst: [f32],
+    mut dm_out: [f32],
+    p0: [f32], p1: [f32], p2: [f32], p3: [f32],
+    p4: [f32], p5: [f32], p6: [f32], p7: [f32],
+    src_8ch: [f32],
+    mut rb: AudioRingBuffer,
+    mut pop_buf: [f32],
+) -> (u64, u64) {
+    let clipped = mix_8port_block_f32x4(
+        mut out,
+        p0, 0.25f32,
+        p1, 0.20f32,
+        p2, 0.15f32,
+        p3, 0.10f32,
+        p4, 0.10f32,
+        p5, 0.10f32,
+        p6, 0.05f32,
+        p7, 0.05f32,
+    )
+    mix_add_scaled_f32x4(mut ramp_dst, p0, 0.5f32)
+    apply_stereo_gain_ramp_f32x4(mut ramp_dst, p1, 1.0f32, 0.25f32)
+    downmix_8ch_block_f32x4(mut dm_out, src_8ch, 16u64, .Itu71, 0.75f32)
+    let _ = clamp_hard_f32x4(mut dm_out)
+    let _ = rb.push_interleaved(out)
+    let _ = rb.push_interleaved(out)
+    let popped = rb.pop_into(mut pop_buf)
+    (clipped, popped)
+}
+
+test "SIMD f32x4 zero-alloc budget and ring buffer 2-segment wrap" {
+    // Odd length (13 frames = 26 floats) exercises both SIMD 4-float body and scalar tail!
+    let n: u64 = 26u64
+    let p0: [f32; 26] = [0.2f32; 26]
+    let p1: [f32; 26] = [0.3f32; 26]
+    let p2: [f32; 26] = [-0.4f32; 26]
+    let p3: [f32; 26] = [0.5f32; 26]
+    let p4: [f32; 26] = [0.6f32; 26]
+    let p5: [f32; 26] = [-0.7f32; 26]
+    let p6: [f32; 26] = [0.8f32; 26]
+    let p7: [f32; 26] = [0.9f32; 26]
+    let out: [f32; 26] = [0.0f32; 26]
+    let ramp_dst: [f32; 26] = [0.0f32; 26]
+    let dm_out: [f32; 32] = [0.0f32; 32]
+    let src_8ch: [f32; 128] = [0.1f32; 128]
+    let pop_buf: [f32; 26] = [0.0f32; 26]
+    let rb = AudioRingBuffer.new(16u64)
+
+    // Pre-advance write_pos so push_interleaved forces a 2-segment wrap across cap=16.
+    let _ = rb.push_frame(9.0f32, -9.0f32)
+    let _ = rb.push_frame(8.0f32, -8.0f32)
+    let _ = rb.push_frame(7.0f32, -7.0f32)
+    let _ = rb.pop_into(mut pop_buf[0u64..6u64])
+
+    // Zero heap allocations verified by @budget(max_heap_allocs: 0)!
+    let (clipped, popped) = run_zero_alloc_audio_dsp(
+        mut out,
+        mut ramp_dst,
+        mut dm_out,
+        p0, p1, p2, p3, p4, p5, p6, p7,
+        src_8ch,
+        mut rb,
+        mut pop_buf,
+    )
+    assert clipped == 0u64
+    assert popped == 13u64
+
+    // Expected sum: 0.2*0.25 + 0.3*0.20 - 0.4*0.15 + 0.5*0.10 + 0.6*0.10 - 0.7*0.10 + 0.8*0.05 + 0.9*0.05
+    let expected_mix: f32 = 0.2f32 * 0.25f32 + 0.3f32 * 0.20f32 - 0.4f32 * 0.15f32 + 0.5f32 * 0.10f32
+        + 0.6f32 * 0.10f32 - 0.7f32 * 0.10f32 + 0.8f32 * 0.05f32 + 0.9f32 * 0.05f32
+    for i in 0u64..n {
+        assert approx_eq(out[i], expected_mix, 0.000001f32)
+        assert approx_eq(pop_buf[i], expected_mix, 0.000001f32)
+    }
+    assert rb.dropped_frames == 10u64
+    assert rb.available_frames() == 3u64
+}
+
+test "SIMD f32x4 numerical accuracy: clamping, NaN/Inf, ramp, 8ch downmix, ring overflow" {
+    // 1. Finite, >1, <-1, NaN, +Inf, -Inf, -0.0 in clamp_hard_f32x4 (both SIMD & tail lanes)
+    let vals: [f32; 7] = [0.5f32, 2.5f32, -3.5f32, std.f32.from_bits(0x7FC00000u32), std.f32.from_bits(0x7F800000u32), std.f32.from_bits(0xFF800000u32), -2.0f32]
+    let clipped = clamp_hard_f32x4(mut vals)
+    assert clipped == 3u64
+    assert approx_eq(vals[0], 0.5f32, 0.0f32)
+    assert approx_eq(vals[1], 1.0f32, 0.0f32)
+    assert approx_eq(vals[2], -1.0f32, 0.0f32)
+    assert vals[3] == 0.0f32
+    assert vals[4] == 0.0f32
+    assert vals[5] == 0.0f32
+    assert approx_eq(vals[6], -1.0f32, 0.0f32)
+
+    // Verify 0.0 vs -0.0 preservation
+    let zeros: [f32; 4] = [0.0f32, -0.0f32, 0.25f32, -0.25f32]
+    assert clamp_hard_f32x4(mut zeros) == 0u64
+    assert std.f32.to_bits(zeros[0]) == 0x00000000u32
+    assert std.f32.to_bits(zeros[1]) == 0x80000000u32
+
+    // 2. apply_gain_clamp_f32x4 accuracy (with odd tail)
+    let src: [f32; 6] = [0.5f32, -0.5f32, 1.5f32, -1.5f32, 0.25f32, -2.0f32]
+    let dst: [f32; 6] = [0.0f32; 6]
+    let c2 = apply_gain_clamp_f32x4(mut dst, src, 0.8f32)
+    assert c2 == 3u64
+    assert approx_eq(dst[0], 0.4f32, 0.000001f32)
+    assert approx_eq(dst[1], -0.4f32, 0.000001f32)
+    assert approx_eq(dst[2], 1.0f32, 0.0f32)
+    assert approx_eq(dst[3], -1.0f32, 0.0f32)
+    assert approx_eq(dst[4], 0.2f32, 0.000001f32)
+    assert approx_eq(dst[5], -1.0f32, 0.0f32)
+
+    // 3. apply_stereo_gain_ramp_f32x4 matches scalar formula across odd frame count
+    let rsrc: [f32; 10] = [1.0f32; 10]
+    let rdst: [f32; 10] = [0.0f32; 10]
+    apply_stereo_gain_ramp_f32x4(mut rdst, rsrc, 1.0f32, 0.0f32)
+    for f in 0u64..5u64 {
+        let exp = 1.0f32 + (0.0f32 - 1.0f32) * ((f + 1u64).to_f32() / 5.0f32)
+        assert approx_eq(rdst[f * 2u64], exp, 0.000001f32)
+        assert approx_eq(rdst[f * 2u64 + 1u64], exp, 0.000001f32)
+    }
+
+    // 4. downmix_8ch_block_f32x4 matches scalar downmix_8ch_frame for both profiles & odd frame count
+    let in8: [f32; 24] = [
+        0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32, 0.7f32, 0.8f32,
+        -0.2f32, 0.1f32, 0.25f32, -0.1f32, 0.3f32, -0.3f32, 0.15f32, 0.05f32,
+        0.4f32, -0.4f32, 0.2f32, 0.1f32, -0.1f32, 0.2f32, 0.3f32, -0.3f32,
+    ]
+    let dm_itu: [f32; 6] = [0.0f32; 6]
+    downmix_8ch_block_f32x4(mut dm_itu, in8, 3u64, .Itu71, 0.5f32)
+    for f in 0u64..3u64 {
+        let b = f * 8u64
+        let (el, er) = downmix_8ch_frame(in8[b], in8[b + 1u64], in8[b + 2u64], in8[b + 3u64], in8[b + 4u64], in8[b + 5u64], in8[b + 6u64], in8[b + 7u64], .Itu71)
+        assert approx_eq(dm_itu[f * 2u64], el * 0.5f32, 0.000001f32)
+        assert approx_eq(dm_itu[f * 2u64 + 1u64], er * 0.5f32, 0.000001f32)
+    }
+
+    // 5. Ring buffer 2-segment push/pop/peek with frames > cap and drop-newest mode
+    let rb = AudioRingBuffer.new(4u64)
+    let big: [f32; 12] = [1.0f32, -1.0f32, 2.0f32, -2.0f32, 3.0f32, -3.0f32, 4.0f32, -4.0f32, 5.0f32, -5.0f32, 6.0f32, -6.0f32]
+    assert rb.push_interleaved(big) == 6u64
+    assert rb.available_frames() == 4u64
+    assert rb.dropped_frames == 2u64
+    let pk: [f32; 8] = [0.0f32; 8]
+    assert rb.peek_into(mut pk) == 4u64
+    assert approx_eq(pk[0], 3.0f32, 0.0f32)
+    assert approx_eq(pk[6], 6.0f32, 0.0f32)
+    let popped = rb.pop_frames(2u64)
+    assert popped.len() == 4u64
+    assert approx_eq(popped[0], 3.0f32, 0.0f32)
+    assert approx_eq(popped[2], 4.0f32, 0.0f32)
+    // Now drop-newest mode across wrap boundary
+    rb.drop_oldest_on_overflow = false
+    let more: [f32; 8] = [7.0f32, -7.0f32, 8.0f32, -8.0f32, 9.0f32, -9.0f32, 10.0f32, -10.0f32]
+    assert rb.push_interleaved(more) == 2u64
+    assert rb.dropped_frames == 4u64
+    let all = rb.drain_all()
+    assert all.len() == 8u64
+    assert approx_eq(all[0], 5.0f32, 0.0f32)
+    assert approx_eq(all[2], 6.0f32, 0.0f32)
+    assert approx_eq(all[4], 7.0f32, 0.0f32)
+    assert approx_eq(all[6], 8.0f32, 0.0f32)
+}

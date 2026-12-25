@@ -1,0 +1,885 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Comprehensive Pure-Blood Codec HLE Test Suite
+// ============================================================================
+
+// Helper: build a synthetic RIFF/WAVE/AT3+ buffer with fmt(0xFFFE+GUID), fact, optional smpl, data
+@overflow(wrap)
+priv fn build_synthetic_at3p(frames: u32, channels: u16, block_align: u16, total_samples: u32, off1: u32, with_loop: bool, loop_start: u32, loop_end: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let data_bytes = frames * block_align.to_u32()
+    // RIFF header (size patched at end)
+    b.push_str("RIFF")
+    b.push_u32_le(0u32)
+    b.push_str("WAVE")
+    // fmt chunk (40-byte WAVEFORMATEXTENSIBLE)
+    b.push_str("fmt ")
+    b.push_u32_le(40u32)
+    b.push_u16_le(0xFFFEu16)
+    b.push_u16_le(channels)
+    b.push_u32_le(48000u32)
+    b.push_u32_le(block_align.to_u32() * 48000u32 / 2048u32)
+    b.push_u16_le(block_align)
+    b.push_u16_le(0u16)
+    b.push_u16_le(22u16) // cbSize
+    b.push_u16_le(2048u16)
+    b.push_u32_le(3u32)
+    b.push_bytes(at3p_subformat_guid())
+    // fact chunk (12 bytes)
+    b.push_str("fact")
+    b.push_u32_le(12u32)
+    b.push_u32_le(total_samples)
+    b.push_u32_le(off1)
+    b.push_u32_le(off1)
+    // Optional smpl chunk (60 bytes)
+    if with_loop {
+        b.push_str("smpl")
+        b.push_u32_le(60u32)
+        for _i in 0u32..7u32 { b.push_u32_le(0u32) }
+        b.push_u32_le(1u32) // numSampleLoops
+        b.push_u32_le(0u32) // samplerData
+        b.push_u32_le(0u32) // cuePointID
+        b.push_u32_le(0u32) // type
+        b.push_u32_le(loop_start)
+        b.push_u32_le(loop_end)
+        b.push_u32_le(0u32)
+        b.push_u32_le(0u32)
+    }
+    // data chunk with deterministic non-zero coded packet bytes
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for fi in 0u32..frames {
+        for bi in 0u32..block_align.to_u32() {
+            let v: u8 = ((fi * 37u32 + bi * 13u32 + 0x5Au32) & 0xFFu32).to_u8()
+            b.push_byte(v)
+        }
+    }
+    let total_len = b.len().to_u32()
+    b.put_u32_le(4u64, total_len - 8u32)
+    b.into_vec()
+}
+
+// Helper: build a synthetic plain ATRAC3 (0x0270) RIFF file
+@overflow(wrap)
+priv fn build_synthetic_at3(frames: u32, block_align: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let data_bytes = frames * block_align.to_u32()
+    b.push_str("RIFF")
+    b.push_u32_le(0u32)
+    b.push_str("WAVE")
+    b.push_str("fmt ")
+    b.push_u32_le(26u32)
+    b.push_u16_le(0x0270u16)
+    b.push_u16_le(2u16)
+    b.push_u32_le(44100u32)
+    b.push_u32_le(block_align.to_u32() * 44100u32 / 1024u32)
+    b.push_u16_le(block_align)
+    b.push_u16_le(0u16)
+    b.push_u16_le(8u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(0u32)
+    b.push_u16_le(1u16) // joint stereo
+    b.push_str("data")
+    b.push_u32_le(data_bytes)
+    for fi in 0u32..frames {
+        for bi in 0u32..block_align.to_u32() {
+            b.push_byte(((fi * 17u32 + bi * 29u32 + 11u32) & 0xFFu32).to_u8())
+        }
+    }
+    b.put_u32_le(4u64, b.len().to_u32() - 8u32)
+    b.into_vec()
+}
+
+// Helper: encode a 5-byte MPEG-PS PTS field
+@overflow(wrap)
+priv fn write_mpeg_pts(mut b: std.bytes.Bytes, prefix: u8, pts: u64) {
+    b.push_byte((prefix << 4u8) | (((pts >> 30u64) & 7u64).to_u8() << 1u8) | 1u8)
+    b.push_byte(((pts >> 22u64) & 0xFFu64).to_u8())
+    b.push_byte((((pts >> 15u64) & 0x7Fu64).to_u8() << 1u8) | 1u8)
+    b.push_byte(((pts >> 7u64) & 0xFFu64).to_u8())
+    b.push_byte(((pts & 0x7Fu64).to_u8() << 1u8) | 1u8)
+}
+
+// ============================================================================
+// 1. Port of test_adec_abi.c + Codec Error Code ABI Checks
+// ============================================================================
+
+test "cellAdec ABI constants match firmware (test_adec_abi.c)" {
+    assert CELL_ADEC_ERROR_EMPTY.to_u32() == 0x80610005u32
+    assert CELL_ADEC_ERROR_FATAL.to_u32() == 0x80610001u32
+    assert CELL_ADEC_ERROR_SEQ.to_u32() == 0x80610002u32
+    assert CELL_ADEC_ERROR_ARG.to_u32() == 0x80610003u32
+    assert CELL_ADEC_ERROR_BUSY.to_u32() == 0x80610004u32
+
+    // Nothing in the invented 0x806102xx range
+    assert (CELL_ADEC_ERROR_ARG.to_u32() & 0xFF00u32) == 0u32
+    assert (CELL_ADEC_ERROR_EMPTY.to_u32() & 0xFF00u32) == 0u32
+
+    // Message types: PCMOUT==1, ERROR==2, SEQDONE==3
+    assert CELL_ADEC_MSG_TYPE_AUDONE == 0u32
+    assert CELL_ADEC_MSG_TYPE_PCMOUT == 1u32
+    assert CELL_ADEC_MSG_TYPE_ERROR == 2u32
+    assert CELL_ADEC_MSG_TYPE_SEQDONE == 3u32
+
+    // Verify module error codes across subsystem
+    assert CELL_VDEC_ERROR_ARG.to_u32() == 0x80610101u32
+    assert CELL_DMUX_ERROR_ARG.to_u32() == 0x80610201u32
+    assert CELL_ATRAC_ERROR_ALLDATA_WAS_DECODED.to_u32() == 0x80610331u32
+    assert CELL_PAMF_ERROR_INVALID_HEADER.to_u32() == 0x80610302u32
+    assert CELL_SAIL_ERROR_INVALID_ARGUMENT.to_u32() == 0x80610703u32
+    assert CELL_VDEC_DIVX_ERROR_INVALID_ARGUMENT.to_u32() == 0x80610D03u32
+    assert CELL_JPGENC_ERROR_INVALID_ARGUMENT.to_u32() == 0x80611102u32
+    assert CELL_PNGDEC_ERROR_HEADER.to_u32() == 0x80611201u32
+    assert CELL_JPGDEC_ERROR_HEADER.to_u32() == 0x80611301u32
+    assert CELL_GIFDEC_ERROR_HEADER.to_u32() == 0x80611401u32
+    assert CELL_ADEC_ATRAC3P_ERROR_INVALID_ARGUMENT.to_u32() == 0x80612103u32
+    assert CELL_ADEC_CELP8_ERROR_INVALID_ARGUMENT.to_u32() == 0x80612203u32
+}
+
+// ============================================================================
+// 2. PNG Codec Tests (All 5 Filters, Adaptive, Color Types, Indexed, HLE)
+// ============================================================================
+
+test "PNG encode/decode roundtrip across all 5 filters + adaptive" {
+    let w: u32 = 8u32
+    let h: u32 = 6u32
+    let rgba = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            rgba.push(((x * 31u32 + y * 17u32) & 0xFFu32).to_u8())
+            rgba.push(((x * 13u32 + y * 43u32 + 50u32) & 0xFFu32).to_u8())
+            rgba.push(((x * 59u32 + y * 7u32 + 120u32) & 0xFFu32).to_u8())
+            rgba.push(((x * 23u32 + 180u32) & 0xFFu32).to_u8())
+        }
+    }
+    let src_v = rgba.view_of()
+
+    // Test None(0), Sub(1), Up(2), Average(3), Paeth(4), Adaptive(5)
+    for filt in 0u8..=5u8 {
+        let enc = png_encode(src_v, w, h, PNG_COLOR_RGBA, 6u8, filt)
+        let .Ok(png_bytes) = enc else {
+            assert false
+            return
+        }
+        let dec = png_decode(png_bytes.view_of(), 4u32)
+        let .Ok(img) = dec else {
+            assert false
+            return
+        }
+        assert img.header.width == w
+        assert img.header.height == h
+        assert img.header.color_type == PNG_COLOR_RGBA
+        assert img.pixels.len() == rgba.len()
+        for i in 0u64..rgba.len() {
+            assert img.pixels[i] == rgba[i]
+        }
+    }
+}
+
+test "PNG grayscale, RGB, gray-alpha, indexed PLTE+tRNS, and CRC check" {
+    // Grayscale 4x4
+    let g: [u8; 16] = [0u8, 16u8, 32u8, 48u8, 64u8, 80u8, 96u8, 112u8, 128u8, 144u8, 160u8, 176u8, 192u8, 208u8, 224u8, 255u8]
+    let .Ok(g_png) = png_encode(g, 4u32, 4u32, PNG_COLOR_GRAY, 6u8, PNG_FILTER_PAETH) else { assert false; return }
+    let .Ok(g_dec) = png_decode(g_png.view_of(), 1u32) else { assert false; return }
+    assert g_dec.pixels.len() == 16u64
+    for i in 0u64..16u64 { assert g_dec.pixels[i] == g[i] }
+
+    // RGB 3x2
+    let rgb: [u8; 18] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 255u8]
+    let .Ok(rgb_png) = png_encode(rgb, 3u32, 2u32, PNG_COLOR_RGB, 6u8, PNG_FILTER_AVERAGE) else { assert false; return }
+    let .Ok(rgb_dec) = png_decode(rgb_png.view_of(), 3u32) else { assert false; return }
+    for i in 0u64..18u64 { assert rgb_dec.pixels[i] == rgb[i] }
+
+    // Gray+Alpha 2x2
+    let ga: [u8; 8] = [10u8, 255u8, 80u8, 128u8, 150u8, 64u8, 240u8, 0u8]
+    let .Ok(ga_png) = png_encode(ga, 2u32, 2u32, PNG_COLOR_GRAY_ALPHA, 6u8, PNG_FILTER_SUB) else { assert false; return }
+    let .Ok(ga_dec) = png_decode(ga_png.view_of(), 2u32) else { assert false; return }
+    for i in 0u64..8u64 { assert ga_dec.pixels[i] == ga[i] }
+
+    // Indexed PLTE + tRNS 2x2
+    let idx: [u8; 4] = [0u8, 1u8, 2u8, 0u8]
+    let pal: [u8; 9] = [200u8, 10u8, 20u8, 30u8, 220u8, 40u8, 50u8, 60u8, 250u8]
+    let trns: [u8; 2] = [0u8, 128u8]
+    let .Ok(i_png) = png_encode_indexed(idx, 2u32, 2u32, pal, trns, 6u8, PNG_FILTER_NONE) else { assert false; return }
+    let .Ok(i_dec) = png_decode(i_png.view_of(), 4u32) else { assert false; return }
+    assert i_dec.header.color_type == PNG_COLOR_INDEXED
+    assert i_dec.pixels[0] == 200u8 && i_dec.pixels[3] == 0u8
+    assert i_dec.pixels[4] == 30u8 && i_dec.pixels[5] == 220u8 && i_dec.pixels[7] == 128u8
+    assert i_dec.pixels[8] == 50u8 && i_dec.pixels[10] == 250u8 && i_dec.pixels[11] == 255u8
+
+    // Corrupt a byte inside IDAT and verify CRC-32 rejection
+    let bad = i_png
+    let mid = bad.len() / 2u64
+    bad[mid] = bad[mid] ^ 0xFFu8
+    assert png_decode(bad.view_of(), 4u32) is .Err(_)
+}
+
+test "cellPngEnc & cellPngDec GuestVm HLE roundtrip with ARGB + pitch" {
+    let vm = ps3_vm.GuestVm.new()
+    let enc_st = PngEncState.new()
+    let dec_st = PngDecState.new()
+
+    let in_px_ea = vm.alloc_main(64u32, 16u32)
+    let param_ea = vm.alloc_main(64u32, 16u32)
+    let handle_ea = vm.alloc_main(16u32, 16u32)
+    let out_info_ea = vm.alloc_main(16u32, 16u32)
+    let png_buf_ea = vm.alloc_main(4096u32, 16u32)
+
+    // 2x2 RGBA pixels
+    let src_rgba: [u8; 16] = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 200u8,
+        0u8, 0u8, 255u8, 128u8,
+        240u8, 230u8, 220u8, 255u8,
+    ]
+    vm.write_bytes(in_px_ea, src_rgba)
+    vm.write_u32(param_ea + 0u32, 2u32)
+    vm.write_u32(param_ea + 4u32, 2u32)
+    vm.write_u32(param_ea + 8u32, CELL_PNGENC_COLOR_SPACE_RGBA)
+    vm.write_u32(param_ea + 12u32, CELL_PNGENC_COMPRESS_DEFAULT)
+
+    assert cell_png_enc_create(mut enc_st, mut vm, param_ea, handle_ea) == ps3_core.CELL_OK
+    let eh = vm.read_u32(handle_ea)
+    assert cell_png_enc_encode(enc_st, mut vm, eh, in_px_ea, out_info_ea, png_buf_ea, 4096u32) == ps3_core.CELL_OK
+    let png_ptr = vm.read_u32(out_info_ea + 0u32)
+    let png_len = vm.read_u32(out_info_ea + 4u32)
+    assert png_ptr == png_buf_ea && png_len > 33u32
+    assert cell_png_enc_destroy(mut enc_st, eh) == ps3_core.CELL_OK
+
+    // Decode back via cellPngDec into ARGB with padded pitch = 16 bytes/row
+    let mh_ea = vm.alloc_main(16u32, 16u32)
+    let sh_ea = vm.alloc_main(16u32, 16u32)
+    let src_ea = vm.alloc_main(64u32, 16u32)
+    let info_ea = vm.alloc_main(64u32, 16u32)
+    let in_p_ea = vm.alloc_main(64u32, 16u32)
+    let out_p_ea = vm.alloc_main(64u32, 16u32)
+    let ctrl_ea = vm.alloc_main(16u32, 16u32)
+    let dout_ea = vm.alloc_main(32u32, 16u32)
+    let dst_ea = vm.alloc_main(64u32, 16u32)
+
+    assert cell_png_dec_create(mut dec_st, mut vm, mh_ea, 0u32, 0u32) == ps3_core.CELL_OK
+    let mh = vm.read_u32(mh_ea)
+    vm.write_u32(src_ea + 0u32, CELL_PNGDEC_BUFFER)
+    vm.write_u32(src_ea + 20u32, png_buf_ea)
+    vm.write_u32(src_ea + 24u32, png_len)
+    assert cell_png_dec_open(mut dec_st, mut vm, mh, sh_ea, src_ea, 0u32) == ps3_core.CELL_OK
+    let sh = vm.read_u32(sh_ea)
+    assert cell_png_dec_read_header(mut dec_st, mut vm, mh, sh, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea + 0u32) == 2u32
+    assert vm.read_u32(info_ea + 4u32) == 2u32
+    assert vm.read_u32(info_ea + 12u32) == CELL_PNGDEC_RGBA
+
+    vm.write_u32(in_p_ea + 8u32, CELL_PNGDEC_COLOR_SPACE_ARGB)
+    assert cell_png_dec_set_parameter(mut dec_st, mut vm, mh, sh, in_p_ea, out_p_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(out_p_ea + 0u32) == 8u64
+
+    vm.write_u64(ctrl_ea, 16u64) // padded pitch
+    assert cell_png_dec_decode_data(mut dec_st, mut vm, mh, sh, dst_ea, ctrl_ea, dout_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(dout_ea + 12u32) == CELL_PNGDEC_DEC_STATUS_FINISH
+    // Row 0 pixel 0 in ARGB = (255, 255, 0, 0)
+    assert vm.read_u8(dst_ea + 0u32) == 255u8
+    assert vm.read_u8(dst_ea + 1u32) == 255u8
+    assert vm.read_u8(dst_ea + 2u32) == 0u8
+    assert vm.read_u8(dst_ea + 3u32) == 0u8
+    // Row 1 starts at offset 16 due to pitch: pixel (0,1) ARGB = (128, 0, 0, 255)
+    assert vm.read_u8(dst_ea + 16u32) == 128u8
+    assert vm.read_u8(dst_ea + 19u32) == 255u8
+
+    assert cell_png_dec_close(mut dec_st, mh, sh) == ps3_core.CELL_OK
+    assert cell_png_dec_destroy(mut dec_st, mh) == ps3_core.CELL_OK
+}
+
+// ============================================================================
+// 3. JPEG Baseline Encode/Decode + cellJpgDec / cellJpgEnc HLE Tests
+// ============================================================================
+
+test "JPEG baseline encode/decode roundtrip (RGB & Grayscale)" {
+    let w: u32 = 16u32
+    let h: u32 = 8u32
+    let rgb = Vec.with_capacity<u8>((w * h * 3u32).to_u64())
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if x < 8u32 {
+                rgb.push(220u8)
+                rgb.push(40u8)
+                rgb.push(40u8)
+            } else {
+                rgb.push(30u8)
+                rgb.push(60u8)
+                rgb.push(220u8)
+            }
+        }
+    }
+    let .Ok(jpg_bytes) = jpg_encode(rgb.view_of(), w, h, 3u32, 92u32) else { assert false; return }
+    assert jpg_bytes[0] == 0xFFu8 && jpg_bytes[1] == 0xD8u8
+    assert jpg_bytes[jpg_bytes.len() - 2u64] == 0xFFu8 && jpg_bytes[jpg_bytes.len() - 1u64] == 0xD9u8
+
+    let .Ok(img) = jpg_decode(jpg_bytes.view_of(), 3u32) else { assert false; return }
+    assert img.header.width == w && img.header.height == h
+    // Left half should be clearly reddish, right half clearly bluish
+    let p_left = (2u64 * w.to_u64() + 2u64) * 3u64
+    assert img.pixels[p_left] > 180u8 && img.pixels[p_left + 1u64] < 90u8 && img.pixels[p_left + 2u64] < 90u8
+    let p_right = (2u64 * w.to_u64() + 12u64) * 3u64
+    assert img.pixels[p_right] < 80u8 && img.pixels[p_right + 2u64] > 180u8
+
+    // Grayscale roundtrip via GuestVm HLE
+    let vm = ps3_vm.GuestVm.new()
+    let enc_st = JpgEncState.new()
+    let dec_st = JpgDecState.new()
+    let in_ea = vm.alloc_main(64u32, 16u32)
+    let param_ea = vm.alloc_main(32u32, 16u32)
+    let h_ea = vm.alloc_main(16u32, 16u32)
+    let oi_ea = vm.alloc_main(16u32, 16u32)
+    let jb_ea = vm.alloc_main(4096u32, 16u32)
+    vm.memset(in_ea, 180u8, 64u64)
+    vm.write_u32(param_ea + 0u32, 8u32)
+    vm.write_u32(param_ea + 4u32, 8u32)
+    vm.write_u32(param_ea + 8u32, CELL_JPGENC_COLOR_SPACE_GRAYSCALE)
+    vm.write_u32(param_ea + 12u32, 90u32)
+    assert cell_jpg_enc_create(mut enc_st, mut vm, param_ea, h_ea) == ps3_core.CELL_OK
+    let eh = vm.read_u32(h_ea)
+    assert cell_jpg_enc_encode(enc_st, mut vm, eh, in_ea, oi_ea, jb_ea, 4096u32) == ps3_core.CELL_OK
+    let jlen = vm.read_u32(oi_ea + 4u32)
+    assert jlen > 100u32
+
+    let mh_ea = vm.alloc_main(16u32, 16u32)
+    let sh_ea = vm.alloc_main(16u32, 16u32)
+    let src_ea = vm.alloc_main(1100u32, 16u32)
+    let info_ea = vm.alloc_main(32u32, 16u32)
+    let inp_ea = vm.alloc_main(32u32, 16u32)
+    let outp_ea = vm.alloc_main(64u32, 16u32)
+    let dst_ea = vm.alloc_main(256u32, 16u32)
+    let di_ea = vm.alloc_main(16u32, 16u32)
+
+    assert cell_jpg_dec_create(mut dec_st, mut vm, mh_ea, 0u32, 0u32) == ps3_core.CELL_OK
+    let mh = vm.read_u32(mh_ea)
+    vm.write_u32(src_ea + 0u32, CELL_JPGDEC_BUFFER)
+    vm.write_u64(src_ea + 1048u32, jb_ea.to_u64())
+    vm.write_u32(src_ea + 1056u32, jlen)
+    assert cell_jpg_dec_open(mut dec_st, mut vm, mh, sh_ea, src_ea, 0u32) == ps3_core.CELL_OK
+    let sh = vm.read_u32(sh_ea)
+    assert cell_jpg_dec_read_header(mut dec_st, mut vm, mh, sh, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea + 0u32) == 8u32 && vm.read_u32(info_ea + 4u32) == 8u32
+    vm.write_u32(inp_ea + 8u32, CELL_JPGDEC_GRAYSCALE)
+    vm.write_u32(inp_ea + 12u32, 1u32)
+    assert cell_jpg_dec_set_parameter(mut dec_st, mut vm, mh, sh, inp_ea, outp_ea) == ps3_core.CELL_OK
+    assert cell_jpg_dec_decode_data(dec_st, mut vm, mh, sh, dst_ea, di_ea) == ps3_core.CELL_OK
+    let got_g = vm.read_u8(dst_ea + 10u32)
+    assert got_g >= 175u8 && got_g <= 185u8
+    assert vm.read_u32(di_ea) == CELL_JPGDEC_DEC_STATUS_FINISH
+}
+
+// ============================================================================
+// 4. GIF89a LZW Decode + Transparency + cellGifDec HLE Test
+// ============================================================================
+
+test "GIF89a LZW decode with transparency and cellGifDec HLE" {
+    // Valid 2x2 GIF89a with 4-color GCT:
+    //   0: Red (255,0,0), 1: Green (0,255,0), 2: Blue (0,0,255), 3: White (255,255,255)
+    // GCE sets index 0 as transparent.
+    // LZW min_code_size=2 (clear=4, eoi=5, initial code_size=3):
+    //   CLEAR(4)[3b], 0[3b], 1[3b], 2[3b] (-> next_code=8 bumps cs to 4), 3[4b], EOI(5)[4b]
+    //   bits: 4 | 0<<3 | 1<<6 | 2<<9 | 3<<12 | 5<<16 = 0x53444 -> bytes: 0x44, 0x34, 0x05
+    let gif: [u8; 49] = [
+        71u8, 73u8, 70u8, 56u8, 57u8, 97u8,       // "GIF89a"
+        2u8, 0u8, 2u8, 0u8,                        // width=2, height=2
+        0x91u8, 0u8, 0u8,                          // GCT=1, cr=1, sort=0, size=2^(1+1)=4
+        255u8, 0u8, 0u8,                           // color 0: red
+        0u8, 255u8, 0u8,                           // color 1: green
+        0u8, 0u8, 255u8,                           // color 2: blue
+        255u8, 255u8, 255u8,                       // color 3: white
+        0x21u8, 0xF9u8, 4u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, // GCE: trans flag=1, trans idx=0
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8, // Image descriptor 2x2
+        2u8, 3u8, 0x44u8, 0x34u8, 0x05u8, 0u8,     // LZW min=2, sub-block len=3, end=0
+    ]
+    // Append trailer 0x3B via Bytes
+    let gb = std.bytes.Bytes.new()
+    gb.push_bytes(gif)
+    gb.push_byte(0x3Bu8)
+    let gv = gb.view_of()
+
+    let .Ok(img) = gif_decode(gv) else { assert false; return }
+    assert img.header.width == 2u32 && img.header.height == 2u32
+    // Pixel 0: transparent (alpha=0)
+    assert img.pixels[3] == 0u8
+    // Pixel 1: green (0,255,0,255)
+    assert img.pixels[4] == 0u8 && img.pixels[5] == 255u8 && img.pixels[6] == 0u8 && img.pixels[7] == 255u8
+    // Pixel 2: blue (0,0,255,255)
+    assert img.pixels[8] == 0u8 && img.pixels[9] == 0u8 && img.pixels[10] == 255u8 && img.pixels[11] == 255u8
+    // Pixel 3: white (255,255,255,255)
+    assert img.pixels[12] == 255u8 && img.pixels[13] == 255u8 && img.pixels[14] == 255u8 && img.pixels[15] == 255u8
+
+    // Test cellGifDec GuestVm HLE with ARGB output
+    let vm = ps3_vm.GuestVm.new()
+    let st = GifDecState.new()
+    let gif_ea = vm.alloc_main(64u32, 16u32)
+    let mh_ea = vm.alloc_main(16u32, 16u32)
+    let sh_ea = vm.alloc_main(16u32, 16u32)
+    let src_ea = vm.alloc_main(1100u32, 16u32)
+    let info_ea = vm.alloc_main(64u32, 16u32)
+    let inp_ea = vm.alloc_main(32u32, 16u32)
+    let outp_ea = vm.alloc_main(64u32, 16u32)
+    let dst_ea = vm.alloc_main(64u32, 16u32)
+    let di_ea = vm.alloc_main(16u32, 16u32)
+    vm.write_bytes(gif_ea, gv)
+    assert cell_gif_dec_create(mut st, mut vm, mh_ea, 0u32, 0u32) == ps3_core.CELL_OK
+    let mh = vm.read_u32(mh_ea)
+    vm.write_u32(src_ea + 0u32, CELL_GIFDEC_BUFFER)
+    vm.write_u64(src_ea + 1048u32, gif_ea.to_u64())
+    vm.write_u32(src_ea + 1056u32, gv.len().to_u32())
+    assert cell_gif_dec_open(mut st, mut vm, mh, sh_ea, src_ea, 0u32) == ps3_core.CELL_OK
+    let sh = vm.read_u32(sh_ea)
+    assert cell_gif_dec_read_header(mut st, mut vm, mh, sh, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea + 0u32) == 2u32 && vm.read_u32(info_ea + 8u32) == 1u32
+    vm.write_u32(inp_ea + 4u32, CELL_GIFDEC_ARGB)
+    assert cell_gif_dec_set_parameter(mut st, mut vm, mh, sh, inp_ea, outp_ea) == ps3_core.CELL_OK
+    assert cell_gif_dec_decode_data(st, mut vm, mh, sh, dst_ea, di_ea) == ps3_core.CELL_OK
+    // Pixel 1 in ARGB = (255, 0, 255, 0)
+    assert vm.read_u8(dst_ea + 4u32) == 255u8 && vm.read_u8(dst_ea + 6u32) == 255u8
+    assert vm.read_u32(di_ea + 4u32) == CELL_GIFDEC_DEC_STATUS_FINISH
+}
+
+test "GIF87a LZW KwKwK special case" {
+    // 2x2 GIF87a with 2 colors (red=0, blue=1)
+    // LZW min=2: CLEAR(4)[3b], 0[3b], 6(KwKwK -> 0,0)[3b], 1[3b] (->cs=4), EOI(5)[4b]
+    // bits: 4 | 0<<3 | 6<<6 | 1<<9 | 5<<12 = 0x5384 -> bytes: 0x84, 0x53
+    let gif: [u8; 35] = [
+        71u8, 73u8, 70u8, 56u8, 55u8, 97u8, // "GIF87a"
+        2u8, 0u8, 2u8, 0u8,                  // 2x2
+        0x80u8, 0u8, 0u8,                    // GCT=1, size=2
+        255u8, 0u8, 0u8,                     // 0: red
+        0u8, 0u8, 255u8,                     // 1: blue
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8,
+        2u8, 2u8, 0x84u8, 0x53u8, 0u8, 0x3Bu8,
+    ]
+    let .Ok(img) = gif_decode(gif) else { assert false; return }
+    assert img.pixels[0] == 255u8 && img.pixels[2] == 0u8
+    assert img.pixels[4] == 255u8 && img.pixels[6] == 0u8
+    assert img.pixels[8] == 255u8 && img.pixels[10] == 0u8
+    assert img.pixels[12] == 0u8 && img.pixels[14] == 255u8
+}
+
+// ============================================================================
+// 5. PAMF Header Parser + MPEG-PS cellDmux Demuxer Tests
+// ============================================================================
+
+test "cellPamf big-endian header, streams, info, and entry points" {
+    let vm = ps3_vm.GuestVm.new()
+    let st = PamfState.new()
+    let pamf_ea = vm.alloc_main(512u32, 16u32)
+    let reader_ea = 0x02100000u32
+    let out_ea = vm.alloc_main(128u32, 16u32)
+
+    // Header (0x2C bytes) + 2 stream descriptors at 0x30 (48 bytes) + 2 EPs at 0x60 (16 bytes)
+    vm.write_u32(pamf_ea + PAMF_OFF_MAGIC, CELL_PAMF_MAGIC)
+    vm.write_u32(pamf_ea + PAMF_OFF_VERSION, CELL_PAMF_VERSION)
+    vm.write_u32(pamf_ea + PAMF_OFF_DATA_OFFSET, 0x800u32)
+    vm.write_u32(pamf_ea + PAMF_OFF_DATA_SIZE, 0x10000u32)
+    vm.write_u32(pamf_ea + PAMF_OFF_STREAM_TABLE, 0x30u32)
+    vm.write_u16(pamf_ea + PAMF_OFF_NUM_STREAMS, 2u16)
+    vm.write_u32(pamf_ea + PAMF_OFF_PRESENT_START, 90000u32)
+    vm.write_u32(pamf_ea + PAMF_OFF_PRESENT_END, 990000u32)
+    vm.write_u32(pamf_ea + PAMF_OFF_MUX_RATE, 2500000u32)
+    vm.write_u32(pamf_ea + PAMF_OFF_EP_OFFSET, 0x60u32)
+    vm.write_u32(pamf_ea + PAMF_OFF_EP_COUNT, 2u32)
+
+    // Stream 0: AVC 1280x720, High profile (100), level 41
+    let d0 = pamf_ea + 0x30u32
+    vm.write_u8(d0 + 0u32, 1u8) // raw AVC
+    vm.write_u8(d0 + 2u32, 100u8)
+    vm.write_u8(d0 + 3u32, 41u8)
+    vm.write_u8(d0 + 5u32, 0x41u8) // frameRate=4, aspect=1
+    vm.write_u16(d0 + 14u32, 1280u16)
+    vm.write_u16(d0 + 16u32, 720u16)
+
+    // Stream 1: ATRAC3+ stereo 48kHz
+    let d1 = pamf_ea + 0x30u32 + 24u32
+    vm.write_u8(d1 + 0u32, 3u8) // raw ATRAC3+
+    vm.write_u8(d1 + 10u32, 2u8) // 2 ch
+    vm.write_u8(d1 + 12u32, 2u8) // 48000 Hz
+
+    // Entry points
+    vm.write_u32(pamf_ea + 0x60u32, 90000u32)
+    vm.write_u32(pamf_ea + 0x64u32, 0u32)
+    vm.write_u32(pamf_ea + 0x68u32, 180000u32)
+    vm.write_u32(pamf_ea + 0x6Cu32, 0x4000u32)
+
+    assert cell_pamf_reader_initialize(mut st, vm, reader_ea, pamf_ea, 0x80u32, 0u32) == ps3_core.CELL_OK
+    assert cell_pamf_reader_get_number_of_streams(st, reader_ea) == 2i32
+    assert cell_pamf_reader_get_number_of_specific_streams(st, vm, reader_ea, CELL_PAMF_STREAM_TYPE_AVC) == 1i32
+    assert cell_pamf_reader_get_number_of_specific_streams(st, vm, reader_ea, CELL_PAMF_STREAM_TYPE_ATRAC3PLUS) == 1i32
+    assert cell_pamf_reader_get_mux_rate_bound(st, vm, reader_ea) == 2500000u32
+
+    assert cell_pamf_reader_get_presentation_start_time(st, mut vm, reader_ea, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(out_ea) == 90000u64
+    assert cell_pamf_reader_get_presentation_end_time(st, mut vm, reader_ea, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(out_ea) == 990000u64
+
+    assert cell_pamf_reader_set_stream_with_type(mut st, vm, reader_ea, CELL_PAMF_STREAM_TYPE_AVC, 0u32) == ps3_core.CELL_OK
+    assert cell_pamf_reader_get_stream_info(st, mut vm, reader_ea, out_ea, 32u32) == ps3_core.CELL_OK
+    assert vm.read_u8(out_ea + 0u32) == 100u8
+    assert vm.read_u16(out_ea + 2u32) == 1280u16
+    assert vm.read_u16(out_ea + 4u32) == 720u16
+
+    assert cell_pamf_reader_set_stream_with_type(mut st, vm, reader_ea, CELL_PAMF_STREAM_TYPE_ATRAC3PLUS, 0u32) == ps3_core.CELL_OK
+    assert cell_pamf_reader_get_stream_info(st, mut vm, reader_ea, out_ea, 32u32) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea + 0u32) == 48000u32
+    assert vm.read_u8(out_ea + 4u32) == 2u8
+
+    assert cell_pamf_reader_get_number_of_ep(st, mut vm, reader_ea, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 2u32
+    assert cell_pamf_reader_get_ep(st, mut vm, reader_ea, 1u32, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea + 0u32) == 180000u32
+    assert vm.read_u32(out_ea + 4u32) == 0x4000u32
+}
+
+test "cellDmux MPEG-PS PES demuxing with PTS and stream filtering" {
+    let ps = std.bytes.Bytes.new()
+    // Pack header (0xBA, MPEG-2)
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x01u8)
+    ps.push_byte(0xBAu8)
+    ps.push_byte(0x44u8)
+    for _i in 0u32..9u32 { ps.push_byte(0u8) }
+    // Video PES (0xE0) with PTS=90000, 4-byte payload
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x01u8)
+    ps.push_byte(0xE0u8)
+    ps.push_u16_be(12u16) // 3 opt hdr + 5 pts + 4 payload
+    ps.push_byte(0x80u8)
+    ps.push_byte(0x80u8) // PTS present
+    ps.push_byte(5u8)
+    write_mpeg_pts(mut ps, 2u8, 90000u64)
+    ps.push_byte(0xAAu8)
+    ps.push_byte(0xBBu8)
+    ps.push_byte(0xCCu8)
+    ps.push_byte(0xDDu8)
+    // Private stream 1 (0xBD) sub-stream 0x80 (audio), PTS=93003, 3-byte payload
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x01u8)
+    ps.push_byte(0xBDu8)
+    ps.push_u16_be(12u16)
+    ps.push_byte(0x80u8)
+    ps.push_byte(0x80u8)
+    ps.push_byte(5u8)
+    write_mpeg_pts(mut ps, 2u8, 93003u64)
+    ps.push_byte(0x80u8) // sub_stream_id
+    ps.push_byte(0x11u8)
+    ps.push_byte(0x22u8)
+    ps.push_byte(0x33u8)
+    // Program end code 0xB9
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x00u8)
+    ps.push_byte(0x01u8)
+    ps.push_byte(0xB9u8)
+
+    let vm = ps3_vm.GuestVm.new()
+    let st = DmuxState.new()
+    let buf_ea = vm.alloc_main(256u32, 16u32)
+    let type_ea = vm.alloc_main(32u32, 16u32)
+    let h_ea = vm.alloc_main(16u32, 16u32)
+    let flt_ea = vm.alloc_main(16u32, 16u32)
+    let esv_ea = vm.alloc_main(16u32, 16u32)
+    let esa_ea = vm.alloc_main(16u32, 16u32)
+    let au_out_ea = vm.alloc_main(16u32, 16u32)
+    let num_ea = vm.alloc_main(16u32, 16u32)
+
+    let psv = ps.view_of()
+    vm.write_bytes(buf_ea, psv)
+    vm.write_u32(type_ea, CELL_DMUX_TYPE_PAMF)
+    assert cell_dmux_open(mut st, mut vm, type_ea, 0u32, 0u32, 0u32, h_ea) == ps3_core.CELL_OK
+    let dh = vm.read_u32(h_ea)
+
+    vm.write_u8(flt_ea, 0xE0u8)
+    vm.write_u8(flt_ea + 1u32, 0u8)
+    assert cell_dmux_enable_es(mut st, mut vm, dh, flt_ea, 0u32, 0u32, 0u32, esv_ea) == ps3_core.CELL_OK
+    let esv = vm.read_u32(esv_ea)
+
+    vm.write_u8(flt_ea, 0xBDu8)
+    vm.write_u8(flt_ea + 1u32, 0x80u8)
+    assert cell_dmux_enable_es(mut st, mut vm, dh, flt_ea, 0u32, 0u32, 0u32, esa_ea) == ps3_core.CELL_OK
+    let esa = vm.read_u32(esa_ea)
+
+    assert cell_dmux_set_stream(mut st, vm, dh, buf_ea, psv.len().to_u32(), true, 0x1234u64) == ps3_core.CELL_OK
+    assert cell_dmux_get_au(st, mut vm, esv, au_out_ea, num_ea) == ps3_core.CELL_OK
+    let v_au_ea = vm.read_u32(au_out_ea)
+    assert vm.read_u32(v_au_ea + 4u32) == 4u32
+    assert vm.read_u64(v_au_ea + 8u32) == 90000u64
+    assert vm.read_u8(vm.read_u32(v_au_ea)) == 0xAAu8
+
+    assert cell_dmux_get_au(st, mut vm, esa, au_out_ea, num_ea) == ps3_core.CELL_OK
+    let a_au_ea = vm.read_u32(au_out_ea)
+    assert vm.read_u32(a_au_ea + 4u32) == 3u32
+    assert vm.read_u64(a_au_ea + 8u32) == 93003u64
+    assert vm.read_u8(vm.read_u32(a_au_ea)) == 0x11u8
+
+    assert cell_dmux_release_au(mut st, esv) == ps3_core.CELL_OK
+    assert cell_dmux_get_au(st, mut vm, esv, au_out_ea, num_ea) == CELL_DMUX_ERROR_EMPTY
+    assert cell_dmux_close(mut st, dh) == ps3_core.CELL_OK
+}
+
+// ============================================================================
+// 6. cellVpost (YUV420 -> RGBA8/ARGB8 + Bilinear Scale), cellVdec, cellSail
+// ============================================================================
+
+test "cellVpost YUV420P->RGBA8888 conversion & bilinear scaling" {
+    // 2x2 YUV420P pure red-ish frame (Y=81, U=90, V=240 -> RGB ~ (255, 0, 0))
+    let yuv: [u8; 6] = [81u8, 81u8, 81u8, 81u8, 90u8, 240u8]
+    let rgba = vpost_convert_and_scale(yuv, 2u32, 2u32, CELL_VPOST_PIC_FMT_YUV420P, 4u32, 4u32, CELL_VPOST_PIC_FMT_RGBA8888)
+    assert rgba.len() == 64u64
+    assert rgba[0] > 240u8 && rgba[1] < 15u8 && rgba[2] < 15u8 && rgba[3] == 255u8
+
+    // Check neutral white (Y=235, U=128, V=128) via GuestVm cellVpostExec -> ARGB8888
+    let vm = ps3_vm.GuestVm.new()
+    let vst = VpostState.new()
+    let cfg_ea = vm.alloc_main(64u32, 16u32)
+    let h_ea = vm.alloc_main(16u32, 16u32)
+    let in_ea = vm.alloc_main(64u32, 16u32)
+    let pi_ea = vm.alloc_main(32u32, 16u32)
+    let out_ea = vm.alloc_main(128u32, 16u32)
+    let cp_ea = vm.alloc_main(32u32, 16u32)
+    let white: [u8; 6] = [235u8, 235u8, 235u8, 235u8, 128u8, 128u8]
+    vm.write_bytes(in_ea, white)
+    vm.write_u32(pi_ea + 0u32, 2u32)
+    vm.write_u32(pi_ea + 4u32, 2u32)
+    vm.write_u32(pi_ea + 8u32, CELL_VPOST_PIC_FMT_YUV420P)
+    vm.write_u32(cp_ea + 0u32, 4u32)
+    vm.write_u32(cp_ea + 4u32, 4u32)
+    vm.write_u32(cp_ea + 8u32, CELL_VPOST_PIC_FMT_ARGB8888)
+    assert cell_vpost_init(mut vst, mut vm, cfg_ea, 0u32, h_ea) == ps3_core.CELL_OK
+    let vh = vm.read_u32(h_ea)
+    assert cell_vpost_exec(vst, mut vm, vh, in_ea, pi_ea, out_ea, cp_ea) == ps3_core.CELL_OK
+    assert vm.read_u8(out_ea + 0u32) == 255u8 // A
+    assert vm.read_u8(out_ea + 1u32) >= 250u8 // R
+    assert vm.read_u8(out_ea + 2u32) >= 250u8 // G
+    assert vm.read_u8(out_ea + 3u32) >= 250u8 // B
+    assert cell_vpost_end(mut vst, vh) == ps3_core.CELL_OK
+}
+
+test "cellVdec, cellVdecDivx, and cellSail player state machine" {
+    let vm = ps3_vm.GuestVm.new()
+    let vst = VdecState.new()
+    let t_ea = vm.alloc_main(16u32, 16u32)
+    let a_ea = vm.alloc_main(32u32, 16u32)
+    let cb_ea = vm.alloc_main(16u32, 16u32)
+    let h_ea = vm.alloc_main(16u32, 16u32)
+    let au_ea = vm.alloc_main(32u32, 16u32)
+    let pi_ea = vm.alloc_main(16u32, 16u32)
+
+    assert cell_vdec_query_attr(mut vm, t_ea, a_ea) == ps3_core.CELL_OK
+    assert vm.read_u8(a_ea + 4u32) == 4u8
+    vm.write_u32(t_ea, CELL_VDEC_CODEC_TYPE_AVC)
+    vm.write_u32(cb_ea, 0x001B5F00u32)
+    assert cell_vdec_open(mut vst, mut vm, t_ea, 0u32, cb_ea, h_ea) == ps3_core.CELL_OK
+    let vh = vm.read_u32(h_ea)
+    assert cell_vdec_start_seq(mut vst, vh) == ps3_core.CELL_OK
+    vm.write_u32(au_ea + 0u32, 0x02001000u32)
+    vm.write_u32(au_ea + 4u32, 512u32)
+    vm.write_u64(au_ea + 8u32, 90000u64)
+    assert cell_vdec_decode_au(mut vst, vm, vh, 0i32, au_ea) == ps3_core.CELL_OK
+    assert vst.events.len() == 2u64
+    assert vst.events[0].msg_type == CELL_VDEC_MSG_TYPE_AUDONE
+    assert vst.events[1].msg_type == CELL_VDEC_MSG_TYPE_PICOUT
+    assert cell_vdec_get_pic_item(vst, mut vm, vh, pi_ea) == ps3_core.CELL_OK
+    let item_ea = vm.read_u32(pi_ea)
+    assert vm.read_u64(item_ea + 0x10u32) == 90000u64
+    assert cell_vdec_end_seq(mut vst, vh) == ps3_core.CELL_OK
+    assert cell_vdec_close(mut vst, vh) == ps3_core.CELL_OK
+
+    // DivX lifecycle
+    let dst = VdecDivxState.new()
+    assert cell_vdec_divx_open(mut dst, mut vm, 0u32, h_ea) == ps3_core.CELL_OK
+    let dh = vm.read_u32(h_ea)
+    assert cell_vdec_divx_decode(dst, mut vm, dh, 0u32, 0u32, 0u32, 0u32, a_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(a_ea) == 1920u32
+    assert cell_vdec_divx_close(mut dst, dh) == ps3_core.CELL_OK
+
+    // cellSail state machine
+    let sail = SailState.new()
+    assert cell_sail_init(mut sail) == ps3_core.CELL_OK
+    let self_ea = vm.alloc_main(0x200u32, 16u32)
+    assert cell_sail_player_initialize2(mut sail, mut vm, self_ea, 0u32, 0x001C0000u32, 0x99u32, 0u32, 0u32) == ps3_core.CELL_OK
+    assert cell_sail_player_set_sound_adapter(sail, self_ea, 0u32, 0u32) == ps3_core.CELL_OK
+    assert cell_sail_player_boot(mut sail, self_ea, 0u64) == ps3_core.CELL_OK
+    assert cell_sail_player_open_stream(mut sail, self_ea, 0u32) == ps3_core.CELL_OK
+    assert cell_sail_player_start(mut sail, self_ea) == ps3_core.CELL_OK
+    assert cell_sail_player_set_repeat_mode(mut sail, self_ea, 2i32, 0u32) == 2i32
+    assert cell_sail_player_pause(mut sail, self_ea) == ps3_core.CELL_OK
+    assert cell_sail_player_is_paused(sail, self_ea) == 1i32
+    assert sail.events.len() >= 11u64
+    assert cell_sail_player_destroy(mut sail, self_ea) == ps3_core.CELL_OK
+    assert cell_sail_term(mut sail) == ps3_core.CELL_OK
+}
+
+// ============================================================================
+// 7. RIFF/AT3/AT3+ Parser, IMDCT/QMF DSP & cellAtrac Lifecycle (test_cellAtrac.c)
+// ============================================================================
+
+test "cellAtrac RIFF/AT3+ parsing, IMDCT/QMF decode & loop seam (test_cellAtrac.c)" {
+    // Test plain AT3 (0x0270) parsing too
+    let at3_raw = build_synthetic_at3(4u32, 192u16)
+    let .Ok(at3_info) = atrac_parse_riff(at3_raw.view_of()) else { assert false; return }
+    assert at3_info.codec_id == ATRAC_CODEC_AT3
+    assert at3_info.channels == 2u32
+    assert at3_info.joint_stereo
+
+    // Test AT3+ (0xFFFE + GUID) with fact + smpl loop matching test_cellAtrac.c
+    let at3p_raw = build_synthetic_at3p(6u32, 2u16, 0x2E8u16, 6144u32, 0u32, true, 2048u32, 6143u32)
+    let .Ok(t) = atrac_parse_riff(at3p_raw.view_of()) else { assert false; return }
+    let fact0 = (t.end - t.first).to_u32()
+    assert fact0 == 6144u32
+    assert t.loop_start >= 0i32
+
+    let vm = ps3_vm.GuestVm.new()
+    let st = AtracState.new()
+    let file_ea = vm.alloc_main(at3p_raw.len().to_u32() + 64u32, 16u32)
+    let out_ea = vm.alloc_main(32768u32, 16u32)
+    let args_ea = vm.alloc_main(64u32, 16u32)
+    let handle: u32 = 0x100u32
+    vm.write_bytes(file_ea, at3p_raw.view_of())
+
+    assert cell_atrac_set_data_and_get_mem_size(mut st, mut vm, handle, file_ea, at3p_raw.len().to_u32(), at3p_raw.len().to_u32(), args_ea) == ps3_core.CELL_OK
+    assert cell_atrac_create_decoder(mut st, handle, 0x200u32, 0u32, 0u32) == ps3_core.CELL_OK
+    assert cell_atrac_get_channel(st, mut vm, handle, args_ea) == ps3_core.CELL_OK
+    let ch = vm.read_u32(args_ea)
+    assert ch == 2u32
+
+    assert cell_atrac_get_remain_frame(st, mut vm, handle, args_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(args_ea).to_i32() == CELL_ATRAC_ALLDATA_IS_ON_MEMORY
+
+    // Single pass: exact fact0 samples, all finite in [-2, 2], non-silent RMS > 1e-3
+    assert cell_atrac_set_loop_num(mut st, handle, 0i32) == ps3_core.CELL_OK
+    let once = Vec.new<f32>()
+    for _iter in 0u32..32u32 {
+        let rc = cell_atrac_decode(mut st, mut vm, handle, out_ea, args_ea, args_ea + 4u32, args_ea + 8u32)
+        if rc == CELL_ATRAC_ERROR_ALLDATA_WAS_DECODED { break }
+        assert rc == ps3_core.CELL_OK
+        let got = vm.read_u32(args_ea)
+        assert got <= 2048u32
+        for i in 0u32..(got * ch) {
+            let smp = vm.read_f32(out_ea + i * 4u32)
+            assert std.f32.is_finite(smp) && smp >= -2.0f32 && smp <= 2.0f32
+            once.push(smp)
+        }
+        if vm.read_u32(args_ea + 4u32) != 0u32 { break }
+    }
+    let n1 = (once.len() / ch.to_u64()).to_u32()
+    assert n1 == fact0
+    let sq: f64 = 0.0f64
+    for i in 0u64..once.len() {
+        let s = once[i].to_f64()
+        sq = sq + s * s
+    }
+    let rms = std.f64.sqrt(sq / once.len().to_f64())
+    assert rms > 0.001f64
+
+    // Loop seam test: loop_num = 1 -> exact head + 2*lap samples, lap2 matches lap1
+    assert cell_atrac_delete_decoder(mut st, handle) == ps3_core.CELL_OK
+    assert cell_atrac_set_data_and_get_mem_size(mut st, mut vm, handle, file_ea, at3p_raw.len().to_u32(), at3p_raw.len().to_u32(), args_ea) == ps3_core.CELL_OK
+    assert cell_atrac_create_decoder(mut st, handle, 0x200u32, 0u32, 0u32) == ps3_core.CELL_OK
+    assert cell_atrac_set_loop_num(mut st, handle, 1i32) == ps3_core.CELL_OK
+
+    let twice = Vec.new<f32>()
+    for _iter in 0u32..32u32 {
+        let rc = cell_atrac_decode(mut st, mut vm, handle, out_ea, args_ea, args_ea + 4u32, args_ea + 8u32)
+        if rc == CELL_ATRAC_ERROR_ALLDATA_WAS_DECODED { break }
+        assert rc == ps3_core.CELL_OK
+        let got = vm.read_u32(args_ea)
+        for i in 0u32..(got * ch) {
+            twice.push(vm.read_f32(out_ea + i * 4u32))
+        }
+        if vm.read_u32(args_ea + 4u32) != 0u32 { break }
+    }
+    let lap = (t.loop_end - t.loop_start).to_u64()
+    let head = (t.loop_start - t.first).to_u64()
+    assert (twice.len() / ch.to_u64()) == head + 2u64 * lap
+
+    // Also verify reset_play_position + get_buffer_info_for_resetting + set_data_and_get_id
+    assert cell_atrac_get_buffer_info_for_resetting(st, mut vm, handle, 2048u32, args_ea) == ps3_core.CELL_OK
+    assert cell_atrac_reset_play_position(mut st, handle, 0u32, 0u32) == ps3_core.CELL_OK
+    assert cell_atrac_get_next_decode_position(st, mut vm, handle, args_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(args_ea) == 0u32
+    assert cell_atrac_set_data_and_get_id(mut st, mut vm, file_ea, at3p_raw.len().to_u32(), at3p_raw.len().to_u32()) > 0i32
+}
+
+// ============================================================================
+// 8. cellAdec, cellAdecAtrac3p, cellAdecCelp8 Lifecycle Tests
+// ============================================================================
+
+test "cellAdec LPCM/ATRAC3+ lifecycle, PcmItem layout, callbacks, and EMPTY" {
+    let vm = ps3_vm.GuestVm.new()
+    let st = AdecState.new()
+    let type_ea = vm.alloc_main(16u32, 16u32)
+    let attr_ea = vm.alloc_main(32u32, 16u32)
+    let cb_ea = vm.alloc_main(16u32, 16u32)
+    let h_ea = vm.alloc_main(16u32, 16u32)
+    let au_buf_ea = vm.alloc_main(256u32, 16u32)
+    let au_info_ea = vm.alloc_main(32u32, 16u32)
+    let item_out_ea = vm.alloc_main(16u32, 16u32)
+    let pcm_out_ea = vm.alloc_main(16384u32, 16u32)
+
+    assert cell_adec_query_attr(mut vm, type_ea, attr_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(attr_ea) == 0x40000u32
+
+    vm.write_u32(type_ea, CELL_ADEC_TYPE_LPCM)
+    vm.write_u32(cb_ea + 0u32, 0x001B5F00u32)
+    vm.write_u32(cb_ea + 4u32, 0xDEADBEEFu32)
+    assert cell_adec_open(mut st, mut vm, type_ea, 0u32, cb_ea, h_ea) == ps3_core.CELL_OK
+    let ah = vm.read_u32(h_ea)
+    assert cell_adec_start_seq(mut st, ah, 0u32) == ps3_core.CELL_OK
+
+    // Write 4 big-endian 16-bit LPCM samples (16384 = +0.5f32)
+    vm.write_u16(au_buf_ea + 0u32, 16384u16)
+    vm.write_u16(au_buf_ea + 2u32, 49152u16) // -16384 = -0.5f32
+    vm.write_u32(au_info_ea + 0u32, au_buf_ea)
+    vm.write_u32(au_info_ea + 4u32, 4u32)
+    vm.write_u64(au_info_ea + 8u32, 123456u64)
+    vm.write_u64(au_info_ea + 16u32, 0xCAFEBABEu64)
+
+    assert cell_adec_decode_au(mut st, mut vm, ah, au_info_ea) == ps3_core.CELL_OK
+    let evs = st.drain_events()
+    assert evs.len() == 2u64
+    assert evs[0].msg_type == CELL_ADEC_MSG_TYPE_AUDONE
+    assert evs[0].msg_data == au_info_ea.to_i32()
+    assert evs[1].msg_type == CELL_ADEC_MSG_TYPE_PCMOUT
+
+    assert cell_adec_get_pcm_item(st, mut vm, ah, item_out_ea) == ps3_core.CELL_OK
+    let item_ea = vm.read_u32(item_out_ea)
+    let bsi_ea = vm.read_u32(item_ea + PCMITEM_BSI_INFO)
+    assert vm.read_u32(bsi_ea + 0x14u32) == 8u32
+    assert vm.read_u64(item_ea + PCMITEM_AU_PTS_HI) == 123456u64
+    assert vm.read_u64(item_ea + PCMITEM_AU_USERDATA) == 0xCAFEBABEu64
+
+    assert cell_adec_get_pcm(mut st, mut vm, ah, pcm_out_ea) == ps3_core.CELL_OK
+    let s0 = vm.read_f32(pcm_out_ea + 0u32)
+    let s1 = vm.read_f32(pcm_out_ea + 4u32)
+    assert s0 > 0.49f32 && s0 < 0.51f32
+    assert s1 < -0.49f32 && s1 > -0.51f32
+
+    // Draining again MUST return CELL_ADEC_ERROR_EMPTY (0x80610005)
+    assert cell_adec_get_pcm(mut st, mut vm, ah, pcm_out_ea) == CELL_ADEC_ERROR_EMPTY
+
+    assert cell_adec_end_seq(mut st, ah) == ps3_core.CELL_OK
+    let evs2 = st.drain_events()
+    assert evs2.len() == 1u64 && evs2[0].msg_type == CELL_ADEC_MSG_TYPE_SEQDONE
+    assert cell_adec_close(mut st, ah) == ps3_core.CELL_OK
+
+    // cellAdecAtrac3p & cellAdecCelp8 smoke
+    let a3p = AdecAtrac3pState.new()
+    assert cell_adec_atrac3p_open(mut a3p, mut vm, 0u32, h_ea) == ps3_core.CELL_OK
+    let h3 = vm.read_u32(h_ea)
+    assert cell_adec_atrac3p_decode(mut a3p, mut vm, h3, au_buf_ea, 64u32, pcm_out_ea, 8192u32, attr_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(attr_ea + 8u32) == CELL_ADEC_ATRAC3P_SAMPLES_PER_FRAME
+    assert cell_adec_atrac3p_close(mut a3p, h3) == ps3_core.CELL_OK
+
+    let c8 = AdecCelp8State.new()
+    assert cell_adec_celp8_open(mut c8, mut vm, 0u32, h_ea) == ps3_core.CELL_OK
+    let hc = vm.read_u32(h_ea)
+    assert cell_adec_celp8_decode(c8, mut vm, hc, 0u32, 0u32, pcm_out_ea, attr_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(attr_ea) == CELL_ADEC_CELP8_SAMPLES_PER_FRAME
+    assert cell_adec_celp8_close(mut c8, hc) == ps3_core.CELL_OK
+}

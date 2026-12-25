@@ -1,0 +1,465 @@
+namespace infamous_app
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let raw: [u8] = s
+    let _ = try std.sys.Stdio.write_out(raw)
+}
+
+priv fn usage_text() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("inFAMOUSreborn (100% Pure Blood Edition)\n")
+    b.push_str("Usage: infamous-blood <command> [options]\n\n")
+    b.push_str("Commands:\n")
+    b.push_str("  launcher [--elf PATH]                 Open pure-Blood inFamous Launcher (Settings + Blood Modules + Play)\n")
+    b.push_str("  play [--timeout SEC] [--fps-cap N|unlimited] [--unlimited] [--mute] [--telem]\n")
+    b.push_str("                                        Launch real playable inFamous (Hybrid Blood+Legacy + Live FPS HUD)\n")
+    b.push_str("  bench [--quick] [--json] [--save F] [--compare F] [--filter S]\n")
+    b.push_str("                                        Run standalone headless performance benchmark suite (NO game boot)\n")
+    b.push_str("  gui [--elf PATH] [--uncapped]         Open experimental standalone Pure-Blood runtime window\n")
+    b.push_str("  install-desktop [REPO_DIR]            Install KDE/Linux Start Menu launcher & icon\n")
+    b.push_str("  selftest                              Run full 24-package pure-Blood integration selftest\n")
+    b.push_str("  run [--elf PATH] [--frames N] [--dump-frame OUT.ppm] [--dump-audio OUT.wav]\n")
+    b.push_str("                                        Boot inFamous ELF & run Linux software runtime\n")
+    b.push_str("  lift-ppu <EBOOT.elf> <OUT.blood> [--limit N] [--namespace NAME]\n")
+    b.push_str("                                        Lift PS3 PPU ELF64 to native Blood code\n")
+    b.push_str("  lift-spu <SPU.elf> <OUT.blood> [--prefix PFX] [--namespace NAME]\n")
+    b.push_str("                                        Lift PS3 SPU ELF32 to native Blood code\n")
+    b.push_str("  modules                               Show Pure-Blood module registry status (schema=6)\n")
+    b.push_str("  doctor | install | verify | extract-iso | update | launch\n")
+    b.push_str("                                        Delegate to pure-Blood infamous_installer CLI\n")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn cmd_lift_ppu(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        write_stdout("usage: infamous-blood lift-ppu <EBOOT.elf> <OUT.blood> [--limit N] [--namespace NAME]\n")
+        return 2u8
+    }
+    let elf_path = args[1]
+    let out_path = args[2]
+    let limit: u64 = 250u64
+    let ns: str = "infamous_recompiled"
+    let i: u64 = 3u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--limit" && i + 1u64 < args.len() {
+            limit = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 250u64
+            i += 2u64
+        } else if a == "--all" {
+            limit = 0u64
+            i += 1u64
+        } else if a == "--namespace" && i + 1u64 < args.len() {
+            ns = args[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let bytes = try { std.sys.Fs.read(elf_path)? } catch {
+        std.sys.IoError { .. } => {
+            write_stdout("error: failed to read PPU ELF: $elf_path\n")
+            return 1u8
+        }
+    }
+    let analysis = match ps3_ppu_lifter.analyze_elf_functions(bytes.view_of()) {
+        .Ok(a) => a,
+        .Err(e) => {
+            write_stdout("error: PPU ELF analysis failed: $e\n")
+            return 1u8
+        }
+    }
+    let opts = ps3_ppu_lifter.LiftOptions.default()
+    opts.toc_base = analysis.elf.module_toc
+    let src = ps3_ppu_lifter.lift_elf_to_blood_module(ns, bytes.view_of(), analysis, limit, opts)
+    let raw: [u8] = src
+    let out_vec = Vec.with_capacity<u8>(raw.len())
+    for k in 0u64..raw.len() { out_vec.push(raw[k]) }
+    try { std.sys.Fs.write(out_path, out_vec)? } catch {
+        std.sys.IoError { .. } => {
+            write_stdout("error: failed to write $out_path\n")
+            return 1u8
+        }
+    }
+    let lifted_n = if limit == 0u64 || limit > analysis.functions.len() { analysis.functions.len() } else { limit }
+    write_stdout("Lifted PPU ELF: discovered=${analysis.functions.len()} emitted=$lifted_n bytes=${src.len()} -> $out_path\n")
+    0u8
+}
+
+priv fn cmd_lift_spu(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        write_stdout("usage: infamous-blood lift-spu <SPU.elf> <OUT.blood> [--prefix PFX] [--namespace NAME]\n")
+        return 2u8
+    }
+    let elf_path = args[1]
+    let out_path = args[2]
+    let pfx: str = "spu0"
+    let ns: str = "infamous_recompiled"
+    let i: u64 = 3u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--prefix" && i + 1u64 < args.len() {
+            pfx = args[i + 1u64]
+            i += 2u64
+        } else if a == "--namespace" && i + 1u64 < args.len() {
+            ns = args[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let bytes = try { std.sys.Fs.read(elf_path)? } catch {
+        std.sys.IoError { .. } => {
+            write_stdout("error: failed to read SPU ELF: $elf_path\n")
+            return 1u8
+        }
+    }
+    let opts = ps3_spu_lifter.SpuLiftOptions.defaults()
+    opts.module_name = ns.clone()
+    opts.prefix = pfx.clone()
+    let lifted = match ps3_spu_lifter.lift_spu_elf_to_blood_module(bytes.view_of(), opts) {
+        .Ok(m) => m,
+        .Err(e) => {
+            write_stdout("error: SPU ELF lift failed: $e\n")
+            return 1u8
+        }
+    }
+    let raw: [u8] = lifted.source
+    let out_vec = Vec.with_capacity<u8>(raw.len())
+    for k in 0u64..raw.len() { out_vec.push(raw[k]) }
+    try { std.sys.Fs.write(out_path, out_vec)? } catch {
+        std.sys.IoError { .. } => {
+            write_stdout("error: failed to write $out_path\n")
+            return 1u8
+        }
+    }
+    write_stdout("Lifted SPU ELF: funcs=${lifted.func_count} insns=${lifted.insn_count} bytes=${lifted.source.len()} -> $out_path\n")
+    0u8
+}
+
+priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let elf_path: str = ""
+    let dump_frame: str = ""
+    let dump_audio: str = ""
+    let frames: u64 = 3u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--elf" && i + 1u64 < args.len() {
+            elf_path = args[i + 1u64]
+            i += 2u64
+        } else if a == "--frames" && i + 1u64 < args.len() {
+            frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 3u64
+            i += 2u64
+        } else if a == "--dump-frame" && i + 1u64 < args.len() {
+            dump_frame = args[i + 1u64]
+            i += 2u64
+        } else if a == "--dump-audio" && i + 1u64 < args.len() {
+            dump_audio = args[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let host = FullPs3Host.new(".", 640u32, 360u32)
+    if elf_path.len() > 0u64 {
+        let bytes = try { std.sys.Fs.read(elf_path)? } catch {
+            std.sys.IoError { .. } => {
+                write_stdout("error: cannot read ELF $elf_path\n")
+                return 1u8
+            }
+        }
+        match host.load_elf_bytes(bytes.view_of()) {
+            .Ok(entry) => {
+                write_stdout("Loaded PS3 ELF: $elf_path (entry=0x")
+                let hb = std.bytes.Bytes.new()
+                hb.push_hex(entry.to_u64(), 8u64, .Upper)
+                let hs = (try hb.to_str()).ok() ?? ""
+                write_stdout("$hs, toc=0x")
+                let tb = std.bytes.Bytes.new()
+                tb.push_hex(host.elf_entry_toc.to_u64(), 8u64, .Upper)
+                let ts = (try tb.to_str()).ok() ?? ""
+                write_stdout("$ts)\n")
+                let st = host.step_ppu(64u64)
+                let st_name = match st {
+                    .Running => "running",
+                    .Returned => "returned",
+                    .Halted => "halted",
+                    .Syscall(_) => "syscall",
+                    .StepLimit => "step_limit",
+                    .Trap => "trap",
+                    .InvalidOp(_) => "invalid_op",
+                }
+                write_stdout("Stepped PPU entry (64 insns): status=$st_name cia=0x")
+                let cb = std.bytes.Bytes.new()
+                cb.push_hex(host.ppu.cia, 8u64, .Upper)
+                let cs = (try cb.to_str()).ok() ?? ""
+                write_stdout("$cs\n")
+            }
+            .Err(e) => {
+                write_stdout("error: failed to load ELF: $e\n")
+                return 1u8
+            }
+        }
+    }
+
+    let _ = host.audio.init()
+    let aparam = ps3_hle_audio.AudioPortParam { n_channel: 2u64, n_block: 8u64, attr: 0u64, level: 1.0f32 }
+    let _ = host.audio.port_open_param(mut host.vm, aparam)
+    let _ = host.audio.port_start(0u32)
+    for f in 0u64..frames {
+        host.render_demo_frame(f)
+        let _ = host.audio.mix_block(mut host.vm)
+    }
+
+    if dump_frame.len() > 0u64 {
+        let rc = host.fb.dump_ppm(dump_frame)
+        write_stdout("Dumped Linux software framebuffer PPM -> $dump_frame (rc=$rc)\n")
+    }
+    if dump_audio.len() > 0u64 {
+        let rc: i32 = try {
+            let _ = host.audio.write_ring_wav_pcm16(dump_audio)?
+            0i32
+        } catch {
+            std.sys.IoError { .. } => -1i32
+        }
+        write_stdout("Dumped Linux mixed audio WAV -> $dump_audio (rc=$rc)\n")
+    }
+    write_stdout("Run complete: frames=$frames lit_pixels=${host.fb.count_nonzero_pixels()} lifted_ppu=${infamous_recompiled.lifted_ppu_count()} lifted_spu=${infamous_recompiled.lifted_spu_count()}\n")
+    0u8
+}
+
+priv fn cmd_gui(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Sdl3 } {
+    let elf_path: str = ""
+    let uncapped = false
+    let max_frames: u64 = 0u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--elf" && i + 1u64 < args.len() {
+            elf_path = args[i + 1u64]
+            i += 2u64
+        } else if a == "--uncapped" {
+            uncapped = true
+            i += 1u64
+        } else if a == "--frames" && i + 1u64 < args.len() {
+            max_frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    run_gui(elf_path, uncapped, max_frames)
+}
+
+priv fn cmd_install_desktop(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let repo_dir = if args.len() >= 2u64 {
+        args[1]
+    } else {
+        "/home/cammie/Documents/coding/inFAMOUSreborn"
+    }
+    match install_start_menu_entry(repo_dir) {
+        .Ok(msg) => {
+            write_stdout(msg)
+            0u8
+        }
+        .Err(err) => {
+            write_stdout("error: $err\n")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_launcher(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, Sdl3 } {
+    let elf_path: str = ""
+    let auto_play_frames: u64 = 0u64
+    let max_game_frames: u64 = 0u64
+    let timeout_sec: u64 = 0u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--elf" && i + 1u64 < args.len() {
+            elf_path = args[i + 1u64]
+            i += 2u64
+        } else if a == "--auto-play-frames" && i + 1u64 < args.len() {
+            auto_play_frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64
+            i += 2u64
+        } else if a == "--game-frames" && i + 1u64 < args.len() {
+            max_game_frames = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64
+            i += 2u64
+        } else if a == "--timeout" && i + 1u64 < args.len() {
+            timeout_sec = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    match run_launcher(elf_path, auto_play_frames) {
+        .Play(settings, mod_cfg) => {
+            if mod_cfg.exec_mode is .BloodOnly {
+                run_gui(settings.elf_path, !settings.vsync, max_game_frames)
+            } else {
+                launch_hybrid_game(settings, mod_cfg, timeout_sec)
+            }
+        }
+        .Quit => 0u8,
+    }
+}
+
+priv fn load_blood_module_config() -> BloodModuleConfig needs { std.sys.Fs } {
+    let mod_cfg = BloodModuleConfig.defaults()
+    let mod_opt: Option<str> = try { .Some(std.sys.Fs.read_text("blood_modules.ini")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if mod_opt is .Some(mt) { mod_cfg.load_ini(mt) }
+    mod_cfg
+}
+
+priv fn cmd_modules() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let mod_cfg = load_blood_module_config()
+    write_stdout(mod_cfg.format_report())
+    0u8
+}
+
+priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let timeout_sec: u64 = 0u64
+    let fps_cap_override: i32 = -1i32
+    let mute_override = false
+    let telem_override: i32 = -1i32
+    let i: u64 = 1u64
+    while i < args.len() {
+        if args[i] == "--timeout" && i + 1u64 < args.len() {
+            timeout_sec = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64
+            i += 2u64
+        } else if args[i] == "--unlimited" || args[i] == "--uncapped" {
+            fps_cap_override = 0i32
+            i += 1u64
+        } else if args[i] == "--mute" {
+            mute_override = true
+            i += 1u64
+        } else if args[i] == "--telem" {
+            telem_override = 1i32
+            i += 1u64
+        } else if args[i] == "--no-telem" {
+            telem_override = 0i32
+            i += 1u64
+        } else if args[i] == "--fps-cap" && i + 1u64 < args.len() {
+            let v = args[i + 1u64]
+            if v == "unlimited" || v == "off" || v == "0" {
+                fps_cap_override = 0i32
+            } else {
+                let parsed_opt = (try std.num.parse_u64(v)).ok()
+                let .Some(parsed) = parsed_opt else {
+                    write_stdout("error: invalid --fps-cap value '$v' (expected integer or 'unlimited')\n")
+                    return 2u8
+                }
+                if parsed > 10000u64 {
+                    write_stdout("error: --fps-cap value '$v' out of range (0..10000)\n")
+                    return 2u8
+                }
+                fps_cap_override = parsed.to_i32()
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let rows = build_launcher_rows()
+    let ini_opt: Option<str> = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if ini_opt is .Some(t) { load_launcher_ini(mut rows, t) }
+    let mod_cfg = load_blood_module_config()
+    let settings = rows_to_settings(rows.view_of(), "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf")
+    if fps_cap_override >= 0i32 {
+        settings.fps_cap = fps_cap_override.to_u32()
+        if fps_cap_override == 0i32 {
+            settings.vsync = false
+        }
+    }
+    if mute_override {
+        settings.audio_mute = true
+    }
+    if telem_override == 1i32 {
+        settings.ps3_telem = true
+    } else if telem_override == 0i32 {
+        settings.ps3_telem = false
+        settings.hud_telem = false
+    }
+    launch_hybrid_game(settings, mod_cfg, timeout_sec)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 0u64 {
+        return provide { Sdl3, std.tasks.PoolTasks } {
+            match run_launcher("", 0u64) {
+                .Play(settings, mod_cfg) => {
+                    if mod_cfg.exec_mode is .BloodOnly {
+                        run_gui(settings.elf_path, !settings.vsync, 0u64)
+                    } else {
+                        launch_hybrid_game(settings, mod_cfg, 0u64)
+                    }
+                }
+                .Quit => 0u8,
+            }
+        }
+    }
+    let cmd = args[0]
+    if cmd == "launcher" {
+        return provide { Sdl3, std.tasks.PoolTasks } { cmd_launcher(args) }
+    }
+    if cmd == "play" {
+        return provide { std.tasks.PoolTasks } { cmd_play(args) }
+    }
+    if cmd == "bench" {
+        return provide { std.tasks.PoolTasks } { cmd_bench(args) }
+    }
+    if cmd == "gui" {
+        return provide { Sdl3 } { cmd_gui(args) }
+    }
+    if cmd == "install-desktop" {
+        return cmd_install_desktop(args)
+    }
+    if cmd == "selftest" {
+        let host = FullPs3Host.new(".", 320u32, 180u32)
+        write_stdout(host.run_selftest())
+        return 0u8
+    }
+    if cmd == "run" {
+        return cmd_run(args)
+    }
+    if cmd == "lift-ppu" {
+        return cmd_lift_ppu(args)
+    }
+    if cmd == "lift-spu" {
+        return cmd_lift_spu(args)
+    }
+    if cmd == "modules" {
+        return cmd_modules()
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        write_stdout(usage_text())
+        return 0u8
+    }
+    // Delegate installer commands (doctor, install, verify, extract-iso, update, launch)
+    try {
+        let out = infamous_installer.cli.run_cli(args)?
+        write_stdout(out)
+        if !out.ends_with("\n") {
+            write_stdout("\n")
+        }
+        if cmd == "doctor" {
+            let mod_cfg = load_blood_module_config()
+            write_stdout("Blood modules: ${mod_cfg.format_badge()} (schema=6)\n")
+        }
+        0u8
+    } catch {
+        infamous_installer.util.InstallError { msg } => {
+            write_stdout("installer error: $msg\n")
+            1u8
+        }
+    }
+}

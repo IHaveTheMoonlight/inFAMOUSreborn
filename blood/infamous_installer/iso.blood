@@ -1,0 +1,1141 @@
+namespace infamous_installer.iso
+
+// Pure-Blood ISO 9660 + Joliet filesystem reader and PS3 disc AES-128-CBC decryptor.
+// Mirrors installer/src/iso.rs:
+// - Sector size = 2048 bytes
+// - Sector 0 plain-region table (big-endian u32 count at 0, inclusive (first, last) pairs from offset 8)
+// - Every other sector is AES-128-CBC encrypted with the 16-byte disc key (.dkey),
+//   IV = sector number as a big-endian 128-bit integer
+// - Supports both in-memory bytes (Iso.open_bytes) and file-backed streaming (Iso.open)
+
+pub const SECTOR: u64 = 2048u64
+
+// ============================================================================
+// Pure-Blood FIPS 197 AES-128 (decrypt + encrypt for round-trip verification)
+// ============================================================================
+
+@overflow(wrap)
+priv fn gmul(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in
+    let b = b_in
+    let p: u8 = 0u8
+    while b != 0u8 {
+        if (b & 1u8) != 0u8 {
+            p ^= a
+        }
+        let hi = a & 0x80u8
+        a = a << 1u8
+        if hi != 0u8 {
+            a ^= 0x1Bu8
+        }
+        b = b >> 1u8
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn gf_inv(x: u8) -> u8 {
+    if x == 0u8 {
+        return 0u8
+    }
+    for y in 1u32..256u32 {
+        let yb = y.to_u8()
+        if gmul(x, yb) == 1u8 {
+            return yb
+        }
+    }
+    0u8
+}
+
+@overflow(wrap)
+priv fn build_sbox() -> [u8; 256] {
+    let sbox: [u8; 256] = [0u8; 256]
+    for x in 0u64..256 {
+        let b = gf_inv(x.to_u8())
+        let s = b
+            ^ std.u8.rotate_left(b, 1u8)
+            ^ std.u8.rotate_left(b, 2u8)
+            ^ std.u8.rotate_left(b, 3u8)
+            ^ std.u8.rotate_left(b, 4u8)
+            ^ 0x63u8
+        sbox[x] = s
+    }
+    sbox
+}
+
+@overflow(wrap)
+priv fn build_inv_sbox(sbox: [u8; 256]) -> [u8; 256] {
+    let inv: [u8; 256] = [0u8; 256]
+    for x in 0u64..256 {
+        inv[sbox[x].to_u64()] = x.to_u8()
+    }
+    inv
+}
+
+@overflow(wrap)
+priv fn build_td0(inv: [u8; 256]) -> [u32; 256] {
+    let td: [u32; 256] = [0u32; 256]
+    for x in 0u64..256 {
+        let s = inv[x]
+        td[x] = (gmul(s, 0x0Eu8).to_u32() << 24u32)
+            | (gmul(s, 0x09u8).to_u32() << 16u32)
+            | (gmul(s, 0x0Du8).to_u32() << 8u32)
+            | gmul(s, 0x0Bu8).to_u32()
+    }
+    td
+}
+
+pub struct Aes128Dec {
+    priv rk: [u32; 44]
+    priv inv: [u8; 256]
+    priv td0: [u32; 256]
+    priv td1: [u32; 256]
+    priv td2: [u32; 256]
+    priv td3: [u32; 256]
+}
+
+@overflow(wrap)
+pub fn Aes128Dec.new(key: [u8; 16]) -> Aes128Dec {
+    let sbox = build_sbox()
+    let inv = build_inv_sbox(sbox)
+    let td0 = build_td0(inv)
+    let td1: [u32; 256] = [0u32; 256]
+    let td2: [u32; 256] = [0u32; 256]
+    let td3: [u32; 256] = [0u32; 256]
+    for x in 0u64..256 {
+        let w = td0[x]
+        td1[x] = std.u32.rotate_right(w, 8u32)
+        td2[x] = std.u32.rotate_right(w, 16u32)
+        td3[x] = std.u32.rotate_right(w, 24u32)
+    }
+    let w: [u32; 44] = [0u32; 44]
+    for i in 0u64..4 {
+        w[i] = ps3_core.read_be_u32(key[..], i * 4)
+    }
+    let rcon: u8 = 1u8
+    for i in 4u64..44 {
+        let tmp = w[i - 1]
+        if (i % 4) == 0 {
+            let r = std.u32.rotate_left(tmp, 8u32)
+            tmp = (sbox[((r >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+                | (sbox[((r >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+                | (sbox[((r >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+                | sbox[(r & 0xFFu32).to_u64()].to_u32()
+            tmp ^= rcon.to_u32() << 24u32
+            rcon = gmul(rcon, 2u8)
+        }
+        w[i] = w[i - 4] ^ tmp
+    }
+    let rk: [u32; 44] = [0u32; 44]
+    for r in 0u64..11 {
+        for c in 0u64..4 {
+            rk[4 * r + c] = w[4 * (10 - r) + c]
+        }
+    }
+    for i in 4u64..40 {
+        let x = rk[i]
+        rk[i] = td0[sbox[((x >> 24u32) & 0xFFu32).to_u64()].to_u64()]
+            ^ td1[sbox[((x >> 16u32) & 0xFFu32).to_u64()].to_u64()]
+            ^ td2[sbox[((x >> 8u32) & 0xFFu32).to_u64()].to_u64()]
+            ^ td3[sbox[(x & 0xFFu32).to_u64()].to_u64()]
+    }
+    Aes128Dec { rk, inv, td0, td1, td2, td3 }
+}
+
+@overflow(wrap)
+pub fn Aes128Dec.decrypt_block_at(aes: Aes128Dec, mut data: [u8], at: u64) {
+    let s0 = ps3_core.read_be_u32(data, at) ^ aes.rk[0]
+    let s1 = ps3_core.read_be_u32(data, at + 4) ^ aes.rk[1]
+    let s2 = ps3_core.read_be_u32(data, at + 8) ^ aes.rk[2]
+    let s3 = ps3_core.read_be_u32(data, at + 12) ^ aes.rk[3]
+    for r in 1u64..10 {
+        let kb = r * 4
+        let t0 = aes.td0[((s0 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((s3 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((s2 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(s1 & 0xFFu32).to_u64()]
+            ^ aes.rk[kb]
+        let t1 = aes.td0[((s1 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((s0 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((s3 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(s2 & 0xFFu32).to_u64()]
+            ^ aes.rk[kb + 1]
+        let t2 = aes.td0[((s2 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((s1 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((s0 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(s3 & 0xFFu32).to_u64()]
+            ^ aes.rk[kb + 2]
+        let t3 = aes.td0[((s3 >> 24u32) & 0xFFu32).to_u64()]
+            ^ aes.td1[((s2 >> 16u32) & 0xFFu32).to_u64()]
+            ^ aes.td2[((s1 >> 8u32) & 0xFFu32).to_u64()]
+            ^ aes.td3[(s0 & 0xFFu32).to_u64()]
+            ^ aes.rk[kb + 3]
+        s0 = t0
+        s1 = t1
+        s2 = t2
+        s3 = t3
+    }
+    let o0 = ((aes.inv[((s0 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s3 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s2 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s1 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[40]
+    let o1 = ((aes.inv[((s1 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s0 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s3 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s2 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[41]
+    let o2 = ((aes.inv[((s2 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s1 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s0 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s3 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[42]
+    let o3 = ((aes.inv[((s3 >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+        | (aes.inv[((s2 >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+        | (aes.inv[((s1 >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+        | aes.inv[(s0 & 0xFFu32).to_u64()].to_u32()) ^ aes.rk[43]
+    ps3_core.write_be_u32(mut data, at, o0)
+    ps3_core.write_be_u32(mut data, at + 4, o1)
+    ps3_core.write_be_u32(mut data, at + 8, o2)
+    ps3_core.write_be_u32(mut data, at + 12, o3)
+}
+
+pub fn Aes128Dec.decrypt_block(aes: Aes128Dec, mut block: [u8; 16]) {
+    aes.decrypt_block_at(mut block[..], 0)
+}
+
+pub fn Aes128Dec.decrypt_cbc(aes: Aes128Dec, iv: [u8; 16], mut data: [u8]) {
+    let prev: [u8; 16] = iv
+    let nblocks = data.len() / 16
+    for bi in 0u64..nblocks {
+        let off = bi * 16
+        let ct: [u8; 16] = [0u8; 16]
+        for i in 0u64..16 {
+            ct[i] = data[off + i]
+        }
+        aes.decrypt_block_at(mut data, off)
+        for i in 0u64..16 {
+            data[off + i] = data[off + i] ^ prev[i]
+        }
+        prev = ct
+    }
+}
+
+pub struct Aes128Enc {
+    priv rk: [u32; 44]
+    priv sbox: [u8; 256]
+}
+
+@overflow(wrap)
+pub fn Aes128Enc.new(key: [u8; 16]) -> Aes128Enc {
+    let sbox = build_sbox()
+    let w: [u32; 44] = [0u32; 44]
+    for i in 0u64..4 {
+        w[i] = ps3_core.read_be_u32(key[..], i * 4)
+    }
+    let rcon: u8 = 1u8
+    for i in 4u64..44 {
+        let tmp = w[i - 1]
+        if (i % 4) == 0 {
+            let r = std.u32.rotate_left(tmp, 8u32)
+            tmp = (sbox[((r >> 24u32) & 0xFFu32).to_u64()].to_u32() << 24u32)
+                | (sbox[((r >> 16u32) & 0xFFu32).to_u64()].to_u32() << 16u32)
+                | (sbox[((r >> 8u32) & 0xFFu32).to_u64()].to_u32() << 8u32)
+                | sbox[(r & 0xFFu32).to_u64()].to_u32()
+            tmp ^= rcon.to_u32() << 24u32
+            rcon = gmul(rcon, 2u8)
+        }
+        w[i] = w[i - 4] ^ tmp
+    }
+    Aes128Enc { rk: w, sbox }
+}
+
+@overflow(wrap)
+priv fn mix_col(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    let r0 = gmul(a, 2u8) ^ gmul(b, 3u8) ^ c ^ d
+    let r1 = a ^ gmul(b, 2u8) ^ gmul(c, 3u8) ^ d
+    let r2 = a ^ b ^ gmul(c, 2u8) ^ gmul(d, 3u8)
+    let r3 = gmul(a, 3u8) ^ b ^ c ^ gmul(d, 2u8)
+    (r0.to_u32() << 24u32) | (r1.to_u32() << 16u32) | (r2.to_u32() << 8u32) | r3.to_u32()
+}
+
+@overflow(wrap)
+pub fn Aes128Enc.encrypt_block_at(aes: Aes128Enc, mut data: [u8], at: u64) {
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 {
+        s[i] = data[at + i]
+    }
+    for c in 0u64..4 {
+        let kw = aes.rk[c]
+        s[c * 4] ^= (kw >> 24u32).to_u8()
+        s[c * 4 + 1] ^= (kw >> 16u32).to_u8()
+        s[c * 4 + 2] ^= (kw >> 8u32).to_u8()
+        s[c * 4 + 3] ^= kw.to_u8()
+    }
+    for r in 1u64..11 {
+        let sb: [u8; 16] = [0u8; 16]
+        for i in 0u64..16 {
+            sb[i] = aes.sbox[s[i].to_u64()]
+        }
+        // ShiftRows (column-major state)
+        let sh: [u8; 16] = [
+            sb[0], sb[5], sb[10], sb[15],
+            sb[4], sb[9], sb[14], sb[3],
+            sb[8], sb[13], sb[2], sb[7],
+            sb[12], sb[1], sb[6], sb[11],
+        ]
+        if r < 10 {
+            for c in 0u64..4 {
+                let mc = mix_col(sh[c * 4], sh[c * 4 + 1], sh[c * 4 + 2], sh[c * 4 + 3]) ^ aes.rk[r * 4 + c]
+                s[c * 4] = (mc >> 24u32).to_u8()
+                s[c * 4 + 1] = (mc >> 16u32).to_u8()
+                s[c * 4 + 2] = (mc >> 8u32).to_u8()
+                s[c * 4 + 3] = mc.to_u8()
+            }
+        } else {
+            for c in 0u64..4 {
+                let kw = aes.rk[40 + c]
+                s[c * 4] = sh[c * 4] ^ (kw >> 24u32).to_u8()
+                s[c * 4 + 1] = sh[c * 4 + 1] ^ (kw >> 16u32).to_u8()
+                s[c * 4 + 2] = sh[c * 4 + 2] ^ (kw >> 8u32).to_u8()
+                s[c * 4 + 3] = sh[c * 4 + 3] ^ kw.to_u8()
+            }
+        }
+    }
+    for i in 0u64..16 {
+        data[at + i] = s[i]
+    }
+}
+
+pub fn Aes128Enc.encrypt_cbc(aes: Aes128Enc, iv: [u8; 16], mut data: [u8]) {
+    let prev: [u8; 16] = iv
+    let nblocks = data.len() / 16
+    for bi in 0u64..nblocks {
+        let off = bi * 16
+        for i in 0u64..16 {
+            data[off + i] = data[off + i] ^ prev[i]
+        }
+        aes.encrypt_block_at(mut data, off)
+        for i in 0u64..16 {
+            prev[i] = data[off + i]
+        }
+    }
+}
+
+pub fn sector_iv(sector: u64) -> [u8; 16] {
+    let iv: [u8; 16] = [0u8; 16]
+    ps3_core.write_be_u64(mut iv[..], 8, sector)
+    iv
+}
+
+// ============================================================================
+// Disc key (.dkey) parsing & lookup
+// ============================================================================
+
+@overflow(wrap)
+pub fn parse_key(data: [u8]) -> [u8; 16] fails { infamous_installer.util.InstallError } {
+    if data.len() == 16 {
+        let all_hex = true
+        for i in 0u64..16 {
+            if !std.text.is_ascii_hexdigit(data[i]) {
+                all_hex = false
+                break
+            }
+        }
+        if !all_hex {
+            let k: [u8; 16] = [0u8; 16]
+            for i in 0u64..16 {
+                k[i] = data[i]
+            }
+            return k
+        }
+    }
+    let hex = std.bytes.Bytes.with_capacity(32)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        if !std.text.is_ascii_space(b) {
+            hex.push_byte(b)
+        }
+    }
+    if hex.len() != 32 {
+        fail infamous_installer.util.err("a disc key is 32 hexadecimal digits")
+    }
+    let k: [u8; 16] = [0u8; 16]
+    for i in 0u64..16 {
+        let .Some(hi) = std.enc.hex_nibble(hex.byte(2 * i)) else {
+            fail infamous_installer.util.err("a disc key is 32 hexadecimal digits")
+        }
+        let .Some(lo) = std.enc.hex_nibble(hex.byte(2 * i + 1)) else {
+            fail infamous_installer.util.err("a disc key is 32 hexadecimal digits")
+        }
+        k[i] = (hi << 4u8) | lo
+    }
+    k
+}
+
+pub fn read_key_file(path: str) -> [u8; 16] needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let d = infamous_installer.util.read_bytes(path)?
+    parse_key(d.view_of()) catch { e => fail infamous_installer.util.err("$path is not a disc key: ${e.msg}") }
+}
+
+pub fn find_key_file(iso_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = infamous_installer.util.parent_dir(iso_path) else { return .None }
+    let stem = infamous_installer.util.file_stem(iso_path)
+    let exts: Vec<str> = ["dkey", "key", "DKEY", "KEY"]
+    for i in 0u64..exts.len() {
+        let p = infamous_installer.util.join_slash(dir, "$stem.${exts[i]}")
+        if infamous_installer.util.is_file(p) {
+            return .Some(p)
+        }
+    }
+    let subs: Vec<str> = ["keys", "dkeys", "disc_keys"]
+    for i in 0u64..subs.len() {
+        let p = infamous_installer.util.join_slash(infamous_installer.util.join_slash(dir, subs[i]), "$stem.dkey")
+        if infamous_installer.util.is_file(p) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// ISO 9660 + Joliet image reader
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PlainRange {
+    pub first: u32
+    pub last: u32
+}
+
+@derive(Copy, Eq)
+pub struct IsoExtent {
+    pub lba: u32
+    pub len: u64
+}
+
+pub struct IsoEntry {
+    pub path: str
+    pub extents: Vec<IsoExtent>
+    pub size: u64
+}
+
+struct DirTask {
+    prefix: str
+    lba: u32
+    len: u32
+    depth: u64
+}
+
+pub struct Iso {
+    pub path: str
+    priv mem: Option<Vec<u8>>
+    pub sectors: u64
+    pub plain: Vec<PlainRange>
+    priv aes: Option<Aes128Dec>
+    pub decrypting: bool
+    pub files: Vec<IsoEntry>
+}
+
+priv fn known_signature(path: str) -> Option<Vec<u8>> {
+    let l = infamous_installer.util.lower_ascii(path)
+    if l.ends_with(".sfo") {
+        let v: Vec<u8> = [0u8, 'P', 'S', 'F']
+        .Some(v)
+    } else if l.ends_with("eboot.bin") || l.ends_with(".self") || l.ends_with(".sprx") {
+        let v: Vec<u8> = ['S', 'C', 'E', 0u8]
+        .Some(v)
+    } else if l.ends_with(".png") {
+        let v: Vec<u8> = [0x89u8, 'P', 'N', 'G']
+        .Some(v)
+    } else if l.contains(".psarc") {
+        let v: Vec<u8> = ['P', 'S', 'A', 'R']
+        .Some(v)
+    } else if l.ends_with(".elf") || l.ends_with(".prx") {
+        let v: Vec<u8> = [0x7Fu8, 'E', 'L', 'F']
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_plain_regions(s0: [u8], sectors: u64) -> Vec<PlainRange> {
+    let plain: Vec<PlainRange> = []
+    if s0.len() < 8 {
+        return plain
+    }
+    let n = ps3_core.read_be_u32(s0, 0).to_u64()
+    if n >= 1 && n <= 200 && 8 + 8 * n <= s0.len() {
+        let ok = true
+        for k in 0u64..n {
+            let a = ps3_core.read_be_u32(s0, 8 + 8 * k)
+            let b = ps3_core.read_be_u32(s0, 12 + 8 * k)
+            let max_s = if sectors > 0 { sectors } else { 1 }
+            if a > b || b.to_u64() >= max_s + 1 {
+                ok = false
+                break
+            }
+            if k == 0 && a != 0u32 {
+                ok = false
+                break
+            }
+            if k > 0 && a <= plain[k - 1].last {
+                ok = false
+                break
+            }
+            plain.push(PlainRange { first: a, last: b })
+        }
+        if !ok {
+            return []
+        }
+    }
+    plain
+}
+
+priv fn decode_utf16_be(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let hi = ps3_core.read_be_u16(raw, i).to_u32()
+        i += 2
+        if hi >= 0xD800u32 && hi <= 0xDBFFu32 && i + 1 < raw.len() {
+            let lo = ps3_core.read_be_u16(raw, i).to_u32()
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                i += 2
+                let cp = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                let _ = out.push_scalar(cp)
+                continue
+            }
+        }
+        if hi >= 0xD800u32 && hi <= 0xDFFFu32 {
+            let _ = out.push_scalar(0xFFFDu32)
+        } else {
+            let _ = out.push_scalar(hi)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn clean_iso_name(raw_name: str) -> str {
+    let parts = std.text.split(raw_name, ";")
+    let base = if parts.len() > 0 { parts[0].clone() } else { raw_name.clone() }
+    let n = base.len()
+    if n > 0 && base.byte(n - 1) == '.' {
+        let trimmed: str = base[0..(n - 1)]
+        trimmed.clone()
+    } else {
+        base.clone()
+    }
+}
+
+priv fn div_ceil_sector(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        (len + SECTOR - 1) / SECTOR
+    }
+}
+
+priv fn read_raw_sectors_mem(mem: [u8], first: u64, count: u64) -> Vec<u8> fails { infamous_installer.util.InstallError } {
+    let need = count * SECTOR
+    let off = first * SECTOR
+    if off + need > mem.len() {
+        fail infamous_installer.util.err("reading sectors $first..${first + count} (the image may be truncated)")
+    }
+    let out = std.bytes.Bytes.with_capacity(need)
+    out.push_bytes(mem[off..(off + need)])
+    out.into_vec()
+}
+
+priv fn read_raw_sectors_file(path: str, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let fd = std.sys.Fs.open(path, .Read) catch {
+        e => fail infamous_installer.util.err("opening $path: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let need = count * SECTOR
+    let off = first * SECTOR
+    let buf = std.bytes.Bytes.with_capacity(need)
+    let got = std.sys.Fs.read_at(fd, off, need, mut buf) catch {
+        e => fail infamous_installer.util.err("reading sectors $first..${first + count}: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    if got < need {
+        fail infamous_installer.util.err("reading sectors $first..${first + count} (the image may be truncated)")
+    }
+    buf.into_vec()
+}
+
+priv fn decrypt_sectors_inplace(aes: Aes128Dec, plain: Vec<PlainRange>, first: u64, count: u64, mut buf: [u8]) {
+    for i in 0u64..count {
+        let s = first + i
+        if is_plain_in(plain, s) {
+            continue
+        }
+        let iv = sector_iv(s)
+        let off = i * SECTOR
+        aes.decrypt_cbc(iv, mut buf[off..(off + SECTOR)])
+    }
+}
+
+priv fn is_plain_in(plain: Vec<PlainRange>, s: u64) -> bool {
+    if plain.len() == 0 {
+        return true
+    }
+    for i in 0u64..plain.len() {
+        let r = plain[i]
+        if s >= r.first.to_u64() && s <= r.last.to_u64() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_directory_tree_mem(iso: Iso) -> Vec<IsoEntry> fails { infamous_installer.util.InstallError } {
+    let .Some(mem) = iso.mem else { fail infamous_installer.util.err("internal: missing memory buffer") }
+    let has_root = false
+    let root_lba: u32 = 0u32
+    let root_len: u32 = 0u32
+    let joliet = false
+    for s in 16u64..64 {
+        if s >= iso.sectors {
+            break
+        }
+        let buf = read_raw_sectors_mem(mem.view_of(), s, 1)?
+        let raw = buf.view_of()
+        if !infamous_installer.util.bytes_eq(raw[1..6], b"CD001") {
+            fail infamous_installer.util.err("no ISO 9660 volume descriptor at sector $s")
+        }
+        let t = raw[0]
+        if t == 255u8 {
+            break
+        }
+        let lba = ps3_core.read_le_u32(raw, 158)
+        let len = ps3_core.read_le_u32(raw, 166)
+        if t == 1u8 && !has_root {
+            has_root = true
+            root_lba = lba
+            root_len = len
+            joliet = false
+        }
+        if t == 2u8 && raw[88] == '%' && raw[89] == '/' && (raw[90] == '@' || raw[90] == 'C' || raw[90] == 'E') {
+            has_root = true
+            root_lba = lba
+            root_len = len
+            joliet = true
+        }
+    }
+    if !has_root {
+        fail infamous_installer.util.err("no primary volume descriptor")
+    }
+    let out: Vec<IsoEntry> = []
+    let stack: Vec<DirTask> = [DirTask { prefix: "", lba: root_lba, len: root_len, depth: 0 }]
+    while stack.len() > 0 {
+        let task = stack.pop() catch { _ => break }
+        if task.depth > 32 {
+            fail infamous_installer.util.err("directory tree too deep")
+        }
+        let nsec = div_ceil_sector(task.len.to_u64())
+        let data = read_raw_sectors_mem(mem.view_of(), task.lba.to_u64(), nsec)?
+        walk_dir_buffer(data.view_of(), task, joliet, mut stack, mut out)
+    }
+    sort_iso_entries(mut out)
+    out
+}
+
+priv fn parse_directory_tree_file(iso: Iso) -> Vec<IsoEntry> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let has_root = false
+    let root_lba: u32 = 0u32
+    let root_len: u32 = 0u32
+    let joliet = false
+    for s in 16u64..64 {
+        if s >= iso.sectors {
+            break
+        }
+        let buf = read_raw_sectors_file(iso.path, s, 1)?
+        let raw = buf.view_of()
+        if !infamous_installer.util.bytes_eq(raw[1..6], b"CD001") {
+            fail infamous_installer.util.err("no ISO 9660 volume descriptor at sector $s")
+        }
+        let t = raw[0]
+        if t == 255u8 {
+            break
+        }
+        let lba = ps3_core.read_le_u32(raw, 158)
+        let len = ps3_core.read_le_u32(raw, 166)
+        if t == 1u8 && !has_root {
+            has_root = true
+            root_lba = lba
+            root_len = len
+            joliet = false
+        }
+        if t == 2u8 && raw[88] == '%' && raw[89] == '/' && (raw[90] == '@' || raw[90] == 'C' || raw[90] == 'E') {
+            has_root = true
+            root_lba = lba
+            root_len = len
+            joliet = true
+        }
+    }
+    if !has_root {
+        fail infamous_installer.util.err("no primary volume descriptor")
+    }
+    let out: Vec<IsoEntry> = []
+    let stack: Vec<DirTask> = [DirTask { prefix: "", lba: root_lba, len: root_len, depth: 0 }]
+    while stack.len() > 0 {
+        let task = stack.pop() catch { _ => break }
+        if task.depth > 32 {
+            fail infamous_installer.util.err("directory tree too deep")
+        }
+        let nsec = div_ceil_sector(task.len.to_u64())
+        let data = read_raw_sectors_file(iso.path, task.lba.to_u64(), nsec)?
+        walk_dir_buffer(data.view_of(), task, joliet, mut stack, mut out)
+    }
+    sort_iso_entries(mut out)
+    out
+}
+
+priv fn walk_dir_buffer(
+    data: [u8],
+    task: DirTask,
+    joliet: bool,
+    mut stack: Vec<DirTask>,
+    mut out: Vec<IsoEntry>,
+) {
+    let pos: u64 = 0
+    let pending: Option<IsoEntry> = .None
+    let limit = task.len.to_u64()
+    let max_pos = if limit < data.len() { limit } else { data.len() }
+    while pos < max_pos {
+        let rl = data[pos].to_u64()
+        if rl == 0 {
+            pos = (pos / SECTOR + 1) * SECTOR
+            continue
+        }
+        if pos + rl > data.len() || rl < 34 {
+            break
+        }
+        let nl = data[pos + 32].to_u64()
+        if 33 + nl > rl {
+            pos += rl
+            continue
+        }
+        let raw_name = data[(pos + 33)..(pos + 33 + nl)]
+        let elba = ps3_core.read_le_u32(data, pos + 2)
+        let elen = ps3_core.read_le_u32(data, pos + 10)
+        let flags = data[pos + 25]
+        pos += rl
+        if nl == 1 && (raw_name[0] == 0u8 || raw_name[0] == 1u8) {
+            continue
+        }
+        let decoded = if joliet {
+            decode_utf16_be(raw_name)
+        } else {
+            std.text.from_utf8_lossy(raw_name)
+        }
+        let name = clean_iso_name(decoded)
+        if name.len() == 0 || name.contains("/") || name.contains("\\") || name == ".." {
+            continue
+        }
+        let full = if task.prefix.len() == 0 {
+            name
+        } else {
+            "${task.prefix}/$name"
+        }
+        if (flags & 2u8) != 0u8 {
+            stack.push(DirTask { prefix: full, lba: elba, len: elen, depth: task.depth + 1 })
+            continue
+        }
+        let entry: IsoEntry = if pending is .Some(p) {
+            let p_copy = p.clone()
+            pending = .None
+            if p_copy.path == full {
+                p_copy.extents.push(IsoExtent { lba: elba, len: elen.to_u64() })
+                p_copy.size += elen.to_u64()
+                p_copy
+            } else {
+                out.push(p_copy)
+                let exts: Vec<IsoExtent> = [IsoExtent { lba: elba, len: elen.to_u64() }]
+                IsoEntry { path: full, extents: exts, size: elen.to_u64() }
+            }
+        } else {
+            let exts: Vec<IsoExtent> = [IsoExtent { lba: elba, len: elen.to_u64() }]
+            IsoEntry { path: full, extents: exts, size: elen.to_u64() }
+        }
+        if (flags & 0x80u8) != 0u8 {
+            pending = .Some(entry)
+        } else {
+            out.push(entry)
+        }
+    }
+    if pending is .Some(p) {
+        out.push(p.clone())
+    }
+}
+
+priv fn sort_iso_entries(mut xs: Vec<IsoEntry>) {
+    xs.sort_by { a, b => std.text.cmp(a.path, b.path) }
+}
+
+pub fn Iso.open_bytes(data: [u8]) -> Iso fails { infamous_installer.util.InstallError } {
+    if data.len() < 18 * SECTOR {
+        fail infamous_installer.util.err("image is too small to be a disc image")
+    }
+    let sectors = data.len() / SECTOR
+    let plain = parse_plain_regions(data[0..SECTOR], sectors)
+    let iso = Iso {
+        path: "",
+        mem: .Some(infamous_installer.util.slice_to_vec(data)),
+        sectors,
+        plain,
+        aes: .None,
+        decrypting: false,
+        files: [],
+    }
+    iso.files = parse_directory_tree_mem(iso)?
+    iso
+}
+
+pub fn Iso.open(path: str) -> Iso needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let .Some(len) = infamous_installer.util.file_size(path) else {
+        fail infamous_installer.util.err("opening $path: file not found")
+    }
+    if len < 18 * SECTOR {
+        fail infamous_installer.util.err("$path is too small to be a disc image")
+    }
+    let sectors = len / SECTOR
+    let s0 = read_raw_sectors_file(path, 0, 1)?
+    let plain = parse_plain_regions(s0.view_of(), sectors)
+    let iso = Iso {
+        path: path.clone(),
+        mem: .None,
+        sectors,
+        plain,
+        aes: .None,
+        decrypting: false,
+        files: [],
+    }
+    iso.files = parse_directory_tree_file(iso)?
+    iso
+}
+
+pub fn Iso.has_regions(iso: Iso) -> bool {
+    if iso.plain.len() == 0 {
+        return false
+    }
+    if iso.plain.len() == 1 && iso.plain[0].last.to_u64() + 1 >= iso.sectors {
+        return false
+    }
+    true
+}
+
+pub fn Iso.is_plain_sector(iso: Iso, s: u64) -> bool {
+    is_plain_in(iso.plain, s)
+}
+
+pub fn Iso.set_key(mut iso: Iso, key: [u8; 16]) {
+    iso.aes = .Some(Aes128Dec.new(key))
+}
+
+pub fn Iso.has_key(iso: Iso) -> bool {
+    iso.aes is .Some(_)
+}
+
+pub fn Iso.read_sectors_mem(iso: Iso, first: u64, count: u64) -> Vec<u8> fails { infamous_installer.util.InstallError } {
+    let .Some(mem) = iso.mem else {
+        fail infamous_installer.util.err("ISO is not memory-backed")
+    }
+    let buf = read_raw_sectors_mem(mem.view_of(), first, count)?
+    if iso.decrypting {
+        let .Some(aes) = iso.aes else {
+            fail infamous_installer.util.err("this disc image is encrypted and needs its disc key")
+        }
+        decrypt_sectors_inplace(aes, iso.plain, first, count, mut buf.slice_mut(0, buf.len()))
+    }
+    buf
+}
+
+pub fn Iso.read_sectors(iso: Iso, first: u64, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    if iso.mem is .Some(_) {
+        return iso.read_sectors_mem(first, count)?
+    }
+    let buf = read_raw_sectors_file(iso.path, first, count)?
+    if iso.decrypting {
+        let .Some(aes) = iso.aes else {
+            fail infamous_installer.util.err("this disc image is encrypted and needs its disc key")
+        }
+        decrypt_sectors_inplace(aes, iso.plain, first, count, mut buf.slice_mut(0, buf.len()))
+    }
+    buf
+}
+
+pub fn Iso.find(iso: Iso, path: str) -> Option<IsoEntry> {
+    for i in 0u64..iso.files.len() {
+        if infamous_installer.util.eq_ascii_ci(iso.files[i].path, path) {
+            return .Some(iso.files[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Iso.read_head_mem(iso: Iso, e: IsoEntry, max_bytes: u64) -> Vec<u8> fails { infamous_installer.util.InstallError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..e.extents.len() {
+        if out.len() >= max_bytes {
+            break
+        }
+        let ex = e.extents[i]
+        let rem = max_bytes - out.len()
+        let want = if ex.len < rem { ex.len } else { rem }
+        if want == 0 {
+            break
+        }
+        let buf = iso.read_sectors_mem(ex.lba.to_u64(), div_ceil_sector(want))?
+        out.push_bytes(buf.view_of()[0..want])
+    }
+    out.into_vec()
+}
+
+pub fn Iso.read_head(iso: Iso, e: IsoEntry, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..e.extents.len() {
+        if out.len() >= max_bytes {
+            break
+        }
+        let ex = e.extents[i]
+        let rem = max_bytes - out.len()
+        let want = if ex.len < rem { ex.len } else { rem }
+        if want == 0 {
+            break
+        }
+        let buf = iso.read_sectors(ex.lba.to_u64(), div_ceil_sector(want))?
+        out.push_bytes(buf.view_of()[0..want])
+    }
+    out.into_vec()
+}
+
+pub fn Iso.read_file_mem(iso: Iso, e: IsoEntry) -> Vec<u8> fails { infamous_installer.util.InstallError } {
+    iso.read_head_mem(e, e.size)?
+}
+
+pub fn Iso.read_file(iso: Iso, e: IsoEntry) -> Vec<u8> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    iso.read_head(e, e.size)?
+}
+
+/// Returns Some(true) if encrypted, Some(false) if plain, None if undetermined.
+pub fn Iso.detect_encryption_mem(mut iso: Iso) -> Option<bool> fails { infamous_installer.util.InstallError } {
+    if !iso.has_regions() {
+        return .Some(false)
+    }
+    let saved = iso.decrypting
+    iso.decrypting = false
+    let verdict: Option<bool> = .None
+    for i in 0u64..iso.files.len() {
+        let e = iso.files[i]
+        if e.size < 4 || e.extents.len() == 0 {
+            continue
+        }
+        let lba = e.extents[0].lba.to_u64()
+        if iso.is_plain_sector(lba) {
+            continue
+        }
+        let .Some(expect) = known_signature(e.path) else { continue }
+        let buf = iso.read_sectors_mem(lba, 1)?
+        verdict = .Some(!infamous_installer.util.bytes_starts_with(buf.view_of(), expect.view_of()))
+        break
+    }
+    iso.decrypting = saved
+    verdict
+}
+
+pub fn Iso.detect_encryption(mut iso: Iso) -> Option<bool> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    if iso.mem is .Some(_) {
+        return iso.detect_encryption_mem()?
+    }
+    if !iso.has_regions() {
+        return .Some(false)
+    }
+    let saved = iso.decrypting
+    iso.decrypting = false
+    let verdict: Option<bool> = .None
+    for i in 0u64..iso.files.len() {
+        let e = iso.files[i]
+        if e.size < 4 || e.extents.len() == 0 {
+            continue
+        }
+        let lba = e.extents[0].lba.to_u64()
+        if iso.is_plain_sector(lba) {
+            continue
+        }
+        let .Some(expect) = known_signature(e.path) else { continue }
+        let buf = iso.read_sectors(lba, 1)?
+        verdict = .Some(!infamous_installer.util.bytes_starts_with(buf.view_of(), expect.view_of()))
+        break
+    }
+    iso.decrypting = saved
+    verdict
+}
+
+pub fn Iso.key_works_mem(mut iso: Iso) -> bool {
+    let saved = iso.decrypting
+    iso.decrypting = true
+    let res: Option<bool> = .None
+    for i in 0u64..iso.files.len() {
+        let e = iso.files[i]
+        if e.size < 4 || e.extents.len() == 0 {
+            continue
+        }
+        let lba = e.extents[0].lba.to_u64()
+        if iso.is_plain_sector(lba) {
+            continue
+        }
+        let .Some(expect) = known_signature(e.path) else { continue }
+        let buf = iso.read_sectors_mem(lba, 1) catch {
+            _ => {
+                res = .Some(false)
+                break
+            }
+        }
+        res = .Some(infamous_installer.util.bytes_starts_with(buf.view_of(), expect.view_of()))
+        break
+    }
+    iso.decrypting = saved
+    res ?? true
+}
+
+pub fn Iso.key_works(mut iso: Iso) -> bool needs { std.sys.Fs } {
+    if iso.mem is .Some(_) {
+        return iso.key_works_mem()
+    }
+    let saved = iso.decrypting
+    iso.decrypting = true
+    let res: Option<bool> = .None
+    for i in 0u64..iso.files.len() {
+        let e = iso.files[i]
+        if e.size < 4 || e.extents.len() == 0 {
+            continue
+        }
+        let lba = e.extents[0].lba.to_u64()
+        if iso.is_plain_sector(lba) {
+            continue
+        }
+        let .Some(expect) = known_signature(e.path) else { continue }
+        let buf = iso.read_sectors(lba, 1) catch {
+            _ => {
+                res = .Some(false)
+                break
+            }
+        }
+        res = .Some(infamous_installer.util.bytes_starts_with(buf.view_of(), expect.view_of()))
+        break
+    }
+    iso.decrypting = saved
+    res ?? true
+}
+
+pub fn Iso.total_size(iso: Iso) -> u64 {
+    let sum: u64 = 0
+    for i in 0u64..iso.files.len() {
+        sum += iso.files[i].size
+    }
+    sum
+}
+
+pub fn Iso.filter_out_update(mut iso: Iso) {
+    let kept: Vec<IsoEntry> = []
+    for i in 0u64..iso.files.len() {
+        let p = infamous_installer.util.upper_ascii(iso.files[i].path)
+        if !p.starts_with("PS3_UPDATE/") {
+            kept.push(iso.files[i].clone())
+        }
+    }
+    iso.files = kept
+}
+
+pub fn Iso.extract(iso: Iso, out_dir: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let written_files: u64 = 0
+    let chunk_sectors: u64 = 512
+    for fi in 0u64..iso.files.len() {
+        let e = iso.files[fi]
+        let dst = infamous_installer.util.join_slash(out_dir, e.path)
+        infamous_installer.util.ensure_parent(dst)?
+        let out_bytes = std.bytes.Bytes.with_capacity(e.size)
+        for ei in 0u64..e.extents.len() {
+            let ex = e.extents[ei]
+            let left = ex.len
+            let s = ex.lba.to_u64()
+            while left > 0 {
+                let need_sec = div_ceil_sector(left)
+                let n = if need_sec < chunk_sectors { need_sec } else { chunk_sectors }
+                let buf = iso.read_sectors(s, n)?
+                let avail = n * SECTOR
+                let take = if left < avail { left } else { avail }
+                out_bytes.push_bytes(buf.view_of()[0..take])
+                left -= take
+                s += n
+            }
+        }
+        infamous_installer.util.write_file(dst, out_bytes.view_of())?
+        written_files += 1
+    }
+    written_files
+}
+
+/// Extracts only files under `PS3_GAME/USRDIR/` into `out_dir/PS3_GAME/USRDIR/...`.
+pub fn Iso.extract_usrdir(iso: Iso, out_dir: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let written_files: u64 = 0
+    for fi in 0u64..iso.files.len() {
+        let e = iso.files[fi]
+        if !infamous_installer.util.starts_with_ci(e.path, "PS3_GAME/USRDIR/") {
+            continue
+        }
+        let dst = infamous_installer.util.join_slash(out_dir, e.path)
+        let data = iso.read_file(e)?
+        infamous_installer.util.write_file(dst, data.view_of())?
+        written_files += 1
+    }
+    written_files
+}
+
+pub fn open_ready_bytes(data: [u8], key: Option<[u8; 16]>) -> Iso fails { infamous_installer.util.InstallError } {
+    let iso = Iso.open_bytes(data)?
+    match iso.detect_encryption_mem()? {
+        .Some(false) => iso,
+        enc => {
+            let .Some(k) = key else {
+                if enc is .Some(true) {
+                    fail infamous_installer.util.err("this disc image is encrypted (a 1:1 dump); it needs its disc key (.dkey file)")
+                }
+                return iso
+            }
+            iso.set_key(k)
+            if !iso.key_works_mem() {
+                fail infamous_installer.util.err("the disc key does not fit this disc image")
+            }
+            iso.decrypting = true
+            iso
+        }
+    }
+}
+
+pub fn open_ready(path: str, key: Option<[u8; 16]>) -> Iso needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let iso = Iso.open(path)?
+    let resolved_key: Option<[u8; 16]> = match key {
+        .Some(k) => .Some(k),
+        .None => match find_key_file(path) {
+            .Some(kp) => .Some(read_key_file(kp)?),
+            .None => .None,
+        },
+    }
+    match iso.detect_encryption()? {
+        .Some(false) => iso,
+        enc => {
+            let .Some(k) = resolved_key else {
+                if enc is .Some(true) {
+                    fail infamous_installer.util.err("this disc image is encrypted (a 1:1 dump); it needs its disc key (.dkey file)")
+                }
+                return iso
+            }
+            iso.set_key(k)
+            if !iso.key_works() {
+                fail infamous_installer.util.err("the disc key does not fit this disc image")
+            }
+            iso.decrypting = true
+            iso
+        }
+    }
+}

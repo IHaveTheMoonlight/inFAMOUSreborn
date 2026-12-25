@@ -23,6 +23,7 @@
 /* v33: set by the D3D12 backend when async vertex conversion is on; called before any
  * RSX-side write the guest can observe (labels, semaphores, reference, 2D transfers). */
 void (*g_rsx_vtx_sync)(void) = 0;
+volatile u32 g_rsx_vattr_gen = 1;   /* Wave 26: bumped on any vertex attrib / vertex_data4f / freq change */
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
 
 /* ---------------------------------------------------------------------------
@@ -107,6 +108,7 @@ void rsx_state_init(rsx_state* state)
     state->depth_dirty = 1;
     state->stencil_dirty = 1;
     state->texture_dirty = 1;
+    state->texture_dirty_mask = 0xFFFFu;
     state->vertex_dirty = 1;
     state->color_mask_dirty = 1;
     state->alpha_dirty = 1;
@@ -116,6 +118,39 @@ void rsx_state_init(rsx_state* state)
 /* ---------------------------------------------------------------------------
  * Method processing
  * -----------------------------------------------------------------------*/
+
+static int s_surfdbg_on = -1;
+static int s_rtt_dump_on = -1;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RSX_COLD_NOINLINE __attribute__((noinline))
+#else
+#define RSX_COLD_NOINLINE
+#endif
+
+static RSX_COLD_NOINLINE void rsx_log_surf_aoff(u32 data)
+{
+    if (s_surfdbg_on < 0) s_surfdbg_on = getenv("SURFDBG") ? 1 : 0;
+    if (!s_surfdbg_on) return;
+    static unsigned _seen[32];
+    static int _n = 0;
+    if (_n >= 32) return;
+    for (int k = 0; k < _n; k++) if (_seen[k] == data) return;
+    _seen[_n++] = data;
+    fprintf(stderr, "[SURF] color offset -> 0x%08X%c", data, 10);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_color_target(u32 data, const rsx_state* state)
+{
+    static int _ct = 0;
+    if (_ct >= 24) return;
+    if (s_rtt_dump_on < 0) s_rtt_dump_on = getenv("RTT_DUMP") ? 1 : 0;
+    if (!s_rtt_dump_on) return;
+    _ct++;
+    fprintf(stderr, "[RSXCT] color_target=0x%X offA=0x%X offB=0x%X offC=0x%X offD=0x%X%s",
+            data, state->surface_color_offset[0], state->surface_color_offset[1],
+            state->surface_color_offset[2], state->surface_color_offset[3], "\n");
+}
 
 static int process_surface_method(rsx_state* state, u32 method, u32 data)
 {
@@ -136,11 +171,7 @@ static int process_surface_method(rsx_state* state, u32 method, u32 data)
         return 0;
     case NV4097_SET_SURFACE_COLOR_AOFFSET:
         state->surface_color_offset[0] = data;
-        { static int _s = -1; if (_s < 0) _s = getenv("SURFDBG") ? 1 : 0;
-          static unsigned _seen[32]; static int _n = 0;
-          if (_s) { int f = 0; for (int k = 0; k < _n; k++) if (_seen[k] == data) f = 1;
-              if (!f && _n < 32) { _seen[_n++] = data;
-                  fprintf(stderr, "[SURF] color offset -> 0x%08X%c", data, 10); } } }
+        if (__builtin_expect(s_surfdbg_on != 0, 0)) rsx_log_surf_aoff(data);
         state->surface_dirty = 1;
         return 0;
     case NV4097_SET_SURFACE_COLOR_BOFFSET:
@@ -160,10 +191,7 @@ static int process_surface_method(rsx_state* state, u32 method, u32 data)
         state->surface_dirty = 1;
         return 0;
     case NV4097_SET_SURFACE_COLOR_TARGET:
-        { static int _ct=0; if ((_ct < 24 && _ct++ < 24) && getenv("RTT_DUMP"))
-            fprintf(stderr, "[RSXCT] color_target=0x%X offA=0x%X offB=0x%X offC=0x%X offD=0x%X%s",
-                    data, state->surface_color_offset[0], state->surface_color_offset[1],
-                    state->surface_color_offset[2], state->surface_color_offset[3], "\n"); }
+        if (__builtin_expect(s_rtt_dump_on != 0, 0)) rsx_log_color_target(data, state);
         state->color_target = data;
         state->surface_dirty = 1;
         return 0;
@@ -240,6 +268,7 @@ static int process_texture_method(rsx_state* state, u32 method, u32 data)
 
     tex->dirty = 1;
     state->texture_dirty = 1;
+    state->texture_dirty_mask |= (1u << unit);
     return 0;
 }
 
@@ -285,6 +314,7 @@ static int process_texture_control3(rsx_state* state, u32 method, u32 data)
     state->textures[unit].control3 = data;
     state->textures[unit].dirty = 1;
     state->texture_dirty = 1;
+    state->texture_dirty_mask |= (1u << unit);
     return 0;
 }
 
@@ -322,6 +352,7 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
         attr->enabled   = (attr->size != 0);
         attr->format    = data;
         state->vertex_dirty = 1;
+        g_rsx_vattr_gen++;
         return 0;
     }
 
@@ -330,6 +361,7 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
         u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) / 4;
         state->vertex_attribs[index].offset = data;
         state->vertex_dirty = 1;
+        g_rsx_vattr_gen++;
         return 0;
     }
 
@@ -351,8 +383,11 @@ volatile u32 g_rsx_vp_gen = 1;
 volatile unsigned g_rsx_frame_verts = 0;  /* FRAME_DRAWS: vertices (indices) submitted this frame */
 volatile unsigned g_rsx_frame_xverts = 0; /* ... expanded to triangle lists (what the D3D12 VP path stores) */
 volatile unsigned long long g_rsx_frame_pbytes = 0; /* ... x 16 B x (highest enabled attrib + 1) */
-static void frame_vert_account(const rsx_state* st, u32 count)
+static int s_frame_draws_on = -1;
+static RSX_COLD_NOINLINE void frame_vert_account_slow(const rsx_state* st, u32 count)
 {
+    if (s_frame_draws_on < 0) s_frame_draws_on = getenv("FRAME_DRAWS") ? 1 : 0;
+    if (!s_frame_draws_on) return;
     u32 x = count;
     switch (st->primitive_type) {
     case RSX_PRIMITIVE_QUADS: x = count / 4 * 6; break;
@@ -366,13 +401,19 @@ static void frame_vert_account(const rsx_state* st, u32 count)
     g_rsx_frame_pbytes += (unsigned long long)x * 16u * (unsigned)(hi + 1);
 }
 
+static inline void frame_vert_account(const rsx_state* st, u32 count)
+{
+    if (__builtin_expect(s_frame_draws_on == 0, 1)) return;
+    frame_vert_account_slow(st, count);
+}
 
 /* v33 STENCIL_LOG=<n>: the first n distinct (fp, depth, stencil) states at draw time. */
-static void rsx_stencil_log(const rsx_state* st)
+static int s_stencil_log_cap = -1;
+static int s_stencil_log_n = 0;
+static RSX_COLD_NOINLINE void rsx_stencil_log_slow(const rsx_state* st)
 {
-    static int cap = -1; static int n = 0;
-    if (cap < 0) { const char* e = getenv("STENCIL_LOG"); cap = e ? atoi(e) : 0; }
-    if (!cap || n >= cap) return;
+    if (s_stencil_log_cap < 0) { const char* e = getenv("STENCIL_LOG"); s_stencil_log_cap = e ? atoi(e) : 0; }
+    if (!s_stencil_log_cap || s_stencil_log_n >= s_stencil_log_cap) return;
     { static int f = -1; static u32 lo = 0, hi = 0;
       if (f < 0) { const char* e = getenv("STENCIL_FP"); f = e ? 1 : 0; if (e) { lo = (u32)strtoul(e, NULL, 16); const char* c = strchr(e, '-'); hi = c ? (u32)strtoul(c + 1, NULL, 16) : lo; } }
       if (f && (st->shader_program < lo || st->shader_program > hi)) return; }
@@ -385,7 +426,7 @@ static void rsx_stencil_log(const rsx_state* st)
     u32 k3 = (st->depth_test_enable << 31) | (st->depth_mask << 30) | (st->depth_func & 0xFFFF);
     for (int i = 0; i < ns; i++) if (seen[i][0] == k0 && seen[i][1] == k1 && seen[i][2] == k2 && seen[i][3] == k3) return;
     if (ns < 512) { seen[ns][0] = k0; seen[ns][1] = k1; seen[ns][2] = k2; seen[ns][3] = k3; ns++; }
-    n++;
+    s_stencil_log_n++;
     fprintf(stderr, "[BLENDST] en=%d sf=0x%X df=0x%X eq=0x%X col=0x%X cmask=0x%X\n", st->blend_enable, st->blend_sfactor, st->blend_dfactor, st->blend_equation, st->blend_color, st->color_mask);
     fprintf(stderr, "[STENCIL] fp=0x%08X ct=0x%X surf=0x%X zeta=0x%X | z test=%d write=%d func=0x%X | s en=%d 2s=%d func=0x%X ref=0x%X fmask=0x%X wmask=0x%X ops=%X/%X/%X | back func=0x%X ref=0x%X ops=%X/%X/%X\n",
             st->shader_program, st->color_target, st->surface_color_offset[0], st->surface_zeta_offset,
@@ -394,6 +435,297 @@ static void rsx_stencil_log(const rsx_state* st)
             st->stencil_op_fail, st->stencil_op_zfail, st->stencil_op_zpass,
             st->bstencil_func, st->bstencil_ref, st->bstencil_op_fail, st->bstencil_op_zfail, st->bstencil_op_zpass);
 }
+
+static inline void rsx_stencil_log(const rsx_state* st)
+{
+    if (__builtin_expect(s_stencil_log_cap == 0 || s_stencil_log_n >= s_stencil_log_cap, 1)) {
+        if (__builtin_expect(s_stencil_log_cap >= 0, 1)) return;
+    }
+    rsx_stencil_log_slow(st);
+}
+
+/* Cold logging / diagnostic helpers kept out of rsx_process_method so its hot path
+ * uses a tiny stack frame with zero XMM spills. */
+static int s_any_trace = -1;
+static long long s_mhist_after = -2, s_mhist_len = 4000000LL, s_mhist_cnt_all = 0;
+static int s_rsx_trace_cap = -1, s_rsx_trace_n = 0;
+static int s_imm_trace_cap = -1, s_imm_trace_n = 0;
+static int s_rsx_pd = -1;
+static int s_fp_dump_on = -1;
+static char s_fp_dump_dir[256];
+static int s_vdata_dbg_on = -1;
+static int s_load_dbg_on = -1;
+static int s_tconst_dbg_on = -1;
+static int s_seq_dbg_on = -1;
+static int s_mvp_dbg_on = -1;
+static int s_unk_ns = 0;
+
+static RSX_COLD_NOINLINE void rsx_trace_init_and_run(rsx_state* state, u32 method, u32 data)
+{
+    if (s_any_trace < 0) {
+        const char* mh = getenv("RSX_MHIST");
+        s_mhist_after = mh ? atoll(mh) * 1000LL : -1;
+        if (mh && strchr(mh, ':')) s_mhist_len = atoll(strchr(mh, ':') + 1) * 1000LL;
+        const char* rt = getenv("RSX_TRACE");
+        s_rsx_trace_cap = rt ? (atoi(rt) > 1 ? atoi(rt) : 250) : 0;
+        const char* it = getenv("IMM_MTRACE");
+        s_imm_trace_cap = it ? atoi(it) : 0;
+        const char* pd = getenv("RSX_PREDISPATCH");
+        s_rsx_pd = (pd && *pd == '0') ? 0 : 1;
+        s_any_trace = (s_mhist_after >= 0 || s_rsx_trace_cap > 0 || s_imm_trace_cap > 0) ? 1 : 0;
+    }
+    if (s_mhist_after >= 0) {
+        static unsigned _cnt[0x4000]; static unsigned _last[0x4000];
+        s_mhist_cnt_all++;
+        if ((s_mhist_cnt_all % 250000) == 0) fprintf(stderr, "[mhist] n=%lld\n", s_mhist_cnt_all);
+        if (s_mhist_cnt_all > s_mhist_after && s_mhist_cnt_all <= s_mhist_after + s_mhist_len) {
+            unsigned k = (method >> 2) & 0x3FFF; _cnt[k]++; _last[k] = data;
+        }
+        if (s_mhist_cnt_all == s_mhist_after + s_mhist_len) {
+            fprintf(stderr, "[mhist] after %lld methods:\n", s_mhist_cnt_all);
+            for (unsigned k = 0; k < 0x4000; k++)
+                if (_cnt[k]) fprintf(stderr, "[mhist] 0x%04X %8u last=0x%08X\n", k << 2, _cnt[k], _last[k]);
+        }
+    }
+    if (s_rsx_trace_cap && s_rsx_trace_n < s_rsx_trace_cap) {
+        s_rsx_trace_n++;
+        fprintf(stderr, "[rsxm] method=0x%04X data=0x%08X\n", method, data);
+    }
+    if (s_imm_trace_cap && state->in_begin_end && s_imm_trace_n < s_imm_trace_cap) {
+        s_imm_trace_n++;
+        fprintf(stderr, "[immm] method=0x%04X data=0x%08X\n", method, data);
+    }
+}
+
+static RSX_COLD_NOINLINE void rsx_log_label_write(u32 addr, u32 val, u32 raw)
+{
+    static int _l = 0;
+    if (_l < 8) { _l++; fprintf(stderr, "[RSX] label write @0x%08X = 0x%08X (sync fence, raw 0x%08X)\n", addr, val, raw); }
+}
+
+static RSX_COLD_NOINLINE void rsx_log_aa_control(u32 data, u32 fp)
+{
+    static u32 seen[32]; static int ns = 0;
+    if (ns >= 32) return;
+    for (int i = 0; i < ns; i++) if (seen[i] == data) return;
+    seen[ns++] = data;
+    fprintf(stderr, "[AA] ANTI_ALIASING_CONTROL = 0x%08X (msaa %u, alpha-to-coverage %u, alpha-to-one %u, sample mask 0x%04X; fp 0x%X)\n",
+            data, data & 1u, (data >> 4) & 1u, (data >> 8) & 1u, data >> 16, fp);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_mrt_mask(u32 data, u32 fp)
+{
+    static u32 seen[16]; static int ns = 0;
+    if (ns >= 16) return;
+    for (int i = 0; i < ns; i++) if (seen[i] == data) return;
+    seen[ns++] = data;
+    fprintf(stderr, "[MRT] colour mask MRT = 0x%08X (fp 0x%X)\n", data, fp);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_mrt_blend(u32 data, int blend_en, u32 fp)
+{
+    static u32 seen[16]; static int ns = 0;
+    if (ns >= 16) return;
+    for (int i = 0; i < ns; i++) if (seen[i] == data) return;
+    seen[ns++] = data;
+    fprintf(stderr, "[MRT] blend enable MRT = 0x%08X (RT0 blend %d, fp 0x%X)\n", data, blend_en, fp);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_clear(const rsx_state* state, u32 data)
+{
+    static int _c = 0;
+    if (_c < 12) { _c++; fprintf(stderr, "[RSX] CLEAR_SURFACE mask=0x%X color=0x%08X\n", data, state->color_clear_value); }
+    static long cl = -2; static long n = 0;
+    if (cl == -2) { const char* e = getenv("CLEAR_LOG"); cl = e ? atol(e) : -1; }
+    if (cl >= 0 && n++ >= cl && n < cl + 60000)
+        fprintf(stderr, "[CLR] #%ld mask=0x%X surf=0x%X ct=0x%X zeta=0x%X color=0x%08X zs=0x%08X\n", n, data,
+                state->surface_color_offset[0], state->color_target, state->surface_zeta_offset,
+                state->color_clear_value, state->zstencil_clear_value);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_depth_range(float mn, float mx, u32 fp)
+{
+    static float seen[16][2]; static int ns = 0;
+    if (ns >= 16) return;
+    for (int i = 0; i < ns; i++) if (seen[i][0] == mn && seen[i][1] == mx) return;
+    seen[ns][0] = mn; seen[ns][1] = mx; ns++;
+    fprintf(stderr, "[RSX] depth range [%g, %g] (fp 0x%X)\n", mn, mx, fp);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_depth_bounds(int en, float mn, float mx, u32 fp)
+{
+    static u32 seen[16][3]; static int ns = 0;
+    if (ns >= 16) return;
+    u32 bmn, bmx; memcpy(&bmn, &mn, 4); memcpy(&bmx, &mx, 4);
+    for (int i = 0; i < ns; i++) if (seen[i][0] == (u32)en && seen[i][1] == bmn && seen[i][2] == bmx) return;
+    seen[ns][0] = (u32)en; seen[ns][1] = bmn; seen[ns][2] = bmx; ns++;
+    fprintf(stderr, "[RSX] depth bounds %s [%g, %g] (fp 0x%X)\n", en ? "ON" : "off", mn, mx, fp);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_fog(u32 mode, float p0, float p1)
+{
+    static u32 seen[24][3]; static int ns = 0;
+    if (ns >= 24) return;
+    u32 bp0, bp1; memcpy(&bp0, &p0, 4); memcpy(&bp1, &p1, 4);
+    for (int i = 0; i < ns; i++) if (seen[i][0] == mode && seen[i][1] == bp0 && seen[i][2] == bp1) return;
+    seen[ns][0] = mode; seen[ns][1] = bp0; seen[ns][2] = bp1; ns++;
+    fprintf(stderr, "[FOG] mode=0x%X p0=%g p1=%g%c", mode, p0, p1, 10);
+}
+
+static RSX_COLD_NOINLINE void rsx_log_vdata4f(u32 idx, u32 lane, float f)
+{
+    if (s_vdata_dbg_on < 0) s_vdata_dbg_on = getenv("VDATA_DBG") ? 1 : 0;
+    static int _n = 0;
+    if (s_vdata_dbg_on && _n < 400) { _n++; fprintf(stderr, "[VDATA4F] attr=%u lane=%u = %.4f%c", idx, lane, f, 10); }
+}
+
+static RSX_COLD_NOINLINE void rsx_log_tc_load(u32 data)
+{
+    if (s_load_dbg_on < 0) s_load_dbg_on = getenv("LOAD_DBG") ? 1 : 0;
+    static int _n = 0;
+    if (s_load_dbg_on && _n < 200) { _n++; fprintf(stderr, "[LOAD] transform_constant_load = %u\n", data); }
+}
+
+static RSX_COLD_NOINLINE void rsx_log_tconst(u32 load, u32 slot, u32 lane, float f)
+{
+    if (s_tconst_dbg_on < 0) s_tconst_dbg_on = getenv("TCONST_DBG") ? 1 : 0;
+    if (s_seq_dbg_on < 0) s_seq_dbg_on = getenv("SEQ_DBG") ? 1 : 0;
+    static int _n = 0, _max = -1, _sq = 0, _all = -1;
+    if (s_tconst_dbg_on) {
+        if (_max < 0) { const char* m = getenv("TCONST_MAX"); _max = m ? atoi(m) : 64; }
+        if (_all < 0) _all = getenv("TCONST_ALL") ? 1 : 0;
+        int _hit = _all ? (_n < _max) : (slot >= 12 && slot <= 30 && _n < 400);
+        if (_hit) { _n++; fprintf(stderr, "[TCONST] load=%u slot=%u lane=%u = %.4f\n", load, slot, lane, f); }
+    }
+    if (s_seq_dbg_on && slot == 256 && lane == 0 && _sq < 500) {
+        _sq++;
+        fprintf(stderr, "[SEQ] upload c256.x=%.4f (load=%u)\n", f, load);
+    }
+}
+
+static RSX_COLD_NOINLINE void rsx_fp_dump_check(const rsx_state* state)
+{
+    if (s_fp_dump_on < 0) {
+        const char* e = getenv("FP_DUMP");
+        s_fp_dump_on = (e && *e) ? 1 : 0;
+        if (s_fp_dump_on) snprintf(s_fp_dump_dir, sizeof s_fp_dump_dir, "%s", e);
+    }
+    if (!s_fp_dump_on) return;
+    static u32 tseen[16];
+    for (int ai = 0; ai < 16; ai++) {
+        const rsx_vertex_attrib* va = &state->vertex_attribs[ai];
+        if (!va->enabled || !va->stride) continue;
+        if (!(tseen[ai] & (1u << (va->type & 31)))) {
+            tseen[ai] |= 1u << (va->type & 31);
+            fprintf(stderr, "[VTXTYPES] attr %d type %u size %u stride %u (fp 0x%08X)\n",
+                    ai, va->type, va->size, va->stride, state->shader_program);
+        }
+    }
+    static u32 seen[1024]; static unsigned nseen = 0;
+    u32 fpa = state->shader_program; unsigned i;
+    for (i = 0; i < nseen; i++) if (seen[i] == fpa) break;
+    if (i == nseen && nseen < 1024) {
+        seen[nseen++] = fpa;
+        extern u32 cellGcmResolveLocated(int local, u32 offset);
+        extern uint8_t* vm_base;
+        extern int rsx_fp_decompile_ex(const u8*, u32, u32, u32, char*, u32);
+        u32 off = cellGcmResolveLocated((fpa & 3u) == 1, fpa & ~3u);
+        char path[400];
+        snprintf(path, sizeof path, "%s/fp_%08X_ct%02X.bin", s_fp_dump_dir, fpa, state->color_target);
+        FILE* f = fopen(path, "wb");
+        if (f) { fwrite(vm_base + off, 1, 4096, f); fclose(f); }
+        static char hl[65536];
+        int n = rsx_fp_decompile_ex(vm_base + off, 4096, state->shader_control & 0x40u, 0u, hl, sizeof hl);
+        snprintf(path, sizeof path, "%s/fp_%08X_ct%02X.hlsl", s_fp_dump_dir, fpa, state->color_target);
+        f = fopen(path, "w");
+        if (f) { fprintf(f, "// fp=0x%08X ctrl=0x%X color_target=0x%X n=%d\n%s\n", fpa, state->shader_control,
+                         state->color_target, n, n > 0 ? hl : "(decompile failed)"); fclose(f); }
+    }
+}
+
+static RSX_COLD_NOINLINE void rsx_imm_draw(rsx_state* state)
+{
+    static int s_imm_off = -1;
+    if (s_imm_off < 0) s_imm_off = getenv("RSX_NO_IMMEDIATE") ? 1 : 0;
+    if (s_imm_off) return;
+    static unsigned s_imm_n = 0;
+    if (s_imm_n < 8) {
+        s_imm_n++;
+        fprintf(stderr, "[RSX] immediate-mode draw prim=%u verts=%u\n",
+                state->primitive_type, state->imm_count);
+    }
+    int saved[RSX_MAX_VERTEX_ATTRIBS];
+    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++) {
+        saved[i] = state->vertex_attribs[i].enabled;
+        state->vertex_attribs[i].enabled = 0;
+    }
+    { static int _id = -1, _in = 0; if (_id < 0) _id = getenv("IMM_DBG") ? 1 : 0;
+      if (_id && _in < 12) { _in++;
+        for (u32 _v = 0; _v < state->imm_count; _v++) {
+            fprintf(stderr, "[IMM] draw prim=%u v%u:", state->primitive_type, _v);
+            for (int _a = 0; _a < 16; _a++) {
+                const float* q = state->imm_verts[_v][_a];
+                if (q[0] || q[1] || q[2] || (q[3] && q[3] != 1.0f))
+                    fprintf(stderr, " a%d=(%.3f,%.3f,%.3f,%.3f)", _a, q[0], q[1], q[2], q[3]);
+            }
+            fprintf(stderr, "\n");
+        } } }
+    state->imm_active = 1;
+    rsx_backend* const bk = s_backend;
+    if (bk->set_vertex_attribs) bk->set_vertex_attribs(bk->userdata, state);
+    bk->draw_arrays(bk->userdata, state->primitive_type, 0, state->imm_count);
+    state->imm_active = 0;
+    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++)
+        state->vertex_attribs[i].enabled = saved[i];
+    state->vertex_dirty = 1;
+}
+
+static RSX_COLD_NOINLINE void rsx_log_draw_arrays(const rsx_state* state, u32 first, u32 count)
+{
+    static int _d = 0;
+    if (_d < 32) { _d++; fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
+    if (s_seq_dbg_on < 0) s_seq_dbg_on = getenv("SEQ_DBG") ? 1 : 0;
+    static int _sq = 0;
+    if (s_seq_dbg_on && _sq < 500) {
+        _sq++;
+        fprintf(stderr, "[SEQ] DRAW surf0=0x%X c256.x=%.4f c257.y=%.4f\n",
+                state->surface_color_offset[0], state->vertex_constants[256][0],
+                state->vertex_constants[257][1]);
+    }
+    if (s_mvp_dbg_on < 0) s_mvp_dbg_on = getenv("MVPDBG") ? 1 : 0;
+    if (s_mvp_dbg_on && state->surface_color_offset[0] == 0xCC0000) {
+        static int _once = 0;
+        if (!_once) {
+            _once = 1;
+            for (int s = 0; s < RSX_MAX_VERTEX_CONSTANTS; s++) {
+                const float* v = state->vertex_constants[s];
+                if (v[0] || v[1] || v[2] || v[3])
+                    fprintf(stderr, "[MVP] c[%3d] = %10.4f %10.4f %10.4f %10.4f\n",
+                            s, v[0], v[1], v[2], v[3]);
+            }
+        }
+    }
+}
+
+static RSX_COLD_NOINLINE void rsx_log_draw_indexed(const rsx_state* state, u32 first, u32 count)
+{
+    static int _d = 0;
+    if (_d < 8) {
+        _d++;
+        fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n",
+                state->primitive_type, first, count, state->index_array_offset, state->index_array_dma);
+    }
+}
+
+static RSX_COLD_NOINLINE void rsx_log_unknown_method(u32 method, u32 data)
+{
+    static u32 seen[96];
+    if (s_unk_ns >= 96) return;
+    for (int i = 0; i < s_unk_ns; i++) if (seen[i] == method) return;
+    seen[s_unk_ns++] = method;
+    fprintf(stderr, "[RSX-UNK] method 0x%04X = 0x%08X (first time)\n", method, data);
+}
+
 /* v221C DCOAL (see cellGcmSys.c gcm_dcoal_*): one DRAW_INDEX_ARRAY RUN = the contiguous (first, 256) arguments of ONE
  * non-incrementing DRAW_INDEX_ARRAY packet, handed to the back end as a single draw_indexed(first, total). Nothing can
  * change state between the arguments of one packet, so this is exactly the per-argument handler below with the counts
@@ -403,476 +735,370 @@ void rsx_draw_index_run(rsx_state* state, u32 first, u32 count)
 {
     frame_vert_account(state, count);
     ps3_ms("rsx:draw_indexed");
-    if (s_backend && s_backend->draw_indexed) {
+    rsx_backend* const bk = s_backend;
+    if (__builtin_expect(bk != NULL && bk->draw_indexed != NULL, 1)) {
         rsx_stencil_log(state);
-        s_backend->draw_indexed(s_backend->userdata, state->primitive_type, first, count);
+        bk->draw_indexed(bk->userdata, state->primitive_type, first, count);
+    }
+}
+/* Wave 27: fast SET_BEGIN_END(prim != 0) directly from cellGcmSys.c O(1) switch (bypasses rsx_process_method) */
+void rsx_begin_draw_fast(rsx_state* state, u32 data)
+{
+    state->primitive_type = data;
+    state->in_begin_end = 1;
+    state->begin_epoch++;
+    g_rsx_frame_draws++;
+    state->imm_count = 0;
+    rsx_backend* const bk = s_backend;
+    if (__builtin_expect(bk != NULL, 1)) {
+        if (__builtin_expect(state->surface_dirty, 0) && bk->set_render_target)
+            bk->set_render_target(bk->userdata, state);
+        if (__builtin_expect(state->viewport_dirty, 0) && bk->set_viewport)
+            bk->set_viewport(bk->userdata, state);
+        if (__builtin_expect(state->blend_dirty, 0) && bk->set_blend)
+            bk->set_blend(bk->userdata, state);
+        if (__builtin_expect(state->depth_dirty | state->stencil_dirty, 0) && bk->set_depth_stencil)
+            bk->set_depth_stencil(bk->userdata, state);
+        if (__builtin_expect(state->color_mask_dirty, 0) && bk->set_color_mask)
+            bk->set_color_mask(bk->userdata, state);
+        if (__builtin_expect(state->alpha_dirty, 0) && bk->set_alpha_test)
+            bk->set_alpha_test(bk->userdata, state);
+        if (__builtin_expect(state->shader_dirty, 0) && bk->set_shader)
+            bk->set_shader(bk->userdata, state);
+        if (state->vertex_dirty && bk->set_vertex_attribs)
+            bk->set_vertex_attribs(bk->userdata, state);
+        if (state->texture_dirty && bk->bind_texture) {
+            u32 tm = state->texture_dirty_mask;
+            while (tm) {
+                const u32 i = (u32)__builtin_ctz(tm);
+                tm &= tm - 1u;
+                bk->bind_texture(bk->userdata, i, &state->textures[i]);
+                state->textures[i].dirty = 0;
+            }
+            state->texture_dirty_mask = 0;
+        }
+        state->surface_dirty = 0;
+        state->viewport_dirty = 0;
+        state->blend_dirty = 0;
+        state->depth_dirty = 0;
+        state->stencil_dirty = 0;
+        state->color_mask_dirty = 0;
+        state->alpha_dirty = 0;
+        state->shader_dirty = 0;
+        state->vertex_dirty = 0;
+        state->texture_dirty = 0;
     }
 }
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
-    /* RSX_MHIST=<k>[:<len_k>]: after <k> thousand methods, count the next len_k thousand (default 4000) and
-     * print a histogram (method offset, count, last data) -- what a frame is made of. */
-    { static long long _mh=-2, _ml=4000000LL; static long long _mc=0; static unsigned _cnt[0x4000]; static unsigned _last[0x4000];
-      if(_mh==-2){ const char* e=getenv("RSX_MHIST"); _mh = e ? atoll(e)*1000LL : -1; if(e&&strchr(e,':')) _ml=atoll(strchr(e,':')+1)*1000LL; }
-      if(_mh>=0){ _mc++; if((_mc%250000)==0) fprintf(stderr,"[mhist] n=%lld\n",_mc); if(_mc>_mh && _mc<=_mh+_ml){ unsigned k=(method>>2)&0x3FFF; _cnt[k]++; _last[k]=data; }
-        if(_mc==_mh+_ml){ fprintf(stderr,"[mhist] after %lld methods:\n", _mc);
-          for(unsigned k=0;k<0x4000;k++) if(_cnt[k]) fprintf(stderr,"[mhist] 0x%04X %8u last=0x%08X\n", k<<2, _cnt[k], _last[k]); } } }
-    /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
-     * The fixed 250 was spent entirely on boot-time setup, so the methods around
-     * the first real draw -- exactly the ones worth seeing -- were never traced. */
-    { static int _rt=-1; if(_rt<0){ const char* e=getenv("RSX_TRACE");
-        _rt = e ? (atoi(e) > 1 ? atoi(e) : 250) : 0; }
-      if(_rt){ static int _m=0; if((_m < _rt && _m++ < _rt)) fprintf(stderr,"[rsxm] method=0x%04X data=0x%08X\n", method, data); } }
-    /* IMM_MTRACE=<N>: trace the first N methods issued INSIDE a BEGIN/END pair
-     * (immediate-mode vertex data order matters: attribute 0 provokes the vertex). */
-    { static int _it=-1; if(_it<0){ const char* e=getenv("IMM_MTRACE"); _it = e ? atoi(e) : 0; }
-      if(_it && state->in_begin_end){ static int _m=0; if((_m < _it && _m++ < _it)) fprintf(stderr,"[immm] method=0x%04X data=0x%08X\n", method, data); } }
-    /* v181 hot-method pre-dispatch (perf181 [mhist], generic FIFO methods: BEGIN_END 13.3 %, DRAW_INDEX_ARRAY 11.2 %,
-     * INDEX_ARRAY_ADDRESS / _DMA 6.6 % each, TRANSFORM_PROGRAM words ~10 %). They sat 60-90 comparisons down the chain
-     * below. Every statement between here and their handlers is guarded by its own method test (checked), so jumping
-     * straight to the handlers is exactly the old behaviour. RSX_PREDISPATCH=0 = old chain. */
-    { static int s_pd = -1;
-      if (__builtin_expect(s_pd < 0, 0)) { const char* e = getenv("RSX_PREDISPATCH"); s_pd = (e && *e == '0') ? 0 : 1; }
-      if (s_pd) {
-          switch (method) {
-          case NV4097_SET_INDEX_ARRAY_ADDRESS: state->index_array_offset = data; return 0;
-          case NV4097_SET_INDEX_ARRAY_DMA:     state->index_array_dma = data; return 0;
-          case NV4097_SET_BEGIN_END:           goto m_begin_end;
-          case NV4097_DRAW_INDEX_ARRAY:        goto m_draw_index_array;
-          default:
-              if (method >= NV4097_SET_TRANSFORM_PROGRAM && method < NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) goto m_transform_program;
-              break;
-          }
-      } }
-    /* Back-end write label / semaphore (cellGcmSetWriteBackEndLabel): the RSX
-     * writes a value to a report/label the CPU polls for CPU<->RSX sync (double
-     * buffering). Real hardware DOES this; without it the game's frame-fence
-     * loop (func_0006E6E0 polling label 0x41 @ 0x03000410) spins forever and
-     * never reaches render. NV4097_SET_SEMAPHORE_OFFSET(0x1D6C)=offset (index*0x10
-     * into the GCM label window @0x03000000); NV4097_BACK_END_WRITE_SEMAPHORE_
-     * RELEASE(0x1D70)=value. Also NV406E semaphore release (0x0010 offset/0x0014
-     * value) for the sub-channel path. */
-    /* NV4097_SET_FREQUENCY_DIVIDER_OPERATION: per-attribute modulo/divide mask
-     * for the frequency divisor (instancing). Captured for read_vp_vertex. */
-    if (method == 0x00001FC0) { state->frequency_divider_op = data; return 0; }
+    static u32 s_sem_off = 0;
+    if (__builtin_expect(s_any_trace != 0, 0))
+        rsx_trace_init_and_run(state, method, data);
 
-    { static u32 s_sem_off = 0;
-      if (method == 0x1D6C) { s_sem_off = data; return 0; }
-      if (method == 0x1D70) {
-        extern void vm_write32(uint32_t a, uint32_t v);
-        if (g_rsx_vtx_sync) g_rsx_vtx_sync();   /* v33: the guest may reuse vertex memory after this label */
-        /* The RSX back-end semaphore write swaps bytes 0<->2 of the value (hw
-         * quirk); libgcm's cellGcmSetWriteBackEndLabel PRE-swaps to compensate
-         * (SDK gcm_implementation_sub.h: "// swap byte 0 and 2"). Writing the
-         * FIFO value verbatim left the label byte-swapped, so gcmutil's
-         * cellGcmUtilFinish poll (label 255 == sLabelVal, starts at 1) compared
-         * 0x00010000 != 1 and spun forever (gcm/cube sample hang after init).
-         * Apply the same swap the hardware does so the pre-swap cancels out. */
-        u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
-        vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
-        { static int _l=0; if((_l < 8 && _l++ < 8)) fprintf(stderr,"[RSX] label write @0x%08X = 0x%08X (sync fence, raw 0x%08X)\n", VM_HLE_INJECT_BASE+(s_sem_off&0xFFFFFF), val, data); }
+    /* Fast O(1) switch for single-address NV4097/NV406E methods (replaces the old 40-branch if-chain). */
+    switch (method) {
+    case NV4097_SET_INDEX_ARRAY_ADDRESS:
+        state->index_array_offset = data;
         return 0;
-      }
-      if (method == 0x1D74) {
+    case NV4097_SET_INDEX_ARRAY_DMA:
+        state->index_array_dma = data;
+        return 0;
+    case NV4097_SET_BEGIN_END:
+        if (data != 0) {
+            if (__builtin_expect(s_fp_dump_on != 0, 0)) rsx_fp_dump_check(state);
+            rsx_begin_draw_fast(state, data);
+        } else {
+            state->in_begin_end = 0;
+            if (__builtin_expect(state->imm_count != 0 && s_backend && s_backend->draw_arrays, 0))
+                rsx_imm_draw(state);
+            state->imm_count = 0;
+        }
+        return 0;
+    case NV4097_DRAW_INDEX_ARRAY: {
+        u32 first = data & 0xFFFFFFu;
+        u32 count = ((data >> 24) & 0xFFu) + 1u;
+        { static int _d = 0; if (__builtin_expect(_d < 8, 0)) { _d++; rsx_log_draw_indexed(state, first, count); } }
+        rsx_draw_index_run(state, first, count);
+        return 0;
+    }
+    case NV4097_DRAW_ARRAYS: {
+        u32 first = data & 0xFFFFFFu;
+        u32 count = ((data >> 24) & 0xFFu) + 1u;
+        { static int _d = 0; if (__builtin_expect(_d < 32 || s_seq_dbg_on != 0 || s_mvp_dbg_on != 0, 0)) { _d++; rsx_log_draw_arrays(state, first, count); } }
+        frame_vert_account(state, count);
+        ps3_ms("rsx:draw_arrays");
+        rsx_backend* const bk = s_backend;
+        if (__builtin_expect(bk != NULL && bk->draw_arrays != NULL, 1)) {
+            rsx_stencil_log(state);
+            bk->draw_arrays(bk->userdata, state->primitive_type, first, count);
+        }
+        return 0;
+    }
+    case 0x00001FC0:
+        state->frequency_divider_op = data;
+        g_rsx_vattr_gen++;
+        return 0;
+    case 0x1D6C:
+        s_sem_off = data;
+        return 0;
+    case 0x1D70: {
+        extern void vm_write32(uint32_t a, uint32_t v);
+        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+        u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+        u32 addr = VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu);
+        vm_write32(addr, val);
+        { static int _l = 0; if (__builtin_expect(_l < 8, 0)) { _l++; rsx_log_label_write(addr, val, data); } }
+        return 0;
+    }
+    case 0x1D74: {
         extern void vm_write32(uint32_t a, uint32_t v);
         if (g_rsx_vtx_sync) g_rsx_vtx_sync();
         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), data);
         return 0;
-      } }
-    if ((method >= 0x200 && method <= 0x23C) ||
-        (method >= 0x280 && method <= 0x28C))
-        return process_surface_method(state, method, data);
-
-    /* Texture methods: 0x1A00..0x1A00 + 16*0x20 - 1 */
-    if (method >= 0x1A00 && method < 0x1A00 + RSX_MAX_TEXTURES * 0x20)
-        return process_texture_method(state, method, data);
-
-    /* Texture CONTROL3: 0x1840..0x187C */
-    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
-        method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4)
-        return process_texture_control3(state, method, data);
-
-    /* Vertex texture units: 0x0900..0x097C */
-    if (method >= NV4097_SET_VERTEX_TEXTURE_OFFSET &&
-        method < NV4097_SET_VERTEX_TEXTURE_OFFSET + RSX_MAX_VERTEX_TEXTURES * 0x20)
-        return process_vertex_texture_method(state, method, data);
-
-    /* Vertex attribute FORMAT: 0x1740..0x177C */
-    if (method >= 0x1740 && method < 0x1740 + RSX_MAX_VERTEX_ATTRIBS * 4)
-        return process_vertex_attrib_method(state, method, data);
-
-    /* Vertex attribute OFFSET: 0x1680..0x16BC */
-    if (method >= 0x1680 && method < 0x1680 + RSX_MAX_VERTEX_ATTRIBS * 4)
-        return process_vertex_attrib_method(state, method, data);
-
-    /* Viewport */
-    /* Viewport transform: window = ndc*scale + offset. The z lane is the
-     * GL->[0,1] depth remap (offset.z=0.5/scale.z=0.5); without honoring it,
-     * GL-convention projections (SDK gcm samples) get their near-camera
-     * geometry clipped by D3D's 0<=z<=w rule (gcm/cube: missing polygons). */
-    if (method >= 0x0A20 && method < 0x0A30) {
-        u32 f = data; float v; memcpy(&v, &f, 4);
-        state->viewport_offset[(method - 0x0A20) >> 2] = v;
-        return 0;
     }
-    if (method >= 0x0A30 && method < 0x0A40) {
-        u32 f = data; float v; memcpy(&v, &f, 4);
-        state->viewport_scale[(method - 0x0A30) >> 2] = v;
-        return 0;
-    }
-
-    if (method == NV4097_SET_VIEWPORT_HORIZONTAL) {
-        state->viewport_x = data & 0xFFFF;
-        state->viewport_w = (data >> 16) & 0xFFFF;
+    case NV4097_SET_VIEWPORT_HORIZONTAL:
+        state->viewport_x = data & 0xFFFFu;
+        state->viewport_w = (data >> 16) & 0xFFFFu;
         state->viewport_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_VIEWPORT_VERTICAL) {
-        state->viewport_y = data & 0xFFFF;
-        state->viewport_h = (data >> 16) & 0xFFFF;
+    case NV4097_SET_VIEWPORT_VERTICAL:
+        state->viewport_y = data & 0xFFFFu;
+        state->viewport_h = (data >> 16) & 0xFFFFu;
         state->viewport_dirty = 1;
         return 0;
-    }
-
-    /* v39: NV4097_SET_ANTI_ALIASING_CONTROL (0x1D7C): bit 0 MSAA enable, bit 4 ALPHA-TO-COVERAGE,
-     * bit 8 alpha-to-one, bits 16-31 sample mask. Titles fade far-LOD meshes with alpha-to-coverage;
-     * ignoring it drew inFamous' whole-world LOD pass (alpha 0 = invisible on hardware) over the lit
-     * frame. Kept in a global (read by the D3D12 backend at record time; RSX thread only) so
-     * rsx_commands.h -- and every file including it -- does not change. */
-    if (method == 0x1D7C) {
+    case 0x1D7C: {
         extern u32 g_rsx_aa_control;
         g_rsx_aa_control = data;
-        { static u32 seen[32]; static int ns = 0; int k = 0;
-          for (int i = 0; i < ns; i++) if (seen[i] == data) { k = 1; break; }
-          if (!k && ns < 32) { seen[ns++] = data;
-              fprintf(stderr, "[AA] ANTI_ALIASING_CONTROL = 0x%08X (msaa %u, alpha-to-coverage %u, alpha-to-one %u, sample mask 0x%04X; fp 0x%X)\n",
-                      data, data & 1u, (data >> 4) & 1u, (data >> 8) & 1u, data >> 16, state->shader_program); } }
+        rsx_log_aa_control(data, state->shader_program);
         return 0;
     }
-
-    /* v90: MRT colour masks / MRT blend enables (were "[RSX-UNK]"). Decals that blend into
-     * the G-buffer mask the normal target's ALPHA (material data) off; without the mask
-     * they wrote alpha 0 around every leaf/garbage decal -> black squares after lighting. */
-    if (method == 0x0370) { state->color_mask_mrt = data; state->mrt_seen |= 1; state->color_mask_dirty = 1;
-        { static u32 seen[16]; static int ns = 0; int k = 0; for (int i = 0; i < ns; i++) if (seen[i] == data) k = 1;
-          if (!k && ns < 16) { seen[ns++] = data; fprintf(stderr, "[MRT] colour mask MRT = 0x%08X (fp 0x%X)\n", data, state->shader_program); } }
-        return 0; }
-    if (method == 0x036C) { state->blend_enable_mrt = data; state->mrt_seen |= 2; state->blend_dirty = 1;
-        { static u32 seen[16]; static int ns = 0; int k = 0; for (int i = 0; i < ns; i++) if (seen[i] == data) k = 1;
-          if (!k && ns < 16) { seen[ns++] = data; fprintf(stderr, "[MRT] blend enable MRT = 0x%08X (RT0 blend %d, fp 0x%X)\n", data, state->blend_enable, state->shader_program); } }
-        return 0; }
-    /* Color mask */
-    if (method == NV4097_SET_COLOR_MASK) {
+    case 0x0370:
+        state->color_mask_mrt = data;
+        state->mrt_seen |= 1;
+        state->color_mask_dirty = 1;
+        rsx_log_mrt_mask(data, state->shader_program);
+        return 0;
+    case 0x036C:
+        state->blend_enable_mrt = data;
+        state->mrt_seen |= 2;
+        state->blend_dirty = 1;
+        rsx_log_mrt_blend(data, state->blend_enable, state->shader_program);
+        return 0;
+    case NV4097_SET_COLOR_MASK:
         state->color_mask = data;
         state->color_mask_dirty = 1;
         return 0;
-    }
-
-    /* Alpha test */
-    if (method == NV4097_SET_ALPHA_TEST_ENABLE) {
+    case NV4097_SET_ALPHA_TEST_ENABLE:
         state->alpha_test_enable = data ? 1 : 0;
         state->alpha_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_ALPHA_FUNC) {
+    case NV4097_SET_ALPHA_FUNC:
         state->alpha_func = data;
         state->alpha_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_ALPHA_REF) {
+    case NV4097_SET_ALPHA_REF:
         state->alpha_ref = data;
         state->alpha_dirty = 1;
         return 0;
-    }
-
-    /* Clear */
-    if (method == NV4097_SET_COLOR_CLEAR_VALUE) {
+    case NV4097_SET_COLOR_CLEAR_VALUE:
         state->color_clear_value = data;
         return 0;
-    }
-    if (method == NV4097_SET_ZSTENCIL_CLEAR_VALUE) {
+    case NV4097_SET_ZSTENCIL_CLEAR_VALUE:
         state->zstencil_clear_value = data;
         return 0;
-    }
-    if (method == NV4097_CLEAR_SURFACE) {
-        { static int _c=0; if ((_c < 12 && _c++ < 12)) fprintf(stderr, "[RSX] CLEAR_SURFACE mask=0x%X color=0x%08X\n", data, state->color_clear_value); }
-        { static long cl = -2; static long n = 0;   /* v33 CLEAR_LOG=<skip>: log clears after <skip> clears */
-          if (cl == -2) { const char* e = getenv("CLEAR_LOG"); cl = e ? atol(e) : -1; }
-          if (cl >= 0 && n++ >= cl && n < cl + 60000)
-              fprintf(stderr, "[CLR] #%ld mask=0x%X surf=0x%X ct=0x%X zeta=0x%X color=0x%08X zs=0x%08X\n", n, data,
-                      state->surface_color_offset[0], state->color_target, state->surface_zeta_offset,
-                      state->color_clear_value, state->zstencil_clear_value); }
+    case NV4097_CLEAR_SURFACE:
+        rsx_log_clear(state, data);
         if (s_backend && s_backend->clear) {
             float depth = (float)(state->zstencil_clear_value >> 8) / (float)0xFFFFFF;
             u8 stencil = state->zstencil_clear_value & 0xFF;
             s_backend->clear(s_backend->userdata, data,
-                           state->color_clear_value, depth, stencil);
+                             state->color_clear_value, depth, stencil);
         }
         return 0;
-    }
-
-    /* Blend */
-    if (method == NV4097_SET_BLEND_ENABLE) {
+    case NV4097_SET_BLEND_ENABLE:
         state->blend_enable = data ? 1 : 0;
         state->blend_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_BLEND_FUNC_SFACTOR) {
+    case NV4097_SET_BLEND_FUNC_SFACTOR:
         state->blend_sfactor = data;
         state->blend_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_BLEND_FUNC_DFACTOR) {
+    case NV4097_SET_BLEND_FUNC_DFACTOR:
         state->blend_dfactor = data;
         state->blend_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_BLEND_EQUATION) {
+    case NV4097_SET_BLEND_EQUATION:
         state->blend_equation = data;
         state->blend_dirty = 1;
         return 0;
-    }
-
-    /* Depth */
-    if (method == NV4097_SET_DEPTH_TEST_ENABLE) {
+    case NV4097_SET_DEPTH_TEST_ENABLE:
         state->depth_test_enable = data ? 1 : 0;
         state->depth_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_DEPTH_FUNC) {
+    case NV4097_SET_DEPTH_FUNC:
         state->depth_func = data;
         state->depth_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_DEPTH_MASK) {
+    case NV4097_SET_DEPTH_MASK:
         state->depth_mask = data ? 1 : 0;
         state->depth_dirty = 1;
         return 0;
-    }
-
-    /* Stencil */
-    /* v33: depth range (cellGcmSetViewport min/max). Skyboxes / far-LOD passes use
-     * min = max = 1 so they only land where the depth buffer is still clear. */
-    if (method == 0x0394 || method == 0x0398) {
+    case 0x0394: {
         float f; memcpy(&f, &data, 4);
-        if (method == 0x0394) state->clip_min = f; else state->clip_max = f;
-        if (method == 0x0398) { static float seen[16][2]; static int ns = 0; int k = 0;
-            for (int i = 0; i < ns; i++) if (seen[i][0] == state->clip_min && seen[i][1] == state->clip_max) k = 1;
-            if (!k && ns < 16) { seen[ns][0] = state->clip_min; seen[ns][1] = state->clip_max; ns++;
-                fprintf(stderr, "[RSX] depth range [%g, %g] (fp 0x%X)\n", state->clip_min, state->clip_max, state->shader_program); } }
+        state->clip_min = f;
         return 0;
     }
-    /* v35: depth bounds test (inFamous masks its far-LOD city meshes with it: they are
-     * drawn over the whole frame, coincident with the real geometry, and only survive
-     * where the stored depth is far). */
-    if (method == 0x0380 || method == 0x0384 || method == 0x0388) {
-        if (method == 0x0380) state->depth_bounds_enable = data ? 1 : 0;
-        else { float f; memcpy(&f, &data, 4);
-               if (method == 0x0384) state->depth_bounds_min = f; else state->depth_bounds_max = f; }
+    case 0x0398: {
+        float f; memcpy(&f, &data, 4);
+        state->clip_max = f;
+        rsx_log_depth_range(state->clip_min, state->clip_max, state->shader_program);
+        return 0;
+    }
+    case 0x0380:
+        state->depth_bounds_enable = data ? 1 : 0;
         state->depth_dirty = 1;
-        { static u32 seen[16][3]; static int ns = 0; int k = 0; u32 mn, mx;
-          memcpy(&mn, &state->depth_bounds_min, 4); memcpy(&mx, &state->depth_bounds_max, 4);
-          for (int i = 0; i < ns; i++) if (seen[i][0] == (u32)state->depth_bounds_enable && seen[i][1] == mn && seen[i][2] == mx) k = 1;
-          if (!k && ns < 16) { seen[ns][0] = (u32)state->depth_bounds_enable; seen[ns][1] = mn; seen[ns][2] = mx; ns++;
-              fprintf(stderr, "[RSX] depth bounds %s [%g, %g] (fp 0x%X)\n", state->depth_bounds_enable ? "ON" : "off",
-                      state->depth_bounds_min, state->depth_bounds_max, state->shader_program); } }
+        rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
+        return 0;
+    case 0x0384: {
+        float f; memcpy(&f, &data, 4);
+        state->depth_bounds_min = f;
+        state->depth_dirty = 1;
+        rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
         return 0;
     }
-    /* v33: stencil write mask + two-sided (back face) stencil */
-    if (method == 0x032C) { state->stencil_wmask = data; state->stencil_dirty = 1; return 0; }
-    if (method >= 0x0348 && method <= 0x0364) {
-        switch (method) {
-        case 0x0348: state->stencil2_enable = data ? 1 : 0; break;
-        case 0x034C: state->bstencil_wmask = data; break;
-        case 0x0350: state->bstencil_func = data; break;
-        case 0x0354: state->bstencil_ref = data; break;
-        case 0x0358: state->bstencil_mask = data; break;
-        case 0x035C: state->bstencil_op_fail = data; break;
-        case 0x0360: state->bstencil_op_zfail = data; break;
-        case 0x0364: state->bstencil_op_zpass = data; break;
-        }
-        state->stencil_dirty = 1; return 0;
+    case 0x0388: {
+        float f; memcpy(&f, &data, 4);
+        state->depth_bounds_max = f;
+        state->depth_dirty = 1;
+        rsx_log_depth_bounds(state->depth_bounds_enable, state->depth_bounds_min, state->depth_bounds_max, state->shader_program);
+        return 0;
     }
-    if (method == NV4097_SET_STENCIL_TEST_ENABLE) {
+    case 0x032C: state->stencil_wmask = data; state->stencil_dirty = 1; return 0;
+    case 0x0348: state->stencil2_enable = data ? 1 : 0; state->stencil_dirty = 1; return 0;
+    case 0x034C: state->bstencil_wmask = data; state->stencil_dirty = 1; return 0;
+    case 0x0350: state->bstencil_func = data; state->stencil_dirty = 1; return 0;
+    case 0x0354: state->bstencil_ref = data; state->stencil_dirty = 1; return 0;
+    case 0x0358: state->bstencil_mask = data; state->stencil_dirty = 1; return 0;
+    case 0x035C: state->bstencil_op_fail = data; state->stencil_dirty = 1; return 0;
+    case 0x0360: state->bstencil_op_zfail = data; state->stencil_dirty = 1; return 0;
+    case 0x0364: state->bstencil_op_zpass = data; state->stencil_dirty = 1; return 0;
+    case NV4097_SET_STENCIL_TEST_ENABLE:
         state->stencil_test_enable = data ? 1 : 0;
         state->stencil_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_STENCIL_FUNC) {
+    case NV4097_SET_STENCIL_FUNC:
         state->stencil_func = data;
         state->stencil_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_STENCIL_FUNC_REF) {
+    case NV4097_SET_STENCIL_FUNC_REF:
         state->stencil_ref = data;
         state->stencil_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_STENCIL_FUNC_MASK) {
+    case NV4097_SET_STENCIL_FUNC_MASK:
         state->stencil_mask = data;
         state->stencil_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_STENCIL_OP_FAIL) {
+    case NV4097_SET_STENCIL_OP_FAIL:
         state->stencil_op_fail = data;
         state->stencil_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_STENCIL_OP_ZFAIL) {
+    case NV4097_SET_STENCIL_OP_ZFAIL:
         state->stencil_op_zfail = data;
         state->stencil_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_STENCIL_OP_ZPASS) {
+    case NV4097_SET_STENCIL_OP_ZPASS:
         state->stencil_op_zpass = data;
         state->stencil_dirty = 1;
         return 0;
-    }
-
-    /* Culling */
-    if (method == NV4097_SET_CULL_FACE_ENABLE) {
+    case NV4097_SET_CULL_FACE_ENABLE:
         state->cull_face_enable = data ? 1 : 0;
         return 0;
-    }
-    if (method == NV4097_SET_CULL_FACE) {
+    case NV4097_SET_CULL_FACE:
         state->cull_face = data;
         return 0;
-    }
-    if (method == NV4097_SET_FRONT_FACE) {
+    case NV4097_SET_FRONT_FACE:
         state->front_face = data;
         return 0;
-    }
-
-    /* Shader programs */
-    if (method == NV4097_SET_SHADER_PROGRAM) {
-        /*
-         * Fragment program address register:
-         *   [1:0]  location (0 = local, 1 = main)
-         *   [31:2] offset (4-byte aligned)
-         */
+    case NV4097_SET_SHADER_PROGRAM:
         state->shader_program = data;
         state->fragment_program_addr = data & ~0x3u;
         state->shader_dirty = 1;
         return 0;
-    }
-    if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
-        /* Vertex program load slot — instruction index (each = 16 bytes).
-         * Following NV4097_SET_TRANSFORM_PROGRAM words fill from here. */
+    case NV4097_SET_TRANSFORM_PROGRAM_LOAD:
         state->transform_program_load = data;
         state->vp_ucode_write = data * 16;
         state->shader_dirty = 1;
         return 0;
-    }
-
-    if (method == NV4097_SET_TRANSFORM_PROGRAM_START) {
+    case NV4097_SET_TRANSFORM_PROGRAM_START:
         if (state->transform_program_start != data) state->vp_dirty = 1;
         state->transform_program_start = data;
         state->shader_dirty = 1;
         return 0;
+    case NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK:
+        state->vertex_attrib_output_mask = data;
+        return 0;
+    case NV4097_SET_TRANSFORM_CONSTANT_LOAD:
+        if (__builtin_expect(s_load_dbg_on != 0, 0)) rsx_log_tc_load(data);
+        state->transform_constant_load = data;
+        return 0;
+    case 0x08CC:
+        state->fog_mode = data;
+        rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
+        return 0;
+    case 0x08D0:
+    case 0x08D4: {
+        float f; memcpy(&f, &data, 4);
+        state->fog_param[(method - 0x08D0) >> 2] = f;
+        rsx_log_fog(state->fog_mode, state->fog_param[0], state->fog_param[1]);
+        return 0;
+    }
+    case NV4097_SET_SHADER_CONTROL:
+        state->shader_control = data;
+        state->shader_dirty = 1;
+        return 0;
+    case NV4097_SET_SCISSOR_HORIZONTAL:
+        state->scissor_x = data & 0xFFFFu;
+        state->scissor_w = (data >> 16) & 0xFFFFu;
+        return 0;
+    case NV4097_SET_SCISSOR_VERTICAL:
+        state->scissor_y = data & 0xFFFFu;
+        state->scissor_h = (data >> 16) & 0xFFFFu;
+        return 0;
+    case 0x0050:
+        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+        g_rsx_last_reference = data;
+        return 0;
+    case 0xE920:
+    case 0xE924:
+        return 0;
+    default:
+        break;
     }
 
-    /* NV4097_SET_TRANSFORM_PROGRAM[0..31] — a run of 32-bit vertex-program
-     * microcode words appended at the current write cursor. Capture them so the
-     * backend can decompile the real VP (4 words = one NV40 instruction). */
-    m_transform_program:   /* v181 pre-dispatch target */
+    /* Register-block methods */
     if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
         method <  NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
         u32 w = state->vp_ucode_write;
         if (w + 4 <= sizeof(state->vp_ucode)) {
-            /* data is host-endian already; store as little-endian bytes. */
-            { u32 old; memcpy(&old, &state->vp_ucode[w], 4);
-              if (old != data || w + 4 > state->vp_ucode_bytes) g_rsx_vp_gen++; }   /* v64 */
-            state->vp_ucode[w+0] = (u8)(data);
-            state->vp_ucode[w+1] = (u8)(data >> 8);
-            state->vp_ucode[w+2] = (u8)(data >> 16);
-            state->vp_ucode[w+3] = (u8)(data >> 24);
+            u32 old; memcpy(&old, &state->vp_ucode[w], 4);
+            if (old != data || w + 4 > state->vp_ucode_bytes) g_rsx_vp_gen++;
+            memcpy(&state->vp_ucode[w], &data, 4);
             state->vp_ucode_write = w + 4;
             if (w + 4 > state->vp_ucode_bytes) state->vp_ucode_bytes = w + 4;
             state->vp_dirty = 1;
         }
         return 0;
     }
-    if (method == NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK) {
-        state->vertex_attrib_output_mask = data;
-        return 0;
-    }
-    /* NV4097_SET_VERTEX_DATA4F_M (0x1C00): the constant/"current" value for each
-     * vertex attribute, 16 attributes x 4 floats. The hardware feeds this to
-     * every vertex when the attribute's ARRAY is disabled -- it is not zero.
-     *
-     * Rubber Ducky leaves attribute 3 (diffuse colour) disabled and sets it here
-     * instead; its duck shader computes (lighting * col0) * texture + spec, so a
-     * zero col0 multiplies the texture away and the ducks rendered as a dim grey
-     * specular term only -- present in the framebuffer, invisible on screen.
-     * SET_VERTEX_DATA2F/4UB/2S/4S are the other encodings of the same register
-     * file; add them if a title needs them. */
-    /* NV4097_SET_VERTEX_DATA2F_M (0x1880, 2 floats per attribute) and
-     * SET_VERTEX_DATA4UB_M (0x1940, one packed word per attribute): the same
-     * constant register file in other encodings. Inside BEGIN/END they are
-     * immediate-mode vertex data, and writing attribute 0 completes a vertex. */
-    if (method >= 0x1880u && method < 0x1880u + RSX_MAX_VERTEX_ATTRIBS * 8u) {
-        u32 idx  = (method - 0x1880u) >> 3;
-        u32 lane = ((method - 0x1880u) >> 2) & 1;
-        float f; memcpy(&f, &data, 4);
-        state->vertex_data4f[idx][lane] = f;
-        if (lane == 1) { state->vertex_data4f[idx][2] = 0.0f; state->vertex_data4f[idx][3] = 1.0f; }
-        if (idx == 0 && lane == 1 && state->in_begin_end && state->imm_count < RSX_IMM_MAX_VERTS)
-            memcpy(state->imm_verts[state->imm_count++], state->vertex_data4f, sizeof(state->vertex_data4f));
-        return 0;
-    }
-    if (method >= 0x1940u && method < 0x1940u + RSX_MAX_VERTEX_ATTRIBS * 4u) {
-        u32 idx = (method - 0x1940u) >> 2;
-        /* Bytes in memory order are x,y,z,w; data arrives host-endian. */
-        state->vertex_data4f[idx][0] = (float)((data >> 24) & 0xFF) / 255.0f;
-        state->vertex_data4f[idx][1] = (float)((data >> 16) & 0xFF) / 255.0f;
-        state->vertex_data4f[idx][2] = (float)((data >>  8) & 0xFF) / 255.0f;
-        state->vertex_data4f[idx][3] = (float)( data        & 0xFF) / 255.0f;
-        return 0;
-    }
-    if (method >= 0x1C00u && method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u) {
-        u32 idx  = (method - 0x1C00u) >> 4;         /* attribute */
-        u32 lane = ((method - 0x1C00u) >> 2) & 3;   /* x/y/z/w   */
-        float f; memcpy(&f, &data, 4);
-        state->vertex_data4f[idx][lane] = f;
-        if (idx == 0 && lane == 3 && state->in_begin_end && state->imm_count < RSX_IMM_MAX_VERTS)
-            memcpy(state->imm_verts[state->imm_count++], state->vertex_data4f, sizeof(state->vertex_data4f));
-        { static int _d = -1; if (_d < 0) _d = getenv("VDATA_DBG") ? 1 : 0;
-          static int _n = 0;
-          if (_d && _n < 400) { _n++;
-            fprintf(stderr, "[VDATA4F] attr=%u lane=%u = %.4f%c", idx, lane, f, 10); } }
-        return 0;
-    }
-
-    if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
-        { static int _n=0, _e=-1; if (_e < 0) _e = getenv("LOAD_DBG") ? 1 : 0; if (_e && (_n < 200 && _n++ < 200))
-            fprintf(stderr, "[LOAD] transform_constant_load = %u\n", data); }
-        state->transform_constant_load = data;
-        return 0;
-    }
-
-    /* NV4097_SET_TRANSFORM_CONSTANT[0..63] — up to 64 dwords (16 vec4s) per
-     * command. Each register slot writes to a lane of one vertex constant
-     * vec4: vec_index = LOAD + (reg_offset/4), lane = reg_offset%4.
-     * The data arrives as a host-endian u32; reinterpret the bits as float
-     * because the game's intent is "these 32 bits are a float". The hardware
-     * does NOT auto-advance LOAD between commands — games re-issue
-     * SET_TRANSFORM_CONSTANT_LOAD before each block. */
     if (method >= NV4097_SET_TRANSFORM_CONSTANT &&
         method <  NV4097_SET_TRANSFORM_CONSTANT + 64 * 4) {
-        u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) / 4;
+        u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) >> 2;
         u32 slot = state->transform_constant_load + (reg_offset >> 2);
         u32 lane = reg_offset & 3;
         if (slot < RSX_MAX_VERTEX_CONSTANTS) {
-            float f;
-            memcpy(&f, &data, 4);
-            { static int _en=-1; if(_en<0){const char*e=getenv("TCONST_DBG");_en=e?1:0;}
-              static int _n=0;
-              static int _max=-1; if(_max<0){const char*m=getenv("TCONST_MAX");_max=m?atoi(m):64;}
-              int _hit = _en && (getenv("TCONST_ALL") ? (_n<_max) : (slot>=12 && slot<=30 && _n<400));
-              if(_hit){ _n++; fprintf(stderr,"[TCONST] load=%u slot=%u lane=%u = %.4f\n", state->transform_constant_load, slot, lane, f); } }
+            float f; memcpy(&f, &data, 4);
+            if (__builtin_expect(s_tconst_dbg_on != 0 || s_seq_dbg_on != 0, 0))
+                rsx_log_tconst(state->transform_constant_load, slot, lane, f);
             state->vertex_constants[slot][lane] = f;
-            { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && slot==256 && lane==0 && (_sq < 500 && _sq++ < 500))
-                fprintf(stderr, "[SEQ] upload c256.x=%.4f (load=%u)\n", f, state->transform_constant_load); }
             if (!state->vertex_constants_dirty) {
                 state->vertex_constants_lo = slot;
                 state->vertex_constants_hi = slot;
@@ -884,243 +1110,71 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
         }
         return 0;
     }
+    if ((method >= 0x200 && method <= 0x23C) ||
+        (method >= 0x280 && method <= 0x28C))
+        return process_surface_method(state, method, data);
 
-    /* Draw */
-    m_begin_end:   /* v181 pre-dispatch target */
-    if (method == NV4097_SET_BEGIN_END) {
-        if (data != 0) {
-            state->primitive_type = data;
-            state->in_begin_end = 1;
-            state->begin_epoch++;
-            { extern volatile unsigned g_rsx_frame_draws; g_rsx_frame_draws++; }
-            state->imm_count = 0;
-            /* v32 FP_DUMP=<dir>: every distinct fragment program's raw ucode (4 KB) and
-             * its decompiled HLSL, named by address + colour target, for offline
-             * shader debugging (works with the null backend). */
-            { static int s_fd = -1; static char s_dir[256];
-              if (s_fd < 0) { const char* e = getenv("FP_DUMP"); s_fd = (e && *e) ? 1 : 0;
-                              if (s_fd) snprintf(s_dir, sizeof s_dir, "%s", e); }
-              if (s_fd) {
-                  static u32 tseen[16];
-                  for (int ai = 0; ai < 16; ai++) {
-                      const rsx_vertex_attrib* va = &state->vertex_attribs[ai];
-                      if (!va->enabled || !va->stride) continue;
-                      if (!(tseen[ai] & (1u << (va->type & 31)))) { tseen[ai] |= 1u << (va->type & 31);
-                          fprintf(stderr, "[VTXTYPES] attr %d type %u size %u stride %u (fp 0x%08X)\n",
-                                  ai, va->type, va->size, va->stride, state->shader_program); }
-                  }
-                  static u32 seen[1024]; static unsigned nseen = 0;
-                  u32 fpa = state->shader_program; unsigned i;
-                  for (i = 0; i < nseen; i++) if (seen[i] == fpa) break;
-                  if (i == nseen && nseen < 1024) {
-                      seen[nseen++] = fpa;
-                      extern u32 cellGcmResolveLocated(int local, u32 offset);
-                      extern uint8_t* vm_base;
-                      extern int rsx_fp_decompile_ex(const u8*, u32, u32, u32, char*, u32);
-                      u32 off = cellGcmResolveLocated((fpa & 3u) == 1, fpa & ~3u);
-                      char path[400];
-                      snprintf(path, sizeof path, "%s/fp_%08X_ct%02X.bin", s_dir, fpa, state->color_target);
-                      FILE* f = fopen(path, "wb");
-                      if (f) { fwrite(vm_base + off, 1, 4096, f); fclose(f); }
-                      static char hl[65536];
-                      int n = rsx_fp_decompile_ex(vm_base + off, 4096, state->shader_control & 0x40u, 0u, hl, sizeof hl);
-                      snprintf(path, sizeof path, "%s/fp_%08X_ct%02X.hlsl", s_dir, fpa, state->color_target);
-                      f = fopen(path, "w");
-                      if (f) { fprintf(f, "// fp=0x%08X ctrl=0x%X color_target=0x%X n=%d\n%s\n", fpa, state->shader_control,
-                                       state->color_target, n, n > 0 ? hl : "(decompile failed)"); fclose(f); }
-                  }
-              } }
+    if (method >= 0x1A00 && method < 0x1A00 + RSX_MAX_TEXTURES * 0x20)
+        return process_texture_method(state, method, data);
 
-            /* Flush dirty state to backend before drawing */
-            if (s_backend) {
-                if (state->surface_dirty && s_backend->set_render_target)
-                    s_backend->set_render_target(s_backend->userdata, state);
-                if (state->viewport_dirty && s_backend->set_viewport)
-                    s_backend->set_viewport(s_backend->userdata, state);
-                if (state->blend_dirty && s_backend->set_blend)
-                    s_backend->set_blend(s_backend->userdata, state);
-                if ((state->depth_dirty || state->stencil_dirty) && s_backend->set_depth_stencil)
-                    s_backend->set_depth_stencil(s_backend->userdata, state);
-                if (state->color_mask_dirty && s_backend->set_color_mask)
-                    s_backend->set_color_mask(s_backend->userdata, state);
-                if (state->alpha_dirty && s_backend->set_alpha_test)
-                    s_backend->set_alpha_test(s_backend->userdata, state);
-                if (state->shader_dirty && s_backend->set_shader)
-                    s_backend->set_shader(s_backend->userdata, state);
-                if (state->vertex_dirty && s_backend->set_vertex_attribs)
-                    s_backend->set_vertex_attribs(s_backend->userdata, state);
+    if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
+        method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4)
+        return process_texture_control3(state, method, data);
 
-                /* Bind dirty textures */
-                if (state->texture_dirty && s_backend->bind_texture) {
-                    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) {
-                        if (state->textures[i].dirty) {
-                            s_backend->bind_texture(s_backend->userdata, i, &state->textures[i]);
-                            state->textures[i].dirty = 0;
-                        }
-                    }
-                }
+    if (method >= NV4097_SET_VERTEX_TEXTURE_OFFSET &&
+        method < NV4097_SET_VERTEX_TEXTURE_OFFSET + RSX_MAX_VERTEX_TEXTURES * 0x20)
+        return process_vertex_texture_method(state, method, data);
 
-                state->surface_dirty = 0;
-                state->viewport_dirty = 0;
-                state->blend_dirty = 0;
-                state->depth_dirty = 0;
-                state->stencil_dirty = 0;
-                state->color_mask_dirty = 0;
-                state->alpha_dirty = 0;
-                state->shader_dirty = 0;
-                state->vertex_dirty = 0;
-                state->texture_dirty = 0;
-            }
-        } else {
-            state->in_begin_end = 0;
-            /* Immediate-mode vertices collected since BEGIN: draw them now, with
-             * every vertex array switched off so the fetch reads imm_verts. */
-            if (state->imm_count && s_backend && s_backend->draw_arrays) {
-                static int s_imm_off = -1;
-                if (s_imm_off < 0) s_imm_off = getenv("RSX_NO_IMMEDIATE") ? 1 : 0;
-                if (!s_imm_off) {
-                    static unsigned s_imm_n = 0;
-                    if ((s_imm_n < 8 && s_imm_n++ < 8))
-                        fprintf(stderr, "[RSX] immediate-mode draw prim=%u verts=%u\n",
-                                state->primitive_type, state->imm_count);
-                    int saved[RSX_MAX_VERTEX_ATTRIBS];
-                    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++) {
-                        saved[i] = state->vertex_attribs[i].enabled;
-                        state->vertex_attribs[i].enabled = 0;
-                    }
-                    { static int _id = -1, _in = 0; if (_id < 0) _id = getenv("IMM_DBG") ? 1 : 0;
-                      if (_id && _in < 12) { _in++;
-                        for (u32 _v = 0; _v < state->imm_count; _v++) {
-                            fprintf(stderr, "[IMM] draw prim=%u v%u:", state->primitive_type, _v);
-                            for (int _a = 0; _a < 16; _a++) {
-                                const float* q = state->imm_verts[_v][_a];
-                                if (q[0] || q[1] || q[2] || (q[3] && q[3] != 1.0f))
-                                    fprintf(stderr, " a%d=(%.3f,%.3f,%.3f,%.3f)", _a, q[0], q[1], q[2], q[3]);
-                            }
-                            fprintf(stderr, "\n");
-                        } } }
-                    state->imm_active = 1;
-                    if (s_backend->set_vertex_attribs)
-                        s_backend->set_vertex_attribs(s_backend->userdata, state);
-                    s_backend->draw_arrays(s_backend->userdata, state->primitive_type, 0, state->imm_count);
-                    state->imm_active = 0;
-                    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++)
-                        state->vertex_attribs[i].enabled = saved[i];
-                    state->vertex_dirty = 1;
-                }
-            }
-            state->imm_count = 0;
-        }
+    if (method >= 0x1740 && method < 0x1740 + RSX_MAX_VERTEX_ATTRIBS * 4)
+        return process_vertex_attrib_method(state, method, data);
+
+    if (method >= 0x1680 && method < 0x1680 + RSX_MAX_VERTEX_ATTRIBS * 4)
+        return process_vertex_attrib_method(state, method, data);
+
+    if (method >= 0x0A20 && method < 0x0A30) {
+        float v; memcpy(&v, &data, 4);
+        state->viewport_offset[(method - 0x0A20) >> 2] = v;
+        return 0;
+    }
+    if (method >= 0x0A30 && method < 0x0A40) {
+        float v; memcpy(&v, &data, 4);
+        state->viewport_scale[(method - 0x0A30) >> 2] = v;
         return 0;
     }
 
-    if (method == NV4097_DRAW_ARRAYS) {
-        u32 first = data & 0xFFFFFF;
-        u32 count = ((data >> 24) & 0xFF) + 1;
-        { static int _d=0; if ((_d < 32 && _d++ < 32)) fprintf(stderr, "[RSX] DRAW_ARRAYS prim=%u first=%u count=%u\n", state->primitive_type, first, count); }
-        { static int _sq=0, _e=-1; if (_e < 0) _e = getenv("SEQ_DBG") ? 1 : 0; if (_e && (_sq < 500 && _sq++ < 500))
-            fprintf(stderr, "[SEQ] DRAW surf0=0x%X c256.x=%.4f c257.y=%.4f\n",
-                    state->surface_color_offset[0], state->vertex_constants[256][0],
-                    state->vertex_constants[257][1]); }
-        /* MVPDBG: dump every non-zero vertex-constant slot the FIRST time a
-         * G-buffer draw (surf0=0xCC0000) is dispatched -- the true MVP the GPU
-         * will use, read live (no snapshot/parity indirection). */
-        static int s_mvp = -1; if (s_mvp < 0) s_mvp = getenv("MVPDBG") ? 1 : 0;
-        if (s_mvp && state->surface_color_offset[0] == 0xCC0000) {
-            static int _once = 0;
-            if (!_once) { _once = 1;
-                for (int s = 0; s < RSX_MAX_VERTEX_CONSTANTS; s++) {
-                    float* v = state->vertex_constants[s];
-                    if (v[0]||v[1]||v[2]||v[3])
-                        fprintf(stderr, "[MVP] c[%3d] = %10.4f %10.4f %10.4f %10.4f\n",
-                                s, v[0], v[1], v[2], v[3]);
-                }
-            }
-        }
-        frame_vert_account(state, count);
-        ps3_ms("rsx:draw_arrays");
-        if (s_backend && s_backend->draw_arrays)
-            rsx_stencil_log(state);
-            s_backend->draw_arrays(s_backend->userdata, state->primitive_type, first, count);
+    if (method >= 0x1880u && method < 0x1880u + RSX_MAX_VERTEX_ATTRIBS * 8u) {
+        u32 idx  = (method - 0x1880u) >> 3;
+        u32 lane = ((method - 0x1880u) >> 2) & 1;
+        float f; memcpy(&f, &data, 4);
+        state->vertex_data4f[idx][lane] = f;
+        if (lane == 1) { state->vertex_data4f[idx][2] = 0.0f; state->vertex_data4f[idx][3] = 1.0f; }
+        g_rsx_vattr_gen++;
+        if (idx == 0 && lane == 1 && state->in_begin_end && state->imm_count < RSX_IMM_MAX_VERTS)
+            memcpy(state->imm_verts[state->imm_count++], state->vertex_data4f, sizeof(state->vertex_data4f));
+        return 0;
+    }
+    if (method >= 0x1940u && method < 0x1940u + RSX_MAX_VERTEX_ATTRIBS * 4u) {
+        u32 idx = (method - 0x1940u) >> 2;
+        state->vertex_data4f[idx][0] = (float)((data >> 24) & 0xFF) / 255.0f;
+        state->vertex_data4f[idx][1] = (float)((data >> 16) & 0xFF) / 255.0f;
+        state->vertex_data4f[idx][2] = (float)((data >>  8) & 0xFF) / 255.0f;
+        state->vertex_data4f[idx][3] = (float)( data        & 0xFF) / 255.0f;
+        g_rsx_vattr_gen++;
+        return 0;
+    }
+    if (method >= 0x1C00u && method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u) {
+        u32 idx  = (method - 0x1C00u) >> 4;
+        u32 lane = ((method - 0x1C00u) >> 2) & 3;
+        float f; memcpy(&f, &data, 4);
+        state->vertex_data4f[idx][lane] = f;
+        g_rsx_vattr_gen++;
+        if (idx == 0 && lane == 3 && state->in_begin_end && state->imm_count < RSX_IMM_MAX_VERTS)
+            memcpy(state->imm_verts[state->imm_count++], state->vertex_data4f, sizeof(state->vertex_data4f));
+        if (__builtin_expect(s_vdata_dbg_on != 0, 0)) rsx_log_vdata4f(idx, lane, f);
         return 0;
     }
 
-    /* v33: fixed-function fog inputs. The NV40 fragment pipe hands a program that reads
-     * FOGC float4(fogc, fog_factor(mode, params, fogc), 0, 0) -- the factor is computed by
-     * fixed function from these two registers (RPCS3 fetch_fog_value). */
-    if (method == 0x08CC || method == 0x08D0 || method == 0x08D4) {
-        if (method == 0x08CC) state->fog_mode = data;
-        else { float f; memcpy(&f, &data, 4); state->fog_param[(method - 0x08D0) >> 2] = f; }
-        { static u32 seen[24][3]; static int ns = 0; int k = 0;
-          u32 p0, p1; memcpy(&p0, &state->fog_param[0], 4); memcpy(&p1, &state->fog_param[1], 4);
-          for (int i = 0; i < ns; i++) if (seen[i][0] == state->fog_mode && seen[i][1] == p0 && seen[i][2] == p1) k = 1;
-          if (!k && ns < 24) { seen[ns][0] = state->fog_mode; seen[ns][1] = p0; seen[ns][2] = p1; ns++;
-              fprintf(stderr, "[FOG] mode=0x%X p0=%g p1=%g%c", state->fog_mode, state->fog_param[0], state->fog_param[1], 10); } }
-        return 0;
-    }
-    if (method == NV4097_SET_SHADER_CONTROL) {
-        { static int _sc=0; if ((_sc < 12 && _sc++ < 12) && getenv("RTT_DUMP"))
-            fprintf(stderr, "[RSXSC] shader_control=0x%X\n", data); }
-        state->shader_control = data;
-        state->shader_dirty = 1;
-        return 0;
-    }
-    if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) {
-        state->index_array_offset = data;
-        return 0;
-    }
-    if (method == NV4097_SET_INDEX_ARRAY_DMA) {
-        state->index_array_dma = data;
-        return 0;
-    }
-    m_draw_index_array:   /* v181 pre-dispatch target */
-    if (method == NV4097_DRAW_INDEX_ARRAY) {
-        /* [23:0] first index, [31:24] count-1 (same packing as DRAW_ARRAYS). */
-        u32 first = data & 0xFFFFFF;
-        u32 count = ((data >> 24) & 0xFF) + 1;
-        { static int _d=0; if ((_d < 8 && _d++ < 8)) fprintf(stderr, "[RSX] DRAW_INDEX_ARRAY prim=%u first=%u count=%u idxoff=0x%X dma=0x%X\n", state->primitive_type, first, count, state->index_array_offset, state->index_array_dma); }
-        frame_vert_account(state, count);
-        ps3_ms("rsx:draw_indexed");
-        if (s_backend && s_backend->draw_indexed)
-            rsx_stencil_log(state);
-            s_backend->draw_indexed(s_backend->userdata, state->primitive_type,
-                                    first, count);
-        return 0;
-    }
-
-    /* Scissor */
-    if (method == NV4097_SET_SCISSOR_HORIZONTAL) {
-        state->scissor_x = data & 0xFFFF;
-        state->scissor_w = (data >> 16) & 0xFFFF;
-        return 0;
-    }
-    if (method == NV4097_SET_SCISSOR_VERTICAL) {
-        state->scissor_y = data & 0xFFFF;
-        state->scissor_h = (data >> 16) & 0xFFFF;
-        return 0;
-    }
-
-    /* NV406E_SET_REFERENCE (0x0050): the title writes a reference value it then
-     * spins on (cellGcmFinish / cellGcmSetWaitLabel). Record the latest so the
-     * GCM control register can report completion back to the guest and unblock
-     * the spin. Class 0 (software) method, no subchannel state needed here. */
-    if (method == 0x0050) {
-        if (g_rsx_vtx_sync) g_rsx_vtx_sync();   /* v33 */
-        g_rsx_last_reference = data;
-        return 0;
-    }
-
-    /* GCM_FLIP_HEAD (0xE920/0xE924): immediate display flip from the FIFO.
-     * The draw engine handles the actual present; suppress the unknown log. */
-    if (method == 0xE920 || method == 0xE924) return 0;
-
-    /* v36: every DISTINCT unparsed method once, in release builds too (first 96): what the
-     * title programs that the backend silently ignores (depth bounds hid here for a week). */
-    { static u32 seen[96]; static int ns = 0; int k = 0;
-      for (int i = 0; i < ns; i++) if (seen[i] == method) { k = 1; break; }
-      if (!k && ns < 96) { seen[ns++] = method;
-          fprintf(stderr, "[RSX-UNK] method 0x%04X = 0x%08X (first time)\n", method, data); } }
-    /* Unrecognized method -- log in debug builds */
+    if (__builtin_expect(s_unk_ns < 96, 0)) rsx_log_unknown_method(method, data);
 #ifndef NDEBUG
     static int s_unknown_count = 0;
     if (s_unknown_count < 50) {

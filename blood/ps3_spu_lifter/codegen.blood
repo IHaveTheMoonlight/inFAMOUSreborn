@@ -1,0 +1,1200 @@
+namespace ps3_spu_lifter
+
+// Native Blood v0.0.21 SPU Code Generator.
+// Emits 100% valid, compilable native Blood functions (ZERO goto, ZERO C):
+//   - @overflow(wrap) on every generated function and dispatch router
+//   - Structured `loop (pc: u32 = <entry>) { match pc { ... } }` basic-block dispatch
+//   - Direct calls into ps3_spu.spu_* helpers and ctx.ls_read128 / ctx.ls_write128
+//   - Optional relocatable mode (`let _rd: u32 = ctx.frag_delta`) for WWS plugins
+//   - Optional register caching (spu_regcache.py v95) and xfloat-elision notes (v200)
+//   - Indirect-branch dispatch router (`dispatch_spu_pc`) + bounded trampoline runner
+
+pub struct SpuLiftOptions {
+    pub module_name: str = "ps3_spu_gen"
+    pub prefix: str = ""
+    pub reloc: bool = false
+    pub regcache: bool = true
+    pub ibfast: bool = true
+    pub xfloat_opt: bool = true
+    pub trace: bool = false
+    pub code_end: u32 = 0u32
+    pub extra_funcs: Vec<u32> = []
+    pub force_indirect: Vec<u32> = []
+}
+
+pub fn SpuLiftOptions.defaults() -> SpuLiftOptions {
+    SpuLiftOptions {}
+}
+
+pub struct LiftedBloodFunc {
+    pub name: str = ""
+    pub start_addr: u32 = 0u32
+    pub end_addr: u32 = 0u32
+    pub source: str = ""
+    pub block_count: u64 = 0u64
+    pub insn_count: u64 = 0u64
+    pub unsupported_count: u64 = 0u64
+    pub calls: Vec<u32> = []
+    pub external_branches: Vec<u32> = []
+    pub used_regs: Vec<u8> = []
+    pub xfloat_elided: u64 = 0u64
+}
+
+pub struct LiftedBloodModule {
+    pub module_name: str = ""
+    pub source: str = ""
+    pub func_count: u64 = 0u64
+    pub insn_count: u64 = 0u64
+    pub unsupported_count: u64 = 0u64
+    pub call_targets: Vec<u32> = []
+    pub branch_targets: Vec<u32> = []
+    pub xfloat_elided: u64 = 0u64
+    pub ibfast_slots: u32 = 0u32
+}
+
+// ============================================================================
+// Formatting Helpers for Generated Blood Source
+// ============================================================================
+
+priv fn push_u16_lit(mut out: std.bytes.Bytes, v: u32) {
+    out.push_str("0x")
+    push_hex_upper(mut out, (v & 0xFFFFu32).to_u64(), 1u64)
+    out.push_str("u16")
+}
+
+priv fn push_u32_lit(mut out: std.bytes.Bytes, v: u32) {
+    out.push_str("0x")
+    push_hex_upper(mut out, v.to_u64(), 1u64)
+    out.push_str("u32")
+}
+
+priv fn push_pc_lit(mut out: std.bytes.Bytes, v: u32) {
+    out.push_str("0x")
+    push_hex_upper(mut out, v.to_u64(), 8u64)
+    out.push_str("u32")
+}
+
+priv fn push_code_addr_expr(mut out: std.bytes.Bytes, addr: u32, reloc: bool) {
+    if reloc {
+        out.push_str("((")
+        push_u32_lit(mut out, addr)
+        out.push_str(" + _rd) & ps3_cpu_state.SPU_LS_MASK)")
+    } else {
+        push_u32_lit(mut out, addr)
+    }
+}
+
+priv fn push_i32_lit(mut out: std.bytes.Bytes, v: i32) {
+    out.push_i64(v.to_i64())
+    out.push_str("i32")
+}
+
+priv fn push_disp_u32_expr(mut out: std.bytes.Bytes, disp: i32) {
+    if disp >= 0i32 {
+        out.push_str("0x")
+        push_hex_upper(mut out, disp.to_u32().to_u64(), 1u64)
+        out.push_str("u32")
+    } else {
+        out.push_str("(-0x")
+        let mag = (0i32 - disp).to_u32()
+        push_hex_upper(mut out, mag.to_u64(), 1u64)
+        out.push_str("i32).to_u32()")
+    }
+}
+
+priv fn push_reg_expr(mut out: std.bytes.Bytes, reg: u8, cached: bool) {
+    if cached {
+        out.push_byte(114u8) // 'r'
+        out.push_u64(reg.to_u64())
+    } else {
+        out.push_str("ctx.gpr[")
+        out.push_u64(reg.to_u64())
+        out.push_byte(93u8) // ']'
+    }
+}
+
+priv fn push_func_name(mut out: std.bytes.Bytes, pfx: str, addr: u32) {
+    out.push_str(pfx)
+    out.push_str("spu_func_")
+    push_hex_upper(mut out, addr.to_u64(), 8u64)
+}
+
+priv fn func_name_str(pfx: str, addr: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(pfx.len() + 20u64)
+    push_func_name(mut b, pfx, addr)
+    b.into_str_lossy()
+}
+
+priv fn push_spill_dirty(mut out: std.bytes.Bytes, indent: str, dirty: [u8]) {
+    for i in 0u64..dirty.len() {
+        let r = dirty[i]
+        out.push_str(indent)
+        out.push_str("ctx.gpr[")
+        out.push_u64(r.to_u64())
+        out.push_str("] = r")
+        out.push_u64(r.to_u64())
+        out.push_byte(10u8)
+    }
+}
+
+priv fn push_reload_live(mut out: std.bytes.Bytes, indent: str, live: [u8]) {
+    for i in 0u64..live.len() {
+        let r = live[i]
+        out.push_str(indent)
+        out.push_byte(114u8)
+        out.push_u64(r.to_u64())
+        out.push_str(" = ctx.gpr[")
+        out.push_u64(r.to_u64())
+        out.push_str("]\n")
+    }
+}
+
+priv fn push_cond_expr(mut out: std.bytes.Bytes, mn: str, reg: u8, cached: bool) {
+    if mn == "brhz" || mn == "bihz" || mn == "brhnz" || mn == "bihnz" {
+        out.push_byte(40u8)
+    }
+    push_reg_expr(mut out, reg, cached)
+    if mn == "brz" || mn == "biz" {
+        out.push_str(".w0 == 0u32")
+    } else if mn == "brnz" || mn == "binz" {
+        out.push_str(".w0 != 0u32")
+    } else if mn == "brhz" || mn == "bihz" {
+        out.push_str(".w0 & 0xFFFFu32) == 0u32")
+    } else {
+        // brhnz / bihnz
+        out.push_str(".w0 & 0xFFFFu32) != 0u32")
+    }
+}
+
+// ============================================================================
+// Helper Name Lookup Tables
+// ============================================================================
+
+priv fn rr_bin_helper(mn: str) -> Option<str> {
+    if mn == "a" { return .Some("spu_a") }
+    if mn == "sf" { return .Some("spu_sf") }
+    if mn == "ah" { return .Some("spu_ah") }
+    if mn == "sfh" { return .Some("spu_sfh") }
+    if mn == "and" { return .Some("spu_and") }
+    if mn == "or" { return .Some("spu_or") }
+    if mn == "xor" { return .Some("spu_xor") }
+    if mn == "nand" { return .Some("spu_nand") }
+    if mn == "nor" { return .Some("spu_nor") }
+    if mn == "andc" { return .Some("spu_andc") }
+    if mn == "orc" { return .Some("spu_orc") }
+    if mn == "eqv" { return .Some("spu_eqv") }
+    if mn == "ceq" { return .Some("spu_ceq") }
+    if mn == "ceqh" { return .Some("spu_ceqh") }
+    if mn == "ceqb" { return .Some("spu_ceqb") }
+    if mn == "cgt" { return .Some("spu_cgt") }
+    if mn == "cgth" { return .Some("spu_cgth") }
+    if mn == "cgtb" { return .Some("spu_cgtb") }
+    if mn == "clgt" { return .Some("spu_clgt") }
+    if mn == "clgth" { return .Some("spu_clgth") }
+    if mn == "clgtb" { return .Some("spu_clgtb") }
+    if mn == "mpy" { return .Some("spu_mpy") }
+    if mn == "mpyu" { return .Some("spu_mpyu") }
+    if mn == "mpyh" { return .Some("spu_mpyh") }
+    if mn == "mpyhh" { return .Some("spu_mpyhh") }
+    if mn == "mpyhhu" { return .Some("spu_mpyhhu") }
+    if mn == "mpys" { return .Some("spu_mpys") }
+    if mn == "fa" { return .Some("spu_fa") }
+    if mn == "fs" { return .Some("spu_fs") }
+    if mn == "fm" { return .Some("spu_fm") }
+    if mn == "fi" { return .Some("spu_fi") }
+    if mn == "fceq" { return .Some("spu_fceq") }
+    if mn == "fcgt" { return .Some("spu_fcgt") }
+    if mn == "fcmeq" { return .Some("spu_fcmeq") }
+    if mn == "fcmgt" { return .Some("spu_fcmgt") }
+    if mn == "dfa" { return .Some("spu_dfa") }
+    if mn == "dfs" { return .Some("spu_dfs") }
+    if mn == "dfm" { return .Some("spu_dfm") }
+    if mn == "dfceq" { return .Some("spu_dfceq") }
+    if mn == "dfcmeq" { return .Some("spu_dfcmeq") }
+    if mn == "dfcgt" { return .Some("spu_dfcgt") }
+    if mn == "dfcmgt" { return .Some("spu_dfcmgt") }
+    if mn == "absdb" { return .Some("spu_absdb") }
+    if mn == "avgb" { return .Some("spu_avgb") }
+    if mn == "cg" { return .Some("spu_cg") }
+    if mn == "bg" { return .Some("spu_bg") }
+    if mn == "sumb" { return .Some("spu_sumb") }
+    if mn == "shl" { return .Some("spu_shl") }
+    if mn == "shlh" { return .Some("spu_shlh") }
+    if mn == "rot" { return .Some("spu_rot") }
+    if mn == "roth" { return .Some("spu_roth") }
+    if mn == "shlqbi" { return .Some("spu_shlqbi") }
+    if mn == "rotqbi" { return .Some("spu_rotqbi") }
+    if mn == "shlqby" { return .Some("spu_shlqby") }
+    if mn == "rotqby" { return .Some("spu_rotqby") }
+    if mn == "shlqbybi" { return .Some("spu_shlqbybi") }
+    if mn == "rotqbybi" { return .Some("spu_rotqbybi") }
+    if mn == "rotm" { return .Some("spu_rotm") }
+    if mn == "rotma" { return .Some("spu_rotma") }
+    if mn == "rothm" { return .Some("spu_rothm") }
+    if mn == "rotmah" { return .Some("spu_rotmah") }
+    if mn == "rotqmbi" { return .Some("spu_rotqmbi") }
+    if mn == "rotqmby" { return .Some("spu_rotqmby") }
+    if mn == "rotqmbybi" { return .Some("spu_rotqmbybi") }
+    if mn == "cbx" { return .Some("spu_cbx") }
+    if mn == "chx" { return .Some("spu_chx") }
+    if mn == "cwx" { return .Some("spu_cwx") }
+    if mn == "cdx" { return .Some("spu_cdx") }
+    .None
+}
+
+priv fn rr_un_helper(mn: str) -> Option<str> {
+    if mn == "clz" { return .Some("spu_clz") }
+    if mn == "cntb" { return .Some("spu_cntb") }
+    if mn == "gb" { return .Some("spu_gb") }
+    if mn == "gbh" { return .Some("spu_gbh") }
+    if mn == "gbb" { return .Some("spu_gbb") }
+    if mn == "fesd" { return .Some("spu_fesd") }
+    if mn == "frds" { return .Some("spu_frds") }
+    if mn == "frsqest" { return .Some("spu_frsqest") }
+    if mn == "frest" { return .Some("spu_frest") }
+    if mn == "xsbh" { return .Some("spu_xsbh") }
+    if mn == "xshw" { return .Some("spu_xshw") }
+    if mn == "xswd" { return .Some("spu_xswd") }
+    if mn == "orx" { return .Some("spu_orx") }
+    if mn == "fsm" { return .Some("spu_fsm") }
+    if mn == "fsmh" { return .Some("spu_fsmh") }
+    if mn == "fsmb" { return .Some("spu_fsmb") }
+    .None
+}
+
+priv fn ri_imm_helper(mn: str) -> Option<str> {
+    if mn == "ai" { return .Some("spu_ai") }
+    if mn == "ahi" { return .Some("spu_ahi") }
+    if mn == "sfi" { return .Some("spu_sfi") }
+    if mn == "sfhi" { return .Some("spu_sfhi") }
+    if mn == "andi" { return .Some("spu_andi") }
+    if mn == "ori" { return .Some("spu_ori") }
+    if mn == "xori" { return .Some("spu_xori") }
+    if mn == "ceqi" { return .Some("spu_ceqi") }
+    if mn == "cgti" { return .Some("spu_cgti") }
+    if mn == "clgti" { return .Some("spu_clgti") }
+    if mn == "ceqbi" { return .Some("spu_ceqbi") }
+    if mn == "ceqhi" { return .Some("spu_ceqhi") }
+    if mn == "clgtbi" { return .Some("spu_clgtbi") }
+    if mn == "clgthi" { return .Some("spu_clgthi") }
+    if mn == "cgthi" { return .Some("spu_cgthi") }
+    if mn == "cgtbi" { return .Some("spu_cgtbi") }
+    if mn == "mpyi" { return .Some("spu_mpyi") }
+    if mn == "mpyui" { return .Some("spu_mpyui") }
+    if mn == "andhi" { return .Some("spu_andhi") }
+    if mn == "andbi" { return .Some("spu_andbi") }
+    if mn == "orhi" { return .Some("spu_orhi") }
+    if mn == "orbi" { return .Some("spu_orbi") }
+    if mn == "xorhi" { return .Some("spu_xorhi") }
+    if mn == "xorbi" { return .Some("spu_xorbi") }
+    if mn == "dftsv" { return .Some("spu_dftsv") }
+    .None
+}
+
+priv fn ri8_conv_helper(mn: str) -> Option<str> {
+    if mn == "cflts" { return .Some("spu_cflts") }
+    if mn == "cfltu" { return .Some("spu_cfltu") }
+    if mn == "csflt" { return .Some("spu_csflt") }
+    if mn == "cuflt" { return .Some("spu_cuflt") }
+    .None
+}
+
+priv fn sh_imm_signed_helper(mn: str) -> Option<str> {
+    if mn == "shli" { return .Some("spu_shli") }
+    if mn == "shlhi" { return .Some("spu_shlhi") }
+    if mn == "roti" { return .Some("spu_roti") }
+    if mn == "rothi" { return .Some("spu_rothi") }
+    if mn == "rotmi" { return .Some("spu_rotmi") }
+    if mn == "rotmai" { return .Some("spu_rotmai") }
+    if mn == "rothmi" { return .Some("spu_rothmi") }
+    if mn == "rotmahi" { return .Some("spu_rotmahi") }
+    if mn == "shlqbyi" { return .Some("spu_shlqbyi") }
+    if mn == "rotqbyi" { return .Some("spu_rotqbyi") }
+    if mn == "shlqbii" { return .Some("spu_shlqbii") }
+    if mn == "rotqbii" { return .Some("spu_rotqbii") }
+    if mn == "rotqmbii" { return .Some("spu_rotqmbii") }
+    if mn == "rotqmbyi" { return .Some("spu_rotqmbyi") }
+    .None
+}
+
+priv fn sh_imm_unsigned_helper(mn: str) -> Option<str> {
+    if mn == "cbd" { return .Some("spu_cbd") }
+    if mn == "chd" { return .Some("spu_chd") }
+    if mn == "cwd" { return .Some("spu_cwd") }
+    if mn == "cdd" { return .Some("spu_cdd") }
+    .None
+}
+
+priv fn rrr_helper(mn: str) -> Option<str> {
+    if mn == "selb" { return .Some("spu_selb") }
+    if mn == "shufb" { return .Some("spu_shufb") }
+    if mn == "fma" { return .Some("spu_fma") }
+    if mn == "fms" { return .Some("spu_fms") }
+    if mn == "fnms" { return .Some("spu_fnms") }
+    if mn == "mpya" { return .Some("spu_mpya") }
+    .None
+}
+
+priv fn acc3_helper(mn: str) -> Option<str> {
+    if mn == "addx" { return .Some("spu_addx") }
+    if mn == "sfx" { return .Some("spu_sfx") }
+    if mn == "cgx" { return .Some("spu_cgx") }
+    if mn == "bgx" { return .Some("spu_bgx") }
+    if mn == "dfma" { return .Some("spu_dfma") }
+    if mn == "dfms" { return .Some("spu_dfms") }
+    if mn == "dfnms" { return .Some("spu_dfnms") }
+    if mn == "dfnma" { return .Some("spu_dfnma") }
+    if mn == "mpyhha" { return .Some("spu_mpyhha") }
+    if mn == "mpyhhau" { return .Some("spu_mpyhhau") }
+    .None
+}
+
+// ============================================================================
+// Function Lifter (Structured loop + match pc, zero goto!)
+// ============================================================================
+
+@overflow(wrap)
+priv fn lift_spu_function_internal(
+    insns: [SpuInsn],
+    start: u32,
+    end: u32,
+    opts: SpuLiftOptions,
+    defined_starts: [u32],
+    bi_r0_jumps: [u32],
+    link_returns: [u32],
+) -> LiftedBloodFunc {
+    let pfx = normalise_prefix(opts.prefix)
+    let fn_name = func_name_str(pfx, start)
+
+    // Collect instructions belonging to [start, end)
+    let fin = Vec.with_capacity<SpuInsn>(64u64)
+    for i in 0u64..insns.len() {
+        let a = insns[i].addr
+        if a >= start && a < end {
+            fin.push(clone_spu_insn(insns[i]))
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512u64 + fin.len() * 64u64)
+    let calls = Vec.with_capacity<u32>(8u64)
+    let ext_br = Vec.with_capacity<u32>(8u64)
+    let unsup: u64 = 0u64
+
+    if fin.len() == 0u64 {
+        out.push_str("@overflow(wrap)\npub fn ")
+        out.push_str(fn_name)
+        out.push_str("(mut ctx: ps3_cpu_state.SpuContext, mut _rt: ps3_spu.SpuRuntimeState, mut _vm: ps3_vm.GuestVm) {\n    ctx.pc = ")
+        push_u32_lit(mut out, start)
+        out.push_str("\n}\n")
+        return LiftedBloodFunc {
+            name: fn_name, start_addr: start, end_addr: end,
+            source: out.into_str_lossy(),
+        }
+    }
+
+    // Detect infinite no-op self-loop halt idiom (`br .` or nop* + br back into self)
+    let all_nop_br = true
+    for i in 0u64..fin.len() {
+        let mn = fin[i].mnemonic
+        if mn != "nop" && mn != "lnop" && mn != "br" && mn != "bra" {
+            all_nop_br = false
+            break
+        }
+    }
+    if all_nop_br {
+        let last = fin[fin.len() - 1u64]
+        if (last.mnemonic == "br" || last.mnemonic == "bra") && last.has_target && last.target >= start && last.target < end {
+            out.push_str("@overflow(wrap)\npub fn ")
+            out.push_str(fn_name)
+            out.push_str("(mut ctx: ps3_cpu_state.SpuContext, mut _rt: ps3_spu.SpuRuntimeState, mut _vm: ps3_vm.GuestVm) {\n")
+            out.push_str("    // infinite no-op self-loop (SPU halt idiom)\n")
+            out.push_str("    ctx.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT\n")
+            out.push_str("    ps3_spu.spu_halt(mut ctx)\n")
+            out.push_str("}\n")
+            return LiftedBloodFunc {
+                name: fn_name, start_addr: start, end_addr: end,
+                source: out.into_str_lossy(),
+                block_count: 1u64, insn_count: fin.len(),
+            }
+        }
+    }
+
+    // Collect basic-block starts inside [start, end)
+    let bstarts = Vec.with_capacity<u32>(16u64)
+    bstarts.push(fin[0].addr)
+    for i in 0u64..fin.len() {
+        let ins = fin[i]
+        let mn = ins.mnemonic
+        if ins.has_target && spu_is_direct_branch(mn) && ins.target >= start && ins.target < end {
+            bstarts.push(ins.target)
+        }
+        if spu_is_direct_branch(mn) || spu_is_indirect_branch(mn) || spu_is_terminator(mn) {
+            if i + 1u64 < fin.len() {
+                bstarts.push(fin[i + 1u64].addr)
+            }
+        }
+    }
+    let blocks = sort_unique_u32(move bstarts)
+
+    // Register-caching analysis (v95) and xfloat-elision analysis (v200)
+    let rc_plan = if opts.regcache { analyze_regcache(fin.view_of(), start, end) } else { SpuRegCachePlan {} }
+    let use_rc = opts.regcache && rc_plan.used_regs.len() > 0u64
+    let xf_plan = if opts.xfloat_opt { analyze_xfloat_elision(fin.view_of(), blocks.view_of()) } else { SpuXfloatPlan {} }
+    let can_lb = opts.ibfast && can_loopback_without_writeback(fin.view_of())
+
+    // Function signature & prologue
+    out.push_str("@overflow(wrap)\npub fn ")
+    out.push_str(fn_name)
+    out.push_str("(mut ctx: ps3_cpu_state.SpuContext, mut rt: ps3_spu.SpuRuntimeState, mut vm: ps3_vm.GuestVm) {\n")
+    if opts.reloc {
+        out.push_str("    let _rd: u32 = ctx.frag_delta\n")
+    }
+    if use_rc {
+        for ri in 0u64..rc_plan.used_regs.len() {
+            let r = rc_plan.used_regs[ri]
+            out.push_str("    let r")
+            out.push_u64(r.to_u64())
+            out.push_str(": ps3_core.U128 = ctx.gpr[")
+            out.push_u64(r.to_u64())
+            out.push_str("]\n")
+        }
+    }
+
+    out.push_str("    loop (pc: u32 = ")
+    push_pc_lit(mut out, fin[0].addr)
+    out.push_str(") {\n")
+    out.push_str("        match pc {\n")
+
+    // Emit each basic block as a structured `match pc` arm
+    let fi: u64 = 0u64
+    for bi in 0u64..blocks.len() {
+        let b_addr = blocks[bi]
+        let b_end = if bi + 1u64 < blocks.len() { blocks[bi + 1u64] } else { end }
+        while fi < fin.len() && fin[fi].addr < b_addr {
+            fi = fi + 1u64
+        }
+
+        out.push_str("            ")
+        push_pc_lit(mut out, b_addr)
+        out.push_str(" => {\n")
+
+        let ind = "                "
+        let terminated = false
+
+        while fi < fin.len() && fin[fi].addr < b_end {
+            let ins = fin[fi]
+            let mn = ins.mnemonic
+            let addr = ins.addr
+
+            if opts.trace {
+                out.push_str(ind)
+                out.push_str("ctx.pc = ")
+                push_code_addr_expr(mut out, addr, opts.reloc)
+                out.push_byte(10u8)
+            }
+
+            if mn == "nop" || mn == "lnop" {
+                out.push_str(ind)
+                out.push_str("// ")
+                out.push_str(mn)
+                out.push_byte(10u8)
+            } else if mn == "hbr" || mn == "hbra" || mn == "hbrr" || mn == "mtspr" || mn == "fscrwr" {
+                out.push_str(ind)
+                out.push_str("// ")
+                out.push_str(mn)
+                out.push_str(" (hint/ignored)\n")
+            } else if mn == "sync" || mn == "dsync" || mn == "syncc" {
+                out.push_str(ind)
+                out.push_str("ps3_spu.spu_arch_fence()\n")
+            } else if mn == "stop" || mn == "stopd" {
+                let code = if mn == "stop" { ins.uimm & 0x3FFFu32 } else { 0u32 }
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                out.push_str(ind)
+                out.push_str("ctx.stop_code = ")
+                push_u32_lit(mut out, code)
+                out.push_str("\n")
+                out.push_str(ind)
+                out.push_str("ctx.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP\n")
+                out.push_str(ind)
+                out.push_str("ps3_spu.spu_stop(mut ctx, ")
+                push_u32_lit(mut out, code)
+                out.push_str(")\n")
+                out.push_str(ind)
+                out.push_str("return\n")
+                terminated = true
+            } else if mn == "il" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_il(")
+                push_i32_lit(mut out, ins.imm)
+                out.push_str(")\n")
+            } else if mn == "ila" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_ila(")
+                push_u32_lit(mut out, ins.uimm)
+                out.push_str(")\n")
+            } else if mn == "ilh" || mn == "ilhu" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_")
+                out.push_str(mn)
+                out.push_byte(40u8)
+                push_u16_lit(mut out, ins.uimm)
+                out.push_str(")\n")
+            } else if mn == "fsmbi" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_fsmbi(")
+                push_i32_lit(mut out, ins.uimm.to_i32())
+                out.push_str(")\n")
+            } else if mn == "iohl" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_iohl(")
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(", ")
+                push_u16_lit(mut out, ins.uimm)
+                out.push_str(")\n")
+            } else if mn == "fscrrd" || mn == "mfspr" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_")
+                out.push_str(mn)
+                out.push_str("()\n")
+            } else if mn == "lqd" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ctx.ls_read128(")
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(".w0 + ")
+                push_disp_u32_expr(mut out, ins.imm)
+                out.push_str(")\n")
+            } else if mn == "stqd" {
+                out.push_str(ind)
+                out.push_str("ctx.ls_write128(")
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(".w0 + ")
+                push_disp_u32_expr(mut out, ins.imm)
+                out.push_str(", ")
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(")\n")
+            } else if mn == "lqa" || mn == "lqr" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ctx.ls_read128(")
+                push_code_addr_expr(mut out, ins.uimm, opts.reloc && mn == "lqr")
+                out.push_str(")\n")
+            } else if mn == "stqa" || mn == "stqr" {
+                out.push_str(ind)
+                out.push_str("ctx.ls_write128(")
+                push_code_addr_expr(mut out, ins.uimm, opts.reloc && mn == "stqr")
+                out.push_str(", ")
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(")\n")
+            } else if mn == "lqx" {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ctx.ls_read128(")
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(".w0 + ")
+                push_reg_expr(mut out, ins.rb, use_rc)
+                out.push_str(".w0)\n")
+            } else if mn == "stqx" {
+                out.push_str(ind)
+                out.push_str("ctx.ls_write128(")
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(".w0 + ")
+                push_reg_expr(mut out, ins.rb, use_rc)
+                out.push_str(".w0, ")
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(")\n")
+            } else if mn == "rdch" {
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                out.push_str(ind)
+                out.push_str("ctx.gpr[")
+                out.push_u64(ins.rt.to_u64())
+                out.push_str("] = ps3_spu.spu_rdch(mut ctx, mut rt, vm, ")
+                push_u32_lit(mut out, ins.channel.to_u32())
+                out.push_str(")\n")
+                if use_rc { push_reload_live(mut out, ind, rc_plan.live_after[fi].view_of()) }
+            } else if mn == "rchcnt" {
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                out.push_str(ind)
+                out.push_str("ctx.gpr[")
+                out.push_u64(ins.rt.to_u64())
+                out.push_str("] = ps3_spu.spu_pref_u32(ps3_spu.spu_rchcnt(mut ctx, mut rt, vm, ")
+                push_u32_lit(mut out, ins.channel.to_u32())
+                out.push_str("))\n")
+                if use_rc { push_reload_live(mut out, ind, rc_plan.live_after[fi].view_of()) }
+            } else if mn == "wrch" {
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                out.push_str(ind)
+                out.push_str("ps3_spu.spu_wrch(mut ctx, mut rt, mut vm, ")
+                push_u32_lit(mut out, ins.channel.to_u32())
+                out.push_str(", ctx.gpr[")
+                out.push_u64(ins.rt.to_u64())
+                out.push_str("])\n")
+                if use_rc { push_reload_live(mut out, ind, rc_plan.live_after[fi].view_of()) }
+            } else if rrr_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(", ")
+                push_reg_expr(mut out, ins.rb, use_rc)
+                out.push_str(", ")
+                push_reg_expr(mut out, ins.rc, use_rc)
+                out.push_byte(41u8)
+                if opts.xfloat_opt && is_xfloat_op(mn) && fi < xf_plan.clamp_masks.len() && xf_plan.clamp_masks[fi] != 0xFFu8 {
+                    out.push_str(" // xfk=")
+                    out.push_u64(xf_plan.clamp_masks[fi].to_u64())
+                }
+                out.push_byte(10u8)
+            } else if acc3_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(", ")
+                push_reg_expr(mut out, ins.rb, use_rc)
+                out.push_str(", ")
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(")\n")
+            } else if rr_bin_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(", ")
+                push_reg_expr(mut out, ins.rb, use_rc)
+                out.push_byte(41u8)
+                if opts.xfloat_opt && is_xfloat_op(mn) && fi < xf_plan.clamp_masks.len() && xf_plan.clamp_masks[fi] != 0xFFu8 {
+                    out.push_str(" // xfk=")
+                    out.push_u64(xf_plan.clamp_masks[fi].to_u64())
+                }
+                out.push_byte(10u8)
+            } else if rr_un_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(")\n")
+            } else if ri_imm_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(", ")
+                push_i32_lit(mut out, ins.imm)
+                out.push_str(")\n")
+            } else if ri8_conv_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(", ")
+                push_i32_lit(mut out, ins.uimm.to_i32())
+                out.push_str(")\n")
+            } else if sh_imm_signed_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(", ")
+                push_i32_lit(mut out, ins.imm)
+                out.push_str(")\n")
+            } else if sh_imm_unsigned_helper(mn) is .Some(h) {
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.")
+                out.push_str(h)
+                out.push_byte(40u8)
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(", ")
+                push_i32_lit(mut out, ins.uimm.to_i32())
+                out.push_str(")\n")
+            } else if mn == "heqi" || mn == "hgti" || mn == "hlgti" || mn == "heq" || mn == "hgt" || mn == "hlgt" {
+                out.push_str(ind)
+                out.push_str("if ")
+                if mn == "heqi" {
+                    push_reg_expr(mut out, ins.ra, use_rc)
+                    out.push_str(".w0.to_i32() == ")
+                    push_i32_lit(mut out, ins.imm)
+                } else if mn == "hgti" {
+                    push_reg_expr(mut out, ins.ra, use_rc)
+                    out.push_str(".w0.to_i32() > ")
+                    push_i32_lit(mut out, ins.imm)
+                } else if mn == "hlgti" {
+                    push_reg_expr(mut out, ins.ra, use_rc)
+                    out.push_str(".w0 > ")
+                    push_u32_lit(mut out, ins.imm.to_u32())
+                } else if mn == "heq" {
+                    push_reg_expr(mut out, ins.ra, use_rc)
+                    out.push_str(".w0 == ")
+                    push_reg_expr(mut out, ins.rb, use_rc)
+                    out.push_str(".w0")
+                } else if mn == "hgt" {
+                    push_reg_expr(mut out, ins.ra, use_rc)
+                    out.push_str(".w0.to_i32() > ")
+                    push_reg_expr(mut out, ins.rb, use_rc)
+                    out.push_str(".w0.to_i32()")
+                } else {
+                    push_reg_expr(mut out, ins.ra, use_rc)
+                    out.push_str(".w0 > ")
+                    push_reg_expr(mut out, ins.rb, use_rc)
+                    out.push_str(".w0")
+                }
+                out.push_str(" {\n")
+                if use_rc { push_spill_dirty(mut out, "                    ", rc_plan.dirty_before[fi].view_of()) }
+                out.push_str("                    ctx.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT\n")
+                out.push_str("                    ps3_spu.spu_halt(mut ctx)\n")
+                out.push_str("                    return\n")
+                out.push_str(ind)
+                out.push_str("}\n")
+            } else if mn == "br" || mn == "bra" {
+                let tgt = ins.target
+                if tgt == addr {
+                    if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                    out.push_str(ind)
+                    out.push_str("ctx.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT\n")
+                    out.push_str(ind)
+                    out.push_str("return\n")
+                } else if tgt >= start && tgt < end {
+                    out.push_str(ind)
+                    out.push_str("continue(")
+                    push_pc_lit(mut out, tgt)
+                    out.push_str(")\n")
+                } else {
+                    ext_br.push(tgt)
+                    if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                    out.push_str(ind)
+                    out.push_str("ctx.pc = ")
+                    push_code_addr_expr(mut out, tgt, opts.reloc)
+                    out.push_byte(10u8)
+                    out.push_str(ind)
+                    out.push_str("return\n")
+                }
+                terminated = true
+            } else if mn == "brsl" || mn == "brasl" {
+                let tgt = ins.target
+                let link_pc = addr + 4u32
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_link(")
+                push_code_addr_expr(mut out, link_pc, opts.reloc)
+                out.push_str(")\n")
+                if tgt == addr {
+                    if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                    out.push_str(ind)
+                    out.push_str("ctx.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT\n")
+                    out.push_str(ind)
+                    out.push_str("return\n")
+                    terminated = true
+                } else if tgt == link_pc {
+                    out.push_str(ind)
+                    out.push_str("// PC-getter brsl .+4\n")
+                    out.push_str(ind)
+                    out.push_str("continue(")
+                    push_pc_lit(mut out, link_pc)
+                    out.push_str(")\n")
+                    terminated = true
+                } else {
+                    calls.push(tgt)
+                    if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                    out.push_str(ind)
+                    out.push_str("ctx.pc = ")
+                    push_code_addr_expr(mut out, tgt, opts.reloc)
+                    out.push_byte(10u8)
+                    out.push_str(ind)
+                    if contains_u32(defined_starts, tgt) {
+                        push_func_name(mut out, pfx, tgt)
+                        out.push_str("(mut ctx, mut rt, mut vm)\n")
+                    } else {
+                        out.push_str("let _ = ")
+                        out.push_str(pfx)
+                        out.push_str("dispatch_spu_pc(mut ctx, mut rt, mut vm, ctx.pc)\n")
+                    }
+                    if use_rc { push_reload_live(mut out, ind, rc_plan.live_after[fi].view_of()) }
+                    if fi + 1u64 < fin.len() {
+                        out.push_str(ind)
+                        out.push_str("continue(")
+                        push_pc_lit(mut out, fin[fi + 1u64].addr)
+                        out.push_str(")\n")
+                        terminated = true
+                    }
+                }
+            } else if spu_is_cond_branch(mn) {
+                let tgt = ins.target
+                out.push_str(ind)
+                out.push_str("if ")
+                push_cond_expr(mut out, mn, ins.rt, use_rc)
+                out.push_str(" {\n")
+                if tgt >= start && tgt < end {
+                    out.push_str("                    continue(")
+                    push_pc_lit(mut out, tgt)
+                    out.push_str(")\n")
+                } else {
+                    ext_br.push(tgt)
+                    if use_rc { push_spill_dirty(mut out, "                    ", rc_plan.dirty_before[fi].view_of()) }
+                    out.push_str("                    ctx.pc = ")
+                    push_code_addr_expr(mut out, tgt, opts.reloc)
+                    out.push_str("\n                    return\n")
+                }
+                out.push_str(ind)
+                out.push_str("}\n")
+                if fi + 1u64 < fin.len() {
+                    out.push_str(ind)
+                    out.push_str("continue(")
+                    push_pc_lit(mut out, fin[fi + 1u64].addr)
+                    out.push_str(")\n")
+                    terminated = true
+                }
+            } else if mn == "bi" {
+                let tgt_reg = ins.ra
+                let is_ret = (tgt_reg == 0u8 && !contains_u32(bi_r0_jumps, addr)) || contains_u32(link_returns, addr)
+                if opts.ibfast && can_lb {
+                    out.push_str(ind)
+                    out.push_str("if ((")
+                    push_reg_expr(mut out, tgt_reg, use_rc)
+                    if opts.reloc {
+                        out.push_str(".w0 - _rd) & ps3_cpu_state.SPU_LS_MASK) == ")
+                    } else {
+                        out.push_str(".w0) & ps3_cpu_state.SPU_LS_MASK) == ")
+                    }
+                    push_pc_lit(mut out, fin[0].addr)
+                    out.push_str(" { continue(")
+                    push_pc_lit(mut out, fin[0].addr)
+                    out.push_str(") }\n")
+                }
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                if is_ret {
+                    out.push_str(ind)
+                    out.push_str("// link return via $$r")
+                    out.push_u64(tgt_reg.to_u64())
+                    out.push_byte(10u8)
+                    out.push_str(ind)
+                    out.push_str("ctx.pc = ")
+                    push_reg_expr(mut out, tgt_reg, false)
+                    out.push_str(".w0\n")
+                    out.push_str(ind)
+                    out.push_str("return\n")
+                } else {
+                    out.push_str(ind)
+                    out.push_str("ctx.pc = ")
+                    push_reg_expr(mut out, tgt_reg, false)
+                    out.push_str(".w0\n")
+                    out.push_str(ind)
+                    out.push_str("return\n")
+                }
+                terminated = true
+            } else if mn == "iret" {
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                out.push_str(ind)
+                out.push_str("ctx.pc = ctx.srr0\n")
+                out.push_str(ind)
+                out.push_str("return\n")
+                terminated = true
+            } else if mn == "bisl" {
+                // Target must be captured BEFORE writing link (handles bisl $r0, $r0).
+                out.push_str(ind)
+                out.push_str("let _bt: u32 = ")
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(".w0\n")
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_link(")
+                push_code_addr_expr(mut out, addr + 4u32, opts.reloc)
+                out.push_str(")\n")
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                out.push_str(ind)
+                out.push_str("ctx.pc = _bt\n")
+                out.push_str(ind)
+                out.push_str("let _ = ")
+                out.push_str(pfx)
+                out.push_str("dispatch_spu_pc(mut ctx, mut rt, mut vm, _bt)\n")
+                if use_rc { push_reload_live(mut out, ind, rc_plan.live_after[fi].view_of()) }
+                if fi + 1u64 < fin.len() {
+                    out.push_str(ind)
+                    out.push_str("continue(")
+                    push_pc_lit(mut out, fin[fi + 1u64].addr)
+                    out.push_str(")\n")
+                    terminated = true
+                }
+            } else if mn == "bisled" {
+                out.push_str(ind)
+                out.push_str("let _bt: u32 = ")
+                push_reg_expr(mut out, ins.ra, use_rc)
+                out.push_str(".w0\n")
+                out.push_str(ind)
+                push_reg_expr(mut out, ins.rt, use_rc)
+                out.push_str(" = ps3_spu.spu_link(")
+                push_code_addr_expr(mut out, addr + 4u32, opts.reloc)
+                out.push_str(")\n")
+                out.push_str(ind)
+                out.push_str("if (ctx.event_status & ctx.event_mask) != 0u32 {\n")
+                if use_rc { push_spill_dirty(mut out, "                    ", rc_plan.dirty_before[fi].view_of()) }
+                out.push_str("                    ctx.pc = _bt\n")
+                out.push_str("                    return\n")
+                out.push_str(ind)
+                out.push_str("}\n")
+            } else if spu_is_cond_indirect_branch(mn) {
+                let tgt_reg = ins.ra
+                out.push_str(ind)
+                out.push_str("if ")
+                push_cond_expr(mut out, mn, ins.rt, use_rc)
+                out.push_str(" {\n")
+                if use_rc { push_spill_dirty(mut out, "                    ", rc_plan.dirty_before[fi].view_of()) }
+                out.push_str("                    ctx.pc = ctx.gpr[")
+                out.push_u64(tgt_reg.to_u64())
+                out.push_str("].w0\n")
+                out.push_str("                    return\n")
+                out.push_str(ind)
+                out.push_str("}\n")
+                if fi + 1u64 < fin.len() {
+                    out.push_str(ind)
+                    out.push_str("continue(")
+                    push_pc_lit(mut out, fin[fi + 1u64].addr)
+                    out.push_str(")\n")
+                    terminated = true
+                }
+            } else {
+                unsup = unsup + 1u64
+                out.push_str(ind)
+                out.push_str("// TODO spu: ")
+                out.push_str(mn)
+                out.push_byte(32u8)
+                out.push_str(ins.operands)
+                out.push_byte(10u8)
+                if use_rc { push_spill_dirty(mut out, ind, rc_plan.dirty_before[fi].view_of()) }
+                out.push_str(ind)
+                out.push_str("ps3_spu.spu_halt(mut ctx)\n")
+                out.push_str(ind)
+                out.push_str("return\n")
+                terminated = true
+            }
+
+            fi = fi + 1u64
+            if terminated {
+                break
+            }
+        }
+
+        if !terminated {
+            if bi + 1u64 < blocks.len() {
+                out.push_str(ind)
+                out.push_str("continue(")
+                push_pc_lit(mut out, blocks[bi + 1u64])
+                out.push_str(")\n")
+            } else {
+                if use_rc {
+                    push_spill_dirty(mut out, ind, rc_plan.written_regs.view_of())
+                }
+                if contains_u32(defined_starts, end) {
+                    ext_br.push(end)
+                }
+                out.push_str(ind)
+                out.push_str("ctx.pc = ")
+                push_code_addr_expr(mut out, end, opts.reloc)
+                out.push_byte(10u8)
+                out.push_str(ind)
+                out.push_str("return\n")
+            }
+        }
+
+        out.push_str("            }\n")
+    }
+
+    out.push_str("            _ => {\n")
+    out.push_str("                ctx.pc = pc\n")
+    out.push_str("                break\n")
+    out.push_str("            }\n")
+    out.push_str("        }\n")
+    out.push_str("    }\n")
+    out.push_str("}\n")
+
+    LiftedBloodFunc {
+        name: fn_name,
+        start_addr: start,
+        end_addr: end,
+        source: out.into_str_lossy(),
+        block_count: blocks.len(),
+        insn_count: fin.len(),
+        unsupported_count: unsup,
+        calls: sort_unique_u32(move calls),
+        external_branches: sort_unique_u32(move ext_br),
+        used_regs: rc_plan.used_regs,
+        xfloat_elided: xf_plan.elided_checks,
+    }
+}
+
+// ============================================================================
+// Public Codegen Entrypoints
+// ============================================================================
+
+pub fn lift_spu_function_to_blood(
+    insns: [SpuInsn],
+    start: u32,
+    end: u32,
+    opts: SpuLiftOptions,
+) -> LiftedBloodFunc {
+    let empty: Vec<u32> = []
+    lift_spu_function_internal(insns, start, end, opts, empty.view_of(), empty.view_of(), empty.view_of())
+}
+
+pub fn lift_spu_analysis_to_blood_module(
+    analysis: SpuImageAnalysis,
+    opts: SpuLiftOptions,
+) -> LiftedBloodModule {
+    let pfx = normalise_prefix(opts.prefix)
+    let def_starts = Vec.with_capacity<u32>(analysis.funcs.len())
+    for i in 0u64..analysis.funcs.len() {
+        def_starts.push(analysis.funcs[i].start)
+    }
+
+    // Apply optional force_indirect overrides
+    let bi_r0 = copy_u32_vec(analysis.bi_r0_jumps.view_of())
+    for i in 0u64..opts.force_indirect.len() {
+        bi_r0.push(opts.force_indirect[i])
+    }
+    let bi_r0_final = sort_unique_u32(move bi_r0)
+
+    let link_ret = Vec.with_capacity<u32>(analysis.link_returns.len())
+    for i in 0u64..analysis.link_returns.len() {
+        let a = analysis.link_returns[i]
+        if !contains_u32(opts.force_indirect.view_of(), a) {
+            link_ret.push(a)
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096u64 + analysis.funcs.len() * 512u64)
+    out.push_str("// Auto-generated by ps3_spu_lifter (100% pure Blood v0.0.21)\n")
+    out.push_str("// Zero goto, zero C shims.\n")
+    out.push_str("namespace ")
+    out.push_str(opts.module_name)
+    out.push_str("\n\n")
+
+    let ib_tbl = build_ibfast_table(def_starts.view_of())
+    if opts.ibfast {
+        out.push_str("// ibfast open-addressing dispatch table: ")
+        out.push_u64(def_starts.len())
+        out.push_str(" entries, ")
+        out.push_u64(ib_tbl.slot_count.to_u64())
+        out.push_str(" slots\n\n")
+    }
+
+    let total_insns: u64 = 0u64
+    let total_unsup: u64 = 0u64
+    let total_xf_elided: u64 = 0u64
+    let all_calls: Vec<u32> = []
+    let all_ext: Vec<u32> = []
+
+    for i in 0u64..analysis.funcs.len() {
+        let fr = analysis.funcs[i]
+        let lf = lift_spu_function_internal(
+            analysis.insns.view_of(),
+            fr.start,
+            fr.end,
+            opts,
+            def_starts.view_of(),
+            bi_r0_final.view_of(),
+            link_ret.view_of(),
+        )
+        out.push_str(lf.source)
+        out.push_byte(10u8)
+        total_insns = total_insns + lf.insn_count
+        total_unsup = total_unsup + lf.unsupported_count
+        total_xf_elided = total_xf_elided + lf.xfloat_elided
+        for ci in 0u64..lf.calls.len() { all_calls.push(lf.calls[ci]) }
+        for ei in 0u64..lf.external_branches.len() { all_ext.push(lf.external_branches[ei]) }
+    }
+
+    // Emit indirect-branch dispatch router (`dispatch_spu_pc`)
+    out.push_str("@overflow(wrap)\npub fn ")
+    out.push_str(pfx)
+    out.push_str("dispatch_spu_pc(mut ctx: ps3_cpu_state.SpuContext, mut rt: ps3_spu.SpuRuntimeState, mut vm: ps3_vm.GuestVm, target_pc: u32) -> bool {\n")
+    if opts.reloc {
+        out.push_str("    let pc: u32 = (target_pc - ctx.frag_delta) & ps3_cpu_state.SPU_LS_MASK\n")
+    } else {
+        out.push_str("    let pc: u32 = target_pc & ps3_cpu_state.SPU_LS_MASK\n")
+    }
+    out.push_str("    match pc {\n")
+    for i in 0u64..def_starts.len() {
+        let a = def_starts[i]
+        out.push_str("        ")
+        push_pc_lit(mut out, a)
+        out.push_str(" => {\n            ")
+        push_func_name(mut out, pfx, a)
+        out.push_str("(mut ctx, mut rt, mut vm)\n            true\n        }\n")
+    }
+    out.push_str("        _ => {\n            ctx.pc = target_pc\n            false\n        }\n")
+    out.push_str("    }\n}\n\n")
+
+    // Emit bounded trampoline runner (`run_spu_module`) for O(1) host stack depth
+    out.push_str("@overflow(wrap)\npub fn ")
+    out.push_str(pfx)
+    out.push_str("run_spu_module(mut ctx: ps3_cpu_state.SpuContext, mut rt: ps3_spu.SpuRuntimeState, mut vm: ps3_vm.GuestVm, entry_pc: u32, max_hops: u64) -> bool {\n")
+    out.push_str("    ctx.pc = entry_pc\n")
+    out.push_str("    ctx.status = ps3_cpu_state.SPU_STATUS_RUNNING\n")
+    out.push_str("    for _hop in 0u64..max_hops {\n")
+    out.push_str("        if ctx.status != ps3_cpu_state.SPU_STATUS_RUNNING { return true }\n")
+    out.push_str("        let cur: u32 = ctx.pc\n")
+    out.push_str("        if !")
+    out.push_str(pfx)
+    out.push_str("dispatch_spu_pc(mut ctx, mut rt, mut vm, cur) { return false }\n")
+    out.push_str("        if ctx.pc == cur { return true }\n")
+    out.push_str("    }\n")
+    out.push_str("    false\n}\n")
+
+    LiftedBloodModule {
+        module_name: opts.module_name.clone(),
+        source: out.into_str_lossy(),
+        func_count: analysis.funcs.len(),
+        insn_count: total_insns,
+        unsupported_count: total_unsup,
+        call_targets: sort_unique_u32(move all_calls),
+        branch_targets: sort_unique_u32(move all_ext),
+        xfloat_elided: total_xf_elided,
+        ibfast_slots: ib_tbl.slot_count,
+    }
+}
+
+pub fn lift_spu_elf_to_blood_module(
+    elf_bytes: [u8],
+    opts: SpuLiftOptions,
+) -> Result<LiftedBloodModule, str> {
+    let analysis = match analyze_spu_elf_with_options(
+        elf_bytes,
+        .None,
+        opts.code_end,
+        opts.extra_funcs.view_of(),
+    ) {
+        .Ok(a) => a,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(lift_spu_analysis_to_blood_module(analysis, opts))
+}
+
+pub fn lift_spu_blob_to_blood_module(
+    raw_bytes: [u8],
+    base_addr: u32,
+    entry_addr: u32,
+    opts: SpuLiftOptions,
+) -> LiftedBloodModule {
+    let analysis = analyze_spu_raw_blob(raw_bytes, base_addr, entry_addr, opts.reloc)
+    lift_spu_analysis_to_blood_module(analysis, opts)
+}

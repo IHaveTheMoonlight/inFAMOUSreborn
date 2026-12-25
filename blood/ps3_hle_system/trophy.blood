@@ -1,0 +1,481 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// sceNpTrophy HLE — Trophy Contexts, Unlock State, JSON Persistence
+// Ported from ps3recomp/libs/network/sceNpTrophy.{h,c}
+// ============================================================================
+
+// Exact error codes (0x805516xx)
+pub const SCE_NP_TROPHY_ERROR_NOT_INITIALIZED: i32 = -2141907455        // 0x80551601
+pub const SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED: i32 = -2141907454    // 0x80551602
+pub const SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT: i32 = -2141907453       // 0x80551603
+pub const SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY: i32 = -2141907452          // 0x80551604
+pub const SCE_NP_TROPHY_ERROR_INVALID_CONTEXT: i32 = -2141907451        // 0x80551605
+pub const SCE_NP_TROPHY_ERROR_INVALID_HANDLE: i32 = -2141907450         // 0x80551606
+pub const SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED: i32 = -2141907449 // 0x80551607
+pub const SCE_NP_TROPHY_ERROR_ALREADY_EXISTS: i32 = -2141907448         // 0x80551608
+pub const SCE_NP_TROPHY_ERROR_NOT_FOUND: i32 = -2141907447              // 0x80551609
+pub const SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED: i32 = -2141907446       // 0x8055160A
+pub const SCE_NP_TROPHY_ERROR_PLATINUM_CANNOT_UNLOCK: i32 = -2141907445 // 0x8055160B
+pub const SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG: i32 = -2141907444    // 0x8055160C
+pub const SCE_NP_TROPHY_ERROR_INSUFFICIENT_SPACE: i32 = -2141907443     // 0x8055160D
+pub const SCE_NP_TROPHY_ERROR_PROCESSING: i32 = -2141907442             // 0x8055160E
+pub const SCE_NP_TROPHY_ERROR_ABORT: i32 = -2141907441                  // 0x8055160F
+pub const SCE_NP_TROPHY_ERROR_UNKNOWN: i32 = -2141907201                // 0x805516FF
+
+// Constants
+pub const SCE_NP_TROPHY_INVALID_CONTEXT: i32 = 0i32
+pub const SCE_NP_TROPHY_INVALID_HANDLE: i32 = 0i32
+pub const SCE_NP_TROPHY_INVALID_TROPHY_ID: i32 = -1i32
+
+pub const SCE_NP_TROPHY_MAX_NUM_TROPHIES: u64 = 128u64
+pub const SCE_NP_TROPHY_NAME_MAX_SIZE: u64 = 128u64
+pub const SCE_NP_TROPHY_DESC_MAX_SIZE: u64 = 256u64
+pub const SCE_NP_TROPHY_GAME_TITLE_MAX_SIZE: u64 = 128u64
+pub const SCE_NP_TROPHY_GAME_DESC_MAX_SIZE: u64 = 1024u64
+pub const SCE_NP_TROPHY_MAX_CONTEXTS: u64 = 4u64
+pub const SCE_NP_TROPHY_MAX_HANDLES: u64 = 4u64
+
+// Trophy grades
+pub const SCE_NP_TROPHY_GRADE_UNKNOWN: u32 = 0u32
+pub const SCE_NP_TROPHY_GRADE_PLATINUM: u32 = 1u32
+pub const SCE_NP_TROPHY_GRADE_GOLD: u32 = 2u32
+pub const SCE_NP_TROPHY_GRADE_SILVER: u32 = 3u32
+pub const SCE_NP_TROPHY_GRADE_BRONZE: u32 = 4u32
+
+// Status callback values
+pub const SCE_NP_TROPHY_STATUS_UNKNOWN: u32 = 0u32
+pub const SCE_NP_TROPHY_STATUS_NOT_INSTALLED: u32 = 1u32
+pub const SCE_NP_TROPHY_STATUS_DATA_CORRUPT: u32 = 2u32
+pub const SCE_NP_TROPHY_STATUS_INSTALLED: u32 = 3u32
+pub const SCE_NP_TROPHY_STATUS_REQUIRES_UPDATE: u32 = 4u32
+pub const SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE: u32 = 8u32
+
+pub struct TrophyContext {
+    pub in_use: bool
+    pub registered: bool
+    pub comm_id: str
+    pub unlocked: Vec<bool>
+    pub unlock_time: Vec<u64>
+    pub total_trophies: u32
+}
+
+priv fn TrophyContext.empty() -> TrophyContext {
+    let unlocked = Vec.with_capacity<bool>(SCE_NP_TROPHY_MAX_NUM_TROPHIES)
+    let unlock_time = Vec.with_capacity<u64>(SCE_NP_TROPHY_MAX_NUM_TROPHIES)
+    for _i in 0u64..SCE_NP_TROPHY_MAX_NUM_TROPHIES {
+        unlocked.push(false)
+        unlock_time.push(0u64)
+    }
+    TrophyContext {
+        in_use: false,
+        registered: false,
+        comm_id: "",
+        unlocked,
+        unlock_time,
+        total_trophies: SCE_NP_TROPHY_MAX_NUM_TROPHIES.to_u32(),
+    }
+}
+
+priv fn trophy_count_unlocked(ctx: TrophyContext) -> u32 {
+    let count: u32 = 0u32
+    let limit = ctx.total_trophies.to_u64()
+    for i in 0u64..limit {
+        if ctx.unlocked[i] {
+            count = count + 1u32
+        }
+    }
+    count
+}
+
+priv fn trophy_json_path(storage_path: str, comm_id: str) -> str {
+    let fname = std.bytes.Bytes.new()
+    fname.push_str(comm_id)
+    fname.push_str(".json")
+    path_join(storage_path, fname.into_str_lossy())
+}
+
+priv fn trophy_encode_json(ctx: TrophyContext) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"trophies\": [")
+    let first = true
+    let limit = ctx.total_trophies.to_u64()
+    for i in 0u64..limit {
+        if ctx.unlocked[i] {
+            if !first { out.push_byte(44u8) }
+            out.push_str("\n    { \"id\": ")
+            out.push_u64(i)
+            out.push_str(", \"timestamp\": ")
+            out.push_u64(ctx.unlock_time[i])
+            out.push_str(" }")
+            first = false
+        }
+    }
+    out.push_str("\n  ]\n}\n")
+    out.into_vec()
+}
+
+priv fn find_substr_after(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.len() == 0u64 || start + needle.len() > hay.len() {
+        return .None
+    }
+    let limit = hay.len() - needle.len() + 1u64
+    for i in start..limit {
+        let ok = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Some(i + needle.len())
+        }
+    }
+    .None
+}
+
+priv fn parse_u64_at(raw: [u8], start: u64) -> Option<u64> {
+    let pos = start
+    while pos < raw.len() && (raw[pos] == 32u8 || raw[pos] == 9u8) {
+        pos = pos + 1u64
+    }
+    if pos >= raw.len() || raw[pos] < 48u8 || raw[pos] > 57u8 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    while pos < raw.len() && raw[pos] >= 48u8 && raw[pos] <= 57u8 {
+        acc = acc * 10u64 + (raw[pos] - 48u8).to_u64()
+        pos = pos + 1u64
+    }
+    .Some(acc)
+}
+
+priv fn trophy_decode_json(mut ctx: TrophyContext, raw: [u8]) {
+    let id_key: [u8] = "\"id\":"
+    let ts_key: [u8] = "\"timestamp\":"
+    let cursor: u64 = 0u64
+    loop {
+        let .Some(after_id) = find_substr_after(raw, id_key, cursor) else { break }
+        cursor = after_id
+        if parse_u64_at(raw, after_id) is .Some(tid) {
+            let ts: u64 = 0u64
+            if find_substr_after(raw, ts_key, after_id) is .Some(after_ts) {
+                if parse_u64_at(raw, after_ts) is .Some(parsed_ts) {
+                    ts = parsed_ts
+                }
+            }
+            if tid < SCE_NP_TROPHY_MAX_NUM_TROPHIES {
+                ctx.unlocked[tid] = true
+                ctx.unlock_time[tid] = ts
+            }
+        }
+    }
+}
+
+priv fn trophy_save(storage_path: str, ctx: TrophyContext) -> i32 needs { std.sys.Fs } {
+    if !fs_make_dir_all(storage_path) {
+        return SCE_NP_TROPHY_ERROR_UNKNOWN
+    }
+    let path = trophy_json_path(storage_path, ctx.comm_id)
+    let res = try std.sys.Fs.write(path, trophy_encode_json(ctx))
+    if res.is_ok() { ps3_core.CELL_OK } else { SCE_NP_TROPHY_ERROR_UNKNOWN }
+}
+
+priv fn trophy_load(storage_path: str, mut ctx: TrophyContext) needs { std.sys.Fs } {
+    let path = trophy_json_path(storage_path, ctx.comm_id)
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+        trophy_decode_json(mut ctx, bytes.view_of())
+    }
+}
+
+pub struct CellTrophyRuntime {
+    pub initialized: bool
+    pub storage_path: str
+    pub contexts: Vec<TrophyContext>
+    pub handles: Vec<bool>
+}
+
+pub fn CellTrophyRuntime.new() -> CellTrophyRuntime {
+    let contexts: Vec<TrophyContext> = []
+    let handles: Vec<bool> = []
+    // Index 0 is the firmware invalid sentinel; slots 1..4 are usable.
+    for _i in 0u64..(SCE_NP_TROPHY_MAX_CONTEXTS + 1u64) {
+        contexts.push(TrophyContext.empty())
+    }
+    for _i in 0u64..(SCE_NP_TROPHY_MAX_HANDLES + 1u64) {
+        handles.push(false)
+    }
+    CellTrophyRuntime {
+        initialized: false,
+        storage_path: "gamedata/trophies",
+        contexts,
+        handles,
+    }
+}
+
+pub fn CellTrophyRuntime.set_storage_path(mut rt: CellTrophyRuntime, path: str) {
+    rt.storage_path = normalize_slashes(path)
+}
+
+pub fn CellTrophyRuntime.init(mut rt: CellTrophyRuntime) -> i32 {
+    if rt.initialized {
+        return SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED
+    }
+    for i in 0u64..rt.contexts.len() {
+        rt.contexts[i] = TrophyContext.empty()
+    }
+    for i in 0u64..rt.handles.len() {
+        rt.handles[i] = false
+    }
+    rt.initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.term(mut rt: CellTrophyRuntime) -> i32 needs { std.sys.Fs } {
+    if !rt.initialized {
+        return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED
+    }
+    for i in 1u64..=SCE_NP_TROPHY_MAX_CONTEXTS {
+        if rt.contexts[i].in_use && rt.contexts[i].registered {
+            let _ = trophy_save(rt.storage_path, rt.contexts[i])
+        }
+        rt.contexts[i] = TrophyContext.empty()
+    }
+    for i in 0u64..rt.handles.len() {
+        rt.handles[i] = false
+    }
+    rt.initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.create_context(mut rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, ctx_ea: u32, comm_id_ea: u32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if ctx_ea == 0u32 || comm_id_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    let comm_id = vm.read_cstr(comm_id_ea, 16u64)
+    for i in 1u64..=SCE_NP_TROPHY_MAX_CONTEXTS {
+        if !rt.contexts[i].in_use {
+            let c = TrophyContext.empty()
+            c.in_use = true
+            c.comm_id = comm_id
+            rt.contexts[i] = move c
+            vm.write_u32(ctx_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY
+}
+
+pub fn CellTrophyRuntime.destroy_context(mut rt: CellTrophyRuntime, context: i32) -> i32 needs { std.sys.Fs } {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    let idx = context.to_u64()
+    if rt.contexts[idx].registered {
+        let _ = trophy_save(rt.storage_path, rt.contexts[idx])
+    }
+    rt.contexts[idx] = TrophyContext.empty()
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.create_handle(mut rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, handle_ea: u32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if handle_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    for i in 1u64..=SCE_NP_TROPHY_MAX_HANDLES {
+        if !rt.handles[i] {
+            rt.handles[i] = true
+            vm.write_u32(handle_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY
+}
+
+pub fn CellTrophyRuntime.destroy_handle(mut rt: CellTrophyRuntime, handle: i32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if handle <= 0i32 || handle.to_u64() > SCE_NP_TROPHY_MAX_HANDLES || !rt.handles[handle.to_u64()] {
+        return SCE_NP_TROPHY_ERROR_INVALID_HANDLE
+    }
+    rt.handles[handle.to_u64()] = false
+    ps3_core.CELL_OK
+}
+
+// Mirrors sceNpTrophyRegisterContext: loads persisted JSON, fires synchronous
+// INSTALLED (3) status callback, and queues deferred PROCESSING_COMPLETE (8)
+// through CellSysutilRuntime.
+pub fn CellTrophyRuntime.register_context(
+    mut rt: CellTrophyRuntime,
+    context: i32,
+    handle: i32,
+    status_cb: u32,
+    arg: u32,
+    _options: u64,
+    mut sysutil: CellSysutilRuntime,
+    on_status: (u32, i32, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    if handle <= 0i32 || handle.to_u64() > SCE_NP_TROPHY_MAX_HANDLES || !rt.handles[handle.to_u64()] {
+        return SCE_NP_TROPHY_ERROR_INVALID_HANDLE
+    }
+    let idx = context.to_u64()
+    if rt.contexts[idx].registered {
+        return SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG
+    }
+    if status_cb == 0u32 {
+        return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT
+    }
+    trophy_load(rt.storage_path, mut rt.contexts[idx])
+    rt.contexts[idx].registered = true
+
+    on_status(status_cb, context, SCE_NP_TROPHY_STATUS_INSTALLED, 0u32, 0u32, arg)
+    let args: [u64; 8] = [
+        context.to_u64(),
+        SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE.to_u64(),
+        0u64,
+        0u64,
+        arg.to_u64(),
+        0u64, 0u64, 0u64,
+    ]
+    let _ = sysutil.queue_guest_callback_args(status_cb, args)
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.get_required_disk_space(rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, context: i32, _handle: i32, req_space_ea: u32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    if req_space_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    vm.write_u64(req_space_ea, 1048576u64) // 1 MB big-endian
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.get_game_info(rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, context: i32, _handle: i32, details_ea: u32, data_ea: u32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    let idx = context.to_u64()
+    if !rt.contexts[idx].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if details_ea != 0u32 {
+        let size = 20u64 + SCE_NP_TROPHY_GAME_TITLE_MAX_SIZE + SCE_NP_TROPHY_GAME_DESC_MAX_SIZE
+        vm.memset(details_ea, 0u8, size)
+        vm.write_u32(details_ea, 32u32)
+        vm.write_u32(details_ea + 4u32, 1u32)
+        vm.write_u32(details_ea + 8u32, 2u32)
+        vm.write_u32(details_ea + 12u32, 8u32)
+        vm.write_u32(details_ea + 16u32, 21u32)
+        write_guest_fixed_str(mut vm, details_ea + 20u32, "PS3 Game", SCE_NP_TROPHY_GAME_TITLE_MAX_SIZE)
+        write_guest_fixed_str(mut vm, details_ea + 20u32 + SCE_NP_TROPHY_GAME_TITLE_MAX_SIZE.to_u32(), "Trophy set", SCE_NP_TROPHY_GAME_DESC_MAX_SIZE)
+    }
+    if data_ea != 0u32 {
+        let unlocked = trophy_count_unlocked(rt.contexts[idx])
+        vm.write_u32(data_ea, unlocked)
+        vm.write_u32(data_ea + 4u32, 0u32)
+        vm.write_u32(data_ea + 8u32, 0u32)
+        vm.write_u32(data_ea + 12u32, 0u32)
+        vm.write_u32(data_ea + 16u32, unlocked)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.get_trophy_info(rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, context: i32, _handle: i32, trophy_id: i32, details_ea: u32, data_ea: u32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    let idx = context.to_u64()
+    if !rt.contexts[idx].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if trophy_id < 0i32 || trophy_id.to_u32() >= rt.contexts[idx].total_trophies {
+        return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT
+    }
+    let tid = trophy_id.to_u64()
+    if details_ea != 0u32 {
+        let size = 8u64 + SCE_NP_TROPHY_NAME_MAX_SIZE + SCE_NP_TROPHY_DESC_MAX_SIZE + 4u64
+        vm.memset(details_ea, 0u8, size)
+        vm.write_u32(details_ea, trophy_id.to_u32())
+        vm.write_u32(details_ea + 4u32, SCE_NP_TROPHY_GRADE_BRONZE)
+        let name = std.bytes.Bytes.new()
+        name.push_str("Trophy ")
+        name.push_u64(tid)
+        write_guest_fixed_str(mut vm, details_ea + 8u32, name.into_str_lossy(), SCE_NP_TROPHY_NAME_MAX_SIZE)
+        let desc = std.bytes.Bytes.new()
+        desc.push_str("Trophy #")
+        desc.push_u64(tid)
+        desc.push_str(" description")
+        write_guest_fixed_str(mut vm, details_ea + 8u32 + SCE_NP_TROPHY_NAME_MAX_SIZE.to_u32(), desc.into_str_lossy(), SCE_NP_TROPHY_DESC_MAX_SIZE)
+    }
+    if data_ea != 0u32 {
+        vm.memset(data_ea, 0u8, 16u64)
+        vm.write_u64(data_ea, rt.contexts[idx].unlock_time[tid])
+        vm.write_u32(data_ea + 8u32, trophy_id.to_u32())
+        vm.write_u8(data_ea + 12u32, if rt.contexts[idx].unlocked[tid] { 1u8 } else { 0u8 })
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.unlock_trophy(mut rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, context: i32, _handle: i32, trophy_id: i32, platinum_id_ea: u32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    let idx = context.to_u64()
+    if !rt.contexts[idx].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if trophy_id < 0i32 || trophy_id.to_u32() >= rt.contexts[idx].total_trophies {
+        return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT
+    }
+    let tid = trophy_id.to_u64()
+    if rt.contexts[idx].unlocked[tid] {
+        return SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED
+    }
+    rt.contexts[idx].unlocked[tid] = true
+    let wall_ns = std.time.wall_ns()
+    rt.contexts[idx].unlock_time[tid] = if wall_ns > 0i64 { (wall_ns / 1000000000i64).to_u64() } else { 0u64 }
+    let _ = trophy_save(rt.storage_path, rt.contexts[idx])
+    if platinum_id_ea != 0u32 {
+        vm.write_u32(platinum_id_ea, SCE_NP_TROPHY_INVALID_TROPHY_ID.to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellTrophyRuntime.get_trophy_unlock_state(rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, context: i32, _handle: i32, flags_ea: u32, count_ea: u32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    let idx = context.to_u64()
+    if !rt.contexts[idx].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if flags_ea == 0u32 || count_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+
+    vm.memset(flags_ea, 0u8, 16u64)
+    let limit = rt.contexts[idx].total_trophies.to_u64()
+    for i in 0u64..limit {
+        if rt.contexts[idx].unlocked[i] {
+            let word_ea = flags_ea + ((i / 32u64).to_u32() * 4u32)
+            let cur = vm.read_u32(word_ea)
+            vm.write_u32(word_ea, cur | (1u32 << (i % 32u64).to_u32()))
+        }
+    }
+    vm.write_u32(count_ea, rt.contexts[idx].total_trophies)
+    ps3_core.CELL_OK
+}
+
+pub fn CellTrophyRuntime.get_game_progress(rt: CellTrophyRuntime, mut vm: ps3_vm.GuestVm, context: i32, _handle: i32, percentage_ea: u32) -> i32 {
+    if !rt.initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if context <= 0i32 || context.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS || !rt.contexts[context.to_u64()].in_use {
+        return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT
+    }
+    let idx = context.to_u64()
+    if !rt.contexts[idx].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if percentage_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    let total = rt.contexts[idx].total_trophies
+    let unlocked = trophy_count_unlocked(rt.contexts[idx])
+    let pct = if total > 0u32 { (unlocked * 100u32) / total } else { 0u32 }
+    vm.write_u32(percentage_ea, pct)
+    ps3_core.CELL_OK
+}

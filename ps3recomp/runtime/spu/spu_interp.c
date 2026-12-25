@@ -476,6 +476,10 @@ static volatile long s_diff_left = -1;
 /* v96a [LANEPROF]: interpreter time inside policy-module runs. */
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
     uint64_t t0 = spu_lp_begin();
+    if (__builtin_expect(t0 != 0, 0)) {
+        g_spu_lp.last_interp_pc = start_lsa & 0x3FFFFu;
+        g_spu_lp.last_interp_ovl = ctx->resident_ovl;
+    }
     uint32_t r;
     int fast = spu_interp_fast_ok() && !(g_ab_mask & 1);
     if (__builtin_expect(s_diff_left != 0, 0)) {

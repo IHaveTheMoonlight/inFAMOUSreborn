@@ -1,0 +1,1524 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// PSN / SceNp HLE Runtime (100% pure Blood, offline-by-default)
+// Covers: sceNp, sceNpManager, sceNpScore, sceNpTrophy, sceNpBasic,
+//         sceNpCommerce / sceNpCommerce2, sceNpSignaling, sceNpMatching2,
+//         sceNpClans, sceNpSns, sceNpTus, sceNpUtil
+// ============================================================================
+
+// --- sceNp / sceNpManager Error Codes (0x8002AAxx) ---
+pub const SCE_NP_ERROR_NOT_INITIALIZED: i32 = -2147309055
+pub const SCE_NP_ERROR_ALREADY_INITIALIZED: i32 = -2147309054
+pub const SCE_NP_ERROR_INVALID_ARGUMENT: i32 = -2147309053
+pub const SCE_NP_ERROR_OUT_OF_MEMORY: i32 = -2147309052
+pub const SCE_NP_ERROR_ID_NOT_FOUND: i32 = -2147309050
+pub const SCE_NP_ERROR_SESSION_RUNNING: i32 = -2147309049
+pub const SCE_NP_ERROR_INVALID_STATE: i32 = -2147309046
+pub const SCE_NP_ERROR_ABORTED: i32 = -2147309045
+pub const SCE_NP_ERROR_OFFLINE: i32 = -2147309044
+pub const SCE_NP_ERROR_INTERNAL: i32 = -2147308801
+
+pub const SCE_NP_COMMUNITY_ERROR_ALREADY_INITIALIZED: i32 = -2147311359
+pub const SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED: i32 = -2147311358
+
+pub const SCE_NP_ONLINEID_MAX_LENGTH: u64 = 16u64
+pub const SCE_NP_ONLINENAME_MAX_LENGTH: u64 = 48u64
+pub const SCE_NP_AVATAR_URL_MAX_LENGTH: u64 = 127u64
+pub const SCE_NP_COMMUNICATION_ID_MAX_LENGTH: u64 = 9u64
+pub const SCE_NP_LANG_ENGLISH: u32 = 1u32
+
+pub const SCE_NP_MANAGER_STATUS_OFFLINE: i32 = -1
+pub const SCE_NP_MANAGER_STATUS_GETTING_TICKET: i32 = 0
+pub const SCE_NP_MANAGER_STATUS_GETTING_PROFILE: i32 = 1
+pub const SCE_NP_MANAGER_STATUS_LOGGING_IN: i32 = 2
+pub const SCE_NP_MANAGER_STATUS_ONLINE: i32 = 3
+
+// --- sceNpTrophy Error Codes (0x805516xx) ---
+pub const SCE_NP_TROPHY_ERROR_NOT_INITIALIZED: i32 = -2141907455
+pub const SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED: i32 = -2141907454
+pub const SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT: i32 = -2141907453
+pub const SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY: i32 = -2141907452
+pub const SCE_NP_TROPHY_ERROR_INVALID_CONTEXT: i32 = -2141907451
+pub const SCE_NP_TROPHY_ERROR_INVALID_HANDLE: i32 = -2141907450
+pub const SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED: i32 = -2141907449
+pub const SCE_NP_TROPHY_ERROR_ALREADY_EXISTS: i32 = -2141907448
+pub const SCE_NP_TROPHY_ERROR_NOT_FOUND: i32 = -2141907447
+pub const SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED: i32 = -2141907446
+pub const SCE_NP_TROPHY_ERROR_PLATINUM_CANNOT_UNLOCK: i32 = -2141907445
+pub const SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG: i32 = -2141907444
+pub const SCE_NP_TROPHY_ERROR_INSUFFICIENT_SPACE: i32 = -2141907443
+pub const SCE_NP_TROPHY_ERROR_PROCESSING: i32 = -2141907442
+pub const SCE_NP_TROPHY_ERROR_ABORT: i32 = -2141907441
+pub const SCE_NP_TROPHY_ERROR_UNKNOWN: i32 = -2141907201
+
+pub const SCE_NP_TROPHY_INVALID_TROPHY_ID: i32 = -1
+pub const SCE_NP_TROPHY_MAX_NUM_TROPHIES: u64 = 128u64
+pub const SCE_NP_TROPHY_MAX_CONTEXTS: u64 = 4u64
+pub const SCE_NP_TROPHY_MAX_HANDLES: u64 = 4u64
+pub const SCE_NP_TROPHY_GRADE_UNKNOWN: u32 = 0u32
+pub const SCE_NP_TROPHY_GRADE_PLATINUM: u32 = 1u32
+pub const SCE_NP_TROPHY_GRADE_GOLD: u32 = 2u32
+pub const SCE_NP_TROPHY_GRADE_SILVER: u32 = 3u32
+pub const SCE_NP_TROPHY_GRADE_BRONZE: u32 = 4u32
+
+pub const SCE_NP_TROPHY_STATUS_UNKNOWN: u32 = 0u32
+pub const SCE_NP_TROPHY_STATUS_NOT_INSTALLED: u32 = 1u32
+pub const SCE_NP_TROPHY_STATUS_DATA_CORRUPT: u32 = 2u32
+pub const SCE_NP_TROPHY_STATUS_INSTALLED: u32 = 3u32
+pub const SCE_NP_TROPHY_STATUS_REQUIRES_UPDATE: u32 = 4u32
+pub const SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE: u32 = 8u32
+
+// --- sceNpBasic Error Codes ---
+pub const SCE_NP_BASIC_ERROR_NOT_INITIALIZED: i32 = -2147309055
+pub const SCE_NP_BASIC_ERROR_ALREADY_INITIALIZED: i32 = -2147309054
+pub const SCE_NP_BASIC_ERROR_INVALID_ARGUMENT: i32 = -2147309053
+pub const SCE_NP_BASIC_ERROR_NOT_SUPPORTED: i32 = -2147309052
+pub const SCE_NP_BASIC_ERROR_OUT_OF_MEMORY: i32 = -2147309051
+pub const SCE_NP_BASIC_ERROR_EXCEEDS_MAX: i32 = -2147309050
+pub const SCE_NP_BASIC_ERROR_NOT_CONNECTED: i32 = -2147309049
+pub const SCE_NP_BASIC_ERROR_DATA_NOT_FOUND: i32 = -2147309048
+// Exact firmware code 0x8002A66A checked by PS3 event-drain loops
+pub const SCE_NP_BASIC_ERROR_NO_EVENT: i32 = -2147309974
+
+// --- sceNpCommerce / sceNpCommerce2 Error Codes ---
+pub const SCE_NP_COMMERCE2_ERROR_NOT_INITIALIZED: i32 = -2147335167
+pub const SCE_NP_COMMERCE2_ERROR_INVALID_ARGUMENT: i32 = -2147335166
+pub const SCE_NP_COMMERCE2_ERROR_SERVER_ERROR: i32 = -2147335152
+pub const SCE_NP_COMMERCE2_ERROR_NOT_CONNECTED: i32 = -2147335420
+pub const SCE_NP_COMMERCE2_MAX_CTX: u64 = 4u64
+
+// --- sceNpSignaling Error Codes (0x80022Axx) ---
+pub const SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED: i32 = -2147341823
+pub const SCE_NP_SIGNALING_ERROR_ALREADY_INITIALIZED: i32 = -2147341822
+pub const SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT: i32 = -2147341821
+pub const SCE_NP_SIGNALING_ERROR_OUT_OF_MEMORY: i32 = -2147341820
+pub const SCE_NP_SIGNALING_ERROR_NOT_CONNECTED: i32 = -2147341819
+pub const SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND: i32 = -2147341818
+pub const SCE_NP_SIGNALING_ERROR_CONN_NOT_FOUND: i32 = -2147341817
+pub const SCE_NP_SIGNALING_CTX_MAX: u64 = 8u64
+pub const SCE_NP_SIGNALING_CONN_STATUS_INACTIVE: u32 = 0u32
+
+// --- sceNpMatching2 Error Codes (0x80022Cxx) ---
+pub const SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED: i32 = -2147341311
+pub const SCE_NP_MATCHING2_ERROR_ALREADY_INITIALIZED: i32 = -2147341310
+pub const SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT: i32 = -2147341309
+pub const SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY: i32 = -2147341308
+pub const SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE: i32 = -2147341307
+pub const SCE_NP_MATCHING2_ERROR_NOT_CONNECTED: i32 = -2147341306
+pub const SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND: i32 = -2147341305
+pub const SCE_NP_MATCHING2_CTX_MAX: u64 = 8u64
+
+// --- sceNpClans Error Codes (0x800223xx) ---
+pub const SCE_NP_CLANS_ERROR_NOT_INITIALIZED: i32 = -2147343615
+pub const SCE_NP_CLANS_ERROR_ALREADY_INITIALIZED: i32 = -2147343614
+pub const SCE_NP_CLANS_ERROR_NOT_CONNECTED: i32 = -2147343612
+
+// --- sceNpSns Error Codes (0x800245xx) ---
+pub const SCE_NP_SNS_ERROR_NOT_INITIALIZED: i32 = -2147334911
+pub const SCE_NP_SNS_ERROR_ALREADY_INITIALIZED: i32 = -2147334910
+pub const SCE_NP_SNS_ERROR_NOT_CONNECTED: i32 = -2147334908
+
+// --- sceNpTus Error Codes (0x80022Exx) ---
+pub const SCE_NP_TUS_ERROR_NOT_INITIALIZED: i32 = -2147340799
+pub const SCE_NP_TUS_ERROR_ALREADY_INITIALIZED: i32 = -2147340798
+pub const SCE_NP_TUS_ERROR_INVALID_ARGUMENT: i32 = -2147340797
+pub const SCE_NP_TUS_ERROR_OUT_OF_MEMORY: i32 = -2147340796
+pub const SCE_NP_TUS_ERROR_NOT_CONNECTED: i32 = -2147340795
+pub const SCE_NP_TUS_ERROR_DATA_NOT_FOUND: i32 = -2147340794
+pub const SCE_NP_TUS_MAX_SLOT_NUM: u64 = 64u64
+pub const SCE_NP_TUS_DATA_INFO_MAX_SIZE: u64 = 384u64
+pub const SCE_NP_TUS_MAX_CTX: u64 = 8u64
+
+// --- sceNpUtil Error Codes (0x800225xx) ---
+pub const SCE_NP_UTIL_ERROR_NOT_INITIALIZED: i32 = -2147343103
+pub const SCE_NP_UTIL_ERROR_INVALID_ARGUMENT: i32 = -2147343102
+pub const SCE_NP_UTIL_ERROR_OUT_OF_MEMORY: i32 = -2147343101
+pub const SCE_NP_UTIL_ERROR_INVALID_NP_ENV: i32 = -2147343100
+pub const SCE_NP_UTIL_ERROR_INVALID_ONLINE_ID: i32 = -2147343099
+
+pub const SCE_NP_ENV_PRODUCTION: i32 = 0
+pub const SCE_NP_ENV_QA: i32 = 1
+pub const SCE_NP_ENV_SP_INT: i32 = 2
+
+// ============================================================================
+// Internal State Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct TrophyCallbackEvent {
+    pub callback_ea: u32
+    pub context: i32
+    pub status: u32
+    pub completed: u32
+    pub total: u32
+    pub arg_ea: u32
+}
+
+pub struct TrophyContextSlot {
+    pub in_use: bool
+    pub registered: bool
+    pub comm_id: str
+    pub total_trophies: u32
+    pub unlocked: Vec<bool>
+    pub unlock_time: Vec<u64>
+}
+
+pub fn TrophyContextSlot.empty() -> TrophyContextSlot {
+    let unlocked = Vec.with_capacity<bool>(SCE_NP_TROPHY_MAX_NUM_TROPHIES)
+    let unlock_time = Vec.with_capacity<u64>(SCE_NP_TROPHY_MAX_NUM_TROPHIES)
+    for _i in 0u64..SCE_NP_TROPHY_MAX_NUM_TROPHIES {
+        unlocked.push(false)
+        unlock_time.push(0u64)
+    }
+    TrophyContextSlot {
+        in_use: false,
+        registered: false,
+        comm_id: "",
+        total_trophies: SCE_NP_TROPHY_MAX_NUM_TROPHIES.to_u32(),
+        unlocked,
+        unlock_time,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SignalingCtxSlot {
+    pub in_use: bool = false
+    pub handler_ea: u32 = 0u32
+    pub arg_ea: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct Matching2CtxSlot {
+    pub in_use: bool = false
+    pub started: bool = false
+    pub sig_cb_ea: u32 = 0u32
+    pub sig_arg_ea: u32 = 0u32
+    pub room_cb_ea: u32 = 0u32
+    pub room_arg_ea: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct TusVarSlot {
+    pub valid: bool = false
+    pub value: i64 = 0
+    pub timestamp: u64 = 0u64
+}
+
+pub struct TusDataSlot {
+    pub valid: bool
+    pub data: Vec<u8>
+    pub info_size: u32
+    pub info_data: Vec<u8>
+}
+
+pub fn TusDataSlot.empty() -> TusDataSlot {
+    TusDataSlot {
+        valid: false,
+        data: [],
+        info_size: 0u32,
+        info_data: [],
+    }
+}
+
+pub struct NpRuntime {
+    // sceNp / Manager
+    pub np_initialized: bool
+    pub fake_username: str
+    pub account_region: u32 // 'US' = 0x5553, 'EU' = 0x4555
+    pub account_age: i32
+    pub manager_cb_ea: u32
+    pub manager_cb_arg_ea: u32
+
+    // sceNpScore
+    pub score_initialized: bool
+    pub score_next_ctx: u32
+
+    // sceNpTrophy (slot 0 reserved as invalid sentinel; indices 1..=4 usable)
+    pub trophy_initialized: bool
+    pub trophy_storage_path: str
+    pub trophy_contexts: Vec<TrophyContextSlot>
+    pub trophy_handles: Vec<bool>
+    pub trophy_events: Vec<TrophyCallbackEvent>
+    pub trophy_clock: u64
+
+    // sceNpBasic
+    pub basic_initialized: bool
+    pub basic_event_cb_ea: u32
+    pub basic_presence_cb_ea: u32
+    pub basic_cb_arg_ea: u32
+    pub basic_own_presence: Vec<u8>
+
+    // sceNpCommerce2
+    pub commerce_initialized: bool
+    pub commerce_ctx_used: Vec<bool>
+
+    // sceNpSignaling
+    pub signaling_initialized: bool
+    pub signaling_ctx: Vec<SignalingCtxSlot>
+
+    // sceNpMatching2
+    pub matching2_initialized: bool
+    pub matching2_ctx: Vec<Matching2CtxSlot>
+
+    // sceNpClans / sceNpSns
+    pub clans_initialized: bool
+    pub sns_initialized: bool
+
+    // sceNpTus
+    pub tus_initialized: bool
+    pub tus_ctx_used: Vec<bool>
+    pub tus_vars: Vec<TusVarSlot>
+    pub tus_data: Vec<TusDataSlot>
+
+    // sceNpUtil
+    pub np_env: i32
+    pub bw_test_running: bool
+}
+
+pub fn NpRuntime.new() -> NpRuntime {
+    let t_ctxs = Vec.with_capacity<TrophyContextSlot>(SCE_NP_TROPHY_MAX_CONTEXTS + 1u64)
+    for _i in 0u64..(SCE_NP_TROPHY_MAX_CONTEXTS + 1u64) {
+        t_ctxs.push(TrophyContextSlot.empty())
+    }
+    let t_handles = Vec.with_capacity<bool>(SCE_NP_TROPHY_MAX_HANDLES + 1u64)
+    for _i in 0u64..(SCE_NP_TROPHY_MAX_HANDLES + 1u64) {
+        t_handles.push(false)
+    }
+    let c_used = Vec.with_capacity<bool>(SCE_NP_COMMERCE2_MAX_CTX)
+    for _i in 0u64..SCE_NP_COMMERCE2_MAX_CTX {
+        c_used.push(false)
+    }
+    let sig_ctx = Vec.with_capacity<SignalingCtxSlot>(SCE_NP_SIGNALING_CTX_MAX)
+    for _i in 0u64..SCE_NP_SIGNALING_CTX_MAX {
+        sig_ctx.push(SignalingCtxSlot {})
+    }
+    let m2_ctx = Vec.with_capacity<Matching2CtxSlot>(SCE_NP_MATCHING2_CTX_MAX)
+    for _i in 0u64..SCE_NP_MATCHING2_CTX_MAX {
+        m2_ctx.push(Matching2CtxSlot {})
+    }
+    let tus_ctx = Vec.with_capacity<bool>(SCE_NP_TUS_MAX_CTX)
+    for _i in 0u64..SCE_NP_TUS_MAX_CTX {
+        tus_ctx.push(false)
+    }
+    let tus_vars = Vec.with_capacity<TusVarSlot>(SCE_NP_TUS_MAX_SLOT_NUM)
+    let tus_data = Vec.with_capacity<TusDataSlot>(SCE_NP_TUS_MAX_SLOT_NUM)
+    for _i in 0u64..SCE_NP_TUS_MAX_SLOT_NUM {
+        tus_vars.push(TusVarSlot {})
+        tus_data.push(TusDataSlot.empty())
+    }
+    NpRuntime {
+        np_initialized: false,
+        fake_username: "PS3Player",
+        account_region: 0x4555u32, // 'EU' (BCES00220 / SCEE default; configurable)
+        account_age: 25,
+        manager_cb_ea: 0u32,
+        manager_cb_arg_ea: 0u32,
+        score_initialized: false,
+        score_next_ctx: 1u32,
+        trophy_initialized: false,
+        trophy_storage_path: "gamedata/trophies",
+        trophy_contexts: t_ctxs,
+        trophy_handles: t_handles,
+        trophy_events: [],
+        trophy_clock: 1700000000u64,
+        basic_initialized: false,
+        basic_event_cb_ea: 0u32,
+        basic_presence_cb_ea: 0u32,
+        basic_cb_arg_ea: 0u32,
+        basic_own_presence: [],
+        commerce_initialized: false,
+        commerce_ctx_used: c_used,
+        signaling_initialized: false,
+        signaling_ctx: sig_ctx,
+        matching2_initialized: false,
+        matching2_ctx: m2_ctx,
+        clans_initialized: false,
+        sns_initialized: false,
+        tus_initialized: false,
+        tus_ctx_used: tus_ctx,
+        tus_vars,
+        tus_data,
+        np_env: SCE_NP_ENV_PRODUCTION,
+        bw_test_running: false,
+    }
+}
+
+// ============================================================================
+// sceNp / sceNpManager / sceNpScore
+// ============================================================================
+
+pub fn NpRuntime.sce_np_set_fake_username(mut rt: NpRuntime, username: str) {
+    rt.fake_username = truncate_str(username, SCE_NP_ONLINEID_MAX_LENGTH)
+}
+
+pub fn NpRuntime.set_account_region(mut rt: NpRuntime, region_code: u32) {
+    rt.account_region = region_code
+}
+
+pub fn NpRuntime.sce_np_init(mut rt: NpRuntime, _pool_size: u32, _pool_ea: u32) -> i32 {
+    if rt.np_initialized {
+        return SCE_NP_ERROR_ALREADY_INITIALIZED
+    }
+    rt.np_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_term(mut rt: NpRuntime) -> i32 {
+    if !rt.np_initialized {
+        return SCE_NP_ERROR_NOT_INITIALIZED
+    }
+    rt.np_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_get_np_id(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _user_id: i32, np_id_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if np_id_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    // SceNpId = SceNpOnlineId(20) + opt(8) + reserved(8) = 36 bytes
+    vm.memset(np_id_ea, 0u8, 36u64)
+    write_fixed_cstr(mut vm, np_id_ea, rt.fake_username, 17u64)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_get_online_id(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _user_id: i32, online_id_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if online_id_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    vm.memset(online_id_ea, 0u8, 20u64)
+    write_fixed_cstr(mut vm, online_id_ea, rt.fake_username, 17u64)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_get_online_name(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _user_id: i32, name_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if name_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    write_fixed_cstr(mut vm, name_ea, rt.fake_username, SCE_NP_ONLINENAME_MAX_LENGTH)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_get_user_profile(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _user_id: i32, info_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if info_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    // SceNpUserInfo = SceNpId(36) + SceNpOnlineName(48) + SceNpAvatarUrl(128) = 212 bytes
+    vm.memset(info_ea, 0u8, 212u64)
+    write_fixed_cstr(mut vm, info_ea, rt.fake_username, 17u64)
+    write_fixed_cstr(mut vm, info_ea + 36u32, rt.fake_username, SCE_NP_ONLINENAME_MAX_LENGTH)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_get_account_region(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _user_id: i32, area_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if area_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(area_ea, rt.account_region)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_get_account_age(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _user_id: i32, age_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if age_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(age_ea, i32_to_u32_bits(rt.account_age))
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_get_my_languages(rt: NpRuntime, mut vm: ps3_vm.GuestVm, langs_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if langs_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(langs_ea + 0u32, SCE_NP_LANG_ENGLISH)
+    vm.write_u32(langs_ea + 4u32, 0u32)
+    vm.write_u32(langs_ea + 8u32, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_manager_get_status(rt: NpRuntime, mut vm: ps3_vm.GuestVm, status_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    if status_ea == 0u32 { return SCE_NP_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(status_ea, i32_to_u32_bits(SCE_NP_MANAGER_STATUS_OFFLINE))
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_manager_register_callback(mut rt: NpRuntime, cb_ea: u32, arg_ea: u32) -> i32 {
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    rt.manager_cb_ea = cb_ea
+    rt.manager_cb_arg_ea = arg_ea
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_manager_unregister_callback(mut rt: NpRuntime) -> i32 {
+    rt.manager_cb_ea = 0u32
+    rt.manager_cb_arg_ea = 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_manager_get_np_id(rt: NpRuntime, mut vm: ps3_vm.GuestVm, np_id_ea: u32) -> i32 {
+    rt.sce_np_get_np_id(mut vm, 0, np_id_ea)
+}
+
+pub fn NpRuntime.sce_np_manager_get_online_id(rt: NpRuntime, mut vm: ps3_vm.GuestVm, online_id_ea: u32) -> i32 {
+    rt.sce_np_get_online_id(mut vm, 0, online_id_ea)
+}
+
+pub fn NpRuntime.sce_np_manager_get_online_name(rt: NpRuntime, mut vm: ps3_vm.GuestVm, name_ea: u32) -> i32 {
+    rt.sce_np_get_online_name(mut vm, 0, name_ea)
+}
+
+pub fn NpRuntime.sce_np_manager_get_account_age(rt: NpRuntime, mut vm: ps3_vm.GuestVm, age_ea: u32) -> i32 {
+    rt.sce_np_get_account_age(mut vm, 0, age_ea)
+}
+
+pub fn NpRuntime.sce_np_score_init(mut rt: NpRuntime) -> i32 {
+    if rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_ALREADY_INITIALIZED }
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    rt.score_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_score_term(mut rt: NpRuntime) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    if !rt.np_initialized { return SCE_NP_ERROR_NOT_INITIALIZED }
+    rt.score_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_score_create_title_ctx(mut rt: NpRuntime, _comm_id_ea: u32, _pass_ea: u32, _self_np_id_ea: u32) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    let id = rt.score_next_ctx
+    rt.score_next_ctx = rt.score_next_ctx + 1u32
+    id.to_i32()
+}
+
+pub fn NpRuntime.sce_np_score_destroy_title_ctx(rt: NpRuntime, _title_ctx: i32) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_score_record_score(rt: NpRuntime, _trans_ctx: i32, _board_id: u32, _score: i64) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    SCE_NP_ERROR_OFFLINE
+}
+
+pub fn NpRuntime.sce_np_score_get_ranking_by_range(rt: NpRuntime, _trans_ctx: i32, _board_id: u32) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    SCE_NP_ERROR_OFFLINE
+}
+
+pub fn NpRuntime.sce_np_score_create_transaction_ctx(mut rt: NpRuntime, _title_ctx: i32) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    let id = rt.score_next_ctx
+    rt.score_next_ctx = rt.score_next_ctx + 1u32
+    id.to_i32()
+}
+
+pub fn NpRuntime.sce_np_score_destroy_transaction_ctx(rt: NpRuntime, _trans_ctx: i32) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_score_get_ranking_by_np_id(rt: NpRuntime, _trans_ctx: i32, _board_id: u32) -> i32 {
+    if !rt.score_initialized { return SCE_NP_COMMUNITY_ERROR_NOT_INITIALIZED }
+    SCE_NP_ERROR_OFFLINE
+}
+
+// ============================================================================
+// sceNpTrophy (Contexts, Handles, Unlock State, Callback Queue, JSON Codec)
+// ============================================================================
+
+priv fn trophy_valid_ctx(rt: NpRuntime, ctx: i32) -> bool {
+    if ctx <= 0 || ctx.to_u64() > SCE_NP_TROPHY_MAX_CONTEXTS { return false }
+    rt.trophy_contexts[ctx.to_u64()].in_use
+}
+
+priv fn trophy_valid_handle(rt: NpRuntime, handle: i32) -> bool {
+    if handle <= 0 || handle.to_u64() > SCE_NP_TROPHY_MAX_HANDLES { return false }
+    rt.trophy_handles[handle.to_u64()]
+}
+
+priv fn trophy_count_unlocked(slot: TrophyContextSlot) -> u32 {
+    let count: u32 = 0u32
+    for i in 0u64..slot.total_trophies.to_u64() {
+        if slot.unlocked[i] { count = count + 1u32 }
+    }
+    count
+}
+
+pub fn NpRuntime.sce_np_trophy_set_storage_path(mut rt: NpRuntime, path: str) {
+    rt.trophy_storage_path = path.clone()
+}
+
+pub fn NpRuntime.drain_trophy_events(mut rt: NpRuntime) -> Vec<TrophyCallbackEvent> {
+    let out = Vec.with_capacity<TrophyCallbackEvent>(rt.trophy_events.len())
+    for i in 0u64..rt.trophy_events.len() {
+        out.push(rt.trophy_events[i])
+    }
+    rt.trophy_events.clear()
+    out
+}
+
+pub fn NpRuntime.sce_np_trophy_init(mut rt: NpRuntime, _pool_ea: u32, _pool_size: u32, _container_id: u32, _options: u64) -> i32 {
+    if rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED }
+    for i in 0u64..(SCE_NP_TROPHY_MAX_CONTEXTS + 1u64) {
+        rt.trophy_contexts[i] = TrophyContextSlot.empty()
+    }
+    for i in 0u64..(SCE_NP_TROPHY_MAX_HANDLES + 1u64) {
+        rt.trophy_handles[i] = false
+    }
+    rt.trophy_events.clear()
+    rt.trophy_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_trophy_term(mut rt: NpRuntime) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    for i in 0u64..(SCE_NP_TROPHY_MAX_CONTEXTS + 1u64) {
+        rt.trophy_contexts[i] = TrophyContextSlot.empty()
+    }
+    for i in 0u64..(SCE_NP_TROPHY_MAX_HANDLES + 1u64) {
+        rt.trophy_handles[i] = false
+    }
+    rt.trophy_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_trophy_create_context(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx_ea: u32, comm_id_ea: u32, _comm_sign_ea: u32, _options: u64) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if ctx_ea == 0u32 || comm_id_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    let comm_id = vm.read_cstr(comm_id_ea, SCE_NP_COMMUNICATION_ID_MAX_LENGTH)
+    for i in 1u64..=SCE_NP_TROPHY_MAX_CONTEXTS {
+        if !rt.trophy_contexts[i].in_use {
+            let slot = TrophyContextSlot.empty()
+            slot.in_use = true
+            slot.comm_id = comm_id
+            rt.trophy_contexts[i] = move slot
+            vm.write_u32(ctx_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY
+}
+
+pub fn NpRuntime.sce_np_trophy_destroy_context(mut rt: NpRuntime, ctx: i32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    rt.trophy_contexts[ctx.to_u64()] = TrophyContextSlot.empty()
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_trophy_create_handle(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, handle_ea: u32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if handle_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    for i in 1u64..=SCE_NP_TROPHY_MAX_HANDLES {
+        if !rt.trophy_handles[i] {
+            rt.trophy_handles[i] = true
+            vm.write_u32(handle_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_TROPHY_ERROR_OUT_OF_MEMORY
+}
+
+pub fn NpRuntime.sce_np_trophy_destroy_handle(mut rt: NpRuntime, handle: i32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_handle(rt, handle) { return SCE_NP_TROPHY_ERROR_INVALID_HANDLE }
+    rt.trophy_handles[handle.to_u64()] = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_trophy_register_context(mut rt: NpRuntime, ctx: i32, handle: i32, status_cb_ea: u32, arg_ea: u32, _options: u64) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    if !trophy_valid_handle(rt, handle) { return SCE_NP_TROPHY_ERROR_INVALID_HANDLE }
+    if rt.trophy_contexts[ctx.to_u64()].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_ALREADY_REG }
+    if status_cb_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    rt.trophy_contexts[ctx.to_u64()].registered = true
+    rt.trophy_events.push(TrophyCallbackEvent {
+        callback_ea: status_cb_ea,
+        context: ctx,
+        status: SCE_NP_TROPHY_STATUS_INSTALLED,
+        completed: 0u32,
+        total: 0u32,
+        arg_ea,
+    })
+    rt.trophy_events.push(TrophyCallbackEvent {
+        callback_ea: status_cb_ea,
+        context: ctx,
+        status: SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE,
+        completed: 0u32,
+        total: 0u32,
+        arg_ea,
+    })
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_trophy_get_required_disk_space(rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: i32, _handle: i32, req_space_ea: u32, _options: u64) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    if req_space_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    // Must be big-endian 1 MB so game save-space math never underflows.
+    vm.write_u64(req_space_ea, 1048576u64)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_trophy_get_game_info(rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: i32, _handle: i32, details_ea: u32, data_ea: u32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    if !rt.trophy_contexts[ctx.to_u64()].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if details_ea != 0u32 {
+        // SceNpTrophyGameDetails: 5*u32 + title[128] + desc[1024] = 1172 bytes
+        vm.memset(details_ea, 0u8, 1172u64)
+        vm.write_u32(details_ea + 0u32, 32u32)
+        vm.write_u32(details_ea + 4u32, 1u32)
+        vm.write_u32(details_ea + 8u32, 2u32)
+        vm.write_u32(details_ea + 12u32, 8u32)
+        vm.write_u32(details_ea + 16u32, 21u32)
+        write_fixed_cstr(mut vm, details_ea + 20u32, "PS3 Game", 128u64)
+        write_fixed_cstr(mut vm, details_ea + 148u32, "Trophy set", 1024u64)
+    }
+    if data_ea != 0u32 {
+        let count = trophy_count_unlocked(rt.trophy_contexts[ctx.to_u64()])
+        vm.write_u32(data_ea + 0u32, count)
+        vm.write_u32(data_ea + 4u32, 0u32)
+        vm.write_u32(data_ea + 8u32, 0u32)
+        vm.write_u32(data_ea + 12u32, 0u32)
+        vm.write_u32(data_ea + 16u32, count)
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_trophy_get_trophy_info(rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: i32, _handle: i32, trophy_id: i32, details_ea: u32, data_ea: u32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    let ci = ctx.to_u64()
+    if !rt.trophy_contexts[ci].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if trophy_id < 0 || trophy_id.to_u32() >= rt.trophy_contexts[ci].total_trophies {
+        return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT
+    }
+    let tid = trophy_id.to_u64()
+    if details_ea != 0u32 {
+        vm.memset(details_ea, 0u8, 396u64)
+        vm.write_u32(details_ea + 0u32, trophy_id.to_u32())
+        vm.write_u32(details_ea + 4u32, SCE_NP_TROPHY_GRADE_BRONZE)
+        let tb = std.bytes.Bytes.new()
+        tb.push_str("Trophy ")
+        push_u32_dec(mut tb, trophy_id.to_u32())
+        let title = tb.into_str_lossy()
+        write_fixed_cstr(mut vm, details_ea + 8u32, title, 128u64)
+        write_fixed_cstr(mut vm, details_ea + 136u32, title, 256u64)
+        vm.write_u8(details_ea + 392u32, 0u8)
+    }
+    if data_ea != 0u32 {
+        vm.write_u64(data_ea + 0u32, rt.trophy_contexts[ci].unlock_time[tid])
+        vm.write_u32(data_ea + 8u32, trophy_id.to_u32())
+        vm.write_u8(data_ea + 12u32, if rt.trophy_contexts[ci].unlocked[tid] { 1u8 } else { 0u8 })
+        vm.write_u8(data_ea + 13u32, 0u8)
+        vm.write_u8(data_ea + 14u32, 0u8)
+        vm.write_u8(data_ea + 15u32, 0u8)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_trophy_unlock_trophy(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: i32, _handle: i32, trophy_id: i32, platinum_id_ea: u32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    let ci = ctx.to_u64()
+    if !rt.trophy_contexts[ci].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if trophy_id < 0 || trophy_id.to_u32() >= rt.trophy_contexts[ci].total_trophies {
+        return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT
+    }
+    let tid = trophy_id.to_u64()
+    if rt.trophy_contexts[ci].unlocked[tid] {
+        return SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED
+    }
+    rt.trophy_clock = rt.trophy_clock + 1u64
+    rt.trophy_contexts[ci].unlocked[tid] = true
+    rt.trophy_contexts[ci].unlock_time[tid] = rt.trophy_clock
+    if platinum_id_ea != 0u32 {
+        vm.write_u32(platinum_id_ea, i32_to_u32_bits(SCE_NP_TROPHY_INVALID_TROPHY_ID))
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_trophy_get_trophy_unlock_state(rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: i32, _handle: i32, flags_ea: u32, count_ea: u32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    let ci = ctx.to_u64()
+    if !rt.trophy_contexts[ci].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if flags_ea == 0u32 || count_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    for w in 0u64..4u64 {
+        vm.write_u32(flags_ea + (w * 4u64).to_u32(), 0u32)
+    }
+    for i in 0u64..rt.trophy_contexts[ci].total_trophies.to_u64() {
+        if rt.trophy_contexts[ci].unlocked[i] {
+            let word_ea = flags_ea + ((i / 32u64) * 4u64).to_u32()
+            let cur = vm.read_u32(word_ea)
+            vm.write_u32(word_ea, cur | (1u32 << (i % 32u64).to_u32()))
+        }
+    }
+    vm.write_u32(count_ea, rt.trophy_contexts[ci].total_trophies)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_trophy_get_game_progress(rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: i32, _handle: i32, pct_ea: u32) -> i32 {
+    if !rt.trophy_initialized { return SCE_NP_TROPHY_ERROR_NOT_INITIALIZED }
+    if !trophy_valid_ctx(rt, ctx) { return SCE_NP_TROPHY_ERROR_INVALID_CONTEXT }
+    let ci = ctx.to_u64()
+    if !rt.trophy_contexts[ci].registered { return SCE_NP_TROPHY_ERROR_CONTEXT_NOT_REGISTERED }
+    if pct_ea == 0u32 { return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT }
+    let total = rt.trophy_contexts[ci].total_trophies
+    let unlocked = trophy_count_unlocked(rt.trophy_contexts[ci])
+    let pct: u32 = if total > 0u32 { (unlocked * 100u32) / total } else { 0u32 }
+    vm.write_u32(pct_ea, pct)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.export_trophy_json(rt: NpRuntime, ctx: i32) -> str {
+    if !trophy_valid_ctx(rt, ctx) { return "{\"trophies\":[]}" }
+    let ci = ctx.to_u64()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"trophies\":[")
+    let first = true
+    for i in 0u64..rt.trophy_contexts[ci].total_trophies.to_u64() {
+        if rt.trophy_contexts[ci].unlocked[i] {
+            if !first { b.push_byte(44u8) }
+            b.push_str("{\"id\":")
+            push_u32_dec(mut b, i.to_u32())
+            b.push_str(",\"timestamp\":")
+            // Emit u64 decimal
+            let ts = rt.trophy_contexts[ci].unlock_time[i]
+            if ts == 0u64 {
+                b.push_byte(48u8)
+            } else {
+                let digits: [u8; 20] = [0u8; 20]
+                let n: u64 = 0u64
+                let v = ts
+                while v > 0u64 {
+                    digits[n] = (48u64 + (v % 10u64)).to_u8()
+                    v = v / 10u64
+                    n = n + 1u64
+                }
+                for d in 0u64..n {
+                    b.push_byte(digits[n - 1u64 - d])
+                }
+            }
+            b.push_byte(125u8)
+            first = false
+        }
+    }
+    b.push_str("]}")
+    b.into_str_lossy()
+}
+
+pub fn NpRuntime.import_trophy_json(mut rt: NpRuntime, ctx: i32, json: str) -> u32 {
+    if !trophy_valid_ctx(rt, ctx) { return 0u32 }
+    let ci = ctx.to_u64()
+    let raw: [u8] = json
+    let imported: u32 = 0u32
+    let i: u64 = 0u64
+    let pat_id: [u8] = "\"id\":"
+    let pat_ts: [u8] = "\"timestamp\":"
+    while i + pat_id.len() <= raw.len() {
+        let hit = true
+        for j in 0u64..pat_id.len() {
+            if raw[i + j] != pat_id[j] { hit = false; break }
+        }
+        if hit {
+            let p = i + pat_id.len()
+            while p < raw.len() && (raw[p] == 32u8 || raw[p] == 9u8) { p = p + 1u64 }
+            let d_start = p
+            while p < raw.len() && ascii_is_digit(raw[p]) { p = p + 1u64 }
+            if parse_u32_dec_slice(raw, d_start, p) is .Some(tid) {
+                let ts: u64 = 0u64
+                let q = p
+                while q + pat_ts.len() <= raw.len() && raw[q] != 125u8 {
+                    let thit = true
+                    for j in 0u64..pat_ts.len() {
+                        if raw[q + j] != pat_ts[j] { thit = false; break }
+                    }
+                    if thit {
+                        let tp = q + pat_ts.len()
+                        while tp < raw.len() && (raw[tp] == 32u8 || raw[tp] == 9u8) { tp = tp + 1u64 }
+                        let t_start = tp
+                        while tp < raw.len() && ascii_is_digit(raw[tp]) { tp = tp + 1u64 }
+                        if parse_u64_dec_slice(raw, t_start, tp) is .Some(parsed_ts) {
+                            ts = parsed_ts
+                        }
+                        break
+                    }
+                    q = q + 1u64
+                }
+                if tid.to_u64() < SCE_NP_TROPHY_MAX_NUM_TROPHIES {
+                    rt.trophy_contexts[ci].unlocked[tid.to_u64()] = true
+                    rt.trophy_contexts[ci].unlock_time[tid.to_u64()] = ts
+                    imported = imported + 1u32
+                }
+            }
+            i = p
+        } else {
+            i = i + 1u64
+        }
+    }
+    imported
+}
+
+// ============================================================================
+// sceNpBasic
+// ============================================================================
+
+pub fn NpRuntime.sce_np_basic_init(mut rt: NpRuntime, _pool_ea: u32, _pool_size: u32) -> i32 {
+    if rt.basic_initialized { return SCE_NP_BASIC_ERROR_ALREADY_INITIALIZED }
+    rt.basic_event_cb_ea = 0u32
+    rt.basic_presence_cb_ea = 0u32
+    rt.basic_cb_arg_ea = 0u32
+    rt.basic_own_presence.clear()
+    rt.basic_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_basic_term(mut rt: NpRuntime) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    rt.basic_initialized = false
+    rt.basic_event_cb_ea = 0u32
+    rt.basic_presence_cb_ea = 0u32
+    ps3_core.CELL_OK
+}
+
+// Exact code 0x8002A66A stops event-drain loops cleanly without touching out-params.
+pub fn NpRuntime.sce_np_basic_get_event(_rt: NpRuntime, _event_ea: u32, _from_ea: u32, _data_ea: u32, _size_ea: u32) -> i32 {
+    SCE_NP_BASIC_ERROR_NO_EVENT
+}
+
+pub fn NpRuntime.sce_np_basic_register_handler(mut rt: NpRuntime, handler_ea: u32, presence_ea: u32, arg_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    rt.basic_event_cb_ea = handler_ea
+    rt.basic_presence_cb_ea = presence_ea
+    rt.basic_cb_arg_ea = arg_ea
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_basic_unregister_handler(mut rt: NpRuntime) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    rt.basic_event_cb_ea = 0u32
+    rt.basic_presence_cb_ea = 0u32
+    rt.basic_cb_arg_ea = 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_basic_get_friend_list_entry_count(rt: NpRuntime, mut vm: ps3_vm.GuestVm, count_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    if count_ea == 0u32 { return SCE_NP_BASIC_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(count_ea, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_basic_get_friend_list_entry(rt: NpRuntime, _index: u32, _entry_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    SCE_NP_BASIC_ERROR_DATA_NOT_FOUND
+}
+
+pub fn NpRuntime.sce_np_basic_get_friend_presence(rt: NpRuntime, _online_id_ea: u32, _presence_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    SCE_NP_BASIC_ERROR_DATA_NOT_FOUND
+}
+
+pub fn NpRuntime.sce_np_basic_set_presence(mut rt: NpRuntime, vm: ps3_vm.GuestVm, presence_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    if presence_ea == 0u32 { return SCE_NP_BASIC_ERROR_INVALID_ARGUMENT }
+    rt.basic_own_presence = vm.read_bytes(presence_ea, 324u64)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_basic_send_message(rt: NpRuntime, _to_ea: u32, _body_ea: u32, _body_size: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    SCE_NP_BASIC_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_basic_send_message_attachment(rt: NpRuntime, _to_ea: u32, _subj_ea: u32, _data_ea: u32, _data_size: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    SCE_NP_BASIC_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_basic_send_in_game_invitation(rt: NpRuntime, _to_ea: u32, _data_ea: u32, _data_size: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    SCE_NP_BASIC_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_basic_recv_in_game_invitation(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _data_ea: u32, _max_size: u32, size_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    if size_ea != 0u32 { vm.write_u32(size_ea, 0u32) }
+    SCE_NP_BASIC_ERROR_DATA_NOT_FOUND
+}
+
+pub fn NpRuntime.sce_np_basic_get_block_list_entry_count(rt: NpRuntime, mut vm: ps3_vm.GuestVm, count_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    if count_ea == 0u32 { return SCE_NP_BASIC_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(count_ea, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_basic_add_block_list_entry(rt: NpRuntime, _online_id_ea: u32) -> i32 {
+    if !rt.basic_initialized { return SCE_NP_BASIC_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// sceNpCommerce / sceNpCommerce2
+// ============================================================================
+
+pub fn NpRuntime.sce_np_commerce2_init(mut rt: NpRuntime) -> i32 {
+    rt.commerce_initialized = true
+    for i in 0u64..SCE_NP_COMMERCE2_MAX_CTX {
+        rt.commerce_ctx_used[i] = false
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_term(mut rt: NpRuntime) -> i32 {
+    rt.commerce_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_create_ctx(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, _version: u32, _np_id_ea: u32, ctx_ea: u32) -> i32 {
+    if ctx_ea == 0u32 { return SCE_NP_COMMERCE2_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..SCE_NP_COMMERCE2_MAX_CTX {
+        if !rt.commerce_ctx_used[i] {
+            rt.commerce_ctx_used[i] = true
+            vm.write_u32(ctx_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+}
+
+pub fn NpRuntime.sce_np_commerce2_destroy_ctx(mut rt: NpRuntime, ctx: u32) -> i32 {
+    if ctx.to_u64() < SCE_NP_COMMERCE2_MAX_CTX {
+        rt.commerce_ctx_used[ctx.to_u64()] = false
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_create_session_start(_rt: NpRuntime, _ctx: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+}
+
+pub fn NpRuntime.sce_np_commerce2_create_session_finish(_rt: NpRuntime, _ctx: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_session_info(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, info_ea: u32) -> i32 {
+    if info_ea != 0u32 { vm.memset(info_ea, 0u8, 64u64) }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_category_contents_start(_rt: NpRuntime, _ctx: u32, _cat_ea: u32, _start: u32, _max_items: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_category_contents_finish(_rt: NpRuntime, _ctx: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_category_contents_get_result(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, result_ea: u32) -> i32 {
+    if result_ea != 0u32 { vm.memset(result_ea, 0u8, 64u64) }
+    SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_category_info(_rt: NpRuntime, _ctx: u32, _info_ea: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_product_info_start(_rt: NpRuntime, _ctx: u32, _prod_ea: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_product_info_finish(_rt: NpRuntime, _ctx: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_product_info_get_result(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, result_ea: u32) -> i32 {
+    if result_ea != 0u32 { vm.memset(result_ea, 0u8, 64u64) }
+    SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_product_info(_rt: NpRuntime, _ctx: u32, _idx: u32, _info_ea: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_commerce2_init_store_request(_rt: NpRuntime, _ctx: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_do_checkout_start_async(_rt: NpRuntime, _ctx: u32, _prod_ea: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_commerce2_do_checkout_finish_async(_rt: NpRuntime, _ctx: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_SERVER_ERROR
+}
+
+pub fn NpRuntime.sce_np_commerce2_get_result(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, result_ea: u32) -> i32 {
+    if result_ea != 0u32 {
+        vm.write_u32(result_ea, i32_to_u32_bits(SCE_NP_COMMERCE2_ERROR_NOT_CONNECTED))
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_do_entitlement_list_start_async(_rt: NpRuntime, _ctx: u32) -> i32 {
+    SCE_NP_COMMERCE2_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_commerce2_do_entitlement_list_finish_async(_rt: NpRuntime, _ctx: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_commerce2_abort_req(_rt: NpRuntime, _ctx: u32) -> i32 { ps3_core.CELL_OK }
+pub fn NpRuntime.sce_np_commerce2_destroy_req(_rt: NpRuntime, _ctx: u32) -> i32 { ps3_core.CELL_OK }
+
+// ============================================================================
+// sceNpSignaling
+// ============================================================================
+
+pub fn NpRuntime.sce_np_signaling_init(mut rt: NpRuntime) -> i32 {
+    if rt.signaling_initialized { return SCE_NP_SIGNALING_ERROR_ALREADY_INITIALIZED }
+    for i in 0u64..SCE_NP_SIGNALING_CTX_MAX { rt.signaling_ctx[i] = SignalingCtxSlot {} }
+    rt.signaling_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_signaling_term(mut rt: NpRuntime) -> i32 {
+    rt.signaling_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_signaling_create_ctx(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, _np_id_ea: u32, handler_ea: u32, arg_ea: u32, ctx_ea: u32) -> i32 {
+    if !rt.signaling_initialized { return SCE_NP_SIGNALING_ERROR_NOT_INITIALIZED }
+    if ctx_ea == 0u32 { return SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..SCE_NP_SIGNALING_CTX_MAX {
+        if !rt.signaling_ctx[i].in_use {
+            rt.signaling_ctx[i] = SignalingCtxSlot { in_use: true, handler_ea, arg_ea }
+            vm.write_u32(ctx_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_SIGNALING_ERROR_OUT_OF_MEMORY
+}
+
+pub fn NpRuntime.sce_np_signaling_destroy_ctx(mut rt: NpRuntime, ctx: u32) -> i32 {
+    let idx = ctx.to_u64()
+    if idx >= SCE_NP_SIGNALING_CTX_MAX || !rt.signaling_ctx[idx].in_use {
+        return SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND
+    }
+    rt.signaling_ctx[idx] = SignalingCtxSlot {}
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_signaling_activate_connection(_rt: NpRuntime, _ctx: u32, _peer_ea: u32, _conn_ea: u32) -> i32 {
+    SCE_NP_SIGNALING_ERROR_NOT_CONNECTED
+}
+
+pub fn NpRuntime.sce_np_signaling_deactivate_connection(_rt: NpRuntime, _ctx: u32, _conn: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_signaling_get_connection_status(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, _conn: u32, status_ea: u32, peer_addr_ea: u32, peer_port_ea: u32) -> i32 {
+    if status_ea != 0u32 { vm.write_u32(status_ea, SCE_NP_SIGNALING_CONN_STATUS_INACTIVE) }
+    if peer_addr_ea != 0u32 { vm.write_u32(peer_addr_ea, 0u32) }
+    if peer_port_ea != 0u32 { vm.write_u16(peer_port_ea, 0u16) }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_signaling_get_connection_info(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, _conn: u32, info_ea: u32) -> i32 {
+    if info_ea == 0u32 { return SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT }
+    vm.memset(info_ea, 0u8, 20u64)
+    vm.write_u32(info_ea, SCE_NP_SIGNALING_CONN_STATUS_INACTIVE)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_signaling_get_local_net_info(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, local_addr_ea: u32, local_port_ea: u32) -> i32 {
+    if local_addr_ea != 0u32 { vm.write_u32(local_addr_ea, 0x7F000001u32) }
+    if local_port_ea != 0u32 { vm.write_u16(local_port_ea, 0u16) }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_signaling_get_peer_net_info(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, _conn: u32, peer_addr_ea: u32, peer_port_ea: u32) -> i32 {
+    if peer_addr_ea != 0u32 { vm.write_u32(peer_addr_ea, 0u32) }
+    if peer_port_ea != 0u32 { vm.write_u16(peer_port_ea, 0u16) }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// sceNpMatching2
+// ============================================================================
+
+pub fn NpRuntime.sce_np_matching2_init(mut rt: NpRuntime, _pool_size: u32, _prio: i32, _stack_size: i32) -> i32 {
+    if rt.matching2_initialized { return SCE_NP_MATCHING2_ERROR_ALREADY_INITIALIZED }
+    for i in 0u64..SCE_NP_MATCHING2_CTX_MAX { rt.matching2_ctx[i] = Matching2CtxSlot {} }
+    rt.matching2_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_matching2_term(mut rt: NpRuntime) -> i32 {
+    rt.matching2_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_matching2_create_context(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, _np_id_ea: u32, _comm_id_ea: u32, _pass: u32, ctx_ea: u32) -> i32 {
+    if !rt.matching2_initialized { return SCE_NP_MATCHING2_ERROR_NOT_INITIALIZED }
+    if ctx_ea == 0u32 { return SCE_NP_MATCHING2_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..SCE_NP_MATCHING2_CTX_MAX {
+        if !rt.matching2_ctx[i].in_use {
+            rt.matching2_ctx[i] = Matching2CtxSlot { in_use: true }
+            vm.write_u16(ctx_ea, i.to_u16())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_MATCHING2_ERROR_OUT_OF_MEMORY
+}
+
+pub fn NpRuntime.sce_np_matching2_destroy_context(mut rt: NpRuntime, ctx: u16) -> i32 {
+    let idx = ctx.to_u64()
+    if idx >= SCE_NP_MATCHING2_CTX_MAX { return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND }
+    rt.matching2_ctx[idx] = Matching2CtxSlot {}
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_matching2_context_start(mut rt: NpRuntime, ctx: u16) -> i32 {
+    let idx = ctx.to_u64()
+    if idx >= SCE_NP_MATCHING2_CTX_MAX || !rt.matching2_ctx[idx].in_use {
+        return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND
+    }
+    rt.matching2_ctx[idx].started = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_matching2_context_stop(mut rt: NpRuntime, ctx: u16) -> i32 {
+    let idx = ctx.to_u64()
+    if idx >= SCE_NP_MATCHING2_CTX_MAX || !rt.matching2_ctx[idx].in_use {
+        return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND
+    }
+    rt.matching2_ctx[idx].started = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_matching2_register_signaling_callback(mut rt: NpRuntime, ctx: u16, cb_ea: u32, arg_ea: u32) -> i32 {
+    let idx = ctx.to_u64()
+    if idx >= SCE_NP_MATCHING2_CTX_MAX || !rt.matching2_ctx[idx].in_use {
+        return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND
+    }
+    rt.matching2_ctx[idx].sig_cb_ea = cb_ea
+    rt.matching2_ctx[idx].sig_arg_ea = arg_ea
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_matching2_register_room_event_callback(mut rt: NpRuntime, ctx: u16, cb_ea: u32, arg_ea: u32) -> i32 {
+    let idx = ctx.to_u64()
+    if idx >= SCE_NP_MATCHING2_CTX_MAX || !rt.matching2_ctx[idx].in_use {
+        return SCE_NP_MATCHING2_ERROR_CONTEXT_NOT_FOUND
+    }
+    rt.matching2_ctx[idx].room_cb_ea = cb_ea
+    rt.matching2_ctx[idx].room_arg_ea = arg_ea
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_matching2_search_lobby(_rt: NpRuntime, _ctx: u16, _opt_ea: u32, _req_ea: u32) -> i32 { SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE }
+pub fn NpRuntime.sce_np_matching2_join_lobby(_rt: NpRuntime, _ctx: u16, _lobby: u64, _opt_ea: u32, _req_ea: u32) -> i32 { SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE }
+pub fn NpRuntime.sce_np_matching2_leave_lobby(_rt: NpRuntime, _ctx: u16, _req_ea: u32) -> i32 { ps3_core.CELL_OK }
+pub fn NpRuntime.sce_np_matching2_create_room(_rt: NpRuntime, _ctx: u16, _opt_ea: u32, _req_ea: u32) -> i32 { SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE }
+pub fn NpRuntime.sce_np_matching2_join_room(_rt: NpRuntime, _ctx: u16, _room: u64, _opt_ea: u32, _req_ea: u32) -> i32 { SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE }
+pub fn NpRuntime.sce_np_matching2_leave_room(_rt: NpRuntime, _ctx: u16, _req_ea: u32) -> i32 { ps3_core.CELL_OK }
+pub fn NpRuntime.sce_np_matching2_search_room(_rt: NpRuntime, _ctx: u16, _opt_ea: u32, _req_ea: u32) -> i32 { SCE_NP_MATCHING2_ERROR_SERVER_NOT_AVAILABLE }
+pub fn NpRuntime.sce_np_matching2_abort_request(_rt: NpRuntime, _ctx: u16, _req: u32) -> i32 { ps3_core.CELL_OK }
+
+// ============================================================================
+// sceNpClans & sceNpSns
+// ============================================================================
+
+pub fn NpRuntime.sce_np_clans_init(mut rt: NpRuntime) -> i32 {
+    if rt.clans_initialized { return SCE_NP_CLANS_ERROR_ALREADY_INITIALIZED }
+    rt.clans_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_clans_term(mut rt: NpRuntime) -> i32 { rt.clans_initialized = false; ps3_core.CELL_OK }
+pub fn NpRuntime.sce_np_clans_create_clan(_rt: NpRuntime) -> i32 { SCE_NP_CLANS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_clans_join_clan(_rt: NpRuntime) -> i32 { SCE_NP_CLANS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_clans_leave_clan(_rt: NpRuntime) -> i32 { SCE_NP_CLANS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_clans_get_clan_info(_rt: NpRuntime) -> i32 { SCE_NP_CLANS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_clans_search_by_name(_rt: NpRuntime) -> i32 { SCE_NP_CLANS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_clans_get_member_list(_rt: NpRuntime) -> i32 { SCE_NP_CLANS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_clans_abort_request(_rt: NpRuntime) -> i32 { ps3_core.CELL_OK }
+pub fn NpRuntime.sce_np_clans_check_callback(rt: NpRuntime) -> i32 {
+    if !rt.clans_initialized { return SCE_NP_CLANS_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_sns_init(mut rt: NpRuntime) -> i32 {
+    if rt.sns_initialized { return SCE_NP_SNS_ERROR_ALREADY_INITIALIZED }
+    rt.sns_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_sns_term(mut rt: NpRuntime) -> i32 { rt.sns_initialized = false; ps3_core.CELL_OK }
+pub fn NpRuntime.sce_np_sns_fb_check_this_user_account(_rt: NpRuntime) -> i32 { SCE_NP_SNS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_sns_fb_get_long_access_token(_rt: NpRuntime) -> i32 { SCE_NP_SNS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_sns_fb_post_feed_message(_rt: NpRuntime) -> i32 { SCE_NP_SNS_ERROR_NOT_CONNECTED }
+pub fn NpRuntime.sce_np_sns_check_callback(rt: NpRuntime) -> i32 {
+    if !rt.sns_initialized { return SCE_NP_SNS_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// sceNpTus (Local Title User Storage for Variables & Binary Blobs)
+// ============================================================================
+
+pub fn NpRuntime.sce_np_tus_init(mut rt: NpRuntime, _prio: i32, _stack_size: i32, _opt_ea: u32) -> i32 {
+    if rt.tus_initialized { return SCE_NP_TUS_ERROR_ALREADY_INITIALIZED }
+    for i in 0u64..SCE_NP_TUS_MAX_CTX { rt.tus_ctx_used[i] = false }
+    for i in 0u64..SCE_NP_TUS_MAX_SLOT_NUM {
+        rt.tus_vars[i] = TusVarSlot {}
+        rt.tus_data[i] = TusDataSlot.empty()
+    }
+    rt.tus_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_tus_term(mut rt: NpRuntime) -> i32 {
+    if !rt.tus_initialized { return SCE_NP_TUS_ERROR_NOT_INITIALIZED }
+    for i in 0u64..SCE_NP_TUS_MAX_SLOT_NUM {
+        rt.tus_data[i] = TusDataSlot.empty()
+    }
+    rt.tus_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_tus_create_ctx(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx_ea: u32) -> i32 {
+    if !rt.tus_initialized { return SCE_NP_TUS_ERROR_NOT_INITIALIZED }
+    if ctx_ea == 0u32 { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..SCE_NP_TUS_MAX_CTX {
+        if !rt.tus_ctx_used[i] {
+            rt.tus_ctx_used[i] = true
+            vm.write_u32(ctx_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    SCE_NP_TUS_ERROR_OUT_OF_MEMORY
+}
+
+pub fn NpRuntime.sce_np_tus_destroy_ctx(mut rt: NpRuntime, ctx: u32) -> i32 {
+    let idx = ctx.to_u64()
+    if idx >= SCE_NP_TUS_MAX_CTX || !rt.tus_ctx_used[idx] { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    rt.tus_ctx_used[idx] = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_tus_set_variable(mut rt: NpRuntime, _ctx: u32, slot_id: u32, variable: i64) -> i32 {
+    if !rt.tus_initialized { return SCE_NP_TUS_ERROR_NOT_INITIALIZED }
+    let s = slot_id.to_u64()
+    if s >= SCE_NP_TUS_MAX_SLOT_NUM { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    let ts = rt.tus_vars[s].timestamp + 1u64
+    rt.tus_vars[s] = TusVarSlot { valid: true, value: variable, timestamp: ts }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_tus_get_variable(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, _np_id_ea: u32, slot_id: u32, out_ea: u32) -> i32 {
+    if !rt.tus_initialized { return SCE_NP_TUS_ERROR_NOT_INITIALIZED }
+    let s = slot_id.to_u64()
+    if s >= SCE_NP_TUS_MAX_SLOT_NUM || out_ea == 0u32 { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    if !rt.tus_vars[s].valid { return SCE_NP_TUS_ERROR_DATA_NOT_FOUND }
+    // SceNpTusVariable: value@0(i64), lastChangedDate@8(u64), ownerNpId@16[20], hasData@36(u8), reserved@37[3]
+    vm.write_u64(out_ea + 0u32, rt.tus_vars[s].value.to_u64())
+    vm.write_u64(out_ea + 8u32, rt.tus_vars[s].timestamp)
+    write_fixed_cstr(mut vm, out_ea + 16u32, rt.fake_username, 20u64)
+    vm.write_u8(out_ea + 36u32, 1u8)
+    vm.write_u8(out_ea + 37u32, 0u8)
+    vm.write_u8(out_ea + 38u32, 0u8)
+    vm.write_u8(out_ea + 39u32, 0u8)
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_tus_try_and_set_variable(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: u32, slot_id: u32, _op_type: i32, variable: i64, out_ea: u32) -> i32 {
+    let rc = rt.sce_np_tus_set_variable(ctx, slot_id, variable)
+    if rc == ps3_core.CELL_OK && out_ea != 0u32 {
+        let _ = rt.sce_np_tus_get_variable(mut vm, ctx, 0u32, slot_id, out_ea)
+    }
+    rc
+}
+
+pub fn NpRuntime.sce_np_tus_add_and_get_variable(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, ctx: u32, slot_id: u32, delta: i64, out_ea: u32) -> i32 {
+    let s = slot_id.to_u64()
+    if s >= SCE_NP_TUS_MAX_SLOT_NUM { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    let cur: i64 = if rt.tus_vars[s].valid { rt.tus_vars[s].value } else { 0 }
+    rt.sce_np_tus_try_and_set_variable(mut vm, ctx, slot_id, 0, cur + delta, out_ea)
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_tus_delete_multi_slot_variable(mut rt: NpRuntime, vm: ps3_vm.GuestVm, _ctx: u32, slot_ids_ea: u32, slot_num: u32) -> i32 {
+    if slot_ids_ea == 0u32 { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..slot_num.to_u64() {
+        let sid = vm.read_u32(slot_ids_ea + (i * 4u64).to_u32()).to_u64()
+        if sid < SCE_NP_TUS_MAX_SLOT_NUM { rt.tus_vars[sid].valid = false }
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_tus_set_data(mut rt: NpRuntime, vm: ps3_vm.GuestVm, _ctx: u32, slot_id: u32, data_ea: u32, data_size: u32, info_ea: u32) -> i32 {
+    if !rt.tus_initialized { return SCE_NP_TUS_ERROR_NOT_INITIALIZED }
+    let s = slot_id.to_u64()
+    if s >= SCE_NP_TUS_MAX_SLOT_NUM || data_ea == 0u32 { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    let payload = vm.read_bytes(data_ea, data_size.to_u64())
+    let info_size: u32 = 0u32
+    let info_data: Vec<u8> = []
+    if info_ea != 0u32 {
+        info_size = vm.read_u32(info_ea)
+        info_data = vm.read_bytes(info_ea + 4u32, SCE_NP_TUS_DATA_INFO_MAX_SIZE)
+    }
+    rt.tus_data[s] = TusDataSlot { valid: true, data: move payload, info_size, info_data: move info_data }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_tus_get_data(rt: NpRuntime, mut vm: ps3_vm.GuestVm, _ctx: u32, _np_id_ea: u32, slot_id: u32, data_ea: u32, data_size: u32, out_size_ea: u32, out_info_ea: u32) -> i32 {
+    if !rt.tus_initialized { return SCE_NP_TUS_ERROR_NOT_INITIALIZED }
+    let s = slot_id.to_u64()
+    if s >= SCE_NP_TUS_MAX_SLOT_NUM { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    if !rt.tus_data[s].valid { return SCE_NP_TUS_ERROR_DATA_NOT_FOUND }
+    let total = rt.tus_data[s].data.len()
+    let copy_len = if total < data_size.to_u64() { total } else { data_size.to_u64() }
+    if data_ea != 0u32 && copy_len > 0u64 {
+        for i in 0u64..copy_len {
+            vm.write_u8(data_ea + i.to_u32(), rt.tus_data[s].data[i])
+        }
+    }
+    if out_size_ea != 0u32 {
+        vm.write_u32(out_size_ea, total.to_u32())
+    }
+    if out_info_ea != 0u32 {
+        vm.write_u32(out_info_ea, rt.tus_data[s].info_size)
+        vm.memset(out_info_ea + 4u32, 0u8, SCE_NP_TUS_DATA_INFO_MAX_SIZE)
+        for i in 0u64..rt.tus_data[s].info_data.len() {
+            vm.write_u8(out_info_ea + 4u32 + i.to_u32(), rt.tus_data[s].info_data[i])
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_tus_delete_multi_slot_data(mut rt: NpRuntime, vm: ps3_vm.GuestVm, _ctx: u32, slot_ids_ea: u32, slot_num: u32) -> i32 {
+    if slot_ids_ea == 0u32 { return SCE_NP_TUS_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..slot_num.to_u64() {
+        let sid = vm.read_u32(slot_ids_ea + (i * 4u64).to_u32()).to_u64()
+        if sid < SCE_NP_TUS_MAX_SLOT_NUM {
+            rt.tus_data[sid] = TusDataSlot.empty()
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_tus_poll_async(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _req: u32, result_ea: u32) -> i32 {
+    if result_ea != 0u32 { vm.write_u32(result_ea, 0u32) }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_tus_wait_async(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, _req: u32, result_ea: u32) -> i32 {
+    if result_ea != 0u32 { vm.write_u32(result_ea, 0u32) }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_tus_abort_request(_rt: NpRuntime, _req: u32) -> i32 { ps3_core.CELL_OK }
+
+// ============================================================================
+// sceNpUtil
+// ============================================================================
+
+pub fn NpRuntime.sce_np_util_bandwidth_test_init_start(mut rt: NpRuntime, _flags: u32) -> i32 {
+    rt.bw_test_running = true
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_util_bandwidth_test_get_status(mut rt: NpRuntime, mut vm: ps3_vm.GuestVm, result_ea: u32) -> i32 {
+    if result_ea == 0u32 { return SCE_NP_UTIL_ERROR_INVALID_ARGUMENT }
+    // 100 Mbps fake bandwidth: uploadBps@0 (f64 BE), downloadBps@8 (f64 BE), result@16 (i32 BE)
+    vm.write_f64(result_ea + 0u32, 100000000.0f64)
+    vm.write_f64(result_ea + 8u32, 100000000.0f64)
+    vm.write_u32(result_ea + 16u32, 0u32)
+    rt.bw_test_running = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_util_bandwidth_test_shutdown(mut rt: NpRuntime) -> i32 {
+    rt.bw_test_running = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_util_bandwidth_test_abort(mut rt: NpRuntime) -> i32 {
+    rt.bw_test_running = false
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_util_get_np_env(rt: NpRuntime, mut vm: ps3_vm.GuestVm, env_ea: u32) -> i32 {
+    if env_ea == 0u32 { return SCE_NP_UTIL_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(env_ea, i32_to_u32_bits(rt.np_env))
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_util_set_np_env(mut rt: NpRuntime, env: i32) -> i32 {
+    rt.np_env = env
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_util_check_online_id(_rt: NpRuntime, online_id: str) -> i32 {
+    let raw: [u8] = online_id
+    if raw.len() < 3u64 || raw.len() > 16u64 {
+        return SCE_NP_UTIL_ERROR_INVALID_ONLINE_ID
+    }
+    if !ascii_is_alpha(raw[0]) {
+        return SCE_NP_UTIL_ERROR_INVALID_ONLINE_ID
+    }
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if !ascii_is_alnum(c) && c != 45u8 && c != 95u8 { // '-' or '_'
+            return SCE_NP_UTIL_ERROR_INVALID_ONLINE_ID
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn NpRuntime.sce_np_util_get_parental_control_info(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, age_ea: u32, chat_ea: u32) -> i32 {
+    if age_ea != 0u32 { vm.write_u32(age_ea, 18u32) }
+    if chat_ea != 0u32 { vm.write_u32(chat_ea, 0u32) }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_util_cmp_np_id(_rt: NpRuntime, vm: ps3_vm.GuestVm, np_id1_ea: u32, np_id2_ea: u32) -> i32 {
+    if np_id1_ea == 0u32 || np_id2_ea == 0u32 { return SCE_NP_UTIL_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..36u64 {
+        if vm.read_u8(np_id1_ea + i.to_u32()) != vm.read_u8(np_id2_ea + i.to_u32()) {
+            return 1
+        }
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn NpRuntime.sce_np_util_cmp_np_id_in_order(_rt: NpRuntime, mut vm: ps3_vm.GuestVm, np_id1_ea: u32, np_id2_ea: u32, order_ea: u32) -> i32 {
+    if np_id1_ea == 0u32 || np_id2_ea == 0u32 || order_ea == 0u32 {
+        return SCE_NP_UTIL_ERROR_INVALID_ARGUMENT
+    }
+    let ord: i32 = 0
+    for i in 0u64..36u64 {
+        let a = vm.read_u8(np_id1_ea + i.to_u32())
+        let b = vm.read_u8(np_id2_ea + i.to_u32())
+        if a != b {
+            ord = if a < b { -1 } else { 1 }
+            break
+        }
+    }
+    vm.write_u32(order_ea, i32_to_u32_bits(ord))
+    ps3_core.CELL_OK
+}

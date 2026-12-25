@@ -1,0 +1,656 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// NV40 Vertex Program (VP) 128-bit Instruction Decoder & Static Analyzer
+//
+// Faithful pure-Blood port of ps3recomp/libs/video/rsx_vp_decompiler.{h,c}.
+// 4 little-endian u32 words (16 bytes) per instruction; program ends at D3.end.
+// ============================================================================
+
+pub const VP_MAX_INSTR: u32 = 512u32
+pub const VP_MAX_CONSTS: u32 = 468u32
+pub const VP_CONST_BANK_SIZE: u32 = 512u32
+pub const VP_MAX_INPUTS: u32 = 16u32
+pub const VP_MAX_OUTPUTS: u32 = 16u32
+pub const VP_MAX_TEMPS: u32 = 32u32
+pub const VP_NO_TMP_DST: u32 = 0x3Fu32
+pub const VP_NO_OUT_DST: u32 = 0x1Fu32
+
+// Source register types
+pub const VP_SRC_NONE: u32 = 0u32
+pub const VP_SRC_TEMP: u32 = 1u32
+pub const VP_SRC_INPUT: u32 = 2u32
+pub const VP_SRC_CONST: u32 = 3u32
+
+// Vector ALU opcodes (D1 bits 22..26)
+pub const VP_VEC_NOP: u32 = 0x00u32
+pub const VP_VEC_MOV: u32 = 0x01u32
+pub const VP_VEC_MUL: u32 = 0x02u32
+pub const VP_VEC_ADD: u32 = 0x03u32
+pub const VP_VEC_MAD: u32 = 0x04u32
+pub const VP_VEC_DP3: u32 = 0x05u32
+pub const VP_VEC_DPH: u32 = 0x06u32
+pub const VP_VEC_DP4: u32 = 0x07u32
+pub const VP_VEC_DST: u32 = 0x08u32
+pub const VP_VEC_MIN: u32 = 0x09u32
+pub const VP_VEC_MAX: u32 = 0x0Au32
+pub const VP_VEC_SLT: u32 = 0x0Bu32
+pub const VP_VEC_SGE: u32 = 0x0Cu32
+pub const VP_VEC_ARL: u32 = 0x0Du32
+pub const VP_VEC_FRC: u32 = 0x0Eu32
+pub const VP_VEC_FLR: u32 = 0x0Fu32
+pub const VP_VEC_SEQ: u32 = 0x10u32
+pub const VP_VEC_SFL: u32 = 0x11u32
+pub const VP_VEC_SGT: u32 = 0x12u32
+pub const VP_VEC_SLE: u32 = 0x13u32
+pub const VP_VEC_SNE: u32 = 0x14u32
+pub const VP_VEC_STR: u32 = 0x15u32
+pub const VP_VEC_SSG: u32 = 0x16u32
+pub const VP_VEC_TXL: u32 = 0x19u32
+
+// Scalar ALU & flow-control opcodes (D1 bits 27..31)
+pub const VP_SCA_NOP: u32 = 0x00u32
+pub const VP_SCA_MOV: u32 = 0x01u32
+pub const VP_SCA_RCP: u32 = 0x02u32
+pub const VP_SCA_RCC: u32 = 0x03u32
+pub const VP_SCA_RSQ: u32 = 0x04u32
+pub const VP_SCA_EXP: u32 = 0x05u32
+pub const VP_SCA_LOG: u32 = 0x06u32
+pub const VP_SCA_LIT: u32 = 0x07u32
+pub const VP_SCA_BRA: u32 = 0x08u32
+pub const VP_SCA_BRI: u32 = 0x09u32
+pub const VP_SCA_CAL: u32 = 0x0Au32
+pub const VP_SCA_CLI: u32 = 0x0Bu32
+pub const VP_SCA_RET: u32 = 0x0Cu32
+pub const VP_SCA_LG2: u32 = 0x0Du32
+pub const VP_SCA_EX2: u32 = 0x0Eu32
+pub const VP_SCA_SIN: u32 = 0x0Fu32
+pub const VP_SCA_COS: u32 = 0x10u32
+pub const VP_SCA_BRB: u32 = 0x11u32
+pub const VP_SCA_CLB: u32 = 0x12u32
+pub const VP_SCA_PSH: u32 = 0x13u32
+pub const VP_SCA_POP: u32 = 0x14u32
+
+// Condition codes (D0 bits 10..12)
+pub const VP_COND_FL: u32 = 0u32
+pub const VP_COND_LT: u32 = 1u32
+pub const VP_COND_EQ: u32 = 2u32
+pub const VP_COND_LE: u32 = 3u32
+pub const VP_COND_GT: u32 = 4u32
+pub const VP_COND_NE: u32 = 5u32
+pub const VP_COND_GE: u32 = 6u32
+pub const VP_COND_TR: u32 = 7u32
+
+// Output register map (NV40 VP)
+pub const VP_OUT_HPOS: u32 = 0u32
+pub const VP_OUT_COL0: u32 = 1u32
+pub const VP_OUT_COL1: u32 = 2u32
+pub const VP_OUT_BFC0: u32 = 3u32
+pub const VP_OUT_BFC1: u32 = 4u32
+pub const VP_OUT_FOGC: u32 = 5u32
+pub const VP_OUT_PSIZ: u32 = 6u32
+pub const VP_OUT_TEX0: u32 = 7u32
+pub const VP_OUT_TEX1: u32 = 8u32
+pub const VP_OUT_TEX2: u32 = 9u32
+pub const VP_OUT_TEX3: u32 = 10u32
+pub const VP_OUT_TEX4: u32 = 11u32
+pub const VP_OUT_TEX5: u32 = 12u32
+pub const VP_OUT_TEX6: u32 = 13u32
+pub const VP_OUT_TEX7: u32 = 14u32
+pub const VP_OUT_TEX8: u32 = 15u32
+
+pub fn vp_vec_name(op: u32) -> str {
+    match op {
+        0x00 => "NOP",
+        0x01 => "MOV",
+        0x02 => "MUL",
+        0x03 => "ADD",
+        0x04 => "MAD",
+        0x05 => "DP3",
+        0x06 => "DPH",
+        0x07 => "DP4",
+        0x08 => "DST",
+        0x09 => "MIN",
+        0x0A => "MAX",
+        0x0B => "SLT",
+        0x0C => "SGE",
+        0x0D => "ARL",
+        0x0E => "FRC",
+        0x0F => "FLR",
+        0x10 => "SEQ",
+        0x11 => "SFL",
+        0x12 => "SGT",
+        0x13 => "SLE",
+        0x14 => "SNE",
+        0x15 => "STR",
+        0x16 => "SSG",
+        0x19 => "TXL",
+        _ => "?",
+    }
+}
+
+pub fn vp_sca_name(op: u32) -> str {
+    match op {
+        0x00 => "NOP",
+        0x01 => "MOV",
+        0x02 => "RCP",
+        0x03 => "RCC",
+        0x04 => "RSQ",
+        0x05 => "EXP",
+        0x06 => "LOG",
+        0x07 => "LIT",
+        0x08 => "BRA",
+        0x09 => "BRI",
+        0x0A => "CAL",
+        0x0B => "CLI",
+        0x0C => "RET",
+        0x0D => "LG2",
+        0x0E => "EX2",
+        0x0F => "SIN",
+        0x10 => "COS",
+        0x11 => "BRB",
+        0x12 => "CLB",
+        0x13 => "PSH",
+        0x14 => "POP",
+        _ => "?",
+    }
+}
+
+@inline
+pub fn vp_is_flow(sca_op: u32) -> bool {
+    sca_op == VP_SCA_BRA || sca_op == VP_SCA_BRI ||
+    sca_op == VP_SCA_CAL || sca_op == VP_SCA_CLI ||
+    sca_op == VP_SCA_RET || sca_op == VP_SCA_BRB ||
+    sca_op == VP_SCA_CLB
+}
+
+@inline
+@overflow(wrap)
+pub fn vp_branch_target(d0: u32, d2: u32, d3: u32, branch_base: u32) -> u32 {
+    let t = (((d0 >> 23u32) & 1u32) << 9u32) | ((d2 & 0x3Fu32) << 3u32) | ((d3 >> 29u32) & 7u32)
+    if t >= branch_base { t - branch_base } else { t }
+}
+
+@derive(Copy, Eq)
+pub struct VpSrc {
+    pub reg_type: u32 = 0u32
+    pub tmp_src: u32 = 0u32
+    pub swz_x: u32 = 0u32
+    pub swz_y: u32 = 1u32
+    pub swz_z: u32 = 2u32
+    pub swz_w: u32 = 3u32
+    pub neg: bool = false
+    pub abs: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct VpInstr {
+    pub slot: u32 = 0u32
+    pub d0: u32 = 0u32
+    pub d1: u32 = 0u32
+    pub d2: u32 = 0u32
+    pub d3: u32 = 0u32
+    pub vec_op: u32 = 0u32
+    pub sca_op: u32 = 0u32
+    pub input_src: u32 = 0u32
+    pub const_src: u32 = 0u32
+    pub index_const: bool = false
+    pub addr_sel: u32 = 0u32
+    pub addr_swz: u32 = 0u32
+    pub src0: VpSrc = VpSrc {}
+    pub src1: VpSrc = VpSrc {}
+    pub src2: VpSrc = VpSrc {}
+    pub dst_tmp: u32 = 0x3Fu32
+    pub dst_out: u32 = 0x1Fu32
+    pub sca_dst_tmp: u32 = 0x3Fu32
+    pub vec_result: bool = false
+    pub vec_mask_x: bool = false
+    pub vec_mask_y: bool = false
+    pub vec_mask_z: bool = false
+    pub vec_mask_w: bool = false
+    pub sca_mask_x: bool = false
+    pub sca_mask_y: bool = false
+    pub sca_mask_z: bool = false
+    pub sca_mask_w: bool = false
+    pub saturate: bool = false
+    pub cond_test: bool = false
+    pub cond: u32 = 7u32
+    pub cond_sel: u32 = 0u32
+    pub cc_swz_x: u32 = 0u32
+    pub cc_swz_y: u32 = 1u32
+    pub cc_swz_z: u32 = 2u32
+    pub cc_swz_w: u32 = 3u32
+    pub cc_update: bool = false
+    pub tex_unit: u32 = 0u32
+    pub is_flow: bool = false
+    pub branch_target: u32 = 0u32
+    pub is_end: bool = false
+}
+
+pub struct VpProgram {
+    pub instrs: Vec<VpInstr>
+    pub branch_base: u32 = 0u32
+    pub has_flow: bool = false
+    pub input_mask: u32 = 0u32
+    pub input_exact: bool = true
+    pub const_used_mask_lo: u64 = 0u64
+    pub vtex_used_mask: u32 = 0u32
+    pub code_hash: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct VpInputAnalysis {
+    pub input_mask: u32 = 0u32
+    pub exact: bool = false
+    pub instr_count: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct VpScanMeta {
+    pub code_hash: u32 = 0u32
+    pub input_mask: u32 = 0u32
+    pub output_mask: u32 = 0u32
+    pub insn_count: u32 = 0u32
+    pub used_bytes: u32 = 0u32
+}
+
+@inline
+@overflow(wrap)
+priv fn vp_fnv1a_32_feed16(h: u32, b: [u8], at: u64) -> u32 {
+    let acc = h
+    for i in 0u64..16u64 {
+        acc = (acc ^ b[at + i].to_u32()) * FNV1A_32_PRIME
+    }
+    acc
+}
+
+@inline
+@overflow(wrap)
+priv fn vp_fnv1a_64_feed16(h: u64, b: [u8], at: u64) -> u64 {
+    let acc = h
+    for i in 0u64..16u64 {
+        acc = (acc ^ b[at + i].to_u64()) * FNV1A_64_PRIME
+    }
+    acc
+}
+
+@inline
+@overflow(wrap)
+pub fn vp_decode_src(raw: u32, is_abs: bool) -> VpSrc {
+    VpSrc {
+        reg_type: raw & 3u32,
+        tmp_src: (raw >> 2u32) & 0x3Fu32,
+        swz_w: (raw >> 8u32) & 3u32,
+        swz_z: (raw >> 10u32) & 3u32,
+        swz_y: (raw >> 12u32) & 3u32,
+        swz_x: (raw >> 14u32) & 3u32,
+        neg: ((raw >> 16u32) & 1u32) != 0u32,
+        abs: is_abs,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn vp_decode_instr(d0: u32, d1: u32, d2: u32, d3: u32, slot: u32, branch_base: u32) -> VpInstr {
+    let vec_op = (d1 >> 22u32) & 0x1Fu32
+    let sca_op = (d1 >> 27u32) & 0x1Fu32
+    let src0_raw = ((d2 >> 23u32) & 0x1FFu32) | ((d1 & 0xFFu32) << 9u32)
+    let src1_raw = (d2 >> 6u32) & 0x1FFFFu32
+    let src2_raw = ((d3 >> 21u32) & 0x7FFu32) | ((d2 & 0x3Fu32) << 11u32)
+    let a0 = ((d0 >> 21u32) & 1u32) != 0u32
+    let a1 = ((d0 >> 22u32) & 1u32) != 0u32
+    let a2 = ((d0 >> 23u32) & 1u32) != 0u32
+    let is_flow = vp_is_flow(sca_op)
+    VpInstr {
+        slot,
+        d0,
+        d1,
+        d2,
+        d3,
+        vec_op,
+        sca_op,
+        input_src: (d1 >> 8u32) & 0xFu32,
+        const_src: (d1 >> 12u32) & 0x3FFu32,
+        index_const: ((d3 >> 1u32) & 1u32) != 0u32,
+        addr_sel: (d0 >> 24u32) & 1u32,
+        addr_swz: d0 & 3u32,
+        src0: vp_decode_src(src0_raw, a0),
+        src1: vp_decode_src(src1_raw, a1),
+        src2: vp_decode_src(src2_raw, a2),
+        dst_tmp: (d0 >> 15u32) & 0x3Fu32,
+        dst_out: (d3 >> 2u32) & 0x1Fu32,
+        sca_dst_tmp: (d3 >> 7u32) & 0x3Fu32,
+        vec_result: ((d0 >> 30u32) & 1u32) != 0u32,
+        vec_mask_x: ((d3 >> 16u32) & 1u32) != 0u32,
+        vec_mask_y: ((d3 >> 15u32) & 1u32) != 0u32,
+        vec_mask_z: ((d3 >> 14u32) & 1u32) != 0u32,
+        vec_mask_w: ((d3 >> 13u32) & 1u32) != 0u32,
+        sca_mask_x: ((d3 >> 20u32) & 1u32) != 0u32,
+        sca_mask_y: ((d3 >> 19u32) & 1u32) != 0u32,
+        sca_mask_z: ((d3 >> 18u32) & 1u32) != 0u32,
+        sca_mask_w: ((d3 >> 17u32) & 1u32) != 0u32,
+        saturate: ((d0 >> 26u32) & 1u32) != 0u32,
+        cond_test: ((d0 >> 13u32) & 1u32) != 0u32,
+        cond: (d0 >> 10u32) & 7u32,
+        cond_sel: (d0 >> 25u32) & 1u32,
+        cc_swz_x: (d0 >> 8u32) & 3u32,
+        cc_swz_y: (d0 >> 6u32) & 3u32,
+        cc_swz_z: (d0 >> 4u32) & 3u32,
+        cc_swz_w: (d0 >> 2u32) & 3u32,
+        cc_update: (((d0 >> 14u32) & 1u32) != 0u32) && (((d0 >> 29u32) & 1u32) != 0u32),
+        tex_unit: (d2 >> 8u32) & 3u32,
+        is_flow,
+        branch_target: if is_flow { vp_branch_target(d0, d2, d3, branch_base) } else { 0u32 },
+        is_end: (d3 & 1u32) != 0u32,
+    }
+}
+
+@inline
+pub fn vp_vec_source_use(op: u32) -> (u32, bool) {
+    match op {
+        0x00 => (0u32, true),
+        0x01 => (1u32, true),
+        0x02 => (3u32, true),
+        0x03 => (5u32, true),
+        0x04 => (7u32, true),
+        0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x10 | 0x12 | 0x13 | 0x14 => (3u32, true),
+        0x0D | 0x0E | 0x0F | 0x16 | 0x19 => (1u32, true),
+        0x11 | 0x15 => (0u32, true),
+        _ => (0u32, false),
+    }
+}
+
+@inline
+pub fn vp_sca_source_use(op: u32) -> (u32, bool) {
+    match op {
+        0x00 => (0u32, true),
+        0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x0D | 0x0E | 0x0F | 0x10 => (4u32, true),
+        _ => (0u32, false),
+    }
+}
+
+pub fn vp_program_size_instrs(ucode: [u8]) -> u32 {
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    while off + 16u64 <= ucode.len() {
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        count += 1u32
+        off += 16u64
+        if (d3 & 1u32) != 0u32 {
+            return count
+        }
+    }
+    0u32
+}
+
+@overflow(wrap)
+pub fn vp_code_hash(ucode: [u8]) -> u64 {
+    let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32) // "VPS1"
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    while off + 16u64 <= ucode.len() {
+        h = vp_fnv1a_64_feed16(h, ucode, off)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        count += 1u32
+        off += 16u64
+        if (d3 & 1u32) != 0u32 {
+            return fnv1a_64_feed_u32(h, count)
+        }
+    }
+    0u64
+}
+
+@overflow(wrap)
+pub fn vp_code_hash_u32(ucode: [u8]) -> u32 {
+    let h: u32 = FNV1A_32_OFFSET
+    let off: u64 = 0u64
+    while off + 16u64 <= ucode.len() {
+        h = vp_fnv1a_32_feed16(h, ucode, off)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        off += 16u64
+        if (d3 & 1u32) != 0u32 {
+            break
+        }
+    }
+    h
+}
+
+// Zero-allocation single-pass VP metadata scanner directly over raw [u8].
+@overflow(wrap)
+pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
+    let h: u32 = FNV1A_32_OFFSET
+    let input_mask: u32 = 0u32
+    let output_mask: u32 = 0u32
+    let input_exact = true
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    let ended = false
+    let len = ucode.len()
+
+    while off + 16u64 <= len {
+        let d0 = ps3_core.read_le_u32(ucode, off)
+        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
+        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        h = vp_fnv1a_32_feed16(h, ucode, off)
+
+        let vec_op = (d1 >> 22u32) & 0x1Fu32
+        let sca_op = (d1 >> 27u32) & 0x1Fu32
+        let input_src = (d1 >> 8u32) & 0xFu32
+        let dst_out = (d3 >> 2u32) & 0x1Fu32
+        let vec_result = ((d0 >> 30u32) & 1u32) != 0u32
+        let vec_writes = ((d3 >> 13u32) & 0xFu32) != 0u32
+        let sca_writes = ((d3 >> 17u32) & 0xFu32) != 0u32
+
+        let use_mask: u32 = 0u32
+        if vec_writes && vec_op != VP_VEC_NOP {
+            let (u, ok) = vp_vec_source_use(vec_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+            if vec_op != VP_VEC_ARL && vec_result && dst_out != VP_NO_OUT_DST {
+                output_mask |= 1u32 << (dst_out & 15u32)
+            }
+        }
+        if sca_writes && sca_op != VP_SCA_NOP {
+            let (u, ok) = vp_sca_source_use(sca_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+            if !vp_is_flow(sca_op) && !vec_result && dst_out != VP_NO_OUT_DST {
+                output_mask |= 1u32 << (dst_out & 15u32)
+            }
+        }
+        let src0_type = (d2 >> 23u32) & 3u32
+        let src1_type = (d2 >> 6u32) & 3u32
+        let src2_type = (d3 >> 21u32) & 3u32
+        if ((use_mask & 1u32) != 0u32 && src0_type == VP_SRC_INPUT) ||
+           ((use_mask & 2u32) != 0u32 && src1_type == VP_SRC_INPUT) ||
+           ((use_mask & 4u32) != 0u32 && src2_type == VP_SRC_INPUT) {
+            input_mask |= 1u32 << input_src
+        }
+
+        off += 16u64
+        count += 1u32
+        if (d3 & 1u32) != 0u32 {
+            ended = true
+            break
+        }
+        if count >= VP_MAX_INSTR {
+            return VpScanMeta {}
+        }
+    }
+
+    if !ended {
+        return VpScanMeta {}
+    }
+    if !input_exact {
+        input_mask = 0xFFFFu32
+    }
+    VpScanMeta {
+        code_hash: h,
+        input_mask,
+        output_mask,
+        insn_count: count,
+        used_bytes: off.to_u32(),
+    }
+}
+
+@overflow(wrap)
+pub fn vp_analyze_inputs(ucode: [u8]) -> Result<VpInputAnalysis, str> {
+    let input_mask: u32 = 0u32
+    let exact = true
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    let ended = false
+    while off + 16u64 <= ucode.len() {
+        let d0 = ps3_core.read_le_u32(ucode, off)
+        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
+        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let ins = vp_decode_instr(d0, d1, d2, d3, count, 0u32)
+        off += 16u64
+        count += 1u32
+
+        let vec_writes = mask_any(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
+        let sca_writes = mask_any(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
+        let use_mask: u32 = 0u32
+        if vec_writes && ins.vec_op != VP_VEC_NOP {
+            let (u, ok) = vp_vec_source_use(ins.vec_op)
+            use_mask |= u
+            if !ok { exact = false }
+        }
+        if sca_writes && ins.sca_op != VP_SCA_NOP {
+            let (u, ok) = vp_sca_source_use(ins.sca_op)
+            use_mask |= u
+            if !ok { exact = false }
+        }
+        if (use_mask & 1u32) != 0u32 && ins.src0.reg_type == VP_SRC_INPUT {
+            input_mask |= 1u32 << ins.input_src
+        }
+        if (use_mask & 2u32) != 0u32 && ins.src1.reg_type == VP_SRC_INPUT {
+            input_mask |= 1u32 << ins.input_src
+        }
+        if (use_mask & 4u32) != 0u32 && ins.src2.reg_type == VP_SRC_INPUT {
+            input_mask |= 1u32 << ins.input_src
+        }
+        if ins.is_end {
+            ended = true
+            break
+        }
+    }
+    if !ended {
+        return .Err("VP program is not terminated with D3.end")
+    }
+    if !exact {
+        input_mask = 0xFFFFu32
+    }
+    .Ok(VpInputAnalysis { input_mask, exact, instr_count: count })
+}
+
+@overflow(wrap)
+pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str> {
+    let est_instrs = ucode.len() / 16u64
+    let cap_instrs = if est_instrs > VP_MAX_INSTR.to_u64() { VP_MAX_INSTR.to_u64() } else { est_instrs }
+    let instrs: Vec<VpInstr> = Vec.with_capacity(cap_instrs)
+    let has_flow = false
+    let input_mask: u32 = 0u32
+    let input_exact = true
+    let const_used_mask_lo: u64 = 0u64
+    let vtex_used_mask: u32 = 0u32
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    let ended = false
+    let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32)
+
+    while off + 16u64 <= ucode.len() {
+        let d0 = ps3_core.read_le_u32(ucode, off)
+        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
+        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        h = vp_fnv1a_64_feed16(h, ucode, off)
+        let ins = vp_decode_instr(d0, d1, d2, d3, count, branch_base)
+        if ins.is_flow { has_flow = true }
+
+        let vec_writes = mask_any(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
+        let sca_writes = mask_any(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
+        let use_mask: u32 = 0u32
+        if vec_writes && ins.vec_op != VP_VEC_NOP {
+            let (u, ok) = vp_vec_source_use(ins.vec_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+            if ins.vec_op == VP_VEC_TXL {
+                vtex_used_mask |= 1u32 << ins.tex_unit
+            }
+        }
+        if sca_writes && ins.sca_op != VP_SCA_NOP {
+            let (u, ok) = vp_sca_source_use(ins.sca_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+        }
+        if (use_mask & 1u32) != 0u32 {
+            if ins.src0.reg_type == VP_SRC_INPUT { input_mask |= 1u32 << ins.input_src }
+            if ins.src0.reg_type == VP_SRC_CONST && ins.const_src < 64u32 {
+                const_used_mask_lo |= 1u64 << ins.const_src.to_u64()
+            }
+        }
+        if (use_mask & 2u32) != 0u32 {
+            if ins.src1.reg_type == VP_SRC_INPUT { input_mask |= 1u32 << ins.input_src }
+            if ins.src1.reg_type == VP_SRC_CONST && ins.const_src < 64u32 {
+                const_used_mask_lo |= 1u64 << ins.const_src.to_u64()
+            }
+        }
+        if (use_mask & 4u32) != 0u32 {
+            if ins.src2.reg_type == VP_SRC_INPUT { input_mask |= 1u32 << ins.input_src }
+            if ins.src2.reg_type == VP_SRC_CONST && ins.const_src < 64u32 {
+                const_used_mask_lo |= 1u64 << ins.const_src.to_u64()
+            }
+        }
+
+        instrs.push(ins)
+        off += 16u64
+        count += 1u32
+        if ins.is_end {
+            ended = true
+            break
+        }
+        if count >= VP_MAX_INSTR {
+            return .Err("VP program exceeds VP_MAX_INSTR (512)")
+        }
+    }
+
+    if !ended {
+        return .Err("VP program is not terminated with D3.end")
+    }
+    if !input_exact {
+        input_mask = 0xFFFFu32
+    }
+    .Ok(VpProgram {
+        instrs,
+        branch_base,
+        has_flow,
+        input_mask,
+        input_exact,
+        const_used_mask_lo,
+        vtex_used_mask,
+        code_hash: fnv1a_64_feed_u32(h, count),
+    })
+}
+
+@inline
+pub fn vp_instr_cc_swz(ins: VpInstr, lane: u32) -> u32 {
+    match lane & 3u32 {
+        0 => ins.cc_swz_x,
+        1 => ins.cc_swz_y,
+        2 => ins.cc_swz_z,
+        _ => ins.cc_swz_w,
+    }
+}
+
+@inline
+pub fn vp_instr_vec_mask_lane(ins: VpInstr, lane: u32) -> bool {
+    mask_bit(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, lane)
+}
+
+@inline
+pub fn vp_instr_sca_mask_lane(ins: VpInstr, lane: u32) -> bool {
+    mask_bit(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, lane)
+}

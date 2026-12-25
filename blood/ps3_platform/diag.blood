@@ -1,0 +1,1163 @@
+namespace ps3_platform
+
+// ============================================================================
+// Diagnostics: Log Filtering, Heartbeat, Milestones, FrontierTrace, Crash/Trap
+// Ports: include/ps3emu/milestone.h, include/ps3emu/yz_frontier_trace.h,
+//        runtime/diag/yz_frontier_trace.c, runtime/platform/win32_backtrace.h
+// ============================================================================
+
+// ============================================================================
+// 1. Log Levels & PS3_LOG Filter + HEARTBEAT Tracker
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Off
+    Error
+    Warn
+    Info
+    Debug
+    Trace
+}
+
+pub fn LogLevel.rank(lvl: LogLevel) -> u8 {
+    match lvl {
+        .Off => 0u8,
+        .Error => 1u8,
+        .Warn => 2u8,
+        .Info => 3u8,
+        .Debug => 4u8,
+        .Trace => 5u8,
+    }
+}
+
+pub fn LogLevel.name(lvl: LogLevel) -> str {
+    match lvl {
+        .Off => "OFF",
+        .Error => "ERROR",
+        .Warn => "WARN",
+        .Info => "INFO",
+        .Debug => "DEBUG",
+        .Trace => "TRACE",
+    }
+}
+
+pub fn parse_log_level(s: str) -> LogLevel {
+    let t = std.text.trim_view(s)
+    if std.text.eq_ignore_ascii_case(t, "off") || t == "0" || std.text.eq_ignore_ascii_case(t, "none") {
+        return .Off
+    }
+    if std.text.eq_ignore_ascii_case(t, "error") || std.text.eq_ignore_ascii_case(t, "err") || t == "1" {
+        return .Error
+    }
+    if std.text.eq_ignore_ascii_case(t, "warn") || std.text.eq_ignore_ascii_case(t, "warning") || t == "2" {
+        return .Warn
+    }
+    if std.text.eq_ignore_ascii_case(t, "info") || t == "3" {
+        return .Info
+    }
+    if std.text.eq_ignore_ascii_case(t, "debug") || std.text.eq_ignore_ascii_case(t, "dbg") || t == "4" {
+        return .Debug
+    }
+    if std.text.eq_ignore_ascii_case(t, "trace") || std.text.eq_ignore_ascii_case(t, "all") || t == "5" {
+        return .Trace
+    }
+    .Info
+}
+
+pub struct LogRule {
+    pub module: str
+    pub level: LogLevel
+}
+
+pub struct LogFilter {
+    pub default_level: LogLevel
+    pub rules: Vec<LogRule>
+}
+
+pub fn LogFilter.default() -> LogFilter {
+    LogFilter { default_level: .Info, rules: [] }
+}
+
+// Parses PS3_LOG specs such as: "debug", "warn", "*=error,ppu=trace,rsx=info"
+pub fn LogFilter.parse(spec: str) -> LogFilter {
+    let trimmed = std.text.trim(spec)
+    if trimmed.len() == 0u64 {
+        return LogFilter.default()
+    }
+    let default_level = LogLevel.Info
+    let rules: Vec<LogRule> = []
+    let parts = std.text.split(trimmed, ",")
+    for i in 0u64..parts.len() {
+        let part = std.text.trim(parts[i])
+        if part.len() == 0u64 { continue }
+        match try std.text.split_once(part, "=") {
+            .Ok(pair) => {
+                let mod_name = std.text.ascii_lower_str(std.text.trim(pair.before))
+                let lvl = parse_log_level(pair.after)
+                if mod_name == "*" || mod_name == "all" {
+                    default_level = lvl
+                } else {
+                    rules.push(LogRule { module: mod_name, level: lvl })
+                }
+            },
+            .Err(_) => {
+                default_level = parse_log_level(part)
+            },
+        }
+    }
+    LogFilter { default_level, rules }
+}
+
+pub fn LogFilter.level_for(f: LogFilter, module: str) -> LogLevel {
+    let target = std.text.ascii_lower_str(module)
+    let matched: Option<LogLevel> = .None
+    for i in 0u64..f.rules.len() {
+        let r = f.rules[i]
+        if r.module == target {
+            matched = .Some(r.level)
+        }
+    }
+    matched ?? f.default_level
+}
+
+pub fn LogFilter.enabled(f: LogFilter, module: str, level: LogLevel) -> bool {
+    let req = level.rank()
+    if req == 0u8 { return false }
+    let allowed = f.level_for(module).rank()
+    allowed > 0u8 && req <= allowed
+}
+
+pub struct LogRecord {
+    pub seq: u64
+    pub timestamp_ns: u64
+    pub level: LogLevel
+    pub module: str
+    pub message: str
+}
+
+pub struct DiagLogger {
+    pub filter: LogFilter
+    pub ring: Vec<LogRecord>
+    pub capacity: u64
+    pub total_logged: u64
+    pub total_dropped: u64
+}
+
+pub fn DiagLogger.new(move filter: LogFilter, capacity: u64) -> DiagLogger {
+    let cap = if capacity == 0u64 { 256u64 } else { capacity }
+    DiagLogger {
+        filter,
+        ring: Vec.with_capacity<LogRecord>(cap),
+        capacity: cap,
+        total_logged: 0u64,
+        total_dropped: 0u64,
+    }
+}
+
+pub fn format_log_record(rec: LogRecord) -> str {
+    let b = std.bytes.Bytes.with_capacity(rec.module.len() + rec.message.len() + 48u64)
+    b.push_byte(91u8) // '['
+    b.push_str(rec.level.name())
+    b.push_str("][")
+    b.push_str(rec.module)
+    b.push_str("] ")
+    b.push_str(rec.message)
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn DiagLogger.log(mut lg: DiagLogger, level: LogLevel, module: str, message: str, timestamp_ns: u64) -> bool {
+    if !lg.filter.enabled(module, level) {
+        lg.total_dropped = lg.total_dropped + 1u64
+        return false
+    }
+    let seq = lg.total_logged + 1u64
+    lg.total_logged = seq
+    let rec = LogRecord { seq, timestamp_ns, level, module: module.clone(), message: message.clone() }
+    if lg.ring.len() < lg.capacity {
+        lg.ring.push(move rec)
+    } else {
+        let slot = (seq - 1u64) % lg.capacity
+        lg.ring[slot] = move rec
+    }
+    true
+}
+
+pub fn DiagLogger.log_stderr(mut lg: DiagLogger, level: LogLevel, module: str, message: str, timestamp_ns: u64) -> bool needs { std.sys.Stdio } {
+    if !lg.filter.enabled(module, level) {
+        lg.total_dropped = lg.total_dropped + 1u64
+        return false
+    }
+    let seq = lg.total_logged + 1u64
+    lg.total_logged = seq
+    let rec = LogRecord { seq, timestamp_ns, level, module: module.clone(), message: message.clone() }
+    let line = format_log_record(rec)
+    if lg.ring.len() < lg.capacity {
+        lg.ring.push(move rec)
+    } else {
+        let slot = (seq - 1u64) % lg.capacity
+        lg.ring[slot] = move rec
+    }
+    std.sys.Stdio.eprintln(line)
+    true
+}
+
+pub fn DiagLogger.count(lg: DiagLogger) -> u64 {
+    lg.ring.len()
+}
+
+pub struct HeartbeatTracker {
+    pub interval_ns: u64
+    pub last_beat_ns: u64
+    pub beat_count: u64
+    pub last_frame: u64
+    pub last_guest_flips: u64
+    pub last_syscalls: u64
+}
+
+pub fn HeartbeatTracker.new(interval_ms: u64) -> HeartbeatTracker {
+    HeartbeatTracker {
+        interval_ns: interval_ms * NS_PER_MS,
+        last_beat_ns: 0u64,
+        beat_count: 0u64,
+        last_frame: 0u64,
+        last_guest_flips: 0u64,
+        last_syscalls: 0u64,
+    }
+}
+
+pub fn HeartbeatTracker.enabled(hb: HeartbeatTracker) -> bool {
+    hb.interval_ns > 0u64
+}
+
+pub fn HeartbeatTracker.should_emit(hb: HeartbeatTracker, now_ns: u64) -> bool {
+    if hb.interval_ns == 0u64 { return false }
+    if hb.last_beat_ns == 0u64 { return true }
+    now_ns >= hb.last_beat_ns && (now_ns - hb.last_beat_ns) >= hb.interval_ns
+}
+
+pub fn HeartbeatTracker.format_beat(
+    mut hb: HeartbeatTracker,
+    now_ns: u64,
+    frame: u64,
+    guest_flips: u64,
+    syscalls: u64,
+    active_threads: u64,
+) -> str {
+    let df = if frame >= hb.last_frame { frame - hb.last_frame } else { 0u64 }
+    let dg = if guest_flips >= hb.last_guest_flips { guest_flips - hb.last_guest_flips } else { 0u64 }
+    let ds = if syscalls >= hb.last_syscalls { syscalls - hb.last_syscalls } else { 0u64 }
+    hb.last_beat_ns = now_ns
+    hb.beat_count = hb.beat_count + 1u64
+    hb.last_frame = frame
+    hb.last_guest_flips = guest_flips
+    hb.last_syscalls = syscalls
+
+    let b = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("[heartbeat] #")
+    b.push_u64(hb.beat_count)
+    b.push_str(" t_ms=")
+    b.push_u64(now_ns / NS_PER_MS)
+    b.push_str(" frame=")
+    b.push_u64(frame)
+    b.push_str("(+")
+    b.push_u64(df)
+    b.push_str(") flips=")
+    b.push_u64(guest_flips)
+    b.push_str("(+")
+    b.push_u64(dg)
+    b.push_str(") sys=")
+    b.push_u64(syscalls)
+    b.push_str("(+")
+    b.push_u64(ds)
+    b.push_str(") thr=")
+    b.push_u64(active_threads)
+    (try b.to_str()).ok() ?? ""
+}
+
+// ============================================================================
+// 2. MilestoneTracker (exact port of include/ps3emu/milestone.h)
+// ============================================================================
+
+pub struct MilestoneEntry {
+    pub ordinal: u32
+    pub key: str
+    pub count: u64
+    pub first_ns: u64
+    pub last_ns: u64
+}
+
+pub struct MilestoneKv {
+    pub key: str
+    pub value: i64
+}
+
+pub struct MilestoneTracker {
+    pub enabled: bool
+    pub output_path: str
+    pub entries: Vec<MilestoneEntry>
+    pub index: Map<str, u64>
+    pub kvs: Vec<MilestoneKv>
+    pub kv_index: Map<str, u64>
+    pub recent_ring: Vec<u32>
+    pub recent_cap: u64
+    pub recent_pos: u64
+    pub total_events: u64
+}
+
+pub fn MilestoneTracker.new(enabled: bool, output_path: str, recent_cap: u64) -> MilestoneTracker {
+    let cap = if recent_cap == 0u64 { 128u64 } else { recent_cap }
+    MilestoneTracker {
+        enabled,
+        output_path: output_path.clone(),
+        entries: [],
+        index: Map.new(),
+        kvs: [],
+        kv_index: Map.new(),
+        recent_ring: Vec.with_capacity<u32>(cap),
+        recent_cap: cap,
+        recent_pos: 0u64,
+        total_events: 0u64,
+    }
+}
+
+pub fn MilestoneTracker.record(mut mt: MilestoneTracker, key: str, now_ns: u64) -> u32 {
+    if !mt.enabled { return 0u32 }
+    mt.total_events = mt.total_events + 1u64
+    let ord: u32 = 0u32
+    if mt.index.get_view_str(key) is .Some(idx) {
+        mt.entries[idx].count = mt.entries[idx].count + 1u64
+        mt.entries[idx].last_ns = now_ns
+        ord = mt.entries[idx].ordinal
+    } else {
+        let idx = mt.entries.len()
+        ord = idx.to_u32() + 1u32
+        mt.entries.push(MilestoneEntry {
+            ordinal: ord,
+            key: key.clone(),
+            count: 1u64,
+            first_ns: now_ns,
+            last_ns: now_ns,
+        })
+        mt.index.insert(key.clone(), idx)
+    }
+    if mt.recent_ring.len() < mt.recent_cap {
+        mt.recent_ring.push(ord)
+    } else {
+        let slot = mt.recent_pos % mt.recent_cap
+        mt.recent_ring[slot] = ord
+    }
+    mt.recent_pos = mt.recent_pos + 1u64
+    ord
+}
+
+pub fn MilestoneTracker.record_prefixed(mut mt: MilestoneTracker, prefix: str, name: str, now_ns: u64) -> u32 {
+    if !mt.enabled { return 0u32 }
+    mt.record("${prefix}${name}", now_ns)
+}
+
+pub fn MilestoneTracker.record_hle(mut mt: MilestoneTracker, name: str, now_ns: u64) -> u32 {
+    mt.record_prefixed("hle:", name, now_ns)
+}
+
+pub fn MilestoneTracker.record_syscall(mut mt: MilestoneTracker, syscall_num: u32, now_ns: u64) -> u32 {
+    if !mt.enabled { return 0u32 }
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_str("sys:")
+    b.push_u64(syscall_num.to_u64())
+    mt.record((try b.to_str()).ok() ?? "sys:0", now_ns)
+}
+
+pub fn MilestoneTracker.record_rsx(mut mt: MilestoneTracker, name: str, now_ns: u64) -> u32 {
+    mt.record_prefixed("rsx:", name, now_ns)
+}
+
+pub fn MilestoneTracker.record_load(mut mt: MilestoneTracker, name: str, now_ns: u64) -> u32 {
+    mt.record_prefixed("load:", name, now_ns)
+}
+
+pub fn MilestoneTracker.kv_set(mut mt: MilestoneTracker, key: str, value: i64) {
+    if !mt.enabled { return }
+    if mt.kv_index.get_view_str(key) is .Some(idx) {
+        mt.kvs[idx].value = value
+    } else {
+        let idx = mt.kvs.len()
+        mt.kvs.push(MilestoneKv { key: key.clone(), value })
+        mt.kv_index.insert(key.clone(), idx)
+    }
+}
+
+pub fn MilestoneTracker.unique_count(mt: MilestoneTracker) -> u64 {
+    mt.entries.len()
+}
+
+pub fn MilestoneTracker.count_for(mt: MilestoneTracker, key: str) -> u64 {
+    let .Some(idx) = mt.index.get_view_str(key) else { return 0u64 }
+    mt.entries[idx].count
+}
+
+pub fn MilestoneTracker.ordinal_for(mt: MilestoneTracker, key: str) -> Option<u32> {
+    let .Some(idx) = mt.index.get_view_str(key) else { return .None }
+    .Some(mt.entries[idx].ordinal)
+}
+
+pub fn MilestoneTracker.recent_keys(mt: MilestoneTracker, max_items: u64) -> Vec<str> {
+    let avail = mt.recent_ring.len()
+    let take = if max_items < avail { max_items } else { avail }
+    let out = Vec.with_capacity<str>(take)
+    if take == 0u64 { return out }
+    let total = mt.recent_pos
+    let start_seq = total - take
+    for i in 0u64..take {
+        let seq = start_seq + i
+        let ord = mt.recent_ring[seq % mt.recent_cap]
+        if ord > 0u32 && (ord - 1u32).to_u64() < mt.entries.len() {
+            out.push(mt.entries[(ord - 1u32).to_u64()].key.clone())
+        }
+    }
+    out
+}
+
+pub fn MilestoneTracker.format_log(mt: MilestoneTracker) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..mt.entries.len() {
+        let e = mt.entries[i]
+        b.push_u64(e.ordinal.to_u64())
+        b.push_byte(9u8)
+        b.push_str(e.key)
+        b.push_byte(9u8)
+        b.push_u64(e.count)
+        b.push_byte(10u8)
+    }
+    for i in 0u64..mt.kvs.len() {
+        let kv = mt.kvs[i]
+        b.push_str("kv\t")
+        b.push_str(kv.key)
+        b.push_byte(9u8)
+        b.push_i64(kv.value)
+        b.push_byte(10u8)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn MilestoneTracker.flush_to_file(mt: MilestoneTracker, path: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let target = if path.len() > 0u64 { path } else { mt.output_path }
+    if target.len() == 0u64 { return .Ok(()) }
+    let text = mt.format_log()
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    let bytes = b.into_vec()
+    try std.sys.Fs.write(target, bytes)
+}
+
+// ============================================================================
+// 3. FrontierTrace Ring Recorder (exact port of yz_frontier_trace.{h,c})
+// ============================================================================
+
+pub const YZ_FRONTIER_CAPACITY: u64 = 131072u64
+pub const YZ_FRONTIER_MAX_DUMPS: u32 = 8u32
+pub const YZ_FRONTIER_PROGRESS_GATE: u32 = 300u32
+pub const YZ_FRONTIER_RECORD_SIZE: u32 = 56u32
+
+pub const YZ_FT_ARM: u32 = 1u32
+pub const YZ_FT_PPU_SITE: u32 = 2u32
+pub const YZ_FT_PPU_VALUE: u32 = 3u32
+pub const YZ_FT_PPU_STORE: u32 = 4u32
+pub const YZ_FT_SPU_JOB_SELECT: u32 = 5u32
+pub const YZ_FT_SPU_DMA_CMD: u32 = 6u32
+pub const YZ_FT_SPU_OUT_MBOX: u32 = 7u32
+pub const YZ_FT_SPU_INTR_MBOX: u32 = 8u32
+pub const YZ_FT_EVENT_WAIT: u32 = 9u32
+pub const YZ_FT_EVENT_SET: u32 = 10u32
+pub const YZ_FT_EVENT_QUEUE: u32 = 11u32
+pub const YZ_FT_SPU_HALT: u32 = 12u32
+pub const YZ_FT_RSX_STATE: u32 = 13u32
+pub const YZ_FT_STALL: u32 = 14u32
+pub const YZ_FT_FIFO_PARK: u32 = 15u32
+pub const YZ_FT_FIFO_STATE: u32 = 16u32
+pub const YZ_FT_FIFO_PUBLICATION: u32 = 17u32
+pub const YZ_FT_SPU_STATE: u32 = 18u32
+pub const YZ_FT_SPU_JOB_STATE: u32 = 19u32
+pub const YZ_FT_SPU_MFC_STATE: u32 = 20u32
+pub const YZ_FT_EVENT_STATE: u32 = 21u32
+pub const YZ_FT_TASK_WAIT: u32 = 22u32
+pub const YZ_FT_TASK_SIGNAL: u32 = 23u32
+pub const YZ_FT_ATOMIC_COMMIT: u32 = 24u32
+pub const YZ_FT_SYSCALL: u32 = 25u32
+pub const YZ_FT_PPU_THREAD: u32 = 26u32
+pub const YZ_FT_PPU_STACK: u32 = 27u32
+pub const YZ_FT_SPURS_WORKLOAD: u32 = 28u32
+pub const YZ_FT_SPURS_TASKSET: u32 = 29u32
+pub const YZ_FT_SPURS_TASK: u32 = 30u32
+pub const YZ_FT_JOBCHAIN: u32 = 31u32
+pub const YZ_FT_JOB: u32 = 32u32
+pub const YZ_FT_COMPLETION: u32 = 33u32
+pub const YZ_FT_RESERVATION: u32 = 34u32
+pub const YZ_FT_RELEASE_JOURNAL: u32 = 35u32
+pub const YZ_FT_FRAME_CREDIT: u32 = 36u32
+pub const YZ_FT_GCM_CALLBACK: u32 = 37u32
+pub const YZ_FT_AUTOPSY: u32 = 38u32
+pub const YZ_FT_LOGICAL_STATE: u32 = 39u32
+pub const YZ_FT_SYNC_STATE: u32 = 40u32
+pub const YZ_FT_PARITY_FLIP: u32 = 41u32
+pub const YZ_FT_PARITY_MOTION: u32 = 42u32
+pub const YZ_FT_PARITY_MOTION_DMA: u32 = 43u32
+pub const YZ_FT_PARITY_SURFACE: u32 = 44u32
+pub const YZ_FT_PARITY_SURFACE_AUX: u32 = 45u32
+pub const YZ_FT_PARITY_RENDER: u32 = 46u32
+pub const YZ_FT_PARITY_GUEST_BLIT: u32 = 47u32
+pub const YZ_FT_PARITY_CB_RECYCLE: u32 = 48u32
+
+pub const YZ_FT_QUEUE_RECEIVE_ENTER: u32 = 1u32
+pub const YZ_FT_QUEUE_RECEIVE_POP: u32 = 2u32
+pub const YZ_FT_QUEUE_PUSH_FULL: u32 = 3u32
+pub const YZ_FT_QUEUE_PUSH_OK: u32 = 4u32
+
+pub fn frontier_event_name(event_type: u32) -> str {
+    match event_type {
+        1 => "arm",
+        2 => "ppu-site",
+        3 => "ppu-value",
+        4 => "ppu-store",
+        5 => "spu-job-select",
+        6 => "spu-dma",
+        7 => "spu-out-mbox",
+        8 => "spu-intr-mbox",
+        9 => "event-wait",
+        10 => "event-set",
+        11 => "event-queue",
+        12 => "spu-halt",
+        13 => "rsx-state",
+        14 => "stall",
+        15 => "fifo-park",
+        16 => "fifo-state",
+        17 => "fifo-publication",
+        18 => "spu-state",
+        19 => "spu-job-state",
+        20 => "spu-mfc-state",
+        21 => "event-state",
+        22 => "task-wait",
+        23 => "task-signal",
+        24 => "atomic-commit",
+        25 => "syscall",
+        26 => "ppu-thread",
+        27 => "ppu-stack",
+        28 => "spurs-workload",
+        29 => "spurs-taskset",
+        30 => "spurs-task",
+        31 => "jobchain",
+        32 => "job",
+        33 => "completion",
+        34 => "reservation",
+        35 => "release-journal",
+        36 => "frame-credit",
+        37 => "gcm-callback",
+        38 => "autopsy",
+        39 => "logical-state",
+        40 => "sync-state",
+        41 => "parity-flip",
+        42 => "parity-motion",
+        43 => "parity-motion-dma",
+        44 => "parity-surface",
+        45 => "parity-surface-aux",
+        46 => "parity-render",
+        47 => "parity-guest-blit",
+        48 => "parity-cb-recycle",
+        _ => "unknown",
+    }
+}
+
+priv fn is_parity_event(event_type: u32) -> bool {
+    event_type >= YZ_FT_PARITY_FLIP && event_type <= YZ_FT_PARITY_CB_RECYCLE
+}
+
+@derive(Copy, Eq)
+pub struct FrontierRecord {
+    pub sequence: u64 = 0u64
+    pub qpc: u64 = 0u64
+    pub event_type: u32 = 0u32
+    pub actor: u32 = 0u32
+    pub pc: u32 = 0u32
+    pub a0: u32 = 0u32
+    pub a1: u32 = 0u32
+    pub a2: u32 = 0u32
+    pub a3: u32 = 0u32
+    pub a4: u32 = 0u32
+    pub a5: u32 = 0u32
+}
+
+pub struct FrontierDump {
+    pub performed: bool
+    pub dump_index: u32
+    pub reason: u32
+    pub write_count: u64
+    pub retained_begin: u64
+    pub binary_path: str
+    pub text_path: str
+    pub binary_bytes: Vec<u8>
+    pub tsv_text: str
+}
+
+priv fn next_pow2_min2(n: u64) -> u64 {
+    let p: u64 = 2u64
+    while p < n && p < 0x80000000u64 {
+        p = p * 2u64
+    }
+    p
+}
+
+pub struct FrontierTrace {
+    pub records: Vec<FrontierRecord>
+    pub capacity: u64
+    pub mask: u64
+    pub write_count: u64
+    pub enabled: bool
+    pub armed: bool
+    pub rearm_after_dump: bool
+    pub arm_on_progress: bool
+    pub compact: bool
+    pub parity_only: bool
+    pub tsv_enabled: bool
+    pub progress_frame: u32
+    pub dump_count: u32
+    pub dump_prefix: str
+    pub qpc_frequency: u64
+}
+
+pub fn FrontierTrace.new(mode: u32, capacity: u64, dump_prefix: str, compact: bool, parity_only: bool, tsv_enabled: bool) -> FrontierTrace {
+    let cap = next_pow2_min2(if capacity == 0u64 { 1024u64 } else { capacity })
+    let recs = Vec.with_capacity<FrontierRecord>(cap)
+    for _i in 0u64..cap {
+        recs.push(FrontierRecord {})
+    }
+    let prefix = if dump_prefix.len() > 0u64 { dump_prefix.clone() } else { "scratch/frontier_ring" }
+    let enabled = mode != 0u32
+    let rearm = mode == 2u32 || mode == 3u32
+    let arm_on_prog = mode == 3u32
+    let ft = FrontierTrace {
+        records: recs,
+        capacity: cap,
+        mask: cap - 1u64,
+        write_count: 0u64,
+        enabled,
+        armed: false,
+        rearm_after_dump: rearm,
+        arm_on_progress: arm_on_prog,
+        compact,
+        parity_only,
+        tsv_enabled: if mode == 1u32 { true } else { tsv_enabled },
+        progress_frame: 0u32,
+        dump_count: 0u32,
+        dump_prefix: prefix,
+        qpc_frequency: NS_PER_SEC,
+    }
+    if mode == 2u32 {
+        ft.arm(0xFFFFFFFFu32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u64)
+    }
+    ft
+}
+
+pub fn FrontierTrace.from_config(cfg: PlatformConfig, capacity: u64) -> FrontierTrace {
+    FrontierTrace.new(
+        cfg.frontier_mode,
+        capacity,
+        cfg.frontier_path,
+        cfg.frontier_compact,
+        cfg.frontier_parity,
+        cfg.frontier_tsv,
+    )
+}
+
+pub fn FrontierTrace.arm(mut ft: FrontierTrace, actor: u32, pc: u32, source_ea: u32, ls: u32, image: u32, descriptor: u32, now_qpc: u64) {
+    if !ft.enabled || ft.armed { return }
+    ft.armed = true
+    ft.emit(YZ_FT_ARM, actor, pc, source_ea, ls, image, descriptor, 0u32, 0u32, now_qpc)
+}
+
+pub fn FrontierTrace.progress(mut ft: FrontierTrace, frame: u32, now_qpc: u64) {
+    if frame > ft.progress_frame {
+        ft.progress_frame = frame
+    }
+    if ft.arm_on_progress && frame >= YZ_FRONTIER_PROGRESS_GATE && !ft.armed {
+        ft.arm(0xFFFFFFFFu32, 0u32, 0u32, 0u32, 0u32, 0u32, now_qpc)
+    }
+}
+
+@overflow(wrap)
+pub fn FrontierTrace.emit(
+    mut ft: FrontierTrace,
+    event_type: u32,
+    actor: u32,
+    pc: u32,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    a3: u32,
+    a4: u32,
+    a5: u32,
+    now_qpc: u64,
+) {
+    if !ft.armed { return }
+    if ft.parity_only && !is_parity_event(event_type) && event_type != YZ_FT_ARM {
+        return
+    }
+    if ft.compact && (event_type == YZ_FT_FIFO_PARK || event_type == YZ_FT_SPU_HALT) {
+        return
+    }
+    let seq = ft.write_count
+    ft.write_count = seq + 1u64
+    let slot = seq & ft.mask
+    ft.records[slot] = FrontierRecord {
+        sequence: seq + 1u64,
+        qpc: now_qpc,
+        event_type,
+        actor,
+        pc,
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+    }
+}
+
+pub fn FrontierTrace.emit_fifo_state(mut ft: FrontierTrace, get_ptr: u32, put_ptr: u32, now_qpc: u64) {
+    ft.emit(YZ_FT_FIFO_STATE, 0u32, 0u32, get_ptr, put_ptr, 0u32, 0u32, 0u32, 0u32, now_qpc)
+}
+
+pub fn FrontierTrace.emit_spu_state(mut ft: FrontierTrace, spu_id: u32, pc: u32, status: u32, stop_code: u32, now_qpc: u64) {
+    ft.emit(YZ_FT_SPU_STATE, spu_id, pc, status, stop_code, 0u32, 0u32, 0u32, 0u32, now_qpc)
+}
+
+pub fn FrontierTrace.emit_sync_state(mut ft: FrontierTrace, obj_id: u32, kind: u32, actual: u32, limit: u32, waiters: u32, owner: u32, now_qpc: u64) {
+    ft.emit(YZ_FT_SYNC_STATE, obj_id, kind, actual, limit, waiters, owner, 0u32, 0u32, now_qpc)
+}
+
+pub fn FrontierTrace.retained_begin(ft: FrontierTrace) -> u64 {
+    if ft.write_count > ft.capacity { ft.write_count - ft.capacity } else { 0u64 }
+}
+
+@overflow(wrap)
+pub fn FrontierTrace.retained_records(ft: FrontierTrace) -> Vec<FrontierRecord> {
+    let begin = ft.retained_begin()
+    let end = ft.write_count
+    let out = Vec.with_capacity<FrontierRecord>(end - begin)
+    for seq in begin..end {
+        let rec = ft.records[seq & ft.mask]
+        if rec.sequence == seq + 1u64 {
+            out.push(rec)
+        }
+    }
+    out
+}
+
+// Encodes exact little-endian YZFTRC1 header + retained records.
+@overflow(wrap)
+pub fn FrontierTrace.encode_binary(ft: FrontierTrace, reason: u32) -> Vec<u8> {
+    let begin = ft.retained_begin()
+    let end = ft.write_count
+    let count = end - begin
+    let b = std.bytes.Bytes.with_capacity(48u64 + count * YZ_FRONTIER_RECORD_SIZE.to_u64())
+    // 8-byte magic "YZFTRC1\0"
+    b.push_str("YZFTRC1")
+    b.push_byte(0u8)
+    b.push_u32_le(1u32)
+    b.push_u32_le(YZ_FRONTIER_RECORD_SIZE)
+    b.push_u32_le(ft.capacity.to_u32())
+    b.push_u32_le(reason)
+    b.push_u64_le(end)
+    b.push_u64_le(begin)
+    b.push_u64_le(ft.qpc_frequency)
+    for seq in begin..end {
+        let rec = ft.records[seq & ft.mask]
+        if rec.sequence != seq + 1u64 { continue }
+        b.push_u64_le(rec.sequence)
+        b.push_u64_le(rec.qpc)
+        b.push_u32_le(rec.event_type)
+        b.push_u32_le(rec.actor)
+        b.push_u32_le(rec.pc)
+        b.push_u32_le(rec.a0)
+        b.push_u32_le(rec.a1)
+        b.push_u32_le(rec.a2)
+        b.push_u32_le(rec.a3)
+        b.push_u32_le(rec.a4)
+        b.push_u32_le(rec.a5)
+        b.push_u32_le(0u32)
+    }
+    b.into_vec()
+}
+
+@overflow(wrap)
+pub fn FrontierTrace.format_tsv(ft: FrontierTrace) -> str {
+    let begin = ft.retained_begin()
+    let end = ft.write_count
+    let b = std.bytes.Bytes.with_capacity(96u64 + (end - begin) * 80u64)
+    b.push_str("sequence\tqpc\ttype\tname\tactor\tpc\ta0\ta1\ta2\ta3\ta4\ta5\n")
+    for seq in begin..end {
+        let rec = ft.records[seq & ft.mask]
+        if rec.sequence != seq + 1u64 { continue }
+        b.push_u64(seq)
+        b.push_byte(9u8)
+        b.push_u64(rec.qpc)
+        b.push_byte(9u8)
+        b.push_u64(rec.event_type.to_u64())
+        b.push_byte(9u8)
+        b.push_str(frontier_event_name(rec.event_type))
+        b.push_byte(9u8)
+        b.push_hex(rec.actor.to_u64(), 8u64, .Upper)
+        b.push_byte(9u8)
+        b.push_hex(rec.pc.to_u64(), 8u64, .Upper)
+        b.push_byte(9u8)
+        b.push_hex(rec.a0.to_u64(), 8u64, .Upper)
+        b.push_byte(9u8)
+        b.push_hex(rec.a1.to_u64(), 8u64, .Upper)
+        b.push_byte(9u8)
+        b.push_hex(rec.a2.to_u64(), 8u64, .Upper)
+        b.push_byte(9u8)
+        b.push_hex(rec.a3.to_u64(), 8u64, .Upper)
+        b.push_byte(9u8)
+        b.push_hex(rec.a4.to_u64(), 8u64, .Upper)
+        b.push_byte(9u8)
+        b.push_hex(rec.a5.to_u64(), 8u64, .Upper)
+        b.push_byte(10u8)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn FrontierTrace.dump(mut ft: FrontierTrace, reason: u32) -> FrontierDump {
+    let empty_dump = FrontierDump {
+        performed: false,
+        dump_index: ft.dump_count,
+        reason,
+        write_count: ft.write_count,
+        retained_begin: ft.retained_begin(),
+        binary_path: "",
+        text_path: "",
+        binary_bytes: [],
+        tsv_text: "",
+    }
+    if ft.rearm_after_dump && reason != 3u32 && ft.progress_frame < YZ_FRONTIER_PROGRESS_GATE {
+        return empty_dump
+    }
+    let next_n = ft.dump_count + 1u32
+    ft.dump_count = next_n
+    let max_dumps = if ft.rearm_after_dump { YZ_FRONTIER_MAX_DUMPS } else { 1u32 }
+    if next_n > max_dumps {
+        return empty_dump
+    }
+    ft.armed = false
+
+    let bin_path_b = std.bytes.Bytes.with_capacity(ft.dump_prefix.len() + 24u64)
+    let txt_path_b = std.bytes.Bytes.with_capacity(ft.dump_prefix.len() + 24u64)
+    bin_path_b.push_str(ft.dump_prefix)
+    txt_path_b.push_str(ft.dump_prefix)
+    if ft.rearm_after_dump {
+        bin_path_b.push_str("_d")
+        bin_path_b.push_u64(next_n.to_u64())
+        txt_path_b.push_str("_d")
+        txt_path_b.push_u64(next_n.to_u64())
+    }
+    bin_path_b.push_str(".bin")
+    txt_path_b.push_str(".tsv")
+
+    let bin_bytes = ft.encode_binary(reason)
+    let tsv = if ft.rearm_after_dump && !ft.tsv_enabled { "" } else { ft.format_tsv() }
+    let begin = ft.retained_begin()
+    let end = ft.write_count
+
+    if ft.rearm_after_dump && next_n < YZ_FRONTIER_MAX_DUMPS {
+        ft.armed = true
+    }
+
+    FrontierDump {
+        performed: true,
+        dump_index: next_n,
+        reason,
+        write_count: end,
+        retained_begin: begin,
+        binary_path: (try bin_path_b.to_str()).ok() ?? "",
+        text_path: (try txt_path_b.to_str()).ok() ?? "",
+        binary_bytes: bin_bytes,
+        tsv_text: tsv,
+    }
+}
+
+pub fn FrontierTrace.dump_to_disk(mut ft: FrontierTrace, reason: u32) -> Result<FrontierDump, std.sys.IoError> needs { std.sys.Fs } {
+    let d = ft.dump(reason)
+    if !d.performed { return .Ok(d) }
+    try std.sys.Fs.write(d.binary_path, d.binary_bytes.clone())
+    if d.tsv_text.len() > 0u64 {
+        let tb = std.bytes.Bytes.with_capacity(d.tsv_text.len())
+        tb.push_str(d.tsv_text)
+        try std.sys.Fs.write(d.text_path, tb.into_vec())
+    }
+    .Ok(d)
+}
+
+// ============================================================================
+// 4. Crash / Trap Reporter & Guest Backtrace (pure Blood port of win32_backtrace.h)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum TrapKind {
+    GuestSegfault
+    AlignmentFault
+    IllegalInstruction
+    DivisionByZero
+    IntegerOverflow
+    BoundsCheck
+    UnresolvedOpd
+    UnresolvedImport
+    StackOverflow
+    AssertionFailed
+    WatchpointHit
+    HangTimeout
+    UserAbort
+    Unknown
+}
+
+pub fn TrapKind.name(k: TrapKind) -> str {
+    match k {
+        .GuestSegfault => "GUEST_SEGFAULT",
+        .AlignmentFault => "ALIGNMENT_FAULT",
+        .IllegalInstruction => "ILLEGAL_INSTRUCTION",
+        .DivisionByZero => "DIVISION_BY_ZERO",
+        .IntegerOverflow => "INTEGER_OVERFLOW",
+        .BoundsCheck => "BOUNDS_CHECK",
+        .UnresolvedOpd => "UNRESOLVED_OPD",
+        .UnresolvedImport => "UNRESOLVED_IMPORT",
+        .StackOverflow => "STACK_OVERFLOW",
+        .AssertionFailed => "ASSERTION_FAILED",
+        .WatchpointHit => "WATCHPOINT_HIT",
+        .HangTimeout => "HANG_TIMEOUT",
+        .UserAbort => "USER_ABORT",
+        .Unknown => "UNKNOWN",
+    }
+}
+
+pub struct SymbolEntry {
+    pub addr: u64
+    pub size: u64
+    pub name: str
+    pub module: str
+}
+
+// Pure-Blood equivalent of dbghelp SymFromAddr / dladdr symbol lookup.
+pub fn resolve_symbol(addr: u64, table: [SymbolEntry]) -> Option<(str, str, u64)> {
+    let best_idx: Option<u64> = .None
+    let best_disp: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for i in 0u64..table.len() {
+        let sym = table[i]
+        if addr >= sym.addr {
+            let disp = addr - sym.addr
+            let in_bounds = sym.size == 0u64 || disp < sym.size
+            if in_bounds && disp < best_disp {
+                best_disp = disp
+                best_idx = .Some(i)
+            }
+        }
+    }
+    let .Some(idx) = best_idx else { return .None }
+    .Some((table[idx].name.clone(), table[idx].module.clone(), best_disp))
+}
+
+pub struct StackFrame {
+    pub pc: u64
+    pub rva: u64
+    pub sp: u64
+    pub lr: u64
+    pub symbol: str
+    pub module: str
+}
+
+// Walks a PS3 PPU 32-bit/64-bit guest backchain stack frame list safely inside GuestVm.
+// Convention: *(sp) = saved previous SP, *(sp + 16) = saved LR (64-bit big-endian PowerPC64 ABI).
+@overflow(wrap)
+pub fn walk_guest_stack(vm: ps3_vm.GuestVm, start_sp: u32, max_depth: u64, module_base: u64, symbols: [SymbolEntry]) -> Vec<StackFrame> {
+    let frames = Vec.with_capacity<StackFrame>(max_depth)
+    let sp = start_sp
+    for _d in 0u64..max_depth {
+        if sp == 0u32 || (sp & 0xFu32) != 0u32 { break }
+        if !vm.is_mapped(sp) { break }
+        let next_sp = vm.read_u64(sp).to_u32()
+        let saved_lr = vm.read_u64(sp + 16u32)
+        let rva = if saved_lr >= module_base { saved_lr - module_base } else { saved_lr }
+        let sym_name = ""
+        let mod_name = ""
+        if resolve_symbol(saved_lr, symbols) is .Some((sn, mn, _disp)) {
+            sym_name = sn
+            mod_name = mn
+        }
+        frames.push(StackFrame {
+            pc: saved_lr,
+            rva,
+            sp: sp.to_u64(),
+            lr: saved_lr,
+            symbol: sym_name,
+            module: mod_name,
+        })
+        if next_sp <= sp || next_sp == 0u32 { break }
+        sp = next_sp
+    }
+    frames
+}
+
+pub struct CrashReport {
+    pub kind: TrapKind
+    pub message: str
+    pub fault_addr: u64
+    pub is_write: bool
+    pub guest_cia: u64
+    pub guest_lr: u64
+    pub guest_sp: u64
+    pub guest_ctr: u64
+    pub guest_cr: u32
+    pub guest_xer: u32
+    pub guest_fpscr: u32
+    pub guest_vscr: u32
+    pub thread_id: u64
+    pub module_base: u64
+    pub timestamp_ns: u64
+    pub gpr_snapshot: [u64; 16]
+    pub frames: Vec<StackFrame>
+    pub recent_milestones: Vec<str>
+}
+
+pub fn CrashReport.capture_from_ppu(
+    kind: TrapKind,
+    message: str,
+    ctx: ps3_cpu_state.PpuContext,
+    fault_addr: u64,
+    is_write: bool,
+    module_base: u64,
+    timestamp_ns: u64,
+    move frames: Vec<StackFrame>,
+    move recent_milestones: Vec<str>,
+) -> CrashReport {
+    let gprs: [u64; 16] = [0u64; 16]
+    for i in 0u64..16u64 {
+        gprs[i] = ctx.gpr[i]
+    }
+    CrashReport {
+        kind,
+        message: message.clone(),
+        fault_addr,
+        is_write,
+        guest_cia: ctx.cia,
+        guest_lr: ctx.lr,
+        guest_sp: ctx.gpr[1],
+        guest_ctr: ctx.ctr,
+        guest_cr: ctx.cr,
+        guest_xer: ctx.xer,
+        guest_fpscr: ctx.fpscr,
+        guest_vscr: ctx.vscr,
+        thread_id: ctx.thread_id,
+        module_base,
+        timestamp_ns,
+        gpr_snapshot: gprs,
+        frames,
+        recent_milestones,
+    }
+}
+
+pub fn format_crash_report(r: CrashReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    b.push_str("=== PS3 TRAP REPORT [")
+    b.push_str(r.kind.name())
+    b.push_str("] ===\n")
+    if r.message.len() > 0u64 {
+        b.push_str("message: ")
+        b.push_str(r.message)
+        b.push_byte(10u8)
+    }
+    b.push_str("tid=")
+    b.push_u64(r.thread_id)
+    b.push_str(" fault=0x")
+    b.push_hex(r.fault_addr, 16u64, .Upper)
+    b.push_str(if r.is_write { " (write)" } else { " (read)" })
+    b.push_str(" t_ms=")
+    b.push_u64(r.timestamp_ns / NS_PER_MS)
+    b.push_byte(10u8)
+    b.push_str("cia=0x")
+    b.push_hex(r.guest_cia, 16u64, .Upper)
+    b.push_str(" lr=0x")
+    b.push_hex(r.guest_lr, 16u64, .Upper)
+    b.push_str(" sp=0x")
+    b.push_hex(r.guest_sp, 16u64, .Upper)
+    b.push_str(" ctr=0x")
+    b.push_hex(r.guest_ctr, 16u64, .Upper)
+    b.push_byte(10u8)
+    b.push_str("cr=0x")
+    b.push_hex(r.guest_cr.to_u64(), 8u64, .Upper)
+    b.push_str(" xer=0x")
+    b.push_hex(r.guest_xer.to_u64(), 8u64, .Upper)
+    b.push_str(" fpscr=0x")
+    b.push_hex(r.guest_fpscr.to_u64(), 8u64, .Upper)
+    b.push_str(" vscr=0x")
+    b.push_hex(r.guest_vscr.to_u64(), 8u64, .Upper)
+    b.push_byte(10u8)
+    if r.frames.len() > 0u64 {
+        b.push_str("backtrace:\n")
+        for i in 0u64..r.frames.len() {
+            let fr = r.frames[i]
+            b.push_str("  #")
+            b.push_u64(i)
+            b.push_str(" pc=0x")
+            b.push_hex(fr.pc, 16u64, .Upper)
+            b.push_str(" rva=0x")
+            b.push_hex(fr.rva, 8u64, .Upper)
+            b.push_str(" sp=0x")
+            b.push_hex(fr.sp, 8u64, .Upper)
+            if fr.symbol.len() > 0u64 {
+                b.push_byte(32u8)
+                b.push_str(fr.symbol)
+            }
+            if fr.module.len() > 0u64 {
+                b.push_str(" (")
+                b.push_str(fr.module)
+                b.push_byte(41u8)
+            }
+            b.push_byte(10u8)
+        }
+    }
+    if r.recent_milestones.len() > 0u64 {
+        b.push_str("milestones:\n")
+        for i in 0u64..r.recent_milestones.len() {
+            b.push_str("  - ")
+            b.push_str(r.recent_milestones[i])
+            b.push_byte(10u8)
+        }
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub struct TrapRing {
+    pub reports: Vec<CrashReport>
+    pub capacity: u64
+    pub total_traps: u64
+}
+
+pub fn TrapRing.new(capacity: u64) -> TrapRing {
+    let cap = if capacity == 0u64 { 16u64 } else { capacity }
+    TrapRing {
+        reports: Vec.with_capacity<CrashReport>(cap),
+        capacity: cap,
+        total_traps: 0u64,
+    }
+}
+
+pub fn TrapRing.record(mut tr: TrapRing, move report: CrashReport) {
+    let idx = tr.total_traps
+    tr.total_traps = idx + 1u64
+    if tr.reports.len() < tr.capacity {
+        tr.reports.push(move report)
+    } else {
+        let slot = idx % tr.capacity
+        tr.reports[slot] = move report
+    }
+}
+
+pub fn TrapRing.count(tr: TrapRing) -> u64 {
+    tr.reports.len()
+}

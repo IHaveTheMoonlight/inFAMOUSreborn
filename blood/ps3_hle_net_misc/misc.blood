@@ -1,0 +1,1407 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// PS3 Misc HLE Runtime — All 21 Modules (100% pure Blood)
+//   cellAvconfExt, cellBGDL, cellGameExec, cellGameRecording, cellImeJp,
+//   cellKey2char, cellLicenseArea (SCEE/Europe default for BCES00220!),
+//   cellMusicDecode, cellMusicDecode2, cellMusicExport, cellOskDialog,
+//   cellOvis, cellPhotoExport, cellPhotoImport, cellPrint, cellRemotePlay,
+//   cellScreenshot, cellSheap (coalescing GuestVm slab/keyed heap!),
+//   cellSubdisplay, cellVideoExport, cellVideoUpload
+// ============================================================================
+
+// --- cellSheap Error Codes (0x804104xx) ---
+pub const CELL_SHEAP_ERROR_INVAL: i32 = -2143222783
+pub const CELL_SHEAP_ERROR_NOMEM: i32 = -2143222782
+pub const CELL_SHEAP_ERROR_ALIGN: i32 = -2143222781
+pub const CELL_SHEAP_ERROR_NOSYS: i32 = -2143222780
+pub const CELL_SHEAP_MAX: u64 = 8u64
+
+// --- cellKey2char Error Codes (0x801216xx) ---
+pub const CELL_K2C_ERROR_FATAL: i32 = -2146298367
+pub const CELL_K2C_ERROR_INVALID_HANDLE: i32 = -2146298366
+pub const CELL_K2C_ERROR_INVALID_PARAMETER: i32 = -2146298365
+pub const CELL_K2C_ERROR_ALREADY_INITIALIZED: i32 = -2146298364
+pub const CELL_K2C_ERROR_UNINITIALIZED: i32 = -2146298363
+
+pub const CELL_KB_MAPPING_101: u32 = 0u32
+pub const CELL_KB_MAPPING_106: u32 = 1u32
+pub const CELL_KB_MAPPING_106_KANA: u32 = 2u32
+pub const CELL_KB_MAPPING_GERMAN_GERMANY: u32 = 3u32
+pub const CELL_KB_MAPPING_SPANISH_SPAIN: u32 = 4u32
+pub const CELL_KB_MAPPING_FRENCH_FRANCE: u32 = 5u32
+pub const CELL_KB_MAPPING_ENGLISH_UK: u32 = 9u32
+
+pub const K2C_MKEY_L_CTRL: u32 = 0x01u32
+pub const K2C_MKEY_L_SHIFT: u32 = 0x02u32
+pub const K2C_MKEY_R_CTRL: u32 = 0x10u32
+pub const K2C_MKEY_R_SHIFT: u32 = 0x20u32
+pub const K2C_MKEY_SHIFT: u32 = 0x22u32
+pub const K2C_LED_CAPS_LOCK: u32 = 0x02u32
+pub const MAX_K2C_HANDLES: u64 = 4u64
+
+// --- cellLicenseArea (0x80410Bxx) ---
+pub const CELL_LICENSE_AREA_ERROR_INVALID_ARGUMENT: i32 = -2143220991
+pub const CELL_LICENSE_AREA_ERROR_NOT_FOUND: i32 = -2143220990
+
+pub const CELL_LICENSE_AREA_J: i32 = 1 // Japan (SCEJ)
+pub const CELL_LICENSE_AREA_A: i32 = 2 // Americas (SCEA)
+pub const CELL_LICENSE_AREA_E: i32 = 3 // Europe (SCEE — BCES00220 inFAMOUS EU)
+pub const CELL_LICENSE_AREA_H: i32 = 4 // Asia (Hong Kong)
+pub const CELL_LICENSE_AREA_K: i32 = 5 // Korea
+pub const CELL_LICENSE_AREA_C: i32 = 6 // China
+
+// --- cellOskDialog (0x8002B3xx) ---
+pub const CELL_OSK_ERROR_NOT_INITIALIZED: i32 = -2147306751
+pub const CELL_OSK_ERROR_ALREADY_INITIALIZED: i32 = -2147306750
+pub const CELL_OSK_ERROR_INVALID_PARAMETER: i32 = -2147306749
+pub const CELL_OSK_ERROR_DIALOG_NOT_LOADED: i32 = -2147306748
+pub const CELL_OSK_ERROR_DIALOG_ALREADY_LOADED: i32 = -2147306747
+pub const CELL_OSK_ERROR_ABORT: i32 = -2147306746
+pub const CELL_OSK_ERROR_UNKNOWN: i32 = -2147306497
+
+pub const CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK: i32 = 0
+pub const CELL_OSK_DIALOG_INPUT_FIELD_RESULT_CANCELED: i32 = 1
+pub const CELL_OSK_DIALOG_INPUT_FIELD_RESULT_ABORT: i32 = 2
+pub const CELL_OSK_DIALOG_INPUT_FIELD_RESULT_NO_INPUT_TEXT: i32 = 3
+pub const CELL_OSK_MAX_TEXT_LENGTH: u64 = 512u64
+
+pub const CELL_SYSUTIL_OSKDIALOG_LOADED: u32 = 0x0501u32
+pub const CELL_SYSUTIL_OSKDIALOG_FINISHED: u32 = 0x0502u32
+pub const CELL_SYSUTIL_OSKDIALOG_UNLOADED: u32 = 0x0503u32
+
+// --- cellAvconfExt ---
+pub const CELL_AUDIO_OUT_CODING_TYPE_LPCM: u8 = 0u8
+pub const CELL_AUDIO_OUT_CODING_TYPE_AC3: u8 = 4u8
+pub const CELL_AUDIO_OUT_CODING_TYPE_DTS: u8 = 8u8
+pub const CELL_AUDIO_OUT_CHNUM_2: u8 = 2u8
+pub const CELL_AUDIO_OUT_CHNUM_6: u8 = 6u8
+pub const CELL_AUDIO_OUT_CHNUM_8: u8 = 8u8
+pub const CELL_AUDIO_OUT_FS_48KHZ: u32 = 0x04u32
+
+// --- cellBGDL (0x804109xx) ---
+pub const CELL_BGDL_ERROR_NOT_INITIALIZED: i32 = -2143221503
+pub const CELL_BGDL_ERROR_ALREADY_INITIALIZED: i32 = -2143221502
+pub const CELL_BGDL_ERROR_INVALID_ARGUMENT: i32 = -2143221501
+pub const CELL_BGDL_ERROR_NOT_FOUND: i32 = -2143221500
+pub const CELL_BGDL_ERROR_BUSY: i32 = -2143221499
+
+// --- cellGameExec ---
+pub const CELL_GAME_GAMETYPE_DISC: u32 = 1u32
+
+// --- cellGameRecording (0x806107xx) ---
+pub const CELL_GAME_REC_ERROR_NOT_INITIALIZED: i32 = -2141124863
+pub const CELL_GAME_REC_ERROR_ALREADY_INITIALIZED: i32 = -2141124862
+pub const CELL_GAME_REC_ERROR_NOT_SUPPORTED: i32 = -2141124859
+
+// --- cellImeJp (0x800406xx) ---
+pub const CELL_IMEJP_ERROR_NOT_INITIALIZED: i32 = -2147219967
+pub const CELL_IMEJP_ERROR_INVALID_ARGUMENT: i32 = -2147219965
+pub const CELL_IMEJP_ERROR_OUT_OF_MEMORY: i32 = -2147219964
+pub const CELL_IMEJP_INPUT_MODE_HIRAGANA: u32 = 0u32
+pub const CELL_IMEJP_MAX_INPUT_LENGTH: u64 = 256u64
+pub const IMEJP_MAX_HANDLES: u64 = 4u64
+
+// --- cellOvis (0x804107xx) ---
+pub const CELL_OVIS_ERROR_NOT_INITIALIZED: i32 = -2143222015
+pub const CELL_OVIS_ERROR_ALREADY_INITIALIZED: i32 = -2143222014
+pub const CELL_OVIS_ERROR_INVALID_ARGUMENT: i32 = -2143222013
+
+// --- cellRemotePlay (0x800296xx) ---
+pub const CELL_REMOTE_PLAY_ERROR_NOT_INITIALIZED: i32 = -2147314175
+pub const CELL_REMOTE_PLAY_ERROR_ALREADY_INITIALIZED: i32 = -2147314174
+pub const CELL_REMOTE_PLAY_ERROR_INVALID_ARGUMENT: i32 = -2147314173
+
+// --- cellSubdisplay (0x800295xx) ---
+pub const CELL_SUBDISPLAY_ERROR_NOT_INITIALIZED: i32 = -2147314431
+pub const CELL_SUBDISPLAY_ERROR_ALREADY_INITIALIZED: i32 = -2147314430
+pub const CELL_SUBDISPLAY_ERROR_INVALID_ARGUMENT: i32 = -2147314429
+
+// --- cellMusicDecode / 2 / Export ---
+pub const CELL_MUSIC_DECODE_ERROR_NOT_INITIALIZED: i32 = -2144269055
+pub const CELL_MUSIC_DECODE_ERROR_ALREADY_INITIALIZED: i32 = -2144269054
+pub const CELL_MUSIC_DECODE_ERROR_INVALID_ARGUMENT: i32 = -2144269053
+pub const CELL_MUSIC_DECODE_ERROR_NOT_SUPPORTED: i32 = -2144269052
+pub const CELL_MUSIC_DECODE_STATUS_DORMANT: i32 = 0
+
+pub const CELL_MUSIC_DECODE2_ERROR_NOT_INITIALIZED: i32 = -2144269039
+pub const CELL_MUSIC_DECODE2_ERROR_ALREADY_INITIALIZED: i32 = -2144269038
+pub const CELL_MUSIC_DECODE2_ERROR_INVALID_ARGUMENT: i32 = -2144269037
+pub const CELL_MUSIC_DECODE2_ERROR_NOT_SUPPORTED: i32 = -2144269036
+
+pub const CELL_MUSIC_EXPORT_ERROR_NOT_INITIALIZED: i32 = -2141125119
+pub const CELL_MUSIC_EXPORT_ERROR_ALREADY_INITIALIZED: i32 = -2141125118
+pub const CELL_MUSIC_EXPORT_ERROR_INVALID_ARGUMENT: i32 = -2141125117
+pub const CELL_MUSIC_EXPORT_ERROR_NOT_SUPPORTED: i32 = -2141125115
+
+// --- cellPhotoExport / Import ---
+pub const CELL_PHOTO_EXPORT_ERROR_NOT_INITIALIZED: i32 = -2141124607
+pub const CELL_PHOTO_EXPORT_ERROR_ALREADY_INITIALIZED: i32 = -2141124606
+pub const CELL_PHOTO_EXPORT_ERROR_NOT_SUPPORTED: i32 = -2141124603
+
+pub const CELL_PHOTO_IMPORT_ERROR_NOT_INITIALIZED: i32 = -2141124351
+pub const CELL_PHOTO_IMPORT_ERROR_ALREADY_INITIALIZED: i32 = -2141124350
+pub const CELL_PHOTO_IMPORT_ERROR_NOT_SUPPORTED: i32 = -2141124347
+
+// --- cellPrint ---
+pub const CELL_PRINT_ERROR_NOT_INITIALIZED: i32 = -2141124095
+pub const CELL_PRINT_ERROR_ALREADY_INITIALIZED: i32 = -2141124094
+pub const CELL_PRINT_ERROR_INVALID_ARGUMENT: i32 = -2141124093
+
+// --- cellVideoExport / Upload ---
+pub const CELL_VIDEO_EXPORT_ERROR_NOT_INITIALIZED: i32 = -2141125375
+pub const CELL_VIDEO_EXPORT_ERROR_ALREADY_INITIALIZED: i32 = -2141125374
+pub const CELL_VIDEO_EXPORT_ERROR_NOT_SUPPORTED: i32 = -2141125371
+
+pub const CELL_VIDEO_UPLOAD_ERROR_NOT_INITIALIZED: i32 = -2147303167
+pub const CELL_VIDEO_UPLOAD_ERROR_ALREADY_INITIALIZED: i32 = -2147303166
+pub const CELL_VIDEO_UPLOAD_ERROR_NOT_SUPPORTED: i32 = -2147303164
+
+// --- cellScreenshot ---
+pub const CELL_SCREENSHOT_MAX_OVERLAY: u64 = 4u64
+
+// ============================================================================
+// Internal Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SheapBlock {
+    pub addr: u32
+    pub size: u32
+    pub used: bool
+}
+
+pub struct SheapSlot {
+    pub in_use: bool
+    pub key: u64
+    pub base: u32
+    pub total_size: u32
+    pub align: u32
+    pub blocks: Vec<SheapBlock> // contiguous sorted free/used segments covering [base, base + total_size)
+}
+
+pub fn SheapSlot.empty() -> SheapSlot {
+    SheapSlot {
+        in_use: false,
+        key: 0u64,
+        base: 0u32,
+        total_size: 0u32,
+        align: 16u32,
+        blocks: [],
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Key2CharSlot {
+    pub in_use: bool = false
+    pub arrangement: u32 = 0u32
+    pub mode: i32 = 0
+}
+
+pub struct ImeJpSlot {
+    pub in_use: bool
+    pub input_mode: u32
+    pub input: Vec<u16>
+}
+
+pub fn ImeJpSlot.empty() -> ImeJpSlot {
+    ImeJpSlot { in_use: false, input_mode: CELL_IMEJP_INPUT_MODE_HIRAGANA, input: [] }
+}
+
+pub struct ScreenshotOverlay {
+    pub src_dir: str
+    pub src_file: str
+    pub offset_x: i32
+    pub offset_y: i32
+}
+
+pub struct GameExecBootParam {
+    pub valid: bool
+    pub game_type: u32
+    pub title_id: str
+    pub dir_name: str
+}
+
+pub struct MiscRuntime {
+    // cellSheap
+    pub sheaps: Vec<SheapSlot>
+
+    // cellKey2char
+    pub k2c_slots: Vec<Key2CharSlot>
+
+    // cellLicenseArea (BCES00220 / SCEE Europe default!)
+    pub license_area: i32
+
+    // cellOskDialog
+    pub osk_initialized: bool
+    pub osk_loaded: bool
+    pub osk_default_response: str
+    pub osk_result_utf16: Vec<u16>
+    pub osk_layout_mode: u32
+    pub osk_events: Vec<u32>
+
+    // cellAvconfExt
+    pub video_gamma: f32
+    pub audio_copy_control: u32
+
+    // cellBGDL
+    pub bgdl_initialized: bool
+
+    // cellGameExec
+    pub exit_param: GameExecBootParam
+    pub exit_requested: bool
+
+    // cellGameRecording
+    pub rec_initialized: bool
+    pub rec_active: bool
+    pub rec_paused: bool
+    pub rec_duration: f32
+
+    // cellImeJp
+    pub imejp_slots: Vec<ImeJpSlot>
+
+    // cellOvis
+    pub ovis_initialized: bool
+    pub ovis_next_handle: u32
+
+    // cellRemotePlay
+    pub remote_play_initialized: bool
+
+    // cellSubdisplay
+    pub subdisplay_initialized: bool
+    pub subdisplay_started: bool
+
+    // cellScreenshot
+    pub screenshot_enabled: bool
+    pub screenshot_photo_title: str
+    pub screenshot_game_title: str
+    pub screenshot_game_comment: str
+    pub screenshot_overlays: Vec<ScreenshotOverlay>
+
+    // cellMusicDecode / cellMusicDecode2 / cellMusicExport
+    pub music_dec_initialized: bool
+    pub music_dec_status: i32
+    pub music_dec_ctx: Vec<u8>
+    pub music_dec2_initialized: bool
+    pub music_dec2_status: i32
+    pub music_dec2_ctx: Vec<u8>
+    pub music_exp_initialized: bool
+
+    // cellPhotoExport / cellPhotoImport
+    pub photo_exp_initialized: bool
+    pub photo_imp_initialized: bool
+
+    // cellPrint
+    pub print_initialized: bool
+
+    // cellVideoExport / cellVideoUpload
+    pub video_exp_initialized: bool
+    pub video_up_initialized: bool
+}
+
+pub fn MiscRuntime.new() -> MiscRuntime {
+    let sheaps = Vec.with_capacity<SheapSlot>(CELL_SHEAP_MAX)
+    for _i in 0u64..CELL_SHEAP_MAX {
+        sheaps.push(SheapSlot.empty())
+    }
+    let k2c = Vec.with_capacity<Key2CharSlot>(MAX_K2C_HANDLES)
+    for _i in 0u64..MAX_K2C_HANDLES {
+        k2c.push(Key2CharSlot {})
+    }
+    let ime = Vec.with_capacity<ImeJpSlot>(IMEJP_MAX_HANDLES)
+    for _i in 0u64..IMEJP_MAX_HANDLES {
+        ime.push(ImeJpSlot.empty())
+    }
+    MiscRuntime {
+        sheaps,
+        k2c_slots: k2c,
+        license_area: CELL_LICENSE_AREA_E, // SCEE / Europe for BCES00220
+        osk_initialized: false,
+        osk_loaded: false,
+        osk_default_response: "",
+        osk_result_utf16: [],
+        osk_layout_mode: 0u32,
+        osk_events: [],
+        video_gamma: 1.0f32,
+        audio_copy_control: 0u32,
+        bgdl_initialized: false,
+        exit_param: GameExecBootParam { valid: false, game_type: 0u32, title_id: "", dir_name: "" },
+        exit_requested: false,
+        rec_initialized: false,
+        rec_active: false,
+        rec_paused: false,
+        rec_duration: 0.0f32,
+        imejp_slots: ime,
+        ovis_initialized: false,
+        ovis_next_handle: 1u32,
+        remote_play_initialized: false,
+        subdisplay_initialized: false,
+        subdisplay_started: false,
+        screenshot_enabled: false,
+        screenshot_photo_title: "",
+        screenshot_game_title: "",
+        screenshot_game_comment: "",
+        screenshot_overlays: [],
+        music_dec_initialized: false,
+        music_dec_status: CELL_MUSIC_DECODE_STATUS_DORMANT,
+        music_dec_ctx: [],
+        music_dec2_initialized: false,
+        music_dec2_status: CELL_MUSIC_DECODE_STATUS_DORMANT,
+        music_dec2_ctx: [],
+        music_exp_initialized: false,
+        photo_exp_initialized: false,
+        photo_imp_initialized: false,
+        print_initialized: false,
+        video_exp_initialized: false,
+        video_up_initialized: false,
+    }
+}
+
+// ============================================================================
+// cellSheap — Real GuestVm Coalescing Slab / Keyed Heap Allocator
+// ============================================================================
+
+priv fn sheap_coalesce(mut slot: SheapSlot) {
+    let merged = Vec.with_capacity<SheapBlock>(slot.blocks.len())
+    for i in 0u64..slot.blocks.len() {
+        let cur = slot.blocks[i]
+        if cur.size == 0u32 { continue }
+        if !cur.used && merged.len() > 0u64 {
+            let last_idx = merged.len() - 1u64
+            let prev = merged[last_idx]
+            if !prev.used && prev.addr + prev.size == cur.addr {
+                merged[last_idx] = SheapBlock { addr: prev.addr, size: prev.size + cur.size, used: false }
+                continue
+            }
+        }
+        merged.push(cur)
+    }
+    slot.blocks = move merged
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_sheap_initialize_keyed(mut rt: MiscRuntime, mut vm: ps3_vm.GuestVm, key: u64, attr_ea: u32, handle_ea: u32) -> i32 {
+    if attr_ea == 0u32 || handle_ea == 0u32 { return CELL_SHEAP_ERROR_INVAL }
+    let heap_base = vm.read_u32(attr_ea + 0u32)
+    let heap_size = vm.read_u32(attr_ea + 4u32)
+    let attr_align = vm.read_u32(attr_ea + 8u32)
+    if heap_base == 0u32 || heap_size == 0u32 { return CELL_SHEAP_ERROR_INVAL }
+    let alignment = if attr_align == 0u32 { 16u32 } else { attr_align }
+    if !is_pow2_u32(alignment) { return CELL_SHEAP_ERROR_ALIGN }
+
+    // Ensure backing region is mapped in GuestVm
+    let _ = vm.map_region(heap_base, heap_size, ps3_vm.PROT_RW)
+
+    for i in 0u64..CELL_SHEAP_MAX {
+        if !rt.sheaps[i].in_use {
+            let blocks: Vec<SheapBlock> = [SheapBlock { addr: heap_base, size: heap_size, used: false }]
+            rt.sheaps[i] = SheapSlot {
+                in_use: true,
+                key,
+                base: heap_base,
+                total_size: heap_size,
+                align: alignment,
+                blocks,
+            }
+            vm.write_u32(handle_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_SHEAP_ERROR_NOMEM
+}
+
+pub fn MiscRuntime.cell_sheap_initialize(mut rt: MiscRuntime, mut vm: ps3_vm.GuestVm, attr_ea: u32, handle_ea: u32) -> i32 {
+    rt.cell_sheap_initialize_keyed(mut vm, 0u64, attr_ea, handle_ea)
+}
+
+pub fn MiscRuntime.sheap_find_by_key(rt: MiscRuntime, key: u64) -> Option<u32> {
+    for i in 0u64..CELL_SHEAP_MAX {
+        if rt.sheaps[i].in_use && rt.sheaps[i].key == key {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn MiscRuntime.cell_sheap_finalize(mut rt: MiscRuntime, handle: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use {
+        return CELL_SHEAP_ERROR_INVAL
+    }
+    rt.sheaps[idx] = SheapSlot.empty()
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_sheap_allocate_aligned(mut rt: MiscRuntime, handle: u32, size: u32, req_align: u32) -> u32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use || size == 0u32 {
+        return 0u32
+    }
+    let align = if req_align > rt.sheaps[idx].align { req_align } else { rt.sheaps[idx].align }
+    if !is_pow2_u32(align) { return 0u32 }
+    let need = align_up_u32(size, rt.sheaps[idx].align)
+    if need == 0u32 || need < size { return 0u32 }
+
+    // First-fit scan across contiguous block list
+    let found_idx: Option<u64> = .None
+    let aligned_addr: u32 = 0u32
+    for bi in 0u64..rt.sheaps[idx].blocks.len() {
+        let blk = rt.sheaps[idx].blocks[bi]
+        if blk.used { continue }
+        let start = align_up_u32(blk.addr, align)
+        let pad = start - blk.addr
+        if start < blk.addr { continue }
+        if pad < blk.size && (blk.size - pad) >= need {
+            found_idx = .Some(bi)
+            aligned_addr = start
+            break
+        }
+    }
+    let .Some(fi) = found_idx else { return 0u32 }
+    let next_blocks = Vec.with_capacity<SheapBlock>(rt.sheaps[idx].blocks.len() + 2u64)
+    for bi in 0u64..rt.sheaps[idx].blocks.len() {
+        let blk = rt.sheaps[idx].blocks[bi]
+        if bi == fi {
+            let lead = aligned_addr - blk.addr
+            if lead > 0u32 {
+                next_blocks.push(SheapBlock { addr: blk.addr, size: lead, used: false })
+            }
+            next_blocks.push(SheapBlock { addr: aligned_addr, size: need, used: true })
+            let tail = blk.size - lead - need
+            if tail > 0u32 {
+                next_blocks.push(SheapBlock { addr: aligned_addr + need, size: tail, used: false })
+            }
+        } else {
+            next_blocks.push(blk)
+        }
+    }
+    rt.sheaps[idx].blocks = move next_blocks
+    aligned_addr
+}
+
+pub fn MiscRuntime.cell_sheap_allocate(mut rt: MiscRuntime, handle: u32, size: u32) -> u32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use { return 0u32 }
+    let a = rt.sheaps[idx].align
+    rt.cell_sheap_allocate_aligned(handle, size, a)
+}
+
+pub fn MiscRuntime.cell_sheap_free(mut rt: MiscRuntime, handle: u32, ptr_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use || ptr_ea == 0u32 {
+        return CELL_SHEAP_ERROR_INVAL
+    }
+    let freed = false
+    for bi in 0u64..rt.sheaps[idx].blocks.len() {
+        if rt.sheaps[idx].blocks[bi].used && rt.sheaps[idx].blocks[bi].addr == ptr_ea {
+            rt.sheaps[idx].blocks[bi].used = false
+            freed = true
+            break
+        }
+    }
+    if !freed { return CELL_SHEAP_ERROR_INVAL }
+    sheap_coalesce(mut rt.sheaps[idx])
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_sheap_query_max(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, handle: u32, max_free_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use || max_free_ea == 0u32 {
+        return CELL_SHEAP_ERROR_INVAL
+    }
+    let max_sz: u32 = 0u32
+    for bi in 0u64..rt.sheaps[idx].blocks.len() {
+        let blk = rt.sheaps[idx].blocks[bi]
+        if !blk.used && blk.size > max_sz {
+            max_sz = blk.size
+        }
+    }
+    vm.write_u32(max_free_ea, max_sz)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_sheap_query_free(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, handle: u32, free_bytes_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use || free_bytes_ea == 0u32 {
+        return CELL_SHEAP_ERROR_INVAL
+    }
+    let total: u32 = 0u32
+    for bi in 0u64..rt.sheaps[idx].blocks.len() {
+        let blk = rt.sheaps[idx].blocks[bi]
+        if !blk.used {
+            total = total + blk.size
+        }
+    }
+    vm.write_u32(free_bytes_ea, total)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.sheap_used_blocks(rt: MiscRuntime, handle: u32) -> u64 {
+    let idx = handle.to_u64()
+    if idx >= CELL_SHEAP_MAX || !rt.sheaps[idx].in_use { return 0u64 }
+    let count: u64 = 0u64
+    for bi in 0u64..rt.sheaps[idx].blocks.len() {
+        if rt.sheaps[idx].blocks[bi].used { count = count + 1u64 }
+    }
+    count
+}
+
+// ============================================================================
+// cellKey2char — PS3 HID Keycode to UTF-16/ASCII (with shift, caps, layouts)
+// ============================================================================
+
+priv fn k2c_symbol_us(rawcode: u16, shift: bool) -> u16 {
+    match rawcode {
+        0x2Du16 => if shift { 95u16 } else { 45u16 },  // _ / -
+        0x2Eu16 => if shift { 43u16 } else { 61u16 },  // + / =
+        0x2Fu16 => if shift { 123u16 } else { 91u16 }, // { / [
+        0x30u16 => if shift { 125u16 } else { 93u16 }, // } / ]
+        0x31u16 => if shift { 124u16 } else { 92u16 }, // | / \
+        0x32u16 => if shift { 126u16 } else { 35u16 }, // ~ / #
+        0x33u16 => if shift { 58u16 } else { 59u16 },  // : / ;
+        0x34u16 => if shift { 34u16 } else { 39u16 },  // " / '
+        0x35u16 => if shift { 126u16 } else { 96u16 }, // ~ / `
+        0x36u16 => if shift { 60u16 } else { 44u16 },  // < / ,
+        0x37u16 => if shift { 62u16 } else { 46u16 },  // > / .
+        0x38u16 => if shift { 63u16 } else { 47u16 },  // ? / /
+        _ => 0u16,
+    }
+}
+
+priv fn k2c_number_us(rawcode: u16, shift: bool) -> u16 {
+    if !shift {
+        return if rawcode == 0x27u16 { 48u16 } else { 49u16 + (rawcode - 0x1Eu16) }
+    }
+    match rawcode {
+        0x1Eu16 => 33u16, // !
+        0x1Fu16 => 64u16, // @
+        0x20u16 => 35u16, // #
+        0x21u16 => 36u16, // $
+        0x22u16 => 37u16, // %
+        0x23u16 => 94u16, // ^
+        0x24u16 => 38u16, // &
+        0x25u16 => 42u16, // *
+        0x26u16 => 40u16, // (
+        0x27u16 => 41u16, // )
+        _ => 0u16,
+    }
+}
+
+priv fn k2c_remap_letter(arrangement: u32, rawcode: u16) -> u16 {
+    // German QWERTZ swaps Y (0x1C) and Z (0x1D)
+    if arrangement == CELL_KB_MAPPING_GERMAN_GERMANY {
+        if rawcode == 0x1Cu16 { return 0x1Du16 }
+        if rawcode == 0x1Du16 { return 0x1Cu16 }
+    }
+    // French AZERTY swaps A/Q (0x04/0x14) and W/Z (0x1A/0x1D)
+    if arrangement == CELL_KB_MAPPING_FRENCH_FRANCE {
+        if rawcode == 0x04u16 { return 0x14u16 }
+        if rawcode == 0x14u16 { return 0x04u16 }
+        if rawcode == 0x1Au16 { return 0x1Du16 }
+        if rawcode == 0x1Du16 { return 0x1Au16 }
+    }
+    rawcode
+}
+
+pub fn MiscRuntime.cell_key2_char_open(mut rt: MiscRuntime, mut vm: ps3_vm.GuestVm, arrangement: u32, handle_ea: u32) -> i32 {
+    if handle_ea == 0u32 { return CELL_K2C_ERROR_INVALID_PARAMETER }
+    for i in 0u64..MAX_K2C_HANDLES {
+        if !rt.k2c_slots[i].in_use {
+            rt.k2c_slots[i] = Key2CharSlot { in_use: true, arrangement, mode: 0 }
+            vm.write_u32(handle_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_K2C_ERROR_FATAL
+}
+
+pub fn MiscRuntime.cell_key2_char_close(mut rt: MiscRuntime, handle: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= MAX_K2C_HANDLES || !rt.k2c_slots[idx].in_use {
+        return CELL_K2C_ERROR_INVALID_HANDLE
+    }
+    rt.k2c_slots[idx] = Key2CharSlot {}
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_key2_char_key_code_to_char(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, handle: u32, mkey: u32, led: u32, rawcode: u16, char_code_ea: u32, char_num_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= MAX_K2C_HANDLES || !rt.k2c_slots[idx].in_use {
+        return CELL_K2C_ERROR_INVALID_HANDLE
+    }
+    if char_code_ea == 0u32 || char_num_ea == 0u32 {
+        return CELL_K2C_ERROR_INVALID_PARAMETER
+    }
+    let shift = (mkey & K2C_MKEY_SHIFT) != 0u32
+    let caps = (led & K2C_LED_CAPS_LOCK) != 0u32
+    let arr = rt.k2c_slots[idx].arrangement
+
+    vm.write_u32(char_num_ea, 0u32)
+
+    // Letters A-Z (HID 0x04..=0x1D)
+    if rawcode >= 0x04u16 && rawcode <= 0x1Du16 {
+        let mapped = k2c_remap_letter(arr, rawcode)
+        let ch: u16 = 97u16 + (mapped - 0x04u16)
+        if shift != caps {
+            ch = ch - 32u16
+        }
+        vm.write_u16(char_code_ea, ch)
+        vm.write_u32(char_num_ea, 1u32)
+        return ps3_core.CELL_OK
+    }
+
+    // Numbers 1-9, 0 (HID 0x1E..=0x27)
+    if rawcode >= 0x1Eu16 && rawcode <= 0x27u16 {
+        let ch: u16 = if arr == CELL_KB_MAPPING_ENGLISH_UK && rawcode == 0x1Fu16 && shift {
+            34u16 // UK Shift+2 = '"'
+        } else if arr == CELL_KB_MAPPING_ENGLISH_UK && rawcode == 0x20u16 && shift {
+            0x00A3u16 // UK Shift+3 = '£' (UTF-16)
+        } else {
+            k2c_number_us(rawcode, shift)
+        }
+        vm.write_u16(char_code_ea, ch)
+        vm.write_u32(char_num_ea, 1u32)
+        return ps3_core.CELL_OK
+    }
+
+    // Special keys
+    let special: u16 = match rawcode {
+        0x28u16 => 10u16, // ENTER '\n'
+        0x29u16 => 27u16, // ESC
+        0x2Au16 => 8u16,  // BACKSPACE
+        0x2Bu16 => 9u16,  // TAB
+        0x2Cu16 => 32u16, // SPACE
+        _ => 0u16,
+    }
+    if special != 0u16 {
+        vm.write_u16(char_code_ea, special)
+        vm.write_u32(char_num_ea, 1u32)
+        return ps3_core.CELL_OK
+    }
+
+    // Symbols (0x2D..=0x38)
+    let sym = k2c_symbol_us(rawcode, shift)
+    if sym != 0u16 {
+        vm.write_u16(char_code_ea, sym)
+        vm.write_u32(char_num_ea, 1u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_key2_char_set_mode(mut rt: MiscRuntime, handle: u32, mode: i32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= MAX_K2C_HANDLES || !rt.k2c_slots[idx].in_use {
+        return CELL_K2C_ERROR_INVALID_HANDLE
+    }
+    rt.k2c_slots[idx].mode = mode
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_key2_char_get_mode(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, handle: u32, mode_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= MAX_K2C_HANDLES || !rt.k2c_slots[idx].in_use {
+        return CELL_K2C_ERROR_INVALID_HANDLE
+    }
+    if mode_ea == 0u32 { return CELL_K2C_ERROR_INVALID_PARAMETER }
+    vm.write_u32(mode_ea, i32_to_u32_bits(rt.k2c_slots[idx].mode))
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellLicenseArea (SCEE / Europe = 3 for BCES00220)
+// ============================================================================
+
+pub fn MiscRuntime.set_license_area(mut rt: MiscRuntime, area_code: i32) {
+    rt.license_area = area_code
+}
+
+pub fn MiscRuntime.cell_license_area_check(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, area_code_ea: u32) -> i32 {
+    if area_code_ea == 0u32 { return CELL_LICENSE_AREA_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(area_code_ea, i32_to_u32_bits(rt.license_area))
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_license_area_get_area_code(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, area_code_ea: u32) -> i32 {
+    if area_code_ea == 0u32 { return CELL_LICENSE_AREA_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(area_code_ea, i32_to_u32_bits(rt.license_area))
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_license_area_is_valid(_rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _area_code: i32, is_valid_ea: u32) -> i32 {
+    if is_valid_ea == 0u32 { return CELL_LICENSE_AREA_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(is_valid_ea, 1u32)
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellOskDialog (Auto-Completing UTF-16 BE Dialog + Event Queue)
+// ============================================================================
+
+pub fn MiscRuntime.cell_osk_dialog_set_default_response(mut rt: MiscRuntime, text: str) {
+    rt.osk_default_response = truncate_str(text, CELL_OSK_MAX_TEXT_LENGTH)
+}
+
+pub fn MiscRuntime.drain_osk_events(mut rt: MiscRuntime) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(rt.osk_events.len())
+    for i in 0u64..rt.osk_events.len() {
+        out.push(rt.osk_events[i])
+    }
+    rt.osk_events.clear()
+    out
+}
+
+pub fn MiscRuntime.cell_osk_dialog_init(mut rt: MiscRuntime, _container: u32) -> i32 {
+    if rt.osk_initialized { return CELL_OSK_ERROR_ALREADY_INITIALIZED }
+    rt.osk_initialized = true
+    rt.osk_loaded = false
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_osk_dialog_end(mut rt: MiscRuntime) -> i32 {
+    if !rt.osk_initialized { return CELL_OSK_ERROR_NOT_INITIALIZED }
+    rt.osk_initialized = false
+    rt.osk_loaded = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_osk_dialog_load_async(mut rt: MiscRuntime, vm: ps3_vm.GuestVm, _container: u32, _param_ea: u32, input_field_ea: u32) -> i32 {
+    if !rt.osk_initialized { return CELL_OSK_ERROR_NOT_INITIALIZED }
+    if rt.osk_loaded { return CELL_OSK_ERROR_DIALOG_ALREADY_LOADED }
+    rt.osk_loaded = true
+    // CellOskDialogInputFieldInfo: message@0, init_text@4, limit_length@8
+    let init_ea = if input_field_ea != 0u32 { vm.read_u32(input_field_ea + 4u32) } else { 0u32 }
+    if rt.osk_default_response != "" {
+        rt.osk_result_utf16 = ascii_to_utf16(rt.osk_default_response, CELL_OSK_MAX_TEXT_LENGTH)
+    } else if init_ea != 0u32 {
+        rt.osk_result_utf16 = read_utf16_be(vm, init_ea, CELL_OSK_MAX_TEXT_LENGTH)
+    } else {
+        rt.osk_result_utf16 = []
+    }
+    // Auto-complete immediately so headless/native runs never block waiting for keyboard UI.
+    rt.osk_events.push(CELL_SYSUTIL_OSKDIALOG_LOADED)
+    rt.osk_events.push(CELL_SYSUTIL_OSKDIALOG_FINISHED)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+priv fn osk_write_result(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, result_ea: u32, empty_no_input: bool) {
+    if result_ea == 0u32 { return }
+    let len = rt.osk_result_utf16.len()
+    let code = if empty_no_input && len == 0u64 {
+        CELL_OSK_DIALOG_INPUT_FIELD_RESULT_NO_INPUT_TEXT
+    } else {
+        CELL_OSK_DIALOG_INPUT_FIELD_RESULT_OK
+    }
+    // CellOskDialogCallbackReturnParam: result@0, numCharsResultString@4, pResultString@8
+    vm.write_u32(result_ea + 0u32, i32_to_u32_bits(code))
+    vm.write_u32(result_ea + 4u32, len.to_u32())
+    let str_ea = vm.read_u32(result_ea + 8u32)
+    if str_ea != 0u32 && len > 0u64 {
+        write_utf16_be_nul(mut vm, str_ea, rt.osk_result_utf16.view_of())
+    }
+}
+
+pub fn MiscRuntime.cell_osk_dialog_unload_async(mut rt: MiscRuntime, mut vm: ps3_vm.GuestVm, result_ea: u32) -> i32 {
+    if !rt.osk_initialized { return CELL_OSK_ERROR_NOT_INITIALIZED }
+    if !rt.osk_loaded { return CELL_OSK_ERROR_DIALOG_NOT_LOADED }
+    osk_write_result(rt, mut vm, result_ea, false)
+    rt.osk_loaded = false
+    rt.osk_events.push(CELL_SYSUTIL_OSKDIALOG_UNLOADED)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_osk_dialog_get_input_text(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, result_ea: u32) -> i32 {
+    if !rt.osk_initialized { return CELL_OSK_ERROR_NOT_INITIALIZED }
+    if result_ea == 0u32 { return CELL_OSK_ERROR_INVALID_PARAMETER }
+    osk_write_result(rt, mut vm, result_ea, true)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_osk_dialog_get_size(_rt: MiscRuntime, mut vm: ps3_vm.GuestVm, width_ea: u32, height_ea: u32) -> i32 {
+    if width_ea == 0u32 || height_ea == 0u32 { return CELL_OSK_ERROR_INVALID_PARAMETER }
+    vm.write_u32(width_ea, 640u32)
+    vm.write_u32(height_ea, 240u32)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_osk_dialog_abort(mut rt: MiscRuntime) -> i32 {
+    if !rt.osk_loaded { return CELL_OSK_ERROR_DIALOG_NOT_LOADED }
+    rt.osk_loaded = false
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_osk_dialog_set_initial_input_device(_rt: MiscRuntime, _dev: u32) -> i32 { ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_osk_dialog_set_initial_key_layout(_rt: MiscRuntime, _layout: u32) -> i32 { ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_osk_dialog_set_layout_mode(mut rt: MiscRuntime, mode: u32) -> i32 {
+    rt.osk_layout_mode = mode
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_osk_dialog_set_separate_window_option(_rt: MiscRuntime, _opt: u32) -> i32 { ps3_core.CELL_OK }
+
+// ============================================================================
+// cellAvconfExt
+// ============================================================================
+
+pub fn MiscRuntime.cell_audio_out_get_sound_availability(_rt: MiscRuntime, _audio_out: u32, coding_type: u32, fs: u32, _option: u32) -> i32 {
+    if coding_type == CELL_AUDIO_OUT_CODING_TYPE_LPCM.to_u32() {
+        return if (fs & CELL_AUDIO_OUT_FS_48KHZ) != 0u32 { 6 } else { 2 }
+    }
+    if coding_type == CELL_AUDIO_OUT_CODING_TYPE_AC3.to_u32() || coding_type == CELL_AUDIO_OUT_CODING_TYPE_DTS.to_u32() {
+        return 6
+    }
+    0
+}
+
+pub fn MiscRuntime.cell_audio_out_get_sound_availability2(_rt: MiscRuntime, _audio_out: u32, coding_type: u32, fs: u32, ch: u32, _option: u32) -> i32 {
+    if coding_type == CELL_AUDIO_OUT_CODING_TYPE_LPCM.to_u32() && (fs & CELL_AUDIO_OUT_FS_48KHZ) != 0u32 {
+        if ch == 2u32 || ch == 6u32 || ch == 8u32 { return 1 }
+    }
+    0
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_audio_out_get_device_info(_rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _audio_out: u32, _dev_idx: u32, info_ea: u32) -> i32 {
+    if info_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    // CellAudioOutDeviceInfo: portType@0, count@1, state@2, reserved[3]@3, availableModes[16]@6
+    vm.memset(info_ea, 0u8, 70u64)
+    vm.write_u8(info_ea + 0u32, 0u8) // HDMI
+    vm.write_u8(info_ea + 1u32, 3u8) // 3 modes (2/6/8 ch LPCM 48kHz)
+    vm.write_u8(info_ea + 2u32, 2u8) // connected
+    let chs: [u8; 3] = [CELL_AUDIO_OUT_CHNUM_2, CELL_AUDIO_OUT_CHNUM_6, CELL_AUDIO_OUT_CHNUM_8]
+    for i in 0u32..3u32 {
+        let base = info_ea + 6u32 + i * 4u32
+        vm.write_u8(base + 0u32, CELL_AUDIO_OUT_CODING_TYPE_LPCM)
+        vm.write_u8(base + 1u32, chs[i.to_u64()])
+        vm.write_u8(base + 2u32, CELL_AUDIO_OUT_FS_48KHZ.to_u8())
+        vm.write_u8(base + 3u32, 0u8)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_audio_out_get_configuration(_rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _audio_out: u32, config_ea: u32, _opt_ea: u32, _opt_size: u32) -> i32 {
+    if config_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.memset(config_ea, 0u8, 16u64)
+    vm.write_u8(config_ea + 0u32, CELL_AUDIO_OUT_CHNUM_2)
+    vm.write_u8(config_ea + 1u32, CELL_AUDIO_OUT_CODING_TYPE_LPCM)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_audio_out_get_state(_rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _audio_out: u32, _dev_idx: u32, state_ea: u32) -> i32 {
+    if state_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.memset(state_ea, 0u8, 16u64)
+    vm.write_u8(state_ea + 0u32, 0u8) // ENABLED
+    vm.write_u8(state_ea + 1u32, CELL_AUDIO_OUT_CODING_TYPE_LPCM)
+    vm.write_u8(state_ea + 8u32, CELL_AUDIO_OUT_CODING_TYPE_LPCM)
+    vm.write_u8(state_ea + 9u32, CELL_AUDIO_OUT_CHNUM_2)
+    vm.write_u8(state_ea + 10u32, CELL_AUDIO_OUT_FS_48KHZ.to_u8())
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_audio_out_set_copy_control(mut rt: MiscRuntime, _audio_out: u32, control: u32) -> i32 {
+    rt.audio_copy_control = control
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_audio_out_get_number_of_device(_rt: MiscRuntime, _audio_out: u32) -> i32 { 1 }
+pub fn MiscRuntime.cell_audio_out_configure(_rt: MiscRuntime, _audio_out: u32, _cfg_ea: u32, _opt_ea: u32, _wait: u32) -> i32 { 0 }
+
+pub fn MiscRuntime.cell_video_out_get_gamma(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _video_out: u32, gamma_ea: u32) -> i32 {
+    if gamma_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    vm.write_f32(gamma_ea, rt.video_gamma)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_video_out_set_gamma(mut rt: MiscRuntime, _video_out: u32, gamma: f32) -> i32 {
+    rt.video_gamma = gamma
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellBGDL
+// ============================================================================
+
+pub fn MiscRuntime.cell_bgdl_init(mut rt: MiscRuntime) -> i32 {
+    if rt.bgdl_initialized { return CELL_BGDL_ERROR_ALREADY_INITIALIZED }
+    rt.bgdl_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_bgdl_term(mut rt: MiscRuntime) -> i32 { rt.bgdl_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_bgdl_get_info(rt: MiscRuntime, _id: u32, _info_ea: u32) -> i32 {
+    if !rt.bgdl_initialized { return CELL_BGDL_ERROR_NOT_INITIALIZED }
+    CELL_BGDL_ERROR_NOT_FOUND
+}
+pub fn MiscRuntime.cell_bgdl_get_list(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _list_ea: u32, _max_entries: u32, num_entries_ea: u32) -> i32 {
+    if !rt.bgdl_initialized { return CELL_BGDL_ERROR_NOT_INITIALIZED }
+    if num_entries_ea == 0u32 { return CELL_BGDL_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(num_entries_ea, 0u32)
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_bgdl_start_download(rt: MiscRuntime, _url_ea: u32, _cid_ea: u32, _id_ea: u32) -> i32 {
+    if !rt.bgdl_initialized { return CELL_BGDL_ERROR_NOT_INITIALIZED }
+    CELL_BGDL_ERROR_BUSY
+}
+pub fn MiscRuntime.cell_bgdl_pause_download(rt: MiscRuntime, _id: u32) -> i32 {
+    if !rt.bgdl_initialized { return CELL_BGDL_ERROR_NOT_INITIALIZED }
+    CELL_BGDL_ERROR_NOT_FOUND
+}
+pub fn MiscRuntime.cell_bgdl_resume_download(rt: MiscRuntime, _id: u32) -> i32 {
+    if !rt.bgdl_initialized { return CELL_BGDL_ERROR_NOT_INITIALIZED }
+    CELL_BGDL_ERROR_NOT_FOUND
+}
+pub fn MiscRuntime.cell_bgdl_cancel_download(rt: MiscRuntime, _id: u32) -> i32 {
+    if !rt.bgdl_initialized { return CELL_BGDL_ERROR_NOT_INITIALIZED }
+    CELL_BGDL_ERROR_NOT_FOUND
+}
+
+// ============================================================================
+// cellGameExec
+// ============================================================================
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_game_set_exit_param(mut rt: MiscRuntime, vm: ps3_vm.GuestVm, param_ea: u32) -> i32 {
+    if param_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    rt.exit_param = GameExecBootParam {
+        valid: true,
+        game_type: vm.read_u32(param_ea + 0u32),
+        title_id: vm.read_cstr(param_ea + 4u32, 16u64),
+        dir_name: vm.read_cstr(param_ea + 20u32, 32u64),
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_game_get_exit_param(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, param_ea: u32) -> i32 {
+    if param_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    if !rt.exit_param.valid { return ps3_core.CELL_ENOENT }
+    vm.write_u32(param_ea + 0u32, rt.exit_param.game_type)
+    write_fixed_cstr(mut vm, param_ea + 4u32, rt.exit_param.title_id, 16u64)
+    write_fixed_cstr(mut vm, param_ea + 20u32, rt.exit_param.dir_name, 32u64)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_game_exit_to_shelf(mut rt: MiscRuntime) {
+    rt.exit_requested = true
+}
+
+pub fn MiscRuntime.cell_game_get_boot_game_info(_rt: MiscRuntime, mut vm: ps3_vm.GuestVm, type_ea: u32, dir_name_ea: u32, exec_data_ea: u32) -> i32 {
+    if type_ea != 0u32 { vm.write_u32(type_ea, CELL_GAME_GAMETYPE_DISC) }
+    if dir_name_ea != 0u32 { vm.memset(dir_name_ea, 0u8, 32u64) }
+    if exec_data_ea != 0u32 { vm.write_u32(exec_data_ea, 0u32) }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellGameRecording
+// ============================================================================
+
+pub fn MiscRuntime.cell_game_recording_init(mut rt: MiscRuntime, _param_ea: u32) -> i32 {
+    if rt.rec_initialized { return CELL_GAME_REC_ERROR_ALREADY_INITIALIZED }
+    rt.rec_initialized = true
+    rt.rec_active = false
+    rt.rec_paused = false
+    rt.rec_duration = 0.0f32
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_game_recording_end(mut rt: MiscRuntime) -> i32 { rt.rec_initialized = false; rt.rec_active = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_game_recording_start(mut rt: MiscRuntime) -> i32 {
+    if !rt.rec_initialized { return CELL_GAME_REC_ERROR_NOT_INITIALIZED }
+    rt.rec_active = true
+    CELL_GAME_REC_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_game_recording_stop(mut rt: MiscRuntime) -> i32 { rt.rec_active = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_game_recording_pause(mut rt: MiscRuntime) -> i32 { rt.rec_paused = true; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_game_recording_resume(mut rt: MiscRuntime) -> i32 { rt.rec_paused = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_game_recording_is_recording(rt: MiscRuntime) -> i32 { if rt.rec_active { 1 } else { 0 } }
+pub fn MiscRuntime.cell_game_recording_get_duration(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, dur_ea: u32) -> i32 {
+    if dur_ea != 0u32 { vm.write_f32(dur_ea, rt.rec_duration) }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellImeJp (UTF-16 BE passthrough)
+// ============================================================================
+
+pub fn MiscRuntime.cell_ime_jp_open(mut rt: MiscRuntime, mut vm: ps3_vm.GuestVm, config_ea: u32, handle_ea: u32) -> i32 {
+    if handle_ea == 0u32 { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..IMEJP_MAX_HANDLES {
+        if !rt.imejp_slots[i].in_use {
+            let mode = if config_ea != 0u32 { vm.read_u32(config_ea) } else { CELL_IMEJP_INPUT_MODE_HIRAGANA }
+            rt.imejp_slots[i] = ImeJpSlot { in_use: true, input_mode: mode, input: [] }
+            vm.write_u32(handle_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_IMEJP_ERROR_OUT_OF_MEMORY
+}
+
+pub fn MiscRuntime.cell_ime_jp_close(mut rt: MiscRuntime, handle: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    rt.imejp_slots[idx] = ImeJpSlot.empty()
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_ime_jp_reset(mut rt: MiscRuntime, handle: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    rt.imejp_slots[idx].input.clear()
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_ime_jp_set_input_mode(mut rt: MiscRuntime, handle: u32, mode: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    rt.imejp_slots[idx].input_mode = mode
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_ime_jp_get_input_mode(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, handle: u32, mode_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use || mode_ea == 0u32 { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(mode_ea, rt.imejp_slots[idx].input_mode)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_ime_jp_add_char(mut rt: MiscRuntime, handle: u32, ch: u16) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    if rt.imejp_slots[idx].input.len() >= CELL_IMEJP_MAX_INPUT_LENGTH - 1u64 { return CELL_IMEJP_ERROR_OUT_OF_MEMORY }
+    rt.imejp_slots[idx].input.push(ch)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_ime_jp_backspace(mut rt: MiscRuntime, handle: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    if rt.imejp_slots[idx].input.len() > 0u64 {
+        let _ = (try rt.imejp_slots[idx].input.pop()).ok()
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_ime_jp_confirm(rt: MiscRuntime, handle: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use { return CELL_IMEJP_ERROR_INVALID_ARGUMENT }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn MiscRuntime.cell_ime_jp_get_input_string(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, handle: u32, str_ea: u32, len_ea: u32) -> i32 {
+    let idx = handle.to_u64()
+    if idx >= IMEJP_MAX_HANDLES || !rt.imejp_slots[idx].in_use || str_ea == 0u32 || len_ea == 0u32 {
+        return CELL_IMEJP_ERROR_INVALID_ARGUMENT
+    }
+    let cap = vm.read_u32(len_ea).to_u64()
+    let avail = rt.imejp_slots[idx].input.len()
+    let n = if avail < cap { avail } else { cap }
+    for i in 0u64..n {
+        vm.write_u16(str_ea + (i * 2u64).to_u32(), rt.imejp_slots[idx].input[i])
+    }
+    vm.write_u32(len_ea, n.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_ime_jp_get_converted_string(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, handle: u32, str_ea: u32, len_ea: u32) -> i32 {
+    rt.cell_ime_jp_get_input_string(mut vm, handle, str_ea, len_ea)
+}
+
+// ============================================================================
+// cellOvis
+// ============================================================================
+
+pub fn MiscRuntime.cell_ovis_init(mut rt: MiscRuntime) -> i32 {
+    if rt.ovis_initialized { return CELL_OVIS_ERROR_ALREADY_INITIALIZED }
+    rt.ovis_initialized = true
+    rt.ovis_next_handle = 1u32
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_ovis_term(mut rt: MiscRuntime) -> i32 { rt.ovis_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_ovis_get_overlay_table_size(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _path_ea: u32, size_ea: u32) -> i32 {
+    if !rt.ovis_initialized { return CELL_OVIS_ERROR_NOT_INITIALIZED }
+    if size_ea == 0u32 { return CELL_OVIS_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(size_ea, 0u32)
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_ovis_create_overlay(mut rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _table_ea: u32, _table_size: u32, handle_ea: u32) -> i32 {
+    if !rt.ovis_initialized { return CELL_OVIS_ERROR_NOT_INITIALIZED }
+    if handle_ea == 0u32 { return CELL_OVIS_ERROR_INVALID_ARGUMENT }
+    let h = rt.ovis_next_handle
+    rt.ovis_next_handle = h + 1u32
+    vm.write_u32(handle_ea, h)
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_ovis_destroy_overlay(rt: MiscRuntime, _handle: u32) -> i32 {
+    if !rt.ovis_initialized { return CELL_OVIS_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_ovis_invalidate_overlay(rt: MiscRuntime, _handle: u32) -> i32 {
+    if !rt.ovis_initialized { return CELL_OVIS_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellRemotePlay & cellSubdisplay
+// ============================================================================
+
+pub fn MiscRuntime.cell_remote_play_init(mut rt: MiscRuntime) -> i32 {
+    if rt.remote_play_initialized { return CELL_REMOTE_PLAY_ERROR_ALREADY_INITIALIZED }
+    rt.remote_play_initialized = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_remote_play_end(mut rt: MiscRuntime) -> i32 { rt.remote_play_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_remote_play_is_available(rt: MiscRuntime) -> i32 {
+    if !rt.remote_play_initialized { return CELL_REMOTE_PLAY_ERROR_NOT_INITIALIZED }
+    0
+}
+pub fn MiscRuntime.cell_remote_play_get_status(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, status_ea: u32) -> i32 {
+    if !rt.remote_play_initialized { return CELL_REMOTE_PLAY_ERROR_NOT_INITIALIZED }
+    if status_ea == 0u32 { return CELL_REMOTE_PLAY_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(status_ea, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_subdisplay_init(mut rt: MiscRuntime, _cfg_ea: u32) -> i32 {
+    if rt.subdisplay_initialized { return CELL_SUBDISPLAY_ERROR_ALREADY_INITIALIZED }
+    rt.subdisplay_initialized = true
+    rt.subdisplay_started = false
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_subdisplay_end(mut rt: MiscRuntime) -> i32 {
+    rt.subdisplay_initialized = false
+    rt.subdisplay_started = false
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_subdisplay_start(mut rt: MiscRuntime) -> i32 {
+    if !rt.subdisplay_initialized { return CELL_SUBDISPLAY_ERROR_NOT_INITIALIZED }
+    rt.subdisplay_started = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_subdisplay_stop(mut rt: MiscRuntime) -> i32 {
+    if !rt.subdisplay_initialized { return CELL_SUBDISPLAY_ERROR_NOT_INITIALIZED }
+    rt.subdisplay_started = false
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_subdisplay_get_required_memory(_rt: MiscRuntime, mut vm: ps3_vm.GuestVm, size_ea: u32) -> i32 {
+    if size_ea == 0u32 { return CELL_SUBDISPLAY_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(size_ea, 1048576u32) // 1 MB
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_subdisplay_get_touch_data(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, data_ea: u32) -> i32 {
+    if !rt.subdisplay_initialized { return CELL_SUBDISPLAY_ERROR_NOT_INITIALIZED }
+    if data_ea == 0u32 { return CELL_SUBDISPLAY_ERROR_INVALID_ARGUMENT }
+    vm.memset(data_ea, 0u8, 36u64)
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_subdisplay_is_connected(rt: MiscRuntime) -> i32 {
+    if !rt.subdisplay_initialized { return CELL_SUBDISPLAY_ERROR_NOT_INITIALIZED }
+    0
+}
+
+// ============================================================================
+// cellScreenshot
+// ============================================================================
+
+pub fn MiscRuntime.cell_screenshot_enable(mut rt: MiscRuntime) -> i32 { rt.screenshot_enabled = true; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_screenshot_disable(mut rt: MiscRuntime) -> i32 { rt.screenshot_enabled = false; ps3_core.CELL_OK }
+@overflow(wrap)
+pub fn MiscRuntime.cell_screenshot_set_parameter(mut rt: MiscRuntime, vm: ps3_vm.GuestVm, param_ea: u32) -> i32 {
+    if param_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    rt.screenshot_photo_title = vm.read_cstr(param_ea + 0u32, 64u64)
+    rt.screenshot_game_title = vm.read_cstr(param_ea + 64u32, 64u64)
+    rt.screenshot_game_comment = vm.read_cstr(param_ea + 128u32, 256u64)
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_screenshot_set_overlay_image(mut rt: MiscRuntime, src_dir: str, src_file: str, offset_x: i32, offset_y: i32) -> i32 {
+    let entry = ScreenshotOverlay { src_dir: src_dir.clone(), src_file: src_file.clone(), offset_x, offset_y }
+    if rt.screenshot_overlays.len() < CELL_SCREENSHOT_MAX_OVERLAY {
+        rt.screenshot_overlays.push(move entry)
+    } else {
+        rt.screenshot_overlays[0] = move entry
+    }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellMusicDecode, cellMusicDecode2, cellMusicExport
+// ============================================================================
+
+pub fn MiscRuntime.cell_music_decode_init(mut rt: MiscRuntime, _cb_ea: u32, _arg_ea: u32) -> i32 {
+    if rt.music_dec_initialized { return CELL_MUSIC_DECODE_ERROR_ALREADY_INITIALIZED }
+    rt.music_dec_initialized = true
+    rt.music_dec_status = CELL_MUSIC_DECODE_STATUS_DORMANT
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode_finish(mut rt: MiscRuntime) -> i32 {
+    rt.music_dec_initialized = false
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode_set_decode_command(rt: MiscRuntime, _cmd: i32) -> i32 {
+    if !rt.music_dec_initialized { return CELL_MUSIC_DECODE_ERROR_NOT_INITIALIZED }
+    CELL_MUSIC_DECODE_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_music_decode_get_decode_status(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, status_ea: u32) -> i32 {
+    if !rt.music_dec_initialized { return CELL_MUSIC_DECODE_ERROR_NOT_INITIALIZED }
+    if status_ea == 0u32 { return CELL_MUSIC_DECODE_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(status_ea, i32_to_u32_bits(rt.music_dec_status))
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode_read(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _buf_ea: u32, size_ea: u32) -> i32 {
+    if !rt.music_dec_initialized { return CELL_MUSIC_DECODE_ERROR_NOT_INITIALIZED }
+    if size_ea != 0u32 { vm.write_u32(size_ea, 0u32) }
+    CELL_MUSIC_DECODE_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_music_decode_set_selection_context(mut rt: MiscRuntime, vm: ps3_vm.GuestVm, ctx_ea: u32, size: u64) -> i32 {
+    if !rt.music_dec_initialized { return CELL_MUSIC_DECODE_ERROR_NOT_INITIALIZED }
+    if ctx_ea != 0u32 { rt.music_dec_ctx = vm.read_bytes(ctx_ea, size) }
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode_get_selection_context(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, ctx_ea: u32) -> i32 {
+    if !rt.music_dec_initialized { return CELL_MUSIC_DECODE_ERROR_NOT_INITIALIZED }
+    if ctx_ea != 0u32 && rt.music_dec_ctx.len() > 0u64 {
+        vm.write_bytes(ctx_ea, rt.music_dec_ctx.view_of())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_music_decode2_init(mut rt: MiscRuntime, _cb_ea: u32, _arg_ea: u32) -> i32 {
+    if rt.music_dec2_initialized { return CELL_MUSIC_DECODE2_ERROR_ALREADY_INITIALIZED }
+    rt.music_dec2_initialized = true
+    rt.music_dec2_status = CELL_MUSIC_DECODE_STATUS_DORMANT
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode2_finalize(mut rt: MiscRuntime) -> i32 {
+    rt.music_dec2_initialized = false
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode2_set_decode_command(rt: MiscRuntime, _cmd: i32) -> i32 {
+    if !rt.music_dec2_initialized { return CELL_MUSIC_DECODE2_ERROR_NOT_INITIALIZED }
+    CELL_MUSIC_DECODE2_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_music_decode2_get_decode_status(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, status_ea: u32) -> i32 {
+    if !rt.music_dec2_initialized { return CELL_MUSIC_DECODE2_ERROR_NOT_INITIALIZED }
+    if status_ea == 0u32 { return CELL_MUSIC_DECODE2_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(status_ea, i32_to_u32_bits(rt.music_dec2_status))
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode2_read(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, _buf_ea: u32, size_ea: u32) -> i32 {
+    if !rt.music_dec2_initialized { return CELL_MUSIC_DECODE2_ERROR_NOT_INITIALIZED }
+    if size_ea != 0u32 { vm.write_u32(size_ea, 0u32) }
+    CELL_MUSIC_DECODE2_ERROR_NOT_SUPPORTED
+}
+@overflow(wrap)
+pub fn MiscRuntime.cell_music_decode2_get_info(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, info_ea: u32) -> i32 {
+    if !rt.music_dec2_initialized { return CELL_MUSIC_DECODE2_ERROR_NOT_INITIALIZED }
+    if info_ea == 0u32 { return CELL_MUSIC_DECODE2_ERROR_INVALID_ARGUMENT }
+    vm.memset(info_ea, 0u8, 32u64)
+    vm.write_u32(info_ea + 0u32, 48000u32)
+    vm.write_u32(info_ea + 4u32, 2u32)
+    vm.write_u32(info_ea + 8u32, 16u32)
+    CELL_MUSIC_DECODE2_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_music_decode2_set_selection_context(mut rt: MiscRuntime, vm: ps3_vm.GuestVm, ctx_ea: u32, size: u64) -> i32 {
+    if !rt.music_dec2_initialized { return CELL_MUSIC_DECODE2_ERROR_NOT_INITIALIZED }
+    if ctx_ea != 0u32 { rt.music_dec2_ctx = vm.read_bytes(ctx_ea, size) }
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_decode2_get_selection_context(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, ctx_ea: u32) -> i32 {
+    if !rt.music_dec2_initialized { return CELL_MUSIC_DECODE2_ERROR_NOT_INITIALIZED }
+    if ctx_ea != 0u32 && rt.music_dec2_ctx.len() > 0u64 {
+        vm.write_bytes(ctx_ea, rt.music_dec2_ctx.view_of())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_music_export_init(mut rt: MiscRuntime) -> i32 {
+    if rt.music_exp_initialized { return CELL_MUSIC_EXPORT_ERROR_ALREADY_INITIALIZED }
+    rt.music_exp_initialized = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_music_export_end(mut rt: MiscRuntime) -> i32 { rt.music_exp_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_music_export_start(rt: MiscRuntime, _param_ea: u32, _cb_ea: u32, _arg_ea: u32) -> i32 {
+    if !rt.music_exp_initialized { return CELL_MUSIC_EXPORT_ERROR_NOT_INITIALIZED }
+    CELL_MUSIC_EXPORT_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_music_export_get_progress(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, progress_ea: u32) -> i32 {
+    if !rt.music_exp_initialized { return CELL_MUSIC_EXPORT_ERROR_NOT_INITIALIZED }
+    if progress_ea == 0u32 { return CELL_MUSIC_EXPORT_ERROR_INVALID_ARGUMENT }
+    vm.write_f32(progress_ea, 0.0f32)
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellPhotoExport, cellPhotoImport, cellPrint, cellVideoExport, cellVideoUpload
+// ============================================================================
+
+pub fn MiscRuntime.cell_photo_export_init(mut rt: MiscRuntime) -> i32 {
+    if rt.photo_exp_initialized { return CELL_PHOTO_EXPORT_ERROR_ALREADY_INITIALIZED }
+    rt.photo_exp_initialized = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_photo_export_end(mut rt: MiscRuntime) -> i32 { rt.photo_exp_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_photo_export_start(rt: MiscRuntime, _param_ea: u32, _cb_ea: u32, _arg_ea: u32) -> i32 {
+    if !rt.photo_exp_initialized { return CELL_PHOTO_EXPORT_ERROR_NOT_INITIALIZED }
+    CELL_PHOTO_EXPORT_ERROR_NOT_SUPPORTED
+}
+
+pub fn MiscRuntime.cell_photo_import_init(mut rt: MiscRuntime) -> i32 {
+    if rt.photo_imp_initialized { return CELL_PHOTO_IMPORT_ERROR_ALREADY_INITIALIZED }
+    rt.photo_imp_initialized = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_photo_import_end(mut rt: MiscRuntime) -> i32 { rt.photo_imp_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_photo_import_start(rt: MiscRuntime, _cb_ea: u32, _arg_ea: u32) -> i32 {
+    if !rt.photo_imp_initialized { return CELL_PHOTO_IMPORT_ERROR_NOT_INITIALIZED }
+    CELL_PHOTO_IMPORT_ERROR_NOT_SUPPORTED
+}
+
+pub fn MiscRuntime.cell_print_init(mut rt: MiscRuntime) -> i32 {
+    if rt.print_initialized { return CELL_PRINT_ERROR_ALREADY_INITIALIZED }
+    rt.print_initialized = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_print_end(mut rt: MiscRuntime) -> i32 { rt.print_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_print_get_printer_count(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, count_ea: u32) -> i32 {
+    if !rt.print_initialized { return CELL_PRINT_ERROR_NOT_INITIALIZED }
+    if count_ea == 0u32 { return CELL_PRINT_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(count_ea, 0u32)
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_video_export_init(mut rt: MiscRuntime) -> i32 {
+    if rt.video_exp_initialized { return CELL_VIDEO_EXPORT_ERROR_ALREADY_INITIALIZED }
+    rt.video_exp_initialized = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_video_export_end(mut rt: MiscRuntime) -> i32 { rt.video_exp_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_video_export_start(rt: MiscRuntime, _param_ea: u32, _cb_ea: u32, _arg_ea: u32) -> i32 {
+    if !rt.video_exp_initialized { return CELL_VIDEO_EXPORT_ERROR_NOT_INITIALIZED }
+    CELL_VIDEO_EXPORT_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_video_export_abort(_rt: MiscRuntime) -> i32 { ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_video_export_get_progress(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, progress_ea: u32) -> i32 {
+    if !rt.video_exp_initialized { return CELL_VIDEO_EXPORT_ERROR_NOT_INITIALIZED }
+    if progress_ea != 0u32 { vm.write_f32(progress_ea, 0.0f32) }
+    ps3_core.CELL_OK
+}
+
+pub fn MiscRuntime.cell_video_upload_init(mut rt: MiscRuntime) -> i32 {
+    if rt.video_up_initialized { return CELL_VIDEO_UPLOAD_ERROR_ALREADY_INITIALIZED }
+    rt.video_up_initialized = true
+    ps3_core.CELL_OK
+}
+pub fn MiscRuntime.cell_video_upload_term(mut rt: MiscRuntime) -> i32 { rt.video_up_initialized = false; ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_video_upload_start(rt: MiscRuntime, _param_ea: u32, _cb_ea: u32, _arg_ea: u32) -> i32 {
+    if !rt.video_up_initialized { return CELL_VIDEO_UPLOAD_ERROR_NOT_INITIALIZED }
+    CELL_VIDEO_UPLOAD_ERROR_NOT_SUPPORTED
+}
+pub fn MiscRuntime.cell_video_upload_cancel(_rt: MiscRuntime) -> i32 { ps3_core.CELL_OK }
+pub fn MiscRuntime.cell_video_upload_get_status(rt: MiscRuntime, mut vm: ps3_vm.GuestVm, status_ea: u32) -> i32 {
+    if !rt.video_up_initialized { return CELL_VIDEO_UPLOAD_ERROR_NOT_INITIALIZED }
+    if status_ea != 0u32 { vm.write_u32(status_ea, 0u32) }
+    ps3_core.CELL_OK
+}

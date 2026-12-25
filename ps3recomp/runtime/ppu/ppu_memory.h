@@ -139,9 +139,17 @@ void        spu_coh_notify_write(uint32_t addr);
 }
 #endif
 
+#ifndef PPU_MEM_UNLIKELY
+#if defined(__clang__) || defined(__GNUC__)
+#define PPU_MEM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define PPU_MEM_UNLIKELY(x) (x)
+#endif
+#endif
+
 #define VM_WRITE_COH(addr, src, n)                                            \
     do {                                                                      \
-        if (spu_coh_is_reserved((uint32_t)(addr))) {                          \
+        if (PPU_MEM_UNLIKELY(spu_coh_is_reserved((uint32_t)(addr)))) {        \
             spu_lockline_lock();                                              \
             memcpy(vm_ptr8((uint32_t)(addr)), (src), (n));                    \
             spu_coh_notify_write((uint32_t)(addr));                           \
@@ -170,7 +178,7 @@ void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width);
 
 #define PS3_WW_CHECK(a, v, w)                                                 \
     do {                                                                      \
-        if ((a) >= g_ww_lo && (a) < g_ww_hi)                                  \
+        if (PPU_MEM_UNLIKELY(g_ww_hi && (a) >= g_ww_lo && (a) < g_ww_hi))     \
             ps3_ww_report_inline((uint32_t)(a), (uint64_t)(v), (w));          \
     } while (0)
 
@@ -192,7 +200,7 @@ static inline void vm_write32(uint32_t addr, uint32_t val)
     PS3_WW_CHECK(addr, val, 4);
     uint32_t raw = ps3_bswap32(val);
     VM_WRITE_COH(addr, &raw, sizeof(raw));
-    if (g_resv_store_active > 0) ppu_resv_break_store(addr);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(addr);
 }
 
 static inline void vm_write64(uint32_t addr, uint64_t val)
@@ -200,7 +208,7 @@ static inline void vm_write64(uint32_t addr, uint64_t val)
     PS3_WW_CHECK(addr, val, 8);
     uint64_t raw = ps3_bswap64(val);
     VM_WRITE_COH(addr, &raw, sizeof(raw));
-    if (g_resv_store_active > 0) ppu_resv_break_store(addr);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(addr);
 }
 
 static inline void vm_write_f32(uint32_t addr, float val)
@@ -254,7 +262,7 @@ static inline void vm_block_notify(uint32_t guest_dst, size_t len)
 
 static inline void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t len)
 {
-    if (vm_block_reserved(guest_dst, len)) {
+    if (PPU_MEM_UNLIKELY(vm_block_reserved(guest_dst, len))) {
         spu_lockline_lock();
         memcpy(vm_ptr8(guest_dst), host_src, len);
         vm_block_notify(guest_dst, len);
@@ -266,7 +274,7 @@ static inline void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t
 
 static inline void vm_memset(uint32_t guest_dst, int val, size_t len)
 {
-    if (vm_block_reserved(guest_dst, len)) {
+    if (PPU_MEM_UNLIKELY(vm_block_reserved(guest_dst, len))) {
         spu_lockline_lock();
         memset(vm_ptr8(guest_dst), val, len);
         vm_block_notify(guest_dst, len);

@@ -1,0 +1,311 @@
+namespace infamous_installer.manifest
+
+// Parser & model for `installer/infamous.toml`.
+
+pub struct KvPair {
+    pub key: str
+    pub value: str
+}
+
+pub struct Step {
+    pub id: str
+    pub title: str
+    pub run: Vec<str>
+    pub builtin: Option<str>
+    pub args: Vec<str>
+    pub for_each: Option<str>
+    pub cwd: Option<str>
+    pub env: Vec<KvPair>
+    pub mkdirs: Vec<str>
+    pub optional: bool
+    pub outputs: Vec<str>
+    pub note: Option<str>
+}
+
+pub struct Manifest {
+    pub game_title: str
+    pub title_ids: Vec<str>
+    pub eboot_sha256: Vec<str>
+    pub link_name: Option<str>
+
+    pub port: str
+    pub toolkit: str
+
+    pub py_min_major: u32
+    pub py_min_minor: u32
+    pub py_requirements: Vec<str>
+    pub py_packages: Vec<str>
+
+    pub gen_include: Vec<str>
+    pub gen_exclude: Vec<str>
+    pub full_patch_ok: Vec<str>
+    pub gen_loose: Vec<str>
+
+    pub steps: Vec<Step>
+
+    pub build_configure: Vec<str>
+    pub build_compile: Vec<str>
+    pub build_configure_unix: Vec<str>
+    pub build_compile_unix: Vec<str>
+    pub build_exe: str
+    pub build_exe_unix: str
+    pub build_log: str
+
+    pub launch_name: str
+    pub launch_cwd: str
+    pub launch_env: Vec<KvPair>
+    pub launch_stdout: Option<str>
+    pub launch_stderr: Option<str>
+
+    pub export_exclude: Vec<str>
+    pub export_keep: Vec<str>
+    pub export_forbid: Vec<str>
+
+    pub update_repo: Option<str>
+    pub update_branch: str
+    pub update_path: str
+    pub update_obsolete: Vec<str>
+}
+
+priv fn req_table(t: infamous_installer.toml.TomlTable, key: str) -> infamous_installer.toml.TomlTable fails { infamous_installer.util.InstallError } {
+    match t.get_view(key) {
+        .Some(.Table(sub)) => sub.clone(),
+        .Some(_) => fail infamous_installer.util.err("[$key] must be a table"),
+        .None => fail infamous_installer.util.err("missing [$key] section"),
+    }
+}
+
+priv fn opt_table(t: infamous_installer.toml.TomlTable, key: str) -> infamous_installer.toml.TomlTable fails { infamous_installer.util.InstallError } {
+    match t.get_view(key) {
+        .None => infamous_installer.toml.TomlTable.new(),
+        .Some(.Table(sub)) => sub.clone(),
+        .Some(_) => fail infamous_installer.util.err("[$key] must be a table"),
+    }
+}
+
+priv fn req_str(t: infamous_installer.toml.TomlTable, sect: str, key: str) -> str fails { infamous_installer.util.InstallError } {
+    match t.get_view(key) {
+        .Some(.Str(v)) => v.clone(),
+        .Some(_) => fail infamous_installer.util.err("$sect.$key must be a string"),
+        .None => fail infamous_installer.util.err("missing $sect.$key"),
+    }
+}
+
+priv fn opt_str(t: infamous_installer.toml.TomlTable, sect: str, key: str) -> Option<str> fails { infamous_installer.util.InstallError } {
+    match t.get_view(key) {
+        .None => .None,
+        .Some(.Str(v)) => .Some(v.clone()),
+        .Some(_) => fail infamous_installer.util.err("$sect.$key must be a string"),
+    }
+}
+
+priv fn opt_list(t: infamous_installer.toml.TomlTable, sect: str, key: str) -> Vec<str> fails { infamous_installer.util.InstallError } {
+    match t.get_view(key) {
+        .None => [],
+        .Some(.Arr(a)) => {
+            let out: Vec<str> = Vec.with_capacity(a.len())
+            for i in 0u64..a.len() {
+                match a[i] {
+                    .Str(s) => out.push(s.clone()),
+                    .Int(n) => out.push("$n"),
+                    _ => fail infamous_installer.util.err("$sect.$key must be a list of strings"),
+                }
+            }
+            out
+        }
+        .Some(_) => fail infamous_installer.util.err("$sect.$key must be a list"),
+    }
+}
+
+priv fn opt_env(t: infamous_installer.toml.TomlTable, sect: str) -> Vec<KvPair> fails { infamous_installer.util.InstallError } {
+    match t.get_view("env") {
+        .None => [],
+        .Some(.Table(e)) => {
+            let out: Vec<KvPair> = Vec.with_capacity(e.entries.len())
+            for i in 0u64..e.entries.len() {
+                let k = e.entries[i].key.clone()
+                let v = match e.entries[i].value {
+                    .Str(s) => s.clone(),
+                    .Int(n) => "$n",
+                    .Bool(b) => if b { "1" } else { "0" },
+                    _ => fail infamous_installer.util.err("$sect.env.$k must be a string"),
+                }
+                out.push(KvPair { key: k, value: v })
+            }
+            out
+        }
+        .Some(_) => fail infamous_installer.util.err("$sect.env must be an inline table"),
+    }
+}
+
+priv fn opt_bool(t: infamous_installer.toml.TomlTable, sect: str, key: str) -> bool fails { infamous_installer.util.InstallError } {
+    match t.get_view(key) {
+        .None => false,
+        .Some(.Bool(b)) => b,
+        .Some(_) => fail infamous_installer.util.err("$sect.$key must be true or false"),
+    }
+}
+
+priv fn is_valid_step_key(k: str) -> bool {
+    k == "id" || k == "title" || k == "run" || k == "builtin" || k == "args"
+        || k == "for_each" || k == "cwd" || k == "env" || k == "mkdirs"
+        || k == "optional" || k == "outputs" || k == "note"
+}
+
+pub fn Manifest.parse(src: str) -> Manifest fails { infamous_installer.util.InstallError } {
+    let root = infamous_installer.toml.parse(src) catch {
+        e => fail infamous_installer.util.err(e.display())
+    }
+    let game = req_table(root, "game")?
+    let layout = req_table(root, "layout")?
+    let python = req_table(root, "python")?
+    let generated = req_table(root, "generated")?
+    let build = req_table(root, "build")?
+    let launch = req_table(root, "launch")?
+    let export = opt_table(root, "export")?
+    let update = opt_table(root, "update")?
+
+    let py_min_s = opt_str(python, "python", "min_version")? ?? "3.10"
+    let py_parts = std.text.split(py_min_s, ".")
+    let py_min_major: u32 = if py_parts.len() > 0 {
+        (infamous_installer.util.parse_u64_radix(py_parts[0], 10u8) catch { _ => 3 }).to_u32()
+    } else {
+        3u32
+    }
+    let py_min_minor: u32 = if py_parts.len() > 1 {
+        (infamous_installer.util.parse_u64_radix(py_parts[1], 10u8) catch { _ => 10 }).to_u32()
+    } else {
+        10u32
+    }
+
+    let steps: Vec<Step> = []
+    match root.get_view("step") {
+        .None => {}
+        .Some(.Arr(arr)) => {
+            for i in 0u64..arr.len() {
+                let st_t = match arr[i] {
+                    .Table(t) => t.clone(),
+                    _ => fail infamous_installer.util.err("[[step]] #${i + 1} is not a table"),
+                }
+                let sect0 = "step #${i + 1}"
+                let id = req_str(st_t, sect0, "id")?
+                let sect = "step '$id'"
+                let run = opt_list(st_t, sect, "run")?
+                let builtin = opt_str(st_t, sect, "builtin")?
+                if (run.len() == 0) == (builtin is .None) {
+                    fail infamous_installer.util.err("$sect: give exactly one of `run` or `builtin`")
+                }
+                for ki in 0u64..st_t.entries.len() {
+                    let key = st_t.entries[ki].key
+                    if !is_valid_step_key(key) {
+                        fail infamous_installer.util.err("$sect: unknown key '$key'")
+                    }
+                }
+                for si in 0u64..steps.len() {
+                    if steps[si].id == id {
+                        fail infamous_installer.util.err("duplicate step id '$id'")
+                    }
+                }
+                steps.push(Step {
+                    id: id.clone(),
+                    title: opt_str(st_t, sect, "title")? ?? id.clone(),
+                    run,
+                    builtin,
+                    args: opt_list(st_t, sect, "args")?,
+                    for_each: opt_str(st_t, sect, "for_each")?,
+                    cwd: opt_str(st_t, sect, "cwd")?,
+                    env: opt_env(st_t, sect)?,
+                    mkdirs: opt_list(st_t, sect, "mkdirs")?,
+                    optional: opt_bool(st_t, sect, "optional")?,
+                    outputs: opt_list(st_t, sect, "outputs")?,
+                    note: opt_str(st_t, sect, "note")?,
+                })
+            }
+        }
+        .Some(_) => fail infamous_installer.util.err("`step` must be written as [[step]] tables"),
+    }
+
+    let raw_shas = opt_list(game, "game", "eboot_sha256")?
+    let eboot_sha256: Vec<str> = Vec.with_capacity(raw_shas.len())
+    for i in 0u64..raw_shas.len() {
+        eboot_sha256.push(infamous_installer.util.lower_ascii(raw_shas[i]))
+    }
+    let build_exe = req_str(build, "build", "exe")?
+    let build_exe_unix = opt_str(build, "build", "exe_unix")? ?? build_exe
+    let update_repo: Option<str> = match opt_str(update, "update", "repo")? {
+        .Some(r) => {
+            let trimmed = infamous_installer.util.trim_trailing_char(r.trim(), '/')
+            if trimmed.len() == 0 { .None } else { .Some(trimmed.clone()) }
+        }
+        .None => .None,
+    }
+    let update_branch = match opt_str(update, "update", "branch")? {
+        .Some(b) if b.trim().len() > 0 => b,
+        _ => "main",
+    }
+    let update_path_raw = opt_str(update, "update", "path")? ?? ""
+    let update_path = infamous_installer.util.trim_trailing_char(
+        infamous_installer.util.trim_leading_char(update_path_raw, '/'),
+        '/',
+    ).clone()
+
+    Manifest {
+        game_title: req_str(game, "game", "title")?,
+        title_ids: opt_list(game, "game", "title_ids")?,
+        eboot_sha256,
+        link_name: opt_str(game, "game", "link_name")?,
+        port: req_str(layout, "layout", "port")?,
+        toolkit: req_str(layout, "layout", "toolkit")?,
+        py_min_major,
+        py_min_minor,
+        py_requirements: opt_list(python, "python", "requirements")?,
+        py_packages: opt_list(python, "python", "packages")?,
+        gen_include: opt_list(generated, "generated", "include")?,
+        gen_exclude: opt_list(generated, "generated", "exclude")?,
+        full_patch_ok: opt_list(generated, "generated", "full_patch_ok")?,
+        gen_loose: opt_list(generated, "generated", "loose")?,
+        steps,
+        build_configure: opt_list(build, "build", "configure")?,
+        build_compile: opt_list(build, "build", "compile")?,
+        build_configure_unix: opt_list(build, "build", "configure_unix")?,
+        build_compile_unix: opt_list(build, "build", "compile_unix")?,
+        build_exe,
+        build_exe_unix,
+        build_log: opt_str(build, "build", "log")? ?? "{port}/build.log",
+        launch_name: req_str(launch, "launch", "name")?,
+        launch_cwd: opt_str(launch, "launch", "cwd")? ?? "{port}",
+        launch_env: opt_env(launch, "launch")?,
+        launch_stdout: opt_str(launch, "launch", "stdout")?,
+        launch_stderr: opt_str(launch, "launch", "stderr")?,
+        export_exclude: opt_list(export, "export", "exclude")?,
+        export_keep: opt_list(export, "export", "keep")?,
+        export_forbid: opt_list(export, "export", "forbid")?,
+        update_repo,
+        update_branch,
+        update_path,
+        update_obsolete: opt_list(update, "update", "obsolete")?,
+    }
+}
+
+pub fn Manifest.load(path: str) -> Manifest needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let src = infamous_installer.util.read_text(path)?
+    Manifest.parse(src) catch { e => fail infamous_installer.util.err("$path: ${e.msg}") }
+}
+
+pub fn Manifest.is_loose(m: Manifest, rel: str) -> bool {
+    infamous_installer.util.any_match(m.gen_loose, rel)
+}
+
+pub fn Manifest.is_generated(m: Manifest, rel: str) -> bool {
+    infamous_installer.util.any_match(m.gen_include, rel)
+        && !infamous_installer.util.any_match(m.gen_exclude, rel)
+}
+
+pub fn Manifest.find_step(m: Manifest, id: str) -> Option<Step> {
+    for i in 0u64..m.steps.len() {
+        if m.steps[i].id == id {
+            return .Some(m.steps[i].clone())
+        }
+    }
+    .None
+}

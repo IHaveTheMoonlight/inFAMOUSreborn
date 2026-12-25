@@ -1,0 +1,527 @@
+namespace ps3_spu
+
+// ============================================================================
+// 32-bit Big-Endian SPU ELF Loader, Workload Registry, Lifted Thread Helpers,
+// and Raw SPU MMIO Manager (port of spu_workload.c, spu_raw.c, spu_lifted_thread.c)
+// ============================================================================
+
+pub const ELF_CLASS_32: u8 = 1u8
+pub const ELF_DATA_2MSB: u8 = 2u8
+pub const ELF_PT_LOAD: u32 = 1u32
+pub const ELF_SHT_NOBITS: u32 = 8u32
+
+// Compute the true on-disk span of a 32-bit big-endian SPU ELF image.
+// Returns 0 if `bytes` is not a valid 32-bit BE ELF header.
+@overflow(wrap)
+pub fn spu_elf_image_size(bytes: [u8]) -> u64 {
+    let max_avail = bytes.len()
+    if max_avail < 0x34u64 { return 0u64 }
+    if bytes[0] != 0x7Fu8 || bytes[1] != 0x45u8 || bytes[2] != 0x4Cu8 || bytes[3] != 0x46u8 {
+        return 0u64
+    }
+    if bytes[4] != ELF_CLASS_32 || bytes[5] != ELF_DATA_2MSB {
+        return 0u64
+    }
+
+    let e_phoff = ps3_core.read_be_u32(bytes, 0x1Cu64).to_u64()
+    let e_shoff = ps3_core.read_be_u32(bytes, 0x20u64).to_u64()
+    let e_phentsize = ps3_core.read_be_u16(bytes, 0x2Au64).to_u64()
+    let e_phnum = ps3_core.read_be_u16(bytes, 0x2Cu64).to_u64()
+    let e_shentsize = ps3_core.read_be_u16(bytes, 0x2Eu64).to_u64()
+    let e_shnum = ps3_core.read_be_u16(bytes, 0x30u64).to_u64()
+
+    let end = e_shoff + e_shnum * e_shentsize
+    for k in 0u64..e_phnum {
+        let po = e_phoff + k * e_phentsize
+        if po + 0x14u64 > max_avail { break }
+        let p_offset = ps3_core.read_be_u32(bytes, po + 0x04u64).to_u64()
+        let p_filesz = ps3_core.read_be_u32(bytes, po + 0x10u64).to_u64()
+        let seg_end = p_offset + p_filesz
+        if seg_end > end { end = seg_end }
+    }
+    for k in 0u64..e_shnum {
+        let so = e_shoff + k * e_shentsize
+        if so + 0x18u64 > max_avail { break }
+        let sh_type = ps3_core.read_be_u32(bytes, so + 0x04u64)
+        let sh_offset = ps3_core.read_be_u32(bytes, so + 0x10u64).to_u64()
+        let sh_size = ps3_core.read_be_u32(bytes, so + 0x14u64).to_u64()
+        if sh_type != ELF_SHT_NOBITS {
+            let sec_end = sh_offset + sh_size
+            if sec_end > end { end = sec_end }
+        }
+    }
+    if end > max_avail { max_avail } else { end }
+}
+
+// Load a 32-bit Big-Endian SPU ELF directly into `spu.ls`.
+// Copies each PT_LOAD segment to its p_vaddr, zero-fills BSS (p_memsz - p_filesz),
+// sets `spu.pc = e_entry`, and returns `.Ok(e_entry)` on success.
+@overflow(wrap)
+pub fn load_spu_elf_bytes(mut spu: ps3_cpu_state.SpuContext, bytes: [u8]) -> Result<u32, i32> {
+    let img_sz = bytes.len()
+    if img_sz < 0x34u64 {
+        return .Err(ps3_core.CELL_ENOEXEC)
+    }
+    if bytes[0] != 0x7Fu8 || bytes[1] != 0x45u8 || bytes[2] != 0x4Cu8 || bytes[3] != 0x46u8 {
+        return .Err(ps3_core.CELL_ENOEXEC)
+    }
+    if bytes[4] != ELF_CLASS_32 || bytes[5] != ELF_DATA_2MSB {
+        return .Err(ps3_core.CELL_ENOEXEC)
+    }
+
+    let e_entry = ps3_core.read_be_u32(bytes, 0x18u64)
+    let e_phoff = ps3_core.read_be_u32(bytes, 0x1Cu64).to_u64()
+    let raw_phentsz = ps3_core.read_be_u16(bytes, 0x2Au64).to_u64()
+    let e_phentsize = if raw_phentsz < 0x20u64 { 0x20u64 } else { raw_phentsz }
+    let e_phnum = ps3_core.read_be_u16(bytes, 0x2Cu64).to_u64()
+
+    for i in 0u64..e_phnum {
+        let po = e_phoff + i * e_phentsize
+        if po + 0x20u64 > img_sz { break }
+        let p_type = ps3_core.read_be_u32(bytes, po + 0x00u64)
+        if p_type != ELF_PT_LOAD { continue }
+        let p_offset = ps3_core.read_be_u32(bytes, po + 0x04u64).to_u64()
+        let p_vaddr = ps3_core.read_be_u32(bytes, po + 0x08u64).to_u64()
+        let p_filesz = ps3_core.read_be_u32(bytes, po + 0x10u64).to_u64()
+        let p_memsz = ps3_core.read_be_u32(bytes, po + 0x14u64).to_u64()
+
+        if p_memsz < p_filesz {
+            return .Err(ps3_core.CELL_ENOEXEC)
+        }
+        if p_vaddr + p_memsz > ps3_cpu_state.SPU_LS_SIZE {
+            return .Err(ps3_core.CELL_ENOMEM)
+        }
+        if p_offset + p_filesz > img_sz {
+            return .Err(ps3_core.CELL_ENOEXEC)
+        }
+        for k in 0u64..p_filesz {
+            spu.ls[p_vaddr + k] = bytes[p_offset + k]
+        }
+        for k in p_filesz..p_memsz {
+            spu.ls[p_vaddr + k] = 0u8
+        }
+    }
+
+    if e_entry.to_u64() >= ps3_cpu_state.SPU_LS_SIZE {
+        return .Err(ps3_core.CELL_ENOEXEC)
+    }
+    spu.pc = e_entry & 0x3FFFCu32
+    .Ok(e_entry)
+}
+
+// ============================================================================
+// Workload Fingerprint & Registry (port of spu_workload.c)
+// ============================================================================
+
+pub fn spu_workload_fingerprint(bytes: [u8]) -> u64 {
+    ps3_core.fnv1a_64(bytes)
+}
+
+pub struct SpuWorkloadEntry {
+    pub fingerprint: u64
+    pub image_id: i32
+    pub entry_pc: u32
+    pub name: str
+}
+
+pub struct SpuWorkloadRegistry {
+    pub entries: Vec<SpuWorkloadEntry>
+}
+
+pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
+    SpuWorkloadRegistry { entries: [] }
+}
+
+pub fn SpuWorkloadRegistry.register(
+    mut reg: SpuWorkloadRegistry,
+    fingerprint: u64,
+    image_id: i32,
+    entry_pc: u32,
+    name: str,
+) {
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].fingerprint == fingerprint {
+            reg.entries[i] = SpuWorkloadEntry { fingerprint, image_id, entry_pc, name: name.clone() }
+            return
+        }
+    }
+    reg.entries.push(SpuWorkloadEntry { fingerprint, image_id, entry_pc, name: name.clone() })
+}
+
+pub fn SpuWorkloadRegistry.find(reg: SpuWorkloadRegistry, fingerprint: u64) -> Option<SpuWorkloadEntry> {
+    for i in 0u64..reg.entries.len() {
+        if reg.entries[i].fingerprint == fingerprint {
+            return .Some(SpuWorkloadEntry {
+                fingerprint: reg.entries[i].fingerprint,
+                image_id: reg.entries[i].image_id,
+                entry_pc: reg.entries[i].entry_pc,
+                name: reg.entries[i].name.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn SpuWorkloadRegistry.count(reg: SpuWorkloadRegistry) -> u64 {
+    reg.entries.len()
+}
+
+// ============================================================================
+// Lifted SPU Thread Descriptor & Stop Classification (spu_lifted_thread.c)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SpuLiftedThreadDesc {
+    pub tid: u32
+    pub group_id: u32
+    pub entry: u32
+    pub img_ea: u32
+    pub args: [u64; 4]
+}
+
+@derive(Copy, Eq)
+pub struct SpuLiftedThreadResult {
+    pub exit_status: i32
+    pub group_exit: bool
+    pub group_status: i32
+    pub faulted: bool
+}
+
+// SPU thread exit stop codes (Cell OS Lv-2)
+pub const SPU_STOP_THREAD_EXIT: u32 = 0x0102u32
+pub const SPU_STOP_GROUP_EXIT: u32 = 0x0101u32
+pub const SPU_STOP_RECEIVE_EVENT: u32 = 0x0110u32
+
+@overflow(wrap)
+pub fn spu_lifted_thread_setup(
+    mut spu: ps3_cpu_state.SpuContext,
+    desc: SpuLiftedThreadDesc,
+    image_id: i32,
+) {
+    spu.spu_id = desc.tid
+    spu.spu_group_id = desc.group_id
+    spu.image_id = image_id
+    spu.pc = desc.entry & 0x3FFFCu32
+    spu.status = ps3_cpu_state.SPU_STATUS_RUNNING
+    spu.stop_code = 0u32
+    // lv2 ABI: r3..r6 hold the four 64-bit thread arguments in the high doubleword (w0:w1)
+    for i in 0u64..4u64 {
+        let arg = desc.args[i]
+        spu.gpr[3u64 + i] = ps3_core.U128.from_u64s(arg, 0u64)
+    }
+}
+
+pub fn spu_classify_stop(spu: ps3_cpu_state.SpuContext) -> SpuLiftedThreadResult {
+    if (spu.status & ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT) != 0u32 {
+        return SpuLiftedThreadResult {
+            exit_status: spu.gpr[3].w0.to_i32(),
+            group_exit: false,
+            group_status: 0i32,
+            faulted: true,
+        }
+    }
+    if spu.stop_code == SPU_STOP_GROUP_EXIT {
+        return SpuLiftedThreadResult {
+            exit_status: 0i32,
+            group_exit: true,
+            group_status: spu.gpr[3].w0.to_i32(),
+            faulted: false,
+        }
+    }
+    if spu.stop_code == SPU_STOP_THREAD_EXIT || spu.stop_code == 0u32 {
+        return SpuLiftedThreadResult {
+            exit_status: spu.gpr[3].w0.to_i32(),
+            group_exit: false,
+            group_status: 0i32,
+            faulted: false,
+        }
+    }
+    SpuLiftedThreadResult {
+        exit_status: spu.stop_code.to_i32(),
+        group_exit: false,
+        group_status: 0i32,
+        faulted: false,
+    }
+}
+
+// ============================================================================
+// Raw SPU MMIO Window Manager (port of spu_raw.c)
+// ============================================================================
+
+@overflow(wrap)
+priv fn spu_in_mbox_free(count: u32) -> u32 {
+    if count >= ps3_cpu_state.SPU_IN_MBOX_HW_DEPTH {
+        0u32
+    } else {
+        ps3_cpu_state.SPU_IN_MBOX_HW_DEPTH - count
+    }
+}
+
+@overflow(wrap)
+pub fn spu_mbox_status_word(out_n: u32, in_n: u32, intr_n: u32) -> u32 {
+    (out_n & 0xFFu32) | ((spu_in_mbox_free(in_n) & 0xFFu32) << 8u32) | ((intr_n & 0xFFu32) << 16u32)
+}
+
+@overflow(wrap)
+pub fn spu_raw_is_reg(ea: u32) -> bool {
+    let off = ea - SPU_RAW_BASE
+    off < SPU_RAW_SPAN && (off & (SPU_RAW_STRIDE - 1u32)) >= SPU_RAW_PROB_OFF
+}
+
+pub struct RawSpuSlot {
+    pub used: bool
+    pub base: u32
+    pub ctx: ps3_cpu_state.SpuContext
+    pub rt: SpuRuntimeState
+    pub npc: u32
+    pub run_cntl: u32
+    pub mfc_lsa: u32
+    pub mfc_eah: u32
+    pub mfc_eal: u32
+    pub mfc_size_tag: u32
+    pub mfc_class_cmd: u32
+    pub prxy_querymask: u32
+    pub intrtag: u32
+    pub int_mask: u32
+    pub int_stat: u32
+    pub get_lo: [u32; 8]
+    pub get_hi: [u32; 8]
+    pub get_runs: u32
+}
+
+pub fn RawSpuSlot.new(id: u32) -> RawSpuSlot {
+    RawSpuSlot {
+        used: false,
+        base: SPU_RAW_BASE + id * SPU_RAW_STRIDE,
+        ctx: ps3_cpu_state.SpuContext.new(id),
+        rt: SpuRuntimeState.new(),
+        npc: 0u32,
+        run_cntl: 0u32,
+        mfc_lsa: 0u32,
+        mfc_eah: 0u32,
+        mfc_eal: 0u32,
+        mfc_size_tag: 0u32,
+        mfc_class_cmd: 0u32,
+        prxy_querymask: 0u32,
+        intrtag: 0u32,
+        int_mask: 0u32,
+        int_stat: 0u32,
+        get_lo: [0u32; 8],
+        get_hi: [0u32; 8],
+        get_runs: 0u32,
+    }
+}
+
+pub struct RawSpuManager {
+    pub slots: Vec<RawSpuSlot>
+}
+
+pub fn RawSpuManager.new() -> RawSpuManager {
+    let slots = Vec.with_capacity<RawSpuSlot>(SPU_RAW_COUNT.to_u64())
+    for i in 0u32..SPU_RAW_COUNT {
+        slots.push(RawSpuSlot.new(i))
+    }
+    RawSpuManager { slots }
+}
+
+pub fn RawSpuManager.create(mut mgr: RawSpuManager) -> Result<u32, i32> {
+    for i in 0u64..mgr.slots.len() {
+        if !mgr.slots[i].used {
+            let id = i.to_u32()
+            mgr.slots[i].used = true
+            mgr.slots[i].base = SPU_RAW_BASE + id * SPU_RAW_STRIDE
+            mgr.slots[i].npc = 0u32
+            mgr.slots[i].run_cntl = 0u32
+            mgr.slots[i].int_mask = 0u32
+            mgr.slots[i].int_stat = 0u32
+            mgr.slots[i].get_runs = 0u32
+            return .Ok(id)
+        }
+    }
+    .Err(ps3_core.CELL_ENOMEM)
+}
+
+pub fn RawSpuManager.destroy(mut mgr: RawSpuManager, id: u32) -> i32 {
+    if id >= SPU_RAW_COUNT { return ps3_core.CELL_EINVAL }
+    mgr.slots[id.to_u64()].used = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn RawSpuManager.create_interrupt_tag(mut mgr: RawSpuManager, id: u32, class_id: u32) -> Result<u32, i32> {
+    if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
+    let tag = 0x52000000u32 | (id << 8u32) | (class_id & 0xFFu32)
+    mgr.slots[id.to_u64()].intrtag = tag
+    .Ok(tag)
+}
+
+pub fn RawSpuManager.set_int_mask(mut mgr: RawSpuManager, id: u32, mask: u32) -> i32 {
+    if id >= SPU_RAW_COUNT { return ps3_core.CELL_EINVAL }
+    mgr.slots[id.to_u64()].int_mask = mask
+    ps3_core.CELL_OK
+}
+
+pub fn RawSpuManager.get_int_mask(mgr: RawSpuManager, id: u32) -> Result<u32, i32> {
+    if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
+    .Ok(mgr.slots[id.to_u64()].int_mask)
+}
+
+@overflow(wrap)
+pub fn RawSpuManager.set_int_stat(mut mgr: RawSpuManager, id: u32, clear_bits: u32) -> i32 {
+    if id >= SPU_RAW_COUNT { return ps3_core.CELL_EINVAL }
+    let s = mgr.slots[id.to_u64()].int_stat
+    mgr.slots[id.to_u64()].int_stat = s & (clear_bits ^ 0xFFFFFFFFu32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn RawSpuManager.get_int_stat(mgr: RawSpuManager, id: u32) -> Result<u32, i32> {
+    if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
+    let idx = id.to_u64()
+    .Ok(mgr.slots[idx].int_stat & mgr.slots[idx].int_mask)
+}
+
+pub fn RawSpuManager.read_puint_mb(mut mgr: RawSpuManager, id: u32) -> Result<u32, i32> {
+    if id >= SPU_RAW_COUNT { return .Err(ps3_core.CELL_EINVAL) }
+    let v = mgr.slots[id.to_u64()].ctx.ch_out_intr_mbox.pop() ?? 0u32
+    .Ok(v)
+}
+
+// Loads a sys_spu_image descriptor from guest VM into raw SPU `id`'s local store.
+@overflow(wrap)
+pub fn RawSpuManager.image_load_from_vm(
+    mut mgr: RawSpuManager,
+    vm: ps3_vm.GuestVm,
+    id: u32,
+    img_ea: u32,
+) -> i32 {
+    if id >= SPU_RAW_COUNT || img_ea == 0u32 { return ps3_core.CELL_EINVAL }
+    let entry = vm.read_u32(img_ea + 0x04u32)
+    let segs = vm.read_u32(img_ea + 0x08u32)
+    let nsegs = vm.read_u32(img_ea + 0x0Cu32)
+    let limit = if nsegs > 32u32 { 32u32 } else { nsegs }
+    let idx = id.to_u64()
+    for i in 0u32..limit {
+        let sg = segs + i * 0x18u32
+        let seg_type = vm.read_u32(sg + 0x00u32)
+        let lsa = vm.read_u32(sg + 0x04u32) & ps3_cpu_state.SPU_LS_MASK
+        let raw_size = vm.read_u32(sg + 0x08u32)
+        let src = vm.read_u32(sg + 0x14u32)
+        let max_sz = ps3_cpu_state.SPU_LS_SIZE.to_u32() - lsa
+        let sz = if raw_size > max_sz { max_sz } else { raw_size }
+        if seg_type == 1u32 && src != 0u32 {
+            for k in 0u32..sz {
+                mgr.slots[idx].ctx.ls[(lsa + k).to_u64()] = vm.read_u8(src + k)
+            }
+        } else if seg_type == 2u32 {
+            for k in 0u32..sz {
+                mgr.slots[idx].ctx.ls[(lsa + k).to_u64()] = 0u8
+            }
+        }
+    }
+    mgr.slots[idx].npc = entry
+    mgr.slots[idx].ctx.pc = entry & 0x3FFFCu32
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+priv fn raw_slot_index(ea: u32) -> Option<(u64, u32)> {
+    let off = ea - SPU_RAW_BASE
+    if off >= SPU_RAW_SPAN { return .None }
+    let n = off / SPU_RAW_STRIDE
+    if n >= SPU_RAW_COUNT { return .None }
+    let reg_off = off - n * SPU_RAW_STRIDE
+    .Some((n.to_u64(), reg_off))
+}
+
+@overflow(wrap)
+pub fn RawSpuManager.reg_store(
+    mut mgr: RawSpuManager,
+    mut vm: ps3_vm.GuestVm,
+    ea: u32,
+    val: u32,
+) -> bool {
+    let .Some((idx, off)) = raw_slot_index(ea) else { return false }
+    match off {
+        0x43004u32 => { mgr.slots[idx].mfc_lsa = val }
+        0x43008u32 => { mgr.slots[idx].mfc_eah = val }
+        0x4300Cu32 => { mgr.slots[idx].mfc_eal = val }
+        0x43010u32 => { mgr.slots[idx].mfc_size_tag = val }
+        0x43014u32 => {
+            // Proxy DMA command (synchronous)
+            let lsa = mgr.slots[idx].mfc_lsa & ps3_cpu_state.SPU_LS_MASK
+            let dma_ea = mgr.slots[idx].mfc_eal
+            let raw_sz = mgr.slots[idx].mfc_size_tag >> 16u32
+            let max_sz = ps3_cpu_state.SPU_LS_SIZE.to_u32() - lsa
+            let sz = if raw_sz > max_sz { max_sz } else { raw_sz }
+            let cmd = val & 0xFFFFu32
+            if (cmd & 0x40u32) != 0u32 {
+                // GET: EA -> LS
+                for k in 0u32..sz {
+                    mgr.slots[idx].ctx.ls[(lsa + k).to_u64()] = vm.read_u8(dma_ea + k)
+                }
+                let r: u32 = 0u32
+                let nruns = mgr.slots[idx].get_runs
+                while r < nruns && mgr.slots[idx].get_hi[r.to_u64()] != lsa {
+                    r = r + 1u32
+                }
+                if r < nruns {
+                    mgr.slots[idx].get_hi[r.to_u64()] = mgr.slots[idx].get_hi[r.to_u64()] + sz
+                } else if r < 8u32 {
+                    mgr.slots[idx].get_lo[r.to_u64()] = lsa
+                    mgr.slots[idx].get_hi[r.to_u64()] = lsa + sz
+                    mgr.slots[idx].get_runs = nruns + 1u32
+                }
+            } else if (cmd & 0x20u32) != 0u32 {
+                // PUT: LS -> EA
+                for k in 0u32..sz {
+                    vm.write_u8(dma_ea + k, mgr.slots[idx].ctx.ls[(lsa + k).to_u64()])
+                }
+            }
+            mgr.slots[idx].mfc_class_cmd = 0u32
+        }
+        0x4321Cu32 => { mgr.slots[idx].prxy_querymask = val }
+        0x4400Cu32 => {
+            let _ = mgr.slots[idx].ctx.ch_in_mbox.push(val)
+        }
+        0x4401Cu32 => {
+            mgr.slots[idx].run_cntl = val
+            if val == SPU_RUNCNTL_RUN {
+                let npc = mgr.slots[idx].npc & 0x3FFFCu32
+                mgr.slots[idx].ctx.pc = npc
+                mgr.slots[idx].ctx.status = ps3_cpu_state.SPU_STATUS_RUNNING
+            } else {
+                mgr.slots[idx].ctx.status = ps3_cpu_state.SPU_STATUS_STOPPED
+            }
+        }
+        0x44034u32 => { mgr.slots[idx].npc = val }
+        0x5400Cu32 => { let _ = mgr.slots[idx].ctx.ch_sig_notify1.push(val) }
+        0x5C00Cu32 => { let _ = mgr.slots[idx].ctx.ch_sig_notify2.push(val) }
+        _ => { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+pub fn RawSpuManager.reg_load(mut mgr: RawSpuManager, ea: u32) -> Option<u32> {
+    let .Some((idx, off)) = raw_slot_index(ea) else { return .None }
+    match off {
+        0x43104u32 => .Some(0x80000010u32),
+        0x4321Cu32 => .Some(mgr.slots[idx].prxy_querymask),
+        0x4322Cu32 => .Some(mgr.slots[idx].prxy_querymask),
+        0x43014u32 => .Some(mgr.slots[idx].mfc_class_cmd),
+        0x44004u32 => {
+            let v = mgr.slots[idx].ctx.ch_out_mbox.pop() ?? 0u32
+            .Some(v)
+        }
+        0x44014u32 => {
+            let out_n = mgr.slots[idx].ctx.ch_out_mbox.count
+            let in_n = mgr.slots[idx].ctx.ch_in_mbox.count
+            let intr_n = mgr.slots[idx].ctx.ch_out_intr_mbox.count
+            .Some(spu_mbox_status_word(out_n, in_n, intr_n))
+        }
+        0x44024u32 => .Some(mgr.slots[idx].ctx.status),
+        0x44034u32 => .Some(mgr.slots[idx].npc),
+        _ => .None,
+    }
+}

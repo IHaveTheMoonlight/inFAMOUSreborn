@@ -1,0 +1,37 @@
+namespace ps3_hle_net_misc
+
+// PS3 Network, PSN/NP, Hardware, and Misc HLE Runtime (100% pure Blood).
+// Subsystems:
+//   - NetRuntime:      sys_net, cellNet, cellNetCtl, cellHttpUtil (RFC 3986),
+//                      cellHttp, cellHttps, cellSsl, cellRudp
+//   - NpRuntime:       sceNp, sceNpManager, sceNpScore, sceNpTrophy, sceNpBasic,
+//                      sceNpCommerce, sceNpCommerce2, sceNpSignaling,
+//                      sceNpMatching2, sceNpClans, sceNpSns, sceNpTus, sceNpUtil
+//   - HardwareRuntime: cellCamera, cellGem, cellUsbd
+//   - MiscRuntime:     cellAvconfExt, cellBGDL, cellGameExec, cellGameRecording,
+//                      cellImeJp, cellKey2char, cellLicenseArea,
+//                      cellMusicDecode, cellMusicDecode2, cellMusicExport,
+//                      cellOskDialog, cellOvis, cellPhotoExport,
+//                      cellPhotoImport, cellPrint, cellRemotePlay,
+//                      cellScreenshot, cellSheap, cellSubdisplay,
+//                      cellVideoExport, cellVideoUpload
+
+pub fn package_ready() -> bool {
+    true
+}
+
+pub struct NetMiscRuntime {
+    pub net: NetRuntime
+    pub np: NpRuntime
+    pub hw: HardwareRuntime
+    pub misc: MiscRuntime
+}
+
+pub fn NetMiscRuntime.new() -> NetMiscRuntime {
+    NetMiscRuntime {
+        net: NetRuntime.new(),
+        np: NpRuntime.new(),
+        hw: HardwareRuntime.new(),
+        misc: MiscRuntime.new(),
+    }
+}

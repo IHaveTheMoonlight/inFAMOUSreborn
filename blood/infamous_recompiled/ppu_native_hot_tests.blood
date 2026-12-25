@@ -1,0 +1,438 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Edge-Case & Zero-Alloc Budget Tests for ppu_native_hot.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_003559D0(
+    q: ps3_core.U128,
+    scale: ps3_core.U128,
+    off: ps3_core.U128,
+    pp: ps3_core.U128,
+    pt: ps3_core.U128,
+    one: ps3_core.U128,
+) -> (ps3_core.U128, ps3_core.U128, ps3_core.U128, ps3_core.U128) {
+    native_ppu_003559D0_quat_to_xform(q, scale, off, pp, pt, one)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_002AF2F8_overlap(s0: simd<f32, 4>, s1: simd<f32, 4>) -> bool {
+    native_ppu_002AF2F8_sphere_overlap(s0, s1)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_00024A10_step(cur: f32, dt: f32, scale: f32, w: f32, dur: f32) -> (f32, bool, bool) {
+    native_ppu_00024A10_step_timer(cur, dt, scale, w, dur)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_00369118_run(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
+    ppu_native_00369118(mut ctx, mut vm)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_002CF5C8_pack(
+    vm: ps3_vm.GuestVm,
+    desc_ea: u32,
+    count: i32,
+    mut payloads: [u32],
+    mut pages: [u8],
+) -> (bool, u32, u32, u32) {
+    native_ppu_002CF5C8_pack_descriptors(vm, desc_ea, count, mut payloads, mut pages)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_002AF2F8_scan(
+    mut ctx: ps3_cpu_state.PpuContext,
+    vm: ps3_vm.GuestVm,
+    head: u32,
+    q: simd<f32, 4>,
+) -> (bool, u32, u32) {
+    ppu_native_002AF2F8_scan_next(mut ctx, vm, head, q)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_00024A10_gather(mut vm: ps3_vm.GuestVm, self_ea: u32) -> u32 {
+    ppu_native_00024A10_gather_list(mut vm, self_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_00287058_loops(
+    mut vm: ps3_vm.GuestVm,
+    ptrs_ea: u32,
+    done_ea: u32,
+    parent_ea: u32,
+    count: i32,
+) -> i32 {
+    ppu_native_00287058_stamp_indices(mut vm, ptrs_ea, count)
+    ppu_native_00287058_find_unvisited(vm, done_ea, parent_ea, 0i32, count)
+}
+
+priv fn u128_f(x: f32, y: f32, z: f32, w: f32) -> ps3_core.U128 {
+    ps3_core.U128 {
+        w0: std.f32.to_bits(x),
+        w1: std.f32.to_bits(y),
+        w2: std.f32.to_bits(z),
+        w3: std.f32.to_bits(w),
+    }
+}
+
+priv fn f32_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "ppu_native_hot_003559D0 identity and 90-degree rotation + GuestVm ABI" {
+    let one = u128_f(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    let q_id = u128_f(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let scale = u128_f(2.0f32, 3.0f32, 4.0f32, 0.0f32)
+    let off = u128_f(10.0f32, 20.0f32, 30.0f32, 0.0f32)
+    let pp = u128_f(1.0f32, 2.0f32, 3.0f32, 0.0f32)
+    let pt = u128_f(100.0f32, 200.0f32, 300.0f32, 0.0f32)
+
+    let (r0, r1, r2, r3) = zero_alloc_003559D0(q_id, scale, off, pp, pt, one)
+    // Scaled identity basis
+    assert r0 == u128_f(2.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert r1 == u128_f(0.0f32, 3.0f32, 0.0f32, 0.0f32)
+    assert r2 == u128_f(0.0f32, 0.0f32, 4.0f32, 0.0f32)
+    // Translation = (-2, -6, -12) + (100, 200, 300) + (10, 20, 30) = (108, 214, 318, 1)
+    assert r3 == u128_f(108.0f32, 214.0f32, 318.0f32, 1.0f32)
+
+    // 90 deg rotation around +Z: q = (0, 0, sin(pi/4), cos(pi/4))
+    let s = 0.70710678f32
+    let q_z90 = u128_f(0.0f32, 0.0f32, s, s)
+    let unit = u128_f(1.0f32, 1.0f32, 1.0f32, 0.0f32)
+    let zero = u128_f(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (z0, z1, z2, z3) = zero_alloc_003559D0(q_z90, unit, zero, zero, zero, one)
+    assert f32_near(std.f32.from_bits(z0.w0), 0.0f32, 1e-5f32)
+    assert f32_near(std.f32.from_bits(z0.w1), 1.0f32, 1e-5f32)
+    assert f32_near(std.f32.from_bits(z1.w0), -1.0f32, 1e-5f32)
+    assert f32_near(std.f32.from_bits(z1.w1), 0.0f32, 1e-5f32)
+    assert f32_near(std.f32.from_bits(z2.w2), 1.0f32, 1e-5f32)
+    assert std.f32.from_bits(z3.w3) == 1.0f32
+
+    // Full GuestVm ABI check
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.gpr[2] = 0x01008000u64
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01002000u64
+    vm.write_u32(0x01008000u32 - 0x7AF0u32, 0x01009000u32)
+    vm.write_u32(0x01009000u32 - 0x7F80u32, 0x01003000u32)
+    vm.write_u128(0x01003000u32, one)
+    vm.write_u32(0x01002014u32, 0x01004000u32)
+    vm.write_u128(0x01002070u32, scale)
+    vm.write_u128(0x01002080u32, q_id)
+    vm.write_u128(0x01002090u32, off)
+    vm.write_u128(0x01004070u32, pp)
+    vm.write_u128(0x01004080u32, pt)
+
+    ppu_native_003559D0(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0x01001000u64
+    assert vm.read_u128(0x01001000u32) == r0
+    assert vm.read_u128(0x01001010u32) == r1
+    assert vm.read_u128(0x01001020u32) == r2
+    assert vm.read_u128(0x01001030u32) == r3
+}
+
+test "ppu_native_hot_00369118 BSP segment clip splits, merges, and respects max_out" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let ctx = ps3_cpu_state.PpuContext.new()
+
+    // TOC setup
+    ctx.gpr[2] = 0x01008000u64
+    vm.write_u32(0x01008000u32 - 0x7AA0u32, 0x01009000u32)
+    vm.write_u32(0x01009000u32 - 0x7F80u32, 0x01003000u32) // w_const
+    vm.write_u32(0x01009000u32 - 0x7F84u32, 0x01003010u32) // perm (picks bytes 0..3 into lane 0)
+    vm.write_f32(0x01009000u32 - 0x7FECu32, 0.001f32)      // eps
+    vm.write_u128(0x01003000u32, u128_f(1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    vm.write_u128(0x01003010u32, ps3_core.U128 {
+        w0: 0x10111213u32,
+        w1: 0x00010203u32,
+        w2: 0x00010203u32,
+        w3: 0x00010203u32,
+    })
+
+    // Tree header at 0x01001000: planes at 0x01001100, nodes at 0x01001200, root=0
+    vm.write_u32(0x01001000u32, 0x01001100u32)
+    vm.write_u32(0x01001008u32, 0x01001200u32)
+    vm.write_u16(0x01001018u32, 0u16)
+
+    // Plane 0: x = 0 -> (1, 0, 0, 0)
+    vm.write_u128(0x01001100u32, u128_f(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    // Node 0: plane 0, front child = -1 (leaf), back child = -1 (leaf)
+    vm.write_u16(0x01001200u32, 0u16)
+    vm.write_u16(0x01001202u32, 0xFFFFu16)
+    vm.write_u16(0x01001204u32, 0xFFFFu16)
+
+    // Segment from (-2, 0, 0) to (+2, 0, 0) crosses plane x=0 at t=0.5
+    ctx.vr[2] = u128_f(-2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.vr[3] = u128_f(2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01001210u64
+    ctx.gpr[9] = 4u64
+    ctx.gpr[10] = 0x01002000u64
+
+    zero_alloc_00369118_run(mut ctx, mut vm)
+    assert ctx.gpr[3] == 1u64
+    // Record at 0x01002000: front (solid) sub-segment starts at x=-2 (t=0.0), ends at x=0 (t=0.5)
+    let p_start = vm.read_u128(0x01002000u32)
+    let p_end = vm.read_u128(0x01002010u32)
+    assert f32_near(std.f32.from_bits(p_start.w0), -2.0f32, 1e-5f32)
+    assert f32_near(std.f32.from_bits(p_end.w0), 0.0f32, 1e-5f32)
+    assert f32_near(vm.read_f32(0x01002040u32), 0.0f32, 1e-5f32)
+    assert f32_near(vm.read_f32(0x01002044u32), 0.5f32, 1e-5f32)
+
+    // Two-plane BSP merge test:
+    //   Plane 0: x = 0, front=leaf(-1), back=Node 1
+    //   Plane 1: x = 1, front=leaf(-1), back=leaf(-1)
+    // Segment (-2,0,0) -> (+2,0,0) produces [0.0, 0.5] then adjacent [0.5, 0.75]
+    // which MUST merge into a single record [0.0, 0.75] (x in [-2, +1])!
+    vm.write_u128(0x01001110u32, u128_f(1.0f32, 0.0f32, 0.0f32, 1.0f32))
+    vm.write_u16(0x01001204u32, 1u16)
+    vm.write_u16(0x01001206u32, 1u16)
+    vm.write_u16(0x01001208u32, 0xFFFFu16)
+    vm.write_u16(0x0100120Au32, 0xFFFFu16)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01001220u64
+    zero_alloc_00369118_run(mut ctx, mut vm)
+    assert ctx.gpr[3] == 1u64
+    assert f32_near(vm.read_f32(0x01002040u32), 0.0f32, 1e-5f32)
+    assert f32_near(vm.read_f32(0x01002044u32), 0.75f32, 1e-5f32)
+    assert f32_near(std.f32.from_bits(vm.read_u128(0x01002010u32).w0), 1.0f32, 1e-5f32)
+    assert vm.read_u32(0x01002050u32) == 1u32
+
+    // Restore single-node tree for remaining edge cases
+    vm.write_u16(0x01001204u32, 0xFFFFu16)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01001210u64
+
+    // Segment completely on front side (x in [1, 3]) -> 0 emitted intervals
+    ctx.vr[2] = u128_f(1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.vr[3] = u128_f(3.0f32, 0.0f32, 0.0f32, 1.0f32)
+    zero_alloc_00369118_run(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0u64
+
+    // Segment completely on back side (x in [-3, -1]) -> 1 full interval [0.0, 1.0]
+    ctx.gpr[3] = 0x01001000u64
+    ctx.vr[2] = u128_f(-3.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.vr[3] = u128_f(-1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    zero_alloc_00369118_run(mut ctx, mut vm)
+    assert ctx.gpr[3] == 1u64
+    assert f32_near(vm.read_f32(0x01002040u32), 0.0f32, 1e-5f32)
+    assert f32_near(vm.read_f32(0x01002044u32), 1.0f32, 1e-5f32)
+
+    // Empty tree (root = -1) -> 0
+    vm.write_u16(0x01001018u32, 0xFFFFu16)
+    ctx.gpr[3] = 0x01001000u64
+    zero_alloc_00369118_run(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0u64
+
+    // max_out = 0 on splitting segment -> returns 0 immediately
+    vm.write_u16(0x01001018u32, 0u16)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.vr[2] = u128_f(-2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.vr[3] = u128_f(2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.gpr[9] = 0u64
+    zero_alloc_00369118_run(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0u64
+}
+
+test "ppu_native_hot_002AF2F8 sphere overlap & linked-list scanner" {
+    let q = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 2.0f32])
+    let hit_s = std.simd.f32x4.from_array([3.0f32, 0.0f32, 0.0f32, 2.0f32])
+    let touch_s = std.simd.f32x4.from_array([4.0f32, 0.0f32, 0.0f32, 2.0f32])
+    assert zero_alloc_002AF2F8_overlap(q, hit_s)
+    // Strict > matches PPC vcmpgtfp (touching spheres do NOT overlap)
+    assert !zero_alloc_002AF2F8_overlap(q, touch_s)
+
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    // Node A (far away), Node B (overlapping, flag=0), Node C (overlapping, flag=1)
+    let na = 0x01001000u32
+    let nb = 0x01001200u32
+    let nc = 0x01001400u32
+    let ob = 0x01002000u32
+    let oc = 0x01002200u32
+
+    vm.write_u128(na + 0x80u32, u128_f(100.0f32, 0.0f32, 0.0f32, 1.0f32))
+    vm.write_u32(na + 0x94u32, nb)
+
+    vm.write_u128(nb + 0x80u32, u128_f(1.0f32, 0.0f32, 0.0f32, 2.0f32))
+    vm.write_u32(nb + 0x94u32, nc)
+    vm.write_u32(nb + 0xA0u32, ob)
+    vm.write_u32(ob + 0x60u32, 0u32)
+
+    vm.write_u128(nc + 0x80u32, u128_f(1.0f32, 1.0f32, 0.0f32, 2.0f32))
+    vm.write_u32(nc + 0x94u32, 0u32)
+    vm.write_u32(nc + 0xA0u32, oc)
+    vm.write_u32(oc + 0x60u32, 3u32)
+
+    let ctx = ps3_cpu_state.PpuContext.new()
+    let (hit, node, obj) = zero_alloc_002AF2F8_scan(mut ctx, vm, na, q)
+    assert hit
+    assert node == nc
+    assert obj == oc
+    assert ctx.gpr[31] == 0u64
+
+    let (hit2, _, _) = zero_alloc_002AF2F8_scan(mut ctx, vm, ctx.gpr[31].to_u32(), q)
+    assert !hit2
+}
+
+test "ppu_native_hot_00024A10 gather list & timer step" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let self_ea = 0x01001000u32
+    let owner_ea = 0x01002000u32
+    let arr_data = 0x01003000u32
+    vm.write_u32(self_ea, owner_ea)
+    vm.write_u32(self_ea + 0x20u32, arr_data)
+    vm.write_u32(self_ea + 0x24u32, 0u32)
+    vm.write_u32(owner_ea + 0x618u32, 0x01004000u32)
+    vm.write_u32(0x01004008u32, 0x01004100u32)
+    vm.write_u32(0x01004108u32, 0x01004200u32)
+    vm.write_u32(0x01004208u32, 0u32)
+
+    let count = zero_alloc_00024A10_gather(mut vm, self_ea)
+    assert count == 3u32
+    assert vm.read_u32(arr_data) == 0x01004000u32
+    assert vm.read_u32(arr_data + 4u32) == 0x3F800000u32
+    assert vm.read_u32(arr_data + 8u32) == 0x01004100u32
+    assert vm.read_u32(arr_data + 16u32) == 0x01004200u32
+
+    let (v1, hit1, pos1) = zero_alloc_00024A10_step(0.5f32, 0.25f32, 2.0f32, 1.0f32, 1.0f32)
+    assert v1 == 1.0f32
+    assert hit1
+    assert pos1
+
+    let (v2, hit2, pos2) = zero_alloc_00024A10_step(0.25f32, -0.5f32, 1.0f32, 1.0f32, 1.0f32)
+    assert v2 == -0.25f32
+    assert hit2
+    assert !pos2
+}
+
+test "ppu_native_hot_002CF5C8 descriptor batch packer & 00287058 inner loops" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let desc = 0x01001000u32
+    // desc 0: flags=1 (size only), size=0x4001 -> 2 x 16KB pages
+    vm.write_u32(desc, 0x4001u32)
+    vm.write_u32(desc + 4u32, 0u32)
+    vm.write_u32(desc + 8u32, 1u32)
+    // desc 1: flags=2 (payload only), size=2048, payload=0xABCD -> 2 pages (2048/1024)
+    vm.write_u32(desc + 12u32, 2048u32)
+    vm.write_u32(desc + 16u32, 0xABCDu32)
+    vm.write_u32(desc + 20u32, 2u32)
+    // desc 2: flags=3 (both), size=16384, payload=0x1234 -> page entry 0
+    vm.write_u32(desc + 24u32, 16384u32)
+    vm.write_u32(desc + 28u32, 0x1234u32)
+    vm.write_u32(desc + 32u32, 3u32)
+
+    let payloads: [u32; 3] = [0u32; 3]
+    let pages: [u8; 3] = [0u8; 3]
+    let (ok, total_pages, total_size, emitted) = zero_alloc_002CF5C8_pack(vm, desc, 3i32, mut payloads, mut pages)
+    assert ok
+    assert total_size == 0x4001u32 + 16384u32
+    assert total_pages == 3u32
+    assert emitted == 2u32
+    assert payloads[0] == 0xABCDu32
+    assert pages[0] == 2u8
+    assert payloads[1] == 0x1234u32
+    assert pages[1] == 0u8
+
+    // Overflow > 0x40000 fails cleanly
+    vm.write_u32(desc, 0x40001u32)
+    let (ok_ov, _, _, _) = zero_alloc_002CF5C8_pack(vm, desc, 1i32, mut payloads, mut pages)
+    assert !ok_ov
+
+    // func_00287058 inner loops
+    let ptrs = 0x01002000u32
+    let item0 = 0x01002100u32
+    let item1 = 0x01002110u32
+    let item2 = 0x01002120u32
+    vm.write_u32(ptrs, item0)
+    vm.write_u32(ptrs + 4u32, item1)
+    vm.write_u32(ptrs + 8u32, item2)
+    let done = 0x01002200u32
+    let parent = 0x01002300u32
+    vm.write_u8(done, 1u8)
+    vm.write_u8(done + 1u32, 0u8)
+    vm.write_u8(done + 2u32, 0u8)
+    vm.write_u32(parent, 0xFFFFFFFFu32)
+    vm.write_u32(parent + 4u32, 2u32) // blocked by item 2 (not done)
+    vm.write_u32(parent + 8u32, 0u32) // parent 0 IS done -> ready!
+
+    let ready = zero_alloc_00287058_loops(mut vm, ptrs, done, parent, 3i32)
+    assert vm.read_u32(item0 + 4u32) == 0u32
+    assert vm.read_u32(item1 + 4u32) == 1u32
+    assert vm.read_u32(item2 + 4u32) == 2u32
+    assert ready == 2i32
+    assert ppu_native_hot_count() == 13u64
+}
+
+@budget(max_heap_allocs: 0)
+fn zero_alloc_0041D028(vm: ps3_vm.GuestVm, mgr: u32, bucket: u32, target: u32) -> u32 {
+    native_ppu_0041D028_lanes_done(vm, mgr, bucket, target)
+}
+
+test "ppu_native_0041D028_ctaskmgr_lanes_done" {
+    let vm = ps3_vm.GuestVm.new()
+    let mgr: u32 = 0x00160000u32
+    let base: u32 = 0x00161000u32
+    vm.write_u32(mgr, base)
+    let bucket: u32 = 3u32
+    let slot = base + 0x40u32 + (bucket << 4u32)
+    vm.write_u16(slot + 2u32, 42u16)
+    vm.write_u16(slot + 4u32, 45u16)
+    vm.write_u16(slot + 6u32, 41u16)
+    vm.write_u16(slot + 8u32, 50u16)
+    vm.write_u16(slot + 10u32, 43u16)
+    vm.write_u16(slot + 12u32, 44u16)
+    vm.write_u16(slot + 14u32, 49u16)
+
+    // min across all 7 lanes is 41
+    assert zero_alloc_0041D028(vm, mgr, bucket, 41u32) == 1u32
+    assert zero_alloc_0041D028(vm, mgr, bucket, 42u32) == 0u32
+
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.gpr[3] = mgr.to_u64()
+    ctx.gpr[4] = bucket.to_u64()
+    ctx.gpr[5] = 40u64
+    assert dispatch_ppu_lifted(0x0041D028u32, mut ctx, mut vm)
+    assert ctx.gpr[3] == 1u64
+}
+
+test "ppu_native_004BCB70_and_004A1068_fills" {
+    let vm = ps3_vm.GuestVm.new()
+    let vec_hdr: u32 = 0x00170000u32
+    let vec_data: u32 = 0x00170100u32
+    let val_ea: u32 = 0x00170020u32
+    vm.write_u32(vec_hdr, vec_data)
+    vm.write_u32(vec_hdr + 4u32, 2u32)
+    vm.write_u32(val_ea, 0xDEADBEEFu32)
+
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.gpr[3] = vec_hdr.to_u64()
+    ctx.gpr[4] = 4u64
+    ctx.gpr[5] = val_ea.to_u64()
+    assert dispatch_ppu_lifted(0x004BCB70u32, mut ctx, mut vm)
+    assert vm.read_u32(vec_hdr + 4u32) == 6u32
+    assert vm.read_u32(vec_data + 8u32) == 0xDEADBEEFu32
+    assert vm.read_u32(vec_data + 20u32) == 0xDEADBEEFu32
+
+    let buf_hdr: u32 = 0x00171000u32
+    let buf_data: u32 = 0x00171100u32
+    let bval_ea: u32 = 0x00171020u32
+    vm.write_u32(buf_hdr, buf_data)
+    vm.write_u32(buf_hdr + 4u32, 3u32)
+    vm.write_u8(bval_ea, 0x5Au8)
+    ctx.gpr[3] = buf_hdr.to_u64()
+    ctx.gpr[4] = 5u64
+    ctx.gpr[5] = bval_ea.to_u64()
+    assert dispatch_ppu_lifted(0x004A1068u32, mut ctx, mut vm)
+    assert vm.read_u32(buf_hdr + 4u32) == 8u32
+    assert vm.read_u8(buf_data + 3u32) == 0x5Au8
+    assert vm.read_u8(buf_data + 7u32) == 0x5Au8
+}

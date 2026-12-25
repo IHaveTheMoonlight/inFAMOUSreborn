@@ -1,0 +1,192 @@
+namespace infamous_installer.lock
+
+// `installer/generated.lock` and `.installer/state` parser, verifier, and serializer.
+//
+// Format:
+//   eboot <sha256 of EBOOT.elf>
+//   file <pipeline sha256 | -> <final sha256 | -> <path>
+
+@derive(Eq)
+pub struct LockEntry {
+    pub path: str
+    pub base: Option<str>
+    pub fin: Option<str>
+}
+
+pub struct Lock {
+    pub eboot: Option<str>
+    pub files: Vec<LockEntry>
+}
+
+pub fn Lock.new() -> Lock {
+    Lock { eboot: .None, files: [] }
+}
+
+priv fn parse_opt_hash(s: str) -> Option<str> {
+    if s == "-" {
+        .None
+    } else {
+        .Some(s.clone())
+    }
+}
+
+pub fn Lock.parse(txt: str, label: str) -> Lock fails { infamous_installer.util.InstallError } {
+    let lock = Lock.new()
+    let lines = std.text.lines(txt)
+    for i in 0u64..lines.len() {
+        let line = std.text.trim_end(infamous_installer.util.trim_trailing_cr(lines[i]))
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        let line_no = i + 1
+        if line.starts_with("eboot ") {
+            let rest: view str = line[6..]
+            lock.eboot = .Some(infamous_installer.util.lower_ascii(rest.trim()))
+        } else if line.starts_with("file ") {
+            let rest: view str = line[5..]
+            let parts = std.text.splitn(rest.to_owned(), " ", 3)
+            if parts.len() != 3 {
+                fail infamous_installer.util.err("$label line $line_no: expected `file <base> <final> <path>`")
+            }
+            let p_base = parts[0].clone()
+            let p_fin = parts[1].clone()
+            let p_path = parts[2].clone()
+            lock.files.push(LockEntry {
+                path: p_path,
+                base: parse_opt_hash(p_base),
+                fin: parse_opt_hash(p_fin),
+            })
+        } else {
+            fail infamous_installer.util.err("$label line $line_no: unknown entry")
+        }
+    }
+    lock
+}
+
+pub fn Lock.serialize(lock: Lock) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Written by `infamous-installer make-patches`. Do not edit by hand.\n")
+    out.push_str("# file <hash the pipeline produces> <hash after the port's patches> <path>\n")
+    if lock.eboot is .Some(e) {
+        out.push_str("eboot ")
+        out.push_str(e)
+        out.push_byte('\n')
+    }
+    for i in 0u64..lock.files.len() {
+        let f = lock.files[i]
+        out.push_str("file ")
+        out.push_str(f.base ?? "-")
+        out.push_byte(' ')
+        out.push_str(f.fin ?? "-")
+        out.push_byte(' ')
+        out.push_str(f.path)
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+pub fn Lock.load(path: str) -> Option<Lock> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    if !infamous_installer.util.is_file(path) {
+        return .None
+    }
+    let txt = infamous_installer.util.read_text(path)?
+    .Some(Lock.parse(txt, path)?)
+}
+
+pub fn Lock.save(lock: Lock, path: str) needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    infamous_installer.util.write_text(path, lock.serialize())?
+}
+
+/// Verifies every entry in `lock` against files under `root`.
+/// Returns a list of problem descriptions (empty = verified clean).
+pub fn Lock.verify_dir(lock: Lock, root: str) -> Vec<str> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let problems: Vec<str> = []
+    for i in 0u64..lock.files.len() {
+        let e = lock.files[i]
+        let p = infamous_installer.util.join_slash(root, e.path)
+        match e.fin {
+            .None => {
+                if infamous_installer.util.is_file(p) {
+                    problems.push("should-be-removed ${e.path}")
+                }
+            }
+            .Some(expected) => {
+                if !infamous_installer.util.is_file(p) {
+                    problems.push("missing ${e.path}")
+                } else {
+                    let actual = infamous_installer.hash.sha256_file(p)?
+                    if actual != expected {
+                        problems.push("mismatch ${e.path} (got $actual, want $expected)")
+                    }
+                }
+            }
+        }
+    }
+    problems
+}
+
+/// Resume bookkeeping in `<workspace>/.installer/state`.
+pub struct InstallState {
+    pub eboot: Option<str>
+    pub done: Vec<str>
+    pub applied: bool
+}
+
+pub fn InstallState.new() -> InstallState {
+    InstallState { eboot: .None, done: [], applied: false }
+}
+
+pub fn InstallState.is_done(st: InstallState, step_id: str) -> bool {
+    infamous_installer.util.vec_contains_str(st.done, step_id)
+}
+
+pub fn InstallState.mark_done(mut st: InstallState, step_id: str) {
+    if !st.is_done(step_id) {
+        st.done.push(step_id.clone())
+    }
+}
+
+pub fn InstallState.parse(txt: str) -> InstallState {
+    let st = InstallState.new()
+    let lines = std.text.lines(txt)
+    for i in 0u64..lines.len() {
+        let l = infamous_installer.util.trim_trailing_cr(lines[i])
+        if l.starts_with("eboot ") {
+            let rest: str = l[6..]
+            st.eboot = .Some(rest.trim())
+        } else if l.starts_with("done ") {
+            let rest: str = l[5..]
+            st.done.push(rest.trim())
+        } else if l.trim() == "applied" {
+            st.applied = true
+        }
+    }
+    st
+}
+
+pub fn InstallState.serialize(st: InstallState) -> str {
+    let out = std.bytes.Bytes.new()
+    if st.eboot is .Some(e) {
+        out.push_str("eboot ")
+        out.push_str(e)
+        out.push_byte('\n')
+    }
+    for i in 0u64..st.done.len() {
+        out.push_str("done ")
+        out.push_str(st.done[i])
+        out.push_byte('\n')
+    }
+    if st.applied {
+        out.push_str("applied\n")
+    }
+    out.into_str_lossy()
+}
+
+pub fn InstallState.load(path: str) -> InstallState needs { std.sys.Fs } {
+    let txt = std.sys.Fs.read_text(path) catch { _ => return InstallState.new() }
+    InstallState.parse(txt)
+}
+
+pub fn InstallState.save(st: InstallState, path: str) needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    infamous_installer.util.write_text(path, st.serialize())?
+}

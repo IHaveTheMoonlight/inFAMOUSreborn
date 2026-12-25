@@ -1,0 +1,422 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Comprehensive Pure-Blood Tests for ps3_rsx_backend
+// ============================================================================
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "backend selection and constants match PS3/D3D12 spec" {
+    assert(package_ready())
+    assert(MAX_DRAWS == 28672u32)
+    assert(RSX_DRAW_ENGINE_TEXTURE_CACHE == 1024u64)
+    assert(RSX_BE_MAX_COLOR_TARGETS == 4u32)
+    if std.os.target() is .Linux {
+        assert(default_backend_kind() is .LinuxSoftware)
+        assert(!backend_supports_hardware_d3d12(default_backend_kind()))
+    } else if std.os.target() is .Windows {
+        assert(default_backend_kind() is .WindowsD3d12)
+        assert(backend_supports_hardware_d3d12(default_backend_kind()))
+    }
+    let cfg = LiveDrawConfig.default()
+    assert(cfg.effective_split_cap() == 28672u32)
+    assert(cfg.depth_blur_mode == 1u32)
+    assert(cfg.depth_blur_smooth)
+    let off = LiveDrawConfig.all_off()
+    assert(!off.rsx_draw_enabled)
+    assert(!off.frame_split_enabled)
+}
+
+test "particle target resolution scaling" {
+    let (w1, h1) = rsx_particle_size(512u32, 288u32, true, 1280u32, 720u32)
+    assert(w1 == 1280u32 && h1 == 720u32)
+    let (w2, h2) = rsx_particle_size(512u32, 288u32, false, 1280u32, 720u32)
+    assert(w2 == 512u32 && h2 == 288u32)
+    let (w3, h3) = rsx_particle_size(256u32, 144u32, true, 1280u32, 720u32)
+    assert(w3 == 256u32 && h3 == 144u32)
+}
+
+test "render state PSO hash excludes dynamic alpha_ref and distinguishes structural state" {
+    let rs1 = RsxRenderState.default()
+    let rs2 = RsxRenderState { alpha_ref_raw: 0x80u32, alpha_ref_format: 0x0Bu32, ..rs1 }
+    let h1 = hash_render_state(rs1, 1469598103934665603u64)
+    let h2 = hash_render_state(rs2, 1469598103934665603u64)
+    assert(h1 == h2)
+
+    let rs_blend = RsxRenderState { blend_enable: 1u32, ..rs1 }
+    assert(hash_render_state(rs_blend, 1469598103934665603u64) != h1)
+
+    let rs_fp16 = RsxRenderState { rt_fp16: 1u32, ..rs1 }
+    assert(hash_render_state(rs_fp16, 1469598103934665603u64) != h1)
+
+    let k1 = PsoKey.fixed(rs1, RSX_BE_FMT_R8G8B8A8, 1u32)
+    let k2 = PsoKey.fixed(rs2, RSX_BE_FMT_R8G8B8A8, 1u32)
+    assert(k1.hash_key() == k2.hash_key())
+    let k_mrt = PsoKey.fixed(rs1, RSX_BE_FMT_R8G8B8A8, 3u32)
+    assert(k_mrt.hash_key() != k1.hash_key())
+}
+
+test "topology expansion respects restart cuts and alternating winding" {
+    let cuts: [u32; 1] = [4u32]
+    let count = topology_index_count(RSX_PRIMITIVE_TRIANGLE_STRIP, 7u32, cuts)
+    // Segment [0..4): 4 verts -> 2 tris (6 indices); Segment [4..7): 3 verts -> 1 tri (3 indices)
+    assert(count == 9u32)
+    let empty_map: [u32; 0] = []
+    let idx = expand_topology_indices(RSX_PRIMITIVE_TRIANGLE_STRIP, 7u32, cuts, empty_map)
+    assert(idx.len() == 9u64)
+    // First tri (even): 0, 1, 2; Second tri (odd, swapped): 2, 1, 3
+    assert(idx[0] == 0u32 && idx[1] == 1u32 && idx[2] == 2u32)
+    assert(idx[3] == 2u32 && idx[4] == 1u32 && idx[5] == 3u32)
+    // After restart cut at 4: 4, 5, 6 (no bridging triangle across cut!)
+    assert(idx[6] == 4u32 && idx[7] == 5u32 && idx[8] == 6u32)
+
+    let no_cuts: [u32; 0] = []
+    assert(topology_index_count(RSX_PRIMITIVE_QUADS, 8u32, no_cuts) == 12u32)
+    assert(topology_index_count(RSX_PRIMITIVE_QUAD_STRIP, 6u32, no_cuts) == 12u32)
+    assert(topology_index_count(RSX_PRIMITIVE_POLYGON, 5u32, no_cuts) == 9u32)
+    assert(topology_index_count(RSX_PRIMITIVE_TRIANGLE_FAN, 5u32, no_cuts) == 9u32)
+}
+
+test "draw engine state deduplication, PSO cache, and texture LRU eviction" {
+    let eng = RsxDrawEngine.new(1280u32, 720u32)
+    eng.set_viewport(0.0f32, 0.0f32, 1280.0f32, 720.0f32, 0.0f32, 1.0f32)
+    eng.set_scissor(0u32, 0u32, 1280u32, 720u32)
+    eng.set_depth_state(true, true, RSX_CMP_LESS)
+    eng.bind_target(RSX_LOCATION_LOCAL, 0x00100000u32, 1280u32, 720u32, RSX_BE_FMT_R8G8B8A8, 0x00500000u32)
+
+    // Depth snapshot unavailable before a depth-writing draw
+    assert(eng.zdepth_snapshot(eng.current_depth) == 0u32)
+
+    let _ = eng.record_draw(RSX_PRIMITIVE_TRIANGLES, 0u32, 36u32, false, 0x1111u64, 0x2222u64, true)
+    assert(eng.pso_misses == 1u64 && eng.pso_hits == 0u64)
+    assert(eng.state_changes_emitted == 6u64)
+    // Snapshot now succeeds because draw had depth_test && depth_write
+    assert(eng.zdepth_snapshot(eng.current_depth) != 0u32)
+
+    // Second identical draw: PSO hit + all 6 state slots deduplicated!
+    let _ = eng.record_draw(RSX_PRIMITIVE_TRIANGLES, 36u32, 36u32, false, 0x1111u64, 0x2222u64, true)
+    assert(eng.pso_hits == 1u64)
+    assert(eng.state_changes_deduped == 6u64)
+
+    // Changing only dynamic alpha_ref hits the same PSO
+    eng.set_alpha_test(false, RSX_CMP_ALWAYS, 0x42u32)
+    let _ = eng.record_draw(RSX_PRIMITIVE_TRIANGLES, 72u32, 36u32, false, 0x1111u64, 0x2222u64, true)
+    assert(eng.pso_hits == 2u64 && eng.pso_misses == 1u64)
+
+    // Negative PSO caching
+    let bad_key = PsoKey { vp_hash: 0xDEADu64, fp_structural_hash: 0xBEEFu64, ..PsoKey {} }
+    eng.cache_failed_pso(bad_key)
+    assert(eng.get_or_create_pso(bad_key, false) == 0u32)
+
+    // Texture cache exact LRU boundary (1024) + content hash reupload next frame
+    let first_h = eng.texture_get_or_upload(RSX_LOCATION_LOCAL, 0u32, 0x85u32, 64u32, 64u32, 256u32, 0u32, false, 1000u64)
+    assert(first_h != 0u32)
+    for i in 1u32..1024u32 {
+        let _ = eng.texture_get_or_upload(RSX_LOCATION_LOCAL, i * 4096u32, 0x85u32, 64u32, 64u32, 256u32, 0u32, false, i.to_u64())
+    }
+    assert(eng.textures.len() == RSX_DRAW_ENGINE_TEXTURE_CACHE)
+    assert(eng.texture_evictions == 0u64)
+    // Touch entry 0 so entry 1 becomes LRU
+    let h0_again = eng.texture_get_or_upload(RSX_LOCATION_LOCAL, 0u32, 0x85u32, 64u32, 64u32, 256u32, 0u32, false, 1000u64)
+    assert(h0_again == first_h)
+    // Insert 1025th entry -> exactly 1 eviction
+    let _ = eng.texture_get_or_upload(RSX_LOCATION_LOCAL, 1024u32 * 4096u32, 0x85u32, 64u32, 64u32, 256u32, 0u32, false, 9999u64)
+    assert(eng.textures.len() == RSX_DRAW_ENGINE_TEXTURE_CACHE)
+    assert(eng.texture_evictions == 1u64)
+
+    // Next frame: changed content hash triggers re-upload
+    eng.frame_end_present(0u32)
+    let h0_new = eng.texture_get_or_upload(RSX_LOCATION_LOCAL, 0u32, 0x85u32, 64u32, 64u32, 256u32, 0u32, false, 2000u64)
+    assert(h0_new != first_h)
+    assert(eng.texture_reuploads == 1u64)
+}
+
+test "draw engine splits frames exceeding 28672 draws cleanly with zero drops" {
+    let eng = RsxDrawEngine.new(1280u32, 720u32)
+    eng.bind_target(RSX_LOCATION_LOCAL, 0u32, 1280u32, 720u32, RSX_BE_FMT_R8G8B8A8, 0u32)
+    let total_draws: u32 = 30000u32
+    for i in 0u32..total_draws {
+        let ok = eng.record_draw(RSX_PRIMITIVE_TRIANGLES, i, 3u32, false, 1u64, 2u64, true)
+        assert(ok)
+    }
+    // At 28672, first part was split off; 1328 remain active
+    assert(eng.split_count == 1u32)
+    assert(eng.completed_batches.len() == 1u64)
+    assert(eng.completed_batches[0].draw_count == MAX_DRAWS)
+    assert(!eng.completed_batches[0].is_final_present)
+    assert(eng.completed_batches[0].has_display_draws)
+    assert(eng.split_disp_carry)
+    assert(eng.active_records.len() == 1328u64)
+
+    eng.frame_end_present(0u32)
+    assert(eng.completed_batches.len() == 2u64)
+    assert(eng.completed_batches[1].draw_count == 1328u32)
+    assert(eng.completed_batches[1].is_final_present)
+    assert(eng.total_completed_records() == 30000u64)
+    assert(eng.last_frame_draws == 30000u32)
+    assert(eng.last_guest_draws == 30000u32)
+    assert(eng.cap_full_drops == 0u64)
+
+    // Multi-split: 60,000 draws -> 2 splits (28672 + 28672 + 2656 = 60000)
+    eng.clear_completed_batches()
+    for i in 0u32..60000u32 {
+        let ok = eng.record_draw(RSX_PRIMITIVE_TRIANGLES, i, 3u32, false, 1u64, 2u64, true)
+        assert(ok)
+    }
+    eng.frame_end_present(1u32)
+    assert(eng.completed_batches.len() == 3u64)
+    assert(eng.completed_batches[0].draw_count == MAX_DRAWS && !eng.completed_batches[0].is_final_present)
+    assert(eng.completed_batches[1].draw_count == MAX_DRAWS && !eng.completed_batches[1].is_final_present)
+    assert(eng.completed_batches[2].draw_count == 2656u32 && eng.completed_batches[2].is_final_present)
+    assert(eng.total_completed_records() == 60000u64)
+    assert(eng.cap_full_drops == 0u64)
+}
+
+test "software rasterizer triangle fill, depth test, stencil, and alpha blending" {
+    let fb = SoftwareFramebuffer.new(64u32, 64u32)
+    fb.clear(RSX_CLEAR_ALL, 0xFF102030u32, 1.0f32, 0u8)
+    let p0 = fb.get_pixel(0u32, 0u32)
+    assert(p0[0] == 0x10u8 && p0[1] == 0x20u8 && p0[2] == 0x30u8 && p0[3] == 0xFFu8)
+    assert(approx_eq(fb.get_depth(0u32, 0u32), 1.0f32, 1.0e-6f32))
+
+    // Draw far red triangle (z = 0.7)
+    let pipe = RasterPipeline.for_size(64u32, 64u32)
+    pipe.render_state.depth_test = 1u32
+    pipe.render_state.depth_write = 1u32
+    pipe.render_state.depth_func = RSX_CMP_LESS
+    let r0 = SoftVertex.ndc(-0.9f32, -0.9f32, 0.7f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let r1 = SoftVertex.ndc(0.9f32, -0.9f32, 0.7f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let r2 = SoftVertex.ndc(0.0f32, 0.9f32, 0.7f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    fb.draw_triangle(r0, r1, r2, pipe, .None)
+    let mid_red = fb.get_pixel(32u32, 32u32)
+    assert(mid_red[0] == 255u8 && mid_red[1] == 0u8 && mid_red[2] == 0u8)
+
+    // Draw farther blue triangle (z = 0.9) -> MUST be rejected by depth test
+    let b0 = SoftVertex.ndc(-0.9f32, -0.9f32, 0.9f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let b1 = SoftVertex.ndc(0.9f32, -0.9f32, 0.9f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    let b2 = SoftVertex.ndc(0.0f32, 0.9f32, 0.9f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+    fb.draw_triangle(b0, b1, b2, pipe, .None)
+    let still_red = fb.get_pixel(32u32, 32u32)
+    assert(still_red[0] == 255u8 && still_red[2] == 0u8)
+
+    // Draw nearer green triangle (z = 0.3) with 50% alpha blending
+    pipe.render_state.blend_enable = 1u32
+    pipe.render_state.sf_rgb = RSX_BLEND_SRC_ALPHA
+    pipe.render_state.df_rgb = RSX_BLEND_ONE_MINUS_SRC_ALPHA
+    pipe.render_state.sf_a = RSX_BLEND_ONE
+    pipe.render_state.df_a = RSX_BLEND_ONE_MINUS_SRC_ALPHA
+    pipe.render_state.stencil_enable = 1u32
+    pipe.render_state.s_func = RSX_CMP_ALWAYS
+    pipe.render_state.s_zpass = RSX_STENCIL_REPLACE
+    pipe.stencil_ref = 7u8
+    let g0 = SoftVertex.ndc(-0.9f32, -0.9f32, 0.3f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32)
+    let g1 = SoftVertex.ndc(0.9f32, -0.9f32, 0.3f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32)
+    let g2 = SoftVertex.ndc(0.0f32, 0.9f32, 0.3f32, 0.0f32, 1.0f32, 0.0f32, 0.5f32)
+    fb.draw_triangle(g0, g1, g2, pipe, .None)
+    let blended = fb.get_pixel(32u32, 32u32)
+    // Expect ~128 red, ~128 green, 0 blue
+    assert(blended[0] >= 125u8 && blended[0] <= 131u8)
+    assert(blended[1] >= 125u8 && blended[1] <= 131u8)
+    assert(blended[2] == 0u8)
+    assert(fb.get_stencil(32u32, 32u32) == 7u8)
+    assert(approx_eq(fb.get_depth(32u32, 32u32), 0.3f32, 0.01f32))
+
+    // Present readback matches centre pixel ARGB
+    fb.present()
+    let center = fb.readback_center_argb()
+    assert(((center >> 24u32) & 0xFFu32) == 0xFFu32)
+    assert(((center >> 16u32) & 0xFFu32) == blended[0].to_u32())
+}
+
+test "perspective-correct UV texture sampling" {
+    let tex = SoftTexture.new(2u32, 1u32)
+    // Left texel red, right texel blue
+    tex.pixels[0] = 255u8; tex.pixels[3] = 255u8
+    tex.pixels[6] = 255u8; tex.pixels[7] = 255u8
+
+    let fb = SoftwareFramebuffer.new(64u32, 32u32)
+    let pipe = RasterPipeline.for_size(64u32, 32u32)
+    pipe.bilinear_tex = false
+    // Fullscreen quad with unequal w to exercise perspective correction
+    let v0 = SoftVertex.clip_uv(-1.0f32, -1.0f32, 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    let v1 = SoftVertex.clip_uv(4.0f32, -4.0f32, 2.0f32, 4.0f32, 1.0f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    let v2 = SoftVertex.clip_uv(4.0f32, 4.0f32, 2.0f32, 4.0f32, 1.0f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    let v3 = SoftVertex.clip_uv(-1.0f32, 1.0f32, 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    fb.draw_triangle(v0, v1, v2, pipe, .Some(tex))
+    fb.draw_triangle(v0, v2, v3, pipe, .Some(tex))
+    let left_px = fb.get_pixel(4u32, 16u32)
+    let mid_px = fb.get_pixel(32u32, 16u32)
+    let right_px = fb.get_pixel(58u32, 16u32)
+    assert(left_px[0] == 255u8 && left_px[2] == 0u8)
+    // At screen midpoint x=32, perspective-correct u = (0.5*0.25)/(0.5*1 + 0.5*0.25) = 0.2 < 0.5 -> RED (affine would give BLUE!)
+    assert(mid_px[0] == 255u8 && mid_px[2] == 0u8)
+    assert(right_px[2] == 255u8 && right_px[0] == 0u8)
+}
+
+test "DEPTH_BLUR clamping and DEPTH_BLUR_SMOOTH cubic B-spline post-process" {
+    let bo = DepthBlurConfig.blackout_area(2u32, true)
+    let clamped_k = depth_blur_clamp_k(bo.k, 2u32)
+    let start_a = -clamped_k[0] / clamped_k[1]
+    let end_a = (1.0f32 - clamped_k[0]) / clamped_k[1]
+    assert(approx_eq(start_a, 1500.0f32, 1.0f32))
+    assert(approx_eq(end_a, 8000.0f32, 1.0f32))
+    assert(approx_eq(depth_blur_clamp_strength(0.65f32, 2u32), 0.5f32, 1.0e-5f32))
+    assert(approx_eq(depth_blur_clamp_strength(0.65f32, 1u32), 0.65f32, 1.0e-5f32))
+
+    // Construct sharp checkerboard at far depth (z = 1.0)
+    let fb_off = SoftwareFramebuffer.new(64u32, 64u32)
+    let fb_blur = SoftwareFramebuffer.new(64u32, 64u32)
+    for y in 0u32..64u32 {
+        for x in 0u32..64u32 {
+            let white = ((x / 4u32) + (y / 4u32)) % 2u32 == 0u32
+            let v: u8 = if white { 255u8 } else { 0u8 }
+            fb_off.set_pixel(x, y, v, v, v, 255u8)
+            fb_blur.set_pixel(x, y, v, v, v, 255u8)
+            fb_off.set_depth(x, y, 1.0f32)
+            fb_blur.set_depth(x, y, 1.0f32)
+        }
+    }
+    fb_off.apply_depth_blur(DepthBlurConfig.blackout_area(0u32, true))
+    assert(fb_off.get_pixel(0u32, 0u32)[0] == 255u8)
+    assert(fb_off.get_pixel(4u32, 0u32)[0] == 0u8)
+
+    fb_blur.apply_depth_blur(DepthBlurConfig.blackout_area(2u32, true))
+    // High-contrast checkerboard must soften toward mid-gray
+    let p_bright = fb_blur.get_pixel(1u32, 1u32)[0]
+    let p_dark = fb_blur.get_pixel(5u32, 1u32)[0]
+    assert(p_bright < 255u8 && p_dark > 0u8)
+}
+
+test "D3D12 heap layout, command list barriers, queue fence, and swapchain" {
+    let heap_size = d3d12_srv_heap_size(true)
+    assert(heap_size < D3D12_MAX_SRV_HEAP_LIMIT)
+    let dev = D3d12DeviceContext.new(1920u32, 1080u32, true)
+    assert(dev.srv_heap.cpu_heap_start() == 0x100000u64)
+    assert(dev.srv_heap.gpu_heap_start() == 0x80000000u64)
+    let .Some(h5) = dev.srv_heap.handle_at(5u32) else { assert(false); return }
+    assert(h5.cpu_ptr == 0x100000u64 + 5u64 * 32u64)
+    assert(h5.gpu_ptr == 0x80000000u64 + 5u64 * 32u64)
+
+    let cb_info = d3d12_get_resource_allocation_info(D3d12ResourceDesc { width: 100u64, is_buffer: true, ..D3d12ResourceDesc {} })
+    assert(cb_info.alignment == 256u64 && cb_info.size_in_bytes == 256u64)
+
+    let cl = D3d12CommandList.new(1u32)
+    let res = D3d12Resource { id: 10u32, state: .Common, ..D3d12Resource {} }
+    assert(cl.transition(mut res, .RenderTarget))
+    assert(!cl.transition(mut res, .RenderTarget))
+    cl.draw_instanced(3u32, 1u32, 0u32)
+    cl.close()
+    assert(dev.queue.execute(cl))
+    dev.queue.signal(42u64)
+    assert(dev.queue.wait_for_value(42u64))
+
+    let next_idx = dev.swapchain.present(1u32, 42u64)
+    assert(next_idx == 1u32 && dev.swapchain.present_count == 1u64)
+    assert(dev.get_or_create_off_rt(0x0F340000u32, 1280u32, 720u32, RSX_BE_FMT_R8G8B8A8) is .Some(_))
+}
+
+test "Halton jitter, FSR/DLSS upscaler config, camera inverse, and software upscale" {
+    assert(approx_eq(halton(1i32, 2i32), 0.5f32, 1.0e-6f32))
+    assert(approx_eq(halton(2i32, 2i32), 0.25f32, 1.0e-6f32))
+    assert(approx_eq(halton(3i32, 2i32), 0.75f32, 1.0e-6f32))
+    assert(approx_eq(halton(1i32, 3i32), 1.0f32 / 3.0f32, 1.0e-5f32))
+
+    let cfg = UpscaleConfig.new(.AmdFsr, .Quality, .FsrFrameGen, 1920u32, 1080u32, 1280u32, 720u32)
+    assert(cfg.is_active() && cfg.is_upscaling() && cfg.effective_frame_gen())
+    assert(cfg.render_w == 1280u32 && cfg.render_h == 720u32)
+    assert(cfg.jphases >= 16u32 && cfg.jphases <= 64u32)
+    assert(cfg.mip_bias < -1.0f32)
+
+    // Floor at 720p when asking for Performance at 1080p
+    let perf = UpscaleConfig.new(.NvidiaDlss, .Performance, .Off, 1920u32, 1080u32, 1280u32, 720u32)
+    assert(perf.render_w == 1280u32 && perf.render_h == 720u32)
+
+    let (dx, dy) = jitter_ndc(0u32, 16u32, 1280u32, 720u32)
+    assert(approx_eq(dx, 0.0f32, 1.0e-6f32))
+    assert(dy > 0.0f32)
+
+    assert(draw_qualifies_for_jitter(true, 0x100u32, 1280u32, 720u32, 0x200u32, 1280u32, 720u32, 1280u32, 720u32, 1280u32, 720u32))
+    assert(!draw_qualifies_for_jitter(true, 0x100u32, 1280u32, 720u32, 0u32, 1280u32, 720u32, 1280u32, 720u32, 1280u32, 720u32))
+
+    let id: [f32; 16] = [
+        2.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 4.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let .Some(inv) = invert4x4(id) else { assert(false); return }
+    assert(approx_eq(inv[0], 0.5f32, 1.0e-5f32) && approx_eq(inv[5], 0.25f32, 1.0e-5f32))
+
+    let src = SoftwareFramebuffer.new(16u32, 16u32)
+    src.clear_color_rgba(80u8, 160u8, 240u8, 255u8)
+    let up = upscale_software_frame(src, 32u32, 32u32, 0.25f32)
+    let up_px = up.get_pixel(16u32, 16u32)
+    assert(up_px[0] == 80u8 && up_px[1] == 160u8 && up_px[2] == 240u8)
+}
+
+test "UI overlay renders settings menu, FPS/heartbeat HUD, F10 trainer, and valid PPM/BMP" {
+    let fb = SoftwareFramebuffer.new(320u32, 240u32)
+    fb.clear_color_rgba(0u8, 0u8, 0u8, 255u8)
+
+    let ov = RsxUiOverlay.new()
+    ov.tick_fps(60u64, 1.0f64)
+    ov.toggle_trainer(1000u64)
+    assert(ov.trainer_open)
+    assert(ov.pad_gate(1050u64) == 1i32)
+    ov.trainer.change(1u64, 1i32)
+    ov.trainer.change(2u64, 1i32)
+    ov.trainer.change(13u64, 1i32)
+    assert(ov.trainer.god_mode && ov.trainer.infinite_energy && ov.trainer.model_index == 1u32)
+
+    ov.render(mut fb, 1100u64)
+    let trainer_nz = fb.count_nonzero_pixels()
+    assert(trainer_nz > 500u64)
+
+    // Close trainer, verify pad latch drop, render active-cheats HUD + Settings menu
+    ov.toggle_trainer(1200u64)
+    assert(ov.pad_gate(1500u64) == 2i32)
+    assert(ov.pad_gate(1510u64) == 0i32)
+    assert(ov.trainer.hud_text().len() > 0u64)
+
+    fb.clear_color_rgba(0u8, 0u8, 0u8, 255u8)
+    ov.open_settings(false)
+    ov.settings_change(9u64, 1i32)
+    assert(ov.restart_note)
+    ov.render(mut fb, 1600u64)
+    assert(fb.count_nonzero_pixels() > 500u64)
+    let ini = ov.render_settings_ini()
+    assert(ini.len() > 50u64)
+
+    // Verify PPM ("P6\n320 240\n255\n" + 320*240*3 bytes) and actual pixel payload
+    let ppm = fb.encode_ppm()
+    let expected_header: [u8] = "P6\n320 240\n255\n"
+    assert(ppm.len() == expected_header.len() + 320u64 * 240u64 * 3u64)
+    for i in 0u64..expected_header.len() {
+        assert(ppm[i] == expected_header[i])
+    }
+    let sample_px = fb.get_pixel(20u32, 20u32)
+    let ppm_off = expected_header.len() + (20u64 * 320u64 + 20u64) * 3u64
+    assert(ppm[ppm_off] == sample_px[0] && ppm[ppm_off + 1u64] == sample_px[1] && ppm[ppm_off + 2u64] == sample_px[2])
+
+    // Verify BMP ("BM" header + exact 54 + 320*3*240 bytes) and bottom-up BGR payload
+    let bmp = fb.encode_bmp()
+    assert(bmp[0] == 66u8 && bmp[1] == 77u8)
+    assert(bmp.len() == 54u64 + 320u64 * 3u64 * 240u64)
+    let bmp_off = 54u64 + ((239u64 - 20u64) * 320u64 + 20u64) * 3u64
+    assert(bmp[bmp_off] == sample_px[2] && bmp[bmp_off + 1u64] == sample_px[1] && bmp[bmp_off + 2u64] == sample_px[0])
+
+    // Verify system dialog, pause hint, and watermark render non-zero pixels
+    ov.close_settings(1700u64)
+    ov.show_pause_hint = true
+    ov.watermark_on = true
+    fb.clear_color_rgba(0u8, 0u8, 0u8, 255u8)
+    ov.render(mut fb, 1800u64)
+    assert(fb.count_nonzero_pixels() > 100u64)
+
+    ov.dialog.open("Save game?", UI_DIALOG_YES_NO, false)
+    fb.clear_color_rgba(0u8, 0u8, 0u8, 255u8)
+    ov.render(mut fb, 1900u64)
+    assert(fb.count_nonzero_pixels() > 500u64)
+}

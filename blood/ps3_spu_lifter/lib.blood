@@ -1,0 +1,194 @@
+namespace ps3_spu_lifter
+
+// Pure Blood Cell SPU static recompiler toolchain:
+//   - disasm.blood:  Complete 32-bit Cell SPU instruction decoder (RRR/RI18/RI16/RI10/RI8/RR/RI7)
+//   - elf.blood:     32-bit BE SPU ELF & raw WWS jobmod/plugin analyzer, wrapper, rebaser, ident
+//   - opt.blood:     Register-cache (v95), indirect-branch fast hash (v177/v186), v200 xfloat/loopback
+//   - codegen.blood: Native Blood v0.0.21 SPU code generator (zero goto, zero C)
+
+pub const EM_SPU: u16 = 23u16
+pub const ET_EXEC: u16 = 2u16
+pub const PT_LOAD: u32 = 1u32
+pub const PF_X: u32 = 1u32
+pub const PF_W: u32 = 2u32
+pub const PF_R: u32 = 4u32
+
+pub const SHT_NULL: u32 = 0u32
+pub const SHT_PROGBITS: u32 = 1u32
+pub const SHT_SYMTAB: u32 = 2u32
+pub const SHT_STRTAB: u32 = 3u32
+pub const SHT_NOBITS: u32 = 8u32
+pub const SHF_ALLOC: u32 = 2u32
+pub const SHF_EXECINSTR: u32 = 4u32
+
+pub const STB_GLOBAL: u8 = 1u8
+pub const STT_FUNC: u8 = 2u8
+
+pub const SPU_LS_SIZE: u32 = 262144u32
+pub const SPU_LS_MASK: u32 = 0x3FFFFu32
+pub const SPU_LS_ALIGN16_MASK: u32 = 0x3FFF0u32
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// ============================================================================
+// Formatting & Bit Helpers
+// ============================================================================
+
+@overflow(wrap)
+pub fn sign_extend(value: u32, nbits: u32) -> i32 {
+    let shift = 32u32 - nbits
+    ((value << shift).to_i32()) >> shift.to_i32()
+}
+
+@overflow(wrap)
+pub fn bits_be(insn: u32, hi: u32, lo: u32) -> u32 {
+    let shift = 31u32 - lo
+    let width = lo - hi + 1u32
+    let mask = if width >= 32u32 { 0xFFFFFFFFu32 } else { (1u32 << width) - 1u32 }
+    (insn >> shift) & mask
+}
+
+pub fn push_hex_upper(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
+    let digits = "0123456789ABCDEF"
+    let tmp = std.bytes.Bytes.with_capacity(16u64)
+    let v = val
+    if v == 0u64 {
+        tmp.push_byte(48u8)
+    } else {
+        while v > 0u64 {
+            let nib = v & 0xFu64
+            tmp.push_byte(std.text.byte(digits, nib))
+            v = v >> 4u64
+        }
+    }
+    while tmp.len() < min_width {
+        tmp.push_byte(48u8)
+    }
+    let n = tmp.len()
+    for k in 0u64..n {
+        out.push_byte(tmp.byte(n - 1u64 - k))
+    }
+}
+
+pub fn push_hex_lower(mut out: std.bytes.Bytes, val: u64, min_width: u64) {
+    let digits = "0123456789abcdef"
+    let tmp = std.bytes.Bytes.with_capacity(16u64)
+    let v = val
+    if v == 0u64 {
+        tmp.push_byte(48u8)
+    } else {
+        while v > 0u64 {
+            let nib = v & 0xFu64
+            tmp.push_byte(std.text.byte(digits, nib))
+            v = v >> 4u64
+        }
+    }
+    while tmp.len() < min_width {
+        tmp.push_byte(48u8)
+    }
+    let n = tmp.len()
+    for k in 0u64..n {
+        out.push_byte(tmp.byte(n - 1u64 - k))
+    }
+}
+
+pub fn hex_u32(val: u32, width: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(width + 2u64)
+    push_hex_upper(mut b, val.to_u64(), width)
+    b.into_str_lossy()
+}
+
+pub fn hex_digest_lower(digest: [u8; 20]) -> str {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0u64..20u64 {
+        push_hex_lower(mut b, digest[i].to_u64(), 2u64)
+    }
+    b.into_str_lossy()
+}
+
+pub fn ascii_to_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = std.text.byte(s, i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn sort_unique_u32(move xs: Vec<u32>) -> Vec<u32> {
+    if xs.len() <= 1u64 {
+        return xs
+    }
+    std.slice.sort_u32(mut xs.slice_mut(0u64, xs.len()))
+    let out = Vec.with_capacity<u32>(xs.len())
+    let prev = xs[0]
+    out.push(prev)
+    for i in 1u64..xs.len() {
+        let v = xs[i]
+        if v != prev {
+            out.push(v)
+            prev = v
+        }
+    }
+    out
+}
+
+pub fn push_unique_u8(mut xs: Vec<u8>, v: u8) {
+    for i in 0u64..xs.len() {
+        if xs[i] == v {
+            return
+        }
+    }
+    xs.push(v)
+}
+
+pub fn contains_u8(xs: [u8], v: u8) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+pub fn contains_u32(xs: [u32], v: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+pub fn sort_u8_vec(mut xs: Vec<u8>) {
+    // Insertion sort (at most 128 SPU GPRs)
+    let n = xs.len()
+    for i in 1u64..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = key
+    }
+}
+
+pub fn normalise_prefix(prefix: str) -> str {
+    if prefix.len() == 0u64 {
+        return ""
+    }
+    if std.text.ends_with(prefix, "_") {
+        return prefix.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + 1u64)
+    b.push_str(prefix)
+    b.push_byte(95u8)
+    b.into_str_lossy()
+}

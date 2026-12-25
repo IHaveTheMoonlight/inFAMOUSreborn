@@ -43,6 +43,7 @@ infamous-recomp/settings.ini
 *.out.log
 *.err.log
 *.profraw
+*.profdata
 *.pdb
 *.ilk
 *.obj
@@ -54,3 +55,11 @@ __pycache__/
 *.pyc
 *.pre_*
 *.bak
+
+# Pure-Blood build caches, compiled host binaries, and local runtime configs
+.blood/
+blood/.blood/
+/infamous-blood
+/libps3_blood_bridge.so
+/settings.ini
+/blood_modules.ini

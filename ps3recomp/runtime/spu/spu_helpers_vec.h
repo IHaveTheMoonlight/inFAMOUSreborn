@@ -141,6 +141,66 @@ static inline u128 spu__v_fsm(u128 a_) {
     return spu__vo(_mm_cmpeq_epi32(v, bits));
 }
 
+/* Word-aligned quadword byte rotates/shifts: 1-instruction pshufd / psrldq / pslldq
+ * with zero shuffle-mask table loads when the immediate shift is a multiple of 4.
+ * Non-multiple-of-4 shifts fall through to the exact pshufb helpers in spu_helpers.h. */
+static inline __attribute__((always_inline)) u128 spu__v_rotqbyi(u128 a_, int sh) {
+    const __m128i A = spu__vi(a_);
+    switch (sh & 15) {
+    case 0:  return a_;
+    case 4:  return spu__vo(_mm_shuffle_epi32(A, _MM_SHUFFLE(0, 3, 2, 1)));
+    case 8:  return spu__vo(_mm_shuffle_epi32(A, _MM_SHUFFLE(1, 0, 3, 2)));
+    case 12: return spu__vo(_mm_shuffle_epi32(A, _MM_SHUFFLE(2, 1, 0, 3)));
+    default: return spu_rotqbyi(a_, sh);
+    }
+}
+static inline __attribute__((always_inline)) u128 spu__v_shlqbyi(u128 a_, int sh) {
+    sh &= 0x1F;
+    if (sh >= 16) return spu__vo(_mm_setzero_si128());
+    const __m128i A = spu__vi(a_);
+    switch (sh) {
+    case 0:  return a_;
+    case 4:  return spu__vo(_mm_srli_si128(A, 4));
+    case 8:  return spu__vo(_mm_srli_si128(A, 8));
+    case 12: return spu__vo(_mm_srli_si128(A, 12));
+    default: return spu_shlqbyi(a_, sh);
+    }
+}
+static inline __attribute__((always_inline)) u128 spu__v_rotqmbyi(u128 a_, int i7) {
+    const int sh = (0 - i7) & 0x1F;
+    if (sh >= 16) return spu__vo(_mm_setzero_si128());
+    const __m128i A = spu__vi(a_);
+    switch (sh) {
+    case 0:  return a_;
+    case 4:  return spu__vo(_mm_slli_si128(A, 4));
+    case 8:  return spu__vo(_mm_slli_si128(A, 8));
+    case 12: return spu__vo(_mm_slli_si128(A, 12));
+    default: return spu_rotqmbyi(a_, i7);
+    }
+}
+
+/* Single-source shufb(a, a, c): bit 4 (a vs b) is redundant, dropping the second
+ * pshufb, shift, and blendv completely. Bit-identical to spu_shufb(a, a, c) for all c. */
+static inline __attribute__((always_inline)) u128 spu__v_shufb_same(u128 a_, u128 c_) {
+    const __m128i A = spu__vi(a_), C = spu__vi(c_);
+    const __m128i idx = _mm_xor_si128(C, _mm_set1_epi8(0x03));
+    __m128i r = _mm_shuffle_epi8(A, idx);
+    const __m128i lut = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0,
+                                      (char)0xFF,(char)0xFF,(char)0x80,(char)0x80);
+    r = _mm_or_si128(r, _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(C, 4), _mm_set1_epi8(0x0F))));
+    return spu__vo(r);
+}
+
+/* Constant word splats: spu_shufb(a, a, splat(0x00010203 / 0x04050607 / 0x08090A0B / 0x0C0D0E0F)) */
+static inline __attribute__((always_inline)) u128 spu__v_splat_w0(u128 a_) { return spu__vo(_mm_shuffle_epi32(spu__vi(a_), 0x00)); }
+static inline __attribute__((always_inline)) u128 spu__v_splat_w1(u128 a_) { return spu__vo(_mm_shuffle_epi32(spu__vi(a_), 0x55)); }
+static inline __attribute__((always_inline)) u128 spu__v_splat_w2(u128 a_) { return spu__vo(_mm_shuffle_epi32(spu__vi(a_), 0xAA)); }
+static inline __attribute__((always_inline)) u128 spu__v_splat_w3(u128 a_) { return spu__vo(_mm_shuffle_epi32(spu__vi(a_), 0xFF)); }
+
+#define spu_rotqbyi  spu__v_rotqbyi
+#define spu_shlqbyi  spu__v_shlqbyi
+#define spu_rotqmbyi spu__v_rotqmbyi
+
 #define spu_splat_u32 spu__v_splat_u32
 #define spu_il     spu__v_il
 #define spu_ila    spu__v_ila

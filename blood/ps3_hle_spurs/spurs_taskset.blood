@@ -1,0 +1,1013 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// SPURS Taskset & Policy Module (spurs_taskset.h / .c, spurs_pm.c port)
+// Exact big-endian CellSpursTaskset layout in guest RAM, SpursTasksetContext
+// at LS 0x2700, context save/restore in guest RAM, and SPU stop-code syscalls.
+// ============================================================================
+
+// CellSpursTaskset offsets (main memory, 128-byte aligned)
+pub const CSTS_RUNNING: u32 = 0x00u32
+pub const CSTS_READY: u32 = 0x10u32
+pub const CSTS_PENDING_READY: u32 = 0x20u32
+pub const CSTS_ENABLED: u32 = 0x30u32
+pub const CSTS_SIGNALLED: u32 = 0x40u32
+pub const CSTS_WAITING: u32 = 0x50u32
+pub const CSTS_SPURS: u32 = 0x60u32
+pub const CSTS_ARGS: u32 = 0x68u32
+pub const CSTS_ENABLE_CLEAR_LS: u32 = 0x70u32
+pub const CSTS_WKL_FLAG_WAIT: u32 = 0x72u32
+pub const CSTS_LAST_SCHEDULED: u32 = 0x73u32
+pub const CSTS_WID: u32 = 0x74u32
+pub const CSTS_X78: u32 = 0x78u32
+pub const CSTS_TASKINFO: u32 = 0x80u32
+pub const CSTS_EXC_HANDLER: u32 = 0x1880u32
+pub const CSTS_EXC_HANDLER_ARG: u32 = 0x1888u32
+pub const CSTS_SIZE_FIELD: u32 = 0x1890u32
+pub const CSTS_EVENT_FLAG_ID1: u32 = 0x1898u32
+pub const CSTS_EVENT_FLAG_ID2: u32 = 0x189Cu32
+pub const CSTS_STRUCT_END: u32 = 0x1900u32
+
+// CellSpursTaskset::TaskInfo (48 bytes)
+pub const TI_SIZE: u32 = 48u32
+pub const TI_ARGS: u32 = 0x00u32
+pub const TI_ELF: u32 = 0x10u32
+pub const TI_CONTEXT: u32 = 0x18u32
+pub const TI_LS_PATTERN: u32 = 0x20u32
+
+// SpursTasksetContext (SPU local store @ 0x2700, size 0x900)
+pub const STC_BASE: u32 = 0x2700u32
+pub const STC_TEMP_TASKSET: u32 = 0x2700u32
+pub const STC_TEMP_TASKINFO: u32 = 0x2780u32
+pub const STC_TASKSET_PTR: u32 = 0x27B8u32
+pub const STC_KERNEL_MGMT_ADDR: u32 = 0x27C0u32
+pub const STC_SYSCALL_ADDR: u32 = 0x27C4u32
+pub const STC_SPU_NUM: u32 = 0x27CCu32
+pub const STC_DMA_TAG_ID: u32 = 0x27D0u32
+pub const STC_TASK_ID: u32 = 0x27D4u32
+pub const STC_MODULE_ID: u32 = 0x2840u32
+pub const STC_SAVED_LR: u32 = 0x2C80u32
+pub const STC_SAVED_SP: u32 = 0x2C90u32
+pub const STC_SAVED_R80_R127: u32 = 0x2CA0u32
+pub const STC_SAVED_FPSCR: u32 = 0x2FA0u32
+pub const STC_SAVED_EVENT_MASK: u32 = 0x2FB4u32
+pub const STC_TASKSET_MGMT_ADDR: u32 = 0x2FB8u32
+pub const STC_X2FC0: u32 = 0x2FC0u32
+pub const STC_X2FC8: u32 = 0x2FC8u32
+pub const STC_TASK_EXIT_CODE: u32 = 0x2FD0u32
+pub const STC_X2FD4: u32 = 0x2FD4u32
+pub const STC_STRUCT_END: u32 = 0x3000u32
+
+// Fixed LS addresses of the taskset Policy Module entry points
+pub const CELL_SPURS_TASKSET_PM_ENTRY_ADDR: u32 = 0xA00u32
+pub const CELL_SPURS_TASKSET_PM_SYSCALL_ADDR: u32 = 0xA70u32
+pub const CELL_SPURS_KERNEL_CONTEXT_ADDR: u32 = 0x100u32
+
+// SPU Task stop-code syscalls (low nibble of `stop <code>`)
+pub const CELL_SPURS_TASK_SYSCALL_EXIT: u32 = 0u32
+pub const CELL_SPURS_TASK_SYSCALL_YIELD: u32 = 1u32
+pub const CELL_SPURS_TASK_SYSCALL_WAIT_SIGNAL: u32 = 2u32
+pub const CELL_SPURS_TASK_SYSCALL_POLL: u32 = 3u32
+pub const CELL_SPURS_TASK_SYSCALL_RECV_WKL_FLAG: u32 = 4u32
+
+// Context save area geometry (256 KB LS / 128 bits = 2 KB per bit)
+pub const SPURS_LS_BLOCK: u32 = 2048u32
+pub const SPURS_CTX_HDR: u32 = 2048u32
+pub const SPURS_CTX_ALIGN: u32 = 128u32
+
+// TasksetAttribute guest layout
+pub const TSATTR_REVISION: u32 = 0x00u32
+pub const TSATTR_SDK_VERSION: u32 = 0x04u32
+pub const TSATTR_ARGS: u32 = 0x08u32
+pub const TSATTR_PRIORITY: u32 = 0x10u32
+pub const TSATTR_MAX_CONT: u32 = 0x18u32
+pub const TSATTR_SIZE: u32 = 0x1Cu32
+pub const TSATTR_FLAGS: u32 = 0x20u32
+pub const TSATTR_NAME_EA: u32 = 0x24u32
+
+// TaskAttribute guest layout
+pub const TATTR_REVISION: u32 = 0x00u32
+pub const TATTR_SIZE_CONTEXT: u32 = 0x04u32
+pub const TATTR_EA_CONTEXT: u32 = 0x08u32
+pub const TATTR_EA_ELF: u32 = 0x10u32
+pub const TATTR_LS_PATTERN_EA: u32 = 0x18u32
+pub const TATTR_ARGUMENT_EA: u32 = 0x1Cu32
+
+@derive(Copy, Eq)
+pub enum TaskSyscallResult {
+    Exited { code: i32 }
+    Yielded { next_task: i32 }
+    Signalled
+    WaitingSignal
+    PollResult { has_signal: bool, next_ready: i32 }
+    WorkloadFlag { flags: u64 }
+    Unknown { stop_code: u32 }
+}
+
+@derive(Copy, Eq)
+pub struct TaskSlot {
+    pub in_use: bool = false
+    pub taskset_ea: u32 = 0u32
+    pub task_id: u32 = 0u32
+    pub elf_ea: u64 = 0u64
+    pub context_ea: u32 = 0u32
+    pub context_size: u32 = 0u32
+    pub ls_pattern: [u32; 4] = [0u32; 4]
+    pub arg: [u32; 4] = [0u32; 4]
+    pub completed: bool = false
+    pub has_saved_ctx: bool = false
+    pub exit_code: i32 = 0i32
+}
+
+@derive(Copy, Eq)
+pub struct TasksetSlot {
+    pub active: bool = false
+    pub ea: u32 = 0u32
+    pub spurs_ea: u32 = 0u32
+    pub wid: u32 = 0u32
+    pub args: u64 = 0u64
+    pub size: u32 = 0u32
+    pub task_count: u32 = 0u32
+    pub shutdown_requested: bool = false
+    pub last_scheduled: u32 = 127u32
+    pub exit_handler_ea: u64 = 0u64
+    pub name_ea: u32 = 0u32
+}
+
+pub struct SpursTasksetManager {
+    pub tasksets: [TasksetSlot; 16]
+    pub tasks: Vec<TaskSlot>
+    pub taskset_active_mask: u32
+}
+
+pub fn SpursTasksetManager.new() -> SpursTasksetManager {
+    let empty = TasksetSlot {
+        active: false,
+        ea: 0u32,
+        spurs_ea: 0u32,
+        wid: 0u32,
+        args: 0u64,
+        size: 0u32,
+        task_count: 0u32,
+        shutdown_requested: false,
+        last_scheduled: 127u32,
+        exit_handler_ea: 0u64,
+        name_ea: 0u32,
+    }
+    SpursTasksetManager {
+        tasksets: [empty; 16],
+        tasks: Vec.with_capacity<TaskSlot>(16u64),
+        taskset_active_mask: 0u32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 128-bit MSB-first task bitset helpers on big-endian guest memory
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+pub fn spurs_taskset_taskinfo_ea(taskset_ea: u32, task_id: u32) -> u32 {
+    taskset_ea + CSTS_TASKINFO + task_id * TI_SIZE
+}
+
+@inline
+@overflow(wrap)
+pub fn spurs_bitset_set(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
+    let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
+    let mask = 0x80000000u32 >> (task_id & 31u32)
+    vm.write_u32(word_ea, vm.read_u32(word_ea) | mask)
+}
+
+@inline
+@overflow(wrap)
+pub fn spurs_bitset_clear(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
+    let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
+    let mask = 0x80000000u32 >> (task_id & 31u32)
+    vm.write_u32(word_ea, vm.read_u32(word_ea) & (mask ^ 0xFFFFFFFFu32))
+}
+
+@inline
+@overflow(wrap)
+pub fn spurs_bitset_test(vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) -> bool {
+    let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
+    let mask = 0x80000000u32 >> (task_id & 31u32)
+    (vm.read_u32(word_ea) & mask) != 0u32
+}
+
+// ----------------------------------------------------------------------------
+// Low-level BE CellSpursTaskset layout builders (spurs_taskset.c)
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+pub fn spurs_taskset_init(
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    spurs_ea: u32,
+    args: u64,
+    wid: u32,
+    size: u32,
+    evf1: u32,
+    evf2: u32,
+) {
+    let off: u32 = CSTS_RUNNING
+    while off <= CSTS_WAITING {
+        vm.write_u64(taskset_ea + off, 0u64)
+        vm.write_u64(taskset_ea + off + 8u32, 0u64)
+        off = off + 0x10u32
+    }
+    vm.write_u64(taskset_ea + CSTS_SPURS, spurs_ea.to_u64())
+    vm.write_u64(taskset_ea + CSTS_ARGS, args)
+    vm.write_u32(taskset_ea + CSTS_ENABLE_CLEAR_LS, 0x0000007Fu32)
+    vm.write_u32(taskset_ea + CSTS_WID, wid)
+    vm.write_u64(taskset_ea + CSTS_X78, 0u64)
+    vm.write_u32(taskset_ea + CSTS_SIZE_FIELD, size)
+    vm.write_u32(taskset_ea + CSTS_EVENT_FLAG_ID1, evf1)
+    vm.write_u32(taskset_ea + CSTS_EVENT_FLAG_ID2, evf2)
+}
+
+@overflow(wrap)
+pub fn spurs_taskset_add_task(
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+    elf_ea: u64,
+    context: u64,
+    arg: [u32; 4],
+    ls_pattern: [u32; 4],
+) {
+    let ti = spurs_taskset_taskinfo_ea(taskset_ea, task_id)
+    for i in 0u64..4u64 {
+        vm.write_u32(ti + TI_ARGS + i.to_u32() * 4u32, arg[i])
+    }
+    vm.write_u64(ti + TI_ELF, elf_ea)
+    vm.write_u64(ti + TI_CONTEXT, context)
+    for i in 0u64..4u64 {
+        vm.write_u32(ti + TI_LS_PATTERN + i.to_u32() * 4u32, ls_pattern[i])
+    }
+    spurs_bitset_set(mut vm, taskset_ea + CSTS_ENABLED, task_id)
+    spurs_bitset_set(mut vm, taskset_ea + CSTS_READY, task_id)
+}
+
+@overflow(wrap)
+pub fn spurs_taskset_set_exit_handler(
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    handler_ea: u64,
+) {
+    vm.write_u64(taskset_ea + CSTS_X78, handler_ea)
+}
+
+// ----------------------------------------------------------------------------
+// Policy Module task selection & LS context builder (spurs_pm.c)
+// ----------------------------------------------------------------------------
+// O(1) 128-bit MSB-first round-robin selection using leading_zeros across the
+// 4 ready & ~running u32 words (at most 8 guest memory reads instead of 256).
+@inline
+@overflow(wrap)
+pub fn spurs_pm_select_task(vm: ps3_vm.GuestVm, taskset_ea: u32, last_scheduled: u32) -> i32 {
+    let ready_ea = taskset_ea + CSTS_READY
+    let running_ea = taskset_ea + CSTS_RUNNING
+    let start = (last_scheduled + 1u32) & 127u32
+    let start_w = start >> 5u32
+    let start_b = start & 31u32
+    let hi_mask = 0xFFFFFFFFu32 >> start_b
+
+    // Word containing start: check bits start_b..31 first
+    let off0 = start_w * 4u32
+    let avail0 = vm.read_u32(ready_ea + off0) & (vm.read_u32(running_ea + off0) ^ 0xFFFFFFFFu32)
+    let c0 = avail0 & hi_mask
+    if c0 != 0u32 {
+        return ((start_w << 5u32) | std.u32.leading_zeros(c0)).to_i32()
+    }
+
+    // Remaining 3 words in wraparound order
+    for k in 1u32..4u32 {
+        let w = (start_w + k) & 3u32
+        let off = w * 4u32
+        let avail = vm.read_u32(ready_ea + off) & (vm.read_u32(running_ea + off) ^ 0xFFFFFFFFu32)
+        if avail != 0u32 {
+            return ((w << 5u32) | std.u32.leading_zeros(avail)).to_i32()
+        }
+    }
+
+    // Wrap back to bits 0..start_b of the starting word
+    if start_b != 0u32 {
+        let c_wrap = avail0 & (hi_mask ^ 0xFFFFFFFFu32)
+        if c_wrap != 0u32 {
+            return ((start_w << 5u32) | std.u32.leading_zeros(c_wrap)).to_i32()
+        }
+    }
+    -1i32
+}
+
+@inline
+@overflow(wrap)
+pub fn spurs_pm_mark_running(mut vm: ps3_vm.GuestVm, taskset_ea: u32, task_id: u32) {
+    spurs_bitset_clear(mut vm, taskset_ea + CSTS_READY, task_id)
+    spurs_bitset_set(mut vm, taskset_ea + CSTS_RUNNING, task_id)
+    let w = vm.read_u32(taskset_ea + 0x70u32)
+    vm.write_u32(taskset_ea + 0x70u32, (w & 0xFFFFFF00u32) | (task_id & 0xFFu32))
+}
+
+@inline
+@overflow(wrap)
+priv fn ls_write_be64(mut spu: ps3_cpu_state.SpuContext, lsa: u32, val: u64) {
+    spu.ls_write_u32(lsa, (val >> 32u64).to_u32())
+    spu.ls_write_u32(lsa + 4u32, val.to_u32())
+}
+
+@overflow(wrap)
+pub fn spurs_pm_build_context(
+    mut spu: ps3_cpu_state.SpuContext,
+    vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+    spu_num: u32,
+    dma_tag_id: u32,
+) -> u64 {
+    // Copy CellSpursTaskset header (0x80 bytes) into LS 0x2700
+    let o: u32 = 0u32
+    while o < 0x80u32 {
+        spu.ls_write_u32(STC_BASE + o, vm.read_u32(taskset_ea + o))
+        o = o + 4u32
+    }
+
+    ls_write_be64(mut spu, STC_TASKSET_PTR, taskset_ea.to_u64())
+    spu.ls_write_u32(STC_SPU_NUM, spu_num)
+    spu.ls_write_u32(STC_DMA_TAG_ID, dma_tag_id)
+    spu.ls_write_u32(STC_TASK_ID, task_id)
+    spu.ls_write_u32(STC_TASKSET_MGMT_ADDR, STC_BASE)
+    ls_write_be64(mut spu, STC_X2FC0, 0u64)
+    spu.ls_write_u32(STC_KERNEL_MGMT_ADDR, CELL_SPURS_KERNEL_CONTEXT_ADDR)
+    spu.ls_write_u32(STC_SYSCALL_ADDR, CELL_SPURS_TASKSET_PM_SYSCALL_ADDR)
+
+    // Populate SPURS kernel context (LS 0x100..0x1FF) with "TK" moduleId stamp
+    let spurs_lo = vm.read_u32(taskset_ea + 0x64u32)
+    ls_write_be64(mut spu, 0x1C0u32, spurs_lo.to_u64())
+    spu.ls_write_u32(0x1C8u32, spu_num)
+    spu.ls_write_u32(0x1CCu32, dma_tag_id)
+    spu.ls[0x1E4u64] = 84u8 // 'T'
+    spu.ls[0x1E5u64] = 75u8 // 'K'
+    spu.ls[0x1E6u64] = 84u8
+    spu.ls[0x1E7u64] = 75u8
+    spu.ls[0x1E8u64] = 84u8
+    spu.ls[0x1E9u64] = 75u8
+
+    // Copy selected task's TaskInfo (48 bytes) into LS 0x2780
+    let ti = spurs_taskset_taskinfo_ea(taskset_ea, task_id)
+    let t: u32 = 0u32
+    while t < TI_SIZE {
+        spu.ls_write_u32(STC_TEMP_TASKINFO + t, vm.read_u32(ti + t))
+        t = t + 4u32
+    }
+
+    // Full-coverage LS pattern (each emulated task owns a dedicated 256 KB LS)
+    spu.ls_write_u32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0x0u32, 0xFFFFFFFFu32)
+    spu.ls_write_u32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0x4u32, 0xFFFFFFFFu32)
+    spu.ls_write_u32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0x8u32, 0xFFFFFFFFu32)
+    spu.ls_write_u32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0xCu32, 0xFFFFFFFFu32)
+
+    vm.read_u64(ti + TI_ELF)
+}
+
+// ----------------------------------------------------------------------------
+// Task LS Pattern & Context Save/Restore in Guest RAM
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+pub fn task_get_read_only_area_pattern(
+    mut vm: ps3_vm.GuestVm,
+    pattern_ea: u32,
+    elf_ea: u32,
+) -> i32 {
+    if pattern_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+
+    if elf_ea != 0u32 {
+        let m0 = vm.read_u8(elf_ea)
+        let m1 = vm.read_u8(elf_ea + 1u32)
+        let m2 = vm.read_u8(elf_ea + 2u32)
+        let m3 = vm.read_u8(elf_ea + 3u32)
+        let cls = vm.read_u8(elf_ea + 4u32)
+        let data = vm.read_u8(elf_ea + 5u32)
+        if m0 == 0x7Fu8 && m1 == 69u8 && m2 == 76u8 && m3 == 70u8 && cls == 1u8 && data == 2u8 {
+            let e_phoff = vm.read_u32(elf_ea + 0x1Cu32)
+            let raw_ent = vm.read_u16(elf_ea + 0x2Au32).to_u32()
+            let e_phentsize = if raw_ent < 0x20u32 { 0x20u32 } else { raw_ent }
+            let e_phnum = vm.read_u16(elf_ea + 0x2Cu32).to_u32()
+            for i in 0u32..e_phnum {
+                let ph = elf_ea + e_phoff + i * e_phentsize
+                let p_type = vm.read_u32(ph + 0x00u32)
+                let p_vaddr = vm.read_u32(ph + 0x08u32)
+                let p_memsz = vm.read_u32(ph + 0x14u32)
+                let p_flags = vm.read_u32(ph + 0x18u32)
+                if p_type != 1u32 || p_memsz == 0u32 { continue }
+                if (p_flags & 2u32) != 0u32 { continue } // writable -> must save
+                if p_vaddr.to_u64() + p_memsz.to_u64() > ps3_cpu_state.SPU_LS_SIZE { continue }
+                let first = p_vaddr / SPURS_LS_BLOCK
+                let last = (p_vaddr + p_memsz - 1u32) / SPURS_LS_BLOCK
+                for b in first..=last {
+                    if b >= 128u32 { break }
+                    let shift = 63u64 - (b & 63u32).to_u64()
+                    let mask = 1u64 << shift
+                    if b < 64u32 {
+                        w0 = w0 | mask
+                    } else {
+                        w1 = w1 | mask
+                    }
+                }
+            }
+        }
+    }
+
+    vm.write_u64(pattern_ea, w0)
+    vm.write_u64(pattern_ea + 8u32, w1)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn task_get_context_save_area_size(
+    mut vm: ps3_vm.GuestVm,
+    size_out_ea: u32,
+    pattern_ea: u32,
+) -> i32 {
+    if size_out_ea == 0u32 || pattern_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let hi = vm.read_u64(pattern_ea)
+    let lo = vm.read_u64(pattern_ea + 8u32)
+    let blocks = std.u64.popcount(hi).to_u32() + std.u64.popcount(lo).to_u32()
+    let raw = SPURS_CTX_HDR + blocks * SPURS_LS_BLOCK
+    let aligned = (raw + SPURS_CTX_ALIGN - 1u32) & ((SPURS_CTX_ALIGN - 1u32) ^ 0xFFFFFFFFu32)
+    vm.write_u32(size_out_ea, aligned)
+    ps3_core.CELL_OK
+}
+
+@inline
+@overflow(wrap)
+priv fn pattern_bit_set(pat: [u32; 4], block: u32) -> bool {
+    let w = pat[(block >> 5u32).to_u64()]
+    let mask = 0x80000000u32 >> (block & 31u32)
+    (w & mask) != 0u32
+}
+
+@overflow(wrap)
+pub fn task_save_context(
+    mut vm: ps3_vm.GuestVm,
+    spu: ps3_cpu_state.SpuContext,
+    context_ea: u32,
+    ls_pattern: [u32; 4],
+) -> i32 {
+    if context_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    if (context_ea & 0x7Fu32) != 0u32 { return CELL_SPURS_TASK_ERROR_ALIGN }
+    // Save 128 SPU GPRs (2048 bytes header)
+    for r in 0u64..128u64 {
+        vm.write_u128(context_ea + r.to_u32() * 16u32, spu.gpr[r])
+    }
+    // Save only marked 2 KB LS blocks via MSB-first leading_zeros bit scan
+    let cursor = context_ea + SPURS_CTX_HDR
+    let ls_view = spu.ls.view_of()
+    for w in 0u32..4u32 {
+        let bits = ls_pattern[w.to_u64()]
+        while bits != 0u32 {
+            let b = std.u32.leading_zeros(bits)
+            bits = bits ^ (0x80000000u32 >> b)
+            let blk = (w << 5u32) | b
+            let src_base = (blk * SPURS_LS_BLOCK).to_u64()
+            vm.write_bytes(cursor, ls_view[src_base..(src_base + SPURS_LS_BLOCK.to_u64())])
+            cursor = cursor + SPURS_LS_BLOCK
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn task_restore_context(
+    mut spu: ps3_cpu_state.SpuContext,
+    vm: ps3_vm.GuestVm,
+    context_ea: u32,
+    ls_pattern: [u32; 4],
+) -> i32 {
+    if context_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    if (context_ea & 0x7Fu32) != 0u32 { return CELL_SPURS_TASK_ERROR_ALIGN }
+    for r in 0u64..128u64 {
+        spu.gpr[r] = vm.read_u128(context_ea + r.to_u32() * 16u32)
+    }
+    let cursor = context_ea + SPURS_CTX_HDR
+    for w in 0u32..4u32 {
+        let bits = ls_pattern[w.to_u64()]
+        while bits != 0u32 {
+            let b = std.u32.leading_zeros(bits)
+            bits = bits ^ (0x80000000u32 >> b)
+            let blk = (w << 5u32) | b
+            let dst_base = blk * SPURS_LS_BLOCK
+            let o: u32 = 0u32
+            while o < SPURS_LS_BLOCK {
+                spu.ls_write_u32(dst_base + o, vm.read_u32(cursor + o))
+                o = o + 4u32
+            }
+            cursor = cursor + SPURS_LS_BLOCK
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+// ----------------------------------------------------------------------------
+// High-level Taskset & Task Lifecycle Manager
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn find_taskset(mgr: SpursTasksetManager, ea: u32) -> i32 {
+    let mask = mgr.taskset_active_mask & 0xFFFFu32
+    while mask != 0u32 {
+        let i = std.u32.trailing_zeros(mask)
+        if mgr.tasksets[i.to_u64()].ea == ea {
+            return i.to_i32()
+        }
+        mask = mask & (mask - 1u32)
+    }
+    -1i32
+}
+
+@inline
+priv fn find_task_idx(mgr: SpursTasksetManager, taskset_ea: u32, task_id: u32) -> i32 {
+    let n = mgr.tasks.len()
+    for i in 0u64..n {
+        if mgr.tasks[i].in_use && mgr.tasks[i].taskset_ea == taskset_ea && mgr.tasks[i].task_id == task_id {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn spurs_taskset_attribute_initialize(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    vm.memset(attr_ea, 0u8, 0x40u64)
+    vm.write_u32(attr_ea + TSATTR_REVISION, 1u32)
+    vm.write_u32(attr_ea + TSATTR_MAX_CONT, 1u32)
+    vm.write_u32(attr_ea + TSATTR_SIZE, CSTS_STRUCT_END)
+    ps3_core.CELL_OK
+}
+
+pub fn spurs_taskset_attribute_set_name(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    name_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + TSATTR_NAME_EA, name_ea)
+    ps3_core.CELL_OK
+}
+
+pub fn spurs_taskset_attribute_set_size(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    size: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + TSATTR_SIZE, size)
+    ps3_core.CELL_OK
+}
+
+pub fn spurs_task_attribute_initialize(
+    mut vm: ps3_vm.GuestVm,
+    attr_ea: u32,
+    revision: u32,
+    elf_ea: u64,
+    context_ea: u64,
+    size_context: u32,
+    ls_pattern_ea: u32,
+    argument_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    vm.write_u32(attr_ea + TATTR_REVISION, revision)
+    vm.write_u32(attr_ea + TATTR_SIZE_CONTEXT, size_context)
+    vm.write_u64(attr_ea + TATTR_EA_CONTEXT, context_ea)
+    vm.write_u64(attr_ea + TATTR_EA_ELF, elf_ea)
+    vm.write_u32(attr_ea + TATTR_LS_PATTERN_EA, ls_pattern_ea)
+    vm.write_u32(attr_ea + TATTR_ARGUMENT_EA, argument_ea)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursTasksetManager.create_taskset(
+    mut mgr: SpursTasksetManager,
+    mut spurs_rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    taskset_ea: u32,
+    args: u64,
+    prio_ea: u32,
+    max_contention: u32,
+) -> i32 {
+    if spurs_ea == 0u32 || taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    if (taskset_ea & 0x7Fu32) != 0u32 { return CELL_SPURS_TASK_ERROR_ALIGN }
+
+    let free = (mgr.taskset_active_mask ^ 0xFFFFu32) & 0xFFFFu32
+    if free == 0u32 { return CELL_SPURS_TASK_ERROR_NOMEM }
+    let slot = std.u32.trailing_zeros(free)
+
+    // Register workload slot on SPURS if initialized
+    let wid: u32 = 0u32
+    let wid_scratch = taskset_ea + CSTS_WID
+    let wkl_rc = spurs_rt.add_workload(
+        mut vm,
+        spurs_ea,
+        wid_scratch,
+        CELL_SPURS_TASKSET_PM_ENTRY_ADDR,
+        0x2000u32,
+        taskset_ea.to_u64(),
+        prio_ea,
+        1u32,
+        max_contention,
+    )
+    if wkl_rc == ps3_core.CELL_OK {
+        wid = vm.read_u32(wid_scratch)
+    }
+
+    spurs_taskset_init(mut vm, taskset_ea, spurs_ea, args, wid, CSTS_STRUCT_END, 0u32, 0u32)
+    mgr.taskset_active_mask = mgr.taskset_active_mask | (1u32 << slot)
+    mgr.tasksets[slot.to_u64()] = TasksetSlot {
+        active: true,
+        ea: taskset_ea,
+        spurs_ea,
+        wid,
+        args,
+        size: CSTS_STRUCT_END,
+        task_count: 0u32,
+        shutdown_requested: false,
+        last_scheduled: 127u32,
+        exit_handler_ea: 0u64,
+        name_ea: 0u32,
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursTasksetManager.create_taskset_with_attribute(
+    mut mgr: SpursTasksetManager,
+    mut spurs_rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    taskset_ea: u32,
+    attr_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let args = vm.read_u64(attr_ea + TSATTR_ARGS)
+    let max_c = vm.read_u32(attr_ea + TSATTR_MAX_CONT)
+    let name_ea = vm.read_u32(attr_ea + TSATTR_NAME_EA)
+    let rc = mgr.create_taskset(
+        mut spurs_rt,
+        mut vm,
+        spurs_ea,
+        taskset_ea,
+        args,
+        attr_ea + TSATTR_PRIORITY,
+        max_c,
+    )
+    if rc == ps3_core.CELL_OK {
+        let idx = find_taskset(mgr, taskset_ea)
+        if idx >= 0i32 {
+            mgr.tasksets[idx.to_u64()].name_ea = name_ea
+            let sz = vm.read_u32(attr_ea + TSATTR_SIZE)
+            if sz != 0u32 {
+                mgr.tasksets[idx.to_u64()].size = sz
+                vm.write_u32(taskset_ea + CSTS_SIZE_FIELD, sz)
+            }
+        }
+    }
+    rc
+}
+
+pub fn SpursTasksetManager.shutdown_taskset(mut mgr: SpursTasksetManager, taskset_ea: u32) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let idx = find_taskset(mgr, taskset_ea)
+    if idx < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+    mgr.tasksets[idx.to_u64()].shutdown_requested = true
+    ps3_core.CELL_OK
+}
+
+pub fn SpursTasksetManager.join_taskset(mgr: SpursTasksetManager, taskset_ea: u32) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let idx = find_taskset(mgr, taskset_ea)
+    if idx < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+    for i in 0u64..mgr.tasks.len() {
+        if mgr.tasks[i].in_use && mgr.tasks[i].taskset_ea == taskset_ea && !mgr.tasks[i].completed {
+            return CELL_SPURS_TASK_ERROR_AGAIN
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursTasksetManager.destroy_taskset(
+    mut mgr: SpursTasksetManager,
+    mut spurs_rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let idx = find_taskset(mgr, taskset_ea)
+    if idx < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+    let ts = mgr.tasksets[idx.to_u64()]
+    if ts.spurs_ea != 0u32 {
+        let _ = spurs_rt.remove_workload(mut vm, ts.spurs_ea, ts.wid)
+    }
+    for i in 0u64..mgr.tasks.len() {
+        if mgr.tasks[i].taskset_ea == taskset_ea {
+            mgr.tasks[i].in_use = false
+        }
+    }
+    mgr.tasksets[idx.to_u64()].active = false
+    mgr.taskset_active_mask = mgr.taskset_active_mask & ((1u32 << idx.to_u32()) ^ 0xFFFFFFFFu32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursTasksetManager.create_task(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id_out_ea: u32,
+    elf_ea: u64,
+    context_ea: u32,
+    size_context: u32,
+    ls_pattern_ea: u32,
+    argument_ea: u32,
+) -> i32 {
+    if taskset_ea == 0u32 || task_id_out_ea == 0u32 {
+        return CELL_SPURS_TASK_ERROR_NULL_POINTER
+    }
+    let ts_idx = find_taskset(mgr, taskset_ea)
+    if ts_idx < 0i32 { return CELL_SPURS_TASK_ERROR_STAT }
+
+    // Find first free task id in 0..127 via MSB-first word scan (1..4 reads)
+    let chosen_id: i32 = -1i32
+    for w in 0u32..4u32 {
+        let free = vm.read_u32(taskset_ea + CSTS_ENABLED + w * 4u32) ^ 0xFFFFFFFFu32
+        if free != 0u32 {
+            chosen_id = ((w << 5u32) | std.u32.leading_zeros(free)).to_i32()
+            break
+        }
+    }
+    if chosen_id < 0i32 { return CELL_SPURS_TASK_ERROR_NOMEM }
+    let tid = chosen_id.to_u32()
+
+    let arg: [u32; 4] = [0u32; 4]
+    let pat: [u32; 4] = [0u32; 4]
+    if argument_ea != 0u32 {
+        for i in 0u64..4u64 {
+            arg[i] = vm.read_u32(argument_ea + i.to_u32() * 4u32)
+        }
+    }
+    if ls_pattern_ea != 0u32 {
+        for i in 0u64..4u64 {
+            pat[i] = vm.read_u32(ls_pattern_ea + i.to_u32() * 4u32)
+        }
+    }
+
+    spurs_taskset_add_task(mut vm, taskset_ea, tid, elf_ea, context_ea.to_u64(), arg, pat)
+    let new_slot = TaskSlot {
+        in_use: true,
+        taskset_ea,
+        task_id: tid,
+        elf_ea,
+        context_ea,
+        context_size: size_context,
+        ls_pattern: pat,
+        arg,
+        completed: false,
+        has_saved_ctx: false,
+        exit_code: 0i32,
+    }
+    let reused = false
+    for i in 0u64..mgr.tasks.len() {
+        if !mgr.tasks[i].in_use {
+            mgr.tasks[i] = new_slot
+            reused = true
+            break
+        }
+    }
+    if !reused {
+        mgr.tasks.push(new_slot)
+    }
+    mgr.tasksets[ts_idx.to_u64()].task_count = mgr.tasksets[ts_idx.to_u64()].task_count + 1u32
+    vm.write_u32(task_id_out_ea, tid)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn SpursTasksetManager.create_task_with_attribute(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id_out_ea: u32,
+    attr_ea: u32,
+) -> i32 {
+    if attr_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let sz_ctx = vm.read_u32(attr_ea + TATTR_SIZE_CONTEXT)
+    let ctx_ea = vm.read_u64(attr_ea + TATTR_EA_CONTEXT).to_u32()
+    let elf_ea = vm.read_u64(attr_ea + TATTR_EA_ELF)
+    let pat_ea = vm.read_u32(attr_ea + TATTR_LS_PATTERN_EA)
+    let arg_ea = vm.read_u32(attr_ea + TATTR_ARGUMENT_EA)
+    mgr.create_task(mut vm, taskset_ea, task_id_out_ea, elf_ea, ctx_ea, sz_ctx, pat_ea, arg_ea)
+}
+
+@overflow(wrap)
+pub fn SpursTasksetManager.dispatch_next_task(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    mut spu: ps3_cpu_state.SpuContext,
+    spu_num: u32,
+    dma_tag_id: u32,
+) -> Result<u32, i32> {
+    let ts_idx = find_taskset(mgr, taskset_ea)
+    if ts_idx < 0i32 { return .Err(CELL_SPURS_TASK_ERROR_STAT) }
+    let last = mgr.tasksets[ts_idx.to_u64()].last_scheduled
+    let picked = spurs_pm_select_task(vm, taskset_ea, last)
+    if picked < 0i32 { return .Err(CELL_SPURS_TASK_ERROR_AGAIN) }
+    let tid = picked.to_u32()
+    spurs_pm_mark_running(mut vm, taskset_ea, tid)
+    mgr.tasksets[ts_idx.to_u64()].last_scheduled = tid
+
+    let t_idx = find_task_idx(mgr, taskset_ea, tid)
+    if t_idx >= 0i32 {
+        let slot = mgr.tasks[t_idx.to_u64()]
+        if slot.has_saved_ctx && slot.context_ea != 0u32 {
+            let _ = task_restore_context(mut spu, vm, slot.context_ea, slot.ls_pattern)
+        }
+    }
+    let _ = spurs_pm_build_context(mut spu, vm, taskset_ea, tid, spu_num, dma_tag_id)
+    spu.status = ps3_cpu_state.SPU_STATUS_RUNNING
+    .Ok(tid)
+}
+
+pub fn SpursTasksetManager.exit_task(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+    exit_code: i32,
+) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let t_idx = find_task_idx(mgr, taskset_ea, task_id)
+    if t_idx < 0i32 { return CELL_SPURS_TASK_ERROR_SRCH }
+    spurs_bitset_clear(mut vm, taskset_ea + CSTS_RUNNING, task_id)
+    spurs_bitset_clear(mut vm, taskset_ea + CSTS_READY, task_id)
+    spurs_bitset_clear(mut vm, taskset_ea + CSTS_WAITING, task_id)
+    spurs_bitset_clear(mut vm, taskset_ea + CSTS_ENABLED, task_id)
+    mgr.tasks[t_idx.to_u64()].completed = true
+    mgr.tasks[t_idx.to_u64()].exit_code = exit_code
+    ps3_core.CELL_OK
+}
+
+pub fn SpursTasksetManager.yield_task(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+    spu: ps3_cpu_state.SpuContext,
+) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let t_idx = find_task_idx(mgr, taskset_ea, task_id)
+    if t_idx < 0i32 { return CELL_SPURS_TASK_ERROR_SRCH }
+    let ti = t_idx.to_u64()
+    if mgr.tasks[ti].context_ea != 0u32 {
+        let _ = task_save_context(mut vm, spu, mgr.tasks[ti].context_ea, mgr.tasks[ti].ls_pattern)
+        mgr.tasks[ti].has_saved_ctx = true
+    }
+    spurs_bitset_clear(mut vm, taskset_ea + CSTS_RUNNING, task_id)
+    spurs_bitset_set(mut vm, taskset_ea + CSTS_READY, task_id)
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn SpursTasksetManager.send_signal(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    if task_id >= 128u32 { return CELL_SPURS_TASK_ERROR_INVAL }
+    let _ = find_task_idx(mgr, taskset_ea, task_id)
+    spurs_bitset_set(mut vm, taskset_ea + CSTS_SIGNALLED, task_id)
+    if spurs_bitset_test(vm, taskset_ea + CSTS_WAITING, task_id) {
+        spurs_bitset_clear(mut vm, taskset_ea + CSTS_WAITING, task_id)
+        spurs_bitset_set(mut vm, taskset_ea + CSTS_READY, task_id)
+    }
+    ps3_core.CELL_OK
+}
+
+@inline
+pub fn SpursTasksetManager.wait_signal(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+    spu: ps3_cpu_state.SpuContext,
+) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    if task_id >= 128u32 { return CELL_SPURS_TASK_ERROR_INVAL }
+    if spurs_bitset_test(vm, taskset_ea + CSTS_SIGNALLED, task_id) {
+        spurs_bitset_clear(mut vm, taskset_ea + CSTS_SIGNALLED, task_id)
+        return ps3_core.CELL_OK
+    }
+    let t_idx = find_task_idx(mgr, taskset_ea, task_id)
+    if t_idx >= 0i32 {
+        let ti = t_idx.to_u64()
+        if mgr.tasks[ti].context_ea != 0u32 {
+            let _ = task_save_context(mut vm, spu, mgr.tasks[ti].context_ea, mgr.tasks[ti].ls_pattern)
+            mgr.tasks[ti].has_saved_ctx = true
+        }
+    }
+    spurs_bitset_clear(mut vm, taskset_ea + CSTS_RUNNING, task_id)
+    spurs_bitset_set(mut vm, taskset_ea + CSTS_WAITING, task_id)
+    CELL_SPURS_TASK_ERROR_AGAIN
+}
+
+@inline
+pub fn SpursTasksetManager.poll_task(vm: ps3_vm.GuestVm, taskset_ea: u32, task_id: u32) -> (bool, i32) {
+    let has_sig = spurs_bitset_test(vm, taskset_ea + CSTS_SIGNALLED, task_id)
+    let next = spurs_pm_select_task(vm, taskset_ea, task_id)
+    (has_sig, next)
+}
+
+pub fn SpursTasksetManager.join_task(
+    mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+    exit_code_out_ea: u32,
+) -> i32 {
+    if taskset_ea == 0u32 { return CELL_SPURS_TASK_ERROR_NULL_POINTER }
+    let t_idx = find_task_idx(mgr, taskset_ea, task_id)
+    if t_idx < 0i32 { return CELL_SPURS_TASK_ERROR_SRCH }
+    let slot = mgr.tasks[t_idx.to_u64()]
+    if !slot.completed {
+        return CELL_SPURS_TASK_ERROR_AGAIN
+    }
+    if exit_code_out_ea != 0u32 {
+        vm.write_u32(exit_code_out_ea, slot.exit_code.to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+// Handle SPURS taskset SPU stop-code syscalls (low nibble of stop operand)
+@overflow(wrap)
+pub fn SpursTasksetManager.handle_syscall(
+    mut mgr: SpursTasksetManager,
+    mut vm: ps3_vm.GuestVm,
+    taskset_ea: u32,
+    task_id: u32,
+    mut spu: ps3_cpu_state.SpuContext,
+    stop_code: u32,
+) -> TaskSyscallResult {
+    let op = stop_code & 0xFu32
+    spu.stop_code = stop_code
+    match op {
+        0 => {
+            // CELL_SPURS_TASK_SYSCALL_EXIT: exit code in STC_TASK_EXIT_CODE or r3.w0
+            let code_ls = spu.ls_read_u32(STC_TASK_EXIT_CODE)
+            let code = if code_ls != 0u32 { code_ls.to_i32() } else { spu.gpr[3].w0.to_i32() }
+            let _ = mgr.exit_task(mut vm, taskset_ea, task_id, code)
+            spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+            .Exited { code }
+        },
+        1 => {
+            // CELL_SPURS_TASK_SYSCALL_YIELD
+            let _ = mgr.yield_task(mut vm, taskset_ea, task_id, spu)
+            let next = spurs_pm_select_task(vm, taskset_ea, task_id)
+            .Yielded { next_task: next }
+        },
+        2 => {
+            // CELL_SPURS_TASK_SYSCALL_WAIT_SIGNAL
+            let rc = mgr.wait_signal(mut vm, taskset_ea, task_id, spu)
+            if rc == ps3_core.CELL_OK {
+                .Signalled
+            } else {
+                spu.status = ps3_cpu_state.SPU_STATUS_WAITING_CHANNEL
+                .WaitingSignal
+            }
+        },
+        3 => {
+            // CELL_SPURS_TASK_SYSCALL_POLL
+            let pair = SpursTasksetManager.poll_task(vm, taskset_ea, task_id)
+            let has_sig = pair.0
+            let next = pair.1
+            let res: u32 = if has_sig || next >= 0i32 { 1u32 } else { 0u32 }
+            spu.gpr[3] = ps3_core.U128.from_u32s(res, 0u32, 0u32, 0u32)
+            .PollResult { has_signal: has_sig, next_ready: next }
+        },
+        4 => {
+            // CELL_SPURS_TASK_SYSCALL_RECV_WKL_FLAG
+            let spurs_ea = vm.read_u64(taskset_ea + CSTS_SPURS).to_u32()
+            let wid = vm.read_u32(taskset_ea + CSTS_WID)
+            let flags = SpursRuntime.recv_workload_flag(vm, spurs_ea, wid)
+            spu.gpr[3] = ps3_core.U128.from_u64s(flags, 0u64)
+            .WorkloadFlag { flags }
+        },
+        _ => .Unknown { stop_code },
+    }
+}

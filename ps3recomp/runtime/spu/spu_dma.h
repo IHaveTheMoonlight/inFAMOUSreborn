@@ -20,8 +20,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <stdio.h>
 #include "../platform/win32_compat.h"
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -36,39 +38,36 @@ extern uint8_t* vm_base;
  * Queries the page state and demand-commits on first touch; the whole
  * [ea, ea+size) range must be committed and accessible.
  * Returns 1 if the range is safe to memcpy. */
+static __attribute__((noinline, cold)) int mfc_ea_commit_page_slow(uint32_t pg)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    MEMORY_BASIC_INFORMATION mbi;
+    uint8_t* p = vm_base + ((uintptr_t)pg << 16);
+    if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
+    if (mbi.State != MEM_COMMIT) {
+        if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return 0;
+    } else if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
+        return 0;
+    }
+    g_vm_page_bitmap[pg >> 3] |= (uint8_t)(1u << (pg & 7));
+    return 1;
+}
+
 static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
 {
-    /* The VM reserves the full 32-bit guest space but only commits specific
-     * regions (main mem, stack, RSX). A DMA to an uncommitted page must
-     * commit it on demand rather than crash. A bitmap caches the per-64K-page
-     * committed state so the steady-state cost is two bit tests; only a first
-     * touch per page pays the VirtualQuery syscall. */
     uint32_t e = (uint32_t)ea;
-    if (size == 0) return 0;
-    if ((uint64_t)e + (uint64_t)size > 0x100000000ull) return 0;   /* past 4 GB */
-    if (!vm_base) return 0;
-    /* Committed-page bitmap as a self-healing CACHE of VirtualQuery. The
-     * demand-commit fault handler seeds it, but regions the host commits
-     * directly (the D3D12 backend's VRAM window never faults) start unseeded
-     * -- treating the bitmap as authoritative rejected every Bink decode DMA
-     * (green movie). On a miss, fall back to ONE VirtualQuery and remember
-     * the answer: first touch per 64K page pays the syscall, steady state is
-     * two bit tests. (The all-syscall version was 94 CPU-s per 50 s run.) */
-    { extern uint8_t g_vm_page_bitmap[65536 / 8];
-      uint32_t last = e + size - 1;
-      uint32_t pg[2] = { e >> 16, last >> 16 };
-      for (int i = 0; i < (pg[0] == pg[1] ? 1 : 2); i++) {
-          if ((g_vm_page_bitmap[pg[i] >> 3] >> (pg[i] & 7)) & 1) continue;
-          MEMORY_BASIC_INFORMATION mbi;
-          uint8_t* p = vm_base + ((uintptr_t)pg[i] << 16);
-          if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
-          if (mbi.State != MEM_COMMIT) {
-              if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return 0;
-          } else if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
-              return 0;
-          }
-          g_vm_page_bitmap[pg[i] >> 3] |= (uint8_t)(1u << (pg[i] & 7));
-      }
+    if (__builtin_expect(size == 0 || (uint64_t)e + (uint64_t)size > 0x100000000ull || !vm_base, 0))
+        return 0;
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    uint32_t pg0 = e >> 16;
+    uint32_t pg1 = (e + size - 1u) >> 16;
+    if (__builtin_expect(((g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) & 1u) == 0u, 0)) {
+        if (!mfc_ea_commit_page_slow(pg0)) return 0;
+    }
+    if (__builtin_expect(pg1 != pg0, 0)) {
+        if (__builtin_expect(((g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u) == 0u, 0)) {
+            if (!mfc_ea_commit_page_slow(pg1)) return 0;
+        }
     }
     return 1;
 }
@@ -218,7 +217,7 @@ static inline int v246c_dmapf_now(void)
 {
     int f = g_v246c_dmapf;
     if (__builtin_expect(f < 0, 0)) f = v246c_dmapf_init();
-    if (__builtin_expect(f == 0, 1)) return 0;
+    if (__builtin_expect(f == 0, 0)) return 0;
     const int ph = g_v246c_dmapf_phase;
     return (ph < 0 || (g_ab_phase & 1) == ph) ? f : 0;
 }
@@ -252,8 +251,70 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
         default: break;
         }
     }
+#if defined(__AVX2__)
+    /* Fast inline AVX2 path for all 16-byte-aligned SPU DMAs up to MFC_MAX_DMA_SIZE (16 KB):
+     * 128-byte unrolled loop eliminates vcruntime140.dll!memcpy calls on large mesh/audio DMAs. */
+    if (__builtin_expect((n & 15u) == 0u, 1)) {
+        uint32_t off = 0u;
+        for (; off + 128u <= n; off += 128u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 64u));
+            __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 96u));
+            _mm256_storeu_si256((__m256i*)(void*)(d + off), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off + 32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off + 64u), v2);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off + 96u), v3);
+        }
+        for (; off + 32u <= n; off += 32u) {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off));
+            _mm256_storeu_si256((__m256i*)(void*)(d + off), v0);
+        }
+        if (off < n) {
+            __builtin_memcpy(d + off, s + off, 16);
+        }
+        return;
+    }
+#endif
 #endif
     memcpy(d, s, n);
+}
+
+/* Inline 64-bit word scan over spu_coherency.c's 1-bit-per-128B-line bitmap.
+ * Collapses up to 128 per-line cross-TU calls on a 16 KB PUT into 1 byte load (single line)
+ * or 1-3 64-bit bitmap word loads (covering 8 KB of guest RAM per load). */
+static inline __attribute__((always_inline)) int spu_coh_range_reserved_fast(uint32_t a0, uint32_t a1)
+{
+    extern unsigned char s_coh_bitmap[];
+    extern volatile int s_coh_armed;
+    if (__builtin_expect(!s_coh_armed, 0)) return 0;
+    const uint32_t l0 = a0 >> 7;
+    if (__builtin_expect(a0 == a1, 1))
+        return (s_coh_bitmap[l0 >> 3] >> (l0 & 7u)) & 1u;
+    const uint32_t l1 = a1 >> 7;
+    const uint32_t b0 = l0 >> 3;
+    const uint32_t b1 = l1 >> 3;
+    if (b0 == b1) {
+        const uint32_t mask = ((1u << (l1 - l0 + 1u)) - 1u) << (l0 & 7u);
+        return (s_coh_bitmap[b0] & mask) != 0u;
+    }
+    /* First partial byte */
+    if ((s_coh_bitmap[b0] >> (l0 & 7u)) != 0u) return 1;
+    /* Middle full bytes, scanned 8 bytes (64 lines = 8 KB guest RAM) at a time */
+    uint32_t b = b0 + 1u;
+    while (b + 8u <= b1) {
+        uint64_t w;
+        __builtin_memcpy(&w, s_coh_bitmap + b, 8);
+        if (w != 0ull) return 1;
+        b += 8u;
+    }
+    while (b < b1) {
+        if (s_coh_bitmap[b] != 0u) return 1;
+        b++;
+    }
+    /* Last partial byte (bits 0..(l1 & 7)) */
+    const uint32_t end_mask = (2u << (l1 & 7u)) - 1u;
+    return (s_coh_bitmap[b1] & end_mask) != 0u;
 }
 static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t ea,
                                        uint32_t size, uint32_t cmd)
@@ -294,7 +355,7 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
         if (dmastat) { st->n_get++; st->b_get += size; }
         { extern int g_cri_video_dma;
           if (spu->image_id == 22 && size > 0x100) g_cri_video_dma = 1; }
-        if (__builtin_expect(g_v246c_dmapf != 0, 0) && (v246c_dmapf_now() & 2)) {   /* v246C stride prefetch */
+        if (__builtin_expect(g_v246c_dmapf != 0, 1) && (v246c_dmapf_now() & 2)) {   /* v246C stride prefetch */
             v246c_pf_tls* pt = &g_v246c_pf;
             const int32_t d = (int32_t)((uint32_t)ea - pt->last_ea);
             if (d == pt->stride && d != 0 && d >= -65536 && d <= 65536)
@@ -302,8 +363,14 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
             pt->stride = d; pt->last_ea = (uint32_t)ea;
         }
         spu_dma_copy(ls_ptr, ea_ptr, size);
-        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
-          spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
+        { extern int g_spu_ovl_fast_skip;
+          extern volatile int g_occ_live;
+          if (__builtin_expect(size >= 512u || !g_spu_ovl_fast_skip || g_occ_live > 0 ||
+              (spu->resident_code[0].image_id | spu->resident_code[1].image_id |
+               spu->resident_code[2].image_id | spu->resident_code[3].image_id) != 0, 0)) {
+              extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+              spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size);
+          } }
     } else if (mfc_is_put(cmd)) {
         if (dmastat) { st->n_put++; st->b_put += size; }
         extern int  spu_coh_is_reserved(uint32_t);
@@ -314,12 +381,8 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
         extern void spu_lockline_unlock_ea(uint32_t);
         uint32_t a0 = (uint32_t)ea & ~127u;
         uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
-        int span_reserved = 0;
-        for (uint32_t a = a0; ; a += 128u) {
-            if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
-            if (a == a1) break;
-        }
-        if (span_reserved) {
+        int span_reserved = spu_coh_range_reserved_fast(a0, a1);
+        if (__builtin_expect(span_reserved, 0)) {
             if (dmastat) st->n_resv++;
             if (a0 == a1) spu_lockline_lock_ea(a0); else spu_lockline_lock();
             spu_dma_copy(ea_ptr, ls_ptr, size);
@@ -330,13 +393,15 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
             if (a0 == a1) spu_lockline_unlock_ea(a0); else spu_lockline_unlock();
         } else {
             spu_dma_copy(ea_ptr, ls_ptr, size);
-            for (uint32_t a = a0; ; a += 128u) {
-                if (spu_coh_is_reserved(a)) {
-                    spu_lockline_lock_ea(a);
-                    spu_coh_notify_write_except(a, spu);
-                    spu_lockline_unlock_ea(a);
+            if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0)) {
+                for (uint32_t a = a0; ; a += 128u) {
+                    if (spu_coh_is_reserved(a)) {
+                        spu_lockline_lock_ea(a);
+                        spu_coh_notify_write_except(a, spu);
+                        spu_lockline_unlock_ea(a);
+                    }
+                    if (a == a1) break;
                 }
-                if (a == a1) break;
             }
         }
         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
@@ -870,8 +935,11 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
             spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
             /* v31f DEP_TRACE: small PUTs that change a dependency-counter word */
-            { extern void dep_note_span(uint32_t, const uint8_t*, const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
-                dep_note_span((uint32_t)ea, (const uint8_t*)ea_ptr, (const uint8_t*)ls_ptr, size, 3, (uint32_t)spu->pc, (uint32_t)spu->image_id << 16); }
+            { extern int dep_trace_on(void);
+              if (__builtin_expect(dep_trace_on(), 0)) {
+                  extern void dep_note_span(uint32_t, const uint8_t*, const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+                  dep_note_span((uint32_t)ea, (const uint8_t*)ea_ptr, (const uint8_t*)ls_ptr, size, 3, (uint32_t)spu->pc, (uint32_t)spu->image_id << 16);
+              } }
             uint32_t a0 = (uint32_t)ea & ~127u;
             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
             int span_reserved = 0;
@@ -964,10 +1032,40 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
  * SPU event 0x2 (MFC DMA list stall-and-notify) and returns -- the WWS
  * jobmanager's interrupt handler processes the arrived portion and writes
  * MFC_WrListStallAck to resume the rest (mfc_list_stall_ack below). */
+static inline int mfc_span_any_reserved_fast(uint32_t ea, uint32_t sz)
+{
+    extern unsigned char s_coh_bitmap[];
+    extern volatile int s_coh_armed;
+    if (__builtin_expect(!s_coh_armed, 0)) return 0;
+    const uint32_t b0 = (ea >> 10);
+    const uint32_t b1 = ((ea + sz - 1u) >> 10);
+    for (uint32_t b = b0; b <= b1; b++) {
+        if (__builtin_expect(s_coh_bitmap[b] != 0u, 0)) return 1;
+    }
+    return 0;
+}
+
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                                uint32_t num_left, uint32_t dest_lsa,
                                uint64_t ea_base, uint32_t base_cmd, uint32_t tag)
 {
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    extern int g_spu_dma_fast;
+    extern int g_spu_ovl_fast_skip;
+    extern volatile int g_occ_live;
+    extern int g_spu_ls_watch_n;
+    extern uint32_t g_barrier_sync_watch;
+    extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+    extern int spu_fast_runtime(void);
+    extern volatile int g_ab_mask;
+
+    const int fast_env = (vm_base != NULL && g_spu_dma_fast > 0 && !(g_ab_mask & 1) &&
+                          (ea_base >> 32) == 0 && !g_spu_ls_watch_n && spu_fast_runtime());
+    const int list_fast_get = fast_env && mfc_is_get(base_cmd) && g_spu_ovl_fast_skip && !g_occ_live &&
+                              (spu->resident_code[0].image_id | spu->resident_code[1].image_id |
+                               spu->resident_code[2].image_id | spu->resident_code[3].image_id) == 0;
+    const int list_fast_put = fast_env && mfc_is_put(base_cmd) && !g_barrier_sync_watch;
+
     /* v246C V246C_DMAPF bit 1: list lookahead prefetch (GET lists only; exact) */
     const uint32_t v246c_d = (__builtin_expect(g_v246c_dmapf != 0, 0) && mfc_is_get(base_cmd) && vm_base &&
                               (v246c_dmapf_now() & 1)) ? (uint32_t)g_v246c_dmapf_d : 0u;
@@ -1000,9 +1098,54 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
             /* Each list element occupies whole LS quadwords, even for
              * 1/2/4/8-byte transfers. The EA supplies its byte offset within
              * the first quadword. Keep the rounded cursor for stall/resume. */
-            uint32_t transfer_lsa = (dest_lsa & ~15u) | (eal & 15u);
-            int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
-            if (rc != 0) return rc;
+            uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
+            int done = 0;
+            if (__builtin_expect(list_fast_get &&
+                                 (xfer_size < 512u || transfer_lsa >= 0x8000u) &&
+                                 transfer_lsa + xfer_size <= SPU_LS_SIZE &&
+                                 eal >= 0x10000u && (eal >> 28) != 0xCu &&
+                                 (uint64_t)eal + (uint64_t)xfer_size <= 0x100000000ull &&
+                                 !(spu->image_id == 2 && transfer_lsa == 0xC00u), 1)) {
+                const uint32_t pg0 = eal >> 16;
+                const uint32_t pg1 = (eal + xfer_size - 1u) >> 16;
+                if (__builtin_expect(((g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) &
+                                      (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u) != 0u, 1)) {
+                    memcpy(spu->ls + transfer_lsa, vm_base + eal, xfer_size);
+                    done = 1;
+                }
+            } else if (__builtin_expect(list_fast_put &&
+                                        transfer_lsa + xfer_size <= SPU_LS_SIZE &&
+                                        eal >= 0x10000u && (eal >> 28) != 0xCu &&
+                                        (uint64_t)eal + (uint64_t)xfer_size <= 0x100000000ull &&
+                                        !mfc_span_any_reserved_fast(eal, xfer_size), 1)) {
+                const uint32_t pg0 = eal >> 16;
+                const uint32_t pg1 = (eal + xfer_size - 1u) >> 16;
+                if (__builtin_expect(((g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) &
+                                      (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u) != 0u, 1)) {
+                    memcpy(vm_base + eal, spu->ls + transfer_lsa, xfer_size);
+                    if (__builtin_expect(mfc_span_any_reserved_fast(eal, xfer_size), 0)) {
+                        extern int  spu_coh_is_reserved(uint32_t);
+                        extern void spu_coh_notify_write_except(uint32_t, const void*);
+                        extern void spu_lockline_lock_ea(uint32_t);
+                        extern void spu_lockline_unlock_ea(uint32_t);
+                        uint32_t a0 = eal & ~127u, a1 = (eal + xfer_size - 1u) & ~127u;
+                        for (uint32_t a = a0; ; a += 128u) {
+                            if (spu_coh_is_reserved(a)) {
+                                spu_lockline_lock_ea(a);
+                                spu_coh_notify_write_except(a, spu);
+                                spu_lockline_unlock_ea(a);
+                            }
+                            if (a == a1) break;
+                        }
+                    }
+                    if (g_spu_put_hook) g_spu_put_hook(eal, xfer_size);
+                    done = 1;
+                }
+            }
+            if (!done) {
+                int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
+                if (rc != 0) return rc;
+            }
             dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
         }
 

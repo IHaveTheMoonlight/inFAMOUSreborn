@@ -62,6 +62,8 @@ void rsx_vp_set_branch_base(u32 start_slot);
  * Unmasked units retain the defined-zero fallback. */
 int rsx_vp_decompile_ex(const u8* ucode, u32 max_bytes, u32 vtex_mask,
                         char* out, u32 out_size);
+int rsx_vp_decompile_legacy_ex(const u8* ucode, u32 max_bytes, u32 vtex_mask,
+                               char* out, u32 out_size);
 
 /* Compact-input variant.  The generated VSInput declares only the original
  * ATTRn semantics selected by input_mask.  The mask is checked against a

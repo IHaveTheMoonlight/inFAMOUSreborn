@@ -1,0 +1,13 @@
+namespace infamous_recompiled
+
+test "native Blood lifted PPU and SPU routers are live" {
+    assert lifted_ppu_count() == 250u64
+    assert lifted_spu_count() == 7306u64
+    let ctx = ps3_cpu_state.PpuContext.new()
+    let vm = ps3_vm.GuestVm.new()
+    assert !dispatch_ppu_lifted(0xDEADBEEFu32, mut ctx, mut vm)
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = ps3_spu.SpuRuntimeState.new()
+    assert !dispatch_spu_image_lifted(0u32, mut spu, mut rt, mut vm, 0x3FFFCu32)
+    assert !dispatch_spu_image_lifted(99u32, mut spu, mut rt, mut vm, 0u32)
+}

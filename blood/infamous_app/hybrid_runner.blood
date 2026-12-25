@@ -1,0 +1,429 @@
+namespace infamous_app
+
+// ============================================================================
+// Hybrid Game Runner (Pure-Blood Bridge + Real inFamousRecomp.exe)
+//
+// Starts the live Pure-Blood RPC Bridge on 127.0.0.1:<ephemeral_port> in a
+// background OS thread, syncs settings.ini & blood_modules.ini, and launches
+// the real playable inFamous (BCES00220) executable via Proton/Wine on Linux
+// (or directly on Windows) with live FPS + Blood Hybrid HUD enabled.
+// ============================================================================
+
+// Wave 30 proven cross-vendor SPURS & static DXT write-watch defaults
+// Swapping w9/w1 -> w10 cuts tw(all) 2.59 ms -> 1.73 ms (+22.8 FPS, 154.5 -> 177.3 FPS)
+// with the exact same thread count (zero oversubscription on 8C/16T AMD/Intel CPUs).
+pub const DEFAULT_SPURS_PCORE_WIDS: str = "6,10"
+pub const DEFAULT_SPURS_HOT_WIDS: str = "2,6,10"
+pub const DEFAULT_TEX_RWATCH: str = "1"
+
+pub fn build_perf_defaults(
+    spurs_pcore_wids: str,
+    spurs_hot_wids: str,
+    tex_rwatch_env: str,
+    rsx_icache_env: str,
+    spu_tsc_clock_env: str,
+) -> Vec<(str, str)> {
+    [
+        // Production ship performance tuning (from installer/infamous.toml + profiled wins)
+        ("RD_SPU_INTERP", "1"),
+        ("INFAMOUS_BINK_COMPLETION", "1"),
+        ("PS3_VERBOSE", "0"),
+        ("MSGDIALOG_NATIVE", "1"),
+        ("SAVEDATA_NATIVE_UI", "1"),
+        ("PS3_FAST_HOST", "1"),
+        ("PS3_FAST_RUNTIME", "1"),
+        ("PS3_PCORE", "1"),
+        ("PS3_SPURS_PCORE", "1"),
+        ("PS3_MAIN_CORE", "1"),
+        ("PS3_FIFO_CORE", "1"),
+        ("PS3_AUDIO_CORE", "1"),
+        ("SPURS_PAR_SPUS", "0"),
+        ("SPURS_LANE_OVERCOMMIT", "1"),
+        ("SPURS_SEQ_LANES", "1"),
+        ("SPURS_PAR_LANES", "0,1,2,5,6,7,8,9,10,11,12,13,14"),
+        ("SPURS_WKL_SOLO", "0,4,8,9"),
+        ("SPURS_PAR_KICK", "1"),
+        ("SPURS_SPIN_US", "500"),
+        ("SPURS_IDLE_WAIT_US", "250"),
+        ("SPURS_INST1_NAP", "1"),
+        ("PS3_SHORT_SLEEP_SPIN", "1"),
+        ("FREEZE_DUMP", "0"),
+        ("SPURS_KICK", "0"),
+        ("TASKWAIT_BOOST", "0"),
+        ("TASKWAIT_EVENT", "0"),
+        ("TASKWAIT_ADAPT", "0"),
+        ("GCM_STATE_PACKET", "1"),
+        ("GCM_STATE_PACKET2", "1"),
+        ("TEX_FAST_DECODE", "1"),
+        ("V246C_DMAPF", "3"),
+        ("VTX_ASYNC", "3"),
+        ("VTX_ASYNC_MIN", "64"),
+        ("RF_ASYNC", "1"),
+        ("RF_CORE", "1"),
+        ("RF_TRIPLE", "1"),
+        ("RF_EARLY", "1"),
+        ("VCACHE", "1"),
+        ("VC_SWD", "1"),
+        ("DRW", "1"),
+        ("SRV_ALIAS", "1"),
+        ("SRV_ALIAS_ASSOC", "1"),
+        ("SRV_ALIAS_ASSOC_BIT", "0"),
+        ("FP_BINDING_META", "1"),
+        ("SPU_REGCACHE", "1"),
+        ("GCM_REF_GAP_AB_US", "200"),
+        ("SPU_DMA_FAST", "1"),
+        ("ACCUM_FLIP_MAX", "8"),
+        ("FRAME_SPLIT", "1"),
+        ("LWCOND_PER_OBJ", "1"),
+        ("LWCOND_AB", "8"),
+        ("LWCOND_SITE_POLL", "524824:16"),
+        ("SPURS_WKL_LIFECYCLE", "1"),
+        ("SPURS_WKL_ADD_FRESH", "1"),
+        ("SPURS_LANE_SPIN_US", "200"),
+        ("PS3_ICALL_FAST", "1"),
+        ("PS3_LWM_FAST", "1"),
+        ("PS3_LWM_FAIR", "1"),
+        ("PS3_HLE_CACHE", "1"),
+        ("SPURS_SOLO_AB", "8,9"),
+        ("SPURS_LANE_CHAIN", "1"),
+        ("SPURS_LANE_CHAIN_US", "2000"),
+        ("SPURS_PCORE_WIDS", spurs_pcore_wids.clone()),
+        ("SPU_INTERP_FAST", "1"),
+        ("SPU_WRCH_FAST", "1"),
+        ("SPU_TASK_FASTWAKE", "1"),
+        ("SPURS_EF_SPIN_US", "500"),
+        ("SPURS_INST1_PCORE", "1"),
+        ("SPURS_INST1_HOT", "1"),
+        ("FIOS_HLE", "1"),
+        ("SPURS_STALL_MODE", "4"),
+        ("SPU_LL_SLEEP_MS", "4"),
+        ("TASKWAIT_W16_WID", "2"),
+        ("SPURS_HOT_WIDS", spurs_hot_wids.clone()),
+        ("SPURS_HOT_POLL_US", "40"),
+        ("SPU_DIRECT_TAIL", "1"),
+        ("SPU_FAST_HALT", "1"),
+        ("SPU_FAST_IRQJMP", "1"),
+        ("SPU_IB_FAST", "1"),
+        ("SPU_DRAIN_FASTRET", "1"),
+        ("SPU_OVL_FILTER", "1"),
+        ("SPU_PLUG_XFER", "1"),
+        ("SPU_PLUG_MEMO", "1"),
+        ("ZCONV_STENCIL", "1"),
+        ("SAMP_PACK", "1"),
+        ("SAMP_BORDER", "1"),
+        ("TEX_MIPS", "1"),
+        ("SHADOWS", "1"),
+        ("SHADOW_LIT", "0"),
+        ("SHADOW_SKIP", "0"),
+        ("SHADOW_RP", "1"),
+        ("LOD_SHADOW_ORIG", "1"),
+        ("GLASS_NEEDS_BACKING", "2"),
+        ("DEPTH_BLUR", "1"),
+        ("FEEDBACK_RUN", "1000"),
+        ("FEEDBACK_RUN_ANYFP", "1"),
+        ("GCM_PUMP_EARLY", "1"),
+        ("GCM_FIFO_DIRECT", "1"),
+        ("GCM_INDEX_SETUP", "1"),
+        ("TEX_COLD_REUSE", "1"),
+        ("TEX_ASSOC", "1"),
+        ("TEX_CSUM_MLP", "1"),
+        ("TEXCS", "1"),
+        ("TEXCS_EARLY", "1"),
+        ("FLIP_FIFO_BOUNDARY", "1"),
+        ("SHC_PACK", "1"),
+        ("PSO_LIB", "1"),
+        ("V221A_PLACE", "1"),
+        ("FPR_FAST", "1"),
+        ("TC_VEC", "1"),
+        ("IDX_PF", "1"),
+        ("LOG_ASYNC", "1"),
+        ("LOD_DIST_SCALE", "1"),
+        ("LOD_SKY_ONLY", "2"),
+        ("LOD_SKY_START_OFF", "1"),
+        ("BLACK_PROBE", "0"),
+        ("PRESENT_TEARING", "1"),
+        ("LANEPROF", "0"),
+        ("LANECONC", "0"),
+        ("RSX_RWATCH", "1"),
+        ("TEX_RWATCH", tex_rwatch_env.clone()),
+        ("RSX_ICACHE", rsx_icache_env.clone()),
+        ("SPU_TSC_CLOCK", spu_tsc_clock_env.clone()),
+        ("PS3_TELEM", "0"),
+        ("GPUPROF", "0"),
+        ("PERF", "0"),
+    ]
+}
+
+priv fn build_child_env(defaults: [(str, str)], overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars_bytes()
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for i in 0u64..vars.len() {
+        let k = (try vars[i].key.view_of().to_str()).ok() ?? ""
+        if k.len() == 0u64 { continue }
+        let overridden = false
+        for j in 0u64..overrides.len() {
+            if overrides[j].0 == k {
+                overridden = true
+                break
+            }
+        }
+        if !overridden {
+            let v = (try vars[i].value.view_of().to_str()).ok() ?? ""
+            let _ = seen.insert(k.clone())
+            out.push("$k=$v")
+        }
+    }
+    for j in 0u64..defaults.len() {
+        let k = defaults[j].0
+        if !seen.contains(k) {
+            let overridden = false
+            for m in 0u64..overrides.len() {
+                if overrides[m].0 == k { overridden = true; break }
+            }
+            if !overridden {
+                let _ = seen.insert(k.clone())
+                out.push("$k=${defaults[j].1}")
+            }
+        }
+    }
+    for j in 0u64..overrides.len() {
+        out.push("${overrides[j].0}=${overrides[j].1}")
+    }
+    out
+}
+
+priv fn find_proton_or_wine() -> (str, Vec<str>, bool) needs { std.sys.Env, std.sys.Fs } {
+    if ps3_core.is_windows() {
+        return ("inFamousRecomp.exe", [], false)
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let candidates: Vec<str> = [
+        "/usr/share/steam/compatibilitytools.d/proton-cachyos-slr/proton",
+        "$home/.local/share/Steam/steamapps/common/Proton - Experimental/proton",
+        "$home/.local/share/Steam/compatibilitytools.d/GE-Proton/proton",
+    ]
+    for i in 0u64..candidates.len() {
+        let ok = (try std.sys.Fs.exists(candidates[i])).ok() ?? false
+        if ok {
+            return (candidates[i].clone(), ["waitforexitandrun", "./inFamousRecomp.exe"], true)
+        }
+    }
+    ("wine", ["./inFamousRecomp.exe"], false)
+}
+
+priv fn find_game_exe_dir(repo_dir: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "$repo_dir/infamous-recomp/build-win",
+        "infamous-recomp/build-win",
+        ".",
+    ]
+    for i in 0u64..candidates.len() {
+        let probe = "${candidates[i]}/inFamousRecomp.exe"
+        let ok = (try std.sys.Fs.exists(probe)).ok() ?? false
+        if ok {
+            return candidates[i].clone()
+        }
+    }
+    "$repo_dir/infamous-recomp/build-win"
+}
+
+priv fn sync_text_file(path: str, content: str) needs { std.sys.Fs } {
+    let raw: [u8] = content
+    let v = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { v.push(raw[i]) }
+    let _ = try std.sys.Fs.write(path, v)
+}
+
+pub fn launch_hybrid_game(
+    settings: LauncherSettings,
+    mod_cfg: BloodModuleConfig,
+    timeout_sec: u64,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? "/home/cammie/Documents/coding/inFAMOUSreborn"
+    let exe_dir = find_game_exe_dir(repo_dir)
+    let exe_path = "$exe_dir/inFamousRecomp.exe"
+    let has_exe = (try std.sys.Fs.exists(exe_path)).ok() ?? false
+    if !has_exe {
+        write_stdout("error: hybrid runtime executable not found at $exe_path\n")
+        return 1u8
+    }
+
+    // Sync settings.ini and blood_modules.ini into exe_dir so the game reads them cleanly
+    let ini_txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if ini_txt_opt is .Some(t) {
+        sync_text_file("$exe_dir/settings.ini", t)
+    }
+    let mods_ini = mod_cfg.format_ini()
+    sync_text_file("blood_modules.ini", mods_ini)
+    sync_text_file("$exe_dir/blood_modules.ini", mods_ini)
+
+    let blood_cnt = mod_cfg.blood_count().to_u32()
+    let total_cnt = mod_cfg.modules.len().to_u32()
+    let env_spec = mod_cfg.format_env_spec()
+
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let pfx_dir = std.sys.Env.var("INFAMOUS_PROTON_PREFIX") ?? "$home/.local/share/infamous-blood/pfx-00220"
+    let _ = try std.sys.Fs.make_dir_all(pfx_dir)
+
+    let (runner_prog, runner_args, is_proton) = find_proton_or_wine()
+    let show_fps = settings.show_fps
+    let use_mangohud = mod_cfg.mangohud
+
+    let exit_code: u8 = 0u8
+    let has_native_dll = (try std.sys.Fs.exists("$exe_dir/ps3_blood_bridge.dll")).ok() ?? false
+    let overrides: Vec<(str, str)> = []
+    overrides.push(("BLOOD_MODULES", env_spec.clone()))
+    overrides.push(("BLOOD_MODULES_INI", "$exe_dir/blood_modules.ini"))
+    overrides.push(("SHOW_FPS", if show_fps { "1" } else { "0" }))
+    overrides.push(("HEARTBEAT", "1"))
+    if settings.hud_telem || settings.ps3_telem {
+        overrides.push(("PS3_TELEM", "1"))
+    }
+    if settings.perf_profile == "max" {
+        overrides.push(("V241A_LEAN", "0"))
+    } else if settings.perf_profile == "lean" {
+        overrides.push(("V241A_LEAN", "1"))
+        overrides.push(("V241A_LEAN_BITS", "3F"))
+    }
+    if !settings.depth_blur {
+        overrides.push(("DEPTH_BLUR", "0"))
+    }
+    if !settings.tex_mips {
+        overrides.push(("TEX_MIPS", "0"))
+    }
+    if !settings.rsx_rwatch {
+        overrides.push(("RSX_RWATCH", "0"))
+    }
+    if !settings.tex_rwatch {
+        overrides.push(("TEX_RWATCH", "0"))
+    }
+    if !settings.rsx_icache {
+        overrides.push(("RSX_ICACHE", "0"))
+    }
+    if !settings.spu_tsc_clock {
+        overrides.push(("SPU_TSC_CLOCK", "0"))
+    }
+    if settings.audio_mute {
+        overrides.push(("AUDIO_MUTE", "1"))
+    }
+    if settings.fps_cap > 0u32 {
+        overrides.push(("INFAMOUS_FPS_CAP", "${settings.fps_cap}"))
+        overrides.push(("UI_FPS_CAP", "${settings.fps_cap}"))
+    } else {
+        overrides.push(("UI_FPS_CAP", "0"))
+    }
+    if !settings.vsync {
+        overrides.push(("PRESENT_VSYNC", "0"))
+    }
+    if use_mangohud {
+        overrides.push(("MANGOHUD", "1"))
+    }
+    if is_proton {
+        overrides.push(("STEAM_COMPAT_DATA_PATH", pfx_dir.clone()))
+        overrides.push(("STEAM_COMPAT_CLIENT_INSTALL_PATH", "$home/.local/share/Steam"))
+        overrides.push(("PROTONFIXES_DISABLE", "1"))
+        overrides.push(("SteamAppId", "00220"))
+        overrides.push(("SteamGameId", "00220"))
+        // DualSense / PlayStation controller reliability under Proton (USB + Bluetooth):
+        // - PROTON_PREFER_SDL=1 routes DualSense through Proton's native Linux SDL backend
+        //   into Wine XInput + DirectInput, handling BT 0x31 reports, CRC32 & rumble cleanly.
+        // - PROTON_USE_XALIA=0 prevents Wine's xalia.exe helper from grabbing the gamepad.
+        // - PROTON_NO_STEAMINPUT=1 prevents ambient Steam desktop configs from hiding DualSense.
+        let prefer_sdl = std.sys.Env.var("PROTON_PREFER_SDL") ?? "1"
+        let use_xalia = std.sys.Env.var("PROTON_USE_XALIA") ?? "0"
+        let no_steaminput = std.sys.Env.var("PROTON_NO_STEAMINPUT") ?? "1"
+        overrides.push(("PROTON_PREFER_SDL", prefer_sdl))
+        overrides.push(("PROTON_USE_XALIA", use_xalia))
+        overrides.push(("PROTON_NO_STEAMINPUT", no_steaminput.clone()))
+        if no_steaminput != "0" {
+            overrides.push(("SDL_GAMECONTROLLER_IGNORE_DEVICES", ""))
+            overrides.push(("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", ""))
+        }
+    }
+    let spurs_pcore_wids = std.sys.Env.var("SPURS_PCORE_WIDS") ?? DEFAULT_SPURS_PCORE_WIDS
+    let spurs_hot_wids = std.sys.Env.var("SPURS_HOT_WIDS") ?? DEFAULT_SPURS_HOT_WIDS
+    let rsx_rwatch_env = std.sys.Env.var("RSX_RWATCH") ?? "1"
+    let tex_rwatch_env = std.sys.Env.var("TEX_RWATCH") ?? DEFAULT_TEX_RWATCH
+    let rsx_icache_env = std.sys.Env.var("RSX_ICACHE") ?? "1"
+    let spu_tsc_clock_env = std.sys.Env.var("SPU_TSC_CLOCK") ?? "1"
+    let ps3_telem_env = std.sys.Env.var("PS3_TELEM") ?? "0"
+    let perf_defaults = build_perf_defaults(
+        spurs_pcore_wids,
+        spurs_hot_wids,
+        tex_rwatch_env,
+        rsx_icache_env,
+        spu_tsc_clock_env,
+    )
+    let child_env = build_child_env(perf_defaults.view_of(), overrides.view_of())
+
+    let cmd_prog = if use_mangohud && !ps3_core.is_windows() { "mangohud" } else { runner_prog.clone() }
+    let cmd_args: Vec<str> = []
+    if use_mangohud && !ps3_core.is_windows() {
+        cmd_args.push(runner_prog.clone())
+    }
+    for i in 0u64..runner_args.len() {
+        cmd_args.push(runner_args[i].clone())
+    }
+
+    let timeout_ns = if timeout_sec > 0u64 { timeout_sec * 1_000_000_000u64 } else { 0u64 }
+    let cmd = std.sys.Command {
+        program: cmd_prog,
+        args: cmd_args,
+        cwd: exe_dir.clone(),
+        env: .Some(child_env),
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns,
+        raw_win_args: .None,
+    }
+
+    let fps_mode = if settings.fps_cap == 0u32 { "Unlimited" } else { "${settings.fps_cap} FPS" }
+    let mode_tag = if has_native_dll { "native ps3_blood_bridge.dll (0 TCP shims)" } else { "legacy fallback" }
+    let telem_tag = if settings.hud_telem || settings.ps3_telem || ps3_telem_env == "1" { "ON" } else { "OFF" }
+    let rwatch_tag = if !settings.rsx_rwatch || rsx_rwatch_env == "0" { "OFF" } else { "ON" }
+    let tex_rwatch_tag = if !settings.tex_rwatch || tex_rwatch_env == "0" { "OFF" } else { "ON" }
+    let icache_tag = if !settings.rsx_icache || rsx_icache_env == "0" { "OFF" } else { "ON" }
+    let tsc_tag = if !settings.spu_tsc_clock || spu_tsc_clock_env == "0" { "OFF" } else { "ON" }
+    write_stdout("[inFamous-Blood] Launching Runtime: $blood_cnt/$total_cnt modules in Pure Blood ($mode_tag)\n")
+    write_stdout("[inFamous-Blood] Runner: $runner_prog | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
+    write_stdout("[inFamous-Blood] Perf: SPURS pcore=$spurs_pcore_wids hot=$spurs_hot_wids | RWATCH=$rwatch_tag TEX_RWATCH=$tex_rwatch_tag ICACHE=$icache_tag TSC=$tsc_tag TELEM=$telem_tag\n")
+
+    let timed_out = false
+    let out_res = try std.sys.Process.run_status(cmd)
+    match out_res {
+        .Ok(out) => {
+            timed_out = out.timed_out
+            exit_code = match out.status {
+                .Code { code } => code,
+                .Signal { .. } => 0u8,
+                .Unknown => 1u8,
+            }
+        }
+        .Err(e) => {
+            timed_out = e.kind is .TimedOut
+            write_stdout("[inFamous-Blood] Failed to start game: ${e.kind.message()}\n")
+            exit_code = if timed_out { 0u8 } else { 1u8 }
+        }
+    }
+    if timed_out && is_proton && !ps3_core.is_windows() {
+        let ws_env = build_child_env([], [("WINEPREFIX", "$pfx_dir/pfx")])
+        let ws_cmd = std.sys.Command {
+            program: "/usr/share/steam/compatibilitytools.d/proton-cachyos-slr/files/bin/wineserver",
+            args: ["-k"],
+            cwd: exe_dir.clone(),
+            env: .Some(ws_env),
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 5_000_000_000u64,
+            raw_win_args: .None,
+        }
+        let _ = try std.sys.Process.run_status(ws_cmd)
+    }
+
+    write_stdout("[inFamous-Blood] Session finished (exit=$exit_code) | In-Process Native Blood DLL active\n")
+    exit_code
+}

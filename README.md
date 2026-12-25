@@ -68,10 +68,11 @@ maintainer commands.
 
 ## Playing
 
-Run **inFamous** (the shortcut Setup made). It opens a small options window first
-(vsync, frame cap, resolution, language and more, saved to `settings.ini`);
-**Play** starts the game. The same settings are in the game's pause menu under
-**Settings**. Controllers work as on the console, and keyboard and mouse are supported.
+Run **inFamous** (the shortcut Setup made, or `inFamous.exe` in the install folder). It opens the
+launcher: quick presets plus Display, Graphics, Performance, Controls, Game and Files & Logs pages.
+Settings are saved to `settings.ini`; **Play** saves any changes, applies the launcher's performance
+options and starts the game. The Display/Graphics/Controls/Game values match the in-game pause menu
+under **Settings**. Controllers work as on the console, and keyboard and mouse are supported.
 
 The distance blur that hides pop-in is upsampled smoothly instead of showing blocks at high resolution
 (`DEPTH_BLUR_SMOOTH=0` for the original). In blackout areas the game starts it about four times closer;

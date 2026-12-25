@@ -30,7 +30,7 @@ required-features = ["gui"]
 default = ["gui"]
 gui = ["dep:eframe", "dep:rfd"]
 
-# Only the setup window (eframe) and the launcher dialog (windows-sys, Windows only) have dependencies. Everything that touches the game files (ISO reading,
+# Only the setup window and the launcher (eframe / egui) have GUI dependencies. Everything that touches the game files (ISO reading,
 # decryption, patching, hashing) is in this crate with no third-party code.
 [dependencies]
 eframe = { version = "0.29", optional = true }

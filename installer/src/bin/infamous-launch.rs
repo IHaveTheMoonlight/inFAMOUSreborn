@@ -1,6 +1,7 @@
-//! `inFamous.exe`: the launcher. A plain native Windows options dialog with the game's settings (the
-//! same ones as the in-game Settings menu, pause menu > Settings). Play writes them to `settings.ini` and starts the game
-//! the way `installer/launch.txt` says, without a console window.
+//! `inFamous.exe`: the launcher. A modern native Windows launcher (eframe/egui) for the game's settings:
+//! Display, Graphics, Performance, Controls, Game and Files & Logs, with quick presets. Play writes the
+//! settings to `settings.ini`, passes the launcher-only performance options as environment overrides and
+//! starts the game the way `installer/launch.txt` says, without a console window.
 //!
 //! `inFamous.exe --play` skips the window and starts the game straight away (the old behaviour).
 //!
@@ -166,6 +167,11 @@ impl Launch {
     }
 
     fn start(&self) -> Result<(), String> {
+        self.start_with_env(&[])
+    }
+
+    /// Start the game with extra launcher setting -> environment overrides (these win over launch.txt).
+    fn start_with_env(&self, extra: &[(String, String)]) -> Result<(), String> {
         if !self.exe.is_file() {
             return Err(format!(
                 "{} is missing.\n\nRun inFamous Setup again to rebuild the game.",
@@ -176,6 +182,7 @@ impl Launch {
         c.args(&self.args)
             .current_dir(&self.cwd)
             .envs(self.env.iter().cloned())
+            .envs(extra.iter().cloned())
             .stdin(Stdio::null());
         // The previous run's log is kept as <name>.prev.log (play.err.prev.log): a player who hits a problem
         // usually restarts the game before sending the log, and File::create would have emptied it.
@@ -365,6 +372,49 @@ const QUALITY: &[Row] = &[
     },
 ];
 
+const PERFORMANCE: &[Row] = &[
+    Row {
+        key: "PERF_PRIORITY",
+        label: "Main Job Priority Boost",
+        hint: "Raises the main SPURS job worker (w9) to Above Normal priority. Auto enables it on 8-16 CPU-thread systems.",
+        vals: &["auto", "on", "off"],
+        names: &["Auto (Recommended)", "On", "Off"],
+        fallback: 0,
+    },
+    Row {
+        key: "PERF_DRAW_DISTANCE",
+        label: "Object Draw Distance",
+        hint: "Scales the game's draw-distance table (LOD_CLASS_SCALE). 150% is the default.",
+        vals: &["1.0", "1.25", "1.5", "1.75", "2.0"],
+        names: &["100% (Original)", "125%", "150% (Default)", "175%", "200%"],
+        fallback: 2,
+    },
+    Row {
+        key: "PERF_CAR_DISTANCE",
+        label: "Parked Car Spawn Distance",
+        hint: "Doubles the parking-spot spawn radius so parked cars appear and vanish farther away.",
+        vals: &["1", "1.5", "2"],
+        names: &["100% (Original)", "150%", "200% (Doubled)"],
+        fallback: 0,
+    },
+    Row {
+        key: "PERF_DEPTH_BLUR",
+        label: "Distance Blur",
+        hint: "The game's depth-of-field blur. Far uses the powered-area distance in blackout districts.",
+        vals: &["1", "2", "0"],
+        names: &["Game Default", "Far (No Blackout Shortening)", "Off"],
+        fallback: 0,
+    },
+    Row {
+        key: "PERF_BLUR_SMOOTH",
+        label: "Smooth Blur Upsampling",
+        hint: "Upsamples the distance blur smoothly instead of showing blocks at high resolution.",
+        vals: &["1", "0"],
+        names: &["On", "Off (Original)"],
+        fallback: 0,
+    },
+];
+
 const CONTROLS: &[Row] = &[
     Row {
         key: "KBM_GLYPHS",
@@ -433,6 +483,11 @@ const INI_ORDER: &[&str] = &[
     "UPSCALER",
     "FSR_FG",
     "PS3_LANG",
+    "PERF_PRIORITY",
+    "PERF_DRAW_DISTANCE",
+    "PERF_CAR_DISTANCE",
+    "PERF_DEPTH_BLUR",
+    "PERF_BLUR_SMOOTH",
 ];
 
 impl Row {
@@ -592,7 +647,7 @@ impl State {
         self.sync_rows();
     }
 
-    /// Groups of rows, in display order (a separator line goes between groups).
+    /// Groups of rows, in display order: Display, Graphics, Performance, Controls, Game.
     fn groups(&self) -> Vec<Vec<&'static Row>> {
         let mut gfx: Vec<&'static Row> = Vec::new();
         if let Some(f) = self.features {
@@ -610,20 +665,53 @@ impl State {
         vec![
             DISPLAY.iter().collect(),
             gfx,
+            PERFORMANCE.iter().collect(),
             CONTROLS.iter().collect(),
             GAME.iter().collect(),
         ]
     }
 
+    fn all_rows(&self) -> Vec<&'static Row> {
+        self.groups().into_iter().flatten().collect()
+    }
+
     fn default_index(&self, r: &Row) -> usize {
-        self.launch
-            .env_value(r.key)
-            .and_then(|v| r.find(&v))
-            .unwrap_or(r.fallback)
+        match r.key {
+            "PERF_PRIORITY" => match self.launch.env_value("SPURS_PRIO_WIDS") {
+                None => 0,
+                Some(v) if v == "0" => 2,
+                Some(_) => 1,
+            },
+            "PERF_DRAW_DISTANCE" => self
+                .launch
+                .env_value("LOD_CLASS_SCALE")
+                .and_then(|v| r.find(&v))
+                .unwrap_or(2),
+            "PERF_CAR_DISTANCE" => self
+                .launch
+                .env_value("CAR_PARK_SCALE")
+                .and_then(|v| r.find(&v))
+                .unwrap_or(0),
+            "PERF_DEPTH_BLUR" => self
+                .launch
+                .env_value("DEPTH_BLUR")
+                .and_then(|v| r.find(&v))
+                .unwrap_or(0),
+            "PERF_BLUR_SMOOTH" => self
+                .launch
+                .env_value("DEPTH_BLUR_SMOOTH")
+                .and_then(|v| r.find(&v))
+                .unwrap_or(0),
+            _ => self
+                .launch
+                .env_value(r.key)
+                .and_then(|v| r.find(&v))
+                .unwrap_or(r.fallback),
+        }
     }
 
     fn sync_rows(&mut self) {
-        for r in self.groups().into_iter().flatten() {
+        for r in self.all_rows() {
             if self.effective.contains_key(r.key) {
                 continue;
             }
@@ -645,6 +733,28 @@ impl State {
             .min(r.vals.len() - 1)
     }
 
+    fn val(&self, r: &Row) -> &'static str {
+        r.vals[self.get(r)]
+    }
+
+    fn find_row(&self, key: &str) -> Option<&'static Row> {
+        self.all_rows().into_iter().find(|r| r.key == key)
+    }
+
+    fn display(&self, key: &str) -> &'static str {
+        self.find_row(key)
+            .map(|r| r.names[self.get(r)])
+            .unwrap_or("")
+    }
+
+    fn set_value(&mut self, key: &str, value: &str) {
+        if let Some(r) = self.find_row(key) {
+            if let Some(i) = r.find(value) {
+                self.cur.insert(r.key, i);
+            }
+        }
+    }
+
     fn dirty(&self) -> bool {
         self.cur
             .iter()
@@ -652,7 +762,7 @@ impl State {
     }
 
     fn save(&mut self) -> Result<(), String> {
-        let rows: Vec<&'static Row> = self.groups().into_iter().flatten().collect();
+        let rows = self.all_rows();
         let mut vals = self.ini.clone();
         for (k, &i) in &self.cur {
             if let Some(r) = rows.iter().find(|r| r.key == *k) {
@@ -660,7 +770,7 @@ impl State {
             }
         }
         let mut t = String::from(
-            "; inFamous recomp settings (written by the in-game Settings menu, F10). Loaded at startup; overrides the launcher.\n",
+            "; inFamous recomp settings (written by the in-game Settings menu or the launcher). Loaded at startup; overrides the launcher environment.\n",
         );
         for k in INI_ORDER {
             if let Some(v) = vals.get(*k) {
@@ -680,10 +790,31 @@ impl State {
     }
 
     fn restore_defaults(&mut self) {
-        for r in self.groups().into_iter().flatten() {
+        for r in self.all_rows() {
             let d = self.default_index(r);
             self.cur.insert(r.key, d);
         }
+    }
+
+    /// Launcher-only performance settings become environment overrides for the game process.
+    fn launch_env(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for r in self.all_rows() {
+            let value = self.val(r);
+            match r.key {
+                "PERF_PRIORITY" => match value {
+                    "on" => out.push(("SPURS_PRIO_WIDS".into(), "9".into())),
+                    "off" => out.push(("SPURS_PRIO_WIDS".into(), "0".into())),
+                    _ => {}
+                },
+                "PERF_DRAW_DISTANCE" => out.push(("LOD_CLASS_SCALE".into(), value.into())),
+                "PERF_CAR_DISTANCE" => out.push(("CAR_PARK_SCALE".into(), value.into())),
+                "PERF_DEPTH_BLUR" => out.push(("DEPTH_BLUR".into(), value.into())),
+                "PERF_BLUR_SMOOTH" => out.push(("DEPTH_BLUR_SMOOTH".into(), value.into())),
+                _ => {}
+            }
+        }
+        out
     }
 
     /// Play: save if needed, then start the game (or, `--settings-only`, just report success).
@@ -694,904 +825,837 @@ impl State {
         if self.launch.settings_only {
             Ok(())
         } else {
-            self.launch.start()
+            self.launch.start_with_env(&self.launch_env())
         }
     }
 }
 
-// ---- the window: a plain native Windows dialog (real controls, ClearType, per-monitor DPI) -------
+// ---- modern launcher UI (eframe / egui) --------------------------------------------------------
 
-#[cfg(windows)]
-mod win {
+mod gui {
     use super::*;
-    use std::cell::RefCell;
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::*;
-    use windows_sys::Win32::Graphics::Gdi::*;
-    use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
-        ActivateActCtx, CreateActCtxW, ACTCTXW,
+    use eframe::egui::{
+        self, Align, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout,
+        Margin, RichText, Rounding, ScrollArea, Stroke, TextStyle, Vec2,
     };
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Controls::{
-        InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
-    };
-    use windows_sys::Win32::UI::HiDpi::{
-        AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        EnableWindow, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, TryRecvError};
+    use std::sync::Arc;
 
-    // Message / style numbers spelled out so they don't depend on which module a crate version keeps them in.
-    const WM_MOUSELEAVE_: u32 = 0x02A3;
-    const WM_DPICHANGED_: u32 = 0x02E0;
-    const WM_FEATURES: u32 = 0x8000 + 1; // WM_APP + 1
-    const CB_SETMINVISIBLE_: u32 = 0x1701;
-    const CBN_SELCHANGE_: u32 = 1;
-    const BN_CLICKED_: u32 = 0;
-    const ID_PLAY: usize = 1; // IDOK: Enter
-    const ID_CANCEL: usize = 2; // IDCANCEL: Esc
-    const ID_RESTORE: usize = 10;
-    const ID_SAVE: usize = 11;
-    const ID_COMBO0: usize = 100;
+    const BG: Color32 = Color32::from_rgb(10, 14, 21);
+    const PANEL: Color32 = Color32::from_rgb(15, 21, 32);
+    const CARD: Color32 = Color32::from_rgb(19, 27, 40);
+    const INPUT: Color32 = Color32::from_rgb(12, 18, 28);
+    const BORDER: Color32 = Color32::from_rgb(35, 48, 67);
+    const TEXT: Color32 = Color32::from_rgb(232, 239, 249);
+    const MUTED: Color32 = Color32::from_rgb(142, 158, 181);
+    const DIM: Color32 = Color32::from_rgb(95, 111, 133);
+    const ACCENT: Color32 = Color32::from_rgb(79, 156, 249);
+    const ACCENT_SOFT: Color32 = Color32::from_rgb(28, 57, 96);
+    const ACCENT_TEXT: Color32 = Color32::from_rgb(156, 207, 255);
+    const GREEN: Color32 = Color32::from_rgb(52, 199, 123);
+    const GREEN_TEXT: Color32 = Color32::from_rgb(6, 24, 16);
+    const AMBER: Color32 = Color32::from_rgb(240, 180, 41);
+    const RED: Color32 = Color32::from_rgb(239, 107, 107);
 
-    // Layout at 96 dpi (100 %); everything is scaled by the window's dpi.
-    const CW: i32 = 420; // client width
-    const M: i32 = 9; // outer margin
-    const BANNER_H: i32 = 76;
-    const ROW_H: i32 = 27;
-    const SEP_H: i32 = 9;
-    const LIST_PAD: i32 = 4;
-    const COMBO_W: i32 = 190;
-    const BTN_H: i32 = 25;
-    const LINK_H: i32 = 16;
-
-    const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-        r as u32 | (g as u32) << 8 | (b as u32) << 16
-    }
-    const C_BANNER: COLORREF = rgb(0x0E, 0x0E, 0x0E);
-    const C_BANNER_EDGE: COLORREF = rgb(0x50, 0x50, 0x50);
-    const C_PLATE: COLORREF = rgb(0x1E, 0x74, 0xC8);
-    const C_WHITE: COLORREF = rgb(0xFF, 0xFF, 0xFF);
-    const C_INK: COLORREF = rgb(0x00, 0x00, 0x00);
-    const C_FRAME: COLORREF = rgb(0xAB, 0xAB, 0xAB);
-    const C_RULE: COLORREF = rgb(0xA0, 0xA0, 0xA0);
-    const C_LINK: COLORREF = rgb(0x6D, 0x6D, 0x6D);
-    const C_LINK_HOT: COLORREF = rgb(0x00, 0x66, 0xCC);
-
-    fn w(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Page {
+        Overview,
+        Display,
+        Graphics,
+        Performance,
+        Controls,
+        Game,
+        Files,
     }
 
-    struct Fonts {
-        ui: HFONT,
-        title: HFONT,
-        link: HFONT,
-        link_hot: HFONT,
-    }
+    const PAGES: &[Page] = &[
+        Page::Overview,
+        Page::Display,
+        Page::Graphics,
+        Page::Performance,
+        Page::Controls,
+        Page::Game,
+        Page::Files,
+    ];
 
-    impl Fonts {
-        fn new(dpi: u32) -> Self {
-            let mk = |face: &str, px: i32, weight: i32, underline: bool| -> HFONT {
-                // SAFETY: LOGFONTW is plain data; zeroed is a valid starting point.
-                let mut lf: LOGFONTW = unsafe { std::mem::zeroed() };
-                lf.lfHeight = -scale(px, dpi);
-                lf.lfWeight = weight;
-                lf.lfUnderline = underline as _;
-                lf.lfCharSet = DEFAULT_CHARSET as _;
-                lf.lfQuality = CLEARTYPE_QUALITY as _;
-                for (i, c) in face.encode_utf16().take(31).enumerate() {
-                    lf.lfFaceName[i] = c;
-                }
-                // SAFETY: valid LOGFONTW.
-                unsafe { CreateFontIndirectW(&lf) }
-            };
-            Self {
-                ui: mk("Segoe UI", 12, 400, false),
-                title: mk("Segoe UI Semibold", 19, 600, false),
-                link: mk("Segoe UI", 11, 400, false),
-                link_hot: mk("Segoe UI", 11, 400, true),
+    impl Page {
+        fn label(self) -> &'static str {
+            match self {
+                Page::Overview => "Overview",
+                Page::Display => "Display",
+                Page::Graphics => "Graphics",
+                Page::Performance => "Performance",
+                Page::Controls => "Controls",
+                Page::Game => "Game",
+                Page::Files => "Files & Logs",
             }
         }
-        fn free(&self) {
-            // SAFETY: fonts we created, not selected into any DC any more.
-            unsafe {
-                for f in [self.ui, self.title, self.link, self.link_hot] {
-                    DeleteObject(f as _);
-                }
+        fn title(self) -> &'static str {
+            match self {
+                Page::Overview => "Overview",
+                Page::Display => "Display",
+                Page::Graphics => "Graphics",
+                Page::Performance => "Performance",
+                Page::Controls => "Controls",
+                Page::Game => "Game",
+                Page::Files => "Files & Logs",
+            }
+        }
+        fn subtitle(self) -> &'static str {
+            match self {
+                Page::Overview => "Launch inFamous Reborn and switch between tuning presets.",
+                Page::Display => "Window mode, internal resolution, frame pacing and frame rate limit.",
+                Page::Graphics => "Upscaling, image quality and texture filtering.",
+                Page::Performance => "CPU scheduling and world-detail options applied when the game starts.",
+                Page::Controls => "Input prompts and mouse-look sensitivity.",
+                Page::Game => "Language and regional game options.",
+                Page::Files => "Open the game folder, settings file and logs.",
             }
         }
     }
 
-    fn scale(v: i32, dpi: u32) -> i32 {
-        ((v as i64 * dpi as i64 + 48) / 96) as i32
+    fn setup_fonts(ctx: &egui::Context) {
+        let mut fonts = FontDefinitions::default();
+        if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            fonts.font_data.insert("segoe".to_owned(), FontData::from_owned(data));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "segoe".to_owned());
+        }
+        if let Ok(data) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+            fonts.font_data.insert("consola".to_owned(), FontData::from_owned(data));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "consola".to_owned());
+        }
+        ctx.set_fonts(fonts);
     }
 
-    struct Combo {
-        hwnd: HWND,
-        row: &'static Row,
+    fn setup_style(ctx: &egui::Context) {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG;
+        visuals.window_fill = CARD;
+        visuals.extreme_bg_color = INPUT;
+        visuals.faint_bg_color = CARD;
+        visuals.widgets.noninteractive.bg_fill = CARD;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.widgets.inactive.bg_fill = INPUT;
+        visuals.widgets.inactive.weak_bg_fill = INPUT;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(25, 37, 54);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(25, 37, 54);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.active.bg_fill = ACCENT_SOFT;
+        visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+        visuals.widgets.open.bg_fill = Color32::from_rgb(25, 37, 54);
+        visuals.selection.bg_fill = ACCENT_SOFT;
+        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+        visuals.hyperlink_color = ACCENT_TEXT;
+        visuals.override_text_color = Some(TEXT);
+        ctx.set_visuals(visuals);
+
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+        style.spacing.button_padding = Vec2::new(14.0, 7.0);
+        style.spacing.combo_width = 220.0;
+        style.text_styles.insert(TextStyle::Heading, FontId::proportional(24.0));
+        style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+        style.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
+        style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
+        ctx.set_style(style);
     }
 
-    struct Win {
-        hwnd: HWND,
-        state: State,
-        dpi: u32,
-        fonts: Fonts,
-        combos: Vec<Combo>,
-        /// Label rows (y range at current dpi) and separator lines, for painting.
-        labels: Vec<(i32, &'static str)>,
-        seps: Vec<i32>,
-        list: RECT,
-        btn_restore: HWND,
-        btn_save: HWND,
-        btn_play: HWND,
-        link: RECT,
-        link_w: i32,
-        link_hot: bool,
-        played: bool,
-    }
-
-    thread_local! {
-        static APP: RefCell<Option<Win>> = const { RefCell::new(None) };
-    }
-
-    enum After {
-        Nothing,
-        Fail(String),
-        Close,
-    }
-
-    impl Win {
-        fn s(&self, v: i32) -> i32 {
-            scale(v, self.dpi)
-        }
-
-        fn child(&self, class: &str, text: &str, style: u32, id: usize) -> HWND {
-            let (c, t) = (w(class), w(text));
-            // SAFETY: plain child window creation; hwnd is our live top-level window.
-            let h = unsafe {
-                CreateWindowExW(
-                    WS_EX_NOPARENTNOTIFY,
-                    c.as_ptr(),
-                    t.as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
-                    0,
-                    0,
-                    10,
-                    10,
-                    self.hwnd,
-                    id as _,
-                    GetModuleHandleW(std::ptr::null()),
-                    std::ptr::null(),
-                )
-            };
-            // SAFETY: valid window + font.
-            unsafe { SendMessageW(h, WM_SETFONT, self.fonts.ui as WPARAM, 0) };
-            h
-        }
-
-        /// (Re)create the drop-downs for the current set of rows.
-        fn build_combos(&mut self) {
-            for c in self.combos.drain(..) {
-                // SAFETY: our child window.
-                unsafe { DestroyWindow(c.hwnd) };
-            }
-            let rows: Vec<&'static Row> = self.state.groups().into_iter().flatten().collect();
-            for (i, r) in rows.into_iter().enumerate() {
-                let h = self.child(
-                    "COMBOBOX",
-                    "",
-                    CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-                    ID_COMBO0 + i,
-                );
-                for n in r.names {
-                    let t = w(n);
-                    // SAFETY: NUL-terminated string, copied by the control.
-                    unsafe { SendMessageW(h, CB_ADDSTRING, 0, t.as_ptr() as LPARAM) };
-                }
-                // SAFETY: plain control messages; the height given here is field + open list.
-                unsafe {
-                    SetWindowPos(
-                        h,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        self.s(COMBO_W),
-                        self.s(300),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    SendMessageW(h, CB_SETMINVISIBLE_, 12, 0);
-                    SendMessageW(h, CB_SETCURSEL, self.state.get(r) as WPARAM, 0);
-                }
-                self.combos.push(Combo { hwnd: h, row: r });
-            }
-            // keep tab order: combos first, then the buttons
-            for b in [self.btn_restore, self.btn_save, self.btn_play] {
-                // SAFETY: our child windows.
-                unsafe {
-                    SetWindowPos(
-                        b,
-                        HWND_BOTTOM,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    )
-                };
-            }
-        }
-
-        fn refresh_values(&self) {
-            for c in &self.combos {
-                // SAFETY: plain control message.
-                unsafe { SendMessageW(c.hwnd, CB_SETCURSEL, self.state.get(c.row) as WPARAM, 0) };
-            }
-            self.refresh_save();
-        }
-
-        fn refresh_save(&self) {
-            // SAFETY: our child window.
-            unsafe { EnableWindow(self.btn_save, self.state.dirty() as BOOL) };
-        }
-
-        /// Position everything for the current dpi and size the window to fit. `at`: top-left to use.
-        fn layout(&mut self, at: Option<(i32, i32)>) {
-            let dpi = self.dpi;
-            let s = move |v| scale(v, dpi);
-            let cw = s(CW);
-            let mut y = s(M) + s(BANNER_H) + s(M);
-            let list_top = y;
-            y += s(LIST_PAD);
-            self.labels.clear();
-            self.seps.clear();
-            let groups = self.state.groups();
-            let n = groups.len();
-            let mut ci = 0;
-            let combo_w = s(COMBO_W);
-            let combo_x = cw - s(M) - s(8) - combo_w;
-            for (gi, rows) in groups.into_iter().enumerate() {
-                for r in rows {
-                    let row_h = s(ROW_H);
-                    self.labels.push((y + row_h / 2, r.label));
-                    if let Some(c) = self.combos.get(ci) {
-                        let mut rc: RECT = RECT {
-                            left: 0,
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                        };
-                        // SAFETY: our child window; height = closed field + drop list.
-                        unsafe {
-                            GetWindowRect(c.hwnd, &mut rc);
-                            let field_h = rc.bottom - rc.top;
-                            SetWindowPos(
-                                c.hwnd,
-                                std::ptr::null_mut(),
-                                combo_x,
-                                y + (row_h - field_h) / 2,
-                                combo_w,
-                                s(300),
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
-                        }
-                    }
-                    ci += 1;
-                    y += row_h;
-                }
-                if gi + 1 < n {
-                    self.seps.push(y + s(SEP_H) / 2);
-                    y += s(SEP_H);
-                }
-            }
-            y += s(LIST_PAD);
-            self.list = RECT {
-                left: s(M),
-                top: list_top,
-                right: cw - s(M),
-                bottom: y,
-            };
-            y += s(M);
-            let bh = s(BTN_H);
-            // SAFETY: our child windows.
-            unsafe {
-                let place = |h: HWND, x: i32, wd: i32| {
-                    SetWindowPos(
-                        h,
-                        std::ptr::null_mut(),
-                        x,
-                        y,
-                        wd,
-                        bh,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                };
-                place(self.btn_restore, s(M), s(128));
-                place(self.btn_play, cw - s(M) - s(80), s(80));
-                place(self.btn_save, cw - s(M) - s(80) - s(6) - s(80), s(80));
-            }
-            y += bh + s(5);
-            self.link = RECT {
-                left: 0,
-                top: y,
-                right: cw,
-                bottom: y + s(LINK_H),
-            };
-            // SAFETY: measuring text on the window's DC, released right after.
-            unsafe {
-                let dc = GetDC(self.hwnd);
-                let old = SelectObject(dc, self.fonts.link as _);
-                let t: Vec<u16> = REPO_TEXT.encode_utf16().collect();
-                let mut sz = SIZE { cx: 0, cy: 0 };
-                GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32, &mut sz);
-                SelectObject(dc, old);
-                ReleaseDC(self.hwnd, dc);
-                self.link_w = sz.cx;
-            }
-            y += s(LINK_H) + s(6);
-            let ch = y;
-
-            // window size from client size
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-            let mut r = RECT {
-                left: 0,
-                top: 0,
-                right: cw,
-                bottom: ch,
-            };
-            // SAFETY: valid RECT.
-            unsafe { AdjustWindowRectExForDpi(&mut r, style, 0, 0, self.dpi) };
-            let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-            // SAFETY: our window.
-            unsafe {
-                match at {
-                    Some((x, y)) => SetWindowPos(
-                        self.hwnd,
-                        std::ptr::null_mut(),
-                        x,
-                        y,
-                        ww,
-                        wh,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    ),
-                    None => SetWindowPos(
-                        self.hwnd,
-                        std::ptr::null_mut(),
-                        0,
-                        0,
-                        ww,
-                        wh,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE,
-                    ),
-                };
-                InvalidateRect(self.hwnd, std::ptr::null(), 1);
-            }
-        }
-
-        fn set_fonts(&mut self) {
-            let old = std::mem::replace(&mut self.fonts, Fonts::new(self.dpi));
-            for h in self.combos.iter().map(|c| c.hwnd).chain([
-                self.btn_restore,
-                self.btn_save,
-                self.btn_play,
-            ]) {
-                // SAFETY: our child windows; redraw with the new font.
-                unsafe { SendMessageW(h, WM_SETFONT, self.fonts.ui as WPARAM, 1) };
-            }
-            old.free();
-        }
-
-        fn paint(&self, dc: HDC) {
-            // SAFETY: GDI drawing on the paint DC; every object we create is deleted again.
-            unsafe {
-                let s = |v| self.s(v);
-                SetBkMode(dc, TRANSPARENT as _);
-                let fill = |r: &RECT, c: COLORREF| {
-                    let b = CreateSolidBrush(c);
-                    FillRect(dc, r, b);
-                    DeleteObject(b as _);
-                };
-                let frame = |r: &RECT, c: COLORREF| {
-                    let b = CreateSolidBrush(c);
-                    FrameRect(dc, r, b);
-                    DeleteObject(b as _);
-                };
-                let cw = s(CW);
-
-                // ---- title box
-                let banner = RECT {
-                    left: s(M),
-                    top: s(M),
-                    right: cw - s(M),
-                    bottom: s(M) + s(BANNER_H),
-                };
-                fill(&banner, C_BANNER);
-                frame(&banner, C_BANNER_EDGE);
-                let old_font = SelectObject(dc, self.fonts.title as _);
-                let words = ["INFAMOUS", "REBORN"];
-                let track = s(7);
-                let gap = s(14);
-                let mut glyphs: Vec<(Vec<u16>, i32, i32)> = Vec::new(); // (char, width, extra gap before)
-                for (wi, word) in words.iter().enumerate() {
-                    for (ci, ch) in word.encode_utf16().enumerate() {
-                        let mut sz = SIZE { cx: 0, cy: 0 };
-                        GetTextExtentPoint32W(dc, &ch, 1, &mut sz);
-                        glyphs.push((vec![ch], sz.cx, if ci == 0 && wi > 0 { gap } else { 0 }));
-                    }
-                }
-                let text_w: i32 = glyphs.iter().map(|(_, w, g)| w + g).sum::<i32>()
-                    + track * (glyphs.len() as i32 - 1);
-                let mut tm: TEXTMETRICW = std::mem::zeroed();
-                GetTextMetricsW(dc, &mut tm);
-                let cy = (banner.top + banner.bottom) / 2;
-                let plate_h = s(36);
-                let plate = RECT {
-                    left: cw / 2 - text_w / 2 - s(18),
-                    top: cy - plate_h / 2,
-                    right: cw / 2 - text_w / 2 - s(18) + text_w + s(36),
-                    bottom: cy - plate_h / 2 + plate_h,
-                };
-                let rule_h = s(2).max(2);
-                fill(
-                    &RECT {
-                        left: banner.left + s(12),
-                        top: cy - rule_h / 2,
-                        right: plate.left,
-                        bottom: cy - rule_h / 2 + rule_h,
-                    },
-                    C_PLATE,
-                );
-                fill(
-                    &RECT {
-                        left: plate.right,
-                        top: cy - rule_h / 2,
-                        right: banner.right - s(12),
-                        bottom: cy - rule_h / 2 + rule_h,
-                    },
-                    C_PLATE,
-                );
-                fill(&plate, C_PLATE);
-                SetTextColor(dc, C_WHITE);
-                let mut x = cw / 2 - text_w / 2;
-                let ty = cy - tm.tmHeight / 2;
-                for (ch, wd, g) in &glyphs {
-                    x += g;
-                    TextOutW(dc, x, ty, ch.as_ptr(), 1);
-                    x += wd + track;
-                }
-
-                // ---- settings list
-                fill(&self.list, C_WHITE);
-                frame(&self.list, C_FRAME);
-                SelectObject(dc, self.fonts.ui as _);
-                SetTextColor(dc, C_INK);
-                for (cy, label) in &self.labels {
-                    let t = w(label);
-                    let mut r = RECT {
-                        left: self.list.left + s(10),
-                        top: cy - s(ROW_H) / 2,
-                        right: cw / 2,
-                        bottom: cy + s(ROW_H) / 2,
-                    };
-                    DrawTextW(
-                        dc,
-                        t.as_ptr(),
-                        -1,
-                        &mut r,
-                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-                    );
-                }
-                for y in &self.seps {
-                    fill(
-                        &RECT {
-                            left: self.list.left + 1,
-                            top: *y,
-                            right: self.list.right - 1,
-                            bottom: y + 1,
-                        },
-                        C_RULE,
-                    );
-                }
-
-                // ---- official source link
-                SelectObject(
-                    dc,
-                    if self.link_hot {
-                        self.fonts.link_hot
-                    } else {
-                        self.fonts.link
-                    } as _,
-                );
-                SetTextColor(dc, if self.link_hot { C_LINK_HOT } else { C_LINK });
-                let t = w(REPO_TEXT);
-                let mut r = self.link;
-                DrawTextW(
-                    dc,
-                    t.as_ptr(),
-                    -1,
-                    &mut r,
-                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-                );
-                SelectObject(dc, old_font);
-            }
-        }
-
-        /// Clickable part of the link line (just the text).
-        fn link_hit(&self, x: i32, y: i32) -> bool {
-            let text_w = self.link_w;
-            let cx = (self.link.left + self.link.right) / 2;
-            y >= self.link.top
-                && y < self.link.bottom
-                && x >= cx - text_w / 2
-                && x < cx + text_w / 2
-        }
-
-        fn command(&mut self, id: usize, code: u32) -> After {
-            match id {
-                ID_PLAY if code == BN_CLICKED_ => match self.state.play() {
-                    Ok(()) => {
-                        self.played = true;
-                        After::Close
-                    }
-                    Err(e) => After::Fail(e),
-                },
-                ID_CANCEL => After::Close,
-                ID_RESTORE if code == BN_CLICKED_ => {
-                    self.state.restore_defaults();
-                    self.refresh_values();
-                    After::Nothing
-                }
-                ID_SAVE if code == BN_CLICKED_ => {
-                    let r = self.state.save();
-                    self.refresh_save();
-                    match r {
-                        Ok(()) => After::Nothing,
-                        Err(e) => After::Fail(e),
-                    }
-                }
-                i if i >= ID_COMBO0 && code == CBN_SELCHANGE_ => {
-                    if let Some(c) = self.combos.get(i - ID_COMBO0) {
-                        // SAFETY: plain control message.
-                        let sel = unsafe { SendMessageW(c.hwnd, CB_GETCURSEL, 0, 0) };
-                        if sel >= 0 {
-                            self.state.cur.insert(c.row.key, sel as usize);
-                        }
-                    }
-                    self.refresh_save();
-                    After::Nothing
-                }
-                _ => After::Nothing,
-            }
-        }
-    }
-
-    fn lo(v: usize) -> u32 {
-        (v & 0xFFFF) as u32
-    }
-    fn hi(v: usize) -> u32 {
-        ((v >> 16) & 0xFFFF) as u32
-    }
-    fn mouse_xy(l: LPARAM) -> (i32, i32) {
-        (
-            (l & 0xFFFF) as i16 as i32,
-            ((l >> 16) & 0xFFFF) as i16 as i32,
-        )
-    }
-
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        match msg {
-            WM_CLOSE => {
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                return 0;
-            }
-            WM_ERASEBKGND => {} // default: COLOR_BTNFACE from the class brush
-            _ => {}
-        }
-        // Everything else needs the state; never hold it across a modal call (message box).
-        let after = APP.with(|a| {
-            let Ok(mut g) = a.try_borrow_mut() else {
-                return None;
-            };
-            let app = g.as_mut()?;
-            if app.hwnd != hwnd {
-                return None;
-            }
-            match msg {
-                WM_PAINT => {
-                    let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                    let dc = BeginPaint(hwnd, &mut ps);
-                    app.paint(dc);
-                    EndPaint(hwnd, &ps);
-                    Some((0, After::Nothing))
-                }
-                WM_COMMAND => Some((0, app.command(lo(wp) as usize, hi(wp)))),
-                WM_MOUSEMOVE => {
-                    let (x, y) = mouse_xy(lp);
-                    let hot = app.link_hit(x, y);
-                    if hot != app.link_hot {
-                        app.link_hot = hot;
-                        InvalidateRect(hwnd, &app.link, 0);
-                    }
-                    let mut t = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    TrackMouseEvent(&mut t);
-                    Some((0, After::Nothing))
-                }
-                WM_MOUSELEAVE_ => {
-                    if app.link_hot {
-                        app.link_hot = false;
-                        InvalidateRect(hwnd, &app.link, 0);
-                    }
-                    Some((0, After::Nothing))
-                }
-                WM_SETCURSOR if app.link_hot && lo(lp as usize) == HTCLIENT => {
-                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
-                    Some((1, After::Nothing))
-                }
-                WM_LBUTTONUP => {
-                    let (x, y) = mouse_xy(lp);
-                    if app.link_hit(x, y) {
-                        let (op, url) = (w("open"), w(REPO_URL));
-                        ShellExecuteW(
-                            hwnd,
-                            op.as_ptr(),
-                            url.as_ptr(),
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            SW_SHOWNORMAL,
-                        );
-                    }
-                    Some((0, After::Nothing))
-                }
-                WM_FEATURES => {
-                    let f = Features {
-                        dlss: wp & 1 != 0,
-                        fsr: wp & 2 != 0,
-                    };
-                    let before = app.state.groups().into_iter().flatten().count();
-                    app.state.set_features(f);
-                    if app.state.groups().into_iter().flatten().count() != before {
-                        app.build_combos();
-                        app.layout(None);
-                    }
-                    Some((0, After::Nothing))
-                }
-                WM_DPICHANGED_ => {
-                    app.dpi = hi(wp).max(96);
-                    app.set_fonts();
-                    let r = &*(lp as *const RECT);
-                    app.layout(Some((r.left, r.top)));
-                    Some((0, After::Nothing))
-                }
-                _ => None,
-            }
-        });
-        match after {
-            Some((ret, After::Nothing)) => ret,
-            Some((ret, After::Fail(e))) => {
-                message(&e);
-                ret
-            }
-            Some((ret, After::Close)) => {
-                DestroyWindow(hwnd);
-                ret
-            }
-            None => DefWindowProcW(hwnd, msg, wp, lp),
-        }
-    }
-
-    /// Modern (Windows 10/11) control look: activate Common Controls 6 from a tiny manifest.
-    fn visual_styles() {
-        let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <dependency><dependentAssembly>
-    <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
-      processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
-  </dependentAssembly></dependency>
-</assembly>
-"#;
-        let path = std::env::temp_dir().join("infamous-launcher.manifest");
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(manifest)
-            && std::fs::write(&path, manifest).is_err()
-        {
-            return;
-        }
-        let p = w(&path.to_string_lossy());
-        // SAFETY: ACTCTXW is plain data; the path string outlives the call.
-        unsafe {
-            let mut ctx: ACTCTXW = std::mem::zeroed();
-            ctx.cbSize = std::mem::size_of::<ACTCTXW>() as u32;
-            ctx.lpSource = p.as_ptr();
-            let h = CreateActCtxW(&ctx);
-            if h != INVALID_HANDLE_VALUE {
-                let mut cookie = 0usize;
-                ActivateActCtx(h, &mut cookie);
-            }
-            let icc = INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_STANDARD_CLASSES,
-            };
-            InitCommonControlsEx(&icc);
-        }
-    }
-
-    fn make_icon(n: usize) -> HICON {
-        let rgba = icon_rgba(n);
-        let mut bgra = rgba.clone();
-        for p in bgra.chunks_exact_mut(4) {
-            p.swap(0, 2);
-        }
-        let and = vec![0u8; n * n / 8];
-        // SAFETY: buffers sized for an n x n 32-bpp icon.
-        unsafe {
-            CreateIcon(
-                GetModuleHandleW(std::ptr::null()),
-                n as i32,
-                n as i32,
-                1,
-                32,
-                and.as_ptr(),
-                bgra.as_ptr(),
+    fn draw_logo(ui: &mut egui::Ui, size: f32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, Rounding::same(size * 0.24), Color32::from_rgb(18, 25, 38));
+        p.rect_stroke(
+            rect,
+            Rounding::same(size * 0.24),
+            Stroke::new(1.0_f32, BORDER),
+        );
+        let s = |x: f32, y: f32| {
+            egui::pos2(
+                rect.left() + x * size,
+                rect.top() + y * size,
             )
+        };
+        let pts = vec![
+            s(0.64, 0.10),
+            s(0.30, 0.52),
+            s(0.62, 0.48),
+            s(0.36, 0.92),
+        ];
+        p.add(egui::Shape::convex_polygon(pts, ACCENT, Stroke::NONE));
+    }
+
+    fn dot(ui: &mut egui::Ui, color: Color32) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.5, color);
+    }
+
+    fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        Frame::none()
+            .fill(CARD)
+            .rounding(Rounding::same(12.0))
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .inner_margin(Margin::same(16.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui)
+            })
+            .inner
+    }
+
+    fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+        ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
+        if !subtitle.is_empty() {
+            ui.add_space(1.0);
+            ui.label(RichText::new(subtitle).size(11.5).color(MUTED));
+        }
+        ui.add_space(8.0);
+    }
+
+    fn setting_row(ui: &mut egui::Ui, state: &mut State, row: &'static Row) -> bool {
+        let old = state.get(row);
+        let mut sel = old;
+        Frame::none()
+            .fill(INPUT)
+            .rounding(Rounding::same(9.0))
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .inner_margin(Margin::symmetric(14.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let left_w = (ui.available_width() - 250.0).max(160.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(left_w);
+                        ui.label(RichText::new(row.label).size(14.0).color(TEXT));
+                        if !row.hint.is_empty() {
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(row.hint).size(11.5).color(MUTED));
+                        }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt(row.key)
+                            .selected_text(RichText::new(row.names[sel]).color(TEXT))
+                            .width(220.0)
+                            .show_ui(ui, |ui| {
+                                for (i, name) in row.names.iter().enumerate() {
+                                    ui.selectable_value(&mut sel, i, *name);
+                                }
+                            });
+                    });
+                });
+            });
+        if sel != old {
+            state.cur.insert(row.key, sel);
+            true
+        } else {
+            false
         }
     }
 
-    /// Shows the window; returns true when Play was pressed (and succeeded).
-    pub fn run(state: State) -> bool {
-        // SAFETY: plain Win32 window setup and message loop on this (the only UI) thread.
-        unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            visual_styles();
-            let inst = GetModuleHandleW(std::ptr::null());
-            let class = w("inFamousRebornLauncher");
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: inst,
-                hIcon: make_icon(32),
-                hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                hbrBackground: (COLOR_BTNFACE + 1) as usize as HBRUSH,
-                lpszMenuName: std::ptr::null(),
-                lpszClassName: class.as_ptr(),
-                hIconSm: make_icon(16),
-            };
-            RegisterClassExW(&wc);
-            let title = w("inFamous Reborn - Options");
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-            let hwnd = CreateWindowExW(
-                WS_EX_CONTROLPARENT,
-                class.as_ptr(),
-                title.as_ptr(),
-                style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                100,
-                100,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                inst,
-                std::ptr::null(),
-            );
-            if hwnd.is_null() {
-                return state.launch.settings_only;
-            }
-            let mut dpi = GetDpiForWindow(hwnd);
-            if dpi == 0 {
-                dpi = GetDpiForSystem().max(96);
-            }
+    fn stat_card(ui: &mut egui::Ui, label: &str, value: &str) {
+        Frame::none()
+            .fill(INPUT)
+            .rounding(Rounding::same(9.0))
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .inner_margin(Margin::symmetric(12.0, 10.0))
+            .show(ui, |ui| {
+                ui.set_min_width(120.0);
+                ui.label(RichText::new(label.to_uppercase()).size(10.0).color(MUTED));
+                ui.add_space(2.0);
+                ui.label(RichText::new(value).size(15.0).strong().color(TEXT));
+            });
+    }
 
-            // exe scan (first run only; cached afterwards)
-            if state.features.is_none() {
+    fn apply_preset(state: &mut State, preset: &str) {
+        let values: &[(&str, &str)] = match preset {
+            "Performance" => &[
+                ("RES_SCALE", "1"),
+                ("SHADOWS", "0"),
+                ("TEX_ANISO", "0"),
+                ("TEX_MIPS", "0"),
+                ("PERF_DRAW_DISTANCE", "1.0"),
+                ("PERF_CAR_DISTANCE", "1"),
+                ("PERF_DEPTH_BLUR", "0"),
+                ("PERF_PRIORITY", "on"),
+            ],
+            "Quality" => &[
+                ("RES_SCALE", "2"),
+                ("SHADOWS", "1"),
+                ("TEX_ANISO", "16"),
+                ("TEX_MIPS", "1"),
+                ("PERF_DRAW_DISTANCE", "1.75"),
+                ("PERF_CAR_DISTANCE", "2"),
+                ("PERF_DEPTH_BLUR", "2"),
+                ("PERF_PRIORITY", "on"),
+            ],
+            _ => &[
+                ("RES_SCALE", "1.5"),
+                ("SHADOWS", "1"),
+                ("TEX_ANISO", "-1"),
+                ("TEX_MIPS", "1"),
+                ("PERF_DRAW_DISTANCE", "1.5"),
+                ("PERF_CAR_DISTANCE", "1"),
+                ("PERF_DEPTH_BLUR", "1"),
+                ("PERF_PRIORITY", "auto"),
+            ],
+        };
+        for (k, v) in values {
+            state.set_value(k, v);
+        }
+    }
+
+    fn open_folder(path: &Path) {
+        let _ = Command::new("explorer").arg(path).spawn();
+    }
+
+    fn open_text(path: &Path) {
+        let _ = Command::new("notepad").arg(path).spawn();
+    }
+
+    struct LauncherApp {
+        state: State,
+        page: Page,
+        status: String,
+        status_ok: bool,
+        error: Option<String>,
+        features_rx: Option<Receiver<Features>>,
+        played: Arc<AtomicBool>,
+    }
+
+    impl LauncherApp {
+        fn new(cc: &eframe::CreationContext<'_>, mut state: State, played: Arc<AtomicBool>) -> Self {
+            setup_fonts(&cc.egui_ctx);
+            setup_style(&cc.egui_ctx);
+            let features_rx = if state.features.is_none() {
+                let (tx, rx) = mpsc::channel();
                 let (exe, cache) = (state.launch.exe.clone(), state.launch.cache_path());
-                let target = hwnd as usize;
                 std::thread::spawn(move || {
                     let f = scan_features(&exe, &cache);
-                    let bits = f.dlss as usize | (f.fsr as usize) << 1;
-                    PostMessageW(target as HWND, WM_FEATURES, bits, 0);
+                    let _ = tx.send(f);
                 });
-            }
-
-            let mut app = Win {
-                hwnd,
+                Some(rx)
+            } else {
+                None
+            };
+            let _ = &mut state;
+            Self {
                 state,
-                dpi,
-                fonts: Fonts::new(dpi),
-                combos: Vec::new(),
-                labels: Vec::new(),
-                seps: Vec::new(),
-                list: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                btn_restore: std::ptr::null_mut(),
-                btn_save: std::ptr::null_mut(),
-                btn_play: std::ptr::null_mut(),
-                link: RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                },
-                link_w: 0,
-                link_hot: false,
-                played: false,
-            };
-            app.btn_restore = app.child(
-                "BUTTON",
-                "Restore to Defaults",
-                BS_PUSHBUTTON as u32,
-                ID_RESTORE,
-            );
-            app.btn_save = app.child("BUTTON", "Save", BS_PUSHBUTTON as u32, ID_SAVE);
-            app.btn_play = app.child("BUTTON", "Play", BS_DEFPUSHBUTTON as u32, ID_PLAY);
-            app.build_combos();
-            app.layout(None);
-            app.refresh_save();
+                page: Page::Overview,
+                status: "Ready".to_owned(),
+                status_ok: true,
+                error: None,
+                features_rx,
+                played,
+            }
+        }
 
-            // centre on the work area of the window's monitor
-            let mut wr = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            GetWindowRect(hwnd, &mut wr);
-            let mut work = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
-            let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                work.left + (work.right - work.left - ww) / 2,
-                work.top + (work.bottom - work.top - wh) / 2,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER,
-            );
-            let play = app.btn_play;
-            APP.with(|a| *a.borrow_mut() = Some(app));
-
-            ShowWindow(hwnd, SW_SHOW);
-            UpdateWindow(hwnd);
-            SetFocus(play);
-
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if IsDialogMessageW(hwnd, &msg) == 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+        fn poll_features(&mut self) {
+            if let Some(rx) = self.features_rx.take() {
+                match rx.try_recv() {
+                    Ok(f) => {
+                        self.state.set_features(f);
+                    }
+                    Err(TryRecvError::Empty) => {
+                        self.features_rx = Some(rx);
+                    }
+                    Err(TryRecvError::Disconnected) => {}
                 }
             }
-            APP.with(|a| {
-                let app = a.borrow_mut().take();
-                app.map(|x| {
-                    x.fonts.free();
-                    x.played
-                })
-                .unwrap_or(false)
-            })
         }
+
+        fn header(&mut self, ctx: &egui::Context) {
+            egui::TopBottomPanel::top("header")
+                .frame(
+                    Frame::none()
+                        .fill(BG)
+                        .inner_margin(Margin::symmetric(24.0, 16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_logo(ui, 44.0);
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(RichText::new("INFAMOUS").size(25.0).strong().color(TEXT));
+                                ui.label(RichText::new("REBORN").size(25.0).strong().color(ACCENT));
+                            });
+                            ui.label(
+                                RichText::new("PC LAUNCHER")
+                                    .size(10.5)
+                                    .color(ACCENT_TEXT)
+                                    .extra_letter_spacing(1.5),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.hyperlink_to(
+                                RichText::new(REPO_TEXT).size(11.5).color(MUTED),
+                                REPO_URL,
+                            );
+                            ui.label(RichText::new("Official project").size(11.0).color(DIM));
+                        });
+                    });
+                });
+        }
+
+        fn sidebar(&mut self, ctx: &egui::Context) {
+            egui::SidePanel::left("nav")
+                .resizable(false)
+                .exact_width(198.0)
+                .frame(
+                    Frame::none()
+                        .fill(PANEL)
+                        .inner_margin(Margin::symmetric(12.0, 16.0))
+                        .stroke(Stroke::new(1.0_f32, BORDER)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(RichText::new("SETTINGS").size(10.5).color(DIM).extra_letter_spacing(1.2));
+                    ui.add_space(8.0);
+                    for &page in PAGES {
+                        let active = self.page == page;
+                        let (fill, stroke, color) = if active {
+                            (ACCENT_SOFT, Stroke::new(1.0_f32, ACCENT), TEXT)
+                        } else {
+                            (Color32::TRANSPARENT, Stroke::new(0.0_f32, Color32::TRANSPARENT), MUTED)
+                        };
+                        let text = if active {
+                            RichText::new(page.label()).size(14.0).strong().color(color)
+                        } else {
+                            RichText::new(page.label()).size(14.0).color(color)
+                        };
+                        let resp = ui.add_sized(
+                            Vec2::new(ui.available_width(), 38.0),
+                            egui::Button::new(text)
+                                .fill(fill)
+                                .stroke(stroke)
+                                .rounding(Rounding::same(9.0)),
+                        );
+                        if resp.clicked() {
+                            self.page = page;
+                        }
+                        ui.add_space(3.0);
+                    }
+
+                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                        card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                dot(ui, if self.state.launch.exe.is_file() { GREEN } else { RED });
+                                ui.label(
+                                    RichText::new(if self.state.launch.exe.is_file() {
+                                        "Game ready"
+                                    } else {
+                                        "Game executable missing"
+                                    })
+                                    .size(12.5)
+                                    .color(TEXT),
+                                );
+                            });
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new("Settings are stored in settings.ini")
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Changes apply the next time you press Play.")
+                                .size(10.5)
+                                .color(DIM),
+                        );
+                    });
+                });
+        }
+
+        fn footer(&mut self, ctx: &egui::Context) {
+            egui::TopBottomPanel::bottom("footer")
+                .exact_height(64.0)
+                .frame(
+                    Frame::none()
+                        .fill(PANEL)
+                        .inner_margin(Margin::symmetric(20.0, 12.0))
+                        .stroke(Stroke::new(1.0_f32, BORDER)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let dirty = self.state.dirty();
+                        let (col, msg) = if dirty {
+                            (AMBER, "Unsaved changes".to_owned())
+                        } else if self.status_ok {
+                            (GREEN, self.status.clone())
+                        } else {
+                            (RED, self.status.clone())
+                        };
+                        dot(ui, col);
+                        ui.label(RichText::new(msg).size(12.0).color(MUTED));
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let play = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Play").size(15.5).strong().color(GREEN_TEXT),
+                                )
+                                .fill(GREEN)
+                                .stroke(Stroke::new(0.0_f32, Color32::TRANSPARENT))
+                                .rounding(Rounding::same(9.0))
+                                .min_size(Vec2::new(132.0, 38.0)),
+                            );
+                            if play.clicked() {
+                                match self.state.play() {
+                                    Ok(()) => {
+                                        self.played.store(true, Ordering::SeqCst);
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
+                                    Err(e) => {
+                                        self.status = "Could not start the game".to_owned();
+                                        self.status_ok = false;
+                                        self.error = Some(e);
+                                    }
+                                }
+                            }
+                            let save = ui.add_enabled(
+                                dirty,
+                                egui::Button::new(RichText::new("Save").size(13.5).color(TEXT))
+                                    .fill(INPUT)
+                                    .stroke(Stroke::new(1.0_f32, BORDER))
+                                    .rounding(Rounding::same(9.0))
+                                    .min_size(Vec2::new(84.0, 38.0)),
+                            );
+                            if save.clicked() {
+                                match self.state.save() {
+                                    Ok(()) => {
+                                        self.status = "Settings saved".to_owned();
+                                        self.status_ok = true;
+                                    }
+                                    Err(e) => {
+                                        self.status = "Could not save settings".to_owned();
+                                        self.status_ok = false;
+                                        self.error = Some(e);
+                                    }
+                                }
+                            }
+                            let restore = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Restore Defaults").size(13.0).color(MUTED),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .rounding(Rounding::same(9.0))
+                                .min_size(Vec2::new(136.0, 38.0)),
+                            );
+                            if restore.clicked() {
+                                self.state.restore_defaults();
+                                self.status = "Defaults restored — press Save or Play".to_owned();
+                                self.status_ok = true;
+                            }
+                        });
+                    });
+                });
+        }
+
+        fn overview_page(&mut self, ui: &mut egui::Ui) {
+            card(ui, |ui| {
+                ui.label(RichText::new("Ready to play").size(21.0).strong().color(TEXT));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Tune the game here, then press Play. Display, Graphics, Controls and Game match the in-game Settings menu; Performance options are applied when the game starts.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let mut play_clicked = false;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Play inFamous").size(15.0).strong().color(GREEN_TEXT),
+                            )
+                            .fill(GREEN)
+                            .stroke(Stroke::new(0.0_f32, Color32::TRANSPARENT))
+                            .rounding(Rounding::same(9.0))
+                            .min_size(Vec2::new(170.0, 40.0)),
+                        )
+                        .clicked()
+                    {
+                        play_clicked = true;
+                    }
+                    if play_clicked {
+                        match self.state.play() {
+                            Ok(()) => {
+                                self.played.store(true, Ordering::SeqCst);
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => {
+                                self.status = "Could not start the game".to_owned();
+                                self.status_ok = false;
+                                self.error = Some(e);
+                            }
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Saves your changes and starts the game with the selected options.")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                });
+            });
+            ui.add_space(12.0);
+
+            card(ui, |ui| {
+                section_title(ui, "Current setup", "A quick look at the settings that affect performance the most.");
+                let s = &self.state;
+                let pairs = [
+                    ("Resolution", s.display("RES_SCALE")),
+                    ("Frame limit", s.display("UI_FPS_CAP")),
+                    ("V-Sync", s.display("PRESENT_VSYNC")),
+                    ("Shadows", s.display("SHADOWS")),
+                    ("Draw distance", s.display("PERF_DRAW_DISTANCE")),
+                    ("Priority boost", s.display("PERF_PRIORITY")),
+                ];
+                for chunk in pairs.chunks(3) {
+                    ui.columns(3, |cols| {
+                        for (i, (label, value)) in chunk.iter().enumerate() {
+                            stat_card(&mut cols[i], label, value);
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+            ui.add_space(12.0);
+
+            card(ui, |ui| {
+                section_title(ui, "Quick presets", "Apply a starting point, then fine-tune any page before pressing Save or Play.");
+                let mut chosen: Option<&'static str> = None;
+                ui.columns(3, |cols| {
+                    let presets: [(&str, &str); 3] = [
+                        ("Performance", "720p, shadows off, shorter draw distance and blur off. Best frame rate."),
+                        ("Balanced", "1080p with the default visual settings and the main-job priority boost on Auto."),
+                        ("Quality", "1440p, 16x anisotropic filtering, 175% draw distance, farther parked cars and Far blur."),
+                    ];
+                    for (i, (name, desc)) in presets.iter().enumerate() {
+                        Frame::none()
+                            .fill(INPUT)
+                            .rounding(Rounding::same(10.0))
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .inner_margin(Margin::same(12.0))
+                            .show(&mut cols[i], |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(*name).size(14.5).strong().color(TEXT));
+                                ui.add_space(3.0);
+                                ui.label(RichText::new(*desc).size(11.5).color(MUTED));
+                                ui.add_space(10.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("Apply").size(12.5).color(TEXT))
+                                            .fill(ACCENT_SOFT)
+                                            .stroke(Stroke::new(1.0_f32, ACCENT))
+                                            .rounding(Rounding::same(8.0))
+                                            .min_size(Vec2::new(ui.available_width(), 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(*name);
+                                }
+                            });
+                    }
+                });
+                if let Some(name) = chosen {
+                    apply_preset(&mut self.state, name);
+                    self.status = format!("{name} preset applied — press Save or Play");
+                    self.status_ok = true;
+                }
+            });
+        }
+
+        fn rows_page(&mut self, ui: &mut egui::Ui, group_index: usize) {
+            let groups = self.state.groups();
+            let rows = groups.get(group_index).cloned().unwrap_or_default();
+            let mut changed = false;
+            card(ui, |ui| {
+                section_title(ui, self.page.title(), self.page.subtitle());
+                for (i, row) in rows.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(6.0);
+                    }
+                    changed |= setting_row(ui, &mut self.state, row);
+                }
+            });
+            if changed {
+                self.status = "Unsaved changes — press Save or Play".to_owned();
+                self.status_ok = true;
+            }
+            if self.page == Page::Performance {
+                ui.add_space(12.0);
+                card(ui, |ui| {
+                    ui.label(RichText::new("About these options").size(13.0).strong().color(TEXT));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "• Main Job Priority Boost is a scheduling-only optimization: it raises the main SPURS job worker (w9) to Above Normal priority. It was measured at +5.8% FPS on a 12-thread CPU and is disabled automatically below 8 logical CPUs.\n• Object Draw Distance scales the game's draw-distance table. Very high values increase draw counts; 150% is the shipped default.\n• Parked Car Spawn Distance enlarges the parking-spot spawner region so cars appear and vanish farther from the camera.\n• Distance Blur controls the game's depth-of-field blur; Far keeps the powered-area distance in blackout districts, Off disables it.\n• Smooth Blur Upsampling replaces the blocky original blur with a smooth B-spline upsample.",
+                        )
+                        .size(11.5)
+                        .color(MUTED),
+                    );
+                });
+            }
+        }
+
+        fn files_page(&mut self, ui: &mut egui::Ui) {
+            let root = self.state.launch.root.clone();
+            let cwd = self.state.launch.cwd.clone();
+            let settings = self.state.launch.settings_path();
+            let exe = self.state.launch.exe.clone();
+            let game_log = cwd.join("play.err.log");
+            card(ui, |ui| {
+                section_title(ui, "Game folder", "Open the installation folders and files used by the launcher.");
+                ui.label(RichText::new(format!("Install folder: {}", root.display())).size(11.5).color(MUTED));
+                ui.label(RichText::new(format!("Game working folder: {}", cwd.display())).size(11.5).color(MUTED));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open install folder").clicked() {
+                        open_folder(&root);
+                    }
+                    if ui.button("Open game folder").clicked() {
+                        open_folder(&cwd);
+                    }
+                    if ui.button("Open game executable folder").clicked() {
+                        if let Some(parent) = exe.parent() {
+                            open_folder(parent);
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                section_title(ui, "Configuration & logs", "Settings are saved to settings.ini; the previous game log is kept as play.err.prev.log.");
+                ui.label(RichText::new(settings.display().to_string()).size(11.5).color(MUTED));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open settings.ini").clicked() {
+                        if !settings.is_file() {
+                            let _ = self.state.save();
+                        }
+                        open_text(&settings);
+                    }
+                    if ui.button("Open last game log").clicked() {
+                        if game_log.is_file() {
+                            open_text(&game_log);
+                        }
+                    }
+                    if ui.button("Open settings folder").clicked() {
+                        open_folder(&cwd);
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                section_title(ui, "Project", "inFamous Reborn is an unofficial native PC port; no game code or data is distributed.");
+                ui.hyperlink_to(
+                    RichText::new(REPO_URL).size(12.5).color(ACCENT_TEXT),
+                    REPO_URL,
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Launcher settings file: {}", settings.display()))
+                        .size(11.0)
+                        .color(DIM),
+                );
+            });
+        }
+
+        fn error_modal(&mut self, ctx: &egui::Context) {
+            let Some(err) = self.error.clone() else {
+                return;
+            };
+            let mut close = false;
+            egui::Window::new("inFamous Reborn")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(RichText::new(err).size(13.0).color(TEXT));
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("OK").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.error = None;
+            }
+        }
+    }
+
+    impl eframe::App for LauncherApp {
+        fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            self.poll_features();
+            self.header(ctx);
+            self.sidebar(ctx);
+            self.footer(ctx);
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::none()
+                        .fill(BG)
+                        .inner_margin(Margin::symmetric(24.0, 16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(self.page.title()).size(21.0).strong().color(TEXT));
+                    });
+                    ui.add_space(2.0);
+                    ui.label(RichText::new(self.page.subtitle()).size(12.0).color(MUTED));
+                    ui.add_space(14.0);
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| match self.page {
+                            Page::Overview => self.overview_page(ui),
+                            Page::Display => self.rows_page(ui, 0),
+                            Page::Graphics => self.rows_page(ui, 1),
+                            Page::Performance => self.rows_page(ui, 2),
+                            Page::Controls => self.rows_page(ui, 3),
+                            Page::Game => self.rows_page(ui, 4),
+                            Page::Files => self.files_page(ui),
+                        });
+                });
+            self.error_modal(ctx);
+        }
+    }
+
+    /// Shows the launcher window. `played` is set when Play was pressed and the game started.
+    pub fn run(state: State, played: Arc<AtomicBool>) -> Result<(), String> {
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("inFamous Reborn - Launcher")
+                .with_inner_size([980.0, 660.0])
+                .with_min_inner_size([860.0, 560.0])
+                .with_icon(Arc::new(egui::IconData {
+                    rgba: icon_rgba(64),
+                    width: 64,
+                    height: 64,
+                })),
+            centered: true,
+            vsync: true,
+            ..Default::default()
+        };
+        eframe::run_native(
+            "inFamous Reborn",
+            options,
+            Box::new(move |cc| Ok(Box::new(LauncherApp::new(cc, state, played)))),
+        )
+        .map_err(|e| format!("Could not open the launcher window: {e}"))
     }
 }
 
@@ -1625,9 +1689,9 @@ fn icon_rgba(n: usize) -> Vec<u8> {
             if d < thick {
                 let a = (thick - d).clamp(0.0, 1.0);
                 let (r0, g0, b0) = (0x10 as f32, 0x13 as f32, 0x19 as f32);
-                rgba[i] = (r0 + (0x6C as f32 - r0) * a) as u8;
-                rgba[i + 1] = (g0 + (0xC0 as f32 - g0) * a) as u8;
-                rgba[i + 2] = (b0 + (0xFF as f32 - b0) * a) as u8;
+                rgba[i] = (r0 + (0x4F as f32 - r0) * a) as u8;
+                rgba[i + 1] = (g0 + (0x9C as f32 - g0) * a) as u8;
+                rgba[i + 2] = (b0 + (0xF9 as f32 - b0) * a) as u8;
                 rgba[i + 3] = 255;
             } else if inside_bg {
                 rgba[i..i + 4].copy_from_slice(&[0x10, 0x13, 0x19, 255]);
@@ -1659,21 +1723,126 @@ fn main() {
         return;
     }
     let settings_only = launch.settings_only;
+    let played = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let played_app = played.clone();
     #[cfg(windows)]
-    let played = win::run(State::new(launch));
+    let run = gui::run(State::new(launch), played_app);
     #[cfg(not(windows))]
-    let played = {
-        // No window off Windows (development only): behave like Play with the saved settings.
+    let run: Result<(), String> = {
         let mut s = State::new(launch);
         match s.play() {
-            Ok(()) => true,
-            Err(e) => {
-                message(&e);
-                false
+            Ok(()) => {
+                played_app.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
             }
+            Err(e) => Err(e),
         }
     };
-    if settings_only && !played {
+    if let Err(e) = run {
+        message(&e);
         std::process::exit(1);
+    }
+    if settings_only && !played.load(std::sync::atomic::Ordering::SeqCst) {
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "infamous-launcher-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn test_launch(dir: &Path) -> Launch {
+        let exe = dir.join("dummy.exe");
+        std::fs::write(&exe, b"x").unwrap();
+        let args = vec![
+            "--settings-only".to_string(),
+            "--cwd".to_string(),
+            dir.display().to_string(),
+            "--exe".to_string(),
+            exe.display().to_string(),
+        ];
+        let mut l = Launch::from_args(&args).unwrap();
+        l.env.clear();
+        l
+    }
+
+    #[test]
+    fn performance_defaults_and_roundtrip() {
+        let d = temp_dir("roundtrip");
+        std::fs::write(
+            d.join("settings.ini"),
+            "RES_SCALE=2\nPERF_PRIORITY=off\nCUSTOM_FOO=bar\n",
+        )
+        .unwrap();
+        let mut s = State::new(test_launch(&d));
+        assert_eq!(s.display("RES_SCALE"), "1440p");
+        assert_eq!(s.display("PERF_PRIORITY"), "Off");
+        // New PERF keys fall back to the shipped defaults when absent from settings.ini.
+        assert_eq!(s.display("PERF_DRAW_DISTANCE"), "150% (Default)");
+        assert_eq!(s.display("PERF_CAR_DISTANCE"), "100% (Original)");
+        assert_eq!(s.display("PERF_DEPTH_BLUR"), "Game Default");
+        assert_eq!(s.display("PERF_BLUR_SMOOTH"), "On");
+        assert!(!s.dirty());
+
+        s.set_value("PERF_PRIORITY", "on");
+        s.set_value("PERF_DRAW_DISTANCE", "1.75");
+        s.set_value("PERF_CAR_DISTANCE", "2");
+        s.set_value("PERF_DEPTH_BLUR", "2");
+        s.set_value("PERF_BLUR_SMOOTH", "0");
+        s.set_value("RES_SCALE", "1.5");
+        assert!(s.dirty());
+        s.save().unwrap();
+
+        let txt = std::fs::read_to_string(d.join("settings.ini")).unwrap();
+        for line in [
+            "RES_SCALE=1.5",
+            "PERF_PRIORITY=on",
+            "PERF_DRAW_DISTANCE=1.75",
+            "PERF_CAR_DISTANCE=2",
+            "PERF_DEPTH_BLUR=2",
+            "PERF_BLUR_SMOOTH=0",
+            "CUSTOM_FOO=bar",
+        ] {
+            assert!(txt.lines().any(|l| l == line), "missing {line} in:\n{txt}");
+        }
+        assert!(!s.dirty());
+
+        let env = s.launch_env();
+        let get = |k: &str| env.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("SPURS_PRIO_WIDS"), Some("9"));
+        assert_eq!(get("LOD_CLASS_SCALE"), Some("1.75"));
+        assert_eq!(get("CAR_PARK_SCALE"), Some("2"));
+        assert_eq!(get("DEPTH_BLUR"), Some("2"));
+        assert_eq!(get("DEPTH_BLUR_SMOOTH"), Some("0"));
+    }
+
+    #[test]
+    fn priority_auto_and_off_env() {
+        let d = temp_dir("priority");
+        let mut s = State::new(test_launch(&d));
+        assert_eq!(s.display("PERF_PRIORITY"), "Auto (Recommended)");
+        assert!(!s.launch_env().iter().any(|(k, _)| k == "SPURS_PRIO_WIDS"));
+        s.set_value("PERF_PRIORITY", "off");
+        let env = s.launch_env();
+        assert_eq!(
+            env.iter().find(|(k, _)| k == "SPURS_PRIO_WIDS").map(|(_, v)| v.as_str()),
+            Some("0")
+        );
+        s.set_value("PERF_PRIORITY", "on");
+        let env = s.launch_env();
+        assert_eq!(
+            env.iter().find(|(k, _)| k == "SPURS_PRIO_WIDS").map(|(_, v)| v.as_str()),
+            Some("9")
+        );
     }
 }

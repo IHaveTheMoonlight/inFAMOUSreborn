@@ -275,6 +275,8 @@ priv fn cmd_launcher(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let auto_play_frames: u64 = 0u64
     let max_game_frames: u64 = 0u64
     let timeout_sec: u64 = 0u64
+    let preview_out: str = ""
+    let preview_tab: str = "overview"
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
@@ -290,9 +292,24 @@ priv fn cmd_launcher(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         } else if a == "--timeout" && i + 1u64 < args.len() {
             timeout_sec = (try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64
             i += 2u64
+        } else if a == "--preview" && i + 1u64 < args.len() {
+            preview_out = args[i + 1u64]
+            i += 2u64
+        } else if a == "--tab" && i + 1u64 < args.len() {
+            preview_tab = args[i + 1u64]
+            i += 2u64
         } else {
             i += 1u64
         }
+    }
+    if preview_out.len() > 0u64 {
+        let ok = render_launcher_preview_ppm(elf_path, preview_tab, preview_out)
+        if ok {
+            write_stdout("Rendered launcher preview ($preview_tab) -> $preview_out\n")
+            return 0u8
+        }
+        write_stdout("error: failed to render launcher preview -> $preview_out\n")
+        return 1u8
     }
     match run_launcher(elf_path, auto_play_frames) {
         .Play(settings, mod_cfg) => {

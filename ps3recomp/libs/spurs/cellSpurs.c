@@ -2019,6 +2019,9 @@ struct LanePool {
     volatile long width_epoch;             /* bumped whenever v242_w != 0 is dispatched */
     volatile long go_waiters;              /* workers parked/entering Sleep(cv_go) under lk */
     volatile long done_waiting;            /* kernel parked/entering Sleep(cv_done) under lk */
+    volatile long go_addr_waiters;         /* Wave 32: workers parked/entering WaitOnAddress(&gen) */
+    volatile long done_addr_waiting;       /* Wave 32: kernel parked/entering WaitOnAddress(&done) */
+    volatile long wake_hint;               /* Wave 32: bumped by pre-wake on PPU taskwait / RCS */
 
     /* Hot spin targets isolated on separate cache lines (no false sharing) */
     _Alignas(64) volatile long gen;
@@ -2036,6 +2039,8 @@ struct LanePool {
     _Alignas(64) SRWLOCK hot_lk;
     CONDITION_VARIABLE cv_hot;             /* v132 ABX 0x02: idle lanes of a round wait here for a busy run to finish */
     volatile long hot_waiters;             /* lanes parked/entering Sleep(cv_hot) under hot_lk */
+    volatile long hot_addr_waiters;        /* Wave 32: lanes parked/entering WaitOnAddress(&hot_wake_seq) */
+    volatile long hot_wake_seq;            /* Wave 32: bumped on ch_epoch++ / hot_active-- / all-idle */
     _Alignas(64) volatile long ch_epoch;   /* v97f lane chain: busy lane runs completed (any lane) */
     _Alignas(64) volatile long hot_active; /* v132: lanes currently inside spurs_lane_run_chain (hot mode) */
     _Alignas(64) volatile long hot_idle;   /* v132: of those, lanes waiting idle on cv_hot or hot-poll */
@@ -2357,6 +2362,33 @@ extern int spu_laneprof_on(void);
 #endif
 extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls;
 static struct LanePool* s_lp_all[16];
+static u32 spurs_hot_wids(void);
+static u32 v241a_hotx(void);
+/* Wave 32 SPURS_POOL_FASTWAKE (default 1; 0 = exact legacy SRW+CV pool wake/join and 50 us ABX 0x08 clamp).
+ * Cross-vendor portable (AMD/NVIDIA/Intel, Windows & Wine/Proton):
+ *  1. Lock-free WaitOnAddress/WakeByAddressAll for LanePool gen (when v242_w == 0),
+ *     WaitOnAddress/WakeByAddressSingle for done, and WaitOnAddress/WakeByAddressAll
+ *     for hot-chain wakeups, eliminating the 4-way lp->lk / lp->hot_lk mutex convoys.
+ *  2. Respect explicit SPURS_LANE_SPIN_US (and hot/waited workloads on >= 12 CPUs)
+ *     instead of silently clamping 200 -> 50 us under default g_abx (0x83F & 0x08).
+ *  3. Keep all workers of a busy hot/waited pass spinning for the full spin window
+ *     (instead of 50 us for lanes that happened to find 0 polls).
+ *  4. Pre-wake a workload's sleeping LanePool workers inside ps3_spurs_kick_wid(w)
+ *     (covering both taskwait begin and ReadyCountStore > 0) so worker OS wake overlaps
+ *     with the owning kernel thread wake.
+ *  5. While a PPU thread is actively waiting on wid (g_tw_wid_n[wid] > 0) on >= 12 CPUs,
+ *     extend spurs_lane_pool_join's PAUSE spin (floor 400 us). */
+static int spurs_pool_fastwake_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char* e = getenv("SPURS_POOL_FASTWAKE");
+        on = (e && *e == '1') ? 1 : 0;
+        fprintf(stderr, "[spurs-kern] w32 SPURS_POOL_FASTWAKE %s (lock-free pool wake/join, pre-wake on taskwait/RCS, hot/explicit spin clamp fix)\n",
+                on ? "ON" : "off");
+    }
+    return on;
+}
 /* v96a SPURS_LANE_SPIN_US (default 200; 0 = off; also off in PS3_AB phase 1 = "worker A off").
  * A parallel pass hands lanes 1..n-1 to the pool workers through a condition variable and the
  * kernel joins them through another, so EVERY pass paid two OS thread wake-ups (the workers'
@@ -2367,9 +2399,10 @@ static struct LanePool* s_lp_all[16];
  * for the join. Scheduling only: what each lane runs, and in what order, is unchanged.
  * Machines with < 8 logical CPUs default to 0. */
 extern volatile int g_ab_mask;
-static int spurs_lane_spin_us(void)
+static int spurs_lane_spin_us_wid(u32 wid)
 {
     static int us = -2;
+    static int explicit_env = 0;
     if (us == -2) {
         const char* e = getenv("SPURS_LANE_SPIN_US");
         int v = e ? atoi(e) : 200;
@@ -2381,13 +2414,34 @@ static int spurs_lane_spin_us(void)
 #endif
         }
         if (v < 0) v = 0; if (v > 5000) v = 5000;
+        explicit_env = (e && *e) ? 1 : 0;
         fprintf(stderr, "[spurs-kern] v96a SPURS_LANE_SPIN_US=%d (lane pool spin-waits for the next pass / the join; 0 off; off in PS3_AB phase 1)\n", v);
         us = v;
     }
     if (v242a_lean_bit(0x08)) return 0;   /* v241A lean: no lane-pool spin (v242A: component 08) */
-    { static int s_ab = -1; if (s_ab < 0) { const char* e = getenv("SPURS_LANE_SPIN_AB"); s_ab = (e && *e == '1') ? 1 : 0; }   /* v97f: phase 1 now belongs to v97f */
-      if (g_abx & 0x08) return us < 50 ? us : 50;   /* v132 ABX 0x08 "less spinning": lane spin 200 -> 50 us */
-      return (s_ab && g_ab_mask == 1) ? 0 : us; }
+    {
+        static int s_ab = -1;
+        if (s_ab < 0) { const char* e = getenv("SPURS_LANE_SPIN_AB"); s_ab = (e && *e == '1') ? 1 : 0; }   /* v97f: phase 1 now belongs to v97f */
+        if (s_ab && g_ab_mask == 1) return 0;
+        if (g_abx & 0x08) {
+            if (spurs_pool_fastwake_on() && v242a_ncpu_cached() >= 12) {
+                const int is_hot_or_tw = (wid < 16) && ((((spurs_hot_wids() | v241a_hotx()) >> wid) & 1) || g_tw_wid_n[wid] > 0);
+                if (explicit_env || is_hot_or_tw) return us;
+            }
+            return us < 50 ? us : 50;   /* v132 ABX 0x08 "less spinning": lane spin 200 -> 50 us */
+        }
+        return us;
+    }
+}
+static inline void spurs_lane_pool_prewake(u32 wid)
+{
+    if (wid >= 16 || !spurs_pool_fastwake_on() || v242a_lean_bit(0x08)) return;
+    if (spurs_lane_spin_us_wid(wid) <= 0) return;
+    struct LanePool* lp = __atomic_load_n(&s_lp_all[wid], __ATOMIC_ACQUIRE);
+    if (!lp) return;
+    if (__atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) <= 0) return;
+    __atomic_add_fetch(&lp->wake_hint, 1, __ATOMIC_SEQ_CST);
+    WakeByAddressAll((PVOID)&lp->gen);
 }
 /* Spin (PAUSE) until *p != v (ne=1) or *p >= v (ne=0), at most us microseconds. */
 static void spurs_lane_spin(volatile long* p, long v, int ne, int us)
@@ -2649,6 +2703,10 @@ static void bjc_report(void)
  * Callers must perform their SEQ_CST update (ch_epoch++ or hot_active--) before calling. */
 static inline void spurs_hot_wake(struct LanePool* lp)
 {
+    if (__atomic_load_n(&lp->hot_addr_waiters, __ATOMIC_SEQ_CST) > 0) {
+        __atomic_add_fetch(&lp->hot_wake_seq, 1, __ATOMIC_SEQ_CST);
+        WakeByAddressAll((PVOID)&lp->hot_wake_seq);
+    }
     if (__atomic_load_n(&lp->hot_waiters, __ATOMIC_SEQ_CST) > 0) {
         AcquireSRWLockExclusive(&lp->hot_lk);
         if (lp->hot_waiters > 0) WakeAllConditionVariable(&lp->cv_hot);
@@ -2727,21 +2785,43 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
                 if (spurs_stats_on()) { InterlockedIncrement(&lp->st_ch_re); if (!p) InterlockedIncrement(&lp->st_ch_idle); }
                 continue;
             }
-            AcquireSRWLockExclusive(&lp->hot_lk);
-            __atomic_add_fetch(&lp->hot_waiters, 1, __ATOMIC_SEQ_CST);
-            InterlockedIncrement(&lp->hot_idle);   /* v147: atomic (the hot-poll spin path updates it without hot_lk) */
-            if (__atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) >= __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST))
-                WakeAllConditionVariable(&lp->cv_hot);
-            while (__atomic_load_n(&lp->ch_epoch, __ATOMIC_SEQ_CST) == e &&
-                   __atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) < __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST)) {
-                QueryPerformanceCounter(&q);
-                if (q.QuadPart >= dl) break;
-                waited = 1;
-                SleepConditionVariableSRW(&lp->cv_hot, &lp->hot_lk, 1, 0);
+            if (spurs_pool_fastwake_on()) {
+                __atomic_add_fetch(&lp->hot_addr_waiters, 1, __ATOMIC_SEQ_CST);
+                InterlockedIncrement(&lp->hot_idle);
+                if (__atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) >= __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST)) {
+                    __atomic_add_fetch(&lp->hot_wake_seq, 1, __ATOMIC_SEQ_CST);
+                    WakeByAddressAll((PVOID)&lp->hot_wake_seq);
+                } else {
+                    for (;;) {
+                        long ws = __atomic_load_n(&lp->hot_wake_seq, __ATOMIC_SEQ_CST);
+                        if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_SEQ_CST) != e ||
+                            __atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) >= __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST))
+                            break;
+                        QueryPerformanceCounter(&q);
+                        if (q.QuadPart >= dl) break;
+                        waited = 1;
+                        WaitOnAddress((volatile VOID*)&lp->hot_wake_seq, &ws, sizeof(ws), 1);
+                    }
+                }
+                InterlockedDecrement(&lp->hot_idle);
+                __atomic_sub_fetch(&lp->hot_addr_waiters, 1, __ATOMIC_SEQ_CST);
+            } else {
+                AcquireSRWLockExclusive(&lp->hot_lk);
+                __atomic_add_fetch(&lp->hot_waiters, 1, __ATOMIC_SEQ_CST);
+                InterlockedIncrement(&lp->hot_idle);   /* v147: atomic (the hot-poll spin path updates it without hot_lk) */
+                if (__atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) >= __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST))
+                    WakeAllConditionVariable(&lp->cv_hot);
+                while (__atomic_load_n(&lp->ch_epoch, __ATOMIC_SEQ_CST) == e &&
+                       __atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) < __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST)) {
+                    QueryPerformanceCounter(&q);
+                    if (q.QuadPart >= dl) break;
+                    waited = 1;
+                    SleepConditionVariableSRW(&lp->cv_hot, &lp->hot_lk, 1, 0);
+                }
+                InterlockedDecrement(&lp->hot_idle);
+                __atomic_sub_fetch(&lp->hot_waiters, 1, __ATOMIC_SEQ_CST);
+                ReleaseSRWLockExclusive(&lp->hot_lk);
             }
-            InterlockedDecrement(&lp->hot_idle);
-            __atomic_sub_fetch(&lp->hot_waiters, 1, __ATOMIC_SEQ_CST);
-            ReleaseSRWLockExclusive(&lp->hot_lk);
             if (spurs_stats_on() && waited) InterlockedIncrement(&lp->st_hot_wait);
             if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) == e) break;   /* everyone else left without new work (or deadline) */
             if (spurs_stats_on()) InterlockedIncrement(&lp->st_hot_rerun);
@@ -2994,12 +3074,15 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
         struct spurs_pm_worker_arg j;
         long g = __atomic_load_n(&lp->gen, __ATOMIC_ACQUIRE);
         if (g == my) {
-            int su = spurs_lane_spin_us();
+            const int fastwake = spurs_pool_fastwake_on();
+            int su = spurs_lane_spin_us_wid(last_wid);
             if (su) {
                 int spin_us = 0;
+                const int hot_or_tw = fastwake && my > 0 && last_wid < 16 &&
+                    ((((spurs_hot_wids() | v241a_hotx()) >> last_wid) & 1) || g_tw_wid_n[last_wid] > 0);
                 if (last_busy) spin_us = su;
                 else if (my > 0 && (prev_pass_busy || __atomic_load_n(&lp->pass_busy_gen, __ATOMIC_ACQUIRE) == my))
-                    spin_us = su < 50 ? su : 50;
+                    spin_us = hot_or_tw ? su : (su < 50 ? su : 50);
                 if (spin_us) spurs_lane_spin(&lp->gen, my, 1, spin_us);
             }
             /* v132 ABX 0x04: while the PPU waits on THIS workload, its lanes stay hot (spin) instead of parking */
@@ -3008,6 +3091,29 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
                    !v242a_feat(&s_v242a_noboost, v242a_ncpu_cached() >= 12 ? 0 : -1))
                 spurs_lane_spin(&lp->gen, my, 1, 50);   /* v242A V242A_NOBOOST */
             g = __atomic_load_n(&lp->gen, __ATOMIC_ACQUIRE);
+            if (g == my && fastwake && my > 0 && !__atomic_load_n(&lp->v242_w, __ATOMIC_ACQUIRE)) {
+                for (;;) {
+                    const long wh0 = __atomic_load_n(&lp->wake_hint, __ATOMIC_ACQUIRE);
+                    __atomic_add_fetch(&lp->go_addr_waiters, 1, __ATOMIC_SEQ_CST);
+                    g = __atomic_load_n(&lp->gen, __ATOMIC_SEQ_CST);
+                    if (g == my && !__atomic_load_n(&lp->v242_w, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&lp->wake_hint, __ATOMIC_SEQ_CST) == wh0) {
+                        long expect = my;
+                        WaitOnAddress((volatile VOID*)&lp->gen, &expect, sizeof(expect), INFINITE);
+                    }
+                    __atomic_sub_fetch(&lp->go_addr_waiters, 1, __ATOMIC_SEQ_CST);
+                    g = __atomic_load_n(&lp->gen, __ATOMIC_ACQUIRE);
+                    if (g != my || __atomic_load_n(&lp->v242_w, __ATOMIC_ACQUIRE)) break;
+                    if (__atomic_load_n(&lp->wake_hint, __ATOMIC_ACQUIRE) != wh0) {
+                        int pw_us = spurs_lane_spin_us_wid(last_wid);
+                        if (pw_us > 0 && pw_us < 150 && v242a_ncpu_cached() >= 12) pw_us = 150;
+                        if (pw_us > 300) pw_us = 300;
+                        if (pw_us > 0) spurs_lane_spin(&lp->gen, my, 1, pw_us);
+                        g = __atomic_load_n(&lp->gen, __ATOMIC_ACQUIRE);
+                        if (g != my || __atomic_load_n(&lp->v242_w, __ATOMIC_ACQUIRE)) break;
+                    }
+                }
+            }
         }
         long w242 = 0;
         unsigned long long kt = 0;
@@ -3102,12 +3208,16 @@ static DWORD WINAPI spurs_lane_worker(LPVOID p)
             lr->last_dt = q1.QuadPart - q0.QuadPart;
             lr->last_busy = (g_spurs_pm_polls != 0);
         }
-        /* Lock-free completion: SEQ_CST ordering with kernel's done_waiting prevents lost wakeups. */
+        /* Lock-free completion: SEQ_CST ordering with kernel's done_waiting / done_addr_waiting prevents lost wakeups. */
         const long d = __atomic_add_fetch(&lp->done, 1, __ATOMIC_SEQ_CST);
-        if ((u32)d == tgt && __atomic_load_n(&lp->done_waiting, __ATOMIC_SEQ_CST)) {
-            AcquireSRWLockExclusive(&lp->lk);
-            if (lp->done_waiting) WakeConditionVariable(&lp->cv_done);
-            ReleaseSRWLockExclusive(&lp->lk);
+        if ((u32)d == tgt) {
+            if (__atomic_load_n(&lp->done_addr_waiting, __ATOMIC_SEQ_CST)) {
+                WakeByAddressSingle((PVOID)&lp->done);
+            } else if (__atomic_load_n(&lp->done_waiting, __ATOMIC_SEQ_CST)) {
+                AcquireSRWLockExclusive(&lp->lk);
+                if (lp->done_waiting) WakeConditionVariable(&lp->cv_done);
+                ReleaseSRWLockExclusive(&lp->lk);
+            }
         }
     }
     return 0;
@@ -3206,7 +3316,7 @@ static struct LanePool* spurs_lane_pool(u32 wid, u32 nl)
             wa->lp = lp; wa->idx = i;
             CreateThread(NULL, 1u << 20, spurs_lane_worker, wa, 0, NULL);
         }
-        s_lp[wid] = lp; s_lp_all[wid] = lp;
+        s_lp[wid] = lp; __atomic_store_n(&s_lp_all[wid], lp, __ATOMIC_RELEASE);
         fprintf(stderr, "[spurs-kern] wid %u: %u persistent lane workers\n", wid, lp->nworkers);
     }
     return lp;
@@ -3243,27 +3353,46 @@ static inline void spurs_lane_pool_kick(
         if (__atomic_load_n(&lp->go_waiters, __ATOMIC_SEQ_CST) > 0)
             WakeAllConditionVariable(&lp->cv_go);
         ReleaseSRWLockExclusive(&lp->lk);
-    } else if (__atomic_load_n(&lp->go_waiters, __ATOMIC_SEQ_CST) > 0) {
-        AcquireSRWLockExclusive(&lp->lk);
-        if (lp->go_waiters > 0) WakeAllConditionVariable(&lp->cv_go);
-        ReleaseSRWLockExclusive(&lp->lk);
+        if (__atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) > 0)
+            WakeByAddressAll((PVOID)&lp->gen);
+    } else {
+        if (__atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) > 0)
+            WakeByAddressAll((PVOID)&lp->gen);
+        if (__atomic_load_n(&lp->go_waiters, __ATOMIC_SEQ_CST) > 0) {
+            AcquireSRWLockExclusive(&lp->lk);
+            if (lp->go_waiters > 0) WakeAllConditionVariable(&lp->cv_go);
+            ReleaseSRWLockExclusive(&lp->lk);
+        }
     }
 }
 
 /* Join tgt workers and collect their per-lane polls/spin/stats. Lock-free on the fast path. */
-static inline unsigned spurs_lane_pool_join(struct LanePool* lp, u32 tgt, int stats)
+static inline unsigned spurs_lane_pool_join(struct LanePool* lp, u32 tgt, u32 wid, int stats)
 {
     if ((u32)__atomic_load_n(&lp->done, __ATOMIC_ACQUIRE) < tgt) {
-        int su = spurs_lane_spin_us();
-        if (su) spurs_lane_spin(&lp->done, (long)tgt, 0, su);
+        int su = spurs_lane_spin_us_wid(wid);
+        if (su) {
+            if (spurs_pool_fastwake_on() && wid < 16 && g_tw_wid_n[wid] > 0 && v242a_ncpu_cached() >= 12) {
+                if (su < 400) su = 400;
+            }
+            spurs_lane_spin(&lp->done, (long)tgt, 0, su);
+        }
     }
     if ((u32)__atomic_load_n(&lp->done, __ATOMIC_ACQUIRE) < tgt) {
-        AcquireSRWLockExclusive(&lp->lk);
-        __atomic_store_n(&lp->done_waiting, 1, __ATOMIC_SEQ_CST);
-        while ((u32)__atomic_load_n(&lp->done, __ATOMIC_SEQ_CST) < tgt)
-            SleepConditionVariableSRW(&lp->cv_done, &lp->lk, INFINITE, 0);
-        __atomic_store_n(&lp->done_waiting, 0, __ATOMIC_RELEASE);
-        ReleaseSRWLockExclusive(&lp->lk);
+        if (spurs_pool_fastwake_on()) {
+            __atomic_store_n(&lp->done_addr_waiting, 1, __ATOMIC_SEQ_CST);
+            long cur;
+            while ((u32)(cur = __atomic_load_n(&lp->done, __ATOMIC_SEQ_CST)) < tgt)
+                WaitOnAddress((volatile VOID*)&lp->done, &cur, sizeof(cur), INFINITE);
+            __atomic_store_n(&lp->done_addr_waiting, 0, __ATOMIC_RELEASE);
+        } else {
+            AcquireSRWLockExclusive(&lp->lk);
+            __atomic_store_n(&lp->done_waiting, 1, __ATOMIC_SEQ_CST);
+            while ((u32)__atomic_load_n(&lp->done, __ATOMIC_SEQ_CST) < tgt)
+                SleepConditionVariableSRW(&lp->cv_done, &lp->lk, INFINITE, 0);
+            __atomic_store_n(&lp->done_waiting, 0, __ATOMIC_RELEASE);
+            ReleaseSRWLockExclusive(&lp->lk);
+        }
     }
     unsigned sum = 0;
     for (u32 i = 0; i < tgt; i++) {
@@ -3340,7 +3469,7 @@ static unsigned spurs_run_lane_kickable(u32 wid, u32 nl, u32 sn, spu_lifted_entr
         const long kw = t_kick_w; const u32 tgt = kw ? (u32)kw : lp->nworkers;   /* v242A V242A_WIDTH */
         if (kw) { g_spurs_pm_poll_hook = 0; sum += v242a_kernel_extra(lp, kw, sn, fn, image_id, pm, sz, arg, wid, ea); }
         const int stats = spurs_stats_on();
-        sum += spurs_lane_pool_join(lp, tgt, stats);
+        sum += spurs_lane_pool_join(lp, tgt, wid, stats);
         if (stats) lp->st_kicks++;
     }
     lp->prev_pass_busy = (sum != 0);
@@ -3372,7 +3501,7 @@ static unsigned spurs_run_lanes_parallel(u32 wid, u32 nl, spu_lifted_entry_fn fn
     const u32 tgt = pw ? (u32)pw : lp->nworkers;   /* v242A V242A_WIDTH join target */
     if (pw) sum += v242a_kernel_extra(lp, pw, 0, fn, image_id, pm, sz, arg, wid, ea);
     unsigned long long jw0 = spu_laneprof_on() ? __rdtsc() : 0;   /* v96a: kernel lane done -> all lanes done */
-    sum += spurs_lane_pool_join(lp, tgt, stats);
+    sum += spurs_lane_pool_join(lp, tgt, wid, stats);
     if (stats) {
         lp->st_ms_q[0] += q1.QuadPart - q0.QuadPart;
         if (k0_polls) lp->st_busy[0]++;
@@ -4174,6 +4303,7 @@ void ps3_spurs_kick(void)
  * yet, w >= 16) -> the old wake-all. Returns the number of threads woken. */
 static long ps3_spurs_kick_wid(int w)
 {
+    if (w >= 0 && w < 16) spurs_lane_pool_prewake((u32)w);   /* Wave 32: overlap worker wake with kernel wake */
     if (s_kick_parked <= 0) return 0;
     if (w < 0 || w >= 16) { ps3_spurs_kick(); return 0; }
     long n = s_kick_n; if (n > SPURS_KICK_MAX) n = SPURS_KICK_MAX;

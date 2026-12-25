@@ -959,7 +959,8 @@ static inline int spu_nk_eDF40_FE38(spu_context* ctx) {
     /* Ensure the 3 DMA targets (0x127D0..0x128B0) do not alias r86/r83/r84 so rollback is safe. */
     if (__builtin_expect(ed_ovl(0x127D0u, 0xE0u, r86, 16u) ||
                          ed_ovl(0x127D0u, 0xE0u, r83, 4u) ||
-                         ed_ovl(0x127D0u, 0xE0u, r84, 1132u), 0)) return 0;
+                         ed_ovl(0x127D0u, 0xE0u, r84, 1132u) ||
+                         ed_ovl(0x127D0u, 0xE0u, r102, 16u), 0)) return 0;
 
     const uint32_t r85_new = r87 + (r89_old << 9) + 21888u;
     if (__builtin_expect((r85_new & 3u) != 0u, 0)) return 0;
@@ -979,12 +980,16 @@ static inline int spu_nk_eDF40_FE38(spu_context* ctx) {
 
     const uint32_t v83 = ed_rd32_be(ls, r83);
     if (v83 != r100_old) {
+        const uint32_t saved_cur = ed_rd32_be(ls, r102 + 8u);
         if (__builtin_expect(!spu_nk_eDF40_5348_inline(ctx, r84, r85_new, r102), 0)) return 0;
         int32_t dirty = 0;
         uint64_t s8140 = 0;
         if (__builtin_expect(!spu_nk_eDF40_8140_args(
-                ctx, r84 + 780u, r84, r85_new, r99_old, r102, &dirty, &s8140), 0))
+                ctx, r84 + 780u, r84, r85_new, r99_old, r102, &dirty, &s8140), 0)) {
+            /* Roll back ls[r102 + 8] so lifted 0000FE38 does not duplicate 5348 texture packets! */
+            ed_wr32_be(ls, r102 + 8u, saved_cur);
             return 0;
+        }
         extra_steps += s8140;
         r89_new = ((dirty & 0xFF) != 0) ? 1u : 0u;
         const uint8_t flg776 = ls[(r84 + 776u) & SPU_LS_MASK];

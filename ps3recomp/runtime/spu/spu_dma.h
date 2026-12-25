@@ -393,6 +393,7 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
             if (a0 == a1) spu_lockline_unlock_ea(a0); else spu_lockline_unlock();
         } else {
             spu_dma_copy(ea_ptr, ls_ptr, size);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
             if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0)) {
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) {
@@ -1123,6 +1124,7 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                 if (__builtin_expect(((g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) &
                                       (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u) != 0u, 1)) {
                     memcpy(vm_base + eal, spu->ls + transfer_lsa, xfer_size);
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
                     if (__builtin_expect(mfc_span_any_reserved_fast(eal, xfer_size), 0)) {
                         extern int  spu_coh_is_reserved(uint32_t);
                         extern void spu_coh_notify_write_except(uint32_t, const void*);

@@ -1166,6 +1166,14 @@ def inline_tiny_xfers(name, items, eligible_items, fn_clean_ret, max_tiny=8, max
                 'jobmod_e8de8458194f_eDF40_rc_spu_func_00007298',
                 'jobmod_e8de8458194f_eDF40_rc_spu_func_00007020',
                 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_0000C7A0',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00007CC0',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00006598',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_0000D170',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00007F18',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_0000D068',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00005948',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00005DE8',
+                'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00009978',
                 'jobmod_54e4b59fdaf0_e2128_rc_spu_func_00004E50',
                 'jobmod_54e4b59fdaf0_e2128_rc_spu_func_000050E8',
                 'jobmod_54e4b59fdaf0_e2128_rc_spu_func_00005040',
@@ -2210,21 +2218,32 @@ def transform_file(src, max_sb=48, enable_merge=True):
                 out_lines.append('\t      ctx->gpr[3] = spu_make_preferred_u32(_e); ctx->gpr[6] = spu_il(0);')
                 out_lines.append('\t      ctx->pc = 0x9C04; SPU_XFER(ctx, jobmod_d46637430ef9_e5BB8_rc_spu_func_00009C04);')
                 out_lines.append('\t  } }')
-            elif (len(body_lines) == 8 and
+            elif (len(body_lines) >= 8 and
                   'spu_ls_write128(ctx, r3._u32[0] + r126._u32[0], r5);' in body_lines[3] and
                   'r3 = spu_ai(r3, 16);' in body_lines[4] and
                   'r6 = spu_clgt(r4, r3);' in body_lines[5] and
-                  'if (r6._u32[0] != 0) goto ' in body_lines[6] and
-                  'SPU_XFER(ctx, ' in body_lines[7]):
-                # Wave 21: auto-replace all 19 SPU jobmod .bss zero-loops (incl. e3D90::00007E84 305M iters!) with memset!
-                _m_xf = re.search(r'ctx->pc = (0x[0-9A-Fa-f]+); SPU_XFER\(ctx, (\w+)\);', body_lines[7])
-                if _m_xf:
-                    out_lines.append('\t{ uint32_t _s = ctx->gpr[3]._u32[0], _e = ctx->gpr[4]._u32[0], _b = ctx->gpr[126]._u32[0];')
-                    out_lines.append('\t  if (__builtin_expect(_e > _s && ((_s | _e | _b) & 15u) == 0u && (((_s + _b) & SPU_LS_MASK) + (_e - _s)) <= SPU_LS_SIZE && (ctx->gpr[5]._u64[0] | ctx->gpr[5]._u64[1]) == 0ull, 1)) {')
-                    out_lines.append('\t      memset(ctx->ls + ((_s + _b) & SPU_LS_MASK), 0, (size_t)(_e - _s));')
-                    out_lines.append('\t      ctx->gpr[3] = spu_make_preferred_u32(_e);')
-                    out_lines.append('\t      ctx->pc = %s; SPU_XFER(ctx, %s);' % (_m_xf.group(1), _m_xf.group(2)))
-                    out_lines.append('\t  } }')
+                  'if (r6._u32[0] != 0) goto ' in body_lines[6]):
+                # Wave 21/32: auto-replace ALL 19 SPU jobmod .bss zero-loops (incl. eDF40::00012034 134.9M,
+                # e27D0::000068C4 3.3M, e0080::00004174 17.9M, e9D68::0000DE5C!) with memset!
+                # Handles both unmerged (len==8 -> SPU_XFER) and inline_tiny_xfers-merged (len>8) bodies.
+                if len(body_lines) == 8 and 'SPU_XFER(ctx, ' in body_lines[7]:
+                    _m_xf = re.search(r'ctx->pc = (0x[0-9A-Fa-f]+); SPU_XFER\(ctx, (\w+)\);', body_lines[7])
+                    if _m_xf:
+                        out_lines.append('\t{ uint32_t _s = ctx->gpr[3]._u32[0], _e = ctx->gpr[4]._u32[0], _b = ctx->gpr[126]._u32[0];')
+                        out_lines.append('\t  if (__builtin_expect(_e > _s && ((_s | _e | _b) & 15u) == 0u && (((_s + _b) & SPU_LS_MASK) + (_e - _s)) <= SPU_LS_SIZE && (ctx->gpr[5]._u64[0] | ctx->gpr[5]._u64[1]) == 0ull, 1)) {')
+                        out_lines.append('\t      memset(ctx->ls + ((_s + _b) & SPU_LS_MASK), 0, (size_t)(_e - _s));')
+                        out_lines.append('\t      ctx->gpr[3] = spu_make_preferred_u32(_e);')
+                        out_lines.append('\t      ctx->pc = %s; SPU_XFER(ctx, %s);' % (_m_xf.group(1), _m_xf.group(2)))
+                        out_lines.append('\t  } }')
+                else:
+                    body_lines = list(body_lines)
+                    body_lines.insert(7, '_bss_zero_done:;')
+                    body_lines.insert(3, '\t  } }')
+                    body_lines.insert(3, '\t      r3 = spu_make_preferred_u32(_e); r6 = spu_il(0); goto _bss_zero_done;')
+                    body_lines.insert(3, '\t      memset(spu_rc_ls + ((_s + _b) & SPU_LS_MASK), 0, (size_t)(_e - _s));')
+                    body_lines.insert(3, '\t  if (__builtin_expect(_e > _s && ((_s | _e | _b) & 15u) == 0u && (((_s + _b) & SPU_LS_MASK) + (_e - _s)) <= SPU_LS_SIZE && (r5._u64[0] | r5._u64[1]) == 0ull, 1)) {')
+                    body_lines.insert(3, '\t{ uint32_t _s = r3._u32[0], _e = r4._u32[0], _b = r126._u32[0];')
+                    stats['bss_zero_memset'] = stats.get('bss_zero_memset', 0) + 1
             elif name == 'jobmod_54e4b59fdaf0_e2128_rc_spu_func_00004ECC':
                 out_lines.append('#if defined(__SSE4_1__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\t{ int _e2rc = spu_nk_e2128_broadphase(ctx);')
@@ -2332,6 +2351,38 @@ def transform_file(src, max_sb=48, enable_merge=True):
             elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_0000C7A0':
                 out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_C7A0(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00007CC0':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_7CC0(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00006598':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_6598(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_0000D170':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_D170(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00007F18':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_7F18(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_0000D068':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_D068(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00005948':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_5948(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00005DE8':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_5DE8(ctx), 1)) { SPU_RET(ctx); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00009978':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_e9D68_9978(ctx), 1)) { SPU_RET(ctx); }')
                 out_lines.append('#endif')
             elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_00008140':
                 out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')

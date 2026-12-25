@@ -1618,6 +1618,10 @@ static inline int spu_mfc_atomic_fast(spu_context* ctx, uint32_t cmd)
             ctx->atomic_stat = 1;
         }
         spu_lockline_unlock_ea(ea);
+        if (ok) {
+            extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+            if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u);
+        }
         if (ok && __builtin_expect(g_spu_line_commit_hook != NULL, 0))
             g_spu_line_commit_hook(ea);
         { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
@@ -1635,6 +1639,8 @@ static inline int spu_mfc_atomic_fast(spu_context* ctx, uint32_t cmd)
         ctx->atomic_stat = 2;
         spu_coh_release(ctx);
         spu_lockline_unlock_ea(ea);
+        { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+          if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u); }
         if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
             g_spu_line_commit_hook(ea);
         { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
@@ -1940,6 +1946,8 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         ctx->atomic_stat = 2;                          /* PUTLLUC complete */
         spu_coh_release(ctx);
         spu_lockline_unlock_ea(ea);
+        { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+          if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u); }
         if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
             g_spu_line_commit_hook(ea);
         { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
@@ -2063,6 +2071,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                                 ok &= (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u;
                             if (__builtin_expect(ok != 0u, 1)) {
                                 spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
+                                __atomic_thread_fence(__ATOMIC_SEQ_CST);
                                 if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0)) {
                                     extern int  spu_coh_is_reserved(uint32_t);
                                     extern void spu_coh_notify_write_except(uint32_t, const void*);
@@ -2144,6 +2153,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                                             const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
                                             if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
                                                 spu_ch_dma_copy(vm_base + eal, ctx->ls + transfer_lsa, xfer_size);
+                                                __atomic_thread_fence(__ATOMIC_SEQ_CST);
                                                 if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0)) {
                                                     extern int  spu_coh_is_reserved(uint32_t);
                                                     extern void spu_coh_notify_write_except(uint32_t, const void*);

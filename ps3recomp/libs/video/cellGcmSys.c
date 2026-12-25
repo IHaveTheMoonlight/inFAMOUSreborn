@@ -28,9 +28,18 @@ static u32 s_gcm_context_ea = 0;
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
-#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)   /* v242B: AVX2 builds only (PORT_CPU_COMPAT -> per-word loop) */
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)   /* v242B: AVX2 builds (SSE4.1 fallback below for PORT_CPU_COMPAT) */
 #include <immintrin.h>   /* v221C TC_VEC */
 #define GCM_TC_VEC_X86 1
+#define GCM_TC_SSE41_X86 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
+#include <smmintrin.h>
+#define GCM_TC_SSE41_X86 1
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define GCM_PREFETCH_R(ptr) __builtin_prefetch((ptr), 0, 1)
+#else
+#define GCM_PREFETCH_R(ptr) ((void)0)
 #endif
 
 #ifdef _WIN32
@@ -1031,7 +1040,11 @@ static void nv3089_blit(void)
                   memcpy(dbase + (u64)nv309e_swz(x, y, l2w, l2h) * 4,
                          srow + (u32)(su >> 20) * 4, 4);
               }
-          } }
+          }
+          { extern void rsx_watch_on_write(uint32_t, uint32_t);
+            const u32 nbytes = (1u << (l2w + l2h)) * 4u;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            rsx_watch_on_write(dst2, nbytes); } }
         { static int _n = 0; static int cap = -1;
           if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
           if (cap && _n < cap) { _n++;
@@ -1102,6 +1115,13 @@ static void nv3089_blit(void)
             else if (bpp == 2) vm_write16(d, vm_read16(s));
             else               vm_write8(d, vm_read8(s));
         }
+    }
+    if (out_h && dst_pitch) {
+        extern void rsx_watch_on_write(uint32_t, uint32_t);
+        const u32 blit_ea = dst + out_y * dst_pitch + out_x * bpp;
+        const u32 blit_sz = (out_h - 1u) * dst_pitch + out_w * bpp;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        rsx_watch_on_write(blit_ea, blit_sz);
     }
     { static int _n = 0; static int cap = -1;
       if (cap < 0) { const char* e = getenv("NV3089_DBG"); cap = e ? atoi(e) : 0; }
@@ -1183,9 +1203,10 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
                          base + py * dst_pitch + px * 4, s_gcm2d.dst_offset,
                          s_gcm2d.dst_dma, px, py, dst_pitch, data); }
             { const u32 dst_ea = base + py * dst_pitch + px * 4;
+              vm_write32(dst_ea, data);
               extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
-              if (__builtin_expect(g_rsx_watch_pg[dst_ea >> 12] == 1u, 0)) rsx_watch_on_write(dst_ea, 4u);
-              vm_write32(dst_ea, data); }
+              __atomic_thread_fence(__ATOMIC_SEQ_CST);
+              if (__builtin_expect(g_rsx_watch_pg[dst_ea >> 12] == 1u, 0)) rsx_watch_on_write(dst_ea, 4u); }
             return;
         }
         return;
@@ -1833,7 +1854,7 @@ static __attribute__((noinline)) void gcm_fifo_handle_misc_args(rsx_state* st, u
 
 static inline void gcm_fifo_copy_tconst(rsx_state* st, u32 method, u32 count, const u8* p, int drain_tv)
 {
-#ifdef GCM_TC_VEC_X86
+#ifdef GCM_TC_SSE41_X86
     if (__builtin_expect(drain_tv, 1)) {
         u32 i0 = 0, ld = st->transform_constant_load;
         if (method == 0x1EFCu) { ld = gcm_read_be32_direct(p); i0 = 1u; }
@@ -1846,28 +1867,74 @@ static inline void gcm_fifo_copy_tconst(rsx_state* st, u32 method, u32 count, co
             if (__builtin_expect(base + n > RSX_MAX_VERTEX_CONSTANTS * 4u, 0))
                 n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
             if (!n) return;
-            u32* dst = (u32*)&st->vertex_constants[0][0] + base;
-            const u8* sp = p + 4u * i0;
+            u32* const dst = (u32*)&st->vertex_constants[0][0] + base;
+            const u8* const sp = p + 4u * i0;
+            const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            u32 k = 0;
+            u32 first_k = n, last_k = 0;
+            u32 first_mask = 0u, last_mask = 0u;
+#ifdef GCM_TC_VEC_X86
             const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
                                                 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-            u32 k = 0;
-            for (; k + 8u <= n; k += 8u)
-                _mm256_storeu_si256((__m256i*)(dst + k),
-                                    _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw));
+            for (; k + 8u <= n; k += 8u) {
+                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw);
+                const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
+                const __m256i eq = _mm256_cmpeq_epi32(nv, ov);
+                const u32 neq = ~(u32)_mm256_movemask_epi8(eq);
+                if (neq) {
+                    _mm256_storeu_si256((__m256i*)(dst + k), nv);
+                    if (first_k == n) { first_k = k; first_mask = neq; }
+                    last_k = k;
+                    last_mask = neq;
+                }
+            }
             if (k + 4u <= n) {
-                const __m128i sw128 = _mm256_castsi256_si128(sw);
-                _mm_storeu_si128((__m128i*)(dst + k),
-                                 _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128));
+                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+                const __m128i eq = _mm_cmpeq_epi32(nv, ov);
+                const u32 neq = (~(u32)_mm_movemask_epi8(eq)) & 0xFFFFu;
+                if (neq) {
+                    _mm_storeu_si128((__m128i*)(dst + k), nv);
+                    if (first_k == n) { first_k = k; first_mask = neq; }
+                    last_k = k;
+                    last_mask = neq;
+                }
                 k += 4u;
             }
-            for (; k < n; k++) dst[k] = gcm_read_be32_direct(sp + 4u * k);
-            const u32 s0 = base >> 2, s1 = (base + n - 1u) >> 2;
-            if (!st->vertex_constants_dirty) {
-                st->vertex_constants_lo = s0; st->vertex_constants_hi = s1;
-                st->vertex_constants_dirty = 1;
-            } else {
-                if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
-                if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1;
+#else
+            for (; k + 4u <= n; k += 4u) {
+                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+                const __m128i eq = _mm_cmpeq_epi32(nv, ov);
+                const u32 neq = (~(u32)_mm_movemask_epi8(eq)) & 0xFFFFu;
+                if (neq) {
+                    _mm_storeu_si128((__m128i*)(dst + k), nv);
+                    if (first_k == n) { first_k = k; first_mask = neq; }
+                    last_k = k;
+                    last_mask = neq;
+                }
+            }
+#endif
+            for (; k < n; k++) {
+                const u32 nv = gcm_read_be32_direct(sp + 4u * k);
+                if (dst[k] != nv) {
+                    dst[k] = nv;
+                    if (first_k == n) { first_k = k; first_mask = 1u; }
+                    last_k = k;
+                    last_mask = 1u;
+                }
+            }
+            if (first_k < n) {
+                const u32 c0 = base + first_k + ((u32)__builtin_ctz(first_mask) >> 2);
+                const u32 c1 = base + last_k + ((31u - (u32)__builtin_clz(last_mask)) >> 2);
+                const u32 s0 = c0 >> 2, s1 = c1 >> 2;
+                if (!st->vertex_constants_dirty) {
+                    st->vertex_constants_lo = s0; st->vertex_constants_hi = s1;
+                    st->vertex_constants_dirty = 1;
+                } else {
+                    if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
+                    if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1;
+                }
             }
             return;
         }
@@ -1882,14 +1949,17 @@ static inline void gcm_fifo_copy_tconst(rsx_state* st, u32 method, u32 count, co
         const u32 reg = (m - 0x1F00u) >> 2;
         const u32 slot = st->transform_constant_load + (reg >> 2), lane = reg & 3u;
         if (slot < RSX_MAX_VERTEX_CONSTANTS) {
-            float f; memcpy(&f, &d, 4);
-            st->vertex_constants[slot][lane] = f;
-            if (!st->vertex_constants_dirty) {
-                st->vertex_constants_lo = slot; st->vertex_constants_hi = slot;
-                st->vertex_constants_dirty = 1;
-            } else {
-                if (slot < st->vertex_constants_lo) st->vertex_constants_lo = slot;
-                if (slot > st->vertex_constants_hi) st->vertex_constants_hi = slot;
+            u32 old_bits;
+            memcpy(&old_bits, &st->vertex_constants[slot][lane], 4);
+            if (old_bits != d) {
+                memcpy(&st->vertex_constants[slot][lane], &d, 4);
+                if (!st->vertex_constants_dirty) {
+                    st->vertex_constants_lo = slot; st->vertex_constants_hi = slot;
+                    st->vertex_constants_dirty = 1;
+                } else {
+                    if (slot < st->vertex_constants_lo) st->vertex_constants_lo = slot;
+                    if (slot > st->vertex_constants_hi) st->vertex_constants_hi = slot;
+                }
             }
         }
     }
@@ -1907,6 +1977,7 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
 {
     extern volatile u32 g_rsx_vattr_gen;
     extern volatile u32 g_rsx_vp_gen;
+    extern int g_rsx_tex_b8_maybe;
     extern void (*g_rsx_vtx_sync)(void);
     extern u32 g_rsx_last_reference;
 
@@ -1919,11 +1990,20 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
     _Static_assert(offsetof(rsx_texture_state, image_rect) == 24, "tex.image_rect");
     _Static_assert(offsetof(rsx_texture_state, border_color) == 28, "tex.border_color");
 
+#ifdef GCM_TC_SSE41_X86
+    const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+#endif
+#ifdef GCM_TC_VEC_X86
+    const __m256i sw256 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                           3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+#endif
+
     u32 getoff = *p_getoff;
     u32 last_ring_off = *p_last_ring_off;
     int budget = *p_budget;
     u32 cur_io_page = 0xFFFFFFFFu;
     const u8* cur_page_ptr = NULL;
+    u32 pf_off = 0u;
 
     while (getoff != put && budget-- > 0) {
         const u32 get_page = getoff >> 20;
@@ -1942,8 +2022,18 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
             }
             cur_io_page = get_page;
             cur_page_ptr = vm + ((u32)ep << 20);
+            pf_off = 0u;
         }
         const u8* const pword = cur_page_ptr + get_off;
+        if (__builtin_expect(get_off >= pf_off, 0)) {
+            if (get_off + 512u <= 0x100000u) {
+                GCM_PREFETCH_R(pword + 256u);
+                GCM_PREFETCH_R(pword + 320u);
+                GCM_PREFETCH_R(pword + 384u);
+                GCM_PREFETCH_R(pword + 448u);
+            }
+            pf_off = get_off + 256u;
+        }
         const u32 w = gcm_read_be32_direct(pword);
         if (getoff < put) last_ring_off = getoff + 4u;
 
@@ -1998,81 +2088,89 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                         getoff = next_off;
                         continue;
                     case NV4097_SET_SHADER_PROGRAM:
-                        st->shader_program = d;
-                        st->fragment_program_addr = d & ~0x3u;
-                        st->shader_dirty = 1;
+                        if (st->shader_program != d) {
+                            st->shader_program = d;
+                            st->fragment_program_addr = d & ~0x3u;
+                            st->shader_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_SHADER_CONTROL:
-                        st->shader_control = d;
-                        st->shader_dirty = 1;
+                        if (st->shader_control != d) {
+                            st->shader_control = d;
+                            st->shader_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_TRANSFORM_PROGRAM_START:
-                        if (st->transform_program_start != d) st->vp_dirty = 1;
-                        st->transform_program_start = d;
-                        st->shader_dirty = 1;
+                        if (st->transform_program_start != d) {
+                            st->transform_program_start = d;
+                            st->vp_dirty = 1;
+                            st->shader_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_TRANSFORM_PROGRAM_LOAD:
-                        st->transform_program_load = d;
                         st->vp_ucode_write = d * 16u;
-                        st->shader_dirty = 1;
+                        if (st->transform_program_load != d) {
+                            st->transform_program_load = d;
+                            st->shader_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_COLOR_MASK:
-                        st->color_mask = d;
-                        st->color_mask_dirty = 1;
+                        if (st->color_mask != d) {
+                            st->color_mask = d;
+                            st->color_mask_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
-                    case NV4097_SET_BLEND_ENABLE:
-                        st->blend_enable = d ? 1 : 0;
-                        st->blend_dirty = 1;
+                    case NV4097_SET_BLEND_ENABLE: {
+                        const int v = d ? 1 : 0;
+                        if (st->blend_enable != v) { st->blend_enable = v; st->blend_dirty = 1; }
                         getoff = next_off;
                         continue;
+                    }
                     case NV4097_SET_BLEND_FUNC_SFACTOR:
-                        st->blend_sfactor = d;
-                        st->blend_dirty = 1;
+                        if (st->blend_sfactor != d) { st->blend_sfactor = d; st->blend_dirty = 1; }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_BLEND_FUNC_DFACTOR:
-                        st->blend_dfactor = d;
-                        st->blend_dirty = 1;
+                        if (st->blend_dfactor != d) { st->blend_dfactor = d; st->blend_dirty = 1; }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_BLEND_EQUATION:
-                        st->blend_equation = d;
-                        st->blend_dirty = 1;
+                        if (st->blend_equation != d) { st->blend_equation = d; st->blend_dirty = 1; }
                         getoff = next_off;
                         continue;
-                    case NV4097_SET_DEPTH_TEST_ENABLE:
-                        st->depth_test_enable = d ? 1 : 0;
-                        st->depth_dirty = 1;
+                    case NV4097_SET_DEPTH_TEST_ENABLE: {
+                        const int v = d ? 1 : 0;
+                        if (st->depth_test_enable != v) { st->depth_test_enable = v; st->depth_dirty = 1; }
                         getoff = next_off;
                         continue;
-                    case NV4097_SET_DEPTH_MASK:
-                        st->depth_mask = d ? 1 : 0;
-                        st->depth_dirty = 1;
+                    }
+                    case NV4097_SET_DEPTH_MASK: {
+                        const int v = d ? 1 : 0;
+                        if (st->depth_mask != v) { st->depth_mask = v; st->depth_dirty = 1; }
                         getoff = next_off;
                         continue;
+                    }
                     case NV4097_SET_DEPTH_FUNC:
-                        st->depth_func = d;
-                        st->depth_dirty = 1;
+                        if (st->depth_func != d) { st->depth_func = d; st->depth_dirty = 1; }
                         getoff = next_off;
                         continue;
-                    case NV4097_SET_ALPHA_TEST_ENABLE:
-                        st->alpha_test_enable = d ? 1 : 0;
-                        st->alpha_dirty = 1;
+                    case NV4097_SET_ALPHA_TEST_ENABLE: {
+                        const int v = d ? 1 : 0;
+                        if (st->alpha_test_enable != v) { st->alpha_test_enable = v; st->alpha_dirty = 1; }
                         getoff = next_off;
                         continue;
+                    }
                     case NV4097_SET_ALPHA_FUNC:
-                        st->alpha_func = d;
-                        st->alpha_dirty = 1;
+                        if (st->alpha_func != d) { st->alpha_func = d; st->alpha_dirty = 1; }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_ALPHA_REF:
-                        st->alpha_ref = d;
-                        st->alpha_dirty = 1;
+                        if (st->alpha_ref != d) { st->alpha_ref = d; st->alpha_dirty = 1; }
                         getoff = next_off;
                         continue;
                     case NV4097_SET_CULL_FACE_ENABLE:
@@ -2106,18 +2204,22 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                         st->zstencil_clear_value = d;
                         getoff = next_off;
                         continue;
-                    case NV4097_SET_VIEWPORT_HORIZONTAL:
-                        st->viewport_x = d & 0xFFFFu;
-                        st->viewport_w = (d >> 16) & 0xFFFFu;
-                        st->viewport_dirty = 1;
+                    case NV4097_SET_VIEWPORT_HORIZONTAL: {
+                        const u32 vx = d & 0xFFFFu, vw = (d >> 16) & 0xFFFFu;
+                        if (st->viewport_x != vx || st->viewport_w != vw) {
+                            st->viewport_x = vx; st->viewport_w = vw; st->viewport_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
-                    case NV4097_SET_VIEWPORT_VERTICAL:
-                        st->viewport_y = d & 0xFFFFu;
-                        st->viewport_h = (d >> 16) & 0xFFFFu;
-                        st->viewport_dirty = 1;
+                    }
+                    case NV4097_SET_VIEWPORT_VERTICAL: {
+                        const u32 vy = d & 0xFFFFu, vh = (d >> 16) & 0xFFFFu;
+                        if (st->viewport_y != vy || st->viewport_h != vh) {
+                            st->viewport_y = vy; st->viewport_h = vh; st->viewport_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
+                    }
                     case NV4097_SET_SCISSOR_HORIZONTAL:
                         st->scissor_x = d & 0xFFFFu;
                         st->scissor_w = (d >> 16) & 0xFFFFu;
@@ -2128,40 +2230,48 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                         st->scissor_h = (d >> 16) & 0xFFFFu;
                         getoff = next_off;
                         continue;
-                    case NV4097_SET_STENCIL_TEST_ENABLE: st->stencil_test_enable = d ? 1 : 0; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x032Cu: st->stencil_wmask = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_FUNC: st->stencil_func = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_FUNC_REF: st->stencil_ref = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_FUNC_MASK: st->stencil_mask = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_OP_FAIL: st->stencil_op_fail = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_OP_ZFAIL: st->stencil_op_zfail = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_OP_ZPASS: st->stencil_op_zpass = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x0348u: st->stencil2_enable = d ? 1 : 0; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x034Cu: st->bstencil_wmask = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x0350u: st->bstencil_func = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x0354u: st->bstencil_ref = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x0358u: st->bstencil_mask = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x035Cu: st->bstencil_op_fail = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x0360u: st->bstencil_op_zfail = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case 0x0364u: st->bstencil_op_zpass = d; st->stencil_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_CLIP_HORIZONTAL:
-                        st->surface_clip_x = d & 0xFFFFu; st->surface_clip_w = (d >> 16) & 0xFFFFu;
-                        st->surface_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_CLIP_VERTICAL:
-                        st->surface_clip_y = d & 0xFFFFu; st->surface_clip_h = (d >> 16) & 0xFFFFu;
-                        st->surface_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_FORMAT: st->surface_format = d; st->surface_dirty = 1; getoff = next_off; continue;
+                    case NV4097_SET_STENCIL_TEST_ENABLE: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; st->stencil_dirty = 1; } getoff = next_off; continue; }
+                    case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_STENCIL_FUNC: if (st->stencil_func != d) { st->stencil_func = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_STENCIL_FUNC_REF: if (st->stencil_ref != d) { st->stencil_ref = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_STENCIL_FUNC_MASK: if (st->stencil_mask != d) { st->stencil_mask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_STENCIL_OP_FAIL: if (st->stencil_op_fail != d) { st->stencil_op_fail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_STENCIL_OP_ZFAIL: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_STENCIL_OP_ZPASS: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; st->stencil_dirty = 1; } getoff = next_off; continue; }
+                    case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; st->stencil_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
+                        const u32 sx = d & 0xFFFFu, sw = (d >> 16) & 0xFFFFu;
+                        if (st->surface_clip_x != sx || st->surface_clip_w != sw) {
+                            st->surface_clip_x = sx; st->surface_clip_w = sw; st->surface_dirty = 1;
+                        }
+                        getoff = next_off; continue;
+                    }
+                    case NV4097_SET_SURFACE_CLIP_VERTICAL: {
+                        const u32 sy = d & 0xFFFFu, sh = (d >> 16) & 0xFFFFu;
+                        if (st->surface_clip_y != sy || st->surface_clip_h != sh) {
+                            st->surface_clip_y = sy; st->surface_clip_h = sh; st->surface_dirty = 1;
+                        }
+                        getoff = next_off; continue;
+                    }
+                    case NV4097_SET_SURFACE_FORMAT: if (st->surface_format != d) { st->surface_format = d; st->surface_dirty = 1; } getoff = next_off; continue;
                     case NV4097_SET_SURFACE_PITCH_A: st->surface_color_pitch[0] = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_AOFFSET: st->surface_color_offset[0] = d; st->surface_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_ZETA_OFFSET: st->surface_zeta_offset = d; st->surface_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_BOFFSET: st->surface_color_offset[1] = d; st->surface_dirty = 1; getoff = next_off; continue;
+                    case NV4097_SET_SURFACE_COLOR_AOFFSET: if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; st->surface_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_SURFACE_ZETA_OFFSET: if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; st->surface_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_SURFACE_COLOR_BOFFSET: if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; st->surface_dirty = 1; } getoff = next_off; continue;
                     case NV4097_SET_SURFACE_PITCH_B: st->surface_color_pitch[1] = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_TARGET: st->color_target = d; st->surface_dirty = 1; getoff = next_off; continue;
+                    case NV4097_SET_SURFACE_COLOR_TARGET: if (st->color_target != d) { st->color_target = d; st->surface_dirty = 1; } getoff = next_off; continue;
                     case NV4097_SET_SURFACE_PITCH_Z: st->surface_zeta_pitch = d; getoff = next_off; continue;
                     case NV4097_SET_SURFACE_PITCH_C: st->surface_color_pitch[2] = d; getoff = next_off; continue;
                     case NV4097_SET_SURFACE_PITCH_D: st->surface_color_pitch[3] = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_COFFSET: st->surface_color_offset[2] = d; st->surface_dirty = 1; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_DOFFSET: st->surface_color_offset[3] = d; st->surface_dirty = 1; getoff = next_off; continue;
+                    case NV4097_SET_SURFACE_COLOR_COFFSET: if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; st->surface_dirty = 1; } getoff = next_off; continue;
+                    case NV4097_SET_SURFACE_COLOR_DOFFSET: if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; st->surface_dirty = 1; } getoff = next_off; continue;
                     case 0x0050u:
                         if (g_rsx_vtx_sync) g_rsx_vtx_sync();
                         g_rsx_last_reference = d;
@@ -2193,8 +2303,7 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                     for (u32 i = 0; i < count; i++) {
                         const u32 d = gcm_read_be32_direct(args + 4u * i);
                         rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
-                        chg |= (a->offset ^ d);
-                        a->offset = d;
+                        if (a->offset != d) { a->offset = d; chg = 1; }
                     }
                     if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
                     getoff = next_off;
@@ -2228,14 +2337,42 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                     const u32 reg0 = base0 & 0x1Fu;
 #ifdef GCM_TC_VEC_X86
                     if (count == 8u && reg0 == 0u) {
-                        const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                                                            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
                         rsx_texture_state* const t = &st->textures[unit0];
-                        _mm256_storeu_si256((__m256i*)&t->offset,
-                                            _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)args), sw));
-                        t->dirty = 1;
-                        st->texture_dirty_mask |= (1u << unit0);
-                        st->texture_dirty = 1;
+                        const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)args), sw256);
+                        const __m256i ov = _mm256_loadu_si256((const __m256i*)&t->offset);
+                        const __m256i diff = _mm256_xor_si256(nv, ov);
+                        if (!_mm256_testz_si256(diff, diff)) {
+                            _mm256_storeu_si256((__m256i*)&t->offset, nv);
+                            t->dirty = 1;
+                            st->texture_dirty_mask |= (1u << unit0);
+                            st->texture_dirty = 1;
+                        } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                            t->dirty = 1;
+                            st->texture_dirty_mask |= (1u << unit0);
+                            st->texture_dirty = 1;
+                        }
+                        getoff = next_off;
+                        continue;
+                    }
+#elif defined(GCM_TC_SSE41_X86)
+                    if (count == 8u && reg0 == 0u) {
+                        rsx_texture_state* const t = &st->textures[unit0];
+                        const __m128i nv0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)args), sw128);
+                        const __m128i nv1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 16)), sw128);
+                        const __m128i ov0 = _mm_loadu_si128((const __m128i*)&t->offset);
+                        const __m128i ov1 = _mm_loadu_si128((const __m128i*)&t->control1);
+                        const __m128i diff = _mm_or_si128(_mm_xor_si128(nv0, ov0), _mm_xor_si128(nv1, ov1));
+                        if (!_mm_testz_si128(diff, diff)) {
+                            _mm_storeu_si128((__m128i*)&t->offset, nv0);
+                            _mm_storeu_si128((__m128i*)&t->control1, nv1);
+                            t->dirty = 1;
+                            st->texture_dirty_mask |= (1u << unit0);
+                            st->texture_dirty = 1;
+                        } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                            t->dirty = 1;
+                            st->texture_dirty_mask |= (1u << unit0);
+                            st->texture_dirty = 1;
+                        }
                         getoff = next_off;
                         continue;
                     }
@@ -2244,17 +2381,28 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                         rsx_texture_state* const t = &st->textures[unit0];
                         u32* const dst = &t->offset + (reg0 >> 2);
                         u32 k = 0;
-#ifdef GCM_TC_VEC_X86
+                        int chg = 0;
+#ifdef GCM_TC_SSE41_X86
                         if (count >= 4u) {
-                            const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-                            _mm_storeu_si128((__m128i*)dst,
-                                             _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)args), sw128));
+                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)args), sw128);
+                            const __m128i ov = _mm_loadu_si128((const __m128i*)dst);
+                            const __m128i diff = _mm_xor_si128(nv, ov);
+                            if (!_mm_testz_si128(diff, diff)) {
+                                _mm_storeu_si128((__m128i*)dst, nv);
+                                chg = 1;
+                            }
                             k = 4u;
                         }
 #endif
-                        for (; k < count; k++) dst[k] = gcm_read_be32_direct(args + 4u * k);
-                        t->dirty = 1;
-                        st->texture_dirty_mask |= (1u << unit0);
+                        for (; k < count; k++) {
+                            const u32 d = gcm_read_be32_direct(args + 4u * k);
+                            if (dst[k] != d) { dst[k] = d; chg = 1; }
+                        }
+                        if (chg || __builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                            t->dirty = 1;
+                            st->texture_dirty_mask |= (1u << unit0);
+                            st->texture_dirty = 1;
+                        }
                     } else {
                         u32 dmask = 0;
                         u32 i = 0;
@@ -2267,15 +2415,22 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                             const u32 take = rem < avail ? rem : avail;
                             rsx_texture_state* const t = &st->textures[unit];
                             u32* const dst = &t->offset + (reg >> 2);
-                            for (u32 k = 0; k < take; k++)
-                                dst[k] = gcm_read_be32_direct(args + 4u * (i + k));
-                            t->dirty = 1;
-                            dmask |= (1u << unit);
+                            int uchg = 0;
+                            for (u32 k = 0; k < take; k++) {
+                                const u32 d = gcm_read_be32_direct(args + 4u * (i + k));
+                                if (dst[k] != d) { dst[k] = d; uchg = 1; }
+                            }
+                            if (uchg || __builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                t->dirty = 1;
+                                dmask |= (1u << unit);
+                            }
                             i += take;
                         }
-                        st->texture_dirty_mask |= dmask;
+                        if (dmask) {
+                            st->texture_dirty_mask |= dmask;
+                            st->texture_dirty = 1;
+                        }
                     }
-                    st->texture_dirty = 1;
                     getoff = next_off;
                     continue;
                 }
@@ -2288,62 +2443,84 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                         u32 k = 0;
                         int changed = grew;
 #ifdef GCM_TC_VEC_X86
-                        const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                                                            3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
                         if (!grew) {
-                            __m256i diff = _mm256_setzero_si256();
                             for (; k + 8u <= count; k += 8u) {
-                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw);
+                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
                                 const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + 4u * k));
-                                diff = _mm256_or_si256(diff, _mm256_xor_si256(nv, ov));
-                                _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                                const __m256i x = _mm256_xor_si256(nv, ov);
+                                if (__builtin_expect(!_mm256_testz_si256(x, x), 0)) {
+                                    _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                                    changed = 1;
+                                }
                             }
-                            if (!_mm256_testz_si256(diff, diff)) changed = 1;
                         } else {
                             for (; k + 8u <= count; k += 8u) {
-                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw);
+                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
                                 _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
                             }
                         }
                         if (k + 4u <= count) {
-                            const __m128i sw128 = _mm256_castsi256_si128(sw);
                             const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                            if (!changed) {
+                            if (!grew) {
                                 const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
-                                if (_mm_movemask_epi8(_mm_cmpeq_epi32(nv, ov)) != 0xFFFF) changed = 1;
+                                const __m128i x = _mm_xor_si128(nv, ov);
+                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
+                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                                    changed = 1;
+                                }
+                            } else {
+                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
                             }
-                            _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
                             k += 4u;
+                        }
+#elif defined(GCM_TC_SSE41_X86)
+                        if (!grew) {
+                            for (; k + 4u <= count; k += 4u) {
+                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
+                                const __m128i x = _mm_xor_si128(nv, ov);
+                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
+                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                                    changed = 1;
+                                }
+                            }
+                        } else {
+                            for (; k + 4u <= count; k += 4u) {
+                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                            }
                         }
 #endif
                         for (; k < count; k++) {
                             const u32 d = gcm_read_be32_direct(args + 4u * k);
-                            if (!changed) {
+                            if (!grew) {
                                 u32 old; memcpy(&old, dst + 4u * k, 4);
-                                if (old != d) changed = 1;
+                                if (old != d) { memcpy(dst + 4u * k, &d, 4); changed = 1; }
+                            } else {
+                                memcpy(dst + 4u * k, &d, 4);
                             }
-                            memcpy(dst + 4u * k, &d, 4);
                         }
                         wp += bytes;
                         st->vp_ucode_write = wp;
                         if (grew) st->vp_ucode_bytes = wp;
-                        if (changed) g_rsx_vp_gen++;
-                        st->vp_dirty = 1;
+                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
                     } else {
                         int changed = 0;
                         for (u32 i = 0; i < count; i++) {
                             const u32 d = gcm_read_be32_direct(args + 4u * i);
                             if (wp + 4u <= sizeof(st->vp_ucode)) {
                                 u32 old; memcpy(&old, &st->vp_ucode[wp], 4);
-                                if (old != d || wp + 4u > st->vp_ucode_bytes) changed = 1;
-                                memcpy(&st->vp_ucode[wp], &d, 4);
+                                const int grew = (wp + 4u > st->vp_ucode_bytes);
+                                if (old != d || grew) {
+                                    memcpy(&st->vp_ucode[wp], &d, 4);
+                                    if (grew) st->vp_ucode_bytes = wp + 4u;
+                                    changed = 1;
+                                }
                                 wp += 4u;
-                                if (wp > st->vp_ucode_bytes) st->vp_ucode_bytes = wp;
-                                st->vp_dirty = 1;
                             }
                         }
                         st->vp_ucode_write = wp;
-                        if (changed) g_rsx_vp_gen++;
+                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
                     }
                     getoff = next_off;
                     continue;
@@ -2353,12 +2530,18 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                     const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
                     u32 dmask = 0;
                     for (u32 i = 0; i < count; i++) {
-                        st->textures[unit0 + i].control3 = gcm_read_be32_direct(args + 4u * i);
-                        st->textures[unit0 + i].dirty = 1;
-                        dmask |= (1u << (unit0 + i));
+                        const u32 d = gcm_read_be32_direct(args + 4u * i);
+                        rsx_texture_state* const t = &st->textures[unit0 + i];
+                        if (t->control3 != d) {
+                            t->control3 = d;
+                            t->dirty = 1;
+                            dmask |= (1u << (unit0 + i));
+                        }
                     }
-                    st->texture_dirty_mask |= dmask;
-                    st->texture_dirty = 1;
+                    if (dmask) {
+                        st->texture_dirty_mask |= dmask;
+                        st->texture_dirty = 1;
+                    }
                     getoff = next_off;
                     continue;
                 }
@@ -2366,10 +2549,34 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                     !st->in_begin_end) {
                     u32* const dst = (u32*)&st->vertex_data4f[0][0] + ((method - 0x1C00u) >> 2);
                     u32 chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        chg |= (dst[i] ^ d);
-                        dst[i] = d;
+                    u32 k = 0;
+#ifdef GCM_TC_SSE41_X86
+                    if (__builtin_expect(drain_tv, 1)) {
+#ifdef GCM_TC_VEC_X86
+                        for (; k + 8u <= count; k += 8u) {
+                            const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
+                            const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
+                            const __m256i x = _mm256_xor_si256(nv, ov);
+                            if (!_mm256_testz_si256(x, x)) {
+                                _mm256_storeu_si256((__m256i*)(dst + k), nv);
+                                chg = 1;
+                            }
+                        }
+#endif
+                        for (; k + 4u <= count; k += 4u) {
+                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+                            const __m128i x = _mm_xor_si128(nv, ov);
+                            if (!_mm_testz_si128(x, x)) {
+                                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                                chg = 1;
+                            }
+                        }
+                    }
+#endif
+                    for (; k < count; k++) {
+                        const u32 d = gcm_read_be32_direct(args + 4u * k);
+                        if (dst[k] != d) { dst[k] = d; chg = 1; }
                     }
                     if (chg) g_rsx_vattr_gen++;
                     getoff = next_off;
@@ -2388,12 +2595,18 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                     continue;
                 }
                 if (method >= NV4097_SET_VIEWPORT_HORIZONTAL && last_method <= NV4097_SET_VIEWPORT_VERTICAL) {
+                    int chg = 0;
                     for (u32 i = 0; i < count; i++) {
                         const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        if (m == NV4097_SET_VIEWPORT_HORIZONTAL) { st->viewport_x = d & 0xFFFFu; st->viewport_w = (d >> 16) & 0xFFFFu; }
-                        else { st->viewport_y = d & 0xFFFFu; st->viewport_h = (d >> 16) & 0xFFFFu; }
+                        if (m == NV4097_SET_VIEWPORT_HORIZONTAL) {
+                            const u32 vx = d & 0xFFFFu, vw = (d >> 16) & 0xFFFFu;
+                            if (st->viewport_x != vx || st->viewport_w != vw) { st->viewport_x = vx; st->viewport_w = vw; chg = 1; }
+                        } else {
+                            const u32 vy = d & 0xFFFFu, vh = (d >> 16) & 0xFFFFu;
+                            if (st->viewport_y != vy || st->viewport_h != vh) { st->viewport_y = vy; st->viewport_h = vh; chg = 1; }
+                        }
                     }
-                    st->viewport_dirty = 1;
+                    if (chg) st->viewport_dirty = 1;
                     getoff = next_off;
                     continue;
                 }
@@ -2407,73 +2620,86 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                     continue;
                 }
                 if (method >= NV4097_SET_BLEND_ENABLE && last_method <= NV4097_SET_BLEND_FUNC_DFACTOR) {
+                    int chg = 0;
                     for (u32 i = 0; i < count; i++) {
                         const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        if (m == NV4097_SET_BLEND_ENABLE) st->blend_enable = d ? 1 : 0;
-                        else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) st->blend_sfactor = d;
-                        else st->blend_dfactor = d;
+                        if (m == NV4097_SET_BLEND_ENABLE) { const int v = d ? 1 : 0; if (st->blend_enable != v) { st->blend_enable = v; chg = 1; } }
+                        else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) { if (st->blend_sfactor != d) { st->blend_sfactor = d; chg = 1; } }
+                        else { if (st->blend_dfactor != d) { st->blend_dfactor = d; chg = 1; } }
                     }
-                    st->blend_dirty = 1;
+                    if (chg) st->blend_dirty = 1;
                     getoff = next_off;
                     continue;
                 }
                 if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
+                    int chg = 0;
                     for (u32 i = 0; i < count; i++) {
                         const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        if (m == NV4097_SET_DEPTH_FUNC) st->depth_func = d;
-                        else if (m == NV4097_SET_DEPTH_MASK) st->depth_mask = d ? 1 : 0;
-                        else st->depth_test_enable = d ? 1 : 0;
+                        if (m == NV4097_SET_DEPTH_FUNC) { if (st->depth_func != d) { st->depth_func = d; chg = 1; } }
+                        else if (m == NV4097_SET_DEPTH_MASK) { const int v = d ? 1 : 0; if (st->depth_mask != v) { st->depth_mask = v; chg = 1; } }
+                        else { const int v = d ? 1 : 0; if (st->depth_test_enable != v) { st->depth_test_enable = v; chg = 1; } }
                     }
-                    st->depth_dirty = 1;
+                    if (chg) st->depth_dirty = 1;
                     getoff = next_off;
                     continue;
                 }
                 if (method >= 0x0328u && last_method <= 0x0364u) {
+                    int chg = 0;
                     for (u32 i = 0; i < count; i++) {
                         const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
                         switch (m) {
-                        case 0x0328u: st->stencil_test_enable = d ? 1 : 0; break;
-                        case 0x032Cu: st->stencil_wmask = d; break;
-                        case 0x0330u: st->stencil_func = d; break;
-                        case 0x0334u: st->stencil_ref = d; break;
-                        case 0x0338u: st->stencil_mask = d; break;
-                        case 0x033Cu: st->stencil_op_fail = d; break;
-                        case 0x0340u: st->stencil_op_zfail = d; break;
-                        case 0x0344u: st->stencil_op_zpass = d; break;
-                        case 0x0348u: st->stencil2_enable = d ? 1 : 0; break;
-                        case 0x034Cu: st->bstencil_wmask = d; break;
-                        case 0x0350u: st->bstencil_func = d; break;
-                        case 0x0354u: st->bstencil_ref = d; break;
-                        case 0x0358u: st->bstencil_mask = d; break;
-                        case 0x035Cu: st->bstencil_op_fail = d; break;
-                        case 0x0360u: st->bstencil_op_zfail = d; break;
-                        case 0x0364u: st->bstencil_op_zpass = d; break;
+                        case 0x0328u: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; chg = 1; } break; }
+                        case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; chg = 1; } break;
+                        case 0x0330u: if (st->stencil_func != d) { st->stencil_func = d; chg = 1; } break;
+                        case 0x0334u: if (st->stencil_ref != d) { st->stencil_ref = d; chg = 1; } break;
+                        case 0x0338u: if (st->stencil_mask != d) { st->stencil_mask = d; chg = 1; } break;
+                        case 0x033Cu: if (st->stencil_op_fail != d) { st->stencil_op_fail = d; chg = 1; } break;
+                        case 0x0340u: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; chg = 1; } break;
+                        case 0x0344u: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; chg = 1; } break;
+                        case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; chg = 1; } break; }
+                        case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; chg = 1; } break;
+                        case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; chg = 1; } break;
+                        case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; chg = 1; } break;
+                        case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; chg = 1; } break;
+                        case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; chg = 1; } break;
+                        case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; chg = 1; } break;
+                        case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; chg = 1; } break;
                         }
                     }
-                    st->stencil_dirty = 1;
+                    if (chg) st->stencil_dirty = 1;
                     getoff = next_off;
                     continue;
                 }
                 if ((method >= 0x0200u && last_method <= 0x0220u) ||
                     (method >= 0x0280u && last_method <= 0x028Cu)) {
+                    int chg = 0;
                     for (u32 i = 0; i < count; i++) {
                         const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
                         switch (m) {
-                        case NV4097_SET_SURFACE_CLIP_HORIZONTAL: st->surface_clip_x = d & 0xFFFFu; st->surface_clip_w = (d >> 16) & 0xFFFFu; st->surface_dirty = 1; break;
-                        case NV4097_SET_SURFACE_CLIP_VERTICAL:   st->surface_clip_y = d & 0xFFFFu; st->surface_clip_h = (d >> 16) & 0xFFFFu; st->surface_dirty = 1; break;
-                        case NV4097_SET_SURFACE_FORMAT:          st->surface_format = d; st->surface_dirty = 1; break;
+                        case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
+                            const u32 sx = d & 0xFFFFu, sw = (d >> 16) & 0xFFFFu;
+                            if (st->surface_clip_x != sx || st->surface_clip_w != sw) { st->surface_clip_x = sx; st->surface_clip_w = sw; chg = 1; }
+                            break;
+                        }
+                        case NV4097_SET_SURFACE_CLIP_VERTICAL: {
+                            const u32 sy = d & 0xFFFFu, sh = (d >> 16) & 0xFFFFu;
+                            if (st->surface_clip_y != sy || st->surface_clip_h != sh) { st->surface_clip_y = sy; st->surface_clip_h = sh; chg = 1; }
+                            break;
+                        }
+                        case NV4097_SET_SURFACE_FORMAT:          if (st->surface_format != d) { st->surface_format = d; chg = 1; } break;
                         case NV4097_SET_SURFACE_PITCH_A:         st->surface_color_pitch[0] = d; break;
-                        case NV4097_SET_SURFACE_COLOR_AOFFSET:   st->surface_color_offset[0] = d; st->surface_dirty = 1; break;
-                        case NV4097_SET_SURFACE_ZETA_OFFSET:     st->surface_zeta_offset = d; st->surface_dirty = 1; break;
-                        case NV4097_SET_SURFACE_COLOR_BOFFSET:   st->surface_color_offset[1] = d; st->surface_dirty = 1; break;
+                        case NV4097_SET_SURFACE_COLOR_AOFFSET:   if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; chg = 1; } break;
+                        case NV4097_SET_SURFACE_ZETA_OFFSET:     if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; chg = 1; } break;
+                        case NV4097_SET_SURFACE_COLOR_BOFFSET:   if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; chg = 1; } break;
                         case NV4097_SET_SURFACE_PITCH_B:         st->surface_color_pitch[1] = d; break;
-                        case NV4097_SET_SURFACE_COLOR_TARGET:    st->color_target = d; st->surface_dirty = 1; break;
+                        case NV4097_SET_SURFACE_COLOR_TARGET:    if (st->color_target != d) { st->color_target = d; chg = 1; } break;
                         case NV4097_SET_SURFACE_PITCH_C:         st->surface_color_pitch[2] = d; break;
                         case NV4097_SET_SURFACE_PITCH_D:         st->surface_color_pitch[3] = d; break;
-                        case NV4097_SET_SURFACE_COLOR_COFFSET:   st->surface_color_offset[2] = d; st->surface_dirty = 1; break;
-                        case NV4097_SET_SURFACE_COLOR_DOFFSET:   st->surface_color_offset[3] = d; st->surface_dirty = 1; break;
+                        case NV4097_SET_SURFACE_COLOR_COFFSET:   if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; chg = 1; } break;
+                        case NV4097_SET_SURFACE_COLOR_DOFFSET:   if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; chg = 1; } break;
                         }
                     }
+                    if (chg) st->surface_dirty = 1;
                     getoff = next_off;
                     continue;
                 }
@@ -2575,6 +2801,7 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
                 break;
             }
             getoff = tgt;
+            pf_off = 0u;
             continue;
         }
         if ((w & 3u) == 2u) {                   /* CALL */
@@ -2587,11 +2814,13 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
             }
             s_fifo_calloff = getoff + 4u;
             getoff = tgt;
+            pf_off = 0u;
             continue;
         }
         if (w == 0x00020000u) {                 /* RET */
             getoff = s_fifo_calloff;
             s_fifo_calloff = 0u;
+            pf_off = 0u;
             continue;
         }
         if (type == 0u || type == 2u) {
@@ -2659,6 +2888,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * then runs off the end of the previous frame's bytes until it meets a
      * word that is not a command, and parks there forever. */
     atomic_thread_fence(memory_order_acquire);
+    /* Wave 32: if any IO mapping changed since the previous drain, force a full texture re-bind
+     * so skipping unchanged texture register writes can never leave a stale resolved EA. */
+    { static u32 s_last_tex_iogen = 0;
+      const u32 cur_iogen = g_gcm_iomap_gen;
+      if (__builtin_expect(cur_iogen != s_last_tex_iogen, 0)) {
+          s_last_tex_iogen = cur_iogen;
+          s_state.texture_dirty = 1;
+          s_state.texture_dirty_mask = 0xFFFFu;
+      } }
 
     /* GCM_CTXDBG=1: which context the title is actually driving. Ours is written
      * once at init; if the title repoints gCellGcmCurrentContext at a buffer of
@@ -2765,7 +3003,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             rsx_live_draw_enabled() || rsx_draw_engine_enabled()) s_w12_tcf = 0;
     }
     const int drain_tcf = s_w12_tcf;
-#ifdef GCM_TC_VEC_X86
+#ifdef GCM_TC_SSE41_X86
     static int s_w12_tv = -1;
     if (__builtin_expect(s_w12_tv < 0, 0)) {
         const char* e = getenv("TC_VEC"); s_w12_tv = (e && *e == '0') ? 0 : 1;
@@ -2842,7 +3080,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                          !sp2_load_dbg && !s_w12_fp_dump && !s_w12_vdata_dbg &&
                          !s_w12_surf_dbg && vm_base != NULL, 1)) {
         const int drain_tv_fast =
-#ifdef GCM_TC_VEC_X86
+#ifdef GCM_TC_SSE41_X86
             drain_tv;
 #else
             0;
@@ -3012,64 +3250,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                   const u32 ea0 = (p0 == cur_io_page) ? (cur_ea_base | (io0 & 0xFFFFFu)) : gcm_io2ea(io0);
                   if (ea0 && p0 == (io1 >> 20)) {
                       const u8* p = vm_base + ea0;
-#ifdef GCM_TC_VEC_X86
-                      { if (drain_tv) {
-                            u32 i0 = 0, ld = s_state.transform_constant_load;
-                            if (method == 0x1EFCu) { u32 raw; memcpy(&raw, p, 4); ld = ps3_bswap32(raw); i0 = 1; }
-                          if (ld < RSX_MAX_VERTEX_CONSTANTS) {   /* else: the per-word loop below (u32 slot wrap-around) */
-                            s_state.transform_constant_load = ld;
-                            const u32 r0 = (method + 4u * i0 - 0x1F00u) >> 2;   /* first register of the block */
-                            const u32 base = s_state.transform_constant_load * 4u + r0;   /* float index */
-                            u32 n = count - i0;
-                            if (base >= RSX_MAX_VERTEX_CONSTANTS * 4u) n = 0;
-                            else if (base + n > RSX_MAX_VERTEX_CONSTANTS * 4u) n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
-                            if (n) {
-                                u32* dst = (u32*)&s_state.vertex_constants[0][0] + base;
-                                const u8* sp = p + 4u * i0;
-                                const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                                                                    3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-                                u32 k = 0;
-                                for (; k + 8u <= n; k += 8u)
-                                    _mm256_storeu_si256((__m256i*)(dst + k), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw));
-                                if (k + 4u <= n) {
-                                    const __m128i sw128 = _mm256_castsi256_si128(sw);
-                                    _mm_storeu_si128((__m128i*)(dst + k), _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128));
-                                    k += 4u;
-                                }
-                                for (; k < n; k++) { u32 raw; memcpy(&raw, sp + 4u * k, 4); dst[k] = ps3_bswap32(raw); }
-                                const u32 s0 = base >> 2, s1 = (base + n - 1u) >> 2;
-                                if (!s_state.vertex_constants_dirty) {
-                                    s_state.vertex_constants_lo = s0; s_state.vertex_constants_hi = s1;
-                                    s_state.vertex_constants_dirty = 1;
-                                } else {
-                                    if (s0 < s_state.vertex_constants_lo) s_state.vertex_constants_lo = s0;
-                                    if (s1 > s_state.vertex_constants_hi) s_state.vertex_constants_hi = s1;
-                                }
-                            }
-                            s_fifo_getoff += 4u + count * 4u;
-                            continue;
-                          }
-                        } }
+                      const int tv_now =
+#ifdef GCM_TC_SSE41_X86
+                          drain_tv;
+#else
+                          0;
 #endif
-                      for (u32 i = 0; i < count; i++) {
-                          u32 raw; memcpy(&raw, p + 4u * i, 4);
-                          const u32 d = ps3_bswap32(raw);
-                          const u32 m = method + 4u * i;
-                          if (m == 0x1EFCu) { s_state.transform_constant_load = d; continue; }
-                          const u32 reg = (m - 0x1F00u) >> 2;
-                          const u32 slot = s_state.transform_constant_load + (reg >> 2), lane = reg & 3u;
-                          if (slot < RSX_MAX_VERTEX_CONSTANTS) {
-                              float f; memcpy(&f, &d, 4);
-                              s_state.vertex_constants[slot][lane] = f;
-                              if (!s_state.vertex_constants_dirty) {
-                                  s_state.vertex_constants_lo = slot; s_state.vertex_constants_hi = slot;
-                                  s_state.vertex_constants_dirty = 1;
-                              } else {
-                                  if (slot < s_state.vertex_constants_lo) s_state.vertex_constants_lo = slot;
-                                  if (slot > s_state.vertex_constants_hi) s_state.vertex_constants_hi = slot;
-                              }
-                          }
-                      }
+                      gcm_fifo_copy_tconst(&s_state, method, count, p, tv_now);
                       s_fifo_getoff += 4u + count * 4u;
                       continue;
                   }
@@ -3294,11 +3481,15 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                     s_state.vertex_attrib_output_mask = GCM_FIFO_ARG(0);
                                     s_fifo_getoff += 8u;
                                     continue;
-                                case 0x1FC0u:
-                                    s_state.frequency_divider_op = GCM_FIFO_ARG(0);
-                                    { extern volatile u32 g_rsx_vattr_gen; g_rsx_vattr_gen++; }
+                                case 0x1FC0u: {
+                                    const u32 d = GCM_FIFO_ARG(0);
+                                    if (s_state.frequency_divider_op != d) {
+                                        s_state.frequency_divider_op = d;
+                                        { extern volatile u32 g_rsx_vattr_gen; g_rsx_vattr_gen++; }
+                                    }
                                     s_fifo_getoff += 8u;
                                     continue;
+                                }
                                 case NV4097_SET_ALPHA_TEST_ENABLE:
                                     s_state.alpha_test_enable = GCM_FIFO_ARG(0) ? 1 : 0;
                                     s_state.alpha_dirty = 1;
@@ -3342,33 +3533,49 @@ static void gcm_rsx_process_fifo_unlocked(void)
                             if (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
                                 last_method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u) {
                                 u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
-                                for (u32 i = 0; i < count; i++)
-                                    s_state.vertex_attribs[index + i].offset = GCM_FIFO_ARG(i);
-                                s_state.vertex_dirty = 1;
-                                { extern volatile u32 g_rsx_vattr_gen; g_rsx_vattr_gen++; }
+                                int chg = 0;
+                                for (u32 i = 0; i < count; i++) {
+                                    const u32 d = GCM_FIFO_ARG(i);
+                                    if (s_state.vertex_attribs[index + i].offset != d) {
+                                        s_state.vertex_attribs[index + i].offset = d;
+                                        chg = 1;
+                                    }
+                                }
+                                if (chg) {
+                                    s_state.vertex_dirty = 1;
+                                    { extern volatile u32 g_rsx_vattr_gen; g_rsx_vattr_gen++; }
+                                }
                                 s_fifo_getoff += 4u + count * 4u;
                                 continue;
                             }
                             if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
                                 last_method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u) {
                                 u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
+                                int chg = 0;
                                 for (u32 i = 0; i < count; i++) {
                                     const u32 d = GCM_FIFO_ARG(i);
                                     rsx_vertex_attrib* const a = &s_state.vertex_attribs[index + i];
-                                    a->type = d & 0xFu;
-                                    a->size = (d >> 4) & 0xFu;
-                                    a->stride = (d >> 8) & 0xFFu;
-                                    a->frequency = (d >> 16) & 0xFFFFu;
-                                    a->enabled = (a->size != 0);
-                                    a->format = d;
+                                    if (a->format != d) {
+                                        a->type = d & 0xFu;
+                                        a->size = (d >> 4) & 0xFu;
+                                        a->stride = (d >> 8) & 0xFFu;
+                                        a->frequency = (d >> 16) & 0xFFFFu;
+                                        a->enabled = (a->size != 0);
+                                        a->format = d;
+                                        chg = 1;
+                                    }
                                 }
-                                s_state.vertex_dirty = 1;
-                                { extern volatile u32 g_rsx_vattr_gen; g_rsx_vattr_gen++; }
+                                if (chg) {
+                                    s_state.vertex_dirty = 1;
+                                    { extern volatile u32 g_rsx_vattr_gen; g_rsx_vattr_gen++; }
+                                }
                                 s_fifo_getoff += 4u + count * 4u;
                                 continue;
                             }
                             if (method >= NV4097_SET_TEXTURE_OFFSET &&
                                 last_method < NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u) {
+                                extern int g_rsx_tex_b8_maybe;
+                                u32 dmask = 0;
                                 for (u32 i = 0; i < count; i++) {
                                     const u32 m = method + i * 4u;
                                     const u32 base = m - NV4097_SET_TEXTURE_OFFSET;
@@ -3376,20 +3583,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                     const u32 reg = base & 0x1Fu;
                                     const u32 d = GCM_FIFO_ARG(i);
                                     rsx_texture_state* const t = &s_state.textures[unit];
-                                    switch (reg) {
-                                    case 0x00: t->offset = d; break;
-                                    case 0x04: t->format = d; break;
-                                    case 0x08: t->address = d; break;
-                                    case 0x0C: t->control0 = d; break;
-                                    case 0x10: t->control1 = d; break;
-                                    case 0x14: t->filter = d; break;
-                                    case 0x18: t->image_rect = d; break;
-                                    case 0x1C: t->border_color = d; break;
+                                    u32* slot = &t->offset + (reg >> 2);
+                                    if (*slot != d || __builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                        *slot = d;
+                                        t->dirty = 1;
+                                        dmask |= (1u << unit);
                                     }
-                                    t->dirty = 1;
-                                    s_state.texture_dirty_mask |= (1u << unit);
                                 }
-                                s_state.texture_dirty = 1;
+                                if (dmask) {
+                                    s_state.texture_dirty_mask |= dmask;
+                                    s_state.texture_dirty = 1;
+                                }
                                 s_fifo_getoff += 4u + count * 4u;
                                 continue;
                             }
@@ -3408,59 +3612,93 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                       u32 w = s_state.vp_ucode_write;
                                       const u32 bytes = count * 4u;
                                       if (__builtin_expect(direct_now && w + bytes <= sizeof(s_state.vp_ucode), 1)) {
-                                          int changed = (w + bytes > s_state.vp_ucode_bytes);
+                                          const int grew = (w + bytes > s_state.vp_ucode_bytes);
+                                          int changed = grew;
                                           u8* dst = &s_state.vp_ucode[w];
                                           u32 k = 0;
 #ifdef GCM_TC_VEC_X86
                                           const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
                                                                               3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-                                          for (; k + 8u <= count; k += 8u) {
-                                              const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(fifo_args + 4u * k)), sw);
-                                              if (!changed) {
+                                          const __m128i sw128 = _mm256_castsi256_si128(sw);
+                                          if (!grew) {
+                                              for (; k + 8u <= count; k += 8u) {
+                                                  const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(fifo_args + 4u * k)), sw);
                                                   const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + 4u * k));
-                                                  if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(nv, ov)) != -1) changed = 1;
+                                                  const __m256i x = _mm256_xor_si256(nv, ov);
+                                                  if (__builtin_expect(!_mm256_testz_si256(x, x), 0)) {
+                                                      _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                                                      changed = 1;
+                                                  }
                                               }
-                                              _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                                          } else {
+                                              for (; k + 8u <= count; k += 8u) {
+                                                  const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(fifo_args + 4u * k)), sw);
+                                                  _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                                              }
                                           }
                                           if (k + 4u <= count) {
-                                              const __m128i sw128 = _mm256_castsi256_si128(sw);
                                               const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(fifo_args + 4u * k)), sw128);
-                                              if (!changed) {
+                                              if (!grew) {
                                                   const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
-                                                  if (_mm_movemask_epi8(_mm_cmpeq_epi32(nv, ov)) != 0xFFFF) changed = 1;
+                                                  const __m128i x = _mm_xor_si128(nv, ov);
+                                                  if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
+                                                      _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                                                      changed = 1;
+                                                  }
+                                              } else {
+                                                  _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
                                               }
-                                              _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
                                               k += 4u;
+                                          }
+#elif defined(GCM_TC_SSE41_X86)
+                                          const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                                          if (!grew) {
+                                              for (; k + 4u <= count; k += 4u) {
+                                                  const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(fifo_args + 4u * k)), sw128);
+                                                  const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
+                                                  const __m128i x = _mm_xor_si128(nv, ov);
+                                                  if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
+                                                      _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                                                      changed = 1;
+                                                  }
+                                              }
+                                          } else {
+                                              for (; k + 4u <= count; k += 4u) {
+                                                  const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(fifo_args + 4u * k)), sw128);
+                                                  _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                                              }
                                           }
 #endif
                                           for (; k < count; k++) {
                                               const u32 d = gcm_read_be32_direct(fifo_args + 4u * k);
-                                              if (!changed) {
+                                              if (!grew) {
                                                   u32 old; memcpy(&old, dst + 4u * k, 4);
-                                                  if (old != d) changed = 1;
+                                                  if (old != d) { memcpy(dst + 4u * k, &d, 4); changed = 1; }
+                                              } else {
+                                                  memcpy(dst + 4u * k, &d, 4);
                                               }
-                                              memcpy(dst + 4u * k, &d, 4);
                                           }
                                           w += bytes;
                                           s_state.vp_ucode_write = w;
-                                          if (w > s_state.vp_ucode_bytes) s_state.vp_ucode_bytes = w;
-                                          if (changed) g_rsx_vp_gen++;
-                                          s_state.vp_dirty = 1;
+                                          if (grew) s_state.vp_ucode_bytes = w;
+                                          if (changed) { g_rsx_vp_gen++; s_state.vp_dirty = 1; }
                                       } else {
                                           int changed = 0;
                                           for (u32 i = 0; i < count; i++) {
                                               const u32 d = GCM_FIFO_ARG(i);
                                               if (w + 4 <= sizeof(s_state.vp_ucode)) {
                                                   u32 old; memcpy(&old, &s_state.vp_ucode[w], 4);
-                                                  if (old != d || w + 4 > s_state.vp_ucode_bytes) changed = 1;
-                                                  memcpy(&s_state.vp_ucode[w], &d, 4);
+                                                  const int grew = (w + 4 > s_state.vp_ucode_bytes);
+                                                  if (old != d || grew) {
+                                                      memcpy(&s_state.vp_ucode[w], &d, 4);
+                                                      if (grew) s_state.vp_ucode_bytes = w + 4;
+                                                      changed = 1;
+                                                  }
                                                   w += 4;
-                                                  if (w > s_state.vp_ucode_bytes) s_state.vp_ucode_bytes = w;
-                                                  s_state.vp_dirty = 1;
                                               }
                                           }
                                           s_state.vp_ucode_write = w;
-                                          if (changed) g_rsx_vp_gen++;
+                                          if (changed) { g_rsx_vp_gen++; s_state.vp_dirty = 1; }
                                       }
                                       s_fifo_getoff += 4u + count * 4u;
                                       continue;
@@ -3468,12 +3706,20 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                   if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
                                       last_method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u) {
                                       const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
+                                      u32 dmask = 0;
                                       for (u32 i = 0; i < count; i++) {
-                                          s_state.textures[unit0 + i].control3 = GCM_FIFO_ARG(i);
-                                          s_state.textures[unit0 + i].dirty = 1;
-                                          s_state.texture_dirty_mask |= (1u << (unit0 + i));
+                                          const u32 d = GCM_FIFO_ARG(i);
+                                          rsx_texture_state* const t = &s_state.textures[unit0 + i];
+                                          if (t->control3 != d) {
+                                              t->control3 = d;
+                                              t->dirty = 1;
+                                              dmask |= (1u << (unit0 + i));
+                                          }
                                       }
-                                      s_state.texture_dirty = 1;
+                                      if (dmask) {
+                                          s_state.texture_dirty_mask |= dmask;
+                                          s_state.texture_dirty = 1;
+                                      }
                                       s_fifo_getoff += 4u + count * 4u;
                                       continue;
                                   }

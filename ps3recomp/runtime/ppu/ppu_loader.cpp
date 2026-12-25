@@ -1125,82 +1125,79 @@ extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
         return __atomic_compare_exchange_n((uint32_t*)(vm_base + ea), &exp_raw, new_raw,
                                            0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     ppu_context* self = g_active_ctx;
-    if (resv_diag() && self) resv_check_reg(self);
+    if (__builtin_expect(resv_diag() && self, 0)) resv_check_reg(self);
     volatile LONG* L = resv_slot(ea);
     resv_lock(L);
-    if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }   /* reservation lost */
-    /* On a line an SPU has reserved, take the lock-line lock around the CAS and
-     * notify: the same serialization the coherent stores use, so a PPU commit
-     * cannot land inside an SPU PUTLLC's compare/commit window (nor the
-     * reverse), and the reserving SPU gets its lost-reservation event. */
-    int coh = spu_coh_is_reserved((uint32_t)ea);
-    /* SPU_PUTLLC_WHY=1: count PPU commits that land on a line an SPU has
-     * reserved. If an SPU's PUTLLC never succeeds for "no reservation", the
-     * PPU hammering the same 128-byte line is one of only two agents that can
-     * be taking it. */
-    if (coh) { static int s_w = -1;
+    if (__builtin_expect(self && self->reserve_addr != (uint32_t)ea, 0)) { resv_unlock(L); return 0; }   /* reservation lost */
+    /* Inline SPU reservation bitmap check (avoids cross-TU spu_coh_is_reserved on every PPU CAS). */
+    extern unsigned char s_coh_bitmap[];
+    extern volatile int s_coh_armed;
+    const uint32_t ea32 = (uint32_t)ea;
+    const uint32_t coh_line = ea32 >> 7;
+    const int coh = (__builtin_expect(s_coh_armed != 0, 1))
+                  ? ((s_coh_bitmap[coh_line >> 3] >> (coh_line & 7u)) & 1u) : 0;
+    if (__builtin_expect(coh, 0)) {
+        static int s_w = -1;
         if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
         if (s_w) { static unsigned long long n;
             if ((++n % 100000) == 1)
                 fprintf(stderr, "[ppu-steals-resv] %llu: PPU CAS on reserved line 0x%08X\n",
-                        n, (uint32_t)ea & ~127u); } }
-    if (coh) spu_lockline_lock_ea((uint32_t)ea);   /* v32d stripe */
+                        n, ea32 & ~127u); }
+        spu_lockline_lock_ea(ea32);   /* v32d stripe */
+    }
     int ok = __atomic_compare_exchange_n((uint32_t*)(vm_base + ea), &exp_raw, new_raw,
                                          0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
-    if (coh) {
-        if (ok) spu_coh_notify_write((uint32_t)ea);
-        spu_lockline_unlock_ea((uint32_t)ea);
+    if (__builtin_expect(coh, 0)) {
+        if (ok) spu_coh_notify_write(ea32);
+        spu_lockline_unlock_ea(ea32);
     }
-    if (ok) dep_note((uint32_t)ea, expected, val, 4, self ? (uint32_t)self->lr : 0u, self ? (uint32_t)self->thread_id : 0u);
+    { extern int g_dep_trace_enabled;
+      if (__builtin_expect(ok && g_dep_trace_enabled, 0))
+          dep_note(ea32, expected, val, 4, self ? (uint32_t)self->lr : 0u, self ? (uint32_t)self->thread_id : 0u); }
     if (ok) ppu_resv_break(ea);
     resv_unlock(L);
-    /* PPU_CASWATCH=<hex ea>: log successful stwcx. on that 128-byte line.
-     * PPU_WWATCH hooks plain stores only; an atomic counter (a semaphore an SPU
-     * spins on) is written exclusively through here and looked untouched. */
-    { static int64_t s_cw = -2;
-      if (s_cw == -2) { const char* e = getenv("PPU_CASWATCH"); s_cw = e ? (int64_t)(strtoul(e, 0, 16) & ~127u) : -1; }
-      if (ok && s_cw >= 0 && ((uint32_t)ea & ~127u) == (uint32_t)s_cw) {
-          static int n; if ((n < 200 && n++ < 200))
-              fprintf(stderr, "[caswatch] 0x%08X %08X -> %08X lr=0x%08X tid=%u\n", (uint32_t)ea, expected, val,
-                      self ? (uint32_t)self->lr : 0u, self ? (unsigned)self->thread_id : 0u); } }
-    /* PPU_CAS_FAIL=1: histogram the EAs whose store-conditional keeps FAILING.
-     *
-     * A lwarx/stwcx. retry loop that never succeeds is a livelock, and it is
-     * invisible to every other probe: the thread issues no syscall, sleeps
-     * nowhere, enters no HLE, and its lr stays pinned at whatever call brought
-     * it in. "Which address" is the whole question, and nothing could answer
-     * it -- so count failures per address and name the top ones. */
-    { static int s_cf = -1;
-      if (s_cf < 0) s_cf = getenv("PPU_CAS_FAIL") ? 1 : 0;
-      if (s_cf && !ok) {
-          enum { CF_N = 64 };
-          static uint32_t cf_ea[CF_N]; static uint32_t cf_n[CF_N];
-          static int cf_used = 0; static long cf_total = 0;
-          uint32_t a32 = (uint32_t)ea;
-          int i = 0;
-          for (; i < cf_used; i++) if (cf_ea[i] == a32) break;
-          if (i == cf_used && cf_used < CF_N) { cf_ea[cf_used] = a32; cf_used++; }
-          if (i < CF_N) cf_n[i]++;
-          if ((++cf_total % 200000) == 0) {
-              fprintf(stderr, "[cas-fail] %ld failed store-conditionals; top EAs:\n",
-                      cf_total);
-              for (int k = 0; k < 5; k++) {
-                  int best = -1;
-                  for (int j = 0; j < cf_used; j++)
-                      if (cf_n[j] && (best < 0 || cf_n[j] > cf_n[best])) best = j;
-                  if (best < 0) break;
-                  fprintf(stderr, "[cas-fail]   0x%08X  x%u\n", cf_ea[best], cf_n[best]);
-                  cf_n[best] = 0;
+    { static int s_diag = -1;
+      static int64_t s_cw = -1;
+      static int s_cf = 0;
+      if (__builtin_expect(s_diag < 0, 0)) {
+          const char* e1 = getenv("PPU_CASWATCH"); s_cw = e1 ? (int64_t)(strtoul(e1, 0, 16) & ~127u) : -1;
+          const char* e2 = getenv("PPU_CAS_FAIL"); s_cf = e2 ? 1 : 0;
+          s_diag = (s_cw >= 0 || s_cf) ? 1 : 0;
+      }
+      if (__builtin_expect(s_diag, 0)) {
+          if (ok && s_cw >= 0 && (ea32 & ~127u) == (uint32_t)s_cw) {
+              static int n; if ((n < 200 && n++ < 200))
+                  fprintf(stderr, "[caswatch] 0x%08X %08X -> %08X lr=0x%08X tid=%u\n", ea32, expected, val,
+                          self ? (uint32_t)self->lr : 0u, self ? (unsigned)self->thread_id : 0u);
+          }
+          if (s_cf && !ok) {
+              enum { CF_N = 64 };
+              static uint32_t cf_ea[CF_N]; static uint32_t cf_n[CF_N];
+              static int cf_used = 0; static long cf_total = 0;
+              int i = 0;
+              for (; i < cf_used; i++) if (cf_ea[i] == ea32) break;
+              if (i == cf_used && cf_used < CF_N) { cf_ea[cf_used] = ea32; cf_used++; }
+              if (i < CF_N) cf_n[i]++;
+              if ((++cf_total % 200000) == 0) {
+                  fprintf(stderr, "[cas-fail] %ld failed store-conditionals; top EAs:\n", cf_total);
+                  for (int k = 0; k < 5; k++) {
+                      int best = -1;
+                      for (int j = 0; j < cf_used; j++)
+                          if (cf_n[j] && (best < 0 || cf_n[j] > cf_n[best])) best = j;
+                      if (best < 0) break;
+                      fprintf(stderr, "[cas-fail]   0x%08X  x%u\n", cf_ea[best], cf_n[best]);
+                      cf_n[best] = 0;
+                  }
+                  fflush(stderr);
+                  for (int j = 0; j < cf_used; j++) cf_n[j] = 0;
               }
-              fflush(stderr);
-              for (int j = 0; j < cf_used; j++) cf_n[j] = 0;
           }
       } }
     /* Gate on the armed window before the call: this sits on EVERY successful
      * stwcx., which locks use, so the disabled cost has to be two compares and
      * no call at all. */
-    if (ok && g_ww_lo && (uint32_t)ea >= g_ww_lo && (uint32_t)ea < g_ww_hi)
-        ppu_ww_note_atomic((uint32_t)ea, val, 4, __builtin_return_address(0));
+    if (__builtin_expect(ok && g_ww_lo && ea32 >= g_ww_lo && ea32 < g_ww_hi, 0))
+        ppu_ww_note_atomic(ea32, val, 4, __builtin_return_address(0));
     return ok;
 }
 extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
@@ -1215,7 +1212,11 @@ extern "C" int ppu_stdcx64(uint64_t ea, uint64_t expected, uint64_t val)
     volatile LONG* L = resv_slot(ea);   /* ea and ea+4 share a 16-byte-block slot */
     resv_lock(L);
     if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }
-    int coh = spu_coh_is_reserved((uint32_t)ea);
+    extern unsigned char s_coh_bitmap[];
+    extern volatile int s_coh_armed;
+    const uint32_t coh_line = ((uint32_t)ea) >> 7;
+    const int coh = (__builtin_expect(s_coh_armed != 0, 1))
+                  ? ((s_coh_bitmap[coh_line >> 3] >> (coh_line & 7u)) & 1u) : 0;
     if (coh) spu_lockline_lock_ea((uint32_t)ea);   /* v32d stripe */
     int ok = __atomic_compare_exchange_n((uint64_t*)(vm_base + ea), &exp_raw, new_raw, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
     if (coh) {
@@ -1631,11 +1632,6 @@ static void pt_record(uint32_t addr) {
 }
 static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr[i]==addr) g_pt_live[i]=0; }
 #endif
-/* Stack of currently-executing indirect-call (vtable) targets on this thread, so a
- * write hook can name the virtual method that is running when it writes a value. */
-static PPU_THREAD_LOCAL uint32_t g_vcall_stk[128];
-static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
-
 /* Every guest store commits through this: on a line no SPU has reserved (all of
  * them, until SPU code runs) it is the plain memcpy it replaced. */
 /* v28: inline spu_coh_is_reserved (was a cross-TU call on EVERY guest store). */
@@ -2278,10 +2274,16 @@ extern "C" void ppu_stvx16(uint32_t ea, const void* src)
     }
     VM_WRITE_COH(ea, src, 16);
 }
+extern "C" unsigned char g_rsx_watch_pg[];
+extern "C" void rsx_watch_on_write(uint32_t ea, uint32_t size);
+static inline void ppu_rsx_watch_check(uint32_t ea, uint32_t size) {
+    if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, size);
+}
 extern "C" void ppu_dcbz128(uint32_t ea)
 {
     ea &= ~0x7Fu;
     if (vm_oob(ea, 128)) return;
+    ppu_rsx_watch_check(ea, 128);
     static const uint8_t z[128] = {0};
     VM_WRITE_COH(ea, z, 128);
 }
@@ -2334,11 +2336,11 @@ __attribute__((preserve_most)) uint8_t  ppu_slow_r8 (uint64_t a) { return vm_rea
 __attribute__((preserve_most)) uint16_t ppu_slow_r16(uint64_t a) { return vm_read16(a); }
 __attribute__((preserve_most)) uint32_t ppu_slow_r32(uint64_t a) { return vm_read32(a); }
 __attribute__((preserve_most)) uint64_t ppu_slow_r64(uint64_t a) { return vm_read64(a); }
-__attribute__((preserve_most)) void ppu_slow_w8 (uint64_t a, uint8_t v)  { vm_write8(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w16(uint64_t a, uint16_t v) { vm_write16(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w32(uint64_t a, uint32_t v) { vm_write32(a, v); }
-__attribute__((preserve_most)) void ppu_slow_w64(uint64_t a, uint64_t v) { vm_write64(a, v); }
-__attribute__((preserve_most)) void ppu_slow_stvx16(uint32_t ea, const void* src) { ppu_stvx16(ea, src); }
+__attribute__((preserve_most)) void ppu_slow_w8 (uint64_t a, uint8_t v)  { ppu_rsx_watch_check((uint32_t)a, 1); vm_write8(a, v); }
+__attribute__((preserve_most)) void ppu_slow_w16(uint64_t a, uint16_t v) { ppu_rsx_watch_check((uint32_t)a, 2); vm_write16(a, v); }
+__attribute__((preserve_most)) void ppu_slow_w32(uint64_t a, uint32_t v) { ppu_rsx_watch_check((uint32_t)a, 4); vm_write32(a, v); }
+__attribute__((preserve_most)) void ppu_slow_w64(uint64_t a, uint64_t v) { ppu_rsx_watch_check((uint32_t)a, 8); vm_write64(a, v); }
+__attribute__((preserve_most)) void ppu_slow_stvx16(uint32_t ea, const void* src) { ppu_rsx_watch_check(ea & ~0xFu, 16); ppu_stvx16(ea, src); }
 }
 #endif
 
@@ -2408,11 +2410,11 @@ static uint32_t g_fn_count = 0;
 /* v221B ICALL_FC front cache (see ps3_indirect_call); cleared per slot on every registration. */
 #define ICF_BITS 13
 #define ICF_N (1u << ICF_BITS)
-static volatile uint64_t s_icf[ICF_N];
+static uint64_t s_icf[ICF_N];
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
     uint32_t a = (uint32_t)addr;
-    s_icf[(a * 2654435761u) >> (32 - ICF_BITS)] = 0;   /* v221B: never shadow a (re-)registration */
+    __atomic_store_n(&s_icf[(a * 2654435761u) >> (32 - ICF_BITS)], 0ull, __ATOMIC_RELAXED);   /* v221B: never shadow a (re-)registration */
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
@@ -2459,8 +2461,9 @@ static ppu_fn ppu_lookup(uint32_t a)
 {
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) return nullptr;
-        if (g_addr[i] == a) return g_fn[i];
+        const ppu_fn f = g_fn[i];
+        if (__builtin_expect(f == nullptr, 0)) return nullptr;
+        if (__builtin_expect(g_addr[i] == a, 1)) return f;
         i = (i + 1) & PPU_HASH_MASK;
     }
     return nullptr;
@@ -3020,9 +3023,16 @@ static void itl_probe_274630(ppu_context* ctx)
  * their env switches, which turn this path off). Target 0, unregistered targets and the
  * depth cap still go through the impl. PS3_ICALL_FAST=0 or PS3_AB phase 2 -> old path. */
 static PPU_THREAD_LOCAL int s_icall_depth = 0;
-extern "C" volatile int g_ab_mask;
+extern "C" alignas(64) volatile int g_ab_mask;
+alignas(64) static int s_icf_mode = -1;   /* 1 = fast+ICF, 2 = fast+ICF+verify, 0 = v96 fallback, -1 = uninit */
 static int s_icall_fast = -1;
-static int s_icall_ab = 99;   /* v102: PS3_ICALL_FAST_AB=<phase> = A/B phase with the old path (default none; was phase 2) */
+static int s_icall_fc   = -1;
+static int s_icall_ab   = 99;   /* v102: PS3_ICALL_FAST_AB=<phase> = A/B phase with the old path (default none; was phase 2) */
+static inline void icf_update_mode(void)
+{
+    const int mode = (s_icall_fast > 0 && !s_itl_on) ? (s_icall_fc == 2 ? 2 : s_icall_fc == 1 ? 1 : s_icall_fc < 0 ? -1 : 0) : 0;
+    __atomic_store_n(&s_icf_mode, mode, __ATOMIC_RELEASE);
+}
 static int icall_fast_init(void)
 {
     static const char* const dbg[] = { "PPU_CSCHECK", "PS3_ICALL_GATE", "BCTRL_RING", "PS3_BREADCRUMB",
@@ -3037,6 +3047,7 @@ static int icall_fast_init(void)
             on ? "ON" : "off", s_icall_ab);
     itl_init();   /* v121 ICALLTL */
     s_icall_fast = on;
+    icf_update_mode();
     return on;
 }
 /* v221B: the v96b body below is now the SLOW path (noinline). ps3_indirect_call (further down) handles the common
@@ -3056,14 +3067,14 @@ static void ps3_indirect_call_v96(ppu_context* ctx)
         if (__builtin_expect(g_ab_mask != s_icall_ab && addr != 0 && s_icall_depth <= 4000, 1)) {
             ppu_fn fn = ppu_lookup(addr);
             if (__builtin_expect(fn != nullptr, 1)) {
-                { extern int g_hlestat_on; extern volatile unsigned long long g_icall_main; if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main++; }   /* v213 */ g_active_ctx = ctx;
-                s_icall_depth++;
-                if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
-                g_vcall_sp++;
+                if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main++;   /* v213 */
+                if (__builtin_expect(g_active_ctx != ctx, 0)) g_active_ctx = ctx;
+                const int depth = s_icall_depth;
+                s_icall_depth = depth + 1;
                 if (__builtin_expect(s_itl_on, 0) && addr == 0x00274630u && ctx->thread_id == 1)   /* v123b: direct */
                     itl_probe_274630(ctx);
                 fn(ctx);
-                while (g_trampoline_fn) {
+                while (__builtin_expect(g_trampoline_fn != nullptr, 0)) {
                     void (*tf)(void*) = g_trampoline_fn;
                     g_trampoline_fn = 0;
                     /* v123b: func_00274630 is reached through the this-adjust thunk func_004BA678 (r3 -= 104) ->
@@ -3077,8 +3088,7 @@ static void ps3_indirect_call_v96(ppu_context* ctx)
                 }
                 if (__builtin_expect(s_itl_on, 0) && ctx->thread_id == 1)   /* v121 ICALLTL */
                     itl_rec(addr, (uint32_t)ctx->gpr[3] == 0);
-                if (g_vcall_sp > 0) g_vcall_sp--;
-                s_icall_depth--;
+                s_icall_depth = depth;
                 return;
             }
         }
@@ -3116,8 +3126,7 @@ static void ps3_indirect_call_v96(ppu_context* ctx)
  * registered later is never shadowed). Only hits are cached -> a target registered later is found as before.
  * Same calls in the same order as the v96b fast path (g_active_ctx, depth, vcall stack, fn, trampoline drain).
  * ABX 0x100 = old path (in-run A/B); PS3_ICALL_FC=0 = old path for the whole run. */
-extern "C" volatile int g_abx;   /* defined below (in-run A/B bits) */
-static int s_icall_fc = -1;
+extern "C" alignas(64) volatile int g_abx;   /* defined below (in-run A/B bits) */
 static unsigned long long s_icf_miss = 0;   /* approximate (racy) -- report only */
 #ifdef _MSC_VER
 __declspec(noinline)
@@ -3130,7 +3139,7 @@ static ppu_fn icf_lookup_miss(uint32_t a, uint32_t h)
     if (f) {
         const intptr_t d = (intptr_t)(uintptr_t)(void*)f - (intptr_t)(uintptr_t)(void*)&icf_lookup_miss;
         if (d == (intptr_t)(int32_t)d && d != 0)
-            s_icf[h] = ((uint64_t)a << 32) | (uint64_t)(uint32_t)(int32_t)d;
+            __atomic_store_n(&s_icf[h], ((uint64_t)a << 32) | (uint64_t)(uint32_t)(int32_t)d, __ATOMIC_RELAXED);
     }
     const unsigned long long m = ++s_icf_miss;
     if ((m & (m - 1)) == 0 && m >= 1024 && m <= (1ull << 26))
@@ -3140,8 +3149,9 @@ static ppu_fn icf_lookup_miss(uint32_t a, uint32_t h)
 static inline ppu_fn icf_lookup(uint32_t a)
 {
     const uint32_t h = (a * 2654435761u) >> (32 - ICF_BITS);
-    const uint64_t e = s_icf[h];
-    if (__builtin_expect((uint32_t)(e >> 32) == a && (uint32_t)e != 0, 1))
+    const uint64_t e = __atomic_load_n(&s_icf[h], __ATOMIC_RELAXED);
+    /* Sole caller guarantees a != 0; populated entries always carry a non-zero 32-bit delta. */
+    if (__builtin_expect((uint32_t)(e >> 32) == a, 1))
         return (ppu_fn)(void*)(uintptr_t)((intptr_t)(uintptr_t)(void*)&icf_lookup_miss + (intptr_t)(int32_t)(uint32_t)e);
     return icf_lookup_miss(a, h);
 }
@@ -3155,41 +3165,91 @@ static void icf_verify(uint32_t a, ppu_fn got)   /* PS3_ICALL_FC=2: every fast-p
     }
     if ((c & 0xFFFFF) == 0) fprintf(stderr, "[ICF] v221B verify: %ld checks, %ld mismatches\n", c, (long)n_bad);
 }
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
 static int icall_fc_init(void)
 {
     const char* e = getenv("PS3_ICALL_FC");
     s_icall_fc = (e && *e == '0') ? 0 : (e && *e == '2') ? 2 : 1;
     fprintf(stderr, "[ICF] v221B indirect-call fast path + %u-entry front cache: %s (PS3_ICALL_FC=0 = off, =2 = verify; ABX 0x100 = off)\n",
             (unsigned)ICF_N, s_icall_fc == 2 ? "ON + VERIFY" : s_icall_fc ? "ON" : "off");
+    icf_update_mode();
     return s_icall_fc;
 }
-extern "C" void ps3_indirect_call(ppu_context* ctx)
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static void ps3_indirect_call_slow(ppu_context* ctx)
 {
-    if (__builtin_expect(s_icall_fast > 0 && s_icall_fc != 0 && !(g_abx & 0x100) && !s_itl_on, 1)
-        && (s_icall_fc > 0 || icall_fc_init())) {
+    if (s_icall_fast < 0) icall_fast_init();
+    if (s_icall_fast > 0 && !s_itl_on && s_icall_fc < 0) icall_fc_init();
+    if (__atomic_load_n(&s_icf_mode, __ATOMIC_ACQUIRE) == 2 && !(g_abx & 0x100)) {
         const uint32_t addr = (uint32_t)ctx->ctr;
-        if (__builtin_expect(g_ab_mask != s_icall_ab && addr != 0 && s_icall_depth <= 4000, 1)) {
+        const int depth = s_icall_depth;
+        if (g_ab_mask != s_icall_ab && addr != 0 && (unsigned)depth <= 4000u) {
             const ppu_fn fn = icf_lookup(addr);
-            if (__builtin_expect(s_icall_fc == 2, 0)) icf_verify(addr, fn);
-            if (__builtin_expect(fn != nullptr, 1)) {
-                if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main++;   /* v213 HLESTAT count */
-                g_active_ctx = ctx;
-                s_icall_depth++;
-                if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
-                g_vcall_sp++;
+            icf_verify(addr, fn);
+            if (fn) {
+                if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main++;
+                if (__builtin_expect(g_active_ctx != ctx, 0)) g_active_ctx = ctx;
+                s_icall_depth = depth + 1;
                 fn(ctx);
-                while (g_trampoline_fn) {
+                while (__builtin_expect(g_trampoline_fn != nullptr, 0)) {
                     void (*tf)(void*) = g_trampoline_fn;
                     g_trampoline_fn = 0;
                     tf(ctx);
                 }
-                if (g_vcall_sp > 0) g_vcall_sp--;
-                s_icall_depth--;
+                s_icall_depth = depth;
                 return;
             }
         }
     }
     ps3_indirect_call_v96(ctx);
+}
+extern "C" void ps3_indirect_call(ppu_context* ctx)
+{
+    if (__builtin_expect(__atomic_load_n(&s_icf_mode, __ATOMIC_ACQUIRE) != 1 ||
+                         (g_abx & 0x100) != 0 || g_ab_mask == s_icall_ab, 0)) {
+        ps3_indirect_call_slow(ctx);
+        return;
+    }
+    const uint32_t addr = (uint32_t)ctx->ctr;
+    int* const p_depth = &s_icall_depth;
+    ppu_context** const p_actx = &g_active_ctx;
+    void (**const p_tramp)(void*) = &g_trampoline_fn;
+    const int depth = *p_depth;
+    if (__builtin_expect(addr == 0u || (unsigned)depth > 4000u, 0)) {
+        ps3_indirect_call_v96(ctx);
+        return;
+    }
+    const uint32_t h = (addr * 2654435761u) >> (32 - ICF_BITS);
+    const uint64_t e = __atomic_load_n(&s_icf[h], __ATOMIC_RELAXED);
+    ppu_fn fn;
+    if (__builtin_expect((uint32_t)(e >> 32) == addr, 1)) {
+        /* Guaranteed non-null: icf_lookup_miss only populates hits with non-zero 32-bit delta. */
+        fn = (ppu_fn)(void*)(uintptr_t)((intptr_t)(uintptr_t)(void*)&icf_lookup_miss + (intptr_t)(int32_t)(uint32_t)e);
+    } else {
+        fn = icf_lookup_miss(addr, h);
+        if (__builtin_expect(fn == nullptr, 0)) {
+            ps3_indirect_call_v96(ctx);
+            return;
+        }
+    }
+    if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main++;   /* v213 HLESTAT count */
+    if (__builtin_expect(*p_actx != ctx, 0)) *p_actx = ctx;
+    *p_depth = depth + 1;
+    fn(ctx);
+    while (__builtin_expect(*p_tramp != nullptr, 0)) {
+        void (*tf)(void*) = *p_tramp;
+        *p_tramp = 0;
+        tf(ctx);
+    }
+    *p_depth = depth;
 }
 
 static void ps3_indirect_call_impl(ppu_context* ctx)
@@ -3483,8 +3543,6 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
          * to the dispatched toc before each link so the chain stays consistent. */
         uint32_t _toc0 = (uint32_t)ctx->gpr[2];
         static int _tf=-1; if(_tf<0)_tf=getenv("PPU_TOCFIX")?1:0;
-        if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
-        g_vcall_sp++;
         fn(ctx);
         while (g_trampoline_fn) {
             void (*tf)(void*) = g_trampoline_fn;
@@ -3492,7 +3550,6 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
             if (_tf) ctx->gpr[2] = _toc0;
             tf(ctx);
         }
-        if (g_vcall_sp > 0) g_vcall_sp--;
         /* PPU_RETWATCH=<hex>: catch the first vcall(s) whose RETURN value (r3)
          * equals this, pinning the exact virtual method that produces the poison. */
         { static int64_t rw=-2; if(rw==-2){const char*e=getenv("PPU_RETWATCH"); rw=e?(int64_t)strtoul(e,0,16):-1;}
@@ -3952,8 +4009,8 @@ static DWORD_PTR s_mc_proc = 0;
 static DWORD_PTR s_mc_taken = 0;           /* union of all reserved masks (core choice) */
 static int s_mc_ab = 2;
 static volatile LONG s_mc_thread_up = 0;
-extern "C" volatile int g_ab_mask;
-extern "C" volatile int g_abx;
+extern "C" alignas(64) volatile int g_ab_mask;
+extern "C" alignas(64) volatile int g_abx;
 static DWORD WINAPI main_core_thread(LPVOID)
 {
     enum { NT = 4096 };
@@ -4611,7 +4668,7 @@ extern "C" void ps3_prof_hitch_timeline(void) {}
  * marker belong to that phase. bit0 flips PS3_SHORT_SLEEP_SPIN (<=50 us usleep: PAUSE spin vs
  * SwitchToThread), bit1 flips SPU_SPIN_BACKOFF, bit2 = SPURS kernel idle spin 2 ms instead of
  * 30 ms, bit3 = main guest thread ABOVE_NORMAL instead of HIGHEST. */
-extern "C" { volatile int g_ab_mask = 0; }
+extern "C" { alignas(64) volatile int g_ab_mask = 0; }
 /* Monotonic A/B phase index, separate from the legacy phase mask. Experiments
  * that must not perturb any legacy mask/ABX feature can key off this value. */
 extern "C" { volatile int g_ab_phase = 0; }
@@ -4633,7 +4690,7 @@ extern "C" { int g_v241_vrsel = v241_vrsel_init(); }
  * [ABFPS] lines carry "x 0x.." (tools/abx_analyze.py). The bits are read where they act (cellSpurs.c, spurs_policy.c). */
 /* v137 default (no PS3_ABX_SEQ): 0x15 = compiled job-manager stubs (0x01) + wait boost (0x04) + compiled WWS plugins (0x10)
  * (play136: plugins 26.8 vs 19.0 fps, >50 ms frames 3.7% vs 61%). */
-extern "C" { volatile int g_abx = 0x83F; }   /* v206: + 0x800 hot SPU lanes for SPURS_HOT_WIDS (perf204-206: animation-job wait -25%, +1-2 fps) */   /* v142: + 0x20 eager audio (cellAudio.c) */   /* v138: + 0x02 rc plugin code, + 0x08 less spinning (play137: all three +) */
+extern "C" { alignas(64) volatile int g_abx = 0x83F; }   /* v206: + 0x800 hot SPU lanes for SPURS_HOT_WIDS (perf204-206: animation-job wait -25%, +1-2 fps) */   /* v142: + 0x20 eager audio (cellAudio.c) */   /* v138: + 0x02 rc plugin code, + 0x08 less spinning (play137: all three +) */
 
 #ifdef _WIN32
 static HANDLE s_ab_main_h = NULL;
@@ -4679,40 +4736,97 @@ extern "C" void ps3_ab_start(void)
 extern "C" void ps3_ab_start(void) {}
 #endif
 
+static inline int sc_fz_needed(void)
+{
+    static int off = -1;
+    if (__builtin_expect(off < 0, 0)) { const char* e = getenv("FREEZE_DUMP"); off = (e && *e == '0') ? 1 : 0; }
+    return !off || (g_abx & 0x100);
+}
+static inline int sc_msf_needed(void)
+{
+    static int off = -1;
+    if (__builtin_expect(off < 0, 0)) { const char* e = getenv("PS3_MILESTONE_OUT"); off = (e && *e) ? 0 : 1; }
+    return !off || (g_abx & 0x100);
+}
+static inline uint32_t sc_resolve_host_cached(void* ra)
+{
+    static volatile uint64_t c[1024];
+    const uint32_t k = (uint32_t)(uintptr_t)ra;
+    const uint32_t h = (k * 2654435761u) >> 22;
+    const uint64_t e = c[h];
+    if (__builtin_expect(e && (uint32_t)(e >> 32) == k, 1)) return (uint32_t)e;
+    const uint32_t g = ppu_prof_resolve_host(ra);
+    c[h] = ((uint64_t)k << 32) | g;
+    return g;
+}
+
+extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id);
+static __attribute__((noinline)) void lv2_syscall_slow(ppu_context* ctx, void* caller_ra);
+
 extern "C" void lv2_syscall(ppu_context* ctx)
+{
+#ifdef _WIN32
+    /* Ultra-hot zero-stack leaf fast path for short cooperative poll yields sys_timer_usleep(1..10)
+     * (CTaskMgr SPU wait loop usleep(1) + ring-buffer poll loop usleep(5) at lr=0x00116824):
+     * Keeps lv2_syscall free of the 27.5 KB __chkstk frame, 8 XMM saves, _ScGuard/_FzGuard,
+     * and OS sleep jitter when no diagnostic/watchdog is enabled. */
+    static int s_sc_u1_fast = -1;
+    if (__builtin_expect(s_sc_u1_fast > 0 && ctx->gpr[11] == 141ULL &&
+                         ctx->gpr[3] >= 1ULL && ctx->gpr[3] <= 10ULL, 0)) {
+        _mm_pause(); _mm_pause(); _mm_pause(); _mm_pause();
+        ctx->gpr[3] = 0;
+        return;
+    }
+    if (__builtin_expect(s_sc_u1_fast < 0, 0)) {
+        const char* e = getenv("PS3_USLEEP1_FAST");
+        const int has_diag = (getenv("PS3_POLLTOP") != NULL) ||
+                             (getenv("PS3_WAIT_OBJ") != NULL) ||
+                             (getenv("POLLSITE") != NULL) ||
+                             (getenv("PS3_USLEEP_CAP") != NULL) ||
+                             (getenv("PS3_SCTRACE_TID") != NULL) ||
+                             (getenv("PS3_MILESTONE_OUT") != NULL) ||
+                             (getenv("PPU_GUARD_EA") != NULL) ||
+                             sc_fz_needed();
+        extern int ps3_spurs_kick_us(void);
+        s_sc_u1_fast = ((!e || *e != '0') && !has_diag && ps3_spurs_kick_us() < 0) ? 1 : 0;
+        if (s_sc_u1_fast && ctx->gpr[11] == 141ULL &&
+            ctx->gpr[3] >= 1ULL && ctx->gpr[3] <= 10ULL) {
+            _mm_pause(); _mm_pause(); _mm_pause(); _mm_pause();
+            ctx->gpr[3] = 0;
+            return;
+        }
+    }
+#endif
+    lv2_syscall_slow(ctx, __builtin_return_address(0));
+}
+
+static __attribute__((noinline)) void lv2_syscall_slow(ppu_context* ctx, void* caller_ra)
 {
     /* One-shot: PPU_GUARD_EA=<hex> arms the page guard on that address without
      * waiting for a store watch to fire. Armed here because lv2_syscall runs
      * early and unconditionally; used to measure how far a guest block clear
      * actually runs by guarding the page past its expected end. */
     { static int _ge = 0;
-      if (!_ge) { _ge = 1;
+      if (__builtin_expect(!_ge, 0)) { _ge = 1;
           const char* e = getenv("PPU_GUARD_EA");
           if (e && *e) ppu_guard_page((uint32_t)strtoul(e, 0, 16)); } }
     uint64_t num = ctx->gpr[11];
-    /* Milestone: which lv2 calls this title makes, in first-occurrence order.
-     * Formatting the key each time is noise next to the profiler stamp below,
-     * which resolves a host return address to a guest function. */
-    ps3_msf("sys:%u", (unsigned)num);
+    /* Milestone: skip snprintf+hash on every syscall when PS3_MILESTONE_OUT is unset (matches ppu_hle.cpp). */
+    if (__builtin_expect(sc_msf_needed(), 0)) ps3_msf("sys:%u", (unsigned)num);
 
-    /* Which lv2 syscall each guest thread is currently INSIDE, by thread_id.
-     * A thread blocked in a syscall shows no in-flight HLE (syscalls do not go
-     * through ps3_hle_call) and a stale CTR, so without this a wedged thread is
-     * just "somewhere in ntdll". Cleared on every exit path by the guard. */
+    /* Which lv2 syscall each guest thread is currently INSIDE, by thread_id. */
     struct _ScGuard {
         ppu_context* c;
         ~_ScGuard() { unsigned t = (unsigned)c->thread_id;
                       if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = 0; }
     } _sg{ ctx };
-    /* v98b FREEZE watchdog: syscall number + args + entry time per thread. */
-    struct _FzGuard { ppu_context* c; uint64_t sv[6]; ~_FzGuard() { ps3_fz_exit(c, sv); } } _fzg{ ctx, {0} };
-    ps3_fz_enter(ctx, 1, (uint32_t)num, _fzg.sv);
+    /* v98b FREEZE watchdog: gated on FREEZE_DUMP!=0 (matches ppu_hle.cpp v221B). */
+    struct _FzGuard { ppu_context* c; uint64_t sv[6]; int on; ~_FzGuard() { if (on) ps3_fz_exit(c, sv); } } _fzg{ ctx, {0}, sc_fz_needed() };
+    if (__builtin_expect(_fzg.on, 0)) ps3_fz_enter(ctx, 1, (uint32_t)num, _fzg.sv);
     { unsigned t = (unsigned)ctx->thread_id;
       if (t < PS3_SC_INFLIGHT_MAX) g_sc_inflight[t] = (uint32_t)num; }
-    /* Guest-PC breadcrumb for the sampling profiler: record the syscall
-     * callsite (lr) in the runtime-side thread info. cia itself is the thread
-     * entry OPD (load-bearing for the entry trampoline) -- do not touch it. */
-    ppu_prof_stamp(ctx, ppu_prof_resolve_host(__builtin_return_address(0)));
+    /* Cached host-RA -> guest-fn lookup (eliminates 50k-fn binary search on every single syscall!). */
+    ppu_prof_stamp(ctx, sc_resolve_host_cached(caller_ra));
     /* PS3_SCTRACE_TID: trace every lv2 syscall made by the loader/worker thread
      * (tid=1) so we can see what it does AFTER receiving its q=1 event and why
      * it never registers handlers / loads assets. */
@@ -4769,7 +4883,6 @@ extern "C" void lv2_syscall(ppu_context* ctx)
                    * the allocate_memory bookkeeping (PSL1GHT maps its heap
                    * blocks this way; the old stub returned OK without writing
                    * alloc_addr -> the guest used a garbage pointer). */
-        extern uint32_t ps3_mmapper_block_size(uint32_t mem_id);
         uint32_t start  = (uint32_t)ctx->gpr[3];
         uint32_t mem_id = (uint32_t)ctx->gpr[4];
         uint32_t outp   = (uint32_t)ctx->gpr[6];

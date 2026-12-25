@@ -1,0 +1,35 @@
+namespace ps3_core
+
+test "error code signs and helpers" {
+    assert !is_error(CELL_OK)
+    assert is_error(CELL_EINVAL)
+    assert is_error(CELL_ENOMEM)
+    assert CELL_EINVAL == -2147418110
+    assert error_name(CELL_OK) == "CELL_OK"
+    assert error_name(CELL_ENOENT) == "CELL_ENOENT"
+    let gcm_err = module_error(CELL_ERROR_BASE_GCM, 0x01u32)
+    assert is_error(gcm_err)
+    assert gcm_err.to_u32() == 0x80210701u32
+}
+
+test "U128 endian bytes and SIMD roundtrip" {
+    let v = U128.from_u32s(0x11223344u32, 0x55667788u32, 0x99AABBCCu32, 0xDDEEFF00u32)
+    assert v.byte_be(0u64) == 0x11u8
+    assert v.byte_be(3u64) == 0x44u8
+    assert v.byte_be(15u64) == 0x00u8
+    assert v.half_be(0u64) == 0x1122u16
+    assert v.half_be(7u64) == 0xFF00u16
+    assert v.hi_u64() == 0x1122334455667788u64
+    assert v.lo_u64() == 0x99AABBCCDDEEFF00u64
+    let rt = U128.from_be_bytes(v.to_be_bytes())
+    assert rt == v
+    let s = U128.from_simd_u32x4(v.to_simd_u32x4())
+    assert s == v
+}
+
+test "PS3 NID SHA-1 matches known firmware exports" {
+    // cellGcmGetConfiguration = 0xE315A0B2
+    assert compute_ps3_nid("cellGcmGetConfiguration") == 0xE315A0B2u32
+    // cellPadInit = 0x1CF98800
+    assert compute_ps3_nid("cellPadInit") == 0x1CF98800u32
+}

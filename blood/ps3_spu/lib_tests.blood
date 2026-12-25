@@ -1,0 +1,1001 @@
+namespace ps3_spu
+
+// ============================================================================
+// Test Encoders for Real Cell SPU Instructions (32-bit Big-Endian)
+// ============================================================================
+
+@overflow(wrap)
+priv fn enc_rrr(op4: u32, rc: u32, rb: u32, ra: u32, rt: u32) -> u32 {
+    ((op4 & 0xFu32) << 28u32) | ((rc & 0x7Fu32) << 21u32) | ((rb & 0x7Fu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri18(op7: u32, i18: u32, rt: u32) -> u32 {
+    ((op7 & 0x7Fu32) << 25u32) | ((i18 & 0x3FFFFu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri16(op9: u32, i16: i32, rt: u32) -> u32 {
+    ((op9 & 0x1FFu32) << 23u32) | ((i16.to_u32() & 0xFFFFu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri10(op8: u32, i10: i32, ra: u32, rt: u32) -> u32 {
+    ((op8 & 0xFFu32) << 24u32) | ((i10.to_u32() & 0x3FFu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_rr(op11: u32, rb: u32, ra: u32, rt: u32) -> u32 {
+    ((op11 & 0x7FFu32) << 21u32) | ((rb & 0x7Fu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri7(op11: u32, i7: u32, ra: u32, rt: u32) -> u32 {
+    ((op11 & 0x7FFu32) << 21u32) | ((i7 & 0x7Fu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ch(op11: u32, ch: u32, rt: u32) -> u32 {
+    ((op11 & 0x7FFu32) << 21u32) | ((ch & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_stop(code: u32) -> u32 {
+    code & 0x3FFFu32
+}
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { 0.0f32 - d } else { d }
+    ad <= eps
+}
+
+// Build a minimal valid 32-bit Big-Endian SPU ELF with one PT_LOAD segment + BSS.
+@overflow(wrap)
+priv fn make_test_spu_elf(entry: u32, load_vaddr: u32, code_words: [u32], bss_bytes: u32) -> Vec<u8> {
+    let code_bytes = code_words.len() * 4u64
+    let phoff: u32 = 0x40u32
+    let seg_off: u32 = 0x80u32
+    let total = seg_off.to_u64() + code_bytes
+    let out = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        out.push(0u8)
+    }
+    let s = out.slice_mut(0u64, total)
+    // ELF magic + ELFCLASS32 + ELFDATA2MSB + EV_CURRENT
+    s[0] = 0x7Fu8
+    s[1] = 0x45u8
+    s[2] = 0x4Cu8
+    s[3] = 0x46u8
+    s[4] = 1u8
+    s[5] = 2u8
+    s[6] = 1u8
+    ps3_core.write_be_u16(mut s, 0x10u64, 2u16)           // ET_EXEC
+    ps3_core.write_be_u16(mut s, 0x12u64, 23u16)          // EM_SPU
+    ps3_core.write_be_u32(mut s, 0x14u64, 1u32)           // EV_CURRENT
+    ps3_core.write_be_u32(mut s, 0x18u64, entry)          // e_entry
+    ps3_core.write_be_u32(mut s, 0x1Cu64, phoff)          // e_phoff
+    ps3_core.write_be_u32(mut s, 0x20u64, 0u32)           // e_shoff
+    ps3_core.write_be_u16(mut s, 0x28u64, 0x34u16)        // e_ehsize
+    ps3_core.write_be_u16(mut s, 0x2Au64, 0x20u16)        // e_phentsize
+    ps3_core.write_be_u16(mut s, 0x2Cu64, 1u16)           // e_phnum
+    // Program header 0: PT_LOAD
+    let ph = phoff.to_u64()
+    ps3_core.write_be_u32(mut s, ph + 0x00u64, 1u32)      // PT_LOAD
+    ps3_core.write_be_u32(mut s, ph + 0x04u64, seg_off)   // p_offset
+    ps3_core.write_be_u32(mut s, ph + 0x08u64, load_vaddr) // p_vaddr
+    ps3_core.write_be_u32(mut s, ph + 0x0Cu64, load_vaddr) // p_paddr
+    ps3_core.write_be_u32(mut s, ph + 0x10u64, code_bytes.to_u32()) // p_filesz
+    ps3_core.write_be_u32(mut s, ph + 0x14u64, code_bytes.to_u32() + bss_bytes) // p_memsz
+    ps3_core.write_be_u32(mut s, ph + 0x18u64, 5u32)      // PF_R | PF_X
+    ps3_core.write_be_u32(mut s, ph + 0x1Cu64, 0x10u32)   // p_align
+    for i in 0u64..code_words.len() {
+        ps3_core.write_be_u32(mut s, seg_off.to_u64() + i * 4u64, code_words[i])
+    }
+    out
+}
+
+// ============================================================================
+// Tests: Immediates, Masks, Control Generators, and Permutes
+// ============================================================================
+
+test "package ready and immediates" {
+    assert(package_ready())
+    let v_il = spu_il(-5i32)
+    assert(v_il.w0 == 0xFFFFFFFBu32 && v_il.w3 == 0xFFFFFFFBu32)
+    let v_ilh = spu_ilh(0x1234u16)
+    assert(v_ilh.w0 == 0x12341234u32 && v_ilh.w2 == 0x12341234u32)
+    let v_ilhu = spu_ilhu(0xABCDu16)
+    assert(v_ilhu.w0 == 0xABCD0000u32 && v_ilhu.w1 == 0xABCD0000u32)
+    let v_ila = spu_ila(0xF3FFFFu32)
+    assert(v_ila.w0 == 0x0003FFFFu32)
+    let v_iohl = spu_iohl(v_ilhu, 0xEF01u16)
+    assert(v_iohl.w0 == 0xABCDEF01u32 && v_iohl.w3 == 0xABCDEF01u32)
+}
+
+test "fsmbi fsm fsmh fsmb and selb" {
+    let m = spu_fsmbi(0x0101i32)
+    let mb = m.to_be_bytes()
+    assert(mb[7] == 0xFFu8 && mb[15] == 0xFFu8)
+    assert(mb[0] == 0x00u8 && mb[6] == 0x00u8 && mb[14] == 0x00u8)
+
+    let fm = spu_fsm(spu_pref_u32(0b1010u32))
+    assert(fm.w0 == 0xFFFFFFFFu32 && fm.w1 == 0u32 && fm.w2 == 0xFFFFFFFFu32 && fm.w3 == 0u32)
+
+    let fh = spu_fsmh(spu_pref_u32(0b10000001u32))
+    assert(fh.half_be(0u64) == 0xFFFFu16 && fh.half_be(1u64) == 0u16 && fh.half_be(7u64) == 0xFFFFu16)
+
+    let fb = spu_fsmb(spu_pref_u32(0x8001u32))
+    assert(fb.byte_be(0u64) == 0xFFu8 && fb.byte_be(15u64) == 0xFFu8 && fb.byte_be(1u64) == 0u8)
+
+    let a = ps3_core.U128.from_u32s(0xAAAAAAAAu32, 0x11111111u32, 0x22222222u32, 0x33333333u32)
+    let b = ps3_core.U128.from_u32s(0x55555555u32, 0xEEEEEEEEu32, 0xDDDDDDDDu32, 0xCCCCCCCCu32)
+    let s = spu_selb(a, b, ps3_core.U128.from_u32s(0x0000FFFFu32, 0xFFFFFFFFu32, 0u32, 0xF0F0F0F0u32))
+    assert(s.w0 == 0xAAAA5555u32)
+    assert(s.w1 == 0xEEEEEEEEu32)
+    assert(s.w2 == 0x22222222u32)
+    assert(s.w3 == 0xC3C3C3C3u32)
+}
+
+test "shufb special rules and exhaustive match vs reference" {
+    let a = ps3_core.U128.from_be_bytes([
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ])
+    let b = ps3_core.U128.from_be_bytes([
+        0x20u8, 0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8,
+        0x28u8, 0x29u8, 0x2Au8, 0x2Bu8, 0x2Cu8, 0x2Du8, 0x2Eu8, 0x2Fu8,
+    ])
+    // Test special selector bands explicitly
+    let ctl = ps3_core.U128.from_be_bytes([
+        0x00u8, 0x0Fu8, 0x10u8, 0x1Fu8,
+        0x80u8, 0xBFu8, 0xC0u8, 0xDFu8,
+        0xE0u8, 0xFFu8, 0x20u8, 0x3Fu8,
+        0x40u8, 0x7Fu8, 0x9Au8, 0xCEu8,
+    ])
+    let r = spu_shufb(a, b, ctl).to_be_bytes()
+    assert(r[0] == 0x10u8 && r[1] == 0x1Fu8 && r[2] == 0x20u8 && r[3] == 0x2Fu8)
+    assert(r[4] == 0x00u8 && r[5] == 0x00u8)
+    assert(r[6] == 0xFFu8 && r[7] == 0xFFu8)
+    assert(r[8] == 0x80u8 && r[9] == 0x80u8)
+    assert(r[10] == 0x10u8 && r[11] == 0x2Fu8)
+    assert(r[12] == 0x10u8 && r[13] == 0x2Fu8)
+    assert(r[14] == 0x00u8 && r[15] == 0xFFu8)
+
+    // Exhaustive equivalence over all 256 control byte values
+    for base in 0u32..16u32 {
+        let blk: [u8; 16] = [0u8; 16]
+        for j in 0u32..16u32 {
+            blk[j.to_u64()] = (base * 16u32 + j).to_u8()
+        }
+        let c = ps3_core.U128.from_be_bytes(blk)
+        assert(spu_shufb(a, b, c) == spu_shufb_ref(a, b, c))
+    }
+}
+
+test "cwd cbd chd cdd compose with shufb" {
+    let base = ps3_core.U128.from_u32s(0x11111111u32, 0x22222222u32, 0x33333333u32, 0x44444444u32)
+    let scalar = ps3_core.U128.from_u32s(0xAABBCCDDu32, 0u32, 0u32, 0u32)
+
+    let cw = spu_cwd(spu_pref_u32(4u32), 0i32)
+    let inserted_w = spu_shufb(scalar, base, cw)
+    assert(inserted_w.w0 == 0x11111111u32)
+    assert(inserted_w.w1 == 0xAABBCCDDu32)
+    assert(inserted_w.w2 == 0x33333333u32)
+    assert(inserted_w.w3 == 0x44444444u32)
+
+    let cb = spu_cbd(spu_pref_u32(5u32), 2i32) // position 7 (low byte of word 1)
+    let inserted_b = spu_shufb(scalar, base, cb)
+    assert(inserted_b.w1 == 0x222222DDu32)
+
+    let ch = spu_chd(spu_pref_u32(8u32), 2i32) // position 10 (low halfword of word 2)
+    let inserted_h = spu_shufb(scalar, base, ch)
+    assert(inserted_h.w2 == 0x3333CCDDu32)
+
+    let cd = spu_cdd(spu_pref_u32(0u32), 8i32) // doubleword 1 (words 2, 3)
+    let inserted_d = spu_shufb(ps3_core.U128.from_u32s(0xDEADBEEFu32, 0xCAFEBABEu32, 0u32, 0u32), base, cd)
+    assert(inserted_d.w0 == 0x11111111u32 && inserted_d.w2 == 0xDEADBEEFu32 && inserted_d.w3 == 0xCAFEBABEu32)
+
+    // Register-indexed variants
+    assert(spu_cwx(spu_pref_u32(8u32), spu_pref_u32(4u32)) == spu_cwd(spu_pref_u32(12u32), 0i32))
+    assert(spu_cbx(spu_pref_u32(1u32), spu_pref_u32(2u32)) == spu_cbd(spu_pref_u32(3u32), 0i32))
+    assert(spu_chx(spu_pref_u32(4u32), spu_pref_u32(2u32)) == spu_chd(spu_pref_u32(6u32), 0i32))
+    assert(spu_cdx(spu_pref_u32(4u32), spu_pref_u32(4u32)) == spu_cdd(spu_pref_u32(8u32), 0i32))
+}
+
+test "rotqby shlqby rotqmby and quadword bit shifts" {
+    let v = ps3_core.U128.from_u32s(0x01020304u32, 0x05060708u32, 0x090A0B0Cu32, 0x0D0E0F10u32)
+    let rq = spu_rotqby(v, spu_pref_u32(4u32))
+    assert(rq.w0 == 0x05060708u32 && rq.w1 == 0x090A0B0Cu32 && rq.w2 == 0x0D0E0F10u32 && rq.w3 == 0x01020304u32)
+    assert(spu_rotqbyi(v, 1i32).w0 == 0x02030405u32)
+    assert(spu_rotqbyi(v, 1i32).w3 == 0x0E0F1001u32)
+
+    let sq = spu_shlqbyi(v, 4i32)
+    assert(sq.w0 == 0x05060708u32 && sq.w2 == 0x0D0E0F10u32 && sq.w3 == 0u32)
+    assert(spu_shlqby(v, spu_pref_u32(16u32)) == spu_zero())
+
+    let rm = spu_rotqmbyi(v, -4i32)
+    assert(rm.w0 == 0u32 && rm.w1 == 0x01020304u32 && rm.w3 == 0x090A0B0Cu32)
+    assert(spu_rotqmby(v, spu_pref_u32((-16i32).to_u32())) == spu_zero())
+
+    let bval = ps3_core.U128.from_u32s(0x80000001u32, 0x00000002u32, 0x00000003u32, 0x00000005u32)
+    let rqb = spu_rotqbii(bval, 1i32)
+    assert(rqb.w0 == 0x00000002u32 && rqb.w3 == 0x0000000Bu32)
+    let sqb = spu_shlqbii(bval, 1i32)
+    assert(sqb.w0 == 0x00000002u32 && sqb.w3 == 0x0000000Au32)
+    let rmb = spu_rotqmbi(bval, spu_pref_u32((-1i32).to_u32()))
+    assert(rmb.w0 == 0x40000000u32 && rmb.w1 == 0x80000001u32)
+}
+
+// ============================================================================
+// Tests: Integer, Logical, Multiply, Bitops, Compares, Shifts
+// ============================================================================
+
+test "integer arithmetic logical multiply and bitops" {
+    let a = ps3_core.U128.from_u32s(0xFFFFFFFFu32, 10u32, 0x00020003u32, 0x80000000u32)
+    let b = ps3_core.U128.from_u32s(2u32, 25u32, 0x00040005u32, 1u32)
+
+    assert(spu_a(a, b).w0 == 1u32 && spu_a(a, b).w1 == 35u32)
+    assert(spu_ai(a, 1i32).w0 == 0u32 && spu_ai(a, 1i32).w1 == 11u32)
+    assert(spu_sf(b, a).w1 == 0xFFFFFFF1u32)
+    assert(spu_sfi(b, 30i32).w1 == 5u32)
+    assert(spu_cg(a, b).w0 == 1u32 && spu_cg(a, b).w1 == 0u32)
+    assert(spu_bg(ps3_core.U128.splat_u32(5u32), ps3_core.U128.splat_u32(10u32)).w0 == 1u32)
+    assert(spu_bg(ps3_core.U128.splat_u32(10u32), ps3_core.U128.splat_u32(5u32)).w0 == 0u32)
+
+    assert(spu_mpy(a, b).w2 == 15u32)
+    assert(spu_mpyh(a, b).w2 == (10u32 << 16u32))
+    assert(spu_mpyhh(a, b).w2 == 8u32)
+    assert(spu_mpya(a, b, ps3_core.U128.splat_u32(100u32)).w2 == 115u32)
+    assert(spu_mpyi(a, -2i32).w1 == 0xFFFFFFECu32)
+    assert(spu_mpyu(ps3_core.U128.splat_u32(0xFFFFu32), ps3_core.U128.splat_u32(2u32)).w0 == 0x1FFFEu32)
+    assert(spu_mpyui(ps3_core.U128.splat_u32(0xFFFFu32), 2i32).w0 == 0x1FFFEu32)
+    assert(spu_mpyhha(a, b, ps3_core.U128.splat_u32(10u32)).w2 == 18u32)
+
+    assert(spu_clz(ps3_core.U128.from_u32s(0u32, 0x80000000u32, 1u32, 0x00010000u32)) ==
+           ps3_core.U128.from_u32s(32u32, 0u32, 31u32, 15u32))
+    assert(spu_cntb(spu_splat_u8(0xA5u8)).byte_be(0u64) == 4u8)
+    assert(spu_gb(ps3_core.U128.from_u32s(1u32, 0u32, 1u32, 1u32)).w0 == 0b1011u32)
+    assert(spu_gbh(spu_fsmh(spu_pref_u32(0xA5u32))).w0 == 0xA5u32)
+    assert(spu_gbb(spu_fsmb(spu_pref_u32(0xC35Au32))).w0 == 0xC35Au32)
+    assert(spu_avgb(spu_splat_u8(10u8), spu_splat_u8(11u8)).byte_be(0u64) == 11u8)
+    assert(spu_absdb(spu_splat_u8(10u8), spu_splat_u8(25u8)).byte_be(0u64) == 15u8)
+    assert(spu_sumb(ps3_core.U128.splat_u32(0x01020304u32), ps3_core.U128.splat_u32(0x0A0B0C0Du32)).w0 == 0x002E000Au32)
+
+    assert(spu_nand(ps3_core.U128.splat_u32(0xFF00FF00u32), ps3_core.U128.splat_u32(0x0F0F0F0Fu32)).w0 == 0xF0FFF0FFu32)
+    assert(spu_nor(ps3_core.U128.splat_u32(0xFF000000u32), ps3_core.U128.splat_u32(0x000000FFu32)).w0 == 0x00FFFF00u32)
+    assert(spu_eqv(ps3_core.U128.splat_u32(0xAAAA5555u32), ps3_core.U128.splat_u32(0xAAAA5555u32)).w0 == 0xFFFFFFFFu32)
+    assert(spu_andc(ps3_core.U128.splat_u32(0xFFu32), ps3_core.U128.splat_u32(0x0Fu32)).w0 == 0xF0u32)
+    assert(spu_orc(ps3_core.U128.splat_u32(0x0Fu32), ps3_core.U128.splat_u32(0xFFFFFF00u32)).w0 == 0xFFu32)
+    assert(spu_xswd(ps3_core.U128.from_u32s(0x11111111u32, 0x80000005u32, 0x22222222u32, 16u32)) ==
+           ps3_core.U128.from_u32s(0xFFFFFFFFu32, 0x80000005u32, 0u32, 16u32))
+}
+
+test "compares and lane shifts including edge counts" {
+    let a = ps3_core.U128.from_u32s(0xFFFFFFFFu32, 5u32, 5u32, 100u32)
+    let b = ps3_core.U128.from_u32s(1u32, 5u32, 6u32, 50u32)
+
+    assert(spu_ceq(a, b) == ps3_core.U128.from_u32s(0u32, 0xFFFFFFFFu32, 0u32, 0u32))
+    assert(spu_ceqi(a, -1i32).w0 == 0xFFFFFFFFu32)
+    assert(spu_cgt(a, b).w0 == 0u32 && spu_cgt(a, b).w3 == 0xFFFFFFFFu32)
+    assert(spu_clgt(a, b).w0 == 0xFFFFFFFFu32 && spu_clgt(a, b).w3 == 0xFFFFFFFFu32)
+    assert(spu_cgti(a, 5i32).w0 == 0u32 && spu_cgti(a, 5i32).w3 == 0xFFFFFFFFu32)
+    assert(spu_clgti(a, 5i32).w0 == 0xFFFFFFFFu32 && spu_clgti(a, 5i32).w1 == 0u32)
+
+    let s = ps3_core.U128.from_u32s(0x80000001u32, 0x0000000Fu32, 0x80000000u32, 0x12345678u32)
+    assert(spu_shli(s, 32i32).w0 == 0u32)
+    assert(spu_shl(s, ps3_core.U128.from_u32s(1u32, 4u32, 33u32, 0u32)) ==
+           ps3_core.U128.from_u32s(2u32, 0xF0u32, 0u32, 0x12345678u32))
+    assert(spu_roti(s, 0i32) == s)
+    assert(spu_roti(s, 1i32).w0 == 0x00000003u32)
+    assert(spu_rotm(s, ps3_core.U128.from_u32s((-32i32).to_u32(), (-2i32).to_u32(), 0u32, (-4i32).to_u32())) ==
+           ps3_core.U128.from_u32s(0u32, 3u32, 0x80000000u32, 0x01234567u32))
+    assert(spu_rotmai(s, -4i32).w2 == 0xF8000000u32)
+    assert(spu_rotmai(s, -32i32).w2 == 0xFFFFFFFFu32)
+}
+
+// ============================================================================
+// Tests: Floating-Point (f32x4 + f64x2 + frest/frsqest/fi + xfloat)
+// ============================================================================
+
+test "float fma fms fnms frest frsqest fi and xfloat" {
+    let a = ps3_core.U128.splat_f32(2.0f32)
+    let b = ps3_core.U128.splat_f32(3.0f32)
+    let c = ps3_core.U128.splat_f32(5.0f32)
+
+    assert(approx_f32(spu_fa(a, b).f32_lane(0u64), 5.0f32, 0.0001f32))
+    assert(approx_f32(spu_fs(c, a).f32_lane(0u64), 3.0f32, 0.0001f32))
+    assert(approx_f32(spu_fm(a, b).f32_lane(0u64), 6.0f32, 0.0001f32))
+    assert(approx_f32(spu_fma(a, b, c).f32_lane(0u64), 11.0f32, 0.0001f32))
+    assert(approx_f32(spu_fms(a, b, c).f32_lane(0u64), 1.0f32, 0.0001f32))
+    assert(approx_f32(spu_fnms(a, b, c).f32_lane(0u64), -1.0f32, 0.0001f32))
+
+    // xfloat clamp: exponent 255 * 0 must yield 0 (not NaN)
+    let max_x = ps3_core.U128.splat_u32(0x7FFFFFFFu32)
+    let prod = spu_fm(max_x, ps3_core.U128.splat_f32(0.0f32))
+    assert(!std.f32.is_nan(prod.f32_lane(0u64)))
+    assert(prod.f32_lane(0u64) == 0.0f32)
+
+    // frest + fi reciprocal refinement for x = 4.0 -> 0.25
+    let x = ps3_core.U128.splat_f32(4.0f32)
+    let est = spu_frest(x)
+    assert(approx_f32(est.f32_lane(0u64), 0.25f32, 0.01f32))
+    let refined = spu_fi(x, est)
+    assert(approx_f32(refined.f32_lane(0u64), 0.25f32, 0.002f32))
+    // frest(0) returns max extended-range float (0x7FFFFFFF)
+    assert(spu_frest(ps3_core.U128.splat_f32(0.0f32)).w0 == 0x7FFFFFFFu32)
+
+    // frsqest for x = 4.0 -> ~0.5
+    let rq = spu_frsqest(x)
+    assert(approx_f32(rq.f32_lane(0u64), 0.5f32, 0.02f32))
+
+    // Float compares & conversions
+    let neg2 = ps3_core.U128.splat_f32(-2.0f32)
+    assert(spu_fceq(a, a).w0 == 0xFFFFFFFFu32 && spu_fceq(a, neg2).w0 == 0u32)
+    assert(spu_fcmeq(a, neg2).w0 == 0xFFFFFFFFu32)
+    assert(spu_fcgt(b, a).w0 == 0xFFFFFFFFu32 && spu_fcgt(a, b).w0 == 0u32)
+    assert(spu_fcmgt(ps3_core.U128.splat_f32(-4.0f32), b).w0 == 0xFFFFFFFFu32)
+    assert(spu_cflts(ps3_core.U128.splat_f32(42.5f32), 173i32).w0 == 42u32)
+    assert(spu_cfltu(ps3_core.U128.splat_f32(-1.0f32), 173i32).w0 == 0u32)
+    assert(approx_f32(spu_csflt(ps3_core.U128.splat_u32(0xFFFFFFFBu32), 155i32).f32_lane(0u64), -5.0f32, 0.0001f32))
+    assert(approx_f32(spu_cuflt(ps3_core.U128.splat_u32(7u32), 155i32).f32_lane(0u64), 7.0f32, 0.0001f32))
+
+    // Double precision + fesd / frds
+    let d_in = ps3_core.U128.from_f32s(3.0f32, 0.0f32, 4.0f32, 0.0f32)
+    let d_val = spu_fesd(d_in)
+    assert(d_val.f64_lane(0u64) == 3.0f64 && d_val.f64_lane(1u64) == 4.0f64)
+    let d_two = ps3_core.U128.from_u64s(std.f64.to_bits(2.0f64), std.f64.to_bits(2.0f64))
+    let d_one = ps3_core.U128.from_u64s(std.f64.to_bits(1.0f64), std.f64.to_bits(1.0f64))
+    assert(spu_dfma(d_val, d_two, d_one).f64_lane(0u64) == 7.0f64)
+    assert(spu_dfms(d_val, d_two, d_one).f64_lane(1u64) == 7.0f64)
+    assert(spu_dfnms(d_val, d_two, d_one).f64_lane(0u64) == -5.0f64)
+    assert(spu_dfnma(d_val, d_two, d_one).f64_lane(1u64) == -9.0f64)
+    assert(spu_dfa(d_val, d_one).f64_lane(0u64) == 4.0f64)
+    assert(spu_dfs(d_val, d_one).f64_lane(1u64) == 3.0f64)
+    assert(spu_dfm(d_val, d_two).f64_lane(0u64) == 6.0f64)
+    let back = spu_frds(d_val)
+    assert(back.f32_lane(0u64) == 3.0f32 && back.w1 == 0u32 && back.f32_lane(2u64) == 4.0f32 && back.w3 == 0u32)
+}
+
+// ============================================================================
+// Tests: MFC DMA (GET/PUT/GETL/stall-ack/GETLLAR/PUTLLC/PUTLLUC) & Channels
+// ============================================================================
+
+test "mfc dma get put getl stall-notify and atomics" {
+    let vm = ps3_vm.GuestVm.new()
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = SpuRuntimeState.new()
+    let ea_a = vm.alloc_main(0x1000u32, 0x100u32)
+    assert(ea_a != 0u32)
+    vm.write_u32(ea_a, 0xDEADBEEFu32)
+    vm.write_u32(ea_a + 4u32, 0xCAFEBABEu32)
+    vm.write_u32(ea_a + 16u32, 0x11223344u32)
+
+    // Single GET 32 bytes
+    spu.mfc_lsa = 0x100u32
+    spu.mfc_eal = ea_a
+    spu.mfc_size = 32u32
+    spu.mfc_tag = 3u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GET_CMD) == 0i32)
+    assert(spu.ls_read_u32(0x100u32) == 0xDEADBEEFu32)
+    assert(spu.ls_read_u32(0x104u32) == 0xCAFEBABEu32)
+    assert(spu.ls_read_u32(0x110u32) == 0x11223344u32)
+
+    // Modify LS and PUT to ea_a + 0x100
+    spu.ls_write_u32(0x100u32, 0x55667788u32)
+    spu.mfc_eal = ea_a + 0x100u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD) == 0i32)
+    assert(vm.read_u32(ea_a + 0x100u32) == 0x55667788u32)
+    assert(vm.read_u32(ea_a + 0x110u32) == 0x11223344u32)
+
+    // GETL with stall-and-notify on element 0, then element 1
+    vm.write_u32(ea_a + 0x200u32, 0xAAAA0001u32)
+    vm.write_u32(ea_a + 0x210u32, 0xBBBB0002u32)
+    // DMA list at LS 0x500: elem0 = [S=1 | size=16], ea_a+0x200; elem1 = [size=16], ea_a+0x210
+    spu.ls_write_u32(0x500u32, 0x80000010u32)
+    spu.ls_write_u32(0x504u32, ea_a + 0x200u32)
+    spu.ls_write_u32(0x508u32, 16u32)
+    spu.ls_write_u32(0x50Cu32, ea_a + 0x210u32)
+    spu.mfc_lsa = 0x600u32
+    spu.mfc_eal = 0x500u32
+    spu.mfc_size = 16u32
+    spu.mfc_tag = 5u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETL_CMD) == 0i32)
+    assert(spu.ls_read_u32(0x600u32) == 0xAAAA0001u32)
+    assert(spu.ls_read_u32(0x610u32) == 0u32) // stalled before elem1
+    assert((spu.event_status & SPU_EVENT_SN) != 0u32)
+    assert(spu_rchcnt(mut spu, mut rt, vm, ps3_cpu_state.MFC_RD_LIST_STALL_STAT) == 1u32)
+    assert(spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.MFC_RD_LIST_STALL_STAT).w0 == (1u32 << 5u32))
+    assert(spu_rchcnt(mut spu, mut rt, vm, ps3_cpu_state.MFC_RD_LIST_STALL_STAT) == 0u32)
+    // Resume stalled list via WrListStallAck
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_WR_LIST_STALL_ACK, spu_pref_u32(5u32))
+    assert(spu.ls_read_u32(0x610u32) == 0xBBBB0002u32)
+    assert((rt.tag_completed & (1u32 << 5u32)) != 0u32)
+
+    // GETLLAR + PUTLLC success
+    let ea_line = ea_a + 0x400u32
+    vm.write_u32(ea_line, 0x0000000Au32)
+    spu.mfc_lsa = 0x800u32
+    spu.mfc_eal = ea_line
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(spu.mfc_atomic_stat == MFC_ATOMIC_STAT_GETLLAR_OK)
+    assert(spu.ls_read_u32(0x800u32) == 0x0000000Au32)
+    spu.ls_write_u32(0x800u32, 0x0000000Bu32)
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTLLC_CMD) == 0i32)
+    assert(spu.mfc_atomic_stat == MFC_ATOMIC_STAT_PUTLLC_OK)
+    assert(vm.read_u32(ea_line) == 0x0000000Bu32)
+
+    // GETLLAR + interfering PPU write -> PUTLLC fails & lost-resv event raised
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.SPU_WR_EVENT_MASK, spu_pref_u32(SPU_EVENT_LR))
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.SPU_WR_EVENT_ACK, spu_pref_u32(0xFFFFFFFFu32))
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    vm.write_u32(ea_line, 0x99999999u32) // PPU store breaks reservation
+    assert(spu_rchcnt(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_EVENT_STAT) == 1u32)
+    assert((spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_EVENT_STAT).w0 & SPU_EVENT_LR) != 0u32)
+    spu.ls_write_u32(0x800u32, 0x0000000Cu32)
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTLLC_CMD) == 0i32)
+    assert(spu.mfc_atomic_stat == MFC_ATOMIC_STAT_PUTLLC_FAIL)
+    assert(vm.read_u32(ea_line) == 0x99999999u32)
+
+    // PUTLLUC unconditional write
+    spu.ls_write_u32(0x800u32, 0x12345678u32)
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTLLUC_CMD) == 0i32)
+    assert(spu.mfc_atomic_stat == MFC_ATOMIC_STAT_PUTLLUC_OK)
+    assert(vm.read_u32(ea_line) == 0x12345678u32)
+}
+
+test "channels decrementer mailboxes signals and coherency tracker" {
+    let vm = ps3_vm.GuestVm.new()
+    let spu = ps3_cpu_state.SpuContext.new(1u32)
+    let rt = SpuRuntimeState.new()
+
+    // Inbound & outbound mailboxes
+    assert(spu_in_mbox_push(mut spu, 0x1111u32))
+    assert(spu_in_mbox_push(mut spu, 0x2222u32))
+    assert(spu_rchcnt(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_IN_MBOX) == 2u32)
+    assert(spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_IN_MBOX).w0 == 0x1111u32)
+    assert(spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_IN_MBOX).w0 == 0x2222u32)
+
+    assert(spu_rchcnt(mut spu, mut rt, vm, ps3_cpu_state.SPU_WR_OUT_MBOX) == 1u32)
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.SPU_WR_OUT_MBOX, spu_pref_u32(0xABCDu32))
+    assert(spu_rchcnt(mut spu, mut rt, vm, ps3_cpu_state.SPU_WR_OUT_MBOX) == 0u32)
+    assert(spu_out_mbox_pop(mut spu) == .Some(0xABCDu32))
+
+    // Signals
+    assert(spu_sig_push(mut spu, 0u32, 0x77u32))
+    assert(spu_sig_push(mut spu, 1u32, 0x88u32))
+    assert(spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_SIG_NOTIFY1).w0 == 0x77u32)
+    assert(spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_SIG_NOTIFY2).w0 == 0x88u32)
+
+    // Decrementer ticking at 79.8 MHz (starting from now_ns = 0)
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.SPU_WR_DEC, spu_pref_u32(10000u32))
+    spu_dec_advance(mut rt, 10000u64) // 10 us -> 798 ticks
+    assert(spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_DEC).w0 == 9202u32)
+
+    // Tag mask / update / event TG
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.SPU_WR_EVENT_MASK, spu_pref_u32(SPU_EVENT_TG))
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_WR_TAG_MASK, spu_pref_u32(0x05u32))
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_WR_TAG_UPDATE, spu_pref_u32(MFC_TAG_UPDATE_ALL))
+    assert(spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.MFC_RD_TAG_STAT).w0 == 0x05u32)
+    assert((spu_rdch(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_EVENT_STAT).w0 & SPU_EVENT_TG) != 0u32)
+    spu_wrch(mut spu, mut rt, mut vm, ps3_cpu_state.SPU_WR_EVENT_ACK, spu_pref_u32(SPU_EVENT_TG))
+    assert(spu_rchcnt(mut spu, mut rt, vm, ps3_cpu_state.SPU_RD_EVENT_STAT) == 0u32)
+
+    // Coherency tracker
+    let coh = SpuCoherencyTracker.new()
+    coh.reserve(0u32, 0x02000104u32)
+    coh.reserve(1u32, 0x02000120u32)
+    assert(coh.is_reserved(0x0200017Fu32))
+    let woken = coh.notify_write(0x02000140u32, 0i32)
+    assert(woken.len() == 1u64 && woken[0] == 1u32)
+    assert(coh.lr_raise_count == 1u64)
+}
+
+// ============================================================================
+// Tests: SPU ELF Loader, Workload Registry, Raw SPU Manager
+// ============================================================================
+
+test "spu elf loader workload registry and raw spu manager" {
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    // Pre-fill BSS range with garbage to prove BSS zero-fill
+    spu.ls[0x210] = 0xAAu8
+    spu.ls[0x21F] = 0xBBu8
+
+    let code: [u32; 2] = [enc_ri16(0x81u32, 99i32, 3u32), enc_stop(0x12u32)]
+    let elf = make_test_spu_elf(0x200u32, 0x200u32, code, 32u32)
+    assert(spu_elf_image_size(elf.view_of()) == elf.len())
+
+    let res = load_spu_elf_bytes(mut spu, elf.view_of())
+    assert(res == .Ok(0x200u32))
+    assert(spu.pc == 0x200u32)
+    assert(spu.ls_read_u32(0x200u32) == code[0])
+    assert(spu.ls_read_u32(0x204u32) == code[1])
+    assert(spu.ls[0x210] == 0u8 && spu.ls[0x21F] == 0u8)
+
+    // Reject bad ELF magic
+    let bad: [u8; 64] = [0u8; 64]
+    assert(load_spu_elf_bytes(mut spu, bad) == .Err(ps3_core.CELL_ENOEXEC))
+    assert(spu_elf_image_size(bad) == 0u64)
+
+    // Workload registry
+    let reg = SpuWorkloadRegistry.new()
+    let fp = spu_workload_fingerprint(elf.view_of())
+    reg.register(fp, 7i32, 0x200u32, "test_spu")
+    assert(reg.count() == 1u64)
+    let found = reg.find(fp)
+    assert(found is .Some(e) && e.image_id == 7i32 && e.entry_pc == 0x200u32)
+
+    // Raw SPU manager + proxy DMA + mailboxes + interrupts
+    let vm = ps3_vm.GuestVm.new()
+    let mgr = RawSpuManager.new()
+    let id_res = mgr.create()
+    assert(id_res == .Ok(0u32))
+    let base = SPU_RAW_BASE
+    assert(spu_raw_is_reg(base + SPU_RAW_IN_MBOX))
+    assert(!spu_raw_is_reg(base + 0x100u32))
+    let ea_src = vm.alloc_main(0x1000u32, 0x100u32)
+    vm.write_u32(ea_src, 0xF00DBABEu32)
+    assert(mgr.reg_store(mut vm, base + SPU_RAW_MFC_LSA, 0x400u32))
+    assert(mgr.reg_store(mut vm, base + SPU_RAW_MFC_EAL, ea_src))
+    assert(mgr.reg_store(mut vm, base + SPU_RAW_MFC_SIZE_TAG, 16u32 << 16u32))
+    assert(mgr.reg_store(mut vm, base + SPU_RAW_MFC_CLASS_CMD, ps3_cpu_state.MFC_GET_CMD))
+    assert(mgr.slots[0].ctx.ls_read_u32(0x400u32) == 0xF00DBABEu32)
+    assert(mgr.reg_load(base + SPU_RAW_MFC_QSTATUS) == .Some(0x80000010u32))
+    assert(mgr.reg_store(mut vm, base + SPU_RAW_IN_MBOX, 0x42u32))
+    assert(mgr.reg_load(base + SPU_RAW_MBOX_STATUS) == .Some(3u32 << 8u32)) // 3 free slots of 4
+    let _ = mgr.create_interrupt_tag(0u32, 2u32)
+    let _ = mgr.set_int_mask(0u32, 0x3u32)
+    assert(mgr.get_int_mask(0u32) == .Ok(0x3u32))
+    assert(mgr.destroy(0u32) == ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// Tests: Executing Real SPU Programs via spu_interp_run
+// ============================================================================
+
+test "interpreter executes loop sum with stqd and lqd" {
+    // Sum 1..5 into $r4 using loop counter $r3, store to LS 0x100, load back into $r5, stop 0x77.
+    let prog: [u32; 9] = [
+        enc_ri16(0x81u32, 5i32, 3u32),             // 0x00: il   $3, 5
+        enc_ri16(0x81u32, 0i32, 4u32),             // 0x04: il   $4, 0
+        enc_ri18(0x21u32, 0x100u32, 6u32),         // 0x08: ila  $6, 0x100
+        enc_rr(0x0C0u32, 3u32, 4u32, 4u32),        // 0x0C: a    $4, $4, $3
+        enc_ri10(0x1Cu32, -1i32, 3u32, 3u32),      // 0x10: ai   $3, $3, -1
+        enc_ri16(0x42u32, -2i32, 3u32),            // 0x14: brnz $3, -8 (0x0C)
+        enc_ri10(0x24u32, 0i32, 6u32, 4u32),       // 0x18: stqd $4, 0($6)
+        enc_ri10(0x34u32, 0i32, 6u32, 5u32),       // 0x1C: lqd  $5, 0($6)
+        enc_stop(0x77u32),                         // 0x20: stop 0x77
+    ]
+    let elf = make_test_spu_elf(0x0u32, 0x0u32, prog, 0u32)
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = SpuRuntimeState.new()
+    let vm = ps3_vm.GuestVm.new()
+    assert(load_spu_elf_bytes(mut spu, elf.view_of()) == .Ok(0u32))
+
+    let stop_code = spu_interp_run(mut spu, mut rt, mut vm, 0x0u32)
+    assert(stop_code == 0x77u32)
+    assert(spu.gpr[4].w0 == 15u32)
+    assert(spu.gpr[5].w0 == 15u32)
+    assert(spu.ls_read_u32(0x100u32) == 15u32)
+    assert(spu.status == ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP)
+}
+
+test "interpreter executes channel mfc dma fma program end-to-end" {
+    let vm = ps3_vm.GuestVm.new()
+    let ea_in = vm.alloc_main(0x1000u32, 0x100u32)
+    let ea_out = ea_in + 0x100u32
+    vm.write_f32(ea_in, 2.0f32)
+    vm.write_f32(ea_in + 4u32, 3.0f32)
+    vm.write_f32(ea_in + 8u32, 4.0f32)
+    vm.write_f32(ea_in + 12u32, 5.0f32)
+
+    // Program:
+    //   GET 16 bytes from ea_in -> LS 0x200
+    //   load $10 = LS[0x200]
+    //   fma  $11 = $10 * $10 + $10   -> {6, 12, 20, 30}
+    //   store $11 -> LS[0x210]
+    //   PUT 16 bytes from LS 0x210 -> ea_out
+    //   stop 0x42
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = SpuRuntimeState.new()
+    let prog: [u32; 17] = [
+        enc_ri18(0x21u32, 0x200u32, 1u32),                  // 0x00: ila  $1, 0x200 (lsa)
+        enc_ri16(0x82u32, (ea_in >> 16u32).to_i32(), 2u32), // 0x04: ilhu $2, hi(ea_in)
+        enc_ri16(0xC1u32, (ea_in & 0xFFFFu32).to_i32(), 2u32), // 0x08: iohl $2, lo(ea_in)
+        enc_ri16(0x81u32, 16i32, 3u32),                     // 0x0C: il   $3, 16 (size)
+        enc_ri16(0x81u32, 0i32, 4u32),                      // 0x10: il   $4, 0  (tag)
+        enc_ri16(0x81u32, ps3_cpu_state.MFC_GET_CMD.to_i32(), 5u32), // 0x14: il $5, GET
+        enc_ch(0x10Du32, ps3_cpu_state.MFC_LSA, 1u32),      // 0x18: wrch MFC_LSA, $1
+        enc_ch(0x10Du32, ps3_cpu_state.MFC_EAL, 2u32),      // 0x1C: wrch MFC_EAL, $2
+        enc_ch(0x10Du32, ps3_cpu_state.MFC_SIZE, 3u32),     // 0x20: wrch MFC_Size, $3
+        enc_ch(0x10Du32, ps3_cpu_state.MFC_TAG_ID, 4u32),   // 0x24: wrch MFC_TagID, $4
+        enc_ch(0x10Du32, ps3_cpu_state.MFC_CMD, 5u32),      // 0x28: wrch MFC_Cmd, $5
+        enc_ri10(0x34u32, 0i32, 1u32, 10u32),               // 0x2C: lqd  $10, 0($1)
+        enc_rrr(0xEu32, 11u32, 10u32, 10u32, 10u32),        // 0x30: fma  $11, $10, $10, $10
+        enc_ri10(0x24u32, 1i32, 1u32, 11u32),               // 0x34: stqd $11, 16($1)
+        enc_ri18(0x21u32, 0x210u32, 1u32),                  // 0x38: ila  $1, 0x210
+        enc_ri16(0xC1u32, 0x100i32, 2u32),                  // 0x3C: iohl $2, 0x100 (ea_out)
+        enc_ch(0x10Du32, ps3_cpu_state.MFC_LSA, 1u32),      // 0x40: wrch MFC_LSA, $1
+    ]
+    for i in 0u64..prog.len() {
+        spu.ls_write_u32((i * 4u64).to_u32(), prog[i])
+    }
+    spu.ls_write_u32(0x44u32, enc_ch(0x10Du32, ps3_cpu_state.MFC_EAL, 2u32))
+    spu.ls_write_u32(0x48u32, enc_ri16(0x81u32, ps3_cpu_state.MFC_PUT_CMD.to_i32(), 5u32))
+    spu.ls_write_u32(0x4Cu32, enc_ch(0x10Du32, ps3_cpu_state.MFC_CMD, 5u32))
+    spu.ls_write_u32(0x50u32, enc_stop(0x42u32))
+
+    let stop_code = spu_interp_run(mut spu, mut rt, mut vm, 0x0u32)
+    assert(stop_code == 0x42u32)
+    assert(approx_f32(vm.read_f32(ea_out), 6.0f32, 0.0001f32))
+    assert(approx_f32(vm.read_f32(ea_out + 4u32), 12.0f32, 0.0001f32))
+    assert(approx_f32(vm.read_f32(ea_out + 8u32), 20.0f32, 0.0001f32))
+    assert(approx_f32(vm.read_f32(ea_out + 12u32), 30.0f32, 0.0001f32))
+    assert(rt.dma_get_count == 1u64 && rt.dma_put_count == 1u64)
+}
+
+test "interpreter bisl self-link mpyhha and receive-event stop 0x110" {
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = SpuRuntimeState.new()
+    let vm = ps3_vm.GuestVm.new()
+
+    // Test 1: bisl $0, $0 must branch to original $0 (0x20), writing link 0x04 into $0.
+    // At 0x20: mpyhha $4, $2, $3 (RR: rt=$4 is accumulator & dest) then stop 0x55.
+    spu.gpr[0] = spu_pref_u32(0x20u32)
+    spu.gpr[2] = ps3_core.U128.splat_u32(0x00030000u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x00040000u32)
+    spu.gpr[4] = ps3_core.U128.splat_u32(10u32)
+    spu.ls_write_u32(0x00u32, enc_rr(0x1A9u32, 0u32, 0u32, 0u32)) // bisl $0, $0
+    spu.ls_write_u32(0x04u32, enc_stop(0x99u32))                  // must NOT hit
+    spu.ls_write_u32(0x20u32, enc_rr(0x346u32, 3u32, 2u32, 4u32)) // mpyhha $4, $2, $3
+    spu.ls_write_u32(0x24u32, enc_stop(0x55u32))
+    assert(spu_interp_run(mut spu, mut rt, mut vm, 0x0u32) == 0x55u32)
+    assert(spu.gpr[0].w0 == 0x04u32 && spu.gpr[0].w1 == 0u32)
+    assert(spu.gpr[4].w0 == 22u32)
+
+    // Test 2: stop 0x110 with pending event populates rcv_evt[0..4] and continues
+    spu_set_pending_event(mut rt, 0x111u32, 0x222u32, 0x333u32)
+    spu.ls_write_u32(0x40u32, enc_stop(0x110u32))
+    spu.ls_write_u32(0x44u32, enc_ch(0x00Du32, ps3_cpu_state.SPU_RD_IN_MBOX, 10u32)) // 0
+    spu.ls_write_u32(0x48u32, enc_ch(0x00Du32, ps3_cpu_state.SPU_RD_IN_MBOX, 11u32)) // 0x111
+    spu.ls_write_u32(0x4Cu32, enc_ch(0x00Du32, ps3_cpu_state.SPU_RD_IN_MBOX, 12u32)) // 0x222
+    spu.ls_write_u32(0x50u32, enc_ch(0x00Du32, ps3_cpu_state.SPU_RD_IN_MBOX, 13u32)) // 0x333
+    spu.ls_write_u32(0x54u32, enc_stop(0x88u32))
+    assert(spu_interp_run(mut spu, mut rt, mut vm, 0x40u32) == 0x88u32)
+    assert(spu.gpr[10].w0 == 0u32)
+    assert(spu.gpr[11].w0 == 0x111u32)
+    assert(spu.gpr[12].w0 == 0x222u32)
+    assert(spu.gpr[13].w0 == 0x333u32)
+
+    // Test 3: spu_classify_stop
+    let desc = SpuLiftedThreadDesc {
+        tid: 3u32,
+        group_id: 9u32,
+        entry: 0x40u32,
+        img_ea: 0u32,
+        args: [0x1122334455667788u64, 1u64, 2u64, 3u64],
+    }
+    spu_lifted_thread_setup(mut spu, desc, 4i32)
+    assert(spu.gpr[3].hi_u64() == 0x1122334455667788u64)
+    spu.stop_code = SPU_STOP_GROUP_EXIT
+    spu.gpr[3] = spu_pref_u32(7u32)
+    let tr = spu_classify_stop(spu)
+    assert(tr.group_exit && tr.group_status == 7i32 && !tr.faulted)
+}
+
+test "extended isa helpers putl dma and interpreter bisled heqi cwd-shufb" {
+    // Extended arithmetic, sign-extend, halfword/byte ops, double compares & dftsv
+    let one = ps3_core.U128.splat_u32(1u32)
+    let max_u32 = ps3_core.U128.splat_u32(0xFFFFFFFFu32)
+    assert(spu_addx(max_u32, one, one).w0 == 1u32)
+    assert(spu_cgx(max_u32, one, one).w0 == 1u32)
+    assert(spu_sfx(one, one, one).w0 == 0u32)
+    assert(spu_bgx(one, one, one).w0 == 1u32)
+    assert(spu_ah(spu_ilh(0xFFFFu16), spu_ilh(2u16)).half_be(0u64) == 1u16)
+    assert(spu_ahi(spu_ilh(10u16), -3i32).half_be(3u64) == 7u16)
+    assert(spu_sfh(spu_ilh(3u16), spu_ilh(10u16)).half_be(0u64) == 7u16)
+    assert(spu_sfhi(spu_ilh(3u16), 10i32).half_be(0u64) == 7u16)
+    assert(spu_xsbh(spu_splat_u16(0x00FFu16)).half_be(0u64) == 0xFFFFu16)
+    assert(spu_xshw(spu_splat_u32(0x00008001u32)).w0 == 0xFFFF8001u32)
+    assert(spu_orx(ps3_core.U128.from_u32s(1u32, 2u32, 4u32, 8u32)).w0 == 15u32)
+    assert(spu_mpyhhau(ps3_core.U128.splat_u32(0x00030000u32), ps3_core.U128.splat_u32(0x00050000u32), one).w0 == 16u32)
+    assert(spu_mpys(ps3_core.U128.splat_u32(0x00008000u32), ps3_core.U128.splat_u32(0x00000004u32)).w0 == 0xFFFFFFFEu32)
+    assert(spu_ceqh(spu_ilh(5u16), spu_ilh(5u16)).half_be(0u64) == 0xFFFFu16)
+    assert(spu_ceqb(spu_splat_u8(9u8), spu_splat_u8(9u8)).byte_be(0u64) == 0xFFu8)
+    assert(spu_cgth(spu_ilh(0x0001u16), spu_ilh(0xFFFFu16)).half_be(0u64) == 0xFFFFu16)
+    assert(spu_clgth(spu_ilh(0xFFFFu16), spu_ilh(0x0001u16)).half_be(0u64) == 0xFFFFu16)
+    assert(spu_cgtb(spu_splat_u8(1u8), spu_splat_u8(0xFFu8)).byte_be(0u64) == 0xFFu8)
+    assert(spu_clgtb(spu_splat_u8(0xFFu8), spu_splat_u8(1u8)).byte_be(0u64) == 0xFFu8)
+    assert(spu_rot(ps3_core.U128.splat_u32(0x80000001u32), spu_splat_u32(1u32)).w0 == 0x00000003u32)
+    assert(spu_shlhi(spu_ilh(0x0003u16), 4i32).half_be(0u64) == 0x0030u16)
+    assert(spu_rothi(spu_ilh(0x8001u16), 1i32).half_be(0u64) == 0x0003u16)
+    assert(spu_rotmi(ps3_core.U128.splat_u32(0x80000000u32), -4i32).w0 == 0x08000000u32)
+    assert(spu_rotma(ps3_core.U128.splat_u32(0x80000000u32), spu_splat_u32((-4i32).to_u32())).w0 == 0xF8000000u32)
+
+    let dz = ps3_core.U128.from_u64s(0u64, 0x8000000000000000u64)
+    let dn = ps3_core.U128.from_u64s(std.f64.to_bits(-2.0f64), std.f64.to_bits(3.0f64))
+    let dp = ps3_core.U128.from_u64s(std.f64.to_bits(2.0f64), std.f64.to_bits(1.0f64))
+    assert(spu_dftsv(dz, 0x08i32).w0 == 0xFFFFFFFFu32 && spu_dftsv(dz, 0x04i32).w2 == 0xFFFFFFFFu32)
+    assert(spu_dfceq(dp, dp).w0 == 0xFFFFFFFFu32)
+    assert(spu_dfcmeq(dn, dp).w0 == 0xFFFFFFFFu32)
+    assert(spu_dfcgt(dn, dp).w0 == 0u32 && spu_dfcgt(dn, dp).w2 == 0xFFFFFFFFu32)
+    assert(spu_dfcmgt(dn, dp).w0 == 0u32 && spu_dfcmgt(dn, dp).w2 == 0xFFFFFFFFu32)
+
+    // PUTL scatter DMA + invalid DMA rejection
+    let vm = ps3_vm.GuestVm.new()
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = SpuRuntimeState.new()
+    let ea_out = vm.alloc_main(0x1000u32, 0x100u32)
+    spu.ls_write_u32(0x100u32, 0xCAFE0001u32)
+    spu.ls_write_u32(0x110u32, 0xCAFE0002u32)
+    spu.ls_write_u32(0x300u32, 16u32)
+    spu.ls_write_u32(0x304u32, ea_out)
+    spu.ls_write_u32(0x308u32, 16u32)
+    spu.ls_write_u32(0x30Cu32, ea_out + 0x40u32)
+    spu.mfc_lsa = 0x100u32
+    spu.mfc_eal = 0x300u32
+    spu.mfc_size = 16u32
+    spu.mfc_tag = 2u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTL_CMD) == 0i32)
+    assert(vm.read_u32(ea_out) == 0xCAFE0001u32)
+    assert(vm.read_u32(ea_out + 0x40u32) == 0xCAFE0002u32)
+    // Misaligned PUT rejected (leaves guest memory untouched)
+    spu.mfc_lsa = 0x104u32
+    spu.mfc_eal = ea_out
+    spu.mfc_size = 16u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD) == 0i32)
+    assert(vm.read_u32(ea_out) == 0xCAFE0001u32)
+
+    // Interpreter: cwd + shufb + stqd unaligned word store
+    spu.gpr[1] = spu_pref_u32(0x400u32)
+    spu.gpr[2] = spu_pref_u32(0x12345678u32)
+    spu.ls_write128(0x400u32, ps3_core.U128.from_u32s(1u32, 2u32, 3u32, 4u32))
+    spu.ls_write_u32(0x00u32, enc_ri10(0x34u32, 0i32, 1u32, 3u32))         // lqd   $3, 0($1)
+    spu.ls_write_u32(0x04u32, enc_ri7(0x1F6u32, 8u32, 1u32, 4u32))        // cwd   $4, 8($1)
+    spu.ls_write_u32(0x08u32, enc_rrr(0xBu32, 5u32, 3u32, 2u32, 4u32))    // shufb $5, $2, $3, $4
+    spu.ls_write_u32(0x0Cu32, enc_ri10(0x24u32, 0i32, 1u32, 5u32))        // stqd  $5, 0($1)
+    spu.ls_write_u32(0x10u32, enc_stop(0x33u32))
+    assert(spu_interp_run(mut spu, mut rt, mut vm, 0x0u32) == 0x33u32)
+    assert(spu.ls_read128(0x400u32) == ps3_core.U128.from_u32s(1u32, 2u32, 0x12345678u32, 4u32))
+
+    // Interpreter: bisled branches when event pending; heqi halts with 0x1000
+    spu.event_mask = SPU_EVENT_TG
+    spu.event_status = SPU_EVENT_TG
+    spu.gpr[20] = spu_pref_u32(0x80u32)
+    spu.ls_write_u32(0x40u32, enc_rr(0x1ABu32, 0u32, 20u32, 0u32)) // bisled $0, $20
+    spu.ls_write_u32(0x44u32, enc_stop(0x11u32))
+    spu.ls_write_u32(0x80u32, enc_stop(0x22u32))
+    assert(spu_interp_run(mut spu, mut rt, mut vm, 0x40u32) == 0x22u32)
+    assert(spu.gpr[0].w0 == 0x44u32)
+
+    spu.gpr[7] = spu_pref_u32(5u32)
+    spu.ls_write_u32(0xA0u32, enc_ri10(0x7Fu32, 5i32, 7u32, 0u32)) // heqi $7, 5
+    spu.ls_write_u32(0xA4u32, enc_stop(0x33u32))
+    assert(spu_interp_run(mut spu, mut rt, mut vm, 0xA0u32) == 0x1000u32)
+    assert(spu.status == ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT)
+    assert(spu_classify_stop(spu).faulted)
+
+    // ELF overflow segment rejected cleanly
+    let bad_elf = make_test_spu_elf(0u32, 0x3FFF0u32, [enc_stop(0u32)], 64u32)
+    assert(load_spu_elf_bytes(mut spu, bad_elf.view_of()) == .Err(ps3_core.CELL_ENOMEM))
+}
+
+// ============================================================================
+// Tests: Bulk Single-Chunk & Cross-64KB DMA + 128B Atomics (@budget zero-alloc)
+// ============================================================================
+
+@overflow(wrap)
+priv fn pattern_byte(seed: u64, idx: u64) -> u8 {
+    (((seed * 131u64) + (idx * 37u64) + (idx >> 5u64) * 19u64) ^ 0xA5u64).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_dma_and_atomics_check(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    ea_base: u32,
+    ea_cross: u32,
+    ea_dst: u32,
+    ea_line: u32,
+) -> i32 {
+    // Single-chunk GET 4096 bytes + PUT 4096 bytes (64B SIMD loop)
+    spu.mfc_lsa = 0x1000u32
+    spu.mfc_eal = ea_base
+    spu.mfc_size = 4096u32
+    spu.mfc_tag = 1u32
+    let rc0 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GET_CMD)
+    if rc0 != 0i32 { return rc0 }
+    spu.mfc_eal = ea_dst
+    let rc1 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD)
+    if rc1 != 0i32 { return rc1 }
+
+    // Cross-64KB-chunk GET 512 bytes + PUT 512 bytes (boundary fallback)
+    spu.mfc_lsa = 0x3000u32
+    spu.mfc_eal = ea_cross
+    spu.mfc_size = 512u32
+    spu.mfc_tag = 2u32
+    let rc2 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GET_CMD)
+    if rc2 != 0i32 { return rc2 }
+    spu.mfc_eal = ea_cross + 0x10000u32
+    let rc3 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD)
+    if rc3 != 0i32 { return rc3 }
+
+    // GETL + PUTL (single-chunk and cross-chunk elements)
+    spu.mfc_lsa = 0x5000u32
+    spu.mfc_eal = 0x400u32
+    spu.mfc_size = 16u32
+    spu.mfc_tag = 3u32
+    let rc4 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETL_CMD)
+    if rc4 != 0i32 { return rc4 }
+    spu.mfc_eal = 0x440u32
+    let rc5 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTL_CMD)
+    if rc5 != 0i32 { return rc5 }
+
+    // 128-byte GETLLAR -> modify word -> PUTLLC
+    spu.mfc_lsa = 0x7000u32
+    spu.mfc_eal = ea_line
+    let rc6 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD)
+    if rc6 != 0i32 { return rc6 }
+    spu.ls_write_u32(0x7000u32, 0xCAFE1234u32)
+    let rc7 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTLLC_CMD)
+    if rc7 != 0i32 { return rc7 }
+
+    // Unconditional PUTLLUC + PUTQLLUC
+    spu.ls_write_u32(0x707Cu32, 0xDEAD5678u32)
+    let rc8 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTLLUC_CMD)
+    if rc8 != 0i32 { return rc8 }
+    let rc9 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTQLLUC_CMD)
+    rc9
+}
+
+test "bulk single-chunk and cross-chunk dma plus 128b atomics zero-alloc" {
+    let vm = ps3_vm.GuestVm.new()
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = SpuRuntimeState.new()
+
+    // Allocate 4 contiguous 64 KB chunks so we have guaranteed 64 KB boundaries.
+    let base = vm.alloc_main(0x40000u32, 0x10000u32)
+    assert(base != 0u32)
+    assert((base & ps3_vm.VM_CHUNK_MASK) == 0u32)
+
+    let ea_src = base + 0x1000u32
+    let ea_dst = base + 0x8000u32
+    let ea_cross = base + 0xFF00u32      // spans chunk 0 [0xFF00..0xFFFF] & chunk 1 [0x10000..0x100FF]
+    let ea_line = base + 0x2080u32       // 128-byte aligned inside chunk 0
+
+    // Fill source regions with distinct non-repeating patterns.
+    for i in 0u64..4096u64 {
+        vm.write_u8(ea_src + i.to_u32(), pattern_byte(1u64, i))
+    }
+    for i in 0u64..512u64 {
+        vm.write_u8(ea_cross + i.to_u32(), pattern_byte(2u64, i))
+    }
+    for i in 0u64..128u64 {
+        vm.write_u8(ea_line + i.to_u32(), pattern_byte(3u64, i))
+    }
+
+    // DMA list at LS 0x400 (GETL: 16B single-chunk + 128B cross-chunk)
+    spu.ls_write_u32(0x400u32, 80u32)
+    spu.ls_write_u32(0x404u32, ea_src + 0x200u32)
+    spu.ls_write_u32(0x408u32, 128u32)
+    spu.ls_write_u32(0x40Cu32, base + 0xFFC0u32)
+
+    // DMA list at LS 0x440 (PUTL: 80B single-chunk + 128B cross-chunk)
+    spu.ls_write_u32(0x440u32, 80u32)
+    spu.ls_write_u32(0x444u32, base + 0x25000u32)
+    spu.ls_write_u32(0x448u32, 128u32)
+    spu.ls_write_u32(0x44Cu32, base + 0x2FFC0u32)
+
+    // Run full sequence under @budget(max_heap_allocs: 0).
+    let rc = zero_alloc_dma_and_atomics_check(mut spu, mut rt, mut vm, ea_src, ea_cross, ea_dst, ea_line)
+    assert(rc == 0i32)
+
+    // Verify 4096B single-chunk GET & PUT byte-for-byte.
+    for i in 0u64..4096u64 {
+        let want = pattern_byte(1u64, i)
+        assert(spu.ls[0x1000u64 + i] == want)
+        assert(vm.read_u8(ea_dst + i.to_u32()) == want)
+    }
+
+    // Verify 512B cross-64KB-chunk GET & PUT byte-for-byte.
+    for i in 0u64..512u64 {
+        let want = pattern_byte(2u64, i)
+        assert(spu.ls[0x3000u64 + i] == want)
+        assert(vm.read_u8(ea_cross + 0x10000u32 + i.to_u32()) == want)
+    }
+
+    // Verify GETL & PUTL (elem0: 80B single-chunk, elem1: 128B cross-chunk).
+    for i in 0u64..80u64 {
+        let want = pattern_byte(1u64, 0x200u64 + i)
+        assert(spu.ls[0x5000u64 + i] == want)
+        assert(vm.read_u8(base + 0x25000u32 + i.to_u32()) == want)
+    }
+    for i in 0u64..128u64 {
+        let want = pattern_byte(2u64, 0xC0u64 + i)
+        assert(spu.ls[0x5050u64 + i] == want)
+        assert(vm.read_u8(base + 0x2FFC0u32 + i.to_u32()) == want)
+    }
+
+    // Verify 128B atomic line commit (bytes 0..3 and 124..127 updated, interior exact).
+    assert(vm.read_u32(ea_line) == 0xCAFE1234u32)
+    assert(vm.read_u32(ea_line + 124u32) == 0xDEAD5678u32)
+    for i in 4u64..124u64 {
+        assert(vm.read_u8(ea_line + i.to_u32()) == pattern_byte(3u64, i))
+        assert(spu.ls[0x7000u64 + i] == pattern_byte(3u64, i))
+    }
+
+    // Verify single-chunk sub-16B (1, 2, 4, 8), 80B, and max 16KB DMA sizes.
+    let sizes: [u32; 6] = [1u32, 2u32, 4u32, 8u32, 80u32, MFC_MAX_DMA_SIZE]
+    for s_idx in 0u64..sizes.len() {
+        let sz = sizes[s_idx]
+        let ea_s = base + 0x30000u32
+        let ea_d = base + 0x34000u32
+        for i in 0u64..sz.to_u64() {
+            vm.write_u8(ea_s + i.to_u32(), pattern_byte(10u64 + s_idx, i))
+            vm.write_u8(ea_d + i.to_u32(), 0u8)
+        }
+        spu.mfc_lsa = 0x10000u32
+        spu.mfc_eal = ea_s
+        spu.mfc_size = sz
+        assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GET_CMD) == 0i32)
+        spu.mfc_eal = ea_d
+        assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD) == 0i32)
+        for i in 0u64..sz.to_u64() {
+            assert(vm.read_u8(ea_d + i.to_u32()) == pattern_byte(10u64 + s_idx, i))
+        }
+    }
+
+    // Verify cross-chunk boundary 2-byte unaligned transfer at [0xFFFF..0x10001).
+    let ea_b2 = base + 0xFFFFu32
+    vm.write_u8(ea_b2, 0x3Cu8)
+    vm.write_u8(ea_b2 + 1u32, 0xC3u8)
+    spu.mfc_lsa = 0x800Fu32
+    spu.mfc_eal = ea_b2
+    spu.mfc_size = 2u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GET_CMD) == 0i32)
+    assert(spu.ls[0x800F] == 0x3Cu8 && spu.ls[0x8010] == 0xC3u8)
+    spu.ls[0x800F] = 0x5Au8
+    spu.ls[0x8010] = 0xA5u8
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD) == 0i32)
+    assert(vm.read_u8(ea_b2) == 0x5Au8 && vm.read_u8(ea_b2 + 1u32) == 0xA5u8)
+
+    // Verify PUT reservation invalidation on overlapping range and preservation on non-overlapping range.
+    let res_ea = base + 0x18080u32
+    let ep_before = vm.reserve_line(res_ea)
+    spu.mfc_lsa = 0x9000u32
+    spu.mfc_eal = base + 0x18200u32 // disjoint line
+    spu.mfc_size = 128u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD) == 0i32)
+    assert(vm.reservation_valid && vm.reservation_epoch == ep_before)
+    spu.mfc_eal = base + 0x18000u32 // spans [0x18000..0x18100), overlapping res_ea
+    spu.mfc_size = 256u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUT_CMD) == 0i32)
+    assert(!vm.reservation_valid && vm.reservation_epoch == ep_before + 1u64)
+
+    // Verify GETLLAR detects a single-byte change at byte 127 (last byte of 128B line) & unmapped zero-fill.
+    spu.event_status = 0u32
+    spu.mfc_lsa = 0xA000u32
+    spu.mfc_eal = ea_line
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    for i in 0u64..128u64 {
+        assert(spu.ls[0xA000u64 + i] == rt.resv_line[i])
+        assert(spu.ls[0xA000u64 + i] == vm.read_u8(ea_line + i.to_u32()))
+    }
+    vm.write_u8(ea_line + 127u32, vm.read_u8(ea_line + 127u32) ^ 0xFFu8)
+    spu_poll_reservation_lost(mut spu, mut rt, vm)
+    assert((spu.event_status & SPU_EVENT_LR) != 0u32)
+    assert(!spu.reserve_valid)
+
+    // GETLLAR on unmapped address zeroes all 128 bytes of LS and resv_line.
+    spu.mfc_lsa = 0xA000u32
+    spu.mfc_eal = 0xF0000000u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(rt.last_error == ps3_core.CELL_EFAULT)
+    assert(!spu.reserve_valid)
+    for i in 0u64..128u64 {
+        assert(spu.ls[0xA000u64 + i] == 0u8)
+        assert(rt.resv_line[i] == 0u8)
+    }
+}

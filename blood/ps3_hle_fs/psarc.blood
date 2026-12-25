@@ -1,0 +1,645 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Pure-Blood PSARC (PlayStation Archive, v1.x, zlib) Reader & Builder
+// Faithful port of infamous-recomp/tools/psarc.py using std.compress.deflate
+// ============================================================================
+
+pub const PSARC_MAGIC: u32 = 0x50534152u32       // "PSAR"
+pub const PSARC_COMP_ZLIB: u32 = 0x7A6C6962u32   // "zlib"
+pub const PSARC_HEADER_SIZE: u64 = 32u64
+pub const PSARC_DEFAULT_BLOCK_SIZE: u32 = 65536u32
+pub const PSARC_DEFAULT_ENTRY_SIZE: u32 = 30u32
+
+pub struct PsarcHeader {
+    pub magic: u32
+    pub version: u32
+    pub compression: u32
+    pub toc_length: u32
+    pub entry_size: u32
+    pub entry_count: u32
+    pub block_size: u32
+    pub archive_flags: u32
+}
+
+pub fn PsarcHeader.version_major(h: PsarcHeader) -> u16 {
+    (h.version >> 16u32).to_u16()
+}
+
+pub fn PsarcHeader.version_minor(h: PsarcHeader) -> u16 {
+    (h.version & 0xFFFFu32).to_u16()
+}
+
+pub struct PsarcEntry {
+    pub md5: [u8; 16]
+    pub start_block_idx: u32
+    pub uncompressed_size: u64
+    pub offset: u64
+}
+
+pub struct PsarcListing {
+    pub index: u64
+    pub size: u64
+    pub name: str
+}
+
+pub enum PsarcError {
+    TruncatedHeader
+    BadMagic { magic: u32 }
+    UnsupportedCompression { compression: u32 }
+    InvalidToc
+    InvalidEntryIndex { index: u64 }
+    InvalidBlockIndex { index: u64 }
+    TruncatedData
+    DecompressFailed
+    Io { path: str }
+}
+
+pub fn PsarcError.message(e: PsarcError) -> str {
+    match e {
+        .TruncatedHeader => "PSARC header truncated (< 32 bytes)",
+        .BadMagic { .. } => "PSARC magic mismatch (expected 'PSAR')",
+        .UnsupportedCompression { .. } => "PSARC compression unsupported (expected 'zlib')",
+        .InvalidToc => "PSARC table of contents invalid or truncated",
+        .InvalidEntryIndex { .. } => "PSARC entry index out of range",
+        .InvalidBlockIndex { .. } => "PSARC block size index out of range",
+        .TruncatedData => "PSARC block data truncated",
+        .DecompressFailed => "PSARC zlib block decompression failed",
+        .Io { .. } => "PSARC I/O error",
+    }
+}
+
+pub struct PsarcArchive {
+    pub header: PsarcHeader
+    pub entries: Vec<PsarcEntry>
+    pub block_sizes: Vec<u32>
+    pub names: Vec<str>
+    pub data: Vec<u8>
+}
+
+@inline
+@overflow(wrap)
+priv fn read_be_u40(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 32u64)
+        | (b[at + 1u64].to_u64() << 24u64)
+        | (b[at + 2u64].to_u64() << 16u64)
+        | (b[at + 3u64].to_u64() << 8u64)
+        | b[at + 4u64].to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn write_be_u40(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v >> 32u64).to_u8())
+    out.push_byte((v >> 24u64).to_u8())
+    out.push_byte((v >> 16u64).to_u8())
+    out.push_byte((v >> 8u64).to_u8())
+    out.push_byte(v.to_u8())
+}
+
+@inline
+@overflow(wrap)
+priv fn read_be_var(b: [u8], at: u64, width: u64) -> u32 {
+    if width == 2u64 {
+        return (b[at].to_u32() << 8u32) | b[at + 1u64].to_u32()
+    }
+    if width == 3u64 {
+        return (b[at].to_u32() << 16u32) | (b[at + 1u64].to_u32() << 8u32) | b[at + 2u64].to_u32()
+    }
+    if width == 4u64 {
+        return (b[at].to_u32() << 24u32)
+            | (b[at + 1u64].to_u32() << 16u32)
+            | (b[at + 2u64].to_u32() << 8u32)
+            | b[at + 3u64].to_u32()
+    }
+    let val: u32 = 0u32
+    for i in 0u64..width {
+        val = (val << 8u32) | b[at + i].to_u32()
+    }
+    val
+}
+
+@inline
+@overflow(wrap)
+priv fn write_be_var(mut out: std.bytes.Bytes, val: u32, width: u64) {
+    if width == 2u64 {
+        out.push_byte((val >> 8u32).to_u8())
+        out.push_byte(val.to_u8())
+        return
+    }
+    if width == 3u64 {
+        out.push_byte((val >> 16u32).to_u8())
+        out.push_byte((val >> 8u32).to_u8())
+        out.push_byte(val.to_u8())
+        return
+    }
+    if width == 4u64 {
+        out.push_u32_be(val)
+        return
+    }
+    for step in 0u64..width {
+        let shift = ((width - 1u64 - step) * 8u64).to_u32()
+        out.push_byte((val >> shift).to_u8())
+    }
+}
+
+@inline
+priv fn psarc_block_width(block_size: u32) -> u64 {
+    if block_size <= 0x10000u32 {
+        2u64
+    } else if block_size <= 0x1000000u32 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+@inline
+priv fn is_zlib_header(b: [u8]) -> bool {
+    if b.len() < 2u64 || b[0] != 0x78u8 {
+        return false
+    }
+    let cmf = b[1]
+    cmf == 0xDAu8 || cmf == 0x9Cu8 || cmf == 0x01u8 || cmf == 0x5Eu8
+}
+
+@inline
+priv fn is_zlib_header_strict(b: [u8]) -> bool {
+    if b.len() < 2u64 || b[0] != 0x78u8 {
+        return false
+    }
+    let cmf = b[1]
+    cmf == 0xDAu8 || cmf == 0x9Cu8
+}
+
+@inline
+priv fn md5_cmp_16(a: [u8; 16], b: [u8; 16]) -> i32 {
+    for i in 0u64..16u64 {
+        let ai = a[i]
+        let bi = b[i]
+        if ai < bi { return -1i32 }
+        if ai > bi { return 1i32 }
+    }
+    0i32
+}
+
+// Compute PSARC MD5 key for a normalized path (MD5 of ASCII bytes).
+pub fn psarc_md5_path(path: str) -> [u8; 16] {
+    let raw: [u8] = path
+    md5_digest(raw)
+}
+
+priv fn split_manifest_names(manifest: [u8]) -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("") // Entry 0 is the manifest itself
+    let n = manifest.len()
+    let seg_start: u64 = 0u64
+    let cur = std.bytes.Bytes.new()
+    let dirty = false
+    for i in 0u64..n {
+        let ch = manifest[i]
+        if ch == 10u8 { // '\n'
+            if !dirty {
+                names.push(std.text.from_utf8_lossy(manifest[seg_start..i]))
+            } else {
+                if i > seg_start {
+                    cur.push_bytes(manifest[seg_start..i])
+                }
+                names.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+                dirty = false
+            }
+            seg_start = i + 1u64
+        } else if ch == 13u8 || ch == 0u8 { // skip '\r' and NUL
+            if i > seg_start {
+                cur.push_bytes(manifest[seg_start..i])
+            }
+            dirty = true
+            seg_start = i + 1u64
+        }
+    }
+    if dirty {
+        if n > seg_start {
+            cur.push_bytes(manifest[seg_start..n])
+        }
+        if cur.len() > 0u64 {
+            names.push(cur.into_str_lossy())
+        }
+    } else if n > seg_start {
+        names.push(std.text.from_utf8_lossy(manifest[seg_start..n]))
+    }
+    names
+}
+
+pub fn PsarcArchive.parse(raw: [u8]) -> PsarcArchive fails { PsarcError } {
+    if raw.len() < PSARC_HEADER_SIZE {
+        fail .TruncatedHeader
+    }
+    let magic = ps3_core.read_be_u32(raw, 0u64)
+    if magic != PSARC_MAGIC {
+        fail .BadMagic { magic }
+    }
+    let version = ps3_core.read_be_u32(raw, 4u64)
+    let compression = ps3_core.read_be_u32(raw, 8u64)
+    if compression != PSARC_COMP_ZLIB {
+        fail .UnsupportedCompression { compression }
+    }
+    let toc_length = ps3_core.read_be_u32(raw, 12u64)
+    let entry_size = ps3_core.read_be_u32(raw, 16u64)
+    let entry_count = ps3_core.read_be_u32(raw, 20u64)
+    let block_size = ps3_core.read_be_u32(raw, 24u64)
+    let archive_flags = ps3_core.read_be_u32(raw, 28u64)
+
+    let toc_len_u64 = toc_length.to_u64()
+    let ent_sz_u64 = entry_size.to_u64()
+    let ent_cnt_u64 = entry_count.to_u64()
+    if toc_len_u64 < PSARC_HEADER_SIZE || toc_len_u64 > raw.len() || ent_sz_u64 < 30u64 || block_size == 0u32 {
+        fail .InvalidToc
+    }
+    let entries_bytes = ent_cnt_u64 * ent_sz_u64
+    if PSARC_HEADER_SIZE + entries_bytes > toc_len_u64 {
+        fail .InvalidToc
+    }
+
+    let entries = Vec.with_capacity<PsarcEntry>(ent_cnt_u64)
+    for i in 0u64..ent_cnt_u64 {
+        let base = PSARC_HEADER_SIZE + i * ent_sz_u64
+        let md5: [u8; 16] = [
+            raw[base], raw[base + 1u64], raw[base + 2u64], raw[base + 3u64],
+            raw[base + 4u64], raw[base + 5u64], raw[base + 6u64], raw[base + 7u64],
+            raw[base + 8u64], raw[base + 9u64], raw[base + 10u64], raw[base + 11u64],
+            raw[base + 12u64], raw[base + 13u64], raw[base + 14u64], raw[base + 15u64],
+        ]
+        let start_block_idx = ps3_core.read_be_u32(raw, base + 16u64)
+        let uncompressed_size = read_be_u40(raw, base + 20u64)
+        let offset = read_be_u40(raw, base + 25u64)
+        entries.push(PsarcEntry {
+            md5,
+            start_block_idx,
+            uncompressed_size,
+            offset,
+        })
+    }
+
+    let bs_width = psarc_block_width(block_size)
+    let z_start = PSARC_HEADER_SIZE + entries_bytes
+    let z_len = toc_len_u64 - z_start
+    let z_count = z_len / bs_width
+    let block_sizes = Vec.with_capacity<u32>(z_count)
+    let z_pos = z_start
+    if bs_width == 2u64 {
+        for _i in 0u64..z_count {
+            block_sizes.push((raw[z_pos].to_u32() << 8u32) | raw[z_pos + 1u64].to_u32())
+            z_pos = z_pos + 2u64
+        }
+    } else {
+        for _i in 0u64..z_count {
+            block_sizes.push(read_be_var(raw, z_pos, bs_width))
+            z_pos = z_pos + bs_width
+        }
+    }
+
+    let raw_buf = std.bytes.Bytes.with_capacity(raw.len())
+    raw_buf.push_bytes(raw)
+    let archive = PsarcArchive {
+        header: PsarcHeader {
+            magic,
+            version,
+            compression,
+            toc_length,
+            entry_size,
+            entry_count,
+            block_size,
+            archive_flags,
+        },
+        entries,
+        block_sizes,
+        names: [],
+        data: raw_buf.into_vec(),
+    }
+
+    if entry_count > 0u32 {
+        let manifest = archive.read_entry(0u64)?
+        archive.names = split_manifest_names(manifest.view_of())
+    }
+    archive
+}
+
+pub fn PsarcArchive.open_file(path: str) -> PsarcArchive needs { std.sys.Fs } fails { PsarcError } {
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else {
+        fail .Io { path: path.clone() }
+    }
+    PsarcArchive.parse(raw.view_of())?
+}
+
+@overflow(wrap)
+pub fn PsarcArchive.read_entry_prefix(ar: PsarcArchive, index: u64, limit: u64) -> Vec<u8> fails { PsarcError } {
+    if index >= ar.entries.len() {
+        fail .InvalidEntryIndex { index }
+    }
+    let ent = ar.entries[index]
+    let target = if limit < ent.uncompressed_size { limit } else { ent.uncompressed_size }
+    let blk_sz = ar.header.block_size.to_u64()
+    let raw = ar.data.view_of()
+
+    let out = std.bytes.Bytes.with_capacity(target)
+    let zi = ent.start_block_idx.to_u64()
+    let pos = ent.offset
+    let raw_len = raw.len()
+    let bs_len = ar.block_sizes.len()
+
+    while out.len() < target {
+        if zi >= bs_len {
+            fail .InvalidBlockIndex { index: zi }
+        }
+        let stored = ar.block_sizes[zi].to_u64()
+        let zs = if stored == 0u64 { blk_sz } else { stored }
+        zi = zi + 1u64
+        if zs > raw_len || pos > raw_len - zs {
+            fail .TruncatedData
+        }
+        let chunk_view = raw[pos..pos + zs]
+        pos = pos + zs
+        let rem = ent.uncompressed_size - out.len()
+        let expected_uncomp = if blk_sz < rem { blk_sz } else { rem }
+
+        // Exact mirror of infamous-recomp/tools/psarc.py heuristic:
+        // try zlib inflate when header matches 0x78 {DA,9C,01,5E} and stored size differs
+        // from expected raw block size, or when header is 0x78 {DA,9C}.
+        let used_inflated = false
+        let try_inflate = (is_zlib_header(chunk_view) && zs != expected_uncomp)
+            || is_zlib_header_strict(chunk_view)
+        if try_inflate {
+            let opts = std.compress.deflate.Options {
+                max_out: blk_sz + 65536u64,
+                max_blocks: 100000u64,
+                size_hint: expected_uncomp,
+            }
+            let inf = try std.compress.deflate.inflate_zlib(chunk_view, opts)
+            if inf is .Ok(decoded) {
+                let dlen = decoded.len()
+                let rem_t = target - out.len()
+                let take = if dlen > rem_t { rem_t } else { dlen }
+                out.push_bytes(decoded.view_of()[0u64..take])
+                used_inflated = true
+            }
+        }
+        if !used_inflated {
+            let rem_t = target - out.len()
+            let take = if zs > rem_t { rem_t } else { zs }
+            out.push_bytes(chunk_view[0u64..take])
+        }
+    }
+    out.into_vec()
+}
+
+pub fn PsarcArchive.read_entry(ar: PsarcArchive, index: u64) -> Vec<u8> fails { PsarcError } {
+    if index >= ar.entries.len() {
+        fail .InvalidEntryIndex { index }
+    }
+    ar.read_entry_prefix(index, ar.entries[index].uncompressed_size)?
+}
+
+pub fn PsarcArchive.entry_name(ar: PsarcArchive, index: u64) -> str {
+    if index < ar.names.len() {
+        ar.names[index].clone()
+    } else {
+        "?"
+    }
+}
+
+pub fn PsarcArchive.find_entry(ar: PsarcArchive, name: str) -> Option<u64> {
+    let limit = if ar.names.len() < ar.entries.len() { ar.names.len() } else { ar.entries.len() }
+    let nraw: [u8] = name
+    let nlen = nraw.len()
+    for i in 1u64..limit {
+        let cur: [u8] = ar.names[i]
+        if cur.len() != nlen {
+            continue
+        }
+        let matched = true
+        for k in 0u64..nlen {
+            if ascii_lower_byte(cur[k]) != ascii_lower_byte(nraw[k]) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Check if TOC entries[1..] are sorted in ascending MD5 order (standard PS3 PSARC invariant).
+pub fn PsarcArchive.is_md5_sorted(ar: PsarcArchive) -> bool {
+    let n = ar.entries.len()
+    if n <= 2u64 {
+        return true
+    }
+    for i in 2u64..n {
+        if md5_cmp_16(ar.entries[i - 1u64].md5, ar.entries[i].md5) > 0i32 {
+            return false
+        }
+    }
+    true
+}
+
+// O(log N) binary search for MD5 digest in a sorted PSARC TOC (entries[1..]).
+@overflow(wrap)
+pub fn PsarcArchive.find_by_md5_binary(ar: PsarcArchive, digest: [u8; 16]) -> Option<u64> {
+    let n = ar.entries.len()
+    if n <= 1u64 {
+        return .None
+    }
+    let lo: u64 = 1u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let cmp = md5_cmp_16(ar.entries[mid].md5, digest)
+        if cmp == 0i32 {
+            return .Some(mid)
+        } else if cmp < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn PsarcArchive.find_by_md5(ar: PsarcArchive, digest: [u8; 16]) -> Option<u64> {
+    let n = ar.entries.len()
+    if n <= 1u64 {
+        return .None
+    }
+    let d0 = digest[0]
+    let d15 = digest[15]
+    for i in 1u64..n {
+        let em = ar.entries[i].md5
+        if em[0] == d0 && em[15] == d15 && bytes_eq_16(em, digest) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn PsarcArchive.list_entries(ar: PsarcArchive) -> Vec<PsarcListing> {
+    let n = ar.entries.len()
+    let out = Vec.with_capacity<PsarcListing>(if n > 1u64 { n - 1u64 } else { 0u64 })
+    for i in 1u64..n {
+        out.push(PsarcListing {
+            index: i,
+            size: ar.entries[i].uncompressed_size,
+            name: ar.entry_name(i),
+        })
+    }
+    out
+}
+
+priv fn sanitize_extract_name(name: str) -> str {
+    let raw: [u8] = name
+    let n = raw.len()
+    let start: u64 = 0u64
+    while start < n && (raw[start] == 47u8 || raw[start] == 92u8) {
+        start = start + 1u64
+    }
+    let has_sep = false
+    for i in start..n {
+        let ch = raw[i]
+        if ch == 47u8 || ch == 92u8 {
+            has_sep = true
+            break
+        }
+    }
+    if start == 0u64 && !has_sep {
+        return name.clone()
+    }
+    if !has_sep {
+        return std.text.from_utf8_lossy(raw[start..n])
+    }
+    let out = std.bytes.Bytes.with_capacity(n - start)
+    for i in start..n {
+        let ch = raw[i]
+        out.push_byte(if ch == 47u8 || ch == 92u8 { 95u8 } else { ch })
+    }
+    out.into_str_lossy()
+}
+
+pub fn PsarcArchive.extract_matching(ar: PsarcArchive, substr: str, out_dir: str) -> u64 needs { std.sys.Fs } fails { PsarcError } {
+    if (try std.sys.Fs.make_dir_all(out_dir)) is .Err(_) {
+        fail .Io { path: out_dir.clone() }
+    }
+    let count: u64 = 0u64
+    let n_names = ar.names.len()
+    for i in 1u64..ar.entries.len() {
+        let nm = if i < n_names { ar.names[i] } else { "?" }
+        if str_contains(nm, substr) {
+            let bytes = ar.read_entry(i)?
+            let leaf = sanitize_extract_name(nm)
+            let pbuf = std.bytes.Bytes.with_capacity(out_dir.len() + 1u64 + leaf.len())
+            pbuf.push_str(out_dir)
+            pbuf.push_byte(47u8)
+            pbuf.push_str(leaf)
+            let dest = pbuf.into_str_lossy()
+            if (try std.sys.Fs.write(dest, bytes)) is .Err(_) {
+                fail .Io { path: dest }
+            }
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+// ----------------------------------------------------------------------------
+// Pure-Blood PSARC v1.4 Builder (using std.compress.deflate.deflate_zlib)
+// ----------------------------------------------------------------------------
+
+pub struct PsarcBuildFile {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+@overflow(wrap)
+pub fn build_psarc_v14(files: Vec<PsarcBuildFile>, block_size: u32) -> Vec<u8> {
+    let bsz = if block_size == 0u32 { PSARC_DEFAULT_BLOCK_SIZE } else { block_size }
+    let bs_u64 = bsz.to_u64()
+    let bs_width = psarc_block_width(bsz)
+
+    // Construct entry 0 manifest
+    let manifest_buf = std.bytes.Bytes.new()
+    for i in 0u64..files.len() {
+        if i > 0u64 {
+            manifest_buf.push_byte(10u8)
+        }
+        manifest_buf.push_str(files[i].name)
+    }
+    let manifest = manifest_buf.into_vec()
+
+    let all_count = 1u64 + files.len()
+    let entries_meta: Vec<PsarcEntry> = []
+    let block_sizes: Vec<u32> = []
+    let payload = std.bytes.Bytes.new()
+
+    // Compress each entry (index 0 = manifest, 1.. = files)
+    for idx in 0u64..all_count {
+        let content_view: [u8] = if idx == 0u64 {
+            manifest.view_of()
+        } else {
+            files[idx - 1u64].data.view_of()
+        }
+        let md5: [u8; 16] = if idx == 0u64 {
+            [0u8; 16]
+        } else {
+            psarc_md5_path(files[idx - 1u64].name)
+        }
+        let start_blk = block_sizes.len().to_u32()
+        let rel_off = payload.len()
+        let cursor: u64 = 0u64
+        while cursor < content_view.len() {
+            let end = if cursor + bs_u64 > content_view.len() { content_view.len() } else { cursor + bs_u64 }
+            let raw_slice = content_view[cursor..end]
+            let comp = std.compress.deflate.deflate_zlib(raw_slice)
+            if comp.len() < raw_slice.len() {
+                payload.push_bytes(comp.view_of())
+                block_sizes.push(comp.len().to_u32())
+            } else {
+                payload.push_bytes(raw_slice)
+                let stored = if raw_slice.len() == bs_u64 { 0u32 } else { raw_slice.len().to_u32() }
+                block_sizes.push(stored)
+            }
+            cursor = end
+        }
+        entries_meta.push(PsarcEntry {
+            md5,
+            start_block_idx: start_blk,
+            uncompressed_size: content_view.len(),
+            offset: rel_off,
+        })
+    }
+
+    let toc_len = PSARC_HEADER_SIZE + all_count * PSARC_DEFAULT_ENTRY_SIZE.to_u64() + block_sizes.len() * bs_width
+    let out = std.bytes.Bytes.with_capacity(toc_len + payload.len())
+    // 32-byte header (PSAR v1.4 zlib)
+    out.push_u32_be(PSARC_MAGIC)
+    out.push_u32_be(0x00010004u32)
+    out.push_u32_be(PSARC_COMP_ZLIB)
+    out.push_u32_be(toc_len.to_u32())
+    out.push_u32_be(PSARC_DEFAULT_ENTRY_SIZE)
+    out.push_u32_be(all_count.to_u32())
+    out.push_u32_be(bsz)
+    out.push_u32_be(0u32) // archive flags
+
+    for i in 0u64..entries_meta.len() {
+        let e = entries_meta[i]
+        out.push_bytes(e.md5)
+        out.push_u32_be(e.start_block_idx)
+        write_be_u40(mut out, e.uncompressed_size)
+        write_be_u40(mut out, toc_len + e.offset)
+    }
+    for i in 0u64..block_sizes.len() {
+        write_be_var(mut out, block_sizes[i], bs_width)
+    }
+    out.push_bytes(payload.view_of())
+    out.into_vec()
+}

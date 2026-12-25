@@ -1,0 +1,290 @@
+namespace infamous_app
+
+// ============================================================================
+// Native Desktop Window (100% Pure Blood -> Direct SDL3 System Library)
+// Zero C shims, zero C source files. Works on Linux (Wayland/X11) today and
+// Windows/Wine (sdl3/lib/x64/SDL3.lib + SDL3.dll) later.
+// ============================================================================
+
+extern service Sdl3 {
+    fn init(flags: u32) -> bool = "SDL_Init"
+    fn create_window(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow"
+    fn create_renderer(win: u64, name: Option<std.ffi.CStr>) -> u64 = "SDL_CreateRenderer"
+    fn set_render_vsync(ren: u64, vsync: i32) -> bool = "SDL_SetRenderVSync"
+    fn set_window_title(win: u64, title: std.ffi.CStr) -> bool = "SDL_SetWindowTitle"
+    fn create_texture(ren: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture"
+    fn update_texture(tex: u64, rect: Option<std.ffi.Ptr<u8>>, @ptr pixels: [u8], pitch: i32) -> bool = "SDL_UpdateTexture"
+    fn render_clear(ren: u64) -> bool = "SDL_RenderClear"
+    fn render_texture(ren: u64, tex: u64, src: Option<std.ffi.Ptr<u8>>, dst: Option<std.ffi.Ptr<u8>>) -> bool = "SDL_RenderTexture"
+    fn render_present(ren: u64) -> bool = "SDL_RenderPresent"
+    fn poll_event(@ptr mut ev: [u8]) -> bool = "SDL_PollEvent"
+    fn open_gamepad(instance_id: u32) -> u64 = "SDL_OpenGamepad"
+    fn close_gamepad(gamepad: u64) = "SDL_CloseGamepad"
+    fn get_gamepad_from_id(instance_id: u32) -> u64 = "SDL_GetGamepadFromID"
+    fn destroy_texture(tex: u64) = "SDL_DestroyTexture"
+    fn destroy_renderer(ren: u64) = "SDL_DestroyRenderer"
+    fn destroy_window(win: u64) = "SDL_DestroyWindow"
+    fn quit() = "SDL_Quit"
+}
+
+const SDL_INIT_VIDEO: u32 = 0x00000020u32
+const SDL_INIT_GAMEPAD: u32 = 0x00002000u32
+const SDL_WINDOW_RESIZABLE: u64 = 0x0000000000000020u64
+const SDL_PIXELFORMAT_ABGR8888: u32 = 0x16762004u32
+const SDL_TEXTUREACCESS_STREAMING: i32 = 1i32
+const SDL_EVENT_QUIT: u32 = 0x100u32
+const SDL_EVENT_KEY_DOWN: u32 = 0x300u32
+
+const SDL_SCANCODE_B: u32 = 5u32
+const SDL_SCANCODE_E: u32 = 8u32
+const SDL_SCANCODE_G: u32 = 10u32
+const SDL_SCANCODE_U: u32 = 24u32
+const SDL_SCANCODE_V: u32 = 25u32
+const SDL_SCANCODE_ESCAPE: u32 = 41u32
+const SDL_SCANCODE_SPACE: u32 = 44u32
+const SDL_SCANCODE_F10: u32 = 67u32
+
+priv fn fmt_fixed1(v: f64) -> str {
+    let clamped = if v < 0.0f64 { 0.0f64 } else if v > 99999.9f64 { 99999.9f64 } else { v }
+    let tenths = (clamped * 10.0f64 + 0.5f64).to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn fmt_hex32(v: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("0x")
+    b.push_hex(v.to_u64(), 8u64, .Upper)
+    (try b.to_str()).ok() ?? "0x00000000"
+}
+
+priv fn draw_live_hud(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    fps_ema: f64,
+    frame_ms: f64,
+    p99_ms: f64,
+    frame_idx: u64,
+    vsync: bool,
+    paused: bool,
+    depth_blur: bool,
+    elf_status: str,
+    entry_pc: u32,
+    entry_toc: u32,
+    nid_count: u64,
+    audio_frames: u64,
+) {
+    let w = fb.width.to_i32()
+    let h = fb.height.to_i32()
+    let c_bar = ps3_rsx_backend.UiColor.rgba(0.05f32, 0.08f32, 0.15f32, 0.90f32)
+    let c_accent = ps3_rsx_backend.ui_electric_blue(0.95f32)
+    let c_green = ps3_rsx_backend.UiColor.rgba(0.24f32, 0.96f32, 0.60f32, 1.0f32)
+    let c_white = ps3_rsx_backend.UiColor.rgba(0.92f32, 0.96f32, 1.0f32, 1.0f32)
+    let c_dim = ps3_rsx_backend.UiColor.rgba(0.65f32, 0.78f32, 0.92f32, 1.0f32)
+
+    // Top bar with large live FPS display
+    ps3_rsx_backend.ui_fill_rect(mut fb, 0i32, 0i32, w, 46i32, c_bar)
+    ps3_rsx_backend.ui_fill_rect(mut fb, 0i32, 46i32, w, 2i32, c_accent)
+
+    let fps_s = fmt_fixed1(fps_ema)
+    let ms_s = fmt_fixed1(frame_ms)
+    let p99_s = fmt_fixed1(p99_ms)
+    let mode_s = if paused { "PAUSED" } else if vsync { "VSYNC" } else { "UNCAPPED" }
+
+    ps3_rsx_backend.ui_draw_text(mut fb, "INFAMOUS (PURE BLOOD)", 14i32, 14i32, 2u32, c_white)
+
+    let fps_label = "FPS: $fps_s"
+    let fps_w = ps3_rsx_backend.ui_measure_text(fps_label, 3u32).to_i32()
+    ps3_rsx_backend.ui_draw_text(mut fb, fps_label, w - fps_w - 16i32, 12i32, 3u32, c_green)
+
+    let stats_line = "$ms_s MS  |  P99 $p99_s MS  |  #$frame_idx  |  $mode_s"
+    let stats_w = ps3_rsx_backend.ui_measure_text(stats_line, 2u32).to_i32()
+    ps3_rsx_backend.ui_draw_text(mut fb, stats_line, w - fps_w - stats_w - 38i32, 16i32, 2u32, c_dim)
+
+    // Bottom-right PS3 telemetry box
+    let bx = w - 306i32
+    let by = h - 166i32
+    ps3_rsx_backend.ui_fill_rect(mut fb, bx, by, 294i32, 126i32, c_bar)
+    ps3_rsx_backend.ui_fill_rect(mut fb, bx, by, 294i32, 2i32, c_accent)
+    ps3_rsx_backend.ui_draw_text(mut fb, "PS3 RUNTIME TELEMETRY", bx + 10i32, by + 10i32, 2u32, c_accent)
+    ps3_rsx_backend.ui_draw_text(mut fb, "ELF:   $elf_status", bx + 10i32, by + 32i32, 1u32, c_white)
+    ps3_rsx_backend.ui_draw_text(mut fb, "ENTRY: ${fmt_hex32(entry_pc)}  TOC: ${fmt_hex32(entry_toc)}", bx + 10i32, by + 46i32, 1u32, c_dim)
+    ps3_rsx_backend.ui_draw_text(mut fb, "PPU:   ${infamous_recompiled.lifted_ppu_count()} NATIVE BLOOD FUNCS", bx + 10i32, by + 60i32, 1u32, c_dim)
+    ps3_rsx_backend.ui_draw_text(mut fb, "SPU:   ${infamous_recompiled.lifted_spu_count()} FUNCS (9 ELFS)", bx + 10i32, by + 74i32, 1u32, c_dim)
+    ps3_rsx_backend.ui_draw_text(mut fb, "NIDS:  $nid_count VERIFIED  |  AUDIO: $audio_frames", bx + 10i32, by + 88i32, 1u32, c_dim)
+    let blur_s = if depth_blur { "SMOOTH" } else { "OFF" }
+    ps3_rsx_backend.ui_draw_text(mut fb, "OS: ${ps3_core.target_name()}  |  DEPTH BLUR: $blur_s", bx + 10i32, by + 102i32, 1u32, c_dim)
+
+    // Bottom hotkeys bar
+    ps3_rsx_backend.ui_fill_rect(mut fb, 0i32, h - 28i32, w, 28i32, c_bar)
+    ps3_rsx_backend.ui_draw_text(
+        mut fb,
+        "[F10] TRAINER   [V/U] VSYNC/UNCAP   [SPACE] PAUSE   [G] GOD   [E] ENERGY   [B] BLUR   [ESC] QUIT",
+        14i32,
+        h - 19i32,
+        1u32,
+        c_dim,
+    )
+}
+
+pub fn run_gui(elf_path: str, start_uncapped: bool, max_frames: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, Sdl3 } {
+    if !Sdl3.init(SDL_INIT_VIDEO) {
+        write_stdout("error: SDL_Init(SDL_INIT_VIDEO) failed\n")
+        return 2u8
+    }
+    defer Sdl3.quit()
+
+    let win = Sdl3.create_window(c"inFamous (Pure Blood Edition)", 1280i32, 720i32, SDL_WINDOW_RESIZABLE)
+    if win == 0u64 {
+        write_stdout("error: SDL_CreateWindow failed\n")
+        return 2u8
+    }
+    defer Sdl3.destroy_window(win)
+
+    let ren = Sdl3.create_renderer(win, .None)
+    if ren == 0u64 {
+        write_stdout("error: SDL_CreateRenderer failed\n")
+        return 2u8
+    }
+    defer Sdl3.destroy_renderer(ren)
+
+    let vsync = !start_uncapped
+    let _ = Sdl3.set_render_vsync(ren, if vsync { 1i32 } else { 0i32 })
+
+    let fb_w: u32 = 960u32
+    let fb_h: u32 = 540u32
+    let tex = Sdl3.create_texture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, fb_w.to_i32(), fb_h.to_i32())
+    if tex == 0u64 {
+        write_stdout("error: SDL_CreateTexture failed\n")
+        return 2u8
+    }
+    defer Sdl3.destroy_texture(tex)
+
+    let host = FullPs3Host.new(".", fb_w, fb_h)
+    let elf_status: str = "DEMO MODE (NO ELF)"
+    let resolved_elf = if elf_path.len() > 0u64 {
+        elf_path.clone()
+    } else {
+        "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf"
+    }
+    let elf_bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(resolved_elf)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if elf_bytes_opt is .Some(bytes) {
+        match host.load_elf_bytes(bytes.view_of()) {
+            .Ok(_) => {
+                let _ = host.step_ppu(64u64)
+                elf_status = "BCES00220 LOADED"
+            }
+            .Err(_) => {
+                elf_status = "ELF LOAD ERROR"
+            }
+        }
+    }
+
+    let _ = host.audio.init()
+    let aparam = ps3_hle_audio.AudioPortParam { n_channel: 2u64, n_block: 8u64, attr: 0u64, level: 1.0f32 }
+    let _ = host.audio.port_open_param(mut host.vm, aparam)
+    let _ = host.audio.port_start(0u32)
+
+    let tracker = ps3_platform.FrameTimeTracker.new()
+    let ev_buf: [u8; 128] = [0u8; 128]
+    let running = true
+    let paused = false
+    let depth_blur = false
+    let frame_idx: u64 = 0u64
+    let last_ns = std.perf.now_ns()
+    let last_title_ns = last_ns
+    let fps_ema: f64 = 60.0f64
+    let frame_ms: f64 = 16.6f64
+    let p99_ms: f64 = 16.6f64
+
+    while running {
+        while Sdl3.poll_event(mut ev_buf) {
+            let ev_type = ps3_core.read_le_u32(ev_buf, 0u64)
+            if ev_type == SDL_EVENT_QUIT {
+                running = false
+            } else if ev_type == SDL_EVENT_KEY_DOWN {
+                let sc = ps3_core.read_le_u32(ev_buf, 24u64)
+                if sc == SDL_SCANCODE_ESCAPE {
+                    running = false
+                } else if sc == SDL_SCANCODE_SPACE {
+                    paused = !paused
+                } else if sc == SDL_SCANCODE_F10 {
+                    host.overlay.toggle_trainer((frame_idx + 1u64) * 16u64)
+                } else if sc == SDL_SCANCODE_V || sc == SDL_SCANCODE_U {
+                    vsync = !vsync
+                    let _ = Sdl3.set_render_vsync(ren, if vsync { 1i32 } else { 0i32 })
+                } else if sc == SDL_SCANCODE_G {
+                    host.overlay.trainer.god_mode = !host.overlay.trainer.god_mode
+                } else if sc == SDL_SCANCODE_E {
+                    host.overlay.trainer.infinite_energy = !host.overlay.trainer.infinite_energy
+                } else if sc == SDL_SCANCODE_B {
+                    depth_blur = !depth_blur
+                }
+            }
+        }
+        if !running { break }
+
+        let now_ns = std.perf.now_ns()
+        if frame_idx > 0u64 && now_ns > last_ns {
+            let dt_ns = now_ns - last_ns
+            let dt_sec = dt_ns.to_f64() / 1_000_000_000.0f64
+            frame_ms = dt_ns.to_f64() / 1_000_000.0f64
+            let inst_fps = if dt_sec > 0.00001f64 { 1.0f64 / dt_sec } else { 0.0f64 }
+            fps_ema = fps_ema * 0.88f64 + inst_fps * 0.12f64
+            tracker.record_ns(dt_ns)
+            p99_ms = tracker.p99_ns().to_f64() / 1_000_000.0f64
+            host.overlay.tick_fps(1u64, dt_sec)
+        }
+        last_ns = now_ns
+
+        if !paused {
+            host.render_demo_frame(frame_idx)
+            if depth_blur {
+                let bcfg = ps3_rsx_backend.DepthBlurConfig.powered_default()
+                host.fb.apply_depth_blur(bcfg)
+            }
+            let _ = host.audio.mix_block(mut host.vm)
+            frame_idx = frame_idx + 1u64
+        }
+
+        draw_live_hud(
+            mut host.fb,
+            fps_ema,
+            frame_ms,
+            p99_ms,
+            frame_idx,
+            vsync,
+            paused,
+            depth_blur,
+            elf_status,
+            host.elf_entry_pc,
+            host.elf_entry_toc,
+            host.nids.db.len(),
+            host.audio.ring.available_frames(),
+        )
+
+        if now_ns - last_title_ns >= 250_000_000u64 {
+            last_title_ns = now_ns
+            let title_str = "inFamous (Pure Blood)  |  ${fmt_fixed1(fps_ema)} FPS  |  ${fmt_fixed1(frame_ms)} ms"
+            provide { std.mem.Arena } {
+                let ctitle = try { std.ffi.CStr.from_str(title_str)? } catch { std.Malformed { .. } => c"inFamous (Pure Blood)" }
+                let _ = Sdl3.set_window_title(win, ctitle)
+            }
+        }
+
+        let pitch = (fb_w * 4u32).to_i32()
+        let _ = Sdl3.update_texture(tex, .None, host.fb.color.view_of(), pitch)
+        let _ = Sdl3.render_clear(ren)
+        let _ = Sdl3.render_texture(ren, tex, .None, .None)
+        let _ = Sdl3.render_present(ren)
+
+        if max_frames > 0u64 && frame_idx >= max_frames {
+            break
+        }
+    }
+    0u8
+}

@@ -1,0 +1,269 @@
+namespace infamous_installer.payload
+
+// Self-extracting setup payload format (IFPAYLD1), matching installer/src/payload.rs byte-for-byte:
+//   <exe> <entries...> <u64 LE entries length> <u64 LE file count> "IFPAYLD1"
+//   entry = <u32 LE path length> <path, utf-8, forward slashes> <u64 LE data length> <data>
+
+pub const MAGIC: str = "IFPAYLD1"
+
+pub struct PayloadItem {
+    pub path: str
+    pub src: str
+}
+
+@derive(Copy, Eq)
+pub struct TrailerInfo {
+    pub start: u64
+    pub len: u64
+    pub count: u64
+}
+
+pub struct Payload {
+    pub exe: str
+    pub start: u64
+    pub len: u64
+    pub count: u64
+}
+
+priv fn has_magic_at(data: [u8], at: u64) -> bool {
+    if at + 8 > data.len() {
+        return false
+    }
+    for i in 0u64..8 {
+        if data[at + i] != MAGIC.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn find_trailer(data: [u8]) -> Option<TrailerInfo> {
+    if data.len() < 24 {
+        return .None
+    }
+    if !has_magic_at(data, data.len() - 8) {
+        return .None
+    }
+    let t = data.len() - 24
+    let len = ps3_core.read_le_u64(data, t)
+    let count = ps3_core.read_le_u64(data, t + 8)
+    let t64 = t
+    if len > t64 {
+        return .None
+    }
+    .Some(TrailerInfo { start: t64 - len, len, count })
+}
+
+priv fn validate_rel_path(rel: str) -> bool {
+    if rel.len() == 0 {
+        return false
+    }
+    if rel.contains(":") || rel.contains("\\") {
+        return false
+    }
+    let parts = std.text.split(rel, "/")
+    for i in 0u64..parts.len() {
+        let s = parts[i]
+        if s.len() == 0 || s == "." || s == ".." {
+            return false
+        }
+    }
+    true
+}
+
+pub fn write_payload(stub_path: str, items: Vec<PayloadItem>, out_path: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let exe = infamous_installer.util.read_bytes(stub_path)?
+    if find_trailer(exe.view_of()) is .Some(_) {
+        fail infamous_installer.util.err("$stub_path already carries a payload; use a freshly built setup executable")
+    }
+    let buf = std.bytes.Bytes.with_capacity(exe.len() + 64)
+    buf.push_bytes(exe.view_of())
+    let entries_len: u64 = 0
+    for i in 0u64..items.len() {
+        let rel = items[i].path
+        if !validate_rel_path(rel) {
+            fail infamous_installer.util.err("invalid payload path '$rel'")
+        }
+        let data = infamous_installer.util.read_bytes(items[i].src)?
+        buf.push_u32_le(rel.len().to_u32())
+        buf.push_str(rel)
+        buf.push_u64_le(data.len())
+        buf.push_bytes(data.view_of())
+        entries_len += 4 + rel.len() + 8 + data.len()
+    }
+    buf.push_u64_le(entries_len)
+    buf.push_u64_le(items.len())
+    buf.push_str(MAGIC)
+    infamous_installer.util.write_file(out_path, buf.view_of())?
+    buf.len()
+}
+
+pub fn Payload.open(exe_path: str) -> Option<Payload> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let .Some(size) = infamous_installer.util.file_size(exe_path) else {
+        fail infamous_installer.util.err("opening $exe_path: file not found")
+    }
+    if size < 24 {
+        return .None
+    }
+    let fd = std.sys.Fs.open(exe_path, .Read) catch {
+        e => fail infamous_installer.util.err("opening $exe_path: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let tail = std.bytes.Bytes.with_capacity(24)
+    let got = std.sys.Fs.read_at(fd, size - 24, 24, mut tail) catch {
+        e => fail infamous_installer.util.err("reading $exe_path: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    if got < 24 {
+        return .None
+    }
+    let tv = tail.view_of()
+    if !has_magic_at(tv, 16) {
+        return .None
+    }
+    let len = ps3_core.read_le_u64(tv, 0)
+    let count = ps3_core.read_le_u64(tv, 8)
+    if len > size - 24 {
+        fail infamous_installer.util.err("damaged payload")
+    }
+    .Some(Payload { exe: exe_path.clone(), start: size - 24 - len, len, count })
+}
+
+pub fn Payload.bytes(p: Payload) -> u64 {
+    p.len
+}
+
+pub fn Payload.names(p: Payload) -> Vec<str> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let fd = std.sys.Fs.open(p.exe, .Read) catch {
+        e => fail infamous_installer.util.err("opening ${p.exe}: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let out: Vec<str> = []
+    let pos = p.start
+    let end = p.start + p.len
+    while pos < end {
+        let l4 = std.bytes.Bytes.with_capacity(4)
+        let n4 = std.sys.Fs.read_at(fd, pos, 4, mut l4) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        if n4 < 4 {
+            fail infamous_installer.util.err("damaged payload")
+        }
+        let pl = ps3_core.read_le_u32(l4.view_of(), 0).to_u64()
+        if pl == 0 || pl > 4096 || pos + 4 + pl + 8 > end {
+            fail infamous_installer.util.err("damaged payload")
+        }
+        let pb = std.bytes.Bytes.with_capacity(pl)
+        let _ = std.sys.Fs.read_at(fd, pos + 4, pl, mut pb) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let l8 = std.bytes.Bytes.with_capacity(8)
+        let _ = std.sys.Fs.read_at(fd, pos + 4 + pl, 8, mut l8) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let sz = ps3_core.read_le_u64(l8.view_of(), 0)
+        if pos + 4 + pl + 8 + sz > end {
+            fail infamous_installer.util.err("damaged payload")
+        }
+        out.push(pb.into_str_lossy())
+        pos += 4 + pl + 8 + sz
+    }
+    out
+}
+
+pub fn Payload.read(p: Payload, want: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let fd = std.sys.Fs.open(p.exe, .Read) catch {
+        e => fail infamous_installer.util.err("opening ${p.exe}: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let pos = p.start
+    let end = p.start + p.len
+    while pos < end {
+        let l4 = std.bytes.Bytes.with_capacity(4)
+        let _ = std.sys.Fs.read_at(fd, pos, 4, mut l4) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let pl = ps3_core.read_le_u32(l4.view_of(), 0).to_u64()
+        if pl == 0 || pl > 4096 || pos + 4 + pl + 8 > end {
+            fail infamous_installer.util.err("damaged payload")
+        }
+        let pb = std.bytes.Bytes.with_capacity(pl)
+        let _ = std.sys.Fs.read_at(fd, pos + 4, pl, mut pb) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let l8 = std.bytes.Bytes.with_capacity(8)
+        let _ = std.sys.Fs.read_at(fd, pos + 4 + pl, 8, mut l8) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let sz = ps3_core.read_le_u64(l8.view_of(), 0)
+        if pos + 4 + pl + 8 + sz > end {
+            fail infamous_installer.util.err("damaged payload")
+        }
+        let name = pb.into_str_lossy()
+        if name == want {
+            let d = std.bytes.Bytes.with_capacity(sz)
+            if sz > 0 {
+                let got = std.sys.Fs.read_at(fd, pos + 4 + pl + 8, sz, mut d) catch {
+                    e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+                }
+                if got < sz {
+                    fail infamous_installer.util.err("damaged payload ($name is truncated)")
+                }
+            }
+            return .Some(d.into_vec())
+        }
+        pos += 4 + pl + 8 + sz
+    }
+    .None
+}
+
+pub fn Payload.extract(p: Payload, dest_dir: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let fd = std.sys.Fs.open(p.exe, .Read) catch {
+        e => fail infamous_installer.util.err("opening ${p.exe}: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let pos = p.start
+    let end = p.start + p.len
+    let count: u64 = 0
+    while pos < end {
+        let l4 = std.bytes.Bytes.with_capacity(4)
+        let _ = std.sys.Fs.read_at(fd, pos, 4, mut l4) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let pl = ps3_core.read_le_u32(l4.view_of(), 0).to_u64()
+        if pl == 0 || pl > 4096 || pos + 4 + pl + 8 > end {
+            fail infamous_installer.util.err("damaged payload (path length $pl)")
+        }
+        let pb = std.bytes.Bytes.with_capacity(pl)
+        let _ = std.sys.Fs.read_at(fd, pos + 4, pl, mut pb) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let rel = pb.to_str() catch {
+            std.Malformed => fail infamous_installer.util.err("damaged payload (path)")
+        }
+        if !validate_rel_path(rel) {
+            fail infamous_installer.util.err("damaged payload (bad path $rel)")
+        }
+        let l8 = std.bytes.Bytes.with_capacity(8)
+        let _ = std.sys.Fs.read_at(fd, pos + 4 + pl, 8, mut l8) catch {
+            e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+        }
+        let sz = ps3_core.read_le_u64(l8.view_of(), 0)
+        if pos + 4 + pl + 8 + sz > end {
+            fail infamous_installer.util.err("damaged payload ($rel is truncated)")
+        }
+        let d = std.bytes.Bytes.with_capacity(sz)
+        if sz > 0 {
+            let got = std.sys.Fs.read_at(fd, pos + 4 + pl + 8, sz, mut d) catch {
+                e => fail infamous_installer.util.err("reading payload: ${infamous_installer.util.io_err_msg(e)}")
+            }
+            if got < sz {
+                fail infamous_installer.util.err("damaged payload ($rel is truncated)")
+            }
+        }
+        let dst = infamous_installer.util.join_slash(dest_dir, rel)
+        infamous_installer.util.write_file(dst, d.view_of())?
+        pos += 4 + pl + 8 + sz
+        count += 1
+    }
+    count
+}

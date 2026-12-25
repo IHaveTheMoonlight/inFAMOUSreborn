@@ -1,0 +1,922 @@
+namespace ps3_spu
+
+// ============================================================================
+// SPU Runtime Companion State, Coherency Tracker, Channels & MFC DMA Engine
+// ============================================================================
+
+pub struct SpuRuntimeState {
+    pub tag_completed: u32
+    pub queue_count: u32
+    pub resv_line: [u8; 128]
+    pub list_stall_mask: u32
+    pub list_stall_stat: u32
+    pub list_stall_elem_lsa: [u32; 32]
+    pub list_stall_remaining: [u32; 32]
+    pub list_stall_dest_lsa: [u32; 32]
+    pub list_stall_ea_hi: [u32; 32]
+    pub list_stall_cmd: [u32; 32]
+    pub pending_evt: [u32; 3]
+    pub pending_evt_valid: bool
+    pub dec_armed: bool
+    pub now_ns: u64
+    pub xfloat: bool
+    pub policy_mode: bool
+    pub steps_executed: u64
+    pub last_pc: u32
+    pub dma_get_count: u64
+    pub dma_put_count: u64
+    pub dma_get_bytes: u64
+    pub dma_put_bytes: u64
+    pub dma_list_count: u64
+    pub dma_atomic_count: u64
+    pub lr_events_raised: u64
+    pub parked: bool
+    pub last_error: i32
+}
+
+pub fn SpuRuntimeState.new() -> SpuRuntimeState {
+    SpuRuntimeState {
+        tag_completed: 0xFFFFFFFFu32,
+        queue_count: 0u32,
+        resv_line: [0u8; 128],
+        list_stall_mask: 0u32,
+        list_stall_stat: 0u32,
+        list_stall_elem_lsa: [0u32; 32],
+        list_stall_remaining: [0u32; 32],
+        list_stall_dest_lsa: [0u32; 32],
+        list_stall_ea_hi: [0u32; 32],
+        list_stall_cmd: [0u32; 32],
+        pending_evt: [0u32; 3],
+        pending_evt_valid: false,
+        dec_armed: false,
+        now_ns: 0u64,
+        xfloat: true,
+        policy_mode: false,
+        steps_executed: 0u64,
+        last_pc: 0u32,
+        dma_get_count: 0u64,
+        dma_put_count: 0u64,
+        dma_get_bytes: 0u64,
+        dma_put_bytes: 0u64,
+        dma_list_count: 0u64,
+        dma_atomic_count: 0u64,
+        lr_events_raised: 0u64,
+        parked: false,
+        last_error: ps3_core.CELL_OK,
+    }
+}
+
+pub fn spu_set_pending_event(mut rt: SpuRuntimeState, d1: u32, d2: u32, d3: u32) {
+    rt.pending_evt[0] = d1
+    rt.pending_evt[1] = d2
+    rt.pending_evt[2] = d3
+    rt.pending_evt_valid = true
+}
+
+pub fn spu_clear_pending_event(mut rt: SpuRuntimeState) {
+    rt.pending_evt_valid = false
+}
+
+@overflow(wrap)
+pub fn spu_dec_advance(mut rt: SpuRuntimeState, elapsed_ns: u64) {
+    rt.now_ns = rt.now_ns + elapsed_ns
+}
+
+// ============================================================================
+// PPU <-> SPU Lock-Line Coherency Tracker (port of spu_coherency.c)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SpuReservationEntry {
+    pub spu_id: u32
+    pub ea: u32
+    pub active: bool
+}
+
+pub struct SpuCoherencyTracker {
+    pub reserved_lines: Set<u32>
+    pub holders: Vec<SpuReservationEntry>
+    pub lr_raise_count: u64
+}
+
+pub fn SpuCoherencyTracker.new() -> SpuCoherencyTracker {
+    SpuCoherencyTracker {
+        reserved_lines: Set.new(),
+        holders: [],
+        lr_raise_count: 0u64,
+    }
+}
+
+@overflow(wrap)
+pub fn SpuCoherencyTracker.reserve(mut coh: SpuCoherencyTracker, spu_id: u32, ea: u32) {
+    let line = ea & 0xFFFFFF80u32
+    let _ = coh.reserved_lines.insert(line)
+    for i in 0u64..coh.holders.len() {
+        if coh.holders[i].spu_id == spu_id {
+            coh.holders[i] = SpuReservationEntry { spu_id, ea: line, active: true }
+            return
+        }
+    }
+    coh.holders.push(SpuReservationEntry { spu_id, ea: line, active: true })
+}
+
+pub fn SpuCoherencyTracker.release(mut coh: SpuCoherencyTracker, spu_id: u32) {
+    for i in 0u64..coh.holders.len() {
+        if coh.holders[i].spu_id == spu_id {
+            let e = coh.holders[i]
+            coh.holders[i] = SpuReservationEntry { spu_id: e.spu_id, ea: e.ea, active: false }
+            return
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn SpuCoherencyTracker.is_reserved(coh: SpuCoherencyTracker, addr: u32) -> bool {
+    coh.reserved_lines.contains(addr & 0xFFFFFF80u32)
+}
+
+// Returns every SPU ID whose active reservation covers `ea` (excluding `except_spu_id` when >= 0).
+@overflow(wrap)
+pub fn SpuCoherencyTracker.notify_write(
+    mut coh: SpuCoherencyTracker,
+    ea: u32,
+    except_spu_id: i32,
+) -> Vec<u32> {
+    let line = ea & 0xFFFFFF80u32
+    let notified = []
+    if !coh.reserved_lines.contains(line) {
+        return notified
+    }
+    for i in 0u64..coh.holders.len() {
+        let e = coh.holders[i]
+        if !e.active { continue }
+        if except_spu_id >= 0i32 && e.spu_id == except_spu_id.to_u32() { continue }
+        if e.ea == line {
+            coh.holders[i] = SpuReservationEntry { spu_id: e.spu_id, ea: e.ea, active: false }
+            notified.push(e.spu_id)
+            coh.lr_raise_count = coh.lr_raise_count + 1u64
+        }
+    }
+    notified
+}
+
+pub fn SpuCoherencyTracker.unregister(mut coh: SpuCoherencyTracker, spu_id: u32) {
+    coh.release(spu_id)
+}
+
+// ============================================================================
+// MFC Command Classification
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn mfc_is_get(cmd: u32) -> bool {
+    (cmd & 0x40u32) != 0u32
+}
+
+@inline
+@overflow(wrap)
+pub fn mfc_is_put(cmd: u32) -> bool {
+    (cmd & 0x20u32) != 0u32 && !mfc_is_get(cmd)
+}
+
+@inline
+@overflow(wrap)
+pub fn mfc_is_list(cmd: u32) -> bool {
+    (cmd & 0x04u32) != 0u32
+}
+
+@inline
+@overflow(wrap)
+pub fn mfc_is_barrier(cmd: u32) -> bool {
+    (cmd & 0x01u32) != 0u32
+}
+
+@inline
+@overflow(wrap)
+pub fn mfc_is_fence(cmd: u32) -> bool {
+    (cmd & 0x02u32) != 0u32
+}
+
+@inline
+@overflow(wrap)
+pub fn mfc_is_atomic(cmd: u32) -> bool {
+    cmd == ps3_cpu_state.MFC_GETLLAR_CMD ||
+    cmd == ps3_cpu_state.MFC_PUTLLC_CMD ||
+    cmd == ps3_cpu_state.MFC_PUTLLUC_CMD ||
+    cmd == ps3_cpu_state.MFC_PUTQLLUC_CMD
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_channel_is_mfc(ch: u32) -> bool {
+    ch == ps3_cpu_state.MFC_WR_MS_SYNC_REQ ||
+    ch == ps3_cpu_state.MFC_RD_TAG_MASK ||
+    (ch >= ps3_cpu_state.MFC_LSA && ch <= ps3_cpu_state.MFC_RD_ATOMIC_STAT)
+}
+
+// ============================================================================
+// Guest Memory Range Safety & SIMD Bulk Transfer Helpers
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn bulk_copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, size: u64) {
+    let i: u64 = 0u64
+    while i + 64u64 <= size {
+        let v0 = std.simd.u8x16.load(src, src_off + i)
+        let v1 = std.simd.u8x16.load(src, src_off + i + 16u64)
+        let v2 = std.simd.u8x16.load(src, src_off + i + 32u64)
+        let v3 = std.simd.u8x16.load(src, src_off + i + 48u64)
+        std.simd.u8x16.store(v0, mut dst, dst_off + i)
+        std.simd.u8x16.store(v1, mut dst, dst_off + i + 16u64)
+        std.simd.u8x16.store(v2, mut dst, dst_off + i + 32u64)
+        std.simd.u8x16.store(v3, mut dst, dst_off + i + 48u64)
+        i = i + 64u64
+    }
+    while i + 16u64 <= size {
+        let v = std.simd.u8x16.load(src, src_off + i)
+        std.simd.u8x16.store(v, mut dst, dst_off + i)
+        i = i + 16u64
+    }
+    while i < size {
+        dst[dst_off + i] = src[src_off + i]
+        i = i + 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
+    let v0 = std.simd.u8x16.load(src, src_off)
+    let v1 = std.simd.u8x16.load(src, src_off + 16u64)
+    let v2 = std.simd.u8x16.load(src, src_off + 32u64)
+    let v3 = std.simd.u8x16.load(src, src_off + 48u64)
+    let v4 = std.simd.u8x16.load(src, src_off + 64u64)
+    let v5 = std.simd.u8x16.load(src, src_off + 80u64)
+    let v6 = std.simd.u8x16.load(src, src_off + 96u64)
+    let v7 = std.simd.u8x16.load(src, src_off + 112u64)
+    std.simd.u8x16.store(v0, mut dst, dst_off)
+    std.simd.u8x16.store(v1, mut dst, dst_off + 16u64)
+    std.simd.u8x16.store(v2, mut dst, dst_off + 32u64)
+    std.simd.u8x16.store(v3, mut dst, dst_off + 48u64)
+    std.simd.u8x16.store(v4, mut dst, dst_off + 64u64)
+    std.simd.u8x16.store(v5, mut dst, dst_off + 80u64)
+    std.simd.u8x16.store(v6, mut dst, dst_off + 96u64)
+    std.simd.u8x16.store(v7, mut dst, dst_off + 112u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_line_128_dual(
+    mut ls: [u8],
+    ls_off: u64,
+    mut snap: [u8],
+    src: [u8],
+    src_off: u64,
+) {
+    let v0 = std.simd.u8x16.load(src, src_off)
+    let v1 = std.simd.u8x16.load(src, src_off + 16u64)
+    let v2 = std.simd.u8x16.load(src, src_off + 32u64)
+    let v3 = std.simd.u8x16.load(src, src_off + 48u64)
+    let v4 = std.simd.u8x16.load(src, src_off + 64u64)
+    let v5 = std.simd.u8x16.load(src, src_off + 80u64)
+    let v6 = std.simd.u8x16.load(src, src_off + 96u64)
+    let v7 = std.simd.u8x16.load(src, src_off + 112u64)
+    std.simd.u8x16.store(v0, mut ls, ls_off)
+    std.simd.u8x16.store(v1, mut ls, ls_off + 16u64)
+    std.simd.u8x16.store(v2, mut ls, ls_off + 32u64)
+    std.simd.u8x16.store(v3, mut ls, ls_off + 48u64)
+    std.simd.u8x16.store(v4, mut ls, ls_off + 64u64)
+    std.simd.u8x16.store(v5, mut ls, ls_off + 80u64)
+    std.simd.u8x16.store(v6, mut ls, ls_off + 96u64)
+    std.simd.u8x16.store(v7, mut ls, ls_off + 112u64)
+    std.simd.u8x16.store(v0, mut snap, 0u64)
+    std.simd.u8x16.store(v1, mut snap, 16u64)
+    std.simd.u8x16.store(v2, mut snap, 32u64)
+    std.simd.u8x16.store(v3, mut snap, 48u64)
+    std.simd.u8x16.store(v4, mut snap, 64u64)
+    std.simd.u8x16.store(v5, mut snap, 80u64)
+    std.simd.u8x16.store(v6, mut snap, 96u64)
+    std.simd.u8x16.store(v7, mut snap, 112u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn zero_line_128(mut dst: [u8], dst_off: u64) {
+    let z = std.simd.u8x16.splat(0u8)
+    std.simd.u8x16.store(z, mut dst, dst_off)
+    std.simd.u8x16.store(z, mut dst, dst_off + 16u64)
+    std.simd.u8x16.store(z, mut dst, dst_off + 32u64)
+    std.simd.u8x16.store(z, mut dst, dst_off + 48u64)
+    std.simd.u8x16.store(z, mut dst, dst_off + 64u64)
+    std.simd.u8x16.store(z, mut dst, dst_off + 80u64)
+    std.simd.u8x16.store(z, mut dst, dst_off + 96u64)
+    std.simd.u8x16.store(z, mut dst, dst_off + 112u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn line_128_eq_chunk(chunk: [u8], chunk_off: u64, snap: [u8]) -> bool {
+    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off) == std.simd.u32x4.load(snap, 0u64)) { return false }
+    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 16u64) == std.simd.u32x4.load(snap, 16u64)) { return false }
+    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 32u64) == std.simd.u32x4.load(snap, 32u64)) { return false }
+    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 48u64) == std.simd.u32x4.load(snap, 48u64)) { return false }
+    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 64u64) == std.simd.u32x4.load(snap, 64u64)) { return false }
+    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 80u64) == std.simd.u32x4.load(snap, 80u64)) { return false }
+    if !std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 96u64) == std.simd.u32x4.load(snap, 96u64)) { return false }
+    std.simd.boolx4.all(std.simd.u32x4.load(chunk, chunk_off + 112u64) == std.simd.u32x4.load(snap, 112u64))
+}
+
+@inline
+@overflow(wrap)
+priv fn invalidate_vm_reservation_range(mut vm: ps3_vm.GuestVm, ea: u32, size: u32) {
+    if vm.reservation_valid {
+        let res_line = vm.reservation_addr & 0xFFFFFF80u32
+        let first_line = ea & 0xFFFFFF80u32
+        let last_line = (ea + size - 1u32) & 0xFFFFFF80u32
+        if res_line >= first_line && res_line <= last_line {
+            vm.reservation_valid = false
+            vm.reservation_epoch = vm.reservation_epoch + 1u64
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn mfc_ea_range_mapped(vm: ps3_vm.GuestVm, ea: u32, size: u32) -> bool {
+    if size == 0u32 { return false }
+    if ea.to_u64() + size.to_u64() > 0x100000000u64 { return false }
+    let last = ea + size - 1u32
+    let p0 = ea >> 16u32
+    let p1 = last >> 16u32
+    for p in p0..=p1 {
+        if !vm.is_mapped(p << 16u32) {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8; 128]) -> bool {
+    let chunk_off = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if chunk_off + 128u64 <= ps3_vm.VM_CHUNK_SIZE {
+        let slot = vm.page_dir[(ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if slot >= 0i32 {
+            let chunk = vm.chunks[slot.to_u64()].view_of()
+            return line_128_eq_chunk(chunk, chunk_off, snap)
+        }
+    }
+    for i in 0u64..128u64 {
+        if vm.read_u8(ea + i.to_u32()) != snap[i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mfc_do_transfer(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    lsa_in: u32,
+    ea: u32,
+    size: u32,
+    cmd: u32,
+) -> i32 {
+    if size == 0u32 || size > MFC_MAX_DMA_SIZE {
+        return 0i32
+    }
+    if size >= 16u32 && (size & 15u32) != 0u32 {
+        return 0i32
+    }
+    if ((lsa_in ^ ea) & 15u32) != 0u32 {
+        return 0i32
+    }
+    if mfc_is_put(cmd) && ea < ps3_vm.VM_MAIN_MEM_BASE {
+        return 0i32
+    }
+
+    let lsa = lsa_in & ps3_cpu_state.SPU_LS_MASK
+    let ls_base = lsa.to_u64()
+    let sz = size.to_u64()
+    if ls_base + sz > ps3_cpu_state.SPU_LS_SIZE {
+        return -1i32
+    }
+
+    // Fast path: entire DMA fits inside one 64 KB GuestVm chunk and does not wrap LS.
+    let chunk_off = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if chunk_off + sz <= ps3_vm.VM_CHUNK_SIZE {
+        let slot = vm.page_dir[(ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if slot < 0i32 {
+            rt.last_error = ps3_core.CELL_EFAULT
+            return -1i32
+        }
+        let slot_idx = slot.to_u64()
+        if mfc_is_get(cmd) {
+            let src = vm.chunks[slot_idx].view_of()
+            let dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+            bulk_copy_bytes(mut dst, ls_base, src, chunk_off, sz)
+            rt.dma_get_count = rt.dma_get_count + 1u64
+            rt.dma_get_bytes = rt.dma_get_bytes + sz
+        } else if mfc_is_put(cmd) {
+            let src = spu.ls.view_of()
+            let dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+            bulk_copy_bytes(mut dst, chunk_off, src, ls_base, sz)
+            invalidate_vm_reservation_range(mut vm, ea, size)
+            rt.dma_put_count = rt.dma_put_count + 1u64
+            rt.dma_put_bytes = rt.dma_put_bytes + sz
+        }
+        return 0i32
+    }
+
+    // Fallback: cross-64KB-chunk boundary transfer.
+    if !mfc_ea_range_mapped(vm, ea, size) {
+        rt.last_error = ps3_core.CELL_EFAULT
+        return -1i32
+    }
+
+    if mfc_is_get(cmd) {
+        for i in 0u64..sz {
+            spu.ls[ls_base + i] = vm.read_u8(ea + i.to_u32())
+        }
+        rt.dma_get_count = rt.dma_get_count + 1u64
+        rt.dma_get_bytes = rt.dma_get_bytes + sz
+    } else if mfc_is_put(cmd) {
+        for i in 0u64..sz {
+            vm.write_u8(ea + i.to_u32(), spu.ls[ls_base + i])
+        }
+        rt.dma_put_count = rt.dma_put_count + 1u64
+        rt.dma_put_bytes = rt.dma_put_bytes + sz
+    }
+    0i32
+}
+
+// ============================================================================
+// Atomic Lock-Line Commands (GETLLAR / PUTLLC / PUTLLUC / PUTQLLUC)
+// ============================================================================
+
+@overflow(wrap)
+priv fn mfc_execute_atomic(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    cmd: u32,
+) -> bool {
+    if !mfc_is_atomic(cmd) { return false }
+    let ea = spu.mfc_eal & 0xFFFFFF80u32
+    let lsa = (spu.mfc_lsa & 0x3FF80u32).to_u64()
+    rt.dma_atomic_count = rt.dma_atomic_count + 1u64
+
+    // 128-byte aligned ea always resides entirely inside one 64 KB chunk.
+    let slot = vm.page_dir[(ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+    if slot < 0i32 {
+        if cmd == ps3_cpu_state.MFC_GETLLAR_CMD {
+            let ls_dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+            zero_line_128(mut ls_dst, lsa)
+            zero_line_128(mut rt.resv_line, 0u64)
+            spu.reserve_valid = false
+            spu.mfc_atomic_stat = MFC_ATOMIC_STAT_GETLLAR_OK
+        } else {
+            spu.reserve_valid = false
+            spu.mfc_atomic_stat = MFC_ATOMIC_STAT_PUTLLC_FAIL
+        }
+        rt.last_error = ps3_core.CELL_EFAULT
+        return true
+    }
+
+    let slot_idx = slot.to_u64()
+    let chunk_off = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+
+    if cmd == ps3_cpu_state.MFC_GETLLAR_CMD {
+        // Single consistent snapshot: 8x u8x16 load from chunk, store to LS + resv_line.
+        let chunk_src = vm.chunks[slot_idx].view_of()
+        let ls_dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+        copy_line_128_dual(mut ls_dst, lsa, mut rt.resv_line, chunk_src, chunk_off)
+        spu.reserve_ea = ea
+        spu.reserve_valid = true
+        spu.reserve_epoch = vm.reserve_line(ea)
+        spu.mfc_atomic_stat = MFC_ATOMIC_STAT_GETLLAR_OK
+        return true
+    }
+
+    if cmd == ps3_cpu_state.MFC_PUTLLC_CMD {
+        let vm_ok = vm.reservation_valid && vm.reservation_addr == ea && vm.reservation_epoch == spu.reserve_epoch
+        let bytes_ok = line_128_eq_chunk(vm.chunks[slot_idx].view_of(), chunk_off, rt.resv_line)
+        if spu.reserve_valid && spu.reserve_ea == ea && vm_ok && bytes_ok {
+            // Word-wise changed-word commit directly into the VM chunk (port of spu_putllc_commit)
+            let ls_view = spu.ls.view_of()
+            let chunk_dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+            let changed = false
+            for w in 0u64..32u64 {
+                let off = w * 4u64
+                let ls_off = lsa + off
+                let new_w = ps3_core.read_be_u32(ls_view, ls_off)
+                let old_w = ps3_core.read_be_u32(rt.resv_line, off)
+                if new_w != old_w {
+                    ps3_core.write_be_u32(mut chunk_dst, chunk_off + off, new_w)
+                    changed = true
+                }
+            }
+            if changed && vm.reservation_valid && (vm.reservation_addr & 0xFFFFFF80u32) == ea {
+                vm.reservation_epoch = vm.reservation_epoch + 1u64
+            }
+            vm.reservation_valid = false
+            spu.reserve_valid = false
+            spu.mfc_atomic_stat = MFC_ATOMIC_STAT_PUTLLC_OK
+        } else {
+            if spu.reserve_valid && spu.reserve_ea == ea && !bytes_ok {
+                spu.event_status = spu.event_status | SPU_EVENT_LR
+                rt.lr_events_raised = rt.lr_events_raised + 1u64
+            }
+            spu.reserve_valid = false
+            spu.mfc_atomic_stat = MFC_ATOMIC_STAT_PUTLLC_FAIL
+        }
+        return true
+    }
+
+    // MFC_PUTLLUC_CMD / MFC_PUTQLLUC_CMD: unconditional 128-byte store via 8x u8x16
+    let ls_src = spu.ls.view_of()
+    let chunk_dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+    copy_line_128(mut chunk_dst, chunk_off, ls_src, lsa)
+    if vm.reservation_valid && (vm.reservation_addr & 0xFFFFFF80u32) == ea {
+        vm.reservation_epoch = vm.reservation_epoch + 1u64
+    }
+    vm.reservation_valid = false
+    spu.reserve_valid = false
+    spu.mfc_atomic_stat = MFC_ATOMIC_STAT_PUTLLUC_OK
+    true
+}
+
+// ============================================================================
+// DMA List Runner & Stall-and-Notify Resume
+// ============================================================================
+
+@overflow(wrap)
+priv fn mfc_run_list(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    elem_lsa_start: u32,
+    num_left: u32,
+    dest_lsa_start: u32,
+    ea_hi: u32,
+    base_cmd: u32,
+    tag: u32,
+) -> i32 {
+    let dest_lsa = dest_lsa_start
+    for i in 0u32..num_left {
+        let el = (elem_lsa_start + i * 8u32) & ps3_cpu_state.SPU_LS_MASK
+        let size_and_flags = spu.ls_read_u32(el)
+        let eal = spu.ls_read_u32(el + 4u32)
+        let xfer_size = size_and_flags & 0x7FFFu32
+        let stall_notify = (size_and_flags >> 31u32) != 0u32
+
+        if xfer_size > 0u32 {
+            let transfer_lsa = (dest_lsa & 0xFFFFFFF0u32) | (eal & 0xFu32)
+            let rc = mfc_do_transfer(mut spu, mut rt, mut vm, transfer_lsa, eal, xfer_size, base_cmd)
+            if rc != 0i32 {
+                return rc
+            }
+            dest_lsa = (dest_lsa & 0xFFFFFFF0u32) + ((xfer_size + 15u32) & 0xFFFFFFF0u32)
+        }
+
+        if stall_notify {
+            let t = tag & 0x1Fu32
+            let ti = t.to_u64()
+            let tbit = 1u32 << t
+            rt.list_stall_elem_lsa[ti] = (el + 8u32) & ps3_cpu_state.SPU_LS_MASK
+            rt.list_stall_remaining[ti] = num_left - i - 1u32
+            rt.list_stall_dest_lsa[ti] = dest_lsa
+            rt.list_stall_ea_hi[ti] = ea_hi
+            rt.list_stall_cmd[ti] = base_cmd
+            rt.list_stall_mask = rt.list_stall_mask | tbit
+            rt.list_stall_stat = rt.list_stall_stat | tbit
+            spu.event_status = spu.event_status | SPU_EVENT_SN
+            return 0i32
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+pub fn mfc_list_stall_ack(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    tag: u32,
+) -> i32 {
+    let t = tag & 0x1Fu32
+    let ti = t.to_u64()
+    let tbit = 1u32 << t
+    if (rt.list_stall_mask & tbit) == 0u32 {
+        return 0i32
+    }
+    rt.list_stall_mask = rt.list_stall_mask & (tbit ^ 0xFFFFFFFFu32)
+    let elem_lsa = rt.list_stall_elem_lsa[ti]
+    let num_left = rt.list_stall_remaining[ti]
+    let dest_lsa = rt.list_stall_dest_lsa[ti]
+    let ea_hi = rt.list_stall_ea_hi[ti]
+    let base_cmd = rt.list_stall_cmd[ti]
+    let rc = mfc_run_list(mut spu, mut rt, mut vm, elem_lsa, num_left, dest_lsa, ea_hi, base_cmd, t)
+    if (rt.list_stall_mask & tbit) == 0u32 {
+        rt.tag_completed = rt.tag_completed | tbit
+    }
+    rc
+}
+
+// ============================================================================
+// Primary MFC Command Execution Entry Point
+// ============================================================================
+
+@overflow(wrap)
+pub fn mfc_execute_cmd(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    cmd: u32,
+) -> i32 {
+    if mfc_execute_atomic(mut spu, mut rt, mut vm, cmd) {
+        return if spu.mfc_atomic_stat == MFC_ATOMIC_STAT_PUTLLC_FAIL && rt.last_error == ps3_core.CELL_EFAULT {
+            -1i32
+        } else {
+            0i32
+        }
+    }
+
+    let tag = spu.mfc_tag & 0x1Fu32
+    let tbit = 1u32 << tag
+    let lsa = spu.mfc_lsa & ps3_cpu_state.SPU_LS_MASK
+    let eah = spu.mfc_eah
+    let eal = spu.mfc_eal
+    let size = spu.mfc_size
+
+    rt.tag_completed = rt.tag_completed & (tbit ^ 0xFFFFFFFFu32)
+
+    if cmd == ps3_cpu_state.MFC_BARRIER_CMD ||
+       cmd == ps3_cpu_state.MFC_EIEIO_CMD ||
+       cmd == ps3_cpu_state.MFC_SYNC_CMD {
+        rt.tag_completed = rt.tag_completed | tbit
+        return 0i32
+    }
+
+    if cmd == ps3_cpu_state.MFC_SNDSIG_CMD {
+        if mfc_ea_range_mapped(vm, eal, 4u32) {
+            vm.write_u32(eal, spu.ls_read_u32(lsa))
+        }
+        rt.tag_completed = rt.tag_completed | tbit
+        return 0i32
+    }
+
+    let rc: i32 = 0i32
+    if mfc_is_list(cmd) {
+        rt.dma_list_count = rt.dma_list_count + 1u64
+        let list_lsa = eal & ps3_cpu_state.SPU_LS_MASK
+        let num_elems = size / 8u32
+        let base_cmd = cmd & (0x04u32 ^ 0xFFFFFFFFu32)
+        rc = mfc_run_list(mut spu, mut rt, mut vm, list_lsa, num_elems, lsa, eah, base_cmd, tag)
+    } else {
+        rc = mfc_do_transfer(mut spu, mut rt, mut vm, lsa, eal, size, cmd)
+    }
+
+    if (rt.list_stall_mask & tbit) == 0u32 {
+        rt.tag_completed = rt.tag_completed | tbit
+    }
+    rc
+}
+
+// ============================================================================
+// Lost-Reservation Poll (raises SPU_EVENT_LR on external write to reserved line)
+// ============================================================================
+
+@overflow(wrap)
+pub fn spu_poll_reservation_lost(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    vm: ps3_vm.GuestVm,
+) {
+    if !spu.reserve_valid { return }
+    let ea = spu.reserve_ea
+    if !mfc_ea_range_mapped(vm, ea, 128u32) { return }
+    let vm_lost = !vm.reservation_valid || vm.reservation_addr != ea || vm.reservation_epoch != spu.reserve_epoch
+    let bytes_changed = !mfc_line_matches_snapshot(vm, ea, rt.resv_line)
+    if vm_lost || bytes_changed {
+        spu.reserve_valid = false
+        spu.event_status = spu.event_status | SPU_EVENT_LR
+        rt.lr_events_raised = rt.lr_events_raised + 1u64
+    }
+}
+
+// ============================================================================
+// External Host <-> SPU Mailbox & Signal Helpers
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn spu_in_mbox_push(mut spu: ps3_cpu_state.SpuContext, val: u32) -> bool {
+    spu.ch_in_mbox.push(val)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_out_mbox_pop(mut spu: ps3_cpu_state.SpuContext) -> Option<u32> {
+    spu.ch_out_mbox.pop()
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_out_intr_mbox_pop(mut spu: ps3_cpu_state.SpuContext) -> Option<u32> {
+    spu.ch_out_intr_mbox.pop()
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_sig_push(mut spu: ps3_cpu_state.SpuContext, which: u32, val: u32) -> bool {
+    if which == 0u32 {
+        spu.ch_sig_notify1.push(val)
+    } else {
+        spu.ch_sig_notify2.push(val)
+    }
+}
+
+// ============================================================================
+// SPU Channel Write / Read / Count (spu_wrch, spu_rdch, spu_rchcnt)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn spu_wrch_at(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    channel: u32,
+    value: ps3_core.U128,
+    now_ns: u64,
+) {
+    let v = value.w0
+    if spu_channel_is_mfc(channel) {
+        match channel {
+            16u32 => { spu.mfc_lsa = v }
+            17u32 => { spu.mfc_eah = v }
+            18u32 => { spu.mfc_eal = v }
+            19u32 => { spu.mfc_size = v }
+            20u32 => { spu.mfc_tag = v & 0x1Fu32 }
+            21u32 => { let _ = mfc_execute_cmd(mut spu, mut rt, mut vm, v) }
+            22u32 => { spu.mfc_tag_mask = v }
+            23u32 => {
+                spu.mfc_tag_stat = rt.tag_completed & spu.mfc_tag_mask
+                if v != 0u32 && (spu.event_mask & SPU_EVENT_TG) != 0u32 {
+                    spu.event_status = spu.event_status | SPU_EVENT_TG
+                }
+            }
+            26u32 => { let _ = mfc_list_stall_ack(mut spu, mut rt, mut vm, v) }
+            _ => {}
+        }
+        return
+    }
+
+    match channel {
+        1u32 => { spu.event_mask = v }
+        2u32 => { spu.event_status = spu.event_status & (v ^ 0xFFFFFFFFu32) }
+        7u32 => {
+            spu.decrementer = v
+            spu.dec_base_ns = now_ns
+            rt.dec_armed = true
+        }
+        14u32 => { spu.srr0 = v }
+        28u32 => { let _ = spu.ch_out_mbox.push(v) }
+        30u32 => { let _ = spu.ch_out_intr_mbox.push(v) }
+        _ => {}
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_wrch(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    mut vm: ps3_vm.GuestVm,
+    channel: u32,
+    value: ps3_core.U128,
+) {
+    spu_wrch_at(mut spu, mut rt, mut vm, channel, value, rt.now_ns)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_rdch_at(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    vm: ps3_vm.GuestVm,
+    channel: u32,
+    now_ns: u64,
+) -> ps3_core.U128 {
+    if spu_channel_is_mfc(channel) {
+        let mv: u32 = match channel {
+            12u32 => spu.mfc_tag_mask,
+            24u32 => spu.mfc_tag_stat,
+            25u32 => {
+                let m = rt.list_stall_stat
+                rt.list_stall_stat = 0u32
+                m
+            }
+            27u32 => spu.mfc_atomic_stat,
+            _ => 0u32,
+        }
+        return spu_pref_u32(mv)
+    }
+
+    let v: u32 = match channel {
+        0u32 => {
+            spu_poll_reservation_lost(mut spu, mut rt, vm)
+            spu.event_status
+        }
+        3u32 => spu.ch_sig_notify1.pop() ?? 0u32,
+        4u32 => spu.ch_sig_notify2.pop() ?? 0u32,
+        8u32 => {
+            if !rt.dec_armed {
+                spu.dec_base_ns = now_ns
+                rt.dec_armed = true
+            }
+            let elapsed = if now_ns >= spu.dec_base_ns { now_ns - spu.dec_base_ns } else { 0u64 }
+            // Cell timebase: 79.8 MHz / 1 GHz = 798 / 10000 ticks per ns
+            let ticks = ((elapsed * 798u64) / 10000u64).to_u32()
+            spu.decrementer - ticks
+        }
+        11u32 => spu.event_mask,
+        13u32 => if spu.status == ps3_cpu_state.SPU_STATUS_RUNNING { 1u32 } else { 0u32 },
+        15u32 => spu.srr0,
+        29u32 => {
+            if spu.rcv_evt_n > 0u32 {
+                let idx = (spu.rcv_evt_i & 3u32).to_u64()
+                let ev = spu.rcv_evt[idx]
+                spu.rcv_evt_i = spu.rcv_evt_i + 1u32
+                spu.rcv_evt_n = spu.rcv_evt_n - 1u32
+                ev
+            } else {
+                spu.ch_in_mbox.pop() ?? 0u32
+            }
+        }
+        _ => 0u32,
+    }
+    spu_pref_u32(v)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_rdch(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    vm: ps3_vm.GuestVm,
+    channel: u32,
+) -> ps3_core.U128 {
+    spu_rdch_at(mut spu, mut rt, vm, channel, rt.now_ns)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_rchcnt(
+    mut spu: ps3_cpu_state.SpuContext,
+    mut rt: SpuRuntimeState,
+    vm: ps3_vm.GuestVm,
+    channel: u32,
+) -> u32 {
+    match channel {
+        0u32 => {
+            spu_poll_reservation_lost(mut spu, mut rt, vm)
+            if (spu.event_status & spu.event_mask) != 0u32 { 1u32 } else { 0u32 }
+        }
+        3u32 => spu.ch_sig_notify1.count,
+        4u32 => spu.ch_sig_notify2.count,
+        21u32 => if rt.queue_count >= MFC_QUEUE_DEPTH { 0u32 } else { MFC_QUEUE_DEPTH - rt.queue_count },
+        24u32 => 1u32,
+        25u32 => if rt.list_stall_stat != 0u32 { 1u32 } else { 0u32 },
+        28u32 => if spu.ch_out_mbox.count >= SPU_MBOX_DEPTH { 0u32 } else { SPU_MBOX_DEPTH - spu.ch_out_mbox.count },
+        29u32 => {
+            let total = spu.rcv_evt_n + spu.ch_in_mbox.count
+            if spu.park_on_empty_inmbox && total == 0u32 {
+                rt.parked = true
+            }
+            total
+        }
+        30u32 => if spu.ch_out_intr_mbox.count >= SPU_INTR_MBOX_DEPTH { 0u32 } else { SPU_INTR_MBOX_DEPTH - spu.ch_out_intr_mbox.count },
+        _ => 1u32,
+    }
+}
+
+// Architectural SPU fence & stop/halt hooks called directly by lifted Blood SPU code
+pub fn spu_arch_fence() {
+    std.sync.fence(std.sync.Ordering.SeqCst)
+}
+
+pub fn spu_stop(mut spu: ps3_cpu_state.SpuContext, code: u32) {
+    spu.stop_code = code & 0x3FFFu32
+    spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+}
+
+pub fn spu_halt(mut spu: ps3_cpu_state.SpuContext) {
+    spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_HALT
+}

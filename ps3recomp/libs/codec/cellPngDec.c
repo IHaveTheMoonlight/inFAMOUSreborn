@@ -11,6 +11,7 @@
 
 #include "cellPngDec.h"
 #include "cellFs.h"
+#include "ps3emu/blood_hybrid.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -301,6 +302,30 @@ s32 cellPngDecReadHeader(CellPngDecMainHandle mainHandle,
     if (pngdec_load_source(sub) < 0)
         return CELL_PNGDEC_ERROR_OPEN_FILE;
 
+    /* Native Blood v5 PNG header parser (ps3_hle_codec, Module #16, zero shims) */
+    {
+        u32 bw = 0, bh = 0, bct = 0, bbd = 0;
+        if (blood_hybrid_png_decode_info(sub->src_data, sub->src_size, &bw, &bh, &bct, &bbd)) {
+            sub->info.imageWidth = bw;
+            sub->info.imageHeight = bh;
+            sub->info.bitDepth = bbd ? bbd : 8u;
+            sub->info.interlaceMethod = 0;
+            sub->info.chunkInformation = 0;
+            switch (bct) {
+                case 0: sub->info.colorSpace = CELL_PNGDEC_GRAYSCALE;       sub->info.numComponents = 1; break;
+                case 2: sub->info.colorSpace = CELL_PNGDEC_RGB;             sub->info.numComponents = 3; break;
+                case 3: sub->info.colorSpace = CELL_PNGDEC_PALETTE;         sub->info.numComponents = 1; break;
+                case 4: sub->info.colorSpace = CELL_PNGDEC_GRAYSCALE_ALPHA; sub->info.numComponents = 2; break;
+                case 6: sub->info.colorSpace = CELL_PNGDEC_RGBA;            sub->info.numComponents = 4; break;
+                default: sub->info.colorSpace = CELL_PNGDEC_RGBA;           sub->info.numComponents = 4; break;
+            }
+            printf("[cellPngDec]   %ux%u, %u components (Native Blood)\n", bw, bh, sub->info.numComponents);
+            sub->header_read = 1;
+            pngdec_write_info(info_addr, &sub->info);
+            return CELL_OK;
+        }
+    }
+
 #if PNGDEC_HAS_STB
     {
         int w, h, comp;
@@ -455,6 +480,47 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
     PngDecSubState* sub = &s_png_sub[subHandle];
     if (!sub->header_read || !sub->param_set)
         return CELL_PNGDEC_ERROR_SEQ;
+
+    /* Native Blood v5 PNG decoder (ps3_hle_codec, Module #16, zero shims) */
+    if (blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) && sub->info.imageWidth > 0 && sub->info.imageHeight > 0) {
+        u32 desired_comp;
+        switch (sub->in_param.outputColorSpace) {
+            case CELL_PNGDEC_COLOR_SPACE_GRAYSCALE: desired_comp = 1; break;
+            case CELL_PNGDEC_COLOR_SPACE_RGB:       desired_comp = 3; break;
+            case CELL_PNGDEC_COLOR_SPACE_RGBA:      desired_comp = 4; break;
+            case CELL_PNGDEC_COLOR_SPACE_ARGB:      desired_comp = 4; break;
+            default:                                 desired_comp = 4; break;
+        }
+        u64 total_cap = (u64)sub->info.imageWidth * (u64)sub->info.imageHeight * (u64)desired_comp;
+        if (total_cap > 0 && total_cap <= (64ULL * 1024ULL * 1024ULL)) {
+            u8* pixels = (u8*)malloc((size_t)total_cap);
+            if (pixels) {
+                u32 bw = 0, bh = 0;
+                if (blood_hybrid_png_decode_rgba(sub->src_data, sub->src_size, desired_comp,
+                                                 pixels, (u32)total_cap, &bw, &bh)) {
+                    u32 row_bytes = bw * desired_comp;
+                    if (sub->in_param.outputColorSpace == CELL_PNGDEC_COLOR_SPACE_ARGB && desired_comp == 4) {
+                        u32 total_bytes = row_bytes * bh;
+                        for (u32 i = 0; i < total_bytes; i += 4) {
+                            u8 r = pixels[i+0], g = pixels[i+1], b = pixels[i+2], a = pixels[i+3];
+                            pixels[i+0] = a; pixels[i+1] = r; pixels[i+2] = g; pixels[i+3] = b;
+                        }
+                    }
+                    u64 dst_pitch = dataCtrlParam_addr ? vm_read64(dataCtrlParam_addr + 0) : 0;
+                    if (dst_pitch < row_bytes) dst_pitch = row_bytes;
+                    for (u32 y = 0; y < bh; y++)
+                        memcpy(vm_base + data_addr + (u64)y * dst_pitch,
+                               pixels + (u64)y * row_bytes, row_bytes);
+                    free(pixels);
+                    printf("[cellPngDec]   decoded %ux%u -> guest 0x%08X (Native Blood)\n", bw, bh, data_addr);
+                    pngdec_write_outinfo(dataOutInfo_addr, CELL_PNGDEC_DEC_STATUS_FINISH);
+                    return CELL_OK;
+                }
+                free(pixels);
+                blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "png_decode");
+            }
+        }
+    }
 
 #if PNGDEC_HAS_STB
     {

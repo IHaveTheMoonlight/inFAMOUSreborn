@@ -1,0 +1,65 @@
+namespace ps3_spu
+
+// ============================================================================
+// Cell SPU Runtime Package Constants
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// SPU External Event Bits
+pub const SPU_EVENT_TG: u32 = 0x1u32      // MFC tag-group status update
+pub const SPU_EVENT_SN: u32 = 0x2u32      // MFC DMA list stall-and-notify
+pub const SPU_EVENT_LR: u32 = 0x400u32    // MFC lock-line reservation lost
+
+// MFC Queue / Limits / Tag Update Modes
+pub const MFC_QUEUE_DEPTH: u32 = 16u32
+pub const MFC_MAX_DMA_SIZE: u32 = 0x4000u32
+pub const MFC_ATOMIC_LINE: u64 = 128u64
+
+pub const MFC_TAG_UPDATE_IMMEDIATE: u32 = 0u32
+pub const MFC_TAG_UPDATE_ANY: u32 = 1u32
+pub const MFC_TAG_UPDATE_ALL: u32 = 2u32
+
+// MFC_RdAtomicStat completion codes
+pub const MFC_ATOMIC_STAT_PUTLLC_OK: u32 = 0u32
+pub const MFC_ATOMIC_STAT_PUTLLC_FAIL: u32 = 1u32
+pub const MFC_ATOMIC_STAT_PUTLLUC_OK: u32 = 2u32
+pub const MFC_ATOMIC_STAT_GETLLAR_OK: u32 = 4u32
+
+// Mailbox hardware depths (backing channel queues buffer up to 64 words)
+pub const SPU_MBOX_DEPTH: u32 = 1u32
+pub const SPU_INTR_MBOX_DEPTH: u32 = 1u32
+
+// SPURS policy-module reserved kernel service LS addresses
+pub const SPURS_PM_EXIT_TO_KERNEL_LS: u32 = 0x9C0u32
+pub const SPURS_PM_SELECT_WORKLOAD_LS: u32 = 0x9D0u32
+
+// Raw SPU MMIO window layout (0xE0000000 + n * 0x100000)
+pub const SPU_RAW_BASE: u32 = 0xE0000000u32
+pub const SPU_RAW_STRIDE: u32 = 0x00100000u32
+pub const SPU_RAW_COUNT: u32 = 6u32
+pub const SPU_RAW_SPAN: u32 = 0x00600000u32
+pub const SPU_RAW_PROB_OFF: u32 = 0x00040000u32
+
+pub const SPU_RAW_MFC_LSA: u32 = 0x43004u32
+pub const SPU_RAW_MFC_EAH: u32 = 0x43008u32
+pub const SPU_RAW_MFC_EAL: u32 = 0x4300Cu32
+pub const SPU_RAW_MFC_SIZE_TAG: u32 = 0x43010u32
+pub const SPU_RAW_MFC_CLASS_CMD: u32 = 0x43014u32
+pub const SPU_RAW_MFC_QSTATUS: u32 = 0x43104u32
+pub const SPU_RAW_PRXY_QUERYTYPE: u32 = 0x43204u32
+pub const SPU_RAW_PRXY_QUERYMASK: u32 = 0x4321Cu32
+pub const SPU_RAW_PRXY_TAGSTATUS: u32 = 0x4322Cu32
+pub const SPU_RAW_OUT_MBOX: u32 = 0x44004u32
+pub const SPU_RAW_IN_MBOX: u32 = 0x4400Cu32
+pub const SPU_RAW_MBOX_STATUS: u32 = 0x44014u32
+pub const SPU_RAW_RUNCNTL: u32 = 0x4401Cu32
+pub const SPU_RAW_STATUS: u32 = 0x44024u32
+pub const SPU_RAW_NPC: u32 = 0x44034u32
+pub const SPU_RAW_SIG_NOTIFY1: u32 = 0x5400Cu32
+pub const SPU_RAW_SIG_NOTIFY2: u32 = 0x5C00Cu32
+
+pub const SPU_RUNCNTL_STOP: u32 = 0u32
+pub const SPU_RUNCNTL_RUN: u32 = 1u32

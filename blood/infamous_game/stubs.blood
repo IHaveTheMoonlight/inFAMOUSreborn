@@ -1,0 +1,617 @@
+namespace infamous_game
+
+// ============================================================================
+// inFamous Game-Specific Stubs, PRX Module Hooks, Pause Menu & Anim LOD
+// Ported from infamous-recomp/stubs.cpp
+// ============================================================================
+
+// HLE NID override for _cellSpursLFQueuePushBody
+pub const NID_CELL_SPURS_LFQUEUE_PUSH_BODY: u32 = 0x8A85674Du32
+
+// v195 Native pause-menu hook fake addresses & script OIDs
+pub const PM_FN_SETTINGS: u32 = 0x00FF0000u32
+pub const PM_FN_QUIT: u32 = 0x00FF0010u32
+pub const PM_FN_TRIM: u32 = 0x00FF0020u32
+pub const PM_TOC: u32 = 0x0078BFC0u32
+pub const PM_OID_SETTINGS: u32 = 0x0002094Du32
+pub const PM_OID_QUIT: u32 = 0x00019F4Cu32
+pub const PM_OID_WATCH_MOVIES: u32 = 0x00019F4Au32
+pub const PM_OID_DEAD_DROPS: u32 = 0x00019F49u32
+pub const PM_OID_SAVED_DATA: u32 = 0x00019F4Du32
+pub const PM_ANCHOR_DEFAULT_EA: u32 = 0x4222AA84u32
+pub const PM_WILDCARD: u32 = 0xFFFFFFFFu32
+
+pub const PM_ANCHOR_W: [u32; 9] = [
+    0x01040400u32, 0x00019F4Cu32, 0x70000000u32,
+    0x3A0B0000u32, 0x43000014u32, 0x38000000u32,
+    0x00000000u32, 0x0077C170u32, 0x4200012Cu32,
+]
+
+pub const PM_CMDS8: [u32; 8] = [
+    0x19F46u32, 0x19F47u32, 0x19F48u32, 0x19F4Au32,
+    0x19F49u32, 0x19F4Bu32, 0x19F4Cu32, 0x19F4Du32,
+]
+
+// Movie texture pool offset
+pub const MOVIE_OFF_POOL: u32 = 0x4Cu32
+
+// Animation LOD constants (stubs.cpp v216 / v219)
+pub const ANIM_KICK_LR: u32 = 0x00028554u32
+pub const OFF_ANIM_JOB: u32 = 0x684u32
+pub const OFF_ANIM_KICKED: u32 = 0x694u32
+pub const EA_COLE_POS_VEC: u32 = 0x00915430u32
+pub const EA_COLE_ENTITY_PTR: u32 = 0x00915444u32
+pub const ABX_ANIM_LOD_BIT: i32 = 0x00800000
+pub const ANIM_LOD_TABLE_SIZE: u64 = 8192u64
+
+@derive(Eq)
+pub struct HleOverride {
+    pub nid: u32
+    pub name: str
+    pub enabled: bool
+}
+
+@derive(Eq)
+pub struct NativeHook {
+    pub addr: u32
+    pub name: str
+}
+
+pub struct StubRegistry {
+    pub hle_overrides: Vec<HleOverride>
+    pub native_hooks: Vec<NativeHook>
+    pub uiov_request: i32
+    pub pause_menu_built_ms: u64
+    pub v237_lodf: f32
+    pub prx_installed: bool
+    pub trainer_installed: bool
+    pub lfqueue_push_calls: u64
+}
+
+pub fn StubRegistry.new() -> StubRegistry {
+    StubRegistry {
+        hle_overrides: [],
+        native_hooks: [],
+        uiov_request: 0,
+        pause_menu_built_ms: 0u64,
+        v237_lodf: 1.0f32,
+        prx_installed: false,
+        trainer_installed: false,
+        lfqueue_push_calls: 0u64,
+    }
+}
+
+pub fn StubRegistry.register_hle_override(mut reg: StubRegistry, nid: u32, name: str) {
+    reg.hle_overrides.push(HleOverride { nid, name: name.clone(), enabled: true })
+}
+
+pub fn StubRegistry.register_native_fn(mut reg: StubRegistry, addr: u32, name: str) {
+    reg.native_hooks.push(NativeHook { addr, name: name.clone() })
+}
+
+/// Exact port of ps3_load_prx_modules() from stubs.cpp.
+pub fn StubRegistry.install_prx_modules(mut reg: StubRegistry, cfg: GameConfig) {
+    reg.prx_installed = true
+    reg.register_hle_override(NID_CELL_SPURS_LFQUEUE_PUSH_BODY, "_cellSpursLFQueuePushBody")
+    if cfg.pause_native {
+        reg.register_native_fn(PM_FN_SETTINGS, "pm_native_settings")
+        reg.register_native_fn(PM_FN_QUIT, "pm_native_quit")
+        reg.register_native_fn(PM_FN_TRIM, "pm_native_trim")
+    }
+    if cfg.trainer {
+        reg.trainer_installed = true
+    }
+}
+
+pub fn StubRegistry.find_nid_name(reg: StubRegistry, nid: u32) -> Option<str> {
+    for i in 0u64..reg.hle_overrides.len() {
+        if reg.hle_overrides[i].nid == nid && reg.hle_overrides[i].enabled {
+            return .Some(reg.hle_overrides[i].name.clone())
+        }
+    }
+    .None
+}
+
+pub fn StubRegistry.has_native_fn(reg: StubRegistry, addr: u32) -> bool {
+    for i in 0u64..reg.native_hooks.len() {
+        if reg.native_hooks[i].addr == addr {
+            return true
+        }
+    }
+    false
+}
+
+/// Context override stub for _cellSpursLFQueuePushBody (NID 0x8A85674D).
+pub fn StubRegistry.cell_spurs_lfqueue_push_body(
+    mut reg: StubRegistry,
+    mut ctx: ps3_cpu_state.PpuContext,
+) -> i32 {
+    reg.lfqueue_push_calls = reg.lfqueue_push_calls + 1u64
+    let queue_ea = ctx.gpr[3].to_u32()
+    if queue_ea == 0u32 {
+        ctx.set_ret_i32(ps3_core.CELL_EINVAL)
+        return ps3_core.CELL_EINVAL
+    }
+    ctx.set_ret_i32(ps3_core.CELL_OK)
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// v195 Native Pause Menu Handlers & Script Patcher
+// ============================================================================
+
+pub fn StubRegistry.pm_native_settings(mut reg: StubRegistry, mut ctx: ps3_cpu_state.PpuContext) {
+    reg.uiov_request = 1
+    ctx.set_ret(0u64)
+}
+
+pub fn StubRegistry.pm_native_quit(mut reg: StubRegistry, mut ctx: ps3_cpu_state.PpuContext) {
+    reg.uiov_request = 2
+    ctx.set_ret(0u64)
+}
+
+/// Exact port of pm_native_trim(): trims lOidCmd down to <= 7 rows, dropping
+/// Watch Movies (0x19F4A), then Dead Drops (0x19F49), then Saved Data (0x19F4D).
+@overflow(wrap)
+pub fn StubRegistry.pm_native_trim(
+    mut reg: StubRegistry,
+    mut vm: ps3_vm.GuestVm,
+    mut ctx: ps3_cpu_state.PpuContext,
+    now_ms: u64,
+) -> u32 {
+    reg.pause_menu_built_ms = now_ms
+    let args = ctx.gpr[4].to_u32()
+    let h = if args != 0u32 { vm.read_u32(args) } else { 0u32 }
+    ctx.set_ret(0u64)
+    if h < 0x10000u32 || h >= 0xC0000000u32 { return 0u32 }
+    let data = vm.read_u32(h)
+    let n0 = vm.read_u32(h + 4u32)
+    if data < 0x10000u32 || data >= 0xC0000000u32 || n0 > 32u32 { return n0 }
+    let v: [u32; 32] = [0u32; 32]
+    let n = n0
+    for i in 0u32..n {
+        v[i.to_u64()] = vm.read_u32(data + 4u32 * i)
+    }
+    let drop_oids: [u32; 3] = [PM_OID_WATCH_MOVIES, PM_OID_DEAD_DROPS, PM_OID_SAVED_DATA]
+    for d in 0u64..3u64 {
+        if n <= 7u32 { break }
+        for i in 0u32..n {
+            if v[i.to_u64()] == drop_oids[d] {
+                for j in i..(n - 1u32) {
+                    v[j.to_u64()] = v[(j + 1u32).to_u64()]
+                }
+                n = n - 1u32
+                break
+            }
+        }
+    }
+    if n > 7u32 { n = 7u32 }
+    if n != n0 {
+        for i in 0u32..n {
+            vm.write_u32(data + 4u32 * i, v[i.to_u64()])
+        }
+        vm.write_u32(h + 4u32, n)
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn pm_match_words(vm: ps3_vm.GuestVm, ea: u32, words: [u32]) -> bool {
+    for i in 0u64..words.len() {
+        let expect = words[i]
+        if expect != PM_WILDCARD && vm.read_u32(ea + (4u64 * i).to_u32()) != expect {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn pm_write_words(mut vm: ps3_vm.GuestVm, ea: u32, words: [u32]) {
+    for i in 0u64..words.len() {
+        vm.write_u32(ea + (4u64 * i).to_u32(), words[i])
+    }
+}
+
+/// Exact port of pm_patch_script(uint32_t A): verifies every retail word site
+/// before patching the pause-menu bytecode to add Settings and Quit Game.
+@overflow(wrap)
+pub fn pm_patch_script(mut vm: ps3_vm.GuestVm, anchor_ea: u32) -> bool {
+    let anchor: [u32; 9] = PM_ANCHOR_W
+    if !pm_match_words(vm, anchor_ea, anchor) {
+        return false
+    }
+    let ondef: [u32; 8] = [
+        0x4200001Cu32, 0x3B040000u32, 0x1C040004u32, 0x00000000u32,
+        0xA2040005u32, PM_WILDCARD, 0x3A040000u32, 0x40080000u32,
+    ]
+    let avq: [u32; 13] = [
+        0x01040400u32, 0x00019F4Cu32, 0x70000000u32, 0x3A0B0000u32,
+        0x4300002Cu32, 0x3B010000u32, 0x3B070000u32, 0x38041001u32,
+        0x00000000u32, PM_WILDCARD, 0x01040400u32, 0x00000002u32,
+        0x70000000u32,
+    ]
+    let avd: [u32; 9] = [
+        0x01040400u32, 0x00018BDCu32, 0x70000000u32, 0x3A0B0000u32,
+        0x4300000Cu32, 0x02010000u32, 0x42000008u32, 0x02000000u32,
+        0x40080100u32,
+    ]
+    let bld: [u32; 24] = [
+        0x3B040000u32, 0x3B040000u32, 0x1C040004u32, 0x00000014u32,
+        0x22000401u32, 0x96000000u32, 0x3A040000u32, 0x0C040000u32,
+        0x00000018u32, 0x3B010000u32, 0x3B070000u32, 0x1C040004u32,
+        0x00000018u32, 0x01040400u32, 0x00000000u32, 0x6E000000u32,
+        0x3A0B0000u32, 0x9F000000u32, 0x00C700C7u32, 0x000C0018u32,
+        0x00000000u32, PM_WILDCARD, 0x3A010000u32, 0x01040400u32,
+    ]
+    let as2: [u32; 20] = [
+        0x3B010000u32, 0x3B070000u32, 0x1C040004u32, 0x00000024u32,
+        0x3B040000u32, 0x3B040000u32, 0x1C040104u32, 0x00000054u32,
+        0x22000401u32, 0x96000000u32, 0x3A040000u32, 0x6C000000u32,
+        0x3A0B0000u32, 0x9F000000u32, 0x01F701F7u32, 0x0014003Du32,
+        0x00000000u32, PM_WILDCARD, 0x3A010000u32, 0x3B010000u32,
+    ]
+    let cmds8: [u32; 8] = PM_CMDS8
+
+    let a_ondef = anchor_ea + 0x130u32
+    let a_avq = anchor_ea + 0x690u32
+    let a_avd = anchor_ea + 0x728u32
+    let a_bld = anchor_ea + 0x85Cu32
+    let a_as2 = anchor_ea + 0x16B4u32
+    let a_hdr = anchor_ea + 0x707Cu32
+    let old_arr = vm.read_u32(a_hdr)
+
+    if !pm_match_words(vm, a_ondef, ondef) { return false }
+    if !pm_match_words(vm, a_avq, avq) { return false }
+    if !pm_match_words(vm, a_avd, avd) { return false }
+    if !pm_match_words(vm, a_bld, bld) { return false }
+    if !pm_match_words(vm, a_as2, as2) { return false }
+    if vm.read_u32(a_hdr + 4u32) != 8u32 || vm.read_u32(a_hdr + 8u32) != 7u32 || old_arr < 0x10000u32 {
+        return false
+    }
+    if !pm_match_words(vm, old_arr, cmds8) { return false }
+
+    let arr = a_as2 + 4u32
+    let opd_s = a_as2 + 0x28u32
+    let opd_q = a_as2 + 0x30u32
+    let opd_t = a_as2 + 0x38u32
+    let space: [u32; 19] = [
+        0x4200004Cu32,
+        0x19F46u32, 0x19F47u32, 0x19F48u32, 0x19F4Au32, 0x19F49u32, 0x19F4Bu32, 0x19F4Du32,
+        PM_OID_SETTINGS, PM_OID_QUIT,
+        PM_FN_SETTINGS, PM_TOC,
+        PM_FN_QUIT, PM_TOC,
+        PM_FN_TRIM, PM_TOC,
+        0u32, 0u32, 0u32,
+    ]
+    pm_write_words(mut vm, a_as2, space)
+
+    let b2: [u32; 23] = [
+        0x3B040000u32, 0x1C040004u32, 0x00000014u32, 0x22000401u32,
+        0x38040000u32, 0x00000001u32, opd_t, 0x3A040000u32,
+        0x3B040000u32, 0x3B040000u32, 0x1C040004u32, 0x00000014u32,
+        0x22000401u32, 0x96000000u32, 0x3A040000u32, 0x0C040000u32,
+        0x00000018u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+    ]
+    pm_write_words(mut vm, a_bld, b2)
+
+    vm.write_u32(a_avd + 0x1Cu32, 0x02010000u32)
+    vm.write_u32(a_avq + 0x30u32, 0x71000000u32)
+    let od: [u32; 6] = [0x38000000u32, 0x00000000u32, opd_s, 0u32, 0u32, 0u32]
+    pm_write_words(mut vm, a_ondef + 4u32, od)
+    vm.write_u32(anchor_ea + 0x1Cu32, opd_q)
+    vm.write_u32(a_hdr + 4u32, 9u32)
+    vm.write_u32(a_hdr, arr)
+    true
+}
+
+/// Replaces `<key>\0<text>\0` with `new_text` when it fits inside the existing text slot.
+@overflow(wrap)
+pub fn pm_patch_lang_text(mut vm: ps3_vm.GuestVm, key_ea: u32, key: str, new_text: str) -> bool {
+    let klen = key.len()
+    for i in 0u64..klen {
+        if vm.read_u8(key_ea + i.to_u32()) != std.text.byte(key, i) {
+            return false
+        }
+    }
+    if vm.read_u8(key_ea + klen.to_u32()) != 0u8 {
+        return false
+    }
+    let text_ea = key_ea + (klen + 1u64).to_u32()
+    let old_len: u64 = 0u64
+    while old_len < 64u64 && vm.read_u8(text_ea + old_len.to_u32()) != 0u8 {
+        old_len = old_len + 1u64
+    }
+    let new_len = new_text.len()
+    if old_len == 0u64 || old_len >= 64u64 || new_len > old_len {
+        return false
+    }
+    let same = true
+    for i in 0u64..new_len {
+        if vm.read_u8(text_ea + i.to_u32()) != std.text.byte(new_text, i) {
+            same = false
+            break
+        }
+    }
+    if same && new_len == old_len {
+        return false
+    }
+    for i in 0u64..new_len {
+        vm.write_u8(text_ea + i.to_u32(), std.text.byte(new_text, i))
+    }
+    for i in new_len..old_len {
+        vm.write_u8(text_ea + i.to_u32(), 0u8)
+    }
+    true
+}
+
+// ============================================================================
+// Movie Texture Pool Race Guard (func_00185050)
+// ============================================================================
+
+pub fn infamous_movie_pool(vm: ps3_vm.GuestVm, player_ea: u32) -> u32 {
+    if player_ea == 0u32 { return 0u32 }
+    vm.read_u32(player_ea + MOVIE_OFF_POOL)
+}
+
+pub fn infamous_movie_pool_should_wait(vm: ps3_vm.GuestVm, player_ea: u32, waited_ms: u32, limit_ms: u32) -> bool {
+    if player_ea == 0u32 || limit_ms == 0u32 || waited_ms >= limit_ms {
+        return false
+    }
+    vm.read_u32(player_ea + MOVIE_OFF_POOL) == 0u32
+}
+
+// ============================================================================
+// v151 Streaming-Cell Readiness Probe (inf_cell_probe)
+// ============================================================================
+
+pub struct CellProbeState {
+    pub enabled: bool
+    pub waiting: [bool; 128]
+    pub first_ns: [u64; 128]
+    pub queries: u64
+    pub not_ready: u64
+    pub became_ready: u64
+    pub wait_sum_ms: f64
+    pub wait_max_ms: f64
+    pub last_g: u32
+}
+
+pub fn CellProbeState.new(enabled: bool) -> CellProbeState {
+    CellProbeState {
+        enabled,
+        waiting: [false; 128],
+        first_ns: [0u64; 128],
+        queries: 0u64,
+        not_ready: 0u64,
+        became_ready: 0u64,
+        wait_sum_ms: 0.0f64,
+        wait_max_ms: 0.0f64,
+        last_g: 0u32,
+    }
+}
+
+pub fn CellProbeState.record(mut cp: CellProbeState, g: u32, idx: i32, ready: bool, now_ns: u64) {
+    if !cp.enabled || idx < 0 || idx >= 128 { return }
+    let i = idx.to_u64()
+    cp.queries = cp.queries + 1u64
+    cp.last_g = g
+    if !ready {
+        cp.not_ready = cp.not_ready + 1u64
+        if !cp.waiting[i] {
+            cp.waiting[i] = true
+            cp.first_ns[i] = now_ns
+        }
+    } else if cp.waiting[i] {
+        cp.waiting[i] = false
+        cp.became_ready = cp.became_ready + 1u64
+        if now_ns >= cp.first_ns[i] {
+            let ms = (now_ns - cp.first_ns[i]).to_f64() / NS_PER_MS.to_f64()
+            cp.wait_sum_ms = cp.wait_sum_ms + ms
+            if ms > cp.wait_max_ms { cp.wait_max_ms = ms }
+        }
+    }
+}
+
+pub fn CellProbeState.waiting_count(cp: CellProbeState) -> u32 {
+    let n = 0u32
+    for i in 0u64..128u64 {
+        if cp.waiting[i] { n = n + 1u32 }
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn CellProbeState.ready_bit_count(cp: CellProbeState, vm: ps3_vm.GuestVm) -> u32 {
+    if cp.last_g == 0u32 { return 0u32 }
+    let bits = 0u32
+    for w in 0u32..4u32 {
+        bits = bits + std.u32.popcount(vm.read_u32(cp.last_g + 4u32 * w))
+    }
+    bits
+}
+
+// ============================================================================
+// v216 / v219 Animation LOD with Cole Guard
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct AnimLodEntry {
+    pub obj: u32
+    pub sz: u16
+    pub is_player: bool
+    pub chk_frame: u32
+}
+
+pub fn AnimLodEntry.empty() -> AnimLodEntry {
+    AnimLodEntry { obj: 0u32, sz: 0u16, is_player: false, chk_frame: 0u32 }
+}
+
+pub struct AnimLodState {
+    pub env_on: bool
+    pub max_sz: u32
+    pub all_objs: bool
+    pub player_guard: bool
+    pub table: Vec<AnimLodEntry>
+    pub kicks: [u64; 16]
+    pub skips: u64
+    pub player_obj: u32
+    pub player_sz: u16
+}
+
+pub fn AnimLodState.from_config(cfg: GameConfig) -> AnimLodState {
+    let table = Vec.with_capacity<AnimLodEntry>(ANIM_LOD_TABLE_SIZE)
+    for _i in 0u64..ANIM_LOD_TABLE_SIZE {
+        table.push(AnimLodEntry.empty())
+    }
+    AnimLodState {
+        env_on: cfg.anim_lod,
+        max_sz: cfg.anim_lod_max,
+        all_objs: cfg.anim_lod_all,
+        player_guard: cfg.anim_lod_player_pos,
+        table,
+        kicks: [0u64; 16],
+        skips: 0u64,
+        player_obj: 0u32,
+        player_sz: 0u16,
+    }
+}
+
+pub fn AnimLodState.enabled(s: AnimLodState, abx: i32) -> bool {
+    s.env_on || (abx & ABX_ANIM_LOD_BIT) != 0
+}
+
+@overflow(wrap)
+priv fn al_find(mut s: AnimLodState, obj: u32, add: bool) -> Option<u64> {
+    let h = ((obj * 2654435761u32) >> 19u32).to_u64() & 8191u64
+    for _k in 0u64..64u64 {
+        let cur = s.table[h].obj
+        if cur == obj { return .Some(h) }
+        if cur == 0u32 {
+            if !add { return .None }
+            s.table[h] = AnimLodEntry { obj, sz: 0u16, is_player: false, chk_frame: 0u32 }
+            return .Some(h)
+        }
+        h = (h + 1u64) & 8191u64
+    }
+    .None
+}
+
+priv fn al_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@overflow(wrap)
+pub fn AnimLodState.is_player_obj(s: AnimLodState, vm: ps3_vm.GuestVm, obj: u32) -> bool {
+    if !s.player_guard { return false }
+    let px = vm.read_f32(EA_COLE_POS_VEC)
+    let py = vm.read_f32(EA_COLE_POS_VEC + 4u32)
+    let pz = vm.read_f32(EA_COLE_POS_VEC + 8u32)
+    if std.f32.is_nan(px) || (px == 0.0f32 && py == 0.0f32) {
+        return false
+    }
+    let ent = vm.read_u32(EA_COLE_ENTITY_PTR)
+    if ent >= 0x10000u32 && ent < 0xF0000000u32 {
+        for o in 0u32..0xC00u32 {
+            let off = o * 4u32
+            if off >= 0x3000u32 { break }
+            let w = vm.read_u32(ent + off)
+            if w >= obj && w < obj + 0x800u32 { return true }
+        }
+        for o in 0u32..0x200u32 {
+            let off = o * 4u32
+            let w = vm.read_u32(obj + off)
+            if w >= ent && w < ent + 0x3000u32 { return true }
+        }
+    }
+    for o in 0u32..0x300u32 {
+        let off = o * 4u32
+        let x = vm.read_f32(obj + off)
+        if al_abs(x - px) > 2.0f32 { continue }
+        if al_abs(vm.read_f32(obj + off + 4u32) - py) <= 2.0f32 &&
+           al_abs(vm.read_f32(obj + off + 8u32) - pz) <= 2.0f32 {
+            return true
+        }
+        if al_abs(vm.read_f32(obj + off + 16u32) - py) <= 2.0f32 &&
+           al_abs(vm.read_f32(obj + off + 32u32) - pz) <= 2.0f32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Port of infamous_anim_lod_note() from stubs.cpp.
+@overflow(wrap)
+pub fn AnimLodState.note(mut s: AnimLodState, vm: ps3_vm.GuestVm, jo: u32, lr: u32, frame: u32, abx: i32) {
+    if !s.enabled(abx) { return }
+    if jo < 0x10000u32 || jo >= 0xF0000000u32 || lr != ANIM_KICK_LR { return }
+    let szc = vm.read_u32(jo + 4u32)
+    if szc == 0u32 || szc > 0x1000u32 { return }
+    let obj = jo - OFF_ANIM_JOB
+    if al_find(mut s, obj, true) is .Some(idx) {
+        s.table[idx].sz = szc.to_u16()
+        if s.table[idx].is_player {
+            s.player_sz = szc.to_u16()
+        } else if s.table[idx].chk_frame == 0u32 || (frame - s.table[idx].chk_frame) >= 120u32 {
+            s.table[idx].chk_frame = if frame != 0u32 { frame } else { 1u32 }
+            if s.is_player_obj(vm, obj) {
+                s.table[idx].is_player = true
+                s.player_obj = obj
+                s.player_sz = szc.to_u16()
+            }
+        }
+    }
+    let bucket: u64 = if szc >= 0x100u32 { 15u64 } else { ((szc >> 4u32) & 15u32).to_u64() }
+    s.kicks[bucket] = s.kicks[bucket] + 1u64
+}
+
+/// Port of infamous_anim_lod_skip() from stubs.cpp.
+@overflow(wrap)
+pub fn AnimLodState.should_skip(
+    mut s: AnimLodState,
+    vm: ps3_vm.GuestVm,
+    trainer: TrainerState,
+    obj: u32,
+    frame: u32,
+    abx: i32,
+) -> bool {
+    if trainer.anim_hook(obj) {
+        return true
+    }
+    if !s.enabled(abx) { return false }
+    if obj < 0x10000u32 || obj >= 0xF0000000u32 { return false }
+    if vm.read_u8(obj + OFF_ANIM_KICKED) != 0u8 { return false }
+    let entry_opt = al_find(mut s, obj, false)
+    if entry_opt is .Some(idx) {
+        let e = s.table[idx]
+        if e.is_player { return false }
+        if !s.all_objs && (e.sz == 0u16 || e.sz.to_u32() > s.max_sz) { return false }
+    } else if !s.all_objs {
+        return false
+    }
+    if ((frame + (obj >> 9u32)) & 1u32) != 0u32 {
+        return false
+    }
+    s.skips = s.skips + 1u64
+    true
+}
+
+/// Parses INFAMOUS_HANGDUMP="<sec>[,<sec>...]" schedule timestamps.
+pub fn parse_hangdump_times(spec: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let pos: u64 = 0u64
+    let n = spec.len()
+    while pos < n {
+        let start = pos
+        while pos < n && std.text.byte(spec, pos) != 44u8 {
+            pos = pos + 1u64
+        }
+        let tok_v: view str = spec[start..pos]
+        let trimmed: str = std.text.trim_view(tok_v).to_owned()
+        if (try std.num.parse_u32(trimmed)).ok() is .Some(secs) {
+            out.push(secs)
+        }
+        if pos < n { pos = pos + 1u64 }
+    }
+    out
+}

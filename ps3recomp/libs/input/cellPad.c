@@ -121,6 +121,10 @@ static int s_sdl_inited = 0;
 
 static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
 {
+    extern int blood_hybrid_pad_stick_to_u8(int, int, u8*);
+    u8 b_out = 128;
+    if (blood_hybrid_pad_stick_to_u8((int)raw, (int)deadzone, &b_out))
+        return b_out;
     float normalized;
     if (raw > deadzone)
         normalized = (float)(raw - deadzone) / (float)(32767 - deadzone);
@@ -779,13 +783,70 @@ static void pad_shutdown_backend(void)
 /* PlayStation / Steam controllers (pad_sdl3.c) take the host ports XInput left empty, in connection order.
  * s_sdl_slot[port] = their pad_sdl3 index, for rumble (-1 = not an SDL pad). */
 static int s_sdl_slot[PAD_MAX_HOST_PORTS] = { -1, -1, -1, -1 };
+static int pad_is_wine_sdl_xinput(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char* p1 = getenv("PROTON_PREFER_SDL");
+        const char* p2 = getenv("PROTON_DISABLE_HIDRAW");
+        const int env_on = (p1 && *p1 == '1') || (p2 && *p2 && *p2 != '0');
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        const int is_wine = ntdll && GetProcAddress(ntdll, "wine_get_version") != NULL;
+        v = (is_wine && env_on) ? 1 : 0;
+    }
+    return v;
+}
 static void pad_merge_sdl3(void)
 {
+    static int s_prev_ns = 0;
     PadSdlPad sp[PAD_MAX_HOST_PORTS];
     const int ns = pad_sdl3_get(sp, PAD_MAX_HOST_PORTS);
-    int k = 0;
+    if (ns > s_prev_ns) {
+        /* Newly connected PlayStation/SDL3 controller: switch prompts to controller immediately
+         * (cellPadInit runs an initial KBM poll before pad_thread_start launches SDL3). */
+        pad_note_device(0);
+    }
+    s_prev_ns = ns;
+
+    int xinput_cnt = 0;
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         s_sdl_slot[i] = -1;
+        if (s_host_state[i].connected) xinput_cnt++;
+    }
+
+    /* Under Wine/Proton with PROTON_PREFER_SDL=1 (or PROTON_DISABLE_HIDRAW=1), Wine maps the same
+     * physical DualSense/DualShock to BOTH XInput (via Linux SDL) and DirectInput (seen by SDL3).
+     * Keep XInput as port 0 (full BT+USB support + rumble), merge any SDL3-only extras (touchpad
+     * click -> SELECT), and skip duplicating the same controller onto port 1. */
+    if (pad_is_wine_sdl_xinput() && xinput_cnt > 0 && ns > 0) {
+        int lim = xinput_cnt < ns ? xinput_cnt : ns;
+        for (int i = 0; i < lim; i++) {
+            if (sp[i].touchpad_pressed) {
+                s_host_state[i].buttons |= CELL_PAD_CTRL_SELECT;
+                pad_note_device(0);
+            }
+        }
+        int k = lim;
+        for (int i = 0; i < PAD_MAX_HOST_PORTS && k < ns; i++) {
+            if (s_host_state[i].connected) continue;
+            const PadSdlPad* p = &sp[k];
+            PadHostState* h = &s_host_state[i];
+            const u16 b = p->buttons;
+            h->connected = 1; h->buttons = b;
+            h->analog_lx = p->lx; h->analog_ly = p->ly; h->analog_rx = p->rx; h->analog_ry = p->ry;
+            h->trigger_l2 = p->l2; h->trigger_r2 = p->r2;
+            h->press_up = (b & CELL_PAD_CTRL_UP) ? 255 : 0;             h->press_down = (b & CELL_PAD_CTRL_DOWN) ? 255 : 0;
+            h->press_left = (b & CELL_PAD_CTRL_LEFT) ? 255 : 0;         h->press_right = (b & CELL_PAD_CTRL_RIGHT) ? 255 : 0;
+            h->press_triangle = (b & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0; h->press_circle = (b & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
+            h->press_cross = (b & CELL_PAD_CTRL_CROSS) ? 255 : 0;       h->press_square = (b & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
+            h->press_l1 = (b & CELL_PAD_CTRL_L1) ? 255 : 0;             h->press_r1 = (b & CELL_PAD_CTRL_R1) ? 255 : 0;
+            s_sdl_slot[i] = k++;
+        }
+        return;
+    }
+
+    int k = 0;
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         if (s_host_state[i].connected || k >= ns) continue;
         const PadSdlPad* p = &sp[k];
         PadHostState* h = &s_host_state[i];

@@ -1,0 +1,253 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// Deterministic Timer Progression & Optional Host Clock Sync
+// ============================================================================
+
+pub fn Lv2Kernel.timebase_now(kernel: Lv2Kernel) -> u64 {
+    let secs = kernel.now_usec / 1000000u64
+    let rem_us = kernel.now_usec % 1000000u64
+    secs * PS3_TIMEBASE_FREQ + (rem_us * PS3_TIMEBASE_FREQ) / 1000000u64
+}
+
+pub fn Lv2Kernel.advance_time_us(mut kernel: Lv2Kernel, delta_us: u64) {
+    kernel.now_usec = kernel.now_usec + delta_us
+    let now = kernel.now_usec
+    for i in 0u64..kernel.timers.len() {
+        if !kernel.timers[i].active || !kernel.timers[i].running { continue }
+        let period = kernel.timers[i].period_usec
+        if period == 0u64 { continue }
+        let fires = 0u64
+        while kernel.timers[i].next_exp_usec <= now && fires < 16u64 {
+            kernel.timers[i].last_exp_usec = kernel.timers[i].next_exp_usec
+            kernel.timers[i].next_exp_usec = kernel.timers[i].next_exp_usec + period
+            let qid = kernel.timers[i].event_queue_id
+            let src = kernel.timers[i].source
+            let d1 = kernel.timers[i].data1
+            if qid != 0u32 {
+                let _ = kernel.event_queue_push_by_id(qid, src, d1, kernel.timers[i].last_exp_usec, 0u64)
+            }
+            fires = fires + 1u64
+        }
+    }
+}
+
+pub fn Lv2Kernel.sync_host_clock(mut kernel: Lv2Kernel) needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns >= 0i64 {
+        let total_sec = ts.ns.to_u64() / 1000000000u64
+        kernel.epoch_sec_base = total_sec
+    }
+}
+
+// ============================================================================
+// sys_timer (70..76, 141, 142)
+// ============================================================================
+
+// r3 = u32* timer_id_out
+pub fn sys_timer_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_ea = ctx.arg(0u64).to_u32()
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.timers.len() {
+        if !kernel.timers[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.timers.len() >= SYS_TIMER_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.timers.len()
+            kernel.timers.push(TimerInfo {})
+            idx
+        },
+    }
+    kernel.timers[slot] = TimerInfo {
+        active: true,
+        running: false,
+        period_usec: 0u64,
+        last_exp_usec: 0u64,
+        next_exp_usec: 0u64,
+        event_queue_id: 0u32,
+        source: 0u64,
+        data1: 0u64,
+    }
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, (slot + 1u64).to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_timer_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (tid - 1u32).to_u64()
+    if !kernel.timers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.timers[idx].running = false
+    kernel.timers[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = timer_id, r4 = sys_timer_information_t* out
+// Layout (BE): +0x00 u64 next_expiration_time, +0x08 u64 period, +0x10 u32 timer_state, +0x14 u32 pad
+pub fn sys_timer_get_information(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let out_ea = ctx.arg(1u64).to_u32()
+    if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (tid - 1u32).to_u64()
+    if !kernel.timers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if out_ea != 0u32 {
+        let state = if kernel.timers[idx].running { SYS_TIMER_STATE_RUN } else { SYS_TIMER_STATE_STOP }
+        vm.write_u64(out_ea + 0x00u32, kernel.timers[idx].next_exp_usec)
+        vm.write_u64(out_ea + 0x08u32, kernel.timers[idx].period_usec)
+        vm.write_u32(out_ea + 0x10u32, state)
+        vm.write_u32(out_ea + 0x14u32, 0u32)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = timer_id, r4 = base_time, r5 = period_usec
+pub fn sys_timer_start(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let base_time = ctx.arg(1u64)
+    let period = ctx.arg(2u64)
+    if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (tid - 1u32).to_u64()
+    if !kernel.timers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.timers[idx].running {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    if period == 0u64 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    let start_at = if base_time == 0u64 { kernel.now_usec } else { base_time }
+    kernel.timers[idx].period_usec = period
+    kernel.timers[idx].last_exp_usec = start_at
+    kernel.timers[idx].next_exp_usec = start_at + period
+    kernel.timers[idx].running = true
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_timer_stop(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (tid - 1u32).to_u64()
+    if !kernel.timers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.timers[idx].running = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = timer_id, r4 = queue_id, r5 = source, r6 = data1
+pub fn sys_timer_connect_event_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    let qid = ctx.arg(1u64).to_u32()
+    let source = ctx.arg(2u64)
+    let data1 = ctx.arg(3u64)
+    if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (tid - 1u32).to_u64()
+    if !kernel.timers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if qid == 0u32 || qid.to_u64() > kernel.event_queues.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if !kernel.event_queues[(qid - 1u32).to_u64()].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.timers[idx].event_queue_id = qid
+    kernel.timers[idx].source = source
+    kernel.timers[idx].data1 = data1
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_timer_disconnect_event_queue(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let tid = ctx.arg(0u64).to_u32()
+    if tid == 0u32 || tid.to_u64() > kernel.timers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (tid - 1u32).to_u64()
+    if !kernel.timers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.timers[idx].event_queue_id = 0u32
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_timer_usleep(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let usec = ctx.arg(0u64)
+    if usec > 0u64 {
+        kernel.advance_time_us(usec)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_timer_sleep(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let sec = ctx.arg(0u64).to_u32()
+    if sec > 0u32 {
+        kernel.advance_time_us(sec.to_u64() * 1000000u64)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_time (144..147)
+// ============================================================================
+
+// r3 = s32* timezone_out, r4 = s32* summertime_out
+pub fn sys_time_get_timezone(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let tz_ea = ctx.arg(0u64).to_u32()
+    let dst_ea = ctx.arg(1u64).to_u32()
+    if tz_ea != 0u32 {
+        vm.write_u32(tz_ea, kernel.timezone_min.to_u32())
+    }
+    if dst_ea != 0u32 {
+        vm.write_u32(dst_ea, kernel.summertime_min.to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = u64* sec_out, r4 = u64* nsec_out
+pub fn sys_time_get_current_time(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let sec_ea = ctx.arg(0u64).to_u32()
+    let nsec_ea = ctx.arg(1u64).to_u32()
+    let sec = kernel.epoch_sec_base + (kernel.now_usec / 1000000u64)
+    let nsec = (kernel.now_usec % 1000000u64) * 1000u64
+    if sec_ea != 0u32 {
+        vm.write_u64(sec_ea, sec)
+    }
+    if nsec_ea != 0u32 {
+        vm.write_u64(nsec_ea, nsec)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// Returns microseconds in r3 (and 0 if querying via return register)
+pub fn sys_time_get_system_time(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret_u64(mut ctx, kernel.now_usec)
+}
+
+// Returns 79800000 Hz in r3
+pub fn sys_time_get_timebase_frequency(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret_u64(mut ctx, PS3_TIMEBASE_FREQ)
+}

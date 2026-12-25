@@ -14,6 +14,7 @@
 
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "cellAudio.h"
+#include "ps3emu/blood_hybrid.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
 #include <stdio.h>
 #include <string.h>
@@ -789,30 +790,32 @@ static void audio_mix_one_block(void)
                         p, (unsigned long long)port->read_index, block_idx, map);
             } } }
 
-        for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
-            float left, right;
-            if (nch >= 2) {
-                left  = ld_be_f32(&src[s * nch + 0]) * level;
-                right = ld_be_f32(&src[s * nch + 1]) * level;
-            } else {
-                /* Mono: duplicate to both channels */
-                left = right = ld_be_f32(&src[s]) * level;
-            }
+        if (!blood_hybrid_audio_mix_port_be_f32(src, nch, level, s_plc_tmp, CELL_AUDIO_BLOCK_SAMPLES)) {
+            for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
+                float left, right;
+                if (nch >= 2) {
+                    left  = ld_be_f32(&src[s * nch + 0]) * level;
+                    right = ld_be_f32(&src[s * nch + 1]) * level;
+                } else {
+                    /* Mono: duplicate to both channels */
+                    left = right = ld_be_f32(&src[s]) * level;
+                }
 
-            /* If 7.1, mix center and other channels into stereo */
-            if (nch == 8) {
-                float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
-                float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
-                float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
-                float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
-                float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
-                float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
-                left  += center + lfe + rl + sl;
-                right += center + lfe + rr + sr;
-            }
+                /* If 7.1, mix center and other channels into stereo */
+                if (nch == 8) {
+                    float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
+                    float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
+                    float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
+                    float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
+                    float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
+                    float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
+                    left  += center + lfe + rl + sl;
+                    right += center + lfe + rr + sr;
+                }
 
-            s_plc_tmp[s * 2 + 0] = left;    /* v145: per-port block first, PLC below */
-            s_plc_tmp[s * 2 + 1] = right;
+                s_plc_tmp[s * 2 + 0] = left;    /* v145: per-port block first, PLC below */
+                s_plc_tmp[s * 2 + 1] = right;
+            }
         }
         if (audio_plc_on()) {
             const int mode = audio_plc_mode();
@@ -944,7 +947,9 @@ static void audio_mix_one_block(void)
                 s_plc_have[p] = 1;
             }
         }
-        for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES * 2; s++) s_mix_buffer[s] += s_plc_tmp[s];
+        if (!blood_hybrid_audio_accumulate_f32x4(s_mix_buffer, s_plc_tmp, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
+            for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES * 2; s++) s_mix_buffer[s] += s_plc_tmp[s];
+        }
 
         /* Firmware clears a ring-buffer block after consuming it. Besides
          * preventing stale PCM from replaying when a producer stalls, the
@@ -965,10 +970,12 @@ static void audio_mix_one_block(void)
 
     mutex_unlock(&s_audio_mutex);
 
-    /* Clip to [-1.0, 1.0] */
-    for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+    /* Clip to [-1.0, 1.0] via Native Blood SIMD when enabled */
+    if (!blood_hybrid_audio_clamp_f32x4(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
+        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+            if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
+            if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
+        }
     }
 }
 
@@ -1030,9 +1037,11 @@ static uint64_t audio_now_ns(void)
 static void audio_sleep_short(uint64_t ns_left)
 {
 #ifdef _WIN32
-    /* v59: Sleep(0) returns at once when nothing else at this (now TIME_CRITICAL) priority
-     * is runnable, so the last 1.5 ms was a hot spin; yield the core instead. */
-    if (ns_left > 1500000ull) Sleep(1); else SwitchToThread();
+    /* Wave 21: at THREAD_PRIORITY_TIME_CRITICAL, SwitchToThread() returns immediately in <0.1us
+     * when no peer TIME_CRITICAL thread is ready, turning the last 1.5ms of every 5.33ms block
+     * into a 100%-CPU hot spin (2.01B iterations/min in PGO!). The 64-block FIFO absorbs 1ms sleep
+     * jitter effortlessly while freeing an entire CPU core for main/SPU/RSX threads. */
+    if (ns_left > 250000ull) Sleep(1); else { YieldProcessor(); SwitchToThread(); }
 #else
     usleep(ns_left > 1500000ull ? 1000 : 200);
 #endif

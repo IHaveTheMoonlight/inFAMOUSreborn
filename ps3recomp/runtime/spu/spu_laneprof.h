@@ -27,9 +27,26 @@ typedef struct spu_laneprof_tls {
     uint64_t halt_t0;        /* spu_halt -> setjmp return            */
     uint64_t llar, llar_rep; /* GETLLARs / ones that saw a line this thread already
                               * saw unchanged at its previous GETLLAR of it (polling) */
+    uint32_t last_interp_pc;
+    int      last_interp_ovl;
+    uint64_t ovl_t[33];      /* ticks per overlay 200..231 + 32=other (this run) */
+    uint64_t ovl_t0;         /* start tick of current overlay segment */
+    int      ovl_cur;        /* active overlay id for current segment */
 } spu_laneprof_tls;
 
 extern SPU_THREAD_LOCAL spu_laneprof_tls g_spu_lp;
+
+static inline void spu_lp_ovl_switch(int new_ovl)
+{
+    if (__builtin_expect(!g_spu_lp.on, 1)) return;
+    uint64_t now = __rdtsc();
+    if (g_spu_lp.ovl_t0) {
+        int slot = (g_spu_lp.ovl_cur >= 200 && g_spu_lp.ovl_cur < 232) ? (g_spu_lp.ovl_cur - 200) : 32;
+        g_spu_lp.ovl_t[slot] += now - g_spu_lp.ovl_t0;
+    }
+    g_spu_lp.ovl_cur = new_ovl;
+    g_spu_lp.ovl_t0 = now;
+}
 
 static inline uint64_t spu_lp_begin(void)
 {

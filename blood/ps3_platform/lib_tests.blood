@@ -1,0 +1,632 @@
+namespace ps3_platform
+
+// ============================================================================
+// Comprehensive Unit Tests for ps3_platform
+// ============================================================================
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let limit = h.len() - n.len()
+    for i in 0u64..=limit {
+        let ok = true
+        for j in 0u64..n.len() {
+            if h[i + j] != n[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "package readiness and host bridge helpers" {
+    assert(package_ready())
+    assert(HOST_STACK_FLOOR_BYTES == 67108864u64)
+    assert(HOST_STACK_DEFAULT_BYTES == 268435456u64)
+    assert(HOST_GCM_CTRL_ADDR == ps3_vm.VM_DEFAULT_HLE_INJECT_BASE + 0x2000u32)
+
+    let mode = parse_host_draw_mode("--mrt")
+    assert(mode is .Some(.MrtB))
+    assert(HostDrawMode.MrtB.needs_translator())
+    assert(HostDrawMode.MrtB.runs_guest_programs())
+    assert(HostDrawMode.MrtB.flag_name() == "--mrt")
+    assert(HostDrawMode.Textured.runs_guest_programs())
+    assert(!HostDrawMode.Textured.needs_translator())
+    assert(parse_host_draw_mode("--unknown") is .None)
+
+    let stubs = GuestStubState.new()
+    assert(!stubs.in_write_watch(0x1000u32))
+    stubs.set_write_watch(0x1000u32, 0x1040u32)
+    assert(stubs.in_write_watch(0x1000u32))
+    assert(!stubs.in_write_watch(0x1040u32))
+    stubs.record_write_watch(0x1010u32, 0xCAFEBABEu64, 4i32)
+    assert(stubs.ww_report_calls == 1u64)
+    assert(stubs.last_ww_addr == 0x1010u32)
+    assert(stubs.spu_image_source_ea(0x2000u32) == 0x2000u32)
+    stubs.spu_image_src_ea = 0x3000u32
+    assert(stubs.spu_image_source_ea(0x2000u32) == 0x3000u32)
+}
+
+test "runtime config parsing and deterministic fnv1a fingerprint" {
+    let def = RuntimeConfig.default()
+    let fp_def = def.fingerprint()
+    assert(fp_def == def.fingerprint())
+    assert(str_contains(def.canonical_string(), "movie_hle=0"))
+    assert(str_contains(def.canonical_string(), "lockstep_quantum=0"))
+
+    let m: Map<str, str> = Map.new()
+    m.insert("PS3_MOVIE_HLE", "1")
+    m.insert("PS3_AUTO_START", "true")
+    m.insert("PS3_SKIP_VOICE", "false")
+    m.insert("PS3_RESUME_HOLD_MS", "25")
+    m.insert("PS3_SPU_LOCKSTEP", "on")
+    m.insert("PS3_LOCKSTEP_QUANTUM", "0x1000")
+    m.insert("PS3_XF_IEEE", "yes")
+    m.insert("PS3_NO_LLFAST", "off")
+    let cfg = RuntimeConfig.from_map(m)
+    assert(cfg.movie_hle == 1i32)
+    assert(cfg.auto_start == 1i32)
+    assert(cfg.skip_voice == 0i32)
+    assert(cfg.resume_hold_ms == 25i32)
+    assert(cfg.spu_lockstep == 1i32)
+    assert(cfg.lockstep_quantum == 4096u64)
+    assert(cfg.xf_ieee == 1i32)
+    assert(cfg.no_llfast == 0i32)
+
+    let fp_cfg = cfg.fingerprint()
+    assert(fp_cfg != fp_def)
+    let line = cfg.format_fingerprint_line()
+    assert(str_contains(line, "[runtime-config] fnv1a64=0x"))
+    assert(str_contains(line, "resume_hold_ms=25"))
+    assert(str_contains(line, "lockstep_quantum=4096"))
+}
+
+test "platform config env parsing and wine detection" {
+    let pairs: [(str, str); 10] = [
+        ("PS3_LOG", "warn,ppu=trace"),
+        ("HEARTBEAT", "2500"),
+        ("PS3_MILESTONE_OUT", "/tmp/ms.log"),
+        ("PS3_FRONTIER_RING", "2"),
+        ("PS3_FRONTIER_RING_PATH", "logs/ring"),
+        ("PS3_FRONTIER_RING_COMPACT", "1"),
+        ("PS3_FRONTIER_RING_PARITY", "0"),
+        ("PS3_FRONTIER_RING_TSV", "1"),
+        ("PS3_VFS_ROOT", "/games/infamous"),
+        ("WINEPREFIX", "/home/user/.wine"),
+    ]
+    let cfg = PlatformConfig.from_pairs(pairs)
+    assert(cfg.is_wine)
+    assert(cfg.preferred_path_target() is .Wine)
+    assert(cfg.log_spec == "warn,ppu=trace")
+    assert(cfg.heartbeat_ms == 2500u64)
+    assert(cfg.milestone_out == "/tmp/ms.log")
+    assert(cfg.frontier_mode == 2u32)
+    assert(cfg.frontier_path == "logs/ring")
+    assert(cfg.frontier_compact)
+    assert(!cfg.frontier_parity)
+    assert(cfg.frontier_tsv)
+    assert(cfg.hdd0_root == "/games/infamous/dev_hdd0")
+    assert(cfg.bdvd_root == "/games/infamous/dev_bdvd")
+    assert(cfg.host_stack_bytes == HOST_STACK_DEFAULT_BYTES)
+
+    // Stack floor clamping
+    let low_pairs: [(str, str); 2] = [
+        ("PS3_HOST_STACK_BYTES", "1024"),
+        ("PS3_TARGET_FPS", "30"),
+    ]
+    let low = PlatformConfig.from_pairs(low_pairs)
+    assert(low.host_stack_bytes == HOST_STACK_FLOOR_BYTES)
+    assert(low.target_fps == 30u32)
+    assert(!low.is_wine)
+}
+
+test "ps3 timebase conversions are exact and overflow-free" {
+    assert(PS3_TIMEBASE_HZ == 79_800_000u64)
+    assert(ticks_from_ns(NS_PER_SEC) == PS3_TIMEBASE_HZ)
+    assert(ns_from_ticks(PS3_TIMEBASE_HZ) == NS_PER_SEC)
+    assert(ticks_from_ms(1000u64) == PS3_TIMEBASE_HZ)
+    assert(ms_from_ticks(PS3_TIMEBASE_HZ) == 1000u64)
+    assert(ticks_from_us(1_000_000u64) == PS3_TIMEBASE_HZ)
+    assert(us_from_ticks(PS3_TIMEBASE_HZ) == 1_000_000u64)
+
+    // Large value test: 10 years in nanoseconds (~3.15e17 ns) would overflow naive ns * 79_800_000.
+    let ten_years_sec: u64 = 10u64 * 365u64 * 86400u64
+    let ten_years_ns = ten_years_sec * NS_PER_SEC
+    let expected_ticks = ten_years_sec * PS3_TIMEBASE_HZ
+    assert(ticks_from_ns(ten_years_ns) == expected_ticks)
+    assert(ns_from_ticks(expected_ticks) == ten_years_ns)
+}
+
+test "monotonic clock smoke test" {
+    provide { std.sys.Clock.Live } {
+        let t0 = monotonic_now_ns()
+        let tb0 = timebase_now()
+        sleep_us(100u64)
+        let t1 = monotonic_now_ns()
+        let tb1 = timebase_now()
+        let _w = wall_now_ns()
+        assert(t1 >= t0)
+        assert(tb1 >= tb0)
+    }
+}
+
+test "frame pacer deterministic pacing and drop detection" {
+    let p = FramePacer.new(60u32)
+    let step = NS_PER_SEC / 60u64
+    assert(p.target_frame_ns == step)
+    assert(p.compute_sleep_ns(1000u64) == 0u64)
+
+    let s0 = p.mark_presented(100_000_000u64)
+    assert(s0 == step)
+    assert(p.compute_sleep_ns(100_000_000u64 + 5_000_000u64) == step - 5_000_000u64)
+
+    let s1 = p.mark_presented(100_000_000u64 + step)
+    assert(s1 == step)
+    assert(p.dropped_frames == 0u64)
+    assert(p.fps_estimate() > 59.0f64 && p.fps_estimate() < 61.0f64)
+
+    // Jump ahead 3.5 frames -> triggers drop count and resync
+    let jump = 100_000_000u64 + step * 5u64 + step / 2u64
+    let _s2 = p.mark_presented(jump)
+    assert(p.dropped_frames >= 3u64)
+
+    // Uncapped mode
+    p.set_target_fps(0u32)
+    assert(p.mark_presented(jump + 1000u64) == 0u64)
+}
+
+test "hz stats counters flip max gap and snapshot diff" {
+    let hz = HzStats.new()
+    hz.record_fs_read(500u64, 4096u64, true)
+    hz.record_fs_read(200u64, 1024u64, false)
+    assert(hz.load(HZ_FS_TSC) == 700i64)
+    assert(hz.load(HZ_FS_BYTES) == 5120i64)
+    assert(hz.load(HZ_FS_N) == 2i64)
+    assert(hz.load(HZ_FS_MAIN_TSC) == 500i64)
+    assert(hz.load(HZ_FS_MAIN_N) == 1i64)
+    assert(hz_counter_name(HZ_PSO_N) == "pso_n")
+
+    let snap0 = hz.snapshot(1000u64)
+    hz.guest_flip(1_000_000u64)
+    hz.guest_flip(17_000_000u64)
+    hz.guest_flip(50_000_000u64)
+    hz.guest_flip(66_000_000u64)
+    assert(hz.load(HZ_GFLIP_N) == 4i64)
+    assert(hz.load(HZ_GFLIP_MAX_TSC) == 33_000_000i64)
+
+    let snap1 = hz.snapshot(2000u64)
+    let diff = HzSnapshot.diff(snap1, snap0)
+    assert(diff.counters[HZ_GFLIP_N] == 4i64)
+    assert(diff.counters[HZ_GFLIP_MAX_TSC] == 33_000_000i64)
+    assert(diff.captured_ns == 1000u64)
+
+    let max_taken = hz.take_max_flip_gap()
+    assert(max_taken == 33_000_000u64)
+    assert(hz.load(HZ_GFLIP_MAX_TSC) == 0i64)
+}
+
+test "frame time tracker histogram and p50 p95 p99" {
+    let ft = FrameTimeTracker.new()
+    // Record 100 samples: 1ms, 2ms, ..., 100ms
+    for i in 1u64..=100u64 {
+        ft.record_ns(i * NS_PER_MS)
+    }
+    assert(ft.total_frames == 100u64)
+    assert(ft.min_ns == 1u64 * NS_PER_MS)
+    assert(ft.max_ns == 100u64 * NS_PER_MS)
+    assert(ft.p50_ns() == 50u64 * NS_PER_MS)
+    assert(ft.p95_ns() == 95u64 * NS_PER_MS)
+    assert(ft.p99_ns() == 99u64 * NS_PER_MS)
+    assert(ft.p99_9_ns() == 100u64 * NS_PER_MS)
+    assert(ft.spike_count(90u64 * NS_PER_MS) == 10u64)
+    assert(ft.histogram_bucket(1u64) == 0u64)
+    // 1ms lands in <2ms bucket (index 2)
+    assert(ft.histogram_bucket(2u64) == 1u64)
+    assert(str_contains(ft.format_summary(), "p99_us=99000"))
+
+    ft.reset()
+    assert(ft.total_frames == 0u64)
+    assert(ft.p99_ns() == 0u64)
+
+    // Test mark_frame deltas
+    assert(ft.mark_frame(1_000_000_000u64) is .None)
+    assert(ft.mark_frame(1_016_000_000u64) is .Some(16_000_000u64))
+    assert(ft.total_frames == 1u64)
+    assert(ft.fps() > 60.0f64 && ft.fps() < 64.0f64)
+}
+
+test "path normalization and linux windows wine mount mapping" {
+    assert(normalize_ps3_path("/dev_hdd0//game/./BCUS98119/../BCUS98119/USRDIR\\EBOOT.BIN") == "/dev_hdd0/game/BCUS98119/USRDIR/EBOOT.BIN")
+    assert(normalize_ps3_path("/../../../etc/passwd") == "/etc/passwd")
+
+    let mt = MountTable {
+        hdd0_root: "/data/ps3/dev_hdd0",
+        hdd1_root: "/data/ps3/dev_hdd1",
+        bdvd_root: "/data/ps3/dev_bdvd",
+        app_home_root: "/data/ps3/app_home",
+        flash_root: "/data/ps3/dev_flash",
+        usb000_root: "/data/ps3/dev_usb000",
+        tmp_root: "/data/ps3/tmp",
+        host_root: "/data/ps3",
+        wine_drive: "Z:",
+    }
+
+    let p_linux = map_guest_path_for(mt, "/dev_hdd0/game/BCUS98119/USRDIR/../../BCUS98119/data.psarc", .Posix)
+    assert(p_linux is .Ok("/data/ps3/dev_hdd0/game/BCUS98119/data.psarc"))
+
+    // Traversal beyond device root is clamped to device root.
+    let p_clamp = map_guest_path_for(mt, "/dev_bdvd/../../../../etc/shadow", .Posix)
+    assert(p_clamp is .Ok("/data/ps3/dev_bdvd/etc/shadow"))
+
+    let p_win = map_guest_path_for(mt, "/app_home/USRDIR/EBOOT.BIN", .Windows)
+    assert(p_win is .Ok("\\data\\ps3\\app_home\\USRDIR\\EBOOT.BIN"))
+
+    let p_wine = map_guest_path_for(mt, "/dev_hdd1/cache/shader.bin", .Wine)
+    assert(p_wine is .Ok("Z:\\data\\ps3\\dev_hdd1\\cache\\shader.bin"))
+
+    // Unmounted and empty paths fail with CellOS error codes.
+    let p_bad = map_guest_path_for(mt, "/dev_nope/foo", .Posix)
+    assert(p_bad is .Err(ps3_core.CELL_ENOENT))
+    let p_empty = map_guest_path_for(mt, "   ", .Posix)
+    assert(p_empty is .Err(ps3_core.CELL_EINVAL))
+
+    // Wine <-> POSIX conversion helpers
+    assert(posix_to_wine_path("/home/cammie/game", "z:") == "Z:\\home\\cammie\\game")
+    assert(posix_to_wine_path("C:/Games/PS3", "Z:") == "C:\\Games\\PS3")
+    assert(wine_to_posix_path("Z:\\home\\cammie\\game") == "/home/cammie/game")
+    assert(wine_to_posix_path("C:\\Games\\PS3") == "/c_drive/Games/PS3")
+
+    // Pure case-insensitive resolution (exact match beats case-folded)
+    let entries: [str; 3] = ["README.TXT", "eboot.bin", "EBOOT.BIN"]
+    assert(match_entry_case_insensitive("EBOOT.BIN", entries) is .Some("EBOOT.BIN"))
+    assert(match_entry_case_insensitive("readme.txt", entries) is .Some("README.TXT"))
+    assert(match_entry_case_insensitive("missing.bin", entries) is .None)
+    assert(resolve_case_insensitive_in_entries("/data/bdvd", "readme.txt", entries, .Wine) is .Some("Z:\\data\\bdvd\\README.TXT"))
+}
+
+test "case insensitive filesystem resolution and portable dirent" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/ps3_platform_ci_test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let sub = "${root}/PS3_GAME/USRDIR"
+        try std.sys.Fs.make_dir_all(sub)
+        let payload = std.bytes.Bytes.new()
+        payload.push_str("ok")
+        try std.sys.Fs.write("${sub}/EBOOT.BIN", payload.into_vec())
+
+        let mt = MountTable {
+            hdd0_root: root.clone(),
+            hdd1_root: root.clone(),
+            bdvd_root: root.clone(),
+            app_home_root: root.clone(),
+            flash_root: root.clone(),
+            usb000_root: root.clone(),
+            tmp_root: root.clone(),
+            host_root: root.clone(),
+            wine_drive: "Z:",
+        }
+        let resolved = resolve_case_insensitive_fs(mt, "/dev_bdvd/ps3_game/usrdir/eboot.bin")
+        assert(resolved is .Ok("/tmp/ps3_platform_ci_test/PS3_GAME/USRDIR/EBOOT.BIN"))
+
+        let list_res = list_dir_portable(sub)
+        assert(list_res is .Ok(_))
+        if list_res is .Ok(entries) {
+            assert(entries.len() == 1u64)
+            assert(entries[0].name == "EBOOT.BIN")
+            assert(entries[0].is_file)
+        }
+
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "win32 compat filetime protection and error mapping" {
+    let sample_ns: u64 = 1_700_000_000_000_000_000u64
+    let ft = filetime_from_unix_ns(sample_ns)
+    assert(unix_ns_from_filetime(ft) == sample_ns)
+
+    assert(prot_to_win_page(ps3_vm.PROT_NONE) == PAGE_NOACCESS)
+    assert(prot_to_win_page(ps3_vm.PROT_READ) == PAGE_READONLY)
+    assert(prot_to_win_page(ps3_vm.PROT_RW) == PAGE_READWRITE)
+    assert(prot_to_win_page(ps3_vm.PROT_RWX) == PAGE_EXECUTE_READWRITE)
+    assert(win_page_to_prot(PAGE_EXECUTE_READ) == (ps3_vm.PROT_READ | ps3_vm.PROT_EXEC))
+    assert(win_error_to_cell(ERROR_PATH_NOT_FOUND) == ps3_core.CELL_ENOENT)
+    assert(win_error_to_cell(ERROR_TIMEOUT) == ps3_core.CELL_ETIMEDOUT)
+}
+
+test "sync primitives semaphore waitflag condvar event eventflag rwlock spinlock timer" {
+    // Semaphore
+    let sem = Ps3Semaphore.new(2u64, 3u64)
+    assert(sem.value() == 2u64)
+    assert(sem.try_wait() == ps3_core.CELL_OK)
+    assert(sem.try_wait() == ps3_core.CELL_OK)
+    assert(sem.try_wait() == ps3_core.CELL_EAGAIN)
+    assert(sem.timed_wait_ms(1u64) == ps3_core.CELL_ETIMEDOUT)
+    assert(sem.post(3u64) == ps3_core.CELL_OK)
+    assert(sem.post(1u64) == ps3_core.CELL_EBUSY)
+
+    // WaitFlag
+    let wf = Ps3WaitFlag.new()
+    assert(!wf.is_set())
+    assert(!wf.wait_timeout_ns(100_000u64))
+    wf.set()
+    assert(wf.is_set())
+    assert(wf.wait_timeout_ms(1u64))
+    wf.close()
+
+    // Condvar
+    let cv = Ps3Condvar.new()
+    let tok = cv.snapshot_seq()
+    assert(!cv.wait_timeout_ns(tok, 100_000u64))
+    cv.signal()
+    assert(cv.wait_timeout_ns(tok, 1_000_000u64))
+
+    // Event: auto-reset vs manual-reset
+    let auto_ev = Ps3Event.new(false, false)
+    assert(auto_ev.wait_timeout_ms(0u64) == WAIT_TIMEOUT)
+    auto_ev.set()
+    assert(auto_ev.wait_timeout_ms(0u64) == WAIT_OBJECT_0)
+    assert(auto_ev.wait_timeout_ms(0u64) == WAIT_TIMEOUT)
+    auto_ev.pulse()
+    assert(!auto_ev.is_signaled())
+
+    let man_ev = Ps3Event.new(true, true)
+    assert(man_ev.wait_timeout_ms(0u64) == WAIT_OBJECT_0)
+    assert(man_ev.wait_timeout_ms(0u64) == WAIT_OBJECT_0)
+    man_ev.reset()
+    assert(man_ev.wait_timeout_ms(0u64) == WAIT_TIMEOUT)
+
+    // EventFlag: AND / OR / CLEAR / CLEAR_ALL / cancel
+    let ef = Ps3EventFlag.new(0u64)
+    let _ = ef.set(0x05u64)
+    let (r_and_fail, p0) = ef.poll(0x07u64, SYS_EVENT_FLAG_WAIT_AND)
+    assert(r_and_fail == ps3_core.CELL_EBUSY && p0 == 0x05u64)
+    let (r_or, p1) = ef.poll(0x04u64, SYS_EVENT_FLAG_WAIT_OR | SYS_EVENT_FLAG_WAIT_CLEAR)
+    assert(r_or == ps3_core.CELL_OK && p1 == 0x05u64)
+    assert(ef.get() == 0x01u64)
+    let _ = ef.set(0x06u64)
+    let (r_and_ok, p2) = ef.poll(0x07u64, SYS_EVENT_FLAG_WAIT_AND | SYS_EVENT_FLAG_WAIT_CLEAR_ALL)
+    assert(r_and_ok == ps3_core.CELL_OK && p2 == 0x07u64 && ef.get() == 0u64)
+    let (r_inv, _) = ef.poll(1u64, 0u32)
+    assert(r_inv == ps3_core.CELL_EINVAL)
+    ef.cancel()
+    let (r_canc, _) = ef.wait_timeout_ms(1u64, SYS_EVENT_FLAG_WAIT_OR, 5u64)
+    assert(r_canc == ps3_core.CELL_ECANCELED)
+
+    // RwLock
+    let rw = Ps3RwLock.new()
+    assert(rw.try_read_lock())
+    assert(rw.try_read_lock())
+    assert(rw.reader_count() == 2u64)
+    assert(!rw.try_write_lock())
+    assert(rw.read_unlock() == ps3_core.CELL_OK)
+    assert(rw.read_unlock() == ps3_core.CELL_OK)
+    assert(rw.read_unlock() == ps3_core.CELL_EPERM)
+    assert(rw.try_write_lock())
+    assert(rw.is_write_locked())
+    assert(!rw.try_read_lock())
+    assert(rw.write_unlock() == ps3_core.CELL_OK)
+    assert(rw.write_unlock() == ps3_core.CELL_EPERM)
+
+    // SpinLock
+    let sl = Ps3SpinLock.new()
+    assert(!sl.is_locked())
+    assert(sl.try_lock())
+    assert(sl.is_locked())
+    assert(!sl.try_lock())
+    sl.unlock()
+    sl.lock()
+    assert(sl.is_locked())
+    sl.unlock()
+
+    // WaitableTimer (periodic auto-reset)
+    let wt = WaitableTimer.new(false)
+    wt.set(1_000_000u64, 10u64, 20u64)
+    assert(!wt.poll_consume(5_000_000u64))
+    assert(wt.poll_consume(11_000_000u64))
+    assert(!wt.poll_consume(20_000_000u64))
+    assert(wt.poll_consume(31_000_000u64))
+    wt.cancel()
+    assert(!wt.active)
+}
+
+test "thread registry metadata and priority mapping" {
+    assert(map_ps3_to_win32_priority(50i32) == THREAD_PRIORITY_TIME_CRITICAL)
+    assert(map_ps3_to_win32_priority(1000i32) == THREAD_PRIORITY_NORMAL)
+    assert(map_ps3_to_win32_priority(3000i32) == THREAD_PRIORITY_IDLE)
+    assert(map_win32_to_ps3_priority(THREAD_PRIORITY_NORMAL) == 1000i32)
+    assert(host_stack_meets_floor(HOST_STACK_DEFAULT_BYTES))
+    assert(!host_stack_meets_floor(8u64 * 1024u64 * 1024u64))
+
+    let reg = ThreadRegistry.new()
+    let main_id = reg.register("main", 1000i32, 0xD0000000u32, 0x100000u32, HOST_STACK_DEFAULT_BYTES, 0x10000u32, 0u64, 0u32, true, 100u64)
+    let worker_id = reg.register("spu_mgr", 500i32, 0xD0200000u32, 0x100000u32, HOST_STACK_DEFAULT_BYTES, 0x20000u32, 42u64, CREATE_SUSPENDED, false, 200u64)
+    assert(reg.count() == 2u64)
+    assert(reg.active_count() == 2u64)
+    assert(reg.resume(worker_id) is .Some(1u32))
+    assert(reg.find_view(worker_id) is .Some(w) && (w.state is .Running))
+    assert(reg.suspend(worker_id) is .Some(0u32))
+    assert(reg.find_view(worker_id) is .Some(w2) && (w2.state is .Suspended))
+    assert(reg.set_affinity(main_id, 0x3u64) is .Some(0xFFFFFFFFFFFFFFFFu64))
+    assert(reg.set_wait_info(main_id, 90u32, 777u64))
+    assert(reg.mark_exited(worker_id, 0i64))
+    assert(reg.active_count() == 1u64)
+    assert(reg.unregister(worker_id))
+    assert(reg.count() == 1u64)
+}
+
+test "log filter heartbeat and diag logger" {
+    let f = LogFilter.parse("*=warn,PPU=trace,rsx=off")
+    assert(f.level_for("audio") is .Warn)
+    assert(f.level_for("ppu") is .Trace)
+    assert(f.level_for("RSX") is .Off)
+    assert(f.enabled("ppu", .Trace))
+    assert(!f.enabled("audio", .Info))
+    assert(f.enabled("audio", .Error))
+    assert(!f.enabled("rsx", .Error))
+
+    let lg = DiagLogger.new(move f, 2u64)
+    assert(!lg.log(.Info, "audio", "ignored", 1u64))
+    assert(lg.log(.Warn, "audio", "first", 2u64))
+    assert(lg.log(.Trace, "ppu", "second", 3u64))
+    assert(lg.log(.Error, "ppu", "third", 4u64))
+    assert(lg.total_logged == 3u64)
+    assert(lg.total_dropped == 1u64)
+    assert(lg.count() == 2u64)
+
+    let hb = HeartbeatTracker.new(1000u64)
+    assert(hb.enabled())
+    assert(hb.should_emit(100u64 * NS_PER_MS))
+    let line1 = hb.format_beat(100u64 * NS_PER_MS, 10u64, 10u64, 50u64, 4u64)
+    assert(str_contains(line1, "frame=10(+10)"))
+    assert(!hb.should_emit(500u64 * NS_PER_MS))
+    assert(hb.should_emit(1100u64 * NS_PER_MS))
+    let line2 = hb.format_beat(1100u64 * NS_PER_MS, 70u64, 70u64, 250u64, 5u64)
+    assert(str_contains(line2, "frame=70(+60)"))
+    assert(str_contains(line2, "sys=250(+200)"))
+}
+
+test "milestone tracker ordering counts kv and file flush" {
+    let off = MilestoneTracker.new(false, "", 8u64)
+    assert(off.record("hle:cellGcmInit", 1u64) == 0u32)
+    assert(off.unique_count() == 0u64)
+
+    let mt = MilestoneTracker.new(true, "/tmp/ps3_platform_ms_test.log", 3u64)
+    assert(mt.record_load("eboot", 10u64) == 1u32)
+    assert(mt.record_syscall(90u32, 20u64) == 2u32)
+    assert(mt.record_hle("cellGcmInit", 30u64) == 3u32)
+    assert(mt.record_syscall(90u32, 40u64) == 2u32)
+    assert(mt.record_rsx("draw_arrays", 50u64) == 4u32)
+    assert(mt.unique_count() == 4u64)
+    assert(mt.count_for("sys:90") == 2u64)
+    assert(mt.ordinal_for("hle:cellGcmInit") is .Some(3u32))
+    mt.kv_set("functions_lifted", 1234i64)
+    mt.kv_set("functions_lifted", 1250i64)
+
+    let recent = mt.recent_keys(3u64)
+    assert(recent.len() == 3u64)
+    assert(recent[0] == "hle:cellGcmInit")
+    assert(recent[1] == "sys:90")
+    assert(recent[2] == "rsx:draw_arrays")
+
+    let log_text = mt.format_log()
+    assert(str_contains(log_text, "1\tload:eboot\t1\n"))
+    assert(str_contains(log_text, "2\tsys:90\t2\n"))
+    assert(str_contains(log_text, "kv\tfunctions_lifted\t1250\n"))
+
+    provide { std.sys.SystemFs } {
+        assert(mt.flush_to_file("") is .Ok(()))
+        let read_back: Option<str> = try std.sys.Fs.read_text("/tmp/ps3_platform_ms_test.log")
+        assert(read_back is .Some(txt) && txt == log_text)
+        let _ = try std.sys.Fs.remove("/tmp/ps3_platform_ms_test.log")
+    }
+}
+
+test "frontier trace modes filtering wrap binary header and tsv" {
+    assert(frontier_event_name(YZ_FT_ARM) == "arm")
+    assert(frontier_event_name(YZ_FT_ATOMIC_COMMIT) == "atomic-commit")
+    assert(frontier_event_name(YZ_FT_PARITY_CB_RECYCLE) == "parity-cb-recycle")
+    assert(frontier_event_name(999u32) == "unknown")
+
+    // Mode 2: armed at init, stall dump gated until progress >= 300, compact drops FIFO_PARK/SPU_HALT
+    let ft = FrontierTrace.new(2u32, 4u64, "scratch/test_ring", true, false, true)
+    assert(ft.enabled && ft.armed)
+    ft.emit(YZ_FT_FIFO_PARK, 1u32, 0x100u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 100u64)
+    ft.emit(YZ_FT_SPU_HALT, 2u32, 0x200u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 101u64)
+    // Only YZ_FT_ARM was recorded so far.
+    assert(ft.write_count == 1u64)
+
+    ft.emit_fifo_state(0x10u32, 0x20u32, 200u64)
+    ft.emit_spu_state(0u32, 0x300u32, 1u32, 0u32, 201u64)
+    ft.emit_sync_state(7u32, 1u32, 0u32, 1u32, 1u32, 0u32, 202u64)
+    ft.emit(YZ_FT_PARITY_FLIP, 0u32, 1u32, 9u32, 0u32, 0u32, 0x10u32, 0x20u32, 1u32, 203u64)
+    // 5 total records in capacity-4 ring -> retained_begin == 1
+    assert(ft.write_count == 5u64)
+    assert(ft.retained_begin() == 1u64)
+
+    // Stall dump (reason=1) suppressed before frame 300
+    let suppressed = ft.dump(1u32)
+    assert(!suppressed.performed)
+
+    // Progress past gate allows dump and re-arms
+    ft.progress(YZ_FRONTIER_PROGRESS_GATE, 300u64)
+    let dumped = ft.dump(1u32)
+    assert(dumped.performed)
+    assert(dumped.dump_index == 1u32)
+    assert(dumped.binary_path == "scratch/test_ring_d1.bin")
+    assert(ft.armed)
+    let bin = dumped.binary_bytes.view_of()
+    assert(bin.len() == 48u64 + 4u64 * 56u64)
+    assert(bin[0] == 89u8 && bin[1] == 90u8 && bin[2] == 70u8 && bin[3] == 84u8)
+    assert(ps3_core.read_le_u32(bin, 8u64) == 1u32)
+    assert(ps3_core.read_le_u32(bin, 12u64) == YZ_FRONTIER_RECORD_SIZE)
+    assert(ps3_core.read_le_u32(bin, 16u64) == 4u32)
+    assert(ps3_core.read_le_u64(bin, 24u64) == 5u64)
+    assert(ps3_core.read_le_u64(bin, 32u64) == 1u64)
+    // Verify first retained record (sequence 2, YZ_FT_FIFO_STATE at offset 48)
+    assert(ps3_core.read_le_u64(bin, 48u64) == 2u64)
+    assert(ps3_core.read_le_u64(bin, 56u64) == 200u64)
+    assert(ps3_core.read_le_u32(bin, 64u64) == YZ_FT_FIFO_STATE)
+    assert(ps3_core.read_le_u32(bin, 76u64) == 0x10u32)
+    assert(ps3_core.read_le_u32(bin, 80u64) == 0x20u32)
+    assert(str_contains(dumped.tsv_text, "parity-flip"))
+
+    // Mode 3: dormant until progress >= 300, parity_only filter
+    let ft3 = FrontierTrace.new(3u32, 8u64, "scratch/p3", false, true, false)
+    assert(ft3.enabled && !ft3.armed)
+    ft3.progress(100u32, 10u64)
+    assert(!ft3.armed)
+    ft3.progress(300u32, 20u64)
+    assert(ft3.armed)
+    ft3.emit(YZ_FT_SYSCALL, 1u32, 90u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 30u64)
+    ft3.emit(YZ_FT_PARITY_RENDER, 0u32, 1u32, 2u32, 0u32, 0u32, 0u32, 0u32, 0u32, 31u64)
+    // Only YZ_FT_ARM + YZ_FT_PARITY_RENDER retained
+    assert(ft3.write_count == 2u64)
+}
+
+test "crash report guest backchain walk and symbol resolution" {
+    let vm = ps3_vm.GuestVm.new()
+    let stack = vm.alloc_stack(0x10000u32)
+    let sp0 = stack + 0x1000u32
+    let sp1 = stack + 0x1100u32
+    let sp2 = stack + 0x1200u32
+    vm.write_u64(sp0, sp1.to_u64())
+    vm.write_u64(sp0 + 16u32, 0x00010120u64)
+    vm.write_u64(sp1, sp2.to_u64())
+    vm.write_u64(sp1 + 16u32, 0x00010040u64)
+    vm.write_u64(sp2, 0u64)
+    vm.write_u64(sp2 + 16u32, 0x00010000u64)
+
+    let syms: [SymbolEntry; 2] = [
+        SymbolEntry { addr: 0x00010000u64, size: 0x100u64, name: "game_main", module: "EBOOT.BIN" },
+        SymbolEntry { addr: 0x00010100u64, size: 0x100u64, name: "update_world", module: "EBOOT.BIN" },
+    ]
+    let frames = walk_guest_stack(vm, sp0, 8u64, 0x00010000u64, syms)
+    assert(frames.len() == 3u64)
+    assert(frames[0].symbol == "update_world")
+    assert(frames[0].rva == 0x120u64)
+    assert(frames[1].symbol == "game_main")
+    assert(frames[2].pc == 0x00010000u64)
+
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.thread_id = 7u64
+    ctx.cia = 0x00010120u64
+    ctx.lr = 0x00010040u64
+    ctx.gpr[1] = sp0.to_u64()
+    let ms: Vec<str> = ["hle:cellGcmInit", "sys:90"]
+    let rep = CrashReport.capture_from_ppu(.GuestSegfault, "bad write", ctx, 0xDEADBEEFu64, true, 0x00010000u64, 5_000_000u64, move frames, move ms)
+    let text = format_crash_report(rep)
+    assert(str_contains(text, "GUEST_SEGFAULT"))
+    assert(str_contains(text, "00000000DEADBEEF (write)"))
+    assert(str_contains(text, "update_world (EBOOT.BIN)"))
+    assert(str_contains(text, "hle:cellGcmInit"))
+
+    let ring = TrapRing.new(2u64)
+    ring.record(move rep)
+    assert(ring.count() == 1u64)
+    assert(ring.total_traps == 1u64)
+}

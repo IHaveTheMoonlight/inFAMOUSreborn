@@ -1,0 +1,359 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Host Interleaved Stereo Float32 Ring Buffer
+// ============================================================================
+
+pub fn AudioRingBuffer.new(capacity_frames: u64) -> AudioRingBuffer {
+    let cap = if capacity_frames == 0u64 {
+        AUDIO_DEFAULT_FIFO_BLOCKS * CELL_AUDIO_BLOCK_SAMPLES
+    } else {
+        capacity_frames
+    }
+    let total_samples = cap * 2u64
+    let data = Vec.with_capacity<f32>(total_samples)
+    for _i in 0u64..total_samples {
+        data.push(0.0f32)
+    }
+    AudioRingBuffer {
+        data,
+        capacity_frames: cap,
+        read_pos: 0u64,
+        write_pos: 0u64,
+        count_frames: 0u64,
+        total_written: 0u64,
+        total_read: 0u64,
+        dropped_frames: 0u64,
+        drop_oldest_on_overflow: true,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rb_advance_one(pos: u64, cap: u64) -> u64 {
+    let next = pos + 1u64
+    if next >= cap { 0u64 } else { next }
+}
+
+@inline
+@overflow(wrap)
+priv fn rb_advance_pos(pos: u64, delta: u64, cap: u64) -> u64 {
+    let next = pos + delta
+    if next >= cap { next - cap } else { next }
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_f32_range(mut dst: [f32], dst_off: u64, src: [f32], src_off: u64, count: u64) {
+    let end4 = count & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let v = std.simd.f32x4.load_slice(src, src_off + i)
+        std.simd.f32x4.store_slice(v, mut dst, dst_off + i)
+        i = i + 4u64
+    }
+    while i < count {
+        dst[dst_off + i] = src[src_off + i]
+        i = i + 1u64
+    }
+}
+
+@inline
+pub fn AudioRingBuffer.available_frames(rb: AudioRingBuffer) -> u64 {
+    rb.count_frames
+}
+
+@inline
+pub fn AudioRingBuffer.free_frames(rb: AudioRingBuffer) -> u64 {
+    rb.capacity_frames - rb.count_frames
+}
+
+@inline
+pub fn AudioRingBuffer.is_empty(rb: AudioRingBuffer) -> bool {
+    rb.count_frames == 0u64
+}
+
+@inline
+pub fn AudioRingBuffer.is_full(rb: AudioRingBuffer) -> bool {
+    rb.count_frames >= rb.capacity_frames
+}
+
+pub fn AudioRingBuffer.clear(mut rb: AudioRingBuffer) {
+    rb.read_pos = 0u64
+    rb.write_pos = 0u64
+    rb.count_frames = 0u64
+}
+
+@overflow(wrap)
+pub fn AudioRingBuffer.push_frame(mut rb: AudioRingBuffer, left: f32, right: f32) -> bool {
+    let cap = rb.capacity_frames
+    if rb.count_frames >= cap {
+        if !rb.drop_oldest_on_overflow {
+            rb.dropped_frames = rb.dropped_frames + 1u64
+            return false
+        }
+        rb.read_pos = rb_advance_one(rb.read_pos, cap)
+        rb.count_frames = rb.count_frames - 1u64
+        rb.dropped_frames = rb.dropped_frames + 1u64
+    }
+    let idx = rb.write_pos * 2u64
+    rb.data[idx] = left
+    rb.data[idx + 1u64] = right
+    rb.write_pos = rb_advance_one(rb.write_pos, cap)
+    rb.count_frames = rb.count_frames + 1u64
+    rb.total_written = rb.total_written + 1u64
+    true
+}
+
+// Write interleaved stereo frames using 2-segment contiguous SIMD copies split at the wrap boundary.
+// Zero heap allocations and zero per-sample modulo operations.
+@overflow(wrap)
+pub fn AudioRingBuffer.push_interleaved(mut rb: AudioRingBuffer, stereo_samples: [f32]) -> u64 {
+    let frames = stereo_samples.len() / 2u64
+    if frames == 0u64 {
+        return 0u64
+    }
+    let cap = rb.capacity_frames
+    if rb.drop_oldest_on_overflow {
+        if frames >= cap {
+            let skip = frames - cap
+            rb.dropped_frames = rb.dropped_frames + rb.count_frames + skip
+            copy_f32_range(mut rb.data.view_of_mut(), 0u64, stereo_samples, skip * 2u64, cap * 2u64)
+            rb.read_pos = 0u64
+            rb.write_pos = 0u64
+            rb.count_frames = cap
+            rb.total_written = rb.total_written + frames
+            return frames
+        }
+        let needed = rb.count_frames + frames
+        if needed > cap {
+            let evict = needed - cap
+            rb.read_pos = rb_advance_pos(rb.read_pos, evict, cap)
+            rb.count_frames = rb.count_frames - evict
+            rb.dropped_frames = rb.dropped_frames + evict
+        }
+        let tail = cap - rb.write_pos
+        let first = if tail < frames { tail } else { frames }
+        let second = frames - first
+        copy_f32_range(mut rb.data.view_of_mut(), rb.write_pos * 2u64, stereo_samples, 0u64, first * 2u64)
+        if second > 0u64 {
+            copy_f32_range(mut rb.data.view_of_mut(), 0u64, stereo_samples, first * 2u64, second * 2u64)
+        }
+        rb.write_pos = rb_advance_pos(rb.write_pos, frames, cap)
+        rb.count_frames = rb.count_frames + frames
+        rb.total_written = rb.total_written + frames
+        return frames
+    }
+
+    let free = cap - rb.count_frames
+    let take = if frames < free { frames } else { free }
+    let dropped = frames - take
+    rb.dropped_frames = rb.dropped_frames + dropped
+    if take > 0u64 {
+        let tail = cap - rb.write_pos
+        let first = if tail < take { tail } else { take }
+        let second = take - first
+        copy_f32_range(mut rb.data.view_of_mut(), rb.write_pos * 2u64, stereo_samples, 0u64, first * 2u64)
+        if second > 0u64 {
+            copy_f32_range(mut rb.data.view_of_mut(), 0u64, stereo_samples, first * 2u64, second * 2u64)
+        }
+        rb.write_pos = rb_advance_pos(rb.write_pos, take, cap)
+        rb.count_frames = rb.count_frames + take
+        rb.total_written = rb.total_written + take
+    }
+    take
+}
+
+// Zero-allocation 2-segment read into a caller-provided interleaved stereo slice.
+// Returns the number of stereo frames popped.
+@overflow(wrap)
+pub fn AudioRingBuffer.pop_into(mut rb: AudioRingBuffer, mut dst: [f32]) -> u64 {
+    let dst_frames = dst.len() / 2u64
+    let n = if dst_frames < rb.count_frames { dst_frames } else { rb.count_frames }
+    if n == 0u64 {
+        return 0u64
+    }
+    let cap = rb.capacity_frames
+    let tail = cap - rb.read_pos
+    let first = if tail < n { tail } else { n }
+    let second = n - first
+    copy_f32_range(mut dst, 0u64, rb.data.view_of(), rb.read_pos * 2u64, first * 2u64)
+    if second > 0u64 {
+        copy_f32_range(mut dst, first * 2u64, rb.data.view_of(), 0u64, second * 2u64)
+    }
+    rb.read_pos = rb_advance_pos(rb.read_pos, n, cap)
+    rb.count_frames = rb.count_frames - n
+    rb.total_read = rb.total_read + n
+    n
+}
+
+// Zero-allocation 2-segment peek into a caller-provided interleaved stereo slice.
+// Returns the number of stereo frames copied.
+@overflow(wrap)
+pub fn AudioRingBuffer.peek_into(rb: AudioRingBuffer, mut dst: [f32]) -> u64 {
+    let dst_frames = dst.len() / 2u64
+    let n = if dst_frames < rb.count_frames { dst_frames } else { rb.count_frames }
+    if n == 0u64 {
+        return 0u64
+    }
+    let cap = rb.capacity_frames
+    let tail = cap - rb.read_pos
+    let first = if tail < n { tail } else { n }
+    let second = n - first
+    copy_f32_range(mut dst, 0u64, rb.data.view_of(), rb.read_pos * 2u64, first * 2u64)
+    if second > 0u64 {
+        copy_f32_range(mut dst, first * 2u64, rb.data.view_of(), 0u64, second * 2u64)
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn AudioRingBuffer.pop_frames(mut rb: AudioRingBuffer, max_frames: u64) -> Vec<f32> {
+    let n = if max_frames < rb.count_frames { max_frames } else { rb.count_frames }
+    let out = Vec.with_capacity<f32>(n * 2u64)
+    if n == 0u64 {
+        return out
+    }
+    let cap = rb.capacity_frames
+    let tail = cap - rb.read_pos
+    let first = if tail < n { tail } else { n }
+    let second = n - first
+    let start1 = rb.read_pos * 2u64
+    let len1 = first * 2u64
+    for i in 0u64..len1 {
+        out.push(rb.data[start1 + i])
+    }
+    let len2 = second * 2u64
+    for i in 0u64..len2 {
+        out.push(rb.data[i])
+    }
+    rb.read_pos = rb_advance_pos(rb.read_pos, n, cap)
+    rb.count_frames = rb.count_frames - n
+    rb.total_read = rb.total_read + n
+    out
+}
+
+pub fn AudioRingBuffer.drain_all(mut rb: AudioRingBuffer) -> Vec<f32> {
+    let n = rb.count_frames
+    rb.pop_frames(n)
+}
+
+@overflow(wrap)
+pub fn AudioRingBuffer.peek_all(rb: AudioRingBuffer) -> Vec<f32> {
+    let n = rb.count_frames
+    let out = Vec.with_capacity<f32>(n * 2u64)
+    if n == 0u64 {
+        return out
+    }
+    let cap = rb.capacity_frames
+    let tail = cap - rb.read_pos
+    let first = if tail < n { tail } else { n }
+    let second = n - first
+    let start1 = rb.read_pos * 2u64
+    let len1 = first * 2u64
+    for i in 0u64..len1 {
+        out.push(rb.data[start1 + i])
+    }
+    let len2 = second * 2u64
+    for i in 0u64..len2 {
+        out.push(rb.data[i])
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Blood RIFF/WAVE Capture Encoders & File Writers (PCM16 & IEEE Float32)
+// ============================================================================
+
+@inline
+priv fn sanitize_sample(x: f32) -> f32 {
+    if !std.f32.is_finite(x) {
+        return 0.0f32
+    }
+    x
+}
+
+@overflow(wrap)
+pub fn f32_to_pcm16(sample: f32) -> i16 {
+    let s = sanitize_sample(sample)
+    let clamped = std.f32.clamp(s, -1.0f32, 1.0f32)
+    if clamped >= 0.0f32 {
+        let scaled = std.f32.round_ties_even(clamped * 32767.0f32)
+        if scaled >= 32767.0f32 { return 32767i16 }
+        return scaled.to_i16()
+    }
+    let scaled = std.f32.round_ties_even(clamped * 32768.0f32)
+    if scaled <= -32768.0f32 { return -32768i16 }
+    scaled.to_i16()
+}
+
+priv fn push_wav_header(
+    mut out: std.bytes.Bytes,
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    data_bytes: u32,
+) {
+    let ch = if channels == 0u16 { 2u16 } else { channels }
+    let sr = if sample_rate == 0u32 { CELL_AUDIO_SAMPLE_RATE } else { sample_rate }
+    let block_align: u16 = ch * (bits_per_sample / 8u16)
+    let byte_rate: u32 = sr * block_align.to_u32()
+    let riff_size: u32 = 36u32 + data_bytes
+
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(audio_format)
+    out.push_u16_le(ch)
+    out.push_u32_le(sr)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits_per_sample)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+}
+
+pub fn encode_wav_pcm16(samples: [f32], sample_rate: u32, channels: u16) -> std.bytes.Bytes {
+    let data_bytes = (samples.len() * 2u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    push_wav_header(mut out, 1u16, channels, sample_rate, 16u16, data_bytes)
+    for i in 0u64..samples.len() {
+        let s16 = f32_to_pcm16(samples[i])
+        out.push_u16_le(s16.to_u16())
+    }
+    out
+}
+
+pub fn encode_wav_f32(samples: [f32], sample_rate: u32, channels: u16) -> std.bytes.Bytes {
+    let data_bytes = (samples.len() * 4u64).to_u32()
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_bytes.to_u64())
+    push_wav_header(mut out, 3u16, channels, sample_rate, 32u16, data_bytes)
+    for i in 0u64..samples.len() {
+        let s = sanitize_sample(samples[i])
+        out.push_u32_le(std.f32.to_bits(s))
+    }
+    out
+}
+
+pub fn write_wav_pcm16(
+    path: str,
+    samples: [f32],
+    sample_rate: u32,
+    channels: u16,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wav = encode_wav_pcm16(samples, sample_rate, channels)
+    std.sys.Fs.write(path, wav.into_vec())?
+}
+
+pub fn write_wav_f32(
+    path: str,
+    samples: [f32],
+    sample_rate: u32,
+    channels: u16,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wav = encode_wav_f32(samples, sample_rate, channels)
+    std.sys.Fs.write(path, wav.into_vec())?
+}

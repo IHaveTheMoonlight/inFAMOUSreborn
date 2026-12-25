@@ -1,0 +1,371 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// PS3 Filesystem HLE Constants & ABI Types (cellFs / cellFsUtility)
+// Pure Blood v0.0.21 port of ps3recomp/libs/filesystem/cellFs.{h,c},
+// cellFsUtility.{h,c}, edat.{h,c}, sdata_decrypt.h, and infamous-recomp psarc.py
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Open flags (canonical PS3 SDK / cellFs.h octal constants)
+// ----------------------------------------------------------------------------
+pub const CELL_FS_O_RDONLY: i32 = 0x0000i32
+pub const CELL_FS_O_WRONLY: i32 = 0x0001i32
+pub const CELL_FS_O_RDWR: i32 = 0x0002i32
+pub const CELL_FS_O_ACCMODE: i32 = 0x0003i32
+pub const CELL_FS_O_CREAT: i32 = 0x0040i32
+pub const CELL_FS_O_EXCL: i32 = 0x0080i32
+pub const CELL_FS_O_TRUNC: i32 = 0x0200i32
+pub const CELL_FS_O_APPEND: i32 = 0x0400i32
+pub const CELL_FS_O_MSELF: i32 = 0x1000i32
+
+// ----------------------------------------------------------------------------
+// Seek whence constants
+// ----------------------------------------------------------------------------
+pub const CELL_FS_SEEK_SET: i32 = 0i32
+pub const CELL_FS_SEEK_CUR: i32 = 1i32
+pub const CELL_FS_SEEK_END: i32 = 2i32
+
+// ----------------------------------------------------------------------------
+// File type & permission bits (st_mode)
+// ----------------------------------------------------------------------------
+pub const CELL_FS_S_IFMT: u32 = 0xF000u32
+pub const CELL_FS_S_IFDIR: u32 = 0x4000u32
+pub const CELL_FS_S_IFREG: u32 = 0x8000u32
+pub const CELL_FS_S_IFLNK: u32 = 0xA000u32
+
+pub const CELL_FS_S_IRUSR: u32 = 0x0100u32
+pub const CELL_FS_S_IWUSR: u32 = 0x0080u32
+pub const CELL_FS_S_IXUSR: u32 = 0x0040u32
+pub const CELL_FS_S_IRGRP: u32 = 0x0020u32
+pub const CELL_FS_S_IWGRP: u32 = 0x0010u32
+pub const CELL_FS_S_IXGRP: u32 = 0x0008u32
+pub const CELL_FS_S_IROTH: u32 = 0x0004u32
+pub const CELL_FS_S_IWOTH: u32 = 0x0002u32
+pub const CELL_FS_S_IXOTH: u32 = 0x0001u32
+
+pub const CELL_FS_DEFAULT_DIR_MODE: u32 = 0x41EDu32   // IFDIR | 0755
+pub const CELL_FS_DEFAULT_FILE_MODE: u32 = 0x81A4u32  // IFREG | 0644
+pub const CELL_FS_DEFAULT_BLKSIZE: u64 = 4096u64
+pub const CELL_FS_DEFAULT_SECTOR_SIZE: u64 = 512u64
+
+// ----------------------------------------------------------------------------
+// CellFsDirent d_type values
+// ----------------------------------------------------------------------------
+pub const CELL_FS_TYPE_UNKNOWN: u8 = 0u8
+pub const CELL_FS_TYPE_DIRECTORY: u8 = 1u8
+pub const CELL_FS_TYPE_REGULAR: u8 = 2u8
+pub const CELL_FS_TYPE_SYMLINK: u8 = 3u8
+
+// ----------------------------------------------------------------------------
+// ABI sizes & limits
+// ----------------------------------------------------------------------------
+pub const CELL_FS_MAX_FS_PATH_LENGTH: u64 = 1024u64
+pub const CELL_FS_MAX_FS_FILE_NAME_LENGTH: u64 = 256u64
+pub const CELL_FS_MAX_MP_LENGTH: u64 = 32u64
+
+pub const CELL_FS_STAT_SIZE: u32 = 52u32     // 0x34 (4-byte aligned PS3 ABI)
+pub const CELL_FS_DIRENT_SIZE: u32 = 258u32  // 0x102 (d_type + d_namlen + d_name[256])
+pub const CELL_FS_AIO_SIZE: u32 = 40u32      // 0x28
+
+pub const CELL_FS_MAX_OPEN_FILES: i32 = 256i32
+pub const CELL_FS_MAX_OPEN_DIRS: i32 = 64i32
+pub const CELL_FS_FIRST_FD: i32 = 3i32
+
+// ----------------------------------------------------------------------------
+// cellFs & cellFsUtility error aliases
+// ----------------------------------------------------------------------------
+pub const CELL_FS_ERROR_EBADF: i32 = ps3_core.CELL_EBADF
+pub const CELL_FS_ERROR_EMFILE: i32 = ps3_core.CELL_EMFILE
+pub const CELL_FS_UTIL_ERROR_INVALID_ARGUMENT: i32 = ps3_core.CELL_EINVAL
+pub const CELL_FS_UTIL_ERROR_NOT_FOUND: i32 = ps3_core.CELL_ENOENT
+pub const CELL_FS_UTIL_ERROR_IO: i32 = -2147418107i32 // 0x80010005
+
+// ----------------------------------------------------------------------------
+// Canonical cellFs NIDs (from cellFs.h / ppu_fs.cpp)
+// ----------------------------------------------------------------------------
+pub const NID_CELL_FS_OPEN: u32 = 0x718BF5F8u32
+pub const NID_CELL_FS_SDATA_OPEN: u32 = 0xB1840B53u32
+pub const NID_CELL_FS_CLOSE: u32 = 0x4D5FF8E2u32
+pub const NID_CELL_FS_READ: u32 = 0xBABF9143u32
+pub const NID_CELL_FS_WRITE: u32 = 0x1E9B6714u32
+pub const NID_CELL_FS_LSEEK: u32 = 0xA397D042u32
+pub const NID_CELL_FS_FSTAT: u32 = 0xEF3BBD5Au32
+pub const NID_CELL_FS_STAT: u32 = 0x2CB51F0Du32
+pub const NID_CELL_FS_TRUNCATE: u32 = 0x6D3BB15Bu32
+pub const NID_CELL_FS_FTRUNCATE: u32 = 0x82D3AB53u32
+pub const NID_CELL_FS_GET_BLOCK_SIZE: u32 = 0xC1C507E7u32
+pub const NID_CELL_FS_GET_FREE_SIZE: u32 = 0x2C2C5F71u32
+pub const NID_CELL_FS_CHMOD: u32 = 0x3F61245Cu32
+pub const NID_CELL_FS_OPENDIR: u32 = 0x5C74903Du32
+pub const NID_CELL_FS_READDIR: u32 = 0x9F951810u32
+pub const NID_CELL_FS_CLOSEDIR: u32 = 0xFF42DCC3u32
+pub const NID_CELL_FS_MKDIR: u32 = 0x7C1B2FCCu32
+pub const NID_CELL_FS_RENAME: u32 = 0xE3F6F665u32
+pub const NID_CELL_FS_UNLINK: u32 = 0x196CE171u32
+pub const NID_CELL_FS_AIO_INIT: u32 = 0xDB869F20u32
+pub const NID_CELL_FS_AIO_FINISH: u32 = 0x9F951810u32
+pub const NID_CELL_FS_AIO_READ: u32 = 0xC1C507E7u32
+pub const NID_CELL_FS_AIO_CANCEL: u32 = 0x7F13FC8Cu32
+
+// ----------------------------------------------------------------------------
+// PS3 ABI Structs (Host representation + Big-Endian GuestVm serializers)
+// ----------------------------------------------------------------------------
+
+// CellFsStat: 52 bytes (0x34), 4-byte aligned, NO padding after st_gid!
+//   +0x00 st_mode:    u32
+//   +0x04 st_uid:     i32
+//   +0x08 st_gid:     i32
+//   +0x0C st_atime:   i64
+//   +0x14 st_mtime:   i64
+//   +0x1C st_ctime:   i64
+//   +0x24 st_size:    u64
+//   +0x2C st_blksize: u64
+@derive(Copy, Eq)
+pub struct CellFsStat {
+    pub st_mode: u32 = 0u32
+    pub st_uid: i32 = 0i32
+    pub st_gid: i32 = 0i32
+    pub st_atime: i64 = 0i64
+    pub st_mtime: i64 = 0i64
+    pub st_ctime: i64 = 0i64
+    pub st_size: u64 = 0u64
+    pub st_blksize: u64 = CELL_FS_DEFAULT_BLKSIZE
+}
+
+pub fn CellFsStat.default_file(size: u64) -> CellFsStat {
+    CellFsStat {
+        st_mode: CELL_FS_DEFAULT_FILE_MODE,
+        st_uid: 0i32,
+        st_gid: 0i32,
+        st_atime: 0i64,
+        st_mtime: 0i64,
+        st_ctime: 0i64,
+        st_size: size,
+        st_blksize: CELL_FS_DEFAULT_BLKSIZE,
+    }
+}
+
+pub fn CellFsStat.default_dir() -> CellFsStat {
+    CellFsStat {
+        st_mode: CELL_FS_DEFAULT_DIR_MODE,
+        st_uid: 0i32,
+        st_gid: 0i32,
+        st_atime: 0i64,
+        st_mtime: 0i64,
+        st_ctime: 0i64,
+        st_size: 0u64,
+        st_blksize: CELL_FS_DEFAULT_BLKSIZE,
+    }
+}
+
+@overflow(wrap)
+pub fn write_cell_fs_stat(mut vm: ps3_vm.GuestVm, addr: u32, sb: CellFsStat) {
+    vm.write_u32(addr + 0x00u32, sb.st_mode)
+    vm.write_u32(addr + 0x04u32, sb.st_uid.to_u32())
+    vm.write_u32(addr + 0x08u32, sb.st_gid.to_u32())
+    vm.write_u64(addr + 0x0Cu32, sb.st_atime.to_u64())
+    vm.write_u64(addr + 0x14u32, sb.st_mtime.to_u64())
+    vm.write_u64(addr + 0x1Cu32, sb.st_ctime.to_u64())
+    vm.write_u64(addr + 0x24u32, sb.st_size)
+    vm.write_u64(addr + 0x2Cu32, sb.st_blksize)
+}
+
+@overflow(wrap)
+pub fn read_cell_fs_stat(vm: ps3_vm.GuestVm, addr: u32) -> CellFsStat {
+    CellFsStat {
+        st_mode: vm.read_u32(addr + 0x00u32),
+        st_uid: vm.read_u32(addr + 0x04u32).to_i32(),
+        st_gid: vm.read_u32(addr + 0x08u32).to_i32(),
+        st_atime: vm.read_u64(addr + 0x0Cu32).to_i64(),
+        st_mtime: vm.read_u64(addr + 0x14u32).to_i64(),
+        st_ctime: vm.read_u64(addr + 0x1Cu32).to_i64(),
+        st_size: vm.read_u64(addr + 0x24u32),
+        st_blksize: vm.read_u64(addr + 0x2Cu32),
+    }
+}
+
+// CellFsDirent: 258 bytes (0x102)
+//   +0x00 d_type:   u8
+//   +0x01 d_namlen: u8
+//   +0x02 d_name:   [u8; 256] (NUL-terminated)
+pub struct CellFsDirent {
+    pub d_type: u8 = CELL_FS_TYPE_UNKNOWN
+    pub d_name: str = ""
+}
+
+pub fn CellFsDirent.namlen(e: CellFsDirent) -> u8 {
+    let raw: [u8] = e.d_name
+    if raw.len() > 255u64 { 255u8 } else { raw.len().to_u8() }
+}
+
+@overflow(wrap)
+pub fn write_cell_fs_dirent(mut vm: ps3_vm.GuestVm, addr: u32, entry: CellFsDirent) {
+    vm.memset(addr, 0u8, CELL_FS_DIRENT_SIZE.to_u64())
+    let raw: [u8] = entry.d_name
+    let n = if raw.len() > 255u64 { 255u64 } else { raw.len() }
+    vm.write_u8(addr + 0u32, entry.d_type)
+    vm.write_u8(addr + 1u32, n.to_u8())
+    for i in 0u64..n {
+        vm.write_u8(addr + 2u32 + i.to_u32(), raw[i])
+    }
+    vm.write_u8(addr + 2u32 + n.to_u32(), 0u8)
+}
+
+@overflow(wrap)
+pub fn read_cell_fs_dirent(vm: ps3_vm.GuestVm, addr: u32) -> CellFsDirent {
+    let dtype = vm.read_u8(addr + 0u32)
+    let namlen = vm.read_u8(addr + 1u32).to_u64()
+    let max_len = if namlen > 255u64 { 255u64 } else { namlen }
+    let b = std.bytes.Bytes.with_capacity(max_len)
+    for i in 0u64..max_len {
+        let ch = vm.read_u8(addr + 2u32 + i.to_u32())
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+    }
+    CellFsDirent {
+        d_type: dtype,
+        d_name: b.into_str_lossy(),
+    }
+}
+
+// CellFsAio: 40 bytes (0x28), big-endian
+//   +0x00 fd:        i32
+//   +0x08 offset:    u64
+//   +0x10 buf:       u32 (guest pointer)
+//   +0x18 size:      u64
+//   +0x20 user_data: u64
+@derive(Copy, Eq)
+pub struct CellFsAio {
+    pub fd: i32 = 0i32
+    pub offset: u64 = 0u64
+    pub buf: u32 = 0u32
+    pub size: u64 = 0u64
+    pub user_data: u64 = 0u64
+}
+
+@overflow(wrap)
+pub fn write_cell_fs_aio(mut vm: ps3_vm.GuestVm, addr: u32, aio: CellFsAio) {
+    vm.memset(addr, 0u8, CELL_FS_AIO_SIZE.to_u64())
+    vm.write_u32(addr + 0x00u32, aio.fd.to_u32())
+    vm.write_u64(addr + 0x08u32, aio.offset)
+    vm.write_u32(addr + 0x10u32, aio.buf)
+    vm.write_u64(addr + 0x18u32, aio.size)
+    vm.write_u64(addr + 0x20u32, aio.user_data)
+}
+
+@overflow(wrap)
+pub fn read_cell_fs_aio(vm: ps3_vm.GuestVm, addr: u32) -> CellFsAio {
+    CellFsAio {
+        fd: vm.read_u32(addr + 0x00u32).to_i32(),
+        offset: vm.read_u64(addr + 0x08u32),
+        buf: vm.read_u32(addr + 0x10u32),
+        size: vm.read_u64(addr + 0x18u32),
+        user_data: vm.read_u64(addr + 0x20u32),
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Shared ASCII / byte helpers (package-internal)
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push_byte(ascii_lower_byte(raw[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let ra: [u8] = a
+    let rb: [u8] = b
+    if ra.len() != rb.len() { return false }
+    for i in 0u64..ra.len() {
+        if ascii_lower_byte(ra[i]) != ascii_lower_byte(rb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let limit = h.len() - n.len()
+    for i in 0u64..=limit {
+        let matched = true
+        for j in 0u64..n.len() {
+            if h[i + j] != n[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn bytes_eq_16(a: [u8; 16], b: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_20(a: [u8; 20], b: [u8; 20]) -> bool {
+    for i in 0u64..20u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn starts_with_bytes(s: str, prefix: str) -> bool {
+    let rs: [u8] = s
+    let rp: [u8] = prefix
+    if rp.len() > rs.len() { return false }
+    for i in 0u64..rp.len() {
+        if rs[i] != rp[i] { return false }
+    }
+    true
+}
+
+priv fn vec_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    for i in 0u64..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn str_slice(s: str, from: u64, to: u64) -> str {
+    let raw: [u8] = s
+    let start = if from > raw.len() { raw.len() } else { from }
+    let end = if to > raw.len() { raw.len() } else { to }
+    if end <= start { return "" }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(raw[i])
+    }
+    out.into_str_lossy()
+}

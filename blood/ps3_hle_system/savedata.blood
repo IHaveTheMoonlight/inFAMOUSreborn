@@ -1,0 +1,1294 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// cellSaveData HLE — Callback-driven Save/Load with Host FS Persistence
+// Ported from ps3recomp/libs/system/cellSaveData.{h,c}
+//
+// Stores saves under `{save_root}/{dirName}/` using pure-Blood `std.sys.Fs`
+// (portable across Linux and Windows/Wine). Writes real binary PARAM.SFO
+// (and can also read legacy key=value text PARAM.SFO) plus PARAM.PFD for
+// tracking SECUREFILE entries.
+// ============================================================================
+
+pub const CELL_SAVEDATA_VERSION_CURRENT: u32 = 0u32
+pub const CELL_SAVEDATA_DIRNAME_SIZE: u64 = 32u64
+pub const CELL_SAVEDATA_FILENAME_SIZE: u64 = 13u64
+pub const CELL_SAVEDATA_TITLE_SIZE: u64 = 128u64
+pub const CELL_SAVEDATA_SUBTITLE_SIZE: u64 = 128u64
+pub const CELL_SAVEDATA_DETAIL_SIZE: u64 = 1024u64
+pub const CELL_SAVEDATA_PREFIX_SIZE: u64 = 256u64
+pub const CELL_SAVEDATA_LISTITEM_MAX: u32 = 2048u32
+pub const CELL_SAVEDATA_SECUREFILE_MAX: u32 = 113u32
+pub const CELL_SAVEDATA_DIRLIST_MAX: u32 = 2048u32
+pub const CELL_SAVEDATA_INVALIDMSG_MAX: u64 = 256u64
+pub const CELL_SAVEDATA_INDICATORMSG_MAX: u64 = 64u64
+pub const CELL_SAVEDATA_SYSP_TITLE_SIZE: u64 = 128u64
+pub const CELL_SAVEDATA_SYSP_SUBTITLE_SIZE: u64 = 128u64
+pub const CELL_SAVEDATA_SYSP_DETAIL_SIZE: u64 = 1024u64
+pub const CELL_SAVEDATA_SYSP_LPARAM_SIZE: u64 = 8u64
+pub const CELL_SAVEDATA_SYSP_SIZE: u64 = 1552u64
+
+pub const CELL_SAVEDATA_ATTR_NORMAL: u32 = 0u32
+pub const CELL_SAVEDATA_ATTR_NODUPLICATE: u32 = 1u32
+
+// File operation types
+pub const CELL_SAVEDATA_FILEOP_READ: u32 = 0u32
+pub const CELL_SAVEDATA_FILEOP_WRITE: u32 = 1u32
+pub const CELL_SAVEDATA_FILEOP_DELETE: u32 = 2u32
+pub const CELL_SAVEDATA_FILEOP_WRITE_NOTRUNC: u32 = 3u32
+
+// File types
+pub const CELL_SAVEDATA_FILETYPE_SECUREFILE: u32 = 0u32
+pub const CELL_SAVEDATA_FILETYPE_NORMALFILE: u32 = 1u32
+pub const CELL_SAVEDATA_FILETYPE_CONTENT_ICON0: u32 = 2u32
+pub const CELL_SAVEDATA_FILETYPE_CONTENT_ICON1: u32 = 3u32
+pub const CELL_SAVEDATA_FILETYPE_CONTENT_PIC1: u32 = 4u32
+pub const CELL_SAVEDATA_FILETYPE_CONTENT_SND0: u32 = 5u32
+
+// Callback result values
+pub const CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM: i32 = 2i32
+pub const CELL_SAVEDATA_CBRESULT_OK_LAST: i32 = 1i32
+pub const CELL_SAVEDATA_CBRESULT_OK_NEXT: i32 = 0i32
+pub const CELL_SAVEDATA_CBRESULT_ERR_NOSPACE: i32 = -1i32
+pub const CELL_SAVEDATA_CBRESULT_ERR_FAILURE: i32 = -2i32
+pub const CELL_SAVEDATA_CBRESULT_ERR_BROKEN: i32 = -3i32
+pub const CELL_SAVEDATA_CBRESULT_ERR_NODATA: i32 = -4i32
+pub const CELL_SAVEDATA_CBRESULT_ERR_INVALID: i32 = -5i32
+
+// Sort types / orders
+pub const CELL_SAVEDATA_SORTTYPE_MODIFIEDTIME: u32 = 0u32
+pub const CELL_SAVEDATA_SORTTYPE_SUBTITLE: u32 = 1u32
+pub const CELL_SAVEDATA_SORTORDER_DESCENT: u32 = 0u32
+pub const CELL_SAVEDATA_SORTORDER_ASCENT: u32 = 1u32
+
+// Focus positions
+pub const CELL_SAVEDATA_FOCUSPOS_DIRNAME: u32 = 0u32
+pub const CELL_SAVEDATA_FOCUSPOS_LISTHEAD: u32 = 1u32
+pub const CELL_SAVEDATA_FOCUSPOS_LISTTAIL: u32 = 2u32
+pub const CELL_SAVEDATA_FOCUSPOS_LATEST: u32 = 3u32
+pub const CELL_SAVEDATA_FOCUSPOS_OLDEST: u32 = 4u32
+pub const CELL_SAVEDATA_FOCUSPOS_NEWDATA: u32 = 5u32
+
+// Exact error codes (0x8002B4xx)
+pub const CELL_SAVEDATA_ERROR_CBRESULT: i32 = -2147306495     // 0x8002B401
+pub const CELL_SAVEDATA_ERROR_ACCESS_ERROR: i32 = -2147306494 // 0x8002B402
+pub const CELL_SAVEDATA_ERROR_INTERNAL: i32 = -2147306493     // 0x8002B403
+pub const CELL_SAVEDATA_ERROR_PARAM: i32 = -2147306492        // 0x8002B404
+pub const CELL_SAVEDATA_ERROR_NOSPACE: i32 = -2147306491      // 0x8002B405
+pub const CELL_SAVEDATA_ERROR_BROKEN: i32 = -2147306490       // 0x8002B406
+pub const CELL_SAVEDATA_ERROR_FAILURE: i32 = -2147306489      // 0x8002B407
+pub const CELL_SAVEDATA_ERROR_BUSY: i32 = -2147306488         // 0x8002B408
+pub const CELL_SAVEDATA_ERROR_NOUSER: i32 = -2147306487       // 0x8002B409
+pub const CELL_SAVEDATA_ERROR_SIZEOVER: i32 = -2147306486     // 0x8002B40A
+pub const CELL_SAVEDATA_ERROR_NODATA: i32 = -2147306485       // 0x8002B40B
+pub const CELL_SAVEDATA_ERROR_NOTSUPPORTED: i32 = -2147306484 // 0x8002B40C
+
+// Non-error returns
+pub const CELL_SAVEDATA_RET_OK: i32 = 0i32
+pub const CELL_SAVEDATA_RET_CANCEL: i32 = 1i32
+
+// Default guest callback scratch window
+pub const SAVEDATA_SCRATCH_BASE: u32 = 0x024E0000u32
+pub const SAVEDATA_SCRATCH_SIZE: u32 = 0x00020000u32
+pub const SAVEDATA_CBRESULT_SIZE: u32 = 20u32
+pub const SAVEDATA_STATGET_SIZE: u32 = 1704u32
+pub const SAVEDATA_STATSET_SIZE: u32 = 16u32
+pub const SAVEDATA_FILEGET_SIZE: u32 = 0x44u32
+pub const SAVEDATA_FILESET_SIZE: u32 = 0x30u32
+pub const SAVEDATA_DIRLIST_ENTRY_SIZE: u32 = 48u32
+pub const SAVEDATA_FILESTAT_ENTRY_SIZE: u32 = 56u32
+pub const SAVEDATA_ARG9_SP_OFF: u32 = 112u32
+pub const SAVEDATA_DEFAULT_FREE_KB: i32 = 1048576i32
+
+pub struct SaveDataSystemParam {
+    pub title: str
+    pub subtitle: str
+    pub detail: str
+    pub attribute: u32
+    pub list_param: str
+}
+
+pub fn SaveDataSystemParam.new() -> SaveDataSystemParam {
+    SaveDataSystemParam {
+        title: "",
+        subtitle: "",
+        detail: "",
+        attribute: 0u32,
+        list_param: "",
+    }
+}
+
+pub struct SaveDataFileStat {
+    pub file_type: u32
+    pub size: u64
+    pub atime: i64
+    pub mtime: i64
+    pub ctime: i64
+    pub file_name: str
+}
+
+pub struct SaveDataDirEntry {
+    pub dir_name: str
+    pub list_param: str
+    pub mtime: i64
+    pub subtitle: str
+}
+
+pub struct SaveDataStatInfo {
+    pub hdd_free_size_kb: i32
+    pub is_new_data: bool
+    pub dir_name: str
+    pub atime: i64
+    pub mtime: i64
+    pub ctime: i64
+    pub param: SaveDataSystemParam
+    pub size_kb: i32
+    pub sys_size_kb: i32
+    pub file_num: u32
+    pub files: Vec<SaveDataFileStat>
+}
+
+pub struct SaveDataFileRequest {
+    pub file_op: u32
+    pub file_type: u32
+    pub secure_file_id: [u8; 16]
+    pub file_name: str
+    pub file_offset: u32
+    pub file_size: u32
+    pub file_buf_size: u32
+    pub file_buf_ea: u32
+}
+
+pub struct CellSaveDataRuntime {
+    pub save_root: str
+    pub scratch_base: u32
+    pub scratch_size: u32
+    pub scratch_next: u32
+    pub free_kb: i32
+}
+
+pub fn CellSaveDataRuntime.new() -> CellSaveDataRuntime {
+    CellSaveDataRuntime {
+        save_root: "savedata",
+        scratch_base: SAVEDATA_SCRATCH_BASE,
+        scratch_size: SAVEDATA_SCRATCH_SIZE,
+        scratch_next: SAVEDATA_SCRATCH_BASE,
+        free_kb: SAVEDATA_DEFAULT_FREE_KB,
+    }
+}
+
+pub fn CellSaveDataRuntime.new_with_root(root: str) -> CellSaveDataRuntime {
+    let rt = CellSaveDataRuntime.new()
+    rt.save_root = normalize_slashes(root)
+    rt
+}
+
+pub fn CellSaveDataRuntime.set_save_root(mut rt: CellSaveDataRuntime, root: str) {
+    rt.save_root = normalize_slashes(root)
+}
+
+pub fn CellSaveDataRuntime.get_save_root(rt: CellSaveDataRuntime) -> str {
+    rt.save_root.clone()
+}
+
+pub fn CellSaveDataRuntime.init_from_env(mut rt: CellSaveDataRuntime) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("SAVEDATA_ROOT") is .Some(val) {
+        rt.save_root = normalize_slashes(val)
+    }
+}
+
+pub fn CellSaveDataRuntime.set_scratch_region(mut rt: CellSaveDataRuntime, base: u32, size: u32) -> i32 {
+    if base == 0u32 || (base & 15u32) != 0u32 || size < 0x20000u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    if base.to_u64() + size.to_u64() > 0xFFFFFFFFu64 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    rt.scratch_base = base
+    rt.scratch_size = size
+    rt.scratch_next = base
+    ps3_core.CELL_OK
+}
+
+priv fn scratch_reset(mut rt: CellSaveDataRuntime) {
+    rt.scratch_next = rt.scratch_base
+}
+
+@overflow(wrap)
+priv fn scratch_alloc(mut rt: CellSaveDataRuntime, mut vm: ps3_vm.GuestVm, size: u32) -> u32 {
+    let aligned = (size + 0xFu32) & 0xFFFFFFF0u32
+    if rt.scratch_next.to_u64() + aligned.to_u64() > rt.scratch_base.to_u64() + rt.scratch_size.to_u64() {
+        return 0u32
+    }
+    let addr = rt.scratch_next
+    rt.scratch_next = rt.scratch_next + aligned
+    vm.memset(addr, 0u8, aligned.to_u64())
+    addr
+}
+
+priv fn savedata_system_file(name: str) -> bool {
+    name == "PARAM.SFO" || name == "PARAM.PFD"
+}
+
+priv fn savedata_content_type(name: str) -> u32 {
+    if name == "ICON0.PNG" { return CELL_SAVEDATA_FILETYPE_CONTENT_ICON0 }
+    if name == "ICON1.PAM" { return CELL_SAVEDATA_FILETYPE_CONTENT_ICON1 }
+    if name == "PIC1.PNG" { return CELL_SAVEDATA_FILETYPE_CONTENT_PIC1 }
+    if name == "SND0.AT3" { return CELL_SAVEDATA_FILETYPE_CONTENT_SND0 }
+    CELL_SAVEDATA_FILETYPE_NORMALFILE
+}
+
+priv fn savedata_resolve_filename(file_type: u32, explicit_name: str) -> Option<str> {
+    match file_type {
+        2u32 => .Some("ICON0.PNG"),
+        3u32 => .Some("ICON1.PAM"),
+        4u32 => .Some("PIC1.PNG"),
+        5u32 => .Some("SND0.AT3"),
+        0u32 => .Some(explicit_name.clone()),
+        1u32 => .Some(explicit_name.clone()),
+        _ => .None,
+    }
+}
+
+priv fn pfd_has(save_path: str, name: str) -> bool needs { std.sys.Fs } {
+    let pfd = path_join(save_path, "PARAM.PFD")
+    let res: Option<str> = try std.sys.Fs.read_text(pfd)
+    let .Some(text) = res else { return false }
+    let b: [u8] = text
+    let start: u64 = 0u64
+    for i in 0u64..=b.len() {
+        if i == b.len() || b[i] == 10u8 || b[i] == 13u8 {
+            if i > start {
+                let line = str_slice_bytes(b, start, i)
+                if line == name { return true }
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn pfd_add(save_path: str, name: str) needs { std.sys.Fs } {
+    if pfd_has(save_path, name) { return }
+    let pfd = path_join(save_path, "PARAM.PFD")
+    let buf = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read(pfd)) is .Ok(existing) {
+        buf.push_bytes(existing.view_of())
+    }
+    buf.push_str(name)
+    buf.push_byte(10u8)
+    let _ = try std.sys.Fs.write(pfd, buf.into_vec())
+}
+
+priv fn savedata_file_type(save_path: str, name: str) -> u32 needs { std.sys.Fs } {
+    let t = savedata_content_type(name)
+    if t == CELL_SAVEDATA_FILETYPE_NORMALFILE && pfd_has(save_path, name) {
+        CELL_SAVEDATA_FILETYPE_SECUREFILE
+    } else {
+        t
+    }
+}
+
+priv fn dir_has_save(save_path: str) -> bool needs { std.sys.Fs } {
+    if !fs_dir_exists(save_path) { return false }
+    fs_file_exists(path_join(save_path, "PARAM.SFO"))
+}
+
+priv fn write_savedata_sfo(save_path: str, param: SaveDataSystemParam) -> i32 needs { std.sys.Fs } {
+    if !fs_make_dir_all(save_path) {
+        return CELL_SAVEDATA_ERROR_ACCESS_ERROR
+    }
+    let sfo = ParamSfo.new()
+    sfo.set_utf8_max("TITLE", param.title, CELL_SAVEDATA_SYSP_TITLE_SIZE.to_u32())
+    sfo.set_utf8_max("SUB_TITLE", param.subtitle, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE.to_u32())
+    sfo.set_utf8_max("DETAIL", param.detail, CELL_SAVEDATA_SYSP_DETAIL_SIZE.to_u32())
+    sfo.set_int32("ATTRIBUTE", param.attribute)
+    let lp_bytes: [u8] = param.list_param
+    sfo.set_utf8_special("LIST_PARAM", lp_bytes, CELL_SAVEDATA_SYSP_LPARAM_SIZE.to_u32())
+    let sfo_path = path_join(save_path, "PARAM.SFO")
+    if sfo.save_file(sfo_path) == ps3_core.CELL_OK {
+        ps3_core.CELL_OK
+    } else {
+        CELL_SAVEDATA_ERROR_ACCESS_ERROR
+    }
+}
+
+priv fn read_savedata_sfo(save_path: str) -> SaveDataSystemParam needs { std.sys.Fs } {
+    let out = SaveDataSystemParam.new()
+    let sfo_path = path_join(save_path, "PARAM.SFO")
+    let raw_res = try std.sys.Fs.read(sfo_path)
+    let .Ok(raw) = raw_res else { return out }
+    let view = raw.view_of()
+
+    // Try real binary PARAM.SFO first
+    if ParamSfo.decode(view) is .Ok(sfo) {
+        if sfo.get_string("TITLE") is .Some(v) { out.title = v }
+        if sfo.get_string("SUB_TITLE") is .Some(v) { out.subtitle = v }
+        if sfo.get_string("DETAIL") is .Some(v) { out.detail = v }
+        if sfo.get_int("ATTRIBUTE") is .Some(v) { out.attribute = v }
+        if sfo.get_string("LIST_PARAM") is .Some(v) { out.list_param = v }
+        return out
+    }
+
+    // Fallback: legacy text key=value PARAM.SFO format
+    let start: u64 = 0u64
+    for i in 0u64..=view.len() {
+        if i == view.len() || view[i] == 10u8 || view[i] == 13u8 {
+            if i > start {
+                let line = str_slice_bytes(view, start, i)
+                if str_starts_with(line, "TITLE=") {
+                    out.title = str_slice_bytes(view, start + 6u64, i)
+                } else if str_starts_with(line, "SUB_TITLE=") {
+                    out.subtitle = str_slice_bytes(view, start + 10u64, i)
+                } else if str_starts_with(line, "DETAIL=") {
+                    out.detail = str_slice_bytes(view, start + 7u64, i)
+                } else if str_starts_with(line, "ATTRIBUTE=") {
+                    if parse_u64_ascii(str_slice_bytes(view, start + 10u64, i)) is .Some(n) {
+                        out.attribute = n.to_u32()
+                    }
+                } else if str_starts_with(line, "LIST_PARAM=") {
+                    out.list_param = str_slice_bytes(view, start + 11u64, i)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn ts_to_sec(ts: std.time.Timestamp) -> i64 {
+    ts.ns / 1000000000i64
+}
+
+priv fn clone_dir_entry(e: SaveDataDirEntry) -> SaveDataDirEntry {
+    SaveDataDirEntry {
+        dir_name: e.dir_name.clone(),
+        list_param: e.list_param.clone(),
+        mtime: e.mtime,
+        subtitle: e.subtitle.clone(),
+    }
+}
+
+pub fn CellSaveDataRuntime.enumerate_dirs(rt: CellSaveDataRuntime, prefix: str, max_dirs: u32, sort_type: u32, sort_order: u32) -> Vec<SaveDataDirEntry> needs { std.sys.Fs } {
+    let _ = fs_make_dir_all(rt.save_root)
+    let out: Vec<SaveDataDirEntry> = []
+    let list_res = try std.sys.Fs.list(rt.save_root)
+    let .Ok(entries) = list_res else { return out }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.name == "." || e.name == ".." { continue }
+        if prefix.len() > 0u64 && !str_starts_with(e.name, prefix) { continue }
+        let full = path_join(rt.save_root, e.name)
+        let st_res = try std.sys.Fs.stat(full)
+        let .Ok(st) = st_res else { continue }
+        if !(st.kind is .Dir) { continue }
+        let sfo = read_savedata_sfo(full)
+        out.push(SaveDataDirEntry {
+            dir_name: e.name.clone(),
+            list_param: sfo.list_param,
+            mtime: ts_to_sec(st.modified),
+            subtitle: sfo.subtitle,
+        })
+    }
+
+    // Sort matching sortType/sortOrder
+    let n = out.len()
+    for i in 1u64..n {
+        let cur = clone_dir_entry(out[i])
+        let j = i
+        while j > 0u64 {
+            let prev = clone_dir_entry(out[j - 1u64])
+            let cmp = if sort_type == CELL_SAVEDATA_SORTTYPE_SUBTITLE {
+                str_cmp_lex(prev.subtitle, cur.subtitle)
+            } else {
+                if prev.mtime < cur.mtime { -1i32 } else if prev.mtime > cur.mtime { 1i32 } else { str_cmp_lex(prev.dir_name, cur.dir_name) }
+            }
+            let swap = if sort_order == CELL_SAVEDATA_SORTORDER_ASCENT {
+                cmp > 0i32
+            } else {
+                cmp < 0i32
+            }
+            if !swap { break }
+            out[j] = move prev
+            j = j - 1u64
+        }
+        out[j] = move cur
+    }
+
+    if max_dirs > 0u32 && out.len() > max_dirs.to_u64() {
+        out.truncate(max_dirs.to_u64())
+    }
+    out
+}
+
+priv fn enumerate_save_files(save_path: str, max_files: u32) -> (u32, Vec<SaveDataFileStat>) needs { std.sys.Fs } {
+    let out: Vec<SaveDataFileStat> = []
+    let list_res = try std.sys.Fs.list(save_path)
+    let .Ok(entries) = list_res else { return (0u32, move out) }
+    let total: u32 = 0u32
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.name == "." || e.name == ".." || savedata_system_file(e.name) { continue }
+        let full = path_join(save_path, e.name)
+        let st_res = try std.sys.Fs.stat(full)
+        let .Ok(st) = st_res else { continue }
+        if !(st.kind is .File) { continue }
+        if out.len() < max_files.to_u64() {
+            let sec = ts_to_sec(st.modified)
+            let csec = ts_to_sec(st.changed)
+            out.push(SaveDataFileStat {
+                file_type: savedata_file_type(save_path, e.name),
+                size: st.len,
+                atime: sec,
+                mtime: sec,
+                ctime: csec,
+                file_name: e.name,
+            })
+        }
+        total = total + 1u32
+    }
+    (total, move out)
+}
+
+// Host/direct stat query for a savedata directory
+pub fn CellSaveDataRuntime.stat(rt: CellSaveDataRuntime, dir_name: str, file_list_max: u32) -> Result<SaveDataStatInfo, i32> needs { std.sys.Fs } {
+    if !is_valid_entry_name(dir_name, CELL_SAVEDATA_DIRNAME_SIZE) {
+        return .Err(CELL_SAVEDATA_ERROR_PARAM)
+    }
+    let save_path = path_join(rt.save_root, dir_name)
+    let is_new = !dir_has_save(save_path)
+    let atime: i64 = 0i64
+    let mtime: i64 = 0i64
+    let ctime: i64 = 0i64
+    let param = SaveDataSystemParam.new()
+    let files: Vec<SaveDataFileStat> = []
+    let file_num: u32 = 0u32
+    let total_bytes: u64 = 0u64
+
+    if !is_new {
+        if (try std.sys.Fs.stat(save_path)) is .Ok(st) {
+            atime = ts_to_sec(st.modified)
+            mtime = ts_to_sec(st.modified)
+            ctime = ts_to_sec(st.changed)
+        }
+        param = read_savedata_sfo(save_path)
+        let (fn_count, fl) = enumerate_save_files(save_path, file_list_max)
+        file_num = fn_count
+        for i in 0u64..fl.len() {
+            total_bytes = total_bytes + fl[i].size
+        }
+        files = move fl
+    }
+    let size_kb = ((total_bytes + 1023u64) / 1024u64).to_i32()
+    .Ok(SaveDataStatInfo {
+        hdd_free_size_kb: rt.free_kb,
+        is_new_data: is_new,
+        dir_name: dir_name.clone(),
+        atime,
+        mtime,
+        ctime,
+        param,
+        size_kb,
+        sys_size_kb: 0i32,
+        file_num,
+        files,
+    })
+}
+
+// Host/direct file operation (READ/WRITE/WRITE_NOTRUNC/DELETE)
+pub fn CellSaveDataRuntime.file_op(
+    rt: CellSaveDataRuntime,
+    dir_name: str,
+    op: u32,
+    file_type: u32,
+    file_name: str,
+    offset: u64,
+    data: [u8],
+    max_len: u64
+) -> Result<Vec<u8>, i32> needs { std.sys.Fs } {
+    if !is_valid_entry_name(dir_name, CELL_SAVEDATA_DIRNAME_SIZE) {
+        return .Err(CELL_SAVEDATA_ERROR_PARAM)
+    }
+    let .Some(resolved) = savedata_resolve_filename(file_type, file_name) else {
+        return .Err(CELL_SAVEDATA_ERROR_PARAM)
+    }
+    if !is_valid_entry_name(resolved, CELL_SAVEDATA_FILENAME_SIZE) {
+        return .Err(CELL_SAVEDATA_ERROR_PARAM)
+    }
+    let save_path = path_join(rt.save_root, dir_name)
+    let file_path = path_join(save_path, resolved)
+
+    match op {
+        0u32 => { // READ
+            let res = try std.sys.Fs.read(file_path)
+            let .Ok(all) = res else { return .Err(CELL_SAVEDATA_ERROR_ACCESS_ERROR) }
+            if offset >= all.len() {
+                return .Ok([])
+            }
+            let avail = all.len() - offset
+            let want = if max_len < avail { max_len } else { avail }
+            let out = Vec.with_capacity<u8>(want)
+            for i in 0u64..want {
+                out.push(all[offset + i])
+            }
+            .Ok(move out)
+        }
+        1u32 => { // WRITE
+            if !fs_make_dir_all(save_path) {
+                return .Err(CELL_SAVEDATA_ERROR_ACCESS_ERROR)
+            }
+            let write_len = if data.len() < max_len { data.len() } else { max_len }
+            let buf = std.bytes.Bytes.new()
+            if offset > 0u64 {
+                if (try std.sys.Fs.read(file_path)) is .Ok(existing) {
+                    buf.push_bytes(existing.view_of())
+                }
+                while buf.len() < offset {
+                    buf.push_byte(0u8)
+                }
+                for i in 0u64..write_len {
+                    if offset + i < buf.len() {
+                        buf.set(offset + i, data[i])
+                    } else {
+                        buf.push_byte(data[i])
+                    }
+                }
+            } else {
+                for i in 0u64..write_len {
+                    buf.push_byte(data[i])
+                }
+            }
+            let out_len = write_len
+            let wres = try std.sys.Fs.write(file_path, buf.into_vec())
+            if wres.is_err() {
+                return .Err(CELL_SAVEDATA_ERROR_ACCESS_ERROR)
+            }
+            if file_type == CELL_SAVEDATA_FILETYPE_SECUREFILE {
+                pfd_add(save_path, resolved)
+            }
+            let count_buf = Vec.with_capacity<u8>(out_len)
+            for i in 0u64..out_len {
+                count_buf.push(data[i])
+            }
+            .Ok(move count_buf)
+        }
+        3u32 => { // WRITE_NOTRUNC
+            if !fs_make_dir_all(save_path) {
+                return .Err(CELL_SAVEDATA_ERROR_ACCESS_ERROR)
+            }
+            let write_len = if data.len() < max_len { data.len() } else { max_len }
+            let buf = std.bytes.Bytes.new()
+            if (try std.sys.Fs.read(file_path)) is .Ok(existing) {
+                buf.push_bytes(existing.view_of())
+            }
+            while buf.len() < offset {
+                buf.push_byte(0u8)
+            }
+            for i in 0u64..write_len {
+                if offset + i < buf.len() {
+                    buf.set(offset + i, data[i])
+                } else {
+                    buf.push_byte(data[i])
+                }
+            }
+            let wres = try std.sys.Fs.write(file_path, buf.into_vec())
+            if wres.is_err() {
+                return .Err(CELL_SAVEDATA_ERROR_ACCESS_ERROR)
+            }
+            if file_type == CELL_SAVEDATA_FILETYPE_SECUREFILE {
+                pfd_add(save_path, resolved)
+            }
+            let count_buf = Vec.with_capacity<u8>(write_len)
+            for i in 0u64..write_len {
+                count_buf.push(data[i])
+            }
+            .Ok(move count_buf)
+        }
+        2u32 => { // DELETE
+            let _ = try std.sys.Fs.remove(file_path)
+            .Ok([])
+        }
+        _ => .Ok([]),
+    }
+}
+
+// Guest-marshaled file op execution
+priv fn process_guest_file_op(rt: CellSaveDataRuntime, mut vm: ps3_vm.GuestVm, dir_name: str, req: SaveDataFileRequest) -> i32 needs { std.sys.Fs } {
+    if req.file_op != CELL_SAVEDATA_FILEOP_DELETE && req.file_buf_ea == 0u32 && (req.file_size != 0u32 || req.file_buf_size != 0u32) {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let xfer_len = if req.file_size < req.file_buf_size { req.file_size } else { req.file_buf_size }
+    match req.file_op {
+        0u32 => { // READ
+            let res = rt.file_op(dir_name, 0u32, req.file_type, req.file_name, req.file_offset.to_u64(), [], xfer_len.to_u64())
+            match res {
+                .Ok(bytes) => {
+                    if req.file_buf_ea != 0u32 && bytes.len() > 0u64 {
+                        vm.write_bytes(req.file_buf_ea, bytes.view_of())
+                    }
+                    bytes.len().to_i32()
+                }
+                .Err(e) => e,
+            }
+        }
+        1u32 => { // WRITE
+            let payload = if req.file_buf_ea != 0u32 && xfer_len > 0u32 {
+                vm.read_bytes(req.file_buf_ea, xfer_len.to_u64())
+            } else {
+                []
+            }
+            match rt.file_op(dir_name, 1u32, req.file_type, req.file_name, req.file_offset.to_u64(), payload.view_of(), xfer_len.to_u64()) {
+                .Ok(bytes) => bytes.len().to_i32(),
+                .Err(e) => e,
+            }
+        }
+        3u32 => { // WRITE_NOTRUNC
+            let payload = if req.file_buf_ea != 0u32 && xfer_len > 0u32 {
+                vm.read_bytes(req.file_buf_ea, xfer_len.to_u64())
+            } else {
+                []
+            }
+            match rt.file_op(dir_name, 3u32, req.file_type, req.file_name, req.file_offset.to_u64(), payload.view_of(), xfer_len.to_u64()) {
+                .Ok(bytes) => bytes.len().to_i32(),
+                .Err(e) => e,
+            }
+        }
+        2u32 => { // DELETE
+            match rt.file_op(dir_name, 2u32, req.file_type, req.file_name, 0u64, [], 0u64) {
+                .Ok(_) => 0i32,
+                .Err(e) => e,
+            }
+        }
+        _ => 0i32,
+    }
+}
+
+priv fn marshal_cbresult_init(mut vm: ps3_vm.GuestVm, addr: u32, result: i32, userdata_ea: u32) {
+    vm.write_u32(addr, result.to_u32())
+    vm.write_u32(addr + 4u32, 0u32)
+    vm.write_u32(addr + 8u32, 0u32)
+    vm.write_u32(addr + 12u32, 0u32)
+    vm.write_u32(addr + 16u32, userdata_ea)
+}
+
+priv fn read_guest_sysparam(vm: ps3_vm.GuestVm, addr: u32) -> SaveDataSystemParam {
+    SaveDataSystemParam {
+        title: vm.read_cstr(addr, CELL_SAVEDATA_SYSP_TITLE_SIZE),
+        subtitle: vm.read_cstr(addr + 128u32, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE),
+        detail: vm.read_cstr(addr + 256u32, CELL_SAVEDATA_SYSP_DETAIL_SIZE),
+        attribute: vm.read_u32(addr + 1280u32),
+        list_param: vm.read_cstr(addr + 1288u32, CELL_SAVEDATA_SYSP_LPARAM_SIZE),
+    }
+}
+
+priv fn write_guest_sysparam(mut vm: ps3_vm.GuestVm, addr: u32, p: SaveDataSystemParam) {
+    vm.memset(addr, 0u8, CELL_SAVEDATA_SYSP_SIZE)
+    write_guest_fixed_str(mut vm, addr, p.title, CELL_SAVEDATA_SYSP_TITLE_SIZE)
+    write_guest_fixed_str(mut vm, addr + 128u32, p.subtitle, CELL_SAVEDATA_SYSP_SUBTITLE_SIZE)
+    write_guest_fixed_str(mut vm, addr + 256u32, p.detail, CELL_SAVEDATA_SYSP_DETAIL_SIZE)
+    vm.write_u32(addr + 1280u32, p.attribute)
+    write_guest_fixed_str(mut vm, addr + 1288u32, p.list_param, CELL_SAVEDATA_SYSP_LPARAM_SIZE)
+}
+
+priv fn write_guest_dirlist(mut vm: ps3_vm.GuestVm, dst_ea: u32, dirs: [SaveDataDirEntry], count: u64) {
+    for i in 0u64..count {
+        let addr = dst_ea + (i.to_u32() * SAVEDATA_DIRLIST_ENTRY_SIZE)
+        vm.memset(addr, 0u8, SAVEDATA_DIRLIST_ENTRY_SIZE.to_u64())
+        write_guest_fixed_str(mut vm, addr, dirs[i].dir_name, CELL_SAVEDATA_DIRNAME_SIZE)
+        write_guest_fixed_str(mut vm, addr + 32u32, dirs[i].list_param, CELL_SAVEDATA_SYSP_LPARAM_SIZE)
+    }
+}
+
+// Core callback-driven save/load execution (mirrors savedata_execute in cellSaveData.c)
+pub fn CellSaveDataRuntime.execute(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    dir_name: str,
+    is_save: bool,
+    set_buf_ea: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if !is_valid_entry_name(dir_name, CELL_SAVEDATA_DIRNAME_SIZE) || func_stat_opd == 0u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let file_list_max = if set_buf_ea != 0u32 {
+        vm.read_u32(set_buf_ea + 4u32)
+    } else {
+        64u32
+    }
+    if file_list_max > CELL_SAVEDATA_LISTITEM_MAX {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let stat_info = match rt.stat(dir_name, file_list_max) {
+        .Ok(info) => info,
+        .Err(e) => { return e }
+    }
+
+    // 1. Marshal & dispatch funcStat
+    scratch_reset(mut rt)
+    let cb_ea = scratch_alloc(mut rt, mut vm, SAVEDATA_CBRESULT_SIZE)
+    let get_ea = scratch_alloc(mut rt, mut vm, SAVEDATA_STATGET_SIZE)
+    let set_ea = scratch_alloc(mut rt, mut vm, SAVEDATA_STATSET_SIZE)
+    if cb_ea == 0u32 || get_ea == 0u32 || set_ea == 0u32 {
+        return CELL_SAVEDATA_ERROR_INTERNAL
+    }
+
+    let cur_userdata = userdata_ea
+    marshal_cbresult_init(mut vm, cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, cur_userdata)
+    vm.write_u32(get_ea, stat_info.hdd_free_size_kb.to_u32())
+    vm.write_u32(get_ea + 4u32, if stat_info.is_new_data { 1u32 } else { 0u32 })
+    vm.write_u64(get_ea + 8u32, stat_info.atime.to_u64())
+    vm.write_u64(get_ea + 16u32, stat_info.mtime.to_u64())
+    vm.write_u64(get_ea + 24u32, stat_info.ctime.to_u64())
+    write_guest_fixed_str(mut vm, get_ea + 32u32, dir_name, CELL_SAVEDATA_DIRNAME_SIZE)
+    write_guest_sysparam(mut vm, get_ea + 64u32, stat_info.param)
+    vm.write_u32(get_ea + 1616u32, 0u32)
+    vm.write_u32(get_ea + 1620u32, stat_info.size_kb.to_u32())
+    vm.write_u32(get_ea + 1624u32, stat_info.sys_size_kb.to_u32())
+    vm.write_u32(get_ea + 1628u32, stat_info.file_num)
+
+    let list_num = stat_info.files.len().to_u32()
+    vm.write_u32(get_ea + 1632u32, list_num)
+    if list_num > 0u32 {
+        let files_ea = scratch_alloc(mut rt, mut vm, list_num * SAVEDATA_FILESTAT_ENTRY_SIZE)
+        if files_ea == 0u32 {
+            return CELL_SAVEDATA_ERROR_INTERNAL
+        }
+        vm.write_u32(get_ea + 1636u32, files_ea)
+        for i in 0u64..stat_info.files.len() {
+            let f = stat_info.files[i]
+            let dst = files_ea + (i.to_u32() * SAVEDATA_FILESTAT_ENTRY_SIZE)
+            vm.write_u32(dst, f.file_type)
+            vm.write_u64(dst + 8u32, f.size)
+            vm.write_u64(dst + 16u32, f.atime.to_u64())
+            vm.write_u64(dst + 24u32, f.mtime.to_u64())
+            vm.write_u64(dst + 32u32, f.ctime.to_u64())
+            write_guest_fixed_str(mut vm, dst + 40u32, f.file_name, CELL_SAVEDATA_FILENAME_SIZE)
+        }
+    } else {
+        vm.write_u32(get_ea + 1636u32, 0u32)
+    }
+
+    on_call(mut vm, func_stat_opd, cb_ea, get_ea, set_ea)
+    cur_userdata = vm.read_u32(cb_ea + 16u32)
+    let stat_result = vm.read_u32(cb_ea).to_i32()
+    let set_param_ea = vm.read_u32(set_ea)
+
+    if stat_result < 0i32 {
+        if stat_result == CELL_SAVEDATA_CBRESULT_ERR_NODATA {
+            return CELL_SAVEDATA_ERROR_NODATA
+        }
+        return CELL_SAVEDATA_ERROR_CBRESULT
+    }
+
+    // 2. Write real binary PARAM.SFO when saving with setParam
+    if is_save && set_param_ea != 0u32 {
+        let save_path = path_join(rt.save_root, dir_name)
+        let sp = read_guest_sysparam(vm, set_param_ea)
+        let rc = write_savedata_sfo(save_path, sp)
+        if rc != ps3_core.CELL_OK {
+            return rc
+        }
+    }
+
+    // 3. Dispatch funcFile loop while callback returns OK_NEXT
+    let last_result = stat_result
+    if func_file_opd != 0u32 && stat_result == CELL_SAVEDATA_CBRESULT_OK_NEXT {
+        let exc_size: u32 = 0u32
+        loop {
+            scratch_reset(mut rt)
+            let fcb = scratch_alloc(mut rt, mut vm, SAVEDATA_CBRESULT_SIZE)
+            let fget = scratch_alloc(mut rt, mut vm, SAVEDATA_FILEGET_SIZE)
+            let fset = scratch_alloc(mut rt, mut vm, SAVEDATA_FILESET_SIZE)
+            if fcb == 0u32 || fget == 0u32 || fset == 0u32 {
+                return CELL_SAVEDATA_ERROR_INTERNAL
+            }
+            marshal_cbresult_init(mut vm, fcb, CELL_SAVEDATA_CBRESULT_OK_NEXT, cur_userdata)
+            vm.write_u32(fget, exc_size)
+            on_call(mut vm, func_file_opd, fcb, fget, fset)
+            cur_userdata = vm.read_u32(fcb + 16u32)
+            last_result = vm.read_u32(fcb).to_i32()
+            if last_result != CELL_SAVEDATA_CBRESULT_OK_NEXT {
+                break
+            }
+            let name_ea = vm.read_u32(fset + 28u32)
+            let sec_id: [u8; 16] = [0u8; 16]
+            for b in 0u64..16u64 {
+                sec_id[b] = vm.read_u8(fset + 12u32 + b.to_u32())
+            }
+            let req = SaveDataFileRequest {
+                file_op: vm.read_u32(fset),
+                file_type: vm.read_u32(fset + 8u32),
+                secure_file_id: sec_id,
+                file_name: if name_ea != 0u32 { vm.read_cstr(name_ea, CELL_SAVEDATA_FILENAME_SIZE) } else { "" },
+                file_offset: vm.read_u32(fset + 32u32),
+                file_size: vm.read_u32(fset + 36u32),
+                file_buf_size: vm.read_u32(fset + 40u32),
+                file_buf_ea: vm.read_u32(fset + 44u32),
+            }
+            let exc = process_guest_file_op(rt, mut vm, dir_name, req)
+            if exc < 0i32 {
+                return exc
+            }
+            exc_size = exc.to_u32()
+        }
+    }
+
+    if last_result < 0i32 {
+        if last_result == CELL_SAVEDATA_CBRESULT_ERR_NODATA {
+            return CELL_SAVEDATA_ERROR_NODATA
+        }
+        return CELL_SAVEDATA_ERROR_CBRESULT
+    }
+    ps3_core.CELL_OK
+}
+
+priv fn savedata_list_common(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    is_save: bool,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_list_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if set_list_ea == 0u32 || set_buf_ea == 0u32 || func_list_opd == 0u32 || func_stat_opd == 0u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let sort_type = vm.read_u32(set_list_ea)
+    let sort_order = vm.read_u32(set_list_ea + 4u32)
+    let prefix_ea = vm.read_u32(set_list_ea + 8u32)
+    let prefix = if prefix_ea != 0u32 { vm.read_cstr(prefix_ea, CELL_SAVEDATA_PREFIX_SIZE) } else { "" }
+
+    let dir_max_raw = vm.read_u32(set_buf_ea)
+    let dir_max = if dir_max_raw == 0u32 { CELL_SAVEDATA_DIRLIST_MAX } else { dir_max_raw }
+    let dirs = rt.enumerate_dirs(prefix, dir_max, sort_type, sort_order)
+
+    scratch_reset(mut rt)
+    let cb_ea = scratch_alloc(mut rt, mut vm, SAVEDATA_CBRESULT_SIZE)
+    let get_ea = scratch_alloc(mut rt, mut vm, 0x4Cu32)
+    let set_ea = scratch_alloc(mut rt, mut vm, 24u32)
+    if cb_ea == 0u32 || get_ea == 0u32 || set_ea == 0u32 {
+        return CELL_SAVEDATA_ERROR_INTERNAL
+    }
+    let buf_ea = vm.read_u32(set_buf_ea + 36u32)
+    let buf_cap = vm.read_u32(set_buf_ea + 32u32) / SAVEDATA_DIRLIST_ENTRY_SIZE
+    let cap = if dir_max_raw < buf_cap { dir_max_raw } else { buf_cap }
+    let listed = if buf_ea != 0u32 {
+        if dirs.len().to_u32() < cap { dirs.len().to_u32() } else { cap }
+    } else {
+        0u32
+    }
+    if listed > 0u32 {
+        write_guest_dirlist(mut vm, buf_ea, dirs.view_of(), listed.to_u64())
+    }
+    marshal_cbresult_init(mut vm, cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, userdata_ea)
+    vm.write_u32(get_ea, dirs.len().to_u32())
+    vm.write_u32(get_ea + 4u32, listed)
+    vm.write_u32(get_ea + 8u32, if listed > 0u32 { buf_ea } else { 0u32 })
+
+    on_call(mut vm, func_list_opd, cb_ea, get_ea, set_ea)
+    let list_res = vm.read_u32(cb_ea).to_i32()
+    let updated_userdata = vm.read_u32(cb_ea + 16u32)
+    if list_res == CELL_SAVEDATA_CBRESULT_OK_LAST || list_res == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM {
+        return ps3_core.CELL_OK
+    }
+    if list_res < 0i32 {
+        return CELL_SAVEDATA_ERROR_CBRESULT
+    }
+    let focus_ea = vm.read_u32(set_ea + 4u32)
+    let fixed_n = vm.read_u32(set_ea + 8u32)
+    let fixed_ea = vm.read_u32(set_ea + 12u32)
+    let new_ea = vm.read_u32(set_ea + 16u32)
+    let new_name_ea = if new_ea != 0u32 { vm.read_u32(new_ea + 4u32) } else { 0u32 }
+    let pick_ea = if is_save && new_name_ea != 0u32 && fixed_n == 0u32 {
+        new_name_ea
+    } else if fixed_n != 0u32 && fixed_ea != 0u32 {
+        fixed_ea
+    } else if new_name_ea != 0u32 {
+        new_name_ea
+    } else if focus_ea != 0u32 {
+        focus_ea
+    } else {
+        0u32
+    }
+    let selected = if pick_ea != 0u32 {
+        vm.read_cstr(pick_ea, CELL_SAVEDATA_DIRNAME_SIZE)
+    } else if dirs.len() > 0u64 {
+        dirs[0u64].dir_name.clone()
+    } else {
+        ""
+    }
+    if selected.len() == 0u64 {
+        return CELL_SAVEDATA_ERROR_NODATA
+    }
+    rt.execute(mut vm, selected, is_save, set_buf_ea, func_stat_opd, func_file_opd, updated_userdata, on_call)
+}
+
+priv fn savedata_fixed_common(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    is_save: bool,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_fixed_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if set_list_ea == 0u32 || set_buf_ea == 0u32 || func_fixed_opd == 0u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let dir_max = vm.read_u32(set_buf_ea)
+    if dir_max > CELL_SAVEDATA_DIRLIST_MAX {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let sort_type = vm.read_u32(set_list_ea)
+    let sort_order = vm.read_u32(set_list_ea + 4u32)
+    let prefix_ea = vm.read_u32(set_list_ea + 8u32)
+    let prefix = if prefix_ea != 0u32 { vm.read_cstr(prefix_ea, CELL_SAVEDATA_PREFIX_SIZE) } else { "" }
+    let dirs = rt.enumerate_dirs(prefix, dir_max, sort_type, sort_order)
+    let listed = if dirs.len().to_u32() < dir_max { dirs.len().to_u32() } else { dir_max }
+
+    scratch_reset(mut rt)
+    let cb_ea = scratch_alloc(mut rt, mut vm, SAVEDATA_CBRESULT_SIZE)
+    let get_ea = scratch_alloc(mut rt, mut vm, 0x4Cu32)
+    let set_ea = scratch_alloc(mut rt, mut vm, 12u32)
+    let list_ea = if listed > 0u32 {
+        scratch_alloc(mut rt, mut vm, listed * SAVEDATA_DIRLIST_ENTRY_SIZE)
+    } else {
+        0u32
+    }
+    if cb_ea == 0u32 || get_ea == 0u32 || set_ea == 0u32 || (listed > 0u32 && list_ea == 0u32) {
+        return CELL_SAVEDATA_ERROR_INTERNAL
+    }
+    if listed > 0u32 {
+        write_guest_dirlist(mut vm, list_ea, dirs.view_of(), listed.to_u64())
+    }
+    marshal_cbresult_init(mut vm, cb_ea, CELL_SAVEDATA_CBRESULT_OK_NEXT, userdata_ea)
+    vm.write_u32(get_ea, dirs.len().to_u32())
+    vm.write_u32(get_ea + 4u32, listed)
+    vm.write_u32(get_ea + 8u32, list_ea)
+
+    on_call(mut vm, func_fixed_opd, cb_ea, get_ea, set_ea)
+    let result = vm.read_u32(cb_ea).to_i32()
+    let updated_userdata = vm.read_u32(cb_ea + 16u32)
+    if result == CELL_SAVEDATA_CBRESULT_OK_LAST || result == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM {
+        return ps3_core.CELL_OK
+    }
+    if result != CELL_SAVEDATA_CBRESULT_OK_NEXT {
+        return CELL_SAVEDATA_ERROR_CBRESULT
+    }
+    if func_stat_opd == 0u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let selected_ea = vm.read_u32(set_ea)
+    let option = vm.read_u32(set_ea + 8u32)
+    if selected_ea == 0u32 || option > 1u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let dir_name = vm.read_cstr(selected_ea, CELL_SAVEDATA_DIRNAME_SIZE)
+    if !is_valid_entry_name(dir_name, CELL_SAVEDATA_DIRNAME_SIZE) {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    rt.execute(mut vm, dir_name, is_save, set_buf_ea, func_stat_opd, func_file_opd, updated_userdata, on_call)
+}
+
+// Public cellSaveData entry points
+pub fn CellSaveDataRuntime.auto_save2(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    dir_name_ea: u32,
+    _err_dialog: u32,
+    set_buf_ea: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if dir_name_ea == 0u32 || set_buf_ea == 0u32 || func_stat_opd == 0u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let dir_name = vm.read_cstr(dir_name_ea, CELL_SAVEDATA_DIRNAME_SIZE)
+    rt.execute(mut vm, dir_name, true, set_buf_ea, func_stat_opd, func_file_opd, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.auto_load2(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    dir_name_ea: u32,
+    _err_dialog: u32,
+    set_buf_ea: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if dir_name_ea == 0u32 || set_buf_ea == 0u32 || func_stat_opd == 0u32 {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let dir_name = vm.read_cstr(dir_name_ea, CELL_SAVEDATA_DIRNAME_SIZE)
+    let r = rt.execute(mut vm, dir_name, false, set_buf_ea, func_stat_opd, func_file_opd, userdata_ea, on_call)
+    // Preserve flOw compatibility from cellSaveData.c: callback already saw isNewData=1
+    if r == CELL_SAVEDATA_ERROR_NODATA { ps3_core.CELL_OK } else { r }
+}
+
+pub fn CellSaveDataRuntime.auto_save(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    dir_name_ea: u32,
+    err_dialog: u32,
+    set_buf_ea: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.auto_save2(mut vm, version, dir_name_ea, err_dialog, set_buf_ea, func_stat_opd, func_file_opd, container, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.auto_load(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    dir_name_ea: u32,
+    err_dialog: u32,
+    set_buf_ea: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.auto_load2(mut vm, version, dir_name_ea, err_dialog, set_buf_ea, func_stat_opd, func_file_opd, container, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.list_save2(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_list_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    savedata_list_common(mut rt, mut vm, true, set_list_ea, set_buf_ea, func_list_opd, func_stat_opd, func_file_opd, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.list_load2(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_list_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    savedata_list_common(mut rt, mut vm, false, set_list_ea, set_buf_ea, func_list_opd, func_stat_opd, func_file_opd, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.list_auto_save(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    err_dialog: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_fixed_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if err_dialog > 2u32 { return CELL_SAVEDATA_ERROR_PARAM }
+    savedata_fixed_common(mut rt, mut vm, true, set_list_ea, set_buf_ea, func_fixed_opd, func_stat_opd, func_file_opd, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.list_auto_load(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    err_dialog: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_fixed_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    if err_dialog > 2u32 { return CELL_SAVEDATA_ERROR_PARAM }
+    savedata_fixed_common(mut rt, mut vm, false, set_list_ea, set_buf_ea, func_fixed_opd, func_stat_opd, func_file_opd, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.fixed_save2(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_fixed_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    savedata_fixed_common(mut rt, mut vm, true, set_list_ea, set_buf_ea, func_fixed_opd, func_stat_opd, func_file_opd, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.fixed_load2(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_fixed_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    _container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    savedata_fixed_common(mut rt, mut vm, false, set_list_ea, set_buf_ea, func_fixed_opd, func_stat_opd, func_file_opd, userdata_ea, on_call)
+}
+
+// Pre-3.00 v1 forwarders & UserAutoSave/UserAutoLoad (9-arg via savedata_read_arg9)
+pub fn CellSaveDataRuntime.list_save(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_list_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.list_save2(mut vm, version, set_list_ea, set_buf_ea, func_list_opd, func_stat_opd, func_file_opd, container, 0u32, on_call)
+}
+
+pub fn CellSaveDataRuntime.list_load(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_list_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.list_load2(mut vm, version, set_list_ea, set_buf_ea, func_list_opd, func_stat_opd, func_file_opd, container, 0u32, on_call)
+}
+
+pub fn CellSaveDataRuntime.fixed_save(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_fixed_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.fixed_save2(mut vm, version, set_list_ea, set_buf_ea, func_fixed_opd, func_stat_opd, func_file_opd, container, 0u32, on_call)
+}
+
+pub fn CellSaveDataRuntime.fixed_load(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    set_list_ea: u32,
+    set_buf_ea: u32,
+    func_fixed_opd: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.fixed_load2(mut vm, version, set_list_ea, set_buf_ea, func_fixed_opd, func_stat_opd, func_file_opd, container, 0u32, on_call)
+}
+
+pub fn CellSaveDataRuntime.user_auto_save(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    _user_id: u32,
+    dir_name_ea: u32,
+    err_dialog: u32,
+    set_buf_ea: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.auto_save2(mut vm, version, dir_name_ea, err_dialog, set_buf_ea, func_stat_opd, func_file_opd, container, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.user_auto_load(
+    mut rt: CellSaveDataRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    _user_id: u32,
+    dir_name_ea: u32,
+    err_dialog: u32,
+    set_buf_ea: u32,
+    func_stat_opd: u32,
+    func_file_opd: u32,
+    container: u32,
+    userdata_ea: u32,
+    on_call: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 needs { std.sys.Fs } {
+    rt.auto_load2(mut vm, version, dir_name_ea, err_dialog, set_buf_ea, func_stat_opd, func_file_opd, container, userdata_ea, on_call)
+}
+
+pub fn CellSaveDataRuntime.delete_dir(rt: CellSaveDataRuntime, dir_name: str) -> i32 needs { std.sys.Fs } {
+    if !is_valid_entry_name(dir_name, CELL_SAVEDATA_DIRNAME_SIZE) {
+        return CELL_SAVEDATA_ERROR_PARAM
+    }
+    let save_path = path_join(rt.save_root, dir_name)
+    if !fs_dir_exists(save_path) {
+        return CELL_SAVEDATA_ERROR_NODATA
+    }
+    let res = try std.sys.Fs.remove_tree(save_path)
+    if res.is_ok() { ps3_core.CELL_OK } else { CELL_SAVEDATA_ERROR_ACCESS_ERROR }
+}
+
+pub fn CellSaveDataRuntime.delete2(_rt: CellSaveDataRuntime, _container: u32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+// Nine-argument PPC64 ELFv1 helper reading userdata from SP + 112
+pub fn savedata_read_arg9(vm: ps3_vm.GuestVm, ctx: ps3_cpu_state.PpuContext) -> u32 {
+    let sp = ctx.gpr[1].to_u32()
+    vm.read_u64(sp + SAVEDATA_ARG9_SP_OFF).to_u32()
+}

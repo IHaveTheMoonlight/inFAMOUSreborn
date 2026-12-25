@@ -1,0 +1,832 @@
+namespace ps3_rsx_shaders
+
+priv fn make_empty_attrs() -> [Vec4; 16] {
+    [Vec4.zero(); 16]
+}
+
+priv fn make_empty_consts() -> Vec<Vec4> {
+    []
+}
+
+priv fn make_empty_textures() -> Vec<SoftTexture> {
+    []
+}
+
+priv fn identity_scale() -> Vec4 {
+    Vec4.new(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+}
+
+priv fn zero_offset() -> Vec4 {
+    Vec4.zero()
+}
+
+priv fn fp_exec_cond(lt: bool, eq: bool, gr: bool, sx: u32, sy: u32, sz: u32, sw: u32) -> u32 {
+    let b: u32 = 0u32
+    if lt { b |= FP_EXEC_IF_LT }
+    if eq { b |= FP_EXEC_IF_EQ }
+    if gr { b |= FP_EXEC_IF_GR }
+    b | (sx << 21u32) | (sy << 23u32) | (sz << 25u32) | (sw << 27u32)
+}
+
+@overflow(wrap)
+priv fn vp_encode_flow(mut out: Vec<u8>, sca_op: u32, cond: u32, target_slot: u32, is_end: bool) {
+    let d0 = ((target_slot >> 9u32) & 1u32) << 23u32 | ((cond & 7u32) << 10u32) | (0x3Fu32 << 15u32)
+    let d1 = (sca_op & 0x1Fu32) << 27u32
+    let d2 = ((target_slot >> 3u32) & 0x3Fu32) | ((test_vp_src(VP_SRC_TEMP, 0u32, test_vp_swz_ident(), false)) << 6u32)
+    let end_bit: u32 = if is_end { 1u32 } else { 0u32 }
+    let d3 = end_bit | (0x1Fu32 << 2u32) | (0x3Fu32 << 7u32) | ((target_slot & 7u32) << 29u32)
+    test_vp_push_instr(mut out, d0, d1, d2, d3)
+}
+
+// ============================================================================
+// Foundation, Opcode Tables, Hashing & Ring Planner Tests
+// ============================================================================
+
+test "package ready and target names" {
+    assert package_ready()
+    assert shader_target_name(.Hlsl) == "hlsl"
+    assert shader_target_name(.Wgsl) == "wgsl"
+    assert shader_target_name(.Glsl) == "glsl"
+    assert shader_target_name(.Msl) == "msl"
+    assert msl_translation_available()
+}
+
+test "vp and fp opcode mnemonic tables" {
+    assert vp_vec_name(VP_VEC_NOP) == "NOP"
+    assert vp_vec_name(VP_VEC_MOV) == "MOV"
+    assert vp_vec_name(VP_VEC_MAD) == "MAD"
+    assert vp_vec_name(VP_VEC_DPH) == "DPH"
+    assert vp_vec_name(VP_VEC_ARL) == "ARL"
+    assert vp_vec_name(VP_VEC_SSG) == "SSG"
+    assert vp_vec_name(VP_VEC_TXL) == "TXL"
+    assert vp_vec_name(99u32) == "?"
+
+    assert vp_sca_name(VP_SCA_NOP) == "NOP"
+    assert vp_sca_name(VP_SCA_RCP) == "RCP"
+    assert vp_sca_name(VP_SCA_RCC) == "RCC"
+    assert vp_sca_name(VP_SCA_RSQ) == "RSQ"
+    assert vp_sca_name(VP_SCA_LIT) == "LIT"
+    assert vp_sca_name(VP_SCA_BRA) == "BRA"
+    assert vp_sca_name(VP_SCA_CAL) == "CAL"
+    assert vp_sca_name(VP_SCA_RET) == "RET"
+    assert vp_sca_name(VP_SCA_COS) == "COS"
+    assert vp_sca_name(VP_SCA_POP) == "POP"
+    assert vp_sca_name(99u32) == "?"
+
+    assert fp_opcode_name(FP_OP_NOP) == "NOP"
+    assert fp_opcode_name(FP_OP_MAD) == "MAD"
+    assert fp_opcode_name(FP_OP_KIL) == "KIL"
+    assert fp_opcode_name(FP_OP_PK4B) == "PK4B"
+    assert fp_opcode_name(FP_OP_UP4B) == "UP4B"
+    assert fp_opcode_name(FP_OP_PK2H) == "PK2H"
+    assert fp_opcode_name(FP_OP_UP2H) == "UP2H"
+    assert fp_opcode_name(FP_OP_PK4UB) == "PK4UB"
+    assert fp_opcode_name(FP_OP_UP4UB) == "UP4UB"
+    assert fp_opcode_name(FP_OP_PK2US) == "PK2US"
+    assert fp_opcode_name(FP_OP_UP2US) == "UP2US"
+    assert fp_opcode_name(FP_OP_BEM) == "BEM"
+    assert fp_opcode_name(FP_OP_PKG) == "PKG"
+    assert fp_opcode_name(FP_OP_UPG) == "UPG"
+    assert fp_opcode_name(FP_OP_DP2A) == "DP2A"
+    assert fp_opcode_name(FP_OP_TXL) == "TXL"
+    assert fp_opcode_name(FP_OP_TXB) == "TXB"
+    assert fp_opcode_name(FP_OP_DIVSQ) == "DIVSQ"
+    assert fp_opcode_name(FP_OP_LIF) == "LIF"
+    assert fp_opcode_name(FP_OP_FENCB) == "FENCB"
+    assert fp_opcode_name(0x3Fu32) == "?"
+}
+
+test "fp 16-bit halfword swap and half float conversion" {
+    let buf: [u8; 4] = [0u8; 4]
+    fp_write_word(mut buf, 0u64, 0x12345678u32)
+    // BE of swapped 0x56781234 is [0x56, 0x78, 0x12, 0x34]
+    assert buf[0] == 0x56u8
+    assert buf[1] == 0x78u8
+    assert buf[2] == 0x12u8
+    assert buf[3] == 0x34u8
+    assert fp_read_word(buf, 0u64) == 0x12345678u32
+
+    assert std.f32.abs(fp_half_to_float(0x3C00u16) - 1.0f32) < 1e-6f32
+    assert std.f32.abs(fp_half_to_float(0x4000u16) - 2.0f32) < 1e-6f32
+    assert std.f32.abs(fp_half_to_float(0xBC00u16) - (-1.0f32)) < 1e-6f32
+    assert std.f32.abs(fp_half_to_float(fp_float_to_half(0.5f32)) - 0.5f32) < 1e-4f32
+    // Subnormal half check
+    assert fp_half_to_float(0x0001u16) > 0.0f32
+
+    // Alpha ref formats: UNORM8, FP16 (14), FP32 (15/16)
+    assert std.f32.abs(fp_alpha_ref(0x00000080u32, 8u32) - (128.0f32 / 255.0f32)) < 1e-5f32
+    assert std.f32.abs(fp_alpha_ref(0x00003800u32, 14u32) - 0.5f32) < 1e-5f32
+    assert std.f32.abs(fp_alpha_ref(std.f32.to_bits(0.75f32), 15u32) - 0.75f32) < 1e-5f32
+    assert std.f32.abs(fp_alpha_ref(std.f32.to_bits(0.25f32), 16u32) - 0.25f32) < 1e-5f32
+}
+
+test "ring planners and non-finite constant sanitizer" {
+    let p1 = fp_constant_ring_plan(0u32, 1024u32, 100u32)
+    assert p1 is .Fit { offset: 0u32, allocation_bytes: 256u32 }
+    let p2 = fp_constant_ring_plan(800u32, 1024u32, 256u32)
+    assert p2 is .NeedFence
+    let p3 = fp_constant_ring_plan(0u32, 256u32, 512u32)
+    assert p3 is .TooLarge
+
+    assert vertex_constant_ring_plan(256u32, 1024u32, 512u32) is .Fit { offset: 256u32, allocation_bytes: 512u32 }
+    assert vertex_constant_ring_plan(0u32, 1024u32, 100u32) is .TooLarge
+    assert vertex_constant_ring_plan(768u32, 1024u32, 512u32) is .NeedFence
+
+    let (ok_w, ok_nf) = fp_sanitize_constant_word(std.f32.to_bits(1.5f32))
+    assert !ok_nf && ok_w == std.f32.to_bits(1.5f32)
+    let (nan_w, nan_nf) = fp_sanitize_constant_word(0x7FC00000u32)
+    assert nan_nf && nan_w == 0u32
+    let (inf_w, inf_nf) = fp_sanitize_constant_word(0x7F800000u32)
+    assert inf_nf && inf_w == 0u32
+}
+
+// ============================================================================
+// Ported rsx_test_programs.h Tests (Decode + HLSL/WGSL/GLSL/MSL + Execute)
+// ============================================================================
+
+test "rsx_test_programs VP passthrough decode emit and execute" {
+    let ucode = test_vp_passthrough()
+    assert vp_program_size_instrs(ucode) == 3u32
+    let analysis = vp_analyze_inputs(ucode)
+    assert analysis is .Ok(a) && a.exact && a.input_mask == 0x7u32 && a.instr_count == 3u32
+
+    let hlsl = vp_decompile_hlsl(ucode)
+    assert hlsl is .Ok(s) && std.text.contains(s, "VSOutput main(VSInput input)") && std.text.contains(s, "cbuffer VPConst : register(b0)")
+    let compact = vp_decompile_hlsl_compact_ex(ucode, 0u32, 0x7u32, 0u32, 0u32)
+    assert compact is .Ok(s) && std.text.contains(s, "ATTR2") && !std.text.contains(s, "ATTR3")
+    let wgsl = vp_decompile_wgsl(ucode)
+    assert wgsl is .Ok(s) && std.text.contains(s, "@vertex fn main") && std.text.contains(s, "@group(0) @binding(0)")
+    let glsl = vp_decompile_glsl(ucode)
+    assert glsl is .Ok(s) && std.text.contains(s, "#version 450") && std.text.contains(s, "gl_Position")
+    let msl = vp_decompile_msl(ucode, 0u32, 0u32)
+    assert msl is .Ok(s) && std.text.contains(s, "main0") && std.text.contains(s, "[[buffer(0)]]")
+
+    let attrs = make_empty_attrs()
+    attrs[0] = Vec4.new(0.25f32, -0.5f32, 0.75f32, 1.0f32)
+    attrs[1] = Vec4.new(0.2f32, 0.4f32, 0.6f32, 1.0f32)
+    attrs[2] = Vec4.new(0.3f32, 0.7f32, 0.0f32, 1.0f32)
+    let res = eval_vp_ucode(ucode, attrs, make_empty_consts(), identity_scale(), zero_offset(), make_empty_textures())
+    assert res is .Ok(o) &&
+        o.pos.approx_eq(attrs[0], 1e-5f32) &&
+        o.col0.approx_eq(attrs[1], 1e-5f32) &&
+        o.tex[0].approx_eq(attrs[2], 1e-5f32)
+}
+
+test "rsx_test_programs VP TXL vertex texture sample" {
+    let ucode = test_vp_vtex_sample(1u32)
+    let hlsl_bound = vp_decompile_hlsl_ex(ucode, 1u32 << 1u32, 0u32, 0u32)
+    assert hlsl_bound is .Ok(s) &&
+        std.text.contains(s, "rsx_vtex1 : register(t17)") &&
+        std.text.contains(s, "rsx_vtex1.SampleLevel(rsx_vsamp1")
+    let hlsl_unbound = vp_decompile_hlsl_ex(ucode, 0u32, 0u32, 0u32)
+    assert hlsl_unbound is .Ok(s) && std.text.contains(s, "float4(0,0,0,0)")
+
+    let wgsl = vp_decompile_wgsl_ex(ucode, 1u32 << 1u32, 0u32, 0u32)
+    assert wgsl is .Ok(s) && std.text.contains(s, "textureSampleLevel(rsx_vtex1")
+
+    let tex0 = SoftTexture.new_solid(Vec4.zero())
+    let tex1 = SoftTexture.new_solid(Vec4.new(0.1f32, 0.8f32, 0.3f32, 1.0f32))
+    let textures: Vec<SoftTexture> = [tex0, tex1]
+    let attrs = make_empty_attrs()
+    attrs[0] = Vec4.new(0.5f32, 0.5f32, 0.0f32, 1.0f32)
+    let res = eval_vp_ucode(ucode, attrs, make_empty_consts(), identity_scale(), zero_offset(), textures)
+    assert res is .Ok(o) && o.pos.approx_eq(Vec4.new(0.1f32, 0.8f32, 0.3f32, 1.0f32), 1e-5f32)
+}
+
+test "rsx_test_programs FP MOV swizzle and TEX sample" {
+    // BGRA swizzle: (2, 1, 0, 3)
+    let fp_swz = test_fp_mov_r0_col0(test_fp_swz(2u32, 1u32, 0u32, 3u32))
+    assert fp_program_size(fp_swz) == 16u32
+    assert fp_texture_mask(fp_swz) == 0u32
+    let hlsl = fp_decompile_hlsl(fp_swz, FP_CTRL_32BIT_EXPORTS)
+    assert hlsl is .Ok(s) && std.text.contains(s, "(input.col0).zyxw") && std.text.contains(s, "SV_TARGET")
+    let wgsl = fp_decompile_wgsl(fp_swz, FP_CTRL_32BIT_EXPORTS)
+    assert wgsl is .Ok(s) && std.text.contains(s, "@fragment fn main") && std.text.contains(s, "(input.col0).zyxw")
+    let glsl = fp_decompile_glsl(fp_swz, FP_CTRL_32BIT_EXPORTS)
+    assert glsl is .Ok(s) && std.text.contains(s, "#version 450") && std.text.contains(s, "(in_col0).zyxw")
+
+    let fin = FpInput { col0: Vec4.new(0.9f32, 0.5f32, 0.2f32, 1.0f32) }
+    let fout = eval_fp_ucode(fp_swz, FP_CTRL_32BIT_EXPORTS, fin, make_empty_textures())
+    assert fout is .Ok(o) && !o.killed && o.color.approx_eq(Vec4.new(0.2f32, 0.5f32, 0.9f32, 1.0f32), 1e-5f32)
+
+    // TEX unit 2
+    let fp_tex = test_fp_tex_r0_tc0(2u32)
+    assert fp_texture_mask(fp_tex) == (1u32 << 2u32)
+    let thlsl = fp_decompile_hlsl_ex(fp_tex, FP_CTRL_32BIT_EXPORTS, 1u32 << 2u32)
+    assert thlsl is .Ok(s) && std.text.contains(s, "TextureCube rsx_tex2 : register(t2)") && std.text.contains(s, "rsx_tex2.Sample(rsx_samp[2], ((input.tc0).xyzw).xyz)")
+    let twgsl = fp_decompile_wgsl_ex(fp_tex, FP_CTRL_32BIT_EXPORTS, 1u32 << 2u32, false)
+    assert twgsl is .Ok(s) && std.text.contains(s, "texture_cube<f32>")
+
+    let tex_buf: Vec<SoftTexture> = [
+        SoftTexture.new_solid(Vec4.zero()),
+        SoftTexture.new_solid(Vec4.zero()),
+        SoftTexture.new_solid(Vec4.new(0.4f32, 0.6f32, 0.8f32, 1.0f32)),
+    ]
+    let tout = eval_fp_ucode(fp_tex, FP_CTRL_32BIT_EXPORTS, fin, tex_buf)
+    assert tout is .Ok(o) && o.color.approx_eq(Vec4.new(0.4f32, 0.6f32, 0.8f32, 1.0f32), 1e-5f32)
+}
+
+test "rsx_test_programs FP MRT r0 and r2 dual export" {
+    let ucode = test_fp_mrt_col0(test_fp_swz(0u32, 1u32, 2u32, 3u32), test_fp_swz(2u32, 1u32, 0u32, 3u32))
+    let hlsl = fp_decompile_hlsl(ucode, FP_CTRL_32BIT_EXPORTS)
+    assert hlsl is .Ok(s) && std.text.contains(s, "struct PSOutput") && std.text.contains(s, "SV_TARGET1")
+    let wgsl = fp_decompile_wgsl(ucode, FP_CTRL_32BIT_EXPORTS)
+    assert wgsl is .Ok(s) && std.text.contains(s, "@location(1) t1")
+    let glsl = fp_decompile_glsl(ucode, FP_CTRL_32BIT_EXPORTS)
+    assert glsl is .Ok(s) && std.text.contains(s, "frag_target1")
+    let msl = fp_decompile_msl(ucode, FP_CTRL_32BIT_EXPORTS, 0u32, false)
+    assert msl is .Ok(s) && std.text.contains(s, "[[color(1)]]")
+
+    let fin = FpInput { col0: Vec4.new(1.0f32, 0.25f32, 0.5f32, 0.75f32) }
+    let out = eval_fp_ucode(ucode, FP_CTRL_32BIT_EXPORTS, fin, make_empty_textures())
+    assert out is .Ok(o) &&
+        o.target_count == 2u32 &&
+        o.targets[0].approx_eq(Vec4.new(1.0f32, 0.25f32, 0.5f32, 0.75f32), 1e-5f32) &&
+        o.targets[1].approx_eq(Vec4.new(0.5f32, 0.25f32, 1.0f32, 0.75f32), 1e-5f32)
+
+    // Alpha test patching on MRT HLSL
+    let .Ok(src) = hlsl else { assert false; return }
+    let patched = fp_apply_alpha_test(src, GCM_ALPHA_GREATER, 0.5f32)
+    assert patched is .Ok(ps) && std.text.contains(ps, "_rsx_out.t0.a > _rsx_alpha_ref")
+}
+
+// ============================================================================
+// VP Execution Tests: Transform, NV40 Mul, ALU, ARL, Scalar, CC, Flow Control
+// ============================================================================
+
+test "VP ALU: matrix DP4 transform, ADD src0+src2, NV40 0*inf=0, ARL indexed const" {
+    let ucode: Vec<u8> = []
+    let sw_id = test_vp_swz_ident()
+    let s_in = test_vp_src(VP_SRC_INPUT, 0u32, sw_id, false)
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, sw_id, false)
+    let s_r0 = test_vp_src(VP_SRC_TEMP, 0u32, sw_id, false)
+    let s_r1 = test_vp_src(VP_SRC_TEMP, 1u32, sw_id, false)
+
+    // o[0].x = DP4 v[0], c[0]
+    test_vp_encode_vec_full(mut ucode, VP_VEC_DP4, 0u32, 0u32, s_in, s_c, 0u32, VP_OUT_HPOS, VP_NO_TMP_DST, 0x8u32, false, true, false)
+    // o[0].y = DP4 v[0], c[1]
+    test_vp_encode_vec_full(mut ucode, VP_VEC_DP4, 0u32, 1u32, s_in, s_c, 0u32, VP_OUT_HPOS, VP_NO_TMP_DST, 0x4u32, false, true, false)
+    // o[0].z = DP4 v[0], c[2]
+    test_vp_encode_vec_full(mut ucode, VP_VEC_DP4, 0u32, 2u32, s_in, s_c, 0u32, VP_OUT_HPOS, VP_NO_TMP_DST, 0x2u32, false, true, false)
+    // o[0].w = DP4 v[0], c[3]
+    test_vp_encode_vec_full(mut ucode, VP_VEC_DP4, 0u32, 3u32, s_in, s_c, 0u32, VP_OUT_HPOS, VP_NO_TMP_DST, 0x1u32, false, true, false)
+    // r[0] = MUL v[1], v[2] (tests 0.0 * Inf == 0.0)
+    test_vp_encode_vec_full(mut ucode, VP_VEC_MUL, 1u32, 0u32, s_in, test_vp_src(VP_SRC_INPUT, 0u32, sw_id, false), 0u32, VP_NO_OUT_DST, 0u32, 0xFu32, false, false, false)
+    // o[1] = ADD v[1], c[4] (VEC ADD uses src0 + src2!)
+    test_vp_encode_vec_full(mut ucode, VP_VEC_ADD, 1u32, 4u32, s_in, 0u32, s_c, VP_OUT_COL0, VP_NO_TMP_DST, 0xFu32, false, true, false)
+    // r[1] = MUL v[1], c[5] (0 * inf = 0)
+    test_vp_encode_vec_full(mut ucode, VP_VEC_MUL, 1u32, 5u32, s_in, s_c, 0u32, VP_NO_OUT_DST, 1u32, 0xFu32, false, false, false)
+    // o[2] = MOV r[1]
+    test_vp_encode_vec_full(mut ucode, VP_VEC_MOV, 0u32, 0u32, s_r1, 0u32, 0u32, VP_OUT_COL1, VP_NO_TMP_DST, 0xFu32, false, true, false)
+    // o[7] = DP3 r[0], c[6] ; END
+    test_vp_encode_vec_full(mut ucode, VP_VEC_DP3, 0u32, 6u32, s_r0, s_c, 0u32, VP_OUT_TEX0, VP_NO_TMP_DST, 0xFu32, false, true, true)
+
+    let attrs = make_empty_attrs()
+    attrs[0] = Vec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32)
+    attrs[1] = Vec4.new(0.0f32, 2.0f32, 3.0f32, 1.0f32)
+
+    let consts: Vec<Vec4> = [
+        Vec4.new(1.0f32, 0.0f32, 0.0f32, 10.0f32), // row 0: x + 10
+        Vec4.new(0.0f32, 2.0f32, 0.0f32, 20.0f32), // row 1: 2y + 20
+        Vec4.new(0.0f32, 0.0f32, 1.0f32, 30.0f32), // row 2: z + 30
+        Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32),  // row 3: 1
+        Vec4.new(0.5f32, 0.5f32, 0.5f32, 0.5f32),  // c[4]
+        Vec4.new(std.f32.INFINITY, 3.0f32, 4.0f32, 5.0f32), // c[5]: Inf * 0 must be 0!
+        Vec4.new(1.0f32, 1.0f32, 1.0f32, 0.0f32),  // c[6]
+    ]
+
+    let res = eval_vp_ucode(ucode, attrs, consts, identity_scale(), zero_offset(), make_empty_textures())
+    assert res is .Ok(o) &&
+        o.pos.approx_eq(Vec4.new(11.0f32, 24.0f32, 33.0f32, 1.0f32), 1e-5f32) &&
+        o.col0.approx_eq(Vec4.new(0.5f32, 2.5f32, 3.5f32, 1.5f32), 1e-5f32) &&
+        o.col1.approx_eq(Vec4.new(0.0f32, 6.0f32, 12.0f32, 5.0f32), 1e-5f32)
+}
+
+test "VP scalar LIT, RCP, RSQ, EX2, LG2, SIN, COS and flow control BRI/CAL/RET" {
+    let ucode: Vec<u8> = []
+    let sw_id = test_vp_swz_ident()
+    let s_in = test_vp_src(VP_SRC_INPUT, 0u32, sw_id, false)
+
+    // 0: LIT o[1], v[0]  (v[0] = (0.5, 0.5, 0.0, 2.0) -> (1, 0.5, 0.25, 1))
+    test_vp_encode_sca(mut ucode, VP_SCA_LIT, 0u32, 0u32, s_in, VP_OUT_COL0, VP_NO_TMP_DST, 0xFu32, false)
+    // 1: CAL @3 (always)
+    vp_encode_flow(mut ucode, VP_SCA_CAL, VP_COND_TR, 3u32, false)
+    // 2: BRI @5 (always, skips dead instruction @4)
+    vp_encode_flow(mut ucode, VP_SCA_BRI, VP_COND_TR, 5u32, false)
+    // 3: subroutine: RCP o[2].x, v[1] (v[1].x = 4.0 -> 0.25)
+    test_vp_encode_sca(mut ucode, VP_SCA_RCP, 1u32, 0u32, s_in, VP_OUT_COL1, VP_NO_TMP_DST, 0x8u32, false)
+    // 4: RET (always)
+    vp_encode_flow(mut ucode, VP_SCA_RET, VP_COND_TR, 0u32, false)
+    // 5: MOV o[0], v[2] ; END
+    test_vp_mov_out(mut ucode, 2u32, sw_id, VP_OUT_HPOS, true)
+
+    let hlsl = vp_decompile_hlsl(ucode)
+    assert hlsl is .Ok(s) && std.text.contains(s, "_pc = 0") && std.text.contains(s, "_cs[_csp]")
+    let wgsl = vp_decompile_wgsl(ucode)
+    assert wgsl is .Ok(s) && std.text.contains(s, "_pc: i32 = 0")
+
+    let attrs = make_empty_attrs()
+    attrs[0] = Vec4.new(0.5f32, 0.5f32, 0.0f32, 2.0f32)
+    attrs[1] = Vec4.new(4.0f32, 0.0f32, 0.0f32, 0.0f32)
+    attrs[2] = Vec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32)
+
+    let res = eval_vp_ucode(ucode, attrs, make_empty_consts(), identity_scale(), zero_offset(), make_empty_textures())
+    assert res is .Ok(o) &&
+        o.col0.approx_eq(Vec4.new(1.0f32, 0.5f32, 0.25f32, 1.0f32), 1e-4f32) &&
+        std.f32.abs(o.col1.x - 0.25f32) < 1e-4f32 &&
+        o.pos.approx_eq(Vec4.new(1.0f32, 2.0f32, 3.0f32, 1.0f32), 1e-5f32)
+}
+
+test "VP scalar trig, EX2, LG2, RSQ, RCC and VP saturate" {
+    let ucode: Vec<u8> = []
+    let sw_id = test_vp_swz_ident()
+    let s_in = test_vp_src(VP_SRC_INPUT, 0u32, sw_id, false)
+
+    // SIN(0) = 0 -> o[1].x
+    test_vp_encode_sca(mut ucode, VP_SCA_SIN, 0u32, 0u32, s_in, VP_OUT_COL0, VP_NO_TMP_DST, 0x8u32, false)
+    // COS(0) = 1 -> o[1].y
+    test_vp_encode_sca(mut ucode, VP_SCA_COS, 0u32, 0u32, s_in, VP_OUT_COL0, VP_NO_TMP_DST, 0x4u32, false)
+    // EX2(3.0) = 8 -> o[2].x
+    test_vp_encode_sca(mut ucode, VP_SCA_EX2, 1u32, 0u32, s_in, VP_OUT_COL1, VP_NO_TMP_DST, 0x8u32, false)
+    // LG2(8.0) = 3 -> o[2].y
+    test_vp_encode_sca(mut ucode, VP_SCA_LG2, 2u32, 0u32, s_in, VP_OUT_COL1, VP_NO_TMP_DST, 0x4u32, false)
+    // RSQ(4.0) = 0.5 -> o[2].z
+    test_vp_encode_sca(mut ucode, VP_SCA_RSQ, 3u32, 0u32, s_in, VP_OUT_COL1, VP_NO_TMP_DST, 0x2u32, false)
+    // MOV_SAT o[0], v[4] (clamps [-1, 2, 0.5, 5] -> [0, 1, 0.5, 1]) ; END
+    test_vp_encode_vec_full(mut ucode, VP_VEC_MOV, 4u32, 0u32, s_in, 0u32, 0u32, VP_OUT_HPOS, VP_NO_TMP_DST, 0xFu32, true, true, true)
+
+    let attrs = make_empty_attrs()
+    attrs[0] = Vec4.splat(0.0f32)
+    attrs[1] = Vec4.splat(3.0f32)
+    attrs[2] = Vec4.splat(8.0f32)
+    attrs[3] = Vec4.splat(4.0f32)
+    attrs[4] = Vec4.new(-1.0f32, 2.0f32, 0.5f32, 5.0f32)
+
+    let res = eval_vp_ucode(ucode, attrs, make_empty_consts(), identity_scale(), zero_offset(), make_empty_textures())
+    assert res is .Ok(o) &&
+        std.f32.abs(o.col0.x - 0.0f32) < 1e-4f32 &&
+        std.f32.abs(o.col0.y - 1.0f32) < 1e-4f32 &&
+        std.f32.abs(o.col1.x - 8.0f32) < 1e-3f32 &&
+        std.f32.abs(o.col1.y - 3.0f32) < 1e-3f32 &&
+        std.f32.abs(o.col1.z - 0.5f32) < 1e-3f32 &&
+        o.pos.approx_eq(Vec4.new(0.0f32, 1.0f32, 0.5f32, 1.0f32), 1e-5f32)
+}
+
+// ============================================================================
+// End-to-End VP + FP Pipeline: Transform + Lighting + Texture + Constant + Sat
+// ============================================================================
+
+test "VP+FP end-to-end transform lighting texture tint and saturation" {
+    // VP:
+    //   0: o[0] = DP4/MOV v[0] (clip pos)
+    //   1: o[1] = DP3 v[1], c[0] (diffuse N.L)
+    //   2: o[7] = MOV v[2] (texcoord) ; END
+    let vp: Vec<u8> = []
+    let vp_id = test_vp_swz_ident()
+    let vp_in = test_vp_src(VP_SRC_INPUT, 0u32, vp_id, false)
+    let vp_c = test_vp_src(VP_SRC_CONST, 0u32, vp_id, false)
+    test_vp_mov_out(mut vp, 0u32, vp_id, VP_OUT_HPOS, false)
+    test_vp_encode_vec_full(mut vp, VP_VEC_DP3, 1u32, 0u32, vp_in, vp_c, 0u32, VP_OUT_COL0, VP_NO_TMP_DST, 0xFu32, true, true, false)
+    test_vp_mov_out(mut vp, 2u32, vp_id, VP_OUT_TEX0, true)
+
+    let attrs = make_empty_attrs()
+    attrs[0] = Vec4.new(0.0f32, 0.0f32, 0.5f32, 1.0f32)
+    attrs[1] = Vec4.new(0.0f32, 0.6f32, 0.8f32, 0.0f32) // normal
+    attrs[2] = Vec4.new(0.25f32, 0.25f32, 0.0f32, 1.0f32)
+    let vp_consts: Vec<Vec4> = [Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.0f32)] // light dir => N.L = 0.6
+
+    let .Ok(vp_out) = eval_vp_ucode(vp, attrs, vp_consts, identity_scale(), zero_offset(), make_empty_textures()) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(vp_out.col0.x - 0.6f32) < 1e-5f32
+
+    // FP:
+    //   0: TEX r[1], TC0, unit 0
+    //   1: MUL r[2], r[1], COL0
+    //   2: ADD_SAT r[0], r[2], CONST(0.2, 0.1, 0.0, 0.0) [res_scale = *2] ; END
+    let fp: Vec<u8> = []
+    let fp_id = test_fp_swz_ident()
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_TEX, 1u32, false, 0xFu32, FP_INPUT_TC0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, fp_id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MUL, 2u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_TEMP, 1u32, false, fp_id, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, fp_id, false), 0u32)
+    // res_scale = 1 (*2.0) lives in w2 bits 28..30
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_ADD, 0u32, false, 0xFu32, 0u32, 0u32, true, true),
+        test_fp_src(FP_REG_TYPE_TEMP, 2u32, false, fp_id, false),
+        test_fp_src(FP_REG_TYPE_CONST, 0u32, false, fp_id, false) | (1u32 << FP_RES_SCALE_SHIFT), 0u32)
+    test_fp_push_const(mut fp, 0.2f32, 0.1f32, 0.0f32, 0.0f32)
+
+    // Verify buffered HLSL + structural hash invariance when constant changes
+    let hlsl_buf = fp_decompile_hlsl_buffered_ex(fp, FP_CTRL_32BIT_EXPORTS, 0u32)
+    assert hlsl_buf is .Ok((s, cnt)) && cnt == 1u32 && std.text.contains(s, "fp_constants[0]") && std.text.contains(s, " * 2.0") && std.text.contains(s, "saturate")
+
+    let fp_alt: Vec<u8> = fp.clone()
+    let last_off = fp_alt.len() - 16u64
+    fp_write_word(mut fp_alt, last_off, std.f32.to_bits(0.99f32))
+    assert fp_structural_hash(fp, FNV1A_64_OFFSET) == fp_structural_hash(fp_alt, FNV1A_64_OFFSET)
+    assert fp_code_hash(fp) == fp_code_hash(fp_alt)
+    assert fp_literal_source_hash(fp, FNV1A_64_OFFSET) != fp_literal_source_hash(fp_alt, FNV1A_64_OFFSET)
+
+    let k1 = shader_cache_key_fp(fp, FP_CTRL_32BIT_EXPORTS, .Hlsl, 0u32, true)
+    let k2 = shader_cache_key_fp(fp_alt, FP_CTRL_32BIT_EXPORTS, .Hlsl, 0u32, true)
+    let k3 = shader_cache_key_fp(fp, FP_CTRL_32BIT_EXPORTS, .Wgsl, 0u32, true)
+    assert k1 == k2 && k1 != k3
+
+    // Execute end-to-end:
+    // tex = (0.5, 0.5, 0.25, 1.0), N.L = (0.6, 0.6, 0.6, 0.6)
+    // r[2] = (0.3, 0.3, 0.15, 0.6)
+    // add k = (0.5, 0.4, 0.15, 0.6)
+    // * 2.0 = (1.0, 0.8, 0.3, 1.2) -> saturate => (1.0, 0.8, 0.3, 1.0)
+    let tex0 = SoftTexture.new_solid(Vec4.new(0.5f32, 0.5f32, 0.25f32, 1.0f32))
+    let textures: Vec<SoftTexture> = [tex0]
+    let fp_in = vp_to_fp_input(vp_out, true)
+    let .Ok(fp_out) = eval_fp_ucode(fp, FP_CTRL_32BIT_EXPORTS, fp_in, textures) else {
+        assert false
+        return
+    }
+    assert !fp_out.killed
+    assert fp_out.color.approx_eq(Vec4.new(1.0f32, 0.8f32, 0.3f32, 1.0f32), 1e-4f32)
+    let rgba = fp_out.color.to_rgba8()
+    assert rgba[0] == 255u8 && rgba[1] == 204u8 && rgba[2] == 77u8 && rgba[3] == 255u8
+}
+
+// ============================================================================
+// FP Edge Semantics: KIL, DIVSQ/RSQ/NRM NaN safety, Pack/Unpack, IFE/REP, Depth
+// ============================================================================
+
+test "FP predicated KIL and alpha test" {
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    // 0: MOV (set_cond) r[0], COL0
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false) | FP_COND_WRITE,
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    // 1: KIL if cc0.w < 0.0 ; END
+    let w0_kil = test_fp_w0(FP_OP_KIL, 0u32, false, 0xFu32, 0u32, 0u32, false, true) | FP_OUT_NONE
+    let w1_kil = fp_exec_cond(true, false, false, 3u32, 3u32, 3u32, 3u32)
+    test_fp_push_instr_raw(mut fp, w0_kil, w1_kil, 0u32, 0u32)
+
+    let hlsl = fp_decompile_hlsl(fp, FP_CTRL_32BIT_EXPORTS)
+    assert hlsl is .Ok(s) && std.text.contains(s, "discard;")
+    let wgsl = fp_decompile_wgsl(fp, FP_CTRL_32BIT_EXPORTS)
+    assert wgsl is .Ok(s) && std.text.contains(s, "discard;")
+
+    let killed_in = FpInput { col0: Vec4.new(1.0f32, 0.0f32, 0.0f32, -0.1f32) }
+    let pass_in = FpInput { col0: Vec4.new(0.0f32, 1.0f32, 0.0f32, 0.5f32) }
+    let k_out = eval_fp_ucode(fp, FP_CTRL_32BIT_EXPORTS, killed_in, make_empty_textures())
+    let p_out = eval_fp_ucode(fp, FP_CTRL_32BIT_EXPORTS, pass_in, make_empty_textures())
+    assert k_out is .Ok(ko) && ko.killed
+    assert p_out is .Ok(po) && !po.killed && po.color.approx_eq(pass_in.col0, 1e-5f32)
+
+    // Fixed-function alpha test in interpreter
+    let .Ok(prog) = fp_decode_program(fp, FP_CTRL_32BIT_EXPORTS) else { assert false; return }
+    let no_k: [Vec4; 0] = []
+    let no_t: [SoftTexture; 0] = []
+    let at_fail = eval_fp(prog, pass_in, no_k, no_t, GCM_ALPHA_GREATER, 0.8f32, 100u32)
+    let at_pass = eval_fp(prog, pass_in, no_k, no_t, GCM_ALPHA_GREATER, 0.2f32, 100u32)
+    assert at_fail.killed && !at_pass.killed
+}
+
+test "FP RSQ, DIVSQ, NRM NaN safety and depth export" {
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    // 0: RSQ r[0].x, COL0 (COL0.x = -0.25 -> 1/sqrt(0.25) = 2.0)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_RSQ, 0u32, false, 0x1u32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    // 1: DIVSQ r[0].y, COL1, COL1 (COL1 = (0, 0, 0, 0) -> 0.0, not NaN!)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_DIVSQ, 0u32, false, 0x2u32, FP_INPUT_COL1, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32)
+    // 2: NRM r[2], COL1 (zero vector -> (0,0,0,1), not NaN!)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_NRM, 2u32, false, 0xFu32, FP_INPUT_COL1, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    // 3: MOV r[1].z, TC0 (depth = 0.37) ; END
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MOV, 1u32, false, 0x4u32, FP_INPUT_TC0, 0u32, false, true),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+
+    let ctrl = FP_CTRL_32BIT_EXPORTS | FP_CTRL_DEPTH_EXPORT
+    let hlsl = fp_decompile_hlsl(fp, ctrl)
+    assert hlsl is .Ok(s) && std.text.contains(s, "SV_Depth")
+    let wgsl = fp_decompile_wgsl(fp, ctrl)
+    assert wgsl is .Ok(s) && std.text.contains(s, "frag_depth")
+
+    let tc: [Vec4; 8] = [Vec4.splat(0.37f32); 8]
+    let fin = FpInput {
+        position: Vec4.new(0.0f32, 0.0f32, 0.9f32, 1.0f32),
+        col0: Vec4.new(-0.25f32, 0.0f32, 0.0f32, 0.0f32),
+        col1: Vec4.zero(),
+        tc,
+    }
+    let out = eval_fp_ucode(fp, ctrl, fin, make_empty_textures())
+    assert out is .Ok(o) &&
+        std.f32.abs(o.color.x - 2.0f32) < 1e-4f32 &&
+        o.color.y == 0.0f32 &&
+        o.targets[1].approx_eq(Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32), 1e-5f32) &&
+        o.writes_depth &&
+        std.f32.abs(o.depth - 0.37f32) < 1e-4f32
+}
+
+test "FP pack and unpack round trips PK4B PK4UB PK2H PK2US" {
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    // PK4UB -> UP4UB into r[0]
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_PK4UB, 1u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_UP4UB, 0u32, false, 0xFu32, 0u32, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_TEMP, 1u32, false, id, false), 0u32, 0u32)
+    // PK2H -> UP2H into r[2]
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_PK2H, 3u32, false, 0xFu32, FP_INPUT_COL1, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_UP2H, 2u32, false, 0xFu32, 0u32, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_TEMP, 3u32, false, id, false), 0u32, 0u32)
+    // PK2US -> UP2US into r[3]
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_PK2US, 4u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_UP2US, 3u32, false, 0xFu32, 0u32, 0u32, false, true),
+        test_fp_src(FP_REG_TYPE_TEMP, 4u32, false, id, false), 0u32, 0u32)
+
+    let fin = FpInput {
+        col0: Vec4.new(0.25f32, 0.5f32, 0.75f32, 1.0f32),
+        col1: Vec4.new(-1.5f32, 3.25f32, 0.0f32, 0.0f32),
+    }
+    let out = eval_fp_ucode(fp, FP_CTRL_32BIT_EXPORTS, fin, make_empty_textures())
+    assert out is .Ok(o) &&
+        o.targets[0].approx_eq(fin.col0, 0.01f32) &&
+        std.f32.abs(o.targets[1].x - (-1.5f32)) < 0.01f32 &&
+        std.f32.abs(o.targets[1].y - 3.25f32) < 0.01f32 &&
+        std.f32.abs(o.targets[2].x - 0.25f32) < 0.001f32 &&
+        std.f32.abs(o.targets[2].y - 0.5f32) < 0.001f32
+}
+
+test "FP REP loop accumulation and half export h0" {
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    // 0 (off 0): REP init=0, end=4, inc=1, end_off=32 bytes (word offset 8)
+    let w0_rep = test_fp_w0(FP_BR_REP, 0u32, false, 0u32, 0u32, 0u32, false, false)
+    let w2_rep = FP_BRANCH | (4u32 << 2u32) | (0u32 << 10u32) | (1u32 << 19u32)
+    test_fp_push_instr(mut fp, w0_rep, 0u32, w2_rep, 8u32)
+    // 1 (off 16): ADD h[0], h[0], COL0
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_ADD, 0u32, true, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_TEMP, 0u32, true, id, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32)
+    // 2 (off 32): NOP ; END
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_NOP, 0u32, true, 0u32, 0u32, 0u32, false, true), 0u32, 0u32, 0u32)
+
+    let hlsl = fp_decompile_hlsl(fp, 0u32)
+    assert hlsl is .Ok(s) && std.text.contains(s, "[loop] for") && std.text.contains(s, "h[0]")
+
+    let fin = FpInput { col0: Vec4.new(0.1f32, 0.2f32, 0.05f32, 0.25f32) }
+    let out = eval_fp_ucode(fp, 0u32, fin, make_empty_textures())
+    assert out is .Ok(o) && o.color.approx_eq(Vec4.new(0.4f32, 0.8f32, 0.2f32, 1.0f32), 1e-4f32)
+}
+
+test "FP unnorm texture coordinate scaling and built-in shaders" {
+    let fp = test_fp_tex_r0_tc0(0u32)
+    let .Ok(hlsl) = fp_decompile_hlsl(fp, FP_CTRL_32BIT_EXPORTS) else { assert false; return }
+    let dims: [(u32, u32); 1] = [(1024u32, 512u32)]
+    let (scaled, n) = fp_apply_unnorm_scale(hlsl, 1u32, dims, 0u32)
+    assert n == 1u32 && std.text.contains(scaled, "* float2(")
+
+    assert std.text.contains(BUILTIN_VS_BASIC_HLSL, "SV_POSITION")
+    assert std.text.contains(BUILTIN_PS_BASIC_HLSL, "SV_TARGET")
+    assert std.text.contains(BUILTIN_VS_SOLID_HLSL, "SV_VertexID")
+    assert std.text.contains(BUILTIN_PS_SOLID_HLSL, "fillColor")
+    assert std.text.contains(BUILTIN_VS_TEXTURED_HLSL, "TEXCOORD")
+    assert std.text.contains(BUILTIN_PS_TEXTURED_HLSL, "tex0.Sample")
+    assert std.text.contains(BUILTIN_VS_BASIC_WGSL, "@vertex fn main")
+    assert std.text.contains(BUILTIN_PS_TEXTURED_WGSL, "textureSample")
+}
+
+test "FP buffered alpha test, IFE/else, and TXP projective sampling" {
+    // 0 (off 0): MOV (set_cond) r[1], COL0
+    // 1 (off 16): IFE cc0.x > 0.0 else=48 end=64 (word offsets 12 and 16)
+    // 2 (off 32): TXP r[0], TC0, unit 0
+    // 3 (off 48): MOV r[0], COL1
+    // 4 (off 64): NOP ; END
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MOV, 1u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false) | FP_COND_WRITE,
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    let w0_ife = test_fp_w0(FP_BR_IFE, 0u32, false, 0u32, 0u32, 0u32, false, false)
+    let w1_ife = fp_exec_cond(false, false, true, 0u32, 0u32, 0u32, 0u32)
+    test_fp_push_instr_raw(mut fp, w0_ife, w1_ife, FP_BRANCH | 12u32, 16u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_TXP, 0u32, false, 0xFu32, FP_INPUT_TC0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, FP_INPUT_COL1, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_NOP, 0u32, false, 0u32, 0u32, 0u32, false, true), 0u32, 0u32, 0u32)
+
+    let buf_hlsl = fp_decompile_hlsl_buffered_ex(fp, FP_CTRL_32BIT_EXPORTS, 0u32)
+    assert buf_hlsl is .Ok((src, _)) && std.text.contains(src, "if (cc0.x > 0.0)") && std.text.contains(src, "} else {")
+    let .Ok((bsrc, _)) = buf_hlsl else { assert false; return }
+    let bpatched = fp_apply_alpha_test_buffered(bsrc, GCM_ALPHA_GEQUAL)
+    assert bpatched is .Ok(ps) && std.text.contains(ps, "const float _rsx_alpha_ref = fp_alpha.x;") && std.text.contains(ps, "_rsx_out.a >= _rsx_alpha_ref")
+
+    let glsl = fp_decompile_glsl(fp, FP_CTRL_32BIT_EXPORTS)
+    assert glsl is .Ok(gs) && std.text.contains(gs, "if (cc0.x > 0.0)") && std.text.contains(gs, "} else {")
+
+    // 2x2 checker texture: (0,0)=red, (1,0)=green, (0,1)=green, (1,1)=red
+    let checker = SoftTexture.new_checker(2u32, 2u32, Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32))
+    let textures: Vec<SoftTexture> = [checker]
+
+    // TXP with (1.5, 0.5, 0, 2.0) -> (0.75, 0.25) -> texel (1,0) = green
+    let tc_then: [Vec4; 8] = [Vec4.new(1.5f32, 0.5f32, 0.0f32, 2.0f32); 8]
+    let in_then = FpInput { col0: Vec4.new(1.0f32, 0.0f32, 0.0f32, 1.0f32), col1: Vec4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32), tc: tc_then }
+    let in_else = FpInput { col0: Vec4.new(-1.0f32, 0.0f32, 0.0f32, 1.0f32), col1: Vec4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32), tc: tc_then }
+    let o_then = eval_fp_ucode(fp, FP_CTRL_32BIT_EXPORTS, in_then, textures)
+    let o_else = eval_fp_ucode(fp, FP_CTRL_32BIT_EXPORTS, in_else, textures)
+    assert o_then is .Ok(t) && t.color.approx_eq(Vec4.new(0.0f32, 1.0f32, 0.0f32, 1.0f32), 1e-5f32)
+    assert o_else is .Ok(e) && e.color.approx_eq(Vec4.new(0.0f32, 0.0f32, 1.0f32, 1.0f32), 1e-5f32)
+}
+
+test "VP ARL indexed constants and condition-code predication" {
+    let ucode: Vec<u8> = []
+    let sw_id = test_vp_swz_ident()
+    let s_in = test_vp_src(VP_SRC_INPUT, 0u32, sw_id, false)
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, sw_id, false)
+
+    // 0: ARL a0.x, v[0] (v[0].x = 2.9 -> floor = 2)
+    test_vp_encode_vec_full(mut ucode, VP_VEC_ARL, 0u32, 0u32, s_in, 0u32, 0u32, VP_NO_OUT_DST, VP_NO_TMP_DST, 0x8u32, false, false, false)
+    // 1: MOV o[0], c[1 + a0.x] (index_const=1 => reads c[3]) ; END
+    let d0 = (0x3Fu32 << 15u32) | (1u32 << 30u32)
+    let d1 = (s_c >> 9u32) | (1u32 << 12u32) | (VP_VEC_MOV << 22u32)
+    let d2 = (s_c & 0x1FFu32) << 23u32
+    let d3 = 1u32 | (1u32 << 1u32) | (VP_OUT_HPOS << 2u32) | (0x3Fu32 << 7u32) | (0xFu32 << 13u32)
+    test_vp_push_instr(mut ucode, d0, d1, d2, d3)
+
+    let attrs = make_empty_attrs()
+    attrs[0] = Vec4.new(2.9f32, 0.0f32, 0.0f32, 0.0f32)
+    let consts: Vec<Vec4> = [
+        Vec4.splat(0.0f32),
+        Vec4.splat(1.0f32),
+        Vec4.splat(2.0f32),
+        Vec4.new(3.0f32, 4.0f32, 5.0f32, 1.0f32),
+    ]
+    let res = eval_vp_ucode(ucode, attrs, consts, identity_scale(), zero_offset(), make_empty_textures())
+    assert res is .Ok(o) && o.pos.approx_eq(Vec4.new(3.0f32, 4.0f32, 5.0f32, 1.0f32), 1e-5f32)
+}
+
+// ============================================================================
+// Zero-Allocation Fast Meta Scanner Tests
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fp_scan_meta(ucode: [u8]) -> FpScanMeta {
+    fp_scan_meta_fast(ucode)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_vp_scan_meta(ucode: [u8]) -> VpScanMeta {
+    vp_scan_meta_fast(ucode)
+}
+
+priv fn vp_expected_output_mask(prog: VpProgram) -> u32 {
+    let mask: u32 = 0u32
+    for i in 0u64..prog.instrs.len() {
+        let ins = prog.instrs[i]
+        let vw = mask_any(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
+        let sw = mask_any(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
+        if vw && ins.vec_op != VP_VEC_NOP && ins.vec_op != VP_VEC_ARL && ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+            mask |= 1u32 << (ins.dst_out & 15u32)
+        }
+        if sw && ins.sca_op != VP_SCA_NOP && !ins.is_flow && !ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+            mask |= 1u32 << (ins.dst_out & 15u32)
+        }
+    }
+    mask
+}
+
+test "fp_scan_meta_fast matches full decode with zero heap allocations" {
+    // Multi-instruction FP with TEX unit 0, TXP unit 2, 2 inline constants, ALU, SAT, END
+    let fp: Vec<u8> = []
+    let id = test_fp_swz_ident()
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_TEX, 1u32, false, 0xFu32, FP_INPUT_TC0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_TXP, 2u32, false, 0xFu32, FP_INPUT_TC0, 2u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MAD, 3u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_TEMP, 1u32, false, id, false),
+        test_fp_src(FP_REG_TYPE_TEMP, 2u32, false, id, false),
+        test_fp_src(FP_REG_TYPE_CONST, 0u32, false, id, false))
+    test_fp_push_const(mut fp, 0.25f32, 0.5f32, 0.75f32, 1.0f32)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_ADD, 0u32, false, 0xFu32, 0u32, 0u32, true, true),
+        test_fp_src(FP_REG_TYPE_TEMP, 3u32, false, id, false),
+        test_fp_src(FP_REG_TYPE_CONST, 0u32, false, id, false) | (1u32 << FP_RES_SCALE_SHIFT), 0u32)
+    test_fp_push_const(mut fp, 0.1f32, 0.2f32, 0.3f32, 0.4f32)
+
+    let meta = zero_alloc_fp_scan_meta(fp)
+    let .Ok(prog) = fp_decode_program(fp, FP_CTRL_32BIT_EXPORTS) else { assert false; return }
+    assert meta.code_hash == fp_code_hash(fp)
+    assert meta.full_hash == fnv1a_32_feed(FNV1A_32_OFFSET, fp[0u64..prog.program_bytes.to_u64()])
+    assert meta.const_count == prog.constants.len().to_u32()
+    assert meta.const_count == 2u32
+    assert meta.tex_mask == prog.tex_mask
+    assert meta.tex_mask == ((1u32 << 0u32) | (1u32 << 2u32))
+    assert meta.used_bytes == prog.program_bytes
+    assert meta.insn_count == prog.instrs.len().to_u32()
+    assert meta.insn_count == 4u32
+
+    // Changing an inline constant preserves code_hash but changes full_hash
+    let fp_alt = fp.clone()
+    let last_off = fp_alt.len() - 16u64
+    fp_write_word(mut fp_alt, last_off, std.f32.to_bits(0.95f32))
+    let meta_alt = zero_alloc_fp_scan_meta(fp_alt)
+    assert meta_alt.code_hash == meta.code_hash
+    assert meta_alt.full_hash != meta.full_hash
+    assert meta_alt.used_bytes == meta.used_bytes
+    assert meta_alt.const_count == meta.const_count
+    assert meta_alt.insn_count == meta.insn_count
+    assert meta_alt.tex_mask == meta.tex_mask
+
+    // Branching FP sets tex_mask = 0xFFFF and matches full decode
+    let fp_br: Vec<u8> = []
+    test_fp_push_instr(mut fp_br, test_fp_w0(FP_OP_MOV, 1u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false) | FP_COND_WRITE,
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    let w0_ife = test_fp_w0(FP_BR_IFE, 0u32, false, 0u32, 0u32, 0u32, false, false)
+    let w1_ife = fp_exec_cond(false, false, true, 0u32, 0u32, 0u32, 0u32)
+    test_fp_push_instr_raw(mut fp_br, w0_ife, w1_ife, FP_BRANCH | 12u32, 16u32)
+    test_fp_push_instr(mut fp_br, test_fp_w0(FP_OP_TXP, 0u32, false, 0xFu32, FP_INPUT_TC0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp_br, test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, FP_INPUT_COL1, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    test_fp_push_instr(mut fp_br, test_fp_w0(FP_OP_NOP, 0u32, false, 0u32, 0u32, 0u32, false, true), 0u32, 0u32, 0u32)
+
+    let br_meta = zero_alloc_fp_scan_meta(fp_br)
+    let .Ok(br_prog) = fp_decode_program(fp_br, FP_CTRL_32BIT_EXPORTS) else { assert false; return }
+    assert br_meta.code_hash == fp_code_hash(fp_br)
+    assert br_meta.full_hash == fnv1a_32_feed(FNV1A_32_OFFSET, fp_br[0u64..br_prog.program_bytes.to_u64()])
+    assert br_meta.tex_mask == 0xFFFFu32
+    assert br_meta.tex_mask == br_prog.tex_mask
+    assert br_meta.used_bytes == br_prog.program_bytes
+    assert br_meta.insn_count == br_prog.instrs.len().to_u32()
+    assert br_meta.const_count == br_prog.constants.len().to_u32()
+
+    // Trailing garbage after FP_END is ignored by both scanner and decoder
+    let fp_padded = fp.clone()
+    fp_padded.push_u32_be(0xDEADBEEFu32)
+    fp_padded.push_u32_be(0xCAFEBABEu32)
+    fp_padded.push_u32_be(0x01020304u32)
+    fp_padded.push_u32_be(0x05060708u32)
+    let pad_meta = zero_alloc_fp_scan_meta(fp_padded)
+    assert pad_meta == meta
+
+    // Unterminated FP returns tex_mask = 0xFFFF and zero counts
+    let fp_bad: Vec<u8> = []
+    test_fp_push_instr(mut fp_bad, test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, id, false), 0u32, 0u32)
+    let bad_meta = zero_alloc_fp_scan_meta(fp_bad)
+    assert bad_meta.tex_mask == 0xFFFFu32 && bad_meta.used_bytes == 0u32 && bad_meta.insn_count == 0u32
+}
+
+test "vp_scan_meta_fast matches full decode with zero heap allocations" {
+    // Passthrough VP
+    let vp_pt = test_vp_passthrough()
+    let pt_meta = zero_alloc_vp_scan_meta(vp_pt)
+    let .Ok(pt_prog) = vp_decode_program(vp_pt, 0u32) else { assert false; return }
+    assert pt_meta.code_hash == vp_code_hash_u32(vp_pt)
+    assert pt_meta.input_mask == pt_prog.input_mask
+    assert pt_meta.output_mask == vp_expected_output_mask(pt_prog)
+    assert pt_meta.output_mask == ((1u32 << VP_OUT_HPOS) | (1u32 << VP_OUT_COL0) | (1u32 << VP_OUT_TEX0))
+    assert pt_meta.insn_count == pt_prog.instrs.len().to_u32()
+    assert pt_meta.used_bytes == pt_prog.instrs.len().to_u32() * 16u32
+
+    // Multi-instruction VP with DP4, ARL, ADD(src0+src2), MUL, LIT, CAL/RET/BRI, END
+    let vp: Vec<u8> = []
+    let sw_id = test_vp_swz_ident()
+    let s_in = test_vp_src(VP_SRC_INPUT, 0u32, sw_id, false)
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, sw_id, false)
+    let s_r0 = test_vp_src(VP_SRC_TEMP, 0u32, sw_id, false)
+    test_vp_encode_vec_full(mut vp, VP_VEC_DP4, 0u32, 0u32, s_in, s_c, 0u32, VP_OUT_HPOS, VP_NO_TMP_DST, 0xFu32, false, true, false)
+    test_vp_encode_vec_full(mut vp, VP_VEC_ARL, 1u32, 0u32, s_in, 0u32, 0u32, VP_NO_OUT_DST, VP_NO_TMP_DST, 0x8u32, false, false, false)
+    test_vp_encode_vec_full(mut vp, VP_VEC_ADD, 2u32, 4u32, s_in, 0u32, s_c, VP_NO_OUT_DST, 0u32, 0xFu32, false, false, false)
+    test_vp_encode_vec_full(mut vp, VP_VEC_MUL, 0u32, 5u32, s_r0, s_c, 0u32, VP_OUT_COL0, VP_NO_TMP_DST, 0xFu32, false, true, false)
+    test_vp_encode_sca(mut vp, VP_SCA_LIT, 3u32, 0u32, s_in, VP_OUT_COL1, VP_NO_TMP_DST, 0xFu32, false)
+    vp_encode_flow(mut vp, VP_SCA_CAL, VP_COND_TR, 7u32, false)
+    vp_encode_flow(mut vp, VP_SCA_BRI, VP_COND_TR, 9u32, false)
+    test_vp_encode_sca(mut vp, VP_SCA_RCP, 4u32, 0u32, s_in, VP_OUT_TEX0, VP_NO_TMP_DST, 0x8u32, false)
+    vp_encode_flow(mut vp, VP_SCA_RET, VP_COND_TR, 0u32, false)
+    test_vp_mov_out(mut vp, 5u32, sw_id, VP_OUT_TEX1, true)
+
+    let meta = zero_alloc_vp_scan_meta(vp)
+    let .Ok(prog) = vp_decode_program(vp, 0u32) else { assert false; return }
+    assert meta.code_hash == vp_code_hash_u32(vp)
+    assert meta.input_mask == prog.input_mask
+    assert meta.input_mask == 0x3Fu32
+    assert meta.output_mask == vp_expected_output_mask(prog)
+    assert meta.output_mask == ((1u32 << VP_OUT_HPOS) | (1u32 << VP_OUT_COL0) | (1u32 << VP_OUT_COL1) | (1u32 << VP_OUT_TEX0) | (1u32 << VP_OUT_TEX1))
+    assert meta.insn_count == prog.instrs.len().to_u32()
+    assert meta.insn_count == 10u32
+    assert meta.used_bytes == 160u32
+
+    // Trailing garbage after D3.end is ignored
+    let vp_padded = vp.clone()
+    test_vp_push_instr(mut vp_padded, 0x11111111u32, 0x22222222u32, 0x33333333u32, 0x44444444u32)
+    assert zero_alloc_vp_scan_meta(vp_padded) == meta
+
+    // Unterminated VP returns zeroed meta
+    let vp_bad: Vec<u8> = []
+    test_vp_mov_out(mut vp_bad, 0u32, sw_id, VP_OUT_HPOS, false)
+    let bad_meta = zero_alloc_vp_scan_meta(vp_bad)
+    assert bad_meta.code_hash == 0u32 && bad_meta.input_mask == 0u32 && bad_meta.output_mask == 0u32 && bad_meta.insn_count == 0u32 && bad_meta.used_bytes == 0u32
+}

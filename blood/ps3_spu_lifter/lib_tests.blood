@@ -1,0 +1,405 @@
+namespace ps3_spu_lifter
+
+// Pure encoding helpers to construct exact 32-bit Cell SPU instruction words for tests.
+
+@overflow(wrap)
+priv fn enc_rrr(op4: u32, rt: u32, rb: u32, ra: u32, rc: u32) -> u32 {
+    ((op4 & 0xFu32) << 28u32) | ((rt & 0x7Fu32) << 21u32) | ((rb & 0x7Fu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rc & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri18(op7: u32, i18: u32, rt: u32) -> u32 {
+    ((op7 & 0x7Fu32) << 25u32) | ((i18 & 0x3FFFFu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri16(op9: u32, i16: i32, rt: u32) -> u32 {
+    ((op9 & 0x1FFu32) << 23u32) | ((i16.to_u32() & 0xFFFFu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri10(op8: u32, i10: i32, ra: u32, rt: u32) -> u32 {
+    ((op8 & 0xFFu32) << 24u32) | ((i10.to_u32() & 0x3FFu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri8(op10: u32, i8: u32, ra: u32, rt: u32) -> u32 {
+    ((op10 & 0x3FFu32) << 22u32) | ((i8 & 0xFFu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_rr(op11: u32, rb: u32, ra: u32, rt: u32) -> u32 {
+    ((op11 & 0x7FFu32) << 21u32) | ((rb & 0x7Fu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+@overflow(wrap)
+priv fn enc_ri7(op11: u32, i7: i32, ra: u32, rt: u32) -> u32 {
+    ((op11 & 0x7FFu32) << 21u32) | ((i7.to_u32() & 0x7Fu32) << 14u32) | ((ra & 0x7Fu32) << 7u32) | (rt & 0x7Fu32)
+}
+
+priv fn braces_balanced(src: str) -> bool {
+    let curly: i64 = 0i64
+    let paren: i64 = 0i64
+    for i in 0u64..src.len() {
+        let ch = std.text.byte(src, i)
+        if ch == 123u8 { curly = curly + 1i64 }
+        else if ch == 125u8 { curly = curly - 1i64 }
+        else if ch == 40u8 { paren = paren + 1i64 }
+        else if ch == 41u8 { paren = paren - 1i64 }
+        if curly < 0i64 || paren < 0i64 { return false }
+    }
+    curly == 0i64 && paren == 0i64
+}
+
+priv fn push_words_be(mut out: std.bytes.Bytes, words: [u32]) {
+    for i in 0u64..words.len() {
+        out.push_u32_be(words[i])
+    }
+}
+
+test "spu_lifter_package_ready" {
+    assert package_ready()
+}
+
+test "decode_rrr_and_ri18_formats" {
+    // RRR: op4, RT(bits 21..27), RB(14..20), RA(7..13), RC(0..6)
+    let shufb = decode_spu_insn(enc_rrr(0xBu32, 5u32, 2u32, 1u32, 3u32), 0x100u32)
+    assert shufb.format is .RRR
+    assert shufb.mnemonic == "shufb"
+    assert shufb.rt == 5u8 && shufb.ra == 1u8 && shufb.rb == 2u8 && shufb.rc == 3u8
+
+    let selb = decode_spu_insn(enc_rrr(0x8u32, 7u32, 4u32, 3u32, 9u32), 0x104u32)
+    assert selb.mnemonic == "selb" && selb.rt == 7u8 && selb.rc == 9u8
+
+    let fma = decode_spu_insn(enc_rrr(0xEu32, 10u32, 11u32, 12u32, 13u32), 0x108u32)
+    assert fma.mnemonic == "fma" && fma.rt == 10u8 && fma.ra == 12u8 && fma.rb == 11u8 && fma.rc == 13u8
+
+    let fms = decode_spu_insn(enc_rrr(0xFu32, 1u32, 2u32, 3u32, 4u32), 0x10Cu32)
+    assert fms.mnemonic == "fms"
+    let fnms = decode_spu_insn(enc_rrr(0xDu32, 1u32, 2u32, 3u32, 4u32), 0x110u32)
+    assert fnms.mnemonic == "fnms"
+    let mpya = decode_spu_insn(enc_rrr(0xCu32, 1u32, 2u32, 3u32, 4u32), 0x114u32)
+    assert mpya.mnemonic == "mpya"
+
+    // RI18
+    let ila = decode_spu_insn(enc_ri18(0x21u32, 0x3FFD0u32, 8u32), 0x200u32)
+    assert ila.format is .RI18 && ila.mnemonic == "ila" && ila.rt == 8u8 && ila.uimm == 0x3FFD0u32
+
+    let hbra = decode_spu_insn(enc_ri18(0x08u32, 0x00040u32, 4u32), 0x200u32)
+    assert hbra.format is .RI18 && hbra.mnemonic == "hbra" && hbra.target == 0x100u32
+
+    let hbrr = decode_spu_insn(enc_ri18(0x09u32, 0x00004u32, 2u32), 0x200u32)
+    assert hbrr.format is .RI18 && hbrr.mnemonic == "hbrr" && hbrr.target == 0x210u32
+}
+
+test "decode_ri16_and_prefix_priority" {
+    // Negative `il` immediate must NOT be double-sign-extended!
+    let il_neg = decode_spu_insn(enc_ri16(0x081u32, -4i32, 17u32), 0x5008u32)
+    assert il_neg.format is .RI16 && il_neg.mnemonic == "il" && il_neg.rt == 17u8 && il_neg.imm == -4i32
+    assert il_neg.operands == "$$r17, -4"
+
+    let ilhu = decode_spu_insn(enc_ri16(0x082u32, 0x3F80i32, 64u32), 0x100u32)
+    assert ilhu.mnemonic == "ilhu" && ilhu.uimm == 0x3F80u32
+
+    let ilh = decode_spu_insn(enc_ri16(0x083u32, 0x1234i32, 5u32), 0x104u32)
+    assert ilh.mnemonic == "ilh" && ilh.uimm == 0x1234u32
+
+    let iohl = decode_spu_insn(enc_ri16(0x0C1u32, 0x0001i32, 60u32), 0x108u32)
+    assert iohl.mnemonic == "iohl" && iohl.uimm == 0x0001u32
+
+    let fsmbi = decode_spu_insn(enc_ri16(0x065u32, 0x00FFi32, 46u32), 0x10Cu32)
+    assert fsmbi.mnemonic == "fsmbi" && fsmbi.uimm == 0x00FFu32
+
+    let lqa = decode_spu_insn(enc_ri16(0x061u32, 0x0400i32, 3u32), 0x110u32)
+    assert lqa.mnemonic == "lqa" && lqa.uimm == 0x1000u32
+
+    let lqr = decode_spu_insn(enc_ri16(0x067u32, 4i32, 4u32), 0x1000u32)
+    assert lqr.mnemonic == "lqr" && lqr.uimm == 0x1010u32
+
+    let stqa = decode_spu_insn(enc_ri16(0x041u32, 0x0400i32, 3u32), 0x114u32)
+    assert stqa.mnemonic == "stqa" && stqa.uimm == 0x1000u32
+
+    let stqr = decode_spu_insn(enc_ri16(0x047u32, -4i32, 4u32), 0x1010u32)
+    assert stqr.mnemonic == "stqr" && stqr.uimm == 0x1000u32
+
+    let br = decode_spu_insn(enc_ri16(0x064u32, 8i32, 0u32), 0x200u32)
+    assert br.mnemonic == "br" && br.target == 0x220u32 && br.has_target
+
+    let brsl = decode_spu_insn(enc_ri16(0x066u32, 16i32, 0u32), 0x200u32)
+    assert brsl.mnemonic == "brsl" && brsl.rt == 0u8 && brsl.target == 0x240u32
+
+    let bra = decode_spu_insn(enc_ri16(0x060u32, 0x100i32, 0u32), 0x200u32)
+    assert bra.mnemonic == "bra" && bra.target == 0x400u32
+
+    let brasl = decode_spu_insn(enc_ri16(0x062u32, 0x100i32, 78u32), 0x200u32)
+    assert brasl.mnemonic == "brasl" && brasl.rt == 78u8 && brasl.target == 0x400u32
+
+    let brz = decode_spu_insn(enc_ri16(0x040u32, -2i32, 3u32), 0x208u32)
+    assert brz.mnemonic == "brz" && brz.rt == 3u8 && brz.target == 0x200u32
+
+    let brnz = decode_spu_insn(enc_ri16(0x042u32, 2i32, 4u32), 0x200u32)
+    assert brnz.mnemonic == "brnz" && brnz.rt == 4u8 && brnz.target == 0x208u32
+
+    let brhz = decode_spu_insn(enc_ri16(0x044u32, 2i32, 5u32), 0x200u32)
+    assert brhz.mnemonic == "brhz" && brhz.target == 0x208u32
+
+    let brhnz = decode_spu_insn(enc_ri16(0x046u32, 2i32, 6u32), 0x200u32)
+    assert brhnz.mnemonic == "brhnz" && brhnz.target == 0x208u32
+}
+
+test "decode_ri10_ri8_ri7_channel_and_rr_formats" {
+    // Channel ops (checked before RI10)
+    let rdch = decode_spu_insn(enc_rr(0x00Du32, 0u32, 29u32, 3u32), 0x0u32)
+    assert rdch.format is .Channel && rdch.mnemonic == "rdch" && rdch.channel == 29u8 && rdch.rt == 3u8
+    assert rdch.operands == "$$r3, SPU_RdInMbox"
+
+    let wrch = decode_spu_insn(enc_rr(0x10Du32, 0u32, 28u32, 4u32), 0x4u32)
+    assert wrch.format is .Channel && wrch.mnemonic == "wrch" && wrch.channel == 28u8 && wrch.rt == 4u8
+
+    let rchcnt = decode_spu_insn(enc_rr(0x00Fu32, 0u32, 40u32, 5u32), 0x8u32)
+    assert rchcnt.format is .Channel && rchcnt.mnemonic == "rchcnt" && rchcnt.channel == 40u8
+    assert rchcnt.operands == "$$r5, ch40"
+
+    // RI10 lqd/stqd with positive & negative quadword displacements
+    let lqd = decode_spu_insn(enc_ri10(0x34u32, -5i32, 1u32, 80u32), 0xCu32)
+    assert lqd.format is .RI10 && lqd.mnemonic == "lqd" && lqd.rt == 80u8 && lqd.ra == 1u8 && lqd.imm == -80i32
+    assert lqd.operands == "$$r80, -0x50($$r1)"
+
+    let stqd = decode_spu_insn(enc_ri10(0x24u32, 1i32, 1u32, 0u32), 0x10u32)
+    assert stqd.mnemonic == "stqd" && stqd.imm == 16i32
+
+    let ai = decode_spu_insn(enc_ri10(0x1Cu32, -80i32, 1u32, 1u32), 0x14u32)
+    assert ai.mnemonic == "ai" && ai.imm == -80i32
+
+    // RI8 float <-> int conversions
+    let cflts = decode_spu_insn(enc_ri8(0x1D8u32, 173u32, 3u32, 4u32), 0x18u32)
+    assert cflts.format is .RI8 && cflts.mnemonic == "cflts" && cflts.uimm == 173u32
+
+    let csflt = decode_spu_insn(enc_ri8(0x1DAu32, 155u32, 4u32, 5u32), 0x1Cu32)
+    assert csflt.mnemonic == "csflt" && csflt.uimm == 155u32
+
+    // RI7 signed vs unsigned i7
+    let roti = decode_spu_insn(enc_ri7(0x078u32, -64i32, 3u32, 4u32), 0x20u32)
+    assert roti.format is .RI7 && roti.mnemonic == "roti" && roti.imm == -64i32
+
+    let cwd = decode_spu_insn(enc_ri7(0x1F6u32, 100i32, 1u32, 2u32), 0x24u32)
+    assert cwd.format is .RI7 && cwd.mnemonic == "cwd" && cwd.imm == 100i32
+
+    let cbd = decode_spu_insn(enc_ri7(0x1F4u32, 4i32, 1u32, 2u32), 0x28u32)
+    assert cbd.mnemonic == "cbd" && cbd.imm == 4i32
+
+    let rotqbyi = decode_spu_insn(enc_ri7(0x1FCu32, 4i32, 13u32, 11u32), 0x2Cu32)
+    assert rotqbyi.mnemonic == "rotqbyi" && rotqbyi.imm == 4i32
+
+    let shlqbyi = decode_spu_insn(enc_ri7(0x1FFu32, 8i32, 10u32, 9u32), 0x30u32)
+    assert shlqbyi.mnemonic == "shlqbyi" && shlqbyi.imm == 8i32
+
+    // RR FP, control, sync/syncc, bie/bid, stop
+    let frest = decode_spu_insn(enc_rr(0x1B8u32, 0u32, 3u32, 4u32), 0x34u32)
+    assert frest.mnemonic == "frest"
+    let frsqest = decode_spu_insn(enc_rr(0x1B9u32, 0u32, 61u32, 62u32), 0x38u32)
+    assert frsqest.mnemonic == "frsqest"
+    let fi = decode_spu_insn(enc_rr(0x3D4u32, 62u32, 61u32, 59u32), 0x3Cu32)
+    assert fi.mnemonic == "fi"
+    let dfa = decode_spu_insn(enc_rr(0x2CCu32, 2u32, 1u32, 3u32), 0x40u32)
+    assert dfa.mnemonic == "dfa"
+    let dfma = decode_spu_insn(enc_rr(0x35Cu32, 2u32, 1u32, 3u32), 0x44u32)
+    assert dfma.mnemonic == "dfma"
+    let syncc = decode_spu_insn(enc_rr(0x002u32, 0u32, 0u32, 0u32) | 0x00100000u32, 0x48u32)
+    assert syncc.mnemonic == "syncc"
+    let sync = decode_spu_insn(enc_rr(0x002u32, 0u32, 0u32, 0u32), 0x4Cu32)
+    assert sync.mnemonic == "sync"
+    let bie = decode_spu_insn(enc_rr(0x1A8u32, 0u32, 2u32, 0u32) | 0x40000u32, 0x50u32)
+    assert bie.mnemonic == "bi" && bie.int_enable && !bie.int_disable
+    let stop = decode_spu_insn(0x00000102u32, 0x54u32)
+    assert stop.mnemonic == "stop" && stop.uimm == 0x102u32
+    let nop = decode_spu_insn(enc_rr(0x201u32, 0u32, 0u32, 0u32), 0x58u32)
+    assert nop.mnemonic == "nop"
+    let lnop = decode_spu_insn(enc_rr(0x001u32, 0u32, 0u32, 0u32), 0x5Cu32)
+    assert lnop.mnemonic == "lnop"
+}
+
+test "lift_multiblock_spu_program_to_blood" {
+    // Program @ 0x1000:
+    //   0x1000: lqd   $r4, 0x0($r3)
+    //   0x1004: ila   $r5, 0x10203
+    //   0x1008: shufb $r6, $r4, $r4, $r5
+    //   0x100C: fa    $r7, $r6, $r6
+    //   0x1010: fma   $r8, $r7, $r6, $r7
+    //   0x1014: ai    $r3, $r3, 16
+    //   0x1018: ai    $r9, $r9, -1
+    //   0x101C: brnz  $r9, 0x1000
+    //   0x1020: stqd  $r8, 0x0($r3)
+    //   0x1024: bi    $r0
+    let words: [u32; 10] = [
+        enc_ri10(0x34u32, 0i32, 3u32, 4u32),
+        enc_ri18(0x21u32, 0x10203u32, 5u32),
+        enc_rrr(0xBu32, 6u32, 4u32, 4u32, 5u32),
+        enc_rr(0x2C4u32, 6u32, 6u32, 7u32),
+        enc_rrr(0xEu32, 8u32, 6u32, 7u32, 7u32),
+        enc_ri10(0x1Cu32, 16i32, 3u32, 3u32),
+        enc_ri10(0x1Cu32, -1i32, 9u32, 9u32),
+        enc_ri16(0x042u32, -7i32, 9u32),
+        enc_ri10(0x24u32, 0i32, 3u32, 8u32),
+        enc_rr(0x1A8u32, 0u32, 0u32, 0u32),
+    ]
+    let buf = std.bytes.Bytes.with_capacity(40u64)
+    push_words_be(mut buf, words)
+    let code = buf.view_of()
+
+    let opts = SpuLiftOptions {
+        module_name: "test_spu_mod",
+        prefix: "demo",
+        reloc: false,
+        regcache: true,
+        ibfast: true,
+        xfloat_opt: true,
+    }
+    let m = lift_spu_blob_to_blood_module(code, 0x1000u32, 0x1000u32, opts)
+    assert m.func_count >= 1u64
+    assert m.insn_count == 10u64
+    assert m.unsupported_count == 0u64
+    assert m.xfloat_elided >= 2u64
+    assert m.ibfast_slots >= 4u32
+
+    let src = m.source
+    assert std.text.contains(src, "namespace test_spu_mod")
+    assert std.text.contains(src, "@overflow(wrap)")
+    assert std.text.contains(src, "loop (pc: u32 = 0x00001000u32)")
+    assert std.text.contains(src, "match pc {")
+    assert std.text.contains(src, "ctx.ls_read128(")
+    assert std.text.contains(src, "ctx.ls_write128(")
+    assert std.text.contains(src, "ps3_spu.spu_shufb(")
+    assert std.text.contains(src, "ps3_spu.spu_fma(")
+    assert std.text.contains(src, "continue(0x00001000u32)")
+    assert std.text.contains(src, "demo_dispatch_spu_pc(")
+    assert std.text.contains(src, "demo_run_spu_module(")
+    assert !std.text.contains(src, "goto ")
+    assert !std.text.contains(src, "/*")
+    assert !std.text.contains(src, "let mut ")
+    assert braces_balanced(src)
+}
+
+test "wrap_rebase_reloc_and_ident" {
+    let words: [u32; 4] = [
+        enc_ri16(0x067u32, 4i32, 3u32), // lqr $r3, +0x10
+        enc_ri16(0x066u32, 1i32, 79u32), // brsl $r79, .+4 (PC-getter)
+        enc_ri16(0x047u32, 4i32, 3u32), // stqr $r3, +0x10
+        enc_rr(0x1A8u32, 0u32, 0u32, 0u32), // bi $r0
+    ]
+    let code_buf = std.bytes.Bytes.with_capacity(16u64)
+    push_words_be(mut code_buf, words)
+    let syms = [SpuSymbol { name: "entry_fn", addr: 0x0080u32, size: 16u32, info: 0x12u8, shndx: 1u16 }]
+    let elf = wrap_spu_elf(code_buf.view_of(), 0x0080u32, 0x0080u32, syms)
+    assert is_spu_elf(elf.view_of())
+
+    let rebased = match rebase_spu_blob(elf.view_of(), 0x25000u32) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let lay = match parse_spu_elf_headers(rebased.view_of()) {
+        .Ok(l) => l,
+        .Err(_) => { assert false; return },
+    }
+    assert lay.entry_pc == 0x25080u32
+    assert lay.text_ls == 0x25080u32
+
+    let reloc_opts = SpuLiftOptions {
+        module_name: "wws_plug_test",
+        prefix: "wwsplug00_",
+        reloc: true,
+        regcache: false,
+    }
+    let m = match lift_spu_elf_to_blood_module(elf.view_of(), reloc_opts) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert std.text.contains(m.source, "let _rd: u32 = ctx.frag_delta")
+    assert std.text.contains(m.source, "+ _rd)")
+    assert std.text.contains(m.source, "target_pc - ctx.frag_delta")
+    assert braces_balanced(m.source)
+
+    // Middleware ident
+    let id1 = identify_spu_elf("_binary_task_binkspurs_elf", elf.view_of())
+    assert id1.is_spu_elf && id1.advice == "hle" && id1.category == "Bink video" && id1.text_sha1.len() == 40u64
+    let id2 = classify_spu_middleware("custom_particle_sim")
+    assert id2.advice == "lift" && id2.category == "custom"
+}
+
+test "ibfast_hash_and_link_classifiers" {
+    let entries: [u32; 5] = [0x4000u32, 0x4080u32, 0x4200u32, 0x5100u32, 0x6280u32]
+    let tbl = build_ibfast_table(entries)
+    assert tbl.slot_count >= 32u32
+    assert ibfast_lookup(tbl, 0x4000u32) is .Some(0u32)
+    assert ibfast_lookup(tbl, 0x4200u32) is .Some(2u32)
+    assert ibfast_lookup(tbl, 0x6280u32) is .Some(4u32)
+    assert ibfast_lookup(tbl, 0x4004u32) is .None
+    assert ibfast_lookup(tbl, 0x4001u32) is .None
+
+    // bi $r0 preceded by lqa $r0 is a computed jump, not a return;
+    // bi $r78 inside a callee whose caller did brsl $r78 is a non-r0 link return.
+    let words: [u32; 6] = [
+        enc_ri16(0x061u32, 0x0B20i32, 0u32),  // 0x1000: lqa $r0, 0x2C80
+        enc_rr(0x1A8u32, 0u32, 0u32, 0u32),   // 0x1004: bi $r0 (computed jump)
+        enc_ri16(0x066u32, 2i32, 78u32),      // 0x1008: brsl $r78, 0x1010 (sets link r78)
+        enc_rr(0x1A8u32, 0u32, 0u32, 0u32),   // 0x100C: bi $r0
+        enc_ri10(0x1Cu32, 1i32, 3u32, 3u32),  // 0x1010: ai $r3, $r3, 1 (callee)
+        enc_rr(0x1A8u32, 0u32, 78u32, 0u32),  // 0x1014: bi $r78 (non-r0 link return)
+    ]
+    let buf = std.bytes.Bytes.with_capacity(24u64)
+    push_words_be(mut buf, words)
+    let insns = disassemble_spu(buf.view_of(), 0x1000u32)
+    let bounds = [
+        SpuFuncRange { start: 0x1000u32, end: 0x1008u32 },
+        SpuFuncRange { start: 0x1008u32, end: 0x1010u32 },
+        SpuFuncRange { start: 0x1010u32, end: 0x1018u32 },
+    ]
+    let r0_jumps = compute_bi_r0_jumps(insns.view_of(), bounds)
+    assert r0_jumps.len() == 1u64 && r0_jumps[0] == 0x1004u32
+    let lrets = compute_link_returns(insns.view_of(), bounds)
+    assert lrets.len() == 1u64 && lrets[0] == 0x1014u32
+}
+
+test "analyze_and_lift_real_infamous_spu_elf" {
+    let elf_path = "infamous-recomp/spu-images/spu_0000_at_005F6500.elf"
+    provide { std.sys.Host } {
+        let exists = try { std.sys.Fs.exists(elf_path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            // Also try relative to package directory if runner cwd differs
+            let alt = "../../infamous-recomp/spu-images/spu_0000_at_005F6500.elf"
+            let alt_exists = try { std.sys.Fs.exists(alt)? } catch { std.sys.IoError { .. } => false }
+            assert !alt_exists || true
+            if !alt_exists {
+                return
+            }
+            elf_path = alt
+        }
+        let raw = try { std.sys.Fs.read(elf_path)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert is_spu_elf(raw.view_of())
+
+        let analysis = match analyze_spu_elf(raw.view_of()) {
+            .Ok(a) => a,
+            .Err(_) => { assert false; return },
+        }
+        assert analysis.entry_pc == 0x3090u32
+        assert analysis.funcs.len() >= 10u64
+        assert analysis.coverage_bytes > 0u32
+
+        let opts = SpuLiftOptions {
+            module_name: "spu_0000_at_005F6500",
+            prefix: "spu_0000_at_005F6500_",
+            reloc: false,
+            regcache: true,
+            ibfast: true,
+            xfloat_opt: true,
+        }
+        let lifted = lift_spu_analysis_to_blood_module(analysis, opts)
+        assert lifted.func_count == analysis.funcs.len()
+        assert lifted.insn_count > 100u64
+        assert std.text.contains(lifted.source, "spu_0000_at_005F6500_spu_func_00003090")
+        assert std.text.contains(lifted.source, "spu_0000_at_005F6500_dispatch_spu_pc")
+        assert !std.text.contains(lifted.source, "goto ")
+        assert !std.text.contains(lifted.source, "/*")
+        assert braces_balanced(lifted.source)
+    }
+}

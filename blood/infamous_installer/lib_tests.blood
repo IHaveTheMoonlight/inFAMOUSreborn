@@ -1,0 +1,978 @@
+namespace infamous_installer.tests
+
+// Comprehensive pure-Blood test suite for infamous_installer.
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    infamous_installer.util.str_to_vec(s)
+}
+
+priv fn bytes_to_str(xs: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(xs.view_of())
+}
+
+// Helper to build a synthetic 2-entry PARAM.SFO (TITLE + TITLE_ID)
+priv fn make_sfo(title: str, title_id: str) -> Vec<u8> {
+    let keys = std.bytes.Bytes.new()
+    keys.push_str("TITLE")
+    keys.push_byte(0u8)
+    keys.push_str("TITLE_ID")
+    keys.push_byte(0u8)
+    while (keys.len() % 4) != 0 {
+        keys.push_byte(0u8)
+    }
+    let data = std.bytes.Bytes.new()
+    let t0_off: u32 = 0u32
+    data.push_str(title)
+    data.push_byte(0u8)
+    let t0_len = (title.len() + 1).to_u32()
+    while (data.len() % 4) != 0 {
+        data.push_byte(0u8)
+    }
+    let t1_off = data.len().to_u32()
+    data.push_str(title_id)
+    data.push_byte(0u8)
+    let t1_len = (title_id.len() + 1).to_u32()
+    while (data.len() % 4) != 0 {
+        data.push_byte(0u8)
+    }
+    let key_tab: u32 = 20u32 + 16u32 * 2u32
+    let data_tab: u32 = key_tab + keys.len().to_u32()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0u8)
+    out.push_str("PSF")
+    out.push_u32_le(0x00000101u32)
+    out.push_u32_le(key_tab)
+    out.push_u32_le(data_tab)
+    out.push_u32_le(2u32)
+    // Entry 0: TITLE
+    out.push_u16_le(0u16)
+    out.push_u16_le(0x0204u16)
+    out.push_u32_le(t0_len)
+    out.push_u32_le(t0_len)
+    out.push_u32_le(t0_off)
+    // Entry 1: TITLE_ID
+    out.push_u16_le(6u16)
+    out.push_u16_le(0x0204u16)
+    out.push_u32_le(t1_len)
+    out.push_u32_le(t1_len)
+    out.push_u32_le(t1_off)
+    out.push_bytes(keys.view_of())
+    out.push_bytes(data.view_of())
+    out.into_vec()
+}
+
+priv fn write_dir_rec(mut buf: [u8], pos: u64, lba: u32, len: u32, flags: u8, name_bytes: [u8]) -> u64 {
+    let nl = name_bytes.len()
+    let rec_len = 33 + nl
+    if (rec_len % 2) != 0 {
+        rec_len += 1
+    }
+    buf[pos] = rec_len.to_u8()
+    buf[pos + 1] = 0u8
+    ps3_core.write_le_u32(mut buf, pos + 2, lba)
+    ps3_core.write_be_u32(mut buf, pos + 6, lba)
+    ps3_core.write_le_u32(mut buf, pos + 10, len)
+    ps3_core.write_be_u32(mut buf, pos + 14, len)
+    buf[pos + 25] = flags
+    buf[pos + 32] = nl.to_u8()
+    for i in 0u64..nl {
+        buf[pos + 33 + i] = name_bytes[i]
+    }
+    pos + rec_len
+}
+
+priv fn utf16be_bytes(s: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    for i in 0u64..s.len() {
+        out.push_byte(0u8)
+        out.push_byte(s.byte(i))
+    }
+    out.into_vec()
+}
+
+// Builds a synthetic PS3 ISO9660 + Joliet disc image with plain region table at sector 0
+// and optional AES-128-CBC encryption on sectors outside plain range 0..23.
+priv fn build_synthetic_iso(sfo: [u8], eboot: [u8], encrypt_key: Option<[u8; 16]>) -> Vec<u8> {
+    let sector = infamous_installer.iso.SECTOR
+    let total_sectors: u64 = 32
+    let img = std.bytes.Bytes.zeroed(total_sectors * sector)
+    let raw = img.slice_mut(0, total_sectors * sector)
+
+    // Sector 0: PS3 plain region table: 1 plain region [0, 23]
+    ps3_core.write_be_u32(mut raw, 0, 1u32)
+    ps3_core.write_be_u32(mut raw, 8, 0u32)
+    ps3_core.write_be_u32(mut raw, 12, 23u32)
+
+    // Sector 16: Primary Volume Descriptor (type 1, root at sector 19)
+    raw[16 * sector] = 1u8
+    raw[16 * sector + 1] = 'C'
+    raw[16 * sector + 2] = 'D'
+    raw[16 * sector + 3] = '0'
+    raw[16 * sector + 4] = '0'
+    raw[16 * sector + 5] = '1'
+    raw[16 * sector + 6] = 1u8
+    raw[16 * sector + 156] = 34u8
+    ps3_core.write_le_u32(mut raw, 16 * sector + 158, 19u32)
+    ps3_core.write_le_u32(mut raw, 16 * sector + 166, sector.to_u32())
+    raw[16 * sector + 181] = 2u8
+
+    // Sector 17: Joliet SVD (type 2, UCS-2 escape "%/E", root at sector 20)
+    raw[17 * sector] = 2u8
+    raw[17 * sector + 1] = 'C'
+    raw[17 * sector + 2] = 'D'
+    raw[17 * sector + 3] = '0'
+    raw[17 * sector + 4] = '0'
+    raw[17 * sector + 5] = '1'
+    raw[17 * sector + 6] = 1u8
+    raw[17 * sector + 88] = '%'
+    raw[17 * sector + 89] = '/'
+    raw[17 * sector + 90] = 'E'
+    raw[17 * sector + 156] = 34u8
+    ps3_core.write_le_u32(mut raw, 17 * sector + 158, 20u32)
+    ps3_core.write_le_u32(mut raw, 17 * sector + 166, sector.to_u32())
+    raw[17 * sector + 181] = 2u8
+
+    // Sector 18: Volume Descriptor Set Terminator (type 255)
+    raw[18 * sector] = 255u8
+    raw[18 * sector + 1] = 'C'
+    raw[18 * sector + 2] = 'D'
+    raw[18 * sector + 3] = '0'
+    raw[18 * sector + 4] = '0'
+    raw[18 * sector + 5] = '1'
+    raw[18 * sector + 6] = 1u8
+
+    // Sector 20: Joliet root dir -> PS3_GAME at sector 21
+    let p = 20 * sector
+    let dot: [u8; 1] = [0u8]
+    let dotdot: [u8; 1] = [1u8]
+    p = write_dir_rec(mut raw, p, 20u32, sector.to_u32(), 2u8, dot[..])
+    p = write_dir_rec(mut raw, p, 20u32, sector.to_u32(), 2u8, dotdot[..])
+    let n_game = utf16be_bytes("PS3_GAME")
+    let _ = write_dir_rec(mut raw, p, 21u32, sector.to_u32(), 2u8, n_game.view_of())
+
+    // Sector 21: PS3_GAME dir -> PARAM.SFO at sector 24 (encrypted region!), USRDIR at sector 22
+    p = 21 * sector
+    p = write_dir_rec(mut raw, p, 21u32, sector.to_u32(), 2u8, dot[..])
+    p = write_dir_rec(mut raw, p, 20u32, sector.to_u32(), 2u8, dotdot[..])
+    let n_sfo = utf16be_bytes("PARAM.SFO;1")
+    p = write_dir_rec(mut raw, p, 24u32, sfo.len().to_u32(), 0u8, n_sfo.view_of())
+    let n_usrdir = utf16be_bytes("USRDIR")
+    let _ = write_dir_rec(mut raw, p, 22u32, sector.to_u32(), 2u8, n_usrdir.view_of())
+
+    // Sector 22: USRDIR dir -> EBOOT.BIN at sector 25 (encrypted region!)
+    p = 22 * sector
+    p = write_dir_rec(mut raw, p, 22u32, sector.to_u32(), 2u8, dot[..])
+    p = write_dir_rec(mut raw, p, 21u32, sector.to_u32(), 2u8, dotdot[..])
+    let n_eboot = utf16be_bytes("EBOOT.BIN;1")
+    let _ = write_dir_rec(mut raw, p, 25u32, eboot.len().to_u32(), 0u8, n_eboot.view_of())
+
+    // Sector 24: PARAM.SFO
+    for i in 0u64..sfo.len() {
+        raw[24 * sector + i] = sfo[i]
+    }
+    // Sector 25: EBOOT.BIN
+    for i in 0u64..eboot.len() {
+        raw[25 * sector + i] = eboot[i]
+    }
+
+    // Encrypt sectors 24..32 if a key was supplied
+    if encrypt_key is .Some(k) {
+        let enc = infamous_installer.iso.Aes128Enc.new(k)
+        for s in 24u64..total_sectors {
+            let iv = infamous_installer.iso.sector_iv(s)
+            enc.encrypt_cbc(iv, mut raw[(s * sector)..((s + 1) * sector)])
+        }
+    }
+
+    img.into_vec()
+}
+
+// ============================================================================
+// Hash tests (NIST FIPS 180-4 vectors + streaming + SHA-1 + git blob)
+// ============================================================================
+
+test "sha256 NIST vectors and streaming" {
+    let empty: [u8; 0] = []
+    assert infamous_installer.hash.sha256_hex(empty[..])
+        == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert infamous_installer.hash.sha256_str_hex("abc")
+        == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert infamous_installer.hash.sha256_str_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    // Streaming in odd chunks matches single-shot digest
+    let payload = std.bytes.Bytes.with_capacity(10000)
+    for _ in 0u64..10000 {
+        payload.push_byte('a')
+    }
+    let full_hex = infamous_installer.hash.sha256_hex(payload.view_of())
+    let st = infamous_installer.hash.Sha256.new()
+    let pos: u64 = 0
+    let view_p = payload.view_of()
+    while pos < view_p.len() {
+        let rem = view_p.len() - pos
+        let take = if rem < 777 { rem } else { 777 }
+        st.update(view_p[pos..(pos + take)])
+        pos += take
+    }
+    assert std.enc.hex_32(st.finish()) == full_hex
+}
+
+test "sha1 and git blob hash vectors" {
+    let empty: [u8; 0] = []
+    assert infamous_installer.hash.sha1_hex(empty[..]) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    let abc = str_bytes("abc")
+    assert infamous_installer.hash.sha1_hex(abc.view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    let hello = str_bytes("hello\n")
+    assert infamous_installer.hash.git_blob_sha_bytes(hello.view_of()) == "ce013625030ba8dba906f756967f9e9ca394464a"
+}
+
+// ============================================================================
+// TOML parser & serializer tests (incl. real installer/infamous.toml)
+// ============================================================================
+
+test "toml parser handles tables, dotted keys, arrays of tables, escapes, roundtrip" {
+    let src = """
+# top comment
+title = "inFamous" # trailing comment
+dotted.nested.flag = true
+dotted.nested.num = 0x10
+
+[game]
+ids = ["BCES00220", 'x\\y',]
+neg = -42
+big = 1_000_000
+
+[[step]]
+id = "a"
+env = { A = "1", "B C" = "two" }
+
+[[step]]
+id = "b"
+run = [
+  "{python}", # inside array
+  "x",
+]
+"""
+    let t = infamous_installer.toml.parse(src)?
+    assert (t.get_str("title") ?? "") == "inFamous"
+    let .Some(dotted) = t.get_table("dotted") else { assert false; return }
+    let .Some(nested) = dotted.get_table("nested") else { assert false; return }
+    assert (nested.get_bool("flag") ?? false) == true
+    assert (nested.get_int("num") ?? 0) == 16
+    let .Some(g) = t.get_table("game") else { assert false; return }
+    assert (g.get_int("neg") ?? 0) == -42
+    assert (g.get_int("big") ?? 0) == 1000000
+    let .Some(steps) = t.get_arr("step") else { assert false; return }
+    assert steps.len() == 2
+    // Serializer round-trip parses back to identical values
+    let dumped = infamous_installer.toml.serialize(t)
+    let t2 = infamous_installer.toml.parse(dumped)?
+    assert (t2.get_str("title") ?? "") == "inFamous"
+    let .Some(g2) = t2.get_table("game") else { assert false; return }
+    assert (g2.get_int("neg") ?? 0) == -42
+    let .Some(steps2) = t2.get_arr("step") else { assert false; return }
+    assert steps2.len() == 2
+}
+
+test "toml reports line numbers and rejects duplicate keys" {
+    let err_line: u64 = 0
+    let _ = infamous_installer.toml.parse("a = 1\nb = \"open\n") catch {
+        e => {
+            err_line = e.line
+            infamous_installer.toml.TomlTable.new()
+        }
+    }
+    assert err_line == 2
+
+    let dup_failed = false
+    let _ = infamous_installer.toml.parse("a = 1\na = 2\n") catch {
+        _ => {
+            dup_failed = true
+            infamous_installer.toml.TomlTable.new()
+        }
+    }
+    assert dup_failed
+}
+
+test "parse real installer/infamous.toml manifest if present" {
+    provide { std.sys.SystemFs } {
+        let p = "installer/infamous.toml"
+        if infamous_installer.util.is_file(p) {
+            let m = infamous_installer.manifest.Manifest.load(p)?
+            assert m.game_title == "inFamous"
+            assert m.title_ids.len() == 1
+            assert m.title_ids[0] == "BCES00220"
+            assert m.steps.len() >= 15
+            assert (m.update_repo ?? "") == "whompay/inFAMOUSreborn"
+            assert m.update_branch == "main"
+            assert m.is_generated("infamous-recomp/recompiled/ppu_recomp_000.cpp")
+            assert !m.is_generated("infamous-recomp/spu/jobmods_extra_map.json")
+            assert m.is_loose("infamous-recomp/assets/kbm_icons.bin")
+            assert m.find_step("spu-lift") is .Some(_)
+        } else {
+            assert true
+        }
+    }
+}
+
+// ============================================================================
+// generated.lock parser, serializer & verifier tests
+// ============================================================================
+
+test "generated.lock roundtrip and real lock file parsing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("infamous-lock-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let lock_path = dir.join("generated.lock")?
+        let files: Vec<infamous_installer.lock.LockEntry> = [
+            infamous_installer.lock.LockEntry {
+                path: "a/b c.cpp",
+                base: .Some("11"),
+                fin: .Some("22"),
+            },
+            infamous_installer.lock.LockEntry {
+                path: "created.txt",
+                base: .None,
+                fin: .Some(infamous_installer.hash.sha256_str_hex("ok")),
+            },
+            infamous_installer.lock.LockEntry {
+                path: "removed.txt",
+                base: .Some("44"),
+                fin: .None,
+            },
+        ]
+        let l = infamous_installer.lock.Lock { eboot: .Some("abcd"), files }
+        l.save(lock_path)?
+        let .Some(r) = infamous_installer.lock.Lock.load(lock_path)? else { assert false; return }
+        assert (r.eboot ?? "") == "abcd"
+        assert r.files.len() == 3
+        assert r.files[0].path == "a/b c.cpp"
+        assert r.files[1].base is .None
+        assert r.files[2].fin is .None
+
+        // Verify directory detects mismatch/missing
+        let probs = r.verify_dir(dir.path())?
+        assert probs.len() == 2
+
+        // InstallState roundtrip
+        let st = infamous_installer.lock.InstallState { eboot: .Some("deadbeef"), done: ["ppu-loader", "pm-carve"], applied: true }
+        let st2 = infamous_installer.lock.InstallState.parse(st.serialize())
+        assert (st2.eboot ?? "") == "deadbeef"
+        assert st2.is_done("pm-carve")
+        assert !st2.is_done("spu-lift")
+        assert st2.applied
+
+        // Parse real installer/generated.lock if present
+        if infamous_installer.util.is_file("installer/generated.lock") {
+            let .Some(real_lock) = infamous_installer.lock.Lock.load("installer/generated.lock")? else { assert false; return }
+            assert (real_lock.eboot ?? "") == "095d851432f3b55179cd725b46838ffedb3e5eb9f73889e52b6f11f3d3f494fd"
+            assert real_lock.files.len() > 100
+        }
+    }
+}
+
+// ============================================================================
+// Unified diff generator & strict patch applier tests
+// ============================================================================
+
+priv fn assert_diff_roundtrip(a_s: str, b_s: str) fails { infamous_installer.util.InstallError } {
+    let a = str_bytes(a_s)
+    let b = str_bytes(b_s)
+    let res = infamous_installer.diff.make_patch(a.view_of(), b.view_of(), "f", 3)
+    let got = infamous_installer.diff.apply_patch(a.view_of(), res.bytes.view_of())?
+    assert std.bytes.eq(got.view_of(), b.view_of())
+}
+
+test "unified diff roundtrips small, CRLF, no-NL, repeated lines, and EOL conversion" {
+    assert_diff_roundtrip("", "")?
+    assert_diff_roundtrip("", "a\nb\n")?
+    assert_diff_roundtrip("a\nb\n", "")?
+    assert_diff_roundtrip("a\nb\nc\n", "a\nB\nc\n")?
+    assert_diff_roundtrip("a\nb\nc", "a\nb\nc\n")?
+    assert_diff_roundtrip("a\nb\nc\n", "a\nb\nc")?
+    assert_diff_roundtrip("x\r\ny\r\nz\r\n", "x\r\nY\r\nz\r\nw\r\n")?
+    assert_diff_roundtrip("a\na\na\nb\na\na\n", "a\nb\na\nb\na\n")?
+    let same = str_bytes("same\n")
+    assert infamous_installer.diff.make_patch(same.view_of(), same.view_of(), "f", 3).bytes.len() == 0
+
+    // EOL conversion produces tiny patch with `# eol lf` header
+    let old_b = std.bytes.Bytes.new()
+    let new_b = std.bytes.Bytes.new()
+    for i in 0u64..200 {
+        old_b.push_str("line $i\r\n")
+        if i == 100 {
+            new_b.push_str("edited\n")
+        } else {
+            new_b.push_str("line $i\n")
+        }
+    }
+    let pr = infamous_installer.diff.make_patch(old_b.view_of(), new_b.view_of(), "f", 3)
+    let p_str = bytes_to_str(pr.bytes.clone())
+    assert p_str.starts_with("# eol lf\n")
+    assert pr.stats.added_lines == 1
+    assert pr.bytes.len() < 200
+    let applied = infamous_installer.diff.apply_patch(old_b.view_of(), pr.bytes.view_of())?
+    assert std.bytes.eq(applied.view_of(), new_b.view_of())
+
+    // Strict apply rejects mismatched base
+    let bad_old = str_bytes("a\nq\nc\n")
+    let base_old = str_bytes("a\nb\nc\n")
+    let base_new = str_bytes("a\nX\nc\n")
+    let patch = infamous_installer.diff.make_patch(base_old.view_of(), base_new.view_of(), "f", 1)
+    let rejected = false
+    let _ = infamous_installer.diff.apply_patch(bad_old.view_of(), patch.bytes.view_of()) catch {
+        _ => {
+            rejected = true
+            let empty_v: Vec<u8> = []
+            empty_v
+        }
+    }
+    assert rejected
+    let bin_data: [u8; 3] = [1u8, 0u8, 2u8]
+    assert infamous_installer.diff.is_binary(bin_data[..])
+}
+
+// ============================================================================
+// AES-128, .dkey parsing, ISO9660 + Joliet + PS3 sector decryption tests
+// ============================================================================
+
+test "AES-128 FIPS-197 C.1 and SP 800-38A CBC vectors" {
+    let key1: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let ct: [u8; 16] = [
+        0x69u8, 0xc4u8, 0xe0u8, 0xd8u8, 0x6au8, 0x7bu8, 0x04u8, 0x30u8,
+        0xd8u8, 0xcdu8, 0xb7u8, 0x80u8, 0x70u8, 0xb4u8, 0xc5u8, 0x5au8,
+    ]
+    let dec = infamous_installer.iso.Aes128Dec.new(key1)
+    dec.decrypt_block(mut ct)
+    let pt_want: [u8; 16] = [
+        0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8,
+        0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8,
+    ]
+    assert infamous_installer.util.bytes_eq(ct[..], pt_want[..])
+
+    let k2_hex = str_bytes("2b7e151628aed2a6abf7158809cf4f3c")
+    let key2 = infamous_installer.iso.parse_key(k2_hex.view_of())?
+    let iv: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let cbc: [u8; 16] = [
+        0x76u8, 0x49u8, 0xabu8, 0xacu8, 0x81u8, 0x19u8, 0xb2u8, 0x46u8,
+        0xceu8, 0xe9u8, 0x8eu8, 0x9bu8, 0x12u8, 0xe9u8, 0x19u8, 0x7du8,
+    ]
+    let dec2 = infamous_installer.iso.Aes128Dec.new(key2)
+    dec2.decrypt_cbc(iv, mut cbc[..])
+    let cbc_want: [u8; 16] = [
+        0x6bu8, 0xc1u8, 0xbeu8, 0xe2u8, 0x2eu8, 0x40u8, 0x9fu8, 0x96u8,
+        0xe9u8, 0x3du8, 0x7eu8, 0x11u8, 0x73u8, 0x93u8, 0x17u8, 0x2au8,
+    ]
+    assert infamous_installer.util.bytes_eq(cbc[..], cbc_want[..])
+}
+
+test "ISO9660 Joliet reading and PS3 .dkey AES-128-CBC sector extraction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let sfo = make_sfo("inFamous", "BCES00220")
+        let eboot = std.bytes.Bytes.new()
+        eboot.push_str("SCE")
+        eboot.push_byte(0u8)
+        eboot.push_str("DUMMY_EBOOT_PAYLOAD_DATA")
+        let dkey_bytes = str_bytes("00112233445566778899aabbccddeeff")
+        let key = infamous_installer.iso.parse_key(dkey_bytes.view_of())?
+        let iso_bytes = build_synthetic_iso(sfo.view_of(), eboot.view_of(), .Some(key))
+
+        // In-memory: rejects missing key, detects encryption, decrypts with valid .dkey
+        let no_key_err = false
+        let _ = infamous_installer.iso.open_ready_bytes(iso_bytes.view_of(), .None) catch {
+            _ => {
+                no_key_err = true
+                infamous_installer.iso.Iso.open_bytes(build_synthetic_iso(sfo.view_of(), eboot.view_of(), .None).view_of())?
+            }
+        }
+        assert no_key_err
+
+        let img = infamous_installer.iso.open_ready_bytes(iso_bytes.view_of(), .Some(key))?
+        assert img.has_regions()
+        assert img.is_plain_sector(16)
+        assert !img.is_plain_sector(24)
+        assert img.decrypting
+        let .Some(sfo_ent) = img.find("PS3_GAME/PARAM.SFO") else { assert false; return }
+        let sfo_dec = img.read_file_mem(sfo_ent)?
+        let .Some(parsed_sfo) = infamous_installer.game.parse_sfo(sfo_dec.view_of()) else { assert false; return }
+        assert (infamous_installer.game.sfo_get_list(parsed_sfo, "TITLE_ID") ?? "") == "BCES00220"
+
+        let .Some(eb_ent) = img.find("PS3_GAME/USRDIR/EBOOT.BIN") else { assert false; return }
+        let eb_dec = img.read_file_mem(eb_ent)?
+        assert std.bytes.eq(eb_dec.view_of(), eboot.view_of())
+
+        // File-backed extraction with sibling .dkey auto-discovery
+        let dir = std.test.TempDir.with_prefix("infamous-iso-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let iso_path = dir.join("game.iso")?
+        let dkey_path = dir.join("game.dkey")?
+        let out_dir = dir.join("extracted")?
+        infamous_installer.util.write_file(iso_path, iso_bytes.view_of())?
+        infamous_installer.util.write_text(dkey_path, "00112233445566778899aabbccddeeff\r\n")?
+        let disk_img = infamous_installer.iso.open_ready(iso_path, .None)?
+        assert disk_img.decrypting
+        let n = disk_img.extract_usrdir(out_dir)?
+        assert n == 1
+        let extracted_eb = infamous_installer.util.read_bytes(infamous_installer.util.join_slash(out_dir, "PS3_GAME/USRDIR/EBOOT.BIN"))?
+        assert std.bytes.eq(extracted_eb.view_of(), eboot.view_of())
+    }
+}
+
+// ============================================================================
+// Game validation, ELF/SELF classification, jobmod extraction, settings.ini
+// ============================================================================
+
+test "game PARAM.SFO, classification, jobmod extraction, and BCES00220 validation" {
+    let sfo = make_sfo("inFamous", "BCES00220")
+    let .Some(entries) = infamous_installer.game.parse_sfo(sfo.view_of()) else { assert false; return }
+    assert (infamous_installer.game.sfo_get_list(entries, "TITLE") ?? "") == "inFamous"
+    assert (infamous_installer.game.sfo_get_list(entries, "TITLE_ID") ?? "") == "BCES00220"
+
+    // ELF64 BE PPC64 header
+    let elf_hdr: [u8; 24] = [0u8; 24]
+    elf_hdr[0] = 0x7Fu8
+    elf_hdr[1] = 'E'
+    elf_hdr[2] = 'L'
+    elf_hdr[3] = 'F'
+    elf_hdr[4] = 2u8
+    elf_hdr[5] = 2u8
+    ps3_core.write_be_u16(mut elf_hdr[..], 0x12, 21u16)
+    assert infamous_installer.game.classify_bytes(elf_hdr[..]) is .Elf
+
+    let rself: [u8; 16] = [0u8; 16]
+    rself[0] = 'S'
+    rself[1] = 'C'
+    rself[2] = 'E'
+    assert infamous_installer.game.classify_bytes(rself[..]) is .RetailSelf
+
+    let dself: [u8; 16] = [0u8; 16]
+    dself[0] = 'S'
+    dself[1] = 'C'
+    dself[2] = 'E'
+    ps3_core.write_be_u16(mut dself[..], 8, 0x8000u16)
+    assert infamous_installer.game.classify_bytes(dself[..]) is .DebugSelf
+
+    // Synthetic WWS job module (4 x ila opcode 0x21 + entry 0x40 + size 0x80 + 0xC0DEC0DE)
+    let blob = std.bytes.Bytes.zeroed(0x100)
+    let raw = blob.slice_mut(0, 0x100)
+    for k in 0u64..4 {
+        ps3_core.write_be_u32(mut raw, k * 4, 0x42000000u32)
+    }
+    ps3_core.write_be_u32(mut raw, 0x10, 0x40u32)
+    ps3_core.write_be_u32(mut raw, 0x14, 0x80u32)
+    ps3_core.write_be_u32(mut raw, 0x20, 0xC0DEC0DEu32)
+    let mods = infamous_installer.game.extract_jobmods_bytes(blob.view_of())?
+    assert mods.len() == 1
+    assert mods[0].name.starts_with("jobmod_")
+    assert mods[0].name.ends_with("_e0040")
+    assert mods[0].data.len() == 0x80
+}
+
+test "settings.ini full roundtrip and unknown key preservation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("infamous-settings-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ini_path = dir.join("settings.ini")?
+        let s = infamous_installer.game.GameSettings.defaults()
+        s.fullscreen = true
+        s.res_scale = "2"
+        s.vsync = true
+        s.fps_cap = 60u32
+        s.language = "french"
+        s.depth_blur = false
+        s.car_park_scale = "1.5"
+        s.lod_scale = "2.0"
+        s.upscaler = "fsr_quality"
+        s.frame_gen = true
+        s.trainer = false
+        s.shadows = false
+        s.tex_aniso = 16
+        s.tex_mips = false
+        s.kbm_glyphs = 2u32
+        s.mouse_speed = 325u32
+        s.set_extra("CUSTOM_KNOB", "42")
+        s.save(ini_path)?
+
+        let loaded = infamous_installer.game.GameSettings.load(ini_path)
+        assert loaded.fullscreen
+        assert loaded.res_scale == "2"
+        assert loaded.vsync
+        assert loaded.fps_cap == 60u32
+        assert loaded.language == "french"
+        assert !loaded.depth_blur
+        assert loaded.car_park_scale == "1.5"
+        assert loaded.lod_scale == "2.0"
+        assert loaded.upscaler == "fsr_quality"
+        assert loaded.frame_gen
+        assert !loaded.trainer
+        assert !loaded.shadows
+        assert loaded.tex_aniso == 16
+        assert !loaded.tex_mips
+        assert loaded.kbm_glyphs == 2u32
+        assert loaded.mouse_speed == 325u32
+        assert (loaded.get_extra("CUSTOM_KNOB") ?? "") == "42"
+    }
+}
+
+// ============================================================================
+// Payload, pipeline, update, setup, launch, toolchain doctor, and CLI tests
+// ============================================================================
+
+test "payload IFPAYLD1 write, open, names, read, extract roundtrip" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("infamous-payload-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let stub = dir.join("stub.bin")?
+        let src_a = dir.join("a.txt")?
+        let src_b = dir.join("b.bin")?
+        let pkg = dir.join("setup.bin")?
+        let out = dir.join("out")?
+        infamous_installer.util.write_text(stub, "MZ stub")?
+        infamous_installer.util.write_text(src_a, "hello world")?
+        let big = std.bytes.Bytes.zeroed(5000)
+        big.set(123, 0xABu8)
+        infamous_installer.util.write_file(src_b, big.view_of())?
+
+        let items: Vec<infamous_installer.payload.PayloadItem> = [
+            infamous_installer.payload.PayloadItem { path: "a.txt", src: src_a },
+            infamous_installer.payload.PayloadItem { path: "sub/b.bin", src: src_b },
+        ]
+        let _ = infamous_installer.payload.write_payload(stub, items, pkg)?
+        assert infamous_installer.payload.Payload.open(stub)? is .None
+        let .Some(pl) = infamous_installer.payload.Payload.open(pkg)? else { assert false; return }
+        assert pl.count == 2
+        let names = pl.names()?
+        assert names.len() == 2
+        assert names[0] == "a.txt"
+        assert names[1] == "sub/b.bin"
+        let .Some(ra) = pl.read("a.txt")? else { assert false; return }
+        assert bytes_to_str(ra) == "hello world"
+        assert pl.read("missing")? is .None
+        assert pl.extract(out)? == 2
+        let got_b = infamous_installer.util.read_bytes(infamous_installer.util.join_slash(out, "sub/b.bin"))?
+        assert got_b.len() == 5000
+        assert got_b[123] == 0xABu8
+    }
+}
+
+test "globs, vars expansion, update json planner, and launch helpers" {
+    assert infamous_installer.util.glob_match("infamous-recomp/recompiled/**", "infamous-recomp/recompiled/ppu_recomp_000.cpp")
+    assert infamous_installer.util.glob_match("infamous-recomp/recompiled/", "infamous-recomp/recompiled/a/b.cpp")
+    assert infamous_installer.util.glob_match("**/*.pre_v200", "infamous-recomp/spu/jobmod_x/spu_recomp_rc.c.pre_v200")
+    assert !infamous_installer.util.glob_match("infamous-recomp/*.txt", "infamous-recomp/tools/x.txt")
+    assert infamous_installer.util.may_match_below("infamous-recomp/spu/**", "infamous-recomp")
+    assert !infamous_installer.util.may_match_below("infamous-recomp/spu/**", "ps3recomp")
+
+    let v = infamous_installer.pipeline.Vars.new()
+    v.set("root", "/opt/inf")
+    v.set("port", "/opt/inf/recomp")
+    assert v.expand("{port}/{{ok}}")? == "/opt/inf/recomp/{ok}"
+
+    assert infamous_installer.update.normalize_repo("https://github.com/whompay/inFAMOUSreborn.git")? == "whompay/inFAMOUSreborn"
+    assert infamous_installer.update.url_path("a b/c+d.txt") == "a%20b/c%2Bd.txt"
+    let jbytes = str_bytes(r#"{"sha":"ab","tree":[{"path":"a b/file.txt","mode":"100644","type":"blob","sha":"x","size":12}],"truncated":false}"#)
+    let j = infamous_installer.update.parse_json(jbytes.view_of())?
+    assert (j.get_bool("truncated") ?? true) == false
+    let hello_crlf = str_bytes("hello\r\n")
+    assert infamous_installer.update.local_matches_bytes(hello_crlf.view_of(), "ce013625030ba8dba906f756967f9e9ca394464a")
+
+    let lcfg = infamous_installer.launch.LaunchConfig {
+        root: "/opt/inf",
+        exe: "/opt/inf/build/inFamous",
+        cwd: "/opt/inf/port",
+        args: ["/opt/inf/EBOOT.elf"],
+        env: [infamous_installer.manifest.KvPair { key: "RES_SCALE", value: "2" }],
+        out_log: .Some("play.out.log"),
+        err_log: .Some("play.err.log"),
+        settings_only: false,
+    }
+    let ltxt = infamous_installer.launch.serialize_launch_txt(lcfg)
+    let l2 = infamous_installer.launch.parse_launch_txt("/opt/inf", ltxt)?
+    assert l2.exe == "/opt/inf/build/inFamous"
+    assert l2.env.len() == 1
+    assert l2.env[0].key == "RES_SCALE"
+    assert infamous_installer.launch.render_launch_script_sh(lcfg).starts_with("#!/bin/sh\n")
+    assert infamous_installer.launch.render_launch_script_cmd(lcfg).starts_with("@echo off\r\n")
+
+    let feat_buf = std.bytes.Bytes.new()
+    feat_buf.push_str("xxDLSS Quality")
+    feat_buf.push_byte(0u8)
+    let feats = infamous_installer.launch.scan_features_bytes(feat_buf.view_of())
+    assert feats.dlss && !feats.fsr
+    let icon = infamous_installer.launch.build_icon_rgba(16)
+    assert icon.len() == 16 * 16 * 4
+}
+
+test "setup phases, cleanup, and doctor diagnostics" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let .Some(p) = infamous_installer.setup.phase_for("[2/19] Lift the PPU code") else { assert false; return }
+        assert p.fraction > 0.27f32 && p.fraction < 0.30f32
+        assert p.label.contains("Lift the PPU")
+        assert infamous_installer.setup.parse_update_check_line("UPDATE-CHECK available 0123456789abcdef 4 1024") is .Some(_)
+
+        let dir = std.test.TempDir.with_prefix("infamous-setup-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let priv_file = dir.join("infamous-recomp/HANDOFF_old.md")?
+        let pub_file = dir.join("infamous-recomp/README.md")?
+        infamous_installer.util.write_text(priv_file, "private")?
+        infamous_installer.util.write_text(pub_file, "public")?
+        let removed = infamous_installer.setup.remove_internal_documents(dir.path())
+        assert removed.len() == 1
+        assert !infamous_installer.util.is_file(priv_file)
+        assert infamous_installer.util.is_file(pub_file)
+
+        let rep = infamous_installer.toolchain.run_doctor(".", .None, "")
+        assert rep.items.len() >= 3
+        let formatted = infamous_installer.toolchain.format_doctor_report(rep)
+        assert formatted.contains("Blood Toolchain")
+        assert formatted.contains("host-target")
+        assert infamous_installer.toolchain.default_build_jobs_for_ram(.Some(17179869184u64), 8) == 4
+    }
+}
+
+test "cli argument parsing across all installer subcommands" {
+    let o1 = infamous_installer.cli.parse_args(["extract-iso", "--iso", "a.iso", "--out", "out", "--dkey", "a.dkey"])?
+    assert o1.cmd == "extract-iso"
+    assert (o1.iso ?? "") == "a.iso"
+    assert (o1.dkey ?? "") == "a.dkey"
+
+    let o2 = infamous_installer.cli.parse_args(["install", "--game", "dump", "--no-build", "--regen", "--target", "x86_64-pc-windows-gnu", "-y"])?
+    assert o2.cmd == "install"
+    assert o2.no_build && o2.regen && o2.yes
+    assert (o2.target ?? "") == "x86_64-pc-windows-gnu"
+
+    let o3 = infamous_installer.cli.parse_args(["update", "--check", "--repo", "whompay/inFAMOUSreborn"])?
+    assert o3.cmd == "update" && o3.check
+
+    let o4 = infamous_installer.cli.parse_args(["doctor", "--root", "."])?
+    assert o4.cmd == "doctor"
+
+    let o5 = infamous_installer.cli.parse_args(["verify", "--root", "."])?
+    assert o5.cmd == "verify"
+
+    let o6 = infamous_installer.cli.parse_args(["launch", "--settings-only"])?
+    assert o6.cmd == "launch" && o6.settings_only
+
+    let o7 = infamous_installer.cli.parse_args(["apply-patches", "--root", "."])?
+    assert o7.cmd == "apply-patches"
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let help = infamous_installer.cli.run_cli(["help"])?
+        assert help.contains("extract-iso")
+        assert help.contains("apply-patches")
+        assert help.contains("doctor")
+    }
+}
+
+test "pipeline build_patch_set, apply_lock, incremental step resume, and export forbid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("infamous-pipe-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let fresh = dir.join("fresh")?
+        let root = dir.join("root")?
+        let inst = dir.join("root/installer")?
+        let manifest_txt = """
+[game]
+title = "inFamous"
+title_ids = ["BCES00220"]
+eboot_sha256 = ["abc"]
+[layout]
+port = "port"
+toolkit = "tk"
+[python]
+min_version = "3.10"
+[generated]
+include = ["port/gen/"]
+exclude = []
+loose = []
+full_patch_ok = []
+[build]
+exe = "port/out"
+[launch]
+name = "Play"
+[export]
+exclude = []
+keep = []
+forbid = ["**/*skate*"]
+"""
+        let m = infamous_installer.manifest.Manifest.parse(manifest_txt)?
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(inst, "infamous.toml"), manifest_txt)?
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(fresh, "port/gen/a.txt"), "line1\nline2\nline3\n")?
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(root, "port/gen/a.txt"), "line1\nLINE2\nline3\n")?
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(root, "port/gen/b.txt"), "created\n")?
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(fresh, "port/gen/c.txt"), "drop\n")?
+
+        let findings = infamous_installer.pipeline.build_patch_set(m, fresh, root, inst, "abc")?
+        assert findings.len() == 0
+        assert infamous_installer.util.is_file(infamous_installer.util.join_slash(inst, "generated.lock"))
+
+        // Apply patch set onto a copy of fresh -> produces root state and verifies cleanly
+        let target = dir.join("target")?
+        infamous_installer.util.copy_file(
+            infamous_installer.util.join_slash(inst, "infamous.toml"),
+            infamous_installer.util.join_slash(target, "installer/infamous.toml"),
+        )?
+        infamous_installer.util.copy_file(
+            infamous_installer.util.join_slash(inst, "generated.lock"),
+            infamous_installer.util.join_slash(target, "installer/generated.lock"),
+        )?
+        infamous_installer.util.copy_file(
+            infamous_installer.util.join_slash(inst, "patches/port/gen/a.txt.patch"),
+            infamous_installer.util.join_slash(target, "installer/patches/port/gen/a.txt.patch"),
+        )?
+        infamous_installer.util.copy_file(
+            infamous_installer.util.join_slash(inst, "patches/port/gen/b.txt.patch"),
+            infamous_installer.util.join_slash(target, "installer/patches/port/gen/b.txt.patch"),
+        )?
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(target, "port/gen/a.txt"), "line1\nline2\nline3\n")?
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(target, "port/gen/c.txt"), "drop\n")?
+
+        let stats = infamous_installer.cli.cmd_apply_patches(target)?
+        assert stats.patched == 1
+        assert stats.created == 1
+        assert stats.removed == 1
+        let probs = infamous_installer.cli.cmd_verify(target)?
+        assert probs.len() == 0
+        assert infamous_installer.util.read_text(infamous_installer.util.join_slash(target, "port/gen/a.txt"))? == "line1\nLINE2\nline3\n"
+        assert infamous_installer.util.read_text(infamous_installer.util.join_slash(target, "port/gen/b.txt"))? == "created\n"
+        assert !infamous_installer.util.is_file(infamous_installer.util.join_slash(target, "port/gen/c.txt"))
+
+        // Export forbid blocks forbidden files
+        infamous_installer.util.write_text(infamous_installer.util.join_slash(root, "skate_mod.cpp"), "bad")?
+        let blocked = false
+        let _ = infamous_installer.pipeline.export_files(m, root, []) catch {
+            _ => {
+                blocked = true
+                let empty_s: Vec<str> = []
+                empty_s
+            }
+        }
+        assert blocked
+
+        // Incremental step resume skips completed prefix and reruns from first missing step
+        let m2_txt = """
+[game]
+title = "inFamous"
+[layout]
+port = "port"
+toolkit = "tk"
+[python]
+min_version = "3.10"
+[generated]
+include = []
+[build]
+exe = "port/out"
+[launch]
+name = "Play"
+[[step]]
+id = "s1"
+builtin = "copy"
+args = ["a", "b"]
+[[step]]
+id = "s2"
+builtin = "copy"
+args = ["a", "b"]
+[[step]]
+id = "s3"
+builtin = "copy"
+args = ["a", "b"]
+"""
+        let m2 = infamous_installer.manifest.Manifest.parse(m2_txt)?
+        let st = infamous_installer.lock.InstallState { eboot: .Some("sha1"), done: ["s1"], applied: false }
+        let plan_same = infamous_installer.pipeline.plan_steps(m2, st, "sha1", false)
+        assert plan_same.len() == 3
+        assert plan_same[0].skip
+        assert !plan_same[1].skip
+        assert !plan_same[2].skip
+        let plan_regen = infamous_installer.pipeline.plan_steps(m2, st, "sha1", true)
+        assert !plan_regen[0].skip
+        let plan_new_eboot = infamous_installer.pipeline.plan_steps(m2, st, "sha2", false)
+        assert !plan_new_eboot[0].skip
+    }
+}
+
+test "update plan_from_tree_json and setup check_game on folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("infamous-upd-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let manifest_txt = """
+[game]
+title = "inFamous"
+title_ids = ["BCES00220"]
+[layout]
+port = "port"
+toolkit = "tk"
+[python]
+min_version = "3.10"
+[generated]
+include = ["port/recompiled/"]
+[build]
+exe = "port/out"
+[launch]
+name = "Play"
+[update]
+repo = "whompay/inFAMOUSreborn"
+branch = "main"
+obsolete = ["old_leftover.txt"]
+"""
+        let m = infamous_installer.manifest.Manifest.parse(manifest_txt)?
+        let remote = infamous_installer.update.Remote.new(m, .None, .None)?
+        let hello = str_bytes("hello\n")
+        let hello_sha = infamous_installer.hash.git_blob_sha_bytes(hello.view_of())
+        let m_sha = infamous_installer.hash.git_blob_sha_bytes(str_bytes(manifest_txt).view_of())
+        infamous_installer.util.write_text(dir.join("hello.txt")?, "hello\r\n")?
+        infamous_installer.util.write_text(dir.join("installer/infamous.toml")?, manifest_txt)?
+        infamous_installer.util.write_text(dir.join("old_leftover.txt")?, "remove me")?
+        let tree_json = "{\"sha\":\"abc\",\"truncated\":false,\"tree\":[{\"path\":\"installer/infamous.toml\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"$m_sha\",\"size\":10},{\"path\":\"hello.txt\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"$hello_sha\",\"size\":6},{\"path\":\"new.txt\",\"mode\":\"100644\",\"type\":\"blob\",\"sha\":\"1111111111111111111111111111111111111111\",\"size\":5}]}"
+        let up = infamous_installer.update.plan_from_tree_json(dir.path(), m, remote, "0123456789abcdef0123456789abcdef01234567", str_bytes(tree_json).view_of())?
+        assert up.fetch.len() == 1
+        assert up.fetch[0].path == "new.txt"
+        assert up.delete.len() == 1
+        assert up.delete[0] == "old_leftover.txt"
+        assert infamous_installer.update.summary(up).contains("new.txt 1")
+
+        // setup.check_game validates BCES00220 folder and rejects wrong title id
+        let gdir = dir.join("game")?
+        let sfo = make_sfo("inFamous", "BCES00220")
+        infamous_installer.util.write_file(infamous_installer.util.join_slash(gdir, "PS3_GAME/PARAM.SFO"), sfo.view_of())?
+        let elf_hdr: [u8; 24] = [0u8; 24]
+        elf_hdr[0] = 0x7Fu8
+        elf_hdr[1] = 'E'
+        elf_hdr[2] = 'L'
+        elf_hdr[3] = 'F'
+        elf_hdr[4] = 2u8
+        elf_hdr[5] = 2u8
+        ps3_core.write_be_u16(mut elf_hdr[..], 0x12, 21u16)
+        infamous_installer.util.write_file(infamous_installer.util.join_slash(gdir, "PS3_GAME/USRDIR/EBOOT.elf"), elf_hdr[..])?
+        let ok_res = infamous_installer.setup.check_game(.Folder(gdir.clone()), ["BCES00220"])
+        assert ok_res is .Ok(_)
+        let wrong_res = infamous_installer.setup.check_game(.Folder(gdir), ["BLUS00001"])
+        assert wrong_res is .Err(.WrongGame { .. })
+    }
+}
+
+test "cli extract-iso end-to-end with encrypted PS3 ISO and .dkey" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.with_prefix("infamous-cli-iso-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let sfo = make_sfo("inFamous", "BCES00220")
+        let eboot = std.bytes.Bytes.new()
+        eboot.push_str("SCE")
+        eboot.push_byte(0u8)
+        eboot.push_str("CLI_EXTRACT_TEST")
+        let key = infamous_installer.iso.parse_key(str_bytes("00112233445566778899aabbccddeeff").view_of())?
+        let iso_bytes = build_synthetic_iso(sfo.view_of(), eboot.view_of(), .Some(key))
+        let iso_path = dir.join("disc.iso")?
+        let out_dir = dir.join("out")?
+        infamous_installer.util.write_file(iso_path, iso_bytes.view_of())?
+        let msg = infamous_installer.cli.run_cli([
+            "extract-iso",
+            "--iso", iso_path,
+            "--out", out_dir.clone(),
+            "--key", "00112233445566778899aabbccddeeff",
+        ])?
+        assert msg.contains("Extracted 2 file(s)")
+        let got = infamous_installer.util.read_bytes(infamous_installer.util.join_slash(out_dir, "PS3_GAME/USRDIR/EBOOT.BIN"))?
+        assert std.bytes.eq(got.view_of(), eboot.view_of())
+    }
+}

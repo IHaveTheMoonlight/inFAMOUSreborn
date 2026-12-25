@@ -1,0 +1,1456 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// RSX Texture Format Constants & DXGI Mapping
+// ============================================================================
+
+pub const RSX_TEXTURE_B8: u32 = 0x81u32
+pub const RSX_TEXTURE_A1R5G5B5: u32 = 0x82u32
+pub const RSX_TEXTURE_A4R4G4B4: u32 = 0x83u32
+pub const RSX_TEXTURE_R5G6B5: u32 = 0x84u32
+pub const RSX_TEXTURE_A8R8G8B8: u32 = 0x85u32
+pub const RSX_TEXTURE_COMPRESSED_DXT1: u32 = 0x86u32
+pub const RSX_TEXTURE_COMPRESSED_DXT23: u32 = 0x87u32
+pub const RSX_TEXTURE_COMPRESSED_DXT45: u32 = 0x88u32
+pub const RSX_TEXTURE_G8B8: u32 = 0x8Bu32
+pub const RSX_TEXTURE_COMPRESSED_HILO8: u32 = 0x8Cu32
+pub const RSX_TEXTURE_COMPRESSED_HILO_S8: u32 = 0x8Du32
+pub const RSX_TEXTURE_R6G5B5: u32 = 0x8Fu32
+pub const RSX_TEXTURE_DEPTH24_D8: u32 = 0x90u32
+pub const RSX_TEXTURE_DEPTH24_D8_FLOAT: u32 = 0x91u32
+pub const RSX_TEXTURE_DEPTH16: u32 = 0x92u32
+pub const RSX_TEXTURE_DEPTH16_FLOAT: u32 = 0x93u32
+pub const RSX_TEXTURE_X16: u32 = 0x94u32
+pub const RSX_TEXTURE_Y16_X16: u32 = 0x95u32
+pub const RSX_TEXTURE_R5G5B5A1: u32 = 0x97u32
+pub const RSX_TEXTURE_W16_Z16_Y16_X16_FLOAT: u32 = 0x9Au32
+pub const RSX_TEXTURE_W32_Z32_Y32_X32_FLOAT: u32 = 0x9Bu32
+pub const RSX_TEXTURE_X32_FLOAT: u32 = 0x9Cu32
+pub const RSX_TEXTURE_D1R5G5B5: u32 = 0x9Du32
+pub const RSX_TEXTURE_D8R8G8B8: u32 = 0x9Eu32
+pub const RSX_TEXTURE_Y16_X16_FLOAT: u32 = 0x9Fu32
+pub const RSX_TEXTURE_COMPRESSED_B8R8_G8R8: u32 = 0xADu32
+pub const RSX_TEXTURE_COMPRESSED_R8B8_R8G8: u32 = 0xAEu32
+
+pub const RSX_TEX_FMT_LINEAR: u32 = 0x20u32
+pub const RSX_TEX_FMT_UNNORM: u32 = 0x40u32
+pub const RSX_TEX_FMT_BASE_MASK: u32 = 0x9Fu32
+
+pub const RSX_MAX_TEXTURE_LEVELS: u64 = 14u64
+pub const RSX_REMAP_ZERO: u8 = 4u8
+pub const RSX_REMAP_ONE: u8 = 5u8
+
+// DXGI format constants (subset for texture mapping)
+pub const DXGI_FORMAT_R8_UNORM_TEX: u32 = 61u32
+pub const DXGI_FORMAT_R8G8_UNORM_TEX: u32 = 49u32
+pub const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87u32
+pub const DXGI_FORMAT_B5G5R5A1_UNORM: u32 = 86u32
+pub const DXGI_FORMAT_B5G6R5_UNORM: u32 = 85u32
+pub const DXGI_FORMAT_B4G4R4A4_UNORM: u32 = 115u32
+pub const DXGI_FORMAT_R16_FLOAT_TEX: u32 = 54u32
+pub const DXGI_FORMAT_R16G16_FLOAT_TEX: u32 = 34u32
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT_TEX: u32 = 10u32
+pub const DXGI_FORMAT_R32_FLOAT_TEX: u32 = 41u32
+pub const DXGI_FORMAT_R32G32B32A32_FLOAT_TEX: u32 = 2u32
+pub const DXGI_FORMAT_BC1_UNORM: u32 = 71u32
+pub const DXGI_FORMAT_BC2_UNORM: u32 = 74u32
+pub const DXGI_FORMAT_BC3_UNORM: u32 = 77u32
+pub const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45u32
+pub const DXGI_FORMAT_D16_UNORM: u32 = 55u32
+
+@derive(Copy, Eq)
+pub enum RsxTexFmt {
+    R8
+    R8G8
+    R8G8B8A8
+    BC1
+    BC2
+    BC3
+    R16
+    R16G16
+    R16G16F
+    R16G16B16A16F
+    R32F
+    R32G32B32A32F
+}
+
+@derive(Copy, Eq)
+pub struct RsxTexLayout {
+    pub fmt: RsxTexFmt
+    pub base_format: u32
+    pub compressed: bool
+    pub swizzled: bool
+    pub bytes_per_texel: u32
+    pub block_bytes: u32
+    pub row_bytes: u32
+    pub rows: u32
+    pub face_bytes: u32
+    pub dst_bytes_per_texel: u32
+    pub dst_row_bytes: u32
+}
+
+@derive(Copy, Eq)
+pub struct RsxTexLevel {
+    pub w: u32
+    pub h: u32
+    pub offset: u32
+    pub tl: RsxTexLayout
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_texture_get_format(format_word: u32) -> u32 {
+    (format_word >> 8u32) & 0xFFu32
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_texture_is_swizzled(format_word: u32) -> bool {
+    (format_word & RSX_TEX_FMT_LINEAR) == 0u32
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_texture_bpp(format: u32) -> u32 {
+    match format {
+        0x81 => 8u32,
+        0x82 => 16u32,
+        0x83 => 16u32,
+        0x84 => 16u32,
+        0x85 => 32u32,
+        0x8B => 16u32,
+        0x94 => 16u32,
+        0x95 => 32u32,
+        0x9F => 32u32,
+        0x9C => 32u32,
+        0x9A => 64u32,
+        0x9B => 128u32,
+        0x92 => 16u32,
+        0x93 => 16u32,
+        0x90 => 32u32,
+        0x91 => 32u32,
+        0x86 => 4u32,
+        0x87 => 8u32,
+        0x88 => 8u32,
+        _ => 32u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_to_dxgi_texture_format(rsx_format: u32) -> u32 {
+    match rsx_format {
+        0x81 => DXGI_FORMAT_R8_UNORM_TEX,
+        0x8B => DXGI_FORMAT_R8G8_UNORM_TEX,
+        0x85 => DXGI_FORMAT_B8G8R8A8_UNORM,
+        0x9E => DXGI_FORMAT_B8G8R8A8_UNORM,
+        0x82 => DXGI_FORMAT_B5G5R5A1_UNORM,
+        0x97 => DXGI_FORMAT_B5G5R5A1_UNORM,
+        0x84 => DXGI_FORMAT_B5G6R5_UNORM,
+        0x83 => DXGI_FORMAT_B4G4R4A4_UNORM,
+        0x94 => DXGI_FORMAT_R16_FLOAT_TEX,
+        0x95 => DXGI_FORMAT_R16G16_FLOAT_TEX,
+        0x9F => DXGI_FORMAT_R16G16_FLOAT_TEX,
+        0x9A => DXGI_FORMAT_R16G16B16A16_FLOAT_TEX,
+        0x9C => DXGI_FORMAT_R32_FLOAT_TEX,
+        0x9B => DXGI_FORMAT_R32G32B32A32_FLOAT_TEX,
+        0x86 => DXGI_FORMAT_BC1_UNORM,
+        0x87 => DXGI_FORMAT_BC2_UNORM,
+        0x88 => DXGI_FORMAT_BC3_UNORM,
+        0x92 => DXGI_FORMAT_D16_UNORM,
+        0x90 => DXGI_FORMAT_D24_UNORM_S8_UINT,
+        _ => 0u32,
+    }
+}
+
+// ============================================================================
+// Morton / Z-Order 2D & 3D Swizzling (Compile-Time LUTs)
+// ============================================================================
+
+// Spreads 8 bits into even bit positions (0, 2, 4, 6, 8, 10, 12, 14).
+priv const MORTON_2D_LUT: [u32; 256] = [
+    0x0000u32, 0x0001u32, 0x0004u32, 0x0005u32, 0x0010u32, 0x0011u32, 0x0014u32, 0x0015u32,
+    0x0040u32, 0x0041u32, 0x0044u32, 0x0045u32, 0x0050u32, 0x0051u32, 0x0054u32, 0x0055u32,
+    0x0100u32, 0x0101u32, 0x0104u32, 0x0105u32, 0x0110u32, 0x0111u32, 0x0114u32, 0x0115u32,
+    0x0140u32, 0x0141u32, 0x0144u32, 0x0145u32, 0x0150u32, 0x0151u32, 0x0154u32, 0x0155u32,
+    0x0400u32, 0x0401u32, 0x0404u32, 0x0405u32, 0x0410u32, 0x0411u32, 0x0414u32, 0x0415u32,
+    0x0440u32, 0x0441u32, 0x0444u32, 0x0445u32, 0x0450u32, 0x0451u32, 0x0454u32, 0x0455u32,
+    0x0500u32, 0x0501u32, 0x0504u32, 0x0505u32, 0x0510u32, 0x0511u32, 0x0514u32, 0x0515u32,
+    0x0540u32, 0x0541u32, 0x0544u32, 0x0545u32, 0x0550u32, 0x0551u32, 0x0554u32, 0x0555u32,
+    0x1000u32, 0x1001u32, 0x1004u32, 0x1005u32, 0x1010u32, 0x1011u32, 0x1014u32, 0x1015u32,
+    0x1040u32, 0x1041u32, 0x1044u32, 0x1045u32, 0x1050u32, 0x1051u32, 0x1054u32, 0x1055u32,
+    0x1100u32, 0x1101u32, 0x1104u32, 0x1105u32, 0x1110u32, 0x1111u32, 0x1114u32, 0x1115u32,
+    0x1140u32, 0x1141u32, 0x1144u32, 0x1145u32, 0x1150u32, 0x1151u32, 0x1154u32, 0x1155u32,
+    0x1400u32, 0x1401u32, 0x1404u32, 0x1405u32, 0x1410u32, 0x1411u32, 0x1414u32, 0x1415u32,
+    0x1440u32, 0x1441u32, 0x1444u32, 0x1445u32, 0x1450u32, 0x1451u32, 0x1454u32, 0x1455u32,
+    0x1500u32, 0x1501u32, 0x1504u32, 0x1505u32, 0x1510u32, 0x1511u32, 0x1514u32, 0x1515u32,
+    0x1540u32, 0x1541u32, 0x1544u32, 0x1545u32, 0x1550u32, 0x1551u32, 0x1554u32, 0x1555u32,
+    0x4000u32, 0x4001u32, 0x4004u32, 0x4005u32, 0x4010u32, 0x4011u32, 0x4014u32, 0x4015u32,
+    0x4040u32, 0x4041u32, 0x4044u32, 0x4045u32, 0x4050u32, 0x4051u32, 0x4054u32, 0x4055u32,
+    0x4100u32, 0x4101u32, 0x4104u32, 0x4105u32, 0x4110u32, 0x4111u32, 0x4114u32, 0x4115u32,
+    0x4140u32, 0x4141u32, 0x4144u32, 0x4145u32, 0x4150u32, 0x4151u32, 0x4154u32, 0x4155u32,
+    0x4400u32, 0x4401u32, 0x4404u32, 0x4405u32, 0x4410u32, 0x4411u32, 0x4414u32, 0x4415u32,
+    0x4440u32, 0x4441u32, 0x4444u32, 0x4445u32, 0x4450u32, 0x4451u32, 0x4454u32, 0x4455u32,
+    0x4500u32, 0x4501u32, 0x4504u32, 0x4505u32, 0x4510u32, 0x4511u32, 0x4514u32, 0x4515u32,
+    0x4540u32, 0x4541u32, 0x4544u32, 0x4545u32, 0x4550u32, 0x4551u32, 0x4554u32, 0x4555u32,
+    0x5000u32, 0x5001u32, 0x5004u32, 0x5005u32, 0x5010u32, 0x5011u32, 0x5014u32, 0x5015u32,
+    0x5040u32, 0x5041u32, 0x5044u32, 0x5045u32, 0x5050u32, 0x5051u32, 0x5054u32, 0x5055u32,
+    0x5100u32, 0x5101u32, 0x5104u32, 0x5105u32, 0x5110u32, 0x5111u32, 0x5114u32, 0x5115u32,
+    0x5140u32, 0x5141u32, 0x5144u32, 0x5145u32, 0x5150u32, 0x5151u32, 0x5154u32, 0x5155u32,
+    0x5400u32, 0x5401u32, 0x5404u32, 0x5405u32, 0x5410u32, 0x5411u32, 0x5414u32, 0x5415u32,
+    0x5440u32, 0x5441u32, 0x5444u32, 0x5445u32, 0x5450u32, 0x5451u32, 0x5454u32, 0x5455u32,
+    0x5500u32, 0x5501u32, 0x5504u32, 0x5505u32, 0x5510u32, 0x5511u32, 0x5514u32, 0x5515u32,
+    0x5540u32, 0x5541u32, 0x5544u32, 0x5545u32, 0x5550u32, 0x5551u32, 0x5554u32, 0x5555u32,
+]
+
+// Spreads 4 bits into every 3rd bit position (0, 3, 6, 9).
+priv const MORTON_3D_LUT: [u32; 16] = [
+    0x0000u32, 0x0001u32, 0x0008u32, 0x0009u32, 0x0040u32, 0x0041u32, 0x0048u32, 0x0049u32,
+    0x0200u32, 0x0201u32, 0x0208u32, 0x0209u32, 0x0240u32, 0x0241u32, 0x0248u32, 0x0249u32,
+]
+
+// Bit-exact 5-bit and 6-bit expansion tables: (v * 255) / 31 and (v * 255) / 63.
+priv const EXPAND5_LUT: [u8; 32] = [
+    0u8, 8u8, 16u8, 24u8, 32u8, 41u8, 49u8, 57u8,
+    65u8, 74u8, 82u8, 90u8, 98u8, 106u8, 115u8, 123u8,
+    131u8, 139u8, 148u8, 156u8, 164u8, 172u8, 180u8, 189u8,
+    197u8, 205u8, 213u8, 222u8, 230u8, 238u8, 246u8, 255u8,
+]
+
+priv const EXPAND6_LUT: [u8; 64] = [
+    0u8, 4u8, 8u8, 12u8, 16u8, 20u8, 24u8, 28u8,
+    32u8, 36u8, 40u8, 44u8, 48u8, 52u8, 56u8, 60u8,
+    64u8, 68u8, 72u8, 76u8, 80u8, 85u8, 89u8, 93u8,
+    97u8, 101u8, 105u8, 109u8, 113u8, 117u8, 121u8, 125u8,
+    129u8, 133u8, 137u8, 141u8, 145u8, 149u8, 153u8, 157u8,
+    161u8, 165u8, 170u8, 174u8, 178u8, 182u8, 186u8, 190u8,
+    194u8, 198u8, 202u8, 206u8, 210u8, 214u8, 218u8, 222u8,
+    226u8, 230u8, 234u8, 238u8, 242u8, 246u8, 250u8, 255u8,
+]
+
+@inline
+@overflow(wrap)
+priv fn morton_spread16(v: u32) -> u32 {
+    if v < 256u32 {
+        return MORTON_2D_LUT[v.to_u64()]
+    }
+    MORTON_2D_LUT[(v & 0xFFu32).to_u64()] | (MORTON_2D_LUT[((v >> 8u32) & 0xFFu32).to_u64()] << 16u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn morton_x_part(x: u32, m: u32, low_mask: u32, m_shift: u32) -> u32 {
+    if m == 0u32 {
+        return x
+    }
+    morton_spread16(x & low_mask) | ((x >> m) << m_shift)
+}
+
+@inline
+@overflow(wrap)
+priv fn morton_y_part(y: u32, m: u32, low_mask: u32, m_shift: u32) -> u32 {
+    if m == 0u32 {
+        return y
+    }
+    (morton_spread16(y & low_mask) << 1u32) | ((y >> m) << m_shift)
+}
+
+@inline
+@overflow(wrap)
+priv fn rsx_swizzle_offset_loop(x_in: u32, y_in: u32, log2w_in: u32, log2h_in: u32) -> u32 {
+    let x = x_in
+    let y = y_in
+    let log2w = log2w_in
+    let log2h = log2h_in
+    let off: u32 = 0u32
+    let shift: u32 = 0u32
+    while log2w > 0u32 && log2h > 0u32 {
+        off = off | ((x & 1u32) << shift)
+        x = x >> 1u32
+        shift = shift + 1u32
+        off = off | ((y & 1u32) << shift)
+        y = y >> 1u32
+        shift = shift + 1u32
+        log2w = log2w - 1u32
+        log2h = log2h - 1u32
+    }
+    off | ((x | y) << shift)
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_log2_ceil(v: u32) -> u32 {
+    if v <= 1u32 {
+        return 0u32
+    }
+    if v > 0x80000000u32 {
+        return 31u32
+    }
+    let n = v - 1u32
+    let l: u32 = 0u32
+    if n >= 0x10000u32 {
+        n = n >> 16u32
+        l = l + 16u32
+    }
+    if n >= 0x100u32 {
+        n = n >> 8u32
+        l = l + 8u32
+    }
+    if n >= 0x10u32 {
+        n = n >> 4u32
+        l = l + 4u32
+    }
+    if n >= 0x4u32 {
+        n = n >> 2u32
+        l = l + 2u32
+    }
+    if n >= 0x2u32 {
+        l = l + 1u32
+    }
+    l + 1u32
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_swizzle_offset(x: u32, y: u32, log2w: u32, log2h: u32) -> u32 {
+    let m = if log2w < log2h { log2w } else { log2h }
+    if m == 0u32 {
+        return x | y
+    }
+    if m < 16u32 {
+        let low_mask = (1u32 << m) - 1u32
+        let lo = morton_spread16(x & low_mask) | (morton_spread16(y & low_mask) << 1u32)
+        let hi = ((x >> m) | (y >> m)) << (m << 1u32)
+        return lo | hi
+    }
+    rsx_swizzle_offset_loop(x, y, log2w, log2h)
+}
+
+@inline
+@overflow(wrap)
+priv fn morton3d_spread_low(v: u32, bits: u32) -> u32 {
+    let m = (1u32 << bits) - 1u32
+    let x = v & m
+    if bits <= 4u32 {
+        return MORTON_3D_LUT[x.to_u64()]
+    }
+    if bits <= 8u32 {
+        return MORTON_3D_LUT[(x & 0xFu32).to_u64()] | (MORTON_3D_LUT[((x >> 4u32) & 0xFu32).to_u64()] << 12u32)
+    }
+    MORTON_3D_LUT[(x & 0xFu32).to_u64()] |
+        (MORTON_3D_LUT[((x >> 4u32) & 0xFu32).to_u64()] << 12u32) |
+        (MORTON_3D_LUT[((x >> 8u32) & 0xFu32).to_u64()] << 24u32)
+}
+
+@overflow(wrap)
+priv fn rsx_swizzle_offset_3d_loop(x_in: u32, y_in: u32, z_in: u32, log2w_in: u32, log2h_in: u32, log2d_in: u32) -> u32 {
+    let x = x_in
+    let y = y_in
+    let z = z_in
+    let lw = log2w_in
+    let lh = log2h_in
+    let ld = log2d_in
+    let off: u32 = 0u32
+    let shift: u32 = 0u32
+    while lw > 0u32 || lh > 0u32 || ld > 0u32 {
+        if lw > 0u32 {
+            off = off | ((x & 1u32) << shift)
+            x = x >> 1u32
+            shift = shift + 1u32
+            lw = lw - 1u32
+        }
+        if lh > 0u32 {
+            off = off | ((y & 1u32) << shift)
+            y = y >> 1u32
+            shift = shift + 1u32
+            lh = lh - 1u32
+        }
+        if ld > 0u32 {
+            off = off | ((z & 1u32) << shift)
+            z = z >> 1u32
+            shift = shift + 1u32
+            ld = ld - 1u32
+        }
+    }
+    off
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_swizzle_offset_3d(x: u32, y: u32, z: u32, log2w: u32, log2h: u32, log2d: u32) -> u32 {
+    let mxy = if log2w < log2h { log2w } else { log2h }
+    let m3 = if mxy < log2d { mxy } else { log2d }
+    if m3 >= 10u32 {
+        return rsx_swizzle_offset_3d_loop(x, y, z, log2w, log2h, log2d)
+    }
+    let off: u32 = 0u32
+    if m3 > 0u32 {
+        off = morton3d_spread_low(x, m3) |
+            (morton3d_spread_low(y, m3) << 1u32) |
+            (morton3d_spread_low(z, m3) << 2u32)
+    }
+    let rx = x >> m3
+    let ry = y >> m3
+    let rz = z >> m3
+    let lw = log2w - m3
+    let lh = log2h - m3
+    let ld = log2d - m3
+    let shift = m3 * 3u32
+    let rem = if ld == 0u32 {
+        rsx_swizzle_offset(rx, ry, lw, lh)
+    } else if lh == 0u32 {
+        rsx_swizzle_offset(rx, rz, lw, ld)
+    } else {
+        rsx_swizzle_offset(ry, rz, lh, ld)
+    }
+    if lw == 0u32 && lh == 0u32 && ld == 0u32 {
+        return off
+    }
+    off | (rem << shift)
+}
+
+@overflow(wrap)
+pub fn rsx_swizzle_2d(src: [u8], w: u32, h: u32, bpp: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * bpp.to_u64()
+    let dst = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        dst.push(0u8)
+    }
+    let l2w = rsx_log2_ceil(w)
+    let l2h = rsx_log2_ceil(h)
+    let m = if l2w < l2h { l2w } else { l2h }
+    let use_split = m < 16u32
+    let low_mask = if m < 16u32 && m > 0u32 { (1u32 << m) - 1u32 } else { 0u32 }
+    let m_shift = m << 1u32
+    let bpp_u = bpp.to_u64()
+    let wu = w.to_u64()
+    let dv = dst.slice_mut(0u64, total)
+    if bpp == 4u32 && use_split && src.len() >= total {
+        for y in 0u32..h {
+            let sy_m = morton_y_part(y, m, low_mask, m_shift).to_u64() * 4u64
+            let srow = y.to_u64() * wu * 4u64
+            for x in 0u32..w {
+                let s_off = srow + x.to_u64() * 4u64
+                let d_off = sy_m + morton_x_part(x, m, low_mask, m_shift).to_u64() * 4u64
+                if d_off + 4u64 <= total {
+                    ps3_core.write_le_u32(mut dv, d_off, ps3_core.read_le_u32(src, s_off))
+                }
+            }
+        }
+        return dst
+    }
+    for y in 0u32..h {
+        let sy_m = if use_split { morton_y_part(y, m, low_mask, m_shift) } else { 0u32 }
+        let srow = y.to_u64() * wu
+        for x in 0u32..w {
+            let s_off = (srow + x.to_u64()) * bpp_u
+            let d_tex = if use_split {
+                sy_m | morton_x_part(x, m, low_mask, m_shift)
+            } else {
+                rsx_swizzle_offset(x, y, l2w, l2h)
+            }
+            let d_off = d_tex.to_u64() * bpp_u
+            for b in 0u64..bpp_u {
+                if s_off + b < src.len() && d_off + b < total {
+                    dv[d_off + b] = src[s_off + b]
+                }
+            }
+        }
+    }
+    dst
+}
+
+@overflow(wrap)
+pub fn rsx_unswizzle_2d(src: [u8], w: u32, h: u32, bpp: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * bpp.to_u64()
+    let dst = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        dst.push(0u8)
+    }
+    let l2w = rsx_log2_ceil(w)
+    let l2h = rsx_log2_ceil(h)
+    let m = if l2w < l2h { l2w } else { l2h }
+    let use_split = m < 16u32
+    let low_mask = if m < 16u32 && m > 0u32 { (1u32 << m) - 1u32 } else { 0u32 }
+    let m_shift = m << 1u32
+    let bpp_u = bpp.to_u64()
+    let wu = w.to_u64()
+    let dv = dst.slice_mut(0u64, total)
+    if bpp == 4u32 && use_split && src.len() >= total {
+        for y in 0u32..h {
+            let sy_m = morton_y_part(y, m, low_mask, m_shift).to_u64() * 4u64
+            let drow = y.to_u64() * wu * 4u64
+            for x in 0u32..w {
+                let s_off = sy_m + morton_x_part(x, m, low_mask, m_shift).to_u64() * 4u64
+                let d_off = drow + x.to_u64() * 4u64
+                if s_off + 4u64 <= src.len() {
+                    ps3_core.write_le_u32(mut dv, d_off, ps3_core.read_le_u32(src, s_off))
+                }
+            }
+        }
+        return dst
+    }
+    for y in 0u32..h {
+        let sy_m = if use_split { morton_y_part(y, m, low_mask, m_shift) } else { 0u32 }
+        let drow = y.to_u64() * wu
+        for x in 0u32..w {
+            let s_tex = if use_split {
+                sy_m | morton_x_part(x, m, low_mask, m_shift)
+            } else {
+                rsx_swizzle_offset(x, y, l2w, l2h)
+            }
+            let s_off = s_tex.to_u64() * bpp_u
+            let d_off = (drow + x.to_u64()) * bpp_u
+            for b in 0u64..bpp_u {
+                if s_off + b < src.len() && d_off + b < total {
+                    dv[d_off + b] = src[s_off + b]
+                }
+            }
+        }
+    }
+    dst
+}
+
+@overflow(wrap)
+pub fn rsx_swizzle_3d(src: [u8], w: u32, h: u32, d: u32, bpp: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * d.to_u64() * bpp.to_u64()
+    let dst = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        dst.push(0u8)
+    }
+    let l2w = rsx_log2_ceil(w)
+    let l2h = rsx_log2_ceil(h)
+    let l2d = rsx_log2_ceil(d)
+    let bpp_u = bpp.to_u64()
+    for z in 0u32..d {
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let s_off = ((z.to_u64() * h.to_u64() + y.to_u64()) * w.to_u64() + x.to_u64()) * bpp_u
+                let d_off = rsx_swizzle_offset_3d(x, y, z, l2w, l2h, l2d).to_u64() * bpp_u
+                for b in 0u64..bpp_u {
+                    if s_off + b < src.len() && d_off + b < total {
+                        dst[d_off + b] = src[s_off + b]
+                    }
+                }
+            }
+        }
+    }
+    dst
+}
+
+@overflow(wrap)
+pub fn rsx_unswizzle_3d(src: [u8], w: u32, h: u32, d: u32, bpp: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * d.to_u64() * bpp.to_u64()
+    let dst = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        dst.push(0u8)
+    }
+    let l2w = rsx_log2_ceil(w)
+    let l2h = rsx_log2_ceil(h)
+    let l2d = rsx_log2_ceil(d)
+    let bpp_u = bpp.to_u64()
+    for z in 0u32..d {
+        for y in 0u32..h {
+            for x in 0u32..w {
+                let s_off = rsx_swizzle_offset_3d(x, y, z, l2w, l2h, l2d).to_u64() * bpp_u
+                let d_off = ((z.to_u64() * h.to_u64() + y.to_u64()) * w.to_u64() + x.to_u64()) * bpp_u
+                for b in 0u64..bpp_u {
+                    if s_off + b < src.len() && d_off + b < total {
+                        dst[d_off + b] = src[s_off + b]
+                    }
+                }
+            }
+        }
+    }
+    dst
+}
+
+// ============================================================================
+// Layout, Mip Chains, Cube Face Stride
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn rsx_texture_layout_pitched(rsx_fmt: u32, w: u32, h: u32, pitch: u32) -> RsxTexLayout {
+    let basef = rsx_fmt & RSX_TEX_FMT_BASE_MASK
+    let fmt: RsxTexFmt = RsxTexFmt.R8
+    let compressed = false
+    let block_bytes: u32 = 0u32
+    let src_bpp: u32 = 1u32
+    let dst_bpp: u32 = 1u32
+
+    match basef {
+        0x85 => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x9E => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x8B => { fmt = RsxTexFmt.R8G8; src_bpp = 2u32; dst_bpp = 2u32 },
+        0x8C => { fmt = RsxTexFmt.R8G8; src_bpp = 2u32; dst_bpp = 2u32 },
+        0x8D => { fmt = RsxTexFmt.R8G8; src_bpp = 2u32; dst_bpp = 2u32 },
+        0x82 => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 2u32; dst_bpp = 4u32 },
+        0x83 => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 2u32; dst_bpp = 4u32 },
+        0x84 => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 2u32; dst_bpp = 4u32 },
+        0x97 => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 2u32; dst_bpp = 4u32 },
+        0x9D => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 2u32; dst_bpp = 4u32 },
+        0x86 => { fmt = RsxTexFmt.BC1; compressed = true; block_bytes = 8u32 },
+        0x87 => { fmt = RsxTexFmt.BC2; compressed = true; block_bytes = 16u32 },
+        0x88 => { fmt = RsxTexFmt.BC3; compressed = true; block_bytes = 16u32 },
+        0x90 => { fmt = RsxTexFmt.R32F; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x92 => { fmt = RsxTexFmt.R16; src_bpp = 2u32; dst_bpp = 2u32 },
+        0x94 => { fmt = RsxTexFmt.R16; src_bpp = 2u32; dst_bpp = 2u32 },
+        0x95 => { fmt = RsxTexFmt.R8G8B8A8; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x9A => { fmt = RsxTexFmt.R16G16B16A16F; src_bpp = 8u32; dst_bpp = 8u32 },
+        0x9B => { fmt = RsxTexFmt.R32G32B32A32F; src_bpp = 16u32; dst_bpp = 16u32 },
+        0x9C => { fmt = RsxTexFmt.R32F; src_bpp = 4u32; dst_bpp = 4u32 },
+        0x9F => { fmt = RsxTexFmt.R16G16F; src_bpp = 4u32; dst_bpp = 4u32 },
+        _ => {},
+    }
+
+    if compressed {
+        let row_bytes = ((w + 3u32) / 4u32) * block_bytes
+        let rows = (h + 3u32) / 4u32
+        return RsxTexLayout {
+            fmt,
+            base_format: basef,
+            compressed: true,
+            swizzled: false,
+            bytes_per_texel: 0u32,
+            block_bytes,
+            row_bytes,
+            rows,
+            face_bytes: row_bytes * rows,
+            dst_bytes_per_texel: 0u32,
+            dst_row_bytes: row_bytes,
+        }
+    }
+
+    let is_pot_w = w > 0u32 && (w & (w - 1u32)) == 0u32
+    let is_pot_h = h > 0u32 && (h & (h - 1u32)) == 0u32
+    let is_lin = (rsx_fmt & RSX_TEX_FMT_LINEAR) != 0u32
+    let swizzled = !is_lin && is_pot_w && is_pot_h
+    let row_bytes = w * src_bpp
+    if pitch > row_bytes && is_lin {
+        row_bytes = pitch
+    }
+    let dst_row_bytes = w * dst_bpp
+    RsxTexLayout {
+        fmt,
+        base_format: basef,
+        compressed: false,
+        swizzled,
+        bytes_per_texel: src_bpp,
+        block_bytes: 0u32,
+        row_bytes,
+        rows: h,
+        face_bytes: row_bytes * h,
+        dst_bytes_per_texel: dst_bpp,
+        dst_row_bytes,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_texture_layout(rsx_fmt: u32, w: u32, h: u32) -> RsxTexLayout {
+    rsx_texture_layout_pitched(rsx_fmt, w, h, 0u32)
+}
+
+@overflow(wrap)
+pub fn rsx_texture_mip_chain(rsx_fmt: u32, w: u32, h: u32, levels_in: u32, pitch: u32) -> Vec<RsxTexLevel> {
+    let out = Vec.with_capacity<RsxTexLevel>(RSX_MAX_TEXTURE_LEVELS)
+    if w == 0u32 || h == 0u32 {
+        return out
+    }
+    let levels = if levels_in == 0u32 { 1u32 } else { levels_in }
+    if levels.to_u64() > RSX_MAX_TEXTURE_LEVELS {
+        levels = RSX_MAX_TEXTURE_LEVELS.to_u32()
+    }
+    let mw = w
+    let mh = h
+    let off: u32 = 0u32
+    let n: u32 = 0u32
+    while n < levels {
+        let lv_pitch = if n == 0u32 { pitch } else { 0u32 }
+        let tl = rsx_texture_layout_pitched(rsx_fmt, mw, mh, lv_pitch)
+        out.push(RsxTexLevel { w: mw, h: mh, offset: off, tl })
+        off = off + tl.face_bytes
+        n = n + 1u32
+        if mw == 1u32 && mh == 1u32 {
+            break
+        }
+        if mw > 1u32 { mw = mw >> 1u32 }
+        if mh > 1u32 { mh = mh >> 1u32 }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn rsx_texture_cube_face_stride(rsx_fmt: u32, w: u32, h: u32, levels: u32, pitch: u32) -> u32 {
+    let lv = rsx_texture_mip_chain(rsx_fmt, w, h, levels, pitch)
+    if lv.len() == 0u64 {
+        return 0u32
+    }
+    let last = lv[lv.len() - 1u64]
+    let total = last.offset + last.tl.face_bytes
+    (total + 127u32) & 0xFFFFFF80u32
+}
+
+// ============================================================================
+// Component Remap (NV4097 TEXTURE_CONTROL1 Crossbar)
+// Output order: [A, R, G, B]. 0xAAE4 is identity.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn rsx_texture_component_remap(control1_in: u32, rsx_fmt: u32) -> [u8; 4] {
+    let base = rsx_fmt & RSX_TEX_FMT_BASE_MASK
+    let src2res: [u8; 4] = if base == 0x8Bu32 {
+        [1u8, 0u8, 1u8, 0u8]
+    } else if base == 0x95u32 {
+        [0u8, 1u8, 0u8, 1u8]
+    } else if base == 0x81u32 {
+        [RSX_REMAP_ONE, 0u8, 0u8, 0u8]
+    } else {
+        [3u8, 0u8, 1u8, 2u8]
+    }
+    let ctrl = if (control1_in & 0xFFFFu32) == 0u32 { 0xAAE4u32 } else { control1_in }
+    let out = [0u8; 4]
+    for i in 0u64..4u64 {
+        let s = ((ctrl >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+        let op = (ctrl >> (8u32 + i.to_u32() * 2u32)) & 3u32
+        out[i] = if op == 0u32 {
+            RSX_REMAP_ZERO
+        } else if op == 1u32 {
+            RSX_REMAP_ONE
+        } else {
+            src2res[s]
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Texel Decoding (Native Host Formats + Packed 16-bit -> RGBA8)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn expand5(v: u32) -> u8 {
+    EXPAND5_LUT[(v & 0x1Fu32).to_u64()]
+}
+
+@inline
+@overflow(wrap)
+priv fn expand6(v: u32) -> u8 {
+    EXPAND6_LUT[(v & 0x3Fu32).to_u64()]
+}
+
+@inline
+@overflow(wrap)
+priv fn expand4(v: u32) -> u8 {
+    (v * 17u32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn swap_components(mut dst: [u8], d_off: u64, src: [u8], s_off: u64, n: u64, width: u64) {
+    for c in 0u64..n {
+        for b in 0u64..width {
+            dst[d_off + c * width + b] = src[s_off + c * width + (width - 1u64 - b)]
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_texel(tl: RsxTexLayout, src: [u8], s_off: u64, mut dst: [u8], d_off: u64, argb_as_rgba: bool) {
+    match tl.base_format {
+        0x85 => {
+            if argb_as_rgba {
+                dst[d_off] = src[s_off]
+                dst[d_off + 1u64] = src[s_off + 1u64]
+                dst[d_off + 2u64] = src[s_off + 2u64]
+                dst[d_off + 3u64] = src[s_off + 3u64]
+            } else {
+                dst[d_off] = src[s_off + 1u64]
+                dst[d_off + 1u64] = src[s_off + 2u64]
+                dst[d_off + 2u64] = src[s_off + 3u64]
+                dst[d_off + 3u64] = src[s_off]
+            }
+            return
+        },
+        0x9E => {
+            if argb_as_rgba {
+                dst[d_off] = src[s_off]
+                dst[d_off + 1u64] = src[s_off + 1u64]
+                dst[d_off + 2u64] = src[s_off + 2u64]
+            } else {
+                dst[d_off] = src[s_off + 1u64]
+                dst[d_off + 1u64] = src[s_off + 2u64]
+                dst[d_off + 2u64] = src[s_off + 3u64]
+            }
+            dst[d_off + 3u64] = 255u8
+            return
+        },
+        0x82 => {
+            let v = ps3_core.read_be_u16(src, s_off).to_u32()
+            dst[d_off] = expand5((v >> 10u32) & 0x1Fu32)
+            dst[d_off + 1u64] = expand5((v >> 5u32) & 0x1Fu32)
+            dst[d_off + 2u64] = expand5(v & 0x1Fu32)
+            dst[d_off + 3u64] = if (v & 0x8000u32) != 0u32 { 255u8 } else { 0u8 }
+            return
+        },
+        0x9D => {
+            let v = ps3_core.read_be_u16(src, s_off).to_u32()
+            dst[d_off] = expand5((v >> 10u32) & 0x1Fu32)
+            dst[d_off + 1u64] = expand5((v >> 5u32) & 0x1Fu32)
+            dst[d_off + 2u64] = expand5(v & 0x1Fu32)
+            dst[d_off + 3u64] = 255u8
+            return
+        },
+        0x83 => {
+            let v = ps3_core.read_be_u16(src, s_off).to_u32()
+            dst[d_off] = expand4((v >> 8u32) & 0xFu32)
+            dst[d_off + 1u64] = expand4((v >> 4u32) & 0xFu32)
+            dst[d_off + 2u64] = expand4(v & 0xFu32)
+            dst[d_off + 3u64] = expand4((v >> 12u32) & 0xFu32)
+            return
+        },
+        0x84 => {
+            let v = ps3_core.read_be_u16(src, s_off).to_u32()
+            dst[d_off] = expand5((v >> 11u32) & 0x1Fu32)
+            dst[d_off + 1u64] = expand6((v >> 5u32) & 0x3Fu32)
+            dst[d_off + 2u64] = expand5(v & 0x1Fu32)
+            dst[d_off + 3u64] = 255u8
+            return
+        },
+        0x97 => {
+            let v = ps3_core.read_be_u16(src, s_off).to_u32()
+            dst[d_off] = expand5((v >> 11u32) & 0x1Fu32)
+            dst[d_off + 1u64] = expand5((v >> 6u32) & 0x1Fu32)
+            dst[d_off + 2u64] = expand5((v >> 1u32) & 0x1Fu32)
+            dst[d_off + 3u64] = if (v & 1u32) != 0u32 { 255u8 } else { 0u8 }
+            return
+        },
+        0x95 => {
+            let y16 = ps3_core.read_be_u16(src, s_off).to_u32()
+            let x16 = ps3_core.read_be_u16(src, s_off + 2u64).to_u32()
+            dst[d_off] = ((y16 * 255u32 + 32767u32) / 65535u32).to_u8()
+            dst[d_off + 1u64] = ((x16 * 255u32 + 32767u32) / 65535u32).to_u8()
+            dst[d_off + 2u64] = 0u8
+            dst[d_off + 3u64] = 255u8
+            return
+        },
+        0x90 => {
+            let f = (ps3_core.read_be_u32(src, s_off) >> 8u32).to_f32() / 16777215.0f32
+            ps3_core.write_le_u32(mut dst, d_off, std.f32.to_bits(f))
+            return
+        },
+        _ => {},
+    }
+
+    match tl.fmt {
+        .R16 => swap_components(mut dst, d_off, src, s_off, 1u64, 2u64),
+        .R16G16 => swap_components(mut dst, d_off, src, s_off, 2u64, 2u64),
+        .R16G16F => swap_components(mut dst, d_off, src, s_off, 2u64, 2u64),
+        .R16G16B16A16F => swap_components(mut dst, d_off, src, s_off, 4u64, 2u64),
+        .R32F => swap_components(mut dst, d_off, src, s_off, 1u64, 4u64),
+        .R32G32B32A32F => swap_components(mut dst, d_off, src, s_off, 4u64, 4u64),
+        _ => {
+            let n = tl.dst_bytes_per_texel.to_u64()
+            for b in 0u64..n {
+                dst[d_off + b] = src[s_off + b]
+            }
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn rsx_texture_decode(mut dst: [u8], dst_pitch: u32, src: [u8], w: u32, h: u32, tl: RsxTexLayout, argb_as_rgba: bool) {
+    if w == 0u32 || h == 0u32 {
+        return
+    }
+    let dp = dst_pitch.to_u64()
+    if tl.compressed {
+        let rb = tl.row_bytes.to_u64()
+        for y in 0u32..tl.rows {
+            let drow = y.to_u64() * dp
+            let srow = y.to_u64() * rb
+            let i: u64 = 0u64
+            while i + 16u64 <= rb {
+                let v = std.simd.u8x16.load_slice(src, srow + i)
+                std.simd.u8x16.store_slice(v, mut dst, drow + i)
+                i = i + 16u64
+            }
+            while i < rb {
+                dst[drow + i] = src[srow + i]
+                i = i + 1u64
+            }
+        }
+        return
+    }
+
+    if rsx_texture_decode_fast32(mut dst, dst_pitch, src, w, h, tl, argb_as_rgba) {
+        return
+    }
+
+    let sbpp = tl.bytes_per_texel.to_u64()
+    let dbpp = tl.dst_bytes_per_texel.to_u64()
+    let rb = tl.row_bytes.to_u64()
+    if (tl.fmt is .R8 || tl.fmt is .R8G8) && !tl.swizzled {
+        let copy_n = w.to_u64() * sbpp
+        for y in 0u32..h {
+            let drow = y.to_u64() * dp
+            let srow = y.to_u64() * rb
+            let i: u64 = 0u64
+            while i + 16u64 <= copy_n {
+                let v = std.simd.u8x16.load_slice(src, srow + i)
+                std.simd.u8x16.store_slice(v, mut dst, drow + i)
+                i = i + 16u64
+            }
+            while i < copy_n {
+                dst[drow + i] = src[srow + i]
+                i = i + 1u64
+            }
+        }
+        return
+    }
+
+    let l2w = rsx_log2_ceil(w)
+    let l2h = rsx_log2_ceil(h)
+    let m = if l2w < l2h { l2w } else { l2h }
+    let use_split = m < 16u32
+    let low_mask = if m < 16u32 && m > 0u32 { (1u32 << m) - 1u32 } else { 0u32 }
+    let m_shift = m << 1u32
+    for y in 0u32..h {
+        let drow = y.to_u64() * dp
+        let sy_m = if tl.swizzled && use_split { morton_y_part(y, m, low_mask, m_shift) } else { 0u32 }
+        let srow = y.to_u64() * rb
+        for x in 0u32..w {
+            let s_off = if tl.swizzled {
+                if use_split {
+                    (sy_m | morton_x_part(x, m, low_mask, m_shift)).to_u64() * sbpp
+                } else {
+                    rsx_swizzle_offset(x, y, l2w, l2h).to_u64() * sbpp
+                }
+            } else {
+                srow + x.to_u64() * sbpp
+            }
+            decode_texel(tl, src, s_off, mut dst, drow + x.to_u64() * dbpp, argb_as_rgba)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn rsx_texture_decode_fast32(mut dst: [u8], dst_pitch: u32, src: [u8], w: u32, h: u32, tl: RsxTexLayout, argb_as_rgba: bool) -> bool {
+    if w == 0u32 || h == 0u32 || tl.compressed || w > 4096u32 {
+        return false
+    }
+    let dp = dst_pitch.to_u64()
+    if tl.base_format != 0x85u32 && tl.base_format != 0x9Eu32 {
+        if !tl.swizzled {
+            return false
+        }
+        let l2w = rsx_log2_ceil(w)
+        let l2h = rsx_log2_ceil(h)
+        let m = if l2w < l2h { l2w } else { l2h }
+        if m >= 16u32 {
+            return false
+        }
+        let low_mask = if m > 0u32 { (1u32 << m) - 1u32 } else { 0u32 }
+        let m_shift = m << 1u32
+        let sbpp = tl.bytes_per_texel.to_u64()
+        let dbpp = tl.dst_bytes_per_texel.to_u64()
+        if w <= 1024u32 {
+            let xs = [0u32; 1024]
+            for x in 0u32..w {
+                xs[x.to_u64()] = morton_x_part(x, m, low_mask, m_shift) * tl.bytes_per_texel
+            }
+            for y in 0u32..h {
+                let sy = morton_y_part(y, m, low_mask, m_shift).to_u64() * sbpp
+                let drow = y.to_u64() * dp
+                for x in 0u32..w {
+                    decode_texel(tl, src, sy + xs[x.to_u64()].to_u64(), mut dst, drow + x.to_u64() * dbpp, argb_as_rgba)
+                }
+            }
+        } else {
+            for y in 0u32..h {
+                let sy = morton_y_part(y, m, low_mask, m_shift).to_u64() * sbpp
+                let drow = y.to_u64() * dp
+                for x in 0u32..w {
+                    let sx = morton_x_part(x, m, low_mask, m_shift).to_u64() * sbpp
+                    decode_texel(tl, src, sy + sx, mut dst, drow + x.to_u64() * dbpp, argb_as_rgba)
+                }
+            }
+        }
+        return true
+    }
+    if tl.bytes_per_texel != 4u32 || tl.dst_bytes_per_texel != 4u32 {
+        return false
+    }
+    let amask: u32 = if tl.base_format == 0x9Eu32 { 0xFF000000u32 } else { 0u32 }
+    if tl.swizzled {
+        let l2w = rsx_log2_ceil(w)
+        let l2h = rsx_log2_ceil(h)
+        let m = if l2w < l2h { l2w } else { l2h }
+        if m >= 16u32 {
+            return false
+        }
+        let low_mask = if m > 0u32 { (1u32 << m) - 1u32 } else { 0u32 }
+        let m_shift = m << 1u32
+        if w <= 1024u32 {
+            let xs = [0u32; 1024]
+            for x in 0u32..w {
+                xs[x.to_u64()] = morton_x_part(x, m, low_mask, m_shift) << 2u32
+            }
+            // In 2D Morton order (m >= 1), every 2x2 block {(2k,2j),(2k+1,2j),(2k,2j+1),(2k+1,2j+1)}
+            // is 16 contiguous bytes! Load all 4 pixels in ONE u8x16 SIMD load + pshufb swizzle,
+            // then write 2 pixels to row 2j and 2 pixels to row 2j+1.
+            let pairs_w: u32 = if m >= 1u32 { w & 0xFFFFFFFEu32 } else { 0u32 }
+            let pairs_h: u32 = if m >= 1u32 { h & 0xFFFFFFFEu32 } else { 0u32 }
+            let idx_argb = std.simd.u8x16.from_array([
+                1u8, 2u8, 3u8, 0u8,
+                5u8, 6u8, 7u8, 4u8,
+                9u8, 10u8, 11u8, 8u8,
+                13u8, 14u8, 15u8, 12u8,
+            ])
+            let alpha_ff = std.simd.u8x16.from_array([
+                0u8, 0u8, 0u8, 255u8,
+                0u8, 0u8, 0u8, 255u8,
+                0u8, 0u8, 0u8, 255u8,
+                0u8, 0u8, 0u8, 255u8,
+            ])
+            let is_d8 = tl.base_format == 0x9Eu32
+            let y: u32 = 0u32
+            while y < pairs_h {
+                let sy = morton_y_part(y, m, low_mask, m_shift).to_u64() << 2u64
+                let drow0 = y.to_u64() * dp
+                let drow1 = drow0 + dp
+                let x: u32 = 0u32
+                if argb_as_rgba {
+                    while x < pairs_w {
+                        let s = sy + xs[x.to_u64()].to_u64()
+                        let v0 = std.simd.u8x16.load_slice(src, s)
+                        let v = if is_d8 { std.simd.u8x16.max(v0, alpha_ff) } else { v0 }
+                        let arr = std.simd.u8x16.to_array(v)
+                        let dx = x.to_u64() << 2u64
+                        let d0 = drow0 + dx
+                        let d1 = drow1 + dx
+                        dst[d0 + 7u64] = arr[7]
+                        dst[d0 + 6u64] = arr[6]
+                        dst[d0 + 5u64] = arr[5]
+                        dst[d0 + 4u64] = arr[4]
+                        dst[d0 + 3u64] = arr[3]
+                        dst[d0 + 2u64] = arr[2]
+                        dst[d0 + 1u64] = arr[1]
+                        dst[d0] = arr[0]
+                        dst[d1 + 7u64] = arr[15]
+                        dst[d1 + 6u64] = arr[14]
+                        dst[d1 + 5u64] = arr[13]
+                        dst[d1 + 4u64] = arr[12]
+                        dst[d1 + 3u64] = arr[11]
+                        dst[d1 + 2u64] = arr[10]
+                        dst[d1 + 1u64] = arr[9]
+                        dst[d1] = arr[8]
+                        x = x + 2u32
+                    }
+                } else {
+                    while x < pairs_w {
+                        let s = sy + xs[x.to_u64()].to_u64()
+                        let v0 = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(src, s), idx_argb)
+                        let v = if is_d8 { std.simd.u8x16.max(v0, alpha_ff) } else { v0 }
+                        let arr = std.simd.u8x16.to_array(v)
+                        let dx = x.to_u64() << 2u64
+                        let d0 = drow0 + dx
+                        let d1 = drow1 + dx
+                        dst[d0 + 7u64] = arr[7]
+                        dst[d0 + 6u64] = arr[6]
+                        dst[d0 + 5u64] = arr[5]
+                        dst[d0 + 4u64] = arr[4]
+                        dst[d0 + 3u64] = arr[3]
+                        dst[d0 + 2u64] = arr[2]
+                        dst[d0 + 1u64] = arr[1]
+                        dst[d0] = arr[0]
+                        dst[d1 + 7u64] = arr[15]
+                        dst[d1 + 6u64] = arr[14]
+                        dst[d1 + 5u64] = arr[13]
+                        dst[d1 + 4u64] = arr[12]
+                        dst[d1 + 3u64] = arr[11]
+                        dst[d1 + 2u64] = arr[10]
+                        dst[d1 + 1u64] = arr[9]
+                        dst[d1] = arr[8]
+                        x = x + 2u32
+                    }
+                }
+                if x < w {
+                    let s0 = sy + xs[x.to_u64()].to_u64()
+                    let s1 = (morton_y_part(y + 1u32, m, low_mask, m_shift).to_u64() << 2u64) + xs[x.to_u64()].to_u64()
+                    let dx = x.to_u64() << 2u64
+                    if argb_as_rgba {
+                        ps3_core.write_le_u32(mut dst, drow0 + dx, ps3_core.read_le_u32(src, s0) | amask)
+                        ps3_core.write_le_u32(mut dst, drow1 + dx, ps3_core.read_le_u32(src, s1) | amask)
+                    } else {
+                        let r0 = ps3_core.read_le_u32(src, s0)
+                        let r1 = ps3_core.read_le_u32(src, s1)
+                        ps3_core.write_le_u32(mut dst, drow0 + dx, ((r0 >> 8u32) | (r0 << 24u32)) | amask)
+                        ps3_core.write_le_u32(mut dst, drow1 + dx, ((r1 >> 8u32) | (r1 << 24u32)) | amask)
+                    }
+                }
+                y = y + 2u32
+            }
+            while y < h {
+                let sy = morton_y_part(y, m, low_mask, m_shift).to_u64() << 2u64
+                let drow = y.to_u64() * dp
+                for x in 0u32..w {
+                    let s = sy + xs[x.to_u64()].to_u64()
+                    let d = drow + (x.to_u64() << 2u64)
+                    if argb_as_rgba {
+                        ps3_core.write_le_u32(mut dst, d, ps3_core.read_le_u32(src, s) | amask)
+                    } else {
+                        let raw = ps3_core.read_le_u32(src, s)
+                        ps3_core.write_le_u32(mut dst, d, ((raw >> 8u32) | (raw << 24u32)) | amask)
+                    }
+                }
+                y = y + 1u32
+            }
+        } else {
+            for y in 0u32..h {
+                let sy = morton_y_part(y, m, low_mask, m_shift).to_u64() << 2u64
+                let drow = y.to_u64() * dp
+                if argb_as_rgba {
+                    for x in 0u32..w {
+                        let s = sy + (morton_x_part(x, m, low_mask, m_shift).to_u64() << 2u64)
+                        let d = drow + (x.to_u64() << 2u64)
+                        let v = ps3_core.read_le_u32(src, s) | amask
+                        ps3_core.write_le_u32(mut dst, d, v)
+                    }
+                } else {
+                    for x in 0u32..w {
+                        let s = sy + (morton_x_part(x, m, low_mask, m_shift).to_u64() << 2u64)
+                        let d = drow + (x.to_u64() << 2u64)
+                        let raw = ps3_core.read_le_u32(src, s)
+                        let v = ((raw >> 8u32) | (raw << 24u32)) | amask
+                        ps3_core.write_le_u32(mut dst, d, v)
+                    }
+                }
+            }
+        }
+    } else {
+        let rb = tl.row_bytes.to_u64()
+        let row_bytes_w = w.to_u64() << 2u64
+        let idx_argb = std.simd.u8x16.from_array([
+            1u8, 2u8, 3u8, 0u8,
+            5u8, 6u8, 7u8, 4u8,
+            9u8, 10u8, 11u8, 8u8,
+            13u8, 14u8, 15u8, 12u8,
+        ])
+        let alpha_ff = std.simd.u8x16.from_array([
+            0u8, 0u8, 0u8, 255u8,
+            0u8, 0u8, 0u8, 255u8,
+            0u8, 0u8, 0u8, 255u8,
+            0u8, 0u8, 0u8, 255u8,
+        ])
+        let is_d8 = tl.base_format == 0x9Eu32
+        let simd_bytes = row_bytes_w & 0xFFFFFFFFFFFFFFF0u64
+        for y in 0u32..h {
+            let srow = y.to_u64() * rb
+            let drow = y.to_u64() * dp
+            let off: u64 = 0u64
+            if argb_as_rgba {
+                if is_d8 {
+                    while off < simd_bytes {
+                        let v = std.simd.u8x16.load_slice(src, srow + off)
+                        std.simd.u8x16.store_slice(std.simd.u8x16.max(v, alpha_ff), mut dst, drow + off)
+                        off = off + 16u64
+                    }
+                } else {
+                    while off < simd_bytes {
+                        let v = std.simd.u8x16.load_slice(src, srow + off)
+                        std.simd.u8x16.store_slice(v, mut dst, drow + off)
+                        off = off + 16u64
+                    }
+                }
+                while off < row_bytes_w {
+                    let v = ps3_core.read_le_u32(src, srow + off) | amask
+                    ps3_core.write_le_u32(mut dst, drow + off, v)
+                    off = off + 4u64
+                }
+            } else {
+                if is_d8 {
+                    while off < simd_bytes {
+                        let v = std.simd.u8x16.load_slice(src, srow + off)
+                        let sw = std.simd.u8x16.swizzle(v, idx_argb)
+                        std.simd.u8x16.store_slice(std.simd.u8x16.max(sw, alpha_ff), mut dst, drow + off)
+                        off = off + 16u64
+                    }
+                } else {
+                    while off < simd_bytes {
+                        let v = std.simd.u8x16.load_slice(src, srow + off)
+                        let sw = std.simd.u8x16.swizzle(v, idx_argb)
+                        std.simd.u8x16.store_slice(sw, mut dst, drow + off)
+                        off = off + 16u64
+                    }
+                }
+                while off < row_bytes_w {
+                    let raw = ps3_core.read_le_u32(src, srow + off)
+                    let v = ((raw >> 8u32) | (raw << 24u32)) | amask
+                    ps3_core.write_le_u32(mut dst, drow + off, v)
+                    off = off + 4u64
+                }
+            }
+        }
+    }
+    true
+}
+
+// ============================================================================
+// DXT1 / DXT3 / DXT5 (BC1 / BC2 / BC3) CPU Block Decoders -> RGBA8
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn unpack_rgb565_to_rgba(c: u16) -> [u8; 4] {
+    let v = c.to_u32()
+    let r5 = (v >> 11u32) & 0x1Fu32
+    let g6 = (v >> 5u32) & 0x3Fu32
+    let b5 = v & 0x1Fu32
+    [
+        ((r5 << 3u32) | (r5 >> 2u32)).to_u8(),
+        ((g6 << 2u32) | (g6 >> 4u32)).to_u8(),
+        ((b5 << 3u32) | (b5 >> 2u32)).to_u8(),
+        255u8,
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn decode_dxt_color_block(src: [u8], blk_off: u64, allow_transparent: bool) -> [[u8; 4]; 4] {
+    let c0 = ps3_core.read_le_u16(src, blk_off)
+    let c1 = ps3_core.read_le_u16(src, blk_off + 2u64)
+    let p0 = unpack_rgb565_to_rgba(c0)
+    let p1 = unpack_rgb565_to_rgba(c1)
+    let pal = [[0u8; 4]; 4]
+    pal[0] = p0
+    pal[1] = p1
+    if !allow_transparent || c0 > c1 {
+        pal[2] = [
+            ((2u32 * p0[0].to_u32() + p1[0].to_u32() + 1u32) / 3u32).to_u8(),
+            ((2u32 * p0[1].to_u32() + p1[1].to_u32() + 1u32) / 3u32).to_u8(),
+            ((2u32 * p0[2].to_u32() + p1[2].to_u32() + 1u32) / 3u32).to_u8(),
+            255u8,
+        ]
+        pal[3] = [
+            ((p0[0].to_u32() + 2u32 * p1[0].to_u32() + 1u32) / 3u32).to_u8(),
+            ((p0[1].to_u32() + 2u32 * p1[1].to_u32() + 1u32) / 3u32).to_u8(),
+            ((p0[2].to_u32() + 2u32 * p1[2].to_u32() + 1u32) / 3u32).to_u8(),
+            255u8,
+        ]
+    } else {
+        pal[2] = [
+            ((p0[0].to_u32() + p1[0].to_u32()) / 2u32).to_u8(),
+            ((p0[1].to_u32() + p1[1].to_u32()) / 2u32).to_u8(),
+            ((p0[2].to_u32() + p1[2].to_u32()) / 2u32).to_u8(),
+            255u8,
+        ]
+        pal[3] = [0u8, 0u8, 0u8, 0u8]
+    }
+    pal
+}
+
+@overflow(wrap)
+pub fn rsx_decode_dxt1_to_rgba8(src: [u8], w: u32, h: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        out.push(0u8)
+    }
+    let bw = (w + 3u32) / 4u32
+    let bh = (h + 3u32) / 4u32
+    for by in 0u32..bh {
+        for bx in 0u32..bw {
+            let blk = (by.to_u64() * bw.to_u64() + bx.to_u64()) * 8u64
+            if blk + 8u64 > src.len() { continue }
+            let pal = decode_dxt_color_block(src, blk, true)
+            let bits = ps3_core.read_le_u32(src, blk + 4u64)
+            for py in 0u32..4u32 {
+                let y = by * 4u32 + py
+                if y >= h { continue }
+                for px in 0u32..4u32 {
+                    let x = bx * 4u32 + px
+                    if x >= w { continue }
+                    let ci = ((bits >> ((py * 4u32 + px) * 2u32)) & 3u32).to_u64()
+                    let c = pal[ci]
+                    let d = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                    out[d] = c[0]
+                    out[d + 1u64] = c[1]
+                    out[d + 2u64] = c[2]
+                    out[d + 3u64] = c[3]
+                }
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn rsx_decode_dxt3_to_rgba8(src: [u8], w: u32, h: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        out.push(0u8)
+    }
+    let bw = (w + 3u32) / 4u32
+    let bh = (h + 3u32) / 4u32
+    for by in 0u32..bh {
+        for bx in 0u32..bw {
+            let blk = (by.to_u64() * bw.to_u64() + bx.to_u64()) * 16u64
+            if blk + 16u64 > src.len() { continue }
+            let alpha_bits = ps3_core.read_le_u64(src, blk)
+            let pal = decode_dxt_color_block(src, blk + 8u64, false)
+            let color_bits = ps3_core.read_le_u32(src, blk + 12u64)
+            for py in 0u32..4u32 {
+                let y = by * 4u32 + py
+                if y >= h { continue }
+                for px in 0u32..4u32 {
+                    let x = bx * 4u32 + px
+                    if x >= w { continue }
+                    let tex = py * 4u32 + px
+                    let ci = ((color_bits >> (tex * 2u32)) & 3u32).to_u64()
+                    let a4 = ((alpha_bits >> (tex.to_u64() * 4u64)) & 0xFu64).to_u8()
+                    let c = pal[ci]
+                    let d = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                    out[d] = c[0]
+                    out[d + 1u64] = c[1]
+                    out[d + 2u64] = c[2]
+                    out[d + 3u64] = a4 * 17u8
+                }
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn rsx_decode_dxt5_to_rgba8(src: [u8], w: u32, h: u32) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        out.push(0u8)
+    }
+    let bw = (w + 3u32) / 4u32
+    let bh = (h + 3u32) / 4u32
+    for by in 0u32..bh {
+        for bx in 0u32..bw {
+            let blk = (by.to_u64() * bw.to_u64() + bx.to_u64()) * 16u64
+            if blk + 16u64 > src.len() { continue }
+            let a0 = src[blk].to_u32()
+            let a1 = src[blk + 1u64].to_u32()
+            let apal = [0u8; 8]
+            apal[0] = a0.to_u8()
+            apal[1] = a1.to_u8()
+            if a0 > a1 {
+                apal[2] = ((6u32 * a0 + 1u32 * a1) / 7u32).to_u8()
+                apal[3] = ((5u32 * a0 + 2u32 * a1) / 7u32).to_u8()
+                apal[4] = ((4u32 * a0 + 3u32 * a1) / 7u32).to_u8()
+                apal[5] = ((3u32 * a0 + 4u32 * a1) / 7u32).to_u8()
+                apal[6] = ((2u32 * a0 + 5u32 * a1) / 7u32).to_u8()
+                apal[7] = ((1u32 * a0 + 6u32 * a1) / 7u32).to_u8()
+            } else {
+                apal[2] = ((4u32 * a0 + 1u32 * a1) / 5u32).to_u8()
+                apal[3] = ((3u32 * a0 + 2u32 * a1) / 5u32).to_u8()
+                apal[4] = ((2u32 * a0 + 3u32 * a1) / 5u32).to_u8()
+                apal[5] = ((1u32 * a0 + 4u32 * a1) / 5u32).to_u8()
+                apal[6] = 0u8
+                apal[7] = 255u8
+            }
+            // Read 48-bit little-endian alpha index table from bytes 2..8
+            let abits: u64 = 0u64
+            for i in 0u64..6u64 {
+                abits = abits | (src[blk + 2u64 + i].to_u64() << (i * 8u64))
+            }
+            let pal = decode_dxt_color_block(src, blk + 8u64, false)
+            let color_bits = ps3_core.read_le_u32(src, blk + 12u64)
+            for py in 0u32..4u32 {
+                let y = by * 4u32 + py
+                if y >= h { continue }
+                for px in 0u32..4u32 {
+                    let x = bx * 4u32 + px
+                    if x >= w { continue }
+                    let tex = py * 4u32 + px
+                    let ci = ((color_bits >> (tex * 2u32)) & 3u32).to_u64()
+                    let ai = ((abits >> (tex.to_u64() * 3u64)) & 7u64)
+                    let c = pal[ci]
+                    let d = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                    out[d] = c[0]
+                    out[d + 1u64] = c[1]
+                    out[d + 2u64] = c[2]
+                    out[d + 3u64] = apal[ai]
+                }
+            }
+        }
+    }
+    out
+}
+
+// Unified convenience decoder into tightly-packed RGBA8 for all key RSX formats.
+@overflow(wrap)
+pub fn rsx_texture_decode_to_rgba8(rsx_fmt: u32, w: u32, h: u32, pitch: u32, src: [u8], argb_as_rgba: bool) -> Vec<u8> {
+    let tl = rsx_texture_layout_pitched(rsx_fmt, w, h, pitch)
+    match tl.fmt {
+        .BC1 => return rsx_decode_dxt1_to_rgba8(src, w, h),
+        .BC2 => return rsx_decode_dxt3_to_rgba8(src, w, h),
+        .BC3 => return rsx_decode_dxt5_to_rgba8(src, w, h),
+        _ => {},
+    }
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let out = Vec.with_capacity<u8>(total)
+    for _i in 0u64..total {
+        out.push(0u8)
+    }
+    if tl.fmt is .R8G8B8A8 {
+        rsx_texture_decode(mut out.slice_mut(0u64, total), w * 4u32, src, w, h, tl, argb_as_rgba)
+        return out
+    }
+    let l2w = rsx_log2_ceil(w)
+    let l2h = rsx_log2_ceil(h)
+    let m = if l2w < l2h { l2w } else { l2h }
+    let use_split = m < 16u32
+    let low_mask = if m < 16u32 && m > 0u32 { (1u32 << m) - 1u32 } else { 0u32 }
+    let m_shift = m << 1u32
+    let sbpp = tl.bytes_per_texel.to_u64()
+    let rb = tl.row_bytes.to_u64()
+    let wu = w.to_u64()
+    for y in 0u32..h {
+        let sy_m = if tl.swizzled && use_split { morton_y_part(y, m, low_mask, m_shift) } else { 0u32 }
+        let srow = y.to_u64() * rb
+        let drow = y.to_u64() * wu * 4u64
+        for x in 0u32..w {
+            let s_off = if tl.swizzled {
+                if use_split {
+                    (sy_m | morton_x_part(x, m, low_mask, m_shift)).to_u64() * sbpp
+                } else {
+                    rsx_swizzle_offset(x, y, l2w, l2h).to_u64() * sbpp
+                }
+            } else {
+                srow + x.to_u64() * sbpp
+            }
+            let d = drow + x.to_u64() * 4u64
+            match tl.fmt {
+                .R8 => {
+                    let b = src[s_off]
+                    out[d] = b
+                    out[d + 1u64] = b
+                    out[d + 2u64] = b
+                    out[d + 3u64] = 255u8
+                },
+                .R8G8 => {
+                    out[d] = src[s_off]
+                    out[d + 1u64] = src[s_off + 1u64]
+                    out[d + 2u64] = 0u8
+                    out[d + 3u64] = 255u8
+                },
+                _ => {
+                    out[d + 3u64] = 255u8
+                },
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,959 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Pure-Blood Software Rasterizer, Framebuffer & Depth-Blur Post-Process
+// Runs natively on Linux (and anywhere else) with zero C shims or GPU deps.
+// Mirrors rsx_null_backend.c + DEPTH_BLUR / DEPTH_BLUR_SMOOTH from
+// rsx_d3d12_backend.c (lines 4621-4665) + PPM/BMP/raw frame dumps.
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SoftVertex {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub w: f32 = 1.0f32
+    pub u: f32 = 0.0f32
+    pub v: f32 = 0.0f32
+    pub r: f32 = 1.0f32
+    pub g: f32 = 1.0f32
+    pub b: f32 = 1.0f32
+    pub a: f32 = 1.0f32
+}
+
+pub fn SoftVertex.ndc(x: f32, y: f32, z: f32, r: f32, g: f32, b: f32, a: f32) -> SoftVertex {
+    SoftVertex { x, y, z, w: 1.0f32, u: 0.0f32, v: 0.0f32, r, g, b, a }
+}
+
+pub fn SoftVertex.clip_uv(x: f32, y: f32, z: f32, w: f32, u: f32, v: f32, r: f32, g: f32, b: f32, a: f32) -> SoftVertex {
+    SoftVertex { x, y, z, w, u, v, r, g, b, a }
+}
+
+@derive(Copy, Eq)
+pub struct Viewport {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub w: f32 = 1280.0f32
+    pub h: f32 = 720.0f32
+    pub min_z: f32 = 0.0f32
+    pub max_z: f32 = 1.0f32
+}
+
+@derive(Copy, Eq)
+pub struct ScissorRect {
+    pub x: u32 = 0u32
+    pub y: u32 = 0u32
+    pub w: u32 = 1280u32
+    pub h: u32 = 720u32
+}
+
+@derive(Copy, Eq)
+pub struct RasterPipeline {
+    pub viewport: Viewport = Viewport {}
+    pub scissor: ScissorRect = ScissorRect {}
+    pub render_state: RsxRenderState = RsxRenderState {}
+    pub stencil_ref: u8 = 0u8
+    pub alpha_ref: f32 = 0.0f32
+    pub bilinear_tex: bool = true
+    pub modulate_tex: bool = true
+}
+
+pub fn RasterPipeline.for_size(w: u32, h: u32) -> RasterPipeline {
+    RasterPipeline {
+        viewport: Viewport { x: 0.0f32, y: 0.0f32, w: w.to_f32(), h: h.to_f32(), min_z: 0.0f32, max_z: 1.0f32 },
+        scissor: ScissorRect { x: 0u32, y: 0u32, w, h },
+        render_state: RsxRenderState.default(),
+        stencil_ref: 0u8,
+        alpha_ref: 0.0f32,
+        bilinear_tex: true,
+        modulate_tex: true,
+    }
+}
+
+// ============================================================================
+// Software RGBA8 Texture + Cubic B-Spline Upsampling (rsx_dof_up)
+// ============================================================================
+
+pub struct SoftTexture {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub fn SoftTexture.new(width: u32, height: u32) -> SoftTexture {
+    let n = width.to_u64() * height.to_u64() * 4u64
+    let pixels = Vec.with_capacity<u8>(n)
+    for _i in 0u64..n {
+        pixels.push(0u8)
+    }
+    SoftTexture { width, height, pixels }
+}
+
+pub fn SoftTexture.solid(width: u32, height: u32, r: u8, g: u8, b: u8, a: u8) -> SoftTexture {
+    let tex = SoftTexture.new(width, height)
+    let count = width.to_u64() * height.to_u64()
+    for i in 0u64..count {
+        let off = i * 4u64
+        tex.pixels[off] = r
+        tex.pixels[off + 1u64] = g
+        tex.pixels[off + 2u64] = b
+        tex.pixels[off + 3u64] = a
+    }
+    tex
+}
+
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn wrap_coord(v: i32, dim: i32, wrap_mode: u8) -> i32 {
+    if dim <= 0i32 { return 0i32 }
+    if wrap_mode == RSX_WRAP_REPEAT {
+        let r = v % dim
+        if r < 0i32 { r + dim } else { r }
+    } else if wrap_mode == RSX_WRAP_MIRRORED_REPEAT {
+        let period = dim * 2i32
+        let r = v % period
+        let m = if r < 0i32 { r + period } else { r }
+        if m >= dim { period - 1i32 - m } else { m }
+    } else {
+        clamp_i32(v, 0i32, dim - 1i32)
+    }
+}
+
+pub fn SoftTexture.load_f4(tex: SoftTexture, x: i32, y: i32, wrap_mode: u8) -> [f32; 4] {
+    if tex.width == 0u32 || tex.height == 0u32 {
+        return [1.0f32, 0.0f32, 1.0f32, 1.0f32]
+    }
+    let sx = wrap_coord(x, tex.width.to_i32(), wrap_mode).to_u64()
+    let sy = wrap_coord(y, tex.height.to_i32(), wrap_mode).to_u64()
+    let off = (sy * tex.width.to_u64() + sx) * 4u64
+    [
+        tex.pixels[off].to_f32() / 255.0f32,
+        tex.pixels[off + 1u64].to_f32() / 255.0f32,
+        tex.pixels[off + 2u64].to_f32() / 255.0f32,
+        tex.pixels[off + 3u64].to_f32() / 255.0f32,
+    ]
+}
+
+pub fn SoftTexture.sample_nearest(tex: SoftTexture, u: f32, v: f32, wrap_mode: u8) -> [f32; 4] {
+    let sx = std.f32.floor(u * tex.width.to_f32()).to_i32()
+    let sy = std.f32.floor(v * tex.height.to_f32()).to_i32()
+    tex.load_f4(sx, sy, wrap_mode)
+}
+
+pub fn SoftTexture.sample_bilinear(tex: SoftTexture, u: f32, v: f32, wrap_mode: u8) -> [f32; 4] {
+    let px = u * tex.width.to_f32() - 0.5f32
+    let py = v * tex.height.to_f32() - 0.5f32
+    let ix = std.f32.floor(px).to_i32()
+    let iy = std.f32.floor(py).to_i32()
+    let fx = px - ix.to_f32()
+    let fy = py - iy.to_f32()
+    let c00 = tex.load_f4(ix, iy, wrap_mode)
+    let c10 = tex.load_f4(ix + 1i32, iy, wrap_mode)
+    let c01 = tex.load_f4(ix, iy + 1i32, wrap_mode)
+    let c11 = tex.load_f4(ix + 1i32, iy + 1i32, wrap_mode)
+    let out: [f32; 4] = [0.0f32; 4]
+    for k in 0u64..4u64 {
+        let top = std.f32.lerp(c00[k], c10[k], fx)
+        let bot = std.f32.lerp(c01[k], c11[k], fx)
+        out[k] = std.f32.lerp(top, bot, fy)
+    }
+    out
+}
+
+// Faithful port of rsx_dof_up (rsx_d3d12_backend.c:4642-4651):
+// 4-bilinear-tap cubic B-spline upsample used by DEPTH_BLUR_SMOOTH=1.
+pub fn SoftTexture.sample_bspline(tex: SoftTexture, u: f32, v: f32) -> [f32; 4] {
+    let tw = tex.width.to_f32()
+    let th = tex.height.to_f32()
+    let px = u * tw - 0.5f32
+    let py = v * th - 0.5f32
+    let ix = std.f32.floor(px)
+    let iy = std.f32.floor(py)
+    let fx = px - ix
+    let fy = py - iy
+    let fx2 = fx * fx
+    let fx3 = fx2 * fx
+    let fy2 = fy * fy
+    let fy3 = fy2 * fy
+
+    let wx0 = (1.0f32 - 3.0f32 * fx + 3.0f32 * fx2 - fx3) / 6.0f32
+    let wx1 = (4.0f32 - 6.0f32 * fx2 + 3.0f32 * fx3) / 6.0f32
+    let wx2 = (1.0f32 + 3.0f32 * fx + 3.0f32 * fx2 - 3.0f32 * fx3) / 6.0f32
+    let wx3 = fx3 / 6.0f32
+    let gx0 = wx0 + wx1
+    let gx1 = wx2 + wx3
+
+    let wy0 = (1.0f32 - 3.0f32 * fy + 3.0f32 * fy2 - fy3) / 6.0f32
+    let wy1 = (4.0f32 - 6.0f32 * fy2 + 3.0f32 * fy3) / 6.0f32
+    let wy2 = (1.0f32 + 3.0f32 * fy + 3.0f32 * fy2 - 3.0f32 * fy3) / 6.0f32
+    let wy3 = fy3 / 6.0f32
+    let gy0 = wy0 + wy1
+    let gy1 = wy2 + wy3
+
+    let cx0 = (ix - 0.5f32 + wx1 / gx0) / tw
+    let cx1 = (ix + 1.5f32 + wx3 / gx1) / tw
+    let cy0 = (iy - 0.5f32 + wy1 / gy0) / th
+    let cy1 = (iy + 1.5f32 + wy3 / gy1) / th
+
+    let s00 = tex.sample_bilinear(cx0, cy0, RSX_WRAP_CLAMP_TO_EDGE)
+    let s10 = tex.sample_bilinear(cx1, cy0, RSX_WRAP_CLAMP_TO_EDGE)
+    let s01 = tex.sample_bilinear(cx0, cy1, RSX_WRAP_CLAMP_TO_EDGE)
+    let s11 = tex.sample_bilinear(cx1, cy1, RSX_WRAP_CLAMP_TO_EDGE)
+    let out: [f32; 4] = [0.0f32; 4]
+    for k in 0u64..4u64 {
+        let row0 = gx0 * s00[k] + gx1 * s10[k]
+        let row1 = gx0 * s01[k] + gx1 * s11[k]
+        out[k] = std.f32.clamp(gy0 * row0 + gy1 * row1, 0.0f32, 1.0f32)
+    }
+    out
+}
+
+// ============================================================================
+// Depth-Blur Post-Process Config (DEPTH_BLUR & DEPTH_BLUR_SMOOTH)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct DepthBlurConfig {
+    // 0 = off, 1 = game range, 2 = clamped to powered-area range
+    pub mode: u32 = 1u32
+    // true = cubic B-spline 4-tap upsample, false = bilinear
+    pub smooth: bool = true
+    // k = (offA, slopeA, offB, slopeB) matching fp_constants[2]/[3]
+    pub k: [f32; 4] = [-0.23076923f32, 0.00015384615f32, -1.1428572f32, 0.00014285715f32]
+    pub strength_a: f32 = 0.5f32
+    pub strength_b: f32 = 0.5f32
+    pub near_dist: f32 = 100.0f32
+    pub far_dist: f32 = 20000.0f32
+}
+
+pub fn DepthBlurConfig.powered_default() -> DepthBlurConfig {
+    DepthBlurConfig {}
+}
+
+// Blackout preset from rsxcap 2026-10-30: A 400..900, B 900..11000, strength 0.65
+pub fn DepthBlurConfig.blackout_area(mode: u32, smooth: bool) -> DepthBlurConfig {
+    let c_a = 1.0f32 / (900.0f32 - 400.0f32)
+    let c_b = 1.0f32 / (11000.0f32 - 900.0f32)
+    DepthBlurConfig {
+        mode,
+        smooth,
+        k: [-400.0f32 * c_a, c_a, -900.0f32 * c_b, c_b],
+        strength_a: 0.65f32,
+        strength_b: 0.65f32,
+        near_dist: 100.0f32,
+        far_dist: 20000.0f32,
+    }
+}
+
+// Exact port of rsx_dof_k (rsx_d3d12_backend.c:4635-4641)
+pub fn depth_blur_clamp_k(k: [f32; 4], mode: u32) -> [f32; 4] {
+    if mode != 2u32 || k[1] <= 0.0f32 || k[3] <= 0.0f32 {
+        return k
+    }
+    let s_a = std.f32.max(-k[0] / k[1], 1500.0f32)
+    let e_a = std.f32.max((1.0f32 - k[0]) / k[1], 8000.0f32)
+    let s_b = std.f32.max(-k[2] / k[3], 8000.0f32)
+    let e_b = std.f32.max((1.0f32 - k[2]) / k[3], 15000.0f32)
+    let c_a = 1.0f32 / std.f32.max(e_a - s_a, 1.0f32)
+    let c_b = 1.0f32 / std.f32.max(e_b - s_b, 1.0f32)
+    [-s_a * c_a, c_a, -s_b * c_b, c_b]
+}
+
+// Exact port of rsx_dof_s (rsx_d3d12_backend.c:4642)
+pub fn depth_blur_clamp_strength(s: f32, mode: u32) -> f32 {
+    if mode == 2u32 { std.f32.min(s, 0.5f32) } else { s }
+}
+
+// ============================================================================
+// Pure-Blood Software Framebuffer (RGBA8 + f32 depth + u8 stencil)
+// ============================================================================
+
+pub struct SoftwareFramebuffer {
+    pub width: u32
+    pub height: u32
+    pub color: Vec<u8>
+    pub depth: Vec<f32>
+    pub stencil: Vec<u8>
+    pub clear_argb: u32
+    pub presented_count: u64
+    pub last_present_center: u32
+    pub pixels_written: u64
+    pub triangles_rasterized: u64
+}
+
+pub fn SoftwareFramebuffer.new(width: u32, height: u32) -> SoftwareFramebuffer {
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let px_count = w.to_u64() * h.to_u64()
+    let color = Vec.with_capacity<u8>(px_count * 4u64)
+    let depth = Vec.with_capacity<f32>(px_count)
+    let stencil = Vec.with_capacity<u8>(px_count)
+    for _i in 0u64..px_count {
+        color.push(0u8)
+        color.push(0u8)
+        color.push(0u8)
+        color.push(255u8)
+        // Far plane (1.0), NOT zero (near plane)
+        depth.push(1.0f32)
+        stencil.push(0u8)
+    }
+    SoftwareFramebuffer {
+        width: w,
+        height: h,
+        color,
+        depth,
+        stencil,
+        clear_argb: 0xFF000000u32,
+        presented_count: 0u64,
+        last_present_center: 0u32,
+        pixels_written: 0u64,
+        triangles_rasterized: 0u64,
+    }
+}
+
+priv fn u8_from_unit(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0f32, 1.0f32)
+    (c * 255.0f32 + 0.5f32).to_u32().to_u8()
+}
+
+pub fn SoftwareFramebuffer.clear_color_rgba(mut fb: SoftwareFramebuffer, r: u8, g: u8, b: u8, a: u8) {
+    let count = fb.width.to_u64() * fb.height.to_u64()
+    for i in 0u64..count {
+        let off = i * 4u64
+        fb.color[off] = r
+        fb.color[off + 1u64] = g
+        fb.color[off + 2u64] = b
+        fb.color[off + 3u64] = a
+    }
+    fb.clear_argb = (a.to_u32() << 24u32) | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+@overflow(wrap)
+pub fn SoftwareFramebuffer.clear_color_argb(mut fb: SoftwareFramebuffer, argb: u32) {
+    let a = ((argb >> 24u32) & 0xFFu32).to_u8()
+    let r = ((argb >> 16u32) & 0xFFu32).to_u8()
+    let g = ((argb >> 8u32) & 0xFFu32).to_u8()
+    let b = (argb & 0xFFu32).to_u8()
+    fb.clear_color_rgba(r, g, b, a)
+}
+
+pub fn SoftwareFramebuffer.clear_depth(mut fb: SoftwareFramebuffer, d: f32) {
+    let cd = std.f32.clamp(d, 0.0f32, 1.0f32)
+    let count = fb.width.to_u64() * fb.height.to_u64()
+    for i in 0u64..count {
+        fb.depth[i] = cd
+    }
+}
+
+pub fn SoftwareFramebuffer.clear_stencil(mut fb: SoftwareFramebuffer, s: u8) {
+    let count = fb.width.to_u64() * fb.height.to_u64()
+    for i in 0u64..count {
+        fb.stencil[i] = s
+    }
+}
+
+@overflow(wrap)
+pub fn SoftwareFramebuffer.clear(mut fb: SoftwareFramebuffer, flags: u32, argb: u32, d: f32, s: u8) {
+    if (flags & RSX_CLEAR_DEPTH) != 0u32 {
+        fb.clear_depth(d)
+    }
+    if (flags & RSX_CLEAR_STENCIL) != 0u32 {
+        fb.clear_stencil(s)
+    }
+    if (flags & RSX_CLEAR_COLOR_RGBA) != 0u32 {
+        let cr = ((argb >> 16u32) & 0xFFu32).to_u8()
+        let cg = ((argb >> 8u32) & 0xFFu32).to_u8()
+        let cb = (argb & 0xFFu32).to_u8()
+        let ca = ((argb >> 24u32) & 0xFFu32).to_u8()
+        let wr = (flags & RSX_CLEAR_RED) != 0u32
+        let wg = (flags & RSX_CLEAR_GREEN) != 0u32
+        let wb = (flags & RSX_CLEAR_BLUE) != 0u32
+        let wa = (flags & RSX_CLEAR_ALPHA) != 0u32
+        let count = fb.width.to_u64() * fb.height.to_u64()
+        for i in 0u64..count {
+            let off = i * 4u64
+            if wr { fb.color[off] = cr }
+            if wg { fb.color[off + 1u64] = cg }
+            if wb { fb.color[off + 2u64] = cb }
+            if wa { fb.color[off + 3u64] = ca }
+        }
+        fb.clear_argb = argb
+    }
+}
+
+pub fn SoftwareFramebuffer.get_pixel(fb: SoftwareFramebuffer, x: u32, y: u32) -> [u8; 4] {
+    if x >= fb.width || y >= fb.height {
+        return [0u8, 0u8, 0u8, 0u8]
+    }
+    let off = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    [fb.color[off], fb.color[off + 1u64], fb.color[off + 2u64], fb.color[off + 3u64]]
+}
+
+pub fn SoftwareFramebuffer.set_pixel(mut fb: SoftwareFramebuffer, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    if x >= fb.width || y >= fb.height { return }
+    let off = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    fb.color[off] = r
+    fb.color[off + 1u64] = g
+    fb.color[off + 2u64] = b
+    fb.color[off + 3u64] = a
+    fb.pixels_written = fb.pixels_written + 1u64
+}
+
+pub fn SoftwareFramebuffer.blend_pixel_f32(mut fb: SoftwareFramebuffer, x: u32, y: u32, r: f32, g: f32, b: f32, a: f32) {
+    if x >= fb.width || y >= fb.height { return }
+    let sa = std.f32.clamp(a, 0.0f32, 1.0f32)
+    if sa <= 0.0f32 { return }
+    let off = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    let dr = fb.color[off].to_f32() / 255.0f32
+    let dg = fb.color[off + 1u64].to_f32() / 255.0f32
+    let db = fb.color[off + 2u64].to_f32() / 255.0f32
+    let da = fb.color[off + 3u64].to_f32() / 255.0f32
+    let inv = 1.0f32 - sa
+    fb.color[off] = u8_from_unit(r * sa + dr * inv)
+    fb.color[off + 1u64] = u8_from_unit(g * sa + dg * inv)
+    fb.color[off + 2u64] = u8_from_unit(b * sa + db * inv)
+    fb.color[off + 3u64] = u8_from_unit(sa + da * inv)
+    fb.pixels_written = fb.pixels_written + 1u64
+}
+
+pub fn SoftwareFramebuffer.get_depth(fb: SoftwareFramebuffer, x: u32, y: u32) -> f32 {
+    if x >= fb.width || y >= fb.height { return 1.0f32 }
+    fb.depth[y.to_u64() * fb.width.to_u64() + x.to_u64()]
+}
+
+pub fn SoftwareFramebuffer.set_depth(mut fb: SoftwareFramebuffer, x: u32, y: u32, d: f32) {
+    if x >= fb.width || y >= fb.height { return }
+    fb.depth[y.to_u64() * fb.width.to_u64() + x.to_u64()] = std.f32.clamp(d, 0.0f32, 1.0f32)
+}
+
+pub fn SoftwareFramebuffer.get_stencil(fb: SoftwareFramebuffer, x: u32, y: u32) -> u8 {
+    if x >= fb.width || y >= fb.height { return 0u8 }
+    fb.stencil[y.to_u64() * fb.width.to_u64() + x.to_u64()]
+}
+
+pub fn SoftwareFramebuffer.set_stencil(mut fb: SoftwareFramebuffer, x: u32, y: u32, s: u8) {
+    if x >= fb.width || y >= fb.height { return }
+    fb.stencil[y.to_u64() * fb.width.to_u64() + x.to_u64()] = s
+}
+
+pub fn SoftwareFramebuffer.count_nonzero_pixels(fb: SoftwareFramebuffer) -> u64 {
+    let count = fb.width.to_u64() * fb.height.to_u64()
+    let nz: u64 = 0u64
+    for i in 0u64..count {
+        let off = i * 4u64
+        if fb.color[off] != 0u8 || fb.color[off + 1u64] != 0u8 || fb.color[off + 2u64] != 0u8 {
+            nz = nz + 1u64
+        }
+    }
+    nz
+}
+
+@overflow(wrap)
+pub fn SoftwareFramebuffer.present(mut fb: SoftwareFramebuffer) {
+    let cx = fb.width / 2u32
+    let cy = fb.height / 2u32
+    let px = fb.get_pixel(cx, cy)
+    fb.last_present_center = 0xFF000000u32 | (px[0].to_u32() << 16u32) | (px[1].to_u32() << 8u32) | px[2].to_u32()
+    fb.presented_count = fb.presented_count + 1u64
+}
+
+pub fn SoftwareFramebuffer.readback_center_argb(fb: SoftwareFramebuffer) -> u32 {
+    if fb.presented_count == 0u64 { 0u32 } else { fb.last_present_center }
+}
+
+// ============================================================================
+// Stencil & Blending Helpers
+// ============================================================================
+
+@overflow(wrap)
+priv fn apply_stencil_op(op: u32, cur: u8, r: u8) -> u8 {
+    match op {
+        RSX_STENCIL_ZERO => 0u8,
+        RSX_STENCIL_REPLACE => r,
+        RSX_STENCIL_INCR => if cur < 255u8 { cur + 1u8 } else { 255u8 },
+        RSX_STENCIL_DECR => if cur > 0u8 { cur - 1u8 } else { 0u8 },
+        RSX_STENCIL_INVERT => cur ^ 0xFFu8,
+        RSX_STENCIL_INCR_WRAP => cur + 1u8,
+        RSX_STENCIL_DECR_WRAP => cur - 1u8,
+        _ => cur,
+    }
+}
+
+priv fn blend_factor_rgb(factor: u32, src: [f32; 4], dst: [f32; 4]) -> [f32; 3] {
+    match factor {
+        RSX_BLEND_ZERO => [0.0f32, 0.0f32, 0.0f32],
+        RSX_BLEND_ONE => [1.0f32, 1.0f32, 1.0f32],
+        RSX_BLEND_SRC_COLOR => [src[0], src[1], src[2]],
+        RSX_BLEND_ONE_MINUS_SRC_COLOR => [1.0f32 - src[0], 1.0f32 - src[1], 1.0f32 - src[2]],
+        RSX_BLEND_SRC_ALPHA => [src[3], src[3], src[3]],
+        RSX_BLEND_ONE_MINUS_SRC_ALPHA => [1.0f32 - src[3], 1.0f32 - src[3], 1.0f32 - src[3]],
+        RSX_BLEND_DST_ALPHA => [dst[3], dst[3], dst[3]],
+        RSX_BLEND_ONE_MINUS_DST_ALPHA => [1.0f32 - dst[3], 1.0f32 - dst[3], 1.0f32 - dst[3]],
+        RSX_BLEND_DST_COLOR => [dst[0], dst[1], dst[2]],
+        RSX_BLEND_ONE_MINUS_DST_COLOR => [1.0f32 - dst[0], 1.0f32 - dst[1], 1.0f32 - dst[2]],
+        RSX_BLEND_SRC_ALPHA_SATURATE => {
+            let s = std.f32.min(src[3], 1.0f32 - dst[3])
+            [s, s, s]
+        },
+        _ => [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn blend_factor_a(factor: u32, src: [f32; 4], dst: [f32; 4]) -> f32 {
+    match factor {
+        RSX_BLEND_ZERO => 0.0f32,
+        RSX_BLEND_ONE => 1.0f32,
+        RSX_BLEND_SRC_COLOR | RSX_BLEND_SRC_ALPHA => src[3],
+        RSX_BLEND_ONE_MINUS_SRC_COLOR | RSX_BLEND_ONE_MINUS_SRC_ALPHA => 1.0f32 - src[3],
+        RSX_BLEND_DST_COLOR | RSX_BLEND_DST_ALPHA => dst[3],
+        RSX_BLEND_ONE_MINUS_DST_COLOR | RSX_BLEND_ONE_MINUS_DST_ALPHA => 1.0f32 - dst[3],
+        RSX_BLEND_SRC_ALPHA_SATURATE => 1.0f32,
+        _ => 1.0f32,
+    }
+}
+
+priv fn blend_eq(eq: u32, s: f32, d: f32) -> f32 {
+    match eq {
+        RSX_BLEND_EQ_SUBTRACT => s - d,
+        RSX_BLEND_EQ_REVERSE_SUBTRACT => d - s,
+        RSX_BLEND_EQ_MIN => std.f32.min(s, d),
+        RSX_BLEND_EQ_MAX => std.f32.max(s, d),
+        _ => s + d,
+    }
+}
+
+// ============================================================================
+// Triangle Rasterization (Edge Functions, Perspective-Correct UV/Color)
+// ============================================================================
+
+priv fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+@overflow(wrap)
+pub fn SoftwareFramebuffer.draw_triangle(
+    mut fb: SoftwareFramebuffer,
+    v0: SoftVertex,
+    v1: SoftVertex,
+    v2: SoftVertex,
+    pipe: RasterPipeline,
+    tex_opt: Option<view SoftTexture>,
+) {
+    let w0_clip = if std.f32.abs(v0.w) > 1.0e-7f32 { v0.w } else { 1.0f32 }
+    let w1_clip = if std.f32.abs(v1.w) > 1.0e-7f32 { v1.w } else { 1.0f32 }
+    let w2_clip = if std.f32.abs(v2.w) > 1.0e-7f32 { v2.w } else { 1.0f32 }
+    let iw0 = 1.0f32 / w0_clip
+    let iw1 = 1.0f32 / w1_clip
+    let iw2 = 1.0f32 / w2_clip
+
+    let vp = pipe.viewport
+    let ax = vp.x + (v0.x * iw0 * 0.5f32 + 0.5f32) * vp.w
+    let ay = vp.y + (-v0.y * iw0 * 0.5f32 + 0.5f32) * vp.h
+    let az = std.f32.lerp(vp.min_z, vp.max_z, v0.z * iw0)
+
+    let bx = vp.x + (v1.x * iw1 * 0.5f32 + 0.5f32) * vp.w
+    let by = vp.y + (-v1.y * iw1 * 0.5f32 + 0.5f32) * vp.h
+    let bz = std.f32.lerp(vp.min_z, vp.max_z, v1.z * iw1)
+
+    let cx = vp.x + (v2.x * iw2 * 0.5f32 + 0.5f32) * vp.w
+    let cy = vp.y + (-v2.y * iw2 * 0.5f32 + 0.5f32) * vp.h
+    let cz = std.f32.lerp(vp.min_z, vp.max_z, v2.z * iw2)
+
+    let area = edge_fn(ax, ay, bx, by, cx, cy)
+    if std.f32.abs(area) < 1.0e-6f32 { return }
+
+    let rs = pipe.render_state
+    // Screen y grows downward, so a CCW triangle in NDC has negative screen area.
+    let is_front = if rs.front_face == RSX_FRONT_CW { area > 0.0f32 } else { area < 0.0f32 }
+    if rs.cull_enable != 0u32 {
+        if rs.cull_face == RSX_CULL_FRONT_AND_BACK { return }
+        if rs.cull_face == RSX_CULL_FRONT && is_front { return }
+        if rs.cull_face == RSX_CULL_BACK && !is_front { return }
+    }
+
+    let inv_area = 1.0f32 / area
+    let lox = std.f32.min(ax, std.f32.min(bx, cx))
+    let hix = std.f32.max(ax, std.f32.max(bx, cx))
+    let loy = std.f32.min(ay, std.f32.min(by, cy))
+    let hiy = std.f32.max(ay, std.f32.max(by, cy))
+
+    let sc = pipe.scissor
+    let min_x = clamp_i32(std.f32.floor(lox).to_i32(), sc.x.to_i32(), fb.width.to_i32())
+    let max_x = clamp_i32(std.f32.ceil(hix).to_i32(), 0i32, std.f32.min((sc.x + sc.w).to_f32(), fb.width.to_f32()).to_i32())
+    let min_y = clamp_i32(std.f32.floor(loy).to_i32(), sc.y.to_i32(), fb.height.to_i32())
+    let max_y = clamp_i32(std.f32.ceil(hiy).to_i32(), 0i32, std.f32.min((sc.y + sc.h).to_f32(), fb.height.to_f32()).to_i32())
+    if min_x >= max_x || min_y >= max_y { return }
+
+    // Depth write requires depth test enabled (matching NV4097 hardware rule)
+    let ztest = rs.depth_test != 0u32
+    let zwrite = ztest && rs.depth_write != 0u32
+    let stest = rs.stencil_enable != 0u32
+    let back_st = !is_front && rs.stencil_two_sided != 0u32
+    let s_func = if back_st { rs.bs_func } else { rs.s_func }
+    let s_fail = if back_st { rs.bs_fail } else { rs.s_fail }
+    let s_zfail = if back_st { rs.bs_zfail } else { rs.s_zfail }
+    let s_zpass = if back_st { rs.bs_zpass } else { rs.s_zpass }
+    let s_mask = (rs.s_func_mask & 0xFFu32).to_u8()
+    let s_wmask = (rs.s_write_mask & 0xFFu32).to_u8()
+    let s_ref_m = pipe.stencil_ref & s_mask
+
+    let write_r = (rs.color_mask & RSX_COLOR_MASK_R) != 0u32
+    let write_g = (rs.color_mask & RSX_COLOR_MASK_G) != 0u32
+    let write_b = (rs.color_mask & RSX_COLOR_MASK_B) != 0u32
+    let write_a = (rs.color_mask & RSX_COLOR_MASK_A) != 0u32
+
+    fb.triangles_rasterized = fb.triangles_rasterized + 1u64
+
+    for py_i in min_y..max_y {
+        let py = py_i.to_f32() + 0.5f32
+        let row_base = py_i.to_u64() * fb.width.to_u64()
+        for px_i in min_x..max_x {
+            let px = px_i.to_f32() + 0.5f32
+            let e0 = edge_fn(bx, by, cx, cy, px, py)
+            let e1 = edge_fn(cx, cy, ax, ay, px, py)
+            let e2 = edge_fn(ax, ay, bx, by, px, py)
+            let has_neg = e0 < 0.0f32 || e1 < 0.0f32 || e2 < 0.0f32
+            let has_pos = e0 > 0.0f32 || e1 > 0.0f32 || e2 > 0.0f32
+            if has_neg && has_pos { continue }
+
+            let l0 = e0 * inv_area
+            let l1 = e1 * inv_area
+            let l2 = e2 * inv_area
+            let idx = row_base + px_i.to_u64()
+
+            // Stencil test
+            if stest {
+                let s_cur = fb.stencil[idx]
+                if !rsx_compare_passes_u8(s_func, s_ref_m, s_cur & s_mask) {
+                    let s_next = apply_stencil_op(s_fail, s_cur, pipe.stencil_ref)
+                    fb.stencil[idx] = (s_cur & (s_wmask ^ 0xFFu8)) | (s_next & s_wmask)
+                    continue
+                }
+            }
+
+            // Depth test
+            let z = l0 * az + l1 * bz + l2 * cz
+            if ztest {
+                if !rsx_compare_passes(rs.depth_func, z, fb.depth[idx]) {
+                    if stest {
+                        let s_cur = fb.stencil[idx]
+                        let s_next = apply_stencil_op(s_zfail, s_cur, pipe.stencil_ref)
+                        fb.stencil[idx] = (s_cur & (s_wmask ^ 0xFFu8)) | (s_next & s_wmask)
+                    }
+                    continue
+                }
+            }
+
+            // Perspective-correct interpolation via 1/w
+            let iw = l0 * iw0 + l1 * iw1 + l2 * iw2
+            let persp_w = if std.f32.abs(iw) > 1.0e-9f32 { 1.0f32 / iw } else { 1.0f32 }
+            let sr = (l0 * v0.r * iw0 + l1 * v1.r * iw1 + l2 * v2.r * iw2) * persp_w
+            let sg = (l0 * v0.g * iw0 + l1 * v1.g * iw1 + l2 * v2.g * iw2) * persp_w
+            let sb = (l0 * v0.b * iw0 + l1 * v1.b * iw1 + l2 * v2.b * iw2) * persp_w
+            let sa = (l0 * v0.a * iw0 + l1 * v1.a * iw1 + l2 * v2.a * iw2) * persp_w
+
+            let src: [f32; 4] = [sr, sg, sb, sa]
+            if tex_opt is .Some(tex) {
+                let u = (l0 * v0.u * iw0 + l1 * v1.u * iw1 + l2 * v2.u * iw2) * persp_w
+                let v = (l0 * v0.v * iw0 + l1 * v1.v * iw1 + l2 * v2.v * iw2) * persp_w
+                let ts = if pipe.bilinear_tex {
+                    tex.sample_bilinear(u, v, RSX_WRAP_REPEAT)
+                } else {
+                    tex.sample_nearest(u, v, RSX_WRAP_REPEAT)
+                }
+                if pipe.modulate_tex {
+                    src = [sr * ts[0], sg * ts[1], sb * ts[2], sa * ts[3]]
+                } else {
+                    src = ts
+                }
+            }
+
+            // Alpha test
+            if rs.alpha_test_enable != 0u32 {
+                if !rsx_compare_passes(rs.alpha_func, src[3], pipe.alpha_ref) {
+                    continue
+                }
+            }
+
+            // Passed stencil + depth + alpha -> commit depth & stencil
+            if zwrite {
+                fb.depth[idx] = std.f32.clamp(z, 0.0f32, 1.0f32)
+            }
+            if stest {
+                let s_cur = fb.stencil[idx]
+                let s_next = apply_stencil_op(s_zpass, s_cur, pipe.stencil_ref)
+                fb.stencil[idx] = (s_cur & (s_wmask ^ 0xFFu8)) | (s_next & s_wmask)
+            }
+
+            let off = idx * 4u64
+            let out_r = src[0]
+            let out_g = src[1]
+            let out_b = src[2]
+            let out_a = src[3]
+
+            if rs.blend_enable != 0u32 {
+                let dst: [f32; 4] = [
+                    fb.color[off].to_f32() / 255.0f32,
+                    fb.color[off + 1u64].to_f32() / 255.0f32,
+                    fb.color[off + 2u64].to_f32() / 255.0f32,
+                    fb.color[off + 3u64].to_f32() / 255.0f32,
+                ]
+                let sf = blend_factor_rgb(rs.sf_rgb, src, dst)
+                let df = blend_factor_rgb(rs.df_rgb, src, dst)
+                let sfa = blend_factor_a(rs.sf_a, src, dst)
+                let dfa = blend_factor_a(rs.df_a, src, dst)
+                out_r = blend_eq(rs.eq_rgb, src[0] * sf[0], dst[0] * df[0])
+                out_g = blend_eq(rs.eq_rgb, src[1] * sf[1], dst[1] * df[1])
+                out_b = blend_eq(rs.eq_rgb, src[2] * sf[2], dst[2] * df[2])
+                out_a = blend_eq(rs.eq_a, src[3] * sfa, dst[3] * dfa)
+            }
+
+            if write_r { fb.color[off] = u8_from_unit(out_r) }
+            if write_g { fb.color[off + 1u64] = u8_from_unit(out_g) }
+            if write_b { fb.color[off + 2u64] = u8_from_unit(out_b) }
+            if write_a { fb.color[off + 3u64] = u8_from_unit(out_a) }
+            fb.pixels_written = fb.pixels_written + 1u64
+        }
+    }
+}
+
+pub fn SoftwareFramebuffer.draw_indexed_triangles(
+    mut fb: SoftwareFramebuffer,
+    verts: [SoftVertex],
+    indices: [u32],
+    pipe: RasterPipeline,
+    tex_opt: Option<view SoftTexture>,
+) {
+    let i: u64 = 0u64
+    while i + 2u64 < indices.len() {
+        let i0 = indices[i].to_u64()
+        let i1 = indices[i + 1u64].to_u64()
+        let i2 = indices[i + 2u64].to_u64()
+        if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
+            fb.draw_triangle(verts[i0], verts[i1], verts[i2], pipe, tex_opt)
+        }
+        i = i + 3u64
+    }
+}
+
+// ============================================================================
+// Smooth Depth-Blur Post-Process (DEPTH_BLUR & DEPTH_BLUR_SMOOTH)
+// ============================================================================
+
+pub fn SoftwareFramebuffer.downsample_box(fb: SoftwareFramebuffer, dst_w: u32, dst_h: u32) -> SoftTexture {
+    let ow = if dst_w == 0u32 { 1u32 } else { dst_w }
+    let oh = if dst_h == 0u32 { 1u32 } else { dst_h }
+    let tex = SoftTexture.new(ow, oh)
+    let sx_scale = fb.width.to_f32() / ow.to_f32()
+    let sy_scale = fb.height.to_f32() / oh.to_f32()
+    for y in 0u32..oh {
+        let sy0 = clamp_i32(std.f32.floor(y.to_f32() * sy_scale).to_i32(), 0i32, fb.height.to_i32() - 1i32)
+        let sy1 = clamp_i32(std.f32.ceil((y + 1u32).to_f32() * sy_scale).to_i32(), sy0 + 1i32, fb.height.to_i32())
+        for x in 0u32..ow {
+            let sx0 = clamp_i32(std.f32.floor(x.to_f32() * sx_scale).to_i32(), 0i32, fb.width.to_i32() - 1i32)
+            let sx1 = clamp_i32(std.f32.ceil((x + 1u32).to_f32() * sx_scale).to_i32(), sx0 + 1i32, fb.width.to_i32())
+            let sr: f32 = 0.0f32
+            let sg: f32 = 0.0f32
+            let sb: f32 = 0.0f32
+            let sa: f32 = 0.0f32
+            let cnt: f32 = 0.0f32
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let off = (sy.to_u64() * fb.width.to_u64() + sx.to_u64()) * 4u64
+                    sr = sr + fb.color[off].to_f32()
+                    sg = sg + fb.color[off + 1u64].to_f32()
+                    sb = sb + fb.color[off + 2u64].to_f32()
+                    sa = sa + fb.color[off + 3u64].to_f32()
+                    cnt = cnt + 1.0f32
+                }
+            }
+            let inv = 1.0f32 / std.f32.max(cnt, 1.0f32)
+            let doff = (y.to_u64() * ow.to_u64() + x.to_u64()) * 4u64
+            tex.pixels[doff] = u8_from_unit((sr * inv) / 255.0f32)
+            tex.pixels[doff + 1u64] = u8_from_unit((sg * inv) / 255.0f32)
+            tex.pixels[doff + 2u64] = u8_from_unit((sb * inv) / 255.0f32)
+            tex.pixels[doff + 3u64] = u8_from_unit((sa * inv) / 255.0f32)
+        }
+    }
+    tex
+}
+
+priv fn separable_blur_3x3(src: SoftTexture) -> SoftTexture {
+    let dst = SoftTexture.new(src.width, src.height)
+    let w = src.width.to_i32()
+    let h = src.height.to_i32()
+    for y in 0i32..h {
+        for x in 0i32..w {
+            let sr: f32 = 0.0f32
+            let sg: f32 = 0.0f32
+            let sb: f32 = 0.0f32
+            let sa: f32 = 0.0f32
+            let wsum: f32 = 0.0f32
+            for dy in -1i32..=1i32 {
+                let wy: f32 = if dy == 0i32 { 2.0f32 } else { 1.0f32 }
+                for dx in -1i32..=1i32 {
+                    let wx: f32 = if dx == 0i32 { 2.0f32 } else { 1.0f32 }
+                    let wt = wx * wy
+                    let c = src.load_f4(x + dx, y + dy, RSX_WRAP_CLAMP_TO_EDGE)
+                    sr = sr + c[0] * wt
+                    sg = sg + c[1] * wt
+                    sb = sb + c[2] * wt
+                    sa = sa + c[3] * wt
+                    wsum = wsum + wt
+                }
+            }
+            let off = (y.to_u64() * src.width.to_u64() + x.to_u64()) * 4u64
+            dst.pixels[off] = u8_from_unit(sr / wsum)
+            dst.pixels[off + 1u64] = u8_from_unit(sg / wsum)
+            dst.pixels[off + 2u64] = u8_from_unit(sb / wsum)
+            dst.pixels[off + 3u64] = u8_from_unit(sa / wsum)
+        }
+    }
+    dst
+}
+
+// Applies the distance depth-blur pass (t2 near blur, t3 far blur) to fb.
+pub fn SoftwareFramebuffer.apply_depth_blur(mut fb: SoftwareFramebuffer, cfg: DepthBlurConfig) {
+    if cfg.mode == 0u32 { return }
+    let k = depth_blur_clamp_k(cfg.k, cfg.mode)
+    let st_a = depth_blur_clamp_strength(cfg.strength_a, cfg.mode)
+    let st_b = depth_blur_clamp_strength(cfg.strength_b, cfg.mode)
+
+    // Quarter-res blurred copies (like inFamous' 320x180 from 1280x720)
+    let bw = if fb.width / 4u32 >= 2u32 { fb.width / 4u32 } else { 1u32 }
+    let bh = if fb.height / 4u32 >= 2u32 { fb.height / 4u32 } else { 1u32 }
+    let base_down = fb.downsample_box(bw, bh)
+    let blur_a = separable_blur_3x3(base_down)
+    let blur_b = separable_blur_3x3(blur_a)
+
+    let inv_w = 1.0f32 / fb.width.to_f32()
+    let inv_h = 1.0f32 / fb.height.to_f32()
+    for y in 0u32..fb.height {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        let row_base = y.to_u64() * fb.width.to_u64()
+        for x in 0u32..fb.width {
+            let u = (x.to_f32() + 0.5f32) * inv_w
+            let idx = row_base + x.to_u64()
+            let z = std.f32.clamp(fb.depth[idx], 0.0f32, 1.0f32)
+            let dist = std.f32.lerp(cfg.near_dist, cfg.far_dist, z)
+            let f_a = std.f32.clamp(k[1] * dist + k[0], 0.0f32, 1.0f32) * st_a
+            let f_b = std.f32.clamp(k[3] * dist + k[2], 0.0f32, 1.0f32) * st_b
+            if f_a <= 0.0001f32 && f_b <= 0.0001f32 { continue }
+
+            let off = idx * 4u64
+            let cr = fb.color[off].to_f32() / 255.0f32
+            let cg = fb.color[off + 1u64].to_f32() / 255.0f32
+            let cb = fb.color[off + 2u64].to_f32() / 255.0f32
+
+            let ta = if cfg.smooth {
+                blur_a.sample_bspline(u, v)
+            } else {
+                blur_a.sample_bilinear(u, v, RSX_WRAP_CLAMP_TO_EDGE)
+            }
+            let r1 = std.f32.lerp(cr, ta[0], f_a)
+            let g1 = std.f32.lerp(cg, ta[1], f_a)
+            let b1 = std.f32.lerp(cb, ta[2], f_a)
+
+            let tb = if cfg.smooth {
+                blur_b.sample_bspline(u, v)
+            } else {
+                blur_b.sample_bilinear(u, v, RSX_WRAP_CLAMP_TO_EDGE)
+            }
+            let r2 = std.f32.lerp(r1, tb[0], f_b)
+            let g2 = std.f32.lerp(g1, tb[1], f_b)
+            let b2 = std.f32.lerp(b1, tb[2], f_b)
+
+            fb.color[off] = u8_from_unit(r2)
+            fb.color[off + 1u64] = u8_from_unit(g2)
+            fb.color[off + 2u64] = u8_from_unit(b2)
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Blood PPM / BMP / Raw Frame Dumpers
+// ============================================================================
+
+pub fn SoftwareFramebuffer.encode_ppm(fb: SoftwareFramebuffer) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + fb.width.to_u64() * fb.height.to_u64() * 3u64)
+    out.push_str("P6\n")
+    out.push_u64(fb.width.to_u64())
+    out.push_byte(32u8)
+    out.push_u64(fb.height.to_u64())
+    out.push_str("\n255\n")
+    let px_count = fb.width.to_u64() * fb.height.to_u64()
+    for i in 0u64..px_count {
+        let off = i * 4u64
+        out.push_byte(fb.color[off])
+        out.push_byte(fb.color[off + 1u64])
+        out.push_byte(fb.color[off + 2u64])
+    }
+    out.into_vec()
+}
+
+// Matches rsx_null_backend.c's 24-bit bottom-up uncompressed BMP dump.
+@overflow(wrap)
+pub fn SoftwareFramebuffer.encode_bmp(fb: SoftwareFramebuffer) -> Vec<u8> {
+    let w = fb.width
+    let h = fb.height
+    let rowb = w * 3u32
+    let rowp = (rowb + 3u32) & 0xFFFFFFFCu32
+    let pad = rowp - rowb
+    let fsz = 54u32 + rowp * h
+    let out = std.bytes.Bytes.with_capacity(fsz.to_u64())
+    // BITMAPFILEHEADER (14 bytes)
+    out.push_byte(66u8)
+    out.push_byte(77u8)
+    out.push_u32_le(fsz)
+    out.push_u32_le(0u32)
+    out.push_u32_le(54u32)
+    // BITMAPINFOHEADER (40 bytes)
+    out.push_u32_le(40u32)
+    out.push_u32_le(w)
+    out.push_u32_le(h)
+    out.push_u16_le(1u16)
+    out.push_u16_le(24u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(rowp * h)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    // Bottom-up BGR rows
+    for y in 0u32..h {
+        let sy = h - 1u32 - y
+        let row_base = sy.to_u64() * w.to_u64() * 4u64
+        for x in 0u32..w {
+            let off = row_base + x.to_u64() * 4u64
+            out.push_byte(fb.color[off + 2u64])
+            out.push_byte(fb.color[off + 1u64])
+            out.push_byte(fb.color[off])
+        }
+        for _p in 0u32..pad {
+            out.push_byte(0u8)
+        }
+    }
+    out.into_vec()
+}
+
+pub fn SoftwareFramebuffer.encode_raw_rgba(fb: SoftwareFramebuffer) -> Vec<u8> {
+    fb.color.clone()
+}
+
+pub fn SoftwareFramebuffer.dump_ppm(fb: SoftwareFramebuffer, path: str) -> i32 needs { std.sys.Fs } {
+    let data = fb.encode_ppm()
+    match (try std.sys.Fs.write(path, data)) {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(_) => ps3_core.CELL_EIO,
+    }
+}
+
+pub fn SoftwareFramebuffer.dump_bmp(fb: SoftwareFramebuffer, path: str) -> i32 needs { std.sys.Fs } {
+    let data = fb.encode_bmp()
+    match (try std.sys.Fs.write(path, data)) {
+        .Ok(_) => ps3_core.CELL_OK,
+        .Err(_) => ps3_core.CELL_EIO,
+    }
+}

@@ -23,7 +23,7 @@ static inline int spu_ibf_pc_ok(uint32_t pc)
 #endif
 /* conditions under which spu_indirect_branch's lean path would run with nothing special to do */
 #define SPU_IBF_COND(ctx)                                                                                  \
-    (__builtin_expect(g_spu_ibf > 0, 1) && g_spu_dtail > 0 && !g_spu_tlc_slow && !g_yz_lockstep_on &&     \
+    (__builtin_expect(g_spu_ibf > 0 && g_spu_xfer_fast, 1) &&                                              \
      !(ctx)->irq_saved && !(ctx)->resident_task &&                                                        \
      !((ctx)->resident_code[0].image_id | (ctx)->resident_code[1].image_id |                              \
        (ctx)->resident_code[2].image_id | (ctx)->resident_code[3].image_id) &&                            \

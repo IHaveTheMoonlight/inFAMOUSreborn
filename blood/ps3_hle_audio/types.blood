@@ -1,0 +1,367 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Backend, Downmix, Clipping & PLC Configuration Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum AudioBackendKind {
+    HeadlessRing
+    LinuxNative
+    WindowsWasapi
+}
+
+@derive(Copy, Eq)
+pub enum DownmixProfile {
+    Itu71
+    LegacyCellAudio
+}
+
+@derive(Copy, Eq)
+pub enum ClipMode {
+    HardClamp
+    SoftClip
+}
+
+@derive(Copy, Eq)
+pub enum PlcMode {
+    Off
+    ReverseFade
+    PitchLoop
+    BlockRepeat
+}
+
+@derive(Copy, Eq)
+pub struct AudioBackendConfig {
+    pub kind: AudioBackendKind
+    pub sample_rate: u32
+    pub channels: u16
+    pub block_frames: u32
+    pub buffer_frames: u32
+    pub autoconvert: bool
+    pub event_callback: bool
+    pub muted: bool
+}
+
+// ============================================================================
+// cellAudio Port & Event Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct AudioPortParam {
+    pub n_channel: u64
+    pub n_block: u64
+    pub attr: u64
+    pub level: f32
+}
+
+pub fn AudioPortParam.new(n_channel: u64, n_block: u64, attr: u64, level: f32) -> AudioPortParam {
+    AudioPortParam { n_channel, n_block, attr, level }
+}
+
+@derive(Copy, Eq)
+pub struct AudioPortConfig {
+    pub read_index_addr: u32
+    pub status: u32
+    pub n_channel: u64
+    pub n_block: u64
+    pub port_size: u32
+    pub port_addr: u32
+}
+
+@derive(Copy, Eq)
+pub struct NotifyEvent {
+    pub source: u64
+    pub data1: u64
+    pub data2: u64
+    pub data3: u64
+}
+
+pub struct AudioNotifySlot {
+    pub in_use: bool
+    pub queue_id: u32
+    pub key: u64
+    pub capacity: u32
+    pub events: Vec<NotifyEvent>
+    pub dropped_events: u64
+}
+
+pub fn AudioNotifySlot.empty() -> AudioNotifySlot {
+    AudioNotifySlot {
+        in_use: false,
+        queue_id: 0u32,
+        key: 0u64,
+        capacity: 8u32,
+        events: [],
+        dropped_events: 0u64,
+    }
+}
+
+pub struct PlcPortState {
+    pub history: Vec<f32>
+    pub period_len: u64
+    pub replay_pos: u64
+    pub dc_l: f32
+    pub dc_r: f32
+    pub run_blocks: u32
+    pub has_history: bool
+}
+
+pub fn PlcPortState.new() -> PlcPortState {
+    let total = AUDIO_PLC_HIST_BLOCKS * CELL_AUDIO_BLOCK_SAMPLES * 2u64
+    let hist = Vec.with_capacity<f32>(total)
+    for _i in 0u64..total {
+        hist.push(0.0f32)
+    }
+    PlcPortState {
+        history: hist,
+        period_len: 0u64,
+        replay_pos: 0u64,
+        dc_l: 0.0f32,
+        dc_r: 0.0f32,
+        run_blocks: 0u32,
+        has_history: false,
+    }
+}
+
+pub fn PlcPortState.reset(mut plc: PlcPortState) {
+    for i in 0u64..plc.history.len() {
+        plc.history[i] = 0.0f32
+    }
+    plc.period_len = 0u64
+    plc.replay_pos = 0u64
+    plc.dc_l = 0.0f32
+    plc.dc_r = 0.0f32
+    plc.run_blocks = 0u32
+    plc.has_history = false
+}
+
+pub struct AudioPortSlot {
+    pub in_use: bool
+    pub running: bool
+    pub param: AudioPortParam
+    pub current_level: f32
+    pub target_level: f32
+    pub buf_size: u32
+    pub read_index: u64
+    pub write_index: u64
+    pub port_addr: u32
+    pub read_idx_addr: u32
+    pub recent_activity: i32
+    pub stall_run: u32
+    pub warned_unstarted_data: bool
+    pub plc: PlcPortState
+}
+
+pub fn AudioPortSlot.empty() -> AudioPortSlot {
+    AudioPortSlot {
+        in_use: false,
+        running: false,
+        param: AudioPortParam {
+            n_channel: 0u64,
+            n_block: 0u64,
+            attr: 0u64,
+            level: 1.0f32,
+        },
+        current_level: 1.0f32,
+        target_level: 1.0f32,
+        buf_size: 0u32,
+        read_index: 0u64,
+        write_index: 0u64,
+        port_addr: 0u32,
+        read_idx_addr: 0u32,
+        recent_activity: 0i32,
+        stall_run: 0u32,
+        warned_unstarted_data: false,
+        plc: PlcPortState.new(),
+    }
+}
+
+pub fn AudioPortSlot.reset(mut slot: AudioPortSlot) {
+    slot.in_use = false
+    slot.running = false
+    slot.param = AudioPortParam {
+        n_channel: 0u64,
+        n_block: 0u64,
+        attr: 0u64,
+        level: 1.0f32,
+    }
+    slot.current_level = 1.0f32
+    slot.target_level = 1.0f32
+    slot.buf_size = 0u32
+    slot.read_index = 0u64
+    slot.write_index = 0u64
+    slot.port_addr = 0u32
+    slot.read_idx_addr = 0u32
+    slot.recent_activity = 0i32
+    slot.stall_run = 0u32
+    slot.warned_unstarted_data = false
+    slot.plc.reset()
+}
+
+// ============================================================================
+// Host Interleaved Stereo Float32 Ring Buffer
+// ============================================================================
+
+pub struct AudioRingBuffer {
+    pub data: Vec<f32>
+    pub capacity_frames: u64
+    pub read_pos: u64
+    pub write_pos: u64
+    pub count_frames: u64
+    pub total_written: u64
+    pub total_read: u64
+    pub dropped_frames: u64
+    pub drop_oldest_on_overflow: bool
+}
+
+// ============================================================================
+// WSOLA Queue-Driven Time Stretcher State (from cellAudio.c v148)
+// ============================================================================
+
+pub struct WsolaStretchState {
+    pub enabled: bool
+    pub max_ratio: f32
+    pub lo_frames: u64
+    pub min_frames: u64
+    pub input: Vec<f32>
+    pub base_frame: i64
+    pub len_frames: u64
+    pub tail_frame: i64
+    pub out_block: Vec<f32>
+    pub out_count: u64
+    pub steps: u64
+    pub stretched_steps: u64
+    pub added_frames: u64
+    pub ratio_sum: f64
+    pub ratio_max: f32
+}
+
+// ============================================================================
+// Runtime Statistics & Top-Level AudioRuntime
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct AudioStats {
+    pub blocks_mixed: u64
+    pub silent_blocks: u64
+    pub clipped_samples: u64
+    pub late_gaps: u64
+    pub stalled_blocks: u64
+    pub stall_giveups: u64
+    pub plc_conceals: u64
+    pub plc_fadeins: u64
+    pub underrun_pads: u64
+    pub device_drops: u64
+}
+
+pub fn AudioStats.zero() -> AudioStats {
+    AudioStats {
+        blocks_mixed: 0u64,
+        silent_blocks: 0u64,
+        clipped_samples: 0u64,
+        late_gaps: 0u64,
+        stalled_blocks: 0u64,
+        stall_giveups: 0u64,
+        plc_conceals: 0u64,
+        plc_fadeins: 0u64,
+        underrun_pads: 0u64,
+        device_drops: 0u64,
+    }
+}
+
+pub struct AudioRuntime {
+    pub initialized: bool
+    pub backend: AudioBackendConfig
+    pub ports: Vec<AudioPortSlot>
+    pub notify_queues: Vec<AudioNotifySlot>
+    pub next_notify_key: u64
+    pub next_notify_qid: u32
+    pub start_us: u64
+    pub mix_buffer: Vec<f32>
+    pub ring: AudioRingBuffer
+    pub downmix_profile: DownmixProfile
+    pub clip_mode: ClipMode
+    pub plc_mode: PlcMode
+    pub sentinel_enabled: bool
+    pub clear_on_consume: bool
+    pub lag_blocks: u64
+    pub stall_max: u32
+    pub personal_device: [i32; 8]
+    pub stretch: WsolaStretchState
+    pub stats: AudioStats
+    pub giveup_count_window: u32
+}
+
+// ============================================================================
+// cellMic Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct MicDeviceAttr {
+    pub sample_rate: u32
+    pub channels: u32
+    pub reserved: [u32; 4]
+}
+
+pub struct MicDeviceSlot {
+    pub attached: bool
+    pub open: bool
+    pub started: bool
+    pub sample_rate: u32
+    pub channels: u32
+    pub dev_type: i32
+    pub signal_state: i32
+    pub signal_attr: [u32; 8]
+    pub guid: u64
+    pub capture_buf: Vec<u8>
+    pub capture_pos: u64
+}
+
+pub struct MicState {
+    pub initialized: bool
+    pub devices: Vec<MicDeviceSlot>
+    pub notify_callback_addr: u32
+    pub notify_callback_arg: u32
+}
+
+// ============================================================================
+// cellVoice Types
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct VoiceInitParam {
+    pub app_type: i32
+    pub reserved: i32
+    pub version: u32
+    pub reserved2: [u32; 4]
+}
+
+@derive(Copy, Eq)
+pub struct VoicePortParam {
+    pub port_type: u32
+    pub threshold: u32
+    pub bits_rate: u32
+    pub sample_rate: u32
+    pub volume: u32
+    pub reserved: [u32; 4]
+}
+
+pub struct VoicePort {
+    pub in_use: bool
+    pub param: VoicePortParam
+    pub muted: bool
+    pub gain: f32
+    pub connected_ports: Vec<u32>
+}
+
+pub struct VoiceState {
+    pub initialized: bool
+    pub started: bool
+    pub init_param: VoiceInitParam
+    pub ports: Vec<VoicePort>
+    pub notify_event_mask: u32
+    pub callback_addr: u32
+    pub callback_arg: u32
+    pub discarded_bytes: u64
+}

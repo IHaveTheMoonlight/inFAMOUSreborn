@@ -1,0 +1,207 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// PS3 SPURS / Task / JobQueue / Daisy / Fiber / Sync / Sync2 Constants
+// Pure Blood v0.0.21 port of ps3recomp/libs/spurs, libs/sync, and fw_spu
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Error bases & codes
+// ----------------------------------------------------------------------------
+pub const CELL_ERROR_BASE_SPURS_JQ: u32 = 0x80410A00u32
+pub const CELL_ERROR_BASE_DAISY: u32 = 0x80410B00u32
+
+// cellSpurs core error codes (0x804107xx)
+pub const CELL_SPURS_CORE_ERROR_AGAIN: i32 = -2143222015i32
+pub const CELL_SPURS_CORE_ERROR_INVAL: i32 = -2143222014i32
+pub const CELL_SPURS_CORE_ERROR_NOSYS: i32 = -2143222013i32
+pub const CELL_SPURS_CORE_ERROR_NOMEM: i32 = -2143222012i32
+pub const CELL_SPURS_CORE_ERROR_SRCH: i32 = -2143222011i32
+pub const CELL_SPURS_CORE_ERROR_NOENT: i32 = -2143222010i32
+pub const CELL_SPURS_CORE_ERROR_PERM: i32 = -2143222007i32
+pub const CELL_SPURS_CORE_ERROR_BUSY: i32 = -2143222006i32
+pub const CELL_SPURS_CORE_ERROR_STAT: i32 = -2143222001i32
+pub const CELL_SPURS_CORE_ERROR_ALIGN: i32 = -2143222000i32
+pub const CELL_SPURS_CORE_ERROR_NULL_POINTER: i32 = -2143221999i32
+
+// cellSpurs task error codes (0x8041072x..0x8041073x)
+pub const CELL_SPURS_TASK_ERROR_AGAIN: i32 = -2143221983i32
+pub const CELL_SPURS_TASK_ERROR_INVAL: i32 = -2143221982i32
+pub const CELL_SPURS_TASK_ERROR_NOSYS: i32 = -2143221981i32
+pub const CELL_SPURS_TASK_ERROR_NOMEM: i32 = -2143221980i32
+pub const CELL_SPURS_TASK_ERROR_SRCH: i32 = -2143221979i32
+pub const CELL_SPURS_TASK_ERROR_NOENT: i32 = -2143221978i32
+pub const CELL_SPURS_TASK_ERROR_PERM: i32 = -2143221975i32
+pub const CELL_SPURS_TASK_ERROR_BUSY: i32 = -2143221974i32
+pub const CELL_SPURS_TASK_ERROR_STAT: i32 = -2143221969i32
+pub const CELL_SPURS_TASK_ERROR_ALIGN: i32 = -2143221968i32
+pub const CELL_SPURS_TASK_ERROR_NULL_POINTER: i32 = -2143221967i32
+pub const CELL_SPURS_TASK_ERROR_FAULT: i32 = -2143221966i32
+
+// Policy module lifecycle errors (0x804108xx)
+pub const SPURS_PM_ERR_INVAL: i32 = -2143221758i32
+pub const SPURS_PM_ERR_SRCH: i32 = -2143221755i32
+pub const SPURS_PM_ERR_BUSY: i32 = -2143221750i32
+pub const SPURS_PM_ERR_STAT: i32 = -2143221745i32
+pub const SPURS_PM_ERR_NULL: i32 = -2143221743i32
+
+// cellSpursJq error codes (0x80410Axx)
+pub const CELL_SPURS_JQ_ERROR_NOT_INITIALIZED: i32 = -2143221247i32
+pub const CELL_SPURS_JQ_ERROR_ALREADY_INITIALIZED: i32 = -2143221246i32
+pub const CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT: i32 = -2143221245i32
+pub const CELL_SPURS_JQ_ERROR_OUT_OF_MEMORY: i32 = -2143221244i32
+pub const CELL_SPURS_JQ_ERROR_BUSY: i32 = -2143221243i32
+pub const CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND: i32 = -2143221242i32
+pub const CELL_SPURS_JQ_ERROR_QUEUE_FULL: i32 = -2143221241i32
+pub const CELL_SPURS_JQ_ERROR_QUEUE_EMPTY: i32 = -2143221240i32
+pub const CELL_SPURS_JQ_ERROR_AGAIN: i32 = -2143221239i32
+pub const CELL_SPURS_JQ_ERROR_ABORT: i32 = -2143221238i32
+
+// cellDaisy error codes (0x80410Bxx)
+pub const CELL_DAISY_ERROR_NOT_INITIALIZED: i32 = -2143220991i32
+pub const CELL_DAISY_ERROR_ALREADY_INITIALIZED: i32 = -2143220990i32
+pub const CELL_DAISY_ERROR_INVALID_ARGUMENT: i32 = -2143220989i32
+pub const CELL_DAISY_ERROR_OUT_OF_MEMORY: i32 = -2143220988i32
+pub const CELL_DAISY_ERROR_QUEUE_FULL: i32 = -2143220987i32
+pub const CELL_DAISY_ERROR_QUEUE_EMPTY: i32 = -2143220986i32
+pub const CELL_DAISY_ERROR_BUSY: i32 = -2143220985i32
+
+// cellFiber error codes (0x804108xx)
+pub const CELL_FIBER_ERROR_AGAIN: i32 = -2143221759i32
+pub const CELL_FIBER_ERROR_INVAL: i32 = -2143221758i32
+pub const CELL_FIBER_ERROR_NOMEM: i32 = -2143221757i32
+pub const CELL_FIBER_ERROR_DEADLK: i32 = -2143221756i32
+pub const CELL_FIBER_ERROR_PERM: i32 = -2143221755i32
+pub const CELL_FIBER_ERROR_BUSY: i32 = -2143221754i32
+pub const CELL_FIBER_ERROR_ABORT: i32 = -2143221753i32
+pub const CELL_FIBER_ERROR_STAT: i32 = -2143221752i32
+pub const CELL_FIBER_ERROR_ALIGN: i32 = -2143221751i32
+pub const CELL_FIBER_ERROR_NULL_POINTER: i32 = -2143221750i32
+
+// cellSync error codes (0x804101xx)
+pub const CELL_SYNC_ERROR_AGAIN: i32 = -2143223551i32
+pub const CELL_SYNC_ERROR_INVAL: i32 = -2143223550i32
+pub const CELL_SYNC_ERROR_NOSYS: i32 = -2143223549i32
+pub const CELL_SYNC_ERROR_NOMEM: i32 = -2143223548i32
+pub const CELL_SYNC_ERROR_SRCH: i32 = -2143223547i32
+pub const CELL_SYNC_ERROR_NOENT: i32 = -2143223546i32
+pub const CELL_SYNC_ERROR_PERM: i32 = -2143223543i32
+pub const CELL_SYNC_ERROR_BUSY: i32 = -2143223542i32
+pub const CELL_SYNC_ERROR_STAT: i32 = -2143223537i32
+pub const CELL_SYNC_ERROR_ALIGN: i32 = -2143223536i32
+pub const CELL_SYNC_ERROR_NULL_POINTER: i32 = -2143223535i32
+pub const CELL_SYNC_ERROR_OVERFLOW: i32 = -2143223534i32
+pub const CELL_SYNC_ERROR_EMPTY: i32 = -2143223533i32
+
+// cellSync2 error codes (0x8041014x..0x8041015x)
+pub const CELL_SYNC2_ERROR_AGAIN: i32 = -2143223487i32
+pub const CELL_SYNC2_ERROR_INVAL: i32 = -2143223486i32
+pub const CELL_SYNC2_ERROR_NOMEM: i32 = -2143223484i32
+pub const CELL_SYNC2_ERROR_BUSY: i32 = -2143223478i32
+pub const CELL_SYNC2_ERROR_STAT: i32 = -2143223473i32
+pub const CELL_SYNC2_ERROR_NULL_POINTER: i32 = -2143223471i32
+pub const CELL_SYNC2_ERROR_TIMEDOUT: i32 = -2143223470i32
+pub const CELL_SYNC2_ERROR_NOT_INITIALIZED: i32 = -2143223469i32
+pub const CELL_SYNC2_ERROR_OVERFLOW: i32 = -2143223468i32
+pub const CELL_SYNC2_ERROR_EMPTY: i32 = -2143223467i32
+
+// ----------------------------------------------------------------------------
+// Limits
+// ----------------------------------------------------------------------------
+pub const CELL_SPURS_MAX_SPU: u64 = 8u64
+pub const CELL_SPURS_MAX_WORKLOAD: u64 = 16u64
+pub const CELL_SPURS_MAX_TASK: u64 = 128u64
+pub const CELL_SPURS_MAX_TASKSET: u64 = 16u64
+pub const CELL_SPURS_MAX_PRIORITY: u32 = 16u32
+pub const CELL_SPURS_MAX_INST: u64 = 4u64
+pub const CELL_SPURS_MAX_EVENT_QUEUES: u64 = 8u64
+pub const CELL_SPURS_MAX_EVENT_FLAGS: u64 = 64u64
+pub const CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS: u64 = 16u64
+
+pub const CELL_SPURS_EVENT_FLAG_CLEAR_AUTO: u32 = 0u32
+pub const CELL_SPURS_EVENT_FLAG_CLEAR_MANUAL: u32 = 1u32
+pub const CELL_SPURS_EVENT_FLAG_OR: u32 = 0u32
+pub const CELL_SPURS_EVENT_FLAG_AND: u32 = 1u32
+pub const CELL_SPURS_EVENT_FLAG_SPU2SPU: u32 = 0u32
+pub const CELL_SPURS_EVENT_FLAG_SPU2PPU: u32 = 1u32
+pub const CELL_SPURS_EVENT_FLAG_PPU2SPU: u32 = 2u32
+pub const CELL_SPURS_EVENT_FLAG_ANY2ANY: u32 = 3u32
+
+pub const CELL_SPURS_WORKLOAD_ATTR_RESET_ON_DETACH: u32 = 0x0001u32
+
+// Workload lifecycle states
+pub const WKL_ST_NONE: u8 = 0u8
+pub const WKL_ST_PREPARING: u8 = 1u8
+pub const WKL_ST_RUNNABLE: u8 = 2u8
+pub const WKL_ST_SHUTTING_DOWN: u8 = 3u8
+pub const WKL_ST_REMOVABLE: u8 = 4u8
+
+// ----------------------------------------------------------------------------
+// Guest BE CellSpurs instance layout (4096 bytes)
+// ----------------------------------------------------------------------------
+pub const SPURS_WKL_READY1: u32 = 0x00u32
+pub const SPURS_WKL_IDLE2: u32 = 0x10u32
+pub const SPURS_WKL_CURCONT: u32 = 0x20u32
+pub const SPURS_WKL_MINCONT: u32 = 0x40u32
+pub const SPURS_WKL_MAXCONT: u32 = 0x50u32
+pub const SPURS_WKL_FLAG: u32 = 0x60u32
+pub const SPURS_WKL_SIGNAL1: u32 = 0x70u32
+pub const SPURS_NSPUS: u32 = 0x76u32
+pub const SPURS_WKL_STATE1: u32 = 0x80u32
+pub const SPURS_WKL_STATUS1: u32 = 0x90u32
+pub const SPURS_WKL_EVENT1: u32 = 0xA0u32
+pub const SPURS_WKL_ENABLED: u32 = 0xB0u32
+pub const SPURS_SYSSRV_MSG: u32 = 0xBDu32
+pub const SPURS_WKL_INFO1: u32 = 0xB00u32
+pub const SPURS_WKL_INFO_SZ: u32 = 0x20u32
+pub const SPURS_INST_SIZE: u32 = 0x1000u32
+
+// CellSpursAttribute guest layout (our HLE attribute block)
+pub const SPURS_ATTR_NSPUS: u32 = 0x00u32
+pub const SPURS_ATTR_SPU_PRIO: u32 = 0x04u32
+pub const SPURS_ATTR_PREFIX: u32 = 0x24u32
+pub const SPURS_ATTR_PREFIX_SIZE: u32 = 0x34u32
+pub const SPURS_ATTR_FLAGS: u32 = 0x38u32
+pub const SPURS_ATTR_CONTAINER: u32 = 0x3Cu32
+pub const SPURS_ATTR_GROUP_TYPE: u32 = 0x40u32
+pub const SPURS_ATTR_SPU_PRINTF: u32 = 0x44u32
+pub const SPURS_ATTR_SIZE: u32 = 0x80u32
+
+// Real BE CellSpursWorkloadAttribute offsets
+pub const WKATTR_REVISION: u32 = 0x00u32
+pub const WKATTR_SDKVERSION: u32 = 0x04u32
+pub const WKATTR_PM: u32 = 0x08u32
+pub const WKATTR_SIZE: u32 = 0x0Cu32
+pub const WKATTR_DATA: u32 = 0x10u32
+pub const WKATTR_PRIORITY: u32 = 0x18u32
+pub const WKATTR_MIN_CONT: u32 = 0x20u32
+pub const WKATTR_MAX_CONT: u32 = 0x24u32
+pub const WKATTR_NAME_CLASS: u32 = 0x28u32
+pub const WKATTR_NAME_INST: u32 = 0x2Cu32
+pub const WKATTR_HOOK: u32 = 0x30u32
+pub const WKATTR_HOOK_ARG: u32 = 0x34u32
+
+// Real BE CellSpursEventFlag layout (128 bytes, 128-byte aligned)
+pub const EF_EVENTS: u32 = 0x00u32
+pub const EF_SPU_PENDING_RECV: u32 = 0x02u32
+pub const EF_PPU_WAIT_MASK: u32 = 0x04u32
+pub const EF_PPU_WAIT_SLOTMODE: u32 = 0x06u32
+pub const EF_PPU_PENDING_RECV: u32 = 0x07u32
+pub const EF_SPU_USED_SLOTS: u32 = 0x08u32
+pub const EF_SPU_WAIT_MODE: u32 = 0x0Au32
+pub const EF_SPU_PORT: u32 = 0x0Cu32
+pub const EF_IS_IWL: u32 = 0x0Du32
+pub const EF_DIRECTION: u32 = 0x0Eu32
+pub const EF_CLEAR_MODE: u32 = 0x0Fu32
+pub const EF_SPU_WAIT_MASK_ARR: u32 = 0x10u32
+pub const EF_PENDING_RECV_EVT: u32 = 0x30u32
+pub const EF_WAITING_TASK_ID: u32 = 0x50u32
+pub const EF_WAITING_WKL_ID: u32 = 0x60u32
+pub const EF_ADDR: u32 = 0x70u32
+pub const EF_EVENT_PORT_ID: u32 = 0x78u32
+pub const EF_EVENT_QUEUE_ID: u32 = 0x7Cu32
+pub const EF_GUEST_SIZE: u32 = 0x80u32

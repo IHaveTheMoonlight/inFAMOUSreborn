@@ -112,6 +112,7 @@ list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/tests/|/runtime/ppu/|/runtime/host/|
 add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
+    runtime/platform/blood_hybrid.c
 )
 
 target_include_directories(ps3recomp_runtime PUBLIC

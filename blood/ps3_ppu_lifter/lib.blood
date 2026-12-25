@@ -1,0 +1,41 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// Pure Blood PowerPC64 (PPU) Static Recompiler Toolchain
+// Modules:
+//   - disasm.blood       : Complete PPC64 + VMX/AltiVec decoder & disassembler
+//   - sce_elf.blood      : SCE/SELF parser, fSELF unwrapper, ELF64/PRX parser
+//   - analyzer.blood     : Function discovery, import stubs, jump-table recovery
+//   - cfg_regcache.blood : Basic-block CFG, liveness, regcache & memlean passes
+//   - blood_codegen.blood: Native Blood v0.0.21 code generator & dispatch router
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+pub fn toolchain_name() -> str {
+    "ps3_ppu_lifter (pure Blood v0.0.21)"
+}
+
+pub struct ToolchainSummary {
+    pub function_count: u64
+    pub import_stub_count: u64
+    pub jump_table_count: u64
+    pub opd_seed_count: u64
+    pub exec_insn_count: u64
+    pub module_toc: u32
+    pub entry_code: u32
+}
+
+pub fn summarize_analysis(a: ElfAnalysis) -> ToolchainSummary {
+    ToolchainSummary {
+        function_count: a.functions.len(),
+        import_stub_count: a.import_stubs.len(),
+        jump_table_count: a.jump_tables.len(),
+        opd_seed_count: a.opd_seed_count,
+        exec_insn_count: a.exec_insn_count,
+        module_toc: a.elf.module_toc,
+        entry_code: a.elf.entry_code,
+    }
+}

@@ -40,6 +40,8 @@ __declspec(selectany) volatile uint32_t g_pad_lightbar_rgb = 0;
     X(SDL_SetGamepadPlayerIndex) X(SDL_GetGamepadConnectionState) X(SDL_GetGamepadTypeForID)
 #define SDL_DECL(n) static __typeof__(n)* p_##n;
 SDLFN(SDL_DECL)
+static __typeof__(SDL_GetGamepadVendor)* p_SDL_GetGamepadVendor;
+static __typeof__(SDL_GetGamepadProduct)* p_SDL_GetGamepadProduct;
 
 #define MAXPADS 4
 
@@ -117,15 +119,29 @@ static int start(void)
     }
 #define SDL_LOAD(n) p_##n = (__typeof__(n)*)(void*)GetProcAddress(h, #n); if (!p_##n) { printf("[cellPad] SDL3.dll has no %s (too old?) -- XInput only\n", #n); fflush(stdout); return 0; }
     SDLFN(SDL_LOAD)
+    p_SDL_GetGamepadVendor = (__typeof__(SDL_GetGamepadVendor)*)(void*)GetProcAddress(h, "SDL_GetGamepadVendor");
+    p_SDL_GetGamepadProduct = (__typeof__(SDL_GetGamepadProduct)*)(void*)GetProcAddress(h, "SDL_GetGamepadProduct");
+
+    /* Ensure COM is initialized on the poll thread (DirectInput / HID enumeration on Windows & Wine). */
+    {
+        HMODULE ole = LoadLibraryA("ole32.dll");
+        if (ole) {
+            typedef HRESULT (WINAPI *CoInitExFn)(LPVOID, DWORD);
+            CoInitExFn fn = (CoInitExFn)(void*)GetProcAddress(ole, "CoInitializeEx");
+            if (fn) (void)fn(NULL, 0x0 /* COINIT_MULTITHREADED */);
+        }
+    }
 
     /* only the drivers XInput does not cover */
     p_SDL_SetHint(SDL_HINT_XINPUT_ENABLED, "0");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "0");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_GAMEINPUT, "0");
+    p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
+    p_SDL_SetHint("SDL_JOYSTICK_ENHANCED_REPORTS", "1");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, s_steam ? "1" : "0");
     p_SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!p_SDL_Init(SDL_INIT_GAMEPAD)) {
@@ -172,7 +188,11 @@ static void read_pad(SDL_Gamepad* g, PadSdlPad* o)
     /* back paddles / grips (DualSense Edge, Steam Controller): the stick clicks, which are awkward there */
     B(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, CELL_PAD_CTRL_L3) B(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, CELL_PAD_CTRL_R3)
 #undef B
-    if (s_touchpad && p_SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_TOUCHPAD)) b |= CELL_PAD_CTRL_SELECT;
+    const int tp = s_touchpad && p_SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_TOUCHPAD);
+    if (tp) b |= CELL_PAD_CTRL_SELECT;
+    o->touchpad_pressed = (uint8_t)(tp ? 1 : 0);
+    o->vendor_id = p_SDL_GetGamepadVendor ? (uint16_t)p_SDL_GetGamepadVendor(g) : 0;
+    o->product_id = p_SDL_GetGamepadProduct ? (uint16_t)p_SDL_GetGamepadProduct(g) : 0;
     const Sint16 lt = p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), rt = p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
     o->l2 = (uint8_t)(lt <= 0 ? 0 : (lt * 255 + 16383) / 32767);
     o->r2 = (uint8_t)(rt <= 0 ? 0 : (rt * 255 + 16383) / 32767);
@@ -182,6 +202,16 @@ static void read_pad(SDL_Gamepad* g, PadSdlPad* o)
     stick(p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTX), p_SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHTY), &o->rx, &o->ry);
     o->buttons = b;
     o->connected = 1;
+    {
+        static int s_logged_input = 0;
+        if (!s_logged_input && (b || o->lx < 80 || o->lx > 176 || o->ly < 80 || o->ly > 176)) {
+            s_logged_input = 1;
+            const char* nm = p_SDL_GetGamepadName(g);
+            printf("[cellPad] SDL3: live input active on %s (btn=0x%04X L=(%u,%u) R=(%u,%u))\n",
+                   nm ? nm : "gamepad", (unsigned)b, o->lx, o->ly, o->rx, o->ry);
+            fflush(stdout);
+        }
+    }
 }
 
 static void close_pad(int i)

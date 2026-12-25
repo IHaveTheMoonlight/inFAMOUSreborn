@@ -1,0 +1,1112 @@
+namespace infamous_app
+
+// ============================================================================
+// Pure-Blood inFamous Launcher Window (Options + Blood Modules Switcher + Play)
+// Opened when launching inFamous from the Start Menu or with no arguments.
+// Loads/saves settings.ini and blood_modules.ini, displays official PIC1.PNG
+// decoded in Pure Blood via ps3_hle_codec, and lets the user toggle EVERY
+// subsystem individually between Pure Blood and Legacy C++.
+// ============================================================================
+
+const SDL_EVENT_MOUSE_MOTION: u32 = 0x400u32
+const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401u32
+const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403u32
+const SDL_EVENT_GAMEPAD_AXIS_MOTION: u32 = 0x650u32
+const SDL_EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x651u32
+const SDL_EVENT_GAMEPAD_ADDED: u32 = 0x653u32
+const SDL_EVENT_GAMEPAD_REMOVED: u32 = 0x654u32
+const SDL_GAMEPAD_BTN_SOUTH: u8 = 0u8
+const SDL_GAMEPAD_BTN_EAST: u8 = 1u8
+const SDL_GAMEPAD_BTN_WEST: u8 = 2u8
+const SDL_GAMEPAD_BTN_NORTH: u8 = 3u8
+const SDL_GAMEPAD_BTN_START: u8 = 6u8
+const SDL_GAMEPAD_BTN_L1: u8 = 9u8
+const SDL_GAMEPAD_BTN_R1: u8 = 10u8
+const SDL_GAMEPAD_BTN_DPAD_UP: u8 = 11u8
+const SDL_GAMEPAD_BTN_DPAD_DOWN: u8 = 12u8
+const SDL_GAMEPAD_BTN_DPAD_LEFT: u8 = 13u8
+const SDL_GAMEPAD_BTN_DPAD_RIGHT: u8 = 14u8
+const SDL_GAMEPAD_AXIS_LEFTX: u8 = 0u8
+const SDL_GAMEPAD_AXIS_LEFTY: u8 = 1u8
+const SDL_SCANCODE_F: u32 = 9u32
+const SDL_SCANCODE_RETURN: u32 = 40u32
+const SDL_SCANCODE_TAB: u32 = 43u32
+const SDL_SCANCODE_RIGHT: u32 = 79u32
+const SDL_SCANCODE_LEFT: u32 = 80u32
+const SDL_SCANCODE_DOWN: u32 = 81u32
+const SDL_SCANCODE_UP: u32 = 82u32
+const SDL_SCANCODE_KP_ENTER: u32 = 88u32
+
+pub struct LauncherRow {
+    pub key: str
+    pub label: str
+    pub hint: str
+    pub vals: Vec<str>
+    pub names: Vec<str>
+    pub default_idx: u64
+    pub cur_idx: u64
+    pub group: u32
+}
+
+pub struct LauncherSettings {
+    pub fullscreen: bool
+    pub res_scale: f32
+    pub vsync: bool
+    pub fps_cap: u32
+    pub shadows: bool
+    pub depth_blur: bool
+    pub tex_aniso: i32
+    pub tex_mips: bool
+    pub kbm_glyphs: u32
+    pub pad_mouse_speed: u32
+    pub lang: str
+    pub show_fps: bool
+    pub hud_telem: bool
+    pub ps3_telem: bool
+    pub perf_profile: str
+    pub mangohud: bool
+    pub audio_mute: bool
+    pub rsx_rwatch: bool
+    pub tex_rwatch: bool
+    pub rsx_icache: bool
+    pub spu_tsc_clock: bool
+    pub elf_path: str
+}
+
+pub enum LauncherOutcome {
+    Play(LauncherSettings, BloodModuleConfig)
+    Quit
+}
+
+pub fn LauncherSettings.defaults(elf_path: str) -> LauncherSettings {
+    LauncherSettings {
+        fullscreen: false,
+        res_scale: 1.0f32,
+        vsync: false,
+        fps_cap: 0u32,
+        shadows: true,
+        depth_blur: true,
+        tex_aniso: -1i32,
+        tex_mips: true,
+        kbm_glyphs: 1u32,
+        pad_mouse_speed: 450u32,
+        lang: "english",
+        show_fps: true,
+        hud_telem: false,
+        ps3_telem: false,
+        perf_profile: "auto",
+        mangohud: false,
+        audio_mute: false,
+        rsx_rwatch: true,
+        tex_rwatch: true,
+        rsx_icache: true,
+        spu_tsc_clock: true,
+        elf_path: elf_path.clone(),
+    }
+}
+
+pub fn build_launcher_rows() -> Vec<LauncherRow> {
+    let rows: Vec<LauncherRow> = []
+    rows.push(LauncherRow {
+        key: "EXEC_MODE",
+        label: "Runtime Mode",
+        hint: "Hybrid runs playable game + live Blood modules; Pure Blood runs experimental standalone.",
+        vals: ["hybrid", "blood_only"],
+        names: ["Hybrid (Playable)", "Pure Blood (Exp)"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "PERF_PROFILE",
+        label: "CPU Scheduler Profile",
+        hint: "Cross-vendor AMD/Intel SPURS tuning: Auto adapts to core count; Max Perf spins for lowest latency.",
+        vals: ["auto", "max", "lean"],
+        names: ["Auto (Cross-Vendor)", "Max Performance", "Low-Core / Laptop"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "SHOW_FPS",
+        label: "FPS & Telemetry HUD",
+        hint: "Show live FPS + Native Blood badge in-game (F1 toggles); Full adds frame-time telemetry logs.",
+        vals: ["1", "2", "0"],
+        names: ["Compact FPS + Blood", "Full Telemetry", "Off"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "PS3_TELEM",
+        label: "Perf Telemetry Logs",
+        hint: "Writes PS3_TELEM=1 SPURS/DMA/frame timing logs (minor overhead; Off for max FPS).",
+        vals: ["0", "1"],
+        names: ["Off (Max FPS)", "On (PS3_TELEM)"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "MANGOHUD",
+        label: "MangoHud Telemetry",
+        hint: "Optional full GPU/CPU/frametime MangoHud overlay on Linux.",
+        vals: ["0", "1"],
+        names: ["Off", "On (MangoHud)"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "FULLSCREEN",
+        label: "Display Mode",
+        hint: "Windowed or full-screen display (F11 toggles in-game).",
+        vals: ["0", "1"],
+        names: ["Windowed", "Fullscreen"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "RES_SCALE",
+        label: "Resolution Scale",
+        hint: "Internal render scale relative to 1280x720.",
+        vals: ["0.5", "0.75", "1", "1.5", "2"],
+        names: ["50% (360p)", "75% (540p)", "100% (720p)", "150% (1080p)", "200% (1440p)"],
+        default_idx: 2u64,
+        cur_idx: 2u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "PRESENT_VSYNC",
+        label: "V-Sync",
+        hint: "Synchronise frames with monitor refresh rate (Off = Unlimited FPS).",
+        vals: ["0", "1"],
+        names: ["Off (Unlimited)", "On"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "UI_FPS_CAP",
+        label: "Frame Rate Limit",
+        hint: "Unlimited runs uncapped; press F or click FPS LIMIT below to cycle 0/240/144/120/60.",
+        vals: ["0", "240", "165", "144", "120", "60", "50", "45", "40", "30"],
+        names: ["Unlimited", "240 FPS", "165 FPS", "144 FPS", "120 FPS", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "RSX_RWATCH",
+        label: "RSX Page Write-Watch",
+        hint: "Zero-overhead static index/shader write-watch for maximum FPS & zero stutters.",
+        vals: ["1", "0"],
+        names: ["On (Fastest)", "Off (Compat)"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "TEX_RWATCH",
+        label: "TEX Static Write-Watch",
+        hint: "Zero-checksum static DXT texture write-watch (TEX_RWATCH=1; fastest, zero visual loss).",
+        vals: ["1", "0"],
+        names: ["On (Static DXT)", "Off (Compat)"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "RSX_ICACHE",
+        label: "RSX Static Index Cache",
+        hint: "2-bank ping-pong GPU static index buffer cache (RSX_ICACHE=1; zero visual loss).",
+        vals: ["1", "0"],
+        names: ["On (2-Bank GPU)", "Off (Compat)"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "SPU_TSC_CLOCK",
+        label: "SPU TSC Fast Clock",
+        hint: "Uses invariant RDTSC for SPU decrementer clock (SPU_TSC_CLOCK=1, 0 syscalls).",
+        vals: ["1", "0"],
+        names: ["On (Invariant TSC)", "Off (QPC Fallback)"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 0u32,
+    })
+    rows.push(LauncherRow {
+        key: "SHADOWS",
+        label: "Shadows",
+        hint: "Dynamic shadow map pass (full high-quality shadows).",
+        vals: ["1", "0"],
+        names: ["On (High Quality)", "Off"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 1u32,
+    })
+    rows.push(LauncherRow {
+        key: "DEPTH_BLUR",
+        label: "Depth Blur / DoF",
+        hint: "PS3 post-processing depth-of-field blur pass.",
+        vals: ["1", "0"],
+        names: ["On (High Quality)", "Off"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 1u32,
+    })
+    rows.push(LauncherRow {
+        key: "TEX_ANISO",
+        label: "Texture Filter",
+        hint: "Anisotropic texture filtering level.",
+        vals: ["-1", "0", "4", "8", "16"],
+        names: ["Game Default", "Bilinear", "Anisotropic 4x", "Anisotropic 8x", "Anisotropic 16x"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 1u32,
+    })
+    rows.push(LauncherRow {
+        key: "TEX_MIPS",
+        label: "Texture Mipmaps",
+        hint: "Full hardware mipmap chains for crisp distant surfaces (high quality).",
+        vals: ["1", "0"],
+        names: ["On (High Quality)", "Off"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 1u32,
+    })
+    rows.push(LauncherRow {
+        key: "AUDIO_MUTE",
+        label: "Audio Output",
+        hint: "Game audio output (Mute disables sound without dropping audio timing).",
+        vals: ["0", "1"],
+        names: ["On (Full 7.1/Stereo)", "Muted"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 2u32,
+    })
+    rows.push(LauncherRow {
+        key: "KBM_GLYPHS",
+        label: "Button Prompts",
+        hint: "Automatic follows whichever device you used last.",
+        vals: ["1", "0", "2"],
+        names: ["Automatic", "Controller", "Keyboard & Mouse"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 2u32,
+    })
+    rows.push(LauncherRow {
+        key: "PAD_MOUSE_SPEED",
+        label: "Mouse Speed",
+        hint: "Camera mouse sensitivity when using keyboard & mouse.",
+        vals: ["900", "650", "450", "325", "225"],
+        names: ["1 (Slow)", "2", "3 (Default)", "4", "5 (Fast)"],
+        default_idx: 2u64,
+        cur_idx: 2u64,
+        group: 2u32,
+    })
+    rows.push(LauncherRow {
+        key: "PS3_LANG",
+        label: "Language",
+        hint: "Dialogue, subtitles and HUD (BCES00220 EU multi-lang).",
+        vals: ["english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t"],
+        names: ["English (US)", "English (UK)", "French", "German", "Italian", "Spanish", "Dutch", "Polish", "Portuguese", "Russian", "Korean", "Chinese"],
+        default_idx: 0u64,
+        cur_idx: 0u64,
+        group: 3u32,
+    })
+    rows
+}
+
+pub fn load_launcher_ini(mut rows: Vec<LauncherRow>, ini_text: str) {
+    let lines = ini_text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 || line.starts_with(";") || line.starts_with("#") {
+            continue
+        }
+        let eq_opt = (try line.find("=")).ok()
+        let .Some(eq) = eq_opt else { continue }
+        let k = line[0u64..eq].trim()
+        let v = line[eq + 1u64..line.len()].trim()
+        for r in 0u64..rows.len() {
+            if rows[r].key == k {
+                for j in 0u64..rows[r].vals.len() {
+                    if rows[r].vals[j] == v {
+                        rows[r].cur_idx = j
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn format_launcher_ini(rows: [LauncherRow]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("; inFamous recomp settings (written by inFamous Pure-Blood Launcher).\n")
+    for i in 0u64..rows.len() {
+        let k = rows[i].key
+        if k == "EXEC_MODE" || k == "MANGOHUD" {
+            continue
+        }
+        let idx = if rows[i].cur_idx < rows[i].vals.len() { rows[i].cur_idx } else { 0u64 }
+        b.push_str(k)
+        b.push_str("=")
+        b.push_str(rows[i].vals[idx])
+        b.push_str("\n")
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn rows_to_settings(rows: [LauncherRow], elf_path: str) -> LauncherSettings {
+    let s = LauncherSettings.defaults(elf_path)
+    for i in 0u64..rows.len() {
+        let idx = if rows[i].cur_idx < rows[i].vals.len() { rows[i].cur_idx } else { 0u64 }
+        let v = rows[i].vals[idx]
+        if rows[i].key == "FULLSCREEN" {
+            s.fullscreen = v == "1"
+        } else if rows[i].key == "RES_SCALE" {
+            s.res_scale = ((try std.num.parse_f64(v)).ok() ?? 1.0f64).to_f32()
+        } else if rows[i].key == "PRESENT_VSYNC" {
+            s.vsync = v == "1"
+        } else if rows[i].key == "UI_FPS_CAP" {
+            s.fps_cap = ((try std.num.parse_u64(v)).ok() ?? 0u64).to_u32()
+        } else if rows[i].key == "SHOW_FPS" {
+            s.show_fps = v != "0"
+            s.hud_telem = v == "2"
+        } else if rows[i].key == "PS3_TELEM" {
+            s.ps3_telem = v == "1"
+        } else if rows[i].key == "PERF_PROFILE" {
+            s.perf_profile = v.clone()
+        } else if rows[i].key == "MANGOHUD" {
+            s.mangohud = v == "1"
+        } else if rows[i].key == "SHADOWS" {
+            s.shadows = v != "0"
+        } else if rows[i].key == "DEPTH_BLUR" {
+            s.depth_blur = v != "0"
+        } else if rows[i].key == "TEX_ANISO" {
+            s.tex_aniso = ((try std.num.parse_i64(v)).ok() ?? -1i64).to_i32()
+        } else if rows[i].key == "TEX_MIPS" {
+            s.tex_mips = v != "0"
+        } else if rows[i].key == "RSX_RWATCH" {
+            s.rsx_rwatch = v != "0"
+        } else if rows[i].key == "TEX_RWATCH" {
+            s.tex_rwatch = v != "0"
+        } else if rows[i].key == "RSX_ICACHE" {
+            s.rsx_icache = v != "0"
+        } else if rows[i].key == "SPU_TSC_CLOCK" {
+            s.spu_tsc_clock = v != "0"
+        } else if rows[i].key == "AUDIO_MUTE" {
+            s.audio_mute = v == "1"
+        } else if rows[i].key == "KBM_GLYPHS" {
+            s.kbm_glyphs = ((try std.num.parse_u64(v)).ok() ?? 1u64).to_u32()
+        } else if rows[i].key == "PAD_MOUSE_SPEED" {
+            s.pad_mouse_speed = ((try std.num.parse_u64(v)).ok() ?? 450u64).to_u32()
+        } else if rows[i].key == "PS3_LANG" {
+            s.lang = v.clone()
+        }
+    }
+    s
+}
+
+pub fn next_fps_cap_preset(cur: u32) -> u32 {
+    if cur == 0u32 {
+        240u32
+    } else if cur == 240u32 {
+        144u32
+    } else if cur == 144u32 {
+        120u32
+    } else if cur == 120u32 {
+        60u32
+    } else if cur == 60u32 {
+        0u32
+    } else if cur > 240u32 {
+        240u32
+    } else if cur > 144u32 {
+        144u32
+    } else if cur > 120u32 {
+        120u32
+    } else if cur > 60u32 {
+        60u32
+    } else {
+        0u32
+    }
+}
+
+pub fn cycle_fps_cap_row(mut rows: Vec<LauncherRow>) -> u32 {
+    for r in 0u64..rows.len() {
+        if rows[r].key == "UI_FPS_CAP" {
+            let idx = if rows[r].cur_idx < rows[r].vals.len() { rows[r].cur_idx } else { 0u64 }
+            let cur = ((try std.num.parse_u64(rows[r].vals[idx])).ok() ?? 0u64).to_u32()
+            let next = next_fps_cap_preset(cur)
+            let next_s = "$next"
+            for j in 0u64..rows[r].vals.len() {
+                if rows[r].vals[j] == next_s {
+                    rows[r].cur_idx = j
+                    return next
+                }
+            }
+            return cur
+        }
+    }
+    0u32
+}
+
+priv fn current_fps_cap(rows: [LauncherRow]) -> u32 {
+    for r in 0u64..rows.len() {
+        if rows[r].key == "UI_FPS_CAP" {
+            let idx = if rows[r].cur_idx < rows[r].vals.len() { rows[r].cur_idx } else { 0u64 }
+            return ((try std.num.parse_u64(rows[r].vals[idx])).ok() ?? 0u64).to_u32()
+        }
+    }
+    0u32
+}
+
+priv fn sync_rows_to_mod_cfg(rows: [LauncherRow], mut mod_cfg: BloodModuleConfig) {
+    for i in 0u64..rows.len() {
+        let idx = if rows[i].cur_idx < rows[i].vals.len() { rows[i].cur_idx } else { 0u64 }
+        let v = rows[i].vals[idx]
+        if rows[i].key == "EXEC_MODE" {
+            mod_cfg.exec_mode = if v == "blood_only" { .BloodOnly } else { .Hybrid }
+        } else if rows[i].key == "MANGOHUD" {
+            mod_cfg.mangohud = v == "1"
+        }
+    }
+}
+
+priv fn sync_mod_cfg_to_rows(mod_cfg: BloodModuleConfig, mut rows: Vec<LauncherRow>) {
+    for i in 0u64..rows.len() {
+        if rows[i].key == "EXEC_MODE" {
+            rows[i].cur_idx = if mod_cfg.exec_mode is .BloodOnly { 1u64 } else { 0u64 }
+        } else if rows[i].key == "MANGOHUD" {
+            rows[i].cur_idx = if mod_cfg.mangohud { 1u64 } else { 0u64 }
+        }
+    }
+}
+
+priv fn load_pic1_backdrop(target_w: u32, target_h: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG",
+        "PS3_GAME/PIC1.PNG",
+    ]
+    for c in 0u64..candidates.len() {
+        let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(candidates[c])?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(bytes) = bytes_opt else { continue }
+        match ps3_hle_codec.png_decode(bytes.view_of(), 4u32) {
+            .Ok(img) => {
+                let sw = img.header.width
+                let sh = img.header.height
+                if sw == 0u32 || sh == 0u32 { continue }
+                let out = Vec.with_capacity<u8>((target_w * target_h * 4u32).to_u64())
+                for y in 0u32..target_h {
+                    let sy = (y.to_u64() * sh.to_u64()) / target_h.to_u64()
+                    for x in 0u32..target_w {
+                        let sx = (x.to_u64() * sw.to_u64()) / target_w.to_u64()
+                        let si = (sy * sw.to_u64() + sx) * 4u64
+                        let r = if si + 3u64 < img.pixels.len() { img.pixels[si] } else { 10u8 }
+                        let g = if si + 3u64 < img.pixels.len() { img.pixels[si + 1u64] } else { 18u8 }
+                        let b = if si + 3u64 < img.pixels.len() { img.pixels[si + 2u64] } else { 36u8 }
+                        out.push(((r.to_u32() * 26u32) / 100u32).to_u8())
+                        out.push(((g.to_u32() * 30u32) / 100u32).to_u8())
+                        out.push((((b.to_u32() * 38u32) / 100u32) + 10u32).to_u8())
+                        out.push(255u8)
+                    }
+                }
+                return .Some(move out)
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+priv fn hit_rect(mx: i32, my: i32, rx: i32, ry: i32, rw: i32, rh: i32) -> bool {
+    mx >= rx && mx < rx + rw && my >= ry && my < ry + rh
+}
+
+priv fn save_file_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let raw: [u8] = text
+    let v = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { v.push(raw[i]) }
+    try {
+        std.sys.Fs.write(path, v)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome needs { std.sys.Fs, std.sys.Stdio, Sdl3 } {
+    let resolved_elf = if elf_path.len() > 0u64 {
+        elf_path.clone()
+    } else {
+        "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf"
+    }
+    let elf_ok = (try std.sys.Fs.exists(resolved_elf)).ok() ?? false
+    let rows = build_launcher_rows()
+    let mod_cfg = BloodModuleConfig.defaults()
+
+    let ini_path = "settings.ini"
+    let mod_ini_path = "blood_modules.ini"
+    let ini_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ini_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if ini_opt is .Some(txt) {
+        load_launcher_ini(mut rows, txt)
+    }
+    let mod_opt: Option<str> = try { .Some(std.sys.Fs.read_text(mod_ini_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if mod_opt is .Some(mtxt) {
+        mod_cfg.load_ini(mtxt)
+    }
+    sync_mod_cfg_to_rows(mod_cfg, mut rows)
+
+    if !Sdl3.init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD) {
+        if !Sdl3.init(SDL_INIT_VIDEO) {
+            write_stdout("error: SDL_Init(SDL_INIT_VIDEO) failed\n")
+            return .Quit
+        }
+    }
+    defer Sdl3.quit()
+
+    let win_w: u32 = 960u32
+    let win_h: u32 = 680u32
+    let win = Sdl3.create_window(c"inFamous Reborn (Pure Blood) — Launcher", win_w.to_i32(), win_h.to_i32(), 0u64)
+    if win == 0u64 {
+        write_stdout("error: SDL_CreateWindow failed\n")
+        return .Quit
+    }
+    defer Sdl3.destroy_window(win)
+
+    let ren = Sdl3.create_renderer(win, .None)
+    if ren == 0u64 {
+        write_stdout("error: SDL_CreateRenderer failed\n")
+        return .Quit
+    }
+    defer Sdl3.destroy_renderer(ren)
+    let _ = Sdl3.set_render_vsync(ren, 1i32)
+
+    let tex = Sdl3.create_texture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, win_w.to_i32(), win_h.to_i32())
+    if tex == 0u64 {
+        write_stdout("error: SDL_CreateTexture failed\n")
+        return .Quit
+    }
+    defer Sdl3.destroy_texture(tex)
+
+    let fb = ps3_rsx_backend.SoftwareFramebuffer.new(win_w, win_h)
+    let backdrop = load_pic1_backdrop(win_w, win_h)
+
+    // tab 0 = Game Settings, tab 1 = Blood <-> Legacy Module Switcher
+    let active_tab: u32 = 0u32
+    let sel_set: u64 = 0u64
+    let set_scroll: u64 = 0u64
+    let max_vis_set: u64 = 12u64
+    let sel_mod: u64 = 0u64
+    let mod_scroll: u64 = 0u64
+    let max_vis_mods: u64 = 12u64
+    let mouse_x: i32 = -1i32
+    let mouse_y: i32 = -1i32
+    let status_msg: str = if elf_ok { "READY - ENTER PLAY | TAB MODULES | F FPS LIMIT" } else { "WARNING: EBOOT.ELF NOT FOUND" }
+    let dirty = false
+    let ev_buf: [u8; 128] = [0u8; 128]
+    let frames: u64 = 0u64
+    let pad_axis_x: i32 = 0i32
+    let pad_axis_y: i32 = 0i32
+    let pad_count: u32 = 0u32
+
+    // Layout
+    let pad_x: i32 = 40i32
+    let panel_w: i32 = 880i32
+    let tab_y: i32 = 96i32
+    let tab_h: i32 = 32i32
+    let tab0_x: i32 = 40i32
+    let tab0_w: i32 = 240i32
+    let tab1_x: i32 = 288i32
+    let tab1_w: i32 = 340i32
+
+    let list_y: i32 = 132i32
+    let row_h: i32 = 32i32
+    let val_x: i32 = 500i32
+    let val_w: i32 = 400i32
+    let list_h: i32 = 12i32 * row_h + 16i32
+
+    let hint_y: i32 = list_y + list_h + 10i32
+    let btn_y: i32 = 608i32
+    let btn_h: i32 = 48i32
+    let btn_def_x: i32 = 40i32
+    let btn_def_w: i32 = 190i32
+    let btn_save_x: i32 = 244i32
+    let btn_save_w: i32 = 130i32
+    let btn_fps_x: i32 = 388i32
+    let btn_fps_w: i32 = 164i32
+    let btn_quit_x: i32 = 566i32
+    let btn_quit_w: i32 = 124i32
+    let btn_play_x: i32 = 704i32
+    let btn_play_w: i32 = 216i32
+
+    while true {
+        while Sdl3.poll_event(mut ev_buf) {
+            let ev_type = ps3_core.read_le_u32(ev_buf, 0u64)
+            if ev_type == SDL_EVENT_QUIT {
+                return .Quit
+            } else if ev_type == SDL_EVENT_MOUSE_MOTION {
+                mouse_x = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 28u64)).to_i32()
+                mouse_y = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 32u64)).to_i32()
+                if active_tab == 0u32 {
+                    for v in 0u64..max_vis_set {
+                        let r = set_scroll + v
+                        if r >= rows.len() { break }
+                        let ry = list_y + 8i32 + v.to_i32() * row_h
+                        if hit_rect(mouse_x, mouse_y, pad_x + 8i32, ry, panel_w - 16i32, row_h - 2i32) {
+                            sel_set = r
+                        }
+                    }
+                } else {
+                    for v in 0u64..max_vis_mods {
+                        let idx = mod_scroll + v
+                        if idx >= mod_cfg.modules.len() { break }
+                        let ry = list_y + 8i32 + v.to_i32() * row_h
+                        if hit_rect(mouse_x, mouse_y, pad_x + 8i32, ry, panel_w - 16i32, row_h - 2i32) {
+                            sel_mod = idx
+                        }
+                    }
+                }
+            } else if ev_type == SDL_EVENT_MOUSE_WHEEL {
+                let wy = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 28u64))
+                if active_tab == 0u32 && rows.len() > max_vis_set {
+                    if wy < 0.0f32 && set_scroll + max_vis_set < rows.len() { set_scroll += 1u64 }
+                    else if wy > 0.0f32 && set_scroll > 0u64 { set_scroll -= 1u64 }
+                } else if active_tab == 1u32 && mod_cfg.modules.len() > max_vis_mods {
+                    if wy < 0.0f32 && mod_scroll + max_vis_mods < mod_cfg.modules.len() { mod_scroll += 1u64 }
+                    else if wy > 0.0f32 && mod_scroll > 0u64 { mod_scroll -= 1u64 }
+                }
+            } else if ev_type == SDL_EVENT_MOUSE_BUTTON_DOWN {
+                let button = ev_buf[24]
+                mouse_x = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 28u64)).to_i32()
+                mouse_y = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 32u64)).to_i32()
+                if button == 1u8 {
+                    if hit_rect(mouse_x, mouse_y, tab0_x, tab_y, tab0_w, tab_h) {
+                        active_tab = 0u32
+                    } else if hit_rect(mouse_x, mouse_y, tab1_x, tab_y, tab1_w, tab_h) {
+                        active_tab = 1u32
+                    } else if active_tab == 0u32 {
+                        for v in 0u64..max_vis_set {
+                            let r = set_scroll + v
+                            if r >= rows.len() { break }
+                            let ry = list_y + 8i32 + v.to_i32() * row_h
+                            if hit_rect(mouse_x, mouse_y, pad_x + 8i32, ry, panel_w - 16i32, row_h - 2i32) {
+                                sel_set = r
+                                let n = rows[r].vals.len()
+                                if n > 0u64 {
+                                    if mouse_x >= val_x && mouse_x < val_x + 48i32 {
+                                        rows[r].cur_idx = if rows[r].cur_idx == 0u64 { n - 1u64 } else { rows[r].cur_idx - 1u64 }
+                                    } else {
+                                        rows[r].cur_idx = (rows[r].cur_idx + 1u64) % n
+                                    }
+                                    sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                                    dirty = true
+                                }
+                            }
+                        }
+                    } else {
+                        for v in 0u64..max_vis_mods {
+                            let idx = mod_scroll + v
+                            if idx >= mod_cfg.modules.len() { break }
+                            let ry = list_y + 8i32 + v.to_i32() * row_h
+                            if hit_rect(mouse_x, mouse_y, pad_x + 8i32, ry, panel_w - 16i32, row_h - 2i32) {
+                                sel_mod = idx
+                                mod_cfg.modules[idx].backend = if mod_cfg.modules[idx].backend is .Blood { .Legacy } else { .Blood }
+                                dirty = true
+                            }
+                        }
+                    }
+
+                    if hit_rect(mouse_x, mouse_y, btn_def_x, btn_y, btn_def_w, btn_h) {
+                        for r in 0u64..rows.len() { rows[r].cur_idx = rows[r].default_idx }
+                        mod_cfg.restore_defaults()
+                        sync_mod_cfg_to_rows(mod_cfg, mut rows)
+                        dirty = true
+                        status_msg = "RESTORED DEFAULTS (HYBRID + ${mod_cfg.blood_count()}/${mod_cfg.modules.len()} PURE BLOOD)"
+                    } else if hit_rect(mouse_x, mouse_y, btn_save_x, btn_y, btn_save_w, btn_h) {
+                        sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                        let ok1 = save_file_text(ini_path, format_launcher_ini(rows.view_of()))
+                        let ok2 = save_file_text(mod_ini_path, mod_cfg.format_ini())
+                        if ok1 && ok2 {
+                            dirty = false
+                            status_msg = "SAVED SETTINGS.INI & BLOOD_MODULES.INI"
+                        } else {
+                            status_msg = "FAILED TO SAVE CONFIG FILES"
+                        }
+                    } else if hit_rect(mouse_x, mouse_y, btn_fps_x, btn_y, btn_fps_w, btn_h) {
+                        let next_fps = cycle_fps_cap_row(mut rows)
+                        dirty = true
+                        status_msg = if next_fps == 0u32 { "FPS LIMIT: UNLIMITED (0)" } else { "FPS LIMIT: $next_fps FPS" }
+                    } else if hit_rect(mouse_x, mouse_y, btn_quit_x, btn_y, btn_quit_w, btn_h) {
+                        return .Quit
+                    } else if hit_rect(mouse_x, mouse_y, btn_play_x, btn_y, btn_play_w, btn_h) {
+                        sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                        let _ = save_file_text(ini_path, format_launcher_ini(rows.view_of()))
+                        let _ = save_file_text(mod_ini_path, mod_cfg.format_ini())
+                        return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
+                    }
+                }
+            } else if ev_type == SDL_EVENT_KEY_DOWN {
+                let sc = ps3_core.read_le_u32(ev_buf, 24u64)
+                if sc == SDL_SCANCODE_ESCAPE {
+                    return .Quit
+                } else if sc == SDL_SCANCODE_TAB {
+                    active_tab = if active_tab == 0u32 { 1u32 } else { 0u32 }
+                } else if sc == SDL_SCANCODE_UP {
+                    if active_tab == 0u32 {
+                        sel_set = if sel_set == 0u64 { rows.len() - 1u64 } else { sel_set - 1u64 }
+                        if sel_set < set_scroll { set_scroll = sel_set }
+                        if sel_set >= set_scroll + max_vis_set { set_scroll = sel_set - max_vis_set + 1u64 }
+                    } else {
+                        sel_mod = if sel_mod == 0u64 { mod_cfg.modules.len() - 1u64 } else { sel_mod - 1u64 }
+                        if sel_mod < mod_scroll { mod_scroll = sel_mod }
+                        if sel_mod >= mod_scroll + max_vis_mods { mod_scroll = sel_mod - max_vis_mods + 1u64 }
+                    }
+                } else if sc == SDL_SCANCODE_DOWN {
+                    if active_tab == 0u32 {
+                        sel_set = (sel_set + 1u64) % rows.len()
+                        if sel_set < set_scroll { set_scroll = sel_set }
+                        if sel_set >= set_scroll + max_vis_set { set_scroll = sel_set - max_vis_set + 1u64 }
+                    } else {
+                        sel_mod = (sel_mod + 1u64) % mod_cfg.modules.len()
+                        if sel_mod < mod_scroll { mod_scroll = sel_mod }
+                        if sel_mod >= mod_scroll + max_vis_mods { mod_scroll = sel_mod - max_vis_mods + 1u64 }
+                    }
+                } else if sc == SDL_SCANCODE_LEFT {
+                    if active_tab == 0u32 {
+                        let n = rows[sel_set].vals.len()
+                        if n > 0u64 {
+                            rows[sel_set].cur_idx = if rows[sel_set].cur_idx == 0u64 { n - 1u64 } else { rows[sel_set].cur_idx - 1u64 }
+                            sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                            dirty = true
+                        }
+                    } else {
+                        mod_cfg.modules[sel_mod].backend = if mod_cfg.modules[sel_mod].backend is .Blood { .Legacy } else { .Blood }
+                        dirty = true
+                    }
+                } else if sc == SDL_SCANCODE_RIGHT || sc == SDL_SCANCODE_SPACE {
+                    if active_tab == 0u32 {
+                        let n = rows[sel_set].vals.len()
+                        if n > 0u64 {
+                            rows[sel_set].cur_idx = (rows[sel_set].cur_idx + 1u64) % n
+                            sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                            dirty = true
+                        }
+                    } else {
+                        mod_cfg.modules[sel_mod].backend = if mod_cfg.modules[sel_mod].backend is .Blood { .Legacy } else { .Blood }
+                        dirty = true
+                    }
+                } else if sc == SDL_SCANCODE_F {
+                    let next_fps = cycle_fps_cap_row(mut rows)
+                    dirty = true
+                    status_msg = if next_fps == 0u32 { "FPS LIMIT: UNLIMITED (0)" } else { "FPS LIMIT: $next_fps FPS" }
+                } else if sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER {
+                    sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                    let _ = save_file_text(ini_path, format_launcher_ini(rows.view_of()))
+                    let _ = save_file_text(mod_ini_path, mod_cfg.format_ini())
+                    return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
+                }
+            } else if ev_type == SDL_EVENT_GAMEPAD_ADDED {
+                let which = ps3_core.read_le_u32(ev_buf, 16u64)
+                let gp = Sdl3.open_gamepad(which)
+                if gp != 0u64 {
+                    pad_count += 1u32
+                    status_msg = "GAMEPAD CONNECTED ($pad_count) - CROSS/OPTIONS PLAY | D-PAD NAV | L1/R1 TABS"
+                }
+            } else if ev_type == SDL_EVENT_GAMEPAD_REMOVED {
+                let which = ps3_core.read_le_u32(ev_buf, 16u64)
+                let gp = Sdl3.get_gamepad_from_id(which)
+                if gp != 0u64 {
+                    Sdl3.close_gamepad(gp)
+                    if pad_count > 0u32 { pad_count -= 1u32 }
+                }
+            } else if ev_type == SDL_EVENT_GAMEPAD_BUTTON_DOWN {
+                let btn = ev_buf[20]
+                if btn == SDL_GAMEPAD_BTN_EAST {
+                    return .Quit
+                } else if btn == SDL_GAMEPAD_BTN_L1 || btn == SDL_GAMEPAD_BTN_R1 {
+                    active_tab = if active_tab == 0u32 { 1u32 } else { 0u32 }
+                } else if btn == SDL_GAMEPAD_BTN_DPAD_UP {
+                    if active_tab == 0u32 {
+                        sel_set = if sel_set == 0u64 { rows.len() - 1u64 } else { sel_set - 1u64 }
+                        if sel_set < set_scroll { set_scroll = sel_set }
+                        if sel_set >= set_scroll + max_vis_set { set_scroll = sel_set - max_vis_set + 1u64 }
+                    } else {
+                        sel_mod = if sel_mod == 0u64 { mod_cfg.modules.len() - 1u64 } else { sel_mod - 1u64 }
+                        if sel_mod < mod_scroll { mod_scroll = sel_mod }
+                        if sel_mod >= mod_scroll + max_vis_mods { mod_scroll = sel_mod - max_vis_mods + 1u64 }
+                    }
+                } else if btn == SDL_GAMEPAD_BTN_DPAD_DOWN {
+                    if active_tab == 0u32 {
+                        sel_set = (sel_set + 1u64) % rows.len()
+                        if sel_set < set_scroll { set_scroll = sel_set }
+                        if sel_set >= set_scroll + max_vis_set { set_scroll = sel_set - max_vis_set + 1u64 }
+                    } else {
+                        sel_mod = (sel_mod + 1u64) % mod_cfg.modules.len()
+                        if sel_mod < mod_scroll { mod_scroll = sel_mod }
+                        if sel_mod >= mod_scroll + max_vis_mods { mod_scroll = sel_mod - max_vis_mods + 1u64 }
+                    }
+                } else if btn == SDL_GAMEPAD_BTN_DPAD_LEFT {
+                    if active_tab == 0u32 {
+                        let n = rows[sel_set].vals.len()
+                        if n > 0u64 {
+                            rows[sel_set].cur_idx = if rows[sel_set].cur_idx == 0u64 { n - 1u64 } else { rows[sel_set].cur_idx - 1u64 }
+                            sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                            dirty = true
+                        }
+                    } else {
+                        mod_cfg.modules[sel_mod].backend = if mod_cfg.modules[sel_mod].backend is .Blood { .Legacy } else { .Blood }
+                        dirty = true
+                    }
+                } else if btn == SDL_GAMEPAD_BTN_DPAD_RIGHT {
+                    if active_tab == 0u32 {
+                        let n = rows[sel_set].vals.len()
+                        if n > 0u64 {
+                            rows[sel_set].cur_idx = (rows[sel_set].cur_idx + 1u64) % n
+                            sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                            dirty = true
+                        }
+                    } else {
+                        mod_cfg.modules[sel_mod].backend = if mod_cfg.modules[sel_mod].backend is .Blood { .Legacy } else { .Blood }
+                        dirty = true
+                    }
+                } else if btn == SDL_GAMEPAD_BTN_NORTH {
+                    let next_fps = cycle_fps_cap_row(mut rows)
+                    dirty = true
+                    status_msg = if next_fps == 0u32 { "FPS LIMIT: UNLIMITED (0)" } else { "FPS LIMIT: $next_fps FPS" }
+                } else if btn == SDL_GAMEPAD_BTN_WEST {
+                    sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                    let ok1 = save_file_text(ini_path, format_launcher_ini(rows.view_of()))
+                    let ok2 = save_file_text(mod_ini_path, mod_cfg.format_ini())
+                    if ok1 && ok2 {
+                        dirty = false
+                        status_msg = "SAVED SETTINGS.INI & BLOOD_MODULES.INI"
+                    } else {
+                        status_msg = "FAILED TO SAVE CONFIG FILES"
+                    }
+                } else if btn == SDL_GAMEPAD_BTN_SOUTH || btn == SDL_GAMEPAD_BTN_START {
+                    sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                    let _ = save_file_text(ini_path, format_launcher_ini(rows.view_of()))
+                    let _ = save_file_text(mod_ini_path, mod_cfg.format_ini())
+                    return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
+                }
+            } else if ev_type == SDL_EVENT_GAMEPAD_AXIS_MOTION {
+                let axis = ev_buf[20]
+                let raw_u16 = ps3_core.read_le_u16(ev_buf, 24u64)
+                let val_i32 = if raw_u16 >= 32768u16 { raw_u16.to_i32() - 65536i32 } else { raw_u16.to_i32() }
+                if axis == SDL_GAMEPAD_AXIS_LEFTY {
+                    if val_i32 < -18000i32 && pad_axis_y != -1i32 {
+                        pad_axis_y = -1i32
+                        if active_tab == 0u32 {
+                            sel_set = if sel_set == 0u64 { rows.len() - 1u64 } else { sel_set - 1u64 }
+                            if sel_set < set_scroll { set_scroll = sel_set }
+                            if sel_set >= set_scroll + max_vis_set { set_scroll = sel_set - max_vis_set + 1u64 }
+                        } else {
+                            sel_mod = if sel_mod == 0u64 { mod_cfg.modules.len() - 1u64 } else { sel_mod - 1u64 }
+                            if sel_mod < mod_scroll { mod_scroll = sel_mod }
+                            if sel_mod >= mod_scroll + max_vis_mods { mod_scroll = sel_mod - max_vis_mods + 1u64 }
+                        }
+                    } else if val_i32 > 18000i32 && pad_axis_y != 1i32 {
+                        pad_axis_y = 1i32
+                        if active_tab == 0u32 {
+                            sel_set = (sel_set + 1u64) % rows.len()
+                            if sel_set < set_scroll { set_scroll = sel_set }
+                            if sel_set >= set_scroll + max_vis_set { set_scroll = sel_set - max_vis_set + 1u64 }
+                        } else {
+                            sel_mod = (sel_mod + 1u64) % mod_cfg.modules.len()
+                            if sel_mod < mod_scroll { mod_scroll = sel_mod }
+                            if sel_mod >= mod_scroll + max_vis_mods { mod_scroll = sel_mod - max_vis_mods + 1u64 }
+                        }
+                    } else if val_i32 > -10000i32 && val_i32 < 10000i32 {
+                        pad_axis_y = 0i32
+                    }
+                } else if axis == SDL_GAMEPAD_AXIS_LEFTX {
+                    if val_i32 < -18000i32 && pad_axis_x != -1i32 {
+                        pad_axis_x = -1i32
+                        if active_tab == 0u32 {
+                            let n = rows[sel_set].vals.len()
+                            if n > 0u64 {
+                                rows[sel_set].cur_idx = if rows[sel_set].cur_idx == 0u64 { n - 1u64 } else { rows[sel_set].cur_idx - 1u64 }
+                                sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                                dirty = true
+                            }
+                        } else {
+                            mod_cfg.modules[sel_mod].backend = if mod_cfg.modules[sel_mod].backend is .Blood { .Legacy } else { .Blood }
+                            dirty = true
+                        }
+                    } else if val_i32 > 18000i32 && pad_axis_x != 1i32 {
+                        pad_axis_x = 1i32
+                        if active_tab == 0u32 {
+                            let n = rows[sel_set].vals.len()
+                            if n > 0u64 {
+                                rows[sel_set].cur_idx = (rows[sel_set].cur_idx + 1u64) % n
+                                sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+                                dirty = true
+                            }
+                        } else {
+                            mod_cfg.modules[sel_mod].backend = if mod_cfg.modules[sel_mod].backend is .Blood { .Legacy } else { .Blood }
+                            dirty = true
+                        }
+                    } else if val_i32 > -10000i32 && val_i32 < 10000i32 {
+                        pad_axis_x = 0i32
+                    }
+                }
+            }
+        }
+
+        // Paint backdrop
+        if backdrop is .Some(bg) {
+            let n = if bg.len() < fb.color.len() { bg.len() } else { fb.color.len() }
+            for k in 0u64..n { fb.color[k] = bg[k] }
+        } else {
+            fb.clear_color_rgba(10u8, 16u8, 30u8, 255u8)
+        }
+
+        let c_panel = ps3_rsx_backend.UiColor.rgba(0.05f32, 0.08f32, 0.14f32, 0.90f32)
+        let c_sel = ps3_rsx_backend.UiColor.rgba(0.11f32, 0.34f32, 0.62f32, 0.72f32)
+        let c_accent = ps3_rsx_backend.ui_electric_blue(0.96f32)
+        let c_btn = ps3_rsx_backend.UiColor.rgba(0.10f32, 0.15f32, 0.24f32, 0.94f32)
+        let c_btn_hot = ps3_rsx_backend.UiColor.rgba(0.16f32, 0.26f32, 0.42f32, 0.96f32)
+        let c_play = ps3_rsx_backend.UiColor.rgba(0.08f32, 0.48f32, 0.86f32, 0.96f32)
+        let c_play_hot = ps3_rsx_backend.UiColor.rgba(0.14f32, 0.62f32, 0.98f32, 1.0f32)
+        let c_white = ps3_rsx_backend.UiColor.rgba(0.95f32, 0.98f32, 1.0f32, 1.0f32)
+        let c_dim = ps3_rsx_backend.UiColor.rgba(0.68f32, 0.80f32, 0.94f32, 1.0f32)
+        let c_green = ps3_rsx_backend.UiColor.rgba(0.26f32, 0.96f32, 0.62f32, 1.0f32)
+        let c_amber = ps3_rsx_backend.UiColor.rgba(1.0f32, 0.78f32, 0.28f32, 1.0f32)
+        let c_val_bg = ps3_rsx_backend.UiColor.rgba(0.04f32, 0.06f32, 0.11f32, 0.92f32)
+
+        let blood_n = mod_cfg.blood_count()
+        let total_n = mod_cfg.modules.len()
+
+        // Top Banner
+        ps3_rsx_backend.ui_fill_rect(mut fb, pad_x, 16i32, panel_w, 70i32, c_panel)
+        ps3_rsx_backend.ui_fill_rect(mut fb, pad_x, 84i32, panel_w, 2i32, c_accent)
+        ps3_rsx_backend.ui_draw_text(mut fb, "INFAMOUS REBORN", 62i32, 28i32, 3u32, c_white)
+        ps3_rsx_backend.ui_draw_text(mut fb, "NATIVE BLOOD v6  |  AMD/NVIDIA/INTEL PORTABLE  |  0 SHIMS", 62i32, 58i32, 1u32, c_accent)
+        let badge = if elf_ok { mod_cfg.format_badge() } else { "NO ELF" }
+        let bw = ps3_rsx_backend.ui_measure_text(badge, 2u32).to_i32()
+        ps3_rsx_backend.ui_draw_text(mut fb, badge, pad_x + panel_w - bw - 20i32, 40i32, 2u32, if elf_ok { c_green } else { c_amber })
+
+        // Tabs
+        ps3_rsx_backend.ui_fill_rect(mut fb, tab0_x, tab_y, tab0_w, tab_h, if active_tab == 0u32 { c_play } else { c_btn })
+        ps3_rsx_backend.ui_draw_text(mut fb, "GAME SETTINGS", tab0_x + 36i32, tab_y + 9i32, 2u32, c_white)
+
+        ps3_rsx_backend.ui_fill_rect(mut fb, tab1_x, tab_y, tab1_w, tab_h, if active_tab == 1u32 { c_play } else { c_btn })
+        ps3_rsx_backend.ui_draw_text(mut fb, "BLOOD MODULES ($blood_n/$total_n)", tab1_x + 34i32, tab_y + 9i32, 2u32, c_white)
+
+        // Main Panel
+        ps3_rsx_backend.ui_fill_rect(mut fb, pad_x, list_y, panel_w, list_h, c_panel)
+        ps3_rsx_backend.ui_fill_rect(mut fb, pad_x, list_y, panel_w, 2i32, c_accent)
+
+        if active_tab == 0u32 {
+            for v in 0u64..max_vis_set {
+                let r = set_scroll + v
+                if r >= rows.len() { break }
+                let ry = list_y + 8i32 + v.to_i32() * row_h
+                if r == sel_set {
+                    ps3_rsx_backend.ui_fill_rect(mut fb, pad_x + 8i32, ry, panel_w - 16i32, row_h - 2i32, c_sel)
+                }
+                ps3_rsx_backend.ui_draw_text(mut fb, rows[r].label, pad_x + 22i32, ry + 9i32, 2u32, c_white)
+                ps3_rsx_backend.ui_fill_rect(mut fb, val_x, ry + 3i32, val_w, row_h - 8i32, c_val_bg)
+                let cur_name = rows[r].names[rows[r].cur_idx]
+                let txt = "<  $cur_name  >"
+                let tw = ps3_rsx_backend.ui_measure_text(txt, 2u32).to_i32()
+                let tx = val_x + (val_w - tw) / 2i32
+                ps3_rsx_backend.ui_draw_text(mut fb, txt, tx, ry + 9i32, 2u32, if r == sel_set { c_green } else { c_dim })
+            }
+            if rows.len() > max_vis_set {
+                let sc_txt = "SCROLL ${sel_set + 1u64}/${rows.len()} (UP/DOWN)"
+                ps3_rsx_backend.ui_draw_text(mut fb, sc_txt, pad_x + panel_w - 220i32, tab_y + 12i32, 1u32, c_dim)
+            }
+        } else {
+            for v in 0u64..max_vis_mods {
+                let idx = mod_scroll + v
+                if idx >= mod_cfg.modules.len() { break }
+                let ry = list_y + 8i32 + v.to_i32() * row_h
+                if idx == sel_mod {
+                    ps3_rsx_backend.ui_fill_rect(mut fb, pad_x + 8i32, ry, panel_w - 16i32, row_h - 2i32, c_sel)
+                }
+                let is_b = mod_cfg.modules[idx].backend is .Blood
+                let is_ready = mod_cfg.modules[idx].readiness is .Ready
+                let tag = if is_ready { "[READY]" } else { "[WIP]  " }
+                ps3_rsx_backend.ui_draw_text(mut fb, tag, pad_x + 18i32, ry + 11i32, 1u32, if is_ready { c_green } else { c_amber })
+                ps3_rsx_backend.ui_draw_text(mut fb, mod_cfg.modules[idx].label, pad_x + 86i32, ry + 9i32, 2u32, c_white)
+
+                ps3_rsx_backend.ui_fill_rect(mut fb, val_x, ry + 3i32, val_w, row_h - 8i32, c_val_bg)
+                let btxt = if is_b { "<  PURE BLOOD  >" } else { "<  LEGACY C++  >" }
+                let tw = ps3_rsx_backend.ui_measure_text(btxt, 2u32).to_i32()
+                let tx = val_x + (val_w - tw) / 2i32
+                ps3_rsx_backend.ui_draw_text(mut fb, btxt, tx, ry + 9i32, 2u32, if is_b { c_accent } else { c_dim })
+            }
+            if mod_cfg.modules.len() > max_vis_mods {
+                let sc_txt = "SCROLL ${sel_mod + 1u64}/${mod_cfg.modules.len()} (UP/DOWN)"
+                ps3_rsx_backend.ui_draw_text(mut fb, sc_txt, pad_x + panel_w - 220i32, tab_y + 12i32, 1u32, c_dim)
+            }
+        }
+
+        // Hint + Status bar
+        ps3_rsx_backend.ui_fill_rect(mut fb, pad_x, hint_y, panel_w, 54i32, c_panel)
+        let active_hint = if active_tab == 0u32 { rows[sel_set].hint } else { mod_cfg.modules[sel_mod].desc }
+        ps3_rsx_backend.ui_draw_text(mut fb, active_hint, pad_x + 16i32, hint_y + 10i32, 1u32, c_white)
+        let dirty_tag = if dirty { " [UNSAVED]" } else { "" }
+        ps3_rsx_backend.ui_draw_text(mut fb, "$status_msg$dirty_tag", pad_x + 16i32, hint_y + 30i32, 1u32, c_accent)
+
+        // Bottom Action Buttons
+        let def_hot = hit_rect(mouse_x, mouse_y, btn_def_x, btn_y, btn_def_w, btn_h)
+        let save_hot = hit_rect(mouse_x, mouse_y, btn_save_x, btn_y, btn_save_w, btn_h)
+        let fps_hot = hit_rect(mouse_x, mouse_y, btn_fps_x, btn_y, btn_fps_w, btn_h)
+        let quit_hot = hit_rect(mouse_x, mouse_y, btn_quit_x, btn_y, btn_quit_w, btn_h)
+        let play_hot = hit_rect(mouse_x, mouse_y, btn_play_x, btn_y, btn_play_w, btn_h)
+
+        ps3_rsx_backend.ui_fill_rect(mut fb, btn_def_x, btn_y, btn_def_w, btn_h, if def_hot { c_btn_hot } else { c_btn })
+        let def_w = ps3_rsx_backend.ui_measure_text("RESTORE DEFAULTS", 1u32).to_i32()
+        ps3_rsx_backend.ui_draw_text(mut fb, "RESTORE DEFAULTS", btn_def_x + (btn_def_w - def_w) / 2i32, btn_y + 20i32, 1u32, c_white)
+
+        ps3_rsx_backend.ui_fill_rect(mut fb, btn_save_x, btn_y, btn_save_w, btn_h, if save_hot { c_btn_hot } else { c_btn })
+        let save_w = ps3_rsx_backend.ui_measure_text("SAVE", 2u32).to_i32()
+        ps3_rsx_backend.ui_draw_text(mut fb, "SAVE", btn_save_x + (btn_save_w - save_w) / 2i32, btn_y + 17i32, 2u32, c_white)
+
+        ps3_rsx_backend.ui_fill_rect(mut fb, btn_fps_x, btn_y, btn_fps_w, btn_h, if fps_hot { c_btn_hot } else { c_btn })
+        ps3_rsx_backend.ui_fill_rect(mut fb, btn_fps_x, btn_y, btn_fps_w, 2i32, c_accent)
+        let fps_hdr_w = ps3_rsx_backend.ui_measure_text("FPS LIMIT [F]", 1u32).to_i32()
+        ps3_rsx_backend.ui_draw_text(mut fb, "FPS LIMIT [F]", btn_fps_x + (btn_fps_w - fps_hdr_w) / 2i32, btn_y + 10i32, 1u32, c_dim)
+        let cur_fps = current_fps_cap(rows.view_of())
+        let fps_val_txt = if cur_fps == 0u32 { "UNLIMITED" } else { "$cur_fps FPS" }
+        let fps_val_w = ps3_rsx_backend.ui_measure_text(fps_val_txt, 2u32).to_i32()
+        ps3_rsx_backend.ui_draw_text(mut fb, fps_val_txt, btn_fps_x + (btn_fps_w - fps_val_w) / 2i32, btn_y + 24i32, 2u32, if cur_fps == 0u32 { c_green } else { c_white })
+
+        ps3_rsx_backend.ui_fill_rect(mut fb, btn_quit_x, btn_y, btn_quit_w, btn_h, if quit_hot { c_btn_hot } else { c_btn })
+        let quit_w = ps3_rsx_backend.ui_measure_text("QUIT", 2u32).to_i32()
+        ps3_rsx_backend.ui_draw_text(mut fb, "QUIT", btn_quit_x + (btn_quit_w - quit_w) / 2i32, btn_y + 17i32, 2u32, c_dim)
+
+        ps3_rsx_backend.ui_fill_rect(mut fb, btn_play_x, btn_y, btn_play_w, btn_h, if play_hot { c_play_hot } else { c_play })
+        ps3_rsx_backend.ui_fill_rect(mut fb, btn_play_x, btn_y, btn_play_w, 2i32, c_white)
+        let play_w = ps3_rsx_backend.ui_measure_text("PLAY INFAMOUS", 2u32).to_i32()
+        ps3_rsx_backend.ui_draw_text(mut fb, "PLAY INFAMOUS", btn_play_x + (btn_play_w - play_w) / 2i32, btn_y + 17i32, 2u32, c_white)
+
+        let pitch = (win_w * 4u32).to_i32()
+        let _ = Sdl3.update_texture(tex, .None, fb.color.view_of(), pitch)
+        let _ = Sdl3.render_clear(ren)
+        let _ = Sdl3.render_texture(ren, tex, .None, .None)
+        let _ = Sdl3.render_present(ren)
+
+        frames = frames + 1u64
+        if auto_play_frames > 0u64 && frames >= auto_play_frames {
+            sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
+            let _ = save_file_text(ini_path, format_launcher_ini(rows.view_of()))
+            let _ = save_file_text(mod_ini_path, mod_cfg.format_ini())
+            return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
+        }
+    }
+    .Quit
+}

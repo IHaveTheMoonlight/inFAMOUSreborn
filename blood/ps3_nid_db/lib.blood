@@ -1,0 +1,405 @@
+namespace ps3_nid_db
+
+// ============================================================================
+// PS3 NID Database — Core Types, SHA-1 Computation & Lookup API
+// Pure Blood port of ps3recomp/tools/nid_database.py & include/ps3emu/nid.h
+// ============================================================================
+
+/// Standard 16-byte salt appended to a PS3 symbol name before SHA-1 hashing.
+/// Matches PS3_NID_SUFFIX in ps3recomp/include/ps3emu/nid.h and RPCS3 ppu_generate_id.
+pub const PS3_NID_SUFFIX: [u8; 16] = [
+    0x67u8, 0x59u8, 0x65u8, 0x99u8, 0x04u8, 0x25u8, 0x04u8, 0x90u8,
+    0x56u8, 0x64u8, 0x27u8, 0x49u8, 0x94u8, 0x89u8, 0x74u8, 0x1Au8,
+]
+
+/// Canonical unresolved NID observed in inFamous (Europe) EBOOT import table
+/// (`func_0055D26C`, cellSysutil neighborhood). Kept explicitly documented
+/// without inventing a fabricated symbol name that would fail SHA-1 parity.
+pub const INFAMOUS_UNKNOWN_NID_A9B0C1D9: u32 = 0xA9B0C1D9u32
+
+/// High-level subsystem classification for PS3 PRX firmware modules.
+@derive(Copy, Eq)
+pub enum ModuleCategory {
+    System
+    Graphics
+    Filesystem
+    Audio
+    Input
+    Spurs
+    Sync
+    Font
+    Codec
+    Network
+    Hardware
+    Other
+}
+
+/// Human-readable name for a ModuleCategory.
+pub fn ModuleCategory.name(cat: ModuleCategory) -> str {
+    match cat {
+        .System => "system",
+        .Graphics => "graphics",
+        .Filesystem => "filesystem",
+        .Audio => "audio",
+        .Input => "input",
+        .Spurs => "spurs",
+        .Sync => "sync",
+        .Font => "font",
+        .Codec => "codec",
+        .Network => "network",
+        .Hardware => "hardware",
+        .Other => "other",
+    }
+}
+
+/// Classify a PS3 PRX module name into its subsystem category.
+pub fn classify_module(module: str) -> ModuleCategory {
+    match module {
+        "cellGcmSys" | "cellVideoOut" | "cellResc" | "cellAvconfExt" | "sys_rsx" => .Graphics,
+        "cellFs" | "cellFsUtility" | "sys_fs" => .Filesystem,
+        "cellAudio" | "cellMic" | "cellVoice" | "cellMusicDecode" | "cellMusicDecode2" => .Audio,
+        "cellPad" | "cellKb" | "cellMouse" | "cellGem" | "libgem" | "sys_io" => .Input,
+        "cellSpurs" | "cellSpursJq" | "cellDaisy" | "cellFiber" | "spu_raw" => .Spurs,
+        "cellSync" | "cellSync2" => .Sync,
+        "cellFont" | "cellFontFT" | "cellFreeType" | "cellL10n" => .Font,
+        "cellAtrac" | "cellAdec" | "cellAdecAtrac3p" | "cellAdecCelp8"
+        | "cellVdec" | "cellVdecDivx" | "cellDmux" | "cellPamf"
+        | "cellSail" | "cellVpost" | "cellPngDec" | "cellPngEnc"
+        | "cellJpgDec" | "cellJpgEnc" | "cellGifDec"
+        | "cellCelpEnc" | "cellCelp8Enc" => .Codec,
+        "cellNet" | "cellNetCtl" | "cellHttp" | "cellHttps" | "cellHttpUtil"
+        | "cellSsl" | "cellRudp" | "sys_net" | "sysNet"
+        | "sceNp" | "sceNp2" | "sceNpBasic" | "sceNpClans"
+        | "sceNpCommerce" | "sceNpCommerce2" | "sceNpMatching2"
+        | "sceNpSignaling" | "sceNpSns" | "sceNpTrophy"
+        | "sceNpTus" | "sceNpUtil" => .Network,
+        "cellCamera" | "cellUsbd" => .Hardware,
+        "sysPrxForUser" | "sys_lv2dbg" | "sys_interrupt" | "sys_ppu_thread"
+        | "sys_memory" | "sys_vm" | "sys_mutex" | "sys_cond"
+        | "sys_rwlock" | "sys_semaphore" | "sys_timer" | "sys_event"
+        | "cellSysutil" | "cellSysutilAvc2" | "cellSysutilNpEula"
+        | "cellSysmodule" | "cellGame" | "cellGameExec" | "cellGameRecording"
+        | "cellSaveData" | "cellRtc" | "cellUserInfo" | "cellMsgDialog"
+        | "cellOskDialog" | "cellSheap" | "cellKey2char" | "cellLicenseArea"
+        | "cellScreenshot" | "cellBGDL" | "cellImeJp" | "cellOvis"
+        | "cellPrint" | "cellRemotePlay" | "cellSubdisplay"
+        | "cellPhotoExport" | "cellPhotoImport" | "cellVideoExport"
+        | "cellVideoUpload" | "cellMusicExport" | "cellMusicUtility"
+        | "cellSearchUtility" | "cellRec" => .System,
+        _ => .Other,
+    }
+}
+
+/// A single resolved PS3 Name ID entry.
+pub struct NidEntry {
+    pub nid: u32
+    pub module: str
+    pub name: str
+    pub category: ModuleCategory
+}
+
+/// Compute the canonical 32-bit PS3 NID for a function or variable name.
+/// NID = first 4 bytes of SHA-1(name || PS3_NID_SUFFIX), interpreted little-endian.
+pub fn compute_nid(name: str) -> u32 {
+    ps3_core.compute_ps3_nid(name)
+}
+
+/// Compute a 32-bit PS3 NID using a custom salt suffix (for non-default libraries).
+@overflow(wrap)
+pub fn compute_nid_ex(name: str, suffix: [u8]) -> u32 {
+    let buf = std.bytes.Bytes.with_capacity(name.len() + suffix.len())
+    buf.push_str(name)
+    buf.push_bytes(suffix)
+    let d = ps3_core.sha1_digest(buf.view_of())
+    d[0].to_u32() | (d[1].to_u32() << 8u32) | (d[2].to_u32() << 16u32) | (d[3].to_u32() << 24u32)
+}
+
+/// Format a 32-bit NID as uppercase hex with `0x` prefix (e.g. `"0x15BAE46B"`).
+pub fn format_nid_hex(nid: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(10u64)
+    b.push_str("0x")
+    b.push_hex(nid.to_u64(), 8u64, std.enc.Case.Upper)
+    (try b.to_str()).ok() ?? "0x00000000"
+}
+
+/// Build the composite `"module::name"` lookup key.
+priv fn make_mod_name_key(module: str, name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(module.len() + 2u64 + name.len())
+    b.push_str(module)
+    b.push_str("::")
+    b.push_str(name)
+    (try b.to_str()).ok() ?? ""
+}
+
+/// In-memory PS3 NID database supporting O(1) lookup by NID, name, or (module, name).
+pub struct NidDatabase {
+    pub entries: Vec<NidEntry>
+    pub by_nid: Map<u32, u64>
+    pub by_name: Map<str, u64>
+    pub by_mod_name: Map<str, u64>
+    pub by_module: Map<str, Vec<u64>>
+    pub module_names: Vec<str>
+    pub module_seen: Set<str>
+}
+
+/// Create an empty NID database.
+pub fn NidDatabase.new() -> NidDatabase {
+    NidDatabase {
+        entries: [],
+        by_nid: Map.new<u32, u64>(),
+        by_name: Map.new<str, u64>(),
+        by_mod_name: Map.new<str, u64>(),
+        by_module: Map.new<str, Vec<u64>>(),
+        module_names: [],
+        module_seen: Set.new<str>(),
+    }
+}
+
+/// Create the complete built-in PS3 firmware NID database (all modules + inFamous imports).
+pub fn NidDatabase.builtin() -> NidDatabase {
+    let db = NidDatabase.new()
+    populate_system_modules(mut db)
+    populate_gfx_fs_io_spurs_modules(mut db)
+    populate_codec_font_net_modules(mut db)
+    db
+}
+
+/// Add an entry with an explicit precomputed NID. If the NID already exists, updates nothing
+/// and returns `false` so canonical first-registered mappings are preserved.
+pub fn NidDatabase.add_with_nid(mut db: NidDatabase, module: str, name: str, nid: u32) -> bool {
+    if db.by_nid.contains(nid) {
+        return false
+    }
+    let idx = db.entries.len()
+    let mod_s = module.clone()
+    let name_s = name.clone()
+    let cat = classify_module(mod_s)
+    db.entries.push(NidEntry { nid, module: mod_s.clone(), name: name_s.clone(), category: cat })
+    db.by_nid.insert(nid, idx)
+    db.by_name.insert(name_s, idx)
+    db.by_mod_name.insert(make_mod_name_key(mod_s, name), idx)
+    if !db.module_seen.contains_str(mod_s) {
+        db.module_seen.insert(mod_s.clone())
+        db.module_names.push(mod_s.clone())
+    }
+    db.by_module.push_entry(mod_s, idx)
+    true
+}
+
+/// Add an entry, computing its canonical 32-bit NID via SHA-1 + PS3_NID_SUFFIX.
+pub fn NidDatabase.add(mut db: NidDatabase, module: str, name: str) -> u32 {
+    let nid = compute_nid(name)
+    let _ = db.add_with_nid(module, name, nid)
+    nid
+}
+
+/// Number of unique NID entries in the database.
+pub fn NidDatabase.len(db: NidDatabase) -> u64 {
+    db.entries.len()
+}
+
+/// Number of distinct modules present in the database.
+pub fn NidDatabase.module_count(db: NidDatabase) -> u64 {
+    db.module_names.len()
+}
+
+/// Borrow an entry by its 32-bit NID.
+pub fn NidDatabase.lookup_nid(db: NidDatabase, nid: u32) -> Option<view NidEntry> {
+    if db.by_nid.get_view(nid) is .Some(idx_v) {
+        let idx = idx_v
+        return db.entries.get_view(idx)
+    }
+    .None
+}
+
+/// Lookup a 32-bit NID by symbol name.
+pub fn NidDatabase.lookup_name(db: NidDatabase, name: str) -> Option<u32> {
+    if db.by_name.get_view_str(name) is .Some(idx_v) {
+        let idx = idx_v
+        if db.entries.get_view(idx) is .Some(e) {
+            return .Some(e.nid)
+        }
+    }
+    .None
+}
+
+/// Borrow an entry by exact `(module, name)` pair.
+pub fn NidDatabase.lookup_mod_name(db: NidDatabase, module: str, name: str) -> Option<view NidEntry> {
+    let key = make_mod_name_key(module, name)
+    if db.by_mod_name.get_view_str(key) is .Some(idx_v) {
+        let idx = idx_v
+        return db.entries.get_view(idx)
+    }
+    .None
+}
+
+/// Check whether a module exists in the database (including PRX umbrella aliases).
+pub fn NidDatabase.has_module(db: NidDatabase, module: str) -> bool {
+    if db.module_seen.contains_str(module) {
+        return true
+    }
+    match module {
+        "sys_io" => db.module_seen.contains_str("cellPad") || db.module_seen.contains_str("cellKb") || db.module_seen.contains_str("cellMouse"),
+        "sys_fs" => db.module_seen.contains_str("cellFs"),
+        _ => false,
+    }
+}
+
+/// Return all entry indices belonging to `module`.
+/// Umbrella PRX names (`sys_io`, `sys_fs`) expand to their constituent sub-modules
+/// when queried so callers using either PRX or library names find all symbols.
+pub fn NidDatabase.module_entries(db: NidDatabase, module: str) -> Vec<NidEntry> {
+    let out = Vec.new<NidEntry>()
+    let sub_mods = expand_module_alias(module)
+    for m in sub_mods {
+        if db.by_module.get_view_str(m) is .Some(idxs) {
+            for i in 0u64..idxs.len() {
+                let idx = idxs[i]
+                let e = db.entries[idx]
+                out.push(NidEntry {
+                    nid: e.nid,
+                    module: e.module.clone(),
+                    name: e.name.clone(),
+                    category: e.category,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn expand_module_alias(module: str) -> Vec<str> {
+    match module {
+        "sys_io" => ["sys_io", "cellPad", "cellKb", "cellMouse"],
+        "sys_fs" => ["sys_fs", "cellFs"],
+        _ => [module.clone()],
+    }
+}
+
+/// Return all entries in a given ModuleCategory.
+pub fn NidDatabase.entries_in_category(db: NidDatabase, cat: ModuleCategory) -> Vec<NidEntry> {
+    let out = Vec.new<NidEntry>()
+    for i in 0u64..db.entries.len() {
+        let e = db.entries[i]
+        if e.category == cat {
+            out.push(NidEntry {
+                nid: e.nid,
+                module: e.module.clone(),
+                name: e.name.clone(),
+                category: e.category,
+            })
+        }
+    }
+    out
+}
+
+/// Batch-resolve a slice of NIDs into `(module, name)` descriptions (`Option.None` if missing).
+pub fn NidDatabase.resolve_batch(db: NidDatabase, nids: [u32]) -> Vec<Option<str>> {
+    let out = Vec.with_capacity<Option<str>>(nids.len())
+    for i in 0u64..nids.len() {
+        if db.lookup_nid(nids[i]) is .Some(e) {
+            out.push(.Some(make_mod_name_key(e.module, e.name)))
+        } else {
+            out.push(.None)
+        }
+    }
+    out
+}
+
+/// Validate every entry in the database against `ps3_core.compute_ps3_nid(entry.name)`.
+/// Returns the count of mismatched entries (0 means 100% SHA-1 parity).
+pub fn NidDatabase.verify_all_nids(db: NidDatabase) -> u64 {
+    let mismatches: u64 = 0u64
+    for i in 0u64..db.entries.len() {
+        let e = db.entries[i]
+        if compute_nid(e.name) != e.nid {
+            mismatches = mismatches + 1u64
+        }
+    }
+    mismatches
+}
+
+/// Generate a human-readable summary of module entry counts.
+pub fn NidDatabase.format_summary(db: NidDatabase) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("PS3 NID Database: ")
+    b.push_u64(db.entries.len())
+    b.push_str(" entries across ")
+    b.push_u64(db.module_names.len())
+    b.push_str(" modules\n")
+    for i in 0u64..db.module_names.len() {
+        let mod_name = db.module_names[i]
+        let count: u64 = if db.by_module.get_view_str(mod_name) is .Some(v) { v.len() } else { 0u64 }
+        b.push_str("  ")
+        b.push_str(mod_name)
+        b.push_str(": ")
+        b.push_u64(count)
+        b.push_str("\n")
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+/// Fast-path insertion helper used by generated `populate_*` data modules.
+priv fn db_add_pair(mut db: NidDatabase, module: str, nid: u32, name: str) {
+    let _ = db.add_with_nid(module, name, nid)
+}
+
+/// Exact sorted list of all 194 unique firmware NIDs imported by inFamous (Europe)
+/// extracted directly from `infamous-recomp/recompiled/ppu_recomp_*.cpp`.
+pub fn infamous_imported_nids() -> Vec<u32> {
+    [
+        0x011EE38Bu32, 0x02FF3C1Bu32, 0x06EDEA9Eu32, 0x0A862772u32,
+        0x0B168F92u32, 0x0BAE8772u32, 0x105EE2CBu32, 0x112A5EE9u32,
+        0x1197B52Cu32, 0x139A9E9Bu32, 0x1573DC3Fu32, 0x15BAE46Bu32,
+        0x16394A4Eu32, 0x1656D49Fu32, 0x182D9890u32, 0x189A74DAu32,
+        0x1BC200F4u32, 0x1C25470Du32, 0x1C9A942Cu32, 0x1CF98800u32,
+        0x1DFBFDD6u32, 0x1E585B5Du32, 0x1E930EEFu32, 0x1F402F8Fu32,
+        0x1F953B9Fu32, 0x20543730u32, 0x2073B7F6u32, 0x21397818u32,
+        0x21425307u32, 0x21AC3697u32, 0x22AAB31Du32, 0x24A1EA07u32,
+        0x25B40AB4u32, 0x2796FDF3u32, 0x28E208BBu32, 0x2922AED0u32,
+        0x2A6D9D51u32, 0x2C847572u32, 0x2CB51F0Du32, 0x2DE0D663u32,
+        0x2F1774D5u32, 0x2F85C0EFu32, 0x32267A31u32, 0x350D454Eu32,
+        0x373523D4u32, 0x3741ECC7u32, 0x39567781u32, 0x3A33C1FDu32,
+        0x3EF66B95u32, 0x3F09E20Au32, 0x3F61245Cu32, 0x3F72C56Eu32,
+        0x40E895D3u32, 0x4129FE2Du32, 0x42B23552u32, 0x433F6EC0u32,
+        0x44328AA2u32, 0x4524CCCDu32, 0x4692AB35u32, 0x4885AA18u32,
+        0x4A5EAB63u32, 0x4AC7BAE4u32, 0x4AE8D215u32, 0x4D5FF8E2u32,
+        0x4D9B75D5u32, 0x4E153E3Eu32, 0x4E66D483u32, 0x4F7172C9u32,
+        0x51C9D62Bu32, 0x578E3C98u32, 0x57E4DEC3u32, 0x5A045BD1u32,
+        0x5B1E2C73u32, 0x5BAF30FBu32, 0x5C74903Du32, 0x5EF96465u32,
+        0x5FD43FE4u32, 0x6005CDE1u32, 0x623CD2DCu32, 0x62B0F803u32,
+        0x63FF6FF9u32, 0x64F66D35u32, 0x652B70E2u32, 0x6BD131F0u32,
+        0x6DB6E8CDu32, 0x718BF5F8u32, 0x73E06F91u32, 0x744680A2u32,
+        0x74A66AF0u32, 0x75BBB672u32, 0x7603D3DBu32, 0x7663E368u32,
+        0x7DE6DCEDu32, 0x7F4677A8u32, 0x80A29E27u32, 0x8461E528u32,
+        0x858A930Bu32, 0x87630976u32, 0x887572D5u32, 0x88F03575u32,
+        0x89BE28F2u32, 0x89C9917Cu32, 0x8A85674Du32, 0x8B3EBA69u32,
+        0x8B72CDA1u32, 0x8B7ED64Bu32, 0x8CEEDD21u32, 0x938013A0u32,
+        0x95180230u32, 0x96328741u32, 0x9647570Bu32, 0x967A162Bu32,
+        0x98D5B343u32, 0x9C056962u32, 0x9D98AFA0u32, 0x9DC04436u32,
+        0x9F72ADD3u32, 0xA114EC67u32, 0xA2C7BA64u32, 0xA322DB75u32,
+        0xA397D042u32, 0xA41EF7E8u32, 0xA50777C6u32, 0xA53D12AEu32,
+        0xA547ADDEu32, 0xA5F85E4Du32, 0xA703A51Du32, 0xA75640E8u32,
+        0xA789E631u32, 0xA7FABF4Du32, 0xA91B0402u32, 0xA9B0C1D9u32,
+        0xAA6269A8u32, 0xAB447704u32, 0xACEE8542u32, 0xAD218FAFu32,
+        0xAEB78725u32, 0xAFF080A4u32, 0xB0A59804u32, 0xB3AC3478u32,
+        0xB48636C4u32, 0xB68D5625u32, 0xB72BC4E6u32, 0xB9BC6207u32,
+        0xBA901FE6u32, 0xBD100DBCu32, 0xBD28FDBFu32, 0xBD5A59FCu32,
+        0xBEB600ACu32, 0xBEF554A4u32, 0xBFCE3285u32, 0xC0158D8Bu32,
+        0xC01B4E7Cu32, 0xC10931CBu32, 0xC3476D0Cu32, 0xC9030138u32,
+        0xC94F6939u32, 0xC9645C41u32, 0xCA4C4600u32, 0xCA5AC370u32,
+        0xCD7BC431u32, 0xD01B570Du32, 0xD2E23FA9u32, 0xD8F88E1Au32,
+        0xD9B7653Eu32, 0xDA0EB71Au32, 0xDABBC2C0u32, 0xDB23E867u32,
+        0xDC751B40u32, 0xDEEFDFA7u32, 0xDFDD302Eu32, 0xE0DA8EFDu32,
+        0xE10183CEu32, 0xE315A0B2u32, 0xE3BF9A28u32, 0xE4046AFEu32,
+        0xE558748Du32, 0xE5E2B09Du32, 0xE6F2C1E7u32, 0xE9A1BD84u32,
+        0xEBE5F72Fu32, 0xECDCF2ABu32, 0xEDC34E1Au32, 0xEF3EFA34u32,
+        0xEF87A695u32, 0xEFEB2679u32, 0xF12EECC8u32, 0xF4E3CAA0u32,
+        0xF65544EEu32, 0xF80196C1u32, 0xF843818Du32, 0xFBA04F37u32,
+        0xFF0A21B7u32, 0xFF42DCC3u32,
+    ]
+}
+
+pub fn package_ready() -> bool {
+    true
+}

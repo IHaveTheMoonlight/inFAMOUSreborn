@@ -157,25 +157,34 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
         return -1;
 
     const char* remainder = ps3_path + best_len;
-    snprintf(host_buf, buf_size, "%s/%s%s", s_root_path,
-             s_path_mappings[best].host_path, remainder);
-
-    /* A mapped path with an empty remainder ends in a separator ("…/dev_hdd0/"),
-     * and stat() rejects that on Windows -- so the directory a game asks about
-     * reads as missing even when it is right there. Trim it. */
-    { size_t hl = strlen(host_buf);
-      while (hl > 1 && (host_buf[hl-1] == '/' ||
-                        host_buf[hl-1] == '\\')) {
-          host_buf[hl-1] = '\0'; hl--;
-      } }
-
-    /* Normalize slashes */
-    for (char* p = host_buf; *p; p++) {
 #ifdef _WIN32
-        if (*p == '/') *p = '\\';
+    const char sep = '\\';
 #else
-        if (*p == '\\') *p = '/';
+    const char sep = '/';
 #endif
+    extern int blood_hybrid_vfs_join_normalize_path(const char*, const char*, const char*, char, char*, size_t);
+    if (!blood_hybrid_vfs_join_normalize_path(s_root_path, s_path_mappings[best].host_path,
+                                              remainder, sep, host_buf, buf_size)) {
+        snprintf(host_buf, buf_size, "%s/%s%s", s_root_path,
+                 s_path_mappings[best].host_path, remainder);
+
+        /* A mapped path with an empty remainder ends in a separator ("…/dev_hdd0/"),
+         * and stat() rejects that on Windows -- so the directory a game asks about
+         * reads as missing even when it is right there. Trim it. */
+        { size_t hl = strlen(host_buf);
+          while (hl > 1 && (host_buf[hl-1] == '/' ||
+                            host_buf[hl-1] == '\\')) {
+              host_buf[hl-1] = '\0'; hl--;
+          } }
+
+        /* Normalize slashes */
+        for (char* p = host_buf; *p; p++) {
+#ifdef _WIN32
+            if (*p == '/') *p = '\\';
+#else
+            if (*p == '\\') *p = '/';
+#endif
+        }
     }
 
     extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
@@ -497,6 +506,10 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
         bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
+        if (bytes_read > 0) {
+            extern void rsx_watch_on_write(uint32_t, uint32_t);
+            rsx_watch_on_write((uint32_t)(uintptr_t)buf, (uint32_t)bytes_read);
+        }
     }
 
     { static int _n = 0;

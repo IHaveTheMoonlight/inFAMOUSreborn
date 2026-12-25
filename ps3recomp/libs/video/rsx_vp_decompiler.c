@@ -29,6 +29,7 @@
  *       o15 = TEX8. Unwritten outputs default to (0,0,0,1).
  */
 #include "rsx_vp_decompiler.h"
+#include "ps3emu/blood_hybrid.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,6 +220,15 @@ int rsx_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                           rsx_vp_input_analysis* analysis)
 {
     if (!ucode || !analysis) return -1;
+    if (blood_hybrid_enabled(BLOOD_MOD_RSX_VP_SHADER)) {
+        u32 b_mask = 0; int b_exact = 0;
+        int b_n = blood_hybrid_vp_analyze_inputs(ucode, max_bytes, &b_mask, &b_exact);
+        if (b_n > 0) {
+            analysis->input_mask = b_mask;
+            analysis->exact = b_exact;
+            return b_n;
+        }
+    }
     analysis->input_mask = 0;
     analysis->exact = 1;
     u32 off = 0;
@@ -273,9 +283,20 @@ int rsx_vp_decompile(const u8* ucode, u32 max_bytes, char* out, u32 out_size)
     return rsx_vp_decompile_ex(ucode, max_bytes, 0u, out, out_size);
 }
 
+int rsx_vp_decompile_legacy_ex(const u8* ucode, u32 max_bytes, u32 vtex_mask,
+                               char* out, u32 out_size)
+{
+    return rsx_vp_decompile_impl(
+        ucode, max_bytes, vtex_mask, 0, 0xFFFFu, out, out_size);
+}
+
 int rsx_vp_decompile_ex(const u8* ucode, u32 max_bytes, u32 vtex_mask,
                         char* out, u32 out_size)
 {
+    if (blood_hybrid_enabled(BLOOD_MOD_RSX_VP_SHADER)) {
+        int b_n = blood_hybrid_vp_decompile(ucode, max_bytes, vtex_mask, s_vp_branch_base, out, out_size);
+        if (b_n > 0) return b_n;
+    }
     return rsx_vp_decompile_impl(
         ucode, max_bytes, vtex_mask, 0, 0xFFFFu, out, out_size);
 }

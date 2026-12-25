@@ -3,6 +3,7 @@
  */
 
 #include "sys_event.h"
+#include "ps3emu/blood_hybrid.h"
 #include "../ps3_log.h"
 #include "sys_timer.h"             /* lv2_usec_deadline: sub-ms timed waits */
 #include "../memory/vm.h"
@@ -1163,9 +1164,12 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
     return CELL_OK;
 }
 
-/* Check if wait condition is met */
+/* Check if wait condition is met (routed through Native Blood DLL v4 Module #15) */
 static int flag_check(uint64_t pattern, uint64_t bitpat, uint32_t mode)
 {
+    int blood_res = 0;
+    if (blood_hybrid_lv2_eflag_match(pattern, bitpat, mode, &blood_res))
+        return blood_res;
     if (mode & SYS_EVENT_FLAG_WAIT_AND) {
         return (pattern & bitpat) == bitpat;
     } else {

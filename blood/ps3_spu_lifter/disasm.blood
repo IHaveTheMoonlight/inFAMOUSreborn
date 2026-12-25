@@ -1,0 +1,943 @@
+namespace ps3_spu_lifter
+
+// Complete Cell SPU 32-bit instruction decoder (ported faithfully from spu_disasm.py).
+// Prefix decode order per IBM Cell BE ISA v1.2 / RPCS3 SPUOpcodes.h:
+//   1. RRR  (4-bit  op4  = word >> 28)
+//   2. RI18 (7-bit  op7  = word >> 25)
+//   3. RI16 (9-bit  op9  = word >> 23) -- checked BEFORE RI10!
+//   4. Channel RR (11-bit op11 = word >> 21: rdch/wrch/rchcnt) -- checked BEFORE RI10!
+//   5. RI10 (8-bit  op8  = word >> 24)
+//   6. RI8  (10-bit op10 = word >> 22: cflts/cfltu/csflt/cuflt)
+//   7. RR   (11-bit op11 = word >> 21)
+//   8. RI7  (11-bit op11 = word >> 21: shifts/rotates & cbd/chd/cwd/cdd)
+//   9. Unknown (.word)
+
+@derive(Copy, Eq)
+pub enum SpuFormat {
+    Unknown,
+    RRR,
+    RI18,
+    RI16,
+    RI10,
+    RI8,
+    RI7,
+    RR,
+    Channel,
+}
+
+pub struct SpuInsn {
+    pub addr: u32 = 0u32
+    pub raw: u32 = 0u32
+    pub format: SpuFormat = .Unknown
+    pub mnemonic: str = ".word"
+    pub rt: u8 = 0u8
+    pub ra: u8 = 0u8
+    pub rb: u8 = 0u8
+    pub rc: u8 = 0u8
+    pub imm: i32 = 0i32
+    pub uimm: u32 = 0u32
+    pub target: u32 = 0u32
+    pub has_target: bool = false
+    pub channel: u8 = 0u8
+    pub int_enable: bool = false
+    pub int_disable: bool = false
+    pub operands: str = ""
+}
+
+pub fn spu_channel_name(ch: u8) -> str {
+    match ch {
+        0u8 => "SPU_RdEventStat",
+        1u8 => "SPU_WrEventMask",
+        2u8 => "SPU_WrEventAck",
+        3u8 => "SPU_RdSigNotify1",
+        4u8 => "SPU_RdSigNotify2",
+        7u8 => "SPU_WrDec",
+        8u8 => "SPU_RdDec",
+        9u8 => "MFC_WrMSSyncReq",
+        11u8 => "SPU_RdEventMask",
+        13u8 => "SPU_RdMachStat",
+        14u8 => "SPU_WrSRR0",
+        15u8 => "SPU_RdSRR0",
+        16u8 => "MFC_LSA",
+        17u8 => "MFC_EAH",
+        18u8 => "MFC_EAL",
+        19u8 => "MFC_Size",
+        20u8 => "MFC_TagID",
+        21u8 => "MFC_Cmd",
+        22u8 => "MFC_WrTagMask",
+        23u8 => "MFC_WrTagUpdate",
+        24u8 => "MFC_RdTagStat",
+        25u8 => "MFC_RdListStallStat",
+        26u8 => "MFC_WrListStallAck",
+        27u8 => "MFC_RdAtomicStat",
+        28u8 => "SPU_WrOutMbox",
+        29u8 => "SPU_RdInMbox",
+        30u8 => "SPU_WrOutIntrMbox",
+        _ => "",
+    }
+}
+
+priv fn fmt_channel(ch: u8) -> str {
+    let nm = spu_channel_name(ch)
+    if nm.len() > 0u64 {
+        return nm
+    }
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_str("ch")
+    b.push_u64(ch.to_u64())
+    b.into_str_lossy()
+}
+
+priv fn fmt_reg(mut b: std.bytes.Bytes, r: u8) {
+    b.push_str("$$r")
+    b.push_u64(r.to_u64())
+}
+
+priv fn fmt_hex(mut b: std.bytes.Bytes, v: u32) {
+    b.push_str("0x")
+    push_hex_upper(mut b, v.to_u64(), 1u64)
+}
+
+priv fn fmt_rrr_ops(rt: u8, ra: u8, rb: u8, rc: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(28u64)
+    fmt_reg(mut b, rt)
+    b.push_str(", ")
+    fmt_reg(mut b, ra)
+    b.push_str(", ")
+    fmt_reg(mut b, rb)
+    b.push_str(", ")
+    fmt_reg(mut b, rc)
+    b.into_str_lossy()
+}
+
+priv fn fmt_rr3_ops(rt: u8, ra: u8, rb: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    fmt_reg(mut b, rt)
+    b.push_str(", ")
+    fmt_reg(mut b, ra)
+    b.push_str(", ")
+    fmt_reg(mut b, rb)
+    b.into_str_lossy()
+}
+
+priv fn fmt_rr2_ops(rt: u8, ra: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(14u64)
+    fmt_reg(mut b, rt)
+    b.push_str(", ")
+    fmt_reg(mut b, ra)
+    b.into_str_lossy()
+}
+
+priv fn fmt_ri_hex_ops(rt: u8, val: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    fmt_reg(mut b, rt)
+    b.push_str(", ")
+    fmt_hex(mut b, val)
+    b.into_str_lossy()
+}
+
+priv fn fmt_ri_dec_ops(rt: u8, val: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    fmt_reg(mut b, rt)
+    b.push_str(", ")
+    b.push_i64(val.to_i64())
+    b.into_str_lossy()
+}
+
+priv fn fmt_rri_dec_ops(rt: u8, ra: u8, val: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    fmt_reg(mut b, rt)
+    b.push_str(", ")
+    fmt_reg(mut b, ra)
+    b.push_str(", ")
+    b.push_i64(val.to_i64())
+    b.into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn fmt_ls_d_ops(rt: u8, ra: u8, offset: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    fmt_reg(mut b, rt)
+    b.push_str(", ")
+    if offset < 0i32 {
+        b.push_str("-0x")
+        let mag = (0i32 - offset).to_u32()
+        push_hex_upper(mut b, mag.to_u64(), 1u64)
+    } else {
+        fmt_hex(mut b, offset.to_u32())
+    }
+    b.push_byte(40u8)
+    fmt_reg(mut b, ra)
+    b.push_byte(41u8)
+    b.into_str_lossy()
+}
+
+priv fn fmt_hex_pair(a: u32, c: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(26u64)
+    fmt_hex(mut b, a)
+    b.push_str(", ")
+    fmt_hex(mut b, c)
+    b.into_str_lossy()
+}
+
+priv fn fmt_hex_reg(a: u32, r: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(20u64)
+    fmt_hex(mut b, a)
+    b.push_str(", ")
+    fmt_reg(mut b, r)
+    b.into_str_lossy()
+}
+
+priv fn decode_rrr_mnemonic(op4: u32) -> Option<str> {
+    match op4 {
+        0x8u32 => .Some("selb"),
+        0xBu32 => .Some("shufb"),
+        0xCu32 => .Some("mpya"),
+        0xDu32 => .Some("fnms"),
+        0xEu32 => .Some("fma"),
+        0xFu32 => .Some("fms"),
+        _ => .None,
+    }
+}
+
+priv fn decode_ri18_mnemonic(op7: u32) -> Option<str> {
+    match op7 {
+        0x21u32 => .Some("ila"),
+        0x08u32 => .Some("hbra"),
+        0x09u32 => .Some("hbrr"),
+        _ => .None,
+    }
+}
+
+priv fn decode_ri16_mnemonic(op9: u32) -> Option<str> {
+    match op9 {
+        0x081u32 => .Some("il"),
+        0x082u32 => .Some("ilhu"),
+        0x083u32 => .Some("ilh"),
+        0x0C1u32 => .Some("iohl"),
+        0x060u32 => .Some("bra"),
+        0x061u32 => .Some("lqa"),
+        0x062u32 => .Some("brasl"),
+        0x064u32 => .Some("br"),
+        0x065u32 => .Some("fsmbi"),
+        0x066u32 => .Some("brsl"),
+        0x067u32 => .Some("lqr"),
+        0x040u32 => .Some("brz"),
+        0x041u32 => .Some("stqa"),
+        0x042u32 => .Some("brnz"),
+        0x044u32 => .Some("brhz"),
+        0x046u32 => .Some("brhnz"),
+        0x047u32 => .Some("stqr"),
+        _ => .None,
+    }
+}
+
+priv fn decode_ri10_mnemonic(op8: u32) -> Option<str> {
+    match op8 {
+        0x34u32 => .Some("lqd"),
+        0x24u32 => .Some("stqd"),
+        0x1Cu32 => .Some("ai"),
+        0x0Cu32 => .Some("sfi"),
+        0x1Du32 => .Some("ahi"),
+        0x0Du32 => .Some("sfhi"),
+        0x14u32 => .Some("andi"),
+        0x04u32 => .Some("ori"),
+        0x05u32 => .Some("orhi"),
+        0x15u32 => .Some("andhi"),
+        0x16u32 => .Some("andbi"),
+        0x44u32 => .Some("xori"),
+        0x06u32 => .Some("orbi"),
+        0x45u32 => .Some("xorhi"),
+        0x46u32 => .Some("xorbi"),
+        0x7Cu32 => .Some("ceqi"),
+        0x7Du32 => .Some("ceqhi"),
+        0x7Eu32 => .Some("ceqbi"),
+        0x4Cu32 => .Some("cgti"),
+        0x4Du32 => .Some("cgthi"),
+        0x4Eu32 => .Some("cgtbi"),
+        0x5Cu32 => .Some("clgti"),
+        0x5Du32 => .Some("clgthi"),
+        0x5Eu32 => .Some("clgtbi"),
+        0x74u32 => .Some("mpyi"),
+        0x75u32 => .Some("mpyui"),
+        0x7Fu32 => .Some("heqi"),
+        0x4Fu32 => .Some("hgti"),
+        0x5Fu32 => .Some("hlgti"),
+        _ => .None,
+    }
+}
+
+priv fn decode_ri8_mnemonic(op10: u32) -> Option<str> {
+    match op10 {
+        0x1D8u32 => .Some("cflts"),
+        0x1D9u32 => .Some("cfltu"),
+        0x1DAu32 => .Some("csflt"),
+        0x1DBu32 => .Some("cuflt"),
+        _ => .None,
+    }
+}
+
+priv fn decode_rr_mnemonic(op11: u32) -> Option<str> {
+    match op11 {
+        // control
+        0x000u32 => .Some("stop"),
+        0x001u32 => .Some("lnop"),
+        0x002u32 => .Some("sync"),
+        0x003u32 => .Some("dsync"),
+        0x00Cu32 => .Some("mfspr"),
+        0x10Cu32 => .Some("mtspr"),
+        0x201u32 => .Some("nop"),
+        0x140u32 => .Some("stopd"),
+        // integer arithmetic
+        0x040u32 => .Some("sf"),
+        0x041u32 => .Some("or"),
+        0x042u32 => .Some("bg"),
+        0x048u32 => .Some("sfh"),
+        0x049u32 => .Some("nor"),
+        0x053u32 => .Some("absdb"),
+        0x0C0u32 => .Some("a"),
+        0x0C1u32 => .Some("and"),
+        0x0C2u32 => .Some("cg"),
+        0x0C8u32 => .Some("ah"),
+        0x0C9u32 => .Some("nand"),
+        0x0D3u32 => .Some("avgb"),
+        0x340u32 => .Some("addx"),
+        0x341u32 => .Some("sfx"),
+        0x342u32 => .Some("cgx"),
+        0x343u32 => .Some("bgx"),
+        0x346u32 => .Some("mpyhha"),
+        0x34Eu32 => .Some("mpyhhau"),
+        // rotate / shift (register-variable)
+        0x058u32 => .Some("rot"),
+        0x059u32 => .Some("rotm"),
+        0x05Au32 => .Some("rotma"),
+        0x05Bu32 => .Some("shl"),
+        0x05Cu32 => .Some("roth"),
+        0x05Du32 => .Some("rothm"),
+        0x05Eu32 => .Some("rotmah"),
+        0x05Fu32 => .Some("shlh"),
+        0x1CCu32 => .Some("rotqbybi"),
+        0x1CDu32 => .Some("rotqmbybi"),
+        0x1CFu32 => .Some("shlqbybi"),
+        0x1D8u32 => .Some("rotqbi"),
+        0x1D9u32 => .Some("rotqmbi"),
+        0x1DBu32 => .Some("shlqbi"),
+        0x1DCu32 => .Some("rotqby"),
+        0x1DDu32 => .Some("rotqmby"),
+        0x1DFu32 => .Some("shlqby"),
+        // gather / fsm / count / extend
+        0x1B0u32 => .Some("gb"),
+        0x1B1u32 => .Some("gbh"),
+        0x1B2u32 => .Some("gbb"),
+        0x1B4u32 => .Some("fsm"),
+        0x1B5u32 => .Some("fsmh"),
+        0x1B6u32 => .Some("fsmb"),
+        0x2A5u32 => .Some("clz"),
+        0x2A6u32 => .Some("xswd"),
+        0x2AEu32 => .Some("xshw"),
+        0x2B4u32 => .Some("cntb"),
+        0x2B6u32 => .Some("xsbh"),
+        0x1F0u32 => .Some("orx"),
+        // generate-controls x-form
+        0x1D4u32 => .Some("cbx"),
+        0x1D5u32 => .Some("chx"),
+        0x1D6u32 => .Some("cwx"),
+        0x1D7u32 => .Some("cdx"),
+        // load/store indexed
+        0x1C4u32 => .Some("lqx"),
+        0x144u32 => .Some("stqx"),
+        // branches (register-indirect) + hbr
+        0x1A8u32 => .Some("bi"),
+        0x1A9u32 => .Some("bisl"),
+        0x1AAu32 => .Some("iret"),
+        0x1ABu32 => .Some("bisled"),
+        0x128u32 => .Some("biz"),
+        0x129u32 => .Some("binz"),
+        0x12Au32 => .Some("bihz"),
+        0x12Bu32 => .Some("bihnz"),
+        0x1ACu32 => .Some("hbr"),
+        // logical
+        0x241u32 => .Some("xor"),
+        0x249u32 => .Some("eqv"),
+        0x2C1u32 => .Some("andc"),
+        0x2C9u32 => .Some("orc"),
+        // compares
+        0x240u32 => .Some("cgt"),
+        0x248u32 => .Some("cgth"),
+        0x250u32 => .Some("cgtb"),
+        0x253u32 => .Some("sumb"),
+        0x258u32 => .Some("hgt"),
+        0x2C0u32 => .Some("clgt"),
+        0x2C8u32 => .Some("clgth"),
+        0x2D0u32 => .Some("clgtb"),
+        0x2D8u32 => .Some("hlgt"),
+        0x3C0u32 => .Some("ceq"),
+        0x3C8u32 => .Some("ceqh"),
+        0x3D0u32 => .Some("ceqb"),
+        0x3D8u32 => .Some("heq"),
+        // multiply
+        0x3C4u32 => .Some("mpy"),
+        0x3C5u32 => .Some("mpyh"),
+        0x3C6u32 => .Some("mpyhh"),
+        0x3C7u32 => .Some("mpys"),
+        0x3CCu32 => .Some("mpyu"),
+        0x3CEu32 => .Some("mpyhhu"),
+        // floating point
+        0x2C2u32 => .Some("fcgt"),
+        0x2C3u32 => .Some("dfcgt"),
+        0x2C4u32 => .Some("fa"),
+        0x2C5u32 => .Some("fs"),
+        0x2C6u32 => .Some("fm"),
+        0x2CAu32 => .Some("fcmgt"),
+        0x2CBu32 => .Some("dfcmgt"),
+        0x2CCu32 => .Some("dfa"),
+        0x2CDu32 => .Some("dfs"),
+        0x2CEu32 => .Some("dfm"),
+        0x35Cu32 => .Some("dfma"),
+        0x35Du32 => .Some("dfms"),
+        0x35Eu32 => .Some("dfnms"),
+        0x35Fu32 => .Some("dfnma"),
+        0x3C2u32 => .Some("fceq"),
+        0x3C3u32 => .Some("dfceq"),
+        0x3CAu32 => .Some("fcmeq"),
+        0x3CBu32 => .Some("dfcmeq"),
+        0x3B8u32 => .Some("fesd"),
+        0x3B9u32 => .Some("frds"),
+        0x398u32 => .Some("fscrrd"),
+        0x3BAu32 => .Some("fscrwr"),
+        0x3BFu32 => .Some("dftsv"),
+        0x3D4u32 => .Some("fi"),
+        0x1B8u32 => .Some("frest"),
+        0x1B9u32 => .Some("frsqest"),
+        _ => .None,
+    }
+}
+
+priv fn decode_ri7_mnemonic(op11: u32) -> Option<str> {
+    match op11 {
+        0x078u32 => .Some("roti"),
+        0x079u32 => .Some("rotmi"),
+        0x07Au32 => .Some("rotmai"),
+        0x07Bu32 => .Some("shli"),
+        0x07Cu32 => .Some("rothi"),
+        0x07Du32 => .Some("rothmi"),
+        0x07Eu32 => .Some("rotmahi"),
+        0x07Fu32 => .Some("shlhi"),
+        0x1F4u32 => .Some("cbd"),
+        0x1F5u32 => .Some("chd"),
+        0x1F6u32 => .Some("cwd"),
+        0x1F7u32 => .Some("cdd"),
+        0x1F8u32 => .Some("rotqbii"),
+        0x1F9u32 => .Some("rotqmbii"),
+        0x1FBu32 => .Some("shlqbii"),
+        0x1FCu32 => .Some("rotqbyi"),
+        0x1FDu32 => .Some("rotqmbyi"),
+        0x1FFu32 => .Some("shlqbyi"),
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+pub fn decode_spu_insn(word: u32, addr: u32) -> SpuInsn {
+    let op4 = (word >> 28u32) & 0xFu32
+    let op7 = (word >> 25u32) & 0x7Fu32
+    let op8 = (word >> 24u32) & 0xFFu32
+    let op9 = (word >> 23u32) & 0x1FFu32
+    let op10 = (word >> 22u32) & 0x3FFu32
+    let op11 = (word >> 21u32) & 0x7FFu32
+
+    let rt = (word & 0x7Fu32).to_u8()
+    let ra = ((word >> 7u32) & 0x7Fu32).to_u8()
+    let rb = ((word >> 14u32) & 0x7Fu32).to_u8()
+    let rc_hi = ((word >> 21u32) & 0x7Fu32).to_u8()
+
+    let i10 = sign_extend((word >> 14u32) & 0x3FFu32, 10u32)
+    let i16_raw = (word >> 7u32) & 0xFFFFu32
+    let i16 = sign_extend(i16_raw, 16u32)
+    let i18 = (word >> 7u32) & 0x3FFFFu32
+
+    // 1. RRR format (4-bit opcode): OP(4) RT(7) RB(7) RA(7) RC(7)
+    if decode_rrr_mnemonic(op4) is .Some(mne) {
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .RRR,
+            mnemonic: mne,
+            rt: rc_hi,
+            ra,
+            rb,
+            rc: rt,
+            operands: fmt_rrr_ops(rc_hi, ra, rb, rt),
+        }
+    }
+
+    // 2. RI18 format (7-bit opcode): OP(7) I18(18) RT(7)
+    if decode_ri18_mnemonic(op7) is .Some(mne) {
+        if mne == "ila" {
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI18,
+                mnemonic: mne,
+                rt,
+                uimm: i18,
+                imm: i18.to_i32(),
+                operands: fmt_ri_hex_ops(rt, i18),
+            }
+        }
+        if mne == "hbra" {
+            let r0h = (i18 >> 16u32) & 0x3u32
+            let i16f = i18 & 0xFFFFu32
+            let brinst_raw = (r0h << 7u32) | rt.to_u32()
+            let brinst = ((sign_extend(brinst_raw, 9u32) * 4i32).to_u32()) + addr
+            let brtarg = i16f << 2u32
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI18,
+                mnemonic: mne,
+                rt,
+                uimm: brtarg,
+                target: brtarg,
+                operands: fmt_hex_pair(brinst, brtarg),
+            }
+        }
+        // hbrr
+        let roh = (i18 >> 16u32) & 0x3u32
+        let brinst_raw = (roh << 7u32) | rt.to_u32()
+        let brinst = ((sign_extend(brinst_raw, 9u32) * 4i32).to_u32()) + addr
+        let brtarg = (((sign_extend(i18, 18u32) * 4i32).to_u32()) + addr) & SPU_LS_MASK
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .RI18,
+            mnemonic: mne,
+            rt,
+            uimm: brtarg,
+            target: brtarg,
+            operands: fmt_hex_pair(brinst, brtarg),
+        }
+    }
+
+    // 3. RI16 format (9-bit opcode) -- MUST precede RI10!
+    if decode_ri16_mnemonic(op9) is .Some(mne) {
+        if mne == "lqa" || mne == "stqa" {
+            let lsa = (i16_raw << 2u32) & SPU_LS_ALIGN16_MASK
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                rt,
+                uimm: lsa,
+                target: lsa,
+                operands: fmt_ri_hex_ops(rt, lsa),
+            }
+        }
+        if mne == "lqr" || mne == "stqr" {
+            let lsa = (addr + (i16 * 4i32).to_u32()) & SPU_LS_ALIGN16_MASK
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                rt,
+                imm: i16,
+                uimm: lsa,
+                target: lsa,
+                operands: fmt_ri_hex_ops(rt, lsa),
+            }
+        }
+        if mne == "il" {
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                rt,
+                imm: i16,
+                uimm: i16_raw,
+                operands: fmt_ri_dec_ops(rt, i16),
+            }
+        }
+        if mne == "iohl" || mne == "ilh" || mne == "ilhu" || mne == "fsmbi" {
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                rt,
+                imm: i16_raw.to_i32(),
+                uimm: i16_raw,
+                operands: fmt_ri_hex_ops(rt, i16_raw),
+            }
+        }
+        if mne == "brz" || mne == "brnz" || mne == "brhz" || mne == "brhnz" {
+            let tgt = (addr + (i16 * 4i32).to_u32()) & SPU_LS_MASK
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                rt,
+                imm: i16,
+                target: tgt,
+                has_target: true,
+                operands: fmt_ri_hex_ops(rt, tgt),
+            }
+        }
+        if mne == "br" {
+            let tgt = (addr + (i16 * 4i32).to_u32()) & SPU_LS_MASK
+            let b = std.bytes.Bytes.with_capacity(12u64)
+            fmt_hex(mut b, tgt)
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                imm: i16,
+                target: tgt,
+                has_target: true,
+                operands: b.into_str_lossy(),
+            }
+        }
+        if mne == "brsl" {
+            let tgt = (addr + (i16 * 4i32).to_u32()) & SPU_LS_MASK
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                rt,
+                imm: i16,
+                target: tgt,
+                has_target: true,
+                operands: fmt_ri_hex_ops(rt, tgt),
+            }
+        }
+        if mne == "bra" {
+            let tgt = (i16 * 4i32).to_u32() & SPU_LS_MASK
+            let b = std.bytes.Bytes.with_capacity(12u64)
+            fmt_hex(mut b, tgt)
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI16,
+                mnemonic: mne,
+                imm: i16,
+                target: tgt,
+                has_target: true,
+                operands: b.into_str_lossy(),
+            }
+        }
+        // brasl
+        let tgt = (i16 * 4i32).to_u32() & SPU_LS_MASK
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .RI16,
+            mnemonic: mne,
+            rt,
+            imm: i16,
+            target: tgt,
+            has_target: true,
+            operands: fmt_ri_hex_ops(rt, tgt),
+        }
+    }
+
+    // 4. Channel instructions (MUST precede RI10: wrch 0x10D shares op8=0x21 with shli)
+    if op11 == 0x00Du32 || op11 == 0x00Fu32 {
+        let mne = if op11 == 0x00Du32 { "rdch" } else { "rchcnt" }
+        let b = std.bytes.Bytes.with_capacity(28u64)
+        fmt_reg(mut b, rt)
+        b.push_str(", ")
+        b.push_str(fmt_channel(ra))
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .Channel,
+            mnemonic: mne,
+            rt,
+            channel: ra,
+            uimm: ra.to_u32(),
+            operands: b.into_str_lossy(),
+        }
+    }
+    if op11 == 0x10Du32 {
+        let b = std.bytes.Bytes.with_capacity(28u64)
+        b.push_str(fmt_channel(ra))
+        b.push_str(", ")
+        fmt_reg(mut b, rt)
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .Channel,
+            mnemonic: "wrch",
+            rt,
+            channel: ra,
+            uimm: ra.to_u32(),
+            operands: b.into_str_lossy(),
+        }
+    }
+
+    // 5. RI10 format (8-bit opcode)
+    if decode_ri10_mnemonic(op8) is .Some(mne) {
+        if mne == "lqd" || mne == "stqd" {
+            let off = i10 * 16i32
+            return SpuInsn {
+                addr,
+                raw: word,
+                format: .RI10,
+                mnemonic: mne,
+                rt,
+                ra,
+                imm: off,
+                uimm: off.to_u32(),
+                operands: fmt_ls_d_ops(rt, ra, off),
+            }
+        }
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .RI10,
+            mnemonic: mne,
+            rt,
+            ra,
+            imm: i10,
+            uimm: i10.to_u32(),
+            operands: fmt_rri_dec_ops(rt, ra, i10),
+        }
+    }
+
+    // 6. RI8 format (10-bit opcode, 8-bit unsigned scale immediate)
+    if decode_ri8_mnemonic(op10) is .Some(mne) {
+        let i8u = (word >> 14u32) & 0xFFu32
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .RI8,
+            mnemonic: mne,
+            rt,
+            ra,
+            imm: i8u.to_i32(),
+            uimm: i8u,
+            operands: fmt_rri_dec_ops(rt, ra, i8u.to_i32()),
+        }
+    }
+
+    // 7. RR format (11-bit opcode)
+    if decode_rr_mnemonic(op11) is .Some(mne) {
+        let ie = (word & 0x40000u32) != 0u32
+        let id = (word & 0x80000u32) != 0u32
+        if mne == "bi" {
+            let b = std.bytes.Bytes.with_capacity(8u64)
+            fmt_reg(mut b, ra)
+            return SpuInsn {
+                addr, raw: word, format: .RR, mnemonic: mne,
+                rt, ra, int_enable: ie, int_disable: id,
+                operands: b.into_str_lossy(),
+            }
+        }
+        if mne == "bisl" || mne == "bisled" || mne == "biz" || mne == "binz" || mne == "bihz" || mne == "bihnz" {
+            return SpuInsn {
+                addr, raw: word, format: .RR, mnemonic: mne,
+                rt, ra, int_enable: ie, int_disable: id,
+                operands: fmt_rr2_ops(rt, ra),
+            }
+        }
+        if mne == "iret" {
+            return SpuInsn {
+                addr, raw: word, format: .RR, mnemonic: mne,
+                rt, ra, int_enable: ie, int_disable: id,
+                operands: "",
+            }
+        }
+        if mne == "hbr" {
+            let roh = (word >> 14u32) & 0x3u32
+            let brinst_raw = (roh << 7u32) | rt.to_u32()
+            let brinst = ((sign_extend(brinst_raw, 9u32) * 4i32).to_u32()) + addr
+            return SpuInsn {
+                addr, raw: word, format: .RR, mnemonic: mne,
+                rt, ra, uimm: brinst,
+                operands: fmt_hex_reg(brinst, ra),
+            }
+        }
+        if mne == "stop" {
+            let code = word & 0x3FFFu32
+            let b = std.bytes.Bytes.with_capacity(10u64)
+            fmt_hex(mut b, code)
+            return SpuInsn {
+                addr, raw: word, format: .RR, mnemonic: mne,
+                uimm: code, imm: code.to_i32(),
+                operands: b.into_str_lossy(),
+            }
+        }
+        if mne == "sync" {
+            let actual = if (word & 0x00100000u32) != 0u32 { "syncc" } else { "sync" }
+            return SpuInsn { addr, raw: word, format: .RR, mnemonic: actual, operands: "" }
+        }
+        if mne == "lnop" || mne == "nop" || mne == "dsync" || mne == "stopd" {
+            return SpuInsn { addr, raw: word, format: .RR, mnemonic: mne, operands: "" }
+        }
+        if mne == "clz" || mne == "cntb" || mne == "gb" || mne == "gbh" || mne == "gbb"
+            || mne == "fscrrd" || mne == "orx" || mne == "fsm" || mne == "fsmh" || mne == "fsmb"
+            || mne == "xsbh" || mne == "xshw" || mne == "xswd" || mne == "fesd" || mne == "frds"
+            || mne == "frest" || mne == "frsqest" || mne == "mfspr" {
+            return SpuInsn {
+                addr, raw: word, format: .RR, mnemonic: mne,
+                rt, ra, operands: fmt_rr2_ops(rt, ra),
+            }
+        }
+        return SpuInsn {
+            addr, raw: word, format: .RR, mnemonic: mne,
+            rt, ra, rb, operands: fmt_rr3_ops(rt, ra, rb),
+        }
+    }
+
+    // 8. RI7 format (11-bit opcode, 7-bit immediate)
+    if decode_ri7_mnemonic(op11) is .Some(mne) {
+        let is_unsigned = mne == "cbd" || mne == "chd" || mne == "cwd" || mne == "cdd"
+        let imm_val = if is_unsigned { rb.to_i32() } else { sign_extend(rb.to_u32(), 7u32) }
+        return SpuInsn {
+            addr,
+            raw: word,
+            format: .RI7,
+            mnemonic: mne,
+            rt,
+            ra,
+            imm: imm_val,
+            uimm: rb.to_u32(),
+            operands: fmt_rri_dec_ops(rt, ra, imm_val),
+        }
+    }
+
+    // 9. Fallback (.word)
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("0x")
+    push_hex_upper(mut b, word.to_u64(), 8u64)
+    SpuInsn {
+        addr,
+        raw: word,
+        format: .Unknown,
+        mnemonic: ".word",
+        uimm: word,
+        operands: b.into_str_lossy(),
+    }
+}
+
+@overflow(wrap)
+pub fn disassemble_spu(data: [u8], base_addr: u32) -> Vec<SpuInsn> {
+    let n = data.len() / 4u64
+    let out = Vec.with_capacity<SpuInsn>(n)
+    for i in 0u64..n {
+        let off = i * 4u64
+        let raw = ps3_core.read_be_u32(data, off)
+        let addr = base_addr + off.to_u32()
+        out.push(decode_spu_insn(raw, addr))
+    }
+    out
+}
+
+pub fn format_spu_insn(ins: SpuInsn) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    push_hex_upper(mut b, ins.addr.to_u64(), 8u64)
+    b.push_str(":  ")
+    push_hex_upper(mut b, ins.raw.to_u64(), 8u64)
+    b.push_str("  ")
+    b.push_str(ins.mnemonic)
+    let pad = if ins.mnemonic.len() < 12u64 { 12u64 - ins.mnemonic.len() } else { 1u64 }
+    for _p in 0u64..pad {
+        b.push_byte(32u8)
+    }
+    b.push_str(ins.operands)
+    b.into_str_lossy()
+}
+
+// ============================================================================
+// Instruction Classification Helpers
+// ============================================================================
+
+pub fn spu_is_cond_branch(mn: str) -> bool {
+    mn == "brz" || mn == "brnz" || mn == "brhz" || mn == "brhnz"
+}
+
+pub fn spu_is_cond_indirect_branch(mn: str) -> bool {
+    mn == "biz" || mn == "binz" || mn == "bihz" || mn == "bihnz"
+}
+
+pub fn spu_is_direct_branch(mn: str) -> bool {
+    mn == "br" || mn == "bra" || mn == "brsl" || mn == "brasl" || spu_is_cond_branch(mn)
+}
+
+pub fn spu_is_indirect_branch(mn: str) -> bool {
+    mn == "bi" || mn == "bisl" || mn == "bisled" || spu_is_cond_indirect_branch(mn)
+}
+
+pub fn spu_is_call(mn: str) -> bool {
+    mn == "brsl" || mn == "brasl" || mn == "bisl" || mn == "bisled"
+}
+
+pub fn spu_is_terminator(mn: str) -> bool {
+    mn == "br" || mn == "bra" || mn == "bi" || mn == "iret" || mn == "stop" || mn == "stopd"
+}
+
+pub fn spu_is_no_rt_write(mn: str) -> bool {
+    mn == "stop" || mn == "stopd" || mn == "lnop" || mn == "nop"
+        || mn == "sync" || mn == "syncc" || mn == "dsync"
+        || mn == "bi" || mn == "iret" || spu_is_cond_indirect_branch(mn)
+        || mn == "br" || mn == "bra" || spu_is_cond_branch(mn)
+        || mn == "hbr" || mn == "hbra" || mn == "hbrr"
+        || mn == "stqd" || mn == "stqa" || mn == "stqr" || mn == "stqx"
+        || mn == "wrch"
+        || mn == "hgt" || mn == "hlgt" || mn == "heq"
+        || mn == "hgti" || mn == "hlgti" || mn == "heqi"
+        || mn == ".word" || mn == "mtspr" || mn == "fscrwr"
+}
+
+pub fn spu_dest_reg(ins: SpuInsn) -> u8 {
+    // RRR stores RT in bits 21..27, which decode_spu_insn already placed in ins.rt.
+    ins.rt
+}
+
+pub fn spu_is_identity_move(ins: SpuInsn) -> bool {
+    (ins.mnemonic == "ai" || ins.mnemonic == "ori") && ins.rt == ins.ra && ins.imm == 0i32
+}
+
+pub fn spu_bi_target_reg(ins: SpuInsn) -> Option<u8> {
+    if ins.mnemonic == "bi" || spu_is_cond_indirect_branch(ins.mnemonic) {
+        return .Some(ins.ra)
+    }
+    .None
+}
+
+pub fn spu_branch_target(ins: SpuInsn) -> Option<u32> {
+    if ins.has_target && spu_is_direct_branch(ins.mnemonic) {
+        return .Some(ins.target)
+    }
+    .None
+}
+
+pub fn spu_is_return_r0(ins: SpuInsn) -> bool {
+    ins.mnemonic == "bi" && ins.ra == 0u8
+}
+
+pub fn clone_spu_insn(ins: SpuInsn) -> SpuInsn {
+    SpuInsn {
+        addr: ins.addr,
+        raw: ins.raw,
+        format: ins.format,
+        mnemonic: ins.mnemonic.clone(),
+        rt: ins.rt,
+        ra: ins.ra,
+        rb: ins.rb,
+        rc: ins.rc,
+        imm: ins.imm,
+        uimm: ins.uimm,
+        target: ins.target,
+        has_target: ins.has_target,
+        channel: ins.channel,
+        int_enable: ins.int_enable,
+        int_disable: ins.int_disable,
+        operands: ins.operands.clone(),
+    }
+}

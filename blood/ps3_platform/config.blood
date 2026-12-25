@@ -1,0 +1,454 @@
+namespace ps3_platform
+
+// ============================================================================
+// Runtime & Platform Configuration
+// Ports: include/ps3emu/yz_runtime_config.h + env-driven host config
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct RuntimeConfig {
+    pub movie_hle: i32 = 0i32
+    pub auto_start: i32 = 0i32
+    pub auto_new_game: i32 = 0i32
+    pub auto_new_game_circle: i32 = 0i32
+
+    pub skip_voice: i32 = 0i32
+    pub a010_render_enable: i32 = 0i32
+    pub a010_model_retry: i32 = 0i32
+    pub a010_palette_repair: i32 = 0i32
+    pub a010_camera_handoff: i32 = 0i32
+    pub a010_stage_classify_repair: i32 = 0i32
+    pub a010_force_stage_meshes: i32 = 0i32
+    pub a010_force_stage_main: i32 = 0i32
+    pub a010_stage_group_wait: i32 = 0i32
+    pub a010_start_reference: i32 = 0i32
+    pub a010_reference_874: i32 = 0i32
+
+    pub xf_ieee: i32 = 0i32
+    pub no_taskreload: i32 = 0i32
+    pub ctxshadow: i32 = 0i32
+    pub no_ctxshadow: i32 = 0i32
+    pub no_ctxsave: i32 = 0i32
+    pub no_resvsw: i32 = 0i32
+    pub resume_hold_ms: i32 = 0i32
+    pub no_ctxrestore: i32 = 0i32
+    pub ch_nonblock: i32 = 0i32
+    pub ch_strict: i32 = 0i32
+    pub no_throw_retry: i32 = 0i32
+    pub nolaunch: i32 = 0i32
+    pub no_mgmt: i32 = 0i32
+    pub fixexit: i32 = 0i32
+    pub starttask_hook: i32 = 0i32
+    pub job_wildcard_ok: i32 = 0i32
+    pub kern_wildcard_ok: i32 = 0i32
+    pub sentinel_guard: i32 = 0i32
+    pub no_imgstack: i32 = 0i32
+    pub no_modreload: i32 = 0i32
+    pub no_launch_unwind: i32 = 0i32
+    pub noresume: i32 = 0i32
+    pub coret_gen: i32 = 0i32
+    pub coret_legacy: i32 = 0i32
+    pub pollforce: i32 = 0i32
+    pub nohelpret: i32 = 0i32
+    pub no_recwait: i32 = 0i32
+    pub no_dmaguard: i32 = 0i32
+    pub nullpage_fail: i32 = 0i32
+    pub no_llfast: i32 = 0i32
+    pub no_spubackoff: i32 = 0i32
+    pub no_lrwake: i32 = 0i32
+    pub frc: i32 = 0i32
+    pub frc3: i32 = 0i32
+    pub force_wid0: i32 = 0i32
+    pub force_wid1: i32 = 0i32
+    pub clearrun: i32 = 0i32
+    pub clearrun3: i32 = 0i32
+    pub tagread_repair: i32 = 0i32
+    pub spu_lockstep: i32 = 0i32
+    pub lockstep_quantum: u64 = 0u64
+}
+
+pub fn RuntimeConfig.default() -> RuntimeConfig {
+    RuntimeConfig {}
+}
+
+priv fn env_flag_from_str(v: str) -> i32 {
+    let t = std.text.trim_view(v)
+    if t.len() == 0u64 { return 0i32 }
+    if t == "0" { return 0i32 }
+    if std.text.eq_ignore_ascii_case(t, "false") { return 0i32 }
+    if std.text.eq_ignore_ascii_case(t, "no") { return 0i32 }
+    if std.text.eq_ignore_ascii_case(t, "off") { return 0i32 }
+    if std.text.eq_ignore_ascii_case(t, "true") { return 1i32 }
+    if std.text.eq_ignore_ascii_case(t, "yes") { return 1i32 }
+    if std.text.eq_ignore_ascii_case(t, "on") { return 1i32 }
+    let parsed: Option<i32> = try std.num.parse_i32(t)
+    match parsed {
+        .Some(n) => if n != 0i32 { 1i32 } else { 0i32 },
+        .None => 1i32,
+    }
+}
+
+priv fn env_i32_from_str(v: str, fallback: i32) -> i32 {
+    let t = std.text.trim_view(v)
+    if t.len() == 0u64 { return fallback }
+    (try std.num.parse_i32(t)).ok() ?? fallback
+}
+
+priv fn env_u64_from_str(v: str, fallback: u64) -> u64 {
+    let t = std.text.trim_view(v)
+    if t.len() == 0u64 { return fallback }
+    if std.text.starts_with(t, "0x") || std.text.starts_with(t, "0X") {
+        let hex_part: view str = t[2..]
+        return (try std.num.parse_u64_radix(hex_part, 16u8)).ok() ?? fallback
+    }
+    (try std.num.parse_u64(t)).ok() ?? fallback
+}
+
+priv fn env_lookup_flag(m: Map<str, str>, key: str) -> i32 {
+    if m.get_view_str(key) is .Some(v) {
+        env_flag_from_str(v)
+    } else {
+        0i32
+    }
+}
+
+priv fn env_lookup_i32(m: Map<str, str>, key: str, fallback: i32) -> i32 {
+    if m.get_view_str(key) is .Some(v) {
+        env_i32_from_str(v, fallback)
+    } else {
+        fallback
+    }
+}
+
+priv fn env_lookup_u64(m: Map<str, str>, key: str, fallback: u64) -> u64 {
+    if m.get_view_str(key) is .Some(v) {
+        env_u64_from_str(v, fallback)
+    } else {
+        fallback
+    }
+}
+
+priv fn env_lookup_str(m: Map<str, str>, key: str, fallback: str) -> str {
+    if m.get_view_str(key) is .Some(v) {
+        let t = std.text.trim(v)
+        if t.len() > 0u64 { t } else { fallback }
+    } else {
+        fallback
+    }
+}
+
+priv fn env_lookup_nonempty(m: Map<str, str>, key: str) -> bool {
+    if m.get_view_str(key) is .Some(v) {
+        std.text.trim_view(v).len() > 0u64
+    } else {
+        false
+    }
+}
+
+pub fn RuntimeConfig.from_map(m: Map<str, str>) -> RuntimeConfig {
+    RuntimeConfig {
+        movie_hle: env_lookup_flag(m, "PS3_MOVIE_HLE"),
+        auto_start: env_lookup_flag(m, "PS3_AUTO_START"),
+        auto_new_game: env_lookup_flag(m, "PS3_AUTO_NEW_GAME"),
+        auto_new_game_circle: env_lookup_flag(m, "PS3_AUTO_NEW_GAME_CIRCLE"),
+        skip_voice: env_lookup_flag(m, "PS3_SKIP_VOICE"),
+        a010_render_enable: env_lookup_flag(m, "PS3_A010_RENDER_ENABLE"),
+        a010_model_retry: env_lookup_flag(m, "PS3_A010_MODEL_RETRY"),
+        a010_palette_repair: env_lookup_flag(m, "PS3_A010_PALETTE_REPAIR"),
+        a010_camera_handoff: env_lookup_flag(m, "PS3_A010_CAMERA_HANDOFF"),
+        a010_stage_classify_repair: env_lookup_flag(m, "PS3_A010_STAGE_CLASSIFY_REPAIR"),
+        a010_force_stage_meshes: env_lookup_flag(m, "PS3_A010_FORCE_STAGE_MESHES"),
+        a010_force_stage_main: env_lookup_flag(m, "PS3_A010_FORCE_STAGE_MAIN"),
+        a010_stage_group_wait: env_lookup_flag(m, "PS3_A010_STAGE_GROUP_WAIT"),
+        a010_start_reference: env_lookup_flag(m, "PS3_A010_START_REFERENCE"),
+        a010_reference_874: env_lookup_flag(m, "PS3_A010_REFERENCE_874"),
+        xf_ieee: env_lookup_flag(m, "PS3_XF_IEEE"),
+        no_taskreload: env_lookup_flag(m, "PS3_NO_TASKRELOAD"),
+        ctxshadow: env_lookup_flag(m, "PS3_CTXSHADOW"),
+        no_ctxshadow: env_lookup_flag(m, "PS3_NO_CTXSHADOW"),
+        no_ctxsave: env_lookup_flag(m, "PS3_NO_CTXSAVE"),
+        no_resvsw: env_lookup_flag(m, "PS3_NO_RESVSW"),
+        resume_hold_ms: env_lookup_i32(m, "PS3_RESUME_HOLD_MS", 0i32),
+        no_ctxrestore: env_lookup_flag(m, "PS3_NO_CTXRESTORE"),
+        ch_nonblock: env_lookup_flag(m, "PS3_CH_NONBLOCK"),
+        ch_strict: env_lookup_flag(m, "PS3_CH_STRICT"),
+        no_throw_retry: env_lookup_flag(m, "PS3_NO_THROW_RETRY"),
+        nolaunch: env_lookup_flag(m, "PS3_NOLAUNCH"),
+        no_mgmt: env_lookup_flag(m, "PS3_NO_MGMT"),
+        fixexit: env_lookup_flag(m, "PS3_FIXEXIT"),
+        starttask_hook: env_lookup_flag(m, "PS3_STARTTASK_HOOK"),
+        job_wildcard_ok: env_lookup_flag(m, "PS3_JOB_WILDCARD_OK"),
+        kern_wildcard_ok: env_lookup_flag(m, "PS3_KERN_WILDCARD_OK"),
+        sentinel_guard: env_lookup_flag(m, "PS3_SENTINEL_GUARD"),
+        no_imgstack: env_lookup_flag(m, "PS3_NO_IMGSTACK"),
+        no_modreload: env_lookup_flag(m, "PS3_NO_MODRELOAD"),
+        no_launch_unwind: env_lookup_flag(m, "PS3_NO_LAUNCH_UNWIND"),
+        noresume: env_lookup_flag(m, "PS3_NORESUME"),
+        coret_gen: env_lookup_flag(m, "PS3_CORET_GEN"),
+        coret_legacy: env_lookup_flag(m, "PS3_CORET_LEGACY"),
+        pollforce: env_lookup_flag(m, "PS3_POLLFORCE"),
+        nohelpret: env_lookup_flag(m, "PS3_NOHELPRET"),
+        no_recwait: env_lookup_flag(m, "PS3_NO_RECWAIT"),
+        no_dmaguard: env_lookup_flag(m, "PS3_NO_DMAGUARD"),
+        nullpage_fail: env_lookup_flag(m, "PS3_NULLPAGE_FAIL"),
+        no_llfast: env_lookup_flag(m, "PS3_NO_LLFAST"),
+        no_spubackoff: env_lookup_flag(m, "PS3_NO_SPUBACKOFF"),
+        no_lrwake: env_lookup_flag(m, "PS3_NO_LRWAKE"),
+        frc: env_lookup_flag(m, "PS3_FRC"),
+        frc3: env_lookup_flag(m, "PS3_FRC3"),
+        force_wid0: env_lookup_flag(m, "PS3_FORCE_WID0"),
+        force_wid1: env_lookup_flag(m, "PS3_FORCE_WID1"),
+        clearrun: env_lookup_flag(m, "PS3_CLEARRUN"),
+        clearrun3: env_lookup_flag(m, "PS3_CLEARRUN3"),
+        tagread_repair: env_lookup_flag(m, "PS3_TAGREAD_REPAIR"),
+        spu_lockstep: env_lookup_flag(m, "PS3_SPU_LOCKSTEP"),
+        lockstep_quantum: env_lookup_u64(m, "PS3_LOCKSTEP_QUANTUM", 0u64),
+    }
+}
+
+priv fn push_kv_i32(mut b: std.bytes.Bytes, key: str, val: i32) {
+    if b.len() > 0u64 { b.push_byte(32u8) }
+    b.push_str(key)
+    b.push_byte(61u8)
+    b.push_i64(val.to_i64())
+}
+
+priv fn push_kv_u64(mut b: std.bytes.Bytes, key: str, val: u64) {
+    if b.len() > 0u64 { b.push_byte(32u8) }
+    b.push_str(key)
+    b.push_byte(61u8)
+    b.push_u64(val)
+}
+
+// Emits one canonical value list matching yz_runtime_config_print_fingerprint()
+pub fn RuntimeConfig.canonical_string(cfg: RuntimeConfig) -> str {
+    let b = std.bytes.Bytes.with_capacity(768u64)
+    push_kv_i32(mut b, "movie_hle", cfg.movie_hle)
+    push_kv_i32(mut b, "auto_start", cfg.auto_start)
+    push_kv_i32(mut b, "auto_new_game", cfg.auto_new_game)
+    push_kv_i32(mut b, "auto_new_game_circle", cfg.auto_new_game_circle)
+    push_kv_i32(mut b, "skip_voice", cfg.skip_voice)
+    push_kv_i32(mut b, "a010_render_enable", cfg.a010_render_enable)
+    push_kv_i32(mut b, "a010_model_retry", cfg.a010_model_retry)
+    push_kv_i32(mut b, "a010_palette_repair", cfg.a010_palette_repair)
+    push_kv_i32(mut b, "a010_camera_handoff", cfg.a010_camera_handoff)
+    push_kv_i32(mut b, "a010_stage_classify_repair", cfg.a010_stage_classify_repair)
+    push_kv_i32(mut b, "a010_force_stage_meshes", cfg.a010_force_stage_meshes)
+    push_kv_i32(mut b, "a010_force_stage_main", cfg.a010_force_stage_main)
+    push_kv_i32(mut b, "a010_stage_group_wait", cfg.a010_stage_group_wait)
+    push_kv_i32(mut b, "a010_start_reference", cfg.a010_start_reference)
+    push_kv_i32(mut b, "a010_reference_874", cfg.a010_reference_874)
+    push_kv_i32(mut b, "xf_ieee", cfg.xf_ieee)
+    push_kv_i32(mut b, "no_taskreload", cfg.no_taskreload)
+    push_kv_i32(mut b, "ctxshadow", cfg.ctxshadow)
+    push_kv_i32(mut b, "no_ctxshadow", cfg.no_ctxshadow)
+    push_kv_i32(mut b, "no_ctxsave", cfg.no_ctxsave)
+    push_kv_i32(mut b, "no_resvsw", cfg.no_resvsw)
+    push_kv_i32(mut b, "resume_hold_ms", cfg.resume_hold_ms)
+    push_kv_i32(mut b, "no_ctxrestore", cfg.no_ctxrestore)
+    push_kv_i32(mut b, "ch_nonblock", cfg.ch_nonblock)
+    push_kv_i32(mut b, "ch_strict", cfg.ch_strict)
+    push_kv_i32(mut b, "no_throw_retry", cfg.no_throw_retry)
+    push_kv_i32(mut b, "nolaunch", cfg.nolaunch)
+    push_kv_i32(mut b, "no_mgmt", cfg.no_mgmt)
+    push_kv_i32(mut b, "fixexit", cfg.fixexit)
+    push_kv_i32(mut b, "starttask_hook", cfg.starttask_hook)
+    push_kv_i32(mut b, "job_wildcard_ok", cfg.job_wildcard_ok)
+    push_kv_i32(mut b, "kern_wildcard_ok", cfg.kern_wildcard_ok)
+    push_kv_i32(mut b, "sentinel_guard", cfg.sentinel_guard)
+    push_kv_i32(mut b, "no_imgstack", cfg.no_imgstack)
+    push_kv_i32(mut b, "no_modreload", cfg.no_modreload)
+    push_kv_i32(mut b, "no_launch_unwind", cfg.no_launch_unwind)
+    push_kv_i32(mut b, "noresume", cfg.noresume)
+    push_kv_i32(mut b, "coret_gen", cfg.coret_gen)
+    push_kv_i32(mut b, "coret_legacy", cfg.coret_legacy)
+    push_kv_i32(mut b, "pollforce", cfg.pollforce)
+    push_kv_i32(mut b, "nohelpret", cfg.nohelpret)
+    push_kv_i32(mut b, "no_recwait", cfg.no_recwait)
+    push_kv_i32(mut b, "no_dmaguard", cfg.no_dmaguard)
+    push_kv_i32(mut b, "nullpage_fail", cfg.nullpage_fail)
+    push_kv_i32(mut b, "no_llfast", cfg.no_llfast)
+    push_kv_i32(mut b, "no_spubackoff", cfg.no_spubackoff)
+    push_kv_i32(mut b, "no_lrwake", cfg.no_lrwake)
+    push_kv_i32(mut b, "frc", cfg.frc)
+    push_kv_i32(mut b, "frc3", cfg.frc3)
+    push_kv_i32(mut b, "force_wid0", cfg.force_wid0)
+    push_kv_i32(mut b, "force_wid1", cfg.force_wid1)
+    push_kv_i32(mut b, "clearrun", cfg.clearrun)
+    push_kv_i32(mut b, "clearrun3", cfg.clearrun3)
+    push_kv_i32(mut b, "tagread_repair", cfg.tagread_repair)
+    push_kv_i32(mut b, "spu_lockstep", cfg.spu_lockstep)
+    push_kv_u64(mut b, "lockstep_quantum", cfg.lockstep_quantum)
+    (try b.to_str()).ok() ?? ""
+}
+
+// Stable FNV-1a 64-bit fingerprint matching yz_runtime_config.h
+pub fn RuntimeConfig.fingerprint(cfg: RuntimeConfig) -> u64 {
+    let s = cfg.canonical_string()
+    let raw: [u8] = s
+    ps3_core.fnv1a_64(raw)
+}
+
+pub fn RuntimeConfig.format_fingerprint_line(cfg: RuntimeConfig) -> str {
+    let b = std.bytes.Bytes.with_capacity(800u64)
+    b.push_str("[runtime-config] fnv1a64=0x")
+    b.push_hex(cfg.fingerprint(), 16u64, .Upper)
+    b.push_byte(32u8)
+    b.push_str(cfg.canonical_string())
+    (try b.to_str()).ok() ?? ""
+}
+
+// ============================================================================
+// Platform Configuration (Linux testing now, Windows/Wine builds later)
+// ============================================================================
+
+pub struct PlatformConfig {
+    pub target_name: str
+    pub is_linux: bool
+    pub is_windows: bool
+    pub is_macos: bool
+    pub is_wine: bool
+    pub log_spec: str
+    pub heartbeat_ms: u64
+    pub milestone_out: str
+    pub frontier_mode: u32
+    pub frontier_path: str
+    pub frontier_compact: bool
+    pub frontier_parity: bool
+    pub frontier_tsv: bool
+    pub vfs_root: str
+    pub hdd0_root: str
+    pub hdd1_root: str
+    pub bdvd_root: str
+    pub app_home_root: str
+    pub wine_drive_root: str
+    pub target_fps: u32
+    pub host_stack_bytes: u64
+    pub runtime: RuntimeConfig
+}
+
+pub fn detect_wine_from_map(m: Map<str, str>) -> bool {
+    if env_lookup_flag(m, "PS3_WINE") != 0i32 { return true }
+    if env_lookup_nonempty(m, "WINEPREFIX") { return true }
+    if env_lookup_nonempty(m, "WINELOADER") { return true }
+    if env_lookup_nonempty(m, "WINEDLLPATH") { return true }
+    false
+}
+
+pub fn PlatformConfig.default() -> PlatformConfig {
+    let target = std.os.target()
+    let linux = target is .Linux
+    let win = target is .Windows
+    let mac = target is .MacOs
+    PlatformConfig {
+        target_name: ps3_core.target_name(),
+        is_linux: linux,
+        is_windows: win,
+        is_macos: mac,
+        is_wine: false,
+        log_spec: "info",
+        heartbeat_ms: 0u64,
+        milestone_out: "",
+        frontier_mode: 0u32,
+        frontier_path: "scratch/frontier_ring",
+        frontier_compact: false,
+        frontier_parity: false,
+        frontier_tsv: false,
+        vfs_root: ".",
+        hdd0_root: "./dev_hdd0",
+        hdd1_root: "./dev_hdd1",
+        bdvd_root: "./dev_bdvd",
+        app_home_root: "./app_home",
+        wine_drive_root: "Z:",
+        target_fps: 60u32,
+        host_stack_bytes: HOST_STACK_DEFAULT_BYTES,
+        runtime: RuntimeConfig.default(),
+    }
+}
+
+priv fn parse_frontier_mode(v: str) -> u32 {
+    let t = std.text.trim_view(v)
+    if t.len() == 0u64 { return 0u32 }
+    let b = std.text.byte(t, 0u64)
+    if b == 48u8 { return 0u32 }
+    if b == 49u8 { return 1u32 }
+    if b == 50u8 { return 2u32 }
+    if b == 51u8 { return 3u32 }
+    1u32
+}
+
+pub fn PlatformConfig.from_map(m: Map<str, str>) -> PlatformConfig {
+    let base = PlatformConfig.default()
+    let vfs_root = env_lookup_str(m, "PS3_VFS_ROOT", base.vfs_root)
+    let hdd0_def = if vfs_root == "." { "./dev_hdd0" } else { "${vfs_root}/dev_hdd0" }
+    let hdd1_def = if vfs_root == "." { "./dev_hdd1" } else { "${vfs_root}/dev_hdd1" }
+    let bdvd_def = if vfs_root == "." { "./dev_bdvd" } else { "${vfs_root}/dev_bdvd" }
+    let app_def = if vfs_root == "." { "./app_home" } else { "${vfs_root}/app_home" }
+
+    let frontier_mode = if m.get_view_str("PS3_FRONTIER_RING") is .Some(v) {
+        parse_frontier_mode(v)
+    } else {
+        0u32
+    }
+
+    let raw_stack = env_lookup_u64(m, "PS3_HOST_STACK_BYTES", HOST_STACK_DEFAULT_BYTES)
+    let stack_bytes = if raw_stack < HOST_STACK_FLOOR_BYTES {
+        HOST_STACK_FLOOR_BYTES
+    } else {
+        raw_stack
+    }
+
+    PlatformConfig {
+        target_name: base.target_name,
+        is_linux: base.is_linux,
+        is_windows: base.is_windows,
+        is_macos: base.is_macos,
+        is_wine: detect_wine_from_map(m),
+        log_spec: env_lookup_str(m, "PS3_LOG", "info"),
+        heartbeat_ms: env_lookup_u64(m, "HEARTBEAT", 0u64),
+        milestone_out: env_lookup_str(m, "PS3_MILESTONE_OUT", ""),
+        frontier_mode,
+        frontier_path: env_lookup_str(m, "PS3_FRONTIER_RING_PATH", "scratch/frontier_ring"),
+        frontier_compact: env_lookup_flag(m, "PS3_FRONTIER_RING_COMPACT") != 0i32,
+        frontier_parity: env_lookup_flag(m, "PS3_FRONTIER_RING_PARITY") != 0i32,
+        frontier_tsv: env_lookup_flag(m, "PS3_FRONTIER_RING_TSV") != 0i32,
+        vfs_root,
+        hdd0_root: env_lookup_str(m, "PS3_DEV_HDD0", hdd0_def),
+        hdd1_root: env_lookup_str(m, "PS3_DEV_HDD1", hdd1_def),
+        bdvd_root: env_lookup_str(m, "PS3_DEV_BDVD", bdvd_def),
+        app_home_root: env_lookup_str(m, "PS3_APP_HOME", app_def),
+        wine_drive_root: env_lookup_str(m, "PS3_WINE_DRIVE", "Z:"),
+        target_fps: env_lookup_i32(m, "PS3_TARGET_FPS", 60i32).to_u32(),
+        host_stack_bytes: stack_bytes,
+        runtime: RuntimeConfig.from_map(m),
+    }
+}
+
+pub fn PlatformConfig.from_pairs(pairs: [(str, str)]) -> PlatformConfig {
+    let m: Map<str, str> = Map.new()
+    for i in 0u64..pairs.len() {
+        let (k, v) = pairs[i]
+        m.insert(k.clone(), v.clone())
+    }
+    PlatformConfig.from_map(m)
+}
+
+pub fn PlatformConfig.from_host_env() -> PlatformConfig needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let m: Map<str, str> = Map.new()
+    for i in 0u64..vars.len() {
+        let (k, v) = vars[i]
+        m.insert(k.clone(), v.clone())
+    }
+    PlatformConfig.from_map(m)
+}
+
+pub fn PlatformConfig.preferred_path_target(cfg: PlatformConfig) -> PathTarget {
+    if cfg.is_wine { return .Wine }
+    if cfg.is_windows { return .Windows }
+    .Posix
+}
+
+pub fn PlatformConfig.build_mount_table(cfg: PlatformConfig) -> MountTable {
+    MountTable.from_config(cfg)
+}

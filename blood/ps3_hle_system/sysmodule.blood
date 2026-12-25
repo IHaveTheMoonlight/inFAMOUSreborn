@@ -1,0 +1,318 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// cellSysmodule HLE — PRX Module Registry
+// Ported from ps3recomp/libs/system/cellSysmodule.{h,c}
+// ============================================================================
+
+// Core module IDs (0x00xx)
+pub const CELL_SYSMODULE_NET: u16 = 0x0000u16
+pub const CELL_SYSMODULE_HTTP: u16 = 0x0001u16
+pub const CELL_SYSMODULE_HTTP_UTIL: u16 = 0x0002u16
+pub const CELL_SYSMODULE_SSL: u16 = 0x0003u16
+pub const CELL_SYSMODULE_HTTPS: u16 = 0x0004u16
+pub const CELL_SYSMODULE_VDEC: u16 = 0x0005u16
+pub const CELL_SYSMODULE_ADEC: u16 = 0x0006u16
+pub const CELL_SYSMODULE_DMUX: u16 = 0x0007u16
+pub const CELL_SYSMODULE_VPOST: u16 = 0x0008u16
+pub const CELL_SYSMODULE_RTC: u16 = 0x0009u16
+pub const CELL_SYSMODULE_SPURS: u16 = 0x000Au16
+pub const CELL_SYSMODULE_OVIS: u16 = 0x000Bu16
+pub const CELL_SYSMODULE_SHEAP: u16 = 0x000Cu16
+pub const CELL_SYSMODULE_SYNC: u16 = 0x000Du16
+pub const CELL_SYSMODULE_FS: u16 = 0x000Eu16
+pub const CELL_SYSMODULE_JPGDEC: u16 = 0x000Fu16
+pub const CELL_SYSMODULE_GCM_SYS: u16 = 0x0010u16
+pub const CELL_SYSMODULE_GCM: u16 = 0x0010u16
+pub const CELL_SYSMODULE_AUDIO: u16 = 0x0011u16
+pub const CELL_SYSMODULE_PAMF: u16 = 0x0012u16
+pub const CELL_SYSMODULE_ATRAC3PLUS: u16 = 0x0013u16
+pub const CELL_SYSMODULE_NETCTL: u16 = 0x0014u16
+pub const CELL_SYSMODULE_SYSUTIL: u16 = 0x0015u16
+pub const CELL_SYSMODULE_SYSUTIL_NP: u16 = 0x0016u16
+pub const CELL_SYSMODULE_IO: u16 = 0x0017u16
+pub const CELL_SYSMODULE_PNGDEC: u16 = 0x0018u16
+pub const CELL_SYSMODULE_FONT: u16 = 0x0019u16
+pub const CELL_SYSMODULE_FONTFT: u16 = 0x001Au16
+pub const CELL_SYSMODULE_FREETYPE: u16 = 0x001Bu16
+pub const CELL_SYSMODULE_USBD: u16 = 0x001Cu16
+pub const CELL_SYSMODULE_SAIL: u16 = 0x001Du16
+pub const CELL_SYSMODULE_L10N: u16 = 0x001Eu16
+pub const CELL_SYSMODULE_RESC: u16 = 0x001Fu16
+pub const CELL_SYSMODULE_DAISY: u16 = 0x0020u16
+pub const CELL_SYSMODULE_KEY2CHAR: u16 = 0x0021u16
+pub const CELL_SYSMODULE_MIC: u16 = 0x0022u16
+pub const CELL_SYSMODULE_CAMERA: u16 = 0x0023u16
+pub const CELL_SYSMODULE_VDEC_MPEG2: u16 = 0x0024u16
+pub const CELL_SYSMODULE_VDEC_AVC: u16 = 0x0025u16
+pub const CELL_SYSMODULE_ADEC_LPCM: u16 = 0x0026u16
+pub const CELL_SYSMODULE_ADEC_AC3: u16 = 0x0027u16
+pub const CELL_SYSMODULE_ADEC_ATX: u16 = 0x0028u16
+pub const CELL_SYSMODULE_ADEC_AT3: u16 = 0x0029u16
+pub const CELL_SYSMODULE_DMUX_PAMF: u16 = 0x002Au16
+pub const CELL_SYSMODULE_VDEC_AL: u16 = 0x002Bu16
+pub const CELL_SYSMODULE_ADEC_AL: u16 = 0x002Cu16
+pub const CELL_SYSMODULE_DMUX_AL: u16 = 0x002Du16
+pub const CELL_SYSMODULE_LV2DBG: u16 = 0x002Eu16
+pub const CELL_SYSMODULE_USBPSPCM: u16 = 0x0030u16
+pub const CELL_SYSMODULE_AVCONF_EXT: u16 = 0x0031u16
+pub const CELL_SYSMODULE_SYSUTIL_USERINFO: u16 = 0x0032u16
+pub const CELL_SYSMODULE_USERINFO: u16 = 0x0032u16
+pub const CELL_SYSMODULE_SYSUTIL_SAVEDATA: u16 = 0x0033u16
+pub const CELL_SYSMODULE_SUBDISPLAY: u16 = 0x0034u16
+pub const CELL_SYSMODULE_SYSUTIL_REC: u16 = 0x0035u16
+pub const CELL_SYSMODULE_VIDEO_EXPORT: u16 = 0x0036u16
+pub const CELL_SYSMODULE_SYSUTIL_GAME_EXEC: u16 = 0x0037u16
+pub const CELL_SYSMODULE_SYSUTIL_NP2: u16 = 0x0038u16
+pub const CELL_SYSMODULE_SYSUTIL_AP: u16 = 0x0039u16
+pub const CELL_SYSMODULE_SYSUTIL_NP_CLANS: u16 = 0x003Au16
+pub const CELL_SYSMODULE_SYSUTIL_OSK_EXT: u16 = 0x003Bu16
+pub const CELL_SYSMODULE_VDEC_DIVX: u16 = 0x003Cu16
+pub const CELL_SYSMODULE_JPGENC: u16 = 0x003Du16
+pub const CELL_SYSMODULE_SYSUTIL_GAME: u16 = 0x003Eu16
+pub const CELL_SYSMODULE_BGDL: u16 = 0x003Fu16
+pub const CELL_SYSMODULE_FREETYPE_TT: u16 = 0x0040u16
+pub const CELL_SYSMODULE_SYSUTIL_VIDEO_UPLOAD: u16 = 0x0041u16
+pub const CELL_SYSMODULE_SYSUTIL_SYSCONF_EXT: u16 = 0x0042u16
+pub const CELL_SYSMODULE_FIBER: u16 = 0x0043u16
+pub const CELL_SYSMODULE_SYSUTIL_NP_COMMERCE2: u16 = 0x0044u16
+pub const CELL_SYSMODULE_SYSUTIL_NP_TUS: u16 = 0x0045u16
+pub const CELL_SYSMODULE_VOICE: u16 = 0x0046u16
+pub const CELL_SYSMODULE_ADEC_CELP8: u16 = 0x0047u16
+pub const CELL_SYSMODULE_CELP8ENC: u16 = 0x0048u16
+pub const CELL_SYSMODULE_SYSUTIL_LICENSEAREA: u16 = 0x0049u16
+pub const CELL_SYSMODULE_SYSUTIL_MUSIC2: u16 = 0x004Au16
+pub const CELL_SYSMODULE_SYSUTIL_SCREENSHOT: u16 = 0x004Eu16
+pub const CELL_SYSMODULE_SYSUTIL_MUSIC_DECODE: u16 = 0x004Fu16
+pub const CELL_SYSMODULE_SPURS_JQ: u16 = 0x0050u16
+pub const CELL_SYSMODULE_PNGENC: u16 = 0x0052u16
+pub const CELL_SYSMODULE_SYSUTIL_MUSIC_DECODE2: u16 = 0x0053u16
+pub const CELL_SYSMODULE_SYNC2: u16 = 0x0055u16
+pub const CELL_SYSMODULE_SYSUTIL_NP_UTIL: u16 = 0x0056u16
+pub const CELL_SYSMODULE_RUDP: u16 = 0x0057u16
+pub const CELL_SYSMODULE_SYSUTIL_NP_SNS: u16 = 0x0059u16
+pub const CELL_SYSMODULE_GEM: u16 = 0x005Au16
+
+// Extended module IDs (0xF0xx)
+pub const CELL_SYSMODULE_CELPENC: u16 = 0xF00Au16
+pub const CELL_SYSMODULE_GIFDEC: u16 = 0xF010u16
+pub const CELL_SYSMODULE_ADEC_CELP: u16 = 0xF019u16
+pub const CELL_SYSMODULE_ADEC_M2BC: u16 = 0xF01Bu16
+pub const CELL_SYSMODULE_ADEC_M4AAC: u16 = 0xF01Du16
+pub const CELL_SYSMODULE_IMEJP: u16 = 0xF023u16
+pub const CELL_SYSMODULE_SYSUTIL_NP_TROPHY: u16 = 0xF035u16
+
+// Max per range (0x00xx and 0xF0xx mapped into 512 slots)
+pub const CELL_SYSMODULE_MAX_ID: u64 = 0x0100u64
+
+// Exact error codes (0x800120xx)
+pub const CELL_SYSMODULE_ERROR_DUPLICATED: i32 = -2147409919  // 0x80012001
+pub const CELL_SYSMODULE_ERROR_UNKNOWN: i32 = -2147409918     // 0x80012002
+pub const CELL_SYSMODULE_ERROR_UNLOADED: i32 = -2147409917    // 0x80012003
+pub const CELL_SYSMODULE_ERROR_FATAL: i32 = -2147409665       // 0x800120FF
+
+@overflow(wrap)
+pub fn sysmodule_slot(id: u16) -> i32 {
+    let v = id.to_u64()
+    if v < CELL_SYSMODULE_MAX_ID {
+        return v.to_i32()
+    }
+    if (id & 0xFF00u16) == 0xF000u16 {
+        let low = (id & 0x00FFu16).to_u64()
+        if low < CELL_SYSMODULE_MAX_ID {
+            return (CELL_SYSMODULE_MAX_ID + low).to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn sysmodule_id_to_name(id: u16) -> str {
+    match id {
+        0x0000u16 => "CELL_SYSMODULE_NET",
+        0x0001u16 => "CELL_SYSMODULE_HTTP",
+        0x0002u16 => "CELL_SYSMODULE_HTTP_UTIL",
+        0x0003u16 => "CELL_SYSMODULE_SSL",
+        0x0004u16 => "CELL_SYSMODULE_HTTPS",
+        0x0005u16 => "CELL_SYSMODULE_VDEC",
+        0x0006u16 => "CELL_SYSMODULE_ADEC",
+        0x0007u16 => "CELL_SYSMODULE_DMUX",
+        0x0008u16 => "CELL_SYSMODULE_VPOST",
+        0x0009u16 => "CELL_SYSMODULE_RTC",
+        0x000Au16 => "CELL_SYSMODULE_SPURS",
+        0x000Bu16 => "CELL_SYSMODULE_OVIS",
+        0x000Cu16 => "CELL_SYSMODULE_SHEAP",
+        0x000Du16 => "CELL_SYSMODULE_SYNC",
+        0x000Eu16 => "CELL_SYSMODULE_FS",
+        0x000Fu16 => "CELL_SYSMODULE_JPGDEC",
+        0x0010u16 => "CELL_SYSMODULE_GCM_SYS",
+        0x0011u16 => "CELL_SYSMODULE_AUDIO",
+        0x0012u16 => "CELL_SYSMODULE_PAMF",
+        0x0013u16 => "CELL_SYSMODULE_ATRAC3PLUS",
+        0x0014u16 => "CELL_SYSMODULE_NETCTL",
+        0x0015u16 => "CELL_SYSMODULE_SYSUTIL",
+        0x0016u16 => "CELL_SYSMODULE_SYSUTIL_NP",
+        0x0017u16 => "CELL_SYSMODULE_IO",
+        0x0018u16 => "CELL_SYSMODULE_PNGDEC",
+        0x0019u16 => "CELL_SYSMODULE_FONT",
+        0x001Au16 => "CELL_SYSMODULE_FONTFT",
+        0x001Bu16 => "CELL_SYSMODULE_FREETYPE",
+        0x001Cu16 => "CELL_SYSMODULE_USBD",
+        0x001Du16 => "CELL_SYSMODULE_SAIL",
+        0x001Eu16 => "CELL_SYSMODULE_L10N",
+        0x001Fu16 => "CELL_SYSMODULE_RESC",
+        0x0020u16 => "CELL_SYSMODULE_DAISY",
+        0x0021u16 => "CELL_SYSMODULE_KEY2CHAR",
+        0x0022u16 => "CELL_SYSMODULE_MIC",
+        0x0023u16 => "CELL_SYSMODULE_CAMERA",
+        0x0024u16 => "CELL_SYSMODULE_VDEC_MPEG2",
+        0x0025u16 => "CELL_SYSMODULE_VDEC_AVC",
+        0x0026u16 => "CELL_SYSMODULE_ADEC_LPCM",
+        0x0027u16 => "CELL_SYSMODULE_ADEC_AC3",
+        0x0028u16 => "CELL_SYSMODULE_ADEC_ATX",
+        0x0029u16 => "CELL_SYSMODULE_ADEC_AT3",
+        0x002Au16 => "CELL_SYSMODULE_DMUX_PAMF",
+        0x002Bu16 => "CELL_SYSMODULE_VDEC_AL",
+        0x002Cu16 => "CELL_SYSMODULE_ADEC_AL",
+        0x002Du16 => "CELL_SYSMODULE_DMUX_AL",
+        0x002Eu16 => "CELL_SYSMODULE_LV2DBG",
+        0x0030u16 => "CELL_SYSMODULE_USBPSPCM",
+        0x0031u16 => "CELL_SYSMODULE_AVCONF_EXT",
+        0x0032u16 => "CELL_SYSMODULE_SYSUTIL_USERINFO",
+        0x0033u16 => "CELL_SYSMODULE_SYSUTIL_SAVEDATA",
+        0x0034u16 => "CELL_SYSMODULE_SUBDISPLAY",
+        0x0035u16 => "CELL_SYSMODULE_SYSUTIL_REC",
+        0x0036u16 => "CELL_SYSMODULE_VIDEO_EXPORT",
+        0x0037u16 => "CELL_SYSMODULE_SYSUTIL_GAME_EXEC",
+        0x0038u16 => "CELL_SYSMODULE_SYSUTIL_NP2",
+        0x0039u16 => "CELL_SYSMODULE_SYSUTIL_AP",
+        0x003Au16 => "CELL_SYSMODULE_SYSUTIL_NP_CLANS",
+        0x003Bu16 => "CELL_SYSMODULE_SYSUTIL_OSK_EXT",
+        0x003Cu16 => "CELL_SYSMODULE_VDEC_DIVX",
+        0x003Du16 => "CELL_SYSMODULE_JPGENC",
+        0x003Eu16 => "CELL_SYSMODULE_SYSUTIL_GAME",
+        0x003Fu16 => "CELL_SYSMODULE_BGDL",
+        0x0040u16 => "CELL_SYSMODULE_FREETYPE_TT",
+        0x0041u16 => "CELL_SYSMODULE_SYSUTIL_VIDEO_UPLOAD",
+        0x0042u16 => "CELL_SYSMODULE_SYSUTIL_SYSCONF_EXT",
+        0x0043u16 => "CELL_SYSMODULE_FIBER",
+        0x0044u16 => "CELL_SYSMODULE_SYSUTIL_NP_COMMERCE2",
+        0x0045u16 => "CELL_SYSMODULE_SYSUTIL_NP_TUS",
+        0x0046u16 => "CELL_SYSMODULE_VOICE",
+        0x0047u16 => "CELL_SYSMODULE_ADEC_CELP8",
+        0x0048u16 => "CELL_SYSMODULE_CELP8ENC",
+        0x0049u16 => "CELL_SYSMODULE_SYSUTIL_LICENSEAREA",
+        0x004Au16 => "CELL_SYSMODULE_SYSUTIL_MUSIC2",
+        0x004Eu16 => "CELL_SYSMODULE_SYSUTIL_SCREENSHOT",
+        0x004Fu16 => "CELL_SYSMODULE_SYSUTIL_MUSIC_DECODE",
+        0x0050u16 => "CELL_SYSMODULE_SPURS_JQ",
+        0x0052u16 => "CELL_SYSMODULE_PNGENC",
+        0x0053u16 => "CELL_SYSMODULE_SYSUTIL_MUSIC_DECODE2",
+        0x0055u16 => "CELL_SYSMODULE_SYNC2",
+        0x0056u16 => "CELL_SYSMODULE_SYSUTIL_NP_UTIL",
+        0x0057u16 => "CELL_SYSMODULE_RUDP",
+        0x0059u16 => "CELL_SYSMODULE_SYSUTIL_NP_SNS",
+        0x005Au16 => "CELL_SYSMODULE_GEM",
+        0xF00Au16 => "CELL_SYSMODULE_CELPENC",
+        0xF010u16 => "CELL_SYSMODULE_GIFDEC",
+        0xF019u16 => "CELL_SYSMODULE_ADEC_CELP",
+        0xF01Bu16 => "CELL_SYSMODULE_ADEC_M2BC",
+        0xF01Du16 => "CELL_SYSMODULE_ADEC_M4AAC",
+        0xF023u16 => "CELL_SYSMODULE_IMEJP",
+        0xF035u16 => "CELL_SYSMODULE_SYSUTIL_NP_TROPHY",
+        _ => "UNKNOWN",
+    }
+}
+
+pub struct CellSysmoduleRuntime {
+    pub initialized: bool
+    pub strict_duplicate: bool
+    pub loaded: Vec<bool>
+}
+
+pub fn CellSysmoduleRuntime.new() -> CellSysmoduleRuntime {
+    let total = CELL_SYSMODULE_MAX_ID * 2u64
+    let loaded = Vec.with_capacity<bool>(total)
+    for _i in 0u64..total {
+        loaded.push(false)
+    }
+    CellSysmoduleRuntime {
+        initialized: false,
+        strict_duplicate: false,
+        loaded,
+    }
+}
+
+// NID: 0x26A6E12B / 0x63FF6FF9
+pub fn CellSysmoduleRuntime.initialize(mut rt: CellSysmoduleRuntime) -> i32 {
+    rt.initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysmoduleRuntime.finalize(mut rt: CellSysmoduleRuntime) -> i32 {
+    rt.initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn CellSysmoduleRuntime.reset(mut rt: CellSysmoduleRuntime) {
+    for i in 0u64..rt.loaded.len() {
+        rt.loaded[i] = false
+    }
+    rt.initialized = false
+}
+
+pub fn CellSysmoduleRuntime.load_module(mut rt: CellSysmoduleRuntime, id: u16) -> i32 {
+    let slot = sysmodule_slot(id)
+    if slot < 0i32 {
+        return CELL_SYSMODULE_ERROR_UNKNOWN
+    }
+    let idx = slot.to_u64()
+    if rt.loaded[idx] {
+        // Matches ps3recomp cellSysmodule.c: default returns CELL_OK because some
+        // titles treat DUPLICATED as fatal; strict_duplicate opts into exact error.
+        if rt.strict_duplicate {
+            return CELL_SYSMODULE_ERROR_DUPLICATED
+        }
+        return ps3_core.CELL_OK
+    }
+    rt.loaded[idx] = true
+    ps3_core.CELL_OK
+}
+
+// NID: 0x112A5EE9
+pub fn CellSysmoduleRuntime.unload_module(mut rt: CellSysmoduleRuntime, id: u16) -> i32 {
+    let slot = sysmodule_slot(id)
+    if slot < 0i32 {
+        return CELL_SYSMODULE_ERROR_UNKNOWN
+    }
+    let idx = slot.to_u64()
+    if !rt.loaded[idx] {
+        return CELL_SYSMODULE_ERROR_UNLOADED
+    }
+    rt.loaded[idx] = false
+    ps3_core.CELL_OK
+}
+
+// NID: 0x5A59E258
+pub fn CellSysmoduleRuntime.is_loaded(rt: CellSysmoduleRuntime, id: u16) -> i32 {
+    let slot = sysmodule_slot(id)
+    if slot < 0i32 {
+        return CELL_SYSMODULE_ERROR_UNKNOWN
+    }
+    if rt.loaded[slot.to_u64()] {
+        ps3_core.CELL_OK
+    } else {
+        CELL_SYSMODULE_ERROR_UNLOADED
+    }
+}
+
+pub fn CellSysmoduleRuntime.loaded_count(rt: CellSysmoduleRuntime) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..rt.loaded.len() {
+        if rt.loaded[i] { n = n + 1u64 }
+    }
+    n
+}
+
+pub fn CellSysmoduleRuntime.is_initialized(rt: CellSysmoduleRuntime) -> bool {
+    rt.initialized
+}

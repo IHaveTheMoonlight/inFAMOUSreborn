@@ -1,0 +1,40 @@
+Package {
+    name: "infamous_app"
+    version: "0.1.0"
+    entry: "infamous_app.main"
+    deps: [
+        Dep { name: "ps3_core" }
+        Dep { name: "ps3_vm" }
+        Dep { name: "ps3_cpu_state" }
+        Dep { name: "ps3_platform" }
+        Dep { name: "ps3_ppu" }
+        Dep { name: "ps3_spu" }
+        Dep { name: "ps3_syscalls" }
+        Dep { name: "ps3_rsx_core" }
+        Dep { name: "ps3_rsx_shaders" }
+        Dep { name: "ps3_rsx_backend" }
+        Dep { name: "ps3_hle_spurs" }
+        Dep { name: "ps3_hle_fs" }
+        Dep { name: "ps3_hle_audio" }
+        Dep { name: "ps3_hle_codec" }
+        Dep { name: "ps3_hle_input" }
+        Dep { name: "ps3_hle_font" }
+        Dep { name: "ps3_hle_system" }
+        Dep { name: "ps3_hle_net_misc" }
+        Dep { name: "ps3_nid_db" }
+        Dep { name: "ps3_ppu_lifter" }
+        Dep { name: "ps3_spu_lifter" }
+        Dep { name: "infamous_installer" }
+        Dep { name: "infamous_game" }
+        Dep { name: "infamous_recompiled" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["SDL_*"]
+        linux: Link {
+            libs: ["SDL3"]
+        }
+        windows: Link {
+            libs: ["SDL3"]
+        }
+    } }
+}

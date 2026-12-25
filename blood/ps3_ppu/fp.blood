@@ -1,0 +1,472 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Exact PowerPC Book I IEEE-754 Floating-Point Semantics
+// Port of infamous-recomp/recompiled/ppu_recomp_000.cpp preamble
+// + ps3recomp/runtime/ppu/v242b_softfma.h (pure Blood 128-bit software FMA)
+// ============================================================================
+
+pub const PPU_FP_DEFAULT_QNAN_BITS: u64 = 0x7FF8000000000000u64
+pub const PPU_FP_QUIET_BIT: u64 = 0x0008000000000000u64
+pub const PPU_FP_DEFAULT_QNAN_F32_BITS: u32 = 0x7FC00000u32
+pub const PPU_FP_QUIET_BIT_F32: u32 = 0x00400000u32
+
+// Rounding mode constants matching MXCSR[RC] / v242b_softfma.h
+pub const FP_RN: u32 = 0u32
+pub const FP_RD: u32 = 1u32
+pub const FP_RU: u32 = 2u32
+pub const FP_RZ: u32 = 3u32
+
+pub fn ppu_fp_is_nan(x: f64) -> bool {
+    x != x
+}
+
+pub fn ppu_fp_is_nan_f32(x: f32) -> bool {
+    x != x
+}
+
+// Preserve sign and payload while setting quiet bit (Book I 4.6.5.2)
+@overflow(wrap)
+pub fn ppu_fp_quiet(x: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(x) | PPU_FP_QUIET_BIT)
+}
+
+@overflow(wrap)
+pub fn ppu_fp_quiet_f32(x: f32) -> f32 {
+    std.f32.from_bits(std.f32.to_bits(x) | PPU_FP_QUIET_BIT_F32)
+}
+
+// PowerPC default QNaN is POSITIVE 0x7FF8000000000000 (unlike x86's 0xFFF8...)
+pub fn ppu_fp_default_qnan() -> f64 {
+    std.f64.from_bits(PPU_FP_DEFAULT_QNAN_BITS)
+}
+
+pub fn ppu_fp_default_qnan_f32() -> f32 {
+    std.f32.from_bits(PPU_FP_DEFAULT_QNAN_F32_BITS)
+}
+
+pub fn ppu_fp_bin(a: f64, b: f64, r: f64) -> f64 {
+    if a != a { return ppu_fp_quiet(a) }
+    if b != b { return ppu_fp_quiet(b) }
+    if r != r { return ppu_fp_default_qnan() }
+    r
+}
+
+pub fn ppu_fadd(a: f64, b: f64) -> f64 {
+    ppu_fp_bin(a, b, a + b)
+}
+
+pub fn ppu_fsub(a: f64, b: f64) -> f64 {
+    ppu_fp_bin(a, b, a - b)
+}
+
+pub fn ppu_fmul(a: f64, b: f64) -> f64 {
+    ppu_fp_bin(a, b, a * b)
+}
+
+pub fn ppu_fdiv(a: f64, b: f64) -> f64 {
+    ppu_fp_bin(a, b, a / b)
+}
+
+// Fused multiply-add core:
+// FRT = (neg_res ? - : +)([FRA * FRC] + (neg_b ? -FRB : FRB))
+// NaN priority per Book I: FRA, FRB, FRC (negation never flips a propagated NaN)
+pub fn ppu_fmadd_core(a: f64, c: f64, b: f64, neg_b: bool, neg_res: bool) -> f64 {
+    if a != a { return ppu_fp_quiet(a) }
+    if b != b { return ppu_fp_quiet(b) }
+    if c != c { return ppu_fp_quiet(c) }
+    let addend = if neg_b { -b } else { b }
+    let r = std.f64.fma(a, c, addend)
+    if r != r { return ppu_fp_default_qnan() }
+    if neg_res { -r } else { r }
+}
+
+pub fn ppu_fmadd(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fmadd_core(a, c, b, false, false)
+}
+
+pub fn ppu_fmsub(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fmadd_core(a, c, b, true, false)
+}
+
+pub fn ppu_fnmadd(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fmadd_core(a, c, b, false, true)
+}
+
+pub fn ppu_fnmsub(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fmadd_core(a, c, b, true, true)
+}
+
+// Round-to-single of a NaN keeps full double payload (quieted)
+pub fn ppu_fp_single(r: f64) -> f64 {
+    if r != r { r } else { r.to_f32().to_f64() }
+}
+
+pub fn ppu_frsp(b: f64) -> f64 {
+    if b != b { return ppu_fp_quiet(b) }
+    b.to_f32().to_f64()
+}
+
+pub fn ppu_fadds(a: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fadd(a, b))
+}
+
+pub fn ppu_fsubs(a: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fsub(a, b))
+}
+
+pub fn ppu_fmuls(a: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fmul(a, b))
+}
+
+pub fn ppu_fdivs(a: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fdiv(a, b))
+}
+
+pub fn ppu_fmadds(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fmadd(a, c, b))
+}
+
+pub fn ppu_fmsubs(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fmsub(a, c, b))
+}
+
+pub fn ppu_fnmadds(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fnmadd(a, c, b))
+}
+
+pub fn ppu_fnmsubs(a: f64, c: f64, b: f64) -> f64 {
+    ppu_fp_single(ppu_fnmsub(a, c, b))
+}
+
+pub fn ppu_fsqrt(x: f64) -> f64 {
+    if x != x { return ppu_fp_quiet(x) }
+    if x < 0.0f64 { return ppu_fp_default_qnan() }
+    let r = std.f64.sqrt(x)
+    if r != r { ppu_fp_default_qnan() } else { r }
+}
+
+pub fn ppu_fsqrts(x: f64) -> f64 {
+    ppu_fp_single(ppu_fsqrt(x))
+}
+
+// Reciprocal estimate (single-precision rounded per Book I / Cell PPU)
+pub fn ppu_fres(x: f64) -> f64 {
+    if x != x { return ppu_fp_quiet(x) }
+    let r = 1.0f64 / x
+    if r != r { return ppu_fp_default_qnan() }
+    r.to_f32().to_f64()
+}
+
+// Reciprocal square-root estimate (double-precision)
+pub fn ppu_frsqrte(x: f64) -> f64 {
+    if x != x { return ppu_fp_quiet(x) }
+    if x < 0.0f64 { return ppu_fp_default_qnan() }
+    let r = 1.0f64 / std.f64.sqrt(x)
+    if r != r { ppu_fp_default_qnan() } else { r }
+}
+
+// PPC fsel frT, frA, frC, frB: if frA >= 0.0 then frC else frB
+// Note: NaN selects frB; both +0.0 and -0.0 satisfy >= 0.0 and select frC.
+pub fn ppu_fsel(a: f64, c: f64, b: f64) -> f64 {
+    if a >= 0.0f64 { c } else { b }
+}
+
+@overflow(wrap)
+pub fn ppu_fneg(x: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(x) ^ 0x8000000000000000u64)
+}
+
+@overflow(wrap)
+pub fn ppu_fabs(x: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(x) & 0x7FFFFFFFFFFFFFFFu64)
+}
+
+@overflow(wrap)
+pub fn ppu_fnabs(x: f64) -> f64 {
+    std.f64.from_bits(std.f64.to_bits(x) | 0x8000000000000000u64)
+}
+
+pub fn ppu_frin(x: f64) -> f64 {
+    if x != x { return ppu_fp_quiet(x) }
+    std.f64.round_ties_even(x)
+}
+
+pub fn ppu_friz(x: f64) -> f64 {
+    if x != x { return ppu_fp_quiet(x) }
+    std.f64.trunc(x)
+}
+
+pub fn ppu_frip(x: f64) -> f64 {
+    if x != x { return ppu_fp_quiet(x) }
+    std.f64.ceil(x)
+}
+
+pub fn ppu_frim(x: f64) -> f64 {
+    if x != x { return ppu_fp_quiet(x) }
+    std.f64.floor(x)
+}
+
+// Float->int conversion per Book I 4.6.7:
+// Saturate out-of-range (+overflow => MAX, -overflow => MIN, NaN => MIN).
+// rn=true: round-to-nearest-even; rn=false: truncate toward zero.
+@overflow(wrap)
+pub fn ppu_f2i32(v: f64, rn: bool) -> u32 {
+    if v != v { return 0x80000000u32 }
+    let r = if rn { std.f64.round_ties_even(v) } else { std.f64.trunc(v) }
+    if r >= 2147483647.0f64 { return 0x7FFFFFFFu32 }
+    if r <= -2147483648.0f64 { return 0x80000000u32 }
+    r.to_i32().to_u32()
+}
+
+@overflow(wrap)
+pub fn ppu_f2i64(v: f64, rn: bool) -> u64 {
+    if v != v { return 0x8000000000000000u64 }
+    let r = if rn { std.f64.round_ties_even(v) } else { std.f64.trunc(v) }
+    if r >= 9223372036854775808.0f64 { return 0x7FFFFFFFFFFFFFFFu64 }
+    if r <= -9223372036854775808.0f64 { return 0x8000000000000000u64 }
+    r.to_i64().to_u64()
+}
+
+pub fn ppu_fcfid(v: u64) -> f64 {
+    v.to_i64().to_f64()
+}
+
+// ============================================================================
+// Pure Blood Exact Software FMA (port of v242b_softfma.h)
+// 128-bit integer arithmetic with round-to-odd sticky -> correctly rounded
+// under RN(0), RD(1), RU(2), RZ(3), plus optional FTZ/DAZ.
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct SoftU128 {
+    hi: u64
+    lo: u64
+}
+
+@overflow(wrap)
+priv fn su128_clz(x: SoftU128) -> i32 {
+    if x.hi != 0u64 {
+        std.u64.leading_zeros(x.hi).to_i32()
+    } else if x.lo != 0u64 {
+        64i32 + std.u64.leading_zeros(x.lo).to_i32()
+    } else {
+        128i32
+    }
+}
+
+@overflow(wrap)
+priv fn su128_shl(x: SoftU128, sh: i32) -> SoftU128 {
+    if sh <= 0i32 { return x }
+    let s = sh.to_u64()
+    if s >= 128u64 { return SoftU128 { hi: 0u64, lo: 0u64 } }
+    if s >= 64u64 {
+        return SoftU128 { hi: x.lo << (s - 64u64), lo: 0u64 }
+    }
+    SoftU128 {
+        hi: (x.hi << s) | (x.lo >> (64u64 - s)),
+        lo: x.lo << s,
+    }
+}
+
+@overflow(wrap)
+priv fn su128_shr_sticky(x: SoftU128, sh: i32) -> SoftU128 {
+    if sh <= 0i32 { return x }
+    let s = sh.to_u64()
+    if s >= 127u64 {
+        let any = (x.hi != 0u64) || (x.lo != 0u64)
+        return SoftU128 { hi: 0u64, lo: if any { 1u64 } else { 0u64 } }
+    }
+    if s >= 64u64 {
+        let k = s - 64u64
+        let lost_lo = x.lo != 0u64
+        let mask = if k == 0u64 { 0u64 } else { (1u64 << k) - 1u64 }
+        let lost_hi = (x.hi & mask) != 0u64
+        let sticky = if lost_lo || lost_hi { 1u64 } else { 0u64 }
+        return SoftU128 { hi: 0u64, lo: (x.hi >> k) | sticky }
+    }
+    let mask = (1u64 << s) - 1u64
+    let sticky = if (x.lo & mask) != 0u64 { 1u64 } else { 0u64 }
+    SoftU128 {
+        hi: x.hi >> s,
+        lo: ((x.lo >> s) | (x.hi << (64u64 - s))) | sticky,
+    }
+}
+
+@overflow(wrap)
+priv fn su128_ge(a: SoftU128, b: SoftU128) -> bool {
+    (a.hi > b.hi) || (a.hi == b.hi && a.lo >= b.lo)
+}
+
+@overflow(wrap)
+priv fn su128_add(a: SoftU128, b: SoftU128) -> SoftU128 {
+    let lo = a.lo + b.lo
+    let carry = if lo < a.lo { 1u64 } else { 0u64 }
+    SoftU128 { hi: a.hi + b.hi + carry, lo }
+}
+
+@overflow(wrap)
+priv fn su128_sub(a: SoftU128, b: SoftU128) -> SoftU128 {
+    let lo = a.lo - b.lo
+    let borrow = if a.lo < b.lo { 1u64 } else { 0u64 }
+    SoftU128 { hi: a.hi - b.hi - borrow, lo }
+}
+
+// Returns (result, inexact) for exact single-rounding soft_fmaf
+@overflow(wrap)
+priv fn soft_fma_ex(a_in: f64, b_in: f64, c_in: f64, rc: u32, ftz: bool, daz: bool) -> (f64, bool) {
+    let ua = std.f64.to_bits(a_in)
+    let ub = std.f64.to_bits(b_in)
+    let uc = std.f64.to_bits(c_in)
+    if daz {
+        if (ua & 0x7FF0000000000000u64) == 0u64 { ua = ua & 0x8000000000000000u64 }
+        if (ub & 0x7FF0000000000000u64) == 0u64 { ub = ub & 0x8000000000000000u64 }
+        if (uc & 0x7FF0000000000000u64) == 0u64 { uc = uc & 0x8000000000000000u64 }
+    }
+    let a = std.f64.from_bits(ua)
+    let b = std.f64.from_bits(ub)
+    let c = std.f64.from_bits(uc)
+
+    let ea_f = (ua >> 52u64) & 0x7FFu64
+    let eb_f = (ub >> 52u64) & 0x7FFu64
+    let ec_f = (uc >> 52u64) & 0x7FFu64
+    if ea_f == 0x7FFu64 || eb_f == 0x7FFu64 || ec_f == 0x7FFu64 {
+        return (ppu_fmadd(a, b, c), false)
+    }
+    let a0 = (ua << 1u64) == 0u64
+    let b0 = (ub << 1u64) == 0u64
+    let c0 = (uc << 1u64) == 0u64
+    if a0 || b0 {
+        let p = a * b
+        if c0 && rc == 1u32 && (p + c) == 0.0f64 {
+            return (std.f64.from_bits(0x8000000000000000u64), false)
+        }
+        return (p + c, false)
+    }
+    if c0 {
+        return (a * b, false)
+    }
+
+    let ma = (ua & 0xFFFFFFFFFFFFFu64) | (if ea_f != 0u64 { 1u64 << 52u64 } else { 0u64 })
+    let mb = (ub & 0xFFFFFFFFFFFFFu64) | (if eb_f != 0u64 { 1u64 << 52u64 } else { 0u64 })
+    let mc = (uc & 0xFFFFFFFFFFFFFu64) | (if ec_f != 0u64 { 1u64 << 52u64 } else { 0u64 })
+    let ea = (if ea_f != 0u64 { ea_f.to_i32() } else { 1i32 }) - 1075i32
+    let eb = (if eb_f != 0u64 { eb_f.to_i32() } else { 1i32 }) - 1075i32
+    let ec = (if ec_f != 0u64 { ec_f.to_i32() } else { 1i32 }) - 1075i32
+    let sp = ((ua ^ ub) >> 63u64).to_u32()
+    let sc = (uc >> 63u64).to_u32()
+
+    let w = std.u64.mul_wide(ma, mb)
+    let p_val = SoftU128 { hi: w.hi, lo: w.lo }
+    let c_val = SoftU128 { hi: 0u64, lo: mc }
+    let xp = ea + eb
+    let xc = ec
+
+    let shp = su128_clz(p_val) - 2i32
+    p_val = su128_shl(p_val, shp)
+    xp = xp - shp
+    let shc = su128_clz(c_val) - 2i32
+    c_val = su128_shl(c_val, shc)
+    xc = xc - shc
+
+    let big = p_val
+    let small = c_val
+    let xl = xp
+    let xs = xc
+    let sl = sp
+    let ss = sc
+    if !(xp > xc || (xp == xc && su128_ge(p_val, c_val))) {
+        big = c_val
+        small = p_val
+        xl = xc
+        xs = xp
+        sl = sc
+        ss = sp
+    }
+
+    let d = xl - xs
+    if d > 0i32 {
+        small = su128_shr_sticky(small, d)
+    }
+    let sum = if sl == ss { su128_add(big, small) } else { su128_sub(big, small) }
+    if sum.hi == 0u64 && sum.lo == 0u64 {
+        return (if rc == 1u32 { -0.0f64 } else { 0.0f64 }, false)
+    }
+
+    let sign = sl
+    let top = 127i32 - su128_clz(sum)
+    let mant: u64 = 0u64
+    let exp_m: i32 = 0i32
+    if top > 62i32 {
+        let sh = top - 62i32
+        let shifted = su128_shr_sticky(sum, sh)
+        mant = shifted.lo
+        exp_m = xl + sh
+    } else {
+        let shifted = su128_shl(sum, 62i32 - top)
+        mant = shifted.lo
+        exp_m = xl - (62i32 - top)
+    }
+
+    let x = exp_m + 62i32
+    let shift = if x >= -1022i32 { 10i32 } else { 10i32 + (-1022i32 - x) }
+    let q: u64 = 0u64
+    let rem: u64 = 0u64
+    let half: u64 = 0u64
+    if shift >= 64i32 {
+        q = 0u64
+        rem = 1u64
+        half = 2u64
+    } else {
+        let su = shift.to_u64()
+        q = mant >> su
+        rem = mant & ((1u64 << su) - 1u64)
+        half = 1u64 << (su - 1u64)
+    }
+
+    let inexact = rem != 0u64
+    let up = match rc {
+        0 => rem > half || (rem == half && (q & 1u64) != 0u64),
+        1 => inexact && sign != 0u32,
+        2 => inexact && sign == 0u32,
+        _ => false,
+    }
+    if up { q = q + 1u64 }
+
+    let bits: u64 = 0u64
+    if x >= -1022i32 {
+        let xe = x
+        if (q >> 53u64) != 0u64 {
+            q = q >> 1u64
+            xe = xe + 1i32
+        }
+        if xe > 1023i32 {
+            let to_inf = (rc == 0u32) || (rc == 2u32 && sign == 0u32) || (rc == 1u32 && sign != 0u32)
+            bits = if to_inf { 0x7FF0000000000000u64 } else { 0x7FEFFFFFFFFFFFFFu64 }
+        } else {
+            bits = ((xe + 1023i32).to_u64() << 52u64) | (q & 0xFFFFFFFFFFFFFu64)
+        }
+    } else {
+        if ftz && q < (1u64 << 52u64) { q = 0u64 }
+        bits = q
+    }
+    bits = bits | (sign.to_u64() << 63u64)
+    (std.f64.from_bits(bits), inexact)
+}
+
+pub fn soft_fma(a_in: f64, b_in: f64, c_in: f64, rc: u32, ftz: bool, daz: bool) -> f64 {
+    let (r, _) = soft_fma_ex(a_in, b_in, c_in, rc, ftz, daz)
+    r
+}
+
+// Single-rounding exact software fmaf via round-to-odd in double (matches v242b_softfma.h)
+@overflow(wrap)
+pub fn soft_fmaf(a: f32, b: f32, c: f32, rc: u32) -> f32 {
+    let (s, inexact) = soft_fma_ex(a.to_f64(), b.to_f64(), c.to_f64(), FP_RZ, false, false)
+    let odd_s = if inexact { std.f64.from_bits(std.f64.to_bits(s) | 1u64) } else { s }
+    if rc == 0u32 {
+        return odd_s.to_f32()
+    }
+    let (r, _) = soft_fma_ex(a.to_f64(), b.to_f64(), c.to_f64(), rc, false, false)
+    r.to_f32()
+}

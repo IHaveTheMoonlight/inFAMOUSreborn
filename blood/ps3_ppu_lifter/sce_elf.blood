@@ -1,0 +1,1081 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// PS3 SCE/SELF Header Parser, fSELF Unwrapper, ELF64 Parser, PRX Relocator,
+// PRX Export Collector & Dependency Analyzer
+// Ported from unfself.py, elf_parser.py, ppu_loader.py, prx_relocate.py,
+// prx_exports.py, prx_analyzer.py
+// ============================================================================
+
+pub const SCE_SELF_MAGIC: u32 = 0x53434500u32
+pub const SCE_KEY_REV_DEBUG: u16 = 0x8000u16
+pub const SCE_HDR_TYPE_SELF: u16 = 1u16
+pub const SCE_SEG_COMPRESSED: u32 = 2u32
+
+pub const ELF_CLASS_32: u8 = 1u8
+pub const ELF_CLASS_64: u8 = 2u8
+pub const ELF_DATA_LSB: u8 = 1u8
+pub const ELF_DATA_MSB: u8 = 2u8
+pub const ELF_OSABI_CELL_LV2: u8 = 0x66u8
+
+pub const ET_EXEC: u16 = 2u16
+pub const ET_DYN: u16 = 3u16
+pub const ET_SCE_PPURELEXEC: u16 = 0xFFA4u16
+pub const EM_PPC64: u16 = 21u16
+
+pub const PT_NULL: u32 = 0u32
+pub const PT_LOAD: u32 = 1u32
+pub const PT_NOTE: u32 = 4u32
+pub const PT_PROC_PARAM: u32 = 0x60000001u32
+pub const PT_PROC_PRX_PARAM: u32 = 0x60000002u32
+pub const PT_SCE_PPURELA: u32 = 0x700000A4u32
+
+pub const PF_X: u32 = 0x1u32
+pub const PF_W: u32 = 0x2u32
+pub const PF_R: u32 = 0x4u32
+
+pub const PROC_PRX_PARAM_MAGIC: u32 = 0x1B434CECu32
+
+pub const SHT_NOBITS: u32 = 8u32
+pub const SHF_ALLOC: u64 = 0x2u64
+
+pub const R_PPC64_NONE: u32 = 0u32
+pub const R_PPC64_ADDR32: u32 = 1u32
+pub const R_PPC64_ADDR16_LO: u32 = 4u32
+pub const R_PPC64_ADDR16_HI: u32 = 5u32
+pub const R_PPC64_ADDR16_HA: u32 = 6u32
+pub const R_PPC64_REL24: u32 = 10u32
+pub const R_PPC64_REL14: u32 = 11u32
+pub const R_PPC64_TOC16: u32 = 47u32
+pub const R_PPC64_TOC16_LO: u32 = 48u32
+pub const R_PPC64_TOC16_HI: u32 = 49u32
+pub const R_PPC64_TOC16_HA: u32 = 50u32
+
+// ============================================================================
+// SCE / SELF Structures (unfself.py)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SceSelfHeader {
+    pub magic: u32
+    pub version: u32
+    pub key_rev: u16
+    pub hdr_type: u16
+    pub meta_offset: u32
+    pub header_len: u64
+    pub elf_filesize: u64
+    pub ext_ver: u64
+    pub appinfo_off: u64
+    pub elf_off: u64
+    pub phdr_off: u64
+    pub shdr_off: u64
+    pub seginfo_off: u64
+    pub ver_off: u64
+    pub ctrl_off: u64
+    pub e_phoff: u64
+    pub e_shoff: u64
+    pub e_phentsize: u16
+    pub e_phnum: u16
+    pub e_shentsize: u16
+    pub e_shnum: u16
+    pub e_shstrndx: u16
+    pub is_debug: bool
+    pub has_elf_header: bool
+}
+
+@derive(Copy, Eq)
+pub struct SceSegmentInfo {
+    pub index: u16
+    pub file_off: u64
+    pub file_size: u64
+    pub compressed: u32
+    pub encrypted: u32
+    pub p_offset: u64
+    pub p_vaddr: u64
+    pub p_filesz: u64
+}
+
+@derive(Copy, Eq)
+pub struct SceSectionInfo {
+    pub index: u16
+    pub name_off: u32
+    pub sh_type: u32
+    pub sh_flags: u64
+    pub sh_addr: u64
+    pub sh_offset: u64
+    pub sh_size: u64
+}
+
+pub fn is_sce_self(data: [u8]) -> bool {
+    if data.len() < 4u64 { return false }
+    ps3_core.read_be_u32(data, 0u64) == SCE_SELF_MAGIC
+}
+
+pub fn is_elf_magic(data: [u8], off: u64) -> bool {
+    if off + 4u64 > data.len() { return false }
+    data[off] == 0x7Fu8 && data[off + 1u64] == 0x45u8 && data[off + 2u64] == 0x4Cu8 && data[off + 3u64] == 0x46u8
+}
+
+@overflow(wrap)
+pub fn parse_sce_header(data: [u8]) -> Result<SceSelfHeader, str> {
+    if data.len() < 0x60u64 {
+        return .Err("file too small to be a SCE SELF")
+    }
+    let magic = ps3_core.read_be_u32(data, 0u64)
+    if magic != SCE_SELF_MAGIC {
+        return .Err("not a SELF (missing SCE magic)")
+    }
+    let version = ps3_core.read_be_u32(data, 4u64)
+    let key_rev = ps3_core.read_be_u16(data, 8u64)
+    let hdr_type = ps3_core.read_be_u16(data, 10u64)
+    let meta_offset = ps3_core.read_be_u32(data, 12u64)
+    let header_len = ps3_core.read_be_u64(data, 16u64)
+    let elf_filesize = ps3_core.read_be_u64(data, 24u64)
+
+    let ext_ver = ps3_core.read_be_u64(data, 0x20u64)
+    let appinfo_off = ps3_core.read_be_u64(data, 0x28u64)
+    let elf_off = ps3_core.read_be_u64(data, 0x30u64)
+    let phdr_off = ps3_core.read_be_u64(data, 0x38u64)
+    let shdr_off = ps3_core.read_be_u64(data, 0x40u64)
+    let seginfo_off = ps3_core.read_be_u64(data, 0x48u64)
+    let ver_off = ps3_core.read_be_u64(data, 0x50u64)
+    let ctrl_off = ps3_core.read_be_u64(data, 0x58u64)
+
+    let has_elf = is_elf_magic(data, elf_off)
+    let e_phoff: u64 = 0u64
+    let e_shoff: u64 = 0u64
+    let e_phentsize: u16 = 0u16
+    let e_phnum: u16 = 0u16
+    let e_shentsize: u16 = 0u16
+    let e_shnum: u16 = 0u16
+    let e_shstrndx: u16 = 0u16
+    if has_elf && elf_off + 0x40u64 <= data.len() {
+        e_phoff = ps3_core.read_be_u64(data, elf_off + 0x20u64)
+        e_shoff = ps3_core.read_be_u64(data, elf_off + 0x28u64)
+        e_phentsize = ps3_core.read_be_u16(data, elf_off + 0x36u64)
+        e_phnum = ps3_core.read_be_u16(data, elf_off + 0x38u64)
+        e_shentsize = ps3_core.read_be_u16(data, elf_off + 0x3Au64)
+        e_shnum = ps3_core.read_be_u16(data, elf_off + 0x3Cu64)
+        e_shstrndx = ps3_core.read_be_u16(data, elf_off + 0x3Eu64)
+    }
+
+    .Ok(SceSelfHeader {
+        magic,
+        version,
+        key_rev,
+        hdr_type,
+        meta_offset,
+        header_len,
+        elf_filesize,
+        ext_ver,
+        appinfo_off,
+        elf_off,
+        phdr_off,
+        shdr_off,
+        seginfo_off,
+        ver_off,
+        ctrl_off,
+        e_phoff,
+        e_shoff,
+        e_phentsize,
+        e_phnum,
+        e_shentsize,
+        e_shnum,
+        e_shstrndx,
+        is_debug: key_rev == SCE_KEY_REV_DEBUG,
+        has_elf_header: has_elf,
+    })
+}
+
+pub fn SceSelfHeader.tail_delta(h: SceSelfHeader) -> i64 {
+    h.shdr_off.to_i64() - h.e_shoff.to_i64()
+}
+
+pub fn parse_sce_segments(data: [u8], hdr: SceSelfHeader) -> Vec<SceSegmentInfo> {
+    let out: Vec<SceSegmentInfo> = []
+    for i in 0u64..hdr.e_phnum.to_u64() {
+        let so = hdr.seginfo_off + i * 0x20u64
+        let po = hdr.phdr_off + i * 0x38u64
+        if so + 0x20u64 > data.len() || po + 0x28u64 > data.len() {
+            break
+        }
+        let file_off = ps3_core.read_be_u64(data, so)
+        let file_size = ps3_core.read_be_u64(data, so + 8u64)
+        let compressed = ps3_core.read_be_u32(data, so + 16u64)
+        let encrypted = ps3_core.read_be_u32(data, so + 28u64)
+        let p_offset = ps3_core.read_be_u64(data, po + 8u64)
+        let p_vaddr = ps3_core.read_be_u64(data, po + 16u64)
+        let p_filesz = ps3_core.read_be_u64(data, po + 32u64)
+        out.push(SceSegmentInfo {
+            index: i.to_u16(),
+            file_off,
+            file_size,
+            compressed,
+            encrypted,
+            p_offset,
+            p_vaddr,
+            p_filesz,
+        })
+    }
+    out
+}
+
+pub fn parse_sce_sections(data: [u8], hdr: SceSelfHeader) -> Vec<SceSectionInfo> {
+    let out: Vec<SceSectionInfo> = []
+    let es = hdr.e_shentsize.to_u64()
+    if es < 0x28u64 { return out }
+    for i in 0u64..hdr.e_shnum.to_u64() {
+        let o = hdr.shdr_off + i * es
+        if o + 0x28u64 > data.len() { break }
+        out.push(SceSectionInfo {
+            index: i.to_u16(),
+            name_off: ps3_core.read_be_u32(data, o),
+            sh_type: ps3_core.read_be_u32(data, o + 4u64),
+            sh_flags: ps3_core.read_be_u64(data, o + 8u64),
+            sh_addr: ps3_core.read_be_u64(data, o + 16u64),
+            sh_offset: ps3_core.read_be_u64(data, o + 24u64),
+            sh_size: ps3_core.read_be_u64(data, o + 32u64),
+        })
+    }
+    out
+}
+
+pub fn unwrap_debug_fself(data: [u8]) -> Result<Vec<u8>, str> {
+    let hdr = match parse_sce_header(data) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    if hdr.hdr_type != SCE_HDR_TYPE_SELF {
+        return .Err("SCE header type is not SELF")
+    }
+    if !hdr.has_elf_header {
+        return .Err("no ELF header at advertised SELF offset")
+    }
+    if !hdr.is_debug {
+        return .Err("retail encrypted SELF (key_rev != 0x8000)")
+    }
+    let out = Vec.with_capacity<u8>(hdr.elf_filesize)
+    for _i in 0u64..hdr.elf_filesize {
+        out.push(0u8)
+    }
+    // Copy ELF header (64 bytes)
+    if hdr.elf_off + 64u64 <= data.len() && 64u64 <= out.len() {
+        for i in 0u64..64u64 {
+            out[i] = data[hdr.elf_off + i]
+        }
+    }
+    // Copy program headers
+    let phsz = hdr.e_phnum.to_u64() * hdr.e_phentsize.to_u64()
+    if hdr.phdr_off + phsz <= data.len() && hdr.e_phoff + phsz <= out.len() {
+        for i in 0u64..phsz {
+            out[hdr.e_phoff + i] = data[hdr.phdr_off + i]
+        }
+    }
+    // Unwrap segments
+    let segs = parse_sce_segments(data, hdr)
+    for i in 0u64..segs.len() {
+        let seg = segs[i]
+        if seg.file_off == 0u64 || seg.file_size == 0u64 {
+            continue
+        }
+        if seg.file_off + seg.file_size > data.len() {
+            return .Err("SELF segment exceeds file size")
+        }
+        let raw_slice = data[seg.file_off..(seg.file_off + seg.file_size)]
+        if seg.compressed == SCE_SEG_COMPRESSED {
+            let inf = match try std.compress.deflate.inflate_zlib(raw_slice, std.compress.deflate.Options.default()) {
+                .Ok(v) => v,
+                .Err(_e) => return .Err("SELF segment zlib inflate failed"),
+            }
+            if inf.len() != seg.p_filesz {
+                return .Err("SELF inflated segment size mismatch")
+            }
+            if seg.p_offset + seg.p_filesz > out.len() {
+                return .Err("SELF inflated segment exceeds elf_filesize")
+            }
+            for k in 0u64..inf.len() {
+                out[seg.p_offset + k] = inf[k]
+            }
+        } else {
+            if seg.file_size != seg.p_filesz {
+                return .Err("SELF plain segment size mismatch")
+            }
+            if seg.p_offset + seg.p_filesz > out.len() {
+                return .Err("SELF plain segment exceeds elf_filesize")
+            }
+            for k in 0u64..seg.file_size {
+                out[seg.p_offset + k] = raw_slice[k]
+            }
+        }
+    }
+    // Copy non-alloc sections from the tail
+    let delta = hdr.tail_delta()
+    let secs = parse_sce_sections(data, hdr)
+    for i in 0u64..secs.len() {
+        let sec = secs[i]
+        if sec.sh_type == SHT_NOBITS || sec.sh_size == 0u64 || (sec.sh_flags & SHF_ALLOC) != 0u64 {
+            continue
+        }
+        let src_i = sec.sh_offset.to_i64() + delta
+        if src_i < 0i64 { continue }
+        let src = src_i.to_u64()
+        if src + sec.sh_size > data.len() || sec.sh_offset + sec.sh_size > out.len() {
+            continue
+        }
+        for k in 0u64..sec.sh_size {
+            out[sec.sh_offset + k] = data[src + k]
+        }
+    }
+    // Copy section header table
+    if hdr.e_shnum > 0u16 {
+        let shsz = hdr.e_shnum.to_u64() * hdr.e_shentsize.to_u64()
+        if hdr.shdr_off + shsz <= data.len() && hdr.e_shoff + shsz <= out.len() {
+            for i in 0u64..shsz {
+                out[hdr.e_shoff + i] = data[hdr.shdr_off + i]
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+// ============================================================================
+// ELF64 Header, Program/Section Headers, Relocations, OPD, Imports
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct Elf64Header {
+    pub ei_class: u8
+    pub ei_data: u8
+    pub ei_osabi: u8
+    pub e_type: u16
+    pub e_machine: u16
+    pub e_version: u32
+    pub e_entry: u64
+    pub e_phoff: u64
+    pub e_shoff: u64
+    pub e_flags: u32
+    pub e_ehsize: u16
+    pub e_phentsize: u16
+    pub e_phnum: u16
+    pub e_shentsize: u16
+    pub e_shnum: u16
+    pub e_shstrndx: u16
+    pub big_endian: bool
+    pub is64: bool
+}
+
+@derive(Copy, Eq)
+pub struct ProgramHeader {
+    pub p_type: u32
+    pub p_flags: u32
+    pub p_offset: u64
+    pub p_vaddr: u64
+    pub p_paddr: u64
+    pub p_filesz: u64
+    pub p_memsz: u64
+    pub p_align: u64
+}
+
+@derive(Copy, Eq)
+pub struct SectionHeader {
+    pub sh_name: u32
+    pub sh_type: u32
+    pub sh_flags: u64
+    pub sh_addr: u64
+    pub sh_offset: u64
+    pub sh_size: u64
+    pub sh_link: u32
+    pub sh_info: u32
+    pub sh_addralign: u64
+    pub sh_entsize: u64
+}
+
+@derive(Copy, Eq)
+pub struct RelaEntry {
+    pub r_offset: u64
+    pub r_info: u64
+    pub r_addend: i64
+    pub r_sym: u32
+    pub r_type: u32
+}
+
+@derive(Copy, Eq)
+pub struct OpdEntry {
+    pub opd_addr: u32
+    pub func_addr: u32
+    pub toc_addr: u32
+}
+
+pub struct ElfImportEntry {
+    pub library: str
+    pub nid: u32
+    pub stub_addr: u32
+}
+
+@derive(Copy, Eq)
+pub struct AddrRange {
+    pub lo: u32
+    pub hi: u32
+}
+
+pub struct Elf64Info {
+    pub header: Elf64Header
+    pub program_headers: Vec<ProgramHeader>
+    pub section_headers: Vec<SectionHeader>
+    pub relocations: Vec<RelaEntry>
+    pub code_ranges: Vec<AddrRange>
+    pub opd_entries: Vec<OpdEntry>
+    pub imports: Vec<ElfImportEntry>
+    pub entry_opd: u32
+    pub entry_code: u32
+    pub entry_toc: u32
+    pub module_toc: u32
+    pub opd_base: u32
+    pub opd_size: u32
+    pub has_opd_section: bool
+}
+
+@overflow(wrap)
+priv fn read_u16_e(data: [u8], off: u64, be: bool) -> u16 {
+    if be { ps3_core.read_be_u16(data, off) } else { ps3_core.read_le_u16(data, off) }
+}
+
+@overflow(wrap)
+priv fn read_u32_e(data: [u8], off: u64, be: bool) -> u32 {
+    if be { ps3_core.read_be_u32(data, off) } else { ps3_core.read_le_u32(data, off) }
+}
+
+@overflow(wrap)
+priv fn read_u64_e(data: [u8], off: u64, be: bool) -> u64 {
+    if be { ps3_core.read_be_u64(data, off) } else { ps3_core.read_le_u64(data, off) }
+}
+
+pub fn parse_elf64_header(data: [u8], off: u64) -> Result<Elf64Header, str> {
+    if !is_elf_magic(data, off) {
+        return .Err("bad ELF magic")
+    }
+    if off + 64u64 > data.len() {
+        return .Err("truncated ELF64 header")
+    }
+    let ei_class = data[off + 4u64]
+    let ei_data = data[off + 5u64]
+    let ei_osabi = data[off + 7u64]
+    let be = ei_data == ELF_DATA_MSB
+    let is64 = ei_class == ELF_CLASS_64
+    if !is64 {
+        return .Err("expected ELF64 PPU binary")
+    }
+    .Ok(Elf64Header {
+        ei_class,
+        ei_data,
+        ei_osabi,
+        e_type: read_u16_e(data, off + 16u64, be),
+        e_machine: read_u16_e(data, off + 18u64, be),
+        e_version: read_u32_e(data, off + 20u64, be),
+        e_entry: read_u64_e(data, off + 24u64, be),
+        e_phoff: read_u64_e(data, off + 32u64, be),
+        e_shoff: read_u64_e(data, off + 40u64, be),
+        e_flags: read_u32_e(data, off + 48u64, be),
+        e_ehsize: read_u16_e(data, off + 52u64, be),
+        e_phentsize: read_u16_e(data, off + 54u64, be),
+        e_phnum: read_u16_e(data, off + 56u64, be),
+        e_shentsize: read_u16_e(data, off + 58u64, be),
+        e_shnum: read_u16_e(data, off + 60u64, be),
+        e_shstrndx: read_u16_e(data, off + 62u64, be),
+        big_endian: be,
+        is64,
+    })
+}
+
+pub fn in_addr_ranges(addr: u32, ranges: [AddrRange]) -> bool {
+    for i in 0u64..ranges.len() {
+        let r = ranges[i]
+        if addr >= r.lo && addr < r.hi {
+            return true
+        }
+    }
+    false
+}
+
+pub fn elf_vaddr_to_offset(phdrs: [ProgramHeader], vaddr: u32) -> Option<u64> {
+    let va = vaddr.to_u64()
+    for i in 0u64..phdrs.len() {
+        let ph = phdrs[i]
+        if ph.p_type == PT_LOAD && ph.p_filesz > 0u64 && va >= ph.p_vaddr && va < ph.p_vaddr + ph.p_filesz {
+            return .Some(ph.p_offset + (va - ph.p_vaddr))
+        }
+    }
+    .None
+}
+
+pub fn elf_read_vaddr_u32(data: [u8], phdrs: [ProgramHeader], vaddr: u32, be: bool) -> Option<u32> {
+    let .Some(off) = elf_vaddr_to_offset(phdrs, vaddr) else { return .None }
+    if off + 4u64 > data.len() { return .None }
+    .Some(read_u32_e(data, off, be))
+}
+
+pub fn elf_read_vaddr_u16(data: [u8], phdrs: [ProgramHeader], vaddr: u32, be: bool) -> Option<u16> {
+    let .Some(off) = elf_vaddr_to_offset(phdrs, vaddr) else { return .None }
+    if off + 2u64 > data.len() { return .None }
+    .Some(read_u16_e(data, off, be))
+}
+
+pub fn elf_read_vaddr_u8(data: [u8], phdrs: [ProgramHeader], vaddr: u32) -> Option<u8> {
+    let .Some(off) = elf_vaddr_to_offset(phdrs, vaddr) else { return .None }
+    if off >= data.len() { return .None }
+    .Some(data[off])
+}
+
+@overflow(wrap)
+pub fn elf_read_vaddr_cstr(data: [u8], phdrs: [ProgramHeader], vaddr: u32, max_len: u64) -> str {
+    if vaddr == 0u32 { return "" }
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..max_len {
+        let .Some(ch) = elf_read_vaddr_u8(data, phdrs, vaddr + i.to_u32()) else { break }
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+priv fn collect_toc_histogram_max(toc_map: Map<u32, u32>) -> u32 {
+    let best_toc: u32 = 0u32
+    let best_cnt: u32 = 0u32
+    toc_map.for_each({ k, v =>
+        if v > best_cnt || (v == best_cnt && k < best_toc) {
+            best_toc = k
+            best_cnt = v
+        }
+    })
+    best_toc
+}
+
+priv fn find_opd_section(shdrs: [SectionHeader], entry: u64) -> Option<(u32, u32)> {
+    let found = false
+    let best_addr: u64 = 0u64
+    let best_sz: u64 = 0u64
+    for i in 0u64..shdrs.len() {
+        let s = shdrs[i]
+        if s.sh_size > 0u64 && entry >= s.sh_addr && entry < s.sh_addr + s.sh_size {
+            if !found || s.sh_size < best_sz {
+                found = true
+                best_addr = s.sh_addr
+                best_sz = s.sh_size
+            }
+        }
+    }
+    if found { .Some((best_addr.to_u32(), best_sz.to_u32())) } else { .None }
+}
+
+@overflow(wrap)
+pub fn parse_elf_imports(data: [u8], phdrs: [ProgramHeader], be: bool) -> Vec<ElfImportEntry> {
+    let out: Vec<ElfImportEntry> = []
+    let pp: u32 = 0u32
+    let found_pp = false
+    for i in 0u64..phdrs.len() {
+        if phdrs[i].p_type == PT_PROC_PRX_PARAM {
+            pp = phdrs[i].p_vaddr.to_u32()
+            found_pp = true
+            break
+        }
+    }
+    if !found_pp { return out }
+    let .Some(magic) = elf_read_vaddr_u32(data, phdrs, pp + 4u32, be) else { return out }
+    if magic != PROC_PRX_PARAM_MAGIC { return out }
+    let .Some(libstub_start) = elf_read_vaddr_u32(data, phdrs, pp + 24u32, be) else { return out }
+    let .Some(libstub_end) = elf_read_vaddr_u32(data, phdrs, pp + 28u32, be) else { return out }
+
+    let lib_names: Vec<str> = []
+    let lib_nfuncs: Vec<u32> = []
+    let lib_nids: Vec<u32> = []
+    let lib_stubs: Vec<u32> = []
+
+    let va = libstub_start
+    let guard: u32 = 0u32
+    while va < libstub_end && guard < 1024u32 {
+        guard = guard + 1u32
+        let .Some(s_size) = elf_read_vaddr_u8(data, phdrs, va) else { break }
+        if s_size == 0u8 { break }
+        let nfunc = (elf_read_vaddr_u16(data, phdrs, va + 6u32, be) ?? 0u16).to_u32()
+        let name_ptr = elf_read_vaddr_u32(data, phdrs, va + 0x10u32, be) ?? 0u32
+        let nid_tbl = elf_read_vaddr_u32(data, phdrs, va + 0x14u32, be) ?? 0u32
+        let stub_tbl = elf_read_vaddr_u32(data, phdrs, va + 0x18u32, be) ?? 0u32
+        lib_names.push(elf_read_vaddr_cstr(data, phdrs, name_ptr, 64u64))
+        lib_nfuncs.push(nfunc)
+        lib_nids.push(nid_tbl)
+        lib_stubs.push(stub_tbl)
+        va = va + s_size.to_u32()
+    }
+
+    // PSL1GHT zero-nfunc span inference (ppu_loader.py)
+    let need_infer = false
+    for i in 0u64..lib_nfuncs.len() {
+        if lib_nfuncs[i] == 0u32 && lib_nids[i] != 0u32 && lib_stubs[i] != 0u32 {
+            need_infer = true
+        }
+    }
+    if need_infer {
+        for i in 0u64..lib_nfuncs.len() {
+            if lib_nfuncs[i] == 0u32 && lib_nids[i] != 0u32 && lib_stubs[i] != 0u32 {
+                let ns = lib_nids[i]
+                let ss = lib_stubs[i]
+                let nxt_n = libstub_start
+                let has_n = libstub_start > ns
+                let nxt_s: u32 = 0u32
+                let has_s = false
+                for j in 0u64..lib_nids.len() {
+                    let cn = lib_nids[j]
+                    if cn > ns && (!has_n || cn < nxt_n) {
+                        nxt_n = cn
+                        has_n = true
+                    }
+                    let cs = lib_stubs[j]
+                    if cs > ss && (!has_s || cs < nxt_s) {
+                        nxt_s = cs
+                        has_s = true
+                    }
+                }
+                let best_c: u32 = 0u32
+                if has_n && nxt_n > ns {
+                    let c = (nxt_n - ns) / 4u32
+                    if c > 0u32 && c <= 4096u32 { best_c = c }
+                }
+                if has_s && nxt_s > ss {
+                    let c = (nxt_s - ss) / 4u32
+                    if c > 0u32 && c <= 4096u32 && (best_c == 0u32 || c < best_c) {
+                        best_c = c
+                    }
+                }
+                if best_c > 0u32 {
+                    lib_nfuncs[i] = best_c
+                }
+            }
+        }
+    }
+
+    for i in 0u64..lib_nfuncs.len() {
+        let count = lib_nfuncs[i]
+        let nt = lib_nids[i]
+        let st = lib_stubs[i]
+        let libname = lib_names[i].clone()
+        for k in 0u32..count {
+            let .Some(nid) = elf_read_vaddr_u32(data, phdrs, nt + k * 4u32, be) else { continue }
+            let .Some(stub) = elf_read_vaddr_u32(data, phdrs, st + k * 4u32, be) else { continue }
+            out.push(ElfImportEntry { library: libname.clone(), nid, stub_addr: stub })
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn parse_elf64(data: [u8]) -> Result<Elf64Info, str> {
+    let hdr = match parse_elf64_header(data, 0u64) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let be = hdr.big_endian
+
+    let phdrs: Vec<ProgramHeader> = []
+    if hdr.e_phentsize >= 56u16 {
+        for i in 0u64..hdr.e_phnum.to_u64() {
+            let off = hdr.e_phoff + i * hdr.e_phentsize.to_u64()
+            if off + 56u64 > data.len() { break }
+            phdrs.push(ProgramHeader {
+                p_type: read_u32_e(data, off, be),
+                p_flags: read_u32_e(data, off + 4u64, be),
+                p_offset: read_u64_e(data, off + 8u64, be),
+                p_vaddr: read_u64_e(data, off + 16u64, be),
+                p_paddr: read_u64_e(data, off + 24u64, be),
+                p_filesz: read_u64_e(data, off + 32u64, be),
+                p_memsz: read_u64_e(data, off + 40u64, be),
+                p_align: read_u64_e(data, off + 48u64, be),
+            })
+        }
+    }
+
+    let shdrs: Vec<SectionHeader> = []
+    if hdr.e_shentsize >= 64u16 && hdr.e_shoff > 0u64 {
+        for i in 0u64..hdr.e_shnum.to_u64() {
+            let off = hdr.e_shoff + i * hdr.e_shentsize.to_u64()
+            if off + 64u64 > data.len() { break }
+            shdrs.push(SectionHeader {
+                sh_name: read_u32_e(data, off, be),
+                sh_type: read_u32_e(data, off + 4u64, be),
+                sh_flags: read_u64_e(data, off + 8u64, be),
+                sh_addr: read_u64_e(data, off + 16u64, be),
+                sh_offset: read_u64_e(data, off + 24u64, be),
+                sh_size: read_u64_e(data, off + 32u64, be),
+                sh_link: read_u32_e(data, off + 40u64, be),
+                sh_info: read_u32_e(data, off + 44u64, be),
+                sh_addralign: read_u64_e(data, off + 48u64, be),
+                sh_entsize: read_u64_e(data, off + 56u64, be),
+            })
+        }
+    }
+
+    let relocs: Vec<RelaEntry> = []
+    for i in 0u64..phdrs.len() {
+        let ph = phdrs[i]
+        if ph.p_type == PT_SCE_PPURELA && ph.p_filesz > 0u64 {
+            let off = ph.p_offset
+            let end = off + ph.p_filesz
+            while off + 24u64 <= end && off + 24u64 <= data.len() {
+                let r_offset = read_u64_e(data, off, be)
+                let r_info = read_u64_e(data, off + 8u64, be)
+                let r_addend = read_u64_e(data, off + 16u64, be).to_i64()
+                relocs.push(RelaEntry {
+                    r_offset,
+                    r_info,
+                    r_addend,
+                    r_sym: (r_info >> 32u64).to_u32(),
+                    r_type: (r_info & 0xFFFFFFFFu64).to_u32(),
+                })
+                off = off + 24u64
+            }
+        }
+    }
+
+    let cranges: Vec<AddrRange> = []
+    for i in 0u64..phdrs.len() {
+        let ph = phdrs[i]
+        if ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0u32 && ph.p_filesz > 0u64 {
+            cranges.push(AddrRange {
+                lo: ph.p_vaddr.to_u32(),
+                hi: (ph.p_vaddr + ph.p_filesz).to_u32(),
+            })
+        }
+    }
+
+    let ph_view = phdrs.view_of()
+    let cr_view = cranges.view_of()
+
+    // Resolve entry OPD -> (entry_code, entry_toc)
+    let entry_opd = hdr.e_entry.to_u32()
+    let entry_code = entry_opd
+    let entry_toc: u32 = 0u32
+    let e_w0 = elf_read_vaddr_u32(data, ph_view, entry_opd, be)
+    let e_w1 = elf_read_vaddr_u32(data, ph_view, entry_opd + 4u32, be)
+    if e_w0 is .Some(fn_a) && e_w1 is .Some(toc_a) {
+        if in_addr_ranges(fn_a, cr_view) {
+            entry_code = fn_a
+            entry_toc = toc_a
+        }
+    }
+
+    // Parse OPD descriptors from section if present, else heuristic TOC frequency scan
+    let opd_entries: Vec<OpdEntry> = []
+    let module_toc: u32 = 0u32
+    let opd_base: u32 = 0u32
+    let opd_size: u32 = 0u32
+    let has_opd_sec = false
+    let toc_hist = Map.new<u32, u32>()
+
+    if find_opd_section(shdrs.view_of(), hdr.e_entry) is .Some((oa, osz)) {
+        has_opd_sec = true
+        opd_base = oa
+        opd_size = osz
+        let off: u32 = 0u32
+        while off + 8u32 <= osz {
+            let fn_opt = elf_read_vaddr_u32(data, ph_view, oa + off, be)
+            let toc_opt = elf_read_vaddr_u32(data, ph_view, oa + off + 4u32, be)
+            if fn_opt is .Some(fa) && toc_opt is .Some(ta) {
+                if fa != 0u32 && (fa & 3u32) == 0u32 && in_addr_ranges(fa, cr_view) {
+                    opd_entries.push(OpdEntry { opd_addr: oa + off, func_addr: fa, toc_addr: ta })
+                    let prev = toc_hist.get_view(ta) ?? 0u32
+                    let _ = toc_hist.put(ta, prev + 1u32)
+                }
+            }
+            off = off + 8u32
+        }
+        module_toc = collect_toc_histogram_max(toc_hist)
+    } else {
+        // Heuristic OPD scan across non-executable PT_LOAD segments (find_functions.py)
+        let data_lo: u64 = 0u64
+        let data_hi: u64 = 0u64
+        let has_data = false
+        for i in 0u64..phdrs.len() {
+            let ph = phdrs[i]
+            if ph.p_type == PT_LOAD && ph.p_memsz > 0u64 && (ph.p_flags & PF_X) == 0u32 {
+                if !has_data || ph.p_vaddr < data_lo { data_lo = ph.p_vaddr }
+                if !has_data || ph.p_vaddr + ph.p_memsz > data_hi { data_hi = ph.p_vaddr + ph.p_memsz }
+                has_data = true
+            }
+        }
+        for i in 0u64..phdrs.len() {
+            let ph = phdrs[i]
+            if ph.p_type == PT_LOAD && ph.p_filesz >= 8u64 && (ph.p_flags & PF_X) == 0u32 {
+                let off: u64 = 0u64
+                while off + 8u64 <= ph.p_filesz && ph.p_offset + off + 8u64 <= data.len() {
+                    let code = read_u32_e(data, ph.p_offset + off, be)
+                    let toc = read_u32_e(data, ph.p_offset + off + 4u64, be)
+                    if (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) &&
+                       toc != 0u32 && !in_addr_ranges(toc, cr_view) &&
+                       toc.to_u64() >= data_lo && toc.to_u64() < data_hi {
+                        let prev = toc_hist.get_view(toc) ?? 0u32
+                        let _ = toc_hist.put(toc, prev + 1u32)
+                    }
+                    off = off + 4u64
+                }
+            }
+        }
+        let keep_tocs = Set.new<u32>()
+        toc_hist.for_each({ t, cnt =>
+            if cnt >= 16u32 {
+                let _ = keep_tocs.insert(t)
+            }
+        })
+        if !keep_tocs.is_empty() {
+            let best_t: u32 = 0u32
+            let best_c: u32 = 0u32
+            toc_hist.for_each({ t, cnt =>
+                if cnt >= 16u32 && cnt > best_c {
+                    best_t = t
+                    best_c = cnt
+                }
+            })
+            module_toc = best_t
+            for i in 0u64..phdrs.len() {
+                let ph = phdrs[i]
+                if ph.p_type == PT_LOAD && ph.p_filesz >= 8u64 && (ph.p_flags & PF_X) == 0u32 {
+                    let off: u64 = 0u64
+                    while off + 8u64 <= ph.p_filesz && ph.p_offset + off + 8u64 <= data.len() {
+                        let code = read_u32_e(data, ph.p_offset + off, be)
+                        let toc = read_u32_e(data, ph.p_offset + off + 4u64, be)
+                        if keep_tocs.contains(toc) && (code & 3u32) == 0u32 && in_addr_ranges(code, cr_view) {
+                            opd_entries.push(OpdEntry {
+                                opd_addr: (ph.p_vaddr + off).to_u32(),
+                                func_addr: code,
+                                toc_addr: toc,
+                            })
+                        }
+                        off = off + 4u64
+                    }
+                }
+            }
+        }
+    }
+
+    if entry_toc == 0u32 { entry_toc = module_toc }
+    let imports = parse_elf_imports(data, ph_view, be)
+
+    .Ok(Elf64Info {
+        header: hdr,
+        program_headers: phdrs,
+        section_headers: shdrs,
+        relocations: relocs,
+        code_ranges: cranges,
+        opd_entries,
+        imports,
+        entry_opd,
+        entry_code,
+        entry_toc,
+        module_toc,
+        opd_base,
+        opd_size,
+        has_opd_section: has_opd_sec,
+    })
+}
+
+// ============================================================================
+// PRX Relocation Pre-Linker (prx_relocate.py)
+// ============================================================================
+
+@overflow(wrap)
+pub fn ppc_ha16(v: u32) -> u16 {
+    (((v >> 16u32) + ((v >> 15u32) & 1u32)) & 0xFFFFu32).to_u16()
+}
+
+pub struct PrxRelocResult {
+    pub image: Vec<u8>
+    pub base: u32
+    pub memsz: u64
+    pub filesz_total: u64
+    pub count_addr32: u32
+    pub count_lo16: u32
+    pub count_ha16: u32
+    pub skipped: u32
+    pub seg_errors: u32
+}
+
+@overflow(wrap)
+pub fn relocate_prx_image(data: [u8], base: u32) -> Result<PrxRelocResult, str> {
+    if (base & 0xFFFFu32) != 0u32 {
+        return .Err("PRX base must be 64 KB aligned for HA/LO relocation")
+    }
+    let elf = match parse_elf64(data) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let loads: Vec<ProgramHeader> = []
+    let memsz: u64 = 0u64
+    let filesz_total: u64 = 0u64
+    for i in 0u64..elf.program_headers.len() {
+        let ph = elf.program_headers[i]
+        if ph.p_type == PT_LOAD {
+            loads.push(ph)
+            let end = ph.p_vaddr + ph.p_memsz
+            if end > memsz { memsz = end }
+            filesz_total = filesz_total + ph.p_filesz
+        }
+    }
+    if loads.len() == 0u64 {
+        return .Err("no PT_LOAD segments in PRX")
+    }
+    let img = Vec.with_capacity<u8>(memsz)
+    for _i in 0u64..memsz {
+        img.push(0u8)
+    }
+    for i in 0u64..loads.len() {
+        let ph = loads[i]
+        let copy_len = if ph.p_offset + ph.p_filesz <= data.len() { ph.p_filesz } else { 0u64 }
+        for k in 0u64..copy_len {
+            if ph.p_vaddr + k < img.len() {
+                img[ph.p_vaddr + k] = data[ph.p_offset + k]
+            }
+        }
+    }
+
+    let c32: u32 = 0u32
+    let clo: u32 = 0u32
+    let cha: u32 = 0u32
+    let skipped: u32 = 0u32
+    let seg_errs: u32 = 0u32
+    for i in 0u64..elf.relocations.len() {
+        let r = elf.relocations[i]
+        let patched_seg = (r.r_sym & 0xFFu32).to_u64()
+        let symbol_seg = ((r.r_sym >> 8u32) & 0xFFu32).to_u64()
+        if patched_seg >= loads.len() || symbol_seg >= loads.len() {
+            seg_errs = seg_errs + 1u32
+            continue
+        }
+        let off = loads[patched_seg].p_vaddr + r.r_offset
+        let value = (base.to_i64() + loads[symbol_seg].p_vaddr.to_i64() + r.r_addend).to_u32()
+        if r.r_type == R_PPC64_ADDR32 {
+            if off + 4u64 <= img.len() {
+                img[off] = (value >> 24u32).to_u8()
+                img[off + 1u64] = (value >> 16u32).to_u8()
+                img[off + 2u64] = (value >> 8u32).to_u8()
+                img[off + 3u64] = value.to_u8()
+            }
+            c32 = c32 + 1u32
+        } else if r.r_type == R_PPC64_ADDR16_LO {
+            let lo = (value & 0xFFFFu32).to_u16()
+            if off + 2u64 <= img.len() {
+                img[off] = (lo >> 8u16).to_u8()
+                img[off + 1u64] = lo.to_u8()
+            }
+            clo = clo + 1u32
+        } else if r.r_type == R_PPC64_ADDR16_HA {
+            let ha = ppc_ha16(value)
+            if off + 2u64 <= img.len() {
+                img[off] = (ha >> 8u16).to_u8()
+                img[off + 1u64] = ha.to_u8()
+            }
+            cha = cha + 1u32
+        } else {
+            skipped = skipped + 1u32
+        }
+    }
+
+    .Ok(PrxRelocResult {
+        image: move img,
+        base,
+        memsz,
+        filesz_total,
+        count_addr32: c32,
+        count_lo16: clo,
+        count_ha16: cha,
+        skipped,
+        seg_errors: seg_errs,
+    })
+}
+
+// ============================================================================
+// PRX Exports & Dependency Analyzer (prx_exports.py, prx_analyzer.py)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PrxExportEntry {
+    pub nid: u32
+    pub vaddr: u32
+    pub is_var: bool
+}
+
+pub struct PrxModuleDesc {
+    pub name: str
+    pub exports: Vec<PrxExportEntry>
+    pub export_nids: Vec<u32>
+    pub import_lib: str
+    pub import_nids: Vec<u32>
+}
+
+pub struct PrxDependencyEdge {
+    pub importer: str
+    pub exporter: str
+    pub nid_count: u64
+}
+
+pub struct PrxAnalysisReport {
+    pub module_count: u64
+    pub total_import_nids: u64
+    pub unresolved_nids: u64
+    pub edges: Vec<PrxDependencyEdge>
+}
+
+pub fn format_prx_exports_blood(symbol: str, exports: [PrxExportEntry]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64 + exports.len() * 64u64)
+    b.push_str("// Auto-generated PRX export table\n")
+    b.push_str("pub fn ")
+    b.push_str(symbol)
+    b.push_str("_exports() -> Vec<(u32, u32)> {\n")
+    b.push_str("    let out: Vec<(u32, u32)> = []\n")
+    for i in 0u64..exports.len() {
+        let e = exports[i]
+        b.push_str("    out.push((0x")
+        b.push_hex(e.nid.to_u64(), 8u64, .Upper)
+        b.push_str("u32, 0x")
+        b.push_hex(e.vaddr.to_u64(), 6u64, .Upper)
+        b.push_str("u32)) // ")
+        b.push_str(if e.is_var { "var\n" } else { "func\n" })
+    }
+    b.push_str("    out\n")
+    b.push_str("}\n")
+    b.into_str_lossy()
+}
+
+pub fn analyze_prx_modules(modules: [PrxModuleDesc]) -> PrxAnalysisReport {
+    let all_exported = Set.new<u32>()
+    let all_imported = Set.new<u32>()
+    let unresolved = Set.new<u32>()
+    let edges: Vec<PrxDependencyEdge> = []
+
+    for i in 0u64..modules.len() {
+        let m = modules[i]
+        for j in 0u64..m.export_nids.len() {
+            let _ = all_exported.insert(m.export_nids[j])
+        }
+    }
+    for i in 0u64..modules.len() {
+        let m = modules[i]
+        if m.import_nids.len() > 0u64 {
+            edges.push(PrxDependencyEdge {
+                importer: m.name.clone(),
+                exporter: m.import_lib.clone(),
+                nid_count: m.import_nids.len(),
+            })
+        }
+        for j in 0u64..m.import_nids.len() {
+            let nid = m.import_nids[j]
+            let _ = all_imported.insert(nid)
+            if !all_exported.contains(nid) {
+                let _ = unresolved.insert(nid)
+            }
+        }
+    }
+    PrxAnalysisReport {
+        module_count: modules.len(),
+        total_import_nids: all_imported.len(),
+        unresolved_nids: unresolved.len(),
+        edges,
+    }
+}

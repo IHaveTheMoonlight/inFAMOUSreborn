@@ -1,0 +1,412 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Platform Input Backend Abstraction
+// Linux: evdev probing plan + headless scripted fallback (zero C shims)
+// Windows: XInput slot backoff probing (v221B PAD_XI_REPROBE_MS)
+// HeadlessScripted: deterministic automated testing & PAD_SCRIPT / PAD_STICK
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum InputBackendKind {
+    LinuxEvdev,
+    WindowsXInput,
+    HeadlessScripted,
+}
+
+pub fn default_backend_kind() -> InputBackendKind {
+    if std.os.target() is .Linux {
+        InputBackendKind.LinuxEvdev
+    } else if std.os.target() is .Windows {
+        InputBackendKind.WindowsXInput
+    } else {
+        InputBackendKind.HeadlessScripted
+    }
+}
+
+pub fn InputBackendKind.name(kind: InputBackendKind) -> str {
+    match kind {
+        .LinuxEvdev => "linux-evdev",
+        .WindowsXInput => "windows-xinput",
+        .HeadlessScripted => "headless-scripted",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ScriptedPadEvent {
+    pub at_ms: u64 = 0u64
+    pub port: u32 = 0u32
+    pub button_mask: u16 = 0u16
+    pub hold_polls: u32 = 40u32
+    pub has_sticks: bool = false
+    pub lx: u8 = 128u8
+    pub ly: u8 = 128u8
+    pub rx: u8 = 128u8
+    pub ry: u8 = 128u8
+    pub fired: bool = false
+    pub remaining_polls: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct StickScript {
+    pub active: bool = false
+    pub lx: u8 = 128u8
+    pub ly: u8 = 128u8
+    pub rx: u8 = 128u8
+    pub ry: u8 = 128u8
+    pub from_ms: u64 = 0u64
+    pub until_ms: u64 = 0xFFFFFFFFFFFFFFFFu64
+}
+
+@derive(Copy, Eq)
+pub struct ScriptedKeyEvent {
+    pub at_ms: u64 = 0u64
+    pub port: u32 = 0u32
+    pub keycode: u16 = 0u16
+    pub pressed: bool = false
+    pub fired: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ScriptedMouseEvent {
+    pub at_ms: u64 = 0u64
+    pub port: u32 = 0u32
+    pub dx: i8 = 0i8
+    pub dy: i8 = 0i8
+    pub wheel: i8 = 0i8
+    pub button_mask: u8 = 0u8
+    pub pressed: bool = false
+    pub fired: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct RumbleRecord {
+    pub port: u32 = 0u32
+    pub small_motor: u8 = 0u8
+    pub large_motor: u8 = 0u8
+    pub small_u16: u16 = 0u16
+    pub large_u16: u16 = 0u16
+    pub at_ms: u64 = 0u64
+}
+
+pub struct InputBackend {
+    pub kind: InputBackendKind
+    pub evdev_paths: Vec<str>
+    pub xinput_reprobe_ms: u64 = 1000u64
+    pub xinput_next_probe_ms: [u64; 4]
+    pub pad_events: Vec<ScriptedPadEvent>
+    pub key_events: Vec<ScriptedKeyEvent>
+    pub mouse_events: Vec<ScriptedMouseEvent>
+    pub stick_script: StickScript
+    pub rumble_log: Vec<RumbleRecord>
+    pub poll_count: u64 = 0u64
+    pub last_poll_ms: u64 = 0u64
+}
+
+pub fn InputBackend.with_kind(kind: InputBackendKind) -> InputBackend {
+    let paths: Vec<str> = []
+    if kind is .LinuxEvdev {
+        paths.push("/dev/input/event0")
+        paths.push("/dev/input/event1")
+        paths.push("/dev/input/event2")
+        paths.push("/dev/input/event3")
+    }
+    InputBackend {
+        kind,
+        evdev_paths: paths,
+        xinput_reprobe_ms: 1000u64,
+        xinput_next_probe_ms: [0u64; 4],
+        pad_events: [],
+        key_events: [],
+        mouse_events: [],
+        stick_script: StickScript { active: false, lx: 128u8, ly: 128u8, rx: 128u8, ry: 128u8, from_ms: 0u64, until_ms: 0xFFFFFFFFFFFFFFFFu64 },
+        rumble_log: [],
+        poll_count: 0u64,
+        last_poll_ms: 0u64,
+    }
+}
+
+pub fn InputBackend.for_target() -> InputBackend {
+    InputBackend.with_kind(default_backend_kind())
+}
+
+pub fn InputBackend.headless() -> InputBackend {
+    InputBackend.with_kind(InputBackendKind.HeadlessScripted)
+}
+
+// v221B: empty XInput slot reprobe throttling (default 1000 ms).
+pub fn InputBackend.should_probe_xinput_slot(be: InputBackend, slot: u32, now_ms: u64) -> bool {
+    if slot >= 4u32 { return false }
+    if be.xinput_reprobe_ms == 0u64 { return true }
+    let next = be.xinput_next_probe_ms[slot.to_u64()]
+    next == 0u64 || now_ms >= next
+}
+
+pub fn InputBackend.record_xinput_probe(mut be: InputBackend, slot: u32, connected: bool, now_ms: u64) {
+    if slot >= 4u32 { return }
+    if connected {
+        be.xinput_next_probe_ms[slot.to_u64()] = 0u64
+    } else if be.xinput_reprobe_ms > 0u64 {
+        be.xinput_next_probe_ms[slot.to_u64()] = now_ms + be.xinput_reprobe_ms
+    }
+}
+
+pub fn InputBackend.enqueue_pad_press(mut be: InputBackend, at_ms: u64, port: u32, mask: u16, hold_polls: u32) {
+    be.pad_events.push(ScriptedPadEvent {
+        at_ms,
+        port,
+        button_mask: mask,
+        hold_polls: if hold_polls == 0u32 { 40u32 } else { hold_polls },
+        has_sticks: false,
+        lx: 128u8,
+        ly: 128u8,
+        rx: 128u8,
+        ry: 128u8,
+        fired: false,
+        remaining_polls: 0u32,
+    })
+}
+
+pub fn InputBackend.enqueue_pad_stick(mut be: InputBackend, at_ms: u64, port: u32, lx: u8, ly: u8, rx: u8, ry: u8, hold_polls: u32) {
+    be.pad_events.push(ScriptedPadEvent {
+        at_ms,
+        port,
+        button_mask: 0u16,
+        hold_polls: if hold_polls == 0u32 { 1u32 } else { hold_polls },
+        has_sticks: true,
+        lx,
+        ly,
+        rx,
+        ry,
+        fired: false,
+        remaining_polls: 0u32,
+    })
+}
+
+pub fn InputBackend.enqueue_key(mut be: InputBackend, at_ms: u64, port: u32, keycode: u16, pressed: bool) {
+    be.key_events.push(ScriptedKeyEvent { at_ms, port, keycode, pressed, fired: false })
+}
+
+pub fn InputBackend.enqueue_mouse(mut be: InputBackend, at_ms: u64, port: u32, dx: i8, dy: i8, wheel: i8, button_mask: u8, pressed: bool) {
+    be.mouse_events.push(ScriptedMouseEvent { at_ms, port, dx, dy, wheel, button_mask, pressed, fired: false })
+}
+
+pub fn InputBackend.dispatch_rumble(mut be: InputBackend, port: u32, small_motor: u8, large_motor: u8, now_ms: u64) {
+    let small_norm: u8 = if small_motor != 0u8 { 255u8 } else { 0u8 }
+    be.rumble_log.push(RumbleRecord {
+        port,
+        small_motor,
+        large_motor,
+        small_u16: rumble_motor_to_u16(small_norm),
+        large_u16: rumble_motor_to_u16(large_motor),
+        at_ms: now_ms,
+    })
+}
+
+// Parse PAD_SCRIPT format: "<sec>:<mask>,<sec>:<mask>,..." (hex 0x... or decimal)
+@overflow(wrap)
+priv fn parse_u64_dec_or_hex(s: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (s[i] == 0x20u8 || s[i] == 0x09u8) { i = i + 1u64 }
+    let hex = false
+    if i + 1u64 < end && s[i] == 0x30u8 && (s[i + 1u64] == 0x78u8 || s[i + 1u64] == 0x58u8) {
+        hex = true
+        i = i + 2u64
+    }
+    let acc: u64 = 0u64
+    while i < end {
+        let c = s[i]
+        if hex {
+            if c >= 0x30u8 && c <= 0x39u8 { acc = acc * 16u64 + (c - 0x30u8).to_u64() }
+            else if c >= 0x61u8 && c <= 0x66u8 { acc = acc * 16u64 + (c - 0x61u8 + 10u8).to_u64() }
+            else if c >= 0x41u8 && c <= 0x46u8 { acc = acc * 16u64 + (c - 0x41u8 + 10u8).to_u64() }
+            else { break }
+        } else {
+            if c >= 0x30u8 && c <= 0x39u8 { acc = acc * 10u64 + (c - 0x30u8).to_u64() }
+            else { break }
+        }
+        i = i + 1u64
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn parse_sec_to_ms(s: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (s[i] == 0x20u8 || s[i] == 0x09u8) { i = i + 1u64 }
+    let whole: u64 = 0u64
+    while i < end && s[i] >= 0x30u8 && s[i] <= 0x39u8 {
+        whole = whole * 10u64 + (s[i] - 0x30u8).to_u64()
+        i = i + 1u64
+    }
+    let frac_ms: u64 = 0u64
+    let place: u64 = 100u64
+    if i < end && s[i] == 0x2Eu8 {
+        i = i + 1u64
+        while i < end && s[i] >= 0x30u8 && s[i] <= 0x39u8 {
+            if place > 0u64 {
+                frac_ms = frac_ms + (s[i] - 0x30u8).to_u64() * place
+                place = place / 10u64
+            }
+            i = i + 1u64
+        }
+    }
+    whole * 1000u64 + frac_ms
+}
+
+pub fn InputBackend.load_pad_script(mut be: InputBackend, spec: str, hold_polls: u32) -> u64 {
+    let raw: [u8] = spec
+    let pos: u64 = 0u64
+    let loaded: u64 = 0u64
+    while pos < raw.len() {
+        while pos < raw.len() && (raw[pos] == 0x2Cu8 || raw[pos] == 0x20u8) {
+            pos = pos + 1u64
+        }
+        if pos >= raw.len() { break }
+        let colon = pos
+        while colon < raw.len() && raw[colon] != 0x3Au8 && raw[colon] != 0x2Cu8 {
+            colon = colon + 1u64
+        }
+        if colon >= raw.len() || raw[colon] != 0x3Au8 {
+            pos = colon
+            continue
+        }
+        let at_ms = parse_sec_to_ms(raw, pos, colon)
+        let m_start = colon + 1u64
+        let comma = m_start
+        while comma < raw.len() && raw[comma] != 0x2Cu8 {
+            comma = comma + 1u64
+        }
+        let mask = parse_u64_dec_or_hex(raw, m_start, comma).to_u16()
+        be.enqueue_pad_press(at_ms, 0u32, mask, hold_polls)
+        loaded = loaded + 1u64
+        pos = comma
+    }
+    loaded
+}
+
+// Parse PAD_STICK format: "lx,ly,rx,ry[,from_sec,until_sec]"
+pub fn InputBackend.load_pad_stick(mut be: InputBackend, spec: str) -> bool {
+    let raw: [u8] = spec
+    let vals: [u64; 6] = [128u64, 128u64, 128u64, 128u64, 0u64, 0xFFFFFFFFFFFFFFFFu64]
+    let pos: u64 = 0u64
+    let field: u64 = 0u64
+    while pos < raw.len() && field < 6u64 {
+        while pos < raw.len() && raw[pos] == 0x20u8 { pos = pos + 1u64 }
+        let comma = pos
+        while comma < raw.len() && raw[comma] != 0x2Cu8 { comma = comma + 1u64 }
+        if field < 4u64 {
+            let v = parse_u64_dec_or_hex(raw, pos, comma)
+            vals[field] = if v > 255u64 { 255u64 } else { v }
+        } else {
+            vals[field] = parse_sec_to_ms(raw, pos, comma)
+        }
+        field = field + 1u64
+        pos = if comma < raw.len() { comma + 1u64 } else { comma }
+    }
+    if field < 4u64 { return false }
+    be.stick_script = StickScript {
+        active: true,
+        lx: vals[0].to_u8(),
+        ly: vals[1].to_u8(),
+        rx: vals[2].to_u8(),
+        ry: vals[3].to_u8(),
+        from_ms: vals[4],
+        until_ms: vals[5],
+    }
+    true
+}
+
+// Step scripted events into pad/kb/mouse runtimes (deterministic Linux/CI testing).
+@overflow(wrap)
+pub fn InputBackend.step(mut be: InputBackend, now_ms: u64, mut pad_rt: CellPadRuntime, mut kb_rt: CellKbRuntime, mut mouse_rt: CellMouseRuntime) {
+    be.poll_count = be.poll_count + 1u64
+    be.last_poll_ms = now_ms
+
+    let port0_btns: u16 = 0u16
+    let port0_has_sticks = false
+    let port0_lx: u8 = 128u8
+    let port0_ly: u8 = 128u8
+    let port0_rx: u8 = 128u8
+    let port0_ry: u8 = 128u8
+
+    if be.stick_script.active && now_ms >= be.stick_script.from_ms && now_ms < be.stick_script.until_ms {
+        port0_has_sticks = true
+        port0_lx = be.stick_script.lx
+        port0_ly = be.stick_script.ly
+        port0_rx = be.stick_script.rx
+        port0_ry = be.stick_script.ry
+    }
+
+    for i in 0u64..be.pad_events.len() {
+        let ev = be.pad_events[i]
+        if !ev.fired && now_ms >= ev.at_ms {
+            ev.fired = true
+            ev.remaining_polls = ev.hold_polls
+        }
+        if ev.remaining_polls > 0u32 {
+            ev.remaining_polls = ev.remaining_polls - 1u32
+            if ev.port == 0u32 {
+                port0_btns = port0_btns | ev.button_mask
+                if ev.has_sticks {
+                    port0_has_sticks = true
+                    port0_lx = ev.lx
+                    port0_ly = ev.ly
+                    port0_rx = ev.rx
+                    port0_ry = ev.ry
+                }
+            } else if ev.port < CELL_PAD_MAX_PORT_NUM {
+                let st = PadHostState.neutral(true)
+                st.buttons = ev.button_mask
+                if ev.has_sticks {
+                    st.analog_lx = ev.lx
+                    st.analog_ly = ev.ly
+                    st.analog_rx = ev.rx
+                    st.analog_ry = ev.ry
+                }
+                st.sync_digital_pressures()
+                pad_rt.push_host_state(ev.port, st, now_ms)
+            }
+        }
+        be.pad_events[i] = ev
+    }
+
+    let st0 = PadHostState.neutral(true)
+    st0.buttons = port0_btns
+    if port0_has_sticks {
+        st0.analog_lx = port0_lx
+        st0.analog_ly = port0_ly
+        st0.analog_rx = port0_rx
+        st0.analog_ry = port0_ry
+    }
+    st0.trigger_l2 = if (port0_btns & CELL_PAD_CTRL_L2) != 0u16 { 255u8 } else { 0u8 }
+    st0.trigger_r2 = if (port0_btns & CELL_PAD_CTRL_R2) != 0u16 { 255u8 } else { 0u8 }
+    st0.sync_digital_pressures()
+    pad_rt.push_host_state(0u32, st0, now_ms)
+
+    for i in 0u64..be.key_events.len() {
+        let ke = be.key_events[i]
+        if !ke.fired && now_ms >= ke.at_ms {
+            ke.fired = true
+            kb_rt.key_event(ke.port, ke.keycode, ke.pressed)
+            be.key_events[i] = ke
+        }
+    }
+
+    for i in 0u64..be.mouse_events.len() {
+        let me = be.mouse_events[i]
+        if !me.fired && now_ms >= me.at_ms {
+            me.fired = true
+            if me.dx != 0i8 || me.dy != 0i8 {
+                mouse_rt.move_event(me.port, me.dx, me.dy)
+            }
+            if me.wheel != 0i8 {
+                mouse_rt.wheel_event(me.port, me.wheel)
+            }
+            if me.button_mask != 0u8 {
+                mouse_rt.button_event(me.port, me.button_mask, me.pressed)
+            }
+            be.mouse_events[i] = me
+        }
+    }
+}

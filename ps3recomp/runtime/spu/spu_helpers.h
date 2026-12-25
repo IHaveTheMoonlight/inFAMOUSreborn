@@ -271,19 +271,31 @@ static inline u128 spu_mpya(u128 a, u128 b, u128 c) { u128 r; for(int i=0;i<4;i+
 static inline u128 spu_sfx(u128 a, u128 b, u128 t) { u128 r; for(int i=0;i<4;i++) r._u32[i]=b._u32[i]+~a._u32[i]+(t._u32[i]&1u); return r; }
 /* FI decodes the base and step fields produced by the hardware estimate
  * instructions; its second operand is not an ordinary reciprocal float. */
+static inline float spu_fi_scalar(uint32_t ra, uint32_t rb) {
+    uint32_t exp = (rb >> 23) & 0xFFu;
+    uint32_t base_bits = rb & 0xFFFFFC00u;
+    float base; memcpy(&base, &base_bits, sizeof base);
+    uint32_t step_frac = rb & 0x3FFu;
+    float step;
+    if (__builtin_expect(exp >= 14u && exp <= 244u, 1)) {
+        uint32_t sb = (exp - 13u) << 23;
+        float scale; memcpy(&scale, &sb, sizeof scale);
+        step = (float)step_frac * scale;
+    } else {
+        step = ldexpf((float)step_frac, (int)exp - 127 - 13);
+    }
+    if (base < 0.0f) step = -step;
+    float y = (float)(ra & 0x7FFFFu) * (1.0f / 524288.0f);
+#if defined(__SSE__) || defined(_M_X64)
+    return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(base), _mm_mul_ss(_mm_set_ss(step), _mm_set_ss(y))));
+#else
+    return base - step * y;
+#endif
+}
 static inline u128 spu_fi(u128 a, u128 b) {
     u128 r;
     for (int i = 0; i < 4; i++) {
-        uint32_t rb = b._u32[i];
-        uint32_t ra = a._u32[i];
-        uint32_t exp = (rb >> 23) & 0xFFu;
-        uint32_t base_bits = rb & 0xFFFFFC00u;
-        float base; memcpy(&base, &base_bits, sizeof base);
-        uint32_t step_frac = rb & 0x3FFu;
-        float step = ldexpf((float)step_frac, (int)exp - 127 - 13);
-        if (base < 0.0f) step = -step;
-        float y = ldexpf((float)(ra & 0x7FFFFu), -19);
-        r._f32[i] = base - step * y;
+        r._f32[i] = spu_fi_scalar(a._u32[i], b._u32[i]);
     }
     return r;
 }
@@ -330,10 +342,19 @@ static inline u128 spu_clgti(u128 a, int32_t imm){ u128 r; for(int i=0;i<4;i++) 
 
 /* ---- select / shuffle ---- */
 static inline u128 spu_selb(u128 a, u128 b, u128 c) {
+#if defined(__AVX512VL__)
+    u128 r;
+    __m128i va = _mm_loadu_si128((const __m128i*)&a);
+    __m128i vb = _mm_loadu_si128((const __m128i*)&b);
+    __m128i vc = _mm_loadu_si128((const __m128i*)&c);
+    _mm_storeu_si128((__m128i*)&r, _mm_ternarylogic_epi32(va, vb, vc, 0xD8));
+    return r;
+#else
     u128 r;
     r._u64[0]=(a._u64[0]&~c._u64[0])|(b._u64[0]&c._u64[0]);
     r._u64[1]=(a._u64[1]&~c._u64[1])|(b._u64[1]&c._u64[1]);
     return r;
+#endif
 }
 /* shufb special selectors per Cell BE ISA:
  *   sel & 0xE0 == 0xE0 -> 0x80
@@ -827,13 +848,29 @@ static inline u128 spu_fsmh(u128 a) {
  * 1,3) places the value in the correct byte lane. Raw _u8[P] would put 0x80 in
  * the high byte (bit 31) instead -> wrong DMA EA. */
 static inline u128 spu_fsmb(u128 a) {
-    u128 r; uint32_t v = a._u32[0] & 0xFFFF;
-    for(int i=0;i<16;i++) r._u8[SPU_W(i)] = ((v>>(15-i))&1) ? 0xFFu : 0;
+    uint32_t v = a._u32[0] & 0xFFFFu;
+    u128 r;
+    r._u32[0] = ((v & 0x8000u) ? 0xFF000000u : 0u) | ((v & 0x4000u) ? 0x00FF0000u : 0u) |
+                ((v & 0x2000u) ? 0x0000FF00u : 0u) | ((v & 0x1000u) ? 0x000000FFu : 0u);
+    r._u32[1] = ((v & 0x0800u) ? 0xFF000000u : 0u) | ((v & 0x0400u) ? 0x00FF0000u : 0u) |
+                ((v & 0x0200u) ? 0x0000FF00u : 0u) | ((v & 0x0100u) ? 0x000000FFu : 0u);
+    r._u32[2] = ((v & 0x0080u) ? 0xFF000000u : 0u) | ((v & 0x0040u) ? 0x00FF0000u : 0u) |
+                ((v & 0x0020u) ? 0x0000FF00u : 0u) | ((v & 0x0010u) ? 0x000000FFu : 0u);
+    r._u32[3] = ((v & 0x0008u) ? 0xFF000000u : 0u) | ((v & 0x0004u) ? 0x00FF0000u : 0u) |
+                ((v & 0x0002u) ? 0x0000FF00u : 0u) | ((v & 0x0001u) ? 0x000000FFu : 0u);
     return r;
 }
 static inline u128 spu_fsmbi(int32_t imm) {
-    u128 r; uint32_t v = imm & 0xFFFF;
-    for(int i=0;i<16;i++) r._u8[SPU_W(i)] = ((v>>(15-i))&1) ? 0xFFu : 0;
+    uint32_t v = (uint32_t)imm & 0xFFFFu;
+    u128 r;
+    r._u32[0] = ((v & 0x8000u) ? 0xFF000000u : 0u) | ((v & 0x4000u) ? 0x00FF0000u : 0u) |
+                ((v & 0x2000u) ? 0x0000FF00u : 0u) | ((v & 0x1000u) ? 0x000000FFu : 0u);
+    r._u32[1] = ((v & 0x0800u) ? 0xFF000000u : 0u) | ((v & 0x0400u) ? 0x00FF0000u : 0u) |
+                ((v & 0x0200u) ? 0x0000FF00u : 0u) | ((v & 0x0100u) ? 0x000000FFu : 0u);
+    r._u32[2] = ((v & 0x0080u) ? 0xFF000000u : 0u) | ((v & 0x0040u) ? 0x00FF0000u : 0u) |
+                ((v & 0x0020u) ? 0x0000FF00u : 0u) | ((v & 0x0010u) ? 0x000000FFu : 0u);
+    r._u32[3] = ((v & 0x0008u) ? 0xFF000000u : 0u) | ((v & 0x0004u) ? 0x00FF0000u : 0u) |
+                ((v & 0x0002u) ? 0x0000FF00u : 0u) | ((v & 0x0001u) ? 0x000000FFu : 0u);
     return r;
 }
 

@@ -1,0 +1,296 @@
+namespace infamous_game
+
+// ============================================================================
+// Unified Boot Coordinator (InfamousSession)
+// Ported from infamous-recomp/main.cpp and ps3recomp/wave/main.cpp
+// Runs deterministically on Linux (headless) now and Windows/Wine later.
+// ============================================================================
+
+pub const VM_SIZE_FULL: u64 = 0x100010000u64
+pub const STACK_TOP: u32 = 0x0FF00000u32
+pub const MAIN_STACK_SIZE: u32 = 0x00100000u32
+pub const MAIN_STACK_BASE: u32 = 0x0FE00000u32
+pub const HLE_INJECT_BASE: u32 = ps3_vm.VM_DEFAULT_HLE_INJECT_BASE
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1280u32
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 720u32
+pub const WAVE_WINDOW_TITLE: str = "wave (ps3recomp)"
+
+@derive(Copy, Eq)
+pub enum SessionMode {
+    Infamous
+    WaveSmoke
+}
+
+@derive(Copy, Eq)
+pub enum BootState {
+    Created
+    VmReady
+    ModulesRegistered
+    Running
+    Exited
+}
+
+pub struct RuntimeInfo {
+    pub target_os: str
+    pub is_linux: bool
+    pub is_windows: bool
+    pub graphics_backend: GraphicsBackend
+    pub audio_backend: AudioBackend
+    pub headless: bool
+}
+
+pub fn detect_runtime_info(cfg: GameConfig) -> RuntimeInfo {
+    let g = match cfg.graphics_backend {
+        .Auto => default_graphics_backend(),
+        other => other,
+    }
+    let a = match cfg.audio_backend {
+        .Auto => default_audio_backend(),
+        other => other,
+    }
+    let headless = match g {
+        .NullHeadless => true,
+        _ => false,
+    }
+    RuntimeInfo {
+        target_os: ps3_core.target_name(),
+        is_linux: ps3_core.is_linux(),
+        is_windows: ps3_core.is_windows(),
+        graphics_backend: g,
+        audio_backend: a,
+        headless,
+    }
+}
+
+pub struct FrameTickResult {
+    pub vblanks_fired: u32
+    pub flipped: bool
+    pub sleep_ns: u64
+    pub heartbeat_emitted: bool
+    pub frozen: bool
+    pub paused: bool
+    pub trainer_report: TrainerTickReport
+}
+
+pub struct InfamousSession {
+    pub mode: SessionMode
+    pub state: BootState
+    pub cfg: GameConfig
+    pub vm: ps3_vm.GuestVm
+    pub main_ctx: ps3_cpu_state.PpuContext
+    pub lang_hook: LangHookState
+    pub clock: FramePacer
+    pub car: CarV233State
+    pub trainer: TrainerState
+    pub stubs: StubRegistry
+    pub spu_registry: SpuWorkloadRegistry
+    pub anim_lod: AnimLodState
+    pub cell_probe: CellProbeState
+    pub runtime: RuntimeInfo
+    pub entry_opd: u32
+    pub frames_presented: u64
+    pub flip_requests: u64
+    pub last_presented_flip: u64
+    pub flip_pending: bool
+    pub vblank_ticks: u64
+    pub fifo_drains: u64
+    pub ab_phase: i32
+    pub sys_exit_called: bool
+    pub sys_exit_code: i32
+    pub window_closed: bool
+    pub boot_log: Vec<str>
+}
+
+pub fn InfamousSession.new(move cfg: GameConfig) -> InfamousSession {
+    let runtime = detect_runtime_info(cfg)
+    let clock = FramePacer.from_config(cfg)
+    let car = CarV233State.from_config(cfg)
+    let trainer = TrainerState.new(cfg.trainer)
+    let anim_lod = AnimLodState.from_config(cfg)
+    let cell_probe = CellProbeState.new(cfg.cell_probe)
+    InfamousSession {
+        mode: .Infamous,
+        state: .Created,
+        cfg,
+        vm: ps3_vm.GuestVm.new(),
+        main_ctx: ps3_cpu_state.PpuContext.new(),
+        lang_hook: LangHookState.new(),
+        clock,
+        car,
+        trainer,
+        stubs: StubRegistry.new(),
+        spu_registry: SpuWorkloadRegistry.new(),
+        anim_lod,
+        cell_probe,
+        runtime,
+        entry_opd: 0u32,
+        frames_presented: 0u64,
+        flip_requests: 0u64,
+        last_presented_flip: 0u64,
+        flip_pending: false,
+        vblank_ticks: 0u64,
+        fifo_drains: 0u64,
+        ab_phase: 0,
+        sys_exit_called: false,
+        sys_exit_code: 0,
+        window_closed: false,
+        boot_log: [],
+    }
+}
+
+/// Constructs a Wave smoke-test session mirroring ps3recomp/wave/main.cpp.
+pub fn InfamousSession.new_wave_smoke(move cfg: GameConfig) -> InfamousSession {
+    let wcfg = GameConfig {
+        title: WAVE_WINDOW_TITLE,
+        width: DEFAULT_WINDOW_WIDTH,
+        height: DEFAULT_WINDOW_HEIGHT,
+        trainer: false,
+        pause_native: false,
+        ..cfg
+    }
+    let s = InfamousSession.new(move wcfg)
+    s.mode = .WaveSmoke
+    s
+}
+
+/// Initializes the GuestVm sparse regions, registers PRX modules, stubs, and
+/// SPU workloads/jobmods, and prepares the main PPU thread context at STACK_TOP.
+pub fn InfamousSession.boot(mut s: InfamousSession, entry_opd: u32) -> i32 {
+    if entry_opd == 0u32 {
+        return ps3_core.CELL_EINVAL
+    }
+    // Map main-thread stack region ending at STACK_TOP (0x0FF00000) and HLE inject region
+    let rc_stack = s.vm.map_region(MAIN_STACK_BASE, MAIN_STACK_SIZE, ps3_vm.PROT_RW)
+    if ps3_core.is_error(rc_stack) { return rc_stack }
+    s.vm.hle_inject_base = HLE_INJECT_BASE
+    let rc_hle = s.vm.map_region(HLE_INJECT_BASE, ps3_vm.VM_CHUNK_SIZE.to_u32(), ps3_vm.PROT_RWX)
+    if ps3_core.is_error(rc_hle) { return rc_hle }
+    s.state = .VmReady
+    s.boot_log.push("vm: sparse 4GB space ready (STACK_TOP=0x0FF00000, HLE=0x20000000)")
+
+    // Configure main PPU thread context
+    s.main_ctx.set_stack(MAIN_STACK_BASE.to_u64(), MAIN_STACK_SIZE.to_u64())
+    s.main_ctx.cia = entry_opd.to_u64()
+    s.main_ctx.gpr[2] = TR_TITLE_TOC.to_u64()
+    s.entry_opd = entry_opd
+
+    // Derive VFS root from configured ELF path when still default "."
+    if s.cfg.vfs_root == "." {
+        s.cfg.vfs_root = derive_vfs_root(s.cfg.elf_path)
+    }
+
+    // Register title PRX hooks, pause-menu natives, and SPU workloads/jobmods
+    if s.mode is .Infamous {
+        s.stubs.install_prx_modules(s.cfg)
+        s.spu_registry.register_all()
+        let _ = s.car.init_constants(s.vm)
+        if s.clock.sim_on {
+            let _ = clock_layout_valid(s.vm)
+        }
+        s.boot_log.push("modules: PRX hooks, 9 SPU images (18 hashes), 21 WWS jobmods registered")
+    } else {
+        s.stubs.register_hle_override(NID_CELL_SPURS_LFQUEUE_PUSH_BODY, "_cellSpursLFQueuePushBody")
+        s.boot_log.push("modules: wave smoke mode initialized")
+    }
+    s.state = .ModulesRegistered
+
+    s.state = .Running
+    s.boot_log.push(if s.runtime.headless { "runtime: headless null backend" } else { "runtime: windowed backend" })
+    ps3_core.CELL_OK
+}
+
+pub fn InfamousSession.apply_system_language(mut s: InfamousSession, cell_lang: i32) -> LangApplyResult {
+    s.cfg.ps3_lang = cell_lang
+    s.cfg.lang = GameLang.from_cell_sysutil_lang(cell_lang)
+    s.lang_hook.on_system_language(mut s.vm, cell_lang)
+}
+
+pub fn InfamousSession.request_flip(mut s: InfamousSession) {
+    s.flip_requests = s.flip_requests + 1u64
+    s.flip_pending = true
+}
+
+pub fn InfamousSession.take_flip_pending(mut s: InfamousSession) -> bool {
+    if !s.flip_pending { return false }
+    s.flip_pending = false
+    true
+}
+
+/// Steps one host frame-clock cycle: vblank ticks, flip presentation, FIFO drain,
+/// car_v233 traffic tick, trainer tick, adaptive LOD + frame cap, and heartbeat.
+pub fn InfamousSession.tick_frame(mut s: InfamousSession, now_ns: u64) -> FrameTickResult {
+    let vblanks = s.clock.tick_vblank_due(now_ns)
+    s.vblank_ticks = s.vblank_ticks + vblanks.to_u64()
+
+    let flipped = false
+    if s.take_flip_pending() || (s.flip_requests != s.last_presented_flip) {
+        s.last_presented_flip = s.flip_requests
+        s.frames_presented = s.frames_presented + 1u64
+        s.clock.record_flip()
+        flipped = true
+    }
+
+    s.fifo_drains = s.fifo_drains + 1u64
+    s.clock.record_fifo_drain()
+
+    let trainer_report = s.trainer.tick(mut s.vm, now_ns / NS_PER_MS)
+    if s.mode is .Infamous {
+        s.car.frame_tick(mut s.vm, s.frames_presented.to_u32(), s.ab_phase)
+    }
+
+    let sleep_ns = s.clock.step_cap(now_ns, s.ab_phase)
+    let hb = s.clock.maybe_heartbeat(now_ns)
+    let frozen = s.clock.poll_frozen(s.vm)
+    let paused = s.clock.poll_paused(s.vm, now_ns / NS_PER_MS)
+    s.stubs.v237_lodf = s.clock.lodadapt.cur
+
+    FrameTickResult {
+        vblanks_fired: vblanks,
+        flipped,
+        sleep_ns,
+        heartbeat_emitted: hb,
+        frozen,
+        paused,
+        trainer_report,
+    }
+}
+
+pub fn InfamousSession.dispatch_spu_workload(
+    mut s: InfamousSession,
+    mut spu: ps3_cpu_state.SpuContext,
+    image_bytes: [u8],
+) -> SpuDispatchResult {
+    s.spu_registry.dispatch_workload(mut spu, image_bytes)
+}
+
+pub fn InfamousSession.dispatch_spu_jobmod(
+    mut s: InfamousSession,
+    mut spu: ps3_cpu_state.SpuContext,
+    job_bytes: [u8],
+) -> SpuDispatchResult {
+    s.spu_registry.dispatch_jobmod(mut spu, job_bytes, s.stubs.v237_lodf)
+}
+
+pub fn InfamousSession.handle_window_close(mut s: InfamousSession) {
+    s.window_closed = true
+    if !s.cfg.close_keeps_running {
+        s.sys_process_exit(0)
+    }
+}
+
+pub fn InfamousSession.sys_process_exit(mut s: InfamousSession, code: i32) {
+    s.sys_exit_called = true
+    s.sys_exit_code = code
+    s.state = .Exited
+    s.main_ctx.halted = true
+    s.main_ctx.exit_code = code
+}
+
+/// Exact exit status rule from main.cpp: returns guest sys_process_exit code if called, else 0.
+pub fn InfamousSession.exit_code(s: InfamousSession) -> i32 {
+    if s.sys_exit_called { s.sys_exit_code } else { 0 }
+}
+
+pub fn InfamousSession.is_headless(s: InfamousSession) -> bool {
+    s.runtime.headless
+}

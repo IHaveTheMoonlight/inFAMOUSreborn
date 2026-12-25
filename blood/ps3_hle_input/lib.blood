@@ -1,0 +1,63 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// ps3_hle_input — Pure Blood PS3 Input HLE Package
+// Covers: cellPad, cellKb, cellMouse, DualShock 3 KBM mapper, and backend hub.
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+pub struct InputSystem {
+    pub pad: CellPadRuntime
+    pub kb: CellKbRuntime
+    pub mouse: CellMouseRuntime
+    pub kbm: KbmTranslator
+    pub backend: InputBackend
+}
+
+pub fn InputSystem.new(backend_kind: InputBackendKind) -> InputSystem {
+    InputSystem {
+        pad: CellPadRuntime.new(),
+        kb: CellKbRuntime.new(),
+        mouse: CellMouseRuntime.new(),
+        kbm: KbmTranslator.new(KbmConfig.default()),
+        backend: InputBackend.with_kind(backend_kind),
+    }
+}
+
+pub fn InputSystem.for_target() -> InputSystem {
+    InputSystem.new(default_backend_kind())
+}
+
+pub fn InputSystem.headless() -> InputSystem {
+    InputSystem.new(InputBackendKind.HeadlessScripted)
+}
+
+pub fn InputSystem.step_backend(mut sys: InputSystem, now_ms: u64) {
+    sys.backend.step(now_ms, mut sys.pad, mut sys.kb, mut sys.mouse)
+}
+
+pub fn InputSystem.apply_kbm_frame(mut sys: InputSystem, frame: KbmInputFrame, now_ms: u64, merge_with_gamepad: bool) {
+    let base = sys.pad.host_state[0]
+    let mapped = sys.kbm.translate_frame(frame, now_ms, merge_with_gamepad, base)
+    sys.pad.push_host_state(0u32, mapped, now_ms)
+}
+
+pub fn InputSystem.set_act_direct_and_dispatch(mut sys: InputSystem, vm: ps3_vm.GuestVm, port_no: u32, param_ea: u32, now_ms: u64) -> i32 {
+    let rc = sys.pad.set_act_direct(vm, port_no, param_ea)
+    if rc == ps3_core.CELL_OK && sys.pad.rumble_enabled {
+        let r = sys.pad.rumble[port_no.to_u64()]
+        sys.backend.dispatch_rumble(port_no, r.small_motor, r.large_motor, now_ms)
+    }
+    rc
+}
+
+pub fn InputSystem.active_device(sys: InputSystem) -> ActiveInputDevice {
+    sys.kbm.active_device
+}
+
+pub fn InputSystem.is_kbm_active(sys: InputSystem) -> bool {
+    sys.kbm.active_device is .KeyboardMouse
+}

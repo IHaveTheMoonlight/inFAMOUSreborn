@@ -1,0 +1,328 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// cellVoice HLE State Machine (faithfully mirrors cellVoice.c)
+// ============================================================================
+
+priv fn empty_voice_init_param() -> VoiceInitParam {
+    VoiceInitParam {
+        app_type: 0i32,
+        reserved: 0i32,
+        version: 0u32,
+        reserved2: [0u32; 4],
+    }
+}
+
+priv fn empty_voice_port_param() -> VoicePortParam {
+    VoicePortParam {
+        port_type: 0u32,
+        threshold: 0u32,
+        bits_rate: 0u32,
+        sample_rate: 0u32,
+        volume: 0u32,
+        reserved: [0u32; 4],
+    }
+}
+
+priv fn empty_voice_port() -> VoicePort {
+    VoicePort {
+        in_use: false,
+        param: empty_voice_port_param(),
+        muted: false,
+        gain: 1.0f32,
+        connected_ports: [],
+    }
+}
+
+pub fn VoiceState.new() -> VoiceState {
+    let ports = Vec.with_capacity<VoicePort>(CELL_VOICE_PORT_MAX)
+    for _i in 0u64..CELL_VOICE_PORT_MAX {
+        ports.push(empty_voice_port())
+    }
+    VoiceState {
+        initialized: false,
+        started: false,
+        init_param: empty_voice_init_param(),
+        ports,
+        notify_event_mask: 0u32,
+        callback_addr: 0u32,
+        callback_arg: 0u32,
+        discarded_bytes: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn read_voice_init_param(vm: ps3_vm.GuestVm, ea: u32) -> VoiceInitParam {
+    if ea == 0u32 {
+        return empty_voice_init_param()
+    }
+    VoiceInitParam {
+        app_type: vm.read_u32(ea).to_i32(),
+        reserved: vm.read_u32(ea + 4u32).to_i32(),
+        version: vm.read_u32(ea + 8u32),
+        reserved2: [
+            vm.read_u32(ea + 12u32),
+            vm.read_u32(ea + 16u32),
+            vm.read_u32(ea + 20u32),
+            vm.read_u32(ea + 24u32),
+        ],
+    }
+}
+
+@overflow(wrap)
+priv fn read_voice_port_param(vm: ps3_vm.GuestVm, ea: u32) -> VoicePortParam {
+    VoicePortParam {
+        port_type: vm.read_u32(ea),
+        threshold: vm.read_u32(ea + 4u32),
+        bits_rate: vm.read_u32(ea + 8u32),
+        sample_rate: vm.read_u32(ea + 12u32),
+        volume: vm.read_u32(ea + 16u32),
+        reserved: [
+            vm.read_u32(ea + 20u32),
+            vm.read_u32(ea + 24u32),
+            vm.read_u32(ea + 28u32),
+            vm.read_u32(ea + 32u32),
+        ],
+    }
+}
+
+@overflow(wrap)
+priv fn write_voice_port_param(mut vm: ps3_vm.GuestVm, ea: u32, p: VoicePortParam) {
+    vm.write_u32(ea, p.port_type)
+    vm.write_u32(ea + 4u32, p.threshold)
+    vm.write_u32(ea + 8u32, p.bits_rate)
+    vm.write_u32(ea + 12u32, p.sample_rate)
+    vm.write_u32(ea + 16u32, p.volume)
+    vm.write_u32(ea + 20u32, p.reserved[0])
+    vm.write_u32(ea + 24u32, p.reserved[1])
+    vm.write_u32(ea + 28u32, p.reserved[2])
+    vm.write_u32(ea + 32u32, p.reserved[3])
+}
+
+pub fn VoiceState.init(mut vs: VoiceState, vm: ps3_vm.GuestVm, param_ea: u32) -> i32 {
+    if vs.initialized {
+        return CELL_VOICE_ERROR_ALREADY_INITIALIZED
+    }
+    for i in 0u64..CELL_VOICE_PORT_MAX {
+        vs.ports[i] = empty_voice_port()
+    }
+    vs.init_param = read_voice_init_param(vm, param_ea)
+    vs.notify_event_mask = 0u32
+    vs.callback_addr = 0u32
+    vs.callback_arg = 0u32
+    vs.discarded_bytes = 0u64
+    vs.started = false
+    vs.initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.end(mut vs: VoiceState) -> i32 {
+    for i in 0u64..CELL_VOICE_PORT_MAX {
+        vs.ports[i] = empty_voice_port()
+    }
+    vs.started = false
+    vs.initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.create_port(
+    mut vs: VoiceState,
+    mut vm: ps3_vm.GuestVm,
+    param_ea: u32,
+    port_id_ea: u32,
+) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if param_ea == 0u32 || port_id_ea == 0u32 {
+        return CELL_VOICE_ERROR_INVALID_ARGUMENT
+    }
+    for i in 0u64..CELL_VOICE_PORT_MAX {
+        if !vs.ports[i].in_use {
+            vs.ports[i].in_use = true
+            vs.ports[i].param = read_voice_port_param(vm, param_ea)
+            vs.ports[i].muted = false
+            vs.ports[i].gain = 1.0f32
+            vs.ports[i].connected_ports = []
+            vm.write_u32(port_id_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_VOICE_ERROR_OUT_OF_MEMORY
+}
+
+pub fn VoiceState.delete_port(mut vs: VoiceState, port_id: u32) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    vs.ports[port_id.to_u64()] = empty_voice_port()
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.connect_iport_to_oport(mut vs: VoiceState, in_port_id: u32, out_port_id: u32) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if in_port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[in_port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    if out_port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[out_port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    let idx = in_port_id.to_u64()
+    for i in 0u64..vs.ports[idx].connected_ports.len() {
+        if vs.ports[idx].connected_ports[i] == out_port_id {
+            return ps3_core.CELL_OK
+        }
+    }
+    vs.ports[idx].connected_ports.push(out_port_id)
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.disconnect_iport_from_oport(mut vs: VoiceState, in_port_id: u32, out_port_id: u32) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if in_port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[in_port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    if out_port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[out_port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    let idx = in_port_id.to_u64()
+    let keep: Vec<u32> = []
+    for i in 0u64..vs.ports[idx].connected_ports.len() {
+        let p = vs.ports[idx].connected_ports[i]
+        if p != out_port_id {
+            keep.push(p)
+        }
+    }
+    vs.ports[idx].connected_ports = move keep
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.start(mut vs: VoiceState) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    vs.started = true
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.stop(mut vs: VoiceState) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    vs.started = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn VoiceState.set_notify_event_type(mut vs: VoiceState, event_type: u32, enable_flag: u32) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if enable_flag != 0u32 {
+        vs.notify_event_mask = vs.notify_event_mask | event_type
+    } else {
+        vs.notify_event_mask = vs.notify_event_mask & (event_type ^ 0xFFFFFFFFu32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.set_mute_flag(mut vs: VoiceState, port_id: u32, mute_flag: u32) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    vs.ports[port_id.to_u64()].muted = mute_flag != 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.set_volume(mut vs: VoiceState, port_id: u32, volume: f32) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    if !std.f32.is_finite(volume) {
+        return CELL_VOICE_ERROR_INVALID_ARGUMENT
+    }
+    vs.ports[port_id.to_u64()].gain = std.f32.clamp(volume, 0.0f32, 1.0f32)
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.get_port_info(
+    vs: VoiceState,
+    mut vm: ps3_vm.GuestVm,
+    port_id: u32,
+    param_ea: u32,
+) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    if param_ea == 0u32 {
+        return CELL_VOICE_ERROR_INVALID_ARGUMENT
+    }
+    write_voice_port_param(mut vm, param_ea, vs.ports[port_id.to_u64()].param)
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.write_to_iport(
+    mut vs: VoiceState,
+    mut vm: ps3_vm.GuestVm,
+    port_id: u32,
+    _data_ea: u32,
+    size_ea: u32,
+) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    // Accept and discard voice bitstream data, matching cellVoice.c stub semantics.
+    if size_ea != 0u32 {
+        let req = vm.read_u32(size_ea)
+        vs.discarded_bytes = vs.discarded_bytes + req.to_u64()
+        vm.write_u32(size_ea, 0u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.read_from_oport(
+    vs: VoiceState,
+    mut vm: ps3_vm.GuestVm,
+    port_id: u32,
+    _data_ea: u32,
+    size_ea: u32,
+) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    if port_id.to_u64() >= CELL_VOICE_PORT_MAX || !vs.ports[port_id.to_u64()].in_use {
+        return CELL_VOICE_ERROR_PORT_NOT_FOUND
+    }
+    if size_ea != 0u32 {
+        vm.write_u32(size_ea, 0u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn VoiceState.set_callback(mut vs: VoiceState, callback_ea: u32, arg_ea: u32) -> i32 {
+    if !vs.initialized {
+        return CELL_VOICE_ERROR_NOT_INITIALIZED
+    }
+    vs.callback_addr = callback_ea
+    vs.callback_arg = arg_ea
+    ps3_core.CELL_OK
+}

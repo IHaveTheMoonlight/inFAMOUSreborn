@@ -1,0 +1,9 @@
+namespace infamous_installer
+
+pub const VERSION: str = "0.2.0"
+pub const GAME_TITLE: str = "inFamous"
+pub const DEFAULT_TITLE_ID: str = "BCES00220"
+
+pub fn package_ready() -> bool {
+    true
+}

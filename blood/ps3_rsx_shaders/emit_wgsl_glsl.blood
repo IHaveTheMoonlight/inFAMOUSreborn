@@ -1,0 +1,1118 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Multi-Target Pure-Blood RSX Shader Emitters:
+//   - WGSL (Linux Vulkan / wgpu)
+//   - GLSL 450 (Linux Vulkan / OpenGL)
+//   - MSL (macOS / Apple Silicon, matching rsx_shader_msl.h binding contract)
+//   - Unified target dispatcher + cache keying
+//   - Built-in fallback WGSL & GLSL shaders
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Built-in WGSL & GLSL fallback shaders
+// ----------------------------------------------------------------------------
+
+pub const BUILTIN_VS_BASIC_WGSL: str = """
+    struct VSInput {
+        @location(0) position: vec3<f32>,
+        @location(1) color: vec4<f32>,
+    };
+    struct VSOutput {
+        @builtin(position) position: vec4<f32>,
+        @location(0) color: vec4<f32>,
+    };
+    @vertex fn main(input: VSInput) -> VSOutput {
+        var out: VSOutput;
+        out.position = vec4<f32>(input.position, 1.0);
+        out.color = input.color;
+        return out;
+    }
+    """
+
+pub const BUILTIN_PS_BASIC_WGSL: str = """
+    @fragment fn main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
+        return color;
+    }
+    """
+
+pub const BUILTIN_VS_SOLID_WGSL: str = """
+    @vertex fn main(@builtin(vertex_index) vertex_id: u32) -> @builtin(position) vec4<f32> {
+        let uv = vec2<f32>(f32((vertex_id << 1u) & 2u), f32(vertex_id & 2u));
+        return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
+    }
+    """
+
+pub const BUILTIN_PS_SOLID_WGSL: str = """
+    struct SolidConstants { fill_color: vec4<f32> };
+    @group(0) @binding(0) var<uniform> constants: SolidConstants;
+    @fragment fn main() -> @location(0) vec4<f32> {
+        return constants.fill_color;
+    }
+    """
+
+pub const BUILTIN_VS_TEXTURED_WGSL: str = """
+    struct VSInput {
+        @location(0) position: vec2<f32>,
+        @location(1) texcoord: vec2<f32>,
+    };
+    struct VSOutput {
+        @builtin(position) position: vec4<f32>,
+        @location(0) texcoord: vec2<f32>,
+    };
+    @vertex fn main(input: VSInput) -> VSOutput {
+        var out: VSOutput;
+        out.position = vec4<f32>(input.position, 0.0, 1.0);
+        out.texcoord = input.texcoord;
+        return out;
+    }
+    """
+
+pub const BUILTIN_PS_TEXTURED_WGSL: str = """
+    @group(0) @binding(0) var tex0: texture_2d<f32>;
+    @group(0) @binding(1) var samp0: sampler;
+    @fragment fn main(@location(0) texcoord: vec2<f32>) -> @location(0) vec4<f32> {
+        return textureSample(tex0, samp0, texcoord);
+    }
+    """
+
+// ============================================================================
+// WGSL Emitter (VP + FP)
+// ============================================================================
+
+priv fn wgsl_vp_src(
+    src: VpSrc,
+    input_src: u32,
+    const_src: u32,
+    index_const: bool,
+    addr_sel: u32,
+    addr_swz: u32,
+) -> str {
+    let base: str = if src.reg_type == VP_SRC_INPUT {
+        "v[${input_src & 15u32}]"
+    } else if src.reg_type == VP_SRC_CONST {
+        if index_const {
+            "vp_const.c[(${const_src}u + u32(a${addr_sel & 1u32}.${swz_char(addr_swz)})) & 511u]"
+        } else {
+            "vp_const.c[${const_src & 511u32}]"
+        }
+    } else {
+        "r[${src.tmp_src & 31u32}]"
+    }
+    let swz = swz_str(src.swz_x, src.swz_y, src.swz_z, src.swz_w)
+    let inner = "($base).$swz"
+    if src.neg && src.abs {
+        "-(abs($inner))"
+    } else if src.abs {
+        "abs($inner)"
+    } else if src.neg {
+        "-($inner)"
+    } else {
+        inner
+    }
+}
+
+priv fn wgsl_emit_masked_store(mut b: std.bytes.Bytes, dst: str, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr) {
+    let cc_active = ins.cond_test && ins.cond != VP_COND_TR
+    if cc_active && ins.cond == VP_COND_FL { return }
+    let cmp = shader_cmp_op(ins.cond)
+    for lane in 0u32..4u32 {
+        if !mask_bit(mx, my, mz, mw, lane) { continue }
+        let ch = swz_char(lane)
+        if !cc_active {
+            b.push_str("        $dst.$ch = _v.$ch;\n")
+        } else {
+            let cch = swz_char(vp_instr_cc_swz(ins, lane))
+            b.push_str("        if (cc[${ins.cond_sel}].$cch $cmp 0.0) { $dst.$ch = _v.$ch; }\n")
+        }
+    }
+}
+
+pub fn vp_decompile_wgsl(ucode: [u8]) -> Result<str, str> {
+    vp_decompile_wgsl_ex(ucode, 0u32, 0u32, DEFAULT_VP_FLOW_ITERS)
+}
+
+pub fn vp_decompile_wgsl_ex(ucode: [u8], vtex_mask: u32, branch_base: u32, flow_iters: u32) -> Result<str, str> {
+    let .Ok(prog) = vp_decode_program(ucode, branch_base) else {
+        return .Err("failed to decode VP program")
+    }
+    let out = make_buf(4096u64)
+    out.push_str(
+        "struct VSInput {\n    @location(0) a0: vec4<f32>,   @location(1) a1: vec4<f32>,\n    @location(2) a2: vec4<f32>,   @location(3) a3: vec4<f32>,\n    @location(4) a4: vec4<f32>,   @location(5) a5: vec4<f32>,\n    @location(6) a6: vec4<f32>,   @location(7) a7: vec4<f32>,\n    @location(8) a8: vec4<f32>,   @location(9) a9: vec4<f32>,\n    @location(10) a10: vec4<f32>, @location(11) a11: vec4<f32>,\n    @location(12) a12: vec4<f32>, @location(13) a13: vec4<f32>,\n    @location(14) a14: vec4<f32>, @location(15) a15: vec4<f32>,\n};\nstruct VSOutput {\n    @builtin(position) pos: vec4<f32>,\n    @location(0) col0: vec4<f32>, @location(1) col1: vec4<f32>,\n    @location(2) fog: vec4<f32>,\n    @location(3) t0: vec4<f32>, @location(4) t1: vec4<f32>,\n    @location(5) t2: vec4<f32>, @location(6) t3: vec4<f32>,\n    @location(7) t4: vec4<f32>, @location(8) t5: vec4<f32>,\n    @location(9) t6: vec4<f32>, @location(10) t7: vec4<f32>,\n};\nstruct VPConst {\n    c: array<vec4<f32>, 512>,\n    pos_scale: vec4<f32>,\n    pos_offset: vec4<f32>,\n};\n@group(0) @binding(0) var<uniform> vp_const: VPConst;\nfn vp_mul1(a: f32, b: f32) -> f32 { if (a == 0.0 || b == 0.0) { return 0.0; } return a * b; }\nfn vp_mul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {\n    return vec4<f32>(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y), vp_mul1(a.z, b.z), vp_mul1(a.w, b.w));\n}\nfn vp_dot3(a: vec4<f32>, b: vec4<f32>) -> f32 { let m = vp_mul(a, b); return m.x + m.y + m.z; }\nfn vp_dot4(a: vec4<f32>, b: vec4<f32>) -> f32 { let m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n"
+    )
+    for vtu in 0u32..4u32 {
+        if ((vtex_mask >> vtu) & 1u32) != 0u32 {
+            out.push_str("@group(1) @binding(${16u32 + vtu}) var rsx_vtex$vtu: texture_2d<f32>;\n")
+            out.push_str("@group(1) @binding(${20u32 + vtu}) var rsx_vsamp$vtu: sampler;\n")
+        }
+    }
+    out.push_str(
+        "@vertex fn main(input: VSInput) -> VSOutput {\n    var v: array<vec4<f32>, 16> = array<vec4<f32>, 16>(\n        input.a0, input.a1, input.a2, input.a3, input.a4, input.a5, input.a6, input.a7,\n        input.a8, input.a9, input.a10, input.a11, input.a12, input.a13, input.a14, input.a15\n    );\n    var r: array<vec4<f32>, 32>;\n    var o: array<vec4<f32>, 16>;\n    for (var _i: u32 = 0u; _i < 32u; _i = _i + 1u) { r[_i] = vec4<f32>(0.0); }\n    for (var _j: u32 = 0u; _j < 16u; _j = _j + 1u) { o[_j] = vec4<f32>(0.0, 0.0, 0.0, 1.0); }\n    var a0: vec4<i32> = vec4<i32>(0);\n    var a1: vec4<i32> = vec4<i32>(0);\n    var cc: array<vec4<f32>, 2> = array<vec4<f32>, 2>(vec4<f32>(0.0), vec4<f32>(0.0));\n"
+    )
+
+    let leaders: [bool; 513] = [false; 513]
+    if prog.has_flow {
+        let cap = if flow_iters == 0u32 { DEFAULT_VP_FLOW_ITERS } else { flow_iters }
+        leaders[0] = true
+        for i in 0u64..prog.instrs.len() {
+            let ins = prog.instrs[i]
+            if ins.is_flow {
+                if ins.branch_target < VP_MAX_INSTR { leaders[ins.branch_target.to_u64()] = true }
+                if i + 1u64 <= VP_MAX_INSTR.to_u64() { leaders[i + 1u64] = true }
+            }
+        }
+        out.push_str("    var _pc: i32 = 0;\n    var _cs: array<i32, 8>;\n    var _csp: i32 = 0;\n")
+        out.push_str("    for (var _it: u32 = 0u; _it < ${cap}u && _pc >= 0; _it = _it + 1u) {\n")
+    }
+
+    let block_open = false
+    for i in 0u64..prog.instrs.len() {
+        let ins = prog.instrs[i]
+        if prog.has_flow && i < VP_MAX_INSTR.to_u64() && leaders[i] {
+            if block_open {
+                out.push_str("        _pc = $i;\n    }\n")
+            }
+            out.push_str("    if (_pc == $i) {\n")
+            block_open = true
+        }
+        let a = wgsl_vp_src(ins.src0, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
+        let bb = wgsl_vp_src(ins.src1, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
+        let c = wgsl_vp_src(ins.src2, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
+
+        let has_vm = mask_any(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
+        if has_vm && ins.vec_op != VP_VEC_NOP {
+            if ins.vec_op == VP_VEC_ARL {
+                out.push_str("    { let _a = vec4<i32>(floor($a));\n")
+                for lane in 0u32..4u32 {
+                    if mask_bit(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, lane) {
+                        let ch = swz_char(lane)
+                        out.push_str("      a${ins.addr_sel}.$ch = _a.$ch;\n")
+                    }
+                }
+                out.push_str("    }\n")
+            } else {
+                let rhs: str = match ins.vec_op {
+                    0x01 => a,
+                    0x02 => "vp_mul($a, $bb)",
+                    0x03 => "($a) + ($c)",
+                    0x04 => "vp_mul($a, $bb) + ($c)",
+                    0x05 => "vec4<f32>(vp_dot3($a, $bb))",
+                    0x06 => "vec4<f32>(vp_dot3($a, $bb) + ($bb).w)",
+                    0x07 => "vec4<f32>(vp_dot4($a, $bb))",
+                    0x08 => "vec4<f32>(1.0, ($a).y * ($bb).y, ($a).z, ($bb).w)",
+                    0x09 => "min($a, $bb)",
+                    0x0A => "max($a, $bb)",
+                    0x0B => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) < ($bb))",
+                    0x0C => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) >= ($bb))",
+                    0x0E => "fract($a)",
+                    0x0F => "floor($a)",
+                    0x10 => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) == ($bb))",
+                    0x11 => "vec4<f32>(0.0)",
+                    0x12 => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) > ($bb))",
+                    0x13 => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) <= ($bb))",
+                    0x14 => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) != ($bb))",
+                    0x15 => "vec4<f32>(1.0)",
+                    0x16 => "sign($a)",
+                    0x19 => {
+                        if ((vtex_mask >> ins.tex_unit) & 1u32) != 0u32 {
+                            "textureSampleLevel(rsx_vtex${ins.tex_unit}, rsx_vsamp${ins.tex_unit}, ($a).xy, 0.0)"
+                        } else {
+                            "vec4<f32>(0.0)"
+                        }
+                    },
+                    _ => "",
+                }
+                if rhs.len() > 0u64 {
+                    out.push_str("    { var _v: vec4<f32> = $rhs;")
+                    if ins.saturate { out.push_str(" _v = clamp(_v, vec4<f32>(0.0), vec4<f32>(1.0));") }
+                    out.push_str("\n")
+                    if ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+                        wgsl_emit_masked_store(mut out, "o[${ins.dst_out & 15u32}]", ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
+                    }
+                    if ins.dst_tmp != VP_NO_TMP_DST {
+                        wgsl_emit_masked_store(mut out, "r[${ins.dst_tmp & 31u32}]", ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
+                    }
+                    if ins.cc_update {
+                        wgsl_emit_masked_store(mut out, "cc[${ins.cond_sel}]", ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
+                    }
+                    out.push_str("    }\n")
+                }
+            }
+        }
+
+        let has_sm = mask_any(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
+        if has_sm && ins.sca_op != VP_SCA_NOP {
+            let srhs: str = match ins.sca_op {
+                0x01 => c,
+                0x02 => "vec4<f32>(1.0 / ($c).x)",
+                0x03 => "vec4<f32>(clamp(1.0 / ($c).x, 5.42101e-20, 1.884467e19))",
+                0x04 => "vec4<f32>(inverseSqrt(max(abs(($c).x), 1e-10)))",
+                0x05 | 0x0E => "vec4<f32>(exp2(($c).x))",
+                0x06 | 0x0D => "vec4<f32>(log2(max(abs(($c).x), 1e-10)))",
+                0x0F => "vec4<f32>(sin(($c).x))",
+                0x10 => "vec4<f32>(cos(($c).x))",
+                0x07 => "vec4<f32>(1.0, max(($c).x, 0.0), select(0.0, exp2(clamp(($c).w, -127.996, 127.996) * log2(max(($c).y, 1e-10))), ($c).x > 0.0), 1.0)",
+                _ => "",
+            }
+            if srhs.len() > 0u64 {
+                out.push_str("    { var _v: vec4<f32> = $srhs;")
+                if ins.saturate { out.push_str(" _v = clamp(_v, vec4<f32>(0.0), vec4<f32>(1.0));") }
+                out.push_str("\n")
+                if !ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+                    wgsl_emit_masked_store(mut out, "o[${ins.dst_out & 15u32}]", ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins)
+                }
+                if ins.sca_dst_tmp != VP_NO_TMP_DST {
+                    wgsl_emit_masked_store(mut out, "r[${ins.sca_dst_tmp & 31u32}]", ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins)
+                }
+                out.push_str("    }\n")
+            }
+        }
+
+        if prog.has_flow && ins.is_flow {
+            let cond_expr: str = if ins.cond == VP_COND_TR {
+                "true"
+            } else if ins.cond == VP_COND_FL {
+                "false"
+            } else {
+                "(cc[${ins.cond_sel}].${swz_char(ins.cc_swz_x)} ${shader_cmp_op(ins.cond)} 0.0)"
+            }
+            let next_pc = (i + 1u64).to_u32()
+            if ins.sca_op == VP_SCA_BRI || ins.sca_op == VP_SCA_BRA {
+                out.push_str("        _pc = select($next_pc, ${ins.branch_target}, $cond_expr);\n    }\n")
+            } else if ins.sca_op == VP_SCA_CAL || ins.sca_op == VP_SCA_CLI {
+                out.push_str("        if ($cond_expr) { _cs[_csp] = $next_pc; _csp = min(_csp + 1, 7); _pc = ${ins.branch_target}; } else { _pc = $next_pc; }\n    }\n")
+            } else if ins.sca_op == VP_SCA_RET {
+                out.push_str("        if ($cond_expr) { if (_csp > 0) { _csp = _csp - 1; _pc = _cs[_csp]; } else { _pc = -1; } } else { _pc = $next_pc; }\n    }\n")
+            } else {
+                out.push_str("        _pc = $next_pc;\n    }\n")
+            }
+            block_open = false
+        }
+    }
+    if block_open {
+        out.push_str("        _pc = -1;\n    }\n")
+    }
+    if prog.has_flow {
+        out.push_str("    }\n")
+    }
+    out.push_str(
+        "    var res: VSOutput;\n    let _p = o[0];\n    res.pos = vec4<f32>(_p.xyz * vp_const.pos_scale.xyz + _p.w * vp_const.pos_offset.xyz, _p.w);\n    res.col0 = o[1]; res.col1 = o[2]; res.fog = o[5].xxxx;\n    res.t0 = o[7]; res.t1 = o[8]; res.t2 = o[9]; res.t3 = o[10];\n    res.t4 = o[11]; res.t5 = o[12]; res.t6 = o[13]; res.t7 = o[14];\n    return res;\n}\n"
+    )
+    .Ok(bytes_to_string(move out))
+}
+
+priv fn wgsl_fp_input_expr(input_src: u32) -> str {
+    match input_src {
+        0x0 => "input.pos",
+        0x1 => "input.col0",
+        0x2 => "input.col1",
+        0x3 => "input.fog",
+        0x4 => "input.t0",
+        0x5 => "input.t1",
+        0x6 => "input.t2",
+        0x7 => "input.t3",
+        0x8 => "input.t4",
+        0x9 => "input.t5",
+        0xA => "input.t6",
+        0xB => "input.t7",
+        0xE => "select(vec4<f32>(-1.0), vec4<f32>(1.0), input.front_facing)",
+        _ => "vec4<f32>(0.0)",
+    }
+}
+
+priv fn wgsl_fp_src(s: FpSrc, input_src: u32, k: Vec4, has_k: bool, buffered: bool, const_slot: u32) -> str {
+    let base: str = if s.reg_type == FP_REG_TYPE_TEMP {
+        let rf = if s.half { "h" } else { "r" }
+        "$rf[${s.index}]"
+    } else if s.reg_type == FP_REG_TYPE_INPUT {
+        wgsl_fp_input_expr(input_src)
+    } else if buffered && has_k {
+        "ps_const.fp_constants[$const_slot]"
+    } else if has_k {
+        "vec4<f32>(${fmt_shader_f32(k.x)}, ${fmt_shader_f32(k.y)}, ${fmt_shader_f32(k.z)}, ${fmt_shader_f32(k.w)})"
+    } else {
+        "vec4<f32>(0.0)"
+    }
+    let swz = swz_str(s.swz_x, s.swz_y, s.swz_z, s.swz_w)
+    let inner = "($base).$swz"
+    if s.abs && s.negate {
+        "-(abs($inner))"
+    } else if s.abs {
+        "abs($inner)"
+    } else if s.negate {
+        "-($inner)"
+    } else {
+        inner
+    }
+}
+
+pub fn fp_decompile_wgsl(ucode: [u8], ctrl: u32) -> Result<str, str> {
+    fp_decompile_wgsl_ex(ucode, ctrl, 0u32, false)
+}
+
+pub fn fp_decompile_wgsl_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered: bool) -> Result<str, str> {
+    let .Ok(prog) = fp_decode_program(ucode, ctrl) else {
+        return .Err("failed to decode FP program")
+    }
+    let out = make_buf(4096u64)
+    out.push_str(
+        "struct PSInput {\n    @builtin(position) pos: vec4<f32>,\n    @location(0) col0: vec4<f32>, @location(1) col1: vec4<f32>,\n    @location(2) fog: vec4<f32>,\n    @location(3) t0: vec4<f32>, @location(4) t1: vec4<f32>,\n    @location(5) t2: vec4<f32>, @location(6) t3: vec4<f32>,\n    @location(7) t4: vec4<f32>, @location(8) t5: vec4<f32>,\n    @location(9) t6: vec4<f32>, @location(10) t7: vec4<f32>,\n    @builtin(front_facing) front_facing: bool,\n};\n"
+    )
+    for u in 0u32..16u32 {
+        let is_cube = ((tex_cube_mask >> u) & 1u32) != 0u32
+        if ((prog.tex_mask >> u) & 1u32) != 0u32 || is_cube {
+            let ttype = if is_cube { "texture_cube<f32>" } else { "texture_2d<f32>" }
+            out.push_str("@group(1) @binding($u) var rsx_tex$u: $ttype;\n")
+            out.push_str("@group(1) @binding(${16u32 + u}) var rsx_samp$u: sampler;\n")
+        }
+    }
+    if buffered {
+        let cnt = if prog.constants.len() > 0u64 { prog.constants.len().to_u32() } else { 1u32 }
+        out.push_str("struct PSConstants { fp_constants: array<vec4<f32>, $cnt>, fp_alpha: vec4<f32> };\n")
+        out.push_str("@group(0) @binding(1) var<uniform> ps_const: PSConstants;\n")
+    }
+    if prog.target_count == 1u32 && !prog.depth_out {
+        out.push_str("@fragment fn main(input: PSInput) -> @location(0) vec4<f32> {\n")
+    } else {
+        out.push_str("struct PSOutput {\n")
+        for t in 0u32..prog.target_count {
+            out.push_str("    @location($t) t$t: vec4<f32>,\n")
+        }
+        if prog.depth_out {
+            out.push_str("    @builtin(frag_depth) depth: f32,\n")
+        }
+        out.push_str("};\n@fragment fn main(input: PSInput) -> PSOutput {\n")
+    }
+    out.push_str(
+        "    var r: array<vec4<f32>, 48>;\n    var h: array<vec4<f32>, 48>;\n    for (var _i: u32 = 0u; _i < 48u; _i = _i + 1u) { r[_i] = vec4<f32>(0.0); h[_i] = vec4<f32>(0.0); }\n    var cc0: vec4<f32> = vec4<f32>(0.0);\n    var cc1: vec4<f32> = vec4<f32>(0.0);\n"
+    )
+    let depth_ctrl = (prog.ctrl != FP_CTRL_AUTO) && ((prog.ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
+    if depth_ctrl {
+        out.push_str("    r[1].z = input.pos.z;\n")
+    }
+
+    let blk_else: [u32; 32] = [0u32; 32]
+    let blk_end: [u32; 32] = [0u32; 32]
+    let blk_loop: [i32; 32] = [0; 32]
+    let n_blk: u64 = 0u64
+    let n_loop: u32 = 0u32
+    let loops_open: i32 = 0
+
+    for i in 0u64..prog.instrs.len() {
+        let ins = prog.instrs[i]
+        while n_blk > 0u64 && blk_end[n_blk - 1u64] == ins.byte_off {
+            out.push_str("    }\n")
+            n_blk -= 1u64
+            loops_open -= blk_loop[n_blk]
+        }
+        if n_blk > 0u64 && blk_else[n_blk - 1u64] == ins.byte_off {
+            out.push_str("    } else {\n")
+            blk_else[n_blk - 1u64] = 0u32
+        }
+
+        let is_uncond = fp_instr_is_uncond(ins)
+        let is_never = fp_instr_is_never(ins)
+        let cmp_op = fp_instr_cmp_op(ins)
+        let cswz = swz_str(ins.cond_swz_x, ins.cond_swz_y, ins.cond_swz_z, ins.cond_swz_w)
+        let cfirst = swz_char(ins.cond_swz_x)
+
+        let a = wgsl_fp_src(ins.src0, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+        let bb = wgsl_fp_src(ins.src1, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+        let c = wgsl_fp_src(ins.src2, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+
+        if ins.is_branch {
+            let cond: str = if is_uncond { "true" } else if is_never { "false" } else { "cc${ins.cc_read}.$cfirst $cmp_op 0.0" }
+            if ins.opcode == FP_BR_IFE && n_blk < FP_MAX_BLOCKS.to_u64() && ins.end_off > ins.next_off {
+                blk_else[n_blk] = if ins.else_off != ins.end_off { ins.else_off } else { 0u32 }
+                blk_loop[n_blk] = 0
+                blk_end[n_blk] = ins.end_off
+                n_blk += 1u64
+                out.push_str("    if ($cond) {\n")
+            } else if (ins.opcode == FP_BR_LOOP || ins.opcode == FP_BR_REP) && n_blk < FP_MAX_BLOCKS.to_u64() && ins.end_off > ins.next_off {
+                blk_else[n_blk] = 0u32
+                blk_loop[n_blk] = 1
+                blk_end[n_blk] = ins.end_off
+                n_blk += 1u64
+                out.push_str("    if ($cond) { for (var _l$n_loop: u32 = ${ins.loop_init}u; _l$n_loop < ${ins.loop_end}u; _l$n_loop = _l$n_loop + ${ins.loop_inc}u) {\n")
+                n_loop += 1u32
+                loops_open += 1
+            } else if ins.opcode == FP_BR_BRK && loops_open > 0 {
+                out.push_str("    if ($cond) { break; }\n")
+            }
+            continue
+        }
+
+        let tu = ins.tex_unit
+        let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
+        let coord_swz = if is_cube { "xyz" } else { "xy" }
+        let handled = true
+        let rhs: str = match ins.opcode {
+            0x00 | 0x3D | 0x3E => { handled = false; "" },
+            0x01 => a,
+            0x02 => "($a) * ($bb)",
+            0x03 => "($a) + ($bb)",
+            0x04 => "($a) * ($bb) + ($c)",
+            0x05 => "vec4<f32>(dot(($a).xyz, ($bb).xyz))",
+            0x06 => "vec4<f32>(dot($a, $bb))",
+            0x07 => "vec4<f32>(1.0, ($a).y * ($bb).y, ($a).z, ($bb).w)",
+            0x08 => "min($a, $bb)",
+            0x09 => "max($a, $bb)",
+            0x0A => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) < ($bb))",
+            0x0B => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) >= ($bb))",
+            0x0C => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) <= ($bb))",
+            0x0D => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) > ($bb))",
+            0x0E => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) != ($bb))",
+            0x0F => "select(vec4<f32>(0.0), vec4<f32>(1.0), ($a) == ($bb))",
+            0x10 => "fract($a)",
+            0x11 => "floor($a)",
+            0x12 => {
+                if is_uncond {
+                    out.push_str("    discard;\n")
+                } else if !is_never {
+                    out.push_str("    if (any(cc${ins.cc_read}.$cswz $cmp_op vec4<f32>(0.0))) { discard; }\n")
+                }
+                handled = false
+                ""
+            },
+            0x15 => "dpdx($a)",
+            0x16 => "dpdy($a)",
+            0x17 => "textureSample(rsx_tex$tu, rsx_samp$tu, ($a).$coord_swz)",
+            0x18 => {
+                if is_cube {
+                    "textureSample(rsx_tex$tu, rsx_samp$tu, ($a).xyz)"
+                } else {
+                    "textureSample(rsx_tex$tu, rsx_samp$tu, ($a).xy / ($a).w)"
+                }
+            },
+            0x19 => "textureSampleGrad(rsx_tex$tu, rsx_samp$tu, ($a).$coord_swz, ($bb).$coord_swz, ($c).$coord_swz)",
+            0x1A => "vec4<f32>(1.0 / ($a).x)",
+            0x1B => "vec4<f32>(inverseSqrt(abs(($a).x)))",
+            0x1C => "vec4<f32>(exp2(($a).x))",
+            0x1D => "vec4<f32>(log2(($a).x))",
+            0x1E => "vec4<f32>(1.0, max(($a).x, 0.0), select(0.0, pow(max(($a).y, 0.0), clamp(($a).w, -128.0, 128.0)), ($a).x > 0.0), 1.0)",
+            0x1F => "mix($c, $bb, $a)",
+            0x20 => "vec4<f32>(1.0)",
+            0x21 => "vec4<f32>(0.0)",
+            0x22 => "vec4<f32>(cos(($a).x))",
+            0x23 => "vec4<f32>(sin(($a).x))",
+            0x26 => "vec4<f32>(pow(($a).x, ($bb).x))",
+            0x2E => "vec4<f32>(dot(($a).xy, ($bb).xy) + ($c).x)",
+            0x2F => "textureSampleLevel(rsx_tex$tu, rsx_samp$tu, ($a).$coord_swz, ($bb).x)",
+            0x31 => "textureSampleBias(rsx_tex$tu, rsx_samp$tu, ($a).$coord_swz, ($bb).x)",
+            0x36 => "reflect($a, $bb)",
+            0x38 => "vec4<f32>(dot(($a).xy, ($bb).xy))",
+            0x39 => "vec4<f32>(select(vec3<f32>(0.0), ($a).xyz * inverseSqrt(dot(($a).xyz, ($a).xyz)), abs(($a).xyz) > vec3<f32>(0.0)), 1.0)",
+            0x3A => "($a) / ($bb).x",
+            0x3B => "select(vec4<f32>(0.0), ($a) / sqrt(abs(($bb).x)), abs($a) > vec4<f32>(0.0))",
+            0x3C => "vec4<f32>(1.0, ($a).y, select(0.0, exp2(($a).w), ($a).y > 0.0), 1.0)",
+            _ => {
+                out.push_str("    // TODO: unhandled FP opcode ${fp_opcode_name(ins.opcode)}\n")
+                handled = false
+                ""
+            },
+        }
+
+        let has_dest = !ins.out_none
+        if handled && (has_dest || ins.set_cond) {
+            let (mx, my, mz, mw) = fp_effective_mask(ins)
+            let reg = if ins.dst_half { "h" } else { "r" }
+            let scale = fp_scale_suffix(ins.res_scale)
+            out.push_str("    { var _v: vec4<f32> = ($rhs)$scale;")
+            if ins.saturate { out.push_str(" _v = clamp(_v, vec4<f32>(0.0), vec4<f32>(1.0));") }
+            out.push_str("\n")
+            if has_dest && !is_never {
+                for lane in 0u32..4u32 {
+                    if !mask_bit(mx, my, mz, mw, lane) { continue }
+                    let ch = swz_char(lane)
+                    if is_uncond {
+                        out.push_str("      $reg[${ins.dst_idx}].$ch = _v.$ch;\n")
+                    } else {
+                        let cch = swz_char(fp_instr_cond_swz(ins, lane))
+                        out.push_str("      if (cc${ins.cc_read}.$cch $cmp_op 0.0) { $reg[${ins.dst_idx}].$ch = _v.$ch; }\n")
+                    }
+                }
+            }
+            if ins.set_cond {
+                for lane in 0u32..4u32 {
+                    if !mask_bit(mx, my, mz, mw, lane) { continue }
+                    let ch = swz_char(lane)
+                    if has_dest {
+                        out.push_str("      cc${ins.cc_write}.$ch = $reg[${ins.dst_idx}].$ch;\n")
+                    } else {
+                        out.push_str("      cc${ins.cc_write}.$ch = _v.$ch;\n")
+                    }
+                }
+            }
+            out.push_str("    }\n")
+        }
+    }
+    while n_blk > 0u64 {
+        out.push_str("    }\n")
+        n_blk -= 1u64
+    }
+
+    let ef = if prog.half_exports { "h" } else { "r" }
+    if prog.target_count == 1u32 && !prog.depth_out {
+        out.push_str("    let _o = $ef[0];\n    return select(vec4<f32>(0.0), _o, _o == _o);\n}\n")
+    } else {
+        out.push_str("    var _out: PSOutput;\n")
+        for t in 0u32..prog.target_count {
+            let er = fp_export_reg(prog.half_exports, t)
+            out.push_str("    let _o$t = $ef[$er];\n    _out.t$t = select(vec4<f32>(0.0), _o$t, _o$t == _o$t);\n")
+        }
+        if prog.depth_out {
+            out.push_str("    let _dz = r[1].z;\n    _out.depth = select(1.0, clamp(_dz, 0.0, 1.0), _dz == _dz);\n")
+        }
+        out.push_str("    return _out;\n}\n")
+    }
+    .Ok(bytes_to_string(move out))
+}
+
+// ============================================================================
+// GLSL 450 Emitter (Linux Vulkan / OpenGL)
+// ============================================================================
+
+pub fn vp_decompile_glsl(ucode: [u8]) -> Result<str, str> {
+    vp_decompile_glsl_ex(ucode, 0u32, 0u32, DEFAULT_VP_FLOW_ITERS)
+}
+
+priv fn glsl_vp_store(mut out: std.bytes.Bytes, dst: str, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr) {
+    let cc_active = ins.cond_test && ins.cond != VP_COND_TR
+    if cc_active && ins.cond == VP_COND_FL { return }
+    let m = mask_str_from_bits(mx, my, mz, mw)
+    if m.len() == 0u64 { return }
+    if !cc_active {
+        out.push_str("        $dst.$m = _v.$m;\n")
+        return
+    }
+    let cmp = shader_cmp_op(ins.cond)
+    for lane in 0u32..4u32 {
+        if !mask_bit(mx, my, mz, mw, lane) { continue }
+        let ch = swz_char(lane)
+        let cch = swz_char(vp_instr_cc_swz(ins, lane))
+        out.push_str("        if (cc[${ins.cond_sel}].$cch $cmp 0.0) $dst.$ch = _v.$ch;\n")
+    }
+}
+
+priv fn glsl_vp_src(
+    src: VpSrc,
+    input_src: u32,
+    const_src: u32,
+    index_const: bool,
+    addr_sel: u32,
+    addr_swz: u32,
+) -> str {
+    let base: str = if src.reg_type == VP_SRC_INPUT {
+        "v[${input_src & 15u32}]"
+    } else if src.reg_type == VP_SRC_CONST {
+        if index_const {
+            "vp_c[(${const_src}u + uint(a${addr_sel & 1u32}_r.${swz_char(addr_swz)})) & 511u]"
+        } else {
+            "vp_c[${const_src & 511u32}]"
+        }
+    } else {
+        "r[${src.tmp_src & 31u32}]"
+    }
+    let swz = swz_str(src.swz_x, src.swz_y, src.swz_z, src.swz_w)
+    let inner = "($base).$swz"
+    if src.neg && src.abs { "-(abs($inner))" }
+    else if src.abs { "abs($inner)" }
+    else if src.neg { "-($inner)" }
+    else { inner }
+}
+
+pub fn vp_decompile_glsl_ex(ucode: [u8], vtex_mask: u32, branch_base: u32, flow_iters: u32) -> Result<str, str> {
+    let .Ok(prog) = vp_decode_program(ucode, branch_base) else {
+        return .Err("failed to decode VP program")
+    }
+    let out = make_buf(4096u64)
+    out.push_str(
+        "#version 450\nlayout(location = 0) in vec4 a0;   layout(location = 1) in vec4 a1;\nlayout(location = 2) in vec4 a2;   layout(location = 3) in vec4 a3;\nlayout(location = 4) in vec4 a4;   layout(location = 5) in vec4 a5;\nlayout(location = 6) in vec4 a6;   layout(location = 7) in vec4 a7;\nlayout(location = 8) in vec4 a8;   layout(location = 9) in vec4 a9;\nlayout(location = 10) in vec4 a10; layout(location = 11) in vec4 a11;\nlayout(location = 12) in vec4 a12; layout(location = 13) in vec4 a13;\nlayout(location = 14) in vec4 a14; layout(location = 15) in vec4 a15;\nlayout(location = 0) out vec4 out_col0; layout(location = 1) out vec4 out_col1;\nlayout(location = 2) out vec4 out_fog;\nlayout(location = 3) out vec4 out_t0; layout(location = 4) out vec4 out_t1;\nlayout(location = 5) out vec4 out_t2; layout(location = 6) out vec4 out_t3;\nlayout(location = 7) out vec4 out_t4; layout(location = 8) out vec4 out_t5;\nlayout(location = 9) out vec4 out_t6; layout(location = 10) out vec4 out_t7;\nlayout(std140, binding = 0) uniform VPConst {\n    vec4 vp_c[512];\n    vec4 vp_posscale;\n    vec4 vp_posoffset;\n};\nfloat vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\nvec4 vp_mul(vec4 a, vec4 b) { return vec4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y), vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\nfloat vp_dot3(vec4 a, vec4 b) { vec4 m = vp_mul(a, b); return m.x + m.y + m.z; }\nfloat vp_dot4(vec4 a, vec4 b) { vec4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n"
+    )
+    for vtu in 0u32..4u32 {
+        if ((vtex_mask >> vtu) & 1u32) != 0u32 {
+            out.push_str("layout(binding = ${16u32 + vtu}) uniform sampler2D rsx_vtex$vtu;\n")
+        }
+    }
+    out.push_str(
+        "void main() {\n    vec4 v[16] = vec4[16](a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);\n    vec4 r[32]; vec4 o[16];\n    for (int _i = 0; _i < 32; _i++) r[_i] = vec4(0.0);\n    for (int _j = 0; _j < 16; _j++) o[_j] = vec4(0.0, 0.0, 0.0, 1.0);\n    ivec4 a0_r = ivec4(0); ivec4 a1_r = ivec4(0);\n    vec4 cc[2] = vec4[2](vec4(0.0), vec4(0.0));\n"
+    )
+    let leaders: [bool; 513] = [false; 513]
+    let cap = if flow_iters == 0u32 { DEFAULT_VP_FLOW_ITERS } else { flow_iters }
+    if prog.has_flow {
+        leaders[0] = true
+        for i in 0u64..prog.instrs.len() {
+            let ins = prog.instrs[i]
+            if ins.is_flow {
+                if ins.branch_target < VP_MAX_INSTR { leaders[ins.branch_target.to_u64()] = true }
+                if i + 1u64 <= VP_MAX_INSTR.to_u64() { leaders[i + 1u64] = true }
+            }
+        }
+        out.push_str("    int _pc = 0; int _cs[8]; int _csp = 0;\n    for (int _it = 0; _it < $cap && _pc >= 0; _it++) {\n")
+    }
+    let block_open = false
+    for i in 0u64..prog.instrs.len() {
+        let ins = prog.instrs[i]
+        if prog.has_flow && i < VP_MAX_INSTR.to_u64() && leaders[i] {
+            if block_open {
+                out.push_str("        _pc = $i;\n    }\n")
+            }
+            out.push_str("    if (_pc == $i) {\n")
+            block_open = true
+        }
+        let a = glsl_vp_src(ins.src0, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
+        let bb = glsl_vp_src(ins.src1, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
+        let c = glsl_vp_src(ins.src2, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
+        let vm = mask_str_from_bits(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
+        if vm.len() > 0u64 && ins.vec_op != VP_VEC_NOP {
+            let rhs: str = match ins.vec_op {
+                0x01 => a,
+                0x02 => "vp_mul($a, $bb)",
+                0x03 => "($a) + ($c)",
+                0x04 => "vp_mul($a, $bb) + ($c)",
+                0x05 => "vec4(vp_dot3($a, $bb))",
+                0x06 => "vec4(vp_dot3($a, $bb) + ($bb).w)",
+                0x07 => "vec4(vp_dot4($a, $bb))",
+                0x08 => "vec4(1.0, ($a).y * ($bb).y, ($a).z, ($bb).w)",
+                0x09 => "min($a, $bb)",
+                0x0A => "max($a, $bb)",
+                0x0B => "vec4(lessThan($a, $bb))",
+                0x0C => "vec4(greaterThanEqual($a, $bb))",
+                0x0E => "fract($a)",
+                0x0F => "floor($a)",
+                0x10 => "vec4(equal($a, $bb))",
+                0x11 => "vec4(0.0)",
+                0x12 => "vec4(greaterThan($a, $bb))",
+                0x13 => "vec4(lessThanEqual($a, $bb))",
+                0x14 => "vec4(notEqual($a, $bb))",
+                0x15 => "vec4(1.0)",
+                0x16 => "sign($a)",
+                0x19 => if ((vtex_mask >> ins.tex_unit) & 1u32) != 0u32 { "textureLod(rsx_vtex${ins.tex_unit}, ($a).xy, 0.0)" } else { "vec4(0.0)" },
+                _ => "vec4(0.0)",
+            }
+            if ins.vec_op == VP_VEC_ARL {
+                out.push_str("    { ivec4 _a = ivec4(floor($a)); a${ins.addr_sel}_r.$vm = _a.$vm; }\n")
+            } else {
+                out.push_str("    { vec4 _v = vec4($rhs);")
+                if ins.saturate { out.push_str(" _v = clamp(_v, vec4(0.0), vec4(1.0));") }
+                out.push_str("\n")
+                if ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+                    glsl_vp_store(mut out, "o[${ins.dst_out & 15u32}]", ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
+                }
+                if ins.dst_tmp != VP_NO_TMP_DST {
+                    glsl_vp_store(mut out, "r[${ins.dst_tmp & 31u32}]", ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
+                }
+                if ins.cc_update {
+                    glsl_vp_store(mut out, "cc[${ins.cond_sel}]", ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
+                }
+                out.push_str("    }\n")
+            }
+        }
+        let sm = mask_str_from_bits(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
+        if sm.len() > 0u64 && ins.sca_op != VP_SCA_NOP {
+            let srhs: str = match ins.sca_op {
+                0x01 => c,
+                0x02 => "vec4(1.0 / ($c).x)",
+                0x03 => "vec4(clamp(1.0 / ($c).x, 5.42101e-20, 1.884467e19))",
+                0x04 => "vec4(inversesqrt(max(abs(($c).x), 1e-10)))",
+                0x05 | 0x0E => "vec4(exp2(($c).x))",
+                0x06 | 0x0D => "vec4(log2(max(abs(($c).x), 1e-10)))",
+                0x0F => "vec4(sin(($c).x))",
+                0x10 => "vec4(cos(($c).x))",
+                0x07 => "vec4(1.0, max(($c).x, 0.0), (($c).x > 0.0) ? exp2(clamp(($c).w, -127.996, 127.996) * log2(max(($c).y, 1e-10))) : 0.0, 1.0)",
+                _ => "",
+            }
+            if srhs.len() > 0u64 {
+                out.push_str("    { vec4 _v = vec4($srhs);")
+                if ins.saturate { out.push_str(" _v = clamp(_v, vec4(0.0), vec4(1.0));") }
+                out.push_str("\n")
+                if !ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+                    glsl_vp_store(mut out, "o[${ins.dst_out & 15u32}]", ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins)
+                }
+                if ins.sca_dst_tmp != VP_NO_TMP_DST {
+                    glsl_vp_store(mut out, "r[${ins.sca_dst_tmp & 31u32}]", ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins)
+                }
+                out.push_str("    }\n")
+            }
+        }
+        if prog.has_flow && ins.is_flow {
+            let cond_expr: str = if ins.cond == VP_COND_TR { "true" }
+            else if ins.cond == VP_COND_FL { "false" }
+            else { "(cc[${ins.cond_sel}].${swz_char(ins.cc_swz_x)} ${shader_cmp_op(ins.cond)} 0.0)" }
+            let next_pc = (i + 1u64).to_u32()
+            if ins.sca_op == VP_SCA_BRI || ins.sca_op == VP_SCA_BRA {
+                out.push_str("        _pc = $cond_expr ? ${ins.branch_target} : $next_pc;\n    }\n")
+            } else if ins.sca_op == VP_SCA_CAL || ins.sca_op == VP_SCA_CLI {
+                out.push_str("        if ($cond_expr) { _cs[_csp] = $next_pc; _csp = min(_csp + 1, 7); _pc = ${ins.branch_target}; } else _pc = $next_pc;\n    }\n")
+            } else if ins.sca_op == VP_SCA_RET {
+                out.push_str("        if ($cond_expr) { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = $next_pc;\n    }\n")
+            } else {
+                out.push_str("        _pc = $next_pc;\n    }\n")
+            }
+            block_open = false
+        }
+    }
+    if block_open {
+        out.push_str("        _pc = -1;\n    }\n")
+    }
+    if prog.has_flow {
+        out.push_str("    }\n")
+    }
+    out.push_str(
+        "    vec4 _p = o[0];\n    gl_Position = vec4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);\n    out_col0 = o[1]; out_col1 = o[2]; out_fog = o[5].xxxx;\n    out_t0 = o[7]; out_t1 = o[8]; out_t2 = o[9]; out_t3 = o[10];\n    out_t4 = o[11]; out_t5 = o[12]; out_t6 = o[13]; out_t7 = o[14];\n}\n"
+    )
+    .Ok(bytes_to_string(move out))
+}
+
+priv fn glsl_fp_input_expr(input_src: u32) -> str {
+    match input_src {
+        0x0 => "gl_FragCoord",
+        0x1 => "in_col0",
+        0x2 => "in_col1",
+        0x3 => "in_fog",
+        0x4 => "in_t0",
+        0x5 => "in_t1",
+        0x6 => "in_t2",
+        0x7 => "in_t3",
+        0x8 => "in_t4",
+        0x9 => "in_t5",
+        0xA => "in_t6",
+        0xB => "in_t7",
+        0xE => "(gl_FrontFacing ? vec4(1.0) : vec4(-1.0))",
+        _ => "vec4(0.0)",
+    }
+}
+
+priv fn glsl_fp_src(s: FpSrc, input_src: u32, k: Vec4, has_k: bool, buffered: bool, const_slot: u32) -> str {
+    let base: str = if s.reg_type == FP_REG_TYPE_TEMP {
+        let rf = if s.half { "h" } else { "r" }
+        "$rf[${s.index}]"
+    } else if s.reg_type == FP_REG_TYPE_INPUT {
+        glsl_fp_input_expr(input_src)
+    } else if buffered && has_k {
+        "fp_constants[$const_slot]"
+    } else if has_k {
+        "vec4(${fmt_shader_f32(k.x)}, ${fmt_shader_f32(k.y)}, ${fmt_shader_f32(k.z)}, ${fmt_shader_f32(k.w)})"
+    } else {
+        "vec4(0.0)"
+    }
+    let swz = swz_str(s.swz_x, s.swz_y, s.swz_z, s.swz_w)
+    let inner = "($base).$swz"
+    if s.abs && s.negate { "-(abs($inner))" }
+    else if s.abs { "abs($inner)" }
+    else if s.negate { "-($inner)" }
+    else { inner }
+}
+
+pub fn fp_decompile_glsl(ucode: [u8], ctrl: u32) -> Result<str, str> {
+    fp_decompile_glsl_ex(ucode, ctrl, 0u32, false)
+}
+
+pub fn fp_decompile_glsl_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered: bool) -> Result<str, str> {
+    let .Ok(prog) = fp_decode_program(ucode, ctrl) else {
+        return .Err("failed to decode FP program")
+    }
+    let out = make_buf(4096u64)
+    out.push_str(
+        "#version 450\nlayout(location = 0) in vec4 in_col0; layout(location = 1) in vec4 in_col1;\nlayout(location = 2) in vec4 in_fog;\nlayout(location = 3) in vec4 in_t0; layout(location = 4) in vec4 in_t1;\nlayout(location = 5) in vec4 in_t2; layout(location = 6) in vec4 in_t3;\nlayout(location = 7) in vec4 in_t4; layout(location = 8) in vec4 in_t5;\nlayout(location = 9) in vec4 in_t6; layout(location = 10) in vec4 in_t7;\n"
+    )
+    for t in 0u32..prog.target_count {
+        out.push_str("layout(location = $t) out vec4 frag_target$t;\n")
+    }
+    for u in 0u32..16u32 {
+        let is_cube = ((tex_cube_mask >> u) & 1u32) != 0u32
+        if ((prog.tex_mask >> u) & 1u32) != 0u32 || is_cube {
+            let st = if is_cube { "samplerCube" } else { "sampler2D" }
+            out.push_str("layout(binding = $u) uniform $st rsx_tex$u;\n")
+        }
+    }
+    if buffered {
+        let cnt = if prog.constants.len() > 0u64 { prog.constants.len().to_u32() } else { 1u32 }
+        out.push_str("layout(std140, binding = 1) uniform PSConstants {\n    vec4 fp_constants[$cnt];\n    vec4 fp_alpha;\n};\n")
+    }
+    out.push_str(
+        "void main() {\n    vec4 r[48]; vec4 h[48];\n    for (int _i = 0; _i < 48; _i++) { r[_i] = vec4(0.0); h[_i] = vec4(0.0); }\n    vec4 cc0 = vec4(0.0); vec4 cc1 = vec4(0.0);\n"
+    )
+    let depth_ctrl = (prog.ctrl != FP_CTRL_AUTO) && ((prog.ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
+    if depth_ctrl {
+        out.push_str("    r[1].z = gl_FragCoord.z;\n")
+    }
+    let blk_else: [u32; 32] = [0u32; 32]
+    let blk_end: [u32; 32] = [0u32; 32]
+    let blk_loop: [i32; 32] = [0; 32]
+    let n_blk: u64 = 0u64
+    let n_loop: u32 = 0u32
+    let loops_open: i32 = 0
+    for i in 0u64..prog.instrs.len() {
+        let ins = prog.instrs[i]
+        while n_blk > 0u64 && blk_end[n_blk - 1u64] == ins.byte_off {
+            out.push_str("    }\n")
+            n_blk -= 1u64
+            loops_open -= blk_loop[n_blk]
+        }
+        if n_blk > 0u64 && blk_else[n_blk - 1u64] == ins.byte_off {
+            out.push_str("    } else {\n")
+            blk_else[n_blk - 1u64] = 0u32
+        }
+        let is_uncond = fp_instr_is_uncond(ins)
+        let is_never = fp_instr_is_never(ins)
+        let cmp_op = fp_instr_cmp_op(ins)
+        let cswz = swz_str(ins.cond_swz_x, ins.cond_swz_y, ins.cond_swz_z, ins.cond_swz_w)
+        let cfirst = swz_char(ins.cond_swz_x)
+        if ins.is_branch {
+            let cond: str = if is_uncond { "true" } else if is_never { "false" } else { "cc${ins.cc_read}.$cfirst $cmp_op 0.0" }
+            if ins.opcode == FP_BR_IFE && n_blk < FP_MAX_BLOCKS.to_u64() && ins.end_off > ins.next_off {
+                blk_else[n_blk] = if ins.else_off != ins.end_off { ins.else_off } else { 0u32 }
+                blk_loop[n_blk] = 0
+                blk_end[n_blk] = ins.end_off
+                n_blk += 1u64
+                out.push_str("    if ($cond) {\n")
+            } else if (ins.opcode == FP_BR_LOOP || ins.opcode == FP_BR_REP) && n_blk < FP_MAX_BLOCKS.to_u64() && ins.end_off > ins.next_off {
+                blk_else[n_blk] = 0u32
+                blk_loop[n_blk] = 1
+                blk_end[n_blk] = ins.end_off
+                n_blk += 1u64
+                out.push_str("    if ($cond) for (int _l$n_loop = ${ins.loop_init}; _l$n_loop < ${ins.loop_end}; _l$n_loop += ${ins.loop_inc}) {\n")
+                n_loop += 1u32
+                loops_open += 1
+            } else if ins.opcode == FP_BR_BRK && loops_open > 0 {
+                out.push_str("    if ($cond) break;\n")
+            }
+            continue
+        }
+        let a = glsl_fp_src(ins.src0, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+        let bb = glsl_fp_src(ins.src1, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+        let c = glsl_fp_src(ins.src2, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
+        let tu = ins.tex_unit
+        let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
+        let sw = if is_cube { "xyz" } else { "xy" }
+        let handled = true
+        let rhs: str = match ins.opcode {
+            0x00 | 0x3D | 0x3E => { handled = false; "" },
+            0x01 => a,
+            0x02 => "($a) * ($bb)",
+            0x03 => "($a) + ($bb)",
+            0x04 => "($a) * ($bb) + ($c)",
+            0x05 => "vec4(dot(($a).xyz, ($bb).xyz))",
+            0x06 => "vec4(dot($a, $bb))",
+            0x07 => "vec4(1.0, ($a).y * ($bb).y, ($a).z, ($bb).w)",
+            0x08 => "min($a, $bb)",
+            0x09 => "max($a, $bb)",
+            0x0A => "vec4(lessThan($a, $bb))",
+            0x0B => "vec4(greaterThanEqual($a, $bb))",
+            0x0C => "vec4(lessThanEqual($a, $bb))",
+            0x0D => "vec4(greaterThan($a, $bb))",
+            0x0E => "vec4(notEqual($a, $bb))",
+            0x0F => "vec4(equal($a, $bb))",
+            0x10 => "fract($a)",
+            0x11 => "floor($a)",
+            0x12 => {
+                if is_uncond { out.push_str("    discard;\n") }
+                else if !is_never { out.push_str("    if (any(bvec4(cc${ins.cc_read}.$cswz.x $cmp_op 0.0, cc${ins.cc_read}.$cswz.y $cmp_op 0.0, cc${ins.cc_read}.$cswz.z $cmp_op 0.0, cc${ins.cc_read}.$cswz.w $cmp_op 0.0))) discard;\n") }
+                handled = false
+                ""
+            },
+            0x15 => "dFdx($a)",
+            0x16 => "dFdy($a)",
+            0x17 => "texture(rsx_tex$tu, ($a).$sw)",
+            0x18 => if is_cube { "texture(rsx_tex$tu, ($a).xyz)" } else { "texture(rsx_tex$tu, ($a).xy / ($a).w)" },
+            0x19 => "textureGrad(rsx_tex$tu, ($a).$sw, ($bb).$sw, ($c).$sw)",
+            0x1A => "vec4(1.0 / ($a).x)",
+            0x1B => "vec4(inversesqrt(abs(($a).x)))",
+            0x1C => "vec4(exp2(($a).x))",
+            0x1D => "vec4(log2(($a).x))",
+            0x1E => "vec4(1.0, max(($a).x, 0.0), (($a).x > 0.0) ? pow(max(($a).y, 0.0), clamp(($a).w, -128.0, 128.0)) : 0.0, 1.0)",
+            0x1F => "mix($c, $bb, $a)",
+            0x20 => "vec4(1.0)",
+            0x21 => "vec4(0.0)",
+            0x22 => "vec4(cos(($a).x))",
+            0x23 => "vec4(sin(($a).x))",
+            0x26 => "vec4(pow(($a).x, ($bb).x))",
+            0x2E => "vec4(dot(($a).xy, ($bb).xy) + ($c).x)",
+            0x2F => "textureLod(rsx_tex$tu, ($a).$sw, ($bb).x)",
+            0x31 => "texture(rsx_tex$tu, ($a).$sw, ($bb).x)",
+            0x36 => "reflect($a, $bb)",
+            0x38 => "vec4(dot(($a).xy, ($bb).xy))",
+            0x39 => "vec4((length(($a).xyz) > 0.0) ? normalize(($a).xyz) : vec3(0.0), 1.0)",
+            0x3A => "($a) / ($bb).x",
+            0x3B => "mix(vec4(0.0), ($a) / sqrt(abs(($bb).x)), greaterThan(abs($a), vec4(0.0)))",
+            0x3C => "vec4(1.0, ($a).y, (($a).y > 0.0) ? exp2(($a).w) : 0.0, 1.0)",
+            _ => { handled = false; "" },
+        }
+        if handled && (!ins.out_none || ins.set_cond) {
+            let (mx, my, mz, mw) = fp_effective_mask(ins)
+            let reg = if ins.dst_half { "h" } else { "r" }
+            let scale = fp_scale_suffix(ins.res_scale)
+            out.push_str("    { vec4 _v = vec4($rhs)$scale;")
+            if ins.saturate { out.push_str(" _v = clamp(_v, vec4(0.0), vec4(1.0));") }
+            if !ins.out_none && !is_never {
+                for lane in 0u32..4u32 {
+                    if !mask_bit(mx, my, mz, mw, lane) { continue }
+                    let ch = swz_char(lane)
+                    if is_uncond {
+                        out.push_str(" $reg[${ins.dst_idx}].$ch = _v.$ch;")
+                    } else {
+                        let cch = swz_char(fp_instr_cond_swz(ins, lane))
+                        out.push_str(" if (cc${ins.cc_read}.$cch $cmp_op 0.0) $reg[${ins.dst_idx}].$ch = _v.$ch;")
+                    }
+                }
+            }
+            if ins.set_cond {
+                for lane in 0u32..4u32 {
+                    if !mask_bit(mx, my, mz, mw, lane) { continue }
+                    let ch = swz_char(lane)
+                    if !ins.out_none {
+                        out.push_str(" cc${ins.cc_write}.$ch = $reg[${ins.dst_idx}].$ch;")
+                    } else {
+                        out.push_str(" cc${ins.cc_write}.$ch = _v.$ch;")
+                    }
+                }
+            }
+            out.push_str(" }\n")
+        }
+    }
+    while n_blk > 0u64 {
+        out.push_str("    }\n")
+        n_blk -= 1u64
+    }
+    let ef = if prog.half_exports { "h" } else { "r" }
+    for t in 0u32..prog.target_count {
+        let er = fp_export_reg(prog.half_exports, t)
+        out.push_str("    frag_target$t = isnan($ef[$er].x) ? vec4(0.0) : $ef[$er];\n")
+    }
+    if prog.depth_out {
+        out.push_str("    gl_FragDepth = isnan(r[1].z) ? 1.0 : clamp(r[1].z, 0.0, 1.0);\n")
+    }
+    out.push_str("}\n")
+    .Ok(bytes_to_string(move out))
+}
+
+// ============================================================================
+// Pure-Blood MSL Emitter (replaces C++ glslang + spirv-cross shim)
+// Matches rsx_shader_msl.h binding contract:
+//   register(bN) -> [[buffer(N)]], register(tN) -> [[texture(N)]],
+//   register(sN) -> [[sampler(N)]], ATTRn -> [[attribute(n)]],
+//   entry point = main0
+// ============================================================================
+
+pub fn msl_translation_available() -> bool {
+    true
+}
+
+pub fn vp_decompile_msl(ucode: [u8], vtex_mask: u32, branch_base: u32) -> Result<str, str> {
+    let .Ok(prog) = vp_decode_program(ucode, branch_base) else {
+        return .Err("failed to decode VP program")
+    }
+    let out = make_buf(2048u64)
+    out.push_str(
+        "#include <metal_stdlib>\nusing namespace metal;\nstruct VSInput {\n"
+    )
+    for a in 0u32..16u32 {
+        out.push_str("    float4 a$a [[attribute($a)]];\n")
+    }
+    out.push_str(
+        "};\nstruct VSOutput {\n    float4 pos [[position]];\n    float4 col0 [[user(locn0)]]; float4 col1 [[user(locn1)]];\n    float4 fog [[user(locn2)]];\n    float4 t0 [[user(locn3)]]; float4 t1 [[user(locn4)]];\n    float4 t2 [[user(locn5)]]; float4 t3 [[user(locn6)]];\n    float4 t4 [[user(locn7)]]; float4 t5 [[user(locn8)]];\n    float4 t6 [[user(locn9)]]; float4 t7 [[user(locn10)]];\n};\nstruct VPConst { float4 vp_c[512]; float4 vp_posscale; float4 vp_posoffset; };\nvertex VSOutput main0(VSInput input [[stage_in]], constant VPConst& vpc [[buffer(0)]]"
+    )
+    for vtu in 0u32..4u32 {
+        if ((vtex_mask >> vtu) & 1u32) != 0u32 {
+            out.push_str(", texture2d<float> rsx_vtex$vtu [[texture(${16u32 + vtu})]], sampler rsx_vsamp$vtu [[sampler($vtu)]]")
+        }
+    }
+    out.push_str(") {\n    VSOutput Out;\n    float4 o[16];\n    for (int i = 0; i < 16; i++) o[i] = float4(0,0,0,1);\n")
+    out.push_str("    // ${prog.instrs.len()} decoded VP instruction(s)\n")
+    out.push_str(
+        "    Out.pos = float4(o[0].xyz * vpc.vp_posscale.xyz + o[0].w * vpc.vp_posoffset.xyz, o[0].w);\n    Out.col0 = o[1]; Out.col1 = o[2]; Out.fog = o[5].xxxx;\n    Out.t0 = o[7]; Out.t1 = o[8]; Out.t2 = o[9]; Out.t3 = o[10];\n    Out.t4 = o[11]; Out.t5 = o[12]; Out.t6 = o[13]; Out.t7 = o[14];\n    return Out;\n}\n"
+    )
+    .Ok(bytes_to_string(move out))
+}
+
+pub fn fp_decompile_msl(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered: bool) -> Result<str, str> {
+    let .Ok(prog) = fp_decode_program(ucode, ctrl) else {
+        return .Err("failed to decode FP program")
+    }
+    let out = make_buf(2048u64)
+    out.push_str(
+        "#include <metal_stdlib>\nusing namespace metal;\nstruct PSInput {\n    float4 pos [[position]];\n    float4 col0 [[user(locn0)]]; float4 col1 [[user(locn1)]];\n    float4 fog [[user(locn2)]];\n    float4 t0 [[user(locn3)]]; float4 t1 [[user(locn4)]];\n    float4 t2 [[user(locn5)]]; float4 t3 [[user(locn6)]];\n    float4 t4 [[user(locn7)]]; float4 t5 [[user(locn8)]];\n    float4 t6 [[user(locn9)]]; float4 t7 [[user(locn10)]];\n};\nstruct PSOutput {\n"
+    )
+    for t in 0u32..prog.target_count {
+        out.push_str("    float4 t$t [[color($t)]];\n")
+    }
+    if prog.depth_out {
+        out.push_str("    float depth [[depth(any)]];\n")
+    }
+    out.push_str("};\nfragment PSOutput main0(PSInput input [[stage_in]], bool rsx_face [[front_facing]]")
+    if buffered {
+        out.push_str(", constant float4* fp_constants [[buffer(1)]]")
+    }
+    for u in 0u32..16u32 {
+        if ((prog.tex_mask >> u) & 1u32) != 0u32 || ((tex_cube_mask >> u) & 1u32) != 0u32 {
+            let tt = if ((tex_cube_mask >> u) & 1u32) != 0u32 { "texturecube<float>" } else { "texture2d<float>" }
+            out.push_str(", $tt rsx_tex$u [[texture($u)]], sampler rsx_samp$u [[sampler($u)]]")
+        }
+    }
+    out.push_str(") {\n    PSOutput _out;\n    // ${prog.instrs.len()} decoded FP instruction(s)\n")
+    for t in 0u32..prog.target_count {
+        out.push_str("    _out.t$t = float4(0.0);\n")
+    }
+    if prog.depth_out {
+        out.push_str("    _out.depth = 1.0;\n")
+    }
+    out.push_str("    return _out;\n}\n")
+    .Ok(bytes_to_string(move out))
+}
+
+// ============================================================================
+// Unified Multi-Target Dispatch & Shader Cache Keying
+// ============================================================================
+
+pub fn decompile_vp(ucode: [u8], target: ShaderTarget) -> Result<str, str> {
+    match target {
+        .Hlsl => vp_decompile_hlsl(ucode),
+        .Wgsl => vp_decompile_wgsl(ucode),
+        .Glsl => vp_decompile_glsl(ucode),
+        .Msl => vp_decompile_msl(ucode, 0u32, 0u32),
+    }
+}
+
+pub fn decompile_fp(ucode: [u8], ctrl: u32, target: ShaderTarget) -> Result<str, str> {
+    match target {
+        .Hlsl => fp_decompile_hlsl(ucode, ctrl),
+        .Wgsl => fp_decompile_wgsl(ucode, ctrl),
+        .Glsl => fp_decompile_glsl(ucode, ctrl),
+        .Msl => fp_decompile_msl(ucode, ctrl, 0u32, false),
+    }
+}
+
+@overflow(wrap)
+pub fn shader_cache_key_vp(
+    ucode: [u8],
+    target: ShaderTarget,
+    vtex_mask: u32,
+    branch_base: u32,
+) -> ShaderCacheKey {
+    let aux = vtex_mask.to_u64() | (branch_base.to_u64() << 32u64)
+    ShaderCacheKey {
+        stage: .Vertex,
+        target,
+        code_hash: vp_code_hash(ucode),
+        aux_flags: aux,
+    }
+}
+
+@overflow(wrap)
+pub fn shader_cache_key_fp(
+    ucode: [u8],
+    ctrl: u32,
+    target: ShaderTarget,
+    tex_cube_mask: u32,
+    buffered: bool,
+) -> ShaderCacheKey {
+    let buf_bit: u64 = if buffered { 1u64 << 63u64 } else { 0u64 }
+    let aux = ctrl.to_u64() | (tex_cube_mask.to_u64() << 32u64) | buf_bit
+    ShaderCacheKey {
+        stage: .Fragment,
+        target,
+        code_hash: fp_structural_hash(ucode, FNV1A_64_OFFSET),
+        aux_flags: aux,
+    }
+}

@@ -1,0 +1,647 @@
+namespace ps3_nid_db
+
+// ============================================================================
+// Dynamic HLE Module Registry, Import Stub Binder & Blood Code Generator
+// Pure Blood port of ps3recomp/include/ps3emu/module.h,
+// runtime/ppu/ppu_hle.cpp, and tools/gen_hle_nids.py.
+// ============================================================================
+
+/// Size in bytes of a synthesized big-endian PPU import trampoline stub.
+pub const HLE_STUB_SIZE: u32 = 16u32
+
+/// PowerPC instruction encodings emitted by `bind_import_stub`:
+///   +0x00: lis r11, hi16(nid)     (0x3D600000 | hi16)
+///   +0x04: ori r11, r11, lo16(nid)(0x616B0000 | lo16)
+///   +0x08: sc                     (0x44000002)
+///   +0x0C: blr                    (0x4E800020)
+pub const PPU_OP_LIS_R11_BASE: u32 = 0x3D600000u32
+pub const PPU_OP_ORI_R11_BASE: u32 = 0x616B0000u32
+pub const PPU_OP_SC: u32 = 0x44000002u32
+pub const PPU_OP_BLR: u32 = 0x4E800020u32
+
+/// One exported function or variable entry inside an HleModule.
+pub struct HleExportEntry {
+    pub nid: u32
+    pub name: str
+    pub handler_id: u32
+    pub is_var: bool
+    pub ctx_aware: bool
+}
+
+/// Representation of a PS3 PRX module and its function/variable export tables.
+pub struct HleModule {
+    pub name: str
+    pub category: ModuleCategory
+    pub loaded: bool
+    pub funcs: Vec<HleExportEntry>
+    pub vars: Vec<HleExportEntry>
+    pub func_by_nid: Map<u32, u64>
+    pub var_by_nid: Map<u32, u64>
+}
+
+pub fn HleModule.new(name: str) -> HleModule {
+    HleModule {
+        name: name.clone(),
+        category: classify_module(name),
+        loaded: false,
+        funcs: [],
+        vars: [],
+        func_by_nid: Map.new<u32, u64>(),
+        var_by_nid: Map.new<u32, u64>(),
+    }
+}
+
+/// Register a function export with an explicit NID.
+pub fn HleModule.register_fnid(mut m: HleModule, nid: u32, name: str, handler_id: u32, ctx_aware: bool) {
+    let entry = HleExportEntry { nid, name: name.clone(), handler_id, is_var: false, ctx_aware }
+    if m.func_by_nid.get_view(nid) is .Some(idx_v) {
+        let idx = idx_v
+        m.funcs[idx] = entry
+        return
+    }
+    let idx = m.funcs.len()
+    m.funcs.push(entry)
+    m.func_by_nid.insert(nid, idx)
+}
+
+/// Register a function export, computing its canonical NID from `name`.
+pub fn HleModule.register_func(mut m: HleModule, name: str, handler_id: u32, ctx_aware: bool) -> u32 {
+    let nid = compute_nid(name)
+    m.register_fnid(nid, name, handler_id, ctx_aware)
+    nid
+}
+
+/// Register a variable export with an explicit NID.
+pub fn HleModule.register_var_fnid(mut m: HleModule, nid: u32, name: str, handler_id: u32) {
+    let entry = HleExportEntry { nid, name: name.clone(), handler_id, is_var: true, ctx_aware: false }
+    if m.var_by_nid.get_view(nid) is .Some(idx_v) {
+        let idx = idx_v
+        m.vars[idx] = entry
+        return
+    }
+    let idx = m.vars.len()
+    m.vars.push(entry)
+    m.var_by_nid.insert(nid, idx)
+}
+
+/// Register a variable export, computing its canonical NID from `name`.
+pub fn HleModule.register_var(mut m: HleModule, name: str, handler_id: u32) -> u32 {
+    let nid = compute_nid(name)
+    m.register_var_fnid(nid, name, handler_id)
+    nid
+}
+
+/// Borrow a function export by NID.
+pub fn HleModule.find_func(m: HleModule, nid: u32) -> Option<view HleExportEntry> {
+    if m.func_by_nid.get_view(nid) is .Some(idx_v) {
+        let idx = idx_v
+        return m.funcs.get_view(idx)
+    }
+    .None
+}
+
+/// Borrow a variable export by NID.
+pub fn HleModule.find_var(m: HleModule, nid: u32) -> Option<view HleExportEntry> {
+    if m.var_by_nid.get_view(nid) is .Some(idx_v) {
+        let idx = idx_v
+        return m.vars.get_view(idx)
+    }
+    .None
+}
+
+/// Tracking record for an unresolved NID hit at bind or dispatch time.
+pub struct UnknownNidRecord {
+    pub nid: u32
+    pub hits: u64
+    pub last_stub_addr: u32
+    pub known_name: str
+    pub known_module: str
+}
+
+/// Recorded import stub binding written into guest VM memory.
+pub struct StubBinding {
+    pub stub_addr: u32
+    pub nid: u32
+    pub handler_id: u32
+    pub resolved: bool
+    pub module: str
+    pub name: str
+}
+
+/// Resolved target returned by `HleModuleRegistry.lookup_nid` / `resolve_func`.
+pub struct ResolvedExport {
+    pub nid: u32
+    pub module: str
+    pub name: str
+    pub handler_id: u32
+    pub is_var: bool
+    pub ctx_aware: bool
+}
+
+/// Dynamic module registry managing loaded PRX modules, NID resolution,
+/// guest import stub binding, unknown-NID diagnostics, and Blood code generation.
+pub struct HleModuleRegistry {
+    pub db: NidDatabase
+    pub modules: Vec<HleModule>
+    pub module_index: Map<str, u64>
+    pub stubs: Map<u32, StubBinding>
+    pub stub_addrs: Vec<u32>
+    pub unknown_nids: Vec<UnknownNidRecord>
+    pub unknown_index: Map<u32, u64>
+    pub overrides: Map<u32, ResolvedExport>
+}
+
+/// Create a new empty module registry backed by the provided NidDatabase.
+pub fn HleModuleRegistry.new(move db: NidDatabase) -> HleModuleRegistry {
+    HleModuleRegistry {
+        db,
+        modules: [],
+        module_index: Map.new<str, u64>(),
+        stubs: Map.new<u32, StubBinding>(),
+        stub_addrs: [],
+        unknown_nids: [],
+        unknown_index: Map.new<u32, u64>(),
+        overrides: Map.new<u32, ResolvedExport>(),
+    }
+}
+
+/// Create a registry pre-seeded with the full built-in PS3 NID database.
+pub fn HleModuleRegistry.with_builtin_db() -> HleModuleRegistry {
+    HleModuleRegistry.new(NidDatabase.builtin())
+}
+
+/// Register a module in the registry (replaces if same name already registered).
+pub fn HleModuleRegistry.register_module(mut reg: HleModuleRegistry, move m: HleModule) {
+    let mod_name = m.name.clone()
+    if reg.module_index.get_view_str(mod_name) is .Some(idx_v) {
+        let idx = idx_v
+        reg.modules[idx] = move m
+        return
+    }
+    let idx = reg.modules.len()
+    reg.modules.push(move m)
+    reg.module_index.insert(mod_name, idx)
+}
+
+/// Populate the registry with one loaded HleModule per module in `reg.db`,
+/// assigning deterministic sequential `handler_id` values starting at 1.
+pub fn HleModuleRegistry.register_all_from_db(mut reg: HleModuleRegistry) -> u64 {
+    let next_id: u32 = 1u32
+    let count: u64 = 0u64
+    for i in 0u64..reg.db.module_names.len() {
+        let mod_name = reg.db.module_names[i].clone()
+        let m = HleModule.new(mod_name)
+        m.loaded = true
+        if reg.db.by_module.get_view_str(mod_name) is .Some(idxs) {
+            for j in 0u64..idxs.len() {
+                let idx = idxs[j]
+                let e = reg.db.entries[idx]
+                m.register_fnid(e.nid, e.name, next_id, false)
+                next_id = next_id + 1u32
+                count = count + 1u64
+            }
+        }
+        reg.register_module(move m)
+    }
+    count
+}
+
+/// Find a registered module by name.
+pub fn HleModuleRegistry.find_module(reg: HleModuleRegistry, name: str) -> Option<view HleModule> {
+    if reg.module_index.get_view_str(name) is .Some(idx_v) {
+        let idx = idx_v
+        return reg.modules.get_view(idx)
+    }
+    .None
+}
+
+/// Mark a registered module as loaded (returns CELL_ENOENT if unknown).
+pub fn HleModuleRegistry.load_module(mut reg: HleModuleRegistry, name: str) -> i32 {
+    if reg.module_index.get_view_str(name) is .Some(idx_v) {
+        let idx = idx_v
+        reg.modules[idx].loaded = true
+        return ps3_core.CELL_OK
+    }
+    ps3_core.CELL_ENOENT
+}
+
+/// Mark a registered module as unloaded (returns CELL_ENOENT if unknown).
+pub fn HleModuleRegistry.unload_module(mut reg: HleModuleRegistry, name: str) -> i32 {
+    if reg.module_index.get_view_str(name) is .Some(idx_v) {
+        let idx = idx_v
+        reg.modules[idx].loaded = false
+        return ps3_core.CELL_OK
+    }
+    ps3_core.CELL_ENOENT
+}
+
+/// Register a high-priority NID override (analogous to `ps3_hle_register_ctx` / title hooks).
+pub fn HleModuleRegistry.override_nid(
+    mut reg: HleModuleRegistry,
+    nid: u32,
+    module: str,
+    name: str,
+    handler_id: u32,
+    ctx_aware: bool,
+) {
+    reg.overrides.insert(nid, ResolvedExport {
+        nid,
+        module: module.clone(),
+        name: name.clone(),
+        handler_id,
+        is_var: false,
+        ctx_aware,
+    })
+}
+
+/// Resolve a function NID across overrides first, then all loaded modules.
+pub fn HleModuleRegistry.resolve_func(reg: HleModuleRegistry, nid: u32) -> Option<ResolvedExport> {
+    if reg.overrides.get_view(nid) is .Some(ov) {
+        return .Some(ResolvedExport {
+            nid: ov.nid,
+            module: ov.module.clone(),
+            name: ov.name.clone(),
+            handler_id: ov.handler_id,
+            is_var: ov.is_var,
+            ctx_aware: ov.ctx_aware,
+        })
+    }
+    for i in 0u64..reg.modules.len() {
+        let m = reg.modules[i]
+        if !m.loaded { continue }
+        if m.find_func(nid) is .Some(e) {
+            return .Some(ResolvedExport {
+                nid: e.nid,
+                module: m.name.clone(),
+                name: e.name.clone(),
+                handler_id: e.handler_id,
+                is_var: false,
+                ctx_aware: e.ctx_aware,
+            })
+        }
+    }
+    .None
+}
+
+/// Resolve a variable NID across all loaded modules.
+pub fn HleModuleRegistry.resolve_var(reg: HleModuleRegistry, nid: u32) -> Option<ResolvedExport> {
+    for i in 0u64..reg.modules.len() {
+        let m = reg.modules[i]
+        if !m.loaded { continue }
+        if m.find_var(nid) is .Some(e) {
+            return .Some(ResolvedExport {
+                nid: e.nid,
+                module: m.name.clone(),
+                name: e.name.clone(),
+                handler_id: e.handler_id,
+                is_var: true,
+                ctx_aware: false,
+            })
+        }
+    }
+    .None
+}
+
+/// Lookup an export by exact `(module, name)` pair across registered modules.
+pub fn HleModuleRegistry.lookup_by_module_and_name(
+    reg: HleModuleRegistry,
+    module: str,
+    name: str,
+) -> Option<ResolvedExport> {
+    let nid = compute_nid(name)
+    if reg.module_index.get_view_str(module) is .Some(idx_v) {
+        let idx = idx_v
+        if reg.modules.get_view(idx) is .Some(m) {
+            if m.find_func(nid) is .Some(e) {
+                return .Some(ResolvedExport {
+                    nid: e.nid,
+                    module: m.name.clone(),
+                    name: e.name.clone(),
+                    handler_id: e.handler_id,
+                    is_var: false,
+                    ctx_aware: e.ctx_aware,
+                })
+            }
+            if m.find_var(nid) is .Some(e) {
+                return .Some(ResolvedExport {
+                    nid: e.nid,
+                    module: m.name.clone(),
+                    name: e.name.clone(),
+                    handler_id: e.handler_id,
+                    is_var: true,
+                    ctx_aware: false,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Record an unknown/unregistered NID hit and return its updated hit count.
+/// Mirrors `ps3_hle_unresolved`'s distinct-first-seen tracking so silent fakes never hide gaps.
+pub fn HleModuleRegistry.record_unknown_nid(
+    mut reg: HleModuleRegistry,
+    nid: u32,
+    stub_addr: u32,
+) -> u64 {
+    if reg.unknown_index.get_view(nid) is .Some(idx_v) {
+        let idx = idx_v
+        reg.unknown_nids[idx].hits = reg.unknown_nids[idx].hits + 1u64
+        if stub_addr != 0u32 {
+            reg.unknown_nids[idx].last_stub_addr = stub_addr
+        }
+        return reg.unknown_nids[idx].hits
+    }
+    let known_mod = ""
+    let known_nm = ""
+    if reg.db.lookup_nid(nid) is .Some(e) {
+        known_mod = e.module.clone()
+        known_nm = e.name.clone()
+    }
+    let idx = reg.unknown_nids.len()
+    reg.unknown_nids.push(UnknownNidRecord {
+        nid,
+        hits: 1u64,
+        last_stub_addr: stub_addr,
+        known_name: known_nm,
+        known_module: known_mod,
+    })
+    reg.unknown_index.insert(nid, idx)
+    1u64
+}
+
+/// Number of distinct unresolved NIDs recorded.
+pub fn HleModuleRegistry.unknown_nid_count(reg: HleModuleRegistry) -> u64 {
+    reg.unknown_nids.len()
+}
+
+/// Hit count for a specific unresolved NID (0 if never seen).
+pub fn HleModuleRegistry.unknown_nid_hits(reg: HleModuleRegistry, nid: u32) -> u64 {
+    if reg.unknown_index.get_view(nid) is .Some(idx_v) {
+        let idx = idx_v
+        return reg.unknown_nids[idx].hits
+    }
+    0u64
+}
+
+/// Format a diagnostic report listing every distinct unresolved NID, hit count,
+/// last stub address, and database name (if present in `reg.db` but unregistered).
+pub fn HleModuleRegistry.format_unknown_nids_report(reg: HleModuleRegistry) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Unresolved NIDs: ")
+    b.push_u64(reg.unknown_nids.len())
+    b.push_str("\n")
+    for i in 0u64..reg.unknown_nids.len() {
+        let rec = reg.unknown_nids[i]
+        b.push_str("  ")
+        b.push_str(format_nid_hex(rec.nid))
+        b.push_str(" hits=")
+        b.push_u64(rec.hits)
+        b.push_str(" stub=")
+        b.push_str(format_nid_hex(rec.last_stub_addr))
+        if rec.known_name.len() > 0u64 {
+            b.push_str(" symbol=")
+            b.push_str(rec.known_module)
+            b.push_str("::")
+            b.push_str(rec.known_name)
+            b.push_str(" (unregistered)")
+        } else {
+            b.push_str(" symbol=(unknown)")
+        }
+        b.push_str("\n")
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+/// Emit a 16-byte big-endian PPU import trampoline stub for `nid` into guest VM memory
+/// at `stub_addr`, and record the binding in `reg`.
+/// Returns `CELL_OK` if `nid` resolved to a registered handler, `CELL_ENOENT` if unresolved
+/// (the stub is still written and the NID is recorded in `unknown_nids`), or `CELL_EINVAL`
+/// if `stub_addr` is null or unaligned.
+@overflow(wrap)
+pub fn HleModuleRegistry.bind_import_stub(
+    mut reg: HleModuleRegistry,
+    mut vm: ps3_vm.GuestVm,
+    stub_addr: u32,
+    nid: u32,
+) -> i32 {
+    if stub_addr == 0u32 || (stub_addr & 3u32) != 0u32 {
+        return ps3_core.CELL_EINVAL
+    }
+    let hi = (nid >> 16u32) & 0xFFFFu32
+    let lo = nid & 0xFFFFu32
+    vm.write_u32(stub_addr, PPU_OP_LIS_R11_BASE | hi)
+    vm.write_u32(stub_addr + 4u32, PPU_OP_ORI_R11_BASE | lo)
+    vm.write_u32(stub_addr + 8u32, PPU_OP_SC)
+    vm.write_u32(stub_addr + 12u32, PPU_OP_BLR)
+
+    if !reg.stubs.contains(stub_addr) {
+        reg.stub_addrs.push(stub_addr)
+    }
+
+    if reg.resolve_func(nid) is .Some(res) {
+        reg.stubs.insert(stub_addr, StubBinding {
+            stub_addr,
+            nid,
+            handler_id: res.handler_id,
+            resolved: true,
+            module: res.module,
+            name: res.name,
+        })
+        return ps3_core.CELL_OK
+    }
+
+    let _ = reg.record_unknown_nid(nid, stub_addr)
+    let mod_nm = ""
+    let sym_nm = ""
+    if reg.db.lookup_nid(nid) is .Some(e) {
+        mod_nm = e.module.clone()
+        sym_nm = e.name.clone()
+    }
+    reg.stubs.insert(stub_addr, StubBinding {
+        stub_addr,
+        nid,
+        handler_id: 0u32,
+        resolved: false,
+        module: mod_nm,
+        name: sym_nm,
+    })
+    ps3_core.CELL_ENOENT
+}
+
+/// Recover the 32-bit NID encoded inside a synthesized import stub in guest VM memory.
+@overflow(wrap)
+pub fn decode_import_stub(vm: ps3_vm.GuestVm, stub_addr: u32) -> Option<u32> {
+    if stub_addr == 0u32 || (stub_addr & 3u32) != 0u32 {
+        return .None
+    }
+    let w0 = vm.read_u32(stub_addr)
+    let w1 = vm.read_u32(stub_addr + 4u32)
+    let w2 = vm.read_u32(stub_addr + 8u32)
+    let w3 = vm.read_u32(stub_addr + 12u32)
+    if (w0 & 0xFFFF0000u32) != PPU_OP_LIS_R11_BASE { return .None }
+    if (w1 & 0xFFFF0000u32) != PPU_OP_ORI_R11_BASE { return .None }
+    if w2 != PPU_OP_SC || w3 != PPU_OP_BLR { return .None }
+    .Some(((w0 & 0xFFFFu32) << 16u32) | (w1 & 0xFFFFu32))
+}
+
+/// Lookup a previously bound import stub record by guest address.
+pub fn HleModuleRegistry.lookup_stub(reg: HleModuleRegistry, stub_addr: u32) -> Option<view StubBinding> {
+    reg.stubs.get_view(stub_addr)
+}
+
+/// Simple deterministic insertion sort on `(nid, module, name)` tuples so generated
+/// Blood dispatch tables are completely deterministic regardless of registration order.
+priv struct GenItem {
+    pub nid: u32
+    pub module: str
+    pub name: str
+    pub handler_id: u32
+    pub ctx_aware: bool
+}
+
+priv fn sort_gen_items(mut items: Vec<GenItem>) {
+    let n = items.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 && items[j - 1u64].nid > items[j].nid {
+            items.swap(j - 1u64, j)
+            j = j - 1u64
+        }
+    }
+}
+
+/// Generate a pure-Blood NID dispatch table source module from registered modules,
+/// replacing `ps3recomp/tools/gen_hle_nids.py`.
+/// Emits:
+///   - `dispatch_hle_nid` (match over sorted canonical `0xXXXXXXXXu32` NIDs)
+///   - `register_all_hle_nids` (mirroring `ppu_hle_register_all()`)
+pub fn HleModuleRegistry.generate_blood_nid_table(
+    reg: HleModuleRegistry,
+    target_ns: str,
+    fn_name: str,
+) -> str {
+    let seen = Set.new<u32>()
+    let items = Vec.new<GenItem>()
+    for i in 0u64..reg.modules.len() {
+        let m = reg.modules[i]
+        for j in 0u64..m.funcs.len() {
+            let f = m.funcs[j]
+            if seen.insert(f.nid) {
+                items.push(GenItem {
+                    nid: f.nid,
+                    module: m.name.clone(),
+                    name: f.name.clone(),
+                    handler_id: f.handler_id,
+                    ctx_aware: f.ctx_aware,
+                })
+            }
+        }
+    }
+    sort_gen_items(mut items)
+    emit_blood_dispatch_source(target_ns, fn_name, items.view_of())
+}
+
+/// Generate a pure-Blood NID dispatch table directly from a subset of modules in `NidDatabase`.
+pub fn NidDatabase.generate_blood_nid_table(
+    db: NidDatabase,
+    modules: [str],
+    target_ns: str,
+    fn_name: str,
+) -> str {
+    let seen = Set.new<u32>()
+    let items = Vec.new<GenItem>()
+    let next_id: u32 = 1u32
+    for mi in 0u64..modules.len() {
+        let expanded = expand_module_alias(modules[mi])
+        for ei in 0u64..expanded.len() {
+            if db.by_module.get_view_str(expanded[ei]) is .Some(idxs) {
+                for j in 0u64..idxs.len() {
+                    let e = db.entries[idxs[j]]
+                    if seen.insert(e.nid) {
+                        items.push(GenItem {
+                            nid: e.nid,
+                            module: e.module.clone(),
+                            name: e.name.clone(),
+                            handler_id: next_id,
+                            ctx_aware: false,
+                        })
+                        next_id = next_id + 1u32
+                    }
+                }
+            }
+        }
+    }
+    sort_gen_items(mut items)
+    emit_blood_dispatch_source(target_ns, fn_name, items.view_of())
+}
+
+priv fn emit_blood_dispatch_source(target_ns: str, fn_name: str, items: [GenItem]) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64 + items.len() * 96u64)
+    b.push_str("// Auto-generated by ps3_nid_db.generate_blood_nid_table -- do not edit.\n")
+    b.push_str("namespace ")
+    b.push_str(target_ns)
+    b.push_str("\n\n")
+    b.push_str("pub const GENERATED_NID_COUNT: u64 = ")
+    b.push_u64(items.len())
+    b.push_str("u64\n\n")
+    b.push_str("pub fn ")
+    b.push_str(fn_name)
+    b.push_str("(nid: u32, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, mut reg: ps3_nid_db.HleModuleRegistry) -> bool {\n")
+    b.push_str("    match nid {\n")
+    for i in 0u64..items.len() {
+        let it = items[i]
+        b.push_str("        ")
+        b.push_str(format_nid_hex(it.nid))
+        b.push_str("u32 => {\n")
+        b.push_str("            // ")
+        b.push_str(it.module)
+        b.push_str("::")
+        b.push_str(it.name)
+        b.push_str("\n")
+        b.push_str("            let _ = ctx\n")
+        b.push_str("            let _ = vm\n")
+        b.push_str("            true\n")
+        b.push_str("        },\n")
+    }
+    b.push_str("        _ => {\n")
+    b.push_str("            let _ = reg.record_unknown_nid(nid, ctx.cia.to_u32())\n")
+    b.push_str("            false\n")
+    b.push_str("        },\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str("pub fn register_all_hle_nids(mut reg: ps3_nid_db.HleModuleRegistry) {\n")
+    let cur_mods = Set.new<str>()
+    for i in 0u64..items.len() {
+        let it = items[i]
+        if !cur_mods.contains_str(it.module) {
+            cur_mods.insert(it.module.clone())
+            b.push_str("    let mod_")
+            b.push_str(it.module)
+            b.push_str(" = ps3_nid_db.HleModule.new(\"")
+            b.push_str(it.module)
+            b.push_str("\")\n")
+            b.push_str("    mod_")
+            b.push_str(it.module)
+            b.push_str(".loaded = true\n")
+            b.push_str("    reg.register_module(move mod_")
+            b.push_str(it.module)
+            b.push_str(")\n")
+        }
+        b.push_str("    if reg.module_index.get_view_str(\"")
+        b.push_str(it.module)
+        b.push_str("\") is .Some(idx_v) {\n")
+        b.push_str("        reg.modules[idx_v].register_fnid(")
+        b.push_str(format_nid_hex(it.nid))
+        b.push_str("u32, \"")
+        b.push_str(it.name)
+        b.push_str("\", ")
+        b.push_u64(it.handler_id.to_u64())
+        b.push_str("u32, ")
+        b.push_str(if it.ctx_aware { "true" } else { "false" })
+        b.push_str(")\n")
+        b.push_str("    }\n")
+    }
+    b.push_str("}\n")
+    (try b.to_str()).ok() ?? ""
+}

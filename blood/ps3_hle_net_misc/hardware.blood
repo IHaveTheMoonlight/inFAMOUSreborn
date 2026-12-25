@@ -1,0 +1,573 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// PS3 Hardware HLE Runtime (100% pure Blood)
+// Covers: cellCamera (virtual EyeToy2 + RAW8 Bayer pattern),
+//         cellGem (PlayStation Move),
+//         cellUsbd (USB LDD ops, virtual device descriptor & pipe registry)
+// ============================================================================
+
+// --- cellCamera Error Codes (0x801408xx) ---
+pub const CELL_CAMERA_ERROR_NOT_INITIALIZED: i32 = -2146170879
+pub const CELL_CAMERA_ERROR_ALREADY_INITIALIZED: i32 = -2146170878
+pub const CELL_CAMERA_ERROR_INVALID_ARGUMENT: i32 = -2146170877
+pub const CELL_CAMERA_ERROR_NOT_OPEN: i32 = -2146170876
+pub const CELL_CAMERA_ERROR_DEVICE_NOT_FOUND: i32 = -2146170875
+pub const CELL_CAMERA_ERROR_DEVICE_BUSY: i32 = -2146170874
+pub const CELL_CAMERA_ERROR_NOT_STARTED: i32 = -2146170873
+
+pub const CELL_CAMERA_TYPE_UNKNOWN: u32 = 0u32
+pub const CELL_CAMERA_TYPE_EYETOY: u32 = 1u32
+pub const CELL_CAMERA_TYPE_EYETOY2: u32 = 2u32
+pub const CELL_CAMERA_TYPE_USBVIDEO: u32 = 3u32
+
+pub const CAM_BUFFER_GUEST_EA: u32 = 0x03200000u32
+pub const CAM_WIDTH: u32 = 640u32
+pub const CAM_HEIGHT: u32 = 480u32
+pub const CAM_FRAME_BYTES: u32 = 307200u32 // 640 * 480 RAW8
+
+// --- cellGem Error Codes (0x801218xx) ---
+pub const CELL_GEM_ERROR_NOT_INITIALIZED: i32 = -2146297855
+pub const CELL_GEM_ERROR_ALREADY_INITIALIZED: i32 = -2146297854
+pub const CELL_GEM_ERROR_INVALID_ARGUMENT: i32 = -2146297853
+pub const CELL_GEM_ERROR_NOT_CONNECTED: i32 = -2146297852
+pub const CELL_GEM_ERROR_NOT_CALIBRATED: i32 = -2146297851
+pub const CELL_GEM_ERROR_NO_VIDEO: i32 = -2146297850
+
+pub const CELL_GEM_MAX_NUM: u32 = 4u32
+pub const CELL_GEM_STATUS_DISCONNECTED: u32 = 0u32
+pub const CELL_GEM_STATUS_READY: u32 = 1u32
+pub const CELL_GEM_STATUS_CALIBRATING: u32 = 2u32
+
+// --- cellUsbd Error Codes (0x801100xx) ---
+pub const CELL_USBD_ERROR_NOT_INITIALIZED: i32 = -2146369535
+pub const CELL_USBD_ERROR_ALREADY_INITIALIZED: i32 = -2146369534
+pub const CELL_USBD_ERROR_INVALID_ARGUMENT: i32 = -2146369533
+pub const CELL_USBD_ERROR_NO_DEVICE: i32 = -2146369532
+pub const CELL_USBD_ERROR_PIPE_NOT_FOUND: i32 = -2146369531
+pub const CELL_USBD_ERROR_TRANSFER: i32 = -2146369530
+
+pub const CELL_USBD_MAX_LDD: u64 = 8u64
+pub const CELL_USBD_MAX_DEVICES: u64 = 16u64
+pub const CELL_USBD_MAX_PIPES: u64 = 16u64
+
+// ============================================================================
+// Structures
+// ============================================================================
+
+pub struct UsbdLddEntry {
+    pub ops_ea: u32
+    pub name: str
+    pub attach_cb_ea: u32
+    pub detach_cb_ea: u32
+}
+
+@derive(Copy, Eq)
+pub struct UsbdDeviceEntry {
+    pub in_use: bool = false
+    pub device_id: u32 = 0u32
+    pub vendor_id: u16 = 0u16
+    pub product_id: u16 = 0u16
+    pub device_class: u8 = 0u8
+    pub device_subclass: u8 = 0u8
+    pub device_protocol: u8 = 0u8
+}
+
+@derive(Copy, Eq)
+pub struct UsbdPipeEntry {
+    pub in_use: bool = false
+    pub pipe_id: u32 = 0u32
+    pub device_id: u32 = 0u32
+    pub endpoint: u32 = 0u32
+}
+
+pub struct HardwareRuntime {
+    // cellCamera
+    pub cam_initialized: bool
+    pub cam_present: bool
+    pub cam_open: bool
+    pub cam_started: bool
+    pub cam_frame: u32
+    pub cam_buffer_ea: u32
+    pub cam_gain: u32
+    pub cam_notify_cb_ea: u32
+    pub cam_notify_arg_ea: u32
+
+    // cellGem
+    pub gem_initialized: bool
+    pub gem_max_connect: u32
+
+    // cellUsbd
+    pub usbd_initialized: bool
+    pub usbd_ldd: Vec<UsbdLddEntry>
+    pub usbd_devices: Vec<UsbdDeviceEntry>
+    pub usbd_pipes: Vec<UsbdPipeEntry>
+    pub usbd_next_device_id: u32
+    pub usbd_next_pipe_id: u32
+}
+
+pub fn HardwareRuntime.new() -> HardwareRuntime {
+    let devices = Vec.with_capacity<UsbdDeviceEntry>(CELL_USBD_MAX_DEVICES)
+    for _i in 0u64..CELL_USBD_MAX_DEVICES {
+        devices.push(UsbdDeviceEntry {})
+    }
+    let pipes = Vec.with_capacity<UsbdPipeEntry>(CELL_USBD_MAX_PIPES)
+    for _i in 0u64..CELL_USBD_MAX_PIPES {
+        pipes.push(UsbdPipeEntry {})
+    }
+    HardwareRuntime {
+        cam_initialized: false,
+        cam_present: true,
+        cam_open: false,
+        cam_started: false,
+        cam_frame: 0u32,
+        cam_buffer_ea: CAM_BUFFER_GUEST_EA,
+        cam_gain: 128u32,
+        cam_notify_cb_ea: 0u32,
+        cam_notify_arg_ea: 0u32,
+        gem_initialized: false,
+        gem_max_connect: 0u32,
+        usbd_initialized: false,
+        usbd_ldd: [],
+        usbd_devices: devices,
+        usbd_pipes: pipes,
+        usbd_next_device_id: 1u32,
+        usbd_next_pipe_id: 1u32,
+    }
+}
+
+// ============================================================================
+// cellCamera (Virtual PlayStation EyeToy2)
+// ============================================================================
+
+pub fn HardwareRuntime.set_camera_present(mut rt: HardwareRuntime, present: bool) {
+    rt.cam_present = present
+}
+
+pub fn HardwareRuntime.cell_camera_init(mut rt: HardwareRuntime) -> i32 {
+    rt.cam_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_end(mut rt: HardwareRuntime) -> i32 {
+    rt.cam_initialized = false
+    rt.cam_open = false
+    rt.cam_started = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn HardwareRuntime.cell_camera_open_ex(mut rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, _dev_num: i32, info_ea: u32) -> i32 {
+    if info_ea == 0u32 { return CELL_CAMERA_ERROR_INVALID_ARGUMENT }
+    if !rt.cam_present { return CELL_CAMERA_ERROR_DEVICE_NOT_FOUND }
+    // CellCameraInfoEx offsets (32-bit guest ABI):
+    // buffer@12, bytesize@16, width@20, height@24, dev_num@28, guid@32,
+    // read_mode@44, pbuf[0]@48, pbuf[1]@52
+    let _ = vm.map_region(rt.cam_buffer_ea, CAM_FRAME_BYTES, ps3_vm.PROT_RW)
+    vm.write_u32(info_ea + 12u32, rt.cam_buffer_ea)
+    vm.write_u32(info_ea + 16u32, CAM_FRAME_BYTES)
+    vm.write_u32(info_ea + 20u32, CAM_WIDTH)
+    vm.write_u32(info_ea + 24u32, CAM_HEIGHT)
+    vm.write_u32(info_ea + 28u32, 0u32)
+    vm.write_u32(info_ea + 32u32, 0x00EE7031u32)
+    vm.write_u32(info_ea + 44u32, 0u32)
+    vm.write_u32(info_ea + 48u32, rt.cam_buffer_ea)
+    vm.write_u32(info_ea + 52u32, rt.cam_buffer_ea)
+    rt.cam_open = true
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_open(mut rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, dev_num: i32, info_ea: u32) -> i32 {
+    rt.cell_camera_open_ex(mut vm, dev_num, info_ea)
+}
+
+pub fn HardwareRuntime.cell_camera_get_buffer_size(_rt: HardwareRuntime, _dev_num: i32, _info_ea: u32) -> i32 {
+    CAM_FRAME_BYTES.to_i32()
+}
+
+pub fn HardwareRuntime.cell_camera_close(mut rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    rt.cam_open = false
+    rt.cam_started = false
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_reset(_rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_start(mut rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    rt.cam_started = true
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_stop(mut rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    rt.cam_started = false
+    ps3_core.CELL_OK
+}
+
+// Writes animated GRBG RAW8 Bayer gradient + bouncing bright square to GuestVm.
+@overflow(wrap)
+priv fn cam_fill_bayer_frame(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm) {
+    let t = rt.cam_frame
+    let bx = (t * 5u32) % (CAM_WIDTH - 96u32)
+    let by = (t * 3u32) % (CAM_HEIGHT - 96u32)
+    let row = Vec.with_capacity<u8>(CAM_WIDTH.to_u64())
+    for _i in 0u64..CAM_WIDTH.to_u64() {
+        row.push(0u8)
+    }
+    for y in 0u32..CAM_HEIGHT {
+        let even_y = (y & 1u32) == 0u32
+        let g = (y * 255u32) / CAM_HEIGHT
+        let in_box_y = y >= by && y < by + 96u32
+        for x in 0u32..CAM_WIDTH {
+            let r = (x * 255u32) / CAM_WIDTH
+            let b = 255u32 - r
+            let v: u32 = if in_box_y && x >= bx && x < bx + 96u32 {
+                250u32
+            } else if even_y {
+                if (x & 1u32) == 0u32 { g } else { r }
+            } else {
+                if (x & 1u32) == 0u32 { b } else { g }
+            }
+            row[x.to_u64()] = v.to_u8()
+        }
+        vm.write_bytes(rt.cam_buffer_ea + y * CAM_WIDTH, row.view_of())
+    }
+}
+
+pub fn HardwareRuntime.cell_camera_read(mut rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, _dev_num: i32, frame_num_ea: u32, bytes_read_ea: u32) -> i32 {
+    if !rt.cam_started { return CELL_CAMERA_ERROR_NOT_STARTED }
+    rt.cam_frame = rt.cam_frame + 1u32
+    cam_fill_bayer_frame(rt, mut vm)
+    if frame_num_ea != 0u32 { vm.write_u32(frame_num_ea, rt.cam_frame) }
+    if bytes_read_ea != 0u32 { vm.write_u32(bytes_read_ea, CAM_FRAME_BYTES) }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn HardwareRuntime.cell_camera_read_ex(mut rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, _dev_num: i32, info_ea: u32) -> i32 {
+    if !rt.cam_started { return CELL_CAMERA_ERROR_NOT_STARTED }
+    rt.cam_frame = rt.cam_frame + 1u32
+    cam_fill_bayer_frame(rt, mut vm)
+    if info_ea != 0u32 {
+        vm.write_u32(info_ea + 0u32, rt.cam_frame)
+        vm.write_u32(info_ea + 4u32, CAM_FRAME_BYTES)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_is_available(rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    if rt.cam_present { 1 } else { 0 }
+}
+
+pub fn HardwareRuntime.cell_camera_is_attached(rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    if rt.cam_present { 1 } else { 0 }
+}
+
+pub fn HardwareRuntime.cell_camera_is_open(rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    if rt.cam_open { 1 } else { 0 }
+}
+
+pub fn HardwareRuntime.cell_camera_is_started(rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    if rt.cam_started { 1 } else { 0 }
+}
+
+pub fn HardwareRuntime.cell_camera_get_type(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, _dev_num: i32, type_ea: u32) -> i32 {
+    if type_ea == 0u32 { return CELL_CAMERA_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(type_ea, if rt.cam_present { CELL_CAMERA_TYPE_EYETOY2 } else { CELL_CAMERA_TYPE_UNKNOWN })
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_set_attribute(mut rt: HardwareRuntime, _dev_num: i32, _attrib: i32, arg1: u32, _arg2: u32) -> i32 {
+    rt.cam_gain = arg1
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_get_attribute(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, _dev_num: i32, _attrib: i32, arg1_ea: u32, arg2_ea: u32) -> i32 {
+    if arg1_ea != 0u32 { vm.write_u32(arg1_ea, rt.cam_gain) }
+    if arg2_ea != 0u32 { vm.write_u32(arg2_ea, 0u32) }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_set_notify_callback(mut rt: HardwareRuntime, _dev_num: i32, cb_ea: u32, arg_ea: u32) -> i32 {
+    rt.cam_notify_cb_ea = cb_ea
+    rt.cam_notify_arg_ea = arg_ea
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_camera_remove_notify_callback(mut rt: HardwareRuntime, _dev_num: i32) -> i32 {
+    rt.cam_notify_cb_ea = 0u32
+    rt.cam_notify_arg_ea = 0u32
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellGem (PlayStation Move Controller)
+// ============================================================================
+
+@overflow(wrap)
+pub fn HardwareRuntime.cell_gem_init(mut rt: HardwareRuntime, vm: ps3_vm.GuestVm, attr_ea: u32) -> i32 {
+    if rt.gem_initialized { return CELL_GEM_ERROR_ALREADY_INITIALIZED }
+    if attr_ea == 0u32 { return CELL_GEM_ERROR_INVALID_ARGUMENT }
+    // CellGemAttribute (24 bytes): version@0, maxConnect@4, memoryPtr@8, spursAddr@12, spu[8]@16
+    let max_c = vm.read_u32(attr_ea + 4u32)
+    rt.gem_max_connect = if max_c > CELL_GEM_MAX_NUM { CELL_GEM_MAX_NUM } else { max_c }
+    rt.gem_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_end(mut rt: HardwareRuntime) -> i32 {
+    rt.gem_initialized = false
+    rt.gem_max_connect = 0u32
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn HardwareRuntime.cell_gem_get_info(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, info_ea: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    if info_ea == 0u32 { return CELL_GEM_ERROR_INVALID_ARGUMENT }
+    // CellGemInfo (40 bytes): maxConnect@0, nowConnect@4, status[4]@8, port[4]@24
+    vm.memset(info_ea, 0u8, 40u64)
+    vm.write_u32(info_ea + 0u32, rt.gem_max_connect)
+    vm.write_u32(info_ea + 4u32, 0u32)
+    for i in 0u32..CELL_GEM_MAX_NUM {
+        vm.write_u32(info_ea + 8u32 + i * 4u32, CELL_GEM_STATUS_DISCONNECTED)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_get_state(rt: HardwareRuntime, _gem_num: u32, _flag: u32, _ts: u64, state_ea: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    if state_ea == 0u32 { return CELL_GEM_ERROR_INVALID_ARGUMENT }
+    CELL_GEM_ERROR_NOT_CONNECTED
+}
+
+pub fn HardwareRuntime.cell_gem_is_trackable_hue(rt: HardwareRuntime, _hue: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    1
+}
+
+pub fn HardwareRuntime.cell_gem_get_hue(rt: HardwareRuntime, _gem_num: u32, hue_ea: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    if hue_ea == 0u32 { return CELL_GEM_ERROR_INVALID_ARGUMENT }
+    CELL_GEM_ERROR_NOT_CONNECTED
+}
+
+pub fn HardwareRuntime.cell_gem_track_hues(rt: HardwareRuntime, _req_ea: u32, _res_ea: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_calibrate(rt: HardwareRuntime, _gem_num: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    CELL_GEM_ERROR_NOT_CONNECTED
+}
+
+pub fn HardwareRuntime.cell_gem_get_status_flags(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, _gem_num: u32, flags_ea: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    if flags_ea == 0u32 { return CELL_GEM_ERROR_INVALID_ARGUMENT }
+    vm.write_u64(flags_ea, 0u64)
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_update_start(rt: HardwareRuntime, _frame_ea: u32, _ts: u64) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_update_finish(rt: HardwareRuntime) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_reset(rt: HardwareRuntime, _gem_num: u32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_enable_magnetometer(rt: HardwareRuntime, _gem_num: u32, _enable: i32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_gem_enable_camera_pitch_angle_correction(rt: HardwareRuntime, _enable: i32) -> i32 {
+    if !rt.gem_initialized { return CELL_GEM_ERROR_NOT_INITIALIZED }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellUsbd (USB LDD Ops, Device Descriptor & Pipe Registry)
+// ============================================================================
+
+pub fn HardwareRuntime.cell_usbd_init(mut rt: HardwareRuntime) -> i32 {
+    if rt.usbd_initialized { return CELL_USBD_ERROR_ALREADY_INITIALIZED }
+    rt.usbd_ldd.clear()
+    for i in 0u64..CELL_USBD_MAX_DEVICES {
+        rt.usbd_devices[i] = UsbdDeviceEntry {}
+    }
+    for i in 0u64..CELL_USBD_MAX_PIPES {
+        rt.usbd_pipes[i] = UsbdPipeEntry {}
+    }
+    rt.usbd_next_device_id = 1u32
+    rt.usbd_next_pipe_id = 1u32
+    rt.usbd_initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_usbd_end(mut rt: HardwareRuntime) -> i32 {
+    rt.usbd_initialized = false
+    rt.usbd_ldd.clear()
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn HardwareRuntime.cell_usbd_register_ldd(mut rt: HardwareRuntime, vm: ps3_vm.GuestVm, ops_ea: u32) -> i32 {
+    if !rt.usbd_initialized { return CELL_USBD_ERROR_NOT_INITIALIZED }
+    if ops_ea == 0u32 { return CELL_USBD_ERROR_INVALID_ARGUMENT }
+    if rt.usbd_ldd.len() >= CELL_USBD_MAX_LDD { return CELL_USBD_ERROR_INVALID_ARGUMENT }
+    let name_ea = vm.read_u32(ops_ea + 0u32)
+    let attach_cb_ea = vm.read_u32(ops_ea + 4u32)
+    let detach_cb_ea = vm.read_u32(ops_ea + 8u32)
+    let name = if name_ea != 0u32 { vm.read_cstr(name_ea, 64u64) } else { "" }
+    rt.usbd_ldd.push(UsbdLddEntry { ops_ea, name, attach_cb_ea, detach_cb_ea })
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_usbd_unregister_ldd(mut rt: HardwareRuntime, ops_ea: u32) -> i32 {
+    if !rt.usbd_initialized { return CELL_USBD_ERROR_NOT_INITIALIZED }
+    let next = Vec.with_capacity<UsbdLddEntry>(rt.usbd_ldd.len())
+    for i in 0u64..rt.usbd_ldd.len() {
+        if rt.usbd_ldd[i].ops_ea != ops_ea {
+            let e = UsbdLddEntry {
+                ops_ea: rt.usbd_ldd[i].ops_ea,
+                name: rt.usbd_ldd[i].name.clone(),
+                attach_cb_ea: rt.usbd_ldd[i].attach_cb_ea,
+                detach_cb_ea: rt.usbd_ldd[i].detach_cb_ea,
+            }
+            next.push(move e)
+        }
+    }
+    rt.usbd_ldd = move next
+    ps3_core.CELL_OK
+}
+
+// Host helper to attach a virtual USB device descriptor for testing/peripherals.
+pub fn HardwareRuntime.usbd_attach_device(mut rt: HardwareRuntime, vendor_id: u16, product_id: u16, device_class: u8, device_subclass: u8, device_protocol: u8) -> Result<u32, i32> {
+    if !rt.usbd_initialized { return .Err(CELL_USBD_ERROR_NOT_INITIALIZED) }
+    for i in 0u64..CELL_USBD_MAX_DEVICES {
+        if !rt.usbd_devices[i].in_use {
+            let dev_id = rt.usbd_next_device_id
+            rt.usbd_next_device_id = rt.usbd_next_device_id + 1u32
+            rt.usbd_devices[i] = UsbdDeviceEntry {
+                in_use: true,
+                device_id: dev_id,
+                vendor_id,
+                product_id,
+                device_class,
+                device_subclass,
+                device_protocol,
+            }
+            return .Ok(dev_id)
+        }
+    }
+    .Err(CELL_USBD_ERROR_NO_DEVICE)
+}
+
+pub fn HardwareRuntime.usbd_detach_device(mut rt: HardwareRuntime, device_id: u32) -> i32 {
+    for i in 0u64..CELL_USBD_MAX_DEVICES {
+        if rt.usbd_devices[i].in_use && rt.usbd_devices[i].device_id == device_id {
+            rt.usbd_devices[i] = UsbdDeviceEntry {}
+            for p in 0u64..CELL_USBD_MAX_PIPES {
+                if rt.usbd_pipes[p].in_use && rt.usbd_pipes[p].device_id == device_id {
+                    rt.usbd_pipes[p] = UsbdPipeEntry {}
+                }
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_USBD_ERROR_NO_DEVICE
+}
+
+priv fn usbd_has_device(rt: HardwareRuntime, device_id: u32) -> bool {
+    for i in 0u64..CELL_USBD_MAX_DEVICES {
+        if rt.usbd_devices[i].in_use && rt.usbd_devices[i].device_id == device_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn usbd_has_pipe(rt: HardwareRuntime, pipe_id: u32) -> bool {
+    for i in 0u64..CELL_USBD_MAX_PIPES {
+        if rt.usbd_pipes[i].in_use && rt.usbd_pipes[i].pipe_id == pipe_id {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn HardwareRuntime.cell_usbd_get_device_list(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, list_ea: u32, max_devices: u32, num_devices_ea: u32) -> i32 {
+    if !rt.usbd_initialized { return CELL_USBD_ERROR_NOT_INITIALIZED }
+    if num_devices_ea == 0u32 { return CELL_USBD_ERROR_INVALID_ARGUMENT }
+    let written: u32 = 0u32
+    for i in 0u64..CELL_USBD_MAX_DEVICES {
+        if rt.usbd_devices[i].in_use {
+            if list_ea != 0u32 && written < max_devices {
+                // CellUsbdDeviceInfo (12 bytes): devId@0, vid@4, pid@6, cls@8, sub@9, proto@10, rsv@11
+                let ea = list_ea + written * 12u32
+                vm.write_u32(ea + 0u32, rt.usbd_devices[i].device_id)
+                vm.write_u16(ea + 4u32, rt.usbd_devices[i].vendor_id)
+                vm.write_u16(ea + 6u32, rt.usbd_devices[i].product_id)
+                vm.write_u8(ea + 8u32, rt.usbd_devices[i].device_class)
+                vm.write_u8(ea + 9u32, rt.usbd_devices[i].device_subclass)
+                vm.write_u8(ea + 10u32, rt.usbd_devices[i].device_protocol)
+                vm.write_u8(ea + 11u32, 0u8)
+            }
+            written = written + 1u32
+            if list_ea != 0u32 && written >= max_devices {
+                break
+            }
+        }
+    }
+    vm.write_u32(num_devices_ea, written)
+    ps3_core.CELL_OK
+}
+
+pub fn HardwareRuntime.cell_usbd_open_pipe(mut rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, device_id: u32, endpoint: u32, pipe_id_ea: u32) -> i32 {
+    if !rt.usbd_initialized { return CELL_USBD_ERROR_NOT_INITIALIZED }
+    if !usbd_has_device(rt, device_id) { return CELL_USBD_ERROR_NO_DEVICE }
+    if pipe_id_ea == 0u32 { return CELL_USBD_ERROR_INVALID_ARGUMENT }
+    for i in 0u64..CELL_USBD_MAX_PIPES {
+        if !rt.usbd_pipes[i].in_use {
+            let pid = rt.usbd_next_pipe_id
+            rt.usbd_next_pipe_id = rt.usbd_next_pipe_id + 1u32
+            rt.usbd_pipes[i] = UsbdPipeEntry { in_use: true, pipe_id: pid, device_id, endpoint }
+            vm.write_u32(pipe_id_ea, pid)
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_USBD_ERROR_PIPE_NOT_FOUND
+}
+
+pub fn HardwareRuntime.cell_usbd_close_pipe(mut rt: HardwareRuntime, pipe_id: u32) -> i32 {
+    for i in 0u64..CELL_USBD_MAX_PIPES {
+        if rt.usbd_pipes[i].in_use && rt.usbd_pipes[i].pipe_id == pipe_id {
+            rt.usbd_pipes[i] = UsbdPipeEntry {}
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_USBD_ERROR_PIPE_NOT_FOUND
+}
+
+pub fn HardwareRuntime.cell_usbd_bulk_transfer(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, pipe_id: u32, _data_ea: u32, _length: u32, transferred_ea: u32) -> i32 {
+    if !usbd_has_pipe(rt, pipe_id) { return CELL_USBD_ERROR_PIPE_NOT_FOUND }
+    if transferred_ea != 0u32 { vm.write_u32(transferred_ea, 0u32) }
+    CELL_USBD_ERROR_TRANSFER
+}
+
+pub fn HardwareRuntime.cell_usbd_control_transfer(rt: HardwareRuntime, mut vm: ps3_vm.GuestVm, pipe_id: u32, _req_type: u8, _req: u8, _val: u16, _idx: u16, _data_ea: u32, _length: u32, transferred_ea: u32) -> i32 {
+    if !usbd_has_pipe(rt, pipe_id) { return CELL_USBD_ERROR_PIPE_NOT_FOUND }
+    if transferred_ea != 0u32 { vm.write_u32(transferred_ea, 0u32) }
+    CELL_USBD_ERROR_TRANSFER
+}

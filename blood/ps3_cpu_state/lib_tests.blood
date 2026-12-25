@@ -1,0 +1,25 @@
+namespace ps3_cpu_state
+
+test "PPU context CR, XER, stack and ABI helpers" {
+    let ctx = PpuContext.new()
+    ctx.set_stack(0xD0000000u64, 0x00100000u64)
+    assert ctx.gpr[1] == 0xD00FFFD0u64
+    ctx.cr_set_s64(0u32, -5i64, 10i64)
+    assert ctx.cr_get(0u32) == PPU_CR_LT
+    ctx.xer_set_ov(true)
+    ctx.cr_set_u64(2u32, 100u64, 100u64)
+    assert ctx.cr_get(2u32) == (PPU_CR_EQ | PPU_CR_SO)
+    ctx.set_ret_i32(ps3_core.CELL_EINVAL)
+    assert ctx.gpr[3].to_i32() == ps3_core.CELL_EINVAL
+}
+
+test "SPU context local store and channels" {
+    let spu = SpuContext.new(0u32)
+    let v = ps3_core.U128.from_u32s(1u32, 2u32, 3u32, 4u32)
+    spu.ls_write128(0x1004u32, v)
+    assert spu.ls_read128(0x1000u32) == v
+    assert spu.ch_in_mbox.push(0xCAFEBABEu32)
+    assert spu.ch_in_mbox.count == 1u32
+    assert spu.ch_in_mbox.pop() is .Some(0xCAFEBABEu32)
+    assert spu.ch_in_mbox.pop() is .None
+}

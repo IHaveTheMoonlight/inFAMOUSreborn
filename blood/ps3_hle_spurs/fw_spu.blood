@@ -1,0 +1,519 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Firmware SPU Workload Registry & Pure-Blood Dispatch Descriptors
+// Ports the interface surface of ps3recomp/fw_spu/ (spu_at3dec, spu_libsre,
+// cri_job_lifted, and cellSpurs.c's native FIOS zlib decompress job hook).
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum FwSpuKind {
+    At3Dec
+    AtxDec
+    Atrac3Plus
+    Atrac3Multi
+    LibAdec
+    LibSreKernel
+    LibSrePolicy
+    LibSreTasksetPolicy
+    CriJob
+    FiosZlib
+    Custom
+}
+
+pub struct FwSpuWorkloadDesc {
+    pub id: u32
+    pub kind: FwSpuKind
+    pub name: str
+    pub prx_name: str
+    pub entry_ls_addr: u32
+    pub syscall_ls_addr: u32
+    pub min_size: u32
+    pub max_size: u32
+    pub fingerprint_fnv64: u64
+    pub func_count: u32
+    pub active: bool
+    pub dispatch_count: u64
+}
+
+@derive(Copy, Eq)
+pub struct FwSpuDispatchRequest {
+    pub job_ea: u32
+    pub size_desc: u32
+    pub binary_ea: u32
+    pub binary_size: u32
+    pub work_area_ea: u32
+    pub spu_num: u32
+    pub dma_tag_id: u32
+    pub taskset_ea: u32
+    pub task_id: u32
+}
+
+@derive(Copy, Eq)
+pub struct FwSpuDispatchResult {
+    pub status: i32
+    pub workload_id: u32
+    pub kind: FwSpuKind
+    pub entry_ls_addr: u32
+    pub mbox_out: u32
+    pub mbox_intr: u32
+    pub bytes_processed: u32
+}
+
+// ATRAC3 decoder job hook parameters (big-endian guest descriptor)
+@derive(Copy, Eq)
+pub struct FwSpuAt3JobParams {
+    pub src_ea: u32
+    pub dst_ea: u32
+    pub src_size: u32
+    pub channels: u32
+    pub sample_rate: u32
+    pub frame_samples: u32
+    pub status_ea: u32
+}
+
+// CRI middleware SPU job dispatch descriptor (big-endian guest descriptor)
+@derive(Copy, Eq)
+pub struct FwSpuCriJobParams {
+    pub cmd_id: u32
+    pub io_in_ea: u32
+    pub io_out_ea: u32
+    pub io_size: u32
+    pub work_ea: u32
+    pub status_ea: u32
+}
+
+// Default SPU JobContext2 staging base in LS (used by jm2 / jobchain dispatch)
+pub const FW_SPU_JOB_CTX_LS_ADDR: u32 = 0x0400u32
+pub const FW_SPU_JOB_DESC_LS_ADDR: u32 = 0x0500u32
+
+// Parse an ATRAC3 decoder job descriptor from guest RAM
+pub fn parse_at3_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuAt3JobParams {
+    FwSpuAt3JobParams {
+        src_ea: vm.read_u32(param_ea + 0x00u32),
+        dst_ea: vm.read_u32(param_ea + 0x04u32),
+        src_size: vm.read_u32(param_ea + 0x08u32),
+        channels: vm.read_u32(param_ea + 0x0Cu32),
+        sample_rate: vm.read_u32(param_ea + 0x10u32),
+        frame_samples: vm.read_u32(param_ea + 0x14u32),
+        status_ea: vm.read_u32(param_ea + 0x18u32),
+    }
+}
+
+// Parse a CRI middleware job descriptor from guest RAM
+pub fn parse_cri_job_params(vm: ps3_vm.GuestVm, param_ea: u32) -> FwSpuCriJobParams {
+    FwSpuCriJobParams {
+        cmd_id: vm.read_u32(param_ea + 0x00u32),
+        io_in_ea: vm.read_u32(param_ea + 0x04u32),
+        io_out_ea: vm.read_u32(param_ea + 0x08u32),
+        io_size: vm.read_u32(param_ea + 0x0Cu32),
+        work_ea: vm.read_u32(param_ea + 0x10u32),
+        status_ea: vm.read_u32(param_ea + 0x14u32),
+    }
+}
+
+// Pure-Blood FIOS zlib/raw-deflate job handler (ports fios_hle_try in cellSpurs.c):
+// Request (32 B BE at req_ea):
+//   w0 src (raw deflate stream; optional 0x78 xx zlib header at src-2)
+//   w1 dst (guest RAM output buffer)
+//   w2 compressed_size
+//   w3 bytes_to_write
+//   w4 status_record (busy word at w4 & ~3: cleared to 0 when done)
+//   w5 event_flag_ea
+//   w6 = (ef_bits << 16) | skip_offset into decompressed block
+@overflow(wrap)
+pub fn dispatch_fios_zlib(
+    mut spurs_rt: SpursRuntime,
+    mut vm: ps3_vm.GuestVm,
+    req_ea: u32,
+) -> Result<u32, i32> {
+    if req_ea == 0u32 { return .Err(CELL_SPURS_TASK_ERROR_NULL_POINTER) }
+    let src = vm.read_u32(req_ea + 0x00u32)
+    let dst = vm.read_u32(req_ea + 0x04u32)
+    let csz = vm.read_u32(req_ea + 0x08u32)
+    let n = vm.read_u32(req_ea + 0x0Cu32)
+    let st = vm.read_u32(req_ea + 0x10u32)
+    let ef = vm.read_u32(req_ea + 0x14u32)
+    let w6 = vm.read_u32(req_ea + 0x18u32)
+    let bits = (w6 >> 16u32).to_u16()
+    let skip = (w6 & 0xFFFFu32).to_u64()
+
+    if src == 0u32 || dst == 0u32 || csz == 0u32 || n == 0u32 || st == 0u32 || ef == 0u32 || bits == 0u16 {
+        return .Err(CELL_SPURS_TASK_ERROR_INVAL)
+    }
+    if csz > 0x20000u32 || skip + n.to_u64() > 0x10000u64 {
+        return .Err(CELL_SPURS_TASK_ERROR_INVAL)
+    }
+
+    let compressed = vm.read_bytes(src, csz.to_u64())
+    let inflated_res = try std.compress.deflate.inflate_raw(compressed.view_of(), 0x10000u64)
+    let .Ok(decoded) = inflated_res else {
+        return .Err(CELL_SPURS_TASK_ERROR_FAULT)
+    }
+    if decoded.len() < skip + n.to_u64() {
+        return .Err(CELL_SPURS_TASK_ERROR_FAULT)
+    }
+    let slice = decoded.view_of()[skip..(skip + n.to_u64())]
+    vm.write_bytes(dst, slice)
+    vm.write_u32(st & 0xFFFFFFFCu32, 0u32)
+    let _ = spurs_rt.event_flag_set(mut vm, ef, bits)
+    .Ok(n)
+}
+
+// ----------------------------------------------------------------------------
+// Firmware SPU Workload Registry
+// ----------------------------------------------------------------------------
+pub struct FwSpuRegistry {
+    pub descriptors: Vec<FwSpuWorkloadDesc>
+    pub next_id: u32
+}
+
+pub fn FwSpuRegistry.register(mut reg: FwSpuRegistry, move desc: FwSpuWorkloadDesc) -> u32 {
+    let id = reg.next_id
+    reg.next_id = reg.next_id + 1u32
+    reg.descriptors.push(FwSpuWorkloadDesc { id, active: true, ..desc })
+    id
+}
+
+pub fn FwSpuRegistry.new() -> FwSpuRegistry {
+    let reg = FwSpuRegistry {
+        descriptors: [],
+        next_id: 1u32,
+    }
+    // Pre-register firmware SPU workloads matching ps3recomp/fw_spu/
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .At3Dec,
+        name: "spu_at3dec",
+        prx_name: "libat3dec.prx",
+        entry_ls_addr: 0x0000u32,
+        syscall_ls_addr: 0u32,
+        min_size: 4096u32,
+        max_size: 131072u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 39u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .AtxDec,
+        name: "spu_atxdec",
+        prx_name: "libatxdec.prx",
+        entry_ls_addr: 0x0000u32,
+        syscall_ls_addr: 0u32,
+        min_size: 8192u32,
+        max_size: 262144u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 0u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .Atrac3Plus,
+        name: "spu_atrac3plus",
+        prx_name: "libatrac3plus.prx",
+        entry_ls_addr: 0x0000u32,
+        syscall_ls_addr: 0u32,
+        min_size: 4096u32,
+        max_size: 65536u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 0u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .Atrac3Multi,
+        name: "spu_atrac3multi",
+        prx_name: "libatrac3multi.prx",
+        entry_ls_addr: 0x0000u32,
+        syscall_ls_addr: 0u32,
+        min_size: 4096u32,
+        max_size: 65536u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 0u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .LibAdec,
+        name: "spu_libadec",
+        prx_name: "libadec.prx",
+        entry_ls_addr: 0x0000u32,
+        syscall_ls_addr: 0u32,
+        min_size: 8192u32,
+        max_size: 131072u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 0u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .LibSreKernel,
+        name: "libsre_kernel",
+        prx_name: "libsre.prx",
+        entry_ls_addr: 0x0290u32,
+        syscall_ls_addr: 0u32,
+        min_size: 1024u32,
+        max_size: 16384u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 11u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .LibSrePolicy,
+        name: "libsre_policy_a00",
+        prx_name: "libsre.prx",
+        entry_ls_addr: 0x0B90u32,
+        syscall_ls_addr: 0u32,
+        min_size: 1024u32,
+        max_size: 16384u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 10u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .LibSreTasksetPolicy,
+        name: "libsre_taskset_policy",
+        prx_name: "libsre.prx",
+        entry_ls_addr: CELL_SPURS_TASKSET_PM_ENTRY_ADDR,
+        syscall_ls_addr: CELL_SPURS_TASKSET_PM_SYSCALL_ADDR,
+        min_size: 2048u32,
+        max_size: 32768u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 110u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .CriJob,
+        name: "cri_job_lifted",
+        prx_name: "cri_job.elf",
+        entry_ls_addr: 0x0000u32,
+        syscall_ls_addr: 0u32,
+        min_size: 16384u32,
+        max_size: 196608u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 171u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    let _ = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .FiosZlib,
+        name: "fios_zlib",
+        prx_name: "builtin_deflate",
+        entry_ls_addr: 0x0000u32,
+        syscall_ls_addr: 0u32,
+        min_size: 0u32,
+        max_size: 131072u32,
+        fingerprint_fnv64: 0u64,
+        func_count: 1u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    reg
+}
+
+pub fn FwSpuRegistry.find_index_by_name(reg: FwSpuRegistry, name: str) -> i32 {
+    for i in 0u64..reg.descriptors.len() {
+        if reg.descriptors[i].active && reg.descriptors[i].name == name {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn FwSpuRegistry.find_index_by_kind(reg: FwSpuRegistry, kind: FwSpuKind) -> i32 {
+    for i in 0u64..reg.descriptors.len() {
+        if reg.descriptors[i].active && reg.descriptors[i].kind == kind {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn FwSpuRegistry.find_index_by_fingerprint(reg: FwSpuRegistry, fp: u64) -> i32 {
+    if fp == 0u64 { return -1i32 }
+    for i in 0u64..reg.descriptors.len() {
+        if reg.descriptors[i].active && reg.descriptors[i].fingerprint_fnv64 == fp {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn FwSpuRegistry.find_index_by_id(reg: FwSpuRegistry, id: u32) -> i32 {
+    for i in 0u64..reg.descriptors.len() {
+        if reg.descriptors[i].active && reg.descriptors[i].id == id {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+pub fn FwSpuRegistry.match_guest_binary(
+    reg: FwSpuRegistry,
+    vm: ps3_vm.GuestVm,
+    binary_ea: u32,
+    binary_size: u32,
+) -> i32 {
+    if binary_ea == 0u32 || binary_size == 0u32 { return -1i32 }
+    let bytes = vm.read_bytes(binary_ea, binary_size.to_u64())
+    let fp = ps3_core.fnv1a_64(bytes.view_of())
+    reg.find_index_by_fingerprint(fp)
+}
+
+// Stage a firmware SPU job or policy module into SPU Local Store and execute
+// any pure-Blood descriptor hook (AT3 / CRI / libsre / FIOS zlib).
+@overflow(wrap)
+pub fn FwSpuRegistry.dispatch(
+    mut reg: FwSpuRegistry,
+    mut spu: ps3_cpu_state.SpuContext,
+    mut vm: ps3_vm.GuestVm,
+    mut spurs_rt: SpursRuntime,
+    workload_id: u32,
+    req: FwSpuDispatchRequest,
+) -> FwSpuDispatchResult {
+    let idx = reg.find_index_by_id(workload_id)
+    if idx < 0i32 {
+        return FwSpuDispatchResult {
+            status: CELL_SPURS_CORE_ERROR_SRCH,
+            workload_id,
+            kind: .Custom,
+            entry_ls_addr: 0u32,
+            mbox_out: 0u32,
+            mbox_intr: 0u32,
+            bytes_processed: 0u32,
+        }
+    }
+    let di = idx.to_u64()
+    let kind = reg.descriptors[di].kind
+    let entry_ls = reg.descriptors[di].entry_ls_addr
+    reg.descriptors[di].dispatch_count = reg.descriptors[di].dispatch_count + 1u64
+
+    // Stage job descriptor and CellSpursJobContext2 pointer into SPU registers
+    spu.pc = entry_ls
+    spu.status = ps3_cpu_state.SPU_STATUS_RUNNING
+    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x00u32, req.spu_num)
+    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x04u32, req.dma_tag_id)
+    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x08u32, req.job_ea)
+    spu.ls_write_u32(FW_SPU_JOB_CTX_LS_ADDR + 0x0Cu32, req.work_area_ea)
+    if req.job_ea != 0u32 && req.size_desc > 0u32 {
+        let copy_len = if req.size_desc <= JOB256_SIZE { req.size_desc } else { JOB256_SIZE }
+        let o: u32 = 0u32
+        while o < copy_len {
+            spu.ls[(FW_SPU_JOB_DESC_LS_ADDR + o).to_u64()] = vm.read_u8(req.job_ea + o)
+            o = o + 1u32
+        }
+    }
+    // jm2 job ABI: r3 = CellSpursJobContext2* (LS), r4 = JobDescriptor* (LS)
+    spu.gpr[3] = ps3_core.U128.from_u32s(FW_SPU_JOB_CTX_LS_ADDR, 0u32, 0u32, 0u32)
+    spu.gpr[4] = ps3_core.U128.from_u32s(FW_SPU_JOB_DESC_LS_ADDR, 0u32, 0u32, 0u32)
+
+    match kind {
+        .LibSreTasksetPolicy => {
+            if req.taskset_ea != 0u32 {
+                let _ = spurs_pm_build_context(
+                    mut spu,
+                    vm,
+                    req.taskset_ea,
+                    req.task_id,
+                    req.spu_num,
+                    req.dma_tag_id,
+                )
+            }
+            FwSpuDispatchResult {
+                status: ps3_core.CELL_OK,
+                workload_id,
+                kind,
+                entry_ls_addr: entry_ls,
+                mbox_out: 0u32,
+                mbox_intr: 0u32,
+                bytes_processed: req.size_desc,
+            }
+        },
+        .At3Dec => {
+            let processed: u32 = 0u32
+            if req.work_area_ea != 0u32 {
+                let p = parse_at3_job_params(vm, req.work_area_ea)
+                processed = p.src_size
+                if p.status_ea != 0u32 {
+                    vm.write_u32(p.status_ea, 0u32)
+                }
+            }
+            let _ = spu.ch_out_mbox.push(processed)
+            FwSpuDispatchResult {
+                status: ps3_core.CELL_OK,
+                workload_id,
+                kind,
+                entry_ls_addr: entry_ls,
+                mbox_out: processed,
+                mbox_intr: 0u32,
+                bytes_processed: processed,
+            }
+        },
+        .CriJob => {
+            let mbox: u32 = 0u32
+            let processed: u32 = 0u32
+            if req.work_area_ea != 0u32 {
+                let p = parse_cri_job_params(vm, req.work_area_ea)
+                mbox = p.cmd_id
+                processed = p.io_size
+                if p.status_ea != 0u32 {
+                    vm.write_u32(p.status_ea, 0u32)
+                }
+            }
+            let _ = spu.ch_out_mbox.push(mbox)
+            FwSpuDispatchResult {
+                status: ps3_core.CELL_OK,
+                workload_id,
+                kind,
+                entry_ls_addr: entry_ls,
+                mbox_out: mbox,
+                mbox_intr: 0u32,
+                bytes_processed: processed,
+            }
+        },
+        .FiosZlib => {
+            match dispatch_fios_zlib(mut spurs_rt, mut vm, req.work_area_ea) {
+                .Ok(written) => FwSpuDispatchResult {
+                    status: ps3_core.CELL_OK,
+                    workload_id,
+                    kind,
+                    entry_ls_addr: entry_ls,
+                    mbox_out: written,
+                    mbox_intr: 0u32,
+                    bytes_processed: written,
+                },
+                .Err(e) => FwSpuDispatchResult {
+                    status: e,
+                    workload_id,
+                    kind,
+                    entry_ls_addr: entry_ls,
+                    mbox_out: 0u32,
+                    mbox_intr: 0u32,
+                    bytes_processed: 0u32,
+                },
+            }
+        },
+        _ => FwSpuDispatchResult {
+            status: ps3_core.CELL_OK,
+            workload_id,
+            kind,
+            entry_ls_addr: entry_ls,
+            mbox_out: 0u32,
+            mbox_intr: 0u32,
+            bytes_processed: req.size_desc,
+        },
+    }
+}

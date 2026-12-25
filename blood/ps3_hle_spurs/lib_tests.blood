@@ -1,0 +1,1072 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Comprehensive Tests for ps3_hle_spurs
+// ============================================================================
+
+test "error codes match ps3_core module_error" {
+    assert CELL_SPURS_CORE_ERROR_AGAIN == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SPURS, 0x01u32)
+    assert CELL_SPURS_CORE_ERROR_INVAL == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SPURS, 0x02u32)
+    assert CELL_SPURS_CORE_ERROR_NULL_POINTER == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SPURS, 0x11u32)
+    assert CELL_SPURS_TASK_ERROR_AGAIN == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SPURS, 0x21u32)
+    assert CELL_SPURS_TASK_ERROR_BUSY == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SPURS, 0x2Au32)
+    assert CELL_SPURS_TASK_ERROR_ALIGN == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SPURS, 0x30u32)
+    assert CELL_FIBER_ERROR_AGAIN == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_FIBER, 0x01u32)
+    assert CELL_FIBER_ERROR_NULL_POINTER == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_FIBER, 0x0Au32)
+    assert CELL_SPURS_JQ_ERROR_QUEUE_FULL == ps3_core.module_error(CELL_ERROR_BASE_SPURS_JQ, 0x07u32)
+    assert CELL_DAISY_ERROR_QUEUE_EMPTY == ps3_core.module_error(CELL_ERROR_BASE_DAISY, 0x06u32)
+    assert CELL_SYNC_ERROR_BUSY == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SYNC, 0x0Au32)
+    assert CELL_SYNC_ERROR_OVERFLOW == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SYNC, 0x12u32)
+    assert CELL_SYNC2_ERROR_TIMEDOUT == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SYNC, 0x52u32)
+    assert CELL_SYNC2_ERROR_EMPTY == ps3_core.module_error(ps3_core.CELL_ERROR_BASE_SYNC, 0x55u32)
+    assert package_ready()
+}
+
+test "spurs init attribute workloads readycount eventqueue finalize" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = SpursRuntime.new()
+    let spurs_ea = vm.alloc_main(SPURS_INST_SIZE, 128u32)
+    let attr_ea = vm.alloc_main(0x100u32, 128u32)
+    let prefix_ea = vm.alloc_main(0x40u32, 16u32)
+    let out_ea = vm.alloc_main(0x100u32, 16u32)
+    let prio_ea = vm.alloc_main(0x20u32, 16u32)
+    let info_ea = vm.alloc_main(0x80u32, 16u32)
+    let wkattr_ea = vm.alloc_main(0x80u32, 16u32)
+
+    vm.write_cstr(prefix_ea, "inFAMOUS")
+    assert spurs_attribute_initialize(mut vm, attr_ea, 5i32, 250i32, 1001i32, 1u8) == ps3_core.CELL_OK
+    assert spurs_attribute_set_name_prefix(mut vm, attr_ea, prefix_ea, 8u32) == ps3_core.CELL_OK
+    assert spurs_attribute_set_spu_thread_group_type(mut vm, attr_ea, 1i32) == ps3_core.CELL_OK
+    assert spurs_attribute_enable_spu_printf_if_available(mut vm, attr_ea) == ps3_core.CELL_OK
+    assert rt.cell_spurs_initialize_with_attribute(mut vm, spurs_ea, attr_ea) == ps3_core.CELL_OK
+
+    // Check real BE guest instance fields
+    assert vm.read_u8(spurs_ea + SPURS_NSPUS) == 5u8
+    assert vm.read_u64(spurs_ea + SPURS_WKL_FLAG) == 0xFFFFFFFFFFFFFFFFu64
+    assert rt.get_num_spu_thread(mut vm, spurs_ea, out_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea) == 5u32
+
+    // Attach Lv2 event queue, push, pop, detach
+    let port_ea = out_ea + 4u32
+    assert rt.attach_lv2_event_queue(mut vm, spurs_ea, 77u32, port_ea, true) == ps3_core.CELL_OK
+    let port = vm.read_u8(port_ea)
+    assert rt.push_event(spurs_ea, 0x11u64, 0x22u64, 0x33u64) == 1u32
+    let .Some(ev) = rt.pop_event(77u32) else { assert false }
+    assert ev.data1 == 0x11u64
+    assert ev.data2 == 0x22u64
+    assert ev.data3 == 0x33u64
+    assert rt.pop_event(77u32) is .None
+
+    // Add workload via attribute
+    for i in 0u32..8u32 {
+        vm.write_u8(prio_ea + i, (i + 1u32).to_u8())
+    }
+    assert spurs_workload_attribute_initialize(
+        mut vm, wkattr_ea, 1u32, 0x250000u32, 0x00100000u32, 4096u32, 0x00200000u64, prio_ea, 1u32, 4u32
+    ) == ps3_core.CELL_OK
+    let wid_ea = out_ea + 8u32
+    assert rt.add_workload_with_attribute(mut vm, spurs_ea, wid_ea, wkattr_ea) == ps3_core.CELL_OK
+    let wid = vm.read_u32(wid_ea)
+    assert wid == 0u32
+    assert vm.read_u8(spurs_ea + SPURS_WKL_STATE1 + wid) == WKL_ST_RUNNABLE
+
+    // ReadyCount store / add / swap / CAS
+    assert rt.ready_count_store(mut vm, spurs_ea, wid, 3u32) == ps3_core.CELL_OK
+    assert vm.read_u8(spurs_ea + SPURS_WKL_READY1 + wid) == 3u8
+    assert rt.ready_count_add(mut vm, spurs_ea, wid, 2i32) == ps3_core.CELL_OK
+    assert vm.read_u8(spurs_ea + SPURS_WKL_READY1 + wid) == 5u8
+    let old_ea = out_ea + 12u32
+    assert rt.ready_count_swap(mut vm, spurs_ea, wid, old_ea, 7u32) == ps3_core.CELL_OK
+    assert vm.read_u32(old_ea) == 5u32
+    assert rt.ready_count_compare_and_swap(mut vm, spurs_ea, wid, old_ea, 99u32, 1u32) == ps3_core.CELL_OK
+    assert vm.read_u32(old_ea) == 7u32
+    assert vm.read_u8(spurs_ea + SPURS_WKL_READY1 + wid) == 7u8
+    assert rt.ready_count_compare_and_swap(mut vm, spurs_ea, wid, old_ea, 7u32, 2u32) == ps3_core.CELL_OK
+    assert vm.read_u8(spurs_ea + SPURS_WKL_READY1 + wid) == 2u8
+
+    // SetPriorities + GetInfo + GetWorkloadInfo + WakeUp
+    vm.write_u8(prio_ea + 0u32, 9u8)
+    assert rt.set_priorities(mut vm, spurs_ea, wid, prio_ea) == ps3_core.CELL_OK
+    assert rt.set_max_contention(mut vm, spurs_ea, wid, 3u32) == ps3_core.CELL_OK
+    SpursRuntime.set_workload_signal(mut vm, spurs_ea, wid)
+    assert rt.wake_up(mut vm, spurs_ea) == ps3_core.CELL_OK
+    assert rt.wakeup_count == 1u64
+    assert rt.get_info(mut vm, spurs_ea, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(info_ea) == 5u32
+    assert vm.read_u32(info_ea + 4u32) == 1u32
+    assert rt.get_workload_info(mut vm, spurs_ea, wid, info_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(info_ea + 0x00u32) == 0x00200000u64
+    assert vm.read_u8(info_ea + 0x08u32) == 9u8
+    assert vm.read_u8(info_ea + 0x22u32) == 3u8
+    assert vm.read_u8(info_ea + 0x23u32) == 2u8
+    assert vm.read_u8(info_ea + 0x25u32) == 1u8
+
+    // Strict lifecycle remove requires shutdown + wait
+    rt.strict_lifecycle = true
+    assert rt.remove_workload(mut vm, spurs_ea, wid) == SPURS_PM_ERR_STAT
+    assert rt.shutdown_workload(mut vm, spurs_ea, wid) == ps3_core.CELL_OK
+    assert rt.wait_for_workload_shutdown(mut vm, spurs_ea, wid) == ps3_core.CELL_OK
+    assert vm.read_u8(spurs_ea + SPURS_WKL_STATE1 + wid) == WKL_ST_REMOVABLE
+    assert rt.remove_workload(mut vm, spurs_ea, wid) == ps3_core.CELL_OK
+    assert vm.read_u8(spurs_ea + SPURS_WKL_STATE1 + wid) == WKL_ST_NONE
+
+    // Finalize cancels attached queue
+    assert rt.cell_spurs_finalize(mut vm, spurs_ea) == ps3_core.CELL_OK
+    assert rt.is_queue_canceled(77u32)
+    assert rt.detach_lv2_event_queue(spurs_ea, port) == ps3_core.CELL_OK
+}
+
+test "spurs event flag auto manual or and spu wait slots" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = SpursRuntime.new()
+    let flag_ea = vm.alloc_main(0x100u32, 128u32)
+    let bits_ea = vm.alloc_main(0x20u32, 16u32)
+    let taskset_ea = 0x02100000u32
+
+    // Alignment error check
+    assert rt.event_flag_initialize(mut vm, taskset_ea, flag_ea + 4u32, CELL_SPURS_EVENT_FLAG_CLEAR_AUTO, CELL_SPURS_EVENT_FLAG_ANY2ANY) == CELL_SPURS_TASK_ERROR_ALIGN
+    assert rt.event_flag_initialize(mut vm, taskset_ea, flag_ea, CELL_SPURS_EVENT_FLAG_CLEAR_AUTO, CELL_SPURS_EVENT_FLAG_PPU2SPU) == ps3_core.CELL_OK
+    assert rt.event_flag_attach_lv2_event_queue(mut vm, flag_ea, 55u32, 3u32) == ps3_core.CELL_OK
+    assert event_flag_get_direction(mut vm, flag_ea, bits_ea + 8u32) == ps3_core.CELL_OK
+    assert vm.read_u32(bits_ea + 8u32) == CELL_SPURS_EVENT_FLAG_PPU2SPU
+
+    // Register SPU waiter slot 0 expecting AND(0x0003) for task 7
+    let .Ok(slot0) = rt.event_flag_register_spu_wait(mut vm, flag_ea, 7u32, 2u32, 0x0003u16, CELL_SPURS_EVENT_FLAG_AND) else { assert false }
+    assert slot0 == 0u32
+
+    // Setting only bit 0 does not wake AND(0x0003)
+    assert rt.event_flag_set(mut vm, flag_ea, 0x0001u16) == ps3_core.CELL_OK
+    assert rt.woken_tasks.len() == 0u64
+
+    // Setting bit 1 completes AND(0x0003), wakes task 7, auto-clears 0x0003, pushes Lv2 event
+    assert rt.event_flag_set(mut vm, flag_ea, 0x0002u16) == ps3_core.CELL_OK
+    let woken = rt.drain_woken_tasks()
+    assert woken.len() == 1u64
+    assert woken[0].taskset_ea == taskset_ea
+    assert woken[0].task_id == 7u32
+    assert woken[0].bits == 0x0003u16
+    assert vm.read_u16(flag_ea + EF_EVENTS) == 0u16
+    let .Some(ev1) = rt.pop_event(55u32) else { assert false }
+    assert ev1.data2 == 0x0001u64
+    let .Some(ev2) = rt.pop_event(55u32) else { assert false }
+    assert ev2.data2 == 0x0002u64
+
+    // TryWait & Wait OR mode with auto-clear
+    vm.write_u16(bits_ea, 0x00F0u16)
+    assert rt.event_flag_try_wait(mut vm, flag_ea, bits_ea, CELL_SPURS_EVENT_FLAG_OR) == CELL_SPURS_TASK_ERROR_BUSY
+    assert rt.event_flag_wait(mut vm, flag_ea, bits_ea, CELL_SPURS_EVENT_FLAG_OR) == CELL_SPURS_TASK_ERROR_AGAIN
+    assert rt.event_flag_set(mut vm, flag_ea, 0x0024u16) == ps3_core.CELL_OK
+    assert rt.event_flag_try_wait(mut vm, flag_ea, bits_ea, CELL_SPURS_EVENT_FLAG_OR) == ps3_core.CELL_OK
+    assert vm.read_u16(bits_ea) == 0x0024u16
+    // Bit 0x20 cleared, bit 0x04 preserved
+    assert vm.read_u16(flag_ea + EF_EVENTS) == 0x0004u16
+    assert rt.event_flag_clear(mut vm, flag_ea, 0x0004u16) == ps3_core.CELL_OK
+    assert vm.read_u16(flag_ea + EF_EVENTS) == 0u16
+
+    // Manual clear preserves bits after wait
+    assert rt.event_flag_initialize(mut vm, taskset_ea, flag_ea, CELL_SPURS_EVENT_FLAG_CLEAR_MANUAL, CELL_SPURS_EVENT_FLAG_SPU2PPU) == ps3_core.CELL_OK
+    assert rt.event_flag_set(mut vm, flag_ea, 0x0101u16) == ps3_core.CELL_OK
+    vm.write_u16(bits_ea, 0x0101u16)
+    assert rt.event_flag_wait(mut vm, flag_ea, bits_ea, CELL_SPURS_EVENT_FLAG_AND) == ps3_core.CELL_OK
+    assert vm.read_u16(flag_ea + EF_EVENTS) == 0x0101u16
+}
+
+test "spurs taskset lifecycle context save restore and stop syscalls" {
+    let vm = ps3_vm.GuestVm.new()
+    let spurs_rt = SpursRuntime.new()
+    let ts_mgr = SpursTasksetManager.new()
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+
+    let spurs_ea = vm.alloc_main(SPURS_INST_SIZE, 128u32)
+    let ts_ea = vm.alloc_main(CSTS_STRUCT_END, 128u32)
+    let out_ea = vm.alloc_main(0x100u32, 128u32)
+    let pat_ea = vm.alloc_main(0x40u32, 16u32)
+    let arg_ea = vm.alloc_main(0x40u32, 16u32)
+    let ctx0_ea = vm.alloc_main(0x2000u32, 128u32)
+    let ctx1_ea = vm.alloc_main(0x2000u32, 128u32)
+
+    assert spurs_rt.cell_spurs_initialize(mut vm, spurs_ea, 2i32, 100i32, 1000i32, 0u8) == ps3_core.CELL_OK
+    assert ts_mgr.create_taskset(mut spurs_rt, mut vm, spurs_ea, ts_ea, 0xCAFEBABE12345678u64, 0u32, 2u32) == ps3_core.CELL_OK
+    assert vm.read_u64(ts_ea + CSTS_SPURS) == spurs_ea.to_u64()
+    assert vm.read_u64(ts_ea + CSTS_ARGS) == 0xCAFEBABE12345678u64
+
+    // Build a minimal 32-bit BE ELF with one RO PT_LOAD covering blocks 0..1 (4096 bytes)
+    let elf_ea = vm.alloc_main(0x200u32, 128u32)
+    vm.write_u8(elf_ea + 0u32, 0x7Fu8)
+    vm.write_u8(elf_ea + 1u32, 69u8)
+    vm.write_u8(elf_ea + 2u32, 76u8)
+    vm.write_u8(elf_ea + 3u32, 70u8)
+    vm.write_u8(elf_ea + 4u32, 1u8) // ELFCLASS32
+    vm.write_u8(elf_ea + 5u32, 2u8) // ELFDATA2MSB
+    vm.write_u32(elf_ea + 0x1Cu32, 0x34u32) // e_phoff
+    vm.write_u16(elf_ea + 0x2Au32, 0x20u16) // e_phentsize
+    vm.write_u16(elf_ea + 0x2Cu32, 1u16)    // e_phnum
+    vm.write_u32(elf_ea + 0x34u32 + 0x00u32, 1u32) // PT_LOAD
+    vm.write_u32(elf_ea + 0x34u32 + 0x08u32, 0u32) // vaddr = 0
+    vm.write_u32(elf_ea + 0x34u32 + 0x14u32, 4096u32) // 2 blocks
+    vm.write_u32(elf_ea + 0x34u32 + 0x18u32, 5u32) // PF_R | PF_X (non-writable)
+
+    let ro_ea = out_ea + 0x20u32
+    let sz_ea = out_ea + 0x40u32
+    assert task_get_read_only_area_pattern(mut vm, ro_ea, elf_ea) == ps3_core.CELL_OK
+    assert vm.read_u64(ro_ea) == 0xC000000000000000u64
+    assert task_get_context_save_area_size(mut vm, sz_ea, ro_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(sz_ea) == 2048u32 + 2u32 * 2048u32
+
+    // Pattern marks block 1 only (0x40000000)
+    vm.write_u32(pat_ea + 0u32, 0x40000000u32)
+    vm.write_u32(arg_ea + 0u32, 0x11223344u32)
+    let id0_ea = out_ea
+    let id1_ea = out_ea + 4u32
+    assert ts_mgr.create_task(mut vm, ts_ea, id0_ea, elf_ea.to_u64(), ctx0_ea, 4096u32, pat_ea, arg_ea) == ps3_core.CELL_OK
+    assert ts_mgr.create_task(mut vm, ts_ea, id1_ea, elf_ea.to_u64(), ctx1_ea, 4096u32, pat_ea, arg_ea) == ps3_core.CELL_OK
+    let t0 = vm.read_u32(id0_ea)
+    let t1 = vm.read_u32(id1_ea)
+    assert t0 == 0u32
+    assert t1 == 1u32
+
+    // Dispatch task 0 -> verify STC & kernel "TK" stamp
+    let .Ok(picked0) = ts_mgr.dispatch_next_task(mut vm, ts_ea, mut spu, 0u32, 5u32) else { assert false }
+    assert picked0 == 0u32
+    assert spu.ls_read_u32(STC_TASK_ID) == 0u32
+    assert spu.ls_read_u32(STC_SYSCALL_ADDR) == CELL_SPURS_TASKSET_PM_SYSCALL_ADDR
+    assert spu.ls[0x1E4u64] == 84u8
+    assert spu.ls[0x1E5u64] == 75u8
+    assert spu.ls_read_u32(STC_TEMP_TASKINFO + TI_LS_PATTERN) == 0xFFFFFFFFu32
+
+    // Mutate r10 & LS block 1, then YIELD syscall saves context in guest RAM
+    spu.gpr[10] = ps3_core.U128.from_u32s(0xDEADu32, 0xBEEFu32, 0xCAFEu32, 0xBABEu32)
+    spu.ls_write_u32(2048u32, 0xABCDEF01u32)
+    let y_res = ts_mgr.handle_syscall(mut vm, ts_ea, t0, mut spu, CELL_SPURS_TASK_SYSCALL_YIELD)
+    assert y_res is .Yielded { next_task: 1i32 }
+
+    // Clobber SPU registers & LS, dispatch task 1, yield task 1, re-dispatch task 0 -> restored!
+    spu.gpr[10] = ps3_core.U128.zero()
+    spu.ls_write_u32(2048u32, 0u32)
+    let .Ok(picked1) = ts_mgr.dispatch_next_task(mut vm, ts_ea, mut spu, 0u32, 5u32) else { assert false }
+    assert picked1 == 1u32
+    let _ = ts_mgr.handle_syscall(mut vm, ts_ea, t1, mut spu, CELL_SPURS_TASK_SYSCALL_WAIT_SIGNAL)
+    assert spurs_bitset_test(vm, ts_ea + CSTS_WAITING, t1)
+
+    // POLL from task 0 sees no signal yet
+    let p_res = ts_mgr.handle_syscall(mut vm, ts_ea, t0, mut spu, CELL_SPURS_TASK_SYSCALL_POLL)
+    assert p_res is .PollResult { has_signal: false, .. }
+
+    // RECV_WKL_FLAG reads SPURS wklFlag
+    vm.write_u64(spurs_ea + SPURS_WKL_FLAG, 0x0102030405060708u64)
+    let f_res = ts_mgr.handle_syscall(mut vm, ts_ea, t0, mut spu, CELL_SPURS_TASK_SYSCALL_RECV_WKL_FLAG)
+    assert f_res is .WorkloadFlag { flags: 0x0102030405060708u64 }
+
+    // Re-dispatch task 0 and verify saved r10 and LS block 1 were restored
+    let .Ok(re0) = ts_mgr.dispatch_next_task(mut vm, ts_ea, mut spu, 0u32, 5u32) else { assert false }
+    assert re0 == 0u32
+    assert spu.gpr[10].w0 == 0xDEADu32
+    assert spu.gpr[10].w3 == 0xBABEu32
+    assert spu.ls_read_u32(2048u32) == 0xABCDEF01u32
+
+    // Send signal wakes waiting task 1
+    assert ts_mgr.send_signal(mut vm, ts_ea, t1) == ps3_core.CELL_OK
+    assert !spurs_bitset_test(vm, ts_ea + CSTS_WAITING, t1)
+    assert spurs_bitset_test(vm, ts_ea + CSTS_READY, t1)
+    let ws = ts_mgr.handle_syscall(mut vm, ts_ea, t1, mut spu, CELL_SPURS_TASK_SYSCALL_WAIT_SIGNAL)
+    assert ws is .Signalled
+
+    // EXIT both tasks and join
+    spu.ls_write_u32(STC_TASK_EXIT_CODE, 42u32)
+    let ex0 = ts_mgr.handle_syscall(mut vm, ts_ea, t0, mut spu, CELL_SPURS_TASK_SYSCALL_EXIT)
+    assert ex0 is .Exited { code: 42i32 }
+    assert ts_mgr.join_taskset(ts_ea) == CELL_SPURS_TASK_ERROR_AGAIN
+    spu.ls_write_u32(STC_TASK_EXIT_CODE, 0u32)
+    spu.gpr[3] = ps3_core.U128.from_u32s(7u32, 0u32, 0u32, 0u32)
+    let ex1 = ts_mgr.handle_syscall(mut vm, ts_ea, t1, mut spu, CELL_SPURS_TASK_SYSCALL_EXIT)
+    assert ex1 is .Exited { code: 7i32 }
+    assert ts_mgr.join_task(mut vm, ts_ea, t0, out_ea + 8u32) == ps3_core.CELL_OK
+    assert vm.read_u32(out_ea + 8u32) == 42u32
+    assert ts_mgr.join_taskset(ts_ea) == ps3_core.CELL_OK
+    assert ts_mgr.destroy_taskset(mut spurs_rt, mut vm, ts_ea) == ps3_core.CELL_OK
+}
+
+test "spurs jobchain traversal job64 job128 job256 call ret next guard jts end" {
+    let vm = ps3_vm.GuestVm.new()
+    let spurs_rt = SpursRuntime.new()
+    let jc_mgr = SpursJobChainManager.new()
+
+    let spurs_ea = vm.alloc_main(SPURS_INST_SIZE, 128u32)
+    assert spurs_rt.cell_spurs_initialize(mut vm, spurs_ea, 4i32, 100i32, 1000i32, 0u8) == ps3_core.CELL_OK
+    let port_ea = vm.alloc_main(0x10u32, 16u32)
+    assert spurs_rt.attach_lv2_event_queue(mut vm, spurs_ea, 99u32, port_ea, false) == ps3_core.CELL_OK
+
+    let jc_ea = vm.alloc_main(0x100u32, 128u32)
+    let attr_ea = vm.alloc_main(0x80u32, 16u32)
+    let guard_ea = vm.alloc_main(0x80u32, 128u32)
+    let main_cmds = vm.alloc_main(0x100u32, 128u32)
+    let sub_cmds = vm.alloc_main(0x100u32, 128u32)
+    let tail_cmds = vm.alloc_main(0x100u32, 128u32)
+    let job_a = vm.alloc_main(0x100u32, 128u32)
+    let job_b = vm.alloc_main(0x100u32, 128u32)
+
+    // Job A (JOB256 with 2 inline DMA list elements, 1 with stall bit)
+    vm.write_u64(job_a + JH_EA_BINARY, 0x00300001u64) // flag bit 0 set
+    vm.write_u16(job_a + JH_SIZE_BINARY, 0x20u16)    // 0x20 << 4 = 512
+    vm.write_u16(job_a + JH_SIZE_DMA_LIST, 16u16)    // 2 elements
+    vm.write_u8(job_a + JH_JOB_TYPE, 2u8)
+    vm.write_u64(job_a + JH_SIZE + 0u32, (0x80000100u64 << 32u64) | 0x04000000u64)
+    vm.write_u64(job_a + JH_SIZE + 8u32, (0x00000080u64 << 32u64) | 0x04000100u64)
+
+    // Job B (JOB128)
+    vm.write_u64(job_b + JH_EA_BINARY, 0x00310000u64)
+    vm.write_u16(job_b + JH_SIZE_BINARY, 0x10u16)    // 256 bytes
+    vm.write_u16(job_b + JH_SIZE_DMA_LIST, 8u16)
+    vm.write_u64(job_b + JH_SIZE + 0u32, (0x00000040u64 << 32u64) | 0x04000200u64)
+
+    // Chain layout:
+    //   main: [0] GUARD  [1] JOB_A  [2] CALL sub  [3] SYNC  [4] NEXT tail
+    //   sub:  [0] JOB_B  [1] RET
+    //   tail: [0] JOB_A  [1] END
+    vm.write_u64(main_cmds + 0u32, jc_cmd_guard(guard_ea))
+    vm.write_u64(main_cmds + 8u32, jc_cmd_job(job_a))
+    vm.write_u64(main_cmds + 16u32, jc_cmd_call(sub_cmds))
+    vm.write_u64(main_cmds + 24u32, jc_cmd_sync())
+    vm.write_u64(main_cmds + 32u32, jc_cmd_next(tail_cmds))
+    vm.write_u64(sub_cmds + 0u32, jc_cmd_job(job_b))
+    vm.write_u64(sub_cmds + 8u32, jc_cmd_ret())
+    vm.write_u64(tail_cmds + 0u32, jc_cmd_job(job_a))
+    vm.write_u64(tail_cmds + 8u32, jc_cmd_end())
+
+    assert job_chain_attribute_initialize(mut vm, 1u32, 0x250000u32, attr_ea, main_cmds, JOB256_SIZE, 2u32, 0u32, 2u32) == ps3_core.CELL_OK
+    assert jc_mgr.create_job_chain_with_attribute(vm, spurs_ea, jc_ea, attr_ea) == ps3_core.CELL_OK
+    assert jc_mgr.job_guard_initialize(mut vm, jc_ea, guard_ea, 1u32, true) == ps3_core.CELL_OK
+
+    // Closed guard pauses chain immediately
+    let .Ok(blocked) = jc_mgr.run_job_chain(mut spurs_rt, mut vm, jc_ea, 64u32) else { assert false }
+    assert blocked.reason is .WaitingGuard { .. }
+    assert blocked.jobs.len() == 0u64
+
+    // Notify guard -> chain traverses JOB_A -> CALL JOB_B -> RET -> SYNC -> NEXT -> JOB_A -> END
+    assert jc_mgr.job_guard_notify(mut vm, guard_ea) == ps3_core.CELL_OK
+    let .Ok(done) = jc_mgr.run_job_chain(mut spurs_rt, mut vm, jc_ea, 64u32) else { assert false }
+    assert done.reason is .Ended
+    assert done.jobs.len() == 3u64
+    assert done.call_count == 1u32
+    assert done.ret_count == 1u32
+    assert done.sync_count == 1u32
+    assert done.next_count == 1u32
+    assert done.jobs[0].ea_binary == 0x00300000u32
+    assert done.jobs[0].binary_flags == 1u32
+    assert done.jobs[0].size_binary == 512u32
+    assert done.jobs[0].dma_list.len() == 2u64
+    assert done.jobs[0].dma_list[0].stall
+    assert done.jobs[0].dma_list[0].size == 0x100u32
+    assert done.jobs[0].dma_list[0].ea == 0x04000000u32
+    assert done.jobs[1].ea_binary == 0x00310000u32
+    assert done.jobs[2].ea_binary == 0x00300000u32
+    assert spurs_rt.pop_event(99u32) is .Some(_)
+
+    // Test JTS pause, ABORT, nested CALL/RET, and JOBLIST
+    let jts_cmds = vm.alloc_main(0x80u32, 16u32)
+    vm.write_u64(jts_cmds + 0u32, jc_cmd_jts())
+    let jts_trace = jc_mgr.traverse_chain(mut vm, jts_cmds, JOB64_SIZE, 16u32)
+    assert jts_trace.reason is .WaitingJts { .. }
+
+    vm.write_u64(jts_cmds + 0u32, jc_cmd_abort())
+    let abort_trace = jc_mgr.traverse_chain(mut vm, jts_cmds, JOB64_SIZE, 16u32)
+    assert abort_trace.reason is .Aborted
+
+    let list_ea = vm.alloc_main(0x20u32, 16u32)
+    vm.write_u32(list_ea + 0u32, job_a)
+    vm.write_u32(list_ea + 4u32, job_b)
+    let nested_sub1 = vm.alloc_main(0x40u32, 16u32)
+    let nested_sub2 = vm.alloc_main(0x40u32, 16u32)
+    vm.write_u64(jts_cmds + 0u32, jc_cmd_call(nested_sub1))
+    vm.write_u64(jts_cmds + 8u32, jc_cmd_end())
+    vm.write_u64(nested_sub1 + 0u32, jc_cmd_call(nested_sub2))
+    vm.write_u64(nested_sub1 + 8u32, jc_cmd_ret())
+    vm.write_u64(nested_sub2 + 0u32, jc_cmd_joblist(list_ea, 2u32))
+    vm.write_u64(nested_sub2 + 8u32, jc_cmd_ret())
+    let nest_trace = jc_mgr.traverse_chain(mut vm, jts_cmds, JOB128_SIZE, 32u32)
+    assert nest_trace.reason is .Ended
+    assert nest_trace.call_count == 2u32
+    assert nest_trace.ret_count == 2u32
+    assert nest_trace.jobs.len() == 2u64
+    assert nest_trace.jobs[0].ea_binary == 0x00300000u32
+    assert nest_trace.jobs[1].ea_binary == 0x00310000u32
+}
+
+test "spurs jobqueue and daisy pipe fifo operations" {
+    let vm = ps3_vm.GuestVm.new()
+    let jq_mgr = SpursJobQueueManager.new()
+    let attr_ea = vm.alloc_main(0x40u32, 16u32)
+    let jq_ea = vm.alloc_main(0x10u32, 16u32)
+    let port_ea = vm.alloc_main(0x10u32, 16u32)
+    let id1_ea = vm.alloc_main(0x10u32, 16u32)
+    let id2_ea = vm.alloc_main(0x10u32, 16u32)
+    let cnt_ea = vm.alloc_main(0x10u32, 16u32)
+
+    assert job_queue_attribute_initialize(mut vm, attr_ea) == ps3_core.CELL_OK
+    assert job_queue_attribute_set_max_grab(mut vm, attr_ea, 4u32) == ps3_core.CELL_OK
+    assert jq_mgr.create(mut vm, jq_ea, attr_ea) == ps3_core.CELL_OK
+    assert jq_mgr.push_job256(mut vm, jq_ea, 0x02500000u32, 10u32, id1_ea) == ps3_core.CELL_OK
+    assert jq_mgr.push(mut vm, jq_ea, 0x02500100u32, JOB128_SIZE, 11u32, id2_ea) == ps3_core.CELL_OK
+    let j1 = vm.read_u32(id1_ea)
+    let j2 = vm.read_u32(id2_ea)
+    assert jq_mgr.get_count(mut vm, jq_ea, cnt_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(cnt_ea) == 2u32
+    assert jq_mgr.try_wait(vm, jq_ea, j1) == CELL_SPURS_JQ_ERROR_BUSY
+
+    let .Ok(popped) = jq_mgr.pop(vm, jq_ea) else { assert false }
+    assert popped.id == j1
+    assert popped.job_ea == 0x02500000u32
+    assert jq_mgr.wait(vm, jq_ea, j1) == ps3_core.CELL_OK
+    assert jq_mgr.sync(vm, jq_ea) == ps3_core.CELL_OK
+    assert jq_mgr.wait(vm, jq_ea, j2) == ps3_core.CELL_OK
+
+    assert SpursJobQueueManager.port2_create(mut vm, jq_ea, port_ea) == ps3_core.CELL_OK
+    assert jq_mgr.port2_push_sync(mut vm, port_ea, 0x02500200u32, JOB64_SIZE, 12u32, id1_ea) == ps3_core.CELL_OK
+    assert jq_mgr.wait(vm, jq_ea, vm.read_u32(id1_ea)) == ps3_core.CELL_OK
+    assert jq_mgr.destroy(vm, jq_ea) == ps3_core.CELL_OK
+
+    // Daisy pipe FIFO + wraparound
+    let daisy = DaisyManager.new()
+    let pipe_ea = vm.alloc_main(0x10u32, 16u32)
+    let data_ea = vm.alloc_main(0x40u32, 16u32)
+    assert daisy.create_pipe(mut vm, pipe_ea, CELL_DAISY_DIRECTION_PPU_TO_SPU, 4u32, 2u32) == ps3_core.CELL_OK
+    vm.write_u32(data_ea, 0x11111111u32)
+    assert daisy.push(vm, pipe_ea, data_ea) == ps3_core.CELL_OK
+    vm.write_u32(data_ea, 0x22222222u32)
+    assert daisy.push(vm, pipe_ea, data_ea) == ps3_core.CELL_OK
+    assert daisy.push(vm, pipe_ea, data_ea) == CELL_DAISY_ERROR_QUEUE_FULL
+    assert daisy.pop(mut vm, pipe_ea, data_ea + 4u32) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea + 4u32) == 0x11111111u32
+    vm.write_u32(data_ea, 0x33333333u32)
+    assert daisy.push(vm, pipe_ea, data_ea) == ps3_core.CELL_OK
+    assert daisy.get_count(mut vm, pipe_ea, cnt_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(cnt_ea) == 2u32
+    assert daisy.get_free_count(mut vm, pipe_ea, cnt_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(cnt_ea) == 0u32
+    assert daisy.pop(mut vm, pipe_ea, data_ea + 4u32) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea + 4u32) == 0x22222222u32
+    assert daisy.pop(mut vm, pipe_ea, data_ea + 4u32) == ps3_core.CELL_OK
+    assert vm.read_u32(data_ea + 4u32) == 0x33333333u32
+    assert daisy.pop(mut vm, pipe_ea, data_ea + 4u32) == CELL_DAISY_ERROR_QUEUE_EMPTY
+    assert daisy.destroy_pipe(vm, pipe_ea) == ps3_core.CELL_OK
+}
+
+test "pure blood cooperative fiber runtime scheduling and context switch" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = FiberRuntime.new()
+    let ppu = ps3_cpu_state.PpuContext.new()
+    let attr_ea = vm.alloc_main(0x40u32, 16u32)
+    let name_ea = vm.alloc_main(0x40u32, 16u32)
+    let out_ea = vm.alloc_main(0x40u32, 16u32)
+
+    assert rt.initialize() == ps3_core.CELL_OK
+    assert rt.initialize() == CELL_FIBER_ERROR_STAT
+    assert fiber_attribute_initialize(mut vm, attr_ea) == ps3_core.CELL_OK
+    vm.write_cstr(name_ea, "worker_hi")
+    vm.write_u32(attr_ea + FIBER_ATTR_NAME_EA, name_ea)
+    vm.write_u32(attr_ea + FIBER_ATTR_PRIORITY, 2u32)
+    vm.write_u32(attr_ea + FIBER_ATTR_STACK_SIZE, 32768u32)
+
+    assert rt.create_fiber(mut vm, out_ea, 0x00100000u64, 0xAAu64, attr_ea) == ps3_core.CELL_OK
+    let f_hi = vm.read_u32(out_ea)
+    let .Ok(f_lo) = rt.create_fiber_desc(0x00200000u64, 0xBBu64, "worker_lo", 10u32, 65536u32) else { assert false }
+
+    // Priority scheduler picks f_hi (prio 2 < 10)
+    let .Some(next0) = rt.pick_next_ready() else { assert false }
+    assert next0 == f_hi
+
+    // Switch into f_hi saving scheduler GPRs
+    ppu.gpr[13] = 0x12345678u64
+    assert rt.switch_fiber_with_ctx(f_hi, mut ppu) == ps3_core.CELL_OK
+    assert ppu.cia == 0x00100000u64
+    assert ppu.gpr[3] == 0xAAu64
+    let .Ok(me) = rt.get_self() else { assert false }
+    assert me == f_hi
+    assert rt.delete_fiber(f_hi) == CELL_FIBER_ERROR_BUSY
+
+    // Switch directly f_hi -> f_lo preserving f_hi registers
+    ppu.gpr[4] = 0x9999u64
+    assert rt.set_step_pc(f_hi, 3u32) == ps3_core.CELL_OK
+    assert rt.switch_fiber_with_ctx(f_lo, mut ppu) == ps3_core.CELL_OK
+    assert ppu.gpr[3] == 0xBBu64
+    let .Ok(st_hi) = rt.get_fiber_state(f_hi) else { assert false }
+    assert st_hi == CELL_FIBER_STATE_SUSPENDED
+
+    // Sleep f_lo restoring scheduler context, wakeup f_lo
+    assert rt.sleep_with_ctx(mut ppu) == ps3_core.CELL_OK
+    assert ppu.gpr[13] == 0x12345678u64
+    let .Ok(st_lo) = rt.get_fiber_state(f_lo) else { assert false }
+    assert st_lo == CELL_FIBER_STATE_SLEEPING
+    assert rt.wakeup(f_lo) == ps3_core.CELL_OK
+
+    // Switch back to f_hi -> restores r4 and step_pc
+    assert rt.switch_fiber_with_ctx(f_hi, mut ppu) == ps3_core.CELL_OK
+    assert ppu.gpr[4] == 0x9999u64
+    let .Ok(pc_hi) = rt.get_step_pc(f_hi) else { assert false }
+    assert pc_hi == 3u32
+    assert rt.yield_fiber_with_ctx(mut ppu) == ps3_core.CELL_OK
+    assert ppu.gpr[13] == 0x12345678u64
+
+    // Exit & join f_hi with exit code 13 restoring scheduler context
+    assert rt.join_fiber(f_hi) is .Err(_)
+    assert rt.switch_fiber_with_ctx(f_hi, mut ppu) == ps3_core.CELL_OK
+    assert rt.exit_fiber_with_ctx(13i32, mut ppu) == ps3_core.CELL_OK
+    assert ppu.gpr[13] == 0x12345678u64
+    let .Ok(ec) = rt.join_fiber(f_hi) else { assert false }
+    assert ec == 13i32
+    assert rt.delete_fiber(f_hi) == ps3_core.CELL_OK
+    assert rt.delete_fiber(f_lo) == ps3_core.CELL_OK
+    assert rt.finalize() == ps3_core.CELL_OK
+}
+
+test "cellsync guest be mutex barrier rwm queue and lfqueue" {
+    let vm = ps3_vm.GuestVm.new()
+    let mtx_ea = vm.alloc_main(0x80u32, 128u32)
+    let bar_ea = vm.alloc_main(0x80u32, 128u32)
+    let rwm_ea = vm.alloc_main(0x80u32, 128u32)
+    let rwm_buf = vm.alloc_main(0x80u32, 128u32)
+    let io_ea = vm.alloc_main(0x100u32, 128u32)
+
+    // 1. Ticket-lock SyncMutex (BE: hi u16 m_freed, lo u16 m_order)
+    assert sync_mutex_initialize(mut vm, mtx_ea) == ps3_core.CELL_OK
+    assert sync_mutex_try_lock(mut vm, mtx_ea) == ps3_core.CELL_OK
+    assert sync_mutex_inspect(vm, mtx_ea).0 == 0u16
+    assert sync_mutex_inspect(vm, mtx_ea).1 == 1u16
+    assert sync_mutex_try_lock(mut vm, mtx_ea) == CELL_SYNC_ERROR_BUSY
+    let .Ok(t1) = sync_mutex_take_ticket(mut vm, mtx_ea) else { assert false }
+    assert t1 == 1u16
+    assert !sync_mutex_is_ticket_served(vm, mtx_ea, t1)
+    assert sync_mutex_unlock(mut vm, mtx_ea) == ps3_core.CELL_OK
+    assert sync_mutex_is_ticket_served(vm, mtx_ea, t1)
+    assert sync_mutex_unlock(mut vm, mtx_ea) == ps3_core.CELL_OK
+    assert sync_mutex_inspect(vm, mtx_ea).0 == 2u16
+    assert sync_mutex_inspect(vm, mtx_ea).1 == 2u16
+
+    // 2. SyncBarrier (BE layout)
+    assert sync_barrier_initialize(mut vm, bar_ea, 3u16) == ps3_core.CELL_OK
+    assert sync_barrier_notify(mut vm, bar_ea) == ps3_core.CELL_OK
+    assert sync_barrier_try_wait(vm, bar_ea) == CELL_SYNC_ERROR_BUSY
+    assert sync_barrier_wait(vm, bar_ea, 0u32) == CELL_SYNC_ERROR_BUSY
+    assert sync_barrier_notify(mut vm, bar_ea) == ps3_core.CELL_OK
+    assert sync_barrier_arrived(vm, bar_ea) == 2u16
+    assert sync_barrier_notify(mut vm, bar_ea) == ps3_core.CELL_OK
+    assert sync_barrier_phase(vm, bar_ea) == 1u32
+    assert sync_barrier_arrived(vm, bar_ea) == 0u16
+    assert sync_barrier_wait(vm, bar_ea, 0u32) == ps3_core.CELL_OK
+    assert sync_barrier_try_wait(vm, bar_ea) == ps3_core.CELL_OK
+
+    // 3. SyncRwm
+    assert sync_rwm_initialize(mut vm, rwm_ea, rwm_buf, 16u32) == ps3_core.CELL_OK
+    vm.write_u32(io_ea, 0xCAFE0001u32)
+    assert sync_rwm_write(mut vm, rwm_ea, io_ea) == ps3_core.CELL_OK
+    assert sync_rwm_begin_read(mut vm, rwm_ea) == ps3_core.CELL_OK
+    assert sync_rwm_begin_write(mut vm, rwm_ea) == CELL_SYNC_ERROR_BUSY
+    assert sync_rwm_end_read(mut vm, rwm_ea) == ps3_core.CELL_OK
+    assert sync_rwm_read(mut vm, rwm_ea, io_ea + 32u32) == ps3_core.CELL_OK
+    assert vm.read_u32(io_ea + 32u32) == 0xCAFE0001u32
+
+    // 4. SyncQueue (exact 32-byte BE layout)
+    let sq_ea = vm.alloc_main(0x80u32, 128u32)
+    let sq_buf = vm.alloc_main(0x100u32, 128u32)
+    assert sync_queue_initialize(mut vm, sq_ea + 4u32, sq_buf, 16u32, 3u32) == CELL_SYNC_ERROR_ALIGN
+    assert sync_queue_initialize(mut vm, sq_ea, sq_buf, 16u32, 3u32) == ps3_core.CELL_OK
+    assert vm.read_u32(sq_ea + 0x08u32) == 16u32
+    assert vm.read_u32(sq_ea + 0x0Cu32) == 3u32
+    assert vm.read_u64(sq_ea + 0x10u32) == sq_buf.to_u64()
+
+    for i in 1u32..=3u32 {
+        vm.write_u32(io_ea, 0xA000u32 + i)
+        assert sync_queue_push(mut vm, sq_ea, io_ea) == ps3_core.CELL_OK
+    }
+    assert sync_queue_try_push(mut vm, sq_ea, io_ea) == CELL_SYNC_ERROR_BUSY
+    assert sync_queue_size(mut vm, sq_ea, io_ea + 64u32) == ps3_core.CELL_OK
+    assert vm.read_u32(io_ea + 64u32) == 3u32
+    assert sync_queue_size_value(vm, sq_ea) == 3u32
+    assert sync_queue_peek(mut vm, sq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+    assert vm.read_u32(io_ea + 32u32) == 0xA001u32
+    assert sync_queue_size_value(vm, sq_ea) == 3u32
+    assert sync_queue_pop(mut vm, sq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+    assert vm.read_u32(io_ea + 32u32) == 0xA001u32
+    vm.write_u32(io_ea, 0xA004u32)
+    assert sync_queue_push(mut vm, sq_ea, io_ea) == ps3_core.CELL_OK
+    assert sync_queue_pop(mut vm, sq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+    assert vm.read_u32(io_ea + 32u32) == 0xA002u32
+    assert sync_queue_clear(mut vm, sq_ea) == ps3_core.CELL_OK
+    assert sync_queue_size_value(vm, sq_ea) == 0u32
+
+    // 5. SyncLfQueue (exact 128-byte BE cache-line layout, wraparound mod 2*depth)
+    let lfq_ea = vm.alloc_main(0x80u32, 128u32)
+    let lfq_buf = vm.alloc_main(0x100u32, 128u32)
+    assert sync_lfqueue_initialize(mut vm, lfq_ea, lfq_buf, 16u32, 2u32, CELL_SYNC_LFQUEUE_DIR_PUSH, 0x12340000u64) == ps3_core.CELL_OK
+    assert vm.read_u32(lfq_ea + LFQ_M_BS) == 0xFFFFFFFFu32
+    assert vm.read_u64(lfq_ea + LFQ_EA_SIGNAL) == 0x12340000u64
+    assert sync_lfqueue_depth(vm, lfq_ea) == 2u32
+    assert sync_lfqueue_get_direction(vm, lfq_ea) == CELL_SYNC_LFQUEUE_DIR_PUSH
+
+    for step in 0u32..5u32 {
+        vm.write_u32(io_ea, 0x5000u32 + step)
+        assert sync_lfqueue_push(mut vm, lfq_ea, io_ea) == ps3_core.CELL_OK
+        vm.write_u32(io_ea, 0x6000u32 + step)
+        assert sync_lfqueue_push(mut vm, lfq_ea, io_ea) == ps3_core.CELL_OK
+        assert sync_lfqueue_try_push(mut vm, lfq_ea, io_ea) == CELL_SYNC_ERROR_OVERFLOW
+        assert sync_lfqueue_size(vm, lfq_ea) == 2u32
+        assert sync_lfqueue_pop(mut vm, lfq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+        assert vm.read_u32(io_ea + 32u32) == 0x5000u32 + step
+        assert sync_lfqueue_pop(mut vm, lfq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+        assert vm.read_u32(io_ea + 32u32) == 0x6000u32 + step
+        assert sync_lfqueue_try_pop(mut vm, lfq_ea, io_ea + 32u32) == CELL_SYNC_ERROR_EMPTY
+    }
+}
+
+test "cellsync2 mutex cond semaphore queue in guest ram" {
+    let vm = ps3_vm.GuestVm.new()
+    let mtx_ea = vm.alloc_main(0x80u32, 16u32)
+    let mattr_ea = vm.alloc_main(0x20u32, 16u32)
+    let cond_ea = vm.alloc_main(0x80u32, 16u32)
+    let sem_ea = vm.alloc_main(0x80u32, 16u32)
+    let q_ea = vm.alloc_main(0x100u32, 16u32)
+    let qattr_ea = vm.alloc_main(0x80u32, 16u32)
+    let qbuf_ea = vm.alloc_main(0x80u32, 16u32)
+    let io_ea = vm.alloc_main(0x40u32, 16u32)
+
+    assert sync2_mutex_attr_init(mut vm, mattr_ea) == ps3_core.CELL_OK
+    vm.write_u8(mattr_ea + 0x04u32, 1u8) // recursive
+    assert sync2_mutex_init(mut vm, mtx_ea, mattr_ea) == ps3_core.CELL_OK
+    assert sync2_mutex_try_lock(mut vm, mtx_ea, 10u32) == ps3_core.CELL_OK
+    assert sync2_mutex_try_lock(mut vm, mtx_ea, 10u32) == ps3_core.CELL_OK
+    assert sync2_mutex_try_lock(mut vm, mtx_ea, 20u32) == CELL_SYNC2_ERROR_BUSY
+    assert sync2_mutex_unlock(mut vm, mtx_ea, 10u32) == ps3_core.CELL_OK
+    assert sync2_mutex_unlock(mut vm, mtx_ea, 10u32) == ps3_core.CELL_OK
+
+    assert sync2_cond_init(mut vm, cond_ea, mtx_ea) == ps3_core.CELL_OK
+    assert sync2_cond_signal(mut vm, cond_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(cond_ea + 0x08u32) == 1u32
+    assert sync2_cond_signal_all(mut vm, cond_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(cond_ea + 0x08u32) == 2u32
+
+    assert sync2_semaphore_init(mut vm, sem_ea, 1i32, 2i32) == ps3_core.CELL_OK
+    assert sync2_semaphore_try_acquire(mut vm, sem_ea, 1u32) == ps3_core.CELL_OK
+    assert sync2_semaphore_try_acquire(mut vm, sem_ea, 1u32) == CELL_SYNC2_ERROR_BUSY
+    assert sync2_semaphore_release(mut vm, sem_ea, 2u32) == ps3_core.CELL_OK
+    let .Ok(sv) = sync2_semaphore_get_value(vm, sem_ea) else { assert false }
+    assert sv == 2i32
+
+    assert sync2_queue_attr_init(mut vm, qattr_ea) == ps3_core.CELL_OK
+    assert vm.read_u16(qattr_ea + 0x10u32) == 32u16
+    assert vm.read_u16(qattr_ea + 0x12u32) == 32u16
+    assert sync2_queue_init(mut vm, q_ea, qbuf_ea, 8u32, 2u32) == ps3_core.CELL_OK
+    vm.write_u64(io_ea, 0x0123456789ABCDEFu64)
+    assert sync2_queue_try_push(mut vm, q_ea, io_ea) == ps3_core.CELL_OK
+    let .Ok(qs) = sync2_queue_size(vm, q_ea) else { assert false }
+    assert qs == 1u32
+    assert sync2_queue_try_pop(mut vm, q_ea, io_ea + 16u32) == ps3_core.CELL_OK
+    assert vm.read_u64(io_ea + 16u32) == 0x0123456789ABCDEFu64
+    assert sync2_queue_try_pop(mut vm, q_ea, io_ea + 16u32) == CELL_SYNC2_ERROR_EMPTY
+}
+
+test "fw_spu registry at3dec libsre cri_job and fios zlib dispatch" {
+    let vm = ps3_vm.GuestVm.new()
+    let spurs_rt = SpursRuntime.new()
+    let spu = ps3_cpu_state.SpuContext.new(1u32)
+    let reg = FwSpuRegistry.new()
+
+    let at3_idx = reg.find_index_by_name("spu_at3dec")
+    assert at3_idx >= 0i32
+    let at3_id = reg.descriptors[at3_idx.to_u64()].id
+
+    let cri_idx = reg.find_index_by_name("cri_job_lifted")
+    assert cri_idx >= 0i32
+    let cri_id = reg.descriptors[cri_idx.to_u64()].id
+
+    let tsp_idx = reg.find_index_by_kind(.LibSreTasksetPolicy)
+    assert tsp_idx >= 0i32
+    assert reg.descriptors[tsp_idx.to_u64()].entry_ls_addr == CELL_SPURS_TASKSET_PM_ENTRY_ADDR
+    assert reg.descriptors[tsp_idx.to_u64()].syscall_ls_addr == CELL_SPURS_TASKSET_PM_SYSCALL_ADDR
+
+    let fios_idx = reg.find_index_by_name("fios_zlib")
+    assert fios_idx >= 0i32
+    let fios_id = reg.descriptors[fios_idx.to_u64()].id
+
+    // Dispatch ATRAC3 decoder job hook
+    let work_ea = vm.alloc_main(0x80u32, 16u32)
+    let status_ea = vm.alloc_main(0x20u32, 16u32)
+    vm.write_u32(status_ea, 1u32)
+    vm.write_u32(work_ea + 0x08u32, 512u32) // src_size
+    vm.write_u32(work_ea + 0x18u32, status_ea)
+    let req_at3 = FwSpuDispatchRequest {
+        job_ea: 0u32,
+        size_desc: 0u32,
+        binary_ea: 0u32,
+        binary_size: 0u32,
+        work_area_ea: work_ea,
+        spu_num: 1u32,
+        dma_tag_id: 3u32,
+        taskset_ea: 0u32,
+        task_id: 0u32,
+    }
+    let res_at3 = reg.dispatch(mut spu, mut vm, mut spurs_rt, at3_id, req_at3)
+    assert res_at3.status == ps3_core.CELL_OK
+    assert res_at3.bytes_processed == 512u32
+    assert vm.read_u32(status_ea) == 0u32
+
+    // Dispatch CRI job hook
+    vm.write_u32(status_ea, 1u32)
+    vm.write_u32(work_ea + 0x00u32, 0x105u32) // cmd_id
+    vm.write_u32(work_ea + 0x0Cu32, 256u32)   // io_size
+    vm.write_u32(work_ea + 0x14u32, status_ea)
+    let res_cri = reg.dispatch(mut spu, mut vm, mut spurs_rt, cri_id, req_at3)
+    assert res_cri.status == ps3_core.CELL_OK
+    assert res_cri.mbox_out == 0x105u32
+    assert res_cri.bytes_processed == 256u32
+    assert vm.read_u32(status_ea) == 0u32
+
+    // Dispatch native pure-Blood FIOS raw-deflate job (RFC 1951 stored block: "inFAMOUS")
+    let src_ea = vm.alloc_main(0x40u32, 16u32)
+    let dst_ea = vm.alloc_main(0x40u32, 16u32)
+    let ef_ea = vm.alloc_main(0x80u32, 128u32)
+    let req_ea = vm.alloc_main(0x40u32, 16u32)
+    assert spurs_rt.event_flag_initialize(mut vm, 0u32, ef_ea, CELL_SPURS_EVENT_FLAG_CLEAR_MANUAL, CELL_SPURS_EVENT_FLAG_SPU2PPU) == ps3_core.CELL_OK
+    // BFINAL=1, BTYPE=00 (stored), LEN=8, NLEN=~8=0xFFF7, payload="inFAMOUS"
+    let deflated: [u8; 13] = [
+        0x01u8, 0x08u8, 0x00u8, 0xF7u8, 0xFFu8,
+        105u8, 110u8, 70u8, 65u8, 77u8, 79u8, 85u8, 83u8,
+    ]
+    vm.write_bytes(src_ea, deflated)
+    vm.write_u32(status_ea, 1u32)
+    vm.write_u32(req_ea + 0x00u32, src_ea)
+    vm.write_u32(req_ea + 0x04u32, dst_ea)
+    vm.write_u32(req_ea + 0x08u32, 13u32)
+    vm.write_u32(req_ea + 0x0Cu32, 6u32) // write "FAMOUS" (skip 2)
+    vm.write_u32(req_ea + 0x10u32, status_ea)
+    vm.write_u32(req_ea + 0x14u32, ef_ea)
+    vm.write_u32(req_ea + 0x18u32, (0x0008u32 << 16u32) | 2u32)
+    let req_fios = FwSpuDispatchRequest { work_area_ea: req_ea, ..req_at3 }
+    let res_fios = reg.dispatch(mut spu, mut vm, mut spurs_rt, fios_id, req_fios)
+    assert res_fios.status == ps3_core.CELL_OK
+    assert res_fios.bytes_processed == 6u32
+    assert vm.read_u32(status_ea) == 0u32
+    assert vm.read_u16(ef_ea + EF_EVENTS) == 0x0008u16
+    assert vm.read_cstr(dst_ea, 6u64) == "FAMOUS"
+
+    // Custom registration & fingerprint matching
+    let bin_ea = vm.alloc_main(0x40u32, 16u32)
+    let sample: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    vm.write_bytes(bin_ea, sample)
+    let fp = ps3_core.fnv1a_64(sample)
+    let custom_id = reg.register(FwSpuWorkloadDesc {
+        id: 0u32,
+        kind: .Custom,
+        name: "custom_job",
+        prx_name: "custom.elf",
+        entry_ls_addr: 0x0100u32,
+        syscall_ls_addr: 0u32,
+        min_size: 4u32,
+        max_size: 64u32,
+        fingerprint_fnv64: fp,
+        func_count: 1u32,
+        active: true,
+        dispatch_count: 0u64,
+    })
+    assert custom_id > 0u32
+    let matched = reg.match_guest_binary(vm, bin_ea, 4u32)
+    assert matched >= 0i32
+    assert reg.descriptors[matched.to_u64()].id == custom_id
+}
+
+// ----------------------------------------------------------------------------
+// Perf-07: Bitmask priority selection, ring wraparound & zero-alloc budgets
+// ----------------------------------------------------------------------------
+test "spurs bitmask workload and 128-bit task priority selection" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = SpursRuntime.new()
+    let spurs_ea = vm.alloc_main(SPURS_INST_SIZE, 128u32)
+    let prio_ea = vm.alloc_main(0x20u32, 16u32)
+    let wid_ea = vm.alloc_main(0x20u32, 16u32)
+    let old_ea = vm.alloc_main(0x10u32, 16u32)
+
+    assert rt.cell_spurs_initialize(mut vm, spurs_ea, 4i32, 100i32, 1000i32, 0u8) == ps3_core.CELL_OK
+    assert rt.select_ready_workload(spurs_ea, 0u32) == -1i32
+
+    // Add 3 workloads with distinct per-SPU priorities
+    // wid 0: SPU0=5, SPU1=1
+    for b in 0u32..8u32 { vm.write_u8(prio_ea + b, 5u8) }
+    vm.write_u8(prio_ea + 1u32, 1u8)
+    assert rt.add_workload(mut vm, spurs_ea, wid_ea, 0x100000u32, 0x1000u32, 0u64, prio_ea, 1u32, 1u32) == ps3_core.CELL_OK
+    let w0 = vm.read_u32(wid_ea)
+    // wid 1: SPU0=2, SPU1=4
+    for b in 0u32..8u32 { vm.write_u8(prio_ea + b, 4u8) }
+    vm.write_u8(prio_ea + 0u32, 2u8)
+    assert rt.add_workload(mut vm, spurs_ea, wid_ea, 0x101000u32, 0x1000u32, 0u64, prio_ea, 1u32, 1u32) == ps3_core.CELL_OK
+    let w1 = vm.read_u32(wid_ea)
+    // wid 2: SPU0=2 (ties with w1 -> lower wid w1 wins), SPU1=0 (wins on SPU1)
+    for b in 0u32..8u32 { vm.write_u8(prio_ea + b, 2u8) }
+    vm.write_u8(prio_ea + 1u32, 0u8)
+    assert rt.add_workload(mut vm, spurs_ea, wid_ea, 0x102000u32, 0x1000u32, 0u64, prio_ea, 1u32, 1u32) == ps3_core.CELL_OK
+    let w2 = vm.read_u32(wid_ea)
+    assert w0 == 0u32
+    assert w1 == 1u32
+    assert w2 == 2u32
+
+    assert rt.ready_count_store(mut vm, spurs_ea, w0, 1u32) == ps3_core.CELL_OK
+    assert rt.ready_count_store(mut vm, spurs_ea, w1, 2u32) == ps3_core.CELL_OK
+    assert rt.ready_count_store(mut vm, spurs_ea, w2, 1u32) == ps3_core.CELL_OK
+    assert rt.workload_ready_mask == 0x7u32
+    assert rt.select_ready_workload(spurs_ea, 0u32) == 1i32
+    assert rt.select_ready_workload(spurs_ea, 1u32) == 2i32
+
+    // Drop w1 ready_count to 0 -> bit cleared, w2 wins on SPU0
+    assert rt.ready_count_add(mut vm, spurs_ea, w1, -2i32) == ps3_core.CELL_OK
+    assert rt.workload_ready_mask == 0x5u32
+    assert rt.select_ready_workload(spurs_ea, 0u32) == 2i32
+
+    // Swap w2 to 0 -> only w0 remains
+    assert rt.ready_count_swap(mut vm, spurs_ea, w2, old_ea, 0u32) == ps3_core.CELL_OK
+    assert vm.read_u32(old_ea) == 1u32
+    assert rt.workload_ready_mask == 0x1u32
+    assert rt.select_ready_workload(spurs_ea, 0u32) == 0i32
+
+    // CAS w0 to 0 -> none ready
+    assert rt.ready_count_compare_and_swap(mut vm, spurs_ea, w0, old_ea, 1u32, 0u32) == ps3_core.CELL_OK
+    assert rt.workload_ready_mask == 0u32
+    assert rt.select_ready_workload(spurs_ea, 0u32) == -1i32
+
+    // 128-bit taskset round-robin bitmask selection across all 4 words
+    let ts_ea = vm.alloc_main(CSTS_STRUCT_END, 128u32)
+    spurs_taskset_init(mut vm, ts_ea, spurs_ea, 0u64, 0u32, CSTS_STRUCT_END, 0u32, 0u32)
+    assert spurs_pm_select_task(vm, ts_ea, 127u32) == -1i32
+
+    // Set ready bits in all 4 words: 0, 31, 32, 63, 64, 95, 96, 127
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 0u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 31u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 32u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 63u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 64u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 95u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 96u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 127u32)
+    // Mark task 31 as already running so selector must skip it
+    spurs_bitset_set(mut vm, ts_ea + CSTS_RUNNING, 31u32)
+
+    assert spurs_pm_select_task(vm, ts_ea, 127u32) == 0i32
+    assert spurs_pm_select_task(vm, ts_ea, 0u32) == 32i32
+    assert spurs_pm_select_task(vm, ts_ea, 32u32) == 63i32
+    assert spurs_pm_select_task(vm, ts_ea, 63u32) == 64i32
+    assert spurs_pm_select_task(vm, ts_ea, 64u32) == 95i32
+    assert spurs_pm_select_task(vm, ts_ea, 95u32) == 96i32
+    assert spurs_pm_select_task(vm, ts_ea, 96u32) == 127i32
+    // Wrap within starting word (last_scheduled=33 -> wraps back to 0)
+    assert spurs_pm_select_task(vm, ts_ea, 33u32) == 63i32
+    spurs_bitset_clear(mut vm, ts_ea + CSTS_READY, 32u32)
+    spurs_bitset_clear(mut vm, ts_ea + CSTS_READY, 63u32)
+    spurs_bitset_clear(mut vm, ts_ea + CSTS_READY, 64u32)
+    spurs_bitset_clear(mut vm, ts_ea + CSTS_READY, 95u32)
+    spurs_bitset_clear(mut vm, ts_ea + CSTS_READY, 96u32)
+    spurs_bitset_clear(mut vm, ts_ea + CSTS_READY, 127u32)
+    spurs_bitset_set(mut vm, ts_ea + CSTS_READY, 33u32)
+    // Only tasks 0 and 33 ready (31 running) -> from 33 wraps around to 0, from 34 picks 0, from 32 picks 33
+    assert spurs_pm_select_task(vm, ts_ea, 32u32) == 33i32
+    assert spurs_pm_select_task(vm, ts_ea, 33u32) == 0i32
+    assert spurs_pm_select_task(vm, ts_ea, 34u32) == 0i32
+    assert spurs_pm_select_task(vm, ts_ea, 0u32) == 33i32
+}
+
+test "spurs jobqueue ring wraparound completed eviction and daisy reuse" {
+    let vm = ps3_vm.GuestVm.new()
+    let jq_mgr = SpursJobQueueManager.new()
+    let attr_ea = vm.alloc_main(0x40u32, 16u32)
+    let jq_ea = vm.alloc_main(0x10u32, 16u32)
+    let port_ea = vm.alloc_main(0x10u32, 16u32)
+    let id_ea = vm.alloc_main(0x10u32, 16u32)
+    let cnt_ea = vm.alloc_main(0x10u32, 16u32)
+
+    assert job_queue_attribute_initialize(mut vm, attr_ea) == ps3_core.CELL_OK
+    vm.write_u32(attr_ea + JQATTR_MAX_JOBS, 4u32)
+    assert jq_mgr.create(mut vm, jq_ea, attr_ea) == ps3_core.CELL_OK
+    assert SpursJobQueueManager.port2_create(mut vm, jq_ea, port_ea) == ps3_core.CELL_OK
+
+    // Wrap pending ring buffer many times and verify FIFO + full/empty + port2_push_sync
+    for round in 0u32..80u32 {
+        let base_ea = 0x03000000u32 + round * 0x100u32
+        assert jq_mgr.push(mut vm, jq_ea, base_ea, JOB64_SIZE, round, id_ea) == ps3_core.CELL_OK
+        let j1 = vm.read_u32(id_ea)
+        assert jq_mgr.push(mut vm, jq_ea, base_ea + 0x40u32, JOB128_SIZE, round, id_ea) == ps3_core.CELL_OK
+        let j2 = vm.read_u32(id_ea)
+        assert jq_mgr.push(mut vm, jq_ea, base_ea + 0x80u32, JOB256_SIZE, round, id_ea) == ps3_core.CELL_OK
+        let j3 = vm.read_u32(id_ea)
+        assert jq_mgr.push(mut vm, jq_ea, base_ea + 0xC0u32, JOB64_SIZE, round, id_ea) == ps3_core.CELL_OK
+        let j4 = vm.read_u32(id_ea)
+        assert jq_mgr.push(mut vm, jq_ea, base_ea, JOB64_SIZE, round, id_ea) == CELL_SPURS_JQ_ERROR_QUEUE_FULL
+
+        let .Ok(p1) = jq_mgr.pop(vm, jq_ea) else { assert false }
+        assert p1.id == j1
+        assert p1.job_ea == base_ea
+        // PushSync while queue head/tail are wrapped
+        assert jq_mgr.port2_push_sync(mut vm, port_ea, base_ea + 0x10u32, JOB64_SIZE, round, id_ea) == ps3_core.CELL_OK
+        let js = vm.read_u32(id_ea)
+        assert jq_mgr.wait(vm, jq_ea, js) == ps3_core.CELL_OK
+        assert jq_mgr.get_count(mut vm, jq_ea, cnt_ea) == ps3_core.CELL_OK
+        assert vm.read_u32(cnt_ea) == 3u32
+
+        let .Ok(p2) = jq_mgr.pop(vm, jq_ea) else { assert false }
+        assert p2.id == j2
+        assert jq_mgr.sync(vm, jq_ea) == ps3_core.CELL_OK
+        assert jq_mgr.wait(vm, jq_ea, j3) == ps3_core.CELL_OK
+        assert jq_mgr.wait(vm, jq_ea, j4) == ps3_core.CELL_OK
+        assert jq_mgr.pop(vm, jq_ea) is .Err(CELL_SPURS_JQ_ERROR_QUEUE_EMPTY)
+    }
+
+    // Completed ring holds last 256 IDs (total 80 * 5 = 400 completed):
+    // ID 1 must be evicted, newest ID (400) must still be found.
+    assert jq_mgr.wait(vm, jq_ea, 1u32) == CELL_SPURS_JQ_ERROR_JOB_NOT_FOUND
+    assert jq_mgr.wait(vm, jq_ea, 400u32) == ps3_core.CELL_OK
+
+    // Destroy and re-create reuses slot 0
+    assert jq_mgr.destroy(vm, jq_ea) == ps3_core.CELL_OK
+    assert jq_mgr.create(mut vm, jq_ea, attr_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(jq_ea) == 0u32
+
+    // Daisy pipe wraparound + destroy/create slot reuse
+    let daisy = DaisyManager.new()
+    let pipe_ea = vm.alloc_main(0x10u32, 16u32)
+    let io_ea = vm.alloc_main(0x40u32, 16u32)
+    assert daisy.create_pipe(mut vm, pipe_ea, CELL_DAISY_DIRECTION_SPU_TO_SPU, 8u32, 3u32) == ps3_core.CELL_OK
+    for s in 0u32..10u32 {
+        vm.write_u64(io_ea, 0xABCD000000000000u64 | s.to_u64())
+        assert daisy.push(vm, pipe_ea, io_ea) == ps3_core.CELL_OK
+        assert daisy.pop(mut vm, pipe_ea, io_ea + 16u32) == ps3_core.CELL_OK
+        assert vm.read_u64(io_ea + 16u32) == (0xABCD000000000000u64 | s.to_u64())
+    }
+    assert daisy.destroy_pipe(vm, pipe_ea) == ps3_core.CELL_OK
+    assert daisy.create_pipe(mut vm, pipe_ea, CELL_DAISY_DIRECTION_SPU_TO_PPU, 8u32, 3u32) == ps3_core.CELL_OK
+    assert vm.read_u32(pipe_ea) == 0u32
+}
+
+test "cellsync primitives wraparound stress" {
+    let vm = ps3_vm.GuestVm.new()
+    let mtx_ea = vm.alloc_main(0x80u32, 128u32)
+    let bar_ea = vm.alloc_main(0x80u32, 128u32)
+    let sq_ea = vm.alloc_main(0x80u32, 128u32)
+    let sq_buf = vm.alloc_main(0x100u32, 128u32)
+    let lfq_ea = vm.alloc_main(0x80u32, 128u32)
+    let lfq_buf = vm.alloc_main(0x100u32, 128u32)
+    let q2_ea = vm.alloc_main(0x80u32, 128u32)
+    let q2_buf = vm.alloc_main(0x100u32, 128u32)
+    let io_ea = vm.alloc_main(0x80u32, 128u32)
+
+    // SyncMutex u16 ticket counter wraparound: 5 iterations * 2 tickets = +10 from 0xFFFE -> 0x0008
+    assert sync_mutex_initialize(mut vm, mtx_ea) == ps3_core.CELL_OK
+    vm.write_u32(mtx_ea, 0xFFFEFFFEu32)
+    for _i in 0u32..5u32 {
+        assert sync_mutex_lock(mut vm, mtx_ea) == ps3_core.CELL_OK
+        assert sync_mutex_lock(mut vm, mtx_ea) == CELL_SYNC_ERROR_BUSY
+        assert sync_mutex_unlock(mut vm, mtx_ea) == ps3_core.CELL_OK
+        assert sync_mutex_unlock(mut vm, mtx_ea) == ps3_core.CELL_OK
+    }
+    assert sync_mutex_inspect(vm, mtx_ea).0 == 8u16
+    assert sync_mutex_inspect(vm, mtx_ea).1 == 8u16
+
+    // SyncBarrier multi-phase transitions
+    assert sync_barrier_initialize(mut vm, bar_ea, 2u16) == ps3_core.CELL_OK
+    for p in 0u32..4u32 {
+        assert sync_barrier_phase(vm, bar_ea) == p
+        assert sync_barrier_notify(mut vm, bar_ea) == ps3_core.CELL_OK
+        assert sync_barrier_wait(vm, bar_ea, p) == CELL_SYNC_ERROR_BUSY
+        assert sync_barrier_notify(mut vm, bar_ea) == ps3_core.CELL_OK
+        assert sync_barrier_wait(vm, bar_ea, p) == ps3_core.CELL_OK
+    }
+
+    // SyncQueue non-power-of-two depth=3 wraparound
+    assert sync_queue_initialize(mut vm, sq_ea, sq_buf, 16u32, 3u32) == ps3_core.CELL_OK
+    for i in 0u32..12u32 {
+        vm.write_u32(io_ea, 0x100u32 + i)
+        assert sync_queue_push(mut vm, sq_ea, io_ea) == ps3_core.CELL_OK
+        assert sync_queue_peek(mut vm, sq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+        assert vm.read_u32(io_ea + 32u32) == 0x100u32 + i
+        assert sync_queue_pop(mut vm, sq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+        assert vm.read_u32(io_ea + 32u32) == 0x100u32 + i
+    }
+
+    // SyncLfQueue non-power-of-two depth=3 wraparound across mod 2*depth
+    assert sync_lfqueue_initialize(mut vm, lfq_ea, lfq_buf, 16u32, 3u32, CELL_SYNC_LFQUEUE_DIR_PUSH, 0u64) == ps3_core.CELL_OK
+    for i in 0u32..15u32 {
+        vm.write_u32(io_ea, 0x200u32 + i)
+        assert sync_lfqueue_push(mut vm, lfq_ea, io_ea) == ps3_core.CELL_OK
+        vm.write_u32(io_ea, 0x300u32 + i)
+        assert sync_lfqueue_push(mut vm, lfq_ea, io_ea) == ps3_core.CELL_OK
+        assert sync_lfqueue_size(vm, lfq_ea) == 2u32
+        assert sync_lfqueue_pop(mut vm, lfq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+        assert vm.read_u32(io_ea + 32u32) == 0x200u32 + i
+        assert sync_lfqueue_pop(mut vm, lfq_ea, io_ea + 32u32) == ps3_core.CELL_OK
+        assert vm.read_u32(io_ea + 32u32) == 0x300u32 + i
+    }
+
+    // CellSync2Queue non-power-of-two depth=3 wraparound
+    assert sync2_queue_init(mut vm, q2_ea, q2_buf, 8u32, 3u32) == ps3_core.CELL_OK
+    for i in 0u32..12u32 {
+        vm.write_u64(io_ea, 0x400u64 + i.to_u64())
+        assert sync2_queue_try_push(mut vm, q2_ea, io_ea) == ps3_core.CELL_OK
+        assert sync2_queue_try_pop(mut vm, q2_ea, io_ea + 16u32) == ps3_core.CELL_OK
+        assert vm.read_u64(io_ea + 16u32) == 0x400u64 + i.to_u64()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_state_spurs_hot_loop(
+    mut rt: SpursRuntime,
+    mut jq_mgr: SpursJobQueueManager,
+    mut vm: ps3_vm.GuestVm,
+    spurs_ea: u32,
+    wid: u32,
+    jq_ea: u32,
+    mtx_ea: u32,
+    old_ea: u32,
+    id_ea: u32,
+) {
+    for step in 0u32..64u32 {
+        assert rt.ready_count_store(mut vm, spurs_ea, wid, 1u32) == ps3_core.CELL_OK
+        assert rt.ready_count_add(mut vm, spurs_ea, wid, 2i32) == ps3_core.CELL_OK
+        assert rt.select_ready_workload(spurs_ea, 0u32) == wid.to_i32()
+        assert rt.ready_count_swap(mut vm, spurs_ea, wid, old_ea, 0u32) == ps3_core.CELL_OK
+        assert vm.read_u32(old_ea) == 3u32
+
+        assert jq_mgr.push(mut vm, jq_ea, 0x02500000u32 + step * 16u32, JOB128_SIZE, step, id_ea) == ps3_core.CELL_OK
+        let jid = vm.read_u32(id_ea)
+        let .Ok(popped) = jq_mgr.pop(vm, jq_ea) else { assert false }
+        assert popped.id == jid
+        assert jq_mgr.wait(vm, jq_ea, jid) == ps3_core.CELL_OK
+
+        assert sync_mutex_lock(mut vm, mtx_ea) == ps3_core.CELL_OK
+        assert sync_mutex_unlock(mut vm, mtx_ea) == ps3_core.CELL_OK
+    }
+}
+
+test "spurs steady-state ready_count jobqueue cellsync zero heap allocs" {
+    let vm = ps3_vm.GuestVm.new()
+    let rt = SpursRuntime.new()
+    let jq_mgr = SpursJobQueueManager.new()
+
+    let spurs_ea = vm.alloc_main(SPURS_INST_SIZE, 128u32)
+    let jq_attr_ea = vm.alloc_main(0x40u32, 16u32)
+    let jq_ea = vm.alloc_main(0x10u32, 16u32)
+    let mtx_ea = vm.alloc_main(0x80u32, 128u32)
+    let wid_ea = vm.alloc_main(0x10u32, 16u32)
+    let old_ea = vm.alloc_main(0x10u32, 16u32)
+    let id_ea = vm.alloc_main(0x10u32, 16u32)
+
+    assert rt.cell_spurs_initialize(mut vm, spurs_ea, 4i32, 100i32, 1000i32, 0u8) == ps3_core.CELL_OK
+    assert rt.add_workload(mut vm, spurs_ea, wid_ea, 0x00100000u32, 4096u32, 0u64, 0u32, 1u32, 2u32) == ps3_core.CELL_OK
+    let wid = vm.read_u32(wid_ea)
+
+    assert job_queue_attribute_initialize(mut vm, jq_attr_ea) == ps3_core.CELL_OK
+    assert jq_mgr.create(mut vm, jq_ea, jq_attr_ea) == ps3_core.CELL_OK
+    assert sync_mutex_initialize(mut vm, mtx_ea) == ps3_core.CELL_OK
+
+    // Warm up one iteration before enforcing @budget(max_heap_allocs: 0)
+    assert rt.ready_count_store(mut vm, spurs_ea, wid, 0u32) == ps3_core.CELL_OK
+    assert jq_mgr.push(mut vm, jq_ea, 0x02500000u32, JOB128_SIZE, 0u32, id_ea) == ps3_core.CELL_OK
+    let .Ok(_) = jq_mgr.pop(vm, jq_ea) else { assert false }
+    assert sync_mutex_lock(mut vm, mtx_ea) == ps3_core.CELL_OK
+    assert sync_mutex_unlock(mut vm, mtx_ea) == ps3_core.CELL_OK
+
+    steady_state_spurs_hot_loop(mut rt, mut jq_mgr, mut vm, spurs_ea, wid, jq_ea, mtx_ea, old_ea, id_ea)
+}

@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "rsx_ui_trainer.h"
+#include "ps3emu/blood_hybrid.h"
 /* rsx_ui_trainer.h: the title's trainer page (F10); NULL = no trainer. */
 const uiov_trainer_api* volatile g_uiov_trainer = 0;
 
@@ -37,6 +38,10 @@ const uiov_trainer_api* volatile g_uiov_trainer = 0;
 #include <xinput.h>
 #include <math.h>
 #include <limits.h>
+#ifdef PS3RECOMP_SDL3
+#include "../input/cellPad.h"
+#include "../input/pad_sdl3.h"
+#endif
 
 #define UIOV_VW_H      720.0f     /* virtual layout height; width follows the backbuffer aspect */
 #define UIOV_MAX_VERTS 12000
@@ -206,6 +211,23 @@ static unsigned read_input(HWND hwnd)
         if ((w & XINPUT_GAMEPAD_DPAD_DOWN) || st.Gamepad.sThumbLY < -16000) b |= IN_DOWN;
         if (w & XINPUT_GAMEPAD_BACK) b |= IN_SELECT;
     }
+#ifdef PS3RECOMP_SDL3
+    {
+        PadSdlPad sp[4];
+        const int ns = pad_sdl3_get(sp, 4);
+        for (int i = 0; i < ns; i++) {
+            if (!sp[i].connected) continue;
+            const uint16_t m = sp[i].buttons;
+            if (m & CELL_PAD_CTRL_CROSS)  b |= IN_OK;
+            if (m & CELL_PAD_CTRL_CIRCLE) b |= IN_BACK;
+            if ((m & CELL_PAD_CTRL_LEFT)  || sp[i].lx < 64)  b |= IN_LEFT;
+            if ((m & CELL_PAD_CTRL_RIGHT) || sp[i].lx > 192) b |= IN_RIGHT;
+            if ((m & CELL_PAD_CTRL_UP)    || sp[i].ly < 64)  b |= IN_UP;
+            if ((m & CELL_PAD_CTRL_DOWN)  || sp[i].ly > 192) b |= IN_DOWN;
+            if (m & CELL_PAD_CTRL_SELECT) b |= IN_SELECT;
+        }
+    }
+#endif
     { extern volatile unsigned g_pad_file_held;   /* v219: PAD_FILE (unattended bench driver), PS3 button mask */
       const unsigned m = g_pad_file_held;
       if (m & 0x4000) b |= IN_OK;     if (m & 0x2000) b |= IN_BACK;
@@ -517,8 +539,8 @@ volatile int g_uiov_request = 0;
 typedef struct { const char* key; const char* label; int restart; int n; const char* val[12]; const char* name[12]; int cur, saved; } MItem;
 static MItem s_mi[] = {
     { "FULLSCREEN",      "Display Mode",       0, 2, { "0", "1" }, { "Windowed", "Fullscreen" } },
-    { "PRESENT_VSYNC",   "VSync",              0, 2, { "0", "1" }, { "Off", "On" } },
-    { "UI_FPS_CAP",      "Frame Rate Limit",   0, 6, { "0", "60", "50", "45", "40", "30" }, { "Off", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* v209b: Auto removed */
+    { "PRESENT_VSYNC",   "VSync",              0, 2, { "0", "1" }, { "Off (Unlimited)", "On" } },
+    { "UI_FPS_CAP",      "Frame Rate Limit",   0, 9, { "0", "240", "144", "120", "60", "50", "45", "40", "30" }, { "Unlimited", "240 FPS", "144 FPS", "120 FPS", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS" } },   /* Unlimited + high-refresh caps */
     { "KBM_GLYPHS",      "Button Prompts",     0, 3, { "1", "0", "2" }, { "Automatic", "Controller", "Keyboard & Mouse" } },
     { "PAD_MOUSE_SPEED", "Mouse Speed",        0, 5, { "900", "650", "450", "325", "225" }, { "1 (Slow)", "2", "3", "4", "5 (Fast)" } },
     { "RES_SCALE",       "Resolution",         1, 5, { "1", "1.5", "2", "2.5", "3" }, { "720p", "1080p", "1440p", "1800p", "2160p (4K)" } },
@@ -996,7 +1018,7 @@ static void tr_hud_build(void)
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 /* v212 F1 FPS counter: frames this overlay was drawn for (= presented guest frames), averaged over 0.5 s, top-left. */
-volatile int g_uiov_show_fps = 0;
+volatile int g_uiov_show_fps = 1;
 static double s_fps_val = 0.0;
 static void fps_tick(void)
 {
@@ -1013,9 +1035,19 @@ static void fps_build(void)
     char t[32]; snprintf(t, sizeof t, "%.0f FPS", s_fps_val);
     const float sz = 26.0f, w = text_width(t, (int)strlen(t), sz);
     float bg[4], fg[4];
-    rgba(bg, 0, 0, 0, 0.55f); rect(16.0f, 16.0f, 16.0f + w + 24.0f, 16.0f + 40.0f, bg, bg, 0);
+    rgba(bg, 0, 0, 0, 0.58f); rect(16.0f, 16.0f, 16.0f + w + 24.0f, 16.0f + 40.0f, bg, bg, 0);
     if (s_fps_val >= 58.0) rgba(fg, 0.55f, 1.0f, 0.55f, 1); else if (s_fps_val >= 45.0) rgba(fg, 1.0f, 0.9f, 0.4f, 1); else rgba(fg, 1.0f, 0.5f, 0.45f, 1);
     text_draw(t, (int)strlen(t), 28.0f, 16.0f + 20.0f - sz * 0.62f, sz, fg);
+
+    char b[64];
+    if (blood_hybrid_hud_badge(b, sizeof b)) {
+        const float bsz = 18.0f, bw = text_width(b, (int)strlen(b), bsz);
+        const float bx0 = 16.0f + w + 32.0f;
+        float bfg[4];
+        rgba(bfg, 0.36f, 0.80f, 1.0f, 0.96f);
+        rect(bx0, 16.0f, bx0 + bw + 20.0f, 16.0f + 40.0f, bg, bg, 0);
+        text_draw(b, (int)strlen(b), bx0 + 10.0f, 16.0f + 20.0f - bsz * 0.62f, bsz, bfg);
+    }
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);
 static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt)

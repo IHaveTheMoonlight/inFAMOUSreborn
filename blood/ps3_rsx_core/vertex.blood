@@ -1,0 +1,927 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// RSX Vertex Attribute Formats, Fetching, Primitives, Restart Cuts & Compaction
+// ============================================================================
+
+pub const RSX_VERTEX_TYPE_NONE: u32 = 0u32
+pub const RSX_VERTEX_TYPE_S1: u32 = 1u32
+pub const RSX_VERTEX_TYPE_F: u32 = 2u32
+pub const RSX_VERTEX_TYPE_SF: u32 = 3u32
+pub const RSX_VERTEX_TYPE_UB: u32 = 4u32
+pub const RSX_VERTEX_TYPE_S32K: u32 = 5u32
+pub const RSX_VERTEX_TYPE_CMP: u32 = 6u32
+pub const RSX_VERTEX_TYPE_UB256: u32 = 7u32
+
+// DXGI vertex formats
+pub const DXGI_FORMAT_R32_FLOAT: u32 = 41u32
+pub const DXGI_FORMAT_R32G32_FLOAT: u32 = 16u32
+pub const DXGI_FORMAT_R32G32B32_FLOAT: u32 = 6u32
+pub const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2u32
+pub const DXGI_FORMAT_R16_FLOAT: u32 = 54u32
+pub const DXGI_FORMAT_R16G16_FLOAT: u32 = 34u32
+pub const DXGI_FORMAT_R16G16B16A16_FLOAT: u32 = 10u32
+pub const DXGI_FORMAT_R8_UNORM: u32 = 61u32
+pub const DXGI_FORMAT_R8G8_UNORM: u32 = 49u32
+pub const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28u32
+pub const DXGI_FORMAT_R8_UINT: u32 = 62u32
+pub const DXGI_FORMAT_R8G8_UINT: u32 = 50u32
+pub const DXGI_FORMAT_R8G8B8A8_UINT: u32 = 30u32
+pub const DXGI_FORMAT_R16_SNORM: u32 = 56u32
+pub const DXGI_FORMAT_R16G16_SNORM: u32 = 36u32
+pub const DXGI_FORMAT_R16G16B16A16_SNORM: u32 = 13u32
+
+@inline
+@overflow(wrap)
+pub fn rsx_vertex_type_size(vtype: u32) -> u32 {
+    match vtype {
+        1 => 2u32,
+        2 => 4u32,
+        3 => 2u32,
+        4 => 1u32,
+        5 => 2u32,
+        6 => 4u32,
+        7 => 1u32,
+        _ => 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_vertex_attrib_size(vtype: u32, num_components: u32) -> u32 {
+    if vtype == RSX_VERTEX_TYPE_CMP {
+        return 4u32
+    }
+    rsx_vertex_type_size(vtype) * num_components
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_vertex_element_index(vertex_id: u32, base_index: u32, frequency: u32, modulo: bool) -> u32 {
+    if frequency <= 1u32 {
+        return (vertex_id + base_index) & 0x000FFFFFu32
+    }
+    if modulo {
+        return vertex_id % frequency
+    }
+    vertex_id / frequency
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_to_dxgi_format(vtype: u32, num_components: u32) -> u32 {
+    match vtype {
+        2 => match num_components {
+            1 => DXGI_FORMAT_R32_FLOAT,
+            2 => DXGI_FORMAT_R32G32_FLOAT,
+            3 => DXGI_FORMAT_R32G32B32_FLOAT,
+            4 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            _ => 0u32,
+        },
+        3 => match num_components {
+            1 => DXGI_FORMAT_R16_FLOAT,
+            2 => DXGI_FORMAT_R16G16_FLOAT,
+            4 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            _ => 0u32,
+        },
+        4 => match num_components {
+            1 => DXGI_FORMAT_R8_UNORM,
+            2 => DXGI_FORMAT_R8G8_UNORM,
+            4 => DXGI_FORMAT_R8G8B8A8_UNORM,
+            _ => 0u32,
+        },
+        7 => match num_components {
+            1 => DXGI_FORMAT_R8_UINT,
+            2 => DXGI_FORMAT_R8G8_UINT,
+            4 => DXGI_FORMAT_R8G8B8A8_UINT,
+            _ => 0u32,
+        },
+        1 => match num_components {
+            1 => DXGI_FORMAT_R16_SNORM,
+            2 => DXGI_FORMAT_R16G16_SNORM,
+            4 => DXGI_FORMAT_R16G16B16A16_SNORM,
+            _ => 0u32,
+        },
+        _ => 0u32,
+    }
+}
+
+// ============================================================================
+// Big-Endian Vertex Component Decoding (SIMD + Zero-Alloc Fast Paths)
+// ============================================================================
+
+// Bit-exact lookup table for byte.to_f32() / 255.0f32.
+priv const U8_UNORM_LUT: [f32; 256] = [
+    0.0f32, 0.00392156886f32, 0.00784313772f32, 0.0117647061f32, 0.0156862754f32, 0.0196078438f32, 0.0235294122f32, 0.0274509806f32,
+    0.0313725509f32, 0.0352941193f32, 0.0392156877f32, 0.0431372561f32, 0.0470588244f32, 0.0509803928f32, 0.0549019612f32, 0.0588235296f32,
+    0.0627451017f32, 0.0666666701f32, 0.0705882385f32, 0.0745098069f32, 0.0784313753f32, 0.0823529437f32, 0.0862745121f32, 0.0901960805f32,
+    0.0941176489f32, 0.0980392173f32, 0.101960786f32, 0.105882354f32, 0.109803922f32, 0.113725491f32, 0.117647059f32, 0.121568628f32,
+    0.125490203f32, 0.129411772f32, 0.13333334f32, 0.137254909f32, 0.141176477f32, 0.145098045f32, 0.149019614f32, 0.152941182f32,
+    0.156862751f32, 0.160784319f32, 0.164705887f32, 0.168627456f32, 0.172549024f32, 0.176470593f32, 0.180392161f32, 0.184313729f32,
+    0.188235298f32, 0.192156866f32, 0.196078435f32, 0.200000003f32, 0.203921571f32, 0.20784314f32, 0.211764708f32, 0.215686277f32,
+    0.219607845f32, 0.223529413f32, 0.227450982f32, 0.23137255f32, 0.235294119f32, 0.239215687f32, 0.243137255f32, 0.247058824f32,
+    0.250980407f32, 0.254901975f32, 0.258823544f32, 0.262745112f32, 0.266666681f32, 0.270588249f32, 0.274509817f32, 0.278431386f32,
+    0.282352954f32, 0.286274523f32, 0.290196091f32, 0.294117659f32, 0.298039228f32, 0.301960796f32, 0.305882365f32, 0.309803933f32,
+    0.313725501f32, 0.31764707f32, 0.321568638f32, 0.325490206f32, 0.329411775f32, 0.333333343f32, 0.337254912f32, 0.34117648f32,
+    0.345098048f32, 0.349019617f32, 0.352941185f32, 0.356862754f32, 0.360784322f32, 0.36470589f32, 0.368627459f32, 0.372549027f32,
+    0.376470596f32, 0.380392164f32, 0.384313732f32, 0.388235301f32, 0.392156869f32, 0.396078438f32, 0.400000006f32, 0.403921574f32,
+    0.407843143f32, 0.411764711f32, 0.41568628f32, 0.419607848f32, 0.423529416f32, 0.427450985f32, 0.431372553f32, 0.435294122f32,
+    0.43921569f32, 0.443137258f32, 0.447058827f32, 0.450980395f32, 0.454901963f32, 0.458823532f32, 0.4627451f32, 0.466666669f32,
+    0.470588237f32, 0.474509805f32, 0.478431374f32, 0.482352942f32, 0.486274511f32, 0.490196079f32, 0.494117647f32, 0.498039216f32,
+    0.501960814f32, 0.505882382f32, 0.509803951f32, 0.513725519f32, 0.517647088f32, 0.521568656f32, 0.525490224f32, 0.529411793f32,
+    0.533333361f32, 0.53725493f32, 0.541176498f32, 0.545098066f32, 0.549019635f32, 0.552941203f32, 0.556862772f32, 0.56078434f32,
+    0.564705908f32, 0.568627477f32, 0.572549045f32, 0.576470613f32, 0.580392182f32, 0.58431375f32, 0.588235319f32, 0.592156887f32,
+    0.596078455f32, 0.600000024f32, 0.603921592f32, 0.607843161f32, 0.611764729f32, 0.615686297f32, 0.619607866f32, 0.623529434f32,
+    0.627451003f32, 0.631372571f32, 0.635294139f32, 0.639215708f32, 0.643137276f32, 0.647058845f32, 0.650980413f32, 0.654901981f32,
+    0.65882355f32, 0.662745118f32, 0.666666687f32, 0.670588255f32, 0.674509823f32, 0.678431392f32, 0.68235296f32, 0.686274529f32,
+    0.690196097f32, 0.694117665f32, 0.698039234f32, 0.701960802f32, 0.70588237f32, 0.709803939f32, 0.713725507f32, 0.717647076f32,
+    0.721568644f32, 0.725490212f32, 0.729411781f32, 0.733333349f32, 0.737254918f32, 0.741176486f32, 0.745098054f32, 0.749019623f32,
+    0.752941191f32, 0.75686276f32, 0.760784328f32, 0.764705896f32, 0.768627465f32, 0.772549033f32, 0.776470602f32, 0.78039217f32,
+    0.784313738f32, 0.788235307f32, 0.792156875f32, 0.796078444f32, 0.800000012f32, 0.80392158f32, 0.807843149f32, 0.811764717f32,
+    0.815686285f32, 0.819607854f32, 0.823529422f32, 0.827450991f32, 0.831372559f32, 0.835294127f32, 0.839215696f32, 0.843137264f32,
+    0.847058833f32, 0.850980401f32, 0.854901969f32, 0.858823538f32, 0.862745106f32, 0.866666675f32, 0.870588243f32, 0.874509811f32,
+    0.87843138f32, 0.882352948f32, 0.886274517f32, 0.890196085f32, 0.894117653f32, 0.898039222f32, 0.90196079f32, 0.905882359f32,
+    0.909803927f32, 0.913725495f32, 0.917647064f32, 0.921568632f32, 0.925490201f32, 0.929411769f32, 0.933333337f32, 0.937254906f32,
+    0.941176474f32, 0.945098042f32, 0.949019611f32, 0.952941179f32, 0.956862748f32, 0.960784316f32, 0.964705884f32, 0.968627453f32,
+    0.972549021f32, 0.97647059f32, 0.980392158f32, 0.984313726f32, 0.988235295f32, 0.992156863f32, 0.996078432f32, 1.0f32,
+]
+
+@inline
+@overflow(wrap)
+priv fn half_bits_to_f32(h: u32) -> f32 {
+    let sgn = (h >> 15u32) & 1u32
+    let exp = (h >> 10u32) & 0x1Fu32
+    let man = h & 0x3FFu32
+    let f: u32 = if exp == 0u32 {
+        sgn << 31u32
+    } else if exp == 31u32 {
+        (sgn << 31u32) | 0x7F800000u32 | (man << 13u32)
+    } else {
+        (sgn << 31u32) | ((exp + 112u32) << 23u32) | (man << 13u32)
+    }
+    std.f32.from_bits(f)
+}
+
+@inline
+@overflow(wrap)
+priv fn cmp_word_decode(w: u32) -> [f32; 4] {
+    let x = (w & 0x7FFu32).to_i32()
+    if (x & 0x400i32) != 0i32 {
+        x = x - 0x800i32
+    }
+    let y = ((w >> 11u32) & 0x7FFu32).to_i32()
+    if (y & 0x400i32) != 0i32 {
+        y = y - 0x800i32
+    }
+    let z = ((w >> 22u32) & 0x3FFu32).to_i32()
+    if (z & 0x200i32) != 0i32 {
+        z = z - 0x400i32
+    }
+    [
+        x.to_f32() / 1023.0f32,
+        y.to_f32() / 1023.0f32,
+        z.to_f32() / 511.0f32,
+        1.0f32,
+    ]
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_rd_bef(p: [u8], at: u64) -> f32 {
+    std.f32.from_bits(ps3_core.read_be_u32(p, at))
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_rd_half_be(p: [u8], at: u64) -> f32 {
+    half_bits_to_f32(ps3_core.read_be_u16(p, at).to_u32())
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_cmp_decode(p: [u8], at: u64) -> [f32; 4] {
+    cmp_word_decode(ps3_core.read_be_u32(p, at))
+}
+
+// Fast SIMD byte-swap of 4 big-endian f32 components (16 bytes) -> [f32; 4].
+@inline
+@overflow(wrap)
+priv fn simd_load_f32x4_be(source: [u8], at: u64) -> [f32; 4] {
+    let bswap4 = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8,
+        7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8,
+        15u8, 14u8, 13u8, 12u8,
+    ])
+    let raw = std.simd.u8x16.load_slice(source, at)
+    let sw = std.simd.u8x16.swizzle(raw, bswap4)
+    let bytes = std.simd.u8x16.to_array(sw)
+    std.simd.f32x4.to_array(std.simd.f32x4.load(bytes, 0u64))
+}
+
+// Fast SIMD byte-swap of up to 4 big-endian u16 lanes (8 bytes) -> [u16; 4] (host order).
+@inline
+@overflow(wrap)
+priv fn simd_load_u16x4_be(source: [u8], at: u64) -> [u16; 4] {
+    let bswap2 = std.simd.u8x16.from_array([
+        1u8, 0u8, 3u8, 2u8,
+        5u8, 4u8, 7u8, 6u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let raw = std.simd.u8x16.load_slice(source, at)
+    let sw = std.simd.u8x16.swizzle(raw, bswap2)
+    let bytes = std.simd.u8x16.to_array(sw)
+    let lanes = std.simd.i16x8.to_array(std.simd.i16x8.load(bytes, 0u64))
+    [lanes[0].to_u16(), lanes[1].to_u16(), lanes[2].to_u16(), lanes[3].to_u16()]
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_vertex_decode_element(vtype: u32, size: u32, source: [u8], at: u64) -> Option<[f32; 4]> {
+    let n = if size > 4u32 { 4u32 } else { size }
+    let src_len = source.len()
+    match vtype {
+        6 => {
+            if at + 4u64 > src_len {
+                return .None
+            }
+            return .Some(cmp_word_decode(ps3_core.read_be_u32(source, at)))
+        },
+        2 => {
+            let need = n.to_u64() << 2u64
+            if at + need > src_len {
+                return .None
+            }
+            if n == 4u32 {
+                return .Some(simd_load_f32x4_be(source, at))
+            }
+            if n == 3u32 {
+                if at + 16u64 <= src_len {
+                    let v = simd_load_f32x4_be(source, at)
+                    return .Some([v[0], v[1], v[2], 1.0f32])
+                }
+                return .Some([
+                    rsx_rd_bef(source, at),
+                    rsx_rd_bef(source, at + 4u64),
+                    rsx_rd_bef(source, at + 8u64),
+                    1.0f32,
+                ])
+            }
+            if n == 2u32 {
+                let w = ps3_core.read_be_u64(source, at)
+                return .Some([
+                    std.f32.from_bits((w >> 32u64).to_u32()),
+                    std.f32.from_bits(w.to_u32()),
+                    0.0f32,
+                    1.0f32,
+                ])
+            }
+            if n == 1u32 {
+                return .Some([rsx_rd_bef(source, at), 0.0f32, 0.0f32, 1.0f32])
+            }
+            return .Some([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+        },
+        3 => {
+            let need = n.to_u64() << 1u64
+            if at + need > src_len {
+                return .None
+            }
+            if n == 4u32 && at + 16u64 <= src_len {
+                let h = simd_load_u16x4_be(source, at)
+                return .Some([
+                    half_bits_to_f32(h[0].to_u32()),
+                    half_bits_to_f32(h[1].to_u32()),
+                    half_bits_to_f32(h[2].to_u32()),
+                    half_bits_to_f32(h[3].to_u32()),
+                ])
+            }
+            let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            for c in 0u32..n {
+                let cu = c.to_u64()
+                out[cu] = half_bits_to_f32(ps3_core.read_be_u16(source, at + (cu << 1u64)).to_u32())
+            }
+            return .Some(out)
+        },
+        4 => {
+            let need = n.to_u64()
+            if at + need > src_len {
+                return .None
+            }
+            if n == 4u32 {
+                return .Some([
+                    U8_UNORM_LUT[source[at].to_u64()],
+                    U8_UNORM_LUT[source[at + 1u64].to_u64()],
+                    U8_UNORM_LUT[source[at + 2u64].to_u64()],
+                    U8_UNORM_LUT[source[at + 3u64].to_u64()],
+                ])
+            }
+            let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            for c in 0u32..n {
+                let cu = c.to_u64()
+                out[cu] = U8_UNORM_LUT[source[at + cu].to_u64()]
+            }
+            return .Some(out)
+        },
+        7 => {
+            let need = n.to_u64()
+            if at + need > src_len {
+                return .None
+            }
+            if n == 4u32 {
+                return .Some([
+                    source[at].to_f32(),
+                    source[at + 1u64].to_f32(),
+                    source[at + 2u64].to_f32(),
+                    source[at + 3u64].to_f32(),
+                ])
+            }
+            let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            for c in 0u32..n {
+                let cu = c.to_u64()
+                out[cu] = source[at + cu].to_f32()
+            }
+            return .Some(out)
+        },
+        1 => {
+            let need = n.to_u64() << 1u64
+            if at + need > src_len {
+                return .None
+            }
+            if n == 4u32 && at + 16u64 <= src_len {
+                let h = simd_load_u16x4_be(source, at)
+                return .Some([
+                    h[0].to_i16().to_f32() / 32767.0f32,
+                    h[1].to_i16().to_f32() / 32767.0f32,
+                    h[2].to_i16().to_f32() / 32767.0f32,
+                    h[3].to_i16().to_f32() / 32767.0f32,
+                ])
+            }
+            let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            for c in 0u32..n {
+                let cu = c.to_u64()
+                out[cu] = ps3_core.read_be_u16(source, at + (cu << 1u64)).to_i16().to_f32() / 32767.0f32
+            }
+            return .Some(out)
+        },
+        5 => {
+            let need = n.to_u64() << 1u64
+            if at + need > src_len {
+                return .None
+            }
+            if n == 4u32 && at + 16u64 <= src_len {
+                let h = simd_load_u16x4_be(source, at)
+                return .Some([
+                    h[0].to_i16().to_f32(),
+                    h[1].to_i16().to_f32(),
+                    h[2].to_i16().to_f32(),
+                    h[3].to_i16().to_f32(),
+                ])
+            }
+            let out = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+            for c in 0u32..n {
+                let cu = c.to_u64()
+                out[cu] = ps3_core.read_be_u16(source, at + (cu << 1u64)).to_i16().to_f32()
+            }
+            return .Some(out)
+        },
+        _ => return .None,
+    }
+}
+
+// Zero-allocation vertex decode directly from guest VM via inline word reads.
+@inline
+@overflow(wrap)
+priv fn rsx_decode_vm_attrib(vtype: u32, n: u32, vm: ps3_vm.GuestVm, ea: u32, default_val: [f32; 4]) -> Option<[f32; 4]> {
+    match vtype {
+        6 => return .Some(cmp_word_decode(vm.read_u32(ea))),
+        2 => {
+            if n == 4u32 {
+                return .Some([
+                    vm.read_f32(ea),
+                    vm.read_f32(ea + 4u32),
+                    vm.read_f32(ea + 8u32),
+                    vm.read_f32(ea + 12u32),
+                ])
+            }
+            if n == 3u32 {
+                return .Some([
+                    vm.read_f32(ea),
+                    vm.read_f32(ea + 4u32),
+                    vm.read_f32(ea + 8u32),
+                    default_val[3],
+                ])
+            }
+            if n == 2u32 {
+                return .Some([
+                    vm.read_f32(ea),
+                    vm.read_f32(ea + 4u32),
+                    default_val[2],
+                    default_val[3],
+                ])
+            }
+            if n == 1u32 {
+                return .Some([vm.read_f32(ea), default_val[1], default_val[2], default_val[3]])
+            }
+            return .Some(default_val)
+        },
+        3 => {
+            let out = [default_val[0], default_val[1], default_val[2], default_val[3]]
+            if n == 4u32 {
+                let w0 = vm.read_u32(ea)
+                let w1 = vm.read_u32(ea + 4u32)
+                return .Some([
+                    half_bits_to_f32(w0 >> 16u32),
+                    half_bits_to_f32(w0 & 0xFFFFu32),
+                    half_bits_to_f32(w1 >> 16u32),
+                    half_bits_to_f32(w1 & 0xFFFFu32),
+                ])
+            }
+            if n == 2u32 {
+                let w0 = vm.read_u32(ea)
+                out[0] = half_bits_to_f32(w0 >> 16u32)
+                out[1] = half_bits_to_f32(w0 & 0xFFFFu32)
+                return .Some(out)
+            }
+            for k in 0u32..n {
+                out[k.to_u64()] = half_bits_to_f32(vm.read_u16(ea + (k << 1u32)).to_u32())
+            }
+            return .Some(out)
+        },
+        4 => {
+            if n == 4u32 {
+                let w = vm.read_u32(ea)
+                return .Some([
+                    U8_UNORM_LUT[(w >> 24u32).to_u64()],
+                    U8_UNORM_LUT[((w >> 16u32) & 0xFFu32).to_u64()],
+                    U8_UNORM_LUT[((w >> 8u32) & 0xFFu32).to_u64()],
+                    U8_UNORM_LUT[(w & 0xFFu32).to_u64()],
+                ])
+            }
+            let out = [default_val[0], default_val[1], default_val[2], default_val[3]]
+            for k in 0u32..n {
+                out[k.to_u64()] = U8_UNORM_LUT[vm.read_u8(ea + k).to_u64()]
+            }
+            return .Some(out)
+        },
+        7 => {
+            if n == 4u32 {
+                let w = vm.read_u32(ea)
+                return .Some([
+                    (w >> 24u32).to_f32(),
+                    ((w >> 16u32) & 0xFFu32).to_f32(),
+                    ((w >> 8u32) & 0xFFu32).to_f32(),
+                    (w & 0xFFu32).to_f32(),
+                ])
+            }
+            let out = [default_val[0], default_val[1], default_val[2], default_val[3]]
+            for k in 0u32..n {
+                out[k.to_u64()] = vm.read_u8(ea + k).to_f32()
+            }
+            return .Some(out)
+        },
+        1 => {
+            let out = [default_val[0], default_val[1], default_val[2], default_val[3]]
+            if n == 4u32 {
+                let w0 = vm.read_u32(ea)
+                let w1 = vm.read_u32(ea + 4u32)
+                return .Some([
+                    (w0 >> 16u32).to_u16().to_i16().to_f32() / 32767.0f32,
+                    (w0 & 0xFFFFu32).to_u16().to_i16().to_f32() / 32767.0f32,
+                    (w1 >> 16u32).to_u16().to_i16().to_f32() / 32767.0f32,
+                    (w1 & 0xFFFFu32).to_u16().to_i16().to_f32() / 32767.0f32,
+                ])
+            }
+            if n == 2u32 {
+                let w0 = vm.read_u32(ea)
+                out[0] = (w0 >> 16u32).to_u16().to_i16().to_f32() / 32767.0f32
+                out[1] = (w0 & 0xFFFFu32).to_u16().to_i16().to_f32() / 32767.0f32
+                return .Some(out)
+            }
+            for k in 0u32..n {
+                out[k.to_u64()] = vm.read_u16(ea + (k << 1u32)).to_i16().to_f32() / 32767.0f32
+            }
+            return .Some(out)
+        },
+        5 => {
+            let out = [default_val[0], default_val[1], default_val[2], default_val[3]]
+            if n == 4u32 {
+                let w0 = vm.read_u32(ea)
+                let w1 = vm.read_u32(ea + 4u32)
+                return .Some([
+                    (w0 >> 16u32).to_u16().to_i16().to_f32(),
+                    (w0 & 0xFFFFu32).to_u16().to_i16().to_f32(),
+                    (w1 >> 16u32).to_u16().to_i16().to_f32(),
+                    (w1 & 0xFFFFu32).to_u16().to_i16().to_f32(),
+                ])
+            }
+            if n == 2u32 {
+                let w0 = vm.read_u32(ea)
+                out[0] = (w0 >> 16u32).to_u16().to_i16().to_f32()
+                out[1] = (w0 & 0xFFFFu32).to_u16().to_i16().to_f32()
+                return .Some(out)
+            }
+            for k in 0u32..n {
+                out[k.to_u64()] = vm.read_u16(ea + (k << 1u32)).to_i16().to_f32()
+            }
+            return .Some(out)
+        },
+        _ => return .None,
+    }
+}
+
+// Zero-allocation batch decode from a byte slice into tightly-packed [f32; 4] slots.
+// Returns the number of vertices decoded.
+@overflow(wrap)
+pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: [u8], base_off: u64, count: u64, mut dst: [f32]) -> u64 {
+    let written: u64 = 0u64
+    let st = stride.to_u64()
+    let max_out = dst.len() >> 2u64
+    let limit = if count < max_out { count } else { max_out }
+    while written < limit {
+        let off = base_off + written * st
+        let d_off = written << 2u64
+        let decoded = rsx_vertex_decode_element(vtype, size, source, off)
+        if decoded is .Some(v) {
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(v), mut dst, d_off)
+            written = written + 1u64
+        } else {
+            break
+        }
+    }
+    written
+}
+
+@overflow(wrap)
+pub fn rsx_fetch_attrib(rsx: RsxState, gcm: GcmState, vm: ps3_vm.GuestVm, idx: u64, vi: u32) -> [f32; 4] {
+    let slot = idx & 15u64
+    let out = [
+        rsx.vertex_data4f[slot][0],
+        rsx.vertex_data4f[slot][1],
+        rsx.vertex_data4f[slot][2],
+        rsx.vertex_data4f[slot][3],
+    ]
+    if rsx.imm_active {
+        if vi < rsx.imm_count {
+            return [
+                rsx.imm_get(vi, slot, 0u64),
+                rsx.imm_get(vi, slot, 1u64),
+                rsx.imm_get(vi, slot, 2u64),
+                rsx.imm_get(vi, slot, 3u64),
+            ]
+        }
+        return out
+    }
+    let a = rsx.vertex_attribs[slot]
+    if !a.enabled || a.stride == 0u32 {
+        return out
+    }
+    let modulo = (rsx.frequency_divider_op & (1u32 << slot.to_u32())) != 0u32
+    let ei = if a.frequency > 1u32 {
+        rsx_vertex_element_index(vi, 0u32, a.frequency, modulo)
+    } else {
+        vi
+    }
+    let off = (a.offset & 0x7FFFFFFFu32) + ei * a.stride
+    let is_local = (a.offset & 0x80000000u32) == 0u32
+    let ea = gcm.resolve_located(is_local, off)
+    let n = if a.size == 0u32 { 4u32 } else if a.size > 4u32 { 4u32 } else { a.size }
+    let need = rsx_vertex_attrib_size(a.vtype, n)
+    if need == 0u32 {
+        return out
+    }
+    if rsx_decode_vm_attrib(a.vtype, n, vm, ea, out) is .Some(v) {
+        return v
+    }
+    for k in 0u32..n {
+        out[k.to_u64()] = vm.read_f32(ea + (k << 2u32))
+    }
+    out
+}
+
+// ============================================================================
+// Primitive Topology & Restart-Index Splitting
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum RsxTopology {
+    Unsupported
+    Points
+    Lines
+    LineStrip
+    Triangles
+    TriangleStrip
+}
+
+pub fn rsx_primitive_needs_expansion(rsx_prim: u32) -> bool {
+    rsx_prim == RSX_PRIMITIVE_QUADS ||
+    rsx_prim == RSX_PRIMITIVE_QUAD_STRIP ||
+    rsx_prim == RSX_PRIMITIVE_TRIANGLE_FAN ||
+    rsx_prim == RSX_PRIMITIVE_POLYGON
+}
+
+pub fn rsx_primitive_topology(rsx_prim: u32) -> RsxTopology {
+    match rsx_prim {
+        1 => RsxTopology.Points,
+        2 => RsxTopology.Lines,
+        3 => RsxTopology.LineStrip,
+        4 => RsxTopology.LineStrip,
+        6 => RsxTopology.TriangleStrip,
+        5 => RsxTopology.Triangles,
+        7 => RsxTopology.Triangles,
+        8 => RsxTopology.Triangles,
+        9 => RsxTopology.Triangles,
+        10 => RsxTopology.Triangles,
+        _ => RsxTopology.Unsupported,
+    }
+}
+
+pub struct RsxRestartCuts {
+    pub cuts: Vec<u32>
+}
+
+pub fn RsxRestartCuts.new() -> RsxRestartCuts {
+    RsxRestartCuts { cuts: [] }
+}
+
+pub fn RsxRestartCuts.push(mut rc: RsxRestartCuts, vertex_offset: u32) {
+    rc.cuts.push(vertex_offset)
+}
+
+pub fn RsxRestartCuts.count(rc: RsxRestartCuts) -> u32 {
+    rc.cuts.len().to_u32()
+}
+
+pub fn RsxRestartCuts.segment_count(rc: RsxRestartCuts) -> u32 {
+    rc.cuts.len().to_u32() + 1u32
+}
+
+pub fn RsxRestartCuts.segment_bounds(rc: RsxRestartCuts, vertex_count: u32, segment: u32) -> (u32, u32) {
+    let begin = if segment > 0u32 { rc.cuts[(segment - 1u32).to_u64()] } else { 0u32 }
+    let end = if segment.to_u64() < rc.cuts.len() { rc.cuts[segment.to_u64()] } else { vertex_count }
+    let count = if end > begin { end - begin } else { 0u32 }
+    (begin, count)
+}
+
+// Split an index stream around a primitive-restart sentinel value.
+// Returns (compact_indices, cut_positions).
+pub fn rsx_split_restart_indices(indices: [u32], restart_index: u32) -> (Vec<u32>, RsxRestartCuts) {
+    let out = Vec.with_capacity<u32>(indices.len())
+    let rc = RsxRestartCuts.new()
+    for i in 0u64..indices.len() {
+        let idx = indices[i]
+        if idx == restart_index {
+            rc.push(out.len().to_u32())
+        } else {
+            out.push(idx)
+        }
+    }
+    (out, rc)
+}
+
+// ============================================================================
+// Compact CPU Vertex Fetch Planning & Reference Remapping
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct RsxVertexLayoutPlan {
+    pub mask: u32
+    pub stride: u32
+    pub count: u8
+    pub attrs: [u8; 16]
+    pub slot_by_attr: [i8; 16]
+}
+
+@derive(Copy, Eq)
+pub struct RsxVertexRef {
+    pub vertex_id: u32
+    pub base_index: u32
+}
+
+@derive(Copy)
+pub struct RsxVertexFetchAttr {
+    pub desc: RsxDspVertexAttr
+    pub elem_size: u32
+    pub stride: u32
+    pub default_value: [f32; 4]
+}
+
+pub struct RsxVertexFetchPlan {
+    pub layout: RsxVertexLayoutPlan
+    pub attrs: [RsxVertexFetchAttr; 16]
+    pub base_offset: u32
+    pub divider_mask: u32
+    pub inline_active: bool
+    pub inline_data: Vec<u8>
+    pub inline_off: [u32; 16]
+    pub inline_stride: u32
+}
+
+@overflow(wrap)
+pub fn rsx_vertex_layout_plan_init(input_mask: u32) -> RsxVertexLayoutPlan {
+    let mask = input_mask & 0xFFFFu32
+    let attrs = [0u8; 16]
+    let slot_by_attr = [-1i8; 16]
+    let count: u8 = 0u8
+    for attr in 0u32..16u32 {
+        if (mask & (1u32 << attr)) != 0u32 {
+            let slot = count.to_u64()
+            attrs[slot] = attr.to_u8()
+            slot_by_attr[attr.to_u64()] = count.to_i8()
+            count = count + 1u8
+        }
+    }
+    RsxVertexLayoutPlan {
+        mask,
+        stride: count.to_u32() * 16u32,
+        count,
+        attrs,
+        slot_by_attr,
+    }
+}
+
+pub fn rsx_vertex_inline_layout(rsx: RsxDispatch) -> (u32, [u32; 16]) {
+    let offsets = [0u32; 16]
+    let packed: u32 = 0u32
+    let declared: u32 = 0u32
+    for attr in 0u32..16u32 {
+        let desc = rsx_dsp_get_vertex_attr(rsx, attr)
+        offsets[attr.to_u64()] = packed
+        if desc.vtype == 0u32 || desc.size == 0u32 {
+            continue
+        }
+        packed = packed + rsx_vertex_attrib_size(desc.vtype, desc.size)
+        if desc.stride > declared {
+            declared = desc.stride
+        }
+    }
+    let stride = if declared != 0u32 { declared } else { packed }
+    (stride, offsets)
+}
+
+pub fn rsx_vertex_fetch_plan_init(rsx: RsxDispatch, layout: RsxVertexLayoutPlan) -> RsxVertexFetchPlan {
+    let empty_attr = RsxVertexFetchAttr {
+        desc: RsxDspVertexAttr { vtype: 0u32, size: 0u32, stride: 0u32, frequency: 0u32, offset: 0u32, location: 0u32 },
+        elem_size: 0u32,
+        stride: 0u32,
+        default_value: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+    let attrs = [empty_attr; 16]
+    for attr in 0u32..16u32 {
+        let desc = rsx_dsp_get_vertex_attr(rsx, attr)
+        let elem_size = rsx_vertex_attrib_size(desc.vtype, desc.size)
+        let stride = if desc.stride != 0u32 { desc.stride } else { elem_size }
+        let def = rsx_dsp_vertex_default(rsx, attr)
+        if attr == 3u32 && def[0] == 0.0f32 && def[1] == 0.0f32 && def[2] == 0.0f32 && def[3] == 1.0f32 {
+            def = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        }
+        attrs[attr.to_u64()] = RsxVertexFetchAttr {
+            desc,
+            elem_size,
+            stride,
+            default_value: def,
+        }
+    }
+    RsxVertexFetchPlan {
+        layout,
+        attrs,
+        base_offset: rsx_dsp_vertex_data_base_offset(rsx),
+        divider_mask: rsx_dsp_reg(rsx, NV4097_SET_FREQUENCY_DIVIDER_OPERATION),
+        inline_active: false,
+        inline_data: [],
+        inline_off: [0u32; 16],
+        inline_stride: 0u32,
+    }
+}
+
+pub fn rsx_vertex_fetch_plan_set_inline(mut plan: RsxVertexFetchPlan, rsx: RsxDispatch, data: [u8]) {
+    plan.inline_active = false
+    plan.inline_data = []
+    if data.len() == 0u64 {
+        return
+    }
+    let (stride, offsets) = rsx_vertex_inline_layout(rsx)
+    plan.inline_stride = stride
+    plan.inline_off = offsets
+    let buf = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() {
+        buf.push(data[i])
+    }
+    plan.inline_data = buf
+    plan.inline_active = true
+}
+
+// Zero-allocation fetch of one compact vertex (count * [f32; 4]) into dst[dst_off..].
+// Returns false if enabled ATTR0 fails to decode or dst is too small.
+@overflow(wrap)
+pub fn rsx_vertex_fetch_one_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps3_vm.GuestVm, vref: RsxVertexRef, mut dst: [f32], dst_off: u64) -> bool {
+    let nslots = plan.layout.count.to_u64()
+    if dst_off + (nslots << 2u64) > dst.len() {
+        return false
+    }
+    let default_zero = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let iv = plan.inline_data.view_of()
+    for slot in 0u64..nslots {
+        let attr = plan.layout.attrs[slot].to_u64()
+        let fetch = plan.attrs[attr]
+        let def = fetch.default_value
+        let d_off = dst_off + (slot << 2u64)
+        if fetch.desc.vtype == 0u32 || fetch.desc.size == 0u32 {
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(def), mut dst, d_off)
+            continue
+        }
+        let modulo = (plan.divider_mask & (1u32 << attr.to_u32())) != 0u32
+        let element = rsx_vertex_element_index(vref.vertex_id, vref.base_index, fetch.desc.frequency, modulo)
+        let decoded: Option<[f32; 4]> = .None
+        if plan.inline_active {
+            let stride = if plan.inline_stride != 0u32 { plan.inline_stride } else { fetch.stride }
+            let off = plan.inline_off[attr]
+            if stride != 0u32 && off + fetch.elem_size <= stride {
+                let start = element.to_u64() * stride.to_u64() + off.to_u64()
+                decoded = rsx_vertex_decode_element(fetch.desc.vtype, fetch.desc.size, iv, start)
+            }
+        } else {
+            let off = plan.base_offset + fetch.desc.offset + element * fetch.stride
+            let is_local = fetch.desc.location == RSX_LOCATION_LOCAL
+            let ea = gcm.resolve_located(is_local, off)
+            if fetch.elem_size > 0u32 {
+                let n = if fetch.desc.size > 4u32 { 4u32 } else { fetch.desc.size }
+                decoded = rsx_decode_vm_attrib(fetch.desc.vtype, n, vm, ea, default_zero)
+            }
+        }
+        if decoded is .Some(v) {
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(v), mut dst, d_off)
+        } else {
+            if attr == 0u64 {
+                return false
+            }
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(def), mut dst, d_off)
+        }
+    }
+    true
+}
+
+// Zero-allocation batch fetch into dst. Writes valid vertices tightly packed at stride count*4 floats.
+// Returns the number of vertices written.
+@overflow(wrap)
+pub fn rsx_vertex_fetch_batch_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps3_vm.GuestVm, refs: [RsxVertexRef], mut dst: [f32]) -> u64 {
+    let stride_f32 = plan.layout.count.to_u64() << 2u64
+    let written: u64 = 0u64
+    let dlen = dst.len()
+    for i in 0u64..refs.len() {
+        let d_off = written * stride_f32
+        if d_off + stride_f32 > dlen {
+            break
+        }
+        if rsx_vertex_fetch_one_into(plan, gcm, vm, refs[i], mut dst, d_off) {
+            written = written + 1u64
+        }
+    }
+    written
+}
+
+// Fetch one compact vertex (count * [f32; 4]) in layout order.
+// Returns .None if enabled ATTR0 fails to decode.
+@overflow(wrap)
+pub fn rsx_vertex_fetch_one(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps3_vm.GuestVm, vref: RsxVertexRef) -> Option<Vec<f32>> {
+    let total = plan.layout.count.to_u64() << 2u64
+    let out = Vec.with_capacity<f32>(total)
+    for _i in 0u64..total {
+        out.push(0.0f32)
+    }
+    if !rsx_vertex_fetch_one_into(plan, gcm, vm, vref, mut out.slice_mut(0u64, total), 0u64) {
+        return .None
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+pub fn rsx_vertex_remap_build(refs: [RsxVertexRef]) -> (Vec<RsxVertexRef>, Vec<u32>) {
+    let unique: Vec<RsxVertexRef> = []
+    let remap = Vec.with_capacity<u32>(refs.len())
+    let table: Map<u64, u32> = Map.new()
+    for i in 0u64..refs.len() {
+        let r = refs[i]
+        let key = (r.base_index.to_u64() << 32u64) | r.vertex_id.to_u64()
+        let existing = table.get_view(key)
+        if existing is .Some(uid) {
+            remap.push(uid.to_owned())
+        } else {
+            let uid = unique.len().to_u32()
+            unique.push(r)
+            table.insert(key, uid)
+            remap.push(uid)
+        }
+    }
+    (unique, remap)
+}
+
+pub fn rsx_vertex_topology_plan(primitive: u32, refs_remapped: bool) -> Option<bool> {
+    match primitive {
+        5 => .Some(refs_remapped),
+        6 => .Some(true),
+        7 => .Some(true),
+        8 => .Some(true),
+        _ => .None,
+    }
+}

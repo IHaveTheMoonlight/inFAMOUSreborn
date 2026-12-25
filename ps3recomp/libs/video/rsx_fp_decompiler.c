@@ -11,6 +11,7 @@
 
 #include <stdlib.h>
 #include "rsx_fp_decompiler.h"
+#include "ps3emu/blood_hybrid.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -1023,9 +1024,29 @@ static int rsx_fp_decompile_internal(
     return count;
 }
 
+int rsx_fp_decompile_legacy_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
+                               u32 tex_cube_mask, char* out, u32 out_size)
+{
+    return rsx_fp_decompile_internal(
+        ucode, max_bytes, ctrl, tex_cube_mask, 0, out, out_size, NULL);
+}
+
+int rsx_fp_decompile_buffered_legacy_ex(
+    const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
+    char* out, u32 out_size, u32* out_constant_count)
+{
+    return rsx_fp_decompile_internal(
+        ucode, max_bytes, ctrl, tex_cube_mask, 1, out, out_size,
+        out_constant_count);
+}
+
 int rsx_fp_decompile_ex(const u8* ucode, u32 max_bytes, u32 ctrl,
                         u32 tex_cube_mask, char* out, u32 out_size)
 {
+    if (blood_hybrid_enabled(BLOOD_MOD_RSX_FP_SHADER)) {
+        int b_n = blood_hybrid_fp_decompile(ucode, max_bytes, ctrl, tex_cube_mask, 0, out, out_size, NULL);
+        if (b_n > 0) return b_n;
+    }
     return rsx_fp_decompile_internal(
         ucode, max_bytes, ctrl, tex_cube_mask, 0, out, out_size, NULL);
 }
@@ -1034,6 +1055,10 @@ int rsx_fp_decompile_buffered_ex(
     const u8* ucode, u32 max_bytes, u32 ctrl, u32 tex_cube_mask,
     char* out, u32 out_size, u32* out_constant_count)
 {
+    if (blood_hybrid_enabled(BLOOD_MOD_RSX_FP_SHADER)) {
+        int b_n = blood_hybrid_fp_decompile(ucode, max_bytes, ctrl, tex_cube_mask, 1, out, out_size, out_constant_count);
+        if (b_n > 0) return b_n;
+    }
     return rsx_fp_decompile_internal(
         ucode, max_bytes, ctrl, tex_cube_mask, 1, out, out_size,
         out_constant_count);

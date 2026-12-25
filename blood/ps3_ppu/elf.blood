@@ -1,0 +1,733 @@
+namespace ps3_ppu
+
+// ============================================================================
+// PS3 ELF64 Big-Endian Loader & PRX Relocation Engine
+// Ports ps3recomp/runtime/ppu/ppu_loader.cpp (ELF64 loader),
+//       ps3recomp/tools/elf_parser.py (PT_PROC_PARAM / PT_PROC_PRX_PARAM / stubs),
+//       ps3recomp/tools/prx_relocate.py, and ps3recomp/runtime/prx/prx_loader.c
+// ============================================================================
+
+pub const ELFCLASS64: u8 = 2u8
+pub const ELFDATA2MSB: u8 = 2u8
+pub const ET_EXEC: u16 = 2u16
+pub const ET_SCE_PPURELEXEC: u16 = 0xFFA4u16
+pub const EM_PPC64: u16 = 21u16
+
+pub const PT_NULL: u32 = 0u32
+pub const PT_LOAD: u32 = 1u32
+pub const PT_NOTE: u32 = 4u32
+pub const PT_TLS: u32 = 7u32
+pub const PT_PROC_PARAM: u32 = 0x60000001u32
+pub const PT_PROC_PRX_PARAM: u32 = 0x60000002u32
+pub const PT_SCE_PPURELA: u32 = 0x700000A4u32
+
+pub const PROC_PRX_PARAM_MAGIC: u32 = 0x1B434CECu32
+
+pub const SHT_RELA: u32 = 4u32
+
+// PowerPC64 Relocation types
+pub const R_PPC64_NONE: u32 = 0u32
+pub const R_PPC64_ADDR32: u32 = 1u32
+pub const R_PPC64_ADDR16_LO: u32 = 4u32
+pub const R_PPC64_ADDR16_HI: u32 = 5u32
+pub const R_PPC64_ADDR16_HA: u32 = 6u32
+pub const R_PPC64_REL24: u32 = 10u32
+pub const R_PPC64_REL14: u32 = 11u32
+pub const R_PPC64_ADDR64: u32 = 38u32
+pub const R_PPC64_TOC16: u32 = 47u32
+pub const R_PPC64_TOC16_LO: u32 = 48u32
+pub const R_PPC64_TOC16_HI: u32 = 49u32
+pub const R_PPC64_TOC16_HA: u32 = 50u32
+pub const R_PPC64_RELATIVE: u32 = 22u32
+
+@derive(Copy, Eq)
+pub struct Elf64Phdr {
+    pub p_type: u32
+    pub p_flags: u32
+    pub p_offset: u64
+    pub p_vaddr: u64
+    pub p_paddr: u64
+    pub p_filesz: u64
+    pub p_memsz: u64
+    pub p_align: u64
+}
+
+@derive(Copy, Eq)
+pub struct Elf64Shdr {
+    pub sh_name: u32
+    pub sh_type: u32
+    pub sh_flags: u64
+    pub sh_addr: u64
+    pub sh_offset: u64
+    pub sh_size: u64
+    pub sh_link: u32
+    pub sh_info: u32
+    pub sh_addralign: u64
+    pub sh_entsize: u64
+}
+
+@derive(Copy, Eq)
+pub struct Elf64Rela {
+    pub r_offset: u64
+    pub r_info: u64
+    pub r_sym: u32
+    pub r_type: u32
+    pub r_addend: i64
+}
+
+@derive(Copy, Eq)
+pub struct ProcParamInfo {
+    pub present: bool
+    pub size: u32
+    pub magic: u32
+    pub version: u32
+    pub sdk_version: u32
+    pub primary_prio: i32
+    pub primary_stacksize: u32
+    pub malloc_pagesize: u32
+    pub ppc_seg: u32
+}
+
+pub struct PrxSymbolEntry {
+    pub lib_name: str
+    pub nid: u32
+    pub addr: u32
+    pub is_var: bool
+}
+
+pub struct PrxLibTable {
+    pub name: str
+    pub version: u16
+    pub attributes: u16
+    pub num_funcs: u16
+    pub num_vars: u16
+    pub num_tlsvars: u16
+    pub nid_table_ptr: u32
+    pub stub_table_ptr: u32
+    pub nids: Vec<u32>
+    pub addrs: Vec<u32>
+}
+
+pub struct Elf64Image {
+    pub e_type: u16
+    pub e_machine: u16
+    pub e_version: u32
+    pub e_entry: u64
+    pub e_phoff: u64
+    pub e_shoff: u64
+    pub e_phentsize: u16
+    pub e_phnum: u16
+    pub e_shentsize: u16
+    pub e_shnum: u16
+    pub e_shstrndx: u16
+    pub entry_opd: u32
+    pub entry_pc: u32
+    pub entry_toc: u32
+    pub tls_vaddr: u32
+    pub tls_filesz: u32
+    pub tls_memsz: u32
+    pub tls_align: u32
+    pub proc_param: ProcParamInfo
+    pub exports_start: u32
+    pub exports_end: u32
+    pub imports_start: u32
+    pub imports_end: u32
+    pub module_name: str
+    pub phdrs: Vec<Elf64Phdr>
+    pub shdrs: Vec<Elf64Shdr>
+    pub relocs: Vec<Elf64Rela>
+    pub exports: Vec<PrxLibTable>
+    pub imports: Vec<PrxLibTable>
+    pub load_segments_count: u32
+    pub total_loaded_bytes: u64
+}
+
+pub fn ha16(v: u32) -> u16 {
+    ha16_wrap(v)
+}
+
+@overflow(wrap)
+priv fn ha16_wrap(v: u32) -> u16 {
+    (((v >> 16u32) + ((v >> 15u32) & 1u32)) & 0xFFFFu32).to_u16()
+}
+
+priv fn is_elf64_be(bytes: [u8]) -> bool {
+    bytes.len() >= 64u64
+        && bytes[0] == 0x7Fu8
+        && bytes[1] == 0x45u8
+        && bytes[2] == 0x4Cu8
+        && bytes[3] == 0x46u8
+        && bytes[4] == ELFCLASS64
+        && bytes[5] == ELFDATA2MSB
+}
+
+@overflow(wrap)
+priv fn vaddr_to_file_off(phdrs: [Elf64Phdr], vaddr: u32) -> Option<u64> {
+    let va = vaddr.to_u64()
+    for i in 0u64..phdrs.len() {
+        let ph = phdrs[i]
+        if ph.p_type == PT_LOAD && ph.p_filesz > 0u64 {
+            if va >= ph.p_vaddr && va < ph.p_vaddr + ph.p_filesz {
+                return .Some(ph.p_offset + (va - ph.p_vaddr))
+            }
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn read_elf_cstr(bytes: [u8], off: u64, max_len: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_len {
+        let pos = off + i
+        if pos >= bytes.len() { break }
+        let c = bytes[pos]
+        if c == 0u8 { break }
+        out.push_byte(c)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+@overflow(wrap)
+priv fn parse_lib_tables(
+    bytes: [u8],
+    phdrs: [Elf64Phdr],
+    start_va: u32,
+    end_va: u32,
+    min_size: u8,
+) -> Vec<PrxLibTable> {
+    let list: Vec<PrxLibTable> = []
+    if start_va == 0u32 || end_va <= start_va {
+        return list
+    }
+    let .Some(off0) = vaddr_to_file_off(phdrs, start_va) else { return list }
+    let .Some(end_off) = vaddr_to_file_off(phdrs, end_va - 1u32) else { return list }
+    let limit = end_off + 1u64
+    let min_sz = min_size.to_u64()
+    loop (off: u64 = off0) {
+        if off >= limit || off + min_sz > bytes.len() { break }
+        let sz = bytes[off]
+        if sz == 0u8 || sz.to_u64() < 0x1Cu64 { break }
+        let version = ps3_core.read_be_u16(bytes, off + 2u64)
+        let attrs = ps3_core.read_be_u16(bytes, off + 4u64)
+        let num_funcs = ps3_core.read_be_u16(bytes, off + 6u64)
+        let num_vars = ps3_core.read_be_u16(bytes, off + 8u64)
+        let num_tlsvars = ps3_core.read_be_u16(bytes, off + 10u64)
+        let name_ptr = ps3_core.read_be_u32(bytes, off + 16u64)
+        let nid_ptr = ps3_core.read_be_u32(bytes, off + 20u64)
+        let stub_ptr = ps3_core.read_be_u32(bytes, off + 24u64)
+
+        let name = ""
+        if name_ptr != 0u32 {
+            if vaddr_to_file_off(phdrs, name_ptr) is .Some(noff) {
+                name = read_elf_cstr(bytes, noff, 128u64)
+            }
+        }
+        let nids: Vec<u32> = []
+        let addrs: Vec<u32> = []
+        let total = num_funcs.to_u64() + num_vars.to_u64() + num_tlsvars.to_u64()
+        if nid_ptr != 0u32 && total > 0u64 {
+            if vaddr_to_file_off(phdrs, nid_ptr) is .Some(nid_off) {
+                let stub_off_opt: Option<u64> = if stub_ptr != 0u32 { vaddr_to_file_off(phdrs, stub_ptr) } else { .None }
+                for j in 0u64..total {
+                    if nid_off + j * 4u64 + 4u64 <= bytes.len() {
+                        nids.push(ps3_core.read_be_u32(bytes, nid_off + j * 4u64))
+                    }
+                    if stub_off_opt is .Some(soff) {
+                        if soff + j * 4u64 + 4u64 <= bytes.len() {
+                            addrs.push(ps3_core.read_be_u32(bytes, soff + j * 4u64))
+                        }
+                    }
+                }
+            }
+        }
+        list.push(PrxLibTable {
+            name,
+            version,
+            attributes: attrs,
+            num_funcs,
+            num_vars,
+            num_tlsvars,
+            nid_table_ptr: nid_ptr,
+            stub_table_ptr: stub_ptr,
+            nids,
+            addrs,
+        })
+        continue(off + sz.to_u64())
+    }
+    list
+}
+
+@overflow(wrap)
+pub fn parse_elf64_bytes(bytes: [u8]) -> Result<Elf64Image, str> {
+    if !is_elf64_be(bytes) {
+        return .Err("not a 64-bit big-endian ELF")
+    }
+    let e_type = ps3_core.read_be_u16(bytes, 16u64)
+    let e_machine = ps3_core.read_be_u16(bytes, 18u64)
+    let e_version = ps3_core.read_be_u32(bytes, 20u64)
+    let e_entry = ps3_core.read_be_u64(bytes, 24u64)
+    let e_phoff = ps3_core.read_be_u64(bytes, 32u64)
+    let e_shoff = ps3_core.read_be_u64(bytes, 40u64)
+    let e_phentsize = ps3_core.read_be_u16(bytes, 54u64)
+    let e_phnum = ps3_core.read_be_u16(bytes, 56u64)
+    let e_shentsize = ps3_core.read_be_u16(bytes, 58u64)
+    let e_shnum = ps3_core.read_be_u16(bytes, 60u64)
+    let e_shstrndx = ps3_core.read_be_u16(bytes, 62u64)
+
+    let fsz = bytes.len()
+    let phdrs: Vec<Elf64Phdr> = []
+    let tls_vaddr = 0u32
+    let tls_filesz = 0u32
+    let tls_memsz = 0u32
+    let tls_align = 0u32
+    let exports_start = 0u32
+    let exports_end = 0u32
+    let imports_start = 0u32
+    let imports_end = 0u32
+    let module_name = ""
+    let proc_param = ProcParamInfo {
+        present: false,
+        size: 0u32,
+        magic: 0u32,
+        version: 0u32,
+        sdk_version: 0u32,
+        primary_prio: 0i32,
+        primary_stacksize: 0u32,
+        malloc_pagesize: 0u32,
+        ppc_seg: 0u32,
+    }
+    let relocs: Vec<Elf64Rela> = []
+
+    for i in 0u64..e_phnum.to_u64() {
+        let off = e_phoff + i * e_phentsize.to_u64()
+        if off + 56u64 > fsz { break }
+        let p_type = ps3_core.read_be_u32(bytes, off)
+        let p_flags = ps3_core.read_be_u32(bytes, off + 4u64)
+        let p_offset = ps3_core.read_be_u64(bytes, off + 8u64)
+        let p_vaddr = ps3_core.read_be_u64(bytes, off + 16u64)
+        let p_paddr = ps3_core.read_be_u64(bytes, off + 24u64)
+        let p_filesz = ps3_core.read_be_u64(bytes, off + 32u64)
+        let p_memsz = ps3_core.read_be_u64(bytes, off + 40u64)
+        let p_align = ps3_core.read_be_u64(bytes, off + 48u64)
+        phdrs.push(Elf64Phdr {
+            p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align,
+        })
+
+        if p_type == PT_TLS {
+            tls_vaddr = p_vaddr.to_u32()
+            tls_filesz = p_filesz.to_u32()
+            tls_memsz = p_memsz.to_u32()
+            tls_align = p_align.to_u32()
+        } else if p_type == PT_PROC_PARAM && p_filesz >= 28u64 && p_offset + 28u64 <= fsz {
+            proc_param = ProcParamInfo {
+                present: true,
+                size: ps3_core.read_be_u32(bytes, p_offset),
+                magic: ps3_core.read_be_u32(bytes, p_offset + 4u64),
+                version: ps3_core.read_be_u32(bytes, p_offset + 8u64),
+                sdk_version: ps3_core.read_be_u32(bytes, p_offset + 12u64),
+                primary_prio: ps3_core.read_be_u32(bytes, p_offset + 16u64).to_i32(),
+                primary_stacksize: ps3_core.read_be_u32(bytes, p_offset + 20u64),
+                malloc_pagesize: ps3_core.read_be_u32(bytes, p_offset + 24u64),
+                ppc_seg: if p_filesz >= 32u64 && p_offset + 32u64 <= fsz { ps3_core.read_be_u32(bytes, p_offset + 28u64) } else { 0u32 },
+            }
+        } else if p_type == PT_PROC_PRX_PARAM && p_filesz >= 32u64 && p_offset + 32u64 <= fsz {
+            let magic = ps3_core.read_be_u32(bytes, p_offset + 4u64)
+            if magic == PROC_PRX_PARAM_MAGIC {
+                exports_start = ps3_core.read_be_u32(bytes, p_offset + 16u64)
+                exports_end = ps3_core.read_be_u32(bytes, p_offset + 20u64)
+                imports_start = ps3_core.read_be_u32(bytes, p_offset + 24u64)
+                imports_end = ps3_core.read_be_u32(bytes, p_offset + 28u64)
+            }
+        } else if p_type == PT_SCE_PPURELA && p_filesz >= 24u64 {
+            let end = p_offset + p_filesz
+            let roff = p_offset
+            while roff + 24u64 <= end && roff + 24u64 <= fsz {
+                let r_offset = ps3_core.read_be_u64(bytes, roff)
+                let r_info = ps3_core.read_be_u64(bytes, roff + 8u64)
+                let r_addend = ps3_core.read_be_u64(bytes, roff + 16u64).to_i64()
+                relocs.push(Elf64Rela {
+                    r_offset,
+                    r_info,
+                    r_sym: (r_info >> 32u64).to_u32(),
+                    r_type: r_info.to_u32(),
+                    r_addend,
+                })
+                roff = roff + 24u64
+            }
+        }
+    }
+
+    let shdrs: Vec<Elf64Shdr> = []
+    if e_shoff != 0u64 && e_shnum > 0u16 {
+        for i in 0u64..e_shnum.to_u64() {
+            let off = e_shoff + i * e_shentsize.to_u64()
+            if off + 64u64 > fsz { break }
+            let sh_name = ps3_core.read_be_u32(bytes, off)
+            let sh_type = ps3_core.read_be_u32(bytes, off + 4u64)
+            let sh_flags = ps3_core.read_be_u64(bytes, off + 8u64)
+            let sh_addr = ps3_core.read_be_u64(bytes, off + 16u64)
+            let sh_offset = ps3_core.read_be_u64(bytes, off + 24u64)
+            let sh_size = ps3_core.read_be_u64(bytes, off + 32u64)
+            let sh_link = ps3_core.read_be_u32(bytes, off + 40u64)
+            let sh_info = ps3_core.read_be_u32(bytes, off + 44u64)
+            let sh_addralign = ps3_core.read_be_u64(bytes, off + 48u64)
+            let sh_entsize = ps3_core.read_be_u64(bytes, off + 56u64)
+            shdrs.push(Elf64Shdr {
+                sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+                sh_link, sh_info, sh_addralign, sh_entsize,
+            })
+            if sh_type == SHT_RELA && sh_size >= 24u64 {
+                let ent = if sh_entsize >= 24u64 { sh_entsize } else { 24u64 }
+                let end = sh_offset + sh_size
+                let roff = sh_offset
+                while roff + 24u64 <= end && roff + 24u64 <= fsz {
+                    let r_offset = ps3_core.read_be_u64(bytes, roff)
+                    let r_info = ps3_core.read_be_u64(bytes, roff + 8u64)
+                    let r_addend = ps3_core.read_be_u64(bytes, roff + 16u64).to_i64()
+                    relocs.push(Elf64Rela {
+                        r_offset,
+                        r_info,
+                        r_sym: (r_info >> 32u64).to_u32(),
+                        r_type: r_info.to_u32(),
+                        r_addend,
+                    })
+                    roff = roff + ent
+                }
+            }
+        }
+    }
+
+    // For PRX (ET_SCE_PPURELEXEC), module_info file offset is in first PT_LOAD's p_paddr
+    if e_type == ET_SCE_PPURELEXEC {
+        for i in 0u64..phdrs.len() {
+            let ph = phdrs[i]
+            if ph.p_type == PT_LOAD && ph.p_filesz > 0u64 {
+                let info_off = ph.p_paddr & 0xFFFFFFFFu64
+                if info_off + 52u64 <= fsz {
+                    module_name = read_elf_cstr(bytes, info_off + 4u64, 28u64)
+                    exports_start = ps3_core.read_be_u32(bytes, info_off + 36u64)
+                    exports_end = ps3_core.read_be_u32(bytes, info_off + 40u64)
+                    imports_start = ps3_core.read_be_u32(bytes, info_off + 44u64)
+                    imports_end = ps3_core.read_be_u32(bytes, info_off + 48u64)
+                }
+                break
+            }
+        }
+    }
+
+    let exports = parse_lib_tables(bytes, phdrs.view_of(), exports_start, exports_end, 0x1Cu8)
+    let imports = parse_lib_tables(bytes, phdrs.view_of(), imports_start, imports_end, 0x1Cu8)
+
+    .Ok(Elf64Image {
+        e_type,
+        e_machine,
+        e_version,
+        e_entry,
+        e_phoff,
+        e_shoff,
+        e_phentsize,
+        e_phnum,
+        e_shentsize,
+        e_shnum,
+        e_shstrndx,
+        entry_opd: e_entry.to_u32(),
+        entry_pc: 0u32,
+        entry_toc: 0u32,
+        tls_vaddr,
+        tls_filesz,
+        tls_memsz,
+        tls_align,
+        proc_param,
+        exports_start,
+        exports_end,
+        imports_start,
+        imports_end,
+        module_name,
+        phdrs,
+        shdrs,
+        relocs,
+        exports,
+        imports,
+        load_segments_count: 0u32,
+        total_loaded_bytes: 0u64,
+    })
+}
+
+// Loads a PS3 big-endian ELF64 into GuestVm (PT_LOAD + BSS zero-fill + OPD resolve)
+@overflow(wrap)
+pub fn load_ppu_elf_bytes(mut vm: ps3_vm.GuestVm, bytes: [u8]) -> Result<Elf64Image, str> {
+    let img = parse_elf64_bytes(bytes)?
+    let fsz = bytes.len()
+    let loaded = 0u32
+    let total_bytes = 0u64
+
+    for i in 0u64..img.phdrs.len() {
+        let ph = img.phdrs[i]
+        if ph.p_type != PT_LOAD || ph.p_memsz == 0u64 { continue }
+        if ph.p_offset > fsz || ph.p_filesz > fsz || ph.p_offset + ph.p_filesz > fsz {
+            return .Err("PT_LOAD file range exceeds ELF size")
+        }
+        let va = ph.p_vaddr.to_u32()
+        let memsz = ph.p_memsz.to_u32()
+        let prot: u8 = 0u8
+        if (ph.p_flags & 4u32) != 0u32 { prot = prot | ps3_vm.PROT_READ }
+        if (ph.p_flags & 2u32) != 0u32 { prot = prot | ps3_vm.PROT_WRITE }
+        if (ph.p_flags & 1u32) != 0u32 { prot = prot | ps3_vm.PROT_EXEC }
+        if prot == 0u8 { prot = ps3_vm.PROT_RWX }
+
+        let _ = vm.map_region(va, memsz, prot)
+        if ph.p_filesz > 0u64 {
+            let foff = ph.p_offset
+            for k in 0u64..ph.p_filesz {
+                vm.write_u8(va + k.to_u32(), bytes[foff + k])
+            }
+        }
+        if ph.p_memsz > ph.p_filesz {
+            vm.memset(va + ph.p_filesz.to_u32(), 0u8, ph.p_memsz - ph.p_filesz)
+        }
+        loaded = loaded + 1u32
+        total_bytes = total_bytes + ph.p_memsz
+    }
+
+    img.load_segments_count = loaded
+    img.total_loaded_bytes = total_bytes
+
+    // Resolve entry OPD ({u32 func, u32 toc}) from guest RAM
+    if img.entry_opd != 0u32 && vm.is_mapped(img.entry_opd) {
+        img.entry_pc = vm.read_u32(img.entry_opd)
+        img.entry_toc = vm.read_u32(img.entry_opd + 4u32)
+    }
+
+    .Ok(move img)
+}
+
+// ============================================================================
+// PRX Relocation Engine (direct VM apply + flat base-0 image pre-link)
+// Supports R_PPC64_ADDR32, ADDR64, REL24, REL14, ADDR16_LO/HI/HA,
+//          TOC16, TOC16_LO/HI/HA, and RELATIVE.
+// ============================================================================
+
+@overflow(wrap)
+pub fn apply_reloc_at_vm(
+    mut vm: ps3_vm.GuestVm,
+    r_type: u32,
+    patch_addr: u32,
+    sym_val: u64,
+    toc_base: u32,
+) -> bool {
+    match r_type {
+        0 => true,
+        1 => {
+            vm.write_u32(patch_addr, sym_val.to_u32())
+            true
+        }
+        38 => {
+            vm.write_u64(patch_addr, sym_val)
+            true
+        }
+        22 => {
+            vm.write_u64(patch_addr, sym_val)
+            true
+        }
+        4 => {
+            vm.write_u16(patch_addr, sym_val.to_u16())
+            true
+        }
+        5 => {
+            vm.write_u16(patch_addr, (sym_val.to_u32() >> 16u32).to_u16())
+            true
+        }
+        6 => {
+            vm.write_u16(patch_addr, ha16(sym_val.to_u32()))
+            true
+        }
+        10 => {
+            let insn = vm.read_u32(patch_addr)
+            let delta = (sym_val.to_u32() - patch_addr) & 0x03FFFFFCu32
+            vm.write_u32(patch_addr, (insn & 0xFC000003u32) | delta)
+            true
+        }
+        11 => {
+            let insn = vm.read_u32(patch_addr)
+            let delta = (sym_val.to_u32() - patch_addr) & 0x0000FFFCu32
+            vm.write_u32(patch_addr, (insn & 0xFFFF0003u32) | delta)
+            true
+        }
+        47 => {
+            let off = sym_val.to_u32() - toc_base
+            vm.write_u16(patch_addr, off.to_u16())
+            true
+        }
+        48 => {
+            let off = sym_val.to_u32() - toc_base
+            vm.write_u16(patch_addr, off.to_u16())
+            true
+        }
+        49 => {
+            let off = sym_val.to_u32() - toc_base
+            vm.write_u16(patch_addr, (off >> 16u32).to_u16())
+            true
+        }
+        50 => {
+            let off = sym_val.to_u32() - toc_base
+            vm.write_u16(patch_addr, ha16(off))
+            true
+        }
+        _ => false,
+    }
+}
+
+// Applies PT_SCE_PPURELA / SHT_RELA relocations in an Elf64Image to guest memory
+@overflow(wrap)
+pub fn apply_ppu_relocations(
+    mut vm: ps3_vm.GuestVm,
+    img: Elf64Image,
+    load_base: u32,
+    toc_base: u32,
+) -> Result<u32, str> {
+    let seg_vaddrs: Vec<u32> = []
+    for i in 0u64..img.phdrs.len() {
+        if img.phdrs[i].p_type == PT_LOAD {
+            seg_vaddrs.push(img.phdrs[i].p_vaddr.to_u32())
+        }
+    }
+    let applied = 0u32
+    for i in 0u64..img.relocs.len() {
+        let r = img.relocs[i]
+        let patch_seg = (r.r_sym & 0xFFu32).to_u64()
+        let sym_seg = ((r.r_sym >> 8u32) & 0xFFu32).to_u64()
+        let patch_base = if patch_seg < seg_vaddrs.len() { seg_vaddrs[patch_seg] } else { 0u32 }
+        let sym_base = if sym_seg < seg_vaddrs.len() { seg_vaddrs[sym_seg] } else { 0u32 }
+        let patch_addr = load_base + patch_base + r.r_offset.to_u32()
+        let sym_val = load_base.to_u64() + sym_base.to_u64() + r.r_addend.to_u64()
+        if apply_reloc_at_vm(mut vm, r.r_type, patch_addr, sym_val, toc_base) {
+            applied = applied + 1u32
+        }
+    }
+    .Ok(applied)
+}
+
+// Flattens a relocatable PRX into a base-0 byte image with relocations pre-applied for load_base
+@overflow(wrap)
+pub fn relocate_prx_flat_image(bytes: [u8], load_base: u32) -> Result<(Vec<u8>, Elf64Image), str> {
+    let img = parse_elf64_bytes(bytes)?
+    let seg_vaddrs: Vec<u32> = []
+    let max_end = 0u64
+    for i in 0u64..img.phdrs.len() {
+        let ph = img.phdrs[i]
+        if ph.p_type != PT_LOAD { continue }
+        seg_vaddrs.push(ph.p_vaddr.to_u32())
+        let end = ph.p_vaddr + ph.p_memsz
+        if end > max_end { max_end = end }
+    }
+    if seg_vaddrs.len() == 0u64 {
+        return .Err("no PT_LOAD segments")
+    }
+    let out = Vec.with_capacity<u8>(max_end)
+    for _i in 0u64..max_end {
+        out.push(0u8)
+    }
+    for i in 0u64..img.phdrs.len() {
+        let ph = img.phdrs[i]
+        if ph.p_type != PT_LOAD || ph.p_filesz == 0u64 { continue }
+        for k in 0u64..ph.p_filesz {
+            if ph.p_offset + k < bytes.len() && ph.p_vaddr + k < out.len() {
+                out[ph.p_vaddr + k] = bytes[ph.p_offset + k]
+            }
+        }
+    }
+    let raw = out.view_of_mut()
+    for i in 0u64..img.relocs.len() {
+        let r = img.relocs[i]
+        let pseg = (r.r_sym & 0xFFu32).to_u64()
+        let sseg = ((r.r_sym >> 8u32) & 0xFFu32).to_u64()
+        if pseg >= seg_vaddrs.len() || sseg >= seg_vaddrs.len() { continue }
+        let off = seg_vaddrs[pseg].to_u64() + r.r_offset
+        let val = load_base.to_u64() + seg_vaddrs[sseg].to_u64() + r.r_addend.to_u64()
+        let v32 = val.to_u32()
+        match r.r_type {
+            1 => {
+                if off + 4u64 <= raw.len() { ps3_core.write_be_u32(mut raw, off, v32) }
+            }
+            38 => {
+                if off + 8u64 <= raw.len() { ps3_core.write_be_u64(mut raw, off, val) }
+            }
+            4 => {
+                if off + 2u64 <= raw.len() { ps3_core.write_be_u16(mut raw, off, v32.to_u16()) }
+            }
+            5 => {
+                if off + 2u64 <= raw.len() { ps3_core.write_be_u16(mut raw, off, (v32 >> 16u32).to_u16()) }
+            }
+            6 => {
+                if off + 2u64 <= raw.len() { ps3_core.write_be_u16(mut raw, off, ha16(v32)) }
+            }
+            10 => {
+                if off + 4u64 <= raw.len() {
+                    let insn = ps3_core.read_be_u32(raw, off)
+                    let patch_ea = load_base + off.to_u32()
+                    let delta = (v32 - patch_ea) & 0x03FFFFFCu32
+                    ps3_core.write_be_u32(mut raw, off, (insn & 0xFC000003u32) | delta)
+                }
+            }
+            _ => {}
+        }
+    }
+    .Ok((move out, move img))
+}
+
+// Convenience loader reading an ELF64 from host disk (Linux & Windows)
+pub fn load_ppu_elf_file(mut vm: ps3_vm.GuestVm, path: str) -> Result<Elf64Image, str> needs { std.sys.Fs } {
+    let data = match (try std.sys.Fs.read(path)) {
+        .Ok(b) => b,
+        .Err(_) => return .Err("failed to read ELF file"),
+    }
+    load_ppu_elf_bytes(mut vm, data.view_of())
+}
+
+// ============================================================================
+// PRX Export Registry (port of ps3recomp/runtime/prx/prx_loader.c)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct PrxExport {
+    pub nid: u32
+    pub vaddr: u32
+}
+
+pub struct PrxExportRegistry {
+    pub entries: Map<u32, u32>
+}
+
+pub fn PrxExportRegistry.new() -> PrxExportRegistry {
+    PrxExportRegistry { entries: Map.new() }
+}
+
+pub fn PrxExportRegistry.register(mut reg: PrxExportRegistry, nid: u32, guest_addr: u32) {
+    if nid == 0u32 { return }
+    reg.entries.insert(nid, guest_addr)
+}
+
+pub fn PrxExportRegistry.resolve(reg: PrxExportRegistry, nid: u32) -> u32 {
+    reg.entries.get_cloned(nid) ?? 0u32
+}
+
+pub fn PrxExportRegistry.count(reg: PrxExportRegistry) -> u64 {
+    reg.entries.len()
+}
+
+pub fn PrxExportRegistry.load_image_exports(mut reg: PrxExportRegistry, img: Elf64Image, load_base: u32) -> u32 {
+    let published = 0u32
+    for i in 0u64..img.exports.len() {
+        let .Some(lib) = img.exports.get_view(i) else { continue }
+        let n = if lib.nids.len() < lib.addrs.len() { lib.nids.len() } else { lib.addrs.len() }
+        for j in 0u64..n {
+            let nid = lib.nids[j]
+            if nid != 0u32 {
+                reg.register(nid, load_base + lib.addrs[j])
+                published = published + 1u32
+            }
+        }
+    }
+    published
+}

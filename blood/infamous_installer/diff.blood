@@ -1,0 +1,756 @@
+namespace infamous_installer.diff
+
+// Pure-Blood patience-style unified diff generator & strict patch applier.
+// Mirrors installer/src/diff.rs:
+// - Unique-line anchors with patience-sorting LIS
+// - Bounded Myers O(ND) fallback for gaps without unique lines
+// - Exact line-terminator preservation (LF and CRLF)
+// - `# eol lf` / `# eol crlf` header conversion when entire files differ only in EOL
+// - `\ No newline at end of file` handling
+// - Strict context and removal verification at recorded line numbers
+
+@derive(Copy, Eq)
+pub struct LineSpan {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq)
+pub enum Tag {
+    Equal
+    Delete
+    Insert
+}
+
+@derive(Copy, Eq)
+pub enum Eol {
+    Lf
+    Crlf
+}
+
+@derive(Copy, Eq)
+pub struct PatchStats {
+    pub hunks: u64
+    pub added_lines: u64
+    pub removed_lines: u64
+    pub added_bytes: u64
+}
+
+pub struct PatchResult {
+    pub bytes: Vec<u8>
+    pub stats: PatchStats
+}
+
+const NO_NL: str = "\\ No newline at end of file\n"
+const EOL_LF: str = "# eol lf\n"
+const EOL_CRLF: str = "# eol crlf\n"
+
+pub fn split_lines(data: [u8]) -> Vec<LineSpan> {
+    let out: Vec<LineSpan> = []
+    let start: u64 = 0
+    for i in 0u64..data.len() {
+        if data[i] == '\n' {
+            out.push(LineSpan { start, end: i + 1 })
+            start = i + 1
+        }
+    }
+    if start < data.len() {
+        out.push(LineSpan { start, end: data.len() })
+    }
+    out
+}
+
+priv fn span_eq(a: [u8], sa: LineSpan, b: [u8], sb: LineSpan) -> bool {
+    let la = sa.end - sa.start
+    let lb = sb.end - sb.start
+    if la != lb {
+        return false
+    }
+    for i in 0u64..la {
+        if a[sa.start + i] != b[sb.start + i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn span_hash(data: [u8], sp: LineSpan) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in sp.start..sp.end {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn push_n(mut out: Vec<Tag>, t: Tag, n: u64) {
+    for _ in 0u64..n {
+        out.push(t)
+    }
+}
+
+@derive(Copy, Eq)
+struct AnchorRec {
+    count_a: u32
+    idx_a: u64
+    count_b: u32
+    idx_b: u64
+    collided: bool
+    span_a: LineSpan
+}
+
+@derive(Copy, Eq)
+struct AnchorPair {
+    i: u64
+    j: u64
+}
+
+priv fn unique_anchors(
+    a_buf: [u8],
+    a: Vec<LineSpan>,
+    a_lo: u64,
+    a_hi: u64,
+    b_buf: [u8],
+    b: Vec<LineSpan>,
+    b_lo: u64,
+    b_hi: u64,
+) -> Vec<AnchorPair> {
+    let m: Map<u64, AnchorRec> = Map.new()
+    for i in a_lo..a_hi {
+        let sp = a[i]
+        let h = span_hash(a_buf, sp)
+        match m.get_view(h) {
+            .None => {
+                m.insert(h, AnchorRec {
+                    count_a: 1u32,
+                    idx_a: i,
+                    count_b: 0u32,
+                    idx_b: 0,
+                    collided: false,
+                    span_a: sp,
+                })
+            }
+            .Some(existing) => {
+                let rec = AnchorRec {
+                    count_a: existing.count_a + 1u32,
+                    idx_a: existing.idx_a,
+                    count_b: existing.count_b,
+                    idx_b: existing.idx_b,
+                    collided: existing.collided || !span_eq(a_buf, existing.span_a, a_buf, sp),
+                    span_a: existing.span_a,
+                }
+                m.insert(h, rec)
+            }
+        }
+    }
+    for j in b_lo..b_hi {
+        let sp = b[j]
+        let h = span_hash(b_buf, sp)
+        if m.get_view(h) is .Some(existing) {
+            let same = span_eq(a_buf, existing.span_a, b_buf, sp)
+            let rec = AnchorRec {
+                count_a: existing.count_a,
+                idx_a: existing.idx_a,
+                count_b: if same { existing.count_b + 1u32 } else { existing.count_b },
+                idx_b: if same { j } else { existing.idx_b },
+                collided: existing.collided || !same,
+                span_a: existing.span_a,
+            }
+            m.insert(h, rec)
+        }
+    }
+    let pairs: Vec<AnchorPair> = []
+    let entries = m.into_entries()
+    for idx in 0u64..entries.len() {
+        let rec = entries[idx].1
+        if !rec.collided && rec.count_a == 1u32 && rec.count_b == 1u32 {
+            pairs.push(AnchorPair { i: rec.idx_a, j: rec.idx_b })
+        }
+    }
+    pairs.sort_by { x, y =>
+        if x.i < y.i {
+            .Less
+        } else if x.i > y.i {
+            .Greater
+        } else if x.j < y.j {
+            .Less
+        } else if x.j > y.j {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    if pairs.len() == 0 {
+        return []
+    }
+    // Patience sorting LIS over j
+    let tails: Vec<u64> = []
+    let prev: Vec<u64> = Vec.with_capacity(pairs.len())
+    let none_idx: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for _ in 0u64..pairs.len() {
+        prev.push(none_idx)
+    }
+    for k in 0u64..pairs.len() {
+        let j = pairs[k].j
+        let lo: u64 = 0
+        let hi: u64 = tails.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if pairs[tails[mid]].j < j {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo > 0 {
+            prev[k] = tails[lo - 1]
+        }
+        if lo == tails.len() {
+            tails.push(k)
+        } else {
+            tails[lo] = k
+        }
+    }
+    let chain: Vec<AnchorPair> = []
+    let k = tails[tails.len() - 1]
+    while k != none_idx {
+        chain.push(pairs[k])
+        k = prev[k]
+    }
+    chain.reverse()
+    chain
+}
+
+priv fn myers_or_replace(
+    a_buf: [u8],
+    a: Vec<LineSpan>,
+    a_lo: u64,
+    a_hi: u64,
+    b_buf: [u8],
+    b: Vec<LineSpan>,
+    b_lo: u64,
+    b_hi: u64,
+    mut out: Vec<Tag>,
+) {
+    let n = (a_hi - a_lo).to_i64()
+    let m = (b_hi - b_lo).to_i64()
+    let sum = (n + m).to_u64()
+    let max_d_u = if sum < 2000 { sum } else { 2000 }
+    let max_d = max_d_u.to_i64()
+    let off = max_d + 1
+    let v_len = (2 * off + 1).to_u64()
+    let v: Vec<i64> = Vec.with_capacity(v_len)
+    for _ in 0u64..v_len {
+        v.push(0)
+    }
+    let trace: Vec<Vec<i64>> = []
+    let found = false
+    for d in 0i64..(max_d + 1) {
+        trace.push(v.clone())
+        let k = -d
+        while k <= d {
+            let x: i64 = if k == -d || (k != d && v[(k - 1 + off).to_u64()] < v[(k + 1 + off).to_u64()]) {
+                v[(k + 1 + off).to_u64()]
+            } else {
+                v[(k - 1 + off).to_u64()] + 1
+            }
+            let y = x - k
+            while x < n && y < m && span_eq(a_buf, a[a_lo + x.to_u64()], b_buf, b[b_lo + y.to_u64()]) {
+                x += 1
+                y += 1
+            }
+            v[(k + off).to_u64()] = x
+            if x >= n && y >= m {
+                found = true
+                break
+            }
+            k += 2
+        }
+        if found {
+            break
+        }
+        if d.to_u64() * sum > 50000000 {
+            break
+        }
+    }
+    if !found {
+        push_n(mut out, .Delete, a_hi - a_lo)
+        push_n(mut out, .Insert, b_hi - b_lo)
+        return
+    }
+    let rev: Vec<Tag> = []
+    let x = n
+    let y = m
+    let d_idx = trace.len()
+    while d_idx > 1 {
+        d_idx -= 1
+        let d = d_idx.to_i64()
+        let vd = trace[d_idx]
+        let k = x - y
+        let prev_k = if k == -d || (k != d && vd[(k - 1 + off).to_u64()] < vd[(k + 1 + off).to_u64()]) {
+            k + 1
+        } else {
+            k - 1
+        }
+        let prev_x = vd[(prev_k + off).to_u64()]
+        let prev_y = prev_x - prev_k
+        let sx = if prev_k == k + 1 { prev_x } else { prev_x + 1 }
+        let sy = if prev_k == k + 1 { prev_y + 1 } else { prev_y }
+        while x > sx && y > sy {
+            rev.push(.Equal)
+            x -= 1
+            y -= 1
+        }
+        if prev_k == k + 1 {
+            rev.push(.Insert)
+        } else {
+            rev.push(.Delete)
+        }
+        x = prev_x
+        y = prev_y
+    }
+    while x > 0 && y > 0 {
+        rev.push(.Equal)
+        x -= 1
+        y -= 1
+    }
+    rev.reverse()
+    for i in 0u64..rev.len() {
+        out.push(rev[i])
+    }
+}
+
+priv fn diff_range(
+    a_buf: [u8],
+    a: Vec<LineSpan>,
+    a_lo: u64,
+    a_hi: u64,
+    b_buf: [u8],
+    b: Vec<LineSpan>,
+    b_lo: u64,
+    b_hi: u64,
+    mut out: Vec<Tag>,
+) {
+    let pre: u64 = 0
+    while a_lo + pre < a_hi && b_lo + pre < b_hi && span_eq(a_buf, a[a_lo + pre], b_buf, b[b_lo + pre]) {
+        pre += 1
+    }
+    let a2_lo = a_lo + pre
+    let b2_lo = b_lo + pre
+    let suf: u64 = 0
+    while a_hi - suf > a2_lo && b_hi - suf > b2_lo && span_eq(a_buf, a[a_hi - suf - 1], b_buf, b[b_hi - suf - 1]) {
+        suf += 1
+    }
+    let a3_hi = a_hi - suf
+    let b3_hi = b_hi - suf
+    push_n(mut out, .Equal, pre)
+    if a2_lo == a3_hi || b2_lo == b3_hi {
+        push_n(mut out, .Delete, a3_hi - a2_lo)
+        push_n(mut out, .Insert, b3_hi - b2_lo)
+    } else {
+        let anchors = unique_anchors(a_buf, a, a2_lo, a3_hi, b_buf, b, b2_lo, b3_hi)
+        if anchors.len() == 0 {
+            myers_or_replace(a_buf, a, a2_lo, a3_hi, b_buf, b, b2_lo, b3_hi, mut out)
+        } else {
+            let ai = a2_lo
+            let bi = b2_lo
+            for idx in 0u64..anchors.len() {
+                let ap = anchors[idx]
+                diff_range(a_buf, a, ai, ap.i, b_buf, b, bi, ap.j, mut out)
+                out.push(.Equal)
+                ai = ap.i + 1
+                bi = ap.j + 1
+            }
+            diff_range(a_buf, a, ai, a3_hi, b_buf, b, bi, b3_hi, mut out)
+        }
+    }
+    push_n(mut out, .Equal, suf)
+}
+
+pub fn diff_lines(a_buf: [u8], a: Vec<LineSpan>, b_buf: [u8], b: Vec<LineSpan>) -> Vec<Tag> {
+    let cap = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<Tag> = Vec.with_capacity(cap)
+    diff_range(a_buf, a, 0, a.len(), b_buf, b, 0, b.len(), mut out)
+    out
+}
+
+pub fn dominant_eol(data: [u8]) -> Option<Eol> {
+    let lf: u64 = 0
+    let crlf: u64 = 0
+    for i in 0u64..data.len() {
+        if data[i] == '\n' {
+            lf += 1
+            if i > 0 && data[i - 1] == '\r' {
+                crlf += 1
+            }
+        }
+    }
+    if lf == 0 {
+        return .None
+    }
+    if crlf * 2 > lf {
+        .Some(.Crlf)
+    } else {
+        .Some(.Lf)
+    }
+}
+
+pub fn convert_eol(data: [u8], eol: Eol) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 32)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == '\r' && i + 1 < data.len() && data[i + 1] == '\n' {
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            if eol is .Crlf {
+                out.push_byte('\r')
+            }
+            out.push_byte('\n')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_vec()
+}
+
+pub fn is_binary(data: [u8]) -> bool {
+    for i in 0u64..data.len() {
+        if data[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_patch_line(mut out: std.bytes.Bytes, prefix: u8, src: [u8], sp: LineSpan) {
+    out.push_byte(prefix)
+    out.push_bytes(src[sp.start..sp.end])
+    if sp.end == sp.start || src[sp.end - 1] != '\n' {
+        out.push_byte('\n')
+        out.push_str(NO_NL)
+    }
+}
+
+priv fn make_patch_raw(old: [u8], new: [u8], name: str, ctx: u64) -> PatchResult {
+    let a = split_lines(old)
+    let b = split_lines(new)
+    let tags = diff_lines(old, a, new, b)
+    let stats = PatchStats { hunks: 0, added_lines: 0, removed_lines: 0, added_bytes: 0 }
+    let pos_a: Vec<u64> = Vec.with_capacity(tags.len())
+    let pos_b: Vec<u64> = Vec.with_capacity(tags.len())
+    let ai: u64 = 0
+    let bi: u64 = 0
+    let changes: Vec<u64> = []
+    for k in 0u64..tags.len() {
+        pos_a.push(ai)
+        pos_b.push(bi)
+        match tags[k] {
+            .Equal => {
+                ai += 1
+                bi += 1
+            }
+            .Delete => {
+                changes.push(k)
+                ai += 1
+            }
+            .Insert => {
+                changes.push(k)
+                bi += 1
+            }
+        }
+    }
+    if changes.len() == 0 {
+        return PatchResult { bytes: [], stats }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- a/$name\n+++ b/$name\n")
+    let c: u64 = 0
+    while c < changes.len() {
+        let first = changes[c]
+        let start = if first > ctx { first - ctx } else { 0 }
+        let last = first
+        while c + 1 < changes.len() && changes[c + 1] - last <= 2 * ctx + 1 {
+            c += 1
+            last = changes[c]
+        }
+        c += 1
+        let end_raw = last + ctx + 1
+        let end = if end_raw < tags.len() { end_raw } else { tags.len() }
+        let a0 = pos_a[start]
+        let b0 = pos_b[start]
+        let na: u64 = 0
+        let nb: u64 = 0
+        for k in start..end {
+            match tags[k] {
+                .Equal => {
+                    na += 1
+                    nb += 1
+                }
+                .Delete => na += 1,
+                .Insert => nb += 1,
+            }
+        }
+        let sa = if na == 0 { a0 } else { a0 + 1 }
+        let sb = if nb == 0 { b0 } else { b0 + 1 }
+        out.push_str("@@ -$sa,$na +$sb,$nb @@\n")
+        stats.hunks += 1
+        for k in start..end {
+            let pa = pos_a[k]
+            let pb = pos_b[k]
+            match tags[k] {
+                .Equal => push_patch_line(mut out, ' ', old, a[pa]),
+                .Delete => {
+                    stats.removed_lines += 1
+                    push_patch_line(mut out, '-', old, a[pa])
+                }
+                .Insert => {
+                    stats.added_lines += 1
+                    stats.added_bytes += b[pb].end - b[pb].start
+                    push_patch_line(mut out, '+', new, b[pb])
+                }
+            }
+        }
+    }
+    PatchResult { bytes: out.into_vec(), stats }
+}
+
+pub fn make_patch(old: [u8], new: [u8], name: str, ctx: u64) -> PatchResult {
+    if !std.bytes.eq(old, new) {
+        if dominant_eol(old) is .Some(eo) {
+            if dominant_eol(new) is .Some(en) {
+                if eo != en {
+                    let conv = convert_eol(old, en)
+                    let raw = make_patch_raw(conv.view_of(), new, name, ctx)
+                    let out = std.bytes.Bytes.with_capacity(raw.bytes.len() + name.len() * 2 + 32)
+                    if en is .Lf {
+                        out.push_str(EOL_LF)
+                    } else {
+                        out.push_str(EOL_CRLF)
+                    }
+                    if raw.bytes.len() == 0 {
+                        out.push_str("--- a/$name\n+++ b/$name\n")
+                    } else {
+                        out.push_bytes(raw.bytes.view_of())
+                    }
+                    return PatchResult { bytes: out.into_vec(), stats: raw.stats }
+                }
+            }
+        }
+    }
+    make_patch_raw(old, new, name, ctx)
+}
+
+// ============================================================================
+// Unified diff parser & strict applier
+// ============================================================================
+
+@derive(Copy, Eq)
+struct HunkLine {
+    tag: u8
+    span: LineSpan
+}
+
+struct Hunk {
+    old_start: u64
+    old_count: u64
+    lines: Vec<HunkLine>
+}
+
+@derive(Copy, Eq)
+struct RangePair {
+    start: u64
+    count: u64
+}
+
+priv fn parse_range(s: str) -> Option<RangePair> {
+    let pair = std.text.split_once(s, ",") catch {
+        _ => {
+            let st = infamous_installer.util.parse_u64_radix(s, 10u8) catch { _ => return .None }
+            return .Some(RangePair { start: st, count: 1 })
+        }
+    }
+    let st = infamous_installer.util.parse_u64_radix(pair.before, 10u8) catch { _ => return .None }
+    let cnt = infamous_installer.util.parse_u64_radix(pair.after, 10u8) catch { _ => return .None }
+    .Some(RangePair { start: st, count: cnt })
+}
+
+priv fn span_starts_with(data: [u8], sp: LineSpan, lit: str) -> bool {
+    let len = sp.end - sp.start
+    if len < lit.len() {
+        return false
+    }
+    for i in 0u64..lit.len() {
+        if data[sp.start + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn span_eq_str(data: [u8], sp: LineSpan, lit: str) -> bool {
+    let len = sp.end - sp.start
+    if len != lit.len() {
+        return false
+    }
+    for i in 0u64..len {
+        if data[sp.start + i] != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn span_is_blank(data: [u8], sp: LineSpan) -> bool {
+    for i in sp.start..sp.end {
+        if !std.text.is_ascii_space(data[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_patch(patch: [u8]) -> Vec<Hunk> fails { infamous_installer.util.InstallError } {
+    let raw = split_lines(patch)
+    let hunks: Vec<Hunk> = []
+    let k: u64 = 0
+    while k < raw.len() {
+        let l = raw[k]
+        k += 1
+        if span_starts_with(patch, l, "--- ") || span_starts_with(patch, l, "+++ ") || span_starts_with(patch, l, "# ") {
+            continue
+        }
+        if span_starts_with(patch, l, "@@ ") {
+            let line_s = std.text.from_utf8_lossy(patch[l.start..l.end])
+            let trimmed = line_s.trim()
+            let parts = std.text.split_whitespace(trimmed)
+            if parts.len() < 4 || !parts[1].starts_with("-") || !parts[2].starts_with("+") {
+                fail infamous_installer.util.err("bad hunk header: $trimmed")
+            }
+            let .Some(old_r) = parse_range(parts[1][1..]) else {
+                fail infamous_installer.util.err("bad hunk header: $trimmed")
+            }
+            let .Some(new_r) = parse_range(parts[2][1..]) else {
+                fail infamous_installer.util.err("bad hunk header: $trimmed")
+            }
+            let lines: Vec<HunkLine> = []
+            let seen_old: u64 = 0
+            let seen_new: u64 = 0
+            while (seen_old < old_r.count || seen_new < new_r.count) && k < raw.len() {
+                let hl = raw[k]
+                k += 1
+                if hl.end <= hl.start {
+                    fail infamous_installer.util.err("empty line in hunk at -${old_r.start}")
+                }
+                let tag = patch[hl.start]
+                let body_start = hl.start + 1
+                let body_end = hl.end
+                if k < raw.len() && span_eq_str(patch, raw[k], NO_NL) {
+                    k += 1
+                    if body_end > body_start && patch[body_end - 1] == '\n' {
+                        body_end -= 1
+                    }
+                }
+                match tag {
+                    ' ' => {
+                        seen_old += 1
+                        seen_new += 1
+                    }
+                    '-' => seen_old += 1,
+                    '+' => seen_new += 1,
+                    _ => fail infamous_installer.util.err("bad line in hunk at -${old_r.start}"),
+                }
+                lines.push(HunkLine { tag, span: LineSpan { start: body_start, end: body_end } })
+            }
+            if seen_old != old_r.count || seen_new != new_r.count {
+                fail infamous_installer.util.err("truncated hunk at -${old_r.start}")
+            }
+            hunks.push(Hunk {
+                old_start: old_r.start,
+                old_count: old_r.count,
+                lines,
+            })
+            continue
+        }
+        if span_is_blank(patch, l) {
+            continue
+        }
+        let bad = std.text.trim_end(std.text.from_utf8_lossy(patch[l.start..l.end]))
+        fail infamous_installer.util.err("unexpected line in patch: $bad")
+    }
+    hunks
+}
+
+pub fn apply_patch(old: [u8], patch: [u8]) -> Vec<u8> fails { infamous_installer.util.InstallError } {
+    let lf_head = std.bytes.Bytes.with_capacity(EOL_LF.len())
+    lf_head.push_str(EOL_LF)
+    let crlf_head = std.bytes.Bytes.with_capacity(EOL_CRLF.len())
+    crlf_head.push_str(EOL_CRLF)
+    let use_conv = false
+    let conv_buf: Vec<u8> = []
+    if infamous_installer.util.bytes_starts_with(patch, lf_head.view_of()) {
+        conv_buf = convert_eol(old, .Lf)
+        use_conv = true
+    } else if infamous_installer.util.bytes_starts_with(patch, crlf_head.view_of()) {
+        conv_buf = convert_eol(old, .Crlf)
+        use_conv = true
+    }
+    let active_old: [u8] = if use_conv { conv_buf.view_of() } else { old }
+    let src = split_lines(active_old)
+    let hunks = parse_patch(patch)?
+    let out = std.bytes.Bytes.with_capacity(active_old.len() + patch.len())
+    let cur: u64 = 0
+    for hi in 0u64..hunks.len() {
+        let h = hunks[hi]
+        let at: u64 = if h.old_count == 0 {
+            h.old_start
+        } else {
+            if h.old_start == 0 {
+                fail infamous_installer.util.err("hunk at line 0 is invalid")
+            }
+            h.old_start - 1
+        }
+        if at < cur || at > src.len() {
+            fail infamous_installer.util.err("hunk at line ${h.old_start} is out of order or past the end")
+        }
+        for i in cur..at {
+            let sp = src[i]
+            out.push_bytes(active_old[sp.start..sp.end])
+        }
+        cur = at
+        for li in 0u64..h.lines.len() {
+            let hl = h.lines[li]
+            match hl.tag {
+                ' ' => {
+                    if cur >= src.len() || !span_eq(active_old, src[cur], patch, hl.span) {
+                        fail infamous_installer.util.err("context mismatch at line ${cur + 1} (hunk at ${h.old_start})")
+                    }
+                    out.push_bytes(patch[hl.span.start..hl.span.end])
+                    cur += 1
+                }
+                '-' => {
+                    if cur >= src.len() || !span_eq(active_old, src[cur], patch, hl.span) {
+                        fail infamous_installer.util.err("context mismatch at line ${cur + 1} (hunk at ${h.old_start})")
+                    }
+                    cur += 1
+                }
+                _ => out.push_bytes(patch[hl.span.start..hl.span.end]),
+            }
+        }
+    }
+    for i in cur..src.len() {
+        let sp = src[i]
+        out.push_bytes(active_old[sp.start..sp.end])
+    }
+    out.into_vec()
+}
+
+pub fn apply_patch_file(target_path: str, patch_path: str) needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let old = infamous_installer.util.read_bytes(target_path)?
+    let patch = infamous_installer.util.read_bytes(patch_path)?
+    let updated = apply_patch(old.view_of(), patch.view_of())?
+    infamous_installer.util.write_file(target_path, updated.view_of())?
+}

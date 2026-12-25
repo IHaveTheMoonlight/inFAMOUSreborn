@@ -201,9 +201,8 @@ static void lodx233_print(void)
 }
 
 /* distance test entry: kind 0..4 = op 3,4,5,C,D; r82 = record */
-static void lodx233_test(spu_context* ctx, int kind)
+static __attribute__((noinline)) void lodx233_test_slow(spu_context* ctx, int kind)
 {
-    if (s_l233_init != 2) return;
     int set = 0;   /* v235A: follow the LOD_CLASS_SCALES rotation when active, else PS3_AB phases */
     if (s_l233_nsets > 1) { const int a = g_lodx_ab_set; set = (int)((unsigned)(a >= 0 ? a : g_ab_phase) % (unsigned)s_l233_nsets); }
     if (!s_l233_stats && g_l233_ident[set]) return;
@@ -259,5 +258,10 @@ static void lodx233_test(spu_context* ctx, int kind)
           else { s_l233_next = now + 50; lodx233_print(); }
 #endif
       } }
+}
+static inline __attribute__((always_inline)) void lodx233_test(spu_context* ctx, int kind)
+{
+    if (__builtin_expect(s_l233_init != 2, 1)) return;
+    lodx233_test_slow(ctx, kind);
 }
 #endif

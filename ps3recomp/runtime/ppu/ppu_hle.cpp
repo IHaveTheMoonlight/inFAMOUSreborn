@@ -18,6 +18,7 @@
  */
 #include "ppu_recomp.h"   /* ppu_context */
 #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
+#include "ps3emu/blood_hybrid.h"
 #include "ps3emu/milestone.h" /* ps3_msf -- boot milestone log */
 #include <stdlib.h>       /* getenv */
 #include <stdint.h>
@@ -42,10 +43,54 @@ static ps3_nid_entry  g_hle_storage[HLE_NID_CAP];
 static ps3_nid_table  g_hle_nids;
 static int            g_hle_inited = 0;
 
+/* Unified read-mostly config & fast-dispatch gate (initialized once by hle_cfg_init).
+ * Kept on its own cache line, completely isolated from g_last_hle_name / g_icall_main. */
+#define HLE_HT_CAP  8192u
+#define HLE_HT_MASK (HLE_HT_CAP - 1u)
+struct HleFastEntry {
+    uint32_t nid;
+    uint32_t kind;   /* 0 = empty, 1 = generic, 2 = ctx, 3 = force slow path */
+    void*    fn;
+};
+struct HleFastTable {
+    HleFastEntry entries[HLE_HT_CAP];
+    const char*  names[HLE_HT_CAP];
+};
+static HleFastTable s_hle_ht_buf[2];
+
+alignas(64) static int           s_hle_fast_mode  = 0;   /* 1 = fast table, 2 = fast table + direct lwmutex */
+static int                       s_fz_off         = 0;
+static int                       s_nospill        = 0;
+static int                       s_inflight_on    = 1;
+static HleFastTable*             s_hle_ht_cur     = nullptr;
+static int                       s_hle_cfg_inited = 0;
+static int                       s_hle_ht_dirty   = 1;
+static int                       s_hle_cfg_lock   = 0;
+static int                       s_hle_ht_lock    = 0;
+static int                       s_hle_has_prx    = 0;
+static int                       s_gcm_trace_done = 0;
+static int                       s_gcm_trace_g    = 0;
+static int                       s_cache_on       = 1;
+static int                       s_cache_verify   = 0;
+static int                       s_msf_off        = 1;
+static int                       s_ptrcheck       = 0;
+static int                       s_tunerfix       = 0;
+static int                       s_exit_chain     = 0;
+static int                       s_hle_diag_any   = 0;
+static int                       s_bt_every       = 0;
+static int                       s_trace          = 0;
+static long long                 s_trace_at       = 0;
+static long long                 s_trace_tid      = -1;
+static time_t                    s_trace_t0       = 0;
+static long                      s_ha             = 0;
+static int                       s_hangdump_on    = 0;
+
 extern "C" void ps3_hle_register(uint32_t nid, const char* name, void* handler)
 {
     if (!g_hle_inited) { ps3_nid_table_init(&g_hle_nids, g_hle_storage, HLE_NID_CAP); g_hle_inited = 1; }
     ps3_nid_table_add(&g_hle_nids, nid, name, handler);
+    __atomic_store_n(&s_hle_ht_dirty, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_hle_fast_mode, 0, __ATOMIC_RELEASE);
 }
 
 extern "C" uint32_t ps3_hle_count(void) { return g_hle_inited ? g_hle_nids.count : 0; }
@@ -69,6 +114,8 @@ extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn 
         g_ctx[g_ctx_count].nid = nid; g_ctx[g_ctx_count].fn = fn;
         g_ctx[g_ctx_count].name = name ? name : "?";   /* named in the milestone log */
         g_ctx_count++;
+        __atomic_store_n(&s_hle_ht_dirty, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_hle_fast_mode, 0, __ATOMIC_RELEASE);
     }
 }
 
@@ -90,12 +137,41 @@ typedef uint64_t (*hle_generic)(uint64_t, uint64_t, uint64_t, uint64_t,
                                 uint64_t, uint64_t, uint64_t, uint64_t);
 
 /* Host VM store (defined in ppu_loader.cpp) — used for the TOC save below. */
+#include "ppu_store_observer.h"
+extern "C" uint8_t*      vm_base;
+extern "C" uint64_t      g_ppu_st_lim2;
+extern "C" unsigned char s_coh_bitmap[];
 void vm_write64(uint64_t addr, uint64_t val);
 
+static inline void hle_vm_write64_fast(uint64_t a, uint64_t v)
+{
+    const uint32_t x = (uint32_t)a;
+    if (__builtin_expect((uint64_t)(uint32_t)(x - 0x1000u) + 8u <= g_ppu_st_lim2 &&
+                         (x & 127u) <= 120u, 1)) {
+        const uint32_t line = x >> 7;
+        if (__builtin_expect(((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) == 0u, 1)) {
+            const uint64_t be = __builtin_bswap64(v);
+            memcpy(vm_base + x, &be, 8);
+            return;
+        }
+    }
+    vm_write64(a, v);
+}
+
+#ifdef _MSC_VER
+#define HLE_NOINLINE __declspec(noinline)
+#else
+#define HLE_NOINLINE __attribute__((noinline))
+#endif
+
 /* Breadcrumb for the crash reporter: the last firmware import dispatched, so a
- * host AV inside an HLE handler names the culprit NID/function. */
-extern "C" uint32_t    g_last_hle_nid  = 0;
-extern "C" const char* g_last_hle_name = "";
+ * host AV inside an HLE handler names the culprit NID/function. Isolated on its
+ * own cache line and only written when HLESTAT is enabled so cross-thread HLE
+ * calls never bounce g_abx / g_hlestat_on / fast-path config globals. */
+extern "C" {
+alignas(64) uint32_t    g_last_hle_nid  = 0;
+const char*             g_last_hle_name = "";
+}
 
 /* Which HLE each guest thread is currently INSIDE, indexed by ctx->thread_id.
  *
@@ -114,14 +190,37 @@ extern "C" const char* g_hle_inflight[PS3_HLE_INFLIGHT_MAX] = { nullptr };
  * HLE stub. prx_resolve_export returns 0 when no PRX exports the NID, so this is
  * a no-op when no PRX is loaded. */
 extern "C" uint32_t prx_resolve_export(uint32_t nid);
+extern "C" uint32_t prx_export_registry_count(void);
 extern "C" void     ps3_indirect_call(ppu_context* ctx);
 extern "C" uint32_t vm_read32(uint64_t a);
 extern "C" void     vm_write32(uint64_t a, uint32_t v);
 extern "C" uint64_t ppu_guest_call(uint32_t opd,
                                     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
-/* Weak: builds that don't link cellGcmSys.c (test harnesses) get a null and skip. */
+/* Weak on POSIX: builds that don't link cellGcmSys.c (test harnesses) get a null and skip. */
+#ifdef _WIN32
+extern "C" void ppu_gcm_pump(void);
+extern "C" volatile long g_gcm_user_pending;
+extern "C" void hle_sys_lwmutex_lock_fast(ppu_context* ctx);
+extern "C" void hle_sys_lwmutex_unlock_fast(ppu_context* ctx);
+#else
 extern "C" __attribute__((weak)) void ppu_gcm_pump(void);
+extern "C" __attribute__((weak)) volatile long g_gcm_user_pending;
+extern "C" __attribute__((weak)) void hle_sys_lwmutex_lock_fast(ppu_context* ctx);
+extern "C" __attribute__((weak)) void hle_sys_lwmutex_unlock_fast(ppu_context* ctx);
+#endif
+
+static inline void hle_gcm_pump_if_pending(void)
+{
+#ifdef _WIN32
+    if (__builtin_expect(__atomic_load_n(&g_gcm_user_pending, __ATOMIC_RELAXED) != 0, 0))
+        ppu_gcm_pump();
+#else
+    if (ppu_gcm_pump && &g_gcm_user_pending &&
+        __builtin_expect(__atomic_load_n(&g_gcm_user_pending, __ATOMIC_RELAXED) != 0, 0))
+        ppu_gcm_pump();
+#endif
+}
 /* The SPURS SPU kernel spawn hook, whose real definition is per-port
  * (flow_spurs_kernel.c). This used to be a weak extern DECLARATION written at
  * block scope inside ps3_hle_call, guarded by a test of its own address -- so
@@ -183,12 +282,19 @@ static void ps3_hle_unresolved(uint32_t nid, ppu_context* ctx)
     if (i == n_seen && n_seen < 512) { seen[n_seen] = nid; hits[n_seen] = 0; n_seen++; }
     uint32_t count = (i < 512) ? ++hits[i] : 0;
     (void)count;
-    if (count == 1)
-        fprintf(stderr, "[hle] UNRESOLVED NID 0x%08X -> faking %s "
-                        "(unregistered import%s)\n",
-                nid, s_fake ? "CELL_OK" : "CELL_ERROR_ERROR",
-                s_fake ? "; PS3_HLE_UNRESOLVED=fail to find load-bearing ones"
-                       : "");
+    if (count == 1) {
+        char blood_name[128] = {0};
+        if (blood_hybrid_resolve_nid(nid, blood_name, sizeof blood_name)) {
+            fprintf(stderr, "[hle] UNRESOLVED NID 0x%08X (%s via Pure-Blood ps3_nid_db) -> faking %s\n",
+                    nid, blood_name, s_fake ? "CELL_OK" : "CELL_ERROR_ERROR");
+        } else {
+            fprintf(stderr, "[hle] UNRESOLVED NID 0x%08X -> faking %s "
+                            "(unregistered import%s)\n",
+                    nid, s_fake ? "CELL_OK" : "CELL_ERROR_ERROR",
+                    s_fake ? "; PS3_HLE_UNRESOLVED=fail to find load-bearing ones"
+                           : "");
+        }
+    }
 
     ctx->gpr[3] = s_fake ? 0u : (uint64_t)(uint32_t)CELL_ERROR_ERROR;
 }
@@ -205,65 +311,185 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra);
  *    together with g_ctx_count and re-scanned when that grows.
  * Entries are single 64-bit words (atomic on x64); a torn/raced slot only costs a
  * re-scan. PS3_HLE_CACHE=0 = always scan. */
-static int hle_cache_on(void)
+extern "C" volatile int g_abx;   /* ppu_loader.cpp (in-run A/B bits) */
+extern "C" {
+alignas(64) int                         g_hlestat_on = -1;
+alignas(64) volatile unsigned long long g_icall_main = 0;
+}
+
+static inline int hle_fast_cfg_allowed(void)
 {
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("PS3_HLE_CACHE"); v = (e && *e == '0') ? 0 : 1; }
-    return v;
+    return s_hle_cfg_inited &&
+           !g_hlestat_on &&
+           !s_hle_diag_any &&
+           s_msf_off &&
+           s_cache_on &&
+           !s_cache_verify &&
+           !s_ptrcheck &&
+           !s_tunerfix &&
+           !s_hle_has_prx;
+}
+
+static inline int hle_is_special_nid(uint32_t nid, int gcm_done)
+{
+    if (nid == 0u || nid == 0xE6F2C1E7u /*sys_process_exit*/ || nid == 0xE0998DBFu /*TUNERFIX*/)
+        return 1;
+    if (!gcm_done && (nid == 0xD0B1D189u /*cellGcmSetTile*/ || nid == 0xDC09357Eu /*SetDisplayBuffer*/))
+        return 1;
+    return 0;
+}
+
+static inline void hle_ht_insert(HleFastTable* tab, uint32_t nid, uint32_t kind, void* fn, const char* name)
+{
+    uint32_t h = (nid * 2654435761u) & HLE_HT_MASK;
+    for (uint32_t p = 0; p < HLE_HT_CAP; p++) {
+        HleFastEntry* slot = &tab->entries[h];
+        if (slot->kind == 0) {
+            slot->nid  = nid;
+            slot->kind = kind;
+            slot->fn   = fn;
+            tab->names[h] = name ? name : "?";
+            return;
+        }
+        if (slot->nid == nid) return;   /* first match wins */
+        h = (h + 1u) & HLE_HT_MASK;
+    }
+}
+
+HLE_NOINLINE static void hle_fast_rebuild(void)
+{
+    if (__atomic_exchange_n(&s_hle_ht_lock, 1, __ATOMIC_ACQUIRE) != 0)
+        return;
+    __atomic_store_n(&s_hle_ht_dirty, 0, __ATOMIC_SEQ_CST);
+    const uint32_t ctx_n = g_ctx_count;
+    const uint32_t nid_n = g_hle_inited ? g_hle_nids.count : 0u;
+    const int has_prx = (prx_export_registry_count() != 0);
+    s_hle_has_prx = has_prx;
+    const int gcm_done = __atomic_load_n(&s_gcm_trace_done, __ATOMIC_ACQUIRE);
+
+    HleFastTable* cur = __atomic_load_n(&s_hle_ht_cur, __ATOMIC_RELAXED);
+    HleFastTable* next = (cur == &s_hle_ht_buf[0]) ? &s_hle_ht_buf[1] : &s_hle_ht_buf[0];
+    memset(next->entries, 0, sizeof(next->entries));
+
+    int lwm_lock_seen = 0, lwm_lock_exact = 0;
+    int lwm_unlock_seen = 0, lwm_unlock_exact = 0;
+    for (uint32_t i = 0; i < ctx_n; i++) {
+        const uint32_t nid = g_ctx[i].nid;
+        if (nid == 0x1573DC3Fu && !lwm_lock_seen) {
+            lwm_lock_seen = 1;
+            lwm_lock_exact = (g_ctx[i].fn != nullptr &&
+                              (void*)g_ctx[i].fn == (void*)hle_sys_lwmutex_lock_fast);
+        } else if (nid == 0x1BC200F4u && !lwm_unlock_seen) {
+            lwm_unlock_seen = 1;
+            lwm_unlock_exact = (g_ctx[i].fn != nullptr &&
+                                (void*)g_ctx[i].fn == (void*)hle_sys_lwmutex_unlock_fast);
+        }
+        if (hle_is_special_nid(nid, gcm_done)) continue;
+        const uint32_t kind = g_ctx[i].fn ? 2u : 3u;
+        hle_ht_insert(next, nid, kind, (void*)g_ctx[i].fn, g_ctx[i].name);
+    }
+    for (uint32_t i = 0; i < nid_n; i++) {
+        const uint32_t nid = g_hle_nids.entries[i].nid;
+        if (hle_is_special_nid(nid, gcm_done)) continue;
+        void* fn = g_hle_nids.entries[i].handler;
+        const uint32_t kind = fn ? 1u : 3u;
+        hle_ht_insert(next, nid, kind, fn, g_hle_nids.entries[i].name);
+    }
+
+    const uint32_t nid_n2 = g_hle_inited ? g_hle_nids.count : 0u;
+    if (!__atomic_load_n(&s_hle_ht_dirty, __ATOMIC_ACQUIRE) &&
+        g_ctx_count == ctx_n && nid_n2 == nid_n) {
+        __atomic_store_n(&s_hle_ht_cur, next, __ATOMIC_RELEASE);
+        const int allow = hle_fast_cfg_allowed();
+        const int lwm_direct = (lwm_lock_exact && lwm_unlock_exact);
+        __atomic_store_n(&s_hle_fast_mode, allow ? (lwm_direct ? 2 : 1) : 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&s_hle_ht_lock, 0, __ATOMIC_RELEASE);
+}
+
+HLE_NOINLINE static void hle_cfg_init(void)
+{
+    while (__atomic_exchange_n(&s_hle_cfg_lock, 1, __ATOMIC_ACQUIRE) != 0) {}
+    if (!s_hle_cfg_inited) {
+        const char* e;
+        e = getenv("HLESTAT");              g_hlestat_on   = (e && *e == '1') ? 1 : 0;
+        e = getenv("PS3_HLE_CACHE");        s_cache_on     = (e && *e == '0') ? 0 : 1;
+        e = getenv("PS3_HLE_CACHE_VERIFY"); s_cache_verify = (e && *e == '1') ? 1 : 0;
+        e = getenv("FREEZE_DUMP");          s_fz_off       = (e && *e == '0') ? 1 : 0;
+        e = getenv("PS3_MILESTONE_OUT");    s_msf_off      = (e && *e) ? 0 : 1;
+        e = getenv("FLOW_NOSPILL");         s_nospill      = e ? 1 : 0;
+        e = getenv("PS3_HLE_PTRCHECK");     s_ptrcheck     = e ? 1 : 0;
+        e = getenv("YDKJ_TUNERFIX");        s_tunerfix     = e ? 1 : 0;
+        e = getenv("PS3_EXIT_CHAIN");       s_exit_chain   = e ? 1 : 0;
+        e = getenv("INFAMOUS_HANGDUMP");    s_hangdump_on  = e ? 1 : 0;
+        s_inflight_on = (!s_fz_off || s_hangdump_on) ? 1 : 0;
+        e = getenv("HLE_BT_EVERY");         s_bt_every     = e ? atoi(e) : 0;
+        e = getenv("PS3_HLE_TRACE");        s_trace        = e ? atoi(e) : 0;
+        e = getenv("PS3_HLE_TRACE_AT");     s_trace_at     = e ? atoll(e) : 0;
+        e = getenv("PS3_HLE_TRACE_TID");    s_trace_tid    = e ? atoll(e) : -1;
+        if (s_trace > 0) s_trace_t0 = time(NULL);
+        e = getenv("PS3_HLE_ARGS");         s_ha           = e ? (long)strtoul(e, 0, 16) : 0;
+        s_hle_diag_any = (s_bt_every > 0 || s_trace > 0 || s_ha != 0) ? 1 : 0;
+        s_hle_has_prx  = (prx_export_registry_count() != 0);
+        if (s_cache_verify || !s_cache_on) {
+            fprintf(stderr, "[HLE] v221B NID lookup cache: %s%s (ABX 0x100 / PS3_HLE_CACHE=0 = linear scan)\n",
+                    s_cache_on ? "ON" : "off", s_cache_verify ? " + VERIFY" : "");
+        }
+        __atomic_store_n(&s_hle_cfg_inited, 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&s_hle_cfg_lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline int hle_cache_on(void) { return s_cache_on; }
+static uint64_t s_hle_ra_cache[1024];
+static inline uint32_t hle_resolve_host_cached_fast(void* ra)
+{
+    const uint32_t k = (uint32_t)(uintptr_t)ra;
+    const uint32_t h = (k * 2654435761u) >> 22;
+    const uint64_t e = __atomic_load_n(&s_hle_ra_cache[h], __ATOMIC_RELAXED);
+    if (__builtin_expect((uint32_t)(e >> 32) == k, 1)) return (uint32_t)e;
+    const uint32_t g = ppu_prof_resolve_host(ra);
+    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)k << 32) | g, __ATOMIC_RELAXED);
+    return g;
 }
 static uint32_t hle_resolve_host_cached(void* ra)
 {
-    static volatile uint64_t c[1024];
     if (!hle_cache_on()) return ppu_prof_resolve_host(ra);
     const uint32_t k = (uint32_t)(uintptr_t)ra;
     const uint32_t h = (k * 2654435761u) >> 22;
-    const uint64_t e = c[h];
+    const uint64_t e = __atomic_load_n(&s_hle_ra_cache[h], __ATOMIC_RELAXED);
     if (e && (uint32_t)(e >> 32) == k) return (uint32_t)e;
     const uint32_t g = ppu_prof_resolve_host(ra);
-    c[h] = ((uint64_t)k << 32) | g;
+    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)k << 32) | g, __ATOMIC_RELAXED);
     return g;
 }
 static uint32_t hle_ctx_first(uint32_t nid)   /* start index for the g_ctx scan */
 {
-    static volatile uint64_t c[1024];   /* nid:32 | count_at_miss:16 | index+1:16 */
+    static uint64_t c[1024];   /* nid:32 | count_at_miss:16 | index+1:16 */
     const uint32_t n = g_ctx_count;
     if (!hle_cache_on()) return 0;
     const uint32_t h = (nid * 2654435761u) >> 22;
-    const uint64_t e = c[h];
+    const uint64_t e = __atomic_load_n(&c[h], __ATOMIC_RELAXED);
     if (e && (uint32_t)(e >> 32) == nid) {
         const uint32_t i1 = (uint32_t)e & 0xFFFFu;
         if (i1) return i1 - 1;
         if (((uint32_t)e >> 16) == n) return n;            /* known miss at this count */
     }
     for (uint32_t i = 0; i < n; i++)
-        if (g_ctx[i].nid == nid) { c[h] = ((uint64_t)nid << 32) | (i + 1); return i; }
-    c[h] = ((uint64_t)nid << 32) | ((uint64_t)(n & 0xFFFFu) << 16);
+        if (g_ctx[i].nid == nid) { __atomic_store_n(&c[h], ((uint64_t)nid << 32) | (i + 1), __ATOMIC_RELAXED); return i; }
+    __atomic_store_n(&c[h], ((uint64_t)nid << 32) | ((uint64_t)(n & 0xFFFFu) << 16), __ATOMIC_RELAXED);
     return n;
 }
-extern "C" volatile int g_abx;   /* ppu_loader.cpp (in-run A/B bits) */
-/* v221B HLE_NID_CACHE: the generic NID table (g_hle_nids, ~2k entries) was searched LINEARLY on every generic
- * HLE call -- b027 city: the scan loop was the main thread's hottest non-wait instruction (~1.5-2 % of the
- * thread; cellSpursGetWorkloadInfo / cellSpursReadyCountStore ~20k calls/s sit deep in the table). Same scheme
- * as hle_ctx_first: the table is append-only and ps3_nid_table_find returns the FIRST match, so a found index
- * never changes; a miss is remembered with the entry count at that time and re-scanned when the count grows.
- * One 64-bit word per slot (atomic on x64): nid:32 | count_at_miss:16 | index+1:16. Exact (same entry
- * returned). ABX 0x100 = old linear scan (in-run A/B); PS3_HLE_CACHE=0 disables it too. */
-static int hle_nid_verify(void)
-{
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("PS3_HLE_CACHE_VERIFY"); v = (e && *e == '1') ? 1 : 0;
-                 fprintf(stderr, "[HLE] v221B NID lookup cache: %s%s (ABX 0x100 / PS3_HLE_CACHE=0 = linear scan)\n",
-                         hle_cache_on() ? "ON" : "off", v ? " + VERIFY" : ""); }
-    return v;
-}
+/* v221B HLE_NID_CACHE: exact (same entry returned). ABX 0x100 = old linear scan (in-run A/B); PS3_HLE_CACHE=0 disables it too. */
+static inline int hle_nid_verify(void) { return s_cache_verify; }
 static ps3_nid_entry* hle_nid_cached(uint32_t nid)
 {
     if (!g_hle_inited) return nullptr;
     if ((g_abx & 0x100) || !hle_cache_on()) return ps3_nid_table_find(&g_hle_nids, nid);
-    static volatile uint64_t c[2048];
+    static uint64_t c[2048];
     const uint32_t n = g_hle_nids.count;
     const uint32_t h = (nid * 2654435761u) >> 21;
-    const uint64_t e = c[h];
+    const uint64_t e = __atomic_load_n(&c[h], __ATOMIC_RELAXED);
     if (e && (uint32_t)(e >> 32) == nid) {
         const uint32_t i1 = (uint32_t)e & 0xFFFFu;
         ps3_nid_entry* const hit = i1 && i1 <= n ? &g_hle_nids.entries[i1 - 1]
@@ -280,179 +506,114 @@ static ps3_nid_entry* hle_nid_cached(uint32_t nid)
         }
     }
     ps3_nid_entry* r = ps3_nid_table_find(&g_hle_nids, nid);
-    c[h] = ((uint64_t)nid << 32) | (r ? (uint64_t)((uint32_t)(r - g_hle_nids.entries) + 1u)
-                                      : ((uint64_t)(n & 0xFFFFu) << 16));
+    __atomic_store_n(&c[h], ((uint64_t)nid << 32) | (r ? (uint64_t)((uint32_t)(r - g_hle_nids.entries) + 1u)
+                                                       : ((uint64_t)(n & 0xFFFFu) << 16)), __ATOMIC_RELAXED);
     return r;
 }
-/* v221B HLE_TRIM: two per-call cross-TU calls that are provably no-ops in a normal run are skipped:
- * ps3_fz_enter/exit when FREEZE_DUMP=0 (sys_ppu_thread.c fz_on() reads only that env, once, and both calls
- * return at once when it is off), and ps3_msf when PS3_MILESTONE_OUT is unset/empty (milestone.c ms_enabled()
- * is 0 forever then). Exact. ABX 0x100 = old (call them anyway). */
-static int hle_fz_needed(void)
-{
-    static int off = -1;
-    if (off < 0) { const char* e = getenv("FREEZE_DUMP"); off = (e && *e == '0') ? 1 : 0; }
-    return !off || (g_abx & 0x100);
-}
-static inline int hle_msf_needed(void)
-{
-    static int off = -1;
-    if (off < 0) { const char* e = getenv("PS3_MILESTONE_OUT"); off = (e && *e) ? 0 : 1; }
-    return !off || (g_abx & 0x100);
-}
+/* v221B HLE_TRIM: skip ps3_fz_enter/exit when FREEZE_DUMP=0 and ps3_msf when PS3_MILESTONE_OUT is unset/empty.
+ * Exact. ABX 0x100 = old (call them anyway). */
+static inline int hle_fz_needed(void)  { return !s_fz_off  || (g_abx & 0x100); }
+static inline int hle_msf_needed(void) { return !s_msf_off || (g_abx & 0x100); }
 #define HLE_MSF(...) do { if (hle_msf_needed()) ps3_msf(__VA_ARGS__); } while (0)
-extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)   /* v213: wrapped by ps3_hle_call (HLESTAT); C linkage kept for the block-scope externs inside */
-{
-    /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
-     * call it makes. WAITBT_EVERY only samples threads that are blocking on an
-     * event queue, which misses a thread that stops looping while it is BUSY --
-     * and "the title ran for a while and then quietly stopped advancing" is
-     * exactly that shape. Every guest frame goes through HLE calls, so the last
-     * dump in the log names the frame the loop was in when it stopped. */
-    { static int every = -1;
-      if (every < 0) { const char* e = getenv("HLE_BT_EVERY"); every = e ? atoi(e) : 0; }
-      if (every > 0 && ctx) {
-          static unsigned n[8] = {0};
-          unsigned t = (unsigned)ctx->thread_id & 7;
-          if ((n[t]++ % (unsigned)every) == 0) {
-              extern void ppu_dump_guest_stack(ppu_context*, const char*);
-              char tag[64];
-              /* Print the REAL thread id, not the ring index: tid&7 collides
-               * (1, 9 and 17 all land on slot 1) and a stack from a CRI worker
-               * reads exactly like one from the main thread. That collision
-               * cost a round. */
-              snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
-                       (unsigned long long)ctx->thread_id, nid);
-              ppu_dump_guest_stack(ctx, tag);
-              { extern void ppu_dump_bctrl_ring(uint32_t, const char*);
-                ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag); }
-          }
-      } }
 
-    /* Preserve the caller TOC (r2) across the HLE call. ELFv1 makes r2 caller-saved
-     * across a cross-module call: the glink stub does `std r2,40(r1)` before jumping and
-     * the caller does `ld r2,40(r1)` after. Our HLE import stubs (`ps3_hle_call(nid);
-     * return;`) skip that, AND some handlers (cellSpurs* -> 0xAA6269A8 etc.) dispatch
-     * into lifted libsre_ns code that returns with r2 = libsre's TOC (0x30039AB0) AND
-     * clobbers the caller's reserved TOC slot at 0x28(r1) to 0. The caller's post-call
-     * `ld r2,0x28(r1)` then loads 0 -> r2=0 -> every later TOC-relative load reads a null
-     * base (e.g. func_002B03AC's `*(r2-0x4B34)` FMOD list head -> null -> infinite walk
-     * -> no draws). Snapshot the caller r2+sp now and restore BOTH the live r2 and the
-     * ABI slot on every exit path (offset 40 = 0x28 is the reserved TOC doubleword). */
-    struct _TocGuard { ppu_context* c; uint64_t toc, sp;
-        ~_TocGuard(){ c->gpr[2] = toc; vm_write64(sp + 0x28, toc);
-                      unsigned t = (unsigned)c->thread_id;
-                      if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
-    } _tg{ ctx, ctx->gpr[2], ctx->gpr[1] };
+HLE_NOINLINE static void hle_dump_exit_chain(ppu_context* ctx)
+{
+    uint32_t sp = (uint32_t)ctx->gpr[1];
+    fprintf(stderr, "[exit-chain] code=0x%X lr=0x%08X sp=0x%08X\n", (uint32_t)ctx->gpr[3], (uint32_t)ctx->lr, sp);
+    /* Scan the guest stack for words in the lifted code range — saved return
+     * addresses; a lifted func name IS its guest addr. (back-chain LR slots are
+     * 0 under the DRAIN/fragment model, so scan instead of walk.) */
+    { uint32_t prev=0; int found=0; char b[1600]; int p=snprintf(b,sizeof b,"[exit-chain] codeptrs:");
+      for(uint32_t a=sp; a<sp+0x3000 && a<0x0FF00000u && found<60; a+=4){ uint32_t v=vm_read32(a);
+        if(((v>=0x00010000u&&v<0x00900000u)||(v>=0x30000000u&&v<0x30100000u)) && v!=0x008969A8u){
+          if(v!=prev){ p+=snprintf(b+p,sizeof(b)-p," %08X",v); prev=v; found++; } } }
+      fprintf(stderr,"%s\n",b); }
+#ifdef _WIN32
+    { void* bt[40]; unsigned short fr=RtlCaptureStackBackTrace(0,40,bt,0);
+      char* mb=(char*)GetModuleHandleA(0); char line[1100]; int p=snprintf(line,sizeof line,"[exit-chain] HOST-bt rva:");
+      for(int i=0;i<fr;i++) p+=snprintf(line+p,sizeof(line)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
+      fprintf(stderr,"%s\n",line); }
+#endif
+}
+
+extern "C" {
+    void ppu_dump_guest_stack(ppu_context*, const char*);
+    void ppu_dump_bctrl_ring(uint32_t, const char*);
+    void ppu_guest_callstack(const char*);
+    extern uint32_t g_ydkj_real_spurs_ea;
+    extern uint32_t g_ydkj_real_taskset_ea;
+}
+
+HLE_NOINLINE static void ps3_hle_call_impl_ra(uint32_t nid, ppu_context* ctx, void* caller_ra)
+{
+    if (__builtin_expect(!__atomic_load_n(&s_hle_cfg_inited, __ATOMIC_ACQUIRE), 0))
+        hle_cfg_init();
+    if (__builtin_expect(s_hle_diag_any && s_bt_every > 0 && ctx, 0)) {
+        static unsigned n[8] = {0};
+        unsigned t = (unsigned)ctx->thread_id & 7;
+        if ((n[t]++ % (unsigned)s_bt_every) == 0) {
+            char tag[64];
+            snprintf(tag, sizeof tag, "hle#%u tid=%llu nid=0x%08X", n[t] - 1u,
+                     (unsigned long long)ctx->thread_id, nid);
+            ppu_dump_guest_stack(ctx, tag);
+            ppu_dump_bctrl_ring((uint32_t)ctx->thread_id, tag);
+        }
+    }
+
+    const int nospill = s_nospill;
+    const int rec_inflight = s_inflight_on && ctx;
+    struct _TocGuard { ppu_context* c; uint64_t toc, sp; int nospill, rec_inflight;
+        ~_TocGuard(){ c->gpr[2] = toc;
+                      if (!nospill) vm_write64(sp + 0x28, toc);
+                      if (rec_inflight) {
+                          unsigned t = (unsigned)c->thread_id;
+                          if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr;
+                      } }
+    } _tg{ ctx, ctx->gpr[2], ctx->gpr[1], nospill, rec_inflight };
     /* v98b FREEZE watchdog: which import this thread is inside, since when, with which args. */
     struct _FzGuard { ppu_context* c; uint64_t sv[6]; int on; ~_FzGuard() { if (on) ps3_fz_exit(c, sv); } } _fzg{ ctx, {0}, hle_fz_needed() };   /* v221B: on */
-    if (_fzg.on) ps3_fz_enter(ctx, 2, nid, _fzg.sv);
-    /* Deliver any pending vblank/flip tick on THIS (guest) thread, serialized with
-     * guest execution -- the vblank ticker only marks ticks pending; the handlers
-     * run here so guest code never executes concurrently on the ticker thread. */
+    if (__builtin_expect(_fzg.on, 0)) ps3_fz_enter(ctx, 2, nid, _fzg.sv);
     if (ppu_gcm_pump) ppu_gcm_pump();
 
-    /* YDKJ_TUNERFIX (at the top so it wins over any registered handler): the
-     * profiler-presence query sysPrxForUser 0xE0998DBF, called by libsre
-     * _cellSpursIsLaunchedFromTuner (0x3000D318), must return 0x8001112E ("profiler not
-     * loaded") on a normal run. Anything else trips the usertrace.c:123 assert AND makes
-     * the fn report "launched from tuner", so the caller runs tuner/trace setup that fails
-     * with CELL_SPURS_CORE_ERROR_STAT -> the SPURS task workload never attaches. */
-    if (nid == 0xE0998DBFu && getenv("YDKJ_TUNERFIX")) {
+    if (__builtin_expect(nid == 0xE0998DBFu && s_tunerfix, 0)) {
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001112E;
         static int _tn = 0; if ((_tn < 3 && _tn++ < 3))
             fprintf(stderr, "[TUNERFIX] sysPrxForUser 0xE0998DBF -> 0x8001112E (profiler not loaded)\n");
         return;
     }
     /* Guest-PC breadcrumb for the sampling profiler (see lv2_syscall). */
-    ppu_prof_stamp(ctx, hle_resolve_host_cached(__builtin_return_address(0)));
-    g_last_hle_nid = nid;
-    /* Stamp the NAME here too, not only where a handler is found below.
-     *
-     * These are read as a pair -- the watchdog prints "last HLE call = <nid>
-     * (<name>)" -- but they were written at different points: the nid on every
-     * dispatch, the name only when a handler resolved. So an UNIMPLEMENTED nid
-     * advanced the number and left the previous implemented call's name behind,
-     * and the pair printed as one confident fact.
-     *
-     * Guitar Hero III wedges on sys_spinlock_unlock (0x5267CB35) and the
-     * watchdog reported it as "cellPadInit" -- which for a game that needs a
-     * guitar controller is an extremely convincing wrong answer. Placeholder
-     * now, overwritten with the real name once the handler is known. */
-    g_last_hle_name = "(unimplemented)";
-
-    /* Boot trace: log the first N HLE calls (PS3_HLE_TRACE=N). Invaluable for
-     * new-SDK bring-up (e.g. PSL1GHT) where the failure is "nothing happens". */
-    static int s_trace = -2;
-    if (s_trace == -2) { const char* e = getenv("PS3_HLE_TRACE"); s_trace = e ? atoi(e) : 0; }
-    /* PS3_HLE_TRACE_AT=<sec>: start that trace only <sec> seconds after the
-     * first HLE call (what does the title do once it is idle on a loading
-     * screen?). PS3_HLE_TRACE_TID=<tid>: only that guest thread. */
-    static long long s_trace_at = -2, s_trace_tid = -2; static time_t s_trace_t0;
-    if (s_trace_at == -2) { const char* e = getenv("PS3_HLE_TRACE_AT"); s_trace_at = e ? atoll(e) : 0;
-                            e = getenv("PS3_HLE_TRACE_TID"); s_trace_tid = e ? atoll(e) : -1;
-                            s_trace_t0 = time(NULL); }
-    if (s_trace > 0 && (!s_trace_at || time(NULL) - s_trace_t0 >= s_trace_at) &&
-        (s_trace_tid < 0 || (long long)ctx->thread_id == s_trace_tid)) {
-        s_trace--;
-        fprintf(stderr, "[HLETRACE] tid=%llu nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
-                (unsigned long long)ctx->thread_id, nid,
-                (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
-                (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
+    ppu_prof_stamp(ctx, hle_resolve_host_cached(caller_ra));
+    if (__builtin_expect(g_hlestat_on > 0, 0)) {
+        g_last_hle_nid = nid;
+        g_last_hle_name = "(unimplemented)";
     }
-    /* PS3_HLE_ARGS=<nid-hex>: dump the full PPC64 argument register set (r3-r10)
-     * for one import. PS3_HLE_TRACE only shows r3-r5, which is not enough to tell
-     * a MISDECLARED HLE prototype from a guest passing bad values -- the two look
-     * identical from the callee side, and getting it wrong silently shifts every
-     * argument after the mistake. */
-    { static long s_ha = -1;
-      if (s_ha < 0) { const char* e = getenv("PS3_HLE_ARGS");
-                      s_ha = e ? (long)strtoul(e, 0, 16) : 0; }
-      if (s_ha && nid == (uint32_t)s_ha) {
-        static int _n = 0;
-        if ((_n < 6 && _n++ < 6))
-          fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
-                          "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
-                  nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
-                  (uint32_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint32_t)ctx->gpr[8],
-                  (uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], (uint32_t)ctx->lr);
-      } }
 
-    /* sys_process_exit (abort path): dump the guest back-chain so we see WHO aborted.
-     * Always-on for a NONZERO exit code (error/abort) -- the rare loader-thread
-     * abort is usually a race that will not reproduce on demand, so capture it
-     * whenever it fires. Clean code=0 exits (normal shutdown) stay quiet;
-     * PS3_EXIT_CHAIN=1 dumps those too. */
-    if (nid == 0xE6F2C1E7u && ((uint32_t)ctx->gpr[3] != 0 || getenv("PS3_EXIT_CHAIN"))) {
-        uint32_t sp = (uint32_t)ctx->gpr[1];
-        fprintf(stderr, "[exit-chain] code=0x%X lr=0x%08X sp=0x%08X\n", (uint32_t)ctx->gpr[3], (uint32_t)ctx->lr, sp);
-        /* Scan the guest stack for words in the lifted code range — saved return
-         * addresses; a lifted func name IS its guest addr. (back-chain LR slots are
-         * 0 under the DRAIN/fragment model, so scan instead of walk.) */
-        { uint32_t prev=0; int found=0; char b[1600]; int p=snprintf(b,sizeof b,"[exit-chain] codeptrs:");
-          for(uint32_t a=sp; a<sp+0x3000 && a<0x0FF00000u && found<60; a+=4){ uint32_t v=vm_read32(a);
-            if(((v>=0x00010000u&&v<0x00900000u)||(v>=0x30000000u&&v<0x30100000u)) && v!=0x008969A8u){
-              if(v!=prev){ p+=snprintf(b+p,sizeof(b)-p," %08X",v); prev=v; found++; } } }
-          fprintf(stderr,"%s\n",b); }
-#ifdef _WIN32
-        { void* bt[40]; unsigned short fr=RtlCaptureStackBackTrace(0,40,bt,0);
-          char* mb=(char*)GetModuleHandleA(0); char line[1100]; int p=snprintf(line,sizeof line,"[exit-chain] HOST-bt rva:");
-          for(int i=0;i<fr;i++) p+=snprintf(line+p,sizeof(line)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
-          fprintf(stderr,"%s\n",line); }
-#endif
+    if (__builtin_expect(s_hle_diag_any, 0)) {
+        if (s_trace > 0 && (!s_trace_at || time(NULL) - s_trace_t0 >= s_trace_at) &&
+            (s_trace_tid < 0 || (long long)ctx->thread_id == s_trace_tid)) {
+            s_trace--;
+            fprintf(stderr, "[HLETRACE] tid=%llu nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X lr=0x%08X\n",
+                    (unsigned long long)ctx->thread_id, nid,
+                    (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
+                    (uint32_t)ctx->gpr[5], (uint32_t)ctx->lr);
+        }
+        if (s_ha && nid == (uint32_t)s_ha) {
+            static int _n = 0;
+            if ((_n < 6 && _n++ < 6))
+                fprintf(stderr, "[hle-args] nid=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X "
+                                "r7=0x%08X r8=0x%08X r9=0x%08X r10=0x%08X lr=0x%08X\n",
+                        nid, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5],
+                        (uint32_t)ctx->gpr[6], (uint32_t)ctx->gpr[7], (uint32_t)ctx->gpr[8],
+                        (uint32_t)ctx->gpr[9], (uint32_t)ctx->gpr[10], (uint32_t)ctx->lr);
+        }
     }
-    /* PPC64 ELFv1 cross-module ABI: the caller restores its TOC right after the
-     * call with `ld r2, 0x28(r1)`, expecting the import stub to have saved the
-     * caller's r2 into that slot. The real .lib.stub trampoline did this; the
-     * lifted --hle-stubs body (ps3_hle_call) doesn't, so without this every
-     * import call leaves the caller with a garbage r2 -> all later TOC-relative
-     * loads (the C++ ctor list, globals, ...) read garbage -> boot corruption. */
-    /* FLOW_NOSPILL: with the lifted code using a constant main TOC (--main-toc/TOCFIX),
-     * the caller no longer reads [r1+0x28] to restore r2, so this ABI TOC-spill is
-     * unnecessary — and in the frameless-cascade it can clobber a caller frame slot
-     * (e.g. the deserializer's this-pointer). Skip it to test that theory. */
-    { static int _ns=-1; if(_ns<0)_ns=getenv("FLOW_NOSPILL")?1:0;
-      if(!_ns) vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]); }
+
+    /* sys_process_exit (abort path): dump the guest back-chain so we see WHO aborted. */
+    if (__builtin_expect(nid == 0xE6F2C1E7u, 0) && ((uint32_t)ctx->gpr[3] != 0 || s_exit_chain)) {
+        hle_dump_exit_chain(ctx);
+    }
+    /* PPC64 ELFv1 cross-module ABI TOC save (skipped when FLOW_NOSPILL is set). */
+    if (!nospill) vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]);
 
     /* Real libsre (loaded PRX) takes priority over the HLE stub -- EXCEPT for NIDs
      * listed in YDKJ_FORCE_HLE (comma-separated hex). Some LLE entry points fail
@@ -532,7 +693,6 @@ extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)   /* v213: wra
                * (nid 0x87630976) STATs unless struct+0xC==0xFF & +0xE in{1,3}; 0x30015AA4
                * (0x22AAB31D) validates the same struct. Show what our recomp left there. */
               if (st && (nid==0x87630976u || nid==0x22AAB31Du)) {
-                  extern void ppu_guest_callstack(const char*);
                   ppu_guest_callstack(nid==0x87630976u?"CREATE-nid":"INIT-nid");
                   extern uint8_t* vm_base; uint32_t s3=(uint32_t)ctx->gpr[3];
                   #define _RW(o) ((vm_base[s3+(o)]<<24)|(vm_base[s3+(o)+1]<<16)|(vm_base[s3+(o)+2]<<8)|vm_base[s3+(o)+3])
@@ -656,7 +816,6 @@ extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)   /* v213: wra
                      * title never fills +0xD/+0xE and the pointer field the claim
                      * dereferences. That code is title-side, not libsre. */
                     if (getenv("YDKJ_EVFLAG_INIT") && dir != 1 && dir != 3) {
-                        extern uint32_t g_ydkj_real_spurs_ea, g_ydkj_real_taskset_ea;
                         uint32_t iopd = prx_resolve_export(0x5EF96465u);
                         uint32_t want = (_ed && _ed[0] == (char)49) ? 1u : 3u;
                         static int _ei = 0;
@@ -765,12 +924,12 @@ extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)   /* v213: wra
              * Guitar Hero III wedges in sys_spinlock_unlock and was reported as
              * "cellPadInit", which for a game that needs a guitar controller is
              * a very convincing wrong answer to chase. */
-            g_last_hle_name = g_ctx[i].name;
-            { unsigned t = (unsigned)ctx->thread_id;
-              if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name; }
+            if (__builtin_expect(g_hlestat_on > 0, 0)) g_last_hle_name = g_ctx[i].name;
+            if (rec_inflight) {
+                unsigned t = (unsigned)ctx->thread_id;
+                if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = g_ctx[i].name;
+            }
             g_ctx[i].fn(ctx);
-            { unsigned t = (unsigned)ctx->thread_id;
-              if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = nullptr; }
             return;
         }
 
@@ -843,31 +1002,46 @@ extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)   /* v213: wra
         ctx->gpr[3] = 0;   /* CELL_OK-ish so the game keeps going */
         return;
     }
-    g_last_hle_name = e->name;
+    if (__builtin_expect(g_hlestat_on > 0, 0)) g_last_hle_name = e->name;
     HLE_MSF("hle:%s", e->name);   /* v221B */
-    { unsigned t = (unsigned)ctx->thread_id;
-      if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = e->name; }
-    if (nid == 0xD0B1D189u /*cellGcmSetTile*/ || nid == 0xDC09357Eu /*SetDisplayBuffer*/) {
-        static int _g=0; if ((_g < 8 && _g++ < 8))
+    if (rec_inflight) {
+        unsigned t = (unsigned)ctx->thread_id;
+        if (t < PS3_HLE_INFLIGHT_MAX) g_hle_inflight[t] = e->name;
+    }
+    if (__builtin_expect(!s_gcm_trace_done &&
+                         (nid == 0xD0B1D189u /*cellGcmSetTile*/ || nid == 0xDC09357Eu /*SetDisplayBuffer*/), 0)) {
+        const int g = __atomic_fetch_add(&s_gcm_trace_g, 1, __ATOMIC_RELAXED);
+        if (g < 8) {
             fprintf(stderr, "[hle-trace] %s lr=0x%08X cia=0x%08X r3..r8=%08X %08X %08X %08X %08X %08X\n",
                     e->name, (uint32_t)ctx->lr, (uint32_t)ctx->cia,
                     (uint32_t)ctx->gpr[3],(uint32_t)ctx->gpr[4],(uint32_t)ctx->gpr[5],
                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
+            if (g == 7) {
+                __atomic_store_n(&s_gcm_trace_done, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&s_hle_ht_dirty, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&s_hle_fast_mode, 0, __ATOMIC_RELEASE);
+            }
+        }
     }
     hle_generic fn = (hle_generic)e->handler;
     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
     ctx->gpr[3] = r;   /* PPC return value */
-    /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
-     * an HLE returning a value outside guest RAM (>= 0x10000000) that is not a
-     * CELL_ERROR code (0x8001xxxx / 0x8002xxxx) is leaking a truncated HOST
-     * pointer. It surfaces much later as an unresolved indirect call with no hint
-     * of where it came from, which is why it is worth checking for directly. */
-    { static int _pl=-1; if(_pl<0)_pl=getenv("PS3_HLE_PTRCHECK")?1:0;
-      if(_pl){ uint32_t rv=(uint32_t)r;
-        if(rv>=0x10000000u && (rv & 0xFFFF0000u)!=0x80010000u && (rv & 0xFFFF0000u)!=0x80020000u){
-          static int _n=0; if((_n < 40 && _n++ < 40)) fprintf(stderr,"[PTRLEAK] NID 0x%08X %s returned 0x%08X (out-of-guest-RAM host ptr?)\n",
-            nid, e->name?e->name:"?", rv); } } }
+    /* PS3_HLE_PTRCHECK: catch truncated host pointers leaked by HLE handlers. */
+    if (__builtin_expect(s_ptrcheck, 0)) {
+        uint32_t rv = (uint32_t)r;
+        if (rv >= 0x10000000u && (rv & 0xFFFF0000u) != 0x80010000u && (rv & 0xFFFF0000u) != 0x80020000u) {
+            static int _n = 0;
+            if (_n < 40 && _n++ < 40)
+                fprintf(stderr, "[PTRLEAK] NID 0x%08X %s returned 0x%08X (out-of-guest-RAM host ptr?)\n",
+                        nid, e->name ? e->name : "?", rv);
+        }
+    }
+}
+
+extern "C" void ps3_hle_call_impl(uint32_t nid, ppu_context* ctx)
+{
+    ps3_hle_call_impl_ra(nid, ctx, __builtin_return_address(0));
 }
 
 /* Populated by the generated registration unit (gen_hle_nids.py). Weak so a
@@ -878,6 +1052,8 @@ extern "C" void ppu_hle_register_all(void) {}
 extern "C" void ppu_hle_init(void)
 {
     ppu_hle_register_all();
+    hle_cfg_init();
+    hle_fast_rebuild();
 
     /* The generated registration unit is per-game and easy to leave out: the
      * weak stub above means a build without it links and starts, then fails
@@ -898,19 +1074,10 @@ extern "C" void ppu_hle_init(void)
 }
 
 /* v213 HLESTAT=1 (research): main-thread (tid 1) HLE calls per NID -- count and inclusive time -- every 10 s as
- * [HLESTAT], plus the main thread's indirect-call count (ppu_loader.cpp g_icall_main). Off = one load + branch. */
-extern "C" volatile unsigned long long g_icall_main;
-volatile unsigned long long g_icall_main = 0;
-extern "C" int g_hlestat_on;
-int g_hlestat_on = -1;
+ * [HLESTAT], plus the main thread's indirect-call count (ppu_loader.cpp g_icall_main). Off = single fast-gate load. */
 static struct { uint32_t nid; const char* name; unsigned long long n, cyc; } s_hs[512];
-extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+HLE_NOINLINE static void hle_stat_record(uint32_t nid, unsigned long long dt)
 {
-    if (__builtin_expect(g_hlestat_on < 0, 0)) { const char* e = getenv("HLESTAT"); g_hlestat_on = (e && *e == '1'); }
-    if (!g_hlestat_on || !ctx || ctx->thread_id != 1) { ps3_hle_call_impl(nid, ctx); return; }
-    const unsigned long long t0 = __rdtsc();
-    ps3_hle_call_impl(nid, ctx);
-    const unsigned long long dt = __rdtsc() - t0;
     unsigned h = (nid * 2654435761u) >> 23;
     for (unsigned k = 0; k < 512; k++, h = (h + 1) & 511) {
         if (s_hs[h].nid == nid || s_hs[h].nid == 0) {
@@ -936,4 +1103,89 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         for (int i = 0; i < 512; i++) { s_hs[i].n = 0; s_hs[i].cyc = 0; }
         g_icall_main = 0;
     }
+}
+
+HLE_NOINLINE static void ps3_hle_call_slow(uint32_t nid, ppu_context* ctx, void* caller_ra)
+{
+    if (__builtin_expect(!__atomic_load_n(&s_hle_cfg_inited, __ATOMIC_ACQUIRE), 0))
+        hle_cfg_init();
+    if (__builtin_expect(__atomic_load_n(&s_hle_ht_dirty, __ATOMIC_ACQUIRE) && hle_fast_cfg_allowed(), 0))
+        hle_fast_rebuild();
+    if (__builtin_expect(g_hlestat_on > 0 && ctx && ctx->thread_id == 1, 0)) {
+        const unsigned long long t0 = __rdtsc();
+        ps3_hle_call_impl_ra(nid, ctx, caller_ra);
+        hle_stat_record(nid, __rdtsc() - t0);
+        return;
+    }
+    ps3_hle_call_impl_ra(nid, ctx, caller_ra);
+}
+
+extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+{
+    const int fm = __atomic_load_n(&s_hle_fast_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(fm == 0 || (g_abx & 0x100) != 0 || !ctx, 0)) {
+        ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
+        return;
+    }
+    if (__builtin_expect(fm == 2 && (nid == 0x1573DC3Fu || nid == 0x1BC200F4u), 1)) {
+        uint64_t fz_sv[6];
+        const int fz_on = !s_fz_off;
+        if (__builtin_expect(fz_on, 0)) ps3_fz_enter(ctx, 2, nid, fz_sv);
+        hle_gcm_pump_if_pending();
+        ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(__builtin_return_address(0)));
+        if (!s_nospill) hle_vm_write64_fast(ctx->gpr[1] + 0x28, ctx->gpr[2]);
+        const unsigned t = (unsigned)ctx->thread_id;
+        const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
+        if (nid == 0x1573DC3Fu) {
+            if (rec_inflight) g_hle_inflight[t] = "sys_lwmutex_lock";
+            hle_sys_lwmutex_lock_fast(ctx);
+        } else {
+            if (rec_inflight) g_hle_inflight[t] = "sys_lwmutex_unlock";
+            hle_sys_lwmutex_unlock_fast(ctx);
+        }
+        if (rec_inflight) g_hle_inflight[t] = nullptr;
+        if (__builtin_expect(fz_on, 0)) ps3_fz_exit(ctx, fz_sv);
+        return;
+    }
+    const HleFastTable* tab = __atomic_load_n(&s_hle_ht_cur, __ATOMIC_RELAXED);
+    uint32_t h = (nid * 2654435761u) & HLE_HT_MASK;
+    const HleFastEntry* e;
+    for (;;) {
+        e = &tab->entries[h];
+        if (__builtin_expect(e->nid == nid, 1)) break;
+        if (__builtin_expect(e->kind == 0u, 0)) {
+            ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
+            return;
+        }
+        h = (h + 1u) & HLE_HT_MASK;
+    }
+    const uint32_t kind = e->kind;
+    if (__builtin_expect((kind - 1u) > 1u, 0)) {   /* empty (nid==0) or force-slow (kind==3) */
+        ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
+        return;
+    }
+    void* const fn_ptr = e->fn;
+    uint64_t fz_sv[6];
+    const int fz_on = !s_fz_off;
+    if (__builtin_expect(fz_on, 0)) ps3_fz_enter(ctx, 2, nid, fz_sv);
+    hle_gcm_pump_if_pending();
+    ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(__builtin_return_address(0)));
+    const uint64_t toc = ctx->gpr[2];
+    const uint64_t sp  = ctx->gpr[1];
+    const int spill = !s_nospill;
+    if (spill) vm_write64(sp + 0x28, toc);
+    const unsigned t = (unsigned)ctx->thread_id;
+    const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
+    if (rec_inflight) g_hle_inflight[t] = tab->names[h];
+    if (__builtin_expect(kind == 1u, 1)) {
+        hle_generic fn = (hle_generic)fn_ptr;
+        ctx->gpr[3] = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
+                         ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
+    } else {
+        ((hle_ctx_fn)fn_ptr)(ctx);
+        ctx->gpr[2] = toc;
+        if (spill) vm_write64(sp + 0x28, toc);
+    }
+    if (rec_inflight) g_hle_inflight[t] = nullptr;
+    if (__builtin_expect(fz_on, 0)) ps3_fz_exit(ctx, fz_sv);
 }

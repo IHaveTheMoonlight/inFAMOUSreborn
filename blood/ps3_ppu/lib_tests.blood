@@ -1,0 +1,859 @@
+namespace ps3_ppu
+
+// ============================================================================
+// Helper encoders for building real PPC64 test programs (big-endian)
+// ============================================================================
+
+@overflow(wrap)
+priv fn enc_d(op: u32, rt: u32, ra: u32, imm: u16) -> u32 {
+    (op << 26u32) | (rt << 21u32) | (ra << 16u32) | imm.to_u32()
+}
+
+@overflow(wrap)
+priv fn enc_x(op: u32, rs: u32, ra: u32, rb: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26u32) | (rs << 21u32) | (ra << 16u32) | (rb << 11u32) | (xo << 1u32) | (rc & 1u32)
+}
+
+@overflow(wrap)
+priv fn enc_xo(op: u32, rt: u32, ra: u32, rb: u32, oe: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26u32) | (rt << 21u32) | (ra << 16u32) | (rb << 11u32) | (oe << 10u32) | (xo << 1u32) | (rc & 1u32)
+}
+
+@overflow(wrap)
+priv fn enc_m(op: u32, rs: u32, ra: u32, sh: u32, mb: u32, me: u32, rc: u32) -> u32 {
+    (op << 26u32) | (rs << 21u32) | (ra << 16u32) | (sh << 11u32) | (mb << 6u32) | (me << 1u32) | (rc & 1u32)
+}
+
+@overflow(wrap)
+priv fn enc_b(li_bytes: i32, aa: u32, lk: u32) -> u32 {
+    (18u32 << 26u32) | (li_bytes.to_u32() & 0x03FFFFFCu32) | (aa << 1u32) | (lk & 1u32)
+}
+
+@overflow(wrap)
+priv fn enc_bc(bo: u32, bi: u32, bd_bytes: i32, aa: u32, lk: u32) -> u32 {
+    (16u32 << 26u32) | (bo << 21u32) | (bi << 16u32) | (bd_bytes.to_u32() & 0xFFFCu32) | (aa << 1u32) | (lk & 1u32)
+}
+
+@overflow(wrap)
+priv fn enc_vx(vd: u32, va: u32, vb: u32, xo: u32) -> u32 {
+    (4u32 << 26u32) | (vd << 21u32) | (va << 16u32) | (vb << 11u32) | xo
+}
+
+@overflow(wrap)
+priv fn enc_vxa(vd: u32, va: u32, vb: u32, vc: u32, xo6: u32) -> u32 {
+    (4u32 << 26u32) | (vd << 21u32) | (va << 16u32) | (vb << 11u32) | (vc << 6u32) | xo6
+}
+
+@overflow(wrap)
+priv fn enc_a(op: u32, frt: u32, fra: u32, frb: u32, frc: u32, xo: u32, rc: u32) -> u32 {
+    (op << 26u32) | (frt << 21u32) | (fra << 16u32) | (frb << 11u32) | (frc << 6u32) | (xo << 1u32) | (rc & 1u32)
+}
+
+// ============================================================================
+// Tests: Integer Rotate / Mask / Shift / Multiply / Divide / Carry / Overflow
+// ============================================================================
+
+test "ppu rotate and mask helpers" {
+    assert(rotl32(0x12345678u32, 8u32) == 0x34567812u32)
+    assert(rotl32(0x12345678u32, 0u32) == 0x12345678u32)
+    assert(rotl64(0x0123456789ABCDEFu64, 16u64) == 0x456789ABCDEF0123u64)
+
+    // Standard mask and wrapped mask (mb > me)
+    assert(ppc_mask32(0u32, 31u32) == 0xFFFFFFFFu32)
+    assert(ppc_mask32(16u32, 31u32) == 0x0000FFFFu32)
+    assert(ppc_mask32(28u32, 3u32) == 0xF000000Fu32)
+
+    assert(rlwinm(0x12345678u32, 4u32, 0u32, 31u32) == 0x23456781u64)
+    assert(rlwinm(0xABCD1234u32, 16u32, 16u32, 31u32) == 0x0000ABCDu64)
+    assert(rlwinm(0x0000000Fu32, 0u32, 28u32, 31u32) == 0x0000000Fu64)
+    assert(rlwimi(0xAAAA0000u64, 0x00001234u32, 0u32, 16u32, 31u32) == 0xAAAA1234u64)
+    assert(rlwimi(0xFFFFFFFFu64, 0x00000000u32, 0u32, 8u32, 15u32) == 0xFF00FFFFu64)
+
+    assert(rldicl(0xFF00FF00AA55AA55u64, 0u32, 32u32) == 0x00000000AA55AA55u64)
+    assert(rldicl(0x0123456789ABCDEFu64, 8u32, 56u32) == 0x0000000000000001u64)
+    assert(rldicr(0x0123456789ABCDEFu64, 0u32, 31u32) == 0x0123456700000000u64)
+    assert(rldic(0x00000000000000FFu64, 8u32, 48u32) == 0x000000000000FF00u64)
+    assert(rldimi(0x1122334400000000u64, 0x0000000055667788u64, 32u32, 0u32) == 0x5566778800000000u64)
+    assert(rldimi(0x1122334455667788u64, 0x00000000AABBCCDDu64, 0u32, 32u32) == 0x11223344AABBCCDDu64)
+}
+
+test "ppu multiply divide clz ext" {
+    // 32-bit high multiplies
+    assert(mulhw(0x80000000u64, 0x00000002u64) == 0xFFFFFFFFFFFFFFFFu64)
+    assert(mulhwu(0x80000000u64, 0x00000002u64) == 1u64)
+    assert(mulhw(0x00010000u64, 0x00010000u64) == 1u64)
+
+    // 64-bit high multiplies (signed & unsigned including extremes)
+    assert(mulhdu(0x8000000000000000u64, 2u64) == 1u64)
+    assert(mulhd(0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64) == 0u64)
+    assert(mulhd(0xFFFFFFFFFFFFFFFEu64, 3u64) == 0xFFFFFFFFFFFFFFFFu64)
+    assert(mulhd(0x8000000000000000u64, 0x8000000000000000u64) == 0x4000000000000000u64)
+
+    // Divides including div-by-zero & MIN / -1 (no trap!)
+    assert(divw(20u64, 3u64) == 6u64)
+    assert(divw(0xFFFFFFECu64, 3u64) == 0xFFFFFFFFFFFFFFFAu64)
+    assert(divw(10u64, 0u64) == 0u64)
+    assert(divw(0x80000000u64, 0xFFFFFFFFu64) == 0u64)
+    assert(divwu(0x80000000u64, 2u64) == 0x40000000u64)
+    assert(divwu(10u64, 0u64) == 0u64)
+    assert(divd(0x8000000000000000u64, 0xFFFFFFFFFFFFFFFFu64) == 0u64)
+    assert(divd(42u64, 0u64) == 0u64)
+    assert(divdu(0xFFFFFFFFFFFFFFFFu64, 3u64) == 0x5555555555555555u64)
+    assert(divdu(42u64, 0u64) == 0u64)
+
+    // CLZ & sign extension
+    assert(cntlzw(0u32) == 32u64)
+    assert(cntlzw(1u32) == 31u64)
+    assert(cntlzw(0x80000000u32) == 0u64)
+    assert(cntlzd(0u64) == 64u64)
+    assert(cntlzd(1u64) == 63u64)
+    assert(cntlzd(0x8000000000000000u64) == 0u64)
+    assert(extsb(0x80u64) == 0xFFFFFFFFFFFFFF80u64)
+    assert(extsh(0x8001u64) == 0xFFFFFFFFFFFF8001u64)
+    assert(extsw(0x80000002u64) == 0xFFFFFFFF80000002u64)
+}
+
+test "ppu carry overflow and arithmetic shifts" {
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.gpr[1] = 0xFFFFFFFFFFFFFFFFu64
+    ctx.gpr[2] = 1u64
+    ppu_addc(mut ctx, 3u64, 1u64, 2u64, false, true)
+    assert(ctx.gpr[3] == 0u64)
+    assert(ctx.xer_ca())
+    assert(ctx.cr_get(0u32) == ps3_cpu_state.PPU_CR_EQ)
+
+    // adde propagates carry into high word
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 10u64
+    ppu_adde(mut ctx, 6u64, 4u64, 5u64, false, false)
+    assert(ctx.gpr[6] == 11u64)
+    assert(!ctx.xer_ca())
+
+    // subfc: rB - rA, CA = (rA <= rB)
+    ctx.gpr[1] = 5u64
+    ctx.gpr[2] = 12u64
+    ppu_subfc(mut ctx, 3u64, 1u64, 2u64, false, false)
+    assert(ctx.gpr[3] == 7u64)
+    assert(ctx.xer_ca())
+    ppu_subfe(mut ctx, 4u64, 2u64, 1u64, false, false)
+    // ~12 + 5 + 1 = -7
+    assert(ctx.gpr[4] == 0xFFFFFFFFFFFFFFF9u64)
+    assert(!ctx.xer_ca())
+
+    // add with signed overflow sets XER OV + SO
+    ctx.gpr[1] = 0x7FFFFFFFFFFFFFFFu64
+    ctx.gpr[2] = 1u64
+    ppu_add(mut ctx, 3u64, 1u64, 2u64, true, true)
+    assert(ctx.gpr[3] == 0x8000000000000000u64)
+    assert(ctx.xer_ov())
+    assert(ctx.xer_so())
+
+    // sraw/srawi/srad/sradi CA flag exactness
+    ctx.gpr[1] = 0xFFFFFFFDu64 // -3
+    ppu_srawi(mut ctx, 2u64, 1u64, 1u32, false)
+    assert(ctx.gpr[2] == 0xFFFFFFFFFFFFFFFEu64) // -2
+    assert(ctx.xer_ca()) // lost bit 0
+
+    ctx.gpr[1] = 0xFFFFFFFCu64 // -4
+    ppu_srawi(mut ctx, 2u64, 1u64, 1u32, false)
+    assert(ctx.gpr[2] == 0xFFFFFFFFFFFFFFFEu64) // -2
+    assert(!ctx.xer_ca()) // no lost bits
+
+    ctx.gpr[1] = 0xFFFFFFFFFFFFFFFFu64 // -1
+    ctx.gpr[2] = 40u64
+    ppu_sraw(mut ctx, 3u64, 1u64, 2u64, false)
+    assert(ctx.gpr[3] == 0xFFFFFFFFFFFFFFFFu64)
+    assert(ctx.xer_ca())
+
+    ctx.gpr[1] = 0x8000000000000001u64
+    ppu_sradi(mut ctx, 2u64, 1u64, 1u32, false)
+    assert(ctx.gpr[2] == 0xC000000000000000u64)
+    assert(ctx.xer_ca())
+
+    ctx.gpr[2] = 100u64
+    ppu_srad(mut ctx, 3u64, 1u64, 2u64, false)
+    assert(ctx.gpr[3] == 0xFFFFFFFFFFFFFFFFu64)
+    assert(ctx.xer_ca())
+}
+
+// ============================================================================
+// Tests: Exact PPC Book I FP Semantics & Pure Blood Software FMA
+// ============================================================================
+
+test "ppu book I fp nan quieting default qnan and fsel" {
+    let inf = std.f64.INFINITY
+    let ninf = std.f64.NEG_INFINITY
+
+    // Invalid ops produce POSITIVE default QNaN 0x7FF8000000000000
+    assert(std.f64.to_bits(ppu_fsub(inf, inf)) == PPU_FP_DEFAULT_QNAN_BITS)
+    assert(std.f64.to_bits(ppu_fmul(0.0f64, inf)) == PPU_FP_DEFAULT_QNAN_BITS)
+    assert(std.f64.to_bits(ppu_fdiv(0.0f64, 0.0f64)) == PPU_FP_DEFAULT_QNAN_BITS)
+    assert(std.f64.to_bits(ppu_fsqrt(-1.0f64)) == PPU_FP_DEFAULT_QNAN_BITS)
+    assert(std.f64.to_bits(ppu_frsqrte(-4.0f64)) == PPU_FP_DEFAULT_QNAN_BITS)
+
+    // Signaling NaN quieted preserving sign and payload
+    let snan_a = std.f64.from_bits(0xFFF0000000000123u64)
+    let snan_b = std.f64.from_bits(0x7FF0000000000456u64)
+    let snan_c = std.f64.from_bits(0x7FF0000000000789u64)
+    assert(std.f64.to_bits(ppu_fadd(snan_a, 1.0f64)) == 0xFFF8000000000123u64)
+    assert(std.f64.to_bits(ppu_fadd(1.0f64, snan_b)) == 0x7FF8000000000456u64)
+
+    // fmadd NaN priority order: FRA, FRB, FRC (and negation does NOT flip NaN sign!)
+    assert(std.f64.to_bits(ppu_fnmadd(snan_a, snan_c, snan_b)) == 0xFFF8000000000123u64)
+    assert(std.f64.to_bits(ppu_fnmsub(1.0f64, snan_c, snan_b)) == 0x7FF8000000000456u64)
+    assert(std.f64.to_bits(ppu_fmadd(1.0f64, snan_c, 2.0f64)) == 0x7FF8000000000789u64)
+
+    // fsel: a >= 0 -> c, else -> b (NaN picks b, -0.0 picks c)
+    assert(ppu_fsel(1.0f64, 10.0f64, 20.0f64) == 10.0f64)
+    assert(ppu_fsel(-0.0f64, 10.0f64, 20.0f64) == 10.0f64)
+    assert(ppu_fsel(-1.0f64, 10.0f64, 20.0f64) == 20.0f64)
+    assert(ppu_fsel(ppu_fp_default_qnan(), 10.0f64, 20.0f64) == 20.0f64)
+    assert(ppu_fres(4.0f64) == 0.25f64)
+    assert(ppu_frsqrte(4.0f64) == 0.5f64)
+    assert(ppu_fadd(ninf, ninf) == ninf)
+}
+
+test "ppu fma cancellation residual and software fma" {
+    // 1.0 + 2^-27 squared minus exact leading term tests single rounding!
+    let a = std.f64.from_bits(0x3FF0000000000001u64) // 1 + 2^-52
+    let b = a
+    let c = -1.0f64
+    let fused = ppu_fmadd(a, b, c)
+    let unfused = a * b + c
+    // Exact: 2^-51 + 2^-104; fused preserves 2^-51 + 2^-104 (rounds to 2^-51)
+    let expected = std.f64.from_bits(0x3CC0000000000000u64)
+    assert(fused == expected)
+    assert(std.f64.to_bits(soft_fma(a, b, c, FP_RN, false, false)) == std.f64.to_bits(fused))
+    let _ = unfused
+
+    // Deeper cancellation residual where unfused loses 2^-104 entirely:
+    let c2 = -(1.0f64 + std.f64.from_bits(0x3CC0000000000000u64))
+    let f2 = ppu_fmadd(a, b, c2)
+    let sf2 = soft_fma(a, b, c2, FP_RN, false, false)
+    assert(std.f64.to_bits(f2) == 0x3970000000000000u64) // exact 2^-104
+    assert(std.f64.to_bits(sf2) == 0x3970000000000000u64)
+
+    // Directed rounding modes in soft_fma
+    let tiny = std.f64.from_bits(0x3000000000000000u64)
+    let ru = soft_fma(1.0f64, 1.0f64, tiny, FP_RU, false, false)
+    let rd = soft_fma(1.0f64, 1.0f64, tiny, FP_RD, false, false)
+    assert(std.f64.to_bits(ru) == std.f64.to_bits(1.0f64) + 1u64)
+    assert(std.f64.to_bits(rd) == std.f64.to_bits(1.0f64))
+
+    // FTZ/DAZ handling
+    let sub = std.f64.from_bits(0x0000000000000001u64)
+    assert(std.f64.to_bits(soft_fma(sub, 1.0f64, 0.0f64, FP_RN, false, true)) == 0u64)
+    assert(std.f64.to_bits(soft_fma(sub, 0.5f64, 0.0f64, FP_RN, true, false)) == 0u64)
+
+    // soft_fmaf single rounding
+    let fa = std.f32.from_bits(0x3F800001u32)
+    let fc = -(1.0f32 + std.f32.from_bits(0x34000000u32))
+    let sf = soft_fmaf(fa, fa, fc, FP_RN)
+    let hf = std.f32.fma(fa, fa, fc)
+    assert(std.f32.to_bits(sf) == std.f32.to_bits(hf))
+}
+
+test "ppu f2i32 and f2i64 saturation and rounding" {
+    assert(ppu_f2i32(2.5f64, true) == 2u32)   // round-to-even
+    assert(ppu_f2i32(3.5f64, true) == 4u32)
+    assert(ppu_f2i32(2.9f64, false) == 2u32)  // trunc
+    assert(ppu_f2i32(-2.9f64, false) == 0xFFFFFFFEu32)
+    assert(ppu_f2i32(1e20f64, true) == 0x7FFFFFFFu32)
+    assert(ppu_f2i32(-1e20f64, true) == 0x80000000u32)
+    assert(ppu_f2i32(ppu_fp_default_qnan(), true) == 0x80000000u32)
+
+    assert(ppu_f2i64(1e30f64, true) == 0x7FFFFFFFFFFFFFFFu64)
+    assert(ppu_f2i64(-1e30f64, true) == 0x8000000000000000u64)
+    assert(ppu_f2i64(ppu_fp_default_qnan(), false) == 0x8000000000000000u64)
+    assert(ppu_f2i64(-42.7f64, false) == (-42i64).to_u64())
+    assert(ppu_f2i64(42.5f64, true) == 42u64)
+}
+
+// ============================================================================
+// Tests: VMX / AltiVec 128-bit SIMD Ops
+// ============================================================================
+
+test "vmx float permute merge splat and logic ops" {
+    let a = ps3_core.U128.from_f32s(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let b = ps3_core.U128.from_f32s(5.0f32, 6.0f32, 7.0f32, 8.0f32)
+    let c = ps3_core.U128.from_f32s(10.0f32, 10.0f32, 10.0f32, 10.0f32)
+
+    let add_r = vmx_vaddfp(a, b)
+    assert(add_r.f32_lane(0u64) == 6.0f32 && add_r.f32_lane(3u64) == 12.0f32)
+    let sub_r = vmx_vsubfp(b, a)
+    assert(sub_r.f32_lane(0u64) == 4.0f32 && sub_r.f32_lane(2u64) == 4.0f32)
+    // vmaddfp(a, c, b) = a * c + b
+    let mad_r = vmx_vmaddfp(a, c, b)
+    assert(mad_r.f32_lane(0u64) == 15.0f32 && mad_r.f32_lane(3u64) == 48.0f32)
+    // vnmsubfp(a, c, b) = -(a * c - b) = b - a * c
+    let nms_r = vmx_vnmsubfp(a, c, b)
+    assert(nms_r.f32_lane(0u64) == -5.0f32 && nms_r.f32_lane(3u64) == -32.0f32)
+
+    let gt = vmx_vcmpgtfp(a, ps3_core.U128.from_f32s(0.0f32, 2.0f32, 5.0f32, 1.0f32))
+    assert(gt.w0 == 0xFFFFFFFFu32 && gt.w1 == 0u32 && gt.w2 == 0u32 && gt.w3 == 0xFFFFFFFFu32)
+    let eq = vmx_vcmpeqfp(a, ps3_core.U128.from_f32s(1.0f32, 0.0f32, 3.0f32, 0.0f32))
+    assert(eq.w0 == 0xFFFFFFFFu32 && eq.w1 == 0u32 && eq.w2 == 0xFFFFFFFFu32 && eq.w3 == 0u32)
+    assert(vmx_vmaxfp(a, b) == b)
+    assert(vmx_vminfp(a, b) == a)
+    assert(vmx_vrefp(ps3_core.U128.splat_f32(4.0f32)).f32_lane(0u64) == 0.25f32)
+    assert(vmx_vrsqrtefp(ps3_core.U128.splat_f32(4.0f32)).f32_lane(0u64) == 0.5f32)
+
+    // vperm across a || b (big-endian bytes)
+    let va = ps3_core.U128.from_be_bytes([0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8])
+    let vb = ps3_core.U128.from_be_bytes([16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8])
+    let vc = ps3_core.U128.from_be_bytes([31u8,0u8,16u8,15u8,1u8,17u8,2u8,18u8,3u8,19u8,4u8,20u8,5u8,21u8,6u8,22u8])
+    let vp = vmx_vperm(va, vb, vc)
+    assert(vp.byte_be(0u64) == 31u8 && vp.byte_be(1u64) == 0u8 && vp.byte_be(2u64) == 16u8 && vp.byte_be(3u64) == 15u8)
+
+    // vsldoi
+    let sld = vmx_vsldoi(va, vb, 4u32)
+    assert(sld.byte_be(0u64) == 4u8 && sld.byte_be(11u64) == 15u8 && sld.byte_be(12u64) == 16u8 && sld.byte_be(15u64) == 19u8)
+
+    // merge / splat / logic
+    let w1 = ps3_core.U128.from_u32s(10u32, 20u32, 30u32, 40u32)
+    let w2 = ps3_core.U128.from_u32s(50u32, 60u32, 70u32, 80u32)
+    assert(vmx_vmrghw(w1, w2) == ps3_core.U128.from_u32s(10u32, 50u32, 20u32, 60u32))
+    assert(vmx_vmrglw(w1, w2) == ps3_core.U128.from_u32s(30u32, 70u32, 40u32, 80u32))
+    assert(vmx_vspltw(w1, 2u32) == ps3_core.U128.splat_u32(30u32))
+    assert(vmx_vspltisw(0x1Fu32) == ps3_core.U128.splat_u32(0xFFFFFFFFu32))
+    assert(vmx_vand(w1, ps3_core.U128.splat_u32(0xFFu32)) == w1)
+    assert(vmx_vor(ps3_core.U128.zero(), w2) == w2)
+    assert(vmx_vxor(w1, w1) == ps3_core.U128.zero())
+    assert(vmx_vsel(w1, w2, ps3_core.U128.from_u32s(0u32, 0xFFFFFFFFu32, 0u32, 0xFFFFFFFFu32)) == ps3_core.U128.from_u32s(10u32, 60u32, 30u32, 80u32))
+}
+
+test "vmx conversions and integer saturating arithmetic" {
+    let uf = vmx_vcfux(ps3_core.U128.from_u32s(2u32, 4u32, 8u32, 16u32), 1u32)
+    assert(uf.f32_lane(0u64) == 1.0f32 && uf.f32_lane(3u64) == 8.0f32)
+
+    let sf = vmx_vcfsx(ps3_core.U128.from_u32s(0xFFFFFFFEu32, 4u32, 0u32, 8u32), 1u32)
+    assert(sf.f32_lane(0u64) == -1.0f32 && sf.f32_lane(3u64) == 4.0f32)
+
+    let (cu, satu) = vmx_vctuxs(ps3_core.U128.from_f32s(-5.0f32, 1.5f32, 1e20f32, 2.0f32), 1u32)
+    assert(satu && cu.w0 == 0u32 && cu.w1 == 3u32 && cu.w2 == 0xFFFFFFFFu32 && cu.w3 == 4u32)
+
+    let (cs, sats) = vmx_vctsxs(ps3_core.U128.from_f32s(-1e20f32, -1.5f32, 1.5f32, 1e20f32), 1u32)
+    assert(sats && cs.w0 == 0x80000000u32 && cs.w1 == 0xFFFFFFFDu32 && cs.w2 == 3u32 && cs.w3 == 0x7FFFFFFFu32)
+
+    // modulo byte/half/word adds
+    assert(vmx_vaddubm(ps3_core.U128.splat_u32(0xFF01FF01u32), ps3_core.U128.splat_u32(0x02020202u32)) == ps3_core.U128.splat_u32(0x01030103u32))
+    assert(vmx_vadduhm(ps3_core.U128.splat_u32(0xFFFF0001u32), ps3_core.U128.splat_u32(0x00020003u32)) == ps3_core.U128.splat_u32(0x00010004u32))
+    assert(vmx_vadduwm(ps3_core.U128.splat_u32(0xFFFFFFFFu32), ps3_core.U128.splat_u32(2u32)) == ps3_core.U128.splat_u32(1u32))
+
+    // signed saturating byte & word adds
+    let (sbs, satb) = vmx_vaddsbs(ps3_core.U128.splat_u32(0x7F8001FEu32), ps3_core.U128.splat_u32(0x01FF02FEu32))
+    assert(satb && sbs.byte_be(0u64) == 0x7Fu8 && sbs.byte_be(1u64) == 0x80u8 && sbs.byte_be(2u64) == 0x03u8 && sbs.byte_be(3u64) == 0xFCu8)
+
+    let (sws, satw) = vmx_vaddsws(ps3_core.U128.from_u32s(0x7FFFFFFFu32, 0x80000000u32, 10u32, 0xFFFFFFFFu32), ps3_core.U128.from_u32s(1u32, 0xFFFFFFFFu32, 5u32, 1u32))
+    assert(satw && sws.w0 == 0x7FFFFFFFu32 && sws.w1 == 0x80000000u32 && sws.w2 == 15u32 && sws.w3 == 0u32)
+}
+
+// ============================================================================
+// Tests: Synthetic PS3 ELF64 Loader, PRX Relocation & Real EBOOT.elf Parse
+// ============================================================================
+
+@overflow(wrap)
+priv fn build_synthetic_ps3_elf() -> std.bytes.Bytes {
+    // Layout:
+    // 0x000..0x03F: ELF64 header (4 phdrs)
+    // 0x040..0x11F: Program headers (PT_LOAD, PT_TLS, PT_PROC_PARAM, PT_PROC_PRX_PARAM)
+    // 0x200..0x3FF: Segment 0 image -> vaddr 0x00010000 (filesz 0x200, memsz 0x300 BSS!)
+    //   0x00010000: code word (0x4E800020 = blr)
+    //   0x00010020: OPD { code = 0x00010000, toc = 0x00010100 }
+    //   0x00010040: TLS template bytes ("TLSD")
+    //   0x00010060: sys_proc_param (28 bytes)
+    //   0x00010080: sys_proc_prx_param (32 bytes, magic 0x1B434CEC)
+    //   0x000100A0: import lib entry (0x2C bytes) -> libstub
+    //   0x000100D0: library name "cellSysutil\0"
+    //   0x000100E0: NID table [0x11223344, 0xAABBCCDD]
+    //   0x000100F0: stub table [0x00010004, 0x00010008]
+    //   0x00010120: export lib entry (0x1C bytes) -> libent
+    //   0x00010140: export name "myPrx\0"
+    //   0x00010150: export NID table [0xDEADBEEF]
+    //   0x00010160: export stub table [0x00010020]
+    let b = std.bytes.Bytes.zeroed(0x400u64)
+
+    // ELF64 magic + header
+    b.set(0u64, 0x7Fu8)
+    b.set(1u64, 0x45u8)
+    b.set(2u64, 0x4Cu8)
+    b.set(3u64, 0x46u8)
+    b.set(4u64, ELFCLASS64)
+    b.set(5u64, ELFDATA2MSB)
+    b.set(6u64, 1u8)
+    b.put_u16_be(16u64, ET_EXEC)
+    b.put_u16_be(18u64, EM_PPC64)
+    b.put_u32_be(20u64, 1u32)
+    b.put_u64_be(24u64, 0x00010020u64) // e_entry -> OPD
+    b.put_u64_be(32u64, 0x40u64)       // e_phoff
+    b.put_u16_be(52u64, 64u16)         // e_ehsize
+    b.put_u16_be(54u64, 56u16)         // e_phentsize
+    b.put_u16_be(56u64, 4u16)          // e_phnum
+
+    // PHDR 0: PT_LOAD @ 0x200 -> 0x10000, filesz 0x200, memsz 0x300
+    let p0 = 0x40u64
+    b.put_u32_be(p0, PT_LOAD)
+    b.put_u32_be(p0 + 4u64, 7u32) // RWX
+    b.put_u64_be(p0 + 8u64, 0x200u64)
+    b.put_u64_be(p0 + 16u64, 0x00010000u64)
+    b.put_u64_be(p0 + 24u64, 0x00010000u64)
+    b.put_u64_be(p0 + 32u64, 0x200u64)
+    b.put_u64_be(p0 + 40u64, 0x300u64)
+
+    // PHDR 1: PT_TLS -> vaddr 0x10040, filesz 4, memsz 16
+    let p1 = p0 + 56u64
+    b.put_u32_be(p1, PT_TLS)
+    b.put_u64_be(p1 + 8u64, 0x240u64)
+    b.put_u64_be(p1 + 16u64, 0x00010040u64)
+    b.put_u64_be(p1 + 32u64, 4u64)
+    b.put_u64_be(p1 + 40u64, 16u64)
+    b.put_u64_be(p1 + 48u64, 16u64)
+
+    // PHDR 2: PT_PROC_PARAM -> file 0x260
+    let p2 = p1 + 56u64
+    b.put_u32_be(p2, PT_PROC_PARAM)
+    b.put_u64_be(p2 + 8u64, 0x260u64)
+    b.put_u64_be(p2 + 16u64, 0x00010060u64)
+    b.put_u64_be(p2 + 32u64, 32u64)
+    b.put_u64_be(p2 + 40u64, 32u64)
+
+    // PHDR 3: PT_PROC_PRX_PARAM -> file 0x280
+    let p3 = p2 + 56u64
+    b.put_u32_be(p3, PT_PROC_PRX_PARAM)
+    b.put_u64_be(p3 + 8u64, 0x280u64)
+    b.put_u64_be(p3 + 16u64, 0x00010080u64)
+    b.put_u64_be(p3 + 32u64, 32u64)
+    b.put_u64_be(p3 + 40u64, 32u64)
+
+    // Code + OPD + TLS template
+    b.put_u32_be(0x200u64, 0x4E800020u32) // blr
+    b.put_u32_be(0x220u64, 0x00010000u32) // OPD code
+    b.put_u32_be(0x224u64, 0x00010100u32) // OPD toc
+    b.put_u32_be(0x240u64, 0x544C5344u32) // "TLSD"
+
+    // sys_proc_param @ 0x260
+    b.put_u32_be(0x260u64, 0x20u32)
+    b.put_u32_be(0x264u64, 0x13BCC5F6u32)
+    b.put_u32_be(0x268u64, 0x00000090u32)
+    b.put_u32_be(0x26Cu64, 0x00330001u32) // sdk_version
+    b.put_u32_be(0x270u64, 1001u32)       // primary_prio
+    b.put_u32_be(0x274u64, 0x00100000u32) // primary_stacksize
+    b.put_u32_be(0x278u64, 0x00100000u32) // malloc_pagesize
+
+    // sys_proc_prx_param @ 0x280
+    b.put_u32_be(0x280u64, 0x20u32)
+    b.put_u32_be(0x284u64, PROC_PRX_PARAM_MAGIC)
+    b.put_u32_be(0x290u64, 0x00010120u32) // exports_start
+    b.put_u32_be(0x294u64, 0x0001013Cu32) // exports_end
+    b.put_u32_be(0x298u64, 0x000100A0u32) // imports_start
+    b.put_u32_be(0x29Cu64, 0x000100CCu32) // imports_end
+
+    // Import entry @ 0x2A0 (size 0x2C)
+    b.set(0x2A0u64, 0x2Cu8)
+    b.put_u16_be(0x2A6u64, 2u16)          // num_funcs = 2
+    b.put_u32_be(0x2B0u64, 0x000100D0u32) // name ptr
+    b.put_u32_be(0x2B4u64, 0x000100E0u32) // nid table ptr
+    b.put_u32_be(0x2B8u64, 0x000100F0u32) // stub table ptr
+
+    let imp_name: [u8] = "cellSysutil"
+    for i in 0u64..imp_name.len() { b.set(0x2D0u64 + i, imp_name[i]) }
+    b.put_u32_be(0x2E0u64, 0x11223344u32)
+    b.put_u32_be(0x2E4u64, 0xAABBCCDDu32)
+    b.put_u32_be(0x2F0u64, 0x00010004u32)
+    b.put_u32_be(0x2F4u64, 0x00010008u32)
+
+    // Export entry @ 0x320 (size 0x1C)
+    b.set(0x320u64, 0x1Cu8)
+    b.put_u16_be(0x326u64, 1u16)          // num_funcs = 1
+    b.put_u32_be(0x330u64, 0x00010140u32) // name ptr
+    b.put_u32_be(0x334u64, 0x00010150u32) // nid table ptr
+    b.put_u32_be(0x338u64, 0x00010160u32) // stub table ptr
+
+    let exp_name: [u8] = "myPrx"
+    for i in 0u64..exp_name.len() { b.set(0x340u64 + i, exp_name[i]) }
+    b.put_u32_be(0x350u64, 0xDEADBEEFu32)
+    b.put_u32_be(0x360u64, 0x00010020u32)
+
+    b
+}
+
+test "elf64 loader parses segments tls proc param stubs and opd" {
+    let elf = build_synthetic_ps3_elf()
+    let vm = ps3_vm.GuestVm.new()
+    // Pre-dirty BSS byte to verify zero-fill
+    vm.write_u32(0x00010250u32, 0xCAFEBABEu32)
+
+    let .Ok(img) = load_ppu_elf_bytes(mut vm, elf.view_of()) else {
+        assert(false)
+        return
+    }
+    assert(img.load_segments_count == 1u32)
+    assert(img.entry_opd == 0x00010020u32)
+    assert(img.entry_pc == 0x00010000u32)
+    assert(img.entry_toc == 0x00010100u32)
+    assert(vm.read_u32(0x00010000u32) == 0x4E800020u32)
+    assert(vm.read_u32(0x00010250u32) == 0u32) // BSS zeroed!
+    assert(img.tls_vaddr == 0x00010040u32 && img.tls_filesz == 4u32 && img.tls_memsz == 16u32)
+    assert(img.proc_param.present && img.proc_param.sdk_version == 0x00330001u32)
+    assert(img.imports.len() == 1u64)
+    let .Some(imp0) = img.imports.get_view(0u64) else {
+        assert(false)
+        return
+    }
+    assert(imp0.name == "cellSysutil")
+    assert(imp0.nids[0] == 0x11223344u32)
+    assert(imp0.addrs[1] == 0x00010008u32)
+    assert(img.exports.len() == 1u64)
+    let .Some(exp0) = img.exports.get_view(0u64) else {
+        assert(false)
+        return
+    }
+    assert(exp0.nids[0] == 0xDEADBEEFu32)
+
+    // Test PRX export registry
+    let reg = PrxExportRegistry.new()
+    let n = reg.load_image_exports(img, 0x0D000000u32)
+    assert(n == 1u32)
+    assert(reg.resolve(0xDEADBEEFu32) == 0x0D010020u32)
+}
+
+test "prx relocations addr32 addr64 rel24 addr16 and toc16" {
+    let vm = ps3_vm.GuestVm.new()
+    let base = 0x0D000000u32
+    let toc = 0x0D028000u32
+    let _ = vm.map_region(base, 0x10000u32, ps3_vm.PROT_RWX)
+
+    // ADDR32
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_ADDR32, base + 0x10u32, 0x0D012345u64, toc))
+    assert(vm.read_u32(base + 0x10u32) == 0x0D012345u32)
+
+    // ADDR64
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_ADDR64, base + 0x20u32, 0x000000010D012345u64, toc))
+    assert(vm.read_u64(base + 0x20u32) == 0x000000010D012345u64)
+
+    // REL24: bl at base+0x100 targeting base+0x240 (+0x140)
+    vm.write_u32(base + 0x100u32, 0x48000001u32) // bl 0
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_REL24, base + 0x100u32, (base + 0x240u32).to_u64(), toc))
+    assert(vm.read_u32(base + 0x100u32) == 0x48000141u32)
+
+    // ADDR16_HI / HA / LO for 0x0D018004 (bit 15 = 1 => HA adds +1!)
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_ADDR16_HI, base + 0x30u32, 0x0D018004u64, toc))
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_ADDR16_HA, base + 0x32u32, 0x0D018004u64, toc))
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_ADDR16_LO, base + 0x34u32, 0x0D018004u64, toc))
+    assert(vm.read_u16(base + 0x30u32) == 0x0D01u16)
+    assert(vm.read_u16(base + 0x32u32) == 0x0D02u16)
+    assert(vm.read_u16(base + 0x34u32) == 0x8004u16)
+
+    // TOC16 / TOC16_LO / TOC16_HI / TOC16_HA
+    let sym = toc + 0x104u32
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_TOC16, base + 0x40u32, sym.to_u64(), toc))
+    assert(vm.read_u16(base + 0x40u32) == 0x0104u16)
+    let sym_hi = toc + 0x18004u32
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_TOC16_HA, base + 0x42u32, sym_hi.to_u64(), toc))
+    assert(apply_reloc_at_vm(mut vm, R_PPC64_TOC16_LO, base + 0x44u32, sym_hi.to_u64(), toc))
+    assert(vm.read_u16(base + 0x42u32) == 0x0002u16)
+    assert(vm.read_u16(base + 0x44u32) == 0x8004u16)
+}
+
+test "elf64 parse real infamous EBOOT.elf if present" {
+    let path = "/home/cammie/Documents/coding/inFAMOUSreborn/Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf"
+    provide { std.sys.SystemFs } {
+        match (try std.sys.Fs.read(path)) {
+            .Ok(raw) => {
+                let .Ok(img) = parse_elf64_bytes(raw.view_of()) else {
+                    assert(false)
+                    return
+                }
+                assert(img.e_machine == EM_PPC64)
+                assert(img.phdrs.len() >= 2u64)
+                assert(img.entry_opd != 0u32)
+                assert(img.imports.len() > 0u64)
+            }
+            .Err(_) => {
+                // Game dump not present on this host; synthetic ELF test covers parser.
+                assert(true)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Tests: TLS, Store Observer, Atomics, Dispatch & PPC64 Interpreter Execution
+// ============================================================================
+
+test "tls allocation observer and lwarx stwcx atomics" {
+    let vm = ps3_vm.GuestVm.new()
+    let ctx = ps3_cpu_state.PpuContext.new()
+    let tls = PpuTlsManager.new()
+
+    // Seed template at 0x00020000
+    vm.write_u32(0x00020000u32, 0x12345678u32)
+    ctx.gpr[4] = 0x00020000u64
+    ctx.gpr[5] = 4u64
+    ctx.gpr[6] = 16u64
+    let rc = sys_initialize_tls(mut tls, mut vm, mut ctx)
+    assert(rc == ps3_core.CELL_OK)
+    let tp1 = ctx.gpr[13].to_u32()
+    assert(vm.read_u32(tp1 - PPU_TLS_BIAS) == 0x12345678u32)
+    assert(vm.read_u32(tp1 - PPU_TLS_BIAS + 8u32) == 0u32)
+
+    // Per-thread TLS blocks must be isolated
+    let tp2 = tls.alloc_thread_tls(mut vm)
+    assert(tp2 != 0u32 && tp2 != tp1)
+    vm.write_u32(tp2 - PPU_TLS_BIAS, 0xDEADBEEFu32)
+    assert(vm.read_u32(tp1 - PPU_TLS_BIAS) == 0x12345678u32)
+
+    // Atomics: lwarx + stwcx success, then fail on stale/broken reservation
+    let ea = 0x00030000u32
+    vm.write_u32(ea, 41u32)
+    let v = ppu_lwarx(mut ctx, mut vm, ea)
+    assert(v == 41u32)
+    assert(ppu_stwcx(mut ctx, mut vm, ea, 42u32))
+    assert(vm.read_u32(ea) == 42u32)
+    assert((ctx.cr_get(0u32) & ps3_cpu_state.PPU_CR_EQ) != 0u8)
+
+    // Break reservation with plain store
+    let _ = ppu_lwarx(mut ctx, mut vm, ea)
+    vm.write_u32(ea, 99u32)
+    assert(!ppu_stwcx(mut ctx, mut vm, ea, 100u32))
+    assert(vm.read_u32(ea) == 99u32)
+    assert((ctx.cr_get(0u32) & ps3_cpu_state.PPU_CR_EQ) == 0u8)
+
+    // Store observer matches target range
+    let obs = PpuStoreObserver.new(0x00040000u32, 0x100u32, test_noop_obs)
+    assert(obs.matches(0x00040080u32))
+    assert(!obs.matches(0x00040100u32))
+    vm_write32_observed(mut vm, obs, 0x00040080u32, 0xABCD1234u32, 0x10004u32)
+    assert(vm.read_u32(0x00040080u32) == 0xABCD1234u32)
+}
+
+priv fn test_noop_obs(_addr: u32, _val: u32, _lr: u32) {}
+
+priv fn test_hle_add100(mut ctx: ps3_cpu_state.PpuContext, mut _vm: ps3_vm.GuestVm) {
+    ctx.gpr[3] = ctx.gpr[3] + 100u64
+}
+
+test "dispatch table opd fixup and guest_call" {
+    let vm = ps3_vm.GuestVm.new()
+    let dt = PpuDispatchTable.new()
+    dt.register(0x00100000u32, test_hle_add100, "add100")
+
+    // Clobbered OPD pointing to garbage 0xDEADBEEF; fixup recovers 0x00100000
+    vm.write_u32(0x00200000u32, 0xDEADBEEFu32)
+    vm.write_u32(0x00200004u32, 0x00544370u32)
+    dt.register_opd_fixup(0x00200000u32, 0x00100000u32, 0x00544370u32)
+
+    let .Some(res) = dt.guest_call(mut vm, 0x00200000u32, 23u64, 0u64, 0u64, 0u64) else {
+        assert(false)
+        return
+    }
+    assert(res == 123u64)
+}
+
+test "ppu interpreter executes multi-instruction ppc64 program" {
+    let vm = ps3_vm.GuestVm.new()
+    let ctx = ps3_cpu_state.PpuContext.new()
+    let dt = PpuDispatchTable.new()
+
+    // Seed input array at 0x00050000: [10, 20, 30, 40] -> sum = 100
+    let arr = 0x00050000u32
+    vm.write_u32(arr + 0u32, 10u32)
+    vm.write_u32(arr + 4u32, 20u32)
+    vm.write_u32(arr + 8u32, 30u32)
+    vm.write_u32(arr + 12u32, 40u32)
+
+    // Seed 2 float vectors at 0x00050100 and 0x00050110
+    vm.write_u128(0x00050100u32, ps3_core.U128.from_f32s(1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    vm.write_u128(0x00050110u32, ps3_core.U128.from_f32s(10.0f32, 20.0f32, 30.0f32, 40.0f32))
+
+    // Program at 0x00010000:
+    //   0x00: li r3, 0             (sum = 0)
+    //   0x04: li r4, 4             (count = 4)
+    //   0x08: mtctr r4
+    //   0x0C: addis r5, r0, 5      (r5 = 0x00050000)
+    // loop (0x10):
+    //   0x10: lwz r6, 0(r5)
+    //   0x14: add r3, r3, r6
+    //   0x18: addi r5, r5, 4
+    //   0x1C: bdnz -12             (0x10)
+    //   0x20: bl +0x24             (call helper at 0x44: doubles r3 -> 200, then adds 7 -> 207)
+    //   0x24: addi r7, r0, 0x100
+    //   0x28: addis r8, r0, 5      (r8 = 0x00050000)
+    //   0x2C: lvx v1, r8, r7       (0x50100)
+    //   0x30: addi r7, r7, 16
+    //   0x34: lvx v2, r8, r7       (0x50110)
+    //   0x38: vaddfp v3, v1, v2    ([11, 22, 33, 44])
+    //   0x3C: stvx v3, r8, r7      (write back to 0x50110)
+    //   0x40: blr                  (lr = 0 => Returned!)
+    // helper (0x44):
+    //   0x44: rlwinm r3, r3, 1, 0, 30  (r3 *= 2)
+    //   0x48: addi r3, r3, 7
+    //   0x4C: blr
+    let base = 0x00010000u32
+    let code: [u32; 20] = [
+        enc_d(14u32, 3u32, 0u32, 0u16),
+        enc_d(14u32, 4u32, 0u32, 4u16),
+        enc_x(31u32, 4u32, 9u32, 0u32, 467u32, 0u32), // mtctr r4 (spr 9)
+        enc_d(15u32, 5u32, 0u32, 5u16),
+        enc_d(32u32, 6u32, 5u32, 0u16),
+        enc_xo(31u32, 3u32, 3u32, 6u32, 0u32, 266u32, 0u32),
+        enc_d(14u32, 5u32, 5u32, 4u16),
+        enc_bc(16u32, 0u32, -12i32, 0u32, 0u32),
+        enc_b(0x24i32, 0u32, 1u32), // bl 0x44
+        enc_d(14u32, 7u32, 0u32, 0x0100u16),
+        enc_d(15u32, 8u32, 0u32, 5u16),
+        enc_x(31u32, 1u32, 8u32, 7u32, 103u32, 0u32), // lvx v1, r8, r7
+        enc_d(14u32, 7u32, 7u32, 16u16),
+        enc_x(31u32, 2u32, 8u32, 7u32, 103u32, 0u32), // lvx v2, r8, r7
+        enc_vx(3u32, 1u32, 2u32, 10u32),              // vaddfp v3, v1, v2
+        enc_x(31u32, 3u32, 8u32, 7u32, 231u32, 0u32), // stvx v3, r8, r7
+        0x4E800020u32,                                 // blr (wait: lr was overwritten by bl!)
+        enc_m(21u32, 3u32, 3u32, 1u32, 0u32, 30u32, 0u32),
+        enc_d(14u32, 3u32, 3u32, 7u16),
+        0x4E800020u32,
+    ]
+    for i in 0u64..20u64 {
+        vm.write_u32(base + i.to_u32() * 4u32, code[i])
+    }
+    // Wait: bl at 0x20 overwrote LR with 0x24; use a clean trap/syscall exit at 0x40!
+    // sc with r11 = 42 returns .Syscall(42)
+    vm.write_u32(base + 0x40u32, 0x44000002u32) // sc
+
+    ctx.cia = base.to_u64()
+    ctx.lr = 0u64
+    ctx.gpr[11] = 42u64
+    let st = ppu_interp_run(mut ctx, mut vm, dt, 1000u64)
+    assert(st == .Syscall(42u64))
+    assert(ctx.gpr[3] == 207u64)
+    let out_v = vm.read_u128(0x00050110u32)
+    assert(out_v.f32_lane(0u64) == 11.0f32)
+    assert(out_v.f32_lane(1u64) == 22.0f32)
+    assert(out_v.f32_lane(2u64) == 33.0f32)
+    assert(out_v.f32_lane(3u64) == 44.0f32)
+}
+
+test "prx flat image relocation with PT_SCE_PPURELA" {
+    // Synthetic ET_SCE_PPURELEXEC with 2 PT_LOAD segments and 3 relocations
+    let b = std.bytes.Bytes.zeroed(0x280u64)
+    b.set(0u64, 0x7Fu8)
+    b.set(1u64, 0x45u8)
+    b.set(2u64, 0x4Cu8)
+    b.set(3u64, 0x46u8)
+    b.set(4u64, ELFCLASS64)
+    b.set(5u64, ELFDATA2MSB)
+    b.set(6u64, 1u8)
+    b.put_u16_be(16u64, ET_SCE_PPURELEXEC)
+    b.put_u16_be(18u64, EM_PPC64)
+    b.put_u64_be(32u64, 0x40u64)
+    b.put_u16_be(52u64, 64u16)
+    b.put_u16_be(54u64, 56u16)
+    b.put_u16_be(56u64, 3u16)
+
+    // PT_LOAD 0: file 0x100 -> vaddr 0x0, size 0x40; p_paddr points at module_info @ 0x120
+    let p0 = 0x40u64
+    b.put_u32_be(p0, PT_LOAD)
+    b.put_u64_be(p0 + 8u64, 0x100u64)
+    b.put_u64_be(p0 + 16u64, 0x0u64)
+    b.put_u64_be(p0 + 24u64, 0x120u64)
+    b.put_u64_be(p0 + 32u64, 0x40u64)
+    b.put_u64_be(p0 + 40u64, 0x40u64)
+
+    // PT_LOAD 1: file 0x140 -> vaddr 0x100, size 0x40
+    let p1 = p0 + 56u64
+    b.put_u32_be(p1, PT_LOAD)
+    b.put_u64_be(p1 + 8u64, 0x140u64)
+    b.put_u64_be(p1 + 16u64, 0x100u64)
+    b.put_u64_be(p1 + 32u64, 0x40u64)
+    b.put_u64_be(p1 + 40u64, 0x40u64)
+
+    // PT_SCE_PPURELA: file 0x180, size 72 (3 x 24)
+    let p2 = p1 + 56u64
+    b.put_u32_be(p2, PT_SCE_PPURELA)
+    b.put_u64_be(p2 + 8u64, 0x180u64)
+    b.put_u64_be(p2 + 32u64, 72u64)
+    b.put_u64_be(p2 + 40u64, 72u64)
+
+    // module_info name "libsre" @ 0x124
+    let mname: [u8] = "libsre"
+    for i in 0u64..mname.len() { b.set(0x124u64 + i, mname[i]) }
+
+    // Seed lis r3,0 @ 0x100 and addi r3,r3,0 @ 0x104
+    b.put_u32_be(0x100u64, 0x3C600000u32)
+    b.put_u32_be(0x104u64, 0x38630000u32)
+
+    // Reloc 0: ADDR32 in seg1+0x08 referencing seg0+0x20
+    b.put_u64_be(0x180u64, 0x08u64)
+    b.put_u64_be(0x188u64, ((0x0001u64) << 32u64) | R_PPC64_ADDR32.to_u64())
+    b.put_u64_be(0x190u64, 0x20u64)
+
+    // Reloc 1: ADDR16_HA in seg0+0x02 referencing seg1+0x8004 (patched_seg=0, sym_seg=1)
+    b.put_u64_be(0x198u64, 0x02u64)
+    b.put_u64_be(0x1A0u64, ((0x0100u64) << 32u64) | R_PPC64_ADDR16_HA.to_u64())
+    b.put_u64_be(0x1A8u64, 0x8004u64)
+
+    // Reloc 2: ADDR16_LO in seg0+0x06 referencing seg1+0x8004
+    b.put_u64_be(0x1B0u64, 0x06u64)
+    b.put_u64_be(0x1B8u64, ((0x0100u64) << 32u64) | R_PPC64_ADDR16_LO.to_u64())
+    b.put_u64_be(0x1C0u64, 0x8004u64)
+
+    let load_base = 0x0D000000u32
+    let .Ok((flat, img)) = relocate_prx_flat_image(b.view_of(), load_base) else {
+        assert(false)
+        return
+    }
+    assert(img.module_name == "libsre")
+    assert(flat.len() == 0x140u64)
+    assert(ps3_core.read_be_u32(flat.view_of(), 0x108u64) == 0x0D000020u32)
+    // Target = 0x0D000000 + 0x100 + 0x8004 = 0x0D008104 => HA = 0x0D01, LO = 0x8104
+    assert(ps3_core.read_be_u16(flat.view_of(), 0x02u64) == 0x0D01u16)
+    assert(ps3_core.read_be_u16(flat.view_of(), 0x06u64) == 0x8104u16)
+}
+
+test "ppu interpreter executes fp atomic and 64-bit rotate ops" {
+    let vm = ps3_vm.GuestVm.new()
+    let ctx = ps3_cpu_state.PpuContext.new()
+    let dt = PpuDispatchTable.new()
+    let base = 0x00010000u32
+    let ea = 0x00060000u32
+    vm.write_u32(ea, 7u32)
+
+    ctx.fpr[1] = 2.0f64
+    ctx.fpr[2] = 3.0f64
+    ctx.fpr[3] = 4.0f64
+    ctx.gpr[5] = ea.to_u64()
+    ctx.gpr[6] = 0x1122334455667788u64
+    ctx.gpr[7] = 0x8000000000000001u64
+
+    // 0x00: fmadd f4, f1, f3, f2  => 2*4 + 3 = 11.0
+    // 0x04: fsel f5, f4, f1, f2   => f4 >= 0 -> 2.0
+    // 0x08: lwarx r8, r0, r5      => 7
+    // 0x0C: addi r9, r8, 5        => 12
+    // 0x10: stwcx. r9, r0, r5     => stores 12, CR0.EQ=1
+    // 0x14: rldicl r10, r6, 0, 32 => 0x0000000055667788
+    // 0x18: sradi r11, r7, 1      => 0xC000000000000000, XER.CA=1
+    // 0x1C: blr (lr=0 => Returned)
+    let insns: [u32; 8] = [
+        enc_a(63u32, 4u32, 1u32, 2u32, 3u32, 29u32, 0u32),
+        enc_a(63u32, 5u32, 4u32, 2u32, 1u32, 23u32, 0u32),
+        enc_x(31u32, 8u32, 0u32, 5u32, 20u32, 0u32),
+        enc_d(14u32, 9u32, 8u32, 5u16),
+        enc_x(31u32, 9u32, 0u32, 5u32, 150u32, 1u32),
+        (30u32 << 26u32) | (6u32 << 21u32) | (10u32 << 16u32) | (1u32 << 5u32), // rldicl r10,r6,0,32 (mb=32 -> bit 5=1)
+        (31u32 << 26u32) | (7u32 << 21u32) | (11u32 << 16u32) | (1u32 << 11u32) | (413u32 << 2u32), // sradi r11,r7,1
+        0x4E800020u32,
+    ]
+    for i in 0u64..8u64 {
+        vm.write_u32(base + i.to_u32() * 4u32, insns[i])
+    }
+    ctx.cia = base.to_u64()
+    ctx.lr = 0u64
+    let st = ppu_interp_run(mut ctx, mut vm, dt, 100u64)
+    assert(st == .Returned)
+    assert(ctx.fpr[4] == 11.0f64)
+    assert(ctx.fpr[5] == 2.0f64)
+    assert(vm.read_u32(ea) == 12u32)
+    assert((ctx.cr_get(0u32) & ps3_cpu_state.PPU_CR_EQ) != 0u8)
+    assert(ctx.gpr[10] == 0x0000000055667788u64)
+    assert(ctx.gpr[11] == 0xC000000000000000u64)
+    assert(ctx.xer_ca())
+}

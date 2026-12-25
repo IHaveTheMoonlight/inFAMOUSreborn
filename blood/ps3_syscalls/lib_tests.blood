@@ -1,0 +1,1109 @@
+namespace ps3_syscalls
+
+priv fn make_env() -> (Lv2Kernel, ps3_cpu_state.PpuContext, ps3_vm.GuestVm) {
+    let k = Lv2Kernel.new()
+    let ctx = ps3_cpu_state.PpuContext.new()
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x00100000u32, 0x00010000u32, ps3_vm.PROT_RW)
+    (k, ctx, vm)
+}
+
+priv fn call(mut k: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, num: u64) -> i32 {
+    ctx.gpr[11] = num
+    lv2_dispatch(mut k, mut ctx, mut vm, num)
+}
+
+test "process syscalls and spu lock-line reservation validation" {
+    let (k, ctx, vm) = make_env()
+    assert(package_ready())
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GETPID) == 1i32)
+    assert(ctx.gpr[3] == 1u64)
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GETPPID) == 0i32)
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GET_STATUS) == 1i32)
+
+    // get_sdk_version
+    ctx.gpr[3] = 1u64
+    ctx.gpr[4] = 0x00100000u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GET_SDK_VERSION) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32) == DEFAULT_PS3_SDK_VERSION)
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GET_SDK_VERSION) == ps3_core.CELL_EFAULT)
+
+    // get_paramsfo
+    let tag: [u8; 8] = [0x00u8, 0x50u8, 0x53u8, 0x46u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8]
+    k.set_paramsfo(tag)
+    ctx.gpr[3] = 0x00100100u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GET_PARAMSFO) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100100u32) == 0x00505346u32)
+
+    // is_spu_lock_line_reservation_address
+    ctx.gpr[3] = 0x00100000u64
+    ctx.gpr[4] = 0x2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_IS_SPU_LOCK_LINE_RESERVATION_ADDRESS) == ps3_core.CELL_OK)
+    ctx.gpr[3] = 0x40000000u64
+    ctx.gpr[4] = 0x1u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_IS_SPU_LOCK_LINE_RESERVATION_ADDRESS) == ps3_core.CELL_OK)
+    ctx.gpr[3] = 0xC0001000u64
+    ctx.gpr[4] = 0x3u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_IS_SPU_LOCK_LINE_RESERVATION_ADDRESS) == ps3_core.CELL_OK)
+    ctx.gpr[3] = 0xD0001000u64
+    ctx.gpr[4] = 0x2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_IS_SPU_LOCK_LINE_RESERVATION_ADDRESS) == ps3_core.CELL_EPERM)
+    ctx.gpr[3] = 0x60000000u64
+    ctx.gpr[4] = 0x2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_IS_SPU_LOCK_LINE_RESERVATION_ADDRESS) == ps3_core.CELL_EPERM)
+    ctx.gpr[3] = 0x00100000u64
+    ctx.gpr[4] = 0x4u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_IS_SPU_LOCK_LINE_RESERVATION_ADDRESS) == ps3_core.CELL_EINVAL)
+
+    // lv2_syscall_exec via r11 + process_exit
+    ctx.gpr[11] = SYS_PROCESS_EXIT
+    ctx.gpr[3] = 42u64
+    assert(lv2_syscall_exec(mut k, mut ctx, mut vm) == ps3_core.CELL_OK)
+    assert(k.process_exited)
+    assert(k.process_exit_code == 42i32)
+    assert(ctx.halted)
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GET_STATUS) == 2i32)
+}
+
+test "ppu thread lifecycle priority stack join and detach" {
+    let (k, ctx, vm) = make_env()
+    let scratch = 0x00100200u32
+    vm.write_cstr(scratch + 0x100u32, "worker_a")
+
+    // create thread
+    ctx.gpr[3] = scratch.to_u64()
+    ctx.gpr[4] = 0x00020000u64
+    ctx.gpr[5] = 0xDEADBEEFu64
+    ctx.gpr[6] = 500u64
+    ctx.gpr[7] = 0x10000u64
+    ctx.gpr[8] = SYS_PPU_THREAD_CREATE_JOINABLE
+    ctx.gpr[9] = (scratch + 0x100u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_CREATE) == ps3_core.CELL_OK)
+    let tid = vm.read_u64(scratch)
+    assert(tid == 2u64)
+
+    // start, priority get/set, rename, yield
+    ctx.gpr[3] = tid
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_START) == ps3_core.CELL_OK)
+    ctx.gpr[3] = tid
+    ctx.gpr[4] = 250u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_SET_PRIORITY) == ps3_core.CELL_OK)
+    ctx.gpr[3] = tid
+    ctx.gpr[4] = (scratch + 0x20u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_GET_PRIORITY) == ps3_core.CELL_OK)
+    assert(vm.read_u32(scratch + 0x20u32) == 250u32)
+
+    vm.write_cstr(scratch + 0x120u32, "renamed_w")
+    ctx.gpr[3] = tid
+    ctx.gpr[4] = (scratch + 0x120u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_RENAME) == ps3_core.CELL_OK)
+    assert(k.threads[1].name == "renamed_w")
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_YIELD) == ps3_core.CELL_OK)
+    assert(k.yield_count == 1u64)
+
+    // get_join_state & get_stack_information as worker thread
+    ctx.thread_id = tid
+    ctx.gpr[3] = (scratch + 0x30u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_GET_JOIN_STATE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(scratch + 0x30u32) == 1u32)
+
+    ctx.gpr[3] = (scratch + 0x40u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_GET_STACK_INFORMATION) == ps3_core.CELL_OK)
+    assert(vm.read_u32(scratch + 0x44u32) == 0x10000u32)
+
+    // self-join -> EDEADLK
+    ctx.gpr[3] = tid
+    ctx.gpr[4] = (scratch + 0x50u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_JOIN) == ps3_core.CELL_EDEADLK)
+
+    // process_get_number_of_object + get_id
+    ctx.gpr[3] = 0x01u64
+    ctx.gpr[4] = (scratch + 0x60u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PROCESS_GET_NUMBER_OF_OBJECT) == ps3_core.CELL_OK)
+    assert(vm.read_u32(scratch + 0x60u32) == 2u32)
+
+    // worker exits, main joins
+    ctx.gpr[3] = 77u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_EXIT) == ps3_core.CELL_OK)
+    ctx.thread_id = 1u64
+    ctx.halted = false
+    ctx.gpr[3] = tid
+    ctx.gpr[4] = (scratch + 0x50u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_JOIN) == ps3_core.CELL_OK)
+    assert(vm.read_u64(scratch + 0x50u32) == 77u64)
+
+    // create and detach
+    ctx.gpr[3] = scratch.to_u64()
+    ctx.gpr[4] = 0x00021000u64
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = 1000u64
+    ctx.gpr[7] = 0x10000u64
+    ctx.gpr[8] = SYS_PPU_THREAD_CREATE_JOINABLE
+    ctx.gpr[9] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_CREATE) == ps3_core.CELL_OK)
+    let tid2 = vm.read_u64(scratch)
+    ctx.gpr[3] = tid2
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_DETACH) == ps3_core.CELL_OK)
+    ctx.gpr[3] = tid2
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_JOIN) == ps3_core.CELL_EINVAL)
+}
+
+test "mutex recursive priority ordering and owner errors" {
+    let (k, ctx, vm) = make_env()
+    let id_ea = 0x00100400u32
+    let attr_ea = 0x00100410u32
+
+    // Create worker threads with distinct priorities for priority handoff check
+    ctx.gpr[3] = 0x00100480u64
+    ctx.gpr[4] = 0x20000u64
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = 900u64 // low prio (higher number)
+    ctx.gpr[7] = 0x4000u64
+    ctx.gpr[8] = 1u64
+    ctx.gpr[9] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_CREATE) == ps3_core.CELL_OK)
+    let tid_low = vm.read_u64(0x00100480u32)
+    assert(tid_low == 2u64)
+
+    ctx.gpr[3] = 0x00100480u64
+    ctx.gpr[4] = 0x20000u64
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = 200u64 // high prio (lower number)
+    ctx.gpr[7] = 0x4000u64
+    ctx.gpr[8] = 1u64
+    ctx.gpr[9] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PPU_THREAD_CREATE) == ps3_core.CELL_OK)
+    let tid_high = vm.read_u64(0x00100480u32)
+    assert(tid_high == 3u64)
+
+    // Non-recursive priority mutex
+    vm.write_u32(attr_ea + 0u32, SYS_SYNC_PRIORITY)
+    vm.write_u32(attr_ea + 4u32, SYS_SYNC_NOT_RECURSIVE)
+    vm.write_cstr(attr_ea + 24u32, "mtx1")
+    ctx.gpr[3] = id_ea.to_u64()
+    ctx.gpr[4] = attr_ea.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_CREATE) == ps3_core.CELL_OK)
+    let mid = vm.read_u32(id_ea)
+    assert(mid == 1u32)
+
+    ctx.thread_id = 1u64
+    ctx.gpr[3] = mid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_LOCK) == ps3_core.CELL_OK)
+    // Self-lock on non-recursive -> CELL_EMUTEX_DEADLK
+    ctx.gpr[3] = mid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_LOCK) == ps3_core.CELL_EMUTEX_DEADLK)
+    // Destroy while locked -> CELL_EBUSY
+    ctx.gpr[3] = mid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_DESTROY) == ps3_core.CELL_EBUSY)
+
+    // Queue low then high priority waiters
+    ctx.thread_id = tid_low
+    ctx.gpr[3] = mid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_TRYLOCK) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = mid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_LOCK) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = mid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_UNLOCK) == ps3_core.CELL_EMUTEX_UNLOCK_NOT_OWNED)
+
+    ctx.thread_id = tid_high
+    ctx.gpr[3] = mid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_LOCK) == ps3_core.CELL_EBUSY)
+
+    // Unlock hands ownership to highest priority waiter (tid_high)
+    ctx.thread_id = 1u64
+    ctx.gpr[3] = mid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_UNLOCK) == ps3_core.CELL_OK)
+    assert(k.mutexes[0].owner_tid == tid_high)
+
+    ctx.thread_id = tid_high
+    ctx.gpr[3] = mid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_UNLOCK) == ps3_core.CELL_OK)
+    assert(k.mutexes[0].owner_tid == tid_low)
+
+    ctx.thread_id = tid_low
+    ctx.gpr[3] = mid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_UNLOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = mid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_DESTROY) == ps3_core.CELL_OK)
+
+    // Recursive mutex
+    vm.write_u32(attr_ea + 0u32, SYS_SYNC_FIFO)
+    vm.write_u32(attr_ea + 4u32, SYS_SYNC_RECURSIVE)
+    ctx.gpr[3] = id_ea.to_u64()
+    ctx.gpr[4] = attr_ea.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_CREATE) == ps3_core.CELL_OK)
+    let rmid = vm.read_u32(id_ea)
+    ctx.thread_id = 1u64
+    ctx.gpr[3] = rmid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_LOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = rmid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_TRYLOCK) == ps3_core.CELL_OK)
+    assert(k.mutexes[(rmid - 1u32).to_u64()].lock_count == 2i32)
+    ctx.gpr[3] = rmid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_UNLOCK) == ps3_core.CELL_OK)
+    assert(k.mutexes[(rmid - 1u32).to_u64()].lock_count == 1i32)
+    ctx.gpr[3] = rmid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_UNLOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = rmid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_DESTROY) == ps3_core.CELL_OK)
+}
+
+test "condvar wait signal signal_all and recursive depth restore" {
+    let (k, ctx, vm) = make_env()
+    let id_ea = 0x00100500u32
+    let attr_ea = 0x00100510u32
+
+    vm.write_u32(attr_ea + 0u32, SYS_SYNC_PRIORITY)
+    vm.write_u32(attr_ea + 4u32, SYS_SYNC_RECURSIVE)
+    ctx.gpr[3] = id_ea.to_u64()
+    ctx.gpr[4] = attr_ea.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_CREATE) == ps3_core.CELL_OK)
+    let mid = vm.read_u32(id_ea)
+
+    ctx.gpr[3] = (id_ea + 4u32).to_u64()
+    ctx.gpr[4] = mid.to_u64()
+    ctx.gpr[5] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_COND_CREATE) == ps3_core.CELL_OK)
+    let cid = vm.read_u32(id_ea + 4u32)
+
+    // Without owning mutex -> CELL_ECOND_NOT_OWNED
+    ctx.thread_id = 1u64
+    ctx.gpr[3] = cid.to_u64()
+    ctx.gpr[4] = 100u64
+    assert(call(mut k, mut ctx, mut vm, SYS_COND_WAIT) == ps3_core.CELL_ECOND_NOT_OWNED)
+
+    // Lock recursively twice, enter cooperative wait
+    ctx.gpr[3] = mid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_LOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = mid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MUTEX_LOCK) == ps3_core.CELL_OK)
+    assert(k.cond_begin_wait(cid, 1u64) == ps3_core.CELL_OK)
+    assert(k.mutexes[(mid - 1u32).to_u64()].lock_count == 0i32)
+
+    // Destroy while waiter parked -> CELL_EBUSY
+    ctx.gpr[3] = cid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_COND_DESTROY) == ps3_core.CELL_EBUSY)
+
+    // Signal wakes waiter; cond_wait completes and restores recursive depth=2
+    ctx.gpr[3] = cid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_COND_SIGNAL) == ps3_core.CELL_OK)
+    ctx.gpr[3] = cid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_COND_WAIT) == ps3_core.CELL_OK)
+    assert(k.mutexes[(mid - 1u32).to_u64()].owner_tid == 1u64)
+    assert(k.mutexes[(mid - 1u32).to_u64()].lock_count == 2i32)
+
+    // Signal all + destroy
+    ctx.gpr[3] = cid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_COND_SIGNAL_ALL) == ps3_core.CELL_OK)
+    ctx.gpr[3] = cid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_COND_DESTROY) == ps3_core.CELL_OK)
+}
+
+test "rwlock and semaphore syscalls" {
+    let (k, ctx, vm) = make_env()
+    let id_ea = 0x00100600u32
+
+    // RWLock
+    ctx.gpr[3] = id_ea.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_CREATE) == ps3_core.CELL_OK)
+    let rwid = vm.read_u32(id_ea)
+
+    ctx.thread_id = 1u64
+    ctx.gpr[3] = rwid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_RLOCK) == ps3_core.CELL_OK)
+    ctx.thread_id = 2u64
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_TRYRLOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_TRYWLOCK) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_RUNLOCK) == ps3_core.CELL_OK)
+    ctx.thread_id = 1u64
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_RUNLOCK) == ps3_core.CELL_OK)
+
+    // Exclusive write lock
+    ctx.gpr[3] = rwid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_WLOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_WLOCK) == ps3_core.CELL_EDEADLK)
+    ctx.thread_id = 2u64
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_TRYRLOCK) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_WUNLOCK) == ps3_core.CELL_EPERM)
+    ctx.thread_id = 1u64
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_WUNLOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = rwid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RWLOCK_DESTROY) == ps3_core.CELL_OK)
+
+    // Semaphore
+    ctx.gpr[3] = (id_ea + 4u32).to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 3u64
+    ctx.gpr[6] = 2u64 // invalid initial > max
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_CREATE) == ps3_core.CELL_EINVAL)
+
+    ctx.gpr[3] = (id_ea + 4u32).to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 1u64
+    ctx.gpr[6] = 3u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_CREATE) == ps3_core.CELL_OK)
+    let sid = vm.read_u32(id_ea + 4u32)
+
+    ctx.gpr[3] = sid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_WAIT) == ps3_core.CELL_OK)
+    ctx.gpr[3] = sid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_TRYWAIT) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = sid.to_u64()
+    ctx.gpr[4] = 2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_POST) == ps3_core.CELL_OK)
+    ctx.gpr[3] = sid.to_u64()
+    ctx.gpr[4] = 2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_POST) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = sid.to_u64()
+    ctx.gpr[4] = (id_ea + 8u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_GET_VALUE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(id_ea + 8u32) == 2u32)
+    ctx.gpr[3] = sid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SEMAPHORE_DESTROY) == ps3_core.CELL_OK)
+}
+
+test "event queue port and event flag syscalls" {
+    let (k, ctx, vm) = make_env()
+    let base = 0x00100700u32
+
+    // Event queue create
+    ctx.gpr[3] = base.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0x12345678u64
+    ctx.gpr[6] = 2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_CREATE) == ps3_core.CELL_OK)
+    let qid = vm.read_u32(base)
+    // Duplicate key -> EEXIST
+    ctx.gpr[3] = base.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_CREATE) == ps3_core.CELL_EEXIST)
+
+    // Event port create & connect
+    ctx.gpr[3] = (base + 4u32).to_u64()
+    ctx.gpr[4] = SYS_EVENT_PORT_LOCAL.to_u64()
+    ctx.gpr[5] = 0xCAFEBABEu64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_CREATE) == ps3_core.CELL_OK)
+    let pid = vm.read_u32(base + 4u32)
+
+    ctx.gpr[3] = pid.to_u64()
+    ctx.gpr[4] = qid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_CONNECT_LOCAL) == ps3_core.CELL_OK)
+    ctx.gpr[3] = pid.to_u64()
+    ctx.gpr[4] = qid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_CONNECT_LOCAL) == ps3_core.CELL_EISCONN)
+
+    // Send 2 events (fills capacity 2), 3rd returns EBUSY
+    ctx.gpr[3] = pid.to_u64()
+    ctx.gpr[4] = 0x11u64
+    ctx.gpr[5] = 0x22u64
+    ctx.gpr[6] = 0x33u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_SEND) == ps3_core.CELL_OK)
+    ctx.gpr[3] = pid.to_u64()
+    ctx.gpr[4] = 0x44u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_SEND) == ps3_core.CELL_OK)
+    ctx.gpr[3] = pid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_SEND) == ps3_core.CELL_EBUSY)
+
+    // Receive checks BOTH r4..r7 and memory buffer
+    let ev_ea = base + 0x20u32
+    ctx.gpr[3] = qid.to_u64()
+    ctx.gpr[4] = ev_ea.to_u64()
+    ctx.gpr[5] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_RECEIVE) == ps3_core.CELL_OK)
+    assert(ctx.gpr[4] == 0xCAFEBABEu64)
+    assert(ctx.gpr[5] == 0x11u64)
+    assert(ctx.gpr[6] == 0x22u64)
+    assert(ctx.gpr[7] == 0x33u64)
+    assert(vm.read_u64(ev_ea) == 0xCAFEBABEu64)
+    assert(vm.read_u64(ev_ea + 8u32) == 0x11u64)
+
+    // Tryreceive gets remaining event
+    ctx.gpr[3] = qid.to_u64()
+    ctx.gpr[4] = ev_ea.to_u64()
+    ctx.gpr[5] = 4u64
+    ctx.gpr[6] = (base + 8u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_TRYRECEIVE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 8u32) == 1u32)
+    assert(vm.read_u64(ev_ea + 8u32) == 0x44u64)
+
+    // Drain, disconnect, destroy
+    ctx.gpr[3] = qid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_DRAIN) == ps3_core.CELL_OK)
+    ctx.gpr[3] = pid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_DISCONNECT) == ps3_core.CELL_OK)
+    ctx.gpr[3] = pid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_PORT_DESTROY) == ps3_core.CELL_OK)
+    k.event_queue_cancel_by_id(qid)
+    ctx.gpr[3] = qid.to_u64()
+    ctx.gpr[4] = ev_ea.to_u64()
+    ctx.gpr[5] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_RECEIVE) == ps3_core.CELL_ECANCELED)
+    ctx.gpr[3] = qid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_DESTROY) == ps3_core.CELL_OK)
+
+    // Event flags (canonical LV2 numbers 82, 83, 85, 86, 87, 118, 132, 139)
+    ctx.gpr[3] = base.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0x05u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_CREATE) == ps3_core.CELL_OK)
+    let fid = vm.read_u32(base)
+
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = 0x0Au64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_SET) == ps3_core.CELL_OK)
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = (base + 0x40u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_GET) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x40u32) == 0x0Fu64)
+
+    // PS3 clear: pattern &= bitpat
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = 0x03u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_CLEAR) == ps3_core.CELL_OK)
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = (base + 0x40u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_GET) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x40u32) == 0x03u64)
+
+    // AND trywait with CLEAR
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = 0x03u64
+    ctx.gpr[5] = (SYS_EVENT_FLAG_WAIT_AND | SYS_EVENT_FLAG_WAIT_CLEAR).to_u64()
+    ctx.gpr[6] = (base + 0x48u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_TRYWAIT) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x48u32) == 0x03u64)
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = (base + 0x40u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_GET) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x40u32) == 0u64)
+
+    // Cancel then wait -> CELL_ECANCELED
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = (base + 0x50u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_CANCEL) == ps3_core.CELL_OK)
+    ctx.gpr[3] = fid.to_u64()
+    ctx.gpr[4] = 0x01u64
+    ctx.gpr[5] = SYS_EVENT_FLAG_WAIT_OR.to_u64()
+    ctx.gpr[6] = (base + 0x48u32).to_u64()
+    ctx.gpr[7] = 100u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_WAIT) == ps3_core.CELL_ECANCELED)
+    ctx.gpr[3] = fid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_FLAG_DESTROY) == ps3_core.CELL_OK)
+}
+
+test "memory container mmapper and sys_vm syscalls" {
+    let (k, ctx, vm) = make_env()
+    let base = 0x00100800u32
+
+    // 1MB allocation + page attribute
+    ctx.gpr[3] = 0x00100000u64
+    ctx.gpr[4] = SYS_MEMORY_PAGE_SIZE_1M.to_u64()
+    ctx.gpr[5] = base.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_ALLOCATE) == ps3_core.CELL_OK)
+    let addr1m = vm.read_u32(base)
+    assert(addr1m == 0x40000000u32)
+    vm.write_u32(addr1m + 0x100u32, 0xAABBCCDDu32)
+    assert(vm.read_u32(addr1m + 0x100u32) == 0xAABBCCDDu32)
+
+    ctx.gpr[3] = addr1m.to_u64()
+    ctx.gpr[4] = (base + 0x10u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_GET_PAGE_ATTRIBUTE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x20u32) == 0x00100000u32)
+
+    // User memory size tracks allocation
+    ctx.gpr[3] = (base + 0x30u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_GET_USER_MEMORY_SIZE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x30u32) == SYS_MEM_USER_TOTAL)
+    assert(vm.read_u32(base + 0x34u32) == SYS_MEM_USER_TOTAL - 0x00100000u32)
+
+    ctx.gpr[3] = addr1m.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_FREE) == ps3_core.CELL_OK)
+
+    // Memory container budget enforcement
+    ctx.gpr[3] = base.to_u64()
+    ctx.gpr[4] = 0x00020000u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_CONTAINER_CREATE) == ps3_core.CELL_OK)
+    let cid = vm.read_u32(base)
+    ctx.gpr[3] = 0x00030000u64
+    ctx.gpr[4] = cid.to_u64()
+    ctx.gpr[5] = SYS_MEMORY_PAGE_SIZE_64K.to_u64()
+    ctx.gpr[6] = (base + 4u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_ALLOCATE_FROM_CONTAINER) == ps3_core.CELL_ENOMEM)
+
+    ctx.gpr[3] = 0x00010000u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_ALLOCATE_FROM_CONTAINER) == ps3_core.CELL_OK)
+    let caddr = vm.read_u32(base + 4u32)
+    ctx.gpr[3] = cid.to_u64()
+    ctx.gpr[4] = (base + 0x40u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_CONTAINER_GET_SIZE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x40u32) == 0x00020000u32)
+    assert(vm.read_u32(base + 0x44u32) == 0x00010000u32)
+    ctx.gpr[3] = cid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_CONTAINER_DESTROY) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = caddr.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_FREE) == ps3_core.CELL_OK)
+    ctx.gpr[3] = cid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MEMORY_CONTAINER_DESTROY) == ps3_core.CELL_OK)
+
+    // Mmapper shared memory
+    ctx.gpr[3] = 0x55AAu64
+    ctx.gpr[4] = 0x10000u64
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = (base + 8u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MMAPPER_ALLOCATE_SHARED_MEMORY) == ps3_core.CELL_OK)
+    let shm_id = vm.read_u32(base + 8u32)
+    ctx.gpr[3] = shm_id.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = (base + 12u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MMAPPER_SEARCH_AND_MAP) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 12u32) >= 0x40000000u32)
+
+    // sys_vm map / append / return / stats / unmap
+    ctx.gpr[3] = 0x02000000u64 // 32MB
+    ctx.gpr[4] = 0x00100000u64 // 1MB
+    ctx.gpr[5] = 0xFFFFFFFFu64
+    ctx.gpr[6] = SYS_MEMORY_PAGE_SIZE_64K.to_u64()
+    ctx.gpr[7] = 1u64
+    ctx.gpr[8] = (base + 0x50u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_VM_MEMORY_MAP) == ps3_core.CELL_OK)
+    let vm_addr = vm.read_u32(base + 0x50u32)
+    assert(vm_addr == SYS_VM_REGION_BASE)
+    ctx.gpr[3] = vm_addr.to_u64()
+    ctx.gpr[4] = 0x00010000u64
+    assert(call(mut k, mut ctx, mut vm, SYS_VM_APPEND_MEMORY) == ps3_core.CELL_OK)
+    ctx.gpr[3] = vm_addr.to_u64()
+    ctx.gpr[4] = (base + 0x60u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_VM_GET_STATISTICS) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x80u32) == 0x00110000u64)
+    ctx.gpr[3] = vm_addr.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_VM_TOUCH) == ps3_core.CELL_OK)
+    ctx.gpr[3] = vm_addr.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_VM_UNMAP) == ps3_core.CELL_OK)
+}
+
+test "timer and time syscalls trigger periodic events deterministically" {
+    let (k, ctx, vm) = make_env()
+    let base = 0x00100900u32
+
+    assert(call(mut k, mut ctx, mut vm, SYS_TIME_GET_TIMEBASE_FREQUENCY) == 79800000i32)
+    assert(ctx.gpr[3] == PS3_TIMEBASE_FREQ)
+
+    k.timezone_min = -480i32
+    k.summertime_min = 60i32
+    ctx.gpr[3] = base.to_u64()
+    ctx.gpr[4] = (base + 4u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TIME_GET_TIMEZONE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base).to_i32() == -480i32)
+    assert(vm.read_u32(base + 4u32).to_i32() == 60i32)
+
+    // Create event queue and periodic timer (period = 1000us)
+    let qid = k.event_queue_create_direct(0x555u64, 8i32)
+    ctx.gpr[3] = (base + 8u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_CREATE) == ps3_core.CELL_OK)
+    let tid = vm.read_u32(base + 8u32)
+
+    ctx.gpr[3] = tid.to_u64()
+    ctx.gpr[4] = qid.to_u64()
+    ctx.gpr[5] = 0x7777u64
+    ctx.gpr[6] = 0x8888u64
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_CONNECT_EVENT_QUEUE) == ps3_core.CELL_OK)
+
+    ctx.gpr[3] = tid.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 1000u64
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_START) == ps3_core.CELL_OK)
+
+    ctx.gpr[3] = tid.to_u64()
+    ctx.gpr[4] = (base + 0x20u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_GET_INFORMATION) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x28u32) == 1000u64)
+    assert(vm.read_u32(base + 0x30u32) == SYS_TIMER_STATE_RUN)
+
+    // Receiving with 2500us timeout advances clock and fires timer events
+    ctx.gpr[3] = qid.to_u64()
+    ctx.gpr[4] = (base + 0x40u32).to_u64()
+    ctx.gpr[5] = 2500u64
+    assert(call(mut k, mut ctx, mut vm, SYS_EVENT_QUEUE_RECEIVE) == ps3_core.CELL_OK)
+    assert(ctx.gpr[4] == 0x7777u64)
+    assert(ctx.gpr[5] == 0x8888u64)
+
+    ctx.gpr[3] = 500u64
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_USLEEP) == ps3_core.CELL_OK)
+    assert(call(mut k, mut ctx, mut vm, SYS_TIME_GET_SYSTEM_TIME) == 3000i32)
+
+    ctx.gpr[3] = (base + 0x60u32).to_u64()
+    ctx.gpr[4] = (base + 0x68u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TIME_GET_CURRENT_TIME) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x60u32) == k.epoch_sec_base)
+    assert(vm.read_u64(base + 0x68u32) == 3000000u64)
+
+    ctx.gpr[3] = tid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_STOP) == ps3_core.CELL_OK)
+    ctx.gpr[3] = tid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_DISCONNECT_EVENT_QUEUE) == ps3_core.CELL_OK)
+    ctx.gpr[3] = tid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_DESTROY) == ps3_core.CELL_OK)
+}
+
+test "spu image import thread group ls mailbox events and raw spu" {
+    let (k, ctx, vm) = make_env()
+    let base = 0x00100A00u32
+
+    ctx.gpr[3] = 6u64
+    ctx.gpr[4] = 5u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_INITIALIZE) == ps3_core.CELL_OK)
+
+    // Craft minimal big-endian SPU ELF32 with 1 PT_LOAD (filesz=0x40, memsz=0x80)
+    let elf_ea = 0x00102000u32
+    vm.memset(elf_ea, 0u8, 0x100u64)
+    vm.write_u32(elf_ea + 0x00u32, 0x7F454C46u32)
+    vm.write_u32(elf_ea + 0x18u32, 0x00000818u32) // entry
+    vm.write_u32(elf_ea + 0x1Cu32, 0x00000034u32) // phoff
+    vm.write_u16(elf_ea + 0x2Au32, 0x0020u16)     // phentsize
+    vm.write_u16(elf_ea + 0x2Cu32, 1u16)          // phnum
+    vm.write_u32(elf_ea + 0x34u32, 1u32)          // PT_LOAD
+    vm.write_u32(elf_ea + 0x38u32, 0x80u32)       // p_off
+    vm.write_u32(elf_ea + 0x3Cu32, 0x0u32)        // p_va
+    vm.write_u32(elf_ea + 0x44u32, 0x40u32)       // p_filesz
+    vm.write_u32(elf_ea + 0x48u32, 0x80u32)       // p_memsz
+
+    let img_ea = base + 0x10u32
+    ctx.gpr[3] = img_ea.to_u64()
+    ctx.gpr[4] = elf_ea.to_u64()
+    ctx.gpr[5] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_IMAGE_IMPORT) == ps3_core.CELL_OK)
+    assert(vm.read_u32(img_ea + 4u32) == 0x818u32)
+    assert(vm.read_u32(img_ea + 12u32) == 2u32) // COPY + FILL
+
+    // Group create
+    vm.write_cstr(base + 0x100u32, "spurs_grp")
+    vm.write_u32(base + 0x40u32, 10u32)
+    vm.write_u32(base + 0x44u32, base + 0x100u32)
+    vm.write_u32(base + 0x48u32, 0u32)
+    ctx.gpr[3] = base.to_u64()
+    ctx.gpr[4] = 1u64
+    ctx.gpr[5] = 120u64
+    ctx.gpr[6] = (base + 0x40u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_CREATE) == ps3_core.CELL_OK)
+    let gid = vm.read_u32(base)
+
+    // Thread init + args
+    let args_ea = base + 0x60u32
+    vm.write_u64(args_ea + 0u32, 0x1122334455667788u64)
+    ctx.gpr[3] = (base + 4u32).to_u64()
+    ctx.gpr[4] = gid.to_u64()
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = img_ea.to_u64()
+    ctx.gpr[7] = 0u64
+    ctx.gpr[8] = args_ea.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_INITIALIZE) == ps3_core.CELL_OK)
+    let stid = vm.read_u32(base + 4u32)
+
+    // LS write/read 4-byte BE
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = 0x100u64
+    ctx.gpr[5] = 0xDEADC0DEu64
+    ctx.gpr[6] = 4u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_WRITE_LS) == ps3_core.CELL_OK)
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = 0x100u64
+    ctx.gpr[5] = (base + 0x90u32).to_u64()
+    ctx.gpr[6] = 4u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_READ_LS) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x90u32) == 0xDEADC0DEu64)
+
+    // Mailbox + SNR OR mode
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = 0x1u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_SET_SPU_CFG) == ps3_core.CELL_OK)
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0x0Fu64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_WRITE_SNR) == ps3_core.CELL_OK)
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0xF0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_WRITE_SNR) == ps3_core.CELL_OK)
+    assert(k.spu_threads[0].snr1 == 0xFFu32)
+
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = 0x1234u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_WRITE_SPU_MB) == ps3_core.CELL_OK)
+
+    // Connect event queue, start, group_exit, join, destroy
+    let eq = k.event_queue_create_direct(0x99u64, 8i32)
+    ctx.gpr[3] = gid.to_u64()
+    ctx.gpr[4] = eq.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_CONNECT_EVENT) == ps3_core.CELL_OK)
+    ctx.gpr[3] = gid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_START) == ps3_core.CELL_OK)
+    ctx.gpr[3] = gid.to_u64()
+    ctx.gpr[4] = 7u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_EXIT) == ps3_core.CELL_OK)
+    ctx.gpr[3] = gid.to_u64()
+    ctx.gpr[4] = (base + 0xA0u32).to_u64()
+    ctx.gpr[5] = (base + 0xA4u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_JOIN) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0xA0u32) == SPU_GROUP_CAUSE_GROUP_EXIT)
+    assert(vm.read_u32(base + 0xA4u32) == 7u32)
+    ctx.gpr[3] = gid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_DESTROY) == ps3_core.CELL_OK)
+
+    // Raw SPU
+    ctx.gpr[3] = (base + 0xB0u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_CREATE) == ps3_core.CELL_OK)
+    let raw_id = vm.read_u32(base + 0xB0u32)
+    assert(raw_id == 0u32)
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = 2u64
+    ctx.gpr[5] = 0x13u64
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_SET_INT_MASK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = 2u64
+    ctx.gpr[5] = (base + 0xB8u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_GET_INT_MASK) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0xB8u32) == 0x13u64)
+    ctx.gpr[3] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_DESTROY) == ps3_core.CELL_OK)
+}
+
+test "prx modules tty capture and sys_fs vfs bridge" {
+    let (k, ctx, vm) = make_env()
+    let base = 0x00100C00u32
+
+    // PRX load / start / list / info / library / unload
+    vm.write_cstr(base + 0x100u32, "/dev_flash/sys/external/libsre.sprx")
+    ctx.gpr[3] = (base + 0x100u32).to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0u64
+    let prx_id = call(mut k, mut ctx, mut vm, SYS_PRX_LOAD_MODULE)
+    assert(prx_id > 0i32)
+    ctx.gpr[3] = prx_id.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_START_MODULE) == ps3_core.CELL_OK)
+
+    vm.write_u32(base + 0x00u32, 16u32)
+    vm.write_u32(base + 0x04u32, 8u32)
+    vm.write_u32(base + 0x08u32, 0u32)
+    vm.write_u32(base + 0x0Cu32, base + 0x40u32)
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = base.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_GET_MODULE_LIST) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x08u32) == 1u32)
+    assert(vm.read_u32(base + 0x40u32) == prx_id.to_u32())
+
+    ctx.gpr[3] = prx_id.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = (base + 0x60u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_GET_MODULE_INFO) == ps3_core.CELL_OK)
+    assert(vm.read_cstr(base + 0x64u32, 30u64) == "libsre.sprx")
+
+    vm.write_cstr(base + 0x140u32, "cellSpurs")
+    ctx.gpr[3] = (base + 0x140u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_REGISTER_LIBRARY) == ps3_core.CELL_OK)
+    ctx.gpr[3] = prx_id.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_STOP_MODULE) == ps3_core.CELL_OK)
+    ctx.gpr[3] = prx_id.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_UNLOAD_MODULE) == ps3_core.CELL_OK)
+
+    // TTY write (403 stdout, 403 stderr, 988 alt) & read
+    let msg = "Hello inFamous!"
+    vm.write_cstr(base + 0x200u32, msg)
+    ctx.gpr[3] = 1u64
+    ctx.gpr[4] = (base + 0x200u32).to_u64()
+    ctx.gpr[5] = msg.len()
+    ctx.gpr[6] = (base + 0x24u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TTY_WRITE) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x24u32) == msg.len().to_u32())
+    assert(k.tty_stdout_str() == msg)
+
+    ctx.gpr[3] = 2u64
+    vm.write_cstr(base + 0x200u32, "ERR")
+    ctx.gpr[5] = 3u64
+    assert(call(mut k, mut ctx, mut vm, SYS_TTY_WRITE_ALT) == ps3_core.CELL_OK)
+    assert(k.tty_stderr_str() == "ERR")
+    assert(k.tty_output_str() == "Hello inFamous!ERR")
+
+    k.tty_push_input("ok")
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = (base + 0x220u32).to_u64()
+    ctx.gpr[5] = 8u64
+    ctx.gpr[6] = (base + 0x28u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_TTY_READ) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x28u32) == 2u32)
+    assert(vm.read_u8(base + 0x220u32) == 0x6Fu8)
+
+    // FS path translation + open/write/lseek/read/stat/opendir/readdir/close
+    k.fs_root = "/game"
+    assert(sys_fs_translate_path(k, "/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN") == "/game/USRDIR/EBOOT.BIN")
+
+    let dir_ea = base + 0x300u32
+    let file_ea = base + 0x340u32
+    vm.write_cstr(dir_ea, "/dev_hdd0/save")
+    vm.write_cstr(file_ea, "/dev_hdd0/save/slot0.dat")
+    ctx.gpr[3] = dir_ea.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_MKDIR) == ps3_core.CELL_OK)
+
+    ctx.gpr[3] = file_ea.to_u64()
+    ctx.gpr[4] = (CELL_FS_O_CREAT | CELL_FS_O_RDWR).to_u64()
+    ctx.gpr[5] = (base + 0x30u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_OPEN) == ps3_core.CELL_OK)
+    let fd = vm.read_u32(base + 0x30u32)
+    assert(fd >= 3u32)
+
+    let payload = "SAVE1234"
+    vm.write_cstr(base + 0x380u32, payload)
+    ctx.gpr[3] = fd.to_u64()
+    ctx.gpr[4] = (base + 0x380u32).to_u64()
+    ctx.gpr[5] = payload.len()
+    ctx.gpr[6] = (base + 0x38u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_WRITE) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x38u32) == 8u64)
+
+    ctx.gpr[3] = fd.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = CELL_FS_SEEK_SET.to_u64()
+    ctx.gpr[6] = (base + 0x38u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_LSEEK) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x38u32) == 0u64)
+
+    ctx.gpr[3] = fd.to_u64()
+    ctx.gpr[4] = (base + 0x3A0u32).to_u64()
+    ctx.gpr[5] = 8u64
+    ctx.gpr[6] = (base + 0x38u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_READ) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x38u32) == 8u64)
+    assert(vm.read_cstr(base + 0x3A0u32, 8u64) == payload)
+
+    // CellFsStat (exact 52-byte layout, size at +0x24)
+    ctx.gpr[3] = fd.to_u64()
+    ctx.gpr[4] = (base + 0x400u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_FSTAT) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x424u32) == 8u64)
+    assert(vm.read_u64(base + 0x42Cu32) == 4096u64)
+
+    ctx.gpr[3] = fd.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_CLOSE) == ps3_core.CELL_OK)
+
+    // opendir + readdir + closedir
+    ctx.gpr[3] = dir_ea.to_u64()
+    ctx.gpr[4] = (base + 0x30u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_OPENDIR) == ps3_core.CELL_OK)
+    let dfd = vm.read_u32(base + 0x30u32)
+    ctx.gpr[3] = dfd.to_u64()
+    ctx.gpr[4] = (base + 0x500u32).to_u64()
+    ctx.gpr[5] = (base + 0x38u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_READDIR) == ps3_core.CELL_OK)
+    assert(vm.read_u8(base + 0x500u32) == CELL_FS_TYPE_REGULAR)
+    assert(vm.read_cstr(base + 0x502u32, 32u64) == "slot0.dat")
+    ctx.gpr[3] = dfd.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_CLOSEDIR) == ps3_core.CELL_OK)
+
+    // Unknown syscall -> CELL_ENOSYS
+    assert(call(mut k, mut ctx, mut vm, 999u64) == ps3_core.CELL_ENOSYS)
+    assert(k.unimplemented_count == 1u64)
+    assert(k.last_unimplemented == 999u64)
+}
+
+test "lwmutex lwcond spu bindings fs ops prx lookup dbg and psid" {
+    let (k, ctx, vm) = make_env()
+    let base = 0x00100E00u32
+
+    // Lightweight mutex & cond
+    ctx.gpr[3] = base.to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_LWMUTEX_CREATE) == ps3_core.CELL_OK)
+    let lwmid = vm.read_u32(base)
+    ctx.gpr[3] = lwmid.to_u64()
+    ctx.gpr[4] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_LWMUTEX_LOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = lwmid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_LWMUTEX_TRYLOCK) == ps3_core.CELL_EBUSY)
+    ctx.gpr[3] = (base + 4u32).to_u64()
+    ctx.gpr[4] = lwmid.to_u64()
+    ctx.gpr[5] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_LWCOND_CREATE) == ps3_core.CELL_OK)
+    let lwcid = vm.read_u32(base + 4u32)
+    ctx.gpr[3] = lwcid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_LWCOND_SIGNAL) == ps3_core.CELL_OK)
+    ctx.gpr[3] = lwcid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_LWCOND_SIGNAL_ALL) == ps3_core.CELL_OK)
+    ctx.gpr[3] = lwcid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_LWCOND_DESTROY) == ps3_core.CELL_OK)
+    ctx.gpr[3] = lwmid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_LWMUTEX_UNLOCK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = lwmid.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_LWMUTEX_DESTROY) == ps3_core.CELL_OK)
+
+    // mmapper_allocate_memory (341) + allocate_address (330)
+    ctx.gpr[3] = (base + 8u32).to_u64()
+    ctx.gpr[4] = 0x2000u64
+    assert(call(mut k, mut ctx, mut vm, SYS_MMAPPER_ALLOCATE_MEMORY) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 8u32) >= SYS_MEM_ALLOC_BASE)
+    ctx.gpr[3] = 0x10000u64
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0x10000u64
+    ctx.gpr[6] = (base + 12u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_MMAPPER_ALLOCATE_ADDRESS) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 12u32) >= SYS_MEM_ALLOC_BASE)
+
+    // sys_spu_image_open via VFS + connect_event_all_threads + bind_queue
+    let elf_bytes: [u8; 64] = [0u8; 64]
+    elf_bytes[0] = 0x7Fu8
+    elf_bytes[1] = 0x45u8
+    elf_bytes[2] = 0x4Cu8
+    elf_bytes[3] = 0x46u8
+    elf_bytes[0x1Bu8.to_u64()] = 0x80u8 // entry 0x80
+    k.mount_vfs_file("/dev_bdvd/spu.elf", elf_bytes)
+    vm.write_cstr(base + 0x100u32, "/dev_bdvd/spu.elf")
+    ctx.gpr[3] = (base + 0x20u32).to_u64()
+    ctx.gpr[4] = (base + 0x100u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_IMAGE_OPEN) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x24u32) == 0x80u32)
+
+    let eq = k.event_queue_create_direct(0x42u64, 4i32)
+    ctx.gpr[3] = (base + 0x30u32).to_u64()
+    ctx.gpr[4] = 1u64
+    ctx.gpr[5] = 100u64
+    ctx.gpr[6] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_CREATE) == ps3_core.CELL_OK)
+    let gid = vm.read_u32(base + 0x30u32)
+    ctx.gpr[3] = (base + 0x34u32).to_u64()
+    ctx.gpr[4] = gid.to_u64()
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = (base + 0x20u32).to_u64()
+    ctx.gpr[7] = 0u64
+    ctx.gpr[8] = 0u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_INITIALIZE) == ps3_core.CELL_OK)
+    let stid = vm.read_u32(base + 0x34u32)
+
+    ctx.gpr[3] = gid.to_u64()
+    ctx.gpr[4] = eq.to_u64()
+    ctx.gpr[5] = 0x10u64 // request bit 4
+    ctx.gpr[6] = (base + 0x38u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GROUP_CONNECT_EVENT_ALL_THREADS) == ps3_core.CELL_OK)
+    assert(vm.read_u8(base + 0x38u32) == 4u8)
+
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = eq.to_u64()
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = 0x35u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_CONNECT_EVENT) == ps3_core.CELL_OK)
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = eq.to_u64()
+    ctx.gpr[5] = 1u64
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_BIND_QUEUE) == ps3_core.CELL_OK)
+    ctx.gpr[3] = stid.to_u64()
+    ctx.gpr[4] = (base + 0x3Cu32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SPU_THREAD_GET_EXIT_STATUS) == ps3_core.CELL_OK)
+
+    // Raw SPU interrupt tag + W1C int_stat
+    ctx.gpr[3] = (base + 0x40u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_CREATE) == ps3_core.CELL_OK)
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = 2u64
+    ctx.gpr[5] = 0u64
+    ctx.gpr[6] = (base + 0x44u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_CREATE_INTERRUPT_TAG) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x44u32) == 0x52000002u32)
+    k.raw_spus[0].int_stat = 0x15u32
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = 2u64
+    ctx.gpr[5] = 0xFFu64
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_SET_INT_MASK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = 2u64
+    ctx.gpr[5] = 0x05u64
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_SET_INT_STAT) == ps3_core.CELL_OK)
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = 2u64
+    ctx.gpr[5] = (base + 0x48u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_RAW_SPU_GET_INT_STAT) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x48u32) == 0x10u64)
+
+    // PRX id lookup by name/address + dbg thread list + open_psid + timer_sleep
+    vm.write_cstr(base + 0x140u32, "/dev_flash/libgcm_sys.sprx")
+    ctx.gpr[3] = (base + 0x140u32).to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = 0u64
+    let mid = call(mut k, mut ctx, mut vm, SYS_PRX_LOAD_MODULE)
+    vm.write_cstr(base + 0x180u32, "libgcm_sys.sprx")
+    ctx.gpr[3] = (base + 0x180u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_GET_MODULE_ID_BY_NAME) == mid)
+    ctx.gpr[3] = 0x01000100u64
+    assert(call(mut k, mut ctx, mut vm, SYS_PRX_GET_MODULE_ID_BY_ADDRESS) == mid)
+
+    vm.write_u64(base + 0x50u32, 4u64)
+    ctx.gpr[3] = 0u64
+    ctx.gpr[4] = (base + 0x50u32).to_u64()
+    ctx.gpr[5] = (base + 0x58u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_DBG_GET_THREAD_LIST) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x50u32) == 1u64)
+    assert(vm.read_u64(base + 0x58u32) == 1u64)
+
+    k.open_psid = [1u32, 2u32, 3u32, 4u32]
+    ctx.gpr[3] = (base + 0x80u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_SS_GET_OPEN_PSID) == ps3_core.CELL_OK)
+    assert(vm.read_u32(base + 0x8Cu32) == 4u32)
+
+    ctx.gpr[3] = 2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_TIMER_SLEEP) == ps3_core.CELL_OK)
+    assert(k.now_usec == 2000000u64)
+
+    // FS rename / ftruncate / EISDIR / get_block_size / unlink / rmdir
+    k.mount_vfs_dir("/dev_hdd0/tmp")
+    vm.write_cstr(base + 0x1A0u32, "/dev_hdd0/tmp")
+    ctx.gpr[3] = (base + 0x1A0u32).to_u64()
+    ctx.gpr[4] = 0u64
+    ctx.gpr[5] = (base + 0x90u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_OPEN) == ps3_core.CELL_EISDIR)
+    ctx.gpr[3] = (base + 0x1A0u32).to_u64()
+    ctx.gpr[4] = (base + 0x98u32).to_u64()
+    ctx.gpr[5] = (base + 0xA0u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_GET_BLOCK_SIZE) == ps3_core.CELL_OK)
+    assert(vm.read_u64(base + 0x98u32) == 4096u64)
+    assert(vm.read_u64(base + 0xA0u32) == 512u64)
+
+    k.mount_vfs_file("/dev_hdd0/a.bin", [1u8, 2u8, 3u8, 4u8])
+    vm.write_cstr(base + 0x1C0u32, "/dev_hdd0/a.bin")
+    vm.write_cstr(base + 0x1E0u32, "/dev_hdd0/b.bin")
+    ctx.gpr[3] = (base + 0x1C0u32).to_u64()
+    ctx.gpr[4] = (base + 0x1E0u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_RENAME) == ps3_core.CELL_OK)
+    ctx.gpr[3] = (base + 0x1E0u32).to_u64()
+    ctx.gpr[4] = CELL_FS_O_RDWR.to_u64()
+    ctx.gpr[5] = (base + 0x90u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_OPEN) == ps3_core.CELL_OK)
+    let fdb = vm.read_u32(base + 0x90u32)
+    ctx.gpr[3] = fdb.to_u64()
+    ctx.gpr[4] = 2u64
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_FTRUNCATE) == ps3_core.CELL_OK)
+    ctx.gpr[3] = fdb.to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_CLOSE) == ps3_core.CELL_OK)
+    ctx.gpr[3] = (base + 0x1E0u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_UNLINK) == ps3_core.CELL_OK)
+    ctx.gpr[3] = (base + 0x1A0u32).to_u64()
+    assert(call(mut k, mut ctx, mut vm, SYS_FS_RMDIR) == ps3_core.CELL_OK)
+    assert(lv2_syscall_name(SYS_MUTEX_LOCK) == "sys_mutex_lock")
+    assert(lv2_syscall_name(SYS_TTY_WRITE_ALT) == "sys_tty_write_alt")
+}

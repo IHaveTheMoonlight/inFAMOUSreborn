@@ -1,0 +1,1045 @@
+namespace ps3_rsx_shaders
+
+// ============================================================================
+// Pure-Blood CPU/SIMD RSX Shader Interpreter (VP + FP)
+//
+// Executes real NV40 Vertex Program and Fragment Program microcode directly
+// in Blood using std.simd.f32x4 vector math so Linux headless tests can run
+// full transform + lighting + texture + kill/discard + saturation pipelines
+// and inspect exact RGBA outputs with zero GPU driver or C shims.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Pure-Blood Software Texture (2D + Cubemap, nearest/bilinear, unnorm/repeat)
+// ----------------------------------------------------------------------------
+
+pub struct SoftTexture {
+    pub width: u32 = 1u32
+    pub height: u32 = 1u32
+    pub pixels: Vec<Vec4>
+    pub is_cube: bool = false
+    pub unnorm: bool = false
+    pub wrap_repeat: bool = false
+    pub linear: bool = false
+}
+
+pub fn SoftTexture.new_solid(color: Vec4) -> SoftTexture {
+    let pixels: Vec<Vec4> = [color]
+    SoftTexture { width: 1u32, height: 1u32, pixels, is_cube: false, unnorm: false, wrap_repeat: false, linear: false }
+}
+
+pub fn SoftTexture.new_2d(width: u32, height: u32, move pixels: Vec<Vec4>) -> SoftTexture {
+    SoftTexture { width, height, pixels, is_cube: false, unnorm: false, wrap_repeat: false, linear: false }
+}
+
+pub fn SoftTexture.new_checker(width: u32, height: u32, c0: Vec4, c1: Vec4) -> SoftTexture {
+    let pixels: Vec<Vec4> = Vec.with_capacity((width * height).to_u64())
+    for y in 0u32..height {
+        for x in 0u32..width {
+            if ((x + y) & 1u32) == 0u32 { pixels.push(c0) } else { pixels.push(c1) }
+        }
+    }
+    SoftTexture { width, height, pixels, is_cube: false, unnorm: false, wrap_repeat: false, linear: false }
+}
+
+@inline
+pub fn SoftTexture.fetch_texel(tex: SoftTexture, ix: i32, iy: i32) -> Vec4 {
+    if tex.width == 0u32 || tex.height == 0u32 || tex.pixels.len() == 0u64 {
+        return Vec4.zero()
+    }
+    let w = tex.width.to_i32()
+    let h = tex.height.to_i32()
+    let x: i32 = if tex.wrap_repeat {
+        let m = ix % w
+        if m < 0 { m + w } else { m }
+    } else if ix < 0 {
+        0
+    } else if ix >= w {
+        w - 1
+    } else {
+        ix
+    }
+    let y: i32 = if tex.wrap_repeat {
+        let m = iy % h
+        if m < 0 { m + h } else { m }
+    } else if iy < 0 {
+        0
+    } else if iy >= h {
+        h - 1
+    } else {
+        iy
+    }
+    let idx = (y * w + x).to_u64()
+    if idx < tex.pixels.len() { tex.pixels[idx] } else { Vec4.zero() }
+}
+
+pub fn SoftTexture.sample_2d(tex: SoftTexture, u_in: f32, v_in: f32) -> Vec4 {
+    if tex.width == 0u32 || tex.height == 0u32 || tex.pixels.len() == 0u64 {
+        return Vec4.zero()
+    }
+    let u: f32 = if tex.unnorm { u_in / tex.width.to_f32() } else { u_in }
+    let v: f32 = if tex.unnorm { v_in / tex.height.to_f32() } else { v_in }
+    if !tex.linear {
+        let fx = u * tex.width.to_f32()
+        let fy = v * tex.height.to_f32()
+        let ix = std.f32.floor(fx).to_i32()
+        let iy = std.f32.floor(fy).to_i32()
+        return tex.fetch_texel(ix, iy)
+    }
+    let fx = u * tex.width.to_f32() - 0.5f32
+    let fy = v * tex.height.to_f32() - 0.5f32
+    let x0 = std.f32.floor(fx).to_i32()
+    let y0 = std.f32.floor(fy).to_i32()
+    let tx = fx - std.f32.floor(fx)
+    let ty = fy - std.f32.floor(fy)
+    let c00 = tex.fetch_texel(x0, y0).to_simd()
+    let c10 = tex.fetch_texel(x0 + 1, y0).to_simd()
+    let c01 = tex.fetch_texel(x0, y0 + 1).to_simd()
+    let c11 = tex.fetch_texel(x0 + 1, y0 + 1).to_simd()
+    let stx = std.simd.f32x4.splat(tx)
+    let sty = std.simd.f32x4.splat(ty)
+    let top = std.simd.f32x4.fma(std.simd.f32x4.sub(c10, c00), stx, c00)
+    let bot = std.simd.f32x4.fma(std.simd.f32x4.sub(c11, c01), stx, c01)
+    Vec4.from_simd(std.simd.f32x4.fma(std.simd.f32x4.sub(bot, top), sty, top))
+}
+
+pub fn SoftTexture.sample_cube(tex: SoftTexture, dx: f32, dy: f32, dz: f32) -> Vec4 {
+    let ax = std.f32.abs(dx)
+    let ay = std.f32.abs(dy)
+    let az = std.f32.abs(dz)
+    let u: f32 = 0.5f32
+    let v: f32 = 0.5f32
+    if ax >= ay && ax >= az && ax > 0.0f32 {
+        u = 0.5f32 * (dz / ax + 1.0f32)
+        v = 0.5f32 * (dy / ax + 1.0f32)
+    } else if ay >= ax && ay >= az && ay > 0.0f32 {
+        u = 0.5f32 * (dx / ay + 1.0f32)
+        v = 0.5f32 * (dz / ay + 1.0f32)
+    } else if az > 0.0f32 {
+        u = 0.5f32 * (dx / az + 1.0f32)
+        v = 0.5f32 * (dy / az + 1.0f32)
+    }
+    tex.sample_2d(u, v)
+}
+
+@inline
+pub fn SoftTexture.sample(tex: SoftTexture, coord: Vec4, projective: bool) -> Vec4 {
+    if tex.is_cube {
+        tex.sample_cube(coord.x, coord.y, coord.z)
+    } else if projective && coord.w != 0.0f32 {
+        tex.sample_2d(coord.x / coord.w, coord.y / coord.w)
+    } else {
+        tex.sample_2d(coord.x, coord.y)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Vertex Program Interpreter (eval_vp)
+// ----------------------------------------------------------------------------
+
+pub struct VpOutput {
+    pub pos: Vec4 = Vec4 {}
+    pub raw_hpos: Vec4 = Vec4 {}
+    pub col0: Vec4 = Vec4 {}
+    pub col1: Vec4 = Vec4 {}
+    pub bfc0: Vec4 = Vec4 {}
+    pub bfc1: Vec4 = Vec4 {}
+    pub fog: Vec4 = Vec4 {}
+    pub psiz: Vec4 = Vec4 {}
+    pub tex: [Vec4; 9] = [Vec4 {}; 9]
+    pub outputs: [Vec4; 16] = [Vec4 {}; 16]
+    pub steps: u32 = 0u32
+}
+
+@inline
+priv fn eval_swizzle(v: Vec4, sx: u32, sy: u32, sz: u32, sw: u32) -> Vec4 {
+    if sx == 0u32 && sy == 1u32 && sz == 2u32 && sw == 3u32 {
+        v
+    } else {
+        v.swizzle(sx, sy, sz, sw)
+    }
+}
+
+@inline
+priv fn vp_frac1(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+@inline
+priv fn vp_sign1(x: f32) -> f32 {
+    if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 }
+}
+
+@inline
+@overflow(wrap)
+priv fn vp_read_src(
+    src: VpSrc,
+    ins: VpInstr,
+    attrs: [Vec4; 16],
+    r: [Vec4; 32],
+    consts: [Vec4],
+    a0: [i32; 4],
+    a1: [i32; 4],
+) -> Vec4 {
+    let raw: Vec4 = if src.reg_type == VP_SRC_INPUT {
+        attrs[(ins.input_src & 15u32).to_u64()]
+    } else if src.reg_type == VP_SRC_CONST {
+        let idx: u32 = if ins.index_const {
+            let areg = if (ins.addr_sel & 1u32) == 0u32 { a0 } else { a1 }
+            let offset = areg[(ins.addr_swz & 3u32).to_u64()]
+            (ins.const_src.to_i32() + offset).to_u32() & 511u32
+        } else {
+            ins.const_src & 511u32
+        }
+        if idx.to_u64() < consts.len() { consts[idx.to_u64()] } else { Vec4.zero() }
+    } else {
+        r[(src.tmp_src & 31u32).to_u64()]
+    }
+    let sw = eval_swizzle(raw, src.swz_x, src.swz_y, src.swz_z, src.swz_w)
+    let ab = if src.abs { sw.abs() } else { sw }
+    if src.neg { ab.neg() } else { ab }
+}
+
+@inline
+priv fn vp_apply_write(dst: Vec4, val: Vec4, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr, cc: [Vec4; 2]) -> Vec4 {
+    let cc_active = ins.cond_test && ins.cond != VP_COND_TR
+    if !cc_active && mx && my && mz && mw {
+        return val
+    }
+    if cc_active && ins.cond == VP_COND_FL {
+        return dst
+    }
+    let out = dst
+    let ccreg = cc[(ins.cond_sel & 1u32).to_u64()]
+    for lane in 0u32..4u32 {
+        if !mask_bit(mx, my, mz, mw, lane) { continue }
+        let allow = if !cc_active {
+            true
+        } else {
+            let cc_lane = vp_instr_cc_swz(ins, lane)
+            vp_eval_cond(ccreg.lane(cc_lane), ins.cond)
+        }
+        if allow {
+            out = out.with_lane(lane, val.lane(lane))
+        }
+    }
+    out
+}
+
+pub fn eval_vp(
+    prog: VpProgram,
+    attrs: [Vec4; 16],
+    consts: [Vec4],
+    pos_scale: Vec4,
+    pos_offset: Vec4,
+    textures: [SoftTexture],
+    max_steps: u32,
+) -> VpOutput {
+    let r: [Vec4; 32] = [Vec4.zero(); 32]
+    let o: [Vec4; 16] = [Vec4.unit_w(); 16]
+    let a0: [i32; 4] = [0; 4]
+    let a1: [i32; 4] = [0; 4]
+    let cc: [Vec4; 2] = [Vec4.zero(); 2]
+    let call_stack: [i32; 8] = [0; 8]
+    let csp: u64 = 0u64
+
+    let pc: i32 = 0
+    let steps: u32 = 0u32
+    let n = prog.instrs.len().to_i32()
+    let cap = if max_steps == 0u32 { 16384u32 } else { max_steps }
+
+    while pc >= 0 && pc < n && steps < cap {
+        let ins = prog.instrs[pc.to_u64()]
+        steps += 1u32
+        let next_pc = pc + 1
+
+        let vec_active = mask_any(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w) && ins.vec_op != VP_VEC_NOP
+        let sca_active = mask_any(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w) && ins.sca_op != VP_SCA_NOP && !ins.is_flow
+
+        let a = if vec_active { vp_read_src(ins.src0, ins, attrs, r, consts, a0, a1) } else { Vec4.zero() }
+        let bb = if vec_active && ins.vec_op != VP_VEC_MOV && ins.vec_op != VP_VEC_ARL && ins.vec_op != 0x0Eu32 && ins.vec_op != 0x0Fu32 && ins.vec_op != 0x11u32 && ins.vec_op != 0x15u32 && ins.vec_op != 0x16u32 && ins.vec_op != 0x19u32 {
+            vp_read_src(ins.src1, ins, attrs, r, consts, a0, a1)
+        } else {
+            Vec4.zero()
+        }
+        let c = if sca_active || (vec_active && (ins.vec_op == 0x03u32 || ins.vec_op == 0x04u32)) {
+            vp_read_src(ins.src2, ins, attrs, r, consts, a0, a1)
+        } else {
+            Vec4.zero()
+        }
+
+        // Vector ALU
+        if vec_active {
+            if ins.vec_op == VP_VEC_ARL {
+                let fx = std.f32.floor(a.x).to_i32()
+                let fy = std.f32.floor(a.y).to_i32()
+                let fz = std.f32.floor(a.z).to_i32()
+                let fw = std.f32.floor(a.w).to_i32()
+                if (ins.addr_sel & 1u32) == 0u32 {
+                    if ins.vec_mask_x { a0[0] = fx }
+                    if ins.vec_mask_y { a0[1] = fy }
+                    if ins.vec_mask_z { a0[2] = fz }
+                    if ins.vec_mask_w { a0[3] = fw }
+                } else {
+                    if ins.vec_mask_x { a1[0] = fx }
+                    if ins.vec_mask_y { a1[1] = fy }
+                    if ins.vec_mask_z { a1[2] = fz }
+                    if ins.vec_mask_w { a1[3] = fw }
+                }
+            } else {
+                let v: Vec4 = match ins.vec_op {
+                    0x01 => a,
+                    0x02 => nv_mul4(a, bb),
+                    0x03 => Vec4.add(a, c), // VEC ADD reads src0 + src2
+                    0x04 => Vec4.add(nv_mul4(a, bb), c),
+                    0x05 => Vec4.splat(nv_dot3(a, bb)),
+                    0x06 => Vec4.splat(nv_dot3(a, bb) + bb.w),
+                    0x07 => Vec4.splat(nv_dot4(a, bb)),
+                    0x08 => Vec4.new(1.0f32, a.y * bb.y, a.z, bb.w),
+                    0x09 => Vec4.min(a, bb),
+                    0x0A => Vec4.max(a, bb),
+                    0x0B => Vec4.new(
+                        if a.x < bb.x { 1.0f32 } else { 0.0f32 },
+                        if a.y < bb.y { 1.0f32 } else { 0.0f32 },
+                        if a.z < bb.z { 1.0f32 } else { 0.0f32 },
+                        if a.w < bb.w { 1.0f32 } else { 0.0f32 },
+                    ),
+                    0x0C => Vec4.new(
+                        if a.x >= bb.x { 1.0f32 } else { 0.0f32 },
+                        if a.y >= bb.y { 1.0f32 } else { 0.0f32 },
+                        if a.z >= bb.z { 1.0f32 } else { 0.0f32 },
+                        if a.w >= bb.w { 1.0f32 } else { 0.0f32 },
+                    ),
+                    0x0E => Vec4.new(vp_frac1(a.x), vp_frac1(a.y), vp_frac1(a.z), vp_frac1(a.w)),
+                    0x0F => Vec4.new(std.f32.floor(a.x), std.f32.floor(a.y), std.f32.floor(a.z), std.f32.floor(a.w)),
+                    0x10 => Vec4.new(
+                        if a.x == bb.x { 1.0f32 } else { 0.0f32 },
+                        if a.y == bb.y { 1.0f32 } else { 0.0f32 },
+                        if a.z == bb.z { 1.0f32 } else { 0.0f32 },
+                        if a.w == bb.w { 1.0f32 } else { 0.0f32 },
+                    ),
+                    0x11 => Vec4.zero(),
+                    0x12 => Vec4.new(
+                        if a.x > bb.x { 1.0f32 } else { 0.0f32 },
+                        if a.y > bb.y { 1.0f32 } else { 0.0f32 },
+                        if a.z > bb.z { 1.0f32 } else { 0.0f32 },
+                        if a.w > bb.w { 1.0f32 } else { 0.0f32 },
+                    ),
+                    0x13 => Vec4.new(
+                        if a.x <= bb.x { 1.0f32 } else { 0.0f32 },
+                        if a.y <= bb.y { 1.0f32 } else { 0.0f32 },
+                        if a.z <= bb.z { 1.0f32 } else { 0.0f32 },
+                        if a.w <= bb.w { 1.0f32 } else { 0.0f32 },
+                    ),
+                    0x14 => Vec4.new(
+                        if a.x != bb.x { 1.0f32 } else { 0.0f32 },
+                        if a.y != bb.y { 1.0f32 } else { 0.0f32 },
+                        if a.z != bb.z { 1.0f32 } else { 0.0f32 },
+                        if a.w != bb.w { 1.0f32 } else { 0.0f32 },
+                    ),
+                    0x15 => Vec4.one(),
+                    0x16 => Vec4.new(vp_sign1(a.x), vp_sign1(a.y), vp_sign1(a.z), vp_sign1(a.w)),
+                    0x19 => {
+                        let u = ins.tex_unit.to_u64()
+                        if u < textures.len() { textures[u].sample_2d(a.x, a.y) } else { Vec4.zero() }
+                    },
+                    _ => Vec4.zero(),
+                }
+                if ins.saturate { v = v.saturate() }
+                if ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+                    let oi = (ins.dst_out & 15u32).to_u64()
+                    o[oi] = vp_apply_write(o[oi], v, ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins, cc)
+                }
+                if ins.dst_tmp != VP_NO_TMP_DST {
+                    let ri = (ins.dst_tmp & 31u32).to_u64()
+                    r[ri] = vp_apply_write(r[ri], v, ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins, cc)
+                }
+                if ins.cc_update {
+                    let ci = (ins.cond_sel & 1u32).to_u64()
+                    cc[ci] = vp_apply_write(cc[ci], v, ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins, cc)
+                }
+            }
+        }
+
+        // Scalar ALU (reads SRC2)
+        if sca_active {
+            let sv: Vec4 = match ins.sca_op {
+                0x01 => c,
+                0x02 => Vec4.splat(1.0f32 / c.x),
+                0x03 => Vec4.splat(std.f32.clamp(1.0f32 / c.x, 5.42101e-20f32, 1.884467e19f32)),
+                0x04 => {
+                    let d = std.f32.max(std.f32.abs(c.x), 1e-10f32)
+                    Vec4.splat(1.0f32 / std.f32.sqrt(d))
+                },
+                0x05 | 0x0E => Vec4.splat(std.f32.exp2(c.x)),
+                0x06 | 0x0D => Vec4.splat(std.f32.log2(std.f32.max(std.f32.abs(c.x), 1e-10f32))),
+                0x07 => {
+                    let spec: f32 = if c.x > 0.0f32 {
+                        let pw = std.f32.clamp(c.w, -127.996f32, 127.996f32)
+                        std.f32.exp2(pw * std.f32.log2(std.f32.max(c.y, 1e-10f32)))
+                    } else {
+                        0.0f32
+                    }
+                    Vec4.new(1.0f32, std.f32.max(c.x, 0.0f32), spec, 1.0f32)
+                },
+                0x0F => Vec4.splat(std.f32.sin(c.x)),
+                0x10 => Vec4.splat(std.f32.cos(c.x)),
+                _ => Vec4.zero(),
+            }
+            if ins.saturate { sv = sv.saturate() }
+            if !ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
+                let oi = (ins.dst_out & 15u32).to_u64()
+                o[oi] = vp_apply_write(o[oi], sv, ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins, cc)
+            }
+            if ins.sca_dst_tmp != VP_NO_TMP_DST {
+                let ri = (ins.sca_dst_tmp & 31u32).to_u64()
+                r[ri] = vp_apply_write(r[ri], sv, ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins, cc)
+            }
+        }
+
+        // Flow control
+        if ins.is_flow {
+            let cond_val = cc[(ins.cond_sel & 1u32).to_u64()].lane(ins.cc_swz_x)
+            let taken = vp_eval_cond(cond_val, ins.cond)
+            if ins.sca_op == VP_SCA_BRA || ins.sca_op == VP_SCA_BRI {
+                pc = if taken { ins.branch_target.to_i32() } else { next_pc }
+            } else if ins.sca_op == VP_SCA_CAL || ins.sca_op == VP_SCA_CLI {
+                if taken {
+                    if csp < 8u64 {
+                        call_stack[csp] = next_pc
+                        csp += 1u64
+                    }
+                    pc = ins.branch_target.to_i32()
+                } else {
+                    pc = next_pc
+                }
+            } else if ins.sca_op == VP_SCA_RET {
+                if taken {
+                    if csp > 0u64 {
+                        csp -= 1u64
+                        pc = call_stack[csp]
+                    } else {
+                        pc = -1
+                    }
+                } else {
+                    pc = next_pc
+                }
+            } else {
+                pc = next_pc
+            }
+        } else if ins.is_end {
+            pc = -1
+        } else {
+            pc = next_pc
+        }
+    }
+
+    let p = o[0]
+    let scaled_p = std.simd.f32x4.add(
+        std.simd.f32x4.mul(p.to_simd(), pos_scale.to_simd()),
+        std.simd.f32x4.mul(std.simd.f32x4.splat(p.w), pos_offset.to_simd()),
+    )
+    let sa = std.simd.f32x4.to_array(scaled_p)
+    let pos = Vec4.new(sa[0], sa[1], sa[2], p.w)
+    let tex: [Vec4; 9] = [o[7], o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]]
+    VpOutput {
+        pos,
+        raw_hpos: p,
+        col0: o[1],
+        col1: o[2],
+        bfc0: o[3],
+        bfc1: o[4],
+        fog: Vec4.splat(o[5].x),
+        psiz: o[6],
+        tex,
+        outputs: o,
+        steps,
+    }
+}
+
+pub fn eval_vp_ucode(
+    ucode: [u8],
+    attrs: [Vec4; 16],
+    consts: [Vec4],
+    pos_scale: Vec4,
+    pos_offset: Vec4,
+    textures: [SoftTexture],
+) -> Result<VpOutput, str> {
+    let .Ok(prog) = vp_decode_program(ucode, 0u32) else {
+        return .Err("failed to decode VP program")
+    }
+    .Ok(eval_vp(prog, attrs, consts, pos_scale, pos_offset, textures, DEFAULT_VP_FLOW_ITERS))
+}
+
+// ----------------------------------------------------------------------------
+// Fragment Program Interpreter (eval_fp)
+// ----------------------------------------------------------------------------
+
+pub struct FpInput {
+    pub position: Vec4 = Vec4 {}
+    pub col0: Vec4 = Vec4 {}
+    pub col1: Vec4 = Vec4 {}
+    pub fog: Vec4 = Vec4 {}
+    pub tc: [Vec4; 8] = [Vec4 {}; 8]
+    pub front_face: bool = true
+    pub ddx_val: Vec4 = Vec4 {}
+    pub ddy_val: Vec4 = Vec4 {}
+}
+
+pub fn vp_to_fp_input(vp_out: VpOutput, front_face: bool) -> FpInput {
+    let tc: [Vec4; 8] = [
+        vp_out.tex[0], vp_out.tex[1], vp_out.tex[2], vp_out.tex[3],
+        vp_out.tex[4], vp_out.tex[5], vp_out.tex[6], vp_out.tex[7],
+    ]
+    FpInput {
+        position: vp_out.pos,
+        col0: vp_out.col0,
+        col1: vp_out.col1,
+        fog: vp_out.fog,
+        tc,
+        front_face,
+        ddx_val: Vec4.zero(),
+        ddy_val: Vec4.zero(),
+    }
+}
+
+pub struct FpOutput {
+    pub killed: bool = false
+    pub color: Vec4 = Vec4 {}
+    pub targets: [Vec4; 4] = [Vec4 {}; 4]
+    pub target_count: u32 = 1u32
+    pub depth: f32 = 0.0f32
+    pub writes_depth: bool = false
+    pub steps: u32 = 0u32
+}
+
+@inline
+priv fn fp_read_input(input: FpInput, input_src: u32) -> Vec4 {
+    match input_src {
+        0x0 => input.position,
+        0x1 => input.col0,
+        0x2 => input.col1,
+        0x3 => input.fog,
+        x if x >= 0x4u32 && x <= 0xBu32 => input.tc[(x - 0x4u32).to_u64()],
+        0xE => if input.front_face { Vec4.one() } else { Vec4.splat(-1.0f32) },
+        _ => Vec4.zero(),
+    }
+}
+
+@inline
+priv fn fp_read_src(
+    s: FpSrc,
+    input: FpInput,
+    input_src: u32,
+    r: [Vec4; 48],
+    h: [Vec4; 48],
+    k: Vec4,
+) -> Vec4 {
+    let base: Vec4 = if s.reg_type == FP_REG_TYPE_TEMP {
+        let idx = (s.index & 47u32).to_u64()
+        if s.half { h[idx] } else { r[idx] }
+    } else if s.reg_type == FP_REG_TYPE_INPUT {
+        fp_read_input(input, input_src)
+    } else {
+        k
+    }
+    let sw = eval_swizzle(base, s.swz_x, s.swz_y, s.swz_z, s.swz_w)
+    let ab = if s.abs { sw.abs() } else { sw }
+    if s.negate { ab.neg() } else { ab }
+}
+
+@inline
+priv fn fp_nan_guard(v: Vec4) -> Vec4 {
+    if std.f32.is_nan(v.x) || std.f32.is_nan(v.y) || std.f32.is_nan(v.z) || std.f32.is_nan(v.w) {
+        Vec4.zero()
+    } else {
+        v
+    }
+}
+
+// Pack/unpack helpers for PK4B/UP4B, PK4UB/UP4UB, PK2H/UP2H, PK2US/UP2US, PKG/UPG
+@inline
+@overflow(wrap)
+priv fn fp_pk4b(v: Vec4) -> Vec4 {
+    let s = std.simd.f32x4.mul(std.simd.f32x4.clamp(v.to_simd(), -1.0f32, 1.0f32), std.simd.f32x4.splat(127.0f32))
+    let q = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(s))
+    let bits = ((q[0] & 0xFF) | ((q[1] & 0xFF) << 8) | ((q[2] & 0xFF) << 16) | ((q[3] & 0xFF) << 24)).to_u32()
+    Vec4.splat(std.f32.from_bits(bits))
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_up4b(x: f32) -> Vec4 {
+    let bits = std.f32.to_bits(x)
+    let v = std.simd.f32x4.from_array([
+        ((bits & 0xFFu32).to_u8().to_i8()).to_f32(),
+        (((bits >> 8u32) & 0xFFu32).to_u8().to_i8()).to_f32(),
+        (((bits >> 16u32) & 0xFFu32).to_u8().to_i8()).to_f32(),
+        (((bits >> 24u32) & 0xFFu32).to_u8().to_i8()).to_f32(),
+    ])
+    Vec4.from_simd(std.simd.f32x4.div(v, std.simd.f32x4.splat(127.0f32)))
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_pk4ub(v: Vec4) -> Vec4 {
+    let s = std.simd.f32x4.add(
+        std.simd.f32x4.mul(std.simd.f32x4.clamp(v.to_simd(), 0.0f32, 1.0f32), std.simd.f32x4.splat(255.0f32)),
+        std.simd.f32x4.splat(0.5f32),
+    )
+    let q = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(s))
+    let bits = (q[0] & 0xFFu32) | ((q[1] & 0xFFu32) << 8u32) | ((q[2] & 0xFFu32) << 16u32) | ((q[3] & 0xFFu32) << 24u32)
+    Vec4.splat(std.f32.from_bits(bits))
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_up4ub(x: f32) -> Vec4 {
+    let bits = std.f32.to_bits(x)
+    let v = std.simd.f32x4.from_array([
+        (bits & 0xFFu32).to_f32(),
+        ((bits >> 8u32) & 0xFFu32).to_f32(),
+        ((bits >> 16u32) & 0xFFu32).to_f32(),
+        ((bits >> 24u32) & 0xFFu32).to_f32(),
+    ])
+    Vec4.from_simd(std.simd.f32x4.div(v, std.simd.f32x4.splat(255.0f32)))
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_pk2h(v: Vec4) -> Vec4 {
+    let lo = fp_float_to_half(v.x).to_u32()
+    let hi = fp_float_to_half(v.y).to_u32()
+    Vec4.splat(std.f32.from_bits(lo | (hi << 16u32)))
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_up2h(x: f32) -> Vec4 {
+    let bits = std.f32.to_bits(x)
+    let lo = fp_half_to_float((bits & 0xFFFFu32).to_u16())
+    let hi = fp_half_to_float(((bits >> 16u32) & 0xFFFFu32).to_u16())
+    Vec4.new(lo, hi, lo, hi)
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_pk2us(v: Vec4) -> Vec4 {
+    let lo = (std.f32.clamp(v.x, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u32() & 0xFFFFu32
+    let hi = (std.f32.clamp(v.y, 0.0f32, 1.0f32) * 65535.0f32 + 0.5f32).to_u32() & 0xFFFFu32
+    Vec4.splat(std.f32.from_bits(lo | (hi << 16u32)))
+}
+
+@inline
+@overflow(wrap)
+priv fn fp_up2us(x: f32) -> Vec4 {
+    let bits = std.f32.to_bits(x)
+    let lo = (bits & 0xFFFFu32).to_f32() / 65535.0f32
+    let hi = ((bits >> 16u32) & 0xFFFFu32).to_f32() / 65535.0f32
+    Vec4.new(lo, hi, lo, hi)
+}
+
+@inline
+priv fn fp_linear_to_srgb1(x: f32) -> f32 {
+    let c = std.f32.clamp(x, 0.0f32, 1.0f32)
+    if c <= 0.0031308f32 { c * 12.92f32 } else { 1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32 }
+}
+
+@inline
+priv fn fp_srgb_to_linear1(x: f32) -> f32 {
+    let c = std.f32.clamp(x, 0.0f32, 1.0f32)
+    if c <= 0.04045f32 { c / 12.92f32 } else { std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+@inline
+priv fn fp_find_instr_at_offset(prog: FpProgram, byte_off: u32) -> i32 {
+    for i in 0u64..prog.instrs.len() {
+        if prog.instrs[i].byte_off >= byte_off {
+            return i.to_i32()
+        }
+    }
+    prog.instrs.len().to_i32()
+}
+
+pub fn eval_fp(
+    prog: FpProgram,
+    input: FpInput,
+    const_override: [Vec4],
+    textures: [SoftTexture],
+    alpha_func: u32,
+    alpha_ref: f32,
+    max_steps: u32,
+) -> FpOutput {
+    let r: [Vec4; 48] = [Vec4.zero(); 48]
+    let h: [Vec4; 48] = [Vec4.zero(); 48]
+    let cc: [Vec4; 2] = [Vec4.zero(); 2]
+    let depth_ctrl = (prog.ctrl != FP_CTRL_AUTO) && ((prog.ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
+    if depth_ctrl {
+        r[1] = r[1].with_lane(2u32, input.position.z)
+    }
+
+    // Structured control-flow stack: kind 0 = IFE-then (jumps to skip_off at end), kind 1 = LOOP/REP, kind 2 = IFE-else
+    let blk_kind: [u32; 32] = [0u32; 32]
+    let blk_end_off: [u32; 32] = [0u32; 32]
+    let blk_skip_off: [u32; 32] = [0u32; 32]
+    let blk_body_idx: [i32; 32] = [0; 32]
+    let blk_cur: [u32; 32] = [0u32; 32]
+    let blk_limit: [u32; 32] = [0u32; 32]
+    let blk_inc: [u32; 32] = [1u32; 32]
+    let n_blk: u64 = 0u64
+
+    let idx: i32 = 0
+    let n = prog.instrs.len().to_i32()
+    let steps: u32 = 0u32
+    let cap = if max_steps == 0u32 { 16384u32 } else { max_steps }
+    let killed = false
+
+    while idx >= 0 && idx < n && steps < cap && !killed {
+        let ins = prog.instrs[idx.to_u64()]
+        // Check end of active loop / if block
+        let jumped = false
+        while n_blk > 0u64 && ins.byte_off >= blk_end_off[n_blk - 1u64] {
+            let top = n_blk - 1u64
+            if blk_kind[top] == 1u32 {
+                blk_cur[top] += blk_inc[top]
+                if blk_cur[top] < blk_limit[top] {
+                    idx = blk_body_idx[top]
+                    jumped = true
+                    break
+                }
+            } else if blk_kind[top] == 0u32 && blk_skip_off[top] > blk_end_off[top] {
+                let target_off = blk_skip_off[top]
+                n_blk -= 1u64
+                idx = fp_find_instr_at_offset(prog, target_off)
+                jumped = true
+                break
+            }
+            n_blk -= 1u64
+        }
+        if jumped { continue }
+
+        steps += 1u32
+
+        let k: Vec4 = if ins.has_const {
+            if ins.const_slot.to_u64() < const_override.len() {
+                const_override[ins.const_slot.to_u64()]
+            } else {
+                ins.const_val
+            }
+        } else {
+            Vec4.zero()
+        }
+
+        let is_uncond = fp_instr_is_uncond(ins)
+        let is_never = fp_instr_is_never(ins)
+        let cmp_bits = fp_instr_cond_bits(ins)
+        let cc_read = cc[(ins.cc_read & 1u32).to_u64()]
+
+        // Branch instructions
+        if ins.is_branch {
+            let cond = fp_eval_cond(cc_read.lane(ins.cond_swz_x), cmp_bits)
+            if ins.opcode == FP_BR_IFE {
+                if cond {
+                    if n_blk < FP_MAX_BLOCKS.to_u64() && ins.end_off > ins.next_off {
+                        blk_kind[n_blk] = 0u32
+                        blk_end_off[n_blk] = if ins.else_off != 0u32 && ins.else_off != ins.end_off { ins.else_off } else { ins.end_off }
+                        blk_skip_off[n_blk] = ins.end_off
+                        n_blk += 1u64
+                    }
+                    idx += 1
+                } else if ins.else_off != 0u32 && ins.else_off != ins.end_off {
+                    if n_blk < FP_MAX_BLOCKS.to_u64() && ins.end_off > ins.else_off {
+                        blk_kind[n_blk] = 2u32
+                        blk_end_off[n_blk] = ins.end_off
+                        blk_skip_off[n_blk] = ins.end_off
+                        n_blk += 1u64
+                    }
+                    idx = fp_find_instr_at_offset(prog, ins.else_off)
+                } else {
+                    idx = fp_find_instr_at_offset(prog, ins.end_off)
+                }
+            } else if ins.opcode == FP_BR_LOOP || ins.opcode == FP_BR_REP {
+                if cond && ins.loop_init < ins.loop_end && n_blk < FP_MAX_BLOCKS.to_u64() {
+                    blk_kind[n_blk] = 1u32
+                    blk_end_off[n_blk] = ins.end_off
+                    blk_skip_off[n_blk] = ins.end_off
+                    blk_body_idx[n_blk] = idx + 1
+                    blk_cur[n_blk] = ins.loop_init
+                    blk_limit[n_blk] = ins.loop_end
+                    blk_inc[n_blk] = ins.loop_inc
+                    n_blk += 1u64
+                    idx += 1
+                } else {
+                    idx = fp_find_instr_at_offset(prog, ins.end_off)
+                }
+            } else if ins.opcode == FP_BR_BRK {
+                if cond {
+                    let found_loop = false
+                    while n_blk > 0u64 {
+                        let top = n_blk - 1u64
+                        let kind = blk_kind[top]
+                        let target_off = blk_end_off[top]
+                        n_blk -= 1u64
+                        if kind == 1u32 {
+                            idx = fp_find_instr_at_offset(prog, target_off)
+                            found_loop = true
+                            break
+                        }
+                    }
+                    if !found_loop { idx += 1 }
+                } else {
+                    idx += 1
+                }
+            } else {
+                idx += 1
+            }
+            if ins.is_end { break }
+            continue
+        }
+
+        let op = ins.opcode
+        if op == 0x00u32 || op == 0x3Du32 || op == 0x3Eu32 {
+            if ins.is_end { break }
+            idx += 1
+            continue
+        }
+        if op == 0x12u32 {
+            if is_uncond {
+                killed = true
+            } else if !is_never {
+                for lane in 0u32..4u32 {
+                    let cl = fp_instr_cond_swz(ins, lane)
+                    if fp_eval_cond(cc_read.lane(cl), cmp_bits) {
+                        killed = true
+                    }
+                }
+            }
+            if ins.is_end { break }
+            idx += 1
+            continue
+        }
+
+        let a = fp_read_src(ins.src0, input, ins.input_src, r, h, k)
+        let bb = fp_read_src(ins.src1, input, ins.input_src, r, h, k)
+        let c = fp_read_src(ins.src2, input, ins.input_src, r, h, k)
+
+        let handled = true
+        let tu = ins.tex_unit.to_u64()
+        let v: Vec4 = match op {
+            0x01 => a,
+            0x02 => Vec4.mul(a, bb),
+            0x03 => Vec4.add(a, bb),
+            0x04 => Vec4.fma(a, bb, c),
+            0x05 => Vec4.splat(Vec4.dot3(a, bb)),
+            0x06 => Vec4.splat(Vec4.dot4(a, bb)),
+            0x07 => Vec4.new(1.0f32, a.y * bb.y, a.z, bb.w),
+            0x08 => Vec4.min(a, bb),
+            0x09 => Vec4.max(a, bb),
+            0x0A => Vec4.new(
+                if a.x < bb.x { 1.0f32 } else { 0.0f32 },
+                if a.y < bb.y { 1.0f32 } else { 0.0f32 },
+                if a.z < bb.z { 1.0f32 } else { 0.0f32 },
+                if a.w < bb.w { 1.0f32 } else { 0.0f32 },
+            ),
+            0x0B => Vec4.new(
+                if a.x >= bb.x { 1.0f32 } else { 0.0f32 },
+                if a.y >= bb.y { 1.0f32 } else { 0.0f32 },
+                if a.z >= bb.z { 1.0f32 } else { 0.0f32 },
+                if a.w >= bb.w { 1.0f32 } else { 0.0f32 },
+            ),
+            0x0C => Vec4.new(
+                if a.x <= bb.x { 1.0f32 } else { 0.0f32 },
+                if a.y <= bb.y { 1.0f32 } else { 0.0f32 },
+                if a.z <= bb.z { 1.0f32 } else { 0.0f32 },
+                if a.w <= bb.w { 1.0f32 } else { 0.0f32 },
+            ),
+            0x0D => Vec4.new(
+                if a.x > bb.x { 1.0f32 } else { 0.0f32 },
+                if a.y > bb.y { 1.0f32 } else { 0.0f32 },
+                if a.z > bb.z { 1.0f32 } else { 0.0f32 },
+                if a.w > bb.w { 1.0f32 } else { 0.0f32 },
+            ),
+            0x0E => Vec4.new(
+                if a.x != bb.x { 1.0f32 } else { 0.0f32 },
+                if a.y != bb.y { 1.0f32 } else { 0.0f32 },
+                if a.z != bb.z { 1.0f32 } else { 0.0f32 },
+                if a.w != bb.w { 1.0f32 } else { 0.0f32 },
+            ),
+            0x0F => Vec4.new(
+                if a.x == bb.x { 1.0f32 } else { 0.0f32 },
+                if a.y == bb.y { 1.0f32 } else { 0.0f32 },
+                if a.z == bb.z { 1.0f32 } else { 0.0f32 },
+                if a.w == bb.w { 1.0f32 } else { 0.0f32 },
+            ),
+            0x10 => Vec4.new(vp_frac1(a.x), vp_frac1(a.y), vp_frac1(a.z), vp_frac1(a.w)),
+            0x11 => Vec4.new(std.f32.floor(a.x), std.f32.floor(a.y), std.f32.floor(a.z), std.f32.floor(a.w)),
+            0x13 => fp_pk4b(a),
+            0x14 => fp_up4b(a.x),
+            0x15 => input.ddx_val,
+            0x16 => input.ddy_val,
+            0x17 => if tu < textures.len() { textures[tu].sample(a, false) } else { Vec4.zero() },
+            0x18 => if tu < textures.len() { textures[tu].sample(a, true) } else { Vec4.zero() },
+            0x19 => if tu < textures.len() { textures[tu].sample(a, false) } else { Vec4.zero() },
+            0x1A => Vec4.splat(1.0f32 / a.x),
+            0x1B => Vec4.splat(1.0f32 / std.f32.sqrt(std.f32.abs(a.x))), // sign-ignoring RSQ
+            0x1C => Vec4.splat(std.f32.exp2(a.x)),
+            0x1D => Vec4.splat(std.f32.log2(a.x)),
+            0x1E => {
+                let sp = if a.x > 0.0f32 {
+                    std.f32.pow(std.f32.max(a.y, 0.0f32), std.f32.clamp(a.w, -128.0f32, 128.0f32))
+                } else {
+                    0.0f32
+                }
+                Vec4.new(1.0f32, std.f32.max(a.x, 0.0f32), sp, 1.0f32)
+            },
+            0x1F => {
+                let sc = c.to_simd()
+                Vec4.from_simd(std.simd.f32x4.fma(std.simd.f32x4.sub(bb.to_simd(), sc), a.to_simd(), sc))
+            }, // LRP: lerp(c, b, a)
+            0x20 => Vec4.one(),
+            0x21 => Vec4.zero(),
+            0x22 => Vec4.splat(std.f32.cos(a.x)),
+            0x23 => Vec4.splat(std.f32.sin(a.x)),
+            0x24 => fp_pk2h(a),
+            0x25 => fp_up2h(a.x),
+            0x26 => Vec4.splat(std.f32.pow(a.x, bb.x)),
+            0x27 => fp_pk4ub(a),
+            0x28 => fp_up4ub(a.x),
+            0x29 => fp_pk2us(a),
+            0x2A => fp_up2us(a.x),
+            0x2B => Vec4.new(a.x + bb.x * c.x + bb.z * c.y, a.y + bb.y * c.x + bb.w * c.y, a.z, a.w),
+            0x2C => fp_pk4ub(Vec4.new(fp_linear_to_srgb1(a.x), fp_linear_to_srgb1(a.y), fp_linear_to_srgb1(a.z), a.w)),
+            0x2D => {
+                let u = fp_up4ub(a.x)
+                Vec4.new(fp_srgb_to_linear1(u.x), fp_srgb_to_linear1(u.y), fp_srgb_to_linear1(u.z), u.w)
+            },
+            0x2E => Vec4.splat(Vec4.dot2(a, bb) + c.x),
+            0x2F => if tu < textures.len() { textures[tu].sample(a, false) } else { Vec4.zero() },
+            0x31 => if tu < textures.len() { textures[tu].sample(a, false) } else { Vec4.zero() },
+            0x36 => {
+                let sa = a.to_simd()
+                let sb = bb.to_simd()
+                let d = std.simd.f32x4.splat(Vec4.dot3(a, bb) * 2.0f32)
+                Vec4.from_simd(std.simd.f32x4.sub(sa, std.simd.f32x4.mul(sb, d)))
+            },
+            0x38 => Vec4.splat(Vec4.dot2(a, bb)),
+            0x39 => {
+                // NV40 NRM: zero vector yields 0, not NaN.
+                let len2 = a.x * a.x + a.y * a.y + a.z * a.z
+                if len2 > 0.0f32 {
+                    let inv = std.simd.f32x4.splat(1.0f32 / std.f32.sqrt(len2))
+                    let scaled = std.simd.f32x4.to_array(std.simd.f32x4.mul(a.to_simd(), inv))
+                    Vec4.new(scaled[0], scaled[1], scaled[2], 1.0f32)
+                } else {
+                    Vec4.new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+                }
+            },
+            0x3A => Vec4.div(a, Vec4.splat(bb.x)),
+            0x3B => {
+                // NV40 DIVSQ: sign-ignoring sqrt; numerator 0 => exact 0 even if denom == 0.
+                let den = std.f32.sqrt(std.f32.abs(bb.x))
+                Vec4.new(
+                    if std.f32.abs(a.x) > 0.0f32 { a.x / den } else { 0.0f32 },
+                    if std.f32.abs(a.y) > 0.0f32 { a.y / den } else { 0.0f32 },
+                    if std.f32.abs(a.z) > 0.0f32 { a.z / den } else { 0.0f32 },
+                    if std.f32.abs(a.w) > 0.0f32 { a.w / den } else { 0.0f32 },
+                )
+            },
+            0x3C => Vec4.new(1.0f32, a.y, if a.y > 0.0f32 { std.f32.exp2(a.w) } else { 0.0f32 }, 1.0f32),
+            _ => { handled = false; Vec4.zero() },
+        }
+
+        if handled && (!ins.out_none || ins.set_cond) {
+            let scale = fp_scale_factor(ins.res_scale)
+            if scale != 1.0f32 {
+                v = Vec4.mul(v, Vec4.splat(scale))
+            }
+            if ins.saturate {
+                v = v.saturate()
+            }
+            let (mx, my, mz, mw) = fp_effective_mask(ins)
+            let di = (ins.dst_idx & 47u32).to_u64()
+            if !ins.out_none && !is_never {
+                if is_uncond && mx && my && mz && mw {
+                    if ins.dst_half { h[di] = v } else { r[di] = v }
+                } else {
+                    let cur = if ins.dst_half { h[di] } else { r[di] }
+                    for lane in 0u32..4u32 {
+                        if !mask_bit(mx, my, mz, mw, lane) { continue }
+                        let pass = if is_uncond {
+                            true
+                        } else {
+                            let cl = fp_instr_cond_swz(ins, lane)
+                            fp_eval_cond(cc_read.lane(cl), cmp_bits)
+                        }
+                        if pass {
+                            cur = cur.with_lane(lane, v.lane(lane))
+                        }
+                    }
+                    if ins.dst_half { h[di] = cur } else { r[di] = cur }
+                }
+            }
+            if ins.set_cond {
+                let ci = (ins.cc_write & 1u32).to_u64()
+                let src_cc = if !ins.out_none {
+                    if ins.dst_half { h[di] } else { r[di] }
+                } else {
+                    v
+                }
+                if mx && my && mz && mw {
+                    cc[ci] = src_cc
+                } else {
+                    for lane in 0u32..4u32 {
+                        if mask_bit(mx, my, mz, mw, lane) {
+                            cc[ci] = cc[ci].with_lane(lane, src_cc.lane(lane))
+                        }
+                    }
+                }
+            }
+        }
+
+        if ins.is_end { break }
+        idx += 1
+    }
+
+    let targets: [Vec4; 4] = [Vec4.zero(); 4]
+    for t in 0u32..prog.target_count {
+        let er = fp_export_reg(prog.half_exports, t).to_u64()
+        let raw_t = if prog.half_exports { h[er] } else { r[er] }
+        targets[t.to_u64()] = fp_nan_guard(raw_t)
+    }
+
+    if !killed && !alpha_test_passes(targets[0].w, alpha_func, alpha_ref) {
+        killed = true
+    }
+
+    let dz = r[1].z
+    let depth = if prog.depth_out {
+        if std.f32.is_nan(dz) { 1.0f32 } else { std.f32.clamp(dz, 0.0f32, 1.0f32) }
+    } else {
+        input.position.z
+    }
+
+    FpOutput {
+        killed,
+        color: targets[0],
+        targets,
+        target_count: prog.target_count,
+        depth,
+        writes_depth: prog.depth_out,
+        steps,
+    }
+}
+
+pub fn eval_fp_ucode(
+    ucode: [u8],
+    ctrl: u32,
+    input: FpInput,
+    textures: [SoftTexture],
+) -> Result<FpOutput, str> {
+    let .Ok(prog) = fp_decode_program(ucode, ctrl) else {
+        return .Err("failed to decode FP program")
+    }
+    let no_override: [Vec4; 0] = []
+    .Ok(eval_fp(prog, input, no_override, textures, GCM_ALPHA_ALWAYS, 0.0f32, DEFAULT_VP_FLOW_ITERS))
+}

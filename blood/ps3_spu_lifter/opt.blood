@@ -1,0 +1,431 @@
+namespace ps3_spu_lifter
+
+// Register-cache (spu_regcache.py v95), indirect-branch fast hash table
+// (spu_ibfast.py v177/v186), and xfloat/loopback optimizer (spu_v200.py).
+
+// ============================================================================
+// 1. Register-Cache Liveness & Dirty Analysis (spu_regcache.py v95)
+// ============================================================================
+
+pub struct SpuRegCachePlan {
+    pub used_regs: Vec<u8> = []
+    pub written_regs: Vec<u8> = []
+    pub impure_count: u64 = 0u64
+    // Per-instruction dirty registers BEFORE executing instruction i
+    pub dirty_before: Vec<Vec<u8>> = []
+    // Per-instruction live registers AFTER executing instruction i (for reload after impure op)
+    pub live_after: Vec<Vec<u8>> = []
+}
+
+pub fn spu_is_pure_insn(ins: SpuInsn) -> bool {
+    let mn = ins.mnemonic
+    if mn == "rdch" || mn == "wrch" || mn == "rchcnt" { return false }
+    if mn == "stop" || mn == "stopd" || mn == "sync" || mn == "syncc" || mn == "dsync" { return false }
+    if mn == "brsl" || mn == "brasl" || mn == "bisl" || mn == "bisled" || mn == "iret" { return false }
+    if mn == "bi" || spu_is_cond_indirect_branch(mn) { return false }
+    if mn == "hgt" || mn == "hlgt" || mn == "heq" || mn == "hgti" || mn == "hlgti" || mn == "heqi" { return false }
+    if mn == ".word" { return false }
+    true
+}
+
+priv fn collect_insn_reads(ins: SpuInsn) -> Vec<u8> {
+    let r = Vec.with_capacity<u8>(3u64)
+    let mn = ins.mnemonic
+    if mn == "nop" || mn == "lnop" || mn == "sync" || mn == "syncc" || mn == "dsync"
+        || mn == "stop" || mn == "stopd" || mn == "iret"
+        || mn == "il" || mn == "ila" || mn == "ilh" || mn == "ilhu" || mn == "fsmbi"
+        || mn == "lqa" || mn == "lqr" || mn == "br" || mn == "bra" || mn == "brsl" || mn == "brasl"
+        || mn == "hbr" || mn == "hbra" || mn == "hbrr" || mn == "fscrrd" || mn == "fscrwr"
+        || mn == "mfspr" || mn == "rdch" || mn == "rchcnt" || mn == ".word" {
+        return r
+    }
+    if mn == "iohl" || mn == "stqa" || mn == "stqr" || mn == "wrch"
+        || mn == "brz" || mn == "brnz" || mn == "brhz" || mn == "brhnz" {
+        r.push(ins.rt)
+        return r
+    }
+    if mn == "stqd" {
+        r.push(ins.ra)
+        push_unique_u8(mut r, ins.rt)
+        return r
+    }
+    if mn == "bi" || mn == "bisl" || mn == "bisled" {
+        r.push(ins.ra)
+        return r
+    }
+    if spu_is_cond_indirect_branch(mn) {
+        r.push(ins.rt)
+        push_unique_u8(mut r, ins.ra)
+        return r
+    }
+    if mn == "stqx" {
+        r.push(ins.ra)
+        push_unique_u8(mut r, ins.rb)
+        push_unique_u8(mut r, ins.rt)
+        return r
+    }
+    if mn == "selb" || mn == "shufb" || mn == "fma" || mn == "fms" || mn == "fnms" || mn == "mpya" {
+        r.push(ins.ra)
+        push_unique_u8(mut r, ins.rb)
+        push_unique_u8(mut r, ins.rc)
+        return r
+    }
+    if mn == "addx" || mn == "sfx" || mn == "cgx" || mn == "bgx"
+        || mn == "dfma" || mn == "dfms" || mn == "dfnms" || mn == "dfnma"
+        || mn == "mpyhha" || mn == "mpyhhau" {
+        r.push(ins.ra)
+        push_unique_u8(mut r, ins.rb)
+        push_unique_u8(mut r, ins.rt)
+        return r
+    }
+    if ins.format is .RI10 || ins.format is .RI8 || ins.format is .RI7 {
+        r.push(ins.ra)
+        return r
+    }
+    if mn == "clz" || mn == "cntb" || mn == "gb" || mn == "gbh" || mn == "gbb"
+        || mn == "orx" || mn == "fsm" || mn == "fsmh" || mn == "fsmb"
+        || mn == "xsbh" || mn == "xshw" || mn == "xswd" || mn == "fesd" || mn == "frds"
+        || mn == "frest" || mn == "frsqest" || mn == "mtspr" {
+        r.push(ins.ra)
+        return r
+    }
+    // Default RR 3-register op
+    r.push(ins.ra)
+    push_unique_u8(mut r, ins.rb)
+    r
+}
+
+priv fn collect_insn_writes(ins: SpuInsn) -> Option<u8> {
+    if spu_is_no_rt_write(ins.mnemonic) {
+        return .None
+    }
+    .Some(spu_dest_reg(ins))
+}
+
+priv fn clone_u8_set_as_sorted_vec(s: [bool; 128]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(16u64)
+    for r in 0u64..128u64 {
+        if s[r] {
+            v.push(r.to_u8())
+        }
+    }
+    v
+}
+
+priv fn union_bits(mut dst: [bool; 128], src: [bool; 128]) -> bool {
+    let changed = false
+    for r in 0u64..128u64 {
+        if src[r] && !dst[r] {
+            dst[r] = true
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn analyze_regcache(func_insns: [SpuInsn], start: u32, end: u32) -> SpuRegCachePlan {
+    let n = func_insns.len()
+    let used_flags: [bool; 128] = [false; 128]
+    let wr_flags: [bool; 128] = [false; 128]
+    let impure_count: u64 = 0u64
+
+    if n == 0u64 {
+        return SpuRegCachePlan {}
+    }
+
+    let addr_to_idx: Map<u32, u64> = Map.new()
+    for i in 0u64..n {
+        addr_to_idx.insert(func_insns[i].addr, i)
+        let reads = collect_insn_reads(func_insns[i])
+        for ri in 0u64..reads.len() {
+            used_flags[reads[ri].to_u64()] = true
+        }
+        if collect_insn_writes(func_insns[i]) is .Some(d) {
+            used_flags[d.to_u64()] = true
+            wr_flags[d.to_u64()] = true
+        }
+        if !spu_is_pure_insn(func_insns[i]) {
+            impure_count = impure_count + 1u64
+        }
+    }
+
+    // Build CFG successors (index n = function exit)
+    let succs: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+    for i in 0u64..n {
+        let sc = Vec.with_capacity<u64>(2u64)
+        let ins = func_insns[i]
+        let mn = ins.mnemonic
+        if mn == "stop" || mn == "stopd" || mn == "bi" || mn == "iret" {
+            // Exits function
+        } else if (mn == "br" || mn == "bra") && ins.has_target {
+            if ins.target >= start && ins.target < end {
+                try {
+                    sc.push(addr_to_idx.get(ins.target)?)
+                } catch {
+                    NotFound { .. } => sc.push(n),
+                }
+            } else {
+                sc.push(n)
+            }
+        } else if spu_is_cond_branch(mn) && ins.has_target {
+            if ins.target >= start && ins.target < end {
+                try {
+                    sc.push(addr_to_idx.get(ins.target)?)
+                } catch {
+                    NotFound { .. } => {}
+                }
+            }
+            sc.push(i + 1u64)
+        } else {
+            sc.push(i + 1u64)
+        }
+        succs.push(move sc)
+    }
+
+    // Forward may-dirty analysis
+    let din = Vec.with_capacity<[bool; 128]>(n + 1u64)
+    let visited = Vec.with_capacity<bool>(n + 1u64)
+    for _i in 0u64..(n + 1u64) {
+        din.push([false; 128])
+        visited.push(false)
+    }
+    visited[0] = true
+    let work: Vec<u64> = [0u64]
+    while work.len() > 0u64 {
+        let cur = work[work.len() - 1u64]
+        work.truncate(work.len() - 1u64)
+        if cur >= n {
+            continue
+        }
+        let out_bits: [bool; 128] = [false; 128]
+        if spu_is_pure_insn(func_insns[cur]) {
+            out_bits = din[cur]
+            if collect_insn_writes(func_insns[cur]) is .Some(d) {
+                out_bits[d.to_u64()] = true
+            }
+        }
+        let sc_view = succs[cur].view_of()
+        for si in 0u64..sc_view.len() {
+            let nxt = sc_view[si]
+            if !visited[nxt] {
+                visited[nxt] = true
+                din[nxt] = out_bits
+                work.push(nxt)
+            } else {
+                let merged = din[nxt]
+                if union_bits(mut merged, out_bits) {
+                    din[nxt] = merged
+                    work.push(nxt)
+                }
+            }
+        }
+    }
+
+    // Backward liveness analysis of cached locals (mirrors spu_regcache.py v95)
+    let lin = Vec.with_capacity<[bool; 128]>(n + 1u64)
+    for _i in 0u64..n {
+        lin.push([false; 128])
+    }
+    lin.push(din[n]) // exit needs dirty regs spilled
+
+    let changed = true
+    let iter_guard: u64 = 0u64
+    while changed && iter_guard < 64u64 {
+        changed = false
+        iter_guard = iter_guard + 1u64
+        let i = n
+        while i > 0u64 {
+            i = i - 1u64
+            let new_l: [bool; 128] = [false; 128]
+            if spu_is_pure_insn(func_insns[i]) {
+                let sc_view = succs[i].view_of()
+                for si in 0u64..sc_view.len() {
+                    let _ = union_bits(mut new_l, lin[sc_view[si]])
+                }
+                if collect_insn_writes(func_insns[i]) is .Some(d) {
+                    new_l[d.to_u64()] = false
+                }
+                let reads = collect_insn_reads(func_insns[i])
+                for ri in 0u64..reads.len() {
+                    new_l[reads[ri].to_u64()] = true
+                }
+            } else {
+                // Impure site spills dirty regs before running (so they are live at entry of site)
+                new_l = din[i]
+                let reads = collect_insn_reads(func_insns[i])
+                for ri in 0u64..reads.len() {
+                    new_l[reads[ri].to_u64()] = true
+                }
+            }
+            for r in 0u64..128u64 {
+                if new_l[r] != lin[i][r] {
+                    lin[i] = new_l
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+
+    let dirty_before = Vec.with_capacity<Vec<u8>>(n)
+    let live_after = Vec.with_capacity<Vec<u8>>(n)
+    for i in 0u64..n {
+        dirty_before.push(clone_u8_set_as_sorted_vec(din[i]))
+        let la: [bool; 128] = [false; 128]
+        let sc_view = succs[i].view_of()
+        for si in 0u64..sc_view.len() {
+            let _ = union_bits(mut la, lin[sc_view[si]])
+        }
+        live_after.push(clone_u8_set_as_sorted_vec(la))
+    }
+
+    SpuRegCachePlan {
+        used_regs: clone_u8_set_as_sorted_vec(used_flags),
+        written_regs: clone_u8_set_as_sorted_vec(wr_flags),
+        impure_count,
+        dirty_before,
+        live_after,
+    }
+}
+
+// ============================================================================
+// 2. Indirect-Branch Fast Open-Addressing Hash Table (spu_ibfast.py v177/v186)
+// ============================================================================
+
+pub struct SpuIbFastTable {
+    pub slot_count: u32 = 0u32
+    pub hash_bits: u32 = 0u32
+    pub keys: Vec<u32> = []
+    pub vals: Vec<u16> = [] // 1-based entry index (0 = empty)
+    pub entries: Vec<u32> = []
+}
+
+@overflow(wrap)
+pub fn build_ibfast_table(entries: [u32]) -> SpuIbFastTable {
+    let tmp = copy_u32_vec(entries)
+    let uniq = sort_unique_u32(move tmp)
+    let count = uniq.len()
+    let cap: u32 = 1u32
+    let bits: u32 = 0u32
+    while cap.to_u64() < count * 4u64 || cap < 4u32 {
+        cap = cap << 1u32
+        bits = bits + 1u32
+    }
+    let keys = Vec.with_capacity<u32>(cap.to_u64())
+    let vals = Vec.with_capacity<u16>(cap.to_u64())
+    for _i in 0u64..cap.to_u64() {
+        keys.push(0xFFFFFFFFu32)
+        vals.push(0u16)
+    }
+    let mask = cap - 1u32
+    let shift = 32u32 - bits
+    for i in 0u64..count {
+        let pc = uniq[i]
+        let h = (((pc >> 2u32) * 0x9E3779B1u32) >> shift).to_u64()
+        while vals[h] != 0u16 {
+            h = ((h.to_u32() + 1u32) & mask).to_u64()
+        }
+        keys[h] = pc
+        vals[h] = (i + 1u64).to_u16()
+    }
+    SpuIbFastTable {
+        slot_count: cap,
+        hash_bits: bits,
+        keys,
+        vals,
+        entries: uniq,
+    }
+}
+
+@overflow(wrap)
+pub fn ibfast_lookup(table: SpuIbFastTable, pc: u32) -> Option<u32> {
+    if table.slot_count == 0u32 || (pc & 3u32) != 0u32 || pc > SPU_LS_MASK {
+        return .None
+    }
+    let mask = table.slot_count - 1u32
+    let shift = 32u32 - table.hash_bits
+    let h = (((pc >> 2u32) * 0x9E3779B1u32) >> shift).to_u64()
+    for _step in 0u64..table.slot_count.to_u64() {
+        let v = table.vals[h]
+        if v == 0u16 {
+            return .None
+        }
+        if table.keys[h] == pc {
+            return .Some((v - 1u16).to_u32())
+        }
+        h = ((h.to_u32() + 1u32) & mask).to_u64()
+    }
+    .None
+}
+
+// ============================================================================
+// 3. v200 xfloat-clamp elision & self-loopback eligibility (spu_v200.py)
+// ============================================================================
+
+pub fn is_xfloat_op(mn: str) -> bool {
+    mn == "fa" || mn == "fs" || mn == "fm" || mn == "fma" || mn == "fms" || mn == "fnms"
+}
+
+pub struct SpuXfloatPlan {
+    // Bit i of mask is 1 iff operand i needs xfloat clamping (0 if produced by an
+    // earlier float op in the same basic block).
+    pub clamp_masks: Vec<u8> = []
+    pub total_fops: u64 = 0u64
+    pub elided_checks: u64 = 0u64
+}
+
+pub fn analyze_xfloat_elision(func_insns: [SpuInsn], block_starts: [u32]) -> SpuXfloatPlan {
+    let n = func_insns.len()
+    let masks = Vec.with_capacity<u8>(n)
+    let clean: [bool; 128] = [false; 128]
+    let total: u64 = 0u64
+    let elided: u64 = 0u64
+
+    for i in 0u64..n {
+        let ins = func_insns[i]
+        if contains_u32(block_starts, ins.addr) {
+            clean = [false; 128]
+        }
+        let mn = ins.mnemonic
+        if is_xfloat_op(mn) {
+            let mask: u8 = 0u8
+            let is_rrr = mn == "fma" || mn == "fms" || mn == "fnms"
+            if !clean[ins.ra.to_u64()] { mask = mask | 1u8 } else { elided = elided + 1u64 }
+            if !clean[ins.rb.to_u64()] { mask = mask | 2u8 } else { elided = elided + 1u64 }
+            if is_rrr {
+                if !clean[ins.rc.to_u64()] { mask = mask | 4u8 } else { elided = elided + 1u64 }
+            }
+            clean[ins.rt.to_u64()] = true
+            total = total + 1u64
+            masks.push(mask)
+        } else {
+            if collect_insn_writes(ins) is .Some(d) {
+                clean[d.to_u64()] = false
+            }
+            if !spu_is_pure_insn(ins) {
+                clean = [false; 128]
+            }
+            masks.push(0xFFu8)
+        }
+    }
+
+    SpuXfloatPlan { clamp_masks: masks, total_fops: total, elided_checks: elided }
+}
+
+pub fn can_loopback_without_writeback(func_insns: [SpuInsn]) -> bool {
+    // True iff all instructions before any indirect self-branch are pure or LS reads/writes
+    // (no channels, calls, traps, or external ctx side effects).
+    if func_insns.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..func_insns.len() {
+        let mn = func_insns[i].mnemonic
+        if mn == "bi" || spu_is_cond_indirect_branch(mn) {
+            continue
+        }
+        if !spu_is_pure_insn(func_insns[i]) {
+            return false
+        }
+    }
+    true
+}

@@ -7,7 +7,9 @@
 #include "../memory/vm.h"
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
-#include <stdlib.h>
+#ifdef _WIN32
+#include <intrin.h>
+#endif
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -17,13 +19,32 @@ sys_timer_info g_sys_timers[SYS_TIMER_MAX];
 #ifdef _WIN32
 static LARGE_INTEGER s_qpc_freq;
 static int           s_qpc_init = 0;
+static uint64_t      s_tsc_per_us = 0;
 
 static void ensure_qpc_init(void)
 {
-    if (!s_qpc_init) {
+    if (__builtin_expect(!s_qpc_init, 0)) {
         QueryPerformanceFrequency(&s_qpc_freq);
         s_qpc_init = 1;
     }
+}
+
+static uint64_t ensure_tsc_per_us(void)
+{
+    uint64_t tpu = s_tsc_per_us;
+    if (__builtin_expect(tpu != 0, 1)) return tpu;
+    ensure_qpc_init();
+    LARGE_INTEGER q0, q1;
+    QueryPerformanceCounter(&q0);
+    unsigned long long c0 = __rdtsc();
+    Sleep(2);
+    unsigned long long c1 = __rdtsc();
+    QueryPerformanceCounter(&q1);
+    double us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)s_qpc_freq.QuadPart;
+    tpu = (us > 100.0 && c1 > c0) ? (uint64_t)((double)(c1 - c0) / us + 0.5) : 3000ULL;
+    if (tpu < 500ULL) tpu = 3000ULL;
+    s_tsc_per_us = tpu;
+    return tpu;
 }
 
 int64_t lv2_usec_deadline(uint64_t usec)
@@ -64,6 +85,8 @@ uint64_t ppu_timebase_now(void)
     if (!t0) t0 = now.QuadPart;   /* benign race: same anchor either way */
     uint64_t d = (uint64_t)(now.QuadPart - t0);
     uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
+    if (__builtin_expect(q == 10000000ULL, 1))
+        return (d / 10000000ULL) * PS3_TIMEBASE_FREQ + ((d % 10000000ULL) * 798ULL) / 100ULL;
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else
     struct timespec ts;
@@ -107,8 +130,34 @@ static void write_be64(uint32_t addr, uint64_t val)
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
+#ifdef _WIN32
+    /* Ultra-fast cooperative poll yield for usleep(1) (e.g. CTaskMgr job wait at lr 0x002D0054,
+     * which accounts for ~19.6% of main thread samples!). Instead of blindly spinning a full
+     * 1.0 us via RDTSC+PAUSE + 5 diagnostic checks before the guest can re-check SPU job
+     * completion, issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so
+     * completed SPU jobs are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the 1 us spin. */
+    {
+        static int s_u1_fast = -1;
+        if (__builtin_expect(s_u1_fast < 0, 0)) {
+            const char* e = getenv("PS3_USLEEP1_FAST");
+            const int has_diag = (getenv("PS3_POLLTOP") != NULL) ||
+                                 (getenv("PS3_WAIT_OBJ") != NULL) ||
+                                 (getenv("POLLSITE") != NULL) ||
+                                 (getenv("PS3_USLEEP_CAP") != NULL);
+            extern int ps3_spurs_kick_us(void);
+            const int has_kick = (ps3_spurs_kick_us() >= 0);
+            s_u1_fast = ((!e || *e != '0') && !has_diag && !has_kick) ? 1 : 0;
+            fprintf(stderr, "[timer] usleep(1..10) fast poll yield: %s (PS3_USLEEP1_FAST)\n",
+                    s_u1_fast ? "ON (4x PAUSE)" : "off (RDTSC/OS wait)");
+        }
+        if (__builtin_expect(usec >= 1u && usec <= 10u && s_u1_fast, 0)) {
+            YieldProcessor(); YieldProcessor(); YieldProcessor(); YieldProcessor();
+            return CELL_OK;
+        }
+    }
+#endif
     { extern unsigned long long ps3_qpc_us(void);
-      static int n=0; if ((n < 60 && n++ < 60))
+      static int n=0; if (__builtin_expect(n < 60, 0) && n++ < 60)
         fprintf(stderr, "[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n", ps3_qpc_us(),
         (unsigned long long)usec, (unsigned long long)ctx->lr, (unsigned long long)ctx->cia); }
     /* PS3_POLLTOP=<seconds>: name the usleep poll sites.
@@ -280,25 +329,27 @@ int64_t sys_timer_usleep(ppu_context* ctx)
          * its predicate again at the requested deadline, while PAUSE remains
          * friendly to an SMT sibling.  Longer sub-ms waits still yield so they
          * cannot monopolise a core.  PS3_SHORT_SLEEP_SPIN=0 restores v53. */
-        ensure_qpc_init();
-        LARGE_INTEGER qpc_start, qpc_now;
-        QueryPerformanceCounter(&qpc_start);
-        const int64_t qpc_deadline = qpc_start.QuadPart +
-            (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
         static int s_short_spin = -1;
-        if (s_short_spin < 0) {
+        if (__builtin_expect(s_short_spin < 0, 0)) {
             const char* e = getenv("PS3_SHORT_SLEEP_SPIN");
             s_short_spin = (!e || *e != '0') ? 1 : 0;
             fprintf(stderr, "[timer] <=50us sleeps use %s (PS3_SHORT_SLEEP_SPIN)\n",
-                    s_short_spin ? "QPC+PAUSE" : "QPC+SwitchToThread (v53)");
+                    s_short_spin ? "RDTSC+PAUSE" : "QPC+SwitchToThread (v53)");
         }
         extern volatile int g_ab_mask;   /* v66 PS3_AB bit0 flips PS3_SHORT_SLEEP_SPIN */
         if ((s_short_spin ^ ((g_ab_mask >> 4) & 1)) && usec <= 50) {   /* v67: bit4 (unused in the v67 cycle) */
+            /* Pure RDTSC+PAUSE: zero QueryPerformanceCounter/ntdll overhead on hot 1us polls (e.g. CTaskMgr 0x002D0054). */
+            const uint64_t tpu = ensure_tsc_per_us();
+            const unsigned long long deadline = __rdtsc() + usec * tpu;
             do {
                 YieldProcessor();
-                QueryPerformanceCounter(&qpc_now);
-            } while (qpc_now.QuadPart < qpc_deadline);
+            } while (__rdtsc() < deadline);
         } else {
+            ensure_qpc_init();
+            LARGE_INTEGER qpc_start, qpc_now;
+            QueryPerformanceCounter(&qpc_start);
+            const int64_t qpc_deadline = qpc_start.QuadPart +
+                (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
             do {
                 SwitchToThread();
                 QueryPerformanceCounter(&qpc_now);

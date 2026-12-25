@@ -11,6 +11,7 @@
  * without hand-written NID literals.
  */
 #include "ppu_recomp.h"     /* ppu_context */
+#include "ppu_store_observer.h"
 #include "ps3emu/nid.h"     /* ps3_compute_nid */
 #include <stdint.h>
 #include <stdio.h>
@@ -21,12 +22,49 @@
 #include "../platform/win32_compat.h"
 #include "../memory/vm.h"   /* VM_HLE_INJECT_BASE -- not platform-specific */
 
-extern "C" uint8_t* vm_base;
+#ifdef _MSC_VER
+#define LWM_NOINLINE __declspec(noinline)
+#else
+#define LWM_NOINLINE __attribute__((noinline))
+#endif
+
+extern "C" uint8_t*      vm_base;
+extern "C" uint64_t      g_ppu_ld32_lim;
+extern "C" uint64_t      g_ppu_st32_lim2;
+extern "C" unsigned char s_coh_bitmap[];
+extern "C" uint32_t      ppu_hle_inject_base;
 extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
 extern "C" uint32_t vm_read32(uint64_t a);
 extern "C" uint64_t vm_read64(uint64_t a);
 extern "C" void     vm_write32(uint64_t a, uint32_t v);
 extern "C" void     vm_write64(uint64_t a, uint64_t v);
+
+static inline uint32_t lwm_vm_read32(uint32_t x)
+{
+    if (__builtin_expect((uint64_t)x + 4u <= g_ppu_ld32_lim &&
+                         x != ppu_hle_inject_base + 0x2008u, 1)) {
+        uint32_t v;
+        memcpy(&v, vm_base + x, 4);
+        return __builtin_bswap32(v);
+    }
+    return vm_read32(x);
+}
+
+static inline void lwm_vm_write32(uint32_t x, uint32_t v)
+{
+    if (__builtin_expect((uint64_t)(uint32_t)(x - 0x1000u) + 4u <= g_ppu_st32_lim2 &&
+                         x != ppu_hle_inject_base + 0x2000u &&
+                         (x & 127u) <= 124u &&
+                         (uint32_t)(x - g_ppu_store_observer.begin) >= g_ppu_store_observer.size, 1)) {
+        const uint32_t line = x >> 7;
+        if (__builtin_expect(((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) == 0u, 1)) {
+            const uint32_t be = __builtin_bswap32(v);
+            memcpy(vm_base + x, &be, 4);
+            return;
+        }
+    }
+    vm_write32(x, v);
+}
 
 /* Simple bump allocator for TLS areas, in a free vm region below the stack. */
 static uint32_t s_tls_next = 0x0E000000u;
@@ -150,21 +188,77 @@ static void sys_lwmutex_create(ppu_context* ctx)
  * race-free). Keyed by guest address in an open-addressed table. */
 #if 1 /* lwmutex/lwcond: real on every host (win32_compat.h shims the Win32 sync API off Windows) */
 #define LWM_HASH 65536u
-static struct LwmSlot { volatile long addr; HANDLE sem;
-    volatile long holder; volatile long long acq_us; volatile long long acq_fences;
+/* Cache-line-isolated slots so distinct lwmutexes never false-share state/waiters.
+ * Hot fields (addr, state, waiters, sem) live in the first 24 bytes of the line. */
+static struct alignas(64) LwmSlot {
+    volatile LONG addr;
+    volatile LONG state;   /* v96b fast lock word: 0 free, 1 held, 2 held + maybe waiters */
+    volatile LONG waiters; /* v98b: threads blocked in lock / lwcond re-lock (fair handoff) */
+    HANDLE        sem;
+    volatile LONG holder;
+    volatile long long acq_us;
+    volatile long long acq_fences;
     volatile unsigned long long acq_cpu_us;
-    volatile long state; /* v96b fast lock word: 0 free, 1 held, 2 held + maybe waiters */
-    volatile long waiters; /* v98b: threads blocked in lock / lwcond re-lock (fair handoff) */ } g_lwm[LWM_HASH];
+} g_lwm[LWM_HASH];
+static_assert(sizeof(LwmSlot) == 64, "LwmSlot must fit cleanly in one 64-byte cache line");
+
 extern "C" { extern volatile long long g_gcm_ref_pub_count;    /* cellGcmSys.c */
              unsigned long long ppu_thread_cpu_us(unsigned tid);   /* sys_ppu_thread.c */
              unsigned ppu_thread_prof_pc(unsigned tid); }
-static volatile long g_lwm_tab_lock = 0;
+alignas(64) static volatile LONG g_lwm_tab_lock = 0;
+
+/* Unified lwmutex config, initialized once (in ppu_sysprx_register or on first slow call)
+ * and isolated on its own cache line so hot lock/unlock paths do one acquire load. */
+struct alignas(64) LwmConfig {
+    int      fast_plain; /* 1 iff inited && fast && !trace && !trace_ea */
+    int      inited;
+    int      fast;       /* PS3_LWM_FAST != "0" (default 1) */
+    int      fair;       /* PS3_LWM_FAIR != "0" (default 1) */
+    int      trace;      /* PS3_LWMUTEX_TRACE != NULL (default 0) */
+    uint32_t trace_ea;   /* hex from LWM_TRACE_EA (default 0) */
+    int      lock;
+};
+static LwmConfig g_lwm_cfg;
+
+LWM_NOINLINE static void lwm_cfg_init_slow(void)
+{
+    while (__atomic_exchange_n(&g_lwm_cfg.lock, 1, __ATOMIC_ACQUIRE) != 0) YieldProcessor();
+    if (!__atomic_load_n(&g_lwm_cfg.inited, __ATOMIC_RELAXED)) {
+        const char* ef = getenv("PS3_LWM_FAST");
+        const int fast = (ef && *ef == '0') ? 0 : 1;
+        const char* er = getenv("PS3_LWM_FAIR");
+        const int fair = (er && *er == '0') ? 0 : 1;
+        const int trace = getenv("PS3_LWMUTEX_TRACE") ? 1 : 0;
+        const char* ee = getenv("LWM_TRACE_EA");
+        const uint32_t trace_ea = ee ? (uint32_t)strtoul(ee, 0, 16) : 0u;
+        g_lwm_cfg.fast     = fast;
+        g_lwm_cfg.fair     = fair;
+        g_lwm_cfg.trace    = trace;
+        g_lwm_cfg.trace_ea = trace_ea;
+        fprintf(stderr, "[LWM] user-space lwmutex fast path: %s (v96b; PS3_LWM_FAST=0 = semaphores)\n",
+                fast ? "ON" : "off");
+        if (fast) {
+            fprintf(stderr, "[LWM] v98b fair lwmutex handoff: %s (PS3_LWM_FAIR=0 = v96b barging)\n",
+                    fair ? "ON" : "off");
+        }
+        __atomic_store_n(&g_lwm_cfg.inited, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_lwm_cfg.fast_plain, (fast && !trace && !trace_ea) ? 1 : 0, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_lwm_cfg.lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline void lwm_cfg_ensure(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_lwm_cfg.inited, __ATOMIC_ACQUIRE), 0))
+        lwm_cfg_init_slow();
+}
+
 /* PS3_LWMUTEX_TRACE=1: reconstruct the lwmutex lock-convoy that stalls LBP's loader.
  * Records, per mutex, the acquiring tid + a QPC microsecond timestamp; on a
  * contended block it logs who holds it and for how long; on unlock it flags a
  * long hold. The leaf holder (the one blocked on a non-lwmutex wait) is the
  * convoy root. Default OFF. */
-static int lwm_trace(void){ static int v=-1; if(v<0){const char*e=getenv("PS3_LWMUTEX_TRACE"); v=e?1:0;} return v; }
+static inline int lwm_trace(void){ lwm_cfg_ensure(); return g_lwm_cfg.trace; }
 static long long lwm_now_us(void){
 #ifdef _WIN32
     static LARGE_INTEGER freq={0}; if(!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -173,16 +267,6 @@ static long long lwm_now_us(void){
 #else
     return 0;
 #endif
-}
-/* Find an EXISTING slot (no create) for hold-tracking. */
-static struct LwmSlot* lwm_find(uint32_t addr){
-    if(!addr) return nullptr;
-    uint32_t h=(addr*2654435761u)&(LWM_HASH-1);
-    for(uint32_t i=0;i<LWM_HASH;i++){ uint32_t idx=(h+i)&(LWM_HASH-1);
-        long cur=g_lwm[idx].addr;
-        if((uint32_t)cur==addr) return &g_lwm[idx];
-        if(cur==0) return nullptr; }
-    return nullptr;
 }
 static struct LwmSlot* lwm_slot(uint32_t addr);
 static HANDLE lwm_sem(uint32_t addr)
@@ -196,7 +280,7 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
     uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
     for (uint32_t i = 0; i < LWM_HASH; i++) {
         uint32_t idx = (h + i) & (LWM_HASH - 1);
-        long cur = g_lwm[idx].addr;
+        LONG cur = __atomic_load_n(&g_lwm[idx].addr, __ATOMIC_ACQUIRE);
         if ((uint32_t)cur == addr) return &g_lwm[idx];
         if (cur == 0) {
             while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
@@ -204,7 +288,7 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
             if (g_lwm[idx].addr == 0) {
                 g_lwm[idx].sem = CreateSemaphoreA(NULL, 1, 1, NULL); /* free */
                 g_lwm[idx].state = 0;                                /* free (v96b fast lock) */
-                g_lwm[idx].addr = (long)addr;   /* publish AFTER init (x86 TSO: readers see init) */
+                __atomic_store_n(&g_lwm[idx].addr, (LONG)addr, __ATOMIC_RELEASE); /* publish AFTER init */
                 r = &g_lwm[idx];
             } else if ((uint32_t)g_lwm[idx].addr == addr) {
                 r = &g_lwm[idx];
@@ -216,6 +300,19 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
     }
     return nullptr;   /* table full (raise LWM_HASH) */
 }
+/* Per-thread direct-mapped cache of immutable addr -> LwmSlot* mappings (slots in g_lwm are
+ * never freed, moved, or reassigned). Keeps hot lwmutex lookups in L1D with zero cross-thread sharing. */
+static inline struct LwmSlot* lwm_slot_fast(uint32_t addr)
+{
+    if (__builtin_expect(!addr, 0)) return nullptr;
+    struct LwmCacheEnt { uint32_t addr; struct LwmSlot* sl; };
+    static thread_local LwmCacheEnt tls_cache[16];
+    LwmCacheEnt& ce = tls_cache[(addr * 2654435761u) >> 28];
+    if (__builtin_expect(ce.addr == addr, 1)) return ce.sl;
+    struct LwmSlot* sl = lwm_slot(addr);
+    if (sl) { ce.addr = addr; ce.sl = sl; }
+    return sl;
+}
 /* v96b (FPS): user-space lwmutex fast path. The semaphore model cost two kernel calls
  * per uncontended lock/unlock pair (WaitForSingleObject(s, 0) + ReleaseSemaphore), ~3%
  * of the main thread in the city. Same semantics on a lock word (Drepper's futex mutex,
@@ -226,14 +323,7 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
 #ifdef _WIN32
 #  pragma comment(lib, "Synchronization.lib")
 #endif
-static int lwm_fast(void)
-{
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("PS3_LWM_FAST"); v = (e && *e == '0') ? 0 : 1;
-                 fprintf(stderr, "[LWM] user-space lwmutex fast path: %s (v96b; PS3_LWM_FAST=0 = semaphores)\n",
-                         v ? "ON" : "off"); }
-    return v;
-}
+static inline int lwm_fast(void) { lwm_cfg_ensure(); return g_lwm_cfg.fast; }
 static bool lwm_word_trylock(struct LwmSlot* sl)
 {
     return _InterlockedCompareExchange(&sl->state, 1, 0) == 0;
@@ -242,7 +332,7 @@ static bool lwm_word_lock(struct LwmSlot* sl, DWORD ms)   /* false = timed out *
 {
     if (_InterlockedCompareExchange(&sl->state, 1, 0) == 0) return true;
     const ULONGLONG t0 = (ms == INFINITE) ? 0 : GetTickCount64();
-    long c = _InterlockedExchange(&sl->state, 2);
+    LONG c = _InterlockedExchange(&sl->state, 2);
     while (c != 0) {
         DWORD w = INFINITE;
         if (ms != INFINITE) {
@@ -250,8 +340,8 @@ static bool lwm_word_lock(struct LwmSlot* sl, DWORD ms)   /* false = timed out *
             if (el >= ms) return false;
             w = (DWORD)(ms - el);
         }
-        long cmp = 2;
-        WaitOnAddress(&sl->state, &cmp, sizeof(long), w);
+        LONG cmp = 2;
+        WaitOnAddress(&sl->state, &cmp, sizeof(LONG), w);
         c = _InterlockedExchange(&sl->state, 2);
     }
     return true;
@@ -266,17 +356,12 @@ static void lwm_word_unlock(struct LwmSlot* sl)
  * 0x405C59F8 while the fios scheduler (tid 13) unlocks and re-locks it in a loop -> streaming starves.
  * Now a locker that finds the word FREE while others sleep on it gives a woken waiter up to ~1-2 ms to take
  * it first (<= ~1-2 ms). Only the fast (word) model needs it: an NT semaphore release satisfies the waiter directly. */
-static int lwm_fair(void)
-{
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("PS3_LWM_FAIR"); v = (e && *e == '0') ? 0 : 1;
-                 fprintf(stderr, "[LWM] v98b fair lwmutex handoff: %s (PS3_LWM_FAIR=0 = v96b barging)\n", v ? "ON" : "off"); }
-    return v;
-}
+static inline int lwm_fair(void) { lwm_cfg_ensure(); return g_lwm_cfg.fair; }
 static void lwm_yield_to_waiter(struct LwmSlot* sl)
 {
     for (int i = 0; i < 256 + 192; i++) {   /* ~256 pauses, then up to 192 yields (~1-2 ms worst case) */
-        if (sl->state != 0 || sl->waiters <= 0) return;   /* a waiter took it / nobody waits */
+        if (__atomic_load_n(&sl->state, __ATOMIC_RELAXED) != 0 ||
+            __atomic_load_n(&sl->waiters, __ATOMIC_RELAXED) <= 0) return;   /* a waiter took it / nobody waits */
         if (i < 256) YieldProcessor(); else SwitchToThread();
     }
 }
@@ -299,7 +384,7 @@ static void* lwm_sem(uint32_t) { return nullptr; }
  * one mutex with the resulting recursion count and the caller's guest code
  * pointers -- pairs pushes with pops to find the lock whose release never
  * comes. Diagnostic only. */
-static uint32_t lwm_trace_ea(void){ static uint32_t v=1; if(v==1){const char*e=getenv("LWM_TRACE_EA"); v=e?(uint32_t)strtoul(e,0,16):0;} return v; }
+static inline uint32_t lwm_trace_ea(void){ lwm_cfg_ensure(); return g_lwm_cfg.trace_ea; }
 static void lwm_trace_log(ppu_context* ctx, uint32_t lwm, const char* what, uint32_t recur)
 {
     uint32_t sp = (uint32_t)ctx->gpr[1];
@@ -314,7 +399,7 @@ static void lwm_trace_log(ppu_context* ctx, uint32_t lwm, const char* what, uint
     fprintf(stderr, "%s\n", b);
 }
 volatile int g_nd_inpump = 0;
-static void sys_lwmutex_lock(ppu_context* ctx)
+LWM_NOINLINE static void sys_lwmutex_lock_slow(ppu_context* ctx)
 {
     uint32_t lwm = (uint32_t)ctx->gpr[3];
     uint32_t self = LWM_SELF(ctx);
@@ -325,7 +410,8 @@ static void sys_lwmutex_lock(ppu_context* ctx)
      * been ignoring r4 and always waiting INFINITE, which defeats that pattern. */
     uint64_t timeout_us = ctx->gpr[4];
 #if 1 /* lwmutex/lwcond: real on every host (win32_compat.h shims the Win32 sync API off Windows) */
-    struct LwmSlot* sl = lwm_slot(lwm); HANDLE s = sl ? sl->sem : nullptr;
+    lwm_cfg_ensure();
+    struct LwmSlot* sl = lwm_slot_fast(lwm); HANDLE s = sl ? sl->sem : nullptr;
     if (s) {
         /* Recursive re-lock by the current holder: bump the count, no wait.
          * Only the holder ever stamps owner=self, so this check is race-free. */
@@ -335,50 +421,116 @@ static void sys_lwmutex_lock(ppu_context* ctx)
             ctx->gpr[3] = 0;
             return;
         }
-        if (lwm_fast() && sl->waiters > 0 && lwm_fair()) lwm_yield_to_waiter(sl);   /* v98b */
-        if (lwm_fast() ? !lwm_word_trylock(sl) : WaitForSingleObject(s, 0) != WAIT_OBJECT_0) {
+        if (g_lwm_cfg.fast && __atomic_load_n(&sl->waiters, __ATOMIC_RELAXED) > 0 && g_lwm_cfg.fair)
+            lwm_yield_to_waiter(sl);   /* v98b */
+        if (g_lwm_cfg.fast ? !lwm_word_trylock(sl) : WaitForSingleObject(s, 0) != WAIT_OBJECT_0) {
             /* Contended: log who we're stuck behind (owner stamped at acquire),
              * then block. Bounded diagnostics for park hunts; uncapped while the
              * probe window is open (g_nd_inpump). */
-            static long _bl = 0; long _b = ++_bl;
+            static volatile LONG _bl = 0; LONG _b = InterlockedIncrement(&_bl);
             if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
                 (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR),
                 (unsigned long long)timeout_us);
-            if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm);
-                long h = sl ? sl->holder : 0; long long held = (sl && h) ? (lwm_now_us() - sl->acq_us) : 0;
+            if (g_lwm_cfg.trace) {
+                LONG h = sl->holder; long long held = h ? (lwm_now_us() - sl->acq_us) : 0;
                 fprintf(stderr, "[LWM-CONVOY] tid=%llu BLOCKs lwm=0x%08X -> held-by-tid=%ld for %lldus (guest-owner=%u)\n",
-                    (unsigned long long)ctx->thread_id, lwm, h, held, vm_read32(lwm + LWM_OWNER)); fflush(stderr); }
-            long long _blk_start = lwm_trace() ? lwm_now_us() : 0;
+                    (unsigned long long)ctx->thread_id, lwm, (long)h, held, vm_read32(lwm + LWM_OWNER)); fflush(stderr); }
+            long long _blk_start = g_lwm_cfg.trace ? lwm_now_us() : 0;
             DWORD ms = INFINITE;
             if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
             InterlockedIncrement(&sl->waiters);   /* v98b */
-            DWORD wr = lwm_fast() ? (lwm_word_lock(sl, ms) ? WAIT_OBJECT_0 : WAIT_TIMEOUT)
-                                  : WaitForSingleObject(s, ms);
+            DWORD wr = g_lwm_cfg.fast ? (lwm_word_lock(sl, ms) ? WAIT_OBJECT_0 : WAIT_TIMEOUT)
+                                      : WaitForSingleObject(s, ms);
             InterlockedDecrement(&sl->waiters);
             if (wr == WAIT_TIMEOUT) {           /* honor the timeout: ETIMEDOUT, no acquire */
-                if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu TIMED-OUT on lwm=0x%08X after %lldus (ETIMEDOUT, retry)\n",
+                if (g_lwm_cfg.trace) fprintf(stderr, "[LWM-CONVOY] tid=%llu TIMED-OUT on lwm=0x%08X after %lldus (ETIMEDOUT, retry)\n",
                     (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
                 ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;
                 return;
             }
-            if (lwm_trace()) fprintf(stderr, "[LWM-CONVOY] tid=%llu ACQUIRED lwm=0x%08X after waiting %lldus\n",
+            if (g_lwm_cfg.trace) fprintf(stderr, "[LWM-CONVOY] tid=%llu ACQUIRED lwm=0x%08X after waiting %lldus\n",
                 (unsigned long long)ctx->thread_id, lwm, lwm_now_us() - _blk_start);
             if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-GOT] tid=%llu lwm=0x%08X\n", (unsigned long long)ctx->thread_id, lwm);
         }
     }
-    if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm); if (sl) { sl->holder = (long)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); } }
+    if (g_lwm_cfg.trace && sl) { sl->holder = (LONG)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); }
 #endif
     vm_write32(lwm + LWM_OWNER, self);
     vm_write32(lwm + LWM_RECUR, 1);
-    if (lwm_trace_ea() == lwm) lwm_trace_log(ctx, lwm, "lock", 1);
+    if (g_lwm_cfg.trace_ea == lwm) lwm_trace_log(ctx, lwm, "lock", 1);
     ctx->gpr[3] = 0;   // CELL_OK
+}
+LWM_NOINLINE static void sys_lwmutex_lock_contended(ppu_context* ctx, struct LwmSlot* sl,
+                                                    uint32_t lwm, uint32_t self)
+{
+    /* Recursive re-lock by the current holder: bump the count, no wait. */
+    const uint32_t owner = lwm_vm_read32(lwm + LWM_OWNER);
+    if (owner == self) {
+        const uint32_t recur = lwm_vm_read32(lwm + LWM_RECUR);
+        if (recur > 0u) {
+            lwm_vm_write32(lwm + LWM_RECUR, recur + 1u);
+            ctx->gpr[3] = 0;
+            return;
+        }
+    }
+    if (__atomic_load_n(&sl->waiters, __ATOMIC_RELAXED) > 0 && g_lwm_cfg.fair)
+        lwm_yield_to_waiter(sl);   /* v98b */
+    if (!lwm_word_trylock(sl)) {
+        const uint64_t timeout_us = ctx->gpr[4];
+        static volatile LONG _bl = 0;
+        const LONG _b = InterlockedIncrement(&_bl);
+        if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-BLOCK] tid=%llu lwm=0x%08X owner=%u recur=%u tmo=%lluus\n",
+            (unsigned long long)ctx->thread_id, lwm, vm_read32(lwm + LWM_OWNER), vm_read32(lwm + LWM_RECUR),
+            (unsigned long long)timeout_us);
+        DWORD ms = INFINITE;
+        if (timeout_us) { uint64_t m = (timeout_us + 999) / 1000; ms = m > 0xFFFFFFFEull ? 0xFFFFFFFEu : (DWORD)m; }
+        InterlockedIncrement(&sl->waiters);   /* v98b */
+        const bool got = lwm_word_lock(sl, ms);
+        InterlockedDecrement(&sl->waiters);
+        if (!got) {           /* honor the timeout: ETIMEDOUT, no acquire */
+            ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu;
+            return;
+        }
+        if (g_nd_inpump || _b <= 40) fprintf(stderr, "[LWM-GOT] tid=%llu lwm=0x%08X\n", (unsigned long long)ctx->thread_id, lwm);
+    }
+    lwm_vm_write32(lwm + LWM_OWNER, self);
+    lwm_vm_write32(lwm + LWM_RECUR, 1u);
+    ctx->gpr[3] = 0;   // CELL_OK
+}
+/* Direct fast-path entry called by ps3_hle_call (NID 0x1573DC3F) and registered in g_ctx. */
+extern "C" void hle_sys_lwmutex_lock_fast(ppu_context* ctx)
+{
+    if (__builtin_expect(__atomic_load_n(&g_lwm_cfg.fast_plain, __ATOMIC_ACQUIRE) != 1, 0)) {
+        sys_lwmutex_lock_slow(ctx);
+        return;
+    }
+    const uint32_t lwm  = (uint32_t)ctx->gpr[3];
+    const uint32_t self = LWM_SELF(ctx);
+    struct LwmSlot* sl = lwm_slot_fast(lwm);
+    if (__builtin_expect(!sl, 0)) {
+        lwm_vm_write32(lwm + LWM_OWNER, self);
+        lwm_vm_write32(lwm + LWM_RECUR, 1u);
+        ctx->gpr[3] = 0;
+        return;
+    }
+    /* Invariant: whenever sl->state == 0, owner == 0 and recur == 0 (all unlock/reset paths
+     * clear guest owner/recur before releasing sl->state). Skip guest owner/recur reads when free. */
+    if (__builtin_expect(__atomic_load_n(&sl->waiters, __ATOMIC_RELAXED) == 0, 1)) {
+        if (__builtin_expect(_InterlockedCompareExchange(&sl->state, 1, 0) == 0, 1)) {
+            lwm_vm_write32(lwm + LWM_OWNER, self);
+            lwm_vm_write32(lwm + LWM_RECUR, 1u);
+            ctx->gpr[3] = 0;
+            return;
+        }
+    }
+    sys_lwmutex_lock_contended(ctx, sl, lwm, self);
 }
 static void sys_lwmutex_trylock(ppu_context* ctx)
 {
     uint32_t lwm = (uint32_t)ctx->gpr[3];
     uint32_t self = LWM_SELF(ctx);
 #if 1 /* lwmutex/lwcond: real on every host (win32_compat.h shims the Win32 sync API off Windows) */
-    struct LwmSlot* sl = lwm_slot(lwm); HANDLE s = sl ? sl->sem : nullptr;
+    struct LwmSlot* sl = lwm_slot_fast(lwm); HANDLE s = sl ? sl->sem : nullptr;
     if (s) {
         if (vm_read32(lwm + LWM_OWNER) == self && vm_read32(lwm + LWM_RECUR) > 0) {
             vm_write32(lwm + LWM_RECUR, vm_read32(lwm + LWM_RECUR) + 1);
@@ -387,17 +539,18 @@ static void sys_lwmutex_trylock(ppu_context* ctx)
         }
         if (lwm_fast() ? !lwm_word_trylock(sl) : WaitForSingleObject(s, 0) != WAIT_OBJECT_0) { ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x8001000Bu; return; } // EBUSY
     }
-    if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm); if (sl) { sl->holder = (long)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); } }
+    if (lwm_trace() && sl) { sl->holder = (LONG)self; sl->acq_us = lwm_now_us(); sl->acq_fences = g_gcm_ref_pub_count; sl->acq_cpu_us = ppu_thread_cpu_us(self); }
 #endif
     vm_write32(lwm + LWM_OWNER, self);
     vm_write32(lwm + LWM_RECUR, 1);
     ctx->gpr[3] = 0;
 }
-static void sys_lwmutex_unlock(ppu_context* ctx)
+LWM_NOINLINE static void sys_lwmutex_unlock_slow(ppu_context* ctx)
 {
+    lwm_cfg_ensure();
     uint32_t lwm = (uint32_t)ctx->gpr[3];
     uint32_t rc = vm_read32(lwm + LWM_RECUR);
-    if (lwm_trace_ea() == lwm) lwm_trace_log(ctx, lwm, "unlock", rc ? rc - 1 : 0);
+    if (g_lwm_cfg.trace_ea == lwm) lwm_trace_log(ctx, lwm, "unlock", rc ? rc - 1 : 0);
     if (rc > 1) {                       /* recursive hold: count down, keep the lock */
         vm_write32(lwm + LWM_RECUR, rc - 1);
         ctx->gpr[3] = 0;
@@ -406,14 +559,15 @@ static void sys_lwmutex_unlock(ppu_context* ctx)
     vm_write32(lwm + LWM_RECUR, 0);
     vm_write32(lwm + LWM_OWNER, 0);
 #if 1 /* lwmutex/lwcond: real on every host (win32_compat.h shims the Win32 sync API off Windows) */
-    if (lwm_trace()) { struct LwmSlot* sl = lwm_find(lwm);
+    struct LwmSlot* sl = lwm_slot_fast(lwm); HANDLE s = sl ? sl->sem : nullptr;
+    if (g_lwm_cfg.trace) {
         if (sl && sl->holder) { long long held = lwm_now_us() - sl->acq_us;
             if (held > 100000) {
                 long long fences = g_gcm_ref_pub_count - sl->acq_fences;
                 unsigned long long cpu_now = ppu_thread_cpu_us((unsigned)sl->holder);
                 long long cpu_delta = (cpu_now && sl->acq_cpu_us) ? (long long)(cpu_now - sl->acq_cpu_us) : -1;
                 fprintf(stderr, "[LWM-CONVOY] tid=%ld RELEASES lwm=0x%08X after holding %lldus (LONG HOLD) fences=%lld cpu=%lldus (%.0f%% cpu-bound) last-hle-from=0x%08X\n",
-                    sl->holder, lwm, held, fences, cpu_delta,
+                    (long)sl->holder, lwm, held, fences, cpu_delta,
                     cpu_delta >= 0 ? 100.0 * (double)cpu_delta / (double)held : -1.0,
                     ppu_thread_prof_pc((unsigned)sl->holder));
                 /* Name the critical section: the unlocker IS the holder, so its
@@ -433,12 +587,34 @@ static void sys_lwmutex_unlock(ppu_context* ctx)
                 fprintf(stderr, "%s\n", b); fflush(stderr);
             }
             sl->holder = 0; } }
-    struct LwmSlot* sl = lwm_slot(lwm); HANDLE s = sl ? sl->sem : nullptr;
     /* Semaphore release works from ANY thread (unlike a CS) -- guest code
      * hands lwmutex ownership across threads. Over-release (unlock of a free
      * mutex) fails harmlessly at the max count of 1. */
-    if (s) { if (lwm_fast()) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL); }
+    if (s) { if (g_lwm_cfg.fast) lwm_word_unlock(sl); else ReleaseSemaphore(s, 1, NULL); }
 #endif
+    ctx->gpr[3] = 0;
+}
+/* Direct fast-path entry called by ps3_hle_call (NID 0x1BC200F4) and registered in g_ctx. */
+extern "C" void hle_sys_lwmutex_unlock_fast(ppu_context* ctx)
+{
+    if (__builtin_expect(__atomic_load_n(&g_lwm_cfg.fast_plain, __ATOMIC_ACQUIRE) != 1, 0)) {
+        sys_lwmutex_unlock_slow(ctx);
+        return;
+    }
+    const uint32_t lwm = (uint32_t)ctx->gpr[3];
+    const uint32_t rc  = lwm_vm_read32(lwm + LWM_RECUR);
+    if (__builtin_expect(rc > 1u, 0)) {   /* recursive hold: count down, keep the lock */
+        lwm_vm_write32(lwm + LWM_RECUR, rc - 1u);
+        ctx->gpr[3] = 0;
+        return;
+    }
+    lwm_vm_write32(lwm + LWM_RECUR, 0u);
+    lwm_vm_write32(lwm + LWM_OWNER, 0u);
+    struct LwmSlot* sl = lwm_slot_fast(lwm);
+    if (__builtin_expect(sl != nullptr, 1)) {
+        if (__builtin_expect(_InterlockedExchange(&sl->state, 0) == 2, 0))
+            WakeByAddressSingle((PVOID)&sl->state);
+    }
     ctx->gpr[3] = 0;
 }
 
@@ -1274,6 +1450,7 @@ static void sys_spinlock_unlock(ppu_context* ctx)
 
 extern "C" void ppu_sysprx_register(void)
 {
+    lwm_cfg_ensure();
     ps3_hle_register_ctx(0x15BAE46Bu, "_cellGcmInitBody", hle_cellGcmInitBody);
     ps3_hle_register_ctx(0xEBE5F72Fu, "_sys_spu_image_import", hle_sys_spu_image_import);
 
@@ -1311,8 +1488,8 @@ extern "C" void ppu_sysprx_register(void)
     /* Lightweight mutex family (guards global/singleton init in the CRT). */
     ps3_hle_register_ctx(ps3_compute_nid("sys_lwmutex_create"),  "sys_lwmutex_create",  sys_lwmutex_create);
     ps3_hle_register_ctx(ps3_compute_nid("sys_lwmutex_destroy"), "sys_lwmutex_destroy", sys_lwmutex_destroy_counted);
-    ps3_hle_register_ctx(ps3_compute_nid("sys_lwmutex_lock"),    "sys_lwmutex_lock",    sys_lwmutex_lock);
-    ps3_hle_register_ctx(ps3_compute_nid("sys_lwmutex_unlock"),  "sys_lwmutex_unlock",  sys_lwmutex_unlock);
+    ps3_hle_register_ctx(ps3_compute_nid("sys_lwmutex_lock"),    "sys_lwmutex_lock",    hle_sys_lwmutex_lock_fast);
+    ps3_hle_register_ctx(ps3_compute_nid("sys_lwmutex_unlock"),  "sys_lwmutex_unlock",  hle_sys_lwmutex_unlock_fast);
     ps3_hle_register_ctx(ps3_compute_nid("sys_lwmutex_trylock"), "sys_lwmutex_trylock", sys_lwmutex_trylock);
 
     /* Spinlocks. One guest word each, no kernel object; see the block above. */

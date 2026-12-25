@@ -1,0 +1,430 @@
+namespace infamous_installer.cli
+
+// Complete CLI argument parser & command dispatcher for `infamous-installer`:
+//   install | update | doctor | verify | launch | extract-iso | apply-patches
+//   make-patches | export | package | help
+
+pub const USAGE: str = """
+infamous-installer -- build the inFamous PC port in pure Blood from your own game files
+
+USAGE
+  infamous-installer [install] [options]       regenerate code, apply patches, build with blood
+  infamous-installer doctor [options]          check Blood toolchain + Wine/Windows readiness
+  infamous-installer verify [options]          verify generated.lock SHA-256 hashes
+  infamous-installer launch [options]          write/load settings.ini and launch the game
+  infamous-installer update [options]          get latest version from GitHub and rebuild
+  infamous-installer extract-iso --iso FILE --out DIR [--dkey FILE | --key HEX]
+  infamous-installer apply-patches [options]   apply installer/patches/ using generated.lock
+  infamous-installer make-patches --game DIR   rebuild installer/patches + generated.lock
+  infamous-installer export --out DIR          copy the publishable source tree to DIR
+  infamous-installer package --out FILE        build the self-extracting setup binary
+  infamous-installer help                      show this help text
+"""
+
+pub struct Opts {
+    pub cmd: str
+    pub game: Option<str>
+    pub rpcs3: Option<str>
+    pub root: Option<str>
+    pub out: Option<str>
+    pub iso: Option<str>
+    pub dkey: Option<str>
+    pub key: Option<str>
+    pub db: Option<str>
+    pub target: Option<str>
+    pub jobs: Option<u64>
+    pub build_jobs: Option<u64>
+    pub regen: bool
+    pub no_build: bool
+    pub force: bool
+    pub allow_leaks: bool
+    pub yes: bool
+    pub check: bool
+    pub settings_only: bool
+    pub repo: Option<str>
+    pub branch: Option<str>
+}
+
+pub fn Opts.defaults() -> Opts {
+    Opts {
+        cmd: "",
+        game: .None,
+        rpcs3: .None,
+        root: .None,
+        out: .None,
+        iso: .None,
+        dkey: .None,
+        key: .None,
+        db: .None,
+        target: .None,
+        jobs: .None,
+        build_jobs: .None,
+        regen: false,
+        no_build: false,
+        force: false,
+        allow_leaks: false,
+        yes: false,
+        check: false,
+        settings_only: false,
+        repo: .None,
+        branch: .None,
+    }
+}
+
+priv fn is_known_cmd(s: str) -> bool {
+    s == "install" || s == "doctor" || s == "verify" || s == "launch" || s == "update"
+        || s == "extract-iso" || s == "apply-patches" || s == "make-patches"
+        || s == "export" || s == "package" || s == "help"
+}
+
+pub fn parse_args(args: Vec<str>) -> Opts fails { infamous_installer.util.InstallError } {
+    let o = Opts.defaults()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if o.cmd.len() == 0 && is_known_cmd(a) {
+            o.cmd = a
+        } else if a == "-h" || a == "--help" {
+            o.cmd = "help"
+        } else if a == "--game" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--game needs a value") }
+            o.game = .Some(args[i].clone())
+        } else if a == "--rpcs3" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--rpcs3 needs a value") }
+            o.rpcs3 = .Some(args[i].clone())
+        } else if a == "--root" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--root needs a value") }
+            o.root = .Some(args[i].clone())
+        } else if a == "--out" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--out needs a value") }
+            o.out = .Some(args[i].clone())
+        } else if a == "--iso" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--iso needs a value") }
+            o.iso = .Some(args[i].clone())
+        } else if a == "--dkey" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--dkey needs a value") }
+            o.dkey = .Some(args[i].clone())
+        } else if a == "--key" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--key needs a value") }
+            o.key = .Some(args[i].clone())
+        } else if a == "--db" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--db needs a value") }
+            o.db = .Some(args[i].clone())
+        } else if a == "--target" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--target needs a value") }
+            o.target = .Some(args[i].clone())
+        } else if a == "--jobs" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--jobs needs a value") }
+            o.jobs = .Some(infamous_installer.util.parse_u64_radix(args[i], 10u8)?)
+        } else if a == "--build-jobs" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--build-jobs needs a value") }
+            o.build_jobs = .Some(infamous_installer.util.parse_u64_radix(args[i], 10u8)?)
+        } else if a == "--regen" {
+            o.regen = true
+        } else if a == "--no-build" {
+            o.no_build = true
+        } else if a == "--force" {
+            o.force = true
+        } else if a == "--allow-leaks" {
+            o.allow_leaks = true
+        } else if a == "-y" || a == "--yes" {
+            o.yes = true
+        } else if a == "--check" {
+            o.check = true
+        } else if a == "--settings-only" {
+            o.settings_only = true
+        } else if a == "--repo" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--repo needs a value") }
+            o.repo = .Some(args[i].clone())
+        } else if a == "--branch" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--branch needs a value") }
+            o.branch = .Some(args[i].clone())
+        } else {
+            fail infamous_installer.util.err("unknown argument '$a' (try --help)")
+        }
+        i += 1
+    }
+    if o.cmd.len() == 0 {
+        o.cmd = "install"
+    }
+    o
+}
+
+priv fn has_manifest(d: str) -> bool needs { std.sys.Fs } {
+    infamous_installer.util.is_file(infamous_installer.util.join_slash(d, "installer/infamous.toml"))
+}
+
+pub fn find_root(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    if explicit is .Some(r) {
+        if has_manifest(r) {
+            return r.clone()
+        }
+        fail infamous_installer.util.err("$r has no installer/infamous.toml")
+    }
+    let cur = infamous_installer.util.current_dir_env()
+    for _ in 0u64..8 {
+        if has_manifest(cur) {
+            return cur
+        }
+        let .Some(par) = infamous_installer.util.parent_dir(cur) else { break }
+        if par == cur {
+            break
+        }
+        cur = par
+    }
+    fail infamous_installer.util.err("could not find the port checkout (a folder with installer/infamous.toml). Pass --root.")
+}
+
+pub fn cmd_extract_iso(o: Opts) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let .Some(iso_path) = o.iso else {
+        fail infamous_installer.util.err("extract-iso needs --iso <file.iso>")
+    }
+    let .Some(out_dir) = o.out else {
+        fail infamous_installer.util.err("extract-iso needs --out <folder>")
+    }
+    let key: Option<[u8; 16]> = match (o.key, o.dkey) {
+        (.Some(hex_s), _) => {
+            let b = std.bytes.Bytes.with_capacity(hex_s.len())
+            b.push_str(hex_s)
+            .Some(infamous_installer.iso.parse_key(b.view_of())?)
+        }
+        (.None, .Some(kp)) => .Some(infamous_installer.iso.read_key_file(kp)?),
+        _ => .None,
+    }
+    let img = infamous_installer.iso.open_ready(iso_path, key)?
+    img.filter_out_update()
+    img.extract(out_dir)?
+}
+
+pub fn cmd_verify(root: str) -> Vec<str> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let lock_path = infamous_installer.util.join_slash(root, "installer/generated.lock")
+    let .Some(lock) = infamous_installer.lock.Lock.load(lock_path)? else {
+        fail infamous_installer.util.err("installer/generated.lock is missing")
+    }
+    lock.verify_dir(root)?
+}
+
+pub fn cmd_apply_patches(root: str) -> infamous_installer.pipeline.ApplyStats needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let installer_dir = infamous_installer.util.join_slash(root, "installer")
+    let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(installer_dir, "infamous.toml"))?
+    let .Some(lock) = infamous_installer.lock.Lock.load(infamous_installer.util.join_slash(installer_dir, "generated.lock"))? else {
+        fail infamous_installer.util.err("installer/generated.lock is missing")
+    }
+    infamous_installer.pipeline.apply_lock(m, root, installer_dir, lock, [])?
+}
+
+pub fn cmd_doctor(o: Opts) -> infamous_installer.toolchain.DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let root = o.root ?? (find_root(.None) catch { _ => "" })
+    let db = o.db ?? ""
+    infamous_installer.toolchain.run_doctor(root, o.game, db)
+}
+
+pub fn cmd_export(root: str, out_dir: str) -> infamous_installer.pipeline.ExportSummary needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(root, "installer/infamous.toml"))?
+    infamous_installer.pipeline.export_tree(m, root, out_dir)?
+}
+
+pub fn cmd_launch(root: str, settings_only: bool) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let cfg = infamous_installer.launch.load_launch_txt(root)?
+    cfg.settings_only = settings_only
+    let s = infamous_installer.game.GameSettings.load(cfg.settings_path())
+    s.save(cfg.settings_path())?
+    if !settings_only {
+        cfg.start_game()?
+    }
+}
+
+pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let installer_dir = infamous_installer.util.join_slash(root, "installer")
+    let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(installer_dir, "infamous.toml"))?
+    let .Some(lock) = infamous_installer.lock.Lock.load(infamous_installer.util.join_slash(installer_dir, "generated.lock"))? else {
+        fail infamous_installer.util.err("installer/generated.lock is missing")
+    }
+    let game_dir = match o.game {
+        .Some(g) => g,
+        .None => match m.link_name {
+            .Some(l) => infamous_installer.util.join_slash(root, l),
+            .None => fail infamous_installer.util.err("pass --game <folder containing PS3_GAME>"),
+        },
+    }
+    let g = infamous_installer.game.locate(game_dir)?
+    infamous_installer.game.validate_title_id(g, m.title_ids, o.force)?
+    let elf = g.eboot_elf()
+    if !infamous_installer.util.is_file(elf) {
+        let bin = g.eboot_bin()
+        if !infamous_installer.util.is_file(bin) {
+            fail infamous_installer.util.err("neither EBOOT.elf nor EBOOT.BIN is in ${g.usrdir}")
+        }
+        let kind = infamous_installer.game.classify(bin)?
+        match kind {
+            .Elf => infamous_installer.util.copy_file(bin, elf)?,
+            .RetailSelf => {
+                if o.rpcs3 is .Some(rp) {
+                    infamous_installer.game.decrypt_with_rpcs3(rp, bin)?
+                } else {
+                    fail infamous_installer.util.err(infamous_installer.game.manual_decrypt_help(bin))
+                }
+            }
+            _ => fail infamous_installer.util.err("$bin is not a decrypted PPC64 ELF (${kind.name()})"),
+        }
+    }
+    let sha = infamous_installer.hash.sha256_file(elf)?
+    if m.eboot_sha256.len() > 0 && !infamous_installer.util.vec_contains_str(m.eboot_sha256, sha) && !o.force {
+        fail infamous_installer.util.err("EBOOT.elf sha256 mismatch ($sha)")
+    }
+    let ready = !o.regen && infamous_installer.pipeline.lock_satisfied(root, lock)?
+    let vars = infamous_installer.pipeline.workspace_vars(m, root, installer_dir)
+    infamous_installer.pipeline.game_vars(mut vars, g, elf)
+    vars.set("jobs", "${o.jobs ?? infamous_installer.toolchain.default_build_jobs()}")
+    let db = o.db ?? ""
+    if !ready {
+        let failed = infamous_installer.pipeline.run_steps(m, root, vars, sha, o.regen, db)?
+        let tolerate: Vec<str> = []
+        for i in 0u64..m.steps.len() {
+            if infamous_installer.util.vec_contains_str(failed, m.steps[i].id) {
+                for j in 0u64..m.steps[i].outputs.len() {
+                    tolerate.push(m.steps[i].outputs[j].clone())
+                }
+            }
+        }
+        let _ = infamous_installer.pipeline.apply_lock(m, root, installer_dir, lock, tolerate)?
+    }
+    if o.no_build {
+        return "sources-ready"
+    }
+    // Pure-Blood build replaces CMake/MSVC/Ninja/Python
+    let blood_pkg = infamous_installer.util.join_slash(root, "blood/infamous_installer")
+    let target = o.target ?? ""
+    let _ = infamous_installer.pipeline.build_blood_package(blood_pkg, true, target, db)?
+    let exe_rel = if ps3_core.is_windows() { m.build_exe } else { m.build_exe_unix }
+    let exe = vars.expand(exe_rel)?
+    let cfg = infamous_installer.launch.LaunchConfig {
+        root: root.clone(),
+        exe,
+        cwd: vars.expand(m.launch_cwd)?,
+        args: [elf],
+        env: m.launch_env,
+        out_log: m.launch_stdout,
+        err_log: m.launch_stderr,
+        settings_only: false,
+    }
+    infamous_installer.launch.write_launch_file(cfg, installer_dir)?
+    infamous_installer.launch.write_launch_script(cfg, m.launch_name)?
+}
+
+pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(root, "installer/infamous.toml"))?
+    let remote = infamous_installer.update.Remote.new(m, o.repo, o.branch)?
+    let p = infamous_installer.update.plan(root, m, remote)?
+    let ver_len = if p.commit.len() < 10 { p.commit.len() } else { 10 }
+    let short: view str = p.commit[0..ver_len]
+    if o.check {
+        let status = if p.is_empty() { "current" } else { "available" }
+        return "UPDATE-CHECK $status ${p.commit} ${p.fetch.len()} ${p.download_bytes()}"
+    }
+    if p.is_empty() {
+        return "up-to-date ($short)"
+    }
+    infamous_installer.update.apply(root, remote, p)?
+    "updated ($short)"
+}
+
+pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let o = parse_args(args)?
+    match o.cmd {
+        "help" => USAGE,
+        "extract-iso" => {
+            let n = cmd_extract_iso(o)?
+            "Extracted $n file(s)."
+        }
+        "doctor" => {
+            let rep = cmd_doctor(o)
+            infamous_installer.toolchain.format_doctor_report(rep)
+        }
+        "verify" => {
+            let root = find_root(o.root)?
+            let probs = cmd_verify(root)?
+            if probs.len() == 0 {
+                "OK: all generated.lock entries verified."
+            } else {
+                let joined = infamous_installer.util.join_strs(probs, "\n")
+                fail infamous_installer.util.err("verification failed (${probs.len()} problem(s)):\n$joined")
+            }
+        }
+        "apply-patches" => {
+            let root = find_root(o.root)?
+            let st = cmd_apply_patches(root)?
+            "Applied patches: ${st.same} same, ${st.patched} patched, ${st.created} created, ${st.removed} removed."
+        }
+        "export" => {
+            let root = find_root(o.root)?
+            let .Some(out_dir) = o.out else {
+                fail infamous_installer.util.err("export needs --out <dir>")
+            }
+            let summary = cmd_export(root, out_dir)?
+            "Exported ${summary.files} file(s) (${infamous_installer.util.human_bytes(summary.bytes)}) to $out_dir."
+        }
+        "launch" => {
+            let root = find_root(o.root)?
+            cmd_launch(root, o.settings_only)?
+            "Launched."
+        }
+        "update" => {
+            let root = find_root(o.root)?
+            cmd_update(o, root)?
+        }
+        "install" => {
+            let root = find_root(o.root)?
+            cmd_install(o, root)?
+        }
+        "make-patches" => {
+            let root = find_root(o.root)?
+            let .Some(game_dir) = o.game else {
+                fail infamous_installer.util.err("make-patches needs --game <dir>")
+            }
+            let installer_dir = infamous_installer.util.join_slash(root, "installer")
+            let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(installer_dir, "infamous.toml"))?
+            let g = infamous_installer.game.locate(game_dir)?
+            let sha = infamous_installer.hash.sha256_file(g.eboot_elf())?
+            let fresh = infamous_installer.util.join_slash(root, ".installer/fresh")
+            let findings = infamous_installer.pipeline.build_patch_set(m, fresh, root, installer_dir, sha)?
+            if findings.len() > 0 && !o.allow_leaks {
+                fail infamous_installer.util.err("${findings.len()} finding(s) in patch set (pass --allow-leaks to accept)")
+            }
+            "Patch set written (${findings.len()} finding(s))."
+        }
+        "package" => {
+            let root = find_root(o.root)?
+            let .Some(out_file) = o.out else {
+                fail infamous_installer.util.err("package needs --out <file>")
+            }
+            let installer_dir = infamous_installer.util.join_slash(root, "installer")
+            let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(installer_dir, "infamous.toml"))?
+            let files = infamous_installer.pipeline.export_files(m, root, [])?
+            let items: Vec<infamous_installer.payload.PayloadItem> = []
+            for i in 0u64..files.len() {
+                items.push(infamous_installer.payload.PayloadItem {
+                    path: files[i].clone(),
+                    src: infamous_installer.util.join_slash(root, files[i]),
+                })
+            }
+            let stub = infamous_installer.util.join_slash(installer_dir, if ps3_core.is_windows() { "bin/infamous-setup.exe" } else { "bin/infamous-setup" })
+            let total = infamous_installer.payload.write_payload(stub, items, out_file)?
+            "Packaged ${items.len()} files -> $out_file (${infamous_installer.util.human_bytes(total)})."
+        }
+        _ => fail infamous_installer.util.err("unknown command '${o.cmd}'"),
+    }
+}

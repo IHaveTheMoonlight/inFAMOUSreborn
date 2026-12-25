@@ -1,0 +1,575 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// cellGame & cellHddGame HLE
+// Ported from ps3recomp/libs/system/cellGame.{h,c}
+// ============================================================================
+
+pub const CELL_GAME_PATH_MAX: u64 = 128u64
+pub const CELL_GAME_DIRNAME_SIZE: u64 = 32u64
+
+pub const CELL_GAME_GAMETYPE_DISC: u32 = 1u32
+pub const CELL_GAME_GAMETYPE_HDD: u32 = 2u32
+pub const CELL_GAME_GAMETYPE_GAMEDATA: u32 = 3u32
+pub const CELL_GAME_GAMETYPE_HOME: u32 = 4u32
+
+// Boot status attributes
+pub const CELL_GAME_ATTRIBUTE_PATCH: u32 = 1u32
+pub const CELL_GAME_ATTRIBUTE_APP_HOME: u32 = 2u32
+pub const CELL_GAME_ATTRIBUTE_DEBUG: u32 = 4u32
+pub const CELL_GAME_ATTRIBUTE_XMBBUY: u32 = 8u32
+pub const CELL_GAME_ATTRIBUTE_COMMERCE2_BROWSER: u32 = 16u32
+pub const CELL_GAME_ATTRIBUTE_INVITE_MESSAGE: u32 = 32u32
+pub const CELL_GAME_ATTRIBUTE_CUSTOM_DATA_MESSAGE: u32 = 64u32
+pub const CELL_GAME_ATTRIBUTE_WEB_BROWSER: u32 = 256u32
+
+// PARAM.SFO parameter IDs
+pub const CELL_GAME_PARAMID_TITLE: i32 = 0i32
+pub const CELL_GAME_PARAMID_TITLE_DEFAULT: i32 = 1i32
+pub const CELL_GAME_PARAMID_TITLE_JAPANESE: i32 = 2i32
+pub const CELL_GAME_PARAMID_TITLE_ENGLISH: i32 = 3i32
+pub const CELL_GAME_PARAMID_TITLE_FRENCH: i32 = 4i32
+pub const CELL_GAME_PARAMID_TITLE_SPANISH: i32 = 5i32
+pub const CELL_GAME_PARAMID_TITLE_GERMAN: i32 = 6i32
+pub const CELL_GAME_PARAMID_TITLE_ITALIAN: i32 = 7i32
+pub const CELL_GAME_PARAMID_TITLE_DUTCH: i32 = 8i32
+pub const CELL_GAME_PARAMID_TITLE_PORTUGUESE: i32 = 9i32
+pub const CELL_GAME_PARAMID_TITLE_RUSSIAN: i32 = 10i32
+pub const CELL_GAME_PARAMID_TITLE_KOREAN: i32 = 11i32
+pub const CELL_GAME_PARAMID_TITLE_CHINESE_T: i32 = 12i32
+pub const CELL_GAME_PARAMID_TITLE_CHINESE_S: i32 = 13i32
+pub const CELL_GAME_PARAMID_TITLE_FINNISH: i32 = 14i32
+pub const CELL_GAME_PARAMID_TITLE_SWEDISH: i32 = 15i32
+pub const CELL_GAME_PARAMID_TITLE_DANISH: i32 = 16i32
+pub const CELL_GAME_PARAMID_TITLE_NORWEGIAN: i32 = 17i32
+pub const CELL_GAME_PARAMID_TITLE_POLISH: i32 = 18i32
+pub const CELL_GAME_PARAMID_TITLE_PORTUGUESE_BRAZIL: i32 = 19i32
+pub const CELL_GAME_PARAMID_TITLE_ENGLISH_UK: i32 = 20i32
+pub const CELL_GAME_PARAMID_TITLE_TURKISH: i32 = 21i32
+pub const CELL_GAME_PARAMID_TITLE_ID: i32 = 100i32
+pub const CELL_GAME_PARAMID_VERSION: i32 = 101i32
+pub const CELL_GAME_PARAMID_PARENTAL_LEVEL: i32 = 102i32
+pub const CELL_GAME_PARAMID_RESOLUTION: i32 = 103i32
+pub const CELL_GAME_PARAMID_SOUND_FORMAT: i32 = 104i32
+pub const CELL_GAME_PARAMID_PS3_SYSTEM_VER: i32 = 105i32
+pub const CELL_GAME_PARAMID_APP_VER: i32 = 106i32
+
+// Size info mode & positive returns
+pub const CELL_GAME_SIZEKB_NOTCALC: i32 = -1i32
+pub const CELL_GAME_RET_OK: i32 = 0i32
+pub const CELL_GAME_RET_NONE: i32 = 2i32
+
+// cellGame error codes (0x8002CBxx)
+pub const CELL_GAME_ERROR_NOTFOUND: i32 = -2147300604           // 0x8002CB04
+pub const CELL_GAME_ERROR_BROKEN: i32 = -2147300603             // 0x8002CB05
+pub const CELL_GAME_ERROR_INTERNAL: i32 = -2147300602           // 0x8002CB06
+pub const CELL_GAME_ERROR_PARAM: i32 = -2147300601              // 0x8002CB07
+pub const CELL_GAME_ERROR_NOAPP: i32 = -2147300600              // 0x8002CB08
+pub const CELL_GAME_ERROR_ACCESS_ERROR: i32 = -2147300599       // 0x8002CB09
+pub const CELL_GAME_ERROR_NOSPACE: i32 = -2147300576            // 0x8002CB20
+pub const CELL_GAME_ERROR_NOTSUPPORTED: i32 = -2147300575       // 0x8002CB21
+pub const CELL_GAME_ERROR_FAILURE: i32 = -2147300574            // 0x8002CB22
+pub const CELL_GAME_ERROR_BUSY: i32 = -2147300573               // 0x8002CB23
+pub const CELL_GAME_ERROR_IN_SHUTDOWN: i32 = -2147300572        // 0x8002CB24
+pub const CELL_GAME_ERROR_INVALID_ID: i32 = -2147300571         // 0x8002CB25
+pub const CELL_GAME_ERROR_EXIST: i32 = -2147300570              // 0x8002CB26
+pub const CELL_GAME_ERROR_NOTPATCH: i32 = -2147300569           // 0x8002CB27
+pub const CELL_GAME_ERROR_INVALID_THEME_FILE: i32 = -2147300568 // 0x8002CB28
+pub const CELL_GAME_ERROR_BOOTPATH: i32 = -2147300528           // 0x8002CB50
+
+// cellHddGame constants (0x8002BAxx)
+pub const CELL_HDDGAME_RET_OK: i32 = 0i32
+pub const CELL_HDDGAME_ISNEWDATA_EXIST: u32 = 0u32
+pub const CELL_HDDGAME_ISNEWDATA_NODIR: u32 = 1u32
+pub const CELL_HDDGAME_ERROR_CBRESULT: i32 = -2147304959        // 0x8002BA01
+pub const CELL_HDDGAME_ERROR_PARAM: i32 = -2147304956           // 0x8002BA04
+
+pub const GAMEDATA_CB_BASE: u32 = 0x02520000u32
+pub const CELL_GAMEDATA_CBRESULT_OK: i32 = 0i32
+pub const CELL_GAMEDATA_CBRESULT_OK_CANCEL: i32 = 1i32
+
+// Default reported free HDD space: 20 GB in KB (portable without statvfs C shim)
+pub const CELL_GAME_DEFAULT_HDD_FREE_KB: i32 = 20971520i32
+
+// ContentErrorDialog types
+pub const CELL_GAME_ERRDIALOG_BROKEN_GAMEDATA: i32 = 0i32
+pub const CELL_GAME_ERRDIALOG_BROKEN_HDDGAME: i32 = 1i32
+pub const CELL_GAME_ERRDIALOG_NOSPACE: i32 = 2i32
+pub const CELL_GAME_ERRDIALOG_BROKEN_EXIT_GAMEDATA: i32 = 100i32
+pub const CELL_GAME_ERRDIALOG_BROKEN_EXIT_HDDGAME: i32 = 101i32
+pub const CELL_GAME_ERRDIALOG_NOSPACE_EXIT: i32 = 102i32
+
+pub fn game_error_dialog_name(dialog_type: i32) -> str {
+    match dialog_type {
+        0i32 => "BROKEN_GAMEDATA",
+        1i32 => "BROKEN_HDDGAME",
+        2i32 => "NOSPACE",
+        100i32 => "BROKEN_EXIT_GAMEDATA",
+        101i32 => "BROKEN_EXIT_HDDGAME",
+        102i32 => "NOSPACE_EXIT",
+        _ => "<unknown type>",
+    }
+}
+
+priv fn dir_size_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let entries_res = try std.sys.Fs.list(path)
+    let .Ok(entries) = entries_res else { return 0u64 }
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.name == "." || e.name == ".." { continue }
+        let full = path_join(path, e.name)
+        match e.kind {
+            .File => {
+                if (try std.sys.Fs.stat(full)) is .Ok(st) {
+                    total = total + st.len
+                }
+            }
+            .Dir => {
+                total = total + dir_size_bytes(full)
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+pub struct CellGameRuntime {
+    pub title_id: str
+    pub title: str
+    pub version: str
+    pub system_ver: str
+    pub app_ver: str
+    pub parental_level: i32
+    pub resolution: i32
+    pub sound_format: i32
+    pub content_path: str
+    pub content_path_resolved: bool
+    pub content_info_path: str
+    pub usrdir_path: str
+    pub tmp_path: str
+    pub boot_checked: bool
+    pub game_type: u32
+    pub attributes: u32
+    pub check_is_disc: bool
+    pub check_dir: str
+    pub hdd_free_kb: i32
+    pub cb_scratch_base: u32
+    pub sfo: ParamSfo
+    pub last_error_dialog_type: i32
+    pub last_error_dialog_need_kb: i32
+    pub last_error_dialog_dir: str
+    pub error_dialog_count: u64
+}
+
+pub fn CellGameRuntime.new() -> CellGameRuntime {
+    let sfo = ParamSfo.new()
+    sfo.set_utf8_max("TITLE_ID", "BLES00000", 16u32)
+    sfo.set_utf8_max("TITLE", "Unknown Title", 128u32)
+    sfo.set_utf8_max("VERSION", "01.00", 8u32)
+    sfo.set_utf8_max("PS3_SYSTEM_VER", "00.0000", 8u32)
+    sfo.set_utf8_max("APP_VER", "01.00", 8u32)
+    sfo.set_int32("PARENTAL_LEVEL", 0u32)
+    sfo.set_int32("RESOLUTION", 0u32)
+    sfo.set_int32("SOUND_FORMAT", 0u32)
+    CellGameRuntime {
+        title_id: "BLES00000",
+        title: "Unknown Title",
+        version: "01.00",
+        system_ver: "00.0000",
+        app_ver: "01.00",
+        parental_level: 0i32,
+        resolution: 0i32,
+        sound_format: 0i32,
+        content_path: "./gamedata/dev_hdd0/game",
+        content_path_resolved: false,
+        content_info_path: "",
+        usrdir_path: "",
+        tmp_path: "",
+        boot_checked: false,
+        game_type: CELL_GAME_GAMETYPE_DISC,
+        attributes: 0u32,
+        check_is_disc: true,
+        check_dir: "",
+        hdd_free_kb: CELL_GAME_DEFAULT_HDD_FREE_KB,
+        cb_scratch_base: GAMEDATA_CB_BASE,
+        sfo,
+        last_error_dialog_type: -1i32,
+        last_error_dialog_need_kb: 0i32,
+        last_error_dialog_dir: "",
+        error_dialog_count: 0u64,
+    }
+}
+
+pub fn CellGameRuntime.set_title_id(mut rt: CellGameRuntime, title_id: str) {
+    rt.title_id = title_id.clone()
+    rt.sfo.set_utf8_max("TITLE_ID", title_id, 16u32)
+}
+
+pub fn CellGameRuntime.set_title(mut rt: CellGameRuntime, title: str) {
+    rt.title = title.clone()
+    rt.sfo.set_utf8_max("TITLE", title, 128u32)
+}
+
+pub fn CellGameRuntime.get_title_id(rt: CellGameRuntime) -> str {
+    rt.title_id.clone()
+}
+
+pub fn CellGameRuntime.get_title(rt: CellGameRuntime) -> str {
+    rt.title.clone()
+}
+
+pub fn CellGameRuntime.set_content_path(mut rt: CellGameRuntime, path: str) {
+    rt.content_path = normalize_slashes(path)
+    rt.content_path_resolved = true
+}
+
+pub fn CellGameRuntime.set_callback_scratch(mut rt: CellGameRuntime, base: u32) {
+    rt.cb_scratch_base = base
+}
+
+pub fn CellGameRuntime.init_from_env(mut rt: CellGameRuntime, vfs_root: str) needs { std.sys.Env } {
+    if rt.content_path_resolved { return }
+    rt.content_path_resolved = true
+    if std.sys.Env.var_non_empty("PS3_HDD0_ROOT") is .Some(hdd0) {
+        rt.content_path = normalize_slashes(path_join(hdd0, "game"))
+    } else if vfs_root.len() > 0u64 && vfs_root != "." {
+        rt.content_path = normalize_slashes(path_join(vfs_root, "game"))
+    }
+}
+
+pub fn CellGameRuntime.init_from_sfo(mut rt: CellGameRuntime, move sfo: ParamSfo) {
+    if sfo.get_string("TITLE_ID") is .Some(v) {
+        if v.len() > 0u64 { rt.title_id = v }
+    }
+    if sfo.get_string("TITLE") is .Some(v) {
+        if v.len() > 0u64 { rt.title = v }
+    }
+    if sfo.get_string("VERSION") is .Some(v) {
+        if v.len() > 0u64 { rt.version = v }
+    }
+    if sfo.get_string("PS3_SYSTEM_VER") is .Some(v) {
+        if v.len() > 0u64 { rt.system_ver = v }
+    }
+    if sfo.get_string("APP_VER") is .Some(v) {
+        if v.len() > 0u64 { rt.app_ver = v }
+    }
+    if sfo.get_int("PARENTAL_LEVEL") is .Some(v) {
+        rt.parental_level = v.to_i32()
+    }
+    if sfo.get_int("RESOLUTION") is .Some(v) {
+        rt.resolution = v.to_i32()
+    }
+    if sfo.get_int("SOUND_FORMAT") is .Some(v) {
+        rt.sound_format = v.to_i32()
+    }
+    rt.sfo = move sfo
+}
+
+pub fn CellGameRuntime.init_from_paramsfo(mut rt: CellGameRuntime, sfo_path: str) -> i32 needs { std.sys.Fs } {
+    match ParamSfo.load_file(sfo_path) {
+        .Ok(sfo) => {
+            rt.init_from_sfo(move sfo)
+            ps3_core.CELL_OK
+        }
+        .Err(e) => e,
+    }
+}
+
+pub fn CellGameRuntime.boot_check(mut rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, type_ea: u32, attr_ea: u32, size_ea: u32, dir_ea: u32) -> i32 {
+    rt.content_info_path = path_join(rt.content_path, rt.title_id)
+    rt.usrdir_path = path_join(rt.content_info_path, "USRDIR")
+    let tmp_name = std.bytes.Bytes.new()
+    tmp_name.push_str(rt.title_id)
+    tmp_name.push_str("_TMP")
+    rt.tmp_path = path_join(rt.content_path, tmp_name.into_str_lossy())
+
+    if type_ea != 0u32 {
+        vm.write_u32(type_ea, rt.game_type)
+    }
+    if attr_ea != 0u32 {
+        vm.write_u32(attr_ea, rt.attributes)
+    }
+    if size_ea != 0u32 {
+        vm.write_u32(size_ea, rt.hdd_free_kb.to_u32())
+        vm.write_u32(size_ea + 4u32, CELL_GAME_SIZEKB_NOTCALC.to_u32())
+        vm.write_u32(size_ea + 8u32, 0u32)
+    }
+    if dir_ea != 0u32 {
+        write_guest_fixed_str(mut vm, dir_ea, rt.title_id, CELL_GAME_DIRNAME_SIZE)
+    }
+
+    rt.boot_checked = true
+    rt.check_is_disc = rt.game_type == CELL_GAME_GAMETYPE_DISC
+    rt.check_dir = rt.title_id.clone()
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.content_permit(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, cip_ea: u32, usr_ea: u32) -> i32 needs { std.sys.Fs } {
+    let dir = if rt.check_dir.len() > 0u64 { rt.check_dir } else { rt.title_id }
+    if !rt.check_is_disc {
+        let host_dir = path_join(rt.content_path, dir)
+        let host_usr = path_join(host_dir, "USRDIR")
+        let _ = fs_make_dir_all(host_dir)
+        let _ = fs_make_dir_all(host_usr)
+    }
+
+    if cip_ea != 0u32 {
+        let guest_cip = if rt.check_is_disc {
+            "/dev_bdvd/PS3_GAME"
+        } else {
+            path_join("/dev_hdd0/game", dir)
+        }
+        write_guest_fixed_str(mut vm, cip_ea, guest_cip, CELL_GAME_PATH_MAX)
+    }
+    if usr_ea != 0u32 {
+        let guest_usr = if rt.check_is_disc {
+            "/dev_bdvd/PS3_GAME/USRDIR"
+        } else {
+            path_join(path_join("/dev_hdd0/game", dir), "USRDIR")
+        }
+        write_guest_fixed_str(mut vm, usr_ea, guest_usr, CELL_GAME_PATH_MAX)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.data_check(mut rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, game_type: u32, dir_name_ea: u32, size_ea: u32) -> i32 needs { std.sys.Fs } {
+    let check_dir = if dir_name_ea != 0u32 {
+        let s = vm.read_cstr(dir_name_ea, CELL_GAME_DIRNAME_SIZE)
+        if s.len() > 0u64 { s } else { rt.title_id }
+    } else {
+        rt.title_id
+    }
+
+    rt.check_is_disc = game_type == CELL_GAME_GAMETYPE_DISC
+    rt.check_dir = check_dir.clone()
+
+    if size_ea != 0u32 {
+        vm.write_u32(size_ea, rt.hdd_free_kb.to_u32())
+        vm.write_u32(size_ea + 4u32, CELL_GAME_SIZEKB_NOTCALC.to_u32())
+        vm.write_u32(size_ea + 8u32, 0u32)
+    }
+
+    if game_type == CELL_GAME_GAMETYPE_DISC {
+        return ps3_core.CELL_OK
+    }
+
+    let host_path = path_join(rt.content_path, check_dir)
+    if fs_dir_exists(host_path) {
+        return ps3_core.CELL_OK
+    }
+
+    if size_ea != 0u32 {
+        vm.write_u32(size_ea + 4u32, 0u32)
+    }
+    CELL_GAME_RET_NONE
+}
+
+priv fn gamedata_prepare_cb_structs(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, dir: str, is_new_data: u32) -> (u32, u32, u32) {
+    let cb = rt.cb_scratch_base
+    let get = cb + 0x20u32
+    let set = get + 0xC00u32
+    vm.memset(cb, 0u8, (set + 0x20u32 - cb).to_u64())
+
+    // CellGameDataStatGet layout (RPCS3-verified)
+    vm.write_u32(get + 0x000u32, rt.hdd_free_kb.to_u32())
+    vm.write_u32(get + 0x004u32, is_new_data)
+    write_guest_fixed_str(mut vm, get + 0x008u32, path_join("/dev_hdd0/game", dir), 96u64)
+    write_guest_fixed_str(mut vm, get + 0x427u32, path_join(path_join("/dev_hdd0/game", dir), "USRDIR"), 96u64)
+    vm.write_u32(get + 0xB9Cu32, 0xFFFFFFFFu32) // sizeKB = NOTCALC
+    vm.write_u32(get + 0xBA0u32, 0u32)          // sysSizeKB
+
+    let gp = get + 0x860u32
+    write_guest_fixed_str(mut vm, gp + 0x000u32, rt.title, 128u64)
+    write_guest_fixed_str(mut vm, gp + 0xA80u32, dir, 10u64)
+    write_guest_fixed_str(mut vm, gp + 0xA8Cu32, rt.app_ver, 6u64)
+    vm.write_u32(gp + 0xA98u32, 0u32)
+    (cb, get, set)
+}
+
+pub fn CellGameRuntime.data_check_create2(
+    rt: CellGameRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    dir_name_ea: u32,
+    _err_dialog: u32,
+    func_stat_opd: u32,
+    _container: u32,
+    on_stat: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 {
+    if version != 0u32 || dir_name_ea == 0u32 || func_stat_opd == 0u32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let dir = vm.read_cstr(dir_name_ea, CELL_GAME_DIRNAME_SIZE)
+    let (cb, get, set) = gamedata_prepare_cb_structs(rt, mut vm, dir, 0u32)
+    on_stat(mut vm, func_stat_opd, cb, get, set)
+    let result = vm.read_u32(cb).to_i32()
+    if result < 0i32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.data_check_create(
+    rt: CellGameRuntime,
+    mut vm: ps3_vm.GuestVm,
+    version: u32,
+    dir_name_ea: u32,
+    err_dialog: u32,
+    func_stat_opd: u32,
+    container: u32,
+    on_stat: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 {
+    rt.data_check_create2(mut vm, version, dir_name_ea, err_dialog, func_stat_opd, container, on_stat)
+}
+
+pub fn CellGameRuntime.hdd_game_check(
+    rt: CellGameRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _version: u32,
+    dir_name_ea: u32,
+    _err_dialog: u32,
+    func_stat_opd: u32,
+    _container: u32,
+    on_stat: (mut ps3_vm.GuestVm, u32, u32, u32, u32) -> ()
+) -> i32 {
+    if dir_name_ea == 0u32 || func_stat_opd == 0u32 {
+        return CELL_HDDGAME_ERROR_PARAM
+    }
+    let dir = vm.read_cstr(dir_name_ea, CELL_GAME_DIRNAME_SIZE)
+    let (cb, get, set) = gamedata_prepare_cb_structs(rt, mut vm, dir, CELL_HDDGAME_ISNEWDATA_EXIST)
+    on_stat(mut vm, func_stat_opd, cb, get, set)
+    let result = vm.read_u32(cb).to_i32()
+    if result < 0i32 {
+        return CELL_HDDGAME_ERROR_CBRESULT
+    }
+    CELL_HDDGAME_RET_OK
+}
+
+pub fn CellGameRuntime.set_param_int(mut rt: CellGameRuntime, id: i32, value: i32) -> i32 {
+    match id {
+        102i32 => { rt.parental_level = value; rt.sfo.set_int32("PARENTAL_LEVEL", value.to_u32()); ps3_core.CELL_OK }
+        103i32 => { rt.resolution = value; rt.sfo.set_int32("RESOLUTION", value.to_u32()); ps3_core.CELL_OK }
+        104i32 => { rt.sound_format = value; rt.sfo.set_int32("SOUND_FORMAT", value.to_u32()); ps3_core.CELL_OK }
+        _ => CELL_GAME_ERROR_PARAM,
+    }
+}
+
+pub fn CellGameRuntime.get_param_int(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, id: i32, value_ea: u32) -> i32 {
+    if value_ea == 0u32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let v = match id {
+        102i32 => rt.parental_level,
+        103i32 => rt.resolution,
+        104i32 => rt.sound_format,
+        _ => 0i32,
+    }
+    vm.write_u32(value_ea, v.to_u32())
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.set_param_string(mut rt: CellGameRuntime, vm: ps3_vm.GuestVm, id: i32, buf_ea: u32) -> i32 {
+    if buf_ea == 0u32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let src = vm.read_cstr(buf_ea, 256u64)
+    if id >= CELL_GAME_PARAMID_TITLE && id <= CELL_GAME_PARAMID_TITLE_TURKISH {
+        rt.title = src.clone()
+        rt.sfo.set_utf8_max("TITLE", src, 128u32)
+        return ps3_core.CELL_OK
+    }
+    match id {
+        100i32 => { rt.title_id = src.clone(); rt.sfo.set_utf8_max("TITLE_ID", src, 16u32); ps3_core.CELL_OK }
+        101i32 => { rt.version = src.clone(); rt.sfo.set_utf8_max("VERSION", src, 8u32); ps3_core.CELL_OK }
+        105i32 => { rt.system_ver = src.clone(); rt.sfo.set_utf8_max("PS3_SYSTEM_VER", src, 8u32); ps3_core.CELL_OK }
+        106i32 => { rt.app_ver = src.clone(); rt.sfo.set_utf8_max("APP_VER", src, 8u32); ps3_core.CELL_OK }
+        _ => ps3_core.CELL_OK,
+    }
+}
+
+pub fn CellGameRuntime.get_param_string(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, id: i32, buf_ea: u32, bufsize: u32) -> i32 {
+    if buf_ea == 0u32 || bufsize == 0u32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let src = if id >= CELL_GAME_PARAMID_TITLE && id <= CELL_GAME_PARAMID_TITLE_TURKISH {
+        rt.title
+    } else {
+        match id {
+            100i32 => rt.title_id,
+            101i32 => rt.version,
+            105i32 => rt.system_ver,
+            106i32 => rt.app_ver,
+            _ => "",
+        }
+    }
+    write_guest_fixed_str(mut vm, buf_ea, src, bufsize.to_u64())
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.create_game_data(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, init_ea: u32, tmp_cip_ea: u32, tmp_usr_ea: u32) -> i32 needs { std.sys.Fs } {
+    if init_ea == 0u32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let create_dir = if rt.check_dir.len() > 0u64 { rt.check_dir } else { rt.title_id }
+    let host_dir = path_join(rt.content_path, create_dir)
+    let host_usr = path_join(host_dir, "USRDIR")
+    if !fs_make_dir_all(host_dir) || !fs_make_dir_all(host_usr) {
+        return CELL_GAME_ERROR_ACCESS_ERROR
+    }
+
+    if tmp_cip_ea != 0u32 {
+        write_guest_fixed_str(mut vm, tmp_cip_ea, path_join("/dev_hdd0/game", create_dir), CELL_GAME_PATH_MAX)
+    }
+    if tmp_usr_ea != 0u32 {
+        write_guest_fixed_str(mut vm, tmp_usr_ea, path_join(path_join("/dev_hdd0/game", create_dir), "USRDIR"), CELL_GAME_PATH_MAX)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.delete_game_data(rt: CellGameRuntime, dir_name: str) -> i32 needs { std.sys.Fs } {
+    if !is_valid_entry_name(dir_name, CELL_GAME_DIRNAME_SIZE) {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let host_dir = path_join(rt.content_path, dir_name)
+    if !fs_dir_exists(host_dir) {
+        return CELL_GAME_ERROR_NOTFOUND
+    }
+    let res = try std.sys.Fs.remove_tree(host_dir)
+    if res.is_ok() { ps3_core.CELL_OK } else { CELL_GAME_ERROR_ACCESS_ERROR }
+}
+
+pub fn CellGameRuntime.get_size_kb(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, size_ea: u32) -> i32 needs { std.sys.Fs } {
+    if size_ea == 0u32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let dir = if rt.check_dir.len() > 0u64 { rt.check_dir } else { rt.title_id }
+    let host_dir = path_join(rt.content_path, dir)
+    let bytes = if fs_dir_exists(host_dir) { dir_size_bytes(host_dir) } else { 0u64 }
+    let kb = (bytes + 1023u64) / 1024u64
+    let clamped = if kb > 2147483647u64 { 2147483647u32 } else { kb.to_u32() }
+    vm.write_u32(size_ea, clamped)
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.get_local_web_content_path(rt: CellGameRuntime, mut vm: ps3_vm.GuestVm, path_ea: u32) -> i32 {
+    if path_ea == 0u32 {
+        return CELL_GAME_ERROR_PARAM
+    }
+    let web_path = path_join(path_join(path_join("/dev_hdd0/game", rt.title_id), "USRDIR"), "web")
+    write_guest_fixed_str(mut vm, path_ea, web_path, CELL_GAME_PATH_MAX)
+    ps3_core.CELL_OK
+}
+
+pub fn CellGameRuntime.content_error_dialog(mut rt: CellGameRuntime, vm: ps3_vm.GuestVm, dialog_type: i32, err_need_size_kb: i32, dir_name_ea: u32) -> i32 {
+    let dir = if dir_name_ea != 0u32 {
+        vm.read_cstr(dir_name_ea, CELL_GAME_DIRNAME_SIZE)
+    } else {
+        "<null>"
+    }
+    rt.last_error_dialog_type = dialog_type
+    rt.last_error_dialog_need_kb = err_need_size_kb
+    rt.last_error_dialog_dir = dir
+    rt.error_dialog_count = rt.error_dialog_count + 1u64
+    ps3_core.CELL_OK
+}

@@ -1,0 +1,433 @@
+namespace ps3_vm
+
+// ============================================================================
+// PS3 32-bit Virtual Address Space Constants
+// ============================================================================
+
+pub const VM_MAIN_MEM_BASE: u32 = 0x00010000u32
+pub const VM_MAIN_MEM_SIZE: u32 = 0x10000000u32
+pub const VM_RSX_BASE: u32 = 0x10000000u32
+pub const VM_RSX_SIZE: u32 = 0x10000000u32
+pub const VM_DEFAULT_HLE_INJECT_BASE: u32 = 0x20000000u32
+pub const VM_SPU_BASE: u32 = 0x30000000u32
+pub const VM_SPU_WINDOW_SIZE: u32 = 0x00040000u32
+pub const VM_RAW_SPU_BASE: u32 = 0xE0000000u32
+pub const VM_STACK_BASE: u32 = 0xD0000000u32
+pub const VM_STACK_REGION: u32 = 0x10000000u32
+pub const VM_PPU_STACK_SIZE: u32 = 0x00100000u32
+pub const VM_PAGE_SIZE: u32 = 0x00001000u32
+
+// 64 KB sparse chunk granularity -> 65,536 directory entries covering full 4 GB
+pub const VM_CHUNK_SHIFT: u32 = 16u32
+pub const VM_CHUNK_SIZE: u64 = 65536u64
+pub const VM_CHUNK_MASK: u32 = 0xFFFFu32
+pub const VM_NUM_CHUNKS: u64 = 65536u64
+
+pub const PROT_NONE: u8 = 0u8
+pub const PROT_READ: u8 = 1u8
+pub const PROT_WRITE: u8 = 2u8
+pub const PROT_EXEC: u8 = 4u8
+pub const PROT_RW: u8 = 3u8
+pub const PROT_RWX: u8 = 7u8
+
+@derive(Copy, Eq)
+pub struct MemRegion {
+    pub base: u32
+    pub size: u32
+    pub prot: u8
+}
+
+// ============================================================================
+// Pure-Blood 4 GB Sparse Guest Virtual Memory Manager
+// Identical behavior on Linux and Windows/Wine; zero C shims, O(1) lookup.
+// ============================================================================
+
+pub struct GuestVm {
+    // -1 = uncommitted; >= 0 = index into chunks
+    pub page_dir: Vec<i32>
+    pub page_prot: Vec<u8>
+    pub chunks: Vec<Vec<u8>>
+    pub hle_inject_base: u32
+    pub heap_cursor: u32
+    pub stack_cursor: u32
+    pub rsx_cursor: u32
+    pub regions: Vec<MemRegion>
+    pub reservation_valid: bool
+    pub reservation_addr: u32
+    pub reservation_epoch: u64
+    pub fault_count: u64
+}
+
+pub fn GuestVm.new() -> GuestVm {
+    let dir = Vec.with_capacity<i32>(VM_NUM_CHUNKS)
+    let prot = Vec.with_capacity<u8>(VM_NUM_CHUNKS)
+    for _i in 0u64..VM_NUM_CHUNKS {
+        dir.push(-1i32)
+        prot.push(PROT_RWX)
+    }
+    GuestVm {
+        page_dir: dir,
+        page_prot: prot,
+        chunks: Vec.with_capacity<Vec<u8>>(64u64),
+        hle_inject_base: VM_DEFAULT_HLE_INJECT_BASE,
+        heap_cursor: 0x02000000u32,
+        stack_cursor: VM_STACK_BASE,
+        rsx_cursor: VM_RSX_BASE,
+        regions: [],
+        reservation_valid: false,
+        reservation_addr: 0u32,
+        reservation_epoch: 1u64,
+        fault_count: 0u64,
+    }
+}
+
+@overflow(wrap)
+pub fn align_up(val: u32, align: u32) -> u32 {
+    if align <= 1u32 { return val }
+    (val + align - 1u32) & ((align - 1u32) ^ 0xFFFFFFFFu32)
+}
+
+@overflow(wrap)
+pub fn GuestVm.ensure_chunk(mut vm: GuestVm, chunk_idx: u64) -> u64 {
+    let slot = vm.page_dir[chunk_idx]
+    if slot >= 0i32 {
+        return slot.to_u64()
+    }
+    let idx = vm.chunks.len()
+    let data = Vec.with_capacity<u8>(VM_CHUNK_SIZE)
+    for _i in 0u64..VM_CHUNK_SIZE {
+        data.push(0u8)
+    }
+    vm.chunks.push(move data)
+    vm.page_dir[chunk_idx] = idx.to_i32()
+    idx
+}
+
+@overflow(wrap)
+pub fn GuestVm.is_mapped(vm: GuestVm, addr: u32) -> bool {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    vm.page_dir[ci] >= 0i32
+}
+
+pub fn GuestVm.committed_bytes(vm: GuestVm) -> u64 {
+    vm.chunks.len() * VM_CHUNK_SIZE
+}
+
+@overflow(wrap)
+pub fn GuestVm.map_region(mut vm: GuestVm, base: u32, size: u32, prot: u8) -> i32 {
+    if size == 0u32 { return ps3_core.CELL_OK }
+    let start_chunk = (base >> VM_CHUNK_SHIFT).to_u64()
+    let end_addr = base.to_u64() + size.to_u64() - 1u64
+    let end_chunk = (end_addr >> 16u64)
+    let clamped_end = if end_chunk >= VM_NUM_CHUNKS { VM_NUM_CHUNKS - 1u64 } else { end_chunk }
+    for ci in start_chunk..=clamped_end {
+        let _ = vm.ensure_chunk(ci)
+        vm.page_prot[ci] = prot
+    }
+    vm.regions.push(MemRegion { base, size, prot })
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GuestVm.protect(mut vm: GuestVm, base: u32, size: u32, prot: u8) -> i32 {
+    if size == 0u32 { return ps3_core.CELL_OK }
+    let start_chunk = (base >> VM_CHUNK_SHIFT).to_u64()
+    let end_addr = base.to_u64() + size.to_u64() - 1u64
+    let end_chunk = end_addr >> 16u64
+    let clamped_end = if end_chunk >= VM_NUM_CHUNKS { VM_NUM_CHUNKS - 1u64 } else { end_chunk }
+    for ci in start_chunk..=clamped_end {
+        vm.page_prot[ci] = prot
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn GuestVm.alloc_main(mut vm: GuestVm, size: u32, align: u32) -> u32 {
+    let a = if align < VM_PAGE_SIZE { VM_PAGE_SIZE } else { align }
+    let addr = align_up(vm.heap_cursor, a)
+    let next = align_up(addr + size, VM_PAGE_SIZE)
+    if next >= VM_RSX_BASE || next < addr { return 0u32 }
+    vm.heap_cursor = next
+    let _ = vm.map_region(addr, size, PROT_RW)
+    addr
+}
+
+@overflow(wrap)
+pub fn GuestVm.alloc_stack(mut vm: GuestVm, size: u32) -> u32 {
+    let sz = if size == 0u32 { VM_PPU_STACK_SIZE } else { align_up(size, VM_PAGE_SIZE) }
+    let addr = align_up(vm.stack_cursor, VM_PAGE_SIZE)
+    let next = addr + sz + VM_PAGE_SIZE
+    if next < addr { return 0u32 }
+    vm.stack_cursor = next
+    let _ = vm.map_region(addr, sz, PROT_RW)
+    addr
+}
+
+@overflow(wrap)
+pub fn GuestVm.alloc_rsx(mut vm: GuestVm, size: u32, align: u32) -> u32 {
+    let a = if align < VM_PAGE_SIZE { VM_PAGE_SIZE } else { align }
+    let addr = align_up(vm.rsx_cursor, a)
+    let next = align_up(addr + size, VM_PAGE_SIZE)
+    if next >= 0x20000000u32 || next < addr { return 0u32 }
+    vm.rsx_cursor = next
+    let _ = vm.map_region(addr, size, PROT_RW)
+    addr
+}
+
+// ============================================================================
+// Primitive Big-Endian Guest Memory Reads & Writes
+// ============================================================================
+
+@overflow(wrap)
+pub fn GuestVm.read_u8(vm: GuestVm, addr: u32) -> u8 {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let slot = vm.page_dir[ci]
+    if slot < 0i32 { return 0u8 }
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    vm.chunks[slot.to_u64()][off]
+}
+
+@overflow(wrap)
+pub fn GuestVm.write_u8(mut vm: GuestVm, addr: u32, val: u8) {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let slot = vm.ensure_chunk(ci)
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    vm.chunks[slot][off] = val
+    if vm.reservation_valid && ((addr & 0xFFFFFF80u32) == (vm.reservation_addr & 0xFFFFFF80u32)) {
+        vm.reservation_valid = false
+        vm.reservation_epoch = vm.reservation_epoch + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn GuestVm.read_u16(vm: GuestVm, addr: u32) -> u16 {
+    let b0 = vm.read_u8(addr).to_u16()
+    let b1 = vm.read_u8(addr + 1u32).to_u16()
+    (b0 << 8u16) | b1
+}
+
+@overflow(wrap)
+pub fn GuestVm.write_u16(mut vm: GuestVm, addr: u32, val: u16) {
+    vm.write_u8(addr, (val >> 8u16).to_u8())
+    vm.write_u8(addr + 1u32, val.to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.read_u32(vm: GuestVm, addr: u32) -> u32 {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 4u64 {
+        let slot = vm.page_dir[ci]
+        if slot < 0i32 { return 0u32 }
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        return ps3_core.read_be_u32(chunk, off)
+    }
+    let b0 = vm.read_u8(addr).to_u32()
+    let b1 = vm.read_u8(addr + 1u32).to_u32()
+    let b2 = vm.read_u8(addr + 2u32).to_u32()
+    let b3 = vm.read_u8(addr + 3u32).to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.write_u32(mut vm: GuestVm, addr: u32, val: u32) {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 4u64 {
+        let slot = vm.ensure_chunk(ci)
+        let chunk = vm.chunks[slot].items.slice_mut(0u64, VM_CHUNK_SIZE)
+        chunk[off] = (val >> 24u32).to_u8()
+        chunk[off + 1u64] = (val >> 16u32).to_u8()
+        chunk[off + 2u64] = (val >> 8u32).to_u8()
+        chunk[off + 3u64] = val.to_u8()
+        if vm.reservation_valid && ((addr & 0xFFFFFF80u32) == (vm.reservation_addr & 0xFFFFFF80u32)) {
+            vm.reservation_valid = false
+            vm.reservation_epoch = vm.reservation_epoch + 1u64
+        }
+        return
+    }
+    vm.write_u8(addr, (val >> 24u32).to_u8())
+    vm.write_u8(addr + 1u32, (val >> 16u32).to_u8())
+    vm.write_u8(addr + 2u32, (val >> 8u32).to_u8())
+    vm.write_u8(addr + 3u32, val.to_u8())
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.read_u64(vm: GuestVm, addr: u32) -> u64 {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 8u64 {
+        let slot = vm.page_dir[ci]
+        if slot < 0i32 { return 0u64 }
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        return ps3_core.read_be_u64(chunk, off)
+    }
+    (vm.read_u32(addr).to_u64() << 32u64) | vm.read_u32(addr + 4u32).to_u64()
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.write_u64(mut vm: GuestVm, addr: u32, val: u64) {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 8u64 {
+        let slot = vm.ensure_chunk(ci)
+        let chunk = vm.chunks[slot].items.slice_mut(0u64, VM_CHUNK_SIZE)
+        let hi = (val >> 32u64).to_u32()
+        let lo = val.to_u32()
+        chunk[off] = (hi >> 24u32).to_u8()
+        chunk[off + 1u64] = (hi >> 16u32).to_u8()
+        chunk[off + 2u64] = (hi >> 8u32).to_u8()
+        chunk[off + 3u64] = hi.to_u8()
+        chunk[off + 4u64] = (lo >> 24u32).to_u8()
+        chunk[off + 5u64] = (lo >> 16u32).to_u8()
+        chunk[off + 6u64] = (lo >> 8u32).to_u8()
+        chunk[off + 7u64] = lo.to_u8()
+        if vm.reservation_valid && ((addr & 0xFFFFFF80u32) == (vm.reservation_addr & 0xFFFFFF80u32)) {
+            vm.reservation_valid = false
+            vm.reservation_epoch = vm.reservation_epoch + 1u64
+        }
+        return
+    }
+    vm.write_u32(addr, (val >> 32u64).to_u32())
+    vm.write_u32(addr + 4u32, val.to_u32())
+}
+
+@inline
+pub fn GuestVm.read_f32(vm: GuestVm, addr: u32) -> f32 {
+    std.f32.from_bits(vm.read_u32(addr))
+}
+
+@inline
+pub fn GuestVm.write_f32(mut vm: GuestVm, addr: u32, val: f32) {
+    vm.write_u32(addr, std.f32.to_bits(val))
+}
+
+@inline
+pub fn GuestVm.read_f64(vm: GuestVm, addr: u32) -> f64 {
+    std.f64.from_bits(vm.read_u64(addr))
+}
+
+@inline
+pub fn GuestVm.write_f64(mut vm: GuestVm, addr: u32, val: f64) {
+    vm.write_u64(addr, std.f64.to_bits(val))
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 16u64 {
+        let slot = vm.page_dir[ci]
+        if slot < 0i32 { return ps3_core.U128.zero() }
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        let v = std.simd.u32x4.load(chunk, off)
+        let a = std.simd.u32x4.to_array(v)
+        return ps3_core.U128 {
+            w0: std.u32.swap_bytes(a[0]),
+            w1: std.u32.swap_bytes(a[1]),
+            w2: std.u32.swap_bytes(a[2]),
+            w3: std.u32.swap_bytes(a[3]),
+        }
+    }
+    ps3_core.U128 {
+        w0: vm.read_u32(addr),
+        w1: vm.read_u32(addr + 4u32),
+        w2: vm.read_u32(addr + 8u32),
+        w3: vm.read_u32(addr + 12u32),
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.write_u128(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
+    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 16u64 {
+        let slot = vm.ensure_chunk(ci)
+        let chunk = vm.chunks[slot].items.slice_mut(0u64, VM_CHUNK_SIZE)
+        let v = std.simd.u32x4.from_array([
+            std.u32.swap_bytes(val.w0),
+            std.u32.swap_bytes(val.w1),
+            std.u32.swap_bytes(val.w2),
+            std.u32.swap_bytes(val.w3),
+        ])
+        std.simd.u32x4.store(v, mut chunk, off)
+        if vm.reservation_valid && ((addr & 0xFFFFFF80u32) == (vm.reservation_addr & 0xFFFFFF80u32)) {
+            vm.reservation_valid = false
+            vm.reservation_epoch = vm.reservation_epoch + 1u64
+        }
+        return
+    }
+    vm.write_u32(addr, val.w0)
+    vm.write_u32(addr + 4u32, val.w1)
+    vm.write_u32(addr + 8u32, val.w2)
+    vm.write_u32(addr + 12u32, val.w3)
+}
+
+@overflow(wrap)
+pub fn GuestVm.read_bytes(vm: GuestVm, addr: u32, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0u64..len {
+        out.push(vm.read_u8(addr + i.to_u32()))
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn GuestVm.write_bytes(mut vm: GuestVm, addr: u32, data: [u8]) {
+    for i in 0u64..data.len() {
+        vm.write_u8(addr + i.to_u32(), data[i])
+    }
+}
+
+@overflow(wrap)
+pub fn GuestVm.memset(mut vm: GuestVm, addr: u32, val: u8, len: u64) {
+    for i in 0u64..len {
+        vm.write_u8(addr + i.to_u32(), val)
+    }
+}
+
+@overflow(wrap)
+pub fn GuestVm.memcpy(mut vm: GuestVm, dst: u32, src: u32, len: u64) {
+    let tmp = vm.read_bytes(src, len)
+    vm.write_bytes(dst, tmp.view_of())
+}
+
+@overflow(wrap)
+pub fn GuestVm.read_cstr(vm: GuestVm, addr: u32, max_len: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..max_len {
+        let c = vm.read_u8(addr + i.to_u32())
+        if c == 0u8 { break }
+        b.push_byte(c)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+@overflow(wrap)
+pub fn GuestVm.write_cstr(mut vm: GuestVm, addr: u32, s: str) {
+    let raw: [u8] = s
+    vm.write_bytes(addr, raw)
+    vm.write_u8(addr + raw.len().to_u32(), 0u8)
+}
+
+// Load-Linked / Store-Conditional reservation helpers (lwarx/stwcx, ldarx/stdcx, MFC GETLLAR/PUTLLC)
+@overflow(wrap)
+pub fn GuestVm.reserve_line(mut vm: GuestVm, addr: u32) -> u64 {
+    vm.reservation_valid = true
+    vm.reservation_addr = addr & 0xFFFFFF80u32
+    vm.reservation_epoch = vm.reservation_epoch + 1u64
+    vm.reservation_epoch
+}
+
+@overflow(wrap)
+pub fn GuestVm.check_and_clear_reservation(mut vm: GuestVm, addr: u32, epoch: u64) -> bool {
+    let ok = vm.reservation_valid && (vm.reservation_addr == (addr & 0xFFFFFF80u32)) && (vm.reservation_epoch == epoch)
+    vm.reservation_valid = false
+    ok
+}

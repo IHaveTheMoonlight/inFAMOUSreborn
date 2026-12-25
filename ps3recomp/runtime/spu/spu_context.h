@@ -797,8 +797,12 @@ void yz_lockstep_tick(spu_context* ctx);             /* round-robin token gate *
 extern volatile int g_yz_lockstep_on;   /* inline gate: skip the call when lockstep is off (FPS v27) */
 void spu_task_launch_check(spu_context* ctx, void* fn); /* SPURS task-launch    */
 /* Restore image_id after a call-bracket (adopt-on-serve); re-applies the
- * persistent LS-0xA00 workload module if one is set. */
-void spu_img_restore(spu_context* ctx, int32_t saved_img);
+ * persistent LS-0xA00 workload module if one is set. Inlined (410M+ calls/min
+ * in Clang 23 PGO profile) so LLVM can hoist/CSE module_img_a00 across loops. */
+static inline void spu_img_restore(spu_context* ctx, int32_t saved_img)
+{
+    ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
+}
 /* Wake a host thread blocked in a channel wait (channel-stall milestone). */
 void spu_ch_wake(spu_context* ctx);
 /* Runaway lifted-call recursion guard. A lifted brsl/bisl nests a real host
@@ -820,6 +824,7 @@ SPU_GATE int      g_spu_tlc_slow     = -1;  /* -1 = not initialised, 0 fast, 1 f
 SPU_GATE unsigned g_spu_stack_reset_n = 0;  /* spu_register_stack_reset_entry count */
 SPU_GATE uint32_t g_spu_depth_lim    = 0;   /* SPU_HOST_DEPTH_MAX (0 = not initialised) */
 SPU_GATE int      g_spu_tailret      = -1;  /* SPU_TAILRET (-1 = not initialised) */
+SPU_GATE int      g_spu_xfer_fast    = 0;   /* Wave 11b: fused fast-path gate (dtail>0 && !tlc_slow && !lockstep && !stack_reset) */
 extern SPU_THREAD_LOCAL uint32_t g_spu_recent[32];   /* spu_drain.c ring ([pm-end]) */
 extern SPU_THREAD_LOCAL uint32_t g_spu_recent_n;
 void spu_check_stack_reset(spu_context* ctx, void (*fn)(spu_context*));
@@ -879,7 +884,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 extern volatile int g_ab_mask;
 static inline __attribute__((always_inline)) void spu_wrch_inl(spu_context* ctx, uint32_t channel, u128 value)
 {
-    if (channel - MFC_LSA <= (uint32_t)(MFC_WrTagMask - MFC_LSA) && channel != MFC_Cmd &&   /* constant-folds per site */
+    if (channel - MFC_LSA <= (uint32_t)(MFC_WrTagUpdate - MFC_LSA) && channel != MFC_Cmd &&   /* constant-folds per site */
         __builtin_expect(g_spu_wrch_fast_pub > 0, 1) && !(g_ab_mask & 1)) {
         const uint32_t v = value._u32[0];
         switch (channel) {
@@ -889,6 +894,12 @@ static inline __attribute__((always_inline)) void spu_wrch_inl(spu_context* ctx,
         case MFC_Size:      ctx->mfc_size = v; return;
         case MFC_TagID:     ctx->mfc_tag = v & 0x1F; return;
         case MFC_WrTagMask: ctx->mfc_tag_mask = v; return;
+        case MFC_WrTagUpdate:
+            if (__builtin_expect((ctx->list_stall_mask | (ctx->event_mask & 1u)) == 0u, 1)) {
+                ctx->mfc_tag_status = ctx->mfc_tag_mask;
+                return;
+            }
+            break;
         default: break;
         }
     }
@@ -917,12 +928,18 @@ static inline __attribute__((always_inline)) void spu_wrch_inl(spu_context* ctx,
 #  define SPU_PCH_NOTE(ctx) ((void)0)
 #endif
 SPU_GATE int g_spu_dtail = -1;   /* -1 = not initialised (spu_drain.c), 0 off, 1 on */
+static inline void spu_xfer_fast_refresh(void)
+{
+    g_spu_xfer_fast = (g_spu_dtail > 0 && g_spu_tlc_slow == 0 &&
+                       g_yz_lockstep_on == 0 && g_spu_stack_reset_n == 0) ? 1 : 0;
+}
 #if defined(__clang__)
 #  define SPU_XFER(ctx, F) do {                                             \
-        if (__builtin_expect(g_spu_dtail > 0, 1) && !g_spu_tlc_slow &&      \
-            !g_yz_lockstep_on &&                                            \
-            !((ctx)->int_enable && ((ctx)->event_status & (ctx)->event_mask))) { \
-            spu_tlc((ctx), (void*)(F));                                     \
+        if (__builtin_expect(g_spu_xfer_fast &&                             \
+            !((ctx)->int_enable && ((ctx)->event_status & (ctx)->event_mask)), 1)) { \
+            if (__builtin_expect((ctx)->steps++ && ((ctx)->pc & SPU_LS_MASK) == 0, 0) && \
+                !(ctx)->policy_mode && (ctx)->image_id > 0)                 \
+                spu_ls0_job_end(ctx);                                       \
             SPU_PCH_NOTE(ctx);                                              \
             __attribute__((musttail)) return F(ctx);                        \
         }                                                                   \

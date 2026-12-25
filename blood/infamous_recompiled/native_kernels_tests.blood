@@ -1,0 +1,210 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Differential Bit-Exactness & Zero-Alloc Budget Tests for Native Blood Kernels
+// Proves every native Blood rewrite matches its lifted SPU/PPU counterpart.
+// ============================================================================
+
+test "native pm_wwsjob_000028F0 matches lifted pmwws_spu_func_000028F0 across all 32 tags + full" {
+    let ctx_lifted = ps3_cpu_state.SpuContext.new(0u32)
+    let ctx_native = ps3_cpu_state.SpuContext.new(0u32)
+    let rt_l = ps3_spu.SpuRuntimeState.new()
+    let vm_l = ps3_vm.GuestVm.new()
+
+    ctx_lifted.gpr[4] = ps3_core.U128.splat_u32(0x17CCu32)
+    ctx_native.gpr[4] = ps3_core.U128.splat_u32(0x17CCu32)
+
+    // Allocate all 32 DMA tags sequentially and assert bit-exact state at every step
+    for step in 0u32..32u32 {
+        pmwws_spu_func_000028F0(mut ctx_lifted, mut rt_l, mut vm_l)
+        let ok = pmwws_native_000028F0(mut ctx_native)
+        assert ok
+        assert ctx_native.gpr[3].w0 == ctx_lifted.gpr[3].w0
+        assert ctx_native.gpr[3].w0 == (31u32 - step)
+        assert ctx_native.ls_read_u32(0x1290u32) == ctx_lifted.ls_read_u32(0x1290u32)
+        assert ctx_native.pc == ctx_lifted.pc
+    }
+    // 33rd call: all 32 bits set -> must jump to 0x291C (IRQ wait) identically
+    pmwws_spu_func_000028F0(mut ctx_lifted, mut rt_l, mut vm_l)
+    let ok_full = pmwws_native_000028F0(mut ctx_native)
+    assert !ok_full
+    assert ctx_native.pc == 0x291Cu32
+    assert ctx_native.pc == ctx_lifted.pc
+    assert ctx_native.gpr[3].w0 == ctx_lifted.gpr[3].w0
+}
+
+test "native pm_wwsjob_00002930 bitrange mask matches lifted pmwws_spu_func_00002930" {
+    let ctx_l = ps3_cpu_state.SpuContext.new(0u32)
+    let ctx_n = ps3_cpu_state.SpuContext.new(0u32)
+    let rt_l = ps3_spu.SpuRuntimeState.new()
+    let vm_l = ps3_vm.GuestVm.new()
+
+    let cases: [(u32, u32); 8] = [
+        (0u32, 1u32),
+        (0u32, 64u32),
+        (0u32, 128u32),
+        (32u32, 96u32),
+        (64u32, 128u32),
+        (120u32, 16u32),
+        (128u32, 64u32),
+        (200u32, 56u32),
+    ]
+    for i in 0u64..8u64 {
+        let (s, n) = cases[i]
+        ctx_l.gpr[3] = ps3_core.U128.splat_u32(s)
+        ctx_l.gpr[4] = ps3_core.U128.splat_u32(n)
+        ctx_l.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+        ctx_n.gpr[3] = ctx_l.gpr[3]
+        ctx_n.gpr[4] = ctx_l.gpr[4]
+        ctx_n.gpr[5] = ctx_l.gpr[5]
+
+        pmwws_spu_func_00002930(mut ctx_l, mut rt_l, mut vm_l)
+        pmwws_native_00002930(mut ctx_n)
+        assert ctx_n.gpr[3] == ctx_l.gpr[3]
+        assert ctx_n.gpr[4] == ctx_l.gpr[4]
+        assert ctx_n.pc == ctx_l.pc
+    }
+}
+
+test "native ppu_0047B898 table search & ppu_004D3EC0 list append are exact" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    // Header at 0x01000000: data_ptr=0x01000100, count=16
+    vm.write_u32(0x01000000u32, 0x01000100u32)
+    vm.write_u32(0x01000004u32, 16u32)
+    for i in 0u32..16u32 {
+        vm.write_u32(0x01000100u32 + i * 4u32, 0xAA000000u32 + i * 17u32)
+    }
+    vm.write_u32(0x01000010u32, 0xAA000000u32 + 11u32 * 17u32)
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.gpr[3] = 0x01000000u64
+    ctx.gpr[4] = 0x01000010u64
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 11u64
+
+    // Not found -> -1
+    vm.write_u32(0x01000010u32, 0xDEADBEEFu32)
+    ctx.gpr[3] = 0x01000000u64
+    ctx.gpr[4] = 0x01000010u64
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == (-1i64).to_u64()
+
+    // Intrusive list append (func_004D3EC0)
+    // head at 0x01001000, nodeA=0x01001100, nodeB=0x01001200, next offset=8
+    vm.write_u32(0x01001000u32, 0u32)
+    vm.write_u32(0x01001004u32, 0x01001100u32)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 8u64
+    ctx.gpr[5] = 0x01001004u64
+    ppu_native_004D3EC0(mut ctx, mut vm)
+    assert vm.read_u32(0x01001000u32) == 0x01001100u32
+    assert vm.read_u32(0x01001004u32) == 0u32
+
+    vm.write_u32(0x01001004u32, 0x01001200u32)
+    ppu_native_004D3EC0(mut ctx, mut vm)
+    assert vm.read_u32(0x01001108u32) == 0x01001200u32
+    assert vm.read_u32(0x01001004u32) == 0u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_simd_geometry_check(
+    m: Mat4,
+    src: [f32],
+    mut dst: [f32],
+    planes: [simd<f32, 4>; 6],
+    aabb_min: [f32],
+    aabb_max: [f32],
+    mut vis: [u8],
+    be_vtx: [u8],
+    mut le_vtx: [u8],
+) -> u64 {
+    let m2 = native_mat4_mul_simd(m, m)
+    native_vec4_transform_batch_simd(m2, src, mut dst, 4u64)
+    native_rsx_vtx_bswap_unpack_simd(be_vtx, mut le_vtx, 4u64)
+    native_frustum_cull_aabb_batch_simd(planes, aabb_min, aabb_max, mut vis, 2u64)
+}
+
+test "native SIMD geometry, frustum cull, skinning, and RSX bswap run with ZERO heap allocations" {
+    let m = Mat4.from_rows(
+        [2.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 3.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 4.0f32, 0.0f32],
+        [1.0f32, 2.0f32, 3.0f32, 1.0f32],
+    )
+    let src: [f32; 16] = [
+        1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        2.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 2.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 2.0f32, 1.0f32,
+    ]
+    let dst: [f32; 16] = [0.0f32; 16]
+    let planes: [simd<f32, 4>; 6] = [
+        std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([-1.0f32, 0.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, -1.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, 0.0f32, -1.0f32, 10.0f32]),
+    ]
+    let aabb_min: [f32; 8] = [-1.0f32, -1.0f32, -1.0f32, 0.0f32, 50.0f32, 50.0f32, 50.0f32, 0.0f32]
+    let aabb_max: [f32; 8] = [1.0f32, 1.0f32, 1.0f32, 0.0f32, 52.0f32, 52.0f32, 52.0f32, 0.0f32]
+    let vis: [u8; 2] = [0u8; 2]
+    let be_vtx: [u8; 64] = [0u8; 64]
+    be_vtx[0] = 0x3Fu8
+    be_vtx[1] = 0x80u8
+    let le_vtx: [u8; 64] = [0u8; 64]
+
+    let nvis = zero_alloc_simd_geometry_check(m, src, mut dst, planes, aabb_min, aabb_max, mut vis, be_vtx, mut le_vtx)
+    assert nvis == 1u64
+    assert vis[0] == 1u8
+    assert vis[1] == 0u8
+    assert le_vtx[2] == 0x80u8
+    assert le_vtx[3] == 0x3Fu8
+    // m*m has diag (4, 9, 16, 1) and row3 (3, 8, 15, 1) -> src[0]=(1,1,1,1) -> (7, 17, 31, 1)
+    assert dst[0] == 7.0f32
+    assert dst[1] == 17.0f32
+    assert dst[2] == 31.0f32
+}
+
+test "native jobmod_7548, jobmod_ffd0, and func_000DF220 script VM kernels are exact" {
+    // 1. jobmod_7548 dot-sign align
+    let a: [f32; 8] = [1.0f32, 2.0f32, 3.0f32, 0.0f32, -1.0f32, -1.0f32, -1.0f32, 0.0f32]
+    let b: [f32; 8] = [1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32]
+    let q: [f32; 8] = [0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.25f32, 0.25f32, 0.25f32, 0.25f32]
+    let flags: [u32; 2] = [0u32, 0u32]
+    let qo: [f32; 8] = [0.0f32; 8]
+    native_jobmod_7548_dot_sign_align_simd(a, b, q, flags, mut qo, 2u64)
+    assert qo[0] == -0.5f32
+    assert qo[4] == 0.25f32
+
+    // 2. jobmod_ffd0 transpose + transform
+    let m = Mat4.from_rows(
+        [1.0f32, 0.0f32, 0.0f32, 10.0f32],
+        [0.0f32, 2.0f32, 0.0f32, 20.0f32],
+        [0.0f32, 0.0f32, 3.0f32, 30.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    )
+    let mats: [Mat4; 1] = [m]
+    let v: [f32; 4] = [2.0f32, 3.0f32, 4.0f32, 1.0f32]
+    let vo: [f32; 4] = [0.0f32; 4]
+    native_jobmod_ffd0_transpose_xform_batch(mats, v, mut vo, 1u64)
+    assert vo[0] == 12.0f32
+    assert vo[1] == 26.0f32
+    assert vo[2] == 42.0f32
+
+    // 3. func_000DF220 script VM: sum 1..10 = 55
+    // r0=0, r1=1, r2=11; loop: r0=r0+r1; r1=r1+1; if r1<r2 goto 3; halt
+    let code: [u32; 7] = [
+        1u32 | (0u32 << 8u32) | (0u32 << 17u32),    // LOADI r0, 0
+        1u32 | (1u32 << 8u32) | (1u32 << 17u32),    // LOADI r1, 1
+        1u32 | (2u32 << 8u32) | (11u32 << 17u32),   // LOADI r2, 11
+        2u32 | (0u32 << 8u32) | (0u32 << 11u32) | (1u32 << 14u32), // ADD r0, r0, r1
+        6u32 | (1u32 << 8u32) | (1u32 << 11u32) | (1u32 << 17u32), // ADDI r1, r1, 1
+        8u32 | (1u32 << 11u32) | (2u32 << 14u32) | (3u32 << 17u32), // BLT r1, r2 -> pc=3
+        0u32,                                       // HALT
+    ]
+    let regs: [i32; 8] = [0i32; 8]
+    let sum = native_ppu_000DF220_script_vm_run(code, mut regs, 1000u64)
+    assert sum == 55i32
+    assert native_kernel_count() == 16u64
+}

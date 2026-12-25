@@ -1,0 +1,535 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// sys_memory (324, 325, 343, 348..352)
+// ============================================================================
+
+@overflow(wrap)
+priv fn mem_alloc_internal(mut kernel: Lv2Kernel, mut vm: ps3_vm.GuestVm, size_in: u32, flags: u32, container_id: u32) -> (i32, u32) {
+    let alignment: u32 = if (flags & SYS_MEMORY_PAGE_SIZE_1M) != 0u32 { 0x100000u32 } else { 0x10000u32 }
+    let size = ps3_vm.align_up(size_in, alignment)
+    if size == 0u32 {
+        return (ps3_core.CELL_EINVAL, 0u32)
+    }
+
+    if container_id != 0u32 {
+        if container_id.to_u64() > kernel.mem_containers.len() {
+            return (ps3_core.CELL_ESRCH, 0u32)
+        }
+        let cidx = (container_id - 1u32).to_u64()
+        if !kernel.mem_containers[cidx].active {
+            return (ps3_core.CELL_ESRCH, 0u32)
+        }
+        let next_used = kernel.mem_containers[cidx].used_size.to_u64() + size.to_u64()
+        if next_used > kernel.mem_containers[cidx].total_size.to_u64() {
+            return (ps3_core.CELL_ENOMEM, 0u32)
+        }
+    }
+
+    if kernel.mem_bump_ptr == 0u32 {
+        kernel.mem_bump_ptr = SYS_MEM_ALLOC_BASE
+    }
+    let aligned_ptr = ps3_vm.align_up(kernel.mem_bump_ptr, alignment)
+    let next_ptr = aligned_ptr.to_u64() + size.to_u64()
+    if next_ptr > SYS_MEM_ALLOC_END.to_u64() {
+        return (ps3_core.CELL_ENOMEM, 0u32)
+    }
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.mem_allocs.len() {
+        if !kernel.mem_allocs[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.mem_allocs.len() >= SYS_MEMORY_ALLOC_MAX {
+                return (ps3_core.CELL_ENOMEM, 0u32)
+            }
+            let idx = kernel.mem_allocs.len()
+            kernel.mem_allocs.push(MemAllocInfo {})
+            idx
+        },
+    }
+
+    let rc = vm.map_region(aligned_ptr, size, ps3_vm.PROT_RW)
+    if rc != ps3_core.CELL_OK {
+        return (ps3_core.CELL_ENOMEM, 0u32)
+    }
+
+    kernel.mem_bump_ptr = next_ptr.to_u32()
+    kernel.mem_total_allocated = kernel.mem_total_allocated + size
+    if container_id != 0u32 {
+        let cidx = (container_id - 1u32).to_u64()
+        kernel.mem_containers[cidx].used_size = kernel.mem_containers[cidx].used_size + size
+    }
+
+    kernel.mem_allocs[slot] = MemAllocInfo {
+        active: true,
+        addr: aligned_ptr,
+        size,
+        container_id,
+        page_size: alignment,
+    }
+    (ps3_core.CELL_OK, aligned_ptr)
+}
+
+// r3 = size, r4 = flags, r5 = u32* addr_out
+pub fn sys_memory_allocate(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let size = ctx.arg(0u64).to_u32()
+    let flags = ctx.arg(1u64).to_u32()
+    let addr_out = ctx.arg(2u64).to_u32()
+    let (rc, addr) = mem_alloc_internal(mut kernel, mut vm, size, flags, 0u32)
+    if rc == ps3_core.CELL_OK && addr_out != 0u32 {
+        vm.write_u32(addr_out, addr)
+    }
+    set_ret(mut ctx, rc)
+}
+
+// r3 = size, r4 = container_id, r5 = flags, r6 = u32* addr_out
+pub fn sys_memory_allocate_from_container(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let size = ctx.arg(0u64).to_u32()
+    let container_id = ctx.arg(1u64).to_u32()
+    let flags = ctx.arg(2u64).to_u32()
+    let addr_out = ctx.arg(3u64).to_u32()
+    let (rc, addr) = mem_alloc_internal(mut kernel, mut vm, size, flags, container_id)
+    if rc == ps3_core.CELL_OK && addr_out != 0u32 {
+        vm.write_u32(addr_out, addr)
+    }
+    set_ret(mut ctx, rc)
+}
+
+// r3 = addr
+@overflow(wrap)
+pub fn sys_memory_free(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    for i in 0u64..kernel.mem_allocs.len() {
+        if kernel.mem_allocs[i].active && kernel.mem_allocs[i].addr == addr {
+            let sz = kernel.mem_allocs[i].size
+            let cid = kernel.mem_allocs[i].container_id
+            if kernel.mem_total_allocated >= sz {
+                kernel.mem_total_allocated = kernel.mem_total_allocated - sz
+            } else {
+                kernel.mem_total_allocated = 0u32
+            }
+            if cid != 0u32 && cid.to_u64() <= kernel.mem_containers.len() {
+                let cidx = (cid - 1u32).to_u64()
+                if kernel.mem_containers[cidx].used_size >= sz {
+                    kernel.mem_containers[cidx].used_size = kernel.mem_containers[cidx].used_size - sz
+                } else {
+                    kernel.mem_containers[cidx].used_size = 0u32
+                }
+            }
+            kernel.mem_allocs[i].active = false
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_EINVAL)
+}
+
+// r3 = struct { u32 total, u32 available }* out
+pub fn sys_memory_get_user_memory_size(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_ea = ctx.arg(0u64).to_u32()
+    if out_ea != 0u32 {
+        let total = SYS_MEM_USER_TOTAL
+        let avail = if kernel.mem_total_allocated <= total { total - kernel.mem_total_allocated } else { 0u32 }
+        vm.write_u32(out_ea + 0u32, total)
+        vm.write_u32(out_ea + 4u32, avail)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = addr, r4 = sys_page_attribute_t* out (0x18 bytes BE)
+@overflow(wrap)
+pub fn sys_memory_get_page_attribute(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    let attr_ea = ctx.arg(1u64).to_u32()
+    let page_size: u32 = 0x10000u32
+    for i in 0u64..kernel.mem_allocs.len() {
+        if kernel.mem_allocs[i].active {
+            let a = kernel.mem_allocs[i].addr
+            let s = kernel.mem_allocs[i].size
+            if addr >= a && addr < (a + s) {
+                page_size = if kernel.mem_allocs[i].page_size != 0u32 { kernel.mem_allocs[i].page_size } else { 0x10000u32 }
+                break
+            }
+        }
+    }
+    if attr_ea != 0u32 {
+        vm.write_u32(attr_ea + 0x00u32, 0u32)
+        vm.write_u32(attr_ea + 0x04u32, 0x00040000u32)
+        vm.write_u32(attr_ea + 0x08u32, 0u32)
+        vm.write_u32(attr_ea + 0x0Cu32, 0x00000008u32)
+        vm.write_u32(attr_ea + 0x10u32, page_size)
+        vm.write_u32(attr_ea + 0x14u32, 0u32)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = u32* container_id_out, r4 = size
+pub fn sys_memory_container_create(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let out_ea = ctx.arg(0u64).to_u32()
+    let size = ctx.arg(1u64).to_u32()
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.mem_containers.len() {
+        if !kernel.mem_containers[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.mem_containers.len() >= SYS_MEMORY_CONTAINER_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.mem_containers.len()
+            kernel.mem_containers.push(MemContainerInfo {})
+            idx
+        },
+    }
+    kernel.mem_containers[slot] = MemContainerInfo {
+        active: true,
+        total_size: size,
+        used_size: 0u32,
+    }
+    if out_ea != 0u32 {
+        vm.write_u32(out_ea, (slot + 1u64).to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_memory_container_destroy(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let cid = ctx.arg(0u64).to_u32()
+    if cid == 0u32 || cid.to_u64() > kernel.mem_containers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (cid - 1u32).to_u64()
+    if !kernel.mem_containers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if kernel.mem_containers[idx].used_size > 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EBUSY)
+    }
+    kernel.mem_containers[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = container_id, r4 = struct { u32 total, u32 used }* out
+pub fn sys_memory_container_get_size(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let cid = ctx.arg(0u64).to_u32()
+    let out_ea = ctx.arg(1u64).to_u32()
+    if cid == 0u32 || cid.to_u64() > kernel.mem_containers.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (cid - 1u32).to_u64()
+    if !kernel.mem_containers[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    if out_ea != 0u32 {
+        let total = kernel.mem_containers[idx].total_size
+        let used = kernel.mem_containers[idx].used_size
+        vm.write_u32(out_ea + 0u32, total)
+        vm.write_u32(out_ea + 4u32, used)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_mmapper (330..337, 341, 342)
+// ============================================================================
+
+// r3 = size, r4 = flags, r5 = alignment, r6 = u32* addr_out
+@overflow(wrap)
+pub fn sys_mmapper_allocate_address(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let size_in = ctx.arg(0u64).to_u32()
+    let align_in = ctx.arg(2u64).to_u32()
+    let addr_out = ctx.arg(3u64).to_u32()
+    let alignment = if align_in == 0u32 { 0x10000u32 } else { align_in }
+    let size = ps3_vm.align_up(size_in, alignment)
+    if size == 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if kernel.mem_bump_ptr == 0u32 {
+        kernel.mem_bump_ptr = SYS_MEM_ALLOC_BASE
+    }
+    let addr = ps3_vm.align_up(kernel.mem_bump_ptr, alignment)
+    let next = addr.to_u64() + size.to_u64()
+    if next > SYS_MEM_ALLOC_END.to_u64() {
+        return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+    }
+    kernel.mem_bump_ptr = next.to_u32()
+    let _ = vm.map_region(addr, size, ps3_vm.PROT_RW)
+    if addr_out != 0u32 {
+        vm.write_u32(addr_out, addr)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_mmapper_free_address(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = key(u64), r4 = size, r5 = flags, r6 = u32* shm_id_out
+pub fn sys_mmapper_allocate_shared_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let key = ctx.arg(0u64)
+    let size = ps3_vm.align_up(ctx.arg(1u64).to_u32(), ps3_vm.VM_PAGE_SIZE)
+    let flags = ctx.arg(2u64)
+    let id_out = ctx.arg(3u64).to_u32()
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.mmapper_shared.len() {
+        if !kernel.mmapper_shared[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.mmapper_shared.len() >= SYS_MMAPPER_SHARED_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_EAGAIN)
+            }
+            let idx = kernel.mmapper_shared.len()
+            kernel.mmapper_shared.push(MmapperSharedInfo {})
+            idx
+        },
+    }
+    kernel.mmapper_shared[slot] = MmapperSharedInfo {
+        active: true,
+        size,
+        addr: 0u32,
+        key,
+        flags,
+    }
+    if id_out != 0u32 {
+        vm.write_u32(id_out, (slot + 1u64).to_u32())
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_mmapper_free_shared_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let shm_id = ctx.arg(0u64).to_u32()
+    if shm_id == 0u32 || shm_id.to_u64() > kernel.mmapper_shared.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (shm_id - 1u32).to_u64()
+    if !kernel.mmapper_shared[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    kernel.mmapper_shared[idx].active = false
+    kernel.mmapper_shared[idx].addr = 0u32
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = addr, r4 = shm_id, r5 = flags
+pub fn sys_mmapper_map_shared_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    let shm_id = ctx.arg(1u64).to_u32()
+    if shm_id == 0u32 || shm_id.to_u64() > kernel.mmapper_shared.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (shm_id - 1u32).to_u64()
+    if !kernel.mmapper_shared[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let sz = kernel.mmapper_shared[idx].size
+    let rc = vm.map_region(addr, sz, ps3_vm.PROT_RW)
+    if rc != ps3_core.CELL_OK {
+        return set_ret(mut ctx, rc)
+    }
+    kernel.mmapper_shared[idx].addr = addr
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_mmapper_unmap_shared_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    for i in 0u64..kernel.mmapper_shared.len() {
+        if kernel.mmapper_shared[i].active && kernel.mmapper_shared[i].addr == addr {
+            kernel.mmapper_shared[i].addr = 0u32
+            return set_ret(mut ctx, ps3_core.CELL_OK)
+        }
+    }
+    set_ret(mut ctx, ps3_core.CELL_EINVAL)
+}
+
+// r3 = shm_id, r4 = flags, r5 = u32* addr_out
+pub fn sys_mmapper_search_and_map(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let shm_id = ctx.arg(0u64).to_u32()
+    let addr_out = ctx.arg(2u64).to_u32()
+    if shm_id == 0u32 || shm_id.to_u64() > kernel.mmapper_shared.len() {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let idx = (shm_id - 1u32).to_u64()
+    if !kernel.mmapper_shared[idx].active {
+        return set_ret(mut ctx, ps3_core.CELL_ESRCH)
+    }
+    let sz = kernel.mmapper_shared[idx].size
+    let addr = ps3_vm.align_up(kernel.mem_bump_ptr, 0x10000u32)
+    let next = addr.to_u64() + sz.to_u64()
+    if next > SYS_MEM_ALLOC_END.to_u64() {
+        return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+    }
+    kernel.mem_bump_ptr = next.to_u32()
+    let _ = vm.map_region(addr, sz, ps3_vm.PROT_RW)
+    kernel.mmapper_shared[idx].addr = addr
+    if addr_out != 0u32 {
+        vm.write_u32(addr_out, addr)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = u32* addr_out, r4 = size (LV2 341)
+pub fn sys_mmapper_allocate_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let addr_out = ctx.arg(0u64).to_u32()
+    let size = ctx.arg(1u64).to_u32()
+    let (rc, addr) = mem_alloc_internal(mut kernel, mut vm, size, 0u32, 0u32)
+    if rc == ps3_core.CELL_OK && addr_out != 0u32 {
+        vm.write_u32(addr_out, addr)
+    }
+    set_ret(mut ctx, rc)
+}
+
+// LV2 342
+pub fn sys_mmapper_allocate_memory_from_container(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// ============================================================================
+// sys_vm (300..313)
+// ============================================================================
+
+priv fn find_vm_map(kernel: Lv2Kernel, addr: u32) -> Option<u64> {
+    for i in 0u64..kernel.vm_maps.len() {
+        if kernel.vm_maps[i].active && kernel.vm_maps[i].addr == addr {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// r3 = vsize, r4 = psize, r5 = cid, r6 = flag, r7 = policy, r8 = u32* addr_out
+pub fn sys_vm_memory_map(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let vsize = ctx.arg(0u64).to_u32()
+    let psize = ctx.arg(1u64).to_u32()
+    let cid = ctx.arg(2u64).to_u32()
+    let flag = ctx.arg(3u64).to_u32()
+    let policy = ctx.arg(4u64).to_u32()
+    let addr_out = ctx.arg(5u64).to_u32()
+
+    if vsize == 0u32 || psize == 0u32
+        || (vsize % SYS_VM_VSIZE_ALIGN) != 0u32
+        || (psize % SYS_VM_PSIZE_ALIGN) != 0u32
+        || vsize > (SYS_VM_REGION_END - SYS_VM_REGION_BASE)
+    {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if (kernel.vm_bump_ptr.to_u64() + vsize.to_u64()) > SYS_VM_REGION_END.to_u64() {
+        return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+    }
+
+    let slot_opt: Option<u64> = .None
+    for i in 0u64..kernel.vm_maps.len() {
+        if !kernel.vm_maps[i].active {
+            slot_opt = .Some(i)
+            break
+        }
+    }
+    let slot: u64 = match slot_opt {
+        .Some(idx) => idx,
+        .None => {
+            if kernel.vm_maps.len() >= SYS_VM_MAX {
+                return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+            }
+            let idx = kernel.vm_maps.len()
+            kernel.vm_maps.push(VmMapInfo {})
+            idx
+        },
+    }
+
+    let base = kernel.vm_bump_ptr
+    let rc = vm.map_region(base, psize, ps3_vm.PROT_RW)
+    if rc != ps3_core.CELL_OK {
+        return set_ret(mut ctx, ps3_core.CELL_ENOMEM)
+    }
+    kernel.vm_bump_ptr = base + vsize
+
+    kernel.vm_maps[slot] = VmMapInfo {
+        active: true,
+        addr: base,
+        vsize,
+        psize,
+        container_id: cid,
+        page_flags: flag,
+        policy,
+    }
+    if addr_out != 0u32 {
+        vm.write_u32(addr_out, base)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_vm_unmap(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    let .Some(idx) = find_vm_map(kernel, addr) else {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    kernel.vm_maps[idx].active = false
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_vm_append_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    let size = ctx.arg(1u64).to_u32()
+    let .Some(idx) = find_vm_map(kernel, addr) else {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if size == 0u32 || (size % SYS_VM_PSIZE_ALIGN) != 0u32 {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    kernel.vm_maps[idx].psize = kernel.vm_maps[idx].psize + size
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_vm_return_memory(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    let size = ctx.arg(1u64).to_u32()
+    let .Some(idx) = find_vm_map(kernel, addr) else {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if size == 0u32 || (size % SYS_VM_PSIZE_ALIGN) != 0u32 || size > kernel.vm_maps[idx].psize {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    kernel.vm_maps[idx].psize = kernel.vm_maps[idx].psize - size
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+pub fn sys_vm_advisory_nop(mut ctx: ps3_cpu_state.PpuContext) -> i32 {
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}
+
+// r3 = addr, r4 = sys_vm_statistics_t* out (0x38 bytes BE:
+//   +0x00 u64 page_fault_ppu, +0x08 u64 page_fault_spu,
+//   +0x10 u64 page_in, +0x18 u64 page_out,
+//   +0x20 u64 pmem_total, +0x28 u64 pmem_used, +0x30 u64 timestamp)
+pub fn sys_vm_get_statistics(kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) -> i32 {
+    let addr = ctx.arg(0u64).to_u32()
+    let out_ea = ctx.arg(1u64).to_u32()
+    let .Some(idx) = find_vm_map(kernel, addr) else {
+        return set_ret(mut ctx, ps3_core.CELL_EINVAL)
+    }
+    if out_ea != 0u32 {
+        let psize = kernel.vm_maps[idx].psize.to_u64()
+        let ts = (kernel.now_usec * PS3_TIMEBASE_FREQ) / 1000000u64
+        vm.write_u64(out_ea + 0x00u32, vm.fault_count)
+        vm.write_u64(out_ea + 0x08u32, 0u64)
+        vm.write_u64(out_ea + 0x10u32, 0u64)
+        vm.write_u64(out_ea + 0x18u32, 0u64)
+        vm.write_u64(out_ea + 0x20u32, psize)
+        vm.write_u64(out_ea + 0x28u32, 0u64)
+        vm.write_u64(out_ea + 0x30u32, ts)
+    }
+    set_ret(mut ctx, ps3_core.CELL_OK)
+}

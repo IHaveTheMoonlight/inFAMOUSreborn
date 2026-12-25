@@ -1,0 +1,1192 @@
+namespace ps3_hle_font
+
+// ============================================================================
+// PS3 cellFont / cellFontFT / cellFreeType HLE Runtime
+// Exact big-endian guest struct marshalling into ps3_vm.GuestVm.
+// Uses pure-Blood TtfFont parser/rasterizer when TTF data is loaded, and
+// falls back to the built-in 8x16 anti-aliased bitmap font so text ALWAYS
+// renders cleanly even on headless Linux without system TTF files.
+// ============================================================================
+
+// Error codes (CELL_ERROR_BASE_FONT = 0x80540000)
+pub const CELL_FONT_ERROR_FATAL: i32 = -2141978623                // 0x80540001
+pub const CELL_FONT_ERROR_INVALID_PARAMETER: i32 = -2141978622    // 0x80540002
+pub const CELL_FONT_ERROR_UNINITIALIZED: i32 = -2141978621        // 0x80540003
+pub const CELL_FONT_ERROR_ALREADY_INITIALIZED: i32 = -2141978620  // 0x80540004
+pub const CELL_FONT_ERROR_ALLOCATION_FAILED: i32 = -2141978619    // 0x80540005
+pub const CELL_FONT_ERROR_NO_SUPPORT_FUNCTION: i32 = -2141978618  // 0x80540006
+pub const CELL_FONT_ERROR_OPEN_FAILED: i32 = -2141978617          // 0x80540007
+pub const CELL_FONT_ERROR_NOT_FOUND: i32 = -2141978616            // 0x80540008
+pub const CELL_FONT_ERROR_FILE_DECOMPRESSION: i32 = -2141978615   // 0x80540009
+pub const CELL_FONT_ERROR_NO_SUPPORT_FONTSET: i32 = -2141978614   // 0x8054000A
+pub const CELL_FONT_ERROR_RENDERER: i32 = -2141978608             // 0x80540010
+pub const CELL_FONT_ERROR_RENDERER_ALREADY_BIND: i32 = -2141978607 // 0x80540011
+pub const CELL_FONT_ERROR_RENDERER_UNBIND: i32 = -2141978606      // 0x80540012
+
+// cellFontFT error codes
+pub const CELL_FONTFT_ERROR_NOT_INITIALIZED: i32 = -2141978623     // 0x80540001
+pub const CELL_FONTFT_ERROR_ALREADY_INITIALIZED: i32 = -2141978622 // 0x80540002
+pub const CELL_FONTFT_ERROR_INVALID_ARGUMENT: i32 = -2141978621    // 0x80540003
+pub const CELL_FONTFT_ERROR_FONT_NOT_FOUND: i32 = -2141978620      // 0x80540004
+pub const CELL_FONTFT_ERROR_INVALID_FONT_DATA: i32 = -2141978619   // 0x80540005
+pub const CELL_FONTFT_ERROR_OUT_OF_MEMORY: i32 = -2141978618       // 0x80540006
+
+// cellFreeType error codes
+pub const CELL_FREETYPE_ERROR_NOT_INITIALIZED: i32 = -2141978367     // 0x80540101
+pub const CELL_FREETYPE_ERROR_ALREADY_INITIALIZED: i32 = -2141978366 // 0x80540102
+pub const CELL_FREETYPE_ERROR_INVALID_ARGUMENT: i32 = -2141978365    // 0x80540103
+pub const CELL_FREETYPE_ERROR_NOT_SUPPORTED: i32 = -2141978364       // 0x80540104
+pub const CELL_FREETYPE_ERROR_OUT_OF_MEMORY: i32 = -2141978363       // 0x80540105
+
+// Limits & constants
+pub const CELL_FONT_MAX_OPENED: u64 = 8u64
+pub const CELL_FONT_MAX_RENDERERS: u64 = 4u64
+pub const CELL_FONTFT_MAX_OPENED: u64 = 16u64
+pub const CELL_FONT_RENDERER_NONE: u32 = 0xFFFFFFFFu32
+pub const CELL_FONT_OPEN_MODE_DEFAULT: u32 = 0u32
+
+// Font type constants
+pub const CELL_FONT_TYPE_RODIN_SANS_SERIF_LATIN: u32 = 0x00000000u32
+pub const CELL_FONT_TYPE_RODIN_SANS_SERIF_LIGHT_LATIN: u32 = 0x00000001u32
+pub const CELL_FONT_TYPE_RODIN_SANS_SERIF_BOLD_LATIN: u32 = 0x00000002u32
+pub const CELL_FONT_TYPE_RODIN_SANS_SERIF_LATIN2: u32 = 0x00000018u32
+pub const CELL_FONT_TYPE_SEURAT_MARU_GOTHIC_LATIN: u32 = 0x00000100u32
+pub const CELL_FONT_TYPE_SEURAT_MARU_GOTHIC_LATIN2: u32 = 0x00000118u32
+
+// Exact PS3 big-endian guest struct offsets
+pub const FONT_O_HANDLE: u32 = 0u32
+pub const FONT_O_TYPE: u32 = 4u32
+pub const FONT_O_SCALEX: u32 = 8u32
+pub const FONT_O_SCALEY: u32 = 12u32
+
+pub const SURF_O_BUFFER: u32 = 0u32
+pub const SURF_O_WIDTHBYTE: u32 = 4u32
+pub const SURF_O_PIXELSIZE: u32 = 8u32
+pub const SURF_O_WIDTH: u32 = 12u32
+pub const SURF_O_HEIGHT: u32 = 16u32
+
+pub const IMG_O_BUFFER: u32 = 0u32
+pub const IMG_O_WIDTHBYTE: u32 = 4u32
+pub const IMG_O_PIXELSIZE: u32 = 8u32
+pub const IMG_O_WIDTH: u32 = 12u32
+pub const IMG_O_HEIGHT: u32 = 16u32
+
+pub const LAY_O_BASELINEY: u32 = 0u32
+pub const LAY_O_LINEHEIGHT: u32 = 4u32
+pub const LAY_O_EFFECTHEIGHT: u32 = 8u32
+
+pub const FT_O_HANDLE: u32 = 0u32
+pub const FT_O_TYPE: u32 = 4u32
+pub const FT_O_SCALE: u32 = 8u32
+pub const FT_FONT_GUEST_SIZE: u32 = 28u32
+
+pub const FTIMG_O_BUFFER: u32 = 0u32
+pub const FTIMG_O_WIDTH: u32 = 4u32
+pub const FTIMG_O_HEIGHT: u32 = 8u32
+pub const FTIMG_O_PITCH: u32 = 12u32
+pub const FTIMG_O_FORMAT: u32 = 16u32
+
+@derive(Copy)
+pub struct CellFontGlyphMetrics {
+    pub width: f32
+    pub height: f32
+    pub h_bearing_x: f32
+    pub h_bearing_y: f32
+    pub h_advance: f32
+    pub v_bearing_x: f32
+    pub v_bearing_y: f32
+    pub v_advance: f32
+}
+
+@derive(Copy)
+pub struct CellFontHorizontalLayout {
+    pub base_line_y: f32
+    pub line_height: f32
+    pub effect_height: f32
+}
+
+@derive(Copy)
+pub struct CellFontVerticalLayout {
+    pub base_line_x: f32
+    pub line_width: f32
+    pub effect_width: f32
+}
+
+pub struct FontSlot {
+    pub in_use: bool
+    pub font_type: u32
+    pub scale_x: f32
+    pub scale_y: f32
+    pub dpi_x: u32
+    pub dpi_y: u32
+    pub effect_weight: f32
+    pub effect_slant: f32
+    pub renderer: u32
+    pub unique_id: i32
+    pub ttf: Option<TtfFont>
+}
+
+pub struct FtFontSlot {
+    pub in_use: bool
+    pub size: f32
+    pub from_file: bool
+    pub path: str
+    pub ttf: Option<TtfFont>
+}
+
+pub struct CellFontRuntime {
+    pub initialized: bool
+    pub ft_lib_initialized: bool
+    pub ft_revision: u32
+    pub open_mode: u32
+    pub fonts: Vec<FontSlot>
+    pub renderers: Vec<bool>
+    pub ft_initialized: bool
+    pub ft_fonts: Vec<FtFontSlot>
+    pub freetype_initialized: bool
+    pub freetype_lib: u32
+}
+
+priv fn empty_font_slot() -> FontSlot {
+    FontSlot {
+        in_use: false,
+        font_type: 0u32,
+        scale_x: 16.0f32,
+        scale_y: 16.0f32,
+        dpi_x: 72u32,
+        dpi_y: 72u32,
+        effect_weight: 0.0f32,
+        effect_slant: 0.0f32,
+        renderer: CELL_FONT_RENDERER_NONE,
+        unique_id: 0i32,
+        ttf: .None,
+    }
+}
+
+priv fn empty_ft_slot() -> FtFontSlot {
+    FtFontSlot {
+        in_use: false,
+        size: 16.0f32,
+        from_file: false,
+        path: "",
+        ttf: .None,
+    }
+}
+
+pub fn CellFontRuntime.new() -> CellFontRuntime {
+    let fonts = Vec.with_capacity<FontSlot>(CELL_FONT_MAX_OPENED)
+    for _i in 0u64..CELL_FONT_MAX_OPENED {
+        fonts.push(empty_font_slot())
+    }
+    let renderers = Vec.with_capacity<bool>(CELL_FONT_MAX_RENDERERS)
+    for _i in 0u64..CELL_FONT_MAX_RENDERERS {
+        renderers.push(false)
+    }
+    let ft_fonts = Vec.with_capacity<FtFontSlot>(CELL_FONTFT_MAX_OPENED)
+    for _i in 0u64..CELL_FONTFT_MAX_OPENED {
+        ft_fonts.push(empty_ft_slot())
+    }
+    CellFontRuntime {
+        initialized: false,
+        ft_lib_initialized: false,
+        ft_revision: 0u32,
+        open_mode: CELL_FONT_OPEN_MODE_DEFAULT,
+        fonts,
+        renderers,
+        ft_initialized: false,
+        ft_fonts,
+        freetype_initialized: false,
+        freetype_lib: 0u32,
+    }
+}
+
+priv fn alloc_font_slot(mut rt: CellFontRuntime) -> Option<u64> {
+    for i in 0u64..rt.fonts.len() {
+        if !rt.fonts[i].in_use {
+            let slot = FontSlot {
+                in_use: true,
+                font_type: 0u32,
+                scale_x: 16.0f32,
+                scale_y: 16.0f32,
+                dpi_x: 72u32,
+                dpi_y: 72u32,
+                effect_weight: 0.0f32,
+                effect_slant: 0.0f32,
+                renderer: CELL_FONT_RENDERER_NONE,
+                unique_id: 0i32,
+                ttf: .None,
+            }
+            let _ = std.mem.replace(mut rt.fonts[i], move slot)
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_font_handle(rt: CellFontRuntime, vm: ps3_vm.GuestVm, font_ea: u32) -> Option<u64> {
+    if font_ea == 0u32 { return .None }
+    let h = vm.read_u32(font_ea + FONT_O_HANDLE).to_u64()
+    if h >= rt.fonts.len() { return .None }
+    if !rt.fonts[h].in_use { return .None }
+    .Some(h)
+}
+
+@overflow(wrap)
+priv fn store_guest_font(mut vm: ps3_vm.GuestVm, font_ea: u32, handle: u32, font_type: u32, sx: f32, sy: f32) {
+    if font_ea == 0u32 { return }
+    vm.write_u32(font_ea + FONT_O_HANDLE, handle)
+    vm.write_u32(font_ea + FONT_O_TYPE, font_type)
+    vm.write_f32(font_ea + FONT_O_SCALEX, sx)
+    vm.write_f32(font_ea + FONT_O_SCALEY, sy)
+}
+
+@overflow(wrap)
+priv fn store_guest_metrics(mut vm: ps3_vm.GuestVm, ea: u32, m: CellFontGlyphMetrics) {
+    if ea == 0u32 { return }
+    vm.write_f32(ea + 0u32, m.width)
+    vm.write_f32(ea + 4u32, m.height)
+    vm.write_f32(ea + 8u32, m.h_bearing_x)
+    vm.write_f32(ea + 12u32, m.h_bearing_y)
+    vm.write_f32(ea + 16u32, m.h_advance)
+    vm.write_f32(ea + 20u32, m.v_bearing_x)
+    vm.write_f32(ea + 24u32, m.v_bearing_y)
+    vm.write_f32(ea + 28u32, m.v_advance)
+}
+
+@overflow(wrap)
+priv fn store_guest_image(mut vm: ps3_vm.GuestVm, ea: u32, width_byte: i32, pixel_size_byte: i32, w: i32, h: i32) {
+    if ea == 0u32 { return }
+    vm.write_u32(ea + IMG_O_BUFFER, 0u32)
+    vm.write_u32(ea + IMG_O_WIDTHBYTE, width_byte.to_u32())
+    vm.write_u32(ea + IMG_O_PIXELSIZE, pixel_size_byte.to_u32())
+    vm.write_u32(ea + IMG_O_WIDTH, w.to_u32())
+    vm.write_u32(ea + IMG_O_HEIGHT, h.to_u32())
+}
+
+// ============================================================================
+// cellFont API
+// ============================================================================
+
+pub fn CellFontRuntime.cell_font_init(mut rt: CellFontRuntime, _config_ea: u32) -> i32 {
+    if rt.initialized {
+        return CELL_FONT_ERROR_ALREADY_INITIALIZED
+    }
+    for i in 0u64..rt.fonts.len() {
+        let _ = std.mem.replace(mut rt.fonts[i], empty_font_slot())
+    }
+    for i in 0u64..rt.renderers.len() {
+        rt.renderers[i] = false
+    }
+    rt.initialized = true
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_end(mut rt: CellFontRuntime) -> i32 {
+    if !rt.initialized {
+        return CELL_FONT_ERROR_UNINITIALIZED
+    }
+    for i in 0u64..rt.fonts.len() {
+        let _ = std.mem.replace(mut rt.fonts[i], empty_font_slot())
+    }
+    for i in 0u64..rt.renderers.len() {
+        rt.renderers[i] = false
+    }
+    rt.initialized = false
+    rt.ft_lib_initialized = false
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_init_library_freetype_with_revision(
+    mut rt: CellFontRuntime,
+    revision: u32,
+    _config_ea: u32,
+    mut vm: ps3_vm.GuestVm,
+    lib_out_ea: u32,
+) -> i32 {
+    if lib_out_ea == 0u32 {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    if !rt.initialized {
+        let rc = rt.cell_font_init(0u32)
+        if rc != ps3_core.CELL_OK {
+            return rc
+        }
+    }
+    rt.ft_lib_initialized = true
+    rt.ft_revision = revision
+    vm.write_u32(lib_out_ea, 1u32)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_open_font_bytes(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    data: [u8],
+    sub_num: u32,
+    unique_id: i32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if font_ea == 0u32 || data.len() == 0u64 { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    let .Some(idx) = alloc_font_slot(mut rt) else {
+        return CELL_FONT_ERROR_ALLOCATION_FAILED
+    }
+    let parsed = TtfFont.parse(data, sub_num)
+    rt.fonts[idx].ttf = move parsed
+    rt.fonts[idx].unique_id = unique_id
+    rt.fonts[idx].font_type = 0u32
+    rt.fonts[idx].scale_x = 16.0f32
+    rt.fonts[idx].scale_y = 16.0f32
+    store_guest_font(mut vm, font_ea, idx.to_u32(), 0u32, 16.0f32, 16.0f32)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_open_font_memory(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    data_ea: u32,
+    data_size: u32,
+    sub_num: u32,
+    unique_id: i32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if font_ea == 0u32 || data_ea == 0u32 || data_size == 0u32 {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let raw = vm.read_bytes(data_ea, data_size.to_u64())
+    rt.cell_font_open_font_bytes(mut vm, font_ea, raw.view_of(), sub_num, unique_id)
+}
+
+pub fn CellFontRuntime.cell_font_open_font_file(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    path_ea: u32,
+    sub_num: u32,
+    unique_id: i32,
+) -> i32 needs { std.sys.Fs } {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if font_ea == 0u32 || path_ea == 0u32 {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let path = vm.read_cstr(path_ea, 512u64)
+    if path.len() == 0u64 {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let .Ok(bytes) = try std.sys.Fs.read(path) else {
+        return CELL_FONT_ERROR_OPEN_FAILED
+    }
+    rt.cell_font_open_font_bytes(mut vm, font_ea, bytes.view_of(), sub_num, unique_id)
+}
+
+pub fn CellFontRuntime.cell_font_open_fontset(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _lib: u32,
+    font_type_ea: u32,
+    font_ea: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if font_ea == 0u32 { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    let want_type: u32 = if font_type_ea != 0u32 { vm.read_u32(font_type_ea) } else { 0u32 }
+    let .Some(idx) = alloc_font_slot(mut rt) else {
+        return CELL_FONT_ERROR_ALLOCATION_FAILED
+    }
+    // Uses built-in 8x16 bitmap font fallback so PS3 titles always get readable glyphs.
+    rt.fonts[idx].font_type = want_type
+    rt.fonts[idx].scale_x = 16.0f32
+    rt.fonts[idx].scale_y = 16.0f32
+    store_guest_font(mut vm, font_ea, idx.to_u32(), want_type, 16.0f32, 16.0f32)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_close_font(mut rt: CellFontRuntime, vm: ps3_vm.GuestVm, font_ea: u32) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let _ = std.mem.replace(mut rt.fonts[idx], empty_font_slot())
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_set_font_open_mode(mut rt: CellFontRuntime, open_mode: u32) -> i32 {
+    rt.open_mode = open_mode
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_create_renderer(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    _lib: u32,
+    renderer_ea: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if renderer_ea == 0u32 { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    for i in 0u64..rt.renderers.len() {
+        if !rt.renderers[i] {
+            rt.renderers[i] = true
+            vm.write_u32(renderer_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_FONT_ERROR_ALLOCATION_FAILED
+}
+
+pub fn CellFontRuntime.cell_font_destroy_renderer(mut rt: CellFontRuntime, renderer: u32) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if renderer.to_u64() >= rt.renderers.len() { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    rt.renderers[renderer.to_u64()] = false
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_bind_renderer(
+    mut rt: CellFontRuntime,
+    vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    renderer: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    if renderer.to_u64() >= rt.renderers.len() || !rt.renderers[renderer.to_u64()] {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    if rt.fonts[idx].renderer != CELL_FONT_RENDERER_NONE {
+        return CELL_FONT_ERROR_RENDERER_ALREADY_BIND
+    }
+    rt.fonts[idx].renderer = renderer
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_unbind_renderer(mut rt: CellFontRuntime, vm: ps3_vm.GuestVm, font_ea: u32) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    rt.fonts[idx].renderer = CELL_FONT_RENDERER_NONE
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_set_scale_pixel(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    w: f32,
+    h: f32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    rt.fonts[idx].scale_x = w
+    rt.fonts[idx].scale_y = h
+    vm.write_f32(font_ea + FONT_O_SCALEX, w)
+    vm.write_f32(font_ea + FONT_O_SCALEY, h)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_set_resolution_dpi(
+    mut rt: CellFontRuntime,
+    vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    h_dpi: u32,
+    v_dpi: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    rt.fonts[idx].dpi_x = if h_dpi == 0u32 { 72u32 } else { h_dpi }
+    rt.fonts[idx].dpi_y = if v_dpi == 0u32 { 72u32 } else { v_dpi }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_set_scale_point(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    w_pt: f32,
+    h_pt: f32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let px_w = w_pt * rt.fonts[idx].dpi_x.to_f32() / 72.0f32
+    let px_h = h_pt * rt.fonts[idx].dpi_y.to_f32() / 72.0f32
+    rt.cell_font_set_scale_pixel(mut vm, font_ea, px_w, px_h)
+}
+
+pub fn CellFontRuntime.cell_font_set_effect_weight(
+    mut rt: CellFontRuntime,
+    vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    weight: f32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    rt.fonts[idx].effect_weight = weight
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_set_effect_slant(
+    mut rt: CellFontRuntime,
+    vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    slant: f32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    rt.fonts[idx].effect_slant = slant
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_setup_render_scale_pixel(
+    mut rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    w: f32,
+    h: f32,
+) -> i32 {
+    rt.cell_font_set_scale_pixel(mut vm, font_ea, w, h)
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_render_surface_init(
+    mut vm: ps3_vm.GuestVm,
+    surface_ea: u32,
+    buffer_ea: u32,
+    width_byte: i32,
+    pixel_size_byte: i32,
+    width: i32,
+    height: i32,
+) -> i32 {
+    if surface_ea == 0u32 || width < 0i32 || height < 0i32 || width_byte < 0i32 || pixel_size_byte <= 0i32 {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    vm.write_u32(surface_ea + SURF_O_BUFFER, buffer_ea)
+    vm.write_u32(surface_ea + SURF_O_WIDTHBYTE, width_byte.to_u32())
+    vm.write_u32(surface_ea + SURF_O_PIXELSIZE, pixel_size_byte.to_u32())
+    vm.write_u32(surface_ea + SURF_O_WIDTH, width.to_u32())
+    vm.write_u32(surface_ea + SURF_O_HEIGHT, height.to_u32())
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_get_horizontal_layout(
+    rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    layout_ea: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if layout_ea == 0u32 { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let sx = rt.fonts[idx].scale_y
+    if rt.fonts[idx].ttf is .Some(ttf) {
+        let scale = ttf.scale_for_pixel_height(sx)
+        let vmtr = ttf.get_vmetrics()
+        vm.write_f32(layout_ea + LAY_O_BASELINEY, vmtr.ascent.to_f32() * scale)
+        vm.write_f32(layout_ea + LAY_O_LINEHEIGHT, (vmtr.ascent - vmtr.descent + vmtr.line_gap).to_f32() * scale)
+        vm.write_f32(layout_ea + LAY_O_EFFECTHEIGHT, (vmtr.ascent - vmtr.descent).to_f32() * scale)
+        return ps3_core.CELL_OK
+    }
+    // Fallback 8x16 bitmap font layout
+    let h = if sx <= 0.0f32 { 16.0f32 } else { sx }
+    vm.write_f32(layout_ea + LAY_O_BASELINEY, h * 0.75f32)
+    vm.write_f32(layout_ea + LAY_O_LINEHEIGHT, h * 1.2f32)
+    vm.write_f32(layout_ea + LAY_O_EFFECTHEIGHT, h)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_get_vertical_layout(
+    rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    layout_ea: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if layout_ea == 0u32 { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let sw = if rt.fonts[idx].scale_x <= 0.0f32 { 16.0f32 } else { rt.fonts[idx].scale_x }
+    if rt.fonts[idx].ttf is .Some(ttf) {
+        let scale = ttf.scale_for_pixel_height(rt.fonts[idx].scale_y)
+        let vmtr = ttf.get_vmetrics()
+        let line_w = (vmtr.ascent - vmtr.descent + vmtr.line_gap).to_f32() * scale
+        vm.write_f32(layout_ea + LAY_O_BASELINEY, sw * 0.5f32)
+        vm.write_f32(layout_ea + LAY_O_LINEHEIGHT, line_w)
+        vm.write_f32(layout_ea + LAY_O_EFFECTHEIGHT, sw)
+        return ps3_core.CELL_OK
+    }
+    vm.write_f32(layout_ea + LAY_O_BASELINEY, sw * 0.5f32)
+    vm.write_f32(layout_ea + LAY_O_LINEHEIGHT, sw * 1.2f32)
+    vm.write_f32(layout_ea + LAY_O_EFFECTHEIGHT, sw)
+    ps3_core.CELL_OK
+}
+
+priv fn compute_glyph_metrics_slot(slot: FontSlot, code: u32) -> CellFontGlyphMetrics {
+    let sx_px = if slot.scale_x <= 0.0f32 { 16.0f32 } else { slot.scale_x }
+    let sy_px = if slot.scale_y <= 0.0f32 { 16.0f32 } else { slot.scale_y }
+
+    if slot.ttf is .Some(ttf) {
+        let sy = ttf.scale_for_pixel_height(sy_px)
+        let sx = sy * (sx_px / sy_px)
+        let gid = ttf.find_glyph_index(code)
+        if gid != 0u32 {
+            let hm = ttf.get_glyph_hmetrics(gid)
+            let bx = ttf.get_glyph_bitmap_box(gid, sx, sy)
+            let bw = (bx.x1 - bx.x0).to_f32()
+            let bh = (bx.y1 - bx.y0).to_f32()
+            return CellFontGlyphMetrics {
+                width: bw,
+                height: bh,
+                h_bearing_x: hm.left_side_bearing.to_f32() * sx,
+                h_bearing_y: (-bx.y0).to_f32(),
+                h_advance: hm.advance_width.to_f32() * sx,
+                v_bearing_x: -bw * 0.5f32,
+                v_bearing_y: 0.0f32,
+                v_advance: bh,
+            }
+        }
+        // Codepoint not in TTF cmap -> fall through to built-in bitmap font if ASCII/arrow
+        if !bitmap_has_glyph(code) {
+            return CellFontGlyphMetrics {
+                width: 0.0f32,
+                height: 0.0f32,
+                h_bearing_x: 0.0f32,
+                h_bearing_y: 0.0f32,
+                h_advance: sx_px * 0.5f32,
+                v_bearing_x: 0.0f32,
+                v_bearing_y: 0.0f32,
+                v_advance: sy_px,
+            }
+        }
+    }
+
+    // Built-in 8x16 fallback bitmap font metrics
+    let gw = std.f32.max(1.0f32, std.f32.round(sx_px * 0.5625f32))
+    let gh = std.f32.max(1.0f32, std.f32.round(sy_px))
+    if code == 0x20u32 {
+        return CellFontGlyphMetrics {
+            width: 0.0f32,
+            height: 0.0f32,
+            h_bearing_x: 0.0f32,
+            h_bearing_y: 0.0f32,
+            h_advance: gw,
+            v_bearing_x: 0.0f32,
+            v_bearing_y: 0.0f32,
+            v_advance: gh,
+        }
+    }
+    let (_, by0, _, _) = bitmap_glyph_bounds(code)
+    let bearing_y = ((BITMAP_FONT_BASELINE - by0).to_f32() / 16.0f32) * gh
+    CellFontGlyphMetrics {
+        width: gw,
+        height: gh,
+        h_bearing_x: 0.0f32,
+        h_bearing_y: bearing_y,
+        h_advance: gw,
+        v_bearing_x: -gw * 0.5f32,
+        v_bearing_y: 0.0f32,
+        v_advance: gh,
+    }
+}
+
+pub fn CellFontRuntime.cell_font_get_char_glyph_metrics(
+    rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    code: u32,
+    metrics_ea: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if metrics_ea == 0u32 { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let m = compute_glyph_metrics_slot(rt.fonts[idx], code)
+    store_guest_metrics(mut vm, metrics_ea, m)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_get_char_glyph_metrics_vertical(
+    rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    code: u32,
+    metrics_ea: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    if metrics_ea == 0u32 { return CELL_FONT_ERROR_INVALID_PARAMETER }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let h = compute_glyph_metrics_slot(rt.fonts[idx], code)
+    let v = CellFontGlyphMetrics {
+        width: h.width,
+        height: h.height,
+        h_bearing_x: h.v_bearing_x,
+        h_bearing_y: h.v_bearing_y,
+        h_advance: h.v_advance,
+        v_bearing_x: h.h_bearing_x,
+        v_bearing_y: h.h_bearing_y,
+        v_advance: h.h_advance,
+    }
+    store_guest_metrics(mut vm, metrics_ea, v)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+priv fn blit_alpha_bitmap_to_vm(
+    mut vm: ps3_vm.GuestVm,
+    surf_ea: u32,
+    dx: i32,
+    dy: i32,
+    bmp: [u8],
+    bw: i32,
+    bh: i32,
+) {
+    if surf_ea == 0u32 { return }
+    let buf_ea = vm.read_u32(surf_ea + SURF_O_BUFFER)
+    if buf_ea == 0u32 { return }
+    let width_byte = vm.read_u32(surf_ea + SURF_O_WIDTHBYTE).to_i32()
+    let pixel_size = vm.read_u32(surf_ea + SURF_O_PIXELSIZE).to_i32()
+    let surf_w = vm.read_u32(surf_ea + SURF_O_WIDTH).to_i32()
+    let surf_h = vm.read_u32(surf_ea + SURF_O_HEIGHT).to_i32()
+    if width_byte <= 0i32 || pixel_size <= 0i32 || surf_w <= 0i32 || surf_h <= 0i32 { return }
+
+    for row in 0i32..bh {
+        let sy = dy + row
+        if sy < 0i32 || sy >= surf_h { continue }
+        for col in 0i32..bw {
+            let sx = dx + col
+            if sx < 0i32 || sx >= surf_w { continue }
+            let alpha = bmp[row.to_u64() * bw.to_u64() + col.to_u64()]
+            if alpha > 0u8 {
+                let off = (sy * width_byte + sx * pixel_size).to_u32()
+                let prev = vm.read_u8(buf_ea + off)
+                let out_a = if alpha > prev { alpha } else { prev }
+                vm.write_u8(buf_ea + off, out_a)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_render_char_glyph_image(
+    rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    code: u32,
+    surface_ea: u32,
+    x: f32,
+    y: f32,
+    metrics_ea: u32,
+    image_ea: u32,
+) -> i32 {
+    if !rt.initialized { return CELL_FONT_ERROR_UNINITIALIZED }
+    let .Some(idx) = read_font_handle(rt, vm, font_ea) else {
+        return CELL_FONT_ERROR_INVALID_PARAMETER
+    }
+    let m = compute_glyph_metrics_slot(rt.fonts[idx], code)
+    if metrics_ea != 0u32 {
+        store_guest_metrics(mut vm, metrics_ea, m)
+    }
+
+    let sx_px = if rt.fonts[idx].scale_x <= 0.0f32 { 16.0f32 } else { rt.fonts[idx].scale_x }
+    let sy_px = if rt.fonts[idx].scale_y <= 0.0f32 { 16.0f32 } else { rt.fonts[idx].scale_y }
+    let weight = rt.fonts[idx].effect_weight
+    let slant = rt.fonts[idx].effect_slant
+
+    // Try TTF backend first if loaded and codepoint is mapped
+    if rt.fonts[idx].ttf is .Some(ttf) {
+        let gid = ttf.find_glyph_index(code)
+        if gid != 0u32 {
+            let sy = ttf.scale_for_pixel_height(sy_px)
+            let sx = sy * (sx_px / sy_px)
+            let bmp = ttf.rasterize_glyph(gid, sx, sy, slant, weight)
+            let dx = (x + m.h_bearing_x).to_i32()
+            let dy = (y - m.h_bearing_y).to_i32()
+            if bmp.width > 0i32 && bmp.height > 0i32 {
+                blit_alpha_bitmap_to_vm(mut vm, surface_ea, dx, dy, bmp.pixels.view_of(), bmp.width, bmp.height)
+            }
+            if image_ea != 0u32 {
+                store_guest_image(mut vm, image_ea, bmp.width, 1i32, bmp.width, bmp.height)
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+
+    // Fallback: built-in 8x16 anti-aliased bitmap font
+    if code == 0x20u32 {
+        if image_ea != 0u32 {
+            store_guest_image(mut vm, image_ea, 0i32, 1i32, 0i32, 0i32)
+        }
+        return ps3_core.CELL_OK
+    }
+    let bw = m.width.to_i32()
+    let bh = m.height.to_i32()
+    if bw > 0i32 && bh > 0i32 {
+        let bmp = bitmap_render_scaled(code, bw, bh, weight, slant)
+        let dx = (x + m.h_bearing_x).to_i32()
+        let dy = (y - (BITMAP_FONT_BASELINE.to_f32() / 16.0f32) * bh.to_f32()).to_i32()
+        blit_alpha_bitmap_to_vm(mut vm, surface_ea, dx, dy, bmp.view_of(), bw, bh)
+    }
+    if image_ea != 0u32 {
+        store_guest_image(mut vm, image_ea, bw, 1i32, bw, bh)
+    }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellFontFT API
+// ============================================================================
+
+@overflow(wrap)
+priv fn store_ft_font(mut vm: ps3_vm.GuestVm, font_ea: u32, handle: u32, ftype: u32, scale: f32) {
+    if font_ea == 0u32 { return }
+    let o: u32 = 0u32
+    while o < FT_FONT_GUEST_SIZE {
+        vm.write_u32(font_ea + o, 0u32)
+        o = o + 4u32
+    }
+    vm.write_u32(font_ea + FT_O_HANDLE, handle)
+    vm.write_u32(font_ea + FT_O_TYPE, ftype)
+    vm.write_f32(font_ea + FT_O_SCALE, scale)
+}
+
+pub fn CellFontRuntime.cell_font_ft_init(
+    mut rt: CellFontRuntime,
+    _config_ea: u32,
+    mut vm: ps3_vm.GuestVm,
+    lib_ea: u32,
+) -> i32 {
+    if rt.ft_initialized {
+        return CELL_FONTFT_ERROR_ALREADY_INITIALIZED
+    }
+    for i in 0u64..rt.ft_fonts.len() {
+        let _ = std.mem.replace(mut rt.ft_fonts[i], empty_ft_slot())
+    }
+    rt.ft_initialized = true
+    if lib_ea != 0u32 {
+        vm.write_u32(lib_ea, 1u32)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_ft_end(mut rt: CellFontRuntime, _lib: u32) -> i32 {
+    for i in 0u64..rt.ft_fonts.len() {
+        let _ = std.mem.replace(mut rt.ft_fonts[i], empty_ft_slot())
+    }
+    rt.ft_initialized = false
+    ps3_core.CELL_OK
+}
+
+priv fn alloc_ft_slot(mut rt: CellFontRuntime) -> Option<u64> {
+    for i in 0u64..rt.ft_fonts.len() {
+        if !rt.ft_fonts[i].in_use {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn CellFontRuntime.cell_font_ft_open_font_file(
+    mut rt: CellFontRuntime,
+    _lib: u32,
+    mut vm: ps3_vm.GuestVm,
+    path_ea: u32,
+    index: u32,
+    font_ea: u32,
+) -> i32 needs { std.sys.Fs } {
+    if !rt.ft_initialized { return CELL_FONTFT_ERROR_NOT_INITIALIZED }
+    if path_ea == 0u32 || font_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    let path = vm.read_cstr(path_ea, 256u64)
+    let .Some(slot) = alloc_ft_slot(mut rt) else {
+        return CELL_FONTFT_ERROR_OUT_OF_MEMORY
+    }
+    let parsed: Option<TtfFont> = .None
+    if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+        parsed = TtfFont.parse(bytes.view_of(), index)
+    }
+    let _ = std.mem.replace(mut rt.ft_fonts[slot], FtFontSlot {
+        in_use: true,
+        size: 16.0f32,
+        from_file: true,
+        path,
+        ttf: move parsed,
+    })
+    store_ft_font(mut vm, font_ea, slot.to_u32(), 1u32, 1.0f32)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_font_ft_open_font_memory(
+    mut rt: CellFontRuntime,
+    _lib: u32,
+    mut vm: ps3_vm.GuestVm,
+    data_ea: u32,
+    data_size: u32,
+    index: u32,
+    font_ea: u32,
+) -> i32 {
+    if !rt.ft_initialized { return CELL_FONTFT_ERROR_NOT_INITIALIZED }
+    if data_ea == 0u32 || font_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    let .Some(slot) = alloc_ft_slot(mut rt) else {
+        return CELL_FONTFT_ERROR_OUT_OF_MEMORY
+    }
+    let raw = vm.read_bytes(data_ea, data_size.to_u64())
+    let parsed = TtfFont.parse(raw.view_of(), index)
+    let _ = std.mem.replace(mut rt.ft_fonts[slot], FtFontSlot {
+        in_use: true,
+        size: 16.0f32,
+        from_file: false,
+        path: "",
+        ttf: move parsed,
+    })
+    store_ft_font(mut vm, font_ea, slot.to_u32(), 2u32, 1.0f32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_ft_close_font(mut rt: CellFontRuntime, mut vm: ps3_vm.GuestVm, font_ea: u32) -> i32 {
+    if font_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    if !rt.ft_initialized { return CELL_FONTFT_ERROR_NOT_INITIALIZED }
+    let h = vm.read_u32(font_ea + FT_O_HANDLE).to_u64()
+    if h >= rt.ft_fonts.len() || !rt.ft_fonts[h].in_use {
+        return CELL_FONTFT_ERROR_INVALID_ARGUMENT
+    }
+    let _ = std.mem.replace(mut rt.ft_fonts[h], empty_ft_slot())
+    let o: u32 = 0u32
+    while o < FT_FONT_GUEST_SIZE {
+        vm.write_u32(font_ea + o, 0u32)
+        o = o + 4u32
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_ft_set_font_size(mut rt: CellFontRuntime, mut vm: ps3_vm.GuestVm, font_ea: u32, size: f32) -> i32 {
+    if font_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    if !rt.ft_initialized { return CELL_FONTFT_ERROR_NOT_INITIALIZED }
+    let h = vm.read_u32(font_ea + FT_O_HANDLE).to_u64()
+    if h >= rt.ft_fonts.len() || !rt.ft_fonts[h].in_use {
+        return CELL_FONTFT_ERROR_INVALID_ARGUMENT
+    }
+    rt.ft_fonts[h].size = size
+    vm.write_f32(font_ea + FT_O_SCALE, size / 16.0f32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_ft_get_font_metrics(rt: CellFontRuntime, mut vm: ps3_vm.GuestVm, font_ea: u32, metrics_ea: u32) -> i32 {
+    if font_ea == 0u32 || metrics_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    if !rt.ft_initialized { return CELL_FONTFT_ERROR_NOT_INITIALIZED }
+    let h = vm.read_u32(font_ea + FT_O_HANDLE).to_u64()
+    if h >= rt.ft_fonts.len() || !rt.ft_fonts[h].in_use {
+        return CELL_FONTFT_ERROR_INVALID_ARGUMENT
+    }
+    let size = rt.ft_fonts[h].size
+    if rt.ft_fonts[h].ttf is .Some(ttf) {
+        let s = ttf.scale_for_pixel_height(size)
+        let vmtr = ttf.get_vmetrics()
+        vm.write_f32(metrics_ea + 0u32, vmtr.ascent.to_f32() * s)
+        vm.write_f32(metrics_ea + 4u32, vmtr.descent.to_f32() * s)
+        vm.write_f32(metrics_ea + 8u32, (vmtr.ascent - vmtr.descent + vmtr.line_gap).to_f32() * s)
+        vm.write_f32(metrics_ea + 12u32, size * 0.6f32)
+        return ps3_core.CELL_OK
+    }
+    vm.write_f32(metrics_ea + 0u32, size * 0.8f32)
+    vm.write_f32(metrics_ea + 4u32, size * -0.2f32)
+    vm.write_f32(metrics_ea + 8u32, size * 1.2f32)
+    vm.write_f32(metrics_ea + 12u32, size * 0.6f32)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_ft_get_glyph_metrics(rt: CellFontRuntime, mut vm: ps3_vm.GuestVm, font_ea: u32, char_code: u32, metrics_ea: u32) -> i32 {
+    if font_ea == 0u32 || metrics_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    if !rt.ft_initialized { return CELL_FONTFT_ERROR_NOT_INITIALIZED }
+    let h = vm.read_u32(font_ea + FT_O_HANDLE).to_u64()
+    if h >= rt.ft_fonts.len() || !rt.ft_fonts[h].in_use {
+        return CELL_FONTFT_ERROR_INVALID_ARGUMENT
+    }
+    let size = rt.ft_fonts[h].size
+    if rt.ft_fonts[h].ttf is .Some(ttf) {
+        let s = ttf.scale_for_pixel_height(size)
+        let gid = ttf.find_glyph_index(char_code)
+        if gid != 0u32 {
+            let hm = ttf.get_glyph_hmetrics(gid)
+            let bx = ttf.get_glyph_bitmap_box(gid, s, s)
+            let bw = (bx.x1 - bx.x0).to_f32()
+            let bh = (bx.y1 - bx.y0).to_f32()
+            store_guest_metrics(mut vm, metrics_ea, CellFontGlyphMetrics {
+                width: bw,
+                height: bh,
+                h_bearing_x: hm.left_side_bearing.to_f32() * s,
+                h_bearing_y: (-bx.y0).to_f32(),
+                h_advance: hm.advance_width.to_f32() * s,
+                v_bearing_x: -bw * 0.5f32,
+                v_bearing_y: 0.0f32,
+                v_advance: size * 1.2f32,
+            })
+            return ps3_core.CELL_OK
+        }
+    }
+    store_guest_metrics(mut vm, metrics_ea, CellFontGlyphMetrics {
+        width: size * 0.5f32,
+        height: size * 0.8f32,
+        h_bearing_x: 0.0f32,
+        h_bearing_y: size * 0.8f32,
+        h_advance: size * 0.6f32,
+        v_bearing_x: size * -0.25f32,
+        v_bearing_y: size * 0.1f32,
+        v_advance: size * 1.2f32,
+    })
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_ft_render_glyph(rt: CellFontRuntime, mut vm: ps3_vm.GuestVm, font_ea: u32, char_code: u32, image_ea: u32) -> i32 {
+    if font_ea == 0u32 || image_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    if !rt.ft_initialized { return CELL_FONTFT_ERROR_NOT_INITIALIZED }
+    let h = vm.read_u32(font_ea + FT_O_HANDLE).to_u64()
+    if h >= rt.ft_fonts.len() || !rt.ft_fonts[h].in_use {
+        return CELL_FONTFT_ERROR_INVALID_ARGUMENT
+    }
+    let size = rt.ft_fonts[h].size
+    let buf_ea = vm.read_u32(image_ea + FTIMG_O_BUFFER)
+
+    if rt.ft_fonts[h].ttf is .Some(ttf) {
+        let gid = ttf.find_glyph_index(char_code)
+        if gid != 0u32 {
+            let s = ttf.scale_for_pixel_height(size)
+            let bmp = ttf.rasterize_glyph(gid, s, s, 0.0f32, 0.0f32)
+            let w = if bmp.width < 1i32 { 1u32 } else { bmp.width.to_u32() }
+            let hh = if bmp.height < 1i32 { 1u32 } else { bmp.height.to_u32() }
+            vm.write_u32(image_ea + FTIMG_O_WIDTH, w)
+            vm.write_u32(image_ea + FTIMG_O_HEIGHT, hh)
+            vm.write_u32(image_ea + FTIMG_O_PITCH, w)
+            vm.write_u32(image_ea + FTIMG_O_FORMAT, 0u32)
+            if buf_ea != 0u32 && bmp.pixels.len() > 0u64 {
+                vm.write_bytes(buf_ea, bmp.pixels.view_of())
+            }
+            return ps3_core.CELL_OK
+        }
+    }
+
+    let w = std.f32.max(1.0f32, size * 0.5625f32).to_i32()
+    let hh = std.f32.max(1.0f32, size).to_i32()
+    let bmp = bitmap_render_scaled(char_code, w, hh, 0.0f32, 0.0f32)
+    vm.write_u32(image_ea + FTIMG_O_WIDTH, w.to_u32())
+    vm.write_u32(image_ea + FTIMG_O_HEIGHT, hh.to_u32())
+    vm.write_u32(image_ea + FTIMG_O_PITCH, w.to_u32())
+    vm.write_u32(image_ea + FTIMG_O_FORMAT, 0u32)
+    if buf_ea != 0u32 {
+        vm.write_bytes(buf_ea, bmp.view_of())
+    }
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_ft_get_char_glyph_code(
+    rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    char_code: u32,
+    glyph_code_ea: u32,
+) -> i32 {
+    if glyph_code_ea == 0u32 { return CELL_FONTFT_ERROR_INVALID_ARGUMENT }
+    if font_ea != 0u32 && rt.ft_initialized {
+        let h = vm.read_u32(font_ea + FT_O_HANDLE).to_u64()
+        if h < rt.ft_fonts.len() && rt.ft_fonts[h].in_use {
+            if rt.ft_fonts[h].ttf is .Some(ttf) {
+                vm.write_u32(glyph_code_ea, ttf.find_glyph_index(char_code))
+                return ps3_core.CELL_OK
+            }
+        }
+    }
+    vm.write_u32(glyph_code_ea, char_code)
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_font_ft_get_kerning(
+    rt: CellFontRuntime,
+    mut vm: ps3_vm.GuestVm,
+    font_ea: u32,
+    left_char: u32,
+    right_char: u32,
+    kern_x_ea: u32,
+    kern_y_ea: u32,
+) -> i32 {
+    let kx: f32 = 0.0f32
+    if font_ea != 0u32 && rt.ft_initialized {
+        let h = vm.read_u32(font_ea + FT_O_HANDLE).to_u64()
+        if h < rt.ft_fonts.len() && rt.ft_fonts[h].in_use {
+            if rt.ft_fonts[h].ttf is .Some(ttf) {
+                let s = ttf.scale_for_pixel_height(rt.ft_fonts[h].size)
+                let g1 = ttf.find_glyph_index(left_char)
+                let g2 = ttf.find_glyph_index(right_char)
+                kx = ttf.get_glyph_kern_advance(g1, g2).to_f32() * s
+            }
+        }
+    }
+    if kern_x_ea != 0u32 { vm.write_f32(kern_x_ea, kx) }
+    if kern_y_ea != 0u32 { vm.write_f32(kern_y_ea, 0.0f32) }
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// cellFreeType API (reports FreeType 2.4.12 matching PS3 firmware 4.x)
+// ============================================================================
+
+pub fn CellFontRuntime.cell_freetype_init(
+    mut rt: CellFontRuntime,
+    _config_ea: u32,
+    mut vm: ps3_vm.GuestVm,
+    lib_ea: u32,
+) -> i32 {
+    if rt.freetype_initialized {
+        return CELL_FREETYPE_ERROR_ALREADY_INITIALIZED
+    }
+    rt.freetype_initialized = true
+    rt.freetype_lib = 1u32
+    if lib_ea != 0u32 {
+        vm.write_u32(lib_ea, rt.freetype_lib)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_freetype_end(mut rt: CellFontRuntime, _lib: u32) -> i32 {
+    rt.freetype_initialized = false
+    rt.freetype_lib = 0u32
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellFontRuntime.cell_freetype_get_version(_rt: CellFontRuntime, mut vm: ps3_vm.GuestVm, version_ea: u32) -> i32 {
+    if version_ea == 0u32 { return CELL_FREETYPE_ERROR_INVALID_ARGUMENT }
+    vm.write_u32(version_ea + 0u32, 2u32)
+    vm.write_u32(version_ea + 4u32, 4u32)
+    vm.write_u32(version_ea + 8u32, 12u32)
+    ps3_core.CELL_OK
+}
+
+pub fn CellFontRuntime.cell_freetype_get_library(rt: CellFontRuntime, mut vm: ps3_vm.GuestVm, lib_ea: u32) -> i32 {
+    if lib_ea == 0u32 { return CELL_FREETYPE_ERROR_INVALID_ARGUMENT }
+    if !rt.freetype_initialized { return CELL_FREETYPE_ERROR_NOT_INITIALIZED }
+    vm.write_u32(lib_ea, rt.freetype_lib)
+    ps3_core.CELL_OK
+}

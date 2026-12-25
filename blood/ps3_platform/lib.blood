@@ -1,0 +1,175 @@
+namespace ps3_platform
+
+// ============================================================================
+// PS3 Host / Platform / Diagnostic Runtime Layer (Pure Blood, zero C shims)
+// Ports: runtime/platform/*, runtime/host/*, runtime/diag/*,
+//        include/ps3emu/{yz_runtime_config,hz_stats,milestone,yz_frontier_trace}.h
+// ============================================================================
+
+pub const PLATFORM_VERSION: str = "0.1.0"
+
+// Host PPU thread stack sizing (ported from runtime/host/host_posix.c)
+pub const HOST_STACK_FLOOR_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const HOST_STACK_DEFAULT_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+
+// Host GCM / RSX bridge default layout constants (ported from host_posix.c / host_main.c)
+pub const HOST_DEFAULT_IO_ADDR: u32 = 0x00100000u32
+pub const HOST_DEFAULT_IO_SIZE: u32 = 0x00200000u32
+pub const HOST_DEFAULT_CMD_SIZE: u32 = 0x00010000u32
+pub const HOST_DEFAULT_HEAP_BASE: u32 = 0x00400000u32
+pub const HOST_GCM_CTRL_OFFSET: u32 = 0x2000u32
+pub const HOST_DEFAULT_SCREEN_W: u32 = 1280u32
+pub const HOST_DEFAULT_SCREEN_H: u32 = 720u32
+
+pub const HOST_GCM_CTRL_ADDR: u32 = ps3_vm.VM_DEFAULT_HLE_INJECT_BASE + HOST_GCM_CTRL_OFFSET
+
+// Host boot mode flags (ported from runtime/host/host_posix.c)
+@derive(Copy, Eq)
+pub enum HostDrawMode {
+    ClearOnly
+    Triangle
+    Textured
+    GuestShader
+    Depth
+    Mip
+    RenderToTexture
+    Quads
+    DepthAsTexture
+    MrtB
+    MrtA
+}
+
+pub fn HostDrawMode.flag_name(mode: HostDrawMode) -> str {
+    match mode {
+        .ClearOnly => "",
+        .Triangle => "--draw",
+        .Textured => "--tex",
+        .GuestShader => "--shader",
+        .Depth => "--depth",
+        .Mip => "--mip",
+        .RenderToTexture => "--rtt",
+        .Quads => "--quads",
+        .DepthAsTexture => "--depthtex",
+        .MrtB => "--mrt",
+        .MrtA => "--mrt-a",
+    }
+}
+
+pub fn HostDrawMode.needs_translator(mode: HostDrawMode) -> bool {
+    match mode {
+        .GuestShader => true,
+        .Mip => true,
+        .RenderToTexture => true,
+        .DepthAsTexture => true,
+        .MrtB => true,
+        .MrtA => true,
+        _ => false,
+    }
+}
+
+pub fn HostDrawMode.runs_guest_programs(mode: HostDrawMode) -> bool {
+    match mode {
+        .Textured => true,
+        _ => mode.needs_translator(),
+    }
+}
+
+pub fn parse_host_draw_mode(flag: str) -> Option<HostDrawMode> {
+    if flag == "--draw" { return .Some(.Triangle) }
+    if flag == "--tex" { return .Some(.Textured) }
+    if flag == "--shader" { return .Some(.GuestShader) }
+    if flag == "--depth" { return .Some(.Depth) }
+    if flag == "--mip" { return .Some(.Mip) }
+    if flag == "--rtt" { return .Some(.RenderToTexture) }
+    if flag == "--quads" { return .Some(.Quads) }
+    if flag == "--depthtex" { return .Some(.DepthAsTexture) }
+    if flag == "--mrt" { return .Some(.MrtB) }
+    if flag == "--mrt-a" { return .Some(.MrtA) }
+    .None
+}
+
+// Host diagnostic stub counters (ported from runtime/host/host_stubs.c)
+pub struct GuestStubState {
+    pub resv_store_active: bool
+    pub resv_break_calls: u64
+    pub resv_register_calls: u64
+    pub guard_page_calls: u64
+    pub breadcrumb_dumps: u64
+    pub host_chain_logs: u64
+    pub callstack_dumps: u64
+    pub ww_lo: u32
+    pub ww_hi: u32
+    pub ww_report_calls: u64
+    pub last_ww_addr: u32
+    pub last_ww_val: u64
+    pub last_ww_width: i32
+    pub active_lr: u32
+    pub barrier_sync_watch: u32
+    pub hle_registered_count: u64
+    pub spu_image_src_ea: u32
+    pub spu_image_ls_start: u32
+    pub spu_image_span: u32
+    pub bctrl_ring_dumps: u64
+}
+
+pub fn GuestStubState.new() -> GuestStubState {
+    GuestStubState {
+        resv_store_active: false,
+        resv_break_calls: 0u64,
+        resv_register_calls: 0u64,
+        guard_page_calls: 0u64,
+        breadcrumb_dumps: 0u64,
+        host_chain_logs: 0u64,
+        callstack_dumps: 0u64,
+        ww_lo: 0u32,
+        ww_hi: 0u32,
+        ww_report_calls: 0u64,
+        last_ww_addr: 0u32,
+        last_ww_val: 0u64,
+        last_ww_width: 0i32,
+        active_lr: 0u32,
+        barrier_sync_watch: 0u32,
+        hle_registered_count: 0u64,
+        spu_image_src_ea: 0u32,
+        spu_image_ls_start: 0u32,
+        spu_image_span: 0u32,
+        bctrl_ring_dumps: 0u64,
+    }
+}
+
+pub fn GuestStubState.set_write_watch(mut s: GuestStubState, lo: u32, hi: u32) {
+    s.ww_lo = lo
+    s.ww_hi = hi
+}
+
+pub fn GuestStubState.in_write_watch(s: GuestStubState, addr: u32) -> bool {
+    s.ww_hi > s.ww_lo && addr >= s.ww_lo && addr < s.ww_hi
+}
+
+pub fn GuestStubState.record_write_watch(mut s: GuestStubState, addr: u32, val: u64, width: i32) {
+    s.ww_report_calls = s.ww_report_calls + 1u64
+    s.last_ww_addr = addr
+    s.last_ww_val = val
+    s.last_ww_width = width
+}
+
+pub fn GuestStubState.break_reservation(mut s: GuestStubState) {
+    s.resv_break_calls = s.resv_break_calls + 1u64
+}
+
+pub fn GuestStubState.spu_image_source_ea(s: GuestStubState, img_ea: u32) -> u32 {
+    if s.spu_image_src_ea != 0u32 { s.spu_image_src_ea } else { img_ea }
+}
+
+pub fn package_ready() -> bool {
+    true
+}
+
+pub fn host_os_name() -> str {
+    ps3_core.target_name()
+}
+
+pub fn host_cpu_count() -> u64 needs { std.os.Libc } {
+    let n = std.os.cpu_count()
+    if n == 0u64 { 1u64 } else { n }
+}

@@ -1,0 +1,565 @@
+namespace infamous_game
+
+// ============================================================================
+// inFamous Frame-Clock, Pacing, Adaptive LOD & Pause/Freeze Diagnostics
+// Ported from infamous-recomp/infamous_clock_probe.h, main.cpp, stubs.cpp,
+// and ps3recomp/wave/main.cpp
+// ============================================================================
+
+// BCES00220 clock layout: [TOC 0x78BFC0-0x7F08] = 0x76959C, [0x76959C-0x7FF8] = 0x7BC650
+pub const CLOCK_BASE_EA: u32 = 0x007BC650u32
+pub const CLOCK_TOC_PTR_EA: u32 = 0x007840B8u32
+pub const CLOCK_TOC_EXPECT: u32 = 0x0076959Cu32
+pub const CLOCK_BASE_PTR_EA: u32 = 0x007615A4u32
+pub const CLOCK_RANGE_LEN: u32 = 0x74u32
+pub const CLOCK_RAW_DT_OFF: u32 = 0x00u32
+pub const CLOCK_WORLD_TICKS_OFF: u32 = 0x04u32
+pub const CLOCK_REAL_TICKS_OFF: u32 = 0x24u32
+pub const CLOCK_FACTORS_OFF: u32 = 0x34u32
+pub const CLOCK_FACTORS_COUNT: u64 = 16u64
+
+// |f| < 0.01 (slow-motion ramp floor) or non-finite IEEE-754 bits
+pub const CLOCK_STOPPED_EXP_MASK: u32 = 0x7F800000u32
+pub const CLOCK_STOPPED_ABS_MASK: u32 = 0x7FFFFFFFu32
+pub const CLOCK_STOPPED_FLOOR_BITS: u32 = 0x3C23D70Au32
+
+// Timing constants (NTSC 59.94 Hz = 60000/1001 Hz = 16,683,333 ns; 10s reporting window)
+pub const NS_PER_MS: u64 = 1000000u64
+pub const NS_PER_SEC: u64 = 1000000000u64
+pub const VBLANK_NTSC_PERIOD_NS: u64 = 16683333u64
+pub const REPORT_WINDOW_NS: u64 = 10000000000u64
+pub const PAUSE_THRESHOLD_MS: u64 = 300u64
+pub const MAX_CATCHUP_VBLANKS: u32 = 240u32
+
+@derive(Copy, Eq)
+pub struct ScaleChange {
+    pub bits: u32
+    pub lr: u32
+    pub time_s: f64
+    pub seen: bool
+}
+
+pub fn ScaleChange.empty() -> ScaleChange {
+    ScaleChange { bits: 0u32, lr: 0u32, time_s: 0.0f64, seen: false }
+}
+
+pub struct ClockSnapshot {
+    pub raw_dt: f32
+    pub timer0_ticks: u32
+    pub timer0_dt: f32
+    pub timer0_scale: f32
+    pub timer1_ticks: u32
+    pub timer1_dt: f32
+    pub timer1_scale: f32
+    pub timer2_ticks: u32
+    pub timer2_dt: f32
+    pub timer2_scale: f32
+    pub ramp_start: i32
+    pub ramp_in: i32
+    pub ramp_out: i32
+    pub ramp_end: i32
+    pub ramp_target: f32
+    pub last_tb: u64
+    pub factors: [f32; 16]
+}
+
+/// Zero, near-zero (|f| < 0.01), or non-finite IEEE-754 float bits.
+@overflow(wrap)
+pub fn is_scale_stopped(bits: u32) -> bool {
+    ((bits & CLOCK_STOPPED_EXP_MASK) == CLOCK_STOPPED_EXP_MASK) ||
+    ((bits & CLOCK_STOPPED_ABS_MASK) < CLOCK_STOPPED_FLOOR_BITS)
+}
+
+/// Seeds the BCES00220 pointer chain so clock_layout_valid() succeeds.
+pub fn seed_clock_layout(mut vm: ps3_vm.GuestVm) {
+    vm.write_u32(CLOCK_TOC_PTR_EA, CLOCK_TOC_EXPECT)
+    vm.write_u32(CLOCK_BASE_PTR_EA, CLOCK_BASE_EA)
+}
+
+/// Verifies [0x7840B8] == 0x76959C && [0x7615A4] == 0x7BC650.
+pub fn clock_layout_valid(vm: ps3_vm.GuestVm) -> bool {
+    vm.read_u32(CLOCK_TOC_PTR_EA) == CLOCK_TOC_EXPECT &&
+    vm.read_u32(CLOCK_BASE_PTR_EA) == CLOCK_BASE_EA
+}
+
+@overflow(wrap)
+pub fn read_clock_snapshot(vm: ps3_vm.GuestVm) -> ClockSnapshot {
+    let w: [u32; 36] = [0u32; 36]
+    for i in 0u64..36u64 {
+        w[i] = vm.read_u32(CLOCK_BASE_EA + (i * 4u64).to_u32())
+    }
+    let factors: [f32; 16] = [0.0f32; 16]
+    for i in 0u64..16u64 {
+        factors[i] = std.f32.from_bits(w[13u64 + i])
+    }
+    let tb = (w[34].to_u64() << 32u64) | w[35].to_u64()
+    ClockSnapshot {
+        raw_dt: std.f32.from_bits(w[0]),
+        timer0_ticks: w[1],
+        timer0_dt: std.f32.from_bits(w[2]),
+        timer0_scale: std.f32.from_bits(w[4]),
+        timer1_ticks: w[5],
+        timer1_dt: std.f32.from_bits(w[6]),
+        timer1_scale: std.f32.from_bits(w[8]),
+        timer2_ticks: w[9],
+        timer2_dt: std.f32.from_bits(w[10]),
+        timer2_scale: std.f32.from_bits(w[12]),
+        ramp_start: w[29].to_i32(),
+        ramp_in: w[30].to_i32(),
+        ramp_out: w[31].to_i32(),
+        ramp_end: w[32].to_i32(),
+        ramp_target: std.f32.from_bits(w[33]),
+        last_tb: tb,
+        factors,
+    }
+}
+
+// ============================================================================
+// v237B ADAPT_LOD — Adaptive Draw Distance Controller
+// ============================================================================
+
+pub struct LodAdapt {
+    pub enabled: bool
+    pub phase: i32
+    pub fmin: f32
+    pub cur: f32
+    pub kscale: f32
+    pub ema_ms: f64
+    pub lo_ms: f64
+    pub hi_ms: f64
+    pub sweep_ms: f64
+    pub alpha: f64
+    pub last_end_ns: u64
+    pub win_ns: u64
+    pub st_sum: f64
+    pub st_ms: f64
+    pub st_n: u32
+    pub st_lo: u32
+    pub st_hi: u32
+    pub st_act: u32
+}
+
+pub fn LodAdapt.from_config(cfg: GameConfig) -> LodAdapt {
+    let la = LodAdapt {
+        enabled: false,
+        phase: cfg.adapt_lod_phase,
+        fmin: 1.0f32,
+        cur: 1.0f32,
+        kscale: 1.0f32,
+        ema_ms: 0.0f64,
+        lo_ms: 15.63f64,
+        hi_ms: 17.24f64,
+        sweep_ms: 2000.0f64,
+        alpha: 1.0f64 / 30.0f64,
+        last_end_ns: 0u64,
+        win_ns: 0u64,
+        st_sum: 0.0f64,
+        st_ms: 0.0f64,
+        st_n: 0u32,
+        st_lo: 0u32,
+        st_hi: 0u32,
+        st_act: 0u32,
+    }
+    if !cfg.adapt_lod {
+        return la
+    }
+    let ks = if cfg.lod_class_scale >= 0.25f32 && cfg.lod_class_scale <= 20.0f32 {
+        cfg.lod_class_scale
+    } else {
+        1.0f32
+    }
+    let fmin = cfg.adapt_lod_min / ks
+    if !(fmin > 0.05f32) || fmin >= 1.0f32 {
+        return la
+    }
+    let lf = if cfg.adapt_lod_lo_fps > 5.0f32 { cfg.adapt_lod_lo_fps.to_f64() } else { 58.0f64 }
+    let hf = if cfg.adapt_lod_hi_fps.to_f64() > lf { cfg.adapt_lod_hi_fps.to_f64() } else { lf + 1.0f64 }
+    let sec = if cfg.adapt_lod_sec > 0.1f32 { cfg.adapt_lod_sec.to_f64() } else { 2.0f64 }
+    let tau = if cfg.adapt_lod_tau >= 1.0f32 { cfg.adapt_lod_tau.to_f64() } else { 1.0f64 }
+    la.enabled = true
+    la.kscale = ks
+    la.fmin = fmin
+    la.hi_ms = 1000.0f64 / lf
+    la.lo_ms = 1000.0f64 / hf
+    la.sweep_ms = sec * 1000.0f64
+    la.alpha = 1.0f64 / tau
+    la
+}
+
+pub fn LodAdapt.begin(mut la: LodAdapt, now_ns: u64, ab_phase: i32) -> bool {
+    if !la.enabled { return false }
+    if la.win_ns == 0u64 { la.win_ns = now_ns }
+    if la.last_end_ns != 0u64 && now_ns > la.last_end_ns {
+        let ms = (now_ns - la.last_end_ns).to_f64() / NS_PER_MS.to_f64()
+        if ms > 0.0f64 && ms < 250.0f64 {
+            let two_hi = 2.0f64 * la.hi_ms
+            let s = if ms < two_hi { ms } else { two_hi }
+            if la.ema_ms <= 0.0f64 {
+                la.ema_ms = s
+            } else {
+                la.ema_ms = la.ema_ms + (s - la.ema_ms) * la.alpha
+            }
+            let act = la.phase < 0 || (ab_phase & 1) == la.phase
+            let c = la.cur
+            if !act {
+                c = 1.0f32
+            } else {
+                let step = ((1.0f64 - la.fmin.to_f64()) * s / la.sweep_ms).to_f32()
+                if la.ema_ms > la.hi_ms {
+                    c = c - step
+                    if c < la.fmin { c = la.fmin }
+                } else if la.ema_ms < la.lo_ms {
+                    c = c + step
+                    if c > 1.0f32 { c = 1.0f32 }
+                }
+            }
+            la.cur = c
+            la.st_sum = la.st_sum + c.to_f64()
+            la.st_ms = la.st_ms + ms
+            la.st_n = la.st_n + 1u32
+            if c <= la.fmin { la.st_lo = la.st_lo + 1u32 }
+            if c >= 1.0f32 { la.st_hi = la.st_hi + 1u32 }
+            if act { la.st_act = la.st_act + 1u32 }
+        }
+    }
+    if now_ns >= la.win_ns && (now_ns - la.win_ns) >= REPORT_WINDOW_NS && la.st_n > 0u32 {
+        la.win_ns = now_ns
+        la.st_sum = 0.0f64
+        la.st_ms = 0.0f64
+        la.st_n = 0u32
+        la.st_lo = 0u32
+        la.st_hi = 0u32
+        la.st_act = 0u32
+        return true
+    }
+    false
+}
+
+pub fn LodAdapt.end(mut la: LodAdapt, now_ns: u64) {
+    if la.enabled {
+        la.last_end_ns = now_ns
+    }
+}
+
+pub fn LodAdapt.effective_scale(la: LodAdapt) -> f32 {
+    la.kscale * la.cur
+}
+
+// ============================================================================
+// Heartbeat & Unified Frame Pacer
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct HeartbeatStats {
+    pub enabled: bool
+    pub window_start_ns: u64
+    pub window_frames: u64
+    pub window_flips: u64
+    pub window_vblanks: u64
+    pub window_fifo_drains: u64
+    pub window_waited_frames: u64
+    pub window_waited_ns: u64
+    pub total_frames: u64
+    pub total_flips: u64
+    pub total_vblanks: u64
+    pub total_fifo_drains: u64
+    pub last_fps: f64
+    pub last_avg_wait_ms: f64
+    pub reports_emitted: u64
+}
+
+pub fn HeartbeatStats.new(enabled: bool) -> HeartbeatStats {
+    HeartbeatStats {
+        enabled,
+        window_start_ns: 0u64,
+        window_frames: 0u64,
+        window_flips: 0u64,
+        window_vblanks: 0u64,
+        window_fifo_drains: 0u64,
+        window_waited_frames: 0u64,
+        window_waited_ns: 0u64,
+        total_frames: 0u64,
+        total_flips: 0u64,
+        total_vblanks: 0u64,
+        total_fifo_drains: 0u64,
+        last_fps: 0.0f64,
+        last_avg_wait_ms: 0.0f64,
+        reports_emitted: 0u64,
+    }
+}
+
+pub struct FramePacer {
+    pub sim_on: bool
+    pub start_ns: u64
+    pub cap_period_ns: u64
+    pub cap_next_ns: u64
+    pub cap_win_ns: u64
+    pub cap_key_enabled: bool
+    pub cap_active: bool
+    pub ui_fps_cap: i32
+    pub cur_ui_fps_cap: i32
+    pub cap_frames: u32
+    pub cap_slept_frames: u32
+    pub cap_slept_ns: u64
+    pub last_cap_fps: f64
+    pub last_cap_avg_wait_ms: f64
+    pub vblank_next_ns: u64
+    pub changes: [ScaleChange; 16]
+    pub stop_transitions: u64
+    pub lodadapt: LodAdapt
+    pub heartbeat: HeartbeatStats
+    // Frozen-world detection (infamous_clock_probe.h)
+    pub frozen: bool
+    pub last_world_ticks: u32
+    pub last_real_ticks: u32
+    // Pause probe (stubs.cpp infamous_paused_probe)
+    pub pause_last_world: u32
+    pub pause_last_real: u32
+    pub pause_world_change_ms: u64
+    pub pause_real_change_ms: u64
+}
+
+pub fn FramePacer.from_config(cfg: GameConfig) -> FramePacer {
+    let cap_fps: f64 = if cfg.fps_cap >= 5 && cfg.fps_cap <= 240 {
+        cfg.fps_cap.to_f64()
+    } else if cfg.fps_cap_key {
+        30.0f64
+    } else {
+        0.0f64
+    }
+    let period_ns: u64 = if cap_fps >= 5.0f64 && cap_fps <= 240.0f64 {
+        (NS_PER_SEC.to_f64() / cap_fps).to_u64()
+    } else {
+        0u64
+    }
+    let active = if cfg.fps_cap_key && !(cfg.fps_cap >= 5 && cfg.fps_cap <= 240) {
+        false
+    } else {
+        period_ns > 0u64
+    }
+    FramePacer {
+        sim_on: cfg.sim_trace,
+        start_ns: 0u64,
+        cap_period_ns: period_ns,
+        cap_next_ns: 0u64,
+        cap_win_ns: 0u64,
+        cap_key_enabled: cfg.fps_cap_key,
+        cap_active: active,
+        ui_fps_cap: -2,
+        cur_ui_fps_cap: -3,
+        cap_frames: 0u32,
+        cap_slept_frames: 0u32,
+        cap_slept_ns: 0u64,
+        last_cap_fps: 0.0f64,
+        last_cap_avg_wait_ms: 0.0f64,
+        vblank_next_ns: 0u64,
+        changes: [ScaleChange.empty(); 16],
+        stop_transitions: 0u64,
+        lodadapt: LodAdapt.from_config(cfg),
+        heartbeat: HeartbeatStats.new(cfg.heartbeat),
+        frozen: false,
+        last_world_ticks: 0u32,
+        last_real_ticks: 0u32,
+        pause_last_world: 0u32,
+        pause_last_real: 0u32,
+        pause_world_change_ms: 0u64,
+        pause_real_change_ms: 0u64,
+    }
+}
+
+pub fn FramePacer.set_ui_fps_cap(mut fp: FramePacer, fps: i32) {
+    fp.ui_fps_cap = fps
+    if fps == 0 {
+        fp.cur_ui_fps_cap = 0
+        fp.cap_next_ns = 0u64
+    } else if fps > 0 && fps != fp.cur_ui_fps_cap {
+        fp.cur_ui_fps_cap = fps
+        fp.cap_period_ns = (NS_PER_SEC.to_f64() / fps.to_f64()).to_u64()
+        fp.cap_next_ns = 0u64
+    }
+}
+
+pub fn FramePacer.toggle_cap_key(mut fp: FramePacer) -> bool {
+    if !fp.cap_key_enabled { return fp.cap_active }
+    fp.cap_active = !fp.cap_active
+    fp.cap_next_ns = 0u64
+    fp.cap_active
+}
+
+/// Exact port of infamous_clock_probe::observe(addr, value, lr).
+/// Returns Some(channel) if the factor crossed the stopped/running boundary.
+@overflow(wrap)
+pub fn FramePacer.observe_store(
+    mut fp: FramePacer,
+    vm: ps3_vm.GuestVm,
+    addr: u32,
+    value: u32,
+    lr: u32,
+    now_ns: u64,
+) -> Option<u32> {
+    if !fp.sim_on { return .None }
+    if addr < CLOCK_BASE_EA + CLOCK_FACTORS_OFF { return .None }
+    if addr >= CLOCK_BASE_EA + CLOCK_RANGE_LEN { return .None }
+    if (addr & 3u32) != 0u32 { return .None }
+    let old = vm.read_u32(addr)
+    if old == value { return .None }
+    if fp.start_ns == 0u64 { fp.start_ns = now_ns }
+    let ch = (addr - CLOCK_BASE_EA - CLOCK_FACTORS_OFF) >> 2u32
+    let elapsed_s = if now_ns >= fp.start_ns {
+        (now_ns - fp.start_ns).to_f64() / NS_PER_SEC.to_f64()
+    } else {
+        0.0f64
+    }
+    fp.changes[ch.to_u64()] = ScaleChange {
+        bits: value,
+        lr,
+        time_s: elapsed_s,
+        seen: true,
+    }
+    if is_scale_stopped(old) != is_scale_stopped(value) {
+        fp.stop_transitions = fp.stop_transitions + 1u64
+        return .Some(ch)
+    }
+    .None
+}
+
+/// Computes the frame-cap sleep duration (ns) and updates Adaptive LOD and heartbeat counters.
+/// Deterministic (takes explicit `now_ns` instead of blocking/sleeping).
+pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u64 {
+    let _ = fp.lodadapt.begin(now_ns, ab_phase)
+    let wait_ns: u64 = 0u64
+    let should_pace = if fp.ui_fps_cap == 0 {
+        false
+    } else if fp.ui_fps_cap > 0 {
+        fp.cap_period_ns > 0u64
+    } else if fp.cap_key_enabled {
+        fp.cap_active && fp.cap_period_ns > 0u64
+    } else {
+        fp.cap_period_ns > 0u64
+    }
+    if should_pace {
+        if fp.cap_win_ns == 0u64 { fp.cap_win_ns = now_ns }
+        let period = fp.cap_period_ns
+        if fp.cap_next_ns == 0u64 || now_ns > fp.cap_next_ns + (period * 2u64) {
+            fp.cap_next_ns = now_ns
+        } else if now_ns < fp.cap_next_ns {
+            wait_ns = fp.cap_next_ns - now_ns
+            fp.cap_slept_frames = fp.cap_slept_frames + 1u32
+            fp.cap_slept_ns = fp.cap_slept_ns + wait_ns
+            fp.heartbeat.window_waited_frames = fp.heartbeat.window_waited_frames + 1u64
+            fp.heartbeat.window_waited_ns = fp.heartbeat.window_waited_ns + wait_ns
+        }
+        fp.cap_next_ns = fp.cap_next_ns + period
+        fp.cap_frames = fp.cap_frames + 1u32
+        let t_end = now_ns + wait_ns
+        if t_end >= fp.cap_win_ns && (t_end - fp.cap_win_ns) >= REPORT_WINDOW_NS {
+            let secs = (t_end - fp.cap_win_ns).to_f64() / NS_PER_SEC.to_f64()
+            fp.last_cap_fps = if secs > 0.0f64 { fp.cap_frames.to_f64() / secs } else { 0.0f64 }
+            fp.last_cap_avg_wait_ms = if fp.cap_slept_frames > 0u32 {
+                (fp.cap_slept_ns.to_f64() / NS_PER_MS.to_f64()) / fp.cap_slept_frames.to_f64()
+            } else {
+                0.0f64
+            }
+            fp.cap_win_ns = t_end
+            fp.cap_frames = 0u32
+            fp.cap_slept_frames = 0u32
+            fp.cap_slept_ns = 0u64
+        }
+    }
+    fp.heartbeat.window_frames = fp.heartbeat.window_frames + 1u64
+    fp.heartbeat.total_frames = fp.heartbeat.total_frames + 1u64
+    fp.lodadapt.end(now_ns + wait_ns)
+    wait_ns
+}
+
+/// Returns how many NTSC 59.94 Hz vblank ticks are due at `now_ns` (resyncs if > 240 behind).
+pub fn FramePacer.tick_vblank_due(mut fp: FramePacer, now_ns: u64) -> u32 {
+    if fp.vblank_next_ns == 0u64 {
+        fp.vblank_next_ns = now_ns
+    }
+    let fired: u32 = 0u32
+    while now_ns >= fp.vblank_next_ns && fired < MAX_CATCHUP_VBLANKS {
+        fp.vblank_next_ns = fp.vblank_next_ns + VBLANK_NTSC_PERIOD_NS
+        fired = fired + 1u32
+    }
+    if fired >= MAX_CATCHUP_VBLANKS {
+        fp.vblank_next_ns = now_ns
+    }
+    fp.heartbeat.window_vblanks = fp.heartbeat.window_vblanks + fired.to_u64()
+    fp.heartbeat.total_vblanks = fp.heartbeat.total_vblanks + fired.to_u64()
+    fired
+}
+
+pub fn FramePacer.record_flip(mut fp: FramePacer) {
+    fp.heartbeat.window_flips = fp.heartbeat.window_flips + 1u64
+    fp.heartbeat.total_flips = fp.heartbeat.total_flips + 1u64
+}
+
+pub fn FramePacer.record_fifo_drain(mut fp: FramePacer) {
+    fp.heartbeat.window_fifo_drains = fp.heartbeat.window_fifo_drains + 1u64
+    fp.heartbeat.total_fifo_drains = fp.heartbeat.total_fifo_drains + 1u64
+}
+
+/// Returns true when the 10-second heartbeat window rolls over and computes FPS / avg wait stats.
+pub fn FramePacer.maybe_heartbeat(mut fp: FramePacer, now_ns: u64) -> bool {
+    if !fp.heartbeat.enabled { return false }
+    if fp.heartbeat.window_start_ns == 0u64 {
+        fp.heartbeat.window_start_ns = now_ns
+        return false
+    }
+    if now_ns < fp.heartbeat.window_start_ns || (now_ns - fp.heartbeat.window_start_ns) < REPORT_WINDOW_NS {
+        return false
+    }
+    let secs = (now_ns - fp.heartbeat.window_start_ns).to_f64() / NS_PER_SEC.to_f64()
+    fp.heartbeat.last_fps = if secs > 0.0f64 {
+        fp.heartbeat.window_frames.to_f64() / secs
+    } else {
+        0.0f64
+    }
+    fp.heartbeat.last_avg_wait_ms = if fp.heartbeat.window_waited_frames > 0u64 {
+        (fp.heartbeat.window_waited_ns.to_f64() / NS_PER_MS.to_f64()) / fp.heartbeat.window_waited_frames.to_f64()
+    } else {
+        0.0f64
+    }
+    fp.heartbeat.window_start_ns = now_ns
+    fp.heartbeat.window_frames = 0u64
+    fp.heartbeat.window_flips = 0u64
+    fp.heartbeat.window_vblanks = 0u64
+    fp.heartbeat.window_fifo_drains = 0u64
+    fp.heartbeat.window_waited_frames = 0u64
+    fp.heartbeat.window_waited_ns = 0u64
+    fp.heartbeat.reports_emitted = fp.heartbeat.reports_emitted + 1u64
+    true
+}
+
+/// Exact port of SIM-FROZEN detection: world ticks (base+4) stuck while real ticks (base+0x24) advance.
+pub fn FramePacer.poll_frozen(mut fp: FramePacer, vm: ps3_vm.GuestVm) -> bool {
+    let w = vm.read_u32(CLOCK_BASE_EA + CLOCK_WORLD_TICKS_OFF)
+    let r = vm.read_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF)
+    let now_frozen = (w == fp.last_world_ticks) && (r != fp.last_real_ticks)
+    fp.frozen = now_frozen
+    fp.last_world_ticks = w
+    fp.last_real_ticks = r
+    now_frozen
+}
+
+/// Exact port of infamous_paused_probe() from stubs.cpp:
+/// paused when world clock unchanged for > 300 ms while real clock changed within < 300 ms.
+pub fn FramePacer.poll_paused(mut fp: FramePacer, vm: ps3_vm.GuestVm, now_ms: u64) -> bool {
+    let w = vm.read_u32(CLOCK_BASE_EA + CLOCK_WORLD_TICKS_OFF)
+    let r = vm.read_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF)
+    if w != fp.pause_last_world {
+        fp.pause_last_world = w
+        fp.pause_world_change_ms = now_ms
+    }
+    if r != fp.pause_last_real {
+        fp.pause_last_real = r
+        fp.pause_real_change_ms = now_ms
+    }
+    if fp.pause_world_change_ms == 0u64 || fp.pause_real_change_ms == 0u64 {
+        return false
+    }
+    let world_age = if now_ms >= fp.pause_world_change_ms { now_ms - fp.pause_world_change_ms } else { 0u64 }
+    let real_age = if now_ms >= fp.pause_real_change_ms { now_ms - fp.pause_real_change_ms } else { 0u64 }
+    world_age > PAUSE_THRESHOLD_MS && real_age < PAUSE_THRESHOLD_MS
+}

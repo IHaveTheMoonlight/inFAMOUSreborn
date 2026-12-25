@@ -1,0 +1,1668 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// PowerPC 64-bit (PPU) + VMX/AltiVec Big-Endian Instruction Decoder
+// Ported from ps3recomp/tools/ppu_disasm.py
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum PpuInsnKind {
+    Unknown
+    Nop
+    ArithImm
+    ArithReg
+    LogicImm
+    LogicReg
+    ShiftRotate32
+    ShiftRotate64
+    CompareImm
+    CompareReg
+    Load
+    Store
+    LoadIndexed
+    StoreIndexed
+    LoadMultiple
+    StoreMultiple
+    LoadReserve
+    StoreConditional
+    FpLoad
+    FpStore
+    FpArith
+    FpCompare
+    FpMisc
+    Branch
+    BranchCond
+    BranchLink
+    BranchCondLink
+    BranchLr
+    BranchCondLr
+    BranchCtr
+    BranchCondCtr
+    CrLogic
+    Syscall
+    SprMove
+    CacheSync
+    Trap
+    VmxLoad
+    VmxStore
+    VmxAlu
+    VmxCompare
+    VmxPerm
+    VmxSplat
+    VmxConvert
+}
+
+@derive(Copy, Eq)
+pub struct PpuInsnFast {
+    pub addr: u32 = 0u32
+    pub raw: u32 = 0u32
+    pub opcode: u8 = 0u8
+    pub xo: u16 = 0u16
+    pub kind: PpuInsnKind = .Unknown
+    pub rd: u8 = 0u8
+    pub ra: u8 = 0u8
+    pub rb: u8 = 0u8
+    pub rc_reg: u8 = 0u8
+    pub bf: u8 = 0u8
+    pub bo: u8 = 0u8
+    pub bi: u8 = 0u8
+    pub simm: i32 = 0i32
+    pub uimm: u32 = 0u32
+    pub sh: u8 = 0u8
+    pub mb: u8 = 0u8
+    pub me: u8 = 0u8
+    pub rc: bool = false
+    pub oe: bool = false
+    pub aa: bool = false
+    pub lk: bool = false
+    pub l_bit: bool = false
+    pub has_branch_target: bool = false
+    pub branch_target: u32 = 0u32
+}
+
+pub struct PpuInsn {
+    pub addr: u32 = 0u32
+    pub raw: u32 = 0u32
+    pub opcode: u8 = 0u8
+    pub xo: u16 = 0u16
+    pub mnemonic: str = ".word"
+    pub operands: str = ""
+    pub comment: str = ""
+    pub kind: PpuInsnKind = .Unknown
+    pub rd: u8 = 0u8
+    pub ra: u8 = 0u8
+    pub rb: u8 = 0u8
+    pub rc_reg: u8 = 0u8
+    pub bf: u8 = 0u8
+    pub bo: u8 = 0u8
+    pub bi: u8 = 0u8
+    pub simm: i32 = 0i32
+    pub uimm: u32 = 0u32
+    pub sh: u8 = 0u8
+    pub mb: u8 = 0u8
+    pub me: u8 = 0u8
+    pub rc: bool = false
+    pub oe: bool = false
+    pub aa: bool = false
+    pub lk: bool = false
+    pub l_bit: bool = false
+    pub has_branch_target: bool = false
+    pub branch_target: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct HeuristicFunc {
+    pub start: u32
+    pub end: u32
+    pub size: u32
+}
+
+// ============================================================================
+// PowerPC Bitfield & Formatting Helpers
+// ============================================================================
+
+@overflow(wrap)
+pub fn ppc_bits(insn: u32, start: u32, end: u32) -> u32 {
+    let shift = 31u32 - end
+    let width = end - start + 1u32
+    let mask = if width >= 32u32 { 0xFFFFFFFFu32 } else { (1u32 << width) - 1u32 }
+    (insn >> shift) & mask
+}
+
+@overflow(wrap)
+pub fn ppc_bit(insn: u32, pos: u32) -> bool {
+    ((insn >> (31u32 - pos)) & 1u32) != 0u32
+}
+
+@overflow(wrap)
+pub fn sign_extend_i32(val: u32, width: u32) -> i32 {
+    let shift = 32u32 - width
+    ((val << shift).to_i32()) >> shift.to_i32()
+}
+
+@overflow(wrap)
+pub fn sign_extend_i64(val: u32, width: u32) -> i64 {
+    let shift = 64u64 - width.to_u64()
+    ((val.to_u64() << shift).to_i64()) >> shift.to_i64()
+}
+
+@overflow(wrap)
+pub fn decode_spr_num(insn: u32) -> u32 {
+    let raw = ppc_bits(insn, 11u32, 20u32)
+    ((raw & 0x1Fu32) << 5u32) | ((raw >> 5u32) & 0x1Fu32)
+}
+
+pub fn spr_name(spr: u32) -> str {
+    match spr {
+        1u32 => "XER",
+        8u32 => "LR",
+        9u32 => "CTR",
+        18u32 => "DSISR",
+        19u32 => "DAR",
+        22u32 => "DEC",
+        25u32 => "SDR1",
+        26u32 => "SRR0",
+        27u32 => "SRR1",
+        256u32 => "VRSAVE",
+        268u32 => "TBL",
+        269u32 => "TBU",
+        272u32 => "SPRG0",
+        273u32 => "SPRG1",
+        274u32 => "SPRG2",
+        275u32 => "SPRG3",
+        287u32 => "PVR",
+        1008u32 => "HID0",
+        1009u32 => "HID1",
+        1013u32 => "DABR",
+        _ => "spr",
+    }
+}
+
+priv fn push_u64_dec(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64(v)
+}
+
+priv fn push_i32_dec(mut b: std.bytes.Bytes, v: i32) {
+    b.push_i64(v.to_i64())
+}
+
+@overflow(wrap)
+priv fn push_hex_u32(mut b: std.bytes.Bytes, v: u32, min_width: u64) {
+    b.push_str("0x")
+    if min_width == 0u64 {
+        if v == 0u32 {
+            b.push_byte(0x30u8)
+            return
+        }
+        let started = false
+        for s in 0u64..8u64 {
+            let shift = (7u64 - s).to_u32() * 4u32
+            let d = (v >> shift) & 0xFu32
+            if d != 0u32 || started {
+                started = true
+                let ch: u8 = if d < 10u32 { (0x30u32 + d).to_u8() } else { (0x41u32 + (d - 10u32)).to_u8() }
+                b.push_byte(ch)
+            }
+        }
+        return
+    }
+    b.push_hex(v.to_u64(), min_width, .Upper)
+}
+
+priv fn push_hex_u32_bare(mut b: std.bytes.Bytes, v: u32, width: u64) {
+    b.push_hex(v.to_u64(), width, .Upper)
+}
+
+priv fn push_disp_hex(mut b: std.bytes.Bytes, d: i32) {
+    if d < 0i32 {
+        b.push_byte(0x2Du8)
+        let mag = (0i64 - d.to_i64()).to_u32()
+        push_hex_u32(mut b, mag, 0u64)
+    } else {
+        push_hex_u32(mut b, d.to_u32(), 0u64)
+    }
+}
+
+priv fn push_reg(mut b: std.bytes.Bytes, prefix: u8, idx: u8) {
+    b.push_byte(prefix)
+    b.push_u64(idx.to_u64())
+}
+
+priv fn bytes_to_str(move b: std.bytes.Bytes) -> str {
+    b.into_str_lossy()
+}
+
+pub fn cr_bit_name(bi: u32) -> str {
+    let cr = bi >> 2u32
+    let sub = bi & 3u32
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    if cr != 0u32 {
+        b.push_str("cr")
+        b.push_u64(cr.to_u64())
+    }
+    match sub {
+        0u32 => b.push_str("lt"),
+        1u32 => b.push_str("gt"),
+        2u32 => b.push_str("eq"),
+        _ => b.push_str("so"),
+    }
+    bytes_to_str(move b)
+}
+
+// Returns (cond_suffix, has_cond, uses_cr_prefix, cr_field)
+priv fn branch_cond_parts(bo: u8, bi: u8) -> (str, bool, bool, u8) {
+    let cr = bi >> 2u8
+    let cond = bi & 3u8
+    let decr = (bo & 0x04u8) == 0u8
+    let cond_flag = (bo & 0x10u8) == 0u8
+    let true_cond = (bo & 0x08u8) != 0u8
+    let dz = (bo & 0x02u8) != 0u8
+
+    if !cond_flag && !decr {
+        return ("", false, false, 0u8)
+    }
+    if cond_flag && !decr {
+        let suf = if true_cond {
+            match cond { 0u8 => "lt", 1u8 => "gt", 2u8 => "eq", _ => "so" }
+        } else {
+            match cond { 0u8 => "ge", 1u8 => "le", 2u8 => "ne", _ => "ns" }
+        }
+        return (suf, true, cr != 0u8, cr)
+    }
+    if decr && !cond_flag {
+        let suf = if dz { "dz" } else { "dnz" }
+        return (suf, true, false, 0u8)
+    }
+    let suf = if dz {
+        if true_cond {
+            match cond { 0u8 => "dzlt", 1u8 => "dzgt", 2u8 => "dzeq", _ => "dzso" }
+        } else {
+            match cond { 0u8 => "dzge", 1u8 => "dzle", 2u8 => "dzne", _ => "dzns" }
+        }
+    } else {
+        if true_cond {
+            match cond { 0u8 => "dnzlt", 1u8 => "dnzgt", 2u8 => "dnzeq", _ => "dnzso" }
+        } else {
+            match cond { 0u8 => "dnzge", 1u8 => "dnzle", 2u8 => "dnzne", _ => "dnzns" }
+        }
+    }
+    (suf, true, cr != 0u8, cr)
+}
+
+pub fn branch_cond_mnemonic(bo: u32, bi: u32) -> (str, str) {
+    let (suf, has_cond, use_cr, cr) = branch_cond_parts(bo.to_u8(), bi.to_u8())
+    if !has_cond { return ("", "") }
+    if !use_cr { return (suf, "") }
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_str("cr")
+    b.push_u64(cr.to_u64())
+    b.push_str(", ")
+    (suf, bytes_to_str(move b))
+}
+
+priv fn bc_mnemonic_full(bo: u8, bi: u8, aa: bool, lk: bool, suffix_kind: u8) -> str {
+    // suffix_kind: 0 = bc, 1 = bclr, 2 = bcctr
+    let (cond_suf, has_cond, _uc, _cr) = branch_cond_parts(bo, bi)
+    if suffix_kind == 1u8 {
+        if bo == 20u8 && bi == 0u8 {
+            return if lk { "blrl" } else { "blr" }
+        }
+        if !has_cond {
+            return if lk { "bclrl" } else { "bclr" }
+        }
+        let b = std.bytes.Bytes.with_capacity(12u64)
+        b.push_byte(0x62u8)
+        b.push_str(cond_suf)
+        b.push_str("lr")
+        if lk { b.push_byte(0x6Cu8) }
+        return bytes_to_str(move b)
+    }
+    if suffix_kind == 2u8 {
+        if bo == 20u8 && bi == 0u8 {
+            return if lk { "bctrl" } else { "bctr" }
+        }
+        if !has_cond {
+            return if lk { "bcctrl" } else { "bcctr" }
+        }
+        let b = std.bytes.Bytes.with_capacity(12u64)
+        b.push_byte(0x62u8)
+        b.push_str(cond_suf)
+        b.push_str("ctr")
+        if lk { b.push_byte(0x6Cu8) }
+        return bytes_to_str(move b)
+    }
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_byte(0x62u8)
+    if has_cond { b.push_str(cond_suf) } else { b.push_byte(0x63u8) }
+    if lk { b.push_byte(0x6Cu8) }
+    if aa { b.push_byte(0x61u8) }
+    bytes_to_str(move b)
+}
+
+priv fn xo_arith_2op_mne(xo9: u32, oe: bool, rc: bool) -> str {
+    match xo9 {
+        202u32 => if oe { if rc { "addzeo." } else { "addzeo" } } else { if rc { "addze." } else { "addze" } },
+        234u32 => if oe { if rc { "addmeo." } else { "addmeo" } } else { if rc { "addme." } else { "addme" } },
+        200u32 => if oe { if rc { "subfzeo." } else { "subfzeo" } } else { if rc { "subfze." } else { "subfze" } },
+        232u32 => if oe { if rc { "subfmeo." } else { "subfmeo" } } else { if rc { "subfme." } else { "subfme" } },
+        104u32 => if oe { if rc { "nego." } else { "nego" } } else { if rc { "neg." } else { "neg" } },
+        _ => "",
+    }
+}
+
+priv fn xo_arith_3op_mne(xo9: u32, oe: bool, rc: bool) -> str {
+    match xo9 {
+        266u32 => if oe { if rc { "addo." } else { "addo" } } else { if rc { "add." } else { "add" } },
+        10u32  => if oe { if rc { "addco." } else { "addco" } } else { if rc { "addc." } else { "addc" } },
+        138u32 => if oe { if rc { "addeo." } else { "addeo" } } else { if rc { "adde." } else { "adde" } },
+        40u32  => if oe { if rc { "subfo." } else { "subfo" } } else { if rc { "subf." } else { "subf" } },
+        8u32   => if oe { if rc { "subfco." } else { "subfco" } } else { if rc { "subfc." } else { "subfc" } },
+        136u32 => if oe { if rc { "subfeo." } else { "subfeo" } } else { if rc { "subfe." } else { "subfe" } },
+        235u32 => if oe { if rc { "mullwo." } else { "mullwo" } } else { if rc { "mullw." } else { "mullw" } },
+        75u32  => if oe { if rc { "mulhwo." } else { "mulhwo" } } else { if rc { "mulhw." } else { "mulhw" } },
+        11u32  => if oe { if rc { "mulhwuo." } else { "mulhwuo" } } else { if rc { "mulhwu." } else { "mulhwu" } },
+        491u32 => if oe { if rc { "divwo." } else { "divwo" } } else { if rc { "divw." } else { "divw" } },
+        459u32 => if oe { if rc { "divwuo." } else { "divwuo" } } else { if rc { "divwu." } else { "divwu" } },
+        233u32 => if oe { if rc { "mulldo." } else { "mulldo" } } else { if rc { "mulld." } else { "mulld" } },
+        73u32  => if oe { if rc { "mulhdo." } else { "mulhdo" } } else { if rc { "mulhd." } else { "mulhd" } },
+        9u32   => if oe { if rc { "mulhduo." } else { "mulhduo" } } else { if rc { "mulhdu." } else { "mulhdu" } },
+        489u32 => if oe { if rc { "divdo." } else { "divdo" } } else { if rc { "divd." } else { "divd" } },
+        457u32 => if oe { if rc { "divduo." } else { "divduo" } } else { if rc { "divdu." } else { "divdu" } },
+        _ => "",
+    }
+}
+
+priv fn x_logical_mne(xo: u32, rc: bool) -> str {
+    match xo {
+        28u32  => if rc { "and." } else { "and" },
+        444u32 => if rc { "or." } else { "or" },
+        316u32 => if rc { "xor." } else { "xor" },
+        476u32 => if rc { "nand." } else { "nand" },
+        124u32 => if rc { "nor." } else { "nor" },
+        284u32 => if rc { "eqv." } else { "eqv" },
+        60u32  => if rc { "andc." } else { "andc" },
+        412u32 => if rc { "orc." } else { "orc" },
+        954u32 => if rc { "extsb." } else { "extsb" },
+        922u32 => if rc { "extsh." } else { "extsh" },
+        986u32 => if rc { "extsw." } else { "extsw" },
+        26u32  => if rc { "cntlzw." } else { "cntlzw" },
+        58u32  => if rc { "cntlzd." } else { "cntlzd" },
+        _ => "",
+    }
+}
+
+priv fn x_shift_mne(xo: u32, rc: bool) -> str {
+    match xo {
+        24u32  => if rc { "slw." } else { "slw" },
+        536u32 => if rc { "srw." } else { "srw" },
+        792u32 => if rc { "sraw." } else { "sraw" },
+        824u32 => if rc { "srawi." } else { "srawi" },
+        27u32  => if rc { "sld." } else { "sld" },
+        539u32 => if rc { "srd." } else { "srd" },
+        794u32 => if rc { "srad." } else { "srad" },
+        826u32 => if rc { "sradi." } else { "sradi" },
+        827u32 => if rc { "sradi." } else { "sradi" },
+        _ => "",
+    }
+}
+
+priv fn vmx_va_mne(xo6: u32) -> str {
+    match xo6 {
+        32u32 => "vmhaddshs",
+        33u32 => "vmhraddshs",
+        34u32 => "vmladduhm",
+        36u32 => "vmsumubm",
+        37u32 => "vmsummbm",
+        38u32 => "vmsumuhm",
+        39u32 => "vmsumuhs",
+        40u32 => "vmsumshm",
+        41u32 => "vmsumshs",
+        42u32 => "vsel",
+        43u32 => "vperm",
+        44u32 => "vsldoi",
+        46u32 => "vmaddfp",
+        47u32 => "vnmsubfp",
+        _ => "",
+    }
+}
+
+priv fn vmx_cmp_mne(base_xo: u32, rc: bool) -> str {
+    match base_xo {
+        6u32   => if rc { "vcmpequb." } else { "vcmpequb" },
+        70u32  => if rc { "vcmpequh." } else { "vcmpequh" },
+        134u32 => if rc { "vcmpequw." } else { "vcmpequw" },
+        198u32 => if rc { "vcmpeqfp." } else { "vcmpeqfp" },
+        966u32 => if rc { "vcmpbfp." } else { "vcmpbfp" },
+        454u32 => if rc { "vcmpgefp." } else { "vcmpgefp" },
+        710u32 => if rc { "vcmpgtfp." } else { "vcmpgtfp" },
+        774u32 => if rc { "vcmpgtsb." } else { "vcmpgtsb" },
+        838u32 => if rc { "vcmpgtsh." } else { "vcmpgtsh" },
+        902u32 => if rc { "vcmpgtsw." } else { "vcmpgtsw" },
+        518u32 => if rc { "vcmpgtub." } else { "vcmpgtub" },
+        582u32 => if rc { "vcmpgtuh." } else { "vcmpgtuh" },
+        646u32 => if rc { "vcmpgtuw." } else { "vcmpgtuw" },
+        _ => "",
+    }
+}
+
+priv fn vmx_vx_mne(xo: u32) -> str {
+    match xo {
+        10u32   => "vaddfp",
+        74u32   => "vsubfp",
+        1034u32 => "vmaxfp",
+        1098u32 => "vminfp",
+        266u32  => "vrefp",
+        330u32  => "vrsqrtefp",
+        394u32  => "vexptefp",
+        458u32  => "vlogefp",
+        522u32  => "vrfin",
+        586u32  => "vrfiz",
+        650u32  => "vrfip",
+        714u32  => "vrfim",
+        0u32    => "vaddubm",
+        64u32   => "vadduhm",
+        128u32  => "vadduwm",
+        1024u32 => "vsububm",
+        1088u32 => "vsubuhm",
+        1152u32 => "vsubuwm",
+        512u32  => "vaddubs",
+        576u32  => "vadduhs",
+        640u32  => "vadduws",
+        768u32  => "vaddsbs",
+        832u32  => "vaddshs",
+        896u32  => "vaddsws",
+        1536u32 => "vsububs",
+        1600u32 => "vsubuhs",
+        1664u32 => "vsubuws",
+        1792u32 => "vsubsbs",
+        1856u32 => "vsubshs",
+        1920u32 => "vsubsws",
+        2u32    => "vmaxub",
+        66u32   => "vmaxuh",
+        130u32  => "vmaxuw",
+        258u32  => "vmaxsb",
+        322u32  => "vmaxsh",
+        386u32  => "vmaxsw",
+        514u32  => "vminub",
+        578u32  => "vminuh",
+        642u32  => "vminuw",
+        770u32  => "vminsb",
+        834u32  => "vminsh",
+        898u32  => "vminsw",
+        1028u32 => "vand",
+        1092u32 => "vandc",
+        1156u32 => "vor",
+        1220u32 => "vxor",
+        1284u32 => "vnor",
+        260u32  => "vslb",
+        324u32  => "vslh",
+        388u32  => "vslw",
+        516u32  => "vsrb",
+        580u32  => "vsrh",
+        644u32  => "vsrw",
+        772u32  => "vsrab",
+        836u32  => "vsrah",
+        900u32  => "vsraw",
+        12u32   => "vmrghb",
+        76u32   => "vmrghh",
+        140u32  => "vmrghw",
+        268u32  => "vmrglb",
+        332u32  => "vmrglh",
+        396u32  => "vmrglw",
+        14u32   => "vpkuhum",
+        78u32   => "vpkuwum",
+        142u32  => "vpkuhus",
+        206u32  => "vpkuwus",
+        270u32  => "vpkshus",
+        334u32  => "vpkswus",
+        398u32  => "vpkshss",
+        462u32  => "vpkswss",
+        526u32  => "vupkhsb",
+        590u32  => "vupkhsh",
+        654u32  => "vupklsb",
+        718u32  => "vupklsh",
+        4u32    => "vrlb",
+        68u32   => "vrlh",
+        132u32  => "vrlw",
+        1026u32 => "vavgub",
+        1090u32 => "vavguh",
+        1154u32 => "vavguw",
+        1282u32 => "vavgsb",
+        1346u32 => "vavgsh",
+        1410u32 => "vavgsw",
+        8u32    => "vmuloub",
+        72u32   => "vmulouh",
+        264u32  => "vmulosb",
+        328u32  => "vmulosh",
+        520u32  => "vmuleub",
+        584u32  => "vmuleuh",
+        776u32  => "vmulesb",
+        840u32  => "vmulesh",
+        452u32  => "vsl",
+        708u32  => "vsr",
+        1036u32 => "vslo",
+        1100u32 => "vsro",
+        1928u32 => "vsumsws",
+        1672u32 => "vsum2sws",
+        1544u32 => "vsum4ubs",
+        1800u32 => "vsum4sbs",
+        1608u32 => "vsum4shs",
+        _ => "",
+    }
+}
+
+priv fn make_op31_unknown_mne(xo: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("op31_x")
+    b.push_u64(xo.to_u64())
+    bytes_to_str(move b)
+}
+
+priv fn make_vmx_unknown_mne(xo: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_str("vmx_x")
+    b.push_u64(xo.to_u64())
+    bytes_to_str(move b)
+}
+
+// ============================================================================
+// Fast Zero-Alloc Decoder (used for multi-MB ELF scanning)
+// ============================================================================
+
+@overflow(wrap)
+pub fn decode_ppu_fast_with_mne(word: u32, addr: u32) -> (PpuInsnFast, str) {
+    let opcd = ppc_bits(word, 0u32, 5u32)
+    let rd = ppc_bits(word, 6u32, 10u32).to_u8()
+    let ra = ppc_bits(word, 11u32, 15u32).to_u8()
+    let rb = ppc_bits(word, 16u32, 20u32).to_u8()
+    let rc_reg = ppc_bits(word, 21u32, 25u32).to_u8()
+    let ui = ppc_bits(word, 16u32, 31u32)
+    let si = sign_extend_i32(ui, 16u32)
+
+    let out = PpuInsnFast {
+        addr,
+        raw: word,
+        opcode: opcd.to_u8(),
+        rd,
+        ra,
+        rb,
+        rc_reg,
+        simm: si,
+        uimm: ui,
+    }
+
+    // tdi (2), twi (3)
+    if opcd == 2u32 {
+        out.kind = .Trap
+        return (out, "tdi")
+    }
+    if opcd == 3u32 {
+        out.kind = .Trap
+        return (out, "twi")
+    }
+
+    // VMX / AltiVec (4)
+    if opcd == 4u32 {
+        let xo_full = ppc_bits(word, 21u32, 31u32)
+        let xo6 = ppc_bits(word, 26u32, 31u32)
+        out.xo = xo_full.to_u16()
+        let va_m = vmx_va_mne(xo6)
+        if va_m.len() > 0u64 {
+            out.xo = xo6.to_u16()
+            out.kind = if xo6 == 42u32 || xo6 == 43u32 || xo6 == 44u32 { .VmxPerm } else { .VmxAlu }
+            return (out, va_m)
+        }
+        let cmp_rc = ppc_bit(word, 21u32)
+        let base_cmp = xo_full & 0x3FFu32
+        let cm = vmx_cmp_mne(base_cmp, cmp_rc)
+        if cm.len() > 0u64 {
+            out.rc = cmp_rc
+            out.kind = .VmxCompare
+            return (out, cm)
+        }
+        let vm = vmx_vx_mne(xo_full)
+        if vm.len() > 0u64 {
+            out.kind = .VmxAlu
+            return (out, vm)
+        }
+        match xo_full {
+            524u32 => { out.uimm = ra.to_u32(); out.kind = .VmxSplat; return (out, "vspltb") },
+            588u32 => { out.uimm = ra.to_u32(); out.kind = .VmxSplat; return (out, "vsplth") },
+            652u32 => { out.uimm = ra.to_u32(); out.kind = .VmxSplat; return (out, "vspltw") },
+            778u32 => { out.uimm = ra.to_u32(); out.kind = .VmxConvert; return (out, "vcfux") },
+            842u32 => { out.uimm = ra.to_u32(); out.kind = .VmxConvert; return (out, "vcfsx") },
+            906u32 => { out.uimm = ra.to_u32(); out.kind = .VmxConvert; return (out, "vctuxs") },
+            970u32 => { out.uimm = ra.to_u32(); out.kind = .VmxConvert; return (out, "vctsxs") },
+            780u32 => {
+                out.simm = if ra >= 16u8 { ra.to_i32() - 32i32 } else { ra.to_i32() }
+                out.kind = .VmxSplat
+                return (out, "vspltisb")
+            },
+            844u32 => {
+                out.simm = if ra >= 16u8 { ra.to_i32() - 32i32 } else { ra.to_i32() }
+                out.kind = .VmxSplat
+                return (out, "vspltish")
+            },
+            908u32 => {
+                out.simm = if ra >= 16u8 { ra.to_i32() - 32i32 } else { ra.to_i32() }
+                out.kind = .VmxSplat
+                return (out, "vspltisw")
+            },
+            _ => {
+                out.kind = .VmxAlu
+                return (out, "vmx_unk")
+            },
+        }
+    }
+
+    // mulli (7), subfic (8)
+    if opcd == 7u32 { out.kind = .ArithImm; return (out, "mulli") }
+    if opcd == 8u32 { out.kind = .ArithImm; return (out, "subfic") }
+
+    // cmpli (10), cmpi (11)
+    if opcd == 10u32 {
+        let bf = ppc_bits(word, 6u32, 8u32).to_u8()
+        let l_bit = ppc_bit(word, 10u32)
+        out.bf = bf
+        out.l_bit = l_bit
+        out.kind = .CompareImm
+        return (out, if l_bit { "cmpldi" } else { "cmplwi" })
+    }
+    if opcd == 11u32 {
+        let bf = ppc_bits(word, 6u32, 8u32).to_u8()
+        let l_bit = ppc_bit(word, 10u32)
+        out.bf = bf
+        out.l_bit = l_bit
+        out.kind = .CompareImm
+        return (out, if l_bit { "cmpdi" } else { "cmpwi" })
+    }
+
+    // addic (12), addic. (13), addi/li (14), addis/lis (15)
+    if opcd == 12u32 { out.kind = .ArithImm; return (out, "addic") }
+    if opcd == 13u32 { out.rc = true; out.kind = .ArithImm; return (out, "addic.") }
+    if opcd == 14u32 {
+        out.kind = .ArithImm
+        return (out, if ra == 0u8 { "li" } else { "addi" })
+    }
+    if opcd == 15u32 {
+        out.kind = .ArithImm
+        return (out, if ra == 0u8 { "lis" } else { "addis" })
+    }
+
+    // Branch conditional B-form (16)
+    if opcd == 16u32 {
+        let bo = rd
+        let bi = ra
+        let bd = ppc_bits(word, 16u32, 29u32)
+        let aa = ppc_bit(word, 30u32)
+        let lk = ppc_bit(word, 31u32)
+        let rel = sign_extend_i32(bd << 2u32, 16u32)
+        let target = if aa { rel.to_u32() } else { (addr.to_i32() + rel).to_u32() }
+        out.bo = bo
+        out.bi = bi
+        out.bf = bi >> 2u8
+        out.aa = aa
+        out.lk = lk
+        out.simm = rel
+        out.has_branch_target = true
+        out.branch_target = target
+        out.kind = if lk { .BranchCondLink } else { .BranchCond }
+        return (out, "bc")
+    }
+
+    // Syscall (17)
+    if opcd == 17u32 {
+        if ppc_bit(word, 30u32) {
+            out.kind = .Syscall
+            return (out, "sc")
+        }
+        return (out, ".word")
+    }
+
+    // Branch I-form (18)
+    if opcd == 18u32 {
+        let li = ppc_bits(word, 6u32, 29u32)
+        let aa = ppc_bit(word, 30u32)
+        let lk = ppc_bit(word, 31u32)
+        let rel = sign_extend_i32(li << 2u32, 26u32)
+        let target = if aa { rel.to_u32() } else { (addr.to_i32() + rel).to_u32() }
+        out.aa = aa
+        out.lk = lk
+        out.simm = rel
+        out.has_branch_target = true
+        out.branch_target = target
+        let m = if lk { if aa { "bla" } else { "bl" } } else { if aa { "ba" } else { "b" } }
+        out.kind = if lk { .BranchLink } else { .Branch }
+        return (out, m)
+    }
+
+    // XL-form (19)
+    if opcd == 19u32 {
+        let xo = ppc_bits(word, 21u32, 30u32)
+        let lk = ppc_bit(word, 31u32)
+        out.xo = xo.to_u16()
+        out.bo = rd
+        out.bi = ra
+        out.bf = ra >> 2u8
+        out.lk = lk
+        match xo {
+            16u32 => {
+                if rd == 20u8 && ra == 0u8 {
+                    out.kind = .BranchLr
+                    return (out, if lk { "blrl" } else { "blr" })
+                }
+                out.kind = .BranchCondLr
+                return (out, if lk { "bclrl" } else { "bclr" })
+            },
+            528u32 => {
+                if rd == 20u8 && ra == 0u8 {
+                    out.kind = .BranchCtr
+                    return (out, if lk { "bctrl" } else { "bctr" })
+                }
+                out.kind = .BranchCondCtr
+                return (out, if lk { "bcctrl" } else { "bcctr" })
+            },
+            257u32 => { out.kind = .CrLogic; return (out, "crand") },
+            449u32 => { out.kind = .CrLogic; return (out, "cror") },
+            193u32 => { out.kind = .CrLogic; return (out, "crxor") },
+            33u32  => { out.kind = .CrLogic; return (out, "crnor") },
+            225u32 => { out.kind = .CrLogic; return (out, "crnand") },
+            289u32 => { out.kind = .CrLogic; return (out, "creqv") },
+            129u32 => { out.kind = .CrLogic; return (out, "crandc") },
+            417u32 => { out.kind = .CrLogic; return (out, "crorc") },
+            0u32   => { out.kind = .CrLogic; return (out, "mcrf") },
+            18u32  => { out.kind = .CacheSync; return (out, "rfid") },
+            50u32  => { out.kind = .CacheSync; return (out, "rfi") },
+            150u32 => { out.kind = .CacheSync; return (out, "isync") },
+            _ => { return (out, ".word") },
+        }
+    }
+
+    // Rotate / shift 32-bit (20, 21, 23)
+    if opcd == 20u32 {
+        let rc = ppc_bit(word, 31u32)
+        out.sh = rb
+        out.mb = ppc_bits(word, 21u32, 25u32).to_u8()
+        out.me = ppc_bits(word, 26u32, 30u32).to_u8()
+        out.rc = rc
+        out.kind = .ShiftRotate32
+        return (out, if rc { "rlwimi." } else { "rlwimi" })
+    }
+    if opcd == 21u32 {
+        let rc = ppc_bit(word, 31u32)
+        out.sh = rb
+        out.mb = ppc_bits(word, 21u32, 25u32).to_u8()
+        out.me = ppc_bits(word, 26u32, 30u32).to_u8()
+        out.rc = rc
+        out.kind = .ShiftRotate32
+        return (out, if rc { "rlwinm." } else { "rlwinm" })
+    }
+    if opcd == 23u32 {
+        let rc = ppc_bit(word, 31u32)
+        out.mb = ppc_bits(word, 21u32, 25u32).to_u8()
+        out.me = ppc_bits(word, 26u32, 30u32).to_u8()
+        out.rc = rc
+        out.kind = .ShiftRotate32
+        return (out, if rc { "rlwnm." } else { "rlwnm" })
+    }
+
+    // Logical immediate (24..29)
+    if opcd == 24u32 {
+        if rd == 0u8 && ra == 0u8 && ui == 0u32 {
+            out.kind = .Nop
+            return (out, "nop")
+        }
+        out.kind = .LogicImm
+        return (out, "ori")
+    }
+    if opcd == 25u32 { out.kind = .LogicImm; return (out, "oris") }
+    if opcd == 26u32 { out.kind = .LogicImm; return (out, "xori") }
+    if opcd == 27u32 { out.kind = .LogicImm; return (out, "xoris") }
+    if opcd == 28u32 { out.rc = true; out.kind = .LogicImm; return (out, "andi.") }
+    if opcd == 29u32 { out.rc = true; out.kind = .LogicImm; return (out, "andis.") }
+
+    // 64-bit rotate (30)
+    if opcd == 30u32 {
+        let rc = ppc_bit(word, 31u32)
+        let sub4 = ppc_bits(word, 27u32, 30u32)
+        let sub3 = ppc_bits(word, 27u32, 29u32)
+        let mb = (ppc_bits(word, 21u32, 25u32) | (if ppc_bit(word, 26u32) { 32u32 } else { 0u32 })).to_u8()
+        let sh = (rb.to_u32() | (if ppc_bit(word, 30u32) { 32u32 } else { 0u32 })).to_u8()
+        out.rc = rc
+        out.mb = mb
+        out.me = mb
+        out.sh = sh
+        out.xo = sub4.to_u16()
+        out.kind = .ShiftRotate64
+        match sub3 {
+            0u32 => return (out, if rc { "rldicl." } else { "rldicl" }),
+            1u32 => return (out, if rc { "rldicr." } else { "rldicr" }),
+            2u32 => return (out, if rc { "rldic." } else { "rldic" }),
+            3u32 => return (out, if rc { "rldimi." } else { "rldimi" }),
+            _ => {},
+        }
+        if sub4 == 8u32 { return (out, if rc { "rldcl." } else { "rldcl" }) }
+        if sub4 == 9u32 { return (out, if rc { "rldcr." } else { "rldcr" }) }
+        return (out, "rld??")
+    }
+
+    // Extended opcode 31
+    if opcd == 31u32 {
+        let xo = ppc_bits(word, 21u32, 30u32)
+        let xo9 = ppc_bits(word, 22u32, 30u32)
+        let rc = ppc_bit(word, 31u32)
+        let oe = ppc_bit(word, 21u32)
+        out.xo = xo.to_u16()
+        out.rc = rc
+        out.oe = oe
+
+        let a2 = xo_arith_2op_mne(xo9, oe, rc)
+        if a2.len() > 0u64 {
+            out.kind = .ArithReg
+            return (out, a2)
+        }
+        let a3 = xo_arith_3op_mne(xo9, oe, rc)
+        if a3.len() > 0u64 {
+            out.kind = .ArithReg
+            return (out, a3)
+        }
+        let lm = x_logical_mne(xo, rc)
+        if lm.len() > 0u64 {
+            out.kind = .LogicReg
+            return (out, lm)
+        }
+        let sm = x_shift_mne(xo, rc)
+        if sm.len() > 0u64 {
+            if xo == 824u32 || xo == 826u32 { out.sh = rb }
+            if xo == 827u32 { out.sh = rb + 32u8 }
+            out.kind = if xo == 27u32 || xo == 539u32 || xo == 794u32 || xo == 826u32 || xo == 827u32 { .ShiftRotate64 } else { .ShiftRotate32 }
+            return (out, sm)
+        }
+
+        match xo {
+            0u32 => {
+                let bf = ppc_bits(word, 6u32, 8u32).to_u8()
+                let l_bit = ppc_bit(word, 10u32)
+                out.bf = bf
+                out.l_bit = l_bit
+                out.kind = .CompareReg
+                return (out, if l_bit { "cmpd" } else { "cmpw" })
+            },
+            32u32 => {
+                let bf = ppc_bits(word, 6u32, 8u32).to_u8()
+                let l_bit = ppc_bit(word, 10u32)
+                out.bf = bf
+                out.l_bit = l_bit
+                out.kind = .CompareReg
+                return (out, if l_bit { "cmpld" } else { "cmplw" })
+            },
+            23u32  => { out.kind = .LoadIndexed; return (out, "lwzx") },
+            55u32  => { out.kind = .LoadIndexed; return (out, "lwzux") },
+            87u32  => { out.kind = .LoadIndexed; return (out, "lbzx") },
+            119u32 => { out.kind = .LoadIndexed; return (out, "lbzux") },
+            151u32 => { out.kind = .StoreIndexed; return (out, "stwx") },
+            183u32 => { out.kind = .StoreIndexed; return (out, "stwux") },
+            215u32 => { out.kind = .StoreIndexed; return (out, "stbx") },
+            247u32 => { out.kind = .StoreIndexed; return (out, "stbux") },
+            279u32 => { out.kind = .LoadIndexed; return (out, "lhzx") },
+            311u32 => { out.kind = .LoadIndexed; return (out, "lhzux") },
+            343u32 => { out.kind = .LoadIndexed; return (out, "lhax") },
+            375u32 => { out.kind = .LoadIndexed; return (out, "lhaux") },
+            407u32 => { out.kind = .StoreIndexed; return (out, "sthx") },
+            439u32 => { out.kind = .StoreIndexed; return (out, "sthux") },
+            21u32  => { out.kind = .LoadIndexed; return (out, "ldx") },
+            53u32  => { out.kind = .LoadIndexed; return (out, "ldux") },
+            149u32 => { out.kind = .StoreIndexed; return (out, "stdx") },
+            181u32 => { out.kind = .StoreIndexed; return (out, "stdux") },
+            341u32 => { out.kind = .LoadIndexed; return (out, "lwax") },
+            373u32 => { out.kind = .LoadIndexed; return (out, "lwaux") },
+            534u32 => { out.kind = .LoadIndexed; return (out, "lwbrx") },
+            662u32 => { out.kind = .StoreIndexed; return (out, "stwbrx") },
+            790u32 => { out.kind = .LoadIndexed; return (out, "lhbrx") },
+            918u32 => { out.kind = .StoreIndexed; return (out, "sthbrx") },
+            532u32 => { out.kind = .LoadIndexed; return (out, "ldbrx") },
+            20u32  => { out.kind = .LoadReserve; return (out, "lwarx") },
+            150u32 => { out.rc = true; out.kind = .StoreConditional; return (out, "stwcx.") },
+            84u32  => { out.kind = .LoadReserve; return (out, "ldarx") },
+            214u32 => { out.rc = true; out.kind = .StoreConditional; return (out, "stdcx.") },
+            535u32 => { out.kind = .FpLoad; return (out, "lfsx") },
+            567u32 => { out.kind = .FpLoad; return (out, "lfsux") },
+            599u32 => { out.kind = .FpLoad; return (out, "lfdx") },
+            631u32 => { out.kind = .FpLoad; return (out, "lfdux") },
+            663u32 => { out.kind = .FpStore; return (out, "stfsx") },
+            695u32 => { out.kind = .FpStore; return (out, "stfsux") },
+            727u32 => { out.kind = .FpStore; return (out, "stfdx") },
+            759u32 => { out.kind = .FpStore; return (out, "stfdux") },
+            983u32 => { out.kind = .FpStore; return (out, "stfiwx") },
+            339u32 => {
+                let spr = decode_spr_num(word)
+                out.uimm = spr
+                out.kind = .SprMove
+                return (out, if spr == 8u32 { "mflr" } else if spr == 9u32 { "mfctr" } else { "mfspr" })
+            },
+            467u32 => {
+                let spr = decode_spr_num(word)
+                out.uimm = spr
+                out.kind = .SprMove
+                return (out, if spr == 8u32 { "mtlr" } else if spr == 9u32 { "mtctr" } else { "mtspr" })
+            },
+            371u32 => {
+                let tbr = decode_spr_num(word)
+                out.uimm = tbr
+                out.kind = .SprMove
+                return (out, if tbr == 269u32 { "mftbu" } else { "mftb" })
+            },
+            19u32 => { out.kind = .SprMove; return (out, "mfcr") },
+            144u32 => {
+                let crm = ppc_bits(word, 12u32, 19u32)
+                out.uimm = crm
+                out.kind = .SprMove
+                return (out, if crm == 0xFFu32 { "mtcr" } else { "mtcrf" })
+            },
+            598u32 => {
+                let l_fld = ppc_bits(word, 9u32, 10u32)
+                out.kind = .CacheSync
+                return (out, match l_fld { 1u32 => "lwsync", 2u32 => "ptesync", _ => "sync" })
+            },
+            854u32  => { out.kind = .CacheSync; return (out, "eieio") },
+            278u32  => { out.kind = .CacheSync; return (out, "dcbt") },
+            246u32  => { out.kind = .CacheSync; return (out, "dcbtst") },
+            86u32   => { out.kind = .CacheSync; return (out, "dcbf") },
+            54u32   => { out.kind = .CacheSync; return (out, "dcbst") },
+            982u32  => { out.kind = .CacheSync; return (out, "icbi") },
+            758u32  => { out.kind = .CacheSync; return (out, "dcba") },
+            1014u32 => { out.kind = .CacheSync; return (out, "dcbz") },
+            4u32    => { out.kind = .Trap; return (out, "tw") },
+            68u32   => { out.kind = .Trap; return (out, "td") },
+            597u32  => { out.kind = .LoadMultiple; return (out, "lswi") },
+            725u32  => { out.kind = .StoreMultiple; return (out, "stswi") },
+            6u32    => { out.kind = .VmxLoad; return (out, "lvsl") },
+            38u32   => { out.kind = .VmxLoad; return (out, "lvsr") },
+            103u32  => { out.kind = .VmxLoad; return (out, "lvx") },
+            359u32  => { out.kind = .VmxLoad; return (out, "lvxl") },
+            231u32  => { out.kind = .VmxStore; return (out, "stvx") },
+            487u32  => { out.kind = .VmxStore; return (out, "stvxl") },
+            7u32    => { out.kind = .VmxLoad; return (out, "lvebx") },
+            39u32   => { out.kind = .VmxLoad; return (out, "lvehx") },
+            71u32   => { out.kind = .VmxLoad; return (out, "lvewx") },
+            135u32  => { out.kind = .VmxStore; return (out, "stvebx") },
+            167u32  => { out.kind = .VmxStore; return (out, "stvehx") },
+            199u32  => { out.kind = .VmxStore; return (out, "stvewx") },
+            519u32  => { out.kind = .VmxLoad; return (out, "lvlx") },
+            551u32  => { out.kind = .VmxLoad; return (out, "lvrx") },
+            775u32  => { out.kind = .VmxLoad; return (out, "lvlxl") },
+            807u32  => { out.kind = .VmxLoad; return (out, "lvrxl") },
+            647u32  => { out.kind = .VmxStore; return (out, "stvlx") },
+            679u32  => { out.kind = .VmxStore; return (out, "stvrx") },
+            903u32  => { out.kind = .VmxStore; return (out, "stvlxl") },
+            935u32  => { out.kind = .VmxStore; return (out, "stvrxl") },
+            _ => {
+                out.kind = .Unknown
+                return (out, "op31_unk")
+            },
+        }
+    }
+
+    // D-form loads/stores (32..55)
+    match opcd {
+        32u32 => { out.kind = .Load; return (out, "lwz") },
+        33u32 => { out.kind = .Load; return (out, "lwzu") },
+        34u32 => { out.kind = .Load; return (out, "lbz") },
+        35u32 => { out.kind = .Load; return (out, "lbzu") },
+        36u32 => { out.kind = .Store; return (out, "stw") },
+        37u32 => { out.kind = .Store; return (out, "stwu") },
+        38u32 => { out.kind = .Store; return (out, "stb") },
+        39u32 => { out.kind = .Store; return (out, "stbu") },
+        40u32 => { out.kind = .Load; return (out, "lhz") },
+        41u32 => { out.kind = .Load; return (out, "lhzu") },
+        42u32 => { out.kind = .Load; return (out, "lha") },
+        43u32 => { out.kind = .Load; return (out, "lhau") },
+        44u32 => { out.kind = .Store; return (out, "sth") },
+        45u32 => { out.kind = .Store; return (out, "sthu") },
+        46u32 => { out.kind = .LoadMultiple; return (out, "lmw") },
+        47u32 => { out.kind = .StoreMultiple; return (out, "stmw") },
+        48u32 => { out.kind = .FpLoad; return (out, "lfs") },
+        49u32 => { out.kind = .FpLoad; return (out, "lfsu") },
+        50u32 => { out.kind = .FpLoad; return (out, "lfd") },
+        51u32 => { out.kind = .FpLoad; return (out, "lfdu") },
+        52u32 => { out.kind = .FpStore; return (out, "stfs") },
+        53u32 => { out.kind = .FpStore; return (out, "stfsu") },
+        54u32 => { out.kind = .FpStore; return (out, "stfd") },
+        55u32 => { out.kind = .FpStore; return (out, "stfdu") },
+        _ => {},
+    }
+
+    // DS-form loads (58) and stores (62)
+    if opcd == 58u32 {
+        let ds = sign_extend_i32(ppc_bits(word, 16u32, 29u32) << 2u32, 16u32)
+        let sub = ppc_bits(word, 30u32, 31u32)
+        out.simm = ds
+        out.xo = sub.to_u16()
+        out.kind = .Load
+        return (out, match sub { 0u32 => "ld", 1u32 => "ldu", 2u32 => "lwa", _ => "ld?" })
+    }
+    if opcd == 62u32 {
+        let ds = sign_extend_i32(ppc_bits(word, 16u32, 29u32) << 2u32, 16u32)
+        let sub = ppc_bits(word, 30u32, 31u32)
+        out.simm = ds
+        out.xo = sub.to_u16()
+        out.kind = .Store
+        return (out, match sub { 0u32 => "std", 1u32 => "stdu", _ => "std?" })
+    }
+
+    // Single-precision FP (59)
+    if opcd == 59u32 {
+        let xo5 = ppc_bits(word, 26u32, 30u32)
+        let rc = ppc_bit(word, 31u32)
+        out.xo = xo5.to_u16()
+        out.rc = rc
+        out.kind = .FpArith
+        let m = match xo5 {
+            21u32 => if rc { "fadds." } else { "fadds" },
+            20u32 => if rc { "fsubs." } else { "fsubs" },
+            25u32 => if rc { "fmuls." } else { "fmuls" },
+            18u32 => if rc { "fdivs." } else { "fdivs" },
+            29u32 => if rc { "fmadds." } else { "fmadds" },
+            28u32 => if rc { "fmsubs." } else { "fmsubs" },
+            31u32 => if rc { "fnmadds." } else { "fnmadds" },
+            30u32 => if rc { "fnmsubs." } else { "fnmsubs" },
+            22u32 => if rc { "fsqrts." } else { "fsqrts" },
+            24u32 => if rc { "fres." } else { "fres" },
+            26u32 => if rc { "frsqrtes." } else { "frsqrtes" },
+            _ => { out.kind = .Unknown; ".word" },
+        }
+        return (out, m)
+    }
+
+    // Double-precision FP (63)
+    if opcd == 63u32 {
+        let xo = ppc_bits(word, 21u32, 30u32)
+        let xo5 = ppc_bits(word, 26u32, 30u32)
+        let rc = ppc_bit(word, 31u32)
+        out.rc = rc
+        let a_mne = match xo5 {
+            21u32 => if rc { "fadd." } else { "fadd" },
+            20u32 => if rc { "fsub." } else { "fsub" },
+            25u32 => if rc { "fmul." } else { "fmul" },
+            18u32 => if rc { "fdiv." } else { "fdiv" },
+            29u32 => if rc { "fmadd." } else { "fmadd" },
+            28u32 => if rc { "fmsub." } else { "fmsub" },
+            31u32 => if rc { "fnmadd." } else { "fnmadd" },
+            30u32 => if rc { "fnmsub." } else { "fnmsub" },
+            23u32 => if rc { "fsel." } else { "fsel" },
+            22u32 => if rc { "fsqrt." } else { "fsqrt" },
+            26u32 => if rc { "frsqrte." } else { "frsqrte" },
+            24u32 => if rc { "fre." } else { "fre" },
+            _ => "",
+        }
+        if a_mne.len() > 0u64 {
+            out.xo = xo5.to_u16()
+            out.kind = .FpArith
+            return (out, a_mne)
+        }
+        out.xo = xo.to_u16()
+        match xo {
+            0u32   => { out.bf = ppc_bits(word, 6u32, 8u32).to_u8(); out.kind = .FpCompare; return (out, "fcmpu") },
+            32u32  => { out.bf = ppc_bits(word, 6u32, 8u32).to_u8(); out.kind = .FpCompare; return (out, "fcmpo") },
+            12u32  => { out.kind = .FpMisc; return (out, if rc { "frsp." } else { "frsp" }) },
+            14u32  => { out.kind = .FpMisc; return (out, if rc { "fctiw." } else { "fctiw" }) },
+            15u32  => { out.kind = .FpMisc; return (out, if rc { "fctiwz." } else { "fctiwz" }) },
+            814u32 => { out.kind = .FpMisc; return (out, if rc { "fctid." } else { "fctid" }) },
+            815u32 => { out.kind = .FpMisc; return (out, if rc { "fctidz." } else { "fctidz" }) },
+            846u32 => { out.kind = .FpMisc; return (out, if rc { "fcfid." } else { "fcfid" }) },
+            40u32  => { out.kind = .FpMisc; return (out, if rc { "fneg." } else { "fneg" }) },
+            72u32  => { out.kind = .FpMisc; return (out, if rc { "fmr." } else { "fmr" }) },
+            264u32 => { out.kind = .FpMisc; return (out, if rc { "fabs." } else { "fabs" }) },
+            136u32 => { out.kind = .FpMisc; return (out, if rc { "fnabs." } else { "fnabs" }) },
+            64u32  => { out.bf = ppc_bits(word, 6u32, 8u32).to_u8(); out.kind = .FpMisc; return (out, "mcrfs") },
+            583u32 => { out.kind = .FpMisc; return (out, if rc { "mffs." } else { "mffs" }) },
+            711u32 => { out.uimm = ppc_bits(word, 7u32, 14u32); out.kind = .FpMisc; return (out, if rc { "mtfsf." } else { "mtfsf" }) },
+            70u32  => { out.kind = .FpMisc; return (out, if rc { "mtfsb0." } else { "mtfsb0" }) },
+            38u32  => { out.kind = .FpMisc; return (out, if rc { "mtfsb1." } else { "mtfsb1" }) },
+            134u32 => { out.kind = .FpMisc; return (out, if rc { "mtfsfi." } else { "mtfsfi" }) },
+            _ => { return (out, ".word") },
+        }
+    }
+
+    (out, ".word")
+}
+
+pub fn decode_ppu_fast(word: u32, addr: u32) -> PpuInsnFast {
+    let (f, _m) = decode_ppu_fast_with_mne(word, addr)
+    f
+}
+
+// ============================================================================
+// Full Decoder With Exact Mnemonic & Operands Text
+// ============================================================================
+
+@overflow(wrap)
+priv fn format_operands_from_fast(f: PpuInsnFast, move base_mne: str) -> (str, str) {
+    let opcd = f.opcode.to_u32()
+    let b = std.bytes.Bytes.with_capacity(28u64)
+
+    if opcd == 18u32 {
+        push_hex_u32(mut b, f.branch_target, 0u64)
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    if opcd == 16u32 {
+        let mne = bc_mnemonic_full(f.bo, f.bi, f.aa, f.lk, 0u8)
+        let (_suf, has_cond, use_cr, cr) = branch_cond_parts(f.bo, f.bi)
+        if has_cond {
+            if use_cr {
+                b.push_str("cr")
+                b.push_u64(cr.to_u64())
+                b.push_str(", ")
+            }
+            push_hex_u32(mut b, f.branch_target, 0u64)
+        } else {
+            b.push_u64(f.bo.to_u64())
+            b.push_str(", ")
+            b.push_u64(f.bi.to_u64())
+            b.push_str(", ")
+            push_hex_u32(mut b, f.branch_target, 0u64)
+        }
+        return (mne, bytes_to_str(move b))
+    }
+
+    if opcd == 17u32 {
+        return (base_mne, "")
+    }
+
+    if opcd == 19u32 {
+        let xo = f.xo.to_u32()
+        if xo == 16u32 || xo == 528u32 {
+            let sk: u8 = if xo == 16u32 { 1u8 } else { 2u8 }
+            let mne = bc_mnemonic_full(f.bo, f.bi, false, f.lk, sk)
+            let (_suf, has_cond, use_cr, cr) = branch_cond_parts(f.bo, f.bi)
+            if f.bo == 20u8 && f.bi == 0u8 {
+                return (mne, "")
+            }
+            if !has_cond {
+                b.push_u64(f.bo.to_u64())
+                b.push_str(", ")
+                b.push_u64(f.bi.to_u64())
+                return (mne, bytes_to_str(move b))
+            }
+            if use_cr {
+                b.push_str("cr")
+                b.push_u64(cr.to_u64())
+                return (mne, bytes_to_str(move b))
+            }
+            return (mne, "")
+        }
+        if xo == 0u32 {
+            b.push_str("cr")
+            b.push_u64((f.rd >> 2u8).to_u64())
+            b.push_str(", cr")
+            b.push_u64((f.ra >> 2u8).to_u64())
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 50u32 || xo == 150u32 || xo == 18u32 {
+            return (base_mne, "")
+        }
+        if f.kind is .CrLogic {
+            b.push_u64(f.rd.to_u64())
+            b.push_str(", ")
+            b.push_u64(f.ra.to_u64())
+            b.push_str(", ")
+            b.push_u64(f.rb.to_u64())
+            return (base_mne, bytes_to_str(move b))
+        }
+        push_hex_u32(mut b, f.raw, 8u64)
+        return (".word", bytes_to_str(move b))
+    }
+
+    if opcd == 14u32 || opcd == 15u32 {
+        push_reg(mut b, 0x72u8, f.rd)
+        if f.ra != 0u8 {
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.ra)
+        }
+        b.push_str(", ")
+        if opcd == 14u32 { push_i32_dec(mut b, f.simm) } else { push_hex_u32(mut b, f.uimm, 0u64) }
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    if opcd == 24u32 && f.kind is .Nop {
+        return ("nop", "")
+    }
+    if opcd >= 24u32 && opcd <= 29u32 {
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.rd)
+        b.push_str(", ")
+        push_hex_u32(mut b, f.uimm, 0u64)
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    if opcd == 7u32 || opcd == 8u32 || opcd == 12u32 || opcd == 13u32 {
+        push_reg(mut b, 0x72u8, f.rd)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        push_i32_dec(mut b, f.simm)
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    if opcd == 10u32 || opcd == 11u32 {
+        if f.bf != 0u8 {
+            b.push_str("cr")
+            b.push_u64(f.bf.to_u64())
+            b.push_str(", ")
+        }
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        if opcd == 10u32 { push_hex_u32(mut b, f.uimm, 0u64) } else { push_i32_dec(mut b, f.simm) }
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    if (opcd >= 32u32 && opcd <= 55u32) || opcd == 58u32 || opcd == 62u32 {
+        let reg_ch: u8 = if opcd >= 48u32 && opcd <= 55u32 { 0x66u8 } else { 0x72u8 }
+        push_reg(mut b, reg_ch, f.rd)
+        b.push_str(", ")
+        push_disp_hex(mut b, f.simm)
+        b.push_byte(0x28u8)
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_byte(0x29u8)
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    if opcd == 20u32 || opcd == 21u32 {
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.rd)
+        b.push_str(", ")
+        b.push_u64(f.sh.to_u64())
+        b.push_str(", ")
+        b.push_u64(f.mb.to_u64())
+        b.push_str(", ")
+        b.push_u64(f.me.to_u64())
+        return (base_mne, bytes_to_str(move b))
+    }
+    if opcd == 23u32 {
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.rd)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.rb)
+        b.push_str(", ")
+        b.push_u64(f.mb.to_u64())
+        b.push_str(", ")
+        b.push_u64(f.me.to_u64())
+        return (base_mne, bytes_to_str(move b))
+    }
+    if opcd == 30u32 {
+        let sub4 = f.xo.to_u32()
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.rd)
+        b.push_str(", ")
+        if sub4 == 8u32 || sub4 == 9u32 {
+            push_reg(mut b, 0x72u8, f.rb)
+        } else {
+            b.push_u64(f.sh.to_u64())
+        }
+        b.push_str(", ")
+        b.push_u64(f.mb.to_u64())
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    if opcd == 31u32 {
+        let xo = f.xo.to_u32()
+        let xo9 = xo & 0x1FFu32
+        if f.kind is .ArithReg {
+            push_reg(mut b, 0x72u8, f.rd)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.ra)
+            if !(xo9 == 202u32 || xo9 == 234u32 || xo9 == 200u32 || xo9 == 232u32 || xo9 == 104u32) {
+                b.push_str(", ")
+                push_reg(mut b, 0x72u8, f.rb)
+            }
+            return (base_mne, bytes_to_str(move b))
+        }
+        if f.kind is .LogicReg {
+            push_reg(mut b, 0x72u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.rd)
+            if !(xo == 954u32 || xo == 922u32 || xo == 986u32 || xo == 26u32 || xo == 58u32) {
+                b.push_str(", ")
+                push_reg(mut b, 0x72u8, f.rb)
+            }
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 24u32 || xo == 536u32 || xo == 792u32 || xo == 824u32 ||
+           xo == 27u32 || xo == 539u32 || xo == 794u32 || xo == 826u32 || xo == 827u32 {
+            push_reg(mut b, 0x72u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.rd)
+            b.push_str(", ")
+            if xo == 824u32 || xo == 826u32 || xo == 827u32 {
+                b.push_u64(f.sh.to_u64())
+            } else {
+                push_reg(mut b, 0x72u8, f.rb)
+            }
+            return (base_mne, bytes_to_str(move b))
+        }
+        if f.kind is .CompareReg {
+            if f.bf != 0u8 {
+                b.push_str("cr")
+                b.push_u64(f.bf.to_u64())
+                b.push_str(", ")
+            }
+            push_reg(mut b, 0x72u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.rb)
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 339u32 {
+            push_reg(mut b, 0x72u8, f.rd)
+            if f.uimm != 8u32 && f.uimm != 9u32 {
+                b.push_str(", ")
+                let sn = spr_name(f.uimm)
+                if sn == "spr" {
+                    b.push_str("spr")
+                    b.push_u64(f.uimm.to_u64())
+                } else {
+                    b.push_str(sn)
+                }
+            }
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 467u32 {
+            if f.uimm != 8u32 && f.uimm != 9u32 {
+                let sn = spr_name(f.uimm)
+                if sn == "spr" {
+                    b.push_str("spr")
+                    b.push_u64(f.uimm.to_u64())
+                } else {
+                    b.push_str(sn)
+                }
+                b.push_str(", ")
+            }
+            push_reg(mut b, 0x72u8, f.rd)
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 371u32 || xo == 19u32 {
+            push_reg(mut b, 0x72u8, f.rd)
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 144u32 {
+            if f.uimm != 0xFFu32 {
+                push_hex_u32(mut b, f.uimm, 2u64)
+                b.push_str(", ")
+            }
+            push_reg(mut b, 0x72u8, f.rd)
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 598u32 || xo == 854u32 {
+            return (base_mne, "")
+        }
+        if xo == 278u32 || xo == 246u32 || xo == 86u32 || xo == 54u32 ||
+           xo == 982u32 || xo == 758u32 || xo == 1014u32 {
+            push_reg(mut b, 0x72u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.rb)
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 4u32 || xo == 68u32 {
+            b.push_u64(f.rd.to_u64())
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.rb)
+            return (base_mne, bytes_to_str(move b))
+        }
+        if xo == 597u32 || xo == 725u32 {
+            push_reg(mut b, 0x72u8, f.rd)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.ra)
+            b.push_str(", ")
+            b.push_u64(f.rb.to_u64())
+            return (base_mne, bytes_to_str(move b))
+        }
+        if f.kind is .VmxLoad || f.kind is .VmxStore {
+            push_reg(mut b, 0x76u8, f.rd)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x72u8, f.rb)
+            return (base_mne, bytes_to_str(move b))
+        }
+        let dch: u8 = if f.kind is .FpLoad || f.kind is .FpStore { 0x66u8 } else { 0x72u8 }
+        push_reg(mut b, dch, f.rd)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.rb)
+        let mne = if base_mne == "op31_unk" { make_op31_unknown_mne(xo) } else { base_mne }
+        return (mne, bytes_to_str(move b))
+    }
+
+    if opcd == 59u32 || opcd == 63u32 {
+        let xo = f.xo.to_u32()
+        if f.kind is .FpCompare {
+            b.push_str("cr")
+            b.push_u64(f.bf.to_u64())
+            b.push_str(", ")
+            push_reg(mut b, 0x66u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x66u8, f.rb)
+            return (base_mne, bytes_to_str(move b))
+        }
+        if f.kind is .FpArith {
+            push_reg(mut b, 0x66u8, f.rd)
+            b.push_str(", ")
+            if xo == 25u32 {
+                push_reg(mut b, 0x66u8, f.ra)
+                b.push_str(", ")
+                push_reg(mut b, 0x66u8, f.rc_reg)
+            } else if xo == 29u32 || xo == 28u32 || xo == 31u32 || xo == 30u32 || xo == 23u32 {
+                push_reg(mut b, 0x66u8, f.ra)
+                b.push_str(", ")
+                push_reg(mut b, 0x66u8, f.rc_reg)
+                b.push_str(", ")
+                push_reg(mut b, 0x66u8, f.rb)
+            } else if xo == 22u32 || xo == 24u32 || xo == 26u32 {
+                push_reg(mut b, 0x66u8, f.rb)
+            } else {
+                push_reg(mut b, 0x66u8, f.ra)
+                b.push_str(", ")
+                push_reg(mut b, 0x66u8, f.rb)
+            }
+            return (base_mne, bytes_to_str(move b))
+        }
+        if f.kind is .FpMisc {
+            if xo == 583u32 {
+                push_reg(mut b, 0x66u8, f.rd)
+            } else if xo == 711u32 {
+                push_hex_u32(mut b, f.uimm, 2u64)
+                b.push_str(", ")
+                push_reg(mut b, 0x66u8, f.rb)
+            } else if xo == 64u32 {
+                b.push_str("cr")
+                b.push_u64(f.bf.to_u64())
+                b.push_str(", cr")
+                b.push_u64((f.ra >> 2u8).to_u64())
+            } else if xo == 70u32 || xo == 38u32 {
+                b.push_u64(f.rd.to_u64())
+            } else if xo == 134u32 {
+                b.push_str("cr")
+                b.push_u64((f.rd >> 2u8).to_u64())
+                b.push_str(", ")
+                b.push_u64((f.rb >> 1u8).to_u64())
+            } else {
+                push_reg(mut b, 0x66u8, f.rd)
+                b.push_str(", ")
+                push_reg(mut b, 0x66u8, f.rb)
+            }
+            return (base_mne, bytes_to_str(move b))
+        }
+    }
+
+    if opcd == 4u32 {
+        let xo = f.xo.to_u32()
+        let mne = if base_mne == "vmx_unk" { make_vmx_unknown_mne(xo) } else { base_mne }
+        let xo6 = ppc_bits(f.raw, 26u32, 31u32)
+        if vmx_va_mne(xo6).len() > 0u64 {
+            push_reg(mut b, 0x76u8, f.rd)
+            b.push_str(", ")
+            push_reg(mut b, 0x76u8, f.ra)
+            b.push_str(", ")
+            push_reg(mut b, 0x76u8, f.rb)
+            b.push_str(", ")
+            if xo6 == 44u32 {
+                b.push_u64(f.rc_reg.to_u64())
+            } else {
+                push_reg(mut b, 0x76u8, f.rc_reg)
+            }
+            return (mne, bytes_to_str(move b))
+        }
+        if f.kind is .VmxSplat && (xo == 780u32 || xo == 844u32 || xo == 908u32) {
+            push_reg(mut b, 0x76u8, f.rd)
+            b.push_str(", ")
+            push_i32_dec(mut b, f.simm)
+            return (mne, bytes_to_str(move b))
+        }
+        if (f.kind is .VmxSplat || f.kind is .VmxConvert) &&
+           (xo == 524u32 || xo == 588u32 || xo == 652u32 ||
+            xo == 778u32 || xo == 842u32 || xo == 906u32 || xo == 970u32) {
+            push_reg(mut b, 0x76u8, f.rd)
+            b.push_str(", ")
+            push_reg(mut b, 0x76u8, f.rb)
+            b.push_str(", ")
+            b.push_u64(f.uimm.to_u64())
+            return (mne, bytes_to_str(move b))
+        }
+        if xo == 266u32 || xo == 330u32 || xo == 394u32 || xo == 458u32 ||
+           xo == 522u32 || xo == 586u32 || xo == 650u32 || xo == 714u32 ||
+           xo == 526u32 || xo == 590u32 || xo == 654u32 || xo == 718u32 {
+            push_reg(mut b, 0x76u8, f.rd)
+            b.push_str(", ")
+            push_reg(mut b, 0x76u8, f.rb)
+            return (mne, bytes_to_str(move b))
+        }
+        push_reg(mut b, 0x76u8, f.rd)
+        b.push_str(", ")
+        push_reg(mut b, 0x76u8, f.ra)
+        b.push_str(", ")
+        push_reg(mut b, 0x76u8, f.rb)
+        return (mne, bytes_to_str(move b))
+    }
+
+    if opcd == 2u32 || opcd == 3u32 {
+        b.push_u64(f.rd.to_u64())
+        b.push_str(", ")
+        push_reg(mut b, 0x72u8, f.ra)
+        b.push_str(", ")
+        push_i32_dec(mut b, f.simm)
+        return (base_mne, bytes_to_str(move b))
+    }
+
+    push_hex_u32(mut b, f.raw, 8u64)
+    (".word", bytes_to_str(move b))
+}
+
+pub fn expand_fast_insn(f: PpuInsnFast, move base_mne: str) -> PpuInsn {
+    let (mne, ops) = format_operands_from_fast(f, move base_mne)
+    PpuInsn {
+        addr: f.addr,
+        raw: f.raw,
+        opcode: f.opcode,
+        xo: f.xo,
+        mnemonic: mne,
+        operands: ops,
+        comment: "",
+        kind: f.kind,
+        rd: f.rd,
+        ra: f.ra,
+        rb: f.rb,
+        rc_reg: f.rc_reg,
+        bf: f.bf,
+        bo: f.bo,
+        bi: f.bi,
+        simm: f.simm,
+        uimm: f.uimm,
+        sh: f.sh,
+        mb: f.mb,
+        me: f.me,
+        rc: f.rc,
+        oe: f.oe,
+        aa: f.aa,
+        lk: f.lk,
+        l_bit: f.l_bit,
+        has_branch_target: f.has_branch_target,
+        branch_target: f.branch_target,
+    }
+}
+
+pub fn decode_ppu_insn(word: u32, addr: u32) -> PpuInsn {
+    let (f, mne) = decode_ppu_fast_with_mne(word, addr)
+    expand_fast_insn(f, move mne)
+}
+
+pub fn format_ppu_insn(insn: PpuInsn) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    push_hex_u32_bare(mut b, insn.addr, 8u64)
+    b.push_str(":  ")
+    push_hex_u32_bare(mut b, insn.raw, 8u64)
+    b.push_str("  ")
+    b.push_str(insn.mnemonic)
+    let pad = if insn.mnemonic.len() < 10u64 { 10u64 - insn.mnemonic.len() } else { 1u64 }
+    for _i in 0u64..pad {
+        b.push_byte(0x20u8)
+    }
+    b.push_str(insn.operands)
+    if insn.comment.len() > 0u64 {
+        b.push_str("  ; ")
+        b.push_str(insn.comment)
+    }
+    bytes_to_str(move b)
+}
+
+@overflow(wrap)
+pub fn disassemble_bytes(data: [u8], base_addr: u32, big_endian: bool) -> Vec<PpuInsn> {
+    let count = data.len() / 4u64
+    let out = Vec.with_capacity<PpuInsn>(count)
+    for i in 0u64..count {
+        let off = i * 4u64
+        let raw = if big_endian { ps3_core.read_be_u32(data, off) } else { ps3_core.read_le_u32(data, off) }
+        out.push(decode_ppu_insn(raw, base_addr + off.to_u32()))
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn detect_functions_heuristic(insns: [PpuInsn]) -> Vec<HeuristicFunc> {
+    let out: Vec<HeuristicFunc> = []
+    let n = insns.len()
+    let has_start = false
+    let start_addr: u32 = 0u32
+    for i in 0u64..n {
+        let insn = insns[i]
+        if insn.mnemonic == "mflr" && insn.rd == 0u8 {
+            let lim = if i + 4u64 < n { i + 4u64 } else { n }
+            for j in (i + 1u64)..lim {
+                let nxt = insns[j]
+                if (nxt.mnemonic == "stw" || nxt.mnemonic == "std") && nxt.rd == 0u8 && nxt.ra == 1u8 {
+                    has_start = true
+                    start_addr = insn.addr
+                    break
+                }
+            }
+        }
+        if insn.mnemonic == "blr" && has_start {
+            let end_addr = insn.addr + 4u32
+            out.push(HeuristicFunc { start: start_addr, end: end_addr, size: end_addr - start_addr })
+            has_start = false
+        } else if insn.mnemonic == "bctr" && has_start {
+            if i + 1u64 < n && insns[i + 1u64].mnemonic == "mflr" {
+                let end_addr = insn.addr + 4u32
+                out.push(HeuristicFunc { start: start_addr, end: end_addr, size: end_addr - start_addr })
+                has_start = false
+            }
+        }
+    }
+    out
+}

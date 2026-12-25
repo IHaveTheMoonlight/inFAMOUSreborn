@@ -1,0 +1,256 @@
+namespace ps3_ppu
+
+pub const PPU_TLS_IMG: u32 = 0x10F00000u32
+pub const PPU_TLS_BIAS: u32 = 0x7000u32
+pub const PPU_TLS_TP: u32 = 0x10F07000u32
+pub const PPU_SYS_TLS_BASE: u32 = 0x0E000000u32
+pub const PPU_TLS_LIMIT: u32 = 0x11000000u32
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// ============================================================================
+// PPU Store Observer (port of ps3recomp/runtime/ppu/ppu_store_observer.h)
+// Reports attempted 32-bit stores inside [begin, begin + size) before commit.
+// Zero size disables observation with no overhead.
+// ============================================================================
+
+pub struct PpuStoreObserver {
+    pub begin: u32
+    pub size: u32
+    pub notify: Option<fn(u32, u32, u32)>
+}
+
+pub fn PpuStoreObserver.disabled() -> PpuStoreObserver {
+    PpuStoreObserver {
+        begin: 0u32,
+        size: 0u32,
+        notify: .None,
+    }
+}
+
+pub fn PpuStoreObserver.new(begin: u32, size: u32, notify: fn(u32, u32, u32)) -> PpuStoreObserver {
+    PpuStoreObserver {
+        begin,
+        size,
+        notify: .Some(notify),
+    }
+}
+
+@overflow(wrap)
+pub fn PpuStoreObserver.matches(obs: PpuStoreObserver, addr: u32) -> bool {
+    if obs.size == 0u32 { return false }
+    let delta = addr - obs.begin
+    delta < obs.size
+}
+
+@overflow(wrap)
+pub fn vm_write32_observed(
+    mut vm: ps3_vm.GuestVm,
+    obs: PpuStoreObserver,
+    addr: u32,
+    val: u32,
+    caller_lr: u32,
+) {
+    if obs.matches(addr) {
+        if obs.notify is .Some(cb) {
+            cb(addr, val, caller_lr)
+        }
+    }
+    vm.write_u32(addr, val)
+}
+
+// ============================================================================
+// v243A Lean Guest Memory Line Flags (port of ppu_memory_v243.h)
+// Bit 0: line reserved by an SPU lock-line (GETLLAR)
+// Bit 1: out of line for every store width (null page 0..0xFFF, last 4GB line)
+// Bit 2: out of line for 32-bit stores (>= 0xE0000000, 0xDFFFFFFC, FIFO line)
+// ============================================================================
+
+pub const PPU_STFLAG_SPU_RESV: u8 = 0x01u8
+pub const PPU_STFLAG_ALL_SLOW: u8 = 0x02u8
+pub const PPU_STFLAG_W32_SLOW: u8 = 0x04u8
+
+pub struct PpuMemLean {
+    pub fifo_put_addr: u32
+    pub fifo_get_addr: u32
+    pub reserved_lines: Set<u32>
+    pub enabled: bool
+}
+
+pub fn PpuMemLean.new(hle_inject_base: u32) -> PpuMemLean {
+    PpuMemLean {
+        fifo_put_addr: hle_inject_base + 0x2000u32,
+        fifo_get_addr: hle_inject_base + 0x2008u32,
+        reserved_lines: Set.new(),
+        enabled: true,
+    }
+}
+
+@overflow(wrap)
+pub fn PpuMemLean.reserve_line(mut lean: PpuMemLean, addr: u32) {
+    let _ = lean.reserved_lines.insert(addr >> 7u32)
+}
+
+@overflow(wrap)
+pub fn PpuMemLean.release_line(mut lean: PpuMemLean, addr: u32) {
+    let _ = lean.reserved_lines.remove(addr >> 7u32)
+}
+
+@overflow(wrap)
+pub fn PpuMemLean.line_flags(lean: PpuMemLean, addr: u32) -> u8 {
+    let line = addr >> 7u32
+    let flags: u8 = 0u8
+    if lean.reserved_lines.contains(line) {
+        flags = flags | PPU_STFLAG_SPU_RESV
+    }
+    if addr < 0x1000u32 || line == 0x01FFFFFFu32 {
+        flags = flags | PPU_STFLAG_ALL_SLOW
+    }
+    if addr >= 0xE0000000u32 || line == (0xDFFFFFFCu32 >> 7u32) || line == (lean.fifo_put_addr >> 7u32) {
+        flags = flags | PPU_STFLAG_W32_SLOW
+    }
+    flags
+}
+
+@overflow(wrap)
+pub fn PpuMemLean.is_fast_store(lean: PpuMemLean, addr: u32, width_bytes: u32) -> bool {
+    if !lean.enabled { return false }
+    let mask = if width_bytes == 4u32 { 0x07u8 } else { 0x03u8 }
+    (lean.line_flags(addr) & mask) == 0u8
+}
+
+@overflow(wrap)
+pub fn PpuMemLean.is_fast_load32(lean: PpuMemLean, addr: u32) -> bool {
+    lean.enabled && addr <= 0xDFFFFFFCu32 && addr != lean.fifo_get_addr
+}
+
+// ============================================================================
+// PPU TLS Manager (port of ppu_loader.cpp TLS allocator & sys_initialize_tls)
+// PS3 static TLS layout: r13 (TP) = block + 0x7000; TLS data sits at r13-0x7000
+// ============================================================================
+
+pub struct PpuTlsManager {
+    pub template_vaddr: u32
+    pub template_filesz: u32
+    pub template_memsz: u32
+    pub main_block_addr: u32
+    pub next_block_addr: u32
+    pub sys_tls_next: u32
+    pub limit: u32
+}
+
+pub fn PpuTlsManager.new() -> PpuTlsManager {
+    PpuTlsManager {
+        template_vaddr: 0u32,
+        template_filesz: 0u32,
+        template_memsz: 0u32,
+        main_block_addr: 0u32,
+        next_block_addr: PPU_TLS_IMG,
+        sys_tls_next: PPU_SYS_TLS_BASE,
+        limit: PPU_TLS_LIMIT,
+    }
+}
+
+pub fn PpuTlsManager.set_template(mut tls: PpuTlsManager, vaddr: u32, filesz: u32, memsz: u32) {
+    tls.template_vaddr = vaddr
+    tls.template_filesz = filesz
+    tls.template_memsz = memsz
+}
+
+@overflow(wrap)
+priv fn tls_align_block(memsz: u32) -> u32 {
+    ps3_vm.align_up(memsz + PPU_TLS_BIAS + 0x1000u32, ps3_vm.VM_PAGE_SIZE)
+}
+
+@overflow(wrap)
+pub fn PpuTlsManager.alloc_main_tls(
+    mut tls: PpuTlsManager,
+    mut vm: ps3_vm.GuestVm,
+    mut ctx: ps3_cpu_state.PpuContext,
+) -> u32 {
+    if tls.template_memsz == 0u32 {
+        return 0u32
+    }
+    let total = tls_align_block(tls.template_memsz)
+    let block = PPU_TLS_IMG
+    if block + total > tls.limit || block + total < block {
+        return 0u32
+    }
+    let _ = vm.map_region(block, total, ps3_vm.PROT_RW)
+    if tls.template_filesz > 0u32 {
+        vm.memcpy(block, tls.template_vaddr, tls.template_filesz.to_u64())
+    }
+    if tls.template_memsz > tls.template_filesz {
+        vm.memset(block + tls.template_filesz, 0u8, (tls.template_memsz - tls.template_filesz).to_u64())
+    }
+    tls.main_block_addr = block
+    tls.next_block_addr = block + total
+    let tp = block + PPU_TLS_BIAS
+    ctx.gpr[13] = tp.to_u64()
+    tp
+}
+
+@overflow(wrap)
+pub fn PpuTlsManager.alloc_thread_tls(
+    mut tls: PpuTlsManager,
+    mut vm: ps3_vm.GuestVm,
+) -> u32 {
+    if tls.template_memsz == 0u32 {
+        return 0u32
+    }
+    let total = tls_align_block(tls.template_memsz)
+    if tls.main_block_addr == 0u32 {
+        tls.main_block_addr = PPU_TLS_IMG
+        tls.next_block_addr = PPU_TLS_IMG + total
+    }
+    let block = tls.next_block_addr
+    if block + total > tls.limit || block + total < block {
+        return 0u32
+    }
+    let _ = vm.map_region(block, total, ps3_vm.PROT_RW)
+    if tls.template_filesz > 0u32 {
+        vm.memcpy(block, tls.template_vaddr, tls.template_filesz.to_u64())
+    }
+    if tls.template_memsz > tls.template_filesz {
+        vm.memset(block + tls.template_filesz, 0u8, (tls.template_memsz - tls.template_filesz).to_u64())
+    }
+    tls.next_block_addr = block + total
+    block + PPU_TLS_BIAS
+}
+
+// sys_initialize_tls(r3=main_thread_id, r4=tls_seg_addr, r5=tls_seg_size, r6=tls_mem_size)
+// Port of ps3recomp/runtime/ppu/ppu_sysprx.cpp:sys_initialize_tls
+@overflow(wrap)
+pub fn sys_initialize_tls(
+    mut tls: PpuTlsManager,
+    mut vm: ps3_vm.GuestVm,
+    mut ctx: ps3_cpu_state.PpuContext,
+) -> i32 {
+    let seg_addr = ctx.gpr[4].to_u32()
+    let seg_size = ctx.gpr[5].to_u32()
+    let mem_size = ctx.gpr[6].to_u32()
+
+    let block = tls.sys_tls_next
+    let total = tls_align_block(mem_size)
+    if block + total < block {
+        ctx.set_ret_i32(ps3_core.CELL_ENOMEM)
+        return ps3_core.CELL_ENOMEM
+    }
+    tls.sys_tls_next = block + total
+    tls.template_vaddr = seg_addr
+    tls.template_filesz = seg_size
+    tls.template_memsz = mem_size
+
+    let _ = vm.map_region(block, total, ps3_vm.PROT_RW)
+    if seg_addr != 0u32 && seg_size > 0u32 {
+        vm.memcpy(block, seg_addr, seg_size.to_u64())
+    }
+    if mem_size > seg_size {
+        vm.memset(block + seg_size, 0u8, (mem_size - seg_size).to_u64())
+    }
+    ctx.gpr[13] = (block + PPU_TLS_BIAS).to_u64()
+    ctx.set_ret_i32(ps3_core.CELL_OK)
+    ps3_core.CELL_OK
+}

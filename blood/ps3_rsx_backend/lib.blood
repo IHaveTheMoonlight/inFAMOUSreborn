@@ -1,0 +1,608 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// PS3 RSX Backend Constants, Formats, State Keying & Platform Selection
+// Ported faithfully into pure Blood v0.0.21 from:
+//   - ps3recomp/libs/video/rsx_draw_engine.h / .c
+//   - ps3recomp/libs/video/rsx_live_draw.h / rsx_live_draw_config.c
+//   - ps3recomp/libs/video/rsx_null_backend.h / .c
+//   - ps3recomp/libs/video/rsx_d3d12_backend.h / .c / rsx_d3d12_abi.h
+//   - ps3recomp/libs/video/rsx_dlss.h / .cpp
+//   - ps3recomp/libs/video/rsx_ui_overlay.c / rsx_ui_trainer.h
+//   - ps3recomp/libs/video/rsx_particle_resolution.h
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// ---- RSX backend surface & texture formats (rsx_be_format) ----------------
+pub const RSX_BE_FMT_NONE: u32 = 0u32
+pub const RSX_BE_FMT_R8: u32 = 1u32
+pub const RSX_BE_FMT_R8G8: u32 = 2u32
+pub const RSX_BE_FMT_R8G8B8A8: u32 = 3u32
+pub const RSX_BE_FMT_BC1: u32 = 4u32
+pub const RSX_BE_FMT_BC2: u32 = 5u32
+pub const RSX_BE_FMT_BC3: u32 = 6u32
+pub const RSX_BE_FMT_R16: u32 = 7u32
+pub const RSX_BE_FMT_R16G16: u32 = 8u32
+pub const RSX_BE_FMT_R16G16F: u32 = 9u32
+pub const RSX_BE_FMT_R16G16B16A16F: u32 = 10u32
+pub const RSX_BE_FMT_R32F: u32 = 11u32
+pub const RSX_BE_FMT_R32G32B32A32F: u32 = 12u32
+
+// ---- NV4097 surface format codes ------------------------------------------
+pub const RSX_SURFACE_FMT_A8R8G8B8: u32 = 0x08u32
+pub const RSX_SURFACE_FMT_F_W16Z16Y16X16: u32 = 0x0Bu32
+pub const RSX_SURFACE_FMT_F_W32Z32Y32X32: u32 = 0x0Cu32
+pub const RSX_SURFACE_FMT_F_X32: u32 = 0x0Du32
+
+// ---- RSX memory locations -------------------------------------------------
+pub const RSX_LOCATION_LOCAL: u32 = 0u32
+pub const RSX_LOCATION_MAIN: u32 = 1u32
+
+// ---- RSX surface color target selectors -----------------------------------
+pub const CELL_GCM_SURFACE_TARGET_NONE: u32 = 0u32
+pub const CELL_GCM_SURFACE_TARGET_0: u32 = 1u32
+pub const CELL_GCM_SURFACE_TARGET_1: u32 = 2u32
+pub const CELL_GCM_SURFACE_TARGET_MRT1: u32 = 0x13u32
+pub const CELL_GCM_SURFACE_TARGET_MRT2: u32 = 0x17u32
+pub const CELL_GCM_SURFACE_TARGET_MRT3: u32 = 0x1Fu32
+
+// ---- RSX primitives (NV4097_SET_BEGIN_END) --------------------------------
+pub const RSX_PRIMITIVE_POINTS: u32 = 1u32
+pub const RSX_PRIMITIVE_LINES: u32 = 2u32
+pub const RSX_PRIMITIVE_LINE_LOOP: u32 = 3u32
+pub const RSX_PRIMITIVE_LINE_STRIP: u32 = 4u32
+pub const RSX_PRIMITIVE_TRIANGLES: u32 = 5u32
+pub const RSX_PRIMITIVE_TRIANGLE_STRIP: u32 = 6u32
+pub const RSX_PRIMITIVE_TRIANGLE_FAN: u32 = 7u32
+pub const RSX_PRIMITIVE_QUADS: u32 = 8u32
+pub const RSX_PRIMITIVE_QUAD_STRIP: u32 = 9u32
+pub const RSX_PRIMITIVE_POLYGON: u32 = 10u32
+
+// ---- NV4097 compare functions (GL enums) ----------------------------------
+pub const RSX_CMP_NEVER: u32 = 0x0200u32
+pub const RSX_CMP_LESS: u32 = 0x0201u32
+pub const RSX_CMP_EQUAL: u32 = 0x0202u32
+pub const RSX_CMP_LEQUAL: u32 = 0x0203u32
+pub const RSX_CMP_GREATER: u32 = 0x0204u32
+pub const RSX_CMP_NOTEQUAL: u32 = 0x0205u32
+pub const RSX_CMP_GEQUAL: u32 = 0x0206u32
+pub const RSX_CMP_ALWAYS: u32 = 0x0207u32
+
+// ---- NV4097 blend factors (GL enums) --------------------------------------
+pub const RSX_BLEND_ZERO: u32 = 0u32
+pub const RSX_BLEND_ONE: u32 = 1u32
+pub const RSX_BLEND_SRC_COLOR: u32 = 0x0300u32
+pub const RSX_BLEND_ONE_MINUS_SRC_COLOR: u32 = 0x0301u32
+pub const RSX_BLEND_SRC_ALPHA: u32 = 0x0302u32
+pub const RSX_BLEND_ONE_MINUS_SRC_ALPHA: u32 = 0x0303u32
+pub const RSX_BLEND_DST_ALPHA: u32 = 0x0304u32
+pub const RSX_BLEND_ONE_MINUS_DST_ALPHA: u32 = 0x0305u32
+pub const RSX_BLEND_DST_COLOR: u32 = 0x0306u32
+pub const RSX_BLEND_ONE_MINUS_DST_COLOR: u32 = 0x0307u32
+pub const RSX_BLEND_SRC_ALPHA_SATURATE: u32 = 0x0308u32
+
+// ---- NV4097 blend equations (GL enums) ------------------------------------
+pub const RSX_BLEND_EQ_ADD: u32 = 0x8006u32
+pub const RSX_BLEND_EQ_MIN: u32 = 0x8007u32
+pub const RSX_BLEND_EQ_MAX: u32 = 0x8008u32
+pub const RSX_BLEND_EQ_SUBTRACT: u32 = 0x800Au32
+pub const RSX_BLEND_EQ_REVERSE_SUBTRACT: u32 = 0x800Bu32
+
+// ---- NV4097 stencil ops (GL enums) ----------------------------------------
+pub const RSX_STENCIL_ZERO: u32 = 0u32
+pub const RSX_STENCIL_KEEP: u32 = 0x1E00u32
+pub const RSX_STENCIL_REPLACE: u32 = 0x1E01u32
+pub const RSX_STENCIL_INCR: u32 = 0x1E02u32
+pub const RSX_STENCIL_DECR: u32 = 0x1E03u32
+pub const RSX_STENCIL_INVERT: u32 = 0x150Au32
+pub const RSX_STENCIL_INCR_WRAP: u32 = 0x8507u32
+pub const RSX_STENCIL_DECR_WRAP: u32 = 0x8508u32
+
+// ---- NV4097 cull face & front face ----------------------------------------
+pub const RSX_CULL_FRONT: u32 = 0x0404u32
+pub const RSX_CULL_BACK: u32 = 0x0405u32
+pub const RSX_CULL_FRONT_AND_BACK: u32 = 0x0408u32
+pub const RSX_FRONT_CW: u32 = 0x0900u32
+pub const RSX_FRONT_CCW: u32 = 0x0901u32
+
+// ---- Clear surface flags (NV4097_CLEAR_SURFACE) ---------------------------
+pub const RSX_CLEAR_DEPTH: u32 = 0x01u32
+pub const RSX_CLEAR_STENCIL: u32 = 0x02u32
+pub const RSX_CLEAR_RED: u32 = 0x10u32
+pub const RSX_CLEAR_GREEN: u32 = 0x20u32
+pub const RSX_CLEAR_BLUE: u32 = 0x40u32
+pub const RSX_CLEAR_ALPHA: u32 = 0x80u32
+pub const RSX_CLEAR_COLOR_RGBA: u32 = 0xF0u32
+pub const RSX_CLEAR_ALL: u32 = 0xF3u32
+
+// ---- Engine color mask bits (RSX ARGB register packing) -------------------
+pub const RSX_COLOR_MASK_B: u32 = 0x000000FFu32
+pub const RSX_COLOR_MASK_G: u32 = 0x0000FF00u32
+pub const RSX_COLOR_MASK_R: u32 = 0x00FF0000u32
+pub const RSX_COLOR_MASK_A: u32 = 0xFF000000u32
+pub const RSX_COLOR_MASK_ALL: u32 = 0xFFFFFFFFu32
+
+// ---- Texture wrap modes (RSX 1..8 codes) ----------------------------------
+pub const RSX_WRAP_REPEAT: u8 = 1u8
+pub const RSX_WRAP_MIRRORED_REPEAT: u8 = 2u8
+pub const RSX_WRAP_CLAMP_TO_EDGE: u8 = 3u8
+pub const RSX_WRAP_CLAMP_TO_BORDER: u8 = 4u8
+pub const RSX_WRAP_CLAMP: u8 = 5u8
+
+// ---- Flush reasons (rsx_draw_engine.h) ------------------------------------
+pub const RSX_BE_FLUSH_VERTEX_RING: u32 = 0u32
+pub const RSX_BE_FLUSH_GUEST_REFERENCE: u32 = 1u32
+pub const RSX_BE_FLUSH_SHUTDOWN: u32 = 2u32
+
+// ---- Capacity limits (rsx_draw_engine.c & rsx_d3d12_backend.c) ------------
+pub const RSX_BE_MAX_TEXTURES: u32 = 16u32
+pub const RSX_BE_MAX_VERTEX_TEXTURES: u32 = 4u32
+pub const RSX_BE_MAX_COLOR_TARGETS: u32 = 4u32
+pub const RSX_DRAW_ENGINE_TEXTURE_CACHE: u64 = 1024u64
+pub const ENG_MAX_SURFACES: u64 = 64u64
+pub const ENG_MAX_ZDEPTHS: u64 = 64u64
+pub const ENG_MAX_PIPELINES: u64 = 8192u64
+pub const ENG_MAX_BATCHES: u64 = 256u64
+pub const ENG_MAX_TEX_DIM: u32 = 4096u32
+pub const ENG_MAX_SURFACE_DIM: u32 = 8192u32
+pub const ENG_INVALID: u32 = 0xFFFFFFFFu32
+
+// v231b: 16384 -> 28672 keeps D3D12 SRV heap (~922k) below 1,000,000 tier-1/2 limit.
+pub const MAX_DRAWS: u32 = 28672u32
+pub const MAX_VERTICES: u32 = 393216u32
+pub const RSX_D3D_TEX_UNITS: u32 = 16u32
+pub const VP_CB_STRIDE: u32 = 8448u32
+pub const VP_FPCB_STRIDE: u32 = 1280u32
+pub const FRAME_SPLIT_MIN_CAP: u32 = 256u32
+pub const FRAME_SPLIT_HEADROOM: u32 = 64u32
+
+// Private WM_APP diagnostic message (rsx_live_draw.h)
+pub const RSX_LIVE_DRAW_WM_A010_PROBE: u32 = 0x82A0u32
+
+// ============================================================================
+// Backend Selection Architecture (Linux now, Windows/Wine D3D12 later)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum BackendKind {
+    LinuxSoftware,
+    LinuxVulkanReady,
+    WindowsD3d12,
+}
+
+pub fn default_backend_kind() -> BackendKind {
+    match std.os.target() {
+        .Windows => .WindowsD3d12,
+        .Linux => .LinuxSoftware,
+        _ => .LinuxSoftware,
+    }
+}
+
+pub fn backend_kind_name(kind: BackendKind) -> str {
+    match kind {
+        .LinuxSoftware => "linux-software",
+        .LinuxVulkanReady => "linux-vulkan-ready",
+        .WindowsD3d12 => "windows-d3d12",
+    }
+}
+
+pub fn backend_supports_hardware_d3d12(kind: BackendKind) -> bool {
+    kind is .WindowsD3d12
+}
+
+// ============================================================================
+// Opt-in inFamous Particle Target Resolution (rsx_particle_resolution.h)
+// Guest texture coordinates & pitches remain in guest units; only GPU
+// attachments/viewports are enlarged.
+// ============================================================================
+
+pub fn rsx_particle_size(w: u32, h: u32, enabled: bool, display_w: u32, display_h: u32) -> (u32, u32) {
+    if enabled && w == 512u32 && h == 288u32 && display_w == 1280u32 && display_h == 720u32 {
+        (display_w, display_h)
+    } else {
+        (w, h)
+    }
+}
+
+// ============================================================================
+// Live Draw & Runtime Config (rsx_live_draw_config.c & README knobs)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct LiveDrawConfig {
+    pub rsx_draw_enabled: bool = true
+    pub movie_mode: bool = false
+    pub a010_probe_active: bool = false
+    pub a010_world_ready: bool = false
+    pub a010_reference_camera_active: bool = false
+    pub a010_root_active: bool = false
+    pub movement_proof_phase: i32 = 0i32
+    pub auto_start_tick: u64 = 0u64
+    // DEPTH_BLUR: 0 = off, 1 = game range, 2 = clamped to powered-area range
+    pub depth_blur_mode: u32 = 1u32
+    // DEPTH_BLUR_SMOOTH: true = cubic B-spline 4-tap upsample, false = bilinear
+    pub depth_blur_smooth: bool = true
+    pub frame_split_enabled: bool = true
+    // 0 means MAX_DRAWS (28672)
+    pub frame_split_at: u32 = 0u32
+    pub particle_res_scale: bool = false
+    pub trainer_enabled: bool = true
+    pub lod_class_scale: f32 = 1.0f32
+    pub car_park_scale: f32 = 1.0f32
+    pub lod_dist_scale: f32 = 1.0f32
+    pub rf_early: bool = false
+}
+
+pub fn LiveDrawConfig.default() -> LiveDrawConfig {
+    LiveDrawConfig {}
+}
+
+pub fn LiveDrawConfig.all_off() -> LiveDrawConfig {
+    LiveDrawConfig {
+        rsx_draw_enabled: false,
+        movie_mode: false,
+        a010_probe_active: false,
+        a010_world_ready: false,
+        a010_reference_camera_active: false,
+        a010_root_active: false,
+        movement_proof_phase: 0i32,
+        auto_start_tick: 0u64,
+        depth_blur_mode: 0u32,
+        depth_blur_smooth: false,
+        frame_split_enabled: false,
+        frame_split_at: 0u32,
+        particle_res_scale: false,
+        trainer_enabled: false,
+        lod_class_scale: 1.0f32,
+        car_park_scale: 1.0f32,
+        lod_dist_scale: 1.0f32,
+        rf_early: false,
+    }
+}
+
+pub fn LiveDrawConfig.effective_split_cap(cfg: LiveDrawConfig) -> u32 {
+    if cfg.frame_split_at >= FRAME_SPLIT_MIN_CAP && cfg.frame_split_at < MAX_DRAWS {
+        cfg.frame_split_at
+    } else {
+        MAX_DRAWS
+    }
+}
+
+// ============================================================================
+// Sampler Descriptor & Render State (rsx_draw_engine.h / .c)
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct RsxSamplerDesc {
+    pub min_linear: bool = true
+    pub mag_linear: bool = true
+    pub mip_linear: bool = false
+    pub mip_present: bool = false
+    pub wrap_s: u8 = RSX_WRAP_REPEAT
+    pub wrap_t: u8 = RSX_WRAP_REPEAT
+    pub wrap_r: u8 = RSX_WRAP_REPEAT
+    pub min_lod: f32 = 0.0f32
+    pub max_lod: f32 = 0.0f32
+}
+
+@overflow(wrap)
+pub fn decode_sampler(filter: u32, wrap: u32, control0: u32) -> RsxSamplerDesc {
+    let minf = (filter >> 16u32) & 7u32
+    let magf = (filter >> 24u32) & 7u32
+    let mip_present = minf >= 3u32
+    let min_lod = ((control0 >> 19u32) & 0xFFFu32).to_f32() / 256.0f32
+    let max_lod_raw = if mip_present {
+        ((control0 >> 7u32) & 0xFFFu32).to_f32() / 256.0f32
+    } else {
+        0.0f32
+    }
+    let max_lod = if max_lod_raw < min_lod { min_lod } else { max_lod_raw }
+    RsxSamplerDesc {
+        min_linear: minf == 2u32 || minf == 4u32 || minf == 6u32,
+        mag_linear: magf == 2u32,
+        mip_linear: minf == 5u32 || minf == 6u32,
+        mip_present,
+        wrap_s: (wrap & 0xFu32).to_u8(),
+        wrap_t: ((wrap >> 8u32) & 0xFu32).to_u8(),
+        wrap_r: ((wrap >> 16u32) & 0xFu32).to_u8(),
+        min_lod,
+        max_lod,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RsxRenderState {
+    pub alpha_test_enable: u32 = 0u32
+    pub alpha_func: u32 = RSX_CMP_ALWAYS
+    // Deliberately excluded from PSO hash (constant buffer dynamic value)
+    pub alpha_ref_raw: u32 = 0u32
+    pub alpha_ref_format: u32 = RSX_SURFACE_FMT_A8R8G8B8
+    pub blend_enable: u32 = 0u32
+    pub sf_rgb: u32 = RSX_BLEND_ONE
+    pub df_rgb: u32 = RSX_BLEND_ZERO
+    pub sf_a: u32 = RSX_BLEND_ONE
+    pub df_a: u32 = RSX_BLEND_ZERO
+    pub eq_rgb: u32 = RSX_BLEND_EQ_ADD
+    pub eq_a: u32 = RSX_BLEND_EQ_ADD
+    pub depth_test: u32 = 0u32
+    pub depth_write: u32 = 1u32
+    pub depth_func: u32 = RSX_CMP_LESS
+    pub cull_enable: u32 = 0u32
+    pub cull_face: u32 = RSX_CULL_BACK
+    pub front_face: u32 = RSX_FRONT_CCW
+    pub color_mask: u32 = RSX_COLOR_MASK_ALL
+    pub rt_fp16: u32 = 0u32
+    pub stencil_enable: u32 = 0u32
+    pub stencil_two_sided: u32 = 0u32
+    pub s_func: u32 = RSX_CMP_ALWAYS
+    pub s_func_mask: u32 = 0xFFu32
+    pub s_write_mask: u32 = 0xFFu32
+    pub s_fail: u32 = RSX_STENCIL_KEEP
+    pub s_zfail: u32 = RSX_STENCIL_KEEP
+    pub s_zpass: u32 = RSX_STENCIL_KEEP
+    pub bs_func: u32 = RSX_CMP_ALWAYS
+    pub bs_fail: u32 = RSX_STENCIL_KEEP
+    pub bs_zfail: u32 = RSX_STENCIL_KEEP
+    pub bs_zpass: u32 = RSX_STENCIL_KEEP
+}
+
+pub fn RsxRenderState.default() -> RsxRenderState {
+    RsxRenderState {}
+}
+
+@overflow(wrap)
+priv fn fnv_u32(hash: u64, v: u32) -> u64 {
+    let h = hash
+    h = (h ^ (v & 0xFFu32).to_u64()) * 1099511628211u64
+    h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * 1099511628211u64
+    h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * 1099511628211u64
+    h = (h ^ ((v >> 24u32) & 0xFFu32).to_u64()) * 1099511628211u64
+    h
+}
+
+@overflow(wrap)
+priv fn fnv_u64(hash: u64, v: u64) -> u64 {
+    let h = fnv_u32(hash, v.to_u32())
+    fnv_u32(h, (v >> 32u64).to_u32())
+}
+
+// Structural render state hash (rsx_draw_engine_hash_render_state).
+// alpha_ref_raw, alpha_ref_format, and stencil reference are intentionally omitted!
+@overflow(wrap)
+pub fn hash_render_state(rs: RsxRenderState, seed: u64) -> u64 {
+    let h = seed
+    h = fnv_u32(h, rs.alpha_test_enable)
+    h = fnv_u32(h, rs.alpha_func)
+    h = fnv_u32(h, rs.blend_enable)
+    h = fnv_u32(h, rs.sf_rgb)
+    h = fnv_u32(h, rs.df_rgb)
+    h = fnv_u32(h, rs.sf_a)
+    h = fnv_u32(h, rs.df_a)
+    h = fnv_u32(h, rs.eq_rgb)
+    h = fnv_u32(h, rs.eq_a)
+    h = fnv_u32(h, rs.depth_test)
+    h = fnv_u32(h, rs.depth_write)
+    h = fnv_u32(h, rs.depth_func)
+    h = fnv_u32(h, rs.cull_enable)
+    h = fnv_u32(h, rs.cull_face)
+    h = fnv_u32(h, rs.front_face)
+    h = fnv_u32(h, rs.color_mask)
+    h = fnv_u32(h, rs.rt_fp16)
+    h = fnv_u32(h, rs.stencil_enable)
+    h = fnv_u32(h, rs.stencil_two_sided)
+    h = fnv_u32(h, rs.s_func)
+    h = fnv_u32(h, rs.s_func_mask)
+    h = fnv_u32(h, rs.s_write_mask)
+    h = fnv_u32(h, rs.s_fail)
+    h = fnv_u32(h, rs.s_zfail)
+    h = fnv_u32(h, rs.s_zpass)
+    h = fnv_u32(h, rs.bs_func)
+    h = fnv_u32(h, rs.bs_fail)
+    h = fnv_u32(h, rs.bs_zfail)
+    h = fnv_u32(h, rs.bs_zpass)
+    h
+}
+
+@derive(Copy, Eq)
+pub struct PsoKey {
+    pub vp_hash: u64 = 0x4E464958u64
+    pub fp_structural_hash: u64 = 0x4E464958u64
+    pub fp_ctrl_key: u32 = 0u32
+    pub cube_mask: u32 = 0u32
+    pub vtex_mask: u32 = 0u32
+    pub layout_mask: u32 = 0xFFFFu32
+    pub vertex_stride: u32 = 0u32
+    pub rt_fmt: u32 = RSX_BE_FMT_R8G8B8A8
+    pub rt_count: u32 = 1u32
+    pub render_state: RsxRenderState = RsxRenderState {}
+}
+
+pub fn PsoKey.fixed(render_state: RsxRenderState, rt_fmt: u32, rt_count: u32) -> PsoKey {
+    PsoKey {
+        vp_hash: 0x4E464958u64,
+        fp_structural_hash: 0x4E464958u64,
+        fp_ctrl_key: 0u32,
+        cube_mask: 0u32,
+        vtex_mask: 0u32,
+        layout_mask: 0xFFFFu32,
+        vertex_stride: 0u32,
+        rt_fmt,
+        rt_count,
+        render_state,
+    }
+}
+
+@overflow(wrap)
+pub fn PsoKey.hash_key(k: PsoKey) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    h = fnv_u64(h, k.vp_hash)
+    h = fnv_u64(h, k.fp_structural_hash)
+    h = fnv_u32(h, k.fp_ctrl_key)
+    h = fnv_u32(h, k.cube_mask)
+    h = fnv_u32(h, k.vtex_mask)
+    h = fnv_u32(h, k.layout_mask)
+    h = fnv_u32(h, k.vertex_stride)
+    h = fnv_u32(h, k.rt_fmt)
+    h = fnv_u32(h, k.rt_count)
+    hash_render_state(k.render_state, h)
+}
+
+// ============================================================================
+// Topology Expansion with Restart Cuts (rsx_draw_engine.c)
+// ============================================================================
+
+priv fn restart_segment_bounds(cuts: [u32], source_refs: u32, seg_idx: u64) -> (u32, u32) {
+    let begin: u32 = if seg_idx == 0u64 { 0u32 } else { cuts[seg_idx - 1u64] }
+    let end: u32 = if seg_idx < cuts.len() { cuts[seg_idx] } else { source_refs }
+    let clamped_begin = if begin > source_refs { source_refs } else { begin }
+    let clamped_end = if end > source_refs { source_refs } else { end }
+    if clamped_end <= clamped_begin {
+        (clamped_begin, 0u32)
+    } else {
+        (clamped_begin, clamped_end - clamped_begin)
+    }
+}
+
+pub fn topology_index_count(primitive: u32, source_refs: u32, cuts: [u32]) -> u32 {
+    let segments = cuts.len() + 1u64
+    match primitive {
+        RSX_PRIMITIVE_TRIANGLES => source_refs - (source_refs % 3u32),
+        RSX_PRIMITIVE_TRIANGLE_STRIP | RSX_PRIMITIVE_TRIANGLE_FAN | RSX_PRIMITIVE_POLYGON => {
+            let total: u32 = 0u32
+            for s in 0u64..segments {
+                let (_, count) = restart_segment_bounds(cuts, source_refs, s)
+                if count >= 3u32 {
+                    total = total + (count - 2u32) * 3u32
+                }
+            }
+            total
+        },
+        RSX_PRIMITIVE_QUAD_STRIP => {
+            let total: u32 = 0u32
+            for s in 0u64..segments {
+                let (_, count) = restart_segment_bounds(cuts, source_refs, s)
+                if count >= 4u32 {
+                    total = total + ((count - 2u32) / 2u32) * 6u32
+                }
+            }
+            total
+        },
+        RSX_PRIMITIVE_QUADS => (source_refs / 4u32) * 6u32,
+        _ => 0u32,
+    }
+}
+
+priv fn map_occ(occ_to_unique: [u32], occ: u32) -> u32 {
+    if occ_to_unique.len() > occ.to_u64() {
+        occ_to_unique[occ.to_u64()]
+    } else {
+        occ
+    }
+}
+
+pub fn expand_topology_indices(primitive: u32, source_refs: u32, cuts: [u32], occ_to_unique: [u32]) -> Vec<u32> {
+    let out_cap = topology_index_count(primitive, source_refs, cuts).to_u64()
+    let out = Vec.with_capacity<u32>(out_cap)
+    let segments = cuts.len() + 1u64
+    match primitive {
+        RSX_PRIMITIVE_TRIANGLES => {
+            let count = source_refs - (source_refs % 3u32)
+            for o in 0u32..count {
+                out.push(map_occ(occ_to_unique, o))
+            }
+        },
+        RSX_PRIMITIVE_TRIANGLE_STRIP => {
+            for s in 0u64..segments {
+                let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                if count < 3u32 { continue }
+                for i in 0u32..(count - 2u32) {
+                    let odd = i & 1u32
+                    out.push(map_occ(occ_to_unique, begin + i + odd))
+                    out.push(map_occ(occ_to_unique, begin + i + 1u32 - odd))
+                    out.push(map_occ(occ_to_unique, begin + i + 2u32))
+                }
+            }
+        },
+        RSX_PRIMITIVE_TRIANGLE_FAN | RSX_PRIMITIVE_POLYGON => {
+            for s in 0u64..segments {
+                let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                if count < 3u32 { continue }
+                for i in 1u32..(count - 1u32) {
+                    out.push(map_occ(occ_to_unique, begin))
+                    out.push(map_occ(occ_to_unique, begin + i))
+                    out.push(map_occ(occ_to_unique, begin + i + 1u32))
+                }
+            }
+        },
+        RSX_PRIMITIVE_QUAD_STRIP => {
+            for s in 0u64..segments {
+                let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                if count < 4u32 { continue }
+                let q: u32 = 0u32
+                while q + 3u32 < count {
+                    out.push(map_occ(occ_to_unique, begin + q))
+                    out.push(map_occ(occ_to_unique, begin + q + 1u32))
+                    out.push(map_occ(occ_to_unique, begin + q + 2u32))
+                    out.push(map_occ(occ_to_unique, begin + q + 1u32))
+                    out.push(map_occ(occ_to_unique, begin + q + 3u32))
+                    out.push(map_occ(occ_to_unique, begin + q + 2u32))
+                    q = q + 2u32
+                }
+            }
+        },
+        RSX_PRIMITIVE_QUADS => {
+            let quads = source_refs / 4u32
+            for q in 0u32..quads {
+                let b = q * 4u32
+                out.push(map_occ(occ_to_unique, b))
+                out.push(map_occ(occ_to_unique, b + 1u32))
+                out.push(map_occ(occ_to_unique, b + 2u32))
+                out.push(map_occ(occ_to_unique, b + 2u32))
+                out.push(map_occ(occ_to_unique, b + 3u32))
+                out.push(map_occ(occ_to_unique, b))
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn surface_format_from_rsx(color_format: u32) -> u32 {
+    match color_format & 0x1Fu32 {
+        RSX_SURFACE_FMT_F_W16Z16Y16X16 => RSX_BE_FMT_R16G16B16A16F,
+        RSX_SURFACE_FMT_F_W32Z32Y32X32 => RSX_BE_FMT_R32G32B32A32F,
+        RSX_SURFACE_FMT_F_X32 => RSX_BE_FMT_R32F,
+        _ => RSX_BE_FMT_R8G8B8A8,
+    }
+}
+
+@overflow(wrap)
+pub fn rsx_compare_passes(func: u32, src: f32, dst: f32) -> bool {
+    match func {
+        RSX_CMP_NEVER => false,
+        RSX_CMP_LESS => src < dst,
+        RSX_CMP_EQUAL => src == dst,
+        RSX_CMP_LEQUAL => src <= dst,
+        RSX_CMP_GREATER => src > dst,
+        RSX_CMP_NOTEQUAL => src != dst,
+        RSX_CMP_GEQUAL => src >= dst,
+        _ => true,
+    }
+}
+
+@overflow(wrap)
+pub fn rsx_compare_passes_u8(func: u32, src: u8, dst: u8) -> bool {
+    match func {
+        RSX_CMP_NEVER => false,
+        RSX_CMP_LESS => src < dst,
+        RSX_CMP_EQUAL => src == dst,
+        RSX_CMP_LEQUAL => src <= dst,
+        RSX_CMP_GREATER => src > dst,
+        RSX_CMP_NOTEQUAL => src != dst,
+        RSX_CMP_GEQUAL => src >= dst,
+        _ => true,
+    }
+}

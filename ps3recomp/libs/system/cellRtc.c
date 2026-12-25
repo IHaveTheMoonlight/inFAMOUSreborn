@@ -7,6 +7,7 @@
  */
 
 #include "cellRtc.h"
+#include "ps3emu/blood_hybrid.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read/write (guest mem) */
 #include <stdio.h>
 #include <string.h>
@@ -47,12 +48,16 @@ static u64 get_host_time_usec(void)
 /* Convert Unix time_t to PS3 tick */
 static u64 time_t_to_tick(s64 t)
 {
+    u64 bt = 0;
+    if (blood_hybrid_rtc_unix_to_tick(t, &bt)) return bt;
     return ((u64)t + PS3_UNIX_EPOCH_DIFF) * USEC_PER_SEC;
 }
 
 /* Convert PS3 tick to Unix time_t */
 static s64 tick_to_time_t(u64 tick)
 {
+    s64 bu = 0;
+    if (blood_hybrid_rtc_tick_to_unix(tick, &bu)) return bu;
     return (s64)(tick / USEC_PER_SEC) - (s64)PS3_UNIX_EPOCH_DIFF;
 }
 
@@ -85,6 +90,8 @@ static struct tm datetime_to_tm(const CellRtcDateTime* dt)
 
 static int is_leap_year(int y)
 {
+    int bl = 0;
+    if (blood_hybrid_rtc_is_leap_year(y, &bl)) return bl;
     return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
 }
 
@@ -474,6 +481,9 @@ s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
 
 s32 cellRtcGetDayOfWeek(s32 year, s32 month, s32 day)
 {
+    int bdow = 0;
+    if (blood_hybrid_rtc_get_day_of_week((int)year, (int)month, (int)day, &bdow))
+        return (s32)bdow;
     /* Tomohiko Sakamoto's algorithm */
     static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
     int y = year;
@@ -483,6 +493,9 @@ s32 cellRtcGetDayOfWeek(s32 year, s32 month, s32 day)
 
 s32 cellRtcGetDaysInMonth(s32 year, s32 month)
 {
+    int bdays = 0;
+    if (blood_hybrid_rtc_get_days_in_month((int)year, (int)month, &bdays))
+        return (s32)bdays;
     if (month < 1 || month > 12)
         return 0;
 
@@ -498,6 +511,14 @@ s32 cellRtcSetTick(CellRtcDateTime* pDateTime, const CellRtcTick* pTick)
         return CELL_EINVAL;
 
     u64 tick = rtc_tick_read(pTick);
+    CellRtcDateTime dt_b;
+    if (blood_hybrid_rtc_tick_to_datetime(tick, &dt_b.year, &dt_b.month, &dt_b.day,
+                                          &dt_b.hour, &dt_b.minute, &dt_b.second,
+                                          &dt_b.microsecond)) {
+        rtc_dt_write(pDateTime, &dt_b);
+        return CELL_OK;
+    }
+
     u32 usec = (u32)(tick % USEC_PER_SEC);
     s64 unix_time = tick_to_time_t(tick);
 
@@ -524,6 +545,14 @@ s32 cellRtcGetTick(const CellRtcDateTime* pDateTime, CellRtcTick* pTick)
 
     CellRtcDateTime dt_g;
     rtc_dt_read(pDateTime, &dt_g);
+    u64 btick = 0;
+    if (blood_hybrid_rtc_datetime_to_tick(dt_g.year, dt_g.month, dt_g.day,
+                                          dt_g.hour, dt_g.minute, dt_g.second,
+                                          dt_g.microsecond, &btick)) {
+        rtc_tick_write(pTick, btick);
+        return CELL_OK;
+    }
+
     struct tm t = datetime_to_tm(&dt_g);
 #ifdef _WIN32
     time_t tt = _mkgmtime(&t);

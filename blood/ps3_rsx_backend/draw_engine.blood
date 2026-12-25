@@ -1,0 +1,1014 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// RSX Draw Engine, Live-Draw Batching, State Dedup, PSO Cache & 28672 Split
+// Faithful pure-Blood port of:
+//   - ps3recomp/libs/video/rsx_draw_engine.h / .c
+//   - ps3recomp/libs/video/rsx_live_draw.h / rsx_live_draw_config.c
+//   - ps3recomp/libs/video/rsx_d3d12_backend.c (frame_split_check at 28672)
+//   - ps3recomp/libs/video/rsx_null_backend.c
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct SurfaceEntry {
+    pub location: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub fmt: u32 = RSX_BE_FMT_NONE
+    pub handle: u32 = 0u32
+    pub cwritten: bool = false
+    pub valid: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ZDepthEntry {
+    pub location: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub handle: u32 = 0u32
+    pub snapshot: u32 = 0u32
+    pub cleared: bool = false
+    pub had_write: bool = false
+    pub snapshot_valid: bool = false
+    pub valid: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct TextureCacheEntry {
+    pub location: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub format: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub pitch: u32 = 0u32
+    pub remap: u32 = 0u32
+    pub cubemap: bool = false
+    pub handle: u32 = 0u32
+    pub content_hash: u64 = 0u64
+    pub last_hash_frame: u32 = 0u32
+    pub last_use_serial: u64 = 0u64
+    pub uploads: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct PipelineCacheEntry {
+    pub key: u64 = 0u64
+    pub handle: u32 = 0u32
+    pub fixed: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct DisplayBufferEntry {
+    pub location: u32 = 0u32
+    pub offset: u32 = 0u32
+    pub pitch: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub valid: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum DrawCommandKind {
+    DrawArrays,
+    DrawIndexed,
+    ClearColor,
+    ClearDepthStencil,
+}
+
+@derive(Copy, Eq)
+pub struct DrawRecord {
+    pub kind: DrawCommandKind = .DrawArrays
+    pub primitive: u32 = RSX_PRIMITIVE_TRIANGLES
+    pub first: u32 = 0u32
+    pub count: u32 = 0u32
+    pub vertex_count: u32 = 0u32
+    pub index_count: u32 = 0u32
+    pub pso_handle: u32 = 0u32
+    pub pso_key: u64 = 0u64
+    pub is_clear: bool = false
+    pub is_display: bool = false
+    pub is_guest_program: bool = false
+    pub rt_location: u32 = RSX_LOCATION_LOCAL
+    pub rt_offset: u32 = 0u32
+    pub rt_count: u32 = 1u32
+    pub target_handles: [u32; 4] = [0u32; 4]
+    pub depth_handle: u32 = 0u32
+    pub clear_flags: u32 = 0u32
+    pub clear_argb: u32 = 0u32
+    pub clear_depth: f32 = 1.0f32
+    pub clear_stencil: u8 = 0u8
+    pub stencil_ref: u32 = 0u32
+    pub alpha_ref_raw: u32 = 0u32
+    pub viewport: Viewport = Viewport {}
+    pub scissor: ScissorRect = ScissorRect {}
+    pub tex_mask: u32 = 0u32
+    pub begin_epoch: u32 = 0u32
+    pub fp_addr: u32 = 0u32
+    pub vs_hash: u32 = 0u32
+    pub vp_cb_slot: u32 = 0u32
+    pub fp_cb_slot: u32 = 0u32
+    pub cmask: u32 = RSX_COLOR_MASK_ALL
+    pub mrtk: u32 = 0u32
+    // Compact state-change emission mask for this record
+    pub state_changed_bits: u32 = 0u32
+}
+
+pub const STATE_BIT_PIPELINE: u32 = 0x01u32
+pub const STATE_BIT_VIEWPORT: u32 = 0x02u32
+pub const STATE_BIT_SCISSOR: u32 = 0x04u32
+pub const STATE_BIT_STENCIL_REF: u32 = 0x08u32
+pub const STATE_BIT_TARGETS: u32 = 0x10u32
+pub const STATE_BIT_TEX_MASK: u32 = 0x20u32
+
+pub struct RsxDrawBatch {
+    pub frame_no: u32
+    pub part_index: u32
+    pub draw_count: u32
+    pub clear_count: u32
+    pub has_display_draws: bool
+    pub is_final_present: bool
+    pub records: Vec<DrawRecord>
+}
+
+pub struct RsxDrawEngine {
+    pub backend: BackendKind
+    pub config: LiveDrawConfig
+    pub width: u32
+    pub height: u32
+    pub initialized: bool
+
+    // Current dynamic state
+    pub render_state: RsxRenderState
+    pub viewport: Viewport
+    pub scissor: ScissorRect
+    pub stencil_ref: u32
+    pub current_targets: [u32; 4]
+    pub current_rt_count: u32
+    pub current_rt_loc: u32
+    pub current_rt_off: u32
+    pub current_rt_fmt: u32
+    pub current_depth: u32
+    pub current_tex_mask: u32
+    pub begin_epoch: u32
+    pub merge_prev_draw: bool
+
+    // Last emitted state for deduplication
+    pub has_emitted_state: bool
+    pub last_pso_handle: u32
+    pub last_viewport: Viewport
+    pub last_scissor: ScissorRect
+    pub last_stencil_ref: u32
+    pub last_targets: [u32; 4]
+    pub last_rt_count: u32
+    pub last_depth: u32
+    pub last_tex_mask: u32
+
+    // Deduplication & telemetry counters
+    pub state_changes_emitted: u64
+    pub state_changes_deduped: u64
+    pub pipeline_switches: u64
+    pub viewport_switches: u64
+    pub scissor_switches: u64
+    pub stencil_ref_switches: u64
+    pub target_switches: u64
+    pub pso_hits: u64
+    pub pso_misses: u64
+
+    // Resource caches
+    pub next_handle: u32
+    pub surfaces: Vec<SurfaceEntry>
+    pub zdepths: Vec<ZDepthEntry>
+    pub textures: Vec<TextureCacheEntry>
+    pub pipelines: Vec<PipelineCacheEntry>
+    pub pso_key_map: Map<u64, u32>
+    pub display_buffers: [DisplayBufferEntry; 8]
+    pub texture_use_serial: u64
+    pub texture_evictions: u64
+    pub texture_reuploads: u64
+
+    // Active batch & split history (MAX_DRAWS = 28672)
+    pub active_records: Vec<DrawRecord>
+    pub active_clear_count: u32
+    pub active_has_display: bool
+    pub current_part_index: u32
+    pub completed_batches: Vec<RsxDrawBatch>
+    pub split_count: u32
+    pub split_records_total: u64
+    pub split_disp_carry: bool
+    pub cap_full_drops: u64
+    pub records_in_current_frame: u64
+
+    // Frame & sync counters (rsx_live_draw.h / rsx_null_backend.h)
+    pub frame_no: u32
+    pub frames_presented: u32
+    pub last_frame_draws: u32
+    pub last_frame_splits: u32
+    pub guest_draws: u32
+    pub last_guest_draws: u32
+    pub last_flip_buffer: u32
+    pub last_clear_argb: u32
+    pub flush_count: u64
+    pub fifo_get: u32
+    pub fifo_put: u32
+    pub inline_transfers_noted: u64
+    pub gpu_blits: u64
+    pub resolve_blits: u64
+    pub resolve_src_loc: u32
+    pub resolve_src_off: u32
+    pub resolve_dst_loc: u32
+    pub resolve_dst_off: u32
+}
+
+pub fn RsxDrawEngine.new(width: u32, height: u32) -> RsxDrawEngine {
+    let w = if width == 0u32 { 1280u32 } else { width }
+    let h = if height == 0u32 { 720u32 } else { height }
+    let vp = Viewport { x: 0.0f32, y: 0.0f32, w: w.to_f32(), h: h.to_f32(), min_z: 0.0f32, max_z: 1.0f32 }
+    let sc = ScissorRect { x: 0u32, y: 0u32, w, h }
+    RsxDrawEngine {
+        backend: default_backend_kind(),
+        config: LiveDrawConfig.default(),
+        width: w,
+        height: h,
+        initialized: true,
+        render_state: RsxRenderState.default(),
+        viewport: vp,
+        scissor: sc,
+        stencil_ref: 0u32,
+        current_targets: [0u32; 4],
+        current_rt_count: 1u32,
+        current_rt_loc: RSX_LOCATION_LOCAL,
+        current_rt_off: 0u32,
+        current_rt_fmt: RSX_BE_FMT_R8G8B8A8,
+        current_depth: 0u32,
+        current_tex_mask: 0u32,
+        begin_epoch: 0u32,
+        merge_prev_draw: false,
+        has_emitted_state: false,
+        last_pso_handle: 0u32,
+        last_viewport: vp,
+        last_scissor: sc,
+        last_stencil_ref: 0u32,
+        last_targets: [0u32; 4],
+        last_rt_count: 0u32,
+        last_depth: 0u32,
+        last_tex_mask: 0u32,
+        state_changes_emitted: 0u64,
+        state_changes_deduped: 0u64,
+        pipeline_switches: 0u64,
+        viewport_switches: 0u64,
+        scissor_switches: 0u64,
+        stencil_ref_switches: 0u64,
+        target_switches: 0u64,
+        pso_hits: 0u64,
+        pso_misses: 0u64,
+        next_handle: 1u32,
+        surfaces: [],
+        zdepths: [],
+        textures: [],
+        pipelines: [],
+        pso_key_map: Map.new(),
+        display_buffers: [DisplayBufferEntry {}; 8],
+        texture_use_serial: 0u64,
+        texture_evictions: 0u64,
+        texture_reuploads: 0u64,
+        active_records: [],
+        active_clear_count: 0u32,
+        active_has_display: false,
+        current_part_index: 0u32,
+        completed_batches: [],
+        split_count: 0u32,
+        split_records_total: 0u64,
+        split_disp_carry: false,
+        cap_full_drops: 0u64,
+        records_in_current_frame: 0u64,
+        frame_no: 0u32,
+        frames_presented: 0u32,
+        last_frame_draws: 0u32,
+        last_frame_splits: 0u32,
+        guest_draws: 0u32,
+        last_guest_draws: 0u32,
+        last_flip_buffer: 0u32,
+        last_clear_argb: 0xFF000000u32,
+        flush_count: 0u64,
+        fifo_get: 0u32,
+        fifo_put: 0u32,
+        inline_transfers_noted: 0u64,
+        gpu_blits: 0u64,
+        resolve_blits: 0u64,
+        resolve_src_loc: 0u32,
+        resolve_src_off: 0u32,
+        resolve_dst_loc: 0u32,
+        resolve_dst_off: 0u32,
+    }
+}
+
+pub fn RsxDrawEngine.alloc_handle(mut eng: RsxDrawEngine) -> u32 {
+    let h = eng.next_handle
+    eng.next_handle = eng.next_handle + 1u32
+    if eng.next_handle == 0u32 {
+        eng.next_handle = 1u32
+    }
+    h
+}
+
+pub fn RsxDrawEngine.set_backend(mut eng: RsxDrawEngine, kind: BackendKind) {
+    eng.backend = kind
+}
+
+pub fn RsxDrawEngine.set_frame_split_at(mut eng: RsxDrawEngine, split_at: u32) {
+    eng.config.frame_split_at = split_at
+}
+
+pub fn RsxDrawEngine.set_display_buffer(
+    mut eng: RsxDrawEngine,
+    buffer_id: u32,
+    location: u32,
+    offset: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+) {
+    let idx = buffer_id.to_u64()
+    if idx >= 8u64 { return }
+    eng.display_buffers[idx] = DisplayBufferEntry {
+        location,
+        offset,
+        pitch,
+        width,
+        height,
+        valid: true,
+    }
+}
+
+pub fn RsxDrawEngine.set_fifo_position(mut eng: RsxDrawEngine, get_ptr: u32, put_ptr: u32) {
+    eng.fifo_get = get_ptr
+    eng.fifo_put = put_ptr
+}
+
+pub fn RsxDrawEngine.note_inline_transfer(mut eng: RsxDrawEngine, _dma: u32, offset: u32, _val: u32) {
+    for i in 0u64..eng.surfaces.len() {
+        if eng.surfaces[i].valid && eng.surfaces[i].offset == offset {
+            eng.inline_transfers_noted = eng.inline_transfers_noted + 1u64
+            return
+        }
+    }
+}
+
+pub fn RsxDrawEngine.note_blit(mut eng: RsxDrawEngine, src_loc: u32, src_off: u32, dst_loc: u32, dst_off: u32) -> bool {
+    let src_live = false
+    for i in 0u64..eng.surfaces.len() {
+        if eng.surfaces[i].valid && eng.surfaces[i].location == src_loc && eng.surfaces[i].offset == src_off {
+            src_live = true
+            break
+        }
+    }
+    if src_live {
+        eng.gpu_blits = eng.gpu_blits + 1u64
+        eng.resolve_src_loc = src_loc
+        eng.resolve_src_off = src_off
+        eng.resolve_dst_loc = dst_loc
+        eng.resolve_dst_off = dst_off
+    }
+    src_live
+}
+
+pub fn RsxDrawEngine.note_resolve_blit(mut eng: RsxDrawEngine, src_loc: u32, src_off: u32, dst_loc: u32, dst_off: u32) -> bool {
+    let handled = eng.note_blit(src_loc, src_off, dst_loc, dst_off)
+    if handled {
+        eng.resolve_blits = eng.resolve_blits + 1u64
+    }
+    handled
+}
+
+// ---- Render state setters -------------------------------------------------
+
+pub fn RsxDrawEngine.set_viewport(mut eng: RsxDrawEngine, x: f32, y: f32, w: f32, h: f32, min_z: f32, max_z: f32) {
+    let (pw, ph) = rsx_particle_size(w.to_u32(), h.to_u32(), eng.config.particle_res_scale, eng.width, eng.height)
+    let eff_w = if eng.config.particle_res_scale && w == 512.0f32 && h == 288.0f32 { pw.to_f32() } else { w }
+    let eff_h = if eng.config.particle_res_scale && w == 512.0f32 && h == 288.0f32 { ph.to_f32() } else { h }
+    eng.viewport = Viewport { x, y, w: eff_w, h: eff_h, min_z, max_z }
+}
+
+pub fn RsxDrawEngine.set_scissor(mut eng: RsxDrawEngine, x: u32, y: u32, w: u32, h: u32) {
+    eng.scissor = ScissorRect { x, y, w, h }
+}
+
+pub fn RsxDrawEngine.set_blend_state(
+    mut eng: RsxDrawEngine,
+    enable: bool,
+    sf_rgb: u32,
+    df_rgb: u32,
+    sf_a: u32,
+    df_a: u32,
+    eq_rgb: u32,
+    eq_a: u32,
+) {
+    eng.render_state.blend_enable = if enable { 1u32 } else { 0u32 }
+    eng.render_state.sf_rgb = sf_rgb
+    eng.render_state.df_rgb = df_rgb
+    eng.render_state.sf_a = sf_a
+    eng.render_state.df_a = df_a
+    eng.render_state.eq_rgb = eq_rgb
+    eng.render_state.eq_a = eq_a
+}
+
+pub fn RsxDrawEngine.set_depth_state(mut eng: RsxDrawEngine, test_enable: bool, write_enable: bool, func: u32) {
+    eng.render_state.depth_test = if test_enable { 1u32 } else { 0u32 }
+    eng.render_state.depth_write = if write_enable { 1u32 } else { 0u32 }
+    eng.render_state.depth_func = func
+}
+
+pub fn RsxDrawEngine.set_stencil_state(
+    mut eng: RsxDrawEngine,
+    enable: bool,
+    two_sided: bool,
+    func: u32,
+    func_mask: u32,
+    write_mask: u32,
+    fail: u32,
+    zfail: u32,
+    zpass: u32,
+) {
+    eng.render_state.stencil_enable = if enable { 1u32 } else { 0u32 }
+    eng.render_state.stencil_two_sided = if two_sided { 1u32 } else { 0u32 }
+    eng.render_state.s_func = func
+    eng.render_state.s_func_mask = func_mask & 0xFFu32
+    eng.render_state.s_write_mask = write_mask & 0xFFu32
+    eng.render_state.s_fail = fail
+    eng.render_state.s_zfail = zfail
+    eng.render_state.s_zpass = zpass
+}
+
+pub fn RsxDrawEngine.set_stencil_ref(mut eng: RsxDrawEngine, stencil_ref: u32) {
+    eng.stencil_ref = stencil_ref & 0xFFu32
+}
+
+pub fn RsxDrawEngine.set_alpha_test(mut eng: RsxDrawEngine, enable: bool, func: u32, ref_raw: u32) {
+    eng.render_state.alpha_test_enable = if enable { 1u32 } else { 0u32 }
+    eng.render_state.alpha_func = func
+    eng.render_state.alpha_ref_raw = ref_raw
+}
+
+pub fn RsxDrawEngine.set_cull_state(mut eng: RsxDrawEngine, enable: bool, cull_face: u32, front_face: u32) {
+    eng.render_state.cull_enable = if enable { 1u32 } else { 0u32 }
+    eng.render_state.cull_face = cull_face
+    eng.render_state.front_face = front_face
+}
+
+pub fn RsxDrawEngine.set_color_mask(mut eng: RsxDrawEngine, mask: u32) {
+    eng.render_state.color_mask = mask
+}
+
+pub fn RsxDrawEngine.set_tex_mask(mut eng: RsxDrawEngine, mask: u32) {
+    eng.current_tex_mask = mask
+}
+
+pub fn RsxDrawEngine.begin_primitive(mut eng: RsxDrawEngine) {
+    eng.begin_epoch = eng.begin_epoch + 1u32
+    eng.merge_prev_draw = true
+}
+
+pub fn RsxDrawEngine.end_primitive(mut eng: RsxDrawEngine) {
+    eng.merge_prev_draw = false
+}
+
+// ---- Surface & ZDepth management (rsx_draw_engine.c) ----------------------
+
+pub fn RsxDrawEngine.surface_get(
+    mut eng: RsxDrawEngine,
+    location: u32,
+    offset: u32,
+    want_w: u32,
+    want_h: u32,
+    want_fmt: u32,
+) -> u32 {
+    let w = if want_w == 0u32 { eng.width } else { want_w }
+    let h = if want_h == 0u32 { eng.height } else { want_h }
+    let (pw, ph) = rsx_particle_size(w, h, eng.config.particle_res_scale, eng.width, eng.height)
+
+    let found_idx: u64 = eng.surfaces.len()
+    for i in 0u64..eng.surfaces.len() {
+        let s = eng.surfaces[i]
+        if s.valid && s.location == location && s.offset == offset {
+            if s.width == pw && s.height == ph && s.fmt == want_fmt {
+                return s.handle
+            }
+            found_idx = i
+            break
+        }
+    }
+
+    // Reject implausible surface declarations (rsx_draw_engine.c ENG_MAX_SURFACE_DIM)
+    if pw > ENG_MAX_SURFACE_DIM || ph > ENG_MAX_SURFACE_DIM {
+        if found_idx < eng.surfaces.len() {
+            return eng.surfaces[found_idx].handle
+        }
+        return ENG_INVALID
+    }
+
+    let handle = eng.alloc_handle()
+    let entry = SurfaceEntry {
+        location,
+        offset,
+        width: pw,
+        height: ph,
+        fmt: want_fmt,
+        handle,
+        cwritten: false,
+        valid: true,
+    }
+    if found_idx < eng.surfaces.len() {
+        eng.surfaces[found_idx] = entry
+        return handle
+    }
+    if eng.surfaces.len() >= ENG_MAX_SURFACES {
+        return ENG_INVALID
+    }
+    eng.surfaces.push(entry)
+    handle
+}
+
+pub fn RsxDrawEngine.zdepth_get(mut eng: RsxDrawEngine, location: u32, offset: u32, rt_w: u32, rt_h: u32) -> u32 {
+    let want_w = if rt_w > eng.width { rt_w } else { eng.width }
+    let want_h = if rt_h > eng.height { rt_h } else { eng.height }
+    if want_w > ENG_MAX_SURFACE_DIM || want_h > ENG_MAX_SURFACE_DIM {
+        return ENG_INVALID
+    }
+
+    let found_idx: u64 = eng.zdepths.len()
+    for i in 0u64..eng.zdepths.len() {
+        let z = eng.zdepths[i]
+        if z.valid && z.location == location && z.offset == offset {
+            if z.width >= want_w && z.height >= want_h {
+                return z.handle
+            }
+            found_idx = i
+            break
+        }
+    }
+
+    let handle = eng.alloc_handle()
+    let entry = ZDepthEntry {
+        location,
+        offset,
+        width: want_w,
+        height: want_h,
+        handle,
+        snapshot: 0u32,
+        cleared: false,
+        had_write: false,
+        snapshot_valid: false,
+        valid: true,
+    }
+    if found_idx < eng.zdepths.len() {
+        let old = eng.zdepths[found_idx]
+        let gw = if want_w > old.width { want_w } else { old.width }
+        let gh = if want_h > old.height { want_h } else { old.height }
+        eng.zdepths[found_idx] = ZDepthEntry { width: gw, height: gh, ..entry }
+        return handle
+    }
+    if eng.zdepths.len() >= ENG_MAX_ZDEPTHS {
+        return ENG_INVALID
+    }
+    eng.zdepths.push(entry)
+    handle
+}
+
+pub fn RsxDrawEngine.zdepth_mark_write(mut eng: RsxDrawEngine, depth_handle: u32) {
+    for i in 0u64..eng.zdepths.len() {
+        if eng.zdepths[i].handle == depth_handle {
+            eng.zdepths[i].had_write = true
+            eng.zdepths[i].snapshot_valid = false
+            return
+        }
+    }
+}
+
+// Depth target can only be snapshotted as a texture after a depth-writing draw
+pub fn RsxDrawEngine.zdepth_snapshot(mut eng: RsxDrawEngine, depth_handle: u32) -> u32 {
+    for i in 0u64..eng.zdepths.len() {
+        if eng.zdepths[i].handle == depth_handle {
+            if !eng.zdepths[i].had_write {
+                return 0u32
+            }
+            if eng.zdepths[i].snapshot_valid && eng.zdepths[i].snapshot != 0u32 {
+                return eng.zdepths[i].snapshot
+            }
+            let snap = eng.alloc_handle()
+            eng.zdepths[i].snapshot = snap
+            eng.zdepths[i].snapshot_valid = true
+            return snap
+        }
+    }
+    0u32
+}
+
+pub fn RsxDrawEngine.bind_target(mut eng: RsxDrawEngine, location: u32, offset: u32, w: u32, h: u32, fmt: u32, depth_off: u32) {
+    let rt = if offset == 0u32 && location == RSX_LOCATION_LOCAL {
+        0u32
+    } else {
+        eng.surface_get(location, offset, w, h, fmt)
+    }
+    eng.current_rt_loc = location
+    eng.current_rt_off = offset
+    eng.current_rt_fmt = fmt
+    eng.current_rt_count = 1u32
+    eng.current_targets = [rt, 0u32, 0u32, 0u32]
+    eng.render_state.rt_fp16 = if fmt == RSX_BE_FMT_R16G16B16A16F { 1u32 } else { 0u32 }
+    if depth_off != 0u32 {
+        eng.current_depth = eng.zdepth_get(RSX_LOCATION_LOCAL, depth_off, w, h)
+    } else {
+        eng.current_depth = 0u32
+    }
+}
+
+// ---- Texture cache with per-frame content hash & LRU eviction at 1024 -----
+
+pub fn RsxDrawEngine.texture_get_or_upload(
+    mut eng: RsxDrawEngine,
+    location: u32,
+    offset: u32,
+    format: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    remap: u32,
+    cubemap: bool,
+    content_hash: u64,
+) -> u32 {
+    if width == 0u32 || height == 0u32 || width > ENG_MAX_TEX_DIM || height > ENG_MAX_TEX_DIM {
+        return 0u32
+    }
+
+    for i in 0u64..eng.textures.len() {
+        let e = eng.textures[i]
+        if e.location == location && e.offset == offset && e.format == format
+            && e.width == width && e.height == height && e.pitch == pitch
+            && e.remap == remap && e.cubemap == cubemap
+        {
+            if e.last_hash_frame != eng.frame_no {
+                eng.textures[i].last_hash_frame = eng.frame_no
+                if content_hash != e.content_hash {
+                    let fresh = eng.alloc_handle()
+                    eng.textures[i].handle = fresh
+                    eng.textures[i].content_hash = content_hash
+                    eng.textures[i].uploads = e.uploads + 1u32
+                    eng.texture_reuploads = eng.texture_reuploads + 1u64
+                }
+            }
+            eng.texture_use_serial = eng.texture_use_serial + 1u64
+            eng.textures[i].last_use_serial = eng.texture_use_serial
+            return eng.textures[i].handle
+        }
+    }
+
+    let handle = eng.alloc_handle()
+    eng.texture_use_serial = eng.texture_use_serial + 1u64
+    let entry = TextureCacheEntry {
+        location,
+        offset,
+        format,
+        width,
+        height,
+        pitch,
+        remap,
+        cubemap,
+        handle,
+        content_hash,
+        last_hash_frame: eng.frame_no,
+        last_use_serial: eng.texture_use_serial,
+        uploads: 1u32,
+    }
+    if eng.textures.len() < RSX_DRAW_ENGINE_TEXTURE_CACHE {
+        eng.textures.push(entry)
+    } else {
+        // Evict least recently used entry
+        let victim: u64 = 0u64
+        let best_serial = eng.textures[0].last_use_serial
+        for i in 1u64..eng.textures.len() {
+            if eng.textures[i].last_use_serial < best_serial {
+                best_serial = eng.textures[i].last_use_serial
+                victim = i
+            }
+        }
+        eng.textures[victim] = entry
+        eng.texture_evictions = eng.texture_evictions + 1u64
+    }
+    handle
+}
+
+// ---- PSO Cache (positive + negative caching) ------------------------------
+
+pub fn RsxDrawEngine.get_or_create_pso(mut eng: RsxDrawEngine, key: PsoKey, is_fixed: bool) -> u32 {
+    let kh = key.hash_key()
+    if eng.pso_key_map.get_view(kh) is .Some(existing) {
+        eng.pso_hits = eng.pso_hits + 1u64
+        return existing.to_owned()
+    }
+    eng.pso_misses = eng.pso_misses + 1u64
+    if eng.pipelines.len() >= ENG_MAX_PIPELINES {
+        return 0u32
+    }
+    let handle = eng.alloc_handle()
+    eng.pipelines.push(PipelineCacheEntry { key: kh, handle, fixed: is_fixed })
+    eng.pso_key_map.insert(kh, handle)
+    handle
+}
+
+// Cache a failed translation (handle 0) so we do not retry every draw
+pub fn RsxDrawEngine.cache_failed_pso(mut eng: RsxDrawEngine, key: PsoKey) {
+    let kh = key.hash_key()
+    if eng.pso_key_map.get_view(kh) is .Some(_) {
+        return
+    }
+    if eng.pipelines.len() >= ENG_MAX_PIPELINES {
+        return
+    }
+    eng.pipelines.push(PipelineCacheEntry { key: kh, handle: 0u32, fixed: false })
+    eng.pso_key_map.insert(kh, 0u32)
+}
+
+// ---- State-change deduplication -------------------------------------------
+
+priv fn viewport_eq(a: Viewport, b: Viewport) -> bool {
+    a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.min_z == b.min_z && a.max_z == b.max_z
+}
+
+priv fn targets_eq(a: [u32; 4], ac: u32, ad: u32, b: [u32; 4], bc: u32, bd: u32) -> bool {
+    ac == bc && ad == bd && a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+priv fn compute_and_dedup_state(mut eng: RsxDrawEngine, pso_handle: u32) -> u32 {
+    let bits: u32 = 0u32
+    if !eng.has_emitted_state || eng.last_pso_handle != pso_handle {
+        bits = bits | STATE_BIT_PIPELINE
+        eng.last_pso_handle = pso_handle
+        eng.pipeline_switches = eng.pipeline_switches + 1u64
+        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
+    } else {
+        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+    }
+
+    if !eng.has_emitted_state || !viewport_eq(eng.last_viewport, eng.viewport) {
+        bits = bits | STATE_BIT_VIEWPORT
+        eng.last_viewport = eng.viewport
+        eng.viewport_switches = eng.viewport_switches + 1u64
+        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
+    } else {
+        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+    }
+
+    if !eng.has_emitted_state || eng.last_scissor != eng.scissor {
+        bits = bits | STATE_BIT_SCISSOR
+        eng.last_scissor = eng.scissor
+        eng.scissor_switches = eng.scissor_switches + 1u64
+        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
+    } else {
+        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+    }
+
+    if !eng.has_emitted_state || eng.last_stencil_ref != eng.stencil_ref {
+        bits = bits | STATE_BIT_STENCIL_REF
+        eng.last_stencil_ref = eng.stencil_ref
+        eng.stencil_ref_switches = eng.stencil_ref_switches + 1u64
+        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
+    } else {
+        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+    }
+
+    if !eng.has_emitted_state || !targets_eq(eng.last_targets, eng.last_rt_count, eng.last_depth, eng.current_targets, eng.current_rt_count, eng.current_depth) {
+        bits = bits | STATE_BIT_TARGETS
+        eng.last_targets = eng.current_targets
+        eng.last_rt_count = eng.current_rt_count
+        eng.last_depth = eng.current_depth
+        eng.target_switches = eng.target_switches + 1u64
+        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
+    } else {
+        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+    }
+
+    if !eng.has_emitted_state || eng.last_tex_mask != eng.current_tex_mask {
+        bits = bits | STATE_BIT_TEX_MASK
+        eng.last_tex_mask = eng.current_tex_mask
+        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
+    } else {
+        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+    }
+
+    eng.has_emitted_state = true
+    bits
+}
+
+// ---- Batch submission & 28672 frame-split logic (frame_split_check) -------
+
+priv fn submit_active_batch(mut eng: RsxDrawEngine, is_final_present: bool) {
+    let n = eng.active_records.len().to_u32()
+    let prev_recs = eng.active_records
+    eng.active_records = []
+    let batch = RsxDrawBatch {
+        frame_no: eng.frame_no,
+        part_index: eng.current_part_index,
+        draw_count: n,
+        clear_count: eng.active_clear_count,
+        has_display_draws: eng.active_has_display,
+        is_final_present,
+        records: move prev_recs,
+    }
+    eng.completed_batches.push(move batch)
+    eng.active_clear_count = 0u32
+    eng.active_has_display = false
+    // Reset dedup tracking across command list boundaries
+    eng.has_emitted_state = false
+    if is_final_present {
+        eng.current_part_index = 0u32
+        eng.split_disp_carry = false
+    } else {
+        eng.current_part_index = eng.current_part_index + 1u32
+    }
+}
+
+// Mirrors frame_split_check() in rsx_d3d12_backend.c:11854-11874.
+// Splits batches cleanly before reaching cap (28672 by default) so frames with
+// >28,672 draws execute in parts instead of hanging the GPU ("device lost").
+pub fn RsxDrawEngine.frame_split_check(mut eng: RsxDrawEngine) -> bool {
+    if !eng.initialized { return false }
+    let cap = eng.config.effective_split_cap()
+    let n = eng.active_records.len().to_u32()
+    if n < cap {
+        return false
+    }
+    if !eng.config.frame_split_enabled {
+        eng.cap_full_drops = eng.cap_full_drops + 1u64
+        return false
+    }
+    eng.split_records_total = eng.split_records_total + n.to_u64()
+    if eng.active_has_display {
+        eng.split_disp_carry = true
+    }
+    eng.split_count = eng.split_count + 1u32
+    eng.last_frame_splits = eng.last_frame_splits + 1u32
+    eng.merge_prev_draw = false
+    submit_active_batch(mut eng, false)
+    true
+}
+
+// ---- Command recording API ------------------------------------------------
+
+pub fn RsxDrawEngine.record_draw(
+    mut eng: RsxDrawEngine,
+    primitive: u32,
+    first: u32,
+    count: u32,
+    indexed: bool,
+    vp_hash: u64,
+    fp_hash: u64,
+    is_guest_program: bool,
+) -> bool {
+    if eng.config.movie_mode { return false }
+    let _ = eng.frame_split_check()
+    let cap = eng.config.effective_split_cap()
+    if !eng.config.frame_split_enabled && eng.active_records.len().to_u32() >= cap {
+        return false
+    }
+
+    let pso_key = PsoKey {
+        vp_hash,
+        fp_structural_hash: fp_hash,
+        fp_ctrl_key: 0u32,
+        cube_mask: 0u32,
+        vtex_mask: 0u32,
+        layout_mask: 0xFFFFu32,
+        vertex_stride: 0u32,
+        rt_fmt: eng.current_rt_fmt,
+        rt_count: eng.current_rt_count,
+        render_state: eng.render_state,
+    }
+    let pso_handle = eng.get_or_create_pso(pso_key, !is_guest_program)
+    let changed = compute_and_dedup_state(mut eng, pso_handle)
+    let is_display = eng.current_rt_off == 0u32 && eng.current_rt_loc == RSX_LOCATION_LOCAL
+    if is_display {
+        eng.active_has_display = true
+    }
+    if eng.render_state.depth_test != 0u32 && eng.render_state.depth_write != 0u32 && eng.current_depth != 0u32 {
+        eng.zdepth_mark_write(eng.current_depth)
+    }
+    if is_guest_program {
+        eng.guest_draws = eng.guest_draws + 1u32
+    }
+
+    let rec = DrawRecord {
+        kind: if indexed { .DrawIndexed } else { .DrawArrays },
+        primitive,
+        first,
+        count,
+        vertex_count: if indexed { 0u32 } else { count },
+        index_count: if indexed { count } else { 0u32 },
+        pso_handle,
+        pso_key: pso_key.hash_key(),
+        is_clear: false,
+        is_display,
+        is_guest_program,
+        rt_location: eng.current_rt_loc,
+        rt_offset: eng.current_rt_off,
+        rt_count: eng.current_rt_count,
+        target_handles: eng.current_targets,
+        depth_handle: eng.current_depth,
+        clear_flags: 0u32,
+        clear_argb: 0u32,
+        clear_depth: 1.0f32,
+        clear_stencil: 0u8,
+        stencil_ref: eng.stencil_ref,
+        alpha_ref_raw: eng.render_state.alpha_ref_raw,
+        viewport: eng.viewport,
+        scissor: eng.scissor,
+        tex_mask: eng.current_tex_mask,
+        begin_epoch: eng.begin_epoch,
+        fp_addr: fp_hash.to_u32(),
+        vs_hash: vp_hash.to_u32(),
+        vp_cb_slot: eng.active_records.len().to_u32(),
+        fp_cb_slot: eng.active_records.len().to_u32(),
+        cmask: eng.render_state.color_mask,
+        mrtk: 0u32,
+        state_changed_bits: changed,
+    }
+    eng.active_records.push(rec)
+    eng.records_in_current_frame = eng.records_in_current_frame + 1u64
+    true
+}
+
+pub fn RsxDrawEngine.record_clear_color(mut eng: RsxDrawEngine, argb: u32) {
+    let _ = eng.frame_split_check()
+    eng.last_clear_argb = argb
+    let is_display = eng.current_rt_off == 0u32 && eng.current_rt_loc == RSX_LOCATION_LOCAL
+    if is_display {
+        eng.active_has_display = true
+    }
+    eng.active_clear_count = eng.active_clear_count + 1u32
+    let rec = DrawRecord {
+        kind: .ClearColor,
+        is_clear: true,
+        is_display,
+        rt_location: eng.current_rt_loc,
+        rt_offset: eng.current_rt_off,
+        target_handles: eng.current_targets,
+        clear_flags: RSX_CLEAR_COLOR_RGBA,
+        clear_argb: argb,
+        viewport: eng.viewport,
+        scissor: eng.scissor,
+        ..DrawRecord {}
+    }
+    eng.active_records.push(rec)
+    eng.records_in_current_frame = eng.records_in_current_frame + 1u64
+}
+
+pub fn RsxDrawEngine.record_clear_depth_stencil(mut eng: RsxDrawEngine, flags: u32, depth_val: f32, stencil_val: u8) {
+    let _ = eng.frame_split_check()
+    eng.active_clear_count = eng.active_clear_count + 1u32
+    let rec = DrawRecord {
+        kind: .ClearDepthStencil,
+        is_clear: true,
+        depth_handle: eng.current_depth,
+        clear_flags: flags,
+        clear_depth: depth_val,
+        clear_stencil: stencil_val,
+        viewport: eng.viewport,
+        scissor: eng.scissor,
+        ..DrawRecord {}
+    }
+    eng.active_records.push(rec)
+    eng.records_in_current_frame = eng.records_in_current_frame + 1u64
+}
+
+pub fn RsxDrawEngine.flush_sync(mut eng: RsxDrawEngine, _reason: u32) {
+    eng.flush_count = eng.flush_count + 1u64
+}
+
+pub fn RsxDrawEngine.frame_end_present(mut eng: RsxDrawEngine, buffer_id: u32) {
+    eng.last_frame_draws = eng.records_in_current_frame.to_u32()
+    eng.last_guest_draws = eng.guest_draws
+    eng.last_flip_buffer = buffer_id
+    submit_active_batch(mut eng, true)
+    eng.records_in_current_frame = 0u64
+    eng.guest_draws = 0u32
+    eng.last_frame_splits = 0u32
+    eng.frame_no = eng.frame_no + 1u32
+    eng.frames_presented = eng.frames_presented + 1u32
+}
+
+pub fn RsxDrawEngine.clear_completed_batches(mut eng: RsxDrawEngine) {
+    eng.completed_batches = []
+}
+
+pub fn RsxDrawEngine.debug_color(eng: RsxDrawEngine) -> u32 {
+    eng.last_clear_argb
+}
+
+pub fn RsxDrawEngine.total_completed_records(eng: RsxDrawEngine) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..eng.completed_batches.len() {
+        total = total + eng.completed_batches[i].draw_count.to_u64()
+    }
+    total
+}

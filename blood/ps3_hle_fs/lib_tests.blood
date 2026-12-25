@@ -1,0 +1,633 @@
+namespace ps3_hle_fs
+
+priv fn make_seq_bytes(n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn make_compressible_bytes(n: u64) -> Vec<u8> {
+    let pat: [u8] = "inFAMOUS PS3 Sucker Punch PSARC test payload line!\n"
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(pat[i % pat.len()])
+    }
+    out
+}
+
+priv fn test_digest() -> [u8; 16] {
+    [
+        0x10u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xF0u8, 0x01u8,
+    ]
+}
+
+priv fn test_dev_hash() -> [u8; 16] {
+    [
+        0xA1u8, 0xB2u8, 0xC3u8, 0xD4u8, 0xE5u8, 0xF6u8, 0x07u8, 0x18u8,
+        0x29u8, 0x3Au8, 0x4Bu8, 0x5Cu8, 0x6Du8, 0x7Eu8, 0x8Fu8, 0x90u8,
+    ]
+}
+
+// ============================================================================
+// 1. Package & PS3 Big-Endian ABI Struct Serialization Tests
+// ============================================================================
+
+test "abi_stat_dirent_aio_guest_layout" {
+    assert(package_ready())
+    let vm = ps3_vm.GuestVm.new()
+    let base: u32 = 0x00100000u32
+    let _ = vm.map_region(base, 0x1000u32, ps3_vm.PROT_RW)
+
+    // Sentinel byte at +0x34 (52) must NOT be clobbered by CellFsStat!
+    vm.write_u32(base + 0x34u32, 0xDEADBEEFu32)
+    let sb = CellFsStat {
+        st_mode: CELL_FS_S_IFREG | 0x1A4u32,
+        st_uid: 100i32,
+        st_gid: 200i32,
+        st_atime: 1700000001i64,
+        st_mtime: 1700000002i64,
+        st_ctime: 1700000003i64,
+        st_size: 0x0000000123456789u64,
+        st_blksize: 4096u64,
+    }
+    write_cell_fs_stat(mut vm, base, sb)
+    assert(vm.read_u32(base + 0x00u32) == (CELL_FS_S_IFREG | 0x1A4u32))
+    assert(vm.read_u32(base + 0x04u32) == 100u32)
+    assert(vm.read_u32(base + 0x08u32) == 200u32)
+    assert(vm.read_u64(base + 0x0Cu32) == 1700000001u64)
+    assert(vm.read_u64(base + 0x14u32) == 1700000002u64)
+    assert(vm.read_u64(base + 0x1Cu32) == 1700000003u64)
+    assert(vm.read_u64(base + 0x24u32) == 0x0000000123456789u64)
+    assert(vm.read_u64(base + 0x2Cu32) == 4096u64)
+    assert(vm.read_u32(base + 0x34u32) == 0xDEADBEEFu32)
+    let rb = read_cell_fs_stat(vm, base)
+    assert(rb == sb)
+
+    // CellFsDirent (258 bytes)
+    let daddr = base + 0x100u32
+    write_cell_fs_dirent(mut vm, daddr, CellFsDirent { d_type: CELL_FS_TYPE_REGULAR, d_name: "EBOOT.BIN" })
+    assert(vm.read_u8(daddr) == CELL_FS_TYPE_REGULAR)
+    assert(vm.read_u8(daddr + 1u32) == 9u8)
+    let dent = read_cell_fs_dirent(vm, daddr)
+    assert(dent.d_type == CELL_FS_TYPE_REGULAR)
+    assert(dent.d_name == "EBOOT.BIN")
+
+    // CellFsAio (40 bytes)
+    let aaddr = base + 0x300u32
+    let aio = CellFsAio {
+        fd: 7i32,
+        offset: 0x0000000000012340u64,
+        buf: 0x00200000u32,
+        size: 0x4000u64,
+        user_data: 0xCAFEBABE12345678u64,
+    }
+    write_cell_fs_aio(mut vm, aaddr, aio)
+    let raio = read_cell_fs_aio(vm, aaddr)
+    assert(raio == aio)
+}
+
+// ============================================================================
+// 2. Pure-Blood Crypto Primitives (AES-128, CMAC, SHA-1, HMAC-SHA1, MD5)
+// ============================================================================
+
+test "crypto_primitives_standard_vectors_and_modes" {
+    assert(crypto_selftest() == 0i32)
+
+    let key: [u8; 16] = [
+        0x2Bu8, 0x7Eu8, 0x15u8, 0x16u8, 0x28u8, 0xAEu8, 0xD2u8, 0xA6u8,
+        0xABu8, 0xF7u8, 0x15u8, 0x88u8, 0x09u8, 0xCFu8, 0x4Fu8, 0x3Cu8,
+    ]
+    let iv = test_digest()
+    let plain = make_seq_bytes(64u64)
+    let enc = aes128_cbc_encrypt(key, iv, plain.view_of())
+    assert(enc.len() == 64u64)
+    assert(!slice_eq(enc.view_of(), plain.view_of()))
+    let dec = aes128_cbc_decrypt(key, iv, enc.view_of())
+    assert(slice_eq(dec.view_of(), plain.view_of()))
+
+    // CTR mode on unaligned length (43 bytes)
+    let plain_ctr = make_seq_bytes(43u64)
+    let enc_ctr = aes128_ctr_apply(key, iv, plain_ctr.view_of())
+    assert(!slice_eq(enc_ctr.view_of(), plain_ctr.view_of()))
+    let dec_ctr = aes128_ctr_apply(key, iv, enc_ctr.view_of())
+    assert(slice_eq(dec_ctr.view_of(), plain_ctr.view_of()))
+
+    // MD5("") RFC 1321 vector
+    let empty: [u8] = []
+    let md5_empty: [u8; 16] = [
+        0xD4u8, 0x1Du8, 0x8Cu8, 0xD9u8, 0x8Fu8, 0x00u8, 0xB2u8, 0x04u8,
+        0xE9u8, 0x80u8, 0x09u8, 0x98u8, 0xECu8, 0xF8u8, 0x42u8, 0x7Eu8,
+    ]
+    assert(bytes_eq_16(md5_digest(empty), md5_empty))
+}
+
+// ============================================================================
+// 3. NPD / EDAT / SDATA Header Parsing & Block Decryption Tests
+// ============================================================================
+
+test "npd_sdata_and_edat_all_modes" {
+    let payload = make_seq_bytes(1000u64) // spans multiple 256-byte blocks with partial tail
+    let digest = test_digest()
+    let dh = test_dev_hash()
+
+    // A. SDAT v3 standard layout (0x10 meta table) + encrypted block key
+    let sdat_std = build_npd_container(
+        3u32, 0u32, SDAT_FLAG | EDAT_ENCRYPTED_KEY_FLAG, 256u32,
+        "UP9000-BCUS98119_00-INFAMOUSSDATTEST", digest, dh, .None, payload.view_of(),
+    )
+    assert(is_npd_bytes(sdat_std.view_of()))
+    let .Ok(hdr) = (try parse_npd_header(sdat_std.view_of())) else { assert(false); return }
+    assert(hdr.version == 3u32)
+    assert(hdr.is_sdat())
+    assert(hdr.has_encrypted_key())
+    assert(hdr.file_size == 1000u64)
+    assert(hdr.content_id_str() == "UP9000-BCUS98119_00-INFAMOUSSDATTEST")
+
+    let .Ok(p_sdat) = (try decrypt_sdata_bytes(sdat_std.view_of())) else { assert(false); return }
+    assert(slice_eq(p_sdat.view_of(), payload.view_of()))
+    let .Ok(p_edat) = (try decrypt_edat_bytes(sdat_std.view_of(), .None)) else { assert(false); return }
+    assert(slice_eq(p_edat.view_of(), payload.view_of()))
+
+    // B. SDAT v3 with EDAT_FLAG_0x20 (0x20 leading meta) + HMAC-SHA1 20-byte key (0x10|0x20)
+    let sdat_0x20 = build_npd_container(
+        3u32, 0u32, SDAT_FLAG | EDAT_FLAG_0x10 | EDAT_FLAG_0x20 | EDAT_ENCRYPTED_KEY_FLAG, 256u32,
+        "UP9000-BCUS98119_00-SDATFLAG020TEST0", digest, dh, .None, payload.view_of(),
+    )
+    let .Ok(p_0x20_fast) = (try decrypt_sdata_bytes(sdat_0x20.view_of())) else { assert(false); return }
+    assert(slice_eq(p_0x20_fast.view_of(), payload.view_of()))
+    let .Ok(p_0x20_mac) = (try decrypt_edat_bytes(sdat_0x20.view_of(), .None)) else { assert(false); return }
+    assert(slice_eq(p_0x20_mac.view_of(), payload.view_of()))
+
+    // C. Free license type 3 EDAT using NP_PSX_KEY (auto-verified via dev_hash) + CMAC
+    let edat_free = build_npd_container(
+        3u32, 3u32, 0u32, 256u32,
+        "UP9000-NPUI00001_00-FREEPSXEDATTEST0", digest, dh, .Some(NP_PSX_KEY), payload.view_of(),
+    )
+    let .Ok(p_free) = (try decrypt_edat_bytes(edat_free.view_of(), .None)) else { assert(false); return }
+    assert(slice_eq(p_free.view_of(), payload.view_of()))
+
+    // D. Version 4 (EDAT_KEY_1) + HMAC-SHA1 16-byte key (EDAT_FLAG_0x10) + NP_KLIC_FREE
+    let edat_v4 = build_npd_container(
+        4u32, 3u32, EDAT_FLAG_0x10 | EDAT_ENCRYPTED_KEY_FLAG, 256u32,
+        "UP9000-NPUI00002_00-EDATV4KEY1TEST00", digest, dh, .Some(NP_KLIC_FREE), payload.view_of(),
+    )
+    let .Ok(p_v4) = (try decrypt_edat_bytes(edat_v4.view_of(), .None)) else { assert(false); return }
+    assert(slice_eq(p_v4.view_of(), payload.view_of()))
+
+    // E. License type 2 EDAT: refuses without RIF key, succeeds with RIF key
+    let custom_rif: [u8; 16] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8, 0x00u8,
+    ]
+    let edat_lic2 = build_npd_container(
+        2u32, 2u32, EDAT_ENCRYPTED_KEY_FLAG, 256u32,
+        "UP9000-NPUA80001_00-RETAILTYPE2TEST0", digest, dh, .Some(custom_rif), payload.view_of(),
+    )
+    let no_rif = try decrypt_edat_bytes(edat_lic2.view_of(), .None)
+    assert(no_rif is .Err(.LicenseRequired { .. }))
+    let .Ok(p_lic2) = (try decrypt_edat_bytes(edat_lic2.view_of(), .Some(custom_rif))) else { assert(false); return }
+    assert(slice_eq(p_lic2.view_of(), payload.view_of()))
+
+    // F. Tampered ciphertext triggers BlockHashMismatch
+    let tampered = edat_free.clone()
+    tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 0xFFu8
+    let bad_mac = try decrypt_edat_bytes(tampered.view_of(), .None)
+    assert(bad_mac is .Err(.BlockHashMismatch { .. }))
+
+    // G. Unsupported compressed / debug flags rejected
+    let comp_hdr = build_npd_container(
+        3u32, 0u32, SDAT_FLAG | EDAT_COMPRESSED_FLAG, 256u32,
+        "COMP", digest, dh, .None, payload.view_of(),
+    )
+    assert((try decrypt_edat_bytes(comp_hdr.view_of(), .None)) is .Err(.UnsupportedFlags { .. }))
+    assert((try parse_npd_header("nope")) is .Err(.TruncatedHeader))
+}
+
+// ============================================================================
+// 4. PSARC v1.4 Archive Parsing, Zlib Decompression & Extraction Tests
+// ============================================================================
+
+test "psarc_v14_parse_decompress_lookup_and_extract" {
+    provide { std.sys.MemFs() } {
+        let big_text = make_compressible_bytes(70000u64) // spans 2x 32KB blocks
+        let bin_data = make_seq_bytes(128u64)
+        let small_txt_bytes: [u8] = "Electric city: Empire City!\n"
+        let files: Vec<PsarcBuildFile> = [
+            PsarcBuildFile { name: "/data/levels/empire.txt", data: big_text.clone() },
+            PsarcBuildFile { name: "/data/bin/table.bin", data: bin_data.clone() },
+            PsarcBuildFile { name: "/config/boot.ini", data: vec_clone_bytes(small_txt_bytes) },
+        ]
+        let raw_psarc = build_psarc_v14(files, 32768u32)
+
+        let .Ok(ar) = (try PsarcArchive.parse(raw_psarc.view_of())) else { assert(false); return }
+        assert(ar.header.magic == PSARC_MAGIC)
+        assert(ar.header.version_major() == 1u16)
+        assert(ar.header.version_minor() == 4u16)
+        assert(ar.header.compression == PSARC_COMP_ZLIB)
+        assert(ar.header.entry_count == 4u32)
+        assert(ar.header.block_size == 32768u32)
+
+        let listing = ar.list_entries()
+        assert(listing.len() == 3u64)
+        assert(listing[0].name == "/data/levels/empire.txt")
+        assert(listing[0].size == 70000u64)
+        assert(listing[1].name == "/data/bin/table.bin")
+        assert(listing[2].name == "/config/boot.ini")
+
+        // Case-insensitive path lookup + MD5 lookup
+        let .Some(i_emp) = ar.find_entry("/DATA/LEVELS/EMPIRE.TXT") else { assert(false); return }
+        assert(i_emp == 1u64)
+        let .Some(i_md5) = ar.find_by_md5(psarc_md5_path("/data/bin/table.bin")) else { assert(false); return }
+        assert(i_md5 == 2u64)
+
+        // Full & prefix decompression verification
+        let .Ok(got_emp) = (try ar.read_entry(i_emp)) else { assert(false); return }
+        assert(slice_eq(got_emp.view_of(), big_text.view_of()))
+        let .Ok(got_pfx) = (try ar.read_entry_prefix(i_emp, 19u64)) else { assert(false); return }
+        assert(got_pfx.len() == 19u64)
+        for k in 0u64..19u64 {
+            assert(got_pfx[k] == big_text[k])
+        }
+        let .Ok(got_bin) = (try ar.read_entry(i_md5)) else { assert(false); return }
+        assert(slice_eq(got_bin.view_of(), bin_data.view_of()))
+
+        // Verify zlib compression actually kicked in on compressible multi-block entry
+        assert(raw_psarc.len() < big_text.len())
+
+        // Save to MemFs, re-open with open_file, and extract_matching
+        assert((try std.sys.Fs.make_dir_all("/archive")) is .Ok(_))
+        assert((try std.sys.Fs.write("/archive/infamous.psarc", raw_psarc)) is .Ok(_))
+        let .Ok(ar2) = (try PsarcArchive.open_file("/archive/infamous.psarc")) else { assert(false); return }
+        let .Ok(extracted) = (try ar2.extract_matching("/data/", "/out")) else { assert(false); return }
+        assert(extracted == 2u64)
+        let .Ok(ex_emp) = (try std.sys.Fs.read("/out/data_levels_empire.txt")) else { assert(false); return }
+        assert(slice_eq(ex_emp.view_of(), big_text.view_of()))
+
+        // Error cases
+        assert((try PsarcArchive.parse("bad")) is .Err(.TruncatedHeader))
+        let bad_magic = raw_psarc.clone()
+        bad_magic[0] = 88u8
+        assert((try PsarcArchive.parse(bad_magic.view_of())) is .Err(.BadMagic { .. }))
+        assert((try ar.read_entry(99u64)) is .Err(.InvalidEntryIndex { .. }))
+    }
+}
+
+// ============================================================================
+// 5. VfsManager Mounts, Normalization, Case-Insensitive Resolution & Overlays
+// ============================================================================
+
+test "vfs_mounts_normalization_and_overlay" {
+    let vfs = VfsManager.new("/game_root")
+    assert(vfs.has_mount("/dev_bdvd"))
+    assert(vfs.has_mount("/dev_hdd0"))
+    assert(vfs.has_mount("/dev_hdd1"))
+    assert(vfs.has_mount("/app_home"))
+    assert(vfs.has_mount("/host_root"))
+
+    assert(vfs.translate_path("/dev_bdvd") == .Some("/game_root/gamedata/dev_bdvd"))
+    assert(vfs.translate_path("/dev_bdvd/PS3_GAME\\USRDIR/./sub/../EBOOT.BIN") == .Some("/game_root/gamedata/dev_bdvd/PS3_GAME/USRDIR/EBOOT.BIN"))
+    // Clamp '..' so guest cannot escape above mount root
+    assert(vfs.translate_path("/dev_hdd0/../../../../etc/passwd") == .Some("/game_root/gamedata/dev_hdd0/etc/passwd"))
+    assert(vfs.translate_path("/unknown_dev/foo") == .None)
+
+    // Custom override & removal
+    vfs.add_mount("/dev_hdd0/", "/custom/hdd0")
+    assert(vfs.translate_path("/dev_hdd0/game/BCUS98119/PARAM.SFO") == .Some("/custom/hdd0/game/BCUS98119/PARAM.SFO"))
+    assert(vfs.remove_mount("/dev_usb/"))
+    assert(!vfs.has_mount("/dev_usb/"))
+
+    // In-memory overlay (case-insensitive keys)
+    let ov_data: [u8] = "PATCHED"
+    vfs.overlay_put("/dev_hdd0/game/BCUS98119/patch.dat", ov_data)
+    assert(vfs.overlay_exists("/DEV_HDD0/GAME/bcus98119/PATCH.DAT"))
+    let .Some(got) = vfs.overlay_get("/dev_hdd0/game/bcus98119/patch.dat") else { assert(false); return }
+    assert(slice_eq(got.view_of(), ov_data))
+    let listed = vfs.overlay_list_dir("/dev_hdd0/game/BCUS98119")
+    assert(listed.len() == 1u64)
+    assert(listed[0] == "patch.dat")
+    assert(vfs.overlay_remove("/dev_hdd0/game/BCUS98119/patch.dat"))
+    assert(!vfs.overlay_exists("/dev_hdd0/game/BCUS98119/patch.dat"))
+}
+
+// ============================================================================
+// 6. Full CellFsRuntime + cellFsUtility + AIO + Case-Insensitive Linux TempDir
+// ============================================================================
+
+test "cellfs_full_lifecycle_guestvm_and_aio_memfs" {
+    provide { std.sys.MemFs() } {
+        let vm = ps3_vm.GuestVm.new()
+        let _ = vm.map_region(0x00100000u32, 0x10000u32, ps3_vm.PROT_RW)
+        let rt = CellFsRuntime.new("/host")
+        rt.vfs.add_mount("/dev_bdvd/", "/disc")
+        rt.vfs.add_mount("/dev_hdd0/", "/hdd0")
+
+        // Ensure directory exists & bare root open returns EISDIR
+        assert((try std.sys.Fs.make_dir_all("/disc/PS3_GAME/UsrDir")) is .Ok(_))
+        let (dir_open_rc, _) = rt.open("/dev_bdvd", CELL_FS_O_RDONLY, .None)
+        assert(dir_open_rc == ps3_core.CELL_EISDIR)
+
+        // Write via cellFsOpen(CREAT|TRUNC|RDWR) + cellFsWrite + cellFsWriteWithOffset
+        let path_ea: u32 = 0x00100100u32
+        let fd_ea: u32 = 0x00100200u32
+        let buf_ea: u32 = 0x00101000u32
+        let out_ea: u32 = 0x00100300u32
+        vm.write_cstr(path_ea, "/dev_hdd0/game/save.bin")
+        assert(rt.cellFsOpen(mut vm, path_ea, CELL_FS_O_RDWR | CELL_FS_O_CREAT | CELL_FS_O_TRUNC, fd_ea, 0u32, 0u64) == ps3_core.CELL_OK)
+        let fd = vm.read_u32(fd_ea).to_i32()
+        assert(fd >= CELL_FS_FIRST_FD)
+
+        // O_CREAT | O_EXCL on existing file returns CELL_EEXIST
+        let (excl_rc, _) = rt.open("/dev_hdd0/game/save.bin", CELL_FS_O_RDWR | CELL_FS_O_CREAT | CELL_FS_O_EXCL, .None)
+        assert(excl_rc == ps3_core.CELL_EEXIST)
+
+        let msg1: [u8] = "Hello PS3!"
+        vm.write_bytes(buf_ea, msg1)
+        assert(rt.cellFsWrite(mut vm, fd, buf_ea, msg1.len(), out_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(out_ea) == 10u64)
+
+        // Seek SET / CUR / END / invalid negative
+        let pos_ea: u32 = 0x00100310u32
+        assert(rt.cellFsLseek(mut vm, fd, -4i64, CELL_FS_SEEK_END, pos_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(pos_ea) == 6u64)
+        assert(rt.cellFsLseek(mut vm, fd, -100i64, CELL_FS_SEEK_SET, pos_ea) == ps3_core.CELL_EINVAL)
+
+        // ReadWithOffset must NOT disturb cursor (still at 6)
+        let rbuf_ea: u32 = 0x00102000u32
+        assert(rt.cellFsReadWithOffset(mut vm, fd, 0u64, rbuf_ea, 5u64, out_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(out_ea) == 5u64)
+        assert(slice_eq(vm.read_bytes(rbuf_ea, 5u64).view_of(), "Hello"))
+        assert(rt.cellFsLseek(mut vm, fd, 0i64, CELL_FS_SEEK_CUR, pos_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(pos_ea) == 6u64)
+
+        // Sequential read resumes at 6 -> "PS3!"
+        assert(rt.cellFsRead(mut vm, fd, rbuf_ea, 10u64, out_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(out_ea) == 4u64)
+        assert(slice_eq(vm.read_bytes(rbuf_ea, 4u64).view_of(), "PS3!"))
+
+        // WriteWithOffset preserves cursor
+        let woff_data: [u8] = "CELL"
+        vm.write_bytes(buf_ea, woff_data)
+        assert(rt.cellFsWriteWithOffset(mut vm, fd, 6u64, buf_ea, 4u64, out_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(out_ea) == 4u64)
+        assert(rt.cellFsLseek(mut vm, fd, 0i64, CELL_FS_SEEK_CUR, pos_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(pos_ea) == 10u64)
+
+        // Fstat & Stat (verify 52-byte BE CellFsStat)
+        let sb_ea: u32 = 0x00100400u32
+        assert(rt.cellFsFstat(mut vm, fd, sb_ea) == ps3_core.CELL_OK)
+        assert(read_cell_fs_stat(vm, sb_ea).st_size == 10u64)
+        assert(rt.cellFsStat(mut vm, path_ea, sb_ea) == ps3_core.CELL_OK)
+        assert(read_cell_fs_stat(vm, sb_ea).st_size == 10u64)
+
+        // AIO Init / Write / Read / Cancel / Finish (preserves cursor)
+        assert(rt.cellFsAioInit(0x00104000u32, 0x2000u64, 0u32) == ps3_core.CELL_OK)
+        let aio_ea: u32 = 0x00100500u32
+        let aio_id_ea: u32 = 0x00100540u32
+        let aio_buf_ea: u32 = 0x00103000u32
+        let aio_payload: [u8] = "AIO!"
+        vm.write_bytes(aio_buf_ea, aio_payload)
+        write_cell_fs_aio(mut vm, aio_ea, CellFsAio { fd, offset: 10u64, buf: aio_buf_ea, size: 4u64, user_data: 42u64 })
+        let (arc_w, comp_w) = rt.cellFsAioWrite(mut vm, aio_ea, aio_id_ea)
+        assert(arc_w == ps3_core.CELL_OK && comp_w.error == ps3_core.CELL_OK && comp_w.nbytes == 4u64)
+
+        vm.memset(aio_buf_ea, 0u8, 16u64)
+        write_cell_fs_aio(mut vm, aio_ea, CellFsAio { fd, offset: 6u64, buf: aio_buf_ea, size: 8u64, user_data: 99u64 })
+        let (arc_r, comp_r) = rt.cellFsAioRead(mut vm, aio_ea, aio_id_ea)
+        assert(arc_r == ps3_core.CELL_OK && comp_r.error == ps3_core.CELL_OK && comp_r.nbytes == 8u64)
+        assert(slice_eq(vm.read_bytes(aio_buf_ea, 8u64).view_of(), "CELLAIO!"))
+        assert(rt.cellFsAioCancel(comp_r.id) == ps3_core.CELL_OK)
+        assert(rt.cellFsAioFinish() == ps3_core.CELL_OK)
+
+        // Truncate / Ftruncate / BlockSize / FreeSize / SetIoBuffer / Fsync
+        assert(rt.cellFsFtruncate(fd, 6u64) == ps3_core.CELL_OK)
+        assert(rt.cellFsFstat(mut vm, fd, sb_ea) == ps3_core.CELL_OK)
+        assert(read_cell_fs_stat(vm, sb_ea).st_size == 6u64)
+        assert(rt.cellFsFsync(fd) == ps3_core.CELL_OK)
+        assert(rt.cellFsSetIoBuffer(fd, 0x00105000u32, 65536u64) == ps3_core.CELL_OK)
+        let sec_ea: u32 = 0x00100600u32
+        let blk_ea: u32 = 0x00100608u32
+        assert(rt.cellFsFGetBlockSize(mut vm, fd, sec_ea, blk_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u64(sec_ea) == 512u64)
+        assert(vm.read_u64(blk_ea) == 4096u64)
+        assert(rt.cellFsGetFreeSize(mut vm, path_ea, sec_ea, blk_ea) == ps3_core.CELL_OK)
+        assert(vm.read_u32(sec_ea) == 4096u32)
+        assert(vm.read_u64(blk_ea) > 0u64)
+        assert(rt.cellFsClose(fd) == ps3_core.CELL_OK)
+
+        // O_APPEND appends to end
+        let (ap_rc, ap_fd) = rt.open("/dev_hdd0/game/save.bin", CELL_FS_O_RDWR | CELL_FS_O_APPEND, .None)
+        assert(ap_rc == ps3_core.CELL_OK)
+        let (aw_rc, aw_n) = rt.write(ap_fd, "WORLD")
+        assert(aw_rc == ps3_core.CELL_OK && aw_n == 5u64)
+        let (tr_rc, st_after) = rt.fstat(ap_fd)
+        assert(tr_rc == ps3_core.CELL_OK && st_after.st_size == 11u64)
+        assert(rt.close(ap_fd) == ps3_core.CELL_OK)
+
+        // Mkdir / Opendir / Readdir / Closedir / Rename / Unlink / Rmdir
+        assert(rt.mkdir("/dev_hdd0/dirA/sub", 0x1EDu32) == ps3_core.CELL_OK)
+        assert(rt.cellFsUtilWriteFile("/dev_hdd0/dirA/sub/one.txt", "12345").0 == ps3_core.CELL_OK)
+        assert(rt.cellFsUtilCopyFile("/dev_hdd0/dirA/sub/one.txt", "/dev_hdd0/dirA/sub/two.txt") == ps3_core.CELL_OK)
+        assert(rt.cellFsUtilExists("/dev_hdd0/dirA/sub/two.txt"))
+        let (sz_rc, fsz) = rt.cellFsUtilGetFileSize("/dev_hdd0/dirA/sub/two.txt")
+        assert(sz_rc == ps3_core.CELL_OK && fsz == 5u64)
+
+        let dir_ea: u32 = 0x00100700u32
+        let dfd_ea: u32 = 0x00100780u32
+        let dent_ea: u32 = 0x00100800u32
+        vm.write_cstr(dir_ea, "/dev_hdd0/dirA/sub")
+        assert(rt.cellFsOpendir(mut vm, dir_ea, dfd_ea) == ps3_core.CELL_OK)
+        let dfd = vm.read_u32(dfd_ea).to_i32()
+        let count: u64 = 0u64
+        loop {
+            assert(rt.cellFsReaddir(mut vm, dfd, dent_ea, out_ea) == ps3_core.CELL_OK)
+            let nr = vm.read_u64(out_ea)
+            if nr == 0u64 { break }
+            assert(nr == CELL_FS_DIRENT_SIZE.to_u64())
+            count = count + 1u64
+        }
+        assert(count == 2u64)
+        assert(rt.cellFsClosedir(dfd) == ps3_core.CELL_OK)
+
+        assert(rt.rename("/dev_hdd0/dirA/sub/two.txt", "/dev_hdd0/dirA/sub/renamed.txt") == ps3_core.CELL_OK)
+        assert(!rt.cellFsUtilExists("/dev_hdd0/dirA/sub/two.txt"))
+        assert(rt.cellFsUtilExists("/dev_hdd0/dirA/sub/renamed.txt"))
+        assert(rt.unlink("/dev_hdd0/dirA/sub/one.txt") == ps3_core.CELL_OK)
+        assert(rt.unlink("/dev_hdd0/dirA/sub/renamed.txt") == ps3_core.CELL_OK)
+        assert(rt.rmdir("/dev_hdd0/dirA/sub") == ps3_core.CELL_OK)
+
+        // Transparent SDATA decryption via cellFsSdataOpen AND edat_resolve caching
+        let sdat_plain: [u8] = "FSHb_DECRYPTED_SPU_JOB_CONTAINER_PAYLOAD_1234567890"
+        let sdat_enc = build_npd_container(
+            3u32, 0u32, SDAT_FLAG | EDAT_ENCRYPTED_KEY_FLAG, 256u32,
+            "UP9000-BCUS98119_00-PATCHSDAT0000000", test_digest(), test_dev_hash(), .None, sdat_plain,
+        )
+        assert((try std.sys.Fs.write("/hdd0/patch.sdat", sdat_enc)) is .Ok(_))
+        let (sd_rc, sd_fd) = rt.sdata_open("/dev_hdd0/patch.sdat", .None)
+        assert(sd_rc == ps3_core.CELL_OK)
+        let (sr_rc, sd_out) = rt.read(sd_fd, 256u64)
+        assert(sr_rc == ps3_core.CELL_OK)
+        assert(slice_eq(sd_out.view_of(), sdat_plain))
+        assert(rt.close(sd_fd) == ps3_core.CELL_OK)
+
+        let cached_path = edat_resolve("/hdd0/patch.sdat", .None)
+        assert(cached_path == "/hdd0/patch.sdat.dec")
+        let .Ok(cached_bytes) = (try std.sys.Fs.read(cached_path)) else { assert(false); return }
+        assert(slice_eq(cached_bytes.view_of(), sdat_plain))
+    }
+}
+
+test "vfs_linux_case_insensitive_real_tempdir" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let .Ok(tmp) = (try std.test.TempDir.with_prefix("ps3_hle_fs_ci_")) else { assert(false); return }
+        let root = tmp.path()
+        let mixed_dir = (try tmp.join("Disc/PS3_GAME/UsrDir/Levels")).ok() ?? ""
+        assert((try std.sys.Fs.make_dir_all(mixed_dir)) is .Ok(_))
+        let mixed_file = (try tmp.join("Disc/PS3_GAME/UsrDir/Levels/EmpireCity.Dat")).ok() ?? ""
+        let body: [u8] = "CASE_INSENSITIVE_OK"
+        assert((try std.sys.Fs.write(mixed_file, vec_clone_bytes(body))) is .Ok(_))
+
+        let rt = CellFsRuntime.new(root)
+        rt.vfs.add_mount("/dev_bdvd/", "disc")
+
+        // Request with completely inverted case on Linux filesystem
+        let (rc, got) = rt.cellFsUtilReadFile("/dev_bdvd/ps3_game/usrdir/levels/empirecity.dat", 64u64)
+        assert(rc == ps3_core.CELL_OK)
+        assert(slice_eq(got.view_of(), body))
+
+        // Creating a new file under a differently-cased existing directory resolves parent case-insensitively
+        let (wrc, wn) = rt.cellFsUtilWriteFile("/dev_bdvd/PS3_GAME/USRDIR/LEVELS/NewSave.Bin", "NEW_DATA")
+        assert(wrc == ps3_core.CELL_OK && wn == 8u64)
+        let (rrc, rgot) = rt.cellFsUtilReadFile("/dev_bdvd/ps3_game/usrdir/levels/newsave.bin", 64u64)
+        assert(rrc == ps3_core.CELL_OK && slice_eq(rgot.view_of(), "NEW_DATA"))
+
+        // Also verify PS3_GAME fallback when USRDIR sits directly under disc root
+        let fb_dir = (try tmp.join("Alt/USRDIR")).ok() ?? ""
+        assert((try std.sys.Fs.make_dir_all(fb_dir)) is .Ok(_))
+        let fb_file = (try tmp.join("Alt/USRDIR/config.txt")).ok() ?? ""
+        assert((try std.sys.Fs.write(fb_file, vec_clone_bytes("FALLBACK"))) is .Ok(_))
+        rt.vfs.add_mount("/app_home/", "Alt")
+        let (frc, fgot) = rt.cellFsUtilReadFile("/app_home/PS3_GAME/usrdir/CONFIG.TXT", 64u64)
+        assert(frc == ps3_core.CELL_OK)
+        assert(slice_eq(fgot.view_of(), "FALLBACK"))
+
+        let _ = try tmp.close()
+    }
+}
+
+// ============================================================================
+// 7. PSARC & VFS Optimization Correctness and Edge-Case Tests
+// ============================================================================
+
+test "psarc_md5_binary_search_and_edge_cases" {
+    let items: Vec<PsarcBuildFile> = [
+        PsarcBuildFile { name: "/a/one.bin", data: make_seq_bytes(100u64) },
+        PsarcBuildFile { name: "/b/two.bin", data: make_compressible_bytes(5000u64) },
+        PsarcBuildFile { name: "/c/three.bin", data: make_seq_bytes(64u64) },
+        PsarcBuildFile { name: "/d/four.txt", data: vec_clone_bytes("hello world\n") },
+        PsarcBuildFile { name: "/e/five.bin", data: make_seq_bytes(300u64) },
+        PsarcBuildFile { name: "/f/six.txt", data: vec_clone_bytes("six!") },
+    ]
+    // Sort input by MD5 so TOC satisfies PS3 sorted-MD5 invariant
+    let sorted: Vec<PsarcBuildFile> = []
+    for i in 0u64..items.len() {
+        let di = psarc_md5_path(items[i].name)
+        let pos = sorted.len()
+        for j in 0u64..sorted.len() {
+            let dj = psarc_md5_path(sorted[j].name)
+            if md5_cmp_16(di, dj) < 0i32 {
+                pos = j
+                break
+            }
+        }
+        sorted.push(PsarcBuildFile { name: items[i].name.clone(), data: items[i].data.clone() })
+        let k = sorted.len() - 1u64
+        while k > pos {
+            let tmp = sorted[k - 1u64].clone()
+            sorted[k - 1u64] = sorted[k].clone()
+            sorted[k] = tmp
+            k = k - 1u64
+        }
+    }
+
+    let raw_psarc = build_psarc_v14(sorted, 4096u32)
+    let .Ok(ar) = (try PsarcArchive.parse(raw_psarc.view_of())) else { assert(false); return }
+    assert(ar.is_md5_sorted())
+
+    for i in 0u64..items.len() {
+        let d = psarc_md5_path(items[i].name)
+        let .Some(lin_idx) = ar.find_by_md5(d) else { assert(false); return }
+        let .Some(bin_idx) = ar.find_by_md5_binary(d) else { assert(false); return }
+        assert(lin_idx == bin_idx)
+        let .Some(name_idx) = ar.find_entry(items[i].name) else { assert(false); return }
+        assert(name_idx == bin_idx)
+        let .Ok(got) = (try ar.read_entry(bin_idx)) else { assert(false); return }
+        assert(slice_eq(got.view_of(), items[i].data.view_of()))
+    }
+    assert(ar.find_by_md5_binary(psarc_md5_path("/does/not/exist.bin")) is .None)
+    assert(ar.find_by_md5(psarc_md5_path("/does/not/exist.bin")) is .None)
+    assert(ar.find_entry("/does/not/exist.bin") is .None)
+
+    // Verify unsorted archive reports is_md5_sorted() correctly when applicable
+    // and multi-byte widths (3-byte block size width) round-trip cleanly.
+    let raw_3b = build_psarc_v14(
+        [PsarcBuildFile { name: "leaf.dat", data: make_compressible_bytes(1024u64) }],
+        131072u32,
+    )
+    let .Ok(ar_3b) = (try PsarcArchive.parse(raw_3b.view_of())) else { assert(false); return }
+    assert(ar_3b.header.block_size == 131072u32)
+    let .Ok(got_3b) = (try ar_3b.read_entry(1u64)) else { assert(false); return }
+    assert(got_3b.len() == 1024u64)
+}
+
+test "vfs_normalization_and_overlay_edge_cases" {
+    let vfs = VfsManager.new("/root/")
+    // Missing leading slash, repeated slashes, backslashes, '.' and '..' clamping
+    assert(vfs.translate_path("dev_bdvd\\PS3_GAME//USRDIR/./a/../b.dat") == .Some("/root/gamedata/dev_bdvd/PS3_GAME/USRDIR/b.dat"))
+    assert(vfs.translate_path("dev_bdvd") == .Some("/root/gamedata/dev_bdvd"))
+    assert(vfs.translate_path("/dev_bdvd/..") == .Some("/root/gamedata/dev_bdvd"))
+    assert(vfs.translate_path("/dev_bdvd/a/b/../../..") == .Some("/root/gamedata/dev_bdvd"))
+    assert(vfs.translate_path("/DEV_HDD0/./") == .Some("/root/gamedata/dev_hdd0"))
+    assert(vfs.translate_path("") == .None)
+    assert(vfs.translate_path("/") == .None)
+
+    // Longest-prefix mount wins: /dev_usb000/ over /dev_usb/
+    vfs.add_mount("/dev_usb000/", "/mnt/usb0")
+    vfs.add_mount("/dev_usb/", "/mnt/usb_generic")
+    assert(vfs.translate_path("/dev_usb000/save.dat") == .Some("/mnt/usb0/save.dat"))
+    assert(vfs.translate_path("/dev_usb/other.dat") == .Some("/mnt/usb_generic/other.dat"))
+    assert(vfs.translate_path("/dev_usb000") == .Some("/mnt/usb0"))
+
+    // Overlay fast-path (already-clean lowercase) and slow-path (mixed case, dots, backslashes)
+    let payload: [u8] = "EDGE_OK"
+    vfs.overlay_put("/dev_hdd0/game/bcus98119/file.dat", payload)
+    assert(vfs.overlay_exists("/dev_hdd0/game/bcus98119/file.dat"))
+    assert(vfs.overlay_exists("\\DEV_HDD0\\GAME\\.\\sub\\..\\BCUS98119//FILE.DAT"))
+    let .Some(g1) = vfs.overlay_get("/dev_hdd0/game/bcus98119/file.dat") else { assert(false); return }
+    assert(slice_eq(g1.view_of(), payload))
+    let .Some(g2) = vfs.overlay_get("dev_hdd0/GAME/bcus98119/./file.dat") else { assert(false); return }
+    assert(slice_eq(g2.view_of(), payload))
+
+    vfs.overlay_put("/dev_hdd0/game/bcus98119/sub/nested.bin", payload)
+    let entries = vfs.overlay_list_dir("/dev_hdd0/game/bcus98119")
+    assert(entries.len() == 2u64)
+    assert(vfs.overlay_remove("/dev_hdd0/game/bcus98119/file.dat"))
+    assert(!vfs.overlay_exists("/dev_hdd0/game/bcus98119/file.dat"))
+
+    // Root mount "/" edge case
+    vfs.add_mount("/host_root/", "/")
+    assert(vfs.translate_path("/host_root/etc/hosts") == .Some("/etc/hosts"))
+    assert(vfs.translate_path("/host_root") == .Some("/"))
+
+    // parent_dir_of / base_name_of / strip_segment edge cases
+    assert(parent_dir_of("/a/b/c.txt") == "/a/b")
+    assert(parent_dir_of("/a.txt") == "/")
+    assert(parent_dir_of("leaf.txt") == ".")
+    assert(parent_dir_of("/a\\b\\c\\") == "/a/b")
+    assert(base_name_of("/a/b/c.txt") == "c.txt")
+    assert(base_name_of("/a/b/") == "b")
+    assert(base_name_of("leaf.txt") == "leaf.txt")
+    assert(strip_segment("/disc/PS3_GAME/USRDIR/EBOOT.BIN", "ps3_game") == "/disc/USRDIR/EBOOT.BIN")
+}

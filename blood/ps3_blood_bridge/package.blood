@@ -1,0 +1,20 @@
+Package {
+    name: "ps3_blood_bridge"
+    version: "0.3.0"
+    deps: [
+        Dep { name: "ps3_core" }
+        Dep { name: "ps3_nid_db" }
+        Dep { name: "ps3_rsx_shaders" }
+        Dep { name: "ps3_rsx_core" }
+        Dep { name: "ps3_rsx_backend" }
+        Dep { name: "ps3_ppu" }
+        Dep { name: "ps3_spu" }
+        Dep { name: "ps3_hle_audio" }
+        Dep { name: "ps3_hle_system" }
+        Dep { name: "ps3_hle_codec" }
+        Dep { name: "infamous_recompiled" }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_*"]
+    } }
+}

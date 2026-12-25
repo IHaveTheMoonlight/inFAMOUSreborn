@@ -1,0 +1,595 @@
+namespace ps3_hle_fs
+
+// ============================================================================
+// Pure-Blood NPDRM (NPD / EDAT / SDAT) Header Parser & Block Decryptor
+// Faithful port of ps3recomp/libs/filesystem/edat.{h,c} and
+// ps3recomp/runtime/ppu/sdata_decrypt.h. Zero C / OpenSSL dependencies.
+// ============================================================================
+
+pub const SDAT_FLAG: u32 = 0x01000000u32
+pub const EDAT_COMPRESSED_FLAG: u32 = 0x00000001u32
+pub const EDAT_FLAG_0x02: u32 = 0x00000002u32
+pub const EDAT_ENCRYPTED_KEY_FLAG: u32 = 0x00000008u32
+pub const EDAT_FLAG_0x10: u32 = 0x00000010u32
+pub const EDAT_FLAG_0x20: u32 = 0x00000020u32
+pub const EDAT_DEBUG_DATA_FLAG: u32 = 0x80000000u32
+
+pub const NPD_HEADER_SIZE: u64 = 0x100u64
+
+pub const EDAT_KEY_0: [u8; 16] = [
+    0xBEu8, 0x95u8, 0x9Cu8, 0xA8u8, 0x30u8, 0x8Du8, 0xEFu8, 0xA2u8,
+    0xE5u8, 0xE1u8, 0x80u8, 0xC6u8, 0x37u8, 0x12u8, 0xA9u8, 0xAEu8,
+]
+
+pub const EDAT_KEY_1: [u8; 16] = [
+    0x4Cu8, 0xA9u8, 0xC1u8, 0x4Bu8, 0x01u8, 0xC9u8, 0x53u8, 0x09u8,
+    0x96u8, 0x9Bu8, 0xECu8, 0x68u8, 0xAAu8, 0x0Bu8, 0xC0u8, 0x81u8,
+]
+
+pub const NP_OMAC_KEY_2: [u8; 16] = [
+    0x6Bu8, 0xA5u8, 0x29u8, 0x76u8, 0xEFu8, 0xDAu8, 0x16u8, 0xEFu8,
+    0x3Cu8, 0x33u8, 0x9Fu8, 0xB2u8, 0x97u8, 0x1Eu8, 0x25u8, 0x6Bu8,
+]
+
+pub const SDAT_KEY: [u8; 16] = [
+    0x0Du8, 0x65u8, 0x5Eu8, 0xF8u8, 0xE6u8, 0x74u8, 0xA9u8, 0x8Au8,
+    0xB8u8, 0x50u8, 0x5Cu8, 0xFAu8, 0x7Du8, 0x01u8, 0x29u8, 0x33u8,
+]
+
+pub const NP_PSX_KEY: [u8; 16] = [
+    0x52u8, 0xC0u8, 0xB5u8, 0xCAu8, 0x76u8, 0xD6u8, 0x13u8, 0x4Bu8,
+    0xB4u8, 0x5Fu8, 0xC6u8, 0x6Cu8, 0xA6u8, 0x37u8, 0xF2u8, 0xC1u8,
+]
+
+pub const NP_KLIC_FREE: [u8; 16] = [
+    0x72u8, 0xF9u8, 0x90u8, 0x78u8, 0x8Fu8, 0x9Cu8, 0xFFu8, 0x74u8,
+    0x57u8, 0x25u8, 0xF0u8, 0x8Eu8, 0x4Cu8, 0x12u8, 0x83u8, 0x87u8,
+]
+
+pub const NP_PSP_KEY_1: [u8; 16] = [
+    0x2Au8, 0x6Au8, 0xFBu8, 0xCFu8, 0x43u8, 0xD1u8, 0x57u8, 0x9Fu8,
+    0x7Du8, 0x73u8, 0x87u8, 0x41u8, 0xA1u8, 0x3Bu8, 0xD4u8, 0x2Eu8,
+]
+
+pub const NP_PSP_KEY_2: [u8; 16] = [
+    0x0Du8, 0xB8u8, 0x57u8, 0x32u8, 0x36u8, 0x6Cu8, 0xD7u8, 0x34u8,
+    0xFCu8, 0x87u8, 0x9Eu8, 0x74u8, 0x33u8, 0x43u8, 0xBBu8, 0x4Fu8,
+]
+
+pub struct NpdHeader {
+    pub version: u32
+    pub license: u32
+    pub npd_type: u32
+    pub content_id: [u8; 48]
+    pub digest: [u8; 16]
+    pub title_hash: [u8; 16]
+    pub dev_hash: [u8; 16]
+    pub unknown_time1: u64
+    pub unknown_time2: u64
+    pub flags: u32
+    pub block_size: u32
+    pub file_size: u64
+}
+
+pub enum EdatError {
+    SelfTestFailed { code: i32 }
+    TruncatedHeader
+    BadMagic
+    UnsupportedFlags { flags: u32 }
+    InvalidBlockSize { block_size: u32 }
+    InvalidFileSize { file_size: u64 }
+    LicenseRequired { license: u32 }
+    TruncatedBlock { block: u32 }
+    BlockHashMismatch { block: u32 }
+    Io { path: str }
+}
+
+pub fn EdatError.message(e: EdatError) -> str {
+    match e {
+        .SelfTestFailed { .. } => "crypto self-test failed",
+        .TruncatedHeader => "truncated NPD/EDAT header",
+        .BadMagic => "not an NPD/EDAT file",
+        .UnsupportedFlags { .. } => "unsupported EDAT flags (compressed or debug)",
+        .InvalidBlockSize { .. } => "invalid EDAT block size",
+        .InvalidFileSize { .. } => "invalid EDAT file size",
+        .LicenseRequired { .. } => "EDAT license requires a RIF key",
+        .TruncatedBlock { .. } => "truncated EDAT metadata or block",
+        .BlockHashMismatch { .. } => "EDAT block hash mismatch",
+        .Io { .. } => "EDAT I/O error",
+    }
+}
+
+pub fn is_npd_bytes(data: [u8]) -> bool {
+    data.len() >= 4u64 && data[0] == 78u8 && data[1] == 80u8 && data[2] == 68u8 && data[3] == 0u8
+}
+
+pub fn is_npd_file(host_path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(host_path, .Read)) else { return false }
+    let buf = std.bytes.Bytes.with_capacity(4u64)
+    let got = (try std.sys.Fs.read_at(fd, 0u64, 4u64, mut buf)).ok() ?? 0u64
+    let _ = try std.sys.Fs.close(move fd)
+    got == 4u64 && is_npd_bytes(buf.view_of())
+}
+
+pub fn parse_npd_header(data: [u8]) -> NpdHeader fails { EdatError } {
+    if data.len() < NPD_HEADER_SIZE {
+        fail .TruncatedHeader
+    }
+    if !is_npd_bytes(data) {
+        fail .BadMagic
+    }
+    let content_id: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 {
+        content_id[i] = data[0x10u64 + i]
+    }
+    let digest: [u8; 16] = [0u8; 16]
+    let title_hash: [u8; 16] = [0u8; 16]
+    let dev_hash: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        digest[i] = data[0x40u64 + i]
+        title_hash[i] = data[0x50u64 + i]
+        dev_hash[i] = data[0x60u64 + i]
+    }
+    NpdHeader {
+        version: ps3_core.read_be_u32(data, 0x04u64),
+        license: ps3_core.read_be_u32(data, 0x08u64),
+        npd_type: ps3_core.read_be_u32(data, 0x0Cu64),
+        content_id,
+        digest,
+        title_hash,
+        dev_hash,
+        unknown_time1: ps3_core.read_be_u64(data, 0x70u64),
+        unknown_time2: ps3_core.read_be_u64(data, 0x78u64),
+        flags: ps3_core.read_be_u32(data, 0x80u64),
+        block_size: ps3_core.read_be_u32(data, 0x84u64),
+        file_size: ps3_core.read_be_u64(data, 0x88u64),
+    }
+}
+
+pub fn NpdHeader.is_sdat(hdr: NpdHeader) -> bool {
+    (hdr.flags & SDAT_FLAG) != 0u32
+}
+
+pub fn NpdHeader.is_compressed(hdr: NpdHeader) -> bool {
+    (hdr.flags & EDAT_COMPRESSED_FLAG) != 0u32
+}
+
+pub fn NpdHeader.has_encrypted_key(hdr: NpdHeader) -> bool {
+    (hdr.flags & EDAT_ENCRYPTED_KEY_FLAG) != 0u32
+}
+
+pub fn NpdHeader.content_id_str(hdr: NpdHeader) -> str {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    for i in 0u64..48u64 {
+        let ch = hdr.content_id[i]
+        if ch == 0u8 { break }
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+pub fn compute_npd_dev_hash(hdr96: [u8], klic: [u8; 16]) -> [u8; 16] {
+    let ck: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        ck[i] = klic[i] ^ NP_OMAC_KEY_2[i]
+    }
+    aes128_cmac(ck, hdr96)
+}
+
+pub fn verify_dev_hash(hdr_bytes: [u8], klic: [u8; 16]) -> bool {
+    if hdr_bytes.len() < 0x70u64 { return false }
+    let hdr96 = std.bytes.Bytes.with_capacity(0x60u64)
+    for i in 0u64..0x60u64 {
+        hdr96.push_byte(hdr_bytes[i])
+    }
+    let expected: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        expected[i] = hdr_bytes[0x60u64 + i]
+    }
+    bytes_eq_16(compute_npd_dev_hash(hdr96.view_of(), klic), expected)
+}
+
+pub fn find_klicensee(hdr_bytes: [u8]) -> Option<[u8; 16]> {
+    let candidates: [[u8; 16]; 4] = [NP_PSX_KEY, NP_KLIC_FREE, NP_PSP_KEY_1, NP_PSP_KEY_2]
+    for i in 0u64..4u64 {
+        if verify_dev_hash(hdr_bytes, candidates[i]) {
+            return .Some(candidates[i])
+        }
+    }
+    .None
+}
+
+// Compute per-block CBC key & hash key for EDAT/SDATA (exact match to edat.c)
+@overflow(wrap)
+priv fn derive_block_keys(
+    rk_file: [u8; 176],
+    version: u32,
+    flags: u32,
+    dev_hash: [u8; 16],
+    block_idx: u32,
+) -> ([u8; 16], [u8; 20]) {
+    let bk: [u8; 16] = [0u8; 16]
+    if version > 1u32 {
+        for i in 0u64..12u64 {
+            bk[i] = dev_hash[i]
+        }
+    }
+    bk[12] = (block_idx >> 24u32).to_u8()
+    bk[13] = (block_idx >> 16u32).to_u8()
+    bk[14] = (block_idx >> 8u32).to_u8()
+    bk[15] = block_idx.to_u8()
+
+    let kres = aes128_encrypt_block(rk_file, bk)
+    let hseed: [u8; 16] = if (flags & EDAT_FLAG_0x10) != 0u32 {
+        aes128_encrypt_block(rk_file, kres)
+    } else {
+        kres
+    }
+
+    let enc_key = (flags & EDAT_ENCRYPTED_KEY_FLAG) != 0u32
+    let erk = if version == 4u32 { EDAT_KEY_1 } else { EDAT_KEY_0 }
+    let zero_iv: [u8; 16] = [0u8; 16]
+
+    let ckey: [u8; 16] = [0u8; 16]
+    let hkey: [u8; 20] = [0u8; 20]
+    if enc_key {
+        let kc = aes128_cbc_decrypt(erk, zero_iv, kres)
+        let kh = aes128_cbc_decrypt(erk, zero_iv, hseed)
+        for i in 0u64..16u64 {
+            ckey[i] = kc[i]
+            hkey[i] = kh[i]
+        }
+    } else {
+        for i in 0u64..16u64 {
+            ckey[i] = kres[i]
+            hkey[i] = hseed[i]
+        }
+    }
+    (ckey, hkey)
+}
+
+@overflow(wrap)
+priv fn edat_hash_alg(flags: u32) -> i32 {
+    if (flags & EDAT_FLAG_0x10) == 0u32 {
+        2i32 // AES-CMAC (16-byte key)
+    } else if (flags & EDAT_FLAG_0x20) == 0u32 {
+        4i32 // HMAC-SHA1 (16-byte key)
+    } else {
+        1i32 // HMAC-SHA1 (20-byte key, last 4 bytes zero)
+    }
+}
+
+@overflow(wrap)
+priv fn compute_block_mac(hash_alg: i32, hkey: [u8; 20], enc_block: [u8]) -> [u8; 16] {
+    if hash_alg == 2i32 {
+        let k16: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 {
+            k16[i] = hkey[i]
+        }
+        return aes128_cmac(k16, enc_block)
+    }
+    let key_len: u64 = if hash_alg == 1i32 { 20u64 } else { 16u64 }
+    let key_slice = std.bytes.Bytes.with_capacity(key_len)
+    for i in 0u64..key_len {
+        key_slice.push_byte(hkey[i])
+    }
+    let digest = hmac_sha1(key_slice.view_of(), enc_block)
+    let mac16: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        mac16[i] = digest[i]
+    }
+    mac16
+}
+
+// Fast SDATA-only decryptor (faithful port of ps3recomp/runtime/ppu/sdata_decrypt.h)
+// Skips block MAC check for speed when caller has already validated SDAT container.
+@overflow(wrap)
+pub fn decrypt_sdata_bytes(data: [u8]) -> Vec<u8> fails { EdatError } {
+    let hdr = parse_npd_header(data)?
+    if !hdr.is_sdat() {
+        fail .LicenseRequired { license: hdr.license }
+    }
+    if (hdr.flags & EDAT_COMPRESSED_FLAG) != 0u32 {
+        fail .UnsupportedFlags { flags: hdr.flags }
+    }
+    if hdr.block_size == 0u32 || hdr.block_size > 16777216u32 {
+        fail .InvalidBlockSize { block_size: hdr.block_size }
+    }
+    if hdr.file_size == 0u64 || hdr.file_size > data.len() {
+        fail .InvalidFileSize { file_size: hdr.file_size }
+    }
+
+    let meta_0x20 = (hdr.flags & EDAT_FLAG_0x20) != 0u32
+    let crypt_key: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        crypt_key[i] = hdr.dev_hash[i] ^ SDAT_KEY[i]
+    }
+    let rk_file = aes128_expand_key(crypt_key)
+    let bsz = hdr.block_size.to_u64()
+    let total_blocks = (hdr.file_size + bsz - 1u64) / bsz
+    let out = Vec.with_capacity<u8>(hdr.file_size)
+    let zero_iv: [u8; 16] = [0u8; 16]
+    let iv: [u8; 16] = if hdr.version <= 1u32 { zero_iv } else { hdr.digest }
+
+    for bn in 0u64..total_blocks {
+        let off = if meta_0x20 {
+            NPD_HEADER_SIZE + bn * (0x20u64 + bsz) + 0x20u64
+        } else {
+            NPD_HEADER_SIZE + total_blocks * 0x10u64 + bn * bsz
+        }
+        let len = if bn == total_blocks - 1u64 && (hdr.file_size % bsz) != 0u64 {
+            hdr.file_size % bsz
+        } else {
+            bsz
+        }
+        let padlen = (len + 15u64) & 0xFFFFFFFFFFFFFFF0u64
+        if off + padlen > data.len() {
+            fail .TruncatedBlock { block: bn.to_u32() }
+        }
+        let (ckey, _hkey) = derive_block_keys(rk_file, hdr.version, hdr.flags, hdr.dev_hash, bn.to_u32())
+        let enc_buf = std.bytes.Bytes.with_capacity(padlen)
+        for i in 0u64..padlen {
+            enc_buf.push_byte(data[off + i])
+        }
+        let dec = aes128_cbc_decrypt(ckey, iv, enc_buf.view_of())
+        for i in 0u64..len {
+            out.push(dec[i])
+        }
+    }
+    out
+}
+
+// Full EDAT/SDATA decryptor with per-block hash verification (faithful port of edat.c)
+// Pass `rif_key = .Some(k)` for license type 1/2 content, or `.None` for SDAT / free type 3.
+@overflow(wrap)
+pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fails { EdatError } {
+    let st = crypto_selftest()
+    if st != 0i32 {
+        fail .SelfTestFailed { code: st }
+    }
+    let hdr = parse_npd_header(data)?
+    if (hdr.flags & (EDAT_COMPRESSED_FLAG | EDAT_DEBUG_DATA_FLAG)) != 0u32 {
+        fail .UnsupportedFlags { flags: hdr.flags }
+    }
+    if hdr.block_size == 0u32 || hdr.block_size > 16777216u32 {
+        fail .InvalidBlockSize { block_size: hdr.block_size }
+    }
+
+    let key: [u8; 16] = [0u8; 16]
+    let have_key = false
+    if hdr.is_sdat() {
+        for i in 0u64..16u64 {
+            key[i] = hdr.dev_hash[i] ^ SDAT_KEY[i]
+        }
+        have_key = true
+    } else {
+        let found = find_klicensee(data)
+        if found is .Some(klic) && (hdr.license & 3u32) == 3u32 {
+            key = klic
+            have_key = true
+        } else if rif_key is .Some(rk) {
+            key = rk
+            have_key = true
+        }
+    }
+    if !have_key {
+        fail .LicenseRequired { license: hdr.license }
+    }
+
+    let bsz = hdr.block_size.to_u64()
+    let total_blocks = if hdr.file_size == 0u64 { 0u64 } else { (hdr.file_size + bsz - 1u64) / bsz }
+    let meta_leads = (hdr.flags & EDAT_FLAG_0x20) != 0u32
+    let meta_size: u64 = if (hdr.flags & (EDAT_COMPRESSED_FLAG | EDAT_FLAG_0x20)) != 0u32 { 0x20u64 } else { 0x10u64 }
+    let data_base = NPD_HEADER_SIZE + total_blocks * meta_size
+    let hash_alg = edat_hash_alg(hdr.flags)
+    let rk_file = aes128_expand_key(key)
+    let zero_iv: [u8; 16] = [0u8; 16]
+    let iv: [u8; 16] = if hdr.version <= 1u32 { zero_iv } else { hdr.digest }
+    let out = Vec.with_capacity<u8>(hdr.file_size)
+
+    for b in 0u64..total_blocks {
+        let meta_off = if meta_leads {
+            NPD_HEADER_SIZE + b * (meta_size + bsz)
+        } else {
+            NPD_HEADER_SIZE + b * meta_size
+        }
+        let data_off = if meta_leads {
+            meta_off + meta_size
+        } else {
+            data_base + b * bsz
+        }
+        if meta_off + meta_size > data.len() {
+            fail .TruncatedBlock { block: b.to_u32() }
+        }
+        let block_hash: [u8; 16] = [0u8; 16]
+        if meta_size == 0x20u64 {
+            for k in 0u64..16u64 {
+                block_hash[k] = data[meta_off + k] ^ data[meta_off + 16u64 + k]
+            }
+        } else {
+            for k in 0u64..16u64 {
+                block_hash[k] = data[meta_off + k]
+            }
+        }
+
+        let len = if b == total_blocks - 1u64 && (hdr.file_size % bsz) != 0u64 {
+            hdr.file_size % bsz
+        } else {
+            bsz
+        }
+        let padded = (len + 15u64) & 0xFFFFFFFFFFFFFFF0u64
+        if data_off + padded > data.len() {
+            fail .TruncatedBlock { block: b.to_u32() }
+        }
+
+        let enc_buf = std.bytes.Bytes.with_capacity(padded)
+        for i in 0u64..padded {
+            enc_buf.push_byte(data[data_off + i])
+        }
+        let enc_view = enc_buf.view_of()
+
+        let (ckey, hkey) = derive_block_keys(rk_file, hdr.version, hdr.flags, hdr.dev_hash, b.to_u32())
+        let mac = compute_block_mac(hash_alg, hkey, enc_view)
+        if !bytes_eq_16(mac, block_hash) {
+            fail .BlockHashMismatch { block: b.to_u32() }
+        }
+
+        let dec = aes128_cbc_decrypt(ckey, iv, enc_view)
+        for i in 0u64..len {
+            out.push(dec[i])
+        }
+    }
+    out
+}
+
+// Helper to build a valid encrypted NPD/EDAT/SDAT container in pure Blood
+// (used for round-trip verification and testing all versions, flags & hash modes).
+@overflow(wrap)
+pub fn build_npd_container(
+    version: u32,
+    license: u32,
+    flags: u32,
+    block_size: u32,
+    content_id: str,
+    digest: [u8; 16],
+    dev_hash_in: [u8; 16],
+    klic_opt: Option<[u8; 16]>,
+    plaintext: [u8],
+) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.zeroed(NPD_HEADER_SIZE)
+    hdr.set(0u64, 78u8) // 'N'
+    hdr.set(1u64, 80u8) // 'P'
+    hdr.set(2u64, 68u8) // 'D'
+    hdr.set(3u64, 0u8)
+    hdr.put_u32_be(0x04u64, version)
+    hdr.put_u32_be(0x08u64, license)
+    hdr.put_u32_be(0x0Cu64, 1u32)
+
+    let cid: [u8] = content_id
+    let cid_n = if cid.len() > 48u64 { 48u64 } else { cid.len() }
+    for i in 0u64..cid_n {
+        hdr.set(0x10u64 + i, cid[i])
+    }
+    for i in 0u64..16u64 {
+        hdr.set(0x40u64 + i, digest[i])
+    }
+
+    let dev_hash = dev_hash_in
+    if (flags & SDAT_FLAG) == 0u32 {
+        if klic_opt is .Some(klic) {
+            let first96 = hdr.view_range(0u64, 0x60u64)
+            dev_hash = compute_npd_dev_hash(first96, klic)
+        }
+    }
+    for i in 0u64..16u64 {
+        hdr.set(0x60u64 + i, dev_hash[i])
+    }
+    hdr.put_u32_be(0x80u64, flags)
+    hdr.put_u32_be(0x84u64, block_size)
+    hdr.put_u64_be(0x88u64, plaintext.len())
+
+    let file_key: [u8; 16] = [0u8; 16]
+    if (flags & SDAT_FLAG) != 0u32 {
+        for i in 0u64..16u64 {
+            file_key[i] = dev_hash[i] ^ SDAT_KEY[i]
+        }
+    } else if klic_opt is .Some(klic) {
+        file_key = klic
+    }
+
+    let bsz = block_size.to_u64()
+    let total_blocks = if plaintext.len() == 0u64 { 0u64 } else { (plaintext.len() + bsz - 1u64) / bsz }
+    let meta_leads = (flags & EDAT_FLAG_0x20) != 0u32
+    let meta_size: u64 = if meta_leads { 0x20u64 } else { 0x10u64 }
+    let hash_alg = edat_hash_alg(flags)
+    let rk_file = aes128_expand_key(file_key)
+    let zero_iv: [u8; 16] = [0u8; 16]
+    let iv: [u8; 16] = if version <= 1u32 { zero_iv } else { digest }
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(hdr.view_of())
+
+    if !meta_leads {
+        let meta_table = std.bytes.Bytes.zeroed(total_blocks * meta_size)
+        let body = std.bytes.Bytes.new()
+        for b in 0u64..total_blocks {
+            let start = b * bsz
+            let len = if start + bsz > plaintext.len() { plaintext.len() - start } else { bsz }
+            let padded = (len + 15u64) & 0xFFFFFFFFFFFFFFF0u64
+            let plain_blk = std.bytes.Bytes.zeroed(padded)
+            for i in 0u64..len {
+                plain_blk.set(i, plaintext[start + i])
+            }
+            let (ckey, hkey) = derive_block_keys(rk_file, version, flags, dev_hash, b.to_u32())
+            let enc = aes128_cbc_encrypt(ckey, iv, plain_blk.view_of())
+            let mac = compute_block_mac(hash_alg, hkey, enc.view_of())
+            for k in 0u64..16u64 {
+                meta_table.set(b * meta_size + k, mac[k])
+            }
+            body.push_bytes(enc.view_of())
+        }
+        out.push_bytes(meta_table.view_of())
+        out.push_bytes(body.view_of())
+    } else {
+        for b in 0u64..total_blocks {
+            let start = b * bsz
+            let len = if start + bsz > plaintext.len() { plaintext.len() - start } else { bsz }
+            let padded = (len + 15u64) & 0xFFFFFFFFFFFFFFF0u64
+            let plain_blk = std.bytes.Bytes.zeroed(padded)
+            for i in 0u64..len {
+                plain_blk.set(i, plaintext[start + i])
+            }
+            let (ckey, hkey) = derive_block_keys(rk_file, version, flags, dev_hash, b.to_u32())
+            let enc = aes128_cbc_encrypt(ckey, iv, plain_blk.view_of())
+            let mac = compute_block_mac(hash_alg, hkey, enc.view_of())
+            let pad_mask: u8 = 0x5Au8
+            for k in 0u64..16u64 {
+                out.push_byte(mac[k] ^ pad_mask)
+            }
+            for _k in 0u64..16u64 {
+                out.push_byte(pad_mask)
+            }
+            out.push_bytes(enc.view_of())
+        }
+    }
+    out.into_vec()
+}
+
+pub fn decrypt_edat_file(in_path: str, out_path: str, rif_key: Option<[u8; 16]>) -> u64 needs { std.sys.Fs } fails { EdatError } {
+    let .Ok(raw) = (try std.sys.Fs.read(in_path)) else {
+        fail .Io { path: in_path.clone() }
+    }
+    let dec = decrypt_edat_bytes(raw.view_of(), rif_key)?
+    let out_len = dec.len()
+    let written = try std.sys.Fs.write(out_path, dec)
+    if written is .Err(_) {
+        fail .Io { path: out_path.clone() }
+    }
+    out_len
+}
+
+// Resolve an NPD/EDAT path to a cached "<path>.dec" file when valid (matching edat.c).
+// Returns the original path if not NPD or if decryption fails.
+pub fn edat_resolve(host_path: str, rif_key: Option<[u8; 16]>) -> str needs { std.sys.Fs } {
+    if !is_npd_file(host_path) {
+        return host_path.clone()
+    }
+    let cache_buf = std.bytes.Bytes.with_capacity(host_path.len() + 4u64)
+    cache_buf.push_str(host_path)
+    cache_buf.push_str(".dec")
+    let dec_path = cache_buf.into_str_lossy()
+
+    let src_stat = (try std.sys.Fs.stat(host_path)).ok()
+    let dst_stat = (try std.sys.Fs.stat(dec_path)).ok()
+    if src_stat is .Some(ss) && dst_stat is .Some(ds) {
+        if ds.modified.ns >= ss.modified.ns && ds.len > 0u64 {
+            return dec_path
+        }
+    }
+
+    let res = try decrypt_edat_file(host_path, dec_path, rif_key)
+    if res is .Ok(_) {
+        return dec_path
+    }
+    host_path.clone()
+}

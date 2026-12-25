@@ -1,0 +1,331 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// cellMouse HLE — Constants & Error Codes
+// ============================================================================
+
+pub const CELL_MOUSE_ERROR_FATAL: i32 = -2146299135               // 0x80121301
+pub const CELL_MOUSE_ERROR_INVALID_PARAMETER: i32 = -2146299134   // 0x80121302
+pub const CELL_MOUSE_ERROR_ALREADY_INITIALIZED: i32 = -2146299133 // 0x80121303
+pub const CELL_MOUSE_ERROR_UNINITIALIZED: i32 = -2146299132       // 0x80121304
+pub const CELL_MOUSE_ERROR_NO_DEVICE: i32 = -2146299131           // 0x80121305
+
+pub const CELL_MOUSE_MAX_MICE: u32 = 2u32
+pub const CELL_MOUSE_MAX_DATA_LIST_NUM: u32 = 8u32
+
+// Button flags
+pub const CELL_MOUSE_BUTTON_1: u8 = 0x01u8 // Left
+pub const CELL_MOUSE_BUTTON_2: u8 = 0x02u8 // Right
+pub const CELL_MOUSE_BUTTON_3: u8 = 0x04u8 // Middle
+pub const CELL_MOUSE_BUTTON_4: u8 = 0x08u8 // Side 1
+pub const CELL_MOUSE_BUTTON_5: u8 = 0x10u8 // Side 2
+
+// Connection status
+pub const CELL_MOUSE_STATUS_DISCONNECTED: u8 = 0u8
+pub const CELL_MOUSE_STATUS_CONNECTED: u8 = 1u8
+
+// Tablet mode
+pub const CELL_MOUSE_MODE_RELATIVE: u32 = 0u32
+pub const CELL_MOUSE_MODE_ABSOLUTE: u32 = 1u32
+
+// Guest CellMouseInfo layout (SDK cell/mouse/mouse_codes.h, CELL_MAX_MICE = 127)
+pub const MOUSE_INFO_VENDOR_OFF: u32 = 0x00Cu32
+pub const MOUSE_INFO_PRODUCT_OFF: u32 = 0x10Au32
+pub const MOUSE_INFO_STATUS_OFF: u32 = 0x208u32
+pub const MOUSE_INFO_SIZE: u32 = 0x287u32
+pub const MOUSE_INFO_MAX_MICE: u32 = 127u32
+pub const MOUSE_DEFAULT_VENDOR_ID: u16 = 0x054Cu16
+pub const MOUSE_DEFAULT_PRODUCT_ID: u16 = 0x0001u16
+
+// ============================================================================
+// Mouse Data Structures
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct CellMouseData {
+    pub update: u8 = 0u8
+    pub buttons: u8 = 0u8
+    pub x_axis: i8 = 0i8
+    pub y_axis: i8 = 0i8
+    pub wheel: i8 = 0i8
+    pub tilt: i8 = 0i8
+}
+
+pub fn CellMouseData.zero() -> CellMouseData {
+    CellMouseData { update: 0u8, buttons: 0u8, x_axis: 0i8, y_axis: 0i8, wheel: 0i8, tilt: 0i8 }
+}
+
+@overflow(wrap)
+priv fn write_mouse_data_guest(mut vm: ps3_vm.GuestVm, ea: u32, d: CellMouseData) {
+    vm.write_u8(ea + 0u32, d.update)
+    vm.write_u8(ea + 1u32, d.buttons)
+    vm.write_u8(ea + 2u32, d.x_axis.to_u8())
+    vm.write_u8(ea + 3u32, d.y_axis.to_u8())
+    vm.write_u8(ea + 4u32, d.wheel.to_u8())
+    vm.write_u8(ea + 5u32, d.tilt.to_u8())
+    vm.write_u8(ea + 6u32, 0u8)
+    vm.write_u8(ea + 7u32, 0u8)
+}
+
+priv fn clamp_i8(v: i32) -> i8 {
+    if v > 127i32 { 127i8 } else if v < -128i32 { -128i8 } else { v.to_i8() }
+}
+
+@derive(Copy, Eq)
+pub struct MousePortState {
+    pub connected: bool = false
+    pub mode: u32 = 0u32
+    pub buttons: u8 = 0u8
+    pub acc_dx: i32 = 0i32
+    pub acc_dy: i32 = 0i32
+    pub acc_wheel: i32 = 0i32
+    pub acc_tilt: i32 = 0i32
+    pub updated: bool = false
+    pub ring: [CellMouseData; 8]
+    pub ring_write: u32 = 0u32
+    pub ring_count: u32 = 0u32
+}
+
+pub fn MousePortState.new() -> MousePortState {
+    MousePortState {
+        connected: false,
+        mode: CELL_MOUSE_MODE_RELATIVE,
+        buttons: 0u8,
+        acc_dx: 0i32,
+        acc_dy: 0i32,
+        acc_wheel: 0i32,
+        acc_tilt: 0i32,
+        updated: false,
+        ring: [CellMouseData.zero(); 8],
+        ring_write: 0u32,
+        ring_count: 0u32,
+    }
+}
+
+// ============================================================================
+// CellMouseRuntime
+// ============================================================================
+
+pub struct CellMouseRuntime {
+    pub initialized: bool = false
+    pub max_connect: u32 = 0u32
+    pub ports: [MousePortState; 2]
+}
+
+pub fn CellMouseRuntime.new() -> CellMouseRuntime {
+    CellMouseRuntime {
+        initialized: false,
+        max_connect: 0u32,
+        ports: [MousePortState.new(); 2],
+    }
+}
+
+pub fn CellMouseRuntime.init(mut rt: CellMouseRuntime, max_connect: u32) -> i32 {
+    if rt.initialized {
+        return CELL_MOUSE_ERROR_ALREADY_INITIALIZED
+    }
+    if max_connect == 0u32 || max_connect > CELL_MOUSE_MAX_MICE {
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER
+    }
+    rt.initialized = true
+    rt.max_connect = max_connect
+    // No mouse connected until the host reports one (matches cellMouse.c).
+    rt.ports = [MousePortState.new(); 2]
+    ps3_core.CELL_OK
+}
+
+pub fn CellMouseRuntime.end(mut rt: CellMouseRuntime) -> i32 {
+    if !rt.initialized {
+        return CELL_MOUSE_ERROR_UNINITIALIZED
+    }
+    rt.initialized = false
+    rt.max_connect = 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn CellMouseRuntime.connect(mut rt: CellMouseRuntime, port_no: u32, connected: bool) {
+    if port_no >= CELL_MOUSE_MAX_MICE { return }
+    rt.ports[port_no.to_u64()].connected = connected
+}
+
+@overflow(wrap)
+pub fn CellMouseRuntime.move_event(mut rt: CellMouseRuntime, port_no: u32, dx: i8, dy: i8) {
+    if !rt.initialized || port_no >= CELL_MOUSE_MAX_MICE { return }
+    let idx = port_no.to_u64()
+    rt.ports[idx].connected = true
+    rt.ports[idx].acc_dx = rt.ports[idx].acc_dx + dx.to_i32()
+    rt.ports[idx].acc_dy = rt.ports[idx].acc_dy + dy.to_i32()
+    rt.ports[idx].updated = true
+}
+
+@overflow(wrap)
+pub fn CellMouseRuntime.button_event(mut rt: CellMouseRuntime, port_no: u32, button_mask: u8, pressed: bool) {
+    if !rt.initialized || port_no >= CELL_MOUSE_MAX_MICE { return }
+    let idx = port_no.to_u64()
+    rt.ports[idx].connected = true
+    if pressed {
+        rt.ports[idx].buttons = rt.ports[idx].buttons | button_mask
+    } else {
+        rt.ports[idx].buttons = rt.ports[idx].buttons & (button_mask ^ 0xFFu8)
+    }
+    rt.ports[idx].updated = true
+}
+
+@overflow(wrap)
+pub fn CellMouseRuntime.wheel_event(mut rt: CellMouseRuntime, port_no: u32, wheel: i8) {
+    if !rt.initialized || port_no >= CELL_MOUSE_MAX_MICE { return }
+    let idx = port_no.to_u64()
+    rt.ports[idx].connected = true
+    rt.ports[idx].acc_wheel = rt.ports[idx].acc_wheel + wheel.to_i32()
+    rt.ports[idx].updated = true
+}
+
+@overflow(wrap)
+pub fn CellMouseRuntime.tilt_event(mut rt: CellMouseRuntime, port_no: u32, tilt: i8) {
+    if !rt.initialized || port_no >= CELL_MOUSE_MAX_MICE { return }
+    let idx = port_no.to_u64()
+    rt.ports[idx].connected = true
+    rt.ports[idx].acc_tilt = rt.ports[idx].acc_tilt + tilt.to_i32()
+    rt.ports[idx].updated = true
+}
+
+@overflow(wrap)
+pub fn CellMouseRuntime.push_sample(mut rt: CellMouseRuntime, port_no: u32) {
+    if !rt.initialized || port_no >= CELL_MOUSE_MAX_MICE { return }
+    let idx = port_no.to_u64()
+    let sample = CellMouseData {
+        update: if rt.ports[idx].updated { 1u8 } else { 0u8 },
+        buttons: rt.ports[idx].buttons,
+        x_axis: clamp_i8(rt.ports[idx].acc_dx),
+        y_axis: clamp_i8(rt.ports[idx].acc_dy),
+        wheel: clamp_i8(rt.ports[idx].acc_wheel),
+        tilt: clamp_i8(rt.ports[idx].acc_tilt),
+    }
+    let w = rt.ports[idx].ring_write
+    let slot = (w % CELL_MOUSE_MAX_DATA_LIST_NUM).to_u64()
+    rt.ports[idx].ring[slot] = sample
+    rt.ports[idx].ring_write = w + 1u32
+    if rt.ports[idx].ring_count < CELL_MOUSE_MAX_DATA_LIST_NUM {
+        rt.ports[idx].ring_count = rt.ports[idx].ring_count + 1u32
+    }
+    rt.ports[idx].acc_dx = 0i32
+    rt.ports[idx].acc_dy = 0i32
+    rt.ports[idx].acc_wheel = 0i32
+    rt.ports[idx].acc_tilt = 0i32
+    rt.ports[idx].updated = false
+}
+
+pub fn CellMouseRuntime.get_data(mut rt: CellMouseRuntime, mut vm: ps3_vm.GuestVm, port_no: u32, data_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_MOUSE_ERROR_UNINITIALIZED
+    }
+    if port_no >= rt.max_connect || data_ea == 0u32 {
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    if !rt.ports[idx].connected {
+        write_mouse_data_guest(mut vm, data_ea, CellMouseData.zero())
+        return CELL_MOUSE_ERROR_NO_DEVICE
+    }
+    let sample = CellMouseData {
+        update: if rt.ports[idx].updated { 1u8 } else { 0u8 },
+        buttons: rt.ports[idx].buttons,
+        x_axis: clamp_i8(rt.ports[idx].acc_dx),
+        y_axis: clamp_i8(rt.ports[idx].acc_dy),
+        wheel: clamp_i8(rt.ports[idx].acc_wheel),
+        tilt: clamp_i8(rt.ports[idx].acc_tilt),
+    }
+    write_mouse_data_guest(mut vm, data_ea, sample)
+    rt.ports[idx].acc_dx = 0i32
+    rt.ports[idx].acc_dy = 0i32
+    rt.ports[idx].acc_wheel = 0i32
+    rt.ports[idx].acc_tilt = 0i32
+    rt.ports[idx].updated = false
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellMouseRuntime.get_data_list(mut rt: CellMouseRuntime, mut vm: ps3_vm.GuestVm, port_no: u32, data_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_MOUSE_ERROR_UNINITIALIZED
+    }
+    if port_no >= rt.max_connect || data_ea == 0u32 {
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    if !rt.ports[idx].connected {
+        vm.write_u32(data_ea + 0x00u32, 0u32)
+        return CELL_MOUSE_ERROR_NO_DEVICE
+    }
+    if rt.ports[idx].updated {
+        rt.push_sample(port_no)
+    }
+    let count = rt.ports[idx].ring_count
+    let w = rt.ports[idx].ring_write
+    let start: u32 = if w > CELL_MOUSE_MAX_DATA_LIST_NUM { w - CELL_MOUSE_MAX_DATA_LIST_NUM } else { 0u32 }
+    vm.write_u32(data_ea + 0x00u32, count)
+    for i in 0u32..count {
+        let slot = ((start + i) % CELL_MOUSE_MAX_DATA_LIST_NUM).to_u64()
+        write_mouse_data_guest(mut vm, data_ea + 0x04u32 + i * 8u32, rt.ports[idx].ring[slot])
+    }
+    rt.ports[idx].ring_count = 0u32
+    rt.ports[idx].ring_write = 0u32
+    ps3_core.CELL_OK
+}
+
+@overflow(wrap)
+pub fn CellMouseRuntime.get_info(rt: CellMouseRuntime, mut vm: ps3_vm.GuestVm, info_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_MOUSE_ERROR_UNINITIALIZED
+    }
+    if info_ea == 0u32 {
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER
+    }
+    vm.memset(info_ea, 0u8, MOUSE_INFO_SIZE.to_u64())
+    vm.write_u32(info_ea + 0u32, rt.max_connect)
+    let connected: u32 = 0u32
+    let limit = if rt.max_connect < CELL_MOUSE_MAX_MICE { rt.max_connect } else { CELL_MOUSE_MAX_MICE }
+    let capped = if limit < MOUSE_INFO_MAX_MICE { limit } else { MOUSE_INFO_MAX_MICE }
+    for i in 0u32..capped {
+        if rt.ports[i.to_u64()].connected {
+            vm.write_u8(info_ea + MOUSE_INFO_STATUS_OFF + i, CELL_MOUSE_STATUS_CONNECTED)
+            vm.write_u16(info_ea + MOUSE_INFO_VENDOR_OFF + i * 2u32, MOUSE_DEFAULT_VENDOR_ID)
+            vm.write_u16(info_ea + MOUSE_INFO_PRODUCT_OFF + i * 2u32, MOUSE_DEFAULT_PRODUCT_ID)
+            connected = connected + 1u32
+        }
+    }
+    vm.write_u32(info_ea + 4u32, connected)
+    ps3_core.CELL_OK
+}
+
+pub fn CellMouseRuntime.set_tablet_mode(mut rt: CellMouseRuntime, port_no: u32, mode: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_MOUSE_ERROR_UNINITIALIZED
+    }
+    if port_no >= CELL_MOUSE_MAX_MICE {
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER
+    }
+    if mode != CELL_MOUSE_MODE_RELATIVE && mode != CELL_MOUSE_MODE_ABSOLUTE {
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER
+    }
+    rt.ports[port_no.to_u64()].mode = mode
+    ps3_core.CELL_OK
+}
+
+pub fn CellMouseRuntime.clear_buf(mut rt: CellMouseRuntime, port_no: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_MOUSE_ERROR_UNINITIALIZED
+    }
+    if port_no >= CELL_MOUSE_MAX_MICE {
+        return CELL_MOUSE_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    rt.ports[idx].acc_dx = 0i32
+    rt.ports[idx].acc_dy = 0i32
+    rt.ports[idx].acc_wheel = 0i32
+    rt.ports[idx].acc_tilt = 0i32
+    rt.ports[idx].updated = false
+    rt.ports[idx].ring_count = 0u32
+    rt.ports[idx].ring_write = 0u32
+    ps3_core.CELL_OK
+}

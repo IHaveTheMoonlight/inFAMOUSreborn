@@ -1,0 +1,787 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// Comprehensive Pure-Blood Tests for ps3_hle_system
+// ============================================================================
+
+priv fn make_test_vm() -> ps3_vm.GuestVm {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x00100000u32, 0x00200000u32, ps3_vm.PROT_RW)
+    let _ = vm.map_region(0x024E0000u32, 0x00080000u32, ps3_vm.PROT_RW)
+    vm
+}
+
+// ============================================================================
+// 1. cellSysmodule Tests
+// ============================================================================
+
+test "cellSysmodule_load_unload_and_extended_ids" {
+    let rt = CellSysmoduleRuntime.new()
+    assert(!rt.is_initialized())
+    assert(rt.initialize() == ps3_core.CELL_OK)
+    assert(rt.is_initialized())
+
+    // Exact error codes match 0x800120xx
+    assert(CELL_SYSMODULE_ERROR_DUPLICATED.to_u32() == 0x80012001u32)
+    assert(CELL_SYSMODULE_ERROR_UNKNOWN.to_u32() == 0x80012002u32)
+    assert(CELL_SYSMODULE_ERROR_UNLOADED.to_u32() == 0x80012003u32)
+    assert(CELL_SYSMODULE_ERROR_FATAL.to_u32() == 0x800120FFu32)
+
+    assert(rt.is_loaded(CELL_SYSMODULE_SYSUTIL) == CELL_SYSMODULE_ERROR_UNLOADED)
+    assert(rt.load_module(CELL_SYSMODULE_SYSUTIL) == ps3_core.CELL_OK)
+    assert(rt.is_loaded(CELL_SYSMODULE_SYSUTIL) == ps3_core.CELL_OK)
+    assert(rt.loaded_count() == 1u64)
+
+    // Non-strict mode returns CELL_OK on duplicate load
+    assert(rt.load_module(CELL_SYSMODULE_SYSUTIL) == ps3_core.CELL_OK)
+    rt.strict_duplicate = true
+    assert(rt.load_module(CELL_SYSMODULE_SYSUTIL) == CELL_SYSMODULE_ERROR_DUPLICATED)
+
+    // Extended 0xF0xx modules (NP_TROPHY = 0xF035, GIFDEC = 0xF010)
+    assert(rt.load_module(CELL_SYSMODULE_SYSUTIL_NP_TROPHY) == ps3_core.CELL_OK)
+    assert(rt.is_loaded(CELL_SYSMODULE_SYSUTIL_NP_TROPHY) == ps3_core.CELL_OK)
+    assert(rt.load_module(CELL_SYSMODULE_GIFDEC) == ps3_core.CELL_OK)
+    assert(rt.loaded_count() == 3u64)
+
+    // Unknown ID range rejected
+    assert(rt.load_module(0x1234u16) == CELL_SYSMODULE_ERROR_UNKNOWN)
+    assert(rt.unload_module(0x1234u16) == CELL_SYSMODULE_ERROR_UNKNOWN)
+    assert(rt.is_loaded(0x1234u16) == CELL_SYSMODULE_ERROR_UNKNOWN)
+
+    // Unload & double-unload
+    assert(rt.unload_module(CELL_SYSMODULE_SYSUTIL) == ps3_core.CELL_OK)
+    assert(rt.is_loaded(CELL_SYSMODULE_SYSUTIL) == CELL_SYSMODULE_ERROR_UNLOADED)
+    assert(rt.unload_module(CELL_SYSMODULE_SYSUTIL) == CELL_SYSMODULE_ERROR_UNLOADED)
+    assert(rt.loaded_count() == 2u64)
+
+    assert(sysmodule_id_to_name(CELL_SYSMODULE_SYSUTIL_NP_TROPHY) == "CELL_SYSMODULE_SYSUTIL_NP_TROPHY")
+    assert(sysmodule_id_to_name(CELL_SYSMODULE_GCM) == "CELL_SYSMODULE_GCM_SYS")
+    assert(sysmodule_id_to_name(0x9999u16) == "UNKNOWN")
+
+    assert(rt.finalize() == ps3_core.CELL_OK)
+    assert(!rt.is_initialized())
+}
+
+// ============================================================================
+// 2. cellSysutil Tests
+// ============================================================================
+
+test "cellSysutil_callbacks_and_completions" {
+    let rt = CellSysutilRuntime.new()
+    assert(rt.register_callback(-1i32, 0x1000u32, 0u32) == CELL_SYSUTIL_ERROR_NUM)
+    assert(rt.register_callback(4i32, 0x1000u32, 0u32) == CELL_SYSUTIL_ERROR_NUM)
+    assert(rt.unregister_callback(4i32) == CELL_SYSUTIL_ERROR_NUM)
+
+    assert(rt.register_callback(0i32, 0x1100u32, 0xAAAAu32) == ps3_core.CELL_OK)
+    assert(rt.register_callback(3i32, 0x3300u32, 0xBBBBu32) == ps3_core.CELL_OK)
+
+    // Queue all core events + a deferred completion
+    rt.queue_event(0i32, CELL_SYSUTIL_REQUEST_EXITGAME, 1u32)
+    rt.queue_event(0i32, CELL_SYSUTIL_DRAWING_BEGIN, 0u32)
+    rt.queue_event(0i32, CELL_SYSUTIL_DRAWING_END, 0u32)
+    rt.queue_event(3i32, CELL_SYSUTIL_SYSTEM_MENU_OPEN, 7u32)
+    rt.queue_event(3i32, CELL_SYSUTIL_SYSTEM_MENU_CLOSE, 8u32)
+    rt.queue_event(2i32, CELL_SYSUTIL_BGMPLAYBACK_PLAY, 0u32) // unregistered slot -> skipped
+    assert(rt.queue_guest_callback(0x9900u32, 42u64, 99u64) == ps3_core.CELL_OK)
+
+    let out: Vec<DispatchedCallback> = []
+    assert(!rt.is_pump_seen())
+    assert(rt.check_callback(mut out) == ps3_core.CELL_OK)
+    assert(rt.is_pump_seen())
+    assert(out.len() == 6u64)
+
+    // Deferred completions drain first
+    assert(out[0u64].is_completion)
+    assert(out[0u64].opd == 0x9900u32)
+    assert(out[0u64].args[0] == 42u64)
+    assert(out[0u64].args[1] == 99u64)
+
+    // Then slot events in FIFO order
+    assert(!out[1u64].is_completion)
+    assert(out[1u64].opd == 0x1100u32)
+    assert(out[1u64].args[0] == CELL_SYSUTIL_REQUEST_EXITGAME.to_u64())
+    assert(out[1u64].args[1] == 1u64)
+    assert(out[1u64].args[2] == 0xAAAAu64)
+    assert(out[2u64].args[0] == CELL_SYSUTIL_DRAWING_BEGIN.to_u64())
+    assert(out[3u64].args[0] == CELL_SYSUTIL_DRAWING_END.to_u64())
+    assert(out[4u64].opd == 0x3300u32)
+    assert(out[4u64].args[0] == CELL_SYSUTIL_SYSTEM_MENU_OPEN.to_u64())
+    assert(out[4u64].args[2] == 0xBBBBu64)
+    assert(out[5u64].args[0] == CELL_SYSUTIL_SYSTEM_MENU_CLOSE.to_u64())
+
+    // Null OPD unregisters slot
+    assert(rt.register_callback(0i32, 0u32, 0u32) == ps3_core.CELL_OK)
+    rt.queue_event(0i32, CELL_SYSUTIL_REQUEST_EXITGAME, 0u32)
+    let out2 = rt.check_callback_drain()
+    assert(out2.len() == 0u64)
+}
+
+test "cellSysutil_params_bgm_cache_and_disc" {
+    let vm = make_test_vm()
+    let rt = CellSysutilRuntime.new()
+
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_LANG, 0u32) == CELL_SYSUTIL_ERROR_VALUE)
+    assert(rt.set_param_int(CELL_SYSUTIL_SYSTEMPARAM_ID_LANG, CELL_SYSUTIL_LANG_FRENCH) == ps3_core.CELL_OK)
+    assert(rt.set_param_int(CELL_SYSUTIL_SYSTEMPARAM_ID_TIMEZONE, -300i32) == ps3_core.CELL_OK)
+    assert(rt.set_param_int(CELL_SYSUTIL_SYSTEMPARAM_ID_GAME_PARENTAL_LEVEL, 9i32) == ps3_core.CELL_OK)
+    assert(rt.set_param_int(CELL_SYSUTIL_SYSTEMPARAM_ID_ASPECT_RATIO, CELL_SYSUTIL_ASPECT_4_3) == ps3_core.CELL_OK)
+    assert(rt.set_param_int(CELL_SYSUTIL_SYSTEMPARAM_ID_VIDEO_FLAGS, 0x05i32) == ps3_core.CELL_OK)
+    assert(rt.set_param_int(CELL_SYSUTIL_SYSTEMPARAM_ID_AUDIO_FLAGS, 0x0Au32.to_i32()) == ps3_core.CELL_OK)
+
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_LANG, 0x00100000u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32).to_i32() == CELL_SYSUTIL_LANG_FRENCH)
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_TIMEZONE, 0x00100000u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32).to_i32() == -300i32)
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_ENTER_BUTTON_ASSIGN, 0x00100000u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32).to_i32() == CELL_SYSUTIL_ENTER_BUTTON_ASSIGN_CROSS)
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_GAME_PARENTAL_LEVEL, 0x00100000u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32).to_i32() == 9i32)
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_ASPECT_RATIO, 0x00100000u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32).to_i32() == CELL_SYSUTIL_ASPECT_4_3)
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_VIDEO_FLAGS, 0x00100000u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32) == 0x05u32)
+    assert(rt.get_system_param_int(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_AUDIO_FLAGS, 0x00100000u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100000u32) == 0x0Au32)
+
+    assert(parse_sysutil_lang("british").unwrap_or(-1i32) == CELL_SYSUTIL_LANG_ENGLISH_GB)
+    assert(parse_sysutil_lang("JAPANESE").unwrap_or(-1i32) == CELL_SYSUTIL_LANG_JAPANESE)
+    assert(parse_sysutil_lang("8").unwrap_or(-1i32) == CELL_SYSUTIL_LANG_RUSSIAN)
+    assert(parse_sysutil_lang("klingon") is .None)
+
+    assert(rt.set_param_string(CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME, "Cole") == ps3_core.CELL_OK)
+    assert(rt.get_system_param_string(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_NICKNAME, 0x00100100u32, 32u32) == ps3_core.CELL_OK)
+    assert(vm.read_cstr(0x00100100u32, 32u64) == "Cole")
+    assert(rt.get_system_param_string(mut vm, CELL_SYSUTIL_SYSTEMPARAM_ID_CURRENT_USERNAME, 0x00100100u32, 32u32) == ps3_core.CELL_OK)
+    assert(vm.read_cstr(0x00100100u32, 32u64) == "User")
+
+    // BGM playback status struct (0x28 bytes)
+    vm.memset(0x00100200u32, 0xFFu8, 0x28u64)
+    rt.bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_PLAY
+    assert(rt.get_bgm_playback_status(mut vm, 0x00100200u32) == ps3_core.CELL_OK)
+    assert(vm.read_u8(0x00100200u32) == 1u8)
+    assert(vm.read_u32(0x00100220u32) == 0u32)
+    assert(rt.disable_bgm_playback() == ps3_core.CELL_OK)
+    assert(rt.get_bgm_playback_status(mut vm, 0x00100200u32) == ps3_core.CELL_OK)
+    assert(vm.read_u8(0x00100200u32) == 0u8)
+
+    // System cache mount & clear
+    vm.write_cstr(0x00100300u32, "INFAMOUS_CACHE")
+    assert(rt.sys_cache_mount(mut vm, 0x00100300u32) == ps3_core.CELL_OK)
+    assert(vm.read_cstr(0x00100320u32, 136u64) == "/dev_hdd1/cache/INFAMOUS_CACHE")
+    assert(rt.cache_mounted)
+    assert(rt.sys_cache_clear() == ps3_core.CELL_OK)
+    assert(!rt.cache_mounted)
+
+    // Disc game boot info
+    assert(rt.disc_game_get_boot_disc_info(mut vm, 0x00100400u32, "BCUS98119") == ps3_core.CELL_OK)
+    assert(vm.read_cstr(0x00100400u32, 10u64) == "BCUS98119")
+    rt.disc_boot = false
+    assert(rt.disc_game_get_boot_disc_info(mut vm, 0x00100400u32, "BCUS98119") == CELL_DISCGAME_ERROR_NOT_DISCBOOT)
+    assert(CELL_DISCGAME_ERROR_NOT_DISCBOOT.to_u32() == 0x8002BD02u32)
+    assert(rt.get_license_area() == 65i32)
+    assert(rt.is_meeting_app() == 0i32)
+    assert(np_eula_check(0u32, 0u32) == 1i32)
+}
+
+// ============================================================================
+// 3. PARAM.SFO Binary Parser & Builder Tests
+// ============================================================================
+
+test "param_sfo_encode_decode_roundtrip_and_fs" {
+    let sfo = ParamSfo.new()
+    sfo.set_utf8_max("TITLE_ID", "BCUS98119", 16u32)
+    sfo.set_utf8_max("TITLE", "inFAMOUS", 128u32)
+    sfo.set_utf8_max("VERSION", "01.00", 8u32)
+    sfo.set_int32("PARENTAL_LEVEL", 7u32)
+    sfo.set_int32("RESOLUTION", 63u32)
+    sfo.set_int32("SOUND_FORMAT", 263u32)
+    let raw_meta: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    sfo.set_utf8_special("LIST_PARAM", raw_meta, 8u32)
+
+    let encoded = sfo.encode()
+    let view = encoded.view_of()
+    // Verify "\0PSF" magic & version 1.1 little-endian
+    assert(view[0u64] == 0x00u8)
+    assert(view[1u64] == 0x50u8)
+    assert(view[2u64] == 0x53u8)
+    assert(view[3u64] == 0x46u8)
+    assert(ps3_core.read_le_u32(view, 4u64) == SFO_VERSION_1_1)
+    assert(ps3_core.read_le_u32(view, 16u64) == 7u32)
+
+    let decoded = match ParamSfo.decode(view) {
+        .Ok(v) => v,
+        .Err(_) => { assert(false); ParamSfo.new() }
+    }
+    assert(decoded.len() == 7u64)
+    assert(decoded.get_string("TITLE_ID").unwrap_or("") == "BCUS98119")
+    assert(decoded.get_string("TITLE").unwrap_or("") == "inFAMOUS")
+    assert(decoded.get_string("VERSION").unwrap_or("") == "01.00")
+    assert(decoded.get_int("PARENTAL_LEVEL").unwrap_or(0u32) == 7u32)
+    assert(decoded.get_int("RESOLUTION").unwrap_or(0u32) == 63u32)
+    assert(decoded.get_int("SOUND_FORMAT").unwrap_or(0u32) == 263u32)
+    assert(decoded.get_fmt("LIST_PARAM").unwrap_or(0u16) == SFO_FMT_UTF8_SPECIAL)
+    assert(decoded.get_bytes("LIST_PARAM").unwrap_or([])[0u64] == 0xDEu8)
+
+    // Verify sorted key order: APP/LIST/PARENTAL/RESOLUTION/SOUND/TITLE/TITLE_ID/VERSION
+    assert(decoded.entries[0u64].key == "LIST_PARAM")
+    assert(decoded.entries[1u64].key == "PARENTAL_LEVEL")
+    assert(decoded.entries[6u64].key == "VERSION")
+
+    // Remove & reject invalid magic / truncated buffer
+    assert(decoded.remove("RESOLUTION"))
+    assert(!decoded.contains("RESOLUTION"))
+    assert(decoded.len() == 6u64)
+    let bad_magic: [u8; 20] = [0x42u8; 20]
+    assert(ParamSfo.decode(bad_magic) is .Err(_))
+    let short_buf: [u8; 8] = [0u8; 8]
+    assert(ParamSfo.decode(short_buf) is .Err(_))
+
+    // File roundtrip with TempDir
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("ps3-sfo-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("PARAM.SFO")?
+        assert(sfo.save_file(path) == ps3_core.CELL_OK)
+        let loaded = ParamSfo.load_file(path)
+        match loaded {
+            .Ok(s) => assert(s.get_string("TITLE_ID").unwrap_or("") == "BCUS98119"),
+            .Err(_) => assert(false),
+        }
+    }
+}
+
+// ============================================================================
+// 4. cellGame Tests
+// ============================================================================
+
+test "cellGame_boot_data_create_params_and_dialog" {
+    assert(CELL_GAME_ERROR_NOTFOUND.to_u32() == 0x8002CB04u32)
+    assert(CELL_GAME_ERROR_PARAM.to_u32() == 0x8002CB07u32)
+    assert(CELL_HDDGAME_ERROR_CBRESULT.to_u32() == 0x8002BA01u32)
+    assert(CELL_HDDGAME_ERROR_PARAM.to_u32() == 0x8002BA04u32)
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("ps3-game-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sfo_path = tmp.join("PARAM.SFO")?
+        let sfo = ParamSfo.new()
+        sfo.set_utf8_max("TITLE_ID", "BCUS98119", 16u32)
+        sfo.set_utf8_max("TITLE", "inFAMOUS", 128u32)
+        sfo.set_utf8_max("VERSION", "01.02", 8u32)
+        sfo.set_utf8_max("PS3_SYSTEM_VER", "02.7000", 8u32)
+        sfo.set_utf8_max("APP_VER", "01.00", 8u32)
+        sfo.set_int32("PARENTAL_LEVEL", 7u32)
+        assert(sfo.save_file(sfo_path) == ps3_core.CELL_OK)
+
+        let vm = make_test_vm()
+        let rt = CellGameRuntime.new()
+        rt.set_content_path(tmp.path())
+        assert(rt.init_from_paramsfo(sfo_path) == ps3_core.CELL_OK)
+        assert(rt.get_title_id() == "BCUS98119")
+        assert(rt.get_title() == "inFAMOUS")
+
+        // BootCheck & disc ContentPermit
+        assert(rt.boot_check(mut vm, 0x00100000u32, 0x00100004u32, 0x00100010u32, 0x00100020u32) == ps3_core.CELL_OK)
+        assert(vm.read_u32(0x00100000u32) == CELL_GAME_GAMETYPE_DISC)
+        assert(vm.read_cstr(0x00100020u32, 32u64) == "BCUS98119")
+        assert(rt.content_permit(mut vm, 0x00100100u32, 0x00100200u32) == ps3_core.CELL_OK)
+        assert(vm.read_cstr(0x00100100u32, 128u64) == "/dev_bdvd/PS3_GAME")
+        assert(vm.read_cstr(0x00100200u32, 128u64) == "/dev_bdvd/PS3_GAME/USRDIR")
+
+        // DataCheck (missing -> RET_NONE) -> CreateGameData -> DataCheck (CELL_OK)
+        vm.write_cstr(0x00100300u32, "TEST00000")
+        assert(rt.data_check(mut vm, CELL_GAME_GAMETYPE_GAMEDATA, 0x00100300u32, 0x00100340u32) == CELL_GAME_RET_NONE)
+        assert(vm.read_u32(0x00100344u32) == 0u32)
+        assert(rt.create_game_data(mut vm, 0x00100380u32, 0x00100400u32, 0x00100500u32) == ps3_core.CELL_OK)
+        assert(vm.read_cstr(0x00100400u32, 128u64) == "/dev_hdd0/game/TEST00000")
+        assert(vm.read_cstr(0x00100500u32, 128u64) == "/dev_hdd0/game/TEST00000/USRDIR")
+        assert(rt.data_check(mut vm, CELL_GAME_GAMETYPE_GAMEDATA, 0x00100300u32, 0u32) == ps3_core.CELL_OK)
+        assert(fs_dir_exists(tmp.join("TEST00000/USRDIR")?))
+
+        // Set/GetParamString + GetParamInt + GetSizeKB
+        assert(rt.get_param_int(mut vm, CELL_GAME_PARAMID_PARENTAL_LEVEL, 0x00100600u32) == ps3_core.CELL_OK)
+        assert(vm.read_u32(0x00100600u32) == 7u32)
+        vm.write_cstr(0x00100610u32, "inFAMOUS Patched")
+        assert(rt.set_param_string(vm, CELL_GAME_PARAMID_TITLE_ENGLISH, 0x00100610u32) == ps3_core.CELL_OK)
+        assert(rt.get_param_string(mut vm, CELL_GAME_PARAMID_TITLE, 0x00100640u32, 64u32) == ps3_core.CELL_OK)
+        assert(vm.read_cstr(0x00100640u32, 64u64) == "inFAMOUS Patched")
+        assert(rt.get_size_kb(mut vm, 0x00100680u32) == ps3_core.CELL_OK)
+        assert(vm.read_u32(0x00100680u32) == 0u32)
+
+        // DataCheckCreate2 guest callback marshaling
+        assert(rt.data_check_create2(mut vm, 0u32, 0x00100300u32, 0u32, 0x777u32, 0u32, |mut gvm: ps3_vm.GuestVm, opd: u32, cb: u32, get: u32, _set: u32| {
+            assert(opd == 0x777u32)
+            assert(gvm.read_cstr(get + 0x008u32, 96u64) == "/dev_hdd0/game/TEST00000")
+            gvm.write_u32(cb, CELL_GAMEDATA_CBRESULT_OK_CANCEL.to_u32())
+        }) == ps3_core.CELL_OK)
+
+        assert(rt.hdd_game_check(mut vm, 1u32, 0x00100300u32, 0u32, 0x777u32, 0u32, |mut gvm: ps3_vm.GuestVm, _opd: u32, cb: u32, _get: u32, _set: u32| {
+            gvm.write_u32(cb, 0xFFFFFFFFu32)
+        }) == CELL_HDDGAME_ERROR_CBRESULT)
+
+        // Web path, ContentErrorDialog, DeleteGameData
+        assert(rt.get_local_web_content_path(mut vm, 0x00100700u32) == ps3_core.CELL_OK)
+        assert(vm.read_cstr(0x00100700u32, 128u64) == "/dev_hdd0/game/BCUS98119/USRDIR/web")
+        assert(rt.content_error_dialog(vm, CELL_GAME_ERRDIALOG_BROKEN_EXIT_GAMEDATA, 4096i32, 0x00100300u32) == ps3_core.CELL_OK)
+        assert(rt.last_error_dialog_type == 100i32)
+        assert(rt.last_error_dialog_need_kb == 4096i32)
+        assert(rt.last_error_dialog_dir == "TEST00000")
+        assert(rt.error_dialog_count == 1u64)
+        assert(rt.delete_game_data("TEST00000") == ps3_core.CELL_OK)
+        assert(!fs_dir_exists(tmp.join("TEST00000")?))
+    }
+}
+
+// ============================================================================
+// 5. cellSaveData Roundtrip Tests (with std.test.TempDir)
+// ============================================================================
+
+test "cellSaveData_fixed_and_auto_roundtrip_with_binary_sfo" {
+    assert(CELL_SAVEDATA_ERROR_CBRESULT.to_u32() == 0x8002B401u32)
+    assert(CELL_SAVEDATA_ERROR_PARAM.to_u32() == 0x8002B404u32)
+    assert(CELL_SAVEDATA_ERROR_NODATA.to_u32() == 0x8002B40Bu32)
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("ps3-savedata-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vm = make_test_vm()
+        let rt = CellSaveDataRuntime.new_with_root(tmp.path())
+        assert(rt.set_scratch_region(0x00180000u32, 0x00020000u32) == ps3_core.CELL_OK)
+
+        let payload = "save round trip"
+        let payload_bytes: [u8] = payload
+        let payload_len = payload_bytes.len().to_u32()
+
+        // Setup guest structs
+        vm.write_cstr(0x00100300u32, "TEST00000")
+        vm.write_cstr(0x00100340u32, "DATA.BIN")
+        vm.write_bytes(0x00100400u32, payload_bytes)
+        vm.write_u32(0x00100108u32, 0x00100300u32) // setList.dirNamePrefix
+        vm.write_u32(0x00100200u32, 4u32)         // setBuf.dirListMax
+        vm.write_u32(0x00100204u32, 2u32)         // setBuf.fileListMax
+
+        // FixedSave2 roundtrip (mirrors test_savedata_io.c)
+        let save_step = 0u32
+        assert(rt.fixed_save2(mut vm, 0u32, 0x00100100u32, 0x00100200u32, 0x800u32, 0x900u32, 0xA00u32, 0u32, 7u32, |mut gvm: ps3_vm.GuestVm, opd: u32, cb: u32, get: u32, set: u32| {
+            if opd == 0x800u32 {
+                assert(gvm.read_u32(cb + 16u32) == 7u32)
+                gvm.write_u32(cb + 16u32, 0xBEEFu32)
+                gvm.write_u32(set, 0x00100300u32)
+                gvm.write_u32(set + 8u32, 1u32)
+            } else if opd == 0x900u32 {
+                assert(gvm.read_u32(cb + 16u32) == 0xBEEFu32)
+                assert(gvm.read_u32(get + 4u32) == 1u32) // isNewData == 1
+                gvm.write_cstr(get + 64u32, "Save test")
+                gvm.write_cstr(get + 192u32, "Chapter 1")
+                gvm.write_u32(get + 64u32 + 1280u32, 0x1234u32)
+                gvm.write_u32(set, get + 64u32)
+                gvm.write_u32(cb + 16u32, 0xCAFEu32)
+            } else {
+                assert(opd == 0xA00u32)
+                let want_ud = if save_step == 0u32 { 0xCAFEu32 } else { 0xCAFEu32 + save_step }
+                assert(gvm.read_u32(cb + 16u32) == want_ud)
+                let want_exc = if save_step == 0u32 { 0u32 } else { payload_len }
+                assert(gvm.read_u32(get) == want_exc)
+                if save_step == 2u32 {
+                    gvm.write_u32(cb, CELL_SAVEDATA_CBRESULT_OK_LAST.to_u32())
+                    save_step = save_step + 1u32
+                    return
+                }
+                gvm.write_u32(set, CELL_SAVEDATA_FILEOP_WRITE)
+                gvm.write_u32(set + 8u32, if save_step == 0u32 { CELL_SAVEDATA_FILETYPE_SECUREFILE } else { CELL_SAVEDATA_FILETYPE_CONTENT_ICON0 })
+                if save_step == 0u32 { gvm.write_u32(set + 28u32, 0x00100340u32) }
+                gvm.write_u32(set + 36u32, payload_len)
+                gvm.write_u32(set + 40u32, payload_len)
+                gvm.write_u32(set + 44u32, 0x00100400u32)
+                save_step = save_step + 1u32
+                gvm.write_u32(cb + 16u32, 0xCAFEu32 + save_step)
+            }
+        }) == ps3_core.CELL_OK)
+        assert(save_step == 3u32)
+
+        // Verify PARAM.SFO written on disk is real binary "\0PSF"
+        let sfo_res = ParamSfo.load_file(tmp.join("TEST00000/PARAM.SFO")?)
+        match sfo_res {
+            .Ok(s) => {
+                assert(s.get_string("TITLE").unwrap_or("") == "Save test")
+                assert(s.get_string("SUB_TITLE").unwrap_or("") == "Chapter 1")
+                assert(s.get_int("ATTRIBUTE").unwrap_or(0u32) == 0x1234u32)
+            }
+            .Err(_) => assert(false),
+        }
+
+        // FixedLoad2 roundtrip verifying metadata, ICON0, SECUREFILE (PARAM.PFD), and bytes
+        let load_step = 0u32
+        assert(rt.fixed_load2(mut vm, 0u32, 0x00100100u32, 0x00100200u32, 0x800u32, 0x900u32, 0xA00u32, 0u32, 7u32, |mut gvm: ps3_vm.GuestVm, opd: u32, cb: u32, get: u32, set: u32| {
+            if opd == 0x800u32 {
+                assert(gvm.read_u32(get) == 1u32) // 1 save dir listed
+                gvm.write_u32(cb + 16u32, 0xBEEFu32)
+                gvm.write_u32(set, 0x00100300u32)
+                gvm.write_u32(set + 8u32, 1u32)
+            } else if opd == 0x900u32 {
+                assert(gvm.read_u32(get + 4u32) == 0u32) // isNewData == 0
+                assert(gvm.read_cstr(get + 64u32, 128u64) == "Save test")
+                assert(gvm.read_u32(get + 64u32 + 1280u32) == 0x1234u32)
+                assert(gvm.read_u32(get + 1628u32) == 2u32) // PARAM.SFO & PARAM.PFD hidden
+                let list_ea = gvm.read_u32(get + 1636u32)
+                let found_sec = false
+                let found_icon = false
+                for i in 0u32..2u32 {
+                    let entry = list_ea + i * 56u32
+                    let fname = gvm.read_cstr(entry + 40u32, 13u64)
+                    if fname == "DATA.BIN" {
+                        assert(gvm.read_u32(entry) == CELL_SAVEDATA_FILETYPE_SECUREFILE)
+                        assert(gvm.read_u64(entry + 8u32) == payload_len.to_u64())
+                        found_sec = true
+                    }
+                    if fname == "ICON0.PNG" {
+                        assert(gvm.read_u32(entry) == CELL_SAVEDATA_FILETYPE_CONTENT_ICON0)
+                        found_icon = true
+                    }
+                }
+                assert(found_sec && found_icon)
+                gvm.write_u32(cb + 16u32, 0xCAFEu32)
+            } else {
+                if load_step == 2u32 {
+                    gvm.write_u32(cb, CELL_SAVEDATA_CBRESULT_OK_LAST.to_u32())
+                    load_step = load_step + 1u32
+                    return
+                }
+                gvm.write_u32(set, CELL_SAVEDATA_FILEOP_READ)
+                gvm.write_u32(set + 8u32, if load_step == 0u32 { CELL_SAVEDATA_FILETYPE_SECUREFILE } else { CELL_SAVEDATA_FILETYPE_CONTENT_ICON0 })
+                if load_step == 0u32 { gvm.write_u32(set + 28u32, 0x00100340u32) }
+                gvm.write_u32(set + 36u32, payload_len)
+                gvm.write_u32(set + 40u32, payload_len)
+                gvm.write_u32(set + 44u32, 0x00100500u32 + load_step * 0x100u32)
+                load_step = load_step + 1u32
+            }
+        }) == ps3_core.CELL_OK)
+        assert(load_step == 3u32)
+        assert(vm.read_cstr(0x00100500u32, 32u64) == payload)
+        assert(vm.read_cstr(0x00100600u32, 32u64) == payload)
+
+        // AutoSave2 / AutoLoad2 + arg9 helper + delete_dir
+        vm.write_cstr(0x00100700u32, "AUTOSAVE1")
+        assert(rt.auto_save2(mut vm, 0u32, 0x00100700u32, 0u32, 0x00100200u32, 0x900u32, 0u32, 0u32, 0u32, |mut gvm: ps3_vm.GuestVm, opd: u32, cb: u32, get: u32, set: u32| {
+            if opd == 0x900u32 {
+                gvm.write_cstr(get + 64u32, "Auto")
+                gvm.write_u32(set, get + 64u32)
+                gvm.write_u32(cb, CELL_SAVEDATA_CBRESULT_OK_LAST.to_u32())
+            }
+        }) == ps3_core.CELL_OK)
+        assert(rt.auto_load2(mut vm, 0u32, 0x00100700u32, 0u32, 0x00100200u32, 0x900u32, 0u32, 0u32, 0u32, |mut gvm: ps3_vm.GuestVm, opd: u32, cb: u32, get: u32, set: u32| {
+            if opd == 0x900u32 {
+                gvm.write_cstr(get + 64u32, "Auto")
+                gvm.write_u32(set, get + 64u32)
+                gvm.write_u32(cb, CELL_SAVEDATA_CBRESULT_OK_LAST.to_u32())
+            }
+        }) == ps3_core.CELL_OK)
+
+        let dirs = rt.enumerate_dirs("", 16u32, CELL_SAVEDATA_SORTTYPE_SUBTITLE, CELL_SAVEDATA_SORTORDER_ASCENT)
+        assert(dirs.len() == 2u64)
+
+        let cpu = ps3_cpu_state.PpuContext.new()
+        cpu.gpr[1] = 0x00101000u64
+        vm.write_u64(0x00101000u32 + SAVEDATA_ARG9_SP_OFF, 0x12345678u64)
+        assert(savedata_read_arg9(vm, cpu) == 0x12345678u32)
+
+        assert(rt.delete_dir("AUTOSAVE1") == ps3_core.CELL_OK)
+        assert(rt.delete_dir("AUTOSAVE1") == CELL_SAVEDATA_ERROR_NODATA)
+    }
+}
+
+// ============================================================================
+// 6. cellTrophy Tests
+// ============================================================================
+
+test "cellTrophy_register_unlock_and_persistence" {
+    assert(SCE_NP_TROPHY_ERROR_NOT_INITIALIZED.to_u32() == 0x80551601u32)
+    assert(SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED.to_u32() == 0x80551602u32)
+    assert(SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED.to_u32() == 0x8055160Au32)
+    assert(SCE_NP_TROPHY_ERROR_UNKNOWN.to_u32() == 0x805516FFu32)
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("ps3-trophy-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vm = make_test_vm()
+        let sysutil = CellSysutilRuntime.new()
+        let rt = CellTrophyRuntime.new()
+        rt.set_storage_path(tmp.path())
+
+        vm.write_cstr(0x00100100u32, "NPWR00000")
+        assert(rt.create_context(mut vm, 0x00100200u32, 0x00100100u32) == SCE_NP_TROPHY_ERROR_NOT_INITIALIZED)
+        assert(rt.init() == ps3_core.CELL_OK)
+        assert(rt.init() == SCE_NP_TROPHY_ERROR_ALREADY_INITIALIZED)
+        assert(rt.create_context(mut vm, 0x00100200u32, 0x00100100u32) == ps3_core.CELL_OK)
+        let ctx = vm.read_u32(0x00100200u32).to_i32()
+        assert(ctx == 1i32)
+        assert(rt.create_handle(mut vm, 0x00100204u32) == ps3_core.CELL_OK)
+        let handle = vm.read_u32(0x00100204u32).to_i32()
+        assert(handle == 1i32)
+
+        let status_calls = 0u32
+        let last_status = 0u32
+        assert(rt.register_context(ctx, handle, 0x300u32, 0xCAFEu32, 0u64, mut sysutil, |opd: u32, c: i32, status: u32, completed: u32, total: u32, arg: u32| {
+            assert(opd == 0x300u32 && c == 1i32 && arg == 0xCAFEu32 && completed == 0u32 && total == 0u32)
+            status_calls = status_calls + 1u32
+            last_status = status
+        }) == ps3_core.CELL_OK)
+        assert(status_calls == 1u32 && last_status == SCE_NP_TROPHY_STATUS_INSTALLED)
+
+        let drained = sysutil.check_callback_drain()
+        assert(drained.len() == 1u64)
+        assert(drained[0u64].opd == 0x300u32)
+        assert(drained[0u64].args[1] == SCE_NP_TROPHY_STATUS_PROCESSING_COMPLETE.to_u64())
+
+        assert(rt.get_required_disk_space(mut vm, ctx, handle, 0x00100210u32) == ps3_core.CELL_OK)
+        assert(vm.read_u64(0x00100210u32) == 1048576u64)
+
+        // Unlock trophy 3 & 33 (tests both bitfield words)
+        assert(rt.unlock_trophy(mut vm, ctx, handle, 3i32, 0x00100220u32) == ps3_core.CELL_OK)
+        assert(rt.unlock_trophy(mut vm, ctx, handle, 3i32, 0x00100220u32) == SCE_NP_TROPHY_ERROR_ALREADY_UNLOCKED)
+        assert(vm.read_u32(0x00100220u32).to_i32() == SCE_NP_TROPHY_INVALID_TROPHY_ID)
+        assert(rt.unlock_trophy(mut vm, ctx, handle, 33i32, 0u32) == ps3_core.CELL_OK)
+
+        assert(rt.get_trophy_unlock_state(mut vm, ctx, handle, 0x00100240u32, 0x00100260u32) == ps3_core.CELL_OK)
+        assert(vm.read_u32(0x00100240u32) == (1u32 << 3u32))
+        assert(vm.read_u32(0x00100244u32) == (1u32 << 1u32))
+        assert(vm.read_u32(0x00100260u32) == 128u32)
+
+        assert(rt.get_game_progress(mut vm, ctx, handle, 0x00100270u32) == ps3_core.CELL_OK)
+        assert(vm.read_u32(0x00100270u32) == 1u32) // 2*100/128 == 1
+
+        assert(rt.term() == ps3_core.CELL_OK)
+
+        // Reload and verify persistence across restart
+        assert(rt.init() == ps3_core.CELL_OK)
+        assert(rt.create_context(mut vm, 0x00100200u32, 0x00100100u32) == ps3_core.CELL_OK)
+        assert(rt.create_handle(mut vm, 0x00100204u32) == ps3_core.CELL_OK)
+        assert(rt.register_context(1i32, 1i32, 0x300u32, 0u32, 0u64, mut sysutil, |_opd: u32, _c: i32, _s: u32, _comp: u32, _tot: u32, _arg: u32| {}) == ps3_core.CELL_OK)
+        assert(rt.get_trophy_unlock_state(mut vm, 1i32, 1i32, 0x00100240u32, 0x00100260u32) == ps3_core.CELL_OK)
+        assert(vm.read_u32(0x00100240u32) == (1u32 << 3u32))
+        assert(vm.read_u32(0x00100244u32) == (1u32 << 1u32))
+        assert(rt.term() == ps3_core.CELL_OK)
+    }
+}
+
+// ============================================================================
+// 7. cellRtc Epoch, Calendar & RFC Formatting Tests
+// ============================================================================
+
+test "cellRtc_epoch_calendar_leap_years_and_rfc" {
+    // Epoch checks: 0001-01-01 -> 0, 1970-01-01 -> 62135596800s
+    let ps3_epoch = CellRtcDateTime { year: 1u16, month: 1u16, day: 1u16, hour: 0u16, minute: 0u16, second: 0u16, microsecond: 0u32 }
+    assert(rtc_datetime_to_tick(ps3_epoch) == 0u64)
+    let back_ps3 = rtc_tick_to_datetime(0u64)
+    assert(back_ps3.year == 1u16 && back_ps3.month == 1u16 && back_ps3.day == 1u16)
+
+    let unix_epoch_tick = rtc_unix_to_tick(0i64)
+    assert(unix_epoch_tick == CELL_RTC_UNIX_EPOCH_OFFSET * CELL_RTC_USEC_PER_SEC)
+    assert(rtc_tick_to_unix(unix_epoch_tick) == 0i64)
+    let dt1970 = rtc_tick_to_datetime(unix_epoch_tick)
+    assert(dt1970.year == 1970u16 && dt1970.month == 1u16 && dt1970.day == 1u16)
+    assert(rtc_get_day_of_week(1970i32, 1i32, 1i32) == 4i32) // Thursday
+
+    // Leap year rules
+    assert(rtc_is_leap_year(2000i32))
+    assert(rtc_is_leap_year(2024i32))
+    assert(!rtc_is_leap_year(1900i32))
+    assert(!rtc_is_leap_year(2100i32))
+    assert(rtc_get_days_in_month(2000i32, 2i32) == 29i32)
+    assert(rtc_get_days_in_month(1900i32, 2i32) == 28i32)
+    assert(rtc_get_days_in_month(2024i32, 2i32) == 29i32)
+
+    // Roundtrip + leap clamping on add_years & add_months
+    let leap_dt = CellRtcDateTime { year: 2024u16, month: 2u16, day: 29u16, hour: 12u16, minute: 34u16, second: 56u16, microsecond: 789123u32 }
+    let leap_tick = rtc_datetime_to_tick(leap_dt)
+    let roundtrip = rtc_tick_to_datetime(leap_tick)
+    assert(roundtrip.year == 2024u16 && roundtrip.month == 2u16 && roundtrip.day == 29u16)
+    assert(roundtrip.hour == 12u16 && roundtrip.minute == 34u16 && roundtrip.second == 56u16)
+    assert(roundtrip.microsecond == 789123u32)
+
+    let next_yr = rtc_tick_to_datetime(rtc_tick_add_years(leap_tick, 1i32))
+    assert(next_yr.year == 2025u16 && next_yr.month == 2u16 && next_yr.day == 28u16)
+
+    let jan31 = rtc_datetime_to_tick(CellRtcDateTime { year: 2023u16, month: 1u16, day: 31u16, hour: 0u16, minute: 0u16, second: 0u16, microsecond: 0u32 })
+    let feb_clamped = rtc_tick_to_datetime(rtc_tick_add_months(jan31, 1i32))
+    assert(feb_clamped.year == 2023u16 && feb_clamped.month == 2u16 && feb_clamped.day == 28u16)
+
+    // RFC3339 & RFC2822 formatting
+    assert(rtc_format_rfc3339(unix_epoch_tick, 0i32) == "1970-01-01T00:00:00Z")
+    assert(rtc_format_rfc3339(unix_epoch_tick, 330i32) == "1970-01-01T05:30:00+05:30")
+    assert(rtc_format_rfc3339(unix_epoch_tick, -300i32) == "1969-12-31T19:00:00-05:00")
+    assert(rtc_format_rfc2822(unix_epoch_tick, 0i32) == "Thu, 01 Jan 1970 00:00:00 +0000")
+
+    // Guest VM runtime API (set_tick / get_tick / get_current_tick / timezone conversion)
+    let vm = make_test_vm()
+    let rt = CellRtcRuntime.new()
+    rt.set_timezone_offset(-300i32)
+    rt.set_fixed_unix_usec(1243296000000000u64) // 2009-05-26 00:00:00Z (inFAMOUS launch!)
+    provide { std.sys.Clock.Live } {
+        assert(rt.get_current_tick(mut vm, 0x00100000u32) == ps3_core.CELL_OK)
+        assert(rt.set_tick(mut vm, 0x00100010u32, 0x00100000u32) == ps3_core.CELL_OK)
+        assert(vm.read_u16(0x00100010u32) == 2009u16)
+        assert(vm.read_u16(0x00100012u32) == 5u16)
+        assert(vm.read_u16(0x00100014u32) == 26u16)
+        assert(rt.get_tick(mut vm, 0x00100010u32, 0x00100020u32) == ps3_core.CELL_OK)
+        assert(vm.read_u64(0x00100020u32) == vm.read_u64(0x00100000u32))
+        assert(rt.convert_utc_to_local_time(mut vm, 0x00100000u32, 0x00100030u32) == ps3_core.CELL_OK)
+        assert(rt.convert_local_time_to_utc(mut vm, 0x00100030u32, 0x00100040u32) == ps3_core.CELL_OK)
+        assert(vm.read_u64(0x00100040u32) == vm.read_u64(0x00100000u32))
+        assert(rt.format_rfc3339_guest(mut vm, 0x00100100u32, 0x00100000u32, 0i32) == ps3_core.CELL_OK)
+        assert(vm.read_cstr(0x00100100u32, 64u64) == "2009-05-26T00:00:00Z")
+    }
+}
+
+// ============================================================================
+// 8. cellMsgDialog, cellUserInfo, and sys_interrupt Tests
+// ============================================================================
+
+test "cellMsgDialog_cellUserInfo_and_sys_interrupt" {
+    let vm = make_test_vm()
+    let sysutil = CellSysutilRuntime.new()
+    let dlg = CellMsgDialogRuntime.new()
+
+    vm.write_cstr(0x00100200u32, "Install data")
+    assert(dlg.open2(vm, 0xA0u32, 0x00100200u32, 0x100u32, 0x1234u32, 0u32, 0u64, mut sysutil) == ps3_core.CELL_OK)
+    let cbs = sysutil.check_callback_drain()
+    assert(cbs.len() == 1u64 && cbs[0u64].args[0] == CELL_MSGDIALOG_BUTTON_OK.to_u64())
+
+    // Save-before-load preserves save (answers NO)
+    vm.write_cstr(0x00100280u32, "Do you want to save before loading?")
+    assert(dlg.open2(vm, CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO, 0x00100280u32, 0x100u32, 0x1234u32, 0u32, 0u64, mut sysutil) == ps3_core.CELL_OK)
+    let cbs2 = sysutil.check_callback_drain()
+    assert(cbs2.len() == 1u64 && cbs2[0u64].args[0] == CELL_MSGDIALOG_BUTTON_NO.to_u64())
+
+    assert(msg_offers_to_abort("Are you sure you want to cancel checking the game data?"))
+    assert(!msg_offers_to_abort("Save complete."))
+    assert(msg_offers_save_before_load("SAVE BEFORE LOADING"))
+
+    // Progress bar stays open until Close/Abort
+    assert(dlg.open2(vm, CELL_MSGDIALOG_TYPE_PROGRESSBAR_SINGLE, 0x00100200u32, 0x100u32, 0x1234u32, 0u32, 0u64, mut sysutil) == ps3_core.CELL_OK)
+    assert(dlg.progress_bar_inc(0u32, 60u32) == ps3_core.CELL_OK)
+    assert(dlg.progress_bar_inc(0u32, 80u32) == ps3_core.CELL_OK)
+    assert(dlg.progress[0u64].value == 100u32)
+    assert(dlg.close(0.0f32, mut sysutil) == ps3_core.CELL_OK)
+    assert(dlg.close(0.0f32, mut sysutil) == CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED)
+    let cbs3 = sysutil.check_callback_drain()
+    assert(cbs3.len() == 1u64 && cbs3[0u64].args[0] == CELL_MSGDIALOG_BUTTON_NONE.to_u64())
+
+    // No-button auto-dismiss via tick
+    dlg.nobutton_waits = true
+    dlg.nobutton_grace_ms = 500u64
+    assert(dlg.open2(vm, CELL_MSGDIALOG_TYPE_SE_TYPE_NORMAL, 0x00100200u32, 0x100u32, 0x5555u32, 0u32, 1000u64, mut sysutil) == ps3_core.CELL_OK)
+    dlg.tick(1400u64, mut sysutil)
+    assert(dlg.dialog_open)
+    dlg.tick(1500u64, mut sysutil)
+    assert(!dlg.dialog_open)
+    assert(sysutil.check_callback_drain().len() == 1u64)
+
+    // cellUserInfo strict 68-byte layout guard
+    let ui = CellUserInfoRuntime.new()
+    vm.write_u8(0x00100300u32 + 68u32, 0xA5u8) // guard byte immediately past 68-byte struct
+    assert(ui.get_stat(mut vm, 1u32, 0x00100300u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100300u32) == 1u32)
+    assert(vm.read_cstr(0x00100304u32, 64u64) == "User")
+    assert(vm.read_u8(0x00100300u32 + 68u32) == 0xA5u8) // NOT overwritten!
+    assert(ui.get_stat(mut vm, 99u32, 0x00100300u32) == CELL_USERINFO_ERROR_NOUSER)
+    assert(ui.get_list(mut vm, 0x00100400u32, 0x00100410u32, 0x00100460u32) == ps3_core.CELL_OK)
+    assert(vm.read_u32(0x00100400u32) == 1u32)
+    assert(vm.read_u32(0x00100410u32) == 1u32)
+    assert(vm.read_u32(0x00100460u32) == 1u32)
+    assert(ui.get_home_dir(mut vm, 1u32, 0x00100500u32, 128u32) == ps3_core.CELL_OK)
+    assert(vm.read_cstr(0x00100500u32, 128u64) == "/dev_hdd0/home/00000001")
+
+    // sys_interrupt tag & thread lifecycle
+    let intr = SysInterruptRuntime.new()
+    assert(intr.tag_create(mut vm, 0x00100600u32, 0u32, 1u32) == ps3_core.CELL_OK)
+    let tag = vm.read_u32(0x00100600u32)
+    assert(intr.thread_establish(mut vm, 0x00100604u32, tag, 0xDEADu64, 0xBEEFu64) == ps3_core.CELL_OK)
+    let h = vm.read_u32(0x00100604u32)
+    assert(intr.thread_eoi() == ps3_core.CELL_OK)
+    assert(intr.thread_disestablish(h) == ps3_core.CELL_OK)
+    assert(intr.tag_destroy(tag) == ps3_core.CELL_OK)
+    assert(intr.tag_destroy(tag) == CELL_INTERRUPT_ERROR_NOT_FOUND)
+}
+
+// ============================================================================
+// 9. Aggregate SystemHle, ListSave2/ListLoad2, Direct FileOp & Error Codes
+// ============================================================================
+
+test "system_hle_list_savedata_legacy_sfo_and_error_codes" {
+    assert(package_ready())
+    let hle = SystemHle.new()
+    assert(!hle.sysmodule.is_initialized())
+    assert(hle.user_info.current_user_id == CELL_USERINFO_DEFAULT_USER_ID)
+    assert(CELL_SYSUTIL_ERROR_NUM.to_u32() == 0x8002B004u32)
+    assert(CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED.to_u32() == 0x8002B010u32)
+    assert(CELL_USERINFO_ERROR_NOUSER.to_u32() == 0x8002B204u32)
+    assert(CELL_INTERRUPT_ERROR_OVERFLOW.to_u32() == 0x80010804u32)
+    assert(CELL_INTERRUPT_ERROR_NOT_FOUND.to_u32() == 0x80010805u32)
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("ps3-savedata-list-test")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let vm = make_test_vm()
+        let rt = CellSaveDataRuntime.new_with_root(tmp.path())
+        assert(rt.set_scratch_region(0x00180000u32, 0x00020000u32) == ps3_core.CELL_OK)
+
+        // Write a legacy text PARAM.SFO and confirm stat() parses it cleanly
+        let legacy_dir = tmp.join("LEGACY01")?
+        assert(fs_make_dir_all(legacy_dir))
+        let legacy_txt: [u8] = "TITLE=Legacy Save\nSUB_TITLE=Old Slot\nATTRIBUTE=7\n"
+        let legacy_vec: Vec<u8> = []
+        for i in 0u64..legacy_txt.len() { legacy_vec.push(legacy_txt[i]) }
+        let _ = try std.sys.Fs.write(tmp.join("LEGACY01/PARAM.SFO")?, legacy_vec)
+        let st = match rt.stat("LEGACY01", 8u32) {
+            .Ok(s) => s,
+            .Err(_) => { assert(false); return }
+        }
+        assert(!st.is_new_data)
+        assert(st.param.title == "Legacy Save")
+        assert(st.param.subtitle == "Old Slot")
+        assert(st.param.attribute == 7u32)
+
+        // Direct file_op WRITE, WRITE_NOTRUNC, READ, DELETE roundtrip
+        let wdata: [u8] = "hello"
+        let wres = rt.file_op("LEGACY01", CELL_SAVEDATA_FILEOP_WRITE, CELL_SAVEDATA_FILETYPE_NORMALFILE, "SLOT.DAT", 0u64, wdata, 5u64)
+        assert(wres is .Ok(_))
+        let patch: [u8] = "WORLD"
+        let wres2 = rt.file_op("LEGACY01", CELL_SAVEDATA_FILEOP_WRITE_NOTRUNC, CELL_SAVEDATA_FILETYPE_NORMALFILE, "SLOT.DAT", 5u64, patch, 5u64)
+        assert(wres2 is .Ok(_))
+        let rres = rt.file_op("LEGACY01", CELL_SAVEDATA_FILEOP_READ, CELL_SAVEDATA_FILETYPE_NORMALFILE, "SLOT.DAT", 0u64, [], 10u64)
+        match rres {
+            .Ok(bytes) => {
+                assert(bytes.len() == 10u64)
+                assert(bytes_to_str_nul(bytes.view_of()) == "helloWORLD")
+            }
+            .Err(_) => assert(false),
+        }
+        assert(rt.file_op("LEGACY01", CELL_SAVEDATA_FILEOP_DELETE, CELL_SAVEDATA_FILETYPE_NORMALFILE, "SLOT.DAT", 0u64, [], 0u64) is .Ok(_))
+        assert(rt.file_op("LEGACY01", CELL_SAVEDATA_FILEOP_READ, CELL_SAVEDATA_FILETYPE_NORMALFILE, "SLOT.DAT", 0u64, [], 10u64) is .Err(_))
+
+        // ListSave2 & ListLoad2 marshaling into caller's SetBuf
+        vm.write_cstr(0x00100300u32, "LEG")
+        vm.write_u32(0x00100100u32, CELL_SAVEDATA_SORTTYPE_SUBTITLE)
+        vm.write_u32(0x00100104u32, CELL_SAVEDATA_SORTORDER_ASCENT)
+        vm.write_u32(0x00100108u32, 0x00100300u32)
+        vm.write_u32(0x00100200u32, 4u32)
+        vm.write_u32(0x00100204u32, 4u32)
+        vm.write_u32(0x00100220u32, 4u32 * 48u32)
+        vm.write_u32(0x00100224u32, 0x00100800u32)
+        assert(rt.list_load2(mut vm, 0u32, 0x00100100u32, 0x00100200u32, 0x700u32, 0x701u32, 0u32, 0u32, 0u32, |mut gvm: ps3_vm.GuestVm, opd: u32, cb: u32, get: u32, set: u32| {
+            if opd == 0x700u32 {
+                assert(gvm.read_u32(get) == 1u32)
+                assert(gvm.read_u32(get + 4u32) == 1u32)
+                let dir_buf = gvm.read_u32(get + 8u32)
+                assert(gvm.read_cstr(dir_buf, 32u64) == "LEGACY01")
+                gvm.write_u32(set + 12u32, dir_buf)
+                gvm.write_u32(set + 8u32, 1u32)
+                gvm.write_u32(cb, CELL_SAVEDATA_CBRESULT_OK_NEXT.to_u32())
+            } else {
+                assert(gvm.read_cstr(get + 64u32, 128u64) == "Legacy Save")
+                gvm.write_u32(cb, CELL_SAVEDATA_CBRESULT_OK_LAST.to_u32())
+            }
+        }) == ps3_core.CELL_OK)
+    }
+}

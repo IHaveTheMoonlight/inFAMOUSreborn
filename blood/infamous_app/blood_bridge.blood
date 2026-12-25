@@ -1,0 +1,417 @@
+namespace infamous_app
+
+// ============================================================================
+// Live Pure-Blood Subsystem Bridge Server (127.0.0.1 Binary RPC)
+//
+// Serves real live subsystem calls from inFamousRecomp.exe (running via Proton
+// or Wine or native Windows) directly into our compiled Pure-Blood packages:
+//   - ps3_nid_db       (OP_NID_RESOLVE: 1,723 SHA-1 verified NIDs)
+//   - ps3_core         (OP_COMPUTE_NID: pure-Blood SHA-1 PS3 NID)
+//   - ps3_rsx_shaders  (OP_RSX_VP_HLSL, OP_RSX_FP_HLSL, OP_RSX_VP_INPUTS, OP_RSX_FP_TEXMASK)
+// ============================================================================
+
+pub const BH_OP_PING: u32 = 1u32
+pub const BH_OP_NID_RESOLVE: u32 = 2u32
+pub const BH_OP_COMPUTE_NID: u32 = 3u32
+pub const BH_OP_RSX_VP_HLSL: u32 = 4u32
+pub const BH_OP_RSX_FP_HLSL: u32 = 5u32
+pub const BH_OP_RSX_VP_INPUTS: u32 = 6u32
+pub const BH_OP_RSX_FP_TEXMASK: u32 = 7u32
+pub const BH_OP_SHUTDOWN: u32 = 99u32
+
+pub struct BridgeResponse {
+    pub status: i32
+    pub out0: u32
+    pub out1: u32
+    pub payload: Vec<u8>
+}
+
+pub struct CachedShader {
+    pub status: i32
+    pub out0: u32
+    pub out1: u32
+    pub ucode_len: u64
+    pub ucode_hash2: u32
+    pub payload: Vec<u8>
+}
+
+pub struct BridgeState {
+    pub db: ps3_nid_db.NidDatabase
+    pub blood_mod_count: u32
+    pub total_mod_count: u32
+    pub total_calls: u64
+    pub vp_calls: u64
+    pub fp_calls: u64
+    pub nid_calls: u64
+    pub cache_hits: u64
+    pub shader_cache: Map<u64, CachedShader>
+    pub stop_requested: bool
+}
+
+pub fn BridgeState.new(blood_mod_count: u32, total_mod_count: u32) -> BridgeState {
+    BridgeState {
+        db: ps3_nid_db.NidDatabase.builtin(),
+        blood_mod_count,
+        total_mod_count,
+        total_calls: 0u64,
+        vp_calls: 0u64,
+        fp_calls: 0u64,
+        nid_calls: 0u64,
+        cache_hits: 0u64,
+        shader_cache: Map.new<u64, CachedShader>(),
+        stop_requested: false,
+    }
+}
+
+@inline
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+@inline
+@overflow(wrap)
+priv fn shader_cache_key(op: u32, arg0: u32, arg1: u32, payload: [u8]) -> (u64, u32) {
+    let h64 = ps3_core.fnv1a_64(payload)
+    let k = h64 ^ (op.to_u64() << 56u64) ^ (arg0.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) ^ (arg1.to_u64().wrapping_mul(0x517CC1B727220A95u64))
+    let h32 = ps3_core.fnv1a_32(payload)
+    (k, h32)
+}
+
+pub fn BridgeState.dispatch(
+    mut st: BridgeState,
+    op: u32,
+    arg0: u32,
+    arg1: u32,
+    payload: [u8],
+) -> BridgeResponse {
+    if op == BH_OP_PING {
+        return BridgeResponse {
+            status: 0i32,
+            out0: st.blood_mod_count,
+            out1: st.total_mod_count,
+            payload: str_to_vec_u8("BLOOD-BRIDGE-V1"),
+        }
+    }
+    if op == BH_OP_SHUTDOWN {
+        st.stop_requested = true
+        return BridgeResponse { status: 0i32, out0: 0u32, out1: 0u32, payload: [] }
+    }
+    st.total_calls += 1u64
+    if op == BH_OP_NID_RESOLVE {
+        st.nid_calls += 1u64
+        if st.db.lookup_nid(arg0) is .Some(ent) {
+            let full = "${ent.module}::${ent.name}"
+            return BridgeResponse { status: 0i32, out0: arg0, out1: 0u32, payload: str_to_vec_u8(full) }
+        }
+        return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] }
+    }
+    if op == BH_OP_COMPUTE_NID {
+        let name = (try std.text.from_utf8_slice(payload)).ok() ?? ""
+        if name.len() == 0u64 {
+            return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] }
+        }
+        let nid = ps3_core.compute_ps3_nid(name)
+        return BridgeResponse { status: 0i32, out0: nid, out1: 0u32, payload: [] }
+    }
+    if op == BH_OP_RSX_VP_INPUTS {
+        match ps3_rsx_shaders.vp_analyze_inputs(payload) {
+            .Ok(a) => {
+                return BridgeResponse {
+                    status: a.instr_count.to_i32(),
+                    out0: a.input_mask,
+                    out1: if a.exact { 1u32 } else { 0u32 },
+                    payload: [],
+                }
+            }
+            .Err(_) => return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] },
+        }
+    }
+    if op == BH_OP_RSX_VP_HLSL {
+        st.vp_calls += 1u64
+        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
+        if st.shader_cache.get_view(ckey) is .Some(hit) {
+            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
+                st.cache_hits += 1u64
+                return BridgeResponse {
+                    status: hit.status,
+                    out0: hit.out0,
+                    out1: hit.out1,
+                    payload: hit.payload.clone(),
+                }
+            }
+        }
+        let vtex_mask = arg0
+        let branch_base = arg1
+        let instrs = ps3_rsx_shaders.vp_program_size_instrs(payload)
+        if instrs == 0u32 {
+            return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] }
+        }
+        match ps3_rsx_shaders.vp_decompile_hlsl_ex(payload, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
+            .Ok(hlsl) => {
+                let bytes = str_to_vec_u8(hlsl)
+                if st.shader_cache.len() < 4096u64 {
+                    st.shader_cache.insert(ckey, CachedShader {
+                        status: instrs.to_i32(),
+                        out0: instrs,
+                        out1: 0u32,
+                        ucode_len: payload.len(),
+                        ucode_hash2: ch32,
+                        payload: bytes.clone(),
+                    })
+                }
+                return BridgeResponse {
+                    status: instrs.to_i32(),
+                    out0: instrs,
+                    out1: 0u32,
+                    payload: bytes,
+                }
+            }
+            .Err(_) => return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] },
+        }
+    }
+    if op == BH_OP_RSX_FP_HLSL {
+        st.fp_calls += 1u64
+        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
+        if st.shader_cache.get_view(ckey) is .Some(hit) {
+            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
+                st.cache_hits += 1u64
+                return BridgeResponse {
+                    status: hit.status,
+                    out0: hit.out0,
+                    out1: hit.out1,
+                    payload: hit.payload.clone(),
+                }
+            }
+        }
+        let ctrl = arg0
+        let tex_cube_mask = arg1 & 0xFFFFu32
+        let buffered = (arg1 & 0x80000000u32) != 0u32
+        let prog_bytes = ps3_rsx_shaders.fp_program_size(payload)
+        let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
+        if buffered {
+            match ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(payload, ctrl, tex_cube_mask) {
+                .Ok((hlsl, kcount)) => {
+                    let bytes = str_to_vec_u8(hlsl)
+                    if st.shader_cache.len() < 4096u64 {
+                        st.shader_cache.insert(ckey, CachedShader {
+                            status: instr_est.to_i32(),
+                            out0: kcount,
+                            out1: 0u32,
+                            ucode_len: payload.len(),
+                            ucode_hash2: ch32,
+                            payload: bytes.clone(),
+                        })
+                    }
+                    return BridgeResponse {
+                        status: instr_est.to_i32(),
+                        out0: kcount,
+                        out1: 0u32,
+                        payload: bytes,
+                    }
+                }
+                .Err(_) => return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] },
+            }
+        }
+        match ps3_rsx_shaders.fp_decompile_hlsl_ex(payload, ctrl, tex_cube_mask) {
+            .Ok(hlsl) => {
+                let bytes = str_to_vec_u8(hlsl)
+                if st.shader_cache.len() < 4096u64 {
+                    st.shader_cache.insert(ckey, CachedShader {
+                        status: instr_est.to_i32(),
+                        out0: 0u32,
+                        out1: 0u32,
+                        ucode_len: payload.len(),
+                        ucode_hash2: ch32,
+                        payload: bytes.clone(),
+                    })
+                }
+                return BridgeResponse {
+                    status: instr_est.to_i32(),
+                    out0: 0u32,
+                    out1: 0u32,
+                    payload: bytes,
+                }
+            }
+            .Err(_) => return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] },
+        }
+    }
+    if op == BH_OP_RSX_FP_TEXMASK {
+        let mask = ps3_rsx_shaders.fp_texture_mask(payload)
+        return BridgeResponse { status: 0i32, out0: mask, out1: 0u32, payload: [] }
+    }
+    BridgeResponse { status: -2i32, out0: 0u32, out1: 0u32, payload: [] }
+}
+
+@inline
+priv fn push_frame_hdr(mut out: std.bytes.Bytes, status: i32, out0: u32, out1: u32, plen: u32) {
+    out.clear()
+    out.push_u32_le(status.to_u32())
+    out.push_u32_le(out0)
+    out.push_u32_le(out1)
+    out.push_u32_le(plen)
+}
+
+/// Zero-allocation frame-encoded RPC dispatch directly into a caller-reused buffer.
+/// On shader cache hits and NID lookups, performs 0 heap allocations and builds a single
+/// contiguous wire frame (16B header + payload) for 1-syscall TCP sends.
+pub fn BridgeState.dispatch_into(
+    mut st: BridgeState,
+    op: u32,
+    arg0: u32,
+    arg1: u32,
+    payload: [u8],
+    mut frame_out: std.bytes.Bytes,
+) -> u64 {
+    if op == BH_OP_PING {
+        push_frame_hdr(mut frame_out, 0i32, st.blood_mod_count, st.total_mod_count, 15u32)
+        frame_out.push_str("BLOOD-BRIDGE-V1")
+        return frame_out.len()
+    }
+    if op == BH_OP_SHUTDOWN {
+        st.stop_requested = true
+        push_frame_hdr(mut frame_out, 0i32, 0u32, 0u32, 0u32)
+        return frame_out.len()
+    }
+    st.total_calls += 1u64
+    if op == BH_OP_NID_RESOLVE {
+        st.nid_calls += 1u64
+        if st.db.lookup_nid(arg0) is .Some(ent) {
+            let plen = (ent.module.len() + 2u64 + ent.name.len()).to_u32()
+            push_frame_hdr(mut frame_out, 0i32, arg0, 0u32, plen)
+            frame_out.push_str(ent.module)
+            frame_out.push_str("::")
+            frame_out.push_str(ent.name)
+            return frame_out.len()
+        }
+        push_frame_hdr(mut frame_out, -1i32, 0u32, 0u32, 0u32)
+        return frame_out.len()
+    }
+    if op == BH_OP_RSX_FP_HLSL {
+        st.fp_calls += 1u64
+        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
+        if st.shader_cache.get_view(ckey) is .Some(hit) {
+            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
+                st.cache_hits += 1u64
+                push_frame_hdr(mut frame_out, hit.status, hit.out0, hit.out1, hit.payload.len().to_u32())
+                frame_out.push_bytes(hit.payload.view_of())
+                return frame_out.len()
+            }
+        }
+        st.fp_calls -= 1u64
+        st.total_calls -= 1u64
+    } else if op == BH_OP_RSX_VP_HLSL {
+        st.vp_calls += 1u64
+        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
+        if st.shader_cache.get_view(ckey) is .Some(hit) {
+            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
+                st.cache_hits += 1u64
+                push_frame_hdr(mut frame_out, hit.status, hit.out0, hit.out1, hit.payload.len().to_u32())
+                frame_out.push_bytes(hit.payload.view_of())
+                return frame_out.len()
+            }
+        }
+        st.vp_calls -= 1u64
+        st.total_calls -= 1u64
+    } else if op == BH_OP_RSX_FP_TEXMASK {
+        let mask = ps3_rsx_shaders.fp_texture_mask(payload)
+        push_frame_hdr(mut frame_out, 0i32, mask, 0u32, 0u32)
+        return frame_out.len()
+    } else if op == BH_OP_RSX_VP_INPUTS {
+        match ps3_rsx_shaders.vp_analyze_inputs(payload) {
+            .Ok(a) => {
+                push_frame_hdr(mut frame_out, a.instr_count.to_i32(), a.input_mask, if a.exact { 1u32 } else { 0u32 }, 0u32)
+                return frame_out.len()
+            }
+            .Err(_) => {
+                push_frame_hdr(mut frame_out, -1i32, 0u32, 0u32, 0u32)
+                return frame_out.len()
+            }
+        }
+    } else {
+        st.total_calls -= 1u64
+    }
+    // Cold miss fallback: run full dispatch and write contiguous wire frame
+    let resp = st.dispatch(op, arg0, arg1, payload)
+    push_frame_hdr(mut frame_out, resp.status, resp.out0, resp.out1, resp.payload.len().to_u32())
+    if resp.payload.len() > 0u64 {
+        frame_out.push_bytes(resp.payload.view_of())
+    }
+    frame_out.len()
+}
+
+priv fn recv_exact(fd: std.os.Fd, want: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    out.clear()
+    while out.len() < want {
+        let rem = want - out.len()
+        let got: u64 = try { std.sys.Net.recv_upto(fd, mut out, rem)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn send_all_buf(fd: std.os.Fd, buf: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, buf)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn serve_bridge_listener(
+    move listener: std.os.Fd,
+    blood_mod_count: u32,
+    total_mod_count: u32,
+) -> (u64, u64, u64, u64) needs { std.sys.Net } {
+    let st = BridgeState.new(blood_mod_count, total_mod_count)
+    let hdr_buf = std.bytes.Bytes.with_capacity(16u64)
+    let body_buf = std.bytes.Bytes.with_capacity(16384u64)
+    let resp_buf = std.bytes.Bytes.with_capacity(16384u64)
+
+    while !st.stop_requested {
+        let client_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(client) = client_opt else { break }
+        while !st.stop_requested {
+            if !recv_exact(client, 16u64, mut hdr_buf) {
+                break
+            }
+            let raw_hdr = hdr_buf.view_of()
+            let op = ps3_core.read_le_u32(raw_hdr, 0u64)
+            let arg0 = ps3_core.read_le_u32(raw_hdr, 4u64)
+            let arg1 = ps3_core.read_le_u32(raw_hdr, 8u64)
+            let plen = ps3_core.read_le_u32(raw_hdr, 12u64).to_u64()
+            if plen > 1_048_576u64 {
+                break
+            }
+            body_buf.clear()
+            if plen > 0u64 {
+                if !recv_exact(client, plen, mut body_buf) {
+                    break
+                }
+            }
+            let _ = st.dispatch_into(op, arg0, arg1, body_buf.view_of(), mut resp_buf)
+            if !send_all_buf(client, resp_buf.view_of()) {
+                break
+            }
+        }
+        std.sys.Net.close_quiet(move client)
+    }
+    std.sys.Net.close_quiet(move listener)
+    (st.total_calls, st.vp_calls, st.fp_calls, st.nid_calls)
+}
+
+pub fn send_bridge_shutdown(port: u16) needs { std.sys.Net } {
+    if port == 0u16 { return }
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .None)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return }
+    let req = std.bytes.Bytes.with_capacity(16u64)
+    req.push_u32_le(BH_OP_SHUTDOWN)
+    req.push_u32_le(0u32)
+    req.push_u32_le(0u32)
+    req.push_u32_le(0u32)
+    let _ = try std.sys.Net.send(fd, req.view_of())
+    std.sys.Net.close_quiet(move fd)
+}

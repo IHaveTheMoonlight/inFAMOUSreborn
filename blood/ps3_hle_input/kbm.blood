@@ -1,0 +1,799 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Keyboard + Mouse -> DualShock 3 Translation Engine
+// Faithful pure-Blood port of cellPad.c v150/v151/v152/v153/v155/v193/v196/v236
+// ============================================================================
+
+@derive(Copy, Eq)
+pub enum ActiveInputDevice {
+    Unknown,
+    Gamepad,
+    KeyboardMouse,
+}
+
+// Abstract host keys for portable KBM mapping (Linux evdev / Windows VK / headless)
+@derive(Copy, Eq)
+pub enum HostKey {
+    None,
+    W,
+    A,
+    S,
+    D,
+    Shift,
+    Ctrl,
+    Alt,
+    Space,
+    C,
+    F,
+    E,
+    Q,
+    R,
+    V,
+    Z,
+    X,
+    Key1,
+    Key2,
+    Enter,
+    Escape,
+    Tab,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    MouseLeft,
+    MouseRight,
+    MouseMiddle,
+}
+
+pub fn HostKey.id(k: HostKey) -> u64 {
+    match k {
+        .None => 0u64,
+        .W => 1u64,
+        .A => 2u64,
+        .S => 3u64,
+        .D => 4u64,
+        .Shift => 5u64,
+        .Ctrl => 6u64,
+        .Alt => 7u64,
+        .Space => 8u64,
+        .C => 9u64,
+        .F => 10u64,
+        .E => 11u64,
+        .Q => 12u64,
+        .R => 13u64,
+        .V => 14u64,
+        .Z => 15u64,
+        .X => 16u64,
+        .Key1 => 17u64,
+        .Key2 => 18u64,
+        .Enter => 19u64,
+        .Escape => 20u64,
+        .Tab => 21u64,
+        .Backspace => 22u64,
+        .Up => 23u64,
+        .Down => 24u64,
+        .Left => 25u64,
+        .Right => 26u64,
+        .MouseLeft => 27u64,
+        .MouseRight => 28u64,
+        .MouseMiddle => 29u64,
+    }
+}
+
+pub const HOST_KEY_COUNT: u64 = 32u64
+
+@derive(Copy, Eq)
+pub struct KbmKeybinds {
+    pub move_forward: HostKey = HostKey.W
+    pub move_back: HostKey = HostKey.S
+    pub move_left: HostKey = HostKey.A
+    pub move_right: HostKey = HostKey.D
+    pub run_sprint: HostKey = HostKey.Shift
+    pub jump_cross: HostKey = HostKey.Space
+    pub drop_circle: HostKey = HostKey.C
+    pub melee_square: HostKey = HostKey.F
+    pub interact_triangle: HostKey = HostKey.E
+    pub shoot_r1: HostKey = HostKey.MouseLeft
+    pub aim_l1: HostKey = HostKey.MouseRight
+    pub power_l2: HostKey = HostKey.Q
+    pub power_r2: HostKey = HostKey.R
+    pub precision_up: HostKey = HostKey.Ctrl
+    pub l3_action: HostKey = HostKey.V
+    pub r3_action: HostKey = HostKey.MouseMiddle
+    pub pause_start: HostKey = HostKey.Escape
+    pub confirm_start: HostKey = HostKey.Enter
+    pub map_select: HostKey = HostKey.Tab
+    pub menu_back: HostKey = HostKey.Backspace
+}
+
+pub fn KbmKeybinds.infamous_default() -> KbmKeybinds {
+    KbmKeybinds {
+        move_forward: HostKey.W,
+        move_back: HostKey.S,
+        move_left: HostKey.A,
+        move_right: HostKey.D,
+        run_sprint: HostKey.Shift,
+        jump_cross: HostKey.Space,
+        drop_circle: HostKey.C,
+        melee_square: HostKey.F,
+        interact_triangle: HostKey.E,
+        shoot_r1: HostKey.MouseLeft,
+        aim_l1: HostKey.MouseRight,
+        power_l2: HostKey.Q,
+        power_r2: HostKey.R,
+        precision_up: HostKey.Ctrl,
+        l3_action: HostKey.V,
+        r3_action: HostKey.MouseMiddle,
+        pause_start: HostKey.Escape,
+        confirm_start: HostKey.Enter,
+        map_select: HostKey.Tab,
+        menu_back: HostKey.Backspace,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct KbmConfig {
+    pub enabled: bool = true
+    pub legacy_mode: bool = false
+    pub mouse_sens: f32 = 6.0f32
+    pub mouse_speed: f32 = 450.0f32
+    pub mouse_max: f32 = 8.0f32
+    pub mouse_deadzone: f32 = 22.0f32
+    pub mouse_smoothing: f32 = 0.6f32
+    pub mouse_curve_exp: f32 = 1.0f32
+    pub mouse_linear_precomp: bool = true
+    pub mouse_direct: bool = true
+    pub mouse_raw_turn: bool = true
+    pub mouse_nospring: bool = true
+    pub invert_y: bool = false
+    pub walk_deflection: f32 = 64.0f32
+    pub mouse_lstick_enabled: bool = true
+    pub mouse_lstick_frames: u32 = 6u32
+    pub mouse_lstick_gain: f32 = 1.0f32
+    pub device_jitter_threshold: i32 = 3i32
+    pub stick_switch_threshold: i16 = 12000i16
+    pub keybinds: KbmKeybinds
+}
+
+pub fn KbmConfig.default() -> KbmConfig {
+    KbmConfig {
+        enabled: true,
+        legacy_mode: false,
+        mouse_sens: 6.0f32,
+        mouse_speed: 450.0f32,
+        mouse_max: 8.0f32,
+        mouse_deadzone: 22.0f32,
+        mouse_smoothing: 0.6f32,
+        mouse_curve_exp: 1.0f32,
+        mouse_linear_precomp: true,
+        mouse_direct: true,
+        mouse_raw_turn: true,
+        mouse_nospring: true,
+        invert_y: false,
+        walk_deflection: 64.0f32,
+        mouse_lstick_enabled: true,
+        mouse_lstick_frames: 6u32,
+        mouse_lstick_gain: 1.0f32,
+        device_jitter_threshold: 3i32,
+        stick_switch_threshold: 12000i16,
+        keybinds: KbmKeybinds.infamous_default(),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct KbmInputFrame {
+    pub keys: [bool; 32]
+    pub mouse_dx: i32 = 0i32
+    pub mouse_dy: i32 = 0i32
+    pub wheel_delta: i32 = 0i32
+    pub focused: bool = true
+    pub native_dialog_open: bool = false
+    pub settings_menu_open: bool = false
+    pub pointer_in_client: bool = true
+    pub paused_now: bool = false
+}
+
+pub fn KbmInputFrame.empty() -> KbmInputFrame {
+    KbmInputFrame {
+        keys: [false; 32],
+        mouse_dx: 0i32,
+        mouse_dy: 0i32,
+        wheel_delta: 0i32,
+        focused: true,
+        native_dialog_open: false,
+        settings_menu_open: false,
+        pointer_in_client: true,
+        paused_now: false,
+    }
+}
+
+pub fn KbmInputFrame.set_key(mut f: KbmInputFrame, key: HostKey, down: bool) {
+    let idx = key.id()
+    if idx < HOST_KEY_COUNT {
+        f.keys[idx] = down
+    }
+}
+
+pub fn KbmInputFrame.is_down(f: KbmInputFrame, key: HostKey) -> bool {
+    let idx = key.id()
+    if idx < HOST_KEY_COUNT { f.keys[idx] } else { false }
+}
+
+// Per-poll capture & menu/map state (mirrors cellPad.c v155/v196)
+@derive(Copy, Eq)
+pub struct MouseCaptureState {
+    pub captured: bool = false
+    pub menu_free: bool = false
+    pub lmb_block: bool = false
+    pub esc_prev: bool = false
+    pub tab_prev: bool = false
+    pub was_paused: bool = false
+    pub map_mode: bool = false
+    pub map_pending_until_ms: u64 = 0u64
+    pub map_zoom: f32 = 0.0f32
+    pub map_zoom_until_ms: u64 = 0u64
+    pub map_active: bool = false
+    // 0 = up, 1 = game/map meaning, 2 = pause-menu meaning for W, A, S, D, Enter
+    pub mk_mode: [u8; 5]
+}
+
+pub fn MouseCaptureState.new() -> MouseCaptureState {
+    MouseCaptureState {
+        captured: false,
+        menu_free: false,
+        lmb_block: false,
+        esc_prev: false,
+        tab_prev: false,
+        was_paused: false,
+        map_mode: false,
+        map_pending_until_ms: 0u64,
+        map_zoom: 0.0f32,
+        map_zoom_until_ms: 0u64,
+        map_active: false,
+        mk_mode: [0u8; 5],
+    }
+}
+
+@derive(Copy, Eq)
+pub struct DirectMouseOutput {
+    pub active: bool = false
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub mag: f32 = 0.0f32
+}
+
+// Guest controller struct offsets used by inFamous (cellPad.c v151/v152/v236)
+pub const CTRL_OFF_LSTICK_X: u32 = 0x04u32
+pub const CTRL_OFF_LSTICK_Y: u32 = 0x08u32
+pub const CTRL_OFF_LSTICK_MAG: u32 = 0x0Cu32
+pub const CTRL_OFF_RSTICK_X: u32 = 0x10u32
+pub const CTRL_OFF_RSTICK_Y: u32 = 0x14u32
+pub const CTRL_OFF_RSTICK_MAG: u32 = 0x18u32
+pub const CTRL_OFF_PORT: u32 = 0x20u32
+pub const CTRL_OFF_LSTICK_MAG2: u32 = 0x19Cu32
+pub const CTRL_OFF_RSTICK_MAG2: u32 = 0x1F4u32
+pub const CAM_OFF_SPRING_BASE: u32 = 0x240u32
+
+// ============================================================================
+// KbmTranslator
+// ============================================================================
+
+pub struct KbmTranslator {
+    pub config: KbmConfig
+    pub capture: MouseCaptureState
+    pub active_device: ActiveInputDevice = ActiveInputDevice.Unknown
+    pub device_switch_count: u64 = 0u64
+    // Smoothed mouse deflection for stick-byte path
+    pub smooth_mx: f32 = 0.0f32
+    pub smooth_my: f32 = 0.0f32
+    // Accumulated raw deltas for direct mouse injection
+    pub raw_acc_dx: i32 = 0i32
+    pub raw_acc_dy: i32 = 0i32
+    pub mouse_active_ms: u64 = 0u64
+    pub kbm_lstick_keys_active: bool = false
+    // v236 mouse -> left-stick fallback state
+    pub rs_reads: u64 = 0u64
+    pub rs_reads_3rd_cam: u64 = 0u64
+    pub rs_reads_kind_cam: u64 = 0u64
+    pub rs_reads_by_kind: [u64; 8]
+    pub lstick_judge_reads: i64 = -1i64
+    pub lstick_unread_frames: u32 = 0u32
+    pub lstick_active: bool = false
+    pub lstick_x: f32 = 0.0f32
+    pub lstick_y: f32 = 0.0f32
+    pub lstick_last_move_ms: u64 = 0u64
+}
+
+pub fn KbmTranslator.new(config: KbmConfig) -> KbmTranslator {
+    KbmTranslator {
+        config,
+        capture: MouseCaptureState.new(),
+        active_device: ActiveInputDevice.Unknown,
+        device_switch_count: 0u64,
+        smooth_mx: 0.0f32,
+        smooth_my: 0.0f32,
+        raw_acc_dx: 0i32,
+        raw_acc_dy: 0i32,
+        mouse_active_ms: 0u64,
+        kbm_lstick_keys_active: false,
+        rs_reads: 0u64,
+        rs_reads_3rd_cam: 0u64,
+        rs_reads_kind_cam: 0u64,
+        rs_reads_by_kind: [0u64; 8],
+        lstick_judge_reads: -1i64,
+        lstick_unread_frames: 0u32,
+        lstick_active: false,
+        lstick_x: 0.0f32,
+        lstick_y: 0.0f32,
+        lstick_last_move_ms: 0u64,
+    }
+}
+
+pub fn KbmTranslator.note_device(mut tr: KbmTranslator, dev: ActiveInputDevice) {
+    if tr.active_device != dev {
+        tr.active_device = dev
+        tr.device_switch_count = tr.device_switch_count + 1u64
+    }
+}
+
+pub fn KbmTranslator.note_gamepad_raw(mut tr: KbmTranslator, buttons: u16, lx: i16, ly: i16, rx: i16, ry: i16) {
+    let th = tr.config.stick_switch_threshold.to_i32()
+    let moved = lx.to_i32() > th || lx.to_i32() < -th
+        || ly.to_i32() > th || ly.to_i32() < -th
+        || rx.to_i32() > th || rx.to_i32() < -th
+        || ry.to_i32() > th || ry.to_i32() < -th
+    if buttons != 0u16 || moved {
+        tr.note_device(ActiveInputDevice.Gamepad)
+    } else if tr.active_device is .Unknown {
+        tr.note_device(ActiveInputDevice.Gamepad)
+    }
+}
+
+pub fn KbmTranslator.note_gamepad_u8(mut tr: KbmTranslator, buttons: u16, lx: u8, ly: u8, rx: u8, ry: u8) {
+    let moved = lx < 80u8 || lx > 176u8 || ly < 80u8 || ly > 176u8 || rx < 80u8 || rx > 176u8 || ry < 80u8 || ry > 176u8
+    if buttons != 0u16 || moved {
+        tr.note_device(ActiveInputDevice.Gamepad)
+    } else if tr.active_device is .Unknown {
+        tr.note_device(ActiveInputDevice.Gamepad)
+    }
+}
+
+priv fn apply_response_curve(val: f32, exp: f32) -> f32 {
+    if val == 0.0f32 { return 0.0f32 }
+    let mag = std.f32.abs(val)
+    let shaped = if exp == 1.0f32 {
+        mag
+    } else {
+        std.f32.pow(mag / 127.0f32, exp) * 127.0f32
+    }
+    if val >= 0.0f32 { shaped } else { -shaped }
+}
+
+priv fn apply_deadzone_offset(val: f32, dz: f32) -> f32 {
+    if val > 0.5f32 {
+        dz + val
+    } else if val < -0.5f32 {
+        -dz + val
+    } else {
+        0.0f32
+    }
+}
+
+pub fn KbmTranslator.release_capture(mut tr: KbmTranslator) {
+    tr.capture.captured = false
+    tr.capture.map_active = false
+    tr.smooth_mx = 0.0f32
+    tr.smooth_my = 0.0f32
+}
+
+pub fn KbmTranslator.set_menu_free(mut tr: KbmTranslator, free: bool) {
+    tr.capture.menu_free = free
+    if free {
+        tr.capture.captured = false
+    }
+}
+
+@overflow(wrap)
+pub fn KbmTranslator.translate_frame(mut tr: KbmTranslator, frame: KbmInputFrame, now_ms: u64, merge: bool, base: PadHostState) -> PadHostState {
+    let hs = if merge { base } else { PadHostState.neutral(true) }
+    if !tr.config.enabled {
+        return hs
+    }
+
+    if !frame.focused || frame.native_dialog_open {
+        tr.release_capture()
+        if !merge {
+            return PadHostState.neutral(true)
+        }
+        return hs
+    }
+
+    if tr.config.legacy_mode {
+        return tr.translate_legacy(frame, merge, hs)
+    }
+
+    let kb = tr.config.keybinds
+    let esc_now = frame.is_down(kb.pause_start)
+    if esc_now && !tr.capture.esc_prev && !frame.settings_menu_open {
+        tr.capture.menu_free = !tr.capture.menu_free
+    }
+    tr.capture.esc_prev = esc_now
+
+    let lmb_now = frame.is_down(HostKey.MouseLeft)
+    if tr.capture.menu_free && lmb_now && frame.pointer_in_client && !frame.settings_menu_open {
+        tr.capture.menu_free = false
+        tr.capture.lmb_block = true
+    }
+    if tr.capture.lmb_block && !lmb_now {
+        tr.capture.lmb_block = false
+    }
+
+    // Leaving pause menu automatically restores mouse capture even if Esc was missed.
+    if tr.capture.was_paused && !frame.paused_now {
+        tr.capture.menu_free = false
+    }
+    tr.capture.was_paused = frame.paused_now
+
+    // Tab opens world map with a 1500 ms pending window before pause probe catches up.
+    let tab_now = frame.is_down(kb.map_select)
+    if tab_now && !tr.capture.tab_prev {
+        tr.capture.map_mode = !tr.capture.map_mode
+        tr.capture.map_pending_until_ms = if tr.capture.map_mode { now_ms + 1500u64 } else { 0u64 }
+    }
+    tr.capture.tab_prev = tab_now
+    if tr.capture.map_mode && (frame.is_down(kb.drop_circle) || esc_now || frame.is_down(kb.menu_back)) {
+        tr.capture.map_mode = false
+    }
+    if tr.capture.map_mode && !frame.paused_now && now_ms >= tr.capture.map_pending_until_ms {
+        tr.capture.map_mode = false
+    }
+    let map_now = tr.capture.map_mode && (frame.paused_now || now_ms < tr.capture.map_pending_until_ms)
+    tr.capture.map_active = map_now
+
+    // Per-key menu mode latching for W, A, S, D, Enter (prevents held run key from scrolling menu).
+    let mk_keys: [HostKey; 5] = [kb.move_forward, kb.move_left, kb.move_back, kb.move_right, kb.confirm_start]
+    for i in 0u64..5u64 {
+        if !frame.is_down(mk_keys[i]) {
+            tr.capture.mk_mode[i] = 0u8
+        } else if tr.capture.mk_mode[i] == 0u8 {
+            tr.capture.mk_mode[i] = if frame.paused_now && !map_now { 2u8 } else { 1u8 }
+        }
+    }
+
+    let btns: u16 = 0u16
+    if tr.capture.mk_mode[0] == 2u8 { btns = btns | CELL_PAD_CTRL_UP }
+    if tr.capture.mk_mode[1] == 2u8 { btns = btns | CELL_PAD_CTRL_LEFT }
+    if tr.capture.mk_mode[2] == 2u8 { btns = btns | CELL_PAD_CTRL_DOWN }
+    if tr.capture.mk_mode[3] == 2u8 { btns = btns | CELL_PAD_CTRL_RIGHT }
+    if tr.capture.mk_mode[4] == 2u8 { btns = btns | CELL_PAD_CTRL_CROSS }
+    if frame.paused_now && frame.is_down(kb.menu_back) { btns = btns | CELL_PAD_CTRL_CIRCLE }
+    if frame.is_down(kb.precision_up) { btns = btns | CELL_PAD_CTRL_UP }
+    if frame.paused_now && !map_now && frame.is_down(HostKey.Up) { btns = btns | CELL_PAD_CTRL_UP }
+    if frame.is_down(HostKey.Down) { btns = btns | CELL_PAD_CTRL_DOWN }
+    if frame.is_down(HostKey.Left) { btns = btns | CELL_PAD_CTRL_LEFT }
+    if frame.is_down(HostKey.Right) { btns = btns | CELL_PAD_CTRL_RIGHT }
+    if frame.is_down(kb.jump_cross) { btns = btns | CELL_PAD_CTRL_CROSS }
+    if frame.is_down(kb.drop_circle) { btns = btns | CELL_PAD_CTRL_CIRCLE }
+    if frame.is_down(kb.melee_square) { btns = btns | CELL_PAD_CTRL_SQUARE }
+    if frame.is_down(kb.interact_triangle) { btns = btns | CELL_PAD_CTRL_TRIANGLE }
+    if !tr.capture.menu_free && frame.is_down(kb.aim_l1) { btns = btns | CELL_PAD_CTRL_L1 }
+    if !tr.capture.menu_free && !tr.capture.lmb_block && frame.is_down(kb.shoot_r1) { btns = btns | CELL_PAD_CTRL_R1 }
+    if frame.is_down(kb.power_l2) { btns = btns | CELL_PAD_CTRL_L2 }
+    if frame.is_down(kb.power_r2) { btns = btns | CELL_PAD_CTRL_R2 }
+    if frame.is_down(kb.l3_action) { btns = btns | CELL_PAD_CTRL_L3 }
+    if !tr.capture.menu_free && frame.is_down(kb.r3_action) { btns = btns | CELL_PAD_CTRL_R3 }
+    if tr.capture.mk_mode[4] == 1u8 || esc_now { btns = btns | CELL_PAD_CTRL_START }
+    if tab_now { btns = btns | CELL_PAD_CTRL_SELECT }
+
+    // Left stick from WASD (walk deflection or full 127 with Shift, diagonal normalized)
+    let lx: f32 = 0.0f32
+    let ly: f32 = 0.0f32
+    if tr.capture.mk_mode[1] == 1u8 { lx = lx - 1.0f32 }
+    if tr.capture.mk_mode[3] == 1u8 { lx = lx + 1.0f32 }
+    if tr.capture.mk_mode[0] == 1u8 { ly = ly - 1.0f32 } // PS3: up = 0
+    if tr.capture.mk_mode[2] == 1u8 { ly = ly + 1.0f32 }
+
+    let keyboard_moving = lx != 0.0f32 || ly != 0.0f32
+    tr.kbm_lstick_keys_active = keyboard_moving
+    if keyboard_moving {
+        let mag = if frame.is_down(kb.run_sprint) { 127.0f32 } else { tr.config.walk_deflection }
+        let norm = if lx != 0.0f32 && ly != 0.0f32 { 0.70710678f32 } else { 1.0f32 }
+        lx = lx * mag * norm
+        ly = ly * mag * norm
+    }
+
+    // Mouse capture state
+    let alt_held = frame.is_down(HostKey.Alt)
+    let can_capture = !alt_held && !tr.capture.menu_free && !frame.settings_menu_open && !frame.native_dialog_open
+    tr.capture.captured = can_capture
+
+    let dx_f = frame.mouse_dx.to_f32()
+    let dy_raw = frame.mouse_dy.to_f32()
+    let dy_f = if tr.config.invert_y { -dy_raw } else { dy_raw }
+    let sm = tr.config.mouse_smoothing
+    let clamped_sm = if sm < 0.0f32 { 0.0f32 } else if sm > 0.99f32 { 0.99f32 } else { sm }
+
+    if can_capture {
+        // Always update smoothed stick-byte filter for titles/modes reading button[4..5],
+        // and also accumulate raw deltas for direct mouse look injection.
+        tr.smooth_mx = tr.smooth_mx * clamped_sm + dx_f * tr.config.mouse_sens
+        tr.smooth_my = tr.smooth_my * clamped_sm + dy_f * tr.config.mouse_sens
+        if tr.config.mouse_direct && !map_now {
+            tr.raw_acc_dx = tr.raw_acc_dx + frame.mouse_dx
+            tr.raw_acc_dy = tr.raw_acc_dy + frame.mouse_dy
+        }
+        if frame.mouse_dx != 0i32 || frame.mouse_dy != 0i32 {
+            tr.mouse_active_ms = now_ms
+        }
+    } else {
+        tr.smooth_mx = 0.0f32
+        tr.smooth_my = 0.0f32
+    }
+
+    let curved_x = apply_response_curve(tr.smooth_mx, tr.config.mouse_curve_exp)
+    let curved_y = apply_response_curve(tr.smooth_my, tr.config.mouse_curve_exp)
+    let rx = apply_deadzone_offset(curved_x, tr.config.mouse_deadzone)
+    let ry = apply_deadzone_offset(curved_y, tr.config.mouse_deadzone)
+    let mouse_motion = rx != 0.0f32 || ry != 0.0f32
+
+    if map_now && frame.wheel_delta != 0i32 {
+        tr.capture.map_zoom = if frame.wheel_delta > 0i32 { -127.0f32 } else { 127.0f32 }
+        tr.capture.map_zoom_until_ms = now_ms + 100u64
+    }
+    if !map_now || now_ms >= tr.capture.map_zoom_until_ms {
+        tr.capture.map_zoom = 0.0f32
+    }
+    if map_now {
+        if mouse_motion {
+            lx = rx
+            ly = ry
+        }
+        rx = 0.0f32
+        ry = tr.capture.map_zoom
+    }
+
+    let map_panning = map_now && mouse_motion
+    let moving = keyboard_moving || map_panning
+    let looking = (!map_now && mouse_motion) || (map_now && ry != 0.0f32)
+
+    // Dynamic active-device switching (ignore tiny mouse jitter <= threshold)
+    let am_x = if frame.mouse_dx < 0i32 { -frame.mouse_dx } else { frame.mouse_dx }
+    let am_y = if frame.mouse_dy < 0i32 { -frame.mouse_dy } else { frame.mouse_dy }
+    let clicks = lmb_now || frame.is_down(HostKey.MouseRight) || frame.is_down(HostKey.MouseMiddle)
+    if btns != 0u16 || moving || (am_x + am_y) > tr.config.device_jitter_threshold || clicks {
+        tr.note_device(ActiveInputDevice.KeyboardMouse)
+    } else if (tr.active_device is .Unknown) && !merge {
+        tr.note_device(ActiveInputDevice.KeyboardMouse)
+    }
+
+    if merge {
+        hs.buttons = hs.buttons | btns
+        if moving {
+            hs.analog_lx = pad_axis_from_float(lx)
+            hs.analog_ly = pad_axis_from_float(ly)
+        }
+        if looking {
+            hs.analog_rx = pad_axis_from_float(rx)
+            hs.analog_ry = pad_axis_from_float(ry)
+        }
+        if (btns & CELL_PAD_CTRL_L2) != 0u16 { hs.trigger_l2 = 255u8 }
+        if (btns & CELL_PAD_CTRL_R2) != 0u16 { hs.trigger_r2 = 255u8 }
+    } else {
+        hs.connected = true
+        hs.buttons = btns
+        hs.analog_lx = pad_axis_from_float(lx)
+        hs.analog_ly = pad_axis_from_float(ly)
+        hs.analog_rx = pad_axis_from_float(rx)
+        hs.analog_ry = pad_axis_from_float(ry)
+        hs.trigger_l2 = if (btns & CELL_PAD_CTRL_L2) != 0u16 { 255u8 } else { 0u8 }
+        hs.trigger_r2 = if (btns & CELL_PAD_CTRL_R2) != 0u16 { 255u8 } else { 0u8 }
+    }
+    hs.sync_digital_pressures()
+    hs
+}
+
+@overflow(wrap)
+priv fn KbmTranslator.translate_legacy(tr: KbmTranslator, frame: KbmInputFrame, merge: bool, base: PadHostState) -> PadHostState {
+    let hs = if merge { base } else { PadHostState.neutral(true) }
+    let btns: u16 = 0u16
+    if frame.is_down(HostKey.Up) { btns = btns | CELL_PAD_CTRL_UP }
+    if frame.is_down(HostKey.Down) { btns = btns | CELL_PAD_CTRL_DOWN }
+    if frame.is_down(HostKey.Left) { btns = btns | CELL_PAD_CTRL_LEFT }
+    if frame.is_down(HostKey.Right) { btns = btns | CELL_PAD_CTRL_RIGHT }
+    if frame.is_down(HostKey.Z) { btns = btns | CELL_PAD_CTRL_CROSS }
+    if frame.is_down(HostKey.X) { btns = btns | CELL_PAD_CTRL_CIRCLE }
+    if frame.is_down(HostKey.A) { btns = btns | CELL_PAD_CTRL_SQUARE }
+    if frame.is_down(HostKey.S) { btns = btns | CELL_PAD_CTRL_TRIANGLE }
+    if frame.is_down(HostKey.Q) { btns = btns | CELL_PAD_CTRL_L1 }
+    if frame.is_down(HostKey.W) { btns = btns | CELL_PAD_CTRL_R1 }
+    if frame.is_down(HostKey.Key1) { btns = btns | CELL_PAD_CTRL_L2 }
+    if frame.is_down(HostKey.Key2) { btns = btns | CELL_PAD_CTRL_R2 }
+    if frame.is_down(HostKey.Enter) { btns = btns | CELL_PAD_CTRL_START }
+    if frame.is_down(HostKey.Tab) { btns = btns | CELL_PAD_CTRL_SELECT }
+
+    if merge {
+        hs.buttons = hs.buttons | btns
+        return hs
+    }
+    hs.connected = true
+    hs.buttons = btns
+    hs.analog_lx = if (btns & CELL_PAD_CTRL_LEFT) != 0u16 { 0u8 } else if (btns & CELL_PAD_CTRL_RIGHT) != 0u16 { 255u8 } else { 128u8 }
+    hs.analog_ly = if (btns & CELL_PAD_CTRL_UP) != 0u16 { 0u8 } else if (btns & CELL_PAD_CTRL_DOWN) != 0u16 { 255u8 } else { 128u8 }
+    hs.analog_rx = 128u8
+    hs.analog_ry = 128u8
+    hs.trigger_l2 = if (btns & CELL_PAD_CTRL_L2) != 0u16 { 255u8 } else { 0u8 }
+    hs.trigger_r2 = if (btns & CELL_PAD_CTRL_R2) != 0u16 { 255u8 } else { 0u8 }
+    hs.sync_digital_pressures()
+    hs
+}
+
+// v151/v152 direct velocity-based mouse look with sqrt pre-compensation for v*|v| getter.
+pub fn KbmTranslator.consume_direct_mouse(mut tr: KbmTranslator, dt_sec: f32, now_ms: u64) -> DirectMouseOutput {
+    let dx = tr.raw_acc_dx
+    let dy = tr.raw_acc_dy
+    tr.raw_acc_dx = 0i32
+    tr.raw_acc_dy = 0i32
+    if !tr.config.enabled || !tr.config.mouse_direct || tr.capture.map_active || !tr.capture.captured {
+        return DirectMouseOutput { active: false, x: 0.0f32, y: 0.0f32, mag: 0.0f32 }
+    }
+    if dx == 0i32 && dy == 0i32 {
+        return DirectMouseOutput { active: false, x: 0.0f32, y: 0.0f32, mag: 0.0f32 }
+    }
+    let dt = if dt_sec < 0.004f32 { 0.004f32 } else if dt_sec > 0.1f32 { 0.1f32 } else { dt_sec }
+    let spd = if tr.config.mouse_speed < 10.0f32 { 10.0f32 } else { tr.config.mouse_speed }
+    let cap = if tr.config.mouse_max < 1.0f32 { 1.0f32 } else { tr.config.mouse_max }
+
+    let x = (dx.to_f32() / dt) / spd
+    let y = -(dy.to_f32() / dt) / spd // mouse up -> stick up (+)
+    if tr.config.invert_y {
+        y = -y
+    }
+    let m = std.f32.sqrt(x * x + y * y)
+    if m > cap {
+        let scale = cap / m
+        x = x * scale
+        y = y * scale
+        m = cap
+    }
+    tr.mouse_active_ms = now_ms
+    if tr.config.mouse_linear_precomp {
+        let sx = if x >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy = if y >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        x = sx * std.f32.sqrt(std.f32.abs(x))
+        y = sy * std.f32.sqrt(std.f32.abs(y))
+        m = std.f32.sqrt(m)
+    }
+    DirectMouseOutput { active: true, x, y, mag: m }
+}
+
+@overflow(wrap)
+pub fn KbmTranslator.note_rstick_read(mut tr: KbmTranslator, site: u32, which: u32, kind: u32) {
+    if which == 0u32 { return }
+    tr.rs_reads = tr.rs_reads + 1u64
+    if site == 0x73FECu32 {
+        tr.rs_reads_3rd_cam = tr.rs_reads_3rd_cam + 1u64
+    } else {
+        tr.rs_reads_kind_cam = tr.rs_reads_kind_cam + 1u64
+        let kidx = if kind < 7u32 { kind.to_u64() } else { 7u64 }
+        tr.rs_reads_by_kind[kidx] = tr.rs_reads_by_kind[kidx] + 1u64
+    }
+}
+
+// v236: drive left-stick floats when no camera reads the right stick (e.g. Sasha struggle).
+@overflow(wrap)
+pub fn KbmTranslator.update_lstick_fallback(mut tr: KbmTranslator, mut vm: ps3_vm.GuestVm, ctrl_ea: u32, dx: i32, dy: i32, dt_sec: f32, now_ms: u64, paused: bool) {
+    if !tr.config.mouse_lstick_enabled || ctrl_ea == 0u32 { return }
+    let need = if tr.config.mouse_lstick_frames < 2u32 { 2u32 } else { tr.config.mouse_lstick_frames }
+    let reads = tr.rs_reads.to_i64()
+    if tr.lstick_judge_reads >= 0i64 && reads != tr.lstick_judge_reads {
+        tr.lstick_active = false
+        tr.lstick_unread_frames = 0u32
+        tr.lstick_judge_reads = -1i64
+    }
+    if paused || !tr.capture.captured {
+        tr.lstick_active = false
+        tr.lstick_unread_frames = 0u32
+        tr.lstick_judge_reads = -1i64
+        tr.lstick_x = 0.0f32
+        tr.lstick_y = 0.0f32
+        return
+    }
+    let dt = if dt_sec < 0.004f32 { 0.004f32 } else if dt_sec > 0.1f32 { 0.1f32 } else { dt_sec }
+    let spd = if tr.config.mouse_speed < 10.0f32 { 10.0f32 } else { tr.config.mouse_speed }
+    let gain = if tr.config.mouse_lstick_gain <= 0.0f32 { 1.0f32 } else { tr.config.mouse_lstick_gain }
+    let tx = 0.0f32
+    let ty = 0.0f32
+    if dx != 0i32 || dy != 0i32 {
+        tr.lstick_last_move_ms = now_ms
+        tx = (dx.to_f32() / dt) / spd
+        ty = -(dy.to_f32() / dt) / spd
+        if tr.lstick_judge_reads >= 0i64 && !tr.lstick_active {
+            tr.lstick_unread_frames = tr.lstick_unread_frames + 1u32
+            if tr.lstick_unread_frames >= need {
+                tr.lstick_active = true
+                tr.lstick_x = 0.0f32
+                tr.lstick_y = 0.0f32
+            }
+        }
+        let tmag = std.f32.sqrt(tx * tx + ty * ty)
+        tr.lstick_judge_reads = if tmag >= 0.25f32 { reads } else { -1i64 }
+        if tr.lstick_judge_reads < 0i64 && !tr.lstick_active {
+            tr.lstick_unread_frames = 0u32
+        }
+    } else if tr.lstick_active && now_ms >= tr.lstick_last_move_ms && (now_ms - tr.lstick_last_move_ms) > 2000u64 {
+        tr.lstick_active = false
+        tr.lstick_unread_frames = 0u32
+        tr.lstick_judge_reads = -1i64
+    }
+    if !tr.lstick_active { return }
+    tr.lstick_x = tr.lstick_x * 0.35f32 + tx * gain * 0.65f32
+    tr.lstick_y = tr.lstick_y * 0.35f32 + ty * gain * 0.65f32
+    let m = std.f32.sqrt(tr.lstick_x * tr.lstick_x + tr.lstick_y * tr.lstick_y)
+    if m > 1.0f32 {
+        tr.lstick_x = tr.lstick_x / m
+        tr.lstick_y = tr.lstick_y / m
+        m = 1.0f32
+    }
+    if m < 0.002f32 {
+        tr.lstick_x = 0.0f32
+        tr.lstick_y = 0.0f32
+        return
+    }
+    if tr.kbm_lstick_keys_active { return }
+    if vm.read_f32(ctrl_ea + CTRL_OFF_LSTICK_MAG) > 0.2f32 { return }
+    vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_X, tr.lstick_x)
+    vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_Y, tr.lstick_y)
+    vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_MAG, m)
+    vm.write_f32(ctrl_ea + CTRL_OFF_LSTICK_MAG2, m)
+}
+
+@overflow(wrap)
+pub fn KbmTranslator.inject_mouse_to_guest(mut tr: KbmTranslator, mut vm: ps3_vm.GuestVm, ctrl_ea: u32, dt_sec: f32, now_ms: u64, paused: bool) -> bool {
+    if !tr.config.enabled || !tr.config.mouse_direct || ctrl_ea == 0u32 {
+        return false
+    }
+    if vm.read_u32(ctrl_ea + CTRL_OFF_PORT) != 0u32 {
+        return false
+    }
+    let dx = tr.raw_acc_dx
+    let dy = tr.raw_acc_dy
+    if tr.capture.map_active {
+        tr.raw_acc_dx = 0i32
+        tr.raw_acc_dy = 0i32
+        return false
+    }
+    tr.update_lstick_fallback(mut vm, ctrl_ea, dx, dy, dt_sec, now_ms, paused)
+    let out = tr.consume_direct_mouse(dt_sec, now_ms)
+    if !out.active {
+        return false
+    }
+    vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_X, out.x)
+    vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_Y, out.y)
+    vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_MAG, out.mag)
+    vm.write_f32(ctrl_ea + CTRL_OFF_RSTICK_MAG2, out.mag)
+    true
+}
+
+pub fn KbmTranslator.mouse_raw_turn_active(tr: KbmTranslator, now_ms: u64) -> bool {
+    if !tr.config.mouse_raw_turn || !tr.capture.captured || !tr.config.enabled || !tr.config.mouse_direct {
+        return false
+    }
+    if now_ms < tr.mouse_active_ms { return false }
+    (now_ms - tr.mouse_active_ms) < 400u64
+}
+
+@overflow(wrap)
+pub fn KbmTranslator.clear_cam_spring(tr: KbmTranslator, mut vm: ps3_vm.GuestVm, cam_ea: u32, now_ms: u64) -> bool {
+    if !tr.config.mouse_nospring || cam_ea == 0u32 || !tr.config.enabled || !tr.config.mouse_direct {
+        return false
+    }
+    if now_ms < tr.mouse_active_ms || (now_ms - tr.mouse_active_ms) > 120u64 {
+        return false
+    }
+    for i in 0u32..12u32 {
+        vm.write_u32(cam_ea + CAM_OFF_SPRING_BASE + i * 4u32, 0u32)
+    }
+    true
+}

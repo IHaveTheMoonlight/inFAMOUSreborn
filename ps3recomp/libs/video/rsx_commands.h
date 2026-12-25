@@ -395,6 +395,7 @@ typedef struct rsx_state {
     int depth_dirty;
     int stencil_dirty;
     int texture_dirty;
+    u32 texture_dirty_mask;
     int vertex_dirty;
 } rsx_state;
 
@@ -410,6 +411,10 @@ void rsx_state_init(rsx_state* state);
  * data:   32-bit value to write
  * Returns 0 on success, -1 if method is unrecognized. */
 int rsx_process_method(rsx_state* state, u32 method, u32 data);
+
+/* Fast-path helpers called directly from cellGcmSys.c's FIFO walker. */
+void rsx_draw_index_run(rsx_state* state, u32 first, u32 count);
+void rsx_begin_draw_fast(rsx_state* state, u32 data);
 
 /* Process a command buffer segment.
  * buf:  pointer to command buffer data (host memory)

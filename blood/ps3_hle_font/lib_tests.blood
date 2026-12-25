@@ -1,0 +1,762 @@
+namespace ps3_hle_font
+
+// ============================================================================
+// Comprehensive Tests for ps3_hle_font
+// Covers: cellFont, cellFontFT, cellFreeType, GuestVm BE marshalling,
+//         pure-Blood TTF parser & quadratic Bezier AA rasterizer,
+//         built-in 8x16 bitmap font, cellL10n codecs (incl. Shift-JIS),
+//         KBM glyph drawing, DXT5/BC3 compression, IFKBMIC1/IFKBMIC2/IFUIFNT1.
+// ============================================================================
+
+priv fn push_i16_be(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u16_be(v.to_i16().to_u16())
+}
+
+// Build a minimal, valid, spec-compliant TrueType font in memory:
+//   unitsPerEm = 1000, ascent = 800, descent = -200, lineGap = 100
+//   cmap format 4 mapping: 'A' (0x41) -> 1, 'O' (0x4F) -> 2, 'B' (0x42) -> 3
+//   glyf:
+//     gid 0: empty (.notdef)
+//     gid 1 ('A'): solid rectangle [100,0]..[600,700] (advance 700, lsb 100)
+//     gid 2 ('O'): outer rounded diamond with quadratic curves (CW) + inner
+//                  square hole (CCW) to test curve flattening & nonzero winding
+//     gid 3 ('B'): compound glyph referencing gid 1 scaled 0.5 and shifted (50, 100)
+//   kern format 0: ('A', 'O') -> -80
+@overflow(wrap)
+priv fn build_synthetic_ttf() -> Vec<u8> {
+    // --- head (54 bytes) ---
+    let head = std.bytes.Bytes.zeroed(54u64)
+    head.put_u32_be(0u64, 0x00010000u32)  // major/minor version
+    head.put_u32_be(12u64, 0x5F0F3CF5u32) // magicNumber
+    head.put_u16_be(18u64, 1000u16)       // unitsPerEm
+    head.put_u16_be(36u64, 0u16)          // xMin
+    head.put_u16_be(38u64, 0u16)          // yMin
+    head.put_u16_be(40u64, 700u16)        // xMax
+    head.put_u16_be(42u64, 700u16)        // yMax
+    head.put_u16_be(50u64, 0u16)          // indexToLocFormat = 0 (short u16*2)
+
+    // --- hhea (36 bytes) ---
+    let hhea = std.bytes.Bytes.zeroed(36u64)
+    hhea.put_u32_be(0u64, 0x00010000u32)
+    hhea.put_u16_be(4u64, 800u16)         // ascent = 800
+    hhea.put_u16_be(6u64, (-200i16).to_u16()) // descent = -200
+    hhea.put_u16_be(8u64, 100u16)         // lineGap = 100
+    hhea.put_u16_be(34u64, 4u16)          // numberOfHMetrics = 4
+
+    // --- maxp (6 bytes v0.5 minimal) ---
+    let maxp = std.bytes.Bytes.new()
+    maxp.push_u32_be(0x00005000u32)
+    maxp.push_u16_be(4u16)                // numGlyphs = 4
+
+    // --- hmtx (4 * 4 = 16 bytes) ---
+    let hmtx = std.bytes.Bytes.new()
+    hmtx.push_u16_be(500u16); push_i16_be(mut hmtx, 0i32)   // gid 0
+    hmtx.push_u16_be(700u16); push_i16_be(mut hmtx, 100i32) // gid 1 'A'
+    hmtx.push_u16_be(750u16); push_i16_be(mut hmtx, 50i32)  // gid 2 'O'
+    hmtx.push_u16_be(650u16); push_i16_be(mut hmtx, 50i32)  // gid 3 'B'
+
+    // --- cmap (format 4, 3 segments + 0xFFFF sentinel) ---
+    let sub4 = std.bytes.Bytes.new()
+    let seg_count: u16 = 4u16
+    let seg_x2: u16 = seg_count * 2u16
+    sub4.push_u16_be(4u16)                 // format
+    sub4.push_u16_be(16u16 + seg_x2 * 4u16)// length
+    sub4.push_u16_be(0u16)                 // language
+    sub4.push_u16_be(seg_x2)               // segCountX2
+    sub4.push_u16_be(8u16)                 // searchRange
+    sub4.push_u16_be(2u16)                 // entrySelector
+    sub4.push_u16_be(0u16)                 // rangeShift
+    // endCode: 'A'(0x41), 'B'(0x42), 'O'(0x4F), 0xFFFF
+    sub4.push_u16_be(0x41u16)
+    sub4.push_u16_be(0x42u16)
+    sub4.push_u16_be(0x4Fu16)
+    sub4.push_u16_be(0xFFFFu16)
+    sub4.push_u16_be(0u16)                 // reservedPad
+    // startCode
+    sub4.push_u16_be(0x41u16)
+    sub4.push_u16_be(0x42u16)
+    sub4.push_u16_be(0x4Fu16)
+    sub4.push_u16_be(0xFFFFu16)
+    // idDelta: 'A'->1 (-0x40), 'B'->3 (-0x3F), 'O'->2 (-0x4D), 0xFFFF->0 (+1)
+    sub4.push_u16_be((1i32 - 0x41i32).to_i16().to_u16())
+    sub4.push_u16_be((3i32 - 0x42i32).to_i16().to_u16())
+    sub4.push_u16_be((2i32 - 0x4Fi32).to_i16().to_u16())
+    sub4.push_u16_be(1u16)
+    // idRangeOffset (all 0)
+    sub4.push_u16_be(0u16)
+    sub4.push_u16_be(0u16)
+    sub4.push_u16_be(0u16)
+    sub4.push_u16_be(0u16)
+
+    let cmap = std.bytes.Bytes.new()
+    cmap.push_u16_be(0u16)                 // version
+    cmap.push_u16_be(1u16)                 // numTables
+    cmap.push_u16_be(3u16)                 // platformID = Windows
+    cmap.push_u16_be(1u16)                 // encodingID = Unicode BMP
+    cmap.push_u32_be(12u32)                // offset
+    cmap.push_bytes(sub4.view_of())
+
+    // --- glyf ---
+    let glyf = std.bytes.Bytes.new()
+    let off0: u64 = glyf.len()
+    // gid 0: empty
+    let off1: u64 = glyf.len()
+    // gid 1 ('A'): solid square [100,0]->[100,700]->[600,700]->[600,0] (CW)
+    push_i16_be(mut glyf, 1i32)            // numContours = 1
+    push_i16_be(mut glyf, 100i32); push_i16_be(mut glyf, 0i32)
+    push_i16_be(mut glyf, 600i32); push_i16_be(mut glyf, 700i32)
+    glyf.push_u16_be(3u16)                 // endPtsOfContours[0] = 3 (4 pts)
+    glyf.push_u16_be(0u16)                 // instructionLength = 0
+    // flags: all on-curve (0x01), long 16-bit deltas (no short/same flags)
+    glyf.push_byte(0x01u8); glyf.push_byte(0x01u8); glyf.push_byte(0x01u8); glyf.push_byte(0x01u8)
+    // x deltas: +100, 0, +500, 0
+    push_i16_be(mut glyf, 100i32); push_i16_be(mut glyf, 0i32)
+    push_i16_be(mut glyf, 500i32); push_i16_be(mut glyf, 0i32)
+    // y deltas: 0, +700, 0, -700
+    push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, 700i32)
+    push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, -700i32)
+    if (glyf.len() & 1u64) != 0u64 { glyf.push_byte(0u8) }
+
+    let off2: u64 = glyf.len()
+    // gid 2 ('O'): 2 contours
+    //   contour 0 (outer CW rounded shape with 4 off-curve corners + 4 on-curve midpoints = 8 pts):
+    //     pts: (350,700) on, (650,700) off, (650,350) on, (650,0) off,
+    //          (350,0) on, (50,0) off, (50,350) on, (50,700) off
+    //   contour 1 (inner CCW hole square = 4 pts):
+    //     pts: (250,200), (450,200), (450,500), (250,500)
+    push_i16_be(mut glyf, 2i32)            // numContours = 2
+    push_i16_be(mut glyf, 50i32); push_i16_be(mut glyf, 0i32)
+    push_i16_be(mut glyf, 650i32); push_i16_be(mut glyf, 700i32)
+    glyf.push_u16_be(7u16)                 // contour 0 end = 7
+    glyf.push_u16_be(11u16)                // contour 1 end = 11
+    glyf.push_u16_be(0u16)                 // instructionLength = 0
+    // flags
+    glyf.push_byte(0x01u8); glyf.push_byte(0x00u8); glyf.push_byte(0x01u8); glyf.push_byte(0x00u8)
+    glyf.push_byte(0x01u8); glyf.push_byte(0x00u8); glyf.push_byte(0x01u8); glyf.push_byte(0x00u8)
+    glyf.push_byte(0x01u8); glyf.push_byte(0x01u8); glyf.push_byte(0x01u8); glyf.push_byte(0x01u8)
+    // x coords: 350, 650, 650, 650, 350, 50, 50, 50, 250, 450, 450, 250
+    push_i16_be(mut glyf, 350i32); push_i16_be(mut glyf, 300i32); push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, 0i32)
+    push_i16_be(mut glyf, -300i32); push_i16_be(mut glyf, -300i32); push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, 0i32)
+    push_i16_be(mut glyf, 200i32); push_i16_be(mut glyf, 200i32); push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, -200i32)
+    // y coords: 700, 700, 350, 0, 0, 0, 350, 700, 200, 200, 500, 500
+    push_i16_be(mut glyf, 700i32); push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, -350i32); push_i16_be(mut glyf, -350i32)
+    push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, 350i32); push_i16_be(mut glyf, 350i32)
+    push_i16_be(mut glyf, -500i32); push_i16_be(mut glyf, 0i32); push_i16_be(mut glyf, 300i32); push_i16_be(mut glyf, 0i32)
+    if (glyf.len() & 1u64) != 0u64 { glyf.push_byte(0u8) }
+
+    let off3: u64 = glyf.len()
+    // gid 3 ('B'): compound glyph referencing gid 1, XY args (50, 100), scale = 0.5 (8192 in F2Dot14)
+    push_i16_be(mut glyf, -1i32)           // numContours = -1 (compound)
+    push_i16_be(mut glyf, 100i32); push_i16_be(mut glyf, 100i32)
+    push_i16_be(mut glyf, 350i32); push_i16_be(mut glyf, 450i32)
+    glyf.push_u16_be(0x000Bu16)            // ARG_1_AND_2_ARE_WORDS | ARGS_ARE_XY_VALUES | WE_HAVE_A_SCALE
+    glyf.push_u16_be(1u16)                 // glyphIndex = 1
+    push_i16_be(mut glyf, 50i32)           // dx = 50
+    push_i16_be(mut glyf, 100i32)          // dy = 100
+    push_i16_be(mut glyf, 8192i32)         // scale = 0.5
+    if (glyf.len() & 1u64) != 0u64 { glyf.push_byte(0u8) }
+    let off4: u64 = glyf.len()
+
+    // --- loca (5 * 2 = 10 bytes, short format = offset / 2) ---
+    let loca = std.bytes.Bytes.new()
+    loca.push_u16_be((off0 / 2u64).to_u16())
+    loca.push_u16_be((off1 / 2u64).to_u16())
+    loca.push_u16_be((off2 / 2u64).to_u16())
+    loca.push_u16_be((off3 / 2u64).to_u16())
+    loca.push_u16_be((off4 / 2u64).to_u16())
+
+    // --- kern (format 0, 1 pair: ('A'=1, 'O'=2) -> -80) ---
+    let kern = std.bytes.Bytes.new()
+    kern.push_u16_be(0u16)                 // version
+    kern.push_u16_be(1u16)                 // nTables
+    kern.push_u16_be(0u16)                 // subtable version
+    kern.push_u16_be(20u16)                // length
+    kern.push_u16_be(0x0001u16)            // coverage (format 0, horizontal)
+    kern.push_u16_be(1u16)                 // nPairs
+    kern.push_u16_be(6u16)                 // searchRange
+    kern.push_u16_be(0u16)                 // entrySelector
+    kern.push_u16_be(0u16)                 // rangeShift
+    kern.push_u16_be(1u16)                 // left gid = 1
+    kern.push_u16_be(2u16)                 // right gid = 2
+    push_i16_be(mut kern, -80i32)          // kern value = -80
+
+    // Assemble SFNT (8 tables)
+    let out = std.bytes.Bytes.new()
+    let num_tables: u64 = 8u64
+    let dir_end = 12u64 + num_tables * 16u64
+    out.push_u32_be(0x00010000u32)         // sfntVersion
+    out.push_u16_be(num_tables.to_u16())
+    out.push_u16_be(128u16)                // searchRange
+    out.push_u16_be(3u16)                  // entrySelector
+    out.push_u16_be(0u16)                  // rangeShift
+
+    let cursor = dir_end
+    // Reserve table directory
+    for _i in 0u64..(num_tables * 16u64) {
+        out.push_byte(0u8)
+    }
+
+    let c_head = cursor; out.push_bytes(head.view_of()); cursor = out.len()
+    let c_hhea = cursor; out.push_bytes(hhea.view_of()); cursor = out.len()
+    let c_hmtx = cursor; out.push_bytes(hmtx.view_of()); cursor = out.len()
+    let c_maxp = cursor; out.push_bytes(maxp.view_of()); cursor = out.len()
+    let c_cmap = cursor; out.push_bytes(cmap.view_of()); cursor = out.len()
+    let c_loca = cursor; out.push_bytes(loca.view_of()); cursor = out.len()
+    let c_glyf = cursor; out.push_bytes(glyf.view_of()); cursor = out.len()
+    let c_kern = cursor; out.push_bytes(kern.view_of()); cursor = out.len()
+
+    let tags: [[u8; 4]; 8] = [
+        [0x63u8, 0x6Du8, 0x61u8, 0x70u8], // cmap
+        [0x67u8, 0x6Cu8, 0x79u8, 0x66u8], // glyf
+        [0x68u8, 0x65u8, 0x61u8, 0x64u8], // head
+        [0x68u8, 0x68u8, 0x65u8, 0x61u8], // hhea
+        [0x68u8, 0x6Du8, 0x74u8, 0x78u8], // hmtx
+        [0x6Bu8, 0x65u8, 0x72u8, 0x6Eu8], // kern
+        [0x6Cu8, 0x6Fu8, 0x63u8, 0x61u8], // loca
+        [0x6Du8, 0x61u8, 0x78u8, 0x70u8], // maxp
+    ]
+    let offs: [u64; 8] = [c_cmap, c_glyf, c_head, c_hhea, c_hmtx, c_kern, c_loca, c_maxp]
+    let lens: [u64; 8] = [cmap.len(), glyf.len(), head.len(), hhea.len(), hmtx.len(), kern.len(), loca.len(), maxp.len()]
+
+    for i in 0u64..8u64 {
+        let rec = 12u64 + i * 16u64
+        out.set(rec, tags[i][0])
+        out.set(rec + 1u64, tags[i][1])
+        out.set(rec + 2u64, tags[i][2])
+        out.set(rec + 3u64, tags[i][3])
+        out.put_u32_be(rec + 4u64, 0u32)
+        out.put_u32_be(rec + 8u64, offs[i].to_u32())
+        out.put_u32_be(rec + 12u64, lens[i].to_u32())
+    }
+    out.into_vec()
+}
+
+priv fn count_nonzero(buf: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..buf.len() {
+        if buf[i] > 0u8 { n = n + 1u64 }
+    }
+    n
+}
+
+priv fn count_antialiased(buf: [u8]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..buf.len() {
+        if buf[i] > 0u8 && buf[i] < 255u8 { n = n + 1u64 }
+    }
+    n
+}
+
+test "builtin 8x16 bitmap font covers ASCII and arrows" {
+    assert bitmap_has_glyph(0x20u32)
+    assert bitmap_has_glyph(0x41u32)
+    assert bitmap_has_glyph(0x7Eu32)
+    assert bitmap_has_glyph(0x2190u32)
+    assert bitmap_has_glyph(0x2191u32)
+    assert bitmap_has_glyph(0x2192u32)
+    assert bitmap_has_glyph(0x2193u32)
+    assert !bitmap_has_glyph(0x10u32)
+
+    let bmp = bitmap_render_scaled(0x41u32, 18i32, 32i32, 0.0f32, 0.0f32)
+    assert bmp.len() == 18u64 * 32u64
+    assert count_nonzero(bmp.view_of()) > 50u64
+    assert count_antialiased(bmp.view_of()) > 0u64
+
+    let (tw, th) = bitmap_measure_text("SPACE", 24i32)
+    assert tw > 40i32
+    assert th == 24i32
+}
+
+test "ttf parser decodes cmap, metrics, kern, curves, holes, and compound glyphs" {
+    let raw = build_synthetic_ttf()
+    let .Some(ttf) = TtfFont.parse(raw.view_of(), 0u32) else {
+        assert false
+        return
+    }
+    assert ttf.units_per_em == 1000i32
+    assert ttf.ascent == 800i32
+    assert ttf.descent == -200i32
+    assert ttf.line_gap == 100i32
+    assert ttf.find_glyph_index(0x41u32) == 1u32
+    assert ttf.find_glyph_index(0x4Fu32) == 2u32
+    assert ttf.find_glyph_index(0x42u32) == 3u32
+    assert ttf.find_glyph_index(0x5Au32) == 0u32
+
+    let hm = ttf.get_glyph_hmetrics(1u32)
+    assert hm.advance_width == 700i32
+    assert hm.left_side_bearing == 100i32
+    assert ttf.get_glyph_kern_advance(1u32, 2u32) == -80i32
+    assert ttf.get_glyph_kern_advance(2u32, 1u32) == 0i32
+
+    let scale = ttf.scale_for_pixel_height(32.0f32)
+    // Solid square 'A'
+    let bmp_a = ttf.rasterize_glyph(1u32, scale, scale, 0.0f32, 0.0f32)
+    assert bmp_a.width > 10i32
+    assert bmp_a.height > 15i32
+    let mid_a = (bmp_a.height / 2i32).to_u64() * bmp_a.width.to_u64() + (bmp_a.width / 2i32).to_u64()
+    assert bmp_a.pixels[mid_a] == 255u8
+
+    // Curved glyph 'O' with counter-wound inner hole
+    let shape_o = ttf.get_glyph_shape(2u32)
+    let has_curve = false
+    for i in 0u64..shape_o.len() {
+        if shape_o[i].kind == TTF_VCURVE { has_curve = true }
+    }
+    assert has_curve
+
+    let bmp_o = ttf.rasterize_glyph(2u32, scale, scale, 0.0f32, 0.0f32)
+    assert bmp_o.width > 15i32
+    assert bmp_o.height > 15i32
+    assert count_antialiased(bmp_o.pixels.view_of()) > 0u64
+    let center_o = (bmp_o.height / 2i32).to_u64() * bmp_o.width.to_u64() + (bmp_o.width / 2i32).to_u64()
+    assert bmp_o.pixels[center_o] == 0u8 // hollow center proves nonzero winding rule!
+    let rim_o = (bmp_o.height / 2i32).to_u64() * bmp_o.width.to_u64() + 2u64
+    assert bmp_o.pixels[rim_o] > 100u8   // solid outer ring
+
+    // Compound glyph 'B'
+    let bmp_b = ttf.rasterize_glyph(3u32, scale, scale, 0.0f32, 0.0f32)
+    assert count_nonzero(bmp_b.pixels.view_of()) > 10u64
+
+    // Bold weight increases coverage, slant shifts upper edge horizontally
+    let bmp_a_bold = ttf.rasterize_glyph(1u32, scale, scale, 0.0f32, 0.8f32)
+    assert bmp_a_bold.pixels.len() == bmp_a.pixels.len()
+    let bmp_a_slant = ttf.rasterize_glyph(1u32, scale, scale, 0.35f32, 0.0f32)
+    assert bmp_a_slant.width > bmp_a.width
+}
+
+test "cellFont guest VM lifecycle, fallback bitmap rendering, and BE metrics" {
+    let rt = CellFontRuntime.new()
+    let vm = ps3_vm.GuestVm.new()
+    let lib_ea = vm.alloc_main(16u32, 16u32)
+    let font_ea = vm.alloc_main(32u32, 16u32)
+    let ftype_ea = vm.alloc_main(16u32, 16u32)
+    let layout_ea = vm.alloc_main(32u32, 16u32)
+    let metrics_ea = vm.alloc_main(64u32, 16u32)
+    let image_ea = vm.alloc_main(32u32, 16u32)
+    let surf_ea = vm.alloc_main(32u32, 16u32)
+    let fb_ea = vm.alloc_main(64u32 * 64u32, 64u32)
+    let rnd_ea = vm.alloc_main(16u32, 16u32)
+
+    assert rt.cell_font_init(0u32) == ps3_core.CELL_OK
+    assert rt.cell_font_init(0u32) == CELL_FONT_ERROR_ALREADY_INITIALIZED
+    assert rt.cell_font_init_library_freetype_with_revision(0x10000u32, 0u32, mut vm, lib_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(lib_ea) == 1u32
+
+    vm.write_u32(ftype_ea, CELL_FONT_TYPE_RODIN_SANS_SERIF_LATIN)
+    assert rt.cell_font_open_fontset(mut vm, 1u32, ftype_ea, font_ea) == ps3_core.CELL_OK
+    assert rt.cell_font_set_scale_pixel(mut vm, font_ea, 24.0f32, 24.0f32) == ps3_core.CELL_OK
+    assert vm.read_f32(font_ea + FONT_O_SCALEX) == 24.0f32
+    assert vm.read_f32(font_ea + FONT_O_SCALEY) == 24.0f32
+
+    // Scale point at 144 DPI -> 2x pixel scale
+    assert rt.cell_font_set_resolution_dpi(vm, font_ea, 144u32, 144u32) == ps3_core.CELL_OK
+    assert rt.cell_font_set_scale_point(mut vm, font_ea, 12.0f32, 12.0f32) == ps3_core.CELL_OK
+    assert std.f32.abs(vm.read_f32(font_ea + FONT_O_SCALEX) - 24.0f32) < 0.01f32
+
+    assert rt.cell_font_setup_render_scale_pixel(mut vm, font_ea, 32.0f32, 32.0f32) == ps3_core.CELL_OK
+    assert rt.cell_font_set_effect_weight(vm, font_ea, 0.25f32) == ps3_core.CELL_OK
+    assert rt.cell_font_set_effect_slant(vm, font_ea, 0.1f32) == ps3_core.CELL_OK
+
+    // Renderer bind/unbind checks
+    assert rt.cell_font_create_renderer(mut vm, 1u32, rnd_ea) == ps3_core.CELL_OK
+    let rnd = vm.read_u32(rnd_ea)
+    assert rt.cell_font_bind_renderer(vm, font_ea, rnd) == ps3_core.CELL_OK
+    assert rt.cell_font_bind_renderer(vm, font_ea, rnd) == CELL_FONT_ERROR_RENDERER_ALREADY_BIND
+    assert rt.cell_font_unbind_renderer(vm, font_ea) == ps3_core.CELL_OK
+    assert rt.cell_font_destroy_renderer(rnd) == ps3_core.CELL_OK
+
+    // Layouts
+    assert rt.cell_font_get_horizontal_layout(mut vm, font_ea, layout_ea) == ps3_core.CELL_OK
+    assert vm.read_f32(layout_ea + LAY_O_BASELINEY) > 0.0f32
+    assert vm.read_f32(layout_ea + LAY_O_LINEHEIGHT) > vm.read_f32(layout_ea + LAY_O_BASELINEY)
+    assert rt.cell_font_get_vertical_layout(mut vm, font_ea, layout_ea) == ps3_core.CELL_OK
+    assert vm.read_f32(layout_ea + LAY_O_EFFECTHEIGHT) == 32.0f32
+
+    // Metrics (horizontal & vertical)
+    assert rt.cell_font_get_char_glyph_metrics(mut vm, font_ea, 0x41u32, metrics_ea) == ps3_core.CELL_OK
+    assert vm.read_f32(metrics_ea + 0u32) > 0.0f32
+    assert vm.read_f32(metrics_ea + 16u32) > 0.0f32
+    let h_adv = vm.read_f32(metrics_ea + 16u32)
+    assert rt.cell_font_get_char_glyph_metrics_vertical(mut vm, font_ea, 0x41u32, metrics_ea) == ps3_core.CELL_OK
+    assert vm.read_f32(metrics_ea + 28u32) == h_adv
+
+    // Render surface init + glyph render into GuestVm
+    assert CellFontRuntime.cell_font_render_surface_init(mut vm, surf_ea, fb_ea, 64i32, 1i32, 64i32, 64i32) == ps3_core.CELL_OK
+    assert rt.cell_font_render_char_glyph_image(mut vm, font_ea, 0x41u32, surf_ea, 8.0f32, 40.0f32, metrics_ea, image_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(image_ea + IMG_O_WIDTH) > 0u32
+    assert vm.read_u32(image_ea + IMG_O_HEIGHT) == 32u32
+    let fb_pixels = vm.read_bytes(fb_ea, 64u64 * 64u64)
+    assert count_nonzero(fb_pixels.view_of()) > 30u64
+
+    // Space glyph emits empty image
+    assert rt.cell_font_render_char_glyph_image(mut vm, font_ea, 0x20u32, surf_ea, 8.0f32, 40.0f32, metrics_ea, image_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(image_ea + IMG_O_WIDTH) == 0u32
+
+    assert rt.cell_font_close_font(vm, font_ea) == ps3_core.CELL_OK
+    assert rt.cell_font_end() == ps3_core.CELL_OK
+}
+
+test "cellFont opens TTF from guest memory and MemFs file, plus cellFontFT and cellFreeType" {
+    let ttf_bytes = build_synthetic_ttf()
+    let rt = CellFontRuntime.new()
+    let vm = ps3_vm.GuestVm.new()
+    let font_ea = vm.alloc_main(32u32, 16u32)
+    let data_ea = vm.alloc_main(ttf_bytes.len().to_u32() + 16u32, 16u32)
+    let path_ea = vm.alloc_main(64u32, 16u32)
+    let metrics_ea = vm.alloc_main(64u32, 16u32)
+    let surf_ea = vm.alloc_main(32u32, 16u32)
+    let fb_ea = vm.alloc_main(64u32 * 64u32, 64u32)
+    let image_ea = vm.alloc_main(32u32, 16u32)
+
+    vm.write_bytes(data_ea, ttf_bytes.view_of())
+    assert rt.cell_font_init(0u32) == ps3_core.CELL_OK
+    assert rt.cell_font_open_font_memory(mut vm, font_ea, data_ea, ttf_bytes.len().to_u32(), 0u32, 7i32) == ps3_core.CELL_OK
+    assert rt.cell_font_set_scale_pixel(mut vm, font_ea, 32.0f32, 32.0f32) == ps3_core.CELL_OK
+    assert CellFontRuntime.cell_font_render_surface_init(mut vm, surf_ea, fb_ea, 64i32, 1i32, 64i32, 64i32) == ps3_core.CELL_OK
+    assert rt.cell_font_render_char_glyph_image(mut vm, font_ea, 0x4Fu32, surf_ea, 10.0f32, 40.0f32, metrics_ea, image_ea) == ps3_core.CELL_OK
+    assert vm.read_f32(metrics_ea + 16u32) > 20.0f32 // 750 * 32/1000 = 24.0
+    assert count_nonzero(vm.read_bytes(fb_ea, 64u64 * 64u64).view_of()) > 50u64
+
+    // Test cellFontOpenFontFile through MemFs (portable, zero disk mutation)
+    let file_font_ea = vm.alloc_main(32u32, 16u32)
+    vm.write_cstr(path_ea, "/dev_flash/data/font/test.ttf")
+    provide { std.sys.MemFs() } {
+        let mk = try std.sys.Fs.make_dir_all("/dev_flash/data/font")
+        assert mk is .Ok(_)
+        let wr = try std.sys.Fs.write("/dev_flash/data/font/test.ttf", ttf_bytes)
+        assert wr is .Ok(_)
+        let rc_ok = rt.cell_font_open_font_file(mut vm, file_font_ea, path_ea, 0u32, 1i32)
+        assert rc_ok == ps3_core.CELL_OK
+        let missing_ea = vm.alloc_main(64u32, 16u32)
+        vm.write_cstr(missing_ea, "/no/such/font.ttf")
+        assert rt.cell_font_open_font_file(mut vm, file_font_ea, missing_ea, 0u32, 2i32) == CELL_FONT_ERROR_OPEN_FAILED
+    }
+
+    // cellFontFT backed by TTF
+    let ft_lib_ea = vm.alloc_main(16u32, 16u32)
+    let ft_font_ea = vm.alloc_main(32u32, 16u32)
+    let ft_img_ea = vm.alloc_main(32u32, 16u32)
+    let ft_buf_ea = vm.alloc_main(64u32 * 64u32, 64u32)
+    let gid_ea = vm.alloc_main(16u32, 16u32)
+    let kx_ea = vm.alloc_main(16u32, 16u32)
+    let ky_ea = vm.alloc_main(16u32, 16u32)
+    assert rt.cell_font_ft_init(0u32, mut vm, ft_lib_ea) == ps3_core.CELL_OK
+    assert rt.cell_font_ft_open_font_memory(1u32, mut vm, data_ea, ttf_bytes.len().to_u32(), 0u32, ft_font_ea) == ps3_core.CELL_OK
+    assert rt.cell_font_ft_set_font_size(mut vm, ft_font_ea, 25.0f32) == ps3_core.CELL_OK
+    assert rt.cell_font_ft_get_char_glyph_code(mut vm, ft_font_ea, 0x4Fu32, gid_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(gid_ea) == 2u32
+    assert rt.cell_font_ft_get_kerning(mut vm, ft_font_ea, 0x41u32, 0x4Fu32, kx_ea, ky_ea) == ps3_core.CELL_OK
+    assert std.f32.abs(vm.read_f32(kx_ea) - (-2.0f32)) < 0.01f32 // -80 * 25/1000 = -2.0
+    vm.write_u32(ft_img_ea + FTIMG_O_BUFFER, ft_buf_ea)
+    assert rt.cell_font_ft_render_glyph(mut vm, ft_font_ea, 0x41u32, ft_img_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(ft_img_ea + FTIMG_O_WIDTH) > 0u32
+    assert count_nonzero(vm.read_bytes(ft_buf_ea, 64u64 * 64u64).view_of()) > 20u64
+    assert rt.cell_font_ft_close_font(mut vm, ft_font_ea) == ps3_core.CELL_OK
+    assert rt.cell_font_ft_end(1u32) == ps3_core.CELL_OK
+
+    // cellFreeType version 2.4.12
+    let ver_ea = vm.alloc_main(16u32, 16u32)
+    assert rt.cell_freetype_init(0u32, mut vm, ft_lib_ea) == ps3_core.CELL_OK
+    assert rt.cell_freetype_get_version(mut vm, ver_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(ver_ea) == 2u32
+    assert vm.read_u32(ver_ea + 4u32) == 4u32
+    assert vm.read_u32(ver_ea + 8u32) == 12u32
+    assert rt.cell_freetype_get_library(mut vm, ft_lib_ea) == ps3_core.CELL_OK
+    assert vm.read_u32(ft_lib_ea) == 1u32
+    assert rt.cell_freetype_end(1u32) == ps3_core.CELL_OK
+}
+
+test "cellL10n UTF-8 / UTF-16BE / UTF-16LE / UTF-32 / UCS2 / Latin-1 / Shift-JIS roundtrips" {
+    // "Aé日😀" in UTF-8: 41 | C3 A9 | E6 97 A5 | F0 9F 98 80
+    let utf8: [u8; 10] = [0x41u8, 0xC3u8, 0xA9u8, 0xE6u8, 0x97u8, 0xA5u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+
+    let .Ok(u16be) = l10n_convert(L10N_UTF8, utf8, L10N_UTF16BE) else { assert false; return }
+    assert u16be.len() == 10u64 // 1 + 1 + 1 + 2 = 5 u16 units
+    assert ps3_core.read_be_u16(u16be.view_of(), 0u64) == 0x0041u16
+    assert ps3_core.read_be_u16(u16be.view_of(), 2u64) == 0x00E9u16
+    assert ps3_core.read_be_u16(u16be.view_of(), 4u64) == 0x65E5u16
+    assert ps3_core.read_be_u16(u16be.view_of(), 6u64) == 0xD83Du16
+    assert ps3_core.read_be_u16(u16be.view_of(), 8u64) == 0xDE00u16
+
+    let .Ok(u16le) = l10n_convert(L10N_UTF16BE, u16be.view_of(), L10N_UTF16LE) else { assert false; return }
+    assert ps3_core.read_le_u16(u16le.view_of(), 4u64) == 0x65E5u16
+
+    let .Ok(u32be) = l10n_convert(L10N_UTF16LE, u16le.view_of(), L10N_UTF32BE) else { assert false; return }
+    assert u32be.len() == 16u64
+    assert ps3_core.read_be_u32(u32be.view_of(), 12u64) == 0x0001F600u32
+
+    let .Ok(u32le) = l10n_convert(L10N_UTF32BE, u32be.view_of(), L10N_UTF32LE) else { assert false; return }
+    let .Ok(back8) = l10n_convert(L10N_UTF32LE, u32le.view_of(), L10N_UTF8) else { assert false; return }
+    assert back8.len() == utf8.len()
+    for i in 0u64..utf8.len() {
+        assert back8[i] == utf8[i]
+    }
+
+    // UCS-2 rejects U+1F600, accepts BMP
+    assert l10n_convert(L10N_UTF8, utf8, L10N_UCS2) is .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
+    let .Ok(bmp_u8) = l10n_convert(L10N_UCS2, u16be.view_of()[0u64..6u64], L10N_UTF8) else { assert false; return }
+    assert bmp_u8.len() == 6u64
+
+    // Latin-1 roundtrip
+    let latin1: [u8; 4] = [0x41u8, 0xE9u8, 0xF1u8, 0xFFu8]
+    let .Ok(l_u8) = l10n_convert(L10N_ISO_8859_1, latin1, L10N_UTF8) else { assert false; return }
+    let .Ok(l_back) = l10n_convert(L10N_UTF8, l_u8.view_of(), L10N_ISO_8859_1) else { assert false; return }
+    assert l_back.len() == 4u64
+    assert l_back[1] == 0xE9u8
+    assert l_back[3] == 0xFFu8
+
+    // ASCII strict check
+    let bad_ascii: [u8; 1] = [0x80u8]
+    assert l10n_convert(L10N_ASCII, bad_ascii, L10N_UTF8) is .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
+
+    // Shift-JIS roundtrip: "A" + halfwidth ｱ (0xB1) + Hiragana あ (0x82A0) + Katakana ア (0x8341)
+    //                      + Greek Ω (0x83B6) + Cyrillic Я (0x8460) + "日本" (0x93FA, 0x967B)
+    let sjis: [u8; 14] = [
+        0x41u8,
+        0xB1u8,
+        0x82u8, 0xA0u8,
+        0x83u8, 0x41u8,
+        0x83u8, 0xB6u8,
+        0x84u8, 0x60u8,
+        0x93u8, 0xFAu8,
+        0x96u8, 0x7Bu8,
+    ]
+    let .Ok(sj_u8) = l10n_convert(L10N_SHIFT_JIS, sjis, L10N_UTF8) else { assert false; return }
+    let .Ok(sj_back) = l10n_convert(L10N_UTF8, sj_u8.view_of(), L10N_SHIFT_JIS) else { assert false; return }
+    assert sj_back.len() == sjis.len()
+    for i in 0u64..sjis.len() {
+        assert sj_back[i] == sjis[i]
+    }
+    let .Ok(sj_u32) = utf8_to_utf32(sj_u8.view_of()) else { assert false; return }
+    assert sj_u32[0] == 0x0041u32
+    assert sj_u32[1] == 0xFF71u32
+    assert sj_u32[2] == 0x3042u32
+    assert sj_u32[3] == 0x30A2u32
+    assert sj_u32[4] == 0x03A9u32
+    assert sj_u32[5] == 0x042Fu32
+    assert sj_u32[6] == 0x65E5u32
+    assert sj_u32[7] == 0x672Cu32
+
+    // Invalid UTF-8 overlong & lone surrogate checks
+    let overlong: [u8; 2] = [0xC0u8, 0xAFu8]
+    assert utf8_to_utf32(overlong) is .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
+    let lone_hi: [u16; 1] = [0xD800u16]
+    assert utf16_to_utf8(lone_hi) is .Err(CELL_L10N_ERROR_ILLEGAL_SEQUENCE)
+
+    // Size & null-terminated & GuestVm helpers
+    assert l10n_get_converter(L10N_UTF8, L10N_SHIFT_JIS) == ps3_core.CELL_OK
+    let .Ok(sz16) = utf8_to_utf16_size(utf8) else { assert false; return }
+    assert sz16 == 5u32
+    assert utf8_len(utf8[6u64..10u64]) == 4i32
+    let z8: [u8; 4] = [0x48u8, 0x69u8, 0x00u8, 0x58u8]
+    let .Ok(z16) = utf8s_to_utf16s(z8) else { assert false; return }
+    assert z16.len() == 2u64
+    let vm = ps3_vm.GuestVm.new()
+    let s_ea = vm.alloc_main(64u32, 16u32)
+    let d_ea = vm.alloc_main(64u32, 16u32)
+    vm.write_bytes(s_ea, utf8)
+    let (rc, n_out) = l10n_convert_vm(mut vm, L10N_UTF8, s_ea, 10u32, L10N_UTF16BE, d_ea, 64u32)
+    assert rc == ps3_core.CELL_OK
+    assert n_out == 10u32
+    assert vm.read_u16(d_ea + 4u32) == 0x65E5u16
+}
+
+test "DXT5/BC3 block compressor roundtrip and checksum" {
+    // 8x4 RGBA8 test image: block 0 = gradient with varying alpha, block 1 = solid yellow
+    let w: u32 = 8u32
+    let h: u32 = 4u32
+    let rgba = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            if x < 4u32 {
+                let t = (x * 4u32 + y)
+                rgba.push((t * 16u32).to_u8())
+                rgba.push((255u32 - t * 14u32).to_u8())
+                rgba.push(64u8)
+                rgba.push((t * 17u32).to_u8())
+            } else {
+                rgba.push(236u8)
+                rgba.push(196u8)
+                rgba.push(40u8)
+                rgba.push(255u8)
+            }
+        }
+    }
+    let enc = dxt5_encode(rgba.view_of(), w, h)
+    assert enc.len() == 32u64 // 2 blocks * 16 bytes
+    let dec = dxt5_decode(enc.view_of(), w, h)
+    assert dec.len() == rgba.len()
+
+    // Solid block reproduces yellow within RGB565 quantization error
+    let off_s = (2u64 * 8u64 + 6u64) * 4u64
+    let dr = dec[off_s].to_i32() - 236i32
+    let dg = dec[off_s + 1u64].to_i32() - 196i32
+    let db = dec[off_s + 2u64].to_i32() - 40i32
+    assert (if dr < 0i32 { -dr } else { dr }) <= 8i32
+    assert (if dg < 0i32 { -dg } else { dg }) <= 6i32
+    assert (if db < 0i32 { -db } else { db }) <= 8i32
+    assert dec[off_s + 3u64] == 255u8
+
+    // Check gradient alpha error is tight (8-level interpolation)
+    let max_a_err: i32 = 0i32
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            let o = (y * 8u64 + x) * 4u64 + 3u64
+            let ae = dec[o].to_i32() - rgba[o].to_i32()
+            let aabs = if ae < 0i32 { -ae } else { ae }
+            if aabs > max_a_err { max_a_err = aabs }
+        }
+    }
+    assert max_a_err <= 20i32
+
+    // Checksum determinism
+    let cs1 = tex_csum(enc.view_of(), enc.len())
+    let cs2 = tex_csum(enc.view_of(), enc.len())
+    assert cs1 == cs2
+    assert cs1 != 2166136261u32
+}
+
+test "KBM glyph drawing and IFKBMIC1 binary builder" {
+    let key_sp = render_kbm_glyph_cell(0xF083u32, 52i32, 52i32) // SPACE keycap
+    assert key_sp.width == 52i32 && key_sp.height == 52i32
+    let opaque_sp: u64 = 0u64
+    let white_sp: u64 = 0u64
+    for i in 0u64..(52u64 * 52u64) {
+        if key_sp.pixels[i * 4u64 + 3u64] > 200u8 { opaque_sp = opaque_sp + 1u64 }
+        if key_sp.pixels[i * 4u64] > 220u8 && key_sp.pixels[i * 4u64 + 1u64] > 220u8 { white_sp = white_sp + 1u64 }
+    }
+    assert opaque_sp > 1500u64
+    assert white_sp > 40u64
+
+    // Mouse L button highlight includes yellow accent pixels
+    let mouse_l = render_kbm_glyph_cell(0xF086u32, 60i32, 52i32)
+    let yellow_hits: u64 = 0u64
+    for i in 0u64..(60u64 * 52u64) {
+        let o = i * 4u64
+        if mouse_l.pixels[o] > 200u8 && mouse_l.pixels[o + 1u64] > 160u8 && mouse_l.pixels[o + 2u64] < 90u8 {
+            yellow_hits = yellow_hits + 1u64
+        }
+    }
+    assert yellow_hits > 30u64
+
+    // Arrow cluster
+    let arrows = render_kbm_glyph_cell(0xF090u32, 52i32, 52i32)
+    assert count_nonzero(arrows.pixels.view_of()) > 2000u64
+
+    // Build IFKBMIC1 on a synthetic 512x256 blank DXT5 atlas (131072 bytes)
+    let orig = Vec.with_capacity<u8>(131072u64)
+    for _i in 0u64..131072u64 {
+        orig.push(0u8)
+    }
+    let blob = build_kbm_icons_bin(orig.view_of(), 512u32, 256u32)
+    assert blob.len() == 28u64 + 131072u64 * 2u64
+    assert blob[0] == 0x49u8 && blob[1] == 0x46u8 && blob[6] == 0x43u8 && blob[7] == 0x31u8 // "IFKBMIC1"
+    assert ps3_core.read_le_u32(blob.view_of(), 8u64) == 512u32
+    assert ps3_core.read_le_u32(blob.view_of(), 12u64) == 256u32
+    assert ps3_core.read_le_u32(blob.view_of(), 16u64) == GCM_FMT_DXT5
+    assert ps3_core.read_le_u32(blob.view_of(), 20u64) == 131072u32
+    // Verify KBM payload differs from blank original
+    let kbm_part = blob.view_of()[(28u64 + 131072u64)..blob.len()]
+    assert count_nonzero(kbm_part) > 1000u64
+}
+
+test "make_kbm_prompts (IFKBMIC2), dump_icon_tex, Morton unswizzle, and extract_ui_font (IFUIFNT1)" {
+    // Test Morton unswizzle + vertical flip on 4x4 A8R8G8B8 texture
+    let swiz = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..16u64 {
+        swiz.push(255u8); swiz.push((i * 16u64).to_u8()); swiz.push(0u8); swiz.push(128u8)
+    }
+    let lin = unswizzle_argb_morton(swiz.view_of(), 0u64, 4u32, 4u32)
+    assert lin.len() == 64u64
+    // Raw (x=0, y=0 -> Morton 0) lands at (dst_x=0, dst_y=3) after vertical flip
+    assert lin[(3u64 * 4u64 + 0u64) * 4u64 + 1u64] == 0u8
+    // Raw (x=1, y=0 -> Morton 1) lands at (dst_x=1, dst_y=3)
+    assert lin[(3u64 * 4u64 + 1u64) * 4u64 + 1u64] == 16u8
+
+    // Build synthetic core.xpp containing all 11 prompt OIDs (each 16x16 DXT5 = 256 bytes)
+    let core = std.bytes.Bytes.zeroed(0x2000u64)
+    core.set(0u64, 0x50u8); core.set(1u64, 0x41u8); core.set(2u64, 0x43u8); core.set(3u64, 0x4Bu8) // "PACK"
+    let base: u64 = 0x1000u64
+    core.put_u32_be(0x28u64, base.to_u32())
+    let jobs = kbm_prompt_jobs()
+    let sample_rgba = RgbaImage.new(16i32, 16i32, [40u8, 180u8, 255u8, 255u8])
+    let sample_dxt = dxt5_encode(sample_rgba.pixels.view_of(), 16u32, 16u32)
+    for i in 0u64..jobs.len() {
+        let rec = 0x100u64 + i * 0x40u64
+        let rel = i * 256u64
+        core.put_u32_be(rec, jobs[i].oid)
+        core.put_u32_be(rec + 4u64, 16u32)
+        core.put_u32_be(rec + 8u64, 16u32)
+        core.put_u32_be(rec + 0x20u64, rel.to_u32())
+        core.put_u32_be(rec + 0x24u64, GCM_FMT_DXT5 << 8u32)
+        for j in 0u64..256u64 {
+            core.set(base + rel + j, sample_dxt[j])
+        }
+    }
+    let .Ok(prompts_bin) = build_kbm_prompts_bin(core.view_of()) else { assert false; return }
+    assert prompts_bin[0] == 0x49u8 && prompts_bin[7] == 0x32u8 // "IFKBMIC2"
+    assert ps3_core.read_le_u32(prompts_bin.view_of(), 8u64) == 11u32
+    assert prompts_bin.len() == 12u64 + 11u64 * (20u64 + 256u64 * 2u64)
+
+    // Build synthetic lang.xpp for dump_icon_tex + build_ui_font_bin
+    let txt_oid: u32 = 120626u32
+    let ico_oid: u32 = 120625u32
+    let lang = std.bytes.Bytes.zeroed(0x164u64 + 0x80000u64)
+    lang.set(0u64, 0x50u8); lang.set(1u64, 0x41u8); lang.set(2u64, 0x43u8); lang.set(3u64, 0x4Bu8)
+    // Font table record for text (at 0x40), glyph table at rel 0x100
+    lang.put_u32_be(0x40u64, txt_oid)
+    lang.put_u32_be(0x44u64, std.f32.to_bits(0.5f32))
+    lang.put_u16_be(0x48u64, 32u16)
+    lang.put_u16_be(0x4Au64, 0u16)
+    lang.put_u32_be(0x4Cu64, 0x100u32)
+    lang.put_u32_be(0x50u64, 1u32)
+    // Glyph 0: 'A'
+    let tg0 = XPP_LANG_HEADER_BASE + 0x100u64
+    lang.put_u16_be(tg0, 0x41u16); lang.put_u16_be(tg0 + 6u64, 16u16); lang.put_u16_be(tg0 + 8u64, 24u16); lang.put_u16_be(tg0 + 14u64, 18u16)
+
+    // Font table record for icons (at 0x60), glyph table at rel 0x120
+    lang.put_u32_be(0x60u64, ico_oid)
+    lang.put_u32_be(0x64u64, std.f32.to_bits(0.5f32))
+    lang.put_u16_be(0x68u64, 48u16)
+    lang.put_u16_be(0x6Au64, 0u16)
+    lang.put_u32_be(0x6Cu64, 0x120u32)
+    lang.put_u32_be(0x70u64, 1u32)
+    let ig0 = XPP_LANG_HEADER_BASE + 0x120u64
+    lang.put_u16_be(ig0, 0xF080u16); lang.put_u16_be(ig0 + 6u64, 32u16); lang.put_u16_be(ig0 + 8u64, 32u16); lang.put_u16_be(ig0 + 14u64, 34u16)
+
+    // Texture record for text (256x128 A8R8G8B8 = 131072 bytes @ rel 0x1000)
+    lang.put_u32_be(0x90u64, txt_oid)
+    lang.put_u32_be(0x94u64, 256u32)
+    lang.put_u32_be(0x98u64, 128u32)
+    lang.put_u32_be(0xB0u64, 0x1000u32)
+    lang.put_u32_be(0xB4u64, GCM_FMT_A8R8G8B8 << 8u32)
+    // Texture record for icons (256x128 DXT5 = 32768 bytes @ rel 0x22000)
+    lang.put_u32_be(0xC0u64, ico_oid)
+    lang.put_u32_be(0xC4u64, 256u32)
+    lang.put_u32_be(0xC8u64, 128u32)
+    lang.put_u32_be(0xE0u64, 0x22000u32)
+    lang.put_u32_be(0xE4u64, GCM_FMT_DXT5 << 8u32)
+    // Write a solid white DXT5 marker in the icon data
+    lang.set(XPP_LANG_HEADER_BASE + 0x22000u64, 255u8)
+    lang.set(XPP_LANG_HEADER_BASE + 0x22001u64, 255u8)
+
+    let .Some(dumped) = dump_icon_tex_from_xpp(lang.view_of(), ico_oid) else { assert false; return }
+    assert dumped.len() == 256u64 * 128u64
+    assert dumped[0] == 255u8
+
+    let .Ok(ui_bin) = build_ui_font_bin(lang.view_of(), txt_oid, ico_oid) else { assert false; return }
+    assert ui_bin[0] == 0x49u8 && ui_bin[7] == 0x31u8 // "IFUIFNT1"
+    assert ps3_core.read_le_u32(ui_bin.view_of(), 8u64) == 1024u32
+    assert ps3_core.read_le_u32(ui_bin.view_of(), 12u64) == 1024u32
+    assert ps3_core.read_le_u32(ui_bin.view_of(), 16u64) == 1u32 // n_text
+    assert ps3_core.read_le_u32(ui_bin.view_of(), 20u64) == 32u32 // text_line
+    assert ps3_core.read_le_u32(ui_bin.view_of(), 24u64) == 1u32 // n_icon
+    assert ps3_core.read_le_u32(ui_bin.view_of(), 28u64) == 48u32 // icon_line
+    assert ps3_core.read_le_u32(ui_bin.view_of(), 32u64) == 1012u32
+    // Verify icon glyph y was shifted by +512
+    assert ps3_core.read_le_u16(ui_bin.view_of(), 40u64 + 20u64 + 6u64) == 512u16
+    // Verify solid white 8x8 block at (1008, 1008) in the 1024x1024 atlas
+    let atlas_off = 40u64 + 40u64
+    let white_o = atlas_off + (1010u64 * 1024u64 + 1010u64) * 4u64
+    assert ui_bin[white_o] == 255u8 && ui_bin[white_o + 3u64] == 255u8
+}

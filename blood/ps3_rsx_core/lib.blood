@@ -1,0 +1,51 @@
+namespace ps3_rsx_core
+
+// ============================================================================
+// Package Entry & Error Codes
+// ============================================================================
+
+pub fn package_ready() -> bool {
+    true
+}
+
+// GCM error codes (CELL_ERROR_BASE_GCM = 0x80210700)
+pub const CELL_GCM_ERROR_FAILURE: i32 = -2145318913
+pub const CELL_GCM_ERROR_NO_IO_PAGE_TABLE: i32 = -2145319167
+pub const CELL_GCM_ERROR_INVALID_ENUM: i32 = -2145319166
+pub const CELL_GCM_ERROR_INVALID_VALUE: i32 = -2145319165
+pub const CELL_GCM_ERROR_INVALID_ALIGNMENT: i32 = -2145319164
+pub const CELL_GCM_ERROR_ADDRESS_OVERWRAP: i32 = -2145319163
+
+// VideoOut error codes (CELL_ERROR_BASE_VIDEO = 0x8002B100)
+pub const CELL_VIDEO_OUT_ERROR_NOT_IMPLEMENTED: i32 = -2147307263
+pub const CELL_VIDEO_OUT_ERROR_ILLEGAL_CONFIGURATION: i32 = -2147307262
+pub const CELL_VIDEO_OUT_ERROR_ILLEGAL_PARAMETER: i32 = -2147307261
+pub const CELL_VIDEO_OUT_ERROR_PARAMETER_OUT_OF_RANGE: i32 = -2147307260
+pub const CELL_VIDEO_OUT_ERROR_DEVICE_NOT_FOUND: i32 = -2147307259
+pub const CELL_VIDEO_OUT_ERROR_UNSUPPORTED_VIDEO_OUT: i32 = -2147307258
+pub const CELL_VIDEO_OUT_ERROR_UNSUPPORTED_DISPLAY_MODE: i32 = -2147307257
+pub const CELL_VIDEO_OUT_ERROR_CONDITION_BUSY: i32 = -2147307256
+
+// RESC error codes (0x80210301..0x80210306)
+pub const CELL_RESC_ERROR_NOT_INITIALIZED: i32 = -2145320191
+pub const CELL_RESC_ERROR_REINITIALIZED: i32 = -2145320190
+pub const CELL_RESC_ERROR_BAD_ARGUMENT: i32 = -2145320189
+pub const CELL_RESC_ERROR_BAD_COMBINATION: i32 = -2145320188
+pub const CELL_RESC_ERROR_BAD_ALIGNMENT: i32 = -2145320187
+pub const CELL_RESC_ERROR_INSUFFICIENT_BUFFER: i32 = -2145320186
+
+// Shared monotonic timestamp helper (portable across Linux & Windows/Wine)
+pub fn rsx_now_ns() -> u64 {
+    std.perf.now_ns()
+}
+
+// Re-export helpers matching ps3_core module_error values
+@overflow(wrap)
+pub fn gcm_error(code: u32) -> i32 {
+    ps3_core.module_error(ps3_core.CELL_ERROR_BASE_GCM, code)
+}
+
+@overflow(wrap)
+pub fn video_out_error(code: u32) -> i32 {
+    ps3_core.module_error(ps3_core.CELL_ERROR_BASE_VIDEO, code)
+}

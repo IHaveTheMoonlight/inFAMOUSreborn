@@ -1,0 +1,1082 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// PS3 PPU Function Discovery, Import Stub Detection & Jump-Table Recovery
+// Ported from find_functions.py & ppu_lifter.py (discover_jump_tables)
+// ============================================================================
+
+pub struct AnalyzedFunc {
+    pub start: u32
+    pub end: u32
+    pub size: u32
+    pub stack_size: u32
+    pub has_prologue: bool
+    pub has_epilogue: bool
+    pub is_leaf: bool
+    pub is_import_stub: bool
+    pub calls: Vec<u32>
+    pub callers: Vec<u32>
+}
+
+@derive(Copy, Eq)
+pub struct ImportStub {
+    pub addr: u32
+    pub end: u32
+    pub target_ptr: u32
+    pub stub_kind: u8
+}
+
+pub struct JumpTable {
+    pub bctr_addr: u32
+    pub table_addr: u32
+    pub index_reg: u8
+    pub base_reg: u8
+    pub bound: u32
+    pub has_bound: bool
+    pub is_offset_table: bool
+    pub targets: Vec<u32>
+}
+
+pub struct ElfAnalysis {
+    pub elf: Elf64Info
+    pub functions: Vec<AnalyzedFunc>
+    pub import_stubs: Vec<ImportStub>
+    pub jump_tables: Vec<JumpTable>
+    pub text_lo: u32
+    pub text_hi: u32
+    pub opd_seed_count: u64
+    pub exec_insn_count: u64
+}
+
+// ============================================================================
+// Instruction Predicates (zero-alloc on PpuInsnFast)
+// ============================================================================
+
+priv fn fast_is_mflr_r0(f: PpuInsnFast) -> bool {
+    f.opcode == 31u8 && f.xo == 339u16 && f.uimm == 8u32 && f.rd == 0u8
+}
+
+priv fn fast_is_mtlr_r0(f: PpuInsnFast) -> bool {
+    f.opcode == 31u8 && f.xo == 467u16 && f.uimm == 8u32 && f.rd == 0u8
+}
+
+priv fn fast_is_blr(f: PpuInsnFast) -> bool {
+    f.opcode == 19u8 && f.xo == 16u16 && f.bo == 20u8 && f.bi == 0u8 && !f.lk
+}
+
+priv fn fast_is_bctr(f: PpuInsnFast) -> bool {
+    f.opcode == 19u8 && f.xo == 528u16 && f.bo == 20u8 && f.bi == 0u8 && !f.lk
+}
+
+priv fn fast_is_store_lr(f: PpuInsnFast) -> bool {
+    (f.opcode == 36u8 || f.opcode == 62u8) && f.rd == 0u8 && f.ra == 1u8 && (f.opcode == 36u8 || f.xo == 0u16)
+}
+
+priv fn fast_is_stack_alloc(f: PpuInsnFast) -> bool {
+    (f.opcode == 37u8 || (f.opcode == 62u8 && f.xo == 1u16)) && f.rd == 1u8 && f.ra == 1u8 && f.simm < 0i32
+}
+
+priv fn fast_is_bl(f: PpuInsnFast) -> bool {
+    f.opcode == 18u8 && f.lk && !f.aa && f.has_branch_target
+}
+
+priv fn fast_is_cfg_branch(f: PpuInsnFast) -> bool {
+    (f.opcode == 18u8 && !f.lk) || (f.opcode == 16u8 && !f.lk)
+}
+
+priv fn fast_is_uncond_end(f: PpuInsnFast) -> bool {
+    fast_is_blr(f) || fast_is_bctr(f) ||
+    (f.opcode == 18u8 && !f.lk) ||
+    (f.opcode == 19u8 && f.xo == 18u16)
+}
+
+priv fn abs_simm(s: i32) -> u32 {
+    if s < 0i32 { (0i64 - s.to_i64()).to_u32() } else { s.to_u32() }
+}
+
+// ============================================================================
+// Import Stub Discovery
+// Matches:
+//   Pattern A: addis/lis r11/r12, hi; lwz r11/r12, lo(r11/r12); mtctr; bctr
+//   Pattern B: li r12, 0; oris r12, r12, hi; lwz r12, lo(r12); std r2, 40(r1);
+//              lwz r0, 0(r12); lwz r2, 4(r12); mtctr r0; bctr
+//   Pattern C: addis/lis r11/r12, hi; ori r11/r12, lo; lwz r11/r12, 0(r11/r12);
+//              mtctr; bctr
+// ============================================================================
+
+@overflow(wrap)
+pub fn discover_import_stubs_fast(insns: [PpuInsnFast]) -> Vec<ImportStub> {
+    let out: Vec<ImportStub> = []
+    let n = insns.len()
+    let i: u64 = 0u64
+    while i < n {
+        let f0 = insns[i]
+
+        // Pattern B: li r12,0; oris r12,r12,hi; lwz r12,lo(r12); std r2,40(r1); lwz r0,0(r12); lwz r2,4(r12); mtctr r0; bctr
+        if i + 7u64 < n && f0.opcode == 14u8 && f0.ra == 0u8 && (f0.rd == 11u8 || f0.rd == 12u8) {
+            let reg = f0.rd
+            let f1 = insns[i + 1u64]
+            let f2 = insns[i + 2u64]
+            let f3 = insns[i + 3u64]
+            let f4 = insns[i + 4u64]
+            let f5 = insns[i + 5u64]
+            let f6 = insns[i + 6u64]
+            let f7 = insns[i + 7u64]
+            if f1.opcode == 25u8 && f1.rd == reg && f1.ra == reg &&
+               f2.opcode == 32u8 && f2.rd == reg && f2.ra == reg &&
+               f3.opcode == 62u8 && f3.rd == 2u8 && f3.ra == 1u8 &&
+               f4.opcode == 32u8 && f4.rd == 0u8 && f4.ra == reg &&
+               f5.opcode == 32u8 && f5.rd == 2u8 && f5.ra == reg &&
+               f6.opcode == 31u8 && f6.xo == 467u16 && f6.uimm == 9u32 && f6.rd == 0u8 &&
+               fast_is_bctr(f7) {
+                let ptr = ((f1.uimm << 16u32).to_i64() + f2.simm.to_i64()).to_u32()
+                out.push(ImportStub {
+                    addr: f0.addr,
+                    end: f7.addr + 4u32,
+                    target_ptr: ptr,
+                    stub_kind: 1u8,
+                })
+                i = i + 8u64
+                continue
+            }
+        }
+
+        // Pattern A: addis/lis r11/r12, (r0,) hi; lwz r11/r12, lo(r11/r12); mtctr r11/r12; bctr
+        if i + 3u64 < n && f0.opcode == 15u8 && f0.ra == 0u8 && (f0.rd == 11u8 || f0.rd == 12u8) {
+            let reg = f0.rd
+            let f1 = insns[i + 1u64]
+            let f2 = insns[i + 2u64]
+            let f3 = insns[i + 3u64]
+            if f1.opcode == 32u8 && f1.rd == reg && f1.ra == reg &&
+               f2.opcode == 31u8 && f2.xo == 467u16 && f2.uimm == 9u32 && f2.rd == reg &&
+               fast_is_bctr(f3) {
+                let ptr = ((f0.uimm << 16u32).to_i64() + f1.simm.to_i64()).to_u32()
+                out.push(ImportStub {
+                    addr: f0.addr,
+                    end: f3.addr + 4u32,
+                    target_ptr: ptr,
+                    stub_kind: 0u8,
+                })
+                i = i + 4u64
+                continue
+            }
+            // Pattern A extended (with TOC save/load between lwz and mtctr)
+            if i + 6u64 < n && f1.opcode == 32u8 && f1.rd == reg && f1.ra == reg &&
+               f2.opcode == 62u8 && f2.rd == 2u8 && f2.ra == 1u8 &&
+               f3.opcode == 32u8 && f3.rd == 0u8 && f3.ra == reg &&
+               insns[i + 4u64].opcode == 32u8 && insns[i + 4u64].rd == 2u8 && insns[i + 4u64].ra == reg &&
+               insns[i + 5u64].opcode == 31u8 && insns[i + 5u64].xo == 467u16 && insns[i + 5u64].uimm == 9u32 &&
+               fast_is_bctr(insns[i + 6u64]) {
+                let ptr = ((f0.uimm << 16u32).to_i64() + f1.simm.to_i64()).to_u32()
+                out.push(ImportStub {
+                    addr: f0.addr,
+                    end: insns[i + 6u64].addr + 4u32,
+                    target_ptr: ptr,
+                    stub_kind: 1u8,
+                })
+                i = i + 7u64
+                continue
+            }
+            // Pattern C: lis r11/r12, hi; ori r11/r12, lo; lwz r11/r12, 0(r11/r12); mtctr; bctr
+            if i + 4u64 < n && f1.opcode == 24u8 && f1.rd == reg && f1.ra == reg &&
+               f2.opcode == 32u8 && f2.rd == reg && f2.ra == reg && f2.simm == 0i32 &&
+               f3.opcode == 31u8 && f3.xo == 467u16 && f3.uimm == 9u32 && f3.rd == reg &&
+               fast_is_bctr(insns[i + 4u64]) {
+                let ptr = (f0.uimm << 16u32) | f1.uimm
+                out.push(ImportStub {
+                    addr: f0.addr,
+                    end: insns[i + 4u64].addr + 4u32,
+                    target_ptr: ptr,
+                    stub_kind: 0u8,
+                })
+                i = i + 5u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn discover_import_stubs(insns: [PpuInsn]) -> Vec<ImportStub> {
+    let fast = Vec.with_capacity<PpuInsnFast>(insns.len())
+    for i in 0u64..insns.len() {
+        let ins = insns[i]
+        fast.push(decode_ppu_fast(ins.raw, ins.addr))
+    }
+    discover_import_stubs_fast(fast.view_of())
+}
+
+// ============================================================================
+// Jump-Table Recovery
+// Ports discover_jump_tables from ppu_lifter.py + test_ppu_jumptables.py
+// Handles:
+//   - cmplwi + bgt/ble bounds guard
+//   - slwi + addis + addi/ori + lwzx + mtctr + bctr
+//   - TOC-relative lwz/ld rT, disp(r2) + lwzx + optional add (offset & absolute)
+//   - Two-level base loads past early returns & fallthrough splits
+//   - Multi-TOC candidate scoring favoring targets nearest the dispatcher
+// ============================================================================
+
+priv fn is_in_text(addr: u32, text_lo: u32, text_hi: u32) -> bool {
+    addr >= text_lo && addr < text_hi && (addr & 3u32) == 0u32
+}
+
+@overflow(wrap)
+priv fn read_jump_table_from_base(
+    base_addr: u32,
+    is_offset: bool,
+    bound: u32,
+    has_bound: bool,
+    text_lo: u32,
+    text_hi: u32,
+    max_entries: u32,
+    mem_data: [u8],
+    phdrs: [ProgramHeader],
+    big_endian: bool,
+    flat_mem: [u32],
+    flat_base: u32,
+    use_flat: bool,
+) -> Vec<u32> {
+    let targets: Vec<u32> = []
+    let limit = if has_bound && bound + 1u32 < max_entries { bound + 1u32 } else { max_entries }
+    for k in 0u32..limit {
+        let ea = base_addr + k * 4u32
+        let word_opt: Option<u32> = if use_flat {
+            if ea >= flat_base && (ea & 3u32) == 0u32 {
+                let idx = ((ea - flat_base) >> 2u32).to_u64()
+                if idx < flat_mem.len() { .Some(flat_mem[idx]) } else { .None }
+            } else { .None }
+        } else {
+            elf_read_vaddr_u32(mem_data, phdrs, ea, big_endian)
+        }
+        let .Some(w) = word_opt else { break }
+        let tgt = if is_offset { base_addr + w } else { w }
+        if !is_in_text(tgt, text_lo, text_hi) {
+            break
+        }
+        targets.push(tgt)
+    }
+    targets
+}
+
+@overflow(wrap)
+priv fn resolve_reg_addr_backward(
+    insns: [PpuInsnFast],
+    from_idx: u64,
+    reg: u8,
+    toc: u32,
+    max_back: u64,
+    mem_data: [u8],
+    phdrs: [ProgramHeader],
+    big_endian: bool,
+    flat_mem: [u32],
+    flat_base: u32,
+    use_flat: bool,
+) -> Option<u32> {
+    if reg == 0u8 { return .None }
+    let lo_acc: i64 = 0i64
+    let has_lo = false
+    let cur = from_idx
+    let steps: u64 = 0u64
+    while cur > 0u64 && steps < max_back {
+        cur = cur - 1u64
+        steps = steps + 1u64
+        let ins = insns[cur]
+        // addi / li
+        if ins.opcode == 14u8 && ins.rd == reg {
+            if ins.ra == 0u8 {
+                return .Some(ins.simm.to_u32())
+            }
+            if ins.ra == reg {
+                lo_acc = lo_acc + ins.simm.to_i64()
+                has_lo = true
+            }
+            continue
+        }
+        // ori rA, rS, uimm (note: in ori, rd is source, ra is dest)
+        if ins.opcode == 24u8 && ins.ra == reg && ins.rd == reg {
+            lo_acc = lo_acc | ins.uimm.to_i64()
+            has_lo = true
+            continue
+        }
+        // addis / lis
+        if ins.opcode == 15u8 && ins.rd == reg && ins.ra == 0u8 {
+            let hi = (ins.uimm << 16u32).to_i64()
+            return .Some((hi + lo_acc).to_u32())
+        }
+        if ins.opcode == 15u8 && ins.rd == reg && ins.ra == 2u8 && toc != 0u32 {
+            let base = (toc.to_i64() + ((ins.uimm << 16u32).to_i32().to_i64()) + lo_acc).to_u32()
+            return .Some(base)
+        }
+        // lwz / ld from TOC (r2) or two-level base register
+        if (ins.opcode == 32u8 || (ins.opcode == 58u8 && ins.xo == 0u16)) && ins.rd == reg {
+            if ins.ra == 2u8 && toc != 0u32 {
+                let slot_ea = (toc.to_i64() + ins.simm.to_i64()).to_u32()
+                let read_ea = if ins.opcode == 58u8 { slot_ea + 4u32 } else { slot_ea }
+                let val_opt: Option<u32> = if use_flat {
+                    if read_ea >= flat_base && (read_ea & 3u32) == 0u32 {
+                        let idx = ((read_ea - flat_base) >> 2u32).to_u64()
+                        if idx < flat_mem.len() { .Some(flat_mem[idx]) } else { .None }
+                    } else { .None }
+                } else {
+                    elf_read_vaddr_u32(mem_data, phdrs, read_ea, big_endian)
+                }
+                if val_opt is .Some(v) {
+                    return .Some((v.to_i64() + lo_acc).to_u32())
+                }
+                return .None
+            }
+            // Two-level base load: skip if restoring from stack frame (r1)
+            if ins.ra == 1u8 {
+                continue
+            }
+            if has_lo == false && steps < max_back && ins.ra != 0u8 && ins.ra != reg {
+                let mid_opt = resolve_reg_addr_backward(
+                    insns, cur, ins.ra, toc, max_back - steps,
+                    mem_data, phdrs, big_endian, flat_mem, flat_base, use_flat,
+                )
+                if mid_opt is .Some(mid) {
+                    let slot_ea = (mid.to_i64() + ins.simm.to_i64()).to_u32()
+                    let read_ea = if ins.opcode == 58u8 { slot_ea + 4u32 } else { slot_ea }
+                    let val_opt: Option<u32> = if use_flat {
+                        if read_ea >= flat_base && (read_ea & 3u32) == 0u32 {
+                            let idx = ((read_ea - flat_base) >> 2u32).to_u64()
+                            if idx < flat_mem.len() { .Some(flat_mem[idx]) } else { .None }
+                        } else { .None }
+                    } else {
+                        elf_read_vaddr_u32(mem_data, phdrs, read_ea, big_endian)
+                    }
+                    if val_opt is .Some(v) {
+                        return .Some(v)
+                    }
+                }
+            }
+            return .None
+        }
+        // Any other write to reg ends the chain (skip stores since rd is source)
+        if ins.opcode == 36u8 || ins.opcode == 37u8 || ins.opcode == 38u8 || ins.opcode == 39u8 ||
+           ins.opcode == 44u8 || ins.opcode == 45u8 || ins.opcode == 62u8 ||
+           ins.opcode == 16u8 || ins.opcode == 18u8 || ins.opcode == 19u8 ||
+           ins.opcode == 10u8 || ins.opcode == 11u8 {
+            continue
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn score_table_distance(bctr_addr: u32, targets: [u32]) -> u64 {
+    if targets.len() == 0u64 { return 0xFFFFFFFFFFFFFFFFu64 }
+    let max_d: u64 = 0u64
+    for i in 0u64..targets.len() {
+        let t = targets[i]
+        let d = if t >= bctr_addr { (t - bctr_addr).to_u64() } else { (bctr_addr - t).to_u64() }
+        if d > max_d { max_d = d }
+    }
+    max_d
+}
+
+@overflow(wrap)
+priv fn discover_jump_tables_core(
+    insns: [PpuInsnFast],
+    tocs: [u32],
+    text_lo: u32,
+    text_hi: u32,
+    mem_data: [u8],
+    phdrs: [ProgramHeader],
+    big_endian: bool,
+    flat_mem: [u32],
+    flat_base: u32,
+    use_flat: bool,
+) -> Vec<JumpTable> {
+    let out: Vec<JumpTable> = []
+    let n = insns.len()
+    for i in 1u64..n {
+        let bctr = insns[i]
+        if !fast_is_bctr(bctr) { continue }
+        let mt = insns[i - 1u64]
+        if !(mt.opcode == 31u8 && mt.xo == 467u16 && mt.uimm == 9u32) { continue }
+        let ctr_reg = mt.rd
+
+        // Look back up to 16 instructions for lwzx, optional add, slwi, and cmplwi
+        let win_start = if i > 16u64 { i - 16u64 } else { 0u64 }
+        let has_lwzx = false
+        let lwzx_idx: u64 = 0u64
+        let lwzx_rd: u8 = 0u8
+        let lwzx_ra: u8 = 0u8
+        let lwzx_rb: u8 = 0u8
+        let has_add = false
+        let add_other_reg: u8 = 0u8
+        let bound: u32 = 0u32
+        let has_bound = false
+        let idx_reg: u8 = 0u8
+
+        let j = i - 1u64
+        while j > win_start {
+            j = j - 1u64
+            let ins = insns[j]
+            // add rCtr, rLoaded, rBase  (or rBase, rLoaded)
+            if !has_lwzx && ins.opcode == 31u8 && (ins.xo & 0x1FFu16) == 266u16 && ins.rd == ctr_reg {
+                has_add = true
+                // We will match which operand is the base once we see lwzx
+                add_other_reg = ins.rb
+                ctr_reg = ins.ra
+                continue
+            }
+            if !has_lwzx && ins.opcode == 31u8 && ins.xo == 23u16 {
+                has_lwzx = true
+                lwzx_idx = j
+                lwzx_rd = ins.rd
+                lwzx_ra = ins.ra
+                lwzx_rb = ins.rb
+                if has_add {
+                    // Check if add combined lwzx_rd with one of (ra, rb)
+                    if ctr_reg == lwzx_rd {
+                        // add_other_reg is already the table base
+                    } else if add_other_reg == lwzx_rd {
+                        add_other_reg = ctr_reg
+                    } else {
+                        has_add = false
+                    }
+                }
+                continue
+            }
+            // slwi rIdx, rSrc, 2 (rlwinm sh=2, mb=0, me=29)
+            if ins.opcode == 21u8 && ins.sh == 2u8 && ins.mb == 0u8 && ins.me == 29u8 && idx_reg == 0u8 {
+                idx_reg = ins.rd
+                continue
+            }
+            // cmplwi crN, rX, bound
+            if ins.opcode == 10u8 && !ins.l_bit && !has_bound {
+                bound = ins.uimm
+                has_bound = true
+                if idx_reg == 0u8 { idx_reg = ins.ra }
+            }
+        }
+        if !has_lwzx { continue }
+
+        // Candidate base registers in priority order:
+        // if offset-table `add` paired a specific register with lwzx_rd, try it first!
+        let cand_regs: Vec<u8> = []
+        if has_add && (add_other_reg == lwzx_ra || add_other_reg == lwzx_rb) {
+            cand_regs.push(add_other_reg)
+        }
+        if lwzx_ra != 0u8 && (cand_regs.len() == 0u64 || cand_regs[0] != lwzx_ra) {
+            cand_regs.push(lwzx_ra)
+        }
+        if lwzx_rb != 0u8 {
+            let dup = false
+            for ci in 0u64..cand_regs.len() {
+                if cand_regs[ci] == lwzx_rb { dup = true }
+            }
+            if !dup { cand_regs.push(lwzx_rb) }
+        }
+
+        // Score all (toc, base_reg) candidates.
+        // Rules from test_ppu_jumptables.py:
+        //   1. Prefer targets nearest to bctr when TOCs differ (multi-TOC)
+        //   2. Among candidates from the same TOC (or similar distance), prefer most valid targets
+        //   3. Ties keep the earlier candidate
+        let best_targets: Vec<u32> = []
+        let best_base: u32 = 0u32
+        let best_reg: u8 = 0u8
+        let best_is_off = false
+        let best_dist: u64 = 0xFFFFFFFFFFFFFFFFu64
+        let best_toc: u32 = 0u32
+        let has_best = false
+
+        let toc_list: Vec<u32> = []
+        if tocs.len() == 0u64 {
+            toc_list.push(0u32)
+        } else {
+            for ti in 0u64..tocs.len() { toc_list.push(tocs[ti]) }
+        }
+
+        for ti in 0u64..toc_list.len() {
+            let toc = toc_list[ti]
+            for ci in 0u64..cand_regs.len() {
+                let creg = cand_regs[ci]
+                let .Some(tbl_addr) = resolve_reg_addr_backward(
+                    insns, lwzx_idx, creg, toc, 48u64,
+                    mem_data, phdrs, big_endian, flat_mem, flat_base, use_flat,
+                ) else { continue }
+
+                let is_off = has_add && (creg == add_other_reg)
+                let tgts = read_jump_table_from_base(
+                    tbl_addr, is_off, bound, has_bound,
+                    text_lo, text_hi, 256u32,
+                    mem_data, phdrs, big_endian, flat_mem, flat_base, use_flat,
+                )
+                if tgts.len() == 0u64 { continue }
+                let dist = score_table_distance(bctr.addr, tgts.view_of())
+
+                let take = false
+                if !has_best {
+                    take = true
+                } else if toc != best_toc {
+                    // Multi-TOC: near targets beat more targets far away
+                    let near_thresh = 0x100000u64
+                    let cur_near = dist < near_thresh
+                    let best_near = best_dist < near_thresh
+                    if cur_near && !best_near {
+                        take = true
+                    } else if cur_near == best_near {
+                        if dist < best_dist && tgts.len() >= 2u64 {
+                            take = true
+                        } else if dist == best_dist && tgts.len() > best_targets.len() {
+                            take = true
+                        }
+                    }
+                } else {
+                    // Same TOC: most validated targets wins; ties keep earlier candidate
+                    if tgts.len() > best_targets.len() {
+                        take = true
+                    }
+                }
+                if take {
+                    has_best = true
+                    best_targets = move tgts
+                    best_base = tbl_addr
+                    best_reg = creg
+                    best_is_off = is_off
+                    best_dist = dist
+                    best_toc = toc
+                }
+            }
+        }
+
+        if has_best && best_targets.len() >= 1u64 {
+            out.push(JumpTable {
+                bctr_addr: bctr.addr,
+                table_addr: best_base,
+                index_reg: idx_reg,
+                base_reg: best_reg,
+                bound,
+                has_bound,
+                is_offset_table: best_is_off,
+                targets: move best_targets,
+            })
+        }
+    }
+    out
+}
+
+pub fn discover_jump_tables_flat(
+    insns: [PpuInsnFast],
+    tocs: [u32],
+    text_lo: u32,
+    text_hi: u32,
+    flat_mem: [u32],
+    flat_base: u32,
+) -> Vec<JumpTable> {
+    let empty_bytes: [u8] = []
+    let empty_phdrs: [ProgramHeader] = []
+    discover_jump_tables_core(
+        insns, tocs, text_lo, text_hi,
+        empty_bytes, empty_phdrs, true,
+        flat_mem, flat_base, true,
+    )
+}
+
+pub fn discover_jump_tables(
+    insns: [PpuInsn],
+    tocs: [u32],
+    text_lo: u32,
+    text_hi: u32,
+    mem_data: [u8],
+    phdrs: [ProgramHeader],
+    big_endian: bool,
+) -> Vec<JumpTable> {
+    let fast = Vec.with_capacity<PpuInsnFast>(insns.len())
+    for i in 0u64..insns.len() {
+        fast.push(decode_ppu_fast(insns[i].raw, insns[i].addr))
+    }
+    let empty_flat: [u32] = []
+    discover_jump_tables_core(
+        fast.view_of(), tocs, text_lo, text_hi,
+        mem_data, phdrs, big_endian,
+        empty_flat, 0u32, false,
+    )
+}
+
+// ============================================================================
+// Full Multi-Pass Function Discovery & ELF64 Analysis
+// ============================================================================
+
+priv struct FuncRec {
+    pub start: u32
+    pub end: u32
+    pub stack_size: u32
+    pub has_prologue: bool
+    pub has_epilogue: bool
+    pub is_leaf: bool
+    pub is_import_stub: bool
+    pub calls: Vec<u32>
+}
+
+priv fn make_func_rec(start: u32, end: u32) -> FuncRec {
+    FuncRec {
+        start,
+        end,
+        stack_size: 0u32,
+        has_prologue: false,
+        has_epilogue: false,
+        is_leaf: false,
+        is_import_stub: false,
+        calls: [],
+    }
+}
+
+priv fn addr_to_idx_opt(insns: [PpuInsnFast], seg_lo: u32, seg_hi: u32, addr: u32) -> Option<u64> {
+    if addr < seg_lo || addr >= seg_hi || (addr & 3u32) != 0u32 {
+        return .None
+    }
+    let idx = ((addr - seg_lo) >> 2u32).to_u64()
+    if idx < insns.len() && insns[idx].addr == addr {
+        return .Some(idx)
+    }
+    // Binary search fallback if multi-segment
+    let lo: u64 = 0u64
+    let hi: u64 = insns.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let ma = insns[mid].addr
+        if ma == addr { return .Some(mid) }
+        if ma < addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn lower_bound_u32(sorted: [u32], val: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if sorted[mid] < val { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn is_covered_by(starts: [u32], ends: [u32], addr: u32) -> bool {
+    if starts.len() == 0u64 { return false }
+    let lo: u64 = 0u64
+    let hi: u64 = starts.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if starts[mid] <= addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return false }
+    addr < ends[lo - 1u64]
+}
+
+priv fn sorted_starts_and_ends(fmap: Map<u32, FuncRec>) -> (Vec<u32>, Vec<u32>) {
+    let keys_u64: Vec<u64> = Vec.with_capacity<u64>(fmap.len())
+    fmap.for_each({ k, _v => keys_u64.push(k.to_u64()) })
+    keys_u64.sort_u64()
+    let starts: Vec<u32> = Vec.with_capacity<u32>(keys_u64.len())
+    let ends: Vec<u32> = Vec.with_capacity<u32>(keys_u64.len())
+    for i in 0u64..keys_u64.len() {
+        let s = keys_u64[i].to_u32()
+        starts.push(s)
+        let end_v = match fmap.get_view(s) {
+            .Some(r) => r.end,
+            .None => s + 4u32,
+        }
+        ends.push(end_v)
+    }
+    (starts, ends)
+}
+
+@overflow(wrap)
+pub fn analyze_elf_functions(elf_bytes: [u8]) -> Result<ElfAnalysis, str> {
+    let elf = match parse_elf64(elf_bytes) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let be = elf.header.big_endian
+
+    // Collect executable PT_LOAD instructions using zero-alloc fast decoder
+    let all_insns: Vec<PpuInsnFast> = []
+    let seg_lo: u32 = 0u32
+    let seg_hi: u32 = 0u32
+    let has_seg = false
+    for i in 0u64..elf.program_headers.len() {
+        let ph = elf.program_headers[i]
+        if ph.p_type == PT_LOAD && (ph.p_flags & PF_X) != 0u32 && ph.p_filesz >= 4u64 {
+            let base = ph.p_vaddr.to_u32()
+            let off_start = ph.p_offset
+            let words = ph.p_filesz / 4u64
+            if !has_seg {
+                seg_lo = base
+                seg_hi = base + (words * 4u64).to_u32()
+                has_seg = true
+            } else {
+                if base < seg_lo { seg_lo = base }
+                let end = base + (words * 4u64).to_u32()
+                if end > seg_hi { seg_hi = end }
+            }
+            for wi in 0u64..words {
+                let fo = off_start + wi * 4u64
+                if fo + 4u64 > elf_bytes.len() { break }
+                let raw = if be { ps3_core.read_be_u32(elf_bytes, fo) } else { ps3_core.read_le_u32(elf_bytes, fo) }
+                all_insns.push(decode_ppu_fast(raw, base + (wi * 4u64).to_u32()))
+            }
+        }
+    }
+
+    let insn_view = all_insns.view_of()
+    let n = insn_view.len()
+
+    // Collect OPD seeds + ELF entry
+    let seeds = Set.new<u32>()
+    let seed_lo: u32 = 0xFFFFFFFFu32
+    let seed_hi: u32 = 0u32
+    for i in 0u64..elf.opd_entries.len() {
+        let fa = elf.opd_entries[i].func_addr
+        if fa >= seg_lo && fa < seg_hi && (fa & 3u32) == 0u32 {
+            let _ = seeds.insert(fa)
+            if fa < seed_lo { seed_lo = fa }
+            if fa > seed_hi { seed_hi = fa }
+        }
+    }
+    if elf.entry_code >= seg_lo && elf.entry_code < seg_hi && (elf.entry_code & 3u32) == 0u32 {
+        let _ = seeds.insert(elf.entry_code)
+        if elf.entry_code < seed_lo { seed_lo = elf.entry_code }
+        if elf.entry_code > seed_hi { seed_hi = elf.entry_code }
+    }
+    let opd_seed_count = seeds.len()
+
+    // Pass 1: Prologue functions (mflr r0; stw/std r0, X(r1); optional leading stwu/stdu r1,-Y(r1))
+    let fmap = Map.new<u32, FuncRec>()
+    let i: u64 = 0u64
+    while i < n {
+        let ins = insn_view[i]
+        if !fast_is_mflr_r0(ins) {
+            i = i + 1u64
+            continue
+        }
+        let found_store = false
+        let stack_sz: u32 = 0u32
+        let scan_end = if i + 5u64 < n { i + 5u64 } else { n }
+        for j in (i + 1u64)..scan_end {
+            let nxt = insn_view[j]
+            if fast_is_store_lr(nxt) { found_store = true }
+            if fast_is_stack_alloc(nxt) {
+                stack_sz = abs_simm(nxt.simm)
+                break
+            }
+        }
+        if !found_store {
+            i = i + 1u64
+            continue
+        }
+        let start_idx = i
+        if i > 0u64 && fast_is_stack_alloc(insn_view[i - 1u64]) {
+            start_idx = i - 1u64
+            stack_sz = abs_simm(insn_view[i - 1u64].simm)
+        }
+        let fstart = insn_view[start_idx].addr
+        let rec = make_func_rec(fstart, fstart + 4u32)
+        rec.stack_size = stack_sz
+        rec.has_prologue = true
+
+        let fend: u32 = 0u32
+        let has_end = false
+        let end_lim = if i + 4096u64 < n { i + 4096u64 } else { n }
+        for j in (i + 1u64)..end_lim {
+            let cur = insn_view[j]
+            if fast_is_bl(cur) {
+                rec.calls.push(cur.branch_target)
+            }
+            if fast_is_blr(cur) {
+                let lb = if j >= 3u64 { j - 3u64 } else { 0u64 }
+                for k in lb..j {
+                    if fast_is_mtlr_r0(insn_view[k]) {
+                        rec.has_epilogue = true
+                        break
+                    }
+                }
+                fend = cur.addr + 4u32
+                has_end = true
+                i = j + 1u64
+                break
+            }
+            if j > i + 2u64 && fast_is_mflr_r0(cur) {
+                fend = cur.addr
+                has_end = true
+                i = j
+                break
+            }
+        }
+        if !has_end {
+            let fallback_idx = if i + 100u64 < n { i + 100u64 } else { n - 1u64 }
+            fend = insn_view[fallback_idx].addr + 4u32
+            i = i + 1u64
+        }
+        rec.end = fend
+        if fend >= fstart + 8u32 {
+            let _ = fmap.put(fstart, move rec)
+        }
+    }
+
+    // Collect all valid `bl` targets within OPD code span or covered functions
+    let (cov_s1, cov_e1) = sorted_starts_and_ends(fmap)
+    let bl_targets = Set.new<u32>()
+    let has_span = !seeds.is_empty()
+    for idx in 0u64..n {
+        let ins = insn_view[idx]
+        if fast_is_bl(ins) {
+            let in_span = has_span && ins.addr >= seed_lo && ins.addr <= seed_hi
+            if in_span || is_covered_by(cov_s1.view_of(), cov_e1.view_of(), ins.addr) {
+                let t = ins.branch_target
+                if t >= seg_lo && t < seg_hi && (t & 3u32) == 0u32 {
+                    let _ = bl_targets.insert(t)
+                }
+            }
+        }
+    }
+
+    // Pass 2: Leaf / bl-target functions
+    bl_targets.for_each({ target =>
+        if fmap.contains(target) { return }
+        let .Some(idx) = addr_to_idx_opt(insn_view, seg_lo, seg_hi, target) else { return }
+        let rec = make_func_rec(target, target + 4u32)
+        rec.is_leaf = true
+        let found_end = false
+        let lim = if idx + 200u64 < n { idx + 200u64 } else { n }
+        for j in idx..lim {
+            let cur = insn_view[j]
+            if fast_is_bl(cur) {
+                rec.calls.push(cur.branch_target)
+                rec.is_leaf = false
+            }
+            if fast_is_blr(cur) {
+                rec.end = cur.addr + 4u32
+                found_end = true
+                break
+            }
+            if cur.addr != target && fmap.contains(cur.addr) {
+                rec.end = cur.addr
+                found_end = true
+                break
+            }
+        }
+        if found_end && rec.end >= target + 8u32 {
+            let _ = fmap.put(target, move rec)
+        }
+    })
+
+    // Pass 3: OPD & entry seeds + drop prologue slivers
+    if !seeds.is_empty() {
+        let all_s_u64: Vec<u64> = []
+        fmap.for_each({ k, _v => all_s_u64.push(k.to_u64()) })
+        seeds.for_each({ k =>
+            if !fmap.contains(k) { all_s_u64.push(k.to_u64()) }
+        })
+        all_s_u64.sort_u64()
+        let all_s: Vec<u32> = Vec.with_capacity<u32>(all_s_u64.len())
+        for k in 0u64..all_s_u64.len() { all_s.push(all_s_u64[k].to_u32()) }
+        let all_s_view = all_s.view_of()
+
+        seeds.for_each({ s =>
+            if fmap.contains(s) { return }
+            let .Some(idx) = addr_to_idx_opt(insn_view, seg_lo, seg_hi, s) else { return }
+            let pos = lower_bound_u32(all_s_view, s)
+            let has_nxt = pos + 1u64 < all_s_view.len()
+            let nxt: u32 = if has_nxt { all_s_view[pos + 1u64] } else { seg_hi }
+            let fend = nxt
+            let lim = if idx + 2000u64 < n { idx + 2000u64 } else { n }
+            for j in idx..lim {
+                let cur = insn_view[j]
+                if has_nxt && cur.addr >= nxt {
+                    fend = nxt
+                    break
+                }
+                if fast_is_blr(cur) {
+                    fend = cur.addr + 4u32
+                    break
+                }
+            }
+            if fend < s + 4u32 { fend = s + 4u32 }
+            let _ = fmap.put(s, make_func_rec(s, fend))
+        })
+
+        // Drop heuristic-only prologue slivers sitting <= 32 bytes after a seed
+        let seed_u64: Vec<u64> = []
+        seeds.for_each({ s => seed_u64.push(s.to_u64()) })
+        seed_u64.sort_u64()
+        let seed_sorted: Vec<u32> = Vec.with_capacity<u32>(seed_u64.len())
+        for k in 0u64..seed_u64.len() { seed_sorted.push(seed_u64[k].to_u32()) }
+        let seed_view = seed_sorted.view_of()
+
+        let drop_list: Vec<u32> = []
+        fmap.for_each({ st, _v =>
+            if seeds.contains(st) || bl_targets.contains(st) { return }
+            let pos = lower_bound_u32(seed_view, st)
+            if pos == 0u64 { return }
+            let sd = seed_view[pos - 1u64]
+            if sd == st || st - sd > 32u32 { return }
+            let .Some(idx0) = addr_to_idx_opt(insn_view, seg_lo, seg_hi, sd) else { return }
+            let .Some(idx1) = addr_to_idx_opt(insn_view, seg_lo, seg_hi, st) else { return }
+            let has_sep = false
+            for k in idx0..idx1 {
+                if fast_is_uncond_end(insn_view[k]) {
+                    has_sep = true
+                    break
+                }
+            }
+            if !has_sep { drop_list.push(st) }
+        })
+        for d in 0u64..drop_list.len() {
+            let _ = fmap.remove(drop_list[d])
+        }
+    }
+
+    // Pass 4: Discover import stubs & ensure they are registered as functions
+    let stubs = discover_import_stubs_fast(insn_view)
+    let stub_set = Set.new<u32>()
+    for si in 0u64..stubs.len() {
+        let st = stubs[si]
+        let _ = stub_set.insert(st.addr)
+        let rec = make_func_rec(st.addr, st.end)
+        rec.is_import_stub = true
+        let _ = fmap.put(st.addr, move rec)
+    }
+
+    // Pass 5: Promote uncovered call targets (e.g. PLT thunks)
+    let (cov_s2, cov_e2) = sorted_starts_and_ends(fmap)
+    let extra_calls: Vec<u32> = []
+    for idx in 0u64..n {
+        let ins = insn_view[idx]
+        if fast_is_bl(ins) && is_covered_by(cov_s2.view_of(), cov_e2.view_of(), ins.addr) {
+            let t = ins.branch_target
+            if t >= seg_lo && t < seg_hi && !fmap.contains(t) &&
+               !is_covered_by(cov_s2.view_of(), cov_e2.view_of(), t) {
+                extra_calls.push(t)
+            }
+        }
+    }
+    for ei in 0u64..extra_calls.len() {
+        let t = extra_calls[ei]
+        if fmap.contains(t) { continue }
+        let .Some(idx) = addr_to_idx_opt(insn_view, seg_lo, seg_hi, t) else { continue }
+        let end = t + 4u32
+        let lim = if idx + 64u64 < n { idx + 64u64 } else { n }
+        for j in idx..lim {
+            let cur = insn_view[j]
+            if j > idx && fmap.contains(cur.addr) {
+                end = cur.addr
+                break
+            }
+            end = cur.addr + 4u32
+            if fast_is_uncond_end(cur) { break }
+        }
+        let _ = fmap.put(t, make_func_rec(t, end))
+    }
+
+    // Pass 6: Overlap clipping & build sorted Vec<AnalyzedFunc>
+    let (s_starts, _s_ends) = sorted_starts_and_ends(fmap)
+    let funcs: Vec<AnalyzedFunc> = Vec.with_capacity<AnalyzedFunc>(s_starts.len())
+    let idx_of_func = Map.new<u32, u64>()
+    for fi in 0u64..s_starts.len() {
+        let st = s_starts[fi]
+        let has_nxt = fi + 1u64 < s_starts.len()
+        let nxt: u32 = if has_nxt { s_starts[fi + 1u64] } else { seg_hi }
+        let rec = match fmap.get_view(st) {
+            .Some(r) => AnalyzedFunc {
+                start: r.start,
+                end: r.end,
+                size: 0u32,
+                stack_size: r.stack_size,
+                has_prologue: r.has_prologue,
+                has_epilogue: r.has_epilogue,
+                is_leaf: r.is_leaf,
+                is_import_stub: r.is_import_stub || stub_set.contains(st),
+                calls: [],
+                callers: [],
+            },
+            .None => AnalyzedFunc {
+                start: st,
+                end: st + 4u32,
+                size: 4u32,
+                stack_size: 0u32,
+                has_prologue: false,
+                has_epilogue: false,
+                is_leaf: false,
+                is_import_stub: stub_set.contains(st),
+                calls: [],
+                callers: [],
+            },
+        }
+        if has_nxt && rec.end > nxt {
+            rec.end = nxt
+        }
+        if rec.end <= rec.start {
+            rec.end = if has_nxt && rec.start + 4u32 > nxt { nxt } else { rec.start + 4u32 }
+        }
+        rec.size = rec.end - rec.start
+        // Populate direct bl calls within clipped range
+        if addr_to_idx_opt(insn_view, seg_lo, seg_hi, rec.start) is .Some(j0) {
+            let j = j0
+            while j < n && insn_view[j].addr < rec.end {
+                if fast_is_bl(insn_view[j]) {
+                    rec.calls.push(insn_view[j].branch_target)
+                }
+                j = j + 1u64
+            }
+        }
+        let _ = idx_of_func.put(st, funcs.len())
+        funcs.push(move rec)
+    }
+
+    // Pass 7: Populate callers (call graph)
+    for fi in 0u64..funcs.len() {
+        let caller_addr = funcs[fi].start
+        let ncalls = funcs[fi].calls.len()
+        for ci in 0u64..ncalls {
+            let callee = funcs[fi].calls[ci]
+            if idx_of_func.get_view(callee) is .Some(tidx) {
+                funcs[tidx].callers.push(caller_addr)
+            }
+        }
+    }
+
+    // Pass 8: Jump-table recovery across executable code
+    let tocs: Vec<u32> = []
+    if elf.module_toc != 0u32 { tocs.push(elf.module_toc) }
+    if elf.entry_toc != 0u32 && elf.entry_toc != elf.module_toc { tocs.push(elf.entry_toc) }
+    let empty_flat: [u32] = []
+    let jts = discover_jump_tables_core(
+        insn_view, tocs.view_of(), seg_lo, seg_hi,
+        elf_bytes, elf.program_headers.view_of(), be,
+        empty_flat, 0u32, false,
+    )
+
+    .Ok(ElfAnalysis {
+        elf,
+        functions: move funcs,
+        import_stubs: move stubs,
+        jump_tables: move jts,
+        text_lo: seg_lo,
+        text_hi: seg_hi,
+        opd_seed_count,
+        exec_insn_count: n,
+    })
+}
+
+@overflow(wrap)
+pub fn extract_func_insns(elf_bytes: [u8], analysis: ElfAnalysis, func_idx: u64) -> Vec<PpuInsn> {
+    let out: Vec<PpuInsn> = []
+    if func_idx >= analysis.functions.len() { return out }
+    let f = analysis.functions[func_idx]
+    let be = analysis.elf.header.big_endian
+    let phs = analysis.elf.program_headers.view_of()
+    let va = f.start
+    while va < f.end {
+        let .Some(w) = elf_read_vaddr_u32(elf_bytes, phs, va, be) else { break }
+        out.push(decode_ppu_insn(w, va))
+        va = va + 4u32
+    }
+    out
+}

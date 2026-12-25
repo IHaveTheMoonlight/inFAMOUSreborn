@@ -1,0 +1,714 @@
+namespace ps3_platform
+
+// ============================================================================
+// Monotonic Clock, PS3 Timebase (79.8 MHz), Frame Pacing, HzStats & Histogram
+// Ports: include/ps3emu/hz_stats.h + win32_compat.c mono_ns / timer helpers
+// ============================================================================
+
+pub const PS3_TIMEBASE_HZ: u64 = 79_800_000u64
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+pub const NS_PER_MS: u64 = 1_000_000u64
+pub const NS_PER_US: u64 = 1_000u64
+pub const US_PER_SEC: u64 = 1_000_000u64
+pub const MS_PER_SEC: u64 = 1_000u64
+
+// Exact wide-integer scaling: mul_div_u64(x, num, den) = floor(x * num / den)
+// without intermediate u64 overflow.
+pub fn mul_div_u64(x: u64, num: u64, den: u64) -> u64 {
+    if den == 0u64 { return 0u64 }
+    let w = std.u64.mul_wide(x, num)
+    if w.hi >= den {
+        return 0xFFFFFFFFFFFFFFFFu64
+    }
+    let res: Option<(u64, u64)> = try std.u64.div_rem_wide(w, den)
+    match res {
+        .Some((q, _r)) => q,
+        .None => 0xFFFFFFFFFFFFFFFFu64,
+    }
+}
+
+pub fn ticks_from_ns(ns: u64) -> u64 {
+    mul_div_u64(ns, PS3_TIMEBASE_HZ, NS_PER_SEC)
+}
+
+pub fn ns_from_ticks(ticks: u64) -> u64 {
+    mul_div_u64(ticks, NS_PER_SEC, PS3_TIMEBASE_HZ)
+}
+
+pub fn ticks_from_us(us: u64) -> u64 {
+    mul_div_u64(us, PS3_TIMEBASE_HZ, US_PER_SEC)
+}
+
+pub fn us_from_ticks(ticks: u64) -> u64 {
+    mul_div_u64(ticks, US_PER_SEC, PS3_TIMEBASE_HZ)
+}
+
+pub fn ticks_from_ms(ms: u64) -> u64 {
+    mul_div_u64(ms, PS3_TIMEBASE_HZ, MS_PER_SEC)
+}
+
+pub fn ms_from_ticks(ticks: u64) -> u64 {
+    mul_div_u64(ticks, MS_PER_SEC, PS3_TIMEBASE_HZ)
+}
+
+// ============================================================================
+// High-Resolution Monotonic Clock & Sleep Helpers
+// ============================================================================
+
+pub fn monotonic_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+pub fn wall_now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+pub fn timebase_now() -> u64 needs { std.sys.Clock } {
+    ticks_from_ns(std.sys.Clock.now())
+}
+
+pub fn sleep_ns(ns: u64) needs { std.sys.Clock } {
+    if ns == 0u64 { return }
+    std.time.sleep(std.time.nanos(ns))
+}
+
+pub fn sleep_us(us: u64) needs { std.sys.Clock } {
+    if us == 0u64 { return }
+    std.time.sleep(std.time.nanos(us * NS_PER_US))
+}
+
+pub fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    if ms == 0u64 { return }
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+// ============================================================================
+// Frame Pacer (Target FPS deadline scheduling)
+// ============================================================================
+
+pub struct FramePacer {
+    pub target_fps: u32
+    pub target_frame_ns: u64
+    pub next_deadline_ns: u64
+    pub last_present_ns: u64
+    pub last_frame_ns: u64
+    pub frame_count: u64
+    pub dropped_frames: u64
+}
+
+pub fn frame_interval_ns(target_fps: u32) -> u64 {
+    if target_fps == 0u32 { return 0u64 }
+    NS_PER_SEC / target_fps.to_u64()
+}
+
+pub fn FramePacer.new(target_fps: u32) -> FramePacer {
+    FramePacer {
+        target_fps,
+        target_frame_ns: frame_interval_ns(target_fps),
+        next_deadline_ns: 0u64,
+        last_present_ns: 0u64,
+        last_frame_ns: 0u64,
+        frame_count: 0u64,
+        dropped_frames: 0u64,
+    }
+}
+
+pub fn FramePacer.set_target_fps(mut p: FramePacer, target_fps: u32) {
+    p.target_fps = target_fps
+    p.target_frame_ns = frame_interval_ns(target_fps)
+    p.next_deadline_ns = 0u64
+}
+
+pub fn FramePacer.compute_sleep_ns(p: FramePacer, now_ns: u64) -> u64 {
+    if p.target_frame_ns == 0u64 || p.next_deadline_ns == 0u64 {
+        return 0u64
+    }
+    if now_ns < p.next_deadline_ns {
+        p.next_deadline_ns - now_ns
+    } else {
+        0u64
+    }
+}
+
+// Advances frame state using caller-supplied timestamp (deterministic for tests).
+// Returns the sleep duration (ns) that should be applied before next present.
+pub fn FramePacer.mark_presented(mut p: FramePacer, now_ns: u64) -> u64 {
+    if p.frame_count > 0u64 && now_ns >= p.last_present_ns {
+        p.last_frame_ns = now_ns - p.last_present_ns
+    }
+    p.last_present_ns = now_ns
+    p.frame_count = p.frame_count + 1u64
+
+    if p.target_frame_ns == 0u64 {
+        p.next_deadline_ns = 0u64
+        return 0u64
+    }
+
+    if p.next_deadline_ns == 0u64 {
+        p.next_deadline_ns = now_ns + p.target_frame_ns
+        return p.target_frame_ns
+    }
+
+    if now_ns > p.next_deadline_ns + p.target_frame_ns {
+        // Missed more than one frame slot: count dropped slots and resync.
+        let behind = now_ns - p.next_deadline_ns
+        p.dropped_frames = p.dropped_frames + (behind / p.target_frame_ns)
+        p.next_deadline_ns = now_ns + p.target_frame_ns
+        return p.target_frame_ns
+    }
+
+    p.next_deadline_ns = p.next_deadline_ns + p.target_frame_ns
+    if p.next_deadline_ns > now_ns {
+        p.next_deadline_ns - now_ns
+    } else {
+        0u64
+    }
+}
+
+pub fn FramePacer.pace_next(mut p: FramePacer) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wait = p.compute_sleep_ns(now)
+    if wait > 0u64 {
+        std.time.sleep(std.time.nanos(wait))
+    }
+    let after = std.sys.Clock.now()
+    let _ = p.mark_presented(after)
+    wait
+}
+
+pub fn FramePacer.fps_estimate(p: FramePacer) -> f64 {
+    if p.last_frame_ns == 0u64 { return 0.0f64 }
+    NS_PER_SEC.to_f64() / p.last_frame_ns.to_f64()
+}
+
+// ============================================================================
+// HzStats Cumulative Hitch Attribution Counters (exact port of hz_stats.h)
+// ============================================================================
+
+pub const HZ_FS_TSC: u64 = 0u64
+pub const HZ_FS_BYTES: u64 = 1u64
+pub const HZ_FS_N: u64 = 2u64
+pub const HZ_FS_MAIN_TSC: u64 = 3u64
+pub const HZ_FS_MAIN_N: u64 = 4u64
+pub const HZ_SHC_TSC: u64 = 5u64
+pub const HZ_SHC_N: u64 = 6u64
+pub const HZ_SHC_MISS: u64 = 7u64
+pub const HZ_VS_TSC: u64 = 8u64
+pub const HZ_VS_N: u64 = 9u64
+pub const HZ_PSO_TSC: u64 = 10u64
+pub const HZ_PSO_N: u64 = 11u64
+pub const HZ_TEX_TSC: u64 = 12u64
+pub const HZ_TEX_NEW: u64 = 13u64
+pub const HZ_TEX_BYTES: u64 = 14u64
+pub const HZ_FIOS_TSC: u64 = 15u64
+pub const HZ_FIOS_N: u64 = 16u64
+pub const HZ_FIOS_MAIN_TSC: u64 = 17u64
+pub const HZ_GFLIP_N: u64 = 18u64
+pub const HZ_GFLIP_LAST_TSC: u64 = 19u64
+pub const HZ_GFLIP_MAX_TSC: u64 = 20u64
+pub const HZ_COUNT: u64 = 32u64
+
+pub fn hz_counter_name(idx: u64) -> str {
+    match idx {
+        0 => "fs_tsc",
+        1 => "fs_bytes",
+        2 => "fs_n",
+        3 => "fs_main_tsc",
+        4 => "fs_main_n",
+        5 => "shc_tsc",
+        6 => "shc_n",
+        7 => "shc_miss",
+        8 => "vs_tsc",
+        9 => "vs_n",
+        10 => "pso_tsc",
+        11 => "pso_n",
+        12 => "tex_tsc",
+        13 => "tex_new",
+        14 => "tex_bytes",
+        15 => "fios_tsc",
+        16 => "fios_n",
+        17 => "fios_main_tsc",
+        18 => "gflip_n",
+        19 => "gflip_last_tsc",
+        20 => "gflip_max_tsc",
+        _ => "reserved",
+    }
+}
+
+pub struct HzSnapshot {
+    pub counters: [i64; 32]
+    pub ticks_per_sec: u64
+    pub captured_ns: u64
+}
+
+pub fn HzSnapshot.zero() -> HzSnapshot {
+    HzSnapshot {
+        counters: [0i64; 32],
+        ticks_per_sec: NS_PER_SEC,
+        captured_ns: 0u64,
+    }
+}
+
+pub fn HzSnapshot.diff(curr: HzSnapshot, prev: HzSnapshot) -> HzSnapshot {
+    let out: [i64; 32] = [0i64; 32]
+    for i in 0u64..HZ_COUNT {
+        out[i] = curr.counters[i] - prev.counters[i]
+    }
+    // Preserve max gap snapshot directly rather than subtracting two maxima.
+    out[HZ_GFLIP_MAX_TSC] = curr.counters[HZ_GFLIP_MAX_TSC]
+    HzSnapshot {
+        counters: out,
+        ticks_per_sec: curr.ticks_per_sec,
+        captured_ns: if curr.captured_ns >= prev.captured_ns { curr.captured_ns - prev.captured_ns } else { 0u64 },
+    }
+}
+
+pub struct HzStats {
+    pub c0: std.sync.Atomic<u64>
+    pub c1: std.sync.Atomic<u64>
+    pub c2: std.sync.Atomic<u64>
+    pub c3: std.sync.Atomic<u64>
+    pub c4: std.sync.Atomic<u64>
+    pub c5: std.sync.Atomic<u64>
+    pub c6: std.sync.Atomic<u64>
+    pub c7: std.sync.Atomic<u64>
+    pub c8: std.sync.Atomic<u64>
+    pub c9: std.sync.Atomic<u64>
+    pub c10: std.sync.Atomic<u64>
+    pub c11: std.sync.Atomic<u64>
+    pub c12: std.sync.Atomic<u64>
+    pub c13: std.sync.Atomic<u64>
+    pub c14: std.sync.Atomic<u64>
+    pub c15: std.sync.Atomic<u64>
+    pub c16: std.sync.Atomic<u64>
+    pub c17: std.sync.Atomic<u64>
+    pub c18: std.sync.Atomic<u64>
+    pub c19: std.sync.Atomic<u64>
+    pub c20: std.sync.Atomic<u64>
+    pub c21: std.sync.Atomic<u64>
+    pub c22: std.sync.Atomic<u64>
+    pub c23: std.sync.Atomic<u64>
+    pub c24: std.sync.Atomic<u64>
+    pub c25: std.sync.Atomic<u64>
+    pub c26: std.sync.Atomic<u64>
+    pub c27: std.sync.Atomic<u64>
+    pub c28: std.sync.Atomic<u64>
+    pub c29: std.sync.Atomic<u64>
+    pub c30: std.sync.Atomic<u64>
+    pub c31: std.sync.Atomic<u64>
+    pub ticks_per_sec: u64
+}
+
+pub fn HzStats.new() -> HzStats {
+    HzStats {
+        c0: std.sync.Atomic.new(0u64), c1: std.sync.Atomic.new(0u64),
+        c2: std.sync.Atomic.new(0u64), c3: std.sync.Atomic.new(0u64),
+        c4: std.sync.Atomic.new(0u64), c5: std.sync.Atomic.new(0u64),
+        c6: std.sync.Atomic.new(0u64), c7: std.sync.Atomic.new(0u64),
+        c8: std.sync.Atomic.new(0u64), c9: std.sync.Atomic.new(0u64),
+        c10: std.sync.Atomic.new(0u64), c11: std.sync.Atomic.new(0u64),
+        c12: std.sync.Atomic.new(0u64), c13: std.sync.Atomic.new(0u64),
+        c14: std.sync.Atomic.new(0u64), c15: std.sync.Atomic.new(0u64),
+        c16: std.sync.Atomic.new(0u64), c17: std.sync.Atomic.new(0u64),
+        c18: std.sync.Atomic.new(0u64), c19: std.sync.Atomic.new(0u64),
+        c20: std.sync.Atomic.new(0u64), c21: std.sync.Atomic.new(0u64),
+        c22: std.sync.Atomic.new(0u64), c23: std.sync.Atomic.new(0u64),
+        c24: std.sync.Atomic.new(0u64), c25: std.sync.Atomic.new(0u64),
+        c26: std.sync.Atomic.new(0u64), c27: std.sync.Atomic.new(0u64),
+        c28: std.sync.Atomic.new(0u64), c29: std.sync.Atomic.new(0u64),
+        c30: std.sync.Atomic.new(0u64), c31: std.sync.Atomic.new(0u64),
+        ticks_per_sec: NS_PER_SEC,
+    }
+}
+
+@overflow(wrap)
+pub fn HzStats.add(h: HzStats, idx: u64, delta: i64) {
+    let d = delta.to_u64()
+    match idx {
+        0 => { let _ = h.c0.fetch_add(d, .Relaxed) },
+        1 => { let _ = h.c1.fetch_add(d, .Relaxed) },
+        2 => { let _ = h.c2.fetch_add(d, .Relaxed) },
+        3 => { let _ = h.c3.fetch_add(d, .Relaxed) },
+        4 => { let _ = h.c4.fetch_add(d, .Relaxed) },
+        5 => { let _ = h.c5.fetch_add(d, .Relaxed) },
+        6 => { let _ = h.c6.fetch_add(d, .Relaxed) },
+        7 => { let _ = h.c7.fetch_add(d, .Relaxed) },
+        8 => { let _ = h.c8.fetch_add(d, .Relaxed) },
+        9 => { let _ = h.c9.fetch_add(d, .Relaxed) },
+        10 => { let _ = h.c10.fetch_add(d, .Relaxed) },
+        11 => { let _ = h.c11.fetch_add(d, .Relaxed) },
+        12 => { let _ = h.c12.fetch_add(d, .Relaxed) },
+        13 => { let _ = h.c13.fetch_add(d, .Relaxed) },
+        14 => { let _ = h.c14.fetch_add(d, .Relaxed) },
+        15 => { let _ = h.c15.fetch_add(d, .Relaxed) },
+        16 => { let _ = h.c16.fetch_add(d, .Relaxed) },
+        17 => { let _ = h.c17.fetch_add(d, .Relaxed) },
+        18 => { let _ = h.c18.fetch_add(d, .Relaxed) },
+        19 => { let _ = h.c19.fetch_add(d, .Relaxed) },
+        20 => { let _ = h.c20.fetch_add(d, .Relaxed) },
+        21 => { let _ = h.c21.fetch_add(d, .Relaxed) },
+        22 => { let _ = h.c22.fetch_add(d, .Relaxed) },
+        23 => { let _ = h.c23.fetch_add(d, .Relaxed) },
+        24 => { let _ = h.c24.fetch_add(d, .Relaxed) },
+        25 => { let _ = h.c25.fetch_add(d, .Relaxed) },
+        26 => { let _ = h.c26.fetch_add(d, .Relaxed) },
+        27 => { let _ = h.c27.fetch_add(d, .Relaxed) },
+        28 => { let _ = h.c28.fetch_add(d, .Relaxed) },
+        29 => { let _ = h.c29.fetch_add(d, .Relaxed) },
+        30 => { let _ = h.c30.fetch_add(d, .Relaxed) },
+        31 => { let _ = h.c31.fetch_add(d, .Relaxed) },
+        _ => {},
+    }
+}
+
+pub fn HzStats.load(h: HzStats, idx: u64) -> i64 {
+    let v: u64 = match idx {
+        0 => h.c0.load(.Relaxed),
+        1 => h.c1.load(.Relaxed),
+        2 => h.c2.load(.Relaxed),
+        3 => h.c3.load(.Relaxed),
+        4 => h.c4.load(.Relaxed),
+        5 => h.c5.load(.Relaxed),
+        6 => h.c6.load(.Relaxed),
+        7 => h.c7.load(.Relaxed),
+        8 => h.c8.load(.Relaxed),
+        9 => h.c9.load(.Relaxed),
+        10 => h.c10.load(.Relaxed),
+        11 => h.c11.load(.Relaxed),
+        12 => h.c12.load(.Relaxed),
+        13 => h.c13.load(.Relaxed),
+        14 => h.c14.load(.Relaxed),
+        15 => h.c15.load(.Relaxed),
+        16 => h.c16.load(.Relaxed),
+        17 => h.c17.load(.Relaxed),
+        18 => h.c18.load(.Relaxed),
+        19 => h.c19.load(.Relaxed),
+        20 => h.c20.load(.Relaxed),
+        21 => h.c21.load(.Relaxed),
+        22 => h.c22.load(.Relaxed),
+        23 => h.c23.load(.Relaxed),
+        24 => h.c24.load(.Relaxed),
+        25 => h.c25.load(.Relaxed),
+        26 => h.c26.load(.Relaxed),
+        27 => h.c27.load(.Relaxed),
+        28 => h.c28.load(.Relaxed),
+        29 => h.c29.load(.Relaxed),
+        30 => h.c30.load(.Relaxed),
+        31 => h.c31.load(.Relaxed),
+        _ => 0u64,
+    }
+    v.to_i64()
+}
+
+pub fn HzStats.store(h: HzStats, idx: u64, val: i64) {
+    let v = val.to_u64()
+    match idx {
+        0 => h.c0.store(v, .Relaxed),
+        1 => h.c1.store(v, .Relaxed),
+        2 => h.c2.store(v, .Relaxed),
+        3 => h.c3.store(v, .Relaxed),
+        4 => h.c4.store(v, .Relaxed),
+        5 => h.c5.store(v, .Relaxed),
+        6 => h.c6.store(v, .Relaxed),
+        7 => h.c7.store(v, .Relaxed),
+        8 => h.c8.store(v, .Relaxed),
+        9 => h.c9.store(v, .Relaxed),
+        10 => h.c10.store(v, .Relaxed),
+        11 => h.c11.store(v, .Relaxed),
+        12 => h.c12.store(v, .Relaxed),
+        13 => h.c13.store(v, .Relaxed),
+        14 => h.c14.store(v, .Relaxed),
+        15 => h.c15.store(v, .Relaxed),
+        16 => h.c16.store(v, .Relaxed),
+        17 => h.c17.store(v, .Relaxed),
+        18 => h.c18.store(v, .Relaxed),
+        19 => h.c19.store(v, .Relaxed),
+        20 => h.c20.store(v, .Relaxed),
+        21 => h.c21.store(v, .Relaxed),
+        22 => h.c22.store(v, .Relaxed),
+        23 => h.c23.store(v, .Relaxed),
+        24 => h.c24.store(v, .Relaxed),
+        25 => h.c25.store(v, .Relaxed),
+        26 => h.c26.store(v, .Relaxed),
+        27 => h.c27.store(v, .Relaxed),
+        28 => h.c28.store(v, .Relaxed),
+        29 => h.c29.store(v, .Relaxed),
+        30 => h.c30.store(v, .Relaxed),
+        31 => h.c31.store(v, .Relaxed),
+        _ => {},
+    }
+}
+
+pub fn HzStats.take_max_flip_gap(h: HzStats) -> u64 {
+    h.c20.swap(0u64, .AcqRel)
+}
+
+// Mirrors hz_guest_flip() in hz_stats.h: updates last timestamp, max gap, and flip count.
+pub fn HzStats.guest_flip(h: HzStats, now_ticks: u64) {
+    let last = h.c19.swap(now_ticks, .AcqRel)
+    if last != 0u64 && now_ticks > last {
+        let gap = now_ticks - last
+        loop (prev: u64 = h.c20.load(.Acquire)) {
+            if gap <= prev { break }
+            let (actual, ok) = h.c20.compare_exchange(prev, gap, .AcqRel, .Acquire)
+            if ok { break }
+            continue(actual)
+        }
+    }
+    let _ = h.c18.fetch_add(1u64, .Relaxed)
+}
+
+pub fn HzStats.snapshot(h: HzStats, captured_ns: u64) -> HzSnapshot {
+    let out: [i64; 32] = [0i64; 32]
+    for i in 0u64..HZ_COUNT {
+        out[i] = h.load(i)
+    }
+    HzSnapshot {
+        counters: out,
+        ticks_per_sec: h.ticks_per_sec,
+        captured_ns,
+    }
+}
+
+pub fn HzStats.record_fs_read(h: HzStats, elapsed_ticks: u64, bytes: u64, is_main: bool) {
+    h.add(HZ_FS_TSC, elapsed_ticks.to_i64())
+    h.add(HZ_FS_BYTES, bytes.to_i64())
+    h.add(HZ_FS_N, 1i64)
+    if is_main {
+        h.add(HZ_FS_MAIN_TSC, elapsed_ticks.to_i64())
+        h.add(HZ_FS_MAIN_N, 1i64)
+    }
+}
+
+// ============================================================================
+// Frame-Time Ring Buffer, Histogram & Percentile (p50/p95/p99/p99.9) Tracker
+// ============================================================================
+
+pub const FRAME_SAMPLE_CAP: u64 = 1024u64
+pub const FRAME_HIST_BUCKETS: u64 = 32u64
+
+// Upper bounds in microseconds for buckets 0..30; bucket 31 is overflow (>= 250 ms).
+priv fn frame_hist_bucket_index(dt_ns: u64) -> u64 {
+    let us = dt_ns / NS_PER_US
+    if us < 500u64 { return 0u64 }
+    if us < 1000u64 { return 1u64 }
+    if us < 2000u64 { return 2u64 }
+    if us < 3000u64 { return 3u64 }
+    if us < 4000u64 { return 4u64 }
+    if us < 5000u64 { return 5u64 }
+    if us < 6000u64 { return 6u64 }
+    if us < 8000u64 { return 7u64 }
+    if us < 10000u64 { return 8u64 }
+    if us < 12000u64 { return 9u64 }
+    if us < 14000u64 { return 10u64 }
+    if us < 16000u64 { return 11u64 }
+    if us < 17000u64 { return 12u64 }
+    if us < 18000u64 { return 13u64 }
+    if us < 20000u64 { return 14u64 }
+    if us < 22000u64 { return 15u64 }
+    if us < 25000u64 { return 16u64 }
+    if us < 28000u64 { return 17u64 }
+    if us < 33000u64 { return 18u64 }
+    if us < 35000u64 { return 19u64 }
+    if us < 40000u64 { return 20u64 }
+    if us < 45000u64 { return 21u64 }
+    if us < 50000u64 { return 22u64 }
+    if us < 60000u64 { return 23u64 }
+    if us < 75000u64 { return 24u64 }
+    if us < 100000u64 { return 25u64 }
+    if us < 125000u64 { return 26u64 }
+    if us < 150000u64 { return 27u64 }
+    if us < 175000u64 { return 28u64 }
+    if us < 200000u64 { return 29u64 }
+    if us < 250000u64 { return 30u64 }
+    31u64
+}
+
+pub fn frame_hist_bucket_label(idx: u64) -> str {
+    match idx {
+        0 => "<0.5ms",
+        1 => "<1ms",
+        2 => "<2ms",
+        3 => "<3ms",
+        4 => "<4ms",
+        5 => "<5ms",
+        6 => "<6ms",
+        7 => "<8ms",
+        8 => "<10ms",
+        9 => "<12ms",
+        10 => "<14ms",
+        11 => "<16ms",
+        12 => "<17ms",
+        13 => "<18ms",
+        14 => "<20ms",
+        15 => "<22ms",
+        16 => "<25ms",
+        17 => "<28ms",
+        18 => "<33ms",
+        19 => "<35ms",
+        20 => "<40ms",
+        21 => "<45ms",
+        22 => "<50ms",
+        23 => "<60ms",
+        24 => "<75ms",
+        25 => "<100ms",
+        26 => "<125ms",
+        27 => "<150ms",
+        28 => "<175ms",
+        29 => "<200ms",
+        30 => "<250ms",
+        _ => ">=250ms",
+    }
+}
+
+pub struct FrameTimeTracker {
+    pub samples: Vec<u64>
+    pub histogram: [u64; 32]
+    pub write_pos: u64
+    pub sample_count: u64
+    pub total_frames: u64
+    pub sum_ns: u64
+    pub min_ns: u64
+    pub max_ns: u64
+    pub last_timestamp_ns: u64
+}
+
+pub fn FrameTimeTracker.new() -> FrameTimeTracker {
+    let samples = Vec.with_capacity<u64>(FRAME_SAMPLE_CAP)
+    for _i in 0u64..FRAME_SAMPLE_CAP {
+        samples.push(0u64)
+    }
+    FrameTimeTracker {
+        samples,
+        histogram: [0u64; 32],
+        write_pos: 0u64,
+        sample_count: 0u64,
+        total_frames: 0u64,
+        sum_ns: 0u64,
+        min_ns: 0xFFFFFFFFFFFFFFFFu64,
+        max_ns: 0u64,
+        last_timestamp_ns: 0u64,
+    }
+}
+
+pub fn FrameTimeTracker.reset(mut t: FrameTimeTracker) {
+    for i in 0u64..FRAME_SAMPLE_CAP {
+        t.samples[i] = 0u64
+    }
+    for i in 0u64..FRAME_HIST_BUCKETS {
+        t.histogram[i] = 0u64
+    }
+    t.write_pos = 0u64
+    t.sample_count = 0u64
+    t.total_frames = 0u64
+    t.sum_ns = 0u64
+    t.min_ns = 0xFFFFFFFFFFFFFFFFu64
+    t.max_ns = 0u64
+    t.last_timestamp_ns = 0u64
+}
+
+@overflow(wrap)
+pub fn FrameTimeTracker.record_ns(mut t: FrameTimeTracker, dt_ns: u64) {
+    let idx = t.write_pos & (FRAME_SAMPLE_CAP - 1u64)
+    t.samples[idx] = dt_ns
+    t.write_pos = t.write_pos + 1u64
+    if t.sample_count < FRAME_SAMPLE_CAP {
+        t.sample_count = t.sample_count + 1u64
+    }
+    t.total_frames = t.total_frames + 1u64
+    t.sum_ns = t.sum_ns + dt_ns
+    if dt_ns < t.min_ns { t.min_ns = dt_ns }
+    if dt_ns > t.max_ns { t.max_ns = dt_ns }
+    let b = frame_hist_bucket_index(dt_ns)
+    t.histogram[b] = t.histogram[b] + 1u64
+}
+
+pub fn FrameTimeTracker.mark_frame(mut t: FrameTimeTracker, now_ns: u64) -> Option<u64> {
+    if t.last_timestamp_ns == 0u64 {
+        t.last_timestamp_ns = now_ns
+        return .None
+    }
+    if now_ns < t.last_timestamp_ns {
+        t.last_timestamp_ns = now_ns
+        return .None
+    }
+    let dt = now_ns - t.last_timestamp_ns
+    t.last_timestamp_ns = now_ns
+    t.record_ns(dt)
+    .Some(dt)
+}
+
+pub fn FrameTimeTracker.mean_ns(t: FrameTimeTracker) -> u64 {
+    if t.total_frames == 0u64 { return 0u64 }
+    t.sum_ns / t.total_frames
+}
+
+pub fn FrameTimeTracker.fps(t: FrameTimeTracker) -> f64 {
+    let avg = t.mean_ns()
+    if avg == 0u64 { return 0.0f64 }
+    NS_PER_SEC.to_f64() / avg.to_f64()
+}
+
+pub fn FrameTimeTracker.histogram_bucket(t: FrameTimeTracker, idx: u64) -> u64 {
+    if idx >= FRAME_HIST_BUCKETS { return 0u64 }
+    t.histogram[idx]
+}
+
+// Nearest-rank percentile over the retained ring buffer samples (p in 0.0..=100.0).
+pub fn FrameTimeTracker.percentile_ns(t: FrameTimeTracker, p: f64) -> u64 {
+    let n = t.sample_count
+    if n == 0u64 { return 0u64 }
+    let sorted = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        sorted.push(t.samples[i])
+    }
+    sorted.sort_u64()
+    let clamped = if p < 0.0f64 { 0.0f64 } else if p > 100.0f64 { 100.0f64 } else { p }
+    let rank_f = std.f64.ceil((clamped / 100.0f64) * n.to_f64())
+    let rank = rank_f.to_u64()
+    let idx = if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+    sorted[idx]
+}
+
+pub fn FrameTimeTracker.p50_ns(t: FrameTimeTracker) -> u64 {
+    t.percentile_ns(50.0f64)
+}
+
+pub fn FrameTimeTracker.p95_ns(t: FrameTimeTracker) -> u64 {
+    t.percentile_ns(95.0f64)
+}
+
+pub fn FrameTimeTracker.p99_ns(t: FrameTimeTracker) -> u64 {
+    t.percentile_ns(99.0f64)
+}
+
+pub fn FrameTimeTracker.p99_9_ns(t: FrameTimeTracker) -> u64 {
+    t.percentile_ns(99.9f64)
+}
+
+pub fn FrameTimeTracker.spike_count(t: FrameTimeTracker, threshold_ns: u64) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..t.sample_count {
+        if t.samples[i] > threshold_ns {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+pub fn FrameTimeTracker.format_summary(t: FrameTimeTracker) -> str {
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("[hz] frames=")
+    b.push_u64(t.total_frames)
+    b.push_str(" mean_us=")
+    b.push_u64(t.mean_ns() / NS_PER_US)
+    b.push_str(" p50_us=")
+    b.push_u64(t.p50_ns() / NS_PER_US)
+    b.push_str(" p95_us=")
+    b.push_u64(t.p95_ns() / NS_PER_US)
+    b.push_str(" p99_us=")
+    b.push_u64(t.p99_ns() / NS_PER_US)
+    b.push_str(" max_us=")
+    b.push_u64(t.max_ns / NS_PER_US)
+    (try b.to_str()).ok() ?? ""
+}

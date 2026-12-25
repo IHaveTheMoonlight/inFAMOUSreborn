@@ -41,11 +41,16 @@ unsigned long long w6tl_qpc(void);   /* v246 W6TL */
  * cellSpurs.c adds the lane-pool wake latency and the kernel's join wait.
  * -------------------------------------------------------------------------*/
 enum { LPA_TOT = LP_NCAT, LPA_BUSYT, LPA_RUNS, LPA_BUSY, LPA_TW, LPA_LLAR, LPA_LLREP, LPA_N };
+enum { LPA_OVL_N = 33 }; /* 0..31 = resident_ovl 200..231, 32 = other/none */
 static volatile long long s_lpa[16][LPA_N];
 static volatile long long s_lpa_n[16][LP_NCAT];
+static volatile long long s_lpa_ovl[16][LPA_OVL_N];
+static volatile unsigned  s_lpa_ipc[16];
+static volatile int       s_lpa_iovl[16];
 volatile long long g_lp_pool[16][4];   /* wake ticks, wakes, join-wait ticks, joins (cellSpurs.c) */
 static SPU_THREAD_LOCAL long long t_lpa[16][LPA_N];
 static SPU_THREAD_LOCAL long long t_lpa_n[16][LP_NCAT];
+static SPU_THREAD_LOCAL long long t_lpa_ovl[16][LPA_OVL_N];
 static SPU_THREAD_LOCAL unsigned long long t_lpa_next;
 static SPU_THREAD_LOCAL int t_lpa_dirty;
 static volatile unsigned long long s_lp_next_chk;
@@ -70,6 +75,7 @@ static void lp_flush(void)
         if (!t_lpa[w][LPA_RUNS]) continue;
         for (int c = 0; c < LPA_N; c++) if (t_lpa[w][c]) { __atomic_add_fetch(&s_lpa[w][c], t_lpa[w][c], __ATOMIC_RELAXED); t_lpa[w][c] = 0; }
         for (int c = 0; c < LP_NCAT; c++) if (t_lpa_n[w][c]) { __atomic_add_fetch(&s_lpa_n[w][c], t_lpa_n[w][c], __ATOMIC_RELAXED); t_lpa_n[w][c] = 0; }
+        for (int o = 0; o < LPA_OVL_N; o++) if (t_lpa_ovl[w][o]) { __atomic_add_fetch(&s_lpa_ovl[w][o], t_lpa_ovl[w][o], __ATOMIC_RELAXED); t_lpa_ovl[w][o] = 0; }
     }
     t_lpa_dirty = 0;
 }
@@ -125,6 +131,22 @@ static void lp_report(unsigned long long tsc)
                           v[LPA_LLAR] ? 100.0 * v[LPA_LLREP] / (double)v[LPA_LLAR] : 0.0);
             if (pwn) p += snprintf(buf + p, sizeof buf - p, " | pool wake %.1f us x%lld", 1e6 * pw / tps / (double)pwn, pwn);
             if (pjn) p += snprintf(buf + p, sizeof buf - p, ", join wait %.1f us x%lld", 1e6 * pj / tps / (double)pjn, pjn);
+            long long ov[LPA_OVL_N]; long long ov_sum = 0;
+            for (int o = 0; o < LPA_OVL_N; o++) { ov[o] = __atomic_exchange_n(&s_lpa_ovl[w][o], 0, __ATOMIC_RELAXED); ov_sum += ov[o]; }
+            if (ov_sum > 0) {
+                p += snprintf(buf + p, sizeof buf - p, " | ovls:");
+                for (int k = 0; k < 4; k++) {
+                    int bi = -1; long long bv = 0;
+                    for (int o = 0; o < LPA_OVL_N; o++) if (ov[o] > bv) { bv = ov[o]; bi = o; }
+                    if (bi < 0 || bv * 100 < ov_sum) break;
+                    if (bi < 32) p += snprintf(buf + p, sizeof buf - p, " %d=%.0f%%", 200 + bi, 100.0 * (double)bv / (double)ov_sum);
+                    else         p += snprintf(buf + p, sizeof buf - p, " none=%.0f%%", 100.0 * (double)bv / (double)ov_sum);
+                    ov[bi] = 0;
+                }
+            }
+            unsigned ipc = __atomic_exchange_n(&s_lpa_ipc[w], 0, __ATOMIC_RELAXED);
+            int iovl = __atomic_exchange_n(&s_lpa_iovl[w], 0, __ATOMIC_RELAXED);
+            if (ipc) p += snprintf(buf + p, sizeof buf - p, " | ipc=ovl%d:0x%05X", iovl, ipc);
             fprintf(stderr, "%s (ab %d)\n", buf, g_ab_mask);
         }
         lc_report();   /* v147 */
@@ -153,7 +175,7 @@ static int spu_lp_detail_this_run(void)
     return 0;
 }
 /* Fold one finished policy-module run (ticks t0..now) into this thread's sums. */
-static void lp_run_done(uint32_t wid, unsigned long long t0, int busy, int tw)
+static void lp_run_done(uint32_t wid, unsigned long long t0, int busy, int tw, int res_ovl)
 {
     unsigned long long now = __rdtsc(), d = now - t0;
     long long* a = t_lpa[wid & 15];
@@ -161,7 +183,20 @@ static void lp_run_done(uint32_t wid, unsigned long long t0, int busy, int tw)
     if (tw) a[LPA_TW] += (long long)d;
     const long long w = t_lp_w;   /* v98f sampling weight */
     a[LPA_LLAR] += (long long)g_spu_lp.llar * w; a[LPA_LLREP] += (long long)g_spu_lp.llar_rep * w;
-    if (busy) { a[LPA_BUSYT] += (long long)d; a[LPA_BUSY]++; }
+    if (busy) {
+        a[LPA_BUSYT] += (long long)d; a[LPA_BUSY]++;
+        if (w) {
+            if (g_spu_lp.ovl_t0) {
+                int slot = (g_spu_lp.ovl_cur >= 200 && g_spu_lp.ovl_cur < 232) ? (g_spu_lp.ovl_cur - 200) : 32;
+                g_spu_lp.ovl_t[slot] += now - g_spu_lp.ovl_t0;
+            }
+            for (int o = 0; o < LPA_OVL_N; o++) if (g_spu_lp.ovl_t[o]) t_lpa_ovl[wid & 15][o] += (long long)g_spu_lp.ovl_t[o] * w;
+        }
+    }
+    if (g_spu_lp.last_interp_pc) {
+        __atomic_store_n(&s_lpa_ipc[wid & 15], g_spu_lp.last_interp_pc, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_lpa_iovl[wid & 15], g_spu_lp.last_interp_ovl, __ATOMIC_RELAXED);
+    }
     if (w) for (int c = 0; c < LP_NCAT; c++) { a[c] += (long long)g_spu_lp.t[c] * w; t_lpa_n[wid & 15][c] += (long long)g_spu_lp.n[c] * w; }
     t_lpa_dirty = 1;
     if (now >= t_lpa_next) {
@@ -586,7 +621,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     const int lp_on = spu_laneprof_on();
     extern volatile long g_spurs_ppu_tw;   /* cellSpurs.c: > 0 while the PPU spins in a CTaskMgr wait */
     const int lp_tw = lp_on && g_spurs_ppu_tw > 0;
-    if (lp_on) { lp_saved = g_spu_lp; memset(&g_spu_lp, 0, sizeof g_spu_lp); lp_w = spu_lp_detail_this_run(); g_spu_lp.on = lp_w != 0; lp_t0 = __rdtsc(); }
+    if (lp_on) { lp_saved = g_spu_lp; memset(&g_spu_lp, 0, sizeof g_spu_lp); lp_w = spu_lp_detail_this_run(); g_spu_lp.on = lp_w != 0; lp_t0 = __rdtsc();
+                 if (g_spu_lp.on) { g_spu_lp.ovl_cur = ctx->resident_ovl; g_spu_lp.ovl_t0 = lp_t0; } }
     if (lp_on) { lc_start(); if (!((s_lc_seen >> (wid & 15)) & 1)) __atomic_or_fetch(&s_lc_seen, 1L << (wid & 15), __ATOMIC_RELAXED);
                  __atomic_add_fetch(&s_lc_active[wid & 15], 1, __ATOMIC_RELAXED); }   /* v147 [LANECONC] */
     { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph((int)wid); }                  /* v147 PS3_PROF_WID */
@@ -599,7 +635,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     if (lcpu_t0) lcpu_end(wid, g_spurs_pm_polls != 0, lcpu_c0, lcpu_t0, lcpu_cpu0);
     { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph(-1); }
     if (lp_on) __atomic_sub_fetch(&s_lc_active[wid & 15], 1, __ATOMIC_RELAXED);
-    if (lp_on) { g_spu_lp.on = 0; t_lp_w = lp_w; lp_run_done(wid, lp_t0, g_spurs_pm_polls != 0, lp_tw); g_spu_lp = lp_saved; }
+    if (lp_on) { g_spu_lp.on = 0; t_lp_w = lp_w; lp_run_done(wid, lp_t0, g_spurs_pm_polls != 0, lp_tw, ctx->resident_ovl); g_spu_lp = lp_saved; }
     if (runwatched) spurs_runwatch_end(ctx);
     if (late_this) {
         extern uint8_t* vm_base;

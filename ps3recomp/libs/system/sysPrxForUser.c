@@ -385,24 +385,55 @@ extern int  spu_coh_is_reserved(uint32_t);
 extern void spu_coh_notify_write(uint32_t);
 extern void spu_lockline_lock(void);
 extern void spu_lockline_unlock(void);
+extern int  dep_trace_on(void);
 extern void dep_note_span(uint32_t, const uint8_t*, const uint8_t*, uint32_t, uint32_t, uint32_t, uint32_t);
+extern volatile int s_coh_armed;
+extern unsigned char s_coh_bitmap[];
+
+static inline int hle_span_any_reserved(uint32_t ea, uint32_t size)
+{
+    if (__builtin_expect(!s_coh_armed, 0)) return 0;
+    uint32_t l0 = ea >> 7, l1 = (ea + size - 1u) >> 7;
+    uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
+    if (__builtin_expect(b0 == b1, 1)) {
+        uint8_t byte = s_coh_bitmap[b0];
+        if (!byte) return 0;
+        uint32_t mask = ((1u << (l1 - l0 + 1u)) - 1u) << (l0 & 7u);
+        return (byte & mask) != 0;
+    }
+    if (s_coh_bitmap[b0] & (0xFFu << (l0 & 7u))) return 1;
+    for (uint32_t b = b0 + 1u; b < b1; b++) {
+        if (s_coh_bitmap[b]) return 1;
+    }
+    if (s_coh_bitmap[b1] & ((1u << ((l1 & 7u) + 1u)) - 1u)) return 1;
+    return 0;
+}
+
 static void hle_guest_write(void* d, const void* srcbuf, int fill, u32 size)
 {
+    if (__builtin_expect(!size, 0)) return;
     uint32_t ea = (uint32_t)((uint8_t*)d - vm_base);
-    int any = 0;
-    if (!size) return;
-    { uint32_t a0 = ea & ~127u, a1 = (ea + size - 1) & ~127u;
-      for (uint32_t a = a0; ; a += 128u) { if (spu_coh_is_reserved(a)) { any = 1; break; } if (a == a1) break; } }
-    if (size <= 4096u) {
+    { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
+      const u32 p0 = ea >> 12, p1 = (u32)(((u64)ea + size - 1u) >> 12);
+      if (__builtin_expect(p0 == p1, 1)) {
+          if (__builtin_expect(g_rsx_watch_pg[p0] == 1u, 0)) rsx_watch_on_write(ea, size);
+      } else {
+          for (u32 pg = p0; pg <= p1 && pg < (1u << 20); pg++)
+              if (__builtin_expect(g_rsx_watch_pg[pg] == 1u, 0)) { rsx_watch_on_write(ea, size); break; }
+      } }
+    int any = hle_span_any_reserved(ea, size);
+    if (__builtin_expect(size <= 4096u && dep_trace_on(), 0)) {
         if (srcbuf) dep_note_span(ea, (const uint8_t*)d, (const uint8_t*)srcbuf, size, 6, 0, size);
         else { uint8_t tmp[4096]; memset(tmp, fill, size); dep_note_span(ea, (const uint8_t*)d, tmp, size, 6, 0, size); }
     }
-    if (any) spu_lockline_lock();
-    if (srcbuf) memmove(d, srcbuf, size); else memset(d, fill, size);
-    if (any) {
-        uint32_t a0 = ea & ~127u, a1 = (ea + size - 1) & ~127u;
+    if (__builtin_expect(any, 0)) {
+        spu_lockline_lock();
+        if (srcbuf) memmove(d, srcbuf, size); else memset(d, fill, size);
+        uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
         for (uint32_t a = a0; ; a += 128u) { if (spu_coh_is_reserved(a)) spu_coh_notify_write(a); if (a == a1) break; }
         spu_lockline_unlock();
+    } else {
+        if (srcbuf) memmove(d, srcbuf, size); else memset(d, fill, size);
     }
 }
 

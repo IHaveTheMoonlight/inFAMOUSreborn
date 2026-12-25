@@ -1,0 +1,126 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Native `blood bench` Benchmarks (no game boot required!)
+// Run with: `blood bench -k infamous_recompiled` or `blood bench`
+// ============================================================================
+
+pub fn bench_spu_28F0_lifted(mut b: std.perf.Bencher) -> u64 {
+    let ctx = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = ps3_spu.SpuRuntimeState.new()
+    let vm = ps3_vm.GuestVm.new()
+    ctx.gpr[4] = ps3_core.U128.splat_u32(0x17CCu32)
+    let acc: u64 = 0u64
+    while b.step() {
+        ctx.ls_write_u32(0x1290u32, 0u32)
+        for _k in 0u32..32u32 {
+            pmwws_spu_func_000028F0(mut ctx, mut rt, mut vm)
+            acc = acc.wrapping_add(ctx.gpr[3].w0.to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_spu_28F0_native_blood(mut b: std.perf.Bencher) -> u64 {
+    let ls = Vec.with_capacity<u8>(ps3_cpu_state.SPU_LS_SIZE)
+    for _i in 0u64..ps3_cpu_state.SPU_LS_SIZE { ls.push(0u8) }
+    let acc: u64 = 0u64
+    while b.step() {
+        ls[0x1290] = 0u8
+        ls[0x1291] = 0u8
+        ls[0x1292] = 0u8
+        ls[0x1293] = 0u8
+        for _k in 0u32..32u32 {
+            let tag = native_pm_wwsjob_alloc_dma_tag(mut ls)
+            acc = acc.wrapping_add(tag.to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_spu_2930_lifted(mut b: std.perf.Bencher) -> u64 {
+    let ctx = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = ps3_spu.SpuRuntimeState.new()
+    let vm = ps3_vm.GuestVm.new()
+    ctx.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+    let acc: u64 = 0u64
+    let s: u32 = 0u32
+    while b.step() {
+        ctx.gpr[3] = ps3_core.U128.splat_u32(s & 127u32)
+        ctx.gpr[4] = ps3_core.U128.splat_u32(64u32)
+        pmwws_spu_func_00002930(mut ctx, mut rt, mut vm)
+        acc = acc.wrapping_add(ctx.gpr[3].w0.to_u64() ^ ctx.gpr[4].w0.to_u64())
+        s = s.wrapping_add(7u32)
+    }
+    acc
+}
+
+pub fn bench_spu_2930_native_blood(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    let s: u32 = 0u32
+    while b.step() {
+        let (m0, m1) = native_pm_wwsjob_bitrange_mask(s & 127u32, 64u32)
+        acc = acc.wrapping_add(m0.w0.to_u64() ^ m1.w0.to_u64())
+        s = s.wrapping_add(7u32)
+    }
+    acc
+}
+
+pub fn bench_native_simd_mvp_4096_verts(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 4096u64
+    let src = Vec.with_capacity<f32>(n * 4u64)
+    let dst = Vec.with_capacity<f32>(n * 4u64)
+    for i in 0u64..(n * 4u64) {
+        src.push((i & 255u64).to_f32() * 0.01f32)
+        dst.push(0.0f32)
+    }
+    let mvp = Mat4.from_rows(
+        [1.2f32, 0.1f32, -0.2f32, 0.0f32],
+        [-0.1f32, 1.3f32, 0.05f32, 0.0f32],
+        [0.2f32, -0.05f32, 1.0f32, 1.0f32],
+        [10.0f32, -4.0f32, 2.0f32, 1.0f32],
+    )
+    b.set_bytes_per_iter(n * 32u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        native_vec4_transform_batch_simd(mvp, src.view_of(), mut dst, n)
+        acc = acc.wrapping_add(std.f32.to_bits(dst[0]).to_u64())
+    }
+    acc
+}
+
+pub fn bench_native_simd_rsx_vtx_bswap_64kb(mut b: std.perf.Bencher) -> u64 {
+    let vecs: u64 = 4096u64
+    let src = Vec.with_capacity<u8>(vecs * 16u64)
+    let dst = Vec.with_capacity<u8>(vecs * 16u64)
+    for i in 0u64..(vecs * 16u64) {
+        src.push((i & 255u64).to_u8())
+        dst.push(0u8)
+    }
+    b.set_bytes_per_iter(vecs * 16u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        native_rsx_vtx_bswap_unpack_simd(src.view_of(), mut dst, vecs)
+        acc = acc.wrapping_add(dst[0].to_u64())
+    }
+    acc
+}
+
+pub fn bench_ppu_0041D028_lanes_done(mut b: std.perf.Bencher) -> u64 {
+    let vm = ps3_vm.GuestVm.new()
+    let mgr: u32 = 0x00160000u32
+    let base: u32 = 0x00161000u32
+    vm.write_u32(mgr, base)
+    let slot = base + 0x70u32
+    for i in 0u32..7u32 {
+        vm.write_u16(slot + 2u32 + (i << 1u32), (100u32 + i).to_u16())
+    }
+    let acc: u64 = 0u64
+    let target: u32 = 100u32
+    while b.step() {
+        let done = native_ppu_0041D028_lanes_done(vm, mgr, 3u32, target)
+        acc = acc.wrapping_add(done.to_u64())
+        target = 99u32 + ((target + 1u32) & 3u32)
+    }
+    acc
+}

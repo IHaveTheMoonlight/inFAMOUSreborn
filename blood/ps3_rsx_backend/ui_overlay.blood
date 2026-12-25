@@ -1,0 +1,864 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// RsxUiOverlay — Pure-Blood Immediate-Mode 2D Bitmap-Font & Rectangle UI
+// Renders pause-menu Settings overlay, FPS/heartbeat HUD, F10 Trainer overlay,
+// active-cheats HUD bar, pause watermark/hint, and system dialogs directly
+// onto a SoftwareFramebuffer!
+// Ported from:
+//   - ps3recomp/libs/video/rsx_ui_overlay.c
+//   - ps3recomp/libs/video/rsx_ui_trainer.h
+// ============================================================================
+
+// Input button bitmask (rsx_ui_overlay.c)
+pub const UI_IN_OK: u32 = 1u32
+pub const UI_IN_BACK: u32 = 2u32
+pub const UI_IN_LEFT: u32 = 4u32
+pub const UI_IN_RIGHT: u32 = 8u32
+pub const UI_IN_TAB: u32 = 16u32
+pub const UI_IN_UP: u32 = 32u32
+pub const UI_IN_DOWN: u32 = 64u32
+pub const UI_IN_SELECT: u32 = 128u32
+
+// Dialog kinds
+pub const UI_DIALOG_NONE: u32 = 0u32
+pub const UI_DIALOG_OK: u32 = 1u32
+pub const UI_DIALOG_YES_NO: u32 = 2u32
+
+// Trainer row kinds (rsx_ui_trainer.h)
+@derive(Copy, Eq)
+pub enum TrainerRowKind {
+    Choice,
+    Action,
+    Header,
+    Locked,
+}
+
+@derive(Copy, Eq)
+pub struct UiColor {
+    pub r: f32 = 1.0f32
+    pub g: f32 = 1.0f32
+    pub b: f32 = 1.0f32
+    pub a: f32 = 1.0f32
+}
+
+pub fn UiColor.rgba(r: f32, g: f32, b: f32, a: f32) -> UiColor {
+    UiColor { r, g, b, a }
+}
+
+// Signature inFAMOUS electric blue accent from rsx_ui_overlay.c
+pub fn ui_electric_blue(alpha: f32) -> UiColor {
+    UiColor { r: 0.36f32, g: 0.72f32, b: 1.0f32, a: alpha }
+}
+
+// ============================================================================
+// Built-in 5x7 Bitmap Font (ASCII 32..126, zero external assets needed)
+// Each byte encodes one row in bits 4..0 (MSB left -> LSB right).
+// ============================================================================
+
+priv fn glyph_5x7(code: u8) -> [u8; 7] {
+    match code {
+        32u8 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // ' '
+        33u8 => [0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x00u8, 0x04u8], // '!'
+        34u8 => [0x0Au8, 0x0Au8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // '"'
+        35u8 => [0x0Au8, 0x1Fu8, 0x0Au8, 0x0Au8, 0x1Fu8, 0x0Au8, 0x00u8], // '#'
+        37u8 => [0x18u8, 0x19u8, 0x02u8, 0x04u8, 0x08u8, 0x13u8, 0x03u8], // '%'
+        38u8 => [0x0Cu8, 0x12u8, 0x14u8, 0x08u8, 0x15u8, 0x12u8, 0x0Du8], // '&'
+        39u8 => [0x04u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8], // '\''
+        40u8 => [0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8, 0x04u8, 0x02u8], // '('
+        41u8 => [0x08u8, 0x04u8, 0x02u8, 0x02u8, 0x02u8, 0x04u8, 0x08u8], // ')'
+        42u8 => [0x00u8, 0x04u8, 0x15u8, 0x0Eu8, 0x15u8, 0x04u8, 0x00u8], // '*'
+        43u8 => [0x00u8, 0x04u8, 0x04u8, 0x1Fu8, 0x04u8, 0x04u8, 0x00u8], // '+'
+        44u8 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x04u8, 0x04u8, 0x08u8], // ','
+        45u8 => [0x00u8, 0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8, 0x00u8], // '-'
+        46u8 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Cu8, 0x0Cu8], // '.'
+        47u8 => [0x01u8, 0x02u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x10u8], // '/'
+        48u8 => [0x0Eu8, 0x11u8, 0x13u8, 0x15u8, 0x19u8, 0x11u8, 0x0Eu8], // '0'
+        49u8 => [0x04u8, 0x0Cu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8], // '1'
+        50u8 => [0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x1Fu8], // '2'
+        51u8 => [0x1Fu8, 0x02u8, 0x04u8, 0x02u8, 0x01u8, 0x11u8, 0x0Eu8], // '3'
+        52u8 => [0x02u8, 0x06u8, 0x0Au8, 0x12u8, 0x1Fu8, 0x02u8, 0x02u8], // '4'
+        53u8 => [0x1Fu8, 0x10u8, 0x1Eu8, 0x01u8, 0x01u8, 0x11u8, 0x0Eu8], // '5'
+        54u8 => [0x06u8, 0x08u8, 0x10u8, 0x1Eu8, 0x11u8, 0x11u8, 0x0Eu8], // '6'
+        55u8 => [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x08u8, 0x08u8], // '7'
+        56u8 => [0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8, 0x11u8, 0x11u8, 0x0Eu8], // '8'
+        57u8 => [0x0Eu8, 0x11u8, 0x11u8, 0x0Fu8, 0x01u8, 0x02u8, 0x0Cu8], // '9'
+        58u8 => [0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8], // ':'
+        59u8 => [0x00u8, 0x0Cu8, 0x0Cu8, 0x00u8, 0x0Cu8, 0x04u8, 0x08u8], // ';'
+        60u8 => [0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8], // '<'
+        61u8 => [0x00u8, 0x00u8, 0x1Fu8, 0x00u8, 0x1Fu8, 0x00u8, 0x00u8], // '='
+        62u8 => [0x08u8, 0x04u8, 0x02u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8], // '>'
+        63u8 => [0x0Eu8, 0x11u8, 0x01u8, 0x02u8, 0x04u8, 0x00u8, 0x04u8], // '?'
+        65u8 | 97u8 => [0x0Eu8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8], // 'A'
+        66u8 | 98u8 => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8], // 'B'
+        67u8 | 99u8 => [0x0Eu8, 0x11u8, 0x10u8, 0x10u8, 0x10u8, 0x11u8, 0x0Eu8], // 'C'
+        68u8 | 100u8 => [0x1Cu8, 0x12u8, 0x11u8, 0x11u8, 0x11u8, 0x12u8, 0x1Cu8], // 'D'
+        69u8 | 101u8 => [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x1Fu8], // 'E'
+        70u8 | 102u8 => [0x1Fu8, 0x10u8, 0x10u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8], // 'F'
+        71u8 | 103u8 => [0x0Eu8, 0x11u8, 0x10u8, 0x17u8, 0x11u8, 0x11u8, 0x0Fu8], // 'G'
+        72u8 | 104u8 => [0x11u8, 0x11u8, 0x11u8, 0x1Fu8, 0x11u8, 0x11u8, 0x11u8], // 'H'
+        73u8 | 105u8 => [0x0Eu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x0Eu8], // 'I'
+        74u8 | 106u8 => [0x07u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x12u8, 0x0Cu8], // 'J'
+        75u8 | 107u8 => [0x11u8, 0x12u8, 0x14u8, 0x18u8, 0x14u8, 0x12u8, 0x11u8], // 'K'
+        76u8 | 108u8 => [0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x10u8, 0x1Fu8], // 'L'
+        77u8 | 109u8 => [0x11u8, 0x1Bu8, 0x15u8, 0x15u8, 0x11u8, 0x11u8, 0x11u8], // 'M'
+        78u8 | 110u8 => [0x11u8, 0x11u8, 0x19u8, 0x15u8, 0x13u8, 0x11u8, 0x11u8], // 'N'
+        79u8 | 111u8 => [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8], // 'O'
+        80u8 | 112u8 => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x10u8, 0x10u8, 0x10u8], // 'P'
+        81u8 | 113u8 => [0x0Eu8, 0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x12u8, 0x0Du8], // 'Q'
+        82u8 | 114u8 => [0x1Eu8, 0x11u8, 0x11u8, 0x1Eu8, 0x14u8, 0x12u8, 0x11u8], // 'R'
+        83u8 | 115u8 => [0x0Fu8, 0x10u8, 0x10u8, 0x0Eu8, 0x01u8, 0x01u8, 0x1Eu8], // 'S'
+        84u8 | 116u8 => [0x1Fu8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8], // 'T'
+        85u8 | 117u8 => [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Eu8], // 'U'
+        86u8 | 118u8 => [0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x11u8, 0x0Au8, 0x04u8], // 'V'
+        87u8 | 119u8 => [0x11u8, 0x11u8, 0x11u8, 0x15u8, 0x15u8, 0x1Bu8, 0x11u8], // 'W'
+        88u8 | 120u8 => [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x0Au8, 0x11u8, 0x11u8], // 'X'
+        89u8 | 121u8 => [0x11u8, 0x11u8, 0x0Au8, 0x04u8, 0x04u8, 0x04u8, 0x04u8], // 'Y'
+        90u8 | 122u8 => [0x1Fu8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x1Fu8], // 'Z'
+        91u8 => [0x0Eu8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x08u8, 0x0Eu8], // '['
+        93u8 => [0x0Eu8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x02u8, 0x0Eu8], // ']'
+        95u8 => [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1Fu8], // '_'
+        124u8 => [0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8, 0x04u8], // '|'
+        _ => [0x0Eu8, 0x11u8, 0x02u8, 0x04u8, 0x00u8, 0x04u8, 0x00u8],
+    }
+}
+
+// ============================================================================
+// Immediate-Mode 2D Primitives on SoftwareFramebuffer
+// ============================================================================
+
+pub fn ui_measure_text(s: str, scale: u32) -> u32 {
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    s.len().to_u32() * 6u32 * sc
+}
+
+pub fn ui_fill_rect(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, col: UiColor) {
+    if w <= 0i32 || h <= 0i32 || col.a <= 0.0f32 { return }
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
+    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
+    for py in y0..y1 {
+        for px in x0..x1 {
+            fb.blend_pixel_f32(px.to_u32(), py.to_u32(), col.r, col.g, col.b, col.a)
+        }
+    }
+}
+
+pub fn ui_fill_rect_gradient_h(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, c0: UiColor, c1: UiColor) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
+    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
+    let wf = std.f32.max((w - 1i32).to_f32(), 1.0f32)
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let t = std.f32.clamp((px - x).to_f32() / wf, 0.0f32, 1.0f32)
+            let r = std.f32.lerp(c0.r, c1.r, t)
+            let g = std.f32.lerp(c0.g, c1.g, t)
+            let b = std.f32.lerp(c0.b, c1.b, t)
+            let a = std.f32.lerp(c0.a, c1.a, t)
+            fb.blend_pixel_f32(px.to_u32(), py.to_u32(), r, g, b, a)
+        }
+    }
+}
+
+pub fn ui_fill_rect_gradient_v(mut fb: SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, c0: UiColor, c1: UiColor) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
+    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
+    let hf = std.f32.max((h - 1i32).to_f32(), 1.0f32)
+    for py in y0..y1 {
+        let t = std.f32.clamp((py - y).to_f32() / hf, 0.0f32, 1.0f32)
+        let r = std.f32.lerp(c0.r, c1.r, t)
+        let g = std.f32.lerp(c0.g, c1.g, t)
+        let b = std.f32.lerp(c0.b, c1.b, t)
+        let a = std.f32.lerp(c0.a, c1.a, t)
+        for px in x0..x1 {
+            fb.blend_pixel_f32(px.to_u32(), py.to_u32(), r, g, b, a)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn ui_draw_char(mut fb: SoftwareFramebuffer, code: u8, x: i32, y: i32, scale: u32, col: UiColor) {
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let rows = glyph_5x7(code)
+    for ry in 0u64..7u64 {
+        let bits = rows[ry]
+        for rx in 0u32..5u32 {
+            let mask = 1u8 << (4u32 - rx).to_u8()
+            if (bits & mask) != 0u8 {
+                ui_fill_rect(
+                    mut fb,
+                    x + (rx * sc).to_i32(),
+                    y + (ry.to_u32() * sc).to_i32(),
+                    sc.to_i32(),
+                    sc.to_i32(),
+                    col,
+                )
+            }
+        }
+    }
+}
+
+pub fn ui_draw_text(mut fb: SoftwareFramebuffer, s: str, x: i32, y: i32, scale: u32, col: UiColor) {
+    let sc = if scale == 0u32 { 1u32 } else { scale }
+    let raw: [u8] = s
+    let adv = (6u32 * sc).to_i32()
+    let pen = x
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c != 32u8 {
+            ui_draw_char(mut fb, c, pen, y, sc, col)
+        }
+        pen = pen + adv
+    }
+}
+
+priv fn fmt_u64_str(v: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u64(v)
+    (try b.to_str()).ok() ?? "0"
+}
+
+priv fn fmt_fps_str(fps: f64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = if fps < 0.0f64 { 0u64 } else { std.f64.round(fps).to_u64() }
+    b.push_u64(n)
+    b.push_str(" FPS")
+    (try b.to_str()).ok() ?? "0 FPS"
+}
+
+// ============================================================================
+// Settings Menu Model (rsx_ui_overlay.c:455-510)
+// ============================================================================
+
+pub struct SettingsItem {
+    pub key: str
+    pub label: str
+    pub restart: bool
+    pub values: Vec<str>
+    pub names: Vec<str>
+    pub cur: u64
+    pub saved: u64
+}
+
+pub fn SettingsItem.cycle(mut item: SettingsItem, dir: i32) {
+    let n = item.values.len().to_i32()
+    if n <= 0i32 { return }
+    let next = (item.cur.to_i32() + dir) % n
+    let wrapped = if next < 0i32 { next + n } else { next }
+    item.cur = wrapped.to_u64()
+}
+
+pub fn SettingsItem.current_value(item: SettingsItem) -> str {
+    if item.cur < item.values.len() { item.values[item.cur].clone() } else { "" }
+}
+
+pub fn SettingsItem.current_name(item: SettingsItem) -> str {
+    if item.cur < item.names.len() { item.names[item.cur].clone() } else { "" }
+}
+
+pub fn default_settings_items() -> Vec<SettingsItem> {
+    let items: Vec<SettingsItem> = []
+    items.push(SettingsItem {
+        key: "FULLSCREEN", label: "Display Mode", restart: false,
+        values: ["0", "1"], names: ["Windowed", "Fullscreen"], cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "PRESENT_VSYNC", label: "VSync", restart: false,
+        values: ["0", "1"], names: ["Off", "On"], cur: 1u64, saved: 1u64,
+    })
+    items.push(SettingsItem {
+        key: "UI_FPS_CAP", label: "Frame Rate Limit", restart: false,
+        values: ["0", "60", "50", "45", "40", "30"],
+        names: ["Off", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS"],
+        cur: 1u64, saved: 1u64,
+    })
+    items.push(SettingsItem {
+        key: "KBM_GLYPHS", label: "Button Prompts", restart: false,
+        values: ["1", "0", "2"],
+        names: ["Automatic", "Controller", "Keyboard & Mouse"],
+        cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "PAD_MOUSE_SPEED", label: "Mouse Speed", restart: false,
+        values: ["900", "650", "450", "325", "225"],
+        names: ["1 (Slow)", "2", "3", "4", "5 (Fast)"],
+        cur: 2u64, saved: 2u64,
+    })
+    items.push(SettingsItem {
+        key: "RES_SCALE", label: "Resolution", restart: true,
+        values: ["1", "1.5", "2", "2.5", "3"],
+        names: ["720p", "1080p", "1440p", "1800p", "2160p (4K)"],
+        cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "SHADOWS", label: "Shadows", restart: true,
+        values: ["1", "0"], names: ["On", "Off"], cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "TEX_ANISO", label: "Texture Filtering", restart: true,
+        values: ["-1", "0", "4", "8", "16"],
+        names: ["Game Default", "Bilinear", "4x Anisotropic", "8x Anisotropic", "16x Anisotropic"],
+        cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "TEX_MIPS", label: "Mipmaps", restart: true,
+        values: ["1", "0"], names: ["On", "Off"], cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "UPSCALER", label: "Upscaling", restart: true,
+        values: ["off", "dlaa", "dlss_quality", "dlss_balanced", "dlss_performance", "fsr_native", "fsr_quality", "fsr_balanced", "fsr_performance"],
+        names: ["Off", "NVIDIA DLAA", "DLSS Quality", "DLSS Balanced", "DLSS Performance", "FSR Native AA", "FSR Quality", "FSR Balanced", "FSR Performance"],
+        cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "FSR_FG", label: "Frame Generation", restart: true,
+        values: ["0", "1"], names: ["Off", "On (FSR)"], cur: 0u64, saved: 0u64,
+    })
+    items.push(SettingsItem {
+        key: "PS3_LANG", label: "Language", restart: true,
+        values: ["english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t"],
+        names: ["English (US)", "English (UK)", "French", "German", "Italian", "Spanish", "Dutch", "Polish", "Portuguese", "Russian", "Korean (text)", "Chinese (text)"],
+        cur: 0u64, saved: 0u64,
+    })
+    items
+}
+
+// ============================================================================
+// F10 Trainer Model (rsx_ui_trainer.h + README feature list)
+// ============================================================================
+
+pub struct TrainerRow {
+    pub kind: TrainerRowKind
+    pub on: bool
+    pub label: str
+    pub value: str
+}
+
+pub struct TrainerState {
+    pub title: str
+    pub enabled: bool
+    pub god_mode: bool
+    pub infinite_energy: bool
+    pub max_health_mult: u32
+    pub super_speed: bool
+    pub karma_delta: i32
+    pub xp_added: u32
+    pub model_index: u32
+    pub last_action: str
+    pub kills_triggered: u32
+}
+
+pub fn TrainerState.new() -> TrainerState {
+    TrainerState {
+        title: "INFAMOUS TRAINER",
+        enabled: true,
+        god_mode: false,
+        infinite_energy: false,
+        max_health_mult: 1u32,
+        super_speed: false,
+        karma_delta: 0i32,
+        xp_added: 0u32,
+        model_index: 0u32,
+        last_action: "",
+        kills_triggered: 0u32,
+    }
+}
+
+priv fn model_name(idx: u32) -> str {
+    match idx % 6u32 {
+        0u32 => "Cole",
+        1u32 => "Zeke",
+        2u32 => "Trish",
+        3u32 => "Kessler",
+        4u32 => "Alden",
+        _ => "John",
+    }
+}
+
+pub fn TrainerState.rows(t: TrainerState) -> Vec<TrainerRow> {
+    let r: Vec<TrainerRow> = []
+    r.push(TrainerRow { kind: .Header, on: false, label: "SURVIVAL", value: "" })
+    r.push(TrainerRow { kind: .Choice, on: t.god_mode, label: "God Mode", value: if t.god_mode { "ON" } else { "OFF" } })
+    r.push(TrainerRow { kind: .Choice, on: t.infinite_energy, label: "Infinite Energy", value: if t.infinite_energy { "ON" } else { "OFF" } })
+    r.push(TrainerRow { kind: .Action, on: false, label: "Refill Health", value: "RUN" })
+    let mh_val = match t.max_health_mult {
+        2u32 => "x2",
+        5u32 => "x5",
+        10u32 => "x10",
+        _ => "x1",
+    }
+    r.push(TrainerRow { kind: .Choice, on: t.max_health_mult > 1u32, label: "Max Health", value: mh_val })
+    r.push(TrainerRow { kind: .Header, on: false, label: "PROGRESSION", value: "" })
+    r.push(TrainerRow { kind: .Action, on: false, label: "Add XP +1000", value: fmt_u64_str(t.xp_added.to_u64()) })
+    r.push(TrainerRow { kind: .Action, on: false, label: "Karma +", value: "GOOD" })
+    r.push(TrainerRow { kind: .Action, on: false, label: "Karma -", value: "EVIL" })
+    r.push(TrainerRow { kind: .Header, on: false, label: "WORLD & PLAYER", value: "" })
+    r.push(TrainerRow { kind: .Action, on: false, label: "Kill Enemies", value: fmt_u64_str(t.kills_triggered.to_u64()) })
+    r.push(TrainerRow { kind: .Action, on: false, label: "Kill Civilians", value: "RUN" })
+    r.push(TrainerRow { kind: .Choice, on: t.super_speed, label: "Super Speed", value: if t.super_speed { "ON" } else { "OFF" } })
+    r.push(TrainerRow { kind: .Choice, on: t.model_index != 0u32, label: "Player Model", value: model_name(t.model_index) })
+    r
+}
+
+pub fn TrainerState.change(mut t: TrainerState, index: u64, dir: i32) {
+    match index {
+        1u64 => { t.god_mode = !t.god_mode },
+        2u64 => { t.infinite_energy = !t.infinite_energy },
+        3u64 => { t.last_action = "Health refilled" },
+        4u64 => {
+            let cur: i32 = match t.max_health_mult {
+                2u32 => 1i32,
+                5u32 => 2i32,
+                10u32 => 3i32,
+                _ => 0i32,
+            }
+            let step = if dir < 0i32 { 3i32 } else { 1i32 }
+            let nxt = (cur + step) % 4i32
+            t.max_health_mult = match nxt {
+                1i32 => 2u32,
+                2i32 => 5u32,
+                3i32 => 10u32,
+                _ => 1u32,
+            }
+        },
+        6u64 => { t.xp_added = t.xp_added + 1000u32; t.last_action = "+1000 XP" },
+        7u64 => { t.karma_delta = t.karma_delta + 1i32; t.last_action = "Karma +" },
+        8u64 => { t.karma_delta = t.karma_delta - 1i32; t.last_action = "Karma -" },
+        10u64 => { t.kills_triggered = t.kills_triggered + 1u32; t.last_action = "Killed enemies" },
+        11u64 => { t.kills_triggered = t.kills_triggered + 1u32; t.last_action = "Killed civilians" },
+        12u64 => { t.super_speed = !t.super_speed },
+        13u64 => {
+            let step: i32 = if dir < 0i32 { 5i32 } else { 1i32 }
+            t.model_index = ((t.model_index.to_i32() + step) % 6i32).to_u32()
+        },
+        _ => {},
+    }
+}
+
+pub fn TrainerState.hud_text(t: TrainerState) -> str {
+    let b = std.bytes.Bytes.new()
+    if t.god_mode {
+        b.push_str("GOD ")
+    }
+    if t.infinite_energy {
+        b.push_str("ENERGY ")
+    }
+    if t.super_speed {
+        b.push_str("SPEED ")
+    }
+    if t.max_health_mult > 1u32 {
+        b.push_str("HPx")
+        b.push_u64(t.max_health_mult.to_u64())
+        b.push_str(" ")
+    }
+    if t.model_index != 0u32 {
+        b.push_str(model_name(t.model_index))
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+// ============================================================================
+// System Dialog State (cellMsgDialog replacement)
+// ============================================================================
+
+pub struct MsgDialogState {
+    pub active: bool
+    pub kind: u32
+    pub sel: u32
+    pub result: u32
+    pub msg: str
+    pub close_ms: u64
+    pub need_clear: bool
+}
+
+pub fn MsgDialogState.new() -> MsgDialogState {
+    MsgDialogState {
+        active: false,
+        kind: UI_DIALOG_NONE,
+        sel: 0u32,
+        result: 0u32,
+        msg: "",
+        close_ms: 0u64,
+        need_clear: false,
+    }
+}
+
+pub fn MsgDialogState.open(mut d: MsgDialogState, msg: str, kind: u32, default_no: bool) {
+    d.msg = msg.clone()
+    d.kind = kind
+    d.sel = if kind == UI_DIALOG_YES_NO && default_no { 1u32 } else { 0u32 }
+    d.result = 0u32
+    d.active = true
+}
+
+pub fn MsgDialogState.close(mut d: MsgDialogState, now_ms: u64) {
+    if d.active {
+        d.active = false
+        d.close_ms = now_ms
+        d.need_clear = true
+    }
+    d.result = 0u32
+}
+
+// ============================================================================
+// RsxUiOverlay Coordinator & Renderer
+// ============================================================================
+
+pub struct RsxUiOverlay {
+    pub menu_open: bool
+    pub menu_sel: u64
+    pub menu_confirm: bool
+    pub menu_csel: u32
+    pub menu_quitonly: bool
+    pub menu_close_ms: u64
+    pub menu_need_clear: bool
+    pub restart_note: bool
+    pub settings: Vec<SettingsItem>
+
+    pub trainer_open: bool
+    pub trainer_sel: u64
+    pub trainer_scroll: u64
+    pub trainer_close_ms: u64
+    pub trainer_need_clear: bool
+    pub trainer: TrainerState
+
+    pub dialog: MsgDialogState
+
+    pub show_fps: bool
+    pub show_heartbeat: bool
+    pub fps_value: f64
+    pub frame_counter: u64
+    pub show_pause_hint: bool
+    pub watermark_on: bool
+    pub watermark_text: str
+    pub last_draw_ms: u64
+}
+
+pub fn RsxUiOverlay.new() -> RsxUiOverlay {
+    RsxUiOverlay {
+        menu_open: false,
+        menu_sel: 0u64,
+        menu_confirm: false,
+        menu_csel: 1u32,
+        menu_quitonly: false,
+        menu_close_ms: 0u64,
+        menu_need_clear: false,
+        restart_note: false,
+        settings: default_settings_items(),
+        trainer_open: false,
+        trainer_sel: 1u64,
+        trainer_scroll: 0u64,
+        trainer_close_ms: 0u64,
+        trainer_need_clear: false,
+        trainer: TrainerState.new(),
+        dialog: MsgDialogState.new(),
+        show_fps: true,
+        show_heartbeat: true,
+        fps_value: 60.0f64,
+        frame_counter: 0u64,
+        show_pause_hint: false,
+        watermark_on: false,
+        watermark_text: "Infamous Reborn",
+        last_draw_ms: 0u64,
+    }
+}
+
+pub fn RsxUiOverlay.open_settings(mut ov: RsxUiOverlay, quit_only: bool) {
+    ov.trainer_open = false
+    ov.menu_open = true
+    ov.menu_sel = 0u64
+    ov.menu_quitonly = quit_only
+    ov.menu_confirm = quit_only
+    ov.menu_csel = 1u32
+}
+
+pub fn RsxUiOverlay.close_settings(mut ov: RsxUiOverlay, now_ms: u64) {
+    ov.menu_open = false
+    ov.menu_quitonly = false
+    ov.menu_confirm = false
+    ov.menu_close_ms = now_ms
+    ov.menu_need_clear = true
+    for i in 0u64..ov.settings.len() {
+        ov.settings[i].saved = ov.settings[i].cur
+    }
+}
+
+pub fn RsxUiOverlay.toggle_trainer(mut ov: RsxUiOverlay, now_ms: u64) {
+    if !ov.trainer.enabled { return }
+    if ov.trainer_open {
+        ov.trainer_open = false
+        ov.trainer_close_ms = now_ms
+        ov.trainer_need_clear = true
+    } else if !ov.dialog.active && !ov.menu_open {
+        ov.trainer_open = true
+    }
+}
+
+pub fn RsxUiOverlay.settings_change(mut ov: RsxUiOverlay, idx: u64, dir: i32) {
+    if idx >= ov.settings.len() { return }
+    ov.settings[idx].cycle(dir)
+    if ov.settings[idx].restart {
+        ov.restart_note = true
+    }
+}
+
+pub fn RsxUiOverlay.render_settings_ini(ov: RsxUiOverlay) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("; inFamous recomp settings (pure Blood overlay)\n")
+    for i in 0u64..ov.settings.len() {
+        b.push_str(ov.settings[i].key)
+        b.push_byte(61u8)
+        b.push_str(ov.settings[i].current_value())
+        b.push_byte(10u8)
+    }
+    (try b.to_str()).ok() ?? ""
+}
+
+// 1 = hide pad from title, 2 = drop latch once then deliver, 0 = normal
+pub fn RsxUiOverlay.pad_gate(mut ov: RsxUiOverlay, now_ms: u64) -> i32 {
+    if ov.menu_open || ov.trainer_open { return 1i32 }
+    if ov.trainer_close_ms != 0u64 && now_ms >= ov.trainer_close_ms && now_ms - ov.trainer_close_ms < 250u64 { return 1i32 }
+    if ov.trainer_need_clear { ov.trainer_need_clear = false; return 2i32 }
+    if ov.menu_close_ms != 0u64 && now_ms >= ov.menu_close_ms && now_ms - ov.menu_close_ms < 250u64 { return 1i32 }
+    if ov.menu_need_clear { ov.menu_need_clear = false; return 2i32 }
+    if ov.dialog.active || (ov.dialog.close_ms != 0u64 && now_ms >= ov.dialog.close_ms && now_ms - ov.dialog.close_ms < 300u64) { return 1i32 }
+    if ov.dialog.need_clear { ov.dialog.need_clear = false; return 2i32 }
+    0i32
+}
+
+pub fn RsxUiOverlay.tick_fps(mut ov: RsxUiOverlay, frames_delta: u64, dt_sec: f64) {
+    ov.frame_counter = ov.frame_counter + frames_delta
+    if dt_sec > 0.0f64 {
+        ov.fps_value = frames_delta.to_f64() / dt_sec
+    }
+}
+
+priv fn draw_electric_line(mut fb: SoftwareFramebuffer, x0: i32, x1: i32, y: i32) {
+    let cx = (x0 + x1) / 2i32
+    let edge = ui_electric_blue(0.0f32)
+    let core = ui_electric_blue(0.95f32)
+    let glow = ui_electric_blue(0.18f32)
+    ui_fill_rect_gradient_h(mut fb, x0, y - 2i32, cx - x0, 6i32, edge, glow)
+    ui_fill_rect_gradient_h(mut fb, cx, y - 2i32, x1 - cx, 6i32, glow, edge)
+    ui_fill_rect_gradient_h(mut fb, x0, y, cx - x0, 2i32, edge, core)
+    ui_fill_rect_gradient_h(mut fb, cx, y, x1 - cx, 2i32, core, edge)
+}
+
+priv fn render_fps_heartbeat(ov: RsxUiOverlay, mut fb: SoftwareFramebuffer) {
+    if !ov.show_fps && !ov.show_heartbeat { return }
+    let sc: u32 = if fb.height >= 480u32 { 2u32 } else { 1u32 }
+    let fps_txt = fmt_fps_str(ov.fps_value)
+    let hb_txt = fmt_u64_str(ov.frame_counter)
+    let txt_w = ui_measure_text(fps_txt, sc).to_i32()
+    let extra_hb = if ov.show_heartbeat { 22i32 + ui_measure_text(hb_txt, 1u32).to_i32() } else { 0i32 }
+    let pad: i32 = 8i32
+    let bx: i32 = 8i32
+    let by: i32 = 8i32
+    let bw = txt_w + pad * 2i32 + extra_hb
+    let bh = (7u32 * sc).to_i32() + pad * 2i32
+    ui_fill_rect(mut fb, bx, by, bw, bh, UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.60f32))
+    let fg = if ov.fps_value >= 58.0f64 {
+        UiColor.rgba(0.55f32, 1.0f32, 0.55f32, 1.0f32)
+    } else if ov.fps_value >= 45.0f64 {
+        UiColor.rgba(1.0f32, 0.9f32, 0.4f32, 1.0f32)
+    } else {
+        UiColor.rgba(1.0f32, 0.5f32, 0.45f32, 1.0f32)
+    }
+    if ov.show_fps {
+        ui_draw_text(mut fb, fps_txt, bx + pad, by + pad, sc, fg)
+    }
+    if ov.show_heartbeat {
+        let pulse_on = (ov.frame_counter & 1u64) == 0u64
+        let dot_col = if pulse_on { ui_electric_blue(1.0f32) } else { UiColor.rgba(0.25f32, 0.35f32, 0.45f32, 1.0f32) }
+        let dx = bx + pad + txt_w + 8i32
+        ui_fill_rect(mut fb, dx, by + pad + 2i32, 6i32, 6i32, dot_col)
+        ui_draw_text(mut fb, hb_txt, dx + 10i32, by + pad + 1i32, 1u32, UiColor.rgba(0.85f32, 0.85f32, 0.85f32, 0.95f32))
+    }
+}
+
+priv fn render_settings_menu(ov: RsxUiOverlay, mut fb: SoftwareFramebuffer) {
+    let fw = fb.width.to_i32()
+    let fh = fb.height.to_i32()
+    let sc: u32 = if fh >= 600i32 { 2u32 } else { 1u32 }
+    ui_fill_rect(mut fb, 0i32, 0i32, fw, fh, UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.55f32))
+    let top = fh / 10i32
+    let bot = fh - fh / 10i32
+    let fade = if fh >= 400i32 { 16i32 } else { 6i32 }
+    let bg_zero = UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let bg_band = UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.86f32)
+    ui_fill_rect_gradient_v(mut fb, 0i32, top - fade, fw, fade, bg_zero, bg_band)
+    ui_fill_rect(mut fb, 0i32, top, fw, bot - top, bg_band)
+    ui_fill_rect_gradient_v(mut fb, 0i32, bot, fw, fade, bg_band, bg_zero)
+    draw_electric_line(mut fb, fw / 12i32, fw - fw / 12i32, top)
+    draw_electric_line(mut fb, fw / 12i32, fw - fw / 12i32, bot - 2i32)
+
+    let white = UiColor.rgba(0.97f32, 0.97f32, 0.97f32, 1.0f32)
+    let gray = UiColor.rgba(0.60f32, 0.60f32, 0.60f32, 1.0f32)
+    let blue = ui_electric_blue(1.0f32)
+
+    if ov.menu_confirm {
+        let q = "Quit the game?"
+        let qw = ui_measure_text(q, sc).to_i32()
+        ui_draw_text(mut fb, q, (fw - qw) / 2i32, fh / 2i32 - 20i32, sc, white)
+        let quit_col = if ov.menu_csel == 0u32 { white } else { gray }
+        let cancel_col = if ov.menu_csel == 1u32 { white } else { gray }
+        ui_draw_text(mut fb, "QUIT", fw / 2i32 - 64i32, fh / 2i32 + 12i32, sc, quit_col)
+        ui_draw_text(mut fb, "CANCEL", fw / 2i32 + 16i32, fh / 2i32 + 12i32, sc, cancel_col)
+        if ov.menu_csel == 0u32 {
+            ui_fill_rect(mut fb, fw / 2i32 - 68i32, fh / 2i32 + 12i32 + (8u32 * sc).to_i32(), 56i32, 2i32, blue)
+        } else {
+            ui_fill_rect(mut fb, fw / 2i32 + 12i32, fh / 2i32 + 12i32 + (8u32 * sc).to_i32(), 76i32, 2i32, blue)
+        }
+        return
+    }
+
+    let title = "SETTINGS"
+    let tw = ui_measure_text(title, sc).to_i32()
+    ui_draw_text(mut fb, title, (fw - tw) / 2i32, top + 10i32, sc, white)
+
+    let x0 = fw / 8i32
+    let x1 = fw - fw / 8i32
+    let row_h = if sc == 2u32 { 24i32 } else { 12i32 }
+    let y = top + 10i32 + (10u32 * sc).to_i32() + 8i32
+    let total_rows = ov.settings.len() + 2u64
+    for r in 0u64..total_rows {
+        if y + row_h > bot - 12i32 { break }
+        let on = r == ov.menu_sel
+        if on {
+            let cx = (x0 + x1) / 2i32
+            ui_fill_rect_gradient_h(mut fb, x0 - 8i32, y - 2i32, cx - x0 + 8i32, row_h, ui_electric_blue(0.0f32), ui_electric_blue(0.26f32))
+            ui_fill_rect_gradient_h(mut fb, cx, y - 2i32, x1 - cx + 8i32, row_h, ui_electric_blue(0.26f32), ui_electric_blue(0.0f32))
+            ui_fill_rect(mut fb, x0 - 8i32, y + row_h - 4i32, x1 - x0 + 16i32, 2i32, blue)
+        }
+        let col = if on { white } else { gray }
+        if r < ov.settings.len() {
+            let item = ov.settings[r]
+            ui_draw_text(mut fb, item.label, x0, y + 2i32, 1u32, col)
+            let val = item.current_name()
+            let vw = ui_measure_text(val, 1u32).to_i32()
+            ui_draw_text(mut fb, val, x1 - vw, y + 2i32, 1u32, col)
+        } else if r == ov.settings.len() {
+            ui_draw_text(mut fb, "Back", x0, y + 2i32, 1u32, col)
+        } else {
+            ui_draw_text(mut fb, "Quit Game", x0, y + 2i32, 1u32, col)
+        }
+        y = y + row_h
+    }
+    if ov.restart_note {
+        let note = "(restart) applies next launch"
+        let nw = ui_measure_text(note, 1u32).to_i32()
+        ui_draw_text(mut fb, note, (fw - nw) / 2i32, bot - 14i32, 1u32, UiColor.rgba(1.0f32, 0.82f32, 0.35f32, 1.0f32))
+    }
+}
+
+priv fn render_trainer_panel(ov: RsxUiOverlay, mut fb: SoftwareFramebuffer) {
+    let fh = fb.height.to_i32()
+    let px0: i32 = 12i32
+    let pw = if fb.width >= 640u32 { 300i32 } else { fb.width.to_i32() - 24i32 }
+    let px1 = px0 + pw
+    let top: i32 = 16i32
+    let bot = fh - 16i32
+    let blue = ui_electric_blue(1.0f32)
+    let white = UiColor.rgba(0.97f32, 0.97f32, 0.97f32, 1.0f32)
+    let gray = UiColor.rgba(0.62f32, 0.62f32, 0.62f32, 1.0f32)
+    let green = UiColor.rgba(0.55f32, 1.0f32, 0.55f32, 1.0f32)
+    let bg = UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.84f32)
+    let zero = UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    ui_fill_rect(mut fb, px0, top, pw, bot - top, bg)
+    ui_fill_rect_gradient_h(mut fb, px1, top, 24i32, bot - top, bg, zero)
+    ui_fill_rect(mut fb, px0, top, pw, 2i32, blue)
+    ui_fill_rect(mut fb, px0, bot - 2i32, pw, 2i32, blue)
+
+    let x0 = px0 + 12i32
+    let x1 = px1 - 12i32
+    ui_draw_text(mut fb, ov.trainer.title, x0, top + 8i32, 1u32, white)
+    let y = top + 24i32
+    let rows = ov.trainer.rows()
+    let row_h: i32 = 13i32
+    for i in ov.trainer_scroll..rows.len() {
+        if y + row_h > bot - 16i32 { break }
+        let row = rows[i]
+        if row.kind is .Header {
+            ui_draw_text(mut fb, row.label, x0, y + 2i32, 1u32, blue)
+            ui_fill_rect(mut fb, x0, y + row_h - 2i32, x1 - x0, 1i32, ui_electric_blue(0.30f32))
+        } else {
+            let on = i == ov.trainer_sel
+            if on {
+                ui_fill_rect_gradient_h(mut fb, x0 - 4i32, y - 1i32, x1 - x0 + 8i32, row_h, ui_electric_blue(0.28f32), zero)
+                ui_fill_rect(mut fb, x0 - 4i32, y - 1i32, 3i32, row_h, blue)
+            }
+            let lcol = if on { white } else { gray }
+            let vcol = if row.on { green } else if on { white } else { gray }
+            ui_draw_text(mut fb, row.label, x0 + 2i32, y + 2i32, 1u32, lcol)
+            let vw = ui_measure_text(row.value, 1u32).to_i32()
+            ui_draw_text(mut fb, row.value, x1 - vw, y + 2i32, 1u32, vcol)
+        }
+        y = y + row_h
+    }
+    ui_draw_text(mut fb, "F10/ESC CLOSE", x0, bot - 12i32, 1u32, gray)
+}
+
+priv fn render_dialog(ov: RsxUiOverlay, mut fb: SoftwareFramebuffer) {
+    let fw = fb.width.to_i32()
+    let fh = fb.height.to_i32()
+    ui_fill_rect(mut fb, 0i32, 0i32, fw, fh, UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.45f32))
+    let y0 = fh / 2i32 - 36i32
+    let y1 = fh / 2i32 + 36i32
+    ui_fill_rect(mut fb, 0i32, y0, fw, y1 - y0, UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.85f32))
+    draw_electric_line(mut fb, fw / 12i32, fw - fw / 12i32, y0)
+    draw_electric_line(mut fb, fw / 12i32, fw - fw / 12i32, y1 - 2i32)
+    let white = UiColor.rgba(0.96f32, 0.96f32, 0.96f32, 1.0f32)
+    let gray = UiColor.rgba(0.62f32, 0.62f32, 0.62f32, 1.0f32)
+    let mw = ui_measure_text(ov.dialog.msg, 1u32).to_i32()
+    ui_draw_text(mut fb, ov.dialog.msg, (fw - mw) / 2i32, y0 + 16i32, 1u32, white)
+    if ov.dialog.kind == UI_DIALOG_YES_NO {
+        let yc = if ov.dialog.sel == 0u32 { white } else { gray }
+        let nc = if ov.dialog.sel == 1u32 { white } else { gray }
+        ui_draw_text(mut fb, "YES", fw / 2i32 - 36i32, y1 - 20i32, 1u32, yc)
+        ui_draw_text(mut fb, "NO", fw / 2i32 + 16i32, y1 - 20i32, 1u32, nc)
+    } else {
+        ui_draw_text(mut fb, "OK", fw / 2i32 - 6i32, y1 - 20i32, 1u32, white)
+    }
+}
+
+pub fn RsxUiOverlay.render(mut ov: RsxUiOverlay, mut fb: SoftwareFramebuffer, now_ms: u64) {
+    ov.last_draw_ms = now_ms
+    if ov.dialog.active {
+        render_dialog(ov, mut fb)
+    } else if ov.trainer_open {
+        render_trainer_panel(ov, mut fb)
+    } else if ov.menu_open {
+        render_settings_menu(ov, mut fb)
+    } else {
+        if ov.show_pause_hint {
+            let txt = "Back  Settings & Quit"
+            let tw = ui_measure_text(txt, 1u32).to_i32()
+            let x1 = fb.width.to_i32() - 12i32
+            let x0 = x1 - tw - 16i32
+            ui_fill_rect(mut fb, x0, 8i32, tw + 16i32, 18i32, UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.55f32))
+            ui_fill_rect(mut fb, x0, 24i32, tw + 16i32, 2i32, ui_electric_blue(0.90f32))
+            ui_draw_text(mut fb, txt, x0 + 8i32, 13i32, 1u32, UiColor.rgba(0.95f32, 0.95f32, 0.95f32, 1.0f32))
+        }
+        if ov.watermark_on && ov.watermark_text.len() > 0u64 {
+            let ww = ui_measure_text(ov.watermark_text, 1u32).to_i32()
+            ui_draw_text(mut fb, ov.watermark_text, (fb.width.to_i32() - ww) / 2i32, 10i32, 1u32, UiColor.rgba(1.0f32, 1.0f32, 1.0f32, 0.25f32))
+        } else {
+            let hud = ov.trainer.hud_text()
+            if hud.len() > 0u64 {
+                let hw = ui_measure_text(hud, 1u32).to_i32()
+                let hx = (fb.width.to_i32() - hw) / 2i32 - 6i32
+                ui_fill_rect(mut fb, hx, 4i32, hw + 12i32, 15i32, UiColor.rgba(0.0f32, 0.0f32, 0.0f32, 0.45f32))
+                ui_draw_text(mut fb, hud, hx + 6i32, 8i32, 1u32, UiColor.rgba(0.55f32, 1.0f32, 0.55f32, 0.92f32))
+            }
+        }
+    }
+    render_fps_heartbeat(ov, mut fb)
+}

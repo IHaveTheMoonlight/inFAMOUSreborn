@@ -1,0 +1,482 @@
+namespace ps3_syscalls
+
+// ============================================================================
+// Pure-Blood LV2 Kernel Object Descriptors
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct CondWaiter {
+    pub tid: u64 = 0u64
+    pub priority: i32 = 1000i32
+    pub signalled: bool = false
+    pub saved_lock_count: i32 = 0i32
+}
+
+pub struct PpuThreadInfo {
+    pub active: bool = false
+    pub id: u64 = 0u64
+    pub state: u32 = PPU_THREAD_STATE_FREE
+    pub name: str = ""
+    pub priority: i32 = 1000i32
+    pub exit_status: i64 = 0i64
+    pub joinable: bool = true
+    pub started: bool = false
+    pub stack_addr: u32 = 0u32
+    pub stack_size: u32 = 0u32
+    pub entry_addr: u64 = 0u64
+    pub arg: u64 = 0u64
+    pub flags: u64 = 0u64
+}
+
+pub struct MutexInfo {
+    pub active: bool = false
+    pub name: str = ""
+    pub protocol: u32 = SYS_SYNC_PRIORITY
+    pub recursive: bool = false
+    pub pshared: u32 = 0u32
+    pub adaptive: u32 = 0u32
+    pub key: u64 = 0u64
+    pub flags: i32 = 0i32
+    pub owner_tid: u64 = 0u64
+    pub lock_count: i32 = 0i32
+    pub waiters: Vec<u64> = []
+}
+
+pub struct CondInfo {
+    pub active: bool = false
+    pub mutex_id: u32 = 0u32
+    pub name: str = ""
+    pub key: u64 = 0u64
+    pub waiters: Vec<CondWaiter> = []
+}
+
+pub struct LwMutexInfo {
+    pub active: bool = false
+    pub name: str = ""
+    pub protocol: u32 = SYS_SYNC_PRIORITY
+    pub recursive: bool = false
+    pub owner_tid: u64 = 0u64
+    pub lock_count: i32 = 0i32
+    pub attr_ea: u32 = 0u32
+}
+
+pub struct LwCondInfo {
+    pub active: bool = false
+    pub lwmutex_id: u32 = 0u32
+    pub name: str = ""
+    pub waiters: Vec<CondWaiter> = []
+}
+
+pub struct RwLockInfo {
+    pub active: bool = false
+    pub name: str = ""
+    pub protocol: u32 = SYS_SYNC_PRIORITY
+    pub readers: Vec<u64> = []
+    pub writer_tid: u64 = 0u64
+}
+
+pub struct SemaphoreInfo {
+    pub active: bool = false
+    pub name: str = ""
+    pub protocol: u32 = SYS_SYNC_PRIORITY
+    pub value: i32 = 0i32
+    pub max_value: i32 = 1i32
+    pub waiters: Vec<u64> = []
+}
+
+@derive(Copy, Eq)
+pub struct SysEvent {
+    pub source: u64 = 0u64
+    pub data1: u64 = 0u64
+    pub data2: u64 = 0u64
+    pub data3: u64 = 0u64
+}
+
+pub struct EventQueueInfo {
+    pub active: bool = false
+    pub protocol: u32 = SYS_SYNC_PRIORITY
+    pub queue_type: i32 = SYS_PPU_QUEUE
+    pub name: str = ""
+    pub key: u64 = 0u64
+    pub buffer: Vec<SysEvent> = []
+    pub capacity: u64 = SYS_EVENT_QUEUE_BUF_MAX
+    pub head: u64 = 0u64
+    pub tail: u64 = 0u64
+    pub count: u64 = 0u64
+    pub cancelled: bool = false
+}
+
+pub struct EventPortInfo {
+    pub active: bool = false
+    pub port_type: i32 = SYS_EVENT_PORT_LOCAL
+    pub name: u64 = 0u64
+    pub connected_queue: u32 = 0u32
+}
+
+pub struct EventFlagInfo {
+    pub active: bool = false
+    pub protocol: u32 = SYS_SYNC_PRIORITY
+    pub flag_type: u32 = 0u32
+    pub name: str = ""
+    pub pattern: u64 = 0u64
+    pub cancelled: bool = false
+    pub cancel_count: u32 = 0u32
+    pub waiters: Vec<u64> = []
+}
+
+@derive(Copy, Eq)
+pub struct MemAllocInfo {
+    pub active: bool = false
+    pub addr: u32 = 0u32
+    pub size: u32 = 0u32
+    pub container_id: u32 = 0u32
+    pub page_size: u32 = 0x10000u32
+}
+
+@derive(Copy, Eq)
+pub struct MemContainerInfo {
+    pub active: bool = false
+    pub total_size: u32 = 0u32
+    pub used_size: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct MmapperSharedInfo {
+    pub active: bool = false
+    pub size: u32 = 0u32
+    pub addr: u32 = 0u32
+    pub key: u64 = 0u64
+    pub flags: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct VmMapInfo {
+    pub active: bool = false
+    pub addr: u32 = 0u32
+    pub vsize: u32 = 0u32
+    pub psize: u32 = 0u32
+    pub container_id: u32 = 0xFFFFFFFFu32
+    pub page_flags: u32 = SYS_MEMORY_PAGE_SIZE_64K
+    pub policy: u32 = 1u32
+}
+
+@derive(Copy, Eq)
+pub struct TimerInfo {
+    pub active: bool = false
+    pub running: bool = false
+    pub period_usec: u64 = 0u64
+    pub last_exp_usec: u64 = 0u64
+    pub next_exp_usec: u64 = 0u64
+    pub event_queue_id: u32 = 0u32
+    pub source: u64 = 0u64
+    pub data1: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+pub struct SpuEvtBind {
+    pub spup: u32 = 0u32
+    pub queue_id: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+pub struct SpuRecvBind {
+    pub spuq_num: u32 = 0u32
+    pub queue_id: u32 = 0u32
+}
+
+pub struct SpuThreadInfo {
+    pub active: bool = false
+    pub tid: u32 = 0u32
+    pub group_id: u32 = 0u32
+    pub index: u32 = 0u32
+    pub name: str = ""
+    pub img_ea: u32 = 0u32
+    pub entry_point: u32 = 0u32
+    pub args_ea: u32 = 0u32
+    pub args: [u64; 4] = [0u64; 4]
+    pub running: bool = false
+    pub exit_status: i32 = 0i32
+    pub spu_cfg: u32 = 0u32
+    pub snr1: u32 = 0u32
+    pub snr1_pending: bool = false
+    pub snr2: u32 = 0u32
+    pub snr2_pending: bool = false
+    pub in_mbox: Vec<u32> = []
+    pub out_mbox: Vec<u32> = []
+    pub connected_queue: u32 = 0u32
+    pub connect_spup: u32 = 0u32
+    pub evt_binds: Vec<SpuEvtBind> = []
+    pub recv_binds: Vec<SpuRecvBind> = []
+    pub ls_allocated: bool = false
+    pub ls: Vec<u8> = []
+}
+
+pub struct SpuGroupInfo {
+    pub active: bool = false
+    pub id: u32 = 0u32
+    pub name: str = ""
+    pub num_threads: u32 = 0u32
+    pub priority: i32 = 100i32
+    pub group_type: i32 = 0i32
+    pub state: u32 = SPU_GROUP_STATE_INITIALIZED
+    pub cause: u32 = SPU_GROUP_CAUSE_NONE
+    pub exit_status: i32 = 0i32
+    pub event_queue_id: u32 = 0u32
+    pub thread_ids: Vec<u32> = []
+    pub user_event_ports: Vec<u32> = []
+}
+
+@derive(Copy, Eq)
+pub struct RawSpuInfo {
+    pub active: bool = false
+    pub id: u32 = 0u32
+    pub base: u32 = 0u32
+    pub intrtag: u32 = 0u32
+    pub int_mask: u32 = 0u32
+    pub int_stat: u32 = 0u32
+}
+
+pub struct PrxModuleInfo {
+    pub active: bool = false
+    pub id: u32 = 0u32
+    pub name: str = ""
+    pub path: str = ""
+    pub version_major: u8 = 1u8
+    pub version_minor: u8 = 0u8
+    pub started: bool = false
+    pub base_addr: u32 = 0u32
+    pub seg_size: u32 = 0u32
+    pub entry_addr: u32 = 0u32
+    pub start_addr: u32 = 0u32
+    pub stop_addr: u32 = 0u32
+    pub user_flags: u64 = 0u64
+}
+
+pub struct PrxLibraryInfo {
+    pub active: bool = false
+    pub id: u32 = 0u32
+    pub name: str = ""
+    pub module_id: u32 = 0u32
+    pub version: u16 = 0u16
+    pub attribute: u16 = 0u16
+    pub linked: bool = false
+}
+
+pub struct VfsFileEntry {
+    pub active: bool = false
+    pub path: str = ""
+    pub is_dir: bool = false
+    pub data: Vec<u8> = []
+    pub mtime: u64 = 0u64
+    pub writable: bool = true
+}
+
+pub struct FsFdInfo {
+    pub active: bool = false
+    pub vfs_idx: i32 = -1i32
+    pub path: str = ""
+    pub flags: i32 = 0i32
+    pub pos: u64 = 0u64
+}
+
+pub struct FsDirInfo {
+    pub active: bool = false
+    pub path: str = ""
+    pub entries: Vec<str> = []
+    pub entry_is_dir: Vec<bool> = []
+    pub cursor: u64 = 0u64
+}
+
+// ============================================================================
+// Lv2Kernel — Complete Deterministic Pure-Blood Kernel State
+// ============================================================================
+
+pub struct Lv2Kernel {
+    // Process metadata
+    pub pid: u32
+    pub ppid: u32
+    pub sdk_version: u32
+    pub process_exited: bool
+    pub process_exit_code: i32
+    pub paramsfo: Vec<u8>
+    pub open_psid: [u32; 4]
+
+    // Kernel object pools
+    pub threads: Vec<PpuThreadInfo>
+    pub mutexes: Vec<MutexInfo>
+    pub conds: Vec<CondInfo>
+    pub lwmutexes: Vec<LwMutexInfo>
+    pub lwconds: Vec<LwCondInfo>
+    pub rwlocks: Vec<RwLockInfo>
+    pub semaphores: Vec<SemaphoreInfo>
+    pub event_queues: Vec<EventQueueInfo>
+    pub event_ports: Vec<EventPortInfo>
+    pub event_flags: Vec<EventFlagInfo>
+    pub mem_allocs: Vec<MemAllocInfo>
+    pub mem_containers: Vec<MemContainerInfo>
+    pub mmapper_shared: Vec<MmapperSharedInfo>
+    pub vm_maps: Vec<VmMapInfo>
+    pub timers: Vec<TimerInfo>
+    pub spu_groups: Vec<SpuGroupInfo>
+    pub spu_threads: Vec<SpuThreadInfo>
+    pub raw_spus: Vec<RawSpuInfo>
+    pub prx_modules: Vec<PrxModuleInfo>
+    pub prx_libraries: Vec<PrxLibraryInfo>
+
+    // Memory allocator cursors
+    pub mem_bump_ptr: u32
+    pub mem_total_allocated: u32
+    pub vm_bump_ptr: u32
+    pub spu_seg_bump: u32
+    pub spu_initialized: bool
+    pub spu_max_usable: u32
+    pub spu_max_raw: u32
+    pub next_spu_group_id: u32
+    pub next_spu_thread_id: u32
+    pub next_prx_id: u32
+    pub next_prx_lib_id: u32
+
+    // Deterministic clock / timebase state
+    pub now_usec: u64
+    pub epoch_sec_base: u64
+    pub timezone_min: i32
+    pub summertime_min: i32
+    pub yield_count: u64
+
+    // TTY capture buffers (stdout / stderr / combined)
+    pub tty_out: std.bytes.Bytes
+    pub tty_stdout: std.bytes.Bytes
+    pub tty_stderr: std.bytes.Bytes
+    pub tty_in: std.bytes.Bytes
+    pub tty_in_pos: u64
+
+    // Virtual filesystem bridge tables
+    pub fs_root: str
+    pub fs_hdd0_root: str
+    pub fs_flash_root: str
+    pub vfs_files: Vec<VfsFileEntry>
+    pub fs_fds: Vec<FsFdInfo>
+    pub fs_dirs: Vec<FsDirInfo>
+
+    // Dispatch diagnostics
+    pub syscall_count: u64
+    pub unimplemented_count: u64
+    pub last_unimplemented: u64
+}
+
+pub fn Lv2Kernel.new() -> Lv2Kernel {
+    let main_thread = PpuThreadInfo {
+        active: true,
+        id: 1u64,
+        state: PPU_THREAD_STATE_RUNNING,
+        name: "main_ppu_thread",
+        priority: 1000i32,
+        exit_status: 0i64,
+        joinable: false,
+        started: true,
+        stack_addr: ps3_vm.VM_STACK_BASE,
+        stack_size: ps3_vm.VM_PPU_STACK_SIZE,
+        entry_addr: 0u64,
+        arg: 0u64,
+        flags: 0u64,
+    }
+    let threads: Vec<PpuThreadInfo> = []
+    threads.push(move main_thread)
+
+    let raw_spus: Vec<RawSpuInfo> = []
+    for i in 0u64..SYS_RAW_SPU_COUNT {
+        raw_spus.push(RawSpuInfo {
+            active: false,
+            id: i.to_u32(),
+            base: ps3_vm.VM_RAW_SPU_BASE + i.to_u32() * SPU_RAW_STRIDE,
+            intrtag: 0u32,
+            int_mask: 0u32,
+            int_stat: 0u32,
+        })
+    }
+
+    let sfo = Vec.with_capacity<u8>(256u64)
+    for _i in 0u64..256u64 {
+        sfo.push(0u8)
+    }
+
+    Lv2Kernel {
+        pid: 1u32,
+        ppid: 0u32,
+        sdk_version: DEFAULT_PS3_SDK_VERSION,
+        process_exited: false,
+        process_exit_code: 0i32,
+        paramsfo: sfo,
+        open_psid: [0u32; 4],
+        threads,
+        mutexes: [],
+        conds: [],
+        lwmutexes: [],
+        lwconds: [],
+        rwlocks: [],
+        semaphores: [],
+        event_queues: [],
+        event_ports: [],
+        event_flags: [],
+        mem_allocs: [],
+        mem_containers: [],
+        mmapper_shared: [],
+        vm_maps: [],
+        timers: [],
+        spu_groups: [],
+        spu_threads: [],
+        raw_spus,
+        prx_modules: [],
+        prx_libraries: [],
+        mem_bump_ptr: SYS_MEM_ALLOC_BASE,
+        mem_total_allocated: 0u32,
+        vm_bump_ptr: SYS_VM_REGION_BASE,
+        spu_seg_bump: SPU_SEG_SCRATCH_BASE,
+        spu_initialized: false,
+        spu_max_usable: 0u32,
+        spu_max_raw: 0u32,
+        next_spu_group_id: 0x1000u32,
+        next_spu_thread_id: 0x01000000u32,
+        next_prx_id: 0x23000100u32,
+        next_prx_lib_id: 0x00010000u32,
+        now_usec: 0u64,
+        epoch_sec_base: 1700000000u64,
+        timezone_min: 0i32,
+        summertime_min: 0i32,
+        yield_count: 0u64,
+        tty_out: std.bytes.Bytes.new(),
+        tty_stdout: std.bytes.Bytes.new(),
+        tty_stderr: std.bytes.Bytes.new(),
+        tty_in: std.bytes.Bytes.new(),
+        tty_in_pos: 0u64,
+        fs_root: ".",
+        fs_hdd0_root: "",
+        fs_flash_root: "",
+        vfs_files: [],
+        fs_fds: [],
+        fs_dirs: [],
+        syscall_count: 0u64,
+        unimplemented_count: 0u64,
+        last_unimplemented: 0u64,
+    }
+}
+
+// ============================================================================
+// Shared Kernel Utilities
+// ============================================================================
+
+@overflow(wrap)
+pub fn read_guest_name8(vm: ps3_vm.GuestVm, addr: u32) -> str {
+    if addr == 0u32 { return "" }
+    vm.read_cstr(addr, 8u64)
+}
+
+pub fn set_ret(mut ctx: ps3_cpu_state.PpuContext, code: i32) -> i32 {
+    ctx.set_ret_i32(code)
+    code
+}
+
+pub fn set_ret_u64(mut ctx: ps3_cpu_state.PpuContext, val: u64) -> i32 {
+    ctx.set_ret(val)
+    val.to_i32()
+}

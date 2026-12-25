@@ -1,0 +1,327 @@
+namespace infamous_installer.launch
+
+// Pure-Blood launcher config (`installer/launch.txt`), upscaler feature scanner,
+// launcher settings state, launch script writer (.sh on Linux / .cmd on Windows),
+// and lightning-bolt RGBA icon generator.
+
+pub const REPO_URL: str = "https://github.com/whompay/inFAMOUSreborn"
+pub const REPO_TEXT: str = "github.com/whompay/inFAMOUSreborn"
+
+pub struct LaunchConfig {
+    pub root: str
+    pub exe: str
+    pub cwd: str
+    pub args: Vec<str>
+    pub env: Vec<infamous_installer.manifest.KvPair>
+    pub out_log: Option<str>
+    pub err_log: Option<str>
+    pub settings_only: bool
+}
+
+priv fn resolve_rel(root: str, p: str) -> str {
+    if infamous_installer.util.is_abs_path(p) {
+        p
+    } else {
+        infamous_installer.util.join_slash(root, p)
+    }
+}
+
+pub fn parse_launch_txt(root: str, txt: str) -> LaunchConfig fails { infamous_installer.util.InstallError } {
+    let exe: Option<str> = .None
+    let cwd: Option<str> = .None
+    let out_log: Option<str> = .None
+    let err_log: Option<str> = .None
+    let args: Vec<str> = []
+    let env: Vec<infamous_installer.manifest.KvPair> = []
+    let lines = std.text.lines(txt)
+    for i in 0u64..lines.len() {
+        let l = infamous_installer.util.trim_trailing_cr(lines[i])
+        if l.len() == 0 || l.starts_with("#") {
+            continue
+        }
+        let pair = std.text.split_once(l, "=") catch { _ => continue }
+        match pair.before {
+            "exe" => exe = .Some(resolve_rel(root, pair.after)),
+            "cwd" => cwd = .Some(resolve_rel(root, pair.after)),
+            "arg" => args.push(resolve_rel(root, pair.after)),
+            "stdout" => out_log = .Some(pair.after),
+            "stderr" => err_log = .Some(pair.after),
+            "env" => {
+                let kv = std.text.split_once(pair.after, "=") catch { _ => continue }
+                env.push(infamous_installer.manifest.KvPair { key: kv.before, value: kv.after })
+            }
+            _ => {}
+        }
+    }
+    let .Some(exe_path) = exe else {
+        fail infamous_installer.util.err("launch.txt names no game executable")
+    }
+    LaunchConfig {
+        root: root.clone(),
+        exe: exe_path,
+        cwd: cwd ?? root.clone(),
+        args,
+        env,
+        out_log,
+        err_log,
+        settings_only: false,
+    }
+}
+
+priv fn rel_or_abs(root: str, p: str) -> str {
+    infamous_installer.util.rel_slash(root, p) ?? p.clone()
+}
+
+pub fn serialize_launch_txt(cfg: LaunchConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Written by infamous-installer; read by launcher. Paths are relative to this checkout.\n")
+    out.push_str("exe=${rel_or_abs(cfg.root, cfg.exe)}\n")
+    out.push_str("cwd=${rel_or_abs(cfg.root, cfg.cwd)}\n")
+    for i in 0u64..cfg.args.len() {
+        out.push_str("arg=${rel_or_abs(cfg.root, cfg.args[i])}\n")
+    }
+    if cfg.out_log is .Some(o) {
+        if o.len() > 0 {
+            out.push_str("stdout=$o\n")
+        }
+    }
+    if cfg.err_log is .Some(e) {
+        if e.len() > 0 {
+            out.push_str("stderr=$e\n")
+        }
+    }
+    for i in 0u64..cfg.env.len() {
+        out.push_str("env=${cfg.env[i].key}=${cfg.env[i].value}\n")
+    }
+    out.into_str_lossy()
+}
+
+pub fn load_launch_txt(root: str) -> LaunchConfig needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let p = infamous_installer.util.join_slash(root, "installer/launch.txt")
+    let txt = infamous_installer.util.read_text(p)?
+    parse_launch_txt(root, txt)?
+}
+
+pub fn write_launch_file(cfg: LaunchConfig, installer_dir: str) needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let p = infamous_installer.util.join_slash(installer_dir, "launch.txt")
+    infamous_installer.util.write_text(p, serialize_launch_txt(cfg))?
+}
+
+pub fn render_launch_script_sh(cfg: LaunchConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("#!/bin/sh\n# Created by infamous-installer.\n")
+    out.push_str("cd \"${cfg.cwd}\" || exit 1\n")
+    for i in 0u64..cfg.env.len() {
+        out.push_str("export ${cfg.env[i].key}=\"${cfg.env[i].value}\"\n")
+    }
+    let arg_s = infamous_installer.util.join_strs(cfg.args, "\" \"")
+    let redir = ""
+    if cfg.out_log is .Some(o) {
+        if o.len() > 0 {
+            redir = "$redir > \"$o\""
+        }
+    }
+    if cfg.err_log is .Some(e) {
+        if e.len() > 0 {
+            redir = "$redir 2> \"$e\""
+        }
+    }
+    if arg_s.len() > 0 {
+        out.push_str("exec \"${cfg.exe}\" \"$arg_s\"$redir\n")
+    } else {
+        out.push_str("exec \"${cfg.exe}\"$redir\n")
+    }
+    out.into_str_lossy()
+}
+
+pub fn render_launch_script_cmd(cfg: LaunchConfig) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("@echo off\r\nrem Created by infamous-installer. Re-run the installer to regenerate.\r\nsetlocal\r\n")
+    out.push_str("cd /d \"${cfg.cwd}\"\r\n")
+    for i in 0u64..cfg.env.len() {
+        out.push_str("set \"${cfg.env[i].key}=${cfg.env[i].value}\"\r\n")
+    }
+    let arg_s = infamous_installer.util.join_strs(cfg.args, "\" \"")
+    let redir = ""
+    if cfg.out_log is .Some(o) {
+        if o.len() > 0 {
+            redir = "$redir > \"$o\""
+        }
+    }
+    if cfg.err_log is .Some(e) {
+        if e.len() > 0 {
+            redir = "$redir 2> \"$e\""
+        }
+    }
+    if arg_s.len() > 0 {
+        out.push_str("\"${cfg.exe}\" \"$arg_s\"$redir\r\n")
+    } else {
+        out.push_str("\"${cfg.exe}\"$redir\r\n")
+    }
+    out.push_str("if errorlevel 1 (\r\n  echo The game exited with an error. Logs are in the folder above.\r\n  pause\r\n)\r\n")
+    out.into_str_lossy()
+}
+
+pub fn write_launch_script(cfg: LaunchConfig, launch_name: str) -> str needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    if ps3_core.is_windows() {
+        let p = infamous_installer.util.join_slash(cfg.root, "$launch_name.cmd")
+        infamous_installer.util.write_text(p, render_launch_script_cmd(cfg))?
+        p
+    } else {
+        let slug = std.text.replace(infamous_installer.util.lower_ascii(launch_name), " ", "-")
+        let p = infamous_installer.util.join_slash(cfg.root, "$slug.sh")
+        infamous_installer.util.write_text(p, render_launch_script_sh(cfg))?
+        p
+    }
+}
+
+pub fn LaunchConfig.settings_path(cfg: LaunchConfig) -> str {
+    infamous_installer.util.join_slash(cfg.cwd, "settings.ini")
+}
+
+pub fn LaunchConfig.start_game(cfg: LaunchConfig) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    if !infamous_installer.util.is_file(cfg.exe) {
+        fail infamous_installer.util.err("${cfg.exe} is missing. Run setup again to rebuild the game.")
+    }
+    let _ = infamous_installer.util.run_cmd(cfg.exe, cfg.args, cfg.cwd)?
+}
+
+// ============================================================================
+// Upscaler SDK feature detection (DLSS / FSR) + cache
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct Features {
+    pub dlss: bool
+    pub fsr: bool
+}
+
+pub fn scan_features_bytes(data: [u8]) -> Features {
+    let dlss_nd = std.bytes.Bytes.new()
+    dlss_nd.push_str("DLSS Quality")
+    dlss_nd.push_byte(0u8)
+    let fsr_nd = std.bytes.Bytes.new()
+    fsr_nd.push_str("FSR Quality")
+    fsr_nd.push_byte(0u8)
+    Features {
+        dlss: infamous_installer.util.bytes_contains_sub(data, dlss_nd.view_of()),
+        fsr: infamous_installer.util.bytes_contains_sub(data, fsr_nd.view_of()),
+    }
+}
+
+pub fn format_features_cache(stamp: str, f: Features) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(stamp)
+    out.push_byte('\n')
+    if f.dlss {
+        out.push_str("dlss\n")
+    }
+    if f.fsr {
+        out.push_str("fsr\n")
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_features_cache(txt: str, expected_stamp: str) -> Option<Features> {
+    let lines = std.text.lines(txt)
+    if lines.len() == 0 {
+        return .None
+    }
+    if infamous_installer.util.trim_trailing_cr(lines[0]) != expected_stamp {
+        return .None
+    }
+    let f = Features { dlss: false, fsr: false }
+    for i in 1u64..lines.len() {
+        let t = lines[i].trim()
+        if t == "dlss" {
+            f.dlss = true
+        } else if t == "fsr" {
+            f.fsr = true
+        }
+    }
+    .Some(f)
+}
+
+pub fn scan_features_file(exe_path: str, cache_path: str) -> Features needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(exe_path) catch { _ => return Features { dlss: false, fsr: false } }
+    let stamp = "${st.len} ${st.modified.ns}"
+    let cached = std.sys.Fs.read_text(cache_path) catch { _ => "" }
+    if cached.len() > 0 {
+        if parse_features_cache(cached, stamp) is .Some(f) {
+            return f
+        }
+    }
+    let data = std.sys.Fs.read(exe_path) catch { _ => return Features { dlss: false, fsr: false } }
+    let f = scan_features_bytes(data.view_of())
+    let _ = try infamous_installer.util.write_text(cache_path, format_features_cache(stamp, f))
+    f
+}
+
+// ============================================================================
+// Lightning bolt RGBA icon generator (mirrors infamous-launch.rs icon_rgba)
+// ============================================================================
+
+priv fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let denom = dx * dx + dy * dy
+    let t_raw = if denom > 0.0f32 { ((px - ax) * dx + (py - ay) * dy) / denom } else { 0.0f32 }
+    let t = if t_raw < 0.0f32 { 0.0f32 } else if t_raw > 1.0f32 { 1.0f32 } else { t_raw }
+    let ex = px - ax - t * dx
+    let ey = py - ay - t * dy
+    std.f32.sqrt(ex * ex + ey * ey)
+}
+
+priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn build_icon_rgba(n: u64) -> Vec<u8> {
+    let nf = n.to_f32()
+    let k = nf / 64.0f32
+    let p0x = 0.64f32 * nf
+    let p0y = 0.10f32 * nf
+    let p1x = 0.30f32 * nf
+    let p1y = 0.52f32 * nf
+    let p2x = 0.62f32 * nf
+    let p2y = 0.48f32 * nf
+    let p3x = 0.36f32 * nf
+    let p3y = 0.92f32 * nf
+    let r = 12.0f32 * k
+    let thick_raw = 5.0f32 * k
+    let thick = if thick_raw < 1.6f32 { 1.6f32 } else { thick_raw }
+    let out = std.bytes.Bytes.zeroed(n * n * 4)
+    for y in 0u64..n {
+        for x in 0u64..n {
+            let fx = x.to_f32() + 0.5f32
+            let fy = y.to_f32() + 0.5f32
+            let cx = clamp_f32(fx, r, nf - r)
+            let cy = clamp_f32(fy, r, nf - r)
+            let inside = std.f32.sqrt((fx - cx) * (fx - cx) + (fy - cy) * (fy - cy)) <= r
+            let d0 = seg_dist(fx, fy, p0x, p0y, p1x, p1y)
+            let d1 = seg_dist(fx, fy, p1x, p1y, p2x, p2y)
+            let d2 = seg_dist(fx, fy, p2x, p2y, p3x, p3y)
+            let d = if d0 < d1 { d0 } else { d1 }
+            if d2 < d {
+                d = d2
+            }
+            let idx = (y * n + x) * 4
+            if d < thick {
+                let a = clamp_f32(thick - d, 0.0f32, 1.0f32)
+                let cr = (16.0f32 + (108.0f32 - 16.0f32) * a).to_u8()
+                let cg = (19.0f32 + (192.0f32 - 19.0f32) * a).to_u8()
+                let cb = (25.0f32 + (255.0f32 - 25.0f32) * a).to_u8()
+                out.set(idx, cr)
+                out.set(idx + 1, cg)
+                out.set(idx + 2, cb)
+                out.set(idx + 3, 255u8)
+            } else if inside {
+                out.set(idx, 0x10u8)
+                out.set(idx + 1, 0x13u8)
+                out.set(idx + 2, 0x19u8)
+                out.set(idx + 3, 255u8)
+            }
+        }
+    }
+    out.into_vec()
+}

@@ -1,0 +1,123 @@
+namespace infamous_app
+
+// ============================================================================
+// Pure-Blood Start Menu / Desktop Entry Installer (KDE / XDG Linux + Windows)
+// ============================================================================
+
+pub fn infamous_icon_svg() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\">\n")
+    b.push_str("  <defs>\n")
+    b.push_str("    <linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\">\n")
+    b.push_str("      <stop offset=\"0%\" stop-color=\"#0A1328\"/>\n")
+    b.push_str("      <stop offset=\"100%\" stop-color=\"#132C5C\"/>\n")
+    b.push_str("    </linearGradient>\n")
+    b.push_str("    <linearGradient id=\"bolt\" x1=\"0\" y1=\"0\" x2=\"0.8\" y2=\"1\">\n")
+    b.push_str("      <stop offset=\"0%\" stop-color=\"#E8FAFF\"/>\n")
+    b.push_str("      <stop offset=\"45%\" stop-color=\"#33C6FF\"/>\n")
+    b.push_str("      <stop offset=\"100%\" stop-color=\"#0A66FF\"/>\n")
+    b.push_str("    </linearGradient>\n")
+    b.push_str("  </defs>\n")
+    b.push_str("  <rect x=\"12\" y=\"12\" width=\"232\" height=\"232\" rx=\"44\" fill=\"url(#bg)\" stroke=\"#33C6FF\" stroke-width=\"6\"/>\n")
+    b.push_str("  <circle cx=\"128\" cy=\"128\" r=\"82\" fill=\"none\" stroke=\"#33C6FF\" stroke-opacity=\"0.25\" stroke-width=\"4\"/>\n")
+    b.push_str("  <polygon points=\"146,28 74,136 122,136 106,228 184,114 134,114\" fill=\"url(#bolt)\" stroke=\"#FFFFFF\" stroke-width=\"3\" stroke-linejoin=\"round\"/>\n")
+    b.push_str("</svg>\n")
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn render_desktop_entry(repo_dir: str, bin_path: str, elf_path: str, icon_path: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[Desktop Entry]\n")
+    b.push_str("Version=1.0\n")
+    b.push_str("Type=Application\n")
+    b.push_str("Name=inFamous (Blood)\n")
+    b.push_str("GenericName=PS3 Static Recompilation (Pure Blood)\n")
+    b.push_str("Comment=inFamous (BCES00220) 100% Pure Blood Port with Live FPS HUD & F10 Trainer\n")
+    b.push_str("Exec=\"")
+    b.push_str(bin_path)
+    b.push_str("\" launcher --elf \"")
+    b.push_str(elf_path)
+    b.push_str("\"\n")
+    b.push_str("Path=")
+    b.push_str(repo_dir)
+    b.push_str("\n")
+    b.push_str("Icon=")
+    b.push_str(icon_path)
+    b.push_str("\n")
+    b.push_str("Terminal=false\n")
+    b.push_str("Categories=Game;ActionGame;\n")
+    b.push_str("Keywords=inFamous;PS3;Blood;Recomp;BCES00220;FPS;Launcher;\n")
+    b.push_str("StartupNotify=true\n")
+    b.push_str("StartupWMClass=inFamous Reborn (Pure Blood) — Launcher\n")
+    b.push_str("Actions=DirectPlay;Bench;UncappedFPS;Selftest;Doctor;\n\n")
+    b.push_str("[Desktop Action DirectPlay]\n")
+    b.push_str("Name=Play inFamous Directly (Skip Launcher)\n")
+    b.push_str("Exec=\"")
+    b.push_str(bin_path)
+    b.push_str("\" play\n\n")
+    b.push_str("[Desktop Action Bench]\n")
+    b.push_str("Name=Run Headless Performance Benchmark (No Game Boot)\n")
+    b.push_str("Exec=konsole --hold -e \"")
+    b.push_str(bin_path)
+    b.push_str("\" bench\n\n")
+    b.push_str("[Desktop Action UncappedFPS]\n")
+    b.push_str("Name=Play inFamous (Unlimited FPS)\n")
+    b.push_str("Exec=\"")
+    b.push_str(bin_path)
+    b.push_str("\" play --unlimited\n\n")
+    b.push_str("[Desktop Action Selftest]\n")
+    b.push_str("Name=Run Full 25-Package Selftest (Terminal)\n")
+    b.push_str("Exec=konsole --hold -e \"")
+    b.push_str(bin_path)
+    b.push_str("\" selftest\n\n")
+    b.push_str("[Desktop Action Doctor]\n")
+    b.push_str("Name=Check Blood & Wine Toolchain (Terminal)\n")
+    b.push_str("Exec=konsole --hold -e \"")
+    b.push_str(bin_path)
+    b.push_str("\" doctor\n")
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn write_text_file(path: str, content: str) -> bool needs { std.sys.Fs } {
+    let raw: [u8] = content
+    let vec = Vec.with_capacity<u8>(raw.len())
+    for i in 0u64..raw.len() { vec.push(raw[i]) }
+    try {
+        std.sys.Fs.write(path, vec)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn install_start_menu_entry(repo_dir: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        return .Err("HOME environment variable not set")
+    }
+    let apps_dir = "$home/.local/share/applications"
+    let icon_dir = "$home/.local/share/icons/hicolor/scalable/apps"
+    try { std.sys.Fs.make_dir_all(apps_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to create $apps_dir") }
+    try { std.sys.Fs.make_dir_all(icon_dir)? } catch { std.sys.IoError { .. } => return .Err("failed to create $icon_dir") }
+
+    let icon_path = "$icon_dir/infamous-blood.svg"
+    let repo_icon = "$repo_dir/blood/infamous_app/infamous-blood.svg"
+    let svg = infamous_icon_svg()
+    if !write_text_file(icon_path, svg) {
+        return .Err("failed to write $icon_path")
+    }
+    let _ = write_text_file(repo_icon, svg)
+
+    let bin_path = "$repo_dir/infamous-blood"
+    let elf_path = "$repo_dir/Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf"
+    let desktop_path = "$apps_dir/infamous-blood.desktop"
+    let desktop = render_desktop_entry(repo_dir, bin_path, elf_path, icon_path)
+    if !write_text_file(desktop_path, desktop) {
+        return .Err("failed to write $desktop_path")
+    }
+
+    // Ensure readable XDG permissions & refresh KDE/XDG Start Menu caches (best-effort)
+    let _ = infamous_installer.util.capture_cmd("chmod", ["644", desktop_path.clone(), icon_path.clone()], "")
+    let _ = infamous_installer.util.capture_cmd("update-desktop-database", [apps_dir], "")
+    let _ = infamous_installer.util.capture_cmd("kbuildsycoca6", ["--noincremental"], "")
+    .Ok("Installed Start Menu entry:\n  Desktop: $desktop_path\n  Icon:    $icon_path\n  Binary:  $bin_path\n")
+}

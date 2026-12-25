@@ -1,0 +1,476 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// cellMsgDialog, cellUserInfo, and sys_interrupt HLE
+// Ported from ps3recomp/libs/system/{cellMsgDialog,cellUserInfo,sys_interrupt}.{h,c}
+// ============================================================================
+
+// ============================================================================
+// cellMsgDialog
+// ============================================================================
+
+pub const CELL_MSGDIALOG_TYPE_SE_TYPE_ERROR: u32 = 0x00000000u32
+pub const CELL_MSGDIALOG_TYPE_SE_TYPE_NORMAL: u32 = 0x00000001u32
+pub const CELL_MSGDIALOG_TYPE_SE_MUTE_ON: u32 = 0x00000002u32
+pub const CELL_MSGDIALOG_TYPE_BG_VISIBLE: u32 = 0x00000004u32
+pub const CELL_MSGDIALOG_TYPE_BG_INVISIBLE: u32 = 0x00000000u32
+pub const CELL_MSGDIALOG_TYPE_BUTTON_TYPE_NONE: u32 = 0x00000000u32
+pub const CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO: u32 = 0x00000010u32
+pub const CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK: u32 = 0x00000020u32
+pub const CELL_MSGDIALOG_TYPE_DISABLE_CANCEL_ON: u32 = 0x00000080u32
+pub const CELL_MSGDIALOG_TYPE_DISABLE_CANCEL_OFF: u32 = 0x00000000u32
+pub const CELL_MSGDIALOG_TYPE_DEFAULT_CURSOR_YES: u32 = 0x00000000u32
+pub const CELL_MSGDIALOG_TYPE_DEFAULT_CURSOR_NO: u32 = 0x00000100u32
+pub const CELL_MSGDIALOG_TYPE_PROGRESSBAR_NONE: u32 = 0x00000000u32
+pub const CELL_MSGDIALOG_TYPE_PROGRESSBAR_SINGLE: u32 = 0x00001000u32
+pub const CELL_MSGDIALOG_TYPE_PROGRESSBAR_DOUBLE: u32 = 0x00002000u32
+
+pub const CELL_MSGDIALOG_BUTTON_NONE: i32 = 0i32
+pub const CELL_MSGDIALOG_BUTTON_INVALID: i32 = -1i32
+pub const CELL_MSGDIALOG_BUTTON_OK: i32 = 1i32
+pub const CELL_MSGDIALOG_BUTTON_YES: i32 = 1i32
+pub const CELL_MSGDIALOG_BUTTON_NO: i32 = 2i32
+pub const CELL_MSGDIALOG_BUTTON_ESCAPE: i32 = 3i32
+
+// Error codes (0x8002B0xx)
+pub const CELL_MSGDIALOG_ERROR_PARAM: i32 = -2147307519             // 0x8002B001
+pub const CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED: i32 = -2147307504 // 0x8002B010
+
+pub const MAX_PROGRESS_BARS: u64 = 2u64
+
+@derive(Copy, Eq)
+pub enum MsgDialogAnswerMode {
+    AutoYes
+    AutoNo
+    AutoHeuristic
+}
+
+pub struct ProgressBarState {
+    pub value: u32
+    pub message: str
+}
+
+pub fn msg_offers_to_abort(msg: str) -> bool {
+    if msg.len() == 0u64 { return false }
+    str_contains_ci(msg, "cancel") || str_contains_ci(msg, "quit") || str_contains_ci(msg, "abort")
+}
+
+pub fn msg_offers_save_before_load(msg: str) -> bool {
+    if msg.len() == 0u64 { return false }
+    str_contains_ci(msg, "save before loading")
+}
+
+pub struct CellMsgDialogRuntime {
+    pub dialog_open: bool
+    pub callback_opd: u32
+    pub userdata: u32
+    pub dialog_type: u32
+    pub last_message: str
+    pub answer_mode: MsgDialogAnswerMode
+    pub nobutton_waits: bool
+    pub nobutton_grace_ms: u64
+    pub nobutton_deadline_ms: u64
+    pub progress: Vec<ProgressBarState>
+}
+
+pub fn CellMsgDialogRuntime.new() -> CellMsgDialogRuntime {
+    let progress: Vec<ProgressBarState> = []
+    for _i in 0u64..MAX_PROGRESS_BARS {
+        progress.push(ProgressBarState { value: 0u32, message: "" })
+    }
+    CellMsgDialogRuntime {
+        dialog_open: false,
+        callback_opd: 0u32,
+        userdata: 0u32,
+        dialog_type: 0u32,
+        last_message: "",
+        answer_mode: .AutoYes,
+        nobutton_waits: false,
+        nobutton_grace_ms: 2000u64,
+        nobutton_deadline_ms: 0u64,
+        progress,
+    }
+}
+
+pub fn CellMsgDialogRuntime.init_from_env(mut rt: CellMsgDialogRuntime) needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("MSGDIALOG_ANSWER") is .Some(val) {
+        let b: [u8] = val
+        if b.len() > 0u64 {
+            let c = ascii_lower_byte(b[0u64])
+            if c == 110u8 {
+                rt.answer_mode = .AutoNo
+            } else if c == 97u8 {
+                rt.answer_mode = .AutoHeuristic
+            } else {
+                rt.answer_mode = .AutoYes
+            }
+        }
+    }
+    if std.sys.Env.var_non_empty("MSGDIALOG_NOBUTTON_WAITS") is .Some(_) {
+        rt.nobutton_waits = true
+    }
+    if std.sys.Env.var_non_empty("MSGDIALOG_AUTODISMISS_MS") is .Some(val) {
+        if parse_u64_ascii(val) is .Some(ms) {
+            rt.nobutton_grace_ms = ms
+        }
+    }
+}
+
+priv fn queue_dialog_cb(mut sysutil: CellSysutilRuntime, cb_opd: u32, result: i32, userdata: u32) -> i32 {
+    sysutil.queue_guest_callback(cb_opd, result.to_i64().to_u64(), userdata.to_u64())
+}
+
+pub fn CellMsgDialogRuntime.open2(
+    mut rt: CellMsgDialogRuntime,
+    vm: ps3_vm.GuestVm,
+    dialog_type: u32,
+    msg_ea: u32,
+    callback_opd: u32,
+    userdata: u32,
+    _ext_param_ea: u32,
+    now_ms: u64,
+    mut sysutil: CellSysutilRuntime
+) -> i32 {
+    let msg = if msg_ea != 0u32 { vm.read_cstr(msg_ea, 2048u64) } else { "" }
+    rt.dialog_open = true
+    rt.callback_opd = callback_opd
+    rt.userdata = userdata
+    rt.dialog_type = dialog_type
+    rt.last_message = msg.clone()
+    for i in 0u64..MAX_PROGRESS_BARS {
+        rt.progress[i] = ProgressBarState { value: 0u32, message: "" }
+    }
+
+    let button_type = dialog_type & 0x00000030u32
+    let has_progress = (dialog_type & 0x0000F000u32) != 0u32
+    let stays_open = has_progress || (rt.nobutton_waits && button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_NONE)
+
+    if !stays_open {
+        let result = if button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO {
+            let preserve_save = msg_offers_save_before_load(msg)
+            let answer_no = match rt.answer_mode {
+                .AutoYes => preserve_save,
+                .AutoNo => true,
+                .AutoHeuristic => preserve_save || msg_offers_to_abort(msg),
+            }
+            if answer_no { CELL_MSGDIALOG_BUTTON_NO } else { CELL_MSGDIALOG_BUTTON_YES }
+        } else if button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK {
+            CELL_MSGDIALOG_BUTTON_OK
+        } else {
+            CELL_MSGDIALOG_BUTTON_NONE
+        }
+        rt.dialog_open = false
+        rt.nobutton_deadline_ms = 0u64
+        if rt.callback_opd != 0u32 {
+            let cb = rt.callback_opd
+            rt.callback_opd = 0u32
+            return queue_dialog_cb(mut sysutil, cb, result, rt.userdata)
+        }
+    } else {
+        rt.nobutton_deadline_ms = if !has_progress && rt.nobutton_grace_ms > 0u64 {
+            now_ms + rt.nobutton_grace_ms
+        } else {
+            0u64
+        }
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellMsgDialogRuntime.open(
+    mut rt: CellMsgDialogRuntime,
+    vm: ps3_vm.GuestVm,
+    dialog_type: u32,
+    msg_ea: u32,
+    callback_opd: u32,
+    userdata: u32,
+    ext_param_ea: u32,
+    now_ms: u64,
+    mut sysutil: CellSysutilRuntime
+) -> i32 {
+    rt.open2(vm, dialog_type, msg_ea, callback_opd, userdata, ext_param_ea, now_ms, mut sysutil)
+}
+
+pub fn CellMsgDialogRuntime.close(mut rt: CellMsgDialogRuntime, _delay_ms: f32, mut sysutil: CellSysutilRuntime) -> i32 {
+    if !rt.dialog_open {
+        return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED
+    }
+    rt.dialog_open = false
+    rt.nobutton_deadline_ms = 0u64
+    if rt.callback_opd != 0u32 {
+        let cb = rt.callback_opd
+        rt.callback_opd = 0u32
+        return queue_dialog_cb(mut sysutil, cb, CELL_MSGDIALOG_BUTTON_NONE, rt.userdata)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellMsgDialogRuntime.abort(mut rt: CellMsgDialogRuntime, mut sysutil: CellSysutilRuntime) -> i32 {
+    if !rt.dialog_open {
+        return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED
+    }
+    rt.dialog_open = false
+    rt.nobutton_deadline_ms = 0u64
+    if rt.callback_opd != 0u32 {
+        let cb = rt.callback_opd
+        rt.callback_opd = 0u32
+        return queue_dialog_cb(mut sysutil, cb, CELL_MSGDIALOG_BUTTON_ESCAPE, rt.userdata)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellMsgDialogRuntime.progress_bar_set_msg(mut rt: CellMsgDialogRuntime, vm: ps3_vm.GuestVm, idx: u32, msg_ea: u32) -> i32 {
+    if idx.to_u64() >= MAX_PROGRESS_BARS { return CELL_MSGDIALOG_ERROR_PARAM }
+    if !rt.dialog_open { return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED }
+    if msg_ea != 0u32 {
+        rt.progress[idx.to_u64()].message = vm.read_cstr(msg_ea, 256u64)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellMsgDialogRuntime.progress_bar_reset(mut rt: CellMsgDialogRuntime, idx: u32) -> i32 {
+    if idx.to_u64() >= MAX_PROGRESS_BARS { return CELL_MSGDIALOG_ERROR_PARAM }
+    if !rt.dialog_open { return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED }
+    rt.progress[idx.to_u64()].value = 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn CellMsgDialogRuntime.progress_bar_inc(mut rt: CellMsgDialogRuntime, idx: u32, delta: u32) -> i32 {
+    if idx.to_u64() >= MAX_PROGRESS_BARS { return CELL_MSGDIALOG_ERROR_PARAM }
+    if !rt.dialog_open { return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED }
+    let cur = rt.progress[idx.to_u64()].value.to_u64() + delta.to_u64()
+    rt.progress[idx.to_u64()].value = if cur > 100u64 { 100u32 } else { cur.to_u32() }
+    ps3_core.CELL_OK
+}
+
+pub fn CellMsgDialogRuntime.tick(mut rt: CellMsgDialogRuntime, now_ms: u64, mut sysutil: CellSysutilRuntime) {
+    if !rt.dialog_open || rt.nobutton_deadline_ms == 0u64 { return }
+    if now_ms < rt.nobutton_deadline_ms { return }
+    rt.nobutton_deadline_ms = 0u64
+    rt.dialog_open = false
+    if rt.callback_opd != 0u32 {
+        let cb = rt.callback_opd
+        rt.callback_opd = 0u32
+        let _ = queue_dialog_cb(mut sysutil, cb, CELL_MSGDIALOG_BUTTON_NONE, rt.userdata)
+    }
+}
+
+// ============================================================================
+// cellUserInfo
+// ============================================================================
+
+pub const CELL_USERINFO_USER_MAX: u64 = 16u64
+pub const CELL_USERINFO_USERNAME_SIZE: u64 = 64u64
+pub const CELL_USERINFO_HOME_PATH_SIZE: u64 = 128u64
+pub const CELL_USERINFO_DEFAULT_USER_ID: u32 = 1u32
+
+// Error codes (0x8002B2xx)
+pub const CELL_USERINFO_ERROR_BUSY: i32 = -2147307007     // 0x8002B201
+pub const CELL_USERINFO_ERROR_INTERNAL: i32 = -2147307006 // 0x8002B202
+pub const CELL_USERINFO_ERROR_PARAM: i32 = -2147307005    // 0x8002B203
+pub const CELL_USERINFO_ERROR_NOUSER: i32 = -2147307004   // 0x8002B204
+
+pub const CELL_USERINFO_LISTTYPE_ALL: u32 = 0u32
+pub const CELL_USERINFO_LISTTYPE_SIGNIN: u32 = 1u32
+
+// Exact SDK sizeof(CellUserInfoUserStat) = 68 bytes (id + name[64])
+pub const CELL_USERINFO_USER_STAT_SIZE: u64 = 68u64
+
+pub struct UserInfoEntry {
+    pub id: u32
+    pub name: str
+    pub home_dir: str
+}
+
+pub struct CellUserInfoRuntime {
+    pub users: Vec<UserInfoEntry>
+    pub current_user_id: u32
+    pub selected_user_id: u32
+    pub overlay_enabled: bool
+}
+
+pub fn CellUserInfoRuntime.new() -> CellUserInfoRuntime {
+    let users: Vec<UserInfoEntry> = [
+        UserInfoEntry {
+            id: CELL_USERINFO_DEFAULT_USER_ID,
+            name: "User",
+            home_dir: "/dev_hdd0/home/00000001",
+        }
+    ]
+    CellUserInfoRuntime {
+        users,
+        current_user_id: CELL_USERINFO_DEFAULT_USER_ID,
+        selected_user_id: CELL_USERINFO_DEFAULT_USER_ID,
+        overlay_enabled: true,
+    }
+}
+
+priv fn find_user(rt: CellUserInfoRuntime, id: u32) -> i64 {
+    for i in 0u64..rt.users.len() {
+        if rt.users[i].id == id {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn CellUserInfoRuntime.add_user(mut rt: CellUserInfoRuntime, id: u32, name: str, home_dir: str) -> bool {
+    if rt.users.len() >= CELL_USERINFO_USER_MAX || find_user(rt, id) >= 0i64 {
+        return false
+    }
+    rt.users.push(UserInfoEntry { id, name: name.clone(), home_dir: home_dir.clone() })
+    true
+}
+
+pub fn CellUserInfoRuntime.get_stat(rt: CellUserInfoRuntime, mut vm: ps3_vm.GuestVm, id: u32, stat_ea: u32) -> i32 {
+    if stat_ea == 0u32 { return CELL_USERINFO_ERROR_PARAM }
+    let idx = find_user(rt, id)
+    if idx < 0i64 { return CELL_USERINFO_ERROR_NOUSER }
+    let u = rt.users[idx.to_u64()]
+    // Write strictly 68 bytes (id + name[64]) so caller stack frames are never clobbered.
+    vm.memset(stat_ea, 0u8, CELL_USERINFO_USER_STAT_SIZE)
+    vm.write_u32(stat_ea, u.id)
+    write_guest_fixed_str(mut vm, stat_ea + 4u32, u.name, CELL_USERINFO_USERNAME_SIZE)
+    ps3_core.CELL_OK
+}
+
+pub fn CellUserInfoRuntime.get_list(rt: CellUserInfoRuntime, mut vm: ps3_vm.GuestVm, list_num_ea: u32, list_ea: u32, current_user_ea: u32) -> i32 {
+    if list_num_ea != 0u32 {
+        vm.write_u32(list_num_ea, rt.users.len().to_u32())
+    }
+    if list_ea != 0u32 {
+        vm.memset(list_ea, 0u8, CELL_USERINFO_USER_MAX * 4u64)
+        for i in 0u64..rt.users.len() {
+            vm.write_u32(list_ea + (i.to_u32() * 4u32), rt.users[i].id)
+        }
+    }
+    if current_user_ea != 0u32 {
+        vm.write_u32(current_user_ea, rt.current_user_id)
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellUserInfoRuntime.select_user_list_set(
+    mut rt: CellUserInfoRuntime,
+    _list_type: u32,
+    _list_set_ea: u32,
+    callback_opd: u32,
+    userdata: u32,
+    mut sysutil: CellSysutilRuntime
+) -> i32 {
+    rt.selected_user_id = rt.current_user_id
+    if callback_opd != 0u32 {
+        let _ = sysutil.queue_guest_callback(callback_opd, ps3_core.CELL_OK.to_u64(), rt.selected_user_id.to_u64())
+        let _ = userdata
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellUserInfoRuntime.select_user_list_get(rt: CellUserInfoRuntime, mut vm: ps3_vm.GuestVm, selected_ea: u32) -> i32 {
+    if selected_ea == 0u32 { return CELL_USERINFO_ERROR_PARAM }
+    vm.write_u32(selected_ea, rt.selected_user_id)
+    ps3_core.CELL_OK
+}
+
+pub fn CellUserInfoRuntime.enable_overlay(mut rt: CellUserInfoRuntime, enable: i32) -> i32 {
+    rt.overlay_enabled = enable != 0i32
+    ps3_core.CELL_OK
+}
+
+pub fn CellUserInfoRuntime.get_home_dir(rt: CellUserInfoRuntime, mut vm: ps3_vm.GuestVm, id: u32, home_path_ea: u32, home_path_size: u32) -> i32 {
+    if home_path_ea == 0u32 || home_path_size == 0u32 { return CELL_USERINFO_ERROR_PARAM }
+    let idx = find_user(rt, id)
+    if idx < 0i64 { return CELL_USERINFO_ERROR_NOUSER }
+    write_guest_fixed_str(mut vm, home_path_ea, rt.users[idx.to_u64()].home_dir, home_path_size.to_u64())
+    ps3_core.CELL_OK
+}
+
+// ============================================================================
+// sys_interrupt
+// ============================================================================
+
+pub const CELL_INTERRUPT_ERROR_STAT: i32 = -2147416063      // 0x80010801
+pub const CELL_INTERRUPT_ERROR_NOSYS: i32 = -2147416062     // 0x80010802
+pub const CELL_INTERRUPT_ERROR_INVAL: i32 = -2147416061     // 0x80010803
+pub const CELL_INTERRUPT_ERROR_OVERFLOW: i32 = -2147416060  // 0x80010804
+pub const CELL_INTERRUPT_ERROR_NOT_FOUND: i32 = -2147416059 // 0x80010805
+
+pub const SYS_INTERRUPT_TAG_MAX: u64 = 32u64
+pub const SYS_INTERRUPT_THREAD_MAX: u64 = 16u64
+
+@derive(Copy, Eq)
+pub struct InterruptTag {
+    pub in_use: bool
+    pub class_id: u32
+}
+
+@derive(Copy, Eq)
+pub struct InterruptThread {
+    pub in_use: bool
+    pub tag: u32
+    pub intr_thread: u64
+    pub arg: u64
+}
+
+pub struct SysInterruptRuntime {
+    pub tags: Vec<InterruptTag>
+    pub threads: Vec<InterruptThread>
+}
+
+pub fn SysInterruptRuntime.new() -> SysInterruptRuntime {
+    let tags: Vec<InterruptTag> = []
+    let threads: Vec<InterruptThread> = []
+    for _i in 0u64..SYS_INTERRUPT_TAG_MAX {
+        tags.push(InterruptTag { in_use: false, class_id: 0u32 })
+    }
+    for _i in 0u64..SYS_INTERRUPT_THREAD_MAX {
+        threads.push(InterruptThread { in_use: false, tag: 0u32, intr_thread: 0u64, arg: 0u64 })
+    }
+    SysInterruptRuntime { tags, threads }
+}
+
+pub fn SysInterruptRuntime.tag_create(mut rt: SysInterruptRuntime, mut vm: ps3_vm.GuestVm, tag_ea: u32, _intrtag: u32, class_id: u32) -> i32 {
+    if tag_ea == 0u32 { return CELL_INTERRUPT_ERROR_INVAL }
+    for i in 0u64..SYS_INTERRUPT_TAG_MAX {
+        if !rt.tags[i].in_use {
+            rt.tags[i] = InterruptTag { in_use: true, class_id }
+            vm.write_u32(tag_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_INTERRUPT_ERROR_OVERFLOW
+}
+
+pub fn SysInterruptRuntime.tag_destroy(mut rt: SysInterruptRuntime, tag: u32) -> i32 {
+    if tag.to_u64() >= SYS_INTERRUPT_TAG_MAX || !rt.tags[tag.to_u64()].in_use {
+        return CELL_INTERRUPT_ERROR_NOT_FOUND
+    }
+    rt.tags[tag.to_u64()] = InterruptTag { in_use: false, class_id: 0u32 }
+    ps3_core.CELL_OK
+}
+
+pub fn SysInterruptRuntime.thread_establish(mut rt: SysInterruptRuntime, mut vm: ps3_vm.GuestVm, handle_ea: u32, tag: u32, intr_thread: u64, arg: u64) -> i32 {
+    if handle_ea == 0u32 { return CELL_INTERRUPT_ERROR_INVAL }
+    if tag.to_u64() >= SYS_INTERRUPT_TAG_MAX || !rt.tags[tag.to_u64()].in_use {
+        return CELL_INTERRUPT_ERROR_NOT_FOUND
+    }
+    for i in 0u64..SYS_INTERRUPT_THREAD_MAX {
+        if !rt.threads[i].in_use {
+            rt.threads[i] = InterruptThread { in_use: true, tag, intr_thread, arg }
+            vm.write_u32(handle_ea, i.to_u32())
+            return ps3_core.CELL_OK
+        }
+    }
+    CELL_INTERRUPT_ERROR_OVERFLOW
+}
+
+pub fn SysInterruptRuntime.thread_disestablish(mut rt: SysInterruptRuntime, handle: u32) -> i32 {
+    if handle.to_u64() >= SYS_INTERRUPT_THREAD_MAX || !rt.threads[handle.to_u64()].in_use {
+        return CELL_INTERRUPT_ERROR_NOT_FOUND
+    }
+    rt.threads[handle.to_u64()] = InterruptThread { in_use: false, tag: 0u32, intr_thread: 0u64, arg: 0u64 }
+    ps3_core.CELL_OK
+}
+
+pub fn SysInterruptRuntime.thread_eoi(_rt: SysInterruptRuntime) -> i32 {
+    ps3_core.CELL_OK
+}

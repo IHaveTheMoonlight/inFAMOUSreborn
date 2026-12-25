@@ -1,0 +1,514 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// cellKb HLE — Constants & Error Codes
+// ============================================================================
+
+pub const CELL_KB_ERROR_FATAL: i32 = -2146299391               // 0x80121201
+pub const CELL_KB_ERROR_INVALID_PARAMETER: i32 = -2146299390   // 0x80121202
+pub const CELL_KB_ERROR_ALREADY_INITIALIZED: i32 = -2146299389 // 0x80121203
+pub const CELL_KB_ERROR_UNINITIALIZED: i32 = -2146299388       // 0x80121204
+pub const CELL_KB_ERROR_NO_DEVICE: i32 = -2146299387           // 0x80121205
+
+pub const CELL_KB_MAX_KEYBOARDS: u32 = 2u32
+pub const CELL_KB_MAX_KEYCODES: u32 = 62u32
+pub const KB_MAX_TRACKED_KEYS: u64 = 256u64
+
+// Read modes
+pub const CELL_KB_RMODE_INPUTCHAR: u32 = 0u32
+pub const CELL_KB_RMODE_PACKET: u32 = 1u32
+
+// Code types
+pub const CELL_KB_CODETYPE_RAW: u32 = 0u32
+pub const CELL_KB_CODETYPE_ASCII: u32 = 1u32
+
+// Arrangements
+pub const CELL_KB_MAPPING_101: u32 = 0u32
+pub const CELL_KB_MAPPING_106: u32 = 1u32
+
+// Raw flag returned by cellKbCnvRawCode for non-ASCII keys
+pub const CELL_KB_RAWDAT: u16 = 0x8000u16
+
+// Modifier key flags
+pub const CELL_KB_MKEY_L_CTRL: u32 = 0x01u32
+pub const CELL_KB_MKEY_L_SHIFT: u32 = 0x02u32
+pub const CELL_KB_MKEY_L_ALT: u32 = 0x04u32
+pub const CELL_KB_MKEY_L_WIN: u32 = 0x08u32
+pub const CELL_KB_MKEY_R_CTRL: u32 = 0x10u32
+pub const CELL_KB_MKEY_R_SHIFT: u32 = 0x20u32
+pub const CELL_KB_MKEY_R_ALT: u32 = 0x40u32
+pub const CELL_KB_MKEY_R_WIN: u32 = 0x80u32
+
+// LED flags
+pub const CELL_KB_LED_NUM_LOCK: u32 = 0x01u32
+pub const CELL_KB_LED_CAPS_LOCK: u32 = 0x02u32
+pub const CELL_KB_LED_SCROLL_LOCK: u32 = 0x04u32
+pub const CELL_KB_LED_COMPOSE: u32 = 0x08u32
+pub const CELL_KB_LED_KANA: u32 = 0x10u32
+
+// Connection status
+pub const CELL_KB_STATUS_DISCONNECTED: u8 = 0u8
+pub const CELL_KB_STATUS_CONNECTED: u8 = 1u8
+
+// USB HID Usage Page 0x07 keycodes
+pub const CELL_KEYC_NO_EVENT: u16 = 0x00u16
+pub const CELL_KEYC_A: u16 = 0x04u16
+pub const CELL_KEYC_B: u16 = 0x05u16
+pub const CELL_KEYC_C: u16 = 0x06u16
+pub const CELL_KEYC_D: u16 = 0x07u16
+pub const CELL_KEYC_E: u16 = 0x08u16
+pub const CELL_KEYC_F: u16 = 0x09u16
+pub const CELL_KEYC_G: u16 = 0x0Au16
+pub const CELL_KEYC_H: u16 = 0x0Bu16
+pub const CELL_KEYC_I: u16 = 0x0Cu16
+pub const CELL_KEYC_J: u16 = 0x0Du16
+pub const CELL_KEYC_K: u16 = 0x0Eu16
+pub const CELL_KEYC_L: u16 = 0x0Fu16
+pub const CELL_KEYC_M: u16 = 0x10u16
+pub const CELL_KEYC_N: u16 = 0x11u16
+pub const CELL_KEYC_O: u16 = 0x12u16
+pub const CELL_KEYC_P: u16 = 0x13u16
+pub const CELL_KEYC_Q: u16 = 0x14u16
+pub const CELL_KEYC_R: u16 = 0x15u16
+pub const CELL_KEYC_S: u16 = 0x16u16
+pub const CELL_KEYC_T: u16 = 0x17u16
+pub const CELL_KEYC_U: u16 = 0x18u16
+pub const CELL_KEYC_V: u16 = 0x19u16
+pub const CELL_KEYC_W: u16 = 0x1Au16
+pub const CELL_KEYC_X: u16 = 0x1Bu16
+pub const CELL_KEYC_Y: u16 = 0x1Cu16
+pub const CELL_KEYC_Z: u16 = 0x1Du16
+pub const CELL_KEYC_1: u16 = 0x1Eu16
+pub const CELL_KEYC_2: u16 = 0x1Fu16
+pub const CELL_KEYC_3: u16 = 0x20u16
+pub const CELL_KEYC_4: u16 = 0x21u16
+pub const CELL_KEYC_5: u16 = 0x22u16
+pub const CELL_KEYC_6: u16 = 0x23u16
+pub const CELL_KEYC_7: u16 = 0x24u16
+pub const CELL_KEYC_8: u16 = 0x25u16
+pub const CELL_KEYC_9: u16 = 0x26u16
+pub const CELL_KEYC_0: u16 = 0x27u16
+pub const CELL_KEYC_ENTER: u16 = 0x28u16
+pub const CELL_KEYC_ESCAPE: u16 = 0x29u16
+pub const CELL_KEYC_BS: u16 = 0x2Au16
+pub const CELL_KEYC_TAB: u16 = 0x2Bu16
+pub const CELL_KEYC_SPACE: u16 = 0x2Cu16
+pub const CELL_KEYC_MINUS: u16 = 0x2Du16
+pub const CELL_KEYC_EQUAL: u16 = 0x2Eu16
+pub const CELL_KEYC_LEFT_BRACKET: u16 = 0x2Fu16
+pub const CELL_KEYC_RIGHT_BRACKET: u16 = 0x30u16
+pub const CELL_KEYC_BACKSLASH: u16 = 0x31u16
+pub const CELL_KEYC_SEMICOLON: u16 = 0x33u16
+pub const CELL_KEYC_APOSTROPHE: u16 = 0x34u16
+pub const CELL_KEYC_GRAVE: u16 = 0x35u16
+pub const CELL_KEYC_COMMA: u16 = 0x36u16
+pub const CELL_KEYC_PERIOD: u16 = 0x37u16
+pub const CELL_KEYC_SLASH: u16 = 0x38u16
+pub const CELL_KEYC_CAPS_LOCK: u16 = 0x39u16
+pub const CELL_KEYC_F1: u16 = 0x3Au16
+pub const CELL_KEYC_F2: u16 = 0x3Bu16
+pub const CELL_KEYC_F3: u16 = 0x3Cu16
+pub const CELL_KEYC_F4: u16 = 0x3Du16
+pub const CELL_KEYC_F5: u16 = 0x3Eu16
+pub const CELL_KEYC_F6: u16 = 0x3Fu16
+pub const CELL_KEYC_F7: u16 = 0x40u16
+pub const CELL_KEYC_F8: u16 = 0x41u16
+pub const CELL_KEYC_F9: u16 = 0x42u16
+pub const CELL_KEYC_F10: u16 = 0x43u16
+pub const CELL_KEYC_F11: u16 = 0x44u16
+pub const CELL_KEYC_F12: u16 = 0x45u16
+pub const CELL_KEYC_SCROLL_LOCK: u16 = 0x47u16
+pub const CELL_KEYC_DELETE: u16 = 0x4Cu16
+pub const CELL_KEYC_RIGHT_ARROW: u16 = 0x4Fu16
+pub const CELL_KEYC_LEFT_ARROW: u16 = 0x50u16
+pub const CELL_KEYC_DOWN_ARROW: u16 = 0x51u16
+pub const CELL_KEYC_UP_ARROW: u16 = 0x52u16
+pub const CELL_KEYC_NUM_LOCK: u16 = 0x53u16
+pub const CELL_KEYC_KPAD_SLASH: u16 = 0x54u16
+pub const CELL_KEYC_KPAD_ASTERISK: u16 = 0x55u16
+pub const CELL_KEYC_KPAD_MINUS: u16 = 0x56u16
+pub const CELL_KEYC_KPAD_PLUS: u16 = 0x57u16
+pub const CELL_KEYC_KPAD_ENTER: u16 = 0x58u16
+pub const CELL_KEYC_KPAD_1: u16 = 0x59u16
+pub const CELL_KEYC_KPAD_2: u16 = 0x5Au16
+pub const CELL_KEYC_KPAD_3: u16 = 0x5Bu16
+pub const CELL_KEYC_KPAD_4: u16 = 0x5Cu16
+pub const CELL_KEYC_KPAD_5: u16 = 0x5Du16
+pub const CELL_KEYC_KPAD_6: u16 = 0x5Eu16
+pub const CELL_KEYC_KPAD_7: u16 = 0x5Fu16
+pub const CELL_KEYC_KPAD_8: u16 = 0x60u16
+pub const CELL_KEYC_KPAD_9: u16 = 0x61u16
+pub const CELL_KEYC_KPAD_0: u16 = 0x62u16
+pub const CELL_KEYC_KPAD_PERIOD: u16 = 0x63u16
+pub const CELL_KEYC_L_CTRL: u16 = 0xE0u16
+pub const CELL_KEYC_L_SHIFT: u16 = 0xE1u16
+pub const CELL_KEYC_L_ALT: u16 = 0xE2u16
+pub const CELL_KEYC_L_WIN: u16 = 0xE3u16
+pub const CELL_KEYC_R_CTRL: u16 = 0xE4u16
+pub const CELL_KEYC_R_SHIFT: u16 = 0xE5u16
+pub const CELL_KEYC_R_ALT: u16 = 0xE6u16
+pub const CELL_KEYC_R_WIN: u16 = 0xE7u16
+
+// ============================================================================
+// Keyboard Data Structures & Raw->ASCII Conversion
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct CellKbData {
+    pub led: u32 = 0u32
+    pub mkey: u32 = 0u32
+    pub len: i32 = 0i32
+    pub keycode: [u16; 62] = [0u16; 62]
+}
+
+@derive(Copy, Eq)
+pub struct KbPortState {
+    pub connected: bool = false
+    pub rmode: u32 = 0u32
+    pub codetype: u32 = 1u32
+    pub mkey: u32 = 0u32
+    pub led: u32 = 0u32
+    pub key_state: [u8; 256]
+    pub event_buf: [u16; 62]
+    pub event_count: i32 = 0i32
+}
+
+pub fn KbPortState.new() -> KbPortState {
+    KbPortState {
+        connected: false,
+        rmode: CELL_KB_RMODE_INPUTCHAR,
+        codetype: CELL_KB_CODETYPE_ASCII,
+        mkey: 0u32,
+        led: 0u32,
+        key_state: [0u8; 256],
+        event_buf: [0u16; 62],
+        event_count: 0i32,
+    }
+}
+
+priv fn kb_modifier_flag(keycode: u16) -> u32 {
+    match keycode {
+        0xE0u16 => CELL_KB_MKEY_L_CTRL,
+        0xE1u16 => CELL_KB_MKEY_L_SHIFT,
+        0xE2u16 => CELL_KB_MKEY_L_ALT,
+        0xE3u16 => CELL_KB_MKEY_L_WIN,
+        0xE4u16 => CELL_KB_MKEY_R_CTRL,
+        0xE5u16 => CELL_KB_MKEY_R_SHIFT,
+        0xE6u16 => CELL_KB_MKEY_R_ALT,
+        0xE7u16 => CELL_KB_MKEY_R_WIN,
+        _ => 0u32,
+    }
+}
+
+// Direct raw->ASCII helper matching cellKb.c (fallback returns raw keycode).
+@overflow(wrap)
+pub fn kb_raw_to_ascii(raw: u16, mkey: u32) -> u16 {
+    let shifted = (mkey & (CELL_KB_MKEY_L_SHIFT | CELL_KB_MKEY_R_SHIFT)) != 0u32
+    if raw >= CELL_KEYC_A && raw <= CELL_KEYC_Z {
+        let base = 0x61u16 + (raw - CELL_KEYC_A)
+        return if shifted { base - 32u16 } else { base }
+    }
+    if raw >= CELL_KEYC_1 && raw <= CELL_KEYC_9 {
+        if shifted {
+            let syms: [u16; 9] = [0x21u16, 0x40u16, 0x23u16, 0x24u16, 0x25u16, 0x5Eu16, 0x26u16, 0x2Au16, 0x28u16]
+            return syms[(raw - CELL_KEYC_1).to_u64()]
+        }
+        return 0x31u16 + (raw - CELL_KEYC_1)
+    }
+    match raw {
+        0x27u16 => if shifted { 0x29u16 } else { 0x30u16 }, // 0 / )
+        0x28u16 => 0x0Au16, // \n
+        0x29u16 => 0x1Bu16, // ESC
+        0x2Au16 => 0x08u16, // \b
+        0x2Bu16 => 0x09u16, // \t
+        0x2Cu16 => 0x20u16, // ' '
+        _ => raw,
+    }
+}
+
+// PS3 SDK cellKbCnvRawCode(arrange, mkey, led, rawcode) (NID 0x4AB1FA77).
+// Handles Shift, CapsLock, NumLock, punctuation, and keypad. Returns 0 for NO_EVENT
+// or CELL_KB_RAWDAT | rawcode for non-ASCII keys (arrows, F-keys, modifiers).
+@overflow(wrap)
+pub fn cell_kb_cnv_raw_code(_arrange: u32, mkey: u32, led: u32, rawcode: u16) -> u16 {
+    if rawcode == CELL_KEYC_NO_EVENT {
+        return 0u16
+    }
+    let shifted = (mkey & (CELL_KB_MKEY_L_SHIFT | CELL_KB_MKEY_R_SHIFT)) != 0u32
+    let caps = (led & CELL_KB_LED_CAPS_LOCK) != 0u32
+    let numlock = (led & CELL_KB_LED_NUM_LOCK) != 0u32
+    let ctrl = (mkey & (CELL_KB_MKEY_L_CTRL | CELL_KB_MKEY_R_CTRL)) != 0u32
+
+    if rawcode >= CELL_KEYC_A && rawcode <= CELL_KEYC_Z {
+        let idx = rawcode - CELL_KEYC_A
+        if ctrl {
+            return 1u16 + idx
+        }
+        let upper = shifted != caps
+        return if upper { 0x41u16 + idx } else { 0x61u16 + idx }
+    }
+    if rawcode >= CELL_KEYC_1 && rawcode <= CELL_KEYC_9 {
+        if shifted {
+            let syms: [u16; 9] = [0x21u16, 0x40u16, 0x23u16, 0x24u16, 0x25u16, 0x5Eu16, 0x26u16, 0x2Au16, 0x28u16]
+            return syms[(rawcode - CELL_KEYC_1).to_u64()]
+        }
+        return 0x31u16 + (rawcode - CELL_KEYC_1)
+    }
+    match rawcode {
+        0x27u16 => if shifted { 0x29u16 } else { 0x30u16 },
+        0x28u16 => 0x0Du16, // CR
+        0x29u16 => 0x1Bu16, // ESC
+        0x2Au16 => 0x08u16, // BS
+        0x2Bu16 => 0x09u16, // TAB
+        0x2Cu16 => 0x20u16, // SPACE
+        0x2Du16 => if shifted { 0x5Fu16 } else { 0x2Du16 }, // - _
+        0x2Eu16 => if shifted { 0x2Bu16 } else { 0x3Du16 }, // = +
+        0x2Fu16 => if shifted { 0x7Bu16 } else { 0x5Bu16 }, // [ {
+        0x30u16 => if shifted { 0x7Du16 } else { 0x5Du16 }, // ] }
+        0x31u16 => if shifted { 0x7Cu16 } else { 0x5Cu16 }, // \ |
+        0x33u16 => if shifted { 0x3Au16 } else { 0x3Bu16 }, // ; :
+        0x34u16 => if shifted { 0x22u16 } else { 0x27u16 }, // ' "
+        0x35u16 => if shifted { 0x7Eu16 } else { 0x60u16 }, // ` ~
+        0x36u16 => if shifted { 0x3Cu16 } else { 0x2Cu16 }, // , <
+        0x37u16 => if shifted { 0x3Eu16 } else { 0x2Eu16 }, // . >
+        0x38u16 => if shifted { 0x3Fu16 } else { 0x2Fu16 }, // / ?
+        0x54u16 => 0x2Fu16, // keypad /
+        0x55u16 => 0x2Au16, // keypad *
+        0x56u16 => 0x2Du16, // keypad -
+        0x57u16 => 0x2Bu16, // keypad +
+        0x58u16 => 0x0Du16, // keypad enter
+        0x59u16 => if numlock { 0x31u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x5Au16 => if numlock { 0x32u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x5Bu16 => if numlock { 0x33u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x5Cu16 => if numlock { 0x34u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x5Du16 => if numlock { 0x35u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x5Eu16 => if numlock { 0x36u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x5Fu16 => if numlock { 0x37u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x60u16 => if numlock { 0x38u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x61u16 => if numlock { 0x39u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x62u16 => if numlock { 0x30u16 } else { CELL_KB_RAWDAT | rawcode },
+        0x63u16 => if numlock { 0x2Eu16 } else { CELL_KB_RAWDAT | rawcode },
+        _ => CELL_KB_RAWDAT | rawcode,
+    }
+}
+
+// ============================================================================
+// CellKbRuntime
+// ============================================================================
+
+pub struct CellKbRuntime {
+    pub initialized: bool = false
+    pub max_connect: u32 = 0u32
+    pub ports: [KbPortState; 2]
+}
+
+pub fn CellKbRuntime.new() -> CellKbRuntime {
+    CellKbRuntime {
+        initialized: false,
+        max_connect: 0u32,
+        ports: [KbPortState.new(); 2],
+    }
+}
+
+pub fn CellKbRuntime.init(mut rt: CellKbRuntime, max_connect: u32) -> i32 {
+    if rt.initialized {
+        return CELL_KB_ERROR_ALREADY_INITIALIZED
+    }
+    if max_connect == 0u32 || max_connect > CELL_KB_MAX_KEYBOARDS {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    rt.initialized = true
+    rt.max_connect = max_connect
+    rt.ports = [KbPortState.new(); 2]
+    // Keyboard 0 is always connected on host (matches cellKb.c).
+    rt.ports[0].connected = true
+    rt.ports[0].rmode = CELL_KB_RMODE_INPUTCHAR
+    rt.ports[0].codetype = CELL_KB_CODETYPE_ASCII
+    ps3_core.CELL_OK
+}
+
+pub fn CellKbRuntime.end(mut rt: CellKbRuntime) -> i32 {
+    if !rt.initialized {
+        return CELL_KB_ERROR_UNINITIALIZED
+    }
+    rt.initialized = false
+    rt.max_connect = 0u32
+    ps3_core.CELL_OK
+}
+
+pub fn CellKbRuntime.connect(mut rt: CellKbRuntime, port_no: u32, connected: bool) {
+    if port_no >= CELL_KB_MAX_KEYBOARDS { return }
+    rt.ports[port_no.to_u64()].connected = connected
+}
+
+@overflow(wrap)
+pub fn CellKbRuntime.key_event(mut rt: CellKbRuntime, port_no: u32, keycode: u16, pressed: bool) {
+    if !rt.initialized || port_no >= CELL_KB_MAX_KEYBOARDS {
+        return
+    }
+    let idx = port_no.to_u64()
+    if !rt.ports[idx].connected {
+        rt.ports[idx].connected = true
+    }
+    if keycode.to_u64() < KB_MAX_TRACKED_KEYS {
+        rt.ports[idx].key_state[keycode.to_u64()] = if pressed { 1u8 } else { 0u8 }
+    }
+    let mflag = kb_modifier_flag(keycode)
+    if mflag != 0u32 {
+        if pressed {
+            rt.ports[idx].mkey = rt.ports[idx].mkey | mflag
+        } else {
+            rt.ports[idx].mkey = rt.ports[idx].mkey & (mflag ^ 0xFFFFFFFFu32)
+        }
+    }
+    if pressed {
+        if keycode == CELL_KEYC_CAPS_LOCK {
+            rt.ports[idx].led = rt.ports[idx].led ^ CELL_KB_LED_CAPS_LOCK
+        } else if keycode == CELL_KEYC_NUM_LOCK {
+            rt.ports[idx].led = rt.ports[idx].led ^ CELL_KB_LED_NUM_LOCK
+        } else if keycode == CELL_KEYC_SCROLL_LOCK {
+            rt.ports[idx].led = rt.ports[idx].led ^ CELL_KB_LED_SCROLL_LOCK
+        }
+    }
+    if rt.ports[idx].rmode == CELL_KB_RMODE_PACKET && pressed {
+        let count = rt.ports[idx].event_count
+        if count >= 0i32 && count.to_u32() < CELL_KB_MAX_KEYCODES {
+            rt.ports[idx].event_buf[count.to_u64()] = keycode
+            rt.ports[idx].event_count = count + 1i32
+        }
+    }
+}
+
+pub fn CellKbRuntime.set_led_status(mut rt: CellKbRuntime, port_no: u32, led: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_KB_ERROR_UNINITIALIZED
+    }
+    if port_no >= CELL_KB_MAX_KEYBOARDS {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    rt.ports[port_no.to_u64()].led = led
+    ps3_core.CELL_OK
+}
+
+pub fn CellKbRuntime.set_read_mode(mut rt: CellKbRuntime, port_no: u32, rmode: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_KB_ERROR_UNINITIALIZED
+    }
+    if port_no >= CELL_KB_MAX_KEYBOARDS {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    if rmode != CELL_KB_RMODE_INPUTCHAR && rmode != CELL_KB_RMODE_PACKET {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    rt.ports[port_no.to_u64()].rmode = rmode
+    ps3_core.CELL_OK
+}
+
+pub fn CellKbRuntime.set_code_type(mut rt: CellKbRuntime, port_no: u32, codetype: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_KB_ERROR_UNINITIALIZED
+    }
+    if port_no >= CELL_KB_MAX_KEYBOARDS {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    if codetype != CELL_KB_CODETYPE_RAW && codetype != CELL_KB_CODETYPE_ASCII {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    rt.ports[port_no.to_u64()].codetype = codetype
+    ps3_core.CELL_OK
+}
+
+pub fn CellKbRuntime.clear_buf(mut rt: CellKbRuntime, port_no: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_KB_ERROR_UNINITIALIZED
+    }
+    if port_no >= CELL_KB_MAX_KEYBOARDS {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    rt.ports[idx].key_state = [0u8; 256]
+    rt.ports[idx].event_count = 0i32
+    ps3_core.CELL_OK
+}
+
+// Guest CellKbData layout (big-endian): +0x00 led u32, +0x04 mkey u32, +0x08 len s32, +0x0C keycode[62] u16.
+@overflow(wrap)
+pub fn CellKbRuntime.read(mut rt: CellKbRuntime, mut vm: ps3_vm.GuestVm, port_no: u32, data_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_KB_ERROR_UNINITIALIZED
+    }
+    if port_no >= rt.max_connect || data_ea == 0u32 {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    let idx = port_no.to_u64()
+    if !rt.ports[idx].connected {
+        vm.write_u32(data_ea + 0x00u32, 0u32)
+        vm.write_u32(data_ea + 0x04u32, 0u32)
+        vm.write_u32(data_ea + 0x08u32, 0u32)
+        return CELL_KB_ERROR_NO_DEVICE
+    }
+
+    let led = rt.ports[idx].led
+    let mkey = rt.ports[idx].mkey
+    let rmode = rt.ports[idx].rmode
+    let codetype = rt.ports[idx].codetype
+
+    vm.write_u32(data_ea + 0x00u32, led)
+    vm.write_u32(data_ea + 0x04u32, mkey)
+
+    if rmode == CELL_KB_RMODE_PACKET {
+        let count = rt.ports[idx].event_count
+        let clamped = if count < 0i32 { 0i32 } else if count.to_u32() > CELL_KB_MAX_KEYCODES { CELL_KB_MAX_KEYCODES.to_i32() } else { count }
+        vm.write_u32(data_ea + 0x08u32, clamped.to_u32())
+        for i in 0i32..clamped {
+            let code = rt.ports[idx].event_buf[i.to_u64()]
+            let mapped = if codetype == CELL_KB_CODETYPE_ASCII { kb_raw_to_ascii(code, mkey) } else { code }
+            vm.write_u16(data_ea + 0x0Cu32 + (i.to_u32() * 2u32), mapped)
+        }
+        rt.ports[idx].event_count = 0i32
+    } else {
+        let count: i32 = 0i32
+        for i in 0u64..KB_MAX_TRACKED_KEYS {
+            if count.to_u32() >= CELL_KB_MAX_KEYCODES { break }
+            if rt.ports[idx].key_state[i] != 0u8 {
+                let code = i.to_u16()
+                let mapped = if codetype == CELL_KB_CODETYPE_ASCII { kb_raw_to_ascii(code, mkey) } else { code }
+                vm.write_u16(data_ea + 0x0Cu32 + (count.to_u32() * 2u32), mapped)
+                count = count + 1i32
+            }
+        }
+        vm.write_u32(data_ea + 0x08u32, count.to_u32())
+    }
+    ps3_core.CELL_OK
+}
+
+pub fn CellKbRuntime.get_data(mut rt: CellKbRuntime, mut vm: ps3_vm.GuestVm, port_no: u32, data_ea: u32) -> i32 {
+    rt.read(mut vm, port_no, data_ea)
+}
+
+// Guest CellKbInfo layout (big-endian): +0x00 max_connect u32, +0x04 now_connect u32,
+// +0x08 info u32, +0x0C status[] u8 per keyboard.
+pub fn CellKbRuntime.get_info(rt: CellKbRuntime, mut vm: ps3_vm.GuestVm, info_ea: u32) -> i32 {
+    if !rt.initialized {
+        return CELL_KB_ERROR_UNINITIALIZED
+    }
+    if info_ea == 0u32 {
+        return CELL_KB_ERROR_INVALID_PARAMETER
+    }
+    vm.write_u32(info_ea + 0x00u32, rt.max_connect)
+    vm.write_u32(info_ea + 0x08u32, 0u32)
+    let connected: u32 = 0u32
+    for i in 0u32..rt.max_connect {
+        let on = rt.ports[i.to_u64()].connected
+        vm.write_u8(info_ea + 0x0Cu32 + i, if on { CELL_KB_STATUS_CONNECTED } else { CELL_KB_STATUS_DISCONNECTED })
+        if on {
+            connected = connected + 1u32
+        }
+    }
+    vm.write_u32(info_ea + 0x04u32, connected)
+    ps3_core.CELL_OK
+}
+
+pub fn CellKbRuntime.cnv_raw_code(arrange: u32, mkey: u32, led: u32, rawcode: u16) -> u16 {
+    cell_kb_cnv_raw_code(arrange, mkey, led, rawcode)
+}

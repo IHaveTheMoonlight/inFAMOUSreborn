@@ -1,0 +1,135 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// cellAudio Constants & Error Codes
+// ============================================================================
+
+pub const CELL_AUDIO_PORT_MAX: u64 = 8u64
+pub const CELL_AUDIO_MAX_PORT: u64 = 8u64
+pub const CELL_AUDIO_BLOCK_SAMPLES: u64 = 256u64
+pub const CELL_AUDIO_BLOCK_8: u64 = 8u64
+pub const CELL_AUDIO_BLOCK_16: u64 = 16u64
+pub const CELL_AUDIO_BLOCK_32: u64 = 32u64
+
+pub const CELL_AUDIO_PORT_2CH: u64 = 2u64
+pub const CELL_AUDIO_PORT_8CH: u64 = 8u64
+
+pub const CELL_AUDIO_SAMPLE_RATE: u32 = 48000u32
+pub const CELL_AUDIO_PERIOD_US: u64 = 5333u64
+pub const CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES: u64 = 8u64
+pub const CELL_AUDIO_EVENT_MIX: u64 = 0u64
+
+pub const CELL_AUDIO_STATUS_CLOSE: u32 = 0u32
+pub const CELL_AUDIO_STATUS_READY: u32 = 1u32
+pub const CELL_AUDIO_STATUS_RUN: u32 = 2u32
+
+// Port attribute flags (PS3 cell/audio.h)
+pub const CELL_AUDIO_PORTATTR_BGM: u64 = 0x0000000000000010u64
+pub const CELL_AUDIO_PORTATTR_OUT_SECONDARY: u64 = 0x0000000000000020u64
+pub const CELL_AUDIO_PORTATTR_INITLEVEL: u64 = 0x0000000000001000u64
+
+// Guest memory window layout matching cellAudio.c:
+// Outside sys_memory (0x40000000..0x50000000), HLE heap (0x50000000..0x58000000),
+// and sys_vm (0x60000000..0x70000000). Two 1-MB slots per port.
+pub const AUDIO_GUEST_REGION_BASE: u32 = 0x58000000u32
+pub const AUDIO_GUEST_REGION_END: u32 = 0x59000000u32
+pub const AUDIO_PORT_WINDOW_STRIDE: u32 = 0x00200000u32
+pub const AUDIO_PORT_RIDX_OFFSET: u32 = 0x00100000u32
+pub const AUDIO_SENTINEL_NEG_ZERO_BITS: u32 = 0x80000000u32
+pub const AUDIO_PLC_HIST_BLOCKS: u64 = 4u64
+pub const AUDIO_DEFAULT_FIFO_BLOCKS: u64 = 64u64
+pub const AUDIO_DEFAULT_STALL_MAX: u32 = 24u32
+
+// WSOLA time-stretch geometry (from cellAudio.c v148)
+pub const AUDIO_STRETCH_HS: u64 = 768u64
+pub const AUDIO_STRETCH_OV: u64 = 256u64
+pub const AUDIO_STRETCH_SEEK: u64 = 256u64
+pub const AUDIO_STRETCH_INCAP: u64 = 8192u64
+
+// Standard ITU-R BS.775 7.1 -> 2.0 downmix coefficients
+pub const ITU_COEFF_CENTER: f32 = 0.70710678f32
+pub const ITU_COEFF_LFE: f32 = 0.5f32
+pub const ITU_COEFF_REAR: f32 = 0.70710678f32
+pub const ITU_COEFF_SIDE: f32 = 0.70710678f32
+
+// Legacy cellAudio.c 7.1 -> 2.0 downmix coefficients
+pub const LEGACY_COEFF_CENTER: f32 = 0.707f32
+pub const LEGACY_COEFF_LFE: f32 = 0.5f32
+pub const LEGACY_COEFF_REAR: f32 = 0.5f32
+pub const LEGACY_COEFF_SIDE: f32 = 0.3f32
+
+// cellAudio error codes (CELL_ERROR_BASE_AUDIO = 0x80310700)
+pub const CELL_AUDIO_ERROR_ALREADY_INIT: i32 = -2144270591i32     // 0x80310701
+pub const CELL_AUDIO_ERROR_AUDIOSYSTEM: i32 = -2144270590i32      // 0x80310702
+pub const CELL_AUDIO_ERROR_NOT_INIT: i32 = -2144270589i32         // 0x80310703
+pub const CELL_AUDIO_ERROR_PARAM: i32 = -2144270588i32            // 0x80310704
+pub const CELL_AUDIO_ERROR_PORT_FULL: i32 = -2144270587i32        // 0x80310705
+pub const CELL_AUDIO_ERROR_PORT_ALREADY_RUN: i32 = -2144270586i32 // 0x80310706
+pub const CELL_AUDIO_ERROR_PORT_NOT_OPEN: i32 = -2144270585i32    // 0x80310707
+pub const CELL_AUDIO_ERROR_PORT_NOT_RUN: i32 = -2144270584i32     // 0x80310708
+pub const CELL_AUDIO_ERROR_EVENT_QUEUE: i32 = -2144270583i32      // 0x80310709
+pub const CELL_AUDIO_ERROR_TAG_NOT_FOUND: i32 = -2144270582i32    // 0x8031070A
+
+// cellAudio NIDs
+pub const NID_CELL_AUDIO_INIT: u32 = 0x0B168F92u32
+pub const NID_CELL_AUDIO_QUIT: u32 = 0xCA5AC370u32
+pub const NID_CELL_AUDIO_PORT_OPEN: u32 = 0xCD7BC431u32
+pub const NID_CELL_AUDIO_PORT_CLOSE: u32 = 0x4129FE2Du32
+pub const NID_CELL_AUDIO_PORT_START: u32 = 0x89BE28F2u32
+pub const NID_CELL_AUDIO_PORT_STOP: u32 = 0x5B1E2C73u32
+pub const NID_CELL_AUDIO_CREATE_NOTIFY_EVENT_QUEUE: u32 = 0x04AF134Eu32
+pub const NID_CELL_AUDIO_SET_NOTIFY_EVENT_QUEUE: u32 = 0x377E0CD9u32
+pub const NID_CELL_AUDIO_REMOVE_NOTIFY_EVENT_QUEUE: u32 = 0xFF3626FDu32
+pub const NID_CELL_AUDIO_GET_PORT_CONFIG: u32 = 0x74A66AF0u32
+pub const NID_CELL_AUDIO_PORT_GET_STATUS: u32 = 0xB8EF8006u32
+pub const NID_CELL_AUDIO_GET_PORT_BLOCK_TAG: u32 = 0xE4046AFEu32
+pub const NID_CELL_AUDIO_GET_PORT_TIMESTAMP: u32 = 0x5676F81Cu32
+pub const NID_CELL_AUDIO_UNSET_PERSONAL_DEVICE: u32 = 0x28BC1409u32
+
+// ============================================================================
+// cellMic Constants & Error Codes
+// ============================================================================
+
+pub const CELL_ERROR_BASE_MIC: u32 = 0x80140100u32
+
+pub const CELL_MIC_ERROR_NOT_INITIALIZED: i32 = -2146172671i32     // 0x80140101
+pub const CELL_MIC_ERROR_ALREADY_INITIALIZED: i32 = -2146172670i32 // 0x80140102
+pub const CELL_MIC_ERROR_INVALID_ARGUMENT: i32 = -2146172669i32    // 0x80140103
+pub const CELL_MIC_ERROR_DEVICE_NOT_FOUND: i32 = -2146172668i32    // 0x80140104
+pub const CELL_MIC_ERROR_NOT_OPEN: i32 = -2146172667i32            // 0x80140105
+pub const CELL_MIC_ERROR_NOT_STARTED: i32 = -2146172666i32         // 0x80140106
+pub const CELL_MIC_ERROR_BUSY: i32 = -2146172665i32                // 0x80140107
+
+pub const CELL_MIC_MAX_DEVICES: u64 = 4u64
+pub const CELL_MIC_SAMPLE_RATE_48000: u32 = 48000u32
+pub const CELL_MIC_SAMPLE_RATE_16000: u32 = 16000u32
+
+pub const CELL_MIC_TYPE_UNKNOWN: i32 = 0i32
+pub const CELL_MIC_TYPE_USBAUDIO: i32 = 1i32
+pub const CELL_MIC_TYPE_BLUETOOTH: i32 = 2i32
+pub const CELL_MIC_TYPE_EYETOY: i32 = 3i32
+
+// ============================================================================
+// cellVoice Constants & Error Codes
+// ============================================================================
+
+pub const CELL_ERROR_BASE_VOICE: u32 = 0x80310800u32
+
+pub const CELL_VOICE_ERROR_NOT_INITIALIZED: i32 = -2144270335i32     // 0x80310801
+pub const CELL_VOICE_ERROR_ALREADY_INITIALIZED: i32 = -2144270334i32 // 0x80310802
+pub const CELL_VOICE_ERROR_INVALID_ARGUMENT: i32 = -2144270333i32    // 0x80310803
+pub const CELL_VOICE_ERROR_PORT_NOT_FOUND: i32 = -2144270332i32      // 0x80310804
+pub const CELL_VOICE_ERROR_OUT_OF_MEMORY: i32 = -2144270331i32       // 0x80310805
+pub const CELL_VOICE_ERROR_SERVICE_DETACHED: i32 = -2144270330i32    // 0x80310806
+
+pub const CELL_VOICE_PORT_MAX: u64 = 16u64
+pub const CELL_VOICE_BITRATE_3850: u32 = 3850u32
+pub const CELL_VOICE_BITRATE_4650: u32 = 4650u32
+pub const CELL_VOICE_BITRATE_5700: u32 = 5700u32
+pub const CELL_VOICE_BITRATE_7300: u32 = 7300u32
+pub const CELL_VOICE_BITRATE_14400: u32 = 14400u32
+
+pub const CELL_VOICE_PORT_IN_MIC: u32 = 0u32
+pub const CELL_VOICE_PORT_IN_PCMAUDIO: u32 = 1u32
+pub const CELL_VOICE_PORT_OUT_PCMAUDIO: u32 = 2u32
+pub const CELL_VOICE_PORT_OUT_SECONDARY: u32 = 3u32

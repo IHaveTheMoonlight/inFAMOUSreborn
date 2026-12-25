@@ -1,0 +1,658 @@
+namespace infamous_installer.pipeline
+
+// Incremental pipeline runner, placeholder expansion, patch application/generation,
+// export tree filtering (with [export] forbid enforcement), and pure-Blood build orchestration.
+
+pub fn skip_dirs() -> Vec<str> {
+    [".installer", ".git", "__pycache__"]
+}
+
+// ============================================================================
+// Placeholder expansion ({root}, {port}, {elf}, {{ / }}, ...)
+// ============================================================================
+
+pub struct VarEntry {
+    pub key: str
+    pub value: str
+}
+
+pub struct Vars {
+    pub entries: Vec<VarEntry>
+}
+
+pub fn Vars.new() -> Vars {
+    Vars { entries: [] }
+}
+
+pub fn Vars.set(mut v: Vars, key: str, value: str) {
+    for i in 0u64..v.entries.len() {
+        if v.entries[i].key == key {
+            v.entries[i] = VarEntry { key: key.clone(), value: value.clone() }
+            return
+        }
+    }
+    v.entries.push(VarEntry { key: key.clone(), value: value.clone() })
+}
+
+pub fn Vars.get(v: Vars, key: str) -> Option<str> {
+    for i in 0u64..v.entries.len() {
+        if v.entries[i].key == key {
+            return .Some(v.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Vars.expand(v: Vars, s: str) -> str fails { infamous_installer.util.InstallError } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '{' {
+            if i + 1 < s.len() && s.byte(i + 1) == '{' {
+                out.push_byte('{')
+                i += 2
+                continue
+            }
+            let end = i + 1
+            while end < s.len() && s.byte(end) != '}' {
+                end += 1
+            }
+            if end >= s.len() {
+                fail infamous_installer.util.err("unterminated placeholder in \"$s\"")
+            }
+            let name = s[(i + 1)..end]
+            let .Some(val) = v.get(name) else {
+                fail infamous_installer.util.err("unknown placeholder {$name} in \"$s\"")
+            }
+            out.push_str(val)
+            i = end + 1
+        } else if c == '}' {
+            if i + 1 < s.len() && s.byte(i + 1) == '}' {
+                out.push_byte('}')
+                i += 2
+                continue
+            }
+            fail infamous_installer.util.err("unbalanced '}' in \"$s\"")
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn Vars.expand_all(v: Vars, xs: Vec<str>) -> Vec<str> fails { infamous_installer.util.InstallError } {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0u64..xs.len() {
+        out.push(v.expand(xs[i])?)
+    }
+    out
+}
+
+pub fn workspace_vars(m: infamous_installer.manifest.Manifest, root: str, installer_dir: str) -> Vars {
+    let v = Vars.new()
+    v.set("root", root)
+    v.set("port", infamous_installer.util.join_slash(root, m.port))
+    v.set("toolkit", infamous_installer.util.join_slash(root, m.toolkit))
+    v.set("work", infamous_installer.util.join_slash(root, ".installer/work"))
+    v.set("installer", installer_dir)
+    v
+}
+
+pub fn game_vars(mut v: Vars, g: infamous_installer.game.Game, elf: str) {
+    v.set("game", g.root)
+    v.set("usrdir", g.usrdir)
+    v.set("elf", elf)
+}
+
+// ============================================================================
+// Game folder symlink (Linux/Unix) / junction (Windows)
+// ============================================================================
+
+pub fn link_game(ws_root: str, link_name: str, game_root: str) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let dst = infamous_installer.util.join_slash(ws_root, link_name)
+    if infamous_installer.util.is_symlink(dst) || infamous_installer.util.is_dir(dst) {
+        let resolved = std.sys.Fs.resolve(dst) catch { _ => dst }
+        let target_res = std.sys.Fs.resolve(game_root) catch { _ => game_root }
+        if resolved == target_res {
+            return
+        }
+        if infamous_installer.util.is_symlink(dst) {
+            remove_link(dst)?
+        } else {
+            fail infamous_installer.util.err("$dst already exists and is not your game folder ($game_root)")
+        }
+    }
+    if ps3_core.is_windows() {
+        let _ = infamous_installer.util.run_cmd("cmd", ["/c", "mklink", "/J", dst.clone(), game_root.clone()], "")?
+    } else {
+        std.sys.Fs.symlink(game_root, dst) catch {
+            e => fail infamous_installer.util.err("linking $dst -> $game_root: ${infamous_installer.util.io_err_msg(e)}")
+        }
+    }
+}
+
+pub fn remove_link(p: str) needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    std.sys.Fs.remove(p) catch {
+        e => fail infamous_installer.util.err("removing link $p: ${infamous_installer.util.io_err_msg(e)}")
+    }
+}
+
+// ============================================================================
+// Builtins + Blood build orchestration
+// ============================================================================
+
+pub fn run_builtin(name: str, args: Vec<str>, db_path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    match name {
+        "extract-jobmods" => {
+            if args.len() != 2 {
+                fail infamous_installer.util.err("extract-jobmods takes [elf, out_dir]")
+            }
+            let _ = infamous_installer.game.extract_jobmods(args[0], args[1])?
+        }
+        "carve" => {
+            if args.len() != 4 {
+                fail infamous_installer.util.err("carve takes [src, offset, length, dst]")
+            }
+            let off = infamous_installer.util.parse_u64_auto(args[1])?
+            let len = infamous_installer.util.parse_u64_auto(args[2])?
+            infamous_installer.game.carve(args[0], off, len, args[3])?
+        }
+        "copy" => {
+            if args.len() != 2 {
+                fail infamous_installer.util.err("copy takes [src, dst]")
+            }
+            infamous_installer.util.copy_file(args[0], args[1])?
+        }
+        "blood-check" => {
+            if args.len() != 1 {
+                fail infamous_installer.util.err("blood-check takes [pkg_dir]")
+            }
+            let .Some(blood) = infamous_installer.toolchain.detect_blood_bin() else {
+                fail infamous_installer.util.err("blood compiler not found")
+            }
+            let bargs = infamous_installer.toolchain.blood_check_args(args[0], db_path)
+            let _ = infamous_installer.util.run_cmd(blood, bargs, "")?
+        }
+        "blood-build" => {
+            if args.len() < 1 {
+                fail infamous_installer.util.err("blood-build takes [pkg_dir, optional target_triple]")
+            }
+            let target = if args.len() >= 2 { args[1] } else { "" }
+            let _ = build_blood_package(args[0], true, target, db_path)?
+        }
+        _ => fail infamous_installer.util.err("unknown builtin '$name' (known: extract-jobmods, carve, copy, blood-check, blood-build)"),
+    }
+}
+
+/// Orchestrates a pure-Blood build (`blood build`), replacing CMake/MSVC/Ninja/Python.
+pub fn build_blood_package(
+    pkg_dir: str,
+    release: bool,
+    target_triple: str,
+    db_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let .Some(blood) = infamous_installer.toolchain.detect_blood_bin() else {
+        fail infamous_installer.util.err("blood compiler not found on PATH or ~/.blood/bin")
+    }
+    let args = infamous_installer.toolchain.blood_build_args(pkg_dir, release, target_triple, db_path)
+    infamous_installer.util.run_cmd(blood, args, "")?
+}
+
+/// Lists which steps will run vs be skipped given existing state (pure planning helper).
+pub struct StepPlan {
+    pub step_id: str
+    pub title: str
+    pub skip: bool
+}
+
+pub fn plan_steps(
+    m: infamous_installer.manifest.Manifest,
+    st: infamous_installer.lock.InstallState,
+    eboot_sha: str,
+    regen: bool,
+) -> Vec<StepPlan> {
+    let same_eboot = match st.eboot {
+        .Some(e) => e == eboot_sha,
+        .None => false,
+    }
+    let reset = regen || !same_eboot
+    let rerun_rest = reset
+    let out: Vec<StepPlan> = Vec.with_capacity(m.steps.len())
+    for i in 0u64..m.steps.len() {
+        let step = m.steps[i]
+        if !rerun_rest && st.is_done(step.id) {
+            out.push(StepPlan { step_id: step.id, title: step.title, skip: true })
+        } else {
+            rerun_rest = true
+            out.push(StepPlan { step_id: step.id, title: step.title, skip: false })
+        }
+    }
+    out
+}
+
+priv fn run_one_step(
+    step: infamous_installer.manifest.Step,
+    vars: Vars,
+    root: str,
+    db_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    for i in 0u64..step.mkdirs.len() {
+        let d = vars.expand(step.mkdirs[i])?
+        std.sys.Fs.make_dir_all(d) catch {
+            e => fail infamous_installer.util.err("creating $d: ${infamous_installer.util.io_err_msg(e)}")
+        }
+    }
+    if step.builtin is .Some(b) {
+        let args = vars.expand_all(step.args)?
+        return run_builtin(b, args, db_path)?
+    }
+    let argv = vars.expand_all(step.run)?
+    if argv.len() == 0 {
+        fail infamous_installer.util.err("step '${step.id}' has empty command")
+    }
+    let cwd = match step.cwd {
+        .Some(c) => vars.expand(c)?,
+        .None => root,
+    }
+    let prog = argv[0]
+    let rest: Vec<str> = []
+    for i in 1u64..argv.len() {
+        rest.push(argv[i].clone())
+    }
+    let _ = infamous_installer.util.run_cmd(prog, rest, cwd)?
+}
+
+/// Runs manifest steps incrementally, resuming after completed steps for the same EBOOT.
+/// Returns the IDs of optional steps that failed.
+pub fn run_steps(
+    m: infamous_installer.manifest.Manifest,
+    root: str,
+    vars: Vars,
+    eboot_sha: str,
+    regen: bool,
+    db_path: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let state_path = infamous_installer.util.join_slash(root, ".installer/state")
+    let st = infamous_installer.lock.InstallState.load(state_path)
+    let same_eboot = match st.eboot {
+        .Some(e) => e == eboot_sha,
+        .None => false,
+    }
+    if regen || !same_eboot {
+        st = infamous_installer.lock.InstallState { eboot: .Some(eboot_sha.clone()), done: [], applied: false }
+        st.save(state_path)?
+    }
+    let work_dir = infamous_installer.util.join_slash(root, ".installer/work")
+    std.sys.Fs.make_dir_all(work_dir) catch {
+        e => fail infamous_installer.util.err("creating $work_dir: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    let failed: Vec<str> = []
+    let rerun_rest = false
+    for i in 0u64..m.steps.len() {
+        let step = m.steps[i]
+        if !rerun_rest && st.is_done(step.id) {
+            continue
+        }
+        rerun_rest = true
+        st.applied = false
+        let res_err: Option<str> = match step.for_each {
+            .None => {
+                let captured: Option<str> = .None
+                run_one_step(step, vars, root, db_path) catch {
+                    e => captured = .Some(e.msg)
+                }
+                captured
+            }
+            .Some(pat_raw) => {
+                let pat = vars.expand(pat_raw)?
+                let rel = infamous_installer.util.rel_slash(root, pat) ?? infamous_installer.util.to_forward_slashes(pat)
+                let inc: Vec<str> = [rel.clone()]
+                let files = infamous_installer.util.select_files(root, inc, [], skip_dirs())?
+                if files.len() == 0 {
+                    .Some("no files match $rel")
+                } else {
+                    let err_msg: Option<str> = .None
+                    for fi in 0u64..files.len() {
+                        let v = vars.clone()
+                        v.set("file", infamous_installer.util.join_slash(root, files[fi]))
+                        run_one_step(step, v, root, db_path) catch {
+                            e => {
+                                err_msg = .Some(e.msg)
+                                break
+                            }
+                        }
+                    }
+                    err_msg
+                }
+            }
+        }
+        match res_err {
+            .None => {
+                st.mark_done(step.id)
+                st.save(state_path)?
+            }
+            .Some(_) if step.optional => {
+                failed.push(step.id)
+            }
+            .Some(msg) => fail infamous_installer.util.err("step '${step.id}' failed: $msg"),
+        }
+    }
+    failed
+}
+
+// ============================================================================
+// Applying & building the patch set
+// ============================================================================
+
+pub fn lock_satisfied(root: str, lock: infamous_installer.lock.Lock) -> bool needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    if lock.files.len() == 0 {
+        return false
+    }
+    let problems = lock.verify_dir(root)?
+    problems.len() == 0
+}
+
+pub fn patch_path(installer_dir: str, rel: str) -> str {
+    infamous_installer.util.join_slash(
+        infamous_installer.util.join_slash(installer_dir, "patches"),
+        "$rel.patch",
+    )
+}
+
+pub struct ApplyStats {
+    pub same: u64
+    pub patched: u64
+    pub created: u64
+    pub removed: u64
+    pub stray_removed: u64
+}
+
+pub fn apply_lock(
+    m: infamous_installer.manifest.Manifest,
+    root: str,
+    installer_dir: str,
+    lock: infamous_installer.lock.Lock,
+    tolerate: Vec<str>,
+) -> ApplyStats needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let present = infamous_installer.util.select_files(root, m.gen_include, m.gen_exclude, skip_dirs())?
+    let known: Vec<str> = []
+    for i in 0u64..lock.files.len() {
+        known.push(lock.files[i].path.clone())
+    }
+    let problems: Vec<str> = []
+    let stats = ApplyStats { same: 0, patched: 0, created: 0, removed: 0, stray_removed: 0 }
+    for i in 0u64..lock.files.len() {
+        let e = lock.files[i]
+        let p = infamous_installer.util.join_slash(root, e.path)
+        let cur: Option<str> = if infamous_installer.util.is_file(p) {
+            .Some(infamous_installer.hash.sha256_file(p)?)
+        } else {
+            .None
+        }
+        match e.fin {
+            .None => {
+                if cur is .Some(_) {
+                    std.sys.Fs.remove(p) catch {
+                        err => fail infamous_installer.util.err("removing $p: ${infamous_installer.util.io_err_msg(err)}")
+                    }
+                    stats.removed += 1
+                }
+            }
+            .Some(fin) => {
+                let already_fin = match cur {
+                    .Some(c) => c == fin,
+                    .None => false,
+                }
+                if already_fin {
+                    stats.same += 1
+                    continue
+                }
+                if cur is .None && e.base is .Some(_) && infamous_installer.util.any_match(tolerate, e.path) {
+                    continue
+                }
+                let matches_base = match (cur, e.base) {
+                    (.None, .None) => true,
+                    (.Some(c), .Some(b)) => c == b,
+                    _ => false,
+                }
+                if !matches_base {
+                    let kind = match (cur, e.base) {
+                        (.None, _) => "missing      ${e.path}",
+                        (.Some(_), .None) => "unexpected   ${e.path}",
+                        (.Some(_), .Some(_)) => "differs      ${e.path}",
+                    }
+                    problems.push(kind)
+                    continue
+                }
+                let old: Vec<u8> = if e.base is .Some(_) {
+                    infamous_installer.util.read_bytes(p)?
+                } else {
+                    []
+                }
+                let pp = patch_path(installer_dir, e.path)
+                let patch = infamous_installer.util.read_bytes(pp)?
+                let updated = infamous_installer.diff.apply_patch(old.view_of(), patch.view_of()) catch {
+                    err => fail infamous_installer.util.err("$pp: ${err.msg}")
+                }
+                let got_hash = infamous_installer.hash.sha256_hex(updated.view_of())
+                if got_hash != fin {
+                    fail infamous_installer.util.err("$pp applied but the result has the wrong hash -- the patch set is damaged")
+                }
+                infamous_installer.util.write_file(p, updated.view_of())?
+                if e.base is .Some(_) {
+                    stats.patched += 1
+                } else {
+                    stats.created += 1
+                }
+            }
+        }
+    }
+    for i in 0u64..present.len() {
+        let rel = present[i]
+        if !infamous_installer.util.vec_contains_str(known, rel) && !m.is_loose(rel) {
+            infamous_installer.util.remove_file_quiet(infamous_installer.util.join_slash(root, rel))
+            stats.stray_removed += 1
+        }
+    }
+    if problems.len() > 0 {
+        let joined = infamous_installer.util.join_strs(problems, "\n      ")
+        fail infamous_installer.util.err("${problems.len()} generated file(s) do not match what the port's patches were made from:\n      $joined")
+    }
+    stats
+}
+
+pub struct Finding {
+    pub path: str
+    pub why: str
+}
+
+pub fn build_patch_set(
+    m: infamous_installer.manifest.Manifest,
+    fresh: str,
+    root: str,
+    installer_dir: str,
+    eboot_sha: str,
+) -> Vec<Finding> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let base_raw = infamous_installer.util.select_files(fresh, m.gen_include, m.gen_exclude, skip_dirs())?
+    let fin_raw = infamous_installer.util.select_files(root, m.gen_include, m.gen_exclude, skip_dirs())?
+    let base_files: Vec<str> = []
+    for i in 0u64..base_raw.len() {
+        if !m.is_loose(base_raw[i]) {
+            base_files.push(base_raw[i].clone())
+        }
+    }
+    let fin_files: Vec<str> = []
+    for i in 0u64..fin_raw.len() {
+        if !m.is_loose(fin_raw[i]) {
+            fin_files.push(fin_raw[i].clone())
+        }
+    }
+    let all: Vec<str> = []
+    for i in 0u64..base_files.len() {
+        if !infamous_installer.util.vec_contains_str(all, base_files[i]) {
+            all.push(base_files[i].clone())
+        }
+    }
+    for i in 0u64..fin_files.len() {
+        if !infamous_installer.util.vec_contains_str(all, fin_files[i]) {
+            all.push(fin_files[i].clone())
+        }
+    }
+    infamous_installer.util.sort_strs(mut all)
+
+    let pdir = infamous_installer.util.join_slash(installer_dir, "patches")
+    if infamous_installer.util.is_dir(pdir) {
+        infamous_installer.util.remove_tree_quiet(pdir)
+    }
+    let lock = infamous_installer.lock.Lock { eboot: .Some(eboot_sha.clone()), files: [] }
+    let findings: Vec<Finding> = []
+    for i in 0u64..all.len() {
+        let rel = all[i].clone()
+        let has_base = infamous_installer.util.vec_contains_str(base_files, rel)
+        let has_fin = infamous_installer.util.vec_contains_str(fin_files, rel)
+        let base_bytes: Vec<u8> = if has_base {
+            infamous_installer.util.read_bytes(infamous_installer.util.join_slash(fresh, rel))?
+        } else {
+            []
+        }
+        let fin_bytes: Vec<u8> = if has_fin {
+            infamous_installer.util.read_bytes(infamous_installer.util.join_slash(root, rel))?
+        } else {
+            []
+        }
+        let bh: Option<str> = if has_base {
+            .Some(infamous_installer.hash.sha256_hex(base_bytes.view_of()))
+        } else {
+            .None
+        }
+        let fh: Option<str> = if has_fin {
+            .Some(infamous_installer.hash.sha256_hex(fin_bytes.view_of()))
+        } else {
+            .None
+        }
+        lock.files.push(infamous_installer.lock.LockEntry { path: rel.clone(), base: bh.clone(), fin: fh.clone() })
+        if !has_fin {
+            continue
+        }
+        let same_hash = match (bh, fh) {
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+        if same_hash {
+            continue
+        }
+        if infamous_installer.diff.is_binary(base_bytes.view_of()) || infamous_installer.diff.is_binary(fin_bytes.view_of()) {
+            findings.push(Finding {
+                path: rel.clone(),
+                why: if !has_base {
+                    "binary file the pipeline does not produce -- add a step that generates it"
+                } else {
+                    "binary file differs from the pipeline's output -- fix the step that generates it"
+                },
+            })
+            continue
+        }
+        let patch_res = infamous_installer.diff.make_patch(base_bytes.view_of(), fin_bytes.view_of(), rel, 3)
+        let check = infamous_installer.diff.apply_patch(base_bytes.view_of(), patch_res.bytes.view_of())?
+        if !std.bytes.eq(check.view_of(), fin_bytes.view_of()) {
+            fail infamous_installer.util.err("internal error: the patch for $rel does not reproduce the file")
+        }
+        let pp = patch_path(installer_dir, rel)
+        infamous_installer.util.write_file(pp, patch_res.bytes.view_of())?
+        let denom = if fin_bytes.len() > 0 { fin_bytes.len() } else { 1 }
+        let ratio = patch_res.stats.added_bytes.to_f64() / denom.to_f64()
+        if !infamous_installer.util.any_match(m.full_patch_ok, rel)
+            && fin_bytes.len() > 4096
+            && (!has_base || ratio > 0.5)
+        {
+            let pct = std.text.fmt_f64_fixed(ratio * 100.0, 0)
+            findings.push(Finding {
+                path: rel.clone(),
+                why: "patch carries $pct% of the file (${infamous_installer.util.human_bytes(patch_res.stats.added_bytes)} added) -- likely generated content",
+            })
+        }
+    }
+    lock.save(infamous_installer.util.join_slash(installer_dir, "generated.lock"))?
+    findings
+}
+
+// ============================================================================
+// Export filtering
+// ============================================================================
+
+pub fn forbidden(m: infamous_installer.manifest.Manifest, files: Vec<str>) -> Vec<str> {
+    let bad: Vec<str> = []
+    for i in 0u64..files.len() {
+        if infamous_installer.util.any_match(m.export_forbid, files[i]) {
+            bad.push(files[i].clone())
+        }
+    }
+    bad
+}
+
+pub fn export_files(
+    m: infamous_installer.manifest.Manifest,
+    root: str,
+    skip_extra: Vec<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let all = infamous_installer.util.walk_files(root, skip_dirs(), [])?
+    let kept: Vec<str> = []
+    for i in 0u64..all.len() {
+        let f = all[i].clone()
+        let skip = false
+        for j in 0u64..skip_extra.len() {
+            let s = infamous_installer.util.lower_ascii(skip_extra[j])
+            let fl = infamous_installer.util.lower_ascii(f)
+            if fl == s || fl.starts_with("$s/") {
+                skip = true
+                break
+            }
+        }
+        if skip || m.is_generated(f) {
+            continue
+        }
+        if infamous_installer.util.any_match(m.export_keep, f) || !infamous_installer.util.any_match(m.export_exclude, f) {
+            kept.push(f)
+        }
+    }
+    let bad = forbidden(m, kept)
+    if bad.len() > 0 {
+        let joined = infamous_installer.util.join_strs(bad, "\n  ")
+        fail infamous_installer.util.err("the export would include ${bad.len()} forbidden file(s):\n  $joined")
+    }
+    kept
+}
+
+pub struct ExportSummary {
+    pub files: u64
+    pub bytes: u64
+}
+
+pub fn export_tree(
+    m: infamous_installer.manifest.Manifest,
+    root: str,
+    out_dir: str,
+) -> ExportSummary needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let skip: Vec<str> = []
+    if m.link_name is .Some(l) {
+        skip.push(l.clone())
+    }
+    if infamous_installer.util.rel_slash(root, out_dir) is .Some(r) {
+        if r.len() > 0 {
+            skip.push(r)
+        }
+    }
+    let files = export_files(m, root, skip)?
+    let total_bytes: u64 = 0
+    for i in 0u64..files.len() {
+        let src = infamous_installer.util.join_slash(root, files[i])
+        let dst = infamous_installer.util.join_slash(out_dir, files[i])
+        infamous_installer.util.copy_file(src, dst)?
+        if infamous_installer.util.file_size(dst) is .Some(sz) {
+            total_bytes += sz
+        }
+    }
+    ExportSummary { files: files.len(), bytes: total_bytes }
+}

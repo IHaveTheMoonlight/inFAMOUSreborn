@@ -2723,7 +2723,34 @@ static u32 spurs_pcore_mask(void)
     }
     return m;
 }
-static SPU_PM_TLS int t_v97_pc = 0;   /* 1 = this thread is currently pinned by v97f */
+static SPU_PM_TLS int t_v97_pc = 0;   /* 1 = pinned by base rule, 2 = phase-B rule, 3 = w2 ABX rule, 4 = v247 priority-only */
+/* v247 SPURS_PRIO_WIDS: raise the kernel/lane threads of these workloads to ABOVE_NORMAL without
+ * changing their CPU sets (priority only; unlike SPURS_PCORE_WIDS it never pins them to P-cores).
+ * Default on lean 8..16 logical-CPU machines for w9: [LANEPROF] showed w9 lanes at NORMAL priority
+ * spending ~14% of busy wall time off-CPU with ~450us pool wake / ~515us join (vs 14-60us for the
+ * ABOVE_NORMAL w0/w1/w6), while w9 is the largest CTaskMgr wait. On this 12-CPU Ryzen: +5.8% fps
+ * over the same build without it (52.88 vs 49.98). Explicit list overrides; "-"/"0" disables; off
+ * in PS3_AB phase 1. */
+static u32 spurs_prio_mask(void)
+{
+    static int done = 0; static u32 m = 0;
+    if (__builtin_expect(!done, 0)) {
+        const char* e = getenv("SPURS_PRIO_WIDS");
+        if (e) {
+            if (*e && *e != '-' && *e != '0') {
+                const char* q = e;
+                while (*q) { while (*q == ',' || *q == ' ') q++; if (!*q) break;
+                    int w = atoi(q); if (w >= 0 && w < 16) m |= 1u << w;
+                    while (*q && *q != ',') q++; }
+            }
+        } else if (v241a_lean() && v242a_ncpu_cached() >= 8) {
+            m = 1u << 9;   /* w9 (CTaskMgr): priority only */
+        }
+        done = 1;
+        fprintf(stderr, "[spurs-kern] v247 SPURS_PRIO_WIDS mask 0x%04X (ABOVE_NORMAL priority only, no P-core pinning; off in PS3_AB phase 1)\n", m);
+    }
+    return m;
+}
 /* v126 SPURS_PCORE_WIDS_B=<wid,...> (default "-"): EXTRA wids whose lanes/kernel runs go to the P-cores ONLY while
  * g_ab_mask == SPURS_PCORE_B_PHASE (default 10 = 0b1010: no bit-mask consumer (bits 0/4/5) and no phase-index table
  * uses it). With PS3_AB=1 PS3_AB_N=... PS3_AB_SEQ=0,10 this is an in-run A/B of pinning the workloads behind the
@@ -2747,6 +2774,7 @@ static u32 spurs_pcore_mask_b(void)
     return m;
 }
 static void spurs_v97_pcore_apply(u32 wid, const char* who, int want);
+static void spurs_v97_prio_apply(u32 wid, const char* who, int want);
 /* v225B B225_IDEAL=1 (default OFF; EXPERIMENT): with V221A_PLACE the w1/w6 lane/kernel threads may run on every CPU
  * (b035: +2.8 fps, pool wake 243 -> 91 us), so a serial job chain can land on an E-core. This gives each such thread a
  * SOFT preference (SetThreadIdealProcessorEx) for a P-core logical CPU inside its current affinity, spread round-robin
@@ -2863,6 +2891,12 @@ static void spurs_v97_pcore_sync(u32 wid, const char* who)
         const int want = (g_ab_mask == s_ph);
         if (want && t_v97_pc == 0) { t_v97_pc = 2; spurs_v97_pcore_apply(wid, who, 1); }
         else if (!want && t_v97_pc == 2) { t_v97_pc = 0; spurs_v97_pcore_apply(wid, who, 0); }
+        return;
+    }
+    if ((spurs_prio_mask() >> wid) & 1) {            /* v247 priority-only boost (no CPU-set change) */
+        const int want = !v97_ab_off();
+        if (want && t_v97_pc == 0) { t_v97_pc = 4; spurs_v97_prio_apply(wid, who, 1); }
+        else if (!want && t_v97_pc == 4) { t_v97_pc = 0; spurs_v97_prio_apply(wid, who, 0); }
     }
 }
 static void spurs_v97_pcore_apply(u32 wid, const char* who, int want)
@@ -2907,6 +2941,19 @@ static void spurs_v97_pcore_apply(u32 wid, const char* who, int want)
                 v221_all ? "-> ALL CPUs, ABOVE_NORMAL (v221A V221A_PLACE)" : want ? "-> P-cores, ABOVE_NORMAL" : "-> all CPUs, NORMAL", (long)s_n); }
 #else
     (void)who; (void)wid; (void)want;
+#endif
+}
+static void spurs_v97_prio_apply(u32 wid, const char* who, int want)
+{
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), want ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+    static volatile long s_logged = 0;
+    if (s_logged < 24) { s_logged++;
+        fprintf(stderr, "[PCORE] v247 prio %s w%u hosttid %lu: %s (priority only, CPU set unchanged)\n",
+                who, wid, (unsigned long)GetCurrentThreadId(), want ? "ABOVE_NORMAL" : "NORMAL");
+    }
+#else
+    (void)wid; (void)who; (void)want;
 #endif
 }
 /* v241A: V241A_WAITPC (w1/w6/w8/w9 lanes restricted to the P-cores while the PPU waits on them) was A/B'd in b930:

@@ -224,6 +224,8 @@ configure = ["{cmake}", "-S", "{port}", "-B", "{port}/build-install", "-G", "Nin
              "-DCMAKE_BUILD_TYPE=Release",
              "-DPORT_PPU_REGCACHE=ON",
              "-DPORT_PPU_MEMLEAN=ALL",
+             # v247: cache VMX registers + use vector intrinsics in the lifted PPU code (+4.9% fps on Ryzen 5 3600).
+             "-DPORT_PPU_VR=ALL",
              # PGO profile written by LLVM 19 (Visual Studio 2022's clang-cl). CMakeLists.txt probes the
              # compiler with it at configure time and builds without PGO if it cannot read the profile.
              "-DPORT_PGO=USE", "-DPORT_PGO_PROFILE={installer}/pgo/infamous.profdata",

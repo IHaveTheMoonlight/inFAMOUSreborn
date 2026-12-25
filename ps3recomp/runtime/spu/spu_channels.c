@@ -1404,7 +1404,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         g_spu_wrch_fast_pub = s_wrch_fast;   /* v182b: gate of the inline copy in spu_context.h */
         fprintf(stderr, "[SPU] v98f wrch fast path for MFC parameter channels: %s (SPU_WRCH_FAST=0 off)\n", s_wrch_fast ? "ON" : "OFF");
     }
-    if (channel - MFC_LSA <= (uint32_t)(MFC_WrTagMask - MFC_LSA) && channel != MFC_Cmd && s_wrch_fast) {
+    if (channel - MFC_LSA <= (uint32_t)(MFC_WrTagMask - MFC_LSA) && s_wrch_fast) {
         extern volatile int g_ab_mask;
         if (!(g_ab_mask & 1)) {
             const uint32_t v = value._u32[0];
@@ -1415,6 +1415,22 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
             case MFC_Size:      ctx->mfc_size = v; return;
             case MFC_TagID:     ctx->mfc_tag = v & 0x1F; return;
             case MFC_WrTagMask: ctx->mfc_tag_mask = v; return;
+            case MFC_Cmd:
+                /* v247: issue the DMA directly instead of going through spu_wrch_impl's
+                 * channel_is_mfc / spu_mfc_atomic-call / mfc_for / mfc_channel_write switch
+                 * layers. When LANEPROF is sampling this run (g_spu_lp.on), fall through to
+                 * the timed path so LP_DMA/LP_ATOM accounting stays exact. Atomic opcodes
+                 * still run spu_mfc_atomic first (only called for those four opcodes; for
+                 * every other opcode spu_mfc_atomic would immediately return 0). */
+                if (__builtin_expect(!g_spu_lp.on, 1)) {
+                    if (__builtin_expect(v == MFC_GETLLAR_CMD || v == MFC_PUTLLC_CMD ||
+                                         v == MFC_PUTLLUC_CMD || v == MFC_PUTQLLUC_CMD, 0)) {
+                        if (spu_mfc_atomic(ctx, v)) return;
+                    }
+                    mfc_submit_single_fast(mfc_for(ctx), ctx, v);
+                    return;
+                }
+                break;
             default: break;
             }
         }
@@ -2311,6 +2327,8 @@ static int s_ovl_src_count = 0;
 static int s_ovl_n_ea = 0;               /* entries keyed by source EA (has_sig == 0) */
 static uint32_t s_ovl_sigbits[128];      /* 4096-bit filter over the first word of every signature */
 static int s_ovl_filter = -1;
+static int s_nd = -1;                    /* v247: OCC/SPU_DUMP_OVL diag bits (moved out of note_get) */
+int g_spu_ovl_note_skip = 0;             /* v247: spu_dma.h inline GET-path skip gate */
 static inline uint32_t spu_ovl_sigbit(const uint8_t* p) { uint32_t w; memcpy(&w, p, 4); return (w * 0x9E3779B1u) >> 20; }
 
 void spu_overlay_register_source(uint32_t content_ea, int image_id)
@@ -2320,6 +2338,7 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         s_ovl_src[s_ovl_src_count].has_sig = 0;
         s_ovl_n_ea++;                    /* v156: before the entry becomes visible */
+        g_spu_ovl_note_skip = 0;         /* v247: an EA-keyed source matches GETs of any size */
         s_ovl_src_count++;
     }
 }
@@ -2554,8 +2573,7 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
     uint32_t lsa = (uint32_t)(ls - ctx->ls);
     /* v167: this runs after EVERY SPU GET (~3.8 M/s in the city); the two diagnostics are off in normal play,
      * so one predictable branch skips both (bit0 = occlusion probe env, bit1 = SPU_DUMP_OVL; F4 sets g_occ_live). */
-    { static int s_nd = -1;
-      if (__builtin_expect(s_nd != 0 || g_occ_live > 0, 0)) {
+    { if (__builtin_expect(s_nd != 0 || g_occ_live > 0, 0)) {
           if (s_nd < 0) { const char* e1 = getenv("OCC_DIAG"); const char* e2 = getenv("OCC_OFF"); const char* e3 = getenv("SPU_DUMP_OVL");
                           s_nd = (((e1 && *e1 == '1') || (e2 && *e2 > '0')) ? 1 : 0) | ((e3 && *e3) ? 2 : 0); }
           if ((s_nd & 1) || g_occ_live > 0) spu_occ_probe(ctx, ea, ls, size);
@@ -2577,6 +2595,11 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
             fprintf(stderr, "[spu] v156 overlay GET filter: %s (SPU_OVL_FILTER=0 off)\n", s_ovl_filter ? "ON" : "off");
         }
         if (s_ovl_filter && !s_ovl_n_ea) {
+            /* v247: with filter ON, no EA-keyed sources and diagnostics off, a GET < 512 B can only
+             * reach the resident_code clear loop above; spu_dma.h skips this call for that case
+             * (and checks resident_code / g_occ_live inline). Set the gate once, after init. */
+            if (__builtin_expect(g_spu_ovl_note_skip == 0 && s_nd == 0, 0))
+                g_spu_ovl_note_skip = 1;
             if (size < 512) return;
             const uint32_t b = spu_ovl_sigbit(ls);
             if (!((s_ovl_sigbits[b >> 5] >> (b & 31)) & 1u)) return;

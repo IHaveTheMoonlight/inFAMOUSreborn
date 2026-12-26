@@ -34,12 +34,17 @@ NON_FUNC_DEF_RX = re.compile(r'^(?:extern\s+"C"\s+)?(?:static\s+|inline\s+)*[A-Z
 SIG_RX = re.compile(r'^void (func_[0-9A-Fa-z_]+)\((ppu_context\*(?:\s+__restrict)?\s+ctx)\)\s*\{(.*)$')
 
 
+CTX_RESTRICT_RX = re.compile(r'\bppu_context\s*\*\s*ctx\b')
+
+
 def _ctx_restrict(params):
     """Emit the ctx parameter as __restrict without changing its type."""
     p = params.strip()
     if '__restrict' in p:
         return p
-    return re.sub(r'\bppu_context\s*\*\s*ctx\b', 'ppu_context* __restrict ctx', p, count=1)
+    if 'ppu_context* ctx' in p:
+        return p.replace('ppu_context* ctx', 'ppu_context* __restrict ctx', 1)
+    return CTX_RESTRICT_RX.sub('ppu_context* __restrict ctx', p, count=1)
 
 
 def _count_accessors(body_lines):
@@ -105,7 +110,7 @@ def main():
                 inc_done = True; i += 1; continue
             if l.startswith('void func_'):
                 m = SIG_RX.match(l)
-                if m and not l.rstrip().endswith('}'):
+                if m and not ('}' in l and l.rstrip().endswith('}')):
                     j = _find_fn_end(L, i)
                     body = L[i + 1:j + 1]
                     ac = _count_accessors(body)
@@ -128,7 +133,7 @@ def main():
                         skipped_nomem += 1
                     i = j + 1; continue
             # Close LEAN_OFF before any non-lifted C/C++ helper function definition
-            if lean_on and l and l[0] not in (' ', '\t', '#', '/', '}') and not l.startswith('void func_') and NON_FUNC_DEF_RX.match(l):
+            if lean_on and l and l[0] not in (' ', '\t', '#', '/', '}') and '(' in l and not l.startswith('void func_') and NON_FUNC_DEF_RX.match(l):
                 o.extend(LEAN_OFF)
                 lean_on = False
             o.append(l); i += 1
@@ -167,7 +172,7 @@ def main():
             o.append(l); o.append('#include "%s"   /* v243A ppu_memacc_v243.py */' % hdr); inc_done = True; i += 1; continue
         if l.startswith('void func_'):
             m = SIG_RX.match(l)
-            if m and m.group(1) in targets and not l.rstrip().endswith('}'):
+            if m and m.group(1) in targets and not ('}' in l and l.rstrip().endswith('}')):
                 j = _find_fn_end(L, i)
                 name = m.group(1); params = _ctx_restrict(m.group(2)); tail = m.group(3)
                 body = L[i + 1:j + 1]

@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <ctype.h>   /* tolower: the yes/no auto-answer heuristic */
 #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX too */
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
 
@@ -106,23 +105,31 @@ static ProgressBarState s_progress[MAX_PROGRESS_BARS];
  * API implementations
  * -----------------------------------------------------------------------*/
 
+static inline unsigned char ascii_lower(unsigned char c)
+{
+    return (unsigned char)((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+}
+
+static int ascii_contains_ci(const char* msg, const char* needle, size_t n)
+{
+    if (!msg) return 0;
+    for (const char* p = msg; *p; p++) {
+        size_t i = 0;
+        while (i < n && p[i] && (char)ascii_lower((unsigned char)p[i]) == needle[i]) i++;
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
 /* Does this yes/no prompt offer to ABORT something the title is doing?
  * Case-insensitive substring match on the words a title uses for it. Only
  * consulted when MSGDIALOG_ANSWER is unset; the call site explains why the
  * dialog's own type field cannot answer this. */
 static int msg_offers_to_abort(const char* msg)
 {
-    static const char* const words[] = { "cancel", "quit", "abort", NULL };
-    if (!msg) return 0;
-    for (int w = 0; words[w]; w++) {
-        const size_t n = strlen(words[w]);
-        for (const char* p = msg; *p; p++) {
-            size_t i = 0;
-            while (i < n && p[i] && (char)tolower((unsigned char)p[i]) == words[w][i]) i++;
-            if (i == n) return 1;
-        }
-    }
-    return 0;
+    return ascii_contains_ci(msg, "cancel", 6) ||
+           ascii_contains_ci(msg, "quit",   4) ||
+           ascii_contains_ci(msg, "abort",  5);
 }
 
 /* inFamous asks this immediately before ListLoad2.  Blanket-YES used to save
@@ -131,35 +138,34 @@ static int msg_offers_to_abort(const char* msg)
  * all succeeded.  A headless runtime must preserve the slot the player chose. */
 static int msg_offers_save_before_load(const char* msg)
 {
-    static const char phrase[] = "save before loading";
-    if (!msg) return 0;
-    for (const char* p = msg; *p; p++) {
-        size_t i = 0;
-        while (phrase[i] && p[i] &&
-               (char)tolower((unsigned char)p[i]) == phrase[i]) i++;
-        if (!phrase[i]) return 1;
-    }
-    return 0;
+    return ascii_contains_ci(msg, "save before loading", 19);
 }
 
-static int native_dialogs_enabled(void)
+/* Cache MSGDIALOG_NATIVE once: 0 = off, 1 = in-game overlay, 2 = MessageBox. */
+static int native_dialog_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char* e = getenv("MSGDIALOG_NATIVE");
+        if (!e || !e[0] || e[0] == '0') mode = 0;
+        else if (e[0] == 'b' || e[0] == 'B') mode = 2;
+        else mode = 1;
+    }
+    return mode;
+}
+
+static inline int native_dialogs_enabled(void)
 {
 #ifdef _WIN32
-    static int enabled = -1;
-    if (enabled < 0) {
-        const char* e = getenv("MSGDIALOG_NATIVE");
-        enabled = e && e[0] && e[0] != '0';
-    }
-    return enabled;
+    return native_dialog_mode() != 0;
 #else
     return 0;
 #endif
 }
 
-static int overlay_wanted(void)
+static inline int overlay_wanted(void)
 {
-    const char* e = getenv("MSGDIALOG_NATIVE");
-    return !(e && (e[0] == 'b' || e[0] == 'B'));     /* MSGDIALOG_NATIVE=box -> MessageBox */
+    return native_dialog_mode() != 2;     /* MSGDIALOG_NATIVE=box -> MessageBox */
 }
 
 /* Return a PS3 button value, or BUTTON_NONE when native UI is disabled. */
@@ -188,8 +194,10 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
                         CellMsgDialogCallback callback, void* userdata,
                         void* extParam)
 {
+    (void)extParam;
+    const char* msg = guest_str(msgString);
     printf("[cellMsgDialog] Open2(type=0x%08X, msg='%s')\n",
-           type, guest_str(msgString));
+           type, msg);
 
     if (s_dialog_open) {
         printf("[cellMsgDialog] WARNING: dialog already open, closing previous\n");
@@ -205,7 +213,7 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     /* Print the message so developers can see it */
     if (msgString) {
         printf("========================================\n");
-        printf("[DIALOG] %s\n", guest_str(msgString));
+        printf("[DIALOG] %s\n", msg);
         printf("========================================\n");
     }
 
@@ -255,7 +263,7 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
         if (native_dialogs_enabled() && overlay_wanted() &&
             (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK || button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO) &&
             uiov_dialog_available()) {
-            strncpy(s_overlay_msg, guest_str(msgString), sizeof s_overlay_msg - 1);
+            strncpy(s_overlay_msg, msg, sizeof s_overlay_msg - 1);
             s_overlay_msg[sizeof s_overlay_msg - 1] = 0;
             uiov_dialog_open(s_overlay_msg, button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO ? 2 : 1,
                              (type & CELL_MSGDIALOG_TYPE_DEFAULT_CURSOR_NO) ? 1 : 0);
@@ -263,7 +271,7 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
             printf("[cellMsgDialog] shown in-game; waiting for the player\n");
             return CELL_OK;                  /* s_dialog_open stays 1; the tick delivers the answer */
         }
-        s32 native_result = show_native_dialog(type, guest_str(msgString));
+        s32 native_result = show_native_dialog(type, msg);
 
         if (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO) {
             /* MSGDIALOG_ANSWER=no answers every yes/no prompt NO instead. The
@@ -314,8 +322,8 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
                 printf("[cellMsgDialog] Native response: %s\n",
                        result == CELL_MSGDIALOG_BUTTON_YES ? "YES" : "NO");
             } else {
-                int preserve_save = msg_offers_save_before_load(guest_str(msgString));
-                int auto_no = (forced == 2) ? msg_offers_to_abort(guest_str(msgString)) : 0;
+                int preserve_save = msg_offers_save_before_load(msg);
+                int auto_no = (forced == 2) ? msg_offers_to_abort(msg) : 0;
                 int no_ = preserve_save || ((forced == 2) ? auto_no : forced);
                 result = no_ ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES;
                 printf("[cellMsgDialog] Auto-responding: %s%s\n", no_ ? "NO" : "YES",
@@ -341,8 +349,8 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     } else {
         printf("[cellMsgDialog] %s dialog opened (waits for Close/Abort)\n",
                has_progress ? "Progress bar" : "No-button");
-        s_nobutton_deadline = (!has_progress && nobutton_grace_ms())
-            ? GetTickCount64() + nobutton_grace_ms() : 0;
+        const unsigned grace = has_progress ? 0u : nobutton_grace_ms();
+        s_nobutton_deadline = grace ? GetTickCount64() + grace : 0;
     }
 
     return CELL_OK;
@@ -411,9 +419,12 @@ s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
 
     if (msgString) {
-        strncpy(s_progress[progressBarIndex].message, GUEST_PTR(msgString, const char*),
-                sizeof(s_progress[progressBarIndex].message) - 1);
-        s_progress[progressBarIndex].message[sizeof(s_progress[progressBarIndex].message) - 1] = '\0';
+        const char* gmsg = GUEST_PTR(msgString, const char*);
+        if (gmsg) {
+            strncpy(s_progress[progressBarIndex].message, gmsg,
+                    sizeof(s_progress[progressBarIndex].message) - 1);
+            s_progress[progressBarIndex].message[sizeof(s_progress[progressBarIndex].message) - 1] = '\0';
+        }
         printf("[cellMsgDialog] ProgressBar[%u] msg='%s'\n", progressBarIndex, guest_str(msgString));
     }
 
@@ -458,7 +469,8 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
  * see s_nobutton_deadline for why this cannot be decided at open time. */
 void cellMsgDialog_tick(void)
 {
-    if (s_overlay && s_dialog_open) {
+    if (!s_dialog_open) return;
+    if (s_overlay) {
         int r = uiov_dialog_result();
         const u32 bt = s_type & 0x00000030;
         if (!r && GetTickCount64() - uiov_last_draw_ms() > 2000) {
@@ -483,7 +495,7 @@ void cellMsgDialog_tick(void)
         }
         return;
     }
-    if (!s_dialog_open || !s_nobutton_deadline) return;
+    if (!s_nobutton_deadline) return;
     if (GetTickCount64() < s_nobutton_deadline) return;
     s_nobutton_deadline = 0;
     s_dialog_open = 0;

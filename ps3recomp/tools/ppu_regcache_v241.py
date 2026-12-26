@@ -166,7 +166,7 @@ _GPR_REF_RX = re.compile(r'ctx->gpr\[(\d+)\]')
 _CS_REST_RX = re.compile(r'^\s*(?:loc_\w+:\s*)?ctx->gpr\[(\d+)\] = _cs_\1;\s*$')
 _CS_NAME_RX = re.compile(r'\b_cs_(v|f)?(\d+)\b')
 _SELF_ZERO_GPR_RX = re.compile(r'^(\s*(?:loc_\w+:\s*)?)ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] (?:\^|-) ctx->gpr\[\3\];(\s*)$')
-_SELF_COPY_GPR_RX = re.compile(r'^(\s*(?:loc_\w+:\s*)?)ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] \| ctx->gpr\[\3\];(\s*)$')
+_SELF_COPY_GPR_RX = re.compile(r'^(\s*(?:loc_\w+:\s*)?)ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] (?:\||&) ctx->gpr\[\3\];(\s*)$')
 _LIS_GPR_RX = re.compile(r'^\s*(?:loc_\w+:\s*)?ctx->gpr\[(\d+)\] = \(int64_t\)\(int32_t\)\(\(uint32_t\)\(?(-?0x[0-9A-Fa-f]+|-?\d+)\)? << 16\);\s*$')
 _ADDI_GPR_RX = re.compile(r'^\s*(?:loc_\w+:\s*)?ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] \+ \(int64_t\)\((-?0x[0-9A-Fa-f]+|-?\d+)\);\s*$')
 _ORI_GPR_RX = re.compile(r'^\s*(?:loc_\w+:\s*)?ctx->gpr\[(\d+)\] = ctx->gpr\[(\d+)\] \| (-?0x[0-9A-Fa-f]+|-?\d+);\s*$')
@@ -191,9 +191,27 @@ def _strip_comment(l):
 
 
 _WA_FIRST_CHARS = frozenset(' \t\r\n=+-*/%&|^<>')
+_REG_STR_MAP = {}
+_REG_BIT_MAP = {}
+_REG_LOC_MAP = {}
+for _ri in range(32):
+    for _rpf, _rtp in (('g', 'gpr'), ('f', 'fpr'), ('v', 'vr')):
+        _rk = 'ctx->%s[%d]' % (_rtp, _ri)
+        _rn = '%s%d' % (_rpf, _ri)
+        _REG_STR_MAP[_rk] = _rn
+        _REG_BIT_MAP[_rk] = 1 << GBIT[_rn]
+        _REG_LOC_MAP[_rk] = 'rc_' + _rn
+for _rn in ('cr', 'xer'):
+    _rk = 'ctx->' + _rn
+    _REG_STR_MAP[_rk] = _rn
+    _REG_BIT_MAP[_rk] = 1 << GBIT[_rn]
+    _REG_LOC_MAP[_rk] = 'rc_' + _rn
 
 
 def regname(m):
+    r = _REG_STR_MAP.get(m.group(0))
+    if r is not None:
+        return r
     li = m.lastindex
     if li == 2:
         return ('g' if m.group(1) == 'gpr' else 'f') + m.group(2)
@@ -267,12 +285,18 @@ VR_HELPERS = r'''/* v241B ppu_regcache.py --vr: VMX helpers (raw big-endian lane
 #define v241_srlv(a, n) _mm_srlv_epi32((a), (n))
 #define v241_srav(a, n) _mm_srav_epi32((a), (n))
 #else
-static inline __m128i v241_sllv(__m128i a, __m128i n) { uint32_t x[4], c[4]; memcpy(x, &a, 16); memcpy(c, &n, 16);
-    for (int i = 0; i < 4; i++) x[i] = x[i] << c[i]; memcpy(&a, x, 16); return a; }
-static inline __m128i v241_srlv(__m128i a, __m128i n) { uint32_t x[4], c[4]; memcpy(x, &a, 16); memcpy(c, &n, 16);
-    for (int i = 0; i < 4; i++) x[i] = x[i] >> c[i]; memcpy(&a, x, 16); return a; }
-static inline __m128i v241_srav(__m128i a, __m128i n) { uint32_t x[4], c[4]; memcpy(x, &a, 16); memcpy(c, &n, 16);
-    for (int i = 0; i < 4; i++) x[i] = (uint32_t)((int32_t)x[i] >> c[i]); memcpy(&a, x, 16); return a; }
+static inline __m128i v241_sllv(__m128i a, __m128i n) {
+    uint32_t x[4], c[4]; memcpy(x, &a, 16); memcpy(c, &n, 16);
+    for (int i = 0; i < 4; i++) x[i] = x[i] << c[i];
+    memcpy(&a, x, 16); return a; }
+static inline __m128i v241_srlv(__m128i a, __m128i n) {
+    uint32_t x[4], c[4]; memcpy(x, &a, 16); memcpy(c, &n, 16);
+    for (int i = 0; i < 4; i++) x[i] = x[i] >> c[i];
+    memcpy(&a, x, 16); return a; }
+static inline __m128i v241_srav(__m128i a, __m128i n) {
+    uint32_t x[4], c[4]; memcpy(x, &a, 16); memcpy(c, &n, 16);
+    for (int i = 0; i < 4; i++) x[i] = (uint32_t)((int32_t)x[i] >> c[i]);
+    memcpy(&a, x, 16); return a; }
 #endif
 static inline __m128i v241_bs(__m128i x) { return _mm_shuffle_epi8(x, _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12)); }
 static inline __m128i v241_bsh(__m128i x) { return _mm_shuffle_epi8(x, _mm_setr_epi8(1,0,3,2,5,4,7,6,9,8,11,10,13,12,15,14)); }
@@ -608,6 +632,71 @@ VR_RULES.extend([
   lambda m: '%s = _mm_adds_epi8(%s, %s);' % (_v(m.group(1)), _v(m.group(2)), _v(m.group(3)))),
  (_rx('{ uint8_t* d=(uint8_t*)&V; uint8_t* a=(uint8_t*)&V; uint8_t* b=(uint8_t*)&V; for(int i=0;i<16;i++){int32_t r=(int32_t)a[i]-(int32_t)b[i]; d[i]=(uint8_t)(r<0?0:r);} }'),
   lambda m: '%s = _mm_subs_epu8(%s, %s);' % (_v(m.group(1)), _v(m.group(2)), _v(m.group(3)))),
+ # --- Wave 44E extended SSE4.1/SSSE3 rules (strictly appended after existing indices) ---
+ # vcfux (unscaled): exact split hi*65536 + lo rounds once for all uint32_t values
+ (_rx('{ uint32_t bi[4]; ppu_vldu4(&V,bi); float d[4]; for(int i=0;i<4;i++) d[i]=(float)(uint32_t)bi[i]; ppu_vstf4(&V,d); }'),
+  lambda m: ('{ const __m128i _u = v241_bs(%s); '
+             '%s = v241_i(_mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_srli_epi32(_u, 16)), _mm_set1_ps(65536.0f)), '
+             '_mm_cvtepi32_ps(_mm_and_si128(_u, _mm_set1_epi32(0xFFFF))))); }') % (_v(m.group(1)), _v(m.group(2)))),
+ # vcfux (power-of-2 scaled)
+ (re.compile(r'\{ uint32_t bi\[4\]; ppu_vldu4\(&' + V + r',bi\); float d\[4\]; for\(int i=0;i<4;i\+\+\) d\[i\]=\(float\)\(uint32_t\)bi\[i\] / (\d+)\.0f; ppu_vstf4\(&' + V + r',d\); \}'),
+  lambda m: (None if (int(m.group(2)) <= 0 or (int(m.group(2)) & (int(m.group(2)) - 1)) != 0 or int(m.group(2)) > (1 << 31)) else
+             ('{ const __m128i _u = v241_bs(%s); '
+              '%s = v241_i(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_srli_epi32(_u, 16)), _mm_set1_ps(65536.0f)), '
+              '_mm_cvtepi32_ps(_mm_and_si128(_u, _mm_set1_epi32(0xFFFF)))), _mm_set1_ps(1.0f / %d.0f))); }') % (
+                 _v(m.group(1)), _v(m.group(3)), int(m.group(2))))),
+ # vctsxs (unscaled, exact saturation + NaN -> 0)
+ (_rx('{ float b[4]; ppu_vldf4(&V,b); uint32_t d[4]; for(int i=0;i<4;i++){ float v=b[i]; d[i]=(uint32_t)(int32_t)((v!=v) ? 0 : (v>=2147483647.0f) ? 2147483647 : (v<=-2147483648.0f) ? (-2147483647-1) : (int32_t)v); } ppu_vstu4(&V,d); }'),
+  lambda m: ('{ const __m128 _v = %s; __m128i _r = _mm_cvttps_epi32(_v); '
+             '_r = _mm_andnot_si128(_mm_castps_si128(_mm_cmpunord_ps(_v, _v)), _r); '
+             '_r = _mm_blendv_epi8(_r, _mm_set1_epi32(0x7FFFFFFF), _mm_castps_si128(_mm_cmpge_ps(_v, _mm_set1_ps(2147483648.0f)))); '
+             '%s = v241_bs(_r); }') % (F(m.group(1)), _v(m.group(2)))),
+ # vspltb / vsplth
+ (_rx('{ uint8_t* d=(uint8_t*)&V; uint8_t* b=(uint8_t*)&V; uint8_t v=b[NN]; for(int i=0;i<16;i++) d[i]=v; }'),
+  lambda m: None if int(m.group(3)) > 15 else '%s = _mm_shuffle_epi8(%s, _mm_set1_epi8((char)%d));' % (_v(m.group(1)), _v(m.group(2)), int(m.group(3)))),
+ (_rx('{ uint16_t* d=(uint16_t*)&V; uint16_t* b=(uint16_t*)&V; uint16_t v=b[NN]; for(int i=0;i<8;i++) d[i]=v; }'),
+  lambda m: None if int(m.group(3)) > 7 else '%s = _mm_shuffle_epi8(%s, _mm_set1_epi16((short)(%d)));' % (
+      _v(m.group(1)), _v(m.group(2)), (2 * int(m.group(3))) | ((2 * int(m.group(3)) + 1) << 8))),
+ # vupkhsh / vupklsh / vupkhsb / vupklsb (big-endian exact)
+ (_rx('{ const uint8_t* b=(const uint8_t*)&V; uint8_t r[16]; for(int i=0;i<4;i++){ int16_t h=(int16_t)((b[2*i]<<8)|b[2*i+1]); int32_t v=(int32_t)h; r[4*i]=(uint8_t)(v>>24); r[4*i+1]=(uint8_t)(v>>16); r[4*i+2]=(uint8_t)(v>>8); r[4*i+3]=(uint8_t)v; } memcpy(&V, r, 16); }'),
+  lambda m: '%s = v241_bs(_mm_cvtepi16_epi32(v241_bsh(%s)));' % (_v(m.group(2)), _v(m.group(1)))),
+ (_rx('{ const uint8_t* b=(const uint8_t*)&V; uint8_t r[16]; for(int i=0;i<4;i++){ int16_t h=(int16_t)((b[2*(4+i)]<<8)|b[2*(4+i)+1]); int32_t v=(int32_t)h; r[4*i]=(uint8_t)(v>>24); r[4*i+1]=(uint8_t)(v>>16); r[4*i+2]=(uint8_t)(v>>8); r[4*i+3]=(uint8_t)v; } memcpy(&V, r, 16); }'),
+  lambda m: '%s = v241_bs(_mm_cvtepi16_epi32(_mm_srli_si128(v241_bsh(%s), 8)));' % (_v(m.group(2)), _v(m.group(1)))),
+ (_rx('{ const uint8_t* b=(const uint8_t*)&V; uint8_t r[16]; for(int i=0;i<8;i++){ int16_t v=(int16_t)(int8_t)b[i]; r[2*i]=(uint8_t)(v>>8); r[2*i+1]=(uint8_t)v; } memcpy(&V, r, 16); }'),
+  lambda m: '%s = v241_bsh(_mm_cvtepi8_epi16(%s));' % (_v(m.group(2)), _v(m.group(1)))),
+ (_rx('{ const uint8_t* b=(const uint8_t*)&V; uint8_t r[16]; for(int i=0;i<8;i++){ int16_t v=(int16_t)(int8_t)b[8+i]; r[2*i]=(uint8_t)(v>>8); r[2*i+1]=(uint8_t)v; } memcpy(&V, r, 16); }'),
+  lambda m: '%s = v241_bsh(_mm_cvtepi8_epi16(_mm_srli_si128(%s, 8)));' % (_v(m.group(2)), _v(m.group(1)))),
+ # vavgub
+ (_rx('{ uint8_t* d=(uint8_t*)&V; uint8_t* a=(uint8_t*)&V; uint8_t* b=(uint8_t*)&V; for(int i=0;i<16;i++) d[i]=(uint8_t)(((unsigned)a[i]+(unsigned)b[i]+1u)>>1); }'),
+  lambda m: '%s = _mm_avg_epu8(%s, %s);' % (_v(m.group(1)), _v(m.group(2)), _v(m.group(3)))),
+ # vadduhs / vaddshs / vpkshss / vpkuhus (matches lifter's host-order templates exactly)
+ (_rx('{ uint16_t* d=(uint16_t*)&V; uint16_t* a=(uint16_t*)&V; uint16_t* b=(uint16_t*)&V; for(int i=0;i<8;i++){uint32_t r=(uint32_t)a[i]+(uint32_t)b[i]; d[i]=(uint16_t)(r>65535u?65535u:r);} }'),
+  lambda m: '%s = _mm_adds_epu16(%s, %s);' % (_v(m.group(1)), _v(m.group(2)), _v(m.group(3)))),
+ (_rx('{ int16_t* d=(int16_t*)&V; int16_t* a=(int16_t*)&V; int16_t* b=(int16_t*)&V; for(int i=0;i<8;i++){int32_t r=(int32_t)a[i]+(int32_t)b[i]; d[i]=(int16_t)(r>32767?32767:r<-32768?-32768:r);} }'),
+  lambda m: '%s = _mm_adds_epi16(%s, %s);' % (_v(m.group(1)), _v(m.group(2)), _v(m.group(3)))),
+ (_rx('{ int8_t* d=(int8_t*)&V; int16_t* a=(int16_t*)&V; int16_t* b=(int16_t*)&V; for(int i=0;i<8;i++){int32_t v=a[i]; d[i]=(int8_t)(v>127?127:v<-128?-128:v);} for(int i=0;i<8;i++){int32_t v=b[i]; d[8+i]=(int8_t)(v>127?127:v<-128?-128:v);} }'),
+  lambda m: '%s = _mm_packs_epi16(%s, %s);' % (_v(m.group(1)), _v(m.group(2)), _v(m.group(3)))),
+ (_rx('{ uint8_t* d=(uint8_t*)&V; uint16_t* a=(uint16_t*)&V; uint16_t* b=(uint16_t*)&V; for(int i=0;i<8;i++){uint32_t v=a[i]; d[i]=(uint8_t)(v>255u?255u:v);} for(int i=0;i<8;i++){uint32_t v=b[i]; d[8+i]=(uint8_t)(v>255u?255u:v);} }'),
+  lambda m: '%s = _mm_packus_epi16(_mm_min_epu16(%s, _mm_set1_epi16(255)), _mm_min_epu16(%s, _mm_set1_epi16(255)));' % (_v(m.group(1)), _v(m.group(2)), _v(m.group(3)))),
+ # vcmpbfp (with and without CR6 dot form)
+ (re.compile(r'\{ float a\[4\],b\[4\]; uint32_t d\[4\]; ppu_vldf4\(&' + V + r',a\); ppu_vldf4\(&' + V + r',b\); for\(int i=0;i<4;i\+\+\) \{ uint32_t r=0; if\(!\(a\[i\]<=b\[i\]\)\) r\|=0x80000000u; if\(!\(a\[i\]>=-b\[i\]\)\) r\|=0x40000000u; d\[i\]=r; \} ppu_vstu4\(&' + V + r',d\); (ctx->cr=\(ctx->cr & ~\(0xFu<<4\)\)\|\(\(\(d\[0\]\|d\[1\]\|d\[2\]\|d\[3\]\)==0\?2u:0u\)<<4\); )?\}'),
+  lambda m: ('{ const __m128 _a = %s, _b = %s; '
+             'const __m128i _m0 = _mm_and_si128(_mm_castps_si128(_mm_cmpnle_ps(_a, _b)), _mm_set1_epi32((int)0x80000000u)); '
+             'const __m128i _m1 = _mm_and_si128(_mm_castps_si128(_mm_cmpnge_ps(_a, _mm_xor_ps(_b, _mm_set1_ps(-0.0f)))), _mm_set1_epi32(0x40000000)); '
+             'const __m128i _r = _mm_or_si128(_m0, _m1); %s = v241_bs(_r);%s }') % (
+                 F(m.group(1)), F(m.group(2)), _v(m.group(3)),
+                 (' ctx->cr=(ctx->cr & ~(0xFu<<4))|((_mm_testz_si128(_r, _r)?2u:0u)<<4);' if m.group(4) else ''))),
+ # vcmpequw host-pointer form
+ (_rx('{ uint32_t* a=(uint32_t*)&V; uint32_t* b=(uint32_t*)&V; uint32_t* d=(uint32_t*)&V; for(int i=0;i<4;i++) d[i]=a[i]==b[i]?~0u:0; }'),
+  lambda m: '%s = _mm_cmpeq_epi32(%s, %s);' % (_v(m.group(3)), _v(m.group(1)), _v(m.group(2)))),
+ # vmrghb/h/w, vmrglb/h/w loop form from ppu_lifter.py
+ (re.compile(r'\{ (uint8_t|uint16_t|uint32_t) tmp\[(16|8|4)\]; \1\* a=\(\1\*\)&' + V + r'; \1\* b=\(\1\*\)&' + V +
+             r'; for\(int i=0;i<(8|4|2);i\+\+\) \{ tmp\[i\*2\]=a\[(\d+)\+i\]; tmp\[i\*2\+1\]=b\[\6\+i\]; \} memcpy\(&' + V + r', tmp, 16\); \}'),
+  lambda m: (None if int(m.group(2)) != 2 * int(m.group(5)) or int(m.group(6)) not in (0, int(m.group(5))) else
+             '%s = _mm_unpack%s_epi%s(%s, %s);' % (
+                 _v(m.group(7)), 'lo' if int(m.group(6)) == 0 else 'hi',
+                 {'uint8_t': '8', 'uint16_t': '16', 'uint32_t': '32'}[m.group(1)],
+                 _v(m.group(3)), _v(m.group(4))))),
 ])
 
 # Fast literal substring pre-filters matching VR_RULES order (eliminates ~95% of regex calls)
@@ -622,15 +711,50 @@ _VR_NEEDLES = (
 )
 _VR_RULE_FAST = []
 for _idx, (_rx_e, _fn_e) in enumerate(VR_RULES):
+    _unesc = re.sub(r'\\(.)', r'\1', _rx_e.pattern)
     if _idx < len(_VR_NEEDLES):
         _nd = _VR_NEEDLES[_idx]
-    elif 'int gt=' in _rx_e.pattern:
+    elif 'int gt=' in _unesc:
         _nd = 'int gt='
-    elif 'uint32_t ux=0' in _rx_e.pattern:
+    elif 'uint32_t ux=0' in _unesc:
         _nd = 'uint32_t ux=0'
-    elif 'const uint8_t\\*' in _rx_e.pattern:
+    elif 'b[2*(4+i)]<<8' in _unesc:
+        _nd = 'b[2*(4+i)]<<8'
+    elif 'b[2*i]<<8' in _unesc:
+        _nd = 'b[2*i]<<8'
+    elif '(int8_t)b[8+i]' in _unesc:
+        _nd = '(int8_t)b[8+i]'
+    elif '(int8_t)b[i]' in _unesc:
+        _nd = '(int8_t)b[i]'
+    elif 'const uint8_t* a=' in _unesc:
         _nd = 'const uint8_t* a='
-    elif 'uint8_t\\*' in _rx_e.pattern or 'int8_t\\*' in _rx_e.pattern:
+    elif '(uint32_t)bi[i] /' in _unesc:
+        _nd = '(uint32_t)bi[i] /'
+    elif '(uint32_t)bi[i];' in _unesc:
+        _nd = '(uint32_t)bi[i];'
+    elif '2147483647.0f' in _unesc:
+        _nd = '2147483647.0f'
+    elif 'uint8_t v=b[' in _unesc:
+        _nd = 'uint8_t v=b['
+    elif 'uint16_t v=b[' in _unesc:
+        _nd = 'uint16_t v=b['
+    elif '+1u)>>1' in _unesc:
+        _nd = '+1u)>>1'
+    elif '65535u?65535u' in _unesc:
+        _nd = '65535u?65535u'
+    elif '32767?32767' in _unesc:
+        _nd = '32767?32767'
+    elif 'd[8+i]=(int8_t)' in _unesc:
+        _nd = 'd[8+i]=(int8_t)'
+    elif '255u?255u' in _unesc:
+        _nd = '255u?255u'
+    elif '0x80000000u' in _unesc:
+        _nd = '0x80000000u'
+    elif 'a[i]==b[i]?~0u:0' in _unesc:
+        _nd = 'a[i]==b[i]?~0u:0'
+    elif 'tmp[i*2]=a[' in _unesc:
+        _nd = 'tmp[i*2]=a['
+    elif '8_t* d=' in _unesc:
         _nd = '8_t* d='
     else:
         _nd = ''
@@ -925,7 +1049,7 @@ def _find_vr_fpr_promos(body, frame, stdu_idx, cand_vr, cand_fpr, g_in=None, joi
                 post_off = (frame + off_v) if frame is not None else off_v
                 if frame is not None and (post_off < 0 or post_off + 16 > frame):
                     continue
-            if re.search(r'\b_cs_v%d\b' % v, joined_body):
+            if '_cs_v' in joined_body and re.search(r'\b_cs_v%d\b' % v, joined_body):
                 continue
             loads_v = []
             ok = True
@@ -959,7 +1083,7 @@ def _find_vr_fpr_promos(body, frame, stdu_idx, cand_vr, cand_fpr, g_in=None, joi
                 post_off = (frame + off_v) if frame is not None else off_v
                 if frame is not None and (post_off < 0 or post_off + 8 > frame):
                     continue
-            if re.search(r'\b_cs_f%d\b' % f, joined_body):
+            if '_cs_f' in joined_body and re.search(r'\b_cs_f%d\b' % f, joined_body):
                 continue
             loads_f = []
             ok = True
@@ -979,11 +1103,13 @@ def _find_vr_fpr_promos(body, frame, stdu_idx, cand_vr, cand_fpr, g_in=None, joi
     return vr_promos, fpr_promos
 
 
-def _scan_prologue_saves(body, cs_saved=frozenset()):
+def _scan_prologue_saves(body, cs_saved=frozenset(), vr_enabled=None):
     """Scan straight-line prologue for stdu, GPR/LR/CR/VR/FPR saves."""
+    if vr_enabled is None:
+        vr_enabled = VRMODE
     n = len(body)
     idx = 0
-    while idx < n and _CS_DECL_RX.match(body[idx]):
+    while idx < n and '_cs_' in body[idx] and _CS_DECL_RX.match(body[idx]):
         idx += 1
     frame = None
     stdu_idx = -1
@@ -1006,87 +1132,99 @@ def _scan_prologue_saves(body, cs_saved=frozenset()):
         l = body[i]
         if _STOP_PROLOG_RX.search(l):
             break
-        sm = _STDU_RX.match(l)
-        if sm and sm.group(1) == sm.group(2):
-            v = int(sm.group(1), 16)
-            if v < 0 and frame is None:
-                frame = -v
-                stdu_idx = i
-                continue
-            else:
-                break
-        if _R1_MOD_RX.search(l):
-            break
-        if l.strip() == 'ctx->gpr[0] = ctx->lr;':
-            lr_in_r0 = True
-            r0_val = None
-            mod_gprs.add(0)
-            continue
-        if l.strip() == 'ctx->gpr[12] = ctx->cr;':
-            cr_in_r12 = True
-            mod_gprs.add(12)
-            continue
-        lm0 = _LI_GPR_RX.match(l)
-        if lm0 and int(lm0.group(1)) == 0:
-            r0_val = _s32(int(lm0.group(2), 0))
-            lr_in_r0 = False
-            mod_gprs.add(0)
-            continue
-        svm = _STVX_R1_R0_RX.match(l)
-        if svm:
-            vr = int(svm.group(1))
-            if 20 <= vr <= 31 and vr not in mod_vrs and vr not in vr_seen and r0_val is not None:
-                cand_vr.append((i, vr, r0_val, frame is not None))
-                vr_seen.add(vr)
-            continue
-        sfm = _STFD_R1_RX.match(l)
-        if sfm:
-            fr = int(sfm.group(1))
-            off_v = int(sfm.group(2), 16)
-            if 14 <= fr <= 31 and fr not in mod_fprs and fr not in fpr_seen:
-                cand_fpr.append((i, fr, off_v, frame is not None))
-                fpr_seen.add(fr)
-            continue
-        cm = _CS_ST_RX.match(l)
-        if cm:
-            off_s = cm.group(1)
-            k = int(cm.group(2))
-            off_v = int(off_s, 16)
-            if k in cs_saved and k not in mod_gprs:
-                cand_cs.append((i, k, off_s, off_v, frame is not None))
-                continue
-            if 14 <= k <= 31 and k not in cs_saved and k not in mod_gprs and k not in promo_seen_k:
-                cand_promo.append((i, k, off_s, off_v, frame is not None))
-                promo_seen_k.add(k)
-                continue
-            if k == 0 and lr_in_r0 and cand_lr is None:
-                if (frame is None and off_v == 0x10) or (frame is not None and off_v == frame + 0x10):
-                    cand_lr = (i, off_s, off_v, frame is not None)
+        has_w64 = 'vm_write64' in l
+        has_r1 = 'ctx->gpr[1]' in l
+        if has_w64 and has_r1:
+            sm = _STDU_RX.match(l)
+            if sm and sm.group(1) == sm.group(2):
+                v = int(sm.group(1), 16)
+                if v < 0 and frame is None:
+                    frame = -v
+                    stdu_idx = i
                     continue
-        crm = _CR_SAVE_RX.match(l)
-        if crm and cr_in_r12 and cand_cr is None:
-            off_s = crm.group(1)
-            off_v = int(off_s, 16)
-            if (frame is None and off_v == 0x8) or (frame is not None and off_v == frame + 0x8):
-                cand_cr = (i, off_s, off_v, frame is not None)
-                continue
-        for wm in _GPR_WR_RX.finditer(l):
-            rg = int(wm.group(1))
-            mod_gprs.add(rg)
-            if rg == 0:
-                lr_in_r0 = False
+                else:
+                    break
+        if has_r1 and _R1_MOD_RX.search(l):
+            break
+        has_gpr = 'ctx->gpr[' in l
+        if has_gpr:
+            ls = l.strip()
+            if ls == 'ctx->gpr[0] = ctx->lr;':
+                lr_in_r0 = True
                 r0_val = None
-            elif rg == 12:
-                cr_in_r12 = False
-        if '&ctx->gpr[' in l:
-            for am in _GPR_ADDR_RX.finditer(l):
-                rg = int(am.group(1))
+                mod_gprs.add(0)
+                continue
+            if ls == 'ctx->gpr[12] = ctx->cr;':
+                cr_in_r12 = True
+                mod_gprs.add(12)
+                continue
+            if 'ctx->gpr[0]' in l and '(int64_t)(int32_t)' in l:
+                lm0 = _LI_GPR_RX.match(l)
+                if lm0 and int(lm0.group(1)) == 0:
+                    r0_val = _s32(int(lm0.group(2), 0))
+                    lr_in_r0 = False
+                    mod_gprs.add(0)
+                    continue
+        if vr_enabled and 'ppu_stvx16' in l and has_r1:
+            svm = _STVX_R1_R0_RX.match(l)
+            if svm:
+                vr = int(svm.group(1))
+                if 20 <= vr <= 31 and vr not in mod_vrs and vr not in vr_seen and r0_val is not None:
+                    cand_vr.append((i, vr, r0_val, frame is not None))
+                    vr_seen.add(vr)
+                continue
+        if 'ctx->fpr[' in l and has_w64 and has_r1:
+            sfm = _STFD_R1_RX.match(l)
+            if sfm:
+                fr = int(sfm.group(1))
+                off_v = int(sfm.group(2), 16)
+                if 14 <= fr <= 31 and fr not in mod_fprs and fr not in fpr_seen:
+                    cand_fpr.append((i, fr, off_v, frame is not None))
+                    fpr_seen.add(fr)
+                continue
+        if has_w64 and has_r1 and has_gpr:
+            cm = _CS_ST_RX.match(l)
+            if cm:
+                off_s = cm.group(1)
+                k = int(cm.group(2))
+                off_v = int(off_s, 16)
+                if k in cs_saved and k not in mod_gprs:
+                    cand_cs.append((i, k, off_s, off_v, frame is not None))
+                    continue
+                if 14 <= k <= 31 and k not in cs_saved and k not in mod_gprs and k not in promo_seen_k:
+                    cand_promo.append((i, k, off_s, off_v, frame is not None))
+                    promo_seen_k.add(k)
+                    continue
+                if k == 0 and lr_in_r0 and cand_lr is None:
+                    if (frame is None and off_v == 0x10) or (frame is not None and off_v == frame + 0x10):
+                        cand_lr = (i, off_s, off_v, frame is not None)
+                        continue
+        if cr_in_r12 and cand_cr is None and 'vm_write32' in l and has_r1:
+            crm = _CR_SAVE_RX.match(l)
+            if crm:
+                off_s = crm.group(1)
+                off_v = int(off_s, 16)
+                if (frame is None and off_v == 0x8) or (frame is not None and off_v == frame + 0x8):
+                    cand_cr = (i, off_s, off_v, frame is not None)
+                    continue
+        if has_gpr:
+            for wm in _GPR_WR_RX.finditer(l):
+                rg = int(wm.group(1))
                 mod_gprs.add(rg)
                 if rg == 0:
                     lr_in_r0 = False
                     r0_val = None
                 elif rg == 12:
                     cr_in_r12 = False
+            if '&ctx->gpr[' in l:
+                for am in _GPR_ADDR_RX.finditer(l):
+                    rg = int(am.group(1))
+                    mod_gprs.add(rg)
+                    if rg == 0:
+                        lr_in_r0 = False
+                        r0_val = None
+                    elif rg == 12:
+                        cr_in_r12 = False
         if 'ctx->vr[' in l:
             for vm in _VR_REF_RX.finditer(l):
                 mod_vrs.add(int(vm.group(1)))
@@ -1119,6 +1257,8 @@ def strip_dead_prologue_saves(body, stats, ip_wr=None):
     idx = 0
     n = len(body)
     while idx < n:
+        if '_cs_' not in body[idx]:
+            break
         m = _CS_DECL_RX.match(body[idx])
         if not m:
             break
@@ -1127,9 +1267,8 @@ def strip_dead_prologue_saves(body, stats, ip_wr=None):
             cs_saved.add(k)
         idx += 1
 
-    frame, stdu_idx, cand_cs, cand_promo, cand_lr, cand_cr, cand_vr, cand_fpr = _scan_prologue_saves(body, cs_saved)
-    if not VRMODE:
-        cand_vr = []
+    frame, stdu_idx, cand_cs, cand_promo, cand_lr, cand_cr, cand_vr, cand_fpr = _scan_prologue_saves(
+        body, cs_saved, vr_enabled=VRMODE)
 
     if (not cand_cs and not cand_promo and cand_lr is None and cand_cr is None
             and not cand_vr and not cand_fpr and not (frame is not None and frame >= 0x30)):
@@ -1179,7 +1318,7 @@ def strip_dead_prologue_saves(body, stats, ip_wr=None):
 
     # Wave 28: strip dead TOC saves `vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]);` when TOCFIX
     # eliminated every reload of `ctx->gpr[1] + 0x28` in this function and no r1 address aliases it.
-    if frame is not None and frame >= 0x30:
+    if frame is not None and frame >= 0x30 and any('0x28' in lj and 'ctx->gpr[2]' in lj for _, lj in r1_lines):
         toc_writes = []
         toc_used = False
         for j, lj in r1_lines:
@@ -1254,7 +1393,7 @@ def strip_dead_prologue_saves(body, stats, ip_wr=None):
                 post_off = (frame + off_v) if frame is not None else off_v
                 if frame is not None and (post_off < 0 or post_off + 8 > frame):
                     continue
-            if re.search(r'\b_cs_%d\b' % k, joined_body):
+            if '_cs_' in joined_body and re.search(r'\b_cs_%d\b' % k, joined_body):
                 continue
             loads_k = []
             ok = True
@@ -1340,35 +1479,40 @@ def _classify_rc_vr_ro_ptrs(nl):
 def _classify_loc_access(nl, m, ro_ptrs):
     """Classify a `rc_*` occurrence as (is_read, is_write) accurately for known vector/memory helpers."""
     start, end = m.start(), m.end()
-    pre = nl[start - 1] if start > 0 else ''
-    if pre == '&':
+    if start > 0 and nl[start - 1] == '&':
         if start in ro_ptrs:
             return True, False
-        before = nl[:start - 1]
-        after = nl[end:]
-        if _RC_VR_RO_PFX.search(before):
-            tail = before[-36:]
-            if 'ppu_vld' in tail[-14:]:
+        win_start = start - 40 if start > 41 else 0
+        if _RC_VR_RO_PFX.search(nl, win_start, start - 1):
+            t_start = start - 15 if start > 15 else 0
+            if 'ppu_vld' in nl[t_start:start - 1]:
                 return True, False
-            if 'ppu_stvx16' in tail and _RC_VR_RO_SFX_STVX.match(after):
+            if 'ppu_stvx16' in nl[win_start:start - 1] and _RC_VR_RO_SFX_STVX.match(nl, end):
                 return True, False
-            if 'memcpy' in tail and _RC_VR_RO_SFX_MEM.match(after):
+            if 'memcpy' in nl[win_start:start - 1] and _RC_VR_RO_SFX_MEM.match(nl, end):
                 return True, False
-            if '_mm_load_si128' in tail:
+            if '_mm_load_si128' in nl[win_start:start - 1]:
                 return True, False
-        if _RC_VR_WO_PFX.search(before):
-            tail = before[-32:]
-            if 'ppu_vst' in tail[-14:]:
+        if _RC_VR_WO_PFX.search(nl, win_start, start - 1):
+            t_start = start - 15 if start > 15 else 0
+            tail = nl[t_start:start - 1]
+            if 'ppu_vst' in tail:
                 return False, True
-            if ('memcpy' in tail[-14:] or 'memset' in tail[-14:]) and _RC_VR_WO_SFX_MEM.match(after):
+            if ('memcpy' in tail or 'memset' in tail) and _RC_VR_WO_SFX_MEM.match(nl, end):
                 return False, True
-            if '_mm_store_si128' in tail:
+            if '_mm_store_si128' in nl[win_start:start - 1]:
                 return False, True
         return True, True
-    wa = WRITE_AFTER.match(nl, end) if (end < len(nl) and nl[end] in _WA_FIRST_CHARS) else None
-    is_write = bool(wa)
-    is_read = (not wa) or (not _PLAIN_EQ.match(nl, end))
-    return is_read, is_write
+    nlen = len(nl)
+    if end < nlen:
+        ch = nl[end]
+        if ch == ' ' and end + 1 < nlen and nl[end + 1] == '=' and (end + 2 >= nlen or nl[end + 2] != '='):
+            return False, True
+        if ch in _WA_FIRST_CHARS:
+            wa = WRITE_AFTER.match(nl, end)
+            if wa:
+                return wa.group(0).lstrip() != '=', True
+    return True, False
 
 
 def _comment_spans(nl):
@@ -1416,7 +1560,7 @@ def _stmt_index(pos, cuts):
     return idx
 
 
-def _parse_line_events(nl, U, bit, spans):
+def _parse_line_events(nl, U, bit, spans, code=None, u_gb=None, rw_cache=None):
     """Build ordered statement-grouped events for line nl.
     Returns (stmts, is_uncond, rd_line, late_line) where each stmt is (sr, sw, syncs_list).
     syncs_list holds (kind, rm, wm, must_wm) where kind is 's', 'c', or 'r'."""
@@ -1425,7 +1569,8 @@ def _parse_line_events(nl, U, bit, spans):
     st_r = [0] * n_st
     st_w = [0] * n_st
     st_ev = [[] for _ in range(n_st)]
-    code = _strip_comment(nl)
+    if code is None:
+        code = _strip_comment(nl)
     is_uncond = not _COND_OR_LOOP_RX.search(code)
     if 'rc_' in nl:
         ro_ptrs = _classify_rc_vr_ro_ptrs(nl)
@@ -1467,14 +1612,19 @@ def _parse_line_events(nl, U, bit, spans):
                         gr, gw = IP_RD[callee], IP_WR[callee]
                         gmw = IP_MUST_WR.get(callee, 0)
                 if gr is not None:
-                    rm = wm = mwm = 0
-                    for r in U:
-                        gb = GBIT[r]
-                        b = bit[r]
-                        if (gr >> gb) & 1: rm |= b
-                        if (gw >> gb) & 1: wm |= b
-                        if (gmw >> gb) & 1: mwm |= b
-                    st_ev[si].append((k, rm, wm, mwm, True))
+                    ckey = (gr, gw, gmw)
+                    proj = rw_cache.get(ckey) if rw_cache is not None else None
+                    if proj is None:
+                        rm = wm = mwm = 0
+                        pairs = u_gb if u_gb is not None else [(GBIT[r], bit[r]) for r in U]
+                        for gb, b in pairs:
+                            if (gr >> gb) & 1: rm |= b
+                            if (gw >> gb) & 1: wm |= b
+                            if (gmw >> gb) & 1: mwm |= b
+                        proj = (rm, wm, mwm)
+                        if rw_cache is not None:
+                            rw_cache[ckey] = proj
+                    st_ev[si].append((k, proj[0], proj[1], proj[2], True))
                 else:
                     st_ev[si].append((k, ALL, ALL, 0, False))
             else:
@@ -1618,40 +1768,50 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
             zm = _SELF_ZERO_GPR_RX.match(l)
             if zm and ('g' + zm.group(2)) in used:
                 l = '%sctx->gpr[%s] = 0ULL;%s' % (zm.group(1), zm.group(2), zm.group(4))
-            else:
+            elif ' | ' in l or ' & ' in l:
                 cm = _SELF_COPY_GPR_RX.match(l)
-                if cm and cm.group(2) == cm.group(3) and ('g' + cm.group(2)) in used:
-                    l = '%s(void)0;%s' % (cm.group(1), cm.group(4))
+                if cm:
+                    gd, gs = 'g' + cm.group(2), 'g' + cm.group(3)
+                    if cm.group(2) == cm.group(3) and gd in used:
+                        l = '%s(void)0;%s' % (cm.group(1), cm.group(4))
+                    elif cm.group(2) != cm.group(3) and (gd in used or gs in used):
+                        l = '%sctx->gpr[%s] = ctx->gpr[%s];%s' % (cm.group(1), cm.group(2), cm.group(3), cm.group(4))
         if 'ctx->' in l:
             nl = REG.sub(lambda m: _local_if_used(m, used), l)
         else:
             nl = l
         if 'ctx' in nl:
-            chk = EVT.sub('', nl)
-            chk = REG.sub('', chk)
-            chk = _CTX_NONCACHED_RX.sub('', chk)
-            chk = _strip_comment(chk)
-            if _CTX_WORD_RX.search(chk):
+            chk = _strip_comment(nl)
+            if 'return;' in chk or 'ctx);' in chk or 'ps3_taskwait_' in chk:
+                chk = EVT.sub('', chk)
+            if 'ctx->' in chk:
+                chk = REG.sub('', chk)
+                chk = _CTX_NONCACHED_RX.sub('', chk)
+            if 'ctx' in chk and _CTX_WORD_RX.search(chk):
                 dstats['skipped_ctx'] += 1
                 skips.append(name + ':ctx:' + l.strip()[:60])
                 return None, dstats, skips
         tl.append(nl)
     n = len(tl)
     ALL = (1 << len(U)) - 1
+    u_gb = [(GBIT[r], bit[r]) for r in U]
+    rw_cache = {}
     stmts_list = []
     is_uncond_list = []
     line_cond_start = []
+    spans_list = []
     rd_line = []
     late = 0
     labels = {}
     raw_succ = []
     falls = []
     for i, nl in enumerate(tl):
-        spans = _comment_spans(nl)
-        stmts, is_uncond, rl_i, late_i = _parse_line_events(nl, U, bit, spans)
+        spans = _comment_spans(nl) if '/*' in nl else ()
+        spans_list.append(spans)
+        code = _strip_comment(nl) if spans else nl
+        stmts, is_uncond, rl_i, late_i = _parse_line_events(nl, U, bit, spans, code=code, u_gb=u_gb, rw_cache=rw_cache)
         stmts_list.append(stmts)
         is_uncond_list.append(is_uncond)
-        code = _strip_comment(nl)
         line_cond_start.append(bool(_LINE_COND_START_RX.match(code)))
         rd_line.append(rl_i)
         late |= late_i
@@ -1659,8 +1819,9 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
             lm = LABEL.match(nl)
             if lm:
                 labels[lm.group(1)] = i
-        raw_succ.append(GOTO.findall(code) if 'goto ' in code else [])
-        falls.append(not (_UNCOND_GOTO_FULL_RX.match(code) or _UNCOND_RET_FULL_RX.match(code)))
+        has_goto = 'goto ' in code
+        raw_succ.append(GOTO.findall(code) if has_goto else [])
+        falls.append(not ((has_goto and _UNCOND_GOTO_FULL_RX.match(code)) or ('return;' in code and _UNCOND_RET_FULL_RX.match(code))))
     succ_out = []
     preds = [[] for _ in range(n + 1)]
     for i in range(n):
@@ -1815,7 +1976,7 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
                         v |= sw
                     d |= sw
             it_em = iter(ev_emits)
-            spans = _comment_spans(nl)
+            spans = spans_list[i]
             def _s(m):
                 if spans and _in_spans(m.start(), spans):
                     return m.group(0)
@@ -1919,9 +2080,10 @@ def scan_setters(src):
         cur = None
         with open(f, 'r', encoding='latin-1') as fh:
             for l in fh:
-                m = FN_START.match(l.rstrip('\r\n'))
-                if m:
-                    cur = m.group(1); defined.add(cur); continue
+                if l.startswith('void func_'):
+                    m = FN_START.match(l.rstrip('\r\n'))
+                    if m:
+                        cur = m.group(1); defined.add(cur); continue
                 if l.startswith('}'):
                     cur = None; continue
                 if not cur:
@@ -1949,16 +2111,21 @@ def scan_setters(src):
 
 
 def _local_if_used(m, used):
-    r = regname(m)
-    return local(r) if r in used else m.group(0)
+    key = m.group(0)
+    r = _REG_STR_MAP.get(key)
+    if r is None:
+        r = regname(m)
+    return _REG_LOC_MAP.get(key) if (r in used and key in _REG_LOC_MAP) else (local(r) if r in used else key)
 
 
-def _compute_preserved(body):
+def _compute_preserved(body, pre_codes=None, pre_labels=None, pre_succ=None):
     """Exact forward clean-bitflow proving which g14..g31 (_cs_N), v20..v31 (stvx/lvx), and
     f14..f31 (stfd/lfd) are saved unmodified in the straight-line prologue and restored before
     every reachable return AND reachable fall-off-the-end closing brace."""
     cs_saved = {}
     for l in body:
+        if '_cs_' not in l:
+            break
         sm = _CS_DECL_RX.match(l)
         if sm:
             k = int(sm.group(1))
@@ -1969,7 +2136,7 @@ def _compute_preserved(body):
     cand_vr = []
     cand_fpr = []
     if any(('ctx->vr[' in x and 'ppu_stvx16' in x) or ('ctx->fpr[' in x and 'vm_write64' in x) for x in body[:120]):
-        frame, stdu_idx, _, _, _, _, cand_vr, cand_fpr = _scan_prologue_saves(body, cs_saved.keys())
+        frame, stdu_idx, _, _, _, _, cand_vr, cand_fpr = _scan_prologue_saves(body, cs_saved.keys(), vr_enabled=True)
     else:
         frame, stdu_idx = None, -1
     r1_lines = None
@@ -2011,19 +2178,26 @@ def _compute_preserved(body):
     if not cand_mask:
         return 0
     n = len(body)
-    labels = {}
-    succ = []
-    for i, l in enumerate(body):
-        if 'loc_' in l:
-            lm = LABEL.match(l)
-            if lm:
-                labels[lm.group(1)] = i
-        code = _strip_comment(l)
-        targets = GOTO.findall(code) if 'goto ' in code else []
-        if _UNCOND_GOTO_FULL_RX.match(code) or _UNCOND_RET_FULL_RX.match(code):
-            succ.append((targets, False))
-        else:
-            succ.append((targets, True))
+    if pre_codes is not None and pre_succ is not None:
+        codes = pre_codes
+        succ_out = pre_succ
+    else:
+        codes = []
+        labels = {}
+        raw_succ = []
+        for i, l in enumerate(body):
+            code = _strip_comment(l)
+            codes.append(code)
+            if 'loc_' in code:
+                lm = LABEL.match(code)
+                if lm:
+                    labels[lm.group(1)] = i
+            has_goto = 'goto ' in code
+            targets = GOTO.findall(code) if has_goto else []
+            fall = not ((has_goto and _UNCOND_GOTO_FULL_RX.match(code)) or ('return;' in code and _UNCOND_RET_FULL_RX.match(code)))
+            raw_succ.append((targets, fall))
+        succ_out = [([i + 1] if fall else []) + [labels[t] for t in targets if t in labels]
+                    for i, (targets, fall) in enumerate(raw_succ)]
     c_in = [None] * (n + 1)
     c_in[0] = cand_mask
     work = [0]
@@ -2033,8 +2207,7 @@ def _compute_preserved(body):
         i = work.pop()
         in_work.discard(i)
         cur = c_in[i]
-        l = body[i]
-        code = _strip_comment(l)
+        code = codes[i]
         rm = rest_at.get(i, 0)
         csr = _CS_REST_RX.match(code) if '_cs_' in code else None
         if rm:
@@ -2042,9 +2215,9 @@ def _compute_preserved(body):
         elif csr and int(csr.group(1)) in cs_saved:
             cur |= cs_saved[int(csr.group(1))]
         else:
-            if 'lv2_syscall' in code or 'ps3_hle_call' in code or 'g_trampoline_fn' in code or 'func_' in code:
+            if '_' in code and ('lv2_syscall' in code or 'ps3_hle_call' in code or 'g_trampoline_fn' in code or 'func_' in code):
                 cur = 0
-            if 'ctx->gpr[' in code:
+            if cur and 'ctx->gpr[' in code:
                 for wm in _GPR_WR_RX.finditer(code):
                     b = reg_bit.get(('g', int(wm.group(1))), 0)
                     if b: cur &= ~b
@@ -2052,27 +2225,25 @@ def _compute_preserved(body):
                     for am in _GPR_ADDR_RX.finditer(code):
                         b = reg_bit.get(('g', int(am.group(1))), 0)
                         if b: cur &= ~b
-            if 'ctx->vr[' in code:
+            if cur and 'ctx->vr[' in code:
                 for vm in _VR_REF_RX.finditer(code):
                     b = reg_bit.get(('v', int(vm.group(1))), 0)
                     if b:
-                        pre = code[max(0, vm.start() - 1):vm.start()]
-                        wa = WRITE_AFTER.match(code, vm.end())
-                        if wa or (pre == '&' and not ('ppu_stvx16' in code and _RC_VR_RO_SFX_STVX.match(code[vm.end():]))):
+                        pre = code[vm.start() - 1] if vm.start() > 0 else ''
+                        wa = WRITE_AFTER.match(code, vm.end()) if (vm.end() < len(code) and code[vm.end()] in _WA_FIRST_CHARS) else None
+                        if wa or (pre == '&' and not ('ppu_stvx16' in code and _RC_VR_RO_SFX_STVX.match(code, vm.end()))):
                             cur &= ~b
-            if 'ctx->fpr[' in code:
+            if cur and 'ctx->fpr[' in code:
                 for fm in _FPR_REF_RX.finditer(code):
                     b = reg_bit.get(('f', int(fm.group(1))), 0)
                     if b:
-                        pre = code[max(0, fm.start() - 1):fm.start()]
-                        wa = WRITE_AFTER.match(code, fm.end())
+                        pre = code[fm.start() - 1] if fm.start() > 0 else ''
+                        wa = WRITE_AFTER.match(code, fm.end()) if (fm.end() < len(code) and code[fm.end()] in _WA_FIRST_CHARS) else None
                         if pre == '&' or wa:
                             cur &= ~b
         if 'return;' in code:
             ret_clean = cur if ret_clean is None else (ret_clean & cur)
-        targets, fall = succ[i]
-        out_idx = ([i + 1] if fall else []) + [labels[t] for t in targets if t in labels]
-        for t in out_idx:
+        for t in succ_out[i]:
             if c_in[t] is None:
                 c_in[t] = cur
                 if t < n and t not in in_work:
@@ -2097,51 +2268,55 @@ def _compute_vf_preserved(body):
 def _classify_ctx_reg_access(code, m):
     """Classify a `ctx->gpr/fpr/vr/cr/xer` occurrence as (is_read, is_write)."""
     start, end = m.start(), m.end()
-    pre = code[start - 1] if start > 0 else ''
-    if pre == '&':
-        before = code[:start - 1]
-        after = code[end:]
-        if _RC_VR_RO_PFX.search(before):
-            tail = before[-36:]
-            if 'ppu_vld' in tail[-14:]:
+    if start > 0 and code[start - 1] == '&':
+        win_start = start - 40 if start > 41 else 0
+        if _RC_VR_RO_PFX.search(code, win_start, start - 1):
+            t_start = start - 15 if start > 15 else 0
+            if 'ppu_vld' in code[t_start:start - 1]:
                 return True, False
-            if 'ppu_stvx16' in tail and _RC_VR_RO_SFX_STVX.match(after):
+            if 'ppu_stvx16' in code[win_start:start - 1] and _RC_VR_RO_SFX_STVX.match(code, end):
                 return True, False
-            if 'memcpy' in tail and _RC_VR_RO_SFX_MEM.match(after):
+            if 'memcpy' in code[win_start:start - 1] and _RC_VR_RO_SFX_MEM.match(code, end):
                 return True, False
-            if '_mm_load_si128' in tail:
+            if '_mm_load_si128' in code[win_start:start - 1]:
                 return True, False
-        if _RC_VR_WO_PFX.search(before):
-            tail = before[-32:]
-            if 'ppu_vst' in tail[-14:]:
+        if _RC_VR_WO_PFX.search(code, win_start, start - 1):
+            t_start = start - 15 if start > 15 else 0
+            tail = code[t_start:start - 1]
+            if 'ppu_vst' in tail:
                 return False, True
-            if ('memcpy' in tail[-14:] or 'memset' in tail[-14:]) and _RC_VR_WO_SFX_MEM.match(after):
+            if ('memcpy' in tail or 'memset' in tail) and _RC_VR_WO_SFX_MEM.match(code, end):
                 return False, True
-            if '_mm_store_si128' in tail:
+            if '_mm_store_si128' in code[win_start:start - 1]:
                 return False, True
         return True, True
-    wa = WRITE_AFTER.match(code, end) if (end < len(code) and code[end] in _WA_FIRST_CHARS) else None
-    is_write = bool(wa)
-    is_read = (not wa) or (not _PLAIN_EQ.match(code, end))
-    return is_read, is_write
+    clen = len(code)
+    if end < clen:
+        ch = code[end]
+        if ch == ' ' and end + 1 < clen and code[end + 1] == '=' and (end + 2 >= clen or code[end + 2] != '='):
+            return False, True
+        if ch in _WA_FIRST_CHARS:
+            wa = WRITE_AFTER.match(code, end)
+            if wa:
+                return wa.group(0).lstrip() != '=', True
+    return True, False
 
 
-def _parse_ip_fn_cfg(body):
+def _parse_ip_fn_cfg(body, pre_codes=None):
     """Parse a non-opaque function body into per-line CFG records for exact live_in and local must_wr.
     Returns None if multiline/braceless."""
     n = len(body)
     lines_info = []
     labels = {}
-    for i, l in enumerate(body):
-        code = _strip_comment(l)
+    codes = pre_codes if pre_codes is not None else [_strip_comment(l) for l in body]
+    for i, code in enumerate(codes):
         if code.count('{') != code.count('}') or BRACELESS.match(code):
             return None
         if 'loc_' in code:
             lm = LABEL.match(code)
             if lm:
                 labels[lm.group(1)] = i
-        spans = _comment_spans(code)
-        cuts = _stmt_cuts(code, spans)
+        cuts = _stmt_cuts(code, ())
         n_st = len(cuts) + 1
         st_r = [0] * n_st
         st_w = [0] * n_st
@@ -2149,19 +2324,22 @@ def _parse_ip_fn_cfg(body):
         is_uncond = not _COND_OR_LOOP_RX.search(code)
         if 'ctx->' in code:
             for rm in REG_V.finditer(code):
-                b = 1 << GBIT[regname(rm)]
-                si = _stmt_index(rm.start(), cuts)
+                b = _REG_BIT_MAP.get(rm.group(0))
+                if b is None:
+                    b = 1 << GBIT[regname(rm)]
+                si = _stmt_index(rm.start(), cuts) if cuts else 0
                 ir, iw = _classify_ctx_reg_access(code, rm)
                 if ir: st_r[si] |= b
                 if iw: st_w[si] |= b
-        if '(' in code:
+        if '(' in code and ('func_' in code or 'ps3_' in code):
             for cm in CALL.finditer(code):
                 cn = cm.group(1)
                 if cn.startswith('func_') or cn == 'ps3_indirect_call' or cn.startswith('ps3_taskwait_'):
-                    st_calls[_stmt_index(cm.start(), cuts)].append(cn)
-        targets = GOTO.findall(code) if 'goto ' in code else []
-        fall = not (_UNCOND_GOTO_FULL_RX.match(code) or _UNCOND_RET_FULL_RX.match(code))
+                    st_calls[_stmt_index(cm.start(), cuts) if cuts else 0].append(cn)
+        has_goto = 'goto ' in code
+        targets = GOTO.findall(code) if has_goto else []
         is_ret = 'return;' in code
+        fall = not ((has_goto and _UNCOND_GOTO_FULL_RX.match(code)) or (is_ret and _UNCOND_RET_FULL_RX.match(code)))
         lines_info.append(([(st_r[k], st_w[k], st_calls[k]) for k in range(n_st)], is_uncond, targets, fall, is_ret))
     succ = []
     preds = [[] for _ in range(n + 1)]
@@ -2255,65 +2433,70 @@ def scan_interproc_full(src):
         raise SystemExit('--interproc: no sibling ppu_recomp_NNN.cpp next to ' + src)
     raw_rd = {}; raw_wr = {}; callees = {}; opaque = set(); preserved = {}; cfgs = {}; cfg_cycles = {}
     for f in files:
-        cur = None; has_tramp = False; cur_body = []
+        cur = None; has_tramp = False; cur_body = []; cur_codes = []
         with open(f, 'r', encoding='latin-1') as fh:
             for l in fh:
                 if l.startswith('void func_'):
                     m = FN_START.match(l.rstrip('\r\n'))
                     if m:
                         cur = m.group(1); raw_rd[cur] = 0; raw_wr[cur] = 0; callees[cur] = set()
-                        has_tramp = False; cur_body = []
+                        has_tramp = False; cur_body = []; cur_codes = []
                         continue
-                if l.startswith('}'):
-                    if cur:
-                        if cur not in opaque:
-                            cfg = _parse_ip_fn_cfg(cur_body)
-                            if cfg is not None:
-                                cfgs[cur] = cfg
-                                cfg_cycles[cur] = any(t <= i for i in range(cfg[0]) for t in cfg[2][i])
-                                # Derive raw_rd/raw_wr directly from parsed cfg (avoids double regex pass)
-                                rr = rw = 0
-                                for stmts, _, _, _, _ in cfg[1]:
-                                    for sr, sw, calls in stmts:
-                                        rr |= sr; rw |= sw
-                                        for cn in calls:
-                                            if cn == 'ps3_indirect_call':
-                                                rr |= ICALL_RD; rw |= ICALL_WR
-                                            elif cn in TASKWAIT_RW:
-                                                tr, tw = TASKWAIT_RW[cn]
-                                                rr |= tr; rw |= tw
-                                raw_rd[cur] = rr; raw_wr[cur] = rw
-                            else:
-                                # Multiline fallback: scan raw lines once
-                                rr = rw = 0
-                                for bl in cur_body:
-                                    bcode = _strip_comment(bl)
-                                    if '(' in bcode:
-                                        for cm in CALL.finditer(bcode):
-                                            cn = cm.group(1)
-                                            if cn == 'ps3_indirect_call':
-                                                rr |= ICALL_RD; rw |= ICALL_WR
-                                            elif cn in TASKWAIT_RW:
-                                                tr, tw = TASKWAIT_RW[cn]
-                                                rr |= tr; rw |= tw
-                                    if 'ctx->' in bcode:
-                                        for rm in REG_V.finditer(bcode):
-                                            b = 1 << GBIT[regname(rm)]
-                                            ir, iw = _classify_ctx_reg_access(bcode, rm)
-                                            if ir: rr |= b
-                                            if iw: rw |= b
-                                raw_rd[cur] = rr; raw_wr[cur] = rw
+                if cur and l.startswith('}'):
+                    if cur not in opaque:
+                        cfg = _parse_ip_fn_cfg(cur_body, pre_codes=cur_codes)
+                        if cfg is not None:
+                            cfgs[cur] = cfg
+                            cfg_cycles[cur] = any(t <= i for i in range(cfg[0]) for t in cfg[2][i])
+                            # Derive raw_rd/raw_wr directly from parsed cfg (avoids double regex pass)
+                            rr = rw = 0
+                            for stmts, _, _, _, _ in cfg[1]:
+                                for sr, sw, calls in stmts:
+                                    rr |= sr; rw |= sw
+                                    for cn in calls:
+                                        if cn == 'ps3_indirect_call':
+                                            rr |= ICALL_RD; rw |= ICALL_WR
+                                        elif cn in TASKWAIT_RW:
+                                            tr, tw = TASKWAIT_RW[cn]
+                                            rr |= tr; rw |= tw
+                            raw_rd[cur] = rr; raw_wr[cur] = rw
                             if not has_tramp:
-                                pm = _compute_preserved(cur_body)
+                                pm = _compute_preserved(cur_body, pre_codes=cur_codes, pre_succ=cfg[2])
                                 if pm:
                                     preserved[cur] = pm
-                    cur = None; cur_body = []; continue
+                        else:
+                            # Multiline fallback: scan cached stripped lines once
+                            rr = rw = 0
+                            for bcode in cur_codes:
+                                if '(' in bcode and 'ps3_' in bcode:
+                                    for cm in CALL.finditer(bcode):
+                                        cn = cm.group(1)
+                                        if cn == 'ps3_indirect_call':
+                                            rr |= ICALL_RD; rw |= ICALL_WR
+                                        elif cn in TASKWAIT_RW:
+                                            tr, tw = TASKWAIT_RW[cn]
+                                            rr |= tr; rw |= tw
+                                if 'ctx->' in bcode:
+                                    for rm in REG_V.finditer(bcode):
+                                        b = _REG_BIT_MAP.get(rm.group(0))
+                                        if b is None:
+                                            b = 1 << GBIT[regname(rm)]
+                                        ir, iw = _classify_ctx_reg_access(bcode, rm)
+                                        if ir: rr |= b
+                                        if iw: rw |= b
+                            raw_rd[cur] = rr; raw_wr[cur] = rw
+                            if not has_tramp:
+                                pm = _compute_preserved(cur_body, pre_codes=cur_codes)
+                                if pm:
+                                    preserved[cur] = pm
+                    cur = None; cur_body = []; cur_codes = []; continue
                 if not cur:
                     continue
-                cur_body.append(l)
                 if cur in opaque:
                     continue
                 code = _strip_comment(l)
+                cur_body.append(l)
+                cur_codes.append(code)
                 if 'g_trampoline_fn' in code:
                     has_tramp = True
                     opaque.add(cur)
@@ -2429,7 +2612,7 @@ def main():
     i, n = 0, len(lines)
     while i < n:
         l = lines[i]
-        m = FN_START.match(l.rstrip('\r\n'))
+        m = FN_START.match(l.rstrip('\r\n')) if l.startswith('void func_') else None
         if not m:
             o.append(l); i += 1
             if not helpers_done and l.startswith('#include "ppu_recomp.h"'):

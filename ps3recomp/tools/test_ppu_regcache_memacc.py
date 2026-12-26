@@ -567,6 +567,45 @@ def test_cpp_differential():
         '    ctx->gpr[11] = ctx->gpr[10];\n'
         '    return;\n'
         '}\n',
+        # Wave 44E: vcfux (unscaled + scaled), vctsxs, vspltb, vsplth, vupk*, vavgub,
+        # vadduhs, vaddshs, vpkshss, vpkuhus, vcmpbfp (plain + dot), vcmpequw host form,
+        # vmrg* loop forms, and mr / self-& / self-| GPR peepholes
+        'void func_00010018(ppu_context* ctx) {\n'
+        '    { uint32_t bi[4]; ppu_vldu4(&ctx->vr[1],bi); float d[4]; for(int i=0;i<4;i++) d[i]=(float)(uint32_t)bi[i]; ppu_vstf4(&ctx->vr[3],d); }\n'
+        '    { uint32_t bi[4]; ppu_vldu4(&ctx->vr[1],bi); float d[4]; for(int i=0;i<4;i++) d[i]=(float)(uint32_t)bi[i] / 16.0f; ppu_vstf4(&ctx->vr[4],d); }\n'
+        '    { float b[4]; ppu_vldf4(&ctx->vr[1],b); uint32_t d[4]; for(int i=0;i<4;i++){ float v=b[i]; d[i]=(uint32_t)(int32_t)((v!=v) ? 0 : (v>=2147483647.0f) ? 2147483647 : (v<=-2147483648.0f) ? (-2147483647-1) : (int32_t)v); } ppu_vstu4(&ctx->vr[5],d); }\n'
+        '    { uint8_t* d=(uint8_t*)&ctx->vr[6]; uint8_t* b=(uint8_t*)&ctx->vr[1]; uint8_t v=b[13]; for(int i=0;i<16;i++) d[i]=v; }\n'
+        '    { uint16_t* d=(uint16_t*)&ctx->vr[7]; uint16_t* b=(uint16_t*)&ctx->vr[1]; uint16_t v=b[5]; for(int i=0;i<8;i++) d[i]=v; }\n'
+        '    { const uint8_t* b=(const uint8_t*)&ctx->vr[1]; uint8_t r[16]; for(int i=0;i<4;i++){ int16_t h=(int16_t)((b[2*i]<<8)|b[2*i+1]); int32_t v=(int32_t)h; r[4*i]=(uint8_t)(v>>24); r[4*i+1]=(uint8_t)(v>>16); r[4*i+2]=(uint8_t)(v>>8); r[4*i+3]=(uint8_t)v; } memcpy(&ctx->vr[8], r, 16); }\n'
+        '    { const uint8_t* b=(const uint8_t*)&ctx->vr[1]; uint8_t r[16]; for(int i=0;i<4;i++){ int16_t h=(int16_t)((b[2*(4+i)]<<8)|b[2*(4+i)+1]); int32_t v=(int32_t)h; r[4*i]=(uint8_t)(v>>24); r[4*i+1]=(uint8_t)(v>>16); r[4*i+2]=(uint8_t)(v>>8); r[4*i+3]=(uint8_t)v; } memcpy(&ctx->vr[9], r, 16); }\n'
+        '    { const uint8_t* b=(const uint8_t*)&ctx->vr[1]; uint8_t r[16]; for(int i=0;i<8;i++){ int16_t v=(int16_t)(int8_t)b[i]; r[2*i]=(uint8_t)(v>>8); r[2*i+1]=(uint8_t)v; } memcpy(&ctx->vr[10], r, 16); }\n'
+        '    { const uint8_t* b=(const uint8_t*)&ctx->vr[1]; uint8_t r[16]; for(int i=0;i<8;i++){ int16_t v=(int16_t)(int8_t)b[8+i]; r[2*i]=(uint8_t)(v>>8); r[2*i+1]=(uint8_t)v; } memcpy(&ctx->vr[11], r, 16); }\n'
+        '}\n',
+        'void func_00010019(ppu_context* ctx) {\n'
+        '    { uint8_t* d=(uint8_t*)&ctx->vr[12]; uint8_t* a=(uint8_t*)&ctx->vr[1]; uint8_t* b=(uint8_t*)&ctx->vr[2]; for(int i=0;i<16;i++) d[i]=(uint8_t)(((unsigned)a[i]+(unsigned)b[i]+1u)>>1); }\n'
+        '    { uint16_t* d=(uint16_t*)&ctx->vr[13]; uint16_t* a=(uint16_t*)&ctx->vr[1]; uint16_t* b=(uint16_t*)&ctx->vr[2]; for(int i=0;i<8;i++){uint32_t r=(uint32_t)a[i]+(uint32_t)b[i]; d[i]=(uint16_t)(r>65535u?65535u:r);} }\n'
+        '    { int16_t* d=(int16_t*)&ctx->vr[14]; int16_t* a=(int16_t*)&ctx->vr[1]; int16_t* b=(int16_t*)&ctx->vr[2]; for(int i=0;i<8;i++){int32_t r=(int32_t)a[i]+(int32_t)b[i]; d[i]=(int16_t)(r>32767?32767:r<-32768?-32768:r);} }\n'
+        '    { int8_t* d=(int8_t*)&ctx->vr[15]; int16_t* a=(int16_t*)&ctx->vr[1]; int16_t* b=(int16_t*)&ctx->vr[2]; for(int i=0;i<8;i++){int32_t v=a[i]; d[i]=(int8_t)(v>127?127:v<-128?-128:v);} for(int i=0;i<8;i++){int32_t v=b[i]; d[8+i]=(int8_t)(v>127?127:v<-128?-128:v);} }\n'
+        '    { uint8_t* d=(uint8_t*)&ctx->vr[16]; uint16_t* a=(uint16_t*)&ctx->vr[1]; uint16_t* b=(uint16_t*)&ctx->vr[2]; for(int i=0;i<8;i++){uint32_t v=a[i]; d[i]=(uint8_t)(v>255u?255u:v);} for(int i=0;i<8;i++){uint32_t v=b[i]; d[8+i]=(uint8_t)(v>255u?255u:v);} }\n'
+        '    { uint32_t* a=(uint32_t*)&ctx->vr[1]; uint32_t* b=(uint32_t*)&ctx->vr[2]; uint32_t* d=(uint32_t*)&ctx->vr[17]; for(int i=0;i<4;i++) d[i]=a[i]==b[i]?~0u:0; }\n'
+        '    { float a[4],b[4]; uint32_t d[4]; ppu_vldf4(&ctx->vr[1],a); ppu_vldf4(&ctx->vr[2],b); for(int i=0;i<4;i++) { uint32_t r=0; if(!(a[i]<=b[i])) r|=0x80000000u; if(!(a[i]>=-b[i])) r|=0x40000000u; d[i]=r; } ppu_vstu4(&ctx->vr[18],d); }\n'
+        '    { float a[4],b[4]; uint32_t d[4]; ppu_vldf4(&ctx->vr[1],a); ppu_vldf4(&ctx->vr[2],b); for(int i=0;i<4;i++) { uint32_t r=0; if(!(a[i]<=b[i])) r|=0x80000000u; if(!(a[i]>=-b[i])) r|=0x40000000u; d[i]=r; } ppu_vstu4(&ctx->vr[19],d); ctx->cr=(ctx->cr & ~(0xFu<<4))|(((d[0]|d[1]|d[2]|d[3])==0?2u:0u)<<4); }\n'
+        '}\n',
+        'void func_0001001A(ppu_context* ctx) {\n'
+        '    { uint8_t tmp[16]; uint8_t* a=(uint8_t*)&ctx->vr[1]; uint8_t* b=(uint8_t*)&ctx->vr[2]; for(int i=0;i<8;i++) { tmp[i*2]=a[0+i]; tmp[i*2+1]=b[0+i]; } memcpy(&ctx->vr[20], tmp, 16); }\n'
+        '    { uint8_t tmp[16]; uint8_t* a=(uint8_t*)&ctx->vr[1]; uint8_t* b=(uint8_t*)&ctx->vr[2]; for(int i=0;i<8;i++) { tmp[i*2]=a[8+i]; tmp[i*2+1]=b[8+i]; } memcpy(&ctx->vr[21], tmp, 16); }\n'
+        '    { uint16_t tmp[8]; uint16_t* a=(uint16_t*)&ctx->vr[1]; uint16_t* b=(uint16_t*)&ctx->vr[2]; for(int i=0;i<4;i++) { tmp[i*2]=a[0+i]; tmp[i*2+1]=b[0+i]; } memcpy(&ctx->vr[22], tmp, 16); }\n'
+        '    { uint16_t tmp[8]; uint16_t* a=(uint16_t*)&ctx->vr[1]; uint16_t* b=(uint16_t*)&ctx->vr[2]; for(int i=0;i<4;i++) { tmp[i*2]=a[4+i]; tmp[i*2+1]=b[4+i]; } memcpy(&ctx->vr[23], tmp, 16); }\n'
+        '    { uint32_t tmp[4]; uint32_t* a=(uint32_t*)&ctx->vr[1]; uint32_t* b=(uint32_t*)&ctx->vr[2]; for(int i=0;i<2;i++) { tmp[i*2]=a[0+i]; tmp[i*2+1]=b[0+i]; } memcpy(&ctx->vr[24], tmp, 16); }\n'
+        '    { uint32_t tmp[4]; uint32_t* a=(uint32_t*)&ctx->vr[1]; uint32_t* b=(uint32_t*)&ctx->vr[2]; for(int i=0;i<2;i++) { tmp[i*2]=a[2+i]; tmp[i*2+1]=b[2+i]; } memcpy(&ctx->vr[25], tmp, 16); }\n'
+        '    ctx->gpr[6] = ctx->gpr[4] | ctx->gpr[4];\n'
+        '    ctx->gpr[6] = ctx->gpr[6] | ctx->gpr[6];\n'
+        '    ctx->gpr[6] = ctx->gpr[6] & ctx->gpr[6];\n'
+        '    ctx->gpr[6] = ctx->gpr[6] + 1;\n'
+        '    ctx->gpr[7] = ctx->gpr[6] & ctx->gpr[6];\n'
+        '    ctx->gpr[7] = ctx->gpr[7] + 2;\n'
+        '    ctx->gpr[7] = ctx->gpr[7] + 3;\n'
+        '}\n',
     ]
 
     with tempfile.TemporaryDirectory() as td:
@@ -671,7 +710,8 @@ extern ppu_context* g_active_ctx;
         assert 'void func_00010000(ppu_context* __restrict ctx) {' in opt_raw
         assert 'void func_00010017(ppu_context* __restrict ctx) {' in opt_raw
         for fn_hdr in ('func_00010000', 'func_00010001', 'func_00010002', 'func_00010003', 'func_00010004',
-                       'func_00010005', 'func_00010006', 'func_00010007', 'func_00010008', 'func_00010017'):
+                       'func_00010005', 'func_00010006', 'func_00010007', 'func_00010008', 'func_00010017',
+                       'func_00010018', 'func_00010019', 'func_0001001A'):
             pos = opt_raw.index('void ' + fn_hdr + '(')
             end = opt_raw.index('\n}', pos)
             seg = opt_raw[pos:end]
@@ -762,7 +802,9 @@ int main() {
         0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u,
         0x7F800000u, 0xFF800000u, 0x7FC01234u, 0x00000001u,
         0x3FC00000u, 0xBFC00000u, 0x40200000u, 0xC0200000u,
-        0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu, 0x0000001Fu,
+        0x7FFFFFFFu, 0x80000001u, 0xFFFFFFFFu, 0x0000001Fu,
+        0x4EFFFFFFu, 0x4F000000u, 0xCF000000u, 0xCF000001u,
+        0xFFFF8000u, 0x00FF0100u, 0x7FFF8001u, 0xFFFFFF00u,
     };
     const int n_spec = (int)(sizeof(specials) / sizeof(specials[0]));
     for (int s = 0; s < 220; s++) {
@@ -798,6 +840,9 @@ int main() {
         check_fn("func_00010014", ORIG::func_00010014, OPT::func_00010014, c, 0);
         check_fn("func_00010015", ORIG::func_00010015, OPT::func_00010015, c, 0);
         check_fn("func_00010016", ORIG::func_00010016, OPT::func_00010016, c, 0);
+        check_fn("func_00010018", ORIG::func_00010018, OPT::func_00010018, c, 0);
+        check_fn("func_00010019", ORIG::func_00010019, OPT::func_00010019, c, 0);
+        check_fn("func_0001001A", ORIG::func_0001001A, OPT::func_0001001A, c, 0);
     }
     for (int i = 0; i < n_spec; i++) for (int j = 0; j < n_spec; j++) {
         ppu_context c; memset(&c, 0, sizeof(c));
@@ -806,6 +851,18 @@ int main() {
             set_u32be(c.vr[2], l, specials[(j + 3 * l) % n_spec]);
         }
         check_fn("func_00010017", ORIG::func_00010017, OPT::func_00010017, c, 0);
+        check_fn("func_00010018", ORIG::func_00010018, OPT::func_00010018, c, 0);
+        check_fn("func_00010019", ORIG::func_00010019, OPT::func_00010019, c, 0);
+    }
+    // Exhaustive CR6 all-in-bounds check for vcmpbfp.
+    {
+        ppu_context c; memset(&c, 0, sizeof(c));
+        c.cr = 0xDEADBEEFu;
+        set_u32be(c.vr[1], 0, 0x3F800000u); set_u32be(c.vr[1], 1, 0xBF800000u);
+        set_u32be(c.vr[1], 2, 0x00000000u); set_u32be(c.vr[1], 3, 0x80000000u);
+        set_u32be(c.vr[2], 0, 0x40000000u); set_u32be(c.vr[2], 1, 0x40000000u);
+        set_u32be(c.vr[2], 2, 0x00000000u); set_u32be(c.vr[2], 3, 0x00000000u);
+        check_fn("func_00010019", ORIG::func_00010019, OPT::func_00010019, c, 0);
     }
     return 0;
 }
@@ -817,13 +874,13 @@ int main() {
                             '-Wno-uninitialized', '-Wno-parentheses', '-Wno-sign-compare',
                             '-I' + td, driver, '-lm', '-o', exe], check=True)
             subprocess.run([exe], check=True)
-            print('PASS: C++ differential bit-exactness with %s -O2 -msse4.1 (220 seeds x 12 functions, 0 diffs)' % cc)
+            print('PASS: C++ differential bit-exactness with %s -O2 -msse4.1 (220 seeds + special pairs x 15 functions, 0 diffs)' % cc)
             if cc == 'clang++':
                 exe2 = os.path.join(td, 'diff_avx2_' + cc)
                 subprocess.run([cc, '-std=c++17', '-O2', '-mavx2', '-I' + td, driver, '-lm', '-o', exe2], check=True)
                 rc_avx = subprocess.run([exe2])
                 if rc_avx.returncode == 0:
-                    print('PASS: C++ differential bit-exactness with %s -O2 -mavx2 (220 seeds x 12 functions, 0 diffs)' % cc)
+                    print('PASS: C++ differential bit-exactness with %s -O2 -mavx2 (220 seeds + special pairs x 15 functions, 0 diffs)' % cc)
 
 
 def test_native_hot_vmax_vmin():

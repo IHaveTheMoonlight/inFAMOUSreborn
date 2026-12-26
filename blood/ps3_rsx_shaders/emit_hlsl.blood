@@ -879,10 +879,10 @@ priv fn hlsl_vp_emit_raw_flow(
     let count: u32 = 0u32
     let ended = false
     while off + 16u64 <= len {
-        let d0 = ps3_core.read_le_u32(ucode, off)
-        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
-        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d0 = std.bytes.load_u32_le(ucode, off)
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         let sca_op = (d1 >> 27u32) & 0x1Fu32
         if vp_is_flow(sca_op) {
             let tgt = vp_branch_target(d0, d2, d3, branch_base)
@@ -917,10 +917,10 @@ priv fn hlsl_vp_emit_raw_flow(
     let block_open = false
     off = 0u64
     for i in 0u32..count {
-        let d0 = ps3_core.read_le_u32(ucode, off)
-        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
-        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d0 = std.bytes.load_u32_le(ucode, off)
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         off += 16u64
 
         if i < VP_MAX_INSTR && leaders[i.to_u64()] {
@@ -1086,10 +1086,10 @@ priv fn hlsl_vp_emit_raw_noflow(
     let count: u32 = 0u32
     let ended = false
     while off + 16u64 <= len {
-        let d0 = ps3_core.read_le_u32(ucode, off)
-        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
-        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d0 = std.bytes.load_u32_le(ucode, off)
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         let sca_op = (d1 >> 27u32) & 0x1Fu32
         if vp_is_flow(sca_op) {
             return hlsl_vp_emit_raw_flow(ucode, vtex_mask, compact_inputs, input_mask, branch_base, flow_iters)
@@ -1123,9 +1123,9 @@ priv fn hlsl_vp_prescan_inputs(ucode: [u8]) -> Result<(u32, bool, u32, bool), st
     let ended = false
     let len = ucode.len()
     while off + 16u64 <= len {
-        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
-        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         let vec_op = (d1 >> 22u32) & 0x1Fu32
         let sca_op = (d1 >> 27u32) & 0x1Fu32
         if vp_is_flow(sca_op) { has_flow = true }

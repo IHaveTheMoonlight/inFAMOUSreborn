@@ -303,7 +303,7 @@ pub fn fp_swap_half(be: u32) -> u32 {
 @inline
 @overflow(wrap)
 pub fn fp_read_word(b: [u8], at: u64) -> u32 {
-    fp_swap_half(ps3_core.read_be_u32(b, at))
+    fp_swap_half(std.bytes.load_u32_be(b, at))
 }
 
 // Write one host-order FP word into PS3 guest memory format (16-bit half-word swap + big-endian).
@@ -649,10 +649,10 @@ pub fn fp_structural_hash(ucode: [u8], seed: u64) -> u64 {
     let instr_count: u32 = 0u32
     let const_count: u32 = 0u32
     while off + 16u64 <= ucode.len() {
-        let be0 = ps3_core.read_be_u32(ucode, off)
-        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
-        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
-        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+        let be0 = std.bytes.load_u32_be(ucode, off)
+        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
+        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
+        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
         let w0 = fp_swap_half(be0)
         let w1 = fp_swap_half(be1)
         let w2 = fp_swap_half(be2)
@@ -710,10 +710,10 @@ pub fn fp_code_hash(ucode: [u8]) -> u32 {
     let h: u32 = FNV1A_32_OFFSET
     let off: u64 = 0u64
     while off + 16u64 <= ucode.len() {
-        let be0 = ps3_core.read_be_u32(ucode, off)
-        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
-        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
-        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+        let be0 = std.bytes.load_u32_be(ucode, off)
+        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
+        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
+        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
         let w0 = fp_swap_half(be0)
         let w1 = fp_swap_half(be1)
         let w2 = fp_swap_half(be2)
@@ -751,10 +751,10 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
     let len = ucode.len()
 
     while off + 16u64 <= len {
-        let be0 = ps3_core.read_be_u32(ucode, off)
-        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
-        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
-        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+        let be0 = std.bytes.load_u32_be(ucode, off)
+        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
+        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
+        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
 
         code_h = fnv1a_32_feed_be_u32(code_h, be0)
         code_h = fnv1a_32_feed_be_u32(code_h, be1)
@@ -790,10 +790,10 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
                     full_h = code_h
                     has_consts_seen = true
                 }
-                let cb0 = ps3_core.read_be_u32(ucode, off)
-                let cb1 = ps3_core.read_be_u32(ucode, off + 4u64)
-                let cb2 = ps3_core.read_be_u32(ucode, off + 8u64)
-                let cb3 = ps3_core.read_be_u32(ucode, off + 12u64)
+                let cb0 = std.bytes.load_u32_be(ucode, off)
+                let cb1 = std.bytes.load_u32_be(ucode, off + 4u64)
+                let cb2 = std.bytes.load_u32_be(ucode, off + 8u64)
+                let cb3 = std.bytes.load_u32_be(ucode, off + 12u64)
                 full_h = fnv1a_32_feed_be_u32(full_h, cb0)
                 full_h = fnv1a_32_feed_be_u32(full_h, cb1)
                 full_h = fnv1a_32_feed_be_u32(full_h, cb2)
@@ -849,10 +849,10 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
 
     while off + 16u64 <= ucode.len() {
         let byte_off = off.to_u32()
-        let be0 = ps3_core.read_be_u32(ucode, off)
-        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
-        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
-        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+        let be0 = std.bytes.load_u32_be(ucode, off)
+        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
+        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
+        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
         let w0 = fp_swap_half(be0)
         let w1 = fp_swap_half(be1)
         let w2 = fp_swap_half(be2)

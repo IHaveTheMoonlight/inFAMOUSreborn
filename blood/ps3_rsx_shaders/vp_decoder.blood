@@ -370,7 +370,7 @@ pub fn vp_program_size_instrs(ucode: [u8]) -> u32 {
     let off: u64 = 0u64
     let count: u32 = 0u32
     while off + 16u64 <= ucode.len() {
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         count += 1u32
         off += 16u64
         if (d3 & 1u32) != 0u32 {
@@ -387,7 +387,7 @@ pub fn vp_code_hash(ucode: [u8]) -> u64 {
     let count: u32 = 0u32
     while off + 16u64 <= ucode.len() {
         h = vp_fnv1a_64_feed16(h, ucode, off)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         count += 1u32
         off += 16u64
         if (d3 & 1u32) != 0u32 {
@@ -403,7 +403,7 @@ pub fn vp_code_hash_u32(ucode: [u8]) -> u32 {
     let off: u64 = 0u64
     while off + 16u64 <= ucode.len() {
         h = vp_fnv1a_32_feed16(h, ucode, off)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         off += 16u64
         if (d3 & 1u32) != 0u32 {
             break
@@ -425,10 +425,10 @@ pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
     let len = ucode.len()
 
     while off + 16u64 <= len {
-        let d0 = ps3_core.read_le_u32(ucode, off)
-        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
-        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d0 = std.bytes.load_u32_le(ucode, off)
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         h = fnv1a_32_feed_u32(h, d0)
         h = fnv1a_32_feed_u32(h, d1)
         h = fnv1a_32_feed_u32(h, d2)
@@ -502,10 +502,10 @@ pub fn vp_analyze_inputs(ucode: [u8]) -> Result<VpInputAnalysis, str> {
     let count: u32 = 0u32
     let ended = false
     while off + 16u64 <= ucode.len() {
-        let d0 = ps3_core.read_le_u32(ucode, off)
-        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
-        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d0 = std.bytes.load_u32_le(ucode, off)
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         let ins = vp_decode_instr(d0, d1, d2, d3, count, 0u32)
         off += 16u64
         count += 1u32
@@ -562,10 +562,10 @@ pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str
     let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32)
 
     while off + 16u64 <= ucode.len() {
-        let d0 = ps3_core.read_le_u32(ucode, off)
-        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
-        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
-        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let d0 = std.bytes.load_u32_le(ucode, off)
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         h = fnv1a_64_feed_u32(h, d0)
         h = fnv1a_64_feed_u32(h, d1)
         h = fnv1a_64_feed_u32(h, d2)

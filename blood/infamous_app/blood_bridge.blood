@@ -70,10 +70,42 @@ priv fn str_to_vec_u8(s: str) -> Vec<u8> {
 
 @inline
 @overflow(wrap)
+priv fn fnv1a_dual_64_32(data: [u8]) -> (u64, u32) {
+    let h64: u64 = 14695981039346656037u64
+    let h32: u32 = 2166136261u32
+    let n = data.len()
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w = std.bytes.load_u32_le(data, i)
+        let b0 = (w & 0xFFu32).to_u64()
+        let b1 = ((w >> 8u32) & 0xFFu32).to_u64()
+        let b2 = ((w >> 16u32) & 0xFFu32).to_u64()
+        let b3 = (w >> 24u32).to_u64()
+        h64 = (h64 ^ b0) * 1099511628211u64
+        h32 = (h32 ^ b0.to_u32()) * 16777619u32
+        h64 = (h64 ^ b1) * 1099511628211u64
+        h32 = (h32 ^ b1.to_u32()) * 16777619u32
+        h64 = (h64 ^ b2) * 1099511628211u64
+        h32 = (h32 ^ b2.to_u32()) * 16777619u32
+        h64 = (h64 ^ b3) * 1099511628211u64
+        h32 = (h32 ^ b3.to_u32()) * 16777619u32
+        i += 4u64
+    }
+    while i < n {
+        let b = data[i]
+        let b64 = b.to_u64()
+        h64 = (h64 ^ b64) * 1099511628211u64
+        h32 = (h32 ^ b.to_u32()) * 16777619u32
+        i += 1u64
+    }
+    (h64, h32)
+}
+
+@inline
+@overflow(wrap)
 priv fn shader_cache_key(op: u32, arg0: u32, arg1: u32, payload: [u8]) -> (u64, u32) {
-    let h64 = ps3_core.fnv1a_64(payload)
+    let (h64, h32) = fnv1a_dual_64_32(payload)
     let k = h64 ^ (op.to_u64() << 56u64) ^ (arg0.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) ^ (arg1.to_u64().wrapping_mul(0x517CC1B727220A95u64))
-    let h32 = ps3_core.fnv1a_32(payload)
     (k, h32)
 }
 
@@ -245,6 +277,7 @@ pub fn BridgeState.dispatch(
 @inline
 priv fn push_frame_hdr(mut out: std.bytes.Bytes, status: i32, out0: u32, out1: u32, plen: u32) {
     out.clear()
+    out.reserve(16u64)
     out.push_u32_le(status.to_u32())
     out.push_u32_le(out0)
     out.push_u32_le(out1)

@@ -1480,42 +1480,43 @@ priv const SHUFB_SPEC_TBL: [u8; 16] = [
 //   sel & 0xC0 == 0x80 -> 0x00
 //   otherwise          -> concat{a, b}[sel & 0x1F]
 // Uses std.simd.u8x16.swizzle with indices masked to 0..15 for portable SIMD.
-@inline
+@inline(always)
+@overflow(wrap)
+priv fn u128_le_bytes_simd(v: ps3_core.U128) -> simd<u8, 16> {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u32x4.store(std.simd.u32x4.from_array([v.w0, v.w1, v.w2, v.w3]), mut tmp, 0u64)
+    std.simd.u8x16.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u128_from_le_bytes_simd(s: simd<u8, 16>) -> ps3_core.U128 {
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(s, mut tmp, 0u64)
+    let a = std.simd.u32x4.to_array(std.simd.u32x4.load(tmp, 0u64))
+    ps3_core.U128 { w0: a[0], w1: a[1], w2: a[2], w3: a[3] }
+}
+
 @overflow(wrap)
 pub fn spu_shufb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
-    // Branchless single-conversion std.simd.u8x16 shuffle (inlined to avoid transitive call emission)
-    let cv = std.simd.u8x16.from_array([
-        (c.w0 >> 24u32).to_u8(), (c.w0 >> 16u32).to_u8(), (c.w0 >> 8u32).to_u8(), c.w0.to_u8(),
-        (c.w1 >> 24u32).to_u8(), (c.w1 >> 16u32).to_u8(), (c.w1 >> 8u32).to_u8(), c.w1.to_u8(),
-        (c.w2 >> 24u32).to_u8(), (c.w2 >> 16u32).to_u8(), (c.w2 >> 8u32).to_u8(), c.w2.to_u8(),
-        (c.w3 >> 24u32).to_u8(), (c.w3 >> 16u32).to_u8(), (c.w3 >> 8u32).to_u8(), c.w3.to_u8(),
+    // Operate directly on U128 little-endian lane bytes. Within each 4-byte word the
+    // byte index permutation P(t) = t ^ 3 reverses the word to SPU big-endian order.
+    let av = u128_le_bytes_simd(a)
+    let bv = u128_le_bytes_simd(b)
+    let cv = u128_le_bytes_simd(c)
+    let perm = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     ])
-    let av = std.simd.u8x16.from_array([
-        (a.w0 >> 24u32).to_u8(), (a.w0 >> 16u32).to_u8(), (a.w0 >> 8u32).to_u8(), a.w0.to_u8(),
-        (a.w1 >> 24u32).to_u8(), (a.w1 >> 16u32).to_u8(), (a.w1 >> 8u32).to_u8(), a.w1.to_u8(),
-        (a.w2 >> 24u32).to_u8(), (a.w2 >> 16u32).to_u8(), (a.w2 >> 8u32).to_u8(), a.w2.to_u8(),
-        (a.w3 >> 24u32).to_u8(), (a.w3 >> 16u32).to_u8(), (a.w3 >> 8u32).to_u8(), a.w3.to_u8(),
-    ])
-    let bv = std.simd.u8x16.from_array([
-        (b.w0 >> 24u32).to_u8(), (b.w0 >> 16u32).to_u8(), (b.w0 >> 8u32).to_u8(), b.w0.to_u8(),
-        (b.w1 >> 24u32).to_u8(), (b.w1 >> 16u32).to_u8(), (b.w1 >> 8u32).to_u8(), b.w1.to_u8(),
-        (b.w2 >> 24u32).to_u8(), (b.w2 >> 16u32).to_u8(), (b.w2 >> 8u32).to_u8(), b.w2.to_u8(),
-        (b.w3 >> 24u32).to_u8(), (b.w3 >> 16u32).to_u8(), (b.w3 >> 8u32).to_u8(), b.w3.to_u8(),
-    ])
-    let idx_v = cv & std.simd.u8x16.splat(0x0Fu8)
+    let idx_v = std.simd.u8x16.swizzle(perm, cv & std.simd.u8x16.splat(0x0Fu8))
     let from_a = std.simd.u8x16.swizzle(av, idx_v)
     let from_b = std.simd.u8x16.swizzle(bv, idx_v)
     let z = std.simd.u8x16.splat(0u8)
     let picked = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0x10u8)) != z, from_b, from_a)
     let spec_idx = cv >> std.simd.u8x16.splat(5u8)
     let spec_val = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(SHUFB_SPEC_TBL), spec_idx)
-    let out = std.simd.u8x16.to_array(std.simd.u8x16.select((cv & std.simd.u8x16.splat(0x80u8)) != z, spec_val, picked))
-    ps3_core.U128 {
-        w0: (out[0].to_u32() << 24u32) | (out[1].to_u32() << 16u32) | (out[2].to_u32() << 8u32) | out[3].to_u32(),
-        w1: (out[4].to_u32() << 24u32) | (out[5].to_u32() << 16u32) | (out[6].to_u32() << 8u32) | out[7].to_u32(),
-        w2: (out[8].to_u32() << 24u32) | (out[9].to_u32() << 16u32) | (out[10].to_u32() << 8u32) | out[11].to_u32(),
-        w3: (out[12].to_u32() << 24u32) | (out[13].to_u32() << 16u32) | (out[14].to_u32() << 8u32) | out[15].to_u32(),
-    }
+    let out = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0x80u8)) != z, spec_val, picked)
+    u128_from_le_bytes_simd(out)
 }
 
 @overflow(wrap)

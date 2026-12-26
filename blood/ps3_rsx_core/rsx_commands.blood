@@ -1344,10 +1344,6 @@ pub fn process_transform_constants_packet(mut state: RsxState, method: u32, coun
         return true
     }
 
-    let sw32_16 = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
     let sw32_32 = std.simd.u8x32.from_array([
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
         11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
@@ -1356,31 +1352,51 @@ pub fn process_transform_constants_packet(mut state: RsxState, method: u32, coun
     ])
     let sp = src_off + i0.to_u64() * 4u64
     let base_u = base.to_u64()
-    let dst = state.vertex_constants.items.slice_mut(0u64, RSX_MAX_VERTEX_CONSTANTS * 4u64)
 
-    let k: u32 = 0u32
-    let s_off = sp
-    let d_off = base_u
-    while k + 8u32 <= n {
-        let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s_off), sw32_32))
-        std.simd.f32x8.store_slice(std.simd.f32x8.load(b, 0u64), mut dst, d_off)
-        s_off = s_off + 32u64
-        d_off = d_off + 8u64
-        k = k + 8u32
-    }
-    while k + 4u32 <= n {
-        let b = std.simd.u8x16.to_array(swizzle_be_u32x4(src_be, s_off, sw32_16))
-        std.simd.f32x4.store_slice(std.simd.f32x4.load(b, 0u64), mut dst, d_off)
-        s_off = s_off + 16u64
-        d_off = d_off + 4u64
-        k = k + 4u32
-    }
-    while k < n {
-        let raw = ps3_core.read_be_u32(src_be, s_off)
-        dst[d_off] = std.f32.from_bits(raw)
-        s_off = s_off + 4u64
-        d_off = d_off + 1u64
-        k = k + 1u32
+    if n == 32u32 {
+        // Common 8-constant (128B) upload: fixed-size sub-slices let the compiler
+        // drop the per-vector bounds checks from the unrolled SIMD body.
+        let src = src_be[sp..sp + 128u64]
+        let dst = state.vertex_constants.items.slice_mut(base_u, base_u + 32u64)
+        let b0 = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, 0u64), sw32_32))
+        let b1 = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, 32u64), sw32_32))
+        let b2 = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, 64u64), sw32_32))
+        let b3 = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src, 96u64), sw32_32))
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(b0, 0u64), mut dst, 0u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(b1, 0u64), mut dst, 8u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(b2, 0u64), mut dst, 16u64)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load(b3, 0u64), mut dst, 24u64)
+    } else {
+        let sw32_16 = std.simd.u8x16.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let dst = state.vertex_constants.items.slice_mut(0u64, RSX_MAX_VERTEX_CONSTANTS * 4u64)
+
+        let k: u32 = 0u32
+        let s_off = sp
+        let d_off = base_u
+        while k + 8u32 <= n {
+            let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s_off), sw32_32))
+            std.simd.f32x8.store_slice(std.simd.f32x8.load(b, 0u64), mut dst, d_off)
+            s_off = s_off + 32u64
+            d_off = d_off + 8u64
+            k = k + 8u32
+        }
+        while k + 4u32 <= n {
+            let b = std.simd.u8x16.to_array(swizzle_be_u32x4(src_be, s_off, sw32_16))
+            std.simd.f32x4.store_slice(std.simd.f32x4.load(b, 0u64), mut dst, d_off)
+            s_off = s_off + 16u64
+            d_off = d_off + 4u64
+            k = k + 4u32
+        }
+        while k < n {
+            let raw = ps3_core.read_be_u32(src_be, s_off)
+            dst[d_off] = std.f32.from_bits(raw)
+            s_off = s_off + 4u64
+            d_off = d_off + 1u64
+            k = k + 1u32
+        }
     }
 
     let s0 = base >> 2u32

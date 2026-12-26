@@ -49,12 +49,44 @@ const uiov_trainer_api* volatile g_uiov_trainer = 0;
 
 typedef struct { float x, y, u, v, r, g, b, a; } UVert;
 typedef struct { unsigned code; short x, y, w, h, xo, yo, adv, pad; } UGlyph;
+typedef struct { float u0, v0, u1, v1; } UGlyphUV;
+
+#if defined(__clang__) || defined(__GNUC__)
+#define UIOV_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define UIOV_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define UIOV_LIKELY(x)   (x)
+#define UIOV_UNLIKELY(x) (x)
+#endif
 
 /* ---------------- font asset ---------------- */
 static int      s_font_state;            /* 0 untried, 1 ok, -1 failed */
 static unsigned s_aw, s_ah, s_nt, s_tline, s_ni, s_iline, s_wx, s_wy;
-static UGlyph*  s_gl;                    /* s_nt text glyphs then s_ni icon glyphs */
+static UGlyph*   s_gl;                   /* s_nt text glyphs then s_ni icon glyphs */
+static UGlyphUV* s_gl_uv;                /* precomputed normalized UVs (exact for 1024x1024) */
+static unsigned short s_ascii_idx[128];  /* O(1) ASCII glyph index; 0xFFFF = missing */
+static unsigned short* s_t_ht;           /* open-addressing hash for non-ASCII text glyphs (idx+1) */
+static unsigned short* s_i_ht;           /* open-addressing hash for icon glyphs (idx+1) */
+static unsigned s_t_mask, s_i_mask;
+static const UGlyph*   s_space_gl;
+static const UGlyphUV* s_space_uv;
+static float    s_white_u, s_white_v;
 static unsigned char* s_pix;             /* RGBA8 atlas (freed after upload) */
+
+static unsigned uiov_pow2_cap(unsigned count)
+{
+    unsigned cap = 16u;
+    while (cap < count * 2u) cap <<= 1;
+    return cap;
+}
+
+static void uiov_font_tables_free(void)
+{
+    free(s_gl); free(s_gl_uv); free(s_t_ht); free(s_i_ht); free(s_pix);
+    s_gl = NULL; s_gl_uv = NULL; s_t_ht = NULL; s_i_ht = NULL; s_pix = NULL;
+    s_space_gl = NULL; s_space_uv = NULL;
+    s_t_mask = s_i_mask = 0;
+}
 
 static int font_try(const char* path)
 {
@@ -64,17 +96,52 @@ static int font_try(const char* path)
     if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "IFUIFNT1", 8) || fread(h, 4, 8, f) != 8) { fclose(f); return 0; }
     s_aw = h[0]; s_ah = h[1]; s_nt = h[2]; s_tline = h[3]; s_ni = h[4]; s_iline = h[5]; s_wx = h[6]; s_wy = h[7];
     if (s_aw != 1024 || s_ah != 1024 || !s_nt || s_nt + s_ni > 4096) { fclose(f); return 0; }
-    s_gl = (UGlyph*)calloc(s_nt + s_ni, sizeof(UGlyph));
+    const unsigned total = s_nt + s_ni;
+    const unsigned t_cap = uiov_pow2_cap(s_nt);
+    const unsigned i_cap = uiov_pow2_cap(s_ni ? s_ni : 1u);
+    s_gl = (UGlyph*)calloc(total, sizeof(UGlyph));
+    s_gl_uv = (UGlyphUV*)malloc((size_t)total * sizeof(UGlyphUV));
+    s_t_ht = (unsigned short*)calloc(t_cap, sizeof(unsigned short));
+    s_i_ht = (unsigned short*)calloc(i_cap, sizeof(unsigned short));
     s_pix = (unsigned char*)malloc((size_t)s_aw * s_ah * 4);
-    int ok = s_gl && s_pix;
-    for (unsigned i = 0; ok && i < s_nt + s_ni; i++) {
+    int ok = s_gl && s_gl_uv && s_t_ht && s_i_ht && s_pix;
+    for (unsigned i = 0; ok && i < total; i++) {
         unsigned char r[20];
         if (fread(r, 1, 20, f) != 20) { ok = 0; break; }
         memcpy(&s_gl[i].code, r, 4); memcpy(&s_gl[i].x, r + 4, 16);
     }
     if (ok && fread(s_pix, 1, (size_t)s_aw * s_ah * 4, f) != (size_t)s_aw * s_ah * 4) ok = 0;
     fclose(f);
-    if (!ok) { free(s_gl); free(s_pix); s_gl = NULL; s_pix = NULL; return 0; }
+    if (!ok) { uiov_font_tables_free(); return 0; }
+    /* Build O(1) ASCII LUT, non-ASCII/icon open-addressing tables, and exact UVs. */
+    const float inv_aw = 1.0f / (float)s_aw, inv_ah = 1.0f / (float)s_ah;
+    s_white_u = (s_wx + 0.5f) * inv_aw;
+    s_white_v = (s_wy + 0.5f) * inv_ah;
+    for (unsigned i = 0; i < 128u; i++) s_ascii_idx[i] = 0xFFFFu;
+    s_t_mask = t_cap - 1u;
+    s_i_mask = i_cap - 1u;
+    s_space_gl = NULL; s_space_uv = NULL;
+    for (unsigned i = 0; i < total; i++) {
+        const UGlyph* g = &s_gl[i];
+        s_gl_uv[i].u0 = (float)g->x * inv_aw;
+        s_gl_uv[i].v0 = (float)g->y * inv_ah;
+        s_gl_uv[i].u1 = (float)(g->x + g->w) * inv_aw;
+        s_gl_uv[i].v1 = (float)(g->y + g->h) * inv_ah;
+        if (i < s_nt) {
+            if (g->code < 128u) {
+                if (s_ascii_idx[g->code] == 0xFFFFu) s_ascii_idx[g->code] = (unsigned short)i;
+            } else {
+                unsigned slot = (g->code * 0x9E3779B1u) & s_t_mask;
+                while (s_t_ht[slot]) slot = (slot + 1u) & s_t_mask;
+                s_t_ht[slot] = (unsigned short)(i + 1u);
+            }
+            if (g->code == ' ' && !s_space_gl) { s_space_gl = g; s_space_uv = &s_gl_uv[i]; }
+        } else {
+            unsigned slot = (g->code * 0x9E3779B1u) & s_i_mask;
+            while (s_i_ht[slot]) slot = (slot + 1u) & s_i_mask;
+            s_i_ht[slot] = (unsigned short)(i + 1u);
+        }
+    }
     fprintf(stderr, "[uiov] dialog font loaded: %s (%u text + %u icon glyphs)\n", path, s_nt, s_ni);
     return 1;
 }
@@ -98,11 +165,32 @@ static int font_load(void)
     return 0;
 }
 
-static const UGlyph* glyph(unsigned code, int icon)
+static inline int glyph_idx(unsigned code, int icon)
 {
-    unsigned a = icon ? s_nt : 0, b = icon ? s_nt + s_ni : s_nt;
-    for (unsigned i = a; i < b; i++) if (s_gl[i].code == code) return &s_gl[i];
-    return NULL;
+    if (UIOV_LIKELY(!icon)) {
+        if (UIOV_LIKELY(code < 128u)) {
+            const unsigned short idx = s_ascii_idx[code];
+            return idx != 0xFFFFu ? (int)idx : -1;
+        }
+        if (UIOV_UNLIKELY(!s_t_ht)) return -1;
+        unsigned slot = (code * 0x9E3779B1u) & s_t_mask;
+        for (unsigned p = 0; p <= s_t_mask; p++) {
+            const unsigned short e = s_t_ht[slot];
+            if (!e) return -1;
+            if (s_gl[e - 1u].code == code) return (int)(e - 1u);
+            slot = (slot + 1u) & s_t_mask;
+        }
+        return -1;
+    }
+    if (UIOV_UNLIKELY(!s_i_ht)) return -1;
+    unsigned slot = (code * 0x9E3779B1u) & s_i_mask;
+    for (unsigned p = 0; p <= s_i_mask; p++) {
+        const unsigned short e = s_i_ht[slot];
+        if (!e) return -1;
+        if (s_gl[e - 1u].code == code) return (int)(e - 1u);
+        slot = (slot + 1u) & s_i_mask;
+    }
+    return -1;
 }
 
 /* ---------------- dialog state ---------------- */
@@ -255,20 +343,21 @@ static float s_k, s_vw;                    /* backbuffer px per virtual px, virt
 static void quad_uv(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
                     const float c0[4], const float c1[4], int horiz)
 {
-    if (s_nv + 6 > UIOV_MAX_VERTS) return;
-    /* c0 at top/left, c1 at bottom/right */
+    if (UIOV_UNLIKELY(s_nv + 6 > UIOV_MAX_VERTS)) return;
+    /* c0 at top/left, c1 at bottom/right; write directly to vertex buffer without stack temp */
     const float* tl = c0; const float* tr = horiz ? c1 : c0; const float* bl = horiz ? c0 : c1; const float* br = c1;
-    UVert q[4] = {
-        { x0, y0, u0, v0, tl[0], tl[1], tl[2], tl[3] }, { x1, y0, u1, v0, tr[0], tr[1], tr[2], tr[3] },
-        { x0, y1, u0, v1, bl[0], bl[1], bl[2], bl[3] }, { x1, y1, u1, v1, br[0], br[1], br[2], br[3] } };
     UVert* o = s_v + s_nv;
-    o[0] = q[0]; o[1] = q[1]; o[2] = q[2]; o[3] = q[2]; o[4] = q[1]; o[5] = q[3];
+    o[0].x = x0; o[0].y = y0; o[0].u = u0; o[0].v = v0; o[0].r = tl[0]; o[0].g = tl[1]; o[0].b = tl[2]; o[0].a = tl[3];
+    o[1].x = x1; o[1].y = y0; o[1].u = u1; o[1].v = v0; o[1].r = tr[0]; o[1].g = tr[1]; o[1].b = tr[2]; o[1].a = tr[3];
+    o[2].x = x0; o[2].y = y1; o[2].u = u0; o[2].v = v1; o[2].r = bl[0]; o[2].g = bl[1]; o[2].b = bl[2]; o[2].a = bl[3];
+    o[3] = o[2];
+    o[4] = o[1];
+    o[5].x = x1; o[5].y = y1; o[5].u = u1; o[5].v = v1; o[5].r = br[0]; o[5].g = br[1]; o[5].b = br[2]; o[5].a = br[3];
     s_nv += 6;
 }
 static void rect(float x0, float y0, float x1, float y1, const float c0[4], const float c1[4], int horiz)
 {
-    float u = (s_wx + 0.5f) / s_aw, v = (s_wy + 0.5f) / s_ah;
-    quad_uv(x0, y0, x1, y1, u, v, u, v, c0, c1, horiz);
+    quad_uv(x0, y0, x1, y1, s_white_u, s_white_v, s_white_u, s_white_v, c0, c1, horiz);
 }
 static void rgba(float o[4], float r, float g, float b, float a) { o[0] = r; o[1] = g; o[2] = b; o[3] = a; }
 
@@ -290,30 +379,48 @@ static unsigned map_char(unsigned c)
 static float text_width(const char* s, int n, float size)
 {
     float w = 0; const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
-    while (p < e && *p) { unsigned c = map_char(utf8_next(&p)); const UGlyph* g = glyph(c, 0); if (!g) g = glyph(' ', 0); if (g) w += g->adv; }
+    while (p < e && *p) {
+        const unsigned char ch = *p;
+        int gi;
+        if (UIOV_LIKELY(ch < 0x80u)) {
+            p++;
+            gi = s_ascii_idx[ch] != 0xFFFFu ? (int)s_ascii_idx[ch] : -1;
+        } else {
+            gi = glyph_idx(map_char(utf8_next(&p)), 0);
+        }
+        const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
+        if (g) w += g->adv;
+    }
     return w * size / s_tline;
 }
 static void text_draw(const char* s, int n, float x, float y, float size, const float col[4])
 {
     float sc = size / s_tline, pen = x; const unsigned char* p = (const unsigned char*)s; const unsigned char* e = p + n;
     while (p < e && *p) {
-        unsigned c = map_char(utf8_next(&p)); const UGlyph* g = glyph(c, 0);
-        if (!g) g = glyph(' ', 0);
+        const unsigned char ch = *p;
+        int gi;
+        if (UIOV_LIKELY(ch < 0x80u)) {
+            p++;
+            gi = s_ascii_idx[ch] != 0xFFFFu ? (int)s_ascii_idx[ch] : -1;
+        } else {
+            gi = glyph_idx(map_char(utf8_next(&p)), 0);
+        }
+        const UGlyph* g = gi >= 0 ? &s_gl[gi] : s_space_gl;
         if (!g) continue;
         if (g->w > 2 && g->h > 2) {
+            const UGlyphUV* uv = gi >= 0 ? &s_gl_uv[gi] : s_space_uv;
             float x0 = pen + g->xo * sc, y0 = y + g->yo * sc;
-            quad_uv(x0, y0, x0 + g->w * sc, y0 + g->h * sc,
-                    (float)g->x / s_aw, (float)g->y / s_ah, (float)(g->x + g->w) / s_aw, (float)(g->y + g->h) / s_ah, col, col, 0);
+            quad_uv(x0, y0, x0 + g->w * sc, y0 + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, col, col, 0);
         }
         pen += g->adv * sc;
     }
 }
 static float icon_draw(unsigned code, float x, float y, float size, float alpha)
 {
-    const UGlyph* g = glyph(code, 1); if (!g) return 0;
+    const int gi = glyph_idx(code, 1); if (gi < 0) return 0;
+    const UGlyph* g = &s_gl[gi]; const UGlyphUV* uv = &s_gl_uv[gi];
     float sc = size / s_iline, c[4]; rgba(c, 1, 1, 1, alpha);
-    quad_uv(x, y, x + g->w * sc, y + g->h * sc, (float)g->x / s_aw, (float)g->y / s_ah,
-            (float)(g->x + g->w) / s_aw, (float)(g->y + g->h) / s_ah, c, c, 0);
+    quad_uv(x, y, x + g->w * sc, y + g->h * sc, uv->u0, uv->v0, uv->u1, uv->v1, c, c, 0);
     return g->adv * sc;
 }
 
@@ -841,12 +948,14 @@ confirm:
         const char* q = "Quit the game? Unsaved progress will be lost.";
         text_draw(q, (int)strlen(q), cx - text_width(q, (int)strlen(q), 28.0f) * 0.5f, by0 + 26.0f, 28.0f, wt);
         const char* yn[2] = { "Quit", "Cancel" };
+        const int yn_len[2] = { 4, 6 };
+        const float yn_w[2] = { text_width(yn[0], yn_len[0], 28.0f), text_width(yn[1], yn_len[1], 28.0f) };
         for (int i = 0; i < 2; i++) {
-            float bx = cx + (i ? 60.0f : -60.0f - text_width(yn[0], 4, 28.0f));
+            float bx = cx + (i ? 60.0f : -60.0f - yn_w[0]);
             const float* cc = (i == s_menu_csel) ? wt : gr;
-            text_draw(yn[i], (int)strlen(yn[i]), bx, by1 - 62.0f, 28.0f, cc);
-            s_cbtn[i][0] = bx - 16; s_cbtn[i][1] = by1 - 70.0f; s_cbtn[i][2] = bx + text_width(yn[i], (int)strlen(yn[i]), 28.0f) + 16; s_cbtn[i][3] = by1 - 18.0f;
-            if (i == s_menu_csel) rect(bx - 10, by1 - 26.0f, bx + text_width(yn[i], (int)strlen(yn[i]), 28.0f) + 10, by1 - 24.0f, bl, bl, 0);
+            text_draw(yn[i], yn_len[i], bx, by1 - 62.0f, 28.0f, cc);
+            s_cbtn[i][0] = bx - 16; s_cbtn[i][1] = by1 - 70.0f; s_cbtn[i][2] = bx + yn_w[i] + 16; s_cbtn[i][3] = by1 - 18.0f;
+            if (i == s_menu_csel) rect(bx - 10, by1 - 26.0f, bx + yn_w[i] + 10, by1 - 24.0f, bl, bl, 0);
         }
     }
 }
@@ -1032,21 +1141,41 @@ static void fps_tick(void)
 static void fps_build(void)
 {
     if (!g_uiov_show_fps) return;
-    char t[32]; snprintf(t, sizeof t, "%.0f FPS", s_fps_val);
-    const float sz = 26.0f, w = text_width(t, (int)strlen(t), sz);
+    static double c_fps_val = -1.0;
+    static char   c_fps_txt[32];
+    static int    c_fps_len = 0;
+    static float  c_fps_w = 0.0f;
+    static char   c_badge_txt[64];
+    static int    c_badge_len = 0;
+    static float  c_badge_w = 0.0f;
+    const float sz = 26.0f;
+    if (UIOV_UNLIKELY(s_fps_val != c_fps_val)) {
+        c_fps_val = s_fps_val;
+        c_fps_len = snprintf(c_fps_txt, sizeof c_fps_txt, "%.0f FPS", s_fps_val);
+        if (c_fps_len < 0) c_fps_len = 0;
+        if (c_fps_len >= (int)sizeof c_fps_txt) c_fps_len = (int)sizeof c_fps_txt - 1;
+        c_fps_w = text_width(c_fps_txt, c_fps_len, sz);
+    }
     float bg[4], fg[4];
-    rgba(bg, 0, 0, 0, 0.58f); rect(16.0f, 16.0f, 16.0f + w + 24.0f, 16.0f + 40.0f, bg, bg, 0);
+    rgba(bg, 0, 0, 0, 0.58f); rect(16.0f, 16.0f, 16.0f + c_fps_w + 24.0f, 16.0f + 40.0f, bg, bg, 0);
     if (s_fps_val >= 58.0) rgba(fg, 0.55f, 1.0f, 0.55f, 1); else if (s_fps_val >= 45.0) rgba(fg, 1.0f, 0.9f, 0.4f, 1); else rgba(fg, 1.0f, 0.5f, 0.45f, 1);
-    text_draw(t, (int)strlen(t), 28.0f, 16.0f + 20.0f - sz * 0.62f, sz, fg);
+    text_draw(c_fps_txt, c_fps_len, 28.0f, 16.0f + 20.0f - sz * 0.62f, sz, fg);
 
     char b[64];
     if (blood_hybrid_hud_badge(b, sizeof b)) {
-        const float bsz = 18.0f, bw = text_width(b, (int)strlen(b), bsz);
-        const float bx0 = 16.0f + w + 32.0f;
+        const float bsz = 18.0f;
+        if (UIOV_UNLIKELY(strcmp(b, c_badge_txt) != 0)) {
+            c_badge_len = (int)strlen(b);
+            if (c_badge_len >= (int)sizeof c_badge_txt) c_badge_len = (int)sizeof c_badge_txt - 1;
+            memcpy(c_badge_txt, b, (size_t)c_badge_len);
+            c_badge_txt[c_badge_len] = '\0';
+            c_badge_w = text_width(c_badge_txt, c_badge_len, bsz);
+        }
+        const float bx0 = 16.0f + c_fps_w + 32.0f;
         float bfg[4];
         rgba(bfg, 0.36f, 0.80f, 1.0f, 0.96f);
-        rect(bx0, 16.0f, bx0 + bw + 20.0f, 16.0f + 40.0f, bg, bg, 0);
-        text_draw(b, (int)strlen(b), bx0 + 10.0f, 16.0f + 20.0f - bsz * 0.62f, bsz, bfg);
+        rect(bx0, 16.0f, bx0 + c_badge_w + 20.0f, 16.0f + 40.0f, bg, bg, 0);
+        text_draw(c_badge_txt, c_badge_len, bx0 + 10.0f, 16.0f + 20.0f - bsz * 0.62f, bsz, bfg);
     }
 }
 static void uiov_draw_list(ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv, unsigned bbw, unsigned bbh);

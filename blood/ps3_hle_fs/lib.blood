@@ -350,12 +350,33 @@ priv fn starts_with_bytes(s: str, prefix: str) -> bool {
     true
 }
 
-priv fn vec_clone_bytes(src: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(src.len())
-    for i in 0u64..src.len() {
-        out.push(src[i])
+priv fn str_contains_ci(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let n: [u8] = needle
+    if n.len() == 0u64 { return true }
+    if n.len() > h.len() { return false }
+    let limit = h.len() - n.len()
+    let first = ascii_lower_byte(n[0])
+    for i in 0u64..=limit {
+        if ascii_lower_byte(h[i]) != first {
+            continue
+        }
+        let matched = true
+        for j in 1u64..n.len() {
+            if ascii_lower_byte(h[i + j]) != ascii_lower_byte(n[j]) {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
     }
-    out
+    false
+}
+
+priv fn vec_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src)
+    out.into_vec()
 }
 
 priv fn str_slice(s: str, from: u64, to: u64) -> str {
@@ -363,9 +384,5 @@ priv fn str_slice(s: str, from: u64, to: u64) -> str {
     let start = if from > raw.len() { raw.len() } else { from }
     let end = if to > raw.len() { raw.len() } else { to }
     if end <= start { return "" }
-    let out = std.bytes.Bytes.with_capacity(end - start)
-    for i in start..end {
-        out.push_byte(raw[i])
-    }
-    out.into_str_lossy()
+    std.text.from_utf8_lossy(raw[start..end])
 }

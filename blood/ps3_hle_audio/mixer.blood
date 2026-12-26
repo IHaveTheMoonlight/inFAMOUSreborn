@@ -139,6 +139,54 @@ priv fn sanitize_clamp_f32x4(v: simd<f32, 4>, vzero: simd<f32, 4>, vlo: simd<f32
     (clamped, std.u32.popcount(mask).to_u64())
 }
 
+@inline
+@overflow(wrap)
+priv fn sanitize_clamp_f32x4_fast(v: simd<f32, 4>, vzero: simd<f32, 4>, vlo: simd<f32, 4>, vhi: simd<f32, 4>) -> (simd<f32, 4>, u32) {
+    let vdiff = std.simd.f32x4.sub(v, v)
+    let clean = std.simd.f32x4.select(vdiff == vzero, v, vzero)
+    let clamped = std.simd.f32x4.min(std.simd.f32x4.max(clean, vlo), vhi)
+    let mask = std.simd.boolx4.bitmask(clamped != clean)
+    (clamped, std.u32.popcount(mask))
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_load_f32x4_be(chunk: [u8], at: u64) -> simd<f32, 4> {
+    let bswap4 = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8,
+        7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8,
+        15u8, 14u8, 13u8, 12u8,
+    ])
+    let raw = std.simd.u8x16.load_slice(chunk, at)
+    let sw = std.simd.u8x16.swizzle(raw, bswap4)
+    let bytes = std.simd.u8x16.to_array(sw)
+    std.simd.f32x4.load(bytes, 0u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn simd_zero_f32_slice(mut buf: [f32]) {
+    let n = buf.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let end8 = n & 0xFFFFFFFFFFFFFFF8u64
+    let i: u64 = 0u64
+    while i < end8 {
+        std.simd.f32x4.store_slice(vzero, mut buf, i)
+        std.simd.f32x4.store_slice(vzero, mut buf, i + 4u64)
+        i = i + 8u64
+    }
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    while i < end4 {
+        std.simd.f32x4.store_slice(vzero, mut buf, i)
+        i = i + 4u64
+    }
+    while i < n {
+        buf[i] = 0.0f32
+        i = i + 1u64
+    }
+}
+
 // Accumulate `acc[i] = fma(src[i], gain, acc[i])` 4 floats per iteration, zero allocations.
 @overflow(wrap)
 pub fn mix_add_scaled_f32x4(mut acc: [f32], src: [f32], gain: f32) {
@@ -146,14 +194,26 @@ pub fn mix_add_scaled_f32x4(mut acc: [f32], src: [f32], gain: f32) {
     if n == 0u64 || gain == 0.0f32 {
         return
     }
-    let vg = std.simd.f32x4.splat(gain)
     let end4 = n & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
+    if gain == 1.0f32 {
+        while i < end4 {
+            let va = std.simd.f32x4.load_slice(acc, i)
+            let vs = std.simd.f32x4.load_slice(src, i)
+            std.simd.f32x4.store_slice(std.simd.f32x4.add(va, vs), mut acc, i)
+            i = i + 4u64
+        }
+        while i < n {
+            acc[i] = acc[i] + src[i]
+            i = i + 1u64
+        }
+        return
+    }
+    let vg = std.simd.f32x4.splat(gain)
     while i < end4 {
         let va = std.simd.f32x4.load_slice(acc, i)
         let vs = std.simd.f32x4.load_slice(src, i)
-        let vr = std.simd.f32x4.fma(vs, vg, va)
-        std.simd.f32x4.store_slice(vr, mut acc, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, vg, va), mut acc, i)
         i = i + 4u64
     }
     while i < n {
@@ -176,9 +236,13 @@ pub fn apply_gain_clamp_f32x4(mut dst: [f32], src: [f32], gain: f32) -> u64 {
     while i < end4 {
         let vs = std.simd.f32x4.load_slice(src, i)
         let scaled = std.simd.f32x4.mul(vs, vg)
-        let (clamped, cnt) = sanitize_clamp_f32x4(scaled, vzero, vlo, vhi)
-        std.simd.f32x4.store_slice(clamped, mut dst, i)
-        clipped = clipped + cnt
+        if std.simd.boolx4.bitmask((scaled >= vlo) & (scaled <= vhi)) == 15u32 {
+            std.simd.f32x4.store_slice(scaled, mut dst, i)
+        } else {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(scaled, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut dst, i)
+            clipped = clipped + cnt.to_u64()
+        }
         i = i + 4u64
     }
     while i < n {
@@ -204,9 +268,12 @@ pub fn clamp_hard_f32x4(mut buf: [f32]) -> u64 {
     let i: u64 = 0u64
     while i < end4 {
         let v = std.simd.f32x4.load_slice(buf, i)
-        let (clamped, cnt) = sanitize_clamp_f32x4(v, vzero, vlo, vhi)
-        std.simd.f32x4.store_slice(clamped, mut buf, i)
-        clipped = clipped + cnt
+        // Fast path: finite and in [-1.0, 1.0] (NaN/Inf fail both comparisons -> slow path).
+        if std.simd.boolx4.bitmask((v >= vlo) & (v <= vhi)) != 15u32 {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(v, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut buf, i)
+            clipped = clipped + cnt.to_u64()
+        }
         i = i + 4u64
     }
     while i < n {
@@ -218,6 +285,44 @@ pub fn clamp_hard_f32x4(mut buf: [f32]) -> u64 {
         i = i + 1u64
     }
     clipped
+}
+
+// Hard-clamp `buf` in-place to [-1.0, 1.0] (non-finite -> 0.0), returning (clipped_count, any_nonzero).
+@overflow(wrap)
+priv fn clamp_hard_track_nonzero_f32x4(mut buf: [f32]) -> (u64, bool) {
+    let n = buf.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let clipped: u64 = 0u64
+    let nz_bits: u32 = 0u32
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let v = std.simd.f32x4.load_slice(buf, i)
+        let c = v
+        if std.simd.boolx4.bitmask((v >= vlo) & (v <= vhi)) != 15u32 {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(v, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut buf, i)
+            clipped = clipped + cnt.to_u64()
+            c = clamped
+        }
+        nz_bits = nz_bits | std.simd.boolx4.bitmask(c != vzero)
+        i = i + 4u64
+    }
+    let nonzero = nz_bits != 0u32
+    while i < n {
+        let (c, did_clip) = apply_clip(buf[i], .HardClamp)
+        buf[i] = c
+        if did_clip {
+            clipped = clipped + 1u64
+        }
+        if c != 0.0f32 {
+            nonzero = true
+        }
+        i = i + 1u64
+    }
+    (clipped, nonzero)
 }
 
 // Apply a click-free linear stereo gain ramp `start_gain -> end_gain` across `dst.len() / 2` frames.
@@ -335,8 +440,252 @@ pub fn downmix_8ch_block_f32x4(
     }
 }
 
+@overflow(wrap)
+priv fn mix_2port_f32x4(mut out: [f32], p0: [f32], g0: f32, p1: [f32], g1: f32) -> u64 {
+    let n = out.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vg0 = std.simd.f32x4.splat(g0)
+    let vg1 = std.simd.f32x4.splat(g1)
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p1, i), vg1, std.simd.f32x4.mul(std.simd.f32x4.load_slice(p0, i), vg0))
+        if std.simd.boolx4.bitmask((acc >= vlo) & (acc <= vhi)) == 15u32 {
+            std.simd.f32x4.store_slice(acc, mut out, i)
+        } else {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(acc, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut out, i)
+            clipped = clipped + cnt.to_u64()
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        let s = std.f32.fma(p1[i], g1, p0[i] * g0)
+        let (c, did_clip) = apply_clip(s, .HardClamp)
+        out[i] = c
+        if did_clip { clipped = clipped + 1u64 }
+        i = i + 1u64
+    }
+    clipped
+}
+
+@overflow(wrap)
+priv fn mix_4port_f32x4(
+    mut out: [f32],
+    p0: [f32], g0: f32,
+    p1: [f32], g1: f32,
+    p2: [f32], g2: f32,
+    p3: [f32], g3: f32,
+) -> u64 {
+    let n = out.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vg0 = std.simd.f32x4.splat(g0)
+    let vg1 = std.simd.f32x4.splat(g1)
+    let vg2 = std.simd.f32x4.splat(g2)
+    let vg3 = std.simd.f32x4.splat(g3)
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let acc = std.simd.f32x4.mul(std.simd.f32x4.load_slice(p0, i), vg0)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p1, i), vg1, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p2, i), vg2, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p3, i), vg3, acc)
+        if std.simd.boolx4.bitmask((acc >= vlo) & (acc <= vhi)) == 15u32 {
+            std.simd.f32x4.store_slice(acc, mut out, i)
+        } else {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(acc, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut out, i)
+            clipped = clipped + cnt.to_u64()
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        let s = std.f32.fma(p3[i], g3, std.f32.fma(p2[i], g2, std.f32.fma(p1[i], g1, p0[i] * g0)))
+        let (c, did_clip) = apply_clip(s, .HardClamp)
+        out[i] = c
+        if did_clip { clipped = clipped + 1u64 }
+        i = i + 1u64
+    }
+    clipped
+}
+
+@overflow(wrap)
+priv fn mix_6port_f32x4(
+    mut out: [f32],
+    p0: [f32], g0: f32,
+    p1: [f32], g1: f32,
+    p2: [f32], g2: f32,
+    p3: [f32], g3: f32,
+    p4: [f32], g4: f32,
+    p5: [f32], g5: f32,
+) -> u64 {
+    let n = out.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vg0 = std.simd.f32x4.splat(g0)
+    let vg1 = std.simd.f32x4.splat(g1)
+    let vg2 = std.simd.f32x4.splat(g2)
+    let vg3 = std.simd.f32x4.splat(g3)
+    let vg4 = std.simd.f32x4.splat(g4)
+    let vg5 = std.simd.f32x4.splat(g5)
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let acc = std.simd.f32x4.mul(std.simd.f32x4.load_slice(p0, i), vg0)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p1, i), vg1, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p2, i), vg2, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p3, i), vg3, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p4, i), vg4, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p5, i), vg5, acc)
+        if std.simd.boolx4.bitmask((acc >= vlo) & (acc <= vhi)) == 15u32 {
+            std.simd.f32x4.store_slice(acc, mut out, i)
+        } else {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(acc, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut out, i)
+            clipped = clipped + cnt.to_u64()
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        let s = std.f32.fma(p5[i], g5, std.f32.fma(p4[i], g4, std.f32.fma(p3[i], g3, std.f32.fma(p2[i], g2, std.f32.fma(p1[i], g1, p0[i] * g0)))))
+        let (c, did_clip) = apply_clip(s, .HardClamp)
+        out[i] = c
+        if did_clip { clipped = clipped + 1u64 }
+        i = i + 1u64
+    }
+    clipped
+}
+
+@overflow(wrap)
+priv fn mix_8port_all_f32x4(
+    mut out: [f32],
+    p0: [f32], g0: f32,
+    p1: [f32], g1: f32,
+    p2: [f32], g2: f32,
+    p3: [f32], g3: f32,
+    p4: [f32], g4: f32,
+    p5: [f32], g5: f32,
+    p6: [f32], g6: f32,
+    p7: [f32], g7: f32,
+) -> u64 {
+    let n = out.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vg0 = std.simd.f32x4.splat(g0)
+    let vg1 = std.simd.f32x4.splat(g1)
+    let vg2 = std.simd.f32x4.splat(g2)
+    let vg3 = std.simd.f32x4.splat(g3)
+    let vg4 = std.simd.f32x4.splat(g4)
+    let vg5 = std.simd.f32x4.splat(g5)
+    let vg6 = std.simd.f32x4.splat(g6)
+    let vg7 = std.simd.f32x4.splat(g7)
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let acc = std.simd.f32x4.mul(std.simd.f32x4.load_slice(p0, i), vg0)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p1, i), vg1, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p2, i), vg2, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p3, i), vg3, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p4, i), vg4, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p5, i), vg5, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p6, i), vg6, acc)
+        acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p7, i), vg7, acc)
+        if std.simd.boolx4.bitmask((acc >= vlo) & (acc <= vhi)) == 15u32 {
+            std.simd.f32x4.store_slice(acc, mut out, i)
+        } else {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(acc, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut out, i)
+            clipped = clipped + cnt.to_u64()
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        let s = std.f32.fma(p7[i], g7, std.f32.fma(p6[i], g6, std.f32.fma(p5[i], g5, std.f32.fma(p4[i], g4, std.f32.fma(p3[i], g3, std.f32.fma(p2[i], g2, std.f32.fma(p1[i], g1, p0[i] * g0)))))))
+        let (c, did_clip) = apply_clip(s, .HardClamp)
+        out[i] = c
+        if did_clip { clipped = clipped + 1u64 }
+        i = i + 1u64
+    }
+    clipped
+}
+
+@overflow(wrap)
+priv fn mix_8port_masked_f32x4(
+    mut out: [f32],
+    p0: [f32], g0: f32, a0: bool,
+    p1: [f32], g1: f32, a1: bool,
+    p2: [f32], g2: f32, a2: bool,
+    p3: [f32], g3: f32, a3: bool,
+    p4: [f32], g4: f32, a4: bool,
+    p5: [f32], g5: f32, a5: bool,
+    p6: [f32], g6: f32, a6: bool,
+    p7: [f32], g7: f32, a7: bool,
+) -> u64 {
+    let n = out.len()
+    let vzero = std.simd.f32x4.splat(0.0f32)
+    let vlo = std.simd.f32x4.splat(-1.0f32)
+    let vhi = std.simd.f32x4.splat(1.0f32)
+    let vg0 = std.simd.f32x4.splat(g0)
+    let vg1 = std.simd.f32x4.splat(g1)
+    let vg2 = std.simd.f32x4.splat(g2)
+    let vg3 = std.simd.f32x4.splat(g3)
+    let vg4 = std.simd.f32x4.splat(g4)
+    let vg5 = std.simd.f32x4.splat(g5)
+    let vg6 = std.simd.f32x4.splat(g6)
+    let vg7 = std.simd.f32x4.splat(g7)
+    let clipped: u64 = 0u64
+    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
+    let i: u64 = 0u64
+    while i < end4 {
+        let acc = vzero
+        if a0 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p0, i), vg0, acc) }
+        if a1 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p1, i), vg1, acc) }
+        if a2 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p2, i), vg2, acc) }
+        if a3 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p3, i), vg3, acc) }
+        if a4 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p4, i), vg4, acc) }
+        if a5 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p5, i), vg5, acc) }
+        if a6 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p6, i), vg6, acc) }
+        if a7 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p7, i), vg7, acc) }
+        if std.simd.boolx4.bitmask((acc >= vlo) & (acc <= vhi)) == 15u32 {
+            std.simd.f32x4.store_slice(acc, mut out, i)
+        } else {
+            let (clamped, cnt) = sanitize_clamp_f32x4_fast(acc, vzero, vlo, vhi)
+            std.simd.f32x4.store_slice(clamped, mut out, i)
+            clipped = clipped + cnt.to_u64()
+        }
+        i = i + 4u64
+    }
+    while i < n {
+        let s: f32 = 0.0f32
+        if a0 { s = std.f32.fma(p0[i], g0, s) }
+        if a1 { s = std.f32.fma(p1[i], g1, s) }
+        if a2 { s = std.f32.fma(p2[i], g2, s) }
+        if a3 { s = std.f32.fma(p3[i], g3, s) }
+        if a4 { s = std.f32.fma(p4[i], g4, s) }
+        if a5 { s = std.f32.fma(p5[i], g5, s) }
+        if a6 { s = std.f32.fma(p6[i], g6, s) }
+        if a7 { s = std.f32.fma(p7[i], g7, s) }
+        let (c, did_clip) = apply_clip(s, .HardClamp)
+        out[i] = c
+        if did_clip { clipped = clipped + 1u64 }
+        i = i + 1u64
+    }
+    clipped
+}
+
 // Single-pass 8-port SIMD mixer with FMA accumulation, non-finite sanitization, and [-1.0, 1.0] hard clamp.
 // Zero heap allocations. Returns count of clipped samples.
+// Contiguous active-port prefixes dispatch into focused helpers to keep live register pressure minimal.
 @overflow(wrap)
 pub fn mix_8port_block_f32x4(
     mut out: [f32],
@@ -353,10 +702,6 @@ pub fn mix_8port_block_f32x4(
     if n == 0u64 {
         return 0u64
     }
-    let vzero = std.simd.f32x4.splat(0.0f32)
-    let vlo = std.simd.f32x4.splat(-1.0f32)
-    let vhi = std.simd.f32x4.splat(1.0f32)
-
     let a0 = g0 != 0.0f32 && p0.len() >= n
     let a1 = g1 != 0.0f32 && p1.len() >= n
     let a2 = g2 != 0.0f32 && p2.len() >= n
@@ -366,51 +711,45 @@ pub fn mix_8port_block_f32x4(
     let a6 = g6 != 0.0f32 && p6.len() >= n
     let a7 = g7 != 0.0f32 && p7.len() >= n
 
-    let vg0 = std.simd.f32x4.splat(g0)
-    let vg1 = std.simd.f32x4.splat(g1)
-    let vg2 = std.simd.f32x4.splat(g2)
-    let vg3 = std.simd.f32x4.splat(g3)
-    let vg4 = std.simd.f32x4.splat(g4)
-    let vg5 = std.simd.f32x4.splat(g5)
-    let vg6 = std.simd.f32x4.splat(g6)
-    let vg7 = std.simd.f32x4.splat(g7)
+    let mask: u32 = (if a0 { 1u32 } else { 0u32 })
+        | (if a1 { 2u32 } else { 0u32 })
+        | (if a2 { 4u32 } else { 0u32 })
+        | (if a3 { 8u32 } else { 0u32 })
+        | (if a4 { 16u32 } else { 0u32 })
+        | (if a5 { 32u32 } else { 0u32 })
+        | (if a6 { 64u32 } else { 0u32 })
+        | (if a7 { 128u32 } else { 0u32 })
 
-    let clipped: u64 = 0u64
-    let end4 = n & 0xFFFFFFFFFFFFFFFCu64
-    let i: u64 = 0u64
-    while i < end4 {
-        let acc = vzero
-        if a0 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p0, i), vg0, acc) }
-        if a1 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p1, i), vg1, acc) }
-        if a2 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p2, i), vg2, acc) }
-        if a3 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p3, i), vg3, acc) }
-        if a4 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p4, i), vg4, acc) }
-        if a5 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p5, i), vg5, acc) }
-        if a6 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p6, i), vg6, acc) }
-        if a7 { acc = std.simd.f32x4.fma(std.simd.f32x4.load_slice(p7, i), vg7, acc) }
-        let (clamped, cnt) = sanitize_clamp_f32x4(acc, vzero, vlo, vhi)
-        std.simd.f32x4.store_slice(clamped, mut out, i)
-        clipped = clipped + cnt
-        i = i + 4u64
+    if mask == 0x3Fu32 {
+        return mix_6port_f32x4(mut out, p0, g0, p1, g1, p2, g2, p3, g3, p4, g4, p5, g5)
     }
-    while i < n {
-        let s: f32 = 0.0f32
-        if a0 { s = std.f32.fma(p0[i], g0, s) }
-        if a1 { s = std.f32.fma(p1[i], g1, s) }
-        if a2 { s = std.f32.fma(p2[i], g2, s) }
-        if a3 { s = std.f32.fma(p3[i], g3, s) }
-        if a4 { s = std.f32.fma(p4[i], g4, s) }
-        if a5 { s = std.f32.fma(p5[i], g5, s) }
-        if a6 { s = std.f32.fma(p6[i], g6, s) }
-        if a7 { s = std.f32.fma(p7[i], g7, s) }
-        let (c, did_clip) = apply_clip(s, .HardClamp)
-        out[i] = c
-        if did_clip {
-            clipped = clipped + 1u64
-        }
-        i = i + 1u64
+    if mask == 0xFFu32 {
+        return mix_8port_all_f32x4(mut out, p0, g0, p1, g1, p2, g2, p3, g3, p4, g4, p5, g5, p6, g6, p7, g7)
     }
-    clipped
+    if mask == 0x0Fu32 {
+        return mix_4port_f32x4(mut out, p0, g0, p1, g1, p2, g2, p3, g3)
+    }
+    if mask == 0x03u32 {
+        return mix_2port_f32x4(mut out, p0, g0, p1, g1)
+    }
+    if mask == 0x01u32 {
+        return apply_gain_clamp_f32x4(mut out, p0, g0)
+    }
+    if mask == 0u32 {
+        simd_zero_f32_slice(mut out)
+        return 0u64
+    }
+    mix_8port_masked_f32x4(
+        mut out,
+        p0, g0, a0,
+        p1, g1, a1,
+        p2, g2, a2,
+        p3, g3, a3,
+        p4, g4, a4,
+        p5, g5, a5,
+        p6, g6, a6,
+        p7, g7, a7,
+    )
 }
 
 @inline
@@ -423,6 +762,33 @@ pub fn block_consume_index(read_index: u64, n_block: u64, lag_blocks: u64) -> u6
 
 @overflow(wrap)
 pub fn guest_block_is_empty(vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64) -> bool {
+    let n_bytes = n_floats * 4u64
+    let off = (block_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if off + n_bytes <= ps3_vm.VM_CHUNK_SIZE {
+        let slot = vm.page_dir[(block_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if slot < 0i32 {
+            return true
+        }
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
+        let i: u64 = 0u64
+        let abs_mask = 0xFFFFFF7Fu32
+        while i < end4 {
+            let v = std.simd.u32x4.to_array(std.simd.u32x4.load(chunk, off + i * 4u64))
+            if ((v[0] | v[1] | v[2] | v[3]) & abs_mask) != 0u32 {
+                return false
+            }
+            i = i + 4u64
+        }
+        while i < n_floats {
+            let w = ps3_core.read_be_u32(chunk, off + i * 4u64)
+            if (w & 0x7FFFFFFFu32) != 0u32 {
+                return false
+            }
+            i = i + 1u64
+        }
+        return true
+    }
     let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end4 {
@@ -448,6 +814,32 @@ pub fn guest_block_is_empty(vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64) ->
 
 @overflow(wrap)
 pub fn guest_block_is_unwritten(vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64) -> bool {
+    let n_bytes = n_floats * 4u64
+    let off = (block_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if off + n_bytes <= ps3_vm.VM_CHUNK_SIZE {
+        let slot = vm.page_dir[(block_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if slot < 0i32 {
+            return false
+        }
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
+        let i: u64 = 0u64
+        let sentinel_le = 0x00000080u32
+        while i < end4 {
+            let v = std.simd.u32x4.to_array(std.simd.u32x4.load(chunk, off + i * 4u64))
+            if ((v[0] ^ sentinel_le) | (v[1] ^ sentinel_le) | (v[2] ^ sentinel_le) | (v[3] ^ sentinel_le)) != 0u32 {
+                return false
+            }
+            i = i + 4u64
+        }
+        while i < n_floats {
+            if ps3_core.read_be_u32(chunk, off + i * 4u64) != AUDIO_SENTINEL_NEG_ZERO_BITS {
+                return false
+            }
+            i = i + 1u64
+        }
+        return true
+    }
     let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end4 {
@@ -478,6 +870,43 @@ pub fn guest_block_is_unwritten(vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64
 @overflow(wrap)
 pub fn guest_block_clear(mut vm: ps3_vm.GuestVm, block_ea: u32, n_floats: u64, use_sentinel: bool) {
     let fill = if use_sentinel { AUDIO_SENTINEL_NEG_ZERO_BITS } else { 0u32 }
+    let n_bytes = n_floats * 4u64
+    let off = (block_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if off + n_bytes <= ps3_vm.VM_CHUNK_SIZE {
+        let slot = vm.ensure_chunk((block_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64())
+        let chunk = vm.chunks[slot].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+        let fill_le = if use_sentinel { 0x00000080u32 } else { 0u32 }
+        let vfill = std.simd.u32x4.splat(fill_le)
+        let end16 = n_floats & 0xFFFFFFFFFFFFFFF0u64
+        let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
+        let i: u64 = 0u64
+        while i < end16 {
+            let bo = off + i * 4u64
+            std.simd.u32x4.store(vfill, mut chunk, bo)
+            std.simd.u32x4.store(vfill, mut chunk, bo + 16u64)
+            std.simd.u32x4.store(vfill, mut chunk, bo + 32u64)
+            std.simd.u32x4.store(vfill, mut chunk, bo + 48u64)
+            i = i + 16u64
+        }
+        while i < end4 {
+            std.simd.u32x4.store(vfill, mut chunk, off + i * 4u64)
+            i = i + 4u64
+        }
+        while i < n_floats {
+            ps3_core.write_be_u32(mut chunk, off + i * 4u64, fill)
+            i = i + 1u64
+        }
+        if vm.reservation_valid && n_bytes > 0u64 {
+            let r_line = vm.reservation_addr & 0xFFFFFF80u32
+            let b_start = block_ea & 0xFFFFFF80u32
+            let b_end = (block_ea + n_bytes.to_u32() - 1u32) & 0xFFFFFF80u32
+            if r_line >= b_start && r_line <= b_end {
+                vm.reservation_valid = false
+                vm.reservation_epoch = vm.reservation_epoch + 1u64
+            }
+        }
+        return
+    }
     let end4 = n_floats & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
     while i < end4 {

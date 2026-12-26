@@ -388,11 +388,9 @@ pub fn CellFsRuntime.read_at_offset(rt: CellFsRuntime, fd: i32, offset: u64, nby
         }
         let avail = src.len() - offset
         let take = if nbytes < avail { nbytes } else { avail }
-        let out = Vec.with_capacity<u8>(take)
-        for i in 0u64..take {
-            out.push(src[offset + i])
-        }
-        return (ps3_core.CELL_OK, out)
+        let out = std.bytes.Bytes.with_capacity(take)
+        out.push_bytes(src[offset..offset + take])
+        return (ps3_core.CELL_OK, out.into_vec())
     }
     if nbytes == 0u64 {
         return (ps3_core.CELL_OK, [])

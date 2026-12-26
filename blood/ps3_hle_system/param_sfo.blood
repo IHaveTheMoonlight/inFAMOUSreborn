@@ -340,10 +340,9 @@ pub fn ParamSfo.decode(raw: [u8]) -> Result<ParamSfo, i32> {
         while key_end < raw.len() && raw[key_end] != 0u8 {
             key_end = key_end + 1u64
         }
-        let key_bytes = std.bytes.Bytes.with_capacity(key_end - key_abs)
-        for k in key_abs..key_end {
-            key_bytes.push_byte(raw[k])
-        }
+        let key_len = key_end - key_abs
+        let key_bytes = std.bytes.Bytes.with_capacity(key_len)
+        key_bytes.push_bytes(raw[key_abs..key_end])
         let key = key_bytes.into_str_lossy()
 
         let data_abs = data_table_off + data_rel
@@ -358,10 +357,9 @@ pub fn ParamSfo.decode(raw: [u8]) -> Result<ParamSfo, i32> {
         }
         let clamped_store = if store_len <= avail { store_len } else { avail }
         let clamped_len = if data_len.to_u64() <= clamped_store { data_len } else { clamped_store.to_u32() }
-        let data = Vec.with_capacity<u8>(clamped_store)
-        for d in 0u64..clamped_store {
-            data.push(raw[data_abs + d])
-        }
+        let data_buf = std.bytes.Bytes.with_capacity(clamped_store)
+        data_buf.push_bytes(raw[data_abs..data_abs + clamped_store])
+        let data = data_buf.into_vec()
         sfo.entries.push(SfoEntry {
             key,
             fmt,

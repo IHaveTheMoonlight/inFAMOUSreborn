@@ -528,6 +528,38 @@ def test_cpp_differential():
         '    { uint64_t ea = (ctx->gpr[30]) & ~0xFULL; memcpy(&ctx->vr[2], vm_base + (uint32_t)ea, 16); }\n'
         '    return;\n'
         '}\n',
+        # Wave 33 regression: live-for-spill eager entry load & post-uncond-sync reload + conditional must_wr callee
+        'void func_00010014(ppu_context* ctx) {\n'
+        '    if (ctx->gpr[5] & 1) goto loc_skip_init;\n'
+        '    ctx->gpr[9] = ctx->gpr[4] + 1;\n'
+        '    ctx->gpr[9] = ctx->gpr[9] + 2;\n'
+        '    ctx->gpr[9] = ctx->gpr[9] + 3;\n'
+        '    ctx->cr = (ctx->cr & ~0xFu) | 4u;\n'
+        'loc_skip_init:\n'
+        '    if (ctx->gpr[5] & 2) goto loc_done14;\n'
+        '    func_00010010(ctx);\n'
+        '    if (ctx->gpr[5] & 1) goto loc_done14;\n'
+        '    ctx->gpr[3] = 0x77;\n'
+        '    ctx->gpr[3] = ctx->gpr[3] + 1;\n'
+        '    ctx->gpr[3] = ctx->gpr[3] + 2;\n'
+        'loc_done14:\n'
+        '    return;\n'
+        '}\n'
+        'void func_00010015(ppu_context* ctx) {\n'
+        '    if (ctx->gpr[5] & 1) func_00010010(ctx);\n'
+        '    ctx->gpr[10] = ctx->gpr[3] + 5;\n'
+        '    ctx->gpr[10] = ctx->gpr[10] + 6;\n'
+        '    ctx->gpr[10] = ctx->gpr[10] + 7;\n'
+        '    return;\n'
+        '}\n'
+        'void func_00010016(ppu_context* ctx) {\n'
+        '    ctx->gpr[3] = ctx->gpr[4] + 0x100;\n'
+        '    ctx->gpr[3] = ctx->gpr[3] + 1;\n'
+        '    ctx->gpr[3] = ctx->gpr[3] + 2;\n'
+        '    func_00010015(ctx);\n'
+        '    ctx->gpr[11] = ctx->gpr[10];\n'
+        '    return;\n'
+        '}\n',
     ]
 
     with tempfile.TemporaryDirectory() as td:
@@ -751,6 +783,11 @@ int main() {
         check_fn("func_00010008", ORIG::func_00010008, OPT::func_00010008, c, 0);
         check_fn("func_00010012", ORIG::func_00010012, OPT::func_00010012, c, 1, 0x8000 - 0x10);
         check_fn("func_00010013", ORIG::func_00010013, OPT::func_00010013, c, 1);
+        c.gpr[3] = 0xDEAD0000ULL | (uint64_t)s;
+        c.gpr[9] = 0xBEEF0000ULL | (uint64_t)s;
+        check_fn("func_00010014", ORIG::func_00010014, OPT::func_00010014, c, 0);
+        check_fn("func_00010015", ORIG::func_00010015, OPT::func_00010015, c, 0);
+        check_fn("func_00010016", ORIG::func_00010016, OPT::func_00010016, c, 0);
     }
     return 0;
 }

@@ -159,6 +159,7 @@ _PLAIN_EQ = re.compile(r'\s*=(?!=)')
 _CTX_NONCACHED_RX = re.compile(r'ctx->(?:vr\[\d+\]|(?:lr|ctr|fpscr|vscr|reserve_addr|reserve_value|reserve_valid)\b)')
 _CTX_WORD_RX = re.compile(r'\bctx\b')
 _COND_OR_LOOP_RX = re.compile(r'\b(?:if|else|for|while|switch|case|default)\b|\?|&&|\|\|')
+_LINE_COND_START_RX = re.compile(r'^\s*(?:loc_\w+:\s*)?(?:if|else|for|while|switch|case|default)\b')
 _R1_DISP_RX = re.compile(r'ctx->gpr\[1\] \+ \(int64_t\)\((-?0x[0-9A-Fa-f]+|-?\d+)\)')
 _GPR_ADDR_RX = re.compile(r'&ctx->gpr\[(\d+)\]')
 _GPR_REF_RX = re.compile(r'ctx->gpr\[(\d+)\]')
@@ -1641,6 +1642,7 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
     ALL = (1 << len(U)) - 1
     stmts_list = []
     is_uncond_list = []
+    line_cond_start = []
     rd_line = []
     late = 0
     labels = {}
@@ -1651,13 +1653,14 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
         stmts, is_uncond, rl_i, late_i = _parse_line_events(nl, U, bit, spans)
         stmts_list.append(stmts)
         is_uncond_list.append(is_uncond)
+        code = _strip_comment(nl)
+        line_cond_start.append(bool(_LINE_COND_START_RX.match(code)))
         rd_line.append(rl_i)
         late |= late_i
         if 'loc_' in nl:
             lm = LABEL.match(nl)
             if lm:
                 labels[lm.group(1)] = i
-        code = _strip_comment(nl)
         raw_succ.append(GOTO.findall(code) if 'goto ' in code else [])
         falls.append(not (_UNCOND_GOTO_FULL_RX.match(code) or _UNCOND_RET_FULL_RX.match(code)))
     succ_out = []
@@ -1674,13 +1677,14 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
     while True:
         it += 1
         vin = [ALL] * (n + 1); din = [0] * (n + 1); reach = [False] * (n + 1)
-        vin[0] = E & lr_in[0]; reach[0] = True
+        vin[0] = E & (lr_in[0] | ls_in[0]); reach[0] = True
         conflict = 0
         def run(i, v, d):
             nonlocal conflict
             need = rd_line[i] & ~v
             conflict |= need & d
             v |= need
+            is_unc = not line_cond_start[i]
             info = ev_live_info[i]
             if info:
                 eidx = 0
@@ -1694,19 +1698,21 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
                             spill_need = rm | (wm & ~mwm)
                             conflict |= (d & spill_need) & ~v
                             if k == 's':
-                                rl_m = E & wm & lr_a
+                                rl_m = E & wm & (lr_a | ls_a)
                                 v = (v & ~wm) | rl_m
                                 d = d & ~(rm | wm)
                             else:
                                 rl_m = E & wm & (lr_a | ls_a)
                                 v &= (~wm | rl_m)
                     if sw:
-                        v |= sw
+                        if is_unc:
+                            v |= sw
                         d |= sw
             else:
                 for _, sw, _ in stmts_list[i]:
                     if sw:
-                        v |= sw
+                        if is_unc:
+                            v |= sw
                         d |= sw
             return v, d
         changed = True
@@ -1726,6 +1732,9 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
         if reach[n]:
             conflict |= din[n] & ~vin[n]
         if conflict & ~E == 0:
+            if conflict:
+                raise RuntimeError('ppu_regcache: unresolved conflict in %s: %s' % (
+                    name, [r for r in U if conflict & bit[r]]))
             break
         E |= conflict
     # Compute exact per-register reload counts on reachable lines for individual eager eviction
@@ -1744,7 +1753,7 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
                     lr_a, ls_a = info[eidx]
                     eidx += 1
                     if k == 's':
-                        rl_m = E & wm & lr_a
+                        rl_m = E & wm & (lr_a | ls_a)
                     elif k == 'c':
                         rl_m = E & wm & (lr_a | ls_a)
                     else:
@@ -1794,8 +1803,8 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
                         sd = d & spill_need
                         saved_spills += _popcount(d & (mwm & ~rm))
                         if k == 's':
-                            rl_m = E & wm & lr_a
-                            saved_rl += _popcount((E & wm) & ~lr_a)
+                            rl_m = E & wm & (lr_a | ls_a)
+                            saved_rl += _popcount((E & wm) & ~(lr_a | ls_a))
                             v = (v & ~wm) | rl_m
                             d = d & ~(rm | wm)
                         else:
@@ -1804,7 +1813,8 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
                             v &= (~wm | rl_m)
                         ev_emits.append((k, sd, rl_m, custom_rw))
                 if sw:
-                    v |= sw
+                    if not line_cond_start[i]:
+                        v |= sw
                     d |= sw
             it_em = iter(ev_emits)
             spans = _comment_spans(nl)
@@ -1840,7 +1850,7 @@ def _transform_fn_impl(name, body, vr, vexcl, minref, minref_fpr, minref_cr):
     dstats['ip_spill_saved'] = saved_spills; dstats['dead_rl_saved'] = saved_rl
     dstats['eager'] = _popcount(E)
     dstats['iters'] = it
-    entry_e = E & lr_in[0]
+    entry_e = E & (lr_in[0] | ls_in[0])
     rl = ' '.join(ld_reg(r).strip() for r in U if E & bit[r])
     def init(r):
         if entry_e & bit[r]:
@@ -2219,7 +2229,9 @@ def _compute_fn_live_in(cfg, rd_map, must_wr_map, has_cycle):
                         elif cn in TASKWAIT_RW:
                             cur |= TASKWAIT_RW[cn][0]
                         else:
-                            cur = (cur & ~must_wr_map.get(cn, 0)) | rd_map.get(cn, ALL98)
+                            if is_uncond:
+                                cur &= ~must_wr_map.get(cn, 0)
+                            cur |= rd_map.get(cn, ALL98)
                 if is_uncond and sw:
                     cur &= ~sw
                 if sr:

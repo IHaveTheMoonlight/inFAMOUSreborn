@@ -1052,20 +1052,24 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
             pso_keys.push((d / 4u64).wrapping_mul(0x517CC1B727220A95u64))
         }
         let iters = 400u64 * scale
+        let pso_v = pso_keys.view_of()
+        let tex_v = tex_keys.view_of()
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _f in 0u64..iters {
             let prev_pso: u64 = 0xFFFFFFFFFFFFFFFFu64
-            let prev_srv: u64 = 0xFFFFFFFFFFFFFFFFu64
             let pso_binds: u64 = 0u64
-            let srv_binds: u64 = 0u64
             for d in 0u64..draws {
-                let pk = pso_keys[d]
+                let pk = pso_v[d]
                 if pk != prev_pso {
                     prev_pso = pk
                     pso_binds += 1u64
                 }
-                let sk = tex_keys[d]
+            }
+            let prev_srv: u64 = 0xFFFFFFFFFFFFFFFFu64
+            let srv_binds: u64 = 0u64
+            for d in 0u64..draws {
+                let sk = tex_v[d]
                 if sk != prev_srv {
                     prev_srv = sk
                     srv_binds += 1u64
@@ -1075,7 +1079,7 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("rsx_10215_draw_frame_pipeline", "rsx_pipeline", iters, dt, draws * 16u64, da, "10,215 draws/frame dedup"))
+        results.push(make_entry("rsx_10215_draw_frame_pipeline", "rsx_pipeline", iters, dt, draws * 16u64, da, "10,215 draws/frame split stream"))
     }
 
     if should_run("ppu_3559D0_quat_xform_native", filter) {
@@ -1292,34 +1296,18 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         for i in 0u64..(ns * 8u64) { src_be.push((i & 0x7Fu64).to_u8()) }
         let dst = Vec.with_capacity<f32>(ns * 2u64)
         for _i in 0u64..(ns * 2u64) { dst.push(0.0f32) }
-        let sw32 = std.simd.u8x16.from_array([
-            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-        ])
-        let tmp16: [u8; 16] = [0u8; 16]
-        let vlevel = std.simd.f32x4.splat(0.8f32)
         let iters = 25000u64 * scale
         let src_v = src_be.view_of()
         let dst_s = dst.items.slice_mut(0u64, ns * 2u64)
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _k in 0u64..iters {
-            let s: u64 = 0u64
-            while s < ns {
-                let off = s * 8u64
-                let b0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, off), sw32)
-                let b1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, off + 16u64), sw32)
-                std.simd.u8x16.store(b0, mut tmp16, 0u64)
-                std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load(tmp16, 0u64), vlevel), mut dst_s, s * 2u64)
-                std.simd.u8x16.store(b1, mut tmp16, 0u64)
-                std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load(tmp16, 0u64), vlevel), mut dst_s, s * 2u64 + 4u64)
-                s += 4u64
-            }
-            sink = sink.wrapping_add(std.f32.to_bits(dst_s[0]).to_u64())
+            let r = ps3_blood_bridge.audio_mix_port_be_f32_impl(src_v, 2u32, 0.8f32, mut dst_s, ns.to_u32())
+            sink = sink.wrapping_add(r.to_u64() ^ std.f32.to_bits(dst_s[0]).to_u64())
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("bridge_audio_mix_2ch_256", "blood_bridge", iters, dt, ns * 8u64, da, "256 stereo BE->LE SIMD"))
+        results.push(make_entry("bridge_audio_mix_2ch_256", "blood_bridge", iters, dt, ns * 8u64, da, "ps3_blood_bridge 2ch 256 AVX2"))
     }
 
     if should_run("bridge_audio_mix_8ch_256", filter) {
@@ -1328,38 +1316,18 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         for i in 0u64..(ns * 32u64) { src_be.push((i & 0x7Fu64).to_u8()) }
         let dst = Vec.with_capacity<f32>(ns * 2u64)
         for _i in 0u64..(ns * 2u64) { dst.push(0.0f32) }
-        let sw32 = std.simd.u8x16.from_array([
-            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-        ])
-        let tmp32: [u8; 32] = [0u8; 32]
-        let lvl = 0.8f32
-        let w0 = std.simd.f32x4.from_array([lvl, lvl, lvl * ps3_hle_audio.LEGACY_COEFF_CENTER, lvl * ps3_hle_audio.LEGACY_COEFF_LFE])
-        let w1 = std.simd.f32x4.from_array([lvl * ps3_hle_audio.LEGACY_COEFF_REAR, lvl * ps3_hle_audio.LEGACY_COEFF_REAR, lvl * ps3_hle_audio.LEGACY_COEFF_SIDE, lvl * ps3_hle_audio.LEGACY_COEFF_SIDE])
         let iters = 25000u64 * scale
         let src_v = src_be.view_of()
         let dst_s = dst.items.slice_mut(0u64, ns * 2u64)
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _k in 0u64..iters {
-            for s in 0u64..ns {
-                let base = s * 32u64
-                let b0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, base), sw32)
-                let b1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, base + 16u64), sw32)
-                std.simd.u8x16.store(b0, mut tmp32, 0u64)
-                std.simd.u8x16.store(b1, mut tmp32, 16u64)
-                let f0 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp32, 0u64), w0)
-                let f1 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp32, 16u64), w1)
-                let c_mix = std.simd.f32x4.lane(f0, 2u64) + std.simd.f32x4.lane(f0, 3u64)
-                let di = s * 2u64
-                dst_s[di] = std.simd.f32x4.lane(f0, 0u64) + c_mix + std.simd.f32x4.lane(f1, 0u64) + std.simd.f32x4.lane(f1, 2u64)
-                dst_s[di + 1u64] = std.simd.f32x4.lane(f0, 1u64) + c_mix + std.simd.f32x4.lane(f1, 1u64) + std.simd.f32x4.lane(f1, 3u64)
-            }
-            sink = sink.wrapping_add(std.f32.to_bits(dst_s[0]).to_u64())
+            let r = ps3_blood_bridge.audio_mix_port_be_f32_impl(src_v, 8u32, 0.8f32, mut dst_s, ns.to_u32())
+            sink = sink.wrapping_add(r.to_u64() ^ std.f32.to_bits(dst_s[0]).to_u64())
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("bridge_audio_mix_8ch_256", "blood_bridge", iters, dt, ns * 32u64, da, "256 7.1 BE->LE SIMD downmix"))
+        results.push(make_entry("bridge_audio_mix_8ch_256", "blood_bridge", iters, dt, ns * 32u64, da, "ps3_blood_bridge 8ch 256 AVX2"))
     }
 
     if should_run("bridge_rsx_hash_render_state", filter) {
@@ -1374,19 +1342,12 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         let t0 = std.perf.now_ns()
         for k in 0u64..iters {
             fields29[2] = (k & 1u64).to_u32()
-            let h: u64 = 1469598103934665603u64
-            for j in 0u64..29u64 {
-                let v = fields29[j]
-                h = (h ^ (v & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
-                h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
-                h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
-                h = (h ^ ((v >> 24u32) & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
-            }
+            let h = ps3_blood_bridge.rsx_hash_render_state_impl(fields29, 1469598103934665603u64)
             sink = sink.wrapping_add(h)
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("bridge_rsx_hash_render_state", "blood_bridge", iters, dt, 116u64, da, "29 u32 FNV-1a direct"))
+        results.push(make_entry("bridge_rsx_hash_render_state", "blood_bridge", iters, dt, 116u64, da, "ps3_blood_bridge FNV-1a shortcut"))
     }
 
     if should_run("bridge_rsx_expand_topo_256", filter) {
@@ -1400,26 +1361,12 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _k in 0u64..iters {
-            let w: u64 = 0u64
-            for s in 0u64..4u64 {
-                let begin: u32 = if s == 0u64 { 0u32 } else { cuts[s - 1u64] }
-                let end: u32 = if s < 3u64 { cuts[s] } else { 256u32 }
-                let cnt = end - begin
-                for i in 0u32..(cnt - 2u32) {
-                    let odd = i & 1u32
-                    let b = begin + i
-                    out_s[w] = b + odd
-                    out_s[w + 1u64] = b + 1u32 - odd
-                    out_s[w + 2u64] = b + 2u32
-                    w += 3u64
-                }
-            }
-            let _ = empty_occ.len()
-            sink = sink.wrapping_add(w + out_s[0].to_u64())
+            let w = ps3_blood_bridge.rsx_expand_topology_indices_impl(6u32, 256u32, cuts, empty_occ, mut out_s)
+            sink = sink.wrapping_add(w.to_u64() + out_s[0].to_u64())
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("bridge_rsx_expand_topo_256", "blood_bridge", iters, dt, 256u64 * 4u64, da, "TRI_STRIP 256 refs zero-alloc"))
+        results.push(make_entry("bridge_rsx_expand_topo_256", "blood_bridge", iters, dt, 256u64 * 4u64, da, "ps3_blood_bridge TRI_STRIP 256"))
     }
 
     if should_run("bridge_rsx_tiled_pitch_sweep", filter) {
@@ -1428,41 +1375,12 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         let t0 = std.perf.now_ns()
         for k in 0u64..iters {
             let sz = std.u32.black_box(((k * 257u64) & 0xFFFFu64).to_u32())
-            let p: u32 = if sz == 0u32 || sz > 0x10000u32 { 0u32 }
-                else if sz <= 0x1C00u32 {
-                    if sz <= 0x0A00u32 {
-                        if sz <= 0x0500u32 {
-                            if sz <= 0x0200u32 { 0x0200u32 } else if sz <= 0x0300u32 { 0x0300u32 } else if sz <= 0x0400u32 { 0x0400u32 } else { 0x0500u32 }
-                        } else {
-                            if sz <= 0x0600u32 { 0x0600u32 } else if sz <= 0x0700u32 { 0x0700u32 } else if sz <= 0x0800u32 { 0x0800u32 } else { 0x0A00u32 }
-                        }
-                    } else {
-                        if sz <= 0x1000u32 {
-                            if sz <= 0x0C00u32 { 0x0C00u32 } else if sz <= 0x0D00u32 { 0x0D00u32 } else if sz <= 0x0E00u32 { 0x0E00u32 } else { 0x1000u32 }
-                        } else {
-                            if sz <= 0x1400u32 { 0x1400u32 } else if sz <= 0x1800u32 { 0x1800u32 } else if sz <= 0x1A00u32 { 0x1A00u32 } else { 0x1C00u32 }
-                        }
-                    }
-                } else {
-                    if sz <= 0x6000u32 {
-                        if sz <= 0x3400u32 {
-                            if sz <= 0x2000u32 { 0x2000u32 } else if sz <= 0x2800u32 { 0x2800u32 } else if sz <= 0x3000u32 { 0x3000u32 } else { 0x3400u32 }
-                        } else {
-                            if sz <= 0x3800u32 { 0x3800u32 } else if sz <= 0x4000u32 { 0x4000u32 } else if sz <= 0x5000u32 { 0x5000u32 } else { 0x6000u32 }
-                        }
-                    } else {
-                        if sz <= 0xA000u32 {
-                            if sz <= 0x6800u32 { 0x6800u32 } else if sz <= 0x7000u32 { 0x7000u32 } else if sz <= 0x8000u32 { 0x8000u32 } else { 0xA000u32 }
-                        } else {
-                            if sz <= 0xC000u32 { 0xC000u32 } else if sz <= 0xD000u32 { 0xD000u32 } else if sz <= 0xE000u32 { 0xE000u32 } else { 0x10000u32 }
-                        }
-                    }
-                }
+            let p = ps3_blood_bridge.rsx_get_tiled_pitch_size_impl(sz)
             sink = sink.wrapping_add(p.to_u64())
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("bridge_rsx_tiled_pitch_sweep", "blood_bridge", iters, dt, 4u64, da, "5-step binary tiled pitch"))
+        results.push(make_entry("bridge_rsx_tiled_pitch_sweep", "blood_bridge", iters, dt, 4u64, da, "ps3_blood_bridge tiled pitch"))
     }
 
     if should_run("bridge_spu_shufb_16b", filter) {
@@ -1470,28 +1388,123 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         let b16: [u8; 16] = [16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8]
         let pat16: [u8; 16] = [0u8,0x1Fu8,0x80u8,0xC0u8,0xE0u8,15u8,16u8,0xBFu8,0xDFu8,0xFFu8,1u8,2u8,17u8,18u8,3u8,19u8]
         let out16: [u8; 16] = [0u8; 16]
-        let av = std.simd.u8x16.load_slice(a16, 0u64)
-        let bv = std.simd.u8x16.load_slice(b16, 0u64)
         let iters = 200000u64 * scale
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for k in 0u64..iters {
             pat16[0] = std.u8.black_box((k & 0x1Fu64).to_u8())
-            let cv = std.simd.u8x16.load_slice(pat16, 0u64)
-            let idx_v = cv & std.simd.u8x16.splat(0x0Fu8)
-            let from_a = std.simd.u8x16.swizzle(av, idx_v)
-            let from_b = std.simd.u8x16.swizzle(bv, idx_v)
-            let pick_b = (cv & std.simd.u8x16.splat(0x10u8)) != std.simd.u8x16.splat(0u8)
-            let picked = std.simd.u8x16.select(pick_b, from_b, from_a)
-            let r1 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0x80u8, 0xBFu8), std.simd.u8x16.splat(0x00u8), picked)
-            let r2 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0xC0u8, 0xDFu8), std.simd.u8x16.splat(0xFFu8), r1)
-            let r3 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0xE0u8, 0xFFu8), std.simd.u8x16.splat(0x80u8), r2)
-            std.simd.u8x16.store_slice(r3, mut out16, 0u64)
+            let _ = ps3_blood_bridge.spu_shufb_impl(a16, b16, pat16, mut out16)
             sink = sink.wrapping_add(out16[0].to_u64())
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("bridge_spu_shufb_16b", "blood_bridge", iters, dt, 64u64, da, "direct u8x16 SIMD shufb"))
+        results.push(make_entry("bridge_spu_shufb_16b", "blood_bridge", iters, dt, 64u64, da, "ps3_blood_bridge SIMD shufb"))
+    }
+
+    if should_run("bridge_spu_eC2C0_F620_4kb", filter) {
+        let ls = Vec.with_capacity<u8>(0x40000u64)
+        for _z in 0u64..0x40000u64 { ls.push(0u8) }
+        let ls_s = ls.items.slice_mut(0u64, 0x40000u64)
+        let pat16: [u8; 16] = [0xDEu8,0xADu8,0xBEu8,0xEFu8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8]
+        let out_st: [u32; 2] = [0u32; 2]
+        let iters = 40000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let r = ps3_blood_bridge.spu_eC2C0_F620_impl(mut ls_s, 0x1000u32, 4096u32, pat16, mut out_st)
+            sink = sink.wrapping_add(r.to_u64() ^ ls_s[0x1000u64].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_eC2C0_F620_4kb", "blood_bridge", iters, dt, 4096u64, da, "bridge SPU eC2C0_F620 4KB fill"))
+    }
+
+    if should_run("bridge_ppu_47B898_search_256", filter) {
+        let cnt: u32 = 256u32
+        let tbl_be = Vec.with_capacity<u8>((cnt * 4u32).to_u64())
+        for j in 0u32..cnt {
+            let v = 0x10000000u32 + j * 13u32
+            tbl_be.push((v >> 24u32).to_u8())
+            tbl_be.push((v >> 16u32).to_u8())
+            tbl_be.push((v >> 8u32).to_u8())
+            tbl_be.push(v.to_u8())
+        }
+        let needle = 0x10000000u32 + 219u32 * 13u32
+        let tbl_v = tbl_be.view_of()
+        let iters = 50000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let idx = ps3_blood_bridge.ppu_47B898_table_search_impl(tbl_v, cnt, needle)
+            sink = sink.wrapping_add(idx.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_ppu_47B898_search_256", "blood_bridge", iters, dt, 1024u64, da, "bridge PPU 47B898 256-u32 SIMD"))
+    }
+
+    if should_run("bridge_ppu_0041D028_lanes", filter) {
+        let slot16: [u8; 16] = [0u8,0u8, 0u8,100u8, 0u8,101u8, 0u8,102u8, 0u8,103u8, 0u8,104u8, 0u8,105u8, 0u8,106u8]
+        let iters = 200000u64 * scale
+        let target: u32 = 100u32
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let done = ps3_blood_bridge.ppu_0041D028_impl(slot16, target)
+            sink = sink.wrapping_add(done.to_u64())
+            target = 99u32 + ((target + 1u32) & 3u32)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_ppu_0041D028_lanes", "blood_bridge", iters, dt, 16u64, da, "bridge PPU 0041D028 7-lane min"))
+    }
+
+    if should_run("bridge_ppu_004BCB70_fill_16", filter) {
+        let dst: [u8; 64] = [0u8; 64]
+        let iters = 150000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let r = ps3_blood_bridge.ppu_004BCB70_impl(mut dst, 16u32, 0xCAFEBABEu32 ^ (k.to_u32() & 1u32))
+            sink = sink.wrapping_add(r.to_u64() ^ dst[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_ppu_004BCB70_fill_16", "blood_bridge", iters, dt, 64u64, da, "bridge PPU 004BCB70 16x u32 fill"))
+    }
+
+    if should_run("bridge_spu_28F0_tag_alloc", filter) {
+        let ls16: [u8; 16] = [0u8; 16]
+        let out_w: [u32; 8] = [0u32; 8]
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let z = std.u8.black_box(0u8)
+            for j in 0u64..16u64 { ls16[j] = z }
+            for _t in 0u32..32u32 {
+                let tag = ps3_blood_bridge.spu_28F0_impl(mut ls16, mut out_w)
+                sink = sink.wrapping_add(tag.to_u64())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_28F0_tag_alloc", "blood_bridge", iters, dt, 0u64, da, "bridge SPU 28F0 full 128b 32x"))
+    }
+
+    if should_run("bridge_spu_2930_bitrange", filter) {
+        let out8: [u32; 8] = [0u32; 8]
+        let iters = 150000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let s = std.u32.black_box((k & 127u64).to_u32())
+            let _ = ps3_blood_bridge.spu_2930_impl(s, 64u32, mut out8)
+            sink = sink.wrapping_add(out8[0].to_u64() ^ out8[4].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_2930_bitrange", "blood_bridge", iters, dt, 32u64, da, "bridge SPU 2930 256-bit mask"))
     }
 
     if should_run("bridge_compute_ps3_nid", filter) {

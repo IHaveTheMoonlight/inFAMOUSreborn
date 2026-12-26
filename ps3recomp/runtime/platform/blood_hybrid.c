@@ -98,6 +98,12 @@ typedef uint64_t (*fn_blood_ppu_cntlzw_t)(uint32_t);
 typedef uint32_t (*fn_blood_spu_mfc_cls_t)(uint32_t);
 typedef int32_t  (*fn_blood_spu_ch_mfc_t)(uint32_t);
 typedef int32_t  (*fn_blood_spu_shufb_t)(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, uint8_t*, size_t);
+typedef int32_t  (*fn_blood_spu_ec2c0_f620_t)(uint8_t*, size_t, uint32_t, uint32_t, const uint8_t*, size_t, uint32_t*, size_t);
+typedef int32_t  (*fn_blood_ppu_47b898_t)(const uint8_t*, size_t, uint32_t, uint32_t);
+typedef uint32_t (*fn_blood_ppu_0041d028_t)(const uint8_t*, size_t, uint32_t);
+typedef int32_t  (*fn_blood_ppu_004bcb70_t)(uint8_t*, size_t, uint32_t, uint32_t);
+typedef int32_t  (*fn_blood_spu_28f0_t)(uint8_t*, size_t, uint32_t*, size_t);
+typedef int32_t  (*fn_blood_spu_2930_t)(uint32_t, uint32_t, uint32_t*, size_t);
 
 static bh_lib_t               s_dll = NULL;
 static fn_blood_ver_t         s_fn_ver = NULL;
@@ -154,6 +160,12 @@ static fn_blood_ppu_cntlzw_t     s_fn_ppu_cntlzw = NULL;
 static fn_blood_spu_mfc_cls_t    s_fn_spu_mfc_cls = NULL;
 static fn_blood_spu_ch_mfc_t     s_fn_spu_ch_mfc = NULL;
 static fn_blood_spu_shufb_t      s_fn_spu_shufb = NULL;
+static fn_blood_spu_ec2c0_f620_t s_fn_spu_ec2c0_f620 = NULL;
+static fn_blood_ppu_47b898_t     s_fn_ppu_47b898 = NULL;
+static fn_blood_ppu_0041d028_t   s_fn_ppu_0041d028 = NULL;
+static fn_blood_ppu_004bcb70_t   s_fn_ppu_004bcb70 = NULL;
+static fn_blood_spu_28f0_t       s_fn_spu_28f0 = NULL;
+static fn_blood_spu_2930_t       s_fn_spu_2930 = NULL;
 
 static int s_inited = 0;
 static int s_loaded = 0;
@@ -477,6 +489,12 @@ void blood_hybrid_init(void) {
         BH_PUB(s_fn_spu_mfc_cls,   "blood_spu_mfc_classify",             BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_spu_ch_mfc,    "blood_spu_channel_is_mfc",           BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_spu_shufb,     "blood_spu_shufb",                    BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_ec2c0_f620,"blood_spu_eC2C0_F620",               BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_47b898,    "blood_ppu_47B898_table_search",      BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_0041d028,  "blood_ppu_0041D028",                 BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_004bcb70,  "blood_ppu_004BCB70",                 BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_28f0,      "blood_spu_28F0",                     BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_2930,      "blood_spu_2930",                     BLOOD_MOD_PPU_SPU_CPU);
         #undef BH_PUB
     }
 
@@ -1240,6 +1258,68 @@ int blood_hybrid_spu_shufb(const u8 a16[16], const u8 b16[16], const u8 pat16[16
     BH_GET_FN(s_fn_spu_shufb, fn_blood_spu_shufb_t);
     BhStatSlot* st = bh_ensure_thread_slot();
     if (fn(a16, 16u, b16, 16u, pat16, 16u, out16, 16u) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_eC2C0_F620(u8* ls, size_t ls_len, u32 addr, u32 size_bytes,
+                                const u8 pat16[16], u32 out_state[2]) {
+    if (!ls || !pat16) return 0;
+    BH_GET_FN(s_fn_spu_ec2c0_f620, fn_blood_spu_ec2c0_f620_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t dummy[2] = { 0u, 0u };
+    int32_t rc = fn(ls, ls_len, addr, size_bytes, pat16, 16u,
+                    out_state ? out_state : dummy, 2u);
+    if (rc <= 0) return 0;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_ppu_47B898_table_search(const u8* data_be, size_t data_len,
+                                         u32 count, u32 needle, int* out_idx) {
+    if (!data_be || !out_idx) return 0;
+    BH_GET_FN(s_fn_ppu_47b898, fn_blood_ppu_47b898_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_idx = (int)fn(data_be, data_len, count, needle);
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_ppu_0041D028(const u8 slot16[16], u32 target, u32* out_done) {
+    if (!slot16 || !out_done) return 0;
+    BH_GET_FN(s_fn_ppu_0041d028, fn_blood_ppu_0041d028_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_done = (u32)fn(slot16, 16u, target);
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_ppu_004BCB70(u8* dst, size_t dst_len, u32 count, u32 val, int* out_written) {
+    if (!dst) return 0;
+    BH_GET_FN(s_fn_ppu_004bcb70, fn_blood_ppu_004bcb70_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t rc = fn(dst, dst_len, count, val);
+    if (rc < 0) return 0;
+    if (out_written) *out_written = (int)rc;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_28F0(u8 ls16[16], u32 out_words[8], int* out_tag) {
+    if (!ls16 || !out_tag) return 0;
+    BH_GET_FN(s_fn_spu_28f0, fn_blood_spu_28f0_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t dummy[8] = { 0u };
+    *out_tag = (int)fn(ls16, 16u, out_words ? out_words : dummy, 8u);
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_2930(u32 start_bit, u32 bit_len, u32 out8[8]) {
+    if (!out8) return 0;
+    BH_GET_FN(s_fn_spu_2930, fn_blood_spu_2930_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(start_bit, bit_len, out8, 8u) != 0) return 0;
     bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }

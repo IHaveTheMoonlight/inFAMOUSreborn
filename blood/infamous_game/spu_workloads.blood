@@ -242,8 +242,10 @@ pub fn SpuWorkloadRegistry.clean_jobmod_count(r: SpuWorkloadRegistry) -> u64 {
 }
 
 pub fn SpuWorkloadRegistry.find_workload_by_hash(r: SpuWorkloadRegistry, hash: u64) -> Option<u64> {
-    for i in 0u64..r.workloads.len() {
-        if r.workloads[i].hash == hash {
+    let wls = r.workloads.view_of()
+    let n = wls.len()
+    for i in 0u64..n {
+        if wls[i].hash == hash {
             return .Some(i)
         }
     }
@@ -257,10 +259,14 @@ pub fn SpuWorkloadRegistry.lookup_workload(r: SpuWorkloadRegistry, image_bytes: 
 
 @inline
 priv fn find_jobmod_by_u64s(r: SpuWorkloadRegistry, lo: u64, hi: u64) -> Option<u64> {
-    for i in 0u64..r.jobmods.len() {
-        let s = r.jobmods[i].sig
-        if std.bytes.load_u64_le(s, 0u64) == lo && std.bytes.load_u64_le(s, 8u64) == hi {
-            return .Some(i)
+    let jms = r.jobmods.view_of()
+    let n = jms.len()
+    for i in 0u64..n {
+        let s = jms[i].sig
+        if std.bytes.load_u64_le(s, 0u64) == lo {
+            if std.bytes.load_u64_le(s, 8u64) == hi {
+                return .Some(i)
+            }
         }
     }
     .None

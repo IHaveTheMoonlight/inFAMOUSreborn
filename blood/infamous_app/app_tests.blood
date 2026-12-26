@@ -251,3 +251,44 @@ test "bench --smoke bridge and engine hot paths" {
     assert r.bridge_checks >= 30u64
     assert r.engine_checks >= 40u64
 }
+
+test "vp_analyze_inputs_fast parity and MRU NID cache" {
+    let vp_prog = build_bench_vp_shader()
+    let (ic, mask, exact) = vp_analyze_inputs_fast(vp_prog.view_of())
+    match ps3_rsx_shaders.vp_analyze_inputs(vp_prog.view_of()) {
+        .Ok(a) => {
+            assert ic == a.instr_count.to_i32()
+            assert mask == a.input_mask
+            assert exact == if a.exact { 1u32 } else { 0u32 }
+        }
+        .Err(_) => { assert false }
+    }
+    // Check all 32 vec and 32 sca opcodes match ps3_rsx_shaders source-use masks
+    for op in 0u32..32u32 {
+        let (vu, vok) = ps3_rsx_shaders.vp_vec_source_use(op)
+        let vb = 1u32 << op
+        assert ((0x027FFFFFu32 & vb) != 0u32) == vok
+        if vok {
+            assert ((0x025DFFFEu32 & vb) != 0u32) == ((vu & 1u32) != 0u32)
+            assert ((0x001D1FF4u32 & vb) != 0u32) == ((vu & 2u32) != 0u32)
+            assert ((0x00000018u32 & vb) != 0u32) == ((vu & 4u32) != 0u32)
+        }
+        let (su, sok) = ps3_rsx_shaders.vp_sca_source_use(op)
+        assert ((0x0001E0FFu32 & vb) != 0u32) == sok
+        if sok {
+            assert ((0x0001E0FEu32 & vb) != 0u32) == ((su & 4u32) != 0u32)
+            assert (su & 3u32) == 0u32
+        }
+    }
+    // MRU NID cache handles switching between two valid NIDs and misses cleanly
+    let st = BridgeState.new(9u32, 18u32)
+    let f = std.bytes.Bytes.with_capacity(256u64)
+    let n1 = st.dispatch_into(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [], mut f)
+    let s1 = frame_payload_str(f)
+    let n1b = st.dispatch_into(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [], mut f)
+    assert n1b == n1 && frame_payload_str(f) == s1
+    let n2 = st.dispatch_into(BH_OP_NID_RESOLVE, 0xDEADBEEFu32, 0u32, [], mut f)
+    assert n2 == 16u64 && frame_u32(f, 0u64).to_i32() == -1i32
+    let n1c = st.dispatch_into(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [], mut f)
+    assert n1c == n1 && frame_payload_str(f) == s1
+}

@@ -163,6 +163,16 @@ int blood_hybrid_spu_mfc_classify(u32 cmd, u32* out_flags);
 int blood_hybrid_spu_channel_is_mfc(u32 ch, int* out_is_mfc);
 int blood_hybrid_spu_shufb(const u8 a16[16], const u8 b16[16], const u8 pat16[16], u8 out16[16]);
 
+/* Native Blood Recompiled Kernel Exports (setjmp-free @overflow(wrap)). */
+int blood_hybrid_spu_eC2C0_F620(u8* ls, size_t ls_len, u32 addr, u32 size_bytes,
+                                const u8 pat16[16], u32 out_state[2]);
+int blood_hybrid_ppu_47B898_table_search(const u8* data_be, size_t data_len,
+                                         u32 count, u32 needle, int* out_idx);
+int blood_hybrid_ppu_0041D028(const u8 slot16[16], u32 target, u32* out_done);
+int blood_hybrid_ppu_004BCB70(u8* dst, size_t dst_len, u32 count, u32 val, int* out_written);
+int blood_hybrid_spu_28F0(u8 ls16[16], u32 out_words[8], int* out_tag);
+int blood_hybrid_spu_2930(u32 start_bit, u32 bit_len, u32 out8[8]);
+
 /* Record a fallback when a Blood-decompiled shader fails D3DCompile. */
 void blood_hybrid_note_fallback(blood_module_id mod, const char* reason);
 

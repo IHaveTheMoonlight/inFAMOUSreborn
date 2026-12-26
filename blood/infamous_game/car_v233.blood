@@ -400,9 +400,10 @@ pub fn CarV233State.traffic_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, ab
             vm.write_u8(EA_TRAFFIC_DIRTY_BYTE, 1u8)
         }
     }
-    let slots = vm.read_u32(tm + TM_OFF_SLOTS)
+    let sc = vm.read_u64(tm + TM_OFF_SLOTS)
+    let slots = (sc >> 32u64).to_u32()
     let objs = vm.read_u32(tm + TM_OFF_OBJS)
-    let n_raw = vm.read_u32(tm + TM_OFF_SLOT_COUNT).to_i32()
+    let n_raw = sc.to_u32().to_i32()
     if !car_va(slots) || !car_va(objs) || n_raw <= 0 { return }
     let n = if n_raw.to_u64() > CAR_MAX_SLOTS { CAR_MAX_SLOTS } else { n_raw.to_u64() }
     for i in 0u64..n {
@@ -454,9 +455,10 @@ pub fn CarV233State.frame_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, fram
         let _ = s.init_constants(vm)
     }
     s.frame = frame
-    s.cole_pos[0] = vm.read_f32(EA_COLE_POS)
-    s.cole_pos[1] = vm.read_f32(EA_COLE_POS + 4u32)
-    s.cole_pos[2] = vm.read_f32(EA_COLE_POS + 8u32)
+    let cp = vm.read_u128(EA_COLE_POS)
+    s.cole_pos[0] = std.f32.from_bits(cp.w0)
+    s.cole_pos[1] = std.f32.from_bits(cp.w1)
+    s.cole_pos[2] = std.f32.from_bits(cp.w2)
     s.traffic_tick(mut vm, ab_phase)
 }
 

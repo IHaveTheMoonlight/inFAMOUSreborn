@@ -40,6 +40,9 @@ extern int32_t blood_param_sfo_get_str(const uint8_t *sfo_raw_ptr, size_t sfo_ra
 extern int32_t blood_param_sfo_get_u32(const uint8_t *sfo_raw_ptr, size_t sfo_raw_len, const uint8_t *key_ptr, size_t key_len, uint32_t *out_val_ptr, size_t out_val_len);
 extern int32_t blood_png_decode_info(const uint8_t *data_ptr, size_t data_len, uint32_t *out_whcb_ptr, size_t out_whcb_len);
 extern int32_t blood_png_decode_rgba(const uint8_t *data_ptr, size_t data_len, uint32_t desired_channels, uint8_t *out_pixels_ptr, size_t out_pixels_len, uint32_t *out_wh_ptr, size_t out_wh_len);
+extern uint32_t blood_ppu_0041D028(const uint8_t *slot16_ptr, size_t slot16_len, uint32_t target);
+extern int32_t blood_ppu_004BCB70(uint8_t *dst_ptr, size_t dst_len, uint32_t count, uint32_t val);
+extern int32_t blood_ppu_47B898_table_search(const uint8_t *data_be_ptr, size_t data_be_len, uint32_t count, uint32_t needle);
 extern uint64_t blood_ppu_cntlzw(uint32_t v);
 extern int32_t blood_ppu_mem_is_fast_load32(uint32_t addr, uint32_t fifo_get_addr);
 extern int32_t blood_ppu_mem_is_fast_store(uint32_t addr, uint32_t width_bytes, uint32_t fifo_put_addr, uint32_t spu_reserved);
@@ -74,8 +77,11 @@ extern int32_t blood_rtc_tick_to_datetime(uint64_t tick, uint32_t *out_fields_pt
 extern int64_t blood_rtc_tick_to_unix(uint64_t tick);
 extern uint64_t blood_rtc_unix_to_tick(int64_t unix_sec);
 extern int32_t blood_sha1_hash(const uint8_t *data_ptr, size_t data_len, uint8_t *out20_ptr, size_t out20_len);
+extern int32_t blood_spu_28F0(uint8_t *ls16_ptr, size_t ls16_len, uint32_t *out_words_ptr, size_t out_words_len);
+extern int32_t blood_spu_2930(uint32_t start_bit, uint32_t bit_len, uint32_t *out8_ptr, size_t out8_len);
 extern int32_t blood_spu_aabb_unpack_be(const uint8_t *src8_ptr, size_t src8_len, float *out_minmax_ptr, size_t out_minmax_len);
 extern int32_t blood_spu_channel_is_mfc(uint32_t ch);
+extern int32_t blood_spu_eC2C0_F620(uint8_t *ls_ptr, size_t ls_len, uint32_t addr, uint32_t size_bytes, const uint8_t *pat16_ptr, size_t pat16_len, uint32_t *out_state_ptr, size_t out_state_len);
 extern uint32_t blood_spu_mfc_classify(uint32_t cmd);
 extern int32_t blood_spu_shufb(const uint8_t *a16_ptr, size_t a16_len, const uint8_t *b16_ptr, size_t b16_len, const uint8_t *pat16_ptr, size_t pat16_len, uint8_t *out16_ptr, size_t out16_len);
 extern int32_t blood_spurs_event_flag_match(uint16_t current, uint16_t pattern, uint32_t mode);

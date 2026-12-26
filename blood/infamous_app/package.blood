@@ -27,6 +27,7 @@ Package {
         Dep { name: "infamous_installer" }
         Dep { name: "infamous_game" }
         Dep { name: "infamous_recompiled" }
+        Dep { name: "ps3_blood_bridge" }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["SDL_*"]

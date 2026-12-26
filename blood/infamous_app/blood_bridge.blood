@@ -45,6 +45,9 @@ pub struct BridgeState {
     pub nid_calls: u64
     pub cache_hits: u64
     pub shader_cache: Map<u64, CachedShader>
+    pub last_nid_valid: bool
+    pub last_nid: u32
+    pub last_nid_frame: std.bytes.Bytes
     pub stop_requested: bool
 }
 
@@ -59,6 +62,9 @@ pub fn BridgeState.new(blood_mod_count: u32, total_mod_count: u32) -> BridgeStat
         nid_calls: 0u64,
         cache_hits: 0u64,
         shader_cache: Map.new<u64, CachedShader>(),
+        last_nid_valid: false,
+        last_nid: 0u32,
+        last_nid_frame: std.bytes.Bytes.with_capacity(128u64),
         stop_requested: false,
     }
 }
@@ -282,6 +288,73 @@ pub fn BridgeState.dispatch(
 }
 
 @inline
+@overflow(wrap)
+pub fn vp_analyze_inputs_fast(ucode: [u8]) -> (i32, u32, u32) {
+    // Bitmasks verified exact against ps3_rsx_shaders.vp_vec_source_use / vp_sca_source_use:
+    //   vec: s0=0x025DFFFE s1=0x001D1FF4 s2=0x00000018 ok=0x027FFFFF
+    //   sca: s2=0x0001E0FE ok=0x0001E0FF
+    let input_mask: u32 = 0u32
+    let exact: u32 = 1u32
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    let len = ucode.len()
+    let ended = false
+    while off + 16u64 <= len {
+        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
+        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
+        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
+        off += 16u64
+        count += 1u32
+
+        let vec_writes = (d3 & 0x0001E000u32) != 0u32
+        let sca_writes = (d3 & 0x001E0000u32) != 0u32
+        let use_s0 = false
+        let use_s1 = false
+        let use_s2 = false
+        if vec_writes {
+            let vop = (d1 >> 22u32) & 0x1Fu32
+            if vop != 0u32 {
+                let vb = 1u32 << vop
+                if (0x027FFFFFu32 & vb) == 0u32 {
+                    exact = 0u32
+                } else {
+                    if (0x025DFFFEu32 & vb) != 0u32 { use_s0 = true }
+                    if (0x001D1FF4u32 & vb) != 0u32 { use_s1 = true }
+                    if (0x00000018u32 & vb) != 0u32 { use_s2 = true }
+                }
+            }
+        }
+        if sca_writes {
+            let sop = (d1 >> 27u32) & 0x1Fu32
+            if sop != 0u32 {
+                let sb = 1u32 << sop
+                if (0x0001E0FFu32 & sb) == 0u32 {
+                    exact = 0u32
+                } else if (0x0001E0FEu32 & sb) != 0u32 {
+                    use_s2 = true
+                }
+            }
+        }
+        if (use_s0 && ((d2 >> 23u32) & 3u32) == ps3_rsx_shaders.VP_SRC_INPUT) ||
+           (use_s1 && ((d2 >> 6u32) & 3u32) == ps3_rsx_shaders.VP_SRC_INPUT) ||
+           (use_s2 && ((d3 >> 21u32) & 3u32) == ps3_rsx_shaders.VP_SRC_INPUT) {
+            input_mask |= 1u32 << ((d1 >> 8u32) & 0xFu32)
+        }
+        if (d3 & 1u32) != 0u32 {
+            ended = true
+            break
+        }
+    }
+    if !ended {
+        return (-1i32, 0u32, 0u32)
+    }
+    if exact == 0u32 {
+        input_mask = 0xFFFFu32
+    }
+    (count.to_i32(), input_mask, exact)
+}
+
+@inline
 priv fn push_frame_hdr_cap(mut out: std.bytes.Bytes, status: i32, out0: u32, out1: u32, plen: u32, extra_cap: u64) {
     out.clear()
     out.reserve(16u64 + extra_cap)
@@ -326,12 +399,26 @@ pub fn BridgeState.dispatch_into(
     st.total_calls += 1u64
     if op == BH_OP_NID_RESOLVE {
         st.nid_calls += 1u64
+        if st.last_nid_valid && st.last_nid == arg0 {
+            let lv = st.last_nid_frame.view_of()
+            frame_out.clear()
+            frame_out.reserve(lv.len())
+            frame_out.push_bytes(lv)
+            return frame_out.len()
+        }
         if st.db.lookup_nid(arg0) is .Some(ent) {
             let plen = (ent.module.len() + 2u64 + ent.name.len()).to_u32()
-            push_frame_hdr(mut frame_out, 0i32, arg0, 0u32, plen)
+            push_frame_hdr_cap(mut frame_out, 0i32, arg0, 0u32, plen, plen.to_u64())
             frame_out.push_str(ent.module)
             frame_out.push_str("::")
             frame_out.push_str(ent.name)
+            let fv = frame_out.view_of()
+            if fv.len() <= 128u64 {
+                st.last_nid_frame.clear()
+                st.last_nid_frame.push_bytes(fv)
+                st.last_nid = arg0
+                st.last_nid_valid = true
+            }
             return frame_out.len()
         }
         return push_error_frame(mut frame_out)
@@ -351,13 +438,12 @@ pub fn BridgeState.dispatch_into(
         return frame_out.len()
     }
     if op == BH_OP_RSX_VP_INPUTS {
-        match ps3_rsx_shaders.vp_analyze_inputs(payload) {
-            .Ok(a) => {
-                push_frame_hdr(mut frame_out, a.instr_count.to_i32(), a.input_mask, if a.exact { 1u32 } else { 0u32 }, 0u32)
-                return frame_out.len()
-            }
-            .Err(_) => return push_error_frame(mut frame_out),
+        let (ic, mask, exact) = vp_analyze_inputs_fast(payload)
+        if ic < 0i32 {
+            return push_error_frame(mut frame_out)
         }
+        push_frame_hdr(mut frame_out, ic, mask, exact, 0u32)
+        return frame_out.len()
     }
     if op == BH_OP_RSX_FP_HLSL {
         st.fp_calls += 1u64

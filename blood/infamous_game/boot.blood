@@ -234,7 +234,21 @@ pub fn InfamousSession.tick_frame(mut s: InfamousSession, now_ns: u64) -> FrameT
     s.clock.record_fifo_drain()
 
     let now_ms = now_ns / NS_PER_MS
-    let trainer_report = s.trainer.tick(mut s.vm, now_ms)
+    let trainer_report = if s.trainer.enabled {
+        s.trainer.tick(mut s.vm, now_ms)
+    } else {
+        TrainerTickReport {
+            player_ea: 0u32,
+            health_updated: false,
+            energy_updated: false,
+            xp_updated: false,
+            karma_updated: false,
+            enemies_killed: 0,
+            civilians_killed: 0,
+            cole_hidden: false,
+            refresh_requested: false,
+        }
+    }
     if s.mode is .Infamous {
         s.car.frame_tick(mut s.vm, s.frames_presented.to_u32(), s.ab_phase)
     }

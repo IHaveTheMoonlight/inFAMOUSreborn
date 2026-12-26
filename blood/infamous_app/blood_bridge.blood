@@ -48,6 +48,7 @@ pub struct BridgeState {
     pub last_nid_valid: bool
     pub last_nid: u32
     pub last_nid_frame: std.bytes.Bytes
+    pub shader_scratch: std.bytes.Bytes
     pub stop_requested: bool
 }
 
@@ -65,6 +66,7 @@ pub fn BridgeState.new(blood_mod_count: u32, total_mod_count: u32) -> BridgeStat
         last_nid_valid: false,
         last_nid: 0u32,
         last_nid_frame: std.bytes.Bytes.with_capacity(128u64),
+        shader_scratch: std.bytes.Bytes.with_capacity(8192u64),
         stop_requested: false,
     }
 }
@@ -190,9 +192,12 @@ pub fn BridgeState.dispatch(
         if instrs == 0u32 {
             return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] }
         }
-        match ps3_rsx_shaders.vp_decompile_hlsl_bytes_ex(payload, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
-            .Ok(hlsl) => {
-                let bytes = std.bytes.Bytes.into_vec(move hlsl)
+        match ps3_rsx_shaders.vp_decompile_hlsl_into_ex(payload, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS, mut st.shader_scratch) {
+            .Ok(()) => {
+                let raw = st.shader_scratch.view_of()
+                let exact_buf = std.bytes.Bytes.with_capacity(raw.len())
+                exact_buf.push_bytes(raw)
+                let bytes = std.bytes.Bytes.into_vec(move exact_buf)
                 if st.shader_cache.len() < 4096u64 {
                     st.shader_cache.insert(ckey, CachedShader {
                         status: instrs.to_i32(),
@@ -234,9 +239,12 @@ pub fn BridgeState.dispatch(
         let prog_bytes = ps3_rsx_shaders.fp_program_size(payload)
         let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
         if buffered {
-            match ps3_rsx_shaders.fp_decompile_hlsl_buffered_bytes_ex(payload, ctrl, tex_cube_mask) {
-                .Ok((hlsl, kcount)) => {
-                    let bytes = std.bytes.Bytes.into_vec(move hlsl)
+            match ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(payload, ctrl, tex_cube_mask, mut st.shader_scratch) {
+                .Ok(kcount) => {
+                    let raw = st.shader_scratch.view_of()
+                    let exact_buf = std.bytes.Bytes.with_capacity(raw.len())
+                    exact_buf.push_bytes(raw)
+                    let bytes = std.bytes.Bytes.into_vec(move exact_buf)
                     if st.shader_cache.len() < 4096u64 {
                         st.shader_cache.insert(ckey, CachedShader {
                             status: instr_est.to_i32(),
@@ -257,9 +265,12 @@ pub fn BridgeState.dispatch(
                 .Err(_) => return BridgeResponse { status: -1i32, out0: 0u32, out1: 0u32, payload: [] },
             }
         }
-        match ps3_rsx_shaders.fp_decompile_hlsl_bytes_ex(payload, ctrl, tex_cube_mask) {
-            .Ok(hlsl) => {
-                let bytes = std.bytes.Bytes.into_vec(move hlsl)
+        match ps3_rsx_shaders.fp_decompile_hlsl_into_ex(payload, ctrl, tex_cube_mask, mut st.shader_scratch) {
+            .Ok(()) => {
+                let raw = st.shader_scratch.view_of()
+                let exact_buf = std.bytes.Bytes.with_capacity(raw.len())
+                exact_buf.push_bytes(raw)
+                let bytes = std.bytes.Bytes.into_vec(move exact_buf)
                 if st.shader_cache.len() < 4096u64 {
                     st.shader_cache.insert(ckey, CachedShader {
                         status: instr_est.to_i32(),
@@ -465,19 +476,21 @@ pub fn BridgeState.dispatch_into(
         let prog_bytes = ps3_rsx_shaders.fp_program_size(payload)
         let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
         if buffered {
-            match ps3_rsx_shaders.fp_decompile_hlsl_buffered_bytes_ex(payload, ctrl, tex_cube_mask) {
-                .Ok((hlsl, kcount)) => {
-                    let raw = hlsl.view_of()
+            match ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(payload, ctrl, tex_cube_mask, mut st.shader_scratch) {
+                .Ok(kcount) => {
+                    let raw = st.shader_scratch.view_of()
                     push_frame_hdr_cap(mut frame_out, instr_est.to_i32(), kcount, 0u32, raw.len().to_u32(), raw.len())
                     frame_out.push_bytes(raw)
                     if st.shader_cache.len() < 4096u64 {
+                        let cached = std.bytes.Bytes.with_capacity(raw.len())
+                        cached.push_bytes(raw)
                         st.shader_cache.insert(ckey, CachedShader {
                             status: instr_est.to_i32(),
                             out0: kcount,
                             out1: 0u32,
                             ucode_len: payload.len(),
                             ucode_hash: phash,
-                            payload: std.bytes.Bytes.into_vec(move hlsl),
+                            payload: std.bytes.Bytes.into_vec(move cached),
                         })
                     }
                     return frame_out.len()
@@ -485,19 +498,21 @@ pub fn BridgeState.dispatch_into(
                 .Err(_) => return push_error_frame(mut frame_out),
             }
         }
-        match ps3_rsx_shaders.fp_decompile_hlsl_bytes_ex(payload, ctrl, tex_cube_mask) {
-            .Ok(hlsl) => {
-                let raw = hlsl.view_of()
+        match ps3_rsx_shaders.fp_decompile_hlsl_into_ex(payload, ctrl, tex_cube_mask, mut st.shader_scratch) {
+            .Ok(()) => {
+                let raw = st.shader_scratch.view_of()
                 push_frame_hdr_cap(mut frame_out, instr_est.to_i32(), 0u32, 0u32, raw.len().to_u32(), raw.len())
                 frame_out.push_bytes(raw)
                 if st.shader_cache.len() < 4096u64 {
+                    let cached = std.bytes.Bytes.with_capacity(raw.len())
+                    cached.push_bytes(raw)
                     st.shader_cache.insert(ckey, CachedShader {
                         status: instr_est.to_i32(),
                         out0: 0u32,
                         out1: 0u32,
                         ucode_len: payload.len(),
                         ucode_hash: phash,
-                        payload: std.bytes.Bytes.into_vec(move hlsl),
+                        payload: std.bytes.Bytes.into_vec(move cached),
                     })
                 }
                 return frame_out.len()
@@ -525,19 +540,21 @@ pub fn BridgeState.dispatch_into(
         if instrs == 0u32 {
             return push_error_frame(mut frame_out)
         }
-        match ps3_rsx_shaders.vp_decompile_hlsl_bytes_ex(payload, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
-            .Ok(hlsl) => {
-                let raw = hlsl.view_of()
+        match ps3_rsx_shaders.vp_decompile_hlsl_into_ex(payload, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS, mut st.shader_scratch) {
+            .Ok(()) => {
+                let raw = st.shader_scratch.view_of()
                 push_frame_hdr_cap(mut frame_out, instrs.to_i32(), instrs, 0u32, raw.len().to_u32(), raw.len())
                 frame_out.push_bytes(raw)
                 if st.shader_cache.len() < 4096u64 {
+                    let cached = std.bytes.Bytes.with_capacity(raw.len())
+                    cached.push_bytes(raw)
                     st.shader_cache.insert(ckey, CachedShader {
                         status: instrs.to_i32(),
                         out0: instrs,
                         out1: 0u32,
                         ucode_len: payload.len(),
                         ucode_hash: phash,
-                        payload: std.bytes.Bytes.into_vec(move hlsl),
+                        payload: std.bytes.Bytes.into_vec(move cached),
                     })
                 }
                 return frame_out.len()

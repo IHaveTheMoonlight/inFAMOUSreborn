@@ -93,45 +93,60 @@ pub fn native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
 @overflow(wrap)
 pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     let ls = ctx.ls.items.slice_mut(0x1290u64, 0x12A0u64)
-    let raw = std.simd.u32x4.to_array(std.simd.u32x4.load(ls, 0u64))
-    let w0 = std.u32.swap_bytes(raw[0])
-    let w1 = std.u32.swap_bytes(raw[1])
-    let w2 = std.u32.swap_bytes(raw[2])
-    let w3 = std.u32.swap_bytes(raw[3])
-    let lz0 = std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
-    if w0 == 0xFFFFFFFFu32 {
-        let lz1 = if w1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
-        let lz2 = if w2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
-        let lz3 = if w3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
+    let raw0 = std.bytes.load_u32_le(ls, 0u64)
+    let raw1 = std.bytes.load_u32_le(ls, 4u64)
+    let raw2 = std.bytes.load_u32_le(ls, 8u64)
+    let raw3 = std.bytes.load_u32_le(ls, 12u64)
+    let w0 = std.u32.swap_bytes(raw0)
+    let w1 = std.u32.swap_bytes(raw1)
+    let w2 = std.u32.swap_bytes(raw2)
+    let w3 = std.u32.swap_bytes(raw3)
+    if raw0 == 0xFFFFFFFFu32 {
+        let lz1 = if raw1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
+        let lz2 = if raw2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
+        let lz3 = if raw3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
         ctx.gpr[5] = ps3_core.U128.splat_u32(1u32)
         ctx.gpr[74] = ps3_core.U128 { w0, w1, w2, w3 }
         ctx.gpr[3] = ps3_core.U128 { w0: 32u32, w1: lz1, w2: lz2, w3: lz3 }
         ctx.gpr[75] = ps3_core.U128 {
             w0: 0xFFFFFFFFu32,
-            w1: if w1 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-            w2: if w2 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-            w3: if w3 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
+            w1: if raw1 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
+            w2: if raw2 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
+            w3: if raw3 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
         }
         ctx.pc = 0x291Cu32
         return false
     }
-    let lz1 = if w1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
-    let lz2 = if w2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
-    let lz3 = if w3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
+    let lz0 = std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
     let nw0 = w0 | (0x80000000u32 >> lz0)
-    let nw1 = if lz1 < 32u32 { w1 | (0x80000000u32 >> lz1) } else { w1 }
-    let nw2 = if lz2 < 32u32 { w2 | (0x80000000u32 >> lz2) } else { w2 }
-    let nw3 = if lz3 < 32u32 { w3 | (0x80000000u32 >> lz3) } else { w3 }
-    std.simd.u32x4.store(
-        std.simd.u32x4.from_array([
-            std.u32.swap_bytes(nw0),
-            std.u32.swap_bytes(nw1),
-            std.u32.swap_bytes(nw2),
-            std.u32.swap_bytes(nw3),
-        ]),
-        mut ls,
-        0u64,
-    )
+    std.bytes.store_u32_le_slice(mut ls, 0u64, std.u32.swap_bytes(nw0))
+    let lz1: u32 = 32u32
+    let nw1: u32 = 0xFFFFFFFFu32
+    let eq1: u32 = 0xFFFFFFFFu32
+    if raw1 != 0xFFFFFFFFu32 {
+        lz1 = std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
+        nw1 = w1 | (0x80000000u32 >> lz1)
+        eq1 = 0u32
+        std.bytes.store_u32_le_slice(mut ls, 4u64, std.u32.swap_bytes(nw1))
+    }
+    let lz2: u32 = 32u32
+    let nw2: u32 = 0xFFFFFFFFu32
+    let eq2: u32 = 0xFFFFFFFFu32
+    if raw2 != 0xFFFFFFFFu32 {
+        lz2 = std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
+        nw2 = w2 | (0x80000000u32 >> lz2)
+        eq2 = 0u32
+        std.bytes.store_u32_le_slice(mut ls, 8u64, std.u32.swap_bytes(nw2))
+    }
+    let lz3: u32 = 32u32
+    let nw3: u32 = 0xFFFFFFFFu32
+    let eq3: u32 = 0xFFFFFFFFu32
+    if raw3 != 0xFFFFFFFFu32 {
+        lz3 = std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
+        nw3 = w3 | (0x80000000u32 >> lz3)
+        eq3 = 0u32
+        std.bytes.store_u32_le_slice(mut ls, 12u64, std.u32.swap_bytes(nw3))
+    }
     ctx.gpr[3] = ps3_core.U128 {
         w0: 31u32 - lz0,
         w1: 31u32 - lz1,
@@ -140,12 +155,7 @@ pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     }
     ctx.gpr[5] = ps3_core.U128 { w0: nw0, w1: nw1, w2: nw2, w3: nw3 }
     ctx.gpr[74] = ps3_core.U128 { w0, w1, w2, w3 }
-    ctx.gpr[75] = ps3_core.U128 {
-        w0: 0u32,
-        w1: if w1 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if w2 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if w3 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    ctx.gpr[75] = ps3_core.U128 { w0: 0u32, w1: eq1, w2: eq2, w3: eq3 }
     ctx.pc = ctx.gpr[4].w0
     true
 }
@@ -569,42 +579,41 @@ pub fn native_skin_verts_4bone_simd(
     let off: u64 = 0u64
     if (nb & (nb - 1u64)) == 0u64 {
         let bmask = nb - 1u64
-        // 256-bit f32x8 bone-pair FMA (1 vert/iter: zero spills, zero bounds checks, parallel bone lookups).
+        // Blended-matrix 256-bit f32x8 skinning: adjacent rows (r0,r1) and (r2,r3)
+        // of each 64B Mat4 form two contiguous 32B loads, enabling Zen 2 memory-folded
+        // vmulps/vfmadd231ps ymm with zero vinsertf128 and zero vpermps cross-lane stalls.
         while off + 4u64 <= total {
             let p = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(pos, off))
             let w = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(weights, off))
             let idx = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(indices, off))
-            let k0 = idx[0].to_u64() & bmask
-            let k1 = idx[1].to_u64() & bmask
-            let k2 = idx[2].to_u64() & bmask
-            let k3 = idx[3].to_u64() & bmask
 
-            let px = std.simd.f32x8.splat(p[0])
-            let py = std.simd.f32x8.splat(p[1])
-            let pz = std.simd.f32x8.splat(p[2])
+            let b0 = bones[idx[0].to_u64() & bmask]
+            let b1 = bones[idx[1].to_u64() & bmask]
+            let b2 = bones[idx[2].to_u64() & bmask]
+            let b3 = bones[idx[3].to_u64() & bmask]
 
-            let b0 = bones[k0]
-            let b1 = bones[k1]
-            let b2 = bones[k2]
-            let b3 = bones[k3]
+            let w0 = std.simd.f32x8.splat(w[0])
+            let w1 = std.simd.f32x8.splat(w[1])
+            let w2 = std.simd.f32x8.splat(w[2])
+            let w3 = std.simd.f32x8.splat(w[3])
 
-            let t01 = std.simd.f32x8.fma(
-                pz, mat_pair_row(b0.r2, b1.r2),
+            let m01 = std.simd.f32x8.fma(
+                mat_pair_row(b3.r0, b3.r1), w3,
                 std.simd.f32x8.fma(
-                    py, mat_pair_row(b0.r1, b1.r1),
-                    std.simd.f32x8.fma(px, mat_pair_row(b0.r0, b1.r0), mat_pair_row(b0.r3, b1.r3)),
+                    mat_pair_row(b2.r0, b2.r1), w2,
+                    std.simd.f32x8.fma(mat_pair_row(b1.r0, b1.r1), w1, mat_pair_row(b0.r0, b0.r1) * w0),
                 ),
             )
-            let t23 = std.simd.f32x8.fma(
-                pz, mat_pair_row(b2.r2, b3.r2),
+            let m23 = std.simd.f32x8.fma(
+                mat_pair_row(b3.r2, b3.r3), w3,
                 std.simd.f32x8.fma(
-                    py, mat_pair_row(b2.r1, b3.r1),
-                    std.simd.f32x8.fma(px, mat_pair_row(b2.r0, b3.r0), mat_pair_row(b2.r3, b3.r3)),
+                    mat_pair_row(b2.r2, b2.r3), w2,
+                    std.simd.f32x8.fma(mat_pair_row(b1.r2, b1.r3), w1, mat_pair_row(b0.r2, b0.r3) * w0),
                 ),
             )
-            let w01 = std.simd.f32x8.from_array([w[0], w[0], w[0], w[0], w[1], w[1], w[1], w[1]])
-            let w23 = std.simd.f32x8.from_array([w[2], w[2], w[2], w[2], w[3], w[3], w[3], w[3]])
-            let sa = std.simd.f32x8.to_array(std.simd.f32x8.fma(t23, w23, t01 * w01))
+            let pxy = std.simd.f32x8.from_array([p[0], p[0], p[0], p[0], p[1], p[1], p[1], p[1]])
+            let pz1 = std.simd.f32x8.from_array([p[2], p[2], p[2], p[2], 1.0f32, 1.0f32, 1.0f32, 1.0f32])
+            let sa = std.simd.f32x8.to_array(std.simd.f32x8.fma(m23, pz1, m01 * pxy))
             std.simd.f32x4.store_slice(
                 std.simd.f32x4.from_array([sa[0] + sa[4], sa[1] + sa[5], sa[2] + sa[6], sa[3] + sa[7]]),
                 mut out_pos,

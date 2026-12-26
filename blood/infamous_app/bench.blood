@@ -906,6 +906,42 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         results.push(make_entry("rsx_fp_decompile_hlsl_cold", "rsx_shaders", iters, dt, fp_prog.len(), da, "10-op FP+K -> HLSL"))
     }
 
+    if should_run("rsx_vp_decompile_hlsl_into", filter) {
+        let scratch = std.bytes.Bytes.with_capacity(8192u64)
+        let iters = 1000u64 * scale
+        for _w in 0u64..20u64 {
+            let _ = ps3_rsx_shaders.vp_decompile_hlsl_into(vp_prog.view_of(), mut scratch)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            if ps3_rsx_shaders.vp_decompile_hlsl_into(vp_prog.view_of(), mut scratch) is .Ok(()) {
+                sink = sink.wrapping_add(scratch.len())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_vp_decompile_hlsl_into", "rsx_shaders", iters, dt, vp_prog.len(), da, "16-op VP -> HLSL (0-alloc Bytes)"))
+    }
+
+    if should_run("rsx_fp_decompile_hlsl_into", filter) {
+        let scratch = std.bytes.Bytes.with_capacity(8192u64)
+        let iters = 1000u64 * scale
+        for _w in 0u64..20u64 {
+            let _ = ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_prog.view_of(), 0u32, 0u32, mut scratch)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            if ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_prog.view_of(), 0u32, 0u32, mut scratch) is .Ok(kc) {
+                sink = sink.wrapping_add(scratch.len() + kc.to_u64())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_fp_decompile_hlsl_into", "rsx_shaders", iters, dt, fp_prog.len(), da, "10-op FP+K -> HLSL (0-alloc Bytes)"))
+    }
+
     // ------------------------------------------------------------------------
     // Suite 3: Pure-Blood Live Hybrid RPC Bridge Dispatch (Warm + Loopback)
     // ------------------------------------------------------------------------
@@ -1482,6 +1518,23 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
         results.push(make_entry("bridge_spu_28F0_tag_alloc", "blood_bridge", iters, dt, 0u64, da, "bridge SPU 28F0 full 128b 32x"))
+    }
+
+    if should_run("bridge_spu_28F0_tag_batch", filter) {
+        let ls16: [u8; 16] = [0u8; 16]
+        let out_w: [u32; 8] = [0u32; 8]
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let z = std.u8.black_box(0u8)
+            for j in 0u64..16u64 { ls16[j] = z }
+            let tag = ps3_blood_bridge.spu_28F0_batch_impl(mut ls16, 32u32, mut out_w)
+            sink = sink.wrapping_add(tag.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_28F0_tag_batch", "blood_bridge", iters, dt, 0u64, da, "bridge SPU 28F0 batched 128b 32x"))
     }
 
     if should_run("bridge_spu_2930_bitrange", filter) {

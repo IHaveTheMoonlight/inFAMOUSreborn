@@ -5372,45 +5372,63 @@ pub fn pmwws_spu_func_000028F0(mut ctx: ps3_cpu_state.SpuContext, mut rt: ps3_sp
     let _ = rt
     let _ = vm
     let ls = ctx.ls.items.slice_mut(0x1290u64, 0x12A0u64)
-    let raw = std.simd.u32x4.to_array(std.simd.u32x4.load(ls, 0u64))
-    let w0 = std.u32.swap_bytes(raw[0])
-    let w1 = std.u32.swap_bytes(raw[1])
-    let w2 = std.u32.swap_bytes(raw[2])
-    let w3 = std.u32.swap_bytes(raw[3])
-    let lz0 = std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
-    if w0 == 0xFFFFFFFFu32 {
-        let lz1 = if w1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
-        let lz2 = if w2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
-        let lz3 = if w3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
+    let raw0 = std.bytes.load_u32_le(ls, 0u64)
+    let raw1 = std.bytes.load_u32_le(ls, 4u64)
+    let raw2 = std.bytes.load_u32_le(ls, 8u64)
+    let raw3 = std.bytes.load_u32_le(ls, 12u64)
+    let w0 = std.u32.swap_bytes(raw0)
+    let w1 = std.u32.swap_bytes(raw1)
+    let w2 = std.u32.swap_bytes(raw2)
+    let w3 = std.u32.swap_bytes(raw3)
+    if raw0 == 0xFFFFFFFFu32 {
+        let lz1 = if raw1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
+        let lz2 = if raw2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
+        let lz3 = if raw3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
         ctx.gpr[3] = ps3_core.U128 { w0: 32u32, w1: lz1, w2: lz2, w3: lz3 }
         ctx.gpr[5] = ps3_core.U128.splat_u32(1u32)
         ctx.gpr[74] = ps3_core.U128 { w0, w1, w2, w3 }
         ctx.gpr[75] = ps3_core.U128 {
             w0: 0xFFFFFFFFu32,
-            w1: if w1 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-            w2: if w2 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-            w3: if w3 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
+            w1: if raw1 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
+            w2: if raw2 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
+            w3: if raw3 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
         }
         ctx.pc = 0x291Cu32
         return
     }
-    let lz1 = if w1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
-    let lz2 = if w2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
-    let lz3 = if w3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
+    let lz0 = std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
     let nw0 = w0 | (0x80000000u32 >> lz0)
-    let nw1 = if lz1 < 32u32 { w1 | (0x80000000u32 >> lz1) } else { w1 }
-    let nw2 = if lz2 < 32u32 { w2 | (0x80000000u32 >> lz2) } else { w2 }
-    let nw3 = if lz3 < 32u32 { w3 | (0x80000000u32 >> lz3) } else { w3 }
-    std.simd.u32x4.store(
-        std.simd.u32x4.from_array([
-            std.u32.swap_bytes(nw0),
-            std.u32.swap_bytes(nw1),
-            std.u32.swap_bytes(nw2),
-            std.u32.swap_bytes(nw3),
-        ]),
-        mut ls,
-        0u64,
-    )
+    // Four individual 32-bit movbe stores (guarded per lane) avoid LLVM SLP
+    // merging them into a 128-bit vmovdqu that triggers Zen 2 STLF stalls on
+    // the next call's four 32-bit loads.
+    std.bytes.store_u32_le_slice(mut ls, 0u64, std.u32.swap_bytes(nw0))
+    let lz1: u32 = 32u32
+    let nw1: u32 = 0xFFFFFFFFu32
+    let eq1: u32 = 0xFFFFFFFFu32
+    if raw1 != 0xFFFFFFFFu32 {
+        lz1 = std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
+        nw1 = w1 | (0x80000000u32 >> lz1)
+        eq1 = 0u32
+        std.bytes.store_u32_le_slice(mut ls, 4u64, std.u32.swap_bytes(nw1))
+    }
+    let lz2: u32 = 32u32
+    let nw2: u32 = 0xFFFFFFFFu32
+    let eq2: u32 = 0xFFFFFFFFu32
+    if raw2 != 0xFFFFFFFFu32 {
+        lz2 = std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
+        nw2 = w2 | (0x80000000u32 >> lz2)
+        eq2 = 0u32
+        std.bytes.store_u32_le_slice(mut ls, 8u64, std.u32.swap_bytes(nw2))
+    }
+    let lz3: u32 = 32u32
+    let nw3: u32 = 0xFFFFFFFFu32
+    let eq3: u32 = 0xFFFFFFFFu32
+    if raw3 != 0xFFFFFFFFu32 {
+        lz3 = std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
+        nw3 = w3 | (0x80000000u32 >> lz3)
+        eq3 = 0u32
+        std.bytes.store_u32_le_slice(mut ls, 12u64, std.u32.swap_bytes(nw3))
+    }
     let ret_pc = ctx.gpr[4].w0
     if (ret_pc & ps3_cpu_state.SPU_LS_MASK) == 0x000028F0u32 {
         pmwws_28F0_self_loop(mut ctx)
@@ -5424,12 +5442,7 @@ pub fn pmwws_spu_func_000028F0(mut ctx: ps3_cpu_state.SpuContext, mut rt: ps3_sp
     }
     ctx.gpr[5] = ps3_core.U128 { w0: nw0, w1: nw1, w2: nw2, w3: nw3 }
     ctx.gpr[74] = ps3_core.U128 { w0, w1, w2, w3 }
-    ctx.gpr[75] = ps3_core.U128 {
-        w0: 0u32,
-        w1: if w1 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if w2 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if w3 == 0xFFFFFFFFu32 { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    ctx.gpr[75] = ps3_core.U128 { w0: 0u32, w1: eq1, w2: eq2, w3: eq3 }
     ctx.pc = ret_pc
 }
 

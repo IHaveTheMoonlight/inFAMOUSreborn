@@ -772,22 +772,56 @@ pub fn native_ppu_0041D028_lanes_done(
     bucket: u32,
     target: u32,
 ) -> u32 {
-    let base = vm.read_u32(mgr_ea)
+    let ci0 = (mgr_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+    let off0 = (mgr_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let base: u32 = if off0 <= ps3_vm.VM_CHUNK_SIZE - 4u64 {
+        let s0 = vm.page_dir[ci0]
+        if s0 < 0i32 { 0u32 } else { std.bytes.load_u32_be(vm.chunks[s0.to_u64()].view_of(), off0) }
+    } else {
+        vm.read_u32(mgr_ea)
+    }
     let slot = base + 0x40u32 + ((bucket << 4u32) & 0xFFFFFFF0u32)
-    let v = vm.read_u128(slot)
-    let m = (v.w0 & 0xFFFFu32)
-    let c1 = (v.w1 >> 16u32)
-    if c1 < m { m = c1 }
-    let c2 = (v.w1 & 0xFFFFu32)
-    if c2 < m { m = c2 }
-    let c3 = (v.w2 >> 16u32)
-    if c3 < m { m = c3 }
-    let c4 = (v.w2 & 0xFFFFu32)
-    if c4 < m { m = c4 }
-    let c5 = (v.w3 >> 16u32)
-    if c5 < m { m = c5 }
-    let c6 = (v.w3 & 0xFFFFu32)
-    if c6 < m { m = c6 }
+    let ci1 = (slot >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+    let off1 = (slot & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let m: u32 = 0u32
+    if off1 <= ps3_vm.VM_CHUNK_SIZE - 16u64 {
+        let s1 = vm.page_dir[ci1]
+        if s1 >= 0i32 {
+            let chunk = vm.chunks[s1.to_u64()].view_of()
+            let w0 = std.bytes.load_u32_be(chunk, off1)
+            let w1 = std.bytes.load_u32_be(chunk, off1 + 4u64)
+            let w2 = std.bytes.load_u32_be(chunk, off1 + 8u64)
+            let w3 = std.bytes.load_u32_be(chunk, off1 + 12u64)
+            m = w0 & 0xFFFFu32
+            let c1 = w1 >> 16u32
+            if c1 < m { m = c1 }
+            let c2 = w1 & 0xFFFFu32
+            if c2 < m { m = c2 }
+            let c3 = w2 >> 16u32
+            if c3 < m { m = c3 }
+            let c4 = w2 & 0xFFFFu32
+            if c4 < m { m = c4 }
+            let c5 = w3 >> 16u32
+            if c5 < m { m = c5 }
+            let c6 = w3 & 0xFFFFu32
+            if c6 < m { m = c6 }
+        }
+    } else {
+        let v = vm.read_u128(slot)
+        m = v.w0 & 0xFFFFu32
+        let c1 = v.w1 >> 16u32
+        if c1 < m { m = c1 }
+        let c2 = v.w1 & 0xFFFFu32
+        if c2 < m { m = c2 }
+        let c3 = v.w2 >> 16u32
+        if c3 < m { m = c3 }
+        let c4 = v.w2 & 0xFFFFu32
+        if c4 < m { m = c4 }
+        let c5 = v.w3 >> 16u32
+        if c5 < m { m = c5 }
+        let c6 = v.w3 & 0xFFFFu32
+        if c6 < m { m = c6 }
+    }
     if m < target { 0u32 } else { 1u32 }
 }
 

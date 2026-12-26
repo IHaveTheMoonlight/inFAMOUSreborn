@@ -78,6 +78,7 @@ extern int64_t blood_rtc_tick_to_unix(uint64_t tick);
 extern uint64_t blood_rtc_unix_to_tick(int64_t unix_sec);
 extern int32_t blood_sha1_hash(const uint8_t *data_ptr, size_t data_len, uint8_t *out20_ptr, size_t out20_len);
 extern int32_t blood_spu_28F0(uint8_t *ls16_ptr, size_t ls16_len, uint32_t *out_words_ptr, size_t out_words_len);
+extern int32_t blood_spu_28F0_batch(uint8_t *ls16_ptr, size_t ls16_len, uint32_t count, uint32_t *out_words_ptr, size_t out_words_len);
 extern int32_t blood_spu_2930(uint32_t start_bit, uint32_t bit_len, uint32_t *out8_ptr, size_t out8_len);
 extern int32_t blood_spu_aabb_unpack_be(const uint8_t *src8_ptr, size_t src8_len, float *out_minmax_ptr, size_t out_minmax_len);
 extern int32_t blood_spu_channel_is_mfc(uint32_t ch);

@@ -139,17 +139,14 @@ pub fn blood_rsx_vp_decompile_hlsl(
     branch_base: u32,
     mut out: [u8],
 ) -> i32 {
-    let instrs = ps3_rsx_shaders.vp_program_size_instrs(ucode)
-    if instrs == 0u32 { return -1i32 }
-    match ps3_rsx_shaders.vp_decompile_hlsl_bytes_ex(ucode, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
-        .Ok(hlsl) => {
-            let raw = hlsl.view_of()
-            if raw.len() + 1u64 > out.len() { return -2i32 }
-            let _ = std.slice.copy_bytes(mut out, raw)
-            out[raw.len()] = 0u8
+    if out.len() == 0u64 { return -2i32 }
+    match ps3_rsx_shaders.vp_decompile_hlsl_into_slice(ucode, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS, mut out) {
+        .Ok((written, instrs)) => {
+            if written >= out.len() { return -2i32 }
+            out[written] = 0u8
             instrs.to_i32()
         }
-        .Err(_) => -1i32,
+        .Err(code) => code,
     }
 }
 
@@ -161,34 +158,20 @@ priv fn fp_decompile_hlsl_impl(
     mut out: [u8],
     mut out_kcount: [u32],
 ) -> i32 {
-    if buffered != 0u32 {
-        match ps3_rsx_shaders.fp_decompile_hlsl_buffered_bytes_ex(ucode, ctrl, tex_cube_mask) {
-            .Ok((hlsl, kcount)) => {
-                let raw = hlsl.view_of()
-                if raw.len() + 1u64 > out.len() { return -2i32 }
-                let _ = std.slice.copy_bytes(mut out, raw)
-                out[raw.len()] = 0u8
-                if out_kcount.len() >= 1u64 { out_kcount[0] = kcount }
-                let prog_bytes = ps3_rsx_shaders.fp_program_size(ucode)
-                let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
-                instr_est.to_i32()
+    if out.len() == 0u64 { return -2i32 }
+    let is_buf = buffered != 0u32
+    match ps3_rsx_shaders.fp_decompile_hlsl_into_slice(ucode, ctrl, tex_cube_mask, is_buf, mut out) {
+        .Ok((written, kcount)) => {
+            if written >= out.len() { return -2i32 }
+            out[written] = 0u8
+            if out_kcount.len() >= 1u64 {
+                out_kcount[0] = if is_buf { kcount } else { 0u32 }
             }
-            .Err(_) => -1i32,
+            let prog_bytes = ps3_rsx_shaders.fp_program_size(ucode)
+            let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
+            instr_est.to_i32()
         }
-    } else {
-        match ps3_rsx_shaders.fp_decompile_hlsl_bytes_ex(ucode, ctrl, tex_cube_mask) {
-            .Ok(hlsl) => {
-                let raw = hlsl.view_of()
-                if raw.len() + 1u64 > out.len() { return -2i32 }
-                let _ = std.slice.copy_bytes(mut out, raw)
-                out[raw.len()] = 0u8
-                if out_kcount.len() >= 1u64 { out_kcount[0] = 0u32 }
-                let prog_bytes = ps3_rsx_shaders.fp_program_size(ucode)
-                let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
-                instr_est.to_i32()
-            }
-            .Err(_) => -1i32,
-        }
+        .Err(code) => code,
     }
 }
 
@@ -1690,6 +1673,85 @@ pub fn blood_spu_28F0(mut ls16: [u8], mut out_words: [u32]) -> i32 {
     spu_28F0_impl(mut ls16, mut out_words)
 }
 
+/// Helper: apply `steps` MSB-first bit allocations to one 32-bit word.
+/// O(1) for contiguous trailing zeros (common case), exact loop fallback otherwise.
+/// Returns (updated_word, last_allocated_bit_or_0xFFFFFFFF_if_overflowed_during_steps).
+@inline
+@overflow(wrap)
+priv fn spu_28F0_fill_word(w_in: u32, steps: u32) -> (u32, u32) {
+    if steps == 0u32 { return (w_in, 0xFFFFFFFFu32) }
+    if w_in == 0xFFFFFFFFu32 { return (0xFFFFFFFFu32, 0xFFFFFFFFu32) }
+    let inv = w_in ^ 0xFFFFFFFFu32
+    if (inv & inv.wrapping_add(1u32)) == 0u32 {
+        let lz = std.u32.leading_zeros(inv)
+        let avail = 32u32 - lz
+        if steps > avail {
+            return (0xFFFFFFFFu32, 0xFFFFFFFFu32)
+        }
+        if steps == avail {
+            return (0xFFFFFFFFu32, 0u32)
+        }
+        let rem = avail - steps
+        return (0xFFFFFFFFu32 << rem, rem)
+    }
+    let w = w_in
+    let last: u32 = 0xFFFFFFFFu32
+    for _k in 0u32..steps {
+        if w == 0xFFFFFFFFu32 {
+            return (0xFFFFFFFFu32, 0xFFFFFFFFu32)
+        }
+        last = 31u32 - std.u32.leading_zeros(w ^ 0xFFFFFFFFu32)
+        w |= 1u32 << last
+    }
+    (w, last)
+}
+
+/// Batched SPU 28F0 DMA tag allocator keeping all 4 big-endian words in registers
+/// across `count` allocations (1 load at entry, 1 store at exit, O(1) fast path per word).
+/// Returns the last allocated tag index (or -1 if lane 0 filled up), and writes the
+/// final 4 updated words + 4 indices into `out_words` when `out_words.len() >= 8`.
+@inline
+@overflow(wrap)
+pub fn spu_28F0_batch_impl(mut ls16: [u8], count: u32, mut out_words: [u32]) -> i32 {
+    if ls16.len() < 16u64 || count == 0u32 { return -1i32 }
+    let w0 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 0u64))
+    let w1 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 4u64))
+    let w2 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 8u64))
+    let w3 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 12u64))
+    let avail0 = std.u32.popcount(w0 ^ 0xFFFFFFFFu32)
+    let overflow = count > avail0
+    let steps = if overflow { avail0 } else { count }
+    let (nw0, i0) = spu_28F0_fill_word(w0, steps)
+    let (nw1, i1) = spu_28F0_fill_word(w1, steps)
+    let (nw2, i2) = spu_28F0_fill_word(w2, steps)
+    let (nw3, i3) = spu_28F0_fill_word(w3, steps)
+    std.bytes.store_u32_le_slice(mut ls16, 0u64, std.u32.swap_bytes(nw0))
+    std.bytes.store_u32_le_slice(mut ls16, 4u64, std.u32.swap_bytes(nw1))
+    std.bytes.store_u32_le_slice(mut ls16, 8u64, std.u32.swap_bytes(nw2))
+    std.bytes.store_u32_le_slice(mut ls16, 12u64, std.u32.swap_bytes(nw3))
+    if overflow {
+        if out_words.len() >= 8u64 {
+            out_words[0] = nw0; out_words[1] = nw1; out_words[2] = nw2; out_words[3] = nw3
+            out_words[4] = 32u32
+            out_words[5] = std.u32.leading_zeros(nw1 ^ 0xFFFFFFFFu32)
+            out_words[6] = std.u32.leading_zeros(nw2 ^ 0xFFFFFFFFu32)
+            out_words[7] = std.u32.leading_zeros(nw3 ^ 0xFFFFFFFFu32)
+        }
+        return -1i32
+    }
+    if out_words.len() >= 8u64 {
+        out_words[0] = nw0; out_words[1] = nw1; out_words[2] = nw2; out_words[3] = nw3
+        out_words[4] = i0; out_words[5] = i1; out_words[6] = i2; out_words[7] = i3
+    }
+    i0.to_i32()
+}
+
+@export("blood_spu_28F0_batch")
+@overflow(wrap)
+pub fn blood_spu_28F0_batch(mut ls16: [u8], count: u32, mut out_words: [u32]) -> i32 {
+    spu_28F0_batch_impl(mut ls16, count, mut out_words)
+}
+
 @inline
 @overflow(wrap)
 priv fn bridge_be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
@@ -2464,4 +2526,89 @@ test "bridge wave 38 native kernel exports parity" {
             assert out8_w[4] == q1.w0 && out8_w[5] == q1.w1 && out8_w[6] == q1.w2 && out8_w[7] == q1.w3
         }
     }
+
+    // 7. blood_spu_28F0_batch matches 32x sequential blood_spu_28F0 (empty, holey, and overflow)
+    let seq16: [u8; 16] = [0u8; 16]
+    let bat16: [u8; 16] = [0u8; 16]
+    let seq_w: [u32; 8] = [0u32; 8]
+    let bat_w: [u32; 8] = [0u32; 8]
+    let last_seq: i32 = -1i32
+    for _k in 0u32..32u32 {
+        last_seq = blood_spu_28F0(mut seq16, mut seq_w)
+    }
+    let last_bat = blood_spu_28F0_batch(mut bat16, 32u32, mut bat_w)
+    assert last_seq == last_bat
+    for i in 0u64..16u64 { assert seq16[i] == bat16[i] }
+    for i in 0u64..8u64 { assert seq_w[i] == bat_w[i] }
+
+    let h_seq: [u8; 16] = [0x0Fu8, 0x0Fu8, 0x0Fu8, 0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0xAAu8, 0x55u8, 0u8, 0u8, 0xF0u8, 0u8, 0u8, 0u8]
+    let h_bat: [u8; 16] = [0x0Fu8, 0x0Fu8, 0x0Fu8, 0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0xAAu8, 0x55u8, 0u8, 0u8, 0xF0u8, 0u8, 0u8, 0u8]
+    let hs_tag: i32 = -1i32
+    for _k in 0u32..10u32 {
+        hs_tag = blood_spu_28F0(mut h_seq, mut seq_w)
+    }
+    let hb_tag = blood_spu_28F0_batch(mut h_bat, 10u32, mut bat_w)
+    assert hs_tag == hb_tag
+    for i in 0u64..16u64 { assert h_seq[i] == h_bat[i] }
+    for i in 0u64..8u64 { assert seq_w[i] == bat_w[i] }
+
+    let o_seq: [u8; 16] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFCu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let o_bat: [u8; 16] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFCu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let os_tag: i32 = 0i32
+    for _k in 0u32..5u32 {
+        os_tag = blood_spu_28F0(mut o_seq, mut seq_w)
+        if os_tag < 0i32 { break }
+    }
+    let ob_tag = blood_spu_28F0_batch(mut o_bat, 5u32, mut bat_w)
+    assert os_tag == -1i32 && ob_tag == -1i32
+    for i in 0u64..16u64 { assert o_seq[i] == o_bat[i] }
+    for i in 0u64..8u64 { assert seq_w[i] == bat_w[i] }
+
+    // 8. zero-alloc HLSL *_into and *_into_slice match str emitters bit-for-bit
+    let vp_z = ps3_rsx_shaders.test_vp_passthrough()
+    let vp_ref_res = ps3_rsx_shaders.vp_decompile_hlsl(vp_z.view_of())
+    let .Ok(vp_ref) = vp_ref_res else { assert false; return }
+    let vp_scratch = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = ps3_rsx_shaders.vp_decompile_hlsl_into(vp_z.view_of(), mut vp_scratch)
+    let za0 = std.perf.heap_allocs()
+    let vp_ok = ps3_rsx_shaders.vp_decompile_hlsl_into(vp_z.view_of(), mut vp_scratch)
+    let zda = std.perf.heap_allocs() - za0
+    let vp_ref_b: [u8] = vp_ref
+    assert vp_ok is .Ok(()) && zda == 0u64 && vp_scratch.view_of() == vp_ref_b
+
+    let vp_slice: [u8; 8192] = [0u8; 8192]
+    let fa0 = std.perf.heap_allocs()
+    let vp_n = blood_rsx_vp_decompile_hlsl(vp_z.view_of(), 0u32, 0u32, mut vp_slice)
+    let fda = std.perf.heap_allocs() - fa0
+    assert vp_n > 0i32 && fda == 0u64 && vp_slice[0u64..vp_ref_b.len()] == vp_ref_b && vp_slice[vp_ref_b.len()] == 0u8
+
+    let fp_z = ps3_rsx_shaders.test_fp_tex_r0_tc0(0u32)
+    let fp_ref_res = ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(fp_z.view_of(), 0u32, 0u32)
+    let .Ok((fp_ref, fp_kc)) = fp_ref_res else { assert false; return }
+    let fp_scratch = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_z.view_of(), 0u32, 0u32, mut fp_scratch)
+    let fza0 = std.perf.heap_allocs()
+    let fp_ok = ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_z.view_of(), 0u32, 0u32, mut fp_scratch)
+    let fzda = std.perf.heap_allocs() - fza0
+    let fp_ref_b: [u8] = fp_ref
+    assert fp_ok is .Ok(kc) && kc == fp_kc && fzda == 0u64 && fp_scratch.view_of() == fp_ref_b
+
+    let fp_slice: [u8; 8192] = [0u8; 8192]
+    let out_kc: [u32; 1] = [0u32; 1]
+    let ffa0 = std.perf.heap_allocs()
+    let fp_n = blood_rsx_fp_decompile_hlsl_ex(fp_z.view_of(), 0u32, 0u32, 1u32, mut fp_slice, mut out_kc)
+    let ffda = std.perf.heap_allocs() - ffa0
+    assert fp_n > 0i32 && ffda == 0u64 && out_kc[0] == fp_kc && fp_slice[0u64..fp_ref_b.len()] == fp_ref_b && fp_slice[fp_ref_b.len()] == 0u8
+
+    // non-buffered FP fallback path matches str emitter bit-for-bit
+    let fp_nb_res = ps3_rsx_shaders.fp_decompile_hlsl(fp_z.view_of(), 0u32)
+    let .Ok(fp_nb_ref) = fp_nb_res else { assert false; return }
+    let fp_nb_b: [u8] = fp_nb_ref
+    let fp_nb_n = blood_rsx_fp_decompile_hlsl(fp_z.view_of(), 0u32, 0u32, 0u32, mut fp_slice)
+    assert fp_nb_n > 0i32 && fp_slice[0u64..fp_nb_b.len()] == fp_nb_b && fp_slice[fp_nb_b.len()] == 0u8
+
+    // too-small buffer returns -2
+    let tiny: [u8; 8] = [0u8; 8]
+    assert blood_rsx_vp_decompile_hlsl(vp_z.view_of(), 0u32, 0u32, mut tiny) == -2i32
+    assert blood_rsx_fp_decompile_hlsl(fp_z.view_of(), 0u32, 0u32, 1u32, mut tiny) == -2i32
 }

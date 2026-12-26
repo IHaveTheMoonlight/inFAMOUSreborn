@@ -1,29 +1,28 @@
-/* spu_e3D90_vm.h -- Wave 31: 100% cross-vendor portable (SSE4.1/AVX2/FMA3), bit-exact
+/* spu_e3D90_vm.h -- Wave 33: 100% cross-vendor portable (SSE4.1/AVX2/FMA3), bit-exact
  * native scene-graph bytecode VM + counting-sort + BSS-zero accelerators for
  * jobmod_50f371dc382d_e3D90 (w0/w5/w6/w7/w8/w9/w10 world culling).
  *
- * Wave 31 optimizations over Wave 15:
- *   1. Preloaded 4-wide SoA frustum planes (fp_x, fp_y, fp_z, fp_d + bsp_entry) + LOD
- *      threshold^2 table (refreshing after flush_fn, with overlap guard against op 7).
- *      Replaces 4 pointer-chased LS loads + 4 bswaps + 4 xfq + 4 serial dot products
- *      with 13 branchless parallel SSE ops (~4x faster frustum rejection).
- *   2. Split node stack (SoA ea/sz/lod/mat_id = 4.6 KB) + refcounted transform frame pool
- *      (mat_pool, touched only by op 11). Cuts non-op11 push/pop from 96 B -> 12 B and
- *      eliminates m0..m3/am0..am2/bswap(w2) reload & recompute when next_mat == cur_mat.
- *   3. Hardware _mm_prefetch (T0) on next scene-graph chunk pref.ea in vm_base + cached
- *      e3_ea_ok(pref.ea) check (overlaps DRAM/L3 latency with walking cur).
- *   4. Shared op 1/2 QAABB+frustum+BSP block (cuts I-cache footprint in half), combined
- *      8-byte neg_off/pos_off BSP load, _mm_min_ps/_mm_max_ps exact NaN/-0 ordering.
- *   5. Vectorized op 11 (3x 128-bit load + bswap + xfq instead of 12 scalar clamps),
- *      vectorized op 12/13/14 float3 load, vectorized op 3/4/5/6 i16x3 (<< 2 instead of
- *      * 4.0f), vectorized e3_unpack_qaabb, lane-3-free e3_xform_aabb, z_scale_v blend
- *      elimination, fast aligned op 7 write with pre-swapped w2_be, and cold-path
- *      e3_op10_visible taking const spu_context* (stops spilling r99..r101 in walk_all).
- *   6. Native spu_nk_e3D90_4210 (replaces 4210/4248/43E0/4270/42D8/4320 counting sort)
- *      and spu_nk_e3D90_7E84_zero (replaces 7E84 34 KB LS zero-loop called from 7D90).
+ * Wave 33 optimizations over Wave 31:
+ *   1. Fused e3_qaabb_vis_cached: pshufb + sra/srl(24-sh) QAABB unpack (drops psrldq +
+ *      pmovsxbd/zxbd) + branchless blendvps p/n-vertex frustum & BSP tests guarded by
+ *      per-frame mat_fin (|m0..m3| < 2^89) && (sh_c | sh_e) <= 15u (saves 3 mulps + 3 maxps
+ *      & 3c latency per frustum test and 2 mulps + minps/maxps per BSP node).
+ *   2. Pre-bswapped BSP root offsets (bsp_p0_neg_off / bsp_p0_pos_off) + leaf-first push
+ *      skip in BSP traversal.
+ *   3. 64-byte e3_mat_frame (16B-aligned to avoid frame-pointer theft; removed dead
+ *      w0/w2; parallel 8B mat_w with direct BE w2_be copy) + register-cached cur_mat_ref
+ *      (eliminates mat_ref RMW on non-op11 push/pop and duplicate cur_mat register) +
+ *      64-bit vis_lo/vis_hi mask pair (eliminates stack vis_w[4] lookup in op 6/14).
+ *   4. Split op 1/2 (drops dynamic op==1 branch mispredict; skips QAABB/frustum/BSP on
+ *      op 2 when sz==0), pshufb+srai14 e3_ld_i16x3_x4 (drops pmovsxwd), and tight op 7
+ *      draw-run fast loop (mask test before bswap, coalesced 8B tail store, deferred
+ *      out_ptr update, zero dispatch per run, zero vzeroupper in walk_all).
+ *   5. Counting sort spu_nk_e3D90_4210: 32B-aligned 4-way histograms, single-branch
+ *      key-range check, AVX2 4-way sum + SSE4.1 SIMD prefix sum & BE byte-swap directly
+ *      into off[]/hdr[], and tuned 4-way threshold.
  *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
- * floating-point / rounding semantics (fuzz-verified 100.000% bit-exact under FZ+DAZ+RTZ).
+ * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
  */
 #ifndef SPU_E3D90_VM_H
 #define SPU_E3D90_VM_H
@@ -79,33 +78,56 @@ static inline __attribute__((always_inline)) void e3_wr32(uint8_t* p, uint32_t o
 }
 
 /* Exact inline 7AE0 + 7598 combined (lanes 0..2; am0..am2 precomputed per mat frame).
+ * Returns 1 when bmin/bmax are guaranteed finite with bmin <= bmax (enabling blendvps
+ * p/n-vertex selection in frustum & BSP tests), 0 when general maxps/minps must run.
  * When (sh_c | sh_e) <= 15: |fc| <= 2^22, |fe| < 2^23, |fc+-fe| <= 12,550,144 < 2^24,
  * and 2*|fc| <= 2^23 < 2^24, so bmin=fc-fe, bmax=fc+fe, c=(bmin+bmax)*0.5, e=bmax-c
- * are all exact in IEEE float32 => c == fc and e == fe bit-for-bit! */
-static inline __attribute__((always_inline)) void e3_unpack_xform_qaabb(
+ * are all exact in IEEE float32 => c == fc and e == fe >= 0 bit-for-bit!
+ * With mat_fin (|m0..m3| < 2^89), |tc|, |te| < 2^114 and |bmin|, |bmax| < 2^115. */
+static inline __attribute__((always_inline)) uint8_t e3_mat_is_finite(
+    __m128 m3, __m128 am0, __m128 am1, __m128 am2, __m128 abs_mask)
+{
+    const __m128i am3 = _mm_castps_si128(_mm_and_ps(m3, abs_mask));
+    const __m128i mhi = _mm_max_epu32(
+        _mm_max_epu32(_mm_castps_si128(am0), _mm_castps_si128(am1)),
+        _mm_max_epu32(_mm_castps_si128(am2), am3));
+    return ((_mm_movemask_ps(_mm_castsi128_ps(
+        _mm_cmpgt_epi32(mhi, _mm_set1_epi32(0x6BFFFFFF)))) & 7) == 0) ? 1u : 0u;
+}
+
+static inline __attribute__((always_inline)) int e3_unpack_xform_qaabb(
     const uint8_t* src,
     __m128 m0, __m128 m1, __m128 m2, __m128 m3,
-    __m128 am0, __m128 am1, __m128 am2,
+    __m128 am0, __m128 am1, __m128 am2, uint8_t mat_fin,
     __m128* out_min, __m128* out_max)
 {
     const uint32_t sh_c = (uint32_t)src[0] & 0x3Fu;
     const uint32_t sh_e = (uint32_t)src[4] & 0x3Fu;
     const __m128i q8 = _mm_loadl_epi64((const __m128i*)src);
-    const __m128i ic = _mm_sll_epi32(
-        _mm_cvtepi8_epi32(_mm_srli_si128(q8, 1)), _mm_cvtsi32_si128((int)sh_c));
-    const __m128i ie = _mm_sll_epi32(
-        _mm_cvtepu8_epi32(_mm_srli_si128(q8, 5)), _mm_cvtsi32_si128((int)sh_e));
-    const __m128 fc = _mm_cvtepi32_ps(ic);
-    const __m128 fe = _mm_cvtepi32_ps(ie);
     __m128 c, e;
+    int ordered;
     if (__builtin_expect((sh_c | sh_e) <= 15u, 1)) {
-        c = fc;
-        e = fe;
+        const __m128i m_c = _mm_setr_epi8(-1,-1,-1,1, -1,-1,-1,2, -1,-1,-1,3, -1,-1,-1,-1);
+        const __m128i m_e = _mm_setr_epi8(-1,-1,-1,5, -1,-1,-1,6, -1,-1,-1,7, -1,-1,-1,-1);
+        const __m128i ic = _mm_sra_epi32(
+            _mm_shuffle_epi8(q8, m_c), _mm_cvtsi32_si128((int)(24u - sh_c)));
+        const __m128i ie = _mm_srl_epi32(
+            _mm_shuffle_epi8(q8, m_e), _mm_cvtsi32_si128((int)(24u - sh_e)));
+        c = _mm_cvtepi32_ps(ic);
+        e = _mm_cvtepi32_ps(ie);
+        ordered = (int)mat_fin;
     } else {
+        const __m128i ic = _mm_sll_epi32(
+            _mm_cvtepi8_epi32(_mm_srli_si128(q8, 1)), _mm_cvtsi32_si128((int)sh_c));
+        const __m128i ie = _mm_sll_epi32(
+            _mm_cvtepu8_epi32(_mm_srli_si128(q8, 5)), _mm_cvtsi32_si128((int)sh_e));
+        const __m128 fc = _mm_cvtepi32_ps(ic);
+        const __m128 fe = _mm_cvtepi32_ps(ie);
         const __m128 bmin_raw = _mm_sub_ps(fc, fe);
         const __m128 bmax_raw = _mm_add_ps(fc, fe);
         c = _mm_mul_ps(_mm_add_ps(bmin_raw, bmax_raw), _mm_set1_ps(0.5f));
         e = _mm_sub_ps(bmax_raw, c);
+        ordered = 0;
     }
 
     const __m128 cx = _mm_shuffle_ps(c, c, 0x00);
@@ -124,6 +146,7 @@ static inline __attribute__((always_inline)) void e3_unpack_xform_qaabb(
 #endif
     *out_min = _mm_sub_ps(tc, te);
     *out_max = _mm_add_ps(tc, te);
+    return ordered;
 }
 
 /* Preloaded 4 frustum planes (transposed to SoA) + BSP root node p0 + LOD threshold^2 cache */
@@ -131,7 +154,7 @@ typedef struct {
     __m128 fp_x, fp_y, fp_z, fp_d;
     __m128 bsp_p0;
     uint32_t bsp_entry;
-    uint32_t bsp_p0_neg_raw, bsp_p0_pos_raw;
+    uint32_t bsp_p0_neg_off, bsp_p0_pos_off;
     uint32_t plane_qw[6];
     float lod_th_sq[8];
     uint8_t bsp_aligned;
@@ -169,11 +192,11 @@ static __attribute__((noinline)) void e3_load_cache(
     if (wc->bsp_aligned) {
         uint64_t np;
         memcpy(&np, ls + wc->plane_qw[5], 8);
-        wc->bsp_p0_neg_raw = (uint32_t)np;
-        wc->bsp_p0_pos_raw = (uint32_t)(np >> 32);
+        wc->bsp_p0_neg_off = __builtin_bswap32((uint32_t)np);
+        wc->bsp_p0_pos_off = __builtin_bswap32((uint32_t)(np >> 32));
     } else {
-        wc->bsp_p0_neg_raw = 0u;
-        wc->bsp_p0_pos_raw = 0u;
+        wc->bsp_p0_neg_off = 0u;
+        wc->bsp_p0_pos_off = 0u;
     }
 
     for (uint32_t i = 0u; i < 8u; i++) {
@@ -254,10 +277,13 @@ static __attribute__((noinline, cold)) int e3_test_bsp_unaligned(
 
 /* Exact inline 4778 using preloaded 4-wide SoA frustum planes + combined BSP node load.
  * Note: x86 _mm_max_ps(a, b) is (a > b) ? a : b; _mm_min_ps(b, a) is (b < a) ? b : a.
- * Both match gt(pmin, pmax) ? pmin : pmax / gt ? pmax : pmin bit-for-bit incl. NaN & -0. */
+ * Both match gt(pmin, pmax) ? pmin : pmax / gt ? pmax : pmin bit-for-bit incl. NaN & -0.
+ * When ordered != 0 (all lanes 0..2 of bmin/bmax are finite with bmin <= bmax), blendvps
+ * selects the exact p/n-vertex per plane (saves 3 mulps + 3 maxps on frustum test and
+ * avoids computing both pmin/pmax when min_dot > 0 in BSP). */
 static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
     const uint8_t* __restrict ls, const e3_walk_cache* __restrict wc,
-    __m128 bmin, __m128 bmax)
+    __m128 bmin, __m128 bmax, int ordered)
 {
     const __m128 bmin_x = _mm_shuffle_ps(bmin, bmin, 0x00);
     const __m128 bmin_y = _mm_shuffle_ps(bmin, bmin, 0x55);
@@ -266,9 +292,16 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
     const __m128 bmax_y = _mm_shuffle_ps(bmax, bmax, 0x55);
     const __m128 bmax_z = _mm_shuffle_ps(bmax, bmax, 0xAA);
 
-    const __m128 hx = _mm_max_ps(_mm_mul_ps(wc->fp_x, bmin_x), _mm_mul_ps(wc->fp_x, bmax_x));
-    const __m128 hy = _mm_max_ps(_mm_mul_ps(wc->fp_y, bmin_y), _mm_mul_ps(wc->fp_y, bmax_y));
-    const __m128 hz = _mm_max_ps(_mm_mul_ps(wc->fp_z, bmin_z), _mm_mul_ps(wc->fp_z, bmax_z));
+    __m128 hx, hy, hz;
+    if (__builtin_expect(ordered, 1)) {
+        hx = _mm_mul_ps(wc->fp_x, _mm_blendv_ps(bmax_x, bmin_x, wc->fp_x));
+        hy = _mm_mul_ps(wc->fp_y, _mm_blendv_ps(bmax_y, bmin_y, wc->fp_y));
+        hz = _mm_mul_ps(wc->fp_z, _mm_blendv_ps(bmax_z, bmin_z, wc->fp_z));
+    } else {
+        hx = _mm_max_ps(_mm_mul_ps(wc->fp_x, bmin_x), _mm_mul_ps(wc->fp_x, bmax_x));
+        hy = _mm_max_ps(_mm_mul_ps(wc->fp_y, bmin_y), _mm_mul_ps(wc->fp_y, bmax_y));
+        hz = _mm_max_ps(_mm_mul_ps(wc->fp_z, bmin_z), _mm_mul_ps(wc->fp_z, bmax_z));
+    }
     const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
     if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
 
@@ -284,31 +317,39 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
      * When the root BSP node is a trivial visible/occluding leaf, skips the loop & LS loads completely! */
     {
         const __m128 pl = wc->bsp_p0;
-        const __m128 pmin = _mm_mul_ps(pl, bmin);
-        const __m128 pmax = _mm_mul_ps(pl, bmax);
-        const __m128 lo = _mm_min_ps(pmax, pmin);
         const __m128 pd = _mm_shuffle_ps(pl, pl, 0xFF);
+        __m128 lo;
+        if (__builtin_expect(ordered, 1)) {
+            lo = _mm_mul_ps(pl, _mm_blendv_ps(bmin, bmax, pl));
+        } else {
+            lo = _mm_min_ps(_mm_mul_ps(pl, bmax), _mm_mul_ps(pl, bmin));
+        }
         const __m128 lo_sum = _mm_add_ss(
             _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55)), _mm_shuffle_ps(lo, lo, 0xAA));
         const float min_dot = _mm_cvtss_f32(_mm_sub_ss(lo_sum, pd));
-        const uint32_t pos_raw = wc->bsp_p0_pos_raw;
+        const uint32_t pos_off = wc->bsp_p0_pos_off;
 
         if (min_dot > 0.0f) {
-            if (pos_raw == 0u) return 1;
-            node += (__builtin_bswap32(pos_raw) << 5);
+            if (pos_off == 0u) return 1;
+            node += (pos_off << 5);
         } else {
-            const __m128 hi = _mm_max_ps(pmin, pmax);
+            __m128 hi;
+            if (__builtin_expect(ordered, 1)) {
+                hi = _mm_mul_ps(pl, _mm_blendv_ps(bmax, bmin, pl));
+            } else {
+                hi = _mm_max_ps(_mm_mul_ps(pl, bmin), _mm_mul_ps(pl, bmax));
+            }
             const __m128 hi_sum = _mm_add_ss(
                 _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
             const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
-            const uint32_t neg_raw = wc->bsp_p0_neg_raw;
+            const uint32_t neg_off = wc->bsp_p0_neg_off;
             if (0.0f > max_dot) {
-                if (neg_raw == 0u) return 0;
-                node += (__builtin_bswap32(neg_raw) << 5);
+                if (neg_off == 0u) return 0;
+                node += (neg_off << 5);
             } else {
-                if (neg_raw != 0u) stk[sp++] = node + (__builtin_bswap32(neg_raw) << 5);
-                if (pos_raw == 0u) return 1;
-                node += (__builtin_bswap32(pos_raw) << 5);
+                if (pos_off == 0u) return 1;
+                if (neg_off != 0u) stk[sp++] = node + (neg_off << 5);
+                node += (pos_off << 5);
             }
         }
     }
@@ -320,10 +361,13 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
         uint64_t np;
         memcpy(&np, ls + ((node + 16u) & (SPU_LS_MASK & ~0xFu)), 8);
 
-        const __m128 pmin = _mm_mul_ps(pl, bmin);
-        const __m128 pmax = _mm_mul_ps(pl, bmax);
-        const __m128 lo = _mm_min_ps(pmax, pmin);
         const __m128 pd = _mm_shuffle_ps(pl, pl, 0xFF);
+        __m128 lo;
+        if (__builtin_expect(ordered, 1)) {
+            lo = _mm_mul_ps(pl, _mm_blendv_ps(bmin, bmax, pl));
+        } else {
+            lo = _mm_min_ps(_mm_mul_ps(pl, bmax), _mm_mul_ps(pl, bmin));
+        }
         const __m128 lo_sum = _mm_add_ss(
             _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55)), _mm_shuffle_ps(lo, lo, 0xAA));
         const float min_dot = _mm_cvtss_f32(_mm_sub_ss(lo_sum, pd));
@@ -333,7 +377,12 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
             if (pos_raw == 0u) return 1;
             node += (__builtin_bswap32(pos_raw) << 5);
         } else {
-            const __m128 hi = _mm_max_ps(pmin, pmax);
+            __m128 hi;
+            if (__builtin_expect(ordered, 1)) {
+                hi = _mm_mul_ps(pl, _mm_blendv_ps(bmax, bmin, pl));
+            } else {
+                hi = _mm_max_ps(_mm_mul_ps(pl, bmin), _mm_mul_ps(pl, bmax));
+            }
             const __m128 hi_sum = _mm_add_ss(
                 _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
             const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
@@ -347,14 +396,25 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
                     node = stk[--sp];
                 }
             } else {
+                if (pos_raw == 0u) return 1;
                 if (neg_raw != 0u && sp < 256u) {
                     stk[sp++] = node + (__builtin_bswap32(neg_raw) << 5);
                 }
-                if (pos_raw == 0u) return 1;
                 node += (__builtin_bswap32(pos_raw) << 5);
             }
         }
     }
+}
+
+static inline __attribute__((always_inline)) int e3_qaabb_vis_cached(
+    const uint8_t* __restrict ls, const e3_walk_cache* __restrict wc,
+    const uint8_t* src,
+    __m128 m0, __m128 m1, __m128 m2, __m128 m3,
+    __m128 am0, __m128 am1, __m128 am2, uint8_t mat_fin)
+{
+    __m128 tmin, tmax;
+    const int ordered = e3_unpack_xform_qaabb(src, m0, m1, m2, m3, am0, am1, am2, mat_fin, &tmin, &tmax);
+    return e3_test_frustum_bsp_cached(ls, wc, tmin, tmax, ordered);
 }
 
 /* Exact inline LOD distance test (matches 66F0 / 67F8 / 6358 / 6530 / 61A8 bit-for-bit).
@@ -386,12 +446,13 @@ static inline __attribute__((always_inline)) int e3_lod_pass(
     return th_sq > dist_sq;
 }
 
-/* Vectorized int16x3 (<< 2 == * 4.0f exact for all int16_t) from 8-byte header at cur */
+/* Vectorized int16x3 (<< 2 == * 4.0f exact for all int16_t) from 8-byte header at cur.
+ * Placing BE bytes in bits [31:16] and arithmetic-shifting right by 14 sign-extends & *4 in 1 op. */
 static inline __attribute__((always_inline)) __m128 e3_ld_i16x3_x4(const uint8_t* cur) {
     const __m128i raw = _mm_loadl_epi64((const __m128i*)cur);
-    const __m128i i16s = _mm_shuffle_epi8(
-        raw, _mm_setr_epi8(3,2, 5,4, 7,6, 7,6, -1,-1,-1,-1,-1,-1,-1,-1));
-    return _mm_cvtepi32_ps(_mm_slli_epi32(_mm_cvtepi16_epi32(i16s), 2));
+    const __m128i hi16 = _mm_shuffle_epi8(
+        raw, _mm_setr_epi8(-1,-1,3,2, -1,-1,5,4, -1,-1,7,6, -1,-1,7,6));
+    return _mm_cvtepi32_ps(_mm_srai_epi32(hi16, 14));
 }
 
 /* Vectorized BE float3 at cur+8..cur+19 (strictly within [cur+4, cur+20) for op 12/13/14) */
@@ -539,8 +600,11 @@ static __attribute__((noinline, cold)) int e3_op10_visible(
 
 typedef struct {
     __m128 m0, m1, m2, m3;
-    uint32_t w0, w1, w2, w2_be;
-} e3_mat_frame;
+} __attribute__((aligned(16))) e3_mat_frame;
+
+typedef struct {
+    uint32_t w1, w2_be;
+} e3_mat_draw;
 
 #define E3_MAT_MAX 516u
 
@@ -550,7 +614,7 @@ typedef struct {
         stk_sz[sp]  = (uint16_t)(SZ_); \
         stk_lod[sp] = (uint8_t)(LOD_); \
         stk_mat[sp] = cur_mat; \
-        mat_ref[cur_mat]++; \
+        cur_mat_ref++; \
         sp++; \
     } \
 } while (0)
@@ -567,10 +631,8 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
     const uint32_t r104      = ctx->gpr[104]._u32[0];
     const uint32_t bsp_root  = ctx->gpr[108]._u32[0];
     const uint32_t draw_mask = ctx->gpr[102]._u32[0] & 7u;
-    const uint32_t vis_w[4]  = {
-        ctx->gpr[106]._u32[0], ctx->gpr[106]._u32[1],
-        ctx->gpr[106]._u32[2], ctx->gpr[106]._u32[3]
-    };
+    const uint64_t vis_lo    = ((uint64_t)ctx->gpr[106]._u32[2] << 32) | (uint64_t)ctx->gpr[106]._u32[3];
+    const uint64_t vis_hi    = ((uint64_t)ctx->gpr[106]._u32[0] << 32) | (uint64_t)ctx->gpr[106]._u32[1];
 
     const __m128 abs_mask    = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
     const __m128 cam         = spu__xfq(spu__fld(ctx->gpr[99]));
@@ -585,15 +647,15 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
     __m128 am0 = _mm_and_ps(m0, abs_mask);
     __m128 am1 = _mm_and_ps(m1, abs_mask);
     __m128 am2 = _mm_and_ps(m2, abs_mask);
+    uint8_t mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask);
 
-    uint32_t w0 = ctx->gpr[92]._u32[0];
-    uint32_t w1 = ctx->gpr[93]._u32[0];
-    uint32_t w2 = ctx->gpr[94]._u32[0];
-    uint32_t w2_be = __builtin_bswap32(w2);
+    uint32_t w1    = ctx->gpr[93]._u32[0];
+    uint32_t w2_be = __builtin_bswap32(ctx->gpr[94]._u32[0]);
     uint8_t  cur_lod = (uint8_t)ctx->gpr[90]._u32[0];
 
     uint32_t out_ptr = ctx->gpr[89]._u32[0];
     uint32_t out_cnt = ctx->gpr[98]._u32[0];
+    uint8_t  out_aligned = ((out_ptr & 15u) == 0u) ? 1u : 0u;
 
     const uint32_t init_cur = ctx->gpr[82]._u32[0];
     const uint32_t init_end = ctx->gpr[84]._u32[0];
@@ -603,23 +665,24 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
     e3_walk_cache wc;
     e3_load_cache(ls, bsp_root, r87_72, r104, out_ptr, out_cnt, &wc);
 
-    /* Split SoA node stack: 4,608 B total (10x smaller than legacy 49 KB stack) */
+    /* Split SoA node stack: 4,608 B total */
     uint32_t stk_ea[512];
     uint16_t stk_sz[512];
     uint16_t stk_mat[512];
     uint8_t  stk_lod[512];
     uint32_t sp = 0;
 
-    /* Refcounted transform frame pool (only touched by op 11) */
+    /* Refcounted transform frame pool (64B / 16B-aligned matrices; only touched by op 11) */
     e3_mat_frame mat_pool[E3_MAT_MAX];
+    e3_mat_draw  mat_w[E3_MAT_MAX];
     uint16_t mat_ref[E3_MAT_MAX];
     uint16_t mat_free[E3_MAT_MAX];
     uint32_t mat_free_sp = 0;
     uint32_t mat_hi = 1;
     uint16_t cur_mat = 0;
+    uint32_t cur_mat_ref = 1u;
     mat_pool[0].m0 = m0; mat_pool[0].m1 = m1; mat_pool[0].m2 = m2; mat_pool[0].m3 = m3;
-    mat_pool[0].w0 = w0; mat_pool[0].w1 = w1; mat_pool[0].w2 = w2; mat_pool[0].w2_be = w2_be;
-    mat_ref[0] = 1u;
+    mat_w[0].w1 = w1; mat_w[0].w2_be = w2_be;
 
     int has_pref = 0, pref_ok = 0;
     uint32_t pref_ea = 0;
@@ -633,24 +696,28 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             const uint8_t op = cur[0];
             switch (op) {
             case 0: { /* 5310 -> 5320: skip u16 at cur+2 */
-                const uint32_t sk = (uint32_t)e3_rd16(cur, 2);
-                if (__builtin_expect(sk == 0u, 0)) { cur = end; } else { cur += sk; }
+                if (__builtin_expect((cur[2] | cur[3]) == 0u, 0)) {
+                    cur = end;
+                } else {
+                    cur += (uint32_t)e3_rd16(cur, 2);
+                }
                 break;
             }
-            case 1: /* 5334: QAABB cull -> skip u16(cur+2) if culled */
+            case 1: { /* 5334: QAABB cull -> skip u16(cur+2) if culled */
+                const int vis = e3_qaabb_vis_cached(
+                    ls, &wc, cur + 4, m0, m1, m2, m3, am0, am1, am2, mat_fin);
+                cur += vis ? 12u : (12u + (uint32_t)e3_rd16(cur, 2));
+                break;
+            }
             case 2: { /* 53B4: QAABB cull -> push child if visible & sz != 0 */
-                __m128 tmin, tmax;
-                e3_unpack_xform_qaabb(cur + 4, m0, m1, m2, m3, am0, am1, am2, &tmin, &tmax);
-                const int vis = e3_test_frustum_bsp_cached(ls, &wc, tmin, tmax);
-                if (op == 1u) {
-                    cur += vis ? 12u : (12u + (uint32_t)e3_rd16(cur, 2));
-                } else {
-                    if (vis) {
-                        const uint16_t sz = e3_rd16(cur, 2);
-                        if (sz != 0u) E3_PUSH_SAME(e3_rd32(cur, 12), sz, cur_lod);
+                const uint16_t sz = e3_rd16(cur, 2);
+                if (__builtin_expect(sz != 0u, 1)) {
+                    if (e3_qaabb_vis_cached(
+                            ls, &wc, cur + 4, m0, m1, m2, m3, am0, am1, am2, mat_fin)) {
+                        E3_PUSH_SAME(e3_rd32(cur, 12), sz, cur_lod);
                     }
-                    cur += 16u;
                 }
+                cur += 16u;
                 break;
             }
             case 3: { /* 5460 / 66F0: LOD byte + distance cull -> skip u16(cur+8) */
@@ -683,7 +750,8 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             }
             case 6: { /* 5040: vis mask bit cur[22] -> if 0 push alt(16,20) else fall into op 5 */
                 const uint32_t bit = (uint32_t)cur[22] & 127u;
-                if (((vis_w[3u - (bit >> 5)] >> (bit & 31u)) & 1u) == 0u) {
+                const uint64_t vw = (bit & 64u) ? vis_hi : vis_lo;
+                if (((vw >> (bit & 63u)) & 1u) == 0u) {
                     const uint16_t sz2 = e3_rd16(cur, 20);
                     if (sz2 != 0u) E3_PUSH_SAME(e3_rd32(cur, 16), sz2, cur_lod);
                     cur += 24u;
@@ -710,14 +778,39 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                 break;
             }
             case 7: { /* 5870 / 58A0 / 6C08: emit 16-byte draw call record */
-                const uint16_t h = e3_rd16(cur, 2);
-                if (((uint32_t)(h >> 13) & draw_mask) != 0u) {
+                if (__builtin_expect(wc.cache_safe && out_aligned && out_cnt < 1792u, 1)) {
+                    uint8_t* out_p = ls + (out_ptr & SPU_LS_MASK);
+                    const uint32_t start_cnt = out_cnt;
+                    uint32_t rem = 1792u - out_cnt;
+                    for (;;) {
+                        if (((uint32_t)(cur[2] >> 5) & draw_mask) != 0u) {
+                            const uint32_t d2 = __builtin_bswap32(
+                                w1 + (uint32_t)(e3_rd16(cur, 2) & 0x1FFFu) * draw_stride);
+                            const uint64_t tail = (uint64_t)d2 | ((uint64_t)w2_be << 32);
+                            out_p[0] = cur[1];
+                            memcpy(out_p + 4u, cur + 4u, 4u);
+                            memcpy(out_p + 8u, &tail, 8u);
+                            out_p += 16u;
+                            out_cnt++;
+                            if (__builtin_expect(--rem == 0u, 0)) {
+                                cur += 8u;
+                                break;
+                            }
+                        }
+                        cur += 8u;
+                        if (cur >= end || cur[0] != 7u) break;
+                    }
+                    out_ptr += (out_cnt - start_cnt) << 4;
+                    break;
+                }
+                if (((uint32_t)(cur[2] >> 5) & draw_mask) != 0u) {
                     if (__builtin_expect(out_cnt >= 1792u, 0)) {
                         flush_fn(ctx, out_cnt);
                         ls = ctx->ls;
                         vmb = vm_base;
                         out_ptr = r104;
                         out_cnt = 0u;
+                        out_aligned = ((r104 & 15u) == 0u) ? 1u : 0u;
                         e3_load_cache(ls, bsp_root, r87_72, r104, out_ptr, out_cnt, &wc);
                         if (has_pref && !pref_ok) {
                             const uint32_t pref_asz = ((uint32_t)pref_sz + 15u) & 0x1FFF0u;
@@ -725,12 +818,13 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                         }
                     }
                     const uint32_t dst = out_ptr & SPU_LS_MASK;
-                    const uint32_t d2 = __builtin_bswap32(w1 + (uint32_t)(h & 0x1FFFu) * draw_stride);
-                    if (__builtin_expect((dst & 15u) == 0u, 1)) {
+                    const uint32_t d2 = __builtin_bswap32(
+                        w1 + (uint32_t)(e3_rd16(cur, 2) & 0x1FFFu) * draw_stride);
+                    if (__builtin_expect(out_aligned, 1)) {
+                        const uint64_t tail = (uint64_t)d2 | ((uint64_t)w2_be << 32);
                         ls[dst] = cur[1];
                         memcpy(ls + dst + 4u, cur + 4u, 4u);
-                        memcpy(ls + dst + 8u, &d2, 4u);
-                        memcpy(ls + dst + 12u, &w2_be, 4u);
+                        memcpy(ls + dst + 8u, &tail, 8u);
                     } else {
                         ls[dst] = cur[1];
                         memcpy(ls + ((dst + 4u) & SPU_LS_MASK), cur + 4u, 4u);
@@ -795,10 +889,9 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
 #endif
                     const uint16_t mid = (mat_free_sp > 0u) ? mat_free[--mat_free_sp] : (uint16_t)(mat_hi++);
                     e3_mat_frame* mf = &mat_pool[mid];
-                    const uint32_t nw2 = e3_rd32(cur, 20);
                     mf->m0 = nm0; mf->m1 = nm1; mf->m2 = nm2; mf->m3 = nm3;
-                    mf->w0 = e3_rd32(cur, 12); mf->w1 = e3_rd32(cur, 16);
-                    mf->w2 = nw2; mf->w2_be = __builtin_bswap32(nw2);
+                    mat_w[mid].w1 = e3_rd32(cur, 16);
+                    memcpy(&mat_w[mid].w2_be, cur + 20, 4u);
                     mat_ref[mid] = 1u;
                     stk_ea[sp]  = e3_rd32(cur, 4);
                     stk_sz[sp]  = (uint16_t)sz32;
@@ -827,7 +920,8 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             }
             case 14: { /* 51A8: vis mask bit cur[26] -> if 0 push alt(20,24) else fall into op 13 */
                 const uint32_t bit = (uint32_t)cur[26] & 127u;
-                if (((vis_w[3u - (bit >> 5)] >> (bit & 31u)) & 1u) == 0u) {
+                const uint64_t vw = (bit & 64u) ? vis_hi : vis_lo;
+                if (((vw >> (bit & 63u)) & 1u) == 0u) {
                     const uint16_t sz2 = e3_rd16(cur, 24);
                     if (sz2 != 0u) E3_PUSH_SAME(e3_rd32(cur, 20), sz2, cur_lod);
                     cur += 28u;
@@ -910,16 +1004,22 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
         }
 
         if (next_mat != cur_mat) {
-            if (--mat_ref[cur_mat] == 0u) mat_free[mat_free_sp++] = cur_mat;
+            if (--cur_mat_ref == 0u) {
+                mat_free[mat_free_sp++] = cur_mat;
+            } else {
+                mat_ref[cur_mat] = (uint16_t)cur_mat_ref;
+            }
             cur_mat = next_mat;
+            cur_mat_ref = mat_ref[next_mat];
             const e3_mat_frame* mf = &mat_pool[next_mat];
             m0 = mf->m0; m1 = mf->m1; m2 = mf->m2; m3 = mf->m3;
-            w0 = mf->w0; w1 = mf->w1; w2 = mf->w2; w2_be = mf->w2_be;
+            w1 = mat_w[next_mat].w1; w2_be = mat_w[next_mat].w2_be;
             am0 = _mm_and_ps(m0, abs_mask);
             am1 = _mm_and_ps(m1, abs_mask);
             am2 = _mm_and_ps(m2, abs_mask);
+            mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask);
         } else {
-            mat_ref[cur_mat]--;
+            cur_mat_ref--;
         }
 
         if (__builtin_expect(!next_ok, 0)) {
@@ -983,34 +1083,50 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         return 1;
     }
 
-    uint16_t cnt[120];
+    uint16_t __attribute__((aligned(32))) cnt[128];
     const uint8_t* __restrict in_p = ls + in;
-    if (count >= 32u) {
-        /* 4-way branchless histogram (Pass 1 / 4270): 0 branch mispredicts on random keys,
-         * 4x broken L1D store-to-load forwarding latency on clustered/constant-key runs. */
-        uint16_t c0[120], c1[120], c2[120], c3[120];
-        memset(c0, 0, sizeof(c0));
-        memset(c1, 0, sizeof(c1));
-        memset(c2, 0, sizeof(c2));
-        memset(c3, 0, sizeof(c3));
+    if (count >= 64u) {
+        /* 4-way branchless histogram (Pass 1 / 4270): 32B-aligned rows for AVX2 reduction,
+         * single-branch key bounds test, 4x broken L1D store-to-load forwarding latency. */
+        uint16_t __attribute__((aligned(32))) c[4][128];
+        memset(c, 0, sizeof(c));
         uint32_t i = 0u;
         for (; i + 3u < count; i += 4u) {
             const uint32_t k0 = in_p[i * 16u];
             const uint32_t k1 = in_p[(i + 1u) * 16u];
             const uint32_t k2 = in_p[(i + 2u) * 16u];
             const uint32_t k3 = in_p[(i + 3u) * 16u];
-            if (__builtin_expect(k0 >= 120u || k1 >= 120u || k2 >= 120u || k3 >= 120u, 0))
+            const uint32_t bad = ((k0 + 136u) | (k1 + 136u) | (k2 + 136u) | (k3 + 136u)) & 256u;
+            if (__builtin_expect(bad != 0u, 0))
                 return 0;
-            c0[k0]++; c1[k1]++; c2[k2]++; c3[k3]++;
+            c[0][k0]++; c[1][k1]++; c[2][k2]++; c[3][k3]++;
         }
         for (; i < count; i++) {
             const uint32_t k = in_p[i * 16u];
             if (__builtin_expect(k >= 120u, 0)) return 0;
-            c0[k]++;
+            c[0][k]++;
         }
-        for (uint32_t b = 0u; b < 120u; b++) {
-            cnt[b] = (uint16_t)(c0[b] + c1[b] + c2[b] + c3[b]);
+#if defined(__AVX2__)
+        for (uint32_t b = 0u; b < 128u; b += 16u) {
+            const __m256i s01 = _mm256_add_epi16(
+                _mm256_load_si256((const __m256i*)(c[0] + b)),
+                _mm256_load_si256((const __m256i*)(c[1] + b)));
+            const __m256i s23 = _mm256_add_epi16(
+                _mm256_load_si256((const __m256i*)(c[2] + b)),
+                _mm256_load_si256((const __m256i*)(c[3] + b)));
+            _mm256_store_si256((__m256i*)(cnt + b), _mm256_add_epi16(s01, s23));
         }
+#else
+        for (uint32_t b = 0u; b < 120u; b += 8u) {
+            const __m128i s01 = _mm_add_epi16(
+                _mm_load_si128((const __m128i*)(c[0] + b)),
+                _mm_load_si128((const __m128i*)(c[1] + b)));
+            const __m128i s23 = _mm_add_epi16(
+                _mm_load_si128((const __m128i*)(c[2] + b)),
+                _mm_load_si128((const __m128i*)(c[3] + b)));
+            _mm_store_si128((__m128i*)(cnt + b), _mm_add_epi16(s01, s23));
+        }
+#endif
     } else {
         memset(cnt, 0, sizeof(cnt));
         for (uint32_t i = 0u; i < count; i++) {
@@ -1020,24 +1136,38 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         }
     }
 
-    /* Prefix sum (42D8): off[b] = exclusive sum; write inclusive BE u16 sum directly to hdr */
-    uint16_t off[120];
+    /* SIMD prefix sum (42D8): 120 = 15 * 8 uint16_t lanes, zero remainder.
+     * Writes exclusive prefix to off[b] and inclusive BE u16 prefix directly to hdr_p. */
+    uint16_t __attribute__((aligned(16))) off[120];
     uint8_t* __restrict hdr_p = ls + hdr;
-    uint16_t sum = 0u;
-    for (uint32_t b = 0u; b < 120u; b++) {
-        const uint16_t c = cnt[b];
-        off[b] = sum;
-        sum = (uint16_t)(sum + c);
-        e3_wr16(hdr_p, b * 2u, sum);
+    const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
+    const __m128i last16  = _mm_setr_epi8(14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15);
+    __m128i carry = _mm_setzero_si128();
+    for (uint32_t b = 0u; b < 120u; b += 8u) {
+        const __m128i orig = _mm_load_si128((const __m128i*)(cnt + b));
+        __m128i v = _mm_add_epi16(orig, _mm_slli_si128(orig, 2));
+        v = _mm_add_epi16(v, _mm_slli_si128(v, 4));
+        v = _mm_add_epi16(v, _mm_slli_si128(v, 8));
+        v = _mm_add_epi16(v, carry);
+        carry = _mm_shuffle_epi8(v, last16);
+        _mm_store_si128((__m128i*)(off + b), _mm_sub_epi16(v, orig));
+        _mm_storeu_si128((__m128i*)(hdr_p + b * 2u), _mm_shuffle_epi8(v, bswap16));
     }
 
-    /* Pass 2 (4320): scatter 12-byte payloads verbatim (zero bswaps) */
+    /* Pass 2 (4320): scatter 12-byte payloads verbatim with single-entry key run cache */
     uint8_t* __restrict out_p = ls + out;
+    uint32_t prev_k = in_p[0];
+    uint32_t cur_idx = (uint32_t)off[prev_k];
     for (uint32_t i = 0u; i < count; i++) {
         const uint8_t* src = in_p + i * 16u;
         const uint32_t k = src[0];
-        const uint32_t idx = (uint32_t)off[k]++;
-        uint8_t* dst = out_p + idx * 12u;
+        if (k != prev_k) {
+            off[prev_k] = (uint16_t)cur_idx;
+            prev_k = k;
+            cur_idx = (uint32_t)off[k];
+        }
+        uint8_t* dst = out_p + cur_idx * 12u;
+        cur_idx++;
         uint64_t lo;
         uint32_t hi;
         memcpy(&lo, src + 4u, 8);

@@ -241,3 +241,13 @@ test "windows launcher path resolution and child env sanitization" {
     assert !built.contains("show_fps=0")
     assert !built.contains("SPURS_PCORE_WIDS=6,10")
 }
+
+test "bench --smoke bridge and engine hot paths" {
+    let r = run_bench_smoke()
+    assert r.bridge_last_fail == 0u64
+    assert r.engine_last_fail == 0u64
+    assert r.bridge_failures == 0u64
+    assert r.engine_failures == 0u64
+    assert r.bridge_checks >= 30u64
+    assert r.engine_checks >= 40u64
+}

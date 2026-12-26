@@ -708,8 +708,8 @@ pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u6
     }
     if obj != 0u32 {
         let k = TR_MAX_HP_MULTS[t.max_hp_idx.to_u64()]
-        let mx = vm.read_f32(obj + TR_OFF_HP_MAX)
         if k > 1 {
+            let mx = vm.read_f32(obj + TR_OFF_HP_MAX)
             if t.hp_base <= 0.0f32 {
                 t.hp_base = mx
             } else if t.hp_written > 0.0f32 && mx != t.hp_written {
@@ -722,6 +722,7 @@ pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u6
             }
             t.hp_written = want
         } else if t.hp_base > 0.0f32 {
+            let mx = vm.read_f32(obj + TR_OFF_HP_MAX)
             if mx == t.hp_written {
                 vm.write_f32(obj + TR_OFF_HP_MAX, t.hp_base)
                 if vm.read_f32(obj + TR_OFF_HP) > t.hp_base {

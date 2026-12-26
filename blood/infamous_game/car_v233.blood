@@ -255,10 +255,7 @@ pub struct CarV233State {
 }
 
 pub fn CarV233State.from_config(cfg: GameConfig) -> CarV233State {
-    let tab = Vec.with_capacity<CarInst>(CAR_INST_TAB_SIZE)
-    for _i in 0u64..CAR_INST_TAB_SIZE {
-        tab.push(CarInst.empty())
-    }
+    let tab = Vec.filled<CarInst>(CAR_INST_TAB_SIZE, CarInst.empty())
     let dk = if cfg.car_dist_scale > 0.05f32 && cfg.car_dist_scale < 20.0f32 {
         cfg.car_dist_scale
     } else {

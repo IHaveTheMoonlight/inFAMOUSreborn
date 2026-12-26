@@ -563,3 +563,33 @@ pub fn FramePacer.poll_paused(mut fp: FramePacer, vm: ps3_vm.GuestVm, now_ms: u6
     let real_age = if now_ms >= fp.pause_real_change_ms { now_ms - fp.pause_real_change_ms } else { 0u64 }
     world_age > PAUSE_THRESHOLD_MS && real_age < PAUSE_THRESHOLD_MS
 }
+
+/// Fused frozen-world + pause probe: reads both clock tick words once per frame.
+pub fn FramePacer.poll_frozen_paused(
+    mut fp: FramePacer,
+    vm: ps3_vm.GuestVm,
+    now_ms: u64,
+) -> (bool, bool) {
+    let w = vm.read_u32(CLOCK_BASE_EA + CLOCK_WORLD_TICKS_OFF)
+    let r = vm.read_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF)
+    let frozen = (w == fp.last_world_ticks) && (r != fp.last_real_ticks)
+    fp.frozen = frozen
+    fp.last_world_ticks = w
+    fp.last_real_ticks = r
+    if w != fp.pause_last_world {
+        fp.pause_last_world = w
+        fp.pause_world_change_ms = now_ms
+    }
+    if r != fp.pause_last_real {
+        fp.pause_last_real = r
+        fp.pause_real_change_ms = now_ms
+    }
+    let paused = if fp.pause_world_change_ms == 0u64 || fp.pause_real_change_ms == 0u64 {
+        false
+    } else {
+        let world_age = if now_ms >= fp.pause_world_change_ms { now_ms - fp.pause_world_change_ms } else { 0u64 }
+        let real_age = if now_ms >= fp.pause_real_change_ms { now_ms - fp.pause_real_change_ms } else { 0u64 }
+        world_age > PAUSE_THRESHOLD_MS && real_age < PAUSE_THRESHOLD_MS
+    }
+    (frozen, paused)
+}

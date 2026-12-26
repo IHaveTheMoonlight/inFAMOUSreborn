@@ -31,7 +31,7 @@ pub struct CachedShader {
     pub out0: u32
     pub out1: u32
     pub ucode_len: u64
-    pub ucode_hash2: u32
+    pub ucode_hash: u64
     pub payload: Vec<u8>
 }
 
@@ -70,43 +70,41 @@ priv fn str_to_vec_u8(s: str) -> Vec<u8> {
 
 @inline
 @overflow(wrap)
-priv fn fnv1a_dual_64_32(data: [u8]) -> (u64, u32) {
-    let h64: u64 = 14695981039346656037u64
-    let h32: u32 = 2166136261u32
+priv fn fnv1a_64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
     let n = data.len()
     let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let w = std.bytes.load_u64_le(data, i)
+        h = (h ^ (w & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 8u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 16u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 24u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 32u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 40u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ ((w >> 48u64) & 0xFFu64)) * 1099511628211u64
+        h = (h ^ (w >> 56u64)) * 1099511628211u64
+        i += 8u64
+    }
     while i + 4u64 <= n {
         let w = std.bytes.load_u32_le(data, i)
-        let b0 = (w & 0xFFu32).to_u64()
-        let b1 = ((w >> 8u32) & 0xFFu32).to_u64()
-        let b2 = ((w >> 16u32) & 0xFFu32).to_u64()
-        let b3 = (w >> 24u32).to_u64()
-        h64 = (h64 ^ b0) * 1099511628211u64
-        h32 = (h32 ^ b0.to_u32()) * 16777619u32
-        h64 = (h64 ^ b1) * 1099511628211u64
-        h32 = (h32 ^ b1.to_u32()) * 16777619u32
-        h64 = (h64 ^ b2) * 1099511628211u64
-        h32 = (h32 ^ b2.to_u32()) * 16777619u32
-        h64 = (h64 ^ b3) * 1099511628211u64
-        h32 = (h32 ^ b3.to_u32()) * 16777619u32
+        h = (h ^ (w & 0xFFu32).to_u64()) * 1099511628211u64
+        h = (h ^ ((w >> 8u32) & 0xFFu32).to_u64()) * 1099511628211u64
+        h = (h ^ ((w >> 16u32) & 0xFFu32).to_u64()) * 1099511628211u64
+        h = (h ^ (w >> 24u32).to_u64()) * 1099511628211u64
         i += 4u64
     }
     while i < n {
-        let b = data[i]
-        let b64 = b.to_u64()
-        h64 = (h64 ^ b64) * 1099511628211u64
-        h32 = (h32 ^ b.to_u32()) * 16777619u32
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
         i += 1u64
     }
-    (h64, h32)
+    h
 }
 
 @inline
 @overflow(wrap)
-priv fn shader_cache_key(op: u32, arg0: u32, arg1: u32, payload: [u8]) -> (u64, u32) {
-    let (h64, h32) = fnv1a_dual_64_32(payload)
-    let k = h64 ^ (op.to_u64() << 56u64) ^ (arg0.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) ^ (arg1.to_u64().wrapping_mul(0x517CC1B727220A95u64))
-    (k, h32)
+priv fn shader_cache_key_h(op: u32, arg0: u32, arg1: u32, payload_hash: u64) -> u64 {
+    payload_hash ^ (op.to_u64() << 56u64) ^ (arg0.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) ^ (arg1.to_u64().wrapping_mul(0x517CC1B727220A95u64))
 }
 
 pub fn BridgeState.dispatch(
@@ -160,9 +158,10 @@ pub fn BridgeState.dispatch(
     }
     if op == BH_OP_RSX_VP_HLSL {
         st.vp_calls += 1u64
-        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
+        let phash = fnv1a_64(payload)
+        let ckey = shader_cache_key_h(op, arg0, arg1, phash)
         if st.shader_cache.get_view(ckey) is .Some(hit) {
-            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
+            if hit.ucode_len == payload.len() && hit.ucode_hash == phash {
                 st.cache_hits += 1u64
                 return BridgeResponse {
                     status: hit.status,
@@ -187,7 +186,7 @@ pub fn BridgeState.dispatch(
                         out0: instrs,
                         out1: 0u32,
                         ucode_len: payload.len(),
-                        ucode_hash2: ch32,
+                        ucode_hash: phash,
                         payload: bytes.clone(),
                     })
                 }
@@ -203,9 +202,10 @@ pub fn BridgeState.dispatch(
     }
     if op == BH_OP_RSX_FP_HLSL {
         st.fp_calls += 1u64
-        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
+        let phash = fnv1a_64(payload)
+        let ckey = shader_cache_key_h(op, arg0, arg1, phash)
         if st.shader_cache.get_view(ckey) is .Some(hit) {
-            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
+            if hit.ucode_len == payload.len() && hit.ucode_hash == phash {
                 st.cache_hits += 1u64
                 return BridgeResponse {
                     status: hit.status,
@@ -230,7 +230,7 @@ pub fn BridgeState.dispatch(
                             out0: kcount,
                             out1: 0u32,
                             ucode_len: payload.len(),
-                            ucode_hash2: ch32,
+                            ucode_hash: phash,
                             payload: bytes.clone(),
                         })
                     }
@@ -253,7 +253,7 @@ pub fn BridgeState.dispatch(
                         out0: 0u32,
                         out1: 0u32,
                         ucode_len: payload.len(),
-                        ucode_hash2: ch32,
+                        ucode_hash: phash,
                         payload: bytes.clone(),
                     })
                 }
@@ -282,6 +282,12 @@ priv fn push_frame_hdr(mut out: std.bytes.Bytes, status: i32, out0: u32, out1: u
     out.push_u32_le(out0)
     out.push_u32_le(out1)
     out.push_u32_le(plen)
+}
+
+@inline
+priv fn push_error_frame(mut frame_out: std.bytes.Bytes) -> u64 {
+    push_frame_hdr(mut frame_out, -1i32, 0u32, 0u32, 0u32)
+    frame_out.len()
 }
 
 /// Zero-allocation frame-encoded RPC dispatch directly into a caller-reused buffer.
@@ -316,59 +322,125 @@ pub fn BridgeState.dispatch_into(
             frame_out.push_str(ent.name)
             return frame_out.len()
         }
-        push_frame_hdr(mut frame_out, -1i32, 0u32, 0u32, 0u32)
+        return push_error_frame(mut frame_out)
+    }
+    if op == BH_OP_COMPUTE_NID {
+        let name = (try std.text.from_utf8_slice(payload)).ok() ?? ""
+        if name.len() == 0u64 {
+            return push_error_frame(mut frame_out)
+        }
+        let nid = ps3_core.compute_ps3_nid(name)
+        push_frame_hdr(mut frame_out, 0i32, nid, 0u32, 0u32)
         return frame_out.len()
     }
-    if op == BH_OP_RSX_FP_HLSL {
-        st.fp_calls += 1u64
-        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
-        if st.shader_cache.get_view(ckey) is .Some(hit) {
-            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
-                st.cache_hits += 1u64
-                push_frame_hdr(mut frame_out, hit.status, hit.out0, hit.out1, hit.payload.len().to_u32())
-                frame_out.push_bytes(hit.payload.view_of())
-                return frame_out.len()
-            }
-        }
-        st.fp_calls -= 1u64
-        st.total_calls -= 1u64
-    } else if op == BH_OP_RSX_VP_HLSL {
-        st.vp_calls += 1u64
-        let (ckey, ch32) = shader_cache_key(op, arg0, arg1, payload)
-        if st.shader_cache.get_view(ckey) is .Some(hit) {
-            if hit.ucode_len == payload.len() && hit.ucode_hash2 == ch32 {
-                st.cache_hits += 1u64
-                push_frame_hdr(mut frame_out, hit.status, hit.out0, hit.out1, hit.payload.len().to_u32())
-                frame_out.push_bytes(hit.payload.view_of())
-                return frame_out.len()
-            }
-        }
-        st.vp_calls -= 1u64
-        st.total_calls -= 1u64
-    } else if op == BH_OP_RSX_FP_TEXMASK {
+    if op == BH_OP_RSX_FP_TEXMASK {
         let mask = ps3_rsx_shaders.fp_texture_mask(payload)
         push_frame_hdr(mut frame_out, 0i32, mask, 0u32, 0u32)
         return frame_out.len()
-    } else if op == BH_OP_RSX_VP_INPUTS {
+    }
+    if op == BH_OP_RSX_VP_INPUTS {
         match ps3_rsx_shaders.vp_analyze_inputs(payload) {
             .Ok(a) => {
                 push_frame_hdr(mut frame_out, a.instr_count.to_i32(), a.input_mask, if a.exact { 1u32 } else { 0u32 }, 0u32)
                 return frame_out.len()
             }
-            .Err(_) => {
-                push_frame_hdr(mut frame_out, -1i32, 0u32, 0u32, 0u32)
+            .Err(_) => return push_error_frame(mut frame_out),
+        }
+    }
+    if op == BH_OP_RSX_FP_HLSL {
+        st.fp_calls += 1u64
+        let phash = fnv1a_64(payload)
+        let ckey = shader_cache_key_h(op, arg0, arg1, phash)
+        if st.shader_cache.get_view(ckey) is .Some(hit) {
+            if hit.ucode_len == payload.len() && hit.ucode_hash == phash {
+                st.cache_hits += 1u64
+                push_frame_hdr(mut frame_out, hit.status, hit.out0, hit.out1, hit.payload.len().to_u32())
+                frame_out.push_bytes(hit.payload.view_of())
                 return frame_out.len()
             }
         }
-    } else {
-        st.total_calls -= 1u64
+        let ctrl = arg0
+        let tex_cube_mask = arg1 & 0xFFFFu32
+        let buffered = (arg1 & 0x80000000u32) != 0u32
+        let prog_bytes = ps3_rsx_shaders.fp_program_size(payload)
+        let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
+        if buffered {
+            match ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(payload, ctrl, tex_cube_mask) {
+                .Ok((hlsl, kcount)) => {
+                    if st.shader_cache.len() < 4096u64 {
+                        st.shader_cache.insert(ckey, CachedShader {
+                            status: instr_est.to_i32(),
+                            out0: kcount,
+                            out1: 0u32,
+                            ucode_len: payload.len(),
+                            ucode_hash: phash,
+                            payload: str_to_vec_u8(hlsl),
+                        })
+                    }
+                    push_frame_hdr(mut frame_out, instr_est.to_i32(), kcount, 0u32, hlsl.len().to_u32())
+                    frame_out.push_str(hlsl)
+                    return frame_out.len()
+                }
+                .Err(_) => return push_error_frame(mut frame_out),
+            }
+        }
+        match ps3_rsx_shaders.fp_decompile_hlsl_ex(payload, ctrl, tex_cube_mask) {
+            .Ok(hlsl) => {
+                if st.shader_cache.len() < 4096u64 {
+                    st.shader_cache.insert(ckey, CachedShader {
+                        status: instr_est.to_i32(),
+                        out0: 0u32,
+                        out1: 0u32,
+                        ucode_len: payload.len(),
+                        ucode_hash: phash,
+                        payload: str_to_vec_u8(hlsl),
+                    })
+                }
+                push_frame_hdr(mut frame_out, instr_est.to_i32(), 0u32, 0u32, hlsl.len().to_u32())
+                frame_out.push_str(hlsl)
+                return frame_out.len()
+            }
+            .Err(_) => return push_error_frame(mut frame_out),
+        }
     }
-    // Cold miss fallback: run full dispatch and write contiguous wire frame
-    let resp = st.dispatch(op, arg0, arg1, payload)
-    push_frame_hdr(mut frame_out, resp.status, resp.out0, resp.out1, resp.payload.len().to_u32())
-    if resp.payload.len() > 0u64 {
-        frame_out.push_bytes(resp.payload.view_of())
+    if op == BH_OP_RSX_VP_HLSL {
+        st.vp_calls += 1u64
+        let phash = fnv1a_64(payload)
+        let ckey = shader_cache_key_h(op, arg0, arg1, phash)
+        if st.shader_cache.get_view(ckey) is .Some(hit) {
+            if hit.ucode_len == payload.len() && hit.ucode_hash == phash {
+                st.cache_hits += 1u64
+                push_frame_hdr(mut frame_out, hit.status, hit.out0, hit.out1, hit.payload.len().to_u32())
+                frame_out.push_bytes(hit.payload.view_of())
+                return frame_out.len()
+            }
+        }
+        let vtex_mask = arg0
+        let branch_base = arg1
+        let instrs = ps3_rsx_shaders.vp_program_size_instrs(payload)
+        if instrs == 0u32 {
+            return push_error_frame(mut frame_out)
+        }
+        match ps3_rsx_shaders.vp_decompile_hlsl_ex(payload, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
+            .Ok(hlsl) => {
+                if st.shader_cache.len() < 4096u64 {
+                    st.shader_cache.insert(ckey, CachedShader {
+                        status: instrs.to_i32(),
+                        out0: instrs,
+                        out1: 0u32,
+                        ucode_len: payload.len(),
+                        ucode_hash: phash,
+                        payload: str_to_vec_u8(hlsl),
+                    })
+                }
+                push_frame_hdr(mut frame_out, instrs.to_i32(), instrs, 0u32, hlsl.len().to_u32())
+                frame_out.push_str(hlsl)
+                return frame_out.len()
+            }
+            .Err(_) => return push_error_frame(mut frame_out),
+        }
     }
+    push_frame_hdr(mut frame_out, -2i32, 0u32, 0u32, 0u32)
     frame_out.len()
 }
 
@@ -418,11 +490,12 @@ pub fn serve_bridge_listener(
             if plen > 1_048_576u64 {
                 break
             }
-            body_buf.clear()
             if plen > 0u64 {
                 if !recv_exact(client, plen, mut body_buf) {
                     break
                 }
+            } else {
+                body_buf.clear()
             }
             let _ = st.dispatch_into(op, arg0, arg1, body_buf.view_of(), mut resp_buf)
             if !send_all_buf(client, resp_buf.view_of()) {

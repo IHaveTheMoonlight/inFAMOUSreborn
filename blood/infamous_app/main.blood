@@ -13,7 +13,7 @@ priv fn usage_text() -> str {
     b.push_str("  launcher [--elf PATH]                 Open pure-Blood inFamous Launcher (Settings + Blood Modules + Play)\n")
     b.push_str("  play [--timeout SEC] [--fps-cap N|unlimited] [--unlimited] [--mute] [--telem]\n")
     b.push_str("                                        Launch real playable inFamous (Hybrid Blood+Legacy + Live FPS HUD)\n")
-    b.push_str("  bench [--quick] [--json] [--save F] [--compare F] [--filter S]\n")
+    b.push_str("  bench [--quick] [--smoke] [--json] [--save F] [--compare F] [--filter S]\n")
     b.push_str("                                        Run standalone headless performance benchmark suite (NO game boot)\n")
     b.push_str("  gui [--elf PATH] [--uncapped]         Open experimental standalone Pure-Blood runtime window\n")
     b.push_str("  install-desktop [REPO_DIR]            Install KDE/Linux Start Menu launcher & icon\n")

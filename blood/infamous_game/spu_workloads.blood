@@ -255,20 +255,20 @@ pub fn SpuWorkloadRegistry.lookup_workload(r: SpuWorkloadRegistry, image_bytes: 
     r.find_workload_by_hash(h)
 }
 
-pub fn SpuWorkloadRegistry.find_jobmod_by_sig(r: SpuWorkloadRegistry, sig: [u8; 16]) -> Option<u64> {
+@inline
+priv fn find_jobmod_by_u64s(r: SpuWorkloadRegistry, lo: u64, hi: u64) -> Option<u64> {
     for i in 0u64..r.jobmods.len() {
-        let matched = true
-        for j in 0u64..16u64 {
-            if r.jobmods[i].sig[j] != sig[j] {
-                matched = false
-                break
-            }
-        }
-        if matched {
+        let s = r.jobmods[i].sig
+        if std.bytes.load_u64_le(s, 0u64) == lo && std.bytes.load_u64_le(s, 8u64) == hi {
             return .Some(i)
         }
     }
     .None
+}
+
+@inline
+pub fn SpuWorkloadRegistry.find_jobmod_by_sig(r: SpuWorkloadRegistry, sig: [u8; 16]) -> Option<u64> {
+    find_jobmod_by_u64s(r, std.bytes.load_u64_le(sig, 0u64), std.bytes.load_u64_le(sig, 8u64))
 }
 
 pub fn SpuWorkloadRegistry.find_jobmod_by_id(r: SpuWorkloadRegistry, image_id: i32) -> Option<u64> {
@@ -288,11 +288,9 @@ pub fn SpuWorkloadRegistry.note_overlay_dma(
     dma_bytes: [u8],
 ) -> Option<i32> {
     if dma_bytes.len() < 16u64 { return .None }
-    let sig: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        sig[i] = dma_bytes[i]
-    }
-    if r.find_jobmod_by_sig(sig) is .Some(idx) {
+    let lo = std.bytes.load_u64_le(dma_bytes, 0u64)
+    let hi = std.bytes.load_u64_le(dma_bytes, 8u64)
+    if find_jobmod_by_u64s(r, lo, hi) is .Some(idx) {
         let id = r.jobmods[idx].image_id
         spu.image_id = id
         return .Some(id)
@@ -368,11 +366,9 @@ pub fn SpuWorkloadRegistry.dispatch_jobmod(
             lod_factor_applied: 1.0f32,
         }
     }
-    let sig: [u8; 16] = [0u8; 16]
-    for i in 0u64..16u64 {
-        sig[i] = job_bytes[i]
-    }
-    let found = r.find_jobmod_by_sig(sig)
+    let lo = std.bytes.load_u64_le(job_bytes, 0u64)
+    let hi = std.bytes.load_u64_le(job_bytes, 8u64)
+    let found = find_jobmod_by_u64s(r, lo, hi)
     let .Some(idx) = found else {
         return SpuDispatchResult {
             matched: false,

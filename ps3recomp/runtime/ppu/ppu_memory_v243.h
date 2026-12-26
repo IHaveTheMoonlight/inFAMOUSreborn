@@ -44,41 +44,56 @@ typedef __declspec(align(16)) struct ppu__v16_tmp { uint64_t lo, hi; } ppu__v16_
 typedef struct ppu__v16_tmp { uint64_t lo, hi; } __attribute__((aligned(16))) ppu__v16_tmp_t;
 #endif
 #endif
-#define V243A_PICK() (g_v243a_sel == 3 || (g_v243a_sel > 0 && (g_ab_phase & 1) == g_v243a_sel - 1))
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <stdlib.h>
+#define PPU_V243_BSWAP16(v) _byteswap_ushort((uint16_t)(v))
+#define PPU_V243_BSWAP32(v) _byteswap_ulong((uint32_t)(v))
+#define PPU_V243_BSWAP64(v) _byteswap_uint64((uint64_t)(v))
+#define PPU_V243_LIKELY(x)  (x)
+#define PPU_V243_RESTRICT   __restrict
+#else
+#define PPU_V243_BSWAP16(v) __builtin_bswap16((uint16_t)(v))
+#define PPU_V243_BSWAP32(v) __builtin_bswap32((uint32_t)(v))
+#define PPU_V243_BSWAP64(v) __builtin_bswap64((uint64_t)(v))
+#define PPU_V243_LIKELY(x)  __builtin_expect(!!(x), 1)
+#define PPU_V243_RESTRICT   __restrict__
+#endif
+static inline int ppu__v243a_pick(void) {
+    int s = g_v243a_sel;
+    return s == 3 || (s > 0 && (g_ab_phase & 1) == s - 1);
+}
+#define V243A_PICK() ppu__v243a_pick()
 static inline uint8_t ppu__ld8L(uint8_t* b, uint32_t x) { return b[x]; }
-static inline uint16_t ppu__ld16L(uint8_t* b, uint32_t x) { uint16_t v; memcpy(&v, b + x, 2); return __builtin_bswap16(v); }
+static inline uint16_t ppu__ld16L(uint8_t* b, uint32_t x) { uint16_t v; memcpy(&v, b + x, 2); return PPU_V243_BSWAP16(v); }
 static inline uint32_t ppu__ld32L(uint8_t* b, uint32_t x) {
-    uint8_t* p = b + x;
-    if (__builtin_expect(x <= 0xDFFFFFFCu && x != PPU_INJECT_BASE_C + 0x2008u, 1)) {
-        uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+    if (PPU_V243_LIKELY(x <= 0xDFFFFFFCu && x != PPU_INJECT_BASE_C + 0x2008u)) {
+        uint32_t v; memcpy(&v, b + x, 4); return PPU_V243_BSWAP32(v); }
     return PPU_SLOW_R(32, x);
 }
-static inline uint64_t ppu__ld64L(uint8_t* b, uint32_t x) { uint64_t v; memcpy(&v, b + x, 8); return __builtin_bswap64(v); }
-static inline void ppu__st8L(uint8_t* b, uint32_t x, uint8_t v) {
-    uint8_t* p = b + x;
-    if (__builtin_expect(!(g_v243a_stflag[x >> 7] & 3u), 1)) { *p = v; return; }
+static inline uint64_t ppu__ld64L(uint8_t* b, uint32_t x) { uint64_t v; memcpy(&v, b + x, 8); return PPU_V243_BSWAP64(v); }
+/* Marking b restrict lets consecutive stores to the same 128-byte guest line CSE
+ * g_v243a_stflag[x >> 7] instead of treating guest-RAM stores as potentially aliasing the flag table. */
+static inline void ppu__st8L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint8_t v) {
+    if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { b[x] = v; return; }
     PPU_SLOW_W(8, x, v);
 }
-static inline void ppu__st16L(uint8_t* b, uint32_t x, uint16_t v) {
-    uint8_t* p = b + x;
-    if (__builtin_expect(!(g_v243a_stflag[x >> 7] & 3u), 1)) { uint16_t w = __builtin_bswap16(v); memcpy(p, &w, 2); return; }
+static inline void ppu__st16L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint16_t v) {
+    if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { uint16_t w = PPU_V243_BSWAP16(v); memcpy(b + x, &w, 2); return; }
     PPU_SLOW_W(16, x, v);
 }
-static inline void ppu__st32L(uint8_t* b, uint32_t x, uint32_t v) {
-    uint8_t* p = b + x;
-    if (__builtin_expect(!(g_v243a_stflag[x >> 7] & 7u), 1)) { uint32_t w = __builtin_bswap32(v); memcpy(p, &w, 4); return; }
+static inline void ppu__st32L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint32_t v) {
+    if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 7u))) { uint32_t w = PPU_V243_BSWAP32(v); memcpy(b + x, &w, 4); return; }
     PPU_SLOW_W(32, x, v);
 }
-static inline void ppu__st64L(uint8_t* b, uint32_t x, uint64_t v) {
-    uint8_t* p = b + x;
-    if (__builtin_expect(!(g_v243a_stflag[x >> 7] & 3u), 1)) { uint64_t w = __builtin_bswap64(v); memcpy(p, &w, 8); return; }
+static inline void ppu__st64L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint64_t v) {
+    if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { uint64_t w = PPU_V243_BSWAP64(v); memcpy(b + x, &w, 8); return; }
     PPU_SLOW_W(64, x, v);
 }
 /* Copy src into a local only on the cold path so caller's register-cached __m128i _t does not escape into
  * PPU_SLOW_STVX, eliminating the hot-path stack spill + store-to-load forwarding reload. */
 static inline void ppu__stvx16L(uint8_t* b, uint32_t ea, const void* src) {
     uint32_t x = ea & ~0xFu;
-    if (__builtin_expect(!(g_v243a_stflag[x >> 7] & 3u), 1)) { memcpy(b + x, src, 16); return; }
+    if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { memcpy(b + x, src, 16); return; }
     ppu__v16_tmp_t tmp;
     memcpy(&tmp, src, 16);
     PPU_SLOW_STVX(x, &tmp);

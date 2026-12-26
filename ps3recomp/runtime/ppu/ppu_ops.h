@@ -17,10 +17,156 @@
 #include "ppu_context.h"
 #include "ppu_memory.h"
 #include <math.h>
+#include <string.h>
+
+/* Feature detection for portable SIMD / bit-manipulation fast paths.
+ * Keep intrinsic headers outside extern "C" for C++ compatibility. */
+#if defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)))
+#  define PPU_OPS_SSE2 1
+#else
+#  define PPU_OPS_SSE2 0
+#endif
+
+#if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX2__)
+#  define PPU_OPS_SSSE3 1
+#else
+#  define PPU_OPS_SSSE3 0
+#endif
+
+#if defined(__BMI2__)
+#  define PPU_OPS_BMI2 1
+#else
+#  define PPU_OPS_BMI2 0
+#endif
+
+#if defined(__LZCNT__)
+#  define PPU_OPS_LZCNT 1
+#else
+#  define PPU_OPS_LZCNT 0
+#endif
+
+#if PPU_OPS_SSE2 || PPU_OPS_SSSE3 || PPU_OPS_BMI2 || PPU_OPS_LZCNT
+#  include <immintrin.h>
+#elif defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__)
+#  include <intrin.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* =========================================================================
+ * Internal branchless helpers (preserve exact PPC64 / IEEE-754 semantics)
+ * =====================================================================*/
+
+static inline void ppu_ops_set_ca_(ppu_context* ctx, uint32_t ca)
+{
+    ctx->xer = (ctx->xer & ~PPU_XER_CA) | (ca ? PPU_XER_CA : 0u);
+}
+
+static inline uint32_t ppu_ops_rotl32_(uint32_t v, uint32_t sh)
+{
+    sh &= 31u;
+    return (v << sh) | (v >> ((32u - sh) & 31u));
+}
+
+static inline uint64_t ppu_ops_rotl64_(uint64_t v, uint32_t sh)
+{
+    sh &= 63u;
+    return (v << sh) | (v >> ((64u - sh) & 63u));
+}
+
+static inline uint32_t ppu_ops_mask32_(uint32_t mb, uint32_t me)
+{
+    mb &= 31u;
+    me &= 31u;
+    uint32_t m1 = 0xFFFFFFFFu >> mb;
+    uint32_t m2 = 0xFFFFFFFFu << (31u - me);
+    return (mb <= me) ? (m1 & m2) : (m1 | m2);
+}
+
+static inline uint32_t ppu_ops_cntlzw_(uint32_t v)
+{
+#if PPU_OPS_LZCNT
+    return _lzcnt_u32(v);
+#elif defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__)
+    unsigned long idx;
+    return _BitScanReverse(&idx, v) ? (uint32_t)(31ul - idx) : 32u;
+#else
+    return v ? (uint32_t)__builtin_clz(v) : 32u;
+#endif
+}
+
+static inline uint64_t ppu_ops_cntlzd_(uint64_t v)
+{
+#if PPU_OPS_LZCNT && (defined(__x86_64__) || defined(_M_X64))
+    return (uint64_t)_lzcnt_u64(v);
+#elif defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__) && defined(_M_X64)
+    unsigned long idx;
+    return _BitScanReverse64(&idx, v) ? (uint64_t)(63ul - idx) : 64ull;
+#else
+    return v ? (uint64_t)__builtin_clzll(v) : 64ull;
+#endif
+}
+
+static inline int32_t ppu_ops_sraw_(ppu_context* ctx, int32_t s, uint32_t n)
+{
+    uint32_t u = (uint32_t)s;
+    uint32_t eff = (n < 32u) ? n : 31u;
+    int32_t r = s >> eff;
+#if PPU_OPS_BMI2
+    uint32_t lost = _bzhi_u32(u, n);
+#else
+    uint32_t lost = (n < 32u) ? (u & ((1u << (n & 31u)) - 1u)) : u;
+#endif
+    uint32_t ca = (u >> 31) & (uint32_t)(lost != 0u);
+    ppu_ops_set_ca_(ctx, ca);
+    return r;
+}
+
+static inline int64_t ppu_ops_srad_(ppu_context* ctx, int64_t s, uint32_t n)
+{
+    uint64_t u = (uint64_t)s;
+    uint32_t eff = (n < 64u) ? n : 63u;
+    int64_t r = s >> eff;
+#if PPU_OPS_BMI2 && (defined(__x86_64__) || defined(_M_X64))
+    uint64_t lost = _bzhi_u64(u, n);
+#else
+    uint64_t lost = (n < 64u) ? (u & ((1ull << (n & 63u)) - 1ull)) : u;
+#endif
+    uint32_t ca = (uint32_t)(u >> 63) & (uint32_t)(lost != 0ull);
+    ppu_ops_set_ca_(ctx, ca);
+    return r;
+}
+
+#if PPU_OPS_SSSE3
+static inline __m128i ppu_ops_bswap64_x2_(__m128i v)
+{
+    const __m128i mask = _mm_set_epi8(8,9,10,11,12,13,14,15, 0,1,2,3,4,5,6,7);
+    return _mm_shuffle_epi8(v, mask);
+}
+#endif
+
+static inline void ppu_ops_stvx_slow_(uint32_t ea, uint64_t lo, uint64_t hi)
+{
+    PS3_WW_CHECK(ea, lo, 8);
+    PS3_WW_CHECK(ea + 8u, hi, 8);
+    uint64_t raw[2];
+    raw[0] = ps3_bswap64(lo);
+    raw[1] = ps3_bswap64(hi);
+    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(ea))) {
+        spu_lockline_lock();
+        memcpy(vm_ptr8(ea), raw, 16);
+        spu_coh_notify_write(ea);
+        spu_lockline_unlock();
+    } else {
+        memcpy(vm_ptr8(ea), raw, 16);
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        ppu_resv_break_store(ea);
+        ppu_resv_break_store(ea + 8u);
+    }
+}
 
 /* =========================================================================
  * Integer Arithmetic
@@ -40,31 +186,35 @@ extern "C" {
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (uint64_t)(int64_t)(int16_t)(simm);               \
     uint64_t _r = _a + _b;                                          \
-    ppu_xer_set_ca(ctx, _r < _a);                                   \
+    ppu_ops_set_ca_(ctx, (uint32_t)(_r < _a));                      \
     (ctx)->gpr[rd] = _r;                                            \
 } while(0)
 
 #define PPU_ADDC(ctx, rd, ra, rb) do {                              \
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _r = _a + (ctx)->gpr[rb];                              \
-    ppu_xer_set_ca(ctx, _r < _a);                                   \
+    ppu_ops_set_ca_(ctx, (uint32_t)(_r < _a));                      \
     (ctx)->gpr[rd] = _r;                                            \
 } while(0)
 
 #define PPU_ADDE(ctx, rd, ra, rb) do {                              \
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (ctx)->gpr[rb];                                   \
-    uint64_t _ca = ppu_xer_get_ca(ctx) ? 1ULL : 0ULL;              \
-    uint64_t _r = _a + _b + _ca;                                    \
-    ppu_xer_set_ca(ctx, (_r < _a) || (_ca && _r == _a));            \
+    uint32_t _xer = (ctx)->xer;                                     \
+    uint64_t _ca = (uint64_t)((_xer >> 29) & 1u);                   \
+    uint64_t _s = _a + _b;                                          \
+    uint64_t _r = _s + _ca;                                         \
+    uint32_t _c = (uint32_t)((_s < _a) | (_r < _s));                \
+    (ctx)->xer = (_xer & ~PPU_XER_CA) | (_c ? PPU_XER_CA : 0u);     \
     (ctx)->gpr[rd] = _r;                                            \
 } while(0)
 
 #define PPU_ADDZE(ctx, rd, ra) do {                                 \
     uint64_t _a = (ctx)->gpr[ra];                                   \
-    uint64_t _ca = ppu_xer_get_ca(ctx) ? 1ULL : 0ULL;              \
+    uint32_t _xer = (ctx)->xer;                                     \
+    uint64_t _ca = (uint64_t)((_xer >> 29) & 1u);                   \
     uint64_t _r = _a + _ca;                                         \
-    ppu_xer_set_ca(ctx, _r < _a);                                   \
+    (ctx)->xer = (_xer & ~PPU_XER_CA) | ((_r < _a) ? PPU_XER_CA : 0u); \
     (ctx)->gpr[rd] = _r;                                            \
 } while(0)
 
@@ -75,31 +225,34 @@ extern "C" {
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (ctx)->gpr[rb];                                   \
     (ctx)->gpr[rd] = _b - _a;                                       \
-    ppu_xer_set_ca(ctx, _a <= _b);                                  \
+    ppu_ops_set_ca_(ctx, (uint32_t)(_a <= _b));                     \
 } while(0)
 
 #define PPU_SUBFIC(ctx, rd, ra, simm) do {                          \
     uint64_t _a = (ctx)->gpr[ra];                                   \
     uint64_t _b = (uint64_t)(int64_t)(int16_t)(simm);               \
     (ctx)->gpr[rd] = _b - _a;                                       \
-    ppu_xer_set_ca(ctx, _a <= _b);                                  \
+    ppu_ops_set_ca_(ctx, (uint32_t)(_a <= _b));                     \
 } while(0)
 
 #define PPU_SUBFE(ctx, rd, ra, rb) do {                             \
-    uint64_t _a = (ctx)->gpr[ra];                                   \
+    uint64_t _na = ~(ctx)->gpr[ra];                                 \
     uint64_t _b = (ctx)->gpr[rb];                                   \
-    uint64_t _ca = ppu_xer_get_ca(ctx) ? 1ULL : 0ULL;              \
-    uint64_t _r = ~_a + _b + _ca;                                   \
-    ppu_xer_set_ca(ctx, (_ca ? (_a <= _b) : (_a < _b)));            \
+    uint32_t _xer = (ctx)->xer;                                     \
+    uint64_t _ca = (uint64_t)((_xer >> 29) & 1u);                   \
+    uint64_t _s = _na + _b;                                         \
+    uint64_t _r = _s + _ca;                                         \
+    uint32_t _c = (uint32_t)((_s < _na) | (_r < _s));               \
+    (ctx)->xer = (_xer & ~PPU_XER_CA) | (_c ? PPU_XER_CA : 0u);     \
     (ctx)->gpr[rd] = _r;                                            \
 } while(0)
 
 #define PPU_NEG(ctx, rd, ra) \
-    (ctx)->gpr[rd] = (uint64_t)(-(int64_t)(ctx)->gpr[ra])
+    (ctx)->gpr[rd] = 0ULL - (ctx)->gpr[ra]
 
 /* 32-bit multiply / divide (PPC32 carry-over, results truncated to 32 bits) */
 #define PPU_MULLW(ctx, rd, ra, rb) \
-    (ctx)->gpr[rd] = (uint64_t)(int64_t)((int32_t)(ctx)->gpr[ra] * (int32_t)(ctx)->gpr[rb])
+    (ctx)->gpr[rd] = (uint64_t)(int64_t)(int32_t)((uint32_t)(ctx)->gpr[ra] * (uint32_t)(ctx)->gpr[rb])
 
 #define PPU_MULHW(ctx, rd, ra, rb) \
     (ctx)->gpr[rd] = (uint64_t)(int64_t)(int32_t) \
@@ -110,7 +263,7 @@ extern "C" {
         (((uint64_t)(uint32_t)(ctx)->gpr[ra] * (uint64_t)(uint32_t)(ctx)->gpr[rb]) >> 32)
 
 #define PPU_MULLD(ctx, rd, ra, rb) \
-    (ctx)->gpr[rd] = (uint64_t)((int64_t)(ctx)->gpr[ra] * (int64_t)(ctx)->gpr[rb])
+    (ctx)->gpr[rd] = (ctx)->gpr[ra] * (ctx)->gpr[rb]
 
 #define PPU_DIVW(ctx, rd, ra, rb) do {                              \
     int32_t _a = (int32_t)(ctx)->gpr[ra];                           \
@@ -139,7 +292,7 @@ extern "C" {
 } while(0)
 
 #define PPU_MULLI(ctx, rd, ra, simm) \
-    (ctx)->gpr[rd] = (uint64_t)((int64_t)(ctx)->gpr[ra] * (int64_t)(int16_t)(simm))
+    (ctx)->gpr[rd] = (ctx)->gpr[ra] * (uint64_t)(int64_t)(int16_t)(simm)
 
 /* sign/zero extensions */
 #define PPU_EXTSB(ctx, rd, rs) \
@@ -152,15 +305,11 @@ extern "C" {
     (ctx)->gpr[rd] = (uint64_t)(int64_t)(int32_t)(ctx)->gpr[rs]
 
 /* count leading zeros */
-#define PPU_CNTLZW(ctx, rd, rs) do {                                \
-    uint32_t _v = (uint32_t)(ctx)->gpr[rs];                         \
-    (ctx)->gpr[rd] = _v ? (uint64_t)__builtin_clz(_v) : 32;        \
-} while(0)
+#define PPU_CNTLZW(ctx, rd, rs) \
+    (ctx)->gpr[rd] = (uint64_t)ppu_ops_cntlzw_((uint32_t)(ctx)->gpr[rs])
 
-#define PPU_CNTLZD(ctx, rd, rs) do {                                \
-    uint64_t _v = (ctx)->gpr[rs];                                   \
-    (ctx)->gpr[rd] = _v ? (uint64_t)__builtin_clzll(_v) : 64;      \
-} while(0)
+#define PPU_CNTLZD(ctx, rd, rs) \
+    (ctx)->gpr[rd] = ppu_ops_cntlzd_((ctx)->gpr[rs])
 
 /* =========================================================================
  * Logical
@@ -186,118 +335,94 @@ extern "C" {
  * =====================================================================*/
 
 /* 32-bit shifts (result is sign-extended to 64 bits for some) */
-#define PPU_SLW(ctx, rd, rs, rb) \
-    (ctx)->gpr[rd] = ((ctx)->gpr[rb] & 0x3F) < 32 \
-        ? (uint64_t)(uint32_t)((uint32_t)(ctx)->gpr[rs] << ((ctx)->gpr[rb] & 0x1F)) : 0
-
-#define PPU_SRW(ctx, rd, rs, rb) \
-    (ctx)->gpr[rd] = ((ctx)->gpr[rb] & 0x3F) < 32 \
-        ? (uint64_t)((uint32_t)(ctx)->gpr[rs] >> ((ctx)->gpr[rb] & 0x1F)) : 0
-
-#define PPU_SRAW(ctx, rd, rs, rb) do {                              \
-    int32_t  _s = (int32_t)(ctx)->gpr[rs];                          \
-    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x3F;                  \
-    if (_n < 32) {                                                   \
-        int32_t _r = _s >> _n;                                       \
-        ppu_xer_set_ca(ctx, (_s < 0) && (_r << _n) != _s);          \
-        (ctx)->gpr[rd] = (uint64_t)(int64_t)_r;                     \
-    } else {                                                         \
-        ppu_xer_set_ca(ctx, _s < 0);                                \
-        (ctx)->gpr[rd] = (uint64_t)(int64_t)(_s >> 31);             \
-    }                                                                \
+#define PPU_SLW(ctx, rd, rs, rb) do {                               \
+    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x3Fu;                 \
+    (ctx)->gpr[rd] = (_n < 32u)                                     \
+        ? (uint64_t)((uint32_t)(ctx)->gpr[rs] << (_n & 0x1Fu)) : 0; \
 } while(0)
+
+#define PPU_SRW(ctx, rd, rs, rb) do {                               \
+    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x3Fu;                 \
+    (ctx)->gpr[rd] = (_n < 32u)                                     \
+        ? (uint64_t)((uint32_t)(ctx)->gpr[rs] >> (_n & 0x1Fu)) : 0; \
+} while(0)
+
+#define PPU_SRAW(ctx, rd, rs, rb) \
+    (ctx)->gpr[rd] = (uint64_t)(int64_t)ppu_ops_sraw_(ctx, (int32_t)(ctx)->gpr[rs], (uint32_t)(ctx)->gpr[rb] & 0x3Fu)
 
 #define PPU_SRAWI(ctx, rd, rs, sh) do {                             \
     int32_t  _s = (int32_t)(ctx)->gpr[rs];                          \
-    int32_t  _r = _s >> (sh);                                        \
-    ppu_xer_set_ca(ctx, (_s < 0) && (_r << (sh)) != _s);            \
+    uint32_t _u = (uint32_t)_s;                                     \
+    uint32_t _sh = (uint32_t)(sh) & 0x1Fu;                          \
+    int32_t  _r = _s >> _sh;                                        \
+    uint32_t _ca = (_u >> 31) & (uint32_t)((_u & ((1u << _sh) - 1u)) != 0u); \
+    ppu_ops_set_ca_(ctx, _ca);                                      \
     (ctx)->gpr[rd] = (uint64_t)(int64_t)_r;                         \
 } while(0)
 
 /* 64-bit shifts */
-#define PPU_SLD(ctx, rd, rs, rb) \
-    (ctx)->gpr[rd] = ((ctx)->gpr[rb] & 0x7F) < 64 \
-        ? (ctx)->gpr[rs] << ((ctx)->gpr[rb] & 0x3F) : 0
-
-#define PPU_SRD(ctx, rd, rs, rb) \
-    (ctx)->gpr[rd] = ((ctx)->gpr[rb] & 0x7F) < 64 \
-        ? (ctx)->gpr[rs] >> ((ctx)->gpr[rb] & 0x3F) : 0
-
-#define PPU_SRAD(ctx, rd, rs, rb) do {                              \
-    int64_t  _s = (int64_t)(ctx)->gpr[rs];                          \
-    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x7F;                  \
-    if (_n < 64) {                                                   \
-        int64_t _r = _s >> _n;                                       \
-        ppu_xer_set_ca(ctx, (_s < 0) && (_r << _n) != _s);          \
-        (ctx)->gpr[rd] = (uint64_t)_r;                               \
-    } else {                                                         \
-        ppu_xer_set_ca(ctx, _s < 0);                                \
-        (ctx)->gpr[rd] = (uint64_t)(_s >> 63);                      \
-    }                                                                \
+#define PPU_SLD(ctx, rd, rs, rb) do {                               \
+    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x7Fu;                 \
+    (ctx)->gpr[rd] = (_n < 64u)                                     \
+        ? ((ctx)->gpr[rs] << (_n & 0x3Fu)) : 0;                     \
 } while(0)
 
+#define PPU_SRD(ctx, rd, rs, rb) do {                               \
+    uint32_t _n = (uint32_t)(ctx)->gpr[rb] & 0x7Fu;                 \
+    (ctx)->gpr[rd] = (_n < 64u)                                     \
+        ? ((ctx)->gpr[rs] >> (_n & 0x3Fu)) : 0;                     \
+} while(0)
+
+#define PPU_SRAD(ctx, rd, rs, rb) \
+    (ctx)->gpr[rd] = (uint64_t)ppu_ops_srad_(ctx, (int64_t)(ctx)->gpr[rs], (uint32_t)(ctx)->gpr[rb] & 0x7Fu)
+
 #define PPU_SRADI(ctx, rd, rs, sh) do {                             \
-    int64_t _s = (int64_t)(ctx)->gpr[rs];                           \
-    int64_t _r = _s >> (sh);                                         \
-    ppu_xer_set_ca(ctx, (_s < 0) && (_r << (sh)) != _s);            \
-    (ctx)->gpr[rd] = (uint64_t)_r;                                   \
+    int64_t  _s = (int64_t)(ctx)->gpr[rs];                          \
+    uint64_t _u = (uint64_t)_s;                                     \
+    uint32_t _sh = (uint32_t)(sh) & 0x3Fu;                          \
+    int64_t  _r = _s >> _sh;                                        \
+    uint32_t _ca = (uint32_t)(_u >> 63) & (uint32_t)((_u & ((1ULL << _sh) - 1ULL)) != 0ULL); \
+    ppu_ops_set_ca_(ctx, _ca);                                      \
+    (ctx)->gpr[rd] = (uint64_t)_r;                                  \
 } while(0)
 
 /* Rotate left word immediate then AND with mask */
 #define PPU_RLWINM(ctx, rd, rs, sh, mb, me) do {                   \
-    uint32_t _v = (uint32_t)(ctx)->gpr[rs];                         \
-    uint32_t _r = (_v << (sh)) | (_v >> (32 - (sh)));               \
-    uint32_t _mask;                                                  \
-    if ((mb) <= (me))                                                \
-        _mask = (0xFFFFFFFFu >> (mb)) & (0xFFFFFFFFu << (31 - (me))); \
-    else                                                             \
-        _mask = (0xFFFFFFFFu >> (mb)) | (0xFFFFFFFFu << (31 - (me))); \
-    (ctx)->gpr[rd] = (uint64_t)(_r & _mask);                        \
+    uint32_t _r = ppu_ops_rotl32_((uint32_t)(ctx)->gpr[rs], (uint32_t)(sh)); \
+    (ctx)->gpr[rd] = (uint64_t)(_r & ppu_ops_mask32_((uint32_t)(mb), (uint32_t)(me))); \
 } while(0)
 
 /* Rotate left word immediate then mask insert */
 #define PPU_RLWIMI(ctx, rd, rs, sh, mb, me) do {                   \
-    uint32_t _v = (uint32_t)(ctx)->gpr[rs];                         \
-    uint32_t _r = (_v << (sh)) | (_v >> (32 - (sh)));               \
-    uint32_t _mask;                                                  \
-    if ((mb) <= (me))                                                \
-        _mask = (0xFFFFFFFFu >> (mb)) & (0xFFFFFFFFu << (31 - (me))); \
-    else                                                             \
-        _mask = (0xFFFFFFFFu >> (mb)) | (0xFFFFFFFFu << (31 - (me))); \
+    uint32_t _r = ppu_ops_rotl32_((uint32_t)(ctx)->gpr[rs], (uint32_t)(sh)); \
+    uint32_t _mask = ppu_ops_mask32_((uint32_t)(mb), (uint32_t)(me)); \
     (ctx)->gpr[rd] = (uint64_t)((_r & _mask) | ((uint32_t)(ctx)->gpr[rd] & ~_mask)); \
 } while(0)
 
 /* Rotate left word then AND with mask (register shift) */
 #define PPU_RLWNM(ctx, rd, rs, rb, mb, me) do {                   \
-    uint32_t _v = (uint32_t)(ctx)->gpr[rs];                         \
-    uint32_t _sh = (uint32_t)(ctx)->gpr[rb] & 0x1F;                 \
-    uint32_t _r = (_v << _sh) | (_v >> (32 - _sh));                  \
-    uint32_t _mask;                                                  \
-    if ((mb) <= (me))                                                \
-        _mask = (0xFFFFFFFFu >> (mb)) & (0xFFFFFFFFu << (31 - (me))); \
-    else                                                             \
-        _mask = (0xFFFFFFFFu >> (mb)) | (0xFFFFFFFFu << (31 - (me))); \
-    (ctx)->gpr[rd] = (uint64_t)(_r & _mask);                        \
+    uint32_t _r = ppu_ops_rotl32_((uint32_t)(ctx)->gpr[rs], (uint32_t)(ctx)->gpr[rb]); \
+    (ctx)->gpr[rd] = (uint64_t)(_r & ppu_ops_mask32_((uint32_t)(mb), (uint32_t)(me))); \
 } while(0)
 
 /* Rotate left doubleword immediate then clear left */
 #define PPU_RLDICL(ctx, rd, rs, sh, mb) do {                       \
-    uint64_t _v = (ctx)->gpr[rs];                                   \
-    uint64_t _r = (_v << (sh)) | (_v >> (64 - (sh)));               \
-    uint64_t _mask = (mb) ? (0xFFFFFFFFFFFFFFFFull >> (mb)) : 0xFFFFFFFFFFFFFFFFull; \
+    uint64_t _r = ppu_ops_rotl64_((ctx)->gpr[rs], (uint32_t)(sh));  \
+    uint64_t _mask = 0xFFFFFFFFFFFFFFFFull >> ((uint32_t)(mb) & 63u); \
     (ctx)->gpr[rd] = _r & _mask;                                    \
 } while(0)
 
 /* Rotate left doubleword immediate then clear right */
 #define PPU_RLDICR(ctx, rd, rs, sh, me) do {                       \
-    uint64_t _v = (ctx)->gpr[rs];                                   \
-    uint64_t _r = (_v << (sh)) | (_v >> (64 - (sh)));               \
-    uint64_t _mask = 0xFFFFFFFFFFFFFFFFull << (63 - (me));           \
+    uint64_t _r = ppu_ops_rotl64_((ctx)->gpr[rs], (uint32_t)(sh));  \
+    uint64_t _mask = 0xFFFFFFFFFFFFFFFFull << (63u - ((uint32_t)(me) & 63u)); \
     (ctx)->gpr[rd] = _r & _mask;                                    \
 } while(0)
 
 /* =========================================================================
  * Comparison (sets CR fields)
+ * Note: ppu_cr_set_s64/u64 from ppu_context.h compile to optimal 4-op
+ * cmp/setg/lea/cmovl sequences on Clang/GCC without extra setcc/or bloat.
  * =====================================================================*/
 
 #define PPU_CMPW(ctx, bf, ra, rb) \
@@ -467,6 +592,26 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
  * =====================================================================*/
 
 /* Load/store vector from/to memory */
+#if PPU_OPS_SSSE3
+#define PPU_LVX(ctx, vd, ra, rb) do {                               \
+    uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
+    _ea &= ~0xFu;  /* 16-byte aligned */                            \
+    __m128i _v = _mm_loadu_si128((const __m128i*)vm_ptr8(_ea));     \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd], ppu_ops_bswap64_x2_(_v)); \
+} while(0)
+
+#define PPU_STVX(ctx, vs, ra, rb) do {                              \
+    uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
+    _ea &= ~0xFu;                                                   \
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 || spu_coh_is_reserved(_ea))) { \
+        const u128* _src = &(ctx)->vr[vs];                          \
+        ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);      \
+    } else {                                                        \
+        __m128i _v = ppu_ops_bswap64_x2_(_mm_load_si128((const __m128i*)&(ctx)->vr[vs])); \
+        _mm_storeu_si128((__m128i*)vm_ptr8(_ea), _v);               \
+    }                                                               \
+} while(0)
+#else
 #define PPU_LVX(ctx, vd, ra, rb) do {                               \
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;  /* 16-byte aligned */                            \
@@ -479,23 +624,102 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
     uint32_t _ea = (uint32_t)(((ra) ? (ctx)->gpr[ra] : 0) + (ctx)->gpr[rb]); \
     _ea &= ~0xFu;                                                   \
     const u128* _src = &(ctx)->vr[vs];                              \
-    vm_write64(_ea,     _src->_u64[0]);                              \
-    vm_write64(_ea + 8, _src->_u64[1]);                              \
+    ppu_ops_stvx_slow_(_ea, _src->_u64[0], _src->_u64[1]);          \
 } while(0)
+#endif
 
 /* Vector add word */
+#if PPU_OPS_SSE2
+#define PPU_VADDUWM(ctx, vd, va, vb)                                \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_add_epi32(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                      _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+
+/* Vector subtract word */
+#define PPU_VSUBUWM(ctx, vd, va, vb)                                \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_sub_epi32(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                      _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+
+/* Vector AND / OR / XOR */
+#define PPU_VAND(ctx, vd, va, vb)                                   \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_and_si128(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                      _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+
+#define PPU_VOR(ctx, vd, va, vb)                                    \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_or_si128(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                     _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+
+#define PPU_VXOR(ctx, vd, va, vb)                                   \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_xor_si128(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                      _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+
+/* Vector splat immediate signed word */
+#define PPU_VSPLTISW(ctx, vd, simm) do {                            \
+    int32_t _val = ((int32_t)((simm) & 0x1F) ^ 0x10) - 0x10;        \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd], _mm_set1_epi32(_val)); \
+} while(0)
+
+/* Vector splat word */
+#define PPU_VSPLTW(ctx, vd, vb, uimm) do {                          \
+    __m128i _b = _mm_load_si128((const __m128i*)&(ctx)->vr[vb]);    \
+    __m128i _r;                                                     \
+    switch ((uimm) & 3) {                                           \
+    case 0:  _r = _mm_shuffle_epi32(_b, _MM_SHUFFLE(0,0,0,0)); break; \
+    case 1:  _r = _mm_shuffle_epi32(_b, _MM_SHUFFLE(1,1,1,1)); break; \
+    case 2:  _r = _mm_shuffle_epi32(_b, _MM_SHUFFLE(2,2,2,2)); break; \
+    default: _r = _mm_shuffle_epi32(_b, _MM_SHUFFLE(3,3,3,3)); break; \
+    }                                                               \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd], _r);                  \
+} while(0)
+
+/* Vector float add / sub / mul */
+#define PPU_VADDFP(ctx, vd, va, vb)                                 \
+    _mm_store_ps((float*)&(ctx)->vr[vd],                            \
+        _mm_add_ps(_mm_load_ps((const float*)&(ctx)->vr[va]),       \
+                   _mm_load_ps((const float*)&(ctx)->vr[vb])))
+
+#define PPU_VSUBFP(ctx, vd, va, vb)                                 \
+    _mm_store_ps((float*)&(ctx)->vr[vd],                            \
+        _mm_sub_ps(_mm_load_ps((const float*)&(ctx)->vr[va]),       \
+                   _mm_load_ps((const float*)&(ctx)->vr[vb])))
+
+#define PPU_VMADDFP(ctx, vd, va, vc, vb)                            \
+    _mm_store_ps((float*)&(ctx)->vr[vd],                            \
+        _mm_add_ps(_mm_mul_ps(_mm_load_ps((const float*)&(ctx)->vr[va]), \
+                              _mm_load_ps((const float*)&(ctx)->vr[vc])), \
+                   _mm_load_ps((const float*)&(ctx)->vr[vb])))
+
+/* Vector compare equal word */
+#define PPU_VCMPEQUW(ctx, vd, va, vb)                               \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_cmpeq_epi32(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                        _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+
+/* Vector merge high/low word */
+#define PPU_VMRGHW(ctx, vd, va, vb)                                 \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_unpacklo_epi32(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                           _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+
+#define PPU_VMRGLW(ctx, vd, va, vb)                                 \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd],                       \
+        _mm_unpackhi_epi32(_mm_load_si128((const __m128i*)&(ctx)->vr[va]), \
+                           _mm_load_si128((const __m128i*)&(ctx)->vr[vb])))
+#else
 #define PPU_VADDUWM(ctx, vd, va, vb) do {                          \
     for (int _i = 0; _i < 4; _i++)                                 \
         (ctx)->vr[vd]._u32[_i] = (ctx)->vr[va]._u32[_i] + (ctx)->vr[vb]._u32[_i]; \
 } while(0)
 
-/* Vector subtract word */
 #define PPU_VSUBUWM(ctx, vd, va, vb) do {                          \
     for (int _i = 0; _i < 4; _i++)                                 \
         (ctx)->vr[vd]._u32[_i] = (ctx)->vr[va]._u32[_i] - (ctx)->vr[vb]._u32[_i]; \
 } while(0)
 
-/* Vector AND / OR / XOR */
 #define PPU_VAND(ctx, vd, va, vb) do {                             \
     (ctx)->vr[vd]._u64[0] = (ctx)->vr[va]._u64[0] & (ctx)->vr[vb]._u64[0]; \
     (ctx)->vr[vd]._u64[1] = (ctx)->vr[va]._u64[1] & (ctx)->vr[vb]._u64[1]; \
@@ -511,21 +735,18 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
     (ctx)->vr[vd]._u64[1] = (ctx)->vr[va]._u64[1] ^ (ctx)->vr[vb]._u64[1]; \
 } while(0)
 
-/* Vector splat immediate signed word */
 #define PPU_VSPLTISW(ctx, vd, simm) do {                           \
-    int32_t _val = (int32_t)(int8_t)((simm) & 0x1F | ((simm) & 0x10 ? 0xE0 : 0)); \
+    int32_t _val = ((int32_t)((simm) & 0x1F) ^ 0x10) - 0x10;       \
     for (int _i = 0; _i < 4; _i++)                                 \
         (ctx)->vr[vd]._s32[_i] = _val;                              \
 } while(0)
 
-/* Vector splat word */
 #define PPU_VSPLTW(ctx, vd, vb, uimm) do {                        \
     uint32_t _val = (ctx)->vr[vb]._u32[(uimm) & 3];                \
     for (int _i = 0; _i < 4; _i++)                                 \
         (ctx)->vr[vd]._u32[_i] = _val;                              \
 } while(0)
 
-/* Vector float add / sub / mul */
 #define PPU_VADDFP(ctx, vd, va, vb) do {                           \
     for (int _i = 0; _i < 4; _i++)                                 \
         (ctx)->vr[vd]._f32[_i] = (ctx)->vr[va]._f32[_i] + (ctx)->vr[vb]._f32[_i]; \
@@ -541,25 +762,12 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
         (ctx)->vr[vd]._f32[_i] = (ctx)->vr[va]._f32[_i] * (ctx)->vr[vc]._f32[_i] + (ctx)->vr[vb]._f32[_i]; \
 } while(0)
 
-/* Vector permute */
-#define PPU_VPERM(ctx, vd, va, vb, vc) do {                       \
-    u128 _tmp;                                                      \
-    uint8_t _ab[32];                                                \
-    memcpy(_ab, &(ctx)->vr[va], 16);                                \
-    memcpy(_ab + 16, &(ctx)->vr[vb], 16);                           \
-    for (int _i = 0; _i < 16; _i++)                                \
-        _tmp._u8[_i] = _ab[(ctx)->vr[vc]._u8[_i] & 0x1F];          \
-    (ctx)->vr[vd] = _tmp;                                           \
-} while(0)
-
-/* Vector compare equal word */
 #define PPU_VCMPEQUW(ctx, vd, va, vb) do {                         \
     for (int _i = 0; _i < 4; _i++)                                 \
         (ctx)->vr[vd]._u32[_i] = ((ctx)->vr[va]._u32[_i] == (ctx)->vr[vb]._u32[_i]) \
             ? 0xFFFFFFFFu : 0;                                      \
 } while(0)
 
-/* Vector merge high/low word */
 #define PPU_VMRGHW(ctx, vd, va, vb) do {                           \
     u128 _tmp;                                                      \
     _tmp._u32[0] = (ctx)->vr[va]._u32[0];                          \
@@ -577,6 +785,29 @@ typedef void (*ppu_recompiled_fn)(ppu_context*);
     _tmp._u32[3] = (ctx)->vr[vb]._u32[3];                          \
     (ctx)->vr[vd] = _tmp;                                           \
 } while(0)
+#endif
+
+/* Vector permute (SSSE3: 6 ops, zero stack spill, zero blendv/cmpgt) */
+#if PPU_OPS_SSSE3
+#define PPU_VPERM(ctx, vd, va, vb, vc) do {                        \
+    __m128i _a   = _mm_load_si128((const __m128i*)&(ctx)->vr[va]); \
+    __m128i _b   = _mm_load_si128((const __m128i*)&(ctx)->vr[vb]); \
+    __m128i _m   = _mm_and_si128(_mm_load_si128((const __m128i*)&(ctx)->vr[vc]), _mm_set1_epi8(0x1F)); \
+    __m128i _pa  = _mm_shuffle_epi8(_a, _mm_add_epi8(_m, _mm_set1_epi8(0x70))); \
+    __m128i _pb  = _mm_shuffle_epi8(_b, _mm_sub_epi8(_m, _mm_set1_epi8(0x10))); \
+    _mm_store_si128((__m128i*)&(ctx)->vr[vd], _mm_or_si128(_pa, _pb)); \
+} while(0)
+#else
+#define PPU_VPERM(ctx, vd, va, vb, vc) do {                       \
+    u128 _tmp;                                                      \
+    uint8_t _ab[32];                                                \
+    memcpy(_ab, &(ctx)->vr[va], 16);                                \
+    memcpy(_ab + 16, &(ctx)->vr[vb], 16);                           \
+    for (int _i = 0; _i < 16; _i++)                                \
+        _tmp._u8[_i] = _ab[(ctx)->vr[vc]._u8[_i] & 0x1F];          \
+    (ctx)->vr[vd] = _tmp;                                           \
+} while(0)
+#endif
 
 #ifdef __cplusplus
 } /* extern "C" */

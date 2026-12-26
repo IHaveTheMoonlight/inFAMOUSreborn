@@ -1007,23 +1007,40 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
     out
 }
 
-priv fn load_infamous_assets() -> InfamousAssets needs { std.sys.Fs } {
-    let pic1_cands: [str; 3] = [
+priv fn load_infamous_assets(self_dir: str) -> InfamousAssets needs { std.sys.Fs } {
+    let win = ps3_core.is_windows()
+    let pic1_cands: Vec<str> = [
         "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG",
         "PS3_GAME/PIC1.PNG",
         "../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG",
+        "../../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG",
     ]
-    let icon_cands: [str; 3] = [
+    let icon_cands: Vec<str> = [
         "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/ICON0.PNG",
         "PS3_GAME/ICON0.PNG",
         "../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/ICON0.PNG",
+        "../../Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/ICON0.PNG",
     ]
+    if self_dir.len() > 0u64 {
+        pic1_cands.push(host_path_join(self_dir, "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG", win))
+        icon_cands.push(host_path_join(self_dir, "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/ICON0.PNG", win))
+        let p1 = host_path_parent(self_dir)
+        if p1.len() > 0u64 && p1 != self_dir {
+            pic1_cands.push(host_path_join(p1, "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG", win))
+            icon_cands.push(host_path_join(p1, "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/ICON0.PNG", win))
+            let p2 = host_path_parent(p1)
+            if p2.len() > 0u64 && p2 != p1 {
+                pic1_cands.push(host_path_join(p2, "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG", win))
+                icon_cands.push(host_path_join(p2, "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/ICON0.PNG", win))
+            }
+        }
+    }
     let assets = InfamousAssets {}
-    if load_png_rgba(pic1_cands) is .Some(pic1) {
+    if load_png_rgba(pic1_cands.view_of()) is .Some(pic1) {
         assets.backdrop = bake_pic1_backdrop(pic1, LC_W, LC_H)
         assets.has_backdrop = true
     }
-    if load_png_rgba(icon_cands) is .Some(icon) {
+    if load_png_rgba(icon_cands.view_of()) is .Some(icon) {
         assets.logo = move icon
     }
     assets
@@ -1927,7 +1944,7 @@ pub fn render_launcher_preview_ppm(elf_path: str, tab_name: str, out_ppm_path: s
     if mod_opt is .Some(mt) { mod_cfg.load_ini(mt) }
     sync_mod_cfg_to_rows(mod_cfg, mut rows)
 
-    let assets = load_infamous_assets()
+    let assets = load_infamous_assets("")
     let fb = ps3_rsx_backend.SoftwareFramebuffer.new(LC_W.to_u32(), LC_H.to_u32())
     let ui = InfamousUi {}
     ui.tab = parse_tab_name(tab_name)
@@ -1975,12 +1992,42 @@ priv fn apply_stage_step(mut rows: Vec<LauncherRow>, mut mod_cfg: BloodModuleCon
     sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
 }
 
-pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome needs { std.sys.Fs, std.sys.Stdio, Sdl3 } {
-    let resolved_elf = if elf_path.len() > 0u64 {
-        elf_path.clone()
-    } else {
-        "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf"
+priv fn resolve_launcher_elf(elf_path: str, self_dir: str) -> (str, bool) needs { std.sys.Fs } {
+    let win = ps3_core.is_windows()
+    if elf_path.len() > 0u64 {
+        let ep = host_path_normalize(elf_path, win)
+        let ok = (try std.sys.Fs.exists(ep)).ok() ?? false
+        return (ep, ok)
     }
+    let rel = "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/USRDIR/EBOOT.elf"
+    let cands: Vec<str> = [
+        host_path_normalize(rel, win),
+        host_path_normalize("../$rel", win),
+        host_path_normalize("../../$rel", win),
+    ]
+    if self_dir.len() > 0u64 {
+        cands.push(host_path_join(self_dir, rel, win))
+        let p1 = host_path_parent(self_dir)
+        if p1.len() > 0u64 && p1 != self_dir {
+            cands.push(host_path_join(p1, rel, win))
+            let p2 = host_path_parent(p1)
+            if p2.len() > 0u64 && p2 != p1 {
+                cands.push(host_path_join(p2, rel, win))
+            }
+        }
+    }
+    for i in 0u64..cands.len() {
+        if (try std.sys.Fs.exists(cands[i])).ok() ?? false {
+            return (cands[i].clone(), true)
+        }
+    }
+    (host_path_normalize(rel, win), false)
+}
+
+pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Sdl3 } {
+    let win_os = ps3_core.is_windows()
+    let self_dir = launcher_self_dir()
+    let (resolved_elf, elf_found) = resolve_launcher_elf(elf_path, self_dir)
     let rows = build_launcher_rows()
     let mod_cfg = BloodModuleConfig.defaults()
 
@@ -1988,12 +2035,24 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
     }
+    if ini_opt is .None && self_dir.len() > 0u64 {
+        ini_opt = try { .Some(std.sys.Fs.read_text(host_path_join(self_dir, "settings.ini", win_os))?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+    }
     if ini_opt is .Some(txt) {
         load_launcher_ini(mut rows, txt)
     }
     let mod_opt: Option<str> = try { .Some(std.sys.Fs.read_text("blood_modules.ini")?) } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
+    }
+    if mod_opt is .None && self_dir.len() > 0u64 {
+        mod_opt = try { .Some(std.sys.Fs.read_text(host_path_join(self_dir, "blood_modules.ini", win_os))?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
     }
     if mod_opt is .Some(mtxt) {
         mod_cfg.load_ini(mtxt)
@@ -2030,10 +2089,10 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
     }
     defer Sdl3.destroy_texture(tex)
 
-    let assets = load_infamous_assets()
+    let assets = load_infamous_assets(self_dir)
     let fb = ps3_rsx_backend.SoftwareFramebuffer.new(LC_W.to_u32(), LC_H.to_u32())
     let ui = InfamousUi {}
-    ui.elf_ok = (try std.sys.Fs.exists(resolved_elf)).ok() ?? false
+    ui.elf_ok = elf_found
 
     let ev_buf: [u8; 128] = [0u8; 128]
     let frames: u64 = 0u64

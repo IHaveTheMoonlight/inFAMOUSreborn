@@ -154,48 +154,169 @@ pub fn build_perf_defaults(
     ]
 }
 
-priv fn build_child_env(defaults: [(str, str)], overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
-    let vars = std.sys.Env.vars_bytes()
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn str_has_byte(s: str, target: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+pub fn env_entry_valid(k: str, v: str) -> bool {
+    if k.len() == 0u64 { return false }
+    if str_has_byte(k, 61u8) || str_has_byte(k, 0u8) { return false }
+    if str_has_byte(v, 0u8) { return false }
+    true
+}
+
+priv fn env_key_norm(k: str, case_insensitive: bool) -> str {
+    if case_insensitive { ascii_lower_str(k) } else { k.clone() }
+}
+
+pub fn build_child_env_from_list(
+    inherited: [(str, str)],
+    defaults: [(str, str)],
+    overrides: [(str, str)],
+    case_insensitive: bool,
+) -> Vec<str> {
+    let override_keys = Set.new<str>()
+    for j in 0u64..overrides.len() {
+        if env_entry_valid(overrides[j].0, overrides[j].1) {
+            let _ = override_keys.insert(env_key_norm(overrides[j].0, case_insensitive))
+        }
+    }
     let seen = Set.new<str>()
     let out: Vec<str> = []
-    for i in 0u64..vars.len() {
-        let k = (try vars[i].key.view_of().to_str()).ok() ?? ""
-        if k.len() == 0u64 { continue }
-        let overridden = false
-        for j in 0u64..overrides.len() {
-            if overrides[j].0 == k {
-                overridden = true
-                break
-            }
-        }
-        if !overridden {
-            let v = (try vars[i].value.view_of().to_str()).ok() ?? ""
-            let _ = seen.insert(k.clone())
+    for i in 0u64..inherited.len() {
+        let k = inherited[i].0
+        let v = inherited[i].1
+        if !env_entry_valid(k, v) { continue }
+        let nk = env_key_norm(k, case_insensitive)
+        if !override_keys.contains(nk) && !seen.contains(nk) {
+            let _ = seen.insert(nk)
             out.push("$k=$v")
         }
     }
     for j in 0u64..defaults.len() {
         let k = defaults[j].0
-        if !seen.contains(k) {
-            let overridden = false
-            for m in 0u64..overrides.len() {
-                if overrides[m].0 == k { overridden = true; break }
-            }
-            if !overridden {
-                let _ = seen.insert(k.clone())
-                out.push("$k=${defaults[j].1}")
-            }
+        let v = defaults[j].1
+        if !env_entry_valid(k, v) { continue }
+        let nk = env_key_norm(k, case_insensitive)
+        if !override_keys.contains(nk) && !seen.contains(nk) {
+            let _ = seen.insert(nk)
+            out.push("$k=$v")
         }
     }
     for j in 0u64..overrides.len() {
-        out.push("${overrides[j].0}=${overrides[j].1}")
+        let k = overrides[j].0
+        let v = overrides[j].1
+        if !env_entry_valid(k, v) { continue }
+        out.push("$k=$v")
     }
     out
 }
 
+priv fn build_child_env(defaults: [(str, str)], overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars_bytes()
+    let inherited: Vec<(str, str)> = Vec.with_capacity<(str, str)>(vars.len())
+    for i in 0u64..vars.len() {
+        let k = (try vars[i].key.view_of().to_str()).ok() ?? ""
+        if k.len() == 0u64 { continue }
+        let v = (try vars[i].value.view_of().to_str()).ok() ?? ""
+        inherited.push((k, v))
+    }
+    build_child_env_from_list(inherited.view_of(), defaults, overrides, ps3_core.is_windows())
+}
+
+pub fn host_path_parent(p: str) -> str {
+    let end = p.len()
+    while end > 1u64 {
+        let last = p.byte(end - 1u64)
+        if last == 47u8 || last == 92u8 {
+            if end == 3u64 && p.byte(1u64) == 58u8 { break }
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let sep_idx: u64 = end
+    let found = false
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        let c = p.byte(i)
+        if c == 47u8 || c == 92u8 {
+            sep_idx = i
+            found = true
+            break
+        }
+    }
+    if !found { return "" }
+    if sep_idx == 0u64 { return p[0u64..1u64].clone() }
+    if sep_idx == 2u64 && p.byte(1u64) == 58u8 { return p[0u64..3u64].clone() }
+    p[0u64..sep_idx].clone()
+}
+
+pub fn host_path_is_abs(p: str) -> bool {
+    if p.len() == 0u64 { return false }
+    let b0 = p.byte(0u64)
+    if b0 == 47u8 || b0 == 92u8 { return true }
+    p.len() >= 3u64 && p.byte(1u64) == 58u8 && (p.byte(2u64) == 47u8 || p.byte(2u64) == 92u8)
+}
+
+pub fn host_path_normalize(p: str, windows: bool) -> str {
+    if !windows { return p.clone() }
+    std.text.replace(p, "/", "\\")
+}
+
+pub fn host_path_join(dir: str, leaf: str, windows: bool) -> str {
+    if dir.len() == 0u64 || dir == "." {
+        return host_path_normalize(leaf, windows)
+    }
+    if leaf.len() == 0u64 {
+        return host_path_normalize(dir, windows)
+    }
+    let last = dir.byte(dir.len() - 1u64)
+    let raw = if last == 47u8 || last == 92u8 {
+        "$dir$leaf"
+    } else if windows {
+        "$dir\\$leaf"
+    } else {
+        "$dir/$leaf"
+    }
+    host_path_normalize(raw, windows)
+}
+
+pub fn launcher_self_dir() -> str needs { std.sys.Process } {
+    let p_opt: Option<str> = (try std.sys.Process.self_path()).ok()
+    let .Some(p) = p_opt else { return "" }
+    host_path_parent(p)
+}
+
+pub fn windows_game_program() -> str {
+    // Explicit relative separator path: Blood's Windows SystemProcess (`win_resolve_in_fs`)
+    // rejects bare filenames unless found on PATH (zero CWD hijacking), and rebases
+    // `.\inFamousRecomp.exe` onto `cmd.cwd` (`exe_dir`) before calling CreateProcessW.
+    ".\\inFamousRecomp.exe"
+}
+
 priv fn find_proton_or_wine() -> (str, Vec<str>, bool) needs { std.sys.Env, std.sys.Fs } {
     if ps3_core.is_windows() {
-        return ("inFamousRecomp.exe", [], false)
+        return (windows_game_program(), [], false)
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let candidates: Vec<str> = [
@@ -212,20 +333,126 @@ priv fn find_proton_or_wine() -> (str, Vec<str>, bool) needs { std.sys.Env, std.
     ("wine", ["./inFamousRecomp.exe"], false)
 }
 
-priv fn find_game_exe_dir(repo_dir: str) -> str needs { std.sys.Fs } {
-    let candidates: Vec<str> = [
-        "$repo_dir/infamous-recomp/build-win",
-        "infamous-recomp/build-win",
-        ".",
-    ]
+priv fn push_unique_dir(mut out: Vec<str>, d: str) {
+    if d.len() == 0u64 { return }
+    for i in 0u64..out.len() {
+        if out[i] == d { return }
+    }
+    out.push(d.clone())
+}
+
+priv fn probe_launch_txt_exe_dir(root: str, windows: bool) -> Option<str> needs { std.sys.Fs } {
+    let lpath = host_path_join(root, "installer/launch.txt", windows)
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(lpath)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(txt) = txt_opt else { return .None }
+    let cfg_opt = (try infamous_installer.launch.parse_launch_txt(root, txt)).ok()
+    let .Some(cfg) = cfg_opt else { return .None }
+    let exe_norm = host_path_normalize(cfg.exe, windows)
+    let ok = (try std.sys.Fs.exists(exe_norm)).ok() ?? false
+    if ok {
+        let p = host_path_parent(exe_norm)
+        return .Some(if p.len() > 0u64 { p } else { "." })
+    }
+    .None
+}
+
+pub fn build_exe_dir_candidates(repo_dir: str, self_dir: str, windows: bool) -> Vec<str> {
+    let cands: Vec<str> = []
+    if self_dir.len() > 0u64 {
+        push_unique_dir(mut cands, host_path_normalize(self_dir, windows))
+        push_unique_dir(mut cands, host_path_join(self_dir, "infamous-recomp/build-win", windows))
+        push_unique_dir(mut cands, host_path_join(self_dir, "infamous-recomp/build-install", windows))
+        push_unique_dir(mut cands, host_path_join(self_dir, "infamous-recomp/build", windows))
+        push_unique_dir(mut cands, host_path_join(self_dir, "build-win", windows))
+        push_unique_dir(mut cands, host_path_join(self_dir, "build-install", windows))
+        let p1 = host_path_parent(self_dir)
+        if p1.len() > 0u64 && p1 != self_dir {
+            push_unique_dir(mut cands, host_path_normalize(p1, windows))
+            push_unique_dir(mut cands, host_path_join(p1, "infamous-recomp/build-win", windows))
+            push_unique_dir(mut cands, host_path_join(p1, "infamous-recomp/build-install", windows))
+            let p2 = host_path_parent(p1)
+            if p2.len() > 0u64 && p2 != p1 {
+                push_unique_dir(mut cands, host_path_join(p2, "infamous-recomp/build-win", windows))
+                push_unique_dir(mut cands, host_path_join(p2, "infamous-recomp/build-install", windows))
+            }
+        }
+    }
+    if repo_dir.len() > 0u64 {
+        push_unique_dir(mut cands, host_path_join(repo_dir, "infamous-recomp/build-win", windows))
+        push_unique_dir(mut cands, host_path_join(repo_dir, "infamous-recomp/build-install", windows))
+        push_unique_dir(mut cands, host_path_join(repo_dir, "infamous-recomp/build", windows))
+        push_unique_dir(mut cands, host_path_normalize(repo_dir, windows))
+    }
+    push_unique_dir(mut cands, host_path_normalize("infamous-recomp/build-win", windows))
+    push_unique_dir(mut cands, host_path_normalize("infamous-recomp/build-install", windows))
+    push_unique_dir(mut cands, host_path_normalize("infamous-recomp/build", windows))
+    push_unique_dir(mut cands, host_path_normalize("build-win", windows))
+    push_unique_dir(mut cands, ".")
+    push_unique_dir(mut cands, "..")
+    cands
+}
+
+priv fn find_game_exe_dir(repo_dir: str, self_dir: str) -> str needs { std.sys.Fs } {
+    let win = ps3_core.is_windows()
+    if self_dir.len() > 0u64 {
+        if probe_launch_txt_exe_dir(self_dir, win) is .Some(d) {
+            return d
+        }
+    }
+    if probe_launch_txt_exe_dir(".", win) is .Some(d) {
+        return d
+    }
+    let candidates = build_exe_dir_candidates(repo_dir, self_dir, win)
     for i in 0u64..candidates.len() {
-        let probe = "${candidates[i]}/inFamousRecomp.exe"
+        let probe = host_path_join(candidates[i], "inFamousRecomp.exe", win)
         let ok = (try std.sys.Fs.exists(probe)).ok() ?? false
         if ok {
             return candidates[i].clone()
         }
     }
-    "$repo_dir/infamous-recomp/build-win"
+    if repo_dir.len() > 0u64 {
+        host_path_join(repo_dir, "infamous-recomp/build-win", win)
+    } else if self_dir.len() > 0u64 {
+        host_path_normalize(self_dir, win)
+    } else {
+        host_path_normalize("infamous-recomp/build-win", win)
+    }
+}
+
+priv fn resolve_windows_elf_arg(elf_path: str, exe_dir: str, self_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let win = true
+    if elf_path.len() > 0u64 {
+        let ep = host_path_normalize(elf_path, win)
+        if host_path_is_abs(ep) {
+            if (try std.sys.Fs.exists(ep)).ok() ?? false {
+                return .Some(ep)
+            }
+        } else {
+            // Check relative to exe_dir (so it stays valid when cmd.cwd == exe_dir)
+            let from_exe = host_path_join(exe_dir, ep, win)
+            if (try std.sys.Fs.exists(from_exe)).ok() ?? false {
+                return .Some(ep)
+            }
+            // Check relative to self_dir when self_dir is absolute
+            if self_dir.len() > 0u64 && host_path_is_abs(self_dir) {
+                let from_self = host_path_join(self_dir, ep, win)
+                if (try std.sys.Fs.exists(from_self)).ok() ?? false {
+                    return .Some(from_self)
+                }
+            }
+        }
+    }
+    // main.cpp's find_default_elf already checks ../.. and .. relative to inFamousRecomp.exe.
+    // Also support flat layout where Infamous (...)/ sits right next to inFamousRecomp.exe.
+    let flat_rel = "Infamous (Europe) (Fr,De,Es,It,Nl)\\PS3_GAME\\USRDIR\\EBOOT.elf"
+    let flat_probe = host_path_join(exe_dir, flat_rel, win)
+    if (try std.sys.Fs.exists(flat_probe)).ok() ?? false {
+        return .Some(flat_rel)
+    }
+    .None
 }
 
 priv fn sync_text_file(path: str, content: str) needs { std.sys.Fs } {
@@ -235,17 +462,33 @@ priv fn sync_text_file(path: str, content: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.write(path, v)
 }
 
+priv fn write_launch_error_log(dir_hint: str, self_dir: str, msg: str) needs { std.sys.Fs } {
+    let win = ps3_core.is_windows()
+    let target_dir = if dir_hint.len() > 0u64 && ((try std.sys.Fs.exists(dir_hint)).ok() ?? false) {
+        dir_hint
+    } else if self_dir.len() > 0u64 && ((try std.sys.Fs.exists(self_dir)).ok() ?? false) {
+        self_dir
+    } else {
+        "."
+    }
+    sync_text_file(host_path_join(target_dir, "infamous-launcher.log", win), msg)
+}
+
 pub fn launch_hybrid_game(
     settings: LauncherSettings,
     mod_cfg: BloodModuleConfig,
     timeout_sec: u64,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
-    let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? "/home/cammie/Documents/coding/inFAMOUSreborn"
-    let exe_dir = find_game_exe_dir(repo_dir)
-    let exe_path = "$exe_dir/inFamousRecomp.exe"
+    let win = ps3_core.is_windows()
+    let self_dir = launcher_self_dir()
+    let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? (if win { "" } else { "/home/cammie/Documents/coding/inFAMOUSreborn" })
+    let exe_dir = find_game_exe_dir(repo_dir, self_dir)
+    let exe_path = host_path_join(exe_dir, "inFamousRecomp.exe", win)
     let has_exe = (try std.sys.Fs.exists(exe_path)).ok() ?? false
     if !has_exe {
-        write_stdout("error: hybrid runtime executable not found at $exe_path\n")
+        let err_msg = "[inFamous-Blood] error: hybrid runtime executable not found at $exe_path (self_dir=$self_dir)\n"
+        write_stdout(err_msg)
+        write_launch_error_log(exe_dir, self_dir, err_msg)
         return 1u8
     }
 
@@ -254,12 +497,19 @@ pub fn launch_hybrid_game(
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
     }
+    if ini_txt_opt is .None && self_dir.len() > 0u64 {
+        ini_txt_opt = try { .Some(std.sys.Fs.read_text(host_path_join(self_dir, "settings.ini", win))?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+    }
     if ini_txt_opt is .Some(t) {
-        sync_text_file("$exe_dir/settings.ini", t)
+        sync_text_file(host_path_join(exe_dir, "settings.ini", win), t)
     }
     let mods_ini = mod_cfg.format_ini()
     sync_text_file("blood_modules.ini", mods_ini)
-    sync_text_file("$exe_dir/blood_modules.ini", mods_ini)
+    let exe_mods_ini = host_path_join(exe_dir, "blood_modules.ini", win)
+    sync_text_file(exe_mods_ini, mods_ini)
 
     let blood_cnt = mod_cfg.blood_count().to_u32()
     let total_cnt = mod_cfg.modules.len().to_u32()
@@ -267,17 +517,19 @@ pub fn launch_hybrid_game(
 
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let pfx_dir = std.sys.Env.var("INFAMOUS_PROTON_PREFIX") ?? "$home/.local/share/infamous-blood/pfx-00220"
-    let _ = try std.sys.Fs.make_dir_all(pfx_dir)
+    if !win {
+        let _ = try std.sys.Fs.make_dir_all(pfx_dir)
+    }
 
     let (runner_prog, runner_args, is_proton) = find_proton_or_wine()
     let show_fps = settings.show_fps
     let use_mangohud = mod_cfg.mangohud
 
     let exit_code: u8 = 0u8
-    let has_native_dll = (try std.sys.Fs.exists("$exe_dir/ps3_blood_bridge.dll")).ok() ?? false
+    let has_native_dll = (try std.sys.Fs.exists(host_path_join(exe_dir, "ps3_blood_bridge.dll", win))).ok() ?? false
     let overrides: Vec<(str, str)> = []
     overrides.push(("BLOOD_MODULES", env_spec.clone()))
-    overrides.push(("BLOOD_MODULES_INI", "$exe_dir/blood_modules.ini"))
+    overrides.push(("BLOOD_MODULES_INI", exe_mods_ini.clone()))
     overrides.push(("SHOW_FPS", if show_fps { "1" } else { "0" }))
     overrides.push(("HEARTBEAT", "1"))
     if settings.hud_telem || settings.ps3_telem {
@@ -319,7 +571,7 @@ pub fn launch_hybrid_game(
     if !settings.vsync {
         overrides.push(("PRESENT_VSYNC", "0"))
     }
-    if use_mangohud {
+    if use_mangohud && !win {
         overrides.push(("MANGOHUD", "1"))
     }
     if is_proton {
@@ -360,18 +612,23 @@ pub fn launch_hybrid_game(
     )
     let child_env = build_child_env(perf_defaults.view_of(), overrides.view_of())
 
-    let cmd_prog = if use_mangohud && !ps3_core.is_windows() { "mangohud" } else { runner_prog.clone() }
+    let cmd_prog = if use_mangohud && !win { "mangohud" } else { runner_prog.clone() }
     let cmd_args: Vec<str> = []
-    if use_mangohud && !ps3_core.is_windows() {
+    if use_mangohud && !win {
         cmd_args.push(runner_prog.clone())
     }
     for i in 0u64..runner_args.len() {
         cmd_args.push(runner_args[i].clone())
     }
+    if win {
+        if resolve_windows_elf_arg(settings.elf_path, exe_dir, self_dir) is .Some(elf_arg) {
+            cmd_args.push(elf_arg)
+        }
+    }
 
     let timeout_ns = if timeout_sec > 0u64 { timeout_sec * 1_000_000_000u64 } else { 0u64 }
     let cmd = std.sys.Command {
-        program: cmd_prog,
+        program: cmd_prog.clone(),
         args: cmd_args,
         cwd: exe_dir.clone(),
         env: .Some(child_env),
@@ -389,7 +646,7 @@ pub fn launch_hybrid_game(
     let icache_tag = if !settings.rsx_icache || rsx_icache_env == "0" { "OFF" } else { "ON" }
     let tsc_tag = if !settings.spu_tsc_clock || spu_tsc_clock_env == "0" { "OFF" } else { "ON" }
     write_stdout("[inFamous-Blood] Launching Runtime: $blood_cnt/$total_cnt modules in Pure Blood ($mode_tag)\n")
-    write_stdout("[inFamous-Blood] Runner: $runner_prog | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
+    write_stdout("[inFamous-Blood] Runner: $cmd_prog (cwd=$exe_dir) | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
     write_stdout("[inFamous-Blood] Perf: SPURS pcore=$spurs_pcore_wids hot=$spurs_hot_wids | RWATCH=$rwatch_tag TEX_RWATCH=$tex_rwatch_tag ICACHE=$icache_tag TSC=$tsc_tag TELEM=$telem_tag\n")
 
     let timed_out = false
@@ -402,14 +659,25 @@ pub fn launch_hybrid_game(
                 .Signal { .. } => 0u8,
                 .Unknown => 1u8,
             }
+            if exit_code != 0u8 && !timed_out {
+                let msg = "[inFamous-Blood] Game exited with code $exit_code | prog=$cmd_prog | cwd=$exe_dir | self_dir=$self_dir\n"
+                write_launch_error_log(exe_dir, self_dir, msg)
+            }
         }
         .Err(e) => {
             timed_out = e.kind is .TimedOut
-            write_stdout("[inFamous-Blood] Failed to start game: ${e.kind.message()}\n")
-            exit_code = if timed_out { 0u8 } else { 1u8 }
+            if timed_out {
+                write_stdout("[inFamous-Blood] Session timeout reached (${timeout_sec}s), stopping cleanly\n")
+                exit_code = 0u8
+            } else {
+                let msg = "[inFamous-Blood] Failed to start game: ${e.kind.message()} | prog=$cmd_prog | cwd=$exe_dir | self_dir=$self_dir\n"
+                write_stdout(msg)
+                write_launch_error_log(exe_dir, self_dir, msg)
+                exit_code = 1u8
+            }
         }
     }
-    if timed_out && is_proton && !ps3_core.is_windows() {
+    if timed_out && is_proton && !win {
         let ws_env = build_child_env([], [("WINEPREFIX", "$pfx_dir/pfx")])
         let ws_cmd = std.sys.Command {
             program: "/usr/share/steam/compatibilitytools.d/proton-cachyos-slr/files/bin/wineserver",

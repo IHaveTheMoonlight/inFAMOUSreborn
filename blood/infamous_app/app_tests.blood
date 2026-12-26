@@ -185,3 +185,59 @@ test "hybrid_runner Wave 30 SPURS and TEX_RWATCH defaults" {
     assert find_env_pair(custom.view_of(), "SPURS_HOT_WIDS") == "2,6,9"
     assert find_env_pair(custom.view_of(), "TEX_RWATCH") == "0"
 }
+
+test "windows launcher path resolution and child env sanitization" {
+    // Windows SystemProcess rejects bare filenames without path separators;
+    // ensure we always emit an explicit relative path rebased onto cmd.cwd.
+    assert windows_game_program() == ".\\inFamousRecomp.exe"
+
+    assert host_path_parent("C:\\Games\\inFAMOUSreborn\\infamous-blood.exe") == "C:\\Games\\inFAMOUSreborn"
+    assert host_path_parent("C:\\infamous-blood.exe") == "C:\\"
+    assert host_path_parent("/home/user/inFAMOUSreborn/infamous-blood") == "/home/user/inFAMOUSreborn"
+    assert host_path_parent("infamous-blood.exe") == ""
+
+    assert host_path_is_abs("C:\\Games\\EBOOT.elf")
+    assert host_path_is_abs("D:/PS3/EBOOT.elf")
+    assert host_path_is_abs("/home/user/EBOOT.elf")
+    assert !host_path_is_abs("infamous-recomp/build-win")
+
+    assert host_path_join("C:\\Games\\inFAMOUS", "infamous-recomp/build-win", true) == "C:\\Games\\inFAMOUS\\infamous-recomp\\build-win"
+    assert host_path_join(".", "inFamousRecomp.exe", true) == "inFamousRecomp.exe"
+
+    let cands = build_exe_dir_candidates("", "C:\\Games\\inFAMOUSreborn", true)
+    assert cands.len() >= 6u64
+    assert cands[0] == "C:\\Games\\inFAMOUSreborn"
+    assert cands[1] == "C:\\Games\\inFAMOUSreborn\\infamous-recomp\\build-win"
+    assert cands[2] == "C:\\Games\\inFAMOUSreborn\\infamous-recomp\\build-install"
+
+    // Windows hidden drive-CWD env vars (`=C:`, `=ExitCode`) must be dropped so
+    // std.sys.Command validation never fails with IoKind.Invalid; overrides must match
+    // case-insensitively on Windows.
+    assert !env_entry_valid("=C:", "C:\\Users\\test")
+    assert !env_entry_valid("", "abc")
+    assert env_entry_valid("Path", "C:\\Windows\\System32")
+
+    let inherited: Vec<(str, str)> = [
+        ("=C:", "C:\\Games"),
+        ("=ExitCode", "00000000"),
+        ("Path", "C:\\Windows\\System32"),
+        ("show_fps", "0"),
+        ("spurs_pcore_wids", "1,6"),
+    ]
+    let defaults: Vec<(str, str)> = [
+        ("SPURS_PCORE_WIDS", "6,10"),
+        ("RSX_RWATCH", "1"),
+    ]
+    let overrides: Vec<(str, str)> = [
+        ("SHOW_FPS", "1"),
+    ]
+    let built = build_child_env_from_list(inherited.view_of(), defaults.view_of(), overrides.view_of(), true)
+    assert built.contains("Path=C:\\Windows\\System32")
+    assert built.contains("spurs_pcore_wids=1,6")
+    assert built.contains("RSX_RWATCH=1")
+    assert built.contains("SHOW_FPS=1")
+    assert !built.contains("=C:=C:\\Games")
+    assert !built.contains("=ExitCode=00000000")
+    assert !built.contains("show_fps=0")
+    assert !built.contains("SPURS_PCORE_WIDS=6,10")
+}

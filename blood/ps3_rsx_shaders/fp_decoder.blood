@@ -734,14 +734,36 @@ pub fn fp_code_hash(ucode: [u8]) -> u32 {
     h
 }
 
+// Feed one big-endian u32 word's four bytes into two independent FNV-1a
+// chains at once so the two multiplication chains execute in parallel.
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a_32_feed_be_u32_pair(h1: u32, h2: u32, v: u32) -> (u32, u32) {
+    let a = h1
+    let c = h2
+    let b0 = v >> 24u32
+    a = (a ^ b0) * FNV1A_32_PRIME
+    c = (c ^ b0) * FNV1A_32_PRIME
+    let b1 = (v >> 16u32) & 0xFFu32
+    a = (a ^ b1) * FNV1A_32_PRIME
+    c = (c ^ b1) * FNV1A_32_PRIME
+    let b2 = (v >> 8u32) & 0xFFu32
+    a = (a ^ b2) * FNV1A_32_PRIME
+    c = (c ^ b2) * FNV1A_32_PRIME
+    let b3 = v & 0xFFu32
+    a = (a ^ b3) * FNV1A_32_PRIME
+    c = (c ^ b3) * FNV1A_32_PRIME
+    (a, c)
+}
+
 // Zero-allocation single-pass NV40 FP metadata scanner directly over raw [u8].
-// Reads each 16-byte instruction/constant block once; skips redundant full_h
-// hashing until the first inline constant block is encountered.
+// Reads each 16-byte block with two 64-bit big-endian loads; code_h and full_h
+// advance in parallel (they are identical until the first inline constant, so
+// full_h needs no explicit catch-up copy).
 @overflow(wrap)
 pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
     let code_h: u32 = FNV1A_32_OFFSET
     let full_h: u32 = FNV1A_32_OFFSET
-    let has_consts_seen = false
     let const_count: u32 = 0u32
     let tex_mask: u32 = 0u32
     let insn_count: u32 = 0u32
@@ -751,26 +773,22 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
     let len = ucode.len()
 
     while off + 16u64 <= len {
-        let be0 = std.bytes.load_u32_be(ucode, off)
-        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
-        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
-        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
+        let v0 = std.bytes.load_u64_be(ucode, off)
+        let v1 = std.bytes.load_u64_be(ucode, off + 8u64)
+        let be0 = (v0 >> 32u64).to_u32()
+        let be1 = v0.to_u32()
+        let be2 = (v1 >> 32u64).to_u32()
+        let be3 = v1.to_u32()
 
-        code_h = fnv1a_32_feed_be_u32(code_h, be0)
-        code_h = fnv1a_32_feed_be_u32(code_h, be1)
-        code_h = fnv1a_32_feed_be_u32(code_h, be2)
-        code_h = fnv1a_32_feed_be_u32(code_h, be3)
-        if has_consts_seen {
-            full_h = fnv1a_32_feed_be_u32(full_h, be0)
-            full_h = fnv1a_32_feed_be_u32(full_h, be1)
-            full_h = fnv1a_32_feed_be_u32(full_h, be2)
-            full_h = fnv1a_32_feed_be_u32(full_h, be3)
-        }
+        let (c0, f0) = fnv1a_32_feed_be_u32_pair(code_h, full_h, be0)
+        let (c1, f1) = fnv1a_32_feed_be_u32_pair(c0, f0, be1)
+        let (c2, f2) = fnv1a_32_feed_be_u32_pair(c1, f1, be2)
+        let (c3, f3) = fnv1a_32_feed_be_u32_pair(c2, f2, be3)
+        code_h = c3
+        full_h = f3
 
         let w0 = fp_swap_half(be0)
-        let w1 = fp_swap_half(be1)
         let w2 = fp_swap_half(be2)
-        let w3 = fp_swap_half(be3)
         insn_count += 1u32
         off += 16u64
 
@@ -782,22 +800,18 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
                 let unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
                 tex_mask |= 1u32 << unit
             }
-            if fp_has_const_word(w1, w2, w3) {
+            if ((be1 & 0x00030000u32) == 0x00020000u32) ||
+               ((be2 & 0x00030000u32) == 0x00020000u32) ||
+               ((be3 & 0x00030000u32) == 0x00020000u32) {
                 if off + 16u64 > len || const_count >= FP_MAX_INLINE_CONSTANTS {
                     return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
                 }
-                if !has_consts_seen {
-                    full_h = code_h
-                    has_consts_seen = true
-                }
-                let cb0 = std.bytes.load_u32_be(ucode, off)
-                let cb1 = std.bytes.load_u32_be(ucode, off + 4u64)
-                let cb2 = std.bytes.load_u32_be(ucode, off + 8u64)
-                let cb3 = std.bytes.load_u32_be(ucode, off + 12u64)
-                full_h = fnv1a_32_feed_be_u32(full_h, cb0)
-                full_h = fnv1a_32_feed_be_u32(full_h, cb1)
-                full_h = fnv1a_32_feed_be_u32(full_h, cb2)
-                full_h = fnv1a_32_feed_be_u32(full_h, cb3)
+                let cv0 = std.bytes.load_u64_be(ucode, off)
+                let cv1 = std.bytes.load_u64_be(ucode, off + 8u64)
+                full_h = fnv1a_32_feed_be_u32(full_h, (cv0 >> 32u64).to_u32())
+                full_h = fnv1a_32_feed_be_u32(full_h, cv0.to_u32())
+                full_h = fnv1a_32_feed_be_u32(full_h, (cv1 >> 32u64).to_u32())
+                full_h = fnv1a_32_feed_be_u32(full_h, cv1.to_u32())
                 const_count += 1u32
                 off += 16u64
             }
@@ -810,9 +824,6 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
 
     if !ended {
         return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
-    }
-    if !has_consts_seen {
-        full_h = code_h
     }
     if has_branch {
         tex_mask = 0xFFFFu32

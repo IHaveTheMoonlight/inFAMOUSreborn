@@ -1093,6 +1093,15 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         return 1;
     }
 
+#ifdef PS3RECOMP_BLOOD_HYBRID_H
+    if (__builtin_expect(blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU), 0)) {
+        if (blood_hybrid_spu_e3D90_4210_sort(ls + in, (size_t)count * 16u,
+                                             ls + out, (size_t)count * 12u,
+                                             ls + hdr, count))
+            return 1;
+    }
+#endif
+
     uint32_t __attribute__((aligned(16))) off[120];
     uint16_t __attribute__((aligned(32))) cnt[128];
     const uint8_t* __restrict in_p = ls + in;

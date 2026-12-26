@@ -536,27 +536,25 @@ pub fn fp_program_size(ucode: [u8]) -> u32 {
 pub fn fp_texture_mask(ucode: [u8]) -> u32 {
     let mask: u32 = 0u32
     let off: u64 = 0u64
-    while off + 16u64 <= ucode.len() {
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
-        let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
-        if (w2 & FP_BRANCH) != 0u32 {
+    let len = ucode.len()
+    while off + 16u64 <= len {
+        let lo = std.bytes.load_u64_le(ucode, off)
+        let hi = std.bytes.load_u64_le(ucode, off + 8u64)
+        if (hi & 0x00800000u64) != 0u64 {
             return 0xFFFFu32
         }
-        if op == FP_OP_TEX || op == FP_OP_TXP || op == FP_OP_TXD || op == FP_OP_TXL || op == FP_OP_TXB {
-            let unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
-            mask |= 1u32 << unit
+        let op = (lo >> 16u64) & 0x3Fu64
+        if ((FP_TEX_OP_MASK >> op) & 1u64) != 0u64 {
+            mask |= 1u32 << ((lo >> 25u64) & 0x0Fu64).to_u32()
         }
         off += 16u64
-        if fp_has_const_word(w1, w2, w3) {
-            if off + 16u64 > ucode.len() {
+        if ((lo >> 40u64) & 3u64) == 2u64 || ((hi >> 8u64) & 3u64) == 2u64 || ((hi >> 40u64) & 3u64) == 2u64 {
+            if off + 16u64 > len {
                 return 0xFFFFu32
             }
             off += 16u64
         }
-        if (w0 & FP_END) != 0u32 {
+        if (lo & 0x0100u64) != 0u64 {
             return mask
         }
     }

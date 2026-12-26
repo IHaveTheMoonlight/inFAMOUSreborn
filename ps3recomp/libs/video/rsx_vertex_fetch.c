@@ -249,6 +249,13 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         for (u32 k = n; k < 4u; k++) out[k] = def[k];
     }
 
+#ifdef PS3RECOMP_BLOOD_HYBRID_H
+    if (a->type == 2u && n == 4u &&
+        __builtin_expect(blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER), 0) &&
+        blood_hybrid_rsx_vtx_bswap_unpack(p, 16u, (u8*)out, 16u, 1u)) {
+        return;
+    }
+#endif
     if (a->type >= 1u && a->type <= 7u) {
         static const u8 k_vtx_elem_bytes[8] = { 0, 2, 4, 2, 1, 2, 0, 1 };
         const size_t src_len = (a->type == 6u)
@@ -465,6 +472,13 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
               if (!(seen & (1u << (a->type & 31)))) { seen |= 1u << (a->type & 31);
                   fprintf(stderr, "[VTXTYPE] UNHANDLED type=%u attr=%d size=%u stride=%u\n",
                           a->type, idx, a->size, a->stride); } } }
+#ifdef PS3RECOMP_BLOOD_HYBRID_H
+        if (n == 4u &&
+            __builtin_expect(blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER), 0) &&
+            blood_hybrid_rsx_vtx_bswap_unpack(p, 16u, (u8*)out, 16u, 1u)) {
+            break;
+        }
+#endif
 #ifdef RSX_VTX_SSSE3
         if (n == 4u) {
             const __m128i bswap32 = _mm_setr_epi8(

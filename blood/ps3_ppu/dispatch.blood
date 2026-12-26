@@ -30,6 +30,7 @@ pub fn PpuDispatchTable.new() -> PpuDispatchTable {
     }
 }
 
+@inline
 pub fn PpuDispatchTable.register(
     mut dt: PpuDispatchTable,
     guest_addr: u32,
@@ -40,6 +41,7 @@ pub fn PpuDispatchTable.register(
     dt.names.insert(guest_addr, name.clone())
 }
 
+@inline
 pub fn PpuDispatchTable.lookup(
     dt: PpuDispatchTable,
     guest_addr: u32,
@@ -66,12 +68,13 @@ pub fn PpuDispatchTable.register_opd_fixup(mut dt: PpuDispatchTable, opd: u32, c
 }
 
 // Resolve OPD descriptor {u32 code, u32 toc} with optional fixup fallback
+@inline
 @overflow(wrap)
 pub fn PpuDispatchTable.resolve_opd(dt: PpuDispatchTable, vm: ps3_vm.GuestVm, opd: u32) -> (u32, u32, bool) {
     if opd == 0u32 { return (0u32, 0u32, false) }
     let code = vm.read_u32(opd)
     let toc = vm.read_u32(opd + 4u32)
-    if dt.funcs.get_cloned(code) is .Some(_) {
+    if dt.funcs.contains(code) {
         return (code, toc, true)
     }
     for i in 0u64..dt.opd_fixups.len() {
@@ -83,6 +86,7 @@ pub fn PpuDispatchTable.resolve_opd(dt: PpuDispatchTable, vm: ps3_vm.GuestVm, op
 }
 
 // Indirect call through CTR (dispatches lifted function if registered)
+@inline
 pub fn PpuDispatchTable.indirect_call(
     dt: PpuDispatchTable,
     mut ctx: ps3_cpu_state.PpuContext,
@@ -188,6 +192,7 @@ priv fn sign_ext_16(v: u32) -> i64 {
     v.to_u16().to_i16().to_i64()
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_interp_step(
     mut ctx: ps3_cpu_state.PpuContext,
@@ -995,6 +1000,7 @@ pub fn ppu_interp_step(
 }
 
 // Constant-stack iterative interpreter loop
+@inline
 pub fn ppu_interp_run(
     mut ctx: ps3_cpu_state.PpuContext,
     mut vm: ps3_vm.GuestVm,

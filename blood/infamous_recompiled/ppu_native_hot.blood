@@ -118,15 +118,57 @@ priv fn sraw_i32(rs: i32, sh_in: u32) -> (i32, u32) {
 
 @inline
 @overflow(wrap)
-priv fn bsp_node_ea(nodes_base: u32, idx: i16) -> u32 {
+priv fn bsp_node_ea_base(nodes_base: u32, max_node_ea: u32, raw_idx: u16) -> u32 {
+    let idx = raw_idx.to_i16()
+    if idx < 0i16 { return 0u32 }
     let idx_u = idx.to_i32().to_u32()
-    ((idx_u << 3u32) - (idx_u << 1u32)) + nodes_base
+    let cand = ((idx_u << 3u32) - (idx_u << 1u32)) + nodes_base
+    if cand < max_node_ea { cand } else { 0u32 }
 }
 
 @inline
 priv fn dot3_f32(a: simd<f32, 4>, b: simd<f32, 4>) -> f32 {
     let p = std.simd.f32x4.to_array(std.simd.f32x4.mul(a, b))
-    p[0] + p[1] + p[2]
+    (p[0] + p[1]) + p[2]
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu_quiet_f32_local(x: f32) -> f32 {
+    std.f32.from_bits(std.f32.to_bits(x) | 0x00400000u32)
+}
+
+@inline
+priv fn ppu_fp_bin_f32_local(a: f32, b: f32, r: f32) -> f32 {
+    if a != a { return ppu_quiet_f32_local(a) }
+    if b != b { return ppu_quiet_f32_local(b) }
+    if r != r { return std.f32.from_bits(0x7FC00000u32) }
+    r
+}
+
+@inline
+priv fn ppu_fsub_f32_local(a: f32, b: f32) -> f32 {
+    let r = a - b
+    if r != r { ppu_fp_bin_f32_local(a, b, r) } else { r }
+}
+
+@inline
+priv fn ppu_fdiv_f32_local(a: f32, b: f32) -> f32 {
+    let r = a / b
+    if r != r { ppu_fp_bin_f32_local(a, b, r) } else { r }
+}
+
+@inline
+priv fn bsp_interp_f4(
+    p0: simd<f32, 4>,
+    p1: simd<f32, 4>,
+    v_t: simd<f32, 4>,
+    v_omt: simd<f32, 4>,
+) -> simd<f32, 4> {
+    // Strictly unfused: p0*omt + (p1*t + +0.0), matching VMX vmaddfp emulation.
+    let z = std.simd.f32x4.splat(0.0f32)
+    let inner = std.simd.f32x4.add(std.simd.f32x4.mul(p1, v_t), z)
+    std.simd.f32x4.add(std.simd.f32x4.mul(p0, v_omt), inner)
 }
 
 @inline
@@ -298,7 +340,7 @@ priv struct BspClipEntry {
     pub node: u32
     pub flag: u8
     pub t_val: f32
-    pub plane_idx: u32
+    pub plane_ea: u32
     pub plane: ps3_core.U128
 }
 
@@ -307,7 +349,7 @@ priv fn BspClipEntry.zero() -> BspClipEntry {
         node: 0u32,
         flag: 0u8,
         t_val: 0.0f32,
-        plane_idx: 0u32,
+        plane_ea: 0u32,
         plane: ps3_core.U128.zero(),
     }
 }
@@ -319,51 +361,53 @@ pub fn ppu_native_00369118(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
     let max_out = ctx.gpr[9].to_i32()
     let out_base = ctx.gpr[10].to_u32()
 
-    let planes_base = vm.read_u32(tree_ea)
-    let nodes_base = vm.read_u32(tree_ea + 0x8u32)
-    let root_idx = vm.read_u16(tree_ea + 0x18u32).to_i16()
-    let mut_root: u32 = 0u32
-    if root_idx >= 0i16 {
-        let cand = bsp_node_ea(nodes_base, root_idx)
-        if cand < max_node_ea {
-            mut_root = cand
-        }
-    }
-
     let toc_ptr = vm.read_u32(ctx.gpr[2].to_u32() - 0x7AA0u32)
-    let w_const_ea = vm.read_u32(toc_ptr - 0x7F80u32) & 0xFFFFFFF0u32
     let perm_ea = vm.read_u32(toc_ptr - 0x7F84u32) & 0xFFFFFFF0u32
     let eps = vm.read_f32(toc_ptr - 0x7FECu32)
-
-    let w_const = vm.read_u128(w_const_ea)
     let perm = vm.read_u128(perm_ea)
-    let w_mask = ps3_core.U128 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0xFFFFFFFFu32 }
+    let std_perm = perm.w0 == 0x10111213u32
+
+    let planes_base = vm.read_u32(tree_ea)
+    let nodes_base = vm.read_u32(tree_ea + 0x8u32)
+    let root_idx = vm.read_u16(tree_ea + 0x18u32)
+    let root_node = bsp_node_ea_base(nodes_base, max_node_ea, root_idx)
+
+    if root_node == 0u32 {
+        ctx.gpr[3] = 0u64
+        ctx.xer = ctx.xer & 0xDFFFFFFFu32
+        ctx.cr = (ctx.cr & 0xFFFFFFF0u32) | 2u32
+        ctx.fpr[8] = eps.to_f64()
+        ctx.fpr[9] = 1.0f64
+        return
+    }
 
     let p0_raw = ctx.vr[2]
     let p1_raw = ctx.vr[3]
-    let p0_v = u128_to_f32x4(u128_vsel(p0_raw, w_const, w_mask))
-    let p1_v = u128_to_f32x4(u128_vsel(p1_raw, w_const, w_mask))
+    let p0_v = u128_to_f32x4(p0_raw)
+    let p1_v = u128_to_f32x4(p1_raw)
 
     let inv7: i32 = 0xB6DB6DB7u32.to_i32()
     let out_ptr: u32 = out_base
     let last_out: u32 = 0u32
+    let cur_count: i32 = 0i32
+    let xer: u32 = ctx.xer
+    let cr: u32 = ctx.cr
 
-    // Local 256-entry explicit traversal stack (replaces 8 KB guest stack traffic)
-    let stack: [BspClipEntry; 256] = [BspClipEntry.zero(); 256]
+    let stack: [BspClipEntry; 64] = [BspClipEntry.zero(); 64]
     stack[0] = BspClipEntry {
         node: 0u32,
         flag: 0u8,
         t_val: 1.0f32,
-        plane_idx: 0u32,
+        plane_ea: 0u32,
         plane: ps3_core.U128.zero(),
     }
     let sp: u64 = 0u64
 
     let cur = BspClipEntry {
-        node: mut_root,
+        node: root_node,
         flag: 0u8,
         t_val: 0.0f32,
-        plane_idx: 0u32,
+        plane_ea: 0u32,
         plane: ps3_core.U128.zero(),
     }
 
@@ -372,166 +416,135 @@ pub fn ppu_native_00369118(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
         if cur.node != 0u32 {
             let node_ea = cur.node
             let plane_idx = vm.read_u16(node_ea).to_u32()
-            let plane_ea = (planes_base + (plane_idx << 4u32)) & 0xFFFFFFF0u32
-            let plane_u = vm.read_u128(plane_ea)
+            let plane_ea = planes_base + (plane_idx << 4u32)
+            let plane_u = vm.read_u128(plane_ea & 0xFFFFFFF0u32)
             let plane_v = u128_to_f32x4(plane_u)
             let pw = std.f32.from_bits(plane_u.w3)
 
             let d0 = dot3_f32(plane_v, p0_v) - pw
             let d1 = dot3_f32(plane_v, p1_v) - pw
 
-            let is_split = (d0 > eps && d1 < -eps) || (d0 <= eps && d1 > eps && d0 < -eps)
-            if is_split {
-                let t = d0 / (d0 - d1)
+            // Exact lifted branch structure (loc_00369234..loc_00369690).
+            let split = false
+            let go_back = false
+            if d0 > eps {
+                if d1 < eps { split = true } else { go_back = true }
+            } else if d1 > eps {
+                if d0 < eps { split = true } else { go_back = true }
+            }
+
+            if !split {
+                if go_back {
+                    cur.node = bsp_node_ea_base(nodes_base, max_node_ea, vm.read_u16(node_ea + 4u32))
+                    cur.flag = 0u8
+                } else {
+                    cur.node = bsp_node_ea_base(nodes_base, max_node_ea, vm.read_u16(node_ea + 2u32))
+                    cur.flag = 1u8
+                }
+            } else {
+                let diff = ppu_fsub_f32_local(d0, d1)
+                let t = ppu_fdiv_f32_local(d0, diff)
                 let r0_flag: u8 = if std.f32.abs(d0) > std.f32.abs(d1) {
                     if d0 > eps { 0u8 } else { 1u8 }
                 } else {
                     if d1 > eps { 1u8 } else { 0u8 }
                 }
+
                 if cur.t_val < t {
-                    if stack[sp].t_val > t && sp + 1u64 < 256u64 {
-                        sp += 1u64
-                        let child_front_idx = vm.read_u16(node_ea + 0x2u32).to_i16()
-                        let child_back_idx = vm.read_u16(node_ea + 0x4u32).to_i16()
-                        let child_front: u32 = if child_front_idx >= 0i16 {
-                            let c = bsp_node_ea(nodes_base, child_front_idx)
-                            if c < max_node_ea { c } else { 0u32 }
+                    if stack[sp].t_val > t {
+                        if sp + 1u64 >= 64u64 {
+                            // Depth overflow: fall back equivalent (no further recursion).
+                            running = false
                         } else {
-                            0u32
-                        }
-                        let child_back: u32 = if child_back_idx >= 0i16 {
-                            let c = bsp_node_ea(nodes_base, child_back_idx)
-                            if c < max_node_ea { c } else { 0u32 }
-                        } else {
-                            0u32
-                        }
-                        if r0_flag == 0u8 {
-                            stack[sp] = BspClipEntry {
-                                node: child_front,
-                                flag: 1u8,
-                                t_val: t,
-                                plane_idx: plane_idx,
-                                plane: plane_u,
+                            sp += 1u64
+                            stack[sp].plane = plane_u
+                            stack[sp].plane_ea = plane_ea
+                            stack[sp].t_val = t
+                            let front_idx = vm.read_u16(node_ea + 2u32)
+                            let back_idx = vm.read_u16(node_ea + 4u32)
+                            if r0_flag == 0u8 {
+                                stack[sp].flag = 1u8
+                                stack[sp].node = bsp_node_ea_base(nodes_base, max_node_ea, front_idx)
+                                cur.node = bsp_node_ea_base(nodes_base, max_node_ea, back_idx)
+                                cur.flag = 0u8
+                            } else {
+                                stack[sp].flag = 0u8
+                                stack[sp].node = bsp_node_ea_base(nodes_base, max_node_ea, back_idx)
+                                cur.node = bsp_node_ea_base(nodes_base, max_node_ea, front_idx)
+                                cur.flag = 1u8
                             }
-                            cur.node = child_back
-                            cur.flag = 0u8
-                        } else {
-                            stack[sp] = BspClipEntry {
-                                node: child_back,
-                                flag: 0u8,
-                                t_val: t,
-                                plane_idx: plane_idx,
-                                plane: plane_u,
-                            }
-                            cur.node = child_front
-                            cur.flag = 1u8
                         }
-                    } else if r0_flag == 0u8 {
-                        // loc_00369668: t >= stack[sp].t_val -> keep near side
-                        let back_idx = vm.read_u16(node_ea + 0x4u32).to_i16()
-                        let next: u32 = if back_idx >= 0i16 {
-                            let c = bsp_node_ea(nodes_base, back_idx)
-                            if c < max_node_ea { c } else { 0u32 }
-                        } else {
-                            0u32
-                        }
-                        cur.node = next
-                        cur.flag = 0u8
-                    } else {
-                        let front_idx = vm.read_u16(node_ea + 0x2u32).to_i16()
-                        let next: u32 = if front_idx >= 0i16 {
-                            let c = bsp_node_ea(nodes_base, front_idx)
-                            if c < max_node_ea { c } else { 0u32 }
-                        } else {
-                            0u32
-                        }
-                        cur.node = next
+                    } else if r0_flag != 0u8 {
+                        cur.node = bsp_node_ea_base(nodes_base, max_node_ea, vm.read_u16(node_ea + 2u32))
                         cur.flag = 1u8
+                    } else {
+                        cur.node = bsp_node_ea_base(nodes_base, max_node_ea, vm.read_u16(node_ea + 4u32))
+                        cur.flag = 0u8
                     }
                 } else if r0_flag != 0u8 {
-                    let back_idx = vm.read_u16(node_ea + 0x4u32).to_i16()
-                    let next: u32 = if back_idx >= 0i16 {
-                        let c = bsp_node_ea(nodes_base, back_idx)
-                        if c < max_node_ea { c } else { 0u32 }
-                    } else {
-                        0u32
-                    }
-                    cur.node = next
+                    cur.node = bsp_node_ea_base(nodes_base, max_node_ea, vm.read_u16(node_ea + 4u32))
                     cur.flag = 0u8
                 } else {
-                    let front_idx = vm.read_u16(node_ea + 0x2u32).to_i16()
-                    let next: u32 = if front_idx >= 0i16 {
-                        let c = bsp_node_ea(nodes_base, front_idx)
-                        if c < max_node_ea { c } else { 0u32 }
-                    } else {
-                        0u32
-                    }
-                    cur.node = next
+                    cur.node = bsp_node_ea_base(nodes_base, max_node_ea, vm.read_u16(node_ea + 2u32))
                     cur.flag = 1u8
                 }
-            } else if d0 > eps || (d1 > eps && !(d0 < -eps)) {
-                let back_idx = vm.read_u16(node_ea + 0x4u32).to_i16()
-                let next: u32 = if back_idx >= 0i16 {
-                    let c = bsp_node_ea(nodes_base, back_idx)
-                    if c < max_node_ea { c } else { 0u32 }
-                } else {
-                    0u32
-                }
-                cur.node = next
-                cur.flag = 0u8
-            } else {
-                let front_idx = vm.read_u16(node_ea + 0x2u32).to_i16()
-                let next: u32 = if front_idx >= 0i16 {
-                    let c = bsp_node_ea(nodes_base, front_idx)
-                    if c < max_node_ea { c } else { 0u32 }
-                } else {
-                    0u32
-                }
-                cur.node = next
-                cur.flag = 1u8
             }
         } else {
             // Leaf reached (cur.node == 0)
             if cur.flag != 0u8 {
-                let can_merge = last_out != 0u32 && cur.t_val == vm.read_f32(last_out + 0x44u32)
-                if can_merge {
+                if last_out != 0u32 && cur.t_val == vm.read_f32(last_out + 0x44u32) {
+                    // Merge adjacent co-boundary interval into last_out.
                     let top = stack[sp]
                     let t_end = top.t_val
-                    let one_minus_t = 1.0f32 - t_end
-                    let v_t = broadcast_scalar_via_vperm(t_end, perm)
-                    let v_omt = broadcast_scalar_via_vperm(one_minus_t, perm)
-                    let p_end = std.simd.f32x4.fma(
-                        u128_to_f32x4(p0_raw),
-                        v_omt,
-                        std.simd.f32x4.mul(u128_to_f32x4(p1_raw), v_t),
-                    )
+                    let one_minus_t = ppu_fsub_f32_local(1.0f32, t_end)
+                    let v_t = if std_perm {
+                        std.simd.f32x4.splat(t_end)
+                    } else {
+                        broadcast_scalar_via_vperm(t_end, perm)
+                    }
+                    let v_omt = if std_perm {
+                        std.simd.f32x4.splat(one_minus_t)
+                    } else {
+                        broadcast_scalar_via_vperm(one_minus_t, perm)
+                    }
+                    let p_end = bsp_interp_f4(p0_v, p1_v, v_t, v_omt)
                     vm.write_u128((last_out + 0x10u32) & 0xFFFFFFF0u32, f32x4_to_u128(p_end))
                     vm.write_u128((last_out + 0x30u32) & 0xFFFFFFF0u32, top.plane)
                     vm.write_f32(last_out + 0x44u32, t_end)
-                    vm.write_u32(last_out + 0x50u32, top.plane_idx)
+                    vm.write_u32(last_out + 0x50u32, top.plane_ea)
+                    if !(((last_out + 0x53u32) < tree_ea) || ((last_out + 0x10u32) > (tree_ea + 11u32))) {
+                        planes_base = vm.read_u32(tree_ea)
+                        nodes_base = vm.read_u32(tree_ea + 0x8u32)
+                    }
                 } else {
-                    let count = bsp_record_count(out_ptr, out_base, inv7)
-                    if count >= max_out {
+                    let count: i32 = if cur_count <= 0x01249248i32 {
+                        cur_count
+                    } else {
+                        let diff = (out_ptr - out_base).to_i32()
+                        let (shifted, _ca) = sraw_i32(diff, 4u32)
+                        shifted * inv7
+                    }
+                    let cr_tmp: u32 = if count < max_out { 8u32 } else if count > max_out { 4u32 } else { 2u32 }
+                    let cr_now = (cr & 0xFFFFFFF0u32) | cr_tmp
+                    if !(count < max_out) {
                         ctx.gpr[3] = max_out.to_i64().to_u64()
+                        ctx.xer = xer & 0xDFFFFFFFu32
+                        ctx.cr = cr_now
+                        ctx.fpr[8] = eps.to_f64()
+                        ctx.fpr[9] = 1.0f64
                         return
                     }
                     let top = stack[sp]
                     let t0 = cur.t_val
                     let t1 = top.t_val
-                    let v_t0 = broadcast_scalar_via_vperm(t0, perm)
-                    let v_omt0 = broadcast_scalar_via_vperm(1.0f32 - t0, perm)
-                    let v_t1 = broadcast_scalar_via_vperm(t1, perm)
-                    let v_omt1 = broadcast_scalar_via_vperm(1.0f32 - t1, perm)
-                    let p_start = std.simd.f32x4.fma(
-                        u128_to_f32x4(p0_raw),
-                        v_omt0,
-                        std.simd.f32x4.mul(u128_to_f32x4(p1_raw), v_t0),
-                    )
-                    let p_end = std.simd.f32x4.fma(
-                        u128_to_f32x4(p0_raw),
-                        v_omt1,
-                        std.simd.f32x4.mul(u128_to_f32x4(p1_raw), v_t1),
-                    )
+                    let omt0 = ppu_fsub_f32_local(1.0f32, t0)
+                    let omt1 = ppu_fsub_f32_local(1.0f32, t1)
+                    let v_t0 = if std_perm { std.simd.f32x4.splat(t0) } else { broadcast_scalar_via_vperm(t0, perm) }
+                    let v_omt0 = if std_perm { std.simd.f32x4.splat(omt0) } else { broadcast_scalar_via_vperm(omt0, perm) }
+                    let v_t1 = if std_perm { std.simd.f32x4.splat(t1) } else { broadcast_scalar_via_vperm(t1, perm) }
+                    let v_omt1 = if std_perm { std.simd.f32x4.splat(omt1) } else { broadcast_scalar_via_vperm(omt1, perm) }
+                    let p_start = bsp_interp_f4(p0_v, p1_v, v_t0, v_omt0)
+                    let p_end = bsp_interp_f4(p0_v, p1_v, v_t1, v_omt1)
                     let oa = out_ptr & 0xFFFFFFF0u32
                     vm.write_u128(oa, f32x4_to_u128(p_start))
                     vm.write_u128(oa + 0x10u32, f32x4_to_u128(p_end))
@@ -542,10 +555,15 @@ pub fn ppu_native_00369118(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
                     vm.write_u128(oa + 0x60u32, ps3_core.U128.zero())
                     vm.write_f32(out_ptr + 0x40u32, t0)
                     vm.write_f32(out_ptr + 0x44u32, t1)
-                    vm.write_u32(out_ptr + 0x4Cu32, cur.plane_idx)
-                    vm.write_u32(out_ptr + 0x50u32, top.plane_idx)
+                    vm.write_u32(out_ptr + 0x4Cu32, cur.plane_ea)
+                    vm.write_u32(out_ptr + 0x50u32, top.plane_ea)
+                    if !(((out_ptr + 0x6Fu32) < tree_ea) || (out_ptr > (tree_ea + 11u32))) {
+                        planes_base = vm.read_u32(tree_ea)
+                        nodes_base = vm.read_u32(tree_ea + 0x8u32)
+                    }
                     last_out = out_ptr
                     out_ptr = out_ptr + 0x70u32
+                    cur_count += 1i32
                 }
             }
             if sp == 0u64 {
@@ -557,8 +575,18 @@ pub fn ppu_native_00369118(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
         }
     }
 
-    let final_count = bsp_record_count(out_ptr, out_base, inv7)
+    let final_count: i32 = if cur_count <= 0x01249248i32 {
+        cur_count
+    } else {
+        let diff = (out_ptr - out_base).to_i32()
+        let (shifted, _ca) = sraw_i32(diff, 4u32)
+        shifted * inv7
+    }
     ctx.gpr[3] = final_count.to_i64().to_u64()
+    ctx.xer = xer & 0xDFFFFFFFu32
+    ctx.cr = (cr & 0xFFFFFFF0u32) | 2u32
+    ctx.fpr[8] = eps.to_f64()
+    ctx.fpr[9] = 1.0f64
 }
 
 // ----------------------------------------------------------------------------
@@ -789,18 +817,19 @@ pub fn native_ppu_0041D028_lanes_done(
 ) -> u32 {
     let base = vm.read_u32(mgr_ea)
     let slot = base + 0x40u32 + ((bucket << 4u32) & 0xFFFFFFF0u32)
-    let m = vm.read_u16(slot + 2u32).to_u32()
-    let c1 = vm.read_u16(slot + 4u32).to_u32()
+    let v = vm.read_u128(slot)
+    let m = (v.w0 & 0xFFFFu32)
+    let c1 = (v.w1 >> 16u32)
     if c1 < m { m = c1 }
-    let c2 = vm.read_u16(slot + 6u32).to_u32()
+    let c2 = (v.w1 & 0xFFFFu32)
     if c2 < m { m = c2 }
-    let c3 = vm.read_u16(slot + 8u32).to_u32()
+    let c3 = (v.w2 >> 16u32)
     if c3 < m { m = c3 }
-    let c4 = vm.read_u16(slot + 10u32).to_u32()
+    let c4 = (v.w2 & 0xFFFFu32)
     if c4 < m { m = c4 }
-    let c5 = vm.read_u16(slot + 12u32).to_u32()
+    let c5 = (v.w3 >> 16u32)
     if c5 < m { m = c5 }
-    let c6 = vm.read_u16(slot + 14u32).to_u32()
+    let c6 = (v.w3 & 0xFFFFu32)
     if c6 < m { m = c6 }
     if m < target { 0u32 } else { 1u32 }
 }
@@ -835,10 +864,7 @@ pub fn native_ppu_004BCB70_fill_u32(
     let len = vm.read_u32(vec_ea + 4u32)
     let val = vm.read_u32(val_ea)
     let cur = data_ea + (len << 2u32)
-    for _i in 0i32..count {
-        vm.write_u32(cur, val)
-        cur = cur + 4u32
-    }
+    vm.fill_u32_be(cur, val, count.to_u64())
     vm.write_u32(vec_ea + 4u32, len + count.to_u32())
 }
 
@@ -872,10 +898,7 @@ pub fn native_ppu_004A1068_fill_u8(
     let len = vm.read_u32(buf_ea + 4u32)
     let val = vm.read_u8(val_ea)
     let cur = data_ea + len
-    for _i in 0i32..count {
-        vm.write_u8(cur, val)
-        cur = cur + 1u32
-    }
+    vm.memset(cur, val, count.to_u64())
     vm.write_u32(buf_ea + 4u32, len + count.to_u32())
 }
 
@@ -890,6 +913,178 @@ pub fn ppu_native_004A1068(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.Gue
     )
 }
 
+// ----------------------------------------------------------------------------
+// 10. func_00337030 — BVH/KD-tree AABB-vs-plane overlap query (pure leaf)
+//     r3 = tree_ptr (root node @ +4), r4 = aabb_ptr (min@+0x00, max@+0x10)
+//     Returns r3 = 0/1, CR0 = EQ (2). Zero guest memory writes.
+// ----------------------------------------------------------------------------
+
+@inline
+priv fn hsum3_f4(v: simd<f32, 4>) -> f32 {
+    let a = std.simd.f32x4.to_array(v)
+    (a[0] + a[1]) + a[2]
+}
+
+@overflow(wrap)
+pub fn ppu_native_00337030(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm) {
+    let tree_ea = ctx.gpr[3].to_u32()
+    let aabb_ea = ctx.gpr[4].to_u32()
+    let root_node = vm.read_u32(tree_ea + 4u32)
+    if root_node == 0u32 {
+        ctx.gpr[3] = 0u64
+        ctx.cr = (ctx.cr & 0xFFFFFFF0u32) | 2u32
+        return
+    }
+
+    let toc_ptr = vm.read_u32(ctx.gpr[2].to_u32() - 0x7B24u32)
+    let eps = vm.read_f32(toc_ptr - 0x7FE8u32)
+
+    let p_lo = u128_to_f32x4(vm.read_u128(aabb_ea & 0xFFFFFFF0u32))
+    let p_hi = u128_to_f32x4(vm.read_u128((aabb_ea + 0x10u32) & 0xFFFFFFF0u32))
+
+    let stack: [u32; 64] = [0u32; 64]
+    let sp: u64 = 0u64
+    let node = root_node
+    let result: u32 = 0u32
+    let running = true
+    while running {
+        let plane_u = vm.read_u128(node & 0xFFFFFFF0u32)
+        let plane = u128_to_f32x4(plane_u)
+        let pw = std.f32.from_bits(plane_u.w3)
+        let m_lo = std.simd.f32x4.mul(plane, p_lo)
+        let m_hi = std.simd.f32x4.mul(plane, p_hi)
+        let unord = (std.simd.boolx4.bitmask(m_lo != m_lo) | std.simd.boolx4.bitmask(m_hi != m_hi)) & 7u32
+        let v_hi = std.simd.f32x4.max(m_lo, m_hi)
+        let v_lo = std.simd.f32x4.min(m_lo, m_hi)
+        let d_min = hsum3_f4(v_lo) - pw
+        let d_max = hsum3_f4(v_hi) - pw
+
+        if unord == 0u32 && d_min > eps {
+            node = vm.read_u32(node + 0x14u32)
+            if node == 0u32 {
+                result = 1u32
+                running = false
+            }
+        } else if unord == 0u32 && d_max < eps {
+            let left = vm.read_u32(node + 0x10u32)
+            if left == 0u32 {
+                if sp == 0u64 {
+                    result = 0u32
+                    running = false
+                } else {
+                    sp -= 1u64
+                    node = stack[sp]
+                }
+            } else {
+                node = left
+            }
+        } else {
+            let left = vm.read_u32(node + 0x10u32)
+            let right = vm.read_u32(node + 0x14u32)
+            if right == 0u32 {
+                result = 1u32
+                running = false
+            } else {
+                if left != 0u32 {
+                    if sp >= 64u64 {
+                        result = 0u32
+                        running = false
+                    } else {
+                        stack[sp] = left
+                        sp += 1u64
+                    }
+                }
+                node = right
+            }
+        }
+    }
+    ctx.gpr[3] = result.to_u64()
+    ctx.cr = (ctx.cr & 0xFFFFFFF0u32) | 2u32
+}
+
+// ----------------------------------------------------------------------------
+// 11. func_00385700 — OBB/AABB 4x4 matrix transform (pure leaf, 0 calls)
+//     r3 = out_ptr (min@+0x00, max@+0x10), r4 = aabb_ptr,
+//     r5 = mat_ptr (4 rows @ +0x00..+0x30), r2 = TOC
+// ----------------------------------------------------------------------------
+
+pub fn native_ppu_00385700_transform(
+    a_min: simd<f32, 4>,
+    a_max: simd<f32, 4>,
+    m0: simd<f32, 4>,
+    m1: simd<f32, 4>,
+    m2: simd<f32, 4>,
+    m3: simd<f32, 4>,
+    half: f32,
+) -> (ps3_core.U128, ps3_core.U128) {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let half_s = std.simd.f32x4.splat(half)
+    let center = std.simd.f32x4.add(
+        std.simd.f32x4.mul(std.simd.f32x4.add(a_min, a_max), half_s),
+        zero,
+    )
+    let extent = std.simd.f32x4.sub(a_max, center)
+    let ca = std.simd.f32x4.to_array(center)
+    let ea = std.simd.f32x4.to_array(extent)
+
+    // Strictly unfused mul + add chain (matches pnh_madd_f4 / VMX emulation).
+    let c0 = std.simd.f32x4.add(
+        std.simd.f32x4.mul(m0, std.simd.f32x4.splat(ca[0])),
+        zero,
+    )
+    let c1 = std.simd.f32x4.add(
+        std.simd.f32x4.mul(m1, std.simd.f32x4.splat(ca[1])),
+        c0,
+    )
+    let c2 = std.simd.f32x4.add(
+        std.simd.f32x4.mul(m2, std.simd.f32x4.splat(ca[2])),
+        c1,
+    )
+    let c_out = std.simd.f32x4.add(c2, m3)
+
+    let m0_abs = std.simd.f32x4.abs(m0)
+    let m1_abs = std.simd.f32x4.abs(m1)
+    let m2_abs = std.simd.f32x4.abs(m2)
+    let e0 = std.simd.f32x4.add(
+        std.simd.f32x4.mul(std.simd.f32x4.splat(ea[0]), m0_abs),
+        zero,
+    )
+    let e1 = std.simd.f32x4.mul(std.simd.f32x4.splat(ea[1]), m1_abs)
+    let e2 = std.simd.f32x4.mul(std.simd.f32x4.splat(ea[2]), m2_abs)
+    let e_out = std.simd.f32x4.add(std.simd.f32x4.add(e0, e1), e2)
+
+    let out_max = std.simd.f32x4.add(c_out, e_out)
+    let out_min = std.simd.f32x4.sub(c_out, e_out)
+    (f32x4_to_u128(out_min), f32x4_to_u128(out_max))
+}
+
+@overflow(wrap)
+pub fn ppu_native_00385700(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm) {
+    let out_ea = ctx.gpr[3].to_u32()
+    let aabb_ea = ctx.gpr[4].to_u32()
+    let mat_ea = ctx.gpr[5].to_u32()
+    let toc_ptr = vm.read_u32(ctx.gpr[2].to_u32() - 0x7A00u32)
+    let half_ea = vm.read_u32(toc_ptr - 0x7DBCu32)
+
+    let half_u = vm.read_u128(half_ea & 0xFFFFFFF0u32)
+    let half_s = std.f32.from_bits(half_u.w0)
+    let a_min = u128_to_f32x4(vm.read_u128(aabb_ea & 0xFFFFFFF0u32))
+    let a_max = u128_to_f32x4(vm.read_u128((aabb_ea + 0x10u32) & 0xFFFFFFF0u32))
+    let m0 = u128_to_f32x4(vm.read_u128(mat_ea & 0xFFFFFFF0u32))
+    let m1 = u128_to_f32x4(vm.read_u128((mat_ea + 0x10u32) & 0xFFFFFFF0u32))
+    let m2 = u128_to_f32x4(vm.read_u128((mat_ea + 0x20u32) & 0xFFFFFFF0u32))
+    let m3 = u128_to_f32x4(vm.read_u128((mat_ea + 0x30u32) & 0xFFFFFFF0u32))
+
+    let (out_min, out_max) = native_ppu_00385700_transform(
+        a_min, a_max, m0, m1, m2, m3, half_s,
+    )
+    let out_lo = out_ea & 0xFFFFFFF0u32
+    let out_hi = (out_ea + 0x10u32) & 0xFFFFFFF0u32
+    vm.write_u128(out_hi, out_max)
+    vm.write_u128(out_lo, out_min)
+    ctx.gpr[3] = out_ea.to_u64()
+}
+
 pub fn ppu_native_hot_count() -> u64 {
-    13u64
+    15u64
 }

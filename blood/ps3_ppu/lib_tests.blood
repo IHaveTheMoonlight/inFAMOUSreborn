@@ -293,8 +293,60 @@ test "vmx float permute merge splat and logic ops" {
     assert(gt.w0 == 0xFFFFFFFFu32 && gt.w1 == 0u32 && gt.w2 == 0u32 && gt.w3 == 0xFFFFFFFFu32)
     let eq = vmx_vcmpeqfp(a, ps3_core.U128.from_f32s(1.0f32, 0.0f32, 3.0f32, 0.0f32))
     assert(eq.w0 == 0xFFFFFFFFu32 && eq.w1 == 0u32 && eq.w2 == 0xFFFFFFFFu32 && eq.w3 == 0u32)
+    let ge = vmx_vcmpgefp(a, ps3_core.U128.from_f32s(1.0f32, 3.0f32, 3.0f32, 4.0f32))
+    assert(ge.w0 == 0xFFFFFFFFu32 && ge.w1 == 0u32 && ge.w2 == 0xFFFFFFFFu32 && ge.w3 == 0xFFFFFFFFu32)
+    let bfp = vmx_vcmpbfp(
+        ps3_core.U128.from_f32s(1.0f32, -2.0f32, 3.0f32, 4.0f32),
+        ps3_core.U128.from_f32s(0.0f32, 3.0f32, 3.0f32, -5.0f32),
+    )
+    assert(bfp.w0 == 0x80000000u32 && bfp.w1 == 0u32 && bfp.w2 == 0u32 && bfp.w3 == 0xC0000000u32)
+    let bfp_nan = vmx_vcmpbfp(
+        ps3_core.U128.from_u32s(0x7FC00000u32, 0x3F800000u32, 0x3F800000u32, 0x3F800000u32),
+        ps3_core.U128.from_u32s(0x3F800000u32, 0x7FC00000u32, 0x3F800000u32, 0x3F800000u32),
+    )
+    assert(bfp_nan.w0 == 0xC0000000u32 && bfp_nan.w1 == 0xC0000000u32)
+    assert(bfp_nan.w2 == 0u32 && bfp_nan.w3 == 0u32)
+    let eqw = vmx_vcmpequw(a, ps3_core.U128.from_f32s(1.0f32, 0.0f32, 3.0f32, 0.0f32))
+    assert(eqw.w0 == 0xFFFFFFFFu32 && eqw.w1 == 0u32 && eqw.w2 == 0xFFFFFFFFu32 && eqw.w3 == 0u32)
+    let sr_a = ps3_core.U128.from_u32s(0x80000000u32, 1u32, 0xFFFFFFFFu32, 0u32)
+    let sr_b = ps3_core.U128.from_u32s(0u32, 2u32, 0u32, 0xFFFFFFFFu32)
+    let gtsw = vmx_vcmpgtsw(sr_a, sr_b)
+    assert(gtsw.w0 == 0u32 && gtsw.w1 == 0u32 && gtsw.w2 == 0u32 && gtsw.w3 == 0xFFFFFFFFu32)
+    let gtuw = vmx_vcmpgtuw(sr_a, sr_b)
+    assert(gtuw.w0 == 0xFFFFFFFFu32 && gtuw.w1 == 0u32 && gtuw.w2 == 0xFFFFFFFFu32 && gtuw.w3 == 0u32)
     assert(vmx_vmaxfp(a, b) == b)
     assert(vmx_vminfp(a, b) == a)
+
+    // Ordered min/max signed-zero tie rules
+    let pz = ps3_core.U128.from_u32s(0x00000000u32, 0x80000000u32, 0x00000000u32, 0x80000000u32)
+    let nz = ps3_core.U128.from_u32s(0x80000000u32, 0x00000000u32, 0x80000000u32, 0x00000000u32)
+    let mx = vmx_vmaxfp(pz, nz)
+    assert(mx.w0 == 0u32 && mx.w1 == 0u32 && mx.w2 == 0u32 && mx.w3 == 0u32)
+    let mn = vmx_vminfp(pz, nz)
+    assert(mn.w0 == 0x80000000u32 && mn.w1 == 0x80000000u32 && mn.w2 == 0x80000000u32 && mn.w3 == 0x80000000u32)
+    assert(vmx_vmaxfp(nz, nz) == nz)
+    assert(vmx_vminfp(pz, pz) == pz)
+    // NaN quieting priority: a NaN wins, else b NaN
+    let qnan_bits = 0x7FC00000u32
+    let snan_a = ps3_core.U128.from_u32s(0x7F800001u32, 0xFF800001u32, qnan_bits, 0x3F800000u32)
+    let b_one = ps3_core.U128.from_f32s(1.0f32, 2.0f32, 3.0f32, 4.0f32)
+    let rnan = vmx_vmaxfp(snan_a, b_one)
+    assert((rnan.w0 & 0x7FC00000u32) == 0x7FC00000u32)
+    assert((rnan.w1 & 0x7FC00000u32) == 0x7FC00000u32)
+    assert(rnan.w2 == qnan_bits)
+    assert(rnan.w3 == std.f32.to_bits(4.0f32))
+    let rnan_min = vmx_vminfp(b_one, snan_a)
+    assert((rnan_min.w0 & 0x7FC00000u32) == 0x7FC00000u32)
+    assert(rnan_min.w3 == std.f32.to_bits(1.0f32))
+    // Both lanes NaN: quieted a takes priority over quieted b
+    let b_nan = ps3_core.U128.from_u32s(0x7FC0BEEFu32, 0xFFC01234u32, 0x7FC00001u32, 0x7FC0CAFEu32)
+    let both = vmx_vmaxfp(b_nan, ps3_core.U128.from_u32s(0x7FC01111u32, 0x7FC02222u32, 0x7FC03333u32, 0x7FC04444u32))
+    assert(both.w0 == 0x7FC0BEEFu32 && both.w3 == 0x7FC0CAFEu32)
+    // Raw NaN inputs are quieted through a+a
+    let raw_snan = ps3_core.U128.from_u32s(0x7F800001u32, 0x7F800002u32, 0x7F800003u32, 0x7F800004u32)
+    let qcheck = vmx_vmaxfp(raw_snan, ps3_core.U128.zero())
+    let qa0 = std.f32.to_bits(std.f32.from_bits(0x7F800001u32) + std.f32.from_bits(0x7F800001u32))
+    assert(qcheck.w0 == qa0)
     assert(vmx_vrefp(ps3_core.U128.splat_f32(4.0f32)).f32_lane(0u64) == 0.25f32)
     assert(vmx_vrsqrtefp(ps3_core.U128.splat_f32(4.0f32)).f32_lane(0u64) == 0.5f32)
 

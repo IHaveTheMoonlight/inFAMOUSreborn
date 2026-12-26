@@ -285,17 +285,46 @@ pub fn ppu_native_0047B898(mut ctx: ps3_cpu_state.PpuContext, vm: ps3_vm.GuestVm
         if slot >= 0i32 {
             let chunk = vm.chunks[slot.to_u64()].view_of()
             let needle_be = std.u32.swap_bytes(needle)
+            let needle_v = std.simd.u32x4.splat(needle_be)
             let i: u64 = 0u64
             let n64 = n.to_u64()
             let off = start_off
-            // 4-wide unrolled scan directly on chunk bytes (little-endian load vs bswapped needle)
+            // 16-wide (4x u32x4) SIMD equality + bitmask match scan on chunk bytes.
+            while i + 16u64 <= n64 {
+                let v0 = std.simd.u32x4.load(chunk, off)
+                let v1 = std.simd.u32x4.load(chunk, off + 16u64)
+                let v2 = std.simd.u32x4.load(chunk, off + 32u64)
+                let v3 = std.simd.u32x4.load(chunk, off + 48u64)
+                let m0 = std.simd.boolx4.bitmask(v0 == needle_v)
+                let m1 = std.simd.boolx4.bitmask(v1 == needle_v)
+                let m2 = std.simd.boolx4.bitmask(v2 == needle_v)
+                let m3 = std.simd.boolx4.bitmask(v3 == needle_v)
+                if (m0 | m1 | m2 | m3) != 0u32 {
+                    if m0 != 0u32 {
+                        ctx.gpr[3] = i + std.u32.trailing_zeros(m0).to_u64()
+                        return
+                    }
+                    if m1 != 0u32 {
+                        ctx.gpr[3] = i + 4u64 + std.u32.trailing_zeros(m1).to_u64()
+                        return
+                    }
+                    if m2 != 0u32 {
+                        ctx.gpr[3] = i + 8u64 + std.u32.trailing_zeros(m2).to_u64()
+                        return
+                    }
+                    ctx.gpr[3] = i + 12u64 + std.u32.trailing_zeros(m3).to_u64()
+                    return
+                }
+                i += 16u64
+                off += 64u64
+            }
             while i + 4u64 <= n64 {
                 let v = std.simd.u32x4.load(chunk, off)
-                let a = std.simd.u32x4.to_array(v)
-                if a[0] == needle_be { ctx.gpr[3] = i; return }
-                if a[1] == needle_be { ctx.gpr[3] = i + 1u64; return }
-                if a[2] == needle_be { ctx.gpr[3] = i + 2u64; return }
-                if a[3] == needle_be { ctx.gpr[3] = i + 3u64; return }
+                let mask = std.simd.boolx4.bitmask(v == needle_v)
+                if mask != 0u32 {
+                    ctx.gpr[3] = i + std.u32.trailing_zeros(mask).to_u64()
+                    return
+                }
                 i += 4u64
                 off += 16u64
             }

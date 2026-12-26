@@ -125,38 +125,56 @@ pub fn ppu_frsp(b: f64) -> f64 {
     b.to_f32().to_f64()
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fadds(a: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fadd(a, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fsubs(a: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fsub(a, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fmuls(a: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fmul(a, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fdivs(a: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fdiv(a, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fmadds(a: f64, c: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fmadd(a, c, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fmsubs(a: f64, c: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fmsub(a, c, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fnmadds(a: f64, c: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fnmadd(a, c, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fnmsubs(a: f64, c: f64, b: f64) -> f64 {
     ppu_fp_single(ppu_fnmsub(a, c, b))
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fsqrt(x: f64) -> f64 {
     if x != x { return ppu_fp_quiet(x) }
     if x < 0.0f64 { return ppu_fp_default_qnan() }
@@ -164,11 +182,15 @@ pub fn ppu_fsqrt(x: f64) -> f64 {
     if r != r { ppu_fp_default_qnan() } else { r }
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fsqrts(x: f64) -> f64 {
     ppu_fp_single(ppu_fsqrt(x))
 }
 
 // Reciprocal estimate (single-precision rounded per Book I / Cell PPU)
+@inline
+@overflow(wrap)
 pub fn ppu_fres(x: f64) -> f64 {
     if x != x { return ppu_fp_quiet(x) }
     let r = 1.0f64 / x
@@ -177,6 +199,8 @@ pub fn ppu_fres(x: f64) -> f64 {
 }
 
 // Reciprocal square-root estimate (double-precision)
+@inline
+@overflow(wrap)
 pub fn ppu_frsqrte(x: f64) -> f64 {
     if x != x { return ppu_fp_quiet(x) }
     if x < 0.0f64 { return ppu_fp_default_qnan() }
@@ -209,21 +233,29 @@ pub fn ppu_fnabs(x: f64) -> f64 {
     std.f64.from_bits(std.f64.to_bits(x) | 0x8000000000000000u64)
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_frin(x: f64) -> f64 {
     if x != x { return ppu_fp_quiet(x) }
     std.f64.round_ties_even(x)
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_friz(x: f64) -> f64 {
     if x != x { return ppu_fp_quiet(x) }
     std.f64.trunc(x)
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_frip(x: f64) -> f64 {
     if x != x { return ppu_fp_quiet(x) }
     std.f64.ceil(x)
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_frim(x: f64) -> f64 {
     if x != x { return ppu_fp_quiet(x) }
     std.f64.floor(x)
@@ -232,6 +264,7 @@ pub fn ppu_frim(x: f64) -> f64 {
 // Float->int conversion per Book I 4.6.7:
 // Saturate out-of-range (+overflow => MAX, -overflow => MIN, NaN => MIN).
 // rn=true: round-to-nearest-even; rn=false: truncate toward zero.
+@inline
 @overflow(wrap)
 pub fn ppu_f2i32(v: f64, rn: bool) -> u32 {
     if v != v { return 0x80000000u32 }
@@ -241,6 +274,7 @@ pub fn ppu_f2i32(v: f64, rn: bool) -> u32 {
     r.to_i32().to_u32()
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_f2i64(v: f64, rn: bool) -> u64 {
     if v != v { return 0x8000000000000000u64 }
@@ -250,6 +284,8 @@ pub fn ppu_f2i64(v: f64, rn: bool) -> u64 {
     r.to_i64().to_u64()
 }
 
+@inline
+@overflow(wrap)
 pub fn ppu_fcfid(v: u64) -> f64 {
     v.to_i64().to_f64()
 }
@@ -266,6 +302,7 @@ priv struct SoftU128 {
     lo: u64
 }
 
+@inline
 @overflow(wrap)
 priv fn su128_clz(x: SoftU128) -> i32 {
     if x.hi != 0u64 {
@@ -277,6 +314,7 @@ priv fn su128_clz(x: SoftU128) -> i32 {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn su128_shl(x: SoftU128, sh: i32) -> SoftU128 {
     if sh <= 0i32 { return x }
@@ -291,6 +329,7 @@ priv fn su128_shl(x: SoftU128, sh: i32) -> SoftU128 {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn su128_shr_sticky(x: SoftU128, sh: i32) -> SoftU128 {
     if sh <= 0i32 { return x }
@@ -315,11 +354,13 @@ priv fn su128_shr_sticky(x: SoftU128, sh: i32) -> SoftU128 {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn su128_ge(a: SoftU128, b: SoftU128) -> bool {
     (a.hi > b.hi) || (a.hi == b.hi && a.lo >= b.lo)
 }
 
+@inline
 @overflow(wrap)
 priv fn su128_add(a: SoftU128, b: SoftU128) -> SoftU128 {
     let lo = a.lo + b.lo
@@ -327,6 +368,7 @@ priv fn su128_add(a: SoftU128, b: SoftU128) -> SoftU128 {
     SoftU128 { hi: a.hi + b.hi + carry, lo }
 }
 
+@inline
 @overflow(wrap)
 priv fn su128_sub(a: SoftU128, b: SoftU128) -> SoftU128 {
     let lo = a.lo - b.lo
@@ -476,12 +518,15 @@ priv fn soft_fma_ex(a_in: f64, b_in: f64, c_in: f64, rc: u32, ftz: bool, daz: bo
     (std.f64.from_bits(bits), inexact)
 }
 
+@inline
+@overflow(wrap)
 pub fn soft_fma(a_in: f64, b_in: f64, c_in: f64, rc: u32, ftz: bool, daz: bool) -> f64 {
     let (r, _) = soft_fma_ex(a_in, b_in, c_in, rc, ftz, daz)
     r
 }
 
 // Single-rounding exact software fmaf via round-to-odd in double (matches v242b_softfma.h)
+@inline
 @overflow(wrap)
 pub fn soft_fmaf(a: f32, b: f32, c: f32, rc: u32) -> f32 {
     let (s, inexact) = soft_fma_ex(a.to_f64(), b.to_f64(), c.to_f64(), FP_RZ, false, false)

@@ -44,6 +44,14 @@ pub fn dispatch_ppu_lifted(addr: u32, mut ctx: ps3_cpu_state.PpuContext, mut vm:
         ppu_native_004A1068(mut ctx, mut vm)
         return true
     }
+    if addr == 0x00337030u32 {
+        ppu_native_00337030(mut ctx, vm)
+        return true
+    }
+    if addr == 0x00385700u32 {
+        ppu_native_00385700(mut ctx, mut vm)
+        return true
+    }
     dispatch_lifted_func(addr, mut ctx, mut vm)
 }
 

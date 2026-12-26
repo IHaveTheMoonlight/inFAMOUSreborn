@@ -261,51 +261,46 @@ priv fn idct_8x8_fast(coeffs: [f32; 64], mut out: [i32; 64]) {
         tmp[base + 6u64] = ev1 - od1
         tmp[base + 7u64] = ev0 - od0
     }
-    // 1D IDCT on columns + level shift (+128) + clamp [0, 255] (zero libm calls!)
-    for x in 0u64..8u64 {
-        let c0 = tmp[x]
-        let c1 = tmp[8u64 + x]
-        let c2 = tmp[16u64 + x]
-        let c3 = tmp[24u64 + x]
-        let c4 = tmp[32u64 + x]
-        let c5 = tmp[40u64 + x]
-        let c6 = tmp[48u64 + x]
-        let c7 = tmp[56u64 + x]
-        if c1 == 0.0f32 && c2 == 0.0f32 && c3 == 0.0f32 && c4 == 0.0f32
-            && c5 == 0.0f32 && c6 == 0.0f32 && c7 == 0.0f32
-        {
-            let cv = clamp_round_u8_f32(c0 * DCT_F32_HA + 128.0f32)
-            out[x] = cv
-            out[8u64 + x] = cv
-            out[16u64 + x] = cv
-            out[24u64 + x] = cv
-            out[32u64 + x] = cv
-            out[40u64 + x] = cv
-            out[48u64 + x] = cv
-            out[56u64 + x] = cv
-            continue
-        }
-        let t04p = (c0 + c4) * DCT_F32_HA
-        let t04m = (c0 - c4) * DCT_F32_HA
-        let t260 = c2 * DCT_F32_HC2 + c6 * DCT_F32_HS2
-        let t261 = c2 * DCT_F32_HS2 - c6 * DCT_F32_HC2
-        let ev0 = t04p + t260 + 128.0f32
-        let ev1 = t04m + t261 + 128.0f32
-        let ev2 = t04m - t261 + 128.0f32
-        let ev3 = t04p - t260 + 128.0f32
-        let od0 = c1 * DCT_F32_HC1 + c3 * DCT_F32_HC3 + c5 * DCT_F32_HS3 + c7 * DCT_F32_HS1
-        let od1 = c1 * DCT_F32_HC3 - c3 * DCT_F32_HS1 - c5 * DCT_F32_HC1 - c7 * DCT_F32_HS3
-        let od2 = c1 * DCT_F32_HS3 - c3 * DCT_F32_HC1 + c5 * DCT_F32_HS1 + c7 * DCT_F32_HC3
-        let od3 = c1 * DCT_F32_HS1 - c3 * DCT_F32_HS3 + c5 * DCT_F32_HC3 - c7 * DCT_F32_HC1
-        out[x] = clamp_round_u8_f32(ev0 + od0)
-        out[8u64 + x] = clamp_round_u8_f32(ev1 + od1)
-        out[16u64 + x] = clamp_round_u8_f32(ev2 + od2)
-        out[24u64 + x] = clamp_round_u8_f32(ev3 + od3)
-        out[32u64 + x] = clamp_round_u8_f32(ev3 - od3)
-        out[40u64 + x] = clamp_round_u8_f32(ev2 - od2)
-        out[48u64 + x] = clamp_round_u8_f32(ev1 - od1)
-        out[56u64 + x] = clamp_round_u8_f32(ev0 - od0)
-    }
+    // 1D IDCT on columns (8-wide AVX2 f32x8, contiguous row loads, zero transpose)
+    // + level shift (+128) + clamp [0, 255] (zero libm calls!)
+    let t_s = tmp[0u64..64u64]
+    let c0 = std.simd.f32x8.load_slice(t_s, 0u64)
+    let c1 = std.simd.f32x8.load_slice(t_s, 8u64)
+    let c2 = std.simd.f32x8.load_slice(t_s, 16u64)
+    let c3 = std.simd.f32x8.load_slice(t_s, 24u64)
+    let c4 = std.simd.f32x8.load_slice(t_s, 32u64)
+    let c5 = std.simd.f32x8.load_slice(t_s, 40u64)
+    let c6 = std.simd.f32x8.load_slice(t_s, 48u64)
+    let c7 = std.simd.f32x8.load_slice(t_s, 56u64)
+    let v_ha = std.simd.f32x8.splat(DCT_F32_HA)
+    let v_hc1 = std.simd.f32x8.splat(DCT_F32_HC1)
+    let v_hc2 = std.simd.f32x8.splat(DCT_F32_HC2)
+    let v_hc3 = std.simd.f32x8.splat(DCT_F32_HC3)
+    let v_hs1 = std.simd.f32x8.splat(DCT_F32_HS1)
+    let v_hs2 = std.simd.f32x8.splat(DCT_F32_HS2)
+    let v_hs3 = std.simd.f32x8.splat(DCT_F32_HS3)
+    let v_128 = std.simd.f32x8.splat(128.0f32)
+    let v_half = std.simd.f32x8.splat(0.5f32)
+    let t04p = std.simd.f32x8.add(std.simd.f32x8.mul(std.simd.f32x8.add(c0, c4), v_ha), v_128)
+    let t04m = std.simd.f32x8.add(std.simd.f32x8.mul(std.simd.f32x8.sub(c0, c4), v_ha), v_128)
+    let t260 = std.simd.f32x8.fma(c6, v_hs2, std.simd.f32x8.mul(c2, v_hc2))
+    let t261 = std.simd.f32x8.fma(c2, v_hs2, std.simd.f32x8.mul(c6, std.simd.f32x8.neg(v_hc2)))
+    let ev0 = std.simd.f32x8.add(t04p, t260)
+    let ev1 = std.simd.f32x8.add(t04m, t261)
+    let ev2 = std.simd.f32x8.sub(t04m, t261)
+    let ev3 = std.simd.f32x8.sub(t04p, t260)
+    let od0 = std.simd.f32x8.fma(c7, v_hs1, std.simd.f32x8.fma(c5, v_hs3, std.simd.f32x8.fma(c3, v_hc3, std.simd.f32x8.mul(c1, v_hc1))))
+    let od1 = std.simd.f32x8.fma(c7, std.simd.f32x8.neg(v_hs3), std.simd.f32x8.fma(c5, std.simd.f32x8.neg(v_hc1), std.simd.f32x8.fma(c3, std.simd.f32x8.neg(v_hs1), std.simd.f32x8.mul(c1, v_hc3))))
+    let od2 = std.simd.f32x8.fma(c7, v_hc3, std.simd.f32x8.fma(c5, v_hs1, std.simd.f32x8.fma(c3, std.simd.f32x8.neg(v_hc1), std.simd.f32x8.mul(c1, v_hs3))))
+    let od3 = std.simd.f32x8.fma(c7, std.simd.f32x8.neg(v_hc1), std.simd.f32x8.fma(c5, v_hc3, std.simd.f32x8.fma(c3, std.simd.f32x8.neg(v_hs3), std.simd.f32x8.mul(c1, v_hs1))))
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.add(ev0, od0), 0.0f32, 255.0f32), v_half)), mut out, 0u64)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.add(ev1, od1), 0.0f32, 255.0f32), v_half)), mut out, 8u64)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.add(ev2, od2), 0.0f32, 255.0f32), v_half)), mut out, 16u64)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.add(ev3, od3), 0.0f32, 255.0f32), v_half)), mut out, 24u64)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.sub(ev3, od3), 0.0f32, 255.0f32), v_half)), mut out, 32u64)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.sub(ev2, od2), 0.0f32, 255.0f32), v_half)), mut out, 40u64)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.sub(ev1, od1), 0.0f32, 255.0f32), v_half)), mut out, 48u64)
+    std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.add(std.simd.f32x8.clamp(std.simd.f32x8.sub(ev0, od0), 0.0f32, 255.0f32), v_half)), mut out, 56u64)
 }
 
 @inline
@@ -335,30 +330,44 @@ priv fn fdct_8x8_fast(pixels: [f32; 64]) -> [f32; 64] {
         tmp[base + 6u64] = m03 * DCT_F32_HS2 - m12 * DCT_F32_HC2
         tmp[base + 7u64] = d0 * DCT_F32_HS1 - d1 * DCT_F32_HS3 + d2 * DCT_F32_HC3 - d3 * DCT_F32_HC1
     }
-    // 1D FDCT on columns
+    // 1D FDCT on columns (8-wide AVX2 f32x8, contiguous row loads, zero transpose)
     let out: [f32; 64] = [0.0f32; 64]
-    for u in 0u64..8u64 {
-        let s0 = tmp[u] + tmp[56u64 + u]
-        let d0 = tmp[u] - tmp[56u64 + u]
-        let s1 = tmp[8u64 + u] + tmp[48u64 + u]
-        let d1 = tmp[8u64 + u] - tmp[48u64 + u]
-        let s2 = tmp[16u64 + u] + tmp[40u64 + u]
-        let d2 = tmp[16u64 + u] - tmp[40u64 + u]
-        let s3 = tmp[24u64 + u] + tmp[32u64 + u]
-        let d3 = tmp[24u64 + u] - tmp[32u64 + u]
-        let p03 = s0 + s3
-        let m03 = s0 - s3
-        let p12 = s1 + s2
-        let m12 = s1 - s2
-        out[u] = (p03 + p12) * DCT_F32_HA
-        out[8u64 + u] = d0 * DCT_F32_HC1 + d1 * DCT_F32_HC3 + d2 * DCT_F32_HS3 + d3 * DCT_F32_HS1
-        out[16u64 + u] = m03 * DCT_F32_HC2 + m12 * DCT_F32_HS2
-        out[24u64 + u] = d0 * DCT_F32_HC3 - d1 * DCT_F32_HS1 - d2 * DCT_F32_HC1 - d3 * DCT_F32_HS3
-        out[32u64 + u] = (p03 - p12) * DCT_F32_HA
-        out[40u64 + u] = d0 * DCT_F32_HS3 - d1 * DCT_F32_HC1 + d2 * DCT_F32_HS1 + d3 * DCT_F32_HC3
-        out[48u64 + u] = m03 * DCT_F32_HS2 - m12 * DCT_F32_HC2
-        out[56u64 + u] = d0 * DCT_F32_HS1 - d1 * DCT_F32_HS3 + d2 * DCT_F32_HC3 - d3 * DCT_F32_HC1
-    }
+    let t_s = tmp[0u64..64u64]
+    let r0 = std.simd.f32x8.load_slice(t_s, 0u64)
+    let r1 = std.simd.f32x8.load_slice(t_s, 8u64)
+    let r2 = std.simd.f32x8.load_slice(t_s, 16u64)
+    let r3 = std.simd.f32x8.load_slice(t_s, 24u64)
+    let r4 = std.simd.f32x8.load_slice(t_s, 32u64)
+    let r5 = std.simd.f32x8.load_slice(t_s, 40u64)
+    let r6 = std.simd.f32x8.load_slice(t_s, 48u64)
+    let r7 = std.simd.f32x8.load_slice(t_s, 56u64)
+    let s0 = std.simd.f32x8.add(r0, r7)
+    let d0 = std.simd.f32x8.sub(r0, r7)
+    let s1 = std.simd.f32x8.add(r1, r6)
+    let d1 = std.simd.f32x8.sub(r1, r6)
+    let s2 = std.simd.f32x8.add(r2, r5)
+    let d2 = std.simd.f32x8.sub(r2, r5)
+    let s3 = std.simd.f32x8.add(r3, r4)
+    let d3 = std.simd.f32x8.sub(r3, r4)
+    let p03 = std.simd.f32x8.add(s0, s3)
+    let m03 = std.simd.f32x8.sub(s0, s3)
+    let p12 = std.simd.f32x8.add(s1, s2)
+    let m12 = std.simd.f32x8.sub(s1, s2)
+    let v_ha = std.simd.f32x8.splat(DCT_F32_HA)
+    let v_hc1 = std.simd.f32x8.splat(DCT_F32_HC1)
+    let v_hc2 = std.simd.f32x8.splat(DCT_F32_HC2)
+    let v_hc3 = std.simd.f32x8.splat(DCT_F32_HC3)
+    let v_hs1 = std.simd.f32x8.splat(DCT_F32_HS1)
+    let v_hs2 = std.simd.f32x8.splat(DCT_F32_HS2)
+    let v_hs3 = std.simd.f32x8.splat(DCT_F32_HS3)
+    std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.add(p03, p12), v_ha), mut out, 0u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(d3, v_hs1, std.simd.f32x8.fma(d2, v_hs3, std.simd.f32x8.fma(d1, v_hc3, std.simd.f32x8.mul(d0, v_hc1)))), mut out, 8u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(m12, v_hs2, std.simd.f32x8.mul(m03, v_hc2)), mut out, 16u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(d3, std.simd.f32x8.neg(v_hs3), std.simd.f32x8.fma(d2, std.simd.f32x8.neg(v_hc1), std.simd.f32x8.fma(d1, std.simd.f32x8.neg(v_hs1), std.simd.f32x8.mul(d0, v_hc3)))), mut out, 24u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.sub(p03, p12), v_ha), mut out, 32u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(d3, v_hc3, std.simd.f32x8.fma(d2, v_hs1, std.simd.f32x8.fma(d1, std.simd.f32x8.neg(v_hc1), std.simd.f32x8.mul(d0, v_hs3)))), mut out, 40u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(m12, std.simd.f32x8.neg(v_hc2), std.simd.f32x8.mul(m03, v_hs2)), mut out, 48u64)
+    std.simd.f32x8.store_slice(std.simd.f32x8.fma(d3, std.simd.f32x8.neg(v_hc1), std.simd.f32x8.fma(d2, v_hc3, std.simd.f32x8.fma(d1, std.simd.f32x8.neg(v_hs3), std.simd.f32x8.mul(d0, v_hs1)))), mut out, 56u64)
     out
 }
 

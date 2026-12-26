@@ -93,10 +93,12 @@ pub fn native_pm_wwsjob_alloc_dma_tag(mut ls: [u8]) -> i32 {
 @overflow(wrap)
 pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     let ls = ctx.ls.items.slice_mut(0x1290u64, 0x12A0u64)
-    let raw0 = std.bytes.load_u32_le(ls, 0u64)
-    let raw1 = std.bytes.load_u32_le(ls, 4u64)
-    let raw2 = std.bytes.load_u32_le(ls, 8u64)
-    let raw3 = std.bytes.load_u32_le(ls, 12u64)
+    let lo = std.bytes.load_u64_le(ls, 0u64)
+    let hi = std.bytes.load_u64_le(ls, 8u64)
+    let raw0 = lo.to_u32()
+    let raw1 = (lo >> 32u64).to_u32()
+    let raw2 = hi.to_u32()
+    let raw3 = (hi >> 32u64).to_u32()
     let w0 = std.u32.swap_bytes(raw0)
     let w1 = std.u32.swap_bytes(raw1)
     let w2 = std.u32.swap_bytes(raw2)
@@ -119,33 +121,39 @@ pub fn pmwws_native_000028F0(mut ctx: ps3_cpu_state.SpuContext) -> bool {
     }
     let lz0 = std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
     let nw0 = w0 | (0x80000000u32 >> lz0)
-    std.bytes.store_u32_le_slice(mut ls, 0u64, std.u32.swap_bytes(nw0))
     let lz1: u32 = 32u32
     let nw1: u32 = 0xFFFFFFFFu32
     let eq1: u32 = 0xFFFFFFFFu32
+    let raw_nw1: u32 = 0xFFFFFFFFu32
     if raw1 != 0xFFFFFFFFu32 {
         lz1 = std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
         nw1 = w1 | (0x80000000u32 >> lz1)
+        raw_nw1 = std.u32.swap_bytes(nw1)
         eq1 = 0u32
-        std.bytes.store_u32_le_slice(mut ls, 4u64, std.u32.swap_bytes(nw1))
     }
+    std.bytes.store_u64_le_slice(mut ls, 0u64, std.u32.swap_bytes(nw0).to_u64() | (raw_nw1.to_u64() << 32u64))
     let lz2: u32 = 32u32
     let nw2: u32 = 0xFFFFFFFFu32
     let eq2: u32 = 0xFFFFFFFFu32
-    if raw2 != 0xFFFFFFFFu32 {
-        lz2 = std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
-        nw2 = w2 | (0x80000000u32 >> lz2)
-        eq2 = 0u32
-        std.bytes.store_u32_le_slice(mut ls, 8u64, std.u32.swap_bytes(nw2))
-    }
     let lz3: u32 = 32u32
     let nw3: u32 = 0xFFFFFFFFu32
     let eq3: u32 = 0xFFFFFFFFu32
-    if raw3 != 0xFFFFFFFFu32 {
-        lz3 = std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
-        nw3 = w3 | (0x80000000u32 >> lz3)
-        eq3 = 0u32
-        std.bytes.store_u32_le_slice(mut ls, 12u64, std.u32.swap_bytes(nw3))
+    if hi != 0xFFFFFFFFFFFFFFFFu64 {
+        let raw_nw2: u32 = 0xFFFFFFFFu32
+        if raw2 != 0xFFFFFFFFu32 {
+            lz2 = std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
+            nw2 = w2 | (0x80000000u32 >> lz2)
+            raw_nw2 = std.u32.swap_bytes(nw2)
+            eq2 = 0u32
+        }
+        let raw_nw3: u32 = 0xFFFFFFFFu32
+        if raw3 != 0xFFFFFFFFu32 {
+            lz3 = std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
+            nw3 = w3 | (0x80000000u32 >> lz3)
+            raw_nw3 = std.u32.swap_bytes(nw3)
+            eq3 = 0u32
+        }
+        std.bytes.store_u64_le_slice(mut ls, 8u64, raw_nw2.to_u64() | (raw_nw3.to_u64() << 32u64))
     }
     ctx.gpr[3] = ps3_core.U128 {
         w0: 31u32 - lz0,

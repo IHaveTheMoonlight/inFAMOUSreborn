@@ -255,16 +255,26 @@ priv fn atrac_iqmf_run(
     mut delay_buf: [f32],
     qmf_win: [f32; 48],
 ) {
+    // Hoist the 48-tap symmetric window into 6 AVX2 f32x8 vectors once per block.
+    // Note: each pair (even, odd) sums 24 taps cleanly using 3x f32x8 FMAs.
+    let qw = qmf_win[0u64..48u64]
+    let w0 = std.simd.f32x8.load_slice(qw, 0u64)
+    let w1 = std.simd.f32x8.load_slice(qw, 8u64)
+    let w2 = std.simd.f32x8.load_slice(qw, 16u64)
+    let w3 = std.simd.f32x8.load_slice(qw, 24u64)
+    let w4 = std.simd.f32x8.load_slice(qw, 32u64)
+    let w5 = std.simd.f32x8.load_slice(qw, 40u64)
     let p_off: u64 = 0u64
     for j in 0u64..n_in {
-        let s1: f32 = 0.0f32
-        let s2: f32 = 0.0f32
-        let k: u64 = 0u64
-        while k < 48u64 {
-            s1 = s1 + temp[p_off + k] * qmf_win[k]
-            s2 = s2 + temp[p_off + k + 1u64] * qmf_win[k + 1u64]
-            k = k + 2u64
-        }
+        let p0 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(temp, p_off), w0)
+        p0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(temp, p_off + 8u64), w1, p0)
+        p0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(temp, p_off + 16u64), w2, p0)
+        p0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(temp, p_off + 24u64), w3, p0)
+        p0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(temp, p_off + 32u64), w4, p0)
+        p0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(temp, p_off + 40u64), w5, p0)
+        let a = std.simd.f32x8.to_array(p0)
+        let s1 = ((a[0] + a[2]) + (a[4] + a[6]))
+        let s2 = ((a[1] + a[3]) + (a[5] + a[7]))
         out[j * 2u64] = s2
         out[j * 2u64 + 1u64] = s1
         p_off = p_off + 2u64

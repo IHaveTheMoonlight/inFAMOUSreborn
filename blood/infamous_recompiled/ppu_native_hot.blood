@@ -851,6 +851,93 @@ pub fn native_ppu_004BCB70_fill_u32(
     val_ea: u32,
 ) {
     if count <= 0i32 { return }
+    let ci0 = (vec_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+    let off0 = (vec_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let ci_v = (val_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+    let off_v = (val_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let s0 = vm.page_dir[ci0]
+    let sv = vm.page_dir[ci_v]
+    if s0 >= 0i32 && sv >= 0i32 && off0 <= ps3_vm.VM_CHUNK_SIZE - 8u64 && off_v <= ps3_vm.VM_CHUNK_SIZE - 4u64 {
+        let c0 = vm.chunks[s0.to_u64()].view_of()
+        let data_ea = std.bytes.load_u32_be(c0, off0)
+        let len = std.bytes.load_u32_be(c0, off0 + 4u64)
+        let val = if sv == s0 {
+            std.bytes.load_u32_be(c0, off_v)
+        } else {
+            std.bytes.load_u32_be(vm.chunks[sv.to_u64()].view_of(), off_v)
+        }
+        let n = count.to_u64()
+        let nbytes = n << 2u64
+        let cur = data_ea + (len << 2u32)
+        let ci_d = (cur >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+        let off_d = (cur & ps3_vm.VM_CHUNK_MASK).to_u64()
+        let sd = vm.page_dir[ci_d]
+        if sd >= 0i32 && nbytes <= ps3_vm.VM_CHUNK_SIZE - off_d {
+            let be_val = std.u32.swap_bytes(val)
+            let pat8 = std.simd.u32x8.splat(be_val)
+            let new_len_be = std.u32.swap_bytes(len + count.to_u32())
+            if sd == s0 {
+                let cm = vm.chunks[s0.to_u64()].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+                let i = off_d
+                let end = off_d + nbytes
+                while i + 64u64 <= end {
+                    std.simd.u32x8.store(pat8, mut cm, i)
+                    std.simd.u32x8.store(pat8, mut cm, i + 32u64)
+                    i += 64u64
+                }
+                while i + 32u64 <= end {
+                    std.simd.u32x8.store(pat8, mut cm, i)
+                    i += 32u64
+                }
+                while i + 16u64 <= end {
+                    std.simd.u32x4.store(std.simd.u32x4.splat(be_val), mut cm, i)
+                    i += 16u64
+                }
+                while i < end {
+                    std.bytes.store_u32_le_slice(mut cm, i, be_val)
+                    i += 4u64
+                }
+                std.bytes.store_u32_le_slice(mut cm, off0 + 4u64, new_len_be)
+            } else {
+                let dst = vm.chunks[sd.to_u64()].items.slice_mut(off_d, off_d + nbytes)
+                let i: u64 = 0u64
+                while i + 64u64 <= nbytes {
+                    std.simd.u32x8.store(pat8, mut dst, i)
+                    std.simd.u32x8.store(pat8, mut dst, i + 32u64)
+                    i += 64u64
+                }
+                while i + 32u64 <= nbytes {
+                    std.simd.u32x8.store(pat8, mut dst, i)
+                    i += 32u64
+                }
+                while i + 16u64 <= nbytes {
+                    std.simd.u32x4.store(std.simd.u32x4.splat(be_val), mut dst, i)
+                    i += 16u64
+                }
+                while i < nbytes {
+                    std.bytes.store_u32_le_slice(mut dst, i, be_val)
+                    i += 4u64
+                }
+                let hdr_m = vm.chunks[s0.to_u64()].items.slice_mut(off0 + 4u64, off0 + 8u64)
+                std.bytes.store_u32_le_slice(mut hdr_m, 0u64, new_len_be)
+            }
+            if vm.reservation_valid {
+                let res_line = vm.reservation_addr
+                let d_first = cur & 0xFFFFFF80u32
+                let d_last = (cur + (nbytes - 1u64).to_u32()) & 0xFFFFFF80u32
+                let h_line = (vec_ea + 4u32) & 0xFFFFFF80u32
+                let d_hit = if d_first <= d_last { res_line >= d_first && res_line <= d_last } else { res_line >= d_first || res_line <= d_last }
+                if d_hit || res_line == h_line {
+                    vm.reservation_valid = false
+                    vm.reservation_epoch = vm.reservation_epoch + 1u64
+                }
+            }
+            return
+        }
+        vm.fill_u32_be(cur, val, n)
+        vm.write_u32(vec_ea + 4u32, len + count.to_u32())
+        return
+    }
     let data_ea = vm.read_u32(vec_ea)
     let len = vm.read_u32(vec_ea + 4u32)
     let val = vm.read_u32(val_ea)

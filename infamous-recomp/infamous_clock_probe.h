@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -7,6 +8,23 @@
 #include <mutex>
 #include <thread>
 #include "../ps3recomp/runtime/ppu/ppu_store_observer.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define ICP_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define ICP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define icp_bswap32(x)  __builtin_bswap32(x)
+#elif defined(_MSC_VER)
+#  include <stdlib.h>
+#  define ICP_LIKELY(x)   (x)
+#  define ICP_UNLIKELY(x) (x)
+#  define icp_bswap32(x)  _byteswap_ulong(x)
+#else
+#  define ICP_LIKELY(x)   (x)
+#  define ICP_UNLIKELY(x) (x)
+static inline uint32_t icp_bswap32(uint32_t x) {
+    return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24);
+}
+#endif
 // v150: F7 cap toggle + high-resolution waitable timer for jitter-free frame pacing under Wine/Windows
 // (declared by hand: no <windows.h> in this header because stubs.cpp includes it).
 #ifdef _WIN32
@@ -68,6 +86,10 @@ static Change changes[16];
 static std::mutex lock;
 static uint32_t word(uint32_t addr)
 {
+    if (ICP_LIKELY((addr & 3u) == 0u)) {
+        const volatile uint32_t* p = reinterpret_cast<const volatile uint32_t*>(vm_base + addr);
+        return icp_bswap32(*p);
+    }
     const volatile uint8_t* p = vm_base + addr;
     return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
 }
@@ -80,10 +102,11 @@ static bool stopped(uint32_t bits)
 }
 static void observe(uint32_t addr, uint32_t value, uint32_t lr)
 {
-    if (addr < base + 0x34 || addr >= base + 0x74 || (addr & 3)) return;
+    const uint32_t off = addr - (base + 0x34u);
+    if (ICP_LIKELY(off >= 0x40u || (off & 3u))) return;
     uint32_t old = word(addr);
     if (old == value) return;
-    unsigned channel = (addr - base - 0x34) / 4;
+    unsigned channel = off >> 2;
     double now = elapsed();
     { std::lock_guard<std::mutex> guard(lock); changes[channel] = {value, lr, now, true}; }
     if (stopped(old) != stopped(value))
@@ -125,16 +148,21 @@ static unsigned cap_frames = 0, cap_slept_frames = 0, cap_work_n = 0;
 static double cap_slept_ms = 0, cap_work_sum_ms = 0;
 static float cap_work_samples[1024];
 static bool sim_on = false;
+static bool cap_on = false;
 static bool cap_key = false, cap_active = true;   // v150: INFAMOUS_FPS_CAP_KEY=1 -> F7 toggles the cap live
 static bool cap_env_forced = false;               // explicit INFAMOUS_FPS_CAP=<fps> overrides settings.ini UI_FPS_CAP=0
 static int cap_ui_seen = -3;
-static void cap_sort_floats(float* a, unsigned n)
+static void cap_select_p50_p95(float* a, unsigned n, float* p50_out, float* p95_out)
 {
-    for (unsigned i = 1; i < n; ++i) {
-        float v = a[i];
-        unsigned j = i;
-        while (j > 0 && a[j - 1] > v) { a[j] = a[j - 1]; --j; }
-        a[j] = v;
+    const unsigned i50 = n / 2;
+    const unsigned i95 = (n * 95) / 100;
+    std::nth_element(a, a + i95, a + n);
+    *p95_out = a[i95];
+    if (i50 < i95) {
+        std::nth_element(a, a + i50, a + i95);
+        *p50_out = a[i50];
+    } else {
+        *p50_out = a[i50];
     }
 }
 static void cap_pace_inner()
@@ -207,10 +235,11 @@ paced:
         const double budget_ms = 1000.0 / cap_hz;
         const unsigned sn = cap_work_n < 1024 ? cap_work_n : 1024;
         if (cap_work_n > 0 && sn > 0) {
-            cap_sort_floats(cap_work_samples, sn);
+            float fp50 = 0.0f, fp95 = 0.0f;
+            cap_select_p50_p95(cap_work_samples, sn, &fp50, &fp95);
             const double w_mean = cap_work_sum_ms / (double)cap_work_n;
-            const double w_p50  = (double)cap_work_samples[sn / 2];
-            const double w_p95  = (double)cap_work_samples[(sn * 95) / 100];
+            const double w_p50  = (double)fp50;
+            const double w_p95  = (double)fp95;
             const double ext_mean = w_mean > 0.01 ? (1000.0 / w_mean) : 0.0;
             const double ext_p50  = w_p50  > 0.01 ? (1000.0 / w_p50)  : 0.0;
             const double headroom = budget_ms > 0.0 ? (100.0 * (budget_ms - w_mean) / budget_ms) : 0.0;
@@ -268,8 +297,8 @@ static void init()
 }
 static void begin()
 {
-    if (on < 0) init();
-    if (!on) return;
+    if (ICP_UNLIKELY(on < 0)) init();
+    if (ICP_LIKELY(!on)) return;
     const Clock::time_point now = Clock::now();
     if (win == Clock::time_point{}) win = now;
     if (last_end != Clock::time_point{}) {
@@ -296,7 +325,7 @@ static void begin()
         win = now; st_sum = st_ms = 0; st_n = st_lo = st_hi = st_act = 0;
     }
 }
-static void end() { if (on > 0) last_end = Clock::now(); }
+static void end() { if (ICP_UNLIKELY(on > 0)) last_end = Clock::now(); }
 }
 static void cap_pace()
 {
@@ -306,8 +335,8 @@ static void cap_pace()
 }
 static void observe_all(uint32_t addr, uint32_t value, uint32_t lr)
 {
-    if (addr == base && cap_period.count() > 0) cap_pace();
-    if (sim_on) observe(addr, value, lr);
+    if (ICP_LIKELY(addr == base && cap_on)) cap_pace();
+    if (ICP_UNLIKELY(sim_on)) observe(addr, value, lr);
 }
 static void mark_line(uint32_t a)
 {
@@ -334,6 +363,7 @@ static void init()
     start = Clock::now();
     if (cap_fps >= 5.0 && cap_fps <= 1000.0) {
         cap_period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / cap_fps));
+        cap_on = (cap_period.count() > 0);
         mark_line(base);   // the raw-dt store must leave the inline fast path to reach the observer
         s_coh_armed = 1;
         g_ppu_store_observer = {base, 0x74, observe_all};

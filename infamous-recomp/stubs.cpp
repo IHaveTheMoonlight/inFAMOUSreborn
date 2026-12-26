@@ -17,6 +17,30 @@
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define STUBS_LIKELY(x)    __builtin_expect(!!(x), 1)
+#  define STUBS_UNLIKELY(x)  __builtin_expect(!!(x), 0)
+#  define stubs_bswap32(x)   __builtin_bswap32(x)
+#  define stubs_ctz32(x)     ((unsigned)__builtin_ctz(x))
+#  define stubs_popcnt32(x)  __builtin_popcount(x)
+#elif defined(_MSC_VER)
+#  include <intrin.h>
+#  define STUBS_LIKELY(x)    (x)
+#  define STUBS_UNLIKELY(x)  (x)
+#  define stubs_bswap32(x)   _byteswap_ulong(x)
+static inline unsigned stubs_ctz32(uint32_t x) { unsigned long i = 0; _BitScanForward(&i, x); return (unsigned)i; }
+static inline int stubs_popcnt32(uint32_t x) { return (int)__popcnt(x); }
+#else
+#  define STUBS_LIKELY(x)    (x)
+#  define STUBS_UNLIKELY(x)  (x)
+static inline uint32_t stubs_bswap32(uint32_t x) { return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24); }
+static inline unsigned stubs_ctz32(uint32_t x) { unsigned n = 0; while (!(x & 1u)) { x >>= 1; n++; } return n; }
+static inline int stubs_popcnt32(uint32_t x) { int n = 0; while (x) { x &= x - 1u; n++; } return n; }
+#endif
 
 #include "ppu_recomp.h"
 /* v237B ADAPT_LOD: adaptive draw-distance factor (infamous_clock_probe.h writes it, lodx_v231.h reads it; 1 = off) */
@@ -293,14 +317,39 @@ static void pm_thread()
             uint8_t* rb = (uint8_t*)m.base; uint8_t* re = rb + m.size; if (re > hi) re = hi;
             const bool rd = m.state == 0x1000 && !(m.prot & 0x101) && m.prot;
             if (rd) {
-                for (uint8_t* q = (rb < p ? p : rb); q + 32 < re; q += 4) {
-                    if (!script_done && q[0] == 0x01 && !std::memcmp(q, PM_ANCHOR_B, 16)) {
-                        const uint32_t ea = (uint32_t)(q - vm_base);
-                        if (pm_match(ea, PM_ANCHOR_W, 9)) { A = ea; script_done = pm_patch_script(ea); }
+                uint8_t* start = (rb < p ? p : rb);
+                if (!script_done) {
+                    uint32_t anchor_w0 = 0;
+                    std::memcpy(&anchor_w0, PM_ANCHOR_B, 4);
+                    uint8_t* q = start;
+#if defined(__AVX2__)
+                    const __m256i v_pat = _mm256_set1_epi32((int)anchor_w0);
+                    for (; q + 60 < re; q += 32) {
+                        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q));
+                        uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi32(v, v_pat));
+                        while (mask) {
+                            const unsigned bit = stubs_ctz32(mask);
+                            uint8_t* cand = q + bit;
+                            if (std::memcmp(cand, PM_ANCHOR_B, 16) == 0) {
+                                const uint32_t ea = (uint32_t)(cand - vm_base);
+                                if (pm_match(ea, PM_ANCHOR_W, 9)) { A = ea; script_done = pm_patch_script(ea); break; }
+                            }
+                            mask &= ~(0xFu << bit);
+                        }
+                        if (script_done) break;
+                    }
+#endif
+                    for (; !script_done && q + 32 < re; q += 4) {
+                        uint32_t w0;
+                        std::memcpy(&w0, q, 4);
+                        if (w0 == anchor_w0 && !std::memcmp(q, PM_ANCHOR_B, 16)) {
+                            const uint32_t ea = (uint32_t)(q - vm_base);
+                            if (pm_match(ea, PM_ANCHOR_W, 9)) { A = ea; script_done = pm_patch_script(ea); }
+                        }
                     }
                 }
                 if (!(lq && ls)) {
-                    uint8_t* q = (rb < p ? p : rb);
+                    uint8_t* q = start;
                     uint8_t* lim = (re > q + 96) ? (re - 96) : q;
                     while (q < lim && !(lq && ls)) {
                         uint8_t* hit = (uint8_t*)std::memchr(q, 'u', (size_t)(lim - q));
@@ -473,24 +522,29 @@ void infamous_movie_pool_wait(uint32_t player)
 extern "C" void inf_cell_probe(uint32_t g, int32_t idx, int ready)
 {
     static int on = -1;
-    if (on < 0) { const char* e = std::getenv("CELL_PROBE"); on = (e && *e == '0') ? 0 : 1; }
-    if (!on || idx < 0 || idx >= 128) return;
+    if (STUBS_UNLIKELY(on < 0)) { const char* e = std::getenv("CELL_PROBE"); on = (e && *e == '0') ? 0 : 1; }
+    if (STUBS_UNLIKELY(!on || idx < 0 || idx >= 128)) return;
     using C = std::chrono::steady_clock;
-    static C::time_point win0 = C::now(), first[128]; static bool waiting[128];
+    static bool win0_init = false;
+    static C::time_point win0{}, first[128]; static bool waiting[128];
     static unsigned long q = 0, nr = 0, done = 0; static double sum_ms = 0, max_ms = 0; static uint32_t last_g = 0;
-    const C::time_point now = C::now();
     q++; last_g = g;
-    if (!ready) { nr++; if (!waiting[idx]) { waiting[idx] = true; first[idx] = now; } }
+    if (!ready) nr++;
+    const bool transition = (!ready && !waiting[idx]) || (ready && waiting[idx]);
+    if (STUBS_LIKELY(!transition && win0_init && (q & 255u) != 0u)) return;
+    const C::time_point now = C::now();
+    if (STUBS_UNLIKELY(!win0_init)) { win0 = now; win0_init = true; }
+    if (!ready) { if (!waiting[idx]) { waiting[idx] = true; first[idx] = now; } }
     else if (waiting[idx]) {
         waiting[idx] = false; done++;
         const double ms = std::chrono::duration<double, std::milli>(now - first[idx]).count();
         sum_ms += ms; if (ms > max_ms) max_ms = ms;
     }
-    if (now - win0 >= std::chrono::seconds(10)) {
+    if (STUBS_UNLIKELY(now - win0 >= std::chrono::seconds(10))) {
         int nw = 0; double oldest = 0;
         for (int i = 0; i < 128; i++) if (waiting[i]) { nw++; double ms = std::chrono::duration<double, std::milli>(now - first[i]).count(); if (ms > oldest) oldest = ms; }
         int bits = 0;
-        if (last_g) for (int w = 0; w < 4; w++) { uint32_t v = vm_read32(last_g + 4u * w); while (v) { bits += v & 1u; v >>= 1; } }
+        if (last_g) for (int w = 0; w < 4; w++) { bits += stubs_popcnt32(vm_read32(last_g + 4u * w)); }
         std::fprintf(stderr, "[CELL] v151 10s: %lu ready-queries (%lu not ready); %lu cells became ready, wait mean %.0f ms max %.0f ms; %d still waiting (oldest %.0f ms); %d ready bits\n",
                      q, nr, done, done ? sum_ms / done : 0.0, max_ms, nw, oldest, bits);
         win0 = now; q = nr = done = 0; sum_ms = max_ms = 0;
@@ -520,26 +574,118 @@ static unsigned s_al_last_frame = 0;
  * floats, or a 4x4 matrix column (stride 16) -- within 2 cm; a match marks it as the player and it is never skipped.
  * ANIM_LOD_PLAYER_POS=0 disables the guard (old behaviour). */
 static uint32_t s_al_player = 0; static uint16_t s_al_player_sz = 0; static unsigned s_al_player_off = 0;
-static uint32_t s_al_unnoted[256]; static int s_al_nun = 0; static uint32_t s_al_player_unnoted = 0;   /* v219c */
+static uint32_t s_al_unnoted[256]; static uint32_t s_al_unnoted_set[512]; static int s_al_nun = 0; static uint32_t s_al_player_unnoted = 0;   /* v219c */
+static int s_al_env = -1, s_al_max = 0x30, s_al_all = 0, s_al_dump = 0, s_al_player_pos_on = 1;
+static void al_init_cfg(void)
+{
+    const char* e = std::getenv("ANIM_LOD");
+    s_al_env = (e && *e == '1') ? 1 : 0;
+    e = std::getenv("ANIM_LOD_MAX");
+    s_al_max = e ? (int)std::strtol(e, 0, 0) : 0x30;
+    e = std::getenv("ANIM_LOD_ALL");
+    s_al_all = (e && *e == '1') ? 1 : 0;
+    e = std::getenv("ANIMLOD_DUMP");
+    s_al_dump = (e && *e == '1') ? 1 : 0;
+    e = std::getenv("ANIM_LOD_PLAYER_POS");
+    s_al_player_pos_on = (e && *e == '0') ? 0 : 1;
+    std::fprintf(stderr, "[ANIMLOD] v216 animation LOD: %s (ANIM_LOD=1 always, ABX 0x800000 in-run A/B), small jobs <= 0x%X units\n",
+                 s_al_env ? "ON" : "A/B bit only", s_al_max);
+}
+static inline float al_be_f32(const uint8_t* p)
+{
+    uint32_t u; std::memcpy(&u, p, 4); u = stubs_bswap32(u);
+    float f; std::memcpy(&f, &u, 4); return f;
+}
 static float al_f(uint32_t a) { uint32_t u = vm_read32(a); float f; std::memcpy(&f, &u, 4); return f; }
+static bool al_scan_range(const uint8_t* mem, uint32_t bytes, uint32_t lo, uint32_t span, uint32_t* off_out)
+{
+    uint32_t o = 0;
+#if defined(__AVX2__)
+    const __m256i v_bswap = _mm256_setr_epi8(
+        3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+        3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    const __m256i v_lo = _mm256_set1_epi32((int)lo);
+    const __m256i v_sign = _mm256_set1_epi32((int)0x80000000u);
+    const __m256i v_span_s = _mm256_set1_epi32((int)(span ^ 0x80000000u));
+    for (; o + 32u <= bytes; o += 32u) {
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mem + o));
+        const __m256i val = _mm256_shuffle_epi8(raw, v_bswap);
+        const __m256i diff_s = _mm256_xor_si256(_mm256_sub_epi32(val, v_lo), v_sign);
+        const uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi32(v_span_s, diff_s));
+        if (STUBS_UNLIKELY(mask != 0u)) {
+            *off_out = o + stubs_ctz32(mask);
+            return true;
+        }
+    }
+#endif
+    for (; o + 4u <= bytes; o += 4u) {
+        uint32_t w; std::memcpy(&w, mem + o, 4); w = stubs_bswap32(w);
+        if (STUBS_UNLIKELY((uint32_t)(w - lo) < span)) { *off_out = o; return true; }
+    }
+    return false;
+}
 static bool al_is_player(uint32_t obj, unsigned* off_out)
 {
-    static int on = -1; if (on < 0) { const char* e = std::getenv("ANIM_LOD_PLAYER_POS"); on = (e && *e == '0') ? 0 : 1; }
-    if (!on) return false;
+    if (STUBS_UNLIKELY(s_al_env < 0)) al_init_cfg();
+    if (!s_al_player_pos_on) return false;
     const float px = al_f(0x00915430u), py = al_f(0x00915434u), pz = al_f(0x00915438u);
     if (!(px == px) || (px == 0.0f && py == 0.0f)) return false;
     /* v219b: the word after the position (0x00915444, written by guest fn 0x0049A9C0) is Cole's ENTITY pointer
      * (found with PPU_WWATCH=00915430). His anim object is the one the entity points into, or that points into it. */
     const uint32_t ent = vm_read32(0x00915444u);
+    const bool obj_fast = vm_base && obj >= 0x10000u && obj < 0xBFFFE000u && !(obj & 3u);
     if (ent >= 0x10000u && ent < 0xF0000000u) {
-        for (uint32_t o = 0; o < 0x3000u; o += 4) {
-            const uint32_t w = vm_read32(ent + o);
-            if (w >= obj && w < obj + 0x800u) { *off_out = 0x40000000u | o; return true; }
+        const bool ent_fast = vm_base && ent < 0xBFFFC000u && !(ent & 3u);
+        if (ent_fast) {
+            uint32_t o = 0;
+            if (al_scan_range(vm_base + ent, 0x3000u, obj, 0x800u, &o)) { *off_out = 0x40000000u | o; return true; }
+        } else {
+            for (uint32_t o = 0; o < 0x3000u; o += 4) {
+                const uint32_t w = vm_read32(ent + o);
+                if ((uint32_t)(w - obj) < 0x800u) { *off_out = 0x40000000u | o; return true; }
+            }
         }
-        for (uint32_t o = 0; o < 0x800u; o += 4) {
-            const uint32_t w = vm_read32(obj + o);
-            if (w >= ent && w < ent + 0x3000u) { *off_out = 0x20000000u | o; return true; }
+        if (obj_fast) {
+            uint32_t o = 0;
+            if (al_scan_range(vm_base + obj, 0x800u, ent, 0x3000u, &o)) { *off_out = 0x20000000u | o; return true; }
+        } else {
+            for (uint32_t o = 0; o < 0x800u; o += 4) {
+                const uint32_t w = vm_read32(obj + o);
+                if ((uint32_t)(w - ent) < 0x3000u) { *off_out = 0x20000000u | o; return true; }
+            }
         }
+    }
+    if (obj_fast) {
+        const uint8_t* mem = vm_base + obj;
+        uint32_t o = 0;
+#if defined(__AVX2__)
+        const __m256i v_bswap = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256 v_px = _mm256_set1_ps(px);
+        const __m256 v_abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        const __m256 v_two = _mm256_set1_ps(2.0f);
+        for (; o + 32u <= 0xC00u; o += 32u) {
+            const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mem + o));
+            const __m256 vx = _mm256_castsi256_ps(_mm256_shuffle_epi8(raw, v_bswap));
+            const __m256 diff = _mm256_and_ps(_mm256_sub_ps(vx, v_px), v_abs);
+            uint32_t mask = (uint32_t)_mm256_movemask_ps(_mm256_cmp_ps(diff, v_two, _CMP_LE_OQ));
+            while (STUBS_UNLIKELY(mask != 0u)) {
+                const unsigned lane = stubs_ctz32(mask);
+                const uint32_t co = o + lane * 4u;
+                if (std::fabs(al_be_f32(mem + co + 4) - py) <= 2.0f && std::fabs(al_be_f32(mem + co + 8) - pz) <= 2.0f) { *off_out = co; return true; }
+                if (std::fabs(al_be_f32(mem + co + 16) - py) <= 2.0f && std::fabs(al_be_f32(mem + co + 32) - pz) <= 2.0f) { *off_out = co | 0x80000000u; return true; }
+                mask &= mask - 1u;
+            }
+        }
+#endif
+        for (; o < 0xC00u; o += 4) {
+            const float x = al_be_f32(mem + o);
+            if (!(std::fabs(x - px) <= 2.0f)) continue;
+            if (std::fabs(al_be_f32(mem + o + 4) - py) <= 2.0f && std::fabs(al_be_f32(mem + o + 8) - pz) <= 2.0f) { *off_out = o; return true; }
+            if (std::fabs(al_be_f32(mem + o + 16) - py) <= 2.0f && std::fabs(al_be_f32(mem + o + 32) - pz) <= 2.0f) { *off_out = o | 0x80000000u; return true; }
+        }
+        return false;
     }
     for (uint32_t o = 0; o < 0xC00u; o += 4) {
         const float x = al_f(obj + o);
@@ -549,10 +695,21 @@ static bool al_is_player(uint32_t obj, unsigned* off_out)
     }
     return false;
 }
-static int al_max(void) { static int v = -1; if (v < 0) { const char* e = std::getenv("ANIM_LOD_MAX"); v = e ? (int)std::strtol(e, 0, 0) : 0x30; } return v; }
-static int al_env(void) { static int v = -1; if (v < 0) { const char* e = std::getenv("ANIM_LOD"); v = (e && *e == '1') ? 1 : 0;
-    std::fprintf(stderr, "[ANIMLOD] v216 animation LOD: %s (ANIM_LOD=1 always, ABX 0x800000 in-run A/B), small jobs <= 0x%X units\n", v ? "ON" : "A/B bit only", al_max()); } return v; }
-static bool al_enabled(void) { return al_env() || (g_abx & 0x800000); }
+static inline bool al_unnoted_insert_if_new(uint32_t obj)
+{
+    uint32_t h = (obj * 2654435761u) >> 23;
+    for (;;) {
+        const uint32_t k = s_al_unnoted_set[h];
+        if (k == obj) return false;
+        if (!k) { s_al_unnoted_set[h] = obj; return true; }
+        h = (h + 1u) & 511u;
+    }
+}
+static inline bool al_enabled(void)
+{
+    if (STUBS_UNLIKELY(s_al_env < 0)) al_init_cfg();
+    return s_al_env || (g_abx & 0x800000);
+}
 static AlEnt* al_find(uint32_t obj, bool add)
 {
     uint32_t h = (obj * 2654435761u) >> 19;
@@ -571,15 +728,14 @@ static void al_report(unsigned frame)
     for (int i = 0; i < 16; i++) { tot += s_al_kick[i]; if (s_al_kick[i]) o += std::snprintf(line + o, sizeof line - o, " 0x%02X:%.1f", i * 16, s_al_kick[i] / nf); }
     std::fprintf(stderr, "[ANIMLOD] per frame: %.1f anim jobs kicked (size class:count%s), %.1f skipped by LOD (abx 0x%X) | player obj 0x%08X class 0x%X | unrecorded objs %d (Cole 0x%08X)\n",
                  tot / nf, line, s_al_skip / nf, (unsigned)g_abx, s_al_player, (unsigned)s_al_player_sz, s_al_nun, s_al_player_unnoted);
-    { static int dump = -1; if (dump < 0) { const char* e = std::getenv("ANIMLOD_DUMP"); dump = (e && *e == '1') ? 1 : 0; }
-      if (dump && !s_al_player_unnoted) for (int i = 0; i < s_al_nun; i++) { unsigned off = 0;   /* v219c re-check */
+    if (s_al_dump && !s_al_player_unnoted) for (int i = 0; i < s_al_nun; i++) { unsigned off = 0;   /* v219c re-check */
           if (al_is_player(s_al_unnoted[i], &off)) { s_al_player_unnoted = s_al_unnoted[i];
               std::fprintf(stderr, "[ANIMLOD] v219c COLE = unrecorded anim object 0x%08X (match 0x%X) -> never skipped by the size LOD\n", s_al_unnoted[i], off); break; } }
-      if (dump) {   /* v219: every anim object (address:size class) -- to locate Cole's (compare with MEMCMD find3) */
+    if (s_al_dump) {   /* v219: every anim object (address:size class) -- to locate Cole's (compare with MEMCMD find3) */
           char b[2048]; int k = 0, n = 0; b[0] = 0;
           for (int i = 0; i < 8192 && k < (int)sizeof b - 24; i++) if (s_al[i].obj) { n++;
               k += std::snprintf(b + k, sizeof b - k, " %08X:%X%s", s_al[i].obj, s_al[i].sz, s_al[i].player ? "P" : ""); }
-          std::fprintf(stderr, "[ANIMLOD] objs (%d):%s\n", n, b); } }
+          std::fprintf(stderr, "[ANIMLOD] objs (%d):%s\n", n, b); }
     for (int i = 0; i < 16; i++) s_al_kick[i] = 0;
     s_al_skip = 0; s_al_frames0 = frame;
 }
@@ -591,7 +747,7 @@ extern "C" void infamous_anim_lod_note(ppu_context* ctx)
      * besides hashing every animation job, it periodically scans several KB
      * of guest memory per object to identify the player. The live ABX bit can
      * still enable the experiment without restarting. */
-    if (!al_enabled()) return;
+    if (STUBS_LIKELY(!al_enabled())) return;
     const uint32_t jo = (uint32_t)ctx->gpr[3];
     if (jo < 0x10000u || jo >= 0xF0000000u) return;
     { static int n = 12; if (n < 12) { n++;   /* v216b (off since v218): what the AddJob wrapper really gets (first calls) */
@@ -624,26 +780,25 @@ extern "C" void infamous_anim_lod_note(ppu_context* ctx)
 extern "C" int infamous_trainer_anim_hook(uint32_t anim_obj);
 extern "C" int infamous_anim_lod_skip(ppu_context* ctx)
 {
-    if (infamous_trainer_anim_hook((uint32_t)ctx->gpr[3])) return 1;
-    if (!al_enabled()) return 0;
+    if (STUBS_UNLIKELY(infamous_trainer_anim_hook((uint32_t)ctx->gpr[3]))) return 1;
+    if (STUBS_LIKELY(!al_enabled())) return 0;
     const unsigned frame = ppu_boot_frames_presented();
-    if (frame != s_al_last_frame) { s_al_last_frame = frame; al_report(frame); }
+    if (STUBS_UNLIKELY(frame != s_al_last_frame)) { s_al_last_frame = frame; al_report(frame); }
     const uint32_t obj = (uint32_t)ctx->gpr[3];
-    if (obj < 0x10000u || obj >= 0xF0000000u) return 0;
+    if (STUBS_UNLIKELY(obj < 0x10000u || obj >= 0xF0000000u)) return 0;
     if (vm_read8(obj + 0x694)) return 0;                  /* a job is in flight: let the game poll it */
     const AlEnt* e = al_find(obj, false);
     if (!e) {   /* v219c: objects the skip hook sees that the size table never recorded (other kick paths) -- never
                  * skipped in MAX mode; logged once each and checked for Cole (ANIMLOD_DUMP=1) */
-        bool known = false; for (int i = 0; i < s_al_nun; i++) if (s_al_unnoted[i] == obj) { known = true; break; }
-        if (!known && s_al_nun < 256) { s_al_unnoted[s_al_nun++] = obj;
-            static int dump = -1; if (dump < 0) { const char* d = std::getenv("ANIMLOD_DUMP"); dump = (d && *d == '1') ? 1 : 0; }
-            if (dump) { unsigned off = 0; const bool pl = al_is_player(obj, &off); if (pl) s_al_player_unnoted = obj;
+        if (s_al_nun < 256 && al_unnoted_insert_if_new(obj)) {
+            s_al_unnoted[s_al_nun++] = obj;
+            if (s_al_dump) { unsigned off = 0; const bool pl = al_is_player(obj, &off); if (pl) s_al_player_unnoted = obj;
                 std::fprintf(stderr, "[ANIMLOD] v219c unrecorded anim object 0x%08X (never skipped unless ANIM_LOD_ALL)%s\n", obj,
-                             pl ? " = COLE (entity/position match)" : ""); } }
+                             pl ? " = COLE (entity/position match)" : ""); }
+        }
     }
-    static int s_all = -1; if (s_all < 0) { const char* v = std::getenv("ANIM_LOD_ALL"); s_all = (v && *v == '1') ? 1 : 0; }
     if (e && e->player) return 0;                          /* v219: never Cole */
-    if (!s_all && (!e || !e->sz || e->sz > al_max())) return 0;   /* unknown or a detailed skeleton: always update */
+    if (!s_al_all && (!e || !e->sz || e->sz > s_al_max)) return 0;   /* unknown or a detailed skeleton: always update */
     if (((frame + (obj >> 9)) & 1u) != 0) return 0;      /* this object's update frame */
     s_al_skip++;
     return 1;

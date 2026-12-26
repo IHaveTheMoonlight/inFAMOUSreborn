@@ -34,143 +34,10 @@ pub fn blood_bridge_module_count() -> u32 {
 // Internal Zero-Alloc Helpers (SHA-1, FNV-1a, Copy, PPU Flags)
 // ============================================================================
 
-@overflow(wrap)
-priv fn sha1_compress_block(h: [u32; 5], block: [u8; 64]) -> [u32; 5] {
-    let w: [u32; 80] = [0u32; 80]
-    for i in 0u64..16u64 {
-        w[i] = ps3_core.read_be_u32(block, i * 4u64)
-    }
-    for i in 16u64..80u64 {
-        let x = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
-        w[i] = std.u32.rotate_left(x, 1u32)
-    }
-    let a = h[0]
-    let b = h[1]
-    let cc = h[2]
-    let d = h[3]
-    let e = h[4]
-    for i in 0u64..20u64 {
-        let f = (b & cc) | ((b ^ 0xFFFFFFFFu32) & d)
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x5A827999u32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    for i in 20u64..40u64 {
-        let f = b ^ cc ^ d
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x6ED9EBA1u32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    for i in 40u64..60u64 {
-        let f = (b & cc) | (b & d) | (cc & d)
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x8F1BBCDCu32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    for i in 60u64..80u64 {
-        let f = b ^ cc ^ d
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0xCA62C1D6u32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    [h[0] + a, h[1] + b, h[2] + cc, h[3] + d, h[4] + e]
-}
-
-@overflow(wrap)
-priv fn sha1_compress_slice(h: [u32; 5], data: [u8], base: u64) -> [u32; 5] {
-    let w: [u32; 80] = [0u32; 80]
-    for i in 0u64..16u64 {
-        w[i] = ps3_core.read_be_u32(data, base + i * 4u64)
-    }
-    for i in 16u64..80u64 {
-        let x = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
-        w[i] = std.u32.rotate_left(x, 1u32)
-    }
-    let a = h[0]
-    let b = h[1]
-    let cc = h[2]
-    let d = h[3]
-    let e = h[4]
-    for i in 0u64..20u64 {
-        let f = (b & cc) | ((b ^ 0xFFFFFFFFu32) & d)
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x5A827999u32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    for i in 20u64..40u64 {
-        let f = b ^ cc ^ d
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x6ED9EBA1u32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    for i in 40u64..60u64 {
-        let f = (b & cc) | (b & d) | (cc & d)
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0x8F1BBCDCu32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    for i in 60u64..80u64 {
-        let f = b ^ cc ^ d
-        let temp = std.u32.rotate_left(a, 5u32) + f + e + 0xCA62C1D6u32 + w[i]
-        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = temp
-    }
-    [h[0] + a, h[1] + b, h[2] + cc, h[3] + d, h[4] + e]
-}
-
-@overflow(wrap)
-priv fn sha1_digest_zero_alloc(data: [u8], suffix: [u8], mut out20: [u8]) {
-    let h: [u32; 5] = [0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32]
-    let dlen = data.len()
-    let slen = suffix.len()
-    let off: u64 = 0u64
-    while off + 64u64 <= dlen {
-        h = sha1_compress_slice(h, data, off)
-        off += 64u64
-    }
-    let block: [u8; 64] = [0u8; 64]
-    let pos: u64 = dlen - off
-    if pos > 0u64 {
-        let _ = std.slice.copy_bytes(mut block[0u64..pos], data[off..dlen])
-    }
-    let soff: u64 = 0u64
-    while soff < slen {
-        let space = 64u64 - pos
-        let rem = slen - soff
-        let take = if rem < space { rem } else { space }
-        let _ = std.slice.copy_bytes(mut block[pos..pos + take], suffix[soff..soff + take])
-        pos += take
-        soff += take
-        if pos == 64u64 {
-            h = sha1_compress_block(h, block)
-            pos = 0u64
-        }
-    }
-    block[pos] = 0x80u8
-    pos += 1u64
-    if pos > 56u64 {
-        while pos < 64u64 {
-            block[pos] = 0u8
-            pos += 1u64
-        }
-        h = sha1_compress_block(h, block)
-        pos = 0u64
-    }
-    while pos < 56u64 {
-        block[pos] = 0u8
-        pos += 1u64
-    }
-    let total_bits = (dlen + slen) * 8u64
-    ps3_core.write_be_u64(mut block, 56u64, total_bits)
-    h = sha1_compress_block(h, block)
-    ps3_core.write_be_u32(mut out20, 0u64, h[0])
-    ps3_core.write_be_u32(mut out20, 4u64, h[1])
-    ps3_core.write_be_u32(mut out20, 8u64, h[2])
-    ps3_core.write_be_u32(mut out20, 12u64, h[3])
-    ps3_core.write_be_u32(mut out20, 16u64, h[4])
-}
-
 @inline
 @overflow(wrap)
-priv fn fnv1a_u32_local(hash: u64, v: u32) -> u64 {
-    let h = hash
-    h = (h ^ (v & 0xFFu32).to_u64()) * 1099511628211u64
-    h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * 1099511628211u64
-    h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * 1099511628211u64
-    h = (h ^ ((v >> 24u32) & 0xFFu32).to_u64()) * 1099511628211u64
-    h
+priv fn sha1_digest_zero_alloc(data: [u8], suffix: [u8], mut out20: [u8]) {
+    ps3_core.sha1_digest_with_suffix_into(data, suffix, mut out20)
 }
 
 @inline
@@ -373,52 +240,71 @@ pub fn blood_audio_mix_port_be_f32(
         3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
         11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
     ])
+    let sw32_256 = std.simd.u8x32.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
     let tmp_a: [u8; 16] = [0u8; 16]
-    let tmp_b: [u8; 16] = [0u8; 16]
     let vlevel = std.simd.f32x4.splat(level)
+    let vzero4 = std.simd.f32x4.splat(0.0f32)
 
     if nc == 8u64 {
         let k_c = level * ps3_hle_audio.LEGACY_COEFF_CENTER
         let k_lfe = level * ps3_hle_audio.LEGACY_COEFF_LFE
         let k_r = level * ps3_hle_audio.LEGACY_COEFF_REAR
         let k_s = level * ps3_hle_audio.LEGACY_COEFF_SIDE
+        let v_lvl = std.simd.f32x4.splat(level)
+        let v_kr = std.simd.f32x4.splat(k_r)
+        let v_ks = std.simd.f32x4.splat(k_s)
+        let v_kc = std.simd.f32x4.splat(k_c)
+        let v_klfe = std.simd.f32x4.splat(k_lfe)
+        let tmp0: [u8; 32] = [0u8; 32]
+        let tmp1: [u8; 32] = [0u8; 32]
+        let tmp2: [u8; 32] = [0u8; 32]
+        let tmp3: [u8; 32] = [0u8; 32]
+        let s: u64 = 0u64
+        let end4 = ns & 0xFFFFFFFFFFFFFFFCu64
+        while s < end4 {
+            let base = s * 32u64
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base), sw32_256), mut tmp0, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base + 32u64), sw32_256), mut tmp1, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base + 64u64), sw32_256), mut tmp2, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base + 96u64), sw32_256), mut tmp3, 0u64)
+            let a0 = std.simd.f32x4.load(tmp0, 0u64)
+            let a1 = std.simd.f32x4.load(tmp0, 16u64)
+            let b0 = std.simd.f32x4.load(tmp1, 0u64)
+            let b1 = std.simd.f32x4.load(tmp1, 16u64)
+            let c0 = std.simd.f32x4.load(tmp2, 0u64)
+            let c1 = std.simd.f32x4.load(tmp2, 16u64)
+            let d0 = std.simd.f32x4.load(tmp3, 0u64)
+            let d1 = std.simd.f32x4.load(tmp3, 16u64)
+            let flfr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a0, 0u64), std.simd.f32x4.lane(a0, 1u64), std.simd.f32x4.lane(b0, 0u64), std.simd.f32x4.lane(b0, 1u64)])
+            let cc0   = std.simd.f32x4.from_array([std.simd.f32x4.lane(a0, 2u64), std.simd.f32x4.lane(a0, 2u64), std.simd.f32x4.lane(b0, 2u64), std.simd.f32x4.lane(b0, 2u64)])
+            let lfe0  = std.simd.f32x4.from_array([std.simd.f32x4.lane(a0, 3u64), std.simd.f32x4.lane(a0, 3u64), std.simd.f32x4.lane(b0, 3u64), std.simd.f32x4.lane(b0, 3u64)])
+            let rlrr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a1, 0u64), std.simd.f32x4.lane(a1, 1u64), std.simd.f32x4.lane(b1, 0u64), std.simd.f32x4.lane(b1, 1u64)])
+            let slsr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a1, 2u64), std.simd.f32x4.lane(a1, 3u64), std.simd.f32x4.lane(b1, 2u64), std.simd.f32x4.lane(b1, 3u64)])
+            let acc0 = std.simd.f32x4.fma(lfe0, v_klfe, std.simd.f32x4.fma(cc0, v_kc, std.simd.f32x4.fma(slsr0, v_ks, std.simd.f32x4.fma(rlrr0, v_kr, std.simd.f32x4.fma(flfr0, v_lvl, vzero4)))))
+
+            let flfr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 0u64), std.simd.f32x4.lane(c0, 1u64), std.simd.f32x4.lane(d0, 0u64), std.simd.f32x4.lane(d0, 1u64)])
+            let cc1   = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 2u64), std.simd.f32x4.lane(c0, 2u64), std.simd.f32x4.lane(d0, 2u64), std.simd.f32x4.lane(d0, 2u64)])
+            let lfe1  = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 3u64), std.simd.f32x4.lane(c0, 3u64), std.simd.f32x4.lane(d0, 3u64), std.simd.f32x4.lane(d0, 3u64)])
+            let rlrr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c1, 0u64), std.simd.f32x4.lane(c1, 1u64), std.simd.f32x4.lane(d1, 0u64), std.simd.f32x4.lane(d1, 1u64)])
+            let slsr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c1, 2u64), std.simd.f32x4.lane(c1, 3u64), std.simd.f32x4.lane(d1, 2u64), std.simd.f32x4.lane(d1, 3u64)])
+            let acc1 = std.simd.f32x4.fma(lfe1, v_klfe, std.simd.f32x4.fma(cc1, v_kc, std.simd.f32x4.fma(slsr1, v_ks, std.simd.f32x4.fma(rlrr1, v_kr, std.simd.f32x4.fma(flfr1, v_lvl, vzero4)))))
+
+            std.simd.f32x4.store_slice(acc0, mut dst_stereo, s * 2u64)
+            std.simd.f32x4.store_slice(acc1, mut dst_stereo, s * 2u64 + 4u64)
+            s += 4u64
+        }
         let w0 = std.simd.f32x4.from_array([level, level, k_c, k_lfe])
         let w1 = std.simd.f32x4.from_array([k_r, k_r, k_s, k_s])
-        let tmp_c: [u8; 16] = [0u8; 16]
-        let tmp_d: [u8; 16] = [0u8; 16]
-        let s: u64 = 0u64
-        let end2 = ns & 0xFFFFFFFFFFFFFFFEu64
-        while s < end2 {
-            let base0 = s * 32u64
-            let a0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, base0), sw32)
-            let a1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, base0 + 16u64), sw32)
-            let b0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, base0 + 32u64), sw32)
-            let b1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, base0 + 48u64), sw32)
-            std.simd.u8x16.store(a0, mut tmp_a, 0u64)
-            std.simd.u8x16.store(a1, mut tmp_b, 0u64)
-            std.simd.u8x16.store(b0, mut tmp_c, 0u64)
-            std.simd.u8x16.store(b1, mut tmp_d, 0u64)
-            let f0a = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_a, 0u64), w0)
-            let f1a = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_b, 0u64), w1)
-            let c_a = std.simd.f32x4.lane(f0a, 2u64) + std.simd.f32x4.lane(f0a, 3u64)
-            let l0 = std.simd.f32x4.lane(f0a, 0u64) + c_a + std.simd.f32x4.lane(f1a, 0u64) + std.simd.f32x4.lane(f1a, 2u64)
-            let r0 = std.simd.f32x4.lane(f0a, 1u64) + c_a + std.simd.f32x4.lane(f1a, 1u64) + std.simd.f32x4.lane(f1a, 3u64)
-            let f0b = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_c, 0u64), w0)
-            let f1b = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_d, 0u64), w1)
-            let c_b = std.simd.f32x4.lane(f0b, 2u64) + std.simd.f32x4.lane(f0b, 3u64)
-            let l1 = std.simd.f32x4.lane(f0b, 0u64) + c_b + std.simd.f32x4.lane(f1b, 0u64) + std.simd.f32x4.lane(f1b, 2u64)
-            let r1 = std.simd.f32x4.lane(f0b, 1u64) + c_b + std.simd.f32x4.lane(f1b, 1u64) + std.simd.f32x4.lane(f1b, 3u64)
-            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([l0, r0, l1, r1]), mut dst_stereo, s * 2u64)
-            s += 2u64
-        }
         while s < ns {
             let base = s * 32u64
-            let a0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, base), sw32)
-            let a1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, base + 16u64), sw32)
-            std.simd.u8x16.store(a0, mut tmp_a, 0u64)
-            std.simd.u8x16.store(a1, mut tmp_b, 0u64)
-            let f0 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_a, 0u64), w0)
-            let f1 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_b, 0u64), w1)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base), sw32_256), mut tmp0, 0u64)
+            let f0 = std.simd.f32x4.fma(std.simd.f32x4.load(tmp0, 0u64), w0, vzero4)
+            let f1 = std.simd.f32x4.fma(std.simd.f32x4.load(tmp0, 16u64), w1, vzero4)
             let c_mix = std.simd.f32x4.lane(f0, 2u64) + std.simd.f32x4.lane(f0, 3u64)
             let di = s * 2u64
             dst_stereo[di] = std.simd.f32x4.lane(f0, 0u64) + c_mix + std.simd.f32x4.lane(f1, 0u64) + std.simd.f32x4.lane(f1, 2u64)
@@ -426,24 +312,29 @@ pub fn blood_audio_mix_port_be_f32(
             s += 1u64
         }
     } else if nc == 2u64 {
+        let vlevel8 = std.simd.f32x8.splat(level)
+        let vzero8 = std.simd.f32x8.splat(0.0f32)
+        let tmp0: [u8; 32] = [0u8; 32]
+        let tmp1: [u8; 32] = [0u8; 32]
         let s: u64 = 0u64
-        let end4 = ns & 0xFFFFFFFFFFFFFFFCu64
-        while s < end4 {
+        let end8 = ns & 0xFFFFFFFFFFFFFFF8u64
+        while s < end8 {
             let off = s * 8u64
-            let b0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, off), sw32)
-            let b1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, off + 16u64), sw32)
-            std.simd.u8x16.store(b0, mut tmp_a, 0u64)
-            std.simd.u8x16.store(b1, mut tmp_b, 0u64)
-            let fv0 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_a, 0u64), vlevel)
-            let fv1 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_b, 0u64), vlevel)
-            std.simd.f32x4.store_slice(fv0, mut dst_stereo, s * 2u64)
-            std.simd.f32x4.store_slice(fv1, mut dst_stereo, s * 2u64 + 4u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off), sw32_256), mut tmp0, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 32u64), sw32_256), mut tmp1, 0u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load(tmp0, 0u64), vlevel8, vzero8), mut dst_stereo, s * 2u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load(tmp1, 0u64), vlevel8, vzero8), mut dst_stereo, s * 2u64 + 8u64)
+            s += 8u64
+        }
+        while s + 4u64 <= ns {
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s * 8u64), sw32_256), mut tmp0, 0u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load(tmp0, 0u64), vlevel8, vzero8), mut dst_stereo, s * 2u64)
             s += 4u64
         }
         while s + 2u64 <= ns {
             let b = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, s * 8u64), sw32)
             std.simd.u8x16.store(b, mut tmp_a, 0u64)
-            let fv = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_a, 0u64), vlevel)
+            let fv = std.simd.f32x4.fma(std.simd.f32x4.load(tmp_a, 0u64), vlevel, vzero4)
             std.simd.f32x4.store_slice(fv, mut dst_stereo, s * 2u64)
             s += 2u64
         }
@@ -466,7 +357,7 @@ pub fn blood_audio_mix_port_be_f32(
         while s < end4 {
             let b = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, s * 4u64), sw32)
             std.simd.u8x16.store(b, mut tmp_a, 0u64)
-            let fv = std.simd.f32x4.mul(std.simd.f32x4.load(tmp_a, 0u64), vlevel)
+            let fv = std.simd.f32x4.fma(std.simd.f32x4.load(tmp_a, 0u64), vlevel, vzero4)
             let v0 = std.simd.f32x4.lane(fv, 0u64)
             let v1 = std.simd.f32x4.lane(fv, 1u64)
             let v2 = std.simd.f32x4.lane(fv, 2u64)
@@ -814,9 +705,24 @@ pub fn blood_jpg_decode_rgba(data: [u8], desired_channels: u32, mut out_pixels: 
 @overflow(wrap)
 pub fn blood_rsx_hash_render_state(fields29: [u32], seed: u64) -> u64 {
     if fields29.len() < 29u64 { return seed }
+    let p: u64 = 1099511628211u64
+    let p2: u64 = p * p
+    let p3: u64 = p2 * p
+    let p4: u64 = p2 * p2
     let h = seed
     for i in 0u64..29u64 {
-        h = fnv1a_u32_local(h, fields29[i])
+        let v = fields29[i]
+        if v <= 0xFFu32 {
+            h = (h ^ v.to_u64()) * p4
+        } else if v <= 0xFFFFu32 {
+            h = (h ^ (v & 0xFFu32).to_u64()) * p
+            h = (h ^ (v >> 8u32).to_u64()) * p3
+        } else {
+            h = (h ^ (v & 0xFFu32).to_u64()) * p
+            h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * p
+            h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * p
+            h = (h ^ (v >> 24u32).to_u64()) * p
+        }
     }
     h
 }

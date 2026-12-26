@@ -27,8 +27,43 @@ LEAN_ON = ['#pragma push_macro("%s")' % n for n in ACC] + ['#undef %s' % n for n
     '#define ppu_stvx16(ea, src) ppu__stvx16L(PPU_VMB, (ea), (src))']
 LEAN_OFF = ['#pragma pop_macro("%s")' % n for n in ACC]
 
+ACC_RX = re.compile(r'\b(?:vm_(?:read|write)(?:8|16|32|64)|ppu_stvx16)\b')
+BLOCK_COMMENT_RX = re.compile(r'/\*.*?\*/')
+LINE_COMMENT_RX = re.compile(r'//[^\n]*')
+NON_FUNC_DEF_RX = re.compile(r'^(?:extern\s+"C"\s+)?(?:static\s+|inline\s+)*[A-Za-z_][\w\s\*&:<>]*\s+(?!func_[0-9A-Fa-z_]+\s*\()[A-Za-z_]\w*\s*\([^;]*\)\s*(?:\{|$)')
+SIG_RX = re.compile(r'^void (func_[0-9A-Fa-z_]+)\((ppu_context\*(?:\s+__restrict)?\s+ctx)\)\s*\{(.*)$')
+
+
+def _count_accessors(body_lines):
+    """Count real guest-memory accessor references in body_lines (ignoring comments)."""
+    cnt = 0
+    for l in body_lines:
+        if 'vm_' not in l and 'ppu_stvx16' not in l:
+            continue
+        code = l
+        if '/*' in code:
+            code = BLOCK_COMMENT_RX.sub('', code)
+        if '//' in code:
+            code = LINE_COMMENT_RX.sub('', code)
+        if 'vm_' in code or 'ppu_stvx16' in code:
+            cnt += len(ACC_RX.findall(code))
+    return cnt
+
+
+def _find_fn_end(lines, start_idx):
+    j = start_idx + 1
+    n = len(lines)
+    while j < n and not lines[j].startswith('}'):
+        j += 1
+    if j >= n:
+        raise SystemExit('ppu_memacc_v243: unterminated function at line %d' % (start_idx + 1))
+    return j
+
+
 def main():
     a = sys.argv[1:]
+    if len(a) < 2:
+        raise SystemExit('usage: ppu_memacc_v243.py <in.cpp> <out.cpp> --list=<names.txt> --hdr=<hdr> [--mode=ab|all] [--stats]')
     src, dst = a[0], a[1]
     opts = dict(x.split('=', 1) if '=' in x else (x, '1') for x in a[2:])
     mode = opts.get('--mode', 'ab').lower()
@@ -36,72 +71,126 @@ def main():
         raise SystemExit('ppu_memacc_v243: --mode must be ab or all (got %r)' % mode)
     names = set()
     all_funcs = False
-    for ln in open(opts['--list'], encoding='utf-8', errors='replace'):
-        ln = ln.split('#', 1)[0].strip()
-        if ln == '*': all_funcs = True
-        elif ln: names.add(ln.split()[0])
+    with open(opts['--list'], encoding='utf-8', errors='replace') as fh:
+        for ln in fh:
+            ln = ln.split('#', 1)[0].strip()
+            if ln == '*': all_funcs = True
+            elif ln: names.add(ln.split()[0])
     hdr = opts['--hdr'].replace('\\', '/')
-    L = open(src, encoding='utf-8', errors='replace').read().split('\n')
-    sig = re.compile(r'^void (func_[0-9A-Fa-z_]+)\(ppu_context\*(?:\s+__restrict)?\s+ctx\) \{')
+    # Preserve raw single-byte latin-1 content verbatim (matches ppu_regcache_v241.py)
+    with open(src, 'r', encoding='latin-1', newline='') as fh:
+        raw = fh.read()
+    L = raw.replace('\r\n', '\n').split('\n')
     defs = {}
     for i, l in enumerate(L):
-        m = sig.match(l)
-        if m: defs[m.group(1)] = i
-    if all_funcs and mode == 'all':
-        o = []; inc_done = False; lean_on = False; nt = 0
-        for l in L:
-            if not inc_done and l.startswith('#include "ppu_recomp.h"'):
-                o.append(l); o.append('#include "%s"   /* v243A ppu_memacc_v243.py (ALL funcs) */' % hdr); inc_done = True; continue
-            m = sig.match(l)
+        if l.startswith('void func_'):
+            m = SIG_RX.match(l)
             if m:
-                if not lean_on:
-                    o.extend(LEAN_ON)
-                    lean_on = True
-                nt += 1
-            o.append(l)
+                defs[m.group(1)] = i
+    if all_funcs and mode == 'all':
+        o = []; inc_done = False; lean_on = False; nt = 0; skipped_nomem = 0; sites = 0
+        i = 0; n_lines = len(L)
+        while i < n_lines:
+            l = L[i]
+            if not inc_done and l.startswith('#include "ppu_recomp.h"'):
+                o.append(l); o.append('#include "%s"   /* v243A ppu_memacc_v243.py (ALL funcs) */' % hdr)
+                inc_done = True; i += 1; continue
+            if l.startswith('void func_'):
+                m = SIG_RX.match(l)
+                if m and not l.rstrip().endswith('}'):
+                    j = _find_fn_end(L, i)
+                    body = L[i + 1:j + 1]
+                    ac = _count_accessors(body)
+                    if ac > 0:
+                        if not inc_done:
+                            raise SystemExit('ppu_memacc_v243: no #include "ppu_recomp.h" line before function in ' + src)
+                        if not lean_on:
+                            o.extend(LEAN_ON)
+                            lean_on = True
+                        o.append(l)
+                        o.extend(body)
+                        nt += 1; sites += ac
+                    else:
+                        if lean_on:
+                            o.extend(LEAN_OFF)
+                            lean_on = False
+                        o.append(l)
+                        o.extend(body)
+                        skipped_nomem += 1
+                    i = j + 1; continue
+            # Close LEAN_OFF before any non-lifted C/C++ helper function definition
+            if lean_on and l and l[0] not in (' ', '\t', '#', '/', '}') and not l.startswith('void func_') and NON_FUNC_DEF_RX.match(l):
+                o.extend(LEAN_OFF)
+                lean_on = False
+            o.append(l); i += 1
         if lean_on:
             o.extend(LEAN_OFF)
         if nt and not inc_done:
             raise SystemExit('ppu_memacc_v243: no #include "ppu_recomp.h" line in ' + src)
-        open(dst, 'w', encoding='utf-8', newline='\n').write('\n'.join(o))
+        with open(dst, 'w', encoding='latin-1', newline='\n') as fh:
+            fh.write('\n'.join(o))
         if '--stats' in opts:
-            print('%s: v243A memlean ALL-TU direct bodies %d functions' % (src, nt))
+            print('%s: v243A memlean ALL-TU direct bodies %d functions (%d sites, %d accessor-free skipped)' %
+                  (src, nt, sites, skipped_nomem))
         return
     targets = set()
-    for n in names:
-        if n + '__n' in defs: targets.add(n + '__n')
-        elif n in defs and not L[defs[n]].rstrip().endswith('}'): targets.add(n)
-    o = []; inc_done = False; nt = 0
-    i = 0
-    while i < len(L):
+    if all_funcs:
+        for fn, idx in defs.items():
+            if L[idx].rstrip().endswith('}'):
+                continue
+            if fn.endswith('__o') and (fn[:-3] + '__n') in defs:
+                continue
+            if (fn + '__n') in defs and not L[defs[fn + '__n']].rstrip().endswith('}'):
+                continue
+            targets.add(fn)
+    else:
+        for n in names:
+            nn = n + '__n'
+            if nn in defs and not L[defs[nn]].rstrip().endswith('}'):
+                targets.add(nn)
+            elif n in defs and not L[defs[n]].rstrip().endswith('}'):
+                targets.add(n)
+    o = []; inc_done = False; nt = 0; skipped_nomem = 0; sites = 0
+    i = 0; n_lines = len(L)
+    while i < n_lines:
         l = L[i]
         if not inc_done and l.startswith('#include "ppu_recomp.h"'):
             o.append(l); o.append('#include "%s"   /* v243A ppu_memacc_v243.py */' % hdr); inc_done = True; i += 1; continue
-        m = sig.match(l)
-        if m and m.group(1) in targets:
-            j = i
-            while L[j] != '}': j += 1
-            name = m.group(1); body = L[i + 1:j + 1]
-            o.extend(LEAN_ON)
-            if mode == 'all':
-                o.append('void %s(ppu_context* ctx) {   /* v245 direct lean guest accessors */' % name)
-                o.extend(body)
+        if l.startswith('void func_'):
+            m = SIG_RX.match(l)
+            if m and m.group(1) in targets and not l.rstrip().endswith('}'):
+                j = _find_fn_end(L, i)
+                name = m.group(1); params = m.group(2); tail = m.group(3)
+                body = L[i + 1:j + 1]
+                ac = _count_accessors(body)
+                if ac == 0:
+                    o.append(l); o.extend(body)
+                    skipped_nomem += 1; i = j + 1; continue
+                if not inc_done:
+                    raise SystemExit('ppu_memacc_v243: no #include "ppu_recomp.h" line before function in ' + src)
+                o.extend(LEAN_ON)
+                if mode == 'all':
+                    note = tail if tail.strip() else '   /* v245 direct lean guest accessors */'
+                    o.append('void %s(%s) {%s' % (name, params, note))
+                    o.extend(body)
+                    o.extend(LEAN_OFF)
+                    nt += 1; sites += ac; i = j + 1; continue
+                o.append('void %s__v243m(%s) {%s' % (name, params, tail)); o.extend(body)
                 o.extend(LEAN_OFF)
-                nt += 1; i = j + 1; continue
-            o.append('void %s__v243m(ppu_context* ctx) {' % name); o.extend(body)
-            o.extend(LEAN_OFF)
-            o.append('void %s__v243l(ppu_context* ctx) {' % name); o.extend(body)
-            o.append('void %s(ppu_context* ctx) { if (V243A_PICK()) %s__v243m(ctx); else { if (g_v243a_sel < 0) v243a_lean_try(); %s__v243l(ctx); } }   /* v243A */'
-                     % (name, name, name))
-            nt += 1; i = j + 1; continue
+                o.append('void %s__v243l(%s) {%s' % (name, params, tail)); o.extend(body)
+                o.append('void %s(%s) { if (V243A_PICK()) %s__v243m(ctx); else { if (g_v243a_sel < 0) v243a_lean_try(); %s__v243l(ctx); } }   /* v243A */'
+                         % (name, params, name, name))
+                nt += 1; sites += ac; i = j + 1; continue
         o.append(l); i += 1
     if nt and not inc_done:
         raise SystemExit('ppu_memacc_v243: no #include "ppu_recomp.h" line in ' + src)
     # forward declarations of the renamed twins are not needed: each is defined before its dispatcher
-    open(dst, 'w', encoding='utf-8', newline='\n').write('\n'.join(o))
+    with open(dst, 'w', encoding='latin-1', newline='\n') as fh:
+        fh.write('\n'.join(o))
     if '--stats' in opts:
-        print('%s: v243A memlean %s %d of %d listed' %
-              (src, 'direct bodies' if mode == 'all' else 'twins', nt, len(names)))
+        print('%s: v243A memlean %s %d of %s (%d sites, %d accessor-free skipped)' %
+              (src, 'direct bodies' if mode == 'all' else 'twins', nt,
+               'ALL' if all_funcs else '%d listed' % len(names), sites, skipped_nomem))
 
 if __name__ == '__main__':
     main()

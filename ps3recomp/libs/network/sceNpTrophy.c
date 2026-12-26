@@ -48,6 +48,8 @@ typedef struct {
     SceNpCommunicationId     commId;
     u8                       unlocked[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
     u64                      unlock_time[SCE_NP_TROPHY_MAX_NUM_TROPHIES];
+    u32                      unlocked_bits[SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32];
+    u32                      unlocked_count;
     u32                      total_trophies;
 } TrophyContext;
 
@@ -63,13 +65,33 @@ static TrophyHandle  s_handles[SCE_NP_TROPHY_MAX_HANDLES + 1];
  * Persistent storage helpers
  * -----------------------------------------------------------------------*/
 
+static void trophy_copy_cstr(char* dst, size_t cap, const char* src)
+{
+    if (!cap) return;
+    size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static char* trophy_put_u64(char* dst, u64 v)
+{
+    char tmp[24];
+    size_t i = sizeof(tmp);
+    do {
+        tmp[--i] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    size_t n = sizeof(tmp) - i;
+    memcpy(dst, tmp + i, n);
+    return dst + n;
+}
+
 static void trophy_ensure_dir(void)
 {
     char tmp[512];
     char* p;
 
-    strncpy(tmp, s_storage_path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
+    trophy_copy_cstr(tmp, sizeof(tmp), s_storage_path);
 
     /* Create directories recursively */
     for (p = tmp + 1; *p; p++) {
@@ -85,12 +107,25 @@ static void trophy_ensure_dir(void)
 static void trophy_get_filepath(const SceNpCommunicationId* commId,
                                  char* buf, size_t bufsize)
 {
-    snprintf(buf, bufsize, "%s/%s.json", s_storage_path, commId->data);
+    if (!bufsize) return;
+    size_t p = 0;
+    size_t n0 = strlen(s_storage_path);
+    if (n0 > bufsize - 1) n0 = bufsize - 1;
+    memcpy(buf + p, s_storage_path, n0); p += n0;
+    if (p < bufsize - 1) buf[p++] = '/';
+    size_t n1 = strnlen(commId->data, sizeof(commId->data));
+    if (n1 > bufsize - 1 - p) n1 = bufsize - 1 - p;
+    memcpy(buf + p, commId->data, n1); p += n1;
+    size_t n2 = 5;
+    if (n2 > bufsize - 1 - p) n2 = bufsize - 1 - p;
+    memcpy(buf + p, ".json", n2); p += n2;
+    buf[p] = '\0';
 }
 
 static void trophy_save(TrophyContext* ctx)
 {
     char filepath[1024];
+    char outbuf[4096];
     FILE* fp;
     int first = 1;
 
@@ -104,17 +139,55 @@ static void trophy_save(TrophyContext* ctx)
         return;
     }
 
-    fprintf(fp, "{\n  \"trophies\": [");
+    size_t pos = 0;
+    static const char head[] = "{\n  \"trophies\": [";
+    memcpy(outbuf, head, sizeof(head) - 1);
+    pos = sizeof(head) - 1;
+
     for (u32 i = 0; i < ctx->total_trophies; i++) {
         if (ctx->unlocked[i]) {
-            if (!first) fprintf(fp, ",");
-            fprintf(fp, "\n    { \"id\": %u, \"timestamp\": %llu }",
-                    i, (unsigned long long)ctx->unlock_time[i]);
+            if (pos + 64 > sizeof(outbuf)) {
+                fwrite(outbuf, 1, pos, fp);
+                pos = 0;
+            }
+            if (!first) outbuf[pos++] = ',';
+            static const char k1[] = "\n    { \"id\": ";
+            memcpy(outbuf + pos, k1, sizeof(k1) - 1);
+            pos += sizeof(k1) - 1;
+            char* q = trophy_put_u64(outbuf + pos, i);
+            static const char k2[] = ", \"timestamp\": ";
+            memcpy(q, k2, sizeof(k2) - 1);
+            q += sizeof(k2) - 1;
+            q = trophy_put_u64(q, ctx->unlock_time[i]);
+            *q++ = ' '; *q++ = '}';
+            pos = (size_t)(q - outbuf);
             first = 0;
         }
     }
-    fprintf(fp, "\n  ]\n}\n");
+    static const char tail[] = "\n  ]\n}\n";
+    if (pos + sizeof(tail) > sizeof(outbuf)) {
+        fwrite(outbuf, 1, pos, fp);
+        pos = 0;
+    }
+    memcpy(outbuf + pos, tail, sizeof(tail) - 1);
+    pos += sizeof(tail) - 1;
+    fwrite(outbuf, 1, pos, fp);
     fclose(fp);
+}
+
+static int trophy_parse_u64_field(const char* p, u64* out, int is_u32)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if ((unsigned char)(*p - '0') <= 9u) {
+        u64 val = 0;
+        while ((unsigned char)(*p - '0') <= 9u) {
+            val = val * 10u + (u64)(*p - '0');
+            p++;
+        }
+        *out = is_u32 ? (u64)(u32)val : val;
+        return 1;
+    }
+    return 0;
 }
 
 static void trophy_load(TrophyContext* ctx)
@@ -129,24 +202,29 @@ static void trophy_load(TrophyContext* ctx)
     if (!fp)
         return; /* no saved data, all locked */
 
-    /*
-     * Simple JSON parser -- look for "id": N and "timestamp": T patterns.
-     * This avoids any external JSON library dependency.
-     */
     while (fgets(line, sizeof(line), fp)) {
         const char* id_pos = strstr(line, "\"id\":");
         if (id_pos) {
-            u32 tid = 0;
-            u64 ts = 0;
-            const char* ts_pos;
-
-            if (sscanf(id_pos, "\"id\": %u", &tid) == 1 &&
-                tid < SCE_NP_TROPHY_MAX_NUM_TROPHIES) {
-                ts_pos = strstr(line, "\"timestamp\":");
-                if (ts_pos)
-                    sscanf(ts_pos, "\"timestamp\": %llu",
-                           (unsigned long long*)&ts);
-                ctx->unlocked[tid] = 1;
+            u64 tid64 = 0, ts = 0;
+            int ok = trophy_parse_u64_field(id_pos + 5, &tid64, 1);
+            if (!ok) {
+                u32 tmp = 0;
+                ok = (sscanf(id_pos, "\"id\": %u", &tmp) == 1);
+                tid64 = tmp;
+            }
+            if (ok && tid64 < SCE_NP_TROPHY_MAX_NUM_TROPHIES) {
+                u32 tid = (u32)tid64;
+                const char* ts_pos = strstr(line, "\"timestamp\":");
+                if (ts_pos) {
+                    if (!trophy_parse_u64_field(ts_pos + 12, &ts, 0))
+                        sscanf(ts_pos, "\"timestamp\": %llu",
+                               (unsigned long long*)&ts);
+                }
+                if (!ctx->unlocked[tid]) {
+                    ctx->unlocked[tid] = 1;
+                    ctx->unlocked_bits[tid >> 5] |= (1u << (tid & 31u));
+                    ctx->unlocked_count++;
+                }
                 ctx->unlock_time[tid] = ts;
             }
         }
@@ -156,12 +234,9 @@ static void trophy_load(TrophyContext* ctx)
     printf("[sceNpTrophy] Loaded trophy data from %s\n", filepath);
 }
 
-static u32 trophy_count_unlocked(TrophyContext* ctx)
+static inline u32 trophy_count_unlocked(const TrophyContext* ctx)
 {
-    u32 count = 0;
-    for (u32 i = 0; i < ctx->total_trophies; i++)
-        if (ctx->unlocked[i]) count++;
-    return count;
+    return ctx->unlocked_count;
 }
 
 /* ---------------------------------------------------------------------------
@@ -171,10 +246,8 @@ static u32 trophy_count_unlocked(TrophyContext* ctx)
 void sceNpTrophySetStoragePath(const char* path)
 {
     path = GUEST_PTR(path, const char*);
-    if (path) {
-        strncpy(s_storage_path, path, sizeof(s_storage_path) - 1);
-        s_storage_path[sizeof(s_storage_path) - 1] = '\0';
-    }
+    if (path)
+        trophy_copy_cstr(s_storage_path, sizeof(s_storage_path), path);
 }
 
 s32 sceNpTrophyInit(void* poolPtr, u32 poolSize, u32 containerId, u64 options)
@@ -398,10 +471,8 @@ s32 sceNpTrophyGetGameInfo(SceNpTrophyContext context,
         details->numGold     = 2;
         details->numSilver   = 8;
         details->numBronze   = 21;
-        strncpy(details->title, "PS3 Game",
-                SCE_NP_TROPHY_GAME_TITLE_MAX_SIZE - 1);
-        strncpy(details->description, "Trophy set",
-                SCE_NP_TROPHY_GAME_DESC_MAX_SIZE - 1);
+        memcpy(details->title, "PS3 Game", sizeof("PS3 Game"));
+        memcpy(details->description, "Trophy set", sizeof("Trophy set"));
     }
 
     if (data) {
@@ -446,10 +517,11 @@ s32 sceNpTrophyGetTrophyInfo(SceNpTrophyContext context,
         memset(details, 0, sizeof(SceNpTrophyDetails));
         details->trophyId = (u32)trophyId;
         details->trophyGrade = SCE_NP_TROPHY_GRADE_BRONZE;
-        snprintf(details->name, SCE_NP_TROPHY_NAME_MAX_SIZE,
-                 "Trophy %d", trophyId);
-        snprintf(details->description, SCE_NP_TROPHY_DESC_MAX_SIZE,
-                 "Trophy #%d description", trophyId);
+        memcpy(details->name, "Trophy ", 7);
+        *trophy_put_u64(details->name + 7, (u32)trophyId) = '\0';
+        memcpy(details->description, "Trophy #", 8);
+        char* d = trophy_put_u64(details->description + 8, (u32)trophyId);
+        memcpy(d, " description", sizeof(" description"));
         details->hidden = 0;
     }
 
@@ -488,6 +560,8 @@ s32 sceNpTrophyUnlockTrophy(SceNpTrophyContext context,
 
     /* Unlock the trophy */
     s_contexts[context].unlocked[trophyId] = 1;
+    s_contexts[context].unlocked_bits[(u32)trophyId >> 5] |= (1u << ((u32)trophyId & 31u));
+    s_contexts[context].unlocked_count++;
     s_contexts[context].unlock_time[trophyId] = (u64)time(NULL);
 
     printf("************************************************************\n");
@@ -530,16 +604,9 @@ s32 sceNpTrophyGetTrophyUnlockState(SceNpTrophyContext context,
         return SCE_NP_TROPHY_ERROR_INVALID_ARGUMENT;
 
     u32 flags_ea = (u32)(uintptr_t)flags;
-    for (u32 o = 0; o < sizeof(SceNpTrophyFlagArray); o += 4)
-        vm_write32(flags_ea + o, 0);
-
-    for (u32 i = 0; i < s_contexts[context].total_trophies; i++) {
-        if (s_contexts[context].unlocked[i])
-            {
-            u32 word_ea = flags_ea + (i / 32) * 4;
-            vm_write32(word_ea, vm_read32(word_ea) | (1u << (i % 32)));
-        }
-    }
+    const u32* bits = s_contexts[context].unlocked_bits;
+    for (u32 w = 0; w < (SCE_NP_TROPHY_MAX_NUM_TROPHIES / 32); w++)
+        vm_write32(flags_ea + w * 4, bits[w]);
 
     vm_write32((u32)(uintptr_t)count, (u32)s_contexts[context].total_trophies);
     return CELL_OK;

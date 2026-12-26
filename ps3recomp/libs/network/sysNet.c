@@ -78,8 +78,24 @@ typedef struct {
     int           nonblocking;
 } net_socket_slot;
 
+#if defined(_MSC_VER)
+    #include <intrin.h>
+    static inline uint32_t net_ctz32(uint32_t x)
+    {
+        unsigned long idx = 0;
+        _BitScanForward(&idx, x);
+        return (uint32_t)idx;
+    }
+#else
+    static inline uint32_t net_ctz32(uint32_t x)
+    {
+        return (uint32_t)__builtin_ctz(x);
+    }
+#endif
+
 static net_socket_slot s_sockets[SYS_NET_MAX_SOCKETS];
 static int s_net_initialized = 0;
+static int s_alloc_hint = 1;
 
 /* Guest scratch, allocated on first use through the allocator the runtime
  * handed ps3_net_host_register. */
@@ -148,19 +164,26 @@ static void net_startup(void)
         s_sockets[i].host_fd = HOST_INVALID_SOCKET;
         s_sockets[i].in_use = 0;
     }
+    s_alloc_hint = 1;
     s_net_initialized = 1;
 }
 
 /* fd 0 is never handed out: titles use 0 as "no socket" in their own tables. */
 static int alloc_slot(host_socket_t fd)
 {
-    for (int i = 1; i < SYS_NET_MAX_SOCKETS; i++)
+    int start = s_alloc_hint;
+    if (start < 1 || start >= SYS_NET_MAX_SOCKETS) start = 1;
+    for (int k = 0; k < SYS_NET_MAX_SOCKETS - 1; k++) {
+        int i = start + k;
+        if (i >= SYS_NET_MAX_SOCKETS) i -= (SYS_NET_MAX_SOCKETS - 1);
         if (!s_sockets[i].in_use) {
             s_sockets[i].host_fd = fd;
             s_sockets[i].in_use = 1;
             s_sockets[i].nonblocking = 0;
+            s_alloc_hint = (i + 1 < SYS_NET_MAX_SOCKETS) ? (i + 1) : 1;
             return i;
         }
+    }
     return -1;
 }
 
@@ -183,21 +206,81 @@ static int read_sockaddr(uint32_t ea, struct sockaddr_in* out)
 static void write_sockaddr(uint32_t ea, uint32_t len_ea, const struct sockaddr_in* in)
 {
     if (ea) {
-        uint8_t* p = GUEST_PTR(ea, uint8_t*);
-        memset(p, 0, 16);
-        p[0] = 16;
-        p[1] = SYS_NET_AF_INET;
-        memcpy(p + 2, &in->sin_port, 2);
-        memcpy(p + 4, &in->sin_addr, 4);
+        uint8_t tmp[16] = {0};
+        tmp[0] = 16;
+        tmp[1] = SYS_NET_AF_INET;
+        memcpy(tmp + 2, &in->sin_port, 2);
+        memcpy(tmp + 4, &in->sin_addr, 4);
+        memcpy(vm_ptr8(ea), tmp, 16);
     }
     if (len_ea) vm_write32(len_ea, 16);
+}
+
+static inline char* fmt_u8_dec(char* dst, uint32_t v)
+{
+    if (v >= 100u) {
+        uint32_t q = v / 100u;
+        v -= q * 100u;
+        *dst++ = (char)('0' + q);
+        uint32_t d = v / 10u;
+        *dst++ = (char)('0' + d);
+        *dst++ = (char)('0' + (v - d * 10u));
+    } else if (v >= 10u) {
+        uint32_t d = v / 10u;
+        *dst++ = (char)('0' + d);
+        *dst++ = (char)('0' + (v - d * 10u));
+    } else {
+        *dst++ = (char)('0' + v);
+    }
+    return dst;
+}
+
+static void fmt_ipv4_octets(char* buf, uint32_t b0, uint32_t b1, uint32_t b2, uint32_t b3)
+{
+    char* p = fmt_u8_dec(buf, b0); *p++ = '.';
+    p = fmt_u8_dec(p, b1); *p++ = '.';
+    p = fmt_u8_dec(p, b2); *p++ = '.';
+    p = fmt_u8_dec(p, b3); *p = '\0';
 }
 
 static const char* ip_str(const struct in_addr* a, char* buf)
 {
     const uint8_t* b = (const uint8_t*)a;
-    snprintf(buf, 16, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    fmt_ipv4_octets(buf, b[0], b[1], b[2], b[3]);
     return buf;
+}
+
+/* Strict canonical dotted-quad parser matching POSIX/Winsock inet_pton(AF_INET). */
+static int parse_ipv4_strict(const char* s, uint32_t* out_host_be)
+{
+    if (!s) return 0;
+    uint32_t acc = 0;
+    const unsigned char* p = (const unsigned char*)s;
+    for (int i = 0; i < 4; i++) {
+        unsigned int c = *p++;
+        if (c < '0' || c > '9') return 0;
+        uint32_t v = c - '0';
+        if (v != 0) {
+            c = *p;
+            if (c >= '0' && c <= '9') {
+                v = v * 10u + (c - '0');
+                p++;
+                c = *p;
+                if (c >= '0' && c <= '9') {
+                    v = v * 10u + (c - '0');
+                    p++;
+                    if (v > 255u) return 0;
+                }
+            }
+        }
+        acc = (acc << 8) | v;
+        if (i < 3) {
+            if (*p++ != '.') return 0;
+        }
+    }
+    if (*p != '\0') return 0;
+    *out_host_be = acc;
+    return 1;
 }
 
 static void sleep_ms(int ms)
@@ -252,6 +335,7 @@ int32_t sys_net_finalize_network(void)
             host_closesocket(s_sockets[i].host_fd);
             s_sockets[i].in_use = 0;
         }
+    s_alloc_hint = 1;
     return CELL_OK;
 }
 
@@ -293,6 +377,7 @@ int32_t sys_net_bnet_close(int32_t s)
     if (!valid_socket(s)) return fail(SYS_NET_EBADF);
     host_closesocket(s_sockets[s].host_fd);
     s_sockets[s].in_use = 0;
+    if (s < s_alloc_hint) s_alloc_hint = s;
     return 0;
 }
 
@@ -572,10 +657,10 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
     for (int i = 0; i < n; i++) {
         grev[i] = 0;
         if (!valid_socket(gfd[i])) { grev[i] = SYS_NET_POLLNVAL; nval++; continue; }
+        short ev = gev[i];
         hp[nh].fd = s_sockets[gfd[i]].host_fd;
-        hp[nh].events = 0;
-        if (gev[i] & SYS_NET_POLLIN)  hp[nh].events |= POLLIN;
-        if (gev[i] & SYS_NET_POLLOUT) hp[nh].events |= POLLOUT;
+        hp[nh].events = (short)(((ev & SYS_NET_POLLIN) ? POLLIN : 0) |
+                                ((ev & SYS_NET_POLLOUT) ? POLLOUT : 0));
         hp[nh].revents = 0;
         map[nh++] = i;
     }
@@ -587,14 +672,14 @@ static int run_poll(const int32_t* gfd, const short* gev, short* grev, int n, in
 
     int ready = nval;
     for (int k = 0; k < nh; k++) {
-        short rv = 0, h = hp[k].revents;
-        if (h & POLLIN)   rv |= SYS_NET_POLLIN;
-        if (h & POLLOUT)  rv |= SYS_NET_POLLOUT;
-        if (h & POLLERR)  rv |= SYS_NET_POLLERR;
-        if (h & POLLHUP)  rv |= SYS_NET_POLLHUP;
-        if (h & POLLNVAL) rv |= SYS_NET_POLLNVAL;
+        short h = hp[k].revents;
+        short rv = (short)(((h & POLLIN) ? SYS_NET_POLLIN : 0) |
+                           ((h & POLLOUT) ? SYS_NET_POLLOUT : 0) |
+                           ((h & POLLERR) ? SYS_NET_POLLERR : 0) |
+                           ((h & POLLHUP) ? SYS_NET_POLLHUP : 0) |
+                           ((h & POLLNVAL) ? SYS_NET_POLLNVAL : 0));
         grev[map[k]] = rv;
-        if (rv) ready++;
+        ready += (rv != 0);
     }
     return ready;
 }
@@ -617,6 +702,26 @@ int32_t sys_net_bnet_poll(sys_net_pollfd* fds, uint32_t nfds, int32_t timeout_ms
     return r;
 }
 
+static void write_fdset(uint32_t ea, const uint32_t words[32], int any_set)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi || g_resv_store_active > 0 ||
+                         spu_coh_is_reserved(ea) || spu_coh_is_reserved(ea + 127))) {
+        for (uint32_t w = 0; w < 32; w++)
+            vm_write32(ea + w * 4, any_set ? words[w] : 0u);
+        return;
+    }
+    uint8_t* dst = vm_ptr8(ea);
+    memset(dst, 0, 128);
+    if (any_set) {
+        for (uint32_t w = 0; w < 32; w++) {
+            if (words[w]) {
+                uint32_t be = ps3_bswap32(words[w]);
+                memcpy(dst + w * 4, &be, 4);
+            }
+        }
+    }
+}
+
 int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
                             void* exceptfds, void* timeout)
 {
@@ -626,14 +731,27 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
     int n = 0;
     if (nfds > 1024) nfds = 1024;
 
-    for (int32_t fd = 0; fd < nfds; fd++) {
-        uint32_t word = (uint32_t)fd / 32 * 4, bit = 1u << (fd % 32);
-        short ev = 0;
-        if (rd && (vm_read32(rd + word) & bit)) ev |= SYS_NET_POLLIN;
-        if (wr && (vm_read32(wr + word) & bit)) ev |= SYS_NET_POLLOUT;
-        if (!ev) continue;
-        if (n == NET_POLL_MAX) return fail(SYS_NET_EINVAL);
-        gfd[n] = fd; gev[n] = ev; n++;
+    uint32_t nwords = (nfds > 0) ? (((uint32_t)nfds + 31u) >> 5) : 0u;
+    for (uint32_t w = 0; w < nwords; w++) {
+        uint32_t rw = rd ? vm_read32(rd + w * 4) : 0u;
+        uint32_t ww = wr ? vm_read32(wr + w * 4) : 0u;
+        uint32_t mask = rw | ww;
+        if (w + 1 == nwords && (nfds & 31)) {
+            uint32_t valid_bits = (1u << (nfds & 31)) - 1u;
+            rw &= valid_bits;
+            ww &= valid_bits;
+            mask &= valid_bits;
+        }
+        while (mask) {
+            uint32_t b = net_ctz32(mask);
+            uint32_t bit = 1u << b;
+            mask &= mask - 1u;
+            if (n == NET_POLL_MAX) return fail(SYS_NET_EINVAL);
+            gfd[n] = (int32_t)(w * 32u + b);
+            gev[n] = (short)(((rw & bit) ? SYS_NET_POLLIN : 0) |
+                             ((ww & bit) ? SYS_NET_POLLOUT : 0));
+            n++;
+        }
     }
 
     int timeout_ms = -1;   /* NULL timeval = wait forever */
@@ -644,22 +762,29 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
     int r = run_poll(gfd, gev, grev, n, timeout_ms);
     if (r < 0) return r;
 
-    /* Rewrite the sets to hold only what is ready; the except set never is. */
-    for (uint32_t i = 0; i < 128; i += 4) {
-        if (rd) vm_write32(rd + i, 0);
-        if (wr) vm_write32(wr + i, 0);
-        if (ex) vm_write32(ex + i, 0);
-    }
-    int count = 0;
+    uint32_t out_rd[32] = {0}, out_wr[32] = {0};
+    int any_rd = 0, any_wr = 0, count = 0;
+    const short in_ready = SYS_NET_POLLIN | SYS_NET_POLLHUP | SYS_NET_POLLERR;
     for (int i = 0; i < n; i++) {
-        uint32_t word = (uint32_t)gfd[i] / 32 * 4, bit = 1u << (gfd[i] % 32);
-        short in_ready = SYS_NET_POLLIN | SYS_NET_POLLHUP | SYS_NET_POLLERR;
+        uint32_t wi = (uint32_t)gfd[i] >> 5;
+        uint32_t bit = 1u << (gfd[i] & 31);
         if ((gev[i] & SYS_NET_POLLIN) && (grev[i] & in_ready)) {
-            vm_write32(rd + word, vm_read32(rd + word) | bit); count++;
+            out_rd[wi] |= bit; any_rd = 1; count++;
         }
         if ((gev[i] & SYS_NET_POLLOUT) && (grev[i] & (SYS_NET_POLLOUT | SYS_NET_POLLERR))) {
-            vm_write32(wr + word, vm_read32(wr + word) | bit); count++;
+            out_wr[wi] |= bit; any_wr = 1; count++;
         }
+    }
+
+    /* Rewrite the sets to hold only what is ready; the except set never is. */
+    if (ex) write_fdset(ex, out_rd, 0);
+    if (rd && rd == wr) {
+        uint32_t both[32];
+        for (uint32_t w = 0; w < 32; w++) both[w] = out_rd[w] | out_wr[w];
+        write_fdset(rd, both, any_rd | any_wr);
+    } else {
+        if (rd) write_fdset(rd, out_rd, any_rd);
+        if (wr) write_fdset(wr, out_wr, any_wr);
     }
     return count;
 }
@@ -670,27 +795,31 @@ int32_t sys_net_bnet_select(int32_t nfds, void* readfds, void* writefds,
 
 int32_t sys_net_bnet_inet_aton(const char* cp, uint32_t* inp)
 {
-    struct in_addr a;
+    uint32_t host_be;
     const char* s = GUEST_PTR(EA(cp), const char*);
-    if (!s || inet_pton(AF_INET, s, &a) != 1) return 0;
-    if (inp) memcpy(vm_ptr8(EA(inp)), &a, 4);
+    if (!parse_ipv4_strict(s, &host_be)) return 0;
+    if (inp) {
+        uint32_t net_be = ps3_bswap32(host_be);
+        memcpy(vm_ptr8(EA(inp)), &net_be, 4);
+    }
     return 1;
 }
 
 uint32_t sys_net_bnet_inet_addr(const char* cp)
 {
-    struct in_addr a;
+    uint32_t host_be;
     const char* s = GUEST_PTR(EA(cp), const char*);
-    if (!s || inet_pton(AF_INET, s, &a) != 1) return 0xFFFFFFFFu;   /* INADDR_NONE */
-    return ntohl(a.s_addr);
+    if (!parse_ipv4_strict(s, &host_be)) return 0xFFFFFFFFu;   /* INADDR_NONE */
+    return host_be;
 }
 
 uint32_t sys_net_bnet_inet_ntoa(uint32_t addr)
 {
     uint32_t ea = scratch(&s_ntoa_ea, 16);
     if (!ea) return 0;
-    snprintf((char*)vm_ptr8(ea), 16, "%u.%u.%u.%u",
-             addr >> 24, (addr >> 16) & 0xFF, (addr >> 8) & 0xFF, addr & 0xFF);
+    fmt_ipv4_octets((char*)vm_ptr8(ea),
+                    addr >> 24, (addr >> 16) & 0xFFu,
+                    (addr >> 8) & 0xFFu, addr & 0xFFu);
     return ea;
 }
 

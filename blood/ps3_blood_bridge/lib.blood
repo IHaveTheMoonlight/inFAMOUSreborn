@@ -141,9 +141,9 @@ pub fn blood_rsx_vp_decompile_hlsl(
 ) -> i32 {
     let instrs = ps3_rsx_shaders.vp_program_size_instrs(ucode)
     if instrs == 0u32 { return -1i32 }
-    match ps3_rsx_shaders.vp_decompile_hlsl_ex(ucode, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
+    match ps3_rsx_shaders.vp_decompile_hlsl_bytes_ex(ucode, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
         .Ok(hlsl) => {
-            let raw: [u8] = hlsl
+            let raw = hlsl.view_of()
             if raw.len() + 1u64 > out.len() { return -2i32 }
             let _ = std.slice.copy_bytes(mut out, raw)
             out[raw.len()] = 0u8
@@ -162,9 +162,9 @@ priv fn fp_decompile_hlsl_impl(
     mut out_kcount: [u32],
 ) -> i32 {
     if buffered != 0u32 {
-        match ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(ucode, ctrl, tex_cube_mask) {
+        match ps3_rsx_shaders.fp_decompile_hlsl_buffered_bytes_ex(ucode, ctrl, tex_cube_mask) {
             .Ok((hlsl, kcount)) => {
-                let raw: [u8] = hlsl
+                let raw = hlsl.view_of()
                 if raw.len() + 1u64 > out.len() { return -2i32 }
                 let _ = std.slice.copy_bytes(mut out, raw)
                 out[raw.len()] = 0u8
@@ -176,9 +176,9 @@ priv fn fp_decompile_hlsl_impl(
             .Err(_) => -1i32,
         }
     } else {
-        match ps3_rsx_shaders.fp_decompile_hlsl_ex(ucode, ctrl, tex_cube_mask) {
+        match ps3_rsx_shaders.fp_decompile_hlsl_bytes_ex(ucode, ctrl, tex_cube_mask) {
             .Ok(hlsl) => {
-                let raw: [u8] = hlsl
+                let raw = hlsl.view_of()
                 if raw.len() + 1u64 > out.len() { return -2i32 }
                 let _ = std.slice.copy_bytes(mut out, raw)
                 out[raw.len()] = 0u8
@@ -830,29 +830,67 @@ pub fn rsx_expand_topology_indices_impl(
             }
         }
         6u32 => { // RSX_PRIMITIVE_TRIANGLE_STRIP
-            for s in 0u64..segments {
-                let (begin, count) = seg_bounds_local(cuts, source_refs, s)
-                if count < 3u32 { continue }
-                let tris = count - 2u32
-                if occ_len == 0u64 {
+            let out_len = out_indices.len()
+            if occ_len == 0u64 {
+                let step8 = std.simd.u32x8.splat(8u32)
+                let step16 = std.simd.u32x8.splat(16u32)
+                for s in 0u64..segments {
+                    let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let tris = count - 2u32
+                    let seg_need = tris.to_u64() * 3u64
+                    let end_w = w + seg_need
+                    if end_w > out_len || end_w < w { return -2i32 }
                     let i: u32 = 0u32
-                    let step4 = std.simd.u32x4.splat(4u32)
-                    if i + 4u32 <= tris {
-                        let v0 = std.simd.u32x4.from_array([begin, begin + 1u32, begin + 2u32, begin + 2u32])
-                        let v1 = std.simd.u32x4.from_array([begin + 1u32, begin + 3u32, begin + 2u32, begin + 3u32])
-                        let v2 = std.simd.u32x4.from_array([begin + 4u32, begin + 4u32, begin + 3u32, begin + 5u32])
-                        while i + 4u32 <= tris {
-                            std.simd.u32x4.store_slice(v0, mut out_indices, w)
-                            std.simd.u32x4.store_slice(v1, mut out_indices, w + 4u64)
-                            std.simd.u32x4.store_slice(v2, mut out_indices, w + 8u64)
-                            v0 = v0 + step4
-                            v1 = v1 + step4
-                            v2 = v2 + step4
-                            w += 12u64
-                            i += 4u32
+                    if tris >= 8u32 {
+                        let v0 = std.simd.u32x8.from_array([
+                            begin, begin + 1u32, begin + 2u32, begin + 2u32,
+                            begin + 1u32, begin + 3u32, begin + 2u32, begin + 3u32,
+                        ])
+                        let v1 = std.simd.u32x8.from_array([
+                            begin + 4u32, begin + 4u32, begin + 3u32, begin + 5u32,
+                            begin + 4u32, begin + 5u32, begin + 6u32, begin + 6u32,
+                        ])
+                        let v2 = std.simd.u32x8.from_array([
+                            begin + 5u32, begin + 7u32, begin + 6u32, begin + 7u32,
+                            begin + 8u32, begin + 8u32, begin + 7u32, begin + 9u32,
+                        ])
+                        while w + 48u64 <= end_w {
+                            std.simd.u32x8.store_slice(v0, mut out_indices, w)
+                            std.simd.u32x8.store_slice(v1, mut out_indices, w + 8u64)
+                            std.simd.u32x8.store_slice(v2, mut out_indices, w + 16u64)
+                            std.simd.u32x8.store_slice(v0 + step8, mut out_indices, w + 24u64)
+                            std.simd.u32x8.store_slice(v1 + step8, mut out_indices, w + 32u64)
+                            std.simd.u32x8.store_slice(v2 + step8, mut out_indices, w + 40u64)
+                            v0 = v0 + step16
+                            v1 = v1 + step16
+                            v2 = v2 + step16
+                            w += 48u64
+                            i += 16u32
+                        }
+                        while w + 24u64 <= end_w {
+                            std.simd.u32x8.store_slice(v0, mut out_indices, w)
+                            std.simd.u32x8.store_slice(v1, mut out_indices, w + 8u64)
+                            std.simd.u32x8.store_slice(v2, mut out_indices, w + 16u64)
+                            v0 = v0 + step8
+                            v1 = v1 + step8
+                            v2 = v2 + step8
+                            w += 24u64
+                            i += 8u32
                         }
                     }
-                    while i + 2u32 <= tris {
+                    if w + 12u64 <= end_w {
+                        let b = begin + i
+                        let q0 = std.simd.u32x4.from_array([b, b + 1u32, b + 2u32, b + 2u32])
+                        let q1 = std.simd.u32x4.from_array([b + 1u32, b + 3u32, b + 2u32, b + 3u32])
+                        let q2 = std.simd.u32x4.from_array([b + 4u32, b + 4u32, b + 3u32, b + 5u32])
+                        std.simd.u32x4.store_slice(q0, mut out_indices, w)
+                        std.simd.u32x4.store_slice(q1, mut out_indices, w + 4u64)
+                        std.simd.u32x4.store_slice(q2, mut out_indices, w + 8u64)
+                        w += 12u64
+                        i += 4u32
+                    }
+                    if w + 6u64 <= end_w {
                         let base = begin + i
                         out_indices[w] = base
                         out_indices[w + 1u64] = base + 1u32
@@ -863,7 +901,7 @@ pub fn rsx_expand_topology_indices_impl(
                         w += 6u64
                         i += 2u32
                     }
-                    if i < tris {
+                    if w + 3u64 <= end_w {
                         let odd = i & 1u32
                         let base = begin + i
                         out_indices[w] = base + odd
@@ -871,7 +909,12 @@ pub fn rsx_expand_topology_indices_impl(
                         out_indices[w + 2u64] = base + 2u32
                         w += 3u64
                     }
-                } else {
+                }
+            } else {
+                for s in 0u64..segments {
+                    let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let tris = count - 2u32
                     for i in 0u32..tris {
                         let odd = i & 1u32
                         let base = begin + i
@@ -1573,50 +1616,72 @@ pub fn blood_ppu_004BCB70(mut dst: [u8], count: u32, val: u32) -> i32 {
 
 @inline
 @overflow(wrap)
+priv fn spu_28F0_full(ls16: [u8], mut out_words: [u32]) -> i32 {
+    if out_words.len() >= 8u64 {
+        let w1 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 4u64))
+        let w2 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 8u64))
+        let w3 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 12u64))
+        out_words[0] = 0xFFFFFFFFu32; out_words[1] = w1; out_words[2] = w2; out_words[3] = w3
+        out_words[4] = 32u32
+        out_words[5] = std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
+        out_words[6] = std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
+        out_words[7] = std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
+    }
+    -1i32
+}
+
+@inline
+@overflow(wrap)
 pub fn spu_28F0_impl(mut ls16: [u8], mut out_words: [u32]) -> i32 {
     if ls16.len() < 16u64 { return -1i32 }
-    let raw = std.simd.u32x4.to_array(std.simd.u32x4.load(ls16, 0u64))
-    let w0 = std.u32.swap_bytes(raw[0])
-    let w1 = std.u32.swap_bytes(raw[1])
-    let w2 = std.u32.swap_bytes(raw[2])
-    let w3 = std.u32.swap_bytes(raw[3])
-    if w0 == 0xFFFFFFFFu32 {
-        if out_words.len() >= 8u64 {
-            out_words[0] = w0; out_words[1] = w1; out_words[2] = w2; out_words[3] = w3
-            out_words[4] = 32u32
-            out_words[5] = if w1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
-            out_words[6] = if w2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
-            out_words[7] = if w3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
-        }
-        return -1i32
+    // Process lane 0 first and guard lanes 1..3 stores individually so LLVM emits
+    // zero callee-saved pushes/pops, zero stack spills, and 4 clean 32-bit movbe
+    // stores (no SLP 16B vmovdqu merge / Zen 2 128b->32b STLF stall).
+    let raw0 = std.bytes.load_u32_le(ls16, 0u64)
+    if raw0 == 0xFFFFFFFFu32 {
+        return spu_28F0_full(ls16, mut out_words)
     }
-    let lz0 = std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
-    let lz1 = if w1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
-    let lz2 = if w2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
-    let lz3 = if w3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
-    let nw0 = w0 | (0x80000000u32 >> lz0)
-    let nw1 = if lz1 < 32u32 { w1 | (0x80000000u32 >> lz1) } else { w1 }
-    let nw2 = if lz2 < 32u32 { w2 | (0x80000000u32 >> lz2) } else { w2 }
-    let nw3 = if lz3 < 32u32 { w3 | (0x80000000u32 >> lz3) } else { w3 }
-    std.simd.u32x4.store(
-        std.simd.u32x4.from_array([
-            std.u32.swap_bytes(nw0),
-            std.u32.swap_bytes(nw1),
-            std.u32.swap_bytes(nw2),
-            std.u32.swap_bytes(nw3),
-        ]),
-        mut ls16,
-        0u64,
-    )
-    let r3_0 = 31u32 - lz0
-    if out_words.len() >= 8u64 {
-        out_words[0] = nw0; out_words[1] = nw1; out_words[2] = nw2; out_words[3] = nw3
-        out_words[4] = r3_0
-        out_words[5] = 31u32 - lz1
-        out_words[6] = 31u32 - lz2
-        out_words[7] = 31u32 - lz3
+    let w0 = std.u32.swap_bytes(raw0)
+    let idx0 = 31u32 - std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
+    let nw0 = w0 | (1u32 << idx0)
+    std.bytes.store_u32_le_slice(mut ls16, 0u64, std.u32.swap_bytes(nw0))
+
+    let has_out = out_words.len() >= 8u64
+    if has_out {
+        out_words[0] = nw0
+        out_words[4] = idx0
     }
-    r3_0.to_i32()
+    let raw1 = std.bytes.load_u32_le(ls16, 4u64)
+    if raw1 != 0xFFFFFFFFu32 {
+        let w1 = std.u32.swap_bytes(raw1)
+        let idx1 = 31u32 - std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
+        let nw1 = w1 | (1u32 << idx1)
+        std.bytes.store_u32_le_slice(mut ls16, 4u64, std.u32.swap_bytes(nw1))
+        if has_out { out_words[1] = nw1; out_words[5] = idx1 }
+    } else if has_out {
+        out_words[1] = 0xFFFFFFFFu32; out_words[5] = 0xFFFFFFFFu32
+    }
+    let raw2 = std.bytes.load_u32_le(ls16, 8u64)
+    if raw2 != 0xFFFFFFFFu32 {
+        let w2 = std.u32.swap_bytes(raw2)
+        let idx2 = 31u32 - std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
+        let nw2 = w2 | (1u32 << idx2)
+        std.bytes.store_u32_le_slice(mut ls16, 8u64, std.u32.swap_bytes(nw2))
+        if has_out { out_words[2] = nw2; out_words[6] = idx2 }
+    } else if has_out {
+        out_words[2] = 0xFFFFFFFFu32; out_words[6] = 0xFFFFFFFFu32
+    }
+    let raw3 = std.bytes.load_u32_le(ls16, 12u64)
+    if raw3 != 0xFFFFFFFFu32 {
+        let w3 = std.u32.swap_bytes(raw3)
+        let idx3 = 31u32 - std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
+        let nw3 = w3 | (1u32 << idx3)
+        std.bytes.store_u32_le_slice(mut ls16, 12u64, std.u32.swap_bytes(nw3))
+        if has_out { out_words[3] = nw3; out_words[7] = idx3 }
+    } else if has_out {
+        out_words[3] = 0xFFFFFFFFu32; out_words[7] = 0xFFFFFFFFu32
+    }
+    idx0.to_i32()
 }
 
 @export("blood_spu_28F0")

@@ -59,6 +59,10 @@
 #include <string.h>
 #include <math.h>
 
+#if defined(PNH_USE_BLOOD_HYBRID) && !defined(PS3RECOMP_BLOOD_HYBRID_H)
+#  include "ps3emu/blood_hybrid.h"
+#endif
+
 #if defined(__SSE4_1__) && !defined(PNH_FORCE_SCALAR)
 #  define PNH_USE_SSE41 1
 #  include <immintrin.h>
@@ -127,6 +131,22 @@ static inline int pnh_st_range_ok(uint32_t lo, uint32_t hi) {
                       !(g_v243a_stflag[lo >> 7] & 7u) &&
                       !(g_v243a_stflag[hi >> 7] & 7u));
 }
+static inline int pnh_bulk_ld_ok(uint32_t lo, uint64_t byte_len) {
+    return PNH_LIKELY(byte_len > 0u && byte_len <= 0xE0000000ULL &&
+                      (uint64_t)lo + byte_len <= 0xE0000000ULL);
+}
+static inline int pnh_bulk_st_ok(uint32_t lo, uint64_t byte_len) {
+    if (PNH_UNLIKELY(byte_len == 0u || lo < 0x1000u || byte_len > 0xE0000000ULL ||
+                     (uint64_t)lo + byte_len > 0xE0000000ULL))
+        return 0;
+    uint32_t hi = (uint32_t)((uint64_t)lo + byte_len - 1u);
+    uint32_t l0 = lo >> 7;
+    uint32_t l1 = hi >> 7;
+    for (uint32_t l = l0; l <= l1; l++) {
+        if (PNH_UNLIKELY(g_v243a_stflag[l] & 7u)) return 0;
+    }
+    return 1;
+}
 #else
 #  define PNH_HAS_V243A 0
 static inline int      pnh_gate_ok(void) { return 1; }
@@ -141,6 +161,12 @@ static inline void     pnh_st32(uint8_t* b, uint32_t a, uint32_t v) { (void)b; v
 static inline void     pnh_st64(uint8_t* b, uint32_t a, uint64_t v) { (void)b; vm_write64(a, v); }
 static inline void     pnh_stvx16(uint8_t* b, uint32_t ea, const void* s) { (void)b; (ppu_stvx16)(ea, s); }
 static inline int      pnh_st_range_ok(uint32_t lo, uint32_t hi) { (void)lo; (void)hi; return 0; }
+static inline int      pnh_bulk_ld_ok(uint32_t lo, uint64_t byte_len) {
+    return PNH_LIKELY(byte_len > 0u && (uint64_t)lo + byte_len <= g_ppu_ld_lim);
+}
+static inline int      pnh_bulk_st_ok(uint32_t lo, uint64_t byte_len) {
+    (void)lo; (void)byte_len; return 0;
+}
 #endif
 
 static inline float pnh_ldf32(uint8_t* b, uint32_t a) {
@@ -1368,5 +1394,194 @@ static inline int ppu_native_002AF2F8(ppu_context* ctx) {
     return 1;
 }
 #endif /* !PNH_NO_CALLBACKS */
+
+/* ===========================================================================
+ * 5. func_0047B898 -- Contiguous big-endian u32 linear table search (pure leaf)
+ *    Inputs:  r3 = struct { u32 data_ptr; i32 count; }*, r4 = u32* needle_ptr
+ *    Returns: r3 = sign-extended int32 matching index, or -1 if absent
+ *    Uses Pure-Blood bridge when blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)
+ *    is active; otherwise falls back to portable AVX2/SSE4.1/scalar C search.
+ * =========================================================================*/
+static inline int ppu_native_0047B898(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t hdr_ea = (uint32_t)ctx->gpr[3];
+    const int32_t count = (int32_t)pnh_ld32(vmb, hdr_ea + 4u);
+    if (PNH_UNLIKELY(count <= 0)) {
+        ctx->gpr[3] = (uint64_t)(int64_t)-1;
+        return 1;
+    }
+    const uint32_t data_ea = pnh_ld32(vmb, hdr_ea);
+    const uint32_t needle  = pnh_ld32(vmb, (uint32_t)ctx->gpr[4]);
+    const uint32_t n = (uint32_t)count;
+    const uint64_t byte_span = (uint64_t)n * 4u;
+
+    if (PNH_LIKELY(pnh_bulk_ld_ok(data_ea, byte_span))) {
+        const uint8_t* p = vmb + data_ea;
+#if defined(PS3RECOMP_BLOOD_HYBRID_H)
+        if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
+            int idx = -1;
+            if (blood_hybrid_ppu_47B898_table_search(p, (size_t)byte_span, n, needle, &idx)) {
+                ctx->gpr[3] = (uint64_t)(int64_t)idx;
+                return 1;
+            }
+        }
+#endif
+        const uint32_t needle_be = PNH_BSWAP32(needle);
+        uint32_t i = 0u;
+#if PNH_USE_AVX2
+        const __m256i vn8 = _mm256_set1_epi32((int)needle_be);
+        for (; i + 16u <= n; i += 16u) {
+            const __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(p + (size_t)i * 4u));
+            const __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(p + (size_t)i * 4u + 32u));
+            const uint32_t m0 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v0, vn8)));
+            const uint32_t m1 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(v1, vn8)));
+            if ((m0 | m1) != 0u) {
+                uint32_t hit = m0 ? (i + (uint32_t)__builtin_ctz(m0))
+                                  : (i + 8u + (uint32_t)__builtin_ctz(m1));
+                ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)hit;
+                return 1;
+            }
+        }
+#endif
+#if PNH_USE_SSE41
+        const __m128i vn4 = _mm_set1_epi32((int)needle_be);
+        for (; i + 4u <= n; i += 4u) {
+            const __m128i v = _mm_loadu_si128((const __m128i*)(const void*)(p + (size_t)i * 4u));
+            const uint32_t m = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, vn4)));
+            if (m != 0u) {
+                uint32_t hit = i + (uint32_t)__builtin_ctz(m);
+                ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)hit;
+                return 1;
+            }
+        }
+#endif
+        for (; i < n; i++) {
+            uint32_t w;
+            memcpy(&w, p + (size_t)i * 4u, 4);
+            if (w == needle_be) {
+                ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)i;
+                return 1;
+            }
+        }
+        ctx->gpr[3] = (uint64_t)(int64_t)-1;
+        return 1;
+    }
+
+    for (uint32_t i = 0u; i < n; i++) {
+        if (pnh_ld32(vmb, data_ea + i * 4u) == needle) {
+            ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)i;
+            return 1;
+        }
+    }
+    ctx->gpr[3] = (uint64_t)(int64_t)-1;
+    return 1;
+}
+
+/* ===========================================================================
+ * 6. func_0041D028 -- CTaskMgr 7-lane BE u16 min fence poll (pure leaf)
+ *    Inputs:  r3 = mgr_ea, r4 = bucket, r5 = target
+ *    Returns: r3 = 1 if min(slot+0x42..0x4E u16 BE) >= target, else 0
+ * =========================================================================*/
+static inline int ppu_native_0041D028(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t mgr_ea = (uint32_t)ctx->gpr[3];
+    const uint32_t bucket = (uint32_t)ctx->gpr[4];
+    const uint32_t target = (uint32_t)ctx->gpr[5];
+    const uint32_t base = pnh_ld32(vmb, mgr_ea);
+    const uint32_t slot = base + 0x40u + ((bucket << 4) & 0xFFFFFFF0u);
+
+    if (PNH_LIKELY(pnh_bulk_ld_ok(slot, 16u))) {
+        const uint8_t* s16 = vmb + slot;
+#if defined(PS3RECOMP_BLOOD_HYBRID_H)
+        if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
+            uint32_t done = 0u;
+            if (blood_hybrid_ppu_0041D028(s16, target, &done)) {
+                ctx->gpr[3] = (uint64_t)done;
+                return 1;
+            }
+        }
+#endif
+        uint32_t w0, w1, w2, w3;
+        memcpy(&w0, s16 +  0, 4); w0 = PNH_BSWAP32(w0);
+        memcpy(&w1, s16 +  4, 4); w1 = PNH_BSWAP32(w1);
+        memcpy(&w2, s16 +  8, 4); w2 = PNH_BSWAP32(w2);
+        memcpy(&w3, s16 + 12, 4); w3 = PNH_BSWAP32(w3);
+        uint32_t m = w0 & 0xFFFFu;
+        uint32_t c1 = w1 >> 16;    if (c1 < m) m = c1;
+        uint32_t c2 = w1 & 0xFFFFu; if (c2 < m) m = c2;
+        uint32_t c3 = w2 >> 16;    if (c3 < m) m = c3;
+        uint32_t c4 = w2 & 0xFFFFu; if (c4 < m) m = c4;
+        uint32_t c5 = w3 >> 16;    if (c5 < m) m = c5;
+        uint32_t c6 = w3 & 0xFFFFu; if (c6 < m) m = c6;
+        ctx->gpr[3] = (m < target) ? 0u : 1u;
+        return 1;
+    }
+
+    uint32_t m = pnh_ld16(vmb, slot + 2u);
+    for (uint32_t k = 4u; k <= 14u; k += 2u) {
+        uint32_t c = pnh_ld16(vmb, slot + k);
+        if (c < m) m = c;
+    }
+    ctx->gpr[3] = (m < target) ? 0u : 1u;
+    return 1;
+}
+
+/* ===========================================================================
+ * 7. func_004BCB70 -- Bulk big-endian u32 ring/vector fill (pure leaf)
+ *    Inputs:  r3 = vec_ea ({u32 data; u32 len;}), r4 = count (i32), r5 = val_ea
+ *    Writes count copies of *(u32*)val_ea at data + len*4 and advances len once.
+ * =========================================================================*/
+static inline int ppu_native_004BCB70(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const int32_t count = (int32_t)ctx->gpr[4];
+    if (PNH_UNLIKELY(count <= 0)) return 1;
+
+    const uint32_t vec_ea = (uint32_t)ctx->gpr[3];
+    const uint32_t val_ea = (uint32_t)ctx->gpr[5];
+    const uint32_t data_ea = pnh_ld32(vmb, vec_ea);
+    const uint32_t len = pnh_ld32(vmb, vec_ea + 4u);
+    const uint32_t val = pnh_ld32(vmb, val_ea);
+    const uint32_t n = (uint32_t)count;
+    const uint32_t cur = data_ea + (len << 2);
+    const uint64_t byte_len = (uint64_t)n * 4u;
+
+    if (PNH_LIKELY(pnh_bulk_st_ok(cur, byte_len))) {
+        uint8_t* dst = vmb + cur;
+#if defined(PS3RECOMP_BLOOD_HYBRID_H)
+        if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
+            int written = 0;
+            if (blood_hybrid_ppu_004BCB70(dst, (size_t)byte_len, n, val, &written) &&
+                written == count) {
+                pnh_st32(vmb, vec_ea + 4u, len + n);
+                return 1;
+            }
+        }
+#endif
+        const uint32_t be = PNH_BSWAP32(val);
+        uint32_t i = 0u;
+#if PNH_USE_AVX2
+        const __m256i v8 = _mm256_set1_epi32((int)be);
+        for (; i + 8u <= n; i += 8u)
+            _mm256_storeu_si256((__m256i*)(void*)(dst + (size_t)i * 4u), v8);
+#endif
+#if PNH_USE_SSE41
+        const __m128i v4 = _mm_set1_epi32((int)be);
+        for (; i + 4u <= n; i += 4u)
+            _mm_storeu_si128((__m128i*)(void*)(dst + (size_t)i * 4u), v4);
+#endif
+        for (; i < n; i++)
+            memcpy(dst + (size_t)i * 4u, &be, 4);
+        pnh_st32(vmb, vec_ea + 4u, len + n);
+        return 1;
+    }
+
+    for (uint32_t i = 0u; i < n; i++)
+        pnh_st32(vmb, cur + i * 4u, val);
+    pnh_st32(vmb, vec_ea + 4u, len + n);
+    return 1;
+}
 
 #endif /* PPU_NATIVE_HOT_H */

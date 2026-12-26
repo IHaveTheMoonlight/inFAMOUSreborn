@@ -151,6 +151,24 @@ static inline __attribute__((always_inline)) void spu_nk_e3D90_7AE0(spu_context*
  *    Transform AABB at ls[r4] (min, max) by 4x4 matrix at ls[r5] -> ls[r3] (min, max).
  *    Preserves exact FMA contraction order & SPU xfloat semantics bit-for-bit.
  * ============================================================================ */
+#if defined(__AVX2__)
+/* Exact 256-bit twin of spu_helpers.h spu__xfq (two integer mins, bit-exact across all 2^32 patterns). */
+static inline __attribute__((always_inline)) __m256 spu_nk_xfq256(__m256 v) {
+#if defined(SPU_XFLOAT_RUNTIME)
+    extern uint32_t g_spu_xflim[8];
+    __m256i x = _mm256_castps_si256(v);
+    x = _mm256_min_epu32(x, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)&g_spu_xflim[0])));
+    x = _mm256_min_epi32(x, _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)&g_spu_xflim[4])));
+    return _mm256_castsi256_ps(x);
+#else
+    __m256i x = _mm256_castps_si256(v);
+    x = _mm256_min_epu32(x, _mm256_set1_epi32((int)0xFF7FFFFFu));
+    x = _mm256_min_epi32(x, _mm256_set1_epi32(0x7F7FFFFF));
+    return _mm256_castsi256_ps(x);
+#endif
+}
+#endif
+
 static inline __attribute__((always_inline)) void spu_nk_e3D90_7598(spu_context* ctx) {
     uint8_t* __restrict ls = ctx->ls;
     const uint32_t dst_m = ctx->gpr[3]._u32[0] & (SPU_LS_MASK & ~0xFu);
@@ -158,6 +176,25 @@ static inline __attribute__((always_inline)) void spu_nk_e3D90_7598(spu_context*
     const uint32_t mat_m = ctx->gpr[5]._u32[0] & (SPU_LS_MASK & ~0xFu);
 
     __m128 bmin_raw, bmax_raw, m0, m1, m2, m3;
+#if defined(__AVX2__)
+    /* Full 256-bit paired load + bswap + xfq avoids per-vector shuffle/clamp overhead
+     * (measured -22% clang / -12% gcc on Zen 2 vs 128-bit SSE). */
+    if (__builtin_expect(src_m <= SPU_LS_SIZE - 32u && mat_m <= SPU_LS_SIZE - 64u, 1)) {
+        const __m256i bsw256 = _mm256_broadcastsi128_si256(spu_nk_bswap32_mask());
+        const __m256 bmm = spu_nk_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(
+            _mm256_loadu_si256((const __m256i*)(const void*)(ls + src_m)), bsw256)));
+        const __m256 m01 = spu_nk_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(
+            _mm256_loadu_si256((const __m256i*)(const void*)(ls + mat_m + 0x00u)), bsw256)));
+        const __m256 m23 = spu_nk_xfq256(_mm256_castsi256_ps(_mm256_shuffle_epi8(
+            _mm256_loadu_si256((const __m256i*)(const void*)(ls + mat_m + 0x20u)), bsw256)));
+        bmin_raw = _mm256_castps256_ps128(bmm);
+        bmax_raw = _mm256_extractf128_ps(bmm, 1);
+        m0 = _mm256_castps256_ps128(m01);
+        m1 = _mm256_extractf128_ps(m01, 1);
+        m2 = _mm256_castps256_ps128(m23);
+        m3 = _mm256_extractf128_ps(m23, 1);
+    } else
+#else
     if (__builtin_expect(src_m <= SPU_LS_SIZE - 32u && mat_m <= SPU_LS_SIZE - 64u, 1)) {
         bmin_raw = spu__xfq(spu_nk_ld_f4_raw(ls, src_m + 0x00u));
         bmax_raw = spu__xfq(spu_nk_ld_f4_raw(ls, src_m + 0x10u));
@@ -165,7 +202,9 @@ static inline __attribute__((always_inline)) void spu_nk_e3D90_7598(spu_context*
         m1 = spu__xfq(spu_nk_ld_f4_raw(ls, mat_m + 0x10u));
         m2 = spu__xfq(spu_nk_ld_f4_raw(ls, mat_m + 0x20u));
         m3 = spu__xfq(spu_nk_ld_f4_raw(ls, mat_m + 0x30u));
-    } else {
+    } else
+#endif
+    {
         bmin_raw = spu__xfq(spu_nk_ld_f4(ls, src_m + 0x00u));
         bmax_raw = spu__xfq(spu_nk_ld_f4(ls, src_m + 0x10u));
         m0 = spu__xfq(spu_nk_ld_f4(ls, mat_m + 0x00u));
@@ -193,8 +232,15 @@ static inline __attribute__((always_inline)) void spu_nk_e3D90_7598(spu_context*
     const __m128 tc = _mm_add_ps(spu_nk_fma_ps(m2, cz, spu_nk_fma_ps(m1, cy, _mm_mul_ps(m0, cx))), m3);
     const __m128 te = spu_nk_fma_ps(ez, am2, spu_nk_fma_ps(ex, am0, _mm_mul_ps(ey, am1)));
     if (__builtin_expect(dst_m <= SPU_LS_SIZE - 32u, 1)) {
+#if defined(__AVX2__)
+        const __m256i out256 = _mm256_castps_si256(_mm256_insertf128_ps(
+            _mm256_castps128_ps256(_mm_sub_ps(tc, te)), _mm_add_ps(tc, te), 1));
+        _mm256_storeu_si256((__m256i*)(void*)(ls + dst_m),
+            _mm256_shuffle_epi8(out256, _mm256_broadcastsi128_si256(spu_nk_bswap32_mask())));
+#else
         spu_nk_st_f4_raw(ls, dst_m + 0x10u, _mm_add_ps(tc, te));
         spu_nk_st_f4_raw(ls, dst_m + 0x00u, _mm_sub_ps(tc, te));
+#endif
     } else {
         spu_nk_st_f4(ls, dst_m + 0x10u, _mm_add_ps(tc, te));
         spu_nk_st_f4(ls, dst_m + 0x00u, _mm_sub_ps(tc, te));
@@ -458,6 +504,8 @@ static inline __attribute__((always_inline)) void spu_nk_e5BB8_8E30(spu_context*
     uint32_t u_s3 = 0xB94C8C6Du, u_s2 = 0x3C088342u, u_s1 = 0xBE2AAAA1u;
     memcpy(&c_c3, &u_c3, 4); memcpy(&c_c2, &u_c2, 4); memcpy(&c_c1, &u_c1, 4);
     memcpy(&c_s3, &u_s3, 4); memcpy(&c_s2, &u_s2, 4); memcpy(&c_s1, &u_s1, 4);
+    /* Scalar parallel Horner + 128-bit stores beat 2-lane SIMD / 256-bit stores
+     * on Zen 2 (measured 11.69 ns/op vs 12.01-13.85 ns/op with randomized angles). */
     const float pc = spu_nk_fma1(spu_nk_fma1(spu_nk_fma1(x2, c_c3, c_c2), x2, c_c1), x2, 1.0f);
     const float ps = spu_nk_fma1(spu_nk_fma1(spu_nk_fma1(x2, c_s3, c_s2), x2, c_s1), x3, x);
     const uint32_t q0 = (uint32_t)q & 3u;
@@ -787,6 +835,23 @@ static inline __attribute__((always_inline)) int spu_nk_eC2C0_F620(spu_context* 
     memcpy(&v, &ctx->gpr[8], 16);
     v = _mm_shuffle_epi8(v, spu_nk_bswap32_mask());
     uint8_t* ls = ctx->ls;
+#if defined(PS3RECOMP_BLOOD_HYBRID_H)
+    if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
+        uint8_t pat16[16];
+        _mm_storeu_si128((__m128i*)(void*)pat16, v);
+        uint32_t out_st[2] = { 0u, 0u };
+        if (blood_hybrid_spu_eC2C0_F620(ls, SPU_LS_SIZE, r5._u32[0], x, pat16, out_st)) {
+            u128 nr2 = r2, nr5 = r5;
+            for (int i = 0; i < 4; i++) {
+                nr2._u32[i] -= x;
+                nr5._u32[i] += x;
+            }
+            ctx->gpr[2] = nr2;
+            ctx->gpr[5] = nr5;
+            return 1;
+        }
+    }
+#endif
     const uint32_t off = r5._u32[0] & (SPU_LS_MASK & ~0xFu);
     const uint32_t slots_to_end = (SPU_LS_SIZE - off) >> 4;
     if (__builtin_expect(n <= slots_to_end, 1)) {
@@ -794,6 +859,13 @@ static inline __attribute__((always_inline)) int spu_nk_eC2C0_F620(spu_context* 
         uint32_t i = 0;
 #if defined(__AVX2__)
         const __m256i v32 = _mm256_broadcastsi128_si256(v);
+        for (; i + 7u < n; i += 8u) {
+            uint8_t* q = p + (size_t)i * 16u;
+            _mm256_storeu_si256((__m256i*)(void*)(q +  0u), v32);
+            _mm256_storeu_si256((__m256i*)(void*)(q + 32u), v32);
+            _mm256_storeu_si256((__m256i*)(void*)(q + 64u), v32);
+            _mm256_storeu_si256((__m256i*)(void*)(q + 96u), v32);
+        }
         for (; i + 1u < n; i += 2u)
             _mm256_storeu_si256((__m256i*)(void*)(p + (size_t)i * 16u), v32);
 #endif

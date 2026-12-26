@@ -26,30 +26,56 @@
 #include "sys_vm.h"
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
+
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  define VM_ALIGN64 __declspec(align(64))
+#  define VM_BSWAP32(x) _byteswap_ulong((unsigned long)(x))
+#else
+#  define VM_ALIGN64 __attribute__((aligned(64)))
+#  define VM_BSWAP32(x) __builtin_bswap32((uint32_t)(x))
+#endif
 
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-sys_vm_map_info g_sys_vm_maps[SYS_VM_MAX];
+VM_ALIGN64 sys_vm_map_info g_sys_vm_maps[SYS_VM_MAX];
 
 /* Bump pointer inside the sys_vm window (mappings are never reused) */
 static uint32_t s_vm_bump_ptr = SYS_VM_REGION_BASE;
+static int      s_vm_active_count = 0;
+static int      s_vm_mru = 0;
 
-static void write_be32(uint32_t addr, uint32_t val)
-{
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
+#ifdef _WIN32
+static SRWLOCK s_vm_lock = SRWLOCK_INIT;
+static void vm_lock(void)   { AcquireSRWLockExclusive(&s_vm_lock); }
+static void vm_unlock(void) { ReleaseSRWLockExclusive(&s_vm_lock); }
+#else
+#  include <pthread.h>
+static pthread_mutex_t s_vm_lock = PTHREAD_MUTEX_INITIALIZER;
+static void vm_lock(void)   { pthread_mutex_lock(&s_vm_lock); }
+static void vm_unlock(void) { pthread_mutex_unlock(&s_vm_lock); }
 #endif
-    *p = val;
+
+static inline void write_be32(uint32_t addr, uint32_t val)
+{
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    val = VM_BSWAP32(val);
+#endif
+    memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
-static sys_vm_map_info* find_map(uint32_t addr)
+static inline sys_vm_map_info* find_map_locked(uint32_t addr)
 {
+    if (s_vm_active_count == 0) return NULL;
+    sys_vm_map_info* mru = &g_sys_vm_maps[s_vm_mru];
+    if (mru->active && mru->addr == addr) return mru;
     for (int i = 0; i < SYS_VM_MAX; i++) {
-        if (g_sys_vm_maps[i].active && g_sys_vm_maps[i].addr == addr)
+        if (g_sys_vm_maps[i].active && g_sys_vm_maps[i].addr == addr) {
+            s_vm_mru = i;
             return &g_sys_vm_maps[i];
+        }
     }
     return NULL;
 }
@@ -67,24 +93,32 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     uint32_t addr_out = LV2_ARG_PTR(ctx, 5);
 
     if (vsize == 0 || psize == 0 ||
-        (vsize % SYS_VM_VSIZE_ALIGN) != 0 ||
-        (psize % SYS_VM_PSIZE_ALIGN) != 0 ||
+        (vsize & (SYS_VM_VSIZE_ALIGN - 1u)) != 0 ||
+        (psize & (SYS_VM_PSIZE_ALIGN - 1u)) != 0 ||
         vsize > (SYS_VM_REGION_END - SYS_VM_REGION_BASE))
         return (int64_t)(int32_t)CELL_EINVAL;
 
-    if (s_vm_bump_ptr + vsize > SYS_VM_REGION_END)
+    vm_lock();
+
+    if (vsize > (SYS_VM_REGION_END - s_vm_bump_ptr)) {
+        vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
+    }
 
     int slot = -1;
     for (int i = 0; i < SYS_VM_MAX; i++) {
         if (!g_sys_vm_maps[i].active) { slot = i; break; }
     }
-    if (slot < 0)
+    if (slot < 0) {
+        vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
+    }
 
     uint32_t base = s_vm_bump_ptr;
-    if (vm_commit(base, vsize) != CELL_OK)
+    if (vm_commit(base, vsize) != CELL_OK) {
+        vm_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
+    }
     /* freshly committed pages are already zeroed by the OS */
     s_vm_bump_ptr += vsize;
 
@@ -93,6 +127,10 @@ int64_t sys_vm_memory_map(ppu_context* ctx)
     m->addr   = base;
     m->vsize  = vsize;
     m->psize  = psize;
+    s_vm_active_count++;
+    s_vm_mru = slot;
+
+    vm_unlock();
 
     if (addr_out != 0)
         write_be32(addr_out, base);
@@ -111,14 +149,19 @@ int64_t sys_vm_unmap(ppu_context* ctx)
 {
     uint32_t addr = LV2_ARG_U32(ctx, 0);
 
-    sys_vm_map_info* m = find_map(addr);
-    if (!m)
+    vm_lock();
+    sys_vm_map_info* m = find_map_locked(addr);
+    if (!m) {
+        vm_unlock();
         return (int64_t)(int32_t)CELL_EINVAL;
+    }
 
     /* Keep the pages committed: stale guest pointers into the region then
      * read zeros/old data instead of faulting the whole process. The window
      * is bump-allocated, so the range is never handed out again. */
     m->active = 0;
+    s_vm_active_count--;
+    vm_unlock();
 
     fprintf(stderr, "[sys_vm] unmap(0x%08X)\n", addr);
     return CELL_OK;
@@ -136,11 +179,18 @@ int64_t sys_vm_append_memory(ppu_context* ctx)
     uint32_t addr = LV2_ARG_U32(ctx, 0);
     uint32_t size = LV2_ARG_U32(ctx, 1);
 
-    sys_vm_map_info* m = find_map(addr);
-    if (!m || size == 0 || (size % SYS_VM_PSIZE_ALIGN) != 0)
+    if (size == 0 || (size & (SYS_VM_PSIZE_ALIGN - 1u)) != 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 
+    vm_lock();
+    sys_vm_map_info* m = find_map_locked(addr);
+    if (!m || size > (UINT32_MAX - m->psize)) {
+        vm_unlock();
+        return (int64_t)(int32_t)CELL_EINVAL;
+    }
+
     m->psize += size;
+    vm_unlock();
     return CELL_OK;
 }
 
@@ -149,11 +199,18 @@ int64_t sys_vm_return_memory(ppu_context* ctx)
     uint32_t addr = LV2_ARG_U32(ctx, 0);
     uint32_t size = LV2_ARG_U32(ctx, 1);
 
-    sys_vm_map_info* m = find_map(addr);
-    if (!m || size == 0 || (size % SYS_VM_PSIZE_ALIGN) != 0 || size > m->psize)
+    if (size == 0 || (size & (SYS_VM_PSIZE_ALIGN - 1u)) != 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 
+    vm_lock();
+    sys_vm_map_info* m = find_map_locked(addr);
+    if (!m || size > m->psize) {
+        vm_unlock();
+        return (int64_t)(int32_t)CELL_EINVAL;
+    }
+
     m->psize -= size;
+    vm_unlock();
     return CELL_OK;
 }
 
@@ -173,8 +230,12 @@ int64_t sys_vm_advisory_nop(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 void sys_vm_init(lv2_syscall_table* tbl)
 {
+    vm_lock();
     memset(g_sys_vm_maps, 0, sizeof(g_sys_vm_maps));
     s_vm_bump_ptr = SYS_VM_REGION_BASE;
+    s_vm_active_count = 0;
+    s_vm_mru = 0;
+    vm_unlock();
 
     lv2_syscall_register(tbl, SYS_VM_MEMORY_MAP,           sys_vm_memory_map);
     lv2_syscall_register(tbl, SYS_VM_MEMORY_MAP_DIFFERENT, sys_vm_memory_map);

@@ -49,6 +49,7 @@ extern int32_t blood_ppu_mem_is_fast_store(uint32_t addr, uint32_t width_bytes, 
 extern uint8_t blood_ppu_mem_line_flags(uint32_t addr, uint32_t fifo_put_addr, uint32_t spu_reserved);
 extern uint64_t blood_ppu_rlwinm(uint32_t v, uint32_t sh, uint32_t mb, uint32_t me);
 extern int32_t blood_resolve_nid_name(uint32_t nid, uint8_t *out_ptr, size_t out_len);
+extern uint64_t blood_rsx_count_key_transitions(const uint32_t *lo_ptr, size_t lo_len, const uint32_t *hi_ptr, size_t hi_len, uint64_t init_prev);
 extern int32_t blood_rsx_expand_topology_indices(uint32_t primitive, uint32_t source_refs, const uint32_t *cuts_ptr, size_t cuts_len, const uint32_t *occ_to_unique_ptr, size_t occ_to_unique_len, uint32_t *out_indices_ptr, size_t out_indices_len);
 extern int32_t blood_rsx_fp_decompile_hlsl(const uint8_t *ucode_ptr, size_t ucode_len, uint32_t ctrl, uint32_t tex_cube_mask, uint32_t buffered, uint8_t *out_ptr, size_t out_len);
 extern int32_t blood_rsx_fp_decompile_hlsl_ex(const uint8_t *ucode_ptr, size_t ucode_len, uint32_t ctrl, uint32_t tex_cube_mask, uint32_t buffered, uint8_t *out_ptr, size_t out_len, uint32_t *out_kcount_ptr, size_t out_kcount_len);
@@ -69,6 +70,7 @@ extern int32_t blood_rsx_vertex_decode_element(uint32_t vtype, uint32_t size, co
 extern uint32_t blood_rsx_vertex_element_index(uint32_t vertex_id, uint32_t base_index, uint32_t frequency, uint32_t modulo);
 extern int32_t blood_rsx_vp_analyze_inputs(const uint8_t *ucode_ptr, size_t ucode_len, uint32_t *out_mask_ptr, size_t out_mask_len, uint32_t *out_exact_ptr, size_t out_exact_len);
 extern int32_t blood_rsx_vp_decompile_hlsl(const uint8_t *ucode_ptr, size_t ucode_len, uint32_t vtex_mask, uint32_t branch_base, uint8_t *out_ptr, size_t out_len);
+extern int32_t blood_rsx_vtx_bswap_unpack(const uint8_t *src_be_ptr, size_t src_be_len, uint8_t *dst_le_ptr, size_t dst_le_len, uint64_t vec4_count);
 extern uint64_t blood_rtc_datetime_to_tick(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t minute, uint32_t second, uint32_t usec);
 extern int32_t blood_rtc_get_day_of_week(int32_t year, int32_t month, int32_t day);
 extern int32_t blood_rtc_get_days_in_month(int32_t year, int32_t month);
@@ -80,8 +82,10 @@ extern int32_t blood_sha1_hash(const uint8_t *data_ptr, size_t data_len, uint8_t
 extern int32_t blood_spu_28F0(uint8_t *ls16_ptr, size_t ls16_len, uint32_t *out_words_ptr, size_t out_words_len);
 extern int32_t blood_spu_28F0_batch(uint8_t *ls16_ptr, size_t ls16_len, uint32_t count, uint32_t *out_words_ptr, size_t out_words_len);
 extern int32_t blood_spu_2930(uint32_t start_bit, uint32_t bit_len, uint32_t *out8_ptr, size_t out8_len);
+extern int64_t blood_spu_5334_qaabb_cull(const float *planes16_ptr, size_t planes16_len, const float *mat16_ptr, size_t mat16_len, const uint8_t *qaabb_bytes_ptr, size_t qaabb_bytes_len, uint8_t *vis_out_ptr, size_t vis_out_len, uint64_t count);
 extern int32_t blood_spu_aabb_unpack_be(const uint8_t *src8_ptr, size_t src8_len, float *out_minmax_ptr, size_t out_minmax_len);
 extern int32_t blood_spu_channel_is_mfc(uint32_t ch);
+extern int32_t blood_spu_e3D90_4210_sort(const uint8_t *inn_ptr, size_t inn_len, uint8_t *out_ptr, size_t out_len, uint8_t *hdr240_ptr, size_t hdr240_len, uint32_t count);
 extern int32_t blood_spu_eC2C0_F620(uint8_t *ls_ptr, size_t ls_len, uint32_t addr, uint32_t size_bytes, const uint8_t *pat16_ptr, size_t pat16_len, uint32_t *out_state_ptr, size_t out_state_len);
 extern uint32_t blood_spu_mfc_classify(uint32_t cmd);
 extern int32_t blood_spu_shufb(const uint8_t *a16_ptr, size_t a16_len, const uint8_t *b16_ptr, size_t b16_len, const uint8_t *pat16_ptr, size_t pat16_len, uint8_t *out16_ptr, size_t out16_len);

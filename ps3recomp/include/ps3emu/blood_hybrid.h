@@ -172,6 +172,18 @@ int blood_hybrid_ppu_0041D028(const u8 slot16[16], u32 target, u32* out_done);
 int blood_hybrid_ppu_004BCB70(u8* dst, size_t dst_len, u32 count, u32 val, int* out_written);
 int blood_hybrid_spu_28F0(u8 ls16[16], u32 out_words[8], int* out_tag);
 int blood_hybrid_spu_2930(u32 start_bit, u32 bit_len, u32 out8[8]);
+int blood_hybrid_rsx_vtx_bswap_unpack(const u8* src_be, size_t src_len,
+                                      u8* dst_le, size_t dst_len, u64 vec4_count);
+int blood_hybrid_rsx_count_key_transitions(const u32* lo, size_t lo_len,
+                                           const u32* hi, size_t hi_len,
+                                           u64 init_prev, u64* out_count);
+int blood_hybrid_spu_e3D90_4210_sort(const u8* in_records, size_t in_len,
+                                     u8* out_payloads, size_t out_len,
+                                     u8 hdr240[240], u32 count);
+int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16[16],
+                                     const u8* qaabb_bytes, size_t qaabb_len,
+                                     u8* vis_out, size_t vis_len, u64 count,
+                                     u64* out_visible);
 
 /* Record a fallback when a Blood-decompiled shader fails D3DCompile. */
 void blood_hybrid_note_fallback(blood_module_id mod, const char* reason);

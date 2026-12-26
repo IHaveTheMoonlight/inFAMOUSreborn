@@ -1098,11 +1098,78 @@ priv const FP_SAT_END_32: [u8; 32] = [
     40u8, 95u8, 118u8, 41u8, 59u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
 
-priv const HLSL_FP_HDR_BUF_PFX: str =
-    "struct PSInput {\n    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n    float4 fog : FOG;\n    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n    bool rsx_face : SV_IsFrontFace;\n};\nTexture2D    rsx_tex[16] : register(t0);\nSamplerState rsx_samp[16] : register(s0);\ncbuffer PSConstants : register(b1) {\n    float4 fp_constants["
+priv const FP_TEX0_9_32: [u8; 320] = [
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 48u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 48u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 49u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 49u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 50u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 50u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 51u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 51u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 52u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 52u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 53u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 53u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 54u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 54u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 55u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 55u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 56u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 56u8, 93u8, 44u8, 32u8, 40u8,
+    114u8, 115u8, 120u8, 95u8, 116u8, 101u8, 120u8, 91u8, 57u8, 93u8, 46u8, 83u8, 97u8, 109u8, 112u8, 108u8,
+    101u8, 40u8, 114u8, 115u8, 120u8, 95u8, 115u8, 97u8, 109u8, 112u8, 91u8, 57u8, 93u8, 44u8, 32u8, 40u8,
+]
 
-priv const HLSL_FP_HDR_BUF_SFX: str =
-    "];\n    float4 fp_alpha;\n};\nfloat4 main(PSInput input) : SV_TARGET {\n    float4 r[48]; float4 h[48];\n    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n"
+priv const FP_DST_R0_9_32: [u8; 320] = [
+    32u8, 114u8, 91u8, 48u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 49u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 50u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 51u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 52u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 53u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 54u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 55u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 56u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    32u8, 114u8, 91u8, 57u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8, 118u8, 46u8,
+    120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+priv const FP_CDST_R0_9_32: [u8; 320] = [
+    41u8, 59u8, 32u8, 114u8, 91u8, 48u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 49u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 50u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 51u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 52u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 53u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 54u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 55u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 56u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    41u8, 59u8, 32u8, 114u8, 91u8, 57u8, 93u8, 46u8, 120u8, 121u8, 122u8, 119u8, 32u8, 61u8, 32u8, 95u8,
+    118u8, 46u8, 120u8, 121u8, 122u8, 119u8, 59u8, 32u8, 125u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+priv const FP_HDR_CONST_OFF: u64 = 485u64
+priv const HLSL_FP_HDR_BUF_FULL: str =
+    "struct PSInput {\n    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n    float4 fog : FOG;\n    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n    bool rsx_face : SV_IsFrontFace;\n};\nTexture2D    rsx_tex[16] : register(t0);\nSamplerState rsx_samp[16] : register(s0);\ncbuffer PSConstants : register(b1) {\n    float4 fp_constants[1];\n    float4 fp_alpha;\n};\nfloat4 main(PSInput input) : SV_TARGET {\n    float4 r[48]; float4 h[48];\n    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n"
 
 priv const HLSL_FP_EPI_R: str = "    float4 _o = r[0];\n    return (_o == _o) ? _o : (float4)0;\n}\n"
 priv const HLSL_FP_EPI_H: str = "    float4 _o = h[0];\n    return (_o == _o) ? _o : (float4)0;\n}\n"
@@ -2636,6 +2703,108 @@ priv fn raw_fp_tex_arr_slow(mut dst: [u8], p: u64, tu: u32) -> u64 {
     raw_copy_bytes(mut dst, p, FP_TEX_ARR_SAMPLE_LUT[(tu & 15u32).to_u64()])
 }
 
+priv const FP_PFX_U64: [u64; 4] = [0x0000000000000000u64, 0x000000000000282Du64, 0x0000000028736261u64, 0x000028736261282Du64]
+priv const FP_RH_SRC_U64: [u64; 128] = [
+    0x002E295D305B7228u64, 0x002E295D315B7228u64, 0x002E295D325B7228u64, 0x002E295D335B7228u64,
+    0x002E295D345B7228u64, 0x002E295D355B7228u64, 0x002E295D365B7228u64, 0x002E295D375B7228u64,
+    0x002E295D385B7228u64, 0x002E295D395B7228u64, 0x2E295D30315B7228u64, 0x2E295D31315B7228u64,
+    0x2E295D32315B7228u64, 0x2E295D33315B7228u64, 0x2E295D34315B7228u64, 0x2E295D35315B7228u64,
+    0x2E295D36315B7228u64, 0x2E295D37315B7228u64, 0x2E295D38315B7228u64, 0x2E295D39315B7228u64,
+    0x2E295D30325B7228u64, 0x2E295D31325B7228u64, 0x2E295D32325B7228u64, 0x2E295D33325B7228u64,
+    0x2E295D34325B7228u64, 0x2E295D35325B7228u64, 0x2E295D36325B7228u64, 0x2E295D37325B7228u64,
+    0x2E295D38325B7228u64, 0x2E295D39325B7228u64, 0x2E295D30335B7228u64, 0x2E295D31335B7228u64,
+    0x2E295D32335B7228u64, 0x2E295D33335B7228u64, 0x2E295D34335B7228u64, 0x2E295D35335B7228u64,
+    0x2E295D36335B7228u64, 0x2E295D37335B7228u64, 0x2E295D38335B7228u64, 0x2E295D39335B7228u64,
+    0x2E295D30345B7228u64, 0x2E295D31345B7228u64, 0x2E295D32345B7228u64, 0x2E295D33345B7228u64,
+    0x2E295D34345B7228u64, 0x2E295D35345B7228u64, 0x2E295D36345B7228u64, 0x2E295D37345B7228u64,
+    0x2E295D38345B7228u64, 0x2E295D39345B7228u64, 0x2E295D30355B7228u64, 0x2E295D31355B7228u64,
+    0x2E295D32355B7228u64, 0x2E295D33355B7228u64, 0x2E295D34355B7228u64, 0x2E295D35355B7228u64,
+    0x2E295D36355B7228u64, 0x2E295D37355B7228u64, 0x2E295D38355B7228u64, 0x2E295D39355B7228u64,
+    0x2E295D30365B7228u64, 0x2E295D31365B7228u64, 0x2E295D32365B7228u64, 0x2E295D33365B7228u64,
+    0x002E295D305B6828u64, 0x002E295D315B6828u64, 0x002E295D325B6828u64, 0x002E295D335B6828u64,
+    0x002E295D345B6828u64, 0x002E295D355B6828u64, 0x002E295D365B6828u64, 0x002E295D375B6828u64,
+    0x002E295D385B6828u64, 0x002E295D395B6828u64, 0x2E295D30315B6828u64, 0x2E295D31315B6828u64,
+    0x2E295D32315B6828u64, 0x2E295D33315B6828u64, 0x2E295D34315B6828u64, 0x2E295D35315B6828u64,
+    0x2E295D36315B6828u64, 0x2E295D37315B6828u64, 0x2E295D38315B6828u64, 0x2E295D39315B6828u64,
+    0x2E295D30325B6828u64, 0x2E295D31325B6828u64, 0x2E295D32325B6828u64, 0x2E295D33325B6828u64,
+    0x2E295D34325B6828u64, 0x2E295D35325B6828u64, 0x2E295D36325B6828u64, 0x2E295D37325B6828u64,
+    0x2E295D38325B6828u64, 0x2E295D39325B6828u64, 0x2E295D30335B6828u64, 0x2E295D31335B6828u64,
+    0x2E295D32335B6828u64, 0x2E295D33335B6828u64, 0x2E295D34335B6828u64, 0x2E295D35335B6828u64,
+    0x2E295D36335B6828u64, 0x2E295D37335B6828u64, 0x2E295D38335B6828u64, 0x2E295D39335B6828u64,
+    0x2E295D30345B6828u64, 0x2E295D31345B6828u64, 0x2E295D32345B6828u64, 0x2E295D33345B6828u64,
+    0x2E295D34345B6828u64, 0x2E295D35345B6828u64, 0x2E295D36345B6828u64, 0x2E295D37345B6828u64,
+    0x2E295D38345B6828u64, 0x2E295D39345B6828u64, 0x2E295D30355B6828u64, 0x2E295D31355B6828u64,
+    0x2E295D32355B6828u64, 0x2E295D33355B6828u64, 0x2E295D34355B6828u64, 0x2E295D35355B6828u64,
+    0x2E295D36355B6828u64, 0x2E295D37355B6828u64, 0x2E295D38355B6828u64, 0x2E295D39355B6828u64,
+    0x2E295D30365B6828u64, 0x2E295D31365B6828u64, 0x2E295D32365B6828u64, 0x2E295D33365B6828u64,
+]
+priv const FP_RH_DST_U64: [u64; 128] = [
+    0x00002E5D305B7220u64, 0x00002E5D315B7220u64, 0x00002E5D325B7220u64, 0x00002E5D335B7220u64,
+    0x00002E5D345B7220u64, 0x00002E5D355B7220u64, 0x00002E5D365B7220u64, 0x00002E5D375B7220u64,
+    0x00002E5D385B7220u64, 0x00002E5D395B7220u64, 0x002E5D30315B7220u64, 0x002E5D31315B7220u64,
+    0x002E5D32315B7220u64, 0x002E5D33315B7220u64, 0x002E5D34315B7220u64, 0x002E5D35315B7220u64,
+    0x002E5D36315B7220u64, 0x002E5D37315B7220u64, 0x002E5D38315B7220u64, 0x002E5D39315B7220u64,
+    0x002E5D30325B7220u64, 0x002E5D31325B7220u64, 0x002E5D32325B7220u64, 0x002E5D33325B7220u64,
+    0x002E5D34325B7220u64, 0x002E5D35325B7220u64, 0x002E5D36325B7220u64, 0x002E5D37325B7220u64,
+    0x002E5D38325B7220u64, 0x002E5D39325B7220u64, 0x002E5D30335B7220u64, 0x002E5D31335B7220u64,
+    0x002E5D32335B7220u64, 0x002E5D33335B7220u64, 0x002E5D34335B7220u64, 0x002E5D35335B7220u64,
+    0x002E5D36335B7220u64, 0x002E5D37335B7220u64, 0x002E5D38335B7220u64, 0x002E5D39335B7220u64,
+    0x002E5D30345B7220u64, 0x002E5D31345B7220u64, 0x002E5D32345B7220u64, 0x002E5D33345B7220u64,
+    0x002E5D34345B7220u64, 0x002E5D35345B7220u64, 0x002E5D36345B7220u64, 0x002E5D37345B7220u64,
+    0x002E5D38345B7220u64, 0x002E5D39345B7220u64, 0x002E5D30355B7220u64, 0x002E5D31355B7220u64,
+    0x002E5D32355B7220u64, 0x002E5D33355B7220u64, 0x002E5D34355B7220u64, 0x002E5D35355B7220u64,
+    0x002E5D36355B7220u64, 0x002E5D37355B7220u64, 0x002E5D38355B7220u64, 0x002E5D39355B7220u64,
+    0x002E5D30365B7220u64, 0x002E5D31365B7220u64, 0x002E5D32365B7220u64, 0x002E5D33365B7220u64,
+    0x00002E5D305B6820u64, 0x00002E5D315B6820u64, 0x00002E5D325B6820u64, 0x00002E5D335B6820u64,
+    0x00002E5D345B6820u64, 0x00002E5D355B6820u64, 0x00002E5D365B6820u64, 0x00002E5D375B6820u64,
+    0x00002E5D385B6820u64, 0x00002E5D395B6820u64, 0x002E5D30315B6820u64, 0x002E5D31315B6820u64,
+    0x002E5D32315B6820u64, 0x002E5D33315B6820u64, 0x002E5D34315B6820u64, 0x002E5D35315B6820u64,
+    0x002E5D36315B6820u64, 0x002E5D37315B6820u64, 0x002E5D38315B6820u64, 0x002E5D39315B6820u64,
+    0x002E5D30325B6820u64, 0x002E5D31325B6820u64, 0x002E5D32325B6820u64, 0x002E5D33325B6820u64,
+    0x002E5D34325B6820u64, 0x002E5D35325B6820u64, 0x002E5D36325B6820u64, 0x002E5D37325B6820u64,
+    0x002E5D38325B6820u64, 0x002E5D39325B6820u64, 0x002E5D30335B6820u64, 0x002E5D31335B6820u64,
+    0x002E5D32335B6820u64, 0x002E5D33335B6820u64, 0x002E5D34335B6820u64, 0x002E5D35335B6820u64,
+    0x002E5D36335B6820u64, 0x002E5D37335B6820u64, 0x002E5D38335B6820u64, 0x002E5D39335B6820u64,
+    0x002E5D30345B6820u64, 0x002E5D31345B6820u64, 0x002E5D32345B6820u64, 0x002E5D33345B6820u64,
+    0x002E5D34345B6820u64, 0x002E5D35345B6820u64, 0x002E5D36345B6820u64, 0x002E5D37345B6820u64,
+    0x002E5D38345B6820u64, 0x002E5D39345B6820u64, 0x002E5D30355B6820u64, 0x002E5D31355B6820u64,
+    0x002E5D32355B6820u64, 0x002E5D33355B6820u64, 0x002E5D34355B6820u64, 0x002E5D35355B6820u64,
+    0x002E5D36355B6820u64, 0x002E5D37355B6820u64, 0x002E5D38355B6820u64, 0x002E5D39355B6820u64,
+    0x002E5D30365B6820u64, 0x002E5D31365B6820u64, 0x002E5D32365B6820u64, 0x002E5D33365B6820u64,
+]
+priv const FP_OP_SEP0_U64: [u64; 32] = [
+    0x0000000000000000u64, 0x0000000000000000u64, 0x00000028202A2029u64, 0x00000028202B2029u64,
+    0x00000028202A2029u64, 0x28202C7A79782E29u64, 0x0000000028202C29u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000028202C29u64,
+]
+priv const FP_OP_SEP0_LEN: [u64; 32] = [
+    0u64, 0u64, 5u64, 5u64, 5u64, 8u64, 4u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 4u64,
+]
+priv const FP_OP_SFX_U64: [u64; 32] = [
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000029u64, 0x0000000000000029u64,
+    0x0000000000000029u64, 0x0000297A79782E29u64, 0x0000000000002929u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000002979782E29u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64,
+    0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000000000u64, 0x0000000000002929u64,
+]
+priv const FP_OP_SFX_LEN: [u64; 32] = [
+    0u64, 0u64, 1u64, 1u64, 1u64, 6u64, 2u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 5u64,
+    0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 2u64,
+]
+
 @inline(always)
 @overflow(wrap)
 priv fn raw_fp_src(
@@ -2647,72 +2816,42 @@ priv fn raw_fp_src(
     const_slot: u32,
 ) -> u64 {
     let p = pos_in
-    let neg = (w_src & FP_SRC_NEGATE) != 0u32
-    if neg && abs_bit {
-        std.bytes.store_u32_le_slice(mut dst, p, 0x6261282Du32)
-        std.bytes.store_u16_le_slice(mut dst, p + 4u64, 0x2873u16)
-        p += 6u64
-    } else if abs_bit {
-        std.bytes.store_u32_le_slice(mut dst, p, 0x28736261u32)
-        p += 4u64
-    } else if neg {
-        std.bytes.store_u16_le_slice(mut dst, p, 0x282Du16)
-        p += 2u64
+    let na = ((w_src >> 17u32) & 1u32) | (if abs_bit { 2u32 } else { 0u32 })
+    if na != 0u32 {
+        std.bytes.store_u64_le_slice(mut dst, p, FP_PFX_U64[na.to_u64()])
+        p += (na << 1u32).to_u64()
     }
+    let swz = FP_SWZ4_PACKED[((w_src >> 9u32) & 0xFFu32).to_u64()]
     let reg_type = w_src & FP_REG_TYPE_MASK
     if reg_type == FP_REG_TYPE_TEMP {
         let idx = (w_src & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT
-        let ch: u8 = if (w_src & FP_SRC_HALF) != 0u32 { 'h' } else { 'r' }
-        if idx < 10u32 {
-            std.bytes.store_u32_le_slice(mut dst, p, 0x305B0028u32 | (ch.to_u32() << 8u32) | (idx << 24u32))
-            dst[p + 4u64] = ']'; dst[p + 5u64] = ')'; dst[p + 6u64] = '.'
-            p += 7u64
-        } else {
-            let d = idx / 10u32
-            let r = idx - d * 10u32
-            std.bytes.store_u64_le_slice(mut dst, p, 0x2E295D30305B0028u64 | (ch.to_u64() << 8u64) | (d.to_u64() << 24u64) | (r.to_u64() << 32u64))
-            p += 8u64
-        }
+        let rh_idx = ((w_src >> FP_SRC_REG_SHIFT) & 0x7Fu32).to_u64()
+        let step = if idx >= 10u32 { 8u64 } else { 7u64 }
+        std.bytes.store_u64_le_slice(mut dst, p, FP_RH_SRC_U64[rh_idx])
+        std.bytes.store_u32_le_slice(mut dst, p + step, swz)
+        p += step + 4u64
     } else if reg_type == FP_REG_TYPE_INPUT {
         if input_src >= 4u32 && input_src <= 11u32 {
             std.bytes.store_u64_le_slice(mut dst, p, 0x742E7475706E6928u64)
-            std.bytes.store_u32_le_slice(mut dst, p + 8u64, 0x2E293063u32 | ((input_src - 4u32) << 8u32))
-            p += 12u64
+            let tail = (0x2E293063u64 | ((input_src - 4u32).to_u64() << 8u64)) | (swz.to_u64() << 32u64)
+            std.bytes.store_u64_le_slice(mut dst, p + 8u64, tail)
+            p += 16u64
         } else {
             p = raw_fp_in_src_slow(mut dst, p, input_src)
+            std.bytes.store_u32_le_slice(mut dst, p, swz)
+            p += 4u64
         }
     } else {
         std.bytes.store_u64_le_slice(mut dst, p, 0x736E6F635F706628u64)
-        if const_slot < 10u32 {
-            std.bytes.store_u64_le_slice(mut dst, p + 8u64, 0x5D305B73746E6174u64 | (const_slot.to_u64() << 48u64))
-            std.bytes.store_u16_le_slice(mut dst, p + 16u64, 0x2E29u16)
-            p += 18u64
-        } else {
-            std.bytes.store_u32_le_slice(mut dst, p + 8u64, 0x746E6174u32)
-            std.bytes.store_u16_le_slice(mut dst, p + 12u64, 0x5B73u16)
-            p = raw_u32_text(mut dst, p + 14u64, const_slot)
-            dst[p] = ']'; dst[p + 1u64] = ')'; dst[p + 2u64] = '.'
-            p += 3u64
-        }
+        std.bytes.store_u64_le_slice(mut dst, p + 8u64, 0x5D305B73746E6174u64 | (const_slot.to_u64() << 48u64))
+        std.bytes.store_u64_le_slice(mut dst, p + 16u64, 0x2E29u64 | (swz.to_u64() << 16u64))
+        p += 22u64
     }
-    std.bytes.store_u32_le_slice(mut dst, p, FP_SWZ4_PACKED[((w_src >> 9u32) & 0xFFu32).to_u64()])
-    p += 4u64
-    if abs_bit && neg {
+    if na != 0u32 {
         std.bytes.store_u16_le_slice(mut dst, p, 0x2929u16)
-        p += 2u64
-    } else if abs_bit || neg {
-        dst[p] = ')'
-        p += 1u64
+        p += (na & 1u32).to_u64() + (na >> 1u32).to_u64()
     }
     p
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn raw_mask_xyzw(mut dst: [u8], pos_in: u64, m: u32) -> u64 {
-    let idx = (m & 15u32).to_u64()
-    std.bytes.store_u32_le_slice(mut dst, pos_in, MASK_XYZW_PACKED[idx])
-    pos_in + MASK_XYZW_LEN[idx]
 }
 
 @inline(always)
@@ -2720,10 +2859,7 @@ priv fn raw_mask_xyzw(mut dst: [u8], pos_in: u64, m: u32) -> u64 {
 priv fn raw_fp_emit_fast_instr(
     mut tmp: [u8],
     p0: u64,
-    w0: u32,
-    w1: u32,
-    w2: u32,
-    w3: u32,
+    blk: [u8],
     op: u32,
     k_slot: u32,
     v_open: simd<u8, 32>,
@@ -2731,120 +2867,181 @@ priv fn raw_fp_emit_fast_instr(
     v_lrp: simd<u8, 32>,
     v_sat: simd<u8, 32>,
 ) -> u64 {
-    let p: u64 = p0
+    let b0 = std.bytes.load_u32_be(blk, 0u64)
+    let w0 = (b0 << 16u32) | (b0 >> 16u32)
     let input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT
-    let a0 = (w1 & FP_SRC0_ABS) != 0u32
-    let a1 = (w2 & FP_SRC1_ABS) != 0u32
-    if op == 0x01u32 {
-        std.simd.u8x32.store_slice(v_open, mut tmp, p0)
-        p = raw_fp_src(mut tmp, p0 + 27u64, w1, a0, input_src, k_slot)
-    } else if op == 0x02u32 {
-        std.simd.u8x32.store_slice(v_open, mut tmp, p0)
-        tmp[p0 + 27u64] = '('
-        p = raw_fp_src(mut tmp, p0 + 28u64, w1, a0, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x202A2029u32)
-        tmp[p + 4u64] = '('
-        p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
-        tmp[p] = ')'
-        p += 1u64
-    } else if op == 0x03u32 {
-        std.simd.u8x32.store_slice(v_open, mut tmp, p0)
-        tmp[p0 + 27u64] = '('
-        p = raw_fp_src(mut tmp, p0 + 28u64, w1, a0, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x202B2029u32)
-        tmp[p + 4u64] = '('
-        p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
-        tmp[p] = ')'
-        p += 1u64
-    } else if op == 0x04u32 {
-        std.simd.u8x32.store_slice(v_open, mut tmp, p0)
-        tmp[p0 + 27u64] = '('
-        p = raw_fp_src(mut tmp, p0 + 28u64, w1, a0, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x202A2029u32)
-        tmp[p + 4u64] = '('
-        p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x202B2029u32)
-        tmp[p + 4u64] = '('
-        p = raw_fp_src(mut tmp, p + 5u64, w3, false, input_src, k_slot)
-        tmp[p] = ')'
-        p += 1u64
-    } else if op == 0x05u32 {
-        std.simd.u8x32.store_slice(v_dp3, mut tmp, p0)
-        p = raw_fp_src(mut tmp, p0 + 32u64, w1, a0, input_src, k_slot)
-        std.bytes.store_u64_le_slice(mut tmp, p, 0x28202C7A79782E29u64)
-        p = raw_fp_src(mut tmp, p + 8u64, w2, a1, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x79782E29u32)
-        std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x297Au16)
-        p += 6u64
-    } else if op == 0x06u32 {
-        std.simd.u8x32.store_slice(v_dp3, mut tmp, p0)
-        p = raw_fp_src(mut tmp, p0 + 32u64, w1, a0, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
-        p = raw_fp_src(mut tmp, p + 4u64, w2, a1, input_src, k_slot)
-        std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
-        p += 2u64
-    } else if op == 0x17u32 {
-        std.simd.u8x32.store_slice(v_open, mut tmp, p0)
-        let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
-        if tu < 10u32 {
-            let d = tu.to_u64()
-            std.bytes.store_u64_le_slice(mut tmp, p0 + 27u64, 0x5B7865745F787372u64)
-            std.bytes.store_u64_le_slice(mut tmp, p0 + 35u64, 0x6C706D61532E5D30u64 | d)
-            std.bytes.store_u64_le_slice(mut tmp, p0 + 43u64, 0x61735F7873722865u64)
-            std.bytes.store_u64_le_slice(mut tmp, p0 + 51u64, 0x28202C5D305B706Du64 | (d << 24u64))
-            p = p0 + 59u64
-        } else {
-            p = raw_fp_tex_arr_slow(mut tmp, p0 + 27u64, tu)
-        }
-        p = raw_fp_src(mut tmp, p, w1, a0, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x79782E29u32)
-        tmp[p + 4u64] = ')'
-        p += 5u64
-    } else {
+    let p: u64 = p0
+    let arg0_w: u32 = 0u32
+    let arg0_abs: bool = false
+    if op == 0x1Fu32 {
+        let b3 = std.bytes.load_u32_be(blk, 12u64)
+        arg0_w = (b3 << 16u32) | (b3 >> 16u32)
         std.simd.u8x32.store_slice(v_lrp, mut tmp, p0)
         tmp[p0 + 32u64] = '('
-        p = raw_fp_src(mut tmp, p0 + 33u64, w3, false, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
-        p = raw_fp_src(mut tmp, p + 4u64, w2, a1, input_src, k_slot)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
-        p = raw_fp_src(mut tmp, p + 4u64, w1, a0, input_src, k_slot)
-        std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
-        p += 2u64
+        p = p0 + 33u64
+    } else {
+        let b1 = std.bytes.load_u32_be(blk, 4u64)
+        arg0_w = (b1 << 16u32) | (b1 >> 16u32)
+        arg0_abs = (arg0_w & FP_SRC0_ABS) != 0u32
+        if op == 0x05u32 || op == 0x06u32 {
+            std.simd.u8x32.store_slice(v_dp3, mut tmp, p0)
+            p = p0 + 32u64
+        } else {
+            std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+            if op == 0x17u32 {
+                let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+                if tu < 10u32 {
+                    std.simd.u8x32.store_slice(std.simd.u8x32.load(FP_TEX0_9_32, tu.to_u64() * 32u64), mut tmp, p0 + 27u64)
+                    p = p0 + 59u64
+                } else {
+                    p = raw_fp_tex_arr_slow(mut tmp, p0 + 27u64, tu)
+                }
+            } else if op == 0x01u32 {
+                p = p0 + 27u64
+            } else {
+                tmp[p0 + 27u64] = '('
+                p = p0 + 28u64
+            }
+        }
     }
-    if (w0 & FP_OUT_SAT) != 0u32 {
+    let op_u = op.to_u64()
+    p = raw_fp_src(mut tmp, p, arg0_w, arg0_abs, input_src, k_slot)
+    if op != 0x01u32 && op != 0x17u32 {
+        let b2 = std.bytes.load_u32_be(blk, 8u64)
+        let w2 = (b2 << 16u32) | (b2 >> 16u32)
+        std.bytes.store_u64_le_slice(mut tmp, p, FP_OP_SEP0_U64[op_u])
+        p += FP_OP_SEP0_LEN[op_u]
+        p = raw_fp_src(mut tmp, p, w2, (w2 & FP_SRC1_ABS) != 0u32, input_src, k_slot)
+        if op == 0x04u32 || op == 0x1Fu32 {
+            let arg2_w: u32 = 0u32
+            let arg2_abs: bool = false
+            if op == 0x04u32 {
+                let b3 = std.bytes.load_u32_be(blk, 12u64)
+                arg2_w = (b3 << 16u32) | (b3 >> 16u32)
+                std.bytes.store_u64_le_slice(mut tmp, p, 0x00000028202B2029u64)
+                p += 5u64
+            } else {
+                let b1 = std.bytes.load_u32_be(blk, 4u64)
+                arg2_w = (b1 << 16u32) | (b1 >> 16u32)
+                arg2_abs = (arg2_w & FP_SRC0_ABS) != 0u32
+                std.bytes.store_u64_le_slice(mut tmp, p, 0x0000000028202C29u64)
+                p += 4u64
+            }
+            p = raw_fp_src(mut tmp, p, arg2_w, arg2_abs, input_src, k_slot)
+        }
+    }
+    std.bytes.store_u64_le_slice(mut tmp, p, FP_OP_SFX_U64[op_u])
+    p += FP_OP_SFX_LEN[op_u]
+
+    let raw_m = (w0 >> FP_OUT_MASK_SHIFT) & 0xFu32
+    let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
+    let is_xyzw = raw_m == 0u32 || raw_m == 15u32
+    let is_r10 = dst_idx < 10u32 && (w0 & FP_OUT_HALF) == 0u32
+    let is_sat = (w0 & FP_OUT_SAT) != 0u32
+    if is_xyzw && is_r10 {
+        let doff = dst_idx.to_u64() * 32u64
+        if is_sat {
+            std.simd.u8x32.store_slice(v_sat, mut tmp, p)
+            std.simd.u8x32.store_slice(std.simd.u8x32.load(FP_DST_R0_9_32, doff), mut tmp, p + 21u64)
+            return p + 45u64
+        } else {
+            std.simd.u8x32.store_slice(std.simd.u8x32.load(FP_CDST_R0_9_32, doff), mut tmp, p)
+            return p + 26u64
+        }
+    }
+    if is_sat {
         std.simd.u8x32.store_slice(v_sat, mut tmp, p)
         p += 21u64
     } else {
         std.bytes.store_u16_le_slice(mut tmp, p, 0x3B29u16)
         p += 2u64
     }
-    let raw_m = (w0 >> FP_OUT_MASK_SHIFT) & 0xFu32
-    let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
-    let reg_ch: u8 = if (w0 & FP_OUT_HALF) != 0u32 { 'h' } else { 'r' }
-    if dst_idx < 10u32 {
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x305B0020u32 | (reg_ch.to_u32() << 8u32) | (dst_idx << 24u32))
-        std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x2E5Du16)
-        p += 6u64
-    } else {
-        tmp[p] = ' '; tmp[p + 1u64] = reg_ch; tmp[p + 2u64] = '['
-        p = raw_u32_text(mut tmp, p + 3u64, dst_idx)
-        std.bytes.store_u16_le_slice(mut tmp, p, 0x2E5Du16)
-        p += 2u64
-    }
-    if raw_m == 0u32 || raw_m == 15u32 {
+    let rh_dst = ((w0 >> FP_OUT_REG_SHIFT) & 0x7Fu32).to_u64()
+    std.bytes.store_u64_le_slice(mut tmp, p, FP_RH_DST_U64[rh_dst])
+    p += if dst_idx >= 10u32 { 7u64 } else { 6u64 }
+    if is_xyzw {
         std.bytes.store_u64_le_slice(mut tmp, p, 0x5F203D20777A7978u64)
         std.bytes.store_u64_le_slice(mut tmp, p + 8u64, 0x203B777A79782E76u64)
         std.bytes.store_u16_le_slice(mut tmp, p + 16u64, 0x0A7Du16)
-        p += 18u64
-    } else {
-        p = raw_mask_xyzw(mut tmp, p, raw_m)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x5F203D20u32)
-        std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x2E76u16)
-        p = raw_mask_xyzw(mut tmp, p + 6u64, raw_m)
-        std.bytes.store_u32_le_slice(mut tmp, p, 0x0A7D203Bu32)
-        p += 4u64
+        return p + 18u64
     }
-    p
+    let midx = (raw_m & 15u32).to_u64()
+    let mk = MASK_XYZW_PACKED[midx]
+    let ml = MASK_XYZW_LEN[midx]
+    std.bytes.store_u32_le_slice(mut tmp, p, mk)
+    p += ml
+    std.bytes.store_u64_le_slice(mut tmp, p, 0x00002E765F203D20u64)
+    p += 6u64
+    std.bytes.store_u32_le_slice(mut tmp, p, mk)
+    p += ml
+    std.bytes.store_u32_le_slice(mut tmp, p, 0x0A7D203Bu32)
+    p + 4u64
+}
+
+@overflow(wrap)
+priv fn raw_fp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> (u64, u32, u64) {
+    let len = ucode.len()
+    let cap = dst.len()
+    if cap < 200u64 { return (0u64, 0u32, 0u64) }
+    let max_wp = cap - 200u64
+    let wp = wp_in
+    let v_open = std.simd.u8x32.load(VP_OPEN_32, 0u64)
+    let v_dp3 = std.simd.u8x32.load(FP_OPEN_DP3_32, 0u64)
+    let v_lrp = std.simd.u8x32.load(FP_OPEN_LRP_32, 0u64)
+    let v_sat = std.simd.u8x32.load(FP_SAT_END_32, 0u64)
+    let off: u64 = 0u64
+    let const_slot: u32 = 0u32
+    let wrote_rh: u64 = 0u64
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let b0 = std.bytes.load_u32_be(blk, 0u64)
+        let b1 = std.bytes.load_u32_be(blk, 4u64)
+        let b2 = std.bytes.load_u32_be(blk, 8u64)
+        let b3 = std.bytes.load_u32_be(blk, 12u64)
+        let w0 = (b0 << 16u32) | (b0 >> 16u32)
+        let w1 = (b1 << 16u32) | (b1 >> 16u32)
+        let w2 = (b2 << 16u32) | (b2 >> 16u32)
+        let w3 = (b3 << 16u32) | (b3 >> 16u32)
+        off += 16u64
+        let k_slot = const_slot
+        if (w1 & 3u32) == 2u32 || (w2 & 3u32) == 2u32 || (w3 & 3u32) == 2u32 {
+            if off + 16u64 > len {
+                return (0u64, 0u32, 0u64)
+            }
+            off += 16u64
+            const_slot += 1u32
+            if const_slot >= 10u32 {
+                return (0u64, 0u32, 0u64)
+            }
+        }
+        if (w2 & FP_BRANCH) != 0u32 {
+            return (0u64, 0u32, 0u64)
+        }
+        let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+        if ((0x6000000000000001u64 >> op) & 1u64) == 0u64 {
+            if (w1 & (7u32 << 18u32)) != (7u32 << 18u32) ||
+               (w0 & (FP_OUT_NONE | FP_COND_WRITE)) != 0u32 ||
+               (w2 & (3u32 << FP_RES_SCALE_SHIFT)) != 0u32 ||
+               op >= 32u32 || ((0x8080007Eu32 >> op) & 1u32) == 0u32 {
+                return (0u64, 0u32, 0u64)
+            }
+            if wp > max_wp {
+                return (0u64, 0u32, 0u64)
+            }
+            let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
+            if dst_idx <= 8u32 {
+                wrote_rh |= 1u64 << (dst_idx | ((w0 >> 2u32) & 32u32))
+            }
+            wp = raw_fp_emit_fast_instr(
+                mut dst, wp, blk, op, k_slot,
+                v_open, v_dp3, v_lrp, v_sat,
+            )
+        }
+        if (w0 & FP_END) != 0u32 {
+            return (wp, const_slot, wrote_rh)
+        }
+    }
+    (0u64, 0u32, 0u64)
 }
 
 @cold
@@ -3055,98 +3252,22 @@ priv fn hlsl_fp_emit_raw_into(
     let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
     if buffered && tex_cube_mask == 0u32 && !depth_ctrl {
         let len = ucode.len()
-        let hdr_pfx: [u8] = HLSL_FP_HDR_BUF_PFX
-        let hdr_sfx: [u8] = HLSL_FP_HDR_BUF_SFX
-        let cap = (len / 16u64) * 76u64 + hdr_pfx.len() + hdr_sfx.len() + 192u64
+        let hdr: [u8] = HLSL_FP_HDR_BUF_FULL
+        let cap = (len / 16u64) * 76u64 + hdr.len() + 240u64
         if out.len() < cap {
             out.resize(cap, 0u8)
         }
+        out.copy_from_str(0u64, HLSL_FP_HDR_BUF_FULL, 0u64, hdr.len())
         let dst = out.slice_mut(0u64, cap)
-        let wp: u64 = raw_copy_bytes(mut dst, 0u64, hdr_pfx)
-        dst[wp] = '1'
-        wp = raw_copy_bytes(mut dst, wp + 1u64, hdr_sfx)
-
-        let v_open = std.simd.u8x32.load(VP_OPEN_32, 0u64)
-        let v_dp3 = std.simd.u8x32.load(FP_OPEN_DP3_32, 0u64)
-        let v_lrp = std.simd.u8x32.load(FP_OPEN_LRP_32, 0u64)
-        let v_sat = std.simd.u8x32.load(FP_SAT_END_32, 0u64)
-
-        let off: u64 = 0u64
-        let const_slot: u32 = 0u32
-        let wrote_r_mask: u32 = 0u32
-        let wrote_h_mask: u32 = 0u32
-        let ended = false
-        let fell_back = false
-        while off + 16u64 <= len {
-            let blk = ucode[off..off + 16u64]
-            let b0 = std.bytes.load_u32_be(blk, 0u64)
-            let b1 = std.bytes.load_u32_be(blk, 4u64)
-            let b2 = std.bytes.load_u32_be(blk, 8u64)
-            let b3 = std.bytes.load_u32_be(blk, 12u64)
-            let w0 = (b0 << 16u32) | (b0 >> 16u32)
-            let w1 = (b1 << 16u32) | (b1 >> 16u32)
-            let w2 = (b2 << 16u32) | (b2 >> 16u32)
-            let w3 = (b3 << 16u32) | (b3 >> 16u32)
-            off += 16u64
-            let has_k = (w1 & 3u32) == 2u32 || (w2 & 3u32) == 2u32 || (w3 & 3u32) == 2u32
-            let const_valid = false
-            let k_slot = const_slot
-            if has_k {
-                if off + 16u64 <= len {
-                    const_valid = true
-                    off += 16u64
-                }
-                const_slot += 1u32
-            }
-
-            let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
-            let is_nop = op == 0x00u32 || op == 0x3Du32 || op == 0x3Eu32
-            let cond_bits = (w1 >> 18u32) & 7u32
-            let has_dest = (w0 & FP_OUT_NONE) == 0u32
-            let set_cond = (w0 & FP_COND_WRITE) != 0u32
-            let scale_bits = (w2 >> FP_RES_SCALE_SHIFT) & 7u32
-            let fast_fp = (w2 & FP_BRANCH) == 0u32 && (const_slot < 10u32) && (is_nop ||
-                (cond_bits == 7u32 && has_dest && !set_cond &&
-                 (scale_bits == 0u32 || scale_bits == 4u32) &&
-                 (op == 0x01u32 || op == 0x02u32 || op == 0x03u32 || op == 0x04u32 ||
-                  op == 0x05u32 || op == 0x06u32 || op == 0x17u32 || op == 0x1Fu32)))
-            if !fast_fp || (has_k && !const_valid) {
-                fell_back = true
-                break
-            }
-            if !is_nop {
-                if wp + 176u64 > cap {
-                    cap = wp + 1024u64
-                    dst = grow_bytes_cold(mut out, cap)
-                }
-                let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
-                let dst_half = (w0 & FP_OUT_HALF) != 0u32
-                let target = fp_export_target(dst_idx, dst_half)
-                if target >= 0 {
-                    if dst_half {
-                        wrote_h_mask |= 1u32 << target.to_u32()
-                    } else {
-                        wrote_r_mask |= 1u32 << target.to_u32()
-                    }
-                }
-                wp = raw_fp_emit_fast_instr(
-                    mut dst, wp, w0, w1, w2, w3, op, k_slot,
-                    v_open, v_dp3, v_lrp, v_sat,
-                )
-            }
-            if (w0 & FP_END) != 0u32 {
-                ended = true
-                break
-            }
-        }
-        if !fell_back && ended {
+        let (wp, const_slot, wrote_rh) = raw_fp_emit_fast_loop(ucode, mut dst, hdr.len())
+        if wp != 0u64 {
             let half_exports: bool = if ctrl == FP_CTRL_AUTO {
-                !((wrote_r_mask & 1u32) != 0u32 || (wrote_h_mask & 1u32) == 0u32)
+                !((wrote_rh & 1u64) != 0u64 || (wrote_rh & (1u64 << 32u64)) == 0u64)
             } else {
                 (ctrl & FP_CTRL_32BIT_EXPORTS) == 0u32
             }
-            let exp_mask = if half_exports { wrote_h_mask } else { wrote_r_mask }
-            if (exp_mask & 0xEu32) == 0u32 {
+            let mrt_mask: u64 = if half_exports { 0x0000015000000000u64 } else { 0x1Cu64 }
+            if (wrote_rh & mrt_mask) == 0u64 {
                 let count_decl = if const_slot > 0u32 { const_slot } else { 1u32 }
                 let epi: [u8] = if half_exports { HLSL_FP_EPI_H } else { HLSL_FP_EPI_R }
                 if wp + epi.len() > cap {
@@ -3154,7 +3275,7 @@ priv fn hlsl_fp_emit_raw_into(
                     out.resize(cap, 0u8)
                     dst = out.slice_mut(0u64, cap)
                 }
-                dst[hdr_pfx.len()] = 48u8 + count_decl.to_u8()
+                dst[FP_HDR_CONST_OFF] = 48u8 + count_decl.to_u8()
                 wp = raw_copy_bytes(mut dst, wp, epi)
                 out.truncate(wp)
                 return .Ok(const_slot)
@@ -3205,103 +3326,29 @@ pub fn fp_decompile_hlsl_into_slice(
 ) -> Result<(u64, u32), i32> {
     let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
     if buffered && tex_cube_mask == 0u32 && !depth_ctrl {
-        let len = ucode.len()
         let cap = out.len()
-        let hdr_pfx: [u8] = HLSL_FP_HDR_BUF_PFX
-        let hdr_sfx: [u8] = HLSL_FP_HDR_BUF_SFX
-        if hdr_pfx.len() + 1u64 + hdr_sfx.len() > cap {
+        let hdr: [u8] = HLSL_FP_HDR_BUF_FULL
+        if hdr.len() > cap {
             return .Err(-2i32)
         }
-        let wp: u64 = raw_copy_bytes(mut out, 0u64, hdr_pfx)
-        out[wp] = '1'
-        wp = raw_copy_bytes(mut out, wp + 1u64, hdr_sfx)
-
-        let v_open = std.simd.u8x32.load(VP_OPEN_32, 0u64)
-        let v_dp3 = std.simd.u8x32.load(FP_OPEN_DP3_32, 0u64)
-        let v_lrp = std.simd.u8x32.load(FP_OPEN_LRP_32, 0u64)
-        let v_sat = std.simd.u8x32.load(FP_SAT_END_32, 0u64)
-
-        let off: u64 = 0u64
-        let const_slot: u32 = 0u32
-        let wrote_r_mask: u32 = 0u32
-        let wrote_h_mask: u32 = 0u32
-        let ended = false
-        let fell_back = false
-        while off + 16u64 <= len {
-            let blk = ucode[off..off + 16u64]
-            let b0 = std.bytes.load_u32_be(blk, 0u64)
-            let b1 = std.bytes.load_u32_be(blk, 4u64)
-            let b2 = std.bytes.load_u32_be(blk, 8u64)
-            let b3 = std.bytes.load_u32_be(blk, 12u64)
-            let w0 = (b0 << 16u32) | (b0 >> 16u32)
-            let w1 = (b1 << 16u32) | (b1 >> 16u32)
-            let w2 = (b2 << 16u32) | (b2 >> 16u32)
-            let w3 = (b3 << 16u32) | (b3 >> 16u32)
-            off += 16u64
-            let has_k = (w1 & 3u32) == 2u32 || (w2 & 3u32) == 2u32 || (w3 & 3u32) == 2u32
-            let const_valid = false
-            let k_slot = const_slot
-            if has_k {
-                if off + 16u64 <= len {
-                    const_valid = true
-                    off += 16u64
-                }
-                const_slot += 1u32
-            }
-
-            let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
-            let is_nop = op == 0x00u32 || op == 0x3Du32 || op == 0x3Eu32
-            let cond_bits = (w1 >> 18u32) & 7u32
-            let has_dest = (w0 & FP_OUT_NONE) == 0u32
-            let set_cond = (w0 & FP_COND_WRITE) != 0u32
-            let scale_bits = (w2 >> FP_RES_SCALE_SHIFT) & 7u32
-            let fast_fp = (w2 & FP_BRANCH) == 0u32 && (const_slot < 10u32) && (is_nop ||
-                (cond_bits == 7u32 && has_dest && !set_cond &&
-                 (scale_bits == 0u32 || scale_bits == 4u32) &&
-                 (op == 0x01u32 || op == 0x02u32 || op == 0x03u32 || op == 0x04u32 ||
-                  op == 0x05u32 || op == 0x06u32 || op == 0x17u32 || op == 0x1Fu32)))
-            if !fast_fp || (has_k && !const_valid) {
-                fell_back = true
-                break
-            }
-            if !is_nop {
-                if wp + 220u64 > cap { return .Err(-2i32) }
-                let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
-                let dst_half = (w0 & FP_OUT_HALF) != 0u32
-                let target = fp_export_target(dst_idx, dst_half)
-                if target >= 0 {
-                    if dst_half {
-                        wrote_h_mask |= 1u32 << target.to_u32()
-                    } else {
-                        wrote_r_mask |= 1u32 << target.to_u32()
-                    }
-                }
-                wp = raw_fp_emit_fast_instr(
-                    mut out, wp, w0, w1, w2, w3, op, k_slot,
-                    v_open, v_dp3, v_lrp, v_sat,
-                )
-            }
-            if (w0 & FP_END) != 0u32 {
-                ended = true
-                break
-            }
-        }
-        if !fell_back && ended {
+        let wp0: u64 = raw_copy_bytes(mut out, 0u64, hdr)
+        let (wp, const_slot, wrote_rh) = raw_fp_emit_fast_loop(ucode, mut out, wp0)
+        if wp != 0u64 {
             let half_exports: bool = if ctrl == FP_CTRL_AUTO {
-                !((wrote_r_mask & 1u32) != 0u32 || (wrote_h_mask & 1u32) == 0u32)
+                !((wrote_rh & 1u64) != 0u64 || (wrote_rh & (1u64 << 32u64)) == 0u64)
             } else {
                 (ctrl & FP_CTRL_32BIT_EXPORTS) == 0u32
             }
-            let exp_mask = if half_exports { wrote_h_mask } else { wrote_r_mask }
-            if (exp_mask & 0xEu32) == 0u32 {
+            let mrt_mask: u64 = if half_exports { 0x0000015000000000u64 } else { 0x1Cu64 }
+            if (wrote_rh & mrt_mask) == 0u64 {
                 let epi: [u8] = if half_exports { HLSL_FP_EPI_H } else { HLSL_FP_EPI_R }
                 if wp + epi.len() > cap {
                     return .Err(-2i32)
                 }
                 let count_decl = if const_slot > 0u32 { const_slot } else { 1u32 }
-                out[hdr_pfx.len()] = 48u8 + count_decl.to_u8()
-                wp = raw_copy_bytes(mut out, wp, epi)
-                return .Ok((wp, const_slot))
+                out[FP_HDR_CONST_OFF] = 48u8 + count_decl.to_u8()
+                let end_wp = raw_copy_bytes(mut out, wp, epi)
+                return .Ok((end_wp, const_slot))
             }
         }
     }
@@ -3333,11 +3380,10 @@ pub fn fp_decompile_hlsl_bytes_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32) ->
 }
 
 pub fn fp_decompile_hlsl_buffered_bytes_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32) -> Result<(std.bytes.Bytes, u32), str> {
-    let hdr_pfx: [u8] = HLSL_FP_HDR_BUF_PFX
-    let hdr_sfx: [u8] = HLSL_FP_HDR_BUF_SFX
+    let hdr: [u8] = HLSL_FP_HDR_BUF_FULL
     let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
     let out = if tex_cube_mask == 0u32 && !depth_ctrl {
-        std.bytes.Bytes.zeroed((ucode.len() / 16u64) * 76u64 + hdr_pfx.len() + hdr_sfx.len() + 192u64)
+        std.bytes.Bytes.zeroed((ucode.len() / 16u64) * 76u64 + hdr.len() + 240u64)
     } else {
         std.bytes.Bytes.with_capacity(0u64)
     }

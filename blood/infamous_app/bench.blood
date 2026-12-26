@@ -1552,6 +1552,105 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         results.push(make_entry("bridge_spu_2930_bitrange", "blood_bridge", iters, dt, 32u64, da, "bridge SPU 2930 256-bit mask"))
     }
 
+    if should_run("bridge_rsx_vtx_bswap_unpack_64kb", filter) {
+        let vecs: u64 = 4096u64
+        let nbytes = vecs * 16u64
+        let src = Vec.with_capacity<u8>(nbytes)
+        let dst = Vec.with_capacity<u8>(nbytes)
+        for k in 0u64..nbytes { src.push((k & 255u64).to_u8()); dst.push(0u8) }
+        let dst_s = dst.items.slice_mut(0u64, nbytes)
+        let iters = 4000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let _ = ps3_blood_bridge.rsx_vtx_bswap_unpack_impl(src.view_of(), mut dst_s, vecs)
+            sink = sink.wrapping_add(dst_s[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_vtx_bswap_unpack_64kb", "blood_bridge", iters, dt, nbytes, da, "bridge RSX 64KB BE->LE u8x32"))
+    }
+
+    if should_run("bridge_rsx_count_key_transitions", filter) {
+        let n: u64 = 1024u64
+        let lo = Vec.with_capacity<u32>(n)
+        let hi = Vec.with_capacity<u32>(n)
+        for i in 0u64..n {
+            let g = i / 4u64
+            lo.push((g & 7u64).to_u32())
+            hi.push((g >> 3u64).to_u32())
+        }
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let tr = ps3_blood_bridge.rsx_count_key_transitions_impl(lo.view_of(), hi.view_of(), 0xFFFFFFFFFFFFFFFFu64)
+            sink = sink.wrapping_add(tr)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_count_key_transitions", "blood_bridge", iters, dt, n * 8u64, da, "bridge RSX 1024 split-key u32x8"))
+    }
+
+    if should_run("bridge_spu_e3D90_4210_sort", filter) {
+        let count: u32 = 256u32
+        let in_b = Vec.with_capacity<u8>(count.to_u64() * 16u64)
+        let out_b = Vec.with_capacity<u8>(count.to_u64() * 12u64)
+        let hdr_b: [u8; 240] = [0u8; 240]
+        for i in 0u32..count {
+            in_b.push(((i * 37u32) % 120u32).to_u8())
+            for j in 1u32..16u32 { in_b.push(((i + j) & 255u32).to_u8()) }
+            for _j in 0u32..12u32 { out_b.push(0u8) }
+        }
+        let out_s = out_b.items.slice_mut(0u64, count.to_u64() * 12u64)
+        let iters = 10000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let _ = ps3_blood_bridge.spu_e3D90_4210_sort_impl(in_b.view_of(), mut out_s, mut hdr_b, count)
+            sink = sink.wrapping_add(out_s[0].to_u64() ^ hdr_b[239].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_e3D90_4210_sort", "blood_bridge", iters, dt, count.to_u64() * 16u64, da, "bridge SPU e3D90 256x 120-bkt sort"))
+    }
+
+    if should_run("bridge_spu_5334_qaabb_cull", filter) {
+        let count: u64 = 1024u64
+        let qaabb = Vec.with_capacity<u8>(count * 8u64)
+        let vis = Vec.with_capacity<u8>(count)
+        for i in 0u64..count {
+            qaabb.push(0x01u8); qaabb.push(0x00u8)
+            qaabb.push(0x02u8); qaabb.push(0x00u8)
+            qaabb.push(0x03u8); qaabb.push(0x00u8)
+            qaabb.push(0x10u8); qaabb.push((i & 0x7Fu64).to_u8())
+            vis.push(0u8)
+        }
+        let planes16: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 100.0f32,
+            -1.0f32, 0.0f32, 0.0f32, 100.0f32,
+            0.0f32, 1.0f32, 0.0f32, 100.0f32,
+            0.0f32, -1.0f32, 0.0f32, 100.0f32,
+        ]
+        let mat16: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+        let vis_s = vis.items.slice_mut(0u64, count)
+        let iters = 1000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let nv = ps3_blood_bridge.spu_5334_qaabb_cull_impl(planes16, mat16, qaabb.view_of(), mut vis_s, count)
+            sink = sink.wrapping_add(nv.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_5334_qaabb_cull", "blood_bridge", iters, dt, count * 8u64, da, "bridge SPU 5334 1024 QAABB f32x8"))
+    }
+
     if should_run("bridge_compute_ps3_nid", filter) {
         let iters = 25000u64 * scale
         let a0 = std.perf.heap_allocs()

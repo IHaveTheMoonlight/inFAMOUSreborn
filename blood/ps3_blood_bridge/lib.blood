@@ -1795,6 +1795,154 @@ pub fn blood_spu_2930(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
     spu_2930_impl(start_bit, bit_len, mut out8)
 }
 
+// ============================================================================
+// Wave 43E: 4 Additional Pure-Blood SIMD Runtime Exports (zero-alloc)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn rsx_vtx_bswap_unpack_impl(src_be: [u8], mut dst_le: [u8], vec4_count: u64) -> i32 {
+    let min_len = if src_be.len() < dst_le.len() { src_be.len() } else { dst_le.len() }
+    if vec4_count > (min_len >> 4u64) { return -1i32 }
+    infamous_recompiled.native_rsx_vtx_bswap_unpack_simd(src_be, mut dst_le, vec4_count)
+    0i32
+}
+
+@export("blood_rsx_vtx_bswap_unpack")
+@overflow(wrap)
+pub fn blood_rsx_vtx_bswap_unpack(src_be: [u8], mut dst_le: [u8], vec4_count: u64) -> i32 {
+    rsx_vtx_bswap_unpack_impl(src_be, mut dst_le, vec4_count)
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_count_key_transitions_impl(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
+    ps3_rsx_backend.count_split_key_transitions_simd(lo, hi, init_prev)
+}
+
+@export("blood_rsx_count_key_transitions")
+@overflow(wrap)
+pub fn blood_rsx_count_key_transitions(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
+    rsx_count_key_transitions_impl(lo, hi, init_prev)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_e3D90_4210_sort_impl(
+    inn: [u8],
+    mut out: [u8],
+    mut hdr240: [u8],
+    count: u32,
+) -> i32 {
+    if count > 4096u32 || hdr240.len() < 240u64 { return -1i32 }
+    let in_need = count.to_u64() * 16u64
+    let out_need = count.to_u64() * 12u64
+    if inn.len() < in_need || out.len() < out_need { return -1i32 }
+    if count == 0u32 {
+        let z32 = std.simd.u8x32.splat(0u8)
+        let z16 = std.simd.u8x16.splat(0u8)
+        std.simd.u8x32.store(z32, mut hdr240, 0u64)
+        std.simd.u8x32.store(z32, mut hdr240, 32u64)
+        std.simd.u8x32.store(z32, mut hdr240, 64u64)
+        std.simd.u8x32.store(z32, mut hdr240, 96u64)
+        std.simd.u8x32.store(z32, mut hdr240, 128u64)
+        std.simd.u8x32.store(z32, mut hdr240, 160u64)
+        std.simd.u8x32.store(z32, mut hdr240, 192u64)
+        std.simd.u8x16.store(z16, mut hdr240, 224u64)
+        return 0i32
+    }
+    let in_s = inn[0u64..in_need]
+    let cnt: [u16; 120] = [0u16; 120]
+    let i: u32 = 0u32
+    while i < count {
+        let k = in_s[(i * 16u32).to_u64()].to_u32()
+        if k >= 120u32 { return -1i32 }
+        cnt[k.to_u64()] = cnt[k.to_u64()] + 1u16
+        i = i + 1u32
+    }
+    let offs: [u32; 120] = [0u32; 120]
+    let running: u32 = 0u32
+    let b: u32 = 0u32
+    while b < 120u32 {
+        let c = cnt[b.to_u64()].to_u32()
+        offs[b.to_u64()] = running
+        running = running + c
+        let hb = b.to_u64() * 2u64
+        hdr240[hb] = (running >> 8u32).to_u8()
+        hdr240[hb + 1u64] = running.to_u8()
+        b = b + 1u32
+    }
+    let prev_k = in_s[0u64].to_u32()
+    let cur_idx = offs[prev_k.to_u64()]
+    let idx: u32 = 0u32
+    while idx < count {
+        let src = (idx * 16u32).to_u64()
+        let k = in_s[src].to_u32()
+        if k != prev_k {
+            offs[prev_k.to_u64()] = cur_idx
+            prev_k = k
+            cur_idx = offs[k.to_u64()]
+        }
+        let d64 = (cur_idx * 12u32).to_u64()
+        cur_idx = cur_idx + 1u32
+        let s64 = src + 4u64
+        std.bytes.store_u64_le_slice(mut out, d64, std.bytes.load_u64_le(in_s, s64))
+        std.bytes.store_u32_le_slice(mut out, d64 + 8u64, std.bytes.load_u32_le(in_s, s64 + 8u64))
+        idx = idx + 1u32
+    }
+    0i32
+}
+
+@export("blood_spu_e3D90_4210_sort")
+@overflow(wrap)
+pub fn blood_spu_e3D90_4210_sort(
+    inn: [u8],
+    mut out: [u8],
+    mut hdr240: [u8],
+    count: u32,
+) -> i32 {
+    spu_e3D90_4210_sort_impl(inn, mut out, mut hdr240, count)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_5334_qaabb_cull_impl(
+    planes16: [f32],
+    mat16: [f32],
+    qaabb_bytes: [u8],
+    mut vis_out: [u8],
+    count: u64,
+) -> i64 {
+    if planes16.len() < 16u64 || mat16.len() < 16u64 { return -1i64 }
+    if count > (qaabb_bytes.len() >> 3u64) || count > vis_out.len() { return -1i64 }
+    if count == 0u64 { return 0i64 }
+    let planes: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.load_slice(planes16, 0u64),
+        std.simd.f32x4.load_slice(planes16, 4u64),
+        std.simd.f32x4.load_slice(planes16, 8u64),
+        std.simd.f32x4.load_slice(planes16, 12u64),
+    ]
+    let m = infamous_recompiled.Mat4 {
+        r0: std.simd.f32x4.load_slice(mat16, 0u64),
+        r1: std.simd.f32x4.load_slice(mat16, 4u64),
+        r2: std.simd.f32x4.load_slice(mat16, 8u64),
+        r3: std.simd.f32x4.load_slice(mat16, 12u64),
+    }
+    infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd(planes, m, qaabb_bytes, mut vis_out, count).to_i64()
+}
+
+@export("blood_spu_5334_qaabb_cull")
+@overflow(wrap)
+pub fn blood_spu_5334_qaabb_cull(
+    planes16: [f32],
+    mat16: [f32],
+    qaabb_bytes: [u8],
+    mut vis_out: [u8],
+    count: u64,
+) -> i64 {
+    spu_5334_qaabb_cull_impl(planes16, mat16, qaabb_bytes, mut vis_out, count)
+}
+
 test "native blood cdylib v6 exports cover 18/18 modules incl rsx_renderer and ppu_spu_cpu" {
     assert blood_bridge_version() == 6u32
     assert blood_bridge_module_count() == 18u32
@@ -2611,4 +2759,117 @@ test "bridge wave 38 native kernel exports parity" {
     let tiny: [u8; 8] = [0u8; 8]
     assert blood_rsx_vp_decompile_hlsl(vp_z.view_of(), 0u32, 0u32, mut tiny) == -2i32
     assert blood_rsx_fp_decompile_hlsl(fp_z.view_of(), 0u32, 0u32, 1u32, mut tiny) == -2i32
+}
+
+test "bridge wave 43e simd kernel exports parity" {
+    // 1. blood_rsx_vtx_bswap_unpack (64B + 16B tail + short error)
+    let src_vtx: [u8; 160] = [0u8; 160]
+    let dst_a: [u8; 160] = [0u8; 160]
+    let dst_b: [u8; 160] = [0u8; 160]
+    for i in 0u64..160u64 { src_vtx[i] = ((i * 37u64 + 11u64) & 255u64).to_u8() }
+    assert blood_rsx_vtx_bswap_unpack(src_vtx, mut dst_a, 10u64) == 0i32
+    infamous_recompiled.native_rsx_vtx_bswap_unpack_simd(src_vtx, mut dst_b, 10u64)
+    for i in 0u64..160u64 { assert dst_a[i] == dst_b[i] }
+    assert blood_rsx_vtx_bswap_unpack(src_vtx, mut dst_a, 11u64) == -1i32
+    assert blood_rsx_vtx_bswap_unpack(src_vtx, mut dst_a, 0u64) == 0i32
+
+    // 2. blood_rsx_count_key_transitions parity vs scalar u64 transition count
+    let keys64: [u64; 41] = [0u64; 41]
+    let lo32: [u32; 41] = [0u32; 41]
+    let hi32: [u32; 41] = [0u32; 41]
+    for i in 0u64..41u64 {
+        let g = i / 3u64
+        let lo = (g & 3u64).to_u32()
+        let hi = (g >> 2u64).to_u32()
+        lo32[i] = lo
+        hi32[i] = hi
+        keys64[i] = lo.to_u64() | (hi.to_u64() << 32u64)
+    }
+    let init_k: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let ref_tr = ps3_rsx_backend.count_u64_key_transitions(keys64, init_k)
+    assert blood_rsx_count_key_transitions(lo32, hi32, init_k) == ref_tr
+    assert blood_rsx_count_key_transitions(lo32[0u64..0u64], hi32[0u64..0u64], init_k) == 0u64
+    assert blood_rsx_count_key_transitions(lo32, hi32[0u64..10u64], init_k) == 0u64
+
+    // 3. blood_spu_e3D90_4210_sort parity vs ps3_spu.spu_nk_e3D90_4210
+    let sctx = ps3_cpu_state.SpuContext.new(0u32)
+    let hdr_addr: u32 = 0x1000u32
+    let out_addr: u32 = 0x2000u32
+    let in_addr: u32 = 0x4000u32
+    let n_rec: u32 = 25u32
+    let in_buf: [u8; 400] = [0u8; 400]
+    let keys_p: [u8; 25] = [
+        5u8, 0u8, 119u8, 5u8, 12u8, 12u8, 12u8, 0u8, 63u8, 119u8,
+        3u8, 3u8, 12u8, 99u8, 0u8, 7u8, 7u8, 1u8, 119u8, 63u8,
+        5u8, 80u8, 80u8, 2u8, 11u8,
+    ]
+    for i in 0u32..n_rec {
+        let off = i.to_u64() * 16u64
+        in_buf[off] = keys_p[i.to_u64()]
+        sctx.ls[(in_addr + i * 16u32).to_u64()] = keys_p[i.to_u64()]
+        for j in 4u64..16u64 {
+            let v = ((i.to_u64() * 13u64 + j * 7u64) & 255u64).to_u8()
+            in_buf[off + j] = v
+            sctx.ls[(in_addr + i * 16u32).to_u64() + j] = v
+        }
+    }
+    sctx.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    sctx.gpr[3] = ps3_core.U128.splat_u32(hdr_addr - 16u32)
+    sctx.gpr[4] = ps3_core.U128.splat_u32(out_addr)
+    sctx.gpr[5] = ps3_core.U128.splat_u32(in_addr)
+    sctx.gpr[6] = ps3_core.U128.splat_u32(n_rec)
+    assert ps3_spu.spu_nk_e3D90_4210(mut sctx)
+    let out_buf: [u8; 300] = [0u8; 300]
+    let hdr_buf: [u8; 240] = [0xAAu8; 240]
+    assert blood_spu_e3D90_4210_sort(in_buf, mut out_buf, mut hdr_buf, n_rec) == 0i32
+    for i in 0u64..240u64 { assert hdr_buf[i] == sctx.ls[hdr_addr.to_u64() + i] }
+    for i in 0u64..300u64 { assert out_buf[i] == sctx.ls[out_addr.to_u64() + i] }
+    // zero count zeroes header
+    hdr_buf[0] = 0xFFu8
+    hdr_buf[239] = 0xFFu8
+    assert blood_spu_e3D90_4210_sort(in_buf, mut out_buf, mut hdr_buf, 0u32) == 0i32
+    for i in 0u64..240u64 { assert hdr_buf[i] == 0u8 }
+    // invalid key >= 120 rejected
+    let bad_in: [u8; 16] = [120u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert blood_spu_e3D90_4210_sort(bad_in, mut out_buf, mut hdr_buf, 1u32) == -1i32
+    assert blood_spu_e3D90_4210_sort(in_buf, mut out_buf, mut hdr_buf, 4097u32) == -1i32
+
+    // 4. blood_spu_5334_qaabb_cull parity vs infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd
+    let planes16: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 1.0f32, 0.0f32, 1.0f32,
+        0.0f32, -1.0f32, 0.0f32, 1.0f32,
+    ]
+    let mat16: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let qaabb: [u8; 80] = [0u8; 80]
+    for i in 0u64..10u64 {
+        let o = i * 8u64
+        qaabb[o] = 12u8
+        qaabb[o + 1u64] = if i < 5u64 { 0u8 } else { 120u8 }
+        qaabb[o + 4u64] = 12u8
+        qaabb[o + 5u64] = 4u8
+        qaabb[o + 6u64] = 4u8
+        qaabb[o + 7u64] = 4u8
+    }
+    let vis_a: [u8; 10] = [0u8; 10]
+    let vis_b: [u8; 10] = [0u8; 10]
+    let ref_planes: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.load_slice(planes16, 0u64),
+        std.simd.f32x4.load_slice(planes16, 4u64),
+        std.simd.f32x4.load_slice(planes16, 8u64),
+        std.simd.f32x4.load_slice(planes16, 12u64),
+    ]
+    let ref_m = infamous_recompiled.Mat4.identity()
+    let got_v = blood_spu_5334_qaabb_cull(planes16, mat16, qaabb, mut vis_a, 10u64)
+    let ref_v = infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd(ref_planes, ref_m, qaabb, mut vis_b, 10u64)
+    assert got_v == ref_v.to_i64()
+    for i in 0u64..10u64 { assert vis_a[i] == vis_b[i] }
+    assert blood_spu_5334_qaabb_cull(planes16, mat16, qaabb, mut vis_a, 11u64) == -1i64
+    assert blood_spu_5334_qaabb_cull(planes16[0u64..8u64], mat16, qaabb, mut vis_a, 1u64) == -1i64
 }

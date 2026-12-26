@@ -104,6 +104,10 @@ typedef uint32_t (*fn_blood_ppu_0041d028_t)(const uint8_t*, size_t, uint32_t);
 typedef int32_t  (*fn_blood_ppu_004bcb70_t)(uint8_t*, size_t, uint32_t, uint32_t);
 typedef int32_t  (*fn_blood_spu_28f0_t)(uint8_t*, size_t, uint32_t*, size_t);
 typedef int32_t  (*fn_blood_spu_2930_t)(uint32_t, uint32_t, uint32_t*, size_t);
+typedef int32_t  (*fn_blood_rsx_vtx_bswap_t)(const uint8_t*, size_t, uint8_t*, size_t, uint64_t);
+typedef uint64_t (*fn_blood_rsx_cnt_keys_t)(const uint32_t*, size_t, const uint32_t*, size_t, uint64_t);
+typedef int32_t  (*fn_blood_spu_4210_sort_t)(const uint8_t*, size_t, uint8_t*, size_t, uint8_t*, size_t, uint32_t);
+typedef int64_t  (*fn_blood_spu_5334_cull_t)(const float*, size_t, const float*, size_t, const uint8_t*, size_t, uint8_t*, size_t, uint64_t);
 
 static bh_lib_t               s_dll = NULL;
 static fn_blood_ver_t         s_fn_ver = NULL;
@@ -166,6 +170,10 @@ static fn_blood_ppu_0041d028_t   s_fn_ppu_0041d028 = NULL;
 static fn_blood_ppu_004bcb70_t   s_fn_ppu_004bcb70 = NULL;
 static fn_blood_spu_28f0_t       s_fn_spu_28f0 = NULL;
 static fn_blood_spu_2930_t       s_fn_spu_2930 = NULL;
+static fn_blood_rsx_vtx_bswap_t  s_fn_rsx_vtx_bswap = NULL;
+static fn_blood_rsx_cnt_keys_t   s_fn_rsx_cnt_keys = NULL;
+static fn_blood_spu_4210_sort_t  s_fn_spu_4210_sort = NULL;
+static fn_blood_spu_5334_cull_t  s_fn_spu_5334_cull = NULL;
 
 static int s_inited = 0;
 static int s_loaded = 0;
@@ -495,6 +503,10 @@ void blood_hybrid_init(void) {
         BH_PUB(s_fn_ppu_004bcb70,  "blood_ppu_004BCB70",                 BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_spu_28f0,      "blood_spu_28F0",                     BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_spu_2930,      "blood_spu_2930",                     BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_rsx_vtx_bswap, "blood_rsx_vtx_bswap_unpack",         BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_cnt_keys,  "blood_rsx_count_key_transitions",    BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_spu_4210_sort, "blood_spu_e3D90_4210_sort",          BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_5334_cull, "blood_spu_5334_qaabb_cull",          BLOOD_MOD_PPU_SPU_CPU);
         #undef BH_PUB
     }
 
@@ -1320,6 +1332,66 @@ int blood_hybrid_spu_2930(u32 start_bit, u32 bit_len, u32 out8[8]) {
     BH_GET_FN(s_fn_spu_2930, fn_blood_spu_2930_t);
     BhStatSlot* st = bh_ensure_thread_slot();
     if (fn(start_bit, bit_len, out8, 8u) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_rsx_vtx_bswap_unpack(const u8* src_be, size_t src_len,
+                                      u8* dst_le, size_t dst_len, u64 vec4_count) {
+    if (!src_be || !dst_le) return 0;
+    BH_GET_FN(s_fn_rsx_vtx_bswap, fn_blood_rsx_vtx_bswap_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(src_be, src_len, dst_le, dst_len, vec4_count) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_rsx_count_key_transitions(const u32* lo, size_t lo_len,
+                                           const u32* hi, size_t hi_len,
+                                           u64 init_prev, u64* out_count) {
+    static const uint32_t k_empty = 0u;
+    if (!out_count || hi_len < lo_len) return 0;
+    if (lo_len > 0u && (!lo || !hi)) return 0;
+    BH_GET_FN(s_fn_rsx_cnt_keys, fn_blood_rsx_cnt_keys_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_count = (u64)fn(lo ? lo : &k_empty, lo_len, hi ? hi : &k_empty, hi_len, init_prev);
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_spu_e3D90_4210_sort(const u8* in_records, size_t in_len,
+                                     u8* out_payloads, size_t out_len,
+                                     u8 hdr240[240], u32 count) {
+    uint8_t dummy_in = 0u;
+    uint8_t dummy_out = 0u;
+    if (!hdr240) return 0;
+    if (count > 0u && (!in_records || !out_payloads)) return 0;
+    BH_GET_FN(s_fn_spu_4210_sort, fn_blood_spu_4210_sort_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(in_records ? in_records : &dummy_in, in_len,
+           out_payloads ? out_payloads : &dummy_out, out_len,
+           hdr240, 240u, count) != 0) {
+        return 0;
+    }
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16[16],
+                                     const u8* qaabb_bytes, size_t qaabb_len,
+                                     u8* vis_out, size_t vis_len, u64 count,
+                                     u64* out_visible) {
+    uint8_t dummy_q = 0u;
+    uint8_t dummy_v = 0u;
+    if (!planes16 || !mat16 || !out_visible) return 0;
+    if (count > 0u && (!qaabb_bytes || !vis_out)) return 0;
+    BH_GET_FN(s_fn_spu_5334_cull, fn_blood_spu_5334_cull_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int64_t vis = fn(planes16, 16u, mat16, 16u,
+                     qaabb_bytes ? qaabb_bytes : &dummy_q, qaabb_len,
+                     vis_out ? vis_out : &dummy_v, vis_len, count);
+    if (vis < 0) return 0;
+    *out_visible = (u64)vis;
     bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }

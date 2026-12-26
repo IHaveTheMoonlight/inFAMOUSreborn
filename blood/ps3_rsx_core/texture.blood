@@ -389,6 +389,75 @@ priv fn store_8_f64x4_rows(
 
 @inline(always)
 @overflow(wrap)
+priv fn store_8_f64x4_rows_p256(
+    mut db: [u8],
+    r0: simd<f64, 4>,
+    r1: simd<f64, 4>,
+    r2: simd<f64, 4>,
+    r3: simd<f64, 4>,
+    r4: simd<f64, 4>,
+    r5: simd<f64, 4>,
+    r6: simd<f64, 4>,
+    r7: simd<f64, 4>,
+) {
+    std.simd.f64x4.store(r0, mut db, 0u64)
+    std.simd.f64x4.store(r1, mut db, 256u64)
+    std.simd.f64x4.store(r2, mut db, 512u64)
+    std.simd.f64x4.store(r3, mut db, 768u64)
+    std.simd.f64x4.store(r4, mut db, 1024u64)
+    std.simd.f64x4.store(r5, mut db, 1280u64)
+    std.simd.f64x4.store(r6, mut db, 1536u64)
+    std.simd.f64x4.store(r7, mut db, 1792u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_8_f64x4_rows_p512(
+    mut db: [u8],
+    r0: simd<f64, 4>,
+    r1: simd<f64, 4>,
+    r2: simd<f64, 4>,
+    r3: simd<f64, 4>,
+    r4: simd<f64, 4>,
+    r5: simd<f64, 4>,
+    r6: simd<f64, 4>,
+    r7: simd<f64, 4>,
+) {
+    std.simd.f64x4.store(r0, mut db, 0u64)
+    std.simd.f64x4.store(r1, mut db, 512u64)
+    std.simd.f64x4.store(r2, mut db, 1024u64)
+    std.simd.f64x4.store(r3, mut db, 1536u64)
+    std.simd.f64x4.store(r4, mut db, 2048u64)
+    std.simd.f64x4.store(r5, mut db, 2560u64)
+    std.simd.f64x4.store(r6, mut db, 3072u64)
+    std.simd.f64x4.store(r7, mut db, 3584u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_8_f64x4_rows_p1024(
+    mut db: [u8],
+    r0: simd<f64, 4>,
+    r1: simd<f64, 4>,
+    r2: simd<f64, 4>,
+    r3: simd<f64, 4>,
+    r4: simd<f64, 4>,
+    r5: simd<f64, 4>,
+    r6: simd<f64, 4>,
+    r7: simd<f64, 4>,
+) {
+    std.simd.f64x4.store(r0, mut db, 0u64)
+    std.simd.f64x4.store(r1, mut db, 1024u64)
+    std.simd.f64x4.store(r2, mut db, 2048u64)
+    std.simd.f64x4.store(r3, mut db, 3072u64)
+    std.simd.f64x4.store(r4, mut db, 4096u64)
+    std.simd.f64x4.store(r5, mut db, 5120u64)
+    std.simd.f64x4.store(r6, mut db, 6144u64)
+    std.simd.f64x4.store(r7, mut db, 7168u64)
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn store_8x8_morton_tile_avx2_id(
     src: [u8],
     s: u64,
@@ -396,25 +465,179 @@ priv fn store_8x8_morton_tile_avx2_id(
     d0: u64,
     dp: u64,
 ) {
-    let dp7 = (dp << 3u64) - dp
     let sb = src[s..s + 256u64]
     let f0 = std.simd.f64x4.load(sb, 0u64)
-    let f1 = std.simd.f64x4.load(sb, 32u64)
     let f2 = std.simd.f64x4.load(sb, 64u64)
-    let f3 = std.simd.f64x4.load(sb, 96u64)
-    let f4 = std.simd.f64x4.load(sb, 128u64)
-    let f5 = std.simd.f64x4.load(sb, 160u64)
-    let f6 = std.simd.f64x4.load(sb, 192u64)
-    let f7 = std.simd.f64x4.load(sb, 224u64)
     let r0 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 0u64), std.simd.f64x4.lane(f0, 2u64), std.simd.f64x4.lane(f2, 0u64), std.simd.f64x4.lane(f2, 2u64)])
     let r1 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 1u64), std.simd.f64x4.lane(f0, 3u64), std.simd.f64x4.lane(f2, 1u64), std.simd.f64x4.lane(f2, 3u64)])
+    let f1 = std.simd.f64x4.load(sb, 32u64)
+    let f3 = std.simd.f64x4.load(sb, 96u64)
     let r2 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 0u64), std.simd.f64x4.lane(f1, 2u64), std.simd.f64x4.lane(f3, 0u64), std.simd.f64x4.lane(f3, 2u64)])
     let r3 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 1u64), std.simd.f64x4.lane(f1, 3u64), std.simd.f64x4.lane(f3, 1u64), std.simd.f64x4.lane(f3, 3u64)])
+    let f4 = std.simd.f64x4.load(sb, 128u64)
+    let f6 = std.simd.f64x4.load(sb, 192u64)
     let r4 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 0u64), std.simd.f64x4.lane(f4, 2u64), std.simd.f64x4.lane(f6, 0u64), std.simd.f64x4.lane(f6, 2u64)])
     let r5 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 1u64), std.simd.f64x4.lane(f4, 3u64), std.simd.f64x4.lane(f6, 1u64), std.simd.f64x4.lane(f6, 3u64)])
+    let f5 = std.simd.f64x4.load(sb, 160u64)
+    let f7 = std.simd.f64x4.load(sb, 224u64)
     let r6 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 0u64), std.simd.f64x4.lane(f5, 2u64), std.simd.f64x4.lane(f7, 0u64), std.simd.f64x4.lane(f7, 2u64)])
     let r7 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 1u64), std.simd.f64x4.lane(f5, 3u64), std.simd.f64x4.lane(f7, 1u64), std.simd.f64x4.lane(f7, 3u64)])
-    store_8_f64x4_rows(mut dst[d0..d0 + dp7 + 32u64], dp, r0, r1, r2, r3, r4, r5, r6, r7)
+    if dp == 512u64 {
+        store_8_f64x4_rows_p512(mut dst[d0..d0 + 3616u64], r0, r1, r2, r3, r4, r5, r6, r7)
+    } else if dp == 256u64 {
+        store_8_f64x4_rows_p256(mut dst[d0..d0 + 1824u64], r0, r1, r2, r3, r4, r5, r6, r7)
+    } else if dp == 1024u64 {
+        store_8_f64x4_rows_p1024(mut dst[d0..d0 + 7200u64], r0, r1, r2, r3, r4, r5, r6, r7)
+    } else {
+        let dp7 = (dp << 3u64) - dp
+        store_8_f64x4_rows(mut dst[d0..d0 + dp7 + 32u64], dp, r0, r1, r2, r3, r4, r5, r6, r7)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_16x2_pair_p512(
+    mut db: [u8],
+    base: u64,
+    rl0: simd<f64, 4>, rr0: simd<f64, 4>,
+    rl1: simd<f64, 4>, rr1: simd<f64, 4>,
+) {
+    std.simd.f64x4.store(rl0, mut db, base)
+    std.simd.f64x4.store(rr0, mut db, base + 32u64)
+    std.simd.f64x4.store(rl1, mut db, base + 512u64)
+    std.simd.f64x4.store(rr1, mut db, base + 544u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_16x2_pair_p256(
+    mut db: [u8],
+    base: u64,
+    rl0: simd<f64, 4>, rr0: simd<f64, 4>,
+    rl1: simd<f64, 4>, rr1: simd<f64, 4>,
+) {
+    std.simd.f64x4.store(rl0, mut db, base)
+    std.simd.f64x4.store(rr0, mut db, base + 32u64)
+    std.simd.f64x4.store(rl1, mut db, base + 256u64)
+    std.simd.f64x4.store(rr1, mut db, base + 288u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_16x8_morton_tile_avx2_argb_p512(
+    src: [u8],
+    s: u64,
+    mut dst: [u8],
+    d0: u64,
+    idx_argb32: simd<u8, 32>,
+) {
+    let sb = src[s..s + 512u64]
+    let f0 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 0u64), idx_argb32)), 0u64)
+    let f2 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 64u64), idx_argb32)), 0u64)
+    let g0 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 256u64), idx_argb32)), 0u64)
+    let g2 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 320u64), idx_argb32)), 0u64)
+    store_16x2_pair_p512(
+        mut dst[d0..d0 + 3648u64], 0u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 0u64), std.simd.f64x4.lane(f0, 2u64), std.simd.f64x4.lane(f2, 0u64), std.simd.f64x4.lane(f2, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g0, 0u64), std.simd.f64x4.lane(g0, 2u64), std.simd.f64x4.lane(g2, 0u64), std.simd.f64x4.lane(g2, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 1u64), std.simd.f64x4.lane(f0, 3u64), std.simd.f64x4.lane(f2, 1u64), std.simd.f64x4.lane(f2, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g0, 1u64), std.simd.f64x4.lane(g0, 3u64), std.simd.f64x4.lane(g2, 1u64), std.simd.f64x4.lane(g2, 3u64)]),
+    )
+
+    let f1 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 32u64), idx_argb32)), 0u64)
+    let f3 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 96u64), idx_argb32)), 0u64)
+    let g1 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 288u64), idx_argb32)), 0u64)
+    let g3 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 352u64), idx_argb32)), 0u64)
+    store_16x2_pair_p512(
+        mut dst[d0..d0 + 3648u64], 1024u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 0u64), std.simd.f64x4.lane(f1, 2u64), std.simd.f64x4.lane(f3, 0u64), std.simd.f64x4.lane(f3, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g1, 0u64), std.simd.f64x4.lane(g1, 2u64), std.simd.f64x4.lane(g3, 0u64), std.simd.f64x4.lane(g3, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 1u64), std.simd.f64x4.lane(f1, 3u64), std.simd.f64x4.lane(f3, 1u64), std.simd.f64x4.lane(f3, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g1, 1u64), std.simd.f64x4.lane(g1, 3u64), std.simd.f64x4.lane(g3, 1u64), std.simd.f64x4.lane(g3, 3u64)]),
+    )
+
+    let f4 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 128u64), idx_argb32)), 0u64)
+    let f6 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 192u64), idx_argb32)), 0u64)
+    let g4 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 384u64), idx_argb32)), 0u64)
+    let g6 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 448u64), idx_argb32)), 0u64)
+    store_16x2_pair_p512(
+        mut dst[d0..d0 + 3648u64], 2048u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 0u64), std.simd.f64x4.lane(f4, 2u64), std.simd.f64x4.lane(f6, 0u64), std.simd.f64x4.lane(f6, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g4, 0u64), std.simd.f64x4.lane(g4, 2u64), std.simd.f64x4.lane(g6, 0u64), std.simd.f64x4.lane(g6, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 1u64), std.simd.f64x4.lane(f4, 3u64), std.simd.f64x4.lane(f6, 1u64), std.simd.f64x4.lane(f6, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g4, 1u64), std.simd.f64x4.lane(g4, 3u64), std.simd.f64x4.lane(g6, 1u64), std.simd.f64x4.lane(g6, 3u64)]),
+    )
+
+    let f5 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 160u64), idx_argb32)), 0u64)
+    let f7 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 224u64), idx_argb32)), 0u64)
+    let g5 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 416u64), idx_argb32)), 0u64)
+    let g7 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 480u64), idx_argb32)), 0u64)
+    store_16x2_pair_p512(
+        mut dst[d0..d0 + 3648u64], 3072u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 0u64), std.simd.f64x4.lane(f5, 2u64), std.simd.f64x4.lane(f7, 0u64), std.simd.f64x4.lane(f7, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g5, 0u64), std.simd.f64x4.lane(g5, 2u64), std.simd.f64x4.lane(g7, 0u64), std.simd.f64x4.lane(g7, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 1u64), std.simd.f64x4.lane(f5, 3u64), std.simd.f64x4.lane(f7, 1u64), std.simd.f64x4.lane(f7, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g5, 1u64), std.simd.f64x4.lane(g5, 3u64), std.simd.f64x4.lane(g7, 1u64), std.simd.f64x4.lane(g7, 3u64)]),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_16x8_morton_tile_avx2_argb_p256(
+    src: [u8],
+    s: u64,
+    mut dst: [u8],
+    d0: u64,
+    idx_argb32: simd<u8, 32>,
+) {
+    let sb = src[s..s + 512u64]
+    let f0 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 0u64), idx_argb32)), 0u64)
+    let f2 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 64u64), idx_argb32)), 0u64)
+    let g0 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 256u64), idx_argb32)), 0u64)
+    let g2 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 320u64), idx_argb32)), 0u64)
+    store_16x2_pair_p256(
+        mut dst[d0..d0 + 1856u64], 0u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 0u64), std.simd.f64x4.lane(f0, 2u64), std.simd.f64x4.lane(f2, 0u64), std.simd.f64x4.lane(f2, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g0, 0u64), std.simd.f64x4.lane(g0, 2u64), std.simd.f64x4.lane(g2, 0u64), std.simd.f64x4.lane(g2, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 1u64), std.simd.f64x4.lane(f0, 3u64), std.simd.f64x4.lane(f2, 1u64), std.simd.f64x4.lane(f2, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g0, 1u64), std.simd.f64x4.lane(g0, 3u64), std.simd.f64x4.lane(g2, 1u64), std.simd.f64x4.lane(g2, 3u64)]),
+    )
+
+    let f1 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 32u64), idx_argb32)), 0u64)
+    let f3 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 96u64), idx_argb32)), 0u64)
+    let g1 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 288u64), idx_argb32)), 0u64)
+    let g3 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 352u64), idx_argb32)), 0u64)
+    store_16x2_pair_p256(
+        mut dst[d0..d0 + 1856u64], 512u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 0u64), std.simd.f64x4.lane(f1, 2u64), std.simd.f64x4.lane(f3, 0u64), std.simd.f64x4.lane(f3, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g1, 0u64), std.simd.f64x4.lane(g1, 2u64), std.simd.f64x4.lane(g3, 0u64), std.simd.f64x4.lane(g3, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 1u64), std.simd.f64x4.lane(f1, 3u64), std.simd.f64x4.lane(f3, 1u64), std.simd.f64x4.lane(f3, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g1, 1u64), std.simd.f64x4.lane(g1, 3u64), std.simd.f64x4.lane(g3, 1u64), std.simd.f64x4.lane(g3, 3u64)]),
+    )
+
+    let f4 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 128u64), idx_argb32)), 0u64)
+    let f6 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 192u64), idx_argb32)), 0u64)
+    let g4 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 384u64), idx_argb32)), 0u64)
+    let g6 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 448u64), idx_argb32)), 0u64)
+    store_16x2_pair_p256(
+        mut dst[d0..d0 + 1856u64], 1024u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 0u64), std.simd.f64x4.lane(f4, 2u64), std.simd.f64x4.lane(f6, 0u64), std.simd.f64x4.lane(f6, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g4, 0u64), std.simd.f64x4.lane(g4, 2u64), std.simd.f64x4.lane(g6, 0u64), std.simd.f64x4.lane(g6, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 1u64), std.simd.f64x4.lane(f4, 3u64), std.simd.f64x4.lane(f6, 1u64), std.simd.f64x4.lane(f6, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g4, 1u64), std.simd.f64x4.lane(g4, 3u64), std.simd.f64x4.lane(g6, 1u64), std.simd.f64x4.lane(g6, 3u64)]),
+    )
+
+    let f5 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 160u64), idx_argb32)), 0u64)
+    let f7 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 224u64), idx_argb32)), 0u64)
+    let g5 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 416u64), idx_argb32)), 0u64)
+    let g7 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 480u64), idx_argb32)), 0u64)
+    store_16x2_pair_p256(
+        mut dst[d0..d0 + 1856u64], 1536u64,
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 0u64), std.simd.f64x4.lane(f5, 2u64), std.simd.f64x4.lane(f7, 0u64), std.simd.f64x4.lane(f7, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g5, 0u64), std.simd.f64x4.lane(g5, 2u64), std.simd.f64x4.lane(g7, 0u64), std.simd.f64x4.lane(g7, 2u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 1u64), std.simd.f64x4.lane(f5, 3u64), std.simd.f64x4.lane(f7, 1u64), std.simd.f64x4.lane(f7, 3u64)]),
+        std.simd.f64x4.from_array([std.simd.f64x4.lane(g5, 1u64), std.simd.f64x4.lane(g5, 3u64), std.simd.f64x4.lane(g7, 1u64), std.simd.f64x4.lane(g7, 3u64)]),
+    )
 }
 
 @inline(always)
@@ -427,25 +650,33 @@ priv fn store_8x8_morton_tile_avx2_argb(
     dp: u64,
     idx_argb32: simd<u8, 32>,
 ) {
-    let dp7 = (dp << 3u64) - dp
     let sb = src[s..s + 256u64]
     let f0 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 0u64), idx_argb32)), 0u64)
-    let f1 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 32u64), idx_argb32)), 0u64)
     let f2 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 64u64), idx_argb32)), 0u64)
-    let f3 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 96u64), idx_argb32)), 0u64)
-    let f4 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 128u64), idx_argb32)), 0u64)
-    let f5 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 160u64), idx_argb32)), 0u64)
-    let f6 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 192u64), idx_argb32)), 0u64)
-    let f7 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 224u64), idx_argb32)), 0u64)
     let r0 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 0u64), std.simd.f64x4.lane(f0, 2u64), std.simd.f64x4.lane(f2, 0u64), std.simd.f64x4.lane(f2, 2u64)])
     let r1 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f0, 1u64), std.simd.f64x4.lane(f0, 3u64), std.simd.f64x4.lane(f2, 1u64), std.simd.f64x4.lane(f2, 3u64)])
+    let f1 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 32u64), idx_argb32)), 0u64)
+    let f3 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 96u64), idx_argb32)), 0u64)
     let r2 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 0u64), std.simd.f64x4.lane(f1, 2u64), std.simd.f64x4.lane(f3, 0u64), std.simd.f64x4.lane(f3, 2u64)])
     let r3 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f1, 1u64), std.simd.f64x4.lane(f1, 3u64), std.simd.f64x4.lane(f3, 1u64), std.simd.f64x4.lane(f3, 3u64)])
+    let f4 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 128u64), idx_argb32)), 0u64)
+    let f6 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 192u64), idx_argb32)), 0u64)
     let r4 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 0u64), std.simd.f64x4.lane(f4, 2u64), std.simd.f64x4.lane(f6, 0u64), std.simd.f64x4.lane(f6, 2u64)])
     let r5 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f4, 1u64), std.simd.f64x4.lane(f4, 3u64), std.simd.f64x4.lane(f6, 1u64), std.simd.f64x4.lane(f6, 3u64)])
+    let f5 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 160u64), idx_argb32)), 0u64)
+    let f7 = std.simd.f64x4.load(std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load_slice(sb, 224u64), idx_argb32)), 0u64)
     let r6 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 0u64), std.simd.f64x4.lane(f5, 2u64), std.simd.f64x4.lane(f7, 0u64), std.simd.f64x4.lane(f7, 2u64)])
     let r7 = std.simd.f64x4.from_array([std.simd.f64x4.lane(f5, 1u64), std.simd.f64x4.lane(f5, 3u64), std.simd.f64x4.lane(f7, 1u64), std.simd.f64x4.lane(f7, 3u64)])
-    store_8_f64x4_rows(mut dst[d0..d0 + dp7 + 32u64], dp, r0, r1, r2, r3, r4, r5, r6, r7)
+    if dp == 512u64 {
+        store_8_f64x4_rows_p512(mut dst[d0..d0 + 3616u64], r0, r1, r2, r3, r4, r5, r6, r7)
+    } else if dp == 256u64 {
+        store_8_f64x4_rows_p256(mut dst[d0..d0 + 1824u64], r0, r1, r2, r3, r4, r5, r6, r7)
+    } else if dp == 1024u64 {
+        store_8_f64x4_rows_p1024(mut dst[d0..d0 + 7200u64], r0, r1, r2, r3, r4, r5, r6, r7)
+    } else {
+        let dp7 = (dp << 3u64) - dp
+        store_8_f64x4_rows(mut dst[d0..d0 + dp7 + 32u64], dp, r0, r1, r2, r3, r4, r5, r6, r7)
+    }
 }
 
 @inline(always)
@@ -1652,7 +1883,33 @@ pub fn rsx_texture_decode_fast32(mut dst: [u8], dst_pitch: u32, src: [u8], w: u3
                         1u8, 2u8, 3u8, 0u8, 5u8, 6u8, 7u8, 4u8, 9u8, 10u8, 11u8, 8u8, 13u8, 14u8, 15u8, 12u8,
                     ])
                     if !is_d8 {
-                        if w >= 8u32 {
+                        if w >= 16u32 && dp == 512u64 {
+                            let y: u32 = 0u32
+                            while y < h {
+                                let sy = MORTON_2D_LUT[y.to_u64()].to_u64() << 3u64
+                                let drow = y.to_u64() << 9u64
+                                let x: u32 = 0u32
+                                while x < w {
+                                    let sx0 = MORTON_2D_LUT[x.to_u64()].to_u64() << 2u64
+                                    store_16x8_morton_tile_avx2_argb_p512(src, sy + sx0, mut dst, drow + (x.to_u64() << 2u64), idx_argb32)
+                                    x = x + 16u32
+                                }
+                                y = y + 8u32
+                            }
+                        } else if w >= 16u32 && dp == 256u64 {
+                            let y: u32 = 0u32
+                            while y < h {
+                                let sy = MORTON_2D_LUT[y.to_u64()].to_u64() << 3u64
+                                let drow = y.to_u64() << 8u64
+                                let x: u32 = 0u32
+                                while x < w {
+                                    let sx0 = MORTON_2D_LUT[x.to_u64()].to_u64() << 2u64
+                                    store_16x8_morton_tile_avx2_argb_p256(src, sy + sx0, mut dst, drow + (x.to_u64() << 2u64), idx_argb32)
+                                    x = x + 16u32
+                                }
+                                y = y + 8u32
+                            }
+                        } else if w >= 8u32 {
                             let y: u32 = 0u32
                             while y < h {
                                 let sy = MORTON_2D_LUT[y.to_u64()].to_u64() << 3u64

@@ -928,4 +928,23 @@ test "HLSL zero-IR emitters stay at 1 heap allocation and match edge cases" {
     assert vp_mod_res is .Ok(vms) &&
         std.text.contains(vms, "-abs(v[0]).xyzw") &&
         std.text.contains(vms, "abs(v[0]).xyzw")
+
+    // Zero-validation *_bytes entrypoints match str output bit-for-bit at 1 heap alloc
+    let vp_b = vp_decompile_hlsl_bytes(vp)
+    let .Ok(vpb) = vp_b else { assert false; return }
+    let .Ok(vrs) = vp_res else { assert false; return }
+    let vrs_s: [u8] = vrs
+    assert vpb.view_of() == vrs_s
+
+    let fp_b = fp_decompile_hlsl_buffered_bytes_ex(fp, FP_CTRL_32BIT_EXPORTS, 0u32)
+    let .Ok((fpb, fbkc)) = fp_b else { assert false; return }
+    let .Ok((frs, fskc)) = fp_buf else { assert false; return }
+    let frs_s: [u8] = frs
+    assert fbkc == fskc && fpb.view_of() == frs_s
+
+    let fp_nb = fp_decompile_hlsl_bytes(fp, FP_CTRL_32BIT_EXPORTS)
+    let .Ok(fpnb) = fp_nb else { assert false; return }
+    let .Ok(fls) = fp_lit else { assert false; return }
+    let fls_s: [u8] = fls
+    assert fpnb.view_of() == fls_s
 }

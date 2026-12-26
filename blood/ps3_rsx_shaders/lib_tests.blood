@@ -830,3 +830,102 @@ test "vp_scan_meta_fast matches full decode with zero heap allocations" {
     let bad_meta = zero_alloc_vp_scan_meta(vp_bad)
     assert bad_meta.code_hash == 0u32 && bad_meta.input_mask == 0u32 && bad_meta.output_mask == 0u32 && bad_meta.insn_count == 0u32 && bad_meta.used_bytes == 0u32
 }
+
+// ============================================================================
+// Single-Allocation & Edge-Case HLSL Emitter Tests
+// ============================================================================
+
+@budget(max_heap_allocs: 1)
+priv fn one_alloc_vp_hlsl(ucode: [u8]) -> Result<str, str> {
+    vp_decompile_hlsl_ex(ucode, 0u32, 0u32, DEFAULT_VP_FLOW_ITERS)
+}
+
+@budget(max_heap_allocs: 1)
+priv fn one_alloc_fp_hlsl_buffered(ucode: [u8]) -> Result<(str, u32), str> {
+    fp_decompile_hlsl_buffered_ex(ucode, FP_CTRL_32BIT_EXPORTS, 0u32)
+}
+
+test "HLSL zero-IR emitters stay at 1 heap allocation and match edge cases" {
+    let vp: Vec<u8> = []
+    let sw_id = test_vp_swz_ident()
+    let s_in = test_vp_src(VP_SRC_INPUT, 0u32, sw_id, false)
+    let s_c = test_vp_src(VP_SRC_CONST, 0u32, sw_id, false)
+    let s_t0 = test_vp_src(VP_SRC_TEMP, 0u32, sw_id, false)
+    // DP4, MAD, MUL, MOV
+    for k in 0u32..4u32 {
+        test_vp_encode_vec_full(mut vp, VP_VEC_DP4, 0u32, k, s_in, s_c, s_t0, 0u32, 0u32, 1u32 << k, false, true, false)
+    }
+    test_vp_encode_vec_full(mut vp, VP_VEC_MAD, 1u32, 70u32, s_in, s_c, s_t0, 1u32, 1u32, 0xFu32, true, true, false)
+    test_vp_mov_out(mut vp, 0u32, sw_id, VP_OUT_HPOS, true)
+
+    let vp_res = one_alloc_vp_hlsl(vp)
+    assert vp_res is .Ok(vs) &&
+        std.text.contains(vs, "(vp_c[0]).xyzw") &&
+        std.text.contains(vs, "(vp_c[70]).xyzw") &&
+        std.text.contains(vs, "_v = saturate(_v);") &&
+        std.text.contains(vs, "        o[0].xyzw = _v.xyzw;\n    }\n")
+
+    // Unterminated VP returns Err
+    let vp_bad: Vec<u8> = []
+    test_vp_mov_out(mut vp_bad, 0u32, sw_id, VP_OUT_HPOS, false)
+    assert vp_decompile_hlsl_ex(vp_bad, 0u32, 0u32, DEFAULT_VP_FLOW_ITERS) is .Err(_)
+
+    // FP: buffered single-alloc + abs/neg/abs+neg + raw_m==0 + inline non-buffered const + NaN sanitization
+    let fp: Vec<u8> = []
+    let fp_id = test_fp_swz_ident()
+    let s_tc0 = test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, fp_id, false)
+    let s_r0 = test_fp_src(FP_REG_TYPE_TEMP, 0u32, false, fp_id, false)
+    let s_k = test_fp_src(FP_REG_TYPE_CONST, 0u32, false, fp_id, false)
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_TEX, 0u32, false, 0xFu32, FP_INPUT_TC0, 0u32, false, false), s_tc0, 0u32, 0u32)
+    // MAD with abs(src0), -src1, -(abs(src0)) via raw words; mask=0 means full xyzw
+    let s0_abs = s_r0 | FP_SRC0_ABS
+    let s1_neg = s_k | FP_SRC_NEGATE
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MAD, 1u32, false, 0u32, 0u32, 0u32, false, false), s0_abs, s1_neg, s_r0)
+    test_fp_push_const(mut fp, 0.5f32, 0.0f32, 1.0f32, -1.0f32)
+    let s0_both = s_r0 | FP_SRC_NEGATE | FP_SRC0_ABS
+    test_fp_push_instr(mut fp, test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, 0u32, 0u32, true, true), s0_both, 0u32, 0u32)
+
+    let fp_buf = one_alloc_fp_hlsl_buffered(fp)
+    assert fp_buf is .Ok((fs, kc)) &&
+        kc == 1u32 &&
+        std.text.contains(fs, "abs((r[0]).xyzw)") &&
+        std.text.contains(fs, "-((fp_constants[0]).xyzw)") &&
+        std.text.contains(fs, "-(abs((r[0]).xyzw))") &&
+        std.text.contains(fs, "r[1].xyzw = _v.xyzw; }")
+
+    // Non-buffered FP inline constant emission
+    let fp_lit = fp_decompile_hlsl(fp, FP_CTRL_32BIT_EXPORTS)
+    assert fp_lit is .Ok(fl) && std.text.contains(fl, "-((float4(0.5,0.0,1.0,-1.0)).xyzw)")
+
+    // Unterminated FP returns Err
+    let fp_bad: Vec<u8> = []
+    test_fp_push_instr(mut fp_bad, test_fp_w0(FP_OP_MOV, 0u32, false, 0xFu32, FP_INPUT_COL0, 0u32, false, false),
+        test_fp_src(FP_REG_TYPE_INPUT, 0u32, false, fp_id, false), 0u32, 0u32)
+    assert fp_decompile_hlsl_buffered_ex(fp_bad, FP_CTRL_32BIT_EXPORTS, 0u32) is .Err(_)
+
+    // Check FP with 18 constants (> 16 LUT threshold)
+    let fp_many: Vec<u8> = []
+    for ci in 0u32..18u32 {
+        let is_end = ci == 17u32
+        test_fp_push_instr(mut fp_many, test_fp_w0(FP_OP_ADD, 0u32, false, 0xFu32, 0u32, 0u32, false, is_end), s_r0, s_k, 0u32)
+        test_fp_push_const(mut fp_many, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    }
+    let fp_many_res = one_alloc_fp_hlsl_buffered(fp_many)
+    assert fp_many_res is .Ok((ms, mkc)) &&
+        mkc == 18u32 &&
+        std.text.contains(ms, "(fp_constants[15]).xyzw") &&
+        std.text.contains(ms, "(fp_constants[17]).xyzw")
+
+    // Check VP abs/neg/both emission
+    let vp_mod: Vec<u8> = []
+    let d0_mod = (0x3Fu32 << 15u32) | (1u32 << 21u32) | (1u32 << 22u32) | (1u32 << 30u32)
+    let s0_neg_vp = s_in | (1u32 << 16u32)
+    let d1_mod = (s0_neg_vp >> 9u32) | (VP_VEC_MUL << 22u32)
+    let d2_mod = ((s0_neg_vp & 0x1FFu32) << 23u32) | (s_in << 6u32)
+    let d3_mod = 1u32 | (VP_OUT_HPOS << 2u32) | (0x3Fu32 << 7u32) | (0xFu32 << 13u32)
+    test_vp_push_instr(mut vp_mod, d0_mod, d1_mod, d2_mod, d3_mod)
+    let vp_mod_res = one_alloc_vp_hlsl(vp_mod)
+    assert vp_mod_res is .Ok(vms) &&
+        std.text.contains(vms, "-abs(v[0]).xyzw") &&
+        std.text.contains(vms, "abs(v[0]).xyzw")
+}

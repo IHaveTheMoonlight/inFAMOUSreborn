@@ -4,6 +4,10 @@ namespace ps3_rsx_shaders
 // HLSL SM 5.1/6.0 Shader Emitters (Windows D3D12 / Wine)
 // + Built-in fallback shaders (from rsx_d3d12_shaders.h)
 // + Binding contract constants (from rsx_shader_msl.h)
+//
+// Zero-IR direct emitters: decode straight from raw [u8] into a single
+// pre-sized std.bytes.Bytes buffer (1 heap allocation per decompile, zero
+// Vec<VpInstr>/Vec<FpInstr>/Vec<Vec4>, zero scratch buffer, zero unused hash).
 // ============================================================================
 
 pub const DEFAULT_VP_FLOW_ITERS: u32 = 16384u32
@@ -100,173 +104,623 @@ pub const BUILTIN_PS_TEXTURED_HLSL: str = """
     """
 
 // ----------------------------------------------------------------------------
-// Vertex Program -> HLSL SM 5.1/6.0
+// Pre-merged static HLSL headers & footers + branchless opcode/LUT tables
+// ----------------------------------------------------------------------------
+
+priv const HLSL_VP_HEADER_FULL: str =
+    "struct VSInput {\n    float4 a0:ATTR0;  float4 a1:ATTR1;  float4 a2:ATTR2;  float4 a3:ATTR3;\n    float4 a4:ATTR4;  float4 a5:ATTR5;  float4 a6:ATTR6;  float4 a7:ATTR7;\n    float4 a8:ATTR8;  float4 a9:ATTR9;  float4 a10:ATTR10; float4 a11:ATTR11;\n    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n};\nstruct VSOutput {\n    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n    float4 fog:FOG;\n    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n};\ncbuffer VPConst : register(b0) {\n    float4 vp_c[512];\n    float4 vp_posscale;\n    float4 vp_posoffset;\n};\nfloat vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\nfloat4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y), vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\nfloat vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\nfloat vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n"
+
+priv const HLSL_VP_COMMON_DECLS: str =
+    "struct VSOutput {\n    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n    float4 fog:FOG;\n    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n};\ncbuffer VPConst : register(b0) {\n    float4 vp_c[512];\n    float4 vp_posscale;\n    float4 vp_posoffset;\n};\nfloat vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\nfloat4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y), vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\nfloat vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\nfloat vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n"
+
+priv const HLSL_VP_MAIN_FULL_NO_VTEX: str =
+    "struct VSInput {\n    float4 a0:ATTR0;  float4 a1:ATTR1;  float4 a2:ATTR2;  float4 a3:ATTR3;\n    float4 a4:ATTR4;  float4 a5:ATTR5;  float4 a6:ATTR6;  float4 a7:ATTR7;\n    float4 a8:ATTR8;  float4 a9:ATTR9;  float4 a10:ATTR10; float4 a11:ATTR11;\n    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n};\nstruct VSOutput {\n    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n    float4 fog:FOG;\n    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n};\ncbuffer VPConst : register(b0) {\n    float4 vp_c[512];\n    float4 vp_posscale;\n    float4 vp_posoffset;\n};\nfloat vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\nfloat4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y), vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\nfloat vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\nfloat vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\nVSOutput main(VSInput input) {\n    float4 v[16];\n    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n    float4 r[32]; float4 o[16];\n    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n    int4 a0 = (int4)0; int4 a1 = (int4)0;\n    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n"
+
+priv const HLSL_VP_MAIN_BODY_FULL: str =
+    "VSOutput main(VSInput input) {\n    float4 v[16];\n    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n    float4 r[32]; float4 o[16];\n    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n    int4 a0 = (int4)0; int4 a1 = (int4)0;\n    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n"
+
+priv const HLSL_VP_REGS_INIT: str =
+    "    float4 r[32]; float4 o[16];\n    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n    int4 a0 = (int4)0; int4 a1 = (int4)0;\n    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n"
+
+priv const HLSL_VP_FOOTER: str =
+    "    VSOutput Out;\n    float4 _p = o[0];\n    Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);\n    Out.col0 = o[1]; Out.col1 = o[2]; Out.fog = o[5].xxxx;\n    Out.t0=o[7];  Out.t1=o[8];  Out.t2=o[9];  Out.t3=o[10];\n    Out.t4=o[11]; Out.t5=o[12]; Out.t6=o[13]; Out.t7=o[14];\n    return Out;\n}\n"
+
+priv const HLSL_FP_HEADER_ARRAY_TEX: str =
+    "struct PSInput {\n    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n    float4 fog : FOG;\n    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n    bool rsx_face : SV_IsFrontFace;\n};\nTexture2D    rsx_tex[16] : register(t0);\nSamplerState rsx_samp[16] : register(s0);\n"
+
+priv const HLSL_FP_HEADER_PSINPUT: str =
+    "struct PSInput {\n    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n    float4 fog : FOG;\n    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n    bool rsx_face : SV_IsFrontFace;\n};\n"
+
+priv const HLSL_FP_MAIN_SINGLE_INIT: str =
+    "float4 main(PSInput input) : SV_TARGET {\n    float4 r[48]; float4 h[48];\n    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n"
+
+priv const HLSL_FP_REGS_INIT: str =
+    "    float4 r[48]; float4 h[48];\n    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n"
+
+priv const FP_CMP_LUT: [str; 8] = ["==", "<", "==", "<=", ">", "!=", ">=", "=="]
+priv const FP_SCALE_LUT: [str; 8] = ["", " * 2.0", " * 4.0", " * 8.0", "", " / 2.0", " / 4.0", " / 8.0"]
+
+// Pre-formatted inline register/store LUTs (all <= 20B inline Blood strs)
+priv const V_SRC_LUT: [str; 16] = [
+    "(v[0]).", "(v[1]).", "(v[2]).", "(v[3]).",
+    "(v[4]).", "(v[5]).", "(v[6]).", "(v[7]).",
+    "(v[8]).", "(v[9]).", "(v[10]).", "(v[11]).",
+    "(v[12]).", "(v[13]).", "(v[14]).", "(v[15]).",
+]
+
+priv const R_SRC_LUT: [str; 48] = [
+    "(r[0]).", "(r[1]).", "(r[2]).", "(r[3]).", "(r[4]).", "(r[5]).", "(r[6]).", "(r[7]).",
+    "(r[8]).", "(r[9]).", "(r[10]).", "(r[11]).", "(r[12]).", "(r[13]).", "(r[14]).", "(r[15]).",
+    "(r[16]).", "(r[17]).", "(r[18]).", "(r[19]).", "(r[20]).", "(r[21]).", "(r[22]).", "(r[23]).",
+    "(r[24]).", "(r[25]).", "(r[26]).", "(r[27]).", "(r[28]).", "(r[29]).", "(r[30]).", "(r[31]).",
+    "(r[32]).", "(r[33]).", "(r[34]).", "(r[35]).", "(r[36]).", "(r[37]).", "(r[38]).", "(r[39]).",
+    "(r[40]).", "(r[41]).", "(r[42]).", "(r[43]).", "(r[44]).", "(r[45]).", "(r[46]).", "(r[47]).",
+]
+
+priv const H_SRC_LUT: [str; 48] = [
+    "(h[0]).", "(h[1]).", "(h[2]).", "(h[3]).", "(h[4]).", "(h[5]).", "(h[6]).", "(h[7]).",
+    "(h[8]).", "(h[9]).", "(h[10]).", "(h[11]).", "(h[12]).", "(h[13]).", "(h[14]).", "(h[15]).",
+    "(h[16]).", "(h[17]).", "(h[18]).", "(h[19]).", "(h[20]).", "(h[21]).", "(h[22]).", "(h[23]).",
+    "(h[24]).", "(h[25]).", "(h[26]).", "(h[27]).", "(h[28]).", "(h[29]).", "(h[30]).", "(h[31]).",
+    "(h[32]).", "(h[33]).", "(h[34]).", "(h[35]).", "(h[36]).", "(h[37]).", "(h[38]).", "(h[39]).",
+    "(h[40]).", "(h[41]).", "(h[42]).", "(h[43]).", "(h[44]).", "(h[45]).", "(h[46]).", "(h[47]).",
+]
+
+priv const VP_C_SRC_LUT: [str; 64] = [
+    "(vp_c[0]).", "(vp_c[1]).", "(vp_c[2]).", "(vp_c[3]).",
+    "(vp_c[4]).", "(vp_c[5]).", "(vp_c[6]).", "(vp_c[7]).",
+    "(vp_c[8]).", "(vp_c[9]).", "(vp_c[10]).", "(vp_c[11]).",
+    "(vp_c[12]).", "(vp_c[13]).", "(vp_c[14]).", "(vp_c[15]).",
+    "(vp_c[16]).", "(vp_c[17]).", "(vp_c[18]).", "(vp_c[19]).",
+    "(vp_c[20]).", "(vp_c[21]).", "(vp_c[22]).", "(vp_c[23]).",
+    "(vp_c[24]).", "(vp_c[25]).", "(vp_c[26]).", "(vp_c[27]).",
+    "(vp_c[28]).", "(vp_c[29]).", "(vp_c[30]).", "(vp_c[31]).",
+    "(vp_c[32]).", "(vp_c[33]).", "(vp_c[34]).", "(vp_c[35]).",
+    "(vp_c[36]).", "(vp_c[37]).", "(vp_c[38]).", "(vp_c[39]).",
+    "(vp_c[40]).", "(vp_c[41]).", "(vp_c[42]).", "(vp_c[43]).",
+    "(vp_c[44]).", "(vp_c[45]).", "(vp_c[46]).", "(vp_c[47]).",
+    "(vp_c[48]).", "(vp_c[49]).", "(vp_c[50]).", "(vp_c[51]).",
+    "(vp_c[52]).", "(vp_c[53]).", "(vp_c[54]).", "(vp_c[55]).",
+    "(vp_c[56]).", "(vp_c[57]).", "(vp_c[58]).", "(vp_c[59]).",
+    "(vp_c[60]).", "(vp_c[61]).", "(vp_c[62]).", "(vp_c[63]).",
+]
+
+priv const VP_OUT_STORE_PREFIX: [str; 16] = [
+    "        o[0].", "        o[1].", "        o[2].", "        o[3].",
+    "        o[4].", "        o[5].", "        o[6].", "        o[7].",
+    "        o[8].", "        o[9].", "        o[10].", "        o[11].",
+    "        o[12].", "        o[13].", "        o[14].", "        o[15].",
+]
+
+priv const VP_TMP_STORE_PREFIX: [str; 32] = [
+    "        r[0].", "        r[1].", "        r[2].", "        r[3].",
+    "        r[4].", "        r[5].", "        r[6].", "        r[7].",
+    "        r[8].", "        r[9].", "        r[10].", "        r[11].",
+    "        r[12].", "        r[13].", "        r[14].", "        r[15].",
+    "        r[16].", "        r[17].", "        r[18].", "        r[19].",
+    "        r[20].", "        r[21].", "        r[22].", "        r[23].",
+    "        r[24].", "        r[25].", "        r[26].", "        r[27].",
+    "        r[28].", "        r[29].", "        r[30].", "        r[31].",
+]
+
+priv const VP_CC_STORE_PREFIX: [str; 2] = ["        cc[0].", "        cc[1]."]
+
+priv const VP_STORE_TAIL_LUT: [str; 16] = [
+    "", "w = _v.w;\n", "z = _v.z;\n", "zw = _v.zw;\n",
+    "y = _v.y;\n", "yw = _v.yw;\n", "yz = _v.yz;\n", "yzw = _v.yzw;\n",
+    "x = _v.x;\n", "xw = _v.xw;\n", "xz = _v.xz;\n", "xzw = _v.xzw;\n",
+    "xy = _v.xy;\n", "xyw = _v.xyw;\n", "xyz = _v.xyz;\n", "xyzw = _v.xyzw;\n",
+]
+
+priv const VP_STORE_TAIL_CLOSE_LUT: [str; 16] = [
+    "    }\n",
+    "w = _v.w;\n    }\n", "z = _v.z;\n    }\n", "zw = _v.zw;\n    }\n",
+    "y = _v.y;\n    }\n", "yw = _v.yw;\n    }\n", "yz = _v.yz;\n    }\n", "yzw = _v.yzw;\n    }\n",
+    "x = _v.x;\n    }\n", "xw = _v.xw;\n    }\n", "xz = _v.xz;\n    }\n", "xzw = _v.xzw;\n    }\n",
+    "xy = _v.xy;\n    }\n", "xyw = _v.xyw;\n    }\n", "xyz = _v.xyz;\n    }\n", "xyzw = _v.xyzw;\n    }\n",
+]
+
+// 256-entry packed little-endian u32 swizzle LUTs (1 KB each; 1 load vs 14 ALU ops)
+priv const FP_SWZ4_PACKED: [u32; 256] = [
+    0x78787878u32, 0x78787879u32, 0x7878787Au32, 0x78787877u32, 0x78787978u32, 0x78787979u32, 0x7878797Au32, 0x78787977u32,
+    0x78787A78u32, 0x78787A79u32, 0x78787A7Au32, 0x78787A77u32, 0x78787778u32, 0x78787779u32, 0x7878777Au32, 0x78787777u32,
+    0x78797878u32, 0x78797879u32, 0x7879787Au32, 0x78797877u32, 0x78797978u32, 0x78797979u32, 0x7879797Au32, 0x78797977u32,
+    0x78797A78u32, 0x78797A79u32, 0x78797A7Au32, 0x78797A77u32, 0x78797778u32, 0x78797779u32, 0x7879777Au32, 0x78797777u32,
+    0x787A7878u32, 0x787A7879u32, 0x787A787Au32, 0x787A7877u32, 0x787A7978u32, 0x787A7979u32, 0x787A797Au32, 0x787A7977u32,
+    0x787A7A78u32, 0x787A7A79u32, 0x787A7A7Au32, 0x787A7A77u32, 0x787A7778u32, 0x787A7779u32, 0x787A777Au32, 0x787A7777u32,
+    0x78777878u32, 0x78777879u32, 0x7877787Au32, 0x78777877u32, 0x78777978u32, 0x78777979u32, 0x7877797Au32, 0x78777977u32,
+    0x78777A78u32, 0x78777A79u32, 0x78777A7Au32, 0x78777A77u32, 0x78777778u32, 0x78777779u32, 0x7877777Au32, 0x78777777u32,
+    0x79787878u32, 0x79787879u32, 0x7978787Au32, 0x79787877u32, 0x79787978u32, 0x79787979u32, 0x7978797Au32, 0x79787977u32,
+    0x79787A78u32, 0x79787A79u32, 0x79787A7Au32, 0x79787A77u32, 0x79787778u32, 0x79787779u32, 0x7978777Au32, 0x79787777u32,
+    0x79797878u32, 0x79797879u32, 0x7979787Au32, 0x79797877u32, 0x79797978u32, 0x79797979u32, 0x7979797Au32, 0x79797977u32,
+    0x79797A78u32, 0x79797A79u32, 0x79797A7Au32, 0x79797A77u32, 0x79797778u32, 0x79797779u32, 0x7979777Au32, 0x79797777u32,
+    0x797A7878u32, 0x797A7879u32, 0x797A787Au32, 0x797A7877u32, 0x797A7978u32, 0x797A7979u32, 0x797A797Au32, 0x797A7977u32,
+    0x797A7A78u32, 0x797A7A79u32, 0x797A7A7Au32, 0x797A7A77u32, 0x797A7778u32, 0x797A7779u32, 0x797A777Au32, 0x797A7777u32,
+    0x79777878u32, 0x79777879u32, 0x7977787Au32, 0x79777877u32, 0x79777978u32, 0x79777979u32, 0x7977797Au32, 0x79777977u32,
+    0x79777A78u32, 0x79777A79u32, 0x79777A7Au32, 0x79777A77u32, 0x79777778u32, 0x79777779u32, 0x7977777Au32, 0x79777777u32,
+    0x7A787878u32, 0x7A787879u32, 0x7A78787Au32, 0x7A787877u32, 0x7A787978u32, 0x7A787979u32, 0x7A78797Au32, 0x7A787977u32,
+    0x7A787A78u32, 0x7A787A79u32, 0x7A787A7Au32, 0x7A787A77u32, 0x7A787778u32, 0x7A787779u32, 0x7A78777Au32, 0x7A787777u32,
+    0x7A797878u32, 0x7A797879u32, 0x7A79787Au32, 0x7A797877u32, 0x7A797978u32, 0x7A797979u32, 0x7A79797Au32, 0x7A797977u32,
+    0x7A797A78u32, 0x7A797A79u32, 0x7A797A7Au32, 0x7A797A77u32, 0x7A797778u32, 0x7A797779u32, 0x7A79777Au32, 0x7A797777u32,
+    0x7A7A7878u32, 0x7A7A7879u32, 0x7A7A787Au32, 0x7A7A7877u32, 0x7A7A7978u32, 0x7A7A7979u32, 0x7A7A797Au32, 0x7A7A7977u32,
+    0x7A7A7A78u32, 0x7A7A7A79u32, 0x7A7A7A7Au32, 0x7A7A7A77u32, 0x7A7A7778u32, 0x7A7A7779u32, 0x7A7A777Au32, 0x7A7A7777u32,
+    0x7A777878u32, 0x7A777879u32, 0x7A77787Au32, 0x7A777877u32, 0x7A777978u32, 0x7A777979u32, 0x7A77797Au32, 0x7A777977u32,
+    0x7A777A78u32, 0x7A777A79u32, 0x7A777A7Au32, 0x7A777A77u32, 0x7A777778u32, 0x7A777779u32, 0x7A77777Au32, 0x7A777777u32,
+    0x77787878u32, 0x77787879u32, 0x7778787Au32, 0x77787877u32, 0x77787978u32, 0x77787979u32, 0x7778797Au32, 0x77787977u32,
+    0x77787A78u32, 0x77787A79u32, 0x77787A7Au32, 0x77787A77u32, 0x77787778u32, 0x77787779u32, 0x7778777Au32, 0x77787777u32,
+    0x77797878u32, 0x77797879u32, 0x7779787Au32, 0x77797877u32, 0x77797978u32, 0x77797979u32, 0x7779797Au32, 0x77797977u32,
+    0x77797A78u32, 0x77797A79u32, 0x77797A7Au32, 0x77797A77u32, 0x77797778u32, 0x77797779u32, 0x7779777Au32, 0x77797777u32,
+    0x777A7878u32, 0x777A7879u32, 0x777A787Au32, 0x777A7877u32, 0x777A7978u32, 0x777A7979u32, 0x777A797Au32, 0x777A7977u32,
+    0x777A7A78u32, 0x777A7A79u32, 0x777A7A7Au32, 0x777A7A77u32, 0x777A7778u32, 0x777A7779u32, 0x777A777Au32, 0x777A7777u32,
+    0x77777878u32, 0x77777879u32, 0x7777787Au32, 0x77777877u32, 0x77777978u32, 0x77777979u32, 0x7777797Au32, 0x77777977u32,
+    0x77777A78u32, 0x77777A79u32, 0x77777A7Au32, 0x77777A77u32, 0x77777778u32, 0x77777779u32, 0x7777777Au32, 0x77777777u32,
+]
+
+priv const VP_SWZ4_PACKED: [u32; 256] = [
+    0x78787878u32, 0x79787878u32, 0x7A787878u32, 0x77787878u32, 0x78797878u32, 0x79797878u32, 0x7A797878u32, 0x77797878u32,
+    0x787A7878u32, 0x797A7878u32, 0x7A7A7878u32, 0x777A7878u32, 0x78777878u32, 0x79777878u32, 0x7A777878u32, 0x77777878u32,
+    0x78787978u32, 0x79787978u32, 0x7A787978u32, 0x77787978u32, 0x78797978u32, 0x79797978u32, 0x7A797978u32, 0x77797978u32,
+    0x787A7978u32, 0x797A7978u32, 0x7A7A7978u32, 0x777A7978u32, 0x78777978u32, 0x79777978u32, 0x7A777978u32, 0x77777978u32,
+    0x78787A78u32, 0x79787A78u32, 0x7A787A78u32, 0x77787A78u32, 0x78797A78u32, 0x79797A78u32, 0x7A797A78u32, 0x77797A78u32,
+    0x787A7A78u32, 0x797A7A78u32, 0x7A7A7A78u32, 0x777A7A78u32, 0x78777A78u32, 0x79777A78u32, 0x7A777A78u32, 0x77777A78u32,
+    0x78787778u32, 0x79787778u32, 0x7A787778u32, 0x77787778u32, 0x78797778u32, 0x79797778u32, 0x7A797778u32, 0x77797778u32,
+    0x787A7778u32, 0x797A7778u32, 0x7A7A7778u32, 0x777A7778u32, 0x78777778u32, 0x79777778u32, 0x7A777778u32, 0x77777778u32,
+    0x78787879u32, 0x79787879u32, 0x7A787879u32, 0x77787879u32, 0x78797879u32, 0x79797879u32, 0x7A797879u32, 0x77797879u32,
+    0x787A7879u32, 0x797A7879u32, 0x7A7A7879u32, 0x777A7879u32, 0x78777879u32, 0x79777879u32, 0x7A777879u32, 0x77777879u32,
+    0x78787979u32, 0x79787979u32, 0x7A787979u32, 0x77787979u32, 0x78797979u32, 0x79797979u32, 0x7A797979u32, 0x77797979u32,
+    0x787A7979u32, 0x797A7979u32, 0x7A7A7979u32, 0x777A7979u32, 0x78777979u32, 0x79777979u32, 0x7A777979u32, 0x77777979u32,
+    0x78787A79u32, 0x79787A79u32, 0x7A787A79u32, 0x77787A79u32, 0x78797A79u32, 0x79797A79u32, 0x7A797A79u32, 0x77797A79u32,
+    0x787A7A79u32, 0x797A7A79u32, 0x7A7A7A79u32, 0x777A7A79u32, 0x78777A79u32, 0x79777A79u32, 0x7A777A79u32, 0x77777A79u32,
+    0x78787779u32, 0x79787779u32, 0x7A787779u32, 0x77787779u32, 0x78797779u32, 0x79797779u32, 0x7A797779u32, 0x77797779u32,
+    0x787A7779u32, 0x797A7779u32, 0x7A7A7779u32, 0x777A7779u32, 0x78777779u32, 0x79777779u32, 0x7A777779u32, 0x77777779u32,
+    0x7878787Au32, 0x7978787Au32, 0x7A78787Au32, 0x7778787Au32, 0x7879787Au32, 0x7979787Au32, 0x7A79787Au32, 0x7779787Au32,
+    0x787A787Au32, 0x797A787Au32, 0x7A7A787Au32, 0x777A787Au32, 0x7877787Au32, 0x7977787Au32, 0x7A77787Au32, 0x7777787Au32,
+    0x7878797Au32, 0x7978797Au32, 0x7A78797Au32, 0x7778797Au32, 0x7879797Au32, 0x7979797Au32, 0x7A79797Au32, 0x7779797Au32,
+    0x787A797Au32, 0x797A797Au32, 0x7A7A797Au32, 0x777A797Au32, 0x7877797Au32, 0x7977797Au32, 0x7A77797Au32, 0x7777797Au32,
+    0x78787A7Au32, 0x79787A7Au32, 0x7A787A7Au32, 0x77787A7Au32, 0x78797A7Au32, 0x79797A7Au32, 0x7A797A7Au32, 0x77797A7Au32,
+    0x787A7A7Au32, 0x797A7A7Au32, 0x7A7A7A7Au32, 0x777A7A7Au32, 0x78777A7Au32, 0x79777A7Au32, 0x7A777A7Au32, 0x77777A7Au32,
+    0x7878777Au32, 0x7978777Au32, 0x7A78777Au32, 0x7778777Au32, 0x7879777Au32, 0x7979777Au32, 0x7A79777Au32, 0x7779777Au32,
+    0x787A777Au32, 0x797A777Au32, 0x7A7A777Au32, 0x777A777Au32, 0x7877777Au32, 0x7977777Au32, 0x7A77777Au32, 0x7777777Au32,
+    0x78787877u32, 0x79787877u32, 0x7A787877u32, 0x77787877u32, 0x78797877u32, 0x79797877u32, 0x7A797877u32, 0x77797877u32,
+    0x787A7877u32, 0x797A7877u32, 0x7A7A7877u32, 0x777A7877u32, 0x78777877u32, 0x79777877u32, 0x7A777877u32, 0x77777877u32,
+    0x78787977u32, 0x79787977u32, 0x7A787977u32, 0x77787977u32, 0x78797977u32, 0x79797977u32, 0x7A797977u32, 0x77797977u32,
+    0x787A7977u32, 0x797A7977u32, 0x7A7A7977u32, 0x777A7977u32, 0x78777977u32, 0x79777977u32, 0x7A777977u32, 0x77777977u32,
+    0x78787A77u32, 0x79787A77u32, 0x7A787A77u32, 0x77787A77u32, 0x78797A77u32, 0x79797A77u32, 0x7A797A77u32, 0x77797A77u32,
+    0x787A7A77u32, 0x797A7A77u32, 0x7A7A7A77u32, 0x777A7A77u32, 0x78777A77u32, 0x79777A77u32, 0x7A777A77u32, 0x77777A77u32,
+    0x78787777u32, 0x79787777u32, 0x7A787777u32, 0x77787777u32, 0x78797777u32, 0x79797777u32, 0x7A797777u32, 0x77797777u32,
+    0x787A7777u32, 0x797A7777u32, 0x7A7A7777u32, 0x777A7777u32, 0x78777777u32, 0x79777777u32, 0x7A777777u32, 0x77777777u32,
+]
+
+priv const FP_IN_SRC_LUT: [str; 16] = [
+    "(input.position).", "(input.col0).", "(input.col1).", "(input.fog).",
+    "(input.tc0).", "(input.tc1).", "(input.tc2).", "(input.tc3).",
+    "(input.tc4).", "(input.tc5).", "(input.tc6).", "(input.tc7).",
+    "(float4(0,0,0,0)).", "(float4(0,0,0,0)).",
+    "((input.rsx_face ? float4(1,1,1,1) : float4(-1,-1,-1,-1))).",
+    "(float4(0,0,0,0)).",
+]
+
+priv const FP_K_SRC_LUT: [str; 16] = [
+    "(fp_constants[0]).", "(fp_constants[1]).", "(fp_constants[2]).", "(fp_constants[3]).",
+    "(fp_constants[4]).", "(fp_constants[5]).", "(fp_constants[6]).", "(fp_constants[7]).",
+    "(fp_constants[8]).", "(fp_constants[9]).", "(fp_constants[10]).", "(fp_constants[11]).",
+    "(fp_constants[12]).", "(fp_constants[13]).", "(fp_constants[14]).", "(fp_constants[15]).",
+]
+
+priv const FP_R_DST_LUT: [str; 48] = [
+    " r[0].", " r[1].", " r[2].", " r[3].", " r[4].", " r[5].", " r[6].", " r[7].",
+    " r[8].", " r[9].", " r[10].", " r[11].", " r[12].", " r[13].", " r[14].", " r[15].",
+    " r[16].", " r[17].", " r[18].", " r[19].", " r[20].", " r[21].", " r[22].", " r[23].",
+    " r[24].", " r[25].", " r[26].", " r[27].", " r[28].", " r[29].", " r[30].", " r[31].",
+    " r[32].", " r[33].", " r[34].", " r[35].", " r[36].", " r[37].", " r[38].", " r[39].",
+    " r[40].", " r[41].", " r[42].", " r[43].", " r[44].", " r[45].", " r[46].", " r[47].",
+]
+
+priv const FP_H_DST_LUT: [str; 48] = [
+    " h[0].", " h[1].", " h[2].", " h[3].", " h[4].", " h[5].", " h[6].", " h[7].",
+    " h[8].", " h[9].", " h[10].", " h[11].", " h[12].", " h[13].", " h[14].", " h[15].",
+    " h[16].", " h[17].", " h[18].", " h[19].", " h[20].", " h[21].", " h[22].", " h[23].",
+    " h[24].", " h[25].", " h[26].", " h[27].", " h[28].", " h[29].", " h[30].", " h[31].",
+    " h[32].", " h[33].", " h[34].", " h[35].", " h[36].", " h[37].", " h[38].", " h[39].",
+    " h[40].", " h[41].", " h[42].", " h[43].", " h[44].", " h[45].", " h[46].", " h[47].",
+]
+
+priv const FP_STORE_TAIL_LUT: [str; 16] = [
+    "xyzw = _v.xyzw; }\n", "x = _v.x; }\n", "y = _v.y; }\n", "xy = _v.xy; }\n",
+    "z = _v.z; }\n", "xz = _v.xz; }\n", "yz = _v.yz; }\n", "xyz = _v.xyz; }\n",
+    "w = _v.w; }\n", "xw = _v.xw; }\n", "yw = _v.yw; }\n", "xyw = _v.xyw; }\n",
+    "zw = _v.zw; }\n", "xzw = _v.xzw; }\n", "yzw = _v.yzw; }\n", "xyzw = _v.xyzw; }\n",
+]
+
+priv const FP_TEX_ARR_SAMPLE_LUT: [str; 16] = [
+    "rsx_tex[0].Sample(rsx_samp[0], (", "rsx_tex[1].Sample(rsx_samp[1], (",
+    "rsx_tex[2].Sample(rsx_samp[2], (", "rsx_tex[3].Sample(rsx_samp[3], (",
+    "rsx_tex[4].Sample(rsx_samp[4], (", "rsx_tex[5].Sample(rsx_samp[5], (",
+    "rsx_tex[6].Sample(rsx_samp[6], (", "rsx_tex[7].Sample(rsx_samp[7], (",
+    "rsx_tex[8].Sample(rsx_samp[8], (", "rsx_tex[9].Sample(rsx_samp[9], (",
+    "rsx_tex[10].Sample(rsx_samp[10], (", "rsx_tex[11].Sample(rsx_samp[11], (",
+    "rsx_tex[12].Sample(rsx_samp[12], (", "rsx_tex[13].Sample(rsx_samp[13], (",
+    "rsx_tex[14].Sample(rsx_samp[14], (", "rsx_tex[15].Sample(rsx_samp[15], (",
+]
+
+priv const HLSL_VP_VEC_OK_MASK: u32 = 0x027FDFFEu32
+priv const HLSL_VP_SCA_OK_MASK: u32 = 0x0001E0FEu32
+priv const HLSL_FP_OP_OK_MASK: u64 = 0x1F42C04FFFE3FFFEu64
+
+@inline
+priv fn hlsl_vp_vec_op_supported(op: u32) -> bool {
+    op < 32u32 && ((HLSL_VP_VEC_OK_MASK >> op) & 1u32) != 0u32
+}
+
+@inline
+priv fn hlsl_vp_sca_op_supported(op: u32) -> bool {
+    op < 32u32 && ((HLSL_VP_SCA_OK_MASK >> op) & 1u32) != 0u32
+}
+
+@inline
+priv fn hlsl_fp_op_supported(op: u32) -> bool {
+    op < 64u32 && ((HLSL_FP_OP_OK_MASK >> op.to_u64()) & 1u64) != 0u64
+}
+
+// ----------------------------------------------------------------------------
+// Vertex Program -> HLSL SM 5.1/6.0 (Zero-IR, Zero-Scratch, Single Alloc)
 // ----------------------------------------------------------------------------
 
 @inline
-priv fn hlsl_vp_src_append(
+@overflow(wrap)
+priv fn hlsl_vp_emit_src(
     mut b: std.bytes.Bytes,
-    src: VpSrc,
+    src_raw: u32,
+    is_abs: bool,
     input_src: u32,
     const_src: u32,
     index_const: bool,
     addr_sel: u32,
     addr_swz: u32,
 ) {
-    if src.neg { b.push_byte('-') }
-    if src.abs { b.push_str("abs(") } else { b.push_byte('(') }
-    if src.reg_type == VP_SRC_INPUT {
-        b.push_str("v[")
-        b.push_u64((input_src & 15u32).to_u64())
-        b.push_byte(']')
-    } else if src.reg_type == VP_SRC_CONST {
+    let neg = (src_raw & 0x10000u32) != 0u32
+    let reg_type = src_raw & 3u32
+    if neg { b.push_byte('-') }
+    if is_abs { b.push_str("abs") }
+    if reg_type == VP_SRC_INPUT {
+        b.push_str(V_SRC_LUT[(input_src & 15u32).to_u64()])
+    } else if reg_type == VP_SRC_CONST {
         if index_const {
-            b.push_str("vp_c[(")
-            b.push_u64(const_src.to_u64())
+            b.push_str("(vp_c[(")
+            push_u32_text(mut b, const_src)
             b.push_str("u + a")
-            b.push_u64((addr_sel & 1u32).to_u64())
+            b.push_byte('0' + (addr_sel & 1u32).to_u8())
             b.push_byte('.')
             b.push_byte(swz_byte(addr_swz))
-            b.push_str(") & 511u]")
+            b.push_str(") & 511u]).")
         } else {
-            b.push_str("vp_c[")
-            b.push_u64((const_src & 511u32).to_u64())
-            b.push_byte(']')
+            let ci = const_src & 511u32
+            if ci < 64u32 {
+                b.push_str(VP_C_SRC_LUT[ci.to_u64()])
+            } else {
+                b.push_str("(vp_c[")
+                push_u32_text(mut b, ci)
+                b.push_str("]).")
+            }
         }
     } else {
-        b.push_str("r[")
-        b.push_u64((src.tmp_src & 31u32).to_u64())
-        b.push_byte(']')
+        b.push_str(R_SRC_LUT[((src_raw >> 2u32) & 31u32).to_u64()])
     }
-    b.push_str(").")
-    push_swz_into(mut b, src.swz_x, src.swz_y, src.swz_z, src.swz_w)
+    b.push_u32_le(VP_SWZ4_PACKED[((src_raw >> 8u32) & 0xFFu32).to_u64()])
 }
 
 @inline
-priv fn hlsl_vp_store_bits_reg(mut b: std.bytes.Bytes, prefix: str, reg_idx: u32, mx: bool, my: bool, mz: bool, mw: bool, ins: VpInstr) {
-    let m = mask_str_from_bits(mx, my, mz, mw)
-    if m.len() == 0u64 { return }
-    let cc_active = ins.cond_test && ins.cond != VP_COND_TR
-    if !cc_active {
-        b.push_str("        ")
-        b.push_str(prefix)
-        b.push_byte('[')
-        b.push_u64(reg_idx.to_u64())
-        b.push_str("].")
-        b.push_str(m)
-        b.push_str(" = _v.")
-        b.push_str(m)
-        b.push_str(";\n")
+@overflow(wrap)
+priv fn hlsl_vp_store_close_fast(mut b: std.bytes.Bytes, prefix_str: str, reg_idx: u32, prefix_tag: u32, mask_raw: u32, d0: u32) {
+    let m_idx = (mask_raw & 0xFu32).to_u64()
+    if m_idx == 0u64 {
+        b.push_str("    }\n")
         return
     }
-    if ins.cond == VP_COND_FL { return }
-    let cmp = shader_cmp_op(ins.cond)
+    let cond_test = (d0 & (1u32 << 13u32)) != 0u32
+    let cond = (d0 >> 10u32) & 7u32
+    if !cond_test || cond == VP_COND_TR {
+        if prefix_tag == 0u32 {
+            b.push_str(VP_OUT_STORE_PREFIX[(reg_idx & 15u32).to_u64()])
+        } else {
+            b.push_str(VP_TMP_STORE_PREFIX[(reg_idx & 31u32).to_u64()])
+        }
+        b.push_str(VP_STORE_TAIL_CLOSE_LUT[m_idx])
+        return
+    }
+    if cond != VP_COND_FL {
+        hlsl_vp_store_reg_fast(mut b, prefix_str, reg_idx, prefix_tag, mask_raw, d0)
+    }
+    b.push_str("    }\n")
+}
+
+@inline
+@overflow(wrap)
+priv fn hlsl_vp_store_reg_fast(mut b: std.bytes.Bytes, prefix_str: str, reg_idx: u32, prefix_tag: u32, mask_raw: u32, d0: u32) {
+    let m_idx = (mask_raw & 0xFu32).to_u64()
+    if m_idx == 0u64 { return }
+    let cond_test = (d0 & (1u32 << 13u32)) != 0u32
+    let cond = (d0 >> 10u32) & 7u32
+    if !cond_test || cond == VP_COND_TR {
+        if prefix_tag == 0u32 {
+            b.push_str(VP_OUT_STORE_PREFIX[(reg_idx & 15u32).to_u64()])
+        } else if prefix_tag == 1u32 {
+            b.push_str(VP_TMP_STORE_PREFIX[(reg_idx & 31u32).to_u64()])
+        } else {
+            b.push_str(VP_CC_STORE_PREFIX[(reg_idx & 1u32).to_u64()])
+        }
+        b.push_str(VP_STORE_TAIL_LUT[m_idx])
+        return
+    }
+    if cond == VP_COND_FL { return }
+    let cmp = shader_cmp_op(cond)
+    let cond_sel = (d0 >> 25u32) & 1u32
     for ci in 0u32..4u32 {
-        if !mask_bit(mx, my, mz, mw, ci) { continue }
+        if (mask_raw & (8u32 >> ci)) == 0u32 { continue }
         let comp = swz_byte(ci)
+        let cc_swz = (d0 >> (8u32 - ci * 2u32)) & 3u32
         b.push_str("        if (cc[")
-        b.push_u64(ins.cond_sel.to_u64())
+        b.push_byte('0' + cond_sel.to_u8())
         b.push_str("].")
-        b.push_byte(swz_byte(vp_instr_cc_swz(ins, ci)))
+        b.push_byte(swz_byte(cc_swz))
         b.push_byte(' ')
         b.push_str(cmp)
         b.push_str(" 0.0) ")
-        b.push_str(prefix)
+        b.push_str(prefix_str)
         b.push_byte('[')
-        b.push_u64(reg_idx.to_u64())
+        push_u32_text(mut b, reg_idx)
         b.push_str("].")
         b.push_byte(comp)
         b.push_str(" = _v.")
         b.push_byte(comp)
-        b.push_str(";\n")
+        b.push_u16_le(0x0A3Bu16) // ";\n"
     }
 }
 
-priv fn hlsl_vp_emit_vec_rhs(mut b: std.bytes.Bytes, op: u32, tex_unit: u32, vtex_mask: u32, a: [u8], bb: [u8], c: [u8]) -> bool {
+@overflow(wrap)
+priv fn hlsl_vp_emit_vec_rhs_raw(
+    mut b: std.bytes.Bytes,
+    op: u32,
+    d0: u32,
+    d1: u32,
+    d2: u32,
+    d3: u32,
+    vtex_mask: u32,
+) {
+    let input_src = (d1 >> 8u32) & 0xFu32
+    let const_src = (d1 >> 12u32) & 0x3FFu32
+    let index_const = ((d3 >> 1u32) & 1u32) != 0u32
+    let addr_sel = (d0 >> 24u32) & 1u32
+    let addr_swz = d0 & 3u32
+    let s0 = ((d2 >> 23u32) & 0x1FFu32) | ((d1 & 0xFFu32) << 9u32)
+    let a0 = (d0 & (1u32 << 21u32)) != 0u32
+    let s1 = (d2 >> 6u32) & 0x1FFFFu32
+    let a1 = (d0 & (1u32 << 22u32)) != 0u32
+    let s2 = ((d3 >> 21u32) & 0x7FFu32) | ((d2 & 0x3Fu32) << 11u32)
+    let a2 = (d0 & (1u32 << 23u32)) != 0u32
+
     match op {
-        0x01 => { b.push_bytes(a); true }
-        0x02 => { b.push_str("vp_mul(("); b.push_bytes(a); b.push_str("),("); b.push_bytes(bb); b.push_str("))"); true }
-        0x03 => { b.push_byte('('); b.push_bytes(a); b.push_str(")+("); b.push_bytes(c); b.push_byte(')'); true }
-        0x04 => { b.push_str("vp_mul(("); b.push_bytes(a); b.push_str("),("); b.push_bytes(bb); b.push_str("))+("); b.push_bytes(c); b.push_byte(')'); true }
-        0x05 => { b.push_str("vp_dot3(("); b.push_bytes(a); b.push_str("),("); b.push_bytes(bb); b.push_str("))"); true }
-        0x06 => { b.push_str("(vp_dot3(("); b.push_bytes(a); b.push_str("),("); b.push_bytes(bb); b.push_str("))+("); b.push_bytes(bb); b.push_str(").w)"); true }
-        0x07 => { b.push_str("vp_dot4(("); b.push_bytes(a); b.push_str("),("); b.push_bytes(bb); b.push_str("))"); true }
-        0x08 => { b.push_str("float4(1,("); b.push_bytes(a); b.push_str(").y*("); b.push_bytes(bb); b.push_str(").y,("); b.push_bytes(a); b.push_str(").z,("); b.push_bytes(bb); b.push_str(").w)"); true }
-        0x09 => { b.push_str("min(("); b.push_bytes(a); b.push_str("),("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0A => { b.push_str("max(("); b.push_bytes(a); b.push_str("),("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0B => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(")<("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0C => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(")>=("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0E => { b.push_str("frac("); b.push_bytes(a); b.push_byte(')'); true }
-        0x0F => { b.push_str("floor("); b.push_bytes(a); b.push_byte(')'); true }
-        0x10 => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(")==("); b.push_bytes(bb); b.push_str("))"); true }
-        0x11 => { b.push_str("(float4)0"); true }
-        0x12 => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(")>("); b.push_bytes(bb); b.push_str("))"); true }
-        0x13 => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(")<=("); b.push_bytes(bb); b.push_str("))"); true }
-        0x14 => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(")!=("); b.push_bytes(bb); b.push_str("))"); true }
-        0x15 => { b.push_str("float4(1,1,1,1)"); true }
-        0x16 => { b.push_str("sign("); b.push_bytes(a); b.push_byte(')'); true }
+        0x01 => {
+            b.push_str("    { float4 _v = (float4)(")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+        }
+        0x02 => {
+            b.push_str("    { float4 _v = (float4)(vp_mul((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("),(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x03 => {
+            b.push_str("    { float4 _v = (float4)((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(")+(")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_byte(')')
+        }
+        0x04 => {
+            b.push_str("    { float4 _v = (float4)(vp_mul((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("),(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("))+(")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_byte(')')
+        }
+        0x05 => {
+            b.push_str("    { float4 _v = (float4)(vp_dot3((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("),(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x06 => {
+            b.push_str("    { float4 _v = (float4)((vp_dot3((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("),(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("))+(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").w)")
+        }
+        0x07 => {
+            b.push_str("    { float4 _v = (float4)(vp_dot4((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("),(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x08 => {
+            b.push_str("    { float4 _v = (float4)(float4(1,(")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").y*(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").y,(")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").z,(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").w)")
+        }
+        0x09 => {
+            b.push_str("    { float4 _v = (float4)(min((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("),(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x0A => {
+            b.push_str("    { float4 _v = (float4)(max((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str("),(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x0B => {
+            b.push_str("    { float4 _v = (float4)((float4)((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(")<(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x0C => {
+            b.push_str("    { float4 _v = (float4)((float4)((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(")>=(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x0E => {
+            b.push_str("    { float4 _v = (float4)(frac(")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_byte(')')
+        }
+        0x0F => {
+            b.push_str("    { float4 _v = (float4)(floor(")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_byte(')')
+        }
+        0x10 => {
+            b.push_str("    { float4 _v = (float4)((float4)((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(")==(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x11 => b.push_str("    { float4 _v = (float4)((float4)0"),
+        0x12 => {
+            b.push_str("    { float4 _v = (float4)((float4)((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(")>(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x13 => {
+            b.push_str("    { float4 _v = (float4)((float4)((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(")<=(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x14 => {
+            b.push_str("    { float4 _v = (float4)((float4)((")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(")!=(")
+            hlsl_vp_emit_src(mut b, s1, a1, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_u16_le(0x2929u16)
+        }
+        0x15 => b.push_str("    { float4 _v = (float4)(float4(1,1,1,1)"),
+        0x16 => {
+            b.push_str("    { float4 _v = (float4)(sign(")
+            hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_byte(')')
+        }
         0x19 => {
+            let tex_unit = (d2 >> 8u32) & 3u32
             if ((vtex_mask >> tex_unit) & 1u32) != 0u32 {
-                b.push_str("rsx_vtex")
-                b.push_u64(tex_unit.to_u64())
+                b.push_str("    { float4 _v = (float4)(rsx_vtex")
+                b.push_byte(48u8 + tex_unit.to_u8())
                 b.push_str(".SampleLevel(rsx_vsamp")
-                b.push_u64(tex_unit.to_u64())
+                b.push_byte(48u8 + tex_unit.to_u8())
                 b.push_str(", (")
-                b.push_bytes(a)
+                hlsl_vp_emit_src(mut b, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
                 b.push_str(").xy, 0.0)")
             } else {
-                b.push_str("float4(0,0,0,0)")
+                b.push_str("    { float4 _v = (float4)(float4(0,0,0,0)")
             }
-            true
         }
-        _ => false,
+        _ => {}
     }
 }
 
-priv fn hlsl_vp_emit_sca_rhs(mut b: std.bytes.Bytes, op: u32, c: [u8]) -> bool {
+@overflow(wrap)
+priv fn hlsl_vp_emit_sca_rhs_raw(mut b: std.bytes.Bytes, op: u32, d0: u32, d1: u32, d2: u32, d3: u32) {
+    let input_src = (d1 >> 8u32) & 0xFu32
+    let const_src = (d1 >> 12u32) & 0x3FFu32
+    let index_const = ((d3 >> 1u32) & 1u32) != 0u32
+    let addr_sel = (d0 >> 24u32) & 1u32
+    let addr_swz = d0 & 3u32
+    let s2 = ((d3 >> 21u32) & 0x7FFu32) | ((d2 & 0x3Fu32) << 11u32)
+    let a2 = (d0 & (1u32 << 23u32)) != 0u32
+
     match op {
-        0x01 => { b.push_bytes(c); true }
-        0x02 => { b.push_str("(1.0/("); b.push_bytes(c); b.push_str(").x)"); true }
-        0x03 => { b.push_str("clamp(1.0/("); b.push_bytes(c); b.push_str(").x, 5.42101e-20, 1.884467e19)"); true }
-        0x04 => { b.push_str("rsqrt(max(abs(("); b.push_bytes(c); b.push_str(").x), 1e-10))"); true }
-        0x05 | 0x0E => { b.push_str("exp2(("); b.push_bytes(c); b.push_str(").x)"); true }
-        0x06 | 0x0D => { b.push_str("log2(max(abs(("); b.push_bytes(c); b.push_str(").x), 1e-10))"); true }
-        0x0F => { b.push_str("sin(("); b.push_bytes(c); b.push_str(").x)"); true }
-        0x10 => { b.push_str("cos(("); b.push_bytes(c); b.push_str(").x)"); true }
-        0x07 => {
-            b.push_str("float4(1.0, max(("); b.push_bytes(c); b.push_str(").x, 0.0), ((")
-            b.push_bytes(c); b.push_str(").x > 0.0) ? exp2(clamp(("); b.push_bytes(c)
-            b.push_str(").w, -127.996, 127.996) * log2(max(("); b.push_bytes(c)
-            b.push_str(").y, 1e-10))) : 0.0, 1.0)")
-            true
+        0x01 => hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz),
+        0x02 => {
+            b.push_str("(1.0/(")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x)")
         }
-        _ => false,
+        0x03 => {
+            b.push_str("clamp(1.0/(")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x, 5.42101e-20, 1.884467e19)")
+        }
+        0x04 => {
+            b.push_str("rsqrt(max(abs((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x), 1e-10))")
+        }
+        0x05 | 0x0E => {
+            b.push_str("exp2((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x)")
+        }
+        0x06 | 0x0D => {
+            b.push_str("log2(max(abs((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x), 1e-10))")
+        }
+        0x0F => {
+            b.push_str("sin((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x)")
+        }
+        0x10 => {
+            b.push_str("cos((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x)")
+        }
+        0x07 => {
+            b.push_str("float4(1.0, max((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x, 0.0), ((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").x > 0.0) ? exp2(clamp((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").w, -127.996, 127.996) * log2(max((")
+            hlsl_vp_emit_src(mut b, s2, a2, input_src, const_src, index_const, addr_sel, addr_swz)
+            b.push_str(").y, 1e-10))) : 0.0, 1.0)")
+        }
+        _ => {}
     }
 }
 
-@inline
-priv fn hlsl_vp_vec_op_supported(op: u32) -> bool {
-    (op >= 0x01u32 && op <= 0x0Cu32) || (op >= 0x0Eu32 && op <= 0x16u32) || op == 0x19u32
-}
-
-@inline
-priv fn hlsl_vp_sca_op_supported(op: u32) -> bool {
-    (op >= 0x01u32 && op <= 0x07u32) || op == 0x0Du32 || op == 0x0Eu32 || op == 0x0Fu32 || op == 0x10u32
-}
-
-priv fn hlsl_vp_emit_impl(
-    prog: VpProgram,
-    vtex_mask: u32,
-    compact_inputs: bool,
-    input_mask: u32,
-    flow_iters: u32,
-) -> str {
-    let n = prog.instrs.len()
-    let out = make_buf(n * 160u64 + 2560u64)
+priv fn hlsl_vp_emit_prologue(mut out: std.bytes.Bytes, vtex_mask: u32, compact_inputs: bool, input_mask: u32) {
+    if !compact_inputs && vtex_mask == 0u32 {
+        out.push_str(HLSL_VP_MAIN_FULL_NO_VTEX)
+        return
+    }
     if !compact_inputs {
-        out.push_str(
-            "struct VSInput {\n    float4 a0:ATTR0;  float4 a1:ATTR1;  float4 a2:ATTR2;  float4 a3:ATTR3;\n    float4 a4:ATTR4;  float4 a5:ATTR5;  float4 a6:ATTR6;  float4 a7:ATTR7;\n    float4 a8:ATTR8;  float4 a9:ATTR9;  float4 a10:ATTR10; float4 a11:ATTR11;\n    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n};\n"
-        )
+        out.push_str(HLSL_VP_HEADER_FULL)
     } else {
         out.push_str("struct VSInput {\n")
         if (input_mask & 0xFFFFu32) == 0u32 {
@@ -275,227 +729,445 @@ priv fn hlsl_vp_emit_impl(
         for attr in 0u32..16u32 {
             if ((input_mask >> attr) & 1u32) != 0u32 {
                 out.push_str("    float4 a")
-                b_push_u32(mut out, attr)
+                push_u32_text(mut out, attr)
                 out.push_str(":ATTR")
-                b_push_u32(mut out, attr)
-                out.push_str(";\n")
+                push_u32_text(mut out, attr)
+                out.push_u16_le(0x0A3Bu16) // ";\n"
             }
         }
         out.push_str("};\n")
+        out.push_str(HLSL_VP_COMMON_DECLS)
     }
-
-    out.push_str(
-        "struct VSOutput {\n    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n    float4 fog:FOG;\n    float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2; float4 t3:TEXCOORD3;\n    float4 t4:TEXCOORD4; float4 t5:TEXCOORD5; float4 t6:TEXCOORD6; float4 t7:TEXCOORD7;\n};\ncbuffer VPConst : register(b0) {\n    float4 vp_c[512];\n    float4 vp_posscale;\n    float4 vp_posoffset;\n};\nfloat vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\nfloat4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y), vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\nfloat vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\nfloat vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n"
-    )
-
     for vtu in 0u32..4u32 {
         if ((vtex_mask >> vtu) & 1u32) != 0u32 {
             out.push_str("Texture2D rsx_vtex")
-            b_push_u32(mut out, vtu)
+            out.push_byte('0' + vtu.to_u8())
             out.push_str(" : register(t")
-            b_push_u32(mut out, BINDING_VP_TEX_BASE + vtu)
+            push_u32_text(mut out, BINDING_VP_TEX_BASE + vtu)
             out.push_str(");\nSamplerState rsx_vsamp")
-            b_push_u32(mut out, vtu)
+            out.push_byte('0' + vtu.to_u8())
             out.push_str(" : register(s")
-            b_push_u32(mut out, vtu)
+            out.push_byte('0' + vtu.to_u8())
             out.push_str(");\n")
         }
     }
-
-    out.push_str("VSOutput main(VSInput input) {\n")
     if !compact_inputs {
-        out.push_str(
-            "    float4 v[16];\n    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n"
-        )
+        out.push_str(HLSL_VP_MAIN_BODY_FULL)
+        return
+    }
+    out.push_str("VSOutput main(VSInput input) {\n    float4 v[16];\n    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n")
+    for attr in 0u32..16u32 {
+        if ((input_mask >> attr) & 1u32) != 0u32 {
+            out.push_str("    v[")
+            push_u32_text(mut out, attr)
+            out.push_str("]=input.a")
+            push_u32_text(mut out, attr)
+            out.push_u16_le(0x0A3Bu16) // ";\n"
+        }
+    }
+    out.push_str(HLSL_VP_REGS_INIT)
+}
+
+@inline
+@overflow(wrap)
+priv fn hlsl_vp_emit_alu_instr(mut out: std.bytes.Bytes, d0: u32, d1: u32, d2: u32, d3: u32, vec_op: u32, sca_op: u32, vtex_mask: u32) {
+    let vm_raw = (d3 >> 13u32) & 0xFu32
+    let sm_raw = (d3 >> 17u32) & 0xFu32
+    let vec_result = (d0 & (1u32 << 30u32)) != 0u32
+    let saturate = (d0 & (1u32 << 26u32)) != 0u32
+    let dst_out = (d3 >> 2u32) & 0x1Fu32
+
+    if vm_raw != 0u32 && vec_op != VP_VEC_NOP {
+        if vec_op == VP_VEC_ARL {
+            let vm = VP_MASK_LUT[vm_raw.to_u64()]
+            let input_src = (d1 >> 8u32) & 0xFu32
+            let const_src = (d1 >> 12u32) & 0x3FFu32
+            let index_const = ((d3 >> 1u32) & 1u32) != 0u32
+            let addr_sel = (d0 >> 24u32) & 1u32
+            let addr_swz = d0 & 3u32
+            let s0 = ((d2 >> 23u32) & 0x1FFu32) | ((d1 & 0xFFu32) << 9u32)
+            let a0 = (d0 & (1u32 << 21u32)) != 0u32
+            out.push_str("    { int4 _a = (int4)floor(")
+            hlsl_vp_emit_src(mut out, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
+            out.push_str("); a")
+            out.push_byte('0' + addr_sel.to_u8())
+            out.push_byte('.')
+            out.push_str(vm)
+            out.push_str(" = _a.")
+            out.push_str(vm)
+            out.push_str("; }\n")
+        } else if !hlsl_vp_vec_op_supported(vec_op) {
+            out.push_str("    /* TODO: unhandled VP vec op */\n")
+        } else {
+            hlsl_vp_emit_vec_rhs_raw(mut out, vec_op, d0, d1, d2, d3, vtex_mask)
+            if saturate { out.push_str("); _v = saturate(_v);\n") } else { out.push_str(");\n") }
+            let write_o = vec_result && dst_out != VP_NO_OUT_DST
+            let dst_tmp = (d0 >> 15u32) & 0x3Fu32
+            let write_r = dst_tmp != VP_NO_TMP_DST
+            let write_cc = (d0 & ((1u32 << 14u32) | (1u32 << 29u32))) == ((1u32 << 14u32) | (1u32 << 29u32))
+            if write_o && !write_r && !write_cc {
+                hlsl_vp_store_close_fast(mut out, "o", dst_out & 15u32, 0u32, vm_raw, d0)
+            } else if write_r && !write_o && !write_cc {
+                hlsl_vp_store_close_fast(mut out, "r", dst_tmp & 31u32, 1u32, vm_raw, d0)
+            } else {
+                if write_o {
+                    hlsl_vp_store_reg_fast(mut out, "o", dst_out & 15u32, 0u32, vm_raw, d0)
+                }
+                if write_r {
+                    hlsl_vp_store_reg_fast(mut out, "r", dst_tmp & 31u32, 1u32, vm_raw, d0)
+                }
+                if write_cc {
+                    hlsl_vp_store_reg_fast(mut out, "cc", (d0 >> 25u32) & 1u32, 2u32, vm_raw, d0)
+                }
+                out.push_str("    }\n")
+            }
+        }
+    }
+
+    if sm_raw != 0u32 && sca_op != VP_SCA_NOP {
+        if !hlsl_vp_sca_op_supported(sca_op) {
+            out.push_str("    /* TODO: VP flow-control op skipped */\n")
+        } else {
+            out.push_str("    { float4 _v = (float4)(")
+            hlsl_vp_emit_sca_rhs_raw(mut out, sca_op, d0, d1, d2, d3)
+            if saturate { out.push_str("); _v = saturate(_v);\n") } else { out.push_str(");\n") }
+            if !vec_result && dst_out != VP_NO_OUT_DST {
+                hlsl_vp_store_reg_fast(mut out, "o", dst_out & 15u32, 0u32, sm_raw, d0)
+            }
+            let sca_dst_tmp = (d3 >> 7u32) & 0x3Fu32
+            if sca_dst_tmp != VP_NO_TMP_DST {
+                hlsl_vp_store_reg_fast(mut out, "r", sca_dst_tmp & 31u32, 1u32, sm_raw, d0)
+            }
+            out.push_str("    }\n")
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hlsl_vp_emit_cond_expr(mut out: std.bytes.Bytes, d0: u32) {
+    let cond = (d0 >> 10u32) & 7u32
+    if cond == VP_COND_TR {
+        out.push_str("true")
+    } else if cond == VP_COND_FL {
+        out.push_str("false")
     } else {
-        out.push_str("    float4 v[16];\n    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n")
-        for attr in 0u32..16u32 {
-            if ((input_mask >> attr) & 1u32) != 0u32 {
-                out.push_str("    v[")
-                b_push_u32(mut out, attr)
-                out.push_str("]=input.a")
-                b_push_u32(mut out, attr)
-                out.push_str(";\n")
-            }
-        }
+        out.push_str("(cc[")
+        out.push_byte('0' + ((d0 >> 25u32) & 1u32).to_u8())
+        out.push_str("].")
+        out.push_byte(swz_byte((d0 >> 8u32) & 3u32))
+        out.push_byte(' ')
+        out.push_str(shader_cmp_op(cond))
+        out.push_str(" 0.0)")
     }
+}
 
-    out.push_str(
-        "    float4 r[32]; float4 o[16];\n    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n    int4 a0 = (int4)0; int4 a1 = (int4)0;\n    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n"
-    )
-    if prog.has_flow {
-        let cap = if flow_iters == 0u32 { DEFAULT_VP_FLOW_ITERS } else { flow_iters }
-        out.push_str("    int _pc = 0; int _cs[8]; int _csp = 0;\n    [loop] for (int _it = 0; _it < ")
-        b_push_u32(mut out, cap)
-        out.push_str(" && _pc >= 0; _it++) {\n")
-    }
-
+@cold
+@overflow(wrap)
+priv fn hlsl_vp_emit_raw_flow(
+    ucode: [u8],
+    vtex_mask: u32,
+    compact_inputs: bool,
+    input_mask: u32,
+    branch_base: u32,
+    flow_iters: u32,
+) -> Result<str, str> {
+    let len = ucode.len()
     let leaders: [bool; 513] = [false; 513]
-    if prog.has_flow {
-        leaders[0] = true
-        for i in 0u64..n {
-            let ins = prog.instrs[i]
-            if ins.is_flow {
-                if ins.branch_target < VP_MAX_INSTR {
-                    leaders[ins.branch_target.to_u64()] = true
-                }
-                if i + 1u64 <= VP_MAX_INSTR.to_u64() {
-                    leaders[i + 1u64] = true
-                }
+    leaders[0] = true
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    let ended = false
+    while off + 16u64 <= len {
+        let d0 = ps3_core.read_le_u32(ucode, off)
+        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
+        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let sca_op = (d1 >> 27u32) & 0x1Fu32
+        if vp_is_flow(sca_op) {
+            let tgt = vp_branch_target(d0, d2, d3, branch_base)
+            if tgt < VP_MAX_INSTR {
+                leaders[tgt.to_u64()] = true
+            }
+            if count + 1u32 <= VP_MAX_INSTR {
+                leaders[(count + 1u32).to_u64()] = true
             }
         }
+        off += 16u64
+        count += 1u32
+        if (d3 & 1u32) != 0u32 {
+            ended = true
+            break
+        }
+        if count >= VP_MAX_INSTR {
+            return .Err("failed to decode VP program")
+        }
+    }
+    if !ended {
+        return .Err("failed to decode VP program")
     }
 
-    // ONE single reused scratch buffer for sa/sb/sc slices -> eliminates 3 heap allocs + rhs_buf copy!
-    let scratch = std.bytes.Bytes.with_capacity(256u64)
+    let out = make_buf(count.to_u64() * 144u64 + 2304u64)
+    hlsl_vp_emit_prologue(mut out, vtex_mask, compact_inputs, input_mask)
+    let cap = if flow_iters == 0u32 { DEFAULT_VP_FLOW_ITERS } else { flow_iters }
+    out.push_str("    int _pc = 0; int _cs[8]; int _csp = 0;\n    [loop] for (int _it = 0; _it < ")
+    push_u32_text(mut out, cap)
+    out.push_str(" && _pc >= 0; _it++) {\n")
 
     let block_open = false
-    for i in 0u64..n {
-        let ins = prog.instrs[i]
-        if prog.has_flow && i < VP_MAX_INSTR.to_u64() && leaders[i] {
+    off = 0u64
+    for i in 0u32..count {
+        let d0 = ps3_core.read_le_u32(ucode, off)
+        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
+        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        off += 16u64
+
+        if i < VP_MAX_INSTR && leaders[i.to_u64()] {
             if block_open {
                 out.push_str("        _pc = ")
-                b_push_u32(mut out, i.to_u32())
+                push_u32_text(mut out, i)
                 out.push_str(";\n    }\n")
             }
             out.push_str("    if (_pc == ")
-            b_push_u32(mut out, i.to_u32())
+            push_u32_text(mut out, i)
             out.push_str(") {\n")
             block_open = true
         }
 
-        let vm = mask_str_from_bits(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
-        let sm = mask_str_from_bits(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
-        let need_vec = vm.len() > 0u64 && ins.vec_op != VP_VEC_NOP
-        let need_sca = sm.len() > 0u64 && ins.sca_op != VP_SCA_NOP
+        let vec_op = (d1 >> 22u32) & 0x1Fu32
+        let sca_op = (d1 >> 27u32) & 0x1Fu32
+        let vm_raw = (d3 >> 13u32) & 0xFu32
+        let sm_raw = (d3 >> 17u32) & 0xFu32
+        let vec_result = (d0 & (1u32 << 30u32)) != 0u32
+        let saturate = (d0 & (1u32 << 26u32)) != 0u32
+        let dst_out = (d3 >> 2u32) & 0x1Fu32
 
-        scratch.clear()
-        let a_end: u64 = 0u64
-        let b_end: u64 = 0u64
-        let c_end: u64 = 0u64
-        if need_vec {
-            hlsl_vp_src_append(mut scratch, ins.src0, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
-            a_end = scratch.len()
-            if ins.vec_op != VP_VEC_MOV && ins.vec_op != VP_VEC_ARL && ins.vec_op != 0x0Eu32 && ins.vec_op != 0x0Fu32 && ins.vec_op != 0x11u32 && ins.vec_op != 0x15u32 && ins.vec_op != 0x16u32 && ins.vec_op != 0x19u32 {
-                hlsl_vp_src_append(mut scratch, ins.src1, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
-            }
-            b_end = scratch.len()
-            if ins.vec_op == 0x03u32 || ins.vec_op == 0x04u32 || need_sca {
-                hlsl_vp_src_append(mut scratch, ins.src2, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
-            }
-            c_end = scratch.len()
-        } else if need_sca {
-            hlsl_vp_src_append(mut scratch, ins.src2, ins.input_src, ins.const_src, ins.index_const, ins.addr_sel, ins.addr_swz)
-            c_end = scratch.len()
-        }
-        let sv = scratch.view_of()
-
-        // Vector ALU
-        if need_vec {
-            if ins.vec_op == VP_VEC_ARL {
+        if vm_raw != 0u32 && vec_op != VP_VEC_NOP {
+            if vec_op == VP_VEC_ARL {
+                let vm = VP_MASK_LUT[vm_raw.to_u64()]
+                let input_src = (d1 >> 8u32) & 0xFu32
+                let const_src = (d1 >> 12u32) & 0x3FFu32
+                let index_const = ((d3 >> 1u32) & 1u32) != 0u32
+                let addr_sel = (d0 >> 24u32) & 1u32
+                let addr_swz = d0 & 3u32
+                let s0 = ((d2 >> 23u32) & 0x1FFu32) | ((d1 & 0xFFu32) << 9u32)
+                let a0 = (d0 & (1u32 << 21u32)) != 0u32
                 out.push_str("    { int4 _a = (int4)floor(")
-                out.push_bytes(sv[0u64..a_end])
+                hlsl_vp_emit_src(mut out, s0, a0, input_src, const_src, index_const, addr_sel, addr_swz)
                 out.push_str("); a")
-                b_push_u32(mut out, ins.addr_sel)
+                out.push_byte('0' + addr_sel.to_u8())
                 out.push_byte('.')
                 out.push_str(vm)
                 out.push_str(" = _a.")
                 out.push_str(vm)
                 out.push_str("; }\n")
-            } else if !hlsl_vp_vec_op_supported(ins.vec_op) {
+            } else if !hlsl_vp_vec_op_supported(vec_op) {
                 out.push_str("    /* TODO: unhandled VP vec op */\n")
             } else {
-                out.push_str("    { float4 _v = (float4)(")
-                let _ = hlsl_vp_emit_vec_rhs(mut out, ins.vec_op, ins.tex_unit, vtex_mask, sv[0u64..a_end], sv[a_end..b_end], sv[b_end..c_end])
-                out.push_str(");")
-                if ins.saturate { out.push_str(" _v = saturate(_v);") }
-                out.push_byte('\n')
-                if ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
-                    hlsl_vp_store_bits_reg(mut out, "o", ins.dst_out & 15u32, ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
+                hlsl_vp_emit_vec_rhs_raw(mut out, vec_op, d0, d1, d2, d3, vtex_mask)
+                if saturate { out.push_str("); _v = saturate(_v);\n") } else { out.push_str(");\n") }
+                let write_o = vec_result && dst_out != VP_NO_OUT_DST
+                let dst_tmp = (d0 >> 15u32) & 0x3Fu32
+                let write_r = dst_tmp != VP_NO_TMP_DST
+                let write_cc = (d0 & ((1u32 << 14u32) | (1u32 << 29u32))) == ((1u32 << 14u32) | (1u32 << 29u32))
+                if write_o && !write_r && !write_cc {
+                    hlsl_vp_store_close_fast(mut out, "o", dst_out & 15u32, 0u32, vm_raw, d0)
+                } else if write_r && !write_o && !write_cc {
+                    hlsl_vp_store_close_fast(mut out, "r", dst_tmp & 31u32, 1u32, vm_raw, d0)
+                } else {
+                    if write_o {
+                        hlsl_vp_store_reg_fast(mut out, "o", dst_out & 15u32, 0u32, vm_raw, d0)
+                    }
+                    if write_r {
+                        hlsl_vp_store_reg_fast(mut out, "r", dst_tmp & 31u32, 1u32, vm_raw, d0)
+                    }
+                    if write_cc {
+                        hlsl_vp_store_reg_fast(mut out, "cc", (d0 >> 25u32) & 1u32, 2u32, vm_raw, d0)
+                    }
+                    out.push_str("    }\n")
                 }
-                if ins.dst_tmp != VP_NO_TMP_DST {
-                    hlsl_vp_store_bits_reg(mut out, "r", ins.dst_tmp & 31u32, ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
-                }
-                if ins.cc_update {
-                    hlsl_vp_store_bits_reg(mut out, "cc", ins.cond_sel, ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w, ins)
-                }
-                out.push_str("    }\n")
             }
         }
 
-        // Flow control marker + terminator
-        let flow_term: str = ""
-        if ins.is_flow {
+        let is_flow = vp_is_flow(sca_op)
+        let tgt: u32 = 0u32
+        if is_flow {
+            tgt = vp_branch_target(d0, d2, d3, branch_base)
             out.push_str("    /* FLOW ")
-            out.push_str(vp_sca_name(ins.sca_op))
+            out.push_str(vp_sca_name(sca_op))
             out.push_str(" @")
-            b_push_u32(mut out, i.to_u32())
+            push_u32_text(mut out, i)
             out.push_str(" -> ")
-            b_push_u32(mut out, ins.branch_target)
+            push_u32_text(mut out, tgt)
             out.push_str(" cond=")
-            b_push_u32(mut out, ins.cond)
+            push_u32_text(mut out, (d0 >> 10u32) & 7u32)
             out.push_str(" */\n")
-
-            let cond_expr: str = if ins.cond == VP_COND_TR {
-                "true"
-            } else if ins.cond == VP_COND_FL {
-                "false"
-            } else {
-                "(cc[${ins.cond_sel}].${swz_char(ins.cc_swz_x)} ${shader_cmp_op(ins.cond)} 0.0)"
-            }
-            let next_pc = (i + 1u64).to_u32()
-            if ins.sca_op == VP_SCA_BRI || ins.sca_op == VP_SCA_BRA {
-                flow_term = "        _pc = $cond_expr ? ${ins.branch_target} : $next_pc;\n"
-            } else if ins.sca_op == VP_SCA_CAL || ins.sca_op == VP_SCA_CLI {
-                flow_term = "        if ($cond_expr) { _cs[_csp] = $next_pc; _csp = min(_csp + 1, 7); _pc = ${ins.branch_target}; } else _pc = $next_pc;\n"
-            } else if ins.sca_op == VP_SCA_RET {
-                flow_term = "        if ($cond_expr) { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = $next_pc;\n"
-            } else {
-                flow_term = "        _pc = $next_pc; /* TODO: ${vp_sca_name(ins.sca_op)} */\n"
-            }
         }
 
-        // Scalar ALU (reads SRC2)
-        if need_sca {
-            if !hlsl_vp_sca_op_supported(ins.sca_op) {
+        if sm_raw != 0u32 && sca_op != VP_SCA_NOP {
+            if !hlsl_vp_sca_op_supported(sca_op) {
                 out.push_str("    /* TODO: VP flow-control op skipped */\n")
             } else {
                 out.push_str("    { float4 _v = (float4)(")
-                let _ = hlsl_vp_emit_sca_rhs(mut out, ins.sca_op, sv[b_end..c_end])
-                out.push_str(");")
-                if ins.saturate { out.push_str(" _v = saturate(_v);") }
-                out.push_byte('\n')
-                if !ins.vec_result && ins.dst_out != VP_NO_OUT_DST {
-                    hlsl_vp_store_bits_reg(mut out, "o", ins.dst_out & 15u32, ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins)
+                hlsl_vp_emit_sca_rhs_raw(mut out, sca_op, d0, d1, d2, d3)
+                if saturate { out.push_str("); _v = saturate(_v);\n") } else { out.push_str(");\n") }
+                if !vec_result && dst_out != VP_NO_OUT_DST {
+                    hlsl_vp_store_reg_fast(mut out, "o", dst_out & 15u32, 0u32, sm_raw, d0)
                 }
-                if ins.sca_dst_tmp != VP_NO_TMP_DST {
-                    hlsl_vp_store_bits_reg(mut out, "r", ins.sca_dst_tmp & 31u32, ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w, ins)
+                let sca_dst_tmp = (d3 >> 7u32) & 0x3Fu32
+                if sca_dst_tmp != VP_NO_TMP_DST {
+                    hlsl_vp_store_reg_fast(mut out, "r", sca_dst_tmp & 31u32, 1u32, sm_raw, d0)
                 }
                 out.push_str("    }\n")
             }
         }
 
-        if prog.has_flow && flow_term.len() > 0u64 {
-            out.push_str(flow_term)
-            out.push_str("    }\n")
+        if is_flow {
+            let next_pc = i + 1u32
+            if sca_op == VP_SCA_BRI || sca_op == VP_SCA_BRA {
+                out.push_str("        _pc = ")
+                hlsl_vp_emit_cond_expr(mut out, d0)
+                out.push_str(" ? ")
+                push_u32_text(mut out, tgt)
+                out.push_str(" : ")
+                push_u32_text(mut out, next_pc)
+                out.push_str(";\n    }\n")
+            } else if sca_op == VP_SCA_CAL || sca_op == VP_SCA_CLI {
+                out.push_str("        if (")
+                hlsl_vp_emit_cond_expr(mut out, d0)
+                out.push_str(") { _cs[_csp] = ")
+                push_u32_text(mut out, next_pc)
+                out.push_str("; _csp = min(_csp + 1, 7); _pc = ")
+                push_u32_text(mut out, tgt)
+                out.push_str("; } else _pc = ")
+                push_u32_text(mut out, next_pc)
+                out.push_str(";\n    }\n")
+            } else if sca_op == VP_SCA_RET {
+                out.push_str("        if (")
+                hlsl_vp_emit_cond_expr(mut out, d0)
+                out.push_str(") { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = ")
+                push_u32_text(mut out, next_pc)
+                out.push_str(";\n    }\n")
+            } else {
+                out.push_str("        _pc = ")
+                push_u32_text(mut out, next_pc)
+                out.push_str("; /* TODO: ")
+                out.push_str(vp_sca_name(sca_op))
+                out.push_str(" */\n    }\n")
+            }
             block_open = false
         }
     }
     if block_open {
         out.push_str("        _pc = -1;\n    }\n")
     }
-    if prog.has_flow {
-        out.push_str("    }\n")
-    }
-    out.push_str(
-        "    VSOutput Out;\n    float4 _p = o[0];\n    Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);\n    Out.col0 = o[1]; Out.col1 = o[2]; Out.fog = o[5].xxxx;\n    Out.t0=o[7];  Out.t1=o[8];  Out.t2=o[9];  Out.t3=o[10];\n    Out.t4=o[11]; Out.t5=o[12]; Out.t6=o[13]; Out.t7=o[14];\n    return Out;\n}\n"
-    )
-    bytes_to_string(move out)
+    out.push_str("    }\n")
+    out.push_str(HLSL_VP_FOOTER)
+    .Ok(bytes_to_string(move out))
 }
 
-@inline
-priv fn b_push_u32(mut b: std.bytes.Bytes, v: u32) {
-    b.push_u64(v.to_u64())
+@overflow(wrap)
+priv fn hlsl_vp_emit_raw_noflow(
+    ucode: [u8],
+    vtex_mask: u32,
+    compact_inputs: bool,
+    input_mask: u32,
+    branch_base: u32,
+    flow_iters: u32,
+) -> Result<str, str> {
+    let len = ucode.len()
+    let est = len / 16u64
+    let cap_est = if est > VP_MAX_INSTR.to_u64() { VP_MAX_INSTR.to_u64() } else { est }
+    let out = make_buf(cap_est * 128u64 + 2048u64)
+    hlsl_vp_emit_prologue(mut out, vtex_mask, compact_inputs, input_mask)
+
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    let ended = false
+    while off + 16u64 <= len {
+        let d0 = ps3_core.read_le_u32(ucode, off)
+        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
+        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let sca_op = (d1 >> 27u32) & 0x1Fu32
+        if vp_is_flow(sca_op) {
+            return hlsl_vp_emit_raw_flow(ucode, vtex_mask, compact_inputs, input_mask, branch_base, flow_iters)
+        }
+        let vec_op = (d1 >> 22u32) & 0x1Fu32
+        hlsl_vp_emit_alu_instr(mut out, d0, d1, d2, d3, vec_op, sca_op, vtex_mask)
+        off += 16u64
+        count += 1u32
+        if (d3 & 1u32) != 0u32 {
+            ended = true
+            break
+        }
+        if count >= VP_MAX_INSTR {
+            return .Err("failed to decode VP program")
+        }
+    }
+    if !ended {
+        return .Err("failed to decode VP program")
+    }
+    out.push_str(HLSL_VP_FOOTER)
+    .Ok(bytes_to_string(move out))
+}
+
+@overflow(wrap)
+priv fn hlsl_vp_prescan_inputs(ucode: [u8]) -> Result<(u32, bool, u32, bool), str> {
+    let input_mask: u32 = 0u32
+    let input_exact = true
+    let has_flow = false
+    let off: u64 = 0u64
+    let count: u32 = 0u32
+    let ended = false
+    let len = ucode.len()
+    while off + 16u64 <= len {
+        let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
+        let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
+        let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
+        let vec_op = (d1 >> 22u32) & 0x1Fu32
+        let sca_op = (d1 >> 27u32) & 0x1Fu32
+        if vp_is_flow(sca_op) { has_flow = true }
+        let input_src = (d1 >> 8u32) & 0xFu32
+        let vec_writes = ((d3 >> 13u32) & 0xFu32) != 0u32
+        let sca_writes = ((d3 >> 17u32) & 0xFu32) != 0u32
+        let use_mask: u32 = 0u32
+        if vec_writes && vec_op != VP_VEC_NOP {
+            let (u, ok) = vp_vec_source_use(vec_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+        }
+        if sca_writes && sca_op != VP_SCA_NOP {
+            let (u, ok) = vp_sca_source_use(sca_op)
+            use_mask |= u
+            if !ok { input_exact = false }
+        }
+        let s0_t = (d2 >> 23u32) & 3u32
+        let s1_t = (d2 >> 6u32) & 3u32
+        let s2_t = (d3 >> 21u32) & 3u32
+        if ((use_mask & 1u32) != 0u32 && s0_t == VP_SRC_INPUT) ||
+           ((use_mask & 2u32) != 0u32 && s1_t == VP_SRC_INPUT) ||
+           ((use_mask & 4u32) != 0u32 && s2_t == VP_SRC_INPUT) {
+            input_mask |= 1u32 << input_src
+        }
+        off += 16u64
+        count += 1u32
+        if (d3 & 1u32) != 0u32 {
+            ended = true
+            break
+        }
+        if count >= VP_MAX_INSTR {
+            return .Err("failed to decode VP program")
+        }
+    }
+    if !ended {
+        return .Err("failed to decode VP program")
+    }
+    if !input_exact {
+        input_mask = 0xFFFFu32
+    }
+    .Ok((count, has_flow, input_mask, input_exact))
 }
 
 pub fn vp_decompile_hlsl(ucode: [u8]) -> Result<str, str> {
@@ -503,10 +1175,7 @@ pub fn vp_decompile_hlsl(ucode: [u8]) -> Result<str, str> {
 }
 
 pub fn vp_decompile_hlsl_ex(ucode: [u8], vtex_mask: u32, branch_base: u32, flow_iters: u32) -> Result<str, str> {
-    let .Ok(prog) = vp_decode_program(ucode, branch_base) else {
-        return .Err("failed to decode VP program")
-    }
-    .Ok(hlsl_vp_emit_impl(prog, vtex_mask, false, 0xFFFFu32, flow_iters))
+    hlsl_vp_emit_raw_noflow(ucode, vtex_mask, false, 0xFFFFu32, branch_base, flow_iters)
 }
 
 pub fn vp_decompile_hlsl_compact_ex(
@@ -516,20 +1185,126 @@ pub fn vp_decompile_hlsl_compact_ex(
     branch_base: u32,
     flow_iters: u32,
 ) -> Result<str, str> {
-    let .Ok(prog) = vp_decode_program(ucode, branch_base) else {
+    let .Ok((_, has_flow, input_mask, input_exact)) = hlsl_vp_prescan_inputs(ucode) else {
         return .Err("failed to decode VP program")
     }
-    let mask = if !prog.input_exact || (prog.input_mask & ((requested_input_mask & 0xFFFFu32) ^ 0xFFFFu32)) != 0u32 {
+    let mask = if !input_exact || (input_mask & ((requested_input_mask & 0xFFFFu32) ^ 0xFFFFu32)) != 0u32 {
         0xFFFFu32
     } else {
-        prog.input_mask
+        input_mask
     }
-    .Ok(hlsl_vp_emit_impl(prog, vtex_mask, true, mask, flow_iters))
+    if has_flow {
+        hlsl_vp_emit_raw_flow(ucode, vtex_mask, true, mask, branch_base, flow_iters)
+    } else {
+        hlsl_vp_emit_raw_noflow(ucode, vtex_mask, true, mask, branch_base, flow_iters)
+    }
 }
 
 // ----------------------------------------------------------------------------
-// Fragment Program -> HLSL SM 5.1/6.0
+// Fragment Program -> HLSL SM 5.1/6.0 (Zero-IR, Zero-Scratch, Single Alloc)
 // ----------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct HlslFpMeta {
+    instr_count: u32 = 0u32
+    const_count: u32 = 0u32
+    half_exports: bool = false
+    target_count: u32 = 1u32
+    depth_out: bool = false
+    has_branch: bool = false
+}
+
+@overflow(wrap)
+priv fn hlsl_fp_prescan(ucode: [u8], ctrl: u32) -> Result<HlslFpMeta, str> {
+    let len = ucode.len()
+    let off: u64 = 0u64
+    let instr_count: u32 = 0u32
+    let const_count: u32 = 0u32
+    let wrote_r_mask: u32 = 0u32
+    let wrote_h_mask: u32 = 0u32
+    let writes_r1 = false
+    let has_branch = false
+    let ended = false
+
+    while off + 16u64 <= len {
+        let w0 = fp_read_word(ucode, off)
+        let w1 = fp_read_word(ucode, off + 4u64)
+        let w2 = fp_read_word(ucode, off + 8u64)
+        let w3 = fp_read_word(ucode, off + 12u64)
+        off += 16u64
+        instr_count += 1u32
+
+        if fp_has_const_word(w1, w2, w3) {
+            if off + 16u64 <= len {
+                if const_count >= FP_MAX_INLINE_CONSTANTS {
+                    return .Err("failed to decode FP program")
+                }
+                off += 16u64
+            }
+            const_count += 1u32
+        }
+
+        if (w2 & FP_BRANCH) != 0u32 {
+            has_branch = true
+        } else {
+            let opcode = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+            let out_none = (w0 & FP_OUT_NONE) != 0u32
+            if !out_none && opcode != FP_OP_NOP && opcode != FP_OP_KIL && opcode != FP_OP_FENCT && opcode != FP_OP_FENCB {
+                let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
+                let dst_half = (w0 & FP_OUT_HALF) != 0u32
+                let target = fp_export_target(dst_idx, dst_half)
+                if target >= 0 {
+                    if dst_half {
+                        wrote_h_mask |= 1u32 << target.to_u32()
+                    } else {
+                        wrote_r_mask |= 1u32 << target.to_u32()
+                    }
+                }
+                if !dst_half && dst_idx == 1u32 {
+                    writes_r1 = true
+                }
+            }
+            // (!s.half && s.reg_type == FP_REG_TYPE_TEMP && s.index == 1) <=> (w & 0x1FF) == 4
+            if (w1 & 0x1FFu32) == 4u32 || (w2 & 0x1FFu32) == 4u32 || (w3 & 0x1FFu32) == 4u32 {
+                writes_r1 = true
+            }
+        }
+
+        if (w0 & FP_END) != 0u32 {
+            ended = true
+            break
+        }
+    }
+
+    if !ended {
+        return .Err("failed to decode FP program")
+    }
+
+    let half_exports: bool = if ctrl == FP_CTRL_AUTO {
+        !((wrote_r_mask & 1u32) != 0u32 || (wrote_h_mask & 1u32) == 0u32)
+    } else {
+        (ctrl & FP_CTRL_32BIT_EXPORTS) == 0u32
+    }
+    let exp_mask = if half_exports { wrote_h_mask } else { wrote_r_mask }
+    let target_count: u32 = if (exp_mask & 8u32) != 0u32 {
+        4u32
+    } else if (exp_mask & 4u32) != 0u32 {
+        3u32
+    } else if (exp_mask & 2u32) != 0u32 {
+        2u32
+    } else {
+        1u32
+    }
+    let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
+    .Ok(HlslFpMeta {
+        instr_count,
+        const_count,
+        half_exports,
+        target_count,
+        depth_out: depth_ctrl && writes_r1,
+        has_branch,
+    })
+}
 
 priv fn hlsl_fp_input_expr(input_src: u32) -> str {
     match input_src {
@@ -551,53 +1326,70 @@ priv fn hlsl_fp_input_expr(input_src: u32) -> str {
 }
 
 @inline
-priv fn hlsl_fp_src_append(
+@overflow(wrap)
+priv fn hlsl_fp_emit_src(
     mut b: std.bytes.Bytes,
-    s: FpSrc,
+    w_src: u32,
+    abs_bit: bool,
     input_src: u32,
-    k: Vec4,
+    ucode: [u8],
+    const_off: u64,
+    const_valid: bool,
     has_k: bool,
     buffered: bool,
     const_slot: u32,
 ) {
-    if s.abs && s.negate {
-        b.push_str("-(abs((")
-    } else if s.abs {
-        b.push_str("abs((")
-    } else if s.negate {
-        b.push_str("-((")
-    } else {
-        b.push_byte('(')
+    let neg = (w_src & FP_SRC_NEGATE) != 0u32
+    let reg_type = w_src & FP_REG_TYPE_MASK
+    if neg && abs_bit {
+        b.push_str("-(abs(")
+    } else if abs_bit {
+        b.push_str("abs(")
+    } else if neg {
+        b.push_str("-(")
     }
-    if s.reg_type == FP_REG_TYPE_TEMP {
-        b.push_byte(if s.half { 'h' } else { 'r' })
-        b.push_byte('[')
-        b.push_u64(s.index.to_u64())
-        b.push_byte(']')
-    } else if s.reg_type == FP_REG_TYPE_INPUT {
-        b.push_str(hlsl_fp_input_expr(input_src))
+    if reg_type == FP_REG_TYPE_TEMP {
+        let idx = (w_src & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT
+        if idx < 48u32 {
+            b.push_str(if (w_src & FP_SRC_HALF) != 0u32 { H_SRC_LUT[idx.to_u64()] } else { R_SRC_LUT[idx.to_u64()] })
+        } else {
+            b.push_byte('(')
+            b.push_byte(if (w_src & FP_SRC_HALF) != 0u32 { 'h' } else { 'r' })
+            b.push_byte('[')
+            push_u32_text(mut b, idx)
+            b.push_str("]).")
+        }
+    } else if reg_type == FP_REG_TYPE_INPUT {
+        b.push_str(FP_IN_SRC_LUT[(input_src & 15u32).to_u64()])
     } else if buffered && has_k {
-        b.push_str("fp_constants[")
-        b.push_u64(const_slot.to_u64())
-        b.push_byte(']')
-    } else if has_k {
-        b.push_str("float4(")
-        b.push_str(fmt_shader_f32(k.x))
+        if const_slot < 16u32 {
+            b.push_str(FP_K_SRC_LUT[const_slot.to_u64()])
+        } else {
+            b.push_str("(fp_constants[")
+            push_u32_text(mut b, const_slot)
+            b.push_str("]).")
+        }
+    } else if has_k && const_valid {
+        let (c0, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off))
+        let (c1, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off + 4u64))
+        let (c2, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off + 8u64))
+        let (c3, _) = fp_sanitize_constant_word(fp_read_word(ucode, const_off + 12u64))
+        b.push_str("(float4(")
+        b.push_str(fmt_shader_f32(std.f32.from_bits(c0)))
         b.push_byte(',')
-        b.push_str(fmt_shader_f32(k.y))
+        b.push_str(fmt_shader_f32(std.f32.from_bits(c1)))
         b.push_byte(',')
-        b.push_str(fmt_shader_f32(k.z))
+        b.push_str(fmt_shader_f32(std.f32.from_bits(c2)))
         b.push_byte(',')
-        b.push_str(fmt_shader_f32(k.w))
-        b.push_byte(')')
+        b.push_str(fmt_shader_f32(std.f32.from_bits(c3)))
+        b.push_str(")).")
     } else {
-        b.push_str("float4(0,0,0,0)")
+        b.push_str("(float4(0,0,0,0)).")
     }
-    b.push_str(").")
-    push_swz_into(mut b, s.swz_x, s.swz_y, s.swz_z, s.swz_w)
-    if s.abs && s.negate {
-        b.push_str("))")
-    } else if s.abs || s.negate {
+    b.push_u32_le(FP_SWZ4_PACKED[((w_src >> 9u32) & 0xFFu32).to_u64()])
+    if abs_bit && neg {
+        b.push_u16_le(0x2929u16) // "))"
+    } else if abs_bit || neg {
         b.push_byte(')')
     }
 }
@@ -606,415 +1398,774 @@ priv fn hlsl_fp_src_append(
 priv fn hlsl_fp_push_tex_name(mut b: std.bytes.Bytes, tu: u32, tex_cube_mask: u32) {
     if tex_cube_mask != 0u32 {
         b.push_str("rsx_tex")
-        b.push_u64(tu.to_u64())
+        push_u32_text(mut b, tu)
     } else {
         b.push_str("rsx_tex[")
-        b.push_u64(tu.to_u64())
+        push_u32_text(mut b, tu)
         b.push_byte(']')
     }
 }
 
-priv fn hlsl_fp_emit_rhs(
+@overflow(wrap)
+priv fn hlsl_fp_emit_rhs_raw(
     mut b: std.bytes.Bytes,
     op: u32,
-    tu: u32,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
     tex_cube_mask: u32,
-    is_cube: bool,
-    coord_swz: str,
-    a: [u8],
-    bb: [u8],
-    c: [u8],
-) -> bool {
+    ucode: [u8],
+    const_off: u64,
+    const_valid: bool,
+    has_k: bool,
+    buffered: bool,
+    const_slot: u32,
+) {
+    let input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT
+    let a0 = (w1 & FP_SRC0_ABS) != 0u32
+    let a1 = (w2 & FP_SRC1_ABS) != 0u32
     match op {
-        0x01 => { b.push_bytes(a); true }
-        0x02 => { b.push_byte('('); b.push_bytes(a); b.push_str(") * ("); b.push_bytes(bb); b.push_byte(')'); true }
-        0x03 => { b.push_byte('('); b.push_bytes(a); b.push_str(") + ("); b.push_bytes(bb); b.push_byte(')'); true }
-        0x04 => { b.push_byte('('); b.push_bytes(a); b.push_str(") * ("); b.push_bytes(bb); b.push_str(") + ("); b.push_bytes(c); b.push_byte(')'); true }
-        0x05 => { b.push_str("dot(("); b.push_bytes(a); b.push_str(").xyz, ("); b.push_bytes(bb); b.push_str(").xyz)"); true }
-        0x06 => { b.push_str("dot(("); b.push_bytes(a); b.push_str("), ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x07 => { b.push_str("float4(1.0, ("); b.push_bytes(a); b.push_str(").y * ("); b.push_bytes(bb); b.push_str(").y, ("); b.push_bytes(a); b.push_str(").z, ("); b.push_bytes(bb); b.push_str(").w)"); true }
-        0x08 => { b.push_str("min(("); b.push_bytes(a); b.push_str("), ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x09 => { b.push_str("max(("); b.push_bytes(a); b.push_str("), ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0A => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(") <  ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0B => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(") >= ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0C => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(") <= ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0D => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(") >  ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0E => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(") != ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x0F => { b.push_str("(float4)(("); b.push_bytes(a); b.push_str(") == ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x10 => { b.push_str("frac("); b.push_bytes(a); b.push_byte(')'); true }
-        0x11 => { b.push_str("floor("); b.push_bytes(a); b.push_byte(')'); true }
-        0x15 => { b.push_str("ddx("); b.push_bytes(a); b.push_byte(')'); true }
-        0x16 => { b.push_str("ddy("); b.push_bytes(a); b.push_byte(')'); true }
+        0x01 => {
+            b.push_str("    { float4 _v = (float4)(")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+        }
+        0x02 => {
+            b.push_str("    { float4 _v = (float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") * (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_byte(')')
+        }
+        0x03 => {
+            b.push_str("    { float4 _v = (float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") + (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_byte(')')
+        }
+        0x04 => {
+            b.push_str("    { float4 _v = (float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") * (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") + (")
+            hlsl_fp_emit_src(mut b, w3, false, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_byte(')')
+        }
+        0x05 => {
+            b.push_str("    { float4 _v = (float4)(dot((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xyz, (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xyz)")
+        }
+        0x06 => {
+            b.push_str("    { float4 _v = (float4)(dot((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("), (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_u16_le(0x2929u16)
+        }
         0x17 => {
-            hlsl_fp_push_tex_name(mut b, tu, tex_cube_mask)
-            b.push_str(".Sample(rsx_samp["); b.push_u64(tu.to_u64()); b.push_str("], (")
-            b.push_bytes(a); b.push_str(")."); b.push_str(coord_swz); b.push_byte(')')
-            true
+            b.push_str("    { float4 _v = (float4)(")
+            let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+            let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
+            if tex_cube_mask == 0u32 {
+                b.push_str(FP_TEX_ARR_SAMPLE_LUT[(tu & 15u32).to_u64()])
+            } else {
+                hlsl_fp_push_tex_name(mut b, tu, tex_cube_mask)
+                b.push_str(".Sample(rsx_samp[")
+                push_u32_text(mut b, tu)
+                b.push_str("], (")
+            }
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(if is_cube { ").xyz)" } else { ").xy)" })
+        }
+        0x1F => {
+            b.push_str("    { float4 _v = (float4)(lerp((")
+            hlsl_fp_emit_src(mut b, w3, false, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("), (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("), (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_u16_le(0x2929u16)
+        }
+        _ => {
+            b.push_str("    { float4 _v = (float4)(")
+            hlsl_fp_emit_rhs_other(mut b, op, w0, w1, w2, w3, tex_cube_mask, ucode, const_off, const_valid, has_k, buffered, const_slot)
+        }
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn hlsl_fp_emit_rhs_other(
+    mut b: std.bytes.Bytes,
+    op: u32,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    tex_cube_mask: u32,
+    ucode: [u8],
+    const_off: u64,
+    const_valid: bool,
+    has_k: bool,
+    buffered: bool,
+    const_slot: u32,
+) {
+    let input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT
+    let a0 = (w1 & FP_SRC0_ABS) != 0u32
+    let a1 = (w2 & FP_SRC1_ABS) != 0u32
+    match op {
+        0x07 => {
+            b.push_str("float4(1.0, (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").y * (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").y, (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").z, (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").w)")
+        }
+        0x08 => {
+            b.push_str("min((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("), (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x09 => {
+            b.push_str("max((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("), (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x0A => {
+            b.push_str("(float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") <  (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x0B => {
+            b.push_str("(float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") >= (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x0C => {
+            b.push_str("(float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") <= (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x0D => {
+            b.push_str("(float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") >  (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x0E => {
+            b.push_str("(float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") != (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x0F => {
+            b.push_str("(float4)((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") == (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x10 => {
+            b.push_str("frac(")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_byte(')')
+        }
+        0x11 => {
+            b.push_str("floor(")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_byte(')')
+        }
+        0x15 => {
+            b.push_str("ddx(")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_byte(')')
+        }
+        0x16 => {
+            b.push_str("ddy(")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_byte(')')
         }
         0x18 => {
+            let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+            let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
             hlsl_fp_push_tex_name(mut b, tu, tex_cube_mask)
-            b.push_str(".Sample(rsx_samp["); b.push_u64(tu.to_u64()); b.push_str("], (")
-            b.push_bytes(a)
-            if is_cube { b.push_str(").xyz)") } else { b.push_str(").xy / ("); b.push_bytes(a); b.push_str(").w)") }
-            true
+            b.push_str(".Sample(rsx_samp[")
+            push_u32_text(mut b, tu)
+            b.push_str("], (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            if is_cube {
+                b.push_str(").xyz)")
+            } else {
+                b.push_str(").xy / (")
+                hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+                b.push_str(").w)")
+            }
         }
         0x19 => {
+            let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+            let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
+            let coord_swz = if is_cube { "xyz" } else { "xy" }
             hlsl_fp_push_tex_name(mut b, tu, tex_cube_mask)
-            b.push_str(".SampleGrad(rsx_samp["); b.push_u64(tu.to_u64()); b.push_str("], (")
-            b.push_bytes(a); b.push_str(")."); b.push_str(coord_swz); b.push_str(", (")
-            b.push_bytes(bb); b.push_str(")."); b.push_str(coord_swz); b.push_str(", (")
-            b.push_bytes(c); b.push_str(")."); b.push_str(coord_swz); b.push_byte(')')
-            true
+            b.push_str(".SampleGrad(rsx_samp[")
+            push_u32_text(mut b, tu)
+            b.push_str("], (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").")
+            b.push_str(coord_swz)
+            b.push_str(", (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").")
+            b.push_str(coord_swz)
+            b.push_str(", (")
+            hlsl_fp_emit_src(mut b, w3, false, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").")
+            b.push_str(coord_swz)
+            b.push_byte(')')
         }
-        0x1A => { b.push_str("(1.0 / ("); b.push_bytes(a); b.push_str(").x)"); true }
-        0x1B => { b.push_str("rsqrt(abs(("); b.push_bytes(a); b.push_str(").x))"); true }
-        0x1C => { b.push_str("exp2(("); b.push_bytes(a); b.push_str(").x)"); true }
-        0x1D => { b.push_str("log2(("); b.push_bytes(a); b.push_str(").x)"); true }
+        0x1A => {
+            b.push_str("(1.0 / (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
+        }
+        0x1B => {
+            b.push_str("rsqrt(abs((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x))")
+        }
+        0x1C => {
+            b.push_str("exp2((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
+        }
+        0x1D => {
+            b.push_str("log2((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
+        }
         0x1E => {
-            b.push_str("float4(1.0, max(("); b.push_bytes(a); b.push_str(").x, 0.0), ((")
-            b.push_bytes(a); b.push_str(").x > 0.0) ? pow(max(("); b.push_bytes(a)
-            b.push_str(").y, 0.0), clamp(("); b.push_bytes(a); b.push_str(").w, -128.0, 128.0)) : 0.0, 1.0)")
-            true
+            b.push_str("float4(1.0, max((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x, 0.0), ((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x > 0.0) ? pow(max((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").y, 0.0), clamp((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").w, -128.0, 128.0)) : 0.0, 1.0)")
         }
-        0x1F => { b.push_str("lerp(("); b.push_bytes(c); b.push_str("), ("); b.push_bytes(bb); b.push_str("), ("); b.push_bytes(a); b.push_str("))"); true }
-        0x20 => { b.push_str("float4(1.0, 1.0, 1.0, 1.0)"); true }
-        0x21 => { b.push_str("float4(0.0, 0.0, 0.0, 0.0)"); true }
-        0x22 => { b.push_str("cos(("); b.push_bytes(a); b.push_str(").x)"); true }
-        0x23 => { b.push_str("sin(("); b.push_bytes(a); b.push_str(").x)"); true }
-        0x26 => { b.push_str("pow(("); b.push_bytes(a); b.push_str(").x, ("); b.push_bytes(bb); b.push_str(").x)"); true }
-        0x2E => { b.push_str("(dot(("); b.push_bytes(a); b.push_str(").xy, ("); b.push_bytes(bb); b.push_str(").xy) + ("); b.push_bytes(c); b.push_str(").x)"); true }
+        0x20 => b.push_str("float4(1.0, 1.0, 1.0, 1.0)"),
+        0x21 => b.push_str("float4(0.0, 0.0, 0.0, 0.0)"),
+        0x22 => {
+            b.push_str("cos((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
+        }
+        0x23 => {
+            b.push_str("sin((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
+        }
+        0x26 => {
+            b.push_str("pow((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x, (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
+        }
+        0x2E => {
+            b.push_str("(dot((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xy, (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xy) + (")
+            hlsl_fp_emit_src(mut b, w3, false, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
+        }
         0x2F => {
+            let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+            let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
+            let coord_swz = if is_cube { "xyz" } else { "xy" }
             hlsl_fp_push_tex_name(mut b, tu, tex_cube_mask)
-            b.push_str(".SampleLevel(rsx_samp["); b.push_u64(tu.to_u64()); b.push_str("], (")
-            b.push_bytes(a); b.push_str(")."); b.push_str(coord_swz); b.push_str(", (")
-            b.push_bytes(bb); b.push_str(").x)")
-            true
+            b.push_str(".SampleLevel(rsx_samp[")
+            push_u32_text(mut b, tu)
+            b.push_str("], (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").")
+            b.push_str(coord_swz)
+            b.push_str(", (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
         }
         0x31 => {
+            let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+            let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
+            let coord_swz = if is_cube { "xyz" } else { "xy" }
             hlsl_fp_push_tex_name(mut b, tu, tex_cube_mask)
-            b.push_str(".SampleBias(rsx_samp["); b.push_u64(tu.to_u64()); b.push_str("], (")
-            b.push_bytes(a); b.push_str(")."); b.push_str(coord_swz); b.push_str(", (")
-            b.push_bytes(bb); b.push_str(").x)")
-            true
+            b.push_str(".SampleBias(rsx_samp[")
+            push_u32_text(mut b, tu)
+            b.push_str("], (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").")
+            b.push_str(coord_swz)
+            b.push_str(", (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)")
         }
-        0x36 => { b.push_str("reflect(("); b.push_bytes(a); b.push_str("), ("); b.push_bytes(bb); b.push_str("))"); true }
-        0x38 => { b.push_str("dot(("); b.push_bytes(a); b.push_str(").xy, ("); b.push_bytes(bb); b.push_str(").xy)"); true }
-        0x39 => { b.push_str("float4((abs(("); b.push_bytes(a); b.push_str(").xyz) > 0.0 ? ("); b.push_bytes(a); b.push_str(").xyz * rsqrt(dot(("); b.push_bytes(a); b.push_str(").xyz, ("); b.push_bytes(a); b.push_str(").xyz)) : (float3)0.0), 1.0)"); true }
-        0x3A => { b.push_byte('('); b.push_bytes(a); b.push_str(") / ("); b.push_bytes(bb); b.push_str(").x"); true }
-        0x3B => { b.push_str("(abs("); b.push_bytes(a); b.push_str(") > 0.0 ? ("); b.push_bytes(a); b.push_str(") / sqrt(abs(("); b.push_bytes(bb); b.push_str(").x)) : (float4)0.0)"); true }
-        0x3C => { b.push_str("float4(1.0, ("); b.push_bytes(a); b.push_str(").y, ("); b.push_bytes(a); b.push_str(").y > 0.0 ? exp2(("); b.push_bytes(a); b.push_str(").w) : 0.0, 1.0)"); true }
-        _ => false,
+        0x36 => {
+            b.push_str("reflect((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("), (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str("))")
+        }
+        0x38 => {
+            b.push_str("dot((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xy, (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xy)")
+        }
+        0x39 => {
+            b.push_str("float4((abs((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xyz) > 0.0 ? (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xyz * rsqrt(dot((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xyz, (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").xyz)) : (float3)0.0), 1.0)")
+        }
+        0x3A => {
+            b.push_byte('(')
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") / (")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x")
+        }
+        0x3B => {
+            b.push_str("(abs(")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") > 0.0 ? (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(") / sqrt(abs((")
+            hlsl_fp_emit_src(mut b, w2, a1, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").x)) : (float4)0.0)")
+        }
+        0x3C => {
+            b.push_str("float4(1.0, (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").y, (")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").y > 0.0 ? exp2((")
+            hlsl_fp_emit_src(mut b, w1, a0, input_src, ucode, const_off, const_valid, has_k, buffered, const_slot)
+            b.push_str(").w) : 0.0, 1.0)")
+        }
+        _ => {}
     }
 }
 
 @inline
-priv fn hlsl_fp_op_supported(op: u32) -> bool {
-    (op >= 0x01u32 && op <= 0x11u32) || (op >= 0x15u32 && op <= 0x23u32) ||
-        op == 0x26u32 || op == 0x2Eu32 || op == 0x2Fu32 || op == 0x31u32 ||
-        op == 0x36u32 || (op >= 0x38u32 && op <= 0x3Cu32)
-}
-
-priv fn hlsl_fp_emit_impl(prog: FpProgram, tex_cube_mask: u32, buffered: bool) -> str {
-    // Emit header + body directly into ONE single pre-sized buffer -> ZERO body copy, ZERO per-op str allocs!
-    let out = make_buf(prog.instrs.len() * 160u64 + 1536u64)
-    out.push_str(
-        "struct PSInput {\n    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n    float4 fog : FOG;\n    float4 tc0:TEXCOORD0; float4 tc1:TEXCOORD1; float4 tc2:TEXCOORD2; float4 tc3:TEXCOORD3;\n    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n    bool rsx_face : SV_IsFrontFace;\n};\n"
-    )
-    if tex_cube_mask == 0u32 {
-        out.push_str("Texture2D    rsx_tex[16] : register(t0);\n")
-    } else {
-        for u in 0u32..16u32 {
-            out.push_str(if ((tex_cube_mask >> u) & 1u32) != 0u32 { "TextureCube rsx_tex" } else { "Texture2D   rsx_tex" })
-            b_push_u32(mut out, u)
-            out.push_str(" : register(t")
-            b_push_u32(mut out, u)
-            out.push_str(");\n")
-        }
-    }
-    out.push_str("SamplerState rsx_samp[16] : register(s0);\n")
-    if buffered {
-        let count_decl = if prog.constants.len() > 0u64 { prog.constants.len().to_u32() } else { 1u32 }
-        out.push_str("cbuffer PSConstants : register(b1) {\n    float4 fp_constants[")
-        b_push_u32(mut out, count_decl)
-        out.push_str("];\n    float4 fp_alpha;\n};\n")
-    }
-    if prog.target_count == 1u32 && !prog.depth_out {
-        out.push_str("float4 main(PSInput input) : SV_TARGET {\n")
-    } else {
-        out.push_str("struct PSOutput {\n")
-        for t in 0u32..prog.target_count {
-            out.push_str("    float4 t")
-            b_push_u32(mut out, t)
-            out.push_str(" : SV_TARGET")
-            b_push_u32(mut out, t)
-            out.push_str(";\n")
-        }
-        if prog.depth_out {
-            out.push_str("    float depth : SV_Depth;\n")
-        }
-        out.push_str("};\nPSOutput main(PSInput input) {\n")
-    }
-    out.push_str(
-        "    float4 r[48]; float4 h[48];\n    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n"
-    )
-    let depth_ctrl = (prog.ctrl != FP_CTRL_AUTO) && ((prog.ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
-    if depth_ctrl {
-        out.push_str("    r[1].z = input.position.z;\n")
-    }
-
-    let blk_else: [u32; 32] = [0u32; 32]
-    let blk_end: [u32; 32] = [0u32; 32]
-    let blk_loop: [i32; 32] = [0; 32]
-    let n_blk: u64 = 0u64
-    let n_loop: u32 = 0u32
-    let loops_open: i32 = 0
-
-    let scratch = std.bytes.Bytes.with_capacity(256u64)
-
-    for i in 0u64..prog.instrs.len() {
-        let ins = prog.instrs[i]
-        while n_blk > 0u64 && blk_end[n_blk - 1u64] == ins.byte_off {
-            out.push_str("    }\n")
-            n_blk -= 1u64
-            loops_open -= blk_loop[n_blk]
-        }
-        if n_blk > 0u64 && blk_else[n_blk - 1u64] == ins.byte_off {
-            out.push_str("    } else {\n")
-            blk_else[n_blk - 1u64] = 0u32
-        }
-
-        let is_uncond = fp_instr_is_uncond(ins)
-        let is_never = fp_instr_is_never(ins)
-        let cmp_op = fp_instr_cmp_op(ins)
-
-        if ins.is_branch {
-            let cond: str = if is_uncond {
-                "true"
-            } else if is_never {
-                "false"
+@overflow(wrap)
+priv fn hlsl_fp_emit_alu_instr(
+    mut out: std.bytes.Bytes,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    tex_cube_mask: u32,
+    ucode: [u8],
+    const_off: u64,
+    const_valid: bool,
+    has_k: bool,
+    buffered: bool,
+    const_slot: u32,
+) {
+    let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+    if op == 0x00u32 || op == 0x3Du32 || op == 0x3Eu32 { return }
+    let cond_bits = (w1 >> 18u32) & 7u32
+    let is_uncond = cond_bits == 7u32
+    let is_never = cond_bits == 0u32
+    let cmp_op = FP_CMP_LUT[cond_bits.to_u64()]
+    if op == 0x12u32 {
+        if !is_never {
+            if is_uncond {
+                out.push_str("    discard;\n")
             } else {
-                "cc${ins.cc_read}.${swz_char(ins.cond_swz_x)} $cmp_op 0.0"
+                out.push_str("    if (any(cc")
+                out.push_byte(48u8 + ((w1 >> 31u32) & 1u32).to_u8())
+                out.push_byte('.')
+                out.push_u32_le(FP_SWZ4_PACKED[((w1 >> 21u32) & 0xFFu32).to_u64()])
+                out.push_byte(' ')
+                out.push_str(cmp_op)
+                out.push_str(" (float4)0)) discard;\n")
             }
-            match ins.opcode {
-                0x02 | 0x03 | 0x04 => {
-                    if n_blk == FP_MAX_BLOCKS.to_u64() || ins.end_off <= ins.next_off {
-                        out.push_str("    /* TODO: malformed flow-control op skipped */\n")
-                    } else if ins.opcode == FP_BR_IFE {
-                        blk_else[n_blk] = if ins.else_off != ins.end_off { ins.else_off } else { 0u32 }
-                        blk_loop[n_blk] = 0
-                        blk_end[n_blk] = ins.end_off
-                        n_blk += 1u64
-                        out.push_str("    if (")
-                        out.push_str(cond)
-                        out.push_str(") {\n")
-                    } else {
-                        blk_else[n_blk] = 0u32
-                        blk_loop[n_blk] = 1
-                        blk_end[n_blk] = ins.end_off
-                        n_blk += 1u64
-                        out.push_str("    if (")
-                        out.push_str(cond)
-                        out.push_str(") [loop] for (int _l")
-                        b_push_u32(mut out, n_loop)
-                        out.push_str(" = ")
-                        b_push_u32(mut out, ins.loop_init)
-                        out.push_str("; _l")
-                        b_push_u32(mut out, n_loop)
-                        out.push_str(" < ")
-                        b_push_u32(mut out, ins.loop_end)
-                        out.push_str("; _l")
-                        b_push_u32(mut out, n_loop)
-                        out.push_str(" += ")
-                        b_push_u32(mut out, ins.loop_inc)
-                        out.push_str(") {\n")
-                        n_loop += 1u32
-                        loops_open += 1
-                    }
-                },
-                0x00 => {
-                    if loops_open > 0 {
-                        out.push_str("    if (")
-                        out.push_str(cond)
-                        out.push_str(") break;\n")
-                    }
-                },
-                _ => {
-                    out.push_str("    /* TODO: CAL/RET flow-control op skipped */\n")
-                },
-            }
-            continue
         }
+        return
+    }
 
-        let op = ins.opcode
-        if op == 0x00u32 || op == 0x3Du32 || op == 0x3Eu32 { continue }
-        if op == 0x12u32 {
-            if !is_never {
-                if is_uncond {
-                    out.push_str("    discard;\n")
-                } else {
-                    out.push_str("    if (any(cc")
-                    b_push_u32(mut out, ins.cc_read)
-                    out.push_byte('.')
-                    push_swz_into(mut out, ins.cond_swz_x, ins.cond_swz_y, ins.cond_swz_z, ins.cond_swz_w)
-                    out.push_byte(' ')
-                    out.push_str(cmp_op)
-                    out.push_str(" (float4)0)) discard;\n")
-                }
-            }
-            continue
-        }
+    let has_dest = (w0 & FP_OUT_NONE) == 0u32
+    let set_cond = (w0 & FP_COND_WRITE) != 0u32
+    if !has_dest && !set_cond { return }
 
-        let has_dest = !ins.out_none
-        if !has_dest && !ins.set_cond { continue }
+    if !hlsl_fp_op_supported(op) {
+        out.push_str("    /* TODO: unhandled FP opcode ")
+        out.push_str(fp_opcode_name(op))
+        out.push_str(" */\n")
+        return
+    }
 
-        if !hlsl_fp_op_supported(op) {
-            out.push_str("    /* TODO: unhandled FP opcode ")
-            out.push_str(fp_opcode_name(op))
-            out.push_str(" */\n")
-            continue
-        }
+    let raw_m = (w0 >> FP_OUT_MASK_SHIFT) & 0xFu32
+    let m = MASK_LUT[if raw_m == 0u32 { 15u64 } else { raw_m.to_u64() }]
+    let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
+    let reg_ch: u8 = if (w0 & FP_OUT_HALF) != 0u32 { 'h' } else { 'r' }
+    let scale = FP_SCALE_LUT[((w2 >> FP_RES_SCALE_SHIFT) & 7u32).to_u64()]
+    let sat = (w0 & FP_OUT_SAT) != 0u32
 
-        // Format only consumed operands into ONE shared scratch buffer, emit RHS directly into out!
-        scratch.clear()
-        if op != 0x20u32 && op != 0x21u32 {
-            hlsl_fp_src_append(mut scratch, ins.src0, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
-        }
-        let a_end = scratch.len()
-        if (op >= 0x02u32 && op <= 0x0Fu32) || op == 0x19u32 || op == 0x1Fu32 || op == 0x26u32 || op == 0x2Eu32 || op == 0x2Fu32 || op == 0x31u32 || op == 0x36u32 || op == 0x38u32 || op == 0x3Au32 || op == 0x3Bu32 {
-            hlsl_fp_src_append(mut scratch, ins.src1, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
-        }
-        let b_end = scratch.len()
-        if op == 0x04u32 || op == 0x19u32 || op == 0x1Fu32 || op == 0x2Eu32 {
-            hlsl_fp_src_append(mut scratch, ins.src2, ins.input_src, ins.const_val, ins.has_const, buffered, ins.const_slot)
-        }
-        let c_end = scratch.len()
-        let sv = scratch.view_of()
-
-        let tu = ins.tex_unit
-        let is_cube = ((tex_cube_mask >> tu) & 1u32) != 0u32
-        let coord_swz = if is_cube { "xyz" } else { "xy" }
-
-        let (mx, my, mz, mw) = fp_effective_mask(ins)
-        let m = mask_str_from_bits(mx, my, mz, mw)
-        let reg_ch = if ins.dst_half { 'h' } else { 'r' }
-        let scale = fp_scale_suffix(ins.res_scale)
-
-        out.push_str("    { float4 _v = (float4)(")
-        let _ = hlsl_fp_emit_rhs(mut out, op, tu, tex_cube_mask, is_cube, coord_swz, sv[0u64..a_end], sv[a_end..b_end], sv[b_end..c_end])
+    hlsl_fp_emit_rhs_raw(mut out, op, w0, w1, w2, w3, tex_cube_mask, ucode, const_off, const_valid, has_k, buffered, const_slot)
+    if scale.len() == 0u64 {
+        if sat { out.push_str("); _v = saturate(_v);") } else { out.push_u16_le(0x3B29u16) } // ");"
+    } else {
         out.push_byte(')')
         out.push_str(scale)
-        out.push_byte(';')
-        if ins.saturate { out.push_str(" _v = saturate(_v);") }
+        if sat { out.push_str("; _v = saturate(_v);") } else { out.push_byte(';') }
+    }
 
-        if has_dest && is_uncond && !ins.set_cond {
+    if has_dest && is_uncond && !set_cond {
+        if dst_idx < 48u32 {
+            out.push_str(if (w0 & FP_OUT_HALF) != 0u32 { FP_H_DST_LUT[dst_idx.to_u64()] } else { FP_R_DST_LUT[dst_idx.to_u64()] })
+        } else {
             out.push_byte(' ')
             out.push_byte(reg_ch)
             out.push_byte('[')
-            b_push_u32(mut out, ins.dst_idx)
+            push_u32_text(mut out, dst_idx)
+            out.push_u16_le(0x2E5Du16) // "]."
+        }
+        out.push_str(FP_STORE_TAIL_LUT[raw_m.to_u64()])
+        return
+    }
+
+    out.push_byte('\n')
+    if has_dest {
+        if is_uncond {
+            out.push_str("      ")
+            out.push_byte(reg_ch)
+            out.push_byte('[')
+            push_u32_text(mut out, dst_idx)
             out.push_str("].")
             out.push_str(m)
             out.push_str(" = _v.")
             out.push_str(m)
-            out.push_str("; }\n")
+            out.push_u16_le(0x0A3Bu16) // ";\n"
+        } else if is_never {
+            out.push_str("      /* exec_if=none: write suppressed */\n")
         } else {
-            out.push_byte('\n')
-            if has_dest {
-                if is_uncond {
-                    out.push_str("      ")
-                    out.push_byte(reg_ch)
-                    out.push_byte('[')
-                    b_push_u32(mut out, ins.dst_idx)
-                    out.push_str("].")
-                    out.push_str(m)
-                    out.push_str(" = _v.")
-                    out.push_str(m)
-                    out.push_str(";\n")
-                } else if is_never {
-                    out.push_str("      /* exec_if=none: write suppressed */\n")
-                } else {
-                    out.push_str("      float4 _p = (float4)((cc")
-                    b_push_u32(mut out, ins.cc_read)
-                    out.push_str(").")
-                    push_swz_into(mut out, ins.cond_swz_x, ins.cond_swz_y, ins.cond_swz_z, ins.cond_swz_w)
-                    out.push_byte(' ')
-                    out.push_str(cmp_op)
-                    out.push_str(" (float4)0.0);\n      ")
-                    out.push_byte(reg_ch)
-                    out.push_byte('[')
-                    b_push_u32(mut out, ins.dst_idx)
-                    out.push_str("].")
-                    out.push_str(m)
-                    out.push_str(" = (_p.")
-                    out.push_str(m)
-                    out.push_str(" != 0.0) ? _v.")
-                    out.push_str(m)
-                    out.push_str(" : ")
-                    out.push_byte(reg_ch)
-                    out.push_byte('[')
-                    b_push_u32(mut out, ins.dst_idx)
-                    out.push_str("].")
-                    out.push_str(m)
-                    out.push_str(";\n")
-                }
-            }
-            if ins.set_cond {
-                out.push_str("      cc")
-                b_push_u32(mut out, ins.cc_write)
-                out.push_byte('.')
-                out.push_str(m)
-                out.push_str(" = ")
-                if has_dest {
-                    out.push_byte(reg_ch)
-                    out.push_byte('[')
-                    b_push_u32(mut out, ins.dst_idx)
-                    out.push_str("].")
-                    out.push_str(m)
-                } else {
-                    out.push_str("_v.")
-                    out.push_str(m)
-                }
-                out.push_str(";\n")
-            }
-            out.push_str("    }\n")
+            out.push_str("      float4 _p = (float4)((cc")
+            out.push_byte(48u8 + ((w1 >> 31u32) & 1u32).to_u8())
+            out.push_u16_le(0x2E29u16) // ")."
+            out.push_u32_le(FP_SWZ4_PACKED[((w1 >> 21u32) & 0xFFu32).to_u64()])
+            out.push_byte(' ')
+            out.push_str(cmp_op)
+            out.push_str(" (float4)0.0);\n      ")
+            out.push_byte(reg_ch)
+            out.push_byte('[')
+            push_u32_text(mut out, dst_idx)
+            out.push_str("].")
+            out.push_str(m)
+            out.push_str(" = (_p.")
+            out.push_str(m)
+            out.push_str(" != 0.0) ? _v.")
+            out.push_str(m)
+            out.push_str(" : ")
+            out.push_byte(reg_ch)
+            out.push_byte('[')
+            push_u32_text(mut out, dst_idx)
+            out.push_str("].")
+            out.push_str(m)
+            out.push_u16_le(0x0A3Bu16) // ";\n"
         }
     }
-
-    while n_blk > 0u64 {
-        out.push_str("    }\n")
-        n_blk -= 1u64
+    if set_cond {
+        out.push_str("      cc")
+        out.push_byte('0' + ((w1 >> 30u32) & 1u32).to_u8())
+        out.push_byte('.')
+        out.push_str(m)
+        out.push_str(" = ")
+        if has_dest {
+            out.push_byte(reg_ch)
+            out.push_byte('[')
+            push_u32_text(mut out, dst_idx)
+            out.push_str("].")
+            out.push_str(m)
+        } else {
+            out.push_str("_v.")
+            out.push_str(m)
+        }
+        out.push_u16_le(0x0A3Bu16) // ";\n"
     }
+    out.push_str("    }\n")
+}
 
-    let export_ch = if prog.half_exports { 'h' } else { 'r' }
-    if prog.target_count == 1u32 && !prog.depth_out {
+@inline
+@overflow(wrap)
+priv fn hlsl_fp_emit_branch_cond(mut out: std.bytes.Bytes, w1: u32) {
+    let cond_bits = (w1 >> 18u32) & 7u32
+    if cond_bits == 7u32 {
+        out.push_str("true")
+    } else if cond_bits == 0u32 {
+        out.push_str("false")
+    } else {
+        out.push_str("cc")
+        out.push_byte('0' + ((w1 >> 31u32) & 1u32).to_u8())
+        out.push_byte('.')
+        out.push_byte(swz_byte((w1 >> 21u32) & 3u32))
+        out.push_byte(' ')
+        out.push_str(FP_CMP_LUT[cond_bits.to_u64()])
+        out.push_str(" 0.0")
+    }
+}
+
+@overflow(wrap)
+priv fn hlsl_fp_emit_prologue(mut out: std.bytes.Bytes, meta: HlslFpMeta, ctrl: u32, tex_cube_mask: u32, buffered: bool) {
+    if tex_cube_mask == 0u32 {
+        out.push_str(HLSL_FP_HEADER_ARRAY_TEX)
+    } else {
+        out.push_str(HLSL_FP_HEADER_PSINPUT)
+        for u in 0u32..16u32 {
+            out.push_str(if ((tex_cube_mask >> u) & 1u32) != 0u32 { "TextureCube rsx_tex" } else { "Texture2D   rsx_tex" })
+            push_u32_text(mut out, u)
+            out.push_str(" : register(t")
+            push_u32_text(mut out, u)
+            out.push_str(");\n")
+        }
+        out.push_str("SamplerState rsx_samp[16] : register(s0);\n")
+    }
+    if buffered {
+        let count_decl = if meta.const_count > 0u32 { meta.const_count } else { 1u32 }
+        out.push_str("cbuffer PSConstants : register(b1) {\n    float4 fp_constants[")
+        push_u32_text(mut out, count_decl)
+        out.push_str("];\n    float4 fp_alpha;\n};\n")
+    }
+    if meta.target_count == 1u32 && !meta.depth_out {
+        out.push_str(HLSL_FP_MAIN_SINGLE_INIT)
+    } else {
+        out.push_str("struct PSOutput {\n")
+        for t in 0u32..meta.target_count {
+            out.push_str("    float4 t")
+            push_u32_text(mut out, t)
+            out.push_str(" : SV_TARGET")
+            push_u32_text(mut out, t)
+            out.push_u16_le(0x0A3Bu16) // ";\n"
+        }
+        if meta.depth_out {
+            out.push_str("    float depth : SV_Depth;\n")
+        }
+        out.push_str("};\nPSOutput main(PSInput input) {\n")
+        out.push_str(HLSL_FP_REGS_INIT)
+    }
+    let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
+    if depth_ctrl {
+        out.push_str("    r[1].z = input.position.z;\n")
+    }
+}
+
+priv fn hlsl_fp_emit_epilogue(mut out: std.bytes.Bytes, meta: HlslFpMeta) {
+    let export_ch: u8 = if meta.half_exports { 'h' } else { 'r' }
+    if meta.target_count == 1u32 && !meta.depth_out {
         out.push_str("    float4 _o = ")
         out.push_byte(export_ch)
         out.push_str("[0];\n    return (_o == _o) ? _o : (float4)0;\n}\n")
     } else {
         out.push_str("    PSOutput _out;\n")
-        for t in 0u32..prog.target_count {
-            let er = fp_export_reg(prog.half_exports, t)
+        for t in 0u32..meta.target_count {
+            let er = fp_export_reg(meta.half_exports, t)
             out.push_str("    float4 _o")
-            b_push_u32(mut out, t)
+            push_u32_text(mut out, t)
             out.push_str(" = ")
             out.push_byte(export_ch)
             out.push_byte('[')
-            b_push_u32(mut out, er)
+            push_u32_text(mut out, er)
             out.push_str("];\n    _out.t")
-            b_push_u32(mut out, t)
+            push_u32_text(mut out, t)
             out.push_str(" = (_o")
-            b_push_u32(mut out, t)
+            push_u32_text(mut out, t)
             out.push_str(" == _o")
-            b_push_u32(mut out, t)
+            push_u32_text(mut out, t)
             out.push_str(") ? _o")
-            b_push_u32(mut out, t)
+            push_u32_text(mut out, t)
             out.push_str(" : (float4)0;\n")
         }
-        if prog.depth_out {
+        if meta.depth_out {
             out.push_str("    float _dz = r[1].z;\n    _out.depth = (_dz == _dz) ? saturate(_dz) : 1.0;\n")
         }
         out.push_str("    return _out;\n}\n")
     }
-    bytes_to_string(move out)
+}
+
+@overflow(wrap)
+priv fn hlsl_fp_emit_raw(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered: bool) -> Result<(str, u32), str> {
+    let .Ok(meta) = hlsl_fp_prescan(ucode, ctrl) else {
+        return .Err("failed to decode FP program")
+    }
+    let out = make_buf(meta.instr_count.to_u64() * 128u64 + 1280u64)
+    hlsl_fp_emit_prologue(mut out, meta, ctrl, tex_cube_mask, buffered)
+
+    let len = ucode.len()
+    let off: u64 = 0u64
+    let const_slot: u32 = 0u32
+
+    if !meta.has_branch {
+        while off + 16u64 <= len {
+            let w0 = fp_read_word(ucode, off)
+            let w1 = fp_read_word(ucode, off + 4u64)
+            let w2 = fp_read_word(ucode, off + 8u64)
+            let w3 = fp_read_word(ucode, off + 12u64)
+            off += 16u64
+            let has_k = fp_has_const_word(w1, w2, w3)
+            let const_off = off
+            let const_valid = false
+            let k_slot = const_slot
+            if has_k {
+                if off + 16u64 <= len {
+                    const_valid = true
+                    off += 16u64
+                }
+                const_slot += 1u32
+            }
+            hlsl_fp_emit_alu_instr(mut out, w0, w1, w2, w3, tex_cube_mask, ucode, const_off, const_valid, has_k, buffered, k_slot)
+            if (w0 & FP_END) != 0u32 {
+                break
+            }
+        }
+    } else {
+        let blk_else: [u32; 32] = [0u32; 32]
+        let blk_end: [u32; 32] = [0u32; 32]
+        let blk_loop: [i32; 32] = [0; 32]
+        let n_blk: u64 = 0u64
+        let n_loop: u32 = 0u32
+        let loops_open: i32 = 0
+
+        while off + 16u64 <= len {
+            let byte_off = off.to_u32()
+            let w0 = fp_read_word(ucode, off)
+            let w1 = fp_read_word(ucode, off + 4u64)
+            let w2 = fp_read_word(ucode, off + 8u64)
+            let w3 = fp_read_word(ucode, off + 12u64)
+            off += 16u64
+            let has_k = fp_has_const_word(w1, w2, w3)
+            let const_off = off
+            let const_valid = false
+            let k_slot = const_slot
+            if has_k {
+                if off + 16u64 <= len {
+                    const_valid = true
+                    off += 16u64
+                }
+                const_slot += 1u32
+            }
+
+            while n_blk > 0u64 && blk_end[n_blk - 1u64] == byte_off {
+                out.push_str("    }\n")
+                n_blk -= 1u64
+                loops_open -= blk_loop[n_blk]
+            }
+            if n_blk > 0u64 && blk_else[n_blk - 1u64] == byte_off {
+                out.push_str("    } else {\n")
+                blk_else[n_blk - 1u64] = 0u32
+            }
+
+            if (w2 & FP_BRANCH) != 0u32 {
+                let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+                let next_off = off.to_u32()
+                let end_off = (w3 & 0x7FFFFFFFu32) << 2u32
+                match op {
+                    0x02 | 0x03 | 0x04 => {
+                        if n_blk == FP_MAX_BLOCKS.to_u64() || end_off <= next_off {
+                            out.push_str("    /* TODO: malformed flow-control op skipped */\n")
+                        } else if op == FP_BR_IFE {
+                            let else_off = (w2 & 0x7FFFFFFFu32) << 2u32
+                            blk_else[n_blk] = if else_off != end_off { else_off } else { 0u32 }
+                            blk_loop[n_blk] = 0
+                            blk_end[n_blk] = end_off
+                            n_blk += 1u64
+                            out.push_str("    if (")
+                            hlsl_fp_emit_branch_cond(mut out, w1)
+                            out.push_str(") {\n")
+                        } else {
+                            let loop_end = (w2 >> 2u32) & 0xFFu32
+                            let loop_init = (w2 >> 10u32) & 0xFFu32
+                            let raw_inc = (w2 >> 19u32) & 0xFFu32
+                            let loop_inc = if raw_inc == 0u32 { 1u32 } else { raw_inc }
+                            blk_else[n_blk] = 0u32
+                            blk_loop[n_blk] = 1
+                            blk_end[n_blk] = end_off
+                            n_blk += 1u64
+                            out.push_str("    if (")
+                            hlsl_fp_emit_branch_cond(mut out, w1)
+                            out.push_str(") [loop] for (int _l")
+                            push_u32_text(mut out, n_loop)
+                            out.push_str(" = ")
+                            push_u32_text(mut out, loop_init)
+                            out.push_str("; _l")
+                            push_u32_text(mut out, n_loop)
+                            out.push_str(" < ")
+                            push_u32_text(mut out, loop_end)
+                            out.push_str("; _l")
+                            push_u32_text(mut out, n_loop)
+                            out.push_str(" += ")
+                            push_u32_text(mut out, loop_inc)
+                            out.push_str(") {\n")
+                            n_loop += 1u32
+                            loops_open += 1
+                        }
+                    },
+                    0x00 => {
+                        if loops_open > 0 {
+                            out.push_str("    if (")
+                            hlsl_fp_emit_branch_cond(mut out, w1)
+                            out.push_str(") break;\n")
+                        }
+                    },
+                    _ => {
+                        out.push_str("    /* TODO: CAL/RET flow-control op skipped */\n")
+                    },
+                }
+            } else {
+                hlsl_fp_emit_alu_instr(mut out, w0, w1, w2, w3, tex_cube_mask, ucode, const_off, const_valid, has_k, buffered, k_slot)
+            }
+            if (w0 & FP_END) != 0u32 {
+                break
+            }
+        }
+        while n_blk > 0u64 {
+            out.push_str("    }\n")
+            n_blk -= 1u64
+        }
+    }
+
+    hlsl_fp_emit_epilogue(mut out, meta)
+    .Ok((bytes_to_string(move out), meta.const_count))
 }
 
 pub fn fp_decompile_hlsl(ucode: [u8], ctrl: u32) -> Result<str, str> {
@@ -1022,18 +2173,14 @@ pub fn fp_decompile_hlsl(ucode: [u8], ctrl: u32) -> Result<str, str> {
 }
 
 pub fn fp_decompile_hlsl_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32) -> Result<str, str> {
-    let .Ok(prog) = fp_decode_program(ucode, ctrl) else {
+    let .Ok((src, _)) = hlsl_fp_emit_raw(ucode, ctrl, tex_cube_mask, false) else {
         return .Err("failed to decode FP program")
     }
-    .Ok(hlsl_fp_emit_impl(prog, tex_cube_mask, false))
+    .Ok(src)
 }
 
 pub fn fp_decompile_hlsl_buffered_ex(ucode: [u8], ctrl: u32, tex_cube_mask: u32) -> Result<(str, u32), str> {
-    let .Ok(prog) = fp_decode_program(ucode, ctrl) else {
-        return .Err("failed to decode FP program")
-    }
-    let count = prog.constants.len().to_u32()
-    .Ok((hlsl_fp_emit_impl(prog, tex_cube_mask, true), count))
+    hlsl_fp_emit_raw(ucode, ctrl, tex_cube_mask, true)
 }
 
 // ----------------------------------------------------------------------------

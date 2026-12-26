@@ -286,12 +286,24 @@ pub fn fp_scale_suffix(res_scale: u32) -> str {
     }
 }
 
+pub const FP_TEX_OP_MASK: u64 = (1u64 << 0x17u64) | (1u64 << 0x18u64) | (1u64 << 0x19u64) | (1u64 << 0x2Fu64) | (1u64 << 0x31u64)
+
+@inline
+pub fn fp_is_tex_op(op: u32) -> bool {
+    op < 64u32 && ((FP_TEX_OP_MASK >> op.to_u64()) & 1u64) != 0u64
+}
+
+@inline
+@overflow(wrap)
+pub fn fp_swap_half(be: u32) -> u32 {
+    (be << 16u32) | (be >> 16u32)
+}
+
 // Read one FP word from PS3 guest memory: big-endian u32 followed by 16-bit half-word swap.
 @inline
 @overflow(wrap)
 pub fn fp_read_word(b: [u8], at: u64) -> u32 {
-    let be = ps3_core.read_be_u32(b, at)
-    (be << 16u32) | (be >> 16u32)
+    fp_swap_half(ps3_core.read_be_u32(b, at))
 }
 
 // Write one host-order FP word into PS3 guest memory format (16-bit half-word swap + big-endian).
@@ -637,11 +649,18 @@ pub fn fp_structural_hash(ucode: [u8], seed: u64) -> u64 {
     let instr_count: u32 = 0u32
     let const_count: u32 = 0u32
     while off + 16u64 <= ucode.len() {
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
-        h = fp_fnv1a_64_feed16(h, ucode, off)
+        let be0 = ps3_core.read_be_u32(ucode, off)
+        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
+        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
+        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+        let w0 = fp_swap_half(be0)
+        let w1 = fp_swap_half(be1)
+        let w2 = fp_swap_half(be2)
+        let w3 = fp_swap_half(be3)
+        h = fnv1a_64_feed_be_u32(h, be0)
+        h = fnv1a_64_feed_be_u32(h, be1)
+        h = fnv1a_64_feed_be_u32(h, be2)
+        h = fnv1a_64_feed_be_u32(h, be3)
         instr_count += 1u32
         off += 16u64
         if fp_has_const_word(w1, w2, w3) {
@@ -668,18 +687,20 @@ pub fn fp_literal_source_hash(ucode: [u8], seed: u64) -> u64 {
     }
     let .Ok(consts) = fp_collect_constants(ucode) else { return 0u64 }
     let h = structural
+    let buf = std.bytes.Bytes.with_capacity(64u64)
     for i in 0u64..consts.floats.len() {
         let v = consts.floats[i]
-        let lit: str = "float4("
-        lit.push(fmt_shader_f32(v.x))
-        lit.push(",")
-        lit.push(fmt_shader_f32(v.y))
-        lit.push(",")
-        lit.push(fmt_shader_f32(v.z))
-        lit.push(",")
-        lit.push(fmt_shader_f32(v.w))
-        lit.push(")")
-        h = fnv1a_64_feed(h, lit)
+        buf.clear()
+        buf.push_str("float4(")
+        buf.push_str(fmt_shader_f32(v.x))
+        buf.push_byte(',')
+        buf.push_str(fmt_shader_f32(v.y))
+        buf.push_byte(',')
+        buf.push_str(fmt_shader_f32(v.z))
+        buf.push_byte(',')
+        buf.push_str(fmt_shader_f32(v.w))
+        buf.push_byte(')')
+        h = fnv1a_64_feed(h, buf.view_of())
     }
     h
 }
@@ -689,11 +710,18 @@ pub fn fp_code_hash(ucode: [u8]) -> u32 {
     let h: u32 = FNV1A_32_OFFSET
     let off: u64 = 0u64
     while off + 16u64 <= ucode.len() {
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
-        h = fp_fnv1a_32_feed16(h, ucode, off)
+        let be0 = ps3_core.read_be_u32(ucode, off)
+        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
+        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
+        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+        let w0 = fp_swap_half(be0)
+        let w1 = fp_swap_half(be1)
+        let w2 = fp_swap_half(be2)
+        let w3 = fp_swap_half(be3)
+        h = fnv1a_32_feed_be_u32(h, be0)
+        h = fnv1a_32_feed_be_u32(h, be1)
+        h = fnv1a_32_feed_be_u32(h, be2)
+        h = fnv1a_32_feed_be_u32(h, be3)
         off += 16u64
         let is_branch = (w2 & FP_BRANCH) != 0u32
         if !is_branch && fp_has_const_word(w1, w2, w3) {
@@ -707,10 +735,13 @@ pub fn fp_code_hash(ucode: [u8]) -> u32 {
 }
 
 // Zero-allocation single-pass NV40 FP metadata scanner directly over raw [u8].
+// Reads each 16-byte instruction/constant block once; skips redundant full_h
+// hashing until the first inline constant block is encountered.
 @overflow(wrap)
 pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
     let code_h: u32 = FNV1A_32_OFFSET
     let full_h: u32 = FNV1A_32_OFFSET
+    let has_consts_seen = false
     let const_count: u32 = 0u32
     let tex_mask: u32 = 0u32
     let insn_count: u32 = 0u32
@@ -720,21 +751,34 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
     let len = ucode.len()
 
     while off + 16u64 <= len {
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
-        code_h = fp_fnv1a_32_feed16(code_h, ucode, off)
-        full_h = fp_fnv1a_32_feed16(full_h, ucode, off)
+        let be0 = ps3_core.read_be_u32(ucode, off)
+        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
+        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
+        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+
+        code_h = fnv1a_32_feed_be_u32(code_h, be0)
+        code_h = fnv1a_32_feed_be_u32(code_h, be1)
+        code_h = fnv1a_32_feed_be_u32(code_h, be2)
+        code_h = fnv1a_32_feed_be_u32(code_h, be3)
+        if has_consts_seen {
+            full_h = fnv1a_32_feed_be_u32(full_h, be0)
+            full_h = fnv1a_32_feed_be_u32(full_h, be1)
+            full_h = fnv1a_32_feed_be_u32(full_h, be2)
+            full_h = fnv1a_32_feed_be_u32(full_h, be3)
+        }
+
+        let w0 = fp_swap_half(be0)
+        let w1 = fp_swap_half(be1)
+        let w2 = fp_swap_half(be2)
+        let w3 = fp_swap_half(be3)
         insn_count += 1u32
         off += 16u64
 
-        let is_branch = (w2 & FP_BRANCH) != 0u32
-        if is_branch {
+        if (w2 & FP_BRANCH) != 0u32 {
             has_branch = true
         } else {
             let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
-            if op == FP_OP_TEX || op == FP_OP_TXP || op == FP_OP_TXD || op == FP_OP_TXL || op == FP_OP_TXB {
+            if fp_is_tex_op(op) {
                 let unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
                 tex_mask |= 1u32 << unit
             }
@@ -742,7 +786,18 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
                 if off + 16u64 > len || const_count >= FP_MAX_INLINE_CONSTANTS {
                     return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
                 }
-                full_h = fp_fnv1a_32_feed16(full_h, ucode, off)
+                if !has_consts_seen {
+                    full_h = code_h
+                    has_consts_seen = true
+                }
+                let cb0 = ps3_core.read_be_u32(ucode, off)
+                let cb1 = ps3_core.read_be_u32(ucode, off + 4u64)
+                let cb2 = ps3_core.read_be_u32(ucode, off + 8u64)
+                let cb3 = ps3_core.read_be_u32(ucode, off + 12u64)
+                full_h = fnv1a_32_feed_be_u32(full_h, cb0)
+                full_h = fnv1a_32_feed_be_u32(full_h, cb1)
+                full_h = fnv1a_32_feed_be_u32(full_h, cb2)
+                full_h = fnv1a_32_feed_be_u32(full_h, cb3)
                 const_count += 1u32
                 off += 16u64
             }
@@ -755,6 +810,9 @@ pub fn fp_scan_meta_fast(ucode: [u8]) -> FpScanMeta {
 
     if !ended {
         return FpScanMeta { tex_mask: 0xFFFFu32, ..FpScanMeta {} }
+    }
+    if !has_consts_seen {
+        full_h = code_h
     }
     if has_branch {
         tex_mask = 0xFFFFu32
@@ -791,11 +849,18 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
 
     while off + 16u64 <= ucode.len() {
         let byte_off = off.to_u32()
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
-        struct_h = fp_fnv1a_64_feed16(struct_h, ucode, off)
+        let be0 = ps3_core.read_be_u32(ucode, off)
+        let be1 = ps3_core.read_be_u32(ucode, off + 4u64)
+        let be2 = ps3_core.read_be_u32(ucode, off + 8u64)
+        let be3 = ps3_core.read_be_u32(ucode, off + 12u64)
+        let w0 = fp_swap_half(be0)
+        let w1 = fp_swap_half(be1)
+        let w2 = fp_swap_half(be2)
+        let w3 = fp_swap_half(be3)
+        struct_h = fnv1a_64_feed_be_u32(struct_h, be0)
+        struct_h = fnv1a_64_feed_be_u32(struct_h, be1)
+        struct_h = fnv1a_64_feed_be_u32(struct_h, be2)
+        struct_h = fnv1a_64_feed_be_u32(struct_h, be3)
         off += 16u64
 
         let opcode = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT

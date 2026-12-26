@@ -158,10 +158,7 @@ pub fn vp_sca_name(op: u32) -> str {
 
 @inline
 pub fn vp_is_flow(sca_op: u32) -> bool {
-    sca_op == VP_SCA_BRA || sca_op == VP_SCA_BRI ||
-    sca_op == VP_SCA_CAL || sca_op == VP_SCA_CLI ||
-    sca_op == VP_SCA_RET || sca_op == VP_SCA_BRB ||
-    sca_op == VP_SCA_CLB
+    sca_op < 32u32 && ((0x61F00u32 >> sca_op) & 1u32) != 0u32
 }
 
 @inline
@@ -432,7 +429,10 @@ pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
         let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
         let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
         let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
-        h = vp_fnv1a_32_feed16(h, ucode, off)
+        h = fnv1a_32_feed_u32(h, d0)
+        h = fnv1a_32_feed_u32(h, d1)
+        h = fnv1a_32_feed_u32(h, d2)
+        h = fnv1a_32_feed_u32(h, d3)
 
         let vec_op = (d1 >> 22u32) & 0x1Fu32
         let sca_op = (d1 >> 27u32) & 0x1Fu32
@@ -566,12 +566,15 @@ pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str
         let d1 = ps3_core.read_le_u32(ucode, off + 4u64)
         let d2 = ps3_core.read_le_u32(ucode, off + 8u64)
         let d3 = ps3_core.read_le_u32(ucode, off + 12u64)
-        h = vp_fnv1a_64_feed16(h, ucode, off)
+        h = fnv1a_64_feed_u32(h, d0)
+        h = fnv1a_64_feed_u32(h, d1)
+        h = fnv1a_64_feed_u32(h, d2)
+        h = fnv1a_64_feed_u32(h, d3)
         let ins = vp_decode_instr(d0, d1, d2, d3, count, branch_base)
         if ins.is_flow { has_flow = true }
 
-        let vec_writes = mask_any(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
-        let sca_writes = mask_any(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
+        let vec_writes = ((d3 >> 13u32) & 0xFu32) != 0u32
+        let sca_writes = ((d3 >> 17u32) & 0xFu32) != 0u32
         let use_mask: u32 = 0u32
         if vec_writes && ins.vec_op != VP_VEC_NOP {
             let (u, ok) = vp_vec_source_use(ins.vec_op)

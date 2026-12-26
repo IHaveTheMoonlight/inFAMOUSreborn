@@ -135,11 +135,40 @@ endif()
 # channel/MFC ops in spu_channels.c, ps3_indirect_call / HLE helpers, guest-memory slow paths) into the lifted
 # SPU/PPU code, which lives in other translation units. Meant together with PORT_PGO=USE. Objects become LLVM
 # bitcode; lld-link does the code generation (parallel, cached in <build>/lto-cache for incremental relinks).
+# Cap ThinLTO backend codegen workers (PORT_LTO_JOBS, default 8) so huge lifted bitcode links do not
+# oversubscribe SMT or spike host RAM/swap into OOM during multi-agent builds.
 option(PORT_LTO "ThinLTO for the whole program (v190)" OFF)
+set(PORT_LTO_JOBS "8" CACHE STRING "Max ThinLTO backend codegen threads (0 = linker default)")
 if(PORT_LTO)
     add_compile_options(-flto=thin)
-    add_link_options("/lldltocache:${CMAKE_BINARY_DIR}/lto-cache" "/opt:lldlto=3")
-    message(STATUS "LTO:             ThinLTO ON (O3 backend, cache ${CMAKE_BINARY_DIR}/lto-cache)")
+    if(MSVC)
+        add_link_options("/lldltocache:${CMAKE_BINARY_DIR}/lto-cache" "/opt:lldlto=3")
+        if(PORT_LTO_JOBS GREATER 0)
+            add_link_options("/opt:lldltojobs=${PORT_LTO_JOBS}")
+        endif()
+    else()
+        add_link_options("-flto=thin" "-Wl,--thinlto-cache-dir=${CMAKE_BINARY_DIR}/lto-cache")
+        if(PORT_LTO_JOBS GREATER 0)
+            add_link_options("-Wl,--thinlto-jobs=${PORT_LTO_JOBS}")
+        endif()
+    endif()
+    message(STATUS "LTO:             ThinLTO ON (O3 backend, jobs=${PORT_LTO_JOBS}, cache ${CMAKE_BINARY_DIR}/lto-cache)")
+endif()
+
+# Serialize heavy link invocations under Ninja so concurrent targets never spike peak RAM.
+if(CMAKE_GENERATOR MATCHES "Ninja" AND NOT DEFINED CMAKE_JOB_POOLS)
+    set(CMAKE_JOB_POOLS "link=1")
+endif()
+
+# Auto-detect sccache/ccache when no compiler launcher is explicitly configured.
+option(PORT_ENABLE_COMPILER_CACHE "Use sccache or ccache when available" ON)
+if(PORT_ENABLE_COMPILER_CACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(PORT_COMPILER_CACHE NAMES sccache ccache)
+    if(PORT_COMPILER_CACHE)
+        set(CMAKE_C_COMPILER_LAUNCHER "${PORT_COMPILER_CACHE}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${PORT_COMPILER_CACHE}")
+        message(STATUS "Compiler cache:  ${PORT_COMPILER_CACHE}")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -653,6 +682,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 # The runtime is C++, and on Apple also Objective-C. Letting CMake infer the
 # link language from the generated C would leave the C++ standard library out.
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
+if(CMAKE_GENERATOR MATCHES "Ninja")
+    set_property(TARGET ${PROJECT_NAME} PROPERTY JOB_POOL_LINK link)
+endif()
 
 # Windows system import libraries. dbghelp symbolizes crash-handler addresses
 # against the PDB, user32 and gdi32 are what the backend's window and its GDI

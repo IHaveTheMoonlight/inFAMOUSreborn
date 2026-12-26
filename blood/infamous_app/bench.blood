@@ -870,6 +870,265 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         results.push(make_entry("ppu_004BCB70_native_blood", "infamous_recompiled", iters, dt, 64u64, da, "func_00287058 16x u32 ring fill"))
     }
 
+    // ------------------------------------------------------------------------
+    // Suite 6: Pure-Blood Bridge Export Routines (audio/RSX/SPU/SHA-1/NID)
+    // ------------------------------------------------------------------------
+    if should_run("bridge_audio_mix_2ch_256", filter) {
+        let ns: u64 = 256u64
+        let src_be = Vec.with_capacity<u8>(ns * 8u64)
+        for i in 0u64..(ns * 8u64) { src_be.push((i & 0x7Fu64).to_u8()) }
+        let dst = Vec.with_capacity<f32>(ns * 2u64)
+        for _i in 0u64..(ns * 2u64) { dst.push(0.0f32) }
+        let sw32 = std.simd.u8x16.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let tmp16: [u8; 16] = [0u8; 16]
+        let vlevel = std.simd.f32x4.splat(0.8f32)
+        let iters = 25000u64 * scale
+        let src_v = src_be.view_of()
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let dst_s = dst.items.slice_mut(0u64, ns * 2u64)
+            let s: u64 = 0u64
+            while s < ns {
+                let off = s * 8u64
+                let b0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, off), sw32)
+                let b1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, off + 16u64), sw32)
+                std.simd.u8x16.store(b0, mut tmp16, 0u64)
+                std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load(tmp16, 0u64), vlevel), mut dst_s, s * 2u64)
+                std.simd.u8x16.store(b1, mut tmp16, 0u64)
+                std.simd.f32x4.store_slice(std.simd.f32x4.mul(std.simd.f32x4.load(tmp16, 0u64), vlevel), mut dst_s, s * 2u64 + 4u64)
+                s += 4u64
+            }
+            sink = sink.wrapping_add(std.f32.to_bits(dst[0]).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_audio_mix_2ch_256", "blood_bridge", iters, dt, ns * 8u64, da, "256 stereo BE->LE SIMD"))
+    }
+
+    if should_run("bridge_audio_mix_8ch_256", filter) {
+        let ns: u64 = 256u64
+        let src_be = Vec.with_capacity<u8>(ns * 32u64)
+        for i in 0u64..(ns * 32u64) { src_be.push((i & 0x7Fu64).to_u8()) }
+        let dst = Vec.with_capacity<f32>(ns * 2u64)
+        for _i in 0u64..(ns * 2u64) { dst.push(0.0f32) }
+        let sw32 = std.simd.u8x16.from_array([
+            3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+            11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        ])
+        let tmp32: [u8; 32] = [0u8; 32]
+        let lvl = 0.8f32
+        let w0 = std.simd.f32x4.from_array([lvl, lvl, lvl * ps3_hle_audio.LEGACY_COEFF_CENTER, lvl * ps3_hle_audio.LEGACY_COEFF_LFE])
+        let w1 = std.simd.f32x4.from_array([lvl * ps3_hle_audio.LEGACY_COEFF_REAR, lvl * ps3_hle_audio.LEGACY_COEFF_REAR, lvl * ps3_hle_audio.LEGACY_COEFF_SIDE, lvl * ps3_hle_audio.LEGACY_COEFF_SIDE])
+        let iters = 25000u64 * scale
+        let src_v = src_be.view_of()
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let dst_s = dst.items.slice_mut(0u64, ns * 2u64)
+            for s in 0u64..ns {
+                let base = s * 32u64
+                let b0 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, base), sw32)
+                let b1 = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_v, base + 16u64), sw32)
+                std.simd.u8x16.store(b0, mut tmp32, 0u64)
+                std.simd.u8x16.store(b1, mut tmp32, 16u64)
+                let f0 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp32, 0u64), w0)
+                let f1 = std.simd.f32x4.mul(std.simd.f32x4.load(tmp32, 16u64), w1)
+                let c_mix = std.simd.f32x4.lane(f0, 2u64) + std.simd.f32x4.lane(f0, 3u64)
+                let di = s * 2u64
+                dst_s[di] = std.simd.f32x4.lane(f0, 0u64) + c_mix + std.simd.f32x4.lane(f1, 0u64) + std.simd.f32x4.lane(f1, 2u64)
+                dst_s[di + 1u64] = std.simd.f32x4.lane(f0, 1u64) + c_mix + std.simd.f32x4.lane(f1, 1u64) + std.simd.f32x4.lane(f1, 3u64)
+            }
+            sink = sink.wrapping_add(std.f32.to_bits(dst[0]).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_audio_mix_8ch_256", "blood_bridge", iters, dt, ns * 32u64, da, "256 7.1 BE->LE SIMD downmix"))
+    }
+
+    if should_run("bridge_rsx_hash_render_state", filter) {
+        let fields29: [u32; 29] = [
+            0u32, 0x207u32, 1u32, 0x302u32, 0x303u32, 1u32, 0u32, 0x8006u32, 0x8006u32,
+            1u32, 1u32, 0x201u32, 1u32, 0x405u32, 0x901u32, 0xFFFFFFFFu32, 0u32,
+            0u32, 0u32, 0x207u32, 0xFFu32, 0xFFu32, 0x1E00u32, 0x1E00u32, 0x1E00u32,
+            0x207u32, 0x1E00u32, 0x1E00u32, 0x1E00u32,
+        ]
+        let iters = 150000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            fields29[2] = (k & 1u64).to_u32()
+            let h: u64 = 1469598103934665603u64
+            for j in 0u64..29u64 {
+                let v = fields29[j]
+                h = (h ^ (v & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
+                h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
+                h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
+                h = (h ^ ((v >> 24u32) & 0xFFu32).to_u64()).wrapping_mul(1099511628211u64)
+            }
+            sink = sink.wrapping_add(h)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_hash_render_state", "blood_bridge", iters, dt, 116u64, da, "29 u32 FNV-1a direct"))
+    }
+
+    if should_run("bridge_rsx_expand_topo_256", filter) {
+        let cuts: [u32; 3] = [64u32, 128u32, 192u32]
+        let empty_occ: [u32; 0] = []
+        let out_idx = Vec.with_capacity<u32>(1024u64)
+        for _i in 0u64..1024u64 { out_idx.push(0u32) }
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let need = ps3_rsx_backend.topology_index_count(6u32, 256u32, cuts)
+            let out_s = out_idx.items.slice_mut(0u64, need.to_u64())
+            let w: u64 = 0u64
+            for s in 0u64..4u64 {
+                let begin: u32 = if s == 0u64 { 0u32 } else { cuts[s - 1u64] }
+                let end: u32 = if s < 3u64 { cuts[s] } else { 256u32 }
+                let cnt = end - begin
+                for i in 0u32..(cnt - 2u32) {
+                    let odd = i & 1u32
+                    let b = begin + i
+                    out_s[w] = b + odd
+                    out_s[w + 1u64] = b + 1u32 - odd
+                    out_s[w + 2u64] = b + 2u32
+                    w += 3u64
+                }
+            }
+            let _ = empty_occ.len()
+            sink = sink.wrapping_add(w + out_idx[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_expand_topo_256", "blood_bridge", iters, dt, 256u64 * 4u64, da, "TRI_STRIP 256 refs zero-alloc"))
+    }
+
+    if should_run("bridge_rsx_tiled_pitch_sweep", filter) {
+        let iters = 200000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let sz = std.u32.black_box(((k * 257u64) & 0xFFFFu64).to_u32())
+            let p: u32 = if sz == 0u32 || sz > 0x10000u32 { 0u32 }
+                else if sz <= 0x1C00u32 {
+                    if sz <= 0x0A00u32 {
+                        if sz <= 0x0500u32 {
+                            if sz <= 0x0200u32 { 0x0200u32 } else if sz <= 0x0300u32 { 0x0300u32 } else if sz <= 0x0400u32 { 0x0400u32 } else { 0x0500u32 }
+                        } else {
+                            if sz <= 0x0600u32 { 0x0600u32 } else if sz <= 0x0700u32 { 0x0700u32 } else if sz <= 0x0800u32 { 0x0800u32 } else { 0x0A00u32 }
+                        }
+                    } else {
+                        if sz <= 0x1000u32 {
+                            if sz <= 0x0C00u32 { 0x0C00u32 } else if sz <= 0x0D00u32 { 0x0D00u32 } else if sz <= 0x0E00u32 { 0x0E00u32 } else { 0x1000u32 }
+                        } else {
+                            if sz <= 0x1400u32 { 0x1400u32 } else if sz <= 0x1800u32 { 0x1800u32 } else if sz <= 0x1A00u32 { 0x1A00u32 } else { 0x1C00u32 }
+                        }
+                    }
+                } else {
+                    if sz <= 0x6000u32 {
+                        if sz <= 0x3400u32 {
+                            if sz <= 0x2000u32 { 0x2000u32 } else if sz <= 0x2800u32 { 0x2800u32 } else if sz <= 0x3000u32 { 0x3000u32 } else { 0x3400u32 }
+                        } else {
+                            if sz <= 0x3800u32 { 0x3800u32 } else if sz <= 0x4000u32 { 0x4000u32 } else if sz <= 0x5000u32 { 0x5000u32 } else { 0x6000u32 }
+                        }
+                    } else {
+                        if sz <= 0xA000u32 {
+                            if sz <= 0x6800u32 { 0x6800u32 } else if sz <= 0x7000u32 { 0x7000u32 } else if sz <= 0x8000u32 { 0x8000u32 } else { 0xA000u32 }
+                        } else {
+                            if sz <= 0xC000u32 { 0xC000u32 } else if sz <= 0xD000u32 { 0xD000u32 } else if sz <= 0xE000u32 { 0xE000u32 } else { 0x10000u32 }
+                        }
+                    }
+                }
+            sink = sink.wrapping_add(p.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_tiled_pitch_sweep", "blood_bridge", iters, dt, 4u64, da, "5-step binary tiled pitch"))
+    }
+
+    if should_run("bridge_spu_shufb_16b", filter) {
+        let a16: [u8; 16] = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8]
+        let b16: [u8; 16] = [16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8]
+        let pat16: [u8; 16] = [0u8,0x1Fu8,0x80u8,0xC0u8,0xE0u8,15u8,16u8,0xBFu8,0xDFu8,0xFFu8,1u8,2u8,17u8,18u8,3u8,19u8]
+        let out16: [u8; 16] = [0u8; 16]
+        let iters = 200000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            pat16[0] = std.u8.black_box((k & 0x1Fu64).to_u8())
+            let av = std.simd.u8x16.load_slice(a16, 0u64)
+            let bv = std.simd.u8x16.load_slice(b16, 0u64)
+            let cv = std.simd.u8x16.load_slice(pat16, 0u64)
+            let idx_v = cv & std.simd.u8x16.splat(0x0Fu8)
+            let from_a = std.simd.u8x16.swizzle(av, idx_v)
+            let from_b = std.simd.u8x16.swizzle(bv, idx_v)
+            let pick_b = (cv & std.simd.u8x16.splat(0x10u8)) != std.simd.u8x16.splat(0u8)
+            let picked = std.simd.u8x16.select(pick_b, from_b, from_a)
+            let r1 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0x80u8, 0xBFu8), std.simd.u8x16.splat(0x00u8), picked)
+            let r2 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0xC0u8, 0xDFu8), std.simd.u8x16.splat(0xFFu8), r1)
+            let r3 = std.simd.u8x16.select(std.simd.u8x16.in_range(cv, 0xE0u8, 0xFFu8), std.simd.u8x16.splat(0x80u8), r2)
+            std.simd.u8x16.store_slice(r3, mut out16, 0u64)
+            sink = sink.wrapping_add(out16[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_shufb_16b", "blood_bridge", iters, dt, 64u64, da, "direct u8x16 SIMD shufb"))
+    }
+
+    if should_run("bridge_compute_ps3_nid", filter) {
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            sink = sink.wrapping_add(ps3_core.compute_ps3_nid("sys_initialize_tls").to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_compute_ps3_nid", "blood_bridge", iters, dt, 18u64, da, "ps3_core SHA-1 NID baseline"))
+    }
+
+    if should_run("bridge_sha1_hash_64b", filter) {
+        let data64: [u8; 64] = [0u8; 64]
+        for i in 0u64..64u64 { data64[i] = i.to_u8() }
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            data64[0] = (k & 0xFFu64).to_u8()
+            let d = ps3_core.sha1_digest(data64)
+            sink = sink.wrapping_add(d[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_sha1_hash_64b", "blood_bridge", iters, dt, 64u64, da, "ps3_core 64B SHA-1 baseline"))
+    }
+
+    if should_run("bridge_rsx_tex_decode_64x64", filter) {
+        let w: u32 = 64u32
+        let h: u32 = 64u32
+        let nbytes = (w * h * 4u32).to_u64()
+        let src = Vec.with_capacity<u8>(nbytes)
+        let dst = Vec.with_capacity<u8>(nbytes)
+        for i in 0u64..nbytes { src.push((i & 0xFFu64).to_u8()); dst.push(0u8) }
+        let tl = ps3_rsx_core.rsx_texture_layout_pitched(0x85u32, w, h, 0u32)
+        let iters = 2000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            ps3_rsx_core.rsx_texture_decode(mut dst.items.slice_mut(0u64, nbytes), w * 4u32, src.view_of(), w, h, tl, false)
+            sink = sink.wrapping_add(dst[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_tex_decode_64x64", "blood_bridge", iters, dt, nbytes, da, "64x64 ARGB swizzled decode"))
+    }
+
     let _ = std.u64.black_box(sink)
 
     if save_path.len() > 0u64 {

@@ -587,9 +587,67 @@ pub fn native_skin_verts_4bone_simd(
     let off: u64 = 0u64
     if (nb & (nb - 1u64)) == 0u64 {
         let bmask = nb - 1u64
-        // Blended-matrix 256-bit f32x8 skinning: adjacent rows (r0,r1) and (r2,r3)
-        // of each 64B Mat4 form two contiguous 32B loads, enabling Zen 2 memory-folded
-        // vmulps/vfmadd231ps ymm with zero vinsertf128 and zero vpermps cross-lane stalls.
+        // Blended-matrix 256-bit f32x8 skinning with balanced FMA tree (depth 2 vs 4),
+        // split 128-bit balanced transform (zero vpermps/vblendps), and 2-vertex unroll
+        // (zero GPR spills on Zen 2).
+        while off + 8u64 <= total {
+            let p0 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(pos, off))
+            let w0a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(weights, off))
+            let i0 = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(indices, off))
+
+            let p1 = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(pos, off + 4u64))
+            let w1a = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(weights, off + 4u64))
+            let i1 = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(indices, off + 4u64))
+
+            let a0 = bones[i0[0].to_u64() & bmask]
+            let a1 = bones[i0[1].to_u64() & bmask]
+            let a2 = bones[i0[2].to_u64() & bmask]
+            let a3 = bones[i0[3].to_u64() & bmask]
+
+            let wa0 = std.simd.f32x8.splat(w0a[0])
+            let wa1 = std.simd.f32x8.splat(w0a[1])
+            let wa2 = std.simd.f32x8.splat(w0a[2])
+            let wa3 = std.simd.f32x8.splat(w0a[3])
+
+            let ma01 = std.simd.f32x8.fma(mat_pair_row(a1.r0, a1.r1), wa1, mat_pair_row(a0.r0, a0.r1) * wa0) +
+                       std.simd.f32x8.fma(mat_pair_row(a3.r0, a3.r1), wa3, mat_pair_row(a2.r0, a2.r1) * wa2)
+            let ma23 = std.simd.f32x8.fma(mat_pair_row(a1.r2, a1.r3), wa1, mat_pair_row(a0.r2, a0.r3) * wa0) +
+                       std.simd.f32x8.fma(mat_pair_row(a3.r2, a3.r3), wa3, mat_pair_row(a2.r2, a2.r3) * wa2)
+            let ma01s = std.simd.f32x8.to_array(ma01)
+            let ma23s = std.simd.f32x8.to_array(ma23)
+            let ar0 = std.simd.f32x4.from_array([ma01s[0], ma01s[1], ma01s[2], ma01s[3]])
+            let ar1 = std.simd.f32x4.from_array([ma01s[4], ma01s[5], ma01s[6], ma01s[7]])
+            let ar2 = std.simd.f32x4.from_array([ma23s[0], ma23s[1], ma23s[2], ma23s[3]])
+            let ar3 = std.simd.f32x4.from_array([ma23s[4], ma23s[5], ma23s[6], ma23s[7]])
+            let res0 = std.simd.f32x4.fma(ar0, std.simd.f32x4.splat(p0[0]), ar1 * std.simd.f32x4.splat(p0[1])) +
+                       std.simd.f32x4.fma(ar2, std.simd.f32x4.splat(p0[2]), ar3)
+            std.simd.f32x4.store_slice(res0, mut out_pos, off)
+
+            let b0 = bones[i1[0].to_u64() & bmask]
+            let b1 = bones[i1[1].to_u64() & bmask]
+            let b2 = bones[i1[2].to_u64() & bmask]
+            let b3 = bones[i1[3].to_u64() & bmask]
+
+            let wb0 = std.simd.f32x8.splat(w1a[0])
+            let wb1 = std.simd.f32x8.splat(w1a[1])
+            let wb2 = std.simd.f32x8.splat(w1a[2])
+            let wb3 = std.simd.f32x8.splat(w1a[3])
+
+            let mb01 = std.simd.f32x8.fma(mat_pair_row(b1.r0, b1.r1), wb1, mat_pair_row(b0.r0, b0.r1) * wb0) +
+                       std.simd.f32x8.fma(mat_pair_row(b3.r0, b3.r1), wb3, mat_pair_row(b2.r0, b2.r1) * wb2)
+            let mb23 = std.simd.f32x8.fma(mat_pair_row(b1.r2, b1.r3), wb1, mat_pair_row(b0.r2, b0.r3) * wb0) +
+                       std.simd.f32x8.fma(mat_pair_row(b3.r2, b3.r3), wb3, mat_pair_row(b2.r2, b2.r3) * wb2)
+            let mb01s = std.simd.f32x8.to_array(mb01)
+            let mb23s = std.simd.f32x8.to_array(mb23)
+            let br0 = std.simd.f32x4.from_array([mb01s[0], mb01s[1], mb01s[2], mb01s[3]])
+            let br1 = std.simd.f32x4.from_array([mb01s[4], mb01s[5], mb01s[6], mb01s[7]])
+            let br2 = std.simd.f32x4.from_array([mb23s[0], mb23s[1], mb23s[2], mb23s[3]])
+            let br3 = std.simd.f32x4.from_array([mb23s[4], mb23s[5], mb23s[6], mb23s[7]])
+            let res1 = std.simd.f32x4.fma(br0, std.simd.f32x4.splat(p1[0]), br1 * std.simd.f32x4.splat(p1[1])) +
+                       std.simd.f32x4.fma(br2, std.simd.f32x4.splat(p1[2]), br3)
+            std.simd.f32x4.store_slice(res1, mut out_pos, off + 4u64)
+            off += 8u64
+        }
         while off + 4u64 <= total {
             let p = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(pos, off))
             let w = std.simd.f32x4.to_array(std.simd.f32x4.load_slice(weights, off))
@@ -605,28 +663,19 @@ pub fn native_skin_verts_4bone_simd(
             let w2 = std.simd.f32x8.splat(w[2])
             let w3 = std.simd.f32x8.splat(w[3])
 
-            let m01 = std.simd.f32x8.fma(
-                mat_pair_row(b3.r0, b3.r1), w3,
-                std.simd.f32x8.fma(
-                    mat_pair_row(b2.r0, b2.r1), w2,
-                    std.simd.f32x8.fma(mat_pair_row(b1.r0, b1.r1), w1, mat_pair_row(b0.r0, b0.r1) * w0),
-                ),
-            )
-            let m23 = std.simd.f32x8.fma(
-                mat_pair_row(b3.r2, b3.r3), w3,
-                std.simd.f32x8.fma(
-                    mat_pair_row(b2.r2, b2.r3), w2,
-                    std.simd.f32x8.fma(mat_pair_row(b1.r2, b1.r3), w1, mat_pair_row(b0.r2, b0.r3) * w0),
-                ),
-            )
-            let pxy = std.simd.f32x8.from_array([p[0], p[0], p[0], p[0], p[1], p[1], p[1], p[1]])
-            let pz1 = std.simd.f32x8.from_array([p[2], p[2], p[2], p[2], 1.0f32, 1.0f32, 1.0f32, 1.0f32])
-            let sa = std.simd.f32x8.to_array(std.simd.f32x8.fma(m23, pz1, m01 * pxy))
-            std.simd.f32x4.store_slice(
-                std.simd.f32x4.from_array([sa[0] + sa[4], sa[1] + sa[5], sa[2] + sa[6], sa[3] + sa[7]]),
-                mut out_pos,
-                off,
-            )
+            let m01 = std.simd.f32x8.fma(mat_pair_row(b1.r0, b1.r1), w1, mat_pair_row(b0.r0, b0.r1) * w0) +
+                      std.simd.f32x8.fma(mat_pair_row(b3.r0, b3.r1), w3, mat_pair_row(b2.r0, b2.r1) * w2)
+            let m23 = std.simd.f32x8.fma(mat_pair_row(b1.r2, b1.r3), w1, mat_pair_row(b0.r2, b0.r3) * w0) +
+                      std.simd.f32x8.fma(mat_pair_row(b3.r2, b3.r3), w3, mat_pair_row(b2.r2, b2.r3) * w2)
+            let m01s = std.simd.f32x8.to_array(m01)
+            let m23s = std.simd.f32x8.to_array(m23)
+            let r0 = std.simd.f32x4.from_array([m01s[0], m01s[1], m01s[2], m01s[3]])
+            let r1 = std.simd.f32x4.from_array([m01s[4], m01s[5], m01s[6], m01s[7]])
+            let r2 = std.simd.f32x4.from_array([m23s[0], m23s[1], m23s[2], m23s[3]])
+            let r3 = std.simd.f32x4.from_array([m23s[4], m23s[5], m23s[6], m23s[7]])
+            let res = std.simd.f32x4.fma(r0, std.simd.f32x4.splat(p[0]), r1 * std.simd.f32x4.splat(p[1])) +
+                      std.simd.f32x4.fma(r2, std.simd.f32x4.splat(p[2]), r3)
+            std.simd.f32x4.store_slice(res, mut out_pos, off)
             off += 4u64
         }
         return

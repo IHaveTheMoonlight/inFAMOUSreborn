@@ -1377,7 +1377,7 @@ pub fn blood_spu_channel_is_mfc(ch: u32) -> i32 {
     if ch == 9u32 || ch == 12u32 || (ch >= 16u32 && ch <= 27u32) { 1i32 } else { 0i32 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_shufb_impl(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i32 {
     if a16.len() < 16u64 || b16.len() < 16u64 || pat16.len() < 16u64 || out16.len() < 16u64 {

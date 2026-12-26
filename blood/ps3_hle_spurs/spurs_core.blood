@@ -102,6 +102,7 @@ pub struct SpursRuntime {
     pub workload_ready_mask: u32
     pub eq_active_mask: u32
     pub ef_init_mask: u64
+    pub ef_line_mask: [u64; 64]
 }
 
 pub fn SpursRuntime.new() -> SpursRuntime {
@@ -167,6 +168,7 @@ pub fn SpursRuntime.new() -> SpursRuntime {
         workload_ready_mask: 0u32,
         eq_active_mask: 0u32,
         ef_init_mask: 0u64,
+        ef_line_mask: [0u64; 64],
     }
 }
 
@@ -185,13 +187,26 @@ priv fn find_inst(rt: SpursRuntime, ea: u32) -> i32 {
     -1i32
 }
 
+// Wave 36: 64-bucket line hash over the 128-byte guest flag line.
+// Lookups touch only slots sharing the guest cache line, O(1) instead of
+// scanning all 64 event-flag slots on every Set/Wait/Check call.
+@inline
+@overflow(wrap)
+priv fn ef_line_bucket(ea: u32) -> u64 {
+    let x = (ea >> 7u32)
+    x = x ^ (x >> 11u32)
+    x = x * 0x9E3779B1u32
+    x = x ^ (x >> 16u32)
+    x.to_u64() & 63u64
+}
+
 @inline
 @overflow(wrap)
 priv fn find_ef(rt: SpursRuntime, ea: u32) -> i32 {
-    let mask = rt.ef_init_mask
+    let mask = rt.ef_line_mask[ef_line_bucket(ea)]
     while mask != 0u64 {
         let idx = std.u64.trailing_zeros(mask)
-        if rt.event_flags[idx].ea == ea {
+        if rt.event_flags[idx].initialized && rt.event_flags[idx].ea == ea {
             return idx.to_i32()
         }
         mask = std.u64.clear_lowest(mask)
@@ -209,7 +224,7 @@ priv fn alloc_ef(mut rt: SpursRuntime, ea: u32) -> i32 {
     let free = rt.ef_init_mask ^ std.u64.MAX
     if free == 0u64 { return -1i32 }
     let idx = std.u64.trailing_zeros(free)
-    rt.ef_init_mask = rt.ef_init_mask | (1u64 << idx)
+    let bit = 1u64 << idx
     rt.event_flags[idx] = SpursEventFlagSlot {
         initialized: true,
         ea,
@@ -221,6 +236,9 @@ priv fn alloc_ef(mut rt: SpursRuntime, ea: u32) -> i32 {
         has_attached_queue: false,
         wake_count: 0u64,
     }
+    let bucket = ef_line_bucket(ea)
+    rt.ef_line_mask[bucket] = rt.ef_line_mask[bucket] | bit
+    rt.ef_init_mask = rt.ef_init_mask | bit
     idx.to_i32()
 }
 
@@ -757,10 +775,8 @@ pub fn spurs_workload_attribute_initialize(
     vm.write_u32(attr_ea + WKATTR_PM, pm_ea)
     vm.write_u32(attr_ea + WKATTR_SIZE, size_pm)
     vm.write_u64(attr_ea + WKATTR_DATA, data)
-    for i in 0u32..8u32 {
-        let p = if prio_ea != 0u32 { vm.read_u8(prio_ea + i) } else { 0u8 }
-        vm.write_u8(attr_ea + WKATTR_PRIORITY + i, p)
-    }
+    let prio_u64 = if prio_ea != 0u32 { vm.read_u64(prio_ea) } else { 0u64 }
+    vm.write_u64(attr_ea + WKATTR_PRIORITY, prio_u64)
     vm.write_u32(attr_ea + WKATTR_MIN_CONT, min_contention)
     vm.write_u32(attr_ea + WKATTR_MAX_CONT, max_contention)
     vm.write_u32(attr_ea + WKATTR_NAME_CLASS, 0u32)
@@ -812,10 +828,17 @@ pub fn SpursRuntime.add_workload(
     SpursRuntime.clear_workload_signal(mut vm, spurs_ea, wid)
 
     let prio: [u8; 8] = [0u8; 8]
+    let prio_u64: u64 = 0u64
     if prio_ea != 0u32 {
-        for b in 0u64..8u64 {
-            prio[b] = vm.read_u8(prio_ea + b.to_u32())
-        }
+        prio_u64 = vm.read_u64(prio_ea)
+        prio[0] = (prio_u64 >> 56u64).to_u8()
+        prio[1] = (prio_u64 >> 48u64).to_u8()
+        prio[2] = (prio_u64 >> 40u64).to_u8()
+        prio[3] = (prio_u64 >> 32u64).to_u8()
+        prio[4] = (prio_u64 >> 24u64).to_u8()
+        prio[5] = (prio_u64 >> 16u64).to_u8()
+        prio[6] = (prio_u64 >> 8u64).to_u8()
+        prio[7] = prio_u64.to_u8()
     }
     let min_c = if min_contention > 0u32 { min_contention } else { 1u32 }
     let max_c = if max_contention > 0u32 { max_contention } else { 1u32 }
@@ -846,9 +869,7 @@ pub fn SpursRuntime.add_workload(
     vm.write_u64(info + 0x08u32, data)
     vm.write_u32(info + 0x10u32, size_pm)
     vm.write_u32(info + 0x14u32, wid << 24u32)
-    for b in 0u32..8u32 {
-        vm.write_u8(info + 0x18u32 + b, prio[b.to_u64()])
-    }
+    vm.write_u64(info + 0x18u32, prio_u64)
     vm.write_u8(spurs_ea + SPURS_WKL_MINCONT + wid, min_c.to_u8())
     vm.write_u8(spurs_ea + SPURS_WKL_MAXCONT + wid, max_c.to_u8())
     set_wkl_enabled_bit(mut vm, spurs_ea, wid, true)
@@ -1014,11 +1035,16 @@ pub fn SpursRuntime.set_priorities(
     let i = wid.to_u64()
     if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_SRCH }
     let info = spurs_ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ
-    for b in 0u64..8u64 {
-        let p = vm.read_u8(prio_ea + b.to_u32())
-        rt.workloads[i].priority[b] = p
-        vm.write_u8(info + 0x18u32 + b.to_u32(), p)
-    }
+    let prio_u64 = vm.read_u64(prio_ea)
+    rt.workloads[i].priority[0] = (prio_u64 >> 56u64).to_u8()
+    rt.workloads[i].priority[1] = (prio_u64 >> 48u64).to_u8()
+    rt.workloads[i].priority[2] = (prio_u64 >> 40u64).to_u8()
+    rt.workloads[i].priority[3] = (prio_u64 >> 32u64).to_u8()
+    rt.workloads[i].priority[4] = (prio_u64 >> 24u64).to_u8()
+    rt.workloads[i].priority[5] = (prio_u64 >> 16u64).to_u8()
+    rt.workloads[i].priority[6] = (prio_u64 >> 8u64).to_u8()
+    rt.workloads[i].priority[7] = prio_u64.to_u8()
+    vm.write_u64(info + 0x18u32, prio_u64)
     ps3_core.CELL_OK
 }
 
@@ -1035,13 +1061,19 @@ pub fn SpursRuntime.get_workload_info(
     let i = wid.to_u64()
     if !rt.workloads[i].in_use { return CELL_SPURS_CORE_ERROR_INVAL }
 
-    for o in 0u32..12u32 {
-        vm.write_u32(info_ea + o * 4u32, 0u32)
-    }
     vm.write_u64(info_ea + 0x00u32, rt.workloads[i].data)
-    for b in 0u64..8u64 {
-        vm.write_u8(info_ea + 0x08u32 + b.to_u32(), rt.workloads[i].priority[b])
-    }
+    let pr = rt.workloads[i].priority
+    let pr_u64 = (pr[0].to_u64() << 56u64)
+        | (pr[1].to_u64() << 48u64)
+        | (pr[2].to_u64() << 40u64)
+        | (pr[3].to_u64() << 32u64)
+        | (pr[4].to_u64() << 24u64)
+        | (pr[5].to_u64() << 16u64)
+        | (pr[6].to_u64() << 8u64)
+        | pr[7].to_u64()
+    vm.write_u64(info_ea + 0x08u32, pr_u64)
+    vm.write_u64(info_ea + 0x20u32, 0u64)
+    vm.write_u64(info_ea + 0x28u32, 0u64)
     vm.write_u32(info_ea + 0x10u32, rt.workloads[i].pm_ea)
     vm.write_u32(info_ea + 0x14u32, rt.workloads[i].size_pm)
     vm.write_u32(info_ea + 0x18u32, rt.workloads[i].name_class_ea)
@@ -1323,14 +1355,17 @@ pub fn SpursRuntime.event_flag_set(
     if pending_recv != 0u16 {
         let taskset_ea = vm.read_u64(flag_ea + EF_ADDR).to_u32()
         let wake_scan = pending_recv.to_u32() << 16u32
+        let woken: u64 = 0u64
         while wake_scan != 0u32 {
             let su = std.u32.leading_zeros(wake_scan)
             wake_scan = wake_scan ^ (0x80000000u32 >> su)
             let task_id = vm.read_u8(flag_ea + EF_WAITING_TASK_ID + su).to_u32()
             let rel = vm.read_u16(flag_ea + EF_PENDING_RECV_EVT + su * 2u32)
             rt.woken_tasks.push(WokenTask { taskset_ea, task_id, flag_ea, bits: rel })
-            rt.event_flags[slot.to_u64()].wake_count = rt.event_flags[slot.to_u64()].wake_count + 1u64
+            woken = woken + 1u64
         }
+        let si = slot.to_u64()
+        rt.event_flags[si].wake_count = rt.event_flags[si].wake_count + woken
     }
 
     let idx = slot.to_u64()

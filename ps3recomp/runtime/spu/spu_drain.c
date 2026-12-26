@@ -18,21 +18,21 @@
  * (RtlUnwindEx over every host frame in between); nothing there needs unwinding (same reasoning as the
  * halt pad, spu_channels.c). Uses spu_fj_set/spu_fj_jump instead. Mode is fixed per armed frame. */
 extern int spu_fastjmp_ok(void);
+#if SPU_HAVE_FASTJMP
 static int s_fast_irqjmp = -1;
 static int spu_fast_irqjmp(void)
 {
-    int v = s_fast_irqjmp;
+    int v = __atomic_load_n(&s_fast_irqjmp, __ATOMIC_RELAXED);
     if (v >= 0) return v;
-    v = 0;
-#if SPU_HAVE_FASTJMP
-    { const char* e = getenv("SPU_FAST_IRQJMP"); v = (e && *e == '0') ? 0 : 1; }
+    const char* e = getenv("SPU_FAST_IRQJMP");
+    v = (e && *e == '0') ? 0 : 1;
     if (v && !spu_fastjmp_ok()) v = 0;
-#endif
     fprintf(stderr, "[spu] v157 fast irq-frame jump (no SEH unwind per deep iret): %s (SPU_FAST_IRQJMP=0 off)\n",
             v ? "ON" : "off");
-    s_fast_irqjmp = v;
+    __atomic_store_n(&s_fast_irqjmp, v, __ATOMIC_RELAXED);
     return v;
 }
+#endif
 
 /* See spu_context.h `irq_frame`. */
 typedef struct spu_irq_frame {
@@ -342,44 +342,41 @@ void spu_irq_regs_forget(spu_context* ctx)
 
 int spu_irq_regs_maybe_restore(spu_context* ctx)
 {
-    {
-        if (ctx->irq_saved) {
-            if ((ctx->pc & SPU_LS_MASK) == (ctx->irq_resume_pc & SPU_LS_MASK) &&
-                ctx->int_enable) {
-                memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
-                ctx->irq_saved = 0;
-                /* The iret completed below the frame that took the interrupt:
-                 * abandon the handler's host frames and resume there. */
-                spu_irq_frame* f = spu_irq_frame_live_head(ctx);
-                if (f && ctx->host_depth <= f->depth)
-                    ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
-                if (f && ctx->host_depth > f->depth) {
-                    { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-                      static int _n = 0;
-                      if (s_it && (_n < 200 && _n++ < 200))
-                          fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
-                                  ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
+    if (__builtin_expect(!ctx->irq_saved, 1))
+        return 0;
+    if ((ctx->pc & SPU_LS_MASK) == (ctx->irq_resume_pc & SPU_LS_MASK) &&
+        ctx->int_enable) {
+        memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
+        ctx->irq_saved = 0;
+        /* The iret completed below the frame that took the interrupt:
+         * abandon the handler's host frames and resume there. */
+        spu_irq_frame* f = spu_irq_frame_live_head(ctx);
+        if (f && ctx->host_depth <= f->depth)
+            ctx->irq_frame = f->prev;      /* returned to its loop the ordinary way */
+        if (f && ctx->host_depth > f->depth) {
+            { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
+              static int _n = 0;
+              if (s_it && (_n < 200 && _n++ < 200))
+                  fprintf(stderr, "[irq] IRET at depth %u unwinds to taking frame depth %u (srr0=0x%05X)\n",
+                          ctx->host_depth, f->depth, ctx->pc & SPU_LS_MASK); }
 #if SPU_HAVE_FASTJMP
-                    if (f->fast) spu_fj_jump(&f->fj, 1);   /* v157 */
+            if (f->fast) spu_fj_jump(&f->fj, 1);   /* v157 */
 #endif
-                    longjmp(f->env, 1);
-                }
-                if (!f && ctx->host_depth > 0) {
-                    /* Taken by the top-level driver loop (depth 0), which
-                     * keeps no frame: the driver's own restart re-enters at
-                     * srr0 with the host stack empty, which is that frame. */
-                    { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
-                      static int _n = 0;
-                      if (s_it && (_n < 200 && _n++ < 200))
-                          fprintf(stderr, "[irq] IRET at depth %u unwinds to the driver (srr0=0x%05X)\n",
-                                  ctx->host_depth, ctx->pc & SPU_LS_MASK); }
-                    extern void spu_restart_dispatch(spu_context*);
-                    spu_restart_dispatch(ctx);
-                }
-                return 1;
-            }
-            return 0;
+            longjmp(f->env, 1);
         }
+        if (!f && ctx->host_depth > 0) {
+            /* Taken by the top-level driver loop (depth 0), which
+             * keeps no frame: the driver's own restart re-enters at
+             * srr0 with the host stack empty, which is that frame. */
+            { static int s_it = -1; if (s_it < 0) s_it = getenv("SPU_IRQTRACE") ? 1 : 0;
+              static int _n = 0;
+              if (s_it && (_n < 200 && _n++ < 200))
+                  fprintf(stderr, "[irq] IRET at depth %u unwinds to the driver (srr0=0x%05X)\n",
+                          ctx->host_depth, ctx->pc & SPU_LS_MASK); }
+            extern void spu_restart_dispatch(spu_context*);
+            spu_restart_dispatch(ctx);
+        }
+        return 1;
     }
     return 0;
 }
@@ -518,8 +515,8 @@ static __attribute__((noinline)) int spu_drain_fastret_init(void)
     const char* e = getenv("SPU_DRAIN_FASTRET");
     int on = (e && *e == '0') ? 0 : 1;
     fprintf(stderr, "[spu] v156 drain fast return: %s (SPU_DRAIN_FASTRET=0 off)\n", on ? "ON" : "off");
-    s_drain_fastret = on;
-    g_spu_drain_fastret_pub = on;   /* v176 */
+    __atomic_store_n(&s_drain_fastret, on, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_spu_drain_fastret_pub, on, __ATOMIC_RELAXED);   /* v176 */
     return on;
 }
 static __attribute__((noinline)) void spu_drain_call_slow(spu_context* ctx, uint32_t ret_pc, void (*fn)(spu_context*))
@@ -636,16 +633,20 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
     spu_depth_guard_fast(ctx);
     const uint32_t ret_pc = return_pc & SPU_LS_MASK;
     void (*fn)(spu_context*) = g_spu_trampoline_fn;
-    if (__builtin_expect(!fn && ((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0 &&
-                         (s_drain_fastret > 0 || (s_drain_fastret < 0 && spu_drain_fastret_init())), 1)) {
-        ctx->drain_ret_pc = 0;
-        return;
-    }
-    /* Fast exit when SPU_RET returned at depth 0 straight to return_pc (0-frame leaf). */
-    if (__builtin_expect(fn == spu_indirect_branch && ((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0, 0)) {
-        g_spu_trampoline_fn = 0;
-        ctx->drain_ret_pc = 0;
-        return;
+    if (__builtin_expect(((ctx->pc ^ ret_pc) & SPU_LS_MASK) == 0u, 1)) {
+        if (__builtin_expect(!fn, 1)) {
+            int fr = __atomic_load_n(&s_drain_fastret, __ATOMIC_RELAXED);
+            if (__builtin_expect(fr < 0, 0)) fr = spu_drain_fastret_init();
+            if (__builtin_expect(fr > 0, 1)) {
+                ctx->drain_ret_pc = 0;
+                return;
+            }
+        } else if (__builtin_expect(fn == spu_indirect_branch, 1)) {
+            /* Fast exit when SPU_RET returned at depth 0 straight to return_pc (0-frame leaf). */
+            g_spu_trampoline_fn = 0;
+            ctx->drain_ret_pc = 0;
+            return;
+        }
     }
     spu_drain_call_slow(ctx, ret_pc, fn);
 }

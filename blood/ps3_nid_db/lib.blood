@@ -114,21 +114,37 @@ pub fn compute_nid_ex(name: str, suffix: [u8]) -> u32 {
     d[0].to_u32() | (d[1].to_u32() << 8u32) | (d[2].to_u32() << 16u32) | (d[3].to_u32() << 24u32)
 }
 
+priv const HEX_UPPER_LUT: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
 /// Format a 32-bit NID as uppercase hex with `0x` prefix (e.g. `"0x15BAE46B"`).
+@overflow(wrap)
 pub fn format_nid_hex(nid: u32) -> str {
     let b = std.bytes.Bytes.with_capacity(10u64)
-    b.push_str("0x")
-    b.push_hex(nid.to_u64(), 8u64, std.enc.Case.Upper)
-    (try b.to_str()).ok() ?? "0x00000000"
+    b.push_byte(48u8) // '0'
+    b.push_byte(120u8) // 'x'
+    b.push_byte(HEX_UPPER_LUT[((nid >> 28u32) & 0xFu32).to_u64()])
+    b.push_byte(HEX_UPPER_LUT[((nid >> 24u32) & 0xFu32).to_u64()])
+    b.push_byte(HEX_UPPER_LUT[((nid >> 20u32) & 0xFu32).to_u64()])
+    b.push_byte(HEX_UPPER_LUT[((nid >> 16u32) & 0xFu32).to_u64()])
+    b.push_byte(HEX_UPPER_LUT[((nid >> 12u32) & 0xFu32).to_u64()])
+    b.push_byte(HEX_UPPER_LUT[((nid >> 8u32) & 0xFu32).to_u64()])
+    b.push_byte(HEX_UPPER_LUT[((nid >> 4u32) & 0xFu32).to_u64()])
+    b.push_byte(HEX_UPPER_LUT[(nid & 0xFu32).to_u64()])
+    std.bytes.Bytes.into_str(move b) ?? "0x00000000"
 }
 
 /// Build the composite `"module::name"` lookup key.
+@inline
 priv fn make_mod_name_key(module: str, name: str) -> str {
     let b = std.bytes.Bytes.with_capacity(module.len() + 2u64 + name.len())
     b.push_str(module)
-    b.push_str("::")
+    b.push_byte(58u8)
+    b.push_byte(58u8)
     b.push_str(name)
-    (try b.to_str()).ok() ?? ""
+    std.bytes.Bytes.into_str(move b) ?? ""
 }
 
 /// In-memory PS3 NID database supporting O(1) lookup by NID, name, or (module, name).
@@ -140,6 +156,7 @@ pub struct NidDatabase {
     pub by_module: Map<str, Vec<u64>>
     pub module_names: Vec<str>
     pub module_seen: Set<str>
+    pub has_builtin_prefix: bool
 }
 
 /// Create an empty NID database.
@@ -152,12 +169,22 @@ pub fn NidDatabase.new() -> NidDatabase {
         by_module: Map.new<str, Vec<u64>>(),
         module_names: [],
         module_seen: Set.new<str>(),
+        has_builtin_prefix: false,
     }
 }
 
 /// Create the complete built-in PS3 firmware NID database (all modules + inFamous imports).
 pub fn NidDatabase.builtin() -> NidDatabase {
-    let db = NidDatabase.new()
+    let db = NidDatabase {
+        entries: Vec.with_capacity<NidEntry>(BUILTIN_NID_COUNT),
+        by_nid: Map.new<u32, u64>(),
+        by_name: Map.new<str, u64>(),
+        by_mod_name: Map.new<str, u64>(),
+        by_module: Map.new<str, Vec<u64>>(),
+        module_names: Vec.with_capacity<str>(96u64),
+        module_seen: Set.new<str>(),
+        has_builtin_prefix: true,
+    }
     populate_system_modules(mut db)
     populate_gfx_fs_io_spurs_modules(mut db)
     populate_codec_font_net_modules(mut db)
@@ -204,7 +231,16 @@ pub fn NidDatabase.module_count(db: NidDatabase) -> u64 {
 }
 
 /// Borrow an entry by its 32-bit NID.
+@inline
 pub fn NidDatabase.lookup_nid(db: NidDatabase, nid: u32) -> Option<view NidEntry> {
+    if db.has_builtin_prefix {
+        if builtin_nid_index(nid) is .Some(idx) {
+            return db.entries.get_view(idx)
+        }
+        if db.entries.len() == BUILTIN_NID_COUNT {
+            return .None
+        }
+    }
     if db.by_nid.get_view(nid) is .Some(idx_v) {
         let idx = idx_v
         return db.entries.get_view(idx)
@@ -223,8 +259,15 @@ pub fn NidDatabase.lookup_name(db: NidDatabase, name: str) -> Option<u32> {
     .None
 }
 
-/// Borrow an entry by exact `(module, name)` pair.
+/// Borrow an entry by exact `(module, name)` pair (zero-alloc fast path via `by_name`).
 pub fn NidDatabase.lookup_mod_name(db: NidDatabase, module: str, name: str) -> Option<view NidEntry> {
+    if db.by_name.get_view_str(name) is .Some(idx_v) {
+        if db.entries.get_view(idx_v) is .Some(e) {
+            if e.module == module {
+                return .Some(e)
+            }
+        }
+    }
     let key = make_mod_name_key(module, name)
     if db.by_mod_name.get_view_str(key) is .Some(idx_v) {
         let idx = idx_v
@@ -342,6 +385,40 @@ pub fn NidDatabase.format_summary(db: NidDatabase) -> str {
 /// Fast-path insertion helper used by generated `populate_*` data modules.
 priv fn db_add_pair(mut db: NidDatabase, module: str, nid: u32, name: str) {
     let _ = db.add_with_nid(module, name, nid)
+}
+
+/// Fast-path builtin module helpers: compute category and register module once,
+/// skip duplicate checks (proven unique across all 1,723 builtin entries),
+/// and accumulate module indices locally before a single Map insert.
+@inline
+priv fn db_begin_mod(mut db: NidDatabase, module: str, cap: u64) -> Vec<u64> {
+    let mod_s = module.clone()
+    db.module_seen.insert(mod_s.clone())
+    db.module_names.push(mod_s)
+    Vec.with_capacity<u64>(cap)
+}
+
+@inline
+priv fn db_add_pair_fast(
+    mut db: NidDatabase,
+    module: str,
+    cat: ModuleCategory,
+    nid: u32,
+    name: str,
+    mod_name_key: str,
+    mut mod_idxs: Vec<u64>,
+) {
+    let idx = db.entries.len()
+    db.entries.push(NidEntry { nid, module: module.clone(), name: name.clone(), category: cat })
+    db.by_nid.insert(nid, idx)
+    db.by_name.insert(name.clone(), idx)
+    db.by_mod_name.insert(mod_name_key.clone(), idx)
+    mod_idxs.push(idx)
+}
+
+@inline
+priv fn db_end_mod(mut db: NidDatabase, module: str, move mod_idxs: Vec<u64>) {
+    db.by_module.insert(module.clone(), move mod_idxs)
 }
 
 /// Exact sorted list of all 194 unique firmware NIDs imported by inFamous (Europe)

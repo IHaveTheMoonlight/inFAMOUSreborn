@@ -31,30 +31,82 @@ sys_fs_fd_info  g_sys_fs_fds[SYS_FS_FD_MAX];
 sys_fs_dir_info g_sys_fs_dirs[SYS_FS_DIR_MAX];
 char            g_sys_fs_root[512] = ".";
 
-static void write_be32(uint32_t addr, uint32_t val)
-{
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  define FS_LIKELY(x)   (x)
+#  define FS_UNLIKELY(x) (x)
+#  define FS_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
+#  define FS_BSWAP64(x)  _byteswap_uint64((unsigned long long)(x))
+#  define FS_LOAD_RLX32(p)     (*(const volatile int32_t*)(p))
+#  define FS_STORE_RLX32(p, v) (*(volatile int32_t*)(p) = (int32_t)(v))
+static __forceinline int32_t fs_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
+static __forceinline void fs_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
+static __forceinline int fs_cas32(volatile int32_t* p, int32_t exp, int32_t des) {
+    return InterlockedCompareExchange((volatile LONG*)p, (LONG)des, (LONG)exp) == (LONG)exp;
+}
+#  define FS_LOAD_ACQ32(p)     fs_load_acq32((const volatile int32_t*)(p))
+#  define FS_STORE_REL32(p, v) fs_store_rel32((volatile int32_t*)(p), (int32_t)(v))
+#  define FS_CAS32(p, e, d)    fs_cas32((volatile int32_t*)(p), (e), (d))
+#  define FS_FADD_I32(p, v)    ((int32_t)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
+#else
+#  define FS_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define FS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define FS_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
+#  define FS_BSWAP64(x)  __builtin_bswap64((uint64_t)(x))
+#  define FS_LOAD_RLX32(p)     __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define FS_STORE_RLX32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define FS_LOAD_ACQ32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define FS_STORE_REL32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+static inline int fs_cas32(int* p, int exp, int des) {
+    return __atomic_compare_exchange_n(p, &exp, des, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#  define FS_CAS32(p, e, d)    fs_cas32((p), (e), (d))
+#  define FS_FADD_I32(p, v)    __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
 #endif
-    *p = val;
+
+static int s_fd_alloc_hint  = 0;
+static int s_dir_alloc_hint = 0;
+
+static inline int fs_env_cached(int* cache, const char* name)
+{
+    int v = FS_LOAD_RLX32(cache);
+    if (FS_UNLIKELY(v < 0)) {
+        v = getenv(name) ? 1 : 0;
+        FS_STORE_RLX32(cache, v);
+    }
+    return v;
 }
 
-static void write_be64(uint32_t addr, uint64_t val)
+static inline void fs_join_path(char* out, size_t cap, const char* a, const char* b)
 {
-    uint64_t* p = (uint64_t*)vm_to_host(addr);
+    if (cap == 0) return;
+    size_t la = strlen(a);
+    if (la >= cap - 1) la = cap - 1;
+    memcpy(out, a, la);
+    if (la < cap - 1) {
+        out[la++] = '/';
+        size_t lb = strlen(b);
+        if (lb > cap - 1 - la) lb = cap - 1 - la;
+        memcpy(out + la, b, lb);
+        la += lb;
+    }
+    out[la] = '\0';
+}
+
+static inline void write_be32(uint32_t addr, uint32_t val)
+{
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 56) & 0xFFULL) |
-          ((val >> 40) & 0xFF00ULL) |
-          ((val >> 24) & 0xFF0000ULL) |
-          ((val >>  8) & 0xFF000000ULL) |
-          ((val <<  8) & 0xFF00000000ULL) |
-          ((val << 24) & 0xFF0000000000ULL) |
-          ((val << 40) & 0xFF000000000000ULL) |
-          ((val << 56) & 0xFF00000000000000ULL);
+    val = FS_BSWAP32(val);
 #endif
-    *p = val;
+    memcpy(vm_to_host(addr), &val, 4);
+}
+
+static inline void write_be64(uint32_t addr, uint64_t val)
+{
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    val = FS_BSWAP64(val);
+#endif
+    memcpy(vm_to_host(addr), &val, 8);
 }
 
 /* ---------------------------------------------------------------------------
@@ -122,144 +174,129 @@ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
     snprintf(path, cap, "%s", alt);
 }
 
-void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
+static void sys_fs_translate_path_internal(const char* ps3_path, char* host_path,
+                                           int host_path_size, struct stat* out_st, int* out_exists)
 {
+    if (out_exists) *out_exists = 0;
+
     /* Lazily adopt PS3_VFS_ROOT if the root is still the default ".", so this
      * sys_fs layer points at the same place as the cellFs layer (ppu_vfs_root). */
-    if (g_sys_fs_root[0] == '.' && g_sys_fs_root[1] == '\0') {
-        const char* env = getenv("PS3_VFS_ROOT");
-        if (env && *env) { strncpy(g_sys_fs_root, env, sizeof(g_sys_fs_root) - 1); g_sys_fs_root[sizeof(g_sys_fs_root)-1] = 0; }
-    }
-
-    /* /dev_hdd0 overlays the installed game-update dir (patchN.farc live there
-     * for a disc title patched to e.g. v1.30) -- mirror ppu_fs.cpp host_path.
-     * PS3_HDD0_ROOT = host dir that /dev_hdd0 maps into (contains game/<title>/). */
-    {
-        static const char* hdd0_root = NULL; static int hdd0_init = 0;
-        if (!hdd0_init) { hdd0_root = getenv("PS3_HDD0_ROOT"); hdd0_init = 1; }
-        if (hdd0_root && strncmp(ps3_path, "/dev_hdd0/", 10) == 0) {
-            snprintf(host_path, (size_t)host_path_size, "%s/%s", hdd0_root, ps3_path + 10);
-            fs_normalize_sep(host_path);
-            return;
+    if (FS_UNLIKELY(g_sys_fs_root[0] == '.' && g_sys_fs_root[1] == '\0')) {
+        static int s_root_checked = 0;
+        if (!FS_LOAD_RLX32(&s_root_checked)) {
+            const char* env = getenv("PS3_VFS_ROOT");
+            if (env && *env) {
+                strncpy(g_sys_fs_root, env, sizeof(g_sys_fs_root) - 1);
+                g_sys_fs_root[sizeof(g_sys_fs_root) - 1] = 0;
+            }
+            FS_STORE_RLX32(&s_root_checked, 1);
         }
     }
 
-    /* /dev_flash is FIRMWARE, not game data. ppu_fs.cpp serves it from a real
-     * dev_flash tree ($PS3_DEV_FLASH); this layer was missing the same branch, so
-     * a firmware path opened through the raw syscall resolved to <root>/... and
-     * missed. ps1_netemu loads its PS1 BIOS as /dev_flash/ps1emu/ps1_rom.bin and
-     * refuses to boot without it. Keep both halves of the split filesystem agreed. */
-    {
-        static const char* fw = NULL; static int fw_init = 0;
-        if (!fw_init) { fw = getenv("PS3_DEV_FLASH"); fw_init = 1; }
-        if (fw && *fw && strncmp(ps3_path, "/dev_flash/", 11) == 0) {
-            snprintf(host_path, (size_t)host_path_size, "%s/%s", fw, ps3_path + 11);
-            fs_normalize_sep(host_path);
-            return;
-        }
+    /* Cached env roots (thread-safe publish via init state flag). */
+    static const char* hdd0_root = NULL; static int hdd0_init = 0;
+    if (FS_UNLIKELY(!FS_LOAD_ACQ32(&hdd0_init))) {
+        hdd0_root = getenv("PS3_HDD0_ROOT");
+        FS_STORE_REL32(&hdd0_init, 1);
+    }
+    if (FS_UNLIKELY(hdd0_root && strncmp(ps3_path, "/dev_hdd0/", 10) == 0)) {
+        fs_join_path(host_path, (size_t)host_path_size, hdd0_root, ps3_path + 10);
+        fs_normalize_sep(host_path);
+        if (out_st && out_exists) *out_exists = (stat(host_path, out_st) == 0);
+        return;
     }
 
-    /* Strip a known mount prefix so this sys_fs layer resolves to the SAME host
-     * tree as the cellFs layer (ppu_fs.cpp host_path). Previously /dev_bdvd/X
-     * mapped to <root>/dev_bdvd/X -- a directory that doesn't exist -- so a title
-     * that opens disc content through the raw sys_fs path (LBP's Bink videos,
-     * e.g. gamedata/videos/localisation_test.bik) failed even though the file is
-     * present, stalling the loader waiting on the resource. /app_home/ is the
-     * game's install dir (== the USRDIR root); the title also opens it in
-     * non-leading spellings ("app_home/...", "e:/app_home/..."). */
-    static const char* const mounts[] = {
-        "/dev_bdvd/", "/app_home/", "/dev_hdd0/", "/dev_hdd1/",
-        "/dev_flash/", "/host_root/", "/dev_usb000/", "/dev_usb/"
+    static const char* fw = NULL; static int fw_init = 0;
+    if (FS_UNLIKELY(!FS_LOAD_ACQ32(&fw_init))) {
+        fw = getenv("PS3_DEV_FLASH");
+        FS_STORE_REL32(&fw_init, 1);
+    }
+    if (FS_UNLIKELY(fw && *fw && strncmp(ps3_path, "/dev_flash/", 11) == 0)) {
+        fs_join_path(host_path, (size_t)host_path_size, fw, ps3_path + 11);
+        fs_normalize_sep(host_path);
+        if (out_st && out_exists) *out_exists = (stat(host_path, out_st) == 0);
+        return;
+    }
+
+    static const struct { const char* pfx; size_t len; } mounts[] = {
+        { "/dev_bdvd/",   10 }, { "/app_home/",   10 }, { "/dev_hdd0/",   10 }, { "/dev_hdd1/", 10 },
+        { "/dev_flash/",  11 }, { "/host_root/",  11 }, { "/dev_usb000/", 12 }, { "/dev_usb/",   9 }
     };
     const char* rel = ps3_path;
-    /* flОw first: map anything from a "USRDIR/" component onward to <root>/USRDIR/...
-     * directly, bypassing the full /dev_hdd0/game/<ID>/USRDIR install tree (which we
-     * normally provide via a filesystem junction) -- concurrent opens THROUGH a
-     * Windows junction intermittently fail (the nondeterministic Cg shader "could
-     * not be read" abort). The real assets live under <root>/USRDIR. flОw's failing
-     * paths carry "USRDIR/"; LBP's raw-sys_fs disc paths (/dev_bdvd Bink videos) do
-     * not, so they fall through to sagemono's mount-prefix stripping below. */
     const char* usrp = strstr(ps3_path, "USRDIR/");
     if (usrp) {
-        /* PS3_USRDIR_BASE: a title installed as a full /dev_hdd0/game/<ID> tree
-         * keeps its USRDIR there, not at the vfs root, so the flattening above
-         * sends it to a directory that does not exist. ps1_netemu writes its
-         * settings with a bare "/USRDIR/CONFIG" and read them back the same way;
-         * both missed, and it printed "save config file: /USRDIR/CONFIG" /
-         * "failed" on every boot. Opt-in so flattened trees keep the old path. */
-        const char* ub = getenv("PS3_USRDIR_BASE");
-        if (ub && *ub) {
-            snprintf(host_path, (size_t)host_path_size, "%s/%s", ub, usrp);
+        static const char* ub = NULL; static int ub_init = 0;
+        if (FS_UNLIKELY(!FS_LOAD_ACQ32(&ub_init))) {
+            ub = getenv("PS3_USRDIR_BASE");
+            FS_STORE_REL32(&ub_init, 1);
+        }
+        if (FS_UNLIKELY(ub && *ub)) {
+            fs_join_path(host_path, (size_t)host_path_size, ub, usrp);
             fs_normalize_sep(host_path);
+            if (out_st && out_exists) *out_exists = (stat(host_path, out_st) == 0);
             return;
         }
-        rel = usrp;                        /* "USRDIR/..." */
-    } else {
-        /* Otherwise strip a known mount prefix so this sys_fs layer resolves to the
-         * SAME host tree as the cellFs layer (ppu_fs.cpp). /dev_bdvd/X previously
-         * mapped to <root>/dev_bdvd/X -- a dir that doesn't exist -- stalling titles
-         * that open disc content through raw sys_fs. */
+        rel = usrp;
+    } else if (ps3_path[0] == '/') {
         int matched = 0;
         for (size_t i = 0; i < sizeof(mounts) / sizeof(mounts[0]); i++) {
-            size_t n = strlen(mounts[i]);
-            if (strncmp(ps3_path, mounts[i], n) == 0) { rel = ps3_path + n; matched = 1; break; }
+            if (strncmp(ps3_path, mounts[i].pfx, mounts[i].len) == 0) {
+                rel = ps3_path + mounts[i].len;
+                matched = 1;
+                break;
+            }
         }
-        if (!matched) {
-            const char* ah = strstr(ps3_path, "app_home/");
-            if (ah) rel = ah + 9;          /* non-leading app_home spelling */
-            else if (rel[0] == '/') rel++; /* otherwise just strip leading slash */
-        }
+        if (!matched) rel++;
+    } else {
+        const char* ah = strstr(ps3_path, "app_home/");
+        if (ah) rel = ah + 9;
     }
 
-    snprintf(host_path, (size_t)host_path_size, "%s/%s", g_sys_fs_root, rel);
+    fs_join_path(host_path, (size_t)host_path_size, g_sys_fs_root, rel);
     fs_normalize_sep(host_path);
-    /* NOTE: do NOT stat() the direct path and fall back to the dev_hdd0 junction
-     * on failure. stat() intermittently returns ENOENT for an existing file here
-     * (a Windows transient), and the junction fallback made it WORSE -- the flaky
-     * stat sent a real open to a path that doesn't exist. The direct <root>/USRDIR
-     * layout holds the assets; a genuinely-missing direct path is handled by the
-     * caller's open retry + the extracted-dump fallback below. */
 
-    /* Extracted-dump fallback: our test setups often hold a title's data at
-     * <root>/extracted/USRDIR/... rather than the full /dev_hdd0/game/<ID>/USRDIR
-     * install tree the guest opens. If the primary path doesn't exist but a
-     * USRDIR-relative path under <root>/extracted does, use that. Additive: only
-     * affects paths unresolved at the primary location. */
-    struct stat st;
-    if (stat(host_path, &st) != 0) {
-        const char* usr = strstr(ps3_path, "/USRDIR/");
-        if (usr) {
-            char alt[1024];
-            snprintf(alt, sizeof(alt), "%s/extracted/USRDIR/%s", g_sys_fs_root, usr + 8);
-            fs_normalize_sep(alt);
-            if (stat(alt, &st) == 0)
-                snprintf(host_path, (size_t)host_path_size, "%s", alt);
+    /* Single stat() on the hot hit path (eliminates 2 redundant stat() syscalls
+     * per existing file vs. the old translate + alt2 + ps3game_fallback flow). */
+    struct stat local_st;
+    struct stat* stp = out_st ? out_st : &local_st;
+    int found = (stat(host_path, stp) == 0);
+    if (FS_LIKELY(found)) {
+        if (out_exists) *out_exists = 1;
+        return;
+    }
+
+    const char* usr = strstr(ps3_path, "/USRDIR/");
+    if (usr) {
+        char alt[1024];
+        snprintf(alt, sizeof(alt), "%s/extracted/USRDIR/%s", g_sys_fs_root, usr + 8);
+        fs_normalize_sep(alt);
+        if (stat(alt, stp) == 0) {
+            snprintf(host_path, (size_t)host_path_size, "%s", alt);
+            if (out_exists) *out_exists = 1;
+            return;
         }
     }
 
-    /* Working-directory fallback: a PS3 title runs with its USRDIR as the
-     * working directory, so a RELATIVE open resolves there -- not at the vfs
-     * root. flOw opens "Data/Resources/first.xml" that way (it prints
-     * "Command Line: /dev_bdvd/PS3_GAME/USRDIR/" and "Working Path: /"), and
-     * resolving it against the root looked for <root>/Data/... while the file
-     * sits at <root>/USRDIR/Data/... . Missing it left the engine without its
-     * render config, which is what produced
-     *   PCoreGcmRenderInterface::setScreenRenderTargetInternal(): No config
-     * and therefore no draw calls at all.
-     *
-     * Additive and last-resort: only when the primary path does not exist and
-     * the guest path is relative, so nothing that already resolves changes. */
-    /* Use the STRIPPED path and do not require a relative spelling: the title
-     * reports Working Path "/" and opens "/Data/Resources/first.xml", which is
-     * absolute but still means "relative to my USRDIR". */
-    if (stat(host_path, &st) != 0) {
+    {
         char alt2[1024];
         snprintf(alt2, sizeof(alt2), "%s/USRDIR/%s", g_sys_fs_root, rel);
         fs_normalize_sep(alt2);
-        if (stat(alt2, &st) == 0)
+        if (stat(alt2, stp) == 0) {
             snprintf(host_path, (size_t)host_path_size, "%s", alt2);
+            if (out_exists) *out_exists = 1;
+            return;
+        }
     }
+
     ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
+    if (out_st && out_exists) {
+        *out_exists = (stat(host_path, out_st) == 0);
+    }
+}
+
+void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
+{
+    sys_fs_translate_path_internal(ps3_path, host_path, host_path_size, NULL, NULL);
 }
 
 /* ---------------------------------------------------------------------------
@@ -285,7 +322,8 @@ int64_t sys_fs_open(ppu_context* ctx)
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
 
-    { extern char* getenv(const char*); if (getenv("FLOW_TITLEOPEN") && ps3_path && strstr(ps3_path, "Titles")) {
+    static int s_titleopen = -1, s_titlefix = -1;
+    if (FS_UNLIKELY(fs_env_cached(&s_titleopen, "FLOW_TITLEOPEN") && ps3_path && strstr(ps3_path, "Titles"))) {
         size_t _l = strlen(ps3_path);
         fprintf(stderr, "[TITLEOPEN] path='%s' (len=%zu, ends_slash=%d) guest_lr=0x%08X\n",
                 ps3_path, _l, (_l && ps3_path[_l-1]=='/')?1:0, (uint32_t)ctx->lr); fflush(stderr);
@@ -295,18 +333,15 @@ int64_t sys_fs_open(ppu_context* ctx)
           for(unsigned short i=0;i<fr;i++) p+=snprintf(ln+p,sizeof(ln)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
           fprintf(stderr,"%s\n",ln); fflush(stderr); }
 #endif
-    } }
-    /* DIAGNOSTIC (FLOW_TITLEFIX): the game builds the title path with an EMPTY filename
-     * (a stale-lift string-construction bug) -> opens the dir. Redirect a bare
-     * ".../Data/Titles/" open to the language file so we can confirm the render path. */
-    { extern char* getenv(const char*); if (getenv("FLOW_TITLEFIX")) {
+    }
+    if (FS_UNLIKELY(fs_env_cached(&s_titlefix, "FLOW_TITLEFIX"))) {
         size_t hl = strlen(host_path);
         if (hl >= 8 && (strcmp(host_path + hl - 8, "Titles\\") == 0 || strcmp(host_path + hl - 8, "Titles/") == 0
                         || strcmp(host_path + hl - 7, "Titles\\") == 0 || strcmp(host_path + hl - 7, "Titles/") == 0)) {
             if (hl + 20 < sizeof(host_path)) { strcat(host_path, "Titles_English.xml");
                 fprintf(stderr, "[TITLEFIX] redirected empty-filename title open -> %s\n", host_path); fflush(stderr); }
         }
-    } }
+    }
 
     /* NPDRM: a file that begins "NPD\0" is an EDAT, and on hardware the guest never
      * sees its ciphertext -- sceNpDrmIsAvailable primes the kernel and cellFsOpen
@@ -316,13 +351,19 @@ int64_t sys_fs_open(ppu_context* ctx)
       const char* use = edat_resolve(host_path, dec_path, sizeof dec_path);
       if (use != host_path) snprintf(host_path, sizeof host_path, "%s", use); }
 
-    /* Find free fd slot */
+    /* Atomically claim a free fd slot (0 -> 2 reserved -> 1 active on success). */
     int slot = -1;
-    for (int i = 0; i < SYS_FS_FD_MAX; i++) {
-        if (!g_sys_fs_fds[i].active) { slot = i; break; }
+    int start = FS_LOAD_RLX32(&s_fd_alloc_hint);
+    for (int n = 0; n < SYS_FS_FD_MAX; n++) {
+        int i = (start + n) & (SYS_FS_FD_MAX - 1);
+        if (FS_LOAD_ACQ32(&g_sys_fs_fds[i].active) == 0 && FS_CAS32(&g_sys_fs_fds[i].active, 0, 2)) {
+            slot = i;
+            break;
+        }
     }
     if (slot < 0)
         return (int64_t)(int32_t)CELL_ENOMEM;
+    FS_STORE_RLX32(&s_fd_alloc_hint, (slot + 1) & (SYS_FS_FD_MAX - 1));
 
     /* Determine fopen mode from PS3 flags */
     const char* mode;
@@ -414,6 +455,7 @@ int64_t sys_fs_open(ppu_context* ctx)
         struct stat _sd;
         if (stat(host_path, &_sd) == 0 && (_sd.st_mode & S_IFMT) == S_IFDIR) {
             fprintf(stderr, "[sys_fs] open -> EISDIR (directory): %s\n", host_path);
+            FS_STORE_REL32(&g_sys_fs_fds[slot].active, 0);
             return (int64_t)(int32_t)CELL_EISDIR;
         }
     }
@@ -422,17 +464,18 @@ int64_t sys_fs_open(ppu_context* ctx)
         { struct stat _s2; int _ex = (stat(host_path,&_s2)==0);
           fprintf(stderr, "[sys_fs] open FAILED: %s [guest '%s' flags=0x%X] (errno=%d %s, exists=%d, size=%lld)\n",
                   host_path, ps3_path ? ps3_path : "", (unsigned)flags, errno, strerror(errno), _ex, _ex?(long long)_s2.st_size:-1LL); }
+        FS_STORE_REL32(&g_sys_fs_fds[slot].active, 0);
         return (int64_t)(int32_t)CELL_ENOENT;
     }
 
     fprintf(stderr, "[sys_fs] open OK: %s\n", host_path);
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    f->active = 1;
     f->fp     = fp;
     f->flags  = flags;
     strncpy(f->path, host_path, sizeof(f->path) - 1);
     f->path[sizeof(f->path) - 1] = '\0';
+    FS_STORE_REL32(&f->active, 1);
 
     /* FD is slot + 3 (reserve 0=stdin, 1=stdout, 2=stderr) */
     int32_t fd = slot + 3;
@@ -461,44 +504,39 @@ int64_t sys_fs_read(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp)
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&f->active) != 1 || !f->fp))
         return (int64_t)(int32_t)CELL_EBADF;
 
+    static int s_ft = -1;
+    static int s_fsdbg = -1;
+    int ft = FS_LOAD_RLX32(&s_ft);
+    if (FS_UNLIKELY(ft < 0)) {
+        const char* e = getenv("PS3_FSTRACE");
+        ft = e ? (atoi(e) > 0 ? atoi(e) : 200) : 0;
+        FS_STORE_RLX32(&s_ft, ft);
+    }
+    int fsdbg = fs_env_cached(&s_fsdbg, "FLOW_FSDBG");
+
     void* buf = vm_to_host(buf_addr);
-    long pos_before = ftell(f->fp);
-    /* The VM commits pages on first user-mode touch; a read the CRT hands to
-     * the kernel (anything past its 4 KB buffer) into a still-reserved page
-     * fails instead, and fread comes back short. GH3's Bink reader saw that
-     * as a read error on every movie and never decoded a frame -- solid green
-     * video. ppu_fs.cpp fs_prefault is the same fix for cellFs. */
+    /* Avoid expensive ftell() FILE lock / lseek syscall unless tracing is on. */
+    long pos_before = FS_UNLIKELY(ft || fsdbg) ? ftell(f->fp) : 0;
     if (size) vm_commit(buf_addr, (uint32_t)size);
     size_t nread = fread(buf, 1, (size_t)size, f->fp);
 
-    /* PS3_FSTRACE=<n>: every nth read, the fd and the file offset it came from.
-     *
-     * The PS1 title under test streams its intro movie off the disc image and
-     * never stops -- 560 s undriven and the blit counter is still climbing. If
-     * the offsets here keep advancing, the stream is progressing and the movie
-     * genuinely has not reached its end; if they repeat, the disc read is stuck
-     * and the movie is looping over the same sectors forever. Those need
-     * opposite fixes and nothing else distinguishes them. */
-    { static int s_ft = -1;
-      if (s_ft < 0) { const char* e = getenv("PS3_FSTRACE");
-                      s_ft = e ? (atoi(e) > 0 ? atoi(e) : 200) : 0; }
-      if (s_ft) { static unsigned long fn;
-          if ((++fn % (unsigned long)s_ft) == 0)
-              fprintf(stderr, "[fs] n=%lu fd=%d off=%ld size=%llu -> %llu\n",
-                      fn, fd, pos_before, (unsigned long long)size,
-                      (unsigned long long)nread); } }
+    if (FS_UNLIKELY(ft)) {
+        static int fn = 0;
+        int idx = FS_FADD_I32(&fn, 1) + 1;
+        if ((idx % ft) == 0)
+            fprintf(stderr, "[fs] n=%d fd=%d off=%ld size=%llu -> %llu\n",
+                    idx, fd, pos_before, (unsigned long long)size,
+                    (unsigned long long)nread);
+    }
 
     if (nread_addr != 0) {
         write_be64(nread_addr, (uint64_t)nread);
     }
 
-    /* FLOW_FSDBG: the lv2 path is what PhyreEngine titles actually use (they do
-     * not go through the cellFs HLE), so PS3_FSLOG in ppu_fs.cpp never fires. */
-    { extern char* getenv(const char*);
-      if (getenv("FLOW_FSDBG")) {
+    if (FS_UNLIKELY(fsdbg)) {
         const unsigned char* b = (const unsigned char*)buf;
         fprintf(stderr, "[FSDBG] read fd=%d '%s' pos=%ld want=%llu got=%zu"
                         " head=%02X%02X%02X%02X lr=0x%08X\n",
@@ -506,7 +544,7 @@ int64_t sys_fs_read(ppu_context* ctx)
                 nread > 0 ? b[0] : 0, nread > 1 ? b[1] : 0,
                 nread > 2 ? b[2] : 0, nread > 3 ? b[3] : 0,
                 (uint32_t)ctx->lr);
-      } }
+    }
 
     return CELL_OK;
 }
@@ -535,7 +573,7 @@ int64_t sys_fs_write(ppu_context* ctx)
     }
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp) {
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&f->active) != 1 || !f->fp)) {
         if (nwritten_addr != 0)
             write_be64(nwritten_addr, size);
         return CELL_OK;
@@ -566,14 +604,14 @@ int64_t sys_fs_close(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active)
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&f->active) != 1))
         return (int64_t)(int32_t)CELL_EBADF;
 
     if (f->fp) {
         fclose(f->fp);
         f->fp = NULL;
     }
-    f->active = 0;
+    FS_STORE_REL32(&f->active, 0);
 
     return CELL_OK;
 }
@@ -603,7 +641,7 @@ int64_t sys_fs_lseek(ppu_context* ctx)
     }
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp) {
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&f->active) != 1 || !f->fp)) {
         if (pos_addr)
             write_be64(pos_addr, 0);
         return 0;
@@ -681,17 +719,11 @@ int64_t sys_fs_stat(ppu_context* ctx)
 
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
-    sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
-
     struct stat st;
-#ifdef _WIN32
-    if (_stat64(host_path, (struct _stat64*)&st) != 0)
-#else
-    if (stat(host_path, &st) != 0)
-#endif
-    {
+    int exists = 0;
+    sys_fs_translate_path_internal(ps3_path, host_path, sizeof(host_path), &st, &exists);
+    if (!exists)
         return (int64_t)(int32_t)CELL_ENOENT;
-    }
 
     fill_cell_stat(stat_addr, &st);
     return CELL_OK;
@@ -713,7 +745,7 @@ int64_t sys_fs_fstat(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp)
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&f->active) != 1 || !f->fp))
         return (int64_t)(int32_t)CELL_EBADF;
 
     struct stat st;
@@ -751,30 +783,41 @@ int64_t sys_fs_opendir(ppu_context* ctx)
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
 
     int slot = -1;
-    for (int i = 0; i < SYS_FS_DIR_MAX; i++) {
-        if (!g_sys_fs_dirs[i].active) { slot = i; break; }
+    int start = FS_LOAD_RLX32(&s_dir_alloc_hint);
+    for (int n = 0; n < SYS_FS_DIR_MAX; n++) {
+        int i = (start + n) & (SYS_FS_DIR_MAX - 1);
+        if (FS_LOAD_ACQ32(&g_sys_fs_dirs[i].active) == 0 && FS_CAS32(&g_sys_fs_dirs[i].active, 0, 2)) {
+            slot = i;
+            break;
+        }
     }
     if (slot < 0)
         return (int64_t)(int32_t)CELL_ENOMEM;
+    FS_STORE_RLX32(&s_dir_alloc_hint, (slot + 1) & (SYS_FS_DIR_MAX - 1));
 
     sys_fs_dir_info* d = &g_sys_fs_dirs[slot];
-    memset(d, 0, sizeof(*d));
+    d->path[0] = '\0';
 
 #ifdef _WIN32
     char search_path[1024];
     snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
     d->find_handle = FindFirstFileA(search_path, &d->find_data);
-    if (d->find_handle == INVALID_HANDLE_VALUE)
+    if (d->find_handle == INVALID_HANDLE_VALUE) {
+        FS_STORE_REL32(&d->active, 0);
         return (int64_t)(int32_t)CELL_ENOENT;
+    }
     d->first_read = 1;
 #else
     d->dp = opendir(host_path);
-    if (!d->dp)
+    if (!d->dp) {
+        FS_STORE_REL32(&d->active, 0);
         return (int64_t)(int32_t)CELL_ENOENT;
+    }
 #endif
 
-    d->active = 1;
     strncpy(d->path, host_path, sizeof(d->path) - 1);
+    d->path[sizeof(d->path) - 1] = '\0';
+    FS_STORE_REL32(&d->active, 1);
 
     int32_t dir_fd = slot + 1;
     write_be32(fd_out, (uint32_t)dir_fd);
@@ -800,7 +843,7 @@ int64_t sys_fs_readdir(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_dir_info* d = &g_sys_fs_dirs[dir_fd - 1];
-    if (!d->active)
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&d->active) != 1))
         return (int64_t)(int32_t)CELL_EBADF;
 
     const char* name = NULL;
@@ -830,10 +873,10 @@ int64_t sys_fs_readdir(ppu_context* ctx)
     is_dir = (entry->d_type == DT_DIR) ? 1 : 0;
 #endif
 
+    size_t nlen = name ? strlen(name) : 0;
     if (dirent_addr != 0 && name != NULL) {
         uint8_t* out = (uint8_t*)vm_to_host(dirent_addr);
-        uint8_t namlen = (uint8_t)strlen(name);
-        if (namlen > 255) namlen = 255;
+        uint8_t namlen = nlen > 255 ? 255 : (uint8_t)nlen;
 
         out[0] = is_dir ? 1 : 2;  /* d_type: 1=dir, 2=regular */
         out[1] = namlen;
@@ -843,7 +886,7 @@ int64_t sys_fs_readdir(ppu_context* ctx)
 
     if (nread_addr != 0) {
         /* Non-zero means success */
-        write_be64(nread_addr, (uint64_t)(name ? strlen(name) + 2 : 0));
+        write_be64(nread_addr, (uint64_t)(name ? nlen + 2 : 0));
     }
 
     return CELL_OK;
@@ -862,7 +905,7 @@ int64_t sys_fs_closedir(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_dir_info* d = &g_sys_fs_dirs[dir_fd - 1];
-    if (!d->active)
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&d->active) != 1))
         return (int64_t)(int32_t)CELL_EBADF;
 
 #ifdef _WIN32
@@ -872,7 +915,7 @@ int64_t sys_fs_closedir(ppu_context* ctx)
     if (d->dp) closedir(d->dp);
 #endif
 
-    d->active = 0;
+    FS_STORE_REL32(&d->active, 0);
     return CELL_OK;
 }
 
@@ -1010,7 +1053,7 @@ int64_t sys_fs_ftruncate(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp)
+    if (FS_UNLIKELY(FS_LOAD_ACQ32(&f->active) != 1 || !f->fp))
         return (int64_t)(int32_t)CELL_EBADF;
 
     fflush(f->fp);
@@ -1035,6 +1078,8 @@ void sys_fs_init(lv2_syscall_table* tbl)
 {
     memset(g_sys_fs_fds,  0, sizeof(g_sys_fs_fds));
     memset(g_sys_fs_dirs, 0, sizeof(g_sys_fs_dirs));
+    s_fd_alloc_hint  = 0;
+    s_dir_alloc_hint = 0;
 
     lv2_syscall_register(tbl, SYS_FS_OPEN,      sys_fs_open);
     lv2_syscall_register(tbl, SYS_FS_READ,       sys_fs_read);

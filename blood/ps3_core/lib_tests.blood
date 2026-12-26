@@ -33,3 +33,47 @@ test "PS3 NID SHA-1 matches known firmware exports" {
     // cellPadInit = 0x1CF98800
     assert compute_ps3_nid("cellPadInit") == 0x1CF98800u32
 }
+
+test "zero-alloc SHA-1 digest and suffix parity across block boundaries" {
+    // Empty & "abc" RFC 3174 vectors
+    let empty: [u8; 0] = []
+    let d_empty = sha1_digest(empty)
+    assert d_empty[0] == 0xDAu8 && d_empty[1] == 0x39u8 && d_empty[19] == 0x09u8
+    let abc: [u8] = "abc"
+    let d_abc: [u8; 20] = [0u8; 20]
+    sha1_digest_into(abc, mut d_abc)
+    assert d_abc[0] == 0xA9u8 && d_abc[1] == 0x99u8 && d_abc[2] == 0x3Eu8 && d_abc[19] == 0x9Du8
+
+    // Parity between streaming suffix path (>128B) and contiguous sha1_digest
+    let lens: [u64; 6] = [0u64, 48u64, 56u64, 112u64, 113u64, 200u64]
+    let out_sfx: [u8; 20] = [0u8; 20]
+    for li in 0u64..6u64 {
+        let n = lens[li]
+        let data = Vec.with_capacity<u8>(n)
+        let full = Vec.with_capacity<u8>(n + 16u64)
+        for i in 0u64..n {
+            let b = ((i * 37u64 + 13u64) & 0xFFu64).to_u8()
+            data.push(b)
+            full.push(b)
+        }
+        for i in 0u64..16u64 { full.push(PS3_NID_SUFFIX[i]) }
+        let exp = sha1_digest(full.view_of())
+        sha1_digest_with_suffix_into(data.view_of(), PS3_NID_SUFFIX, mut out_sfx)
+        for j in 0u64..20u64 {
+            assert out_sfx[j] == exp[j]
+        }
+    }
+
+    // Zero heap allocations on hot SHA-1 and NID paths
+    let data64: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { data64[i] = i.to_u8() }
+    let a0 = std.perf.heap_allocs()
+    let sink: u64 = 0u64
+    for _k in 0u64..64u64 {
+        let d = sha1_digest(data64)
+        sink = sink.wrapping_add(d[0].to_u64())
+        sink = sink.wrapping_add(compute_ps3_nid("sys_initialize_tls").to_u64())
+    }
+    assert std.perf.heap_allocs() - a0 == 0u64
+    assert sink > 0u64
+}

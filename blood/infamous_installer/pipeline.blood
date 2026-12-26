@@ -4,7 +4,7 @@ namespace infamous_installer.pipeline
 // export tree filtering (with [export] forbid enforcement), and pure-Blood build orchestration.
 
 pub fn skip_dirs() -> Vec<str> {
-    [".installer", ".git", "__pycache__"]
+    [".installer", ".git", "__pycache__", ".blood", ".xwin-cache", "dist", "target", "node_modules"]
 }
 
 // ============================================================================

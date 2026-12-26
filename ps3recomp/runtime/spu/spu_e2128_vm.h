@@ -1,19 +1,16 @@
-/* spu_e2128_vm.h -- Wave 30: 100% cross-vendor portable (SSE4.1/FMA3) bit-exact
- * native physics/crowd capsule solver for jobmod_54e4b59fdaf0_e2128 (ovl 207, 25% of w0).
+/* spu_e2128_vm.h -- Wave 30 / Opt-09: 100% cross-vendor portable (SSE4.1/AVX2/FMA3)
+ * bit-exact native physics/crowd capsule solver for jobmod_54e4b59fdaf0_e2128 (ovl 207, 25% of w0).
  *
  * Accelerates:
- *   1. spu_nk_e2128_broadphase (00004ECC): Hoists body-i AABB/IDs/flags/pos/vel AND
- *      inlines 00005128 + 00005C00 + 00005D0C (2D segment distance + Z-up cross-product
- *      separation impulse) right inside the j loop so colliding pairs never exit to lifted code!
- *      (Takes effect IMMEDIATELY via the existing spu_superopt.py 00004ECC hook.)
- *   2. spu_nk_e2128_4E50 (00004E50): Fuses the entire 10-iteration solver loop
- *      (50E8 -> 4E9C -> 4ECC/5128/5C00/5D0C -> 5018 -> 5040/5AE0/5848 -> 50CC) when r101 <= 0,
- *      eliminating all 10*N SPU_XFER transitions and loop re-hoists.
+ *   1. spu_nk_e2128_broadphase (00004ECC): Hoists body-i AABB, lazily loads IDs/flags/pos/vel,
+ *      hoists LS bounds check out of the j loop, and inlines 00005128 + 00005C00 + 00005D0C.
+ *   2. spu_nk_e2128_4E50 (00004E50): Fuses the entire 10-iteration solver loop with an aligned
+ *      SoA AABB cache (updated in-place by phase 5040) scanned 8-wide in AVX2 (or 4-wide SSE4.1)
+ *      with lazy Z-axis rejection, eliminating ~10*N^2 scattered 208B-strided loads/bswaps/xfq.
  *   3. spu_nk_e2128_50E8 (000050E8), spu_nk_e2128_5040 (00005040),
  *      and spu_nk_e2128_52A8 (000052A8/000052DC obstacle AABB scan) for the r101 > 0 path.
  *
- * 100.000% bit-exact under SPU MXCSR (FZ+DAZ+RTZ), verified against real lifted
- * jobmod_54e4b59fdaf0_e2128/spu_recomp.c with 0 bit differences.
+ * 100.000% bit-exact under SPU MXCSR (FZ+DAZ+RTZ) for both AVX2+FMA and SSE4.1-only builds.
  */
 #ifndef SPU_E2128_VM_H
 #define SPU_E2128_VM_H
@@ -23,7 +20,7 @@
 #include <string.h>
 #include <math.h>
 #include <smmintrin.h>
-#if defined(__FMA__)
+#if defined(__AVX2__) || defined(__FMA__)
 #include <immintrin.h>
 #endif
 
@@ -33,18 +30,29 @@ static inline __attribute__((always_inline)) float e2_rd_f32(const uint8_t* ls, 
     return f;
 }
 
+static inline __attribute__((always_inline)) float e2_rd_f32_raw(const uint8_t* ls, uint32_t off) {
+    uint32_t v; memcpy(&v, ls + off, 4);
+    v = __builtin_bswap32(v);
+    float f; memcpy(&f, &v, 4);
+    return f;
+}
+
+static inline __attribute__((always_inline)) u128 e2_pref_u32(uint32_t v) {
+    return spu__vo(_mm_cvtsi32_si128((int)v));
+}
+
 static inline __attribute__((always_inline)) void e2_wr_f32(uint8_t* ls, uint32_t addr, float f) {
     uint32_t v; memcpy(&v, &f, 4);
     v = __builtin_bswap32(v);
     memcpy(ls + (addr & (SPU_LS_MASK & ~3u)), &v, 4);
 }
 
+/* Pure-XMM SSE4.1 xfloat clamp (zero GPR<->XMM domain-crossing stalls; bit-exact with spu__xfq). */
 static inline __attribute__((always_inline)) float e2_xfq1(float f) {
-    uint32_t x; memcpy(&x, &f, 4);
-    if (x > 0xFF7FFFFFu) x = 0xFF7FFFFFu;
-    if ((int32_t)x > 0x7F7FFFFF) x = 0x7F7FFFFF;
-    float r; memcpy(&r, &x, 4);
-    return r;
+    __m128i x = _mm_castps_si128(_mm_set_ss(f));
+    x = _mm_min_epu32(x, _mm_set1_epi32((int)0xFF7FFFFFu));
+    x = _mm_min_epi32(x, _mm_set1_epi32(0x7F7FFFFF));
+    return _mm_cvtss_f32(_mm_castsi128_ps(x));
 }
 
 static inline __attribute__((always_inline)) __m128 e2_fma(__m128 a, __m128 b, __m128 c) {
@@ -98,7 +106,7 @@ static inline __attribute__((always_inline)) float e2_rcp_exact(float a) {
         uint32_t rexp = (exp >= 253u) ? 0u : (253u - exp);
         est_u = sign | (rexp << 23) | (spu_frest_fraction_lut[(bits >> 18) & 0x1Fu] & 0x7FFFFFu);
     }
-    float y = e2_xfq1(spu_fi_scalar(bits, est_u));
+    float y = e2_xfq1(spu_nk_fi_exact(bits, est_u));
     float ax = e2_xfq1(a);
     float err = e2_fnms1(y, ax, 1.0f);
     return e2_fma1(err, y, y);
@@ -111,7 +119,7 @@ static inline __attribute__((always_inline)) float e2_rsqrt_exact(float a) {
     uint32_t exp = (bits >> 23) & 0xFFu;
     uint32_t rexp = (exp == 0u) ? 0xFFu : (190u - (exp + 1u) / 2u);
     uint32_t est_u = (rexp << 23) | (spu_frsqest_fraction_lut[(bits >> 18) & 0x3Fu] & 0x7FFFFFu);
-    float y = e2_xfq1(spu_fi_scalar(bits, est_u));
+    float y = e2_xfq1(spu_nk_fi_exact(bits, est_u));
     float ax = e2_xfq1(a);
     float y2 = y * y;
     float hy = y * 0.5f;
@@ -128,8 +136,6 @@ static inline __attribute__((always_inline)) float e2_sqrt_5D0C(float a) {
     return e2_rsqrt_exact(a) * ax;
 }
 
-/* Exact SPU 5AE0 vector length clamp: if dot3(v,v) > max_spd^2, scale v to max_spd.
- * Note 5AE0 uses 0x3F800001 (1.0f + 1 ulp) in its sqrt NR step! */
 static inline __attribute__((always_inline)) float e2_dot3_exact(__m128 a, __m128 b) {
     const __m128 p = _mm_mul_ps(a, b);
     const __m128 py = _mm_shuffle_ps(p, p, 0x55);
@@ -137,6 +143,8 @@ static inline __attribute__((always_inline)) float e2_dot3_exact(__m128 a, __m12
     return _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(p, py), pz));
 }
 
+/* Exact SPU 5AE0 vector length clamp: if dot3(v,v) > max_spd^2, scale v to max_spd.
+ * Note 5AE0 uses 0x3F800001 (1.0f + 1 ulp) in its sqrt NR step! */
 static inline __attribute__((always_inline)) __m128 e2_5AE0_clamp(__m128 v, __m128 v_max) {
     const __m128 vx = spu__xfq(v);
     const __m128 mx = spu__xfq(v_max);
@@ -149,13 +157,13 @@ static inline __attribute__((always_inline)) __m128 e2_5AE0_clamp(__m128 v, __m1
     uint32_t exp = (bits >> 23) & 0xFFu;
     uint32_t rexp = (exp == 0u) ? 0xFFu : (190u - (exp + 1u) / 2u);
     uint32_t est_u = (rexp << 23) | (spu_frsqest_fraction_lut[(bits >> 18) & 0x3Fu] & 0x7FFFFFu);
-    float y = e2_xfq1(spu_fi_scalar(bits, est_u));
+    float y = e2_xfq1(spu_nk_fi_exact(bits, est_u));
     uint32_t u_1p1 = 0x3F800001u;
     float f_1p1; memcpy(&f_1p1, &u_1p1, 4);
-    float r16 = y * d2;
-    float r15 = e2_fnms1(y, e2_xfq1(r16), f_1p1);
-    float r17 = e2_xfq1(r16) * 0.5f;
-    float len = e2_fma1(e2_xfq1(r15), e2_xfq1(r17), e2_xfq1(r16));
+    float r16 = e2_xfq1(y * d2);
+    float r15 = e2_xfq1(e2_fnms1(y, r16, f_1p1));
+    float r17 = e2_xfq1(r16 * 0.5f);
+    float len = e2_fma1(r15, r17, r16);
     float scale = e2_rcp_exact(len) * m0;
     return _mm_mul_ps(_mm_set1_ps(scale), vx);
 }
@@ -173,9 +181,9 @@ static inline __attribute__((always_inline)) int e2_constants_ok(
             r105._u32[2] == r102._u32[2] && r105._u32[3] == r102._u32[3]);
 }
 
-/* Exact inline narrowphase + impulse (5128 + 5C00 + 5D0C) for body pair (r81, r80).
- * Keeps zero-lane Z masking (SPU fsmbi(0xF0) = word 2!) and writes exact stack scratch r1+32 / r1+48. */
-static inline __attribute__((always_inline)) void e2_narrowphase_5128(
+/* Outlined narrowphase + impulse (5128 + 5C00 + 5D0C) shrinks 4E50 from ~16 KiB (half of Zen 2 L1i).
+ * Intentionally omit __attribute__((cold)) to avoid GCC 15 cold propagation into caller loops. */
+static __attribute__((noinline)) void e2_narrowphase_5128(
     uint8_t* __restrict ls, uint32_t r1, uint32_t r81, uint32_t r80,
     float w_a, float w_s, __m128 i_p0, __m128 i_v80, float i_h,
     float r94_f, float r110_f,
@@ -187,8 +195,8 @@ static inline __attribute__((always_inline)) void e2_narrowphase_5128(
     const __m128 v_sign     = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
 
     const float r90_f = e2_rcp_exact(w_s) * e2_xfq1(w_a);
-    const float j_h = e2_xfq1(e2_rd_f32(ls, r80 + 24u));
-    const float r83_f = (i_h > j_h) ? j_h : i_h;
+    const float j_h   = e2_xfq1(e2_rd_f32(ls, r80 + 24u));
+    const float r83_f = (i_h > j_h) ? j_h : i_h; /* already xfq-clamped */
     const __m128 v_r83 = _mm_set1_ps(r83_f);
 
     const __m128 j_p0  = spu__xfq(spu_nk_ld_f4(ls, r80 + 0x30u));
@@ -200,7 +208,8 @@ static inline __attribute__((always_inline)) void e2_narrowphase_5128(
     const __m128 r84 = _mm_and_ps(_mm_sub_ps(spu__xfq(r78), spu__xfq(r79)), mask_not_z);
 
     /* 5C00: 2D segment parameter s = clamp(dot3(-r87, r84-r87) / dot3(r84-r87, r84-r87), 0, 1) */
-    const __m128 r16 = _mm_and_ps(_mm_sub_ps(r84, r87), mask_not_z);
+    const __m128 r65 = _mm_sub_ps(r84, r87);
+    const __m128 r16 = _mm_and_ps(r65, mask_not_z);
     const __m128 r19 = _mm_and_ps(_mm_sub_ps(v_zero, r87), mask_not_z);
     const float den  = e2_dot3_exact(r16, r16);
     const float num  = e2_dot3_exact(r19, r16);
@@ -208,38 +217,39 @@ static inline __attribute__((always_inline)) void e2_narrowphase_5128(
     float f_eps; memcpy(&f_eps, &u_eps, 4);
     float s = 0.0f;
     if (!(f_eps > den)) {
-        float t = e2_rcp_exact(den) * num;
-        if (t > 1.0f) t = 1.0f;
-        if (!(t > 0.0f)) t = 0.0f;
-        s = t;
+        const float t = e2_rcp_exact(den) * num;
+        /* Branchless exact clamp matching: if (t > 1) t = 1; if (!(t > 0)) t = 0; */
+        const __m128 ts = _mm_min_ss(_mm_max_ss(_mm_set_ss(t), v_zero), _mm_set_ss(1.0f));
+        s = _mm_cvtss_f32(ts);
     }
     e2_wr_f32(ls, r1 + 48u, s);
 
     /* 5D0C: closest point in XY, distance sqrt(cx^2 + cy^2) written to ls[r1 + 32] */
-    const __m128 cp  = e2_fma(r16, _mm_set1_ps(s), r87);
+    const __m128 cp   = e2_fma(r16, _mm_set1_ps(s), r87);
     const __m128 diff = _mm_sub_ps(v_zero, spu__xfq(cp));
     const __m128 dsq  = _mm_mul_ps(diff, diff);
-    const float d2 = _mm_cvtss_f32(_mm_add_ss(dsq, _mm_shuffle_ps(dsq, dsq, 0x55)));
-    const float dist = e2_sqrt_5D0C(d2);
+    const float d2    = _mm_cvtss_f32(_mm_add_ss(dsq, _mm_shuffle_ps(dsq, dsq, 0x55)));
+    const float dist  = e2_sqrt_5D0C(d2);
     e2_wr_f32(ls, r1 + 32u, dist);
 
-    if (e2_xfq1(dist) > r94_f) return;
+    const float dist_x = e2_xfq1(dist);
+    if (dist_x > r94_f) return;
 
     /* Penetration! Compute Z-up perpendicular separation vector (r65 x (0,0,1)) */
-    const __m128 r65 = _mm_sub_ps(r84, r87);
     const __m128 r63 = _mm_shuffle_ps(r65, r65, _MM_SHUFFLE(0, 0, 2, 1)); /* (y, z, x, x) */
     const __m128 r59 = e2_fnms(v_z_up, r63, _mm_mul_ps(r65, v_y_up));
     const __m128 r42 = _mm_shuffle_ps(spu__xfq(r59), spu__xfq(r59), _MM_SHUFFLE(0, 0, 2, 1));
     const float p_d2 = e2_dot3_exact(r42, r42);
     const __m128 r25 = (p_d2 > r110_f) ? _mm_mul_ps(r42, _mm_set1_ps(e2_rsqrt_exact(p_d2))) : v_zero;
-    const float dp = e2_dot3_exact(r25, r87);
+    const float dp   = e2_dot3_exact(r25, r87);
     const __m128 r24 = (dp > 0.0f) ? _mm_xor_ps(r25, v_sign) : r25;
 
-    const float r23 = (r94_f - e2_xfq1(dist)) * 0.5f;
-    const __m128 r86 = _mm_mul_ps(_mm_set1_ps(r23), r24);
+    const float r23   = (r94_f - dist_x) * 0.5f;
+    const __m128 r86  = _mm_mul_ps(_mm_set1_ps(r23), r24);
     const float inv_h = e2_rcp_exact(r83_f);
-    const float r21 = inv_h * e2_xfq1(r90_f);
-    const float r57 = 1.0f - e2_xfq1(r90_f);
+    const float r90_x = e2_xfq1(r90_f);
+    const float r21   = inv_h * r90_x;
+    const float r57   = 1.0f - r90_x;
     const float r19_s = inv_h * e2_xfq1(r57);
 
     const __m128 i_p90 = spu__xfq(spu_nk_ld_f4(ls, r81 + 0x90u));
@@ -252,8 +262,7 @@ static inline __attribute__((always_inline)) void e2_narrowphase_5128(
     *out_r86 = r86;
 }
 
-/* Inner pairwise broadphase + narrowphase + impulse loop for fixed body i (r81), j in [r82, r88).
- * Returns 0 on completion, 1 if non-standard shuffle constants require lifted 0x5128 fallback. */
+/* Inner pairwise broadphase + narrowphase + impulse loop for fixed body i (r81), j in [r82, r88). */
 static inline __attribute__((always_inline)) int e2_broadphase_inner(
     uint8_t* __restrict ls, uint32_t r1, uint32_t r81, uint32_t r89,
     uint32_t* io_r80, int32_t* io_r82, int32_t r88,
@@ -265,24 +274,74 @@ static inline __attribute__((always_inline)) int e2_broadphase_inner(
 
     const __m128 amin = spu__xfq(spu_nk_ld_f4(ls, r89 + 0x00u));
     const __m128 amax = spu__xfq(spu_nk_ld_f4(ls, r89 + 0x10u));
-    const uint32_t i_id0 = spu_nk_rd32_be(ls, r81 + 0x00u);
-    const uint32_t i_id8 = spu_nk_rd32_be(ls, r81 + 0x08u);
-    const uint8_t  i_f12 = ls[(r81 + 12u) & SPU_LS_MASK];
-    const uint8_t  i_f13 = ls[(r81 + 13u) & SPU_LS_MASK];
 
-    /* Lazily hoist body-i position/vel/h only on the first colliding pair. */
-    int i_loaded = 0;
+    /* Lazily load body-i metadata/pos/vel/h only on the first overlapping pair. */
+    int i_meta = 0, i_loaded = 0;
+    uint32_t i_id0 = 0, i_id8 = 0;
+    uint8_t i_f12 = 0, i_f13 = 0;
     __m128 i_p0 = _mm_setzero_ps(), i_v80 = _mm_setzero_ps();
     float i_h = 0.0f;
+
+    const int no_wrap = (r82 < r88 && r80 <= SPU_LS_SIZE &&
+                         (uint64_t)(uint32_t)(r88 - r82) * 208ull <= (uint64_t)(SPU_LS_SIZE - r80));
+    if (__builtin_expect(no_wrap, 1)) {
+        for (; r82 < r88; r82++, r80 += 208u) {
+            const uint32_t p_aabb = r80 + 176u;
+            const __m128 bmin = spu__xfq(spu_nk_ld_f4_raw(ls, p_aabb + 0x00u));
+            const __m128 bmax = spu__xfq(spu_nk_ld_f4_raw(ls, p_aabb + 0x10u));
+            const __m128 cmp  = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
+            if (__builtin_expect((_mm_movemask_ps(cmp) & 7) == 7, 0)) {
+                if (!i_meta) {
+                    i_id0 = spu_nk_rd32_be(ls, r81 + 0x00u);
+                    i_id8 = spu_nk_rd32_be(ls, r81 + 0x08u);
+                    i_f12 = ls[(r81 + 12u) & SPU_LS_MASK];
+                    i_f13 = ls[(r81 + 13u) & SPU_LS_MASK];
+                    i_meta = 1;
+                }
+                const uint32_t j_id0 = spu_nk_rd32_be_raw(ls, r80 + 0x00u);
+                const uint32_t j_id8 = spu_nk_rd32_be_raw(ls, r80 + 0x08u);
+                if (i_id0 != j_id8 && i_id8 != j_id0) {
+                    const uint8_t j_f12 = ls[r80 + 12u];
+                    const uint8_t j_f13 = ls[r80 + 13u];
+                    const float w_a = (i_f12 != 0u && j_f13 != 0u) ? 1.0f : 0.0f;
+                    const float w_b = (j_f12 != 0u && i_f13 != 0u) ? 1.0f : 0.0f;
+                    const float w_s = w_a + w_b;
+                    if (w_s != 0.0f) {
+                        if (__builtin_expect(!consts_ok, 0)) {
+                            *io_r80 = r80; *io_r82 = r82;
+                            *out_wa = w_a; *out_ws = w_s;
+                            return 1;
+                        }
+                        if (!i_loaded) {
+                            i_p0  = spu__xfq(spu_nk_ld_f4(ls, r81 + 0x30u));
+                            i_v80 = spu__xfq(spu_nk_ld_f4(ls, r81 + 0x80u));
+                            i_h   = e2_xfq1(e2_rd_f32(ls, r81 + 24u));
+                            i_loaded = 1;
+                        }
+                        *out_collided = 1; *out_wa = w_a; *out_ws = w_s;
+                        e2_narrowphase_5128(ls, r1, r81, r80, w_a, w_s, i_p0, i_v80, i_h,
+                                            r94_f, r110_f, out_r85, out_r86);
+                    }
+                }
+            }
+        }
+        *io_r80 = r80; *io_r82 = r82;
+        return 0;
+    }
 
     for (;;) {
         const uint32_t p_aabb = (r80 + 176u) & SPU_LS_MASK;
         const __m128 bmin = spu__xfq(spu_nk_ld_f4(ls, p_aabb + 0x00u));
         const __m128 bmax = spu__xfq(spu_nk_ld_f4(ls, p_aabb + 0x10u));
-
-        /* Exact 5B78: bmax.xyz > amin.xyz && amax.xyz > bmin.xyz */
-        const __m128 cmp = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
+        const __m128 cmp  = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
         if (__builtin_expect((_mm_movemask_ps(cmp) & 7) == 7, 0)) {
+            if (!i_meta) {
+                i_id0 = spu_nk_rd32_be(ls, r81 + 0x00u);
+                i_id8 = spu_nk_rd32_be(ls, r81 + 0x08u);
+                i_f12 = ls[(r81 + 12u) & SPU_LS_MASK];
+                i_f13 = ls[(r81 + 13u) & SPU_LS_MASK];
+                i_meta = 1;
+            }
             const uint32_t j_id0 = spu_nk_rd32_be(ls, r80 + 0x00u);
             const uint32_t j_id8 = spu_nk_rd32_be(ls, r80 + 0x08u);
             if (i_id0 != j_id8 && i_id8 != j_id0) {
@@ -293,10 +352,8 @@ static inline __attribute__((always_inline)) int e2_broadphase_inner(
                 const float w_s = w_a + w_b;
                 if (w_s != 0.0f) {
                     if (__builtin_expect(!consts_ok, 0)) {
-                        *io_r80 = r80;
-                        *io_r82 = r82;
-                        *out_wa = w_a;
-                        *out_ws = w_s;
+                        *io_r80 = r80; *io_r82 = r82;
+                        *out_wa = w_a; *out_ws = w_s;
                         return 1;
                     }
                     if (!i_loaded) {
@@ -305,32 +362,22 @@ static inline __attribute__((always_inline)) int e2_broadphase_inner(
                         i_h   = e2_xfq1(e2_rd_f32(ls, r81 + 24u));
                         i_loaded = 1;
                     }
-                    *out_collided = 1;
-                    *out_wa = w_a;
-                    *out_ws = w_s;
+                    *out_collided = 1; *out_wa = w_a; *out_ws = w_s;
                     e2_narrowphase_5128(ls, r1, r81, r80, w_a, w_s, i_p0, i_v80, i_h,
                                         r94_f, r110_f, out_r85, out_r86);
                 }
             }
         }
-
-        /* 5004: advance j */
         r82++;
         r80 += 208u;
         if (r82 >= r88) {
-            *io_r80 = r80;
-            *io_r82 = r82;
+            *io_r80 = r80; *io_r82 = r82;
             return 0;
         }
     }
 }
 
-/* Kernel 1: Entry hook at 00004ECC (compatible with existing spu_superopt.py hook!).
- * Return codes:
- *   0 = finished entire j loop (j == N) incl. all inline 5128/5C00/5D0C resolutions -> 0x5014
- *   1 = non-standard shuffle constants on collision -> 0x5128
- *  -1 = unaligned -> fall through to lifted 0x4ECC
- */
+/* Kernel 1: Entry hook at 00004ECC. */
 static __attribute__((noinline)) int spu_nk_e2128_broadphase(spu_context* ctx) {
     uint8_t* __restrict ls = ctx->ls;
     const uint32_t r1  = ctx->gpr[1]._u32[0];
@@ -355,8 +402,8 @@ static __attribute__((noinline)) int spu_nk_e2128_broadphase(spu_context* ctx) {
         ls, r1, r81, r89, &r80, &r82, r88, r94_f, r110_f, consts_ok,
         &collided, &last_wa, &last_ws, &last_r85, &last_r86);
 
-    ctx->gpr[80] = spu_make_preferred_u32(r80);
-    ctx->gpr[82] = spu_make_preferred_u32((uint32_t)r82);
+    ctx->gpr[80] = e2_pref_u32(r80);
+    ctx->gpr[82] = e2_pref_u32((uint32_t)r82);
     if (rc == 1) {
         ctx->gpr[17] = spu__fst(_mm_set1_ps(last_wa));
         ctx->gpr[9]  = spu__fst(_mm_set1_ps(last_ws));
@@ -381,11 +428,20 @@ static inline __attribute__((always_inline)) void e2_phase_50E8(
     float f_01; memcpy(&f_01, &u_01, 4);
     const __m128 v_01 = _mm_set1_ps(f_01);
     uint32_t b = r108;
-    for (int32_t k = 0; k < r88; k++, b += 208u) {
-        const __m128 p70 = spu__xfq(spu_nk_ld_f4(ls, b + 0x70u));
-        const __m128 v80 = spu__xfq(spu_nk_ld_f4(ls, b + 0x80u));
-        const __m128 d = _mm_and_ps(_mm_sub_ps(p70, v80), mask_not_z);
-        spu_nk_st_f4(ls, b + 0x90u, _mm_mul_ps(d, v_01));
+    if (__builtin_expect((uint64_t)(uint32_t)r88 * 208ull <= (uint64_t)(SPU_LS_SIZE - r108), 1)) {
+        for (int32_t k = 0; k < r88; k++, b += 208u) {
+            const __m128 p70 = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x70u));
+            const __m128 v80 = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x80u));
+            const __m128 d   = _mm_and_ps(_mm_sub_ps(p70, v80), mask_not_z);
+            spu_nk_st_f4_raw(ls, b + 0x90u, _mm_mul_ps(d, v_01));
+        }
+    } else {
+        for (int32_t k = 0; k < r88; k++, b += 208u) {
+            const __m128 p70 = spu__xfq(spu_nk_ld_f4(ls, b + 0x70u));
+            const __m128 v80 = spu__xfq(spu_nk_ld_f4(ls, b + 0x80u));
+            const __m128 d   = _mm_and_ps(_mm_sub_ps(p70, v80), mask_not_z);
+            spu_nk_st_f4(ls, b + 0x90u, _mm_mul_ps(d, v_01));
+        }
     }
 }
 
@@ -395,29 +451,49 @@ static inline __attribute__((always_inline)) void e2_phase_5040(
     const __m128 mask_z = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0)); /* fsmbi(0xF0) */
     const __m128 pad = _mm_setr_ps(r94_f, r94_f, 0.0f, r94_f);
     uint32_t b = r108;
-    for (int32_t k = 0; k < r88; k++, b += 208u) {
-        const __m128 v80 = spu__xfq(spu_nk_ld_f4(ls, b + 0x80u));
-        const __m128 v90 = spu__xfq(spu_nk_ld_f4(ls, b + 0x90u));
-        const __m128 sum = _mm_add_ps(v80, v90);
-        const __m128 v_max = _mm_set1_ps(e2_rd_f32(ls, b + 0x10u));
-        const __m128 clamped = e2_5AE0_clamp(sum, v_max);
-        spu_nk_st_f4(ls, b + 0x80u, clamped);
+    if (__builtin_expect((uint64_t)(uint32_t)r88 * 208ull <= (uint64_t)(SPU_LS_SIZE - r108), 1)) {
+        for (int32_t k = 0; k < r88; k++, b += 208u) {
+            const __m128 v80  = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x80u));
+            const __m128 v90  = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x90u));
+            const __m128 hdr  = spu_nk_ld_f4_raw(ls, b + 0x10u); /* word0 = max_spd, word2 = dt */
+            const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00));
+            spu_nk_st_f4_raw(ls, b + 0x80u, clamped);
 
-        const __m128 v_dt = _mm_set1_ps(e2_rd_f32(ls, b + 24u));
-        const __m128 p0   = spu__xfq(spu_nk_ld_f4(ls, b + 0x30u));
-        const __m128 zval = _mm_set1_ps(e2_rd_f32(ls, b + 0x20u));
-        const __m128 p1   = e2_fma(spu__xfq(v_dt), spu__xfq(clamped), p0);
-        const __m128 r87  = _mm_blendv_ps(spu__xfq(p1), zval, mask_z);
-        const __m128 gt   = _mm_cmpgt_ps(spu__xfq(r87), p0);
-        const __m128 bmax = _mm_blendv_ps(p0, r87, gt);
-        const __m128 bmin = _mm_blendv_ps(r87, p0, gt);
-        spu_nk_st_f4(ls, b + 0xB0u, _mm_sub_ps(spu__xfq(bmin), pad));
-        spu_nk_st_f4(ls, b + 0xC0u, _mm_add_ps(spu__xfq(bmax), pad));
+            const __m128 v_dt = spu__xfq(_mm_shuffle_ps(hdr, hdr, 0xAA));
+            const __m128 p0   = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x30u));
+            const __m128 zval = _mm_set1_ps(e2_rd_f32_raw(ls, b + 0x20u));
+            const __m128 p1   = e2_fma(v_dt, spu__xfq(clamped), p0);
+            const __m128 r87  = _mm_blendv_ps(spu__xfq(p1), zval, mask_z);
+            const __m128 gt   = _mm_cmpgt_ps(spu__xfq(r87), p0);
+            const __m128 bmax = _mm_blendv_ps(p0, r87, gt);
+            const __m128 bmin = _mm_blendv_ps(r87, p0, gt);
+            spu_nk_st_f4_raw(ls, b + 0xB0u, _mm_sub_ps(spu__xfq(bmin), pad));
+            spu_nk_st_f4_raw(ls, b + 0xC0u, _mm_add_ps(spu__xfq(bmax), pad));
+        }
+    } else {
+        for (int32_t k = 0; k < r88; k++, b += 208u) {
+            const __m128 v80 = spu__xfq(spu_nk_ld_f4(ls, b + 0x80u));
+            const __m128 v90 = spu__xfq(spu_nk_ld_f4(ls, b + 0x90u));
+            const __m128 sum = _mm_add_ps(v80, v90);
+            const __m128 v_max = _mm_set1_ps(e2_rd_f32(ls, b + 0x10u));
+            const __m128 clamped = e2_5AE0_clamp(sum, v_max);
+            spu_nk_st_f4(ls, b + 0x80u, clamped);
+
+            const __m128 v_dt = _mm_set1_ps(e2_rd_f32(ls, b + 24u));
+            const __m128 p0   = spu__xfq(spu_nk_ld_f4(ls, b + 0x30u));
+            const __m128 zval = _mm_set1_ps(e2_rd_f32(ls, b + 0x20u));
+            const __m128 p1   = e2_fma(spu__xfq(v_dt), spu__xfq(clamped), p0);
+            const __m128 r87  = _mm_blendv_ps(spu__xfq(p1), zval, mask_z);
+            const __m128 gt   = _mm_cmpgt_ps(spu__xfq(r87), p0);
+            const __m128 bmax = _mm_blendv_ps(p0, r87, gt);
+            const __m128 bmin = _mm_blendv_ps(r87, p0, gt);
+            spu_nk_st_f4(ls, b + 0xB0u, _mm_sub_ps(spu__xfq(bmin), pad));
+            spu_nk_st_f4(ls, b + 0xC0u, _mm_add_ps(spu__xfq(bmax), pad));
+        }
     }
 }
 
-/* Kernel 2: Whole 10-iteration solver at 00004E50 (when r101 <= 0 -> jumps to 0x55B0).
- * Returns 1 if completed (caller jumps to 0x55B0), 0 to fall back to lifted 0x4E50. */
+/* Kernel 2: Whole 10-iteration solver at 00004E50 (when r101 <= 0 -> jumps to 0x55B0). */
 static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
     uint8_t* __restrict ls = ctx->ls;
     const uint32_t r1   = ctx->gpr[1]._u32[0];
@@ -442,6 +518,192 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
     uint32_t u_110 = 0x0DA2425Fu;
     float r110_f; memcpy(&r110_f, &u_110, 4);
     const float r94_f = e2_xfq1(ctx->gpr[94]._f32[0]);
+
+    /* Fast path: aligned SoA AABB cache for up to 512 bodies (non-wrapping & disjoint from r1 scratch). */
+    const uint32_t total_bytes = (uint32_t)r88 * 208u;
+    if (__builtin_expect(r88 <= 512 &&
+                         r108 <= SPU_LS_SIZE && (uint64_t)total_bytes <= (uint64_t)(SPU_LS_SIZE - r108) &&
+                         r1 + 64u <= SPU_LS_SIZE &&
+                         (r1 + 64u <= r108 || r1 >= r108 + total_bytes), 1)) {
+        __attribute__((aligned(32))) float minx[512], miny[512], minz[512];
+        __attribute__((aligned(32))) float maxx[512], maxy[512], maxz[512];
+        const __m128 mask_z = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0));
+        const __m128 pad    = _mm_setr_ps(r94_f, r94_f, 0.0f, r94_f);
+
+        /* Populate SoA AABBs once before iteration 0; pad tail to multiple of 8 with empty boxes. */
+        uint32_t b = r108;
+        for (int32_t k = 0; k < r88; k++, b += 208u) {
+            const __m128 amin = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0xB0u));
+            const __m128 amax = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0xC0u));
+            minx[k] = _mm_cvtss_f32(amin);
+            miny[k] = _mm_cvtss_f32(_mm_shuffle_ps(amin, amin, 0x55));
+            minz[k] = _mm_cvtss_f32(_mm_shuffle_ps(amin, amin, 0xAA));
+            maxx[k] = _mm_cvtss_f32(amax);
+            maxy[k] = _mm_cvtss_f32(_mm_shuffle_ps(amax, amax, 0x55));
+            maxz[k] = _mm_cvtss_f32(_mm_shuffle_ps(amax, amax, 0xAA));
+        }
+        const int32_t r88_pad = (r88 + 7) & ~7;
+        for (int32_t k = r88; k < r88_pad; k++) {
+            minx[k] = 3.402823466e+38f; miny[k] = 3.402823466e+38f; minz[k] = 3.402823466e+38f;
+            maxx[k] = -3.402823466e+38f; maxy[k] = -3.402823466e+38f; maxz[k] = -3.402823466e+38f;
+        }
+
+        for (int iter = 0; iter < 10; iter++) {
+            e2_phase_50E8(ls, r108, r88);
+
+            for (int32_t i = 0; i < r88 - 1; i++) {
+                const float aix0 = minx[i], aiy0 = miny[i], aiz0 = minz[i];
+                const float aix1 = maxx[i], aiy1 = maxy[i], aiz1 = maxz[i];
+                const uint32_t r81 = r108 + (uint32_t)i * 208u;
+
+                int i_meta = 0, i_loaded = 0;
+                uint32_t i_id0 = 0, i_id8 = 0;
+                uint8_t i_f12 = 0, i_f13 = 0;
+                __m128 i_p0 = _mm_setzero_ps(), i_v80 = _mm_setzero_ps();
+                float i_h = 0.0f;
+
+#if defined(__AVX2__)
+                const __m256 v_aminx = _mm256_set1_ps(aix0);
+                const __m256 v_aminy = _mm256_set1_ps(aiy0);
+                const __m256 v_amaxx = _mm256_set1_ps(aix1);
+                const __m256 v_amaxy = _mm256_set1_ps(aiy1);
+                int32_t j_base = (i + 1) & ~7;
+                uint32_t lane_mask = (~0u) << ((uint32_t)(i + 1) & 7u);
+                for (; j_base < r88; j_base += 8, lane_mask = 0xFFu) {
+                    const __m256 m_x = _mm256_and_ps(
+                        _mm256_cmp_ps(_mm256_load_ps(&maxx[j_base]), v_aminx, _CMP_GT_OQ),
+                        _mm256_cmp_ps(v_amaxx, _mm256_load_ps(&minx[j_base]), _CMP_GT_OQ));
+                    const __m256 m_y = _mm256_and_ps(
+                        _mm256_cmp_ps(_mm256_load_ps(&maxy[j_base]), v_aminy, _CMP_GT_OQ),
+                        _mm256_cmp_ps(v_amaxy, _mm256_load_ps(&miny[j_base]), _CMP_GT_OQ));
+                    uint32_t mask = (uint32_t)_mm256_movemask_ps(_mm256_and_ps(m_x, m_y)) & lane_mask;
+                    while (__builtin_expect(mask != 0u, 0)) {
+                        const int bit = __builtin_ctz(mask);
+                        mask &= mask - 1u;
+                        const int32_t j = j_base + bit;
+                        if (maxz[j] > aiz0 && aiz1 > minz[j]) {
+                            const uint32_t r80 = r108 + (uint32_t)j * 208u;
+                            if (!i_meta) {
+                                i_id0 = spu_nk_rd32_be_raw(ls, r81 + 0x00u);
+                                i_id8 = spu_nk_rd32_be_raw(ls, r81 + 0x08u);
+                                i_f12 = ls[r81 + 12u];
+                                i_f13 = ls[r81 + 13u];
+                                i_meta = 1;
+                            }
+                            const uint32_t j_id0 = spu_nk_rd32_be_raw(ls, r80 + 0x00u);
+                            const uint32_t j_id8 = spu_nk_rd32_be_raw(ls, r80 + 0x08u);
+                            if (i_id0 != j_id8 && i_id8 != j_id0) {
+                                const uint8_t j_f12 = ls[r80 + 12u];
+                                const uint8_t j_f13 = ls[r80 + 13u];
+                                const float w_a = (i_f12 != 0u && j_f13 != 0u) ? 1.0f : 0.0f;
+                                const float w_b = (j_f12 != 0u && i_f13 != 0u) ? 1.0f : 0.0f;
+                                const float w_s = w_a + w_b;
+                                if (w_s != 0.0f) {
+                                    if (!i_loaded) {
+                                        i_p0  = spu__xfq(spu_nk_ld_f4_raw(ls, r81 + 0x30u));
+                                        i_v80 = spu__xfq(spu_nk_ld_f4_raw(ls, r81 + 0x80u));
+                                        i_h   = e2_xfq1(e2_rd_f32_raw(ls, r81 + 24u));
+                                        i_loaded = 1;
+                                    }
+                                    __m128 l85, l86;
+                                    e2_narrowphase_5128(ls, r1, r81, r80, w_a, w_s, i_p0, i_v80, i_h,
+                                                        r94_f, r110_f, &l85, &l86);
+                                }
+                            }
+                        }
+                    }
+                }
+#else
+                const __m128 v_aminx = _mm_set1_ps(aix0);
+                const __m128 v_aminy = _mm_set1_ps(aiy0);
+                const __m128 v_amaxx = _mm_set1_ps(aix1);
+                const __m128 v_amaxy = _mm_set1_ps(aiy1);
+                int32_t j_base = (i + 1) & ~3;
+                uint32_t lane_mask = (~0u) << ((uint32_t)(i + 1) & 3u);
+                for (; j_base < r88; j_base += 4, lane_mask = 0xFu) {
+                    const __m128 m_x = _mm_and_ps(
+                        _mm_cmpgt_ps(_mm_load_ps(&maxx[j_base]), v_aminx),
+                        _mm_cmpgt_ps(v_amaxx, _mm_load_ps(&minx[j_base])));
+                    const __m128 m_y = _mm_and_ps(
+                        _mm_cmpgt_ps(_mm_load_ps(&maxy[j_base]), v_aminy),
+                        _mm_cmpgt_ps(v_amaxy, _mm_load_ps(&miny[j_base])));
+                    uint32_t mask = (uint32_t)_mm_movemask_ps(_mm_and_ps(m_x, m_y)) & lane_mask;
+                    while (__builtin_expect(mask != 0u, 0)) {
+                        const int bit = __builtin_ctz(mask);
+                        mask &= mask - 1u;
+                        const int32_t j = j_base + bit;
+                        if (maxz[j] > aiz0 && aiz1 > minz[j]) {
+                            const uint32_t r80 = r108 + (uint32_t)j * 208u;
+                            if (!i_meta) {
+                                i_id0 = spu_nk_rd32_be_raw(ls, r81 + 0x00u);
+                                i_id8 = spu_nk_rd32_be_raw(ls, r81 + 0x08u);
+                                i_f12 = ls[r81 + 12u];
+                                i_f13 = ls[r81 + 13u];
+                                i_meta = 1;
+                            }
+                            const uint32_t j_id0 = spu_nk_rd32_be_raw(ls, r80 + 0x00u);
+                            const uint32_t j_id8 = spu_nk_rd32_be_raw(ls, r80 + 0x08u);
+                            if (i_id0 != j_id8 && i_id8 != j_id0) {
+                                const uint8_t j_f12 = ls[r80 + 12u];
+                                const uint8_t j_f13 = ls[r80 + 13u];
+                                const float w_a = (i_f12 != 0u && j_f13 != 0u) ? 1.0f : 0.0f;
+                                const float w_b = (j_f12 != 0u && i_f13 != 0u) ? 1.0f : 0.0f;
+                                const float w_s = w_a + w_b;
+                                if (w_s != 0.0f) {
+                                    if (!i_loaded) {
+                                        i_p0  = spu__xfq(spu_nk_ld_f4_raw(ls, r81 + 0x30u));
+                                        i_v80 = spu__xfq(spu_nk_ld_f4_raw(ls, r81 + 0x80u));
+                                        i_h   = e2_xfq1(e2_rd_f32_raw(ls, r81 + 24u));
+                                        i_loaded = 1;
+                                    }
+                                    __m128 l85, l86;
+                                    e2_narrowphase_5128(ls, r1, r81, r80, w_a, w_s, i_p0, i_v80, i_h,
+                                                        r94_f, r110_f, &l85, &l86);
+                                }
+                            }
+                        }
+                    }
+                }
+#endif
+            }
+
+            /* Phase 5040 fused with SoA AABB cache update. */
+            b = r108;
+            for (int32_t k = 0; k < r88; k++, b += 208u) {
+                const __m128 v80  = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x80u));
+                const __m128 v90  = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x90u));
+                const __m128 hdr  = spu_nk_ld_f4_raw(ls, b + 0x10u);
+                const __m128 clamped = e2_5AE0_clamp(_mm_add_ps(v80, v90), _mm_shuffle_ps(hdr, hdr, 0x00));
+                spu_nk_st_f4_raw(ls, b + 0x80u, clamped);
+
+                const __m128 v_dt = spu__xfq(_mm_shuffle_ps(hdr, hdr, 0xAA));
+                const __m128 p0   = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0x30u));
+                const __m128 zval = _mm_set1_ps(e2_rd_f32_raw(ls, b + 0x20u));
+                const __m128 p1   = e2_fma(v_dt, spu__xfq(clamped), p0);
+                const __m128 r87  = _mm_blendv_ps(spu__xfq(p1), zval, mask_z);
+                const __m128 gt   = _mm_cmpgt_ps(spu__xfq(r87), p0);
+                const __m128 bmax = _mm_blendv_ps(p0, r87, gt);
+                const __m128 bmin = _mm_blendv_ps(r87, p0, gt);
+                const __m128 out_min = _mm_sub_ps(spu__xfq(bmin), pad);
+                const __m128 out_max = _mm_add_ps(spu__xfq(bmax), pad);
+                spu_nk_st_f4_raw(ls, b + 0xB0u, out_min);
+                spu_nk_st_f4_raw(ls, b + 0xC0u, out_max);
+
+                if (iter < 9) {
+                    const __m128 cmn = spu__xfq(out_min);
+                    const __m128 cmx = spu__xfq(out_max);
+                    minx[k] = _mm_cvtss_f32(cmn);
+                    miny[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmn, cmn, 0x55));
+                    minz[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmn, cmn, 0xAA));
+                    maxx[k] = _mm_cvtss_f32(cmx);
+                    maxy[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmx, cmx, 0x55));
+                    maxz[k] = _mm_cvtss_f32(_mm_shuffle_ps(cmx, cmx, 0xAA));
+                }
+            }
+        }
+        ctx->gpr[107] = spu_il(10);
+        return 1;
+    }
 
     for (int iter = 0; iter < 10; iter++) {
         e2_phase_50E8(ls, r108, r88);
@@ -479,9 +741,9 @@ static __attribute__((noinline)) int spu_nk_e2128_5040(spu_context* ctx) {
     if (__builtin_expect(r82 != 0 || (r108 & 15u) != 0u || r88 <= 0, 0)) return 0;
     const float r94_f = e2_xfq1(ctx->gpr[94]._f32[0]);
     e2_phase_5040(ctx->ls, r108, r88, r94_f);
-    ctx->gpr[80]  = spu_make_preferred_u32(r108 + (uint32_t)r88 * 208u);
-    ctx->gpr[82]  = spu_make_preferred_u32((uint32_t)r88);
-    ctx->gpr[107] = spu_make_preferred_u32(ctx->gpr[107]._u32[0] + 1u);
+    ctx->gpr[80]  = e2_pref_u32(r108 + (uint32_t)r88 * 208u);
+    ctx->gpr[82]  = e2_pref_u32((uint32_t)r88);
+    ctx->gpr[107] = e2_pref_u32(ctx->gpr[107]._u32[0] + 1u);
     return 1;
 }
 
@@ -497,21 +759,36 @@ static __attribute__((noinline)) int spu_nk_e2128_52A8(spu_context* ctx) {
     const __m128 amin = spu__xfq(spu_nk_ld_f4(ls, r89 + 0x00u));
     const __m128 amax = spu__xfq(spu_nk_ld_f4(ls, r89 + 0x10u));
     uint32_t r83 = r109;
-    for (int32_t r87 = 0; r87 < r101; r87++, r83 += 48u) {
-        const __m128 bmin = spu__xfq(spu_nk_ld_f4(ls, r83 + 0x00u));
-        const __m128 bmax = spu__xfq(spu_nk_ld_f4(ls, r83 + 0x10u));
-        const __m128 cmp  = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
-        if (__builtin_expect((_mm_movemask_ps(cmp) & 7) == 7, 0)) {
-            ctx->gpr[83] = spu_make_preferred_u32(r83);
-            ctx->gpr[87] = spu_make_preferred_u32((uint32_t)r87);
-            ctx->gpr[89] = spu_make_preferred_u32(r89);
-            ctx->gpr[96] = spu_ilhu(0x3F00);
-            return 1;
+    if (__builtin_expect(r109 <= SPU_LS_SIZE && (uint64_t)(uint32_t)r101 * 48ull <= (uint64_t)(SPU_LS_SIZE - r109), 1)) {
+        for (int32_t r87 = 0; r87 < r101; r87++, r83 += 48u) {
+            const __m128 bmin = spu__xfq(spu_nk_ld_f4_raw(ls, r83 + 0x00u));
+            const __m128 bmax = spu__xfq(spu_nk_ld_f4_raw(ls, r83 + 0x10u));
+            const __m128 cmp  = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
+            if (__builtin_expect((_mm_movemask_ps(cmp) & 7) == 7, 0)) {
+                ctx->gpr[83] = e2_pref_u32(r83);
+                ctx->gpr[87] = e2_pref_u32((uint32_t)r87);
+                ctx->gpr[89] = e2_pref_u32(r89);
+                ctx->gpr[96] = spu_ilhu(0x3F00);
+                return 1;
+            }
+        }
+    } else {
+        for (int32_t r87 = 0; r87 < r101; r87++, r83 += 48u) {
+            const __m128 bmin = spu__xfq(spu_nk_ld_f4(ls, r83 + 0x00u));
+            const __m128 bmax = spu__xfq(spu_nk_ld_f4(ls, r83 + 0x10u));
+            const __m128 cmp  = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
+            if (__builtin_expect((_mm_movemask_ps(cmp) & 7) == 7, 0)) {
+                ctx->gpr[83] = e2_pref_u32(r83);
+                ctx->gpr[87] = e2_pref_u32((uint32_t)r87);
+                ctx->gpr[89] = e2_pref_u32(r89);
+                ctx->gpr[96] = spu_ilhu(0x3F00);
+                return 1;
+            }
         }
     }
-    ctx->gpr[83] = spu_make_preferred_u32(r83);
-    ctx->gpr[87] = spu_make_preferred_u32((uint32_t)r101);
-    ctx->gpr[89] = spu_make_preferred_u32(r89);
+    ctx->gpr[83] = e2_pref_u32(r83);
+    ctx->gpr[87] = e2_pref_u32((uint32_t)r101);
+    ctx->gpr[89] = e2_pref_u32(r89);
     ctx->gpr[96] = spu_ilhu(0x3F00);
     return 0;
 }

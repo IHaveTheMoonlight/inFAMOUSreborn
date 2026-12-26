@@ -145,6 +145,12 @@ int blood_hybrid_rsx_texture_decode(u32 rsx_fmt, u32 w, u32 h, u32 pitch, int ar
 int blood_hybrid_rsx_vertex_attrib_size(u32 vtype, u32 num_components, u32* out_size);
 int blood_hybrid_rsx_vertex_element_index(u32 vertex_id, u32 base_index, u32 frequency, int modulo, u32* out_idx);
 int blood_hybrid_rsx_vertex_decode_element(u32 vtype, u32 size, const u8* src, size_t src_len, float out4[4]);
+int blood_hybrid_rsx_vertex_decode_batch(u32 vtype, u32 size, u32 stride,
+                                         const u8* src, size_t src_len,
+                                         u64 count, float* dst, size_t dst_len,
+                                         u64* out_decoded);
+int blood_hybrid_rsx_tc_packet_upload(u32 method, u32 count, const u32* words,
+                                      float* constants, u32 state4[4]);
 int blood_hybrid_rsx_get_tiled_pitch_size(u32 size, u32* out_pitch);
 
 /* Native Blood PPU & SPU CPU Core (ps3_ppu + ps3_spu, Module #18). */
@@ -156,6 +162,28 @@ int blood_hybrid_ppu_cntlzw(u32 v, u64* out_val);
 int blood_hybrid_spu_mfc_classify(u32 cmd, u32* out_flags);
 int blood_hybrid_spu_channel_is_mfc(u32 ch, int* out_is_mfc);
 int blood_hybrid_spu_shufb(const u8 a16[16], const u8 b16[16], const u8 pat16[16], u8 out16[16]);
+
+/* Native Blood Recompiled Kernel Exports (setjmp-free @overflow(wrap)). */
+int blood_hybrid_spu_eC2C0_F620(u8* ls, size_t ls_len, u32 addr, u32 size_bytes,
+                                const u8 pat16[16], u32 out_state[2]);
+int blood_hybrid_ppu_47B898_table_search(const u8* data_be, size_t data_len,
+                                         u32 count, u32 needle, int* out_idx);
+int blood_hybrid_ppu_0041D028(const u8 slot16[16], u32 target, u32* out_done);
+int blood_hybrid_ppu_004BCB70(u8* dst, size_t dst_len, u32 count, u32 val, int* out_written);
+int blood_hybrid_spu_28F0(u8 ls16[16], u32 out_words[8], int* out_tag);
+int blood_hybrid_spu_2930(u32 start_bit, u32 bit_len, u32 out8[8]);
+int blood_hybrid_rsx_vtx_bswap_unpack(const u8* src_be, size_t src_len,
+                                      u8* dst_le, size_t dst_len, u64 vec4_count);
+int blood_hybrid_rsx_count_key_transitions(const u32* lo, size_t lo_len,
+                                           const u32* hi, size_t hi_len,
+                                           u64 init_prev, u64* out_count);
+int blood_hybrid_spu_e3D90_4210_sort(const u8* in_records, size_t in_len,
+                                     u8* out_payloads, size_t out_len,
+                                     u8 hdr240[240], u32 count);
+int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16[16],
+                                     const u8* qaabb_bytes, size_t qaabb_len,
+                                     u8* vis_out, size_t vis_len, u64 count,
+                                     u64* out_visible);
 
 /* Record a fallback when a Blood-decompiled shader fails D3DCompile. */
 void blood_hybrid_note_fallback(blood_module_id mod, const char* reason);

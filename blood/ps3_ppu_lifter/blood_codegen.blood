@@ -42,24 +42,28 @@ priv struct EmitCtx {
     pub is_multiblock: bool
 }
 
+@inline
 priv fn push_indent(mut b: std.bytes.Bytes, depth: u64) {
     for _i in 0u64..depth {
         b.push_str("    ")
     }
 }
 
+@inline
 priv fn push_u32_hex(mut b: std.bytes.Bytes, v: u32) {
     b.push_str("0x")
     b.push_hex(v.to_u64(), 8u64, .Upper)
     b.push_str("u32")
 }
 
+@inline
 priv fn push_u64_hex(mut b: std.bytes.Bytes, v: u64) {
     b.push_str("0x")
     b.push_hex(v, 16u64, .Upper)
     b.push_str("u64")
 }
 
+@inline
 priv fn push_i64_lit(mut b: std.bytes.Bytes, v: i64) {
     if v < 0i64 {
         b.push_str("(")
@@ -71,6 +75,8 @@ priv fn push_i64_lit(mut b: std.bytes.Bytes, v: i64) {
     }
 }
 
+@inline
+@overflow(wrap)
 priv fn push_gpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     let idx = r & 31u8
     let bit = 1u32 << idx.to_u32()
@@ -84,6 +90,8 @@ priv fn push_gpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     }
 }
 
+@inline
+@overflow(wrap)
 priv fn push_fpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     let idx = r & 31u8
     let bit = 1u32 << idx.to_u32()
@@ -97,6 +105,8 @@ priv fn push_fpr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     }
 }
 
+@inline
+@overflow(wrap)
 priv fn push_vr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     let idx = r & 31u8
     let bit = 1u32 << idx.to_u32()
@@ -110,6 +120,7 @@ priv fn push_vr(mut b: std.bytes.Bytes, ec: EmitCtx, r: u8) {
     }
 }
 
+@inline
 priv fn push_ea_disp(mut b: std.bytes.Bytes, ec: EmitCtx, ra: u8, disp: i32) {
     if ra == 0u8 {
         push_u32_hex(mut b, disp.to_u32())

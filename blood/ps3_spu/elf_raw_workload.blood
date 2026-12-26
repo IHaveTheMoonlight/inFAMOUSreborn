@@ -126,10 +126,60 @@ pub struct SpuWorkloadEntry {
 
 pub struct SpuWorkloadRegistry {
     pub entries: Vec<SpuWorkloadEntry>
+    pub hash: [u32; 512]
 }
 
 pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
-    SpuWorkloadRegistry { entries: [] }
+    SpuWorkloadRegistry { entries: [], hash: [0u32; 512] }
+}
+
+@inline
+@overflow(wrap)
+priv fn wl_hash_slot(fp: u64) -> u64 {
+    let h0 = fp ^ (fp >> 33u64)
+    let h1 = h0.wrapping_mul(0xff51afd7ed558ccdu64)
+    let h2 = h1 ^ (h1 >> 33u64)
+    h2 & 511u64
+}
+
+priv fn wl_find_index(reg: SpuWorkloadRegistry, fingerprint: u64) -> Option<u64> {
+    if reg.entries.len() <= 512u64 {
+        let slot = wl_hash_slot(fingerprint)
+        let n = 0u64
+        while n < 512u64 {
+            let v = reg.hash[slot]
+            if v == 0u32 { return .None }
+            let idx = (v - 1u32).to_u64()
+            if idx < reg.entries.len() && reg.entries[idx].fingerprint == fingerprint {
+                return .Some(idx)
+            }
+            slot = (slot + 1u64) & 511u64
+            n = n + 1u64
+        }
+        .None
+    } else {
+        for i in 0u64..reg.entries.len() {
+            if reg.entries[i].fingerprint == fingerprint {
+                return .Some(i)
+            }
+        }
+        .None
+    }
+}
+
+@overflow(wrap)
+priv fn wl_hash_publish(mut reg: SpuWorkloadRegistry, fingerprint: u64, idx: u64) {
+    let slot = wl_hash_slot(fingerprint)
+    let n = 0u64
+    while n < 512u64 {
+        let si = slot
+        if reg.hash[si] == 0u32 {
+            reg.hash[si] = (idx + 1u64).to_u32()
+            return
+        }
+        slot = (slot + 1u64) & 511u64
+        n = n + 1u64
+    }
 }
 
 pub fn SpuWorkloadRegistry.register(
@@ -139,25 +189,27 @@ pub fn SpuWorkloadRegistry.register(
     entry_pc: u32,
     name: str,
 ) {
-    for i in 0u64..reg.entries.len() {
-        if reg.entries[i].fingerprint == fingerprint {
-            reg.entries[i] = SpuWorkloadEntry { fingerprint, image_id, entry_pc, name: name.clone() }
-            return
-        }
+    let found = wl_find_index(reg, fingerprint)
+    if found is .Some(idx) {
+        reg.entries[idx] = SpuWorkloadEntry { fingerprint, image_id, entry_pc, name: name.clone() }
+        return
     }
+    let idx = reg.entries.len()
     reg.entries.push(SpuWorkloadEntry { fingerprint, image_id, entry_pc, name: name.clone() })
+    if idx < 512u64 {
+        wl_hash_publish(mut reg, fingerprint, idx)
+    }
 }
 
 pub fn SpuWorkloadRegistry.find(reg: SpuWorkloadRegistry, fingerprint: u64) -> Option<SpuWorkloadEntry> {
-    for i in 0u64..reg.entries.len() {
-        if reg.entries[i].fingerprint == fingerprint {
-            return .Some(SpuWorkloadEntry {
-                fingerprint: reg.entries[i].fingerprint,
-                image_id: reg.entries[i].image_id,
-                entry_pc: reg.entries[i].entry_pc,
-                name: reg.entries[i].name.clone(),
-            })
-        }
+    let found = wl_find_index(reg, fingerprint)
+    if found is .Some(i) {
+        return .Some(SpuWorkloadEntry {
+            fingerprint: reg.entries[i].fingerprint,
+            image_id: reg.entries[i].image_id,
+            entry_pc: reg.entries[i].entry_pc,
+            name: reg.entries[i].name.clone(),
+        })
     }
     .None
 }

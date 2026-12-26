@@ -1242,9 +1242,12 @@ pub fn vpost_convert_and_scale(
     let ch = if in_fmt == CELL_VPOST_PIC_FMT_YUV422P { in_h } else { (in_h + 1u32) / 2u32 }
     let u_base = y_sz
     let v_base = y_sz + cw.to_u64() * ch.to_u64()
+    let cx_scale = cw.to_f64() / in_w.to_f64()
+    let cy_scale = ch.to_f64() / in_h.to_f64()
 
     for dy in 0u32..out_h {
         let fy = dy.to_f64() * sy_scale
+        let cfy = fy * cy_scale
         for dx in 0u32..out_w {
             let fx = dx.to_f64() * sx_scale
             let r: u8 = 0u8
@@ -1253,8 +1256,7 @@ pub fn vpost_convert_and_scale(
             let a: u8 = 255u8
             if in_fmt == CELL_VPOST_PIC_FMT_YUV420P || in_fmt == CELL_VPOST_PIC_FMT_YUV422P {
                 let yv = vpost_bilinear_plane(src, 0u64, in_w, in_h, fx, fy)
-                let cfx = fx * (cw.to_f64() / in_w.to_f64())
-                let cfy = fy * (ch.to_f64() / in_h.to_f64())
+                let cfx = fx * cx_scale
                 let uv = vpost_bilinear_plane(src, u_base, cw, ch, cfx, cfy)
                 let vv = vpost_bilinear_plane(src, v_base, cw, ch, cfx, cfy)
                 let (rr, gg, bb) = vpost_yuv_to_rgb(yv, uv, vv)

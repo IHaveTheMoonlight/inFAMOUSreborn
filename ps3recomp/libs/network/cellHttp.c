@@ -12,6 +12,16 @@
 #include <string.h>
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
 
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
+  #include <immintrin.h>
+  #if defined(_MSC_VER)
+    #include <intrin.h>
+    static inline u32 http_ctz32(u32 x) { unsigned long i = 0; _BitScanForward(&i, x); return (u32)i; }
+  #else
+    static inline u32 http_ctz32(u32 x) { return (u32)__builtin_ctz(x); }
+  #endif
+#endif
+
 /* ---------------------------------------------------------------------------
  * Platform socket abstraction
  * -----------------------------------------------------------------------*/
@@ -161,40 +171,220 @@ static int http_send_all(http_socket_t sock, const char* data, u32 len)
     return 0;
 }
 
+/* Fast bounded string copy without strncpy's full-buffer zero-padding. */
+static void http_copy_cstr(char* dst, size_t cap, const char* src)
+{
+    if (!cap) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* Bounds-checked append helpers for HTTP request/URL formatting. */
+static size_t http_buf_append_bytes(char* dst, size_t cap, size_t pos, const char* s, size_t n)
+{
+    if (pos + 1 >= cap) return pos;
+    size_t avail = cap - 1 - pos;
+    if (n > avail) n = avail;
+    memcpy(dst + pos, s, n);
+    return pos + n;
+}
+
+static size_t http_buf_append_cstr(char* dst, size_t cap, size_t pos, const char* s)
+{
+    return s ? http_buf_append_bytes(dst, cap, pos, s, strlen(s)) : pos;
+}
+
+static size_t http_buf_append_u64(char* dst, size_t cap, size_t pos, u64 v)
+{
+    char tmp[24];
+    size_t i = sizeof(tmp);
+    do {
+        tmp[--i] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    return http_buf_append_bytes(dst, cap, pos, tmp + i, sizeof(tmp) - i);
+}
+
 /* Find "\r\n\r\n" in a buffer, return pointer to start of body or NULL. */
 static const char* http_find_header_end(const char* buf, u32 len)
 {
     if (len < 4)
         return NULL;
-    for (u32 i = 0; i <= len - 4; i++) {
-        if (buf[i] == '\r' && buf[i+1] == '\n' &&
-            buf[i+2] == '\r' && buf[i+3] == '\n')
-            return buf + i + 4;
+    const u32 limit = len - 3;
+    u32 i = 0;
+
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+    const __m256i cr256 = _mm256_set1_epi8('\r');
+    while (i + 32 <= limit) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(buf + i));
+        u32 mask = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, cr256));
+        while (mask) {
+            u32 pos = i + http_ctz32(mask);
+            if (buf[pos + 1] == '\n' && buf[pos + 2] == '\r' && buf[pos + 3] == '\n')
+                return buf + pos + 4;
+            mask &= mask - 1u;
+        }
+        i += 32;
+    }
+#endif
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__AVX2__) || defined(__SSE4_1__))
+    const __m128i cr128 = _mm_set1_epi8('\r');
+    while (i + 16 <= limit) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(buf + i));
+        u32 mask = (u32)_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr128));
+        while (mask) {
+            u32 pos = i + http_ctz32(mask);
+            if (buf[pos + 1] == '\n' && buf[pos + 2] == '\r' && buf[pos + 3] == '\n')
+                return buf + pos + 4;
+            mask &= mask - 1u;
+        }
+        i += 16;
+    }
+#endif
+    while (i < limit) {
+        const char* p = (const char*)memchr(buf + i, '\r', (size_t)(limit - i));
+        if (!p) return NULL;
+        if (p[1] == '\n' && p[2] == '\r' && p[3] == '\n')
+            return p + 4;
+        i = (u32)(p - buf) + 1u;
     }
     return NULL;
 }
 
-/* Case-insensitive strstr for header matching. */
-static const char* http_strcasestr(const char* haystack, const char* needle)
+static inline unsigned char http_ascii_lower(unsigned char c)
 {
-    if (!haystack || !needle)
-        return NULL;
-    size_t nlen = strlen(needle);
-    if (nlen == 0)
-        return haystack;
-    for (; *haystack; haystack++) {
-        int match = 1;
-        for (size_t i = 0; i < nlen; i++) {
-            char a = haystack[i];
-            char b = needle[i];
-            if (a >= 'A' && a <= 'Z') a += 32;
-            if (b >= 'A' && b <= 'Z') b += 32;
-            if (a != b) { match = 0; break; }
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+}
+
+/* Length-bounded case-insensitive substring search (no NUL terminator needed). */
+static const char* http_memcasestr(const char* hay, u32 hay_len,
+                                   const char* needle, u32 needle_len)
+{
+    if (!hay || !needle) return NULL;
+    if (needle_len == 0) return hay;
+    if (hay_len < needle_len) return NULL;
+
+    const u32 limit = hay_len - needle_len + 1u;
+    const unsigned char f0_lo = http_ascii_lower((unsigned char)needle[0]);
+    const unsigned char f0_hi = (f0_lo >= 'a' && f0_lo <= 'z') ? (unsigned char)(f0_lo - 32) : f0_lo;
+    u32 i = 0;
+
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+    const __m256i v_lo = _mm256_set1_epi8((char)f0_lo);
+    const __m256i v_hi = _mm256_set1_epi8((char)f0_hi);
+    while (i + 32 <= limit) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(hay + i));
+        __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(v, v_lo),
+                                     _mm256_cmpeq_epi8(v, v_hi));
+        u32 mask = (u32)_mm256_movemask_epi8(eq);
+        while (mask) {
+            u32 pos = i + http_ctz32(mask);
+            u32 k = 1u;
+            for (; k < needle_len; k++) {
+                if (http_ascii_lower((unsigned char)hay[pos + k]) !=
+                    http_ascii_lower((unsigned char)needle[k]))
+                    break;
+            }
+            if (k == needle_len) return hay + pos;
+            mask &= mask - 1u;
         }
-        if (match)
-            return haystack;
+        i += 32;
+    }
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
+    const __m128i v_lo = _mm_set1_epi8((char)f0_lo);
+    const __m128i v_hi = _mm_set1_epi8((char)f0_hi);
+    while (i + 16 <= limit) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(hay + i));
+        __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(v, v_lo),
+                                  _mm_cmpeq_epi8(v, v_hi));
+        u32 mask = (u32)_mm_movemask_epi8(eq);
+        while (mask) {
+            u32 pos = i + http_ctz32(mask);
+            u32 k = 1u;
+            for (; k < needle_len; k++) {
+                if (http_ascii_lower((unsigned char)hay[pos + k]) !=
+                    http_ascii_lower((unsigned char)needle[k]))
+                    break;
+            }
+            if (k == needle_len) return hay + pos;
+            mask &= mask - 1u;
+        }
+        i += 16;
+    }
+#endif
+    for (; i < limit; i++) {
+        unsigned char c = (unsigned char)hay[i];
+        if (c != f0_lo && c != f0_hi) continue;
+        u32 k = 1u;
+        for (; k < needle_len; k++) {
+            if (http_ascii_lower((unsigned char)hay[i + k]) !=
+                http_ascii_lower((unsigned char)needle[k]))
+                break;
+        }
+        if (k == needle_len) return hay + i;
     }
     return NULL;
+}
+
+/* Parse "HTTP/major.minor status" directly without sscanf or copying hdr_buf. */
+static int http_parse_status_line(const char* buf, u32 len, s32* out_status)
+{
+    if (len < 9 || memcmp(buf, "HTTP/", 5) != 0)
+        return -1;
+    u32 p = 5;
+    if (p >= len || (unsigned char)(buf[p] - '0') > 9u) return -1;
+    while (p < len && (unsigned char)(buf[p] - '0') <= 9u) p++;
+    if (p >= len || buf[p++] != '.') return -1;
+    if (p >= len || (unsigned char)(buf[p] - '0') > 9u) return -1;
+    while (p < len && (unsigned char)(buf[p] - '0') <= 9u) p++;
+    while (p < len && (buf[p] == ' ' || buf[p] == '\t')) p++;
+    if (p >= len || (unsigned char)(buf[p] - '0') > 9u) {
+        char tmp[64];
+        u32 n = len < 63u ? len : 63u;
+        memcpy(tmp, buf, n);
+        tmp[n] = '\0';
+        int major = 0, minor = 0, status = 0;
+        if (sscanf(tmp, "HTTP/%d.%d %d", &major, &minor, &status) < 3) return -1;
+        *out_status = (s32)status;
+        return 0;
+    }
+    s32 status = 0;
+    while (p < len && (unsigned char)(buf[p] - '0') <= 9u) {
+        status = status * 10 + (buf[p] - '0');
+        p++;
+    }
+    *out_status = status;
+    return 0;
+}
+
+static u64 http_parse_u64_len(const char* p, const char* end)
+{
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    if (p < end && (unsigned char)(*p - '0') <= 9u) {
+        u64 val = 0;
+        const u64 max_div10 = (~(u64)0) / 10u;
+        while (p < end && (unsigned char)(*p - '0') <= 9u) {
+            u64 d = (u64)(*p - '0');
+            if (val > max_div10 || (val == max_div10 && d > 5u)) {
+                char tmp[64];
+                size_t n = (size_t)(end - p);
+                if (n > 63) n = 63;
+                memcpy(tmp, p, n); tmp[n] = '\0';
+                return (u64)strtoull(tmp, NULL, 10);
+            }
+            val = val * 10u + d;
+            p++;
+        }
+        return val;
+    }
+    char tmp[64];
+    size_t n = (size_t)(end - p);
+    if (n > 63) n = 63;
+    memcpy(tmp, p, n);
+    tmp[n] = '\0';
+    return (u64)strtoull(tmp, NULL, 10);
 }
 
 /* Parse the response headers that have been accumulated in hdr_buf.
@@ -203,35 +393,24 @@ static const char* http_strcasestr(const char* haystack, const char* needle)
 static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
 {
     u32 hdr_len = (u32)(hdr_end - t->hdr_buf);
+    if (hdr_len >= HTTP_HDR_BUF_SIZE)
+        hdr_len = HTTP_HDR_BUF_SIZE - 1;
 
-    /* Null-terminate the header section for string ops (we have room) */
-    char saved = *hdr_end;
-    /* We can't write past hdr_buf if hdr_end points there, but hdr_end is
-     * within hdr_buf or at the boundary. We'll work with the length instead. */
-
-    /* Parse status line: "HTTP/1.x SSS reason\r\n" */
-    int major = 0, minor = 0, status = 0;
-    if (sscanf(t->hdr_buf, "HTTP/%d.%d %d", &major, &minor, &status) < 3) {
+    s32 status = 0;
+    if (http_parse_status_line(t->hdr_buf, hdr_len, &status) != 0) {
         printf("[cellHttp]   Failed to parse status line\n");
         return -1;
     }
-    t->status_code = (s32)status;
+    t->status_code = status;
     printf("[cellHttp]   Response status: %d\n", status);
 
-    /* Temporarily null-terminate header section for searching */
-    char term_buf[HTTP_HDR_BUF_SIZE];
-    if (hdr_len >= HTTP_HDR_BUF_SIZE)
-        hdr_len = HTTP_HDR_BUF_SIZE - 1;
-    memcpy(term_buf, t->hdr_buf, hdr_len);
-    term_buf[hdr_len] = '\0';
+    const char* buf_end = t->hdr_buf + hdr_len;
 
     /* Content-Length */
     t->content_length_known = 0;
-    const char* cl = http_strcasestr(term_buf, "content-length:");
+    const char* cl = http_memcasestr(t->hdr_buf, hdr_len, "content-length:", 15);
     if (cl) {
-        cl += 15; /* skip "content-length:" */
-        while (*cl == ' ') cl++;
-        t->content_length = (u64)strtoull(cl, NULL, 10);
+        t->content_length = http_parse_u64_len(cl + 15, buf_end);
         t->content_length_known = 1;
         printf("[cellHttp]   Content-Length: %llu\n",
                (unsigned long long)t->content_length);
@@ -239,11 +418,11 @@ static int http_parse_response_headers(HttpTransSlot* t, const char* hdr_end)
 
     /* Connection: close */
     t->conn_close = 0;
-    const char* conn = http_strcasestr(term_buf, "connection:");
+    const char* conn = http_memcasestr(t->hdr_buf, hdr_len, "connection:", 11);
     if (conn) {
         conn += 11;
-        while (*conn == ' ') conn++;
-        if (http_strcasestr(conn, "close"))
+        while (conn < buf_end && *conn == ' ') conn++;
+        if (http_memcasestr(conn, (u32)(buf_end - conn), "close", 5))
             t->conn_close = 1;
     }
 
@@ -408,39 +587,45 @@ s32 cellHttpCreateTransaction(CellHttpTransId* transId, CellHttpClientId clientI
     for (u32 i = 0; i < CELL_HTTP_MAX_TRANSACTIONS; i++) {
         if (!s_transactions[i].in_use) {
             HttpTransSlot* t = &s_transactions[i];
-            memset(t, 0, sizeof(*t));
 
-            t->in_use  = 1;
-            t->client  = clientId;
-            t->sock    = HTTP_INVALID_SOCKET;
-            t->aborted = 0;
-            t->custom_header_count = 0;
+            t->in_use                     = 1;
+            t->client                     = clientId;
+            t->status_code                = 0;
+            t->content_length             = 0;
+            t->content_length_known       = 0;
+            t->request_content_length     = 0;
             t->request_content_length_set = 0;
+            t->aborted                    = 0;
+            t->custom_header_count        = 0;
+            t->sock                       = HTTP_INVALID_SOCKET;
+            t->headers_parsed             = 0;
+            t->body_received              = 0;
+            t->conn_close                 = 0;
+            t->eof_reached                = 0;
+            t->hdr_buf_len                = 0;
+            t->body_overflow              = NULL;
+            t->body_overflow_len          = 0;
 
-            strncpy(t->method, method, sizeof(t->method) - 1);
-            t->method[sizeof(t->method) - 1] = '\0';
-
-            /* Store hostname, path, port separately for socket connect */
-            strncpy(t->hostname,
-                    uri_hostname ? uri_hostname : "unknown",
-                    sizeof(t->hostname) - 1);
-            t->hostname[sizeof(t->hostname) - 1] = '\0';
-
-            strncpy(t->path,
-                    uri_path ? uri_path : "/",
-                    sizeof(t->path) - 1);
-            t->path[sizeof(t->path) - 1] = '\0';
-
+            http_copy_cstr(t->method, sizeof(t->method), method);
+            http_copy_cstr(t->hostname, sizeof(t->hostname),
+                           uri_hostname ? uri_hostname : "unknown");
+            http_copy_cstr(t->path, sizeof(t->path),
+                           uri_path ? uri_path : "/");
             t->port = uri_port ? uri_port : 80;
 
-            /* Build URL string for logging */
-            snprintf(t->url, sizeof(t->url), "%s://%s:%u%s",
-                     uri_scheme   ? uri_scheme   : "http",
-                     t->hostname, t->port, t->path);
+            size_t upos = 0;
+            upos = http_buf_append_cstr(t->url, sizeof(t->url), upos,
+                                        uri_scheme ? uri_scheme : "http");
+            upos = http_buf_append_bytes(t->url, sizeof(t->url), upos, "://", 3);
+            upos = http_buf_append_cstr(t->url, sizeof(t->url), upos, t->hostname);
+            upos = http_buf_append_bytes(t->url, sizeof(t->url), upos, ":", 1);
+            upos = http_buf_append_u64(t->url, sizeof(t->url), upos, t->port);
+            upos = http_buf_append_cstr(t->url, sizeof(t->url), upos, t->path);
+            t->url[upos] = '\0';
 
             vm_write32((u32)(uintptr_t)transId, (u32)i);
             printf("[cellHttp] CreateTransaction(client=%u, %s %s) -> trans=%u\n",
-                   clientId, method, t->url, i);
+                   clientId, method ? method : "(null)", t->url, i);
             return CELL_OK;
         }
     }
@@ -485,8 +670,9 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
     http_close_slot_socket(t);
 
     /* ---- Resolve hostname ---- */
-    char port_str[8];
-    snprintf(port_str, sizeof(port_str), "%u", t->port);
+    char port_str[16];
+    size_t plen = http_buf_append_u64(port_str, sizeof(port_str), 0, t->port);
+    port_str[plen] = '\0';
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -531,32 +717,37 @@ s32 cellHttpSendRequest(CellHttpTransId transId, const void* buf, u32 size,
 
     /* ---- Format HTTP request ---- */
     char req_buf[4096];
-    int req_len = snprintf(req_buf, sizeof(req_buf),
-                           "%s %s HTTP/1.1\r\n"
-                           "Host: %s\r\n",
-                           t->method, t->path, t->hostname);
+    size_t rpos = 0;
+    rpos = http_buf_append_cstr(req_buf, sizeof(req_buf), rpos, t->method);
+    rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, " ", 1);
+    rpos = http_buf_append_cstr(req_buf, sizeof(req_buf), rpos, t->path);
+    rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, " HTTP/1.1\r\nHost: ", 17);
+    rpos = http_buf_append_cstr(req_buf, sizeof(req_buf), rpos, t->hostname);
+    rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, "\r\n", 2);
 
     /* Content-Length header if body provided or explicitly set */
     if (size > 0) {
-        req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                            "Content-Length: %u\r\n", size);
+        rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, "Content-Length: ", 16);
+        rpos = http_buf_append_u64(req_buf, sizeof(req_buf), rpos, size);
+        rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, "\r\n", 2);
     } else if (t->request_content_length_set) {
-        req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                            "Content-Length: %llu\r\n",
-                            (unsigned long long)t->request_content_length);
+        rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, "Content-Length: ", 16);
+        rpos = http_buf_append_u64(req_buf, sizeof(req_buf), rpos, t->request_content_length);
+        rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, "\r\n", 2);
     }
 
     /* Append custom headers */
     for (u32 i = 0; i < t->custom_header_count; i++) {
-        req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                            "%s: %s\r\n",
-                            t->custom_headers[i].name,
-                            t->custom_headers[i].value);
+        rpos = http_buf_append_cstr(req_buf, sizeof(req_buf), rpos, t->custom_headers[i].name);
+        rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, ": ", 2);
+        rpos = http_buf_append_cstr(req_buf, sizeof(req_buf), rpos, t->custom_headers[i].value);
+        rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, "\r\n", 2);
     }
 
     /* End of headers */
-    req_len += snprintf(req_buf + req_len, sizeof(req_buf) - (u32)req_len,
-                        "\r\n");
+    rpos = http_buf_append_bytes(req_buf, sizeof(req_buf), rpos, "\r\n", 2);
+    req_buf[rpos] = '\0';
+    int req_len = (int)rpos;
 
     /* ---- Send header ---- */
     if (http_send_all(sock, req_buf, (u32)req_len) != 0) {
@@ -623,21 +814,22 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         printf("[cellHttp] RecvResponse(trans=%u) - reading response headers\n",
                transId);
 
-        /* Read until we find \r\n\r\n */
+        /* Read until we find \r\n\r\n (incremental scan avoids O(N^2) rescans). */
         while (t->hdr_buf_len < HTTP_HDR_BUF_SIZE - 1) {
-            int n = recv(t->sock, t->hdr_buf + t->hdr_buf_len,
-                         (int)(HTTP_HDR_BUF_SIZE - 1 - t->hdr_buf_len), 0);
+            u32 prev_len = t->hdr_buf_len;
+            int n = recv(t->sock, t->hdr_buf + prev_len,
+                         (int)(HTTP_HDR_BUF_SIZE - 1 - prev_len), 0);
             if (n <= 0) {
                 printf("[cellHttp]   recv() failed during header read (n=%d)\n", n);
                 http_close_slot_socket(t);
                 if (received) vm_write32((u32)(uintptr_t)received, (u32)0);
-                return (n == 0) ? CELL_HTTP_ERROR_RECV_FAILED
-                                : CELL_HTTP_ERROR_RECV_FAILED;
+                return CELL_HTTP_ERROR_RECV_FAILED;
             }
-            t->hdr_buf_len += (u32)n;
+            t->hdr_buf_len = prev_len + (u32)n;
 
-            const char* hdr_end = http_find_header_end(t->hdr_buf,
-                                                       t->hdr_buf_len);
+            u32 scan_off = (prev_len >= 3u) ? (prev_len - 3u) : 0u;
+            const char* hdr_end = http_find_header_end(t->hdr_buf + scan_off,
+                                                       t->hdr_buf_len - scan_off);
             if (hdr_end) {
                 if (http_parse_response_headers(t, hdr_end) != 0) {
                     http_close_slot_socket(t);
@@ -680,7 +872,8 @@ s32 cellHttpRecvResponse(CellHttpTransId transId, void* buf, u32 size,
         u32 copy = t->body_overflow_len;
         if (copy > size)
             copy = size;
-        memcpy(GUEST_PTR(buf, void*), t->body_overflow, copy);
+        void* dst = GUEST_PTR(buf, void*);
+        if (dst) memcpy(dst, t->body_overflow, copy);
         filled += copy;
         t->body_received += copy;
 
@@ -875,14 +1068,16 @@ s32 cellHttpAddRequestHeader(CellHttpTransId transId, const char* name,
     }
 
     HttpCustomHeader* h = &t->custom_headers[t->custom_header_count];
-    strncpy(h->name, GUEST_PTR(name, const char*), sizeof(h->name) - 1);
-    h->name[sizeof(h->name) - 1] = '\0';
-    strncpy(h->value, GUEST_PTR(value, const char*), sizeof(h->value) - 1);
-    h->value[sizeof(h->value) - 1] = '\0';
+    const char* hname = GUEST_PTR(name, const char*);
+    const char* hval  = GUEST_PTR(value, const char*);
+    if (!hname || !hval)
+        return CELL_HTTP_ERROR_INVALID_PARAMETER;
+    http_copy_cstr(h->name, sizeof(h->name), hname);
+    http_copy_cstr(h->value, sizeof(h->value), hval);
     t->custom_header_count++;
 
     printf("[cellHttp] AddRequestHeader(trans=%u, '%s: %s')\n",
-           transId, name, value);
+           transId, h->name, h->value);
     return CELL_OK;
 }
 

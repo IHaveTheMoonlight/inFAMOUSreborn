@@ -530,8 +530,167 @@ pub fn native_jobmod_5334_transform_obb_simd(
     (std.simd.f32x4.sub(t_center, t_ext), std.simd.f32x4.add(t_center, t_ext))
 }
 
-// Fused zero-alloc SIMD rewrite of jobmod_50f371dc382d_e3D90_spu_func_00005334:
-//   0x7AE0 (unpack 8B qAABB) -> 0x7598 (Arvo OBB xform) -> 0x4778 (4-plane p-vertex cull).
+@cold
+@overflow(wrap)
+priv fn cull_qaabb_batch8_slow(
+    b: [u8],
+    c0x_s: f32, c0y_s: f32, c0z_s: f32, d0_s: f32, e0x_s: f32, e0y_s: f32, e0z_s: f32,
+    c1x_s: f32, c1y_s: f32, c1z_s: f32, d1_s: f32, e1x_s: f32, e1y_s: f32, e1z_s: f32,
+    c2x_s: f32, c2y_s: f32, c2z_s: f32, d2_s: f32, e2x_s: f32, e2y_s: f32, e2z_s: f32,
+    c3x_s: f32, c3y_s: f32, c3z_s: f32, d3_s: f32, e3x_s: f32, e3y_s: f32, e3z_s: f32,
+) -> u32 {
+    let mask: u32 = 0u32
+    let off: u64 = 0u64
+    for lane in 0u32..8u32 {
+        let sx = b[off].to_u32()
+        let sy = b[off + 4u64].to_u32()
+        let cx = spu_shl_u32(b[off + 1u64].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let cy = spu_shl_u32(b[off + 2u64].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let cz = spu_shl_u32(b[off + 3u64].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let ex = spu_shl_u32(b[off + 5u64].to_u32(), sy).to_i32().to_f32()
+        let ey = spu_shl_u32(b[off + 6u64].to_u32(), sy).to_i32().to_f32()
+        let ez = spu_shl_u32(b[off + 7u64].to_u32(), sy).to_i32().to_f32()
+        let ok = (cx * c0x_s + cy * c0y_s + cz * c0z_s + d0_s + ex * e0x_s + ey * e0y_s + ez * e0z_s) >= 0.0f32
+            && (cx * c1x_s + cy * c1y_s + cz * c1z_s + d1_s + ex * e1x_s + ey * e1y_s + ez * e1z_s) >= 0.0f32
+            && (cx * c2x_s + cy * c2y_s + cz * c2z_s + d2_s + ex * e2x_s + ey * e2y_s + ez * e2z_s) >= 0.0f32
+            && (cx * c3x_s + cy * c3y_s + cz * c3z_s + d3_s + ex * e3x_s + ey * e3y_s + ez * e3z_s) >= 0.0f32
+        if ok { mask |= 1u32 << lane }
+        off += 8u64
+    }
+    mask
+}
+
+@inline
+@overflow(wrap)
+priv fn qaabb_gather_i8_f32x8(
+    q_lo: simd<u8, 32>,
+    q_hi: simd<u8, 32>,
+    m_lo: simd<u8, 32>,
+    m_hi: simd<u8, 32>,
+    bias_or: simd<u8, 32>,
+    sub_bias: simd<f32, 8>,
+    sign_xor: simd<u8, 32>,
+) -> simd<f32, 8> {
+    let packed = std.simd.u8x32.swizzle(q_lo, m_lo) | std.simd.u8x32.swizzle(q_hi, m_hi)
+    let u = (packed ^ sign_xor) | bias_or
+    std.simd.f32x8.load(std.simd.u8x32.to_array(u), 0u64) - sub_bias
+}
+
+@inline
+@overflow(wrap)
+priv fn qaabb_gather_u8_f32x8(
+    q_lo: simd<u8, 32>,
+    q_hi: simd<u8, 32>,
+    m_lo: simd<u8, 32>,
+    m_hi: simd<u8, 32>,
+    bias_or: simd<u8, 32>,
+    sub_bias: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let packed = std.simd.u8x32.swizzle(q_lo, m_lo) | std.simd.u8x32.swizzle(q_hi, m_hi)
+    let u = packed | bias_or
+    std.simd.f32x8.load(std.simd.u8x32.to_array(u), 0u64) - sub_bias
+}
+
+@inline
+priv fn qaabb_eval_plane(
+    cx: simd<f32, 8>, cy: simd<f32, 8>, cz: simd<f32, 8>,
+    ex: simd<f32, 8>, ey: simd<f32, 8>, ez: simd<f32, 8>,
+    cpx: f32, cpy: f32, cpz: f32, dp: f32,
+    epx: f32, epy: f32, epz: f32,
+) -> simd<f32, 8> {
+    std.simd.f32x8.fma(ez, std.simd.f32x8.splat(epz),
+    std.simd.f32x8.fma(ey, std.simd.f32x8.splat(epy),
+    std.simd.f32x8.fma(ex, std.simd.f32x8.splat(epx),
+    std.simd.f32x8.fma(cz, std.simd.f32x8.splat(cpz),
+    std.simd.f32x8.fma(cy, std.simd.f32x8.splat(cpy),
+    std.simd.f32x8.fma(cx, std.simd.f32x8.splat(cpx), std.simd.f32x8.splat(dp)))))))
+}
+
+@cold
+@overflow(wrap)
+priv fn cull_qaabb_batch8_mixed(
+    b: [u8],
+    q_lo: simd<u8, 32>, q_hi: simd<u8, 32>,
+    m_cx_lo: simd<u8, 32>, m_cx_hi: simd<u8, 32>,
+    m_cy_lo: simd<u8, 32>, m_cy_hi: simd<u8, 32>,
+    m_cz_lo: simd<u8, 32>, m_cz_hi: simd<u8, 32>,
+    m_ex_lo: simd<u8, 32>, m_ex_hi: simd<u8, 32>,
+    m_ey_lo: simd<u8, 32>, m_ey_hi: simd<u8, 32>,
+    m_ez_lo: simd<u8, 32>, m_ez_hi: simd<u8, 32>,
+    c0x_s: f32, c0y_s: f32, c0z_s: f32, d0_s: f32, e0x_s: f32, e0y_s: f32, e0z_s: f32,
+    c1x_s: f32, c1y_s: f32, c1z_s: f32, d1_s: f32, e1x_s: f32, e1y_s: f32, e1z_s: f32,
+    c2x_s: f32, c2y_s: f32, c2z_s: f32, d2_s: f32, e2x_s: f32, e2y_s: f32, e2z_s: f32,
+    c3x_s: f32, c3y_s: f32, c3z_s: f32, d3_s: f32, e3x_s: f32, e3y_s: f32, e3z_s: f32,
+) -> u64 {
+    let m_sh = 0x000000FF000000FFu64
+    let s0 = std.bytes.load_u64_le(b, 0u64) & m_sh
+    let s1 = std.bytes.load_u64_le(b, 8u64) & m_sh
+    let s2 = std.bytes.load_u64_le(b, 16u64) & m_sh
+    let s3 = std.bytes.load_u64_le(b, 24u64) & m_sh
+    let s4 = std.bytes.load_u64_le(b, 32u64) & m_sh
+    let s5 = std.bytes.load_u64_le(b, 40u64) & m_sh
+    let s6 = std.bytes.load_u64_le(b, 48u64) & m_sh
+    let s7 = std.bytes.load_u64_le(b, 56u64) & m_sh
+    let s_or = ((s0 | s1) | (s2 | s3)) | ((s4 | s5) | (s6 | s7))
+    if ((s_or & 0xFFu64) >= 23u64) || ((s_or >> 32u64) >= 23u64) {
+        return cull_qaabb_batch8_slow(
+            b,
+            c0x_s, c0y_s, c0z_s, d0_s, e0x_s, e0y_s, e0z_s,
+            c1x_s, c1y_s, c1z_s, d1_s, e1x_s, e1y_s, e1z_s,
+            c2x_s, c2y_s, c2z_s, d2_s, e2x_s, e2y_s, e2z_s,
+            c3x_s, c3y_s, c3z_s, d3_s, e3x_s, e3y_s, e3z_s,
+        ).to_u64()
+    }
+    let magic_or = std.simd.u8x32.from_array([
+        0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8,
+        0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8,
+    ])
+    let sign_xor = std.simd.u8x32.from_array([
+        0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8,
+        0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8,
+    ])
+    let bias_i8 = std.simd.f32x8.splat(8388736.0f32)
+    let bias_u8 = std.simd.f32x8.splat(8388608.0f32)
+    let scx = std.simd.f32x8.from_array([
+        std.f32.from_bits((127u32 + (s0 & 0xFFu64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s1 & 0xFFu64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s4 & 0xFFu64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s5 & 0xFFu64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s2 & 0xFFu64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s3 & 0xFFu64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s6 & 0xFFu64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s7 & 0xFFu64).to_u32()) << 23u32),
+    ])
+    let scy = std.simd.f32x8.from_array([
+        std.f32.from_bits((127u32 + (s0 >> 32u64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s1 >> 32u64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s4 >> 32u64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s5 >> 32u64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s2 >> 32u64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s3 >> 32u64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s6 >> 32u64).to_u32()) << 23u32),
+        std.f32.from_bits((127u32 + (s7 >> 32u64).to_u32()) << 23u32),
+    ])
+    let cx = qaabb_gather_i8_f32x8(q_lo, q_hi, m_cx_lo, m_cx_hi, magic_or, bias_i8, sign_xor) * scx
+    let cy = qaabb_gather_i8_f32x8(q_lo, q_hi, m_cy_lo, m_cy_hi, magic_or, bias_i8, sign_xor) * scx
+    let cz = qaabb_gather_i8_f32x8(q_lo, q_hi, m_cz_lo, m_cz_hi, magic_or, bias_i8, sign_xor) * scx
+    let ex = qaabb_gather_u8_f32x8(q_lo, q_hi, m_ex_lo, m_ex_hi, magic_or, bias_u8) * scy
+    let ey = qaabb_gather_u8_f32x8(q_lo, q_hi, m_ey_lo, m_ey_hi, magic_or, bias_u8) * scy
+    let ez = qaabb_gather_u8_f32x8(q_lo, q_hi, m_ez_lo, m_ez_hi, magic_or, bias_u8) * scy
+    let zero8 = std.simd.f32x8.splat(0.0f32)
+    let r0 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c0x_s, c0y_s, c0z_s, d0_s, e0x_s, e0y_s, e0z_s)
+    let r1 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c1x_s, c1y_s, c1z_s, d1_s, e1x_s, e1y_s, e1z_s)
+    let r2 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c2x_s, c2y_s, c2z_s, d2_s, e2x_s, e2y_s, e2z_s)
+    let r3 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c3x_s, c3y_s, c3z_s, d3_s, e3x_s, e3y_s, e3z_s)
+    let raw_m = std.simd.boolx8.bitmask(((r0 >= zero8) & (r1 >= zero8)) & ((r2 >= zero8) & (r3 >= zero8))).to_u64()
+    (raw_m & 0xC3u64) | ((raw_m & 0x0Cu64) << 2u64) | ((raw_m & 0x30u64) >> 2u64)
+}
+
+// Fused zero-alloc 8-wide f32x8 SIMD rewrite of jobmod_50f371dc382d_e3D90_spu_func_00005334:
+//   Uses 2x vmovdqu ymm loads + vpshufb gather + exact magic float bias conversion
+//   (0x4B000000 - 8388608 / 8388736) — zero scalar byte loads, zero vpinsrb,
+//   zero vcvtsi2ss, and zero spilled plane YMM vectors.
+@overflow(wrap)
 pub fn native_jobmod_5334_cull_qaabb_batch_simd(
     planes: [simd<f32, 4>; 4],
     m: Mat4,
@@ -539,44 +698,180 @@ pub fn native_jobmod_5334_cull_qaabb_batch_simd(
     mut vis_out: [u8],
     count: u64,
 ) -> u64 {
+    if count == 0u64 || qaabb_bytes.len() < count * 8u64 || vis_out.len() < count {
+        return 0u64
+    }
+    let mr0 = std.simd.f32x4.to_array(m.r0)
+    let mr1 = std.simd.f32x4.to_array(m.r1)
+    let mr2 = std.simd.f32x4.to_array(m.r2)
+    let mr3 = std.simd.f32x4.to_array(m.r3)
+
+    let am0x = std.f32.abs(mr0[0]); let am0y = std.f32.abs(mr0[1]); let am0z = std.f32.abs(mr0[2])
+    let am1x = std.f32.abs(mr1[0]); let am1y = std.f32.abs(mr1[1]); let am1z = std.f32.abs(mr1[2])
+    let am2x = std.f32.abs(mr2[0]); let am2y = std.f32.abs(mr2[1]); let am2z = std.f32.abs(mr2[2])
+
+    let scale = std.f32.from_bits(0x36800000u32)
+
     let p0 = std.simd.f32x4.to_array(planes[0])
     let p1 = std.simd.f32x4.to_array(planes[1])
     let p2 = std.simd.f32x4.to_array(planes[2])
     let p3 = std.simd.f32x4.to_array(planes[3])
 
-    let nx = std.simd.f32x4.from_array([p0[0], p1[0], p2[0], p3[0]])
-    let ny = std.simd.f32x4.from_array([p0[1], p1[1], p2[1], p3[1]])
-    let nz = std.simd.f32x4.from_array([p0[2], p1[2], p2[2], p3[2]])
-    let pd = std.simd.f32x4.from_array([p0[3], p1[3], p2[3], p3[3]])
-    let anx = std.simd.f32x4.abs(nx)
-    let any = std.simd.f32x4.abs(ny)
-    let anz = std.simd.f32x4.abs(nz)
-    let half = std.simd.f32x4.splat(0.5f32)
+    let c0x_s = (p0[0] * mr0[0] + p0[1] * mr0[1] + p0[2] * mr0[2]) * scale
+    let c0y_s = (p0[0] * mr1[0] + p0[1] * mr1[1] + p0[2] * mr1[2]) * scale
+    let c0z_s = (p0[0] * mr2[0] + p0[1] * mr2[1] + p0[2] * mr2[2]) * scale
+    let d0_s  = (p0[0] * mr3[0] + p0[1] * mr3[1] + p0[2] * mr3[2]) + p0[3]
+    let e0x_s = (std.f32.abs(p0[0]) * am0x + std.f32.abs(p0[1]) * am0y + std.f32.abs(p0[2]) * am0z) * scale
+    let e0y_s = (std.f32.abs(p0[0]) * am1x + std.f32.abs(p0[1]) * am1y + std.f32.abs(p0[2]) * am1z) * scale
+    let e0z_s = (std.f32.abs(p0[0]) * am2x + std.f32.abs(p0[1]) * am2y + std.f32.abs(p0[2]) * am2z) * scale
+
+    let c1x_s = (p1[0] * mr0[0] + p1[1] * mr0[1] + p1[2] * mr0[2]) * scale
+    let c1y_s = (p1[0] * mr1[0] + p1[1] * mr1[1] + p1[2] * mr1[2]) * scale
+    let c1z_s = (p1[0] * mr2[0] + p1[1] * mr2[1] + p1[2] * mr2[2]) * scale
+    let d1_s  = (p1[0] * mr3[0] + p1[1] * mr3[1] + p1[2] * mr3[2]) + p1[3]
+    let e1x_s = (std.f32.abs(p1[0]) * am0x + std.f32.abs(p1[1]) * am0y + std.f32.abs(p1[2]) * am0z) * scale
+    let e1y_s = (std.f32.abs(p1[0]) * am1x + std.f32.abs(p1[1]) * am1y + std.f32.abs(p1[2]) * am1z) * scale
+    let e1z_s = (std.f32.abs(p1[0]) * am2x + std.f32.abs(p1[1]) * am2y + std.f32.abs(p1[2]) * am2z) * scale
+
+    let c2x_s = (p2[0] * mr0[0] + p2[1] * mr0[1] + p2[2] * mr0[2]) * scale
+    let c2y_s = (p2[0] * mr1[0] + p2[1] * mr1[1] + p2[2] * mr1[2]) * scale
+    let c2z_s = (p2[0] * mr2[0] + p2[1] * mr2[1] + p2[2] * mr2[2]) * scale
+    let d2_s  = (p2[0] * mr3[0] + p2[1] * mr3[1] + p2[2] * mr3[2]) + p2[3]
+    let e2x_s = (std.f32.abs(p2[0]) * am0x + std.f32.abs(p2[1]) * am0y + std.f32.abs(p2[2]) * am0z) * scale
+    let e2y_s = (std.f32.abs(p2[0]) * am1x + std.f32.abs(p2[1]) * am1y + std.f32.abs(p2[2]) * am1z) * scale
+    let e2z_s = (std.f32.abs(p2[0]) * am2x + std.f32.abs(p2[1]) * am2y + std.f32.abs(p2[2]) * am2z) * scale
+
+    let c3x_s = (p3[0] * mr0[0] + p3[1] * mr0[1] + p3[2] * mr0[2]) * scale
+    let c3y_s = (p3[0] * mr1[0] + p3[1] * mr1[1] + p3[2] * mr1[2]) * scale
+    let c3z_s = (p3[0] * mr2[0] + p3[1] * mr2[1] + p3[2] * mr2[2]) * scale
+    let d3_s  = (p3[0] * mr3[0] + p3[1] * mr3[1] + p3[2] * mr3[2]) + p3[3]
+    let e3x_s = (std.f32.abs(p3[0]) * am0x + std.f32.abs(p3[1]) * am0y + std.f32.abs(p3[2]) * am0z) * scale
+    let e3y_s = (std.f32.abs(p3[0]) * am1x + std.f32.abs(p3[1]) * am1y + std.f32.abs(p3[2]) * am1z) * scale
+    let e3z_s = (std.f32.abs(p3[0]) * am2x + std.f32.abs(p3[1]) * am2y + std.f32.abs(p3[2]) * am2z) * scale
+
+    // In-lane vpshufb masks gathering 8 qAABBs in lane order [0, 1, 4, 5, 2, 3, 6, 7].
+    let m_cx_lo = std.simd.u8x32.from_array([
+        1u8, 0x80u8, 0x80u8, 0x80u8, 9u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        1u8, 0x80u8, 0x80u8, 0x80u8, 9u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_cx_hi = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 1u8, 0x80u8, 0x80u8, 0x80u8, 9u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 1u8, 0x80u8, 0x80u8, 0x80u8, 9u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_cy_lo = std.simd.u8x32.from_array([
+        2u8, 0x80u8, 0x80u8, 0x80u8, 10u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        2u8, 0x80u8, 0x80u8, 0x80u8, 10u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_cy_hi = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 2u8, 0x80u8, 0x80u8, 0x80u8, 10u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 2u8, 0x80u8, 0x80u8, 0x80u8, 10u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_cz_lo = std.simd.u8x32.from_array([
+        3u8, 0x80u8, 0x80u8, 0x80u8, 11u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        3u8, 0x80u8, 0x80u8, 0x80u8, 11u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_cz_hi = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 3u8, 0x80u8, 0x80u8, 0x80u8, 11u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 3u8, 0x80u8, 0x80u8, 0x80u8, 11u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_ex_lo = std.simd.u8x32.from_array([
+        5u8, 0x80u8, 0x80u8, 0x80u8, 13u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        5u8, 0x80u8, 0x80u8, 0x80u8, 13u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_ex_hi = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 5u8, 0x80u8, 0x80u8, 0x80u8, 13u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 5u8, 0x80u8, 0x80u8, 0x80u8, 13u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_ey_lo = std.simd.u8x32.from_array([
+        6u8, 0x80u8, 0x80u8, 0x80u8, 14u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        6u8, 0x80u8, 0x80u8, 0x80u8, 14u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_ey_hi = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 6u8, 0x80u8, 0x80u8, 0x80u8, 14u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 6u8, 0x80u8, 0x80u8, 0x80u8, 14u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_ez_lo = std.simd.u8x32.from_array([
+        7u8, 0x80u8, 0x80u8, 0x80u8, 15u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        7u8, 0x80u8, 0x80u8, 0x80u8, 15u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let m_ez_hi = std.simd.u8x32.from_array([
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 7u8, 0x80u8, 0x80u8, 0x80u8, 15u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 7u8, 0x80u8, 0x80u8, 0x80u8, 15u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let sign_xor = std.simd.u8x32.from_array([
+        0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8,
+        0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8,
+    ])
+    let m_sh_u32 = std.simd.u32x8.splat(0x000000FFu32)
+    let zero8 = std.simd.f32x8.splat(0.0f32)
 
     let visible: u64 = 0u64
     let i: u64 = 0u64
     let off: u64 = 0u64
+    while i + 8u64 <= count {
+        let b = qaabb_bytes[off..off + 64u64]
+        let q_lo = std.simd.u8x32.load(b, 0u64)
+        let q_hi = std.simd.u8x32.load(b, 32u64)
+        let u_lo = std.simd.u32x8.load(b, 0u64) & m_sh_u32
+        let u_hi = std.simd.u32x8.load(b, 32u64) & m_sh_u32
+        let sx0 = b[0].to_u32()
+        let sy0 = b[4].to_u32()
+        let s0_v = std.simd.u32x8.from_array([sx0, sy0, sx0, sy0, sx0, sy0, sx0, sy0])
+        let all_eq = std.simd.boolx8.bitmask((u_lo == s0_v) & (u_hi == s0_v)) == 0xFFu32
+        let mask: u64 = if all_eq && sx0 < 23u32 && sy0 < 23u32 {
+            // Fold 2^sx0 / 2^sy0 directly into the exact IEEE-754 float-bias magic exponent
+            // (eliminates all 6 vmulps scale ops in the common uniform-shift case).
+            let tmp_m: [u8; 32] = [0u8; 32]
+            std.simd.u32x8.store(std.simd.u32x8.splat(0x4B000000u32 + (sx0 << 23u32)), mut tmp_m, 0u64)
+            let magic_cx = std.simd.u8x32.load(tmp_m, 0u64)
+            std.simd.u32x8.store(std.simd.u32x8.splat(0x4B000000u32 + (sy0 << 23u32)), mut tmp_m, 0u64)
+            let magic_cy = std.simd.u8x32.load(tmp_m, 0u64)
+            let bias_cx = std.simd.f32x8.splat(std.f32.from_bits(0x4B000080u32 + (sx0 << 23u32)))
+            let bias_cy = std.simd.f32x8.splat(std.f32.from_bits(0x4B000000u32 + (sy0 << 23u32)))
+            let cx = qaabb_gather_i8_f32x8(q_lo, q_hi, m_cx_lo, m_cx_hi, magic_cx, bias_cx, sign_xor)
+            let cy = qaabb_gather_i8_f32x8(q_lo, q_hi, m_cy_lo, m_cy_hi, magic_cx, bias_cx, sign_xor)
+            let cz = qaabb_gather_i8_f32x8(q_lo, q_hi, m_cz_lo, m_cz_hi, magic_cx, bias_cx, sign_xor)
+            let ex = qaabb_gather_u8_f32x8(q_lo, q_hi, m_ex_lo, m_ex_hi, magic_cy, bias_cy)
+            let ey = qaabb_gather_u8_f32x8(q_lo, q_hi, m_ey_lo, m_ey_hi, magic_cy, bias_cy)
+            let ez = qaabb_gather_u8_f32x8(q_lo, q_hi, m_ez_lo, m_ez_hi, magic_cy, bias_cy)
+            let r0 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c0x_s, c0y_s, c0z_s, d0_s, e0x_s, e0y_s, e0z_s)
+            let r1 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c1x_s, c1y_s, c1z_s, d1_s, e1x_s, e1y_s, e1z_s)
+            let r2 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c2x_s, c2y_s, c2z_s, d2_s, e2x_s, e2y_s, e2z_s)
+            let r3 = qaabb_eval_plane(cx, cy, cz, ex, ey, ez, c3x_s, c3y_s, c3z_s, d3_s, e3x_s, e3y_s, e3z_s)
+            let raw_m = std.simd.boolx8.bitmask(((r0 >= zero8) & (r1 >= zero8)) & ((r2 >= zero8) & (r3 >= zero8))).to_u64()
+            (raw_m & 0xC3u64) | ((raw_m & 0x0Cu64) << 2u64) | ((raw_m & 0x30u64) >> 2u64)
+        } else {
+            cull_qaabb_batch8_mixed(
+                b, q_lo, q_hi,
+                m_cx_lo, m_cx_hi, m_cy_lo, m_cy_hi, m_cz_lo, m_cz_hi,
+                m_ex_lo, m_ex_hi, m_ey_lo, m_ey_hi, m_ez_lo, m_ez_hi,
+                c0x_s, c0y_s, c0z_s, d0_s, e0x_s, e0y_s, e0z_s,
+                c1x_s, c1y_s, c1z_s, d1_s, e1x_s, e1y_s, e1z_s,
+                c2x_s, c2y_s, c2z_s, d2_s, e2x_s, e2y_s, e2z_s,
+                c3x_s, c3y_s, c3z_s, d3_s, e3x_s, e3y_s, e3z_s,
+            )
+        }
+        visible += std.u64.popcount(mask)
+        let bspread = (mask * 0x0101010101010101u64) & 0x8040201008040201u64
+        let spread = ((bspread + 0x00406070787C7E7Fu64) >> 7u64) & 0x0101010101010101u64
+        std.bytes.store_u64_le_slice(mut vis_out, i, spread)
+        off += 64u64
+        i += 8u64
+    }
     while i < count {
-        let (lmin, lmax) = native_jobmod_5334_unpack_qaabb_simd(qaabb_bytes, off)
-        let (wmin, wmax) = native_jobmod_5334_transform_obb_simd(m, lmin, lmax)
-        let wc = std.simd.f32x4.to_array(std.simd.f32x4.mul(std.simd.f32x4.add(wmin, wmax), half))
-        let we = std.simd.f32x4.to_array(std.simd.f32x4.mul(std.simd.f32x4.sub(wmax, wmin), half))
-
-        let dist = std.simd.f32x4.fma(
-            std.simd.f32x4.splat(wc[2]), nz,
-            std.simd.f32x4.fma(
-                std.simd.f32x4.splat(wc[1]), ny,
-                std.simd.f32x4.fma(std.simd.f32x4.splat(wc[0]), nx, pd),
-            ),
-        )
-        let rad = std.simd.f32x4.fma(
-            std.simd.f32x4.splat(we[2]), anz,
-            std.simd.f32x4.fma(
-                std.simd.f32x4.splat(we[1]), any,
-                std.simd.f32x4.mul(std.simd.f32x4.splat(we[0]), anx),
-            ),
-        )
-        let ok = std.simd.f32x4.reduce_min(std.simd.f32x4.add(dist, rad)) >= 0.0f32
+        let b = qaabb_bytes[off..off + 8u64]
+        let sx = b[0].to_u32()
+        let sy = b[4].to_u32()
+        let cx = spu_shl_u32(b[1].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let cy = spu_shl_u32(b[2].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let cz = spu_shl_u32(b[3].to_i8().to_i32().to_u32(), sx).to_i32().to_f32()
+        let ex = spu_shl_u32(b[5].to_u32(), sy).to_i32().to_f32()
+        let ey = spu_shl_u32(b[6].to_u32(), sy).to_i32().to_f32()
+        let ez = spu_shl_u32(b[7].to_u32(), sy).to_i32().to_f32()
+        let ok = (cx * c0x_s + cy * c0y_s + cz * c0z_s + d0_s + ex * e0x_s + ey * e0y_s + ez * e0z_s) >= 0.0f32
+            && (cx * c1x_s + cy * c1y_s + cz * c1z_s + d1_s + ex * e1x_s + ey * e1y_s + ez * e1z_s) >= 0.0f32
+            && (cx * c2x_s + cy * c2y_s + cz * c2z_s + d2_s + ex * e2x_s + ey * e2y_s + ez * e2z_s) >= 0.0f32
+            && (cx * c3x_s + cy * c3y_s + cz * c3z_s + d3_s + ex * e3x_s + ey * e3y_s + ez * e3z_s) >= 0.0f32
         vis_out[i] = if ok { 1u8 } else { 0u8 }
         if ok { visible += 1u64 }
         off += 8u64

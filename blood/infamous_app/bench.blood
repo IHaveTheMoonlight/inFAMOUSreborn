@@ -7,8 +7,11 @@ namespace infamous_app
 // any window (0 GUI, 0 audio, deterministic, ~2-3 seconds).
 //
 // Usage:
-//   infamous-blood bench [--quick] [--json] [--filter SUBSTR]
+//   infamous-blood bench [--quick] [--smoke] [--json] [--filter SUBSTR]
 //                        [--save PATH] [--compare PATH]
+//
+// --smoke runs the fast deterministic bridge+engine hot-path validation suite
+// (no timings table, no allocations expected on steady-state paths).
 // ============================================================================
 
 pub struct BenchEntry {
@@ -166,9 +169,7 @@ priv fn save_bench_file(path: str, entries: [BenchEntry]) -> bool needs { std.sy
         b.push_str("\n")
     }
     let s = (try b.to_str()).ok() ?? ""
-    let raw: [u8] = s
-    let v = Vec.with_capacity<u8>(raw.len())
-    for i in 0u64..raw.len() { v.push(raw[i]) }
+    let v = std.bytes.of_str(s)
     try {
         std.sys.Fs.write(path, v)?
         true
@@ -204,8 +205,381 @@ priv fn format_json(entries: [BenchEntry]) -> str {
     (try b.to_str()).ok() ?? "{}"
 }
 
+priv fn frame_u32(frame: std.bytes.Bytes, off: u64) -> u32 {
+    ps3_core.read_le_u32(frame.view_of(), off)
+}
+
+priv fn frame_payload_str(frame: std.bytes.Bytes) -> str {
+    let raw = frame.view_of()
+    if raw.len() <= 16u64 { return "" }
+    (try std.text.from_utf8_slice(raw[16u64..raw.len()])).ok() ?? ""
+}
+
+priv fn checksum64(data: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0u64..data.len() {
+        h = (h ^ data[i].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+priv fn smoke_f32_close(a: f32, b: f32, eps: f32) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+priv struct SmokeTally {
+    checks: u64
+    failures: u64
+    last_fail: u64
+}
+
+priv fn SmokeTally.check(mut t: SmokeTally, cond: bool) -> bool {
+    t.checks = t.checks + 1u64
+    if !cond {
+        t.failures = t.failures + 1u64
+        t.last_fail = t.checks
+    }
+    cond
+}
+
+pub struct BenchSmokeResult {
+    pub bridge_checks: u64
+    pub bridge_failures: u64
+    pub engine_checks: u64
+    pub engine_failures: u64
+    pub bridge_ns: u64
+    pub engine_ns: u64
+    pub bridge_last_fail: u64
+    pub engine_last_fail: u64
+}
+
+/// Fast deterministic smoke validation covering every Pure-Blood bridge op and
+/// engine hot path with reused buffers (no per-check setup allocations).
+pub fn run_bench_smoke() -> BenchSmokeResult {
+    let sink: u64 = 0u64
+    let bridge_start = std.perf.now_ns()
+    let bt = SmokeTally { checks: 0u64, failures: 0u64, last_fail: 0u64 }
+    let st = BridgeState.new(9u32, 18u32)
+    let frame = std.bytes.Bytes.with_capacity(32768u64)
+    let vp_prog = build_bench_vp_shader()
+    let fp_prog = build_bench_fp_shader()
+    let nid_name_bytes = std.bytes.of_str("sys_initialize_tls")
+
+    // PING frame (header + payload, reused output buffer)
+    let pn = st.dispatch_into(BH_OP_PING, 0u32, 0u32, [], mut frame)
+    bt.check(pn == 31u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == 0i32)
+    bt.check(frame_u32(frame, 4u64) == 9u32)
+    bt.check(frame_u32(frame, 8u64) == 18u32)
+    bt.check(frame_u32(frame, 12u64) == 15u32)
+    bt.check(frame_payload_str(frame) == "BLOOD-BRIDGE-V1")
+    bt.check(st.total_calls == 0u64)
+
+    // NID resolve hit (known sys_initialize_tls NID) and miss
+    let nh1 = st.dispatch_into(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [], mut frame)
+    let nid_txt = frame_payload_str(frame)
+    bt.check(nh1 > 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == 0i32)
+    bt.check(frame_u32(frame, 4u64) == 0x744680A2u32)
+    bt.check(frame_u32(frame, 12u64).to_u64() == nh1 - 16u64)
+    bt.check(nid_txt.contains("sys_initialize_tls"))
+    let nh2 = st.dispatch_into(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [], mut frame)
+    bt.check(nh2 == nh1)
+    bt.check(st.nid_calls == 2u64)
+    bt.check(st.db.lookup_nid(0xDEADBEEFu32) is .None)
+    let nm = st.dispatch_into(BH_OP_NID_RESOLVE, 0xDEADBEEFu32, 0u32, [], mut frame)
+    bt.check(nm == 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == -1i32)
+    bt.check(frame_u32(frame, 12u64) == 0u32)
+    bt.check(st.nid_calls == 3u64)
+
+    // FP texture mask + VP input analysis
+    let tm_direct = ps3_rsx_shaders.fp_texture_mask(fp_prog.view_of())
+    let tm_n = st.dispatch_into(BH_OP_RSX_FP_TEXMASK, 0u32, 0u32, fp_prog.view_of(), mut frame)
+    bt.check(tm_n == 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == 0i32)
+    bt.check(frame_u32(frame, 4u64) == tm_direct)
+    let vi_n = st.dispatch_into(BH_OP_RSX_VP_INPUTS, 0u32, 0u32, vp_prog.view_of(), mut frame)
+    bt.check(vi_n == 16u64)
+    match ps3_rsx_shaders.vp_analyze_inputs(vp_prog.view_of()) {
+        .Ok(a) => {
+            bt.check(frame_u32(frame, 0u64).to_i32() == a.instr_count.to_i32())
+            bt.check(frame_u32(frame, 4u64) == a.input_mask)
+            bt.check(frame_u32(frame, 8u64) == if a.exact { 1u32 } else { 0u32 })
+        }
+        .Err(_) => { bt.check(false) }
+    }
+
+    // FP HLSL cold miss -> cache insert -> zero-alloc warm cache hit
+    let fp_miss_n = st.dispatch_into(BH_OP_RSX_FP_HLSL, 0u32, 0x80000000u32, fp_prog.view_of(), mut frame)
+    bt.check(fp_miss_n > 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() > 0i32)
+    bt.check(frame_u32(frame, 12u64).to_u64() == fp_miss_n - 16u64)
+    let fp_miss_sum = checksum64(frame.view_of())
+    bt.check(st.cache_hits == 0u64)
+    bt.check(st.shader_cache.len() == 1u64)
+    let fp_hit_n = st.dispatch_into(BH_OP_RSX_FP_HLSL, 0u32, 0x80000000u32, fp_prog.view_of(), mut frame)
+    bt.check(fp_hit_n == fp_miss_n)
+    bt.check(checksum64(frame.view_of()) == fp_miss_sum)
+    bt.check(st.cache_hits == 1u64)
+    let fa0 = std.perf.heap_allocs()
+    for _k in 0u64..64u64 {
+        let n = st.dispatch_into(BH_OP_RSX_FP_HLSL, 0u32, 0x80000000u32, fp_prog.view_of(), mut frame)
+        sink = sink.wrapping_add(std.u64.black_box(n))
+    }
+    bt.check(std.perf.heap_allocs() - fa0 == 0u64)
+    bt.check(st.cache_hits == 65u64)
+
+    // VP HLSL cold miss -> cache insert -> warm cache hit
+    let vp_miss_n = st.dispatch_into(BH_OP_RSX_VP_HLSL, 0u32, 0u32, vp_prog.view_of(), mut frame)
+    bt.check(vp_miss_n > 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() > 0i32)
+    let vp_miss_sum = checksum64(frame.view_of())
+    bt.check(st.cache_hits == 65u64)
+    bt.check(st.shader_cache.len() == 2u64)
+    let vp_hit_n = st.dispatch_into(BH_OP_RSX_VP_HLSL, 0u32, 0u32, vp_prog.view_of(), mut frame)
+    bt.check(vp_hit_n == vp_miss_n)
+    bt.check(checksum64(frame.view_of()) == vp_miss_sum)
+    bt.check(st.cache_hits == 66u64)
+
+    // PING must clear/reuse the large frame buffer cleanly
+    let pn2 = st.dispatch_into(BH_OP_PING, 0u32, 0u32, [], mut frame)
+    bt.check(pn2 == 31u64)
+    bt.check(frame_payload_str(frame) == "BLOOD-BRIDGE-V1")
+
+    // COMPUTE_NID op (SHA-1) + invalid empty name error frame
+    let expected_nid = ps3_core.compute_ps3_nid("sys_initialize_tls")
+    let cn = st.dispatch_into(BH_OP_COMPUTE_NID, 0u32, 0u32, nid_name_bytes.view_of(), mut frame)
+    bt.check(cn == 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == 0i32)
+    bt.check(frame_u32(frame, 4u64) == expected_nid)
+    bt.check(frame_u32(frame, 12u64) == 0u32)
+    let ce = st.dispatch_into(BH_OP_COMPUTE_NID, 0u32, 0u32, [], mut frame)
+    bt.check(ce == 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == -1i32)
+
+    // Unknown op -> error frame; SHUTDOWN sets stop flag
+    let un = st.dispatch_into(77u32, 0u32, 0u32, [], mut frame)
+    bt.check(un == 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == -2i32)
+    let sd = st.dispatch_into(BH_OP_SHUTDOWN, 0u32, 0u32, [], mut frame)
+    bt.check(sd == 16u64)
+    bt.check(frame_u32(frame, 0u64).to_i32() == 0i32)
+    bt.check(st.stop_requested)
+
+    let bridge_ns = std.perf.now_ns() - bridge_start
+
+    // ---------------- Engine hot paths ----------------
+    let engine_start = std.perf.now_ns()
+    let et = SmokeTally { checks: 0u64, failures: 0u64, last_fail: 0u64 }
+    let cfg = infamous_game.GameConfig.default()
+    let _ = cfg.apply_kv("INFAMOUS_FPS_CAP", "60")
+    let _ = cfg.apply_kv("CAR_PARK_SCALE", "2.0")
+    let _ = cfg.apply_kv("CAR_PARK_MODES", "5")
+    let _ = cfg.apply_kv("CAR_DIST_SCALE", "2.0")
+    let _ = cfg.apply_kv("CAR_TRAFFIC_RADIUS", "28000")
+    let _ = cfg.apply_kv("CAR_SPAWN_MIN_DIST", "9000")
+    let _ = cfg.apply_kv("CAR_SPAWN_VIS_RADIUS", "2000")
+    let _ = cfg.apply_kv("CARVIS", "1")
+    let _ = cfg.apply_kv("CAR_V233_PHASE", "1")
+    let _ = cfg.apply_kv("ANIM_LOD", "1")
+    et.check(cfg.fps_cap == 60)
+    et.check(smoke_f32_close(cfg.car_park_scale, 2.0f32, 0.001f32))
+    et.check(cfg.anim_lod)
+
+    // Config INI parser fast path
+    let cfg_ini = infamous_game.GameConfig.default()
+    let loaded = cfg_ini.parse_settings_ini("FULLSCREEN=1\r\nUI_FPS_CAP=60\r\nRES_SCALE=1.5\r\nUNKNOWN_KEY=9\r\n")
+    et.check(loaded == 3u32)
+    et.check(cfg_ini.fullscreen)
+    et.check(cfg_ini.fps_cap == 60)
+    et.check(smoke_f32_close(cfg_ini.res_scale, 1.5f32, 0.01f32))
+    et.check(cfg_ini.fps_cap_key)
+
+    // FramePacer fused frozen+pause probe
+    let fp_vm = ps3_vm.GuestVm.new()
+    let fp = infamous_game.FramePacer.from_config(cfg)
+    fp_vm.write_u32(infamous_game.CLOCK_BASE_EA + infamous_game.CLOCK_WORLD_TICKS_OFF, 10u32)
+    fp_vm.write_u32(infamous_game.CLOCK_BASE_EA + infamous_game.CLOCK_REAL_TICKS_OFF, 10u32)
+    let (fz0, pz0) = fp.poll_frozen_paused(fp_vm, 1000u64)
+    et.check(!fz0 && !pz0)
+    fp_vm.write_u32(infamous_game.CLOCK_BASE_EA + infamous_game.CLOCK_REAL_TICKS_OFF, 15u32)
+    let (fz1, pz1) = fp.poll_frozen_paused(fp_vm, 1400u64)
+    et.check(fz1)
+    et.check(pz1)
+
+    // TrainerState tick: max-HP multiplier anti-compound + god/energy restore
+    let tr_vm = ps3_vm.GuestVm.new()
+    let cole = 0x12000000u32
+    tr_vm.write_u32(infamous_game.TR_PLAYER_SLOTS[0], cole)
+    tr_vm.write_u32(infamous_game.TR_PLAYER_SLOTS[1], cole)
+    tr_vm.write_u32(infamous_game.TR_PLAYER_SLOTS[2], 0x11110000u32)
+    tr_vm.write_u32(infamous_game.TR_PLAYER_SLOTS[3], cole)
+    tr_vm.write_u32(infamous_game.TR_PLAYER_SLOTS[4], 0u32)
+    tr_vm.write_u32(cole, infamous_game.TR_CLASS_COLE)
+    tr_vm.write_f32(cole + infamous_game.TR_OFF_HP_MAX, 100.0f32)
+    tr_vm.write_f32(cole + infamous_game.TR_OFF_HP, 100.0f32)
+    tr_vm.write_f32(cole + infamous_game.TR_OFF_ENERGY, 225.0f32)
+    tr_vm.write_f32(cole + infamous_game.TR_OFF_ENERGY_MAX, 225.0f32)
+    tr_vm.write_u32(cole + infamous_game.TR_OFF_TEAM, infamous_game.TR_DEFAULT_TEAM)
+    let tr = infamous_game.TrainerState.new(true)
+    tr.set_max_hp_index(1)
+    let _ = tr.tick(mut tr_vm, 1000u64)
+    et.check(smoke_f32_close(tr_vm.read_f32(cole + infamous_game.TR_OFF_HP_MAX), 200.0f32, 0.01f32))
+    let _ = tr.tick(mut tr_vm, 2000u64)
+    et.check(smoke_f32_close(tr_vm.read_f32(cole + infamous_game.TR_OFF_HP_MAX), 200.0f32, 0.01f32))
+    tr.set_max_hp_index(0)
+    let _ = tr.tick(mut tr_vm, 3000u64)
+    et.check(smoke_f32_close(tr_vm.read_f32(cole + infamous_game.TR_OFF_HP_MAX), 100.0f32, 0.01f32))
+    tr.god_mode = true
+    tr.infinite_energy = true
+    tr_vm.write_f32(cole + infamous_game.TR_OFF_HP, 40.0f32)
+    tr_vm.write_f32(cole + infamous_game.TR_OFF_ENERGY, 50.0f32)
+    let tr_rep = tr.tick(mut tr_vm, 4000u64)
+    et.check(tr_rep.player_ea == cole)
+    et.check(tr_rep.health_updated)
+    et.check(tr_rep.energy_updated)
+    et.check(smoke_f32_close(tr_vm.read_f32(cole + infamous_game.TR_OFF_HP), 100.0f32, 0.01f32))
+    et.check(smoke_f32_close(tr_vm.read_f32(cole + infamous_game.TR_OFF_ENERGY), 225.0f32, 0.01f32))
+    let ta0 = std.perf.heap_allocs()
+    for k in 0u64..64u64 {
+        let r = tr.tick(mut tr_vm, 5000u64 + k)
+        sink = sink.wrapping_add(if r.health_updated { 1u64 } else { 0u64 })
+    }
+    et.check(std.perf.heap_allocs() - ta0 == 0u64)
+
+    // CarV233 traffic tick with stable one-slot manager
+    let car_vm = ps3_vm.GuestVm.new()
+    let tm = 0x30000000u32
+    let slots = 0x30010000u32
+    let objs = 0x30020000u32
+    let veh_obj = 0x30030000u32
+    let veh_inst = 0x30040000u32
+    let veh_model = 0x30060000u32
+    car_vm.write_f32(infamous_game.EA_SPAWN_MIN2, infamous_game.GAME_DEFAULT_SPAWN_MIN2)
+    car_vm.write_f32(infamous_game.EA_SPAWN_VISR, infamous_game.GAME_DEFAULT_SPAWN_VIS_RADIUS)
+    let cv = infamous_game.CarV233State.from_config(cfg)
+    et.check(cv.init_constants(car_vm))
+    car_vm.write_u32(infamous_game.EA_TRAFFIC_MANAGER_PTR, tm)
+    car_vm.write_f32(tm + infamous_game.TM_OFF_TRAFFIC_RADIUS, 14000.0f32)
+    car_vm.write_u32(tm + infamous_game.TM_OFF_SLOTS, slots)
+    car_vm.write_u32(tm + infamous_game.TM_OFF_SLOT_COUNT, 1u32)
+    car_vm.write_u32(tm + infamous_game.TM_OFF_OBJS, objs)
+    car_vm.write_u32(objs, veh_obj)
+    car_vm.write_u32(slots + infamous_game.SLOT_OFF_EMPTY, 0u32)
+    car_vm.write_f32(slots + infamous_game.SLOT_OFF_POS, 1000.0f32)
+    car_vm.write_u32(veh_obj + infamous_game.OBJ_OFF_INST, veh_inst)
+    car_vm.write_u32(veh_inst, veh_model)
+    cv.frame_tick(mut car_vm, 1u32, 0)
+    et.check(smoke_f32_close(car_vm.read_f32(tm + infamous_game.TM_OFF_TRAFFIC_RADIUS), 28000.0f32, 0.1f32))
+    et.check(cv.spawn_n == 1u64)
+    et.check(cv.active_slot_count() == 1u32)
+    cv.frame_tick(mut car_vm, 2u32, 1)
+    et.check(smoke_f32_close(car_vm.read_f32(tm + infamous_game.TM_OFF_TRAFFIC_RADIUS), 14000.0f32, 0.1f32))
+    let ca0 = std.perf.heap_allocs()
+    for k in 0u64..64u64 {
+        cv.frame_tick(mut car_vm, 10u32 + k.to_u32(), 0)
+    }
+    et.check(std.perf.heap_allocs() - ca0 == 0u64)
+    et.check(cv.spawn_n == 1u64)
+
+    // AnimLod note + parity skip check
+    let al_cfg = infamous_game.GameConfig.default()
+    let _ = al_cfg.apply_kv("ANIM_LOD", "1")
+    let al = infamous_game.AnimLodState.from_config(al_cfg)
+    let al_tr = infamous_game.TrainerState.new(false)
+    let al_vm = ps3_vm.GuestVm.new()
+    let npc_obj = 0x1B000000u32
+    let npc_jo = npc_obj + infamous_game.OFF_ANIM_JOB
+    al_vm.write_u32(npc_jo + 4u32, 0x20u32)
+    al_vm.write_u8(npc_obj + infamous_game.OFF_ANIM_KICKED, 0u8)
+    al.note(al_vm, npc_jo, infamous_game.ANIM_KICK_LR, 1u32, 0)
+    et.check(al.should_skip(al_vm, al_tr, npc_obj, 0u32, 0))
+    et.check(!al.should_skip(al_vm, al_tr, npc_obj, 1u32, 0))
+    let aa0 = std.perf.heap_allocs()
+    for k in 0u64..64u64 {
+        let sk = al.should_skip(al_vm, al_tr, npc_obj, (k & 1u64).to_u32(), 0)
+        sink = sink.wrapping_add(if sk { 1u64 } else { 0u64 })
+    }
+    et.check(std.perf.heap_allocs() - aa0 == 0u64)
+
+    // SPU workload/jobmod registry paths
+    let reg = infamous_game.SpuWorkloadRegistry.new()
+    reg.register_all()
+    et.check(reg.workload_count() == 18u64)
+    et.check(reg.jobmod_count() == 21u64)
+    let cull_sig: [u8; 16] = [
+        0x43u8, 0x4Eu8, 0xC2u8, 0x02u8, 0x43u8, 0xDEu8, 0x22u8, 0x82u8,
+        0x42u8, 0x87u8, 0xD5u8, 0x02u8, 0x42u8, 0x96u8, 0xA5u8, 0x82u8,
+    ]
+    et.check(reg.find_jobmod_by_sig(cull_sig) is .Some(5u64))
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let wr = reg.dispatch_workload_by_hash(mut spu, 0x3F6FF898254AE757u64)
+    et.check(wr.matched)
+    et.check(wr.image_id == 1)
+    et.check(wr.entry_pc == 0x00002BF0u32)
+    et.check(wr.name == "pm_wwsjob")
+    spu.ls_write_u32(infamous_game.SPU_JOBMOD_BASE_LS, infamous_game.SPU_LOD_TABLE_LS_MAGIC)
+    spu.ls_write_u32(infamous_game.SPU_JOBMOD_BASE_LS + 4u32, 2u32)
+    spu.ls_write_u32(infamous_game.SPU_JOBMOD_BASE_LS + 8u32, std.f32.to_bits(1000.0f32))
+    spu.ls_write_u32(infamous_game.SPU_JOBMOD_BASE_LS + 12u32, std.f32.to_bits(2500.0f32))
+    et.check(reg.note_overlay_dma(mut spu, cull_sig) is .Some(205))
+    let jr = reg.dispatch_jobmod(mut spu, cull_sig, 0.75f32)
+    et.check(jr.matched)
+    et.check(jr.image_id == 205)
+    et.check(jr.entry_pc == 32144u32)
+    et.check(smoke_f32_close(jr.lod_factor_applied, 0.75f32, 0.001f32))
+    et.check(smoke_f32_close(std.f32.from_bits(spu.ls_read_u32(infamous_game.SPU_JOBMOD_BASE_LS + 8u32)), 750.0f32, 0.1f32))
+    et.check(smoke_f32_close(std.f32.from_bits(spu.ls_read_u32(infamous_game.SPU_JOBMOD_BASE_LS + 12u32)), 1875.0f32, 0.1f32))
+    et.check(reg.jobmod_runs == 1u64)
+    let sa0 = std.perf.heap_allocs()
+    for _k in 0u64..64u64 {
+        if reg.find_jobmod_by_sig(cull_sig) is .Some(idx) {
+            sink = sink.wrapping_add(idx)
+        }
+    }
+    et.check(std.perf.heap_allocs() - sa0 == 0u64)
+
+    // InfamousSession full frame tick path
+    let sess_cfg = infamous_game.GameConfig.default()
+    let _ = sess_cfg.apply_kv("INFAMOUS_FPS_CAP", "60")
+    let _ = sess_cfg.apply_kv("TRAINER", "0")
+    let _ = sess_cfg.apply_kv("HEARTBEAT", "0")
+    let sess = infamous_game.InfamousSession.new(move sess_cfg)
+    et.check(sess.boot(0x00780010u32) == ps3_core.CELL_OK)
+    et.check(sess.state is .Running)
+    et.check(sess.spu_registry.workload_count() == 18u64)
+    et.check(sess.spu_registry.jobmod_count() == 21u64)
+    sess.request_flip()
+    let ft = sess.tick_frame(1000000000u64)
+    et.check(ft.flipped)
+    et.check(ft.vblanks_fired == 1u32)
+    et.check(sess.frames_presented == 1u64)
+    let se0 = std.perf.heap_allocs()
+    for k in 0u64..32u64 {
+        let r = sess.tick_frame(1000000000u64 + (k + 1u64) * 16683333u64)
+        sink = sink.wrapping_add(r.vblanks_fired.to_u64())
+    }
+    et.check(std.perf.heap_allocs() - se0 == 0u64)
+
+    let engine_ns = std.perf.now_ns() - engine_start
+    let _ = std.u64.black_box(sink)
+    BenchSmokeResult {
+        bridge_checks: bt.checks,
+        bridge_failures: bt.failures,
+        engine_checks: et.checks,
+        engine_failures: et.failures,
+        bridge_ns,
+        engine_ns,
+        bridge_last_fail: bt.last_fail,
+        engine_last_fail: et.last_fail,
+    }
+}
+
 pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
     let quick = false
+    let smoke = false
     let json_out = false
     let filter: str = ""
     let save_path: str = ""
@@ -215,6 +589,9 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         let a = args[i]
         if a == "--quick" {
             quick = true
+            i += 1u64
+        } else if a == "--smoke" {
+            smoke = true
             i += 1u64
         } else if a == "--json" {
             json_out = true
@@ -231,6 +608,40 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         } else {
             i += 1u64
         }
+    }
+
+    if smoke {
+        let sr = run_bench_smoke()
+        let ok = sr.bridge_failures == 0u64 && sr.engine_failures == 0u64
+        if json_out {
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"smoke\":{\"ok\":")
+            jb.push_str(if ok { "true" } else { "false" })
+            jb.push_str(",\"bridge_checks\":")
+            jb.push_u64(sr.bridge_checks)
+            jb.push_str(",\"bridge_failures\":")
+            jb.push_u64(sr.bridge_failures)
+            jb.push_str(",\"engine_checks\":")
+            jb.push_u64(sr.engine_checks)
+            jb.push_str(",\"engine_failures\":")
+            jb.push_u64(sr.engine_failures)
+            jb.push_str(",\"bridge_ns\":")
+            jb.push_u64(sr.bridge_ns)
+            jb.push_str(",\"engine_ns\":")
+            jb.push_u64(sr.engine_ns)
+            jb.push_str("}}\n")
+            write_stdout((try jb.to_str()).ok() ?? "{}")
+        } else {
+            let bp = sr.bridge_checks - sr.bridge_failures
+            let ep = sr.engine_checks - sr.engine_failures
+            let bms = fmt_f2(sr.bridge_ns.to_f64() / 1000000.0f64)
+            let ems = fmt_f2(sr.engine_ns.to_f64() / 1000000.0f64)
+            write_stdout("inFamous Reborn Pure-Blood smoke suite (bridge + engine hot paths)\n")
+            write_stdout("  bridge: $bp/${sr.bridge_checks} checks passed, ${sr.bridge_failures} failed (${bms} ms)\n")
+            write_stdout("  engine: $ep/${sr.engine_checks} checks passed, ${sr.engine_failures} failed (${ems} ms)\n")
+            write_stdout(if ok { "  smoke: OK\n" } else { "  smoke: FAILED\n" })
+        }
+        return if ok { 0u8 } else { 1u8 }
     }
 
     let scale: u64 = if quick { 1u64 } else { 4u64 }
@@ -495,6 +906,42 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         results.push(make_entry("rsx_fp_decompile_hlsl_cold", "rsx_shaders", iters, dt, fp_prog.len(), da, "10-op FP+K -> HLSL"))
     }
 
+    if should_run("rsx_vp_decompile_hlsl_into", filter) {
+        let scratch = std.bytes.Bytes.with_capacity(8192u64)
+        let iters = 1000u64 * scale
+        for _w in 0u64..20u64 {
+            let _ = ps3_rsx_shaders.vp_decompile_hlsl_into(vp_prog.view_of(), mut scratch)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            if ps3_rsx_shaders.vp_decompile_hlsl_into(vp_prog.view_of(), mut scratch) is .Ok(()) {
+                sink = sink.wrapping_add(scratch.len())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_vp_decompile_hlsl_into", "rsx_shaders", iters, dt, vp_prog.len(), da, "16-op VP -> HLSL (0-alloc Bytes)"))
+    }
+
+    if should_run("rsx_fp_decompile_hlsl_into", filter) {
+        let scratch = std.bytes.Bytes.with_capacity(8192u64)
+        let iters = 1000u64 * scale
+        for _w in 0u64..20u64 {
+            let _ = ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_prog.view_of(), 0u32, 0u32, mut scratch)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            if ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_prog.view_of(), 0u32, 0u32, mut scratch) is .Ok(kc) {
+                sink = sink.wrapping_add(scratch.len() + kc.to_u64())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("rsx_fp_decompile_hlsl_into", "rsx_shaders", iters, dt, fp_prog.len(), da, "10-op FP+K -> HLSL (0-alloc Bytes)"))
+    }
+
     // ------------------------------------------------------------------------
     // Suite 3: Pure-Blood Live Hybrid RPC Bridge Dispatch (Warm + Loopback)
     // ------------------------------------------------------------------------
@@ -633,38 +1080,34 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
     if should_run("rsx_10215_draw_frame_pipeline", filter) {
         // Mirrors real inFamous Empire City frame: 10,215 draws with SRV hash + PSO dedup
         let draws: u64 = 10215u64
-        let tex_keys = Vec.with_capacity<u64>(draws)
-        let pso_keys = Vec.with_capacity<u64>(draws)
+        let tex_lo = Vec.with_capacity<u32>(draws)
+        let tex_hi = Vec.with_capacity<u32>(draws)
+        let pso_lo = Vec.with_capacity<u32>(draws)
+        let pso_hi = Vec.with_capacity<u32>(draws)
         for d in 0u64..draws {
             // Realistic locality: ~90% SRV alias reuse, ~75% consecutive PSO runs
-            tex_keys.push((d / 10u64).wrapping_mul(0x9E3779B97F4A7C15u64))
-            pso_keys.push((d / 4u64).wrapping_mul(0x517CC1B727220A95u64))
+            let tk = (d / 10u64).wrapping_mul(0x9E3779B97F4A7C15u64)
+            let pk = (d / 4u64).wrapping_mul(0x517CC1B727220A95u64)
+            tex_lo.push(tk.to_u32())
+            tex_hi.push((tk >> 32u64).to_u32())
+            pso_lo.push(pk.to_u32())
+            pso_hi.push((pk >> 32u64).to_u32())
         }
         let iters = 400u64 * scale
+        let pso_l = pso_lo.view_of()
+        let pso_h = pso_hi.view_of()
+        let tex_l = tex_lo.view_of()
+        let tex_h = tex_hi.view_of()
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _f in 0u64..iters {
-            let prev_pso: u64 = 0xFFFFFFFFFFFFFFFFu64
-            let prev_srv: u64 = 0xFFFFFFFFFFFFFFFFu64
-            let pso_binds: u64 = 0u64
-            let srv_binds: u64 = 0u64
-            for d in 0u64..draws {
-                let pk = pso_keys[d]
-                if pk != prev_pso {
-                    prev_pso = pk
-                    pso_binds += 1u64
-                }
-                let sk = tex_keys[d]
-                if sk != prev_srv {
-                    prev_srv = sk
-                    srv_binds += 1u64
-                }
-            }
+            let pso_binds = ps3_rsx_backend.count_split_key_transitions_simd(pso_l, pso_h, 0xFFFFFFFFFFFFFFFFu64)
+            let srv_binds = ps3_rsx_backend.count_split_key_transitions_simd(tex_l, tex_h, 0xFFFFFFFFFFFFFFFFu64)
             sink = sink.wrapping_add(pso_binds + srv_binds)
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("rsx_10215_draw_frame_pipeline", "rsx_pipeline", iters, dt, draws * 16u64, da, "10,215 draws/frame dedup"))
+        results.push(make_entry("rsx_10215_draw_frame_pipeline", "rsx_pipeline", iters, dt, draws * 16u64, da, "10,215 draws/frame split stream"))
     }
 
     if should_run("ppu_3559D0_quat_xform_native", filter) {
@@ -711,10 +1154,11 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
             [0.0f32, 0.0f32, 0.0f32, 1.0f32],
         )
         let iters = 1000u64 * scale
+        let vis_s = vis.items.slice_mut(0u64, count)
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _k in 0u64..iters {
-            let nvis = infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd(planes, m, qaabb.view_of(), mut vis.items.slice_mut(0u64, count), count)
+            let nvis = infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd(planes, m, qaabb.view_of(), mut vis_s, count)
             sink = sink.wrapping_add(nvis)
         }
         let dt = std.perf.now_ns() - t0
@@ -723,17 +1167,16 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
     }
 
     if should_run("rsx_fp_scan_meta_zero_alloc", filter) {
-        let fp_ucode = build_bench_fp_shader()
         let iters = 50000u64 * scale
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _k in 0u64..iters {
-            let meta = ps3_rsx_shaders.fp_scan_meta_fast(fp_ucode.view_of())
+            let meta = ps3_rsx_shaders.fp_scan_meta_fast(fp_prog.view_of())
             sink = sink.wrapping_add(meta.code_hash.to_u64() ^ meta.tex_mask.to_u64())
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("rsx_fp_scan_meta_zero_alloc", "rsx_shaders", iters, dt, fp_ucode.len(), da, "zero-alloc FP meta/hash scan"))
+        results.push(make_entry("rsx_fp_scan_meta_zero_alloc", "rsx_shaders", iters, dt, fp_prog.len(), da, "zero-alloc FP meta/hash scan"))
     }
 
     if should_run("rsx_tex_morton_fast32_128x128", filter) {
@@ -748,11 +1191,12 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         }
         let tl = ps3_rsx_core.rsx_texture_layout(0x85u32, w, h)
         let iters = 800u64 * scale
+        let dst_s = dst.items.slice_mut(0u64, nbytes)
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _k in 0u64..iters {
-            let ok = ps3_rsx_core.rsx_texture_decode_fast32(mut dst.items.slice_mut(0u64, nbytes), w * 4u32, src.view_of(), w, h, tl, false)
-            sink = sink.wrapping_add(if ok { dst[0].to_u64() } else { 0u64 })
+            let ok = ps3_rsx_core.rsx_texture_decode_fast32(mut dst_s, w * 4u32, src.view_of(), w, h, tl, false)
+            sink = sink.wrapping_add(if ok { dst_s[0].to_u64() } else { 0u64 })
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
@@ -810,17 +1254,18 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         }
         let empty: [f32; 0] = []
         let iters = 25000u64 * scale
+        let out_s = out.items.slice_mut(0u64, n)
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _k in 0u64..iters {
             let clips = ps3_hle_audio.mix_8port_block_f32x4(
-                mut out.items.slice_mut(0u64, n),
+                mut out_s,
                 p0.view_of(), 0.8f32, p1.view_of(), 0.7f32,
                 p2.view_of(), 0.6f32, p3.view_of(), 0.5f32,
                 p0.view_of(), 0.4f32, p1.view_of(), 0.3f32,
                 empty, 0.0f32, empty, 0.0f32,
             )
-            sink = sink.wrapping_add(clips + out[0].to_bits().to_u64())
+            sink = sink.wrapping_add(clips + std.f32.to_bits(out_s[0]).to_u64())
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
@@ -868,6 +1313,713 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
         results.push(make_entry("ppu_004BCB70_native_blood", "infamous_recompiled", iters, dt, 64u64, da, "func_00287058 16x u32 ring fill"))
+    }
+
+    // ------------------------------------------------------------------------
+    // Suite 6: Pure-Blood Bridge Export Routines (audio/RSX/SPU/SHA-1/NID)
+    // ------------------------------------------------------------------------
+    if should_run("bridge_audio_mix_2ch_256", filter) {
+        let ns: u64 = 256u64
+        let src_be = Vec.with_capacity<u8>(ns * 8u64)
+        for i in 0u64..(ns * 8u64) { src_be.push((i & 0x7Fu64).to_u8()) }
+        let dst = Vec.with_capacity<f32>(ns * 2u64)
+        for _i in 0u64..(ns * 2u64) { dst.push(0.0f32) }
+        let iters = 25000u64 * scale
+        let src_v = src_be.view_of()
+        let dst_s = dst.items.slice_mut(0u64, ns * 2u64)
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let r = ps3_blood_bridge.audio_mix_port_be_f32_impl(src_v, 2u32, 0.8f32, mut dst_s, ns.to_u32())
+            sink = sink.wrapping_add(r.to_u64() ^ std.f32.to_bits(dst_s[0]).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_audio_mix_2ch_256", "blood_bridge", iters, dt, ns * 8u64, da, "ps3_blood_bridge 2ch 256 AVX2"))
+    }
+
+    if should_run("bridge_audio_mix_8ch_256", filter) {
+        let ns: u64 = 256u64
+        let src_be = Vec.with_capacity<u8>(ns * 32u64)
+        for i in 0u64..(ns * 32u64) { src_be.push((i & 0x7Fu64).to_u8()) }
+        let dst = Vec.with_capacity<f32>(ns * 2u64)
+        for _i in 0u64..(ns * 2u64) { dst.push(0.0f32) }
+        let iters = 25000u64 * scale
+        let src_v = src_be.view_of()
+        let dst_s = dst.items.slice_mut(0u64, ns * 2u64)
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let r = ps3_blood_bridge.audio_mix_port_be_f32_impl(src_v, 8u32, 0.8f32, mut dst_s, ns.to_u32())
+            sink = sink.wrapping_add(r.to_u64() ^ std.f32.to_bits(dst_s[0]).to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_audio_mix_8ch_256", "blood_bridge", iters, dt, ns * 32u64, da, "ps3_blood_bridge 8ch 256 AVX2"))
+    }
+
+    if should_run("bridge_rsx_hash_render_state", filter) {
+        let fields29: [u32; 29] = [
+            0u32, 0x207u32, 1u32, 0x302u32, 0x303u32, 1u32, 0u32, 0x8006u32, 0x8006u32,
+            1u32, 1u32, 0x201u32, 1u32, 0x405u32, 0x901u32, 0xFFFFFFFFu32, 0u32,
+            0u32, 0u32, 0x207u32, 0xFFu32, 0xFFu32, 0x1E00u32, 0x1E00u32, 0x1E00u32,
+            0x207u32, 0x1E00u32, 0x1E00u32, 0x1E00u32,
+        ]
+        let iters = 150000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            fields29[2] = (k & 1u64).to_u32()
+            let h = ps3_blood_bridge.rsx_hash_render_state_impl(fields29, 1469598103934665603u64)
+            sink = sink.wrapping_add(h)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_hash_render_state", "blood_bridge", iters, dt, 116u64, da, "ps3_blood_bridge FNV-1a shortcut"))
+    }
+
+    if should_run("bridge_rsx_expand_topo_256", filter) {
+        let cuts: [u32; 3] = [64u32, 128u32, 192u32]
+        let empty_occ: [u32; 0] = []
+        let out_idx = Vec.with_capacity<u32>(1024u64)
+        for _i in 0u64..1024u64 { out_idx.push(0u32) }
+        let need = ps3_rsx_backend.topology_index_count(6u32, 256u32, cuts)
+        let out_s = out_idx.items.slice_mut(0u64, need.to_u64())
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let w = ps3_blood_bridge.rsx_expand_topology_indices_impl(6u32, 256u32, cuts, empty_occ, mut out_s)
+            sink = sink.wrapping_add(w.to_u64() + out_s[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_expand_topo_256", "blood_bridge", iters, dt, 256u64 * 4u64, da, "ps3_blood_bridge TRI_STRIP 256"))
+    }
+
+    if should_run("bridge_rsx_tiled_pitch_sweep", filter) {
+        let iters = 200000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let sz = std.u32.black_box(((k * 257u64) & 0xFFFFu64).to_u32())
+            let p = ps3_blood_bridge.rsx_get_tiled_pitch_size_impl(sz)
+            sink = sink.wrapping_add(p.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_tiled_pitch_sweep", "blood_bridge", iters, dt, 4u64, da, "ps3_blood_bridge tiled pitch"))
+    }
+
+    if should_run("bridge_spu_shufb_16b", filter) {
+        let a16: [u8; 16] = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8]
+        let b16: [u8; 16] = [16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8]
+        let pat16: [u8; 16] = [0u8,0x1Fu8,0x80u8,0xC0u8,0xE0u8,15u8,16u8,0xBFu8,0xDFu8,0xFFu8,1u8,2u8,17u8,18u8,3u8,19u8]
+        let out16: [u8; 16] = [0u8; 16]
+        let iters = 200000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            pat16[0] = std.u8.black_box((k & 0x1Fu64).to_u8())
+            let _ = ps3_blood_bridge.spu_shufb_impl(a16, b16, pat16, mut out16)
+            sink = sink.wrapping_add(out16[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_shufb_16b", "blood_bridge", iters, dt, 64u64, da, "ps3_blood_bridge SIMD shufb"))
+    }
+
+    if should_run("bridge_spu_eC2C0_F620_4kb", filter) {
+        let ls = Vec.with_capacity<u8>(0x40000u64)
+        for _z in 0u64..0x40000u64 { ls.push(0u8) }
+        let ls_s = ls.items.slice_mut(0u64, 0x40000u64)
+        let pat16: [u8; 16] = [0xDEu8,0xADu8,0xBEu8,0xEFu8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8]
+        let out_st: [u32; 2] = [0u32; 2]
+        let iters = 40000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let r = ps3_blood_bridge.spu_eC2C0_F620_impl(mut ls_s, 0x1000u32, 4096u32, pat16, mut out_st)
+            sink = sink.wrapping_add(r.to_u64() ^ ls_s[0x1000u64].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_eC2C0_F620_4kb", "blood_bridge", iters, dt, 4096u64, da, "bridge SPU eC2C0_F620 4KB fill"))
+    }
+
+    if should_run("bridge_ppu_47B898_search_256", filter) {
+        let cnt: u32 = 256u32
+        let tbl_be = Vec.with_capacity<u8>((cnt * 4u32).to_u64())
+        for j in 0u32..cnt {
+            let v = 0x10000000u32 + j * 13u32
+            tbl_be.push((v >> 24u32).to_u8())
+            tbl_be.push((v >> 16u32).to_u8())
+            tbl_be.push((v >> 8u32).to_u8())
+            tbl_be.push(v.to_u8())
+        }
+        let needle = 0x10000000u32 + 219u32 * 13u32
+        let tbl_v = tbl_be.view_of()
+        let iters = 50000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let idx = ps3_blood_bridge.ppu_47B898_table_search_impl(tbl_v, cnt, needle)
+            sink = sink.wrapping_add(idx.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_ppu_47B898_search_256", "blood_bridge", iters, dt, 1024u64, da, "bridge PPU 47B898 256-u32 SIMD"))
+    }
+
+    if should_run("bridge_ppu_0041D028_lanes", filter) {
+        let slot16: [u8; 16] = [0u8,0u8, 0u8,100u8, 0u8,101u8, 0u8,102u8, 0u8,103u8, 0u8,104u8, 0u8,105u8, 0u8,106u8]
+        let iters = 200000u64 * scale
+        let target: u32 = 100u32
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let done = ps3_blood_bridge.ppu_0041D028_impl(slot16, target)
+            sink = sink.wrapping_add(done.to_u64())
+            target = 99u32 + ((target + 1u32) & 3u32)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_ppu_0041D028_lanes", "blood_bridge", iters, dt, 16u64, da, "bridge PPU 0041D028 7-lane min"))
+    }
+
+    if should_run("bridge_ppu_004BCB70_fill_16", filter) {
+        let dst: [u8; 64] = [0u8; 64]
+        let iters = 150000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let r = ps3_blood_bridge.ppu_004BCB70_impl(mut dst, 16u32, 0xCAFEBABEu32 ^ (k.to_u32() & 1u32))
+            sink = sink.wrapping_add(r.to_u64() ^ dst[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_ppu_004BCB70_fill_16", "blood_bridge", iters, dt, 64u64, da, "bridge PPU 004BCB70 16x u32 fill"))
+    }
+
+    if should_run("bridge_spu_28F0_tag_alloc", filter) {
+        let ls16: [u8; 16] = [0u8; 16]
+        let out_w: [u32; 8] = [0u32; 8]
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let z = std.u8.black_box(0u8)
+            for j in 0u64..16u64 { ls16[j] = z }
+            for _t in 0u32..32u32 {
+                let tag = ps3_blood_bridge.spu_28F0_impl(mut ls16, mut out_w)
+                sink = sink.wrapping_add(tag.to_u64())
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_28F0_tag_alloc", "blood_bridge", iters, dt, 0u64, da, "bridge SPU 28F0 full 128b 32x"))
+    }
+
+    if should_run("bridge_spu_28F0_tag_batch", filter) {
+        let ls16: [u8; 16] = [0u8; 16]
+        let out_w: [u32; 8] = [0u32; 8]
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let z = std.u8.black_box(0u8)
+            for j in 0u64..16u64 { ls16[j] = z }
+            let tag = ps3_blood_bridge.spu_28F0_batch_impl(mut ls16, 32u32, mut out_w)
+            sink = sink.wrapping_add(tag.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_28F0_tag_batch", "blood_bridge", iters, dt, 0u64, da, "bridge SPU 28F0 batched 128b 32x"))
+    }
+
+    if should_run("bridge_spu_2930_bitrange", filter) {
+        let out8: [u32; 8] = [0u32; 8]
+        let iters = 150000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let s = std.u32.black_box((k & 127u64).to_u32())
+            let _ = ps3_blood_bridge.spu_2930_impl(s, 64u32, mut out8)
+            sink = sink.wrapping_add(out8[0].to_u64() ^ out8[4].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_2930_bitrange", "blood_bridge", iters, dt, 32u64, da, "bridge SPU 2930 256-bit mask"))
+    }
+
+    if should_run("bridge_rsx_vtx_bswap_unpack_64kb", filter) {
+        let vecs: u64 = 4096u64
+        let nbytes = vecs * 16u64
+        let src = Vec.with_capacity<u8>(nbytes)
+        let dst = Vec.with_capacity<u8>(nbytes)
+        for k in 0u64..nbytes { src.push((k & 255u64).to_u8()); dst.push(0u8) }
+        let dst_s = dst.items.slice_mut(0u64, nbytes)
+        let iters = 4000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let _ = ps3_blood_bridge.rsx_vtx_bswap_unpack_impl(src.view_of(), mut dst_s, vecs)
+            sink = sink.wrapping_add(dst_s[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_vtx_bswap_unpack_64kb", "blood_bridge", iters, dt, nbytes, da, "bridge RSX 64KB BE->LE u8x32"))
+    }
+
+    if should_run("bridge_rsx_count_key_transitions", filter) {
+        let n: u64 = 1024u64
+        let lo = Vec.with_capacity<u32>(n)
+        let hi = Vec.with_capacity<u32>(n)
+        for i in 0u64..n {
+            let g = i / 4u64
+            lo.push((g & 7u64).to_u32())
+            hi.push((g >> 3u64).to_u32())
+        }
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let tr = ps3_blood_bridge.rsx_count_key_transitions_impl(lo.view_of(), hi.view_of(), 0xFFFFFFFFFFFFFFFFu64)
+            sink = sink.wrapping_add(tr)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_count_key_transitions", "blood_bridge", iters, dt, n * 8u64, da, "bridge RSX 1024 split-key u32x8"))
+    }
+
+    if should_run("bridge_spu_e3D90_4210_sort", filter) {
+        let count: u32 = 256u32
+        let in_b = Vec.with_capacity<u8>(count.to_u64() * 16u64)
+        let out_b = Vec.with_capacity<u8>(count.to_u64() * 12u64)
+        let hdr_b: [u8; 240] = [0u8; 240]
+        for i in 0u32..count {
+            in_b.push(((i * 37u32) % 120u32).to_u8())
+            for j in 1u32..16u32 { in_b.push(((i + j) & 255u32).to_u8()) }
+            for _j in 0u32..12u32 { out_b.push(0u8) }
+        }
+        let out_s = out_b.items.slice_mut(0u64, count.to_u64() * 12u64)
+        let iters = 10000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let _ = ps3_blood_bridge.spu_e3D90_4210_sort_impl(in_b.view_of(), mut out_s, mut hdr_b, count)
+            sink = sink.wrapping_add(out_s[0].to_u64() ^ hdr_b[239].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_e3D90_4210_sort", "blood_bridge", iters, dt, count.to_u64() * 16u64, da, "bridge SPU e3D90 256x 120-bkt sort"))
+    }
+
+    if should_run("bridge_spu_5334_qaabb_cull", filter) {
+        let count: u64 = 1024u64
+        let qaabb = Vec.with_capacity<u8>(count * 8u64)
+        let vis = Vec.with_capacity<u8>(count)
+        for i in 0u64..count {
+            qaabb.push(0x01u8); qaabb.push(0x00u8)
+            qaabb.push(0x02u8); qaabb.push(0x00u8)
+            qaabb.push(0x03u8); qaabb.push(0x00u8)
+            qaabb.push(0x10u8); qaabb.push((i & 0x7Fu64).to_u8())
+            vis.push(0u8)
+        }
+        let planes16: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 100.0f32,
+            -1.0f32, 0.0f32, 0.0f32, 100.0f32,
+            0.0f32, 1.0f32, 0.0f32, 100.0f32,
+            0.0f32, -1.0f32, 0.0f32, 100.0f32,
+        ]
+        let mat16: [f32; 16] = [
+            1.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 1.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ]
+        let vis_s = vis.items.slice_mut(0u64, count)
+        let iters = 1000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let nv = ps3_blood_bridge.spu_5334_qaabb_cull_impl(planes16, mat16, qaabb.view_of(), mut vis_s, count)
+            sink = sink.wrapping_add(nv.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_spu_5334_qaabb_cull", "blood_bridge", iters, dt, count * 8u64, da, "bridge SPU 5334 1024 QAABB f32x8"))
+    }
+
+    if should_run("bridge_compute_ps3_nid", filter) {
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            sink = sink.wrapping_add(ps3_core.compute_ps3_nid("sys_initialize_tls").to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_compute_ps3_nid", "blood_bridge", iters, dt, 18u64, da, "ps3_core SHA-1 NID baseline"))
+    }
+
+    if should_run("bridge_sha1_hash_64b", filter) {
+        let data64: [u8; 64] = [0u8; 64]
+        for i in 0u64..64u64 { data64[i] = i.to_u8() }
+        let iters = 25000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            data64[0] = (k & 0xFFu64).to_u8()
+            let d = ps3_core.sha1_digest(data64)
+            sink = sink.wrapping_add(d[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_sha1_hash_64b", "blood_bridge", iters, dt, 64u64, da, "ps3_core 64B SHA-1 baseline"))
+    }
+
+    if should_run("bridge_rsx_tex_decode_64x64", filter) {
+        let w: u32 = 64u32
+        let h: u32 = 64u32
+        let nbytes = (w * h * 4u32).to_u64()
+        let src = Vec.with_capacity<u8>(nbytes)
+        let dst = Vec.with_capacity<u8>(nbytes)
+        for i in 0u64..nbytes { src.push((i & 0xFFu64).to_u8()); dst.push(0u8) }
+        let tl = ps3_rsx_core.rsx_texture_layout_pitched(0x85u32, w, h, 0u32)
+        let iters = 2000u64 * scale
+        let dst_s = dst.items.slice_mut(0u64, nbytes)
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            ps3_rsx_core.rsx_texture_decode(mut dst_s, w * 4u32, src.view_of(), w, h, tl, false)
+            sink = sink.wrapping_add(dst_s[0].to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_rsx_tex_decode_64x64", "blood_bridge", iters, dt, nbytes, da, "64x64 ARGB swizzled decode"))
+    }
+
+    // ------------------------------------------------------------------------
+    // Suite 7: Targeted Bridge & Engine Hot-Path Microbenchmarks
+    // Reused buffers/views, zero duplicate setup allocations, low-noise loops.
+    // ------------------------------------------------------------------------
+    if should_run("bridge_ping_frame", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(4096u64)
+        let iters = 100000u64 * scale
+        for _w in 0u64..128u64 {
+            let _ = st.dispatch_into(BH_OP_PING, 0u32, 0u32, [], mut frame_out)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_PING, 0u32, 0u32, [], mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_ping_frame", "blood_bridge", iters, dt, 15u64, da, "zero-alloc ping frame"))
+    }
+
+    if should_run("bridge_nid_resolve_hit", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(1024u64)
+        let iters = 50000u64 * scale
+        for _w in 0u64..128u64 {
+            let _ = st.dispatch_into(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [], mut frame_out)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_NID_RESOLVE, 0x744680A2u32, 0u32, [], mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_nid_resolve_hit", "blood_bridge", iters, dt, 48u64, da, "zero-alloc NID hit frame"))
+    }
+
+    if should_run("bridge_nid_resolve_miss", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(256u64)
+        let iters = 50000u64 * scale
+        for _w in 0u64..128u64 {
+            let _ = st.dispatch_into(BH_OP_NID_RESOLVE, 0xDEADBEEFu32, 0u32, [], mut frame_out)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_NID_RESOLVE, 0xDEADBEEFu32, 0u32, [], mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_nid_resolve_miss", "blood_bridge", iters, dt, 16u64, da, "zero-alloc NID miss frame"))
+    }
+
+    if should_run("bridge_fp_texmask", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(256u64)
+        let iters = 50000u64 * scale
+        for _w in 0u64..128u64 {
+            let _ = st.dispatch_into(BH_OP_RSX_FP_TEXMASK, 0u32, 0u32, fp_prog.view_of(), mut frame_out)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_RSX_FP_TEXMASK, 0u32, 0u32, fp_prog.view_of(), mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_fp_texmask", "blood_bridge", iters, dt, fp_prog.len(), da, "zero-alloc FP texmask frame"))
+    }
+
+    if should_run("bridge_vp_analyze_inputs", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(256u64)
+        let iters = 30000u64 * scale
+        for _w in 0u64..128u64 {
+            let _ = st.dispatch_into(BH_OP_RSX_VP_INPUTS, 0u32, 0u32, vp_prog.view_of(), mut frame_out)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_RSX_VP_INPUTS, 0u32, 0u32, vp_prog.view_of(), mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_vp_analyze_inputs", "blood_bridge", iters, dt, vp_prog.len(), da, "zero-alloc VP input mask frame"))
+    }
+
+    if should_run("bridge_vp_cache_hit", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(32768u64)
+        let iters = 20000u64 * scale
+        let _ = st.dispatch_into(BH_OP_RSX_VP_HLSL, 0u32, 0u32, vp_prog.view_of(), mut frame_out)
+        let fb0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_RSX_VP_HLSL, 0u32, 0u32, vp_prog.view_of(), mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - fb0
+        results.push(make_entry("bridge_vp_cache_hit", "blood_bridge", iters, dt, vp_prog.len(), da, "zero-alloc VP cache-hit frame"))
+    }
+
+    if should_run("bridge_compute_nid_op", filter) {
+        let st = BridgeState.new(9u32, 18u32)
+        let frame_out = std.bytes.Bytes.with_capacity(256u64)
+        let name_bytes = std.bytes.of_str("sys_initialize_tls")
+        let iters = 10000u64 * scale
+        for _w in 0u64..32u64 {
+            let _ = st.dispatch_into(BH_OP_COMPUTE_NID, 0u32, 0u32, name_bytes.view_of(), mut frame_out)
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let n = st.dispatch_into(BH_OP_COMPUTE_NID, 0u32, 0u32, name_bytes.view_of(), mut frame_out)
+            sink = sink.wrapping_add(std.u64.black_box(n))
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("bridge_compute_nid_op", "blood_bridge", iters, dt, 18u64, da, "SHA-1 PS3 NID op frame"))
+    }
+
+    if should_run("engine_frame_pacer_probe", filter) {
+        let vm = ps3_vm.GuestVm.new()
+        vm.write_u32(infamous_game.CLOCK_BASE_EA + infamous_game.CLOCK_WORLD_TICKS_OFF, 10u32)
+        vm.write_u32(infamous_game.CLOCK_BASE_EA + infamous_game.CLOCK_REAL_TICKS_OFF, 10u32)
+        let fp = infamous_game.FramePacer.from_config(infamous_game.GameConfig.default())
+        let iters = 100000u64 * scale
+        for _w in 0u64..128u64 {
+            let (fr, pa) = fp.poll_frozen_paused(vm, 1000u64)
+            sink = sink.wrapping_add(if fr { 1u64 } else { 0u64 } + if pa { 2u64 } else { 0u64 })
+        }
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let (fr, pa) = fp.poll_frozen_paused(vm, 2000u64 + k)
+            sink = sink.wrapping_add(if fr { 1u64 } else { 0u64 } + if pa { 2u64 } else { 0u64 })
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_frame_pacer_probe", "infamous_game", iters, dt, 0u64, da, "fused frozen+pause clock probe"))
+    }
+
+    if should_run("engine_car_traffic_tick", filter) {
+        let cfg = infamous_game.GameConfig.default()
+        let _ = cfg.apply_kv("CAR_TRAFFIC_RADIUS", "28000")
+        let _ = cfg.apply_kv("CAR_DIST_SCALE", "2.0")
+        let vm = ps3_vm.GuestVm.new()
+        let tm = 0x31000000u32
+        let slots = 0x31010000u32
+        let objs = 0x31020000u32
+        let veh_obj = 0x31030000u32
+        let veh_inst = 0x31040000u32
+        let veh_model = 0x31060000u32
+        vm.write_u32(infamous_game.EA_TRAFFIC_MANAGER_PTR, tm)
+        vm.write_f32(tm + infamous_game.TM_OFF_TRAFFIC_RADIUS, 14000.0f32)
+        vm.write_u32(tm + infamous_game.TM_OFF_SLOTS, slots)
+        vm.write_u32(tm + infamous_game.TM_OFF_SLOT_COUNT, 1u32)
+        vm.write_u32(tm + infamous_game.TM_OFF_OBJS, objs)
+        vm.write_u32(objs, veh_obj)
+        vm.write_u32(slots + infamous_game.SLOT_OFF_EMPTY, 0u32)
+        vm.write_f32(slots + infamous_game.SLOT_OFF_POS, 1000.0f32)
+        vm.write_u32(veh_obj + infamous_game.OBJ_OFF_INST, veh_inst)
+        vm.write_u32(veh_inst, veh_model)
+        let cv = infamous_game.CarV233State.from_config(cfg)
+        let _ = cv.init_constants(vm)
+        cv.frame_tick(mut vm, 1u32, 0)
+        let iters = 30000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            cv.frame_tick(mut vm, 2u32 + (k & 255u64).to_u32(), 0)
+            sink = sink.wrapping_add(cv.spawn_n)
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_car_traffic_tick", "infamous_game", iters, dt, 0u64, da, "steady 1-slot frame_tick"))
+    }
+
+    if should_run("engine_anim_lod_skip", filter) {
+        let cfg = infamous_game.GameConfig.default()
+        let _ = cfg.apply_kv("ANIM_LOD", "1")
+        let al = infamous_game.AnimLodState.from_config(cfg)
+        let tr = infamous_game.TrainerState.new(false)
+        let vm = ps3_vm.GuestVm.new()
+        let obj = 0x1B000000u32
+        let jo = obj + infamous_game.OFF_ANIM_JOB
+        vm.write_u32(jo + 4u32, 0x20u32)
+        vm.write_u8(obj + infamous_game.OFF_ANIM_KICKED, 0u8)
+        al.note(vm, jo, infamous_game.ANIM_KICK_LR, 1u32, 0)
+        let iters = 100000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            let sk = al.should_skip(vm, tr, obj, (k & 1u64).to_u32(), 0)
+            sink = sink.wrapping_add(if sk { 1u64 } else { 0u64 })
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_anim_lod_skip", "infamous_game", iters, dt, 0u64, da, "steady ANIM LOD parity skip"))
+    }
+
+    if should_run("engine_trainer_tick_god", filter) {
+        let vm = ps3_vm.GuestVm.new()
+        let cole = 0x12000000u32
+        vm.write_u32(infamous_game.TR_PLAYER_SLOTS[0], cole)
+        vm.write_u32(infamous_game.TR_PLAYER_SLOTS[1], cole)
+        vm.write_u32(infamous_game.TR_PLAYER_SLOTS[2], 0x11110000u32)
+        vm.write_u32(infamous_game.TR_PLAYER_SLOTS[3], cole)
+        vm.write_u32(infamous_game.TR_PLAYER_SLOTS[4], 0u32)
+        vm.write_u32(cole, infamous_game.TR_CLASS_COLE)
+        vm.write_f32(cole + infamous_game.TR_OFF_HP_MAX, 100.0f32)
+        vm.write_f32(cole + infamous_game.TR_OFF_HP, 100.0f32)
+        vm.write_f32(cole + infamous_game.TR_OFF_ENERGY, 225.0f32)
+        vm.write_f32(cole + infamous_game.TR_OFF_ENERGY_MAX, 225.0f32)
+        vm.write_u32(cole + infamous_game.TR_OFF_TEAM, infamous_game.TR_DEFAULT_TEAM)
+        let tr = infamous_game.TrainerState.new(true)
+        tr.god_mode = true
+        tr.infinite_energy = true
+        let iters = 20000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            vm.write_f32(cole + infamous_game.TR_OFF_HP, 40.0f32)
+            vm.write_f32(cole + infamous_game.TR_OFF_ENERGY, 50.0f32)
+            let rep = tr.tick(mut vm, 1000u64 + k)
+            sink = sink.wrapping_add(if rep.health_updated { 1u64 } else { 0u64 } + if rep.energy_updated { 2u64 } else { 0u64 })
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_trainer_tick_god", "infamous_game", iters, dt, 0u64, da, "god+energy restore tick"))
+    }
+
+    if should_run("engine_spu_jobmod_lookup", filter) {
+        let reg = infamous_game.SpuWorkloadRegistry.new()
+        reg.register_all()
+        let cull_sig: [u8; 16] = [
+            0x43u8, 0x4Eu8, 0xC2u8, 0x02u8, 0x43u8, 0xDEu8, 0x22u8, 0x82u8,
+            0x42u8, 0x87u8, 0xD5u8, 0x02u8, 0x42u8, 0x96u8, 0xA5u8, 0x82u8,
+        ]
+        let iters = 50000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            if reg.find_jobmod_by_sig(cull_sig) is .Some(idx) {
+                sink = sink.wrapping_add(idx)
+            }
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_spu_jobmod_lookup", "infamous_game", iters, dt, 16u64, da, "21-jobmod u64 signature match"))
+    }
+
+    if should_run("engine_spu_workload_dispatch", filter) {
+        let reg = infamous_game.SpuWorkloadRegistry.new()
+        reg.register_all()
+        let spu = ps3_cpu_state.SpuContext.new(0u32)
+        let hash: u64 = 0x3F6FF898254AE757u64
+        let iters = 50000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let r = reg.dispatch_workload_by_hash(mut spu, hash)
+            sink = sink.wrapping_add(r.image_id.to_u64() ^ r.entry_pc.to_u64() ^ r.name.len())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_spu_workload_dispatch", "infamous_game", iters, dt, 8u64, da, "hash lookup + workload dispatch"))
+    }
+
+    if should_run("engine_spu_jobmod_dispatch", filter) {
+        let reg = infamous_game.SpuWorkloadRegistry.new()
+        reg.register_all()
+        let spu = ps3_cpu_state.SpuContext.new(0u32)
+        let cull_sig: [u8; 16] = [
+            0x43u8, 0x4Eu8, 0xC2u8, 0x02u8, 0x43u8, 0xDEu8, 0x22u8, 0x82u8,
+            0x42u8, 0x87u8, 0xD5u8, 0x02u8, 0x42u8, 0x96u8, 0xA5u8, 0x82u8,
+        ]
+        let iters = 10000u64 * scale
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for _k in 0u64..iters {
+            let r = reg.dispatch_jobmod(mut spu, cull_sig, 1.0f32)
+            sink = sink.wrapping_add(r.image_id.to_u64() ^ r.entry_pc.to_u64())
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_spu_jobmod_dispatch", "infamous_game", iters, dt, 16u64, da, "signature lookup + jobmod dispatch"))
+    }
+
+    if should_run("engine_session_tick_frame", filter) {
+        let cfg = infamous_game.GameConfig.default()
+        let _ = cfg.apply_kv("INFAMOUS_FPS_CAP", "60")
+        let _ = cfg.apply_kv("TRAINER", "0")
+        let _ = cfg.apply_kv("HEARTBEAT", "0")
+        let sess = infamous_game.InfamousSession.new(move cfg)
+        let _ = sess.boot(0x00780010u32)
+        for k in 0u64..16u64 {
+            sess.request_flip()
+            let _ = sess.tick_frame(1000000000u64 + k * 16683333u64)
+        }
+        let iters = 10000u64 * scale
+        let start_ns: u64 = 2000000000u64
+        let a0 = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        for k in 0u64..iters {
+            sess.request_flip()
+            let r = sess.tick_frame(start_ns + k * 16683333u64)
+            sink = sink.wrapping_add(r.vblanks_fired.to_u64() + if r.flipped { 1u64 } else { 0u64 })
+        }
+        let dt = std.perf.now_ns() - t0
+        let da = std.perf.heap_allocs() - a0
+        results.push(make_entry("engine_session_tick_frame", "infamous_game", iters, dt, 0u64, da, "full InfamousSession frame tick"))
     }
 
     let _ = std.u64.black_box(sink)

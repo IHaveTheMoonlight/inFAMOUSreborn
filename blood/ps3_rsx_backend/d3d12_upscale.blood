@@ -845,47 +845,53 @@ pub fn UpscaleState.note_draw(mut st: UpscaleState, rec_index: u32, qualifies: b
 }
 
 // Pure-Blood software upscale fallback (bilinear + optional RCAS-style unsharp mask)
+@overflow(wrap)
 pub fn upscale_software_frame(src: SoftwareFramebuffer, out_w: u32, out_h: u32, sharpness: f32) -> SoftwareFramebuffer {
     let dst = SoftwareFramebuffer.new(out_w, out_h)
-    let src_tex = SoftTexture {
-        width: src.width,
-        height: src.height,
-        pixels: src.color.clone(),
-    }
+    let src_v = src.color.view_of()
+    let sw = src.width
+    let sh = src.height
+    let dw = dst.width
+    let dh = dst.height
+    let dst_m = dst.color.items.slice_mut(0u64, dw.to_u64() * dh.to_u64() * 4u64)
     let sharp = std.f32.clamp(sharpness, 0.0f32, 1.0f32)
-    let inv_ow = 1.0f32 / dst.width.to_f32()
-    let inv_oh = 1.0f32 / dst.height.to_f32()
-    for y in 0u32..dst.height {
-        let v = (y.to_f32() + 0.5f32) * inv_oh
-        for x in 0u32..dst.width {
-            let u = (x.to_f32() + 0.5f32) * inv_ow
-            let c = src_tex.sample_bilinear(u, v, RSX_WRAP_CLAMP_TO_EDGE)
-            let r = c[0]
-            let g = c[1]
-            let b = c[2]
-            if sharp > 0.0f32 {
-                let du = 1.0f32 / src.width.to_f32()
-                let dv = 1.0f32 / src.height.to_f32()
-                let n = src_tex.sample_bilinear(u, v - dv, RSX_WRAP_CLAMP_TO_EDGE)
-                let s = src_tex.sample_bilinear(u, v + dv, RSX_WRAP_CLAMP_TO_EDGE)
-                let w = src_tex.sample_bilinear(u - du, v, RSX_WRAP_CLAMP_TO_EDGE)
-                let e = src_tex.sample_bilinear(u + du, v, RSX_WRAP_CLAMP_TO_EDGE)
-                let avg_r = (n[0] + s[0] + w[0] + e[0]) * 0.25f32
-                let avg_g = (n[1] + s[1] + w[1] + e[1]) * 0.25f32
-                let avg_b = (n[2] + s[2] + w[2] + e[2]) * 0.25f32
-                r = std.f32.clamp(r + (r - avg_r) * sharp, 0.0f32, 1.0f32)
-                g = std.f32.clamp(g + (g - avg_g) * sharp, 0.0f32, 1.0f32)
-                b = std.f32.clamp(b + (b - avg_b) * sharp, 0.0f32, 1.0f32)
+    let inv_ow = 1.0f32 / dw.to_f32()
+    let inv_oh = 1.0f32 / dh.to_f32()
+    let doff: u64 = 0u64
+    if sharp > 0.0f32 {
+        for y in 0u32..dh {
+            let v = (y.to_f32() + 0.5f32) * inv_oh
+            let u = 0.5f32 * inv_ow
+            for _x in 0u32..dw {
+                let (c, avg) = sample_bilinear_5tap_rgb_clamp(src_v, sw, sh, u, v)
+                let r = std.f32.clamp(c[0] + (c[0] - avg[0]) * sharp, 0.0f32, 1.0f32)
+                let g = std.f32.clamp(c[1] + (c[1] - avg[1]) * sharp, 0.0f32, 1.0f32)
+                let b = std.f32.clamp(c[2] + (c[2] - avg[2]) * sharp, 0.0f32, 1.0f32)
+                let packed = (r * 255.0f32 + 0.5f32).to_u32()
+                    | ((g * 255.0f32 + 0.5f32).to_u32() << 8u32)
+                    | ((b * 255.0f32 + 0.5f32).to_u32() << 16u32)
+                    | 0xFF000000u32
+                ps3_core.write_le_u32(mut dst_m, doff, packed)
+                u = u + inv_ow
+                doff = doff + 4u64
             }
-            dst.set_pixel(
-                x,
-                y,
-                (std.f32.clamp(r, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32().to_u8(),
-                (std.f32.clamp(g, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32().to_u8(),
-                (std.f32.clamp(b, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u32().to_u8(),
-                255u8,
-            )
+        }
+    } else {
+        for y in 0u32..dh {
+            let v = (y.to_f32() + 0.5f32) * inv_oh
+            let u = 0.5f32 * inv_ow
+            for _x in 0u32..dw {
+                let c = sample_bilinear_rgb_clamp(src_v, sw, sh, u, v)
+                let packed = (c[0] * 255.0f32 + 0.5f32).to_u32()
+                    | ((c[1] * 255.0f32 + 0.5f32).to_u32() << 8u32)
+                    | ((c[2] * 255.0f32 + 0.5f32).to_u32() << 16u32)
+                    | 0xFF000000u32
+                ps3_core.write_le_u32(mut dst_m, doff, packed)
+                u = u + inv_ow
+                doff = doff + 4u64
+            }
         }
     }
+    dst.pixels_written = dw.to_u64() * dh.to_u64()
     dst
 }

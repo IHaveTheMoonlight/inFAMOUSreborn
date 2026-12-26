@@ -112,14 +112,43 @@ priv fn split_slashes_clean(raw: str) -> Vec<str> {
 // Normalizes a PS3 virtual path into canonical slash-separated form starting with "/".
 // Collapses repeated "/" and "\", strips ".", resolves ".." safely without escaping "/".
 pub fn normalize_ps3_path(raw: str) -> str {
-    let parts = split_slashes_clean(raw)
-    if parts.len() == 0u64 { return "/" }
-    let b = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
-    for i in 0u64..parts.len() {
-        b.push_byte(47u8)
-        b.push_str(parts[i])
+    let raw_bytes: [u8] = raw
+    let n = raw_bytes.len()
+    let seg_starts: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let seg_ends: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let seg_start: u64 = 0u64
+    let in_seg = false
+    for i in 0u64..=n {
+        let at_sep = i == n || raw_bytes[i] == 47u8 || raw_bytes[i] == 92u8
+        if at_sep {
+            if in_seg {
+                let slen = i - seg_start
+                if slen == 1u64 && raw_bytes[seg_start] == 46u8 {
+                    // drop "."
+                } else if slen == 2u64 && raw_bytes[seg_start] == 46u8 && raw_bytes[seg_start + 1u64] == 46u8 {
+                    if seg_starts.len() > 0u64 {
+                        let new_len = seg_starts.len() - 1u64
+                        seg_starts.truncate(new_len)
+                        seg_ends.truncate(new_len)
+                    }
+                } else {
+                    seg_starts.push(seg_start)
+                    seg_ends.push(i)
+                }
+                in_seg = false
+            }
+        } else if !in_seg {
+            seg_start = i
+            in_seg = true
+        }
     }
-    (try b.to_str()).ok() ?? "/"
+    if seg_starts.len() == 0u64 { return "/" }
+    let b = std.bytes.Bytes.with_capacity(n + 2u64)
+    for i in 0u64..seg_starts.len() {
+        b.push_byte(47u8)
+        b.push_bytes(raw_bytes[seg_starts[i]..seg_ends[i]])
+    }
+    std.bytes.Bytes.into_str(move b) ?? "/"
 }
 
 priv fn join_posix(root: str, rel_parts: [str]) -> str {
@@ -151,12 +180,26 @@ priv fn has_win_drive_prefix(s: str) -> bool {
 // Converts a POSIX-style path to Windows backslash form (preserving drive prefixes / UNC).
 pub fn posix_to_windows_path(p: str) -> str {
     let b: [u8] = p
-    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
-    for i in 0u64..b.len() {
+    let n = b.len()
+    let first_slash = n
+    for i in 0u64..n {
+        if b[i] == 47u8 {
+            first_slash = i
+            break
+        }
+    }
+    if first_slash == n {
+        return p.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if first_slash > 0u64 {
+        out.push_bytes(b[0u64..first_slash])
+    }
+    for i in first_slash..n {
         let c = b[i]
         out.push_byte(if c == 47u8 { 92u8 } else { c })
     }
-    (try out.to_str()).ok() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 // Converts a host POSIX path to a Wine path (e.g., "/games/foo" -> "Z:\games\foo").
@@ -192,12 +235,26 @@ pub fn posix_to_wine_path(p: str, wine_drive: str) -> str {
 pub fn wine_to_posix_path(p: str) -> str {
     let pb: [u8] = p
     if !has_win_drive_prefix(p) {
-        let out = std.bytes.Bytes.with_capacity(pb.len())
-        for i in 0u64..pb.len() {
+        let n = pb.len()
+        let first_bs = n
+        for i in 0u64..n {
+            if pb[i] == 92u8 {
+                first_bs = i
+                break
+            }
+        }
+        if first_bs == n {
+            return p.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        if first_bs > 0u64 {
+            out.push_bytes(pb[0u64..first_bs])
+        }
+        for i in first_bs..n {
             let c = pb[i]
             out.push_byte(if c == 92u8 { 47u8 } else { c })
         }
-        return (try out.to_str()).ok() ?? ""
+        return std.bytes.Bytes.into_str(move out) ?? ""
     }
     let drv = ascii_upper(pb[0])
     let out = std.bytes.Bytes.with_capacity(pb.len() + 8u64)

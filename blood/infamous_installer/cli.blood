@@ -43,6 +43,11 @@ pub struct Opts {
     pub settings_only: bool
     pub repo: Option<str>
     pub branch: Option<str>
+    pub stub: Option<str>
+    pub launcher: Option<str>
+    pub installer_bin: Option<str>
+    pub sdl3_dll: Option<str>
+    pub target_os: Option<str>
 }
 
 pub fn Opts.defaults() -> Opts {
@@ -68,6 +73,11 @@ pub fn Opts.defaults() -> Opts {
         settings_only: false,
         repo: .None,
         branch: .None,
+        stub: .None,
+        launcher: .None,
+        installer_bin: .None,
+        sdl3_dll: .None,
+        target_os: .None,
     }
 }
 
@@ -152,6 +162,26 @@ pub fn parse_args(args: Vec<str>) -> Opts fails { infamous_installer.util.Instal
             i += 1
             if i >= args.len() { fail infamous_installer.util.err("--branch needs a value") }
             o.branch = .Some(args[i].clone())
+        } else if a == "--stub" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--stub needs a value") }
+            o.stub = .Some(args[i].clone())
+        } else if a == "--launcher" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--launcher needs a value") }
+            o.launcher = .Some(args[i].clone())
+        } else if a == "--installer" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--installer needs a value") }
+            o.installer_bin = .Some(args[i].clone())
+        } else if a == "--sdl3" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--sdl3 needs a value") }
+            o.sdl3_dll = .Some(args[i].clone())
+        } else if a == "--target-os" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--target-os needs a value") }
+            o.target_os = .Some(args[i].clone())
         } else {
             fail infamous_installer.util.err("unknown argument '$a' (try --help)")
         }
@@ -413,15 +443,54 @@ pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
             }
             let installer_dir = infamous_installer.util.join_slash(root, "installer")
             let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(installer_dir, "infamous.toml"))?
-            let files = infamous_installer.pipeline.export_files(m, root, [])?
+            let target_win = match o.target_os {
+                .Some(tos) => infamous_installer.util.lower_ascii(tos) == "windows",
+                .None => ps3_core.is_windows() || infamous_installer.util.ends_with_ci(out_file, ".exe"),
+            }
+            let ext = if target_win { ".exe" } else { "" }
+            let skip: Vec<str> = []
+            if m.link_name is .Some(l) {
+                skip.push(l.clone())
+            }
+            let files = infamous_installer.pipeline.export_files(m, root, skip)?
             let items: Vec<infamous_installer.payload.PayloadItem> = []
             for i in 0u64..files.len() {
+                let fl = infamous_installer.util.lower_ascii(files[i])
+                if fl.starts_with("installer/bin/") {
+                    continue
+                }
+                if !target_win && fl == "infamous-recomp/ps3_blood_bridge.dll" {
+                    continue
+                }
                 items.push(infamous_installer.payload.PayloadItem {
                     path: files[i].clone(),
                     src: infamous_installer.util.join_slash(root, files[i]),
                 })
             }
-            let stub = infamous_installer.util.join_slash(installer_dir, if ps3_core.is_windows() { "bin/infamous-setup.exe" } else { "bin/infamous-setup" })
+            let inst_src = o.installer_bin ?? infamous_installer.util.join_slash(installer_dir, "bin/infamous-installer$ext")
+            let launch_src = o.launcher ?? infamous_installer.util.join_slash(installer_dir, "bin/infamous-launch$ext")
+            if infamous_installer.util.is_file(inst_src) {
+                items.push(infamous_installer.payload.PayloadItem {
+                    path: "installer/infamous-installer$ext",
+                    src: inst_src.clone(),
+                })
+            }
+            if infamous_installer.util.is_file(launch_src) {
+                items.push(infamous_installer.payload.PayloadItem {
+                    path: "${m.game_title}$ext",
+                    src: launch_src.clone(),
+                })
+            }
+            if target_win {
+                let sdl_src = o.sdl3_dll ?? infamous_installer.util.join_slash(root, "sdl3/lib/x64/SDL3.dll")
+                if infamous_installer.util.is_file(sdl_src) {
+                    items.push(infamous_installer.payload.PayloadItem {
+                        path: "SDL3.dll",
+                        src: sdl_src,
+                    })
+                }
+            }
+            let stub = o.stub ?? inst_src
             let total = infamous_installer.payload.write_payload(stub, items, out_file)?
             "Packaged ${items.len()} files -> $out_file (${infamous_installer.util.human_bytes(total)})."
         }

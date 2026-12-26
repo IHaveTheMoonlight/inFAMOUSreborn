@@ -56,6 +56,7 @@ pub fn Lv2Kernel.event_queue_find_by_key(kernel: Lv2Kernel, key: u64) -> u32 {
     0u32
 }
 
+@inline
 pub fn Lv2Kernel.event_queue_push_by_id(mut kernel: Lv2Kernel, queue_id: u32, source: u64, data1: u64, data2: u64, data3: u64) -> i32 {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() {
         return ps3_core.CELL_ESRCH
@@ -68,12 +69,15 @@ pub fn Lv2Kernel.event_queue_push_by_id(mut kernel: Lv2Kernel, queue_id: u32, so
         return ps3_core.CELL_EBUSY
     }
     let tail = kernel.event_queues[idx].tail
+    let cap = kernel.event_queues[idx].capacity
     kernel.event_queues[idx].buffer[tail] = SysEvent { source, data1, data2, data3 }
-    kernel.event_queues[idx].tail = (tail + 1u64) % kernel.event_queues[idx].capacity
+    let next_tail = tail + 1u64
+    kernel.event_queues[idx].tail = if next_tail == cap { 0u64 } else { next_tail }
     kernel.event_queues[idx].count = kernel.event_queues[idx].count + 1u64
     ps3_core.CELL_OK
 }
 
+@inline
 pub fn Lv2Kernel.event_queue_pop_by_id(mut kernel: Lv2Kernel, queue_id: u32) -> Option<SysEvent> {
     if queue_id == 0u32 || queue_id.to_u64() > kernel.event_queues.len() {
         return .None
@@ -83,8 +87,10 @@ pub fn Lv2Kernel.event_queue_pop_by_id(mut kernel: Lv2Kernel, queue_id: u32) -> 
         return .None
     }
     let head = kernel.event_queues[idx].head
+    let cap = kernel.event_queues[idx].capacity
     let evt = kernel.event_queues[idx].buffer[head]
-    kernel.event_queues[idx].head = (head + 1u64) % kernel.event_queues[idx].capacity
+    let next_head = head + 1u64
+    kernel.event_queues[idx].head = if next_head == cap { 0u64 } else { next_head }
     kernel.event_queues[idx].count = kernel.event_queues[idx].count - 1u64
     .Some(evt)
 }
@@ -356,6 +362,7 @@ pub fn sys_event_port_send(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuCont
 // Event Flags (82, 83, 85, 86, 87, 118, 132, 139)
 // ============================================================================
 
+@inline
 priv fn flag_condition_met(pattern: u64, bitpat: u64, mode: u32) -> bool {
     if (mode & SYS_EVENT_FLAG_WAIT_AND) != 0u32 {
         (pattern & bitpat) == bitpat
@@ -364,6 +371,7 @@ priv fn flag_condition_met(pattern: u64, bitpat: u64, mode: u32) -> bool {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn flag_apply_clear(pattern: u64, bitpat: u64, mode: u32) -> u64 {
     if (mode & SYS_EVENT_FLAG_WAIT_CLEAR) != 0u32 {

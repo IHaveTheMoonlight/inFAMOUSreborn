@@ -32,6 +32,11 @@ pub struct SpuRuntimeState {
     pub lr_events_raised: u64
     pub parked: bool
     pub last_error: i32
+    pub llb_ea: u32
+    pub llb_same: u32
+    pub llb_line: [u8; 128]
+    pub llb_valid: bool
+    pub llb_spin_polls: u64
 }
 
 pub fn SpuRuntimeState.new() -> SpuRuntimeState {
@@ -63,6 +68,11 @@ pub fn SpuRuntimeState.new() -> SpuRuntimeState {
         lr_events_raised: 0u64,
         parked: false,
         last_error: ps3_core.CELL_OK,
+        llb_ea: 0u32,
+        llb_same: 0u32,
+        llb_line: [0u8; 128],
+        llb_valid: false,
+        llb_spin_polls: 0u64,
     }
 }
 
@@ -177,7 +187,7 @@ pub fn mfc_is_get(cmd: u32) -> bool {
 @inline
 @overflow(wrap)
 pub fn mfc_is_put(cmd: u32) -> bool {
-    (cmd & 0x20u32) != 0u32 && !mfc_is_get(cmd)
+    (cmd & 0x60u32) == 0x20u32
 }
 
 @inline
@@ -201,18 +211,19 @@ pub fn mfc_is_fence(cmd: u32) -> bool {
 @inline
 @overflow(wrap)
 pub fn mfc_is_atomic(cmd: u32) -> bool {
-    cmd == ps3_cpu_state.MFC_GETLLAR_CMD ||
-    cmd == ps3_cpu_state.MFC_PUTLLC_CMD ||
-    cmd == ps3_cpu_state.MFC_PUTLLUC_CMD ||
-    cmd == ps3_cpu_state.MFC_PUTQLLUC_CMD
+    cmd >= 0xB0u32 && (
+        cmd == ps3_cpu_state.MFC_GETLLAR_CMD ||
+        cmd == ps3_cpu_state.MFC_PUTLLC_CMD ||
+        cmd == ps3_cpu_state.MFC_PUTLLUC_CMD ||
+        cmd == ps3_cpu_state.MFC_PUTQLLUC_CMD
+    )
 }
 
 @inline
 @overflow(wrap)
 pub fn spu_channel_is_mfc(ch: u32) -> bool {
-    ch == ps3_cpu_state.MFC_WR_MS_SYNC_REQ ||
-    ch == ps3_cpu_state.MFC_RD_TAG_MASK ||
-    (ch >= ps3_cpu_state.MFC_LSA && ch <= ps3_cpu_state.MFC_RD_ATOMIC_STAT)
+    // Channels 9, 12, and 16..=27 -> bitmask 0x0FFF1200
+    ch < 32u32 && ((0x0FFF1200u32 >> ch) & 1u32) != 0u32
 }
 
 // ============================================================================
@@ -221,49 +232,15 @@ pub fn spu_channel_is_mfc(ch: u32) -> bool {
 
 @inline
 @overflow(wrap)
-priv fn bulk_copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, size: u64) {
-    let i: u64 = 0u64
-    while i + 64u64 <= size {
-        let v0 = std.simd.u8x16.load(src, src_off + i)
-        let v1 = std.simd.u8x16.load(src, src_off + i + 16u64)
-        let v2 = std.simd.u8x16.load(src, src_off + i + 32u64)
-        let v3 = std.simd.u8x16.load(src, src_off + i + 48u64)
-        std.simd.u8x16.store(v0, mut dst, dst_off + i)
-        std.simd.u8x16.store(v1, mut dst, dst_off + i + 16u64)
-        std.simd.u8x16.store(v2, mut dst, dst_off + i + 32u64)
-        std.simd.u8x16.store(v3, mut dst, dst_off + i + 48u64)
-        i = i + 64u64
-    }
-    while i + 16u64 <= size {
-        let v = std.simd.u8x16.load(src, src_off + i)
-        std.simd.u8x16.store(v, mut dst, dst_off + i)
-        i = i + 16u64
-    }
-    while i < size {
-        dst[dst_off + i] = src[src_off + i]
-        i = i + 1u64
-    }
-}
-
-@inline
-@overflow(wrap)
 priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
-    let v0 = std.simd.u8x16.load(src, src_off)
-    let v1 = std.simd.u8x16.load(src, src_off + 16u64)
-    let v2 = std.simd.u8x16.load(src, src_off + 32u64)
-    let v3 = std.simd.u8x16.load(src, src_off + 48u64)
-    let v4 = std.simd.u8x16.load(src, src_off + 64u64)
-    let v5 = std.simd.u8x16.load(src, src_off + 80u64)
-    let v6 = std.simd.u8x16.load(src, src_off + 96u64)
-    let v7 = std.simd.u8x16.load(src, src_off + 112u64)
-    std.simd.u8x16.store(v0, mut dst, dst_off)
-    std.simd.u8x16.store(v1, mut dst, dst_off + 16u64)
-    std.simd.u8x16.store(v2, mut dst, dst_off + 32u64)
-    std.simd.u8x16.store(v3, mut dst, dst_off + 48u64)
-    std.simd.u8x16.store(v4, mut dst, dst_off + 64u64)
-    std.simd.u8x16.store(v5, mut dst, dst_off + 80u64)
-    std.simd.u8x16.store(v6, mut dst, dst_off + 96u64)
-    std.simd.u8x16.store(v7, mut dst, dst_off + 112u64)
+    let v0 = std.simd.u8x32.load(src, src_off)
+    let v1 = std.simd.u8x32.load(src, src_off + 32u64)
+    let v2 = std.simd.u8x32.load(src, src_off + 64u64)
+    let v3 = std.simd.u8x32.load(src, src_off + 96u64)
+    std.simd.u8x32.store(v0, mut dst, dst_off)
+    std.simd.u8x32.store(v1, mut dst, dst_off + 32u64)
+    std.simd.u8x32.store(v2, mut dst, dst_off + 64u64)
+    std.simd.u8x32.store(v3, mut dst, dst_off + 96u64)
 }
 
 @inline
@@ -275,44 +252,64 @@ priv fn copy_line_128_dual(
     src: [u8],
     src_off: u64,
 ) {
-    let v0 = std.simd.u8x16.load(src, src_off)
-    let v1 = std.simd.u8x16.load(src, src_off + 16u64)
-    let v2 = std.simd.u8x16.load(src, src_off + 32u64)
-    let v3 = std.simd.u8x16.load(src, src_off + 48u64)
-    let v4 = std.simd.u8x16.load(src, src_off + 64u64)
-    let v5 = std.simd.u8x16.load(src, src_off + 80u64)
-    let v6 = std.simd.u8x16.load(src, src_off + 96u64)
-    let v7 = std.simd.u8x16.load(src, src_off + 112u64)
-    std.simd.u8x16.store(v0, mut ls, ls_off)
-    std.simd.u8x16.store(v1, mut ls, ls_off + 16u64)
-    std.simd.u8x16.store(v2, mut ls, ls_off + 32u64)
-    std.simd.u8x16.store(v3, mut ls, ls_off + 48u64)
-    std.simd.u8x16.store(v4, mut ls, ls_off + 64u64)
-    std.simd.u8x16.store(v5, mut ls, ls_off + 80u64)
-    std.simd.u8x16.store(v6, mut ls, ls_off + 96u64)
-    std.simd.u8x16.store(v7, mut ls, ls_off + 112u64)
-    std.simd.u8x16.store(v0, mut snap, 0u64)
-    std.simd.u8x16.store(v1, mut snap, 16u64)
-    std.simd.u8x16.store(v2, mut snap, 32u64)
-    std.simd.u8x16.store(v3, mut snap, 48u64)
-    std.simd.u8x16.store(v4, mut snap, 64u64)
-    std.simd.u8x16.store(v5, mut snap, 80u64)
-    std.simd.u8x16.store(v6, mut snap, 96u64)
-    std.simd.u8x16.store(v7, mut snap, 112u64)
+    let v0 = std.simd.u8x32.load(src, src_off)
+    let v1 = std.simd.u8x32.load(src, src_off + 32u64)
+    let v2 = std.simd.u8x32.load(src, src_off + 64u64)
+    let v3 = std.simd.u8x32.load(src, src_off + 96u64)
+    std.simd.u8x32.store(v0, mut ls, ls_off)
+    std.simd.u8x32.store(v1, mut ls, ls_off + 32u64)
+    std.simd.u8x32.store(v2, mut ls, ls_off + 64u64)
+    std.simd.u8x32.store(v3, mut ls, ls_off + 96u64)
+    std.simd.u8x32.store(v0, mut snap, 0u64)
+    std.simd.u8x32.store(v1, mut snap, 32u64)
+    std.simd.u8x32.store(v2, mut snap, 64u64)
+    std.simd.u8x32.store(v3, mut snap, 96u64)
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_line_128_if_eq(
+    mut ls: [u8],
+    ls_off: u64,
+    src: [u8],
+    src_off: u64,
+    snap: [u8],
+) -> bool {
+    let r0 = std.simd.u8x16.load(snap, 0u64)
+    let r1 = std.simd.u8x16.load(snap, 16u64)
+    let r2 = std.simd.u8x16.load(snap, 32u64)
+    let r3 = std.simd.u8x16.load(snap, 48u64)
+    let r4 = std.simd.u8x16.load(snap, 64u64)
+    let r5 = std.simd.u8x16.load(snap, 80u64)
+    let r6 = std.simd.u8x16.load(snap, 96u64)
+    let r7 = std.simd.u8x16.load(snap, 112u64)
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off) == r0) { return false }
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 16u64) == r1) { return false }
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 32u64) == r2) { return false }
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 48u64) == r3) { return false }
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 64u64) == r4) { return false }
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 80u64) == r5) { return false }
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 96u64) == r6) { return false }
+    if !std.simd.boolx16.all(std.simd.u8x16.load(src, src_off + 112u64) == r7) { return false }
+    std.simd.u8x16.store(r0, mut ls, ls_off)
+    std.simd.u8x16.store(r1, mut ls, ls_off + 16u64)
+    std.simd.u8x16.store(r2, mut ls, ls_off + 32u64)
+    std.simd.u8x16.store(r3, mut ls, ls_off + 48u64)
+    std.simd.u8x16.store(r4, mut ls, ls_off + 64u64)
+    std.simd.u8x16.store(r5, mut ls, ls_off + 80u64)
+    std.simd.u8x16.store(r6, mut ls, ls_off + 96u64)
+    std.simd.u8x16.store(r7, mut ls, ls_off + 112u64)
+    true
 }
 
 @inline
 @overflow(wrap)
 priv fn zero_line_128(mut dst: [u8], dst_off: u64) {
-    let z = std.simd.u8x16.splat(0u8)
-    std.simd.u8x16.store(z, mut dst, dst_off)
-    std.simd.u8x16.store(z, mut dst, dst_off + 16u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 32u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 48u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 64u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 80u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 96u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 112u64)
+    let z = std.simd.u8x32.splat(0u8)
+    std.simd.u8x32.store(z, mut dst, dst_off)
+    std.simd.u8x32.store(z, mut dst, dst_off + 32u64)
+    std.simd.u8x32.store(z, mut dst, dst_off + 64u64)
+    std.simd.u8x32.store(z, mut dst, dst_off + 96u64)
 }
 
 @inline
@@ -377,6 +374,40 @@ priv fn mfc_line_matches_snapshot(vm: ps3_vm.GuestVm, ea: u32, snap: [u8; 128]) 
     true
 }
 
+@inline
+@overflow(wrap)
+priv fn line_128_eq_pair(a: [u8; 128], b: [u8; 128]) -> bool {
+    line_128_eq_chunk(a, 0u64, b)
+}
+
+@overflow(wrap)
+priv fn getllar_backoff_common(mut rt: SpuRuntimeState, ea: u32, same: bool) {
+    if same {
+        if rt.llb_same < 0xFFFFFFF0u32 { rt.llb_same = rt.llb_same + 1u32 }
+        rt.llb_spin_polls = rt.llb_spin_polls + 1u64
+    } else {
+        rt.llb_valid = true
+        rt.llb_ea = ea
+        rt.llb_same = 0u32
+        copy_line_128(mut rt.llb_line, 0u64, rt.resv_line, 0u64)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn getllar_backoff_fast(mut rt: SpuRuntimeState, ea: u32) {
+    let same = rt.llb_valid && rt.llb_ea == ea
+    getllar_backoff_common(mut rt, ea, same)
+}
+
+@inline
+@overflow(wrap)
+priv fn getllar_backoff_slow(mut rt: SpuRuntimeState, ea: u32) {
+    let same = rt.llb_valid && rt.llb_ea == ea && line_128_eq_pair(rt.llb_line, rt.resv_line)
+    getllar_backoff_common(mut rt, ea, same)
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn mfc_do_transfer(
     mut spu: ps3_cpu_state.SpuContext,
@@ -418,14 +449,12 @@ priv fn mfc_do_transfer(
         let slot_idx = slot.to_u64()
         if mfc_is_get(cmd) {
             let src = vm.chunks[slot_idx].view_of()
-            let dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
-            bulk_copy_bytes(mut dst, ls_base, src, chunk_off, sz)
+            std.buf.copy_from_slice(mut spu.ls.items, ls_base, src, chunk_off, sz)
             rt.dma_get_count = rt.dma_get_count + 1u64
             rt.dma_get_bytes = rt.dma_get_bytes + sz
         } else if mfc_is_put(cmd) {
             let src = spu.ls.view_of()
-            let dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
-            bulk_copy_bytes(mut dst, chunk_off, src, ls_base, sz)
+            std.buf.copy_from_slice(mut vm.chunks[slot_idx].items, chunk_off, src, ls_base, sz)
             invalidate_vm_reservation_range(mut vm, ea, size)
             rt.dma_put_count = rt.dma_put_count + 1u64
             rt.dma_put_bytes = rt.dma_put_bytes + sz
@@ -439,16 +468,36 @@ priv fn mfc_do_transfer(
         return -1i32
     }
 
+    let rem = sz
+    let done: u64 = 0u64
+    let cur_ea = ea
     if mfc_is_get(cmd) {
-        for i in 0u64..sz {
-            spu.ls[ls_base + i] = vm.read_u8(ea + i.to_u32())
+        while rem > 0u64 {
+            let coff = (cur_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+            let avail = ps3_vm.VM_CHUNK_SIZE - coff
+            let n = if rem < avail { rem } else { avail }
+            let s = vm.page_dir[(cur_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()].to_u64()
+            let src = vm.chunks[s].view_of()
+            std.buf.copy_from_slice(mut spu.ls.items, ls_base + done, src, coff, n)
+            cur_ea = cur_ea + n.to_u32()
+            done = done + n
+            rem = rem - n
         }
         rt.dma_get_count = rt.dma_get_count + 1u64
         rt.dma_get_bytes = rt.dma_get_bytes + sz
     } else if mfc_is_put(cmd) {
-        for i in 0u64..sz {
-            vm.write_u8(ea + i.to_u32(), spu.ls[ls_base + i])
+        let src = spu.ls.view_of()
+        while rem > 0u64 {
+            let coff = (cur_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+            let avail = ps3_vm.VM_CHUNK_SIZE - coff
+            let n = if rem < avail { rem } else { avail }
+            let s = vm.page_dir[(cur_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()].to_u64()
+            std.buf.copy_from_slice(mut vm.chunks[s].items, coff, src, ls_base + done, n)
+            cur_ea = cur_ea + n.to_u32()
+            done = done + n
+            rem = rem - n
         }
+        invalidate_vm_reservation_range(mut vm, ea, size)
         rt.dma_put_count = rt.dma_put_count + 1u64
         rt.dma_put_bytes = rt.dma_put_bytes + sz
     }
@@ -459,6 +508,7 @@ priv fn mfc_do_transfer(
 // Atomic Lock-Line Commands (GETLLAR / PUTLLC / PUTLLUC / PUTQLLUC)
 // ============================================================================
 
+@inline(never)
 @overflow(wrap)
 priv fn mfc_execute_atomic(
     mut spu: ps3_cpu_state.SpuContext,
@@ -492,14 +542,26 @@ priv fn mfc_execute_atomic(
     let chunk_off = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
 
     if cmd == ps3_cpu_state.MFC_GETLLAR_CMD {
-        // Single consistent snapshot: 8x u8x16 load from chunk, store to LS + resv_line.
         let chunk_src = vm.chunks[slot_idx].view_of()
+        let fast_ok = spu.reserve_valid && spu.reserve_ea == ea &&
+            vm.reservation_valid && vm.reservation_addr == ea &&
+            vm.reservation_epoch == spu.reserve_epoch
+        if fast_ok {
+            let ls_dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+            if copy_line_128_if_eq(mut ls_dst, lsa, chunk_src, chunk_off, rt.resv_line) {
+                spu.mfc_atomic_stat = MFC_ATOMIC_STAT_GETLLAR_OK
+                getllar_backoff_fast(mut rt, ea)
+                return true
+            }
+        }
+        // Single consistent snapshot: 8x u8x16 load from chunk, store to LS + resv_line.
         let ls_dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
         copy_line_128_dual(mut ls_dst, lsa, mut rt.resv_line, chunk_src, chunk_off)
         spu.reserve_ea = ea
         spu.reserve_valid = true
         spu.reserve_epoch = vm.reserve_line(ea)
         spu.mfc_atomic_stat = MFC_ATOMIC_STAT_GETLLAR_OK
+        getllar_backoff_slow(mut rt, ea)
         return true
     }
 
@@ -555,6 +617,7 @@ priv fn mfc_execute_atomic(
 // DMA List Runner & Stall-and-Notify Resume
 // ============================================================================
 
+@inline(never)
 @overflow(wrap)
 priv fn mfc_run_list(
     mut spu: ps3_cpu_state.SpuContext,
@@ -639,7 +702,21 @@ pub fn mfc_execute_cmd(
     mut vm: ps3_vm.GuestVm,
     cmd: u32,
 ) -> i32 {
-    if mfc_execute_atomic(mut spu, mut rt, mut vm, cmd) {
+    if cmd == ps3_cpu_state.MFC_GET_CMD || cmd == ps3_cpu_state.MFC_PUT_CMD {
+        let tag = spu.mfc_tag & 0x1Fu32
+        let tbit = 1u32 << tag
+        let lsa = spu.mfc_lsa & ps3_cpu_state.SPU_LS_MASK
+        let eal = spu.mfc_eal
+        let size = spu.mfc_size
+        let rc = mfc_do_transfer(mut spu, mut rt, mut vm, lsa, eal, size, cmd)
+        rt.tag_completed = if (rt.list_stall_mask & tbit) == 0u32 {
+            rt.tag_completed | tbit
+        } else {
+            rt.tag_completed & (tbit ^ 0xFFFFFFFFu32)
+        }
+        return rc
+    }
+    if cmd >= 0xB0u32 && mfc_execute_atomic(mut spu, mut rt, mut vm, cmd) {
         return if spu.mfc_atomic_stat == MFC_ATOMIC_STAT_PUTLLC_FAIL && rt.last_error == ps3_core.CELL_EFAULT {
             -1i32
         } else {

@@ -66,6 +66,9 @@ static inline void spu_arch_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST
  * reference for every shift / position (exhaustive test). */
 #if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__)
 #include <tmmintrin.h>
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 #define SPU__SIMD 1
 #if defined(_MSC_VER) && !defined(__clang__)
 #define SPU__ALIGN16 __declspec(align(16))
@@ -264,9 +267,23 @@ static inline u128 spu_sfhi(u128 a, int32_t imm){ u128 r; for(int i=0;i<8;i++) r
  * Sub-lane indexing assumes a little-endian host (matches the recompiler's
  * target). The "low halfword of word i" in SPU BE semantics is _s16[2i] on
  * an LE host (NOT _s16[2i+1], which would be correct on a BE host). */
+#if SPU__SIMD
+static inline u128 spu_mpy(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_madd_epi16(_mm_and_si128(A, _mm_set1_epi32(0xFFFF)), B);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+/* mpya: 16x16 signed multiply of low halves + add rc (per word, RRR form). */
+static inline u128 spu_mpya(u128 a, u128 b, u128 c) {
+    __m128i A, B, C; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&C, &c, 16);
+    __m128i r = _mm_add_epi32(_mm_madd_epi16(_mm_and_si128(A, _mm_set1_epi32(0xFFFF)), B), C);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_mpy(u128 a, u128 b)  { u128 r; for(int i=0;i<4;i++) r._s32[i]=(int32_t)a._s16[i*2]*(int32_t)b._s16[i*2]; return r; }
 /* mpya: 16x16 signed multiply of low halves + add rc (per word, RRR form). */
 static inline u128 spu_mpya(u128 a, u128 b, u128 c) { u128 r; for(int i=0;i<4;i++) r._s32[i]=(int32_t)a._s16[i*2]*(int32_t)b._s16[i*2]+c._s32[i]; return r; }
+#endif
 /* sfx: extended subtract rb-ra-1+carry; carry-in = low bit of old rt (RT is 3rd src). */
 static inline u128 spu_sfx(u128 a, u128 b, u128 t) { u128 r; for(int i=0;i<4;i++) r._u32[i]=b._u32[i]+~a._u32[i]+(t._u32[i]&1u); return r; }
 /* FI decodes the base and step fields produced by the hardware estimate
@@ -299,8 +316,25 @@ static inline u128 spu_fi(u128 a, u128 b) {
     }
     return r;
 }
+#if defined(__SSE4_1__)
+static inline u128 spu_mpyu(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    const __m128i m = _mm_set1_epi32(0xFFFF);
+    __m128i r = _mm_mullo_epi32(_mm_and_si128(A, m), _mm_and_si128(B, m));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_mpyu(u128 a, u128 b) { u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)a._u16[i*2]*(uint32_t)b._u16[i*2]; return r; }
+#endif
+#if SPU__SIMD
+static inline u128 spu_mpyi(u128 a, int32_t imm) {
+    __m128i A; memcpy(&A, &a, 16);
+    __m128i r = _mm_madd_epi16(A, _mm_set1_epi32((int)(uint32_t)(uint16_t)(int16_t)imm));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_mpyi(u128 a, int32_t imm) { u128 r; for(int i=0;i<4;i++) r._s32[i]=(int32_t)a._s16[i*2]*(int16_t)imm; return r; }
+#endif
 
 /* ---- bitwise logic (whole 128 bits) ---- */
 static inline u128 spu_and(u128 a, u128 b) { u128 r; r._u64[0]=a._u64[0]&b._u64[0]; r._u64[1]=a._u64[1]&b._u64[1]; return r; }
@@ -315,7 +349,22 @@ static inline u128 spu_ori(u128 a, int32_t imm) { u128 r; for(int i=0;i<4;i++) r
 static inline u128 spu_xori(u128 a, int32_t imm){ u128 r; for(int i=0;i<4;i++) r._u32[i]=a._u32[i]^(uint32_t)imm; return r; }
 
 /* ---- count leading zeros / population count per byte ---- */
+#if defined(__SSE4_1__)
+static inline u128 spu_clz(u128 a) {
+    /* Exact 16-bit split -> IEEE float32 exponent (16 bits < 24-bit mantissa: zero rounding
+     * in all 4 MXCSR modes including FTZ/DAZ). Zero GPR roundtrips, zero LUTs. */
+    __m128i A; memcpy(&A, &a, 16);
+    const __m128i hi = _mm_srli_epi32(A, 16);
+    const __m128i nz = _mm_cmpeq_epi32(hi, _mm_setzero_si128());
+    const __m128i v = _mm_blendv_epi8(hi, A, nz);
+    const __m128i exp = _mm_srli_epi32(_mm_castps_si128(_mm_cvtepi32_ps(v)), 23);
+    const __m128i base = _mm_sub_epi32(_mm_set1_epi32(142), _mm_slli_epi32(nz, 4));
+    __m128i r = _mm_min_epu32(_mm_sub_epi32(base, exp), _mm_set1_epi32(32));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_clz(u128 a)  { u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)spu_clz32(a._u32[i]); return r; }
+#endif
 static inline u128 spu_cntb_ref(u128 a) { u128 r; for(int i=0;i<16;i++){ uint8_t v=a._u8[i],c=0; while(v){c+=v&1;v>>=1;} r._u8[i]=c; } return r; }
 #if SPU__SIMD
 static inline u128 spu_cntb(u128 a){ __m128i A; memcpy(&A,&a,16);
@@ -441,13 +490,35 @@ static inline u128 spu_rotmai(u128 a, int i7) { u128 r; int sh=(0-i7)&0x3F; for(
 static inline u128 spu_rotmhi(u128 a, int i7) { u128 r; int sh=(0-i7)&0x1F; for(int i=0;i<8;i++) r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); return r; }
 static inline u128 spu_shlqbyi_ref(u128 a, int sh) { u128 r=spu_zero(); sh&=0x1F; for(int i=0;i<16;i++){ int s=i+sh; if(s<16) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if SPU__SIMD
-static inline u128 spu_shlqbyi(u128 a, int sh){ sh&=0x1F; return sh>=16 ? spu_zero() : spu__pshufb(a, spu__t_shl[sh]); }
+static inline u128 spu_shlqbyi(u128 a, int sh){
+    sh &= 0x1F;
+    if (sh >= 16) return spu_zero();
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(sh) && (sh & 3) == 0) {
+        __m128i A; memcpy(&A, &a, 16);
+        __m128i r = (sh == 0) ? A : (sh == 4) ? _mm_srli_si128(A, 4) : (sh == 8) ? _mm_srli_si128(A, 8) : _mm_srli_si128(A, 12);
+        u128 o; memcpy(&o, &r, 16); return o;
+    }
+#endif
+    return spu__pshufb(a, spu__t_shl[sh]);
+}
 #else
 #define spu_shlqbyi spu_shlqbyi_ref
 #endif
 static inline u128 spu_rotqbyi_ref(u128 a, int sh) { u128 r; sh&=0x0F; for(int i=0;i<16;i++) r._u8[SPU_W(i)]=a._u8[SPU_W((i+sh)&0x0F)]; return r; }
 #if SPU__SIMD
-static inline u128 spu_rotqbyi(u128 a, int sh){ return spu__pshufb(a, spu__t_rot[sh&0x0F]); }
+static inline u128 spu_rotqbyi(u128 a, int sh){
+    sh &= 0x0F;
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(sh) && (sh & 3) == 0) {
+        __m128i A; memcpy(&A, &a, 16);
+        __m128i r = (sh == 0) ? A : (sh == 4) ? _mm_shuffle_epi32(A, _MM_SHUFFLE(0,3,2,1))
+                  : (sh == 8) ? _mm_shuffle_epi32(A, _MM_SHUFFLE(1,0,3,2)) : _mm_shuffle_epi32(A, _MM_SHUFFLE(2,1,0,3));
+        u128 o; memcpy(&o, &r, 16); return o;
+    }
+#endif
+    return spu__pshufb(a, spu__t_rot[sh]);
+}
 #else
 #define spu_rotqbyi spu_rotqbyi_ref
 #endif
@@ -618,19 +689,67 @@ static inline u128 spu_dfcmeq(u128 a, u128 b) { u128 r; for(int i=0;i<2;i++){ do
 static inline u128 spu_fesd(u128 a) { u128 r; memset(&r,0,sizeof r); for(int i=0;i<2;i++) spu__dset(&r,i,(double)a._f32[i*2]); return r; }
 static inline u128 spu_frds(u128 a) { u128 r; memset(&r,0,sizeof r); for(int i=0;i<2;i++) r._f32[i*2]=(float)spu__dget(a,i); return r; }
 /* mpyhhu: high-16 x high-16 of each word, unsigned, full 32-bit product. */
+#if defined(__SSE4_1__)
+static inline u128 spu_mpyhhu(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_mullo_epi32(_mm_srli_epi32(A, 16), _mm_srli_epi32(B, 16));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_mpyhhu(u128 a, u128 b){ u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)a._u16[2*i+1]*(uint32_t)b._u16[2*i+1]; return r; }
+#endif
 /* cgx: extended carry-generate, carry-in = low bit of old rt (RPCS3 CGX). */
+#if defined(__SSE4_1__)
+static inline u128 spu_cgx(u128 a, u128 b, u128 t) {
+    __m128i A, B, T; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&T, &t, 16);
+    const __m128i one = _mm_set1_epi32(1);
+    const __m128i s1 = _mm_add_epi32(A, B);
+    const __m128i c1 = _mm_add_epi32(_mm_cmpeq_epi32(_mm_min_epu32(s1, A), A), one);
+    const __m128i s2 = _mm_add_epi32(s1, _mm_and_si128(T, one));
+    const __m128i c2 = _mm_add_epi32(_mm_cmpeq_epi32(_mm_min_epu32(s2, s1), s1), one);
+    __m128i r = _mm_or_si128(c1, c2);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_cgx(u128 a, u128 b, u128 t){ u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)(((uint64_t)(t._u32[i]&1u)+a._u32[i]+b._u32[i])>>32); return r; }
+#endif
 
 /* ---- remaining SPU ISA ops (RPCS3 SPUInterpreter: EQV/ABSDB/AVGB/MPYHHA/
  * MPYHHAU/DFCGT/DFCMGT/XORBI/DFTSV). Completes the lifter's opcode coverage. ---- */
 static inline u128 spu_eqv(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++) r._u32[i]=~(a._u32[i]^b._u32[i]); return r; }
 static inline u128 spu_xorbi(u128 a, int32_t imm){ u128 r; for(int i=0;i<16;i++) r._u8[i]=(uint8_t)(a._u8[i]^(uint8_t)imm); return r; }
+#if SPU__SIMD
+static inline u128 spu_absdb(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_or_si128(_mm_subs_epu8(A, B), _mm_subs_epu8(B, A));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_avgb(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_avg_epu8(A, B);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+/* mpyhha/mpyhhau: high-16 x high-16, ACCUMULATE into rt (3-register). */
+static inline u128 spu_mpyhha(u128 a, u128 b, u128 t) {
+    __m128i A, B, T; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&T, &t, 16);
+    __m128i r = _mm_add_epi32(T, _mm_madd_epi16(_mm_and_si128(A, _mm_set1_epi32((int)0xFFFF0000u)), B));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_absdb(u128 a, u128 b)  { u128 r; for(int i=0;i<16;i++){ uint8_t x=a._u8[i],y=b._u8[i]; r._u8[i]=(uint8_t)(x>y?x-y:y-x); } return r; }
 static inline u128 spu_avgb(u128 a, u128 b)   { u128 r; for(int i=0;i<16;i++) r._u8[i]=(uint8_t)(((uint32_t)a._u8[i]+(uint32_t)b._u8[i]+1u)>>1); return r; }
 /* mpyhha/mpyhhau: high-16 x high-16, ACCUMULATE into rt (3-register). */
 static inline u128 spu_mpyhha(u128 a, u128 b, u128 t)  { u128 r; for(int i=0;i<4;i++) r._s32[i]=t._s32[i]+(int32_t)a._s16[2*i+1]*(int32_t)b._s16[2*i+1]; return r; }
+#endif
+#if defined(__SSE4_1__)
+static inline u128 spu_mpyhhau(u128 a, u128 b, u128 t) {
+    __m128i A, B, T; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&T, &t, 16);
+    __m128i r = _mm_add_epi32(T, _mm_mullo_epi32(_mm_srli_epi32(A, 16), _mm_srli_epi32(B, 16)));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_mpyhhau(u128 a, u128 b, u128 t) { u128 r; for(int i=0;i<4;i++) r._u32[i]=t._u32[i]+(uint32_t)a._u16[2*i+1]*(uint32_t)b._u16[2*i+1]; return r; }
+#endif
 /* double compare greater (RPCS3 stubs these; sane impl) -> per-lane mask. */
 static inline u128 spu_dfcgt(u128 a, u128 b)  { u128 r; for(int i=0;i<2;i++){ uint64_t m=(spu__dget(a,i)>spu__dget(b,i))?~0ull:0ull; r._u32[i*2]=(uint32_t)(m>>32); r._u32[i*2+1]=(uint32_t)m; } return r; }
 static inline u128 spu_dfcmgt(u128 a, u128 b) { u128 r; for(int i=0;i<2;i++){ double x=spu__dget(a,i),y=spu__dget(b,i); if(x<0)x=-x; if(y<0)y=-y; uint64_t m=(x>y)?~0ull:0ull; r._u32[i*2]=(uint32_t)(m>>32); r._u32[i*2+1]=(uint32_t)m; } return r; }
@@ -638,10 +757,32 @@ static inline u128 spu_dfcmgt(u128 a, u128 b) { u128 r; for(int i=0;i<2;i++){ do
 static inline u128 spu_dftsv(u128 a, int32_t imm){ u128 r; for(int i=0;i<2;i++){ uint64_t v=((uint64_t)a._u32[i*2]<<32)|a._u32[i*2+1]; int neg=(int)(v>>63); uint64_t e=(v>>52)&0x7FF, f=v&0xFFFFFFFFFFFFFull; int hit=0; if(e==0x7FF&&f) hit=(imm&0x40)!=0; else if(e==0x7FF) hit=(imm&(neg?0x10:0x20))!=0; else if(e==0&&!f) hit=(imm&(neg?0x04:0x08))!=0; else if(e==0) hit=(imm&(neg?0x01:0x02))!=0; uint32_t m=hit?~0u:0u; r._u32[i*2]=m; r._u32[i*2+1]=m; } return r; }
 
 /* ---- Phase 2: register-variable shifts/rotates ---- */
-static inline u128 spu_shl(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=b._u32[i]&0x3F; r._u32[i]=(sh>31)?0:(a._u32[i]<<sh); } return r; }
+#if SPU__SIMD
+/* Exact per-halfword 2^idx (0 when idx >= 16 or negative in low byte). */
+static inline __m128i spu__pow2_h16(__m128i idx) {
+    const __m128i lut = _mm_setr_epi8(1,2,4,8,16,32,64,(char)128, 0,0,0,0,0,0,0,0);
+    const __m128i sh = _mm_or_si128(idx, _mm_cmpgt_epi8(idx, _mm_set1_epi8(15)));
+    const __m128i lo = _mm_and_si128(_mm_shuffle_epi8(lut, sh), _mm_set1_epi16(0x00FF));
+    const __m128i hi = _mm_slli_epi16(_mm_shuffle_epi8(lut, _mm_xor_si128(sh, _mm_set1_epi8(8))), 8);
+    return _mm_or_si128(lo, hi);
+}
+static inline u128 spu_shlh(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_mullo_epi16(A, spu__pow2_h16(_mm_and_si128(B, _mm_set1_epi16(0x1F))));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_roth(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i p = spu__pow2_h16(_mm_and_si128(B, _mm_set1_epi16(0x0F)));
+    __m128i r = _mm_or_si128(_mm_mullo_epi16(A, p), _mm_mulhi_epu16(A, p));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_shlh(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&0x1F; r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]<<sh); } return r; }
-static inline u128 spu_rot(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=b._u32[i]&31; r._u32[i]= sh ? ((a._u32[i]<<sh)|(a._u32[i]>>(32-sh))) : a._u32[i]; } return r; }
 static inline u128 spu_roth(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=b._u16[i]&15; r._u16[i]= sh ? (uint16_t)((a._u16[i]<<sh)|(a._u16[i]>>(16-sh))) : a._u16[i]; } return r; }
+#endif
+static inline u128 spu_shl(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=b._u32[i]&0x3F; r._u32[i]=(sh>31)?0:(a._u32[i]<<sh); } return r; }
+static inline u128 spu_rot(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=b._u32[i]&31; r._u32[i]= sh ? ((a._u32[i]<<sh)|(a._u32[i]>>(32-sh))) : a._u32[i]; } return r; }
 static inline u128 spu_shlqbi(u128 a, u128 b){ int sh=b._u32[0]&7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
     uint64_t nhi=(hi<<sh)|(lo>>(64-sh)), nlo=(lo<<sh);
@@ -688,6 +829,27 @@ static inline u128 spu_cgtbi(u128 a, int32_t imm)  { u128 r; int8_t v=(int8_t)im
 
 /* ---- Phase 2: misc one-offs ---- */
 static inline u128 spu_fscrrd(u128 a) { (void)a; return spu_zero(); }
+#if SPU__SIMD
+static inline u128 spu_gb(u128 a) {
+    __m128i A; memcpy(&A, &a, 16);
+    int v = _mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(_mm_shuffle_epi32(A, _MM_SHUFFLE(0,1,2,3)), 31)));
+    __m128i r = _mm_cvtsi32_si128(v);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_gbh(u128 a) {
+    __m128i A; memcpy(&A, &a, 16);
+    const __m128i sel = _mm_setr_epi8(12,14,8,10,4,6,0,2, -1,-1,-1,-1,-1,-1,-1,-1);
+    int v = _mm_movemask_epi8(_mm_slli_epi16(_mm_shuffle_epi8(A, sel), 7));
+    __m128i r = _mm_cvtsi32_si128(v);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_gbb(u128 a) {
+    __m128i A; memcpy(&A, &a, 16);
+    int v = _mm_movemask_epi8(_mm_slli_epi16(_mm_shuffle_epi32(A, _MM_SHUFFLE(0,1,2,3)), 7));
+    __m128i r = _mm_cvtsi32_si128(v);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_gb(u128 a) {
     uint32_t v = ((a._u32[0]&1)<<3)|((a._u32[1]&1)<<2)|((a._u32[2]&1)<<1)|(a._u32[3]&1);
     u128 r = spu_zero(); r._u32[0]=v; return r;
@@ -704,10 +866,22 @@ static inline u128 spu_gbb(u128 a) {
     uint32_t v=0; for(int i=0;i<16;i++) v |= ((uint32_t)(a._u8[SPU_W(i)]&1) << (15-i));
     u128 r = spu_zero(); r._u32[0]=v; return r;
 }
+#endif
 static inline u128 spu_cg(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)(((uint64_t)a._u32[i]+(uint64_t)b._u32[i])>>32); return r; }
 /* sumb: sum the 4 bytes of each word. Per CBEA, RT halfword 2i (the HIGH half of
  * word i) = sum of RB's 4 bytes of word i; halfword 2i+1 (LOW half) = sum of RA's
  * 4 bytes of word i. Computed on word VALUES so byte order is irrelevant. */
+#if SPU__SIMD
+static inline u128 spu_sumb(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    const __m128i ones8 = _mm_set1_epi8(1);
+    const __m128i ones16 = _mm_set1_epi16(1);
+    const __m128i sa = _mm_madd_epi16(_mm_maddubs_epi16(A, ones8), ones16);
+    const __m128i sb = _mm_madd_epi16(_mm_maddubs_epi16(B, ones8), ones16);
+    __m128i r = _mm_or_si128(sa, _mm_slli_epi32(sb, 16));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_sumb(u128 a, u128 b) {
     u128 r;
     for(int i=0;i<4;i++) {
@@ -718,14 +892,33 @@ static inline u128 spu_sumb(u128 a, u128 b) {
     }
     return r;
 }
+#endif
 /* Borrow generate: carry-out of (b + ~a + 1) == (b >= a unsigned ? 1 : 0).
  * The subtract-side sibling of cg; pairs with sf/sfx for extended subtraction. */
 static inline u128 spu_bg(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)(((uint64_t)b._u32[i]+(uint64_t)(~a._u32[i])+1u)>>32); return r; }
 static inline u128 spu_addx(u128 a, u128 b, u128 t) { u128 r; for(int i=0;i<4;i++) r._u32[i]=a._u32[i]+b._u32[i]+(t._u32[i]&1); return r; }
 /* LE host: high half of word i = _s16[2i+1], low half = _s16[2i]. */
+#if SPU__SIMD
+static inline u128 spu_mpyh(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_slli_epi32(_mm_mullo_epi16(_mm_srli_epi32(A, 16), B), 16);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_mpyhh(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_madd_epi16(_mm_and_si128(A, _mm_set1_epi32((int)0xFFFF0000u)), B);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_mpys(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    __m128i r = _mm_srai_epi32(_mm_madd_epi16(_mm_and_si128(A, _mm_set1_epi32(0xFFFF)), B), 16);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_mpyh(u128 a, u128 b) { u128 r; for(int i=0;i<4;i++) r._s32[i]=((int32_t)a._s16[2*i+1] * (int32_t)b._s16[2*i]) << 16; return r; }
 static inline u128 spu_mpyhh(u128 a, u128 b){ u128 r; for(int i=0;i<4;i++) r._s32[i]=(int32_t)a._s16[2*i+1] * (int32_t)b._s16[2*i+1]; return r; }
 static inline u128 spu_mpys(u128 a, u128 b) { u128 r; for(int i=0;i<4;i++){ int32_t p=(int32_t)a._s16[2*i]*(int32_t)b._s16[2*i]; r._s32[i]=(int16_t)(p>>16); } return r; }
+#endif
 static inline u128 spu_mpyui(u128 a, int32_t imm) { u128 r; for(int i=0;i<4;i++) r._u32[i]=(uint32_t)a._u16[2*i]*(uint32_t)(uint16_t)imm; return r; }
 static inline u128 spu_fcmeq(u128 a, u128 b){ u128 r; a=spu_xfv(a); b=spu_xfv(b); for(int i=0;i<4;i++){ float fa=fabsf(a._f32[i]),fb=fabsf(b._f32[i]); r._u32[i]=(fa==fb)?0xFFFFFFFFu:0; } return r; }
 static inline u128 spu_fcmgt(u128 a, u128 b){ u128 r; a=spu_xfv(a); b=spu_xfv(b); for(int i=0;i<4;i++){ float fa=fabsf(a._f32[i]),fb=fabsf(b._f32[i]); r._u32[i]=(fa>fb)?0xFFFFFFFFu:0; } return r; }
@@ -820,13 +1013,59 @@ static inline u128 spu_xswd(u128 a) {
 }
 
 /* ---- Phase 3: OR across ---- */
+#if SPU__SIMD
+static inline u128 spu_orx(u128 a) {
+    __m128i A; memcpy(&A, &a, 16);
+    __m128i t = _mm_or_si128(A, _mm_shuffle_epi32(A, _MM_SHUFFLE(1,0,3,2)));
+    t = _mm_or_si128(t, _mm_shuffle_epi32(t, _MM_SHUFFLE(2,3,0,1)));
+    __m128i r = _mm_and_si128(t, _mm_setr_epi32(-1, 0, 0, 0));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_orx(u128 a) {
     u128 r = spu_zero();
     r._u32[0] = a._u32[0] | a._u32[1] | a._u32[2] | a._u32[3];
     return r;
 }
+#endif
 
 /* ---- Phase 3: form-select mask from bits ---- */
+#if SPU__SIMD
+static inline u128 spu_fsm(u128 a) {
+    __m128i A; memcpy(&A, &a, 16);
+    const __m128i bits = _mm_setr_epi32(8, 4, 2, 1);
+    const __m128i v = _mm_and_si128(_mm_shuffle_epi32(A, 0), bits);
+    __m128i r = _mm_cmpeq_epi32(v, bits);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_fsmh(u128 a) {
+    __m128i A; memcpy(&A, &a, 16);
+    const __m128i bits = _mm_setr_epi16(0x40,0x80, 0x10,0x20, 0x04,0x08, 0x01,0x02);
+    const __m128i m = _mm_shuffle_epi8(A, _mm_set1_epi16(0x0000));
+    __m128i r = _mm_cmpeq_epi16(_mm_and_si128(m, bits), bits);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu__fsmb_u32(uint32_t v) {
+    const __m128i m = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)v),
+        _mm_setr_epi8(1,1,1,1, 1,1,1,1, 0,0,0,0, 0,0,0,0));
+    const __m128i bits = _mm_setr_epi8(0x10,0x20,0x40,(char)0x80, 0x01,0x02,0x04,0x08,
+                                       0x10,0x20,0x40,(char)0x80, 0x01,0x02,0x04,0x08);
+    __m128i r = _mm_cmpeq_epi8(_mm_and_si128(m, bits), bits);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_fsmb(u128 a) {
+    __m128i A; memcpy(&A, &a, 16);
+    const __m128i m = _mm_shuffle_epi8(A,
+        _mm_setr_epi8(1,1,1,1, 1,1,1,1, 0,0,0,0, 0,0,0,0));
+    const __m128i bits = _mm_setr_epi8(0x10,0x20,0x40,(char)0x80, 0x01,0x02,0x04,0x08,
+                                       0x10,0x20,0x40,(char)0x80, 0x01,0x02,0x04,0x08);
+    __m128i r = _mm_cmpeq_epi8(_mm_and_si128(m, bits), bits);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_fsmbi(int32_t imm) {
+    return spu__fsmb_u32((uint32_t)imm & 0xFFFFu);
+}
+#else
 static inline u128 spu_fsm(u128 a) {
     u128 r; uint32_t v = a._u32[0] & 0xF;
     for(int i=0;i<4;i++) r._u32[i] = ((v>>(3-i))&1) ? 0xFFFFFFFFu : 0;
@@ -873,6 +1112,7 @@ static inline u128 spu_fsmbi(int32_t imm) {
                 ((v & 0x0002u) ? 0x0000FF00u : 0u) | ((v & 0x0001u) ? 0x000000FFu : 0u);
     return r;
 }
+#endif
 
 /* ---- Phase 3: constant generators (insertion shuffle patterns) ---- */
 /* Generate-controls (cbd/chd/cwd/cdd) — insertion selectors for the (now
@@ -939,8 +1179,29 @@ static inline u128 spu_cdx(u128 a, u128 b){ return spu_cdd_pos((int)(a._u32[0]+b
 /* ---- Phase 3: rotate-and-mask family ---- */
 static inline u128 spu_rotm(u128 a, u128 b)   { u128 r; for(int i=0;i<4;i++){ uint32_t sh=(0-b._u32[i])&0x3F; r._u32[i]=(sh>31)?0:(a._u32[i]>>sh); } return r; }
 static inline u128 spu_rotma(u128 a, u128 b)  { u128 r; for(int i=0;i<4;i++){ uint32_t sh=(0-b._u32[i])&0x3F; r._s32[i]=(sh>31)?(a._s32[i]>>31):(a._s32[i]>>sh); } return r; }
+#if defined(__SSE4_1__)
+static inline u128 spu_rothm(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    const __m128i sh = _mm_and_si128(_mm_sub_epi16(_mm_setzero_si128(), B), _mm_set1_epi16(0x1F));
+    const __m128i p = spu__pow2_h16(_mm_sub_epi16(_mm_set1_epi16(16), sh));
+    __m128i r = _mm_mulhi_epu16(A, p);
+    r = _mm_blendv_epi8(r, A, _mm_cmpeq_epi16(sh, _mm_setzero_si128()));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+static inline u128 spu_rothma(u128 a, u128 b) {
+    __m128i A, B; memcpy(&A, &a, 16); memcpy(&B, &b, 16);
+    const __m128i sh = _mm_and_si128(_mm_sub_epi16(_mm_setzero_si128(), B), _mm_set1_epi16(0x1F));
+    const __m128i p = spu__pow2_h16(_mm_sub_epi16(_mm_set1_epi16(16), sh));
+    const __m128i sgn = _mm_srai_epi16(A, 15);
+    __m128i r = _mm_sub_epi16(_mm_mulhi_epu16(A, p), _mm_and_si128(sgn, p));
+    r = _mm_blendv_epi8(r, sgn, _mm_cmpgt_epi16(sh, _mm_set1_epi16(15)));
+    r = _mm_blendv_epi8(r, A, _mm_cmpeq_epi16(sh, _mm_setzero_si128()));
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_rothm(u128 a, u128 b)  { u128 r; for(int i=0;i<8;i++){ uint32_t sh=(0-b._u16[i])&0x1F; r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); } return r; }
 static inline u128 spu_rothma(u128 a, u128 b) { u128 r; for(int i=0;i<8;i++){ uint32_t sh=(0-b._u16[i])&0x1F; r._s16[i]=(sh>15)?(a._s16[i]>>15):(a._s16[i]>>sh); } return r; }
+#endif
 static inline u128 spu_rothmi(u128 a, int i7) { u128 r; int sh=(0-i7)&0x1F; for(int i=0;i<8;i++) r._u16[i]=(sh>15)?0:(uint16_t)(a._u16[i]>>sh); return r; }
 static inline u128 spu_rotqmbi(u128 a, u128 b)   { int sh=(0-(int)b._u32[0])&7; if(!sh) return a;
     uint64_t hi=((uint64_t)a._u32[0]<<32)|a._u32[1], lo=((uint64_t)a._u32[2]<<32)|a._u32[3];
@@ -964,7 +1225,18 @@ static inline u128 spu_rotqmbii(u128 a, int i7)  { int sh=(0-i7)&7; if(!sh) retu
     u128 r; r._u32[0]=(uint32_t)(nhi>>32); r._u32[1]=(uint32_t)nhi; r._u32[2]=(uint32_t)(nlo>>32); r._u32[3]=(uint32_t)nlo; return r; }
 static inline u128 spu_rotqmbyi_ref(u128 a, int i7)  { int sh=(0-i7)&0x1F; u128 r=spu_zero(); if(sh>=16) return r; for(int i=0;i<16;i++){ int s=i-sh; if(s>=0) r._u8[SPU_W(i)]=a._u8[SPU_W(s)]; } return r; }
 #if SPU__SIMD
-static inline u128 spu_rotqmbyi(u128 a, int i7){ int sh=(0-i7)&0x1F; return sh>=16 ? spu_zero() : spu__pshufb(a, spu__t_shr[sh]); }
+static inline u128 spu_rotqmbyi(u128 a, int i7){
+    int sh = (0 - i7) & 0x1F;
+    if (sh >= 16) return spu_zero();
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(sh) && (sh & 3) == 0) {
+        __m128i A; memcpy(&A, &a, 16);
+        __m128i r = (sh == 0) ? A : (sh == 4) ? _mm_slli_si128(A, 4) : (sh == 8) ? _mm_slli_si128(A, 8) : _mm_slli_si128(A, 12);
+        u128 o; memcpy(&o, &r, 16); return o;
+    }
+#endif
+    return spu__pshufb(a, spu__t_shr[sh]);
+}
 #else
 #define spu_rotqmbyi spu_rotqmbyi_ref
 #endif
@@ -977,6 +1249,19 @@ static inline u128 spu_orbi(u128 a, int32_t imm)  { u128 r; uint8_t  v=(uint8_t)
 static inline u128 spu_xorhi(u128 a, int32_t imm) { u128 r; uint16_t v=(uint16_t)imm; for(int i=0;i<8;i++) r._u16[i]=a._u16[i]^v; return r; }
 
 /* ---- Phase 3: borrow-generate extended ---- */
+#if defined(__SSE4_1__)
+static inline u128 spu_bgx(u128 a, u128 b, u128 t) {
+    __m128i A, B, T; memcpy(&A, &a, 16); memcpy(&B, &b, 16); memcpy(&T, &t, 16);
+    const __m128i na = _mm_xor_si128(A, _mm_set1_epi32(-1));
+    const __m128i one = _mm_set1_epi32(1);
+    const __m128i s1 = _mm_add_epi32(na, B);
+    const __m128i c1 = _mm_add_epi32(_mm_cmpeq_epi32(_mm_min_epu32(s1, na), na), one);
+    const __m128i s2 = _mm_add_epi32(s1, _mm_and_si128(T, one));
+    const __m128i c2 = _mm_add_epi32(_mm_cmpeq_epi32(_mm_min_epu32(s2, s1), s1), one);
+    __m128i r = _mm_or_si128(c1, c2);
+    u128 o; memcpy(&o, &r, 16); return o;
+}
+#else
 static inline u128 spu_bgx(u128 a, u128 b, u128 t) {
     u128 r;
     for(int i=0;i<4;i++) {
@@ -985,6 +1270,7 @@ static inline u128 spu_bgx(u128 a, u128 b, u128 t) {
     }
     return r;
 }
+#endif
 
 /* ---- Phase 3: mfspr stub ---- */
 static inline u128 spu_mfspr(u128 a) { (void)a; return spu_zero(); }

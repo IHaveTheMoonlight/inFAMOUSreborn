@@ -12,6 +12,49 @@
 
 #include <stdlib.h>   /* calloc, free */
 #include "ps3emu/nid.h"   /* ps3_compute_nid (static inline) */
+
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  define LV2_ALIGN64 __declspec(align(64))
+#  define LV2_LIKELY(x)   (x)
+#  define LV2_UNLIKELY(x) (x)
+#  define LV2_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
+#  define LV2_BSWAP64(x)  _byteswap_uint64((unsigned long long)(x))
+#  define LV2_ATOM_LOAD_RLX(p)       (*(const volatile int32_t*)(p))
+#  define LV2_ATOM_STORE_RLX(p, v)   (*(volatile int32_t*)(p) = (int32_t)(v))
+static __forceinline int32_t lv2_atom_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
+static __forceinline void lv2_atom_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
+#  define LV2_ATOM_LOAD_ACQ(p)       lv2_atom_load_acq32((const volatile int32_t*)(p))
+#  define LV2_ATOM_STORE_REL(p, v)   lv2_atom_store_rel32((volatile int32_t*)(p), (int32_t)(v))
+#  define LV2_ATOM_LOAD_U32_RLX(p)   (*(const volatile uint32_t*)(p))
+#  define LV2_ATOM_STORE_U32_RLX(p,v) (*(volatile uint32_t*)(p) = (uint32_t)(v))
+#  define LV2_ATOM_LOAD_U16_RLX(p)   (*(const volatile uint16_t*)(p))
+#  define LV2_ATOM_STORE_U16_RLX(p,v) (*(volatile uint16_t*)(p) = (uint16_t)(v))
+#  define LV2_ATOM_LOAD_U8_RLX(p)    (*(const volatile uint8_t*)(p))
+#  define LV2_ATOM_STORE_U8_RLX(p,v) (*(volatile uint8_t*)(p) = (uint8_t)(v))
+#  define LV2_ATOM_INC_U32(p)        ((uint32_t)InterlockedIncrement((volatile LONG*)(p)))
+#  define LV2_ATOM_DEC_U32(p)        ((uint32_t)InterlockedDecrement((volatile LONG*)(p)))
+#  define LV2_ATOM_FADD_I32(p, v)    ((int32_t)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(v)))
+#else
+#  define LV2_ALIGN64 __attribute__((aligned(64)))
+#  define LV2_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define LV2_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define LV2_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
+#  define LV2_BSWAP64(x)  __builtin_bswap64((uint64_t)(x))
+#  define LV2_ATOM_LOAD_RLX(p)       __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define LV2_ATOM_STORE_RLX(p, v)   __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define LV2_ATOM_LOAD_ACQ(p)       __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define LV2_ATOM_STORE_REL(p, v)   __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#  define LV2_ATOM_LOAD_U32_RLX(p)   __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define LV2_ATOM_STORE_U32_RLX(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define LV2_ATOM_LOAD_U16_RLX(p)   __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define LV2_ATOM_STORE_U16_RLX(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define LV2_ATOM_LOAD_U8_RLX(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define LV2_ATOM_STORE_U8_RLX(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define LV2_ATOM_INC_U32(p)        __atomic_add_fetch((p), 1u, __ATOMIC_RELAXED)
+#  define LV2_ATOM_DEC_U32(p)        __atomic_sub_fetch((p), 1u, __ATOMIC_RELAXED)
+#  define LV2_ATOM_FADD_I32(p, v)    __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
+#endif
 #include "lv2_syscall_table.h"
 #include "sys_ppu_thread.h"
 #include "sys_mutex.h"
@@ -108,7 +151,10 @@ static int64_t sys_tty_write(ppu_context* ctx)
 
         /* CRI error back-chain (YDKJ_CRIBT=1): dump the guest LR chain when a CRI
          * null-pointer / criFs error is printed, to locate the failing call. */
-        if (getenv("YDKJ_CRIBT") && len < 4096) {
+        { static int s_cribt = -1;
+          int cribt = LV2_ATOM_LOAD_RLX(&s_cribt);
+          if (LV2_UNLIKELY(cribt < 0)) { cribt = getenv("YDKJ_CRIBT") ? 1 : 0; LV2_ATOM_STORE_RLX(&s_cribt, cribt); }
+          if (LV2_UNLIKELY(cribt && len < 4096)) {
             char tmp[256]; uint32_t n = len < 255 ? len : 255;
             memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
             if (strstr(tmp, "NULL pointer") || strstr(tmp, "E2004090") || strstr(tmp, "CRICRS")) {
@@ -118,20 +164,23 @@ static int64_t sys_tty_write(ppu_context* ctx)
                             (uint32_t)ctx->cia, (uint32_t)ctx->lr);
                     for (int i = 0; i < 24 && sp && sp < 0x10000000u; i++) {
                         uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
-                        nsp = ((nsp>>24)&0xFF)|((nsp>>8)&0xFF00)|((nsp<<8)&0xFF0000)|((nsp<<24)&0xFF000000);
+                        nsp = LV2_BSWAP32(nsp);
                         if (nsp <= sp || nsp >= 0x10000000u) break;
                         uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
-                        lr = ((lr>>24)&0xFF)|((lr>>8)&0xFF00)|((lr<<8)&0xFF0000)|((lr<<24)&0xFF000000);
+                        lr = LV2_BSWAP32(lr);
                         fprintf(stderr, " %08X", lr); sp = nsp;
                     }
                     fprintf(stderr, "\n"); fflush(stderr);
                 }
             }
-        }
+          } }
         /* YDKJ_ASSERTBT: the libspurs _cellSpursIsLaunchedFromTuner assertion (which
          * aborts the SPURS task subsystem) prints through here. Dump the guest LR +
          * back-chain to locate the asserting function so it can be suppressed. */
-        if (getenv("YDKJ_ASSERTBT") && len < 4096) {
+        { static int s_abt = -1;
+          int abt = LV2_ATOM_LOAD_RLX(&s_abt);
+          if (LV2_UNLIKELY(abt < 0)) { abt = getenv("YDKJ_ASSERTBT") ? 1 : 0; LV2_ATOM_STORE_RLX(&s_abt, abt); }
+          if (LV2_UNLIKELY(abt && len < 4096)) {
             char tmp[256]; uint32_t n = len < 255 ? len : 255;
             memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
             if (strstr(tmp, "ASSERT") || strstr(tmp, "Tuner") || strstr(tmp, "usertrace") ||
@@ -142,16 +191,16 @@ static int64_t sys_tty_write(ppu_context* ctx)
                             (uint32_t)ctx->cia, (uint32_t)ctx->lr);
                     for (int i = 0; i < 28 && sp && sp < 0x10000000u; i++) {
                         uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
-                        nsp = ((nsp>>24)&0xFF)|((nsp>>8)&0xFF00)|((nsp<<8)&0xFF0000)|((nsp<<24)&0xFF000000);
+                        nsp = LV2_BSWAP32(nsp);
                         if (nsp <= sp || nsp >= 0x10000000u) break;
                         uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
-                        lr = ((lr>>24)&0xFF)|((lr>>8)&0xFF00)|((lr<<8)&0xFF0000)|((lr<<24)&0xFF000000);
+                        lr = LV2_BSWAP32(lr);
                         fprintf(stderr, " %08X", lr); sp = nsp;
                     }
                     fprintf(stderr, "\n"); fflush(stderr);
                 }
             }
-        }
+          } }
         /* POOL CORRUPTION TRACE: when the game's debug allocator reports a bad
          * block / wrong pool / zeroed sentinel, dump the host call chain (resolved
          * to guest funcs) to find who passed/corrupted the block. */
@@ -169,7 +218,10 @@ static int64_t sys_tty_write(ppu_context* ctx)
         /* DIAGNOSTIC (FLOW_PSSGTRACE=1): when the title logs a PhyreEngine
          * init failure, dump the guest back-chain so we can locate the failing
          * function (the message itself goes through here, not _sys_printf). */
-        if (getenv("FLOW_PSSGTRACE") && len < 4096) {
+        { static int s_pssg = -1;
+          int pssg = LV2_ATOM_LOAD_RLX(&s_pssg);
+          if (LV2_UNLIKELY(pssg < 0)) { pssg = getenv("FLOW_PSSGTRACE") ? 1 : 0; LV2_ATOM_STORE_RLX(&s_pssg, pssg); }
+          if (LV2_UNLIKELY(pssg && len < 4096)) {
             char tmp[256]; uint32_t n = len < 255 ? len : 255;
             memcpy(tmp, vm_base + buf_ea, n); tmp[n] = 0;
             /* The PhyreEngine failure message is written in fragments, so no
@@ -185,16 +237,16 @@ static int64_t sys_tty_write(ppu_context* ctx)
                 { extern void ppu_guest_callstack(const char*); ppu_guest_callstack("tty"); }
                 for (int i = 0; i < 28 && sp && sp < 0x10000000u; i++) {
                     uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
-                    nsp = ((nsp>>24)&0xFF)|((nsp>>8)&0xFF00)|((nsp<<8)&0xFF0000)|((nsp<<24)&0xFF000000);
+                    nsp = LV2_BSWAP32(nsp);
                     if (nsp <= sp || nsp >= 0x10000000u) break;
                     uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
-                    lr = ((lr>>24)&0xFF)|((lr>>8)&0xFF00)|((lr<<8)&0xFF0000)|((lr<<24)&0xFF000000);
+                    lr = LV2_BSWAP32(lr);
                     fprintf(stderr, "[pssg-bt]   #%d lr=0x%08X\n", i, lr);
                     sp = nsp;
                 }
                 fflush(stderr);
             }
-        }
+          } }
     }
 
     /* Write back the number of bytes written */
@@ -372,29 +424,53 @@ typedef struct {
 
 static spu_group_t  s_spu_groups[MAX_SPU_GROUPS];
 static spu_thread_t s_spu_threads[MAX_SPU_THREADS];
+/* O(1) direct-mapped slot hints (collision-safe: always verified against
+ * in_use && id/tid, with linear fallback on eviction/collision). Fits in L1d. */
+static uint8_t      s_spu_group_map[MAX_SPU_GROUPS];
+static uint16_t     s_spu_thread_map[MAX_SPU_THREADS];
 static uint32_t     s_spu_next_group_id  = 0x1000;
 static uint32_t     s_spu_next_thread_id = 0x2000;
+static uint32_t     s_spu_group_hwm      = 0;
+static uint32_t     s_spu_thread_hwm     = 0;
+static uint32_t     s_spu_group_hint     = 0;
+static uint32_t     s_spu_thread_hint    = 0;
 static int          s_spu_initialized    = 0;
 
 static spu_group_t* spu_find_group(uint32_t id)
 {
-    for (int i = 0; i < MAX_SPU_GROUPS; i++) {
-        if (s_spu_groups[i].in_use && s_spu_groups[i].id == id)
+    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)]);
+    if (LV2_LIKELY(idx < MAX_SPU_GROUPS)) {
+        spu_group_t* g = &s_spu_groups[idx];
+        if (LV2_LIKELY(g->in_use && g->id == id))
+            return g;
+    }
+    uint32_t hwm = LV2_ATOM_LOAD_U32_RLX(&s_spu_group_hwm);
+    if (hwm > MAX_SPU_GROUPS) hwm = MAX_SPU_GROUPS;
+    for (uint32_t i = 0; i < hwm; i++) {
+        if (s_spu_groups[i].in_use && s_spu_groups[i].id == id) {
+            LV2_ATOM_STORE_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)], (uint8_t)i);
             return &s_spu_groups[i];
+        }
     }
     return NULL;
 }
 
 static spu_group_t* spu_alloc_group(void)
 {
-    for (int i = 0; i < MAX_SPU_GROUPS; i++) {
+    uint32_t start = s_spu_group_hint;
+    for (uint32_t n = 0; n < MAX_SPU_GROUPS; n++) {
+        uint32_t i = (start + n) & (MAX_SPU_GROUPS - 1);
         if (!s_spu_groups[i].in_use) {
             memset(&s_spu_groups[i], 0, sizeof(s_spu_groups[i]));
+            uint32_t id = s_spu_next_group_id++;
             s_spu_groups[i].in_use = 1;
-            s_spu_groups[i].id     = s_spu_next_group_id++;
+            s_spu_groups[i].id     = id;
             s_spu_groups[i].state  = SPU_GROUP_STATE_INITIALIZED;
             s_spu_groups[i].exit_status = 0;
             s_spu_groups[i].cause  = SPU_GROUP_CAUSE_ALL_THREADS_EXIT;
+            LV2_ATOM_STORE_U8_RLX(&s_spu_group_map[id & (MAX_SPU_GROUPS - 1)], (uint8_t)i);
+            if (i + 1 > s_spu_group_hwm) LV2_ATOM_STORE_U32_RLX(&s_spu_group_hwm, i + 1);
+            s_spu_group_hint = (i + 1) & (MAX_SPU_GROUPS - 1);
             return &s_spu_groups[i];
         }
     }
@@ -403,20 +479,36 @@ static spu_group_t* spu_alloc_group(void)
 
 static spu_thread_t* spu_find_thread(uint32_t tid)
 {
-    for (int i = 0; i < MAX_SPU_THREADS; i++) {
-        if (s_spu_threads[i].in_use && s_spu_threads[i].tid == tid)
+    uint32_t idx = (uint32_t)LV2_ATOM_LOAD_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)]);
+    if (LV2_LIKELY(idx < MAX_SPU_THREADS)) {
+        spu_thread_t* t = &s_spu_threads[idx];
+        if (LV2_LIKELY(t->in_use && t->tid == tid))
+            return t;
+    }
+    uint32_t hwm = LV2_ATOM_LOAD_U32_RLX(&s_spu_thread_hwm);
+    if (hwm > MAX_SPU_THREADS) hwm = MAX_SPU_THREADS;
+    for (uint32_t i = 0; i < hwm; i++) {
+        if (s_spu_threads[i].in_use && s_spu_threads[i].tid == tid) {
+            LV2_ATOM_STORE_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)], (uint16_t)i);
             return &s_spu_threads[i];
+        }
     }
     return NULL;
 }
 
 static spu_thread_t* spu_alloc_thread(void)
 {
-    for (int i = 0; i < MAX_SPU_THREADS; i++) {
+    uint32_t start = s_spu_thread_hint;
+    for (uint32_t n = 0; n < MAX_SPU_THREADS; n++) {
+        uint32_t i = (start + n) & (MAX_SPU_THREADS - 1);
         if (!s_spu_threads[i].in_use) {
             memset(&s_spu_threads[i], 0, sizeof(s_spu_threads[i]));
+            uint32_t tid = s_spu_next_thread_id++;
             s_spu_threads[i].in_use = 1;
-            s_spu_threads[i].tid    = s_spu_next_thread_id++;
+            s_spu_threads[i].tid    = tid;
+            LV2_ATOM_STORE_U16_RLX(&s_spu_thread_map[tid & (MAX_SPU_THREADS - 1)], (uint16_t)i);
+            if (i + 1 > s_spu_thread_hwm) LV2_ATOM_STORE_U32_RLX(&s_spu_thread_hwm, i + 1);
+            s_spu_thread_hint = (i + 1) & (MAX_SPU_THREADS - 1);
             return &s_spu_threads[i];
         }
     }
@@ -427,20 +519,22 @@ static void vm_write_be32(uint32_t guest_addr, uint32_t val)
 {
     extern uint8_t* vm_base;
     if (!vm_base || !guest_addr) return;
-    uint8_t* p = vm_base + guest_addr;
-    p[0] = (uint8_t)(val >> 24);
-    p[1] = (uint8_t)(val >> 16);
-    p[2] = (uint8_t)(val >>  8);
-    p[3] = (uint8_t)(val);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    val = LV2_BSWAP32(val);
+#endif
+    memcpy(vm_base + guest_addr, &val, 4);
 }
 
 static uint32_t vm_read_be32(uint32_t guest_addr)
 {
     extern uint8_t* vm_base;
     if (!vm_base || !guest_addr) return 0;
-    const uint8_t* p = vm_base + guest_addr;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] <<  8) | (uint32_t)p[3];
+    uint32_t val;
+    memcpy(&val, vm_base + guest_addr, 4);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    val = LV2_BSWAP32(val);
+#endif
+    return val;
 }
 
 /* syscall 872: sys_ss_get_open_psid(CellSsOpenPSID* psid { u64 high; u64 low })
@@ -843,8 +937,13 @@ static int32_t spu_interp_fallback(uint32_t tid, uint32_t args_ea,
 static int spu_lifted_recv_enabled(void)
 {
     static int v = -1;
-    if (v < 0) { const char* e = getenv("SPU_LIFTED_RECV"); v = (e && *e && *e != '0') ? 1 : 0; }
-    return v;
+    int cur = LV2_ATOM_LOAD_RLX(&v);
+    if (LV2_UNLIKELY(cur < 0)) {
+        const char* e = getenv("SPU_LIFTED_RECV");
+        cur = (e && *e && *e != '0') ? 1 : 0;
+        LV2_ATOM_STORE_RLX(&v, cur);
+    }
+    return cur;
 }
 
 /* inFamous RAD/Bink: the completion the PPU's handler expects for a finished
@@ -959,7 +1058,13 @@ static int64_t sys_spu_thread_bind_queue_handler(ppu_context* ctx)
  * and signals completion -- satisfying the PPU's wait. Returns 1 if dispatched. */
 int spu_dispatch_frame_by_queue(uint32_t comp_queue, uint32_t work_ea)
 {
-    if (!getenv("RD_SPU_INTERP")) return 0;
+    static int s_rd_spu_interp = -1;
+    int on = LV2_ATOM_LOAD_RLX(&s_rd_spu_interp);
+    if (LV2_UNLIKELY(on < 0)) {
+        on = getenv("RD_SPU_INTERP") ? 1 : 0;
+        LV2_ATOM_STORE_RLX(&s_rd_spu_interp, on);
+    }
+    if (LV2_LIKELY(!on)) return 0;
     /* Two callers reach here: an event-port send, which carries the frame's
      * work descriptor in data2, and the blocking-receive path, which has none
      * and passes 0. A worker started without a descriptor reads an empty inbox,
@@ -2022,12 +2127,22 @@ static int64_t sys_spu_thread_write_ls_handler(ppu_context* ctx)
     case 1: ls[ls_offset] = (uint8_t)value; break;
     case 2: ls[ls_offset+0] = (uint8_t)(value >> 8);
             ls[ls_offset+1] = (uint8_t)value; break;
-    case 4: for (int i = 0; i < 4; i++)
-                ls[ls_offset+i] = (uint8_t)(value >> ((3-i)*8));
-            break;
-    case 8: for (int i = 0; i < 8; i++)
-                ls[ls_offset+i] = (uint8_t)(value >> ((7-i)*8));
-            break;
+    case 4: {
+        uint32_t v = (uint32_t)value;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+        v = LV2_BSWAP32(v);
+#endif
+        memcpy(ls + ls_offset, &v, 4);
+        break;
+    }
+    case 8: {
+        uint64_t v = value;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+        v = LV2_BSWAP64(v);
+#endif
+        memcpy(ls + ls_offset, &v, 8);
+        break;
+    }
     default:
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
         return -1;
@@ -2094,22 +2209,36 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
     switch (type) {
     case 1: value = ls[ls_offset]; break;
     case 2: value = ((uint64_t)ls[ls_offset] << 8) | ls[ls_offset+1]; break;
-    case 4:
-        for (int i = 0; i < 4; i++)
-            value = (value << 8) | ls[ls_offset+i];
+    case 4: {
+        uint32_t v;
+        memcpy(&v, ls + ls_offset, 4);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+        v = LV2_BSWAP32(v);
+#endif
+        value = (uint64_t)v;
         break;
-    case 8:
-        for (int i = 0; i < 8; i++)
-            value = (value << 8) | ls[ls_offset+i];
+    }
+    case 8: {
+        uint64_t v;
+        memcpy(&v, ls + ls_offset, 8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+        v = LV2_BSWAP64(v);
+#endif
+        value = v;
         break;
+    }
     default:
         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010002;
         return -1;
     }
     /* Write 8-byte BE value to guest. */
-    uint8_t* p = vm_base + value_ea;
-    for (int i = 0; i < 8; i++)
-        p[i] = (uint8_t)(value >> ((7-i)*8));
+    {
+        uint64_t be = value;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+        be = LV2_BSWAP64(be);
+#endif
+        memcpy(vm_base + value_ea, &be, 8);
+    }
     ctx->gpr[3] = 0;
     return 0;
 }
@@ -2779,7 +2908,7 @@ void lv2_register_all_syscalls(lv2_syscall_table* tbl)
  * the real implementations registered above instead of a return-0 logger stub.
  * Call lv2_init_syscalls() once at startup.
  * -----------------------------------------------------------------------*/
-lv2_syscall_table g_lv2_syscalls;
+LV2_ALIGN64 lv2_syscall_table g_lv2_syscalls;
 
 /* Firmware imports that are ALSO lv2 syscalls.
  *
@@ -2819,27 +2948,34 @@ void lv2_init_syscalls(void)
  * TU and lv2_syscall_table_init share the same instance. */
 int lv2_try_syscall(ppu_context* ctx)
 {
+    static int s_ed = -1;
     uint32_t num = (uint32_t)ctx->gpr[11];
-    if (num >= LV2_SYSCALL_MAX)
+    if (LV2_UNLIKELY(num >= LV2_SYSCALL_MAX))
         return 0;
     lv2_syscall_fn h = g_lv2_syscalls.handlers[num];
-    if (!h || h == lv2_syscall_unimplemented)
+    if (LV2_UNLIKELY(!h || h == lv2_syscall_unimplemented))
         return 0;
-    /* YDKJ diag: full event-syscall trace (#128..141) during SPURS init to find
-     * why libsre asserts ESRCH in event_helper.c. Snapshot args BEFORE handler. */
+    /* LV2_ERRDBG=1: every syscall that returns non-OK, deduped by (number,
+     * result). Only snapshot r3..r5 when tracing is enabled. */
+    int ed = LV2_ATOM_LOAD_RLX(&s_ed);
+    if (LV2_UNLIKELY(ed < 0)) {
+        ed = getenv("LV2_ERRDBG") ? 1 : 0;
+        LV2_ATOM_STORE_RLX(&s_ed, ed);
+    }
+    if (LV2_LIKELY(!ed)) {
+        ctx->gpr[3] = (uint64_t)h(ctx);
+        return 1;
+    }
     uint32_t _a3 = (uint32_t)ctx->gpr[3], _a4 = (uint32_t)ctx->gpr[4], _a5 = (uint32_t)ctx->gpr[5];
     ctx->gpr[3] = (uint64_t)h(ctx);
-    /* LV2_ERRDBG=1: every syscall that returns non-OK, deduped by (number,
-     * result). A guest that asserts on a result once per frame is easier to
-     * find from this side than by reading its lifted code. */
-    { static int _ed = -1; if (_ed < 0) _ed = getenv("LV2_ERRDBG") ? 1 : 0;
-      if (_ed && (int32_t)ctx->gpr[3] != 0) {
-          static uint64_t seen[64]; static int ns = 0;
-          uint64_t k = ((uint64_t)num << 32) | (uint32_t)ctx->gpr[3];
-          int f = 0; for (int i = 0; i < ns; i++) if (seen[i] == k) f = 1;
-          if (!f && ns < 64) { seen[ns++] = k;
-              fprintf(stderr, "[lv2err] syscall %u(r3=0x%08X r4=0x%08X r5=0x%08X)"
-                              " -> 0x%08X lr=0x%08X%c",
-                      num, _a3, _a4, _a5, (uint32_t)ctx->gpr[3], (uint32_t)ctx->lr, 10); } } }
+    if ((int32_t)ctx->gpr[3] != 0) {
+        static uint64_t seen[64]; static int ns = 0;
+        uint64_t k = ((uint64_t)num << 32) | (uint32_t)ctx->gpr[3];
+        int f = 0; for (int i = 0; i < ns; i++) if (seen[i] == k) f = 1;
+        if (!f && ns < 64) { seen[ns++] = k;
+            fprintf(stderr, "[lv2err] syscall %u(r3=0x%08X r4=0x%08X r5=0x%08X)"
+                            " -> 0x%08X lr=0x%08X%c",
+                    num, _a3, _a4, _a5, (uint32_t)ctx->gpr[3], (uint32_t)ctx->lr, 10); }
+    }
     return 1;
 }

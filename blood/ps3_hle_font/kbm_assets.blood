@@ -892,7 +892,7 @@ pub fn build_kbm_prompts_bin(core_xpp: [u8]) -> Result<Vec<u8>, i32> {
     if !is_pack_header(core_xpp) { return .Err(ps3_core.CELL_EINVAL) }
     let base = ps3_core.read_be_u32(core_xpp, 0x28u64).to_u64()
     let jobs = kbm_prompt_jobs()
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(4096u64 + jobs.len() * 2048u64)
     out.push_bytes(KBM_PROMPTS_MAGIC)
     out.push_u32_le(jobs.len().to_u32())
 

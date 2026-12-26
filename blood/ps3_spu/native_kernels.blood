@@ -1,0 +1,659 @@
+namespace ps3_spu
+
+// ============================================================================
+// Wave 36: Hot SPU Native Kernels (Pure-Blood ports of ps3recomp C SIMD kernels)
+//
+// Bit-exact replacements for:
+//   - eC2C0::0000F620  local-store quadword fill loop (contiguous 32B stores + wrap)
+//   - e3D90::00007AE0  quantized 8-byte AABB unpack
+//   - e3D90::00007598  AABB transform by 4x4 matrix (exact FMA contraction order)
+//   - e3D90::00004778  4-plane frustum test + occlusion BSP walk
+//   - e3D90::00004210  counting sort of 120 key buckets
+//   - spu_fi / spu_fcgt / spu_cflts / spu_shlqbii SIMD helpers
+//
+// Local Store quantities are stored in SPU big-endian byte order; `U128` word
+// fields are true big-endian SPU words. All helpers are self-contained because
+// `priv` items are file-scoped in Blood.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn nk_xf_bits(u: u32) -> u32 {
+    if (u & 0x7F800000u32) == 0x7F800000u32 {
+        (u & 0x80000000u32) | 0x7F7FFFFFu32
+    } else {
+        u
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn nk_xfloat_simd(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[0]))),
+        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[1]))),
+        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[2]))),
+        std.f32.from_bits(nk_xf_bits(std.f32.to_bits(a[3]))),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn nk_abs_simd(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(std.f32.to_bits(a[0]) & 0x7FFFFFFFu32),
+        std.f32.from_bits(std.f32.to_bits(a[1]) & 0x7FFFFFFFu32),
+        std.f32.from_bits(std.f32.to_bits(a[2]) & 0x7FFFFFFFu32),
+        std.f32.from_bits(std.f32.to_bits(a[3]) & 0x7FFFFFFFu32),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nk_ld_f32x4(ls: [u8], addr: u32) -> simd<f32, 4> {
+    let off = (addr & 0x3FFF0u32).to_u64()
+    let bswap4 = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let sw = std.simd.u8x16.swizzle(std.simd.u8x16.load(ls, off), bswap4)
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(sw, mut tmp, 0u64)
+    std.simd.f32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn nk_st_f32x4(mut ls: [u8], addr: u32, v: simd<f32, 4>) {
+    let off = (addr & 0x3FFF0u32).to_u64()
+    let bswap4 = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let tmp: [u8; 16] = [0u8; 16]
+    std.simd.f32x4.store(v, mut tmp, 0u64)
+    let sw = std.simd.u8x16.swizzle(std.simd.u8x16.load(tmp, 0u64), bswap4)
+    std.simd.u8x16.store(sw, mut ls, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn nk_rd32_be(ls: [u8], addr: u32) -> u32 {
+    ps3_core.read_be_u32(ls, (addr & 0x3FFFCu32).to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn nk_shl32_bits(v: u32, sh: u32) -> u32 {
+    if sh >= 32u32 { 0u32 } else { v << sh }
+}
+
+// ----------------------------------------------------------------------------
+// 1. eC2C0::0000F620 — local-store quadword fill
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn spu_nk_eC2C0_F620(mut ctx: ps3_cpu_state.SpuContext) -> bool {
+    let r2 = ctx.gpr[2]
+    let r5 = ctx.gpr[5]
+    let x = r2.w0
+    if (x & 15u32) != 0u32 { return false }
+
+    let n = x >> 4u32
+    if n == 0u32 || n > 16384u32 { n = 16384u32 }
+
+    let b = ctx.gpr[8].to_be_bytes()
+    let pat16 = std.simd.u8x16.from_array(b)
+    let pat32 = std.simd.u8x32.from_array([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ])
+
+    let off = r5.w0 & 0x3FFF0u32
+    let slots_to_end = (ps3_cpu_state.SPU_LS_SIZE - off.to_u64()) >> 4u64
+
+    if n.to_u64() <= slots_to_end {
+        let byte_len = n.to_u64() << 4u64
+        let dst = ctx.ls.items.slice_mut(off.to_u64(), off.to_u64() + byte_len)
+        let pos = 0u64
+        while pos + 128u64 <= byte_len {
+            std.simd.u8x32.store_slice(pat32, mut dst, pos)
+            std.simd.u8x32.store_slice(pat32, mut dst, pos + 32u64)
+            std.simd.u8x32.store_slice(pat32, mut dst, pos + 64u64)
+            std.simd.u8x32.store_slice(pat32, mut dst, pos + 96u64)
+            pos = pos + 128u64
+        }
+        while pos + 32u64 <= byte_len {
+            std.simd.u8x32.store_slice(pat32, mut dst, pos)
+            pos = pos + 32u64
+        }
+        if pos + 16u64 <= byte_len {
+            std.simd.u8x16.store_slice(pat16, mut dst, pos)
+        }
+    } else {
+        let ls = ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+        let addr = off
+        let i = 0u32
+        while i < n {
+            std.simd.u8x16.store(pat16, mut ls, addr.to_u64())
+            addr = (addr + 16u32) & 0x3FFF0u32
+            i = i + 1u32
+        }
+    }
+
+    ctx.gpr[2] = ps3_core.U128.from_u32s(
+        r2.w0.wrapping_sub(x),
+        r2.w1.wrapping_sub(x),
+        r2.w2.wrapping_sub(x),
+        r2.w3.wrapping_sub(x),
+    )
+    ctx.gpr[5] = ps3_core.U128.from_u32s(
+        r5.w0.wrapping_add(x),
+        r5.w1.wrapping_add(x),
+        r5.w2.wrapping_add(x),
+        r5.w3.wrapping_add(x),
+    )
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 2. e3D90::00007AE0 — quantized 8-byte AABB unpack
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn nk_unpack_qaabb_simd(ls: [u8], src_m: u32) -> (simd<f32, 4>, simd<f32, 4>) {
+    let b0: u32 = 0u32
+    let b1: u32 = 0u32
+    let b2: u32 = 0u32
+    let b3: u32 = 0u32
+    let b4: u32 = 0u32
+    let b5: u32 = 0u32
+    let b6: u32 = 0u32
+    let b7: u32 = 0u32
+    if src_m <= 0x3FFF8u32 {
+        let q = ps3_core.read_be_u64(ls, src_m.to_u64())
+        b0 = ((q >> 56u64) & 0xFFu64).to_u32()
+        b1 = ((q >> 48u64) & 0xFFu64).to_u32()
+        b2 = ((q >> 40u64) & 0xFFu64).to_u32()
+        b3 = ((q >> 32u64) & 0xFFu64).to_u32()
+        b4 = ((q >> 24u64) & 0xFFu64).to_u32()
+        b5 = ((q >> 16u64) & 0xFFu64).to_u32()
+        b6 = ((q >> 8u64) & 0xFFu64).to_u32()
+        b7 = (q & 0xFFu64).to_u32()
+    } else {
+        b0 = ls[(src_m.wrapping_add(0u32) & 0x3FFFFu32).to_u64()].to_u32()
+        b1 = ls[(src_m.wrapping_add(1u32) & 0x3FFFFu32).to_u64()].to_u32()
+        b2 = ls[(src_m.wrapping_add(2u32) & 0x3FFFFu32).to_u64()].to_u32()
+        b3 = ls[(src_m.wrapping_add(3u32) & 0x3FFFFu32).to_u64()].to_u32()
+        b4 = ls[(src_m.wrapping_add(4u32) & 0x3FFFFu32).to_u64()].to_u32()
+        b5 = ls[(src_m.wrapping_add(5u32) & 0x3FFFFu32).to_u64()].to_u32()
+        b6 = ls[(src_m.wrapping_add(6u32) & 0x3FFFFu32).to_u64()].to_u32()
+        b7 = ls[(src_m.wrapping_add(7u32) & 0x3FFFFu32).to_u64()].to_u32()
+    }
+
+    let sh_c = b0 & 0x3Fu32
+    let sh_e = b4 & 0x3Fu32
+
+    let cx = b1.to_u8().to_i8().to_i32()
+    let cy = b2.to_u8().to_i8().to_i32()
+    let cz = b3.to_u8().to_i8().to_i32()
+    let icx = nk_shl32_bits(cx.to_u32(), sh_c)
+    let icy = nk_shl32_bits(cy.to_u32(), sh_c)
+    let icz = nk_shl32_bits(cz.to_u32(), sh_c)
+    let fc = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+        icx.to_i32(), icy.to_i32(), icz.to_i32(), icz.to_i32(),
+    ]))
+
+    let iex = nk_shl32_bits(b5, sh_e)
+    let iey = nk_shl32_bits(b6, sh_e)
+    let iez = nk_shl32_bits(b7, sh_e)
+    let fe = std.simd.i32x4.to_f32(std.simd.i32x4.from_array([
+        iex.to_i32(), iey.to_i32(), iez.to_i32(), iez.to_i32(),
+    ]))
+    (fc, fe)
+}
+
+@overflow(wrap)
+pub fn spu_nk_e3D90_7AE0(mut ctx: ps3_cpu_state.SpuContext) {
+    let dst_m = ctx.gpr[3].w0 & 0x3FFF0u32
+    let src_m = ctx.gpr[4].w0 & 0x3FFFFu32
+    let (fc, fe) = nk_unpack_qaabb_simd(ctx.ls.view_of(), src_m)
+    let min_v = std.simd.f32x4.sub(fc, fe)
+    let max_v = std.simd.f32x4.add(fc, fe)
+    let ls = ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+    nk_st_f32x4(mut ls, dst_m, min_v)
+    nk_st_f32x4(mut ls, dst_m.wrapping_add(16u32) & 0x3FFF0u32, max_v)
+}
+
+// ----------------------------------------------------------------------------
+// 3. e3D90::00007598 — transform AABB by 4x4 matrix
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn nk_xform_7598_simd(
+    ls: [u8],
+    src_m: u32,
+    mat_m: u32,
+) -> (simd<f32, 4>, simd<f32, 4>) {
+    let bmin = nk_xfloat_simd(nk_ld_f32x4(ls, src_m))
+    let bmax = nk_xfloat_simd(nk_ld_f32x4(ls, src_m.wrapping_add(16u32)))
+    let m0 = nk_xfloat_simd(nk_ld_f32x4(ls, mat_m))
+    let m1 = nk_xfloat_simd(nk_ld_f32x4(ls, mat_m.wrapping_add(16u32)))
+    let m2 = nk_xfloat_simd(nk_ld_f32x4(ls, mat_m.wrapping_add(32u32)))
+    let m3 = nk_xfloat_simd(nk_ld_f32x4(ls, mat_m.wrapping_add(48u32)))
+
+    let am0 = nk_abs_simd(m0)
+    let am1 = nk_abs_simd(m1)
+    let am2 = nk_abs_simd(m2)
+
+    let c = std.simd.f32x4.mul(
+        std.simd.f32x4.add(bmin, bmax),
+        std.simd.f32x4.splat(0.5f32),
+    )
+    let e = std.simd.f32x4.sub(bmax, c)
+    let ca = std.simd.f32x4.to_array(c)
+    let ea = std.simd.f32x4.to_array(e)
+
+    let cx = std.simd.f32x4.splat(ca[0])
+    let cy = std.simd.f32x4.splat(ca[1])
+    let cz = std.simd.f32x4.splat(ca[2])
+    let ex = std.simd.f32x4.splat(ea[0])
+    let ey = std.simd.f32x4.splat(ea[1])
+    let ez = std.simd.f32x4.splat(ea[2])
+
+    let tc = std.simd.f32x4.add(
+        std.simd.f32x4.fma(
+            m2,
+            cz,
+            std.simd.f32x4.fma(m1, cy, std.simd.f32x4.mul(m0, cx)),
+        ),
+        m3,
+    )
+    let te = std.simd.f32x4.fma(
+        ez,
+        am2,
+        std.simd.f32x4.fma(ex, am0, std.simd.f32x4.mul(ey, am1)),
+    )
+    (
+        std.simd.f32x4.sub(tc, te),
+        std.simd.f32x4.add(tc, te),
+    )
+}
+
+@overflow(wrap)
+pub fn spu_nk_e3D90_7598(mut ctx: ps3_cpu_state.SpuContext) {
+    let dst_m = ctx.gpr[3].w0 & 0x3FFF0u32
+    let src_m = ctx.gpr[4].w0 & 0x3FFF0u32
+    let mat_m = ctx.gpr[5].w0 & 0x3FFF0u32
+    let (min_v, max_v) = nk_xform_7598_simd(ctx.ls.view_of(), src_m, mat_m)
+    let ls = ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+    nk_st_f32x4(mut ls, dst_m, min_v)
+    nk_st_f32x4(mut ls, dst_m.wrapping_add(16u32) & 0x3FFF0u32, max_v)
+}
+
+// ----------------------------------------------------------------------------
+// 4. e3D90::00004778 — frustum visibility + occlusion BSP traversal
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn nk_sse_max(pmin: simd<f32, 4>, pmax: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.select(pmin > pmax, pmin, pmax)
+}
+
+@inline
+@overflow(wrap)
+priv fn nk_sse_min(pmin: simd<f32, 4>, pmax: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.select(pmin < pmax, pmin, pmax)
+}
+
+@overflow(wrap)
+pub fn spu_nk_e3D90_4778(mut ctx: ps3_cpu_state.SpuContext) {
+    let ls = ctx.ls.view_of()
+    let node = ctx.gpr[3].w0
+    let aabb = ctx.gpr[4].w0
+
+    let bmin = nk_xfloat_simd(nk_ld_f32x4(ls, aabb))
+    let bmax = nk_xfloat_simd(nk_ld_f32x4(ls, aabb.wrapping_add(16u32)))
+
+    let i = 0u32
+    while i < 4u32 {
+        let pl = nk_xfloat_simd(nk_ld_f32x4(ls, node))
+        let step = nk_rd32_be(ls, node.wrapping_add(0x14u32))
+        let pmin = std.simd.f32x4.mul(pl, bmin)
+        let pmax = std.simd.f32x4.mul(pl, bmax)
+        let hi = nk_sse_max(pmin, pmax)
+        let ha = std.simd.f32x4.to_array(hi)
+        let pa = std.simd.f32x4.to_array(pl)
+        let max_dot = (ha[0] + ha[1]) + ha[2]
+        let d = pa[3]
+        if d > max_dot {
+            ctx.gpr[3] = ps3_core.U128.splat_u32(0u32)
+            return
+        }
+        node = node.wrapping_add(step << 5u32)
+        i = i + 1u32
+    }
+
+    let stk: [u32; 256] = [0u32; 256]
+    let sp = 0u32
+    loop {
+        let pl = nk_xfloat_simd(nk_ld_f32x4(ls, node))
+        let pmin = std.simd.f32x4.mul(pl, bmin)
+        let pmax = std.simd.f32x4.mul(pl, bmax)
+        let lo = nk_sse_min(pmin, pmax)
+        let la = std.simd.f32x4.to_array(lo)
+        let pa = std.simd.f32x4.to_array(pl)
+        let lo_sum = (la[0] + la[1]) + la[2]
+        let min_dot = lo_sum - pa[3]
+
+        if min_dot > 0.0f32 {
+            let pos_off = nk_rd32_be(ls, node.wrapping_add(0x14u32))
+            if pos_off == 0u32 {
+                ctx.gpr[3] = ps3_core.U128.splat_u32(1u32)
+                return
+            }
+            node = node.wrapping_add(pos_off << 5u32)
+        } else {
+            let hi = nk_sse_max(pmin, pmax)
+            let ha = std.simd.f32x4.to_array(hi)
+            let hi_sum = (ha[0] + ha[1]) + ha[2]
+            let max_dot = hi_sum - pa[3]
+            let neg_off = nk_rd32_be(ls, node.wrapping_add(0x10u32))
+            if 0.0f32 > max_dot {
+                if neg_off != 0u32 {
+                    node = node.wrapping_add(neg_off << 5u32)
+                } else if sp == 0u32 {
+                    ctx.gpr[3] = ps3_core.U128.splat_u32(0u32)
+                    return
+                } else {
+                    sp = sp - 1u32
+                    node = stk[sp.to_u64()]
+                }
+            } else {
+                if neg_off != 0u32 && sp < 256u32 {
+                    stk[sp.to_u64()] = node.wrapping_add(neg_off << 5u32)
+                    sp = sp + 1u32
+                }
+                let pos_off = nk_rd32_be(ls, node.wrapping_add(0x14u32))
+                if pos_off == 0u32 {
+                    ctx.gpr[3] = ps3_core.U128.splat_u32(1u32)
+                    return
+                }
+                node = node.wrapping_add(pos_off << 5u32)
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. e3D90::00004210 — 120-bucket counting sort
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn spu_nk_e3D90_4210(mut ctx: ps3_cpu_state.SpuContext) -> bool {
+    let r1 = ctx.gpr[1].w0
+    let r3 = ctx.gpr[3].w0
+    let r4 = ctx.gpr[4].w0
+    let r5 = ctx.gpr[5].w0
+    let count = ctx.gpr[6].w0
+
+    if ((r3 | r4 | r5 | r1) & 15u32) != 0u32 || count > 4096u32 {
+        return false
+    }
+
+    let hdr = r3.wrapping_add(16u32) & 0x3FFFFu32
+    let hdr_end = hdr + 240u32
+    let out = r4 & 0x3FFFFu32
+    let out_end = out + count * 12u32
+    let inn = r5 & 0x3FFFFu32
+    let in_end = inn + count * 16u32
+    let sp_lo = r1.wrapping_sub(272u32) & 0x3FFFFu32
+    let sp_hi = sp_lo + 272u32
+
+    if hdr_end > ps3_cpu_state.SPU_LS_SIZE ||
+       out_end > ps3_cpu_state.SPU_LS_SIZE ||
+       in_end > ps3_cpu_state.SPU_LS_SIZE ||
+       sp_hi > ps3_cpu_state.SPU_LS_SIZE ||
+       (hdr < out_end && out < hdr_end) ||
+       (hdr < in_end && inn < hdr_end) ||
+       (out < in_end && inn < out_end) ||
+       (hdr < sp_hi && sp_lo < hdr_end) ||
+       (out < sp_hi && sp_lo < out_end) ||
+       (inn < sp_hi && sp_lo < in_end) {
+        return false
+    }
+
+    let ls = ctx.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
+
+    if count == 0u32 {
+        let z32 = std.simd.u8x32.splat(0u8)
+        let z16 = std.simd.u8x16.splat(0u8)
+        let hb = hdr.to_u64()
+        std.simd.u8x32.store(z32, mut ls, hb)
+        std.simd.u8x32.store(z32, mut ls, hb + 32u64)
+        std.simd.u8x32.store(z32, mut ls, hb + 64u64)
+        std.simd.u8x32.store(z32, mut ls, hb + 96u64)
+        std.simd.u8x32.store(z32, mut ls, hb + 128u64)
+        std.simd.u8x32.store(z32, mut ls, hb + 160u64)
+        std.simd.u8x32.store(z32, mut ls, hb + 192u64)
+        std.simd.u8x16.store(z16, mut ls, hb + 224u64)
+        return true
+    }
+
+    let cnt: [u16; 120] = [0u16; 120]
+    let i = 0u32
+    while i < count {
+        let k = ls[(inn + i * 16u32).to_u64()].to_u32()
+        if k >= 120u32 { return false }
+        cnt[k.to_u64()] = cnt[k.to_u64()] + 1u16
+        i = i + 1u32
+    }
+
+    let offs: [u32; 120] = [0u32; 120]
+    let running = 0u32
+    let b = 0u32
+    while b < 120u32 {
+        let c = cnt[b.to_u64()].to_u32()
+        offs[b.to_u64()] = running
+        running = running + c
+        let hb = hdr.to_u64() + b.to_u64() * 2u64
+        ls[hb] = (running >> 8u32).to_u8()
+        ls[hb + 1u64] = running.to_u8()
+        b = b + 1u32
+    }
+
+    let prev_k = ls[inn.to_u64()].to_u32()
+    let cur_idx = offs[prev_k.to_u64()]
+    let idx = 0u32
+    while idx < count {
+        let src = inn + idx * 16u32
+        let k = ls[src.to_u64()].to_u32()
+        if k != prev_k {
+            offs[prev_k.to_u64()] = cur_idx
+            prev_k = k
+            cur_idx = offs[k.to_u64()]
+        }
+        let dst = out + cur_idx * 12u32
+        cur_idx = cur_idx + 1u32
+        let d64 = dst.to_u64()
+        let s64 = src.to_u64() + 4u64
+        let v_lo = ps3_core.read_be_u64(ls, s64)
+        let v_hi = ps3_core.read_be_u32(ls, s64 + 8u64)
+        ps3_core.write_be_u64(mut ls, d64, v_lo)
+        ps3_core.write_be_u32(mut ls, d64 + 8u64, v_hi)
+        idx = idx + 1u32
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 6. Bit-exact SIMD FP helpers: fi, fcgt, cflts, shlqbii/shlqbi
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn nk_f64_p2(exp: i32) -> f64 {
+    let bits = (1023i32 + exp).to_i64().to_u64() << 52u64
+    std.f64.from_bits(bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn nk_ldexp_f32(x: f32, exp: i32) -> f32 {
+    if x == 0.0f32 { return x }
+    let e = exp
+    if e > 127i32 {
+        return x * std.f32.from_bits(0x7F000000u32) * std.f32.exp2((e - 126i32).to_f32())
+    }
+    if e < -126i32 {
+        return (x.to_f64() * nk_f64_p2(e)).to_f32()
+    }
+    let scale = std.f32.from_bits(((127i32 + e).to_u32()) << 23u32)
+    x * scale
+}
+
+@overflow(wrap)
+priv fn nk_fi_lane_exact(ra: u32, rb: u32) -> u32 {
+    let exp = ((rb >> 23u32) & 0xFFu32).to_i32()
+    let base = std.f32.from_bits(rb & 0xFFFFFC00u32)
+    let step_frac = (rb & 0x3FFu32).to_f32()
+    let step_mag = nk_ldexp_f32(step_frac, exp - 127i32 - 13i32)
+    let step = if base < 0.0f32 { 0.0f32 - step_mag } else { step_mag }
+    let y = nk_ldexp_f32((ra & 0x7FFFFu32).to_f32(), -19i32)
+    let prod = std.f32.black_box(step * y)
+    std.f32.to_bits(base - prod)
+}
+
+@overflow(wrap)
+pub fn spu_fi_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let aw = std.simd.u32x4.to_array(a.to_simd_u32x4())
+    let bw = std.simd.u32x4.to_array(b.to_simd_u32x4())
+
+    let all_ok = true
+    let i = 0u64
+    while i < 4u64 {
+        let e = (bw[i] >> 23u32) & 0xFFu32
+        if e < 14u32 || e > 244u32 { all_ok = false }
+        i = i + 1u64
+    }
+    if !all_ok {
+        return ps3_core.U128.from_u32s(
+            nk_fi_lane_exact(aw[0], bw[0]),
+            nk_fi_lane_exact(aw[1], bw[1]),
+            nk_fi_lane_exact(aw[2], bw[2]),
+            nk_fi_lane_exact(aw[3], bw[3]),
+        )
+    }
+
+    let base_f: [f32; 4] = [0.0f32; 4]
+    let step_f: [f32; 4] = [0.0f32; 4]
+    let y_f: [f32; 4] = [0.0f32; 4]
+    i = 0u64
+    while i < 4u64 {
+        let rb = bw[i]
+        let e = (rb >> 23u32) & 0xFFu32
+        let base_bits = rb & 0xFFFFFC00u32
+        let p2 = std.f32.from_bits((e - 13u32) << 23u32)
+        let step0 = (rb & 0x3FFu32).to_f32() * p2
+        let step = if (base_bits & 0x80000000u32) != 0u32 {
+            std.f32.from_bits(std.f32.to_bits(step0) ^ 0x80000000u32)
+        } else {
+            step0
+        }
+        base_f[i] = std.f32.from_bits(base_bits)
+        step_f[i] = step
+        y_f[i] = (aw[i] & 0x7FFFFu32).to_f32() * (1.0f32 / 524288.0f32)
+        i = i + 1u64
+    }
+
+    let base = std.simd.f32x4.from_array(base_f)
+    let step = std.simd.f32x4.from_array(step_f)
+    let y = std.simd.f32x4.from_array(y_f)
+    let prod = std.simd.f32x4.mul(step, y)
+    let res = std.simd.f32x4.sub(base, prod)
+    let ra = std.simd.f32x4.to_array(res)
+    ps3_core.U128.from_u32s(
+        std.f32.to_bits(ra[0]),
+        std.f32.to_bits(ra[1]),
+        std.f32.to_bits(ra[2]),
+        std.f32.to_bits(ra[3]),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn spu_fcgt_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let av = nk_xfloat_simd(a.to_simd_f32x4())
+    let bv = nk_xfloat_simd(b.to_simd_f32x4())
+    let m = av > bv
+    let out = std.simd.u32x4.select(
+        m,
+        std.simd.u32x4.splat(0xFFFFFFFFu32),
+        std.simd.u32x4.splat(0u32),
+    )
+    ps3_core.U128.from_simd_u32x4(out)
+}
+
+@overflow(wrap)
+priv fn nk_cflts_trunc(v: f64) -> u32 {
+    if std.f64.is_nan(v) { return 0u32 }
+    if v >= 2147483647.0f64 { return 0x7FFFFFFFu32 }
+    if v <= -2147483648.0f64 { return 0x80000000u32 }
+    v.to_i32().to_u32()
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_cflts_simd(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
+    let scale = nk_f64_p2(173i32 - i8_val)
+    let vscale = std.simd.f64x2.splat(scale)
+    let p0 = std.simd.f64x2.mul(
+        std.simd.f64x2.from_array([
+            std.f32.from_bits(nk_xf_bits(a.w0)).to_f64(),
+            std.f32.from_bits(nk_xf_bits(a.w1)).to_f64(),
+        ]),
+        vscale,
+    )
+    let p1 = std.simd.f64x2.mul(
+        std.simd.f64x2.from_array([
+            std.f32.from_bits(nk_xf_bits(a.w2)).to_f64(),
+            std.f32.from_bits(nk_xf_bits(a.w3)).to_f64(),
+        ]),
+        vscale,
+    )
+    let q0 = std.simd.f64x2.to_array(p0)
+    let q1 = std.simd.f64x2.to_array(p1)
+    ps3_core.U128.from_u32s(
+        nk_cflts_trunc(q0[0]),
+        nk_cflts_trunc(q0[1]),
+        nk_cflts_trunc(q1[0]),
+        nk_cflts_trunc(q1[1]),
+    )
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn spu_shlqbii_simd(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
+    let s = (sh.to_u32() & 7u32).to_u64()
+    if s == 0u64 { return a }
+    let hi = ps3_core.U128.hi_u64(a)
+    let lo = ps3_core.U128.lo_u64(a)
+    let rsh = 64u64 - s
+    ps3_core.U128.from_u64s((hi << s) | (lo >> rsh), lo << s)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn spu_shlqbi_simd(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
+    let s = (b.w0 & 7u32).to_u64()
+    if s == 0u64 { return a }
+    let hi = ps3_core.U128.hi_u64(a)
+    let lo = ps3_core.U128.lo_u64(a)
+    let rsh = 64u64 - s
+    ps3_core.U128.from_u64s((hi << s) | (lo >> rsh), lo << s)
+}

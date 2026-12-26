@@ -135,11 +135,32 @@
 #define RSX_DRIVER_VERSION  0x211u
 #define RSX_GPU_VERSION     0x5Cu
 
+#if defined(__clang__) || defined(__GNUC__)
+#define SYS_RSX_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define SYS_RSX_LIKELY(x)   __builtin_expect(!!(x), 1)
+#else
+#define SYS_RSX_UNLIKELY(x) (x)
+#define SYS_RSX_LIKELY(x)   (x)
+#endif
+
 static int s_rsx_dbg = -1;
 static int rsx_dbg(void)
 {
-    if (s_rsx_dbg < 0) s_rsx_dbg = getenv("SYS_RSX_DBG") ? 1 : 0;
+    if (SYS_RSX_UNLIKELY(s_rsx_dbg < 0)) s_rsx_dbg = getenv("SYS_RSX_DBG") ? 1 : 0;
     return s_rsx_dbg;
+}
+
+/* Bulk-zero freshly allocated HLE inject pages (avoids 16k+ scalar byte-swapped
+ * vm_write32 calls during RSX bring-up). Falls back to vm_write32 if reservation
+ * tracking is active. */
+static void rsx_zero_region(u32 ea, u32 size)
+{
+    if (SYS_RSX_LIKELY(!g_resv_store_active)) {
+        memset(vm_ptr8(ea), 0, size);
+        return;
+    }
+    for (u32 o = 0; o < size; o += 4)
+        vm_write32(ea + o, 0);
 }
 
 /* ---------------------------------------------------------------------------
@@ -156,10 +177,8 @@ static void rsx_driver_info_init(u32 local_size)
 {
     if (s_di_ready) return;
     s_di_ready = 1;
-    for (u32 o = 0; o < RSX_DRIVER_INFO_SZ; o += 4)
-        vm_write32(RSX_DRIVER_INFO_EA + o, 0);
-    for (u32 o = 0; o < RSX_REPORTS_SZ; o += 4)
-        vm_write32(RSX_REPORTS_EA + o, 0);
+    rsx_zero_region(RSX_DRIVER_INFO_EA, RSX_DRIVER_INFO_SZ);
+    rsx_zero_region(RSX_REPORTS_EA, RSX_REPORTS_SZ);
 
     /* Only the fields whose offsets are confirmed. The version at +0 is read by
      * the driver (see the header comment); the rest are the identity/clock
@@ -174,8 +193,7 @@ static void rsx_driver_info_init(u32 local_size)
     vm_write32(RSX_DRIVER_INFO_EA + 0x10, 500000000u);     /* nvcore frequency */
     vm_write32(RSX_DRIVER_INFO_EA + 0x14, 650000000u);     /* memory frequency */
 
-    for (u32 o = 0; o < 0x1000u; o += 4)
-        vm_write32(RSX_DEVICE_EA + o, 0);
+    rsx_zero_region(RSX_DEVICE_EA, 0x1000u);
 
     rsx_isr_queue_bringup();
 }
@@ -217,7 +235,7 @@ void rsx_raise_user_cmd(uint32_t arg)
        * waiting for SigNotify2 from the thread that services this event, so
        * "did the last user command arrive before the freeze" is the join
        * between the two halves of the deadlock. */
-      if (n++ < 4 || (n % 256) == 0) {
+      if (SYS_RSX_UNLIKELY(n++ < 4 || (n & 255u) == 0)) {
           uint32_t mask = vm_read32(RSX_DRIVER_INFO_EA + RSX_DI_HANDLERS);
           fprintf(stderr, "[usercmd] #%lu arg=0x%08X handlers=0x%X qid=%u\n",
                   n, arg, mask, s_isr_qid); fflush(stderr); } }
@@ -360,13 +378,27 @@ static int64_t sc_rsx_context_attribute(ppu_context* ctx)
     }
 
     default: {
-        /* Accepted, not emulated. Once per packet id so a title that issues one
-         * every frame does not drown the log, but the set it uses is visible. */
-        static u32 seen[32]; static int n = 0;
-        int f = 0;
-        for (int i = 0; i < n; i++) if (seen[i] == pkt) f = 1;
-        if (!f && n < 32) {
-            seen[n++] = pkt;
+        /* Accepted, not emulated. Once per packet id (up to 32 distinct ids)
+         * using a 128-byte L1d bitmap for packet ids < 1024 + small fallback. */
+        static u64 seen_bits[16];
+        static u32 seen_hi[32];
+        static int n = 0, n_hi = 0;
+        if (SYS_RSX_UNLIKELY(n >= 32))
+            return CELL_OK;
+        int is_new = 0;
+        if (SYS_RSX_LIKELY(pkt < 1024u)) {
+            const u64 bit = 1ull << (pkt & 63u);
+            if (!(seen_bits[pkt >> 6] & bit)) {
+                seen_bits[pkt >> 6] |= bit;
+                is_new = 1;
+            }
+        } else {
+            int f = 0;
+            for (int i = 0; i < n_hi; i++) if (seen_hi[i] == pkt) { f = 1; break; }
+            if (!f) { seen_hi[n_hi++] = pkt; is_new = 1; }
+        }
+        if (is_new) {
+            n++;
             fprintf(stderr, "[sys_rsx] context_attribute packet 0x%03X accepted "
                             "(not emulated) a3=0x%llX a4=0x%llX a5=0x%llX\n",
                     pkt, (unsigned long long)a3, (unsigned long long)a4,

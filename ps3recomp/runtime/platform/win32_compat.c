@@ -64,6 +64,162 @@
 #  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
 #endif
 
+#if defined(__linux__)
+#  include <linux/futex.h>
+#  if defined(__x86_64__)
+#    include <cpuid.h>
+#    include <x86intrin.h>
+#  endif
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Fast monotonic clock (Linux x86-64)
+ *
+ * When Linux falls back to HPET/acpi_pm (~1200 ns per clock_gettime), use
+ * RDTSCP with one-shot same-CPU calibration and per-CPU CLOCK_MONOTONIC
+ * anchors (eliminates BIOS cross-core TSC skew across cores). When the kernel
+ * clocksource is already "tsc", vDSO clock_gettime is used directly.
+ * -----------------------------------------------------------------------*/
+#if defined(__linux__) && defined(__x86_64__)
+typedef struct ps3_w32_cpu_anchor {
+    int32_t  inited;
+    uint32_t pad;
+    uint64_t tsc0;
+    uint64_t mono0_ns;
+    uint8_t  pad_line[40];
+} ps3_w32_cpu_anchor;
+
+#define PS3_W32_CPU_ANCHOR_MAX 256u
+static __attribute__((aligned(64))) ps3_w32_cpu_anchor s_w32_cpu_anchors[PS3_W32_CPU_ANCHOR_MAX];
+static int             s_w32_tsc_mode   = 0;   /* 0 = uninit, 1 = active, -1 = fallback */
+static uint64_t        s_w32_tsc_ns_q32 = 0;   /* (1e9 << 32) / tsc_hz */
+static pthread_once_t  s_w32_tsc_once   = PTHREAD_ONCE_INIT;
+static pthread_mutex_t s_w32_anchor_lk  = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local unsigned long long t_w32_last_mono_ns = 0;
+
+static int w32_clocksource_is_tsc(void)
+{
+    FILE* f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r");
+    if (!f) return 0;
+    char buf[32] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    return (n >= 3 && buf[0] == 't' && buf[1] == 's' && buf[2] == 'c' &&
+            (buf[3] == '\n' || buf[3] == '\0' || buf[3] == ' '));
+}
+
+static void w32_tsc_calibrate(void)
+{
+    if (w32_clocksource_is_tsc()) {
+        __atomic_store_n(&s_w32_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0x80000000u, &eax, &ebx, &ecx, &edx) || eax < 0x80000007u) {
+        __atomic_store_n(&s_w32_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    /* Require Invariant TSC (leaf 0x80000007 EDX:8) and RDTSCP (0x80000001 EDX:27). */
+    if (!__get_cpuid(0x80000007u, &eax, &ebx, &ecx, &edx) || !(edx & (1u << 8))) {
+        __atomic_store_n(&s_w32_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) || !(edx & (1u << 27))) {
+        __atomic_store_n(&s_w32_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+
+    int ok = 0;
+    double tsc_hz = 0.0;
+    for (int attempt = 0; attempt < 8 && !ok; attempt++) {
+        struct timespec m0, m1, req;
+        unsigned int aux0 = 0, aux1 = 0;
+        clock_gettime(CLOCK_MONOTONIC, &m0);
+        unsigned long long c0 = __rdtscp(&aux0);
+        req.tv_sec = 0;
+        req.tv_nsec = 3000000L;   /* 3 ms one-shot calibration */
+        nanosleep(&req, NULL);
+        unsigned long long c1 = __rdtscp(&aux1);
+        clock_gettime(CLOCK_MONOTONIC, &m1);
+        if ((aux0 & 0xFFu) != (aux1 & 0xFFu) || c1 <= c0) continue;
+        uint64_t dt_ns = (uint64_t)(m1.tv_sec - m0.tv_sec) * 1000000000ull
+                       + (uint64_t)(m1.tv_nsec - m0.tv_nsec);
+        if (dt_ns < 1000000ull) continue;
+        double hz = (double)(c1 - c0) * 1e9 / (double)dt_ns;
+        if (hz >= 500000000.0 && hz <= 10000000000.0) {
+            tsc_hz = hz;
+            ok = 1;
+        }
+    }
+    if (!ok) {
+        __atomic_store_n(&s_w32_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    s_w32_tsc_ns_q32 = (uint64_t)(1000000000.0 * 4294967296.0 / tsc_hz + 0.5);
+    __atomic_store_n(&s_w32_tsc_mode, 1, __ATOMIC_RELEASE);
+}
+
+static const ps3_w32_cpu_anchor* w32_anchor_init_cpu(unsigned int cpu_slot, uint64_t* out_tsc)
+{
+    ps3_w32_cpu_anchor* a = &s_w32_cpu_anchors[cpu_slot];
+    pthread_mutex_lock(&s_w32_anchor_lk);
+    if (!__atomic_load_n(&a->inited, __ATOMIC_RELAXED)) {
+        struct timespec m;
+        unsigned int aux0 = 0, aux1 = 0;
+        unsigned long long c = 0;
+        for (int tries = 0; tries < 16; tries++) {
+            c = __rdtscp(&aux0);
+            clock_gettime(CLOCK_MONOTONIC, &m);
+            (void)__rdtscp(&aux1);
+            if ((aux0 & (PS3_W32_CPU_ANCHOR_MAX - 1u)) == cpu_slot &&
+                (aux1 & (PS3_W32_CPU_ANCHOR_MAX - 1u)) == cpu_slot)
+                break;
+        }
+        unsigned int actual = aux0 & (PS3_W32_CPU_ANCHOR_MAX - 1u);
+        ps3_w32_cpu_anchor* target = &s_w32_cpu_anchors[actual];
+        if (!__atomic_load_n(&target->inited, __ATOMIC_RELAXED)) {
+            target->tsc0     = (uint64_t)c;
+            target->mono0_ns = (uint64_t)m.tv_sec * 1000000000ull + (uint64_t)m.tv_nsec;
+            __atomic_store_n(&target->inited, 1, __ATOMIC_RELEASE);
+        }
+        a = target;
+        *out_tsc = (uint64_t)c;
+    } else {
+        unsigned int aux = 0;
+        *out_tsc = (uint64_t)__rdtscp(&aux);
+    }
+    pthread_mutex_unlock(&s_w32_anchor_lk);
+    return a;
+}
+
+unsigned long long ps3_mono_ns_fast(void)
+{
+    int mode = __atomic_load_n(&s_w32_tsc_mode, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(mode == 0, 0)) {
+        pthread_once(&s_w32_tsc_once, w32_tsc_calibrate);
+        mode = __atomic_load_n(&s_w32_tsc_mode, __ATOMIC_ACQUIRE);
+    }
+    if (__builtin_expect(mode > 0, 1)) {
+        unsigned int aux = 0;
+        uint64_t now_tsc = (uint64_t)__rdtscp(&aux);
+        unsigned int cpu = aux & (PS3_W32_CPU_ANCHOR_MAX - 1u);
+        const ps3_w32_cpu_anchor* a = &s_w32_cpu_anchors[cpu];
+        if (__builtin_expect(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE), 0))
+            a = w32_anchor_init_cpu(cpu, &now_tsc);
+        uint64_t dt = (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0ull;
+        unsigned long long ns = (unsigned long long)a->mono0_ns
+                              + (unsigned long long)(((__uint128_t)dt * s_w32_tsc_ns_q32) >> 32);
+        unsigned long long last = t_w32_last_mono_ns;
+        if (ns < last) ns = last;
+        else t_w32_last_mono_ns = ns;
+        return ns;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+}
+#endif
+
 /* ---------------------------------------------------------------------------
  * Last error
  * -----------------------------------------------------------------------*/
@@ -173,9 +329,13 @@ static void obj_changed_locked(ps3_obj* o)
 
 static unsigned long long mono_ns(void)
 {
+#if defined(__linux__) && defined(__x86_64__)
+    return ps3_mono_ns_fast();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
+#endif
 }
 
 /* Now, in FILETIME units: 100 ns since 1601, which is what GetThreadTimes
@@ -481,7 +641,7 @@ static void thread_finish(ps3_obj* t, DWORD code)
  * moment the thread exists. Call with s_lock held. */
 static void thread_publish_self_locked(ps3_obj* t)
 {
-    t->tid = GetCurrentThreadId();
+    __atomic_store_n(&t->tid, GetCurrentThreadId(), __ATOMIC_RELEASE);
 #if defined(__APPLE__)
     t->port = pthread_mach_thread_np(pthread_self());
 #endif
@@ -939,7 +1099,7 @@ static int resolve_thread(HANDLE h, pthread_t* pt, DWORD* tid, int* is_self, ps3
     }
     ps3_obj* t = obj_of(h);
     if (!t || t->kind != OBJ_THREAD) return 0;
-    *pt = t->pt; *tid = t->tid; *is_self = (t == t_current_thread); *obj = t;
+    *pt = t->pt; *tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE); *is_self = (t == t_current_thread); *obj = t;
     return 1;
 }
 
@@ -973,10 +1133,11 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask)
 {
     pthread_t pt; DWORD tid; int self; ps3_obj* t;
     if (!resolve_thread(h, &pt, &tid, &self, &t) || !mask) { SetLastError(ERROR_INVALID_PARAMETER); return 0; }
-    DWORD_PTR prev = t && t->affinity ? t->affinity : (DWORD_PTR)1;
+    DWORD_PTR prev = (DWORD_PTR)1;
     int started = 1;
     if (t) {
         pthread_mutex_lock(&s_lock);
+        prev = t->affinity ? t->affinity : (DWORD_PTR)1;
         t->affinity = mask;
         started = t->started;
         pthread_mutex_unlock(&s_lock);
@@ -1264,18 +1425,19 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
 {
     ps3_obj* o = obj_of(h);
     if (!o) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
-    unsigned long long deadline = deadline_from_ms(ms);
+    int is_timer = (o->kind == OBJ_TIMER);
+    unsigned long long deadline = (ms == 0 || ms == INFINITE) ? 0ull : deadline_from_ms(ms);
     DWORD result = WAIT_TIMEOUT;
 
     pthread_mutex_lock(&s_lock);
     o->refs++;                   /* the object must outlive the wait even if closed meanwhile */
     for (;;) {
-        unsigned long long now = mono_ns();
+        unsigned long long now = is_timer ? mono_ns() : 0ull;
         if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
         if (ms == 0) break;
         if (wait_until_locked(&o->cv, deadline, obj_next_due_locked(o)) == ETIMEDOUT) {
             /* One last look: the state may have changed exactly at the deadline. */
-            now = mono_ns();
+            now = is_timer ? mono_ns() : 0ull;
             if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; }
             break;
         }
@@ -1294,18 +1456,20 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
     enum { MAX_WAIT = 64 };   /* MAXIMUM_WAIT_OBJECTS */
     if (count == 0 || count > MAX_WAIT || !handles) { SetLastError(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
     ps3_obj* objs[MAX_WAIT];
+    int has_timer = 0;
     for (DWORD i = 0; i < count; i++) {
         objs[i] = obj_of(handles[i]);
         if (!objs[i]) { SetLastError(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+        if (objs[i]->kind == OBJ_TIMER) has_timer = 1;
     }
-    unsigned long long deadline = deadline_from_ms(ms);
+    unsigned long long deadline = (ms == 0 || ms == INFINITE) ? 0ull : deadline_from_ms(ms);
     DWORD result = WAIT_TIMEOUT;
 
     pthread_mutex_lock(&s_lock);
     for (DWORD i = 0; i < count; i++) objs[i]->refs++;
     s_multi_waiters++;
     for (;;) {
-        unsigned long long now = mono_ns();
+        unsigned long long now = has_timer ? mono_ns() : 0ull;
         if (wait_all) {
             DWORD ready = 0;
             for (DWORD i = 0; i < count; i++) ready += obj_signaled_locked(objs[i], now) ? 1 : 0;
@@ -1322,9 +1486,11 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
         }
         if (ms == 0) break;
         unsigned long long due = 0;
-        for (DWORD i = 0; i < count; i++) {
-            unsigned long long d = obj_next_due_locked(objs[i]);
-            if (d && (!due || d < due)) due = d;
+        if (has_timer) {
+            for (DWORD i = 0; i < count; i++) {
+                unsigned long long d = obj_next_due_locked(objs[i]);
+                if (d && (!due || d < due)) due = d;
+            }
         }
         if (wait_until_locked(&s_multi, deadline, due) == ETIMEDOUT) break;
     }
@@ -1348,33 +1514,59 @@ BOOL CloseHandle(HANDLE h)
 
 /* ---------------------------------------------------------------------------
  * WaitOnAddress / WakeByAddress
+ *
+ * Separate 64B-aligned waiter counters per bucket (low 32 = Linux futex
+ * waiters on 4B-aligned addresses, high 32 = parking-lot condvar waiters) so
+ * WakeByAddress* skips mutex/cond/syscall completely when no waiter exists,
+ * with a Dekker SEQ_CST fence/RMW preventing lost wakeups. Parking-lot
+ * buckets are 128B-aligned to eliminate Zen 2 adjacent-line false sharing.
  * -----------------------------------------------------------------------*/
 #define PL_BUCKETS 64
-static struct { pthread_mutex_t m; pthread_cond_t c; } s_pl[PL_BUCKETS];
+typedef struct {
+    __attribute__((aligned(64))) uint64_t packed;   /* lo32=futex, hi32=pl */
+    uint8_t pad[56];
+} pl_wait_slot;
+typedef struct {
+    __attribute__((aligned(128))) pthread_mutex_t m;
+    pthread_cond_t c;
+} pl_bucket_obj;
+static __attribute__((aligned(64)))  pl_wait_slot  s_pl_w[PL_BUCKETS];
+static __attribute__((aligned(128))) pl_bucket_obj s_pl[PL_BUCKETS];
 static pthread_once_t s_pl_once = PTHREAD_ONCE_INIT;
 
 static void pl_init(void)
 {
     for (int i = 0; i < PL_BUCKETS; i++) {
         pthread_mutex_init(&s_pl[i].m, NULL);
+#if defined(__linux__)
+        pthread_condattr_t a;
+        pthread_condattr_init(&a);
+        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+        pthread_cond_init(&s_pl[i].c, &a);
+        pthread_condattr_destroy(&a);
+#else
         pthread_cond_init(&s_pl[i].c, NULL);
+#endif
     }
 }
-static unsigned pl_bucket(const volatile void* a)
+static inline unsigned pl_bucket(const volatile void* a)
 {
     uintptr_t x = (uintptr_t)a;
     x ^= x >> 17; x *= 0x9E3779B1u; x ^= x >> 13;
-    return (unsigned)(x % PL_BUCKETS);
+    return (unsigned)(x & (PL_BUCKETS - 1u));
 }
-static int pl_equal(const volatile void* a, const void* cmp, size_t size)
+static inline int pl_equal(const volatile void* a, const void* cmp, size_t size)
 {
-    switch (size) {
-    case 1: return *(const volatile uint8_t*)a  == *(const uint8_t*)cmp;
-    case 2: return *(const volatile uint16_t*)a == *(const uint16_t*)cmp;
-    case 4: return *(const volatile uint32_t*)a == *(const uint32_t*)cmp;
-    case 8: return *(const volatile uint64_t*)a == *(const uint64_t*)cmp;
-    default: return memcmp((const void*)a, cmp, size) == 0;
+    if (__builtin_expect(((uintptr_t)a & (size - 1u)) == 0, 1)) {
+        switch (size) {
+        case 1: return __atomic_load_n((const volatile uint8_t*)a,  __ATOMIC_ACQUIRE) == *(const uint8_t*)cmp;
+        case 2: return __atomic_load_n((const volatile uint16_t*)a, __ATOMIC_ACQUIRE) == *(const uint16_t*)cmp;
+        case 4: return __atomic_load_n((const volatile uint32_t*)a, __ATOMIC_ACQUIRE) == *(const uint32_t*)cmp;
+        case 8: return __atomic_load_n((const volatile uint64_t*)a, __ATOMIC_ACQUIRE) == *(const uint64_t*)cmp;
+        default: break;
+        }
     }
+    return memcmp((const void*)a, cmp, size) == 0;
 }
 
 BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
@@ -1383,33 +1575,112 @@ BOOL WaitOnAddress(volatile VOID* address, PVOID compare, SIZE_T size, DWORD ms)
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    pthread_once(&s_pl_once, pl_init);
     unsigned b = pl_bucket(address);
+
+#if defined(__linux__)
+    /* Fast path: aligned 4-byte WaitOnAddress uses Linux futex directly. */
+    if (__builtin_expect(size == 4 && (((uintptr_t)address & 3u) == 0), 1)) {
+        uint32_t exp;
+        memcpy(&exp, compare, 4);
+        if (__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE) != exp)
+            return TRUE;
+        if (ms == 0) {
+            SetLastError(ERROR_TIMEOUT);
+            return FALSE;
+        }
+        unsigned long long deadline = (ms == INFINITE) ? 0ull : deadline_from_ms(ms);
+        __atomic_fetch_add(&s_pl_w[b].packed, 1ull, __ATOMIC_SEQ_CST);
+        BOOL ok = TRUE;
+        for (;;) {
+            if (__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE) != exp)
+                break;
+            struct timespec rel;
+            struct timespec* ptimeout = NULL;
+            if (deadline) {
+                unsigned long long now = mono_ns();
+                if (now >= deadline) { ok = FALSE; break; }
+                unsigned long long rem = deadline - now;
+                rel.tv_sec  = (time_t)(rem / 1000000000ull);
+                rel.tv_nsec = (long)(rem % 1000000000ull);
+                ptimeout = &rel;
+            }
+            long r = syscall(SYS_futex, (int*)(uintptr_t)address, FUTEX_WAIT_PRIVATE,
+                             (int)exp, ptimeout, NULL, 0);
+            if (r == 0 || errno == EAGAIN) {
+                /* Re-read with ACQUIRE so callers/TSan observe waker's publish. */
+                (void)__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE);
+                break;
+            }
+            if (errno == ETIMEDOUT) {
+                ok = (__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE) != exp);
+                break;
+            }
+            if (errno != EINTR) {
+                (void)__atomic_load_n((const volatile uint32_t*)address, __ATOMIC_ACQUIRE);
+                break;
+            }
+            /* EINTR: retry until deadline */
+        }
+        __atomic_fetch_sub(&s_pl_w[b].packed, 1ull, __ATOMIC_RELEASE);
+        if (!ok) SetLastError(ERROR_TIMEOUT);
+        return ok;
+    }
+#endif
+
+    pthread_once(&s_pl_once, pl_init);
     pthread_mutex_lock(&s_pl[b].m);
     BOOL ok = TRUE;
     if (pl_equal(address, compare, size)) {
-        int rc;
-        if (ms == INFINITE) rc = pthread_cond_wait(&s_pl[b].c, &s_pl[b].m);
-        else { struct timespec ts = ps3__deadline_ms(ms); rc = pthread_cond_timedwait(&s_pl[b].c, &s_pl[b].m, &ts); }
-        /* Woken (by a wake on this bucket, or spuriously): report success and
-         * let the caller re-check, as the Win32 contract already demands. A
-         * timeout with the value now different is still a success. */
-        if (rc == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
+        if (ms == 0) {
+            ok = FALSE;
+        } else {
+            __atomic_fetch_add(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_SEQ_CST);
+            if (pl_equal(address, compare, size)) {
+                int rc;
+                if (ms == INFINITE) {
+                    rc = pthread_cond_wait(&s_pl[b].c, &s_pl[b].m);
+                } else {
+#if defined(__linux__)
+                    struct timespec ts = ps3__deadline_mono_ms(ms);
+#else
+                    struct timespec ts = ps3__deadline_ms(ms);
+#endif
+                    rc = pthread_cond_timedwait(&s_pl[b].c, &s_pl[b].m, &ts);
+                }
+                if (rc == ETIMEDOUT && pl_equal(address, compare, size)) ok = FALSE;
+            }
+            __atomic_fetch_sub(&s_pl_w[b].packed, (1ull << 32), __ATOMIC_RELEASE);
+        }
     }
     pthread_mutex_unlock(&s_pl[b].m);
     if (!ok) SetLastError(ERROR_TIMEOUT);
     return ok;
 }
 
-void WakeByAddressAll(PVOID address)
+static inline void ps3__wake_addr(PVOID address, int wake_all)
 {
-    pthread_once(&s_pl_once, pl_init);
+    if (__builtin_expect(!address, 0)) return;
     unsigned b = pl_bucket(address);
-    pthread_mutex_lock(&s_pl[b].m);
-    pthread_cond_broadcast(&s_pl[b].c);
-    pthread_mutex_unlock(&s_pl[b].m);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t w = __atomic_load_n(&s_pl_w[b].packed, __ATOMIC_RELAXED);
+    if (__builtin_expect(w == 0ull, 1)) return;
+#if defined(__linux__)
+    if (((uint32_t)w != 0u) && (((uintptr_t)address & 3u) == 0))
+        syscall(SYS_futex, (int*)address, FUTEX_WAKE_PRIVATE,
+                wake_all ? INT_MAX : 1, NULL, NULL, 0);
+#else
+    (void)wake_all;
+#endif
+    if ((w >> 32) != 0ull) {
+        pthread_once(&s_pl_once, pl_init);
+        pthread_mutex_lock(&s_pl[b].m);
+        pthread_cond_broadcast(&s_pl[b].c);
+        pthread_mutex_unlock(&s_pl[b].m);
+    }
 }
-void WakeByAddressSingle(PVOID address) { WakeByAddressAll(address); }   /* see the header */
+
+void WakeByAddressAll(PVOID address)    { ps3__wake_addr(address, 1); }
+void WakeByAddressSingle(PVOID address) { ps3__wake_addr(address, 0); }
 
 /* ---------------------------------------------------------------------------
  * Virtual memory

@@ -27,17 +27,97 @@ extern uint8_t* vm_base;
  * The real SDK <cell/codec/pngdec.h> is the ABI source of truth. */
 #include "../../runtime/ppu/ppu_memory.h"
 
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+  #include <immintrin.h>
+  #define PNGDEC_AVX2  1
+  #define PNGDEC_SSSE3 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
+  #include <smmintrin.h>
+  #define PNGDEC_SSSE3 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSSE3__)
+  #include <tmmintrin.h>
+  #define PNGDEC_SSSE3 1
+#endif
+
+/* Copy RGBA pixels to ARGB (PS3 native) in a single pass. */
+static void pngdec_copy_rgba_to_argb(u8* dst, const u8* src, size_t nbytes)
+{
+    size_t i = 0;
+#if defined(PNGDEC_AVX2)
+    const __m256i shuf = _mm256_setr_epi8(
+        3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14,
+        3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
+    for (; i + 64u <= nbytes; i += 64u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + i + 32u));
+        _mm256_storeu_si256((__m256i*)(dst + i),       _mm256_shuffle_epi8(v0, shuf));
+        _mm256_storeu_si256((__m256i*)(dst + i + 32u), _mm256_shuffle_epi8(v1, shuf));
+    }
+    for (; i + 32u <= nbytes; i += 32u) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(src + i));
+        _mm256_storeu_si256((__m256i*)(dst + i), _mm256_shuffle_epi8(v, shuf));
+    }
+#elif defined(PNGDEC_SSSE3)
+    const __m128i shuf = _mm_setr_epi8(
+        3, 0, 1, 2,   7, 4, 5, 6,  11, 8, 9, 10,  15, 12, 13, 14);
+    for (; i + 32u <= nbytes; i += 32u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)(src + i));
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(src + i + 16u));
+        _mm_storeu_si128((__m128i*)(dst + i),       _mm_shuffle_epi8(v0, shuf));
+        _mm_storeu_si128((__m128i*)(dst + i + 16u), _mm_shuffle_epi8(v1, shuf));
+    }
+    for (; i + 16u <= nbytes; i += 16u) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(src + i));
+        _mm_storeu_si128((__m128i*)(dst + i), _mm_shuffle_epi8(v, shuf));
+    }
+#endif
+    for (; i + 4u <= nbytes; i += 4u) {
+        u8 r = src[i + 0], g = src[i + 1], b = src[i + 2], a = src[i + 3];
+        dst[i + 0] = a; dst[i + 1] = r; dst[i + 2] = g; dst[i + 3] = b;
+    }
+}
+
+/* In-place RGBA -> ARGB swizzle for zero-copy Blood decode. */
+static void pngdec_rgba_to_argb_inplace(u8* buf, size_t nbytes)
+{
+    pngdec_copy_rgba_to_argb(buf, buf, nbytes);
+}
+
+static inline void pngdec_write_pixels(u32 data_addr, const u8* pixels,
+                                       u32 bw, u32 bh, u32 desired_comp,
+                                       int to_argb, u64 dst_pitch)
+{
+    const u32 row_bytes = bw * desired_comp;
+    u8* dst = vm_base + data_addr;
+    if (dst_pitch <= (u64)row_bytes) {
+        const size_t total_bytes = (size_t)row_bytes * (size_t)bh;
+        if (to_argb)
+            pngdec_copy_rgba_to_argb(dst, pixels, total_bytes);
+        else
+            memcpy(dst, pixels, total_bytes);
+        return;
+    }
+    if (to_argb) {
+        for (u32 y = 0; y < bh; y++)
+            pngdec_copy_rgba_to_argb(dst + (u64)y * dst_pitch,
+                                     pixels + (u64)y * row_bytes, row_bytes);
+    } else {
+        for (u32 y = 0; y < bh; y++)
+            memcpy(dst + (u64)y * dst_pitch,
+                   pixels + (u64)y * row_bytes, row_bytes);
+    }
+}
+
 /* Read a NUL-terminated guest string into a host buffer. */
 static void vm_read_str(u32 addr, char* dst, size_t cap)
 {
-    size_t i = 0;
-    if (!addr) { if (cap) dst[0] = 0; return; }
-    for (; i < cap - 1; i++) {
-        char c = (char)vm_read8(addr + (u32)i);
-        dst[i] = c;
-        if (!c) return;
-    }
-    dst[i] = 0;
+    if (!cap) return;
+    if (!addr) { dst[0] = 0; return; }
+    const char* src = (const char*)(vm_base + addr);
+    const void* nul = memchr(src, '\0', cap - 1);
+    size_t n = nul ? (size_t)((const char*)nul - src) : (cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -271,17 +351,34 @@ s32 cellPngDecOpen(CellPngDecMainHandle mainHandle,
     return CELL_PNGDEC_ERROR_BUSY;
 }
 
+static void pngdec_write_be32_words(u32 addr, const u32* words, u32 nwords)
+{
+    u8 be_buf[36]; /* max 9 words */
+    const size_t nbytes = (size_t)nwords * 4u;
+    if (PPU_MEM_UNLIKELY(g_ww_hi && addr < g_ww_hi && (u64)addr + nbytes > g_ww_lo)) {
+        for (u32 i = 0; i < nwords; i++)
+            PS3_WW_CHECK(addr + i * 4u, words[i], 4);
+    }
+    for (u32 i = 0; i < nwords; i++) {
+        u32 w = ps3_bswap32(words[i]);
+        memcpy(be_buf + (size_t)i * 4u, &w, 4);
+    }
+    vm_memcpy_to(addr, be_buf, nbytes);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        for (u32 i = 0; i < nwords; i++)
+            ppu_resv_break_store(addr + i * 4u);
+    }
+}
+
 /* CellPngDecInfo guest layout (7 x u32): imageWidth, imageHeight,
  * numComponents, colorSpace, bitDepth, interlaceMethod, chunkInformation. */
 static void pngdec_write_info(u32 addr, const CellPngDecInfo* in)
 {
-    vm_write32(addr + 0,  in->imageWidth);
-    vm_write32(addr + 4,  in->imageHeight);
-    vm_write32(addr + 8,  in->numComponents);
-    vm_write32(addr + 12, in->colorSpace);
-    vm_write32(addr + 16, in->bitDepth);
-    vm_write32(addr + 20, in->interlaceMethod);
-    vm_write32(addr + 24, in->chunkInformation);
+    const u32 words[7] = {
+        in->imageWidth, in->imageHeight, in->numComponents, in->colorSpace,
+        in->bitDepth, in->interlaceMethod, in->chunkInformation
+    };
+    pngdec_write_be32_words(addr, words, 7);
 }
 
 s32 cellPngDecReadHeader(CellPngDecMainHandle mainHandle,
@@ -417,13 +514,15 @@ s32 cellPngDecSetParameter(CellPngDecMainHandle mainHandle,
     if (!sub->header_read)
         return CELL_PNGDEC_ERROR_SEQ;
 
-    sub->in_param.commandPtr        = vm_read32(inParam_addr + 0);
-    sub->in_param.outputMode        = vm_read32(inParam_addr + 4);
-    sub->in_param.outputColorSpace  = vm_read32(inParam_addr + 8);
-    sub->in_param.outputBitDepth    = vm_read32(inParam_addr + 12);
-    sub->in_param.outputPackFlag    = vm_read32(inParam_addr + 16);
-    sub->in_param.outputAlphaSelect = vm_read32(inParam_addr + 20);
-    sub->in_param.outputColorAlpha  = vm_read32(inParam_addr + 24);
+    u32 raw_in[7];
+    vm_memcpy_from(raw_in, inParam_addr, sizeof(raw_in));
+    sub->in_param.commandPtr        = ps3_bswap32(raw_in[0]);
+    sub->in_param.outputMode        = ps3_bswap32(raw_in[1]);
+    sub->in_param.outputColorSpace  = ps3_bswap32(raw_in[2]);
+    sub->in_param.outputBitDepth    = ps3_bswap32(raw_in[3]);
+    sub->in_param.outputPackFlag    = ps3_bswap32(raw_in[4]);
+    sub->in_param.outputAlphaSelect = ps3_bswap32(raw_in[5]);
+    sub->in_param.outputColorAlpha  = ps3_bswap32(raw_in[6]);
     sub->param_set = 1;
 
     printf("[cellPngDec] SetParameter(sub=%u, outputColorSpace=%u)\n",
@@ -441,14 +540,35 @@ s32 cellPngDecSetParameter(CellPngDecMainHandle mainHandle,
     }
 
     u64 widthByte = (u64)(sub->info.imageWidth * out_comp);
-    vm_write64(outParam_addr + 0,  widthByte);                 /* outputWidthByte */
-    vm_write32(outParam_addr + 8,  sub->info.imageWidth);      /* outputWidth */
-    vm_write32(outParam_addr + 12, sub->info.imageHeight);     /* outputHeight */
-    vm_write32(outParam_addr + 16, out_comp);                  /* outputComponents */
-    vm_write32(outParam_addr + 20, 8);                         /* outputBitDepth */
-    vm_write32(outParam_addr + 24, 0);                         /* outputMode (top-to-bottom) */
-    vm_write32(outParam_addr + 28, out_cs);                    /* outputColorSpace */
-    vm_write32(outParam_addr + 32, (u32)(widthByte * sub->info.imageHeight)); /* useMemorySpace */
+    {
+        u64 be_wb = ps3_bswap64(widthByte);
+        u32 out_words[7] = {
+            sub->info.imageWidth,                      /* +8  outputWidth */
+            sub->info.imageHeight,                     /* +12 outputHeight */
+            out_comp,                                  /* +16 outputComponents */
+            8u,                                        /* +20 outputBitDepth */
+            0u,                                        /* +24 outputMode (top-to-bottom) */
+            out_cs,                                    /* +28 outputColorSpace */
+            (u32)(widthByte * sub->info.imageHeight)   /* +32 useMemorySpace */
+        };
+        u8 be_out[36];
+        memcpy(be_out, &be_wb, 8);
+        for (u32 i = 0; i < 7; i++) {
+            u32 w = ps3_bswap32(out_words[i]);
+            memcpy(be_out + 8 + (size_t)i * 4u, &w, 4);
+        }
+        if (PPU_MEM_UNLIKELY(g_ww_hi && outParam_addr < g_ww_hi && (u64)outParam_addr + 36u > g_ww_lo)) {
+            PS3_WW_CHECK(outParam_addr + 0, widthByte, 8);
+            for (u32 i = 0; i < 7; i++)
+                PS3_WW_CHECK(outParam_addr + 8 + i * 4u, out_words[i], 4);
+        }
+        vm_memcpy_to(outParam_addr, be_out, sizeof(be_out));
+        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+            ppu_resv_break_store(outParam_addr + 0);
+            for (u32 i = 0; i < 7; i++)
+                ppu_resv_break_store(outParam_addr + 8 + i * 4u);
+        }
+    }
 
     return CELL_OK;
 }
@@ -458,10 +578,8 @@ s32 cellPngDecSetParameter(CellPngDecMainHandle mainHandle,
 static void pngdec_write_outinfo(u32 addr, u32 status)
 {
     if (!addr) return;
-    vm_write32(addr + 0,  0);       /* chunkInformation */
-    vm_write32(addr + 4,  0);       /* numText */
-    vm_write32(addr + 8,  0);       /* numUnknownChunk */
-    vm_write32(addr + 12, status);  /* status */
+    const u32 words[4] = { 0u, 0u, 0u, status };
+    pngdec_write_be32_words(addr, words, 4);
 }
 
 s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
@@ -481,6 +599,9 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
     if (!sub->header_read || !sub->param_set)
         return CELL_PNGDEC_ERROR_SEQ;
 
+    const u64 dst_pitch = dataCtrlParam_addr ? vm_read64(dataCtrlParam_addr + 0) : 0;
+    const int to_argb = (sub->in_param.outputColorSpace == CELL_PNGDEC_COLOR_SPACE_ARGB);
+
     /* Native Blood v5 PNG decoder (ps3_hle_codec, Module #16, zero shims) */
     if (blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) && sub->info.imageWidth > 0 && sub->info.imageHeight > 0) {
         u32 desired_comp;
@@ -491,33 +612,41 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
             case CELL_PNGDEC_COLOR_SPACE_ARGB:      desired_comp = 4; break;
             default:                                 desired_comp = 4; break;
         }
-        u64 total_cap = (u64)sub->info.imageWidth * (u64)sub->info.imageHeight * (u64)desired_comp;
+        const u64 expected_row = (u64)sub->info.imageWidth * (u64)desired_comp;
+        u64 total_cap = expected_row * (u64)sub->info.imageHeight;
         if (total_cap > 0 && total_cap <= (64ULL * 1024ULL * 1024ULL)) {
-            u8* pixels = (u8*)malloc((size_t)total_cap);
-            if (pixels) {
+            u8* data_host = vm_base + data_addr;
+            const int src_disjoint = sub->src_allocated ||
+                                     (data_host + total_cap <= sub->src_data) ||
+                                     (sub->src_data + sub->src_size <= data_host);
+            if (dst_pitch <= expected_row && src_disjoint) {
+                /* Zero-copy direct decode into guest buffer (avoids malloc/mmap + memcpy). */
                 u32 bw = 0, bh = 0;
                 if (blood_hybrid_png_decode_rgba(sub->src_data, sub->src_size, desired_comp,
-                                                 pixels, (u32)total_cap, &bw, &bh)) {
-                    u32 row_bytes = bw * desired_comp;
-                    if (sub->in_param.outputColorSpace == CELL_PNGDEC_COLOR_SPACE_ARGB && desired_comp == 4) {
-                        u32 total_bytes = row_bytes * bh;
-                        for (u32 i = 0; i < total_bytes; i += 4) {
-                            u8 r = pixels[i+0], g = pixels[i+1], b = pixels[i+2], a = pixels[i+3];
-                            pixels[i+0] = a; pixels[i+1] = r; pixels[i+2] = g; pixels[i+3] = b;
-                        }
-                    }
-                    u64 dst_pitch = dataCtrlParam_addr ? vm_read64(dataCtrlParam_addr + 0) : 0;
-                    if (dst_pitch < row_bytes) dst_pitch = row_bytes;
-                    for (u32 y = 0; y < bh; y++)
-                        memcpy(vm_base + data_addr + (u64)y * dst_pitch,
-                               pixels + (u64)y * row_bytes, row_bytes);
-                    free(pixels);
+                                                 data_host, (u32)total_cap, &bw, &bh)) {
+                    if (to_argb && desired_comp == 4)
+                        pngdec_rgba_to_argb_inplace(data_host, (size_t)bw * (size_t)bh * 4u);
                     printf("[cellPngDec]   decoded %ux%u -> guest 0x%08X (Native Blood)\n", bw, bh, data_addr);
                     pngdec_write_outinfo(dataOutInfo_addr, CELL_PNGDEC_DEC_STATUS_FINISH);
                     return CELL_OK;
                 }
-                free(pixels);
                 blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "png_decode");
+            } else {
+                u8* pixels = (u8*)malloc((size_t)total_cap);
+                if (pixels) {
+                    u32 bw = 0, bh = 0;
+                    if (blood_hybrid_png_decode_rgba(sub->src_data, sub->src_size, desired_comp,
+                                                     pixels, (u32)total_cap, &bw, &bh)) {
+                        pngdec_write_pixels(data_addr, pixels, bw, bh, desired_comp,
+                                            to_argb && desired_comp == 4, dst_pitch);
+                        free(pixels);
+                        printf("[cellPngDec]   decoded %ux%u -> guest 0x%08X (Native Blood)\n", bw, bh, data_addr);
+                        pngdec_write_outinfo(dataOutInfo_addr, CELL_PNGDEC_DEC_STATUS_FINISH);
+                        return CELL_OK;
+                    }
+                    free(pixels);
+                    blood_hybrid_note_fallback(BLOOD_MOD_HLE_CODEC, "png_decode");
+                }
             }
         }
     }
@@ -544,28 +673,15 @@ s32 cellPngDecDecodeData(CellPngDecMainHandle mainHandle,
         }
 
         u32 row_bytes = (u32)w * (u32)desired_comp;
+        u64 eff_pitch = (dst_pitch < row_bytes) ? row_bytes : dst_pitch;
 
-        /* ARGB output: stb gives RGBA; swizzle to the PS3-native ARGB order. */
-        if (sub->in_param.outputColorSpace == CELL_PNGDEC_COLOR_SPACE_ARGB && desired_comp == 4) {
-            u32 total_bytes = row_bytes * (u32)h;
-            for (u32 i = 0; i < total_bytes; i += 4) {
-                u8 r = pixels[i+0], g = pixels[i+1], b = pixels[i+2], a = pixels[i+3];
-                pixels[i+0] = a; pixels[i+1] = r; pixels[i+2] = g; pixels[i+3] = b;
-            }
-        }
-
-        /* Destination is a GUEST buffer at data_addr; the guest supplies the row
-         * pitch in dataCtrlParam.outputBytesPerLine (u64 @0). Copy row-by-row so
-         * a padded/tiled pitch is honoured. Pixel bytes are endian-neutral. */
-        u64 dst_pitch = dataCtrlParam_addr ? vm_read64(dataCtrlParam_addr + 0) : 0;
-        if (dst_pitch < row_bytes) dst_pitch = row_bytes;
-        for (u32 y = 0; y < (u32)h; y++)
-            memcpy(vm_base + data_addr + (u64)y * dst_pitch,
-                   pixels + (u64)y * row_bytes, row_bytes);
+        /* Single-pass fused RGBA->ARGB swizzle + row copy into guest buffer. */
+        pngdec_write_pixels(data_addr, pixels, (u32)w, (u32)h, (u32)desired_comp,
+                            to_argb && desired_comp == 4, eff_pitch);
         stbi_image_free(pixels);
 
         printf("[cellPngDec]   decoded %ux%u -> guest 0x%08X (pitch %llu, row %u)\n",
-               (u32)w, (u32)h, data_addr, (unsigned long long)dst_pitch, row_bytes);
+               (u32)w, (u32)h, data_addr, (unsigned long long)eff_pitch, row_bytes);
 
         pngdec_write_outinfo(dataOutInfo_addr, CELL_PNGDEC_DEC_STATUS_FINISH);
         return CELL_OK;

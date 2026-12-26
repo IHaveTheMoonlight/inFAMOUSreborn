@@ -47,13 +47,14 @@ priv fn ensure_trailing_slash(p: str) -> str {
     let raw: [u8] = p
     let n = raw.len()
     if n == 0u64 { return "/" }
-    if !has_backslash(raw) && raw[n - 1u64] == 47u8 {
+    let dirty = has_backslash(raw)
+    if !dirty && raw[n - 1u64] == 47u8 {
         return p.clone()
     }
     let last = raw[n - 1u64]
     let need_slash = last != 47u8 && last != 92u8
     let out = std.bytes.Bytes.with_capacity(n + (if need_slash { 1u64 } else { 0u64 }))
-    if has_backslash(raw) {
+    if dirty {
         for i in 0u64..n {
             out.push_byte(norm_slash_byte(raw[i]))
         }
@@ -178,19 +179,35 @@ priv fn is_clean_lower_ps3_key(raw: [u8]) -> bool {
     true
 }
 
-// Push normalized relative path bytes directly into `out`, avoiding any intermediate Vec<str>.
-priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase: bool) {
+// Push normalized relative path bytes directly into `out`, avoiding any intermediate heap Vec.
+// Returns true if at least one byte was appended to `out`.
+priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase: bool, lead_sep: bool) -> bool {
     let n = raw.len()
     if n == 0u64 {
-        return
+        return false
     }
-    // Fast path: already clean relative path, single bulk copy if case unchanged.
-    if !lowercase && is_clean_rel_bytes(raw) {
-        out.push_bytes(raw)
-        return
+    // Fast path: structurally clean relative path (single pass, zero stack/heap segment tracking).
+    if is_clean_rel_bytes(raw) {
+        if lead_sep {
+            out.push_byte(47u8)
+        }
+        if lowercase {
+            for k in 0u64..n {
+                out.push_byte(ascii_lower_byte(raw[k]))
+            }
+        } else {
+            out.push_bytes(raw)
+        }
+        return true
     }
-    // Store (start, end) byte-range pairs in a flat Vec<u64> (zero Vec<str> allocations).
-    let ranges: Vec<u64> = []
+    // Single-pass normalization with fixed 64-deep stack segment tracking (zero heap alloc for depth <= 64).
+    // Avoids extra pre-scan for ".." when called directly after clean-path checks.
+    let starts: [u64; 64] = [0u64; 64]
+    let ends: [u64; 64] = [0u64; 64]
+    let depth: u64 = 0u64
+    let spill_starts: Vec<u64> = []
+    let spill_ends: Vec<u64> = []
+    let spilled = false
     let i: u64 = 0u64
     while i < n {
         while i < n && is_slash_byte(raw[i]) {
@@ -208,22 +225,37 @@ priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase
             continue
         }
         if slen == 2u64 && raw[start] == 46u8 && raw[start + 1u64] == 46u8 {
-            if ranges.len() >= 2u64 {
-                let _ = try ranges.pop()
-                let _ = try ranges.pop()
+            if spilled && spill_starts.len() > 0u64 {
+                let _ = try spill_starts.pop()
+                let _ = try spill_ends.pop()
+            } else if depth > 0u64 {
+                depth = depth - 1u64
             }
             continue
         }
-        ranges.push(start)
-        ranges.push(i)
+        if depth < 64u64 && !spilled {
+            starts[depth] = start
+            ends[depth] = i
+            depth = depth + 1u64
+        } else {
+            spilled = true
+            spill_starts.push(start)
+            spill_ends.push(i)
+        }
     }
-    let idx: u64 = 0u64
-    while idx < ranges.len() {
+    let total = depth + spill_starts.len()
+    if total == 0u64 {
+        return false
+    }
+    if lead_sep {
+        out.push_byte(47u8)
+    }
+    for idx in 0u64..depth {
         if idx > 0u64 {
             out.push_byte(47u8)
         }
-        let s = ranges[idx]
-        let e = ranges[idx + 1u64]
+        let s = starts[idx]
+        let e = ends[idx]
         if lowercase {
             for k in s..e {
                 out.push_byte(ascii_lower_byte(raw[k]))
@@ -231,8 +263,22 @@ priv fn push_normalized_rel_bytes(mut out: std.bytes.Bytes, raw: [u8], lowercase
         } else {
             out.push_bytes(raw[s..e])
         }
-        idx = idx + 2u64
     }
+    for si in 0u64..spill_starts.len() {
+        if depth > 0u64 || si > 0u64 {
+            out.push_byte(47u8)
+        }
+        let s = spill_starts[si]
+        let e = spill_ends[si]
+        if lowercase {
+            for k in s..e {
+                out.push_byte(ascii_lower_byte(raw[k]))
+            }
+        } else {
+            out.push_bytes(raw[s..e])
+        }
+    }
+    true
 }
 
 priv fn split_segments(p: str) -> Vec<str> {
@@ -262,7 +308,7 @@ priv fn normalize_rel_path(rel: str) -> str {
         return rel.clone()
     }
     let out = std.bytes.Bytes.with_capacity(raw.len())
-    push_normalized_rel_bytes(mut out, raw, false)
+    let _ = push_normalized_rel_bytes(mut out, raw, false, false)
     out.into_str_lossy()
 }
 
@@ -273,8 +319,18 @@ priv fn normalize_ps3_key(ps3_path: str) -> str {
     }
     let out = std.bytes.Bytes.with_capacity(1u64 + raw.len())
     out.push_byte(47u8)
-    push_normalized_rel_bytes(mut out, raw, true)
+    let _ = push_normalized_rel_bytes(mut out, raw, true, false)
     out.into_str_lossy()
+}
+
+priv fn push_slash_norm_slice(mut out: std.bytes.Bytes, s: [u8]) {
+    if !has_backslash(s) {
+        out.push_bytes(s)
+        return
+    }
+    for i in 0u64..s.len() {
+        out.push_byte(norm_slash_byte(s[i]))
+    }
 }
 
 priv fn join_host_path_bytes(base: str, rel_raw: [u8]) -> str {
@@ -285,10 +341,9 @@ priv fn join_host_path_bytes(base: str, rel_raw: [u8]) -> str {
     }
     let b_slice = b_raw[0u64..b_end]
     let b_is_root = b_end == 1u64 && b_slice[0] == 47u8
-    let b_dirty = has_backslash(b_slice)
 
     if rel_raw.len() == 0u64 {
-        if !b_dirty {
+        if !has_backslash(b_slice) {
             if b_end == b_raw.len() {
                 return base.clone()
             }
@@ -301,29 +356,49 @@ priv fn join_host_path_bytes(base: str, rel_raw: [u8]) -> str {
         return out.into_str_lossy()
     }
 
-    let r_clean = is_clean_rel_bytes(rel_raw)
     let out = std.bytes.Bytes.with_capacity(b_end + 1u64 + rel_raw.len())
     if b_is_root {
         out.push_byte(47u8)
-    } else if b_dirty {
-        for i in 0u64..b_end {
-            out.push_byte(norm_slash_byte(b_slice[i]))
+        let _ = push_normalized_rel_bytes(mut out, rel_raw, false, false)
+    } else {
+        push_slash_norm_slice(mut out, b_slice)
+        let _ = push_normalized_rel_bytes(mut out, rel_raw, false, true)
+    }
+    out.into_str_lossy()
+}
+
+// Single-allocation join for relative mounts: root + host_rel + normalized(rem).
+priv fn join_three_host_path_bytes(root: str, host_rel: str, rem_raw: [u8]) -> str {
+    let r_raw: [u8] = root
+    let r_end = r_raw.len()
+    while r_end > 1u64 && is_slash_byte(r_raw[r_end - 1u64]) {
+        r_end = r_end - 1u64
+    }
+    let r_slice = r_raw[0u64..r_end]
+    let r_is_root = r_end == 1u64 && r_slice[0] == 47u8
+    let m_raw: [u8] = host_rel
+
+    let out = std.bytes.Bytes.with_capacity(r_end + 2u64 + m_raw.len() + rem_raw.len())
+    let wrote_base = false
+    if r_is_root {
+        out.push_byte(47u8)
+        wrote_base = push_normalized_rel_bytes(mut out, m_raw, false, false)
+        let _ = push_normalized_rel_bytes(mut out, rem_raw, false, wrote_base)
+    } else {
+        push_slash_norm_slice(mut out, r_slice)
+        // Wave 36: mount host paths are usually clean relative paths with a
+        // trailing slash; trim it and take the zero-scan fast append path.
+        let m_end = m_raw.len()
+        while m_end > 0u64 && m_raw[m_end - 1u64] == 47u8 {
+            m_end = m_end - 1u64
         }
-        out.push_byte(47u8)
-    } else {
-        out.push_bytes(b_slice)
-        out.push_byte(47u8)
-    }
-    let base_mark = out.len()
-    if r_clean {
-        out.push_bytes(rel_raw)
-    } else {
-        push_normalized_rel_bytes(mut out, rel_raw, false)
-    }
-    // If normalized remainder ended up empty (e.g. "." or "../../"), trim the trailing '/' we added.
-    if out.len() == base_mark && !b_is_root {
-        let len_no_slash = base_mark - 1u64
-        return std.text.from_utf8_lossy(out.view_of()[0u64..len_no_slash])
+        if m_end > 0u64 && m_end == m_raw.len() - 1u64 && is_clean_rel_bytes(m_raw[0u64..m_end]) {
+            out.push_byte(47u8)
+            out.push_bytes(m_raw[0u64..m_end])
+        } else {
+            let _ = push_normalized_rel_bytes(mut out, m_raw, false, true)
+        }
+        let _ = push_normalized_rel_bytes(mut out, rem_raw, false, true)
     }
     out.into_str_lossy()
 }
@@ -479,11 +554,27 @@ priv fn mount_prefix_matches(ps3_raw: [u8], has_leading_slash: bool, pref_raw: [
         }
         start_k = 1u64
     }
-    for k in start_k..plen {
+    // Wave 36: exact-byte fast path for canonical lowercase paths, falling
+    // back to case/slash folding only from the first differing byte.
+    let k = start_k
+    while k < plen {
         let b = if has_leading_slash { ps3_raw[k] } else { ps3_raw[k - 1u64] }
+        if b == pref_raw[k] {
+            k = k + 1u64
+            continue
+        }
         if ascii_lower_byte(norm_slash_byte(b)) != ascii_lower_byte(pref_raw[k]) {
             return false
         }
+        k = k + 1u64
+        while k < plen {
+            let b2 = if has_leading_slash { ps3_raw[k] } else { ps3_raw[k - 1u64] }
+            if ascii_lower_byte(norm_slash_byte(b2)) != ascii_lower_byte(pref_raw[k]) {
+                return false
+            }
+            k = k + 1u64
+        }
+        return true
     }
     true
 }
@@ -534,12 +625,11 @@ pub fn VfsManager.translate_path(vfs: VfsManager, ps3_path: str) -> Option<str> 
     let m = vfs.mounts[best.to_u64()]
     let rel_start = if has_leading_slash { best_len } else { if best_len > 0u64 { best_len - 1u64 } else { 0u64 } }
     let rel_slice = if rel_start < rlen { raw[rel_start..rlen] } else { raw[0u64..0u64] }
-    let mount_base = if is_absolute_host_path(m.host_path) {
-        m.host_path.clone()
+    if is_absolute_host_path(m.host_path) {
+        .Some(join_host_path_bytes(m.host_path, rel_slice))
     } else {
-        join_host_path(vfs.root_path, m.host_path)
+        .Some(join_three_host_path_bytes(vfs.root_path, m.host_path, rel_slice))
     }
-    .Some(join_host_path_bytes(mount_base, rel_slice))
 }
 
 // Walk each path segment against std.sys.Fs.list() for Linux case-insensitive matching.
@@ -604,8 +694,7 @@ pub fn VfsManager.resolve_host_path(vfs: VfsManager, ps3_path: str) -> Option<st
     // Fallback: if path contains "/PS3_GAME/", also try stripping "/PS3_GAME"
     // or vice-versa when a title directory is mounted directly at USRDIR's parent.
     if vfs.enable_ps3_game_fallback {
-        let lower = ascii_to_lower(mapped)
-        if str_contains(lower, "/ps3_game/") {
+        if str_contains_ci(mapped, "/ps3_game/") {
             let stripped = strip_segment(mapped, "PS3_GAME")
             let alt = if vfs.case_insensitive {
                 resolve_case_insensitive_path(stripped)
@@ -703,7 +792,7 @@ pub fn VfsManager.overlay_exists(vfs: VfsManager, ps3_path: str) -> bool {
 
 pub fn VfsManager.overlay_list_dir(vfs: VfsManager, ps3_dir: str) -> Vec<str> {
     let dir_key = normalize_ps3_key(ps3_dir)
-    let prefix = if dir_key == "/" { "/" } else { ensure_trailing_slash(dir_key) }
+    let prefix = if dir_key == "/" { dir_key.clone() } else { ensure_trailing_slash(dir_key) }
     let plen = prefix.len()
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()

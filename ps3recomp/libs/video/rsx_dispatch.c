@@ -265,6 +265,31 @@ static void vtx_const_set(rsx_dispatch* rsx, u32 attr, u32 c, float v)
     rsx->regs[(M_VTX_ATTR_4F + attr * 0x10 + c * 4) >> 2] = w;
 }
 
+#if (defined(_M_X64) || defined(__x86_64__)) && (defined(__SSE4_1__) || defined(__SSE2__))
+#include <emmintrin.h>
+#define RSX_DSP_SSE2 1
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RSX_DSP_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RSX_DSP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RSX_DSP_LIKELY(x)   (x)
+#define RSX_DSP_UNLIKELY(x) (x)
+#endif
+
+static inline u32 rsx_dsp_bswap32(u32 v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    return _byteswap_ulong(v);
+#else
+    return ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+           ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
+#endif
+}
+
 static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
 {
     float f;
@@ -288,8 +313,19 @@ static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
         vtx_const_set(rsx, attr, 2, 0.0f); vtx_const_set(rsx, attr, 3, 1.0f);
     } else if (m >= 0x1940 && m < 0x1980) {           /* DATA4UB: normalised bytes */
         attr = (m - 0x1940) >> 2;
+#ifdef RSX_DSP_SSE2
+        /* Bit-exact IEEE 754 division across all 4 lanes simultaneously. */
+        const __m128i iv = _mm_setr_epi32(
+            (int)( arg        & 0xFFu),
+            (int)((arg >>  8) & 0xFFu),
+            (int)((arg >> 16) & 0xFFu),
+            (int)((arg >> 24) & 0xFFu));
+        const __m128 fv = _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(255.0f));
+        _mm_storeu_ps((float*)&rsx->regs[(M_VTX_ATTR_4F + attr * 0x10) >> 2], fv);
+#else
         for (u32 c = 0; c < 4; c++)
             vtx_const_set(rsx, attr, c, (float)((arg >> (8 * c)) & 0xFF) / 255.0f);
+#endif
     } else if ((m >= 0x1980 && m < 0x1A00) ||         /* DATA4S: unnormalised */
                (m >= 0x0A80 && m < 0x0B00)) {         /* DATA_SCALED4S: normalised */
         const u32 base = m >= 0x1980 ? 0x1980u : 0x0A80u;
@@ -297,6 +333,24 @@ static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
         attr = (m - base) >> 3; word = ((m - base) >> 2) & 1;
         vtx_const_set(rsx, attr, word * 2 + 0, (float)(int16_t)(arg & 0xFFFF) * k);
         vtx_const_set(rsx, attr, word * 2 + 1, (float)(int16_t)(arg >> 16) * k);
+    }
+}
+
+/* Cold RSX_CONST_LOG diagnostic: kept out of rsx_dispatch_method's hot path.
+ * s_const_log_lo == -1 means disabled, -2 means "parse env on first upload". */
+static int s_const_log_lo = -2, s_const_log_hi = 0, s_const_log_n = 0;
+static void rsx_dispatch_const_log(u32 slot, u32 word, u32 arg, u32 method, u32 load_id)
+{
+    if (s_const_log_lo == -2) {
+        const char* e = getenv("RSX_CONST_LOG");
+        s_const_log_lo = -1;
+        if (e) sscanf(e, "%d,%d", &s_const_log_lo, &s_const_log_hi);
+    }
+    if (s_const_log_lo >= 0 && (int)slot >= s_const_log_lo &&
+        (int)slot <= s_const_log_hi && s_const_log_n < 400) {
+        s_const_log_n++;
+        fprintf(stderr, "[const-load] c[%u].%c = 0x%08X (method 0x%04X id=%u)\n", slot,
+                "xyzw"[word & 3], arg, method, load_id);
     }
 }
 
@@ -309,7 +363,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
      * vp[] and constants[]: Tornado Outbreak's c[461] held two copies of a
      * "load constant 461" command header, i.e. FIFO words stored as shader
      * constants. Drop it, and say what it was. */
-    if (idx >= RSX_DSP_NUM_REGS) {
+    if (__builtin_expect(idx >= RSX_DSP_NUM_REGS, 0)) {
         static int n = 0;
         if ((n < 8 && n++ < 8))
             fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n",
@@ -318,48 +372,28 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     }
     rsx->seen[idx]++;
     rsx->regs[idx] = arg;
-    if ((method >= 0x1500 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) ||
-        (method >= 0x0A80 && method < 0x0B00))
-        vtx_const_fold(rsx, method, arg);
 
-    /* Transform program upload window: word goes to instruction slot
-     * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
-     * vec4 (hardware auto-increment, confirmed against the RPCS3 oracle). */
-    if (method >= M_VP_UPLOAD_INST && method < M_VP_UPLOAD_INST + 32 * 4) {
-        const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
-        u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
-        const u32 pos = *load * 4 + lane;
-        if (pos < RSX_DSP_VP_WORDS)
-            rsx->vp[pos] = arg;
-        if (lane == 3)
-            (*load)++;
-        return;
-    }
-
-    /* Transform constant upload window: word i of the burst writes
-     * constants[VP_UPLOAD_CONST_ID + i/4][i%4]; the load pointer does NOT
-     * advance. */
-    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) {
+    /* Transform constant upload window (hot: the bulk of submitted methods):
+     * word i of the burst writes constants[VP_UPLOAD_CONST_ID + i/4][i%4];
+     * the load pointer does NOT advance. */
+    if ((method - M_VP_UPLOAD_CONST) < 32u * 4u) {
         const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
-        const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
-        if (slot < RSX_DSP_NUM_CONSTANTS)
+        const u32 load_id = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
+        const u32 slot = load_id + (word >> 2);
+        if (RSX_DSP_LIKELY(slot < RSX_DSP_NUM_CONSTANTS))
             rsx->constants[slot][word & 3] = arg;
-        /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
-         * slot range (first 400) -- what a shader's constants really were. */
-        { static int lo = -2, hi = 0, n = 0;
-          if (lo == -2) { const char* e = getenv("RSX_CONST_LOG"); lo = -1;
-                          if (e) sscanf(e, "%d,%d", &lo, &hi); }
-          if (lo >= 0 && (int)slot >= lo && (int)slot <= hi && n < 400) { n++;
-              fprintf(stderr, "[const-load] c[%u].%c = 0x%08X (method 0x%04X id=%u)\n", slot,
-                      "xyzw"[word & 3], arg, method, rsx->regs[M_VP_UPLOAD_CONST_ID >> 2]); } }
+        if (RSX_DSP_UNLIKELY(s_const_log_lo != -1))
+            rsx_dispatch_const_log(slot, word, arg, method, load_id);
         return;
     }
 
+    /* Fast execution switch ahead of vtx_const_fold so draw/begin/end/inline
+     * methods never walk the vertex-constant folding branches. */
     switch (method) {
     case M_CLEAR_BUFFERS:
         if (rsx->sink.clear)
             rsx->sink.clear(rsx->sink.user, rsx, arg);
-        break;
+        return;
 
     case M_VERTEX_BEGIN_END:
         if (arg) {
@@ -380,57 +414,67 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
             if (rsx->sink.end)
                 rsx->sink.end(rsx->sink.user, rsx);
         }
-        break;
+        return;
 
-    /* INLINE_ARRAY: the vertex stream travels IN the pushbuffer rather than
-     * being fetched from a vertex array, so there is no (first, count) --
-     * every word between BEGIN_END(prim) and BEGIN_END(0) is vertex data.
-     * The layout is still the ordinary VTXFMT declaration: enabled
-     * attributes packed in ascending index order, one vertex every stride
-     * bytes. Store the words back in guest byte order so the consumer
-     * decodes them with the same big-endian readers a vertex array uses;
-     * the dispatcher never interprets them.
-     *
-     * A title that builds geometry this way (Guitar Hero III draws its
-     * entire 2D layer as inline QUADS) previously issued draws that arrived
-     * carrying no vertices at all: the backend saw BEGIN/END with nothing
-     * between them and counted an empty group. */
-    case M_INLINE_ARRAY:
-        if (rsx->inline_len + 4u <= RSX_DSP_INLINE_MAX_BYTES) {
-            rsx->inline_data[rsx->inline_len + 0] = (u8)(arg >> 24);
-            rsx->inline_data[rsx->inline_len + 1] = (u8)(arg >> 16);
-            rsx->inline_data[rsx->inline_len + 2] = (u8)(arg >> 8);
-            rsx->inline_data[rsx->inline_len + 3] = (u8)arg;
-            rsx->inline_len += 4;
-        } else if (rsx->inline_len) {
+    /* INLINE_ARRAY: store the words back in guest big-endian byte order. */
+    case M_INLINE_ARRAY: {
+        const u32 len = rsx->inline_len;
+        if (RSX_DSP_LIKELY(len + 4u <= RSX_DSP_INLINE_MAX_BYTES)) {
+            const u32 be = rsx_dsp_bswap32(arg);
+            memcpy(rsx->inline_data + len, &be, 4);
+            rsx->inline_len = len + 4u;
+        } else if (len) {
             /* Truncating leaves a torn final vertex; drop the whole stream
              * and count it instead of drawing something half-read. */
             rsx->inline_len = 0;
             rsx->inline_dropped++;
         }
-        break;
+        return;
+    }
 
     case M_VB_VERTEX_BATCH:
         if (rsx->sink.draw_arrays)
             rsx->sink.draw_arrays(rsx->sink.user, rsx,
                                   arg & 0xFFFFFF, (arg >> 24) + 1);
-        break;
+        return;
 
     case M_VB_INDEX_BATCH:
         if (rsx->sink.draw_index_array)
             rsx->sink.draw_index_array(rsx->sink.user, rsx,
                                        arg & 0xFFFFFF, (arg >> 24) + 1);
-        break;
+        return;
 
     case M_GCM_FLIP_HEAD_0:
     case M_GCM_FLIP_HEAD_1:
     case M_GCM_DRIVER_FLIP:
         if (rsx->sink.flip)
             rsx->sink.flip(rsx->sink.user, rsx, arg);
-        break;
+        return;
 
     default:
         break;
+    }
+
+    /* Vertex-constant folding (excludes the empty 0x1600..0x187F hole where
+     * VTXBUF_OFFSET, VTXFMT, IDXBUF, and TEX_SIZE1 live). */
+    if ((method - 0x1880u) < 0x180u || (method - 0x1500u) < 0x100u ||
+        (method - 0x1E40u) < 0x40u  || (method - 0x0A80u) < 0x80u) {
+        vtx_const_fold(rsx, method, arg);
+        return;
+    }
+
+    /* Transform program upload window: word goes to instruction slot
+     * VP_UPLOAD_FROM_ID; the load pointer advances after every completed
+     * vec4 (hardware auto-increment, confirmed against the RPCS3 oracle). */
+    if ((method - M_VP_UPLOAD_INST) < 32u * 4u) {
+        const u32 lane = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
+        u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+        const u32 pos = *load * 4 + lane;
+        if (RSX_DSP_LIKELY(pos < RSX_DSP_VP_WORDS))
+            rsx->vp[pos] = arg;
+        if (lane == 3)
+            (*load)++;
+        return;
     }
 }
 

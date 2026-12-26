@@ -234,6 +234,7 @@ pub struct CarV233State {
     pub vmodels: [u32; 64]
     pub num_vmodels: u64
     pub slot_obj: [u32; 64]
+    pub slot_inst: [u32; 64]
     pub views: [u32; 8]
     pub view_calls: [u64; 8]
     pub cam_pos: [f32; 3]
@@ -255,10 +256,7 @@ pub struct CarV233State {
 }
 
 pub fn CarV233State.from_config(cfg: GameConfig) -> CarV233State {
-    let tab = Vec.with_capacity<CarInst>(CAR_INST_TAB_SIZE)
-    for _i in 0u64..CAR_INST_TAB_SIZE {
-        tab.push(CarInst.empty())
-    }
+    let tab = Vec.filled<CarInst>(CAR_INST_TAB_SIZE, CarInst.empty())
     let dk = if cfg.car_dist_scale > 0.05f32 && cfg.car_dist_scale < 20.0f32 {
         cfg.car_dist_scale
     } else {
@@ -292,6 +290,7 @@ pub fn CarV233State.from_config(cfg: GameConfig) -> CarV233State {
         vmodels: [0u32; 64],
         num_vmodels: 0u64,
         slot_obj: [0u32; 64],
+        slot_inst: [0u32; 64],
         views: [0u32; 8],
         view_calls: [0u64; 8],
         cam_pos: [0.0f32; 3],
@@ -347,6 +346,7 @@ pub fn CarV233State.add_vmodel(mut s: CarV233State, model_ea: u32) {
     s.num_vmodels = s.num_vmodels + 1u64
 }
 
+@inline
 @overflow(wrap)
 pub fn CarV233State.find_inst(mut s: CarV233State, inst: u32, add: bool) -> Option<u64> {
     let h = ((inst * 2654435761u32) >> 19u32).to_u64() & 8191u64
@@ -377,37 +377,151 @@ priv fn view_index(mut s: CarV233State, view_ea: u32) -> u64 {
     7u64
 }
 
+@cold
+@overflow(wrap)
+priv fn car_on_slot_changed(
+    mut s: CarV233State,
+    mut vm: ps3_vm.GuestVm,
+    i: u64,
+    sl: u32,
+    obj: u32,
+    prev: u32,
+) {
+    let px = vm.read_f32(sl + SLOT_OFF_POS)
+    let py = vm.read_f32(sl + SLOT_OFF_POS + 4u32)
+    let pz = vm.read_f32(sl + SLOT_OFF_POS + 8u32)
+    if prev != 0u32 {
+        s.despawn_n = s.despawn_n + 1u64
+    }
+    s.slot_obj[i] = obj
+    s.slot_inst[i] = 0u32
+    if obj != 0u32 {
+        let cp = vm.read_u128(EA_COLE_POS)
+        s.cole_pos[0] = std.f32.from_bits(cp.w0)
+        s.cole_pos[1] = std.f32.from_bits(cp.w1)
+        s.cole_pos[2] = std.f32.from_bits(cp.w2)
+        let inst = vm.read_u32(obj + OBJ_OFF_INST)
+        if car_va(inst) {
+            let model = vm.read_u32(inst)
+            s.add_vmodel(model)
+            if s.find_inst(inst, true) is .Some(idx) {
+                if (s.tab[idx].flags & CAR_F_TRAFFIC) == 0u8 {
+                    s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
+                }
+                s.slot_inst[i] = inst
+            }
+        }
+        let dc = car_dist3(px, py, pz, s.cam_pos[0], s.cam_pos[1], s.cam_pos[2])
+        let ang = car_view_angle(s.cam_pos[0], s.cam_pos[1], s.cole_pos[0], s.cole_pos[1], px, py)
+        s.spawn_n = s.spawn_n + 1u64
+        if ang < 50.0f32 { s.spawn_front = s.spawn_front + 1u64 }
+        if dc < 6000.0f32 { s.spawn_lt60 = s.spawn_lt60 + 1u64 }
+        let bucket: u64 = if dc >= 15000.0f32 { 15u64 } else { (dc / 1000.0f32).to_u64() }
+        s.spawn_hist[bucket] = s.spawn_hist[bucket] + 1u64
+    }
+}
+
 /// Exact port of carv::traffic_tick().
+@inline(always)
 @overflow(wrap)
 pub fn CarV233State.traffic_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, ab_phase: i32) {
     let active = s.knobs_now(ab_phase)
-    if s.spawn_min_dist > 0.0f32 {
-        let d = if active { s.spawn_min_dist } else { GAME_DEFAULT_SPAWN_MIN_DIST }
-        let d2 = d * d
-        if vm.read_f32(EA_SPAWN_MIN2) != d2 {
-            vm.write_f32(EA_SPAWN_MIN2, d2)
+    if s.spawn_min_dist > 0.0f32 || s.spawn_vis_radius > 0.0f32 {
+        let sp_slot = vm.page_dir[(EA_SPAWN_MIN2 >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if s.spawn_min_dist > 0.0f32 {
+            let d = if active { s.spawn_min_dist } else { GAME_DEFAULT_SPAWN_MIN_DIST }
+            let d2 = d * d
+            let cur = if sp_slot >= 0i32 {
+                std.f32.from_bits(std.bytes.load_u32_be(vm.chunks[sp_slot.to_u64()].view_of(), (EA_SPAWN_MIN2 & ps3_vm.VM_CHUNK_MASK).to_u64()))
+            } else {
+                0.0f32
+            }
+            if cur != d2 {
+                vm.write_f32(EA_SPAWN_MIN2, d2)
+            }
         }
-    }
-    if s.spawn_vis_radius > 0.0f32 {
-        let r = if active { s.spawn_vis_radius } else { GAME_DEFAULT_SPAWN_VIS_RADIUS }
-        if vm.read_f32(EA_SPAWN_VISR) != r {
-            vm.write_f32(EA_SPAWN_VISR, r)
+        if s.spawn_vis_radius > 0.0f32 {
+            let r = if active { s.spawn_vis_radius } else { GAME_DEFAULT_SPAWN_VIS_RADIUS }
+            let cur = if sp_slot >= 0i32 {
+                std.f32.from_bits(std.bytes.load_u32_be(vm.chunks[sp_slot.to_u64()].view_of(), (EA_SPAWN_VISR & ps3_vm.VM_CHUNK_MASK).to_u64()))
+            } else {
+                0.0f32
+            }
+            if cur != r {
+                vm.write_f32(EA_SPAWN_VISR, r)
+            }
         }
     }
     let tm = vm.read_u32(EA_TRAFFIC_MANAGER_PTR)
     if !car_va(tm) { return }
+    let tm_off = (tm & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let tm_rad: f32 = 0.0f32
+    let sc: u64 = 0u64
+    let objs: u32 = 0u32
+    if tm_off <= ps3_vm.VM_CHUNK_SIZE - (TM_OFF_OBJS.to_u64() + 4u64) {
+        let tm_slot = vm.page_dir[(tm >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if tm_slot < 0i32 { return }
+        let tm_chunk = vm.chunks[tm_slot.to_u64()].view_of()
+        if s.traffic_radius > 0.0f32 {
+            tm_rad = std.f32.from_bits(std.bytes.load_u32_be(tm_chunk, tm_off + TM_OFF_TRAFFIC_RADIUS.to_u64()))
+        }
+        sc = std.u64.swap_bytes(std.bytes.load_u64_le(tm_chunk, tm_off + TM_OFF_SLOTS.to_u64()))
+        objs = std.bytes.load_u32_be(tm_chunk, tm_off + TM_OFF_OBJS.to_u64())
+    } else {
+        if s.traffic_radius > 0.0f32 {
+            tm_rad = vm.read_f32(tm + TM_OFF_TRAFFIC_RADIUS)
+        }
+        sc = vm.read_u64(tm + TM_OFF_SLOTS)
+        objs = vm.read_u32(tm + TM_OFF_OBJS)
+    }
     if s.traffic_radius > 0.0f32 {
         let want = if active { s.traffic_radius } else { GAME_DEFAULT_TRAFFIC_RADIUS }
-        if vm.read_f32(tm + TM_OFF_TRAFFIC_RADIUS) != want {
+        if tm_rad != want {
             vm.write_f32(tm + TM_OFF_TRAFFIC_RADIUS, want)
             vm.write_u8(EA_TRAFFIC_DIRTY_BYTE, 1u8)
         }
     }
-    let slots = vm.read_u32(tm + TM_OFF_SLOTS)
-    let objs = vm.read_u32(tm + TM_OFF_OBJS)
-    let n_raw = vm.read_u32(tm + TM_OFF_SLOT_COUNT).to_i32()
+    let slots = (sc >> 32u64).to_u32()
+    let n_raw = sc.to_u32().to_i32()
     if !car_va(slots) || !car_va(objs) || n_raw <= 0 { return }
     let n = if n_raw.to_u64() > CAR_MAX_SLOTS { CAR_MAX_SLOTS } else { n_raw.to_u64() }
+    let objs_off = (objs & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let slots_off = (slots & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let last_slot_end = slots_off + (n - 1u64) * SLOT_STRIDE.to_u64() + SLOT_OFF_EMPTY.to_u64() + 4u64
+    if objs_off + n * 4u64 <= ps3_vm.VM_CHUNK_SIZE && last_slot_end <= ps3_vm.VM_CHUNK_SIZE {
+        let objs_slot = vm.page_dir[(objs >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        let slots_slot = vm.page_dir[(slots >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        if objs_slot >= 0i32 && slots_slot >= 0i32 {
+            let objs_chunk = vm.chunks[objs_slot.to_u64()].view_of()
+            let slots_chunk = vm.chunks[slots_slot.to_u64()].view_of()
+            for i in 0u64..n {
+                let obj = std.bytes.load_u32_be(objs_chunk, objs_off + i * 4u64)
+                let empty_raw = std.bytes.load_u32_be(slots_chunk, slots_off + i * SLOT_STRIDE.to_u64() + SLOT_OFF_EMPTY.to_u64())
+                if empty_raw == 0xFFFFFFFFu32 { obj = 0u32 }
+                if obj != 0u32 && !car_va(obj) { obj = 0u32 }
+                let prev = s.slot_obj[i]
+                if obj == prev {
+                    if obj != 0u32 {
+                        let inst = vm.read_u32(obj + OBJ_OFF_INST)
+                        if inst != s.slot_inst[i] && car_va(inst) {
+                            if s.find_inst(inst, true) is .Some(idx) {
+                                if (s.tab[idx].flags & CAR_F_TRAFFIC) == 0u8 {
+                                    s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
+                                }
+                                s.slot_inst[i] = inst
+                            }
+                        }
+                    }
+                    continue
+                }
+                let sl = slots + SLOT_STRIDE * i.to_u32()
+                car_on_slot_changed(mut s, mut vm, i, sl, obj, prev)
+                objs_chunk = vm.chunks[objs_slot.to_u64()].view_of()
+                slots_chunk = vm.chunks[slots_slot.to_u64()].view_of()
+            }
+            return
+        }
+    }
     for i in 0u64..n {
         let sl = slots + SLOT_STRIDE * i.to_u32()
         let obj = vm.read_u32(objs + 4u32 * i.to_u32())
@@ -417,49 +531,28 @@ pub fn CarV233State.traffic_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, ab
         if obj == prev {
             if obj != 0u32 {
                 let inst = vm.read_u32(obj + OBJ_OFF_INST)
-                if car_va(inst) {
+                if inst != s.slot_inst[i] && car_va(inst) {
                     if s.find_inst(inst, true) is .Some(idx) {
-                        s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
+                        if (s.tab[idx].flags & CAR_F_TRAFFIC) == 0u8 {
+                            s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
+                        }
+                        s.slot_inst[i] = inst
                     }
                 }
             }
             continue
         }
-        let px = vm.read_f32(sl + SLOT_OFF_POS)
-        let py = vm.read_f32(sl + SLOT_OFF_POS + 4u32)
-        let pz = vm.read_f32(sl + SLOT_OFF_POS + 8u32)
-        if prev != 0u32 {
-            s.despawn_n = s.despawn_n + 1u64
-        }
-        s.slot_obj[i] = obj
-        if obj != 0u32 {
-            let inst = vm.read_u32(obj + OBJ_OFF_INST)
-            if car_va(inst) {
-                let model = vm.read_u32(inst)
-                s.add_vmodel(model)
-                if s.find_inst(inst, true) is .Some(idx) {
-                    s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
-                }
-            }
-            let dc = car_dist3(px, py, pz, s.cam_pos[0], s.cam_pos[1], s.cam_pos[2])
-            let ang = car_view_angle(s.cam_pos[0], s.cam_pos[1], s.cole_pos[0], s.cole_pos[1], px, py)
-            s.spawn_n = s.spawn_n + 1u64
-            if ang < 50.0f32 { s.spawn_front = s.spawn_front + 1u64 }
-            if dc < 6000.0f32 { s.spawn_lt60 = s.spawn_lt60 + 1u64 }
-            let bucket: u64 = if dc >= 15000.0f32 { 15u64 } else { (dc / 1000.0f32).to_u64() }
-            s.spawn_hist[bucket] = s.spawn_hist[bucket] + 1u64
-        }
+        car_on_slot_changed(mut s, mut vm, i, sl, obj, prev)
     }
 }
 
+@inline(always)
+@overflow(wrap)
 pub fn CarV233State.frame_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, frame: u32, ab_phase: i32) {
     if !s.initialized {
         let _ = s.init_constants(vm)
     }
     s.frame = frame
-    s.cole_pos[0] = vm.read_f32(EA_COLE_POS)
-    s.cole_pos[1] = vm.read_f32(EA_COLE_POS + 4u32)
-    s.cole_pos[2] = vm.read_f32(EA_COLE_POS + 8u32)
     s.traffic_tick(mut vm, ab_phase)
 }
 

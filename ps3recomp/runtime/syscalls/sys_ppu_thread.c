@@ -27,6 +27,50 @@ static PPU_TLS int     s_exit_armed = 0;
 #include <errno.h>
 #endif
 
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  define THR_ALIGN64 __declspec(align(64))
+#  define THR_LIKELY(x)   (x)
+#  define THR_UNLIKELY(x) (x)
+#  define THR_BSWAP32(x)  _byteswap_ulong((unsigned long)(x))
+#  define THR_BSWAP64(x)  _byteswap_uint64((unsigned long long)(x))
+#  define THR_LOAD_RLX32(p)      (*(const volatile int32_t*)(p))
+#  define THR_STORE_RLX32(p, v)  (*(volatile int32_t*)(p) = (int32_t)(v))
+static __forceinline int32_t thr_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
+static __forceinline void thr_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
+static __forceinline uint64_t thr_load_rlx64(const volatile uint64_t* p) { return *p; }
+static __forceinline void thr_store_rlx64(volatile uint64_t* p, uint64_t v) { *p = v; }
+#  define THR_LOAD_ACQ32(p)      thr_load_acq32((const volatile int32_t*)(p))
+#  define THR_STORE_REL32(p, v)  thr_store_rel32((volatile int32_t*)(p), (int32_t)(v))
+#  define THR_LOAD_RLX_U32(p)    (*(const volatile uint32_t*)(p))
+#  define THR_STORE_RLX_U32(p,v) (*(volatile uint32_t*)(p) = (uint32_t)(v))
+#  define THR_LOAD_RLX64(p)      thr_load_rlx64((const volatile uint64_t*)(p))
+#  define THR_STORE_RLX64(p, v)  thr_store_rlx64((volatile uint64_t*)(p), (uint64_t)(v))
+#else
+#  define THR_ALIGN64 __attribute__((aligned(64)))
+#  define THR_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define THR_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define THR_BSWAP32(x)  __builtin_bswap32((uint32_t)(x))
+#  define THR_BSWAP64(x)  __builtin_bswap64((uint64_t)(x))
+#  define THR_LOAD_RLX32(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define THR_STORE_RLX32(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define THR_LOAD_ACQ32(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define THR_STORE_REL32(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#  define THR_LOAD_RLX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define THR_STORE_RLX_U32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define THR_LOAD_RLX64(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define THR_STORE_RLX64(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#endif
+
+static inline void thr_write_be32(uint32_t addr, int32_t val)
+{
+    uint32_t u = (uint32_t)val;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+    u = THR_BSWAP32(u);
+#endif
+    memcpy(vm_to_host(addr), &u, 4);
+}
+
 /* Host stack reserved per guest thread, for pthread_attr_setstacksize. The
  * same 256 MB the Win32 branch hands _beginthreadex a few hundred lines
  * down; keep the two in step so a stack-depth bug reproduces on both. */
@@ -76,11 +120,16 @@ static void table_unlock(void)
 }
 
 /* Find a free slot. Returns index or -1. Must be called under lock. */
+static int s_thread_alloc_hint = 0;
 static int find_free_slot(void)
 {
-    for (int i = 0; i < PPU_THREAD_MAX; i++) {
-        if (g_ppu_threads[i].state == PPU_THREAD_STATE_FREE)
+    int start = s_thread_alloc_hint;
+    for (int n = 0; n < PPU_THREAD_MAX; n++) {
+        int i = (start + n) & (PPU_THREAD_MAX - 1);
+        if (g_ppu_threads[i].state == PPU_THREAD_STATE_FREE) {
+            s_thread_alloc_hint = (i + 1) & (PPU_THREAD_MAX - 1);
             return i;
+        }
     }
     return -1;
 }
@@ -180,9 +229,9 @@ static void* ppu_host_thread_proc(void* param)
 
     if (info->state == PPU_THREAD_STATE_DETACHED) {
         /* Detached threads self-clean */
-        info->state = PPU_THREAD_STATE_FREE;
+        THR_STORE_REL32(&info->state, PPU_THREAD_STATE_FREE);
     } else {
-        info->state = PPU_THREAD_STATE_FINISHED;
+        THR_STORE_REL32(&info->state, PPU_THREAD_STATE_FINISHED);
     }
     table_unlock();
 
@@ -200,7 +249,7 @@ static void* ppu_host_thread_proc(void* param)
 }
 
 /* ---------------------------------------------------------------------------
-/* PPU_THREADGATE: PS3 priority scheduling — a newly created same/lower-priority
+ * PPU_THREADGATE: PS3 priority scheduling — a newly created same/lower-priority
  * thread does NOT run until the creating thread blocks. Our HLE spawns host threads
  * immediately, so a worker (GThread entry=0x5353C0) can read its job object's
  * [arg+0x10] owner link BEFORE the main thread finishes linking it -> null -> spin.
@@ -242,7 +291,6 @@ uint64_t ppu_thread_register_main(void)
     if (t->state == PPU_THREAD_STATE_FREE) {
         memset(t, 0, sizeof(*t));
         t->ctx.thread_id = 1;
-        t->state    = PPU_THREAD_STATE_RUNNING;
         t->joinable = 0;                    /* nobody joins the main thread */
         strncpy(t->name, "main", sizeof(t->name) - 1);
 #ifdef _WIN32
@@ -251,6 +299,7 @@ uint64_t ppu_thread_register_main(void)
         pthread_mutex_init(&t->finish_mutex, NULL);
         pthread_cond_init(&t->finish_cond, NULL);
 #endif
+        THR_STORE_REL32(&t->state, PPU_THREAD_STATE_RUNNING);
     }
     table_unlock();
     return 1;
@@ -293,28 +342,31 @@ unsigned ppu_thread_prof_pc(unsigned tid)
 {
     if (tid < 2 || tid > PPU_THREAD_MAX) return 0;
     ppu_thread_info* t = &g_ppu_threads[tid - 1];
-    if (t->state == PPU_THREAD_STATE_FREE) return 0;
-    return t->prof_pc;
+    if (THR_LOAD_ACQ32(&t->state) == PPU_THREAD_STATE_FREE) return 0;
+    return THR_LOAD_RLX_U32(&t->prof_pc);
 }
 
 /* Profiler accessor: snapshot slot idx (0-based). Returns 1 if the slot holds
  * a live thread, filling tid/cia/name. Lets a host-side sampling profiler
  * iterate guest threads without depending on ppu_thread_info's layout. */
-static unsigned s_prof_main_pc = 0;   /* main guest thread: ctx lives outside the table */
+static uint32_t s_prof_main_pc = 0;   /* main guest thread: ctx lives outside the table */
 
 int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
 {
     if (idx < 0 || idx >= PPU_THREAD_MAX) return 0;
     ppu_thread_info* t = &g_ppu_threads[idx];
-    if (idx == 0 && t->state == PPU_THREAD_STATE_FREE) {
+    int st = THR_LOAD_ACQ32(&t->state);
+    if (idx == 0 && st == PPU_THREAD_STATE_FREE) {
         /* slot 0 stays FREE (the main thread never registers) -- serve its
          * dispatcher breadcrumb here so the profiler sees tid 1. */
-        *tid = 1; *cia = s_prof_main_pc; *name = "main";
-        return s_prof_main_pc != 0;
+        uint32_t mpc = THR_LOAD_RLX_U32(&s_prof_main_pc);
+        *tid = 1; *cia = mpc; *name = "main";
+        return mpc != 0;
     }
-    if (t->state == PPU_THREAD_STATE_FREE) return 0;
+    if (st == PPU_THREAD_STATE_FREE) return 0;
+    uint32_t ppc = THR_LOAD_RLX_U32(&t->prof_pc);
     *tid  = (unsigned)(idx + 1);
-    *cia  = t->prof_pc ? t->prof_pc : (unsigned)t->ctx.cia;
+    *cia  = ppc ? ppc : (unsigned)t->ctx.cia;
     *name = t->name;
     return 1;
 }
@@ -322,16 +374,17 @@ int ppu_prof_snapshot(int idx, unsigned* tid, unsigned* cia, const char** name)
 /* Called from the lv2/HLE dispatchers with the guest ctx (== &info->ctx). */
 void ppu_prof_stamp(void* vctx, unsigned lr)
 {
-    /* container-of: every dispatched ctx is embedded in its ppu_thread_info */
-    char* p = (char*)vctx - offsetof(ppu_thread_info, ctx);
-    ppu_thread_info* t = (ppu_thread_info*)p;
-    int in_range = (t >= g_ppu_threads && t < g_ppu_threads + PPU_THREAD_MAX);
-    if (!in_range) { s_prof_main_pc = lr; return; }
-    { static int _n = 0; if ((_n < 0 && _n++ < 0))
-        fprintf(stderr, "[prof-stamp] ctx=%p base=%p in_range=%d lr=0x%X\n",
-                vctx, (void*)g_ppu_threads, in_range, lr); }
-    if (in_range)
-        t->prof_pc = lr;
+    /* container-of: every dispatched ctx is embedded in its ppu_thread_info.
+     * Single-branch unsigned range check avoids pointer-arithmetic UB and
+     * keeps hot-path overhead to ~1 cycle; atomic relaxed store is TSan-clean. */
+    uintptr_t base = (uintptr_t)g_ppu_threads;
+    uintptr_t addr = (uintptr_t)vctx - offsetof(ppu_thread_info, ctx);
+    if (THR_UNLIKELY(addr - base >= sizeof(g_ppu_threads))) {
+        THR_STORE_RLX_U32(&s_prof_main_pc, (uint32_t)lr);
+        return;
+    }
+    ppu_thread_info* t = (ppu_thread_info*)addr;
+    THR_STORE_RLX_U32(&t->prof_pc, (uint32_t)lr);
 }
 
 int64_t sys_ppu_thread_create(ppu_context* ctx)
@@ -376,12 +429,12 @@ int64_t sys_ppu_thread_create(ppu_context* ctx)
     uint64_t thread_id = (uint64_t)(slot + 1);
     t->ctx.thread_id = thread_id;
 
-    t->state      = PPU_THREAD_STATE_RUNNING;
     t->priority   = priority;
     t->joinable   = 1;
     t->stack_addr = stack_addr;
     t->stack_size = stack_size;
     t->entry_addr = entry;
+    THR_STORE_REL32(&t->state, PPU_THREAD_STATE_RUNNING);
 
     /* Copy thread name if provided */
     if (name_addr != 0) {
@@ -728,8 +781,9 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
      * the live context instead of deriving it: no TOC arithmetic, no
      * assumption about which callback is running. */
     { static int sw = -1;
-      if (sw < 0) sw = getenv("PS1_SPINWAIT") ? 1 : 0;
-      if (sw) {
+      int swv = THR_LOAD_RLX32(&sw);
+      if (THR_UNLIKELY(swv < 0)) { swv = getenv("PS1_SPINWAIT") ? 1 : 0; THR_STORE_RLX32(&sw, swv); }
+      if (THR_UNLIKELY(swv)) {
           static unsigned long n;
           extern uint32_t vm_read32(uint64_t);
           const uint32_t r30 = (uint32_t)ctx->gpr[30];
@@ -758,8 +812,9 @@ int64_t sys_ppu_thread_yield(ppu_context* ctx)
      * drawing commands, and nothing else distinguishes "running the game" from
      * "spinning in a wait loop". */
     { static int pc_on = -1;
-      if (pc_on < 0) pc_on = getenv("PS1_R3000_PC") ? 1 : 0;
-      if (pc_on) {
+      int pcv = THR_LOAD_RLX32(&pc_on);
+      if (THR_UNLIKELY(pcv < 0)) { pcv = getenv("PS1_R3000_PC") ? 1 : 0; THR_STORE_RLX32(&pc_on, pcv); }
+      if (THR_UNLIKELY(pcv)) {
           const uint32_t lr = (uint32_t)ctx->lr;
           if (lr >= 0x001066A8u && lr < 0x00108348u) {
               /* Bucket by 4 KB so a tight loop shows as one hot bucket rather
@@ -1119,43 +1174,16 @@ int64_t sys_ppu_thread_get_priority(ppu_context* ctx)
     uint64_t tid       = LV2_ARG_U64(ctx, 0);
     uint32_t prio_addr = LV2_ARG_PTR(ctx, 1);
 
-    table_lock();
-    ppu_thread_info* t = find_thread(tid);
-    if (!t) {
-        /* The main thread (and any thread we didn't spawn via sys_ppu_thread_create)
-         * isn't in our table. Returning ESRCH here is fatal for engines that query
-         * their own priority at startup (PhyreEngine PApplication::PlatformInit ->
-         * "Error initializing PSSG"). Report a sane default priority + success. */
-        table_unlock();
-        if (prio_addr != 0) {
-            int32_t prio = 1000;
-            int32_t* out = (int32_t*)vm_to_host(prio_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-            uint32_t u = (uint32_t)prio;
-            u = ((u >> 24) & 0xFF) | ((u >> 8) & 0xFF00) |
-                ((u <<  8) & 0xFF0000) | ((u << 24) & 0xFF000000u);
-            *out = (int32_t)u;
-#else
-            *out = prio;
-#endif
-        }
-        return CELL_OK;
+    /* Lock-free fast read: state is release-published after create/init and
+     * priority is written atomically. Zero contention on s_table_lock. */
+    int32_t prio = 1000;
+    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
+        ppu_thread_info* t = &g_ppu_threads[tid - 1];
+        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE)
+            prio = THR_LOAD_RLX32(&t->priority);
     }
-
-    if (prio_addr != 0) {
-        int32_t prio = t->priority;
-        int32_t* out = (int32_t*)vm_to_host(prio_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint32_t u = (uint32_t)prio;
-        u = ((u >> 24) & 0xFF) | ((u >> 8) & 0xFF00) |
-            ((u <<  8) & 0xFF0000) | ((u << 24) & 0xFF000000u);
-        *out = (int32_t)u;
-#else
-        *out = prio;
-#endif
-    }
-
-    table_unlock();
+    if (prio_addr != 0)
+        thr_write_be32(prio_addr, prio);
     return CELL_OK;
 }
 
@@ -1177,7 +1205,7 @@ int64_t sys_ppu_thread_set_priority(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
     }
 
-    t->priority = priority;
+    THR_STORE_RLX32(&t->priority, priority);
     table_unlock();
     return CELL_OK;
 }
@@ -1220,22 +1248,15 @@ int64_t sys_ppu_thread_get_join_state(ppu_context* ctx)
     uint32_t out_addr = LV2_ARG_PTR(ctx, 0);
     uint64_t tid = ctx->thread_id;
 
-    table_lock();
-    ppu_thread_info* t = find_thread(tid);
-    int32_t joinable = t ? t->joinable : 0;
-    table_unlock();
-
-    if (out_addr != 0) {
-        int32_t* out = (int32_t*)vm_to_host(out_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint32_t u = (uint32_t)joinable;
-        u = ((u >> 24) & 0xFF) | ((u >> 8) & 0xFF00) |
-            ((u <<  8) & 0xFF0000) | ((u << 24) & 0xFF000000u);
-        *out = (int32_t)u;
-#else
-        *out = joinable;
-#endif
+    int32_t joinable = 0;
+    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
+        ppu_thread_info* t = &g_ppu_threads[tid - 1];
+        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE)
+            joinable = THR_LOAD_RLX32(&t->joinable);
     }
+
+    if (out_addr != 0)
+        thr_write_be32(out_addr, joinable);
 
     return CELL_OK;
 }
@@ -1251,49 +1272,21 @@ int64_t sys_ppu_thread_get_stack_information(ppu_context* ctx)
     uint32_t out_addr = LV2_ARG_PTR(ctx, 0);
     uint64_t tid = ctx->thread_id;
 
-    table_lock();
-    ppu_thread_info* t = find_thread(tid);
-    if (!t) {
-        table_unlock();
-        /* For the main thread, return sensible defaults */
-        if (out_addr != 0) {
-            uint32_t* out = (uint32_t*)vm_to_host(out_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-            /* byteswap both fields */
-            uint32_t sa = VM_STACK_BASE;
-            uint32_t ss = VM_PPU_STACK_SIZE;
-            sa = ((sa >> 24) & 0xFF) | ((sa >> 8) & 0xFF00) |
-                 ((sa <<  8) & 0xFF0000) | ((sa << 24) & 0xFF000000u);
-            ss = ((ss >> 24) & 0xFF) | ((ss >> 8) & 0xFF00) |
-                 ((ss <<  8) & 0xFF0000) | ((ss << 24) & 0xFF000000u);
-            out[0] = sa;
-            out[1] = ss;
-#else
-            out[0] = VM_STACK_BASE;
-            out[1] = VM_PPU_STACK_SIZE;
-#endif
+    uint32_t sa = VM_STACK_BASE;
+    uint32_t ss = VM_PPU_STACK_SIZE;
+    if (THR_LIKELY(tid >= 1 && tid <= PPU_THREAD_MAX)) {
+        ppu_thread_info* t = &g_ppu_threads[tid - 1];
+        if (THR_LOAD_ACQ32(&t->state) != PPU_THREAD_STATE_FREE) {
+            sa = THR_LOAD_RLX_U32(&t->stack_addr);
+            ss = THR_LOAD_RLX_U32(&t->stack_size);
         }
-        return CELL_OK;
     }
 
     if (out_addr != 0) {
-        uint32_t* out = (uint32_t*)vm_to_host(out_addr);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-        uint32_t sa = t->stack_addr;
-        uint32_t ss = t->stack_size;
-        sa = ((sa >> 24) & 0xFF) | ((sa >> 8) & 0xFF00) |
-             ((sa <<  8) & 0xFF0000) | ((sa << 24) & 0xFF000000u);
-        ss = ((ss >> 24) & 0xFF) | ((ss >> 8) & 0xFF00) |
-             ((ss <<  8) & 0xFF0000) | ((ss << 24) & 0xFF000000u);
-        out[0] = sa;
-        out[1] = ss;
-#else
-        out[0] = t->stack_addr;
-        out[1] = t->stack_size;
-#endif
+        thr_write_be32(out_addr + 0, (int32_t)sa);
+        thr_write_be32(out_addr + 4, (int32_t)ss);
     }
 
-    table_unlock();
     return CELL_OK;
 }
 
@@ -1363,16 +1356,48 @@ typedef struct ps3_fz_rec {
     uint32_t pad;
     uint64_t t0;            /* fz_now_ms() at entry */
 } ps3_fz_rec;
+/* Keep ps3_fz_rec strictly 48 bytes (callers pass uint64_t sv[6]), while
+ * giving every thread its own 64-byte Zen 2 cache line in s_fz[]. */
+typedef struct ps3_fz_slot {
+    ps3_fz_rec rec;
+    uint8_t    cl_pad[64 - sizeof(ps3_fz_rec)];
+} ps3_fz_slot;
 #define FZ_MAXT 64
-static ps3_fz_rec s_fz[FZ_MAXT];
+static THR_ALIGN64 ps3_fz_slot s_fz[FZ_MAXT];
 static uint32_t s_fz_rep_seq[FZ_MAXT];
-static volatile long s_fz_on = -1;
-static volatile long s_fz_spurs_req = 0;
+static volatile LONG s_fz_on = -1;
+static volatile LONG s_fz_spurs_req = 0;
+
+static inline ps3_fz_rec fz_read_slot(int tid)
+{
+    const ps3_fz_rec* r = &s_fz[tid].rec;
+    ps3_fz_rec out;
+    out.kind = (uint32_t)THR_LOAD_ACQ32((const int32_t*)&r->kind);
+    out.num  = THR_LOAD_RLX_U32(&r->num);
+    out.lr   = THR_LOAD_RLX_U32(&r->lr);
+    out.seq  = THR_LOAD_RLX_U32(&r->seq);
+    for (int i = 0; i < 5; i++) out.a[i] = THR_LOAD_RLX_U32(&r->a[i]);
+    out.pad  = THR_LOAD_RLX_U32(&r->pad);
+    out.t0   = THR_LOAD_RLX64(&r->t0);
+    return out;
+}
+
+static inline void fz_write_slot(int tid, const ps3_fz_rec* n, uint32_t kind)
+{
+    ps3_fz_rec* r = &s_fz[tid].rec;
+    THR_STORE_RLX_U32(&r->num, n->num);
+    THR_STORE_RLX_U32(&r->lr,  n->lr);
+    THR_STORE_RLX_U32(&r->seq, n->seq);
+    for (int i = 0; i < 5; i++) THR_STORE_RLX_U32(&r->a[i], n->a[i]);
+    THR_STORE_RLX_U32(&r->pad, n->pad);
+    THR_STORE_RLX64(&r->t0, n->t0);
+    THR_STORE_REL32((int32_t*)&r->kind, (int32_t)kind);
+}
 extern const char* g_hle_inflight[64];       /* ppu_hle.cpp */
 const char* ps3_hle_ctx_name(uint32_t nid);  /* ppu_hle.cpp (v98b) */
 extern uint32_t vm_read32(uint64_t);
 
-static uint64_t fz_now_ms(void)
+static inline uint64_t fz_now_ms(void)
 {
 #ifdef _WIN32
     /* v103B: QPC instead of GetTickCount64 (15.6 ms ticks made every 16 ms timed wait read as 31-32 ms in
@@ -1383,13 +1408,18 @@ static uint64_t fz_now_ms(void)
     if (!s_f) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_f = f.QuadPart; }
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
     return (uint64_t)(q.QuadPart / s_f) * 1000u + (uint64_t)((q.QuadPart % s_f) * 1000 / s_f);
+#elif defined(CLOCK_MONOTONIC_COARSE)
+    /* Coarse monotonic clock (~1-4 ms ticks) reads the vDSO page in ~4.5 ns
+     * vs ~1200 ns on HPET systems — plenty for 30 ms slow-call & 2 s freeze checks. */
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 #endif
 }
-static volatile uint64_t s_fz_t0_ms = 0;
-static double fz_t(void) { return (double)(fz_now_ms() - s_fz_t0_ms) / 1000.0; }
+static uint64_t s_fz_t0_ms = 0;
+static double fz_t(void) { return (double)(fz_now_ms() - THR_LOAD_RLX64(&s_fz_t0_ms)) / 1000.0; }
 /* v106: the [FREEZE] time base (same t= as "F8 pressed at t=..."), for other modules' logs. */
 double ps3_fz_t(void) { return fz_t(); }
 
@@ -1404,8 +1434,15 @@ static void fz_slow_add(uint32_t kind, uint32_t num, uint64_t ms)
     for (int i = 0; i < FZ_SLOW_N; i++) {
         int s = (int)((h + (uint32_t)i) & (FZ_SLOW_N - 1));
         long k = s_fz_slow[s].key;
-        if (k == 0) { if (InterlockedCompareExchange(&s_fz_slow[s].key, key, 0) == 0) { s_fz_slow[s].kind = kind; s_fz_slow[s].num = num; }
-                     else if (s_fz_slow[s].key != key) continue; k = key; }
+        if (k == 0) {
+            if (InterlockedCompareExchange(&s_fz_slow[s].key, key, 0) == 0) {
+                s_fz_slow[s].kind = kind;
+                s_fz_slow[s].num = num;
+            } else if (s_fz_slow[s].key != key) {
+                continue;
+            }
+            k = key;
+        }
         if (k != key) continue;
         InterlockedIncrement(&s_fz_slow[s].n);
         s_fz_slow[s].tot += (long long)ms;   /* racy add: diagnostics only */
@@ -1446,7 +1483,7 @@ static void fz_obj_add(uint32_t cls, uint32_t obj, int tid, uint32_t lr, uint64_
             if (InterlockedCompareExchange(&s_fz_obj[s].key_hi, key, 0) == 0) { s_fz_obj[s].obj = obj; s_fz_obj[s].cls = cls; }
             else continue;
         }
-        while (s_fz_obj[s].cls == 0) { /* publisher between CAS and the stores (tiny window) */ }
+        while (s_fz_obj[s].cls == 0) { YieldProcessor(); /* publisher between CAS and the stores (tiny window) */ }
         if (s_fz_obj[s].key_hi != key || s_fz_obj[s].obj != obj) continue;
         InterlockedIncrement(&s_fz_obj[s].n);
         s_fz_obj[s].tot += (long long)ms;   /* racy: diagnostics only */
@@ -1491,7 +1528,7 @@ static void fz_convoy_sample(uint64_t now)
 {
     extern unsigned long long ppu_thread_cpu_us(unsigned tid);
     for (int tid = 1; tid < FZ_MAXT; tid++) {
-        ps3_fz_rec r = s_fz[tid];
+        ps3_fz_rec r = fz_read_slot(tid);
         if (!r.kind || !r.t0 || r.t0 > now || now - r.t0 < 20) continue;
         uint32_t cls = fz_obj_class(r.kind, r.num);
         if (cls != 1 && cls != 2 && cls != 3) continue;
@@ -1509,7 +1546,7 @@ static void fz_convoy_sample(uint64_t now)
         if ((long long)(now - r.t0) > s_fz_cv[si].max_ms) s_fz_cv[si].max_ms = (long long)(now - r.t0);
         s_fz_cv[si].last_owner = own;
         if (own <= 0 || own >= FZ_MAXT || own == tid) { s_fz_cv[si].owner_unknown++; continue; }
-        ps3_fz_rec o = s_fz[own];
+        ps3_fz_rec o = fz_read_slot(own);
         if (o.kind) { s_fz_cv[si].owner_blocked++; fz_call_str(&o, own, s_fz_cv[si].owner_call, sizeof s_fz_cv[si].owner_call); }
         else {
             s_fz_cv[si].owner_running++;
@@ -1552,11 +1589,13 @@ void (*volatile g_ps3_fz_title_dump)(const char* why) = 0;
 
 static int fz_on(void)
 {
-    if (s_fz_on < 0) {
+    int v = THR_LOAD_RLX32((const int32_t*)&s_fz_on);
+    if (THR_UNLIKELY(v < 0)) {
         const char* e = getenv("FREEZE_DUMP");
-        s_fz_on = (e && *e == '0') ? 0 : 1;
+        v = (e && *e == '0') ? 0 : 1;
+        THR_STORE_RLX32((int32_t*)&s_fz_on, v);
     }
-    return (int)s_fz_on;
+    return v;
 }
 static void fz_start_watch(void);
 static const char* fz_tname(int tid);
@@ -1593,14 +1632,16 @@ static uint64_t fz_now_us(void)
 }
 static int fz_tr_on(void)
 {
-    if (s_tr_on < 0) {
+    int v = THR_LOAD_RLX32(&s_tr_on);
+    if (THR_UNLIKELY(v < 0)) {
         const char* e = getenv("FIOS_TRACE");
         int on = (e && *e == '1') ? 1 : 0;
         if (on) { s_tr = (fz_tr_ev*)calloc(FZ_TR_N, sizeof(fz_tr_ev)); if (!s_tr) on = 0; }
         if (on) fprintf(stderr, "[FIOS-TRACE] on: F8 -> fios_trace_f8_N.txt (3 s before), read burst -> fios_trace_burst_N.txt\n");
-        s_tr_on = on;
+        THR_STORE_RLX32(&s_tr_on, on);
+        v = on;
     }
-    return s_tr_on;
+    return v;
 }
 static void fz_tr_add(int tid, const ps3_fz_rec* r, uint64_t now_us)
 {
@@ -1642,31 +1683,43 @@ void ps3_fz_enter(ppu_context* ctx, uint32_t kind, uint32_t num, void* vsave)
 {
     ps3_fz_rec* save = (ps3_fz_rec*)vsave;
     uint64_t tid = ctx ? ctx->thread_id : 0;
-    if (tid >= FZ_MAXT || !fz_on()) { save->kind = 0xFFFFFFFFu; return; }
-    if (!s_fz_t0_ms) fz_start_watch();
-    ps3_fz_rec* r = &s_fz[tid];
-    *save = *r;
+    if (THR_UNLIKELY(tid >= FZ_MAXT || !fz_on())) { save->kind = 0xFFFFFFFFu; return; }
+    if (THR_UNLIKELY(!THR_LOAD_RLX64(&s_fz_t0_ms))) fz_start_watch();
+    ps3_fz_rec* r = &s_fz[tid].rec;
+    save->kind = r->kind;
+    save->num  = r->num;
+    save->lr   = r->lr;
+    save->seq  = r->seq;
+    for (int i = 0; i < 5; i++) save->a[i] = r->a[i];
+    save->pad  = r->pad;
+    save->t0   = r->t0;
+
     ps3_fz_rec n;
-    n.kind = 0; n.num = num; n.lr = (uint32_t)ctx->lr; n.seq = r->seq + 1;
+    n.kind = 0;
+    n.num  = num;
+    n.lr   = (uint32_t)ctx->lr;
+    n.seq  = save->seq + 1;
     for (int i = 0; i < 5; i++) n.a[i] = (uint32_t)ctx->gpr[3 + i];
-    n.pad = s_tr_on > 0 ? (uint32_t)fz_now_us() : 0; n.t0 = fz_now_ms();   /* v107: pad = entry us (FIOS_TRACE) */
-    *r = n;
-    r->kind = kind;   /* publish last */
+    n.pad  = THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0) ? (uint32_t)fz_now_us() : 0;
+    n.t0   = fz_now_ms();
+    /* Clear kind first? No, fz_write_slot publishes fields then release-stores kind. */
+    THR_STORE_RLX32((int32_t*)&r->kind, 0);
+    fz_write_slot((int)tid, &n, kind);
 }
 /* [FREEZE-IO]: cellFsRead (NID 0x4D5FF8E2) calls, bytes asked, slowest, per second. */
 static volatile long s_io_n[10], s_io_kb[10]; static volatile long long s_io_mx;
 void ps3_fz_exit(ppu_context* ctx, const void* vsave)
 {
     const ps3_fz_rec* save = (const ps3_fz_rec*)vsave;
-    if (save->kind == 0xFFFFFFFFu) return;
+    if (THR_UNLIKELY(save->kind == 0xFFFFFFFFu)) return;
     uint64_t tid = ctx->thread_id;
-    ps3_fz_rec* r = &s_fz[tid];
+    ps3_fz_rec* r = &s_fz[tid].rec;
     uint64_t d = fz_now_ms() - r->t0;
-    if (s_tr_on > 0) fz_tr_add((int)tid, r, fz_now_us());
-    if (d >= 30) { fz_slow_add(r->kind, r->num, d);
+    if (THR_UNLIKELY(THR_LOAD_RLX32(&s_tr_on) > 0)) fz_tr_add((int)tid, r, fz_now_us());
+    if (THR_UNLIKELY(d >= 30)) { fz_slow_add(r->kind, r->num, d);
         uint32_t cls = fz_obj_class(r->kind, r->num);   /* v103B [FREEZE-SLOWOBJ] */
         if (cls >= 1 && cls <= 3) fz_obj_add(cls, (cls == 2 && r->a[0] >= 0x10000u) ? vm_read32(r->a[0]) : r->a[0], (int)tid, r->lr, d); }   /* lwcond: its lwmutex */
-    if (r->kind == 2 && r->num == 0x4D5FF8E2u) {
+    if (THR_UNLIKELY(r->kind == 2 && r->num == 0x4D5FF8E2u)) {
         int sec = (int)((fz_now_ms() / 1000u) % 10u);
         InterlockedIncrement(&s_io_n[sec]); s_io_kb[sec] += (long)(r->a[2] >> 10);
         InterlockedIncrement(&s_tr_io_tick);
@@ -1674,9 +1727,10 @@ void ps3_fz_exit(ppu_context* ctx, const void* vsave)
         if ((long long)d > s_io_mx) s_io_mx = (long long)d;
     }
     uint32_t seq = r->seq;
-    r->kind = 0;
-    *r = *save;
-    r->seq = seq;   /* keep the sequence moving so "long block" reports stay once per call */
+    ps3_fz_rec prev = *save;
+    prev.seq = seq;   /* keep the sequence moving so "long block" reports stay once per call */
+    THR_STORE_RLX32((int32_t*)&r->kind, 0);
+    fz_write_slot((int)tid, &prev, prev.kind);
 }
 
 /* ---- names ---- */
@@ -1777,7 +1831,7 @@ static void fz_dump(const char* why)
     for (int tid = 1; tid < FZ_MAXT; tid++) {
         int live = (tid == 1) || (tid <= PPU_THREAD_MAX && (g_ppu_threads[tid - 1].state == PPU_THREAD_STATE_RUNNING ||
                                                           g_ppu_threads[tid - 1].state == PPU_THREAD_STATE_DETACHED));
-        ps3_fz_rec r = s_fz[tid];
+        ps3_fz_rec r = fz_read_slot(tid);
         if (!live && !r.kind) continue;
         if (r.t0 > now || !r.t0) r.t0 = now;   /* entered after we read the clock / torn read */
         char call[96], obj[256];
@@ -1894,7 +1948,7 @@ static void* fz_watch_thread(void* p)
             if (fz_t() > 60.0 && (!last_spurs || now - last_spurs > 10000)) { last_spurs = now; fz_dump("spurs-idle: >= 4 inst-0 workloads idle, no PPU task wait"); }
         }
         for (int tid = 1; tid < FZ_MAXT; tid++) {
-            ps3_fz_rec r = s_fz[tid];
+            ps3_fz_rec r = fz_read_slot(tid);
             if (!r.kind || r.seq == s_fz_rep_seq[tid]) continue;
             if (!r.t0 || r.t0 > now || now - r.t0 < (uint64_t)blk_ms) continue;   /* t0 0 = torn read during exit */
             if ((r.kind == 1 && r.num == 41) || (r.kind == 2 && r.num == 0xAFF080A4u)) continue;   /* thread exit unwinds, never returns */
@@ -1911,7 +1965,7 @@ static void* fz_watch_thread(void* p)
                 if (r.kind == 2 && !strncmp(obj, "lwmutex ", 8)) own = (int)vm_read32(r.a[0]);
                 else if (r.kind == 1 && r.num == 102 && r.a[0] && r.a[0] <= SYS_MUTEX_MAX) own = (int)g_sys_mutexes[r.a[0] - 1].owner_tid;
                 if (own > 0 && own < FZ_MAXT && own != tid) {
-                    ps3_fz_rec o = s_fz[own]; char c2[96], o2[256];
+                    ps3_fz_rec o = fz_read_slot(own); char c2[96], o2[256];
                     if (o.t0 > now) o.t0 = now;
                     fz_call_str(&o, own, c2, sizeof c2); fz_obj_str(&o, own, o2, sizeof o2);
                     unsigned opc = own > 1 && own <= PPU_THREAD_MAX ? g_ppu_threads[own - 1].prof_pc : 0;
@@ -1924,7 +1978,7 @@ static void* fz_watch_thread(void* p)
             }
         }
         fz_convoy_sample(now);   /* v103B */
-        if (s_tr_on > 0) {   /* v107: read-burst trigger */
+        if (THR_LOAD_RLX32(&s_tr_on) > 0) {   /* v107: read-burst trigger */
             static uint64_t trig_us = 0, last_trig_us = 0; static int nb = 0;
             long io = InterlockedExchange(&s_tr_io_tick, 0);
             uint64_t u = fz_now_us();
@@ -1962,8 +2016,8 @@ static void* fz_watch_thread(void* p)
 }
 static void fz_start_watch(void)
 {
-    static volatile long s_once = 0;
-    if (InterlockedExchange(&s_once, 1)) { while (!s_fz_t0_ms) { /* tiny window */ } return; }
+    static volatile LONG s_once = 0;
+    if (InterlockedExchange(&s_once, 1)) { while (!THR_LOAD_RLX64(&s_fz_t0_ms)) { YieldProcessor(); } return; }
     fz_tr_on();   /* v107: decide FIOS_TRACE before the first traced exit */
 #ifdef _WIN32
     HANDLE h = (HANDLE)_beginthreadex(NULL, 256 * 1024, fz_watch_thread, NULL, 0, NULL);
@@ -1972,5 +2026,5 @@ static void fz_start_watch(void)
     pthread_t th; pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 256 * 1024);
     pthread_create(&th, &at, fz_watch_thread, NULL); pthread_detach(th);
 #endif
-    s_fz_t0_ms = fz_now_ms();
+    THR_STORE_RLX64(&s_fz_t0_ms, fz_now_ms());
 }

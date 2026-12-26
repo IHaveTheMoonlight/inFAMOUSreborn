@@ -425,8 +425,12 @@ pub fn FramePacer.observe_store(
 
 /// Computes the frame-cap sleep duration (ns) and updates Adaptive LOD and heartbeat counters.
 /// Deterministic (takes explicit `now_ns` instead of blocking/sleeping).
+@inline(always)
+@overflow(wrap)
 pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u64 {
-    let _ = fp.lodadapt.begin(now_ns, ab_phase)
+    if fp.lodadapt.enabled {
+        let _ = fp.lodadapt.begin(now_ns, ab_phase)
+    }
     let wait_ns: u64 = 0u64
     let should_pace = if fp.ui_fps_cap == 0 {
         false
@@ -440,7 +444,7 @@ pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u6
     if should_pace {
         if fp.cap_win_ns == 0u64 { fp.cap_win_ns = now_ns }
         let period = fp.cap_period_ns
-        if fp.cap_next_ns == 0u64 || now_ns > fp.cap_next_ns + (period * 2u64) {
+        if fp.cap_next_ns == 0u64 || (now_ns > fp.cap_next_ns && (now_ns - fp.cap_next_ns) > (period * 2u64)) {
             fp.cap_next_ns = now_ns
         } else if now_ns < fp.cap_next_ns {
             wait_ns = fp.cap_next_ns - now_ns
@@ -468,11 +472,15 @@ pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u6
     }
     fp.heartbeat.window_frames = fp.heartbeat.window_frames + 1u64
     fp.heartbeat.total_frames = fp.heartbeat.total_frames + 1u64
-    fp.lodadapt.end(now_ns + wait_ns)
+    if fp.lodadapt.enabled {
+        fp.lodadapt.end(now_ns + wait_ns)
+    }
     wait_ns
 }
 
 /// Returns how many NTSC 59.94 Hz vblank ticks are due at `now_ns` (resyncs if > 240 behind).
+@inline(always)
+@overflow(wrap)
 pub fn FramePacer.tick_vblank_due(mut fp: FramePacer, now_ns: u64) -> u32 {
     if fp.vblank_next_ns == 0u64 {
         fp.vblank_next_ns = now_ns
@@ -501,6 +509,8 @@ pub fn FramePacer.record_fifo_drain(mut fp: FramePacer) {
 }
 
 /// Returns true when the 10-second heartbeat window rolls over and computes FPS / avg wait stats.
+@inline(always)
+@overflow(wrap)
 pub fn FramePacer.maybe_heartbeat(mut fp: FramePacer, now_ns: u64) -> bool {
     if !fp.heartbeat.enabled { return false }
     if fp.heartbeat.window_start_ns == 0u64 {
@@ -562,4 +572,43 @@ pub fn FramePacer.poll_paused(mut fp: FramePacer, vm: ps3_vm.GuestVm, now_ms: u6
     let world_age = if now_ms >= fp.pause_world_change_ms { now_ms - fp.pause_world_change_ms } else { 0u64 }
     let real_age = if now_ms >= fp.pause_real_change_ms { now_ms - fp.pause_real_change_ms } else { 0u64 }
     world_age > PAUSE_THRESHOLD_MS && real_age < PAUSE_THRESHOLD_MS
+}
+
+/// Fused frozen-world + pause probe: reads both clock tick words from one VM chunk lookup per frame.
+@inline(always)
+@overflow(wrap)
+pub fn FramePacer.poll_frozen_paused(
+    mut fp: FramePacer,
+    vm: ps3_vm.GuestVm,
+    now_ms: u64,
+) -> (bool, bool) {
+    let slot = vm.page_dir[(CLOCK_BASE_EA >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+    let w: u32 = 0u32
+    let r: u32 = 0u32
+    if slot >= 0i32 {
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        let base_off = (CLOCK_BASE_EA & ps3_vm.VM_CHUNK_MASK).to_u64()
+        w = std.bytes.load_u32_be(chunk, base_off + CLOCK_WORLD_TICKS_OFF.to_u64())
+        r = std.bytes.load_u32_be(chunk, base_off + CLOCK_REAL_TICKS_OFF.to_u64())
+    }
+    let frozen = (w == fp.last_world_ticks) && (r != fp.last_real_ticks)
+    fp.frozen = frozen
+    fp.last_world_ticks = w
+    fp.last_real_ticks = r
+    if w != fp.pause_last_world {
+        fp.pause_last_world = w
+        fp.pause_world_change_ms = now_ms
+    }
+    if r != fp.pause_last_real {
+        fp.pause_last_real = r
+        fp.pause_real_change_ms = now_ms
+    }
+    let paused = if fp.pause_world_change_ms == 0u64 || fp.pause_real_change_ms == 0u64 {
+        false
+    } else {
+        let world_age = if now_ms >= fp.pause_world_change_ms { now_ms - fp.pause_world_change_ms } else { 0u64 }
+        let real_age = if now_ms >= fp.pause_real_change_ms { now_ms - fp.pause_real_change_ms } else { 0u64 }
+        world_age > PAUSE_THRESHOLD_MS && real_age < PAUSE_THRESHOLD_MS
+    }
+    (frozen, paused)
 }

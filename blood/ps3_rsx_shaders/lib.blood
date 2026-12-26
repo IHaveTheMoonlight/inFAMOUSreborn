@@ -343,6 +343,39 @@ pub fn fnv1a_64_feed_u32(h: u64, v: u32) -> u64 {
     acc
 }
 
+@inline
+@overflow(wrap)
+pub fn fnv1a_64_feed_be_u32(h: u64, v: u32) -> u64 {
+    let acc = h
+    acc = (acc ^ (v >> 24u32).to_u64()) * FNV1A_64_PRIME
+    acc = (acc ^ ((v >> 16u32) & 0xFFu32).to_u64()) * FNV1A_64_PRIME
+    acc = (acc ^ ((v >> 8u32) & 0xFFu32).to_u64()) * FNV1A_64_PRIME
+    acc = (acc ^ (v & 0xFFu32).to_u64()) * FNV1A_64_PRIME
+    acc
+}
+
+@inline
+@overflow(wrap)
+pub fn fnv1a_32_feed_u32(h: u32, v: u32) -> u32 {
+    let acc = h
+    acc = (acc ^ (v & 0xFFu32)) * FNV1A_32_PRIME
+    acc = (acc ^ ((v >> 8u32) & 0xFFu32)) * FNV1A_32_PRIME
+    acc = (acc ^ ((v >> 16u32) & 0xFFu32)) * FNV1A_32_PRIME
+    acc = (acc ^ (v >> 24u32)) * FNV1A_32_PRIME
+    acc
+}
+
+@inline
+@overflow(wrap)
+pub fn fnv1a_32_feed_be_u32(h: u32, v: u32) -> u32 {
+    let acc = h
+    acc = (acc ^ (v >> 24u32)) * FNV1A_32_PRIME
+    acc = (acc ^ ((v >> 16u32) & 0xFFu32)) * FNV1A_32_PRIME
+    acc = (acc ^ ((v >> 8u32) & 0xFFu32)) * FNV1A_32_PRIME
+    acc = (acc ^ (v & 0xFFu32)) * FNV1A_32_PRIME
+    acc
+}
+
 @overflow(wrap)
 pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
     let acc = h
@@ -357,21 +390,30 @@ pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
 // ============================================================================
 
 @inline
+@overflow(wrap)
 pub fn swz_byte(idx: u32) -> u8 {
-    match idx & 3u32 {
-        0 => 'x',
-        1 => 'y',
-        2 => 'z',
-        _ => 'w',
-    }
+    ((0x777A7978u32 >> ((idx & 3u32) << 3u32)) & 0xFFu32).to_u8()
 }
 
 @inline
+@overflow(wrap)
 pub fn push_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32) {
-    b.push_byte(swz_byte(sx))
-    b.push_byte(swz_byte(sy))
-    b.push_byte(swz_byte(sz))
-    b.push_byte(swz_byte(sw))
+    let packed = swz_byte(sx).to_u32()
+        | (swz_byte(sy).to_u32() << 8u32)
+        | (swz_byte(sz).to_u32() << 16u32)
+        | (swz_byte(sw).to_u32() << 24u32)
+    b.push_u32_le(packed)
+}
+
+@inline
+@overflow(wrap)
+pub fn push_close_dot_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32) {
+    b.push_u16_le(0x2E29u16) // ")."
+    let packed = swz_byte(sx).to_u32()
+        | (swz_byte(sy).to_u32() << 8u32)
+        | (swz_byte(sz).to_u32() << 16u32)
+        | (swz_byte(sw).to_u32() << 24u32)
+    b.push_u32_le(packed)
 }
 
 @inline
@@ -385,18 +427,30 @@ pub fn swz_char(idx: u32) -> str {
 }
 
 pub fn swz_str(sx: u32, sy: u32, sz: u32, sw: u32) -> str {
-    let s: str = ""
-    s.push(swz_char(sx))
-    s.push(swz_char(sy))
-    s.push(swz_char(sz))
-    s.push(swz_char(sw))
-    s
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    push_swz_into(mut b, sx, sy, sz, sw)
+    bytes_to_string(move b)
 }
 
-priv const MASK_LUT: [str; 16] = [
+pub const MASK_LUT: [str; 16] = [
     "", "x", "y", "xy", "z", "xz", "yz", "xyz",
     "w", "xw", "yw", "xyw", "zw", "xzw", "yzw", "xyzw",
 ]
+
+pub const VP_MASK_LUT: [str; 16] = [
+    "", "w", "z", "zw", "y", "yw", "yz", "yzw",
+    "x", "xw", "xz", "xzw", "xy", "xyw", "xyz", "xyzw",
+]
+
+@inline
+pub fn mask_str_from_idx(idx: u32) -> str {
+    MASK_LUT[(idx & 0xFu32).to_u64()]
+}
+
+@inline
+pub fn vp_mask_str_from_raw(raw: u32) -> str {
+    VP_MASK_LUT[(raw & 0xFu32).to_u64()]
+}
 
 @inline
 pub fn mask_str_from_bits(mx: bool, my: bool, mz: bool, mw: bool) -> str {
@@ -424,10 +478,26 @@ pub fn fmt_shader_f32(x: f32) -> str {
     if std.f32.is_nan(x) || std.f32.is_infinite(x) {
         return "0.0"
     }
-    let clean: f32 = if x == 0.0f32 { 0.0f32 } else { x }
+    if x == 0.0f32 {
+        return "0.0"
+    }
+    if x == 1.0f32 {
+        return "1.0"
+    }
+    if x == -1.0f32 {
+        return "-1.0"
+    }
     let s: str = ""
-    std.text.push_f32_shortest(mut s, clean)
-    let has_dot_or_exp = std.text.contains(s, ".") || std.text.contains(s, "e") || std.text.contains(s, "E")
+    std.text.push_f32_shortest(mut s, x)
+    let raw: [u8] = s
+    let has_dot_or_exp = false
+    for i in 0u64..raw.len() {
+        let ch = raw[i]
+        if ch == '.' || ch == 'e' || ch == 'E' {
+            has_dot_or_exp = true
+            break
+        }
+    }
     if !has_dot_or_exp {
         s.push(".0")
     }
@@ -438,8 +508,25 @@ pub fn fmt_shader_f32_precise(x: f32) -> str {
     fmt_shader_f32(x)
 }
 
+@inline
+@overflow(wrap)
 pub fn push_u32_text(mut b: std.bytes.Bytes, v: u32) {
-    b.push_u64(v.to_u64())
+    if v < 10u32 {
+        b.push_byte(48u8 + v.to_u8())
+    } else if v < 100u32 {
+        let d = v / 10u32
+        let r = v - d * 10u32
+        b.push_u16_le((48u16 + d.to_u16()) | ((48u16 + r.to_u16()) << 8u16))
+    } else if v < 1000u32 {
+        let h = v / 100u32
+        let rem = v - h * 100u32
+        let d = rem / 10u32
+        let r = rem - d * 10u32
+        b.push_byte(48u8 + h.to_u8())
+        b.push_u16_le((48u16 + d.to_u16()) | ((48u16 + r.to_u16()) << 8u16))
+    } else {
+        b.push_u64(v.to_u64())
+    }
 }
 
 pub fn push_i32_text(mut b: std.bytes.Bytes, v: i32) {

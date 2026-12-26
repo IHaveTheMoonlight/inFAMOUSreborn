@@ -2408,24 +2408,37 @@ typedef void (*ppu_fn)(ppu_context*);
 #define PPU_HASH_SIZE (1u << PPU_HASH_BITS)
 #define PPU_HASH_MASK (PPU_HASH_SIZE - 1)
 
-static uint32_t g_addr[PPU_HASH_SIZE];
-static ppu_fn   g_fn[PPU_HASH_SIZE];
-static uint32_t g_fn_count = 0;
+struct alignas(16) PpuFnSlot {
+    uint32_t addr;
+    ppu_fn   fn;
+};
+static PpuFnSlot g_fn_tab[PPU_HASH_SIZE];
+static uint32_t  g_fn_count = 0;
 
-/* v221B ICALL_FC front cache (see ps3_indirect_call); cleared per slot on every registration. */
-#define ICF_BITS 13
-#define ICF_N (1u << ICF_BITS)
-static uint64_t s_icf[ICF_N];
+/* v221B ICALL_FC front cache (see ps3_indirect_call): 2-way set-associative in
+ * 16-byte aligned pairs (4096 sets x 2 ways = 8192 slots = 64 KB) so colliding
+ * targets hit within the same 64-byte cache line with zero extra line fetches.
+ * Entry layout: signed 32-bit delta in hi32 | guest addr in lo32 (0 = empty). */
+#define ICF_SET_BITS 12
+#define ICF_SETS     (1u << ICF_SET_BITS)
+#define ICF_N        (ICF_SETS * 2u)
+alignas(64) static uint64_t s_icf[ICF_N];
+static inline uint32_t icf_set_base(uint32_t a)
+{
+    return ((a * 2654435761u) >> (32 - ICF_SET_BITS)) << 1;
+}
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
     uint32_t a = (uint32_t)addr;
-    __atomic_store_n(&s_icf[(a * 2654435761u) >> (32 - ICF_BITS)], 0ull, __ATOMIC_RELAXED);   /* v221B: never shadow a (re-)registration */
+    const uint32_t sb = icf_set_base(a);
+    __atomic_store_n(&s_icf[sb],      0ull, __ATOMIC_RELEASE);   /* v221B: never shadow a (re-)registration */
+    __atomic_store_n(&s_icf[sb + 1u], 0ull, __ATOMIC_RELEASE);
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) { g_fn[i] = fn; return; }   /* overwrite */
+        if (g_fn_tab[i].fn == nullptr) { g_fn_tab[i].addr = a; g_fn_tab[i].fn = fn; g_fn_count++; return; }
+        if (g_fn_tab[i].addr == a) { g_fn_tab[i].fn = fn; return; }   /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2445,7 +2458,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
 {
     if (!g_inv_n) {
         for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
-            if (g_fn[i]) { g_inv[g_inv_n].host = (void*)g_fn[i]; g_inv[g_inv_n].guest = g_addr[i]; g_inv_n++; }
+            if (g_fn_tab[i].fn) { g_inv[g_inv_n].host = (void*)g_fn_tab[i].fn; g_inv[g_inv_n].guest = g_fn_tab[i].addr; g_inv_n++; }
         /* insertion-sort-free: qsort by host ptr */
         qsort(g_inv, g_inv_n, sizeof(g_inv[0]),
               [](const void* a, const void* b) -> int {
@@ -2466,9 +2479,9 @@ static ppu_fn ppu_lookup(uint32_t a)
 {
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        const ppu_fn f = g_fn[i];
-        if (__builtin_expect(f == nullptr, 0)) return nullptr;
-        if (__builtin_expect(g_addr[i] == a, 1)) return f;
+        const PpuFnSlot slot = g_fn_tab[i];
+        if (__builtin_expect(slot.fn == nullptr, 0)) return nullptr;
+        if (__builtin_expect(slot.addr == a, 1)) return slot.fn;
         i = (i + 1) & PPU_HASH_MASK;
     }
     return nullptr;
@@ -3029,13 +3042,33 @@ static void itl_probe_274630(ppu_context* ctx)
  * depth cap still go through the impl. PS3_ICALL_FAST=0 or PS3_AB phase 2 -> old path. */
 static PPU_THREAD_LOCAL int s_icall_depth = 0;
 extern "C" alignas(64) volatile int g_ab_mask;
-alignas(64) static int s_icf_mode = -1;   /* 1 = fast+ICF, 2 = fast+ICF+verify, 0 = v96 fallback, -1 = uninit */
+extern "C" alignas(64) volatile int g_abx;   /* defined below (in-run A/B bits) */
+extern "C" int g_hlestat_on;                 /* ppu_hle.cpp (v213 HLESTAT) */
+extern "C" volatile unsigned long long g_icall_main;  /* ppu_hle.cpp (v213 HLESTAT) */
+/* Single hot global cache-line gate folding s_icall_fast, s_itl_on, s_icall_fc,
+ * g_abx & 0x100, g_ab_mask == s_icall_ab, and g_hlestat_on != 0:
+ *   1 = ultra-fast ICF (no verify, no ABX/AB bypass, g_hlestat_on == 0)
+ *   2 = fast ICF + verify
+ *   3 = fast ICF + g_hlestat_on pending (< 0) or active (> 0)
+ *   0 = v96 fallback, -1 = uninit. */
+alignas(64) static int s_icf_mode = -1;
 static int s_icall_fast = -1;
 static int s_icall_fc   = -1;
 static int s_icall_ab   = 99;   /* v102: PS3_ICALL_FAST_AB=<phase> = A/B phase with the old path (default none; was phase 2) */
 static inline void icf_update_mode(void)
 {
-    const int mode = (s_icall_fast > 0 && !s_itl_on) ? (s_icall_fc == 2 ? 2 : s_icall_fc == 1 ? 1 : s_icall_fc < 0 ? -1 : 0) : 0;
+    int mode = 0;
+    if (s_icall_fast > 0 && !s_itl_on && s_icall_fc != 0 &&
+        (__atomic_load_n(&g_abx, __ATOMIC_RELAXED) & 0x100) == 0 &&
+        __atomic_load_n(&g_ab_mask, __ATOMIC_RELAXED) != s_icall_ab) {
+        if (s_icall_fc < 0) {
+            mode = -1;
+        } else if (s_icall_fc == 2) {
+            mode = 2;
+        } else {
+            mode = (__atomic_load_n(&g_hlestat_on, __ATOMIC_RELAXED) == 0) ? 1 : 3;
+        }
+    }
     __atomic_store_n(&s_icf_mode, mode, __ATOMIC_RELEASE);
 }
 static int icall_fast_init(void)
@@ -3058,8 +3091,6 @@ static int icall_fast_init(void)
 /* v221B: the v96b body below is now the SLOW path (noinline). ps3_indirect_call (further down) handles the common
  * case -- fast dispatch on, no ICALLTL, registered target, depth <= 4000 -- in a small frame (the old
  * function carried a 0x268-byte frame, 8 pushes and a /GS cookie for its diagnostic tails on every bctrl). */
-extern "C" int g_hlestat_on;                          /* ppu_hle.cpp (v213 HLESTAT) */
-extern "C" volatile unsigned long long g_icall_main;  /* ppu_hle.cpp (v213 HLESTAT) */
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
@@ -3131,34 +3162,46 @@ static void ps3_indirect_call_v96(ppu_context* ctx)
  * registered later is never shadowed). Only hits are cached -> a target registered later is found as before.
  * Same calls in the same order as the v96b fast path (g_active_ctx, depth, vcall stack, fn, trampoline drain).
  * ABX 0x100 = old path (in-run A/B); PS3_ICALL_FC=0 = old path for the whole run. */
-extern "C" alignas(64) volatile int g_abx;   /* defined below (in-run A/B bits) */
 static unsigned long long s_icf_miss = 0;   /* approximate (racy) -- report only */
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
 __attribute__((noinline))
 #endif
-static ppu_fn icf_lookup_miss(uint32_t a, uint32_t h)
+static ppu_fn icf_lookup_miss(uint32_t a, uint32_t sb)
 {
     ppu_fn f = ppu_lookup(a);
+    const unsigned long long m = ++s_icf_miss;
     if (f) {
         const intptr_t d = (intptr_t)(uintptr_t)(void*)f - (intptr_t)(uintptr_t)(void*)&icf_lookup_miss;
-        if (d == (intptr_t)(int32_t)d && d != 0)
-            __atomic_store_n(&s_icf[h], ((uint64_t)a << 32) | (uint64_t)(uint32_t)(int32_t)d, __ATOMIC_RELAXED);
+        if (d == (intptr_t)(int32_t)d && d != 0) {
+            const uint64_t ent = ((uint64_t)(uint32_t)(int32_t)d << 32) | (uint64_t)a;
+            const uint64_t e0  = __atomic_load_n(&s_icf[sb], __ATOMIC_RELAXED);
+            const uint64_t e1  = __atomic_load_n(&s_icf[sb + 1u], __ATOMIC_RELAXED);
+            uint32_t slot;
+            if ((uint32_t)e0 == a || e0 == 0ull)      slot = sb;
+            else if ((uint32_t)e1 == a || e1 == 0ull) slot = sb + 1u;
+            else                                      slot = sb + (uint32_t)(m & 1u);
+            __atomic_store_n(&s_icf[slot], ent, __ATOMIC_RELEASE);
+        }
     }
-    const unsigned long long m = ++s_icf_miss;
     if ((m & (m - 1)) == 0 && m >= 1024 && m <= (1ull << 26))
         fprintf(stderr, "[ICF] v221B indirect-call front cache: %llu misses so far (power-of-2 report)\n", m);
     return f;
 }
+static inline ppu_fn icf_decode(uint64_t e)
+{
+    return (ppu_fn)(void*)(uintptr_t)((intptr_t)(uintptr_t)(void*)&icf_lookup_miss + (intptr_t)((int64_t)e >> 32));
+}
 static inline ppu_fn icf_lookup(uint32_t a)
 {
-    const uint32_t h = (a * 2654435761u) >> (32 - ICF_BITS);
-    const uint64_t e = __atomic_load_n(&s_icf[h], __ATOMIC_RELAXED);
+    const uint32_t sb = icf_set_base(a);
+    const uint64_t e0 = __atomic_load_n(&s_icf[sb], __ATOMIC_RELAXED);
     /* Sole caller guarantees a != 0; populated entries always carry a non-zero 32-bit delta. */
-    if (__builtin_expect((uint32_t)(e >> 32) == a, 1))
-        return (ppu_fn)(void*)(uintptr_t)((intptr_t)(uintptr_t)(void*)&icf_lookup_miss + (intptr_t)(int32_t)(uint32_t)e);
-    return icf_lookup_miss(a, h);
+    if (__builtin_expect((uint32_t)e0 == a, 1)) return icf_decode(e0);
+    const uint64_t e1 = __atomic_load_n(&s_icf[sb + 1u], __ATOMIC_RELAXED);
+    if (__builtin_expect((uint32_t)e1 == a, 1)) return icf_decode(e1);
+    return icf_lookup_miss(a, sb);
 }
 static void icf_verify(uint32_t a, ppu_fn got)   /* PS3_ICALL_FC=2: every fast-path hit re-checked against ppu_lookup */
 {
@@ -3179,7 +3222,7 @@ static int icall_fc_init(void)
 {
     const char* e = getenv("PS3_ICALL_FC");
     s_icall_fc = (e && *e == '0') ? 0 : (e && *e == '2') ? 2 : 1;
-    fprintf(stderr, "[ICF] v221B indirect-call fast path + %u-entry front cache: %s (PS3_ICALL_FC=0 = off, =2 = verify; ABX 0x100 = off)\n",
+    fprintf(stderr, "[ICF] v221B indirect-call fast path + %u-entry 2-way front cache: %s (PS3_ICALL_FC=0 = off, =2 = verify; ABX 0x100 = off)\n",
             (unsigned)ICF_N, s_icall_fc == 2 ? "ON + VERIFY" : s_icall_fc ? "ON" : "off");
     icf_update_mode();
     return s_icall_fc;
@@ -3193,12 +3236,17 @@ static void ps3_indirect_call_slow(ppu_context* ctx)
 {
     if (s_icall_fast < 0) icall_fast_init();
     if (s_icall_fast > 0 && !s_itl_on && s_icall_fc < 0) icall_fc_init();
-    if (__atomic_load_n(&s_icf_mode, __ATOMIC_ACQUIRE) == 2 && !(g_abx & 0x100)) {
+    int mode = __atomic_load_n(&s_icf_mode, __ATOMIC_ACQUIRE);
+    if (mode == 3 && __atomic_load_n(&g_hlestat_on, __ATOMIC_RELAXED) == 0) {
+        icf_update_mode();
+        mode = __atomic_load_n(&s_icf_mode, __ATOMIC_ACQUIRE);
+    }
+    if ((mode == 1 || mode == 2 || mode == 3) && !(g_abx & 0x100)) {
         const uint32_t addr = (uint32_t)ctx->ctr;
         const int depth = s_icall_depth;
         if (g_ab_mask != s_icall_ab && addr != 0 && (unsigned)depth <= 4000u) {
             const ppu_fn fn = icf_lookup(addr);
-            icf_verify(addr, fn);
+            if (__builtin_expect(mode == 2, 0)) icf_verify(addr, fn);
             if (fn) {
                 if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main++;
                 if (__builtin_expect(g_active_ctx != ctx, 0)) g_active_ctx = ctx;
@@ -3218,40 +3266,43 @@ static void ps3_indirect_call_slow(ppu_context* ctx)
 }
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
-    if (__builtin_expect(__atomic_load_n(&s_icf_mode, __ATOMIC_ACQUIRE) != 1 ||
-                         (g_abx & 0x100) != 0 || g_ab_mask == s_icall_ab, 0)) {
+    /* Single global cache-line check: mode == 1 guarantees fast+ICF, no verify,
+     * no ITL, no ABX 0x100, no AB bypass, and g_hlestat_on == 0. */
+    if (__builtin_expect(__atomic_load_n(&s_icf_mode, __ATOMIC_ACQUIRE) != 1, 0)) {
         ps3_indirect_call_slow(ctx);
         return;
     }
     const uint32_t addr = (uint32_t)ctx->ctr;
     int* const p_depth = &s_icall_depth;
-    ppu_context** const p_actx = &g_active_ctx;
-    void (**const p_tramp)(void*) = &g_trampoline_fn;
     const int depth = *p_depth;
     if (__builtin_expect(addr == 0u || (unsigned)depth > 4000u, 0)) {
         ps3_indirect_call_v96(ctx);
         return;
     }
-    const uint32_t h = (addr * 2654435761u) >> (32 - ICF_BITS);
-    const uint64_t e = __atomic_load_n(&s_icf[h], __ATOMIC_RELAXED);
+    const uint32_t sb = icf_set_base(addr);
+    const uint64_t e0 = __atomic_load_n(&s_icf[sb], __ATOMIC_RELAXED);
     ppu_fn fn;
-    if (__builtin_expect((uint32_t)(e >> 32) == addr, 1)) {
+    if (__builtin_expect((uint32_t)e0 == addr, 1)) {
         /* Guaranteed non-null: icf_lookup_miss only populates hits with non-zero 32-bit delta. */
-        fn = (ppu_fn)(void*)(uintptr_t)((intptr_t)(uintptr_t)(void*)&icf_lookup_miss + (intptr_t)(int32_t)(uint32_t)e);
+        fn = icf_decode(e0);
     } else {
-        fn = icf_lookup_miss(addr, h);
-        if (__builtin_expect(fn == nullptr, 0)) {
-            ps3_indirect_call_v96(ctx);
-            return;
+        const uint64_t e1 = __atomic_load_n(&s_icf[sb + 1u], __ATOMIC_RELAXED);
+        if (__builtin_expect((uint32_t)e1 == addr, 1)) {
+            fn = icf_decode(e1);
+        } else {
+            fn = icf_lookup_miss(addr, sb);
+            if (__builtin_expect(fn == nullptr, 0)) {
+                ps3_indirect_call_v96(ctx);
+                return;
+            }
         }
     }
-    if (__builtin_expect(g_hlestat_on > 0, 0) && ctx->thread_id == 1) g_icall_main++;   /* v213 HLESTAT count */
-    if (__builtin_expect(*p_actx != ctx, 0)) *p_actx = ctx;
+    if (__builtin_expect(g_active_ctx != ctx, 0)) g_active_ctx = ctx;
     *p_depth = depth + 1;
     fn(ctx);
-    while (__builtin_expect(*p_tramp != nullptr, 0)) {
-        void (*tf)(void*) = *p_tramp;
-        *p_tramp = 0;
+    while (__builtin_expect(g_trampoline_fn != nullptr, 0)) {
+        void (*tf)(void*) = g_trampoline_fn;
+        g_trampoline_fn = 0;
         tf(ctx);
     }
     *p_depth = depth;
@@ -4719,9 +4770,10 @@ static DWORD WINAPI ab_thread(LPVOID p)
     for (unsigned k = 0;; k++) {
         int m = masks[k % np];
         g_ab_phase = (int)k;
-        if (nx) { const int x = xs[k % nx]; g_abx = x;
+        if (nx) { const int x = xs[k % nx]; __atomic_store_n(&g_abx, x, __ATOMIC_RELEASE);
             fprintf(stderr, "[ABX] phase %u x 0x%02X (v132 factorial A/B bits)\n", k, x); }
-        g_ab_mask = m;
+        __atomic_store_n(&g_ab_mask, m, __ATOMIC_RELEASE);
+        icf_update_mode();
         fprintf(stderr, "[AB] phase %u mask 0x%X (phase index; owners: 1 = v97f/v98f off, 2 = PS3_MAIN_CORE off, 3 = v98f off + spin 2 ms, 4 = SPU_DMA_FAST off, 5 = v103C old global lwcond condvar, 6 = v103C lwcond poll LWCOND_POLL_LONG_MS)\n", k, m);
         fflush(stderr);
         Sleep(sec * 1000u);

@@ -104,7 +104,16 @@ const char* rsx_fp_opcode_name(u32 op)
 
 u32 rsx_fp_read_word(const u8* p)
 {
-    u32 be = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+    u32 be;
+    memcpy(&be, p, 4);
+#if defined(__clang__) || defined(__GNUC__)
+    be = __builtin_bswap32(be);
+#elif defined(_MSC_VER)
+    be = _byteswap_ulong(be);
+#else
+    be = ((be >> 24) & 0xFFu) | ((be >> 8) & 0xFF00u) |
+         ((be << 8) & 0xFF0000u) | ((be << 24) & 0xFF000000u);
+#endif
     return (be << 16) | (be >> 16);   /* 16-bit half-word swap */
 }
 
@@ -172,9 +181,10 @@ unsigned long long g_rsx_fp_nonfinite_constants = 0;
  * Substitute zero and count it so the underlying bad read stays visible. */
 u32 rsx_fp_sanitize_constant_word(u32 w)
 {
-    float f;
-    memcpy(&f, &w, sizeof f);
-    if (f == f && f <= 3.0e38f && f >= -3.0e38f)
+    /* Exact integer magnitude check for |f| <= 3.0e38f (bits 0x7F61B1E6u):
+     * rejects NaN (> 0x7F800000), +-Inf (== 0x7F800000), and |f| > 3.0e38f
+     * in a single integer compare with zero FP/XMM domain crossing. */
+    if (__builtin_expect((w & 0x7FFFFFFFu) <= 0x7F61B1E6u, 1))
         return w;
     g_rsx_fp_nonfinite_constants++;
     return 0;
@@ -211,13 +221,36 @@ int rsx_fp_collect_constants(
     return -1;
 }
 
+static inline u64 fp_hash_byte(u64 hash, u8 b)
+{
+    return (hash ^ (u64)b) * 1099511628211ull;
+}
+
+static inline u64 fp_hash_16(const u8* p, u64 h)
+{
+    h = fp_hash_byte(h, p[0]);  h = fp_hash_byte(h, p[1]);
+    h = fp_hash_byte(h, p[2]);  h = fp_hash_byte(h, p[3]);
+    h = fp_hash_byte(h, p[4]);  h = fp_hash_byte(h, p[5]);
+    h = fp_hash_byte(h, p[6]);  h = fp_hash_byte(h, p[7]);
+    h = fp_hash_byte(h, p[8]);  h = fp_hash_byte(h, p[9]);
+    h = fp_hash_byte(h, p[10]); h = fp_hash_byte(h, p[11]);
+    h = fp_hash_byte(h, p[12]); h = fp_hash_byte(h, p[13]);
+    h = fp_hash_byte(h, p[14]); h = fp_hash_byte(h, p[15]);
+    return h;
+}
+
 static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
 {
     const u8* bytes = (const u8*)data;
-    for (u32 i = 0; i < size; ++i) {
-        hash ^= bytes[i];
-        hash *= 1099511628211ull;
+    u32 i = 0;
+    for (; i + 4u <= size; i += 4u) {
+        hash = fp_hash_byte(hash, bytes[i + 0u]);
+        hash = fp_hash_byte(hash, bytes[i + 1u]);
+        hash = fp_hash_byte(hash, bytes[i + 2u]);
+        hash = fp_hash_byte(hash, bytes[i + 3u]);
     }
+    for (; i < size; ++i)
+        hash = fp_hash_byte(hash, bytes[i]);
     return hash;
 }
 
@@ -235,7 +268,7 @@ u64 rsx_fp_structural_hash(const u8* ucode, u32 max_bytes, u64 seed)
         const u32 w1 = rsx_fp_read_word(ucode + off + 4);
         const u32 w2 = rsx_fp_read_word(ucode + off + 8);
         const u32 w3 = rsx_fp_read_word(ucode + off + 12);
-        hash = fp_hash_bytes(ucode + off, 16, hash);
+        hash = fp_hash_16(ucode + off, hash);
         instruction_count++;
         off += 16;
         if (fp_instruction_has_constant(w1, w2, w3)) {
@@ -318,14 +351,54 @@ int rsx_vertex_constant_ring_plan(
 /* Bounded string appender. */
 typedef struct { char* p; u32 cap; u32 len; int ok; } Out;
 
-static void out_puts(Out* o, const char* s)
+static inline void out_bytes(Out* o, const char* s, u32 n)
 {
     if (!o->ok) return;
-    u32 n = (u32)strlen(s);
-    if (o->len + n + 1 > o->cap) { o->ok = 0; return; }
+    if (o->len + n + 1u > o->cap) { o->ok = 0; return; }
     memcpy(o->p + o->len, s, n);
     o->len += n;
     o->p[o->len] = '\0';
+}
+
+#define out_lit(o, lit) out_bytes((o), "" lit "", (u32)(sizeof("" lit "") - 1u))
+
+static inline void out_ch(Out* o, char ch)
+{
+    if (!o->ok) return;
+    if (o->len + 2u > o->cap) { o->ok = 0; return; }
+    o->p[o->len++] = ch;
+    o->p[o->len] = '\0';
+}
+
+static inline void out_u32(Out* o, u32 v)
+{
+    if (!o->ok) return;
+    if (v < 10u) {
+        out_ch(o, (char)('0' + v));
+        return;
+    }
+    char tmp[12];
+    u32 n = 0;
+    while (v) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    if (o->len + n + 1u > o->cap) { o->ok = 0; return; }
+    char* d = o->p + o->len;
+    while (n) *d++ = tmp[--n];
+    *d = '\0';
+    o->len = (u32)(d - o->p);
+}
+
+static inline void out_i32(Out* o, int v)
+{
+    if (v < 0) { out_ch(o, '-'); out_u32(o, (u32)(-(long long)v)); }
+    else       { out_u32(o, (u32)v); }
+}
+
+static void out_puts(Out* o, const char* s)
+{
+    out_bytes(o, s, (u32)strlen(s));
 }
 
 /* Decoded view of one source word. */
@@ -381,46 +454,54 @@ static const char* input_expr(u32 input_src)
     }
 }
 
-/* Build the swizzled/negated/abs'd HLSL for one source into `buf`. */
-static void emit_src(const Src* s, u32 input_src, const float* k, int has_k,
-                     int buffered, u32 constant_slot, char* buf, u32 bufsz)
+/* Build the swizzled/negated/abs'd HLSL for one source directly into `buf`.
+ * Returns byte length written (excluding NUL). */
+static inline u32 fmt_src_fast(const Src* s, u32 input_src, const float* k, int has_k,
+                               int buffered, u32 constant_slot, char* buf)
 {
-    char base[96];
+    Out o = { buf, 200u, 0u, 1 };
+    if (s->negate) out_lit(&o, "-(");
+    if (s->abs)    out_lit(&o, "abs(");
+    out_ch(&o, '(');
     if (s->type == FP_REG_TYPE_TEMP) {
-        snprintf(base, sizeof(base), "%s[%u]", s->half ? "h" : "r", s->index);
+        out_ch(&o, s->half ? 'h' : 'r');
+        out_ch(&o, '[');
+        out_u32(&o, s->index);
+        out_ch(&o, ']');
     } else if (s->type == FP_REG_TYPE_INPUT) {
-        snprintf(base, sizeof(base), "%s", input_expr(input_src));
+        out_puts(&o, input_expr(input_src));
     } else { /* CONST */
-        if (buffered && has_k)
-            snprintf(
-                base, sizeof(base), "fp_constants[%u]", constant_slot);
-        else if (has_k)
-            snprintf(base, sizeof(base), "float4(%g,%g,%g,%g)",
-                     k[0], k[1], k[2], k[3]);
-        else
-            snprintf(base, sizeof(base), "float4(0,0,0,0)");
+        if (buffered && has_k) {
+            out_lit(&o, "fp_constants[");
+            out_u32(&o, constant_slot);
+            out_ch(&o, ']');
+        } else if (has_k) {
+            char lit[128];
+            const int n = snprintf(lit, sizeof(lit), "float4(%g,%g,%g,%g)",
+                                   k[0], k[1], k[2], k[3]);
+            if (n > 0) out_bytes(&o, lit, (u32)n < sizeof(lit) ? (u32)n : (u32)(sizeof(lit) - 1u));
+        } else {
+            out_lit(&o, "float4(0,0,0,0)");
+        }
     }
-
-    char swz[160];
-    snprintf(swz, sizeof(swz), "(%s).%s", base, s->swz);
-
-    const char* pre = "";
-    const char* post = "";
-    if (s->abs)    { pre = "abs("; post = ")"; }
-    if (s->negate) snprintf(buf, bufsz, "-(%s%s%s)", pre, swz, post);
-    else           snprintf(buf, bufsz, "%s%s%s", pre, swz, post);
+    out_lit(&o, ").");
+    out_bytes(&o, s->swz, 4u);
+    if (s->abs)    out_ch(&o, ')');
+    if (s->negate) out_ch(&o, ')');
+    return o.len;
 }
 
 /* Dest write-mask letters from OPDEST bits 9..12 (X..W). */
-static void dest_mask(u32 op0, char* m)
+static inline u32 dest_mask_len(u32 op0, char* m)
 {
-    int n = 0;
+    u32 n = 0;
     if (op0 & (1u << (FP_OUT_MASK_SHIFT + 0))) m[n++] = 'x';
     if (op0 & (1u << (FP_OUT_MASK_SHIFT + 1))) m[n++] = 'y';
     if (op0 & (1u << (FP_OUT_MASK_SHIFT + 2))) m[n++] = 'z';
     if (op0 & (1u << (FP_OUT_MASK_SHIFT + 3))) m[n++] = 'w';
     if (n == 0) { m[0] = 'x'; m[1] = 'y'; m[2] = 'z'; m[3] = 'w'; n = 4; }
     m[n] = '\0';
+    return n;
 }
 
 /* CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS: when set, fragment output is fp32
@@ -465,16 +546,8 @@ static int rsx_fp_decompile_internal(
     if (!ucode || !out || out_size == 0) return -1;
 
     u32 buffered_constant_count = 0;
-    if (buffered) {
-        rsx_fp_constant_block constants;
-        const int result =
-            rsx_fp_collect_constants(ucode, max_bytes, &constants);
-        if (result < 0)
-            return -1;
-        buffered_constant_count = constants.count;
-    }
     if (out_constant_count)
-        *out_constant_count = buffered_constant_count;
+        *out_constant_count = 0;
 
     /* The BODY is emitted first and the preamble is inserted in front of it
      * afterwards. main's signature names the return type, and the return type
@@ -483,7 +556,7 @@ static int rsx_fp_decompile_internal(
      * Emitting the preamble here would mean guessing it. */
     Out o = { out, out_size, 0, 1 };
     out[0] = '\0';
-    out_puts(&o,
+    out_lit(&o,
         "    float4 r[48]; float4 h[48];\n"
         /* Fully initialise both register files: RSX programs routinely read a
          * register lane before writing it (the hardware reads undefined), but
@@ -494,8 +567,11 @@ static int rsx_fp_decompile_internal(
         "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n");
     const int depth_ctrl = (ctrl != RSX_FP_CTRL_AUTO) && (ctrl & FP_CTRL_DEPTH_EXPORT);
     if (depth_ctrl)
-        out_puts(&o, "    r[1].z = input.position.z;\n");
+        out_lit(&o, "    r[1].z = input.position.z;\n");
     const u32 body_start = o.len;
+    (void)body_start;
+    int touched_r1 = 0;
+    int ended = 0;
 
     /* Which colour export each register file received a write to, indexed
      * [half][target]. The whole file is tracked, not just target 0, because
@@ -517,11 +593,11 @@ static int rsx_fp_decompile_internal(
         /* Close blocks ending here, innermost first, then open an else. Ends
          * before elses, as RPCS3's FragmentProgramDecompiler::Decompile does. */
         while (n_blk > 0 && blk_end[n_blk - 1] == off) {
-            out_puts(&o, "    }\n");
+            out_lit(&o, "    }\n");
             loops_open -= blk_loop[--n_blk];
         }
         if (n_blk > 0 && blk_else[n_blk - 1] == off) {
-            out_puts(&o, "    } else {\n");
+            out_lit(&o, "    } else {\n");
             blk_else[n_blk - 1] = 0;
         }
         u32 w0 = rsx_fp_read_word(ucode + off + 0);
@@ -551,18 +627,21 @@ static int rsx_fp_decompile_internal(
         u32 cc_write  = (w1 & FP_COND_MOD_REG) ? 1u : 0u;
         static const char comp_c[4] = {'x','y','z','w'};
         char cswz[5];
-        for (int ci = 0; ci < 4; ci++)
-            cswz[ci] = comp_c[(w1 >> (FP_COND_SWZ_SHIFT + 2 * ci)) & 3];
+        cswz[0] = comp_c[(w1 >> (FP_COND_SWZ_SHIFT + 0)) & 3];
+        cswz[1] = comp_c[(w1 >> (FP_COND_SWZ_SHIFT + 2)) & 3];
+        cswz[2] = comp_c[(w1 >> (FP_COND_SWZ_SHIFT + 4)) & 3];
+        cswz[3] = comp_c[(w1 >> (FP_COND_SWZ_SHIFT + 6)) & 3];
         cswz[4] = '\0';
         /* HLSL comparison operator for the exec_if sign mask (matches the
          * oracle's SGE/SLE/SNE/SGT/SLT/SEQ selection in GetRawCond). */
         const char* cmp_op = "==";
-        if      (exec_gr && exec_eq) cmp_op = ">=";
-        else if (exec_lt && exec_eq) cmp_op = "<=";
-        else if (exec_gr && exec_lt) cmp_op = "!=";
-        else if (exec_gr)            cmp_op = ">";
-        else if (exec_lt)            cmp_op = "<";
-        else                         cmp_op = "==";  /* exec_eq only */
+        u32 cmp_len = 2u;
+        if      (exec_gr && exec_eq) { cmp_op = ">="; cmp_len = 2u; }
+        else if (exec_lt && exec_eq) { cmp_op = "<="; cmp_len = 2u; }
+        else if (exec_gr && exec_lt) { cmp_op = "!="; cmp_len = 2u; }
+        else if (exec_gr)            { cmp_op = ">";  cmp_len = 1u; }
+        else if (exec_lt)            { cmp_op = "<";  cmp_len = 1u; }
+        else                         { cmp_op = "=="; cmp_len = 2u; }
 
         Src s0, s1, s2;
         decode_src(w1, w1 & FP_SRC0_ABS, &s0);
@@ -575,7 +654,13 @@ static int rsx_fp_decompile_internal(
         int has_k = 0;
         if (s0.type == FP_REG_TYPE_CONST || s1.type == FP_REG_TYPE_CONST ||
             s2.type == FP_REG_TYPE_CONST) {
-            if (off + 16 <= max_bytes) {
+            if (buffered) {
+                if (off + 16 > max_bytes ||
+                    constant_slot >= RSX_FP_MAX_INLINE_CONSTANTS)
+                    return -1;
+                off += 16;
+                buffered_constant_count++;
+            } else if (off + 16 <= max_bytes) {
                 for (int i = 0; i < 4; i++) {
                     u32 cw = rsx_fp_sanitize_constant_word(
                         rsx_fp_read_word(ucode + off + i * 4));
@@ -586,58 +671,59 @@ static int rsx_fp_decompile_internal(
             has_k = 1;
         }
 
-        char a[200], b[200], c[200];
-        emit_src(
-            &s0, input_src, k, has_k, buffered, constant_slot,
-            a, sizeof(a));
-        emit_src(
-            &s1, input_src, k, has_k, buffered, constant_slot,
-            b, sizeof(b));
-        emit_src(
-            &s2, input_src, k, has_k, buffered, constant_slot,
-            c, sizeof(c));
-        if (has_k)
-            constant_slot++;
-
         /* Flow control: SRC1.branch set, and OPDEST's opcode field selects
-         * BRK/CAL/IFE/LOOP/REP/RET (RPCS3 RSXFragmentProgram.h, 0x40..0x45).
-         * IFE carries the else and end addresses in SRC1/SRC2 [0:30] as word
-         * offsets; LOOP/REP carry end/init/increment counters in SRC1 [2:9],
-         * [10:17], [19:26] and the end address in SRC2. The condition is the
-         * exec_if test on the first component of the condition swizzle.
-         * Skipping these ran both sides of every if/else: Crazy Taxi's uber
-         * material shader then overwrote its lit colour with a COLOR0 the
-         * vertex program never writes, and the whole city drew black. */
+         * BRK/CAL/IFE/LOOP/REP/RET (RPCS3 RSXFragmentProgram.h, 0x40..0x45). */
         if (is_branch) {
-            char cond[64], line[160];
-            if (is_uncond)
-                snprintf(cond, sizeof cond, "true");
-            else if (is_never)
-                snprintf(cond, sizeof cond, "false");
-            else
-                snprintf(cond, sizeof cond, "cc%u.%c %s 0.0", cc_read, cswz[0], cmp_op);
+            if (has_k)
+                constant_slot++;
             const u32 end_at = (w3 & 0x7FFFFFFFu) << 2;
             switch (opcode) {
             case 0x02: /* IFE */
             case 0x03: /* LOOP */
             case 0x04: /* REP */
                 if (n_blk == FP_MAX_BLOCKS || end_at <= off) {
-                    out_puts(&o, "    /* TODO: malformed flow-control op skipped */\n");
+                    out_lit(&o, "    /* TODO: malformed flow-control op skipped */\n");
                     break;
                 }
                 if (opcode == 0x02) {
                     const u32 else_at = (w2 & 0x7FFFFFFFu) << 2;
                     blk_else[n_blk] = else_at != end_at ? else_at : 0;
                     blk_loop[n_blk] = 0;
-                    snprintf(line, sizeof line, "    if (%s) {\n", cond);
+                    out_lit(&o, "    if (");
+                    if (is_uncond) out_lit(&o, "true");
+                    else if (is_never) out_lit(&o, "false");
+                    else {
+                        out_lit(&o, "cc");
+                        out_ch(&o, (char)('0' + cc_read));
+                        out_ch(&o, '.');
+                        out_ch(&o, cswz[0]);
+                        out_ch(&o, ' ');
+                        out_bytes(&o, cmp_op, cmp_len);
+                        out_lit(&o, " 0.0");
+                    }
+                    out_lit(&o, ") {\n");
                 } else {
                     const u32 end_n = (w2 >> 2) & 0xFFu, init = (w2 >> 10) & 0xFFu;
                     const u32 inc = (w2 >> 19) & 0xFFu;
                     blk_else[n_blk] = 0;
                     blk_loop[n_blk] = 1;
-                    snprintf(line, sizeof line,
-                             "    if (%s) [loop] for (int _l%d = %u; _l%d < %u; _l%d += %u) {\n",
-                             cond, n_loop, init, n_loop, end_n, n_loop, inc ? inc : 1u);
+                    out_lit(&o, "    if (");
+                    if (is_uncond) out_lit(&o, "true");
+                    else if (is_never) out_lit(&o, "false");
+                    else {
+                        out_lit(&o, "cc");
+                        out_ch(&o, (char)('0' + cc_read));
+                        out_ch(&o, '.');
+                        out_ch(&o, cswz[0]);
+                        out_ch(&o, ' ');
+                        out_bytes(&o, cmp_op, cmp_len);
+                        out_lit(&o, " 0.0");
+                    }
+                    out_lit(&o, ") [loop] for (int _l");
+                    out_i32(&o, n_loop); out_lit(&o, " = "); out_u32(&o, init);
+                    out_lit(&o, "; _l"); out_i32(&o, n_loop); out_lit(&o, " < "); out_u32(&o, end_n);
+                    out_lit(&o, "; _l"); out_i32(&o, n_loop); out_lit(&o, " += "); out_u32(&o, inc ? inc : 1u);
+                    out_lit(&o, ") {\n");
                     { static int n = 0; if ((n < 16 && n++ < 16))
                         fprintf(stderr, "[FP] %s loop init=%u end=%u inc=%u depth=%d\n",
                                 opcode == 0x03 ? "LOOP" : "REP", init, end_n, inc, loops_open + 1); }
@@ -645,249 +731,349 @@ static int rsx_fp_decompile_internal(
                     loops_open++;
                 }
                 blk_end[n_blk++] = end_at;
-                out_puts(&o, line);
                 break;
             case 0x00: /* BRK */
-                snprintf(line, sizeof line, "    if (%s) break;\n", cond);
-                if (loops_open) out_puts(&o, line);
+                if (loops_open) {
+                    out_lit(&o, "    if (");
+                    if (is_uncond) out_lit(&o, "true");
+                    else if (is_never) out_lit(&o, "false");
+                    else {
+                        out_lit(&o, "cc");
+                        out_ch(&o, (char)('0' + cc_read));
+                        out_ch(&o, '.');
+                        out_ch(&o, cswz[0]);
+                        out_ch(&o, ' ');
+                        out_bytes(&o, cmp_op, cmp_len);
+                        out_lit(&o, " 0.0");
+                    }
+                    out_lit(&o, ") break;\n");
+                }
                 break;
             default:   /* CAL / RET: no subroutine support yet */
-                out_puts(&o, "    /* TODO: CAL/RET flow-control op skipped */\n");
+                out_lit(&o, "    /* TODO: CAL/RET flow-control op skipped */\n");
                 break;
             }
-            if (w0 & FP_END) break;
+            if (w0 & FP_END) { ended = 1; break; }
             continue;
         }
 
-        /* Build the RHS expression for this opcode. */
-        char rhs[640];
+        char a[200], b[200], c[200];
+        u32 alen = 0, blen = 0, clen = 0;
+        if (opcode != OP_NOP && opcode != OP_FENCT && opcode != OP_FENCB && opcode != OP_KIL) {
+            alen = fmt_src_fast(&s0, input_src, k, has_k, buffered, constant_slot, a);
+            blen = fmt_src_fast(&s1, input_src, k, has_k, buffered, constant_slot, b);
+            clen = fmt_src_fast(&s2, input_src, k, has_k, buffered, constant_slot, c);
+        }
+        if (has_k)
+            constant_slot++;
+
+        int has_dest = !(w0 & FP_OUT_NONE);
+        if (opcode == OP_NOP || opcode == OP_FENCT || opcode == OP_FENCB) {
+            if (w0 & FP_END) { ended = 1; break; }
+            continue;
+        }
+        if (opcode == OP_KIL) {
+            if (!is_never) {
+                if (is_uncond) {
+                    out_lit(&o, "    discard;\n");
+                } else {
+                    out_lit(&o, "    if (any(cc");
+                    out_ch(&o, (char)('0' + cc_read));
+                    out_ch(&o, '.');
+                    out_bytes(&o, cswz, 4u);
+                    out_ch(&o, ' ');
+                    out_bytes(&o, cmp_op, cmp_len);
+                    out_lit(&o, " (float4)0)) discard;\n");
+                }
+            }
+            if (w0 & FP_END) { ended = 1; break; }
+            continue;
+        }
+
+        if (!(has_dest || set_cond)) {
+            if (w0 & FP_END) { ended = 1; break; }
+            continue;
+        }
+
+        /* Build the RHS expression directly into the output buffer when handled. */
         int handled = 1;
+        const u32 saved_len = o.len;
+        out_lit(&o, "    { float4 _v = (float4)(");
         switch (opcode) {
-        case OP_NOP: rhs[0] = '\0'; handled = 0; break;
-        case OP_MOV: snprintf(rhs, sizeof(rhs), "%s", a); break;
-        case OP_MUL: snprintf(rhs, sizeof(rhs), "(%s) * (%s)", a, b); break;
-        case OP_ADD: snprintf(rhs, sizeof(rhs), "(%s) + (%s)", a, b); break;
-        case OP_MAD: snprintf(rhs, sizeof(rhs), "(%s) * (%s) + (%s)", a, b, c); break;
-        case OP_DP3: snprintf(rhs, sizeof(rhs), "dot((%s).xyz, (%s).xyz)", a, b); break;
-        case OP_DP4: snprintf(rhs, sizeof(rhs), "dot((%s), (%s))", a, b); break;
-        case OP_MIN: snprintf(rhs, sizeof(rhs), "min((%s), (%s))", a, b); break;
-        case OP_MAX: snprintf(rhs, sizeof(rhs), "max((%s), (%s))", a, b); break;
-        case OP_FRC: snprintf(rhs, sizeof(rhs), "frac(%s)", a); break;
-        case OP_FLR: snprintf(rhs, sizeof(rhs), "floor(%s)", a); break;
-        case OP_RCP: snprintf(rhs, sizeof(rhs), "(1.0 / (%s).x)", a); break;
-        /* Real RSX RSQ ignores the input's sign — 1/sqrt(|x|), not 1/sqrt(x)
-         * (oracle: RPCS3 FragmentProgramDecompiler.cpp, "RSQ ignores the sign
-         * of the inputs (Metro Last Light, GTA4)"). The strict form NaN'd the
-         * normal-map Z-reconstruction (1-x²-y² measurably negative for most
-         * pixels, median -0.0078) and poisoned the whole lighting chain — the
-         * s25-s27 black/blue character class (scratch/s26_fp_bisect.md s27
-         * part 4; two independent shader pairs confirmed). */
-        case OP_RSQ: snprintf(rhs, sizeof(rhs), "rsqrt(abs((%s).x))", a); break;
-        case OP_EX2: snprintf(rhs, sizeof(rhs), "exp2((%s).x)", a); break;
-        case OP_LG2: snprintf(rhs, sizeof(rhs), "log2((%s).x)", a); break;
-        case OP_COS: snprintf(rhs, sizeof(rhs), "cos((%s).x)", a); break;
-        case OP_SIN: snprintf(rhs, sizeof(rhs), "sin((%s).x)", a); break;
-        case OP_POW: snprintf(rhs, sizeof(rhs), "pow((%s).x, (%s).x)", a, b); break;
-        case OP_DIV: snprintf(rhs, sizeof(rhs), "(%s) / (%s).x", a, b); break;
-        /* Real RSX DIVSQ shares RSQ's sign-ignoring sqrt on the denominator
-         * (oracle: RPCS3 FragmentProgramDecompiler.cpp's _builtin_sqrt macro,
-         * reused by _builtin_divsq) AND forces the result to exactly 0,
-         * component-wise, wherever the NUMERATOR component is 0 -- even if
-         * the denominator is also 0 (oracle: same file, "DIVSQ is not
-         * compliant. Result is 0 if numerator is 0 regardless of
-         * denominator", FragmentProgramDecompiler.cpp:1076). Using a true
-         * per-component select (HLSL vector `?:`, not lerp/mix) avoids NaN
-         * contamination from the 0/0 branch, matching the oracle's own note
-         * on why it can't use a blend here. */
+        case OP_MOV: out_bytes(&o, a, alen); break;
+        case OP_MUL:
+            out_ch(&o, '('); out_bytes(&o, a, alen); out_lit(&o, ") * (");
+            out_bytes(&o, b, blen); out_ch(&o, ')'); break;
+        case OP_ADD:
+            out_ch(&o, '('); out_bytes(&o, a, alen); out_lit(&o, ") + (");
+            out_bytes(&o, b, blen); out_ch(&o, ')'); break;
+        case OP_MAD:
+            out_ch(&o, '('); out_bytes(&o, a, alen); out_lit(&o, ") * (");
+            out_bytes(&o, b, blen); out_lit(&o, ") + ("); out_bytes(&o, c, clen); out_ch(&o, ')'); break;
+        case OP_DP3:
+            out_lit(&o, "dot(("); out_bytes(&o, a, alen); out_lit(&o, ").xyz, (");
+            out_bytes(&o, b, blen); out_lit(&o, ").xyz)"); break;
+        case OP_DP4:
+            out_lit(&o, "dot(("); out_bytes(&o, a, alen); out_lit(&o, "), (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_MIN:
+            out_lit(&o, "min(("); out_bytes(&o, a, alen); out_lit(&o, "), (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_MAX:
+            out_lit(&o, "max(("); out_bytes(&o, a, alen); out_lit(&o, "), (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_FRC:
+            out_lit(&o, "frac("); out_bytes(&o, a, alen); out_ch(&o, ')'); break;
+        case OP_FLR:
+            out_lit(&o, "floor("); out_bytes(&o, a, alen); out_ch(&o, ')'); break;
+        case OP_RCP:
+            out_lit(&o, "(1.0 / ("); out_bytes(&o, a, alen); out_lit(&o, ").x)"); break;
+        case OP_RSQ:
+            out_lit(&o, "rsqrt(abs(("); out_bytes(&o, a, alen); out_lit(&o, ").x))"); break;
+        case OP_EX2:
+            out_lit(&o, "exp2(("); out_bytes(&o, a, alen); out_lit(&o, ").x)"); break;
+        case OP_LG2:
+            out_lit(&o, "log2(("); out_bytes(&o, a, alen); out_lit(&o, ").x)"); break;
+        case OP_COS:
+            out_lit(&o, "cos(("); out_bytes(&o, a, alen); out_lit(&o, ").x)"); break;
+        case OP_SIN:
+            out_lit(&o, "sin(("); out_bytes(&o, a, alen); out_lit(&o, ").x)"); break;
+        case OP_POW:
+            out_lit(&o, "pow(("); out_bytes(&o, a, alen); out_lit(&o, ").x, (");
+            out_bytes(&o, b, blen); out_lit(&o, ").x)"); break;
+        case OP_DIV:
+            out_ch(&o, '('); out_bytes(&o, a, alen); out_lit(&o, ") / (");
+            out_bytes(&o, b, blen); out_lit(&o, ").x"); break;
         case OP_DIVSQ:
-            snprintf(rhs, sizeof(rhs),
-                     "(abs(%s) > 0.0 ? (%s) / sqrt(abs((%s).x)) : (float4)0.0)",
-                     a, a, b);
-            break;
-        case OP_DP2: snprintf(rhs, sizeof(rhs), "dot((%s).xy, (%s).xy)", a, b); break;
-        /* v46: NRM of a zero vector is 0 on the RSX (its multiplier follows the same "0 * x = 0"
-         * rule as DIVSQ above), not NaN. inFamous' character shaders build a bitangent from a
-         * vector they scale by 0 and NRM it; HLSL normalize() made NaN, the output guard wrote 0
-         * -> Cole and civilians had black normals. FP_NRM_ZERO=0 -> old normalize(). */
+            out_lit(&o, "(abs("); out_bytes(&o, a, alen); out_lit(&o, ") > 0.0 ? (");
+            out_bytes(&o, a, alen); out_lit(&o, ") / sqrt(abs((");
+            out_bytes(&o, b, blen); out_lit(&o, ").x)) : (float4)0.0)"); break;
+        case OP_DP2:
+            out_lit(&o, "dot(("); out_bytes(&o, a, alen); out_lit(&o, ").xy, (");
+            out_bytes(&o, b, blen); out_lit(&o, ").xy)"); break;
         case OP_NRM: {
             static int nz = -1;
             if (nz < 0) { const char* e = getenv("FP_NRM_ZERO"); nz = (e && *e == '0') ? 0 : 1; }
-            if (nz)
-                snprintf(rhs, sizeof(rhs),
-                         "float4((abs((%s).xyz) > 0.0 ? (%s).xyz * rsqrt(dot((%s).xyz, (%s).xyz)) : (float3)0.0), 1.0)",
-                         a, a, a, a);
-            else
-                snprintf(rhs, sizeof(rhs), "float4(normalize((%s).xyz), 1.0)", a);
+            if (nz) {
+                out_lit(&o, "float4((abs(("); out_bytes(&o, a, alen);
+                out_lit(&o, ").xyz) > 0.0 ? ("); out_bytes(&o, a, alen);
+                out_lit(&o, ").xyz * rsqrt(dot(("); out_bytes(&o, a, alen);
+                out_lit(&o, ").xyz, ("); out_bytes(&o, a, alen);
+                out_lit(&o, ").xyz)) : (float3)0.0), 1.0)");
+            } else {
+                out_lit(&o, "float4(normalize(("); out_bytes(&o, a, alen);
+                out_lit(&o, ").xyz), 1.0)");
+            }
             break;
         }
-        case OP_LRP: snprintf(rhs, sizeof(rhs), "lerp((%s), (%s), (%s))", c, b, a); break;
-        /* Lighting coefficients: (1, y, y > 0 ? 2^w : 0, 1) (RPCS3
-         * FragmentProgramDecompiler, RSX_FP_OPCODE_LIF). */
+        case OP_LRP:
+            out_lit(&o, "lerp(("); out_bytes(&o, c, clen); out_lit(&o, "), (");
+            out_bytes(&o, b, blen); out_lit(&o, "), ("); out_bytes(&o, a, alen); out_lit(&o, "))"); break;
         case OP_LIF:
-            snprintf(rhs, sizeof(rhs),
-                     "float4(1.0, (%s).y, (%s).y > 0.0 ? exp2((%s).w) : 0.0, 1.0)", a, a, a);
-            break;
-        /* Texture/branch fences: ordering hints with no result -- no-op. */
-        case OP_FENCT: case OP_FENCB: rhs[0] = '\0'; handled = 0; break;
-        case OP_SLT: snprintf(rhs, sizeof(rhs), "(float4)((%s) <  (%s))", a, b); break;
-        case OP_SGE: snprintf(rhs, sizeof(rhs), "(float4)((%s) >= (%s))", a, b); break;
-        case OP_SLE: snprintf(rhs, sizeof(rhs), "(float4)((%s) <= (%s))", a, b); break;
-        case OP_SGT: snprintf(rhs, sizeof(rhs), "(float4)((%s) >  (%s))", a, b); break;
-        case OP_SNE: snprintf(rhs, sizeof(rhs), "(float4)((%s) != (%s))", a, b); break;
-        case OP_SEQ: snprintf(rhs, sizeof(rhs), "(float4)((%s) == (%s))", a, b); break;
+            out_lit(&o, "float4(1.0, ("); out_bytes(&o, a, alen); out_lit(&o, ").y, (");
+            out_bytes(&o, a, alen); out_lit(&o, ").y > 0.0 ? exp2((");
+            out_bytes(&o, a, alen); out_lit(&o, ").w) : 0.0, 1.0)"); break;
+        case OP_SLT:
+            out_lit(&o, "(float4)(("); out_bytes(&o, a, alen); out_lit(&o, ") <  (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_SGE:
+            out_lit(&o, "(float4)(("); out_bytes(&o, a, alen); out_lit(&o, ") >= (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_SLE:
+            out_lit(&o, "(float4)(("); out_bytes(&o, a, alen); out_lit(&o, ") <= (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_SGT:
+            out_lit(&o, "(float4)(("); out_bytes(&o, a, alen); out_lit(&o, ") >  (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_SNE:
+            out_lit(&o, "(float4)(("); out_bytes(&o, a, alen); out_lit(&o, ") != (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
+        case OP_SEQ:
+            out_lit(&o, "(float4)(("); out_bytes(&o, a, alen); out_lit(&o, ") == (");
+            out_bytes(&o, b, blen); out_lit(&o, "))"); break;
         case OP_TEX:
+            if (tex_cube_mask) {
+                out_lit(&o, "rsx_tex"); out_u32(&o, tex_unit);
+            } else {
+                out_lit(&o, "rsx_tex["); out_u32(&o, tex_unit); out_ch(&o, ']');
+            }
+            out_lit(&o, ".Sample(rsx_samp["); out_u32(&o, tex_unit);
+            out_lit(&o, "], ("); out_bytes(&o, a, alen);
             if ((tex_cube_mask >> tex_unit) & 1u)
-                /* Cubemap: sample with the full 3-component direction vector. */
-                snprintf(rhs, sizeof(rhs),
-                         "rsx_tex%u.Sample(rsx_samp[%u], (%s).xyz)", tex_unit, tex_unit, a);
-            else if (tex_cube_mask)
-                snprintf(rhs, sizeof(rhs),
-                         "rsx_tex%u.Sample(rsx_samp[%u], (%s).xy)", tex_unit, tex_unit, a);
+                out_lit(&o, ").xyz)");
             else
-                snprintf(rhs, sizeof(rhs),
-                         "rsx_tex[%u].Sample(rsx_samp[%u], (%s).xy)", tex_unit, tex_unit, a);
+                out_lit(&o, ").xy)");
             break;
         case OP_TXP:
-            if ((tex_cube_mask >> tex_unit) & 1u)
-                /* Projective divide is meaningless for a cube lookup; sample
-                 * the direction directly. */
-                snprintf(rhs, sizeof(rhs),
-                         "rsx_tex%u.Sample(rsx_samp[%u], (%s).xyz)", tex_unit, tex_unit, a);
-            else if (tex_cube_mask)
-                snprintf(rhs, sizeof(rhs),
-                         "rsx_tex%u.Sample(rsx_samp[%u], (%s).xy / (%s).w)",
-                         tex_unit, tex_unit, a, a);
-            else
-                snprintf(rhs, sizeof(rhs),
-                         "rsx_tex[%u].Sample(rsx_samp[%u], (%s).xy / (%s).w)",
-                         tex_unit, tex_unit, a, a);
-            break;
-        case OP_TXB: case OP_TXL: {
-            /* Biased / explicit-LOD sample; bias or LOD is src1.x (RPCS3
-             * TEXTURE_SAMPLE2D_BIAS / _LOD). GH3's fret buttons and fret lines
-             * are TXB: unhandled, they sampled nothing and output alpha 0. */
-            const int cube = (tex_cube_mask >> tex_unit) & 1u;
-            char tn[32];
-            snprintf(tn, sizeof(tn), tex_cube_mask ? "rsx_tex%u" : "rsx_tex[%u]", tex_unit);
-            snprintf(rhs, sizeof(rhs), "%s.%s(rsx_samp[%u], (%s).%s, (%s).x)", tn,
-                     opcode == OP_TXB ? "SampleBias" : "SampleLevel", tex_unit, a,
-                     cube ? "xyz" : "xy", b);
-            break;
-        }
-        case OP_KIL:
-            /* Fragment kill. Predicated by the same exec_if condition as any
-             * other instruction (RPCS3 FragmentProgramDecompiler case
-             * RSX_FP_OPCODE_KIL: AddFlowOp("discard") under GetCond());
-             * unconditional encodings discard outright. Dropping this (the
-             * old TODO) rendered every alpha-cutout material as a solid
-             * quad. */
-            if (is_never) {
-                rhs[0] = '\0';
-            } else if (is_uncond) {
-                out_puts(&o, "    discard;\n");
+            if (tex_cube_mask) {
+                out_lit(&o, "rsx_tex"); out_u32(&o, tex_unit);
             } else {
-                char kil[128];
-                snprintf(kil, sizeof(kil),
-                         "    if (any(cc%u.%s %s (float4)0)) discard;\n",
-                         cc_read, cswz, cmp_op);
-                out_puts(&o, kil);
+                out_lit(&o, "rsx_tex["); out_u32(&o, tex_unit); out_ch(&o, ']');
             }
-            handled = 0;   /* no destination write */
+            out_lit(&o, ".Sample(rsx_samp["); out_u32(&o, tex_unit);
+            out_lit(&o, "], ("); out_bytes(&o, a, alen);
+            if ((tex_cube_mask >> tex_unit) & 1u) {
+                out_lit(&o, ").xyz)");
+            } else {
+                out_lit(&o, ").xy / ("); out_bytes(&o, a, alen); out_lit(&o, ").w)");
+            }
+            break;
+        case OP_TXB:
+        case OP_TXL:
+            if (tex_cube_mask) {
+                out_lit(&o, "rsx_tex"); out_u32(&o, tex_unit);
+            } else {
+                out_lit(&o, "rsx_tex["); out_u32(&o, tex_unit); out_ch(&o, ']');
+            }
+            if (opcode == OP_TXB)
+                out_lit(&o, ".SampleBias(rsx_samp[");
+            else
+                out_lit(&o, ".SampleLevel(rsx_samp[");
+            out_u32(&o, tex_unit);
+            out_lit(&o, "], ("); out_bytes(&o, a, alen);
+            if ((tex_cube_mask >> tex_unit) & 1u)
+                out_lit(&o, ").xyz, (");
+            else
+                out_lit(&o, ").xy, (");
+            out_bytes(&o, b, blen); out_lit(&o, ").x)");
             break;
         default:
-            out_puts(&o, "    /* TODO: unhandled FP opcode ");
+            o.len = saved_len;
+            if (o.ok) o.p[o.len] = '\0';
+            out_lit(&o, "    /* TODO: unhandled FP opcode ");
             out_puts(&o, rsx_fp_opcode_name(opcode));
-            out_puts(&o, " */\n");
+            out_lit(&o, " */\n");
             handled = 0;
             break;
         }
 
-        int has_dest = !(w0 & FP_OUT_NONE);
-        if (handled && (has_dest || set_cond)) {
+        if (handled) {
+            /* Track whether r[1] was actually emitted as a source operand. */
+            if (depth_ctrl && !touched_r1) {
+                const int uses_s0 = 1;
+                const int uses_s1 = (opcode == OP_MUL || opcode == OP_ADD || opcode == OP_MAD ||
+                                     opcode == OP_DP3 || opcode == OP_DP4 || opcode == OP_MIN ||
+                                     opcode == OP_MAX || opcode == OP_POW || opcode == OP_DIV ||
+                                     opcode == OP_DIVSQ || opcode == OP_DP2 || opcode == OP_LRP ||
+                                     opcode == OP_SLT || opcode == OP_SGE || opcode == OP_SLE ||
+                                     opcode == OP_SGT || opcode == OP_SNE || opcode == OP_SEQ ||
+                                     opcode == OP_TXB || opcode == OP_TXL);
+                const int uses_s2 = (opcode == OP_MAD || opcode == OP_LRP);
+                if ((uses_s0 && s0.type == FP_REG_TYPE_TEMP && !s0.half && s0.index == 1u) ||
+                    (uses_s1 && s1.type == FP_REG_TYPE_TEMP && !s1.half && s1.index == 1u) ||
+                    (uses_s2 && s2.type == FP_REG_TYPE_TEMP && !s2.half && s2.index == 1u))
+                    touched_r1 = 1;
+            }
             u32 dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT;
             int dst_half = (w0 & FP_OUT_HALF) ? 1 : 0;
-            const char* reg = dst_half ? "h" : "r";
+            char reg_c = dst_half ? 'h' : 'r';
             char m[5];
-            dest_mask(w0, m);
+            u32 mlen = dest_mask_len(w0, m);
 
-            const char* sat = (w0 & FP_OUT_SAT) ? " _v = saturate(_v);" : "";
+            if (depth_ctrl && has_dest && !dst_half && dst_idx == 1u)
+                touched_r1 = 1;
+
             /* NV40 per-instruction result-scale modifier (SRC1 word bits
-             * 28-30): 1/2/3 = *2/*4/*8, 5/6/7 = /2//4//8; applied to the
+             * 28-30): 1/2/3 = *2, *4, *8; 5/6/7 = /2, /4, /8; applied to the
              * result BEFORE saturate (RPCS3 FragmentProgramDecompiler.cpp
-             * SetDst, RSXFragmentProgram.h SRC1.scale:3). Dropped entirely
-             * until s32: draw 1625's two-tap box filter (÷2 on the final
-             * ADD) summed unaveraged -- the flat 2x composite gain behind
-             * the whiteout/overbright class (scratch/s32_gain_hunt.md). */
+             * SetDst, RSXFragmentProgram.h SRC1.scale:3). */
             u32 res_scale = (w2 >> 28) & 0x7u;
-            static const char* scale_txt[8] = { "", " * 2.0", " * 4.0", " * 8.0",
-                                                "", " / 2.0", " / 4.0", " / 8.0" };
+            static const char* const scale_txt[8] = { "", " * 2.0", " * 4.0", " * 8.0",
+                                                      "", " / 2.0", " / 4.0", " / 8.0" };
+            static const u8 scale_len[8] = { 0, 6, 6, 6, 0, 6, 6, 6 };
 
-            /* Broadcast the result to float4 first so the write-mask picks the
-             * CORRESPONDING components: `dst.w = rhs` would HLSL-truncate a
-             * vector rhs to its .x, but NV40 writes rhs.w to dst.w. Scalar
-             * results (DPx/RCP/...) replicate, which is also the hardware
-             * behavior. */
+            out_ch(&o, ')');
+            if (scale_len[res_scale]) out_bytes(&o, scale_txt[res_scale], scale_len[res_scale]);
+            out_ch(&o, ';');
+            if (w0 & FP_OUT_SAT) out_lit(&o, " _v = saturate(_v);");
+
             if (has_dest && is_uncond && !set_cond) {
-                /* Common unconditional path — kept byte-identical so the 39
-                 * non-predicated programs in this capture emit unchanged. */
-                char line[800];
-                snprintf(line, sizeof(line),
-                         "    { float4 _v = (float4)(%s)%s;%s %s[%u].%s = _v.%s; }\n",
-                         rhs, scale_txt[res_scale], sat, reg, dst_idx, m, m);
-                out_puts(&o, line);
+                /* Common unconditional path — kept byte-identical. */
+                out_ch(&o, ' ');
+                out_ch(&o, reg_c);
+                out_ch(&o, '[');
+                out_u32(&o, dst_idx);
+                out_lit(&o, "].");
+                out_bytes(&o, m, mlen);
+                out_lit(&o, " = _v.");
+                out_bytes(&o, m, mlen);
+                out_lit(&o, "; }\n");
             } else {
-                /* Predicated and/or CC-writing instruction. */
-                char buf[1200];
-                snprintf(buf, sizeof(buf),
-                         "    { float4 _v = (float4)(%s)%s;%s\n",
-                         rhs, scale_txt[res_scale], sat);
-                out_puts(&o, buf);
+                out_ch(&o, '\n');
                 if (has_dest) {
                     if (is_uncond) {
-                        snprintf(buf, sizeof(buf),
-                                 "      %s[%u].%s = _v.%s;\n", reg, dst_idx, m, m);
+                        out_lit(&o, "      ");
+                        out_ch(&o, reg_c);
+                        out_ch(&o, '[');
+                        out_u32(&o, dst_idx);
+                        out_lit(&o, "].");
+                        out_bytes(&o, m, mlen);
+                        out_lit(&o, " = _v.");
+                        out_bytes(&o, m, mlen);
+                        out_lit(&o, ";\n");
                     } else if (is_never) {
-                        snprintf(buf, sizeof(buf),
-                                 "      /* exec_if=none: write suppressed */\n");
+                        out_lit(&o, "      /* exec_if=none: write suppressed */\n");
                     } else {
-                        /* Per-component select gated by the CC sign test.
-                         * lerp(dst, _v, mask) == mask ? _v : dst since the
-                         * mask is exactly 0.0/1.0 from the bool->float cast. */
-                        /* v38: a TRUE per-component select, not lerp. lerp(dst, _v, 0)
-                         * is dst + (_v - dst) * 0 = NaN when _v is inf/NaN, but on the RSX
-                         * a masked-off write simply does not happen. Games guard pow/log/
-                         * rsq with exactly these predicates (inFamous: spec pow behind
-                         * N.H > 0), so lerp turned the guarded value into NaN -> the output
-                         * NaN guard -> black pixels. FP_LERP_SELECT=0 = old lerp. */
                         static int s_sel = -1;
                         if (s_sel < 0) { const char* e = getenv("FP_LERP_SELECT"); s_sel = (e && *e == '0') ? 0 : 1; }
-                        if (s_sel)
-                        snprintf(buf, sizeof(buf),
-                                 "      float4 _p = (float4)((cc%u).%s %s (float4)0.0);\n"
-                                 "      %s[%u].%s = (_p.%s != 0.0) ? _v.%s : %s[%u].%s;\n",
-                                 cc_read, cswz, cmp_op,
-                                 reg, dst_idx, m, m, m, reg, dst_idx, m);
-                        else
-                        snprintf(buf, sizeof(buf),
-                                 "      float4 _p = (float4)((cc%u).%s %s (float4)0.0);\n"
-                                 "      %s[%u].%s = lerp(%s[%u].%s, _v.%s, _p.%s);\n",
-                                 cc_read, cswz, cmp_op,
-                                 reg, dst_idx, m, reg, dst_idx, m, m, m);
+                        out_lit(&o, "      float4 _p = (float4)((cc");
+                        out_ch(&o, (char)('0' + cc_read));
+                        out_lit(&o, ").");
+                        out_bytes(&o, cswz, 4u);
+                        out_ch(&o, ' ');
+                        out_bytes(&o, cmp_op, cmp_len);
+                        out_lit(&o, " (float4)0.0);\n      ");
+                        out_ch(&o, reg_c);
+                        out_ch(&o, '[');
+                        out_u32(&o, dst_idx);
+                        out_lit(&o, "].");
+                        out_bytes(&o, m, mlen);
+                        if (s_sel) {
+                            out_lit(&o, " = (_p.");
+                            out_bytes(&o, m, mlen);
+                            out_lit(&o, " != 0.0) ? _v.");
+                            out_bytes(&o, m, mlen);
+                            out_lit(&o, " : ");
+                            out_ch(&o, reg_c);
+                            out_ch(&o, '[');
+                            out_u32(&o, dst_idx);
+                            out_lit(&o, "].");
+                            out_bytes(&o, m, mlen);
+                            out_lit(&o, ";\n");
+                        } else {
+                            out_lit(&o, " = lerp(");
+                            out_ch(&o, reg_c);
+                            out_ch(&o, '[');
+                            out_u32(&o, dst_idx);
+                            out_lit(&o, "].");
+                            out_bytes(&o, m, mlen);
+                            out_lit(&o, ", _v.");
+                            out_bytes(&o, m, mlen);
+                            out_lit(&o, ", _p.");
+                            out_bytes(&o, m, mlen);
+                            out_lit(&o, ");\n");
+                        }
                     }
-                    out_puts(&o, buf);
                 }
                 if (set_cond) {
-                    /* CC receives the destination value (post-select), masked;
-                     * for no-dest set_cond it receives the raw result. */
-                    if (has_dest)
-                        snprintf(buf, sizeof(buf),
-                                 "      cc%u.%s = %s[%u].%s;\n", cc_write, m, reg, dst_idx, m);
-                    else
-                        snprintf(buf, sizeof(buf),
-                                 "      cc%u.%s = _v.%s;\n", cc_write, m, m);
-                    out_puts(&o, buf);
+                    out_lit(&o, "      cc");
+                    out_ch(&o, (char)('0' + cc_write));
+                    out_ch(&o, '.');
+                    out_bytes(&o, m, mlen);
+                    out_lit(&o, " = ");
+                    if (has_dest) {
+                        out_ch(&o, reg_c);
+                        out_ch(&o, '[');
+                        out_u32(&o, dst_idx);
+                        out_lit(&o, "].");
+                        out_bytes(&o, m, mlen);
+                    } else {
+                        out_lit(&o, "_v.");
+                        out_bytes(&o, m, mlen);
+                    }
+                    out_lit(&o, ";\n");
                 }
-                out_puts(&o, "    }\n");
+                out_lit(&o, "    }\n");
             }
 
             if (has_dest) {
@@ -896,76 +1082,63 @@ static int rsx_fp_decompile_internal(
             }
         }
 
-        if (w0 & FP_END) break;
+        if (w0 & FP_END) { ended = 1; break; }
     }
+    if (buffered && !ended)
+        return -1;
+    if (out_constant_count)
+        *out_constant_count = buffered_constant_count;
     /* A block whose end address is at or past END never saw it: close it. */
     while (n_blk-- > 0)
-        out_puts(&o, "    }\n");
+        out_lit(&o, "    }\n");
 
-    /* Fragment color output register selection. The NV40 hardware picks the
-     * output from the SHADER_CONTROL word's 32_BITS_EXPORTS bit, not from
-     * whichever temp happened to be written: fp32-export programs output r0,
-     * fp16-export programs (the default) output h0 (RPCS3
-     * FragmentProgramDecompiler::BuildCode). Many real material/lighting
-     * shaders accumulate into fp32 temps (r2/r3/r4) but write their FINAL
-     * color to h0 — the old "wrote_r0 => return r0" heuristic returned a stale
-     * intermediate, producing flat/constant surfaces. */
     int half_exports;
     if (ctrl == RSX_FP_CTRL_AUTO) {
-        /* No control word (standalone tests): legacy heuristic. */
         half_exports = (wrote[0][0] || !wrote[1][0]) ? 0 : 1;
     } else {
         half_exports = (ctrl & FP_CTRL_32BIT_EXPORTS) ? 0 : 1;
     }
-    const char* export_file = half_exports ? "h" : "r";
+    const char export_c = half_exports ? 'h' : 'r';
 
-    /* How many colour targets the program feeds: one past the highest export
-     * register of the selected file it wrote. A program that writes only the
-     * first keeps the single-value return it has always had, byte for byte;
-     * only a program that reaches the second, third or fourth grows a struct.
-     * Writes to the OTHER file's export registers do not count -- r2/r3/r4 are
-     * ordinary temps under 16-bit exports, and accumulating into them while
-     * the colour goes to h0 is what most material shaders do. */
     u32 targets = 1;
     for (u32 t = FP_MAX_COLOR_TARGETS; t-- > 1; )
         if (wrote[half_exports][t]) { targets = t + 1; break; }
 
-    /* Depth export: only when the body actually touches r1 (RPCS3 leaves
-     * gl_FragDepth unwritten otherwise). Forces the struct return. */
-    const int depth_out = depth_ctrl && o.ok && strstr(out + body_start, "r[1]") != NULL;
+    /* Depth export: only when the body actually touches r1 (tracked during emit). */
+    const int depth_out = depth_ctrl && o.ok && touched_r1;
     if (targets == 1 && !depth_out) {
-        char tail[96];
-        snprintf(tail, sizeof(tail),
-                 "    float4 _o = %s[0];\n"
-                 "    return (_o == _o) ? _o : (float4)0;\n}\n", export_file);
-        out_puts(&o, tail);
+        out_lit(&o, "    float4 _o = ");
+        out_ch(&o, export_c);
+        out_lit(&o, "[0];\n    return (_o == _o) ? _o : (float4)0;\n}\n");
     } else {
-        /* Multiple render targets. The NaN guard is per target: a poisoned
-         * G-buffer plane is as fatal as a poisoned colour one, and the planes
-         * are computed independently. */
-        out_puts(&o, "    PSOutput _out;\n");
+        out_lit(&o, "    PSOutput _out;\n");
         for (u32 t = 0; t < targets; t++) {
-            char line[192];
-            snprintf(line, sizeof(line),
-                     "    float4 _o%u = %s[%u];\n"
-                     "    _out.t%u = (_o%u == _o%u) ? _o%u : (float4)0;\n",
-                     t, export_file, fp_export_reg[half_exports][t],
-                     t, t, t, t);
-            out_puts(&o, line);
+            out_lit(&o, "    float4 _o");
+            out_u32(&o, t);
+            out_lit(&o, " = ");
+            out_ch(&o, export_c);
+            out_ch(&o, '[');
+            out_u32(&o, fp_export_reg[half_exports][t]);
+            out_lit(&o, "];\n    _out.t");
+            out_u32(&o, t);
+            out_lit(&o, " = (_o");
+            out_u32(&o, t);
+            out_lit(&o, " == _o");
+            out_u32(&o, t);
+            out_lit(&o, ") ? _o");
+            out_u32(&o, t);
+            out_lit(&o, " : (float4)0;\n");
         }
         if (depth_out)
-            out_puts(&o, "    float _dz = r[1].z;\n"
-                         "    _out.depth = (_dz == _dz) ? saturate(_dz) : 1.0;\n");
-        out_puts(&o, "    return _out;\n}\n");
+            out_lit(&o, "    float _dz = r[1].z;\n"
+                        "    _out.depth = (_dz == _dz) ? saturate(_dz) : 1.0;\n");
+        out_lit(&o, "    return _out;\n}\n");
     }
 
-    /* Preamble: PSInput matches the backend's placeholder layout; temp/half
-     * register files; texture+sampler banks for TEX. Built here, in front of
-     * the body, now that the return type is known. */
     char preamble[2048];
     Out p = { preamble, sizeof(preamble), 0, 1 };
     preamble[0] = '\0';
-    out_puts(&p,
+    out_lit(&p,
         "struct PSInput {\n"
         "    float4 position : SV_POSITION; float4 col0 : COLOR0; float4 col1 : COLOR1;\n"
         "    float4 fog : FOG;\n"
@@ -973,48 +1146,44 @@ static int rsx_fp_decompile_internal(
         "    float4 tc4:TEXCOORD4; float4 tc5:TEXCOORD5; float4 tc6:TEXCOORD6; float4 tc7:TEXCOORD7;\n"
         "    bool rsx_face : SV_IsFrontFace;\n"
         "};\n");
-    /* Texture bank. With no cube units (the default) emit the exact legacy
-     * array declaration so 2D-only programs are byte-identical. When any unit
-     * is a cubemap, declare each unit individually at its t-register so the
-     * cube units can be TextureCube while the rest stay Texture2D. */
     if (tex_cube_mask == 0) {
-        out_puts(&p, "Texture2D    rsx_tex[16] : register(t0);\n");
+        out_lit(&p, "Texture2D    rsx_tex[16] : register(t0);\n");
     } else {
-        char decl[64];
         for (u32 u = 0; u < 16; u++) {
-            snprintf(decl, sizeof(decl), "%s rsx_tex%u : register(t%u);\n",
-                     ((tex_cube_mask >> u) & 1u) ? "TextureCube" : "Texture2D  ", u, u);
-            out_puts(&p, decl);
+            if ((tex_cube_mask >> u) & 1u)
+                out_lit(&p, "TextureCube rsx_tex");
+            else
+                out_lit(&p, "Texture2D   rsx_tex");
+            out_u32(&p, u);
+            out_lit(&p, " : register(t");
+            out_u32(&p, u);
+            out_lit(&p, ");\n");
         }
     }
-    out_puts(&p,
-        "SamplerState rsx_samp[16] : register(s0);\n"
-    );
+    out_lit(&p, "SamplerState rsx_samp[16] : register(s0);\n");
     if (buffered) {
-        char constants_decl[192];
-        snprintf(
-            constants_decl, sizeof(constants_decl),
-            "cbuffer PSConstants : register(b1) {\n"
-            "    float4 fp_constants[%u];\n"
-            "    float4 fp_alpha;\n"
-            "};\n",
-            buffered_constant_count ? buffered_constant_count : 1u);
-        out_puts(&p, constants_decl);
+        out_lit(&p, "cbuffer PSConstants : register(b1) {\n"
+                    "    float4 fp_constants[");
+        out_u32(&p, buffered_constant_count ? buffered_constant_count : 1u);
+        out_lit(&p, "];\n"
+                    "    float4 fp_alpha;\n"
+                    "};\n");
     }
     if (targets == 1 && !depth_out) {
-        out_puts(&p, "float4 main(PSInput input) : SV_TARGET {\n");
+        out_lit(&p, "float4 main(PSInput input) : SV_TARGET {\n");
     } else {
-        out_puts(&p, "struct PSOutput {\n");
+        out_lit(&p, "struct PSOutput {\n");
         for (u32 t = 0; t < targets; t++) {
-            char member[64];
-            snprintf(member, sizeof(member),
-                     "    float4 t%u : SV_TARGET%u;\n", t, t);
-            out_puts(&p, member);
+            out_lit(&p, "    float4 t");
+            out_u32(&p, t);
+            out_lit(&p, " : SV_TARGET");
+            out_u32(&p, t);
+            out_lit(&p, ";\n");
         }
         if (depth_out)
-            out_puts(&p, "    float depth : SV_Depth;\n");
-        out_puts(&p, "};\n"
-                     "PSOutput main(PSInput input) {\n");
+            out_lit(&p, "    float depth : SV_Depth;\n");
+        out_lit(&p, "};\n"
+                    "PSOutput main(PSInput input) {\n");
     }
 
     if (!o.ok || !p.ok) return -1;
@@ -1127,6 +1296,19 @@ static int fp_returns_struct(const char* hlsl)
     return strstr(hlsl, "struct PSOutput") != NULL;
 }
 
+/* Reverse-search for the final "    return " marker (almost always in the last ~80 bytes). */
+static char* fp_find_last_return(char* hlsl, size_t len)
+{
+    static const char needle[] = "    return ";
+    const size_t nlen = sizeof(needle) - 1u;
+    if (len < nlen) return NULL;
+    for (size_t i = len - nlen + 1u; i-- > 0; ) {
+        if (hlsl[i] == ' ' && memcmp(hlsl + i, needle, nlen) == 0)
+            return hlsl + i;
+    }
+    return NULL;
+}
+
 int rsx_fp_apply_alpha_test(char* hlsl, u32 out_size, u32 func, float ref)
 {
     if (!hlsl || out_size == 0)
@@ -1136,20 +1318,19 @@ int rsx_fp_apply_alpha_test(char* hlsl, u32 out_size, u32 func, float ref)
     if (cmp == 7u)
         return 0;
 
-    char* marker = NULL;
-    for (char* p = strstr(hlsl, "    return "); p;
-         p = strstr(p + 1, "    return "))
-        marker = p;
+    const size_t hlen = strlen(hlsl);
+    char* marker = fp_find_last_return(hlsl, hlen);
     if (!marker)
         return -1;
-    char* expression = marker + strlen("    return ");
+    char* expression = marker + 11u;
     char* terminator = strstr(expression, ";\n}\n");
     if (!terminator || terminator == expression ||
         (size_t)(terminator - expression) >= 96)
         return -1;
     char output[96];
-    memcpy(output, expression, (size_t)(terminator - expression));
-    output[terminator - expression] = '\0';
+    const size_t expr_len = (size_t)(terminator - expression);
+    memcpy(output, expression, expr_len);
+    output[expr_len] = '\0';
 
     const int mrt = fp_returns_struct(hlsl);
     char pass[96];
@@ -1181,39 +1362,41 @@ int rsx_fp_apply_alpha_test_buffered(
     if (cmp == 7u)
         return 0;
 
-    char* marker = NULL;
-    for (char* p = strstr(hlsl, "    return "); p;
-         p = strstr(p + 1, "    return "))
-        marker = p;
+    const size_t hlen = strlen(hlsl);
+    char* marker = fp_find_last_return(hlsl, hlen);
     if (!marker)
         return -1;
-    char* expression = marker + strlen("    return ");
+    char* expression = marker + 11u;
     char* terminator = strstr(expression, ";\n}\n");
     if (!terminator || terminator == expression ||
         (size_t)(terminator - expression) >= 96)
         return -1;
+    const size_t expr_len = (size_t)(terminator - expression);
     char output[96];
-    memcpy(output, expression, (size_t)(terminator - expression));
-    output[terminator - expression] = '\0';
-
+    memcpy(output, expression, expr_len);
     const int mrt = fp_returns_struct(hlsl);
-    char pass[96];
-    fp_alpha_pass_expr(cmp, mrt ? "_rsx_out.t0" : "_rsx_out", pass, sizeof(pass));
-    char suffix[512];
-    const int n = snprintf(
-        suffix, sizeof(suffix),
-        "    %s _rsx_out = %s;\n"
-        "    const float _rsx_alpha_ref = fp_alpha.x;\n"
-        "    if (!(%s)) discard;\n"
-        "    return _rsx_out;\n}\n",
-        mrt ? "PSOutput" : "float4", output, pass);
-    if (n < 0 || (u32)n >= sizeof(suffix))
-        return -1;
+    static const char* const op[8] = { NULL, "<", "==", "<=", ">", "!=", ">=", NULL };
+
     const size_t prefix = (size_t)(marker - hlsl);
-    if (prefix + (size_t)n + 1 > out_size)
-        return -1;
-    memcpy(marker, suffix, (size_t)n + 1);
-    return 1;
+    Out so = { marker, out_size - (u32)prefix, 0u, 1 };
+    if (mrt)
+        out_lit(&so, "    PSOutput _rsx_out = ");
+    else
+        out_lit(&so, "    float4 _rsx_out = ");
+    out_bytes(&so, output, (u32)expr_len);
+    out_lit(&so, ";\n    const float _rsx_alpha_ref = fp_alpha.x;\n    if (!(");
+    if (cmp == 0 || cmp >= 7 || !op[cmp]) {
+        out_lit(&so, "false");
+    } else {
+        if (mrt)
+            out_lit(&so, "_rsx_out.t0.a ");
+        else
+            out_lit(&so, "_rsx_out.a ");
+        out_puts(&so, op[cmp]);
+        out_lit(&so, " _rsx_alpha_ref");
+    }
+    out_lit(&so, ")) discard;\n    return _rsx_out;\n}\n");
+    return so.ok ? 1 : -1;
 }
 
 /* --- kept from this tree when adopting the newer decompiler ---------------
@@ -1279,7 +1462,15 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
         u32 w1 = rsx_fp_read_word(ucode + off + 4);
         u32 w2 = rsx_fp_read_word(ucode + off + 8);
         u32 w3 = rsx_fp_read_word(ucode + off + 12);
-        for (u32 i = 0; i < 16; i++) { h ^= ucode[off + i]; h *= 16777619u; }
+        const u8* p = ucode + off;
+        h = (h ^ p[0])  * 16777619u; h = (h ^ p[1])  * 16777619u;
+        h = (h ^ p[2])  * 16777619u; h = (h ^ p[3])  * 16777619u;
+        h = (h ^ p[4])  * 16777619u; h = (h ^ p[5])  * 16777619u;
+        h = (h ^ p[6])  * 16777619u; h = (h ^ p[7])  * 16777619u;
+        h = (h ^ p[8])  * 16777619u; h = (h ^ p[9])  * 16777619u;
+        h = (h ^ p[10]) * 16777619u; h = (h ^ p[11]) * 16777619u;
+        h = (h ^ p[12]) * 16777619u; h = (h ^ p[13]) * 16777619u;
+        h = (h ^ p[14]) * 16777619u; h = (h ^ p[15]) * 16777619u;
         off += 16;
         int is_branch = (w2 & FP_BRANCH) != 0;
         int has_k = !is_branch &&

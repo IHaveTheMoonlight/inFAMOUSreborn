@@ -672,8 +672,30 @@ pub fn AudioRuntime.unset_personal_device(mut rt: AudioRuntime, stream: i32) -> 
 pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u64 {
     let ns = CELL_AUDIO_BLOCK_SAMPLES
     let stereo_len = ns * 2u64
-    for i in 0u64..stereo_len {
-        rt.mix_buffer[i] = 0.0f32
+    simd_zero_f32_slice(mut rt.mix_buffer.items.slice_mut(0u64, stereo_len))
+    let use_plc = !(rt.plc_mode is .Off)
+    let plc_tmp: Vec<f32> = []
+    if use_plc {
+        plc_tmp = Vec.with_capacity<f32>(stereo_len)
+        for _z in 0u64..stereo_len {
+            plc_tmp.push(0.0f32)
+        }
+    }
+    let c_coeff = match rt.downmix_profile {
+        .Itu71 => ITU_COEFF_CENTER,
+        .LegacyCellAudio => LEGACY_COEFF_CENTER,
+    }
+    let lfe_coeff = match rt.downmix_profile {
+        .Itu71 => ITU_COEFF_LFE,
+        .LegacyCellAudio => LEGACY_COEFF_LFE,
+    }
+    let r_coeff = match rt.downmix_profile {
+        .Itu71 => ITU_COEFF_REAR,
+        .LegacyCellAudio => LEGACY_COEFF_REAR,
+    }
+    let s_coeff = match rt.downmix_profile {
+        .Itu71 => ITU_COEFF_SIDE,
+        .LegacyCellAudio => LEGACY_COEFF_SIDE,
     }
 
     for p in 0u64..CELL_AUDIO_PORT_MAX {
@@ -712,12 +734,10 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
         let block_bytes = (block_idx * block_floats * 4u64).to_u32()
         let block_ea = rt.ports[p].port_addr + block_bytes
 
-        let blk_empty = guest_block_is_empty(vm, block_ea, block_floats)
-        let missing = if rt.sentinel_enabled {
-            guest_block_is_unwritten(vm, block_ea, block_floats)
-        } else {
-            blk_empty
-        }
+        // Wave 36: classify empty vs unwritten (sentinel) blocks in one scan.
+        let block_flags = guest_block_flags(vm, block_ea, block_floats)
+        let blk_empty = block_flags.0
+        let missing = if rt.sentinel_enabled { block_flags.1 } else { blk_empty }
         let hole = rt.ports[p].recent_activity > 0i32 && missing
         let stall = false
 
@@ -751,54 +771,231 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
             rt.ports[p].stall_run = 0u32
         }
 
-        let port_tmp = Vec.with_capacity<f32>(stereo_len)
-        for s in 0u64..ns {
-            let level = if ramping {
-                let t = (s + 1u64).to_f32() / ns.to_f32()
-                start_lvl + (end_lvl - start_lvl) * t
-            } else {
-                end_lvl
-            }
-            let frame_ea = block_ea + (s * nch * 4u64).to_u32()
-            let left: f32 = 0.0f32
-            let right: f32 = 0.0f32
-            if nch >= 8u64 {
-                let fl = vm.read_f32(frame_ea)
-                let fr = vm.read_f32(frame_ea + 4u32)
-                let cc = vm.read_f32(frame_ea + 8u32)
-                let lfe = vm.read_f32(frame_ea + 12u32)
-                let rl = vm.read_f32(frame_ea + 16u32)
-                let rr = vm.read_f32(frame_ea + 20u32)
-                let sl = vm.read_f32(frame_ea + 24u32)
-                let sr = vm.read_f32(frame_ea + 28u32)
-                let (dl, dr) = downmix_8ch_frame(fl, fr, cc, lfe, rl, rr, sl, sr, rt.downmix_profile)
-                left = dl * level
-                right = dr * level
-            } else if nch >= 2u64 {
-                left = vm.read_f32(frame_ea) * level
-                right = vm.read_f32(frame_ea + 4u32) * level
-            } else {
-                let mono = vm.read_f32(frame_ea) * level
-                left = mono
-                right = mono
-            }
-            port_tmp.push(left)
-            port_tmp.push(right)
+        let mix_slice = rt.mix_buffer.items.slice_mut(0u64, stereo_len)
+        let block_total_bytes = block_floats * 4u64
+        let chunk_off = (block_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+        let single_chunk = (chunk_off + block_total_bytes <= ps3_vm.VM_CHUNK_SIZE)
+        let chunk_slot: i32 = if single_chunk {
+            vm.page_dir[(block_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+        } else {
+            -1i32
         }
-        rt.ports[p].current_level = end_lvl
 
-        if !(rt.plc_mode is .Off) {
-            let (concealed, faded_in) = apply_plc(mut rt.ports[p].plc, mut port_tmp, rt.plc_mode, hole, blk_empty)
+        if !use_plc {
+            // Zero-allocation fast path: accumulate BE->LE directly into rt.mix_buffer.
+            if single_chunk && chunk_slot >= 0i32 && !ramping && end_lvl != 0.0f32 {
+                let chunk = vm.chunks[chunk_slot.to_u64()].view_of()
+                let vg = std.simd.f32x4.splat(end_lvl)
+                if nch == 2u64 {
+                    let s: u64 = 0u64
+                    let end8 = ns & 0xFFFFFFFFFFFFFFF8u64
+                    while s < end8 {
+                        let in_off = chunk_off + s * 8u64
+                        let vs0 = simd_load_f32x4_be(chunk, in_off)
+                        let vs1 = simd_load_f32x4_be(chunk, in_off + 16u64)
+                        let vs2 = simd_load_f32x4_be(chunk, in_off + 32u64)
+                        let vs3 = simd_load_f32x4_be(chunk, in_off + 48u64)
+                        let out_i = s * 2u64
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs0, vg, std.simd.f32x4.load_slice(mix_slice, out_i)), mut mix_slice, out_i)
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs1, vg, std.simd.f32x4.load_slice(mix_slice, out_i + 4u64)), mut mix_slice, out_i + 4u64)
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs2, vg, std.simd.f32x4.load_slice(mix_slice, out_i + 8u64)), mut mix_slice, out_i + 8u64)
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs3, vg, std.simd.f32x4.load_slice(mix_slice, out_i + 12u64)), mut mix_slice, out_i + 12u64)
+                        s = s + 8u64
+                    }
+                    while s < ns {
+                        let vs = simd_load_f32x4_be(chunk, chunk_off + s * 8u64)
+                        let out_i = s * 2u64
+                        let va = std.simd.f32x4.load_slice(mix_slice, out_i)
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, vg, va), mut mix_slice, out_i)
+                        s = s + 2u64
+                    }
+                } else if nch == 8u64 {
+                    let s: u64 = 0u64
+                    let end4 = ns & 0xFFFFFFFFFFFFFFFCu64
+                    while s < end4 {
+                        let b0 = chunk_off + s * 32u64
+                        let a0 = simd_load_f32x4_be(chunk, b0)
+                        let a0b = simd_load_f32x4_be(chunk, b0 + 16u64)
+                        let c0 = std.f32.fma(std.simd.f32x4.lane(a0, 2u64), c_coeff, std.simd.f32x4.lane(a0, 3u64) * lfe_coeff)
+                        let l0 = std.f32.fma(std.simd.f32x4.lane(a0b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a0b, 0u64), r_coeff, std.simd.f32x4.lane(a0, 0u64) + c0))
+                        let r0 = std.f32.fma(std.simd.f32x4.lane(a0b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a0b, 1u64), r_coeff, std.simd.f32x4.lane(a0, 1u64) + c0))
+
+                        let b1 = b0 + 32u64
+                        let a1 = simd_load_f32x4_be(chunk, b1)
+                        let a1b = simd_load_f32x4_be(chunk, b1 + 16u64)
+                        let c1 = std.f32.fma(std.simd.f32x4.lane(a1, 2u64), c_coeff, std.simd.f32x4.lane(a1, 3u64) * lfe_coeff)
+                        let l1 = std.f32.fma(std.simd.f32x4.lane(a1b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a1b, 0u64), r_coeff, std.simd.f32x4.lane(a1, 0u64) + c1))
+                        let r1 = std.f32.fma(std.simd.f32x4.lane(a1b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a1b, 1u64), r_coeff, std.simd.f32x4.lane(a1, 1u64) + c1))
+
+                        let b2 = b0 + 64u64
+                        let a2 = simd_load_f32x4_be(chunk, b2)
+                        let a2b = simd_load_f32x4_be(chunk, b2 + 16u64)
+                        let c2 = std.f32.fma(std.simd.f32x4.lane(a2, 2u64), c_coeff, std.simd.f32x4.lane(a2, 3u64) * lfe_coeff)
+                        let l2 = std.f32.fma(std.simd.f32x4.lane(a2b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a2b, 0u64), r_coeff, std.simd.f32x4.lane(a2, 0u64) + c2))
+                        let r2 = std.f32.fma(std.simd.f32x4.lane(a2b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a2b, 1u64), r_coeff, std.simd.f32x4.lane(a2, 1u64) + c2))
+
+                        let b3 = b0 + 96u64
+                        let a3 = simd_load_f32x4_be(chunk, b3)
+                        let a3b = simd_load_f32x4_be(chunk, b3 + 16u64)
+                        let c3 = std.f32.fma(std.simd.f32x4.lane(a3, 2u64), c_coeff, std.simd.f32x4.lane(a3, 3u64) * lfe_coeff)
+                        let l3 = std.f32.fma(std.simd.f32x4.lane(a3b, 2u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a3b, 0u64), r_coeff, std.simd.f32x4.lane(a3, 0u64) + c3))
+                        let r3 = std.f32.fma(std.simd.f32x4.lane(a3b, 3u64), s_coeff, std.f32.fma(std.simd.f32x4.lane(a3b, 1u64), r_coeff, std.simd.f32x4.lane(a3, 1u64) + c3))
+
+                        let out_i = s * 2u64
+                        let va0 = std.simd.f32x4.load_slice(mix_slice, out_i)
+                        let va1 = std.simd.f32x4.load_slice(mix_slice, out_i + 4u64)
+                        let vs0 = std.simd.f32x4.from_array([l0, r0, l1, r1])
+                        let vs1 = std.simd.f32x4.from_array([l2, r2, l3, r3])
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs0, vg, va0), mut mix_slice, out_i)
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs1, vg, va1), mut mix_slice, out_i + 4u64)
+                        s = s + 4u64
+                    }
+                    while s < ns {
+                        let b0 = chunk_off + s * 32u64
+                        let b1 = b0 + 32u64
+                        let v0b = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b0))
+                        let v0c = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b0 + 16u64))
+                        let c0 = std.f32.fma(v0b[2], c_coeff, v0b[3] * lfe_coeff)
+                        let l0 = std.f32.fma(v0c[2], s_coeff, std.f32.fma(v0c[0], r_coeff, v0b[0] + c0))
+                        let r0 = std.f32.fma(v0c[3], s_coeff, std.f32.fma(v0c[1], r_coeff, v0b[1] + c0))
+
+                        let v1b = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b1))
+                        let v1c = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, b1 + 16u64))
+                        let c1 = std.f32.fma(v1b[2], c_coeff, v1b[3] * lfe_coeff)
+                        let l1 = std.f32.fma(v1c[2], s_coeff, std.f32.fma(v1c[0], r_coeff, v1b[0] + c1))
+                        let r1 = std.f32.fma(v1c[3], s_coeff, std.f32.fma(v1c[1], r_coeff, v1b[1] + c1))
+
+                        let out_i = s * 2u64
+                        let va = std.simd.f32x4.load_slice(mix_slice, out_i)
+                        let vs = std.simd.f32x4.from_array([l0, r0, l1, r1])
+                        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vs, vg, va), mut mix_slice, out_i)
+                        s = s + 2u64
+                    }
+                } else if nch > 8u64 {
+                    for s in 0u64..ns {
+                        let bo = chunk_off + s * nch * 4u64
+                        let va = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, bo))
+                        let vb = std.simd.f32x4.to_array(simd_load_f32x4_be(chunk, bo + 16u64))
+                        let cm = std.f32.fma(va[2], c_coeff, va[3] * lfe_coeff)
+                        let l = std.f32.fma(vb[2], s_coeff, std.f32.fma(vb[0], r_coeff, va[0] + cm))
+                        let r = std.f32.fma(vb[3], s_coeff, std.f32.fma(vb[1], r_coeff, va[1] + cm))
+                        let out_i = s * 2u64
+                        mix_slice[out_i] = std.f32.fma(l, end_lvl, mix_slice[out_i])
+                        mix_slice[out_i + 1u64] = std.f32.fma(r, end_lvl, mix_slice[out_i + 1u64])
+                    }
+                } else if nch >= 2u64 {
+                    for s in 0u64..ns {
+                        let bo = chunk_off + s * nch * 4u64
+                        let out_i = s * 2u64
+                        mix_slice[out_i] = std.f32.fma(ps3_core.read_be_f32(chunk, bo), end_lvl, mix_slice[out_i])
+                        mix_slice[out_i + 1u64] = std.f32.fma(ps3_core.read_be_f32(chunk, bo + 4u64), end_lvl, mix_slice[out_i + 1u64])
+                    }
+                } else {
+                    for s in 0u64..ns {
+                        let mono = ps3_core.read_be_f32(chunk, chunk_off + s * 4u64) * end_lvl
+                        let out_i = s * 2u64
+                        mix_slice[out_i] = mix_slice[out_i] + mono
+                        mix_slice[out_i + 1u64] = mix_slice[out_i + 1u64] + mono
+                    }
+                }
+            } else if end_lvl != 0.0f32 || ramping {
+                let inv_ns = 1.0f32 / ns.to_f32()
+                let delta_lvl = end_lvl - start_lvl
+                let stride = (nch * 4u64).to_u32()
+                if nch >= 8u64 {
+                    for s in 0u64..ns {
+                        let level = if ramping {
+                            start_lvl + delta_lvl * ((s + 1u64).to_f32() * inv_ns)
+                        } else {
+                            end_lvl
+                        }
+                        let frame_ea = block_ea + s.to_u32() * stride
+                        let fl = vm.read_f32(frame_ea)
+                        let fr = vm.read_f32(frame_ea + 4u32)
+                        let cc = vm.read_f32(frame_ea + 8u32)
+                        let lfe = vm.read_f32(frame_ea + 12u32)
+                        let rl = vm.read_f32(frame_ea + 16u32)
+                        let rr = vm.read_f32(frame_ea + 20u32)
+                        let sl = vm.read_f32(frame_ea + 24u32)
+                        let sr = vm.read_f32(frame_ea + 28u32)
+                        let (dl, dr) = downmix_8ch_frame(fl, fr, cc, lfe, rl, rr, sl, sr, rt.downmix_profile)
+                        let out_i = s * 2u64
+                        mix_slice[out_i] = std.f32.fma(dl, level, mix_slice[out_i])
+                        mix_slice[out_i + 1u64] = std.f32.fma(dr, level, mix_slice[out_i + 1u64])
+                    }
+                } else if nch >= 2u64 {
+                    for s in 0u64..ns {
+                        let level = if ramping {
+                            start_lvl + delta_lvl * ((s + 1u64).to_f32() * inv_ns)
+                        } else {
+                            end_lvl
+                        }
+                        let frame_ea = block_ea + s.to_u32() * stride
+                        let out_i = s * 2u64
+                        mix_slice[out_i] = std.f32.fma(vm.read_f32(frame_ea), level, mix_slice[out_i])
+                        mix_slice[out_i + 1u64] = std.f32.fma(vm.read_f32(frame_ea + 4u32), level, mix_slice[out_i + 1u64])
+                    }
+                } else {
+                    for s in 0u64..ns {
+                        let level = if ramping {
+                            start_lvl + delta_lvl * ((s + 1u64).to_f32() * inv_ns)
+                        } else {
+                            end_lvl
+                        }
+                        let mono = vm.read_f32(block_ea + s.to_u32() * stride) * level
+                        let out_i = s * 2u64
+                        mix_slice[out_i] = mix_slice[out_i] + mono
+                        mix_slice[out_i + 1u64] = mix_slice[out_i + 1u64] + mono
+                    }
+                }
+            }
+            rt.ports[p].current_level = end_lvl
+        } else {
+            let inv_ns = 1.0f32 / ns.to_f32()
+            let delta_lvl = end_lvl - start_lvl
+            let stride = (nch * 4u64).to_u32()
+            for s in 0u64..ns {
+                let level = if ramping {
+                    start_lvl + delta_lvl * ((s + 1u64).to_f32() * inv_ns)
+                } else {
+                    end_lvl
+                }
+                let frame_ea = block_ea + s.to_u32() * stride
+                let left: f32 = 0.0f32
+                let right: f32 = 0.0f32
+                if nch >= 8u64 {
+                    let fl = vm.read_f32(frame_ea)
+                    let fr = vm.read_f32(frame_ea + 4u32)
+                    let cc = vm.read_f32(frame_ea + 8u32)
+                    let lfe = vm.read_f32(frame_ea + 12u32)
+                    let rl = vm.read_f32(frame_ea + 16u32)
+                    let rr = vm.read_f32(frame_ea + 20u32)
+                    let sl = vm.read_f32(frame_ea + 24u32)
+                    let sr = vm.read_f32(frame_ea + 28u32)
+                    let (dl, dr) = downmix_8ch_frame(fl, fr, cc, lfe, rl, rr, sl, sr, rt.downmix_profile)
+                    left = dl * level
+                    right = dr * level
+                } else if nch >= 2u64 {
+                    left = vm.read_f32(frame_ea) * level
+                    right = vm.read_f32(frame_ea + 4u32) * level
+                } else {
+                    let mono = vm.read_f32(frame_ea) * level
+                    left = mono
+                    right = mono
+                }
+                plc_tmp[s * 2u64] = left
+                plc_tmp[s * 2u64 + 1u64] = right
+            }
+            rt.ports[p].current_level = end_lvl
+
+            let (concealed, faded_in) = apply_plc(mut rt.ports[p].plc, mut plc_tmp, rt.plc_mode, hole, blk_empty)
             if concealed {
                 rt.stats.plc_conceals = rt.stats.plc_conceals + 1u64
             }
             if faded_in {
                 rt.stats.plc_fadeins = rt.stats.plc_fadeins + 1u64
             }
-        }
-
-        for s in 0u64..stereo_len {
-            rt.mix_buffer[s] = rt.mix_buffer[s] + port_tmp[s]
+            mix_add_scaled_f32x4(mut mix_slice, plc_tmp.view_of(), 1.0f32)
         }
 
         if hole {
@@ -828,16 +1025,23 @@ pub fn AudioRuntime.mix_block(mut rt: AudioRuntime, mut vm: ps3_vm.GuestVm) -> u
     }
 
     let nonzero = false
-    for i in 0u64..stereo_len {
-        let raw = if rt.backend.muted { 0.0f32 } else { rt.mix_buffer[i] }
-        let (clipped, did_clip) = apply_clip(raw, rt.clip_mode)
-        if did_clip {
-            rt.stats.clipped_samples = rt.stats.clipped_samples + 1u64
+    if rt.backend.muted {
+        simd_zero_f32_slice(mut rt.mix_buffer.items.slice_mut(0u64, stereo_len))
+    } else if rt.clip_mode is .HardClamp {
+        let (cnt, nz) = clamp_hard_track_nonzero_f32x4(mut rt.mix_buffer.items.slice_mut(0u64, stereo_len))
+        rt.stats.clipped_samples = rt.stats.clipped_samples + cnt
+        nonzero = nz
+    } else {
+        for i in 0u64..stereo_len {
+            let (clipped, did_clip) = apply_clip(rt.mix_buffer[i], rt.clip_mode)
+            if did_clip {
+                rt.stats.clipped_samples = rt.stats.clipped_samples + 1u64
+            }
+            if clipped != 0.0f32 {
+                nonzero = true
+            }
+            rt.mix_buffer[i] = clipped
         }
-        if clipped != 0.0f32 {
-            nonzero = true
-        }
-        rt.mix_buffer[i] = clipped
     }
 
     rt.stats.blocks_mixed = rt.stats.blocks_mixed + 1u64

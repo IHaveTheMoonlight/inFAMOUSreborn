@@ -178,15 +178,11 @@ pub fn compute_npd_dev_hash(hdr96: [u8], klic: [u8; 16]) -> [u8; 16] {
 
 pub fn verify_dev_hash(hdr_bytes: [u8], klic: [u8; 16]) -> bool {
     if hdr_bytes.len() < 0x70u64 { return false }
-    let hdr96 = std.bytes.Bytes.with_capacity(0x60u64)
-    for i in 0u64..0x60u64 {
-        hdr96.push_byte(hdr_bytes[i])
-    }
     let expected: [u8; 16] = [0u8; 16]
     for i in 0u64..16u64 {
         expected[i] = hdr_bytes[0x60u64 + i]
     }
-    bytes_eq_16(compute_npd_dev_hash(hdr96.view_of(), klic), expected)
+    bytes_eq_16(compute_npd_dev_hash(hdr_bytes[0u64..0x60u64], klic), expected)
 }
 
 pub fn find_klicensee(hdr_bytes: [u8]) -> Option<[u8; 16]> {
@@ -269,11 +265,7 @@ priv fn compute_block_mac(hash_alg: i32, hkey: [u8; 20], enc_block: [u8]) -> [u8
         return aes128_cmac(k16, enc_block)
     }
     let key_len: u64 = if hash_alg == 1i32 { 20u64 } else { 16u64 }
-    let key_slice = std.bytes.Bytes.with_capacity(key_len)
-    for i in 0u64..key_len {
-        key_slice.push_byte(hkey[i])
-    }
-    let digest = hmac_sha1(key_slice.view_of(), enc_block)
+    let digest = hmac_sha1(hkey[0u64..key_len], enc_block)
     let mac16: [u8; 16] = [0u8; 16]
     for i in 0u64..16u64 {
         mac16[i] = digest[i]
@@ -327,13 +319,10 @@ pub fn decrypt_sdata_bytes(data: [u8]) -> Vec<u8> fails { EdatError } {
             fail .TruncatedBlock { block: bn.to_u32() }
         }
         let (ckey, _hkey) = derive_block_keys(rk_file, hdr.version, hdr.flags, hdr.dev_hash, bn.to_u32())
-        let enc_buf = std.bytes.Bytes.with_capacity(padlen)
-        for i in 0u64..padlen {
-            enc_buf.push_byte(data[off + i])
-        }
-        let dec = aes128_cbc_decrypt(ckey, iv, enc_buf.view_of())
+        let dec = aes128_cbc_decrypt(ckey, iv, data[off..off + padlen])
+        let dv = dec.view_of()
         for i in 0u64..len {
-            out.push(dec[i])
+            out.push(dv[i])
         }
     }
     out
@@ -422,11 +411,7 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
             fail .TruncatedBlock { block: b.to_u32() }
         }
 
-        let enc_buf = std.bytes.Bytes.with_capacity(padded)
-        for i in 0u64..padded {
-            enc_buf.push_byte(data[data_off + i])
-        }
-        let enc_view = enc_buf.view_of()
+        let enc_view = data[data_off..data_off + padded]
 
         let (ckey, hkey) = derive_block_keys(rk_file, hdr.version, hdr.flags, hdr.dev_hash, b.to_u32())
         let mac = compute_block_mac(hash_alg, hkey, enc_view)
@@ -435,8 +420,9 @@ pub fn decrypt_edat_bytes(data: [u8], rif_key: Option<[u8; 16]>) -> Vec<u8> fail
         }
 
         let dec = aes128_cbc_decrypt(ckey, iv, enc_view)
+        let dv = dec.view_of()
         for i in 0u64..len {
-            out.push(dec[i])
+            out.push(dv[i])
         }
     }
     out

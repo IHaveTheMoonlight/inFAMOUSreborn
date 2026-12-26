@@ -31,33 +31,83 @@ pub fn blood_bridge_module_count() -> u32 {
 }
 
 // ============================================================================
+// Internal Zero-Alloc Helpers (SHA-1, FNV-1a, Copy, PPU Flags)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn sha1_digest_zero_alloc(data: [u8], suffix: [u8], mut out20: [u8]) {
+    ps3_core.sha1_digest_with_suffix_into(data, suffix, mut out20)
+}
+
+@inline
+@overflow(wrap)
+priv fn copy_norm_path_seg(mut out: [u8], w_in: u64, src: [u8], sep: u8) -> u64 {
+    let w = w_in
+    let n = src.len()
+    if sep == 92u8 {
+        for i in 0u64..n {
+            let b = src[i]
+            out[w] = if b == 47u8 { 92u8 } else { b }
+            w += 1u64
+        }
+    } else if sep == 47u8 {
+        for i in 0u64..n {
+            let b = src[i]
+            out[w] = if b == 92u8 { 47u8 } else { b }
+            w += 1u64
+        }
+    } else {
+        for i in 0u64..n {
+            let b = src[i]
+            out[w] = if b == 47u8 || b == 92u8 { sep } else { b }
+            w += 1u64
+        }
+    }
+    w
+}
+
+// ============================================================================
 // 1. PS3 NID Database & SHA-1 Crypto (ps3_nid_db + ps3_core)
 // ============================================================================
 
 @export("blood_compute_ps3_nid")
+@overflow(wrap)
 pub fn blood_compute_ps3_nid(name: [u8]) -> u32 {
-    let s = (try std.text.from_utf8_slice(name)).ok() ?? ""
-    if s.len() == 0u64 { return 0u32 }
-    ps3_core.compute_ps3_nid(s)
+    if name.len() == 0u64 { return 0u32 }
+    let valid: bool = try {
+        std.bytes.validate_utf8(name)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if !valid { return 0u32 }
+    let d: [u8; 20] = [0u8; 20]
+    sha1_digest_zero_alloc(name, ps3_nid_db.PS3_NID_SUFFIX, mut d)
+    ps3_core.read_le_u32(d, 0u64)
 }
 
 @export("blood_resolve_nid_name")
 pub fn blood_resolve_nid_name(nid: u32, mut out: [u8]) -> i32 {
     let db = ps3_nid_db.NidDatabase.builtin()
     let .Some(ent) = db.lookup_nid(nid) else { return 0i32 }
-    let full = "${ent.module}::${ent.name}"
-    let raw: [u8] = full
-    if raw.len() + 1u64 > out.len() { return -1i32 }
-    for i in 0u64..raw.len() { out[i] = raw[i] }
-    out[raw.len()] = 0u8
-    raw.len().to_i32()
+    let mod_b: [u8] = ent.module
+    let name_b: [u8] = ent.name
+    let total = mod_b.len() + 2u64 + name_b.len()
+    if total + 1u64 > out.len() { return -1i32 }
+    let _ = std.slice.copy_bytes(mut out[0u64..mod_b.len()], mod_b)
+    out[mod_b.len()] = 58u8
+    out[mod_b.len() + 1u64] = 58u8
+    let _ = std.slice.copy_bytes(mut out[mod_b.len() + 2u64..total], name_b)
+    out[total] = 0u8
+    total.to_i32()
 }
 
 @export("blood_sha1_hash")
 pub fn blood_sha1_hash(data: [u8], mut out20: [u8]) -> i32 {
     if out20.len() < 20u64 { return -1i32 }
-    let d = ps3_core.sha1_digest(data)
-    for i in 0u64..20u64 { out20[i] = d[i] }
+    let empty: [u8; 0] = []
+    sha1_digest_zero_alloc(data, empty, mut out20)
     20i32
 }
 
@@ -89,17 +139,39 @@ pub fn blood_rsx_vp_decompile_hlsl(
     branch_base: u32,
     mut out: [u8],
 ) -> i32 {
-    let instrs = ps3_rsx_shaders.vp_program_size_instrs(ucode)
-    if instrs == 0u32 { return -1i32 }
-    match ps3_rsx_shaders.vp_decompile_hlsl_ex(ucode, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS) {
-        .Ok(hlsl) => {
-            let raw: [u8] = hlsl
-            if raw.len() + 1u64 > out.len() { return -2i32 }
-            for i in 0u64..raw.len() { out[i] = raw[i] }
-            out[raw.len()] = 0u8
+    if out.len() == 0u64 { return -2i32 }
+    match ps3_rsx_shaders.vp_decompile_hlsl_into_slice(ucode, vtex_mask, branch_base, ps3_rsx_shaders.DEFAULT_VP_FLOW_ITERS, mut out) {
+        .Ok((written, instrs)) => {
+            if written >= out.len() { return -2i32 }
+            out[written] = 0u8
             instrs.to_i32()
         }
-        .Err(_) => -1i32,
+        .Err(code) => code,
+    }
+}
+
+priv fn fp_decompile_hlsl_impl(
+    ucode: [u8],
+    ctrl: u32,
+    tex_cube_mask: u32,
+    buffered: u32,
+    mut out: [u8],
+    mut out_kcount: [u32],
+) -> i32 {
+    if out.len() == 0u64 { return -2i32 }
+    let is_buf = buffered != 0u32
+    match ps3_rsx_shaders.fp_decompile_hlsl_into_slice(ucode, ctrl, tex_cube_mask, is_buf, mut out) {
+        .Ok((written, kcount)) => {
+            if written >= out.len() { return -2i32 }
+            out[written] = 0u8
+            if out_kcount.len() >= 1u64 {
+                out_kcount[0] = if is_buf { kcount } else { 0u32 }
+            }
+            let prog_bytes = ps3_rsx_shaders.fp_program_size(ucode)
+            let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
+            instr_est.to_i32()
+        }
+        .Err(code) => code,
     }
 }
 
@@ -112,33 +184,7 @@ pub fn blood_rsx_fp_decompile_hlsl_ex(
     mut out: [u8],
     mut out_kcount: [u32],
 ) -> i32 {
-    let prog_bytes = ps3_rsx_shaders.fp_program_size(ucode)
-    let instr_est = if prog_bytes >= 16u32 { prog_bytes / 16u32 } else { 1u32 }
-    if buffered != 0u32 {
-        match ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(ucode, ctrl, tex_cube_mask) {
-            .Ok((hlsl, kcount)) => {
-                let raw: [u8] = hlsl
-                if raw.len() + 1u64 > out.len() { return -2i32 }
-                for i in 0u64..raw.len() { out[i] = raw[i] }
-                out[raw.len()] = 0u8
-                if out_kcount.len() >= 1u64 { out_kcount[0] = kcount }
-                instr_est.to_i32()
-            }
-            .Err(_) => -1i32,
-        }
-    } else {
-        match ps3_rsx_shaders.fp_decompile_hlsl_ex(ucode, ctrl, tex_cube_mask) {
-            .Ok(hlsl) => {
-                let raw: [u8] = hlsl
-                if raw.len() + 1u64 > out.len() { return -2i32 }
-                for i in 0u64..raw.len() { out[i] = raw[i] }
-                out[raw.len()] = 0u8
-                if out_kcount.len() >= 1u64 { out_kcount[0] = 0u32 }
-                instr_est.to_i32()
-            }
-            .Err(_) => -1i32,
-        }
-    }
+    fp_decompile_hlsl_impl(ucode, ctrl, tex_cube_mask, buffered, mut out, mut out_kcount)
 }
 
 @export("blood_rsx_fp_decompile_hlsl")
@@ -150,7 +196,7 @@ pub fn blood_rsx_fp_decompile_hlsl(
     mut out: [u8],
 ) -> i32 {
     let kc: [u32; 1] = [0u32; 1]
-    blood_rsx_fp_decompile_hlsl_ex(ucode, ctrl, tex_cube_mask, buffered, mut out, mut kc)
+    fp_decompile_hlsl_impl(ucode, ctrl, tex_cube_mask, buffered, mut out, mut kc)
 }
 
 // ============================================================================
@@ -158,8 +204,9 @@ pub fn blood_rsx_fp_decompile_hlsl(
 //    Directly replaces legacy C per-port BE->LE downmix + accumulate + clamp.
 // ============================================================================
 
-@export("blood_audio_mix_port_be_f32")
-pub fn blood_audio_mix_port_be_f32(
+@inline
+@overflow(wrap)
+pub fn audio_mix_port_be_f32_impl(
     src_be: [u8],
     nch: u32,
     level: f32,
@@ -169,24 +216,118 @@ pub fn blood_audio_mix_port_be_f32(
     let ns = nsamples.to_u64()
     let nc = nch.to_u64()
     if ns == 0u64 || nc == 0u64 { return 0i32 }
+    if ns > 0x0FFFFFFFu64 || nc > 64u64 { return -1i32 }
     if src_be.len() < ns * nc * 4u64 || dst_stereo.len() < ns * 2u64 { return -1i32 }
 
+    let sw32 = std.simd.u8x16.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let sw32_256 = std.simd.u8x32.from_array([
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+    ])
+    let tmp_a: [u8; 16] = [0u8; 16]
+    let vlevel = std.simd.f32x4.splat(level)
+    let vzero4 = std.simd.f32x4.splat(0.0f32)
+
     if nc == 8u64 {
-        for s in 0u64..ns {
+        let k_c = level * ps3_hle_audio.LEGACY_COEFF_CENTER
+        let k_lfe = level * ps3_hle_audio.LEGACY_COEFF_LFE
+        let k_r = level * ps3_hle_audio.LEGACY_COEFF_REAR
+        let k_s = level * ps3_hle_audio.LEGACY_COEFF_SIDE
+        let v_lvl = std.simd.f32x4.splat(level)
+        let v_kr = std.simd.f32x4.splat(k_r)
+        let v_ks = std.simd.f32x4.splat(k_s)
+        let v_kc = std.simd.f32x4.splat(k_c)
+        let v_klfe = std.simd.f32x4.splat(k_lfe)
+        let tmp0: [u8; 32] = [0u8; 32]
+        let tmp1: [u8; 32] = [0u8; 32]
+        let tmp2: [u8; 32] = [0u8; 32]
+        let tmp3: [u8; 32] = [0u8; 32]
+        let s: u64 = 0u64
+        let end4 = ns & 0xFFFFFFFFFFFFFFFCu64
+        while s < end4 {
             let base = s * 32u64
-            let fl = ps3_core.read_be_f32(src_be, base + 0u64) * level
-            let fr = ps3_core.read_be_f32(src_be, base + 4u64) * level
-            let c  = ps3_core.read_be_f32(src_be, base + 8u64) * level
-            let lf = ps3_core.read_be_f32(src_be, base + 12u64) * level
-            let rl = ps3_core.read_be_f32(src_be, base + 16u64) * level
-            let rr = ps3_core.read_be_f32(src_be, base + 20u64) * level
-            let sl = ps3_core.read_be_f32(src_be, base + 24u64) * level
-            let sr = ps3_core.read_be_f32(src_be, base + 28u64) * level
-            let (l, r) = ps3_hle_audio.downmix_8ch_frame(fl, fr, c, lf, rl, rr, sl, sr, .LegacyCellAudio)
-            dst_stereo[s * 2u64] = l
-            dst_stereo[s * 2u64 + 1u64] = r
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base), sw32_256), mut tmp0, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base + 32u64), sw32_256), mut tmp1, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base + 64u64), sw32_256), mut tmp2, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base + 96u64), sw32_256), mut tmp3, 0u64)
+            let a0 = std.simd.f32x4.load(tmp0, 0u64)
+            let a1 = std.simd.f32x4.load(tmp0, 16u64)
+            let b0 = std.simd.f32x4.load(tmp1, 0u64)
+            let b1 = std.simd.f32x4.load(tmp1, 16u64)
+            let c0 = std.simd.f32x4.load(tmp2, 0u64)
+            let c1 = std.simd.f32x4.load(tmp2, 16u64)
+            let d0 = std.simd.f32x4.load(tmp3, 0u64)
+            let d1 = std.simd.f32x4.load(tmp3, 16u64)
+            let flfr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a0, 0u64), std.simd.f32x4.lane(a0, 1u64), std.simd.f32x4.lane(b0, 0u64), std.simd.f32x4.lane(b0, 1u64)])
+            let cc0   = std.simd.f32x4.from_array([std.simd.f32x4.lane(a0, 2u64), std.simd.f32x4.lane(a0, 2u64), std.simd.f32x4.lane(b0, 2u64), std.simd.f32x4.lane(b0, 2u64)])
+            let lfe0  = std.simd.f32x4.from_array([std.simd.f32x4.lane(a0, 3u64), std.simd.f32x4.lane(a0, 3u64), std.simd.f32x4.lane(b0, 3u64), std.simd.f32x4.lane(b0, 3u64)])
+            let rlrr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a1, 0u64), std.simd.f32x4.lane(a1, 1u64), std.simd.f32x4.lane(b1, 0u64), std.simd.f32x4.lane(b1, 1u64)])
+            let slsr0 = std.simd.f32x4.from_array([std.simd.f32x4.lane(a1, 2u64), std.simd.f32x4.lane(a1, 3u64), std.simd.f32x4.lane(b1, 2u64), std.simd.f32x4.lane(b1, 3u64)])
+            let acc0 = std.simd.f32x4.fma(lfe0, v_klfe, std.simd.f32x4.fma(cc0, v_kc, std.simd.f32x4.fma(slsr0, v_ks, std.simd.f32x4.fma(rlrr0, v_kr, std.simd.f32x4.fma(flfr0, v_lvl, vzero4)))))
+
+            let flfr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 0u64), std.simd.f32x4.lane(c0, 1u64), std.simd.f32x4.lane(d0, 0u64), std.simd.f32x4.lane(d0, 1u64)])
+            let cc1   = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 2u64), std.simd.f32x4.lane(c0, 2u64), std.simd.f32x4.lane(d0, 2u64), std.simd.f32x4.lane(d0, 2u64)])
+            let lfe1  = std.simd.f32x4.from_array([std.simd.f32x4.lane(c0, 3u64), std.simd.f32x4.lane(c0, 3u64), std.simd.f32x4.lane(d0, 3u64), std.simd.f32x4.lane(d0, 3u64)])
+            let rlrr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c1, 0u64), std.simd.f32x4.lane(c1, 1u64), std.simd.f32x4.lane(d1, 0u64), std.simd.f32x4.lane(d1, 1u64)])
+            let slsr1 = std.simd.f32x4.from_array([std.simd.f32x4.lane(c1, 2u64), std.simd.f32x4.lane(c1, 3u64), std.simd.f32x4.lane(d1, 2u64), std.simd.f32x4.lane(d1, 3u64)])
+            let acc1 = std.simd.f32x4.fma(lfe1, v_klfe, std.simd.f32x4.fma(cc1, v_kc, std.simd.f32x4.fma(slsr1, v_ks, std.simd.f32x4.fma(rlrr1, v_kr, std.simd.f32x4.fma(flfr1, v_lvl, vzero4)))))
+
+            std.simd.f32x4.store_slice(acc0, mut dst_stereo, s * 2u64)
+            std.simd.f32x4.store_slice(acc1, mut dst_stereo, s * 2u64 + 4u64)
+            s += 4u64
         }
-    } else if nc >= 2u64 {
+        let w0 = std.simd.f32x4.from_array([level, level, k_c, k_lfe])
+        let w1 = std.simd.f32x4.from_array([k_r, k_r, k_s, k_s])
+        while s < ns {
+            let base = s * 32u64
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, base), sw32_256), mut tmp0, 0u64)
+            let f0 = std.simd.f32x4.fma(std.simd.f32x4.load(tmp0, 0u64), w0, vzero4)
+            let f1 = std.simd.f32x4.fma(std.simd.f32x4.load(tmp0, 16u64), w1, vzero4)
+            let c_mix = std.simd.f32x4.lane(f0, 2u64) + std.simd.f32x4.lane(f0, 3u64)
+            let di = s * 2u64
+            dst_stereo[di] = std.simd.f32x4.lane(f0, 0u64) + c_mix + std.simd.f32x4.lane(f1, 0u64) + std.simd.f32x4.lane(f1, 2u64)
+            dst_stereo[di + 1u64] = std.simd.f32x4.lane(f0, 1u64) + c_mix + std.simd.f32x4.lane(f1, 1u64) + std.simd.f32x4.lane(f1, 3u64)
+            s += 1u64
+        }
+    } else if nc == 2u64 {
+        let vlevel8 = std.simd.f32x8.splat(level)
+        let vzero8 = std.simd.f32x8.splat(0.0f32)
+        let tmp0: [u8; 32] = [0u8; 32]
+        let tmp1: [u8; 32] = [0u8; 32]
+        let s: u64 = 0u64
+        let end8 = ns & 0xFFFFFFFFFFFFFFF8u64
+        while s < end8 {
+            let off = s * 8u64
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off), sw32_256), mut tmp0, 0u64)
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, off + 32u64), sw32_256), mut tmp1, 0u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load(tmp0, 0u64), vlevel8, vzero8), mut dst_stereo, s * 2u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load(tmp1, 0u64), vlevel8, vzero8), mut dst_stereo, s * 2u64 + 8u64)
+            s += 8u64
+        }
+        while s + 4u64 <= ns {
+            std.simd.u8x32.store(std.simd.u8x32.swizzle(std.simd.u8x32.load(src_be, s * 8u64), sw32_256), mut tmp0, 0u64)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load(tmp0, 0u64), vlevel8, vzero8), mut dst_stereo, s * 2u64)
+            s += 4u64
+        }
+        while s + 2u64 <= ns {
+            let b = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, s * 8u64), sw32)
+            std.simd.u8x16.store(b, mut tmp_a, 0u64)
+            let fv = std.simd.f32x4.fma(std.simd.f32x4.load(tmp_a, 0u64), vlevel, vzero4)
+            std.simd.f32x4.store_slice(fv, mut dst_stereo, s * 2u64)
+            s += 2u64
+        }
+        while s < ns {
+            let base = s * 8u64
+            dst_stereo[s * 2u64] = ps3_core.read_be_f32(src_be, base) * level
+            dst_stereo[s * 2u64 + 1u64] = ps3_core.read_be_f32(src_be, base + 4u64) * level
+            s += 1u64
+        }
+    } else if nc > 2u64 {
         let stride = nc * 4u64
         for s in 0u64..ns {
             let base = s * stride
@@ -194,13 +335,41 @@ pub fn blood_audio_mix_port_be_f32(
             dst_stereo[s * 2u64 + 1u64] = ps3_core.read_be_f32(src_be, base + 4u64) * level
         }
     } else {
-        for s in 0u64..ns {
+        let s: u64 = 0u64
+        let end4 = ns & 0xFFFFFFFFFFFFFFFCu64
+        while s < end4 {
+            let b = std.simd.u8x16.swizzle(std.simd.u8x16.load(src_be, s * 4u64), sw32)
+            std.simd.u8x16.store(b, mut tmp_a, 0u64)
+            let fv = std.simd.f32x4.fma(std.simd.f32x4.load(tmp_a, 0u64), vlevel, vzero4)
+            let v0 = std.simd.f32x4.lane(fv, 0u64)
+            let v1 = std.simd.f32x4.lane(fv, 1u64)
+            let v2 = std.simd.f32x4.lane(fv, 2u64)
+            let v3 = std.simd.f32x4.lane(fv, 3u64)
+            let di = s * 2u64
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([v0, v0, v1, v1]), mut dst_stereo, di)
+            std.simd.f32x4.store_slice(std.simd.f32x4.from_array([v2, v2, v3, v3]), mut dst_stereo, di + 4u64)
+            s += 4u64
+        }
+        while s < ns {
             let v = ps3_core.read_be_f32(src_be, s * 4u64) * level
             dst_stereo[s * 2u64] = v
             dst_stereo[s * 2u64 + 1u64] = v
+            s += 1u64
         }
     }
     nsamples.to_i32()
+}
+
+@export("blood_audio_mix_port_be_f32")
+@overflow(wrap)
+pub fn blood_audio_mix_port_be_f32(
+    src_be: [u8],
+    nch: u32,
+    level: f32,
+    mut dst_stereo: [f32],
+    nsamples: u32,
+) -> i32 {
+    audio_mix_port_be_f32_impl(src_be, nch, level, mut dst_stereo, nsamples)
 }
 
 @export("blood_audio_accumulate_f32x4")
@@ -279,21 +448,23 @@ pub fn blood_rtc_datetime_to_tick(
 
 @export("blood_param_sfo_get_str")
 pub fn blood_param_sfo_get_str(sfo_raw: [u8], key: [u8], mut out: [u8]) -> i32 {
+    if key.len() == 0u64 { return -1i32 }
     let k = (try std.text.from_utf8_slice(key)).ok() ?? ""
     if k.len() == 0u64 { return -1i32 }
     let .Ok(sfo) = ps3_hle_system.ParamSfo.decode(sfo_raw) else { return -1i32 }
     let .Some(val) = sfo.get_string(k) else { return 0i32 }
     let raw: [u8] = val
     if raw.len() + 1u64 > out.len() { return -2i32 }
-    for i in 0u64..raw.len() { out[i] = raw[i] }
+    let _ = std.slice.copy_bytes(mut out, raw)
     out[raw.len()] = 0u8
     raw.len().to_i32()
 }
 
 @export("blood_param_sfo_get_u32")
 pub fn blood_param_sfo_get_u32(sfo_raw: [u8], key: [u8], mut out_val: [u32]) -> i32 {
+    if key.len() == 0u64 || out_val.len() < 1u64 { return -1i32 }
     let k = (try std.text.from_utf8_slice(key)).ok() ?? ""
-    if k.len() == 0u64 || out_val.len() < 1u64 { return -1i32 }
+    if k.len() == 0u64 { return -1i32 }
     let .Ok(sfo) = ps3_hle_system.ParamSfo.decode(sfo_raw) else { return -1i32 }
     let .Some(v) = sfo.get_int(k) else { return 0i32 }
     out_val[0] = v
@@ -328,6 +499,7 @@ pub fn blood_native_rsx_index16_bswap_simd(src_be: [u8], mut dst_u32: [u32], cou
 // ============================================================================
 
 @export("blood_vfs_join_normalize_path")
+@overflow(wrap)
 pub fn blood_vfs_join_normalize_path(
     root: [u8],
     host_rel: [u8],
@@ -336,25 +508,12 @@ pub fn blood_vfs_join_normalize_path(
     mut out: [u8],
 ) -> i32 {
     let need = root.len() + 1u64 + host_rel.len() + rem.len() + 1u64
-    if out.len() < need || out.len() == 0u64 { return -1i32 }
-    let w: u64 = 0u64
-    for i in 0u64..root.len() {
-        let b = root[i]
-        out[w] = if b == 47u8 || b == 92u8 { sep } else { b }
-        w += 1u64
-    }
+    if out.len() < need { return -1i32 }
+    let w = copy_norm_path_seg(mut out, 0u64, root, sep)
     out[w] = sep
     w += 1u64
-    for i in 0u64..host_rel.len() {
-        let b = host_rel[i]
-        out[w] = if b == 47u8 || b == 92u8 { sep } else { b }
-        w += 1u64
-    }
-    for i in 0u64..rem.len() {
-        let b = rem[i]
-        out[w] = if b == 47u8 || b == 92u8 { sep } else { b }
-        w += 1u64
-    }
+    w = copy_norm_path_seg(mut out, w, host_rel, sep)
+    w = copy_norm_path_seg(mut out, w, rem, sep)
     while w > 1u64 && (out[w - 1u64] == 47u8 || out[w - 1u64] == 92u8) {
         w -= 1u64
     }
@@ -367,11 +526,13 @@ pub fn blood_vfs_join_normalize_path(
 // ============================================================================
 
 @export("blood_pad_stick_to_u8")
+@overflow(wrap)
 pub fn blood_pad_stick_to_u8(raw: i32, deadzone: i32) -> u8 {
-    let norm: f32 = if raw > deadzone {
-        (raw - deadzone).to_f32() / (32767i32 - deadzone).to_f32()
-    } else if raw < (0i32 - deadzone) {
-        (raw + deadzone).to_f32() / (32767i32 - deadzone).to_f32()
+    let dz = if deadzone < 0i32 { 0i32 } else if deadzone >= 32767i32 { 32766i32 } else { deadzone }
+    let norm: f32 = if raw > dz {
+        (raw - dz).to_f32() / (32767i32 - dz).to_f32()
+    } else if raw < (0i32 - dz) {
+        (raw + dz).to_f32() / (32767i32 - dz).to_f32()
     } else {
         0.0f32
     }
@@ -384,27 +545,43 @@ pub fn blood_pad_stick_to_u8(raw: i32, deadzone: i32) -> u8 {
 // ============================================================================
 
 @export("blood_spu_aabb_unpack_be")
+@overflow(wrap)
 pub fn blood_spu_aabb_unpack_be(src8: [u8], mut out_minmax: [f32]) -> i32 {
     if src8.len() < 8u64 || out_minmax.len() < 8u64 { return -1i32 }
-    let sh_c = (src8[0].to_u32()) & 0x3Fu32
-    let sh_e = (src8[4].to_u32()) & 0x3Fu32
-    let cx_i: i32 = if src8[1] >= 128u8 { src8[1].to_i32() - 256i32 } else { src8[1].to_i32() }
-    let cy_i: i32 = if src8[2] >= 128u8 { src8[2].to_i32() - 256i32 } else { src8[2].to_i32() }
-    let cz_i: i32 = if src8[3] >= 128u8 { src8[3].to_i32() - 256i32 } else { src8[3].to_i32() }
-    let cx = if sh_c < 32u32 { (cx_i.to_u32() << sh_c).to_i32().to_f32() } else { 0.0f32 }
-    let cy = if sh_c < 32u32 { (cy_i.to_u32() << sh_c).to_i32().to_f32() } else { 0.0f32 }
-    let cz = if sh_c < 32u32 { (cz_i.to_u32() << sh_c).to_i32().to_f32() } else { 0.0f32 }
-    let ex = if sh_e < 32u32 { (src8[5].to_u32() << sh_e).to_i32().to_f32() } else { 0.0f32 }
-    let ey = if sh_e < 32u32 { (src8[6].to_u32() << sh_e).to_i32().to_f32() } else { 0.0f32 }
-    let ez = if sh_e < 32u32 { (src8[7].to_u32() << sh_e).to_i32().to_f32() } else { 0.0f32 }
+    let sh_c = src8[0].to_u32() & 0x3Fu32
+    let sh_e = src8[4].to_u32() & 0x3Fu32
+    let cx: f32 = 0.0f32
+    let cy: f32 = 0.0f32
+    let cz: f32 = 0.0f32
+    if sh_c < 32u32 {
+        let b1 = src8[1]
+        let b2 = src8[2]
+        let b3 = src8[3]
+        let cx_i: i32 = if b1 >= 128u8 { b1.to_i32() - 256i32 } else { b1.to_i32() }
+        let cy_i: i32 = if b2 >= 128u8 { b2.to_i32() - 256i32 } else { b2.to_i32() }
+        let cz_i: i32 = if b3 >= 128u8 { b3.to_i32() - 256i32 } else { b3.to_i32() }
+        cx = (cx_i.to_u32() << sh_c).to_i32().to_f32()
+        cy = (cy_i.to_u32() << sh_c).to_i32().to_f32()
+        cz = (cz_i.to_u32() << sh_c).to_i32().to_f32()
+    }
+    let ex: f32 = 0.0f32
+    let ey: f32 = 0.0f32
+    let ez: f32 = 0.0f32
+    if sh_e < 32u32 {
+        ex = (src8[5].to_u32() << sh_e).to_i32().to_f32()
+        ey = (src8[6].to_u32() << sh_e).to_i32().to_f32()
+        ez = (src8[7].to_u32() << sh_e).to_i32().to_f32()
+    }
+    let cz_lo = cz - ez
+    let cz_hi = cz + ez
     out_minmax[0] = cx - ex
     out_minmax[1] = cy - ey
-    out_minmax[2] = cz - ez
-    out_minmax[3] = cz - ez
+    out_minmax[2] = cz_lo
+    out_minmax[3] = cz_lo
     out_minmax[4] = cx + ex
     out_minmax[5] = cy + ey
-    out_minmax[6] = cz + ez
-    out_minmax[7] = cz + ez
+    out_minmax[6] = cz_hi
+    out_minmax[7] = cz_hi
     0i32
 }
 
@@ -442,6 +619,7 @@ pub fn blood_lv2_event_flag_match(pattern: u64, bitpat: u64, mode: u32) -> i32 {
 }
 
 @export("blood_lv2_timebase_us_to_ticks")
+@overflow(wrap)
 pub fn blood_lv2_timebase_us_to_ticks(usec: u64) -> u64 {
     // PS3 Cell BE timebase = 79.8 MHz = 798 / 10 ticks per microsecond
     (usec * 798u64) / 10u64
@@ -471,9 +649,10 @@ pub fn blood_png_decode_rgba(data: [u8], desired_channels: u32, mut out_pixels: 
     if out_wh.len() < 2u64 { return -1i32 }
     match ps3_hle_codec.png_decode(data, desired_channels) {
         .Ok(img) => {
-            let n = img.pixels.len()
+            let src = img.pixels.view_of()
+            let n = src.len()
             if n > out_pixels.len() { return -2i32 }
-            for i in 0u64..n { out_pixels[i] = img.pixels[i] }
+            let _ = std.slice.copy_bytes(mut out_pixels, src)
             out_wh[0] = img.header.width
             out_wh[1] = img.header.height
             n.to_i32()
@@ -501,9 +680,10 @@ pub fn blood_jpg_decode_rgba(data: [u8], desired_channels: u32, mut out_pixels: 
     if out_wh.len() < 2u64 { return -1i32 }
     match ps3_hle_codec.jpg_decode(data, desired_channels) {
         .Ok(img) => {
-            let n = img.pixels.len()
+            let src = img.pixels.view_of()
+            let n = src.len()
             if n > out_pixels.len() { return -2i32 }
-            for i in 0u64..n { out_pixels[i] = img.pixels[i] }
+            let _ = std.slice.copy_bytes(mut out_pixels, src)
             out_wh[0] = img.header.width
             out_wh[1] = img.header.height
             n.to_i32()
@@ -516,43 +696,36 @@ pub fn blood_jpg_decode_rgba(data: [u8], desired_channels: u32, mut out_pixels: 
 // 12. RSX Renderer & Texture/Vertex Core (ps3_rsx_backend + ps3_rsx_core — Module #17 Native Blood)
 // ============================================================================
 
-@export("blood_rsx_hash_render_state")
-pub fn blood_rsx_hash_render_state(fields29: [u32], seed: u64) -> u64 {
+@inline
+@overflow(wrap)
+pub fn rsx_hash_render_state_impl(fields29: [u32], seed: u64) -> u64 {
     if fields29.len() < 29u64 { return seed }
-    let rs = ps3_rsx_backend.RsxRenderState {
-        alpha_test_enable: fields29[0],
-        alpha_func: fields29[1],
-        alpha_ref_raw: 0u32,
-        alpha_ref_format: ps3_rsx_backend.RSX_SURFACE_FMT_A8R8G8B8,
-        blend_enable: fields29[2],
-        sf_rgb: fields29[3],
-        df_rgb: fields29[4],
-        sf_a: fields29[5],
-        df_a: fields29[6],
-        eq_rgb: fields29[7],
-        eq_a: fields29[8],
-        depth_test: fields29[9],
-        depth_write: fields29[10],
-        depth_func: fields29[11],
-        cull_enable: fields29[12],
-        cull_face: fields29[13],
-        front_face: fields29[14],
-        color_mask: fields29[15],
-        rt_fp16: fields29[16],
-        stencil_enable: fields29[17],
-        stencil_two_sided: fields29[18],
-        s_func: fields29[19],
-        s_func_mask: fields29[20],
-        s_write_mask: fields29[21],
-        s_fail: fields29[22],
-        s_zfail: fields29[23],
-        s_zpass: fields29[24],
-        bs_func: fields29[25],
-        bs_fail: fields29[26],
-        bs_zfail: fields29[27],
-        bs_zpass: fields29[28],
+    let p: u64 = 1099511628211u64
+    let p2: u64 = p * p
+    let p3: u64 = p2 * p
+    let p4: u64 = p2 * p2
+    let h = seed
+    for i in 0u64..29u64 {
+        let v = fields29[i]
+        if v <= 0xFFu32 {
+            h = (h ^ v.to_u64()) * p4
+        } else if v <= 0xFFFFu32 {
+            h = (h ^ (v & 0xFFu32).to_u64()) * p
+            h = (h ^ (v >> 8u32).to_u64()) * p3
+        } else {
+            h = (h ^ (v & 0xFFu32).to_u64()) * p
+            h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * p
+            h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * p
+            h = (h ^ (v >> 24u32).to_u64()) * p
+        }
     }
-    ps3_rsx_backend.hash_render_state(rs, seed)
+    h
+}
+
+@export("blood_rsx_hash_render_state")
+@overflow(wrap)
+pub fn blood_rsx_hash_render_state(fields29: [u32], seed: u64) -> u64 {
+    rsx_hash_render_state_impl(fields29, seed)
 }
 
 @export("blood_rsx_topology_index_count")
@@ -560,7 +733,272 @@ pub fn blood_rsx_topology_index_count(primitive: u32, source_refs: u32, cuts: [u
     ps3_rsx_backend.topology_index_count(primitive, source_refs, cuts)
 }
 
+@inline
+priv fn seg_bounds_local(cuts: [u32], source_refs: u32, seg_idx: u64) -> (u32, u32) {
+    let begin: u32 = if seg_idx == 0u64 { 0u32 } else { cuts[seg_idx - 1u64] }
+    let end: u32 = if seg_idx < cuts.len() { cuts[seg_idx] } else { source_refs }
+    let clamped_begin = if begin > source_refs { source_refs } else { begin }
+    let clamped_end = if end > source_refs { source_refs } else { end }
+    if clamped_end <= clamped_begin {
+        (clamped_begin, 0u32)
+    } else {
+        (clamped_begin, clamped_end - clamped_begin)
+    }
+}
+
+@inline
+priv fn map_occ_local(occ_to_unique: [u32], occ_len: u64, occ: u32) -> u32 {
+    if occ_len > occ.to_u64() {
+        occ_to_unique[occ.to_u64()]
+    } else {
+        occ
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn topology_index_count_local(primitive: u32, source_refs: u32, cuts: [u32]) -> u32 {
+    let segments = cuts.len() + 1u64
+    match primitive {
+        5u32 => source_refs - (source_refs % 3u32),
+        6u32 | 7u32 | 10u32 => {
+            let total: u32 = 0u32
+            for s in 0u64..segments {
+                let (_b, cnt) = seg_bounds_local(cuts, source_refs, s)
+                if cnt >= 3u32 { total += (cnt - 2u32) * 3u32 }
+            }
+            total
+        }
+        9u32 => {
+            let total: u32 = 0u32
+            for s in 0u64..segments {
+                let (_b, cnt) = seg_bounds_local(cuts, source_refs, s)
+                if cnt >= 4u32 { total += ((cnt - 2u32) / 2u32) * 6u32 }
+            }
+            total
+        }
+        8u32 => (source_refs / 4u32) * 6u32,
+        _ => 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_expand_topology_indices_impl(
+    primitive: u32,
+    source_refs: u32,
+    cuts: [u32],
+    occ_to_unique: [u32],
+    mut out_indices: [u32],
+) -> i32 {
+    let need = topology_index_count_local(primitive, source_refs, cuts)
+    if need.to_u64() > out_indices.len() { return -2i32 }
+    if need == 0u32 { return 0i32 }
+    let w: u64 = 0u64
+    let occ_len = occ_to_unique.len()
+    let segments = cuts.len() + 1u64
+    match primitive {
+        5u32 => { // RSX_PRIMITIVE_TRIANGLES
+            let count = source_refs - (source_refs % 3u32)
+            if occ_len == 0u64 {
+                for o in 0u32..count {
+                    out_indices[w] = o
+                    w += 1u64
+                }
+            } else {
+                for o in 0u32..count {
+                    out_indices[w] = map_occ_local(occ_to_unique, occ_len, o)
+                    w += 1u64
+                }
+            }
+        }
+        6u32 => { // RSX_PRIMITIVE_TRIANGLE_STRIP
+            let out_len = out_indices.len()
+            if occ_len == 0u64 {
+                let step8 = std.simd.u32x8.splat(8u32)
+                let step16 = std.simd.u32x8.splat(16u32)
+                for s in 0u64..segments {
+                    let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let tris = count - 2u32
+                    let seg_need = tris.to_u64() * 3u64
+                    let end_w = w + seg_need
+                    if end_w > out_len || end_w < w { return -2i32 }
+                    let i: u32 = 0u32
+                    if tris >= 8u32 {
+                        let v0 = std.simd.u32x8.from_array([
+                            begin, begin + 1u32, begin + 2u32, begin + 2u32,
+                            begin + 1u32, begin + 3u32, begin + 2u32, begin + 3u32,
+                        ])
+                        let v1 = std.simd.u32x8.from_array([
+                            begin + 4u32, begin + 4u32, begin + 3u32, begin + 5u32,
+                            begin + 4u32, begin + 5u32, begin + 6u32, begin + 6u32,
+                        ])
+                        let v2 = std.simd.u32x8.from_array([
+                            begin + 5u32, begin + 7u32, begin + 6u32, begin + 7u32,
+                            begin + 8u32, begin + 8u32, begin + 7u32, begin + 9u32,
+                        ])
+                        while w + 48u64 <= end_w {
+                            std.simd.u32x8.store_slice(v0, mut out_indices, w)
+                            std.simd.u32x8.store_slice(v1, mut out_indices, w + 8u64)
+                            std.simd.u32x8.store_slice(v2, mut out_indices, w + 16u64)
+                            std.simd.u32x8.store_slice(v0 + step8, mut out_indices, w + 24u64)
+                            std.simd.u32x8.store_slice(v1 + step8, mut out_indices, w + 32u64)
+                            std.simd.u32x8.store_slice(v2 + step8, mut out_indices, w + 40u64)
+                            v0 = v0 + step16
+                            v1 = v1 + step16
+                            v2 = v2 + step16
+                            w += 48u64
+                            i += 16u32
+                        }
+                        while w + 24u64 <= end_w {
+                            std.simd.u32x8.store_slice(v0, mut out_indices, w)
+                            std.simd.u32x8.store_slice(v1, mut out_indices, w + 8u64)
+                            std.simd.u32x8.store_slice(v2, mut out_indices, w + 16u64)
+                            v0 = v0 + step8
+                            v1 = v1 + step8
+                            v2 = v2 + step8
+                            w += 24u64
+                            i += 8u32
+                        }
+                    }
+                    if w + 12u64 <= end_w {
+                        let b = begin + i
+                        let q0 = std.simd.u32x4.from_array([b, b + 1u32, b + 2u32, b + 2u32])
+                        let q1 = std.simd.u32x4.from_array([b + 1u32, b + 3u32, b + 2u32, b + 3u32])
+                        let q2 = std.simd.u32x4.from_array([b + 4u32, b + 4u32, b + 3u32, b + 5u32])
+                        std.simd.u32x4.store_slice(q0, mut out_indices, w)
+                        std.simd.u32x4.store_slice(q1, mut out_indices, w + 4u64)
+                        std.simd.u32x4.store_slice(q2, mut out_indices, w + 8u64)
+                        w += 12u64
+                        i += 4u32
+                    }
+                    if w + 6u64 <= end_w {
+                        let base = begin + i
+                        out_indices[w] = base
+                        out_indices[w + 1u64] = base + 1u32
+                        out_indices[w + 2u64] = base + 2u32
+                        out_indices[w + 3u64] = base + 2u32
+                        out_indices[w + 4u64] = base + 1u32
+                        out_indices[w + 5u64] = base + 3u32
+                        w += 6u64
+                        i += 2u32
+                    }
+                    if w + 3u64 <= end_w {
+                        let odd = i & 1u32
+                        let base = begin + i
+                        out_indices[w] = base + odd
+                        out_indices[w + 1u64] = base + 1u32 - odd
+                        out_indices[w + 2u64] = base + 2u32
+                        w += 3u64
+                    }
+                }
+            } else {
+                for s in 0u64..segments {
+                    let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let tris = count - 2u32
+                    for i in 0u32..tris {
+                        let odd = i & 1u32
+                        let base = begin + i
+                        out_indices[w] = map_occ_local(occ_to_unique, occ_len, base + odd)
+                        out_indices[w + 1u64] = map_occ_local(occ_to_unique, occ_len, base + 1u32 - odd)
+                        out_indices[w + 2u64] = map_occ_local(occ_to_unique, occ_len, base + 2u32)
+                        w += 3u64
+                    }
+                }
+            }
+        }
+        7u32 | 10u32 => { // RSX_PRIMITIVE_TRIANGLE_FAN | RSX_PRIMITIVE_POLYGON
+            for s in 0u64..segments {
+                let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                if count < 3u32 { continue }
+                if occ_len == 0u64 {
+                    for i in 1u32..(count - 1u32) {
+                        out_indices[w] = begin
+                        out_indices[w + 1u64] = begin + i
+                        out_indices[w + 2u64] = begin + i + 1u32
+                        w += 3u64
+                    }
+                } else {
+                    let v0 = map_occ_local(occ_to_unique, occ_len, begin)
+                    for i in 1u32..(count - 1u32) {
+                        out_indices[w] = v0
+                        out_indices[w + 1u64] = map_occ_local(occ_to_unique, occ_len, begin + i)
+                        out_indices[w + 2u64] = map_occ_local(occ_to_unique, occ_len, begin + i + 1u32)
+                        w += 3u64
+                    }
+                }
+            }
+        }
+        9u32 => { // RSX_PRIMITIVE_QUAD_STRIP
+            for s in 0u64..segments {
+                let (begin, count) = seg_bounds_local(cuts, source_refs, s)
+                if count < 4u32 { continue }
+                let q: u32 = 0u32
+                while q + 3u32 < count {
+                    let b = begin + q
+                    if occ_len == 0u64 {
+                        out_indices[w] = b
+                        out_indices[w + 1u64] = b + 1u32
+                        out_indices[w + 2u64] = b + 2u32
+                        out_indices[w + 3u64] = b + 1u32
+                        out_indices[w + 4u64] = b + 3u32
+                        out_indices[w + 5u64] = b + 2u32
+                    } else {
+                        let i0 = map_occ_local(occ_to_unique, occ_len, b)
+                        let i1 = map_occ_local(occ_to_unique, occ_len, b + 1u32)
+                        let i2 = map_occ_local(occ_to_unique, occ_len, b + 2u32)
+                        let i3 = map_occ_local(occ_to_unique, occ_len, b + 3u32)
+                        out_indices[w] = i0
+                        out_indices[w + 1u64] = i1
+                        out_indices[w + 2u64] = i2
+                        out_indices[w + 3u64] = i1
+                        out_indices[w + 4u64] = i3
+                        out_indices[w + 5u64] = i2
+                    }
+                    w += 6u64
+                    q += 2u32
+                }
+            }
+        }
+        8u32 => { // RSX_PRIMITIVE_QUADS
+            let quads = source_refs / 4u32
+            if occ_len == 0u64 {
+                for q in 0u32..quads {
+                    let b = q * 4u32
+                    out_indices[w] = b
+                    out_indices[w + 1u64] = b + 1u32
+                    out_indices[w + 2u64] = b + 2u32
+                    out_indices[w + 3u64] = b + 2u32
+                    out_indices[w + 4u64] = b + 3u32
+                    out_indices[w + 5u64] = b
+                    w += 6u64
+                }
+            } else {
+                for q in 0u32..quads {
+                    let b = q * 4u32
+                    let i0 = map_occ_local(occ_to_unique, occ_len, b)
+                    let i1 = map_occ_local(occ_to_unique, occ_len, b + 1u32)
+                    let i2 = map_occ_local(occ_to_unique, occ_len, b + 2u32)
+                    let i3 = map_occ_local(occ_to_unique, occ_len, b + 3u32)
+                    out_indices[w] = i0
+                    out_indices[w + 1u64] = i1
+                    out_indices[w + 2u64] = i2
+                    out_indices[w + 3u64] = i2
+                    out_indices[w + 4u64] = i3
+                    out_indices[w + 5u64] = i0
+                    w += 6u64
+                }
+            }
+        }
+        _ => {}
+    }
+    w.to_i32()
+}
+
 @export("blood_rsx_expand_topology_indices")
+@overflow(wrap)
 pub fn blood_rsx_expand_topology_indices(
     primitive: u32,
     source_refs: u32,
@@ -568,14 +1006,7 @@ pub fn blood_rsx_expand_topology_indices(
     occ_to_unique: [u32],
     mut out_indices: [u32],
 ) -> i32 {
-    let need = ps3_rsx_backend.topology_index_count(primitive, source_refs, cuts)
-    if need.to_u64() > out_indices.len() { return -2i32 }
-    let idx = ps3_rsx_backend.expand_topology_indices(primitive, source_refs, cuts, occ_to_unique)
-    if idx.len() > out_indices.len() { return -2i32 }
-    for i in 0u64..idx.len() {
-        out_indices[i] = idx[i]
-    }
-    idx.len().to_i32()
+    rsx_expand_topology_indices_impl(primitive, source_refs, cuts, occ_to_unique, mut out_indices)
 }
 
 @export("blood_rsx_particle_size")
@@ -595,8 +1026,15 @@ pub fn blood_rsx_particle_size(
 }
 
 @export("blood_rsx_surface_format_from_rsx")
+@overflow(wrap)
 pub fn blood_rsx_surface_format_from_rsx(color_format: u32) -> u32 {
-    ps3_rsx_backend.surface_format_from_rsx(color_format)
+    // Inlined from ps3_rsx_backend.surface_format_from_rsx to keep export leaf/setjmp-free.
+    match color_format & 0x1Fu32 {
+        0x0Bu32 => 10u32, // RSX_BE_FMT_R16G16B16A16F
+        0x0Cu32 => 12u32, // RSX_BE_FMT_R32G32B32A32F
+        0x0Du32 => 11u32, // RSX_BE_FMT_R32F
+        _ => 3u32,        // RSX_BE_FMT_R8G8B8A8
+    }
 }
 
 @export("blood_rsx_log2_ceil")
@@ -685,8 +1123,17 @@ pub fn blood_rsx_texture_decode(
 }
 
 @export("blood_rsx_vertex_attrib_size")
+@overflow(wrap)
 pub fn blood_rsx_vertex_attrib_size(vtype: u32, num_components: u32) -> u32 {
-    ps3_rsx_core.rsx_vertex_attrib_size(vtype, num_components)
+    // Inlined from ps3_rsx_core.rsx_vertex_attrib_size to eliminate cross-package call & setjmp frame.
+    if vtype == 6u32 { return 4u32 } // RSX_VERTEX_TYPE_CMP
+    let sz: u32 = match vtype {
+        1u32 | 3u32 | 5u32 => 2u32,
+        2u32 => 4u32,
+        4u32 | 7u32 => 1u32,
+        _ => 0u32,
+    }
+    sz * num_components
 }
 
 @export("blood_rsx_vertex_element_index")
@@ -719,21 +1166,146 @@ pub fn blood_rsx_vertex_decode_element(
     }
 }
 
-@export("blood_rsx_get_tiled_pitch_size")
-pub fn blood_rsx_get_tiled_pitch_size(size: u32) -> u32 {
-    if size == 0u32 { return 0u32 }
-    let pitches: [u32; 32] = [
-        0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32, 0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
-        0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32, 0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
-        0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32, 0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
-        0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32, 0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
-    ]
-    for i in 0u64..32u64 {
-        if pitches[i] >= size {
-            return pitches[i]
+@export("blood_rsx_vertex_decode_batch")
+@overflow(wrap)
+pub fn blood_rsx_vertex_decode_batch(
+    vtype: u32,
+    size: u32,
+    stride: u32,
+    source: [u8],
+    count: u64,
+    mut dst: [f32],
+) -> u64 {
+    ps3_rsx_core.rsx_vertex_decode_batch_into(
+        vtype,
+        size,
+        stride,
+        source,
+        0u64,
+        count,
+        mut dst,
+    )
+}
+
+@export("blood_rsx_tc_packet_upload")
+@overflow(wrap)
+pub fn blood_rsx_tc_packet_upload(
+    method: u32,
+    count: u32,
+    words: [u32],
+    mut constants: [f32],
+    mut state4: [u32],
+) -> u32 {
+    if state4.len() < 4u64 || constants.len() < 2048u64 { return 0u32 }
+    if count == 0u32 || (method & 3u32) != 0u32 { return 0u32 }
+    if method < 0x1EFCu32 || method > 0x1F7Cu32 { return 0u32 }
+    if count - 1u32 > ((0x1F7Cu32 - method) >> 2u32) { return 0u32 }
+    if words.len() < count.to_u64() { return 0u32 }
+
+    let i0: u32 = if method == 0x1EFCu32 { 1u32 } else { 0u32 }
+    let ld: u32 = if method == 0x1EFCu32 { words[0] } else { state4[0] }
+    if ld >= 512u32 { return 0u32 }
+    state4[0] = ld
+    if i0 >= count { return 1u32 }
+
+    let r0 = (method + i0 * 4u32 - 0x1F00u32) >> 2u32
+    let base = ld * 4u32 + r0
+    if base >= 2048u32 { return 1u32 }
+
+    let avail = count - i0
+    let room = 2048u32 - base
+    let n = if avail < room { avail } else { room }
+    let first_c: u32 = n
+    let last_c: u32 = 0u32
+    let k: u32 = 0u32
+    while k < n {
+        let w = words[(i0 + k).to_u64()]
+        let idx = (base + k).to_u64()
+        if std.f32.to_bits(constants[idx]) != w {
+            constants[idx] = std.f32.from_bits(w)
+            if first_c == n { first_c = k }
+            last_c = k
+        }
+        k = k + 1u32
+    }
+    if first_c < n {
+        let s0 = (base + first_c) >> 2u32
+        let s1 = (base + last_c) >> 2u32
+        if state4[1] == 0u32 {
+            state4[2] = s0
+            state4[3] = s1
+            state4[1] = 1u32
+        } else {
+            if s0 < state4[2] { state4[2] = s0 }
+            if s1 > state4[3] { state4[3] = s1 }
         }
     }
-    0u32
+    1u32
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_get_tiled_pitch_size_impl(size: u32) -> u32 {
+    if size == 0u32 || size > 0x10000u32 { return 0u32 }
+    if size <= 0x1C00u32 {
+        if size <= 0x0A00u32 {
+            if size <= 0x0500u32 {
+                if size <= 0x0200u32 { 0x0200u32 }
+                else if size <= 0x0300u32 { 0x0300u32 }
+                else if size <= 0x0400u32 { 0x0400u32 }
+                else { 0x0500u32 }
+            } else {
+                if size <= 0x0600u32 { 0x0600u32 }
+                else if size <= 0x0700u32 { 0x0700u32 }
+                else if size <= 0x0800u32 { 0x0800u32 }
+                else { 0x0A00u32 }
+            }
+        } else {
+            if size <= 0x1000u32 {
+                if size <= 0x0C00u32 { 0x0C00u32 }
+                else if size <= 0x0D00u32 { 0x0D00u32 }
+                else if size <= 0x0E00u32 { 0x0E00u32 }
+                else { 0x1000u32 }
+            } else {
+                if size <= 0x1400u32 { 0x1400u32 }
+                else if size <= 0x1800u32 { 0x1800u32 }
+                else if size <= 0x1A00u32 { 0x1A00u32 }
+                else { 0x1C00u32 }
+            }
+        }
+    } else {
+        if size <= 0x6000u32 {
+            if size <= 0x3400u32 {
+                if size <= 0x2000u32 { 0x2000u32 }
+                else if size <= 0x2800u32 { 0x2800u32 }
+                else if size <= 0x3000u32 { 0x3000u32 }
+                else { 0x3400u32 }
+            } else {
+                if size <= 0x3800u32 { 0x3800u32 }
+                else if size <= 0x4000u32 { 0x4000u32 }
+                else if size <= 0x5000u32 { 0x5000u32 }
+                else { 0x6000u32 }
+            }
+        } else {
+            if size <= 0xA000u32 {
+                if size <= 0x6800u32 { 0x6800u32 }
+                else if size <= 0x7000u32 { 0x7000u32 }
+                else if size <= 0x8000u32 { 0x8000u32 }
+                else { 0xA000u32 }
+            } else {
+                if size <= 0xC000u32 { 0xC000u32 }
+                else if size <= 0xD000u32 { 0xD000u32 }
+                else if size <= 0xE000u32 { 0xE000u32 }
+                else { 0x10000u32 }
+            }
+        }
+    }
+}
+
+@export("blood_rsx_get_tiled_pitch_size")
+@overflow(wrap)
+pub fn blood_rsx_get_tiled_pitch_size(size: u32) -> u32 {
+    rsx_get_tiled_pitch_size_impl(size)
 }
 
 // ============================================================================
@@ -741,30 +1313,29 @@ pub fn blood_rsx_get_tiled_pitch_size(size: u32) -> u32 {
 // ============================================================================
 
 @export("blood_ppu_mem_line_flags")
+@overflow(wrap)
 pub fn blood_ppu_mem_line_flags(addr: u32, fifo_put_addr: u32, spu_reserved: u32) -> u8 {
-    // Matches ps3_ppu.PpuMemLean.line_flags and ps3recomp/runtime/ppu/ppu_memory_v243.h
+    // Matches ps3_ppu.PpuMemLean.line_flags (inlined constants to keep export setjmp-free).
     let line = addr >> 7u32
-    let flags: u8 = 0u8
-    if spu_reserved != 0u32 {
-        flags = flags | ps3_ppu.PPU_STFLAG_SPU_RESV
-    }
-    if addr < 0x1000u32 || line == 0x01FFFFFFu32 {
-        flags = flags | ps3_ppu.PPU_STFLAG_ALL_SLOW
-    }
-    if addr >= 0xE0000000u32 || line == (0xDFFFFFFCu32 >> 7u32) || line == (fifo_put_addr >> 7u32) {
-        flags = flags | ps3_ppu.PPU_STFLAG_W32_SLOW
-    }
-    flags
+    let r: u8 = if spu_reserved != 0u32 { 0x01u8 } else { 0u8 }
+    let a: u8 = if addr < 0x1000u32 || line == 0x01FFFFFFu32 { 0x02u8 } else { 0u8 }
+    let w: u8 = if addr >= 0xE0000000u32 || line == (0xDFFFFFFCu32 >> 7u32) || line == (fifo_put_addr >> 7u32) { 0x04u8 } else { 0u8 }
+    r | a | w
 }
 
 @export("blood_ppu_mem_is_fast_store")
+@overflow(wrap)
 pub fn blood_ppu_mem_is_fast_store(
     addr: u32,
     width_bytes: u32,
     fifo_put_addr: u32,
     spu_reserved: u32,
 ) -> i32 {
-    let flags = blood_ppu_mem_line_flags(addr, fifo_put_addr, spu_reserved)
+    let line = addr >> 7u32
+    let r: u8 = if spu_reserved != 0u32 { 0x01u8 } else { 0u8 }
+    let a: u8 = if addr < 0x1000u32 || line == 0x01FFFFFFu32 { 0x02u8 } else { 0u8 }
+    let w: u8 = if addr >= 0xE0000000u32 || line == (0xDFFFFFFCu32 >> 7u32) || line == (fifo_put_addr >> 7u32) { 0x04u8 } else { 0u8 }
+    let flags = r | a | w
     let mask: u8 = if width_bytes == 4u32 { 0x07u8 } else { 0x03u8 }
     if (flags & mask) == 0u8 { 1i32 } else { 0i32 }
 }
@@ -785,53 +1356,591 @@ pub fn blood_ppu_cntlzw(v: u32) -> u64 {
 }
 
 @export("blood_spu_mfc_classify")
+@overflow(wrap)
 pub fn blood_spu_mfc_classify(cmd: u32) -> u32 {
-    // Bitmask: 0x01=GET, 0x02=PUT, 0x04=LIST_BIT(cmd&4), 0x08=BARRIER_BIT(cmd&1), 0x10=FENCE_BIT(cmd&2), 0x20=ATOMIC
-    // Callers should check ATOMIC (0x20) first before GET/PUT/LIST bits, matching spu_channels.c.
-    let flags: u32 = 0u32
-    if ps3_spu.mfc_is_get(cmd) { flags = flags | 0x01u32 }
-    if ps3_spu.mfc_is_put(cmd) { flags = flags | 0x02u32 }
-    if ps3_spu.mfc_is_list(cmd) { flags = flags | 0x04u32 }
-    if ps3_spu.mfc_is_barrier(cmd) { flags = flags | 0x08u32 }
-    if ps3_spu.mfc_is_fence(cmd) { flags = flags | 0x10u32 }
-    if ps3_spu.mfc_is_atomic(cmd) { flags = flags | 0x20u32 }
-    flags
+    // Bitmask: 0x01=GET, 0x02=PUT, 0x04=LIST, 0x08=BARRIER, 0x10=FENCE, 0x20=ATOMIC.
+    // Inlined from ps3_spu.mfc_is_* to eliminate cross-package call & setjmp frame.
+    let is_get = (cmd & 0x40u32) != 0u32
+    let f0: u32 = if is_get { 0x01u32 } else if (cmd & 0x20u32) != 0u32 { 0x02u32 } else { 0u32 }
+    let f1: u32 = if (cmd & 0x04u32) != 0u32 { 0x04u32 } else { 0u32 }
+    let f2: u32 = if (cmd & 0x01u32) != 0u32 { 0x08u32 } else { 0u32 }
+    let f3: u32 = if (cmd & 0x02u32) != 0u32 { 0x10u32 } else { 0u32 }
+    let is_atomic = cmd == 0xD0u32 || cmd == 0xB4u32 || cmd == 0xB0u32 || cmd == 0xB8u32
+    let f4: u32 = if is_atomic { 0x20u32 } else { 0u32 }
+    f0 | f1 | f2 | f3 | f4
 }
 
 @export("blood_spu_channel_is_mfc")
+@overflow(wrap)
 pub fn blood_spu_channel_is_mfc(ch: u32) -> i32 {
-    if ps3_spu.spu_channel_is_mfc(ch) { 1i32 } else { 0i32 }
+    // Inlined from ps3_spu.spu_channel_is_mfc (9, 12, or 16..=27) to stay setjmp-free.
+    if ch == 9u32 || ch == 12u32 || (ch >= 16u32 && ch <= 27u32) { 1i32 } else { 0i32 }
 }
 
-@export("blood_spu_shufb")
-pub fn blood_spu_shufb(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i32 {
+@inline(always)
+@overflow(wrap)
+pub fn spu_shufb_impl(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i32 {
     if a16.len() < 16u64 || b16.len() < 16u64 || pat16.len() < 16u64 || out16.len() < 16u64 {
         return -1i32
     }
-    let a = ps3_core.U128.from_u32s(
-        ps3_core.read_be_u32(a16, 0u64),
-        ps3_core.read_be_u32(a16, 4u64),
-        ps3_core.read_be_u32(a16, 8u64),
-        ps3_core.read_be_u32(a16, 12u64),
-    )
-    let b = ps3_core.U128.from_u32s(
-        ps3_core.read_be_u32(b16, 0u64),
-        ps3_core.read_be_u32(b16, 4u64),
-        ps3_core.read_be_u32(b16, 8u64),
-        ps3_core.read_be_u32(b16, 12u64),
-    )
-    let c = ps3_core.U128.from_u32s(
-        ps3_core.read_be_u32(pat16, 0u64),
-        ps3_core.read_be_u32(pat16, 4u64),
-        ps3_core.read_be_u32(pat16, 8u64),
-        ps3_core.read_be_u32(pat16, 12u64),
-    )
-    let r = ps3_spu.spu_shufb(a, b, c)
-    ps3_core.write_be_u32(mut out16, 0u64, r.w0)
-    ps3_core.write_be_u32(mut out16, 4u64, r.w1)
-    ps3_core.write_be_u32(mut out16, 8u64, r.w2)
-    ps3_core.write_be_u32(mut out16, 12u64, r.w3)
+    // Direct SIMD load/swizzle/blend/store with zero U128 byte-repacking.
+    let av = std.simd.u8x16.load_slice(a16, 0u64)
+    let bv = std.simd.u8x16.load_slice(b16, 0u64)
+    let cv = std.simd.u8x16.load_slice(pat16, 0u64)
+    let mask0f = std.simd.u8x16.splat(0x0Fu8)
+    let idx_v = cv & mask0f
+    let from_a = std.simd.u8x16.swizzle(av, idx_v)
+    let from_b = std.simd.u8x16.swizzle(bv, idx_v)
+    let pick_b = (cv & std.simd.u8x16.splat(0x10u8)) != std.simd.u8x16.splat(0u8)
+    let picked = std.simd.u8x16.select(pick_b, from_b, from_a)
+    let r1 = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0xC0u8)) == std.simd.u8x16.splat(0x80u8), std.simd.u8x16.splat(0x00u8), picked)
+    let r2 = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0xE0u8)) == std.simd.u8x16.splat(0xC0u8), std.simd.u8x16.splat(0xFFu8), r1)
+    let r3 = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0xE0u8)) == std.simd.u8x16.splat(0xE0u8), std.simd.u8x16.splat(0x80u8), r2)
+    std.simd.u8x16.store_slice(r3, mut out16, 0u64)
     0i32
+}
+
+@export("blood_spu_shufb")
+@overflow(wrap)
+pub fn blood_spu_shufb(a16: [u8], b16: [u8], pat16: [u8], mut out16: [u8]) -> i32 {
+    spu_shufb_impl(a16, b16, pat16, mut out16)
+}
+
+// ============================================================================
+// 14. Pure-Blood Native Recompiled Kernel Exports (setjmp-free @overflow(wrap))
+//     - blood_spu_eC2C0_F620          (SPU local-store quadword fill)
+//     - blood_ppu_47B898_table_search (PPU 16-wide SIMD u32 table search)
+//     - blood_ppu_0041D028            (PPU CTaskMgr 7-lane u16 min fence poll)
+//     - blood_ppu_004BCB70            (PPU 8-wide SIMD BE u32 fill)
+//     - blood_spu_28F0                (SPU pm_wwsjob DMA tag bitmask alloc)
+//     - blood_spu_2930                (SPU pm_wwsjob 256-bit range mask)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn spu_eC2C0_F620_impl(
+    mut ls: [u8],
+    addr: u32,
+    size_bytes: u32,
+    pat16: [u8],
+    mut out_state: [u32],
+) -> i32 {
+    if ls.len() < 0x40000u64 || pat16.len() < 16u64 { return -1i32 }
+    if (size_bytes & 15u32) != 0u32 { return 0i32 }
+    let n = size_bytes >> 4u32
+    if n == 0u32 || n > 16384u32 { n = 16384u32 }
+    let p16 = std.simd.u8x16.load_slice(pat16, 0u64)
+    let b = std.simd.u8x16.to_array(p16)
+    let p32 = std.simd.u8x32.from_array([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ])
+    let off = addr & 0x3FFF0u32
+    let slots_to_end = (0x40000u64 - off.to_u64()) >> 4u64
+    if n.to_u64() <= slots_to_end {
+        let i: u32 = 0u32
+        while i + 1u32 < n {
+            std.simd.u8x32.store(p32, mut ls, (off + i * 16u32).to_u64())
+            i = i + 2u32
+        }
+        while i < n {
+            std.simd.u8x16.store(p16, mut ls, (off + i * 16u32).to_u64())
+            i = i + 1u32
+        }
+    } else {
+        let cur = off
+        let i: u32 = 0u32
+        while i < n {
+            std.simd.u8x16.store(p16, mut ls, cur.to_u64())
+            cur = (cur + 16u32) & 0x3FFF0u32
+            i = i + 1u32
+        }
+    }
+    if out_state.len() >= 2u64 {
+        out_state[0] = size_bytes.wrapping_sub(size_bytes)
+        out_state[1] = addr.wrapping_add(size_bytes)
+    }
+    1i32
+}
+
+@export("blood_spu_eC2C0_F620")
+@overflow(wrap)
+pub fn blood_spu_eC2C0_F620(
+    mut ls: [u8],
+    addr: u32,
+    size_bytes: u32,
+    pat16: [u8],
+    mut out_state: [u32],
+) -> i32 {
+    spu_eC2C0_F620_impl(mut ls, addr, size_bytes, pat16, mut out_state)
+}
+
+@inline
+@overflow(wrap)
+pub fn ppu_47B898_table_search_impl(data_be: [u8], count: u32, needle: u32) -> i32 {
+    if count == 0u32 { return -1i32 }
+    let n64 = count.to_u64()
+    if data_be.len() < n64 * 4u64 { return -1i32 }
+    let needle_be = std.u32.swap_bytes(needle)
+    let needle_v = std.simd.u32x4.splat(needle_be)
+    let i: u64 = 0u64
+    let off: u64 = 0u64
+    while i + 16u64 <= n64 {
+        let v0 = std.simd.u32x4.load(data_be, off)
+        let v1 = std.simd.u32x4.load(data_be, off + 16u64)
+        let v2 = std.simd.u32x4.load(data_be, off + 32u64)
+        let v3 = std.simd.u32x4.load(data_be, off + 48u64)
+        let m0 = std.simd.boolx4.bitmask(v0 == needle_v)
+        let m1 = std.simd.boolx4.bitmask(v1 == needle_v)
+        let m2 = std.simd.boolx4.bitmask(v2 == needle_v)
+        let m3 = std.simd.boolx4.bitmask(v3 == needle_v)
+        if (m0 | m1 | m2 | m3) != 0u32 {
+            if m0 != 0u32 { return (i + std.u32.trailing_zeros(m0).to_u64()).to_i32() }
+            if m1 != 0u32 { return (i + 4u64 + std.u32.trailing_zeros(m1).to_u64()).to_i32() }
+            if m2 != 0u32 { return (i + 8u64 + std.u32.trailing_zeros(m2).to_u64()).to_i32() }
+            return (i + 12u64 + std.u32.trailing_zeros(m3).to_u64()).to_i32()
+        }
+        i += 16u64
+        off += 64u64
+    }
+    while i + 4u64 <= n64 {
+        let v = std.simd.u32x4.load(data_be, off)
+        let mask = std.simd.boolx4.bitmask(v == needle_v)
+        if mask != 0u32 {
+            return (i + std.u32.trailing_zeros(mask).to_u64()).to_i32()
+        }
+        i += 4u64
+        off += 16u64
+    }
+    while i < n64 {
+        let w = std.u32.swap_bytes(std.bytes.load_u32_le(data_be, off))
+        if w == needle { return i.to_i32() }
+        i += 1u64
+        off += 4u64
+    }
+    -1i32
+}
+
+@export("blood_ppu_47B898_table_search")
+@overflow(wrap)
+pub fn blood_ppu_47B898_table_search(data_be: [u8], count: u32, needle: u32) -> i32 {
+    ppu_47B898_table_search_impl(data_be, count, needle)
+}
+
+@inline
+@overflow(wrap)
+pub fn ppu_0041D028_impl(slot16: [u8], target: u32) -> u32 {
+    if slot16.len() < 16u64 { return 0u32 }
+    let w0 = std.u32.swap_bytes(std.bytes.load_u32_le(slot16, 0u64))
+    let w1 = std.u32.swap_bytes(std.bytes.load_u32_le(slot16, 4u64))
+    let w2 = std.u32.swap_bytes(std.bytes.load_u32_le(slot16, 8u64))
+    let w3 = std.u32.swap_bytes(std.bytes.load_u32_le(slot16, 12u64))
+    let m = w0 & 0xFFFFu32
+    let c1 = w1 >> 16u32
+    if c1 < m { m = c1 }
+    let c2 = w1 & 0xFFFFu32
+    if c2 < m { m = c2 }
+    let c3 = w2 >> 16u32
+    if c3 < m { m = c3 }
+    let c4 = w2 & 0xFFFFu32
+    if c4 < m { m = c4 }
+    let c5 = w3 >> 16u32
+    if c5 < m { m = c5 }
+    let c6 = w3 & 0xFFFFu32
+    if c6 < m { m = c6 }
+    if m < target { 0u32 } else { 1u32 }
+}
+
+@export("blood_ppu_0041D028")
+@overflow(wrap)
+pub fn blood_ppu_0041D028(slot16: [u8], target: u32) -> u32 {
+    ppu_0041D028_impl(slot16, target)
+}
+
+@inline
+@overflow(wrap)
+pub fn ppu_004BCB70_impl(mut dst: [u8], count: u32, val: u32) -> i32 {
+    let n = count.to_u64()
+    if n == 0u64 { return 0i32 }
+    if dst.len() < n * 4u64 { return -1i32 }
+    let be = std.u32.swap_bytes(val)
+    let v8 = std.simd.u32x8.splat(be)
+    let v4 = std.simd.u32x4.splat(be)
+    let i: u64 = 0u64
+    let off: u64 = 0u64
+    while i + 8u64 <= n {
+        std.simd.u32x8.store(v8, mut dst, off)
+        i += 8u64
+        off += 32u64
+    }
+    while i + 4u64 <= n {
+        std.simd.u32x4.store(v4, mut dst, off)
+        i += 4u64
+        off += 16u64
+    }
+    while i < n {
+        dst[off] = (val >> 24u32).to_u8()
+        dst[off + 1u64] = (val >> 16u32).to_u8()
+        dst[off + 2u64] = (val >> 8u32).to_u8()
+        dst[off + 3u64] = val.to_u8()
+        i += 1u64
+        off += 4u64
+    }
+    count.to_i32()
+}
+
+@export("blood_ppu_004BCB70")
+@overflow(wrap)
+pub fn blood_ppu_004BCB70(mut dst: [u8], count: u32, val: u32) -> i32 {
+    ppu_004BCB70_impl(mut dst, count, val)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_28F0_full(ls16: [u8], mut out_words: [u32]) -> i32 {
+    if out_words.len() >= 8u64 {
+        let w1 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 4u64))
+        let w2 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 8u64))
+        let w3 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 12u64))
+        out_words[0] = 0xFFFFFFFFu32; out_words[1] = w1; out_words[2] = w2; out_words[3] = w3
+        out_words[4] = 32u32
+        out_words[5] = std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
+        out_words[6] = std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
+        out_words[7] = std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
+    }
+    -1i32
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_28F0_impl(mut ls16: [u8], mut out_words: [u32]) -> i32 {
+    if ls16.len() < 16u64 { return -1i32 }
+    // Process lane 0 first and guard lanes 1..3 stores individually so LLVM emits
+    // zero callee-saved pushes/pops, zero stack spills, and 4 clean 32-bit movbe
+    // stores (no SLP 16B vmovdqu merge / Zen 2 128b->32b STLF stall).
+    let raw0 = std.bytes.load_u32_le(ls16, 0u64)
+    if raw0 == 0xFFFFFFFFu32 {
+        return spu_28F0_full(ls16, mut out_words)
+    }
+    let w0 = std.u32.swap_bytes(raw0)
+    let idx0 = 31u32 - std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
+    let nw0 = w0 | (1u32 << idx0)
+    std.bytes.store_u32_le_slice(mut ls16, 0u64, std.u32.swap_bytes(nw0))
+
+    let has_out = out_words.len() >= 8u64
+    if has_out {
+        out_words[0] = nw0
+        out_words[4] = idx0
+    }
+    let raw1 = std.bytes.load_u32_le(ls16, 4u64)
+    if raw1 != 0xFFFFFFFFu32 {
+        let w1 = std.u32.swap_bytes(raw1)
+        let idx1 = 31u32 - std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
+        let nw1 = w1 | (1u32 << idx1)
+        std.bytes.store_u32_le_slice(mut ls16, 4u64, std.u32.swap_bytes(nw1))
+        if has_out { out_words[1] = nw1; out_words[5] = idx1 }
+    } else if has_out {
+        out_words[1] = 0xFFFFFFFFu32; out_words[5] = 0xFFFFFFFFu32
+    }
+    let raw2 = std.bytes.load_u32_le(ls16, 8u64)
+    if raw2 != 0xFFFFFFFFu32 {
+        let w2 = std.u32.swap_bytes(raw2)
+        let idx2 = 31u32 - std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
+        let nw2 = w2 | (1u32 << idx2)
+        std.bytes.store_u32_le_slice(mut ls16, 8u64, std.u32.swap_bytes(nw2))
+        if has_out { out_words[2] = nw2; out_words[6] = idx2 }
+    } else if has_out {
+        out_words[2] = 0xFFFFFFFFu32; out_words[6] = 0xFFFFFFFFu32
+    }
+    let raw3 = std.bytes.load_u32_le(ls16, 12u64)
+    if raw3 != 0xFFFFFFFFu32 {
+        let w3 = std.u32.swap_bytes(raw3)
+        let idx3 = 31u32 - std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
+        let nw3 = w3 | (1u32 << idx3)
+        std.bytes.store_u32_le_slice(mut ls16, 12u64, std.u32.swap_bytes(nw3))
+        if has_out { out_words[3] = nw3; out_words[7] = idx3 }
+    } else if has_out {
+        out_words[3] = 0xFFFFFFFFu32; out_words[7] = 0xFFFFFFFFu32
+    }
+    idx0.to_i32()
+}
+
+@export("blood_spu_28F0")
+@overflow(wrap)
+pub fn blood_spu_28F0(mut ls16: [u8], mut out_words: [u32]) -> i32 {
+    spu_28F0_impl(mut ls16, mut out_words)
+}
+
+/// Helper: apply `steps` MSB-first bit allocations to one 32-bit word.
+/// O(1) for contiguous trailing zeros (common case), exact loop fallback otherwise.
+/// Returns (updated_word, last_allocated_bit_or_0xFFFFFFFF_if_overflowed_during_steps).
+@inline
+@overflow(wrap)
+priv fn spu_28F0_fill_word(w_in: u32, steps: u32) -> (u32, u32) {
+    if steps == 0u32 { return (w_in, 0xFFFFFFFFu32) }
+    if w_in == 0xFFFFFFFFu32 { return (0xFFFFFFFFu32, 0xFFFFFFFFu32) }
+    let inv = w_in ^ 0xFFFFFFFFu32
+    if (inv & inv.wrapping_add(1u32)) == 0u32 {
+        let lz = std.u32.leading_zeros(inv)
+        let avail = 32u32 - lz
+        if steps > avail {
+            return (0xFFFFFFFFu32, 0xFFFFFFFFu32)
+        }
+        if steps == avail {
+            return (0xFFFFFFFFu32, 0u32)
+        }
+        let rem = avail - steps
+        return (0xFFFFFFFFu32 << rem, rem)
+    }
+    let w = w_in
+    let last: u32 = 0xFFFFFFFFu32
+    for _k in 0u32..steps {
+        if w == 0xFFFFFFFFu32 {
+            return (0xFFFFFFFFu32, 0xFFFFFFFFu32)
+        }
+        last = 31u32 - std.u32.leading_zeros(w ^ 0xFFFFFFFFu32)
+        w |= 1u32 << last
+    }
+    (w, last)
+}
+
+/// Batched SPU 28F0 DMA tag allocator keeping all 4 big-endian words in registers
+/// across `count` allocations (1 load at entry, 1 store at exit, O(1) fast path per word).
+/// Returns the last allocated tag index (or -1 if lane 0 filled up), and writes the
+/// final 4 updated words + 4 indices into `out_words` when `out_words.len() >= 8`.
+@inline
+@overflow(wrap)
+pub fn spu_28F0_batch_impl(mut ls16: [u8], count: u32, mut out_words: [u32]) -> i32 {
+    if ls16.len() < 16u64 || count == 0u32 { return -1i32 }
+    let w0 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 0u64))
+    let w1 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 4u64))
+    let w2 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 8u64))
+    let w3 = std.u32.swap_bytes(std.bytes.load_u32_le(ls16, 12u64))
+    let avail0 = std.u32.popcount(w0 ^ 0xFFFFFFFFu32)
+    let overflow = count > avail0
+    let steps = if overflow { avail0 } else { count }
+    let (nw0, i0) = spu_28F0_fill_word(w0, steps)
+    let (nw1, i1) = spu_28F0_fill_word(w1, steps)
+    let (nw2, i2) = spu_28F0_fill_word(w2, steps)
+    let (nw3, i3) = spu_28F0_fill_word(w3, steps)
+    std.bytes.store_u32_le_slice(mut ls16, 0u64, std.u32.swap_bytes(nw0))
+    std.bytes.store_u32_le_slice(mut ls16, 4u64, std.u32.swap_bytes(nw1))
+    std.bytes.store_u32_le_slice(mut ls16, 8u64, std.u32.swap_bytes(nw2))
+    std.bytes.store_u32_le_slice(mut ls16, 12u64, std.u32.swap_bytes(nw3))
+    if overflow {
+        if out_words.len() >= 8u64 {
+            out_words[0] = nw0; out_words[1] = nw1; out_words[2] = nw2; out_words[3] = nw3
+            out_words[4] = 32u32
+            out_words[5] = std.u32.leading_zeros(nw1 ^ 0xFFFFFFFFu32)
+            out_words[6] = std.u32.leading_zeros(nw2 ^ 0xFFFFFFFFu32)
+            out_words[7] = std.u32.leading_zeros(nw3 ^ 0xFFFFFFFFu32)
+        }
+        return -1i32
+    }
+    if out_words.len() >= 8u64 {
+        out_words[0] = nw0; out_words[1] = nw1; out_words[2] = nw2; out_words[3] = nw3
+        out_words[4] = i0; out_words[5] = i1; out_words[6] = i2; out_words[7] = i3
+    }
+    i0.to_i32()
+}
+
+@export("blood_spu_28F0_batch")
+@overflow(wrap)
+pub fn blood_spu_28F0_batch(mut ls16: [u8], count: u32, mut out_words: [u32]) -> i32 {
+    spu_28F0_batch_impl(mut ls16, count, mut out_words)
+}
+
+@inline
+@overflow(wrap)
+priv fn bridge_be_mask64_range(start: u32, end: u32, seg_base: u32) -> u64 {
+    let seg_end = seg_base + 64u32
+    if end <= seg_base || start >= seg_end {
+        return 0u64
+    }
+    let lo = if start > seg_base { start - seg_base } else { 0u32 }
+    let hi = if end < seg_end { end - seg_base } else { 64u32 }
+    let count = hi - lo
+    if count >= 64u32 {
+        return 0xFFFFFFFFFFFFFFFFu64
+    }
+    let top_ones = 0xFFFFFFFFFFFFFFFFu64 << (64u32 - count).to_u64()
+    top_ones >> lo.to_u64()
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_2930_impl(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
+    if out8.len() < 8u64 { return -1i32 }
+    let end_bit = start_bit + bit_len
+    let q0_hi = bridge_be_mask64_range(start_bit, end_bit, 0u32)
+    let q0_lo = bridge_be_mask64_range(start_bit, end_bit, 64u32)
+    let q1_hi = bridge_be_mask64_range(start_bit, end_bit, 128u32)
+    let q1_lo = bridge_be_mask64_range(start_bit, end_bit, 192u32)
+    out8[0] = (q0_hi >> 32u64).to_u32()
+    out8[1] = q0_hi.to_u32()
+    out8[2] = (q0_lo >> 32u64).to_u32()
+    out8[3] = q0_lo.to_u32()
+    out8[4] = (q1_hi >> 32u64).to_u32()
+    out8[5] = q1_hi.to_u32()
+    out8[6] = (q1_lo >> 32u64).to_u32()
+    out8[7] = q1_lo.to_u32()
+    0i32
+}
+
+@export("blood_spu_2930")
+@overflow(wrap)
+pub fn blood_spu_2930(start_bit: u32, bit_len: u32, mut out8: [u32]) -> i32 {
+    spu_2930_impl(start_bit, bit_len, mut out8)
+}
+
+// ============================================================================
+// Wave 43E: 4 Additional Pure-Blood SIMD Runtime Exports (zero-alloc)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+pub fn rsx_vtx_bswap_unpack_impl(src_be: [u8], mut dst_le: [u8], vec4_count: u64) -> i32 {
+    let min_len = if src_be.len() < dst_le.len() { src_be.len() } else { dst_le.len() }
+    if vec4_count > (min_len >> 4u64) { return -1i32 }
+    infamous_recompiled.native_rsx_vtx_bswap_unpack_simd(src_be, mut dst_le, vec4_count)
+    0i32
+}
+
+@export("blood_rsx_vtx_bswap_unpack")
+@overflow(wrap)
+pub fn blood_rsx_vtx_bswap_unpack(src_be: [u8], mut dst_le: [u8], vec4_count: u64) -> i32 {
+    rsx_vtx_bswap_unpack_impl(src_be, mut dst_le, vec4_count)
+}
+
+@inline
+@overflow(wrap)
+pub fn rsx_count_key_transitions_impl(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
+    ps3_rsx_backend.count_split_key_transitions_simd(lo, hi, init_prev)
+}
+
+@export("blood_rsx_count_key_transitions")
+@overflow(wrap)
+pub fn blood_rsx_count_key_transitions(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
+    rsx_count_key_transitions_impl(lo, hi, init_prev)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_e3D90_4210_sort_impl(
+    inn: [u8],
+    mut out: [u8],
+    mut hdr240: [u8],
+    count: u32,
+) -> i32 {
+    if count > 4096u32 || hdr240.len() < 240u64 { return -1i32 }
+    let in_need = count.to_u64() * 16u64
+    let out_need = count.to_u64() * 12u64
+    if inn.len() < in_need || out.len() < out_need { return -1i32 }
+    if count == 0u32 {
+        let z32 = std.simd.u8x32.splat(0u8)
+        let z16 = std.simd.u8x16.splat(0u8)
+        std.simd.u8x32.store(z32, mut hdr240, 0u64)
+        std.simd.u8x32.store(z32, mut hdr240, 32u64)
+        std.simd.u8x32.store(z32, mut hdr240, 64u64)
+        std.simd.u8x32.store(z32, mut hdr240, 96u64)
+        std.simd.u8x32.store(z32, mut hdr240, 128u64)
+        std.simd.u8x32.store(z32, mut hdr240, 160u64)
+        std.simd.u8x32.store(z32, mut hdr240, 192u64)
+        std.simd.u8x16.store(z16, mut hdr240, 224u64)
+        return 0i32
+    }
+    let in_s = inn[0u64..in_need]
+    let cnt: [u16; 120] = [0u16; 120]
+    let i: u32 = 0u32
+    while i < count {
+        let k = in_s[(i * 16u32).to_u64()].to_u32()
+        if k >= 120u32 { return -1i32 }
+        cnt[k.to_u64()] = cnt[k.to_u64()] + 1u16
+        i = i + 1u32
+    }
+    let offs: [u32; 120] = [0u32; 120]
+    let running: u32 = 0u32
+    let b: u32 = 0u32
+    while b < 120u32 {
+        let c = cnt[b.to_u64()].to_u32()
+        offs[b.to_u64()] = running
+        running = running + c
+        let hb = b.to_u64() * 2u64
+        hdr240[hb] = (running >> 8u32).to_u8()
+        hdr240[hb + 1u64] = running.to_u8()
+        b = b + 1u32
+    }
+    let prev_k = in_s[0u64].to_u32()
+    let cur_idx = offs[prev_k.to_u64()]
+    let idx: u32 = 0u32
+    while idx < count {
+        let src = (idx * 16u32).to_u64()
+        let k = in_s[src].to_u32()
+        if k != prev_k {
+            offs[prev_k.to_u64()] = cur_idx
+            prev_k = k
+            cur_idx = offs[k.to_u64()]
+        }
+        let d64 = (cur_idx * 12u32).to_u64()
+        cur_idx = cur_idx + 1u32
+        let s64 = src + 4u64
+        std.bytes.store_u64_le_slice(mut out, d64, std.bytes.load_u64_le(in_s, s64))
+        std.bytes.store_u32_le_slice(mut out, d64 + 8u64, std.bytes.load_u32_le(in_s, s64 + 8u64))
+        idx = idx + 1u32
+    }
+    0i32
+}
+
+@export("blood_spu_e3D90_4210_sort")
+@overflow(wrap)
+pub fn blood_spu_e3D90_4210_sort(
+    inn: [u8],
+    mut out: [u8],
+    mut hdr240: [u8],
+    count: u32,
+) -> i32 {
+    spu_e3D90_4210_sort_impl(inn, mut out, mut hdr240, count)
+}
+
+@inline
+@overflow(wrap)
+pub fn spu_5334_qaabb_cull_impl(
+    planes16: [f32],
+    mat16: [f32],
+    qaabb_bytes: [u8],
+    mut vis_out: [u8],
+    count: u64,
+) -> i64 {
+    if planes16.len() < 16u64 || mat16.len() < 16u64 { return -1i64 }
+    if count > (qaabb_bytes.len() >> 3u64) || count > vis_out.len() { return -1i64 }
+    if count == 0u64 { return 0i64 }
+    let planes: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.load_slice(planes16, 0u64),
+        std.simd.f32x4.load_slice(planes16, 4u64),
+        std.simd.f32x4.load_slice(planes16, 8u64),
+        std.simd.f32x4.load_slice(planes16, 12u64),
+    ]
+    let m = infamous_recompiled.Mat4 {
+        r0: std.simd.f32x4.load_slice(mat16, 0u64),
+        r1: std.simd.f32x4.load_slice(mat16, 4u64),
+        r2: std.simd.f32x4.load_slice(mat16, 8u64),
+        r3: std.simd.f32x4.load_slice(mat16, 12u64),
+    }
+    infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd(planes, m, qaabb_bytes, mut vis_out, count).to_i64()
+}
+
+@export("blood_spu_5334_qaabb_cull")
+@overflow(wrap)
+pub fn blood_spu_5334_qaabb_cull(
+    planes16: [f32],
+    mat16: [f32],
+    qaabb_bytes: [u8],
+    mut vis_out: [u8],
+    count: u64,
+) -> i64 {
+    spu_5334_qaabb_cull_impl(planes16, mat16, qaabb_bytes, mut vis_out, count)
 }
 
 test "native blood cdylib v6 exports cover 18/18 modules incl rsx_renderer and ppu_spu_cpu" {
@@ -1141,4 +2250,626 @@ test "native blood bridge v6 module 18 ppu_spu_cpu exports" {
     assert shuf_out[4] == 0x80u8 && shuf_out[5] == 0x0Fu8 && shuf_out[6] == 0x10u8 && shuf_out[7] == 0x00u8
     assert shuf_out[8] == 0xFFu8 && shuf_out[9] == 0x80u8 && shuf_out[10] == 0x01u8 && shuf_out[11] == 0x02u8
     assert shuf_out[12] == 0x11u8 && shuf_out[13] == 0x12u8 && shuf_out[14] == 0x03u8 && shuf_out[15] == 0x13u8
+}
+
+test "bridge zero-alloc SHA-1, SIMD audio, inline leaves, and direct topology parity" {
+    // Zero-alloc SHA-1 matches ps3_core.sha1_digest at RFC/block boundary lengths
+    let lens: [u64; 8] = [0u64, 1u64, 55u64, 56u64, 63u64, 64u64, 65u64, 128u64]
+    let out20: [u8; 20] = [0u8; 20]
+    for li in 0u64..8u64 {
+        let n = lens[li]
+        let buf = Vec.with_capacity<u8>(n)
+        for i in 0u64..n { buf.push(((i * 37u64 + 13u64) & 0xFFu64).to_u8()) }
+        assert blood_sha1_hash(buf.view_of(), mut out20) == 20i32
+        let exp = ps3_core.sha1_digest(buf.view_of())
+        for j in 0u64..20u64 { assert out20[j] == exp[j] }
+    }
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    assert blood_compute_ps3_nid(bad_utf8) == 0u32
+    let n1: [u8] = "cellGcmGetConfiguration"
+    assert blood_compute_ps3_nid(n1) == ps3_core.compute_ps3_nid("cellGcmGetConfiguration")
+    let n2: [u8] = "cellPadInit"
+    assert blood_compute_ps3_nid(n2) == ps3_core.compute_ps3_nid("cellPadInit")
+
+    // SIMD audio mixer parity for 1ch, 2ch, 4ch, 8ch across odd & aligned sample counts
+    let counts: [u32; 5] = [1u32, 2u32, 3u32, 5u32, 9u32]
+    for ci in 0u64..5u64 {
+        let ns = counts[ci]
+        let st_out: [f32; 18] = [0.0f32; 18]
+        // 1ch
+        let mono_be: [u8; 36] = [0u8; 36]
+        for s in 0u64..ns.to_u64() { ps3_core.write_be_u32(mut mono_be, s * 4u64, std.f32.to_bits((s.to_f32() + 1.0f32) * 0.1f32)) }
+        assert blood_audio_mix_port_be_f32(mono_be[0u64..(ns.to_u64() * 4u64)], 1u32, 0.5f32, mut st_out, ns) == ns.to_i32()
+        for s in 0u64..ns.to_u64() {
+            let exp_v = (s.to_f32() + 1.0f32) * 0.05f32
+            assert st_out[s * 2u64] == exp_v && st_out[s * 2u64 + 1u64] == exp_v
+        }
+        // 2ch
+        let ster_be: [u8; 72] = [0u8; 72]
+        for s in 0u64..ns.to_u64() {
+            ps3_core.write_be_u32(mut ster_be, s * 8u64, std.f32.to_bits((s.to_f32() + 1.0f32) * 0.1f32))
+            ps3_core.write_be_u32(mut ster_be, s * 8u64 + 4u64, std.f32.to_bits((s.to_f32() + 2.0f32) * -0.1f32))
+        }
+        assert blood_audio_mix_port_be_f32(ster_be[0u64..(ns.to_u64() * 8u64)], 2u32, 0.5f32, mut st_out, ns) == ns.to_i32()
+        for s in 0u64..ns.to_u64() {
+            assert st_out[s * 2u64] == (s.to_f32() + 1.0f32) * 0.1f32 * 0.5f32
+            assert st_out[s * 2u64 + 1u64] == (s.to_f32() + 2.0f32) * -0.1f32 * 0.5f32
+        }
+        // 8ch
+        let ch8_be: [u8; 288] = [0u8; 288]
+        for s in 0u64..ns.to_u64() {
+            for ch in 0u64..8u64 {
+                ps3_core.write_be_u32(mut ch8_be, s * 32u64 + ch * 4u64, std.f32.to_bits((ch.to_f32() + 1.0f32) * 0.05f32 + s.to_f32() * 0.01f32))
+            }
+        }
+        assert blood_audio_mix_port_be_f32(ch8_be[0u64..(ns.to_u64() * 32u64)], 8u32, 0.75f32, mut st_out, ns) == ns.to_i32()
+        for s in 0u64..ns.to_u64() {
+            let b = s * 32u64
+            let (el, er) = ps3_hle_audio.downmix_8ch_frame(
+                ps3_core.read_be_f32(ch8_be, b) * 0.75f32,
+                ps3_core.read_be_f32(ch8_be, b + 4u64) * 0.75f32,
+                ps3_core.read_be_f32(ch8_be, b + 8u64) * 0.75f32,
+                ps3_core.read_be_f32(ch8_be, b + 12u64) * 0.75f32,
+                ps3_core.read_be_f32(ch8_be, b + 16u64) * 0.75f32,
+                ps3_core.read_be_f32(ch8_be, b + 20u64) * 0.75f32,
+                ps3_core.read_be_f32(ch8_be, b + 24u64) * 0.75f32,
+                ps3_core.read_be_f32(ch8_be, b + 28u64) * 0.75f32,
+                .LegacyCellAudio,
+            )
+            let dl = st_out[s * 2u64] - el
+            let dr = st_out[s * 2u64 + 1u64] - er
+            assert dl > -0.00001f32 && dl < 0.00001f32
+            assert dr > -0.00001f32 && dr < 0.00001f32
+        }
+    }
+
+    // Direct topology expansion parity across all primitive types & occ_to_unique
+    let cuts2: [u32; 2] = [4u32, 9u32]
+    let occ: [u32; 12] = [10u32, 11u32, 12u32, 13u32, 20u32, 21u32, 22u32, 23u32, 24u32, 30u32, 31u32, 32u32]
+    let empty_u32: [u32; 0] = []
+    let out_idx: [u32; 64] = [0u32; 64]
+    let prims: [u32; 6] = [5u32, 6u32, 7u32, 8u32, 9u32, 10u32]
+    for pi in 0u64..6u64 {
+        let p = prims[pi]
+        let exp0 = ps3_rsx_backend.expand_topology_indices(p, 12u32, cuts2, empty_u32)
+        let n0 = blood_rsx_expand_topology_indices(p, 12u32, cuts2, empty_u32, mut out_idx)
+        assert n0 == exp0.len().to_i32()
+        for j in 0u64..exp0.len() { assert out_idx[j] == exp0[j] }
+        let exp1 = ps3_rsx_backend.expand_topology_indices(p, 12u32, cuts2, occ)
+        let n1 = blood_rsx_expand_topology_indices(p, 12u32, cuts2, occ, mut out_idx)
+        assert n1 == exp1.len().to_i32()
+        for j in 0u64..exp1.len() { assert out_idx[j] == exp1[j] }
+    }
+
+    // Tiled pitch binary tree exact parity against 32-entry table
+    let pitches: [u32; 32] = [
+        0x0200u32, 0x0300u32, 0x0400u32, 0x0500u32, 0x0600u32, 0x0700u32, 0x0800u32, 0x0A00u32,
+        0x0C00u32, 0x0D00u32, 0x0E00u32, 0x1000u32, 0x1400u32, 0x1800u32, 0x1A00u32, 0x1C00u32,
+        0x2000u32, 0x2800u32, 0x3000u32, 0x3400u32, 0x3800u32, 0x4000u32, 0x5000u32, 0x6000u32,
+        0x6800u32, 0x7000u32, 0x8000u32, 0xA000u32, 0xC000u32, 0xD000u32, 0xE000u32, 0x10000u32,
+    ]
+    assert blood_rsx_get_tiled_pitch_size(0u32) == 0u32
+    assert blood_rsx_get_tiled_pitch_size(0x10001u32) == 0u32
+    for i in 0u64..32u64 {
+        let p = pitches[i]
+        assert blood_rsx_get_tiled_pitch_size(p) == p
+        let prev = if i == 0u64 { 1u32 } else { pitches[i - 1u64] + 1u32 }
+        assert blood_rsx_get_tiled_pitch_size(prev) == p
+    }
+
+    // Inlined leaf exports parity checks
+    for fmt in 0u32..32u32 {
+        assert blood_rsx_surface_format_from_rsx(fmt) == ps3_rsx_backend.surface_format_from_rsx(fmt)
+    }
+    for vt in 0u32..9u32 {
+        for nc in 1u32..5u32 {
+            assert blood_rsx_vertex_attrib_size(vt, nc) == ps3_rsx_core.rsx_vertex_attrib_size(vt, nc)
+        }
+    }
+    for cmd in 0u32..256u32 {
+        let cls = blood_spu_mfc_classify(cmd)
+        assert ((cls & 0x01u32) != 0u32) == ps3_spu.mfc_is_get(cmd)
+        assert ((cls & 0x02u32) != 0u32) == ps3_spu.mfc_is_put(cmd)
+        assert ((cls & 0x04u32) != 0u32) == ps3_spu.mfc_is_list(cmd)
+        assert ((cls & 0x08u32) != 0u32) == ps3_spu.mfc_is_barrier(cmd)
+        assert ((cls & 0x10u32) != 0u32) == ps3_spu.mfc_is_fence(cmd)
+        assert ((cls & 0x20u32) != 0u32) == ps3_spu.mfc_is_atomic(cmd)
+    }
+    for ch in 0u32..40u32 {
+        assert (blood_spu_channel_is_mfc(ch) != 0i32) == ps3_spu.spu_channel_is_mfc(ch)
+    }
+    assert blood_pad_stick_to_u8(100i32, 32767i32) == 128u8
+}
+
+test "bridge vertex batch decode and tc packet upload parity" {
+    // Vertex batch decode matches per-element decode for all supported vertex
+    // types 1..7 across component counts 1..4 with a strided source.
+    let vtx_src: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        vtx_src[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+    }
+    for raw_type in 1u32..8u32 {
+        for size in 1u32..5u32 {
+            let dst: [f32; 12] = [0.0f32; 12]
+            let got = blood_rsx_vertex_decode_batch(
+                raw_type,
+                size,
+                16u32,
+                vtx_src,
+                3u64,
+                mut dst,
+            )
+            assert got == 3u64
+            for k in 0u64..3u64 {
+                let off = k * 16u64
+                match ps3_rsx_core.rsx_vertex_decode_element(
+                    raw_type,
+                    size,
+                    vtx_src[off..off + 16u64],
+                    0u64,
+                ) {
+                    .Some(v) => {
+                        for c in 0u64..4u64 {
+                            assert std.f32.to_bits(dst[k * 4u64 + c]) == std.f32.to_bits(v[c])
+                        }
+                    },
+                    .None => assert false,
+                }
+            }
+        }
+    }
+
+    // Truncation at the source tail and unsupported/bounds failures.
+    let short_src: [u8; 20] = [0u8; 20]
+    let trunc_dst: [f32; 8] = [0.0f32; 8]
+    assert blood_rsx_vertex_decode_batch(2u32, 4u32, 16u32, short_src, 10u64, mut trunc_dst) == 1u64
+    let bad_src: [u8; 8] = [0u8; 8]
+    let bad_dst: [f32; 4] = [7.0f32, 7.0f32, 7.0f32, 7.0f32]
+    assert blood_rsx_vertex_decode_batch(2u32, 4u32, 0u32, bad_src, 1u64, mut bad_dst) == 0u64
+    assert bad_dst[0] == 7.0f32 && bad_dst[3] == 7.0f32
+    assert blood_rsx_vertex_decode_batch(0u32, 4u32, 0u32, vtx_src, 1u64, mut bad_dst) == 0u64
+    assert blood_rsx_vertex_decode_batch(8u32, 4u32, 0u32, vtx_src, 1u64, mut trunc_dst) == 0u64
+    assert blood_rsx_vertex_decode_batch(2u32, 4u32, 0u32, vtx_src, 0u64, mut trunc_dst) == 0u64
+
+    // Transform-constant packet upload: validation failures must not mutate.
+    let constants: [f32; 2048] = [0.0f32; 2048]
+    let one_word: [u32; 1] = [0x3F800000u32]
+    let st_invalid: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    assert blood_rsx_tc_packet_upload(0x1F00u32, 0u32, one_word, mut constants, mut st_invalid) == 0u32
+    assert st_invalid[0] == 7u32 && st_invalid[1] == 0u32
+    let st_unaligned: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    assert blood_rsx_tc_packet_upload(0x1F01u32, 1u32, one_word, mut constants, mut st_unaligned) == 0u32
+    let st_low: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    assert blood_rsx_tc_packet_upload(0x1EF8u32, 1u32, one_word, mut constants, mut st_low) == 0u32
+    let st_high: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    assert blood_rsx_tc_packet_upload(0x1F80u32, 1u32, one_word, mut constants, mut st_high) == 0u32
+    let st_range: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    let range_words: [u32; 3] = [0u32; 3]
+    assert blood_rsx_tc_packet_upload(0x1F78u32, 3u32, range_words, mut constants, mut st_range) == 0u32
+    let st_short_words: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    assert blood_rsx_tc_packet_upload(0x1F00u32, 2u32, one_word, mut constants, mut st_short_words) == 0u32
+    let st_short: [u32; 3] = [7u32, 0u32, 0u32]
+    assert blood_rsx_tc_packet_upload(0x1F00u32, 1u32, one_word, mut constants, mut st_short) == 0u32
+    let short_constants: [f32; 100] = [0.0f32; 100]
+    let st_short_const: [u32; 4] = [7u32, 0u32, 0u32, 0u32]
+    assert blood_rsx_tc_packet_upload(0x1F00u32, 1u32, one_word, mut short_constants, mut st_short_const) == 0u32
+    let st_bad_ld: [u32; 4] = [7u32, 0u32, 3u32, 4u32]
+    let load512_words: [u32; 2] = [512u32, 0x3F800000u32]
+    assert blood_rsx_tc_packet_upload(0x1EFCu32, 2u32, load512_words, mut constants, mut st_bad_ld) == 0u32
+    assert st_bad_ld[0] == 7u32 && st_bad_ld[1] == 0u32 && st_bad_ld[2] == 3u32 && st_bad_ld[3] == 4u32
+    let st_bad_ld2: [u32; 4] = [700u32, 0u32, 3u32, 4u32]
+    assert blood_rsx_tc_packet_upload(0x1F00u32, 1u32, one_word, mut constants, mut st_bad_ld2) == 0u32
+    assert st_bad_ld2[0] == 700u32 && st_bad_ld2[1] == 0u32
+    assert std.f32.to_bits(constants[0]) == 0u32
+    assert std.f32.to_bits(constants[28]) == 0u32
+    assert std.f32.to_bits(constants[2047]) == 0u32
+
+    // Successful upload writes bit-exact f32 bits (incl. -0.0 and NaN) and
+    // updates the dirty slot range once; equal words keep dirty state stable.
+    let st: [u32; 4] = [10u32, 0u32, 0u32, 0u32]
+    let up_words: [u32; 5] = [
+        std.f32.to_bits(1.0f32),
+        0x80000000u32,
+        0x7FC01234u32,
+        std.f32.to_bits(-7.0f32),
+        std.f32.to_bits(2.0f32),
+    ]
+    assert blood_rsx_tc_packet_upload(0x1F00u32, 5u32, up_words, mut constants, mut st) == 1u32
+    assert st[0] == 10u32 && st[1] == 1u32 && st[2] == 10u32 && st[3] == 11u32
+    assert std.f32.to_bits(constants[40]) == std.f32.to_bits(1.0f32)
+    assert std.f32.to_bits(constants[41]) == 0x80000000u32
+    assert std.f32.to_bits(constants[42]) == 0x7FC01234u32
+    assert std.f32.to_bits(constants[43]) == std.f32.to_bits(-7.0f32)
+    assert std.f32.to_bits(constants[44]) == std.f32.to_bits(2.0f32)
+    assert std.f32.to_bits(constants[39]) == 0u32
+    assert std.f32.to_bits(constants[45]) == 0u32
+
+    let noop_words: [u32; 2] = [0x7FC01234u32, std.f32.to_bits(-7.0f32)]
+    assert blood_rsx_tc_packet_upload(0x1F08u32, 2u32, noop_words, mut constants, mut st) == 1u32
+    assert st[0] == 10u32 && st[1] == 1u32 && st[2] == 10u32 && st[3] == 11u32
+    assert std.f32.to_bits(constants[42]) == 0x7FC01234u32
+    assert std.f32.to_bits(constants[43]) == std.f32.to_bits(-7.0f32)
+
+    let mod_words: [u32; 1] = [std.f32.to_bits(9.0f32)]
+    assert blood_rsx_tc_packet_upload(0x1F0Cu32, 1u32, mod_words, mut constants, mut st) == 1u32
+    assert st[0] == 10u32 && st[2] == 10u32 && st[3] == 11u32
+    assert std.f32.to_bits(constants[43]) == std.f32.to_bits(9.0f32)
+
+    // +0.0 replaces -0.0 (bit-different), and a far slot expands dirty hi.
+    let poszero_words: [u32; 1] = [0u32]
+    assert blood_rsx_tc_packet_upload(0x1F04u32, 1u32, poszero_words, mut constants, mut st) == 1u32
+    assert st[0] == 10u32 && st[2] == 10u32 && st[3] == 11u32
+    assert std.f32.to_bits(constants[41]) == 0u32
+
+    let five_words: [u32; 1] = [std.f32.to_bits(5.0f32)]
+    assert blood_rsx_tc_packet_upload(0x1F20u32, 1u32, five_words, mut constants, mut st) == 1u32
+    assert st[0] == 10u32 && st[1] == 1u32 && st[2] == 10u32 && st[3] == 12u32
+    assert std.f32.to_bits(constants[48]) == std.f32.to_bits(5.0f32)
+
+    // LOAD + data lowers dirty lo while keeping hi; last valid method 0x1F7C
+    // extends hi to the final slot.
+    let lo_words: [u32; 2] = [9u32, std.f32.to_bits(3.0f32)]
+    assert blood_rsx_tc_packet_upload(0x1EFCu32, 2u32, lo_words, mut constants, mut st) == 1u32
+    assert st[0] == 9u32 && st[1] == 1u32 && st[2] == 9u32 && st[3] == 12u32
+    assert std.f32.to_bits(constants[36]) == std.f32.to_bits(3.0f32)
+
+    let last_words: [u32; 1] = [std.f32.to_bits(6.0f32)]
+    assert blood_rsx_tc_packet_upload(0x1F7Cu32, 1u32, last_words, mut constants, mut st) == 1u32
+    assert st[0] == 9u32 && st[1] == 1u32 && st[2] == 9u32 && st[3] == 16u32
+    assert std.f32.to_bits(constants[67]) == std.f32.to_bits(6.0f32)
+
+    // base >= 2048 is handled without touching constants or dirty flags.
+    let st_base_oob: [u32; 4] = [511u32, 0u32, 5u32, 6u32]
+    let oob_words: [u32; 1] = [std.f32.to_bits(7.0f32)]
+    assert blood_rsx_tc_packet_upload(0x1F10u32, 1u32, oob_words, mut constants, mut st_base_oob) == 1u32
+    assert st_base_oob[0] == 511u32 && st_base_oob[1] == 0u32
+    assert st_base_oob[2] == 5u32 && st_base_oob[3] == 6u32
+    assert std.f32.to_bits(constants[2047]) == 0u32
+
+    // LOAD-only packet updates the load register and nothing else.
+    let st_load_only: [u32; 4] = [99u32, 0u32, 3u32, 4u32]
+    let load_only_words: [u32; 1] = [5u32]
+    assert blood_rsx_tc_packet_upload(0x1EFCu32, 1u32, load_only_words, mut constants, mut st_load_only) == 1u32
+    assert st_load_only[0] == 5u32 && st_load_only[1] == 0u32
+    assert st_load_only[2] == 3u32 && st_load_only[3] == 4u32
+    assert std.f32.to_bits(constants[2047]) == 0u32
+
+    // Tail clipping at slot 511 writes only the in-range lanes.
+    let st_clip: [u32; 4] = [511u32, 0u32, 9u32, 10u32]
+    let clip_words: [u32; 6] = [
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(2.0f32),
+        std.f32.to_bits(3.0f32),
+        std.f32.to_bits(4.0f32),
+        std.f32.to_bits(5.0f32),
+        std.f32.to_bits(6.0f32),
+    ]
+    assert blood_rsx_tc_packet_upload(0x1F00u32, 6u32, clip_words, mut constants, mut st_clip) == 1u32
+    assert st_clip[0] == 511u32 && st_clip[1] == 1u32
+    assert st_clip[2] == 511u32 && st_clip[3] == 511u32
+    assert std.f32.to_bits(constants[2044]) == std.f32.to_bits(1.0f32)
+    assert std.f32.to_bits(constants[2045]) == std.f32.to_bits(2.0f32)
+    assert std.f32.to_bits(constants[2046]) == std.f32.to_bits(3.0f32)
+    assert std.f32.to_bits(constants[2047]) == std.f32.to_bits(4.0f32)
+}
+
+test "bridge wave 38 native kernel exports parity" {
+    // 1. blood_spu_eC2C0_F620 vs ps3_spu.spu_nk_eC2C0_F620 (normal + wraparound + unaligned)
+    let pat16: [u8; 16] = [
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x11u8, 0x22u8, 0x33u8, 0x44u8,
+        0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8, 0xCCu8,
+    ]
+    let ctx_f = ps3_cpu_state.SpuContext.new(0u32)
+    ctx_f.gpr[2] = ps3_core.U128.splat_u32(64u32)
+    ctx_f.gpr[5] = ps3_core.U128.splat_u32(0x1200u32)
+    ctx_f.gpr[8] = ps3_core.U128.from_be_bytes(pat16)
+    assert ps3_spu.spu_nk_eC2C0_F620(mut ctx_f)
+    let ls_b = Vec.with_capacity<u8>(0x40000u64)
+    for _z in 0u64..0x40000u64 { ls_b.push(0u8) }
+    let ls_s = ls_b.items.slice_mut(0u64, 0x40000u64)
+    let out_st: [u32; 2] = [9u32, 9u32]
+    assert blood_spu_eC2C0_F620(mut ls_s, 0x1200u32, 64u32, pat16, mut out_st) == 1i32
+    assert out_st[0] == ctx_f.gpr[2].w0 && out_st[1] == ctx_f.gpr[5].w0
+    for i in 0u64..64u64 { assert ls_s[0x1200u64 + i] == ctx_f.ls[0x1200u64 + i] }
+    assert blood_spu_eC2C0_F620(mut ls_s, 0x1200u32, 13u32, pat16, mut out_st) == 0i32
+    // wraparound across end of 256 KB LS
+    ctx_f.gpr[2] = ps3_core.U128.splat_u32(64u32)
+    ctx_f.gpr[5] = ps3_core.U128.splat_u32(0x3FFE0u32)
+    assert ps3_spu.spu_nk_eC2C0_F620(mut ctx_f)
+    assert blood_spu_eC2C0_F620(mut ls_s, 0x3FFE0u32, 64u32, pat16, mut out_st) == 1i32
+    for i in 0u64..32u64 {
+        assert ls_s[0x3FFE0u64 + i] == ctx_f.ls[0x3FFE0u64 + i]
+        assert ls_s[i] == ctx_f.ls[i]
+    }
+
+    // 2. blood_ppu_47B898_table_search vs infamous_recompiled.ppu_native_0047B898
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let cnt: u32 = 37u32
+    let tbl_be = Vec.with_capacity<u8>((cnt * 4u32).to_u64())
+    vm.write_u32(0x01000000u32, 0x01000100u32)
+    vm.write_u32(0x01000004u32, cnt)
+    for j in 0u32..cnt {
+        let v = 0x10000000u32 + j * 13u32
+        vm.write_u32(0x01000100u32 + j * 4u32, v)
+        tbl_be.push((v >> 24u32).to_u8())
+        tbl_be.push((v >> 16u32).to_u8())
+        tbl_be.push((v >> 8u32).to_u8())
+        tbl_be.push(v.to_u8())
+    }
+    let pctx = ps3_cpu_state.PpuContext.new()
+    let targets: [u32; 5] = [0x10000000u32, 0x10000000u32 + 17u32 * 13u32, 0x10000000u32 + 36u32 * 13u32, 0x10000000u32 + 15u32 * 13u32, 0xDEADBEEFu32]
+    for ti in 0u64..5u64 {
+        let tgt = targets[ti]
+        vm.write_u32(0x01000010u32, tgt)
+        pctx.gpr[3] = 0x01000000u64
+        pctx.gpr[4] = 0x01000010u64
+        infamous_recompiled.ppu_native_0047B898(mut pctx, vm)
+        assert blood_ppu_47B898_table_search(tbl_be.view_of(), cnt, tgt) == pctx.gpr[3].to_i32()
+    }
+
+    // 3. blood_ppu_0041D028 vs infamous_recompiled.native_ppu_0041D028_lanes_done
+    let mgr: u32 = 0x01000200u32
+    let base: u32 = 0x01001000u32
+    let slot = base + 0x70u32
+    vm.write_u32(mgr, base)
+    let slot16: [u8; 16] = [0u8; 16]
+    let vals7: [u16; 7] = [105u16, 102u16, 108u16, 100u16, 104u16, 107u16, 103u16]
+    for i in 0u64..7u64 {
+        let v = vals7[i]
+        vm.write_u16(slot + 2u32 + (i * 2u64).to_u32(), v)
+        slot16[2u64 + i * 2u64] = (v >> 8u16).to_u8()
+        slot16[3u64 + i * 2u64] = v.to_u8()
+    }
+    for tgt in 98u32..106u32 {
+        assert blood_ppu_0041D028(slot16, tgt) == infamous_recompiled.native_ppu_0041D028_lanes_done(vm, mgr, 3u32, tgt)
+    }
+
+    // 4. blood_ppu_004BCB70 vs infamous_recompiled.native_ppu_004BCB70_fill_u32
+    let vec_hdr: u32 = 0x01002000u32
+    let vec_data: u32 = 0x01002100u32
+    let val_ea: u32 = 0x01002020u32
+    vm.write_u32(vec_hdr, vec_data)
+    vm.write_u32(vec_hdr + 4u32, 0u32)
+    vm.write_u32(val_ea, 0xCAFEBABEu32)
+    infamous_recompiled.native_ppu_004BCB70_fill_u32(mut vm, vec_hdr, 19i32, val_ea)
+    let fill_dst: [u8; 80] = [0u8; 80]
+    assert blood_ppu_004BCB70(mut fill_dst, 19u32, 0xCAFEBABEu32) == 19i32
+    for i in 0u32..19u32 {
+        let exp = vm.read_u32(vec_data + i * 4u32)
+        let got = std.u32.swap_bytes(std.bytes.load_u32_le(fill_dst, (i * 4u32).to_u64()))
+        assert got == exp
+    }
+    assert blood_ppu_004BCB70(mut fill_dst, 21u32, 0xCAFEBABEu32) == -1i32
+
+    // 5. blood_spu_28F0 vs infamous_recompiled.pmwws_native_000028F0
+    let sctx = ps3_cpu_state.SpuContext.new(0u32)
+    sctx.gpr[4] = ps3_core.U128.splat_u32(0x17CCu32)
+    sctx.ls_write_u32(0x1290u32, 0xF0000000u32)
+    sctx.ls_write_u32(0x1294u32, 0x80000000u32)
+    sctx.ls_write_u32(0x1298u32, 0xFFFFFFFFu32)
+    sctx.ls_write_u32(0x129Cu32, 0x0000FFFFu32)
+    let ls16: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { ls16[i] = sctx.ls[0x1290u64 + i] }
+    let ok_s = infamous_recompiled.pmwws_native_000028F0(mut sctx)
+    let out8_w: [u32; 8] = [0u32; 8]
+    let tag = blood_spu_28F0(mut ls16, mut out8_w)
+    assert ok_s && tag == sctx.gpr[3].w0.to_i32()
+    assert out8_w[0] == sctx.gpr[5].w0 && out8_w[1] == sctx.gpr[5].w1
+    assert out8_w[2] == sctx.gpr[5].w2 && out8_w[3] == sctx.gpr[5].w3
+    assert out8_w[4] == sctx.gpr[3].w0 && out8_w[5] == sctx.gpr[3].w1
+    assert out8_w[6] == sctx.gpr[3].w2 && out8_w[7] == sctx.gpr[3].w3
+    for i in 0u64..16u64 { assert ls16[i] == sctx.ls[0x1290u64 + i] }
+    let full16: [u8; 16] = [0xFFu8; 16]
+    assert blood_spu_28F0(mut full16, mut out8_w) == -1i32
+
+    // 6. blood_spu_2930 vs infamous_recompiled.native_pm_wwsjob_bitrange_mask
+    let starts: [u32; 5] = [0u32, 7u32, 63u32, 128u32, 200u32]
+    let lens: [u32; 4] = [0u32, 1u32, 64u32, 130u32]
+    for si in 0u64..5u64 {
+        for li in 0u64..4u64 {
+            let (q0, q1) = infamous_recompiled.native_pm_wwsjob_bitrange_mask(starts[si], lens[li])
+            assert blood_spu_2930(starts[si], lens[li], mut out8_w) == 0i32
+            assert out8_w[0] == q0.w0 && out8_w[1] == q0.w1 && out8_w[2] == q0.w2 && out8_w[3] == q0.w3
+            assert out8_w[4] == q1.w0 && out8_w[5] == q1.w1 && out8_w[6] == q1.w2 && out8_w[7] == q1.w3
+        }
+    }
+
+    // 7. blood_spu_28F0_batch matches 32x sequential blood_spu_28F0 (empty, holey, and overflow)
+    let seq16: [u8; 16] = [0u8; 16]
+    let bat16: [u8; 16] = [0u8; 16]
+    let seq_w: [u32; 8] = [0u32; 8]
+    let bat_w: [u32; 8] = [0u32; 8]
+    let last_seq: i32 = -1i32
+    for _k in 0u32..32u32 {
+        last_seq = blood_spu_28F0(mut seq16, mut seq_w)
+    }
+    let last_bat = blood_spu_28F0_batch(mut bat16, 32u32, mut bat_w)
+    assert last_seq == last_bat
+    for i in 0u64..16u64 { assert seq16[i] == bat16[i] }
+    for i in 0u64..8u64 { assert seq_w[i] == bat_w[i] }
+
+    let h_seq: [u8; 16] = [0x0Fu8, 0x0Fu8, 0x0Fu8, 0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0xAAu8, 0x55u8, 0u8, 0u8, 0xF0u8, 0u8, 0u8, 0u8]
+    let h_bat: [u8; 16] = [0x0Fu8, 0x0Fu8, 0x0Fu8, 0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0xAAu8, 0x55u8, 0u8, 0u8, 0xF0u8, 0u8, 0u8, 0u8]
+    let hs_tag: i32 = -1i32
+    for _k in 0u32..10u32 {
+        hs_tag = blood_spu_28F0(mut h_seq, mut seq_w)
+    }
+    let hb_tag = blood_spu_28F0_batch(mut h_bat, 10u32, mut bat_w)
+    assert hs_tag == hb_tag
+    for i in 0u64..16u64 { assert h_seq[i] == h_bat[i] }
+    for i in 0u64..8u64 { assert seq_w[i] == bat_w[i] }
+
+    let o_seq: [u8; 16] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFCu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let o_bat: [u8; 16] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFCu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let os_tag: i32 = 0i32
+    for _k in 0u32..5u32 {
+        os_tag = blood_spu_28F0(mut o_seq, mut seq_w)
+        if os_tag < 0i32 { break }
+    }
+    let ob_tag = blood_spu_28F0_batch(mut o_bat, 5u32, mut bat_w)
+    assert os_tag == -1i32 && ob_tag == -1i32
+    for i in 0u64..16u64 { assert o_seq[i] == o_bat[i] }
+    for i in 0u64..8u64 { assert seq_w[i] == bat_w[i] }
+
+    // 8. zero-alloc HLSL *_into and *_into_slice match str emitters bit-for-bit
+    let vp_z = ps3_rsx_shaders.test_vp_passthrough()
+    let vp_ref_res = ps3_rsx_shaders.vp_decompile_hlsl(vp_z.view_of())
+    let .Ok(vp_ref) = vp_ref_res else { assert false; return }
+    let vp_scratch = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = ps3_rsx_shaders.vp_decompile_hlsl_into(vp_z.view_of(), mut vp_scratch)
+    let za0 = std.perf.heap_allocs()
+    let vp_ok = ps3_rsx_shaders.vp_decompile_hlsl_into(vp_z.view_of(), mut vp_scratch)
+    let zda = std.perf.heap_allocs() - za0
+    let vp_ref_b: [u8] = vp_ref
+    assert vp_ok is .Ok(()) && zda == 0u64 && vp_scratch.view_of() == vp_ref_b
+
+    let vp_slice: [u8; 8192] = [0u8; 8192]
+    let fa0 = std.perf.heap_allocs()
+    let vp_n = blood_rsx_vp_decompile_hlsl(vp_z.view_of(), 0u32, 0u32, mut vp_slice)
+    let fda = std.perf.heap_allocs() - fa0
+    assert vp_n > 0i32 && fda == 0u64 && vp_slice[0u64..vp_ref_b.len()] == vp_ref_b && vp_slice[vp_ref_b.len()] == 0u8
+
+    let fp_z = ps3_rsx_shaders.test_fp_tex_r0_tc0(0u32)
+    let fp_ref_res = ps3_rsx_shaders.fp_decompile_hlsl_buffered_ex(fp_z.view_of(), 0u32, 0u32)
+    let .Ok((fp_ref, fp_kc)) = fp_ref_res else { assert false; return }
+    let fp_scratch = std.bytes.Bytes.with_capacity(8192u64)
+    let _ = ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_z.view_of(), 0u32, 0u32, mut fp_scratch)
+    let fza0 = std.perf.heap_allocs()
+    let fp_ok = ps3_rsx_shaders.fp_decompile_hlsl_buffered_into_ex(fp_z.view_of(), 0u32, 0u32, mut fp_scratch)
+    let fzda = std.perf.heap_allocs() - fza0
+    let fp_ref_b: [u8] = fp_ref
+    assert fp_ok is .Ok(kc) && kc == fp_kc && fzda == 0u64 && fp_scratch.view_of() == fp_ref_b
+
+    let fp_slice: [u8; 8192] = [0u8; 8192]
+    let out_kc: [u32; 1] = [0u32; 1]
+    let ffa0 = std.perf.heap_allocs()
+    let fp_n = blood_rsx_fp_decompile_hlsl_ex(fp_z.view_of(), 0u32, 0u32, 1u32, mut fp_slice, mut out_kc)
+    let ffda = std.perf.heap_allocs() - ffa0
+    assert fp_n > 0i32 && ffda == 0u64 && out_kc[0] == fp_kc && fp_slice[0u64..fp_ref_b.len()] == fp_ref_b && fp_slice[fp_ref_b.len()] == 0u8
+
+    // non-buffered FP fallback path matches str emitter bit-for-bit
+    let fp_nb_res = ps3_rsx_shaders.fp_decompile_hlsl(fp_z.view_of(), 0u32)
+    let .Ok(fp_nb_ref) = fp_nb_res else { assert false; return }
+    let fp_nb_b: [u8] = fp_nb_ref
+    let fp_nb_n = blood_rsx_fp_decompile_hlsl(fp_z.view_of(), 0u32, 0u32, 0u32, mut fp_slice)
+    assert fp_nb_n > 0i32 && fp_slice[0u64..fp_nb_b.len()] == fp_nb_b && fp_slice[fp_nb_b.len()] == 0u8
+
+    // too-small buffer returns -2
+    let tiny: [u8; 8] = [0u8; 8]
+    assert blood_rsx_vp_decompile_hlsl(vp_z.view_of(), 0u32, 0u32, mut tiny) == -2i32
+    assert blood_rsx_fp_decompile_hlsl(fp_z.view_of(), 0u32, 0u32, 1u32, mut tiny) == -2i32
+}
+
+test "bridge wave 43e simd kernel exports parity" {
+    // 1. blood_rsx_vtx_bswap_unpack (64B + 16B tail + short error)
+    let src_vtx: [u8; 160] = [0u8; 160]
+    let dst_a: [u8; 160] = [0u8; 160]
+    let dst_b: [u8; 160] = [0u8; 160]
+    for i in 0u64..160u64 { src_vtx[i] = ((i * 37u64 + 11u64) & 255u64).to_u8() }
+    assert blood_rsx_vtx_bswap_unpack(src_vtx, mut dst_a, 10u64) == 0i32
+    infamous_recompiled.native_rsx_vtx_bswap_unpack_simd(src_vtx, mut dst_b, 10u64)
+    for i in 0u64..160u64 { assert dst_a[i] == dst_b[i] }
+    assert blood_rsx_vtx_bswap_unpack(src_vtx, mut dst_a, 11u64) == -1i32
+    assert blood_rsx_vtx_bswap_unpack(src_vtx, mut dst_a, 0u64) == 0i32
+
+    // 2. blood_rsx_count_key_transitions parity vs scalar u64 transition count
+    let keys64: [u64; 41] = [0u64; 41]
+    let lo32: [u32; 41] = [0u32; 41]
+    let hi32: [u32; 41] = [0u32; 41]
+    for i in 0u64..41u64 {
+        let g = i / 3u64
+        let lo = (g & 3u64).to_u32()
+        let hi = (g >> 2u64).to_u32()
+        lo32[i] = lo
+        hi32[i] = hi
+        keys64[i] = lo.to_u64() | (hi.to_u64() << 32u64)
+    }
+    let init_k: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let ref_tr = ps3_rsx_backend.count_u64_key_transitions(keys64, init_k)
+    assert blood_rsx_count_key_transitions(lo32, hi32, init_k) == ref_tr
+    assert blood_rsx_count_key_transitions(lo32[0u64..0u64], hi32[0u64..0u64], init_k) == 0u64
+    assert blood_rsx_count_key_transitions(lo32, hi32[0u64..10u64], init_k) == 0u64
+
+    // 3. blood_spu_e3D90_4210_sort parity vs ps3_spu.spu_nk_e3D90_4210
+    let sctx = ps3_cpu_state.SpuContext.new(0u32)
+    let hdr_addr: u32 = 0x1000u32
+    let out_addr: u32 = 0x2000u32
+    let in_addr: u32 = 0x4000u32
+    let n_rec: u32 = 25u32
+    let in_buf: [u8; 400] = [0u8; 400]
+    let keys_p: [u8; 25] = [
+        5u8, 0u8, 119u8, 5u8, 12u8, 12u8, 12u8, 0u8, 63u8, 119u8,
+        3u8, 3u8, 12u8, 99u8, 0u8, 7u8, 7u8, 1u8, 119u8, 63u8,
+        5u8, 80u8, 80u8, 2u8, 11u8,
+    ]
+    for i in 0u32..n_rec {
+        let off = i.to_u64() * 16u64
+        in_buf[off] = keys_p[i.to_u64()]
+        sctx.ls[(in_addr + i * 16u32).to_u64()] = keys_p[i.to_u64()]
+        for j in 4u64..16u64 {
+            let v = ((i.to_u64() * 13u64 + j * 7u64) & 255u64).to_u8()
+            in_buf[off + j] = v
+            sctx.ls[(in_addr + i * 16u32).to_u64() + j] = v
+        }
+    }
+    sctx.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    sctx.gpr[3] = ps3_core.U128.splat_u32(hdr_addr - 16u32)
+    sctx.gpr[4] = ps3_core.U128.splat_u32(out_addr)
+    sctx.gpr[5] = ps3_core.U128.splat_u32(in_addr)
+    sctx.gpr[6] = ps3_core.U128.splat_u32(n_rec)
+    assert ps3_spu.spu_nk_e3D90_4210(mut sctx)
+    let out_buf: [u8; 300] = [0u8; 300]
+    let hdr_buf: [u8; 240] = [0xAAu8; 240]
+    assert blood_spu_e3D90_4210_sort(in_buf, mut out_buf, mut hdr_buf, n_rec) == 0i32
+    for i in 0u64..240u64 { assert hdr_buf[i] == sctx.ls[hdr_addr.to_u64() + i] }
+    for i in 0u64..300u64 { assert out_buf[i] == sctx.ls[out_addr.to_u64() + i] }
+    // zero count zeroes header
+    hdr_buf[0] = 0xFFu8
+    hdr_buf[239] = 0xFFu8
+    assert blood_spu_e3D90_4210_sort(in_buf, mut out_buf, mut hdr_buf, 0u32) == 0i32
+    for i in 0u64..240u64 { assert hdr_buf[i] == 0u8 }
+    // invalid key >= 120 rejected
+    let bad_in: [u8; 16] = [120u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert blood_spu_e3D90_4210_sort(bad_in, mut out_buf, mut hdr_buf, 1u32) == -1i32
+    assert blood_spu_e3D90_4210_sort(in_buf, mut out_buf, mut hdr_buf, 4097u32) == -1i32
+
+    // 4. blood_spu_5334_qaabb_cull parity vs infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd
+    let planes16: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        -1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 1.0f32, 0.0f32, 1.0f32,
+        0.0f32, -1.0f32, 0.0f32, 1.0f32,
+    ]
+    let mat16: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let qaabb: [u8; 80] = [0u8; 80]
+    for i in 0u64..10u64 {
+        let o = i * 8u64
+        qaabb[o] = 12u8
+        qaabb[o + 1u64] = if i < 5u64 { 0u8 } else { 120u8 }
+        qaabb[o + 4u64] = 12u8
+        qaabb[o + 5u64] = 4u8
+        qaabb[o + 6u64] = 4u8
+        qaabb[o + 7u64] = 4u8
+    }
+    let vis_a: [u8; 10] = [0u8; 10]
+    let vis_b: [u8; 10] = [0u8; 10]
+    let ref_planes: [simd<f32, 4>; 4] = [
+        std.simd.f32x4.load_slice(planes16, 0u64),
+        std.simd.f32x4.load_slice(planes16, 4u64),
+        std.simd.f32x4.load_slice(planes16, 8u64),
+        std.simd.f32x4.load_slice(planes16, 12u64),
+    ]
+    let ref_m = infamous_recompiled.Mat4.identity()
+    let got_v = blood_spu_5334_qaabb_cull(planes16, mat16, qaabb, mut vis_a, 10u64)
+    let ref_v = infamous_recompiled.native_jobmod_5334_cull_qaabb_batch_simd(ref_planes, ref_m, qaabb, mut vis_b, 10u64)
+    assert got_v == ref_v.to_i64()
+    for i in 0u64..10u64 { assert vis_a[i] == vis_b[i] }
+    assert blood_spu_5334_qaabb_cull(planes16, mat16, qaabb, mut vis_a, 11u64) == -1i64
+    assert blood_spu_5334_qaabb_cull(planes16[0u64..8u64], mat16, qaabb, mut vis_a, 1u64) == -1i64
 }

@@ -78,7 +78,7 @@ static void ps3_intr_raise(uint32_t tag);
      (((uint32_t)(intr_n) & 0xFF) << 16))
 
 typedef struct raw_spu {
-    int          used;
+    _Alignas(64) int used;
     uint32_t     base;          /* guest EA of the 1 MB window */
     spu_context* ctx;
     spu_lifted_entry_fn entry;  /* lifted code for the image loaded into this SPU */
@@ -95,13 +95,17 @@ typedef struct raw_spu {
 #endif
 } raw_spu;
 
-static raw_spu s_spu[SPU_RAW_COUNT];
+static _Alignas(64) raw_spu s_spu[SPU_RAW_COUNT];
 
 static int dbg(void)
 {
     static int v = -1;
-    if (v < 0) v = getenv("SPU_RAW_DBG") ? 1 : 0;
-    return v;
+    int cur = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (__builtin_expect(cur < 0, 0)) {
+        cur = getenv("SPU_RAW_DBG") ? 1 : 0;
+        __atomic_store_n(&v, cur, __ATOMIC_RELAXED);
+    }
+    return cur;
 }
 
 /* ---------------------------------------------------------------------------
@@ -111,25 +115,36 @@ static int dbg(void)
  * rather than through vm_read32/vm_write32 -- those are the functions that call
  * into this file, and routing back through them would recurse.
  * -----------------------------------------------------------------------*/
-static uint32_t be32_load(uint32_t ea)
+static inline uint32_t raw_bswap32(uint32_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    return _byteswap_ulong(v);
+#else
+    return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+#endif
+}
+
+static inline uint32_t be32_load(uint32_t ea)
 {
     uint32_t b;
     memcpy(&b, vm_base + ea, 4);
-    return (b >> 24) | ((b >> 8) & 0xFF00u) | ((b << 8) & 0xFF0000u) | (b << 24);
+    return raw_bswap32(b);
 }
 
-static void be32_store(uint32_t ea, uint32_t v)
+static inline void be32_store(uint32_t ea, uint32_t v)
 {
-    uint32_t b = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+    uint32_t b = raw_bswap32(v);
     memcpy(vm_base + ea, &b, 4);
 }
 
-static raw_spu* spu_for(uint32_t ea, uint32_t* off_out)
+static inline raw_spu* spu_for(uint32_t ea, uint32_t* off_out)
 {
     uint32_t off = ea - SPU_RAW_BASE;
-    uint32_t n   = off / SPU_RAW_STRIDE;
-    if (n >= SPU_RAW_COUNT) return NULL;
-    *off_out = off - n * SPU_RAW_STRIDE;
+    uint32_t n   = off >> 20;
+    if (__builtin_expect(n >= SPU_RAW_COUNT, 0)) return NULL;
+    *off_out = off & (SPU_RAW_STRIDE - 1u);
     return &s_spu[n];
 }
 
@@ -170,8 +185,8 @@ static void raw_out_mbox_hook(uint32_t group, uint32_t spu_id, int is_intr, uint
          * it onto 0x1 made the handler run and then call read_puint_mb for a
          * message that was never in the privileged mailbox. */
         be32_store(s->base + SPU_RAW_OUT_MBOX, v);
-        s->int_stat |= is_intr ? 0x1u : 0x10u;
-        if (s->int_stat & s->int_mask) ps3_intr_raise(s->intrtag);
+        uint32_t st = __atomic_fetch_or(&s->int_stat, is_intr ? 0x1u : 0x10u, __ATOMIC_RELEASE) | (is_intr ? 0x1u : 0x10u);
+        if (st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) ps3_intr_raise(s->intrtag);
         publish(s);
         if (dbg())
             fprintf(stderr, "[spu-raw] spu%u out%s mbox = 0x%08X\n",
@@ -250,8 +265,8 @@ static DWORD WINAPI raw_spu_thread(LPVOID arg)
      * restarts the SPU. ps1_netemu unmasks exactly this bit, and without it the
      * GPU core stopping with code 0x2000 looked like a clean exit that nobody
      * was ever told about -- so nobody restarted it. */
-    s->int_stat |= 0x2u;
-    if (s->int_stat & s->int_mask) ps3_intr_raise(s->intrtag);
+    uint32_t st = __atomic_fetch_or(&s->int_stat, 0x2u, __ATOMIC_RELEASE) | 0x2u;
+    if (st & __atomic_load_n(&s->int_mask, __ATOMIC_ACQUIRE)) ps3_intr_raise(s->intrtag);
     publish(s);
     InterlockedExchange(&s->started, 0);
 
@@ -467,53 +482,52 @@ int spu_raw_reg_load(uint32_t ea, uint32_t* out)
 {
     uint32_t off;
     raw_spu* s = spu_for(ea, &off);
-    if (!s) return 0;
+    if (__builtin_expect(!s, 0)) return 0;
 
-    /* Proxy DMA is synchronous (see the Class_CMD store): the queue is always
-     * empty with all 16 slots free, and every queried tag is complete. Served
-     * before the ctx check -- the PPU loads the program before starting it. */
-    if (off == SPU_RAW_MFC_QSTATUS)   { *out = 0x80000010u; return 1; }
-    if (off == SPU_RAW_PRXY_TAGSTATUS) {
-        *out = be32_load(s->base + SPU_RAW_PRXY_QUERYMASK); return 1;
-    }
-    if (!s->ctx) return 0;
-
-    /* Reading the outbound mailbox POPS it -- that is the whole handshake, and
-     * it cannot be served out of memory. Everything else the SPU thread keeps
-     * current in the window, so plain loads are correct and stay fast. */
-    /* Derived registers are computed HERE, not read back from the copy publish()
-     * leaves in memory. The SPU consumes its inbound mailbox on its own thread
-     * without passing through any MMIO path, so a published copy goes stale the
-     * moment it does -- the PPU would keep reading "no free slot", never send a
-     * second word, and both sides would wait on each other forever. */
-    if (off == SPU_RAW_MBOX_STATUS) {
-        /* A PPU spinning here waits on the SPU, and bypasses [HOTREAD] (this
-         * load never reaches memory), so report the SPU side of a long spin. */
+    switch (off) {
+    case SPU_RAW_MBOX_STATUS: {
+        spu_context* const c = __atomic_load_n(&s->ctx, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!c, 0)) return 0;
         { static PPU_THREAD_LOCAL unsigned n;
-          if (++n % 20000000u == 0)
+          if (__builtin_expect((++n & 0x00FFFFFFu) == 0u, 0))
               fprintf(stderr, "[spu-raw] PPU spinning on spu%u Mbox_Stat: spu pc=0x%05X "
                               "status=0x%X steps=%llu out=%u in=%u lr=0x%08X\n",
-                      (unsigned)(s - s_spu), (unsigned)(s->ctx->pc & SPU_LS_MASK),
-                      s->ctx->status, (unsigned long long)s->ctx->steps,
-                      (unsigned)s->ctx->ch_out_mbox.count, (unsigned)s->ctx->ch_in_mbox.count,
+                      (unsigned)(s - s_spu), (unsigned)(c->pc & SPU_LS_MASK),
+                      __atomic_load_n(&c->status, __ATOMIC_RELAXED), (unsigned long long)c->steps,
+                      (unsigned)__atomic_load_n(&c->ch_out_mbox.count, __ATOMIC_RELAXED),
+                      (unsigned)__atomic_load_n(&c->ch_in_mbox.count, __ATOMIC_RELAXED),
                       g_active_ctx ? (uint32_t)g_active_ctx->lr : 0); }
-        *out = MBOX_STATUS(s->ctx->ch_out_mbox.count,
-                           SPU_IN_MBOX_FREE(s->ctx->ch_in_mbox.count),
-                           s->ctx->ch_out_intr_mbox.count);
+        *out = MBOX_STATUS(__atomic_load_n(&c->ch_out_mbox.count, __ATOMIC_ACQUIRE),
+                           SPU_IN_MBOX_FREE(__atomic_load_n(&c->ch_in_mbox.count, __ATOMIC_ACQUIRE)),
+                           __atomic_load_n(&c->ch_out_intr_mbox.count, __ATOMIC_ACQUIRE));
         return 1;
     }
-    if (off == SPU_RAW_STATUS) { *out = s->ctx->status; return 1; }
-
-    if (off == SPU_RAW_OUT_MBOX) {
-        uint32_t v = spu_channel_read(&s->ctx->ch_out_mbox);
+    case SPU_RAW_MFC_QSTATUS:
+        *out = 0x80000010u;
+        return 1;
+    case SPU_RAW_PRXY_TAGSTATUS:
+        *out = be32_load(s->base + SPU_RAW_PRXY_QUERYMASK);
+        return 1;
+    case SPU_RAW_STATUS: {
+        spu_context* const c = __atomic_load_n(&s->ctx, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!c, 0)) return 0;
+        *out = __atomic_load_n(&c->status, __ATOMIC_ACQUIRE);
+        return 1;
+    }
+    case SPU_RAW_OUT_MBOX: {
+        spu_context* const c = __atomic_load_n(&s->ctx, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!c, 0)) return 0;
+        uint32_t v = spu_channel_read(&c->ch_out_mbox);
         publish(s);
-        if (dbg())
+        if (__builtin_expect(dbg(), 0))
             fprintf(stderr, "[spu-raw] R spu%u OUT_MBOX -> 0x%08X\n",
                     (unsigned)(s - s_spu), v);
         *out = v;
         return 1;
     }
-    return 0;
+    default:
+        return 0;
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -575,7 +589,7 @@ static int64_t sc_raw_spu_create_interrupt_tag(ppu_context* ctx)
 static int64_t sc_raw_spu_set_int_mask(ppu_context* ctx)
 {
     uint32_t n = (uint32_t)ctx->gpr[3];
-    if (n < SPU_RAW_COUNT) s_spu[n].int_mask = (uint32_t)ctx->gpr[5];
+    if (n < SPU_RAW_COUNT) __atomic_store_n(&s_spu[n].int_mask, (uint32_t)ctx->gpr[5], __ATOMIC_RELEASE);
     /* SPU_DBG_MBOX=1: the mask the guest actually enables, plus each SPU's
      * outbound-mailbox depth on a timer. The image-1 SPUs signal the PPU with
      * a PLAIN `wrch SPU_WrOutMbox` (LS 0x11D4), which sets int_stat bit 0x10 --
@@ -595,7 +609,7 @@ static int64_t sc_raw_spu_get_int_mask(ppu_context* ctx)
     uint32_t out_ea = (uint32_t)ctx->gpr[5];
     if (n < SPU_RAW_COUNT && out_ea) {
         be32_store(out_ea + 0, 0);
-        be32_store(out_ea + 4, s_spu[n].int_mask);
+        be32_store(out_ea + 4, __atomic_load_n(&s_spu[n].int_mask, __ATOMIC_ACQUIRE));
     }
     return CELL_OK;
 }
@@ -604,7 +618,7 @@ static int64_t sc_raw_spu_get_int_mask(ppu_context* ctx)
 static int64_t sc_raw_spu_set_int_stat(ppu_context* ctx)
 {
     uint32_t n = (uint32_t)ctx->gpr[3];
-    if (n < SPU_RAW_COUNT) s_spu[n].int_stat &= ~(uint32_t)ctx->gpr[5];
+    if (n < SPU_RAW_COUNT) __atomic_fetch_and(&s_spu[n].int_stat, ~(uint32_t)ctx->gpr[5], __ATOMIC_ACQ_REL);
     return CELL_OK;
 }
 
@@ -615,7 +629,8 @@ static int64_t sc_raw_spu_get_int_stat(ppu_context* ctx)
     uint32_t out_ea = (uint32_t)ctx->gpr[5];
     if (n < SPU_RAW_COUNT && out_ea) {
         be32_store(out_ea + 0, 0);
-        be32_store(out_ea + 4, s_spu[n].int_stat & s_spu[n].int_mask);
+        be32_store(out_ea + 4, __atomic_load_n(&s_spu[n].int_stat, __ATOMIC_ACQUIRE) &
+                               __atomic_load_n(&s_spu[n].int_mask, __ATOMIC_ACQUIRE));
     }
     return CELL_OK;
 }

@@ -4,56 +4,84 @@
 
 #include "sys_timer.h"
 #include "sys_event.h"
+#include "ps3emu/blood_hybrid.h"
 #include "../memory/vm.h"
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
 #ifdef _WIN32
 #include <intrin.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
+#include <x86intrin.h>
+#endif
+
+#if defined(_MSC_VER)
+#  define TMR_ALIGN64 __declspec(align(64))
+#  define TMR_LIKELY(x)   (x)
+#  define TMR_UNLIKELY(x) (x)
+#else
+#  define TMR_ALIGN64 __attribute__((aligned(64)))
+#  define TMR_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define TMR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
 /* ---------------------------------------------------------------------------
  * Globals
  * -----------------------------------------------------------------------*/
-sys_timer_info g_sys_timers[SYS_TIMER_MAX];
+TMR_ALIGN64 sys_timer_info g_sys_timers[SYS_TIMER_MAX];
+static int s_timer_alloc_hint = 0;
 
 #ifdef _WIN32
-static LARGE_INTEGER s_qpc_freq;
-static int           s_qpc_init = 0;
+static SRWLOCK s_timer_table_lock = SRWLOCK_INIT;
+static void timer_table_lock(void)   { AcquireSRWLockExclusive(&s_timer_table_lock); }
+static void timer_table_unlock(void) { ReleaseSRWLockExclusive(&s_timer_table_lock); }
+#else
+static pthread_mutex_t s_timer_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static void timer_table_lock(void)   { pthread_mutex_lock(&s_timer_table_lock); }
+static void timer_table_unlock(void) { pthread_mutex_unlock(&s_timer_table_lock); }
+static uint8_t s_timer_initialized[SYS_TIMER_MAX];
+#endif
+
+#ifdef _WIN32
+static uint64_t      s_qpc_freq_u64 = 0;
 static uint64_t      s_tsc_per_us = 0;
 
-static void ensure_qpc_init(void)
+static inline uint64_t ensure_qpc_freq(void)
 {
-    if (__builtin_expect(!s_qpc_init, 0)) {
-        QueryPerformanceFrequency(&s_qpc_freq);
-        s_qpc_init = 1;
+    uint64_t q = __atomic_load_n(&s_qpc_freq_u64, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(q == 0, 0)) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        q = (uint64_t)f.QuadPart;
+        __atomic_store_n(&s_qpc_freq_u64, q, __ATOMIC_RELEASE);
     }
+    return q;
 }
 
 static uint64_t ensure_tsc_per_us(void)
 {
-    uint64_t tpu = s_tsc_per_us;
+    uint64_t tpu = __atomic_load_n(&s_tsc_per_us, __ATOMIC_ACQUIRE);
     if (__builtin_expect(tpu != 0, 1)) return tpu;
-    ensure_qpc_init();
+    uint64_t q = ensure_qpc_freq();
     LARGE_INTEGER q0, q1;
     QueryPerformanceCounter(&q0);
     unsigned long long c0 = __rdtsc();
     Sleep(2);
     unsigned long long c1 = __rdtsc();
     QueryPerformanceCounter(&q1);
-    double us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)s_qpc_freq.QuadPart;
+    double us = (double)(q1.QuadPart - q0.QuadPart) * 1e6 / (double)q;
     tpu = (us > 100.0 && c1 > c0) ? (uint64_t)((double)(c1 - c0) / us + 0.5) : 3000ULL;
     if (tpu < 500ULL) tpu = 3000ULL;
-    s_tsc_per_us = tpu;
+    __atomic_store_n(&s_tsc_per_us, tpu, __ATOMIC_RELEASE);
     return tpu;
 }
 
 int64_t lv2_usec_deadline(uint64_t usec)
 {
     LARGE_INTEGER now;
-    ensure_qpc_init();
+    uint64_t q = ensure_qpc_freq();
     QueryPerformanceCounter(&now);
-    return now.QuadPart +
-        (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
+    return now.QuadPart + (int64_t)((usec * q) / 1000000ULL);
 }
 
 int lv2_deadline_passed(int64_t deadline)
@@ -61,6 +89,155 @@ int lv2_deadline_passed(int64_t deadline)
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return now.QuadPart >= deadline;
+}
+#elif defined(__x86_64__) || defined(_M_X64)
+/* Fast clock for POSIX x86-64 systems where Linux falls back to slow HPET
+ * (~1200 ns/call). If the kernel clocksource is already "tsc", vDSO
+ * clock_gettime is fast and skew-corrected by the kernel, so we use it
+ * directly. When HPET/acpi_pm is active and the CPU has Invariant TSC +
+ * RDTSCP, we calibrate TSC frequency once (requiring start/end on the same
+ * CPU) and anchor each logical CPU's own TSC offset against CLOCK_MONOTONIC
+ * and CLOCK_REALTIME so even laptops with per-core TSC offset skew agree
+ * across all cores. */
+#include <stdio.h>
+typedef struct timer_cpu_anchor {
+    int32_t  inited;
+    uint32_t pad;
+    uint64_t tsc0;
+    uint64_t mono0_ns;
+    uint64_t rt0_ns;
+    uint8_t  pad_line[32];
+} timer_cpu_anchor;
+
+#define TIMER_CPU_ANCHOR_MAX 256u
+static TMR_ALIGN64 timer_cpu_anchor s_cpu_anchors[TIMER_CPU_ANCHOR_MAX];
+static int      s_tsc_mode = 0;         /* 0 = uninit, 1 = active, -1 = fallback */
+static uint64_t s_tsc_to_ns_q32 = 0;    /* (1000000000 << 32) / tsc_hz */
+static pthread_once_t s_tsc_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t s_cpu_anchor_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local uint64_t t_last_tb = 0;
+
+static int timer_clocksource_is_fast(void)
+{
+    FILE* f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r");
+    if (!f) return 0;
+    char buf[32] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    return (n >= 3 && buf[0] == 't' && buf[1] == 's' && buf[2] == 'c' &&
+            (buf[3] == '\n' || buf[3] == '\0' || buf[3] == ' '));
+}
+
+static void timer_tsc_calibrate_impl(void)
+{
+    if (timer_clocksource_is_fast()) {
+        __atomic_store_n(&s_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0x80000000u, &eax, &ebx, &ecx, &edx) || eax < 0x80000007u) {
+        __atomic_store_n(&s_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    /* Require Invariant TSC (EDX bit 8) and RDTSCP (EDX bit 27) in leaf 0x80000001. */
+    if (!__get_cpuid(0x80000007u, &eax, &ebx, &ecx, &edx) || !(edx & (1u << 8))) {
+        __atomic_store_n(&s_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) || !(edx & (1u << 27))) {
+        __atomic_store_n(&s_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+
+    int ok = 0;
+    double tsc_hz = 0.0;
+    for (int attempt = 0; attempt < 8 && !ok; attempt++) {
+        struct timespec m0, m1, req;
+        unsigned int aux0 = 0, aux1 = 0;
+        clock_gettime(CLOCK_MONOTONIC, &m0);
+        unsigned long long c0 = __rdtscp(&aux0);
+        req.tv_sec = 0;
+        req.tv_nsec = 3000000L; /* 3 ms one-shot calibration */
+        nanosleep(&req, NULL);
+        unsigned long long c1 = __rdtscp(&aux1);
+        clock_gettime(CLOCK_MONOTONIC, &m1);
+
+        if ((aux0 & 0xFFu) != (aux1 & 0xFFu) || c1 <= c0) continue;
+        uint64_t dt_ns = (uint64_t)(m1.tv_sec - m0.tv_sec) * 1000000000ULL +
+                         (uint64_t)(m1.tv_nsec - m0.tv_nsec);
+        if (dt_ns < 1000000ULL) continue;
+        double hz = (double)(c1 - c0) * 1e9 / (double)dt_ns;
+        if (hz >= 500000000.0 && hz <= 10000000000.0) {
+            tsc_hz = hz;
+            ok = 1;
+        }
+    }
+    if (!ok) {
+        __atomic_store_n(&s_tsc_mode, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    s_tsc_to_ns_q32 = (uint64_t)(1000000000.0 * 4294967296.0 / tsc_hz + 0.5);
+    __atomic_store_n(&s_tsc_mode, 1, __ATOMIC_RELEASE);
+}
+
+static inline int timer_tsc_ready(void)
+{
+    int m = __atomic_load_n(&s_tsc_mode, __ATOMIC_ACQUIRE);
+    if (TMR_UNLIKELY(m == 0)) {
+        pthread_once(&s_tsc_once, timer_tsc_calibrate_impl);
+        m = __atomic_load_n(&s_tsc_mode, __ATOMIC_ACQUIRE);
+    }
+    return m > 0;
+}
+
+static const timer_cpu_anchor* timer_anchor_init_cpu(unsigned int cpu_slot, uint64_t* out_tsc)
+{
+    timer_cpu_anchor* a = &s_cpu_anchors[cpu_slot];
+    pthread_mutex_lock(&s_cpu_anchor_lock);
+    if (!__atomic_load_n(&a->inited, __ATOMIC_RELAXED)) {
+        struct timespec m, r;
+        unsigned int aux0 = 0, aux1 = 0;
+        unsigned long long c = 0;
+        for (int tries = 0; tries < 16; tries++) {
+            c = __rdtscp(&aux0);
+            clock_gettime(CLOCK_MONOTONIC, &m);
+            clock_gettime(CLOCK_REALTIME, &r);
+            (void)__rdtscp(&aux1);
+            if ((aux0 & (TIMER_CPU_ANCHOR_MAX - 1u)) == cpu_slot &&
+                (aux1 & (TIMER_CPU_ANCHOR_MAX - 1u)) == cpu_slot) {
+                break;
+            }
+        }
+        unsigned int actual = aux0 & (TIMER_CPU_ANCHOR_MAX - 1u);
+        timer_cpu_anchor* target = &s_cpu_anchors[actual];
+        if (!__atomic_load_n(&target->inited, __ATOMIC_RELAXED)) {
+            target->tsc0     = (uint64_t)c;
+            target->mono0_ns = (uint64_t)m.tv_sec * 1000000000ULL + (uint64_t)m.tv_nsec;
+            target->rt0_ns   = (uint64_t)r.tv_sec * 1000000000ULL + (uint64_t)r.tv_nsec;
+            __atomic_store_n(&target->inited, 1, __ATOMIC_RELEASE);
+        }
+        a = target;
+        *out_tsc = (uint64_t)c;
+    } else {
+        unsigned int aux = 0;
+        *out_tsc = (uint64_t)__rdtscp(&aux);
+    }
+    pthread_mutex_unlock(&s_cpu_anchor_lock);
+    return a;
+}
+
+static inline uint64_t timer_tsc_sample_dt(unsigned int* out_cpu, const timer_cpu_anchor** out_anchor)
+{
+    unsigned int aux = 0;
+    uint64_t now_tsc = (uint64_t)__rdtscp(&aux);
+    unsigned int cpu = aux & (TIMER_CPU_ANCHOR_MAX - 1u);
+    const timer_cpu_anchor* a = &s_cpu_anchors[cpu];
+    if (TMR_UNLIKELY(!__atomic_load_n(&a->inited, __ATOMIC_ACQUIRE))) {
+        a = timer_anchor_init_cpu(cpu, &now_tsc);
+    }
+    *out_cpu = cpu;
+    *out_anchor = a;
+    return (now_tsc >= a->tsc0) ? (now_tsc - a->tsc0) : 0;
 }
 #endif
 
@@ -74,42 +251,95 @@ int lv2_deadline_passed(int64_t deadline)
  * from it, and each call site had a PRIVATE counter that only moved when
  * polled. Overflow-safe split multiply (rem < qpf, so
  * rem * 79.8e6 < ~8e14 << 2^63).
+ *
+ * Routed through Pure-Blood LV2 syscalls (Module #15) when available.
  * -----------------------------------------------------------------------*/
 uint64_t ppu_timebase_now(void)
 {
 #ifdef _WIN32
-    static LONGLONG t0 = 0;
-    ensure_qpc_init();
+    static LONGLONG s_t0 = 0;
+    uint64_t q = ensure_qpc_freq();
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    if (!t0) t0 = now.QuadPart;   /* benign race: same anchor either way */
+    LONGLONG t0 = __atomic_load_n(&s_t0, __ATOMIC_RELAXED);
+    if (TMR_UNLIKELY(t0 == 0)) {
+        t0 = now.QuadPart;
+        __atomic_store_n(&s_t0, t0, __ATOMIC_RELAXED);
+    }
     uint64_t d = (uint64_t)(now.QuadPart - t0);
-    uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
-    if (__builtin_expect(q == 10000000ULL, 1))
-        return (d / 10000000ULL) * PS3_TIMEBASE_FREQ + ((d % 10000000ULL) * 798ULL) / 100ULL;
+    if (__builtin_expect(q == 10000000ULL, 1)) {
+        uint64_t usec = d / 10ULL;
+        uint64_t t = 0;
+        if (blood_hybrid_lv2_us_to_ticks(usec, &t)) {
+            uint64_t rem = d - usec * 10ULL;
+            uint64_t r = ((usec % 10ULL) * 8ULL) % 10ULL;
+            return t + (r * 10ULL + rem * 798ULL) / 100ULL;
+        }
+        uint64_t sec = d / 10000000ULL;
+        uint64_t rticks = d - sec * 10000000ULL;
+        return sec * PS3_TIMEBASE_FREQ + (rticks * 399ULL) / 50ULL;
+    }
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else
+#if defined(__x86_64__) || defined(_M_X64)
+    if (TMR_LIKELY(timer_tsc_ready())) {
+        unsigned int cpu = 0;
+        const timer_cpu_anchor* a = NULL;
+        uint64_t dtsc = timer_tsc_sample_dt(&cpu, &a);
+        (void)cpu;
+        uint64_t mono_ns = a->mono0_ns + (uint64_t)(((__uint128_t)dtsc * s_tsc_to_ns_q32) >> 32);
+        uint64_t t = 0;
+        uint64_t usec = mono_ns / 1000ULL;
+        uint64_t tb;
+        if (TMR_UNLIKELY(blood_hybrid_lv2_us_to_ticks(usec, &t))) {
+            tb = t;
+        } else {
+            uint64_t sec = mono_ns / 1000000000ULL;
+            uint64_t rem_ns = mono_ns - sec * 1000000000ULL;
+            tb = sec * PS3_TIMEBASE_FREQ + (rem_ns * 399ULL) / 5000ULL;
+        }
+        /* Guarantee strict per-thread monotonicity across CPU migrations. */
+        if (tb < t_last_tb) tb = t_last_tb;
+        else                t_last_tb = tb;
+        return tb;
+    }
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * PS3_TIMEBASE_FREQ +
-           (uint64_t)ts.tv_nsec * PS3_TIMEBASE_FREQ / 1000000000ull;
+    uint64_t sec = (uint64_t)ts.tv_sec;
+    uint64_t nsec = (uint64_t)ts.tv_nsec;
+    uint64_t ns_us = nsec / 1000ULL;
+    uint64_t usec = sec * 1000000ULL + ns_us;
+    uint64_t t = 0;
+    if (TMR_UNLIKELY(blood_hybrid_lv2_us_to_ticks(usec, &t))) {
+        uint64_t rem_ns = nsec - ns_us * 1000ULL;
+        uint64_t r = ((usec % 10ULL) * 8ULL) % 10ULL;
+        return t + (r * 1000ULL + rem_ns * 798ULL) / 10000ULL;
+    }
+    /* Exact: 79800000 / 1000000000 == 399 / 5000 (nsec * 399 < 2^39). */
+    return sec * PS3_TIMEBASE_FREQ + (nsec * 399ULL) / 5000ULL;
 #endif
 }
 
 static void write_be32(uint32_t addr, uint32_t val)
 {
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
+    val = __builtin_bswap32(val);
+#else
     val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
           ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
 #endif
-    *p = val;
+#endif
+    memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
 static void write_be64(uint32_t addr, uint64_t val)
 {
-    uint64_t* p = (uint64_t*)vm_to_host(addr);
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
+    val = __builtin_bswap64(val);
+#else
     val = ((val >> 56) & 0xFFULL) |
           ((val >> 40) & 0xFF00ULL) |
           ((val >> 24) & 0xFF0000ULL) |
@@ -119,187 +349,270 @@ static void write_be64(uint32_t addr, uint64_t val)
           ((val << 40) & 0xFF000000000000ULL) |
           ((val << 56) & 0xFF00000000000000ULL);
 #endif
-    *p = val;
+#endif
+    memcpy(vm_to_host(addr), &val, sizeof(val));
 }
 
 /* ---------------------------------------------------------------------------
  * sys_timer_usleep
  *
  * r3 = microseconds
+ *
+ * All diagnostic/tuning env vars are folded into a single once-initialized
+ * bitmask (s_usleep_flags) so the steady-state hot path checks one word instead
+ * of seven independent static-init guards and tables.
  * -----------------------------------------------------------------------*/
+enum {
+    USLEEP_FLAG_INIT       = 1u << 0,
+    USLEEP_FLAG_U1_FAST    = 1u << 1,
+    USLEEP_FLAG_LOG60      = 1u << 2,
+    USLEEP_FLAG_POLLTOP    = 1u << 3,
+    USLEEP_FLAG_WAIT_OBJ   = 1u << 4,
+    USLEEP_FLAG_POLLSITE   = 1u << 5,
+    USLEEP_FLAG_SPURS_KICK = 1u << 6,
+    USLEEP_FLAG_CAP        = 1u << 7,
+    USLEEP_FLAG_SHORT_SPIN = 1u << 8
+};
+
+#define USLEEP_DIAG_MASK (USLEEP_FLAG_LOG60 | USLEEP_FLAG_POLLTOP | \
+                          USLEEP_FLAG_WAIT_OBJ | USLEEP_FLAG_POLLSITE | \
+                          USLEEP_FLAG_SPURS_KICK | USLEEP_FLAG_CAP)
+
+enum { USLEEP_CAP_MAX = 8 };
+
+static uint32_t s_usleep_flags = 0;
+static long     s_usleep_pt = 0;
+static long     s_usleep_wo = 0;
+static int      s_usleep_ps_left = 0;
+static int      s_usleep_kus = -1;
+static int      s_usleep_cap_n = 0;
+static uint32_t s_usleep_cap_lr[USLEEP_CAP_MAX];
+static uint32_t s_usleep_cap_us[USLEEP_CAP_MAX];
+
+static void usleep_init_flags_impl(void)
+{
+    uint32_t f = USLEEP_FLAG_INIT | USLEEP_FLAG_LOG60;
+
+    const char* e_pt = getenv("PS3_POLLTOP");
+    long pt = e_pt ? (long)strtoul(e_pt, 0, 10) : 0;
+    if (pt > 0) { s_usleep_pt = pt; f |= USLEEP_FLAG_POLLTOP; }
+
+    const char* e_wo = getenv("PS3_WAIT_OBJ");
+    long wo = e_wo ? (long)strtoul(e_wo, 0, 16) : 0;
+    if (wo) { s_usleep_wo = wo; f |= USLEEP_FLAG_WAIT_OBJ; }
+
+    if (getenv("POLLSITE")) { s_usleep_ps_left = 12; f |= USLEEP_FLAG_POLLSITE; }
+
+    extern int ps3_spurs_kick_us(void);
+    int kus = ps3_spurs_kick_us();
+    s_usleep_kus = kus;
+    if (kus >= 0) f |= USLEEP_FLAG_SPURS_KICK;
+
+    const char* e_cap = getenv("PS3_USLEEP_CAP");
+    int cap_n = 0;
+    while (e_cap && *e_cap && cap_n < USLEEP_CAP_MAX) {
+        char* end;
+        unsigned long lr = strtoul(e_cap, &end, 16);
+        if (*end != ':') break;
+        unsigned long us = strtoul(end + 1, &end, 10);
+        if (lr && us) { s_usleep_cap_lr[cap_n] = (uint32_t)lr; s_usleep_cap_us[cap_n] = (uint32_t)us; cap_n++; }
+        e_cap = (*end == ',') ? end + 1 : end;
+    }
+    s_usleep_cap_n = cap_n;
+    if (cap_n > 0) {
+        f |= USLEEP_FLAG_CAP;
+        fprintf(stderr, "[timer] v183 PS3_USLEEP_CAP: %d poll site(s), first lr 0x%08X -> %u us\n",
+                cap_n, s_usleep_cap_lr[0], s_usleep_cap_us[0]);
+    }
+
+    const int has_diag = (f & (USLEEP_FLAG_POLLTOP | USLEEP_FLAG_WAIT_OBJ |
+                               USLEEP_FLAG_POLLSITE | USLEEP_FLAG_CAP)) != 0;
+    const char* e_u1 = getenv("PS3_USLEEP1_FAST");
+    if ((!e_u1 || *e_u1 != '0') && !has_diag && kus < 0)
+        f |= USLEEP_FLAG_U1_FAST;
+    fprintf(stderr, "[timer] usleep(1..10) fast poll yield: %s (PS3_USLEEP1_FAST)\n",
+            (f & USLEEP_FLAG_U1_FAST) ? "ON (4x PAUSE)" : "off (RDTSC/OS wait)");
+
+#ifdef _WIN32
+    const char* e_ss = getenv("PS3_SHORT_SLEEP_SPIN");
+    if (!e_ss || *e_ss != '0') f |= USLEEP_FLAG_SHORT_SPIN;
+    fprintf(stderr, "[timer] <=50us sleeps use %s (PS3_SHORT_SLEEP_SPIN)\n",
+            (f & USLEEP_FLAG_SHORT_SPIN) ? "RDTSC+PAUSE" : "QPC+SwitchToThread (v53)");
+#endif
+
+    __atomic_store_n(&s_usleep_flags, f, __ATOMIC_RELEASE);
+}
+
+#ifdef _WIN32
+static INIT_ONCE s_usleep_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK usleep_init_once_cb(PINIT_ONCE once, PVOID param, PVOID* ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    usleep_init_flags_impl();
+    return TRUE;
+}
+static inline uint32_t usleep_get_flags(void)
+{
+    uint32_t f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(f & USLEEP_FLAG_INIT), 0)) {
+        InitOnceExecuteOnce(&s_usleep_once, usleep_init_once_cb, NULL, NULL);
+        f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
+    }
+    return f;
+}
+#else
+static pthread_once_t s_usleep_once = PTHREAD_ONCE_INIT;
+static inline uint32_t usleep_get_flags(void)
+{
+    uint32_t f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!(f & USLEEP_FLAG_INIT), 0)) {
+        pthread_once(&s_usleep_once, usleep_init_flags_impl);
+        f = __atomic_load_n(&s_usleep_flags, __ATOMIC_ACQUIRE);
+    }
+    return f;
+}
+#endif
+
+static inline void usleep_pause_yield(void)
+{
+#ifdef _WIN32
+    YieldProcessor(); YieldProcessor(); YieldProcessor(); YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("pause; pause; pause; pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield; yield; yield; yield" ::: "memory");
+#else
+    sched_yield();
+#endif
+}
+
 int64_t sys_timer_usleep(ppu_context* ctx)
 {
     uint64_t usec = LV2_ARG_U64(ctx, 0);
-#ifdef _WIN32
-    /* Ultra-fast cooperative poll yield for usleep(1) (e.g. CTaskMgr job wait at lr 0x002D0054,
-     * which accounts for ~19.6% of main thread samples!). Instead of blindly spinning a full
-     * 1.0 us via RDTSC+PAUSE + 5 diagnostic checks before the guest can re-check SPU job
-     * completion, issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so
-     * completed SPU jobs are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the 1 us spin. */
-    {
-        static int s_u1_fast = -1;
-        if (__builtin_expect(s_u1_fast < 0, 0)) {
-            const char* e = getenv("PS3_USLEEP1_FAST");
-            const int has_diag = (getenv("PS3_POLLTOP") != NULL) ||
-                                 (getenv("PS3_WAIT_OBJ") != NULL) ||
-                                 (getenv("POLLSITE") != NULL) ||
-                                 (getenv("PS3_USLEEP_CAP") != NULL);
-            extern int ps3_spurs_kick_us(void);
-            const int has_kick = (ps3_spurs_kick_us() >= 0);
-            s_u1_fast = ((!e || *e != '0') && !has_diag && !has_kick) ? 1 : 0;
-            fprintf(stderr, "[timer] usleep(1..10) fast poll yield: %s (PS3_USLEEP1_FAST)\n",
-                    s_u1_fast ? "ON (4x PAUSE)" : "off (RDTSC/OS wait)");
+    const uint32_t flags = usleep_get_flags();
+
+    /* Ultra-fast cooperative poll yield for usleep(1..10) (e.g. CTaskMgr job wait at lr 0x002D0054).
+     * Issue 4 SMT-friendly PAUSE instructions (~100 ns) and return immediately so completed SPU jobs
+     * are noticed up to 10x sooner. PS3_USLEEP1_FAST=0 restores the OS/RDTSC wait. */
+    if (__builtin_expect(usec <= 10u && (flags & USLEEP_FLAG_U1_FAST), 0)) {
+        if (usec != 0) usleep_pause_yield();
+        return CELL_OK;
+    }
+
+    int capped = 0;
+    if (__builtin_expect((flags & USLEEP_DIAG_MASK) != 0, 0)) {
+        if (flags & USLEEP_FLAG_LOG60) {
+            extern unsigned long long ps3_qpc_us(void);
+            static int n = 0;
+            int idx = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+            if (idx < 60) {
+                fprintf(stderr, "[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n",
+                        ps3_qpc_us(), (unsigned long long)usec,
+                        (unsigned long long)ctx->lr, (unsigned long long)ctx->cia);
+            } else {
+                __atomic_fetch_and(&s_usleep_flags, ~(uint32_t)USLEEP_FLAG_LOG60, __ATOMIC_RELAXED);
+            }
         }
-        if (__builtin_expect(usec >= 1u && usec <= 10u && s_u1_fast, 0)) {
-            YieldProcessor(); YieldProcessor(); YieldProcessor(); YieldProcessor();
-            return CELL_OK;
+
+        /* PS3_POLLTOP=<seconds>: name the usleep poll sites. */
+        if (flags & USLEEP_FLAG_POLLTOP) {
+            enum { PT_MAX = 128 };
+            static uint32_t pt_lr[PT_MAX]; static uint32_t pt_n[PT_MAX];
+            static uint64_t pt_us[PT_MAX]; static int pt_used = 0;
+            static uint32_t pt_tid[PT_MAX];
+            static unsigned long long pt_win = 0;
+            uint32_t lr = (uint32_t)ctx->lr;
+            int i = 0;
+            for (; i < pt_used; i++) if (pt_lr[i] == lr) break;
+            if (i == pt_used && pt_used < PT_MAX) {
+                pt_lr[pt_used] = lr;
+                pt_tid[pt_used] = (uint32_t)ctx->thread_id;
+                pt_used++;
+            }
+            if (i < PT_MAX) { pt_n[i]++; pt_us[i] += usec; }
+            { extern unsigned long long ps3_qpc_us(void);
+              unsigned long long now = ps3_qpc_us();
+              if (!pt_win) pt_win = now;
+              else if (now - pt_win >= (unsigned long long)s_usleep_pt * 1000000ull) {
+                fprintf(stderr, "--- usleep poll sites (last %lds) ---\n", s_usleep_pt);
+                for (int k = 0; k < 8; k++) {
+                  int best = -1;
+                  for (int j = 0; j < pt_used; j++)
+                    if (pt_n[j] && (best < 0 || pt_n[j] > pt_n[best])) best = j;
+                  if (best < 0) break;
+                  fprintf(stderr, "  %8u calls  %6llums slept  tid=%-3u lr=0x%08X\n",
+                          pt_n[best], (unsigned long long)(pt_us[best] / 1000),
+                          pt_tid[best], pt_lr[best]);
+                  pt_n[best] = 0;
+                }
+                fflush(stderr);
+                for (int j = 0; j < pt_used; j++) { pt_n[j] = 0; pt_us[j] = 0; }
+                pt_win = now;
+              } }
+        }
+
+        /* PS3_WAIT_OBJ=<lr-hex>: dump registers and pointed-at object at poll site. */
+        if ((flags & USLEEP_FLAG_WAIT_OBJ) && (uint32_t)ctx->lr == (uint32_t)s_usleep_wo) {
+            static int _n = 0;
+            if ((_n < 8 && _n++ < 8)) {
+              fprintf(stderr, "[wait-obj] lr=0x%08X sleep=%lluus", (uint32_t)ctx->lr,
+                      (unsigned long long)usec);
+              static const int regs[] = { 28, 29, 30, 31, 3 };
+              for (unsigned ri = 0; ri < sizeof regs / sizeof regs[0]; ri++) {
+                const int r = regs[ri];
+                const uint32_t o = (uint32_t)ctx->gpr[r];
+                fprintf(stderr, "  r%d=0x%08X", r, o);
+                if (vm_base && o >= 0x10000u) {
+                  fprintf(stderr, "[");
+                  for (int w = 0; w < 4; w++) {
+                    const uint8_t* q = vm_base + o + (unsigned)w * 4u;
+                    uint32_t v = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) |
+                                 ((uint32_t)q[2] << 8)  | (uint32_t)q[3];
+                    fprintf(stderr, "%s%08X", w ? " " : "", v);
+                  }
+                  fprintf(stderr, "]");
+                }
+              }
+              fprintf(stderr, "\n"); fflush(stderr);
+            }
+        }
+
+        /* POLLSITE: resolve the host chain of the 1ms poller (LBP bringup). */
+        if ((flags & USLEEP_FLAG_POLLSITE) && usec == 1000) {
+            int rem = __atomic_sub_fetch(&s_usleep_ps_left, 1, __ATOMIC_RELAXED);
+            if (rem >= 0) {
+                extern void ppu_log_host_chain(const char*);
+                ppu_log_host_chain("usleep1ms");
+                if (rem <= 0)
+                    __atomic_fetch_and(&s_usleep_flags, ~(uint32_t)USLEEP_FLAG_POLLSITE, __ATOMIC_RELAXED);
+            }
+        }
+
+        /* v82 SPURS_KICK: wake SPURS kernel threads parked in idle wait. */
+        if ((flags & USLEEP_FLAG_SPURS_KICK) && usec <= (uint64_t)s_usleep_kus) {
+            extern void ps3_spurs_kick(void);
+            ps3_spurs_kick();
+        }
+
+        /* v183 PS3_USLEEP_CAP=<lr-hex>:<us>[,...]: shorten the sleep of a known poll site. */
+        if (flags & USLEEP_FLAG_CAP) {
+            for (int i = 0; i < s_usleep_cap_n; i++) {
+                if ((uint32_t)ctx->lr == s_usleep_cap_lr[i] && usec > s_usleep_cap_us[i]) {
+                    usec = s_usleep_cap_us[i];
+                    capped = 1;
+                    break;
+                }
+            }
         }
     }
-#endif
-    { extern unsigned long long ps3_qpc_us(void);
-      static int n=0; if (__builtin_expect(n < 60, 0) && n++ < 60)
-        fprintf(stderr, "[WAIT] t=%lluus timer_usleep(%llu us) lr=0x%08llX cia=0x%08llX\n", ps3_qpc_us(),
-        (unsigned long long)usec, (unsigned long long)ctx->lr, (unsigned long long)ctx->cia); }
-    /* PS3_POLLTOP=<seconds>: name the usleep poll sites.
-     *
-     * A title that is "hung" is usually not blocked on anything -- every thread
-     * is spinning on sys_timer_usleep waiting for a flag, and [BLOCKSUM] only
-     * says "syscall 141, 12s". This histograms the callers over a window and
-     * prints the top ones, so the answer is a guest address rather than a
-     * count. Keyed on ctx->lr: a host-stack backtrace through lifted code has
-     * no unwind tables and invents chains (see the Guitar Hero III writeup),
-     * and lr is the only guest chain that survives.
-     *
-     * Deliberately unlocked: the counts are a diagnostic, and a lost increment
-     * under a race cannot change which site is at the top of a 30k-per-second
-     * poll. */
-    { static long s_pt = -1;
-      if (s_pt < 0) { const char* e = getenv("PS3_POLLTOP");
-                      s_pt = e ? (long)strtoul(e, 0, 10) : 0;
-                      if (s_pt < 0) s_pt = 0; }
-      if (s_pt > 0) {
-        enum { PT_MAX = 128 };
-        static uint32_t pt_lr[PT_MAX]; static uint32_t pt_n[PT_MAX];
-        static uint64_t pt_us[PT_MAX]; static int pt_used = 0;
-        static uint32_t pt_tid[PT_MAX];
-        static unsigned long long pt_win = 0;
-        uint32_t lr = (uint32_t)ctx->lr;
-        int i = 0;
-        for (; i < pt_used; i++) if (pt_lr[i] == lr) break;
-        if (i == pt_used && pt_used < PT_MAX) {
-            pt_lr[pt_used] = lr;
-            /* The thread matters as much as the site: "who is waiting" is the
-             * half that says whether a poll is the engine idling or the main
-             * thread stuck. */
-            pt_tid[pt_used] = (uint32_t)ctx->thread_id;
-            pt_used++;
-        }
-        if (i < PT_MAX) { pt_n[i]++; pt_us[i] += usec; }
-        { extern unsigned long long ps3_qpc_us(void);
-          unsigned long long now = ps3_qpc_us();
-          if (!pt_win) pt_win = now;
-          else if (now - pt_win >= (unsigned long long)s_pt * 1000000ull) {
-            fprintf(stderr, "--- usleep poll sites (last %lds) ---\n", s_pt);
-            for (int k = 0; k < 8; k++) {
-              int best = -1;
-              for (int j = 0; j < pt_used; j++)
-                if (pt_n[j] && (best < 0 || pt_n[j] > pt_n[best])) best = j;
-              if (best < 0) break;
-              fprintf(stderr, "  %8u calls  %6llums slept  tid=%-3u lr=0x%08X\n",
-                      pt_n[best], (unsigned long long)(pt_us[best] / 1000),
-                      pt_tid[best], pt_lr[best]);
-              pt_n[best] = 0;
-            }
-            fflush(stderr);
-            for (int j = 0; j < pt_used; j++) { pt_n[j] = 0; pt_us[j] = 0; }
-            pt_win = now;
-          } } } }
-
-    /* PS3_WAIT_OBJ=<lr-hex>: when a usleep spin is reached from this return
-     * address, dump the registers and the object they point at. A poll loop
-     * tells you WHERE it is spinning; this tells you WHAT it is spinning on,
-     * which is the part you actually need to find who never releases it. */
-    { static long s_wo = -1;
-      if (s_wo < 0) { const char* e = getenv("PS3_WAIT_OBJ");
-                      s_wo = e ? (long)strtoul(e, 0, 16) : 0; }
-      if (s_wo && (uint32_t)ctx->lr == (uint32_t)s_wo) {
-        static int _n = 0;
-        if ((_n < 8 && _n++ < 8)) {
-          /* Dump the words at EVERY plausible object register, not just r29.
-           * Which register holds the object is per-title -- r29 was right for
-           * the title this was written for and is a spin COUNTER in Guitar
-           * Hero III, where the object is in r30/r31. Printing one guess makes
-           * the tool silently report the wrong memory as "the thing it waits
-           * on", which is worse than printing nothing. */
-          fprintf(stderr, "[wait-obj] lr=0x%08X sleep=%lluus", (uint32_t)ctx->lr,
-                  (unsigned long long)usec);
-          static const int regs[] = { 28, 29, 30, 31, 3 };
-          for (unsigned ri = 0; ri < sizeof regs / sizeof regs[0]; ri++) {
-            const int r = regs[ri];
-            const uint32_t o = (uint32_t)ctx->gpr[r];
-            fprintf(stderr, "  r%d=0x%08X", r, o);
-            /* Only deref something that looks like a guest pointer: a small
-             * integer is a count, and dumping "memory at 4" is noise. */
-            if (vm_base && o >= 0x10000u) {
-              fprintf(stderr, "[");
-              for (int w = 0; w < 4; w++) {
-                const uint8_t* q = vm_base + o + (unsigned)w * 4u;
-                uint32_t v = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) |
-                             ((uint32_t)q[2] << 8)  | (uint32_t)q[3];
-                fprintf(stderr, "%s%08X", w ? " " : "", v);
-              }
-              fprintf(stderr, "]");
-            }
-          }
-          fprintf(stderr, "\n"); fflush(stderr);
-        } } }
-
-    /* POLLSITE: resolve the host chain of the 1ms poller (LBP bringup) to
-     * guest functions -- names the stage that is starving. */
-    { static int _ps = -1; if (_ps < 0) _ps = getenv("POLLSITE") ? 12 : 0;
-      if (_ps > 0 && usec == 1000) { _ps--;
-        extern void ppu_log_host_chain(const char*);
-        ppu_log_host_chain("usleep1ms"); } }
-
-    /* v82 SPURS_KICK: a short guest sleep is a completion poll (CTaskMgr job wait at lr 002D0054):
-     * wake SPURS kernel threads parked in their idle wait so the job is picked up now. */
-    { extern int ps3_spurs_kick_us(void); extern void ps3_spurs_kick(void);
-      static int s_kus = -2; if (s_kus == -2) s_kus = ps3_spurs_kick_us();
-      if (s_kus >= 0 && usec <= (uint64_t)s_kus) ps3_spurs_kick(); }
-
-    /* v183 PS3_USLEEP_CAP=<lr-hex>:<us>[,<lr-hex>:<us>...]: shorten the sleep of a known POLL site.
-     * A poll loop re-checks its condition after every usleep, so waking early only makes it notice
-     * sooner. inFamous' audio driver (brbDriver, lr 0x0055AFDC) waits for the SPU mixer's double
-     * buffer with usleep(1000) about 800x/s; each pass notices "mix done" ~0.5-1.2 ms late, and in
-     * heavy scenes that latency is part of why the mixer falls behind real time. A capped sleep
-     * still goes through the high-resolution waitable timer below (no busy spin). */
-    int capped = 0;
-    { enum { CAP_MAX = 8 };
-      static int s_cap_n = -1; static uint32_t s_cap_lr[CAP_MAX]; static uint32_t s_cap_us[CAP_MAX];
-      if (s_cap_n < 0) {
-          int n = 0; const char* e = getenv("PS3_USLEEP_CAP");
-          while (e && *e && n < CAP_MAX) {
-              char* end; unsigned long lr = strtoul(e, &end, 16);
-              if (*end != ':') break;
-              unsigned long us = strtoul(end + 1, &end, 10);
-              if (lr && us) { s_cap_lr[n] = (uint32_t)lr; s_cap_us[n] = (uint32_t)us; n++; }
-              e = (*end == ',') ? end + 1 : end;
-          }
-          s_cap_n = n;
-          if (n) fprintf(stderr, "[timer] v183 PS3_USLEEP_CAP: %d poll site(s), first lr 0x%08X -> %u us\n",
-                         n, s_cap_lr[0], s_cap_us[0]);
-      }
-      for (int i = 0; i < s_cap_n; i++)
-          if ((uint32_t)ctx->lr == s_cap_lr[i] && usec > s_cap_us[i]) { usec = s_cap_us[i]; capped = 1; break; } }
+    if (__builtin_expect(usec == 0, 0))
+        return CELL_OK;
     (void)capped;
 
 #ifdef _WIN32
     /* Use high-resolution sleep via waitable timer for better precision */
     if (usec >= 1000 || capped) {
-        /* v59: one HIGH-RESOLUTION waitable timer per thread (Win10 1803+), created once.
-         * The old code created a plain timer per call: ~1-2 ms granularity, so the game's
-         * audio driver (brbDriver polls with usleep(1000) ~800x/s) and every other 1 ms
-         * poller slept up to twice as long as asked -- late audio blocks = stutter. */
+        /* v59: one HIGH-RESOLUTION waitable timer per thread (Win10 1803+), created once. */
         static __declspec(thread) HANDLE t_timer = NULL;
         static __declspec(thread) int t_timer_tried = 0;
         if (!t_timer_tried) {
@@ -316,40 +629,22 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         } else {
             Sleep((DWORD)(usec / 1000));
         }
-    } else if (usec > 0) {
-        /* Sub-millisecond sleep. Sleep()/waitable timers round up to the
-         * ~0.5-1 ms scheduler quantum, far too coarse for a guest that relies
-         * on accurate microsecond pacing -- a short usleep() spin waiting on
-         * another thread to make progress otherwise collapses to a single yield
-         * and busy-spins at full speed (so the wait is effectively a no-op).
-         * v54: the old loop called SwitchToThread even for the game's 1-5 us
-         * job-counter polls.  A scheduler yield commonly took 9-20 us on the
-         * target machine, and the main PPU thread spent about 30% of wall time
-         * here.  For genuinely tiny sleeps use PAUSE instead: the guest checks
-         * its predicate again at the requested deadline, while PAUSE remains
-         * friendly to an SMT sibling.  Longer sub-ms waits still yield so they
-         * cannot monopolise a core.  PS3_SHORT_SLEEP_SPIN=0 restores v53. */
-        static int s_short_spin = -1;
-        if (__builtin_expect(s_short_spin < 0, 0)) {
-            const char* e = getenv("PS3_SHORT_SLEEP_SPIN");
-            s_short_spin = (!e || *e != '0') ? 1 : 0;
-            fprintf(stderr, "[timer] <=50us sleeps use %s (PS3_SHORT_SLEEP_SPIN)\n",
-                    s_short_spin ? "RDTSC+PAUSE" : "QPC+SwitchToThread (v53)");
-        }
+    } else {
         extern volatile int g_ab_mask;   /* v66 PS3_AB bit0 flips PS3_SHORT_SLEEP_SPIN */
-        if ((s_short_spin ^ ((g_ab_mask >> 4) & 1)) && usec <= 50) {   /* v67: bit4 (unused in the v67 cycle) */
-            /* Pure RDTSC+PAUSE: zero QueryPerformanceCounter/ntdll overhead on hot 1us polls (e.g. CTaskMgr 0x002D0054). */
+        const int short_spin = (flags & USLEEP_FLAG_SHORT_SPIN) ? 1 : 0;
+        if ((short_spin ^ ((g_ab_mask >> 4) & 1)) && usec <= 50) {   /* v67: bit4 (unused in the v67 cycle) */
+            /* Pure RDTSC+PAUSE: zero QueryPerformanceCounter/ntdll overhead on hot <=50us polls. */
             const uint64_t tpu = ensure_tsc_per_us();
             const unsigned long long deadline = __rdtsc() + usec * tpu;
             do {
                 YieldProcessor();
             } while (__rdtsc() < deadline);
         } else {
-            ensure_qpc_init();
+            uint64_t q = ensure_qpc_freq();
             LARGE_INTEGER qpc_start, qpc_now;
             QueryPerformanceCounter(&qpc_start);
             const int64_t qpc_deadline = qpc_start.QuadPart +
-                (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
+                (int64_t)((usec * q) / 1000000ULL);
             do {
                 SwitchToThread();
                 QueryPerformanceCounter(&qpc_now);
@@ -357,7 +652,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
         }
     }
 #else
-    if (usec > 0) {
+    {
         struct timespec ts;
         ts.tv_sec  = (time_t)(usec / 1000000);
         ts.tv_nsec = (long)((usec % 1000000) * 1000);
@@ -400,19 +695,39 @@ int64_t sys_time_get_current_time(ppu_context* ctx)
     uint64_t sec, nsec;
 
 #ifdef _WIN32
-    ensure_qpc_init();
+    uint64_t q = ensure_qpc_freq();
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
 
-    /* Convert QPC to seconds + nanoseconds */
-    sec  = (uint64_t)(now.QuadPart / s_qpc_freq.QuadPart);
-    uint64_t remainder = (uint64_t)(now.QuadPart % s_qpc_freq.QuadPart);
-    nsec = (remainder * 1000000000ULL) / (uint64_t)s_qpc_freq.QuadPart;
+    /* Convert QPC to seconds + nanoseconds (fast path for standard 10 MHz QPC) */
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    if (__builtin_expect(q == 10000000ULL, 1)) {
+        sec  = ticks / 10000000ULL;
+        nsec = (ticks - sec * 10000000ULL) * 100ULL;
+    } else {
+        sec  = ticks / q;
+        uint64_t remainder = ticks - sec * q;
+        nsec = (remainder * 1000000000ULL) / q;
+    }
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    sec  = (uint64_t)ts.tv_sec;
-    nsec = (uint64_t)ts.tv_nsec;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (TMR_LIKELY(timer_tsc_ready())) {
+        unsigned int cpu = 0;
+        const timer_cpu_anchor* a = NULL;
+        uint64_t dtsc = timer_tsc_sample_dt(&cpu, &a);
+        (void)cpu;
+        uint64_t dns = (uint64_t)(((__uint128_t)dtsc * s_tsc_to_ns_q32) >> 32);
+        uint64_t total_ns = a->rt0_ns + dns;
+        sec  = total_ns / 1000000000ULL;
+        nsec = total_ns - sec * 1000000000ULL;
+    } else
+#endif
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        sec  = (uint64_t)ts.tv_sec;
+        nsec = (uint64_t)ts.tv_nsec;
+    }
 #endif
 
     if (sec_addr != 0) {
@@ -472,7 +787,11 @@ static void* timer_thread_proc(void* param)
     pthread_mutex_lock(&t->mtx);
     while (!t->stop_flag) {
         struct timespec ts;
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+#else
         clock_gettime(CLOCK_REALTIME, &ts);
+#endif
         ts.tv_sec  += (time_t)(t->period_usec / 1000000);
         ts.tv_nsec += (long)((t->period_usec % 1000000) * 1000);
         if (ts.tv_nsec >= 1000000000L) {
@@ -497,42 +816,13 @@ static void* timer_thread_proc(void* param)
 
 static void timer_send_event(sys_timer_info* t)
 {
-    if (t->event_queue_id <= 0 || t->event_queue_id > SYS_EVENT_QUEUE_MAX)
+    int32_t qid = __atomic_load_n(&t->event_queue_id, __ATOMIC_ACQUIRE);
+    if (qid <= 0 || qid > SYS_EVENT_QUEUE_MAX)
         return;
-
-    sys_event_queue_info* q = &g_sys_event_queues[t->event_queue_id - 1];
-    if (!q->active)
-        return;
-
-    sys_event_t evt;
-    evt.source = t->source;
-    evt.data1  = t->data1;
-    evt.data2  = 0;
-    evt.data3  = 0;
-
-    /* Push event (ignore if queue full) */
-#ifdef _WIN32
-    EnterCriticalSection(&q->lock);
-#else
-    pthread_mutex_lock(&q->lock);
-#endif
-
-    if (q->count < q->capacity) {
-        q->buffer[q->tail] = evt;
-        q->tail = (q->tail + 1) % q->capacity;
-        q->count++;
-#ifdef _WIN32
-        WakeConditionVariable(&q->not_empty);
-#else
-        pthread_cond_signal(&q->not_empty);
-#endif
-    }
-
-#ifdef _WIN32
-    LeaveCriticalSection(&q->lock);
-#else
-    pthread_mutex_unlock(&q->lock);
-#endif
+    uint64_t src = __atomic_load_n(&t->source, __ATOMIC_RELAXED);
+    uint64_t d1  = __atomic_load_n(&t->data1, __ATOMIC_RELAXED);
+    /* Reuse Wave 41A's waiter-count skip and branchless ring wrap. */
+    (void)sys_event_queue_push_by_id((uint32_t)qid, src, d1, 0, 0);
 }
 
 /* ---------------------------------------------------------------------------
@@ -544,28 +834,53 @@ int64_t sys_timer_create(ppu_context* ctx)
 {
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);
 
+    timer_table_lock();
     int slot = -1;
-    for (int i = 0; i < SYS_TIMER_MAX; i++) {
-        if (!g_sys_timers[i].active) { slot = i; break; }
+    int start = s_timer_alloc_hint;
+    if (start < 0 || start >= SYS_TIMER_MAX) start = 0;
+    for (int k = 0; k < SYS_TIMER_MAX; k++) {
+        int i = start + k;
+        if (i >= SYS_TIMER_MAX) i -= SYS_TIMER_MAX;
+        if (!__atomic_load_n(&g_sys_timers[i].active, __ATOMIC_RELAXED)) {
+            slot = i;
+            break;
+        }
     }
-    if (slot < 0)
+    if (slot < 0) {
+        timer_table_unlock();
         return (int64_t)(int32_t)CELL_EAGAIN;
+    }
+    s_timer_alloc_hint = (slot + 1 < SYS_TIMER_MAX) ? (slot + 1) : 0;
 
     sys_timer_info* t = &g_sys_timers[slot];
-    memset(t, 0, sizeof(*t));
-    t->active  = 1;
     t->running = 0;
-    t->event_queue_id = 0;
+    __atomic_store_n(&t->event_queue_id, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->source, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->data1, 0, __ATOMIC_RELAXED);
+    t->period_usec = 0;
 
 #ifdef _WIN32
     t->stop_event    = NULL;
     t->thread_handle = NULL;
     t->timer_handle  = NULL;
 #else
-    pthread_mutex_init(&t->mtx, NULL);
-    pthread_cond_init(&t->cv, NULL);
+    if (!s_timer_initialized[slot]) {
+        pthread_mutex_init(&t->mtx, NULL);
+#if !defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+        pthread_condattr_t cattr;
+        pthread_condattr_init(&cattr);
+        pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+        pthread_cond_init(&t->cv, &cattr);
+        pthread_condattr_destroy(&cattr);
+#else
+        pthread_cond_init(&t->cv, NULL);
+#endif
+        s_timer_initialized[slot] = 1;
+    }
     t->stop_flag = 0;
 #endif
+    __atomic_store_n(&t->active, 1, __ATOMIC_RELEASE);
+    timer_table_unlock();
 
     uint32_t timer_id = (uint32_t)(slot + 1);
     if (id_out_addr != 0) {
@@ -587,32 +902,38 @@ int64_t sys_timer_destroy(ppu_context* ctx)
     if (timer_id == 0 || timer_id > SYS_TIMER_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    sys_timer_info* t = &g_sys_timers[timer_id - 1];
-    if (!t->active)
+    int slot = (int)(timer_id - 1);
+    sys_timer_info* t = &g_sys_timers[slot];
+    if (!__atomic_load_n(&t->active, __ATOMIC_ACQUIRE))
         return (int64_t)(int32_t)CELL_ESRCH;
 
     /* Stop if running */
-    if (t->running) {
-        t->running = 0;
+    if (__atomic_load_n(&t->running, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
 #ifdef _WIN32
         if (t->stop_event) SetEvent(t->stop_event);
         if (t->thread_handle) {
             WaitForSingleObject(t->thread_handle, 3000);
             CloseHandle(t->thread_handle);
+            t->thread_handle = NULL;
         }
-        if (t->stop_event) CloseHandle(t->stop_event);
+        if (t->stop_event) {
+            CloseHandle(t->stop_event);
+            t->stop_event = NULL;
+        }
 #else
         pthread_mutex_lock(&t->mtx);
         t->stop_flag = 1;
         pthread_cond_signal(&t->cv);
         pthread_mutex_unlock(&t->mtx);
         pthread_join(t->thread, NULL);
-        pthread_mutex_destroy(&t->mtx);
-        pthread_cond_destroy(&t->cv);
 #endif
     }
 
-    t->active = 0;
+    timer_table_lock();
+    __atomic_store_n(&t->active, 0, __ATOMIC_RELEASE);
+    if (slot < s_timer_alloc_hint) s_timer_alloc_hint = slot;
+    timer_table_unlock();
     return CELL_OK;
 }
 
@@ -635,15 +956,15 @@ int64_t sys_timer_connect_event_queue(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     sys_timer_info* t = &g_sys_timers[timer_id - 1];
-    if (!t->active)
+    if (!__atomic_load_n(&t->active, __ATOMIC_ACQUIRE))
         return (int64_t)(int32_t)CELL_ESRCH;
 
     if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX)
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    t->event_queue_id = (int32_t)queue_id;
-    t->source         = source;
-    t->data1          = data1;
+    __atomic_store_n(&t->source, source, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->data1, data1, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->event_queue_id, (int32_t)queue_id, __ATOMIC_RELEASE);
 
     return CELL_OK;
 }
@@ -661,10 +982,10 @@ int64_t sys_timer_disconnect_event_queue(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     sys_timer_info* t = &g_sys_timers[timer_id - 1];
-    if (!t->active)
+    if (!__atomic_load_n(&t->active, __ATOMIC_ACQUIRE))
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    t->event_queue_id = 0;
+    __atomic_store_n(&t->event_queue_id, 0, __ATOMIC_RELEASE);
     return CELL_OK;
 }
 
@@ -685,17 +1006,17 @@ int64_t sys_timer_start(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     sys_timer_info* t = &g_sys_timers[timer_id - 1];
-    if (!t->active)
+    if (!__atomic_load_n(&t->active, __ATOMIC_ACQUIRE))
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    if (t->running)
+    if (__atomic_load_n(&t->running, __ATOMIC_ACQUIRE))
         return (int64_t)(int32_t)CELL_EBUSY;
 
     if (period == 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 
     t->period_usec = period;
-    t->running     = 1;
+    __atomic_store_n(&t->running, 1, __ATOMIC_RELEASE);
 
 #ifdef _WIN32
     t->stop_event    = CreateEventA(NULL, TRUE, FALSE, NULL);
@@ -721,13 +1042,13 @@ int64_t sys_timer_stop(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ESRCH;
 
     sys_timer_info* t = &g_sys_timers[timer_id - 1];
-    if (!t->active)
+    if (!__atomic_load_n(&t->active, __ATOMIC_ACQUIRE))
         return (int64_t)(int32_t)CELL_ESRCH;
 
-    if (!t->running)
+    if (!__atomic_load_n(&t->running, __ATOMIC_ACQUIRE))
         return CELL_OK;
 
-    t->running = 0;
+    __atomic_store_n(&t->running, 0, __ATOMIC_RELEASE);
 
 #ifdef _WIN32
     if (t->stop_event) SetEvent(t->stop_event);
@@ -765,10 +1086,10 @@ int64_t sys_timer_stop(ppu_context* ctx)
  * -----------------------------------------------------------------------*/
 void sys_timer_init(lv2_syscall_table* tbl)
 {
-    memset(g_sys_timers, 0, sizeof(g_sys_timers));
+    s_timer_alloc_hint = 0;
 
 #ifdef _WIN32
-    ensure_qpc_init();
+    ensure_qpc_freq();
 #endif
 
     lv2_syscall_register(tbl, SYS_TIMER_CREATE,                   sys_timer_create);

@@ -460,10 +460,7 @@ pub struct AnimLodState {
 }
 
 pub fn AnimLodState.from_config(cfg: GameConfig) -> AnimLodState {
-    let table = Vec.with_capacity<AnimLodEntry>(ANIM_LOD_TABLE_SIZE)
-    for _i in 0u64..ANIM_LOD_TABLE_SIZE {
-        table.push(AnimLodEntry.empty())
-    }
+    let table = Vec.filled<AnimLodEntry>(ANIM_LOD_TABLE_SIZE, AnimLodEntry.empty())
     AnimLodState {
         env_on: cfg.anim_lod,
         max_sz: cfg.anim_lod_max,

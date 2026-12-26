@@ -446,94 +446,151 @@ pub fn fnv1a_64(data: [u8]) -> u64 {
     h
 }
 
-// Pure Blood SHA-1 (RFC 3174) for PS3 NID computation
+pub const PS3_NID_SUFFIX: [u8; 16] = [
+    0x67u8, 0x59u8, 0x65u8, 0x99u8, 0x04u8, 0x25u8, 0x04u8, 0x90u8,
+    0x56u8, 0x64u8, 0x27u8, 0x49u8, 0x94u8, 0x89u8, 0x74u8, 0x1Au8,
+]
+
+@overflow(wrap)
+priv fn sha1_compress_ring(h: [u32; 5], block: [u8], base: u64) -> [u32; 5] {
+    let w: [u32; 16] = [0u32; 16]
+    let a = h[0]
+    let b = h[1]
+    let cc = h[2]
+    let d = h[3]
+    let e = h[4]
+    for i in 0u64..16u64 {
+        let wi = read_be_u32(block, base + i * 4u64)
+        w[i] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (d ^ (b & (cc ^ d))) + e + 0x5A827999u32 + wi
+        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = t
+    }
+    for i in 16u64..20u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^ w[(j + 2u64) & 15u64] ^ w[j], 1u32)
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (d ^ (b & (cc ^ d))) + e + 0x5A827999u32 + wi
+        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = t
+    }
+    for i in 20u64..40u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^ w[(j + 2u64) & 15u64] ^ w[j], 1u32)
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (b ^ cc ^ d) + e + 0x6ED9EBA1u32 + wi
+        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = t
+    }
+    for i in 40u64..60u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^ w[(j + 2u64) & 15u64] ^ w[j], 1u32)
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + ((b & (cc | d)) | (cc & d)) + e + 0x8F1BBCDCu32 + wi
+        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = t
+    }
+    for i in 60u64..80u64 {
+        let j = i & 15u64
+        let wi = std.u32.rotate_left(w[(j + 13u64) & 15u64] ^ w[(j + 8u64) & 15u64] ^ w[(j + 2u64) & 15u64] ^ w[j], 1u32)
+        w[j] = wi
+        let t = std.u32.rotate_left(a, 5u32) + (b ^ cc ^ d) + e + 0xCA62C1D6u32 + wi
+        e = d; d = cc; cc = std.u32.rotate_left(b, 30u32); b = a; a = t
+    }
+    [h[0] + a, h[1] + b, h[2] + cc, h[3] + d, h[4] + e]
+}
+
+// Zero-allocation SHA-1 (RFC 3174) writing 20 bytes into `out20`.
+// Delegates to `std.crypto.sha1_into` (hardware SHA-NI on Zen 2+).
+@inline
+@overflow(wrap)
+pub fn sha1_digest_into(data: [u8], mut out20: [u8]) {
+    if out20.len() < 20u64 { return }
+    std.crypto.sha1_into(data, mut out20[0u64..20u64])
+}
+
+// Zero-allocation SHA-1 of `data || suffix` writing 20 bytes into `out20`.
+// Uses a 128-byte stack buffer for the common short-input fast path (SHA-NI)
+// and a stack-resident streaming ring compressor for arbitrarily long inputs.
+@overflow(wrap)
+pub fn sha1_digest_with_suffix_into(data: [u8], suffix: [u8], mut out20: [u8]) {
+    if out20.len() < 20u64 { return }
+    let dlen = data.len()
+    let slen = suffix.len()
+    if slen == 0u64 {
+        std.crypto.sha1_into(data, mut out20[0u64..20u64])
+        return
+    }
+    let total = dlen + slen
+    if total <= 128u64 {
+        let buf: [u8; 128] = [0u8; 128]
+        if dlen > 0u64 {
+            let _ = std.slice.copy_bytes(mut buf[0u64..dlen], data)
+        }
+        let _ = std.slice.copy_bytes(mut buf[dlen..total], suffix)
+        std.crypto.sha1_into(buf[0u64..total], mut out20[0u64..20u64])
+        return
+    }
+    let h: [u32; 5] = [0x67452301u32, 0xEFCDAB89u32, 0x98BADCFEu32, 0x10325476u32, 0xC3D2E1F0u32]
+    let off: u64 = 0u64
+    while off + 64u64 <= dlen {
+        h = sha1_compress_ring(h, data, off)
+        off += 64u64
+    }
+    let block: [u8; 64] = [0u8; 64]
+    let pos: u64 = dlen - off
+    if pos > 0u64 {
+        let _ = std.slice.copy_bytes(mut block[0u64..pos], data[off..dlen])
+    }
+    let soff: u64 = 0u64
+    while soff < slen {
+        let space = 64u64 - pos
+        let rem = slen - soff
+        let take = if rem < space { rem } else { space }
+        let _ = std.slice.copy_bytes(mut block[pos..pos + take], suffix[soff..soff + take])
+        pos += take
+        soff += take
+        if pos == 64u64 {
+            h = sha1_compress_ring(h, block, 0u64)
+            pos = 0u64
+        }
+    }
+    block[pos] = 0x80u8
+    pos += 1u64
+    if pos > 56u64 {
+        while pos < 64u64 {
+            block[pos] = 0u8
+            pos += 1u64
+        }
+        h = sha1_compress_ring(h, block, 0u64)
+        pos = 0u64
+    }
+    while pos < 56u64 {
+        block[pos] = 0u8
+        pos += 1u64
+    }
+    write_be_u64(mut block, 56u64, total * 8u64)
+    h = sha1_compress_ring(h, block, 0u64)
+    write_be_u32(mut out20, 0u64, h[0])
+    write_be_u32(mut out20, 4u64, h[1])
+    write_be_u32(mut out20, 8u64, h[2])
+    write_be_u32(mut out20, 12u64, h[3])
+    write_be_u32(mut out20, 16u64, h[4])
+}
+
+// Pure Blood SHA-1 (RFC 3174) for PS3 NID computation (zero heap allocations)
+@inline
 @overflow(wrap)
 pub fn sha1_digest(data: [u8]) -> [u8; 20] {
-    let h0: u32 = 0x67452301u32
-    let h1: u32 = 0xEFCDAB89u32
-    let h2: u32 = 0x98BADCFEu32
-    let h3: u32 = 0x10325476u32
-    let h4: u32 = 0xC3D2E1F0u32
-
-    let msg = std.bytes.Bytes.with_capacity(data.len() + 72u64)
-    msg.push_bytes(data)
-    msg.push_byte(0x80u8)
-    while (msg.len() % 64u64) != 56u64 {
-        msg.push_byte(0u8)
-    }
-    msg.push_u64_be(data.len() * 8u64)
-    let raw = msg.view_of()
-
-    let chunks = raw.len() / 64u64
-    let w: [u32; 80] = [0u32; 80]
-    for c in 0u64..chunks {
-        let base = c * 64u64
-        for i in 0u64..16u64 {
-            w[i] = read_be_u32(raw, base + i * 4u64)
-        }
-        for i in 16u64..80u64 {
-            let x = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
-            w[i] = std.u32.rotate_left(x, 1u32)
-        }
-        let a = h0
-        let b = h1
-        let cc = h2
-        let d = h3
-        let e = h4
-        for i in 0u64..80u64 {
-            let f: u32 = 0u32
-            let k: u32 = 0u32
-            if i < 20u64 {
-                f = (b & cc) | ((b ^ 0xFFFFFFFFu32) & d)
-                k = 0x5A827999u32
-            } else if i < 40u64 {
-                f = b ^ cc ^ d
-                k = 0x6ED9EBA1u32
-            } else if i < 60u64 {
-                f = (b & cc) | (b & d) | (cc & d)
-                k = 0x8F1BBCDCu32
-            } else {
-                f = b ^ cc ^ d
-                k = 0xCA62C1D6u32
-            }
-            let temp = std.u32.rotate_left(a, 5u32) + f + e + k + w[i]
-            e = d
-            d = cc
-            cc = std.u32.rotate_left(b, 30u32)
-            b = a
-            a = temp
-        }
-        h0 = h0 + a
-        h1 = h1 + b
-        h2 = h2 + cc
-        h3 = h3 + d
-        h4 = h4 + e
-    }
-
     let out: [u8; 20] = [0u8; 20]
-    let words: [u32; 5] = [h0, h1, h2, h3, h4]
-    for i in 0u64..5u64 {
-        let wi = words[i]
-        out[i * 4u64] = (wi >> 24u32).to_u8()
-        out[i * 4u64 + 1u64] = (wi >> 16u32).to_u8()
-        out[i * 4u64 + 2u64] = (wi >> 8u32).to_u8()
-        out[i * 4u64 + 3u64] = wi.to_u8()
-    }
+    std.crypto.sha1_into(data, mut out)
     out
 }
 
 // Canonical PS3 NID: SHA-1(name || PS3_NID_SUFFIX), first 4 bytes as little-endian u32
+// Zero heap allocations (uses stack buffer + SHA-NI for names up to 112 bytes).
 @overflow(wrap)
 pub fn compute_ps3_nid(name: str) -> u32 {
-    let suffix: [u8; 16] = [
-        0x67u8, 0x59u8, 0x65u8, 0x99u8, 0x04u8, 0x25u8, 0x04u8, 0x90u8,
-        0x56u8, 0x64u8, 0x27u8, 0x49u8, 0x94u8, 0x89u8, 0x74u8, 0x1Au8,
-    ]
-    let buf = std.bytes.Bytes.with_capacity(name.len() + 16u64)
-    buf.push_str(name)
-    buf.push_bytes(suffix)
-    let d = sha1_digest(buf.view_of())
-    d[0].to_u32() | (d[1].to_u32() << 8u32) | (d[2].to_u32() << 16u32) | (d[3].to_u32() << 24u32)
+    let name_b: [u8] = name
+    let d: [u8; 20] = [0u8; 20]
+    sha1_digest_with_suffix_into(name_b, PS3_NID_SUFFIX, mut d)
+    read_le_u32(d, 0u64)
 }
 
 // ============================================================================

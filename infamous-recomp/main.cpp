@@ -176,6 +176,7 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 }
 
 extern "C" volatile int g_fifo_where;   /* v207 [REFPOLL] FIFO-thread state at dry fence polls (cellGcmSys.c) */
+static int s_uncapped_flip = -1;
 static void present_guest_frame(void)
 {
     const int fw0 = g_fifo_where; g_fifo_where = 3;
@@ -183,14 +184,11 @@ static void present_guest_frame(void)
     g_fifo_where = fw0;
     /* When uncapped (PRESENT_VSYNC=0), release pending flip status immediately
      * instead of forcing the guest to wait up to 16 ms for the next vblank tick. */
-    {
-        static int s_uncapped_flip = -1;
-        if (s_uncapped_flip < 0) {
-            const char* e = getenv("PRESENT_VSYNC");
-            s_uncapped_flip = (e && *e == '1') ? 0 : 1;
-        }
-        if (s_uncapped_flip) cellGcmTickFlip();
+    if (s_uncapped_flip < 0) {
+        const char* e = getenv("PRESENT_VSYNC");
+        s_uncapped_flip = (e && *e == '1') ? 0 : 1;
     }
+    if (s_uncapped_flip) cellGcmTickFlip();
     /* This thread increments and guest threads read, so interlocked rather
      * than a volatile ++, which on arm64 is neither atomic nor a fence. */
     InterlockedIncrement(&g_frames_presented);
@@ -206,9 +204,14 @@ static DWORD WINAPI frame_clock(LPVOID)
     /* The RSX pump releases guest fences and therefore sits on the critical
      * path of nearly every frame.  Keep it responsive under Windows' desktop
      * scheduler without using the starvation-prone TIME_CRITICAL class. */
-    if (getenv("PS3_FAST_HOST"))
+    const int fast_host = getenv("PS3_FAST_HOST") != NULL;
+    if (fast_host)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
+    if (s_uncapped_flip < 0) {
+        const char* e = getenv("PRESENT_VSYNC");
+        s_uncapped_flip = (e && *e == '1') ? 0 : 1;
+    }
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "inFamous (BCES00220)";
 
@@ -225,21 +228,28 @@ static DWORD WINAPI frame_clock(LPVOID)
      * the GCM kick event, which guest stores to the FIFO `put` register set
      * while this thread is idle (vm_write32 -> cellGcm_put_kick). RSX_IDLE_SLEEP=1
      * restores the flat Sleep(4). */
-    static int s_flat = -1;
-    if (s_flat < 0) { const char* e = getenv("RSX_IDLE_SLEEP"); s_flat = (e && *e == '1') ? 1 : 0; }
+    const char* idle_sleep_env = getenv("RSX_IDLE_SLEEP");
+    const int s_flat = (idle_sleep_env && *idle_sleep_env == '1') ? 1 : 0;
+    int s_idle_ms = 1;
+    if (!s_flat) {   /* v90 RSX_IDLE_MS (default 1, was a fixed 4): cap on a missed put-kick */
+        const char* e = getenv("RSX_IDLE_MS");
+        s_idle_ms = (e && *e) ? atoi(e) : 1;
+        if (s_idle_ms < 1) s_idle_ms = 1;
+        fprintf(stderr, "[rsx] FIFO idle wait cap %d ms (RSX_IDLE_MS)\n", s_idle_ms);
+    }
+#ifdef _WIN32
+    int s_prio = -1;
+#endif
     for (;;) {
 #ifdef _WIN32
         /* v198 ABX 0x20000: FIFO thread at HIGHEST (in-run A/B; it publishes the fence the main thread waits on) */
-        { static int s_prio = -1; const int want = (g_abx & 0x20000) ? 1 : 0;
+        { const int want = (g_abx & 0x20000) ? 1 : 0;
           if (want != s_prio) { s_prio = want;
               SetThreadPriority(GetCurrentThread(), want ? THREAD_PRIORITY_HIGHEST
-                                                         : (getenv("PS3_FAST_HOST") ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL)); } }
+                                                         : (fast_host ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL)); } }
 #endif
         if (s_flat) Sleep(4);
-        else { static int s_idle_ms = -1;   /* v90 RSX_IDLE_MS (default 1, was a fixed 4): cap on a missed put-kick */
-               if (s_idle_ms < 0) { const char* e = getenv("RSX_IDLE_MS"); s_idle_ms = (e && *e) ? atoi(e) : 1; if (s_idle_ms < 1) s_idle_ms = 1;
-                                    fprintf(stderr, "[rsx] FIFO idle wait cap %d ms (RSX_IDLE_MS)\n", s_idle_ms); }
-               g_rsx_idle_wait = 1; g_fifo_where = 1; cellGcm_fifo_kick_wait((unsigned)s_idle_ms); g_rsx_idle_wait = 0; g_fifo_where = 0; }
+        else { g_rsx_idle_wait = 1; g_fifo_where = 1; cellGcm_fifo_kick_wait((unsigned)s_idle_ms); g_rsx_idle_wait = 0; g_fifo_where = 0; }
         ULONGLONG now = GetTickCount64();
 #if defined(_WIN32)
         if (rsx_ok) rsx_d3d12_heartbeat();   /* self-rate-limited to one line per 10 s */

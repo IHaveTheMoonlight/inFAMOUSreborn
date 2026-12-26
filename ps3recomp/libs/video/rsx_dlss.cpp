@@ -12,6 +12,7 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,11 @@
 #include <map>
 #include <string>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 #ifdef PS3RECOMP_NGX
 #include "nvsdk_ngx.h"
@@ -36,8 +42,10 @@
 #endif
 #include "rsx_dlss.h"
 
+#ifdef _MSC_VER
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#endif
 
 namespace {
 
@@ -75,46 +83,51 @@ void cfg_load()
         const char* d0 = getenv("DLSS"); const char* f0 = getenv("FSR");
         if (u && *u && !(d0 && *d0) && !(f0 && *f0)) {
             const char* m = strchr(u, '_');
-            if (!_stricmp(u, "dlaa") || !_strnicmp(u, "dlss", 4)) { _putenv_s("DLSS", "1"); if (m) _putenv_s("DLSS_MODE", m + 1); }
-            else if (!_strnicmp(u, "fsr", 3)) { _putenv_s("FSR", "1"); if (m && _stricmp(m + 1, "native")) _putenv_s("FSR_MODE", m + 1); }
+            if (!_stricmp(u, "dlaa") || !_strnicmp(u, "dlss", 4)) {
+                _putenv_s("DLSS", "1"); d0 = "1";
+                if (m) _putenv_s("DLSS_MODE", m + 1);
+            } else if (!_strnicmp(u, "fsr", 3)) {
+                _putenv_s("FSR", "1"); f0 = "1";
+                if (m && _stricmp(m + 1, "native")) _putenv_s("FSR_MODE", m + 1);
+            }
         }
-    }
-    const char* e = getenv("DLSS");
-    if (e && *e && *e != '0' && _stricmp(e, "off") != 0) g.mode = 1;
-    if ((e = getenv("DLSS_JITTER")) && *e == '0') g.jitter = 0;
-    if ((e = getenv("DLSS_MV")) && *e == '0') g.mv = 0;
-    if ((e = getenv("DLSS_MVFIX")) && *e == '0') g.mvfix = 0;
-    if ((e = getenv("DLSS_DEBUG")) && _stricmp(e, "mv") == 0) g.debug_mv = 1;
-    if (e && _stricmp(e, "depth") == 0) g.debug_mv = 2;
-    if (e && _stricmp(e, "warp") == 0) g.debug_mv = 3;
-    if (e && _stricmp(e, "nowarp") == 0) g.debug_mv = 4;
-    if (e && _stricmp(e, "zcheck") == 0) g.debug_mv = 5;
-    if ((e = getenv("DLSS_MIPBIAS")) && *e) { g.mipbias = (float)atof(e); g.mipbias_set = 1; }
-    if ((e = getenv("DLSS_MODE")) && *e) {
-        if (!_stricmp(e, "quality")) g.up = 1;
-        else if (!_stricmp(e, "balanced")) g.up = 2;
-        else if (!_stricmp(e, "performance")) g.up = 3;
-        else if (!_stricmp(e, "ultra") || !_stricmp(e, "ultraperformance")) g.up = 4;
-    }
-    if ((e = getenv("DLSS_JSIGN")) && *e == '-') g.jsign = -1.0f;
-    if ((e = getenv("DLSS_PROBE")) && *e) g.probe = atoi(e) > 0 ? atoi(e) : 1;
-    if ((e = getenv("DLSS_PRESET")) && *e) {
-        const char c = (char)toupper((unsigned char)*e);
-        if (c >= 'A' && c <= 'O') g.preset = c - 'A' + 1;   /* A = 1 ... K = 11 (nvsdk_ngx_defs.h) */
-    }
-    e = getenv("FSR");
-    if (e && *e && *e != '0' && _stricmp(e, "off") != 0) {
-        g.mode = 1; g.backend = 1; g.up = 0;
-        if ((e = getenv("FSR_MODE")) && *e) {
+        const char* e = d0;
+        if (e && *e && *e != '0' && _stricmp(e, "off") != 0) g.mode = 1;
+        if ((e = getenv("DLSS_JITTER")) && *e == '0') g.jitter = 0;
+        if ((e = getenv("DLSS_MV")) && *e == '0') g.mv = 0;
+        if ((e = getenv("DLSS_MVFIX")) && *e == '0') g.mvfix = 0;
+        if ((e = getenv("DLSS_DEBUG")) && _stricmp(e, "mv") == 0) g.debug_mv = 1;
+        if (e && _stricmp(e, "depth") == 0) g.debug_mv = 2;
+        if (e && _stricmp(e, "warp") == 0) g.debug_mv = 3;
+        if (e && _stricmp(e, "nowarp") == 0) g.debug_mv = 4;
+        if (e && _stricmp(e, "zcheck") == 0) g.debug_mv = 5;
+        if ((e = getenv("DLSS_MIPBIAS")) && *e) { g.mipbias = (float)atof(e); g.mipbias_set = 1; }
+        if ((e = getenv("DLSS_MODE")) && *e) {
             if (!_stricmp(e, "quality")) g.up = 1;
             else if (!_stricmp(e, "balanced")) g.up = 2;
             else if (!_stricmp(e, "performance")) g.up = 3;
             else if (!_stricmp(e, "ultra") || !_stricmp(e, "ultraperformance")) g.up = 4;
         }
-        if ((e = getenv("FSR_SHARPNESS")) && *e) { g.fsr_sharp = (float)atof(e); if (g.fsr_sharp < 0) g.fsr_sharp = 0; if (g.fsr_sharp > 1) g.fsr_sharp = 1; }
-        if ((e = getenv("FSR_VERSION")) && *e) { strncpy(g.fsr_ver, e, sizeof g.fsr_ver - 1); }
+        if ((e = getenv("DLSS_JSIGN")) && *e == '-') g.jsign = -1.0f;
+        if ((e = getenv("DLSS_PROBE")) && *e) { const int pv = atoi(e); g.probe = pv > 0 ? pv : 1; }
+        if ((e = getenv("DLSS_PRESET")) && *e) {
+            const char c = (char)toupper((unsigned char)*e);
+            if (c >= 'A' && c <= 'O') g.preset = c - 'A' + 1;   /* A = 1 ... K = 11 (nvsdk_ngx_defs.h) */
+        }
+        e = f0;
+        if (e && *e && *e != '0' && _stricmp(e, "off") != 0) {
+            g.mode = 1; g.backend = 1; g.up = 0;
+            if ((e = getenv("FSR_MODE")) && *e) {
+                if (!_stricmp(e, "quality")) g.up = 1;
+                else if (!_stricmp(e, "balanced")) g.up = 2;
+                else if (!_stricmp(e, "performance")) g.up = 3;
+                else if (!_stricmp(e, "ultra") || !_stricmp(e, "ultraperformance")) g.up = 4;
+            }
+            if ((e = getenv("FSR_SHARPNESS")) && *e) { g.fsr_sharp = (float)atof(e); if (g.fsr_sharp < 0) g.fsr_sharp = 0; if (g.fsr_sharp > 1) g.fsr_sharp = 1; }
+            if ((e = getenv("FSR_VERSION")) && *e) { strncpy(g.fsr_ver, e, sizeof g.fsr_ver - 1); g.fsr_ver[sizeof g.fsr_ver - 1] = '\0'; }
+        }
+        if ((e = getenv("FSR_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) g.fg = 1;
     }
-    if ((e = getenv("FSR_FG")) && *e && *e != '0' && _stricmp(e, "off") != 0) g.fg = 1;
 }
 
 /* ---------------------------------------------------------------- NGX state */
@@ -175,7 +188,9 @@ int ffx_load()
     return ok;
 }
 #endif
+#if defined(PS3RECOMP_NGX) || defined(PS3RECOMP_FFX)
 uint32_t s_feat_w = 0, s_feat_h = 0;
+#endif
 uint32_t s_render_w = 0, s_render_h = 0;   /* the size the game renders at */
 uint32_t s_out_w = 0, s_out_h = 0;         /* the size DLSS writes (the backbuffer); larger when upscaling */
 uint32_t s_jphases = 16;                   /* jitter sequence length: 8 x (output / render)^2, at least 16 */
@@ -187,19 +202,45 @@ void fail(const char* what, long long code)
     s_failed = 1;
 }
 
-/* ---------------------------------------------------------------- jitter (Halton 2,3; s_jphases phases) */
+/* ---------------------------------------------------------------- jitter (Halton 2,3; s_jphases phases, precomputed) */
 float halton(int i, int b)
 {
     float f = 1.0f, r = 0.0f;
     while (i > 0) { f /= (float)b; r += f * (float)(i % b); i /= b; }
     return r;
 }
+float s_halton_px[64][2];
+float s_halton_ndc[64][2];
+int s_halton_ready = 0;
+uint32_t s_ndc_w = 0, s_ndc_h = 0;
 uint32_t s_rec_jidx = 0;                 /* presented frames handed off so far (record side) */
-void jitter_px(uint32_t k, float* jx, float* jy)
+void init_halton_px()
 {
-    const int i = (int)(k % s_jphases) + 1;
-    *jx = halton(i, 2) - 0.5f;
-    *jy = halton(i, 3) - 0.5f;
+    if (s_halton_ready) return;
+    for (int i = 0; i < 64; i++) {
+        s_halton_px[i][0] = halton(i + 1, 2) - 0.5f;
+        s_halton_px[i][1] = halton(i + 1, 3) - 0.5f;
+    }
+    s_halton_ready = 1;
+}
+void ensure_jitter_ndc()
+{
+    init_halton_px();
+    if (s_ndc_w == s_render_w && s_ndc_h == s_render_h) return;
+    const float fw = (float)s_render_w, fh = (float)s_render_h;
+    for (int i = 0; i < 64; i++) {
+        s_halton_ndc[i][0] = 2.0f * s_halton_px[i][0] / fw;
+        s_halton_ndc[i][1] = -2.0f * s_halton_px[i][1] / fh;
+    }
+    s_ndc_w = s_render_w;
+    s_ndc_h = s_render_h;
+}
+inline void jitter_px(uint32_t k, float* jx, float* jy)
+{
+    if (!s_halton_ready) init_halton_px();
+    const uint32_t idx = k % s_jphases;
+    *jx = s_halton_px[idx][0];
+    *jy = s_halton_px[idx][1];
 }
 
 /* ---------------------------------------------------------------- per-batch state (record -> exec) */
@@ -215,7 +256,31 @@ struct Batch {
 };
 Batch s_rec, s_exec;
 float s_prev_cam[16]; int s_prev_cam_valid = 0;
-std::map<uint32_t, uint32_t> s_zeta_votes;
+
+struct ZetaVotes {
+    struct Entry { uint32_t off, count; };
+    Entry inline_e[16] = {};
+    uint32_t inline_n = 0;
+    std::vector<Entry> overflow;
+    void add(uint32_t off) {
+        for (uint32_t i = 0; i < inline_n; i++)
+            if (inline_e[i].off == off) { inline_e[i].count++; return; }
+        if (inline_n < 16) { inline_e[inline_n++] = { off, 1u }; return; }
+        for (auto& e : overflow)
+            if (e.off == off) { e.count++; return; }
+        overflow.push_back({ off, 1u });
+    }
+    uint32_t best() const {
+        uint32_t bn = 0, bz = 0;
+        for (uint32_t i = 0; i < inline_n; i++)
+            if (inline_e[i].count > bn) { bn = inline_e[i].count; bz = inline_e[i].off; }
+        for (const auto& e : overflow)
+            if (e.count > bn) { bn = e.count; bz = e.off; }
+        return bz;
+    }
+    void clear() { inline_n = 0; if (!overflow.empty()) overflow.clear(); }
+};
+ZetaVotes s_zeta_votes;
 
 /* ---------------------------------------------------------------- camera (record side)
  * inFamous renders camera-relative. Its scene vertex programs compute
@@ -225,39 +290,158 @@ std::map<uint32_t, uint32_t> s_zeta_votes;
  * two frames is how far every STATIC object's c259 (its position relative to the camera) shifted: t_prev - t_cur.
  * Objects are matched across frames by program, material, vertex count and orientation (c256..c258); the shift
  * most of them agree on wins, so moving cars and people do not disturb it. */
-struct CamVote { uint32_t n; float m[16]; float zs, zo; };
-std::map<uint64_t, CamVote> s_cam_votes;
-struct ObjT { float t[3]; uint32_t n; };
-std::map<uint64_t, ObjT> s_obj_cur, s_obj_prev;
-int s_obj_prev_valid = 0;
-
-uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull)
+inline uint64_t mix64(uint64_t h)
 {
-    const unsigned char* b = (const unsigned char*)p;
-    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
-    return h;
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
 }
-inline int uses(const uint32_t* cu, int i) { return (cu[i >> 5] >> (i & 31)) & 1u; }
+inline uint64_t hash_cam64(const float* c263)
+{
+    uint64_t w[8];
+    memcpy(w, c263, 64);
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < 8; i++) h = (h ^ w[i]) * 1099511628211ULL;
+    return mix64(h);
+}
+inline uint64_t hash_obj60(const float* c256, uint32_t vs_hash, uint32_t fp_addr, uint32_t vcount)
+{
+    uint64_t w[6];
+    memcpy(w, c256, 48);
+    uint64_t h = 1469598103934665603ULL;
+    for (int i = 0; i < 6; i++) h = (h ^ w[i]) * 1099511628211ULL;
+    h = (h ^ ((uint64_t)vs_hash | ((uint64_t)fp_addr << 32))) * 1099511628211ULL;
+    h = (h ^ (uint64_t)vcount) * 1099511628211ULL;
+    return mix64(h);
+}
+
+struct CamSlot {
+    uint64_t h = 0;
+    uint32_t gen = 0, n = 0;
+    float raw[16] = {};
+    float zs = 0, zo = 0;
+};
+struct CamTable {
+    std::vector<CamSlot> slots;
+    size_t count = 0;
+    uint32_t gen = 1;
+    size_t last_idx = (size_t)-1;
+    void grow() {
+        const size_t ncap = slots.empty() ? 64u : slots.size() * 2u;
+        std::vector<CamSlot> ns(ncap);
+        const size_t mask = ncap - 1u;
+        for (const auto& s : slots) {
+            if (s.gen != gen) continue;
+            size_t i = (size_t)s.h & mask;
+            while (ns[i].gen == gen) i = (i + 1u) & mask;
+            ns[i] = s;
+        }
+        slots.swap(ns);
+        last_idx = (size_t)-1;
+    }
+    void add(const float* c263, float zs, float zo) {
+        if (last_idx != (size_t)-1 && slots[last_idx].gen == gen &&
+            memcmp(slots[last_idx].raw, c263, 64) == 0) {
+            slots[last_idx].n++;
+            return;
+        }
+        if ((count + 1u) * 2u > slots.size()) grow();
+        const uint64_t h = hash_cam64(c263);
+        const size_t mask = slots.size() - 1u;
+        size_t i = (size_t)h & mask;
+        for (;;) {
+            CamSlot& s = slots[i];
+            if (s.gen != gen) {
+                s.h = h; s.gen = gen; s.n = 1;
+                memcpy(s.raw, c263, 64);
+                s.zs = zs; s.zo = zo;
+                count++;
+                last_idx = i;
+                return;
+            }
+            if (s.h == h && memcmp(s.raw, c263, 64) == 0) {
+                s.n++;
+                last_idx = i;
+                return;
+            }
+            i = (i + 1u) & mask;
+        }
+    }
+    void clear() {
+        count = 0; last_idx = (size_t)-1;
+        if (++gen == 0) { gen = 1; for (auto& s : slots) s.gen = 0; }
+    }
+};
+CamTable s_cam_votes;
+
+struct ObjSlot {
+    uint64_t key = 0;
+    float t[3] = {};
+    uint32_t n = 0, gen = 0;
+};
+struct ObjTable {
+    std::vector<ObjSlot> slots;
+    size_t count = 0;
+    uint32_t gen = 1;
+    void grow() {
+        const size_t ncap = slots.empty() ? 512u : slots.size() * 2u;
+        std::vector<ObjSlot> ns(ncap);
+        const size_t mask = ncap - 1u;
+        for (const auto& s : slots) {
+            if (s.gen != gen) continue;
+            size_t i = (size_t)s.key & mask;
+            while (ns[i].gen == gen) i = (i + 1u) & mask;
+            ns[i] = s;
+        }
+        slots.swap(ns);
+    }
+    void add(uint64_t key, float x, float y, float z) {
+        if ((count + 1u) * 2u > slots.size()) grow();
+        const size_t mask = slots.size() - 1u;
+        size_t i = (size_t)key & mask;
+        for (;;) {
+            ObjSlot& s = slots[i];
+            if (s.gen != gen) {
+                s.key = key; s.t[0] = x; s.t[1] = y; s.t[2] = z; s.n = 1; s.gen = gen;
+                count++;
+                return;
+            }
+            if (s.key == key) { s.n++; return; }
+            i = (i + 1u) & mask;
+        }
+    }
+    const ObjSlot* find(uint64_t key) const {
+        if (slots.empty()) return nullptr;
+        const size_t mask = slots.size() - 1u;
+        size_t i = (size_t)key & mask;
+        for (;;) {
+            const ObjSlot& s = slots[i];
+            if (s.gen != gen) return nullptr;
+            if (s.key == key) return &s;
+            i = (i + 1u) & mask;
+        }
+    }
+    void swap(ObjTable& o) { slots.swap(o.slots); std::swap(count, o.count); std::swap(gen, o.gen); }
+    void clear() {
+        count = 0;
+        if (++gen == 0) { gen = 1; for (auto& s : slots) s.gen = 0; }
+    }
+};
+ObjTable s_obj_cur, s_obj_prev;
+std::vector<float> s_obj_dx, s_obj_dy, s_obj_dz;
+int s_obj_prev_valid = 0;
 
 void cam_note(const rsx_dlss_draw_info* di)
 {
     if (!di->cuse || !di->consts) return;
+    const uint32_t cu8 = di->cuse[8];
     const float* c = di->consts;
-    if (uses(di->cuse, 263) && uses(di->cuse, 264) && uses(di->cuse, 265) && uses(di->cuse, 266)) {
-        const uint64_t h = fnv(c + 263 * 4, 64);
-        CamVote& v = s_cam_votes[h];
-        if (!v.n) {   /* columns c263..c266 -> row-major rows; z lane through the draw's viewport epilogue */
-            for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) v.m[r * 4 + k] = c[(263 + k) * 4 + r];
-            v.zs = di->posscale[2]; v.zo = di->posoffset[2];
-        }
-        v.n++;
+    if ((cu8 & 0x00000780u) == 0x00000780u) {              /* c263..c266 */
+        s_cam_votes.add(c + 263 * 4, di->posscale[2], di->posoffset[2]);
     }
-    if (uses(di->cuse, 256) && uses(di->cuse, 257) && uses(di->cuse, 258) && uses(di->cuse, 259) && c[259 * 4 + 3] == 1.0f) {
-        uint64_t h = fnv(c + 256 * 4, 48);                 /* orientation/scale columns */
-        h = fnv(&di->vs_hash, 4, h); h = fnv(&di->fp_addr, 4, h); h = fnv(&di->vcount, 4, h);
-        ObjT& o = s_obj_cur[h];
-        if (!o.n) { o.t[0] = c[259 * 4 + 0]; o.t[1] = c[259 * 4 + 1]; o.t[2] = c[259 * 4 + 2]; }
-        o.n++;
+    if ((cu8 & 0x0000000Fu) == 0x0000000Fu && c[259 * 4 + 3] == 1.0f) {  /* c256..c259 */
+        const uint64_t h = hash_obj60(c + 256 * 4, di->vs_hash, di->fp_addr, di->vcount);
+        s_obj_cur.add(h, c[259 * 4 + 0], c[259 * 4 + 1], c[259 * 4 + 2]);
     }
 }
 
@@ -265,34 +449,81 @@ void cam_note(const rsx_dlss_draw_info* di)
 void cam_finish(Batch& b)
 {
     b.cam_valid = 0; b.delta_valid = 0;
-    const CamVote* best = nullptr; uint32_t total = 0;
-    for (const auto& kv : s_cam_votes) { total += kv.second.n; if (!best || kv.second.n > best->n) best = &kv.second; }
+    const CamSlot* best = nullptr; uint32_t total = 0;
+    const uint32_t cgen = s_cam_votes.gen;
+    for (const auto& s : s_cam_votes.slots) {
+        if (s.gen != cgen) continue;
+        total += s.n;
+        if (!best || s.n > best->n) best = &s;
+    }
     if (best && best->n >= 20 && best->n * 4 >= total) {
-        memcpy(b.cam, best->m, sizeof b.cam);
-        for (int k = 0; k < 4; k++) b.cam[8 + k] = best->zs * best->m[8 + k] + best->zo * best->m[12 + k];   /* GL z -> D3D z */
+        /* columns c263..c266 -> row-major rows; z lane through the draw's viewport epilogue */
+        for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) b.cam[r * 4 + k] = best->raw[k * 4 + r];
+        for (int k = 0; k < 4; k++) b.cam[8 + k] = best->zs * b.cam[8 + k] + best->zo * b.cam[12 + k];   /* GL z -> D3D z */
         b.cam_valid = 1;
     }
     if (s_obj_prev_valid) {
-        std::vector<std::array<float, 3>> d;
-        for (const auto& kv : s_obj_cur) {
-            if (kv.second.n != 1) continue;                    /* instanced copies are ambiguous */
-            auto it = s_obj_prev.find(kv.first);
-            if (it == s_obj_prev.end() || it->second.n != 1) continue;
-            d.push_back({ it->second.t[0] - kv.second.t[0], it->second.t[1] - kv.second.t[1], it->second.t[2] - kv.second.t[2] });
+        s_obj_dx.clear(); s_obj_dy.clear(); s_obj_dz.clear();
+        const uint32_t ogen = s_obj_cur.gen;
+        for (const auto& kv : s_obj_cur.slots) {
+            if (kv.gen != ogen || kv.n != 1) continue;         /* instanced copies are ambiguous */
+            const ObjSlot* it = s_obj_prev.find(kv.key);
+            if (!it || it->n != 1) continue;
+            s_obj_dx.push_back(it->t[0] - kv.t[0]);
+            s_obj_dy.push_back(it->t[1] - kv.t[1]);
+            s_obj_dz.push_back(it->t[2] - kv.t[2]);
         }
-        if (d.size() >= 8) {   /* the shift most matched objects agree on (within 0.5 cm) */
+        const size_t nd = s_obj_dx.size();
+        if (nd >= 8) {   /* the shift most matched objects agree on (within 0.5 cm) */
+            const float* __restrict px = s_obj_dx.data();
+            const float* __restrict py = s_obj_dy.data();
+            const float* __restrict pz = s_obj_dz.data();
+            const size_t step = nd > 400 ? nd / 400 : 1;
             size_t bi = 0, bn = 0;
-            for (size_t i = 0; i < d.size(); i += (d.size() > 400 ? d.size() / 400 : 1)) {
-                size_t n = 0;
-                for (const auto& e : d)
-                    if (fabsf(e[0] - d[i][0]) < 0.5f && fabsf(e[1] - d[i][1]) < 0.5f && fabsf(e[2] - d[i][2]) < 0.5f) n++;
+            for (size_t i = 0; i < nd; i += step) {
+                const float rx = px[i], ry = py[i], rz = pz[i];
+                size_t n = 0, j = 0;
+#if defined(__AVX2__)
+                const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+                const __m256 half = _mm256_set1_ps(0.5f);
+                const __m256 vrx = _mm256_set1_ps(rx), vry = _mm256_set1_ps(ry), vrz = _mm256_set1_ps(rz);
+                for (; j + 8 <= nd; j += 8) {
+                    const __m256 mx = _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(_mm256_loadu_ps(px + j), vrx), absm), half, _CMP_LT_OQ);
+                    const __m256 my = _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(_mm256_loadu_ps(py + j), vry), absm), half, _CMP_LT_OQ);
+                    const __m256 mz = _mm256_cmp_ps(_mm256_and_ps(_mm256_sub_ps(_mm256_loadu_ps(pz + j), vrz), absm), half, _CMP_LT_OQ);
+                    const int mask = _mm256_movemask_ps(_mm256_and_ps(_mm256_and_ps(mx, my), mz));
+#if defined(__GNUC__) || defined(__clang__)
+                    n += (size_t)__builtin_popcount((unsigned)mask);
+#else
+                    for (unsigned u = (unsigned)mask; u; u &= u - 1u) n++;
+#endif
+                }
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
+                const __m128 absm = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
+                const __m128 half = _mm_set1_ps(0.5f);
+                const __m128 vrx = _mm_set1_ps(rx), vry = _mm_set1_ps(ry), vrz = _mm_set1_ps(rz);
+                for (; j + 4 <= nd; j += 4) {
+                    const __m128 mx = _mm_cmplt_ps(_mm_and_ps(_mm_sub_ps(_mm_loadu_ps(px + j), vrx), absm), half);
+                    const __m128 my = _mm_cmplt_ps(_mm_and_ps(_mm_sub_ps(_mm_loadu_ps(py + j), vry), absm), half);
+                    const __m128 mz = _mm_cmplt_ps(_mm_and_ps(_mm_sub_ps(_mm_loadu_ps(pz + j), vrz), absm), half);
+                    const int mask = _mm_movemask_ps(_mm_and_ps(_mm_and_ps(mx, my), mz));
+#if defined(__GNUC__) || defined(__clang__)
+                    n += (size_t)__builtin_popcount((unsigned)mask);
+#else
+                    for (unsigned u = (unsigned)mask; u; u &= u - 1u) n++;
+#endif
+                }
+#endif
+                for (; j < nd; j++)
+                    if (fabsf(px[j] - rx) < 0.5f && fabsf(py[j] - ry) < 0.5f && fabsf(pz[j] - rz) < 0.5f) n++;
                 if (n > bn) { bn = n; bi = i; }
             }
-            if (bn >= 6 && bn * 3 >= d.size()) {
+            if (bn >= 6 && bn * 3 >= nd) {
                 double s[3] = {0, 0, 0}; size_t n = 0;
-                for (const auto& e : d)
-                    if (fabsf(e[0] - d[bi][0]) < 0.5f && fabsf(e[1] - d[bi][1]) < 0.5f && fabsf(e[2] - d[bi][2]) < 0.5f) {
-                        s[0] += e[0]; s[1] += e[1]; s[2] += e[2]; n++; }
+                const float rx = px[bi], ry = py[bi], rz = pz[bi];
+                for (size_t j = 0; j < nd; j++)
+                    if (fabsf(px[j] - rx) < 0.5f && fabsf(py[j] - ry) < 0.5f && fabsf(pz[j] - rz) < 0.5f) {
+                        s[0] += px[j]; s[1] += py[j]; s[2] += pz[j]; n++; }
                 for (int k = 0; k < 3; k++) b.delta[k] = (float)(s[k] / (double)n);
                 b.delta_valid = 1;
             }
@@ -300,7 +531,7 @@ void cam_finish(Batch& b)
             if (nlog < 12 || (nlog % 600) == 0)
                 fprintf(stderr, "[DLSS] camera: %s, moved %s (%.2f %.2f %.2f cm; %zu of %zu matched objects agree)%c",
                         b.cam_valid ? "found" : "NOT found", b.delta_valid ? "ok" : "UNKNOWN",
-                        b.delta[0], b.delta[1], b.delta[2], bn, d.size(), 10);
+                        b.delta[0], b.delta[1], b.delta[2], bn, nd, 10);
             nlog++;
         }
     }
@@ -310,7 +541,8 @@ void cam_finish(Batch& b)
 }
 
 /* ---------------------------------------------------------------- probe (one gameplay frame's constants) */
-struct ProbeDraw { rsx_dlss_draw_info di; int q; std::vector<std::pair<int, std::vector<float>>> c; };
+struct ProbeConst { int idx; float v[4]; };
+struct ProbeDraw { rsx_dlss_draw_info di; int q; std::vector<ProbeConst> c; };
 std::vector<ProbeDraw> s_pd;
 std::map<int, std::string> s_pvs;
 uint32_t s_pframe = 0xFFFFFFFFu; uint32_t s_pq = 0; int s_pstate = 0, s_pskip = 0;
@@ -327,7 +559,7 @@ void probe_write()
                 d.depth_test, d.depth_mask, d.color_target, d.mrt, d.blend, d.fp_addr, d.vcount,
                 d.posscale[0], d.posscale[1], d.posscale[2], d.posoffset[0], d.posoffset[1], d.posoffset[2]);
         for (const auto& c : p.c)
-            fprintf(f, " c%d=%.9g,%.9g,%.9g,%.9g\n", c.first, c.second[0], c.second[1], c.second[2], c.second[3]);
+            fprintf(f, " c%d=%.9g,%.9g,%.9g,%.9g\n", c.idx, c.v[0], c.v[1], c.v[2], c.v[3]);
     }
     fclose(f);
     for (const auto& v : s_pvs) {
@@ -349,10 +581,23 @@ void probe_draw(const rsx_dlss_draw_info* di, int q)
     if (s_pstate != 1 || s_pd.size() >= 60000) return;
     ProbeDraw p; p.di = *di; p.q = q;
     p.di.vs_src = nullptr; p.di.cuse = nullptr; p.di.consts = nullptr;
-    if (di->cuse && di->consts)
-        for (int i = 0; i < 512; i++)
-            if ((di->cuse[i >> 5] >> (i & 31)) & 1u)
-                p.c.push_back({ i, std::vector<float>(di->consts + i * 4, di->consts + i * 4 + 4) });
+    if (di->cuse && di->consts) {
+        for (int w = 0; w < 16; w++) {
+            uint32_t bits = di->cuse[w];
+            while (bits) {
+#if defined(__GNUC__) || defined(__clang__)
+                const int b = __builtin_ctz(bits);
+                bits &= bits - 1u;
+#else
+                int b = 0; while (!(bits & (1u << b))) b++;
+                bits &= ~(1u << b);
+#endif
+                const int i = (w << 5) + b;
+                const float* fv = di->consts + i * 4;
+                p.c.push_back({ i, { fv[0], fv[1], fv[2], fv[3] } });
+            }
+        }
+    }
     s_pd.push_back(std::move(p));
     if (di->vs_src && di->vs_idx >= 0 && !s_pvs.count(di->vs_idx)) s_pvs[di->vs_idx] = di->vs_src;
 }
@@ -367,6 +612,7 @@ ID3D12Resource* s_prev = nullptr;          /* DLSS_DEBUG=warp/nowarp only: last 
 D3D12_RESOURCE_STATES s_prev_st, s_pdz_st;
 float s_prev_jx = 0.0f, s_prev_jy = 0.0f;
 ID3D12Resource* s_zcopy = nullptr;       /* the scene depth, copied right after the last scene draw */
+ID3D12Resource* s_srv_for = nullptr;     /* depth SRV currently written to descriptor slot 0 */
 D3D12_RESOURCE_STATES s_zcopy_st;
 uint32_t s_zc_w = 0, s_zc_h = 0;
 int s_zsnap = 0;                          /* scene depth taken since the last DLAA frame */
@@ -641,30 +887,47 @@ void uav_barrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* r)
     cl->ResourceBarrier(1, &b);
 }
 
-/* 4x4 inverse (row-major, general) */
+/* 4x4 inverse (row-major, general; 2x2 sub-determinant factorization) */
 int invert4(const float* m, float* o)
 {
-    float inv[16];
-    inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
-    inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
-    inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
-    inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
-    inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
-    inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
-    inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
-    inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
-    inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
-    inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
-    inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
-    inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
-    inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
-    inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
-    inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
-    inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
-    double det = (double)m[0]*inv[0] + (double)m[1]*inv[4] + (double)m[2]*inv[8] + (double)m[3]*inv[12];
+    const float s0 = m[0]*m[5]  - m[4]*m[1];
+    const float s1 = m[0]*m[6]  - m[4]*m[2];
+    const float s2 = m[0]*m[7]  - m[4]*m[3];
+    const float s3 = m[1]*m[6]  - m[5]*m[2];
+    const float s4 = m[1]*m[7]  - m[5]*m[3];
+    const float s5 = m[2]*m[7]  - m[6]*m[3];
+
+    const float c5 = m[10]*m[15] - m[14]*m[11];
+    const float c4 = m[9]*m[15]  - m[13]*m[11];
+    const float c3 = m[9]*m[14]  - m[13]*m[10];
+    const float c2 = m[8]*m[15]  - m[12]*m[11];
+    const float c1 = m[8]*m[14]  - m[12]*m[10];
+    const float c0 = m[8]*m[13]  - m[12]*m[9];
+
+    const double det = (double)s0*c5 - (double)s1*c4 + (double)s2*c3
+                     + (double)s3*c2 - (double)s4*c1 + (double)s5*c0;
     if (!(fabs(det) > 1e-30)) return 0;
     const float id = (float)(1.0 / det);
-    for (int i = 0; i < 16; i++) o[i] = inv[i] * id;
+
+    o[0]  = ( m[5]*c5  - m[6]*c4  + m[7]*c3)  * id;
+    o[1]  = (-m[1]*c5  + m[2]*c4  - m[3]*c3)  * id;
+    o[2]  = ( m[13]*s5 - m[14]*s4 + m[15]*s3) * id;
+    o[3]  = (-m[9]*s5  + m[10]*s4 - m[11]*s3) * id;
+
+    o[4]  = (-m[4]*c5  + m[6]*c2  - m[7]*c1)  * id;
+    o[5]  = ( m[0]*c5  - m[2]*c2  + m[3]*c1)  * id;
+    o[6]  = (-m[12]*s5 + m[14]*s2 - m[15]*s1) * id;
+    o[7]  = ( m[8]*s5  - m[10]*s2 + m[11]*s1) * id;
+
+    o[8]  = ( m[4]*c4  - m[5]*c2  + m[7]*c0)  * id;
+    o[9]  = (-m[0]*c4  + m[1]*c2  - m[3]*c0)  * id;
+    o[10] = ( m[12]*s4 - m[13]*s2 + m[15]*s0) * id;
+    o[11] = (-m[8]*s4  + m[9]*s2  - m[11]*s0) * id;
+
+    o[12] = (-m[4]*c3  + m[5]*c1  - m[6]*c0)  * id;
+    o[13] = ( m[0]*c3  - m[1]*c1  + m[2]*c0)  * id;
+    o[14] = (-m[12]*s3 + m[13]*s1 - m[14]*s0) * id;
+    o[15] = ( m[8]*s3  - m[9]*s1  + m[10]*s0) * id;
     return 1;
 }
 
@@ -772,6 +1035,7 @@ int create_feature(ID3D12GraphicsCommandList* cl)
     return 0;
 }
 
+#ifdef PS3RECOMP_FFX
 /* FSR also wants the camera's near / far planes and vertical field of view. The camera matrix (camera-relative world
  * -> D3D clip, row-major) is projection x rotation: its w row is the unit view direction (times w's scale), its z row
  * a * w-direction + b, its y row the vertical focal length. depth = (a d + b) / (lw d) -> 0 at near, 1 at far. */
@@ -787,6 +1051,7 @@ void cam_planes(const float* m, float* nearp, float* farp, float* fov)
     }
     *fov = 2.0f * atanf(lw / ly);
 }
+#endif
 
 } // namespace
 
@@ -809,6 +1074,7 @@ void rsx_dlss_device_init(ID3D12Device* dev, uint32_t render_w, uint32_t render_
         if (!g.mipbias_set) g.mipbias = log2f(ratio) - 1.0f;
         const float ph = 8.0f / (ratio * ratio);
         s_jphases = ph > 64.0f ? 64u : ph < 16.0f ? 16u : (uint32_t)ceilf(ph);
+        if (s_render_w && s_render_h) ensure_jitter_ndc();
     }
     if (g.probe) { s_pskip = g.probe; fprintf(stderr, "[DLSS] probe armed: frame after %d gameplay frames%c", g.probe, 10); }
     if (!g.mode || !dev || s_ngx_ok || s_ffx_ok || s_failed) return;
@@ -874,20 +1140,19 @@ float rsx_dlss_mip_bias(void) { cfg_load(); return (g.mode && !s_failed) ? g.mip
 int rsx_dlss_draw_qualifies(int depth_test, uint32_t zeta_off, uint32_t zw, uint32_t zh, uint32_t rt_off,
                             uint32_t rt_w, uint32_t rt_h, uint32_t vp_w, uint32_t vp_h, uint32_t guest_w, uint32_t guest_h)
 {
-    if (!depth_test || !zeta_off) return 0;
-    if (zw != guest_w || zh != guest_h) return 0;                         /* the full-size scene depth only */
-    if (!rt_off) return 0;                  /* inFamous draws its scene off-screen; display-buffer draws are the HUD */
-    if (rt_w != guest_w || rt_h != guest_h) return 0;                      /* no reduced-size passes */
-    if (vp_w && vp_h && (vp_w != guest_w || vp_h != guest_h)) return 0;   /* no sub-viewport passes */
+    if (!depth_test || !zeta_off || !rt_off) return 0;                    /* off-screen scene with depth only */
+    if (((zw ^ guest_w) | (zh ^ guest_h) | (rt_w ^ guest_w) | (rt_h ^ guest_h)) != 0) return 0;
+    if (vp_w && vp_h && ((vp_w ^ guest_w) | (vp_h ^ guest_h)) != 0) return 0;   /* no sub-viewport passes */
     return 1;
 }
 
 void rsx_dlss_jitter_ndc(float* dx, float* dy)
 {
     if (!rsx_dlss_active() || !g.jitter || !s_render_w || !s_render_h) return;
-    float jx, jy; jitter_px(s_rec_jidx, &jx, &jy);
-    *dx += 2.0f * jx / (float)s_render_w;      /* geometry moves +jx px right ...  */
-    *dy -= 2.0f * jy / (float)s_render_h;      /* ... and +jy px down (NDC y is up) */
+    if (s_ndc_w != s_render_w || s_ndc_h != s_render_h) ensure_jitter_ndc();
+    const uint32_t idx = s_rec_jidx % s_jphases;
+    *dx += s_halton_ndc[idx][0];              /* geometry moves +jx px right ...  */
+    *dy += s_halton_ndc[idx][1];              /* ... and +jy px down (NDC y is up) */
 }
 
 void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
@@ -905,7 +1170,7 @@ void rsx_dlss_note_draw(const rsx_dlss_draw_info* di, int qualifies)
     s_rec.qualifying++;
     s_rec.last_q = di->rec_index;
     s_rec.composite = 0xFFFFFFFFu;   /* the scene went on after a candidate */
-    s_zeta_votes[di->zeta_off]++;
+    s_zeta_votes.add(di->zeta_off);
     if (rsx_dlss_active() && g.mv) cam_note(di);
 }
 
@@ -917,9 +1182,7 @@ void rsx_dlss_handoff(int present)
     if (!rsx_dlss_hooks_on()) return;   /* v243K: nothing was recorded */
     if (present && rsx_dlss_active() && g.mv) cam_finish(s_rec);
     s_exec = s_rec;
-    uint32_t best = 0, bz = 0;
-    for (const auto& v : s_zeta_votes) if (v.second > best) { best = v.second; bz = v.first; }
-    s_exec.zeta = bz;
+    s_exec.zeta = s_zeta_votes.best();
     if (rsx_dlss_active() && g.jitter) jitter_px(s_rec_jidx, &s_exec.jx, &s_exec.jy);
     else s_exec.jx = s_exec.jy = 0.0f;
     s_rec.last_q = 0xFFFFFFFFu;          /* record indices restart with the next batch */
@@ -981,6 +1244,7 @@ void rsx_dlss_capture_depth(ID3D12GraphicsCommandList* cl, ID3D12Resource* z, ui
     const D3D12_RESOURCE_DESC d = z->GetDesc();
     if (!s_zcopy || s_zc_w != (uint32_t)d.Width || s_zc_h != d.Height) {
         release(s_zcopy);
+        s_srv_for = nullptr;
         s_zcopy = make_tex(DXGI_FORMAT_R24G8_TYPELESS, (uint32_t)d.Width, d.Height, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                            D3D12_RESOURCE_STATE_DEPTH_WRITE);
         if (!s_zcopy) { fail("depth snapshot buffer", 0); return; }
@@ -1089,7 +1353,6 @@ int dlss_frame(ID3D12GraphicsCommandList* cl, ID3D12Resource* bb)
     barrier(cl, s_mv, s_mv_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     barrier(cl, s_dz, s_dz_st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {   /* the previous frame's command list may still read this descriptor: rewrite it only for a new surface */
-        static ID3D12Resource* s_srv_for = nullptr;
         if (s_srv_for != zs) {
             D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
             sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;

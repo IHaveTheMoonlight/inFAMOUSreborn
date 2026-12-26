@@ -104,21 +104,98 @@ ROTQBYI_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_(?:rotqbyi|shlqbyi|rotqmbyi
 SELB_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_selb\(r(\d+),\s*r(\d+),\s*r(\d+)\);\s*$')
 ANDC_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_andc\(r(\d+),\s*r(\d+)\);\s*$')
 
-# Constant splat patterns for spu_shufb(a, a, c)
+# Constant splat patterns for spu_shufb(a, b, c)
 SPLAT_FN = {
     0x00010203: 'spu__v_splat_w0',
     0x04050607: 'spu__v_splat_w1',
     0x08090A0B: 'spu__v_splat_w2',
     0x0C0D0E0F: 'spu__v_splat_w3',
 }
-# Local reg-form constant/shufb matchers
+SPLAT_B_FN = {
+    0x10111213: 'spu__v_splat_w0',
+    0x14151617: 'spu__v_splat_w1',
+    0x18191A1B: 'spu__v_splat_w2',
+    0x1C1D1E1F: 'spu__v_splat_w3',
+}
+# Local reg-form constant/shufb/peephole matchers
 ILA_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ila\((0x[0-9A-Fa-f]+|\d+)\);\s*$')
 IL_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_il\((-?(?:0x[0-9A-Fa-f]+|\d+))\);\s*$')
 ILHU_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ilhu\((0x[0-9A-Fa-f]+|\d+)\);\s*$')
+SPLAT_U32_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_splat_u32\((0x[0-9A-Fa-f]+|\d+)\);\s*$')
+FSMBI_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_fsmbi\((0x[0-9A-Fa-f]+|\d+)\);\s*$')
 IOHL_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_iohl\(r(\d+),\s*(0x[0-9A-Fa-f]+|\d+)\);\s*$')
-ORI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ori\(r(\d+),\s*0\);\s*$')
+ORI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ori\(r(\d+),\s*0(?:x0+)?\);\s*$')
+XORI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_xori\(r(\d+),\s*0(?:x0+)?\);\s*$')
+AI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ai\(r(\d+),\s*0(?:x0+)?\);\s*$')
+ANDIM1_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_andi\(r(\d+),\s*(?:-1|0x[Ff]{8})\);\s*$')
+ANDI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_andi\(r(\d+),\s*0(?:x0+)?\);\s*$')
+ORIM1_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ori\(r(\d+),\s*(?:-1|0x[Ff]{8})\);\s*$')
+SHL_ROT_IMM_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_(shli|roti|rotmi|rotmai)\(r(\d+),\s*(-?(?:0x[0-9A-Fa-f]+|\d+))\);\s*$')
+COPY_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*r(\d+);\s*$')
+BIN_ALG_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_(or|and|xor|a|sf|andc|orc|nand|nor|eqv|ceq)\(r(\d+),\s*r(\d+)\);\s*$')
 SHUFB_SAME_LOCAL_RE = re.compile(r'\bspu_shufb\((r\d+),\s*\1,\s*r(\d+)\)')
+SHUFB_ANY_LOCAL_RE = re.compile(r'\bspu_shufb\((r\d+),\s*(r\d+),\s*(r\d+)\)')
 ASSIGN_LOCAL_RE = re.compile(r'\br(\d+)\s*=(?!=)')
+
+# Strict whitelist of side-effect-free pure GPR helpers eligible for dead-store elimination
+PURE_DSE_FUNCS = frozenset((
+    'spu_il', 'spu_ila', 'spu_ilhu', 'spu_ilh', 'spu_fsmbi', 'spu_fsm',
+    'spu_splat_u32', 'spu_make_preferred_u32', 'spu_iohl', 'spu_pref_u32',
+    'spu_a', 'spu_sf', 'spu_ah', 'spu_sfh', 'spu_ai', 'spu_sfi', 'spu_ahi', 'spu_sfhi',
+    'spu_addx', 'spu_sfx', 'spu_cg', 'spu_bg',
+    'spu_and', 'spu_or', 'spu_xor', 'spu_andc', 'spu_orc', 'spu_nor', 'spu_nand', 'spu_eqv',
+    'spu_selb', 'spu_andi', 'spu_ori', 'spu_xori', 'spu_andhi', 'spu_orhi', 'spu_xorhi',
+    'spu_andbi', 'spu_orbi', 'spu_xorbi',
+    'spu_ceq', 'spu_ceqh', 'spu_ceqb', 'spu_cgt', 'spu_clgt', 'spu_clgth',
+    'spu_ceqi', 'spu_ceqhi', 'spu_ceqbi', 'spu_cgti', 'spu_cgthi', 'spu_cgtbi',
+    'spu_clgti', 'spu_clgthi', 'spu_clgtbi',
+    'spu_shl', 'spu_shli', 'spu_shlhi', 'spu_rot', 'spu_roti', 'spu_rotm', 'spu_rotmi',
+    'spu_rotma', 'spu_rotmai', 'spu_rothmi', 'spu_rotmhi', 'spu_rotmahi',
+    'spu_rotqbyi', 'spu_shlqbyi', 'spu_rotqmbyi', 'spu_rotqbi', 'spu_shlqbi', 'spu_rotqmbi',
+    'spu_rotqbii', 'spu_shlqbii', 'spu_rotqmbii',
+    'spu_xsbh', 'spu_xshw', 'spu_shufb', 'spu_mpy', 'spu_mpyu', 'spu_mpyh', 'spu_mpyhh',
+    'spu_mpys', 'spu_mpya', 'spu_mpyi', 'spu_mpyui',
+    'spu_clz', 'spu_cntb', 'spu_absdb', 'spu_avgb', 'spu_sumb',
+    'spu_cbd', 'spu_chd', 'spu_cwd', 'spu_cdd', 'spu_cbx', 'spu_chx', 'spu_cwx', 'spu_cdx',
+    'spu__v_shufb_same', 'spu__v_splat_w0', 'spu__v_splat_w1', 'spu__v_splat_w2', 'spu__v_splat_w3',
+))
+PURE_DSE_STMT_RE = re.compile(r'^\s*ctx->gpr\[(\d+)\]\s*=\s*([^;]+);\s*$')
+CALL_IDENT_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+
+
+def _is_finite_u32(val):
+    return (val & 0x7F800000) != 0x7F800000
+
+
+def _classify_shufb_const(cv):
+    bs = ((cv >> 24) & 0xFF, (cv >> 16) & 0xFF, (cv >> 8) & 0xFF, cv & 0xFF)
+    if all((b & 0xC0) == 0x80 for b in bs):
+        return ('const', 'spu_il(0)')
+    if all((b & 0xE0) == 0xC0 for b in bs):
+        return ('const', 'spu_il(-1)')
+    if all((b & 0xE0) == 0xE0 for b in bs):
+        return ('const', 'spu_il(-2139062144)')
+    if all(b <= 0x0F or b >= 0x80 for b in bs):
+        return ('a', None)
+    if all((0x10 <= b <= 0x1F) or b >= 0x80 for b in bs):
+        return ('b', None)
+    return (None, None)
+
+
+def is_dse_safe_pure_stmt(s):
+    """Return destination GPR index iff `s` is a single side-effect-free GPR assignment."""
+    m = PURE_DSE_STMT_RE.match(s)
+    if not m or s.count(';') != 1:
+        return None
+    rhs = m.group(2).strip()
+    if '=' in rhs or '++' in rhs or '--' in rhs or 'spu_ls_' in rhs:
+        return None
+    if 'ctx' in GPR_RE.sub('', rhs):
+        return None
+    for cm in CALL_IDENT_RE.finditer(rhs):
+        if cm.group(1) not in PURE_DSE_FUNCS:
+            return None
+    return int(m.group(1))
 
 
 def split_if(s):
@@ -192,18 +269,34 @@ def optimize_shufb_lines(lines, stats):
             out.append(ln)
             continue
 
-        # Rewrite spu_shufb(rA, rA, rC) using current consts BEFORE updating destination reg
+        # Rewrite spu_shufb(rA, rB, rC) using current uniform consts BEFORE updating destination reg
         if 'spu_shufb(' in ln:
             def _rep(m):
-                ra = m.group(1)
-                rc = int(m.group(2))
+                ra, rb, rc_s = m.group(1), m.group(2), m.group(3)
+                rc = int(rc_s[1:])
                 cv = consts.get(rc)
-                if cv in SPLAT_FN:
-                    stats['shufb_splat'] += 1
-                    return '%s(%s)' % (SPLAT_FN[cv], ra)
-                stats['shufb_same'] += 1
-                return 'spu__v_shufb_same(%s, r%d)' % (ra, rc)
-            ln = SHUFB_SAME_LOCAL_RE.sub(_rep, ln)
+                if cv is not None:
+                    if cv in SPLAT_FN:
+                        stats['shufb_splat'] += 1
+                        return '%s(%s)' % (SPLAT_FN[cv], ra)
+                    if cv in SPLAT_B_FN:
+                        stats['shufb_splat'] += 1
+                        return '%s(%s)' % (SPLAT_B_FN[cv], rb)
+                    kind, expr = _classify_shufb_const(cv)
+                    if kind == 'const':
+                        stats['shufb_const'] += 1
+                        return expr
+                    if kind == 'a':
+                        stats['shufb_same'] += 1
+                        return 'spu__v_shufb_same(%s, %s)' % (ra, rc_s)
+                    if kind == 'b':
+                        stats['shufb_same'] += 1
+                        return 'spu__v_shufb_same(%s, %s)' % (rb, rc_s)
+                if ra == rb:
+                    stats['shufb_same'] += 1
+                    return 'spu__v_shufb_same(%s, %s)' % (ra, rc_s)
+                return m.group(0)
+            ln = SHUFB_ANY_LOCAL_RE.sub(_rep, ln)
 
         # Tighten spu_*_k(..., mask) using tracked finite float registers
         if '_k(' in ln:
@@ -244,7 +337,32 @@ def optimize_shufb_lines(lines, stats):
                 out.append(ln)
                 continue
 
-        # Update tracked splat constants & finite-float set
+        # Fast pre-filter (Wave 40A): skip spu_* regex cascade on plain copy/non-spu lines
+        if 'spu_' not in ln:
+            m = COPY_LOCAL_RE.match(ln) if '=' in ln else None
+            if m:
+                dst, src = int(m.group(1)), int(m.group(2))
+                if dst == src:
+                    stats['peephole_noop'] += 1
+                    continue
+                if src in consts:
+                    consts[dst] = consts[src]
+                else:
+                    consts.pop(dst, None)
+                if src in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append(ln)
+                continue
+            for dm in ASSIGN_LOCAL_RE.finditer(ln):
+                dreg = int(dm.group(1))
+                consts.pop(dreg, None)
+                finite.discard(dreg)
+            out.append(ln)
+            continue
+
+        # Update tracked splat constants, algebraic peepholes, & finite-float set
         m = ILA_LOCAL_RE.match(ln)
         if m:
             dreg = int(m.group(1))
@@ -258,7 +376,18 @@ def optimize_shufb_lines(lines, stats):
             dreg = int(m.group(1))
             val = int(m.group(2), 0) & 0xFFFFFFFF
             consts[dreg] = val
-            if (val & 0x7F800000) != 0x7F800000:
+            if _is_finite_u32(val):
+                finite.add(dreg)
+            else:
+                finite.discard(dreg)
+            out.append(ln)
+            continue
+        m = SPLAT_U32_LOCAL_RE.match(ln)
+        if m:
+            dreg = int(m.group(1))
+            val = int(m.group(2), 0) & 0xFFFFFFFF
+            consts[dreg] = val
+            if _is_finite_u32(val):
                 finite.add(dreg)
             else:
                 finite.discard(dreg)
@@ -269,7 +398,7 @@ def optimize_shufb_lines(lines, stats):
             dreg = int(m.group(1))
             val = (int(m.group(2), 0) & 0xFFFF) << 16
             consts[dreg] = val
-            if (val & 0x7F800000) != 0x7F800000:
+            if _is_finite_u32(val):
                 finite.add(dreg)
             else:
                 finite.discard(dreg)
@@ -278,10 +407,26 @@ def optimize_shufb_lines(lines, stats):
         m = IOHL_LOCAL_RE.match(ln)
         if m:
             dst, src, imm = int(m.group(1)), int(m.group(2)), int(m.group(3), 0) & 0xFFFF
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            if imm == 0:
+                stats['peepholes'] += 1
+                if dst == src:
+                    stats['peephole_noop'] += 1
+                    continue
+                if src in consts:
+                    consts[dst] = consts[src]
+                else:
+                    consts.pop(dst, None)
+                if src in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append('%sr%d = r%d;' % (ind, dst, src))
+                continue
             if src in consts:
                 val = consts[src] | imm
                 consts[dst] = val
-                if (val & 0x7F800000) != 0x7F800000:
+                if _is_finite_u32(val):
                     finite.add(dst)
                 else:
                     finite.discard(dst)
@@ -290,7 +435,121 @@ def optimize_shufb_lines(lines, stats):
                 finite.discard(dst)
             out.append(ln)
             continue
-        m = ORI0_LOCAL_RE.match(ln)
+        m = ANDI0_LOCAL_RE.match(ln)
+        if m:
+            dreg = int(m.group(1))
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            stats['peepholes'] += 1
+            consts[dreg] = 0
+            finite.add(dreg)
+            out.append('%sr%d = spu_il(0);' % (ind, dreg))
+            continue
+        m = ORIM1_LOCAL_RE.match(ln)
+        if m:
+            dreg = int(m.group(1))
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            stats['peepholes'] += 1
+            consts[dreg] = 0xFFFFFFFF
+            finite.discard(dreg)
+            out.append('%sr%d = spu_il(-1);' % (ind, dreg))
+            continue
+        m = SHL_ROT_IMM_LOCAL_RE.match(ln)
+        if m:
+            dst, op, src, imm = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4), 0)
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            if op == 'roti':
+                sh = imm & 31
+            elif op == 'shli':
+                sh = imm & 0x3F
+            else:
+                sh = (0 - imm) & 0x3F
+            if sh == 0:
+                stats['peepholes'] += 1
+                if dst == src:
+                    stats['peephole_noop'] += 1
+                    continue
+                if src in consts:
+                    consts[dst] = consts[src]
+                else:
+                    consts.pop(dst, None)
+                if src in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append('%sr%d = r%d;' % (ind, dst, src))
+                continue
+            if op in ('shli', 'rotmi') and sh >= 32:
+                stats['peepholes'] += 1
+                consts[dst] = 0
+                finite.add(dst)
+                out.append('%sr%d = spu_il(0);' % (ind, dst))
+                continue
+            consts.pop(dst, None)
+            finite.discard(dst)
+            out.append(ln)
+            continue
+        m = (ORI0_LOCAL_RE.match(ln) or XORI0_LOCAL_RE.match(ln)
+             or AI0_LOCAL_RE.match(ln) or ANDIM1_LOCAL_RE.match(ln))
+        if m:
+            dst, src = int(m.group(1)), int(m.group(2))
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            stats['peepholes'] += 1
+            if dst == src:
+                stats['peephole_noop'] += 1
+                continue
+            if src in consts:
+                consts[dst] = consts[src]
+            else:
+                consts.pop(dst, None)
+            if src in finite:
+                finite.add(dst)
+            else:
+                finite.discard(dst)
+            out.append('%sr%d = r%d;' % (ind, dst, src))
+            continue
+        m = COPY_LOCAL_RE.match(ln)
+        if m:
+            dst, src = int(m.group(1)), int(m.group(2))
+            if dst == src:
+                stats['peephole_noop'] += 1
+                continue
+            if src in consts:
+                consts[dst] = consts[src]
+            else:
+                consts.pop(dst, None)
+            if src in finite:
+                finite.add(dst)
+            else:
+                finite.discard(dst)
+            out.append(ln)
+            continue
+        m = FSMBI_LOCAL_RE.match(ln)
+        if m:
+            dreg = int(m.group(1))
+            fval = int(m.group(2), 0) & 0xFFFF
+            if fval == 0:
+                consts[dreg] = 0
+                finite.add(dreg)
+                out.append(ln)
+            elif fval == 0xFFFF:
+                ind = ln[:len(ln) - len(ln.lstrip())]
+                consts[dreg] = 0xFFFFFFFF
+                finite.discard(dreg)
+                stats['peepholes'] += 1
+                out.append('%sr%d = spu_il(-1);' % (ind, dreg))
+            else:
+                consts.pop(dreg, None)
+                finite.discard(dreg)
+                out.append(ln)
+            continue
+        m = FINITE_DEF_RE.match(ln)
+        if m:
+            dreg = int(m.group(1))
+            consts.pop(dreg, None)
+            finite.add(dreg)
+            out.append(ln)
+            continue
+        m = SPLAT_W_LOCAL_RE.match(ln)
         if m:
             dst, src = int(m.group(1)), int(m.group(2))
             if src in consts:
@@ -303,34 +562,75 @@ def optimize_shufb_lines(lines, stats):
                 finite.discard(dst)
             out.append(ln)
             continue
-        m = FSMBI0_LOCAL_RE.match(ln)
-        if m:
-            dreg = int(m.group(1))
-            consts[dreg] = 0
-            finite.add(dreg)
-            out.append(ln)
-            continue
-        m = FINITE_DEF_RE.match(ln)
-        if m:
-            dreg = int(m.group(1))
-            consts.pop(dreg, None)
-            finite.add(dreg)
-            out.append(ln)
-            continue
-        m = SPLAT_W_LOCAL_RE.match(ln)
-        if m:
-            dst, src = int(m.group(1)), int(m.group(2))
-            consts.pop(dst, None)
-            if src in finite:
-                finite.add(dst)
-            else:
-                finite.discard(dst)
-            out.append(ln)
-            continue
         m = ROTQBYI_LOCAL_RE.match(ln)
         if m:
             dst, src, imm = int(m.group(1)), int(m.group(2)), int(m.group(3), 0)
-            consts.pop(dst, None)
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            if 'spu_rotqbyi(' in ln and (imm & 15) == 0:
+                stats['peepholes'] += 1
+                if dst == src:
+                    stats['peephole_noop'] += 1
+                    continue
+                if src in consts:
+                    consts[dst] = consts[src]
+                else:
+                    consts.pop(dst, None)
+                if src in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append('%sr%d = r%d;' % (ind, dst, src))
+                continue
+            if 'spu_shlqbyi(' in ln:
+                sh = imm & 0x1F
+                if sh == 0:
+                    stats['peepholes'] += 1
+                    if dst == src:
+                        stats['peephole_noop'] += 1
+                        continue
+                    if src in consts:
+                        consts[dst] = consts[src]
+                    else:
+                        consts.pop(dst, None)
+                    if src in finite:
+                        finite.add(dst)
+                    else:
+                        finite.discard(dst)
+                    out.append('%sr%d = r%d;' % (ind, dst, src))
+                    continue
+                if sh >= 16:
+                    stats['peepholes'] += 1
+                    consts[dst] = 0
+                    finite.add(dst)
+                    out.append('%sr%d = spu_il(0);' % (ind, dst))
+                    continue
+            if 'spu_rotqmbyi(' in ln:
+                sh = (0 - imm) & 0x1F
+                if sh == 0:
+                    stats['peepholes'] += 1
+                    if dst == src:
+                        stats['peephole_noop'] += 1
+                        continue
+                    if src in consts:
+                        consts[dst] = consts[src]
+                    else:
+                        consts.pop(dst, None)
+                    if src in finite:
+                        finite.add(dst)
+                    else:
+                        finite.discard(dst)
+                    out.append('%sr%d = r%d;' % (ind, dst, src))
+                    continue
+                if sh >= 16:
+                    stats['peepholes'] += 1
+                    consts[dst] = 0
+                    finite.add(dst)
+                    out.append('%sr%d = spu_il(0);' % (ind, dst))
+                    continue
+            if 'spu_rotqbyi(' in ln and (imm & 3) == 0 and src in consts:
+                consts[dst] = consts[src]
+            else:
+                consts.pop(dst, None)
             if (imm & 3) == 0 and src in finite:
                 finite.add(dst)
             else:
@@ -339,7 +639,25 @@ def optimize_shufb_lines(lines, stats):
             continue
         m = SELB_LOCAL_RE.match(ln)
         if m:
-            dst, a, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            dst, a, b, c = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            cc = consts.get(c)
+            pick = a if (a == b or cc == 0) else (b if cc == 0xFFFFFFFF else None)
+            if pick is not None:
+                stats['peepholes'] += 1
+                if dst == pick:
+                    stats['peephole_noop'] += 1
+                    continue
+                if pick in consts:
+                    consts[dst] = consts[pick]
+                else:
+                    consts.pop(dst, None)
+                if pick in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append('%sr%d = r%d;' % (ind, dst, pick))
+                continue
             consts.pop(dst, None)
             if a in finite and b in finite:
                 finite.add(dst)
@@ -347,11 +665,103 @@ def optimize_shufb_lines(lines, stats):
                 finite.discard(dst)
             out.append(ln)
             continue
-        m = ANDC_LOCAL_RE.match(ln)
+        m = BIN_ALG_LOCAL_RE.match(ln)
         if m:
-            dst, a, b = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            dst, op, a, b = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4))
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            ca, cb = consts.get(a), consts.get(b)
+            folded_const = None
+            folded_reg = None
+            if op == 'and':
+                if ca == 0 or cb == 0:
+                    folded_const = 0
+                elif cb == 0xFFFFFFFF:
+                    folded_reg = a
+                elif ca == 0xFFFFFFFF or a == b:
+                    folded_reg = b
+            elif op == 'or':
+                if ca == 0xFFFFFFFF or cb == 0xFFFFFFFF:
+                    folded_const = 0xFFFFFFFF
+                elif cb == 0:
+                    folded_reg = a
+                elif ca == 0 or a == b:
+                    folded_reg = b
+            elif op == 'xor':
+                if a == b:
+                    folded_const = 0
+                elif cb == 0:
+                    folded_reg = a
+                elif ca == 0:
+                    folded_reg = b
+            elif op == 'a':
+                if ca == 0 and cb == 0:
+                    folded_const = 0
+                elif cb == 0:
+                    folded_reg = a
+                elif ca == 0:
+                    folded_reg = b
+            elif op == 'sf':
+                # SPU sf(a, b) computes b - a
+                if a == b:
+                    folded_const = 0
+                elif ca == 0:
+                    folded_reg = b
+            elif op == 'andc':
+                if a == b or ca == 0 or cb == 0xFFFFFFFF:
+                    folded_const = 0
+                elif cb == 0:
+                    folded_reg = a
+            elif op == 'orc':
+                # SPU orc(a, b) computes a | ~b
+                if a == b or cb == 0 or ca == 0xFFFFFFFF:
+                    folded_const = 0xFFFFFFFF
+                elif cb == 0xFFFFFFFF:
+                    folded_reg = a
+            elif op == 'nand':
+                if ca == 0 or cb == 0:
+                    folded_const = 0xFFFFFFFF
+            elif op == 'nor':
+                if ca == 0xFFFFFFFF or cb == 0xFFFFFFFF:
+                    folded_const = 0
+            elif op in ('eqv', 'ceq'):
+                if a == b:
+                    folded_const = 0xFFFFFFFF
+            if folded_const is not None:
+                stats['peepholes'] += 1
+                consts[dst] = folded_const
+                if _is_finite_u32(folded_const):
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append('%sr%d = spu_il(%d);' % (ind, dst, -1 if folded_const == 0xFFFFFFFF else 0))
+                continue
+            if folded_reg is not None:
+                stats['peepholes'] += 1
+                if dst == folded_reg:
+                    stats['peephole_noop'] += 1
+                    continue
+                if folded_reg in consts:
+                    consts[dst] = consts[folded_reg]
+                else:
+                    consts.pop(dst, None)
+                if folded_reg in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append('%sr%d = r%d;' % (ind, dst, folded_reg))
+                continue
+            # Track exact finiteness for non-folded bitwise ops (exp != 255 preserved)
+            is_fin = False
+            if op == 'and':
+                is_fin = (a in finite or b in finite or
+                          (ca is not None and _is_finite_u32(ca)) or
+                          (cb is not None and _is_finite_u32(cb)))
+            elif op == 'andc':
+                is_fin = (a in finite or (cb is not None and (cb & 0x7F800000) == 0x7F800000))
+            elif op == 'xor':
+                is_fin = ((a in finite and cb == 0x80000000) or (b in finite and ca == 0x80000000))
             consts.pop(dst, None)
-            if a in finite and consts.get(b) == 0x80000000:
+            if is_fin:
                 finite.add(dst)
             else:
                 finite.discard(dst)
@@ -1348,15 +1758,7 @@ def emit_unified_regcache(blocks, block_items_list, block_pcs, ext_live_in, sb_f
         else:
             succ.append(nx)
 
-    # ---- Forward may-dirty analysis ----
-    # Every block entry bhead_idx[bi] can be entered externally with din = empty!
-    din = [None] * n
-    work = []
-    for bi in range(len(blocks)):
-        ei = bhead_idx[bi]
-        din[ei] = frozenset()
-        work.append(ei)
-
+    # ---- Forward may-dirty + Backward local liveness + Iterative Dead-Store Elimination ----
     def match_pure_leaf_call(s):
         """Return (callee, leaf_reads, leaf_writes, ret_reg) if s is a direct call whose
         link register matches a registered pure leaf's ret_reg, else None."""
@@ -1373,144 +1775,197 @@ def emit_unified_regcache(blocks, block_items_list, block_pcs, ext_live_in, sb_f
             return None
         return (callee, l_reads, l_writes, l_ret_reg)
 
-    while work:
-        i = work.pop()
-        k, v, s, _ = flat[i]
-        d = din[i]
-        if k == 'pure':
-            out_d = d | frozenset(int(x) for x in ASSIGN_GPR_RE.findall(s))
-        elif k == 'rdch_pure':
-            out_d = d | frozenset((v[1],))
-        elif k == 'impure':
-            if 'lodx233_test(' in s:
-                # lodx233_test only reads {r1, r82, r87} and modifies NO GPRs (only LS if active)
-                out_d = d
-            else:
-                pl = match_pure_leaf_call(s)
-                if pl is not None:
-                    _, l_reads, l_writes, _ = pl
-                    spilled_in = d & l_reads
-                    out_d = (d - spilled_in) - l_writes
-                else:
-                    out_d = frozenset()
-        else:
-            out_d = d
-        for j in succ[i]:
-            if din[j] is None:
-                din[j] = out_d
-                work.append(j)
-            elif not (out_d <= din[j]):
-                din[j] = din[j] | out_d
-                work.append(j)
+    def run_dataflow():
+        # Every block entry bhead_idx[bi] can be entered externally with din = empty!
+        din = [None] * n
+        work = []
+        for bi in range(len(blocks)):
+            ei = bhead_idx[bi]
+            din[ei] = frozenset()
+            work.append(ei)
 
-    def spill_set_at(i):
-        if din[i] is None:
-            return set()
-        k, v, s, bi = flat[i]
-        d = set(din[i])
-        if k == 'ext_xfer':
-            tgt = v[3]
-            return d & (set(ext_live_in[tgt]) | ALWAYS_KEEP_XFER)
-        is_clean = bool(clean_ret_flags and clean_ret_flags[bi])
-        rl = fn_ret_live[blocks[bi]] if fn_ret_live else ALL_REGS
-        if is_clean and k == 'impure' and is_spu_ret_stmt(s):
-            kept = d & set(rl)
-            stats['ret_spills_elided'] += max(0, len(d) - len(kept))
-            stats['ret_spills_kept'] += len(kept)
-            return kept
-        if is_clean and k == 'if_impure' and is_spu_ret_stmt(v[2]):
-            kept = d & set(rl)
-            stats['ret_spills_elided'] += max(0, len(d) - len(kept))
-            stats['ret_spills_kept'] += len(kept)
-            return kept
-        # Direct call to a pure leaf function: only spill dirty regs that the leaf ITSELF reads!
-        if k == 'impure':
-            if 'lodx233_test(' in s:
-                return d & {1, 82, 87}
-            pl = match_pure_leaf_call(s)
-            if pl is not None:
-                _, l_reads, _, _ = pl
-                return d & set(l_reads)
-        return d
-
-    # ---- Backward local liveness ----
-    # Every spill at ext_xfer, int_back (cold bailout), impure, if_impure, bend READS its spilled locals!
-    ud = []
-    for i, (k, v, s, _) in enumerate(flat):
-        if k == 'pure':
-            ud.append(pure_uses_defs(s))
-        elif k == 'wrch_pure':
-            ud.append(({v[2]}, set()))
-        elif k == 'wrch_tagupd':
-            ud.append(({v[1]}, set()))
-        elif k == 'rdch_pure':
-            ud.append((set(), {v[1]}))
-        elif k == 'int_ctrl':
-            ud.append((set(), set()))
-        elif k == 'goto':
-            u = set(int(x) for x in GPR_RE.findall(v[0])) if v[0] is not None else set()
-            ud.append((u, set()))
-        elif k in ('int_fwd', 'int_back', 'ext_xfer'):
-            u = set(int(x) for x in GPR_RE.findall(v[0][1])) if v[0] is not None else set()
-            ud.append((u, set()))
-        elif k == 'if_impure':
-            ud.append((set(int(x) for x in GPR_RE.findall(v[1])), set()))
-        else:
-            ud.append((set(), set()))
-
-    lin = [set() for _ in range(n)]
-    changed = True
-    while changed:
-        changed = False
-        for i in range(n - 1, -1, -1):
+        while work:
+            i = work.pop()
             k, v, s, _ = flat[i]
-            lo = set()
-            for j in succ[i]:
-                lo |= lin[j]
+            d = din[i]
             if k == 'pure':
-                u, d = ud[i]
-                new = u | (lo - d)
+                out_d = d | frozenset(int(x) for x in ASSIGN_GPR_RE.findall(s))
             elif k == 'rdch_pure':
-                new = lo - {v[1]}
-            elif k == 'wrch_tagupd':
-                new = {v[1]} | lo | (set(din[i]) if din[i] is not None else set())
-            elif k == 'int_ctrl':
-                if v[1] == 1 and i + 1 < n and flat[i + 1][0] == 'int_fwd':
-                    tj = flat[i + 1][1][1]
-                    tgt = blocks[tj]
-                    bail_sp = (set(din[i]) & (set(ext_live_in[tgt]) | ALWAYS_KEEP_XFER)) if din[i] is not None else set()
-                    new = lo | bail_sp
-                else:
-                    new = lo
-            elif k in ('bhead', 'label', 'goto', 'wrch_pure', 'int_fwd'):
-                new = ud[i][0] | lo
-            elif k == 'int_back':
-                # Cold bailout only spills din[i] & (ext_live_in[tgt] | ALWAYS_KEEP_XFER)
-                tgt = v[3]
-                bail_sp = (set(din[i]) & (set(ext_live_in[tgt]) | ALWAYS_KEEP_XFER)) if din[i] is not None else set()
-                new = ud[i][0] | lo | bail_sp
-            elif k == 'ext_xfer':
-                new = ud[i][0] | lo | spill_set_at(i)
-            elif k == 'if_impure':
-                new = ud[i][0] | lo | spill_set_at(i)
+                out_d = d | frozenset((v[1],))
             elif k == 'impure':
                 if 'lodx233_test(' in s:
-                    new = spill_set_at(i) | lo
+                    # lodx233_test only reads {r1, r82, r87} and modifies NO GPRs (only LS if active)
+                    out_d = d
                 else:
                     pl = match_pure_leaf_call(s)
                     if pl is not None:
-                        _, _, l_writes, _ = pl
-                        # Pure leaf call preserves all locals NOT written back by the leaf!
-                        new = spill_set_at(i) | (lo - set(l_writes))
+                        _, l_reads, l_writes, _ = pl
+                        spilled_in = d & l_reads
+                        out_d = (d - spilled_in) - l_writes
                     else:
-                        new = spill_set_at(i)
-            elif k == 'bend':
-                new = spill_set_at(i)
+                        out_d = frozenset()
             else:
-                new = lo
-            if new != lin[i]:
-                lin[i] = new
-                changed = True
+                out_d = d
+            for j in succ[i]:
+                if din[j] is None:
+                    din[j] = out_d
+                    work.append(j)
+                elif not (out_d <= din[j]):
+                    din[j] = din[j] | out_d
+                    work.append(j)
+
+        def _spill_set(i, count_stats):
+            if din[i] is None:
+                return set()
+            k, v, s, bi = flat[i]
+            d = set(din[i])
+            if k == 'ext_xfer':
+                tgt = v[3]
+                return d & (set(ext_live_in[tgt]) | ALWAYS_KEEP_XFER)
+            is_clean = bool(clean_ret_flags and clean_ret_flags[bi])
+            rl = fn_ret_live[blocks[bi]] if fn_ret_live else ALL_REGS
+            if is_clean and k == 'impure' and is_spu_ret_stmt(s):
+                kept = d & set(rl)
+                if count_stats:
+                    stats['ret_spills_elided'] += max(0, len(d) - len(kept))
+                    stats['ret_spills_kept'] += len(kept)
+                return kept
+            if is_clean and k == 'if_impure' and is_spu_ret_stmt(v[2]):
+                kept = d & set(rl)
+                if count_stats:
+                    stats['ret_spills_elided'] += max(0, len(d) - len(kept))
+                    stats['ret_spills_kept'] += len(kept)
+                return kept
+            if k == 'impure':
+                if 'lodx233_test(' in s:
+                    return d & {1, 82, 87}
+                pl = match_pure_leaf_call(s)
+                if pl is not None:
+                    _, l_reads, _, _ = pl
+                    return d & set(l_reads)
+            return d
+
+        # Every spill at ext_xfer, int_back (cold bailout), impure, if_impure, bend READS its spilled locals!
+        ud = []
+        for i, (k, v, s, _) in enumerate(flat):
+            if k == 'pure':
+                ud.append(pure_uses_defs(s))
+            elif k == 'wrch_pure':
+                ud.append(({v[2]}, set()))
+            elif k == 'wrch_tagupd':
+                ud.append(({v[1]}, set()))
+            elif k == 'rdch_pure':
+                ud.append((set(), {v[1]}))
+            elif k in ('int_ctrl', 'nop'):
+                ud.append((set(), set()))
+            elif k == 'goto':
+                u = set(int(x) for x in GPR_RE.findall(v[0])) if v[0] is not None else set()
+                ud.append((u, set()))
+            elif k in ('int_fwd', 'int_back', 'ext_xfer'):
+                u = set(int(x) for x in GPR_RE.findall(v[0][1])) if v[0] is not None else set()
+                ud.append((u, set()))
+            elif k == 'if_impure':
+                ud.append((set(int(x) for x in GPR_RE.findall(v[1])), set()))
+            else:
+                ud.append((set(), set()))
+
+        lin = [set() for _ in range(n)]
+        changed = True
+        while changed:
+            changed = False
+            for i in range(n - 1, -1, -1):
+                k, v, s, _ = flat[i]
+                lo = set()
+                for j in succ[i]:
+                    lo |= lin[j]
+                if k == 'pure':
+                    u, d = ud[i]
+                    new = u | (lo - d)
+                elif k == 'rdch_pure':
+                    new = lo - {v[1]}
+                elif k == 'wrch_tagupd':
+                    new = {v[1]} | lo | (set(din[i]) if din[i] is not None else set())
+                elif k == 'int_ctrl':
+                    if v[1] == 1 and i + 1 < n and flat[i + 1][0] == 'int_fwd':
+                        tj = flat[i + 1][1][1]
+                        tgt = blocks[tj]
+                        bail_sp = (set(din[i]) & (set(ext_live_in[tgt]) | ALWAYS_KEEP_XFER)) if din[i] is not None else set()
+                        new = lo | bail_sp
+                    else:
+                        new = lo
+                elif k in ('bhead', 'label', 'goto', 'wrch_pure', 'int_fwd', 'nop'):
+                    new = ud[i][0] | lo
+                elif k == 'int_back':
+                    tgt = v[3]
+                    bail_sp = (set(din[i]) & (set(ext_live_in[tgt]) | ALWAYS_KEEP_XFER)) if din[i] is not None else set()
+                    new = ud[i][0] | lo | bail_sp
+                elif k == 'ext_xfer':
+                    new = ud[i][0] | lo | _spill_set(i, False)
+                elif k == 'if_impure':
+                    new = ud[i][0] | lo | _spill_set(i, False)
+                elif k == 'impure':
+                    if 'lodx233_test(' in s:
+                        new = _spill_set(i, False) | lo
+                    else:
+                        pl = match_pure_leaf_call(s)
+                        if pl is not None:
+                            _, _, l_writes, _ = pl
+                            new = _spill_set(i, False) | (lo - set(l_writes))
+                        else:
+                            new = _spill_set(i, False)
+                elif k == 'bend':
+                    new = _spill_set(i, False)
+                else:
+                    new = lo
+                if new != lin[i]:
+                    lin[i] = new
+                    changed = True
+        return din, lin, ud, _spill_set
+
+    # Iterative exact dead-store elimination (up to 8 passes for cascading dead temps)
+    for _dse_pass in range(8):
+        din, lin, ud, _spill_set = run_dataflow()
+        dropped = 0
+        for i, (k, v, s, bi) in enumerate(flat):
+            if k != 'pure' or din[i] is None:
+                continue
+            dreg = is_dse_safe_pure_stmt(s)
+            if dreg is None:
+                continue
+            lo = set()
+            for j in succ[i]:
+                lo |= lin[j]
+            if dreg not in lo:
+                flat[i] = ('nop', None, '', bi)
+                dropped += 1
+        stats['dead_stores_elided'] += dropped
+        if not dropped:
+            break
+
+    # Final dataflow & recompute live register declaration set `used` after DSE
+    din, lin, ud, _spill_set = run_dataflow()
+    used = set()
+    written = set()
+    for k, v, s, _ in flat:
+        if k == 'pure':
+            used.update(int(x) for x in GPR_RE.findall(s))
+            written.update(int(x) for x in ASSIGN_GPR_RE.findall(s))
+        elif k == 'wrch_pure':
+            used.add(v[2])
+        elif k == 'wrch_tagupd':
+            used.add(v[1])
+        elif k == 'rdch_pure':
+            used.add(v[1])
+            written.add(v[1])
+        elif k == 'goto' and v[0] is not None:
+            used.update(int(x) for x in GPR_RE.findall(v[0]))
+        elif k in ('int_fwd', 'int_back', 'ext_xfer') and v[0] is not None:
+            used.update(int(x) for x in GPR_RE.findall(v[0][1]))
+        elif k == 'if_impure':
+            used.update(int(x) for x in GPR_RE.findall(v[1]))
+
+    def spill_set_at(i):
+        return _spill_set(i, True)
 
     def fmt_spill(regs):
         return ' '.join('ctx->gpr[%d] = r%d;' % (r, r) for r in sorted(regs))
@@ -1564,7 +2019,9 @@ def emit_unified_regcache(blocks, block_items_list, block_pcs, ext_live_in, sb_f
 
     # Emit statements
     for i, (k, v, s, bi) in enumerate(flat):
-        if k == 'bhead':
+        if k == 'nop':
+            continue
+        elif k == 'bhead':
             out.append('sb_B%d: ;' % v)
         elif k == 'bend':
             if din[i] is not None:
@@ -2072,7 +2529,8 @@ def transform_file(src, max_sb=48, enable_merge=True):
     has_e9d68_vm = 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00009C18' in fn_by_name
     has_edf40_vm = 'jobmod_e8de8458194f_eDF40_rc_spu_func_00008140' in fn_by_name
     has_ebac8_vm = 'jobmod_c4539324c102_eBAC8_rc_spu_func_0000F650' in fn_by_name
-    if native_in_tu or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm:
+    has_ec2c0_vm = 'jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F620' in fn_by_name
+    if native_in_tu or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm or has_ec2c0_vm:
         sb_fwd_decls.append('#include "spu_native_kernels.h"')
     if has_e3d90_vm:
         sb_fwd_decls.append('#include "spu_e3D90_vm.h"')
@@ -2123,7 +2581,7 @@ def transform_file(src, max_sb=48, enable_merge=True):
             continue
         fn = payload
         if not emitted_fwd:
-            if sb_cores or pure_leaves or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm:
+            if sb_cores or pure_leaves or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm or has_ec2c0_vm:
                 out_lines.extend(sb_fwd_decls)
                 out_lines.append('')
             emitted_fwd = True
@@ -2295,6 +2753,13 @@ def transform_file(src, max_sb=48, enable_merge=True):
             elif name == 'jobmod_c4539324c102_eBAC8_rc_spu_func_0000EDA0':
                 out_lines.append('#if defined(__SSE4_1__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\tif (__builtin_expect(spu_nk_eBAC8_EDA0(ctx), 1)) { ctx->pc = 0xEE28; SPU_XFER(ctx, jobmod_c4539324c102_eBAC8_rc_spu_func_0000EE28); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F620':
+                out_lines.append('#if defined(__SSE4_1__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_eC2C0_F620(ctx), 1)) {')
+                out_lines.append('\t    if (__builtin_expect(ctx->gpr[3]._u32[0] == 0u, 1)) { ctx->steps++; SPU_RET(ctx); }')
+                out_lines.append('\t    ctx->pc = 0xF630; SPU_XFER(ctx, jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F630);')
+                out_lines.append('\t}')
                 out_lines.append('#endif')
             elif name == 'jobmod_0308a0f1346d_e4E10_rc_spu_func_000044B8':
                 # Inject native 64x32 wave dispersion loop right before loc_000044B8 and jump to post-loop tail!
@@ -2491,23 +2956,32 @@ def transform_file(src, max_sb=48, enable_merge=True):
     # Wave 22: global MFC channel inliner across ALL functions (including bid/bie/spu_ibf_top blocks!)
     # Eliminates millions of out-of-line spu_wrch / spu_rdch calls (10.6% of w0, 6.0% of w10!).
     _re_wr_mfc = re.compile(
-        r'^(\s*)spu_wrch\(ctx,\s*(MFC_LSA|MFC_EAH|MFC_EAL|MFC_Size|MFC_TagID|MFC_WrTagMask|MFC_WrTagUpdate),\s*([^;]+?)\);\s*$'
+        r'^(\s*)spu_wrch\(ctx,\s*(MFC_LSA|MFC_EAH|MFC_EAL|MFC_Size|MFC_TagID|MFC_WrTagMask|MFC_WrTagUpdate|16|17|18|19|20|22|23),\s*([^;]+?)\);\s*$'
     )
     _re_rd_mfc = re.compile(
-        r'^(\s*)([A-Za-z_][A-Za-z0-9_>\-\[\]]*)\s*=\s*spu_rdch\(ctx,\s*(MFC_RdTagStat|MFC_RdAtomicStat|MFC_RdTagMask)\);\s*$'
+        r'^(\s*)([A-Za-z_][A-Za-z0-9_>\-\[\]]*)\s*=\s*spu_rdch\(ctx,\s*(MFC_RdTagStat|MFC_RdAtomicStat|MFC_RdTagMask|24|27|12)\);\s*$'
     )
     _wr_map = {
         'MFC_LSA': 'ctx->mfc_lsa = (%s)._u32[0];',
+        '16': 'ctx->mfc_lsa = (%s)._u32[0];',
         'MFC_EAH': 'ctx->mfc_eah = (%s)._u32[0];',
+        '17': 'ctx->mfc_eah = (%s)._u32[0];',
         'MFC_EAL': 'ctx->mfc_eal = (%s)._u32[0];',
+        '18': 'ctx->mfc_eal = (%s)._u32[0];',
         'MFC_Size': 'ctx->mfc_size = (%s)._u32[0];',
+        '19': 'ctx->mfc_size = (%s)._u32[0];',
         'MFC_TagID': 'ctx->mfc_tag = (%s)._u32[0] & 0x1Fu;',
+        '20': 'ctx->mfc_tag = (%s)._u32[0] & 0x1Fu;',
         'MFC_WrTagMask': 'ctx->mfc_tag_mask = (%s)._u32[0];',
+        '22': 'ctx->mfc_tag_mask = (%s)._u32[0];',
     }
     _rd_map = {
         'MFC_RdTagStat': 'ctx->mfc_tag_status',
+        '24': 'ctx->mfc_tag_status',
         'MFC_RdAtomicStat': 'ctx->atomic_stat',
+        '27': 'ctx->atomic_stat',
         'MFC_RdTagMask': 'ctx->mfc_tag_mask',
+        '12': 'ctx->mfc_tag_mask',
     }
     inlined_ch = 0
     for idx in range(len(out_lines)):
@@ -2516,7 +2990,7 @@ def transform_file(src, max_sb=48, enable_merge=True):
             m = _re_wr_mfc.match(ln)
             if m:
                 ind, ch, arg = m.group(1), m.group(2), m.group(3).strip()
-                if ch == 'MFC_WrTagUpdate':
+                if ch in ('MFC_WrTagUpdate', '23'):
                     out_lines[idx] = (
                         '%sif (__builtin_expect((ctx->list_stall_mask | (ctx->event_mask & 1u)) == 0u, 1)) '
                         'ctx->mfc_tag_status = ctx->mfc_tag_mask; else spu_wrch(ctx, MFC_WrTagUpdate, %s);'
@@ -2563,12 +3037,14 @@ def main():
     open(out_path, 'w', encoding='utf-8', errors='surrogateescape', newline='\n').write(dst)
     if show_stats:
         tag = os.path.basename(os.path.dirname(os.path.abspath(in_path)))
-        print('[spu_superopt] %-30s exact_ret=%d leaves=%d fast_calls=%d ret_elided=%d/%d xfer_elided=%d/%d loads_elided=%d/%d' % (
+        print('[spu_superopt] %-30s exact_ret=%d leaves=%d fast_calls=%d ret_elided=%d/%d xfer_elided=%d/%d loads_elided=%d/%d dse=%d peep=%d shufb=%d/%d/%d' % (
             tag,
             stats['exact_ret_funcs'], stats['pure_leaves'], stats['leaf_calls_fast'],
             stats['ret_spills_elided'], stats['ret_spills_elided'] + stats['ret_spills_kept'],
             stats['xfer_spills_elided'], stats['xfer_spills_elided'] + stats['xfer_spills_kept'],
             stats['entry_loads_elided'], stats['entry_loads_elided'] + stats['entry_loads_kept'],
+            stats['dead_stores_elided'], stats['peepholes'] + stats['peephole_noop'],
+            stats['shufb_splat'], stats['shufb_const'], stats['shufb_same'],
         ))
 
 

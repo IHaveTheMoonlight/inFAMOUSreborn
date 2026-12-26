@@ -5,17 +5,20 @@ namespace ps3_ppu
 // Port of ps3recomp/runtime/ppu/ppu_ops.h + ppu_memory.h atomics
 // ============================================================================
 
+@inline
 @overflow(wrap)
 pub fn rotl32(v: u32, sh: u32) -> u32 {
     std.u32.rotate_left(v, sh & 31u32)
 }
 
+@inline
 @overflow(wrap)
 pub fn rotl64(v: u64, sh: u64) -> u64 {
     std.u64.rotate_left(v, sh & 63u64)
 }
 
 // PPC big-endian bit numbering: bit 0 is MSB, bit 31 is LSB.
+@inline
 @overflow(wrap)
 pub fn ppc_mask32(mb: u32, me: u32) -> u32 {
     let b = mb & 31u32
@@ -26,6 +29,7 @@ pub fn ppc_mask32(mb: u32, me: u32) -> u32 {
 }
 
 // PPC big-endian bit numbering: bit 0 is MSB, bit 63 is LSB.
+@inline
 @overflow(wrap)
 pub fn ppc_mask64(mb: u32, me: u32) -> u64 {
     let b = mb & 63u32
@@ -35,11 +39,13 @@ pub fn ppc_mask64(mb: u32, me: u32) -> u64 {
     if b <= e { left & right } else { left | right }
 }
 
+@inline
 @overflow(wrap)
 pub fn rlwinm(v: u32, sh: u32, mb: u32, me: u32) -> u64 {
     (rotl32(v, sh) & ppc_mask32(mb, me)).to_u64()
 }
 
+@inline
 @overflow(wrap)
 pub fn rlwimi(dst: u64, src: u32, sh: u32, mb: u32, me: u32) -> u64 {
     let r = rotl32(src, sh)
@@ -47,11 +53,13 @@ pub fn rlwimi(dst: u64, src: u32, sh: u32, mb: u32, me: u32) -> u64 {
     ((r & m) | (dst.to_u32() & (m ^ 0xFFFFFFFFu32))).to_u64()
 }
 
+@inline
 @overflow(wrap)
 pub fn rlwnm(src: u32, rb: u64, mb: u32, me: u32) -> u64 {
     rlwinm(src, rb.to_u32() & 31u32, mb, me)
 }
 
+@inline
 @overflow(wrap)
 pub fn rldicl(v: u64, sh: u32, mb: u32) -> u64 {
     let r = rotl64(v, sh.to_u64())
@@ -59,6 +67,7 @@ pub fn rldicl(v: u64, sh: u32, mb: u32) -> u64 {
     r & m
 }
 
+@inline
 @overflow(wrap)
 pub fn rldicr(v: u64, sh: u32, me: u32) -> u64 {
     let r = rotl64(v, sh.to_u64())
@@ -66,6 +75,7 @@ pub fn rldicr(v: u64, sh: u32, me: u32) -> u64 {
     r & m
 }
 
+@inline
 @overflow(wrap)
 pub fn rldic(v: u64, sh: u32, mb: u32) -> u64 {
     let r = rotl64(v, sh.to_u64())
@@ -73,6 +83,7 @@ pub fn rldic(v: u64, sh: u32, mb: u32) -> u64 {
     r & ppc_mask64(mb, me)
 }
 
+@inline
 @overflow(wrap)
 pub fn rldimi(dst: u64, src: u64, sh: u32, mb: u32) -> u64 {
     let r = rotl64(src, sh.to_u64())
@@ -81,69 +92,82 @@ pub fn rldimi(dst: u64, src: u64, sh: u32, mb: u32) -> u64 {
     (r & m) | (dst & (m ^ 0xFFFFFFFFFFFFFFFFu64))
 }
 
+@inline
 @overflow(wrap)
 pub fn rldcl(src: u64, rb: u64, mb: u32) -> u64 {
     rldicl(src, rb.to_u32() & 63u32, mb)
 }
 
+@inline
 @overflow(wrap)
 pub fn rldcr(src: u64, rb: u64, me: u32) -> u64 {
     rldicr(src, rb.to_u32() & 63u32, me)
 }
 
 // Sign extensions
+@inline
 @overflow(wrap)
 pub fn extsb(v: u64) -> u64 {
     v.to_i8().to_i64().to_u64()
 }
 
+@inline
 @overflow(wrap)
 pub fn extsh(v: u64) -> u64 {
     v.to_i16().to_i64().to_u64()
 }
 
+@inline
 @overflow(wrap)
 pub fn extsw(v: u64) -> u64 {
     v.to_i32().to_i64().to_u64()
 }
 
 // Count leading zeros (PPC defines cntlzw(0) = 32, cntlzd(0) = 64)
+@inline
 pub fn cntlzw(v: u32) -> u64 {
-    if v == 0u32 { 32u64 } else { std.u32.leading_zeros(v).to_u64() }
+    std.u32.leading_zeros(v).to_u64()
 }
 
+@inline
 pub fn cntlzd(v: u64) -> u64 {
-    if v == 0u64 { 64u64 } else { std.u64.leading_zeros(v) }
+    std.u64.leading_zeros(v)
 }
 
 // Multiply helpers
+@inline
 @overflow(wrap)
 pub fn mullw(a: u64, b: u64) -> u64 {
     (a.to_i32() * b.to_i32()).to_i64().to_u64()
 }
 
+@inline
 @overflow(wrap)
 pub fn mulhw(a: u64, b: u64) -> u64 {
     let prod = a.to_i32().to_i64() * b.to_i32().to_i64()
     (prod >> 32i64).to_i32().to_i64().to_u64()
 }
 
+@inline
 @overflow(wrap)
 pub fn mulhwu(a: u64, b: u64) -> u64 {
     let prod = a.to_u32().to_u64() * b.to_u32().to_u64()
     (prod >> 32u64).to_u32().to_u64()
 }
 
+@inline
 @overflow(wrap)
 pub fn mulld(a: u64, b: u64) -> u64 {
     a * b
 }
 
+@inline
 @overflow(wrap)
 pub fn mulhdu(a: u64, b: u64) -> u64 {
     std.u64.mul_hi(a, b)
 }
 
+@inline
 @overflow(wrap)
 pub fn mulhd(a: u64, b: u64) -> u64 {
     let hi = std.u64.mul_hi(a, b)
@@ -152,12 +176,14 @@ pub fn mulhd(a: u64, b: u64) -> u64 {
     hi - sa - sb
 }
 
+@inline
 @overflow(wrap)
 pub fn mulli(a: u64, simm16: u16) -> u64 {
     (a.to_i64() * simm16.to_i16().to_i64()).to_u64()
 }
 
 // Divide helpers (guard against div-by-zero and MIN / -1 traps per PPC Book I)
+@inline
 @overflow(wrap)
 pub fn divw(a: u64, b: u64) -> u64 {
     let sa = a.to_i32()
@@ -169,6 +195,7 @@ pub fn divw(a: u64, b: u64) -> u64 {
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn divwu(a: u64, b: u64) -> u64 {
     let ua = a.to_u32()
@@ -176,6 +203,7 @@ pub fn divwu(a: u64, b: u64) -> u64 {
     if ub == 0u32 { 0u64 } else { (ua / ub).to_u64() }
 }
 
+@inline
 @overflow(wrap)
 pub fn divd(a: u64, b: u64) -> u64 {
     let sa = a.to_i64()
@@ -188,17 +216,20 @@ pub fn divd(a: u64, b: u64) -> u64 {
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn divdu(a: u64, b: u64) -> u64 {
     if b == 0u64 { 0u64 } else { a / b }
 }
 
 // Overflow detection for 64-bit signed add/sub
+@inline
 @overflow(wrap)
 pub fn add64_overflow(a: u64, b: u64, r: u64) -> bool {
     (((a ^ r) & (b ^ r)) >> 63u64) != 0u64
 }
 
+@inline
 @overflow(wrap)
 pub fn sub64_overflow(a: u64, b: u64, r: u64) -> bool {
     // r = b - a
@@ -206,12 +237,14 @@ pub fn sub64_overflow(a: u64, b: u64, r: u64) -> bool {
 }
 
 // Carrying add/sub value helpers returning (result, carry_out)
+@inline
 @overflow(wrap)
 pub fn addc_val(a: u64, b: u64) -> (u64, bool) {
     let r = a + b
     (r, r < a)
 }
 
+@inline
 @overflow(wrap)
 pub fn adde_val(a: u64, b: u64, ca_in: bool) -> (u64, bool) {
     let c: u64 = if ca_in { 1u64 } else { 0u64 }
@@ -220,12 +253,14 @@ pub fn adde_val(a: u64, b: u64, ca_in: bool) -> (u64, bool) {
     (r, ca_out)
 }
 
+@inline
 @overflow(wrap)
 pub fn subfc_val(a: u64, b: u64) -> (u64, bool) {
     // PPC subfc: rD = rB - rA, CA = (rA <= rB)
     (b - a, a <= b)
 }
 
+@inline
 @overflow(wrap)
 pub fn subfe_val(a: u64, b: u64, ca_in: bool) -> (u64, bool) {
     // PPC subfe: rD = ~rA + rB + CA
@@ -236,18 +271,21 @@ pub fn subfe_val(a: u64, b: u64, ca_in: bool) -> (u64, bool) {
 }
 
 // Shifts (exact PPC shift-out semantics for sh >= 32 or >= 64)
+@inline
 @overflow(wrap)
 pub fn slw_val(v: u64, rb: u64) -> u64 {
     let n = rb.to_u32() & 0x3Fu32
     if n < 32u32 { (v.to_u32() << n).to_u64() } else { 0u64 }
 }
 
+@inline
 @overflow(wrap)
 pub fn srw_val(v: u64, rb: u64) -> u64 {
     let n = rb.to_u32() & 0x3Fu32
     if n < 32u32 { (v.to_u32() >> n).to_u64() } else { 0u64 }
 }
 
+@inline
 @overflow(wrap)
 pub fn sraw_val(v: u64, rb: u64) -> (u64, bool) {
     let s = v.to_i32()
@@ -261,6 +299,7 @@ pub fn sraw_val(v: u64, rb: u64) -> (u64, bool) {
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn srawi_val(v: u64, sh: u32) -> (u64, bool) {
     let s = v.to_i32()
@@ -270,18 +309,21 @@ pub fn srawi_val(v: u64, sh: u32) -> (u64, bool) {
     (r.to_i64().to_u64(), ca)
 }
 
+@inline
 @overflow(wrap)
 pub fn sld_val(v: u64, rb: u64) -> u64 {
     let n = rb & 0x7Fu64
     if n < 64u64 { v << n } else { 0u64 }
 }
 
+@inline
 @overflow(wrap)
 pub fn srd_val(v: u64, rb: u64) -> u64 {
     let n = rb & 0x7Fu64
     if n < 64u64 { v >> n } else { 0u64 }
 }
 
+@inline
 @overflow(wrap)
 pub fn srad_val(v: u64, rb: u64) -> (u64, bool) {
     let s = v.to_i64()
@@ -295,6 +337,7 @@ pub fn srad_val(v: u64, rb: u64) -> (u64, bool) {
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn sradi_val(v: u64, sh: u32) -> (u64, bool) {
     let s = v.to_i64()
@@ -308,6 +351,7 @@ pub fn sradi_val(v: u64, sh: u32) -> (u64, bool) {
 // PpuContext-mutating helpers (mirroring PPU_* macros in ppu_ops.h)
 // ============================================================================
 
+@inline
 @overflow(wrap)
 pub fn ppu_add(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -318,6 +362,7 @@ pub fn ppu_add(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe:
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_addc(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -329,6 +374,7 @@ pub fn ppu_addc(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_addic(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, simm16: u16, rc: bool) {
     let a = ctx.gpr[ra]
@@ -339,6 +385,7 @@ pub fn ppu_addic(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, simm16: u1
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_adde(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -350,6 +397,7 @@ pub fn ppu_adde(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_addze(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -360,6 +408,7 @@ pub fn ppu_addze(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, 
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_addme(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -371,6 +420,7 @@ pub fn ppu_addme(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, 
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_subf(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -381,6 +431,7 @@ pub fn ppu_subf(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_subfc(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -392,6 +443,7 @@ pub fn ppu_subfc(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, o
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_subfic(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, simm16: u16) {
     let a = ctx.gpr[ra]
@@ -401,6 +453,7 @@ pub fn ppu_subfic(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, simm16: u
     ctx.xer_set_ca(ca)
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_subfe(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -412,6 +465,7 @@ pub fn ppu_subfe(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, rb: u64, o
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_subfze(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -422,6 +476,7 @@ pub fn ppu_subfze(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool,
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_subfme(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -433,6 +488,7 @@ pub fn ppu_subfme(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool,
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_neg(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, rc: bool) {
     let a = ctx.gpr[ra]
@@ -443,6 +499,7 @@ pub fn ppu_neg(mut ctx: ps3_cpu_state.PpuContext, rd: u64, ra: u64, oe: bool, rc
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_sraw(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, rb: u64, rc: bool) {
     let (r, ca) = sraw_val(ctx.gpr[rs], ctx.gpr[rb])
@@ -451,6 +508,7 @@ pub fn ppu_sraw(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, rb: u64, rc
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_srawi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, rc: bool) {
     let (r, ca) = srawi_val(ctx.gpr[rs], sh)
@@ -459,6 +517,7 @@ pub fn ppu_srawi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, r
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_srad(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, rb: u64, rc: bool) {
     let (r, ca) = srad_val(ctx.gpr[rs], ctx.gpr[rb])
@@ -467,6 +526,7 @@ pub fn ppu_srad(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, rb: u64, rc
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_sradi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, rc: bool) {
     let (r, ca) = sradi_val(ctx.gpr[rs], sh)
@@ -475,6 +535,7 @@ pub fn ppu_sradi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, r
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_rlwinm(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, mb: u32, me: u32, rc: bool) {
     let r = rlwinm(ctx.gpr[rs].to_u32(), sh, mb, me)
@@ -482,6 +543,7 @@ pub fn ppu_rlwinm(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, 
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_rlwimi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, mb: u32, me: u32, rc: bool) {
     let r = rlwimi(ctx.gpr[rd], ctx.gpr[rs].to_u32(), sh, mb, me)
@@ -489,6 +551,7 @@ pub fn ppu_rlwimi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, 
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_rldicl(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, mb: u32, rc: bool) {
     let r = rldicl(ctx.gpr[rs], sh, mb)
@@ -496,6 +559,7 @@ pub fn ppu_rldicl(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, 
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_rldicr(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, me: u32, rc: bool) {
     let r = rldicr(ctx.gpr[rs], sh, me)
@@ -503,6 +567,7 @@ pub fn ppu_rldicr(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, 
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_rldic(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, mb: u32, rc: bool) {
     let r = rldic(ctx.gpr[rs], sh, mb)
@@ -510,6 +575,7 @@ pub fn ppu_rldic(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, m
     if rc { ctx.cr_set_s64(0u32, r.to_i64(), 0i64) }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_rldimi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, mb: u32, rc: bool) {
     let r = rldimi(ctx.gpr[rd], ctx.gpr[rs], sh, mb)
@@ -522,6 +588,7 @@ pub fn ppu_rldimi(mut ctx: ps3_cpu_state.PpuContext, rd: u64, rs: u64, sh: u32, 
 // Port of ps3recomp/runtime/ppu/ppu_memory.h
 // ============================================================================
 
+@inline
 @overflow(wrap)
 pub fn ppu_lwarx(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, addr: u32) -> u32 {
     let val = vm.read_u32(addr)
@@ -533,6 +600,7 @@ pub fn ppu_lwarx(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, addr
     val
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_stwcx(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, addr: u32, val: u32) -> bool {
     let so: u8 = if ctx.xer_so() { ps3_cpu_state.PPU_CR_SO } else { 0u8 }
@@ -553,6 +621,7 @@ pub fn ppu_stwcx(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, addr
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_ldarx(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, addr: u32) -> u64 {
     let val = vm.read_u64(addr)
@@ -564,6 +633,7 @@ pub fn ppu_ldarx(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, addr
     val
 }
 
+@inline
 @overflow(wrap)
 pub fn ppu_stdcx(mut ctx: ps3_cpu_state.PpuContext, mut vm: ps3_vm.GuestVm, addr: u32, val: u64) -> bool {
     let so: u8 = if ctx.xer_so() { ps3_cpu_state.PPU_CR_SO } else { 0u8 }

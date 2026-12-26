@@ -29,9 +29,7 @@ pub fn bytes_range_to_str(raw: [u8], start: u64, end: u64) -> str {
     if end <= start || start >= raw.len() { return "" }
     let clamped_end = if end > raw.len() { raw.len() } else { end }
     let b = std.bytes.Bytes.with_capacity(clamped_end - start)
-    for i in start..clamped_end {
-        b.push_byte(raw[i])
-    }
+    b.push_bytes(raw[start..clamped_end])
     b.into_str_lossy()
 }
 
@@ -41,6 +39,7 @@ pub fn truncate_str(s: str, max_len: u64) -> str {
     bytes_range_to_str(raw, 0u64, max_len)
 }
 
+@overflow(wrap)
 pub fn ascii_lower_byte(c: u8) -> u8 {
     if c >= 65u8 && c <= 90u8 {
         c + 32u8
@@ -49,6 +48,7 @@ pub fn ascii_lower_byte(c: u8) -> u8 {
     }
 }
 
+@inline
 pub fn ascii_is_alpha(c: u8) -> bool {
     (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
 }
@@ -57,19 +57,36 @@ pub fn ascii_is_digit(c: u8) -> bool {
     c >= 48u8 && c <= 57u8
 }
 
+@inline
 pub fn ascii_is_alnum(c: u8) -> bool {
     ascii_is_alpha(c) || ascii_is_digit(c)
 }
 
 pub fn str_to_ascii_lower(s: str) -> str {
     let raw: [u8] = s
-    let b = std.bytes.Bytes.with_capacity(raw.len())
-    for i in 0u64..raw.len() {
+    let n = raw.len()
+    let first_upper = n
+    for i in 0u64..n {
+        let c = raw[i]
+        if c >= 65u8 && c <= 90u8 {
+            first_upper = i
+            break
+        }
+    }
+    if first_upper == n {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(n)
+    if first_upper > 0u64 {
+        b.push_bytes(raw[0u64..first_upper])
+    }
+    for i in first_upper..n {
         b.push_byte(ascii_lower_byte(raw[i]))
     }
     b.into_str_lossy()
 }
 
+@overflow(wrap)
 pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
     let ra: [u8] = a
     let rb: [u8] = b
@@ -82,19 +99,28 @@ pub fn str_eq_ascii_ci(a: str, b: str) -> bool {
     true
 }
 
+@overflow(wrap)
 pub fn str_contains_ascii_ci(haystack: str, needle: str) -> bool {
     let h: [u8] = haystack
     let n: [u8] = needle
-    if n.len() == 0u64 { return true }
-    if n.len() > h.len() { return false }
-    let limit = h.len() - n.len() + 1u64
+    let nlen = n.len()
+    if nlen == 0u64 { return true }
+    if nlen > h.len() { return false }
+    let limit = h.len() - nlen + 1u64
+    let n0 = ascii_lower_byte(n[0])
+    let nlast = ascii_lower_byte(n[nlen - 1u64])
     for i in 0u64..limit {
+        if ascii_lower_byte(h[i]) != n0 || ascii_lower_byte(h[i + nlen - 1u64]) != nlast {
+            continue
+        }
         let matched = true
-        for j in 0u64..n.len() {
+        let j = 1u64
+        while j + 1u64 < nlen {
             if ascii_lower_byte(h[i + j]) != ascii_lower_byte(n[j]) {
                 matched = false
                 break
             }
+            j = j + 1u64
         }
         if matched { return true }
     }
@@ -111,9 +137,13 @@ pub fn trim_ascii_whitespace(s: str) -> str {
     while end > start && (raw[end - 1u64] == 32u8 || raw[end - 1u64] == 9u8 || raw[end - 1u64] == 13u8 || raw[end - 1u64] == 10u8) {
         end = end - 1u64
     }
+    if start == 0u64 && end == raw.len() {
+        return s.clone()
+    }
     bytes_range_to_str(raw, start, end)
 }
 
+@inline
 pub fn hex_digit_val(c: u8) -> i32 {
     if c >= 48u8 && c <= 57u8 { return (c - 48u8).to_i32() }
     if c >= 65u8 && c <= 70u8 { return (c - 65u8 + 10u8).to_i32() }
@@ -121,11 +151,13 @@ pub fn hex_digit_val(c: u8) -> i32 {
     -1i32
 }
 
+@inline
 pub fn hex_upper_char(nibble: u8) -> u8 {
     let n = nibble & 0xFu8
     if n < 10u8 { 48u8 + n } else { 55u8 + n }
 }
 
+@inline
 pub fn is_rfc3986_unreserved(c: u8) -> bool {
     if ascii_is_alnum(c) { return true }
     c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8 // - _ . ~
@@ -183,24 +215,30 @@ pub fn parse_u64_dec_slice(raw: [u8], start: u64, end: u64) -> Option<u64> {
 @overflow(wrap)
 pub fn parse_ipv4(s: str) -> Option<u32> {
     let raw: [u8] = s
-    if raw.len() == 0u64 { return .None }
-    let parts: [u32; 4] = [0u32; 4]
-    let part_idx: u64 = 0u64
-    let seg_start: u64 = 0u64
-    for i in 0u64..=raw.len() {
-        let at_end = i == raw.len()
-        let is_dot = !at_end && raw[i] == 46u8
-        if at_end || is_dot {
-            if part_idx >= 4u64 { return .None }
-            let .Some(val) = parse_u32_dec_slice(raw, seg_start, i) else { return .None }
-            if val > 255u32 { return .None }
-            parts[part_idx] = val
-            part_idx = part_idx + 1u64
-            seg_start = i + 1u64
+    let n = raw.len()
+    if n < 7u64 || n > 15u64 { return .None }
+    let res: u32 = 0u32
+    let part_count: u32 = 0u32
+    let acc: u32 = 0u32
+    let has_digit = false
+    for i in 0u64..n {
+        let c = raw[i]
+        if c >= 48u8 && c <= 57u8 {
+            acc = acc * 10u32 + (c - 48u8).to_u32()
+            if acc > 255u32 { return .None }
+            has_digit = true
+        } else if c == 46u8 {
+            if !has_digit || part_count >= 3u32 { return .None }
+            res = (res << 8u32) | acc
+            part_count = part_count + 1u32
+            acc = 0u32
+            has_digit = false
+        } else {
+            return .None
         }
     }
-    if part_idx != 4u64 { return .None }
-    .Some((parts[0] << 24u32) | (parts[1] << 16u32) | (parts[2] << 8u32) | parts[3])
+    if !has_digit || part_count != 3u32 { return .None }
+    .Some((res << 8u32) | acc)
 }
 
 @overflow(wrap)
@@ -242,7 +280,8 @@ pub fn utf16_to_ascii(chars: [u16]) -> str {
 
 @overflow(wrap)
 pub fn read_utf16_be(vm: ps3_vm.GuestVm, addr: u32, max_chars: u64) -> Vec<u16> {
-    let out = Vec.new<u16>()
+    let cap = if max_chars < 64u64 { max_chars } else { 64u64 }
+    let out = Vec.with_capacity<u16>(cap)
     if addr == 0u32 { return out }
     for i in 0u64..max_chars {
         let c = vm.read_u16(addr + (i * 2u64).to_u32())
@@ -261,12 +300,14 @@ pub fn write_utf16_be_nul(mut vm: ps3_vm.GuestVm, addr: u32, chars: [u16]) {
     vm.write_u16(addr + (chars.len() * 2u64).to_u32(), 0u16)
 }
 
+@inline
 @overflow(wrap)
 pub fn splitmix64_next(state: u64) -> u64 {
     let s = state + 0x9E3779B97F4A7C15u64
     s
 }
 
+@inline
 @overflow(wrap)
 pub fn splitmix64_mix(state: u64) -> u64 {
     let z = state
@@ -275,10 +316,12 @@ pub fn splitmix64_mix(state: u64) -> u64 {
     z ^ (z >> 31u64)
 }
 
+@inline
 pub fn align_up_u32(val: u32, align: u32) -> u32 {
     ps3_vm.align_up(val, align)
 }
 
+@inline
 pub fn is_pow2_u32(val: u32) -> bool {
     val != 0u32 && (val & (val - 1u32)) == 0u32
 }

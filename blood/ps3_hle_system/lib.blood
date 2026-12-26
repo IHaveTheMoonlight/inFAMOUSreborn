@@ -64,14 +64,20 @@ pub fn path_sep() -> str {
 
 pub fn normalize_slashes(p: str) -> str {
     let raw: [u8] = p
+    let has_bs = false
+    for i in 0u64..raw.len() {
+        if raw[i] == 92u8 {
+            has_bs = true
+            break
+        }
+    }
+    if !has_bs {
+        return p.clone()
+    }
     let out = std.bytes.Bytes.with_capacity(raw.len())
     for i in 0u64..raw.len() {
         let c = raw[i]
-        if c == 92u8 {
-            out.push_byte(47u8)
-        } else {
-            out.push_byte(c)
-        }
+        out.push_byte(if c == 92u8 { 47u8 } else { c })
     }
     (try out.into_str()).ok() ?? ""
 }
@@ -83,20 +89,16 @@ pub fn path_join(base: str, child: str) -> str {
     let last = b[b.len() - 1u64]
     let c: [u8] = child
     let first = c[0u64]
-    let out = std.bytes.Bytes.with_capacity(b.len() + c.len() + 1u64)
-    out.push_bytes(b)
     let has_end = (last == 47u8) || (last == 92u8)
     let has_start = (first == 47u8) || (first == 92u8)
-    if has_end && has_start {
-        for i in 1u64..c.len() {
-            out.push_byte(c[i])
-        }
-    } else if !has_end && !has_start {
+    let extra: u64 = if !has_end && !has_start { 1u64 } else { 0u64 }
+    let c_start: u64 = if has_end && has_start { 1u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(b.len() + (c.len() - c_start) + extra)
+    out.push_bytes(b)
+    if extra == 1u64 {
         out.push_byte(47u8)
-        out.push_bytes(c)
-    } else {
-        out.push_bytes(c)
     }
+    out.push_bytes(c[c_start..c.len()])
     (try out.into_str()).ok() ?? ""
 }
 
@@ -115,10 +117,9 @@ pub fn parent_path(p: str) -> str {
     }
     if idx < 0i64 { return "." }
     if idx == 0i64 { return "/" }
-    let out = std.bytes.Bytes.with_capacity(idx.to_u64())
-    for i in 0u64..idx.to_u64() {
-        out.push_byte(raw[i])
-    }
+    let n = idx.to_u64()
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(raw[0u64..n])
     (try out.into_str()).ok() ?? "."
 }
 
@@ -190,19 +191,21 @@ pub fn str_cmp_lex(a: str, b: str) -> i32 {
 }
 
 pub fn str_slice_bytes(b: [u8], from: u64, to: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(if to > from { to - from } else { 0u64 })
-    for i in from..to {
-        out.push_byte(b[i])
-    }
-    out.into_str_lossy()
+    if to <= from { return "" }
+    std.text.from_utf8_lossy(b[from..to])
 }
 
 pub fn bytes_to_str_nul(b: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(b.len())
+    let end = b.len()
     for i in 0u64..b.len() {
-        if b[i] == 0u8 { break }
-        out.push_byte(b[i])
+        if b[i] == 0u8 {
+            end = i
+            break
+        }
     }
+    if end == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(b[0u64..end])
     (try out.into_str()).ok() ?? ""
 }
 
@@ -232,10 +235,14 @@ pub fn trim_ascii_ws(s: str) -> str {
     while end > start && (b[end - 1u64] == 32u8 || b[end - 1u64] == 9u8 || b[end - 1u64] == 13u8 || b[end - 1u64] == 10u8) {
         end = end - 1u64
     }
-    let out = std.bytes.Bytes.with_capacity(end - start)
-    for i in start..end {
-        out.push_byte(b[i])
+    if start == 0u64 && end == b.len() {
+        return s.clone()
     }
+    if end == start {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(b[start..end])
     (try out.into_str()).ok() ?? ""
 }
 
@@ -282,16 +289,50 @@ pub fn parse_i32_ascii(s: str) -> Option<i32> {
     }
 }
 
+@overflow(wrap)
 pub fn push_u64_padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
-    let tmp = std.bytes.Bytes.new()
-    tmp.push_u64(value)
-    let len = tmp.len()
-    if len < width {
-        for _i in 0u64..(width - len) {
+    if width == 2u64 && value < 100u64 {
+        let v = value.to_u32()
+        let tens = (v * 103u32) >> 10u32
+        let ones = v - tens * 10u32
+        out.push_byte((48u32 + tens).to_u8())
+        out.push_byte((48u32 + ones).to_u8())
+        return
+    }
+    if width == 4u64 && value < 10000u64 {
+        let v = value.to_u32()
+        let hi = v / 100u32
+        let lo = v - hi * 100u32
+        let d0 = (hi * 103u32) >> 10u32
+        let d1 = hi - d0 * 10u32
+        let d2 = (lo * 103u32) >> 10u32
+        let d3 = lo - d2 * 10u32
+        out.push_byte((48u32 + d0).to_u8())
+        out.push_byte((48u32 + d1).to_u8())
+        out.push_byte((48u32 + d2).to_u8())
+        out.push_byte((48u32 + d3).to_u8())
+        return
+    }
+    let buf: [u8; 20] = [48u8; 20]
+    let pos: u64 = 20u64
+    let v = value
+    if v == 0u64 {
+        pos = 19u64
+    } else {
+        while v > 0u64 {
+            pos = pos - 1u64
+            let q = v / 10u64
+            buf[pos] = (48u64 + (v - q * 10u64)).to_u8()
+            v = q
+        }
+    }
+    let n = 20u64 - pos
+    if n < width {
+        for _i in 0u64..(width - n) {
             out.push_byte(48u8)
         }
     }
-    out.push_bytes(tmp.view_of())
+    out.push_bytes(buf[pos..20u64])
 }
 
 pub fn u64_to_str(value: u64) -> str {

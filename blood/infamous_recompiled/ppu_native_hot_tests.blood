@@ -202,7 +202,7 @@ test "ppu_native_hot_00369118 BSP segment clip splits, merges, and respects max_
     assert f32_near(vm.read_f32(0x01002040u32), 0.0f32, 1e-5f32)
     assert f32_near(vm.read_f32(0x01002044u32), 0.75f32, 1e-5f32)
     assert f32_near(std.f32.from_bits(vm.read_u128(0x01002010u32).w0), 1.0f32, 1e-5f32)
-    assert vm.read_u32(0x01002050u32) == 1u32
+    assert vm.read_u32(0x01002050u32) == 0x01001110u32
 
     // Restore single-node tree for remaining edge cases
     vm.write_u16(0x01001204u32, 0xFFFFu16)
@@ -369,7 +369,7 @@ test "ppu_native_hot_002CF5C8 descriptor batch packer & 00287058 inner loops" {
     assert vm.read_u32(item1 + 4u32) == 1u32
     assert vm.read_u32(item2 + 4u32) == 2u32
     assert ready == 2i32
-    assert ppu_native_hot_count() == 13u64
+    assert ppu_native_hot_count() == 15u64
 }
 
 @budget(max_heap_allocs: 0)
@@ -435,4 +435,301 @@ test "ppu_native_004BCB70_and_004A1068_fills" {
     assert vm.read_u32(buf_hdr + 4u32) == 8u32
     assert vm.read_u8(buf_data + 3u32) == 0x5Au8
     assert vm.read_u8(buf_data + 7u32) == 0x5Au8
+}
+
+test "ppu_native_hot_00369118 edge CR/XER/FPR and NaN plane behavior" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let ctx = ps3_cpu_state.PpuContext.new()
+
+    ctx.gpr[2] = 0x01008000u64
+    vm.write_u32(0x01008000u32 - 0x7AA0u32, 0x01009000u32)
+    vm.write_u32(0x01009000u32 - 0x7F80u32, 0x01003000u32)
+    vm.write_u32(0x01009000u32 - 0x7F84u32, 0x01003010u32)
+    vm.write_f32(0x01009000u32 - 0x7FECu32, 0.001f32)
+    vm.write_u128(0x01003000u32, u128_f(1.0f32, 1.0f32, 1.0f32, 1.0f32))
+    vm.write_u128(0x01003010u32, ps3_core.U128 {
+        w0: 0x10111213u32,
+        w1: 0x00010203u32,
+        w2: 0x00010203u32,
+        w3: 0x00010203u32,
+    })
+
+    vm.write_u32(0x01001000u32, 0x01001100u32)
+    vm.write_u32(0x01001008u32, 0x01001200u32)
+    vm.write_u16(0x01001018u32, 0xFFFFu16) // empty root
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01001210u64
+    ctx.gpr[9] = 4u64
+    ctx.gpr[10] = 0x01002000u64
+    ctx.cr = 0x1234567Du32
+    ctx.xer = 0xFFFFFFFFu32
+    ctx.fpr[8] = 9.0f64
+    ctx.fpr[9] = 9.0f64
+    ppu_native_00369118(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0u64
+    assert ctx.xer == 0xDFFFFFFFu32
+    assert ctx.cr == 0x12345672u32
+    assert ctx.fpr[8] == 0.001f32.to_f64()
+    assert ctx.fpr[9] == 1.0f64
+
+    // Single-node tree, plane x=0, both children leaves
+    vm.write_u16(0x01001018u32, 0u16)
+    vm.write_u128(0x01001100u32, u128_f(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u16(0x01001200u32, 0u16)
+    vm.write_u16(0x01001202u32, 0xFFFFu16)
+    vm.write_u16(0x01001204u32, 0xFFFFu16)
+
+    // NaN in p0 only: d1 > eps with d0 NaN falls into go_back -> back leaf flag=0 => 0 records
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    ctx.vr[2] = u128_f(nan, 0.0f32, 0.0f32, 1.0f32)
+    ctx.vr[3] = u128_f(2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01001210u64
+    ctx.gpr[9] = 4u64
+    ctx.cr = 0xDEADBEEFu32
+    ctx.xer = 0xFFFFFFFFu32
+    ctx.fpr[8] = 9.0f64
+    ctx.fpr[9] = 9.0f64
+    ppu_native_00369118(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0u64
+    assert ctx.xer == 0xDFFFFFFFu32
+    assert ctx.cr == 0xDEADBEE2u32
+    assert ctx.fpr[8] == 0.001f32.to_f64()
+    assert ctx.fpr[9] == 1.0f64
+
+    // NaN on both endpoints: neither test passes -> front leaf flag=1 => 1 record
+    ctx.vr[2] = u128_f(nan, 0.0f32, 0.0f32, 1.0f32)
+    ctx.vr[3] = u128_f(nan, 0.0f32, 0.0f32, 1.0f32)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01001210u64
+    ctx.gpr[9] = 4u64
+    ctx.cr = 0xDEADBEEFu32
+    ctx.xer = 0xFFFFFFFFu32
+    ctx.fpr[8] = 9.0f64
+    ctx.fpr[9] = 9.0f64
+    ppu_native_00369118(mut ctx, mut vm)
+    assert ctx.gpr[3] == 1u64
+    assert ctx.xer == 0xDFFFFFFFu32
+    assert ctx.cr == 0xDEADBEE2u32
+    assert ctx.fpr[8] == 0.001f32.to_f64()
+    assert ctx.fpr[9] == 1.0f64
+    assert f32_near(vm.read_f32(0x01002040u32), 0.0f32, 1e-5f32)
+    assert f32_near(vm.read_f32(0x01002044u32), 1.0f32, 1e-5f32)
+
+    // max_out == count == 0: early return with CR0 EQ (2), max_out result
+    ctx.vr[2] = u128_f(-3.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.vr[3] = u128_f(-1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[4] = 0x01001210u64
+    ctx.gpr[9] = 0u64
+    ctx.cr = 0x1111111Fu32
+    ctx.xer = 0xFFFFFFFFu32
+    ctx.fpr[8] = 9.0f64
+    ppu_native_00369118(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0u64
+    assert ctx.xer == 0xDFFFFFFFu32
+    assert ctx.cr == 0x11111112u32
+    assert ctx.fpr[8] == 0.001f32.to_f64()
+    assert ctx.fpr[9] == 1.0f64
+
+    // count(0) > max_out(-1): early return CR0 GT (4), r3 = sign-extended max_out
+    ctx.gpr[3] = 0x01001000u64
+    ctx.gpr[9] = 0xFFFFFFFFFFFFFFFFu64
+    ctx.cr = 0x1111111Fu32
+    ctx.xer = 0xFFFFFFFFu32
+    ppu_native_00369118(mut ctx, mut vm)
+    assert ctx.gpr[3] == 0xFFFFFFFFFFFFFFFFu64
+    assert ctx.xer == 0xDFFFFFFFu32
+    assert ctx.cr == 0x11111114u32
+}
+
+test "ppu_native_00337030 BVH traversal edges, stack pop, and NaN fallback" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let ctx = ps3_cpu_state.PpuContext.new()
+
+    ctx.gpr[2] = 0x01008000u64
+    vm.write_u32(0x01008000u32 - 0x7B24u32, 0x01009000u32)
+    vm.write_f32(0x01009000u32 - 0x7FE8u32, 0.001f32)
+
+    let tree = 0x01001000u32
+    let aabb = 0x01002000u32
+    let node0 = 0x01003000u32
+    let node1 = 0x01003100u32
+    let node2 = 0x01003200u32
+    let node3 = 0x01003300u32
+
+    // Empty root -> 0, CR0 EQ, upper CR bits preserved
+    vm.write_u32(tree + 4u32, 0u32)
+    ctx.gpr[3] = tree.to_u64()
+    ctx.gpr[4] = aabb.to_u64()
+    ctx.cr = 0xDEADBEEFu32
+    ppu_native_00337030(mut ctx, vm)
+    assert ctx.gpr[3] == 0u64
+    assert ctx.cr == 0xDEADBEE2u32
+
+    // Node0 plane x=0, left=node1, right=node2
+    vm.write_u128(node0, u128_f(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u32(node0 + 0x10u32, node1)
+    vm.write_u32(node0 + 0x14u32, node2)
+    // Node1 plane z=0 straddle leaf, Node2 plane y=0 back-side leaf
+    vm.write_u128(node1, u128_f(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+    vm.write_u32(node1 + 0x10u32, 0u32)
+    vm.write_u32(node1 + 0x14u32, 0u32)
+    vm.write_u128(node2, u128_f(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+    vm.write_u32(node2 + 0x10u32, 0u32)
+    vm.write_u32(node2 + 0x14u32, 0u32)
+    // Node3 plane x=10 leaf
+    vm.write_u128(node3, u128_f(1.0f32, 0.0f32, 0.0f32, 10.0f32))
+    vm.write_u32(node3 + 0x10u32, 0u32)
+    vm.write_u32(node3 + 0x14u32, 0u32)
+
+    vm.write_u32(tree + 4u32, node0)
+
+    // x straddles, y is on back side (pop left from stack), z straddles -> result 1
+    vm.write_u128(aabb, u128_f(-1.0f32, -2.0f32, -1.0f32, 0.0f32))
+    vm.write_u128(aabb + 0x10u32, u128_f(2.0f32, -1.0f32, 1.0f32, 0.0f32))
+    ctx.gpr[3] = tree.to_u64()
+    ctx.gpr[4] = aabb.to_u64()
+    ctx.cr = 0x1234567Bu32
+    ppu_native_00337030(mut ctx, vm)
+    assert ctx.gpr[3] == 1u64
+    assert ctx.cr == 0x12345672u32
+
+    // Ordered x in [2,3]: traverses right to node3, goes left to 0 -> result 0
+    vm.write_u32(node0 + 0x10u32, 0u32)
+    vm.write_u32(node0 + 0x14u32, node3)
+    vm.write_u128(aabb, u128_f(2.0f32, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(aabb + 0x10u32, u128_f(3.0f32, 1.0f32, 0.0f32, 0.0f32))
+    ctx.gpr[3] = tree.to_u64()
+    ctx.gpr[4] = aabb.to_u64()
+    ctx.cr = 0x1234567Bu32
+    ppu_native_00337030(mut ctx, vm)
+    assert ctx.gpr[3] == 0u64
+    assert ctx.cr == 0x12345672u32
+
+    // NaN in AABB forces straddle branch at both nodes -> result 1 (not 0)
+    let nan = std.f32.from_bits(0x7FC00000u32)
+    vm.write_u128(aabb, u128_f(nan, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(aabb + 0x10u32, u128_f(3.0f32, 1.0f32, 0.0f32, 0.0f32))
+    ctx.gpr[3] = tree.to_u64()
+    ctx.gpr[4] = aabb.to_u64()
+    ppu_native_00337030(mut ctx, vm)
+    assert ctx.gpr[3] == 1u64
+
+    // Dispatcher registration check (right-child null directly yields 1)
+    vm.write_u32(node0 + 0x14u32, 0u32)
+    vm.write_u128(aabb, u128_f(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(aabb + 0x10u32, u128_f(2.0f32, 1.0f32, 0.0f32, 0.0f32))
+    ctx.gpr[3] = tree.to_u64()
+    ctx.gpr[4] = aabb.to_u64()
+    assert dispatch_ppu_lifted(0x00337030u32, mut ctx, mut vm)
+    assert ctx.gpr[3] == 1u64
+    assert (ctx.cr & 0xFu32) == 2u32
+}
+
+test "ppu_native_00385700 OBB transform, unaligned output, and zero-extended ABI" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let ctx = ps3_cpu_state.PpuContext.new()
+
+    ctx.gpr[2] = 0x01008000u64
+    let toc = 0x01009000u32
+    let half_ea = 0x01003000u32
+    vm.write_u32(0x01008000u32 - 0x7A00u32, toc)
+    vm.write_u32(toc - 0x7DBCu32, half_ea)
+    vm.write_u128(half_ea, u128_f(0.5f32, 0.25f32, 0.75f32, 1.0f32))
+
+    let aabb = 0x01002000u32
+    let mat = 0x01002100u32
+    vm.write_u128(aabb, u128_f(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(aabb + 0x10u32, u128_f(2.0f32, 4.0f32, 6.0f32, 0.0f32))
+
+    // Identity rotation + translation (10,20,30)
+    vm.write_u128(mat, u128_f(1.0f32, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(mat + 0x10u32, u128_f(0.0f32, 1.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(mat + 0x20u32, u128_f(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+    vm.write_u128(mat + 0x30u32, u128_f(10.0f32, 20.0f32, 30.0f32, 1.0f32))
+
+    let out_ea = 0x01004008u32
+    ctx.gpr[3] = 0xDEADBEEF00000000u64 | out_ea.to_u64()
+    ctx.gpr[4] = aabb.to_u64()
+    ctx.gpr[5] = mat.to_u64()
+    ppu_native_00385700(mut ctx, mut vm)
+    assert ctx.gpr[3] == out_ea.to_u64()
+    let mn = vm.read_u128(0x01004000u32)
+    let mx = vm.read_u128(0x01004010u32)
+    assert mn == u128_f(10.0f32, 20.0f32, 30.0f32, 1.0f32)
+    assert mx == u128_f(12.0f32, 24.0f32, 36.0f32, 1.0f32)
+
+    // Signed matrix entries exercise abs() in extent expansion
+    vm.write_u128(mat, u128_f(0.0f32, 2.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(mat + 0x10u32, u128_f(-2.0f32, 0.0f32, 0.0f32, 0.0f32))
+    vm.write_u128(mat + 0x20u32, u128_f(0.0f32, 0.0f32, 1.0f32, 0.0f32))
+    vm.write_u128(mat + 0x30u32, u128_f(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    ctx.gpr[3] = 0x01005000u64
+    assert dispatch_ppu_lifted(0x00385700u32, mut ctx, mut vm)
+    assert ctx.gpr[3] == 0x01005000u64
+    let mn2 = vm.read_u128(0x01005000u32)
+    let mx2 = vm.read_u128(0x01005010u32)
+    assert mn2 == u128_f(-8.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert mx2 == u128_f(0.0f32, 4.0f32, 6.0f32, 0.0f32)
+}
+
+test "ppu_native_0047B898 unrolled SIMD table search and remainders" {
+    let vm = ps3_vm.GuestVm.new()
+    let _ = vm.map_region(0x01000000u32, 0x10000u32, ps3_vm.PROT_RW)
+    let hdr = 0x01000000u32
+    let data = 0x01000100u32
+    let needle_ea = 0x01000010u32
+    let count: u32 = 38u32
+    vm.write_u32(hdr, data)
+    vm.write_u32(hdr + 4u32, count)
+    for j in 0u32..count {
+        vm.write_u32(data + j * 4u32, 0x10000000u32 + j * 13u32)
+    }
+    let ctx = ps3_cpu_state.PpuContext.new()
+    ctx.gpr[3] = hdr.to_u64()
+    ctx.gpr[4] = needle_ea.to_u64()
+
+    // Hit in second unrolled 16-entry block, first vector lane (index 17)
+    vm.write_u32(needle_ea, 0x10000000u32 + 17u32 * 13u32)
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 17u64
+
+    // Hit in first block, fourth vector lane (index 13)
+    ctx.gpr[3] = hdr.to_u64()
+    vm.write_u32(needle_ea, 0x10000000u32 + 13u32 * 13u32)
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 13u64
+
+    // Hit in 4-wide remainder (index 35)
+    ctx.gpr[3] = hdr.to_u64()
+    vm.write_u32(needle_ea, 0x10000000u32 + 35u32 * 13u32)
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 35u64
+
+    // Hit in scalar tail (index 37)
+    ctx.gpr[3] = hdr.to_u64()
+    vm.write_u32(needle_ea, 0x10000000u32 + 37u32 * 13u32)
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 37u64
+
+    // Not found -> -1
+    ctx.gpr[3] = hdr.to_u64()
+    vm.write_u32(needle_ea, 0xDEAD0000u32)
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 0xFFFFFFFFFFFFFFFFu64
+
+    // Small scalar-only table and empty table
+    ctx.gpr[3] = hdr.to_u64()
+    vm.write_u32(hdr + 4u32, 1u32)
+    vm.write_u32(needle_ea, 0x10000000u32)
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 0u64
+    ctx.gpr[3] = hdr.to_u64()
+    vm.write_u32(hdr + 4u32, 0u32)
+    ppu_native_0047B898(mut ctx, vm)
+    assert ctx.gpr[3] == 0xFFFFFFFFFFFFFFFFu64
 }

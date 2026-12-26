@@ -38,8 +38,28 @@ static u32 s_gcm_context_ea = 0;
 #endif
 #if defined(__GNUC__) || defined(__clang__)
 #define GCM_PREFETCH_R(ptr) __builtin_prefetch((ptr), 0, 1)
+#define GCM_FORCEINLINE     __attribute__((always_inline)) inline
+#define GCM_NOINLINE        __attribute__((noinline))
+#define GCM_RESTRICT        __restrict__
+#define GCM_ATOMIC_LOAD_RELX_U32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#define GCM_ATOMIC_LOAD_ACQ_U32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define GCM_ATOMIC_STORE_REL_U32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define GCM_ATOMIC_LOAD_ACQ_PTR(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define GCM_FENCE_ACQ()                __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define GCM_FENCE_REL()                __atomic_thread_fence(__ATOMIC_RELEASE)
 #else
 #define GCM_PREFETCH_R(ptr) ((void)0)
+#define GCM_FORCEINLINE     __forceinline
+#define GCM_NOINLINE        __declspec(noinline)
+#define GCM_RESTRICT        __restrict
+static inline u32 gcm_msvc_load_acq_u32(volatile u32* p) { u32 v = *p; _ReadBarrier(); return v; }
+static inline void gcm_msvc_store_rel_u32(volatile u32* p, u32 v) { _WriteBarrier(); *p = v; }
+#define GCM_ATOMIC_LOAD_RELX_U32(p)    (*(p))
+#define GCM_ATOMIC_LOAD_ACQ_U32(p)     gcm_msvc_load_acq_u32(p)
+#define GCM_ATOMIC_STORE_REL_U32(p, v) gcm_msvc_store_rel_u32((p), (v))
+#define GCM_ATOMIC_LOAD_ACQ_PTR(p)     (*(p))
+#define GCM_FENCE_ACQ()                _ReadWriteBarrier()
+#define GCM_FENCE_REL()                _ReadWriteBarrier()
 #endif
 
 #ifdef _WIN32
@@ -417,6 +437,18 @@ static const int s_valid_pitch_count = sizeof(s_valid_pitches) / sizeof(s_valid_
  * API implementations -- Initialization
  * -----------------------------------------------------------------------*/
 
+/* Tentative definitions for FIFO walker & drain trackers (reset by cellGcmInit). */
+static u32 s_fifo_getoff;
+static u32 s_last_ring_off;
+static u32 s_fifo_calloff;
+static u32 s_last_pub_get;
+static u32 s_last_drained_off;
+static u32 s_last_tex_iogen;
+static int s_fifo_burned;
+static int s_fifo_stuck;
+static u32 s_fifo_stuck_last;
+static int s_title_overran;
+
 static inline void GCM_PENDING_RESET_FOR_INIT(void);
 
 /* NID: 0xB2E761D4 */
@@ -496,6 +528,16 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
     vm_write32(GCM_CONTROL_GUEST_ADDR + 0, 0);
     vm_write32(GCM_CONTROL_GUEST_ADDR + 4, 0);
     vm_write32(GCM_CONTROL_GUEST_ADDR + 8, 0);
+    s_fifo_getoff = 0;
+    s_last_ring_off = 0;
+    s_fifo_calloff = 0;
+    s_last_pub_get = 0;
+    s_last_drained_off = 0xFFFFFFFFu;
+    s_last_tex_iogen = 0;
+    s_fifo_burned = 0;
+    s_fifo_stuck = 0;
+    s_fifo_stuck_last = 0xFFFFFFFFu;
+    s_title_overran = 0;
 
     /* Watch SPU DMA for pushbuffers. A title that builds its command stream on
      * an SPU never tells libgcm where that stream is, so the write is the only
@@ -715,7 +757,6 @@ static inline void GCM_PENDING_RESET_FOR_INIT(void)
 
 /* Called by the vblank ticker thread. NO guest code -- advance the vblank count
  * and mark a vblank+flip tick pending for the main thread to deliver. */
-static u32 s_fifo_getoff;   /* tentative: defined below */
 
 void cellGcm_request_tick(void)
 {
@@ -889,6 +930,13 @@ static u32 gcm_ea2io(u32 ea);   /* defined with the wrap callback below */
 static u32 s_fifo_getoff  = 0;
 static u32 s_last_ring_off = 0;   /* last offset the walker actually consumed */
 static u32 s_fifo_calloff = 0;
+static u32 s_last_pub_get = 0xFFFFFFFFu;
+static u32 s_last_drained_off = 0xFFFFFFFFu;
+static u32 s_last_tex_iogen = 0;
+static int s_fifo_burned = 0;
+static int s_fifo_stuck = 0;
+static u32 s_fifo_stuck_last = 0xFFFFFFFFu;
+static int s_title_overran = 0;
 
 /* ---------------------------------------------------------------------------
  * 2D transfer engines (FIFO subchannels != 0).
@@ -1279,9 +1327,12 @@ int cellGcm_take_flip_pending_synced(void)
  * register advances at most one fence per tick, so every value is observable
  * for >= 16 ms, like hardware. (Throttling the DRAIN at fence boundaries
  * instead starved wrap recycles and wedged the backend -- don't.) */
-#define GCM_REF_QLEN 4096
+#define GCM_REF_QLEN 4096u
+#define GCM_REF_QMASK (GCM_REF_QLEN - 1u)
+_Static_assert((GCM_REF_QLEN & GCM_REF_QMASK) == 0u, "GCM_REF_QLEN must be a power of 2");
 static u32 s_ref_q[GCM_REF_QLEN];
-static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer+consumer: the ticker */
+static volatile u32 s_ref_qhead = 0, s_ref_qtail = 0;   /* single producer (FIFO walker), locked consumer */
+static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
 
 /* A JUMP/CALL whose target has no IO mapping must not be taken. Taking one
  * teleports the walker into unmapped space, where it can never reach `put`
@@ -1467,16 +1518,23 @@ static void gcm_fifo_dump_around(u32 getoff)
 
 static void gcm_ref_push_at(u32 v, u32 getoff)
 {
-    { static int _d = -1; if (_d < 0) _d = getenv("GCM_REFLOG") ? 1 : 0;
-      if (_d) fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff); }
-    u32 t = s_ref_qtail;
-    if (t - s_ref_qhead >= GCM_REF_QLEN) {   /* overflow: drop oldest (keeps liveness) */
-        s_ref_qhead++;
-        static int _o = 0;
-        if ((_o < 4 && _o++ < 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
+    { static int _d = -1;
+      if (__builtin_expect(_d < 0, 0)) _d = getenv("GCM_REFLOG") ? 1 : 0;
+      if (__builtin_expect(_d, 0)) fprintf(stderr, "[refq] drained fence 0x%X at getoff=%08X\n", v, getoff); }
+    const u32 t = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qtail);
+    if (__builtin_expect(t - GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qhead) >= GCM_REF_QLEN, 0)) {
+        /* Overflow: serialize dropping oldest with concurrent ref polls. */
+        AcquireSRWLockExclusive(&s_ref_pub_lock);
+        const u32 h = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
+        if (t - h >= GCM_REF_QLEN) {
+            GCM_ATOMIC_STORE_REL_U32(&s_ref_qhead, h + 1u);
+            static int _o = 0;
+            if ((_o < 4 && _o++ < 4)) fprintf(stderr, "[cellGcmSys] fence queue overflow -- oldest dropped\n");
+        }
+        ReleaseSRWLockExclusive(&s_ref_pub_lock);
     }
-    s_ref_q[t % GCM_REF_QLEN] = v;
-    s_ref_qtail = t + 1;
+    s_ref_q[t & GCM_REF_QMASK] = v;
+    GCM_ATOMIC_STORE_REL_U32(&s_ref_qtail, t + 1u);
 }
 
 /* Global fence-publication counter: lets the lwmutex convoy trace correlate a
@@ -1494,20 +1552,23 @@ unsigned long long ps3_qpc_us(void)
     return (unsigned long long)(n.QuadPart / (f.QuadPart / 1000000));
 }
 
-static void gcm_ref_publish_one(void)
+static int gcm_ref_publish_one(void)
 {
-    u32 h = s_ref_qhead;
-    if (h == s_ref_qtail) return;
-    vm_write32(GCM_CONTROL_GUEST_ADDR + 8, s_ref_q[h % GCM_REF_QLEN]);
+    const u32 h = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
+    if (h == GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail)) return 0;
+    const u32 val = s_ref_q[h & GCM_REF_QMASK];
+    vm_write32(GCM_CONTROL_GUEST_ADDR + 8, val);
     /* stderr, deliberately: [DRAIN] uses printf and stdout is block-buffered
      * when redirected, so its interleaving with an stderr probe is not a
      * timeline. Same stream = same ordering. */
-    { static int _rd = -1; if (_rd < 0) _rd = getenv("GCM_REFPUB") ? 1 : 0;
-      if (_rd) { static unsigned long _n = 0; if (++_n <= 24)
+    { static int _rd = -1;
+      if (__builtin_expect(_rd < 0, 0)) _rd = getenv("GCM_REFPUB") ? 1 : 0;
+      if (__builtin_expect(_rd, 0)) { static unsigned long _n = 0; if (++_n <= 24)
         fprintf(stderr, "[refpub] t=%lluus #%lu wrote 0x%08X -> readback 0x%08X\n", ps3_qpc_us(), _n,
-                s_ref_q[h % GCM_REF_QLEN], vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
-    s_ref_qhead = h + 1;
+                val, vm_read32(GCM_CONTROL_GUEST_ADDR + 8)); } }
+    GCM_ATOMIC_STORE_REL_U32(&s_ref_qhead, h + 1u);
     g_gcm_ref_pub_count++;
+    return 1;
 }
 
 /* Read-driven fence publication. cellGcmFinish / FIFO-space waits spin-read the
@@ -1559,23 +1620,37 @@ volatile long g_rsx_idle_wait = 0;
 int v243c_rfbound_on(void);                    /* v243C RFBOUND (defined below) */
 extern volatile long long g_v243c_st[16];
 static volatile long long g_v243c_last_put_qpc;
+static int s_v243c_on = -1;
+static GCM_FORCEINLINE int v243c_rfbound_on_fast(void)
+{
+    if (__builtin_expect(s_v243c_on < 0, 0)) {
+        const char* e = getenv("RFBOUND");
+        s_v243c_on = (e && *e == '1') ? 1 : 0;
+    }
+    return s_v243c_on;
+}
 void cellGcm_put_kick(void)
 {
-    if (__builtin_expect(v243c_rfbound_on(), 0)) {   /* v243C RFBOUND: guest put stores */
+    if (__builtin_expect(v243c_rfbound_on_fast(), 0)) {   /* v243C RFBOUND: guest put stores */
         LARGE_INTEGER q; QueryPerformanceCounter(&q); g_v243c_last_put_qpc = q.QuadPart; g_v243c_st[0]++; }
     /* Keep kicks made BETWEEN the last drain and entering the wait. Testing
      * idle alone lost that notification and added a full 4ms timeout. Coalesce
      * active-period stores so we do not issue a kernel call for every PUT. */
     if (!InterlockedExchange(&s_gcm_kick_pending, 1)) {
-        HANDLE ev = (HANDLE)cellGcm_fifo_kick_event();
+        HANDLE ev = (HANDLE)GCM_ATOMIC_LOAD_ACQ_PTR(&s_gcm_kick_ev);
+        if (__builtin_expect(!ev, 0)) ev = (HANDLE)cellGcm_fifo_kick_event();
         if (ev) SetEvent(ev);
     }
 }
 void cellGcm_fifo_kick_wait(unsigned ms)
 {
     static int on = -1;
-    if (on < 0) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
-    HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("GCM_FIFO_KICK"); on = (e && *e == '0') ? 0 : 1; }
+    HANDLE ev = NULL;
+    if (__builtin_expect(on, 1)) {
+        ev = (HANDLE)GCM_ATOMIC_LOAD_ACQ_PTR(&s_gcm_kick_ev);
+        if (__builtin_expect(!ev, 0)) ev = (HANDLE)cellGcm_fifo_kick_event();
+    }
     if (ev) {
         InterlockedExchange(&s_gcm_kick_pending, 0);
         WaitForSingleObject(ev, ms);
@@ -1589,7 +1664,6 @@ void cellGcm_fifo_kick_wait(unsigned ms)
  * multi-threaded; the SPSC queue head raced and publication order broke --
  * boot froze with all threads parked on fences that were never published in
  * order). TryAcquire: a contended poll just reads the current ref. */
-static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
 /* v207: where the FIFO thread is (main.cpp frame_clock + rf_wait_pumping): 0 other, 1 idle kick wait, 2 walking the FIFO,
  * 3 present/hand-off, 4 window pump, 5 waiting for the render thread. [REFPOLL] splits dry polls by it. */
 volatile int g_fifo_where = 0;
@@ -1609,9 +1683,7 @@ volatile int g_v243c_fifo_gpuwait = 0;
 volatile long long g_v243c_st[16];
 int v243c_rfbound_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("RFBOUND"); on = (e && *e == '1') ? 1 : 0; }
-    return on;
+    return v243c_rfbound_on_fast();
 }
 static volatile long long g_v243c_last_put_qpc = 0;
 static void v243c_fence_note(void)
@@ -1635,17 +1707,24 @@ static void v243c_fence_note(void)
     last = now.QuadPart;
     g_v243c_st[7] = now.QuadPart;
 }
-void cellGcm_ref_on_poll(void)
+static unsigned long long s_fast_dry_polls;
+static unsigned long long s_fast_dry_where[8];
+
+static GCM_NOINLINE void cellGcm_ref_on_poll_slow(void)
 {
-    if (__builtin_expect(v243c_rfbound_on(), 0)) v243c_fence_note();   /* v243C RFBOUND */
     /* Pace: leave each published value observable for >= ~200us of spins
      * (equality-waiters at any poll rate see every value; still ~5000/s so
      * loading's fence storms clear in seconds, not minutes). */
     static LARGE_INTEGER s_freq;
+    static LONGLONG s_rep_interval = 0;
     static volatile LONGLONG s_last_pub;
+    static LONGLONG g_base = -1, g_ab = -1;
     if (!TryAcquireSRWLockExclusive(&s_ref_pub_lock))
         return;
-    if (!s_freq.QuadPart) QueryPerformanceFrequency(&s_freq);
+    if (__builtin_expect(!s_freq.QuadPart, 0)) {
+        QueryPerformanceFrequency(&s_freq);
+        s_rep_interval = s_freq.QuadPart * 10;
+    }
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     /* v85: gap configurable (GCM_REF_GAP_US, default 200). inFamous' frame-begin fence wait
      * (func_001167C4, usleep(5) loop on ctrl->ref) is an INEQUALITY wait, so a backlog of
@@ -1653,24 +1732,38 @@ void cellGcm_ref_on_poll(void)
      * mask 1 uses GCM_REF_GAP_AB_US (default 10). [REFPOLL] says which limit applies:
      * "queued" polls = a drained fence was waiting for the pacing gap, "dry" = the FIFO
      * walker had not reached the fence yet. */
-    static LONGLONG g_base = -1, g_ab = -1;
-    if (g_base < 0) { const char* e = getenv("GCM_REF_GAP_US"); long us = e ? atol(e) : 10;
-                      const char* a = getenv("GCM_REF_GAP_AB_US"); long ua = a ? atol(a) : 10;
-                      g_ab = (LONGLONG)ua * s_freq.QuadPart / 1000000; g_base = (LONGLONG)us * s_freq.QuadPart / 1000000;
-                      fprintf(stderr, "[REFPOLL] v85 fence publication gap %ld us (A/B phase 1: %ld us)%c", us, ua, 10); }
+    if (__builtin_expect(g_base < 0, 0)) {
+        const char* e = getenv("GCM_REF_GAP_US"); long us = e ? atol(e) : 10;
+        const char* a = getenv("GCM_REF_GAP_AB_US"); long ua = a ? atol(a) : 10;
+        g_ab = (LONGLONG)ua * s_freq.QuadPart / 1000000;
+        g_base = (LONGLONG)us * s_freq.QuadPart / 1000000;
+        fprintf(stderr, "[REFPOLL] v85 fence publication gap %ld us (A/B phase 1: %ld us)%c", us, ua, 10);
+    }
     extern volatile int g_ab_mask;
-    LONGLONG min_gap = (g_ab_mask == 1) ? g_ab : g_base;
+    const LONGLONG min_gap = (g_ab_mask == 1) ? g_ab : g_base;
     int dry = 0;
     static unsigned long long st_polls, st_queued, st_dry, st_depth; static LONGLONG st_t0;
     st_polls++;
-    { u32 dep = s_ref_qtail - s_ref_qhead; if (dep) { st_queued++; st_depth += dep; } else { st_dry++; s_dry_where[g_fifo_where & 7]++; } }
-    if (now.QuadPart - s_last_pub >= min_gap) {
-        gcm_ref_publish_one();
-        s_last_pub = now.QuadPart;
-        dry = (s_ref_qhead == s_ref_qtail);
+    const u32 h0 = GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead);
+    const u32 t0 = GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail);
+    const u32 dep = t0 - h0;
+    if (dep) {
+        st_queued++;
+        st_depth += dep;
+        if (now.QuadPart - s_last_pub >= min_gap && gcm_ref_publish_one()) {
+            s_last_pub = now.QuadPart;
+            dry = (dep == 1u);
+        }
+    } else {
+        st_dry++;
+        s_dry_where[g_fifo_where & 7]++;
+        dry = 1;
     }
-    if (!st_t0) st_t0 = now.QuadPart;
-    else if (now.QuadPart - st_t0 >= s_freq.QuadPart * 10) {
+    if (__builtin_expect(!st_t0, 0)) st_t0 = now.QuadPart;
+    else if (__builtin_expect(now.QuadPart - st_t0 >= s_rep_interval, 0)) {
+        const unsigned long long fd = __atomic_exchange_n(&s_fast_dry_polls, 0ull, __ATOMIC_RELAXED);
+        st_polls += fd; st_dry += fd;
+        for (int k = 0; k < 8; k++) s_dry_where[k] += __atomic_exchange_n(&s_fast_dry_where[k], 0ull, __ATOMIC_RELAXED);
         fprintf(stderr, "[REFPOLL] 10s: %llu ref polls, %.1f%% with a drained fence queued (mean depth %.2f), %.1f%% dry (FIFO behind); gap %lld us (ab mask %d)%c",
                 st_polls, st_polls ? 100.0 * st_queued / st_polls : 0.0, st_queued ? (double)st_depth / st_queued : 0.0,
                 st_polls ? 100.0 * st_dry / st_polls : 0.0, (long long)(min_gap * 1000000 / s_freq.QuadPart), g_ab_mask, 10);
@@ -1682,8 +1775,38 @@ void cellGcm_ref_on_poll(void)
         st_polls = st_queued = st_dry = st_depth = 0; st_t0 = now.QuadPart;
     }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
-    if (dry && s_gcm_kick_ev)
-        SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
+    if (dry) {
+        HANDLE ev = (HANDLE)GCM_ATOMIC_LOAD_ACQ_PTR(&s_gcm_kick_ev);
+        if (ev && !InterlockedExchange(&s_gcm_kick_pending, 1))
+            SetEvent(ev);       /* dry: coalesce wakeups to the present thread */
+    }
+}
+
+void cellGcm_ref_on_poll(void)
+{
+    const int rfbound = v243c_rfbound_on_fast();
+    if (__builtin_expect(rfbound, 0)) v243c_fence_note();   /* v243C RFBOUND */
+    /* Common spin state: the fence queue is empty. Skip the SRW lock, QPC
+     * read, and serialized lock-inc on the 10s diagnostic counters; keep the
+     * InterlockedExchange kick fence intact so wakeup ordering is preserved. */
+    if (__builtin_expect(GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead) ==
+                         GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail) && !rfbound, 1)) {
+#if defined(__GNUC__) || defined(__clang__)
+        const unsigned long long p = __atomic_load_n(&s_fast_dry_polls, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_fast_dry_polls, p + 1ull, __ATOMIC_RELAXED);
+        const int wi = g_fifo_where & 7;
+        const unsigned long long w = __atomic_load_n(&s_fast_dry_where[wi], __ATOMIC_RELAXED);
+        __atomic_store_n(&s_fast_dry_where[wi], w + 1ull, __ATOMIC_RELAXED);
+#else
+        s_fast_dry_polls++;
+        s_fast_dry_where[g_fifo_where & 7]++;
+#endif
+        HANDLE ev = (HANDLE)GCM_ATOMIC_LOAD_ACQ_PTR(&s_gcm_kick_ev);
+        if (ev && !InterlockedExchange(&s_gcm_kick_pending, 1))
+            SetEvent(ev);
+        return;
+    }
+    cellGcm_ref_on_poll_slow();
 }
 
 /* v221C DCOAL: coalesce the 256-index words of one DRAW_INDEX_ARRAY packet (see the GCM_GEN_FAST loop below). */
@@ -1739,57 +1862,98 @@ static __attribute__((noinline)) int gcm_fifo_handle_flip_word(u32 w, u32* p_get
     return 0;
 }
 
-static __attribute__((noinline)) int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u32 count)
+static GCM_NOINLINE int gcm_fifo_handle_sema(u32 getoff, u32 type, u32 method, u32 count)
 {
+    static LARGE_INTEGER s_sema_freq;
+    static LONGLONG s_sema_wait_ticks = 0;
+    static LONGLONG s_sema_rf_thr = 0;
     int sem_blocked = 0;
+    u32 cur_page = 0xFFFFFFFFu, cur_ea_base = 0;
     for (u32 i = 0; i < count; i++) {
-        u32 dea = gcm_io2ea(getoff + 4u + i * 4u);
-        if (!dea) break;
-        u32 m = (type == 0) ? method + i * 4u : method;
-        u32 v = vm_read32(dea);
-        u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
-        { static int sn = 0; static int rd = -1; if (rd < 0) rd = getenv("GCM_RECDBG") ? 1 : 0; if (rd && (sn < 12 && sn++ < 12))
-            fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
-        if (m == 0x68u) { static unsigned long s_acq = 0; if (((++s_acq) & 0x3FFFu) == 1)
-            fprintf(stderr, "[SEMA] NV406E acquire #%lu: label 0x%X = 0x%08X, want 0x%08X%c", s_acq, la, vm_read32(la), v, 10); }
-        if (m == 0x68u) { extern void rsx_ww_bump(void); rsx_ww_bump(); }
-        if (m == 0x64u)      s_sema_offset = v;
-        else if (m == 0x6Cu) { extern void (*g_rsx_vtx_sync)(void); if (g_rsx_vtx_sync) g_rsx_vtx_sync(); vm_write32(la, v); }
-        else if (m == 0x68u && vm_read32(la) != v) {
-            static int blk = -1; static long tmo = 50;
-            static u32 w_get = 0xFFFFFFFFu; static clock_t w_t0 = 0;
-            static unsigned long n_wait = 0, n_tmo = 0;
-            if (blk < 0) { const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 1;
-                const char* t = getenv("GCM_SEMA_TIMEOUT"); if (t && *t) tmo = atol(t);
-                fprintf(stderr, "[SEMA] v50 acquire waits %s (timeout %ld ms)%c", blk ? "ON" : "OFF", tmo, 10); }
-            if (blk) {
-                clock_t now = clock();
-                if (w_get != getoff) { w_get = getoff; w_t0 = now; n_wait++;
-                    if (n_wait <= 6 || (n_wait % 20000) == 0)
-                        fprintf(stderr, "[SEMA] acquire #%lu waits: label 0x%X has 0x%08X, want 0x%08X (%lu timeouts)%c",
-                                n_wait, la, vm_read32(la), v, n_tmo, 10); }
-                for (int _p = 0; _p < 64; _p++) {
-                    if (vm_read32(la) == v) break;
-#if defined(__x86_64__) || defined(_M_X64)
-                    __builtin_ia32_pause();
-#endif
+        const u32 io = getoff + 4u + i * 4u;
+        const u32 pg = io >> 20;
+        u32 dea;
+        if (__builtin_expect(pg == cur_page, 1)) {
+            dea = cur_ea_base | (io & 0xFFFFFu);
+        } else {
+            dea = gcm_io2ea(io);
+            if (!dea) break;
+            cur_page = pg;
+            cur_ea_base = dea & ~0xFFFFFu;
+        }
+        const u32 m = (type == 0) ? method + i * 4u : method;
+        const u32 v = vm_read32(dea);
+        const u32 la = GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu);
+        { static int sn = 0; static int rd = -1;
+          if (__builtin_expect(rd < 0, 0)) rd = getenv("GCM_RECDBG") ? 1 : 0;
+          if (__builtin_expect(rd && (sn < 12 && sn++ < 12), 0))
+              fprintf(stderr, "[SEMA] m=0x%02X v=0x%08X off=0x%X\n", m, v, s_sema_offset); }
+        if (m == 0x64u) {
+            s_sema_offset = v;
+        } else if (m == 0x6Cu) {
+            extern void (*g_rsx_vtx_sync)(void);
+            if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+            vm_write32(la, v);
+        } else if (m == 0x68u) {
+            extern void rsx_ww_bump(void);
+            static unsigned long s_acq = 0;
+            u32 cur_val = vm_read32(la);
+            if (__builtin_expect(((++s_acq) & 0x3FFFu) == 1, 0))
+                fprintf(stderr, "[SEMA] NV406E acquire #%lu: label 0x%X = 0x%08X, want 0x%08X%c", s_acq, la, cur_val, v, 10);
+            rsx_ww_bump();
+            if (__builtin_expect(cur_val != v, 0)) {
+                static int blk = -1; static long tmo = 50;
+                static u32 w_get = 0xFFFFFFFFu; static clock_t w_t0 = 0;
+                static unsigned long n_wait = 0, n_tmo = 0;
+                if (__builtin_expect(blk < 0, 0)) {
+                    const char* e = getenv("GCM_SEMA_ACQUIRE"); blk = e ? atoi(e) : 1;
+                    const char* t = getenv("GCM_SEMA_TIMEOUT"); if (t && *t) tmo = atol(t);
+                    fprintf(stderr, "[SEMA] v50 acquire waits %s (timeout %ld ms)%c", blk ? "ON" : "OFF", tmo, 10);
                 }
-                if (vm_read32(la) != v) {
-                    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
-                    do { if (vm_read32(la) == v) break; SwitchToThread(); QueryPerformanceCounter(&b); }
-                    while ((b.QuadPart - a.QuadPart) * 1000000LL / f.QuadPart < 1500);
-                    if (__builtin_expect(v243c_rfbound_on(), 0)) {
-                        QueryPerformanceCounter(&b); const long long d = b.QuadPart - a.QuadPart;
-                        g_v243c_st[4] += d; g_v243c_st[6]++;
-                        if (a.QuadPart - g_v243c_st[7] < f.QuadPart / 5000) g_v243c_st[5] += d;
+                if (blk) {
+                    const clock_t now = clock();
+                    if (w_get != getoff) {
+                        w_get = getoff; w_t0 = now; n_wait++;
+                        if (n_wait <= 6 || (n_wait % 20000) == 0)
+                            fprintf(stderr, "[SEMA] acquire #%lu waits: label 0x%X has 0x%08X, want 0x%08X (%lu timeouts)%c",
+                                    n_wait, la, cur_val, v, n_tmo, 10);
                     }
+                    for (int _p = 0; _p < 64; _p++) {
+                        cur_val = vm_read32(la);
+                        if (cur_val == v) break;
+#if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+#endif
+                    }
+                    if (cur_val != v) {
+                        if (__builtin_expect(!s_sema_freq.QuadPart, 0)) {
+                            QueryPerformanceFrequency(&s_sema_freq);
+                            s_sema_wait_ticks = (s_sema_freq.QuadPart * 1500LL) / 1000000LL;
+                            s_sema_rf_thr = s_sema_freq.QuadPart / 5000LL;
+                        }
+                        LARGE_INTEGER a, b;
+                        QueryPerformanceCounter(&a);
+                        const LONGLONG limit = a.QuadPart + s_sema_wait_ticks;
+                        do {
+                            cur_val = vm_read32(la);
+                            if (cur_val == v) break;
+                            SwitchToThread();
+                            QueryPerformanceCounter(&b);
+                        } while (b.QuadPart < limit);
+                        if (__builtin_expect(v243c_rfbound_on_fast(), 0)) {
+                            QueryPerformanceCounter(&b);
+                            const long long d = b.QuadPart - a.QuadPart;
+                            g_v243c_st[4] += d; g_v243c_st[6]++;
+                            if (a.QuadPart - g_v243c_st[7] < s_sema_rf_thr) g_v243c_st[5] += d;
+                        }
+                    }
+                    if (cur_val == v) { w_get = 0xFFFFFFFFu; continue; }
+                    if ((long)(now - w_t0) * 1000L / (long)CLOCKS_PER_SEC < tmo) { sem_blocked = 1; break; }
+                    n_tmo++;
+                    if (n_tmo <= 8) fprintf(stderr, "[SEMA] acquire timed out after %ld ms: label 0x%X = 0x%08X, want 0x%08X -- skipped%c",
+                                            tmo, la, cur_val, v, 10);
+                    w_get = 0xFFFFFFFFu;
                 }
-                if (vm_read32(la) == v) { w_get = 0xFFFFFFFFu; continue; }
-                if ((long)(now - w_t0) * 1000L / (long)CLOCKS_PER_SEC < tmo) { sem_blocked = 1; break; }
-                n_tmo++;
-                if (n_tmo <= 8) fprintf(stderr, "[SEMA] acquire timed out after %ld ms: label 0x%X = 0x%08X, want 0x%08X -- skipped%c",
-                                        tmo, la, vm_read32(la), v, 10);
-                w_get = 0xFFFFFFFFu;
             }
         }
     }
@@ -1852,96 +2016,8 @@ static __attribute__((noinline)) void gcm_fifo_handle_misc_args(rsx_state* st, u
     }
 }
 
-static inline void gcm_fifo_copy_tconst(rsx_state* st, u32 method, u32 count, const u8* p, int drain_tv)
+static GCM_NOINLINE void gcm_fifo_copy_tconst_scalar(rsx_state* GCM_RESTRICT const st, u32 method, u32 count, const u8* const p)
 {
-#ifdef GCM_TC_SSE41_X86
-    if (__builtin_expect(drain_tv, 1)) {
-        u32 i0 = 0, ld = st->transform_constant_load;
-        if (method == 0x1EFCu) { ld = gcm_read_be32_direct(p); i0 = 1u; }
-        if (__builtin_expect(ld < RSX_MAX_VERTEX_CONSTANTS, 1)) {
-            st->transform_constant_load = ld;
-            const u32 r0 = (method + 4u * i0 - 0x1F00u) >> 2;
-            const u32 base = ld * 4u + r0;
-            u32 n = count - i0;
-            if (__builtin_expect(base >= RSX_MAX_VERTEX_CONSTANTS * 4u, 0)) return;
-            if (__builtin_expect(base + n > RSX_MAX_VERTEX_CONSTANTS * 4u, 0))
-                n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
-            if (!n) return;
-            u32* const dst = (u32*)&st->vertex_constants[0][0] + base;
-            const u8* const sp = p + 4u * i0;
-            const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-            u32 k = 0;
-            u32 first_k = n, last_k = 0;
-            u32 first_mask = 0u, last_mask = 0u;
-#ifdef GCM_TC_VEC_X86
-            const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                                                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-            for (; k + 8u <= n; k += 8u) {
-                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw);
-                const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
-                const __m256i eq = _mm256_cmpeq_epi32(nv, ov);
-                const u32 neq = ~(u32)_mm256_movemask_epi8(eq);
-                if (neq) {
-                    _mm256_storeu_si256((__m256i*)(dst + k), nv);
-                    if (first_k == n) { first_k = k; first_mask = neq; }
-                    last_k = k;
-                    last_mask = neq;
-                }
-            }
-            if (k + 4u <= n) {
-                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
-                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
-                const __m128i eq = _mm_cmpeq_epi32(nv, ov);
-                const u32 neq = (~(u32)_mm_movemask_epi8(eq)) & 0xFFFFu;
-                if (neq) {
-                    _mm_storeu_si128((__m128i*)(dst + k), nv);
-                    if (first_k == n) { first_k = k; first_mask = neq; }
-                    last_k = k;
-                    last_mask = neq;
-                }
-                k += 4u;
-            }
-#else
-            for (; k + 4u <= n; k += 4u) {
-                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
-                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
-                const __m128i eq = _mm_cmpeq_epi32(nv, ov);
-                const u32 neq = (~(u32)_mm_movemask_epi8(eq)) & 0xFFFFu;
-                if (neq) {
-                    _mm_storeu_si128((__m128i*)(dst + k), nv);
-                    if (first_k == n) { first_k = k; first_mask = neq; }
-                    last_k = k;
-                    last_mask = neq;
-                }
-            }
-#endif
-            for (; k < n; k++) {
-                const u32 nv = gcm_read_be32_direct(sp + 4u * k);
-                if (dst[k] != nv) {
-                    dst[k] = nv;
-                    if (first_k == n) { first_k = k; first_mask = 1u; }
-                    last_k = k;
-                    last_mask = 1u;
-                }
-            }
-            if (first_k < n) {
-                const u32 c0 = base + first_k + ((u32)__builtin_ctz(first_mask) >> 2);
-                const u32 c1 = base + last_k + ((31u - (u32)__builtin_clz(last_mask)) >> 2);
-                const u32 s0 = c0 >> 2, s1 = c1 >> 2;
-                if (!st->vertex_constants_dirty) {
-                    st->vertex_constants_lo = s0; st->vertex_constants_hi = s1;
-                    st->vertex_constants_dirty = 1;
-                } else {
-                    if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
-                    if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1;
-                }
-            }
-            return;
-        }
-    }
-#else
-    (void)drain_tv;
-#endif
     for (u32 i = 0; i < count; i++) {
         const u32 d = gcm_read_be32_direct(p + 4u * i);
         const u32 m = method + 4u * i;
@@ -1965,18 +2041,571 @@ static inline void gcm_fifo_copy_tconst(rsx_state* st, u32 method, u32 count, co
     }
 }
 
+static GCM_FORCEINLINE void gcm_fifo_copy_tconst(rsx_state* GCM_RESTRICT const st, u32 method, u32 count, const u8* const p, int drain_tv)
+{
+#ifdef GCM_TC_SSE41_X86
+    if (__builtin_expect(drain_tv, 1)) {
+        u32 i0 = 0, ld = st->transform_constant_load;
+        if (method == 0x1EFCu) {
+            ld = gcm_read_be32_direct(p);
+            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
+            st->transform_constant_load = ld;
+            i0 = 1u;
+        } else if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) {
+            return;
+        }
+        const u32 r0 = (method + 4u * i0 - 0x1F00u) >> 2;
+        const u32 base = ld * 4u + r0;
+        u32 n = count - i0;
+        if (__builtin_expect(base >= RSX_MAX_VERTEX_CONSTANTS * 4u, 0)) return;
+        if (__builtin_expect(base + n > RSX_MAX_VERTEX_CONSTANTS * 4u, 0))
+            n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
+        if (__builtin_expect(!n, 0)) return;
+        u32* const dst = (u32*)&st->vertex_constants[0][0] + base;
+        const u8* const sp = p + 4u * i0;
+        const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        const u32 s_first = base >> 2;
+        const u32 s_last  = (base + n - 1u) >> 2;
+        /* Fast path when slots [s_first..s_last] are already inside the dirty range:
+         * pure bswap+store with zero old-value loads, compares, or mask tracking. */
+        if (st->vertex_constants_dirty &&
+            s_first >= st->vertex_constants_lo && s_last <= st->vertex_constants_hi) {
+            u32 k = 0;
+#ifdef GCM_TC_VEC_X86
+            if (n >= 8u) {
+                const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                                    3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                for (; k + 8u <= n; k += 8u) {
+                    const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw);
+                    _mm256_storeu_si256((__m256i*)(dst + k), nv);
+                }
+            }
+            if (k + 4u <= n) {
+                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                k += 4u;
+            }
+#else
+            for (; k + 4u <= n; k += 4u) {
+                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
+            }
+#endif
+            for (; k < n; k++) dst[k] = gcm_read_be32_direct(sp + 4u * k);
+            return;
+        }
+
+        u32 k = 0;
+        u32 first_k = n, last_k = 0;
+        u32 first_mask = 0u, last_mask = 0u;
+#ifdef GCM_TC_VEC_X86
+        if (n >= 8u) {
+            const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            for (; k + 8u <= n; k += 8u) {
+                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw);
+                const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
+                const u32 eqm = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(nv, ov)));
+                if (eqm != 0xFFu) {
+                    const u32 neq = eqm ^ 0xFFu;
+                    _mm256_storeu_si256((__m256i*)(dst + k), nv);
+                    if (first_k == n) { first_k = k; first_mask = neq; }
+                    last_k = k;
+                    last_mask = neq;
+                }
+            }
+        }
+        if (k + 4u <= n) {
+            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+            const u32 eqm = (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(nv, ov)));
+            if (eqm != 0xFu) {
+                const u32 neq = eqm ^ 0xFu;
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                if (first_k == n) { first_k = k; first_mask = neq; }
+                last_k = k;
+                last_mask = neq;
+            }
+            k += 4u;
+        }
+#else
+        for (; k + 4u <= n; k += 4u) {
+            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+            const u32 eqm = (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(nv, ov)));
+            if (eqm != 0xFu) {
+                const u32 neq = eqm ^ 0xFu;
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                if (first_k == n) { first_k = k; first_mask = neq; }
+                last_k = k;
+                last_mask = neq;
+            }
+        }
+#endif
+        for (; k < n; k++) {
+            const u32 nv = gcm_read_be32_direct(sp + 4u * k);
+            if (dst[k] != nv) {
+                dst[k] = nv;
+                if (first_k == n) { first_k = k; first_mask = 1u; }
+                last_k = k;
+                last_mask = 1u;
+            }
+        }
+        if (first_k < n) {
+            const u32 s0 = (base + first_k + (u32)__builtin_ctz(first_mask)) >> 2;
+            const u32 s1 = (base + last_k + (31u - (u32)__builtin_clz(last_mask))) >> 2;
+            if (!st->vertex_constants_dirty) {
+                st->vertex_constants_lo = s0; st->vertex_constants_hi = s1;
+                st->vertex_constants_dirty = 1;
+            } else {
+                if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
+                if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1;
+            }
+        }
+        return;
+    }
+#else
+    (void)drain_tv;
+#endif
+    gcm_fifo_copy_tconst_scalar(st, method, count, p);
+}
+
+/* Zen 2 fast-walker SIMD backend: on GCC/Clang AVX2 builds, pin gcm_fifo_walk_fast
+ * to SSE4.1 without AVX (zero YMM registers, zero vzeroupper transitions across
+ * draw/begin/ref/cold calls). Non-AVX2 x86/MSVC/clang-cl use portable SSE4.1 _mm_*. */
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+#define GCM_WALK_TARGET __attribute__((target("sse4.1,no-avx")))
+typedef char      gcm_v16b __attribute__((vector_size(16)));
+typedef int       gcm_v4i  __attribute__((vector_size(16)));
+typedef float     gcm_v4f  __attribute__((vector_size(16)));
+typedef long long gcm_v2di __attribute__((vector_size(16)));
+static GCM_FORCEINLINE GCM_WALK_TARGET u32 gcm_be32_w(const u8* p) {
+    u32 raw; __builtin_memcpy(&raw, p, 4); return __builtin_bswap32(raw);
+}
+static GCM_FORCEINLINE GCM_WALK_TARGET gcm_v16b gcm_loadu16(const void* p) {
+    gcm_v16b r; __builtin_memcpy(&r, p, 16); return r;
+}
+static GCM_FORCEINLINE GCM_WALK_TARGET void gcm_storeu16(void* p, gcm_v16b v) {
+    __builtin_memcpy(p, &v, 16);
+}
+static GCM_FORCEINLINE GCM_WALK_TARGET gcm_v16b gcm_bswap16(gcm_v16b v) {
+    static const gcm_v16b sw = {3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12};
+    return __builtin_ia32_pshufb128(v, sw);
+}
+static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_eq16_zero(gcm_v16b a, gcm_v16b b) {
+    const gcm_v2di d = (gcm_v2di)(a ^ b);
+    return __builtin_ia32_ptestz128(d, d);
+}
+static GCM_FORCEINLINE GCM_WALK_TARGET int gcm_diff_zero16(gcm_v16b d) {
+    return __builtin_ia32_ptestz128((gcm_v2di)d, (gcm_v2di)d);
+}
+static GCM_FORCEINLINE GCM_WALK_TARGET u32 gcm_cmpeq_mask4(gcm_v16b a, gcm_v16b b) {
+    const gcm_v4i eq = ((gcm_v4i)a == (gcm_v4i)b);
+    return (u32)__builtin_ia32_movmskps((gcm_v4f)eq);
+}
+#define GCM_HAS_WALK_V16 1
+#elif defined(GCM_TC_SSE41_X86)
+#define GCM_WALK_TARGET
+typedef __m128i gcm_v16b;
+static GCM_FORCEINLINE u32 gcm_be32_w(const u8* p) { return gcm_read_be32_direct(p); }
+static GCM_FORCEINLINE gcm_v16b gcm_loadu16(const void* p) { return _mm_loadu_si128((const __m128i*)p); }
+static GCM_FORCEINLINE void gcm_storeu16(void* p, gcm_v16b v) { _mm_storeu_si128((__m128i*)p, v); }
+static GCM_FORCEINLINE gcm_v16b gcm_bswap16(gcm_v16b v) {
+    return _mm_shuffle_epi8(v, _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12));
+}
+static GCM_FORCEINLINE int gcm_eq16_zero(gcm_v16b a, gcm_v16b b) {
+    const __m128i d = _mm_xor_si128(a, b);
+    return _mm_testz_si128(d, d);
+}
+static GCM_FORCEINLINE int gcm_diff_zero16(gcm_v16b d) { return _mm_testz_si128(d, d); }
+static GCM_FORCEINLINE u32 gcm_cmpeq_mask4(gcm_v16b a, gcm_v16b b) {
+    return (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a, b)));
+}
+#define GCM_HAS_WALK_V16 1
+#else
+#define GCM_WALK_TARGET
+static GCM_FORCEINLINE u32 gcm_be32_w(const u8* p) { return gcm_read_be32_direct(p); }
+#endif
+
+static GCM_FORCEINLINE GCM_WALK_TARGET void gcm_fifo_copy_tconst_w(
+    rsx_state* GCM_RESTRICT const st, u32 method, u32 count, const u8* const p, int drain_tv)
+{
+#ifdef GCM_HAS_WALK_V16
+    if (__builtin_expect(drain_tv, 1)) {
+        u32 ld, base, n;
+        const u8* sp;
+        if (method == 0x1EFCu) {
+            ld = gcm_be32_w(p);
+            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
+            st->transform_constant_load = ld;
+            sp = p + 4u;
+            n = count - 1u;
+            base = ld * 4u;
+        } else {
+            ld = st->transform_constant_load;
+            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
+            sp = p;
+            n = count;
+            base = ld * 4u + ((method - 0x1F00u) >> 2);
+        }
+        if (__builtin_expect(base >= RSX_MAX_VERTEX_CONSTANTS * 4u, 0)) return;
+        if (__builtin_expect(base + n > RSX_MAX_VERTEX_CONSTANTS * 4u, 0))
+            n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
+        if (__builtin_expect(!n, 0)) return;
+        u32* const dst = (u32*)&st->vertex_constants[0][0] + base;
+        const u32 s_first = base >> 2;
+        const u32 s_last  = (base + n - 1u) >> 2;
+        if (st->vertex_constants_dirty &&
+            s_first >= st->vertex_constants_lo && s_last <= st->vertex_constants_hi) {
+            u32 k = 0;
+            for (; k + 4u <= n; k += 4u)
+                gcm_storeu16(dst + k, gcm_bswap16(gcm_loadu16(sp + 4u * k)));
+            const u32 rem = n - k;
+            if (rem) {
+                dst[k] = gcm_be32_w(sp + 4u * k);
+                if (rem > 1u) {
+                    dst[k + 1u] = gcm_be32_w(sp + 4u * (k + 1u));
+                    if (rem > 2u) dst[k + 2u] = gcm_be32_w(sp + 4u * (k + 2u));
+                }
+            }
+            return;
+        }
+        u32 k = 0;
+        u32 first_k = n, last_k = 0;
+        u32 first_mask = 0u, last_mask = 0u;
+        for (; k + 4u <= n; k += 4u) {
+            const gcm_v16b nv = gcm_bswap16(gcm_loadu16(sp + 4u * k));
+            const gcm_v16b ov = gcm_loadu16(dst + k);
+            const u32 eqm = gcm_cmpeq_mask4(nv, ov);
+            if (eqm != 0xFu) {
+                const u32 neq = eqm ^ 0xFu;
+                gcm_storeu16(dst + k, nv);
+                if (first_k == n) { first_k = k; first_mask = neq; }
+                last_k = k; last_mask = neq;
+            }
+        }
+        const u32 rem = n - k;
+        if (rem) {
+            const u32 nv0 = gcm_be32_w(sp + 4u * k);
+            if (dst[k] != nv0) {
+                dst[k] = nv0;
+                if (first_k == n) { first_k = k; first_mask = 1u; }
+                last_k = k; last_mask = 1u;
+            }
+            if (rem > 1u) {
+                const u32 k1 = k + 1u;
+                const u32 nv1 = gcm_be32_w(sp + 4u * k1);
+                if (dst[k1] != nv1) {
+                    dst[k1] = nv1;
+                    if (first_k == n) { first_k = k1; first_mask = 1u; }
+                    last_k = k1; last_mask = 1u;
+                }
+                if (rem > 2u) {
+                    const u32 k2 = k + 2u;
+                    const u32 nv2 = gcm_be32_w(sp + 4u * k2);
+                    if (dst[k2] != nv2) {
+                        dst[k2] = nv2;
+                        if (first_k == n) { first_k = k2; first_mask = 1u; }
+                        last_k = k2; last_mask = 1u;
+                    }
+                }
+            }
+        }
+        if (first_k < n) {
+            const u32 s0 = (base + first_k + (u32)__builtin_ctz(first_mask)) >> 2;
+            const u32 s1 = (base + last_k + (31u - (u32)__builtin_clz(last_mask))) >> 2;
+            if (!st->vertex_constants_dirty) {
+                st->vertex_constants_lo = s0; st->vertex_constants_hi = s1;
+                st->vertex_constants_dirty = 1;
+            } else {
+                if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
+                if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1;
+            }
+        }
+        return;
+    }
+#else
+    (void)drain_tv;
+#endif
+    gcm_fifo_copy_tconst_scalar(st, method, count, p);
+}
+
 /* Fast FIFO walker: runs when all debug/override/live-engine flags are off and vm_base != NULL.
- * Keeps getoff, last_ring_off, cur_io_page, cur_page_ptr, budget, and vm in registers for the
- * entire drain with zero per-packet debug/trace/env/page-lookup overhead. */
-static __attribute__((noinline)) void gcm_fifo_walk_fast(
-    rsx_state* const st, const u8* const vm,
+ * Keeps getoff, last_ring_off, calloff, cur_io_page, cur_page_ptr, budget, and vm in registers
+ * for the entire drain with zero per-packet debug/trace/env/page-lookup overhead. */
+enum {
+    GCM_MBLK_NONE = 0,
+    GCM_MBLK_TEX,       /* 0x1A00..0x1BFC */
+    GCM_MBLK_VP,        /* 0x0B80..0x0BFC */
+    GCM_MBLK_VOFF,      /* 0x1680..0x16BC */
+    GCM_MBLK_VFMT,      /* 0x1740..0x177C */
+    GCM_MBLK_TC3,       /* 0x1840..0x187C */
+    GCM_MBLK_VD4F,      /* 0x1C00..0x1CFC */
+    GCM_MBLK_VP_REC,    /* 0x0A00..0x0A3C */
+    GCM_MBLK_SCISSOR,   /* 0x08C0..0x08FC */
+    GCM_MBLK_DEPTH,     /* 0x0A40..0x0A7C */
+    GCM_MBLK_300,       /* 0x0300..0x037C */
+    GCM_MBLK_SURF,      /* 0x0200..0x023C, 0x0280..0x02BC */
+    GCM_MBLK_SEMA       /* 0x0040..0x007C */
+};
+
+static const u8 s_gcm_mblk[128] = {
+    [0x0040u >> 6] = GCM_MBLK_SEMA,
+    [0x0200u >> 6] = GCM_MBLK_SURF,
+    [0x0280u >> 6] = GCM_MBLK_SURF,
+    [0x0300u >> 6] = GCM_MBLK_300,
+    [0x0340u >> 6] = GCM_MBLK_300,
+    [0x08C0u >> 6] = GCM_MBLK_SCISSOR,
+    [0x0A00u >> 6] = GCM_MBLK_VP_REC,
+    [0x0A40u >> 6] = GCM_MBLK_DEPTH,
+    [0x0B80u >> 6] = GCM_MBLK_VP,
+    [0x0BC0u >> 6] = GCM_MBLK_VP,
+    [0x1680u >> 6] = GCM_MBLK_VOFF,
+    [0x1740u >> 6] = GCM_MBLK_VFMT,
+    [0x1840u >> 6] = GCM_MBLK_TC3,
+    [0x1A00u >> 6] = GCM_MBLK_TEX,
+    [0x1A40u >> 6] = GCM_MBLK_TEX,
+    [0x1A80u >> 6] = GCM_MBLK_TEX,
+    [0x1AC0u >> 6] = GCM_MBLK_TEX,
+    [0x1B00u >> 6] = GCM_MBLK_TEX,
+    [0x1B40u >> 6] = GCM_MBLK_TEX,
+    [0x1B80u >> 6] = GCM_MBLK_TEX,
+    [0x1BC0u >> 6] = GCM_MBLK_TEX,
+    [0x1C00u >> 6] = GCM_MBLK_VD4F,
+    [0x1C40u >> 6] = GCM_MBLK_VD4F,
+    [0x1C80u >> 6] = GCM_MBLK_VD4F,
+    [0x1CC0u >> 6] = GCM_MBLK_VD4F,
+};
+
+static GCM_NOINLINE void gcm_fifo_log_unmapped_get(u32 getoff, u32 put)
+{
+    static u32 last_bad; static int n;
+    if (getoff != last_bad || n < 4) {
+        last_bad = getoff;
+        if (n < 16) { n++; fprintf(stderr, "[cellGcmSys] FIFO get=0x%08X has no IO mapping -- resyncing to put=0x%08X\n", getoff, put); }
+    }
+}
+
+static GCM_NOINLINE int gcm_fifo_handle_mblk_cold(rsx_state* GCM_RESTRICT const st,
+    u32 blk, u32 method, u32 count, const u8* const args,
+    u32 last_method, u32 getoff)
+{
+    extern volatile u32 g_rsx_vp_gen;
+    const u32 bytes = count << 2;
+    switch (blk) {
+    case GCM_MBLK_VP: {
+        if (__builtin_expect(last_method >= NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u, 0)) break;
+        u32 wp = st->vp_ucode_write;
+        if (__builtin_expect(wp + bytes <= sizeof(st->vp_ucode), 1)) {
+            const int grew = (wp + bytes > st->vp_ucode_bytes);
+            u8* const dst = &st->vp_ucode[wp];
+            u32 k = 0;
+            int changed = grew;
+#ifdef GCM_TC_SSE41_X86
+            const __m128i sw128 = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+            if (!grew) {
+                for (; k + 4u <= count; k += 4u) {
+                    const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                    const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
+                    const __m128i x = _mm_xor_si128(nv, ov);
+                    if (__builtin_expect(!_mm_testz_si128(x, x), 0)) { _mm_storeu_si128((__m128i*)(dst + 4u * k), nv); changed = 1; }
+                }
+            } else {
+                for (; k + 4u <= count; k += 4u) {
+                    const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                }
+            }
+#endif
+            for (; k < count; k++) {
+                const u32 d = gcm_read_be32_direct(args + 4u * k);
+                if (!grew) {
+                    u32 old; memcpy(&old, dst + 4u * k, 4);
+                    if (old != d) { memcpy(dst + 4u * k, &d, 4); changed = 1; }
+                } else { memcpy(dst + 4u * k, &d, 4); }
+            }
+            wp += bytes;
+            st->vp_ucode_write = wp;
+            if (grew) st->vp_ucode_bytes = wp;
+            if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+        } else {
+            int changed = 0;
+            for (u32 i = 0; i < count; i++) {
+                const u32 d = gcm_read_be32_direct(args + 4u * i);
+                if (wp + 4u <= sizeof(st->vp_ucode)) {
+                    u32 old; memcpy(&old, &st->vp_ucode[wp], 4);
+                    const int grew = (wp + 4u > st->vp_ucode_bytes);
+                    if (old != d || grew) {
+                        memcpy(&st->vp_ucode[wp], &d, 4);
+                        if (grew) st->vp_ucode_bytes = wp + 4u;
+                        changed = 1;
+                    }
+                    wp += 4u;
+                }
+            }
+            st->vp_ucode_write = wp;
+            if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+        }
+        return 0;
+    }
+    case GCM_MBLK_300:
+        if (method >= 0x0328u && last_method <= 0x0364u) {
+            int chg = 0;
+            for (u32 i = 0; i < count; i++) {
+                const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                switch (m) {
+                case 0x0328u: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; chg = 1; } break; }
+                case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; chg = 1; } break;
+                case 0x0330u: if (st->stencil_func != d) { st->stencil_func = d; chg = 1; } break;
+                case 0x0334u: if (st->stencil_ref != d) { st->stencil_ref = d; chg = 1; } break;
+                case 0x0338u: if (st->stencil_mask != d) { st->stencil_mask = d; chg = 1; } break;
+                case 0x033Cu: if (st->stencil_op_fail != d) { st->stencil_op_fail = d; chg = 1; } break;
+                case 0x0340u: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; chg = 1; } break;
+                case 0x0344u: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; chg = 1; } break;
+                case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; chg = 1; } break; }
+                case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; chg = 1; } break;
+                case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; chg = 1; } break;
+                case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; chg = 1; } break;
+                case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; chg = 1; } break;
+                case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; chg = 1; } break;
+                case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; chg = 1; } break;
+                case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; chg = 1; } break;
+                }
+            }
+            if (chg) st->stencil_dirty = 1;
+            return 0;
+        }
+        return 1;
+    case GCM_MBLK_SURF:
+        if ((method >= 0x0200u && last_method <= 0x0220u) ||
+            (method >= 0x0280u && last_method <= 0x028Cu)) {
+            int chg = 0;
+            for (u32 i = 0; i < count; i++) {
+                const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                switch (m) {
+                case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
+                    const u32 sx = d & 0xFFFFu, sw = d >> 16;
+                    if (st->surface_clip_x != sx || st->surface_clip_w != sw) { st->surface_clip_x = sx; st->surface_clip_w = sw; chg = 1; }
+                    break;
+                }
+                case NV4097_SET_SURFACE_CLIP_VERTICAL: {
+                    const u32 sy = d & 0xFFFFu, sh = d >> 16;
+                    if (st->surface_clip_y != sy || st->surface_clip_h != sh) { st->surface_clip_y = sy; st->surface_clip_h = sh; chg = 1; }
+                    break;
+                }
+                case NV4097_SET_SURFACE_FORMAT:        if (st->surface_format != d) { st->surface_format = d; chg = 1; } break;
+                case NV4097_SET_SURFACE_PITCH_A:       st->surface_color_pitch[0] = d; break;
+                case NV4097_SET_SURFACE_COLOR_AOFFSET: if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; chg = 1; } break;
+                case NV4097_SET_SURFACE_ZETA_OFFSET:   if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; chg = 1; } break;
+                case NV4097_SET_SURFACE_COLOR_BOFFSET: if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; chg = 1; } break;
+                case NV4097_SET_SURFACE_PITCH_B:       st->surface_color_pitch[1] = d; break;
+                case NV4097_SET_SURFACE_COLOR_TARGET:  if (st->color_target != d) { st->color_target = d; chg = 1; } break;
+                case NV4097_SET_SURFACE_PITCH_C:       st->surface_color_pitch[2] = d; break;
+                case NV4097_SET_SURFACE_PITCH_D:       st->surface_color_pitch[3] = d; break;
+                case NV4097_SET_SURFACE_COLOR_COFFSET: if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; chg = 1; } break;
+                case NV4097_SET_SURFACE_COLOR_DOFFSET: if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; chg = 1; } break;
+                }
+            }
+            if (chg) st->surface_dirty = 1;
+            return 0;
+        }
+        return 1;
+    case GCM_MBLK_SEMA:
+        if (__builtin_expect((method - 0x64u) <= 8u, 0))
+            return gcm_fifo_handle_sema(getoff, 0u, method, count) ? 2 : 0;
+        return 1;
+    default:
+        break;
+    }
+    return 1;
+}
+
+static GCM_NOINLINE int gcm_fifo_handle_state1_cold(rsx_state* GCM_RESTRICT const st, u32 method, u32 d, u32 getoff)
+{
+    extern volatile u32 g_rsx_vattr_gen;
+    switch (method) {
+    case NV4097_SET_BLEND_FUNC_SFACTOR: if (st->blend_sfactor != d) { st->blend_sfactor = d; st->blend_dirty = 1; } return 0;
+    case NV4097_SET_BLEND_FUNC_DFACTOR: if (st->blend_dfactor != d) { st->blend_dfactor = d; st->blend_dirty = 1; } return 0;
+    case NV4097_SET_BLEND_EQUATION:     if (st->blend_equation != d) { st->blend_equation = d; st->blend_dirty = 1; } return 0;
+    case NV4097_SET_DEPTH_FUNC:         if (st->depth_func != d) { st->depth_func = d; st->depth_dirty = 1; } return 0;
+    case NV4097_SET_ALPHA_FUNC:         if (st->alpha_func != d) { st->alpha_func = d; st->alpha_dirty = 1; } return 0;
+    case NV4097_SET_ALPHA_REF:          if (st->alpha_ref != d) { st->alpha_ref = d; st->alpha_dirty = 1; } return 0;
+    case NV4097_SET_CULL_FACE_ENABLE:   st->cull_face_enable = d ? 1 : 0; return 0;
+    case NV4097_SET_CULL_FACE:          st->cull_face = d; return 0;
+    case NV4097_SET_FRONT_FACE:         st->front_face = d; return 0;
+    case NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK: st->vertex_attrib_output_mask = d; return 0;
+    case 0x1FC0u:
+        if (st->frequency_divider_op != d) { st->frequency_divider_op = d; g_rsx_vattr_gen++; }
+        return 0;
+    case NV4097_SET_COLOR_CLEAR_VALUE:    st->color_clear_value = d; return 0;
+    case NV4097_SET_ZSTENCIL_CLEAR_VALUE: st->zstencil_clear_value = d; return 0;
+    case NV4097_SET_VIEWPORT_HORIZONTAL: {
+        const u32 vx = d & 0xFFFFu, vw = d >> 16;
+        if (st->viewport_x != vx || st->viewport_w != vw) { st->viewport_x = vx; st->viewport_w = vw; st->viewport_dirty = 1; }
+        return 0;
+    }
+    case NV4097_SET_VIEWPORT_VERTICAL: {
+        const u32 vy = d & 0xFFFFu, vh = d >> 16;
+        if (st->viewport_y != vy || st->viewport_h != vh) { st->viewport_y = vy; st->viewport_h = vh; st->viewport_dirty = 1; }
+        return 0;
+    }
+    case NV4097_SET_SCISSOR_HORIZONTAL: st->scissor_x = d & 0xFFFFu; st->scissor_w = d >> 16; return 0;
+    case NV4097_SET_SCISSOR_VERTICAL:   st->scissor_y = d & 0xFFFFu; st->scissor_h = d >> 16; return 0;
+    case NV4097_SET_STENCIL_TEST_ENABLE: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; st->stencil_dirty = 1; } return 0; }
+    case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; st->stencil_dirty = 1; } return 0;
+    case NV4097_SET_STENCIL_FUNC:     if (st->stencil_func != d) { st->stencil_func = d; st->stencil_dirty = 1; } return 0;
+    case NV4097_SET_STENCIL_FUNC_REF: if (st->stencil_ref != d) { st->stencil_ref = d; st->stencil_dirty = 1; } return 0;
+    case NV4097_SET_STENCIL_FUNC_MASK: if (st->stencil_mask != d) { st->stencil_mask = d; st->stencil_dirty = 1; } return 0;
+    case NV4097_SET_STENCIL_OP_FAIL:  if (st->stencil_op_fail != d) { st->stencil_op_fail = d; st->stencil_dirty = 1; } return 0;
+    case NV4097_SET_STENCIL_OP_ZFAIL: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; st->stencil_dirty = 1; } return 0;
+    case NV4097_SET_STENCIL_OP_ZPASS: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; st->stencil_dirty = 1; } return 0;
+    case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; st->stencil_dirty = 1; } return 0; }
+    case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; st->stencil_dirty = 1; } return 0;
+    case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; st->stencil_dirty = 1; } return 0;
+    case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; st->stencil_dirty = 1; } return 0;
+    case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; st->stencil_dirty = 1; } return 0;
+    case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; st->stencil_dirty = 1; } return 0;
+    case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; st->stencil_dirty = 1; } return 0;
+    case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; st->stencil_dirty = 1; } return 0;
+    case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
+        const u32 sx = d & 0xFFFFu, sw = d >> 16;
+        if (st->surface_clip_x != sx || st->surface_clip_w != sw) { st->surface_clip_x = sx; st->surface_clip_w = sw; st->surface_dirty = 1; }
+        return 0;
+    }
+    case NV4097_SET_SURFACE_CLIP_VERTICAL: {
+        const u32 sy = d & 0xFFFFu, sh = d >> 16;
+        if (st->surface_clip_y != sy || st->surface_clip_h != sh) { st->surface_clip_y = sy; st->surface_clip_h = sh; st->surface_dirty = 1; }
+        return 0;
+    }
+    case NV4097_SET_SURFACE_FORMAT:        if (st->surface_format != d) { st->surface_format = d; st->surface_dirty = 1; } return 0;
+    case NV4097_SET_SURFACE_PITCH_A:       st->surface_color_pitch[0] = d; return 0;
+    case NV4097_SET_SURFACE_COLOR_AOFFSET: if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; st->surface_dirty = 1; } return 0;
+    case NV4097_SET_SURFACE_ZETA_OFFSET:   if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; st->surface_dirty = 1; } return 0;
+    case NV4097_SET_SURFACE_COLOR_BOFFSET: if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; st->surface_dirty = 1; } return 0;
+    case NV4097_SET_SURFACE_PITCH_B:       st->surface_color_pitch[1] = d; return 0;
+    case NV4097_SET_SURFACE_COLOR_TARGET:  if (st->color_target != d) { st->color_target = d; st->surface_dirty = 1; } return 0;
+    case NV4097_SET_SURFACE_PITCH_Z:       st->surface_zeta_pitch = d; return 0;
+    case NV4097_SET_SURFACE_PITCH_C:       st->surface_color_pitch[2] = d; return 0;
+    case NV4097_SET_SURFACE_PITCH_D:       st->surface_color_pitch[3] = d; return 0;
+    case NV4097_SET_SURFACE_COLOR_COFFSET: if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; st->surface_dirty = 1; } return 0;
+    case NV4097_SET_SURFACE_COLOR_DOFFSET: if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; st->surface_dirty = 1; } return 0;
+    case 0x0064u:
+    case 0x0068u:
+    case 0x006Cu:
+        return gcm_fifo_handle_sema(getoff, 0u, method, 1u) ? 2 : 0;
+    default:
+        return 1;
+    }
+}
+
+static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
+    rsx_state* GCM_RESTRICT const st, const u8* const vm,
     u32* const p_getoff, u32* const p_last_ring_off,
     const u32 put, int* const p_budget,
     const int drain_tv, const int drain_dcoal,
     const char** const p_why)
 {
     extern volatile u32 g_rsx_vattr_gen;
-    extern volatile u32 g_rsx_vp_gen;
     extern int g_rsx_tex_b8_maybe;
     extern void (*g_rsx_vtx_sync)(void);
     extern u32 g_rsx_last_reference;
@@ -1989,854 +2618,546 @@ static __attribute__((noinline)) void gcm_fifo_walk_fast(
     _Static_assert(offsetof(rsx_texture_state, filter) == 20, "tex.filter");
     _Static_assert(offsetof(rsx_texture_state, image_rect) == 24, "tex.image_rect");
     _Static_assert(offsetof(rsx_texture_state, border_color) == 28, "tex.border_color");
-
-#ifdef GCM_TC_SSE41_X86
-    const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-#endif
-#ifdef GCM_TC_VEC_X86
-    const __m256i sw256 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                                           3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-#endif
+    _Static_assert(offsetof(rsx_state, viewport_scale) == offsetof(rsx_state, viewport_offset) + 4u * sizeof(float),
+                   "viewport_offset and viewport_scale must be contiguous");
 
     u32 getoff = *p_getoff;
     u32 last_ring_off = *p_last_ring_off;
     int budget = *p_budget;
     u32 cur_io_page = 0xFFFFFFFFu;
     const u8* cur_page_ptr = NULL;
-    u32 pf_off = 0u;
 
-    while (getoff != put && budget-- > 0) {
+    while (getoff != put && budget > 0) {
         const u32 get_page = getoff >> 20;
-        const u32 get_off = getoff & 0xFFFFFu;
         if (__builtin_expect(get_page != cur_io_page, 0)) {
             const u16 ep = s_ea_address_table[get_page];
             if (__builtin_expect(ep == 0xFFFFu, 0)) {
-                static u32 last_bad; static int n;
-                if (getoff != last_bad || n < 4) {
-                    last_bad = getoff;
-                    if (n < 16) { n++; fprintf(stderr, "[cellGcmSys] FIFO get=0x%08X has no IO mapping -- resyncing to put=0x%08X\n", getoff, put); }
-                }
+                gcm_fifo_log_unmapped_get(getoff, put);
                 getoff = put;
                 *p_why = "no-io-mapping";
                 break;
             }
             cur_io_page = get_page;
             cur_page_ptr = vm + ((u32)ep << 20);
-            pf_off = 0u;
         }
-        const u8* const pword = cur_page_ptr + get_off;
-        if (__builtin_expect(get_off >= pf_off, 0)) {
-            if (get_off + 512u <= 0x100000u) {
-                GCM_PREFETCH_R(pword + 256u);
-                GCM_PREFETCH_R(pword + 320u);
-                GCM_PREFETCH_R(pword + 384u);
-                GCM_PREFETCH_R(pword + 448u);
-            }
-            pf_off = get_off + 256u;
-        }
-        const u32 w = gcm_read_be32_direct(pword);
-        if (getoff < put) last_ring_off = getoff + 4u;
+        u32 base_io = cur_io_page << 20;
+        u32 seg_end = ((put >> 20) == cur_io_page && put > getoff) ? put : (base_io + 0x100000u);
+        for (;;) {
+            const u32 get_off = getoff - base_io;
+            budget--;
+            const u8* const pword = cur_page_ptr + get_off;
+            const u32 w = gcm_be32_w(pword);
+            const u32 count = (w >> 18) & 0x7FFu;
+            const u32 hdr_tag = w & 0xE003E003u;
 
-        const u32 count = (w >> 18) & 0x7FFu;
-        const u32 hdr_tag = w & 0xE003E003u;
-
-        /* ULTRA-FAST PATH #1: type==0, subch==0, flags==0, count>=1 (vast majority of packets). */
-        if (__builtin_expect(hdr_tag == 0u && count != 0u, 1)) {
-            const u32 method = w & 0x1FFCu;
-            const u32 bytes = count << 2;
-            const u32 next_off = getoff + 4u + bytes;
-            if (__builtin_expect(get_off + 4u + bytes <= 0x100000u, 1)) {
-                const u8* const args = pword + 4u;
-
-                /* 1. Vertex-program transform constant uploads (0x1EFC..0x1F7C, ~57% of methods). */
-                if ((method - 0x1EFCu) < 0x84u && method + bytes <= 0x1F80u) {
-                    if (count == 1u && method == 0x1EFCu) {
-                        st->transform_constant_load = gcm_read_be32_direct(args);
-                    } else {
-                        gcm_fifo_copy_tconst(st, method, count, args, drain_tv);
-                    }
-                    getoff = next_off;
+            if (__builtin_expect(hdr_tag == 0u, 1)) {
+                if (__builtin_expect(count == 0u, 0)) {
+                    getoff += 4u;
+                    if (getoff - 4u < put) last_ring_off = getoff;
+                    if (getoff >= seg_end || budget <= 0) break;
                     continue;
                 }
-
-                /* 2. Single-word packets: O(1) switch. */
-                if (count == 1u) {
-                    const u32 d = gcm_read_be32_direct(args);
-                    switch (method) {
-                    case NV4097_SET_BEGIN_END:
-                        if (d == 0u) {
-                            if (__builtin_expect(st->imm_count == 0u, 1)) {
-                                st->in_begin_end = 0;
-                                getoff = next_off;
-                                continue;
-                            }
+                const u32 method = w & 0x1FFCu;
+                const u32 bytes = count << 2;
+                const u32 next_off = getoff + 4u + bytes;
+                if (__builtin_expect(get_off + 4u + bytes <= 0x100000u, 1)) {
+                    const u8* const args = pword + 4u;
+                    const u32 tc_off = method - 0x1EFCu;
+                    if (__builtin_expect(tc_off < 0x84u, 1)) {
+                        if (__builtin_expect(bytes <= 0x84u - tc_off, 1)) {
+                            if (count == 1u && tc_off == 0u)
+                                st->transform_constant_load = gcm_be32_w(args);
+                            else
+                                gcm_fifo_copy_tconst_w(st, method, count, args, drain_tv);
+                            getoff = next_off;
+                            if (getoff < seg_end && budget > 0) continue;
+                            if (getoff - bytes - 4u < put) last_ring_off = getoff - bytes;
                             break;
                         }
-                        rsx_begin_draw_fast(st, d);
-                        getoff = next_off;
-                        continue;
-                    case NV4097_DRAW_INDEX_ARRAY:
-                        rsx_draw_index_run(st, d & 0xFFFFFFu, ((d >> 24) & 0xFFu) + 1u);
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_INDEX_ARRAY_ADDRESS:
-                        st->index_array_offset = d;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_INDEX_ARRAY_DMA:
-                        st->index_array_dma = d;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_SHADER_PROGRAM:
-                        if (st->shader_program != d) {
-                            st->shader_program = d;
-                            st->fragment_program_addr = d & ~0x3u;
-                            st->shader_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_SHADER_CONTROL:
-                        if (st->shader_control != d) {
-                            st->shader_control = d;
-                            st->shader_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_TRANSFORM_PROGRAM_START:
-                        if (st->transform_program_start != d) {
-                            st->transform_program_start = d;
-                            st->vp_dirty = 1;
-                            st->shader_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_TRANSFORM_PROGRAM_LOAD:
-                        st->vp_ucode_write = d * 16u;
-                        if (st->transform_program_load != d) {
-                            st->transform_program_load = d;
-                            st->shader_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_COLOR_MASK:
-                        if (st->color_mask != d) {
-                            st->color_mask = d;
-                            st->color_mask_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_BLEND_ENABLE: {
-                        const int v = d ? 1 : 0;
-                        if (st->blend_enable != v) { st->blend_enable = v; st->blend_dirty = 1; }
-                        getoff = next_off;
-                        continue;
                     }
-                    case NV4097_SET_BLEND_FUNC_SFACTOR:
-                        if (st->blend_sfactor != d) { st->blend_sfactor = d; st->blend_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_BLEND_FUNC_DFACTOR:
-                        if (st->blend_dfactor != d) { st->blend_dfactor = d; st->blend_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_BLEND_EQUATION:
-                        if (st->blend_equation != d) { st->blend_equation = d; st->blend_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_DEPTH_TEST_ENABLE: {
-                        const int v = d ? 1 : 0;
-                        if (st->depth_test_enable != v) { st->depth_test_enable = v; st->depth_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    }
-                    case NV4097_SET_DEPTH_MASK: {
-                        const int v = d ? 1 : 0;
-                        if (st->depth_mask != v) { st->depth_mask = v; st->depth_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    }
-                    case NV4097_SET_DEPTH_FUNC:
-                        if (st->depth_func != d) { st->depth_func = d; st->depth_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_ALPHA_TEST_ENABLE: {
-                        const int v = d ? 1 : 0;
-                        if (st->alpha_test_enable != v) { st->alpha_test_enable = v; st->alpha_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    }
-                    case NV4097_SET_ALPHA_FUNC:
-                        if (st->alpha_func != d) { st->alpha_func = d; st->alpha_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_ALPHA_REF:
-                        if (st->alpha_ref != d) { st->alpha_ref = d; st->alpha_dirty = 1; }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_CULL_FACE_ENABLE:
-                        st->cull_face_enable = d ? 1 : 0;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_CULL_FACE:
-                        st->cull_face = d;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_FRONT_FACE:
-                        st->front_face = d;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK:
-                        st->vertex_attrib_output_mask = d;
-                        getoff = next_off;
-                        continue;
-                    case 0x1FC0u:
-                        if (st->frequency_divider_op != d) {
-                            st->frequency_divider_op = d;
-                            g_rsx_vattr_gen++;
-                        }
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_COLOR_CLEAR_VALUE:
-                        st->color_clear_value = d;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_ZSTENCIL_CLEAR_VALUE:
-                        st->zstencil_clear_value = d;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_VIEWPORT_HORIZONTAL: {
-                        const u32 vx = d & 0xFFFFu, vw = (d >> 16) & 0xFFFFu;
-                        if (st->viewport_x != vx || st->viewport_w != vw) {
-                            st->viewport_x = vx; st->viewport_w = vw; st->viewport_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    }
-                    case NV4097_SET_VIEWPORT_VERTICAL: {
-                        const u32 vy = d & 0xFFFFu, vh = (d >> 16) & 0xFFFFu;
-                        if (st->viewport_y != vy || st->viewport_h != vh) {
-                            st->viewport_y = vy; st->viewport_h = vh; st->viewport_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    }
-                    case NV4097_SET_SCISSOR_HORIZONTAL:
-                        st->scissor_x = d & 0xFFFFu;
-                        st->scissor_w = (d >> 16) & 0xFFFFu;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_SCISSOR_VERTICAL:
-                        st->scissor_y = d & 0xFFFFu;
-                        st->scissor_h = (d >> 16) & 0xFFFFu;
-                        getoff = next_off;
-                        continue;
-                    case NV4097_SET_STENCIL_TEST_ENABLE: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; st->stencil_dirty = 1; } getoff = next_off; continue; }
-                    case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_FUNC: if (st->stencil_func != d) { st->stencil_func = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_FUNC_REF: if (st->stencil_ref != d) { st->stencil_ref = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_FUNC_MASK: if (st->stencil_mask != d) { st->stencil_mask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_OP_FAIL: if (st->stencil_op_fail != d) { st->stencil_op_fail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_OP_ZFAIL: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_STENCIL_OP_ZPASS: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; st->stencil_dirty = 1; } getoff = next_off; continue; }
-                    case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; st->stencil_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
-                        const u32 sx = d & 0xFFFFu, sw = (d >> 16) & 0xFFFFu;
-                        if (st->surface_clip_x != sx || st->surface_clip_w != sw) {
-                            st->surface_clip_x = sx; st->surface_clip_w = sw; st->surface_dirty = 1;
-                        }
-                        getoff = next_off; continue;
-                    }
-                    case NV4097_SET_SURFACE_CLIP_VERTICAL: {
-                        const u32 sy = d & 0xFFFFu, sh = (d >> 16) & 0xFFFFu;
-                        if (st->surface_clip_y != sy || st->surface_clip_h != sh) {
-                            st->surface_clip_y = sy; st->surface_clip_h = sh; st->surface_dirty = 1;
-                        }
-                        getoff = next_off; continue;
-                    }
-                    case NV4097_SET_SURFACE_FORMAT: if (st->surface_format != d) { st->surface_format = d; st->surface_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_PITCH_A: st->surface_color_pitch[0] = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_AOFFSET: if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; st->surface_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_ZETA_OFFSET: if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; st->surface_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_BOFFSET: if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; st->surface_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_PITCH_B: st->surface_color_pitch[1] = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_TARGET: if (st->color_target != d) { st->color_target = d; st->surface_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_PITCH_Z: st->surface_zeta_pitch = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_PITCH_C: st->surface_color_pitch[2] = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_PITCH_D: st->surface_color_pitch[3] = d; getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_COFFSET: if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; st->surface_dirty = 1; } getoff = next_off; continue;
-                    case NV4097_SET_SURFACE_COLOR_DOFFSET: if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; st->surface_dirty = 1; } getoff = next_off; continue;
-                    case 0x0050u:
-                        if (g_rsx_vtx_sync) g_rsx_vtx_sync();
-                        g_rsx_last_reference = d;
-                        gcm_ref_push_at(d, getoff);
-                        getoff = next_off;
-                        continue;
-                    case 0x0064u:
-                    case 0x0068u:
-                    case 0x006Cu:
-                        if (gcm_fifo_handle_sema(getoff, 0u, method, 1u)) goto stop_sema;
-                        getoff = next_off;
-                        continue;
-                    default:
-                        break;
-                    }
-                } else if (method == NV4097_SET_INDEX_ARRAY_ADDRESS && count == 2u) {
-                    st->index_array_offset = gcm_read_be32_direct(args);
-                    st->index_array_dma = gcm_read_be32_direct(args + 4u);
-                    getoff = next_off;
-                    continue;
-                }
-
-                /* 3. Contiguous register-block packets (multi-word or single-word array regs). */
-                const u32 last_method = method + bytes - 4u;
-                if (method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET &&
-                    last_method < NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u) {
-                    const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
-                    u32 chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
-                        if (a->offset != d) { a->offset = d; chg = 1; }
-                    }
-                    if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT &&
-                    last_method < NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u) {
-                    const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
-                    u32 chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
-                        if (a->format != d) {
-                            a->type = d & 0xFu;
-                            a->size = (d >> 4) & 0xFu;
-                            a->stride = (d >> 8) & 0xFFu;
-                            a->frequency = (d >> 16) & 0xFFFFu;
-                            a->enabled = (a->size != 0);
-                            a->format = d;
-                            chg = 1;
-                        }
-                    }
-                    if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_TEXTURE_OFFSET &&
-                    last_method < NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u) {
-                    const u32 base0 = method - NV4097_SET_TEXTURE_OFFSET;
-                    const u32 unit0 = base0 >> 5;
-                    const u32 reg0 = base0 & 0x1Fu;
-#ifdef GCM_TC_VEC_X86
-                    if (count == 8u && reg0 == 0u) {
-                        rsx_texture_state* const t = &st->textures[unit0];
-                        const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)args), sw256);
-                        const __m256i ov = _mm256_loadu_si256((const __m256i*)&t->offset);
-                        const __m256i diff = _mm256_xor_si256(nv, ov);
-                        if (!_mm256_testz_si256(diff, diff)) {
-                            _mm256_storeu_si256((__m256i*)&t->offset, nv);
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
-                        } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    }
-#elif defined(GCM_TC_SSE41_X86)
-                    if (count == 8u && reg0 == 0u) {
-                        rsx_texture_state* const t = &st->textures[unit0];
-                        const __m128i nv0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)args), sw128);
-                        const __m128i nv1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 16)), sw128);
-                        const __m128i ov0 = _mm_loadu_si128((const __m128i*)&t->offset);
-                        const __m128i ov1 = _mm_loadu_si128((const __m128i*)&t->control1);
-                        const __m128i diff = _mm_or_si128(_mm_xor_si128(nv0, ov0), _mm_xor_si128(nv1, ov1));
-                        if (!_mm_testz_si128(diff, diff)) {
-                            _mm_storeu_si128((__m128i*)&t->offset, nv0);
-                            _mm_storeu_si128((__m128i*)&t->control1, nv1);
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
-                        } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
-                        }
-                        getoff = next_off;
-                        continue;
-                    }
-#endif
-                    if (reg0 + bytes <= 0x20u) {
-                        rsx_texture_state* const t = &st->textures[unit0];
-                        u32* const dst = &t->offset + (reg0 >> 2);
-                        u32 k = 0;
-                        int chg = 0;
-#ifdef GCM_TC_SSE41_X86
-                        if (count >= 4u) {
-                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)args), sw128);
-                            const __m128i ov = _mm_loadu_si128((const __m128i*)dst);
-                            const __m128i diff = _mm_xor_si128(nv, ov);
-                            if (!_mm_testz_si128(diff, diff)) {
-                                _mm_storeu_si128((__m128i*)dst, nv);
-                                chg = 1;
+                    if (count == 1u) {
+                        const u32 d = gcm_be32_w(args);
+                        if (method == NV4097_SET_BEGIN_END) {
+                            if (d == 0u) {
+                                if (__builtin_expect(st->imm_count == 0u, 1)) {
+                                    st->in_begin_end = 0; getoff = next_off;
+                                    if (getoff < seg_end && budget > 0) continue;
+                                    if (getoff - 8u < put) last_ring_off = getoff - 4u;
+                                    break;
+                                }
+                                goto mblk_unhandled;
                             }
-                            k = 4u;
+                            rsx_begin_draw_fast(st, d); getoff = next_off;
+                            if (getoff < seg_end && budget > 0) continue;
+                            if (getoff - 8u < put) last_ring_off = getoff - 4u;
+                            break;
+                        }
+                        if (method == NV4097_DRAW_INDEX_ARRAY) {
+                            rsx_draw_index_run(st, d & 0xFFFFFFu, (d >> 24) + 1u);
+                            getoff = next_off;
+                            if (getoff < seg_end && budget > 0) continue;
+                            if (getoff - 8u < put) last_ring_off = getoff - 4u;
+                            break;
+                        }
+                        if (method == NV4097_SET_INDEX_ARRAY_ADDRESS) { st->index_array_offset = d; getoff = next_off; goto next_pkt4; }
+                        if (method == NV4097_SET_INDEX_ARRAY_DMA)     { st->index_array_dma = d;    getoff = next_off; goto next_pkt4; }
+                        if (method == NV4097_SET_SHADER_PROGRAM) {
+                            if (st->shader_program != d) { st->shader_program = d; st->fragment_program_addr = d & ~0x3u; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_SHADER_CONTROL) {
+                            if (st->shader_control != d) { st->shader_control = d; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_TRANSFORM_PROGRAM_START) {
+                            if (st->transform_program_start != d) { st->transform_program_start = d; st->vp_dirty = 1; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_TRANSFORM_PROGRAM_LOAD) {
+                            st->vp_ucode_write = d * 16u;
+                            if (st->transform_program_load != d) { st->transform_program_load = d; st->shader_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_COLOR_MASK) {
+                            if (st->color_mask != d) { st->color_mask = d; st->color_mask_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_BLEND_ENABLE) {
+                            const int v = d ? 1 : 0;
+                            if (st->blend_enable != v) { st->blend_enable = v; st->blend_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_DEPTH_TEST_ENABLE) {
+                            const int v = d ? 1 : 0;
+                            if (st->depth_test_enable != v) { st->depth_test_enable = v; st->depth_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_DEPTH_MASK) {
+                            const int v = d ? 1 : 0;
+                            if (st->depth_mask != v) { st->depth_mask = v; st->depth_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == NV4097_SET_ALPHA_TEST_ENABLE) {
+                            const int v = d ? 1 : 0;
+                            if (st->alpha_test_enable != v) { st->alpha_test_enable = v; st->alpha_dirty = 1; }
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if (method == 0x0050u) {
+                            if (g_rsx_vtx_sync) g_rsx_vtx_sync();
+                            g_rsx_last_reference = d;
+                            gcm_ref_push_at(d, getoff);
+                            getoff = next_off; goto next_pkt4;
+                        }
+                        if ((method - NV4097_SET_TEXTURE_OFFSET) >= RSX_MAX_TEXTURES * 0x20u) {
+                            const int sr = gcm_fifo_handle_state1_cold(st, method, d, getoff);
+                            if (__builtin_expect(sr == 2, 0)) goto stop_sema;
+                            if (__builtin_expect(sr == 0, 1)) { getoff = next_off; goto next_pkt4; }
+                            goto mblk_unhandled;
+                        }
+                    } else if (method == NV4097_SET_INDEX_ARRAY_ADDRESS && count == 2u) {
+                        st->index_array_offset = gcm_be32_w(args);
+                        st->index_array_dma = gcm_be32_w(args + 4u);
+                        getoff = next_off; goto next_pkt_n;
+                    }
+
+                    const u32 last_method = method + bytes - 4u;
+                    const u32 mblk = s_gcm_mblk[method >> 6];
+                    if (mblk == GCM_MBLK_TEX) {
+                        if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u, 0)) goto mblk_unhandled;
+                        const u32 base0 = method - NV4097_SET_TEXTURE_OFFSET;
+                        const u32 unit0 = base0 >> 5;
+                        const u32 reg0 = base0 & 0x1Fu;
+#ifdef GCM_HAS_WALK_V16
+                        if (count == 8u && reg0 == 0u) {
+                            rsx_texture_state* const t = &st->textures[unit0];
+                            const gcm_v16b nv0 = gcm_bswap16(gcm_loadu16(args));
+                            const gcm_v16b nv1 = gcm_bswap16(gcm_loadu16(args + 16));
+                            const u32 umask = 1u << unit0;
+                            if (st->texture_dirty_mask & umask) {
+                                gcm_storeu16(&t->offset, nv0);
+                                gcm_storeu16(&t->control1, nv1);
+                            } else {
+                                const gcm_v16b ov0 = gcm_loadu16(&t->offset);
+                                const gcm_v16b ov1 = gcm_loadu16(&t->control1);
+                                const gcm_v16b diff = (nv0 ^ ov0) | (nv1 ^ ov1);
+                                if (!gcm_diff_zero16(diff)) {
+                                    gcm_storeu16(&t->offset, nv0);
+                                    gcm_storeu16(&t->control1, nv1);
+                                    t->dirty = 1;
+                                    st->texture_dirty_mask |= umask;
+                                    st->texture_dirty = 1;
+                                } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                    t->dirty = 1;
+                                    st->texture_dirty_mask |= umask;
+                                    st->texture_dirty = 1;
+                                }
+                            }
+                            getoff = next_off; goto next_pkt_n;
+                        }
+#endif
+                        if (reg0 + bytes <= 0x20u) {
+                            rsx_texture_state* const t = &st->textures[unit0];
+                            u32* const dst = &t->offset + (reg0 >> 2);
+                            const u32 umask = 1u << unit0;
+                            if (st->texture_dirty_mask & umask) {
+                                u32 k = 0;
+#ifdef GCM_HAS_WALK_V16
+                                if (count >= 4u) { gcm_storeu16(dst, gcm_bswap16(gcm_loadu16(args))); k = 4u; }
+#endif
+                                for (; k < count; k++) dst[k] = gcm_be32_w(args + 4u * k);
+                            } else {
+                                u32 k = 0; int chg = 0;
+#ifdef GCM_HAS_WALK_V16
+                                if (count >= 4u) {
+                                    const gcm_v16b nv = gcm_bswap16(gcm_loadu16(args));
+                                    const gcm_v16b ov = gcm_loadu16(dst);
+                                    if (!gcm_eq16_zero(nv, ov)) { gcm_storeu16(dst, nv); chg = 1; }
+                                    k = 4u;
+                                }
+#endif
+                                for (; k < count; k++) {
+                                    const u32 d = gcm_be32_w(args + 4u * k);
+                                    if (dst[k] != d) { dst[k] = d; chg = 1; }
+                                }
+                                if (chg || __builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                    t->dirty = 1; st->texture_dirty_mask |= umask; st->texture_dirty = 1;
+                                }
+                            }
+                        } else {
+                            const int b8_maybe = g_rsx_tex_b8_maybe;
+                            u32 dmask = 0; u32 i = 0;
+                            while (i < count) {
+                                const u32 base = (method + (i << 2)) - NV4097_SET_TEXTURE_OFFSET;
+                                const u32 unit = base >> 5, reg = base & 0x1Fu;
+                                const u32 avail = (0x20u - reg) >> 2, rem = count - i;
+                                const u32 take = rem < avail ? rem : avail;
+                                rsx_texture_state* const t = &st->textures[unit];
+                                u32* const dst = &t->offset + (reg >> 2);
+                                const u32 umask = 1u << unit;
+                                if (st->texture_dirty_mask & umask) {
+                                    for (u32 k = 0; k < take; k++) dst[k] = gcm_be32_w(args + 4u * (i + k));
+                                } else {
+                                    int uchg = 0;
+                                    for (u32 k = 0; k < take; k++) {
+                                        const u32 d = gcm_be32_w(args + 4u * (i + k));
+                                        if (dst[k] != d) { dst[k] = d; uchg = 1; }
+                                    }
+                                    if (uchg || __builtin_expect(b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                        t->dirty = 1; dmask |= umask;
+                                    }
+                                }
+                                i += take;
+                            }
+                            if (dmask) { st->texture_dirty_mask |= dmask; st->texture_dirty = 1; }
+                        }
+                        getoff = next_off; goto next_pkt_n;
+                    }
+                    if (mblk == GCM_MBLK_VOFF) {
+                        if (__builtin_expect(last_method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u, 0)) goto mblk_unhandled;
+                        const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
+                        u32 chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 d = gcm_be32_w(args + 4u * i);
+                            rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
+                            if (a->offset != d) { a->offset = d; chg = 1; }
+                        }
+                        if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
+                        getoff = next_off; goto next_pkt_n;
+                    }
+                    if (mblk == GCM_MBLK_VFMT) {
+                        if (__builtin_expect(last_method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u, 0)) goto mblk_unhandled;
+                        const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
+                        u32 chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 d = gcm_be32_w(args + 4u * i);
+                            rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
+                            if (a->format != d) {
+                                const u32 sz = (d >> 4) & 0xFu;
+                                a->type = d & 0xFu; a->size = sz;
+                                a->stride = (d >> 8) & 0xFFu; a->frequency = d >> 16;
+                                a->enabled = (sz != 0u); a->format = d; chg = 1;
+                            }
+                        }
+                        if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
+                        getoff = next_off; goto next_pkt_n;
+                    }
+                    if (mblk == GCM_MBLK_TC3) {
+                        if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u, 0)) goto mblk_unhandled;
+                        const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
+                        u32 dmask = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 d = gcm_be32_w(args + 4u * i);
+                            rsx_texture_state* const t = &st->textures[unit0 + i];
+                            if (t->control3 != d) { t->control3 = d; t->dirty = 1; dmask |= (1u << (unit0 + i)); }
+                        }
+                        if (dmask) { st->texture_dirty_mask |= dmask; st->texture_dirty = 1; }
+                        getoff = next_off; goto next_pkt_n;
+                    }
+                    if (mblk == GCM_MBLK_VD4F) {
+                        if (__builtin_expect(last_method >= 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u || st->in_begin_end, 0)) goto mblk_unhandled;
+                        u32* const dst = (u32*)&st->vertex_data4f[0][0] + ((method - 0x1C00u) >> 2);
+                        u32 chg = 0, k = 0;
+#ifdef GCM_HAS_WALK_V16
+                        if (__builtin_expect(drain_tv, 1)) {
+                            for (; k + 4u <= count; k += 4u) {
+                                const gcm_v16b nv = gcm_bswap16(gcm_loadu16(args + 4u * k));
+                                const gcm_v16b ov = gcm_loadu16(dst + k);
+                                if (!gcm_eq16_zero(nv, ov)) { gcm_storeu16(dst + k, nv); chg = 1; }
+                            }
                         }
 #endif
                         for (; k < count; k++) {
-                            const u32 d = gcm_read_be32_direct(args + 4u * k);
+                            const u32 d = gcm_be32_w(args + 4u * k);
                             if (dst[k] != d) { dst[k] = d; chg = 1; }
                         }
-                        if (chg || __builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
-                        }
-                    } else {
-                        u32 dmask = 0;
-                        u32 i = 0;
-                        while (i < count) {
-                            const u32 base = (method + (i << 2)) - NV4097_SET_TEXTURE_OFFSET;
-                            const u32 unit = base >> 5;
-                            const u32 reg = base & 0x1Fu;
-                            const u32 avail = (0x20u - reg) >> 2;
-                            const u32 rem = count - i;
-                            const u32 take = rem < avail ? rem : avail;
-                            rsx_texture_state* const t = &st->textures[unit];
-                            u32* const dst = &t->offset + (reg >> 2);
-                            int uchg = 0;
-                            for (u32 k = 0; k < take; k++) {
-                                const u32 d = gcm_read_be32_direct(args + 4u * (i + k));
-                                if (dst[k] != d) { dst[k] = d; uchg = 1; }
-                            }
-                            if (uchg || __builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
-                                t->dirty = 1;
-                                dmask |= (1u << unit);
-                            }
-                            i += take;
-                        }
-                        if (dmask) {
-                            st->texture_dirty_mask |= dmask;
-                            st->texture_dirty = 1;
-                        }
+                        if (chg) g_rsx_vattr_gen++;
+                        getoff = next_off; goto next_pkt_n;
                     }
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_TRANSFORM_PROGRAM &&
-                    last_method < NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u) {
-                    u32 wp = st->vp_ucode_write;
-                    if (__builtin_expect(wp + bytes <= sizeof(st->vp_ucode), 1)) {
-                        const int grew = (wp + bytes > st->vp_ucode_bytes);
-                        u8* const dst = &st->vp_ucode[wp];
-                        u32 k = 0;
-                        int changed = grew;
-#ifdef GCM_TC_VEC_X86
-                        if (!grew) {
-                            for (; k + 8u <= count; k += 8u) {
-                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
-                                const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + 4u * k));
-                                const __m256i x = _mm256_xor_si256(nv, ov);
-                                if (__builtin_expect(!_mm256_testz_si256(x, x), 0)) {
-                                    _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
-                                    changed = 1;
+                    if (mblk == GCM_MBLK_VP_REC) {
+                        if (method >= 0x0A20u && last_method < 0x0A40u) {
+                            u32* const dst = (u32*)&st->viewport_offset[0] + ((method - 0x0A20u) >> 2);
+                            for (u32 i = 0; i < count; i++) dst[i] = gcm_be32_w(args + 4u * i);
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        if (method >= NV4097_SET_VIEWPORT_HORIZONTAL && last_method <= NV4097_SET_VIEWPORT_VERTICAL) {
+                            int chg = 0;
+                            for (u32 i = 0; i < count; i++) {
+                                const u32 m = method + i * 4u, d = gcm_be32_w(args + 4u * i);
+                                if (m == NV4097_SET_VIEWPORT_HORIZONTAL) {
+                                    const u32 vx = d & 0xFFFFu, vw = d >> 16;
+                                    if (st->viewport_x != vx || st->viewport_w != vw) { st->viewport_x = vx; st->viewport_w = vw; chg = 1; }
+                                } else {
+                                    const u32 vy = d & 0xFFFFu, vh = d >> 16;
+                                    if (st->viewport_y != vy || st->viewport_h != vh) { st->viewport_y = vy; st->viewport_h = vh; chg = 1; }
                                 }
                             }
-                        } else {
-                            for (; k + 8u <= count; k += 8u) {
-                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
-                                _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                            if (chg) st->viewport_dirty = 1;
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                        goto mblk_unhandled;
+                    }
+                    if (mblk == GCM_MBLK_DEPTH) {
+                        if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
+                            int chg = 0;
+                            for (u32 i = 0; i < count; i++) {
+                                const u32 m = method + i * 4u, d = gcm_be32_w(args + 4u * i);
+                                if (m == NV4097_SET_DEPTH_FUNC) { if (st->depth_func != d) { st->depth_func = d; chg = 1; } }
+                                else if (m == NV4097_SET_DEPTH_MASK) { const int v = d ? 1 : 0; if (st->depth_mask != v) { st->depth_mask = v; chg = 1; } }
+                                else { const int v = d ? 1 : 0; if (st->depth_test_enable != v) { st->depth_test_enable = v; chg = 1; } }
                             }
+                            if (chg) st->depth_dirty = 1;
+                            getoff = next_off; goto next_pkt_n;
                         }
-                        if (k + 4u <= count) {
-                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                            if (!grew) {
-                                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
-                                const __m128i x = _mm_xor_si128(nv, ov);
-                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
-                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
-                                    changed = 1;
-                                }
-                            } else {
-                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                        goto mblk_unhandled;
+                    }
+                    if (mblk == GCM_MBLK_300) {
+                        if (method >= NV4097_SET_ALPHA_TEST_ENABLE && last_method <= NV4097_SET_ALPHA_REF) {
+                            int chg = 0;
+                            for (u32 i = 0; i < count; i++) {
+                                const u32 m = method + i * 4u, d = gcm_be32_w(args + 4u * i);
+                                if (m == NV4097_SET_ALPHA_TEST_ENABLE) { const int v = d ? 1 : 0; if (st->alpha_test_enable != v) { st->alpha_test_enable = v; chg = 1; } }
+                                else if (m == NV4097_SET_ALPHA_FUNC) { if (st->alpha_func != d) { st->alpha_func = d; chg = 1; } }
+                                else { if (st->alpha_ref != d) { st->alpha_ref = d; chg = 1; } }
                             }
-                            k += 4u;
+                            if (chg) st->alpha_dirty = 1;
+                            getoff = next_off; goto next_pkt_n;
                         }
-#elif defined(GCM_TC_SSE41_X86)
-                        if (!grew) {
-                            for (; k + 4u <= count; k += 4u) {
-                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
-                                const __m128i x = _mm_xor_si128(nv, ov);
-                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
-                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
-                                    changed = 1;
-                                }
+                        if (method >= NV4097_SET_BLEND_ENABLE && last_method <= NV4097_SET_BLEND_FUNC_DFACTOR) {
+                            int chg = 0;
+                            for (u32 i = 0; i < count; i++) {
+                                const u32 m = method + i * 4u, d = gcm_be32_w(args + 4u * i);
+                                if (m == NV4097_SET_BLEND_ENABLE) { const int v = d ? 1 : 0; if (st->blend_enable != v) { st->blend_enable = v; chg = 1; } }
+                                else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) { if (st->blend_sfactor != d) { st->blend_sfactor = d; chg = 1; } }
+                                else { if (st->blend_dfactor != d) { st->blend_dfactor = d; chg = 1; } }
                             }
-                        } else {
-                            for (; k + 4u <= count; k += 4u) {
-                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                            if (chg) st->blend_dirty = 1;
+                            getoff = next_off; goto next_pkt_n;
+                        }
+                    }
+                    if (mblk == GCM_MBLK_SCISSOR) {
+                        if (method >= NV4097_SET_SCISSOR_HORIZONTAL && last_method <= NV4097_SET_SCISSOR_VERTICAL) {
+                            for (u32 i = 0; i < count; i++) {
+                                const u32 m = method + i * 4u, d = gcm_be32_w(args + 4u * i);
+                                if (m == NV4097_SET_SCISSOR_HORIZONTAL) { st->scissor_x = d & 0xFFFFu; st->scissor_w = d >> 16; }
+                                else { st->scissor_y = d & 0xFFFFu; st->scissor_h = d >> 16; }
                             }
+                            getoff = next_off; goto next_pkt_n;
                         }
-#endif
-                        for (; k < count; k++) {
-                            const u32 d = gcm_read_be32_direct(args + 4u * k);
-                            if (!grew) {
-                                u32 old; memcpy(&old, dst + 4u * k, 4);
-                                if (old != d) { memcpy(dst + 4u * k, &d, 4); changed = 1; }
-                            } else {
-                                memcpy(dst + 4u * k, &d, 4);
-                            }
-                        }
-                        wp += bytes;
-                        st->vp_ucode_write = wp;
-                        if (grew) st->vp_ucode_bytes = wp;
-                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
-                    } else {
-                        int changed = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 d = gcm_read_be32_direct(args + 4u * i);
-                            if (wp + 4u <= sizeof(st->vp_ucode)) {
-                                u32 old; memcpy(&old, &st->vp_ucode[wp], 4);
-                                const int grew = (wp + 4u > st->vp_ucode_bytes);
-                                if (old != d || grew) {
-                                    memcpy(&st->vp_ucode[wp], &d, 4);
-                                    if (grew) st->vp_ucode_bytes = wp + 4u;
-                                    changed = 1;
-                                }
-                                wp += 4u;
-                            }
-                        }
-                        st->vp_ucode_write = wp;
-                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+                        goto mblk_unhandled;
                     }
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_TEXTURE_CONTROL3 &&
-                    last_method < NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u) {
-                    const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
-                    u32 dmask = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        rsx_texture_state* const t = &st->textures[unit0 + i];
-                        if (t->control3 != d) {
-                            t->control3 = d;
-                            t->dirty = 1;
-                            dmask |= (1u << (unit0 + i));
-                        }
+                    if (mblk != GCM_MBLK_NONE) {
+                        const int mr = gcm_fifo_handle_mblk_cold(st, mblk, method, count, args, last_method, getoff);
+                        if (__builtin_expect(mr == 2, 0)) goto stop_sema;
+                        if (__builtin_expect(mr == 0, 1)) { getoff = next_off; goto next_pkt_n; }
                     }
-                    if (dmask) {
-                        st->texture_dirty_mask |= dmask;
-                        st->texture_dirty = 1;
-                    }
+mblk_unhandled:
+                    gcm_fifo_handle_misc_args(st, getoff, 0u, method, count, args);
                     getoff = next_off;
-                    continue;
+next_pkt_n:
+                    if (getoff < seg_end && budget > 0) continue;
+                    if (getoff - bytes - 4u < put) last_ring_off = getoff - bytes;
+                    break;
+next_pkt4:
+                    if (getoff < seg_end && budget > 0) continue;
+                    if (getoff - 8u < put) last_ring_off = getoff - 4u;
+                    break;
                 }
-                if (method >= 0x1C00u && last_method < 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u &&
-                    !st->in_begin_end) {
-                    u32* const dst = (u32*)&st->vertex_data4f[0][0] + ((method - 0x1C00u) >> 2);
-                    u32 chg = 0;
-                    u32 k = 0;
-#ifdef GCM_TC_SSE41_X86
-                    if (__builtin_expect(drain_tv, 1)) {
-#ifdef GCM_TC_VEC_X86
-                        for (; k + 8u <= count; k += 8u) {
-                            const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
-                            const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
-                            const __m256i x = _mm256_xor_si256(nv, ov);
-                            if (!_mm256_testz_si256(x, x)) {
-                                _mm256_storeu_si256((__m256i*)(dst + k), nv);
-                                chg = 1;
-                            }
-                        }
-#endif
-                        for (; k + 4u <= count; k += 4u) {
-                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
-                            const __m128i x = _mm_xor_si128(nv, ov);
-                            if (!_mm_testz_si128(x, x)) {
-                                _mm_storeu_si128((__m128i*)(dst + k), nv);
-                                chg = 1;
-                            }
-                        }
-                    }
-#endif
-                    for (; k < count; k++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * k);
-                        if (dst[k] != d) { dst[k] = d; chg = 1; }
-                    }
-                    if (chg) g_rsx_vattr_gen++;
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= 0x0A20u && last_method < 0x0A30u) {
-                    u32* const dst = (u32*)&st->viewport_offset[0] + ((method - 0x0A20u) >> 2);
-                    for (u32 i = 0; i < count; i++) dst[i] = gcm_read_be32_direct(args + 4u * i);
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= 0x0A30u && last_method < 0x0A40u) {
-                    u32* const dst = (u32*)&st->viewport_scale[0] + ((method - 0x0A30u) >> 2);
-                    for (u32 i = 0; i < count; i++) dst[i] = gcm_read_be32_direct(args + 4u * i);
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_VIEWPORT_HORIZONTAL && last_method <= NV4097_SET_VIEWPORT_VERTICAL) {
-                    int chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        if (m == NV4097_SET_VIEWPORT_HORIZONTAL) {
-                            const u32 vx = d & 0xFFFFu, vw = (d >> 16) & 0xFFFFu;
-                            if (st->viewport_x != vx || st->viewport_w != vw) { st->viewport_x = vx; st->viewport_w = vw; chg = 1; }
-                        } else {
-                            const u32 vy = d & 0xFFFFu, vh = (d >> 16) & 0xFFFFu;
-                            if (st->viewport_y != vy || st->viewport_h != vh) { st->viewport_y = vy; st->viewport_h = vh; chg = 1; }
-                        }
-                    }
-                    if (chg) st->viewport_dirty = 1;
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_SCISSOR_HORIZONTAL && last_method <= NV4097_SET_SCISSOR_VERTICAL) {
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        if (m == NV4097_SET_SCISSOR_HORIZONTAL) { st->scissor_x = d & 0xFFFFu; st->scissor_w = (d >> 16) & 0xFFFFu; }
-                        else { st->scissor_y = d & 0xFFFFu; st->scissor_h = (d >> 16) & 0xFFFFu; }
-                    }
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_BLEND_ENABLE && last_method <= NV4097_SET_BLEND_FUNC_DFACTOR) {
-                    int chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        if (m == NV4097_SET_BLEND_ENABLE) { const int v = d ? 1 : 0; if (st->blend_enable != v) { st->blend_enable = v; chg = 1; } }
-                        else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) { if (st->blend_sfactor != d) { st->blend_sfactor = d; chg = 1; } }
-                        else { if (st->blend_dfactor != d) { st->blend_dfactor = d; chg = 1; } }
-                    }
-                    if (chg) st->blend_dirty = 1;
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
-                    int chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        if (m == NV4097_SET_DEPTH_FUNC) { if (st->depth_func != d) { st->depth_func = d; chg = 1; } }
-                        else if (m == NV4097_SET_DEPTH_MASK) { const int v = d ? 1 : 0; if (st->depth_mask != v) { st->depth_mask = v; chg = 1; } }
-                        else { const int v = d ? 1 : 0; if (st->depth_test_enable != v) { st->depth_test_enable = v; chg = 1; } }
-                    }
-                    if (chg) st->depth_dirty = 1;
-                    getoff = next_off;
-                    continue;
-                }
-                if (method >= 0x0328u && last_method <= 0x0364u) {
-                    int chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        switch (m) {
-                        case 0x0328u: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; chg = 1; } break; }
-                        case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; chg = 1; } break;
-                        case 0x0330u: if (st->stencil_func != d) { st->stencil_func = d; chg = 1; } break;
-                        case 0x0334u: if (st->stencil_ref != d) { st->stencil_ref = d; chg = 1; } break;
-                        case 0x0338u: if (st->stencil_mask != d) { st->stencil_mask = d; chg = 1; } break;
-                        case 0x033Cu: if (st->stencil_op_fail != d) { st->stencil_op_fail = d; chg = 1; } break;
-                        case 0x0340u: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; chg = 1; } break;
-                        case 0x0344u: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; chg = 1; } break;
-                        case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; chg = 1; } break; }
-                        case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; chg = 1; } break;
-                        case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; chg = 1; } break;
-                        case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; chg = 1; } break;
-                        case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; chg = 1; } break;
-                        case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; chg = 1; } break;
-                        case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; chg = 1; } break;
-                        case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; chg = 1; } break;
-                        }
-                    }
-                    if (chg) st->stencil_dirty = 1;
-                    getoff = next_off;
-                    continue;
-                }
-                if ((method >= 0x0200u && last_method <= 0x0220u) ||
-                    (method >= 0x0280u && last_method <= 0x028Cu)) {
-                    int chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                        switch (m) {
-                        case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
-                            const u32 sx = d & 0xFFFFu, sw = (d >> 16) & 0xFFFFu;
-                            if (st->surface_clip_x != sx || st->surface_clip_w != sw) { st->surface_clip_x = sx; st->surface_clip_w = sw; chg = 1; }
-                            break;
-                        }
-                        case NV4097_SET_SURFACE_CLIP_VERTICAL: {
-                            const u32 sy = d & 0xFFFFu, sh = (d >> 16) & 0xFFFFu;
-                            if (st->surface_clip_y != sy || st->surface_clip_h != sh) { st->surface_clip_y = sy; st->surface_clip_h = sh; chg = 1; }
-                            break;
-                        }
-                        case NV4097_SET_SURFACE_FORMAT:          if (st->surface_format != d) { st->surface_format = d; chg = 1; } break;
-                        case NV4097_SET_SURFACE_PITCH_A:         st->surface_color_pitch[0] = d; break;
-                        case NV4097_SET_SURFACE_COLOR_AOFFSET:   if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; chg = 1; } break;
-                        case NV4097_SET_SURFACE_ZETA_OFFSET:     if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; chg = 1; } break;
-                        case NV4097_SET_SURFACE_COLOR_BOFFSET:   if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; chg = 1; } break;
-                        case NV4097_SET_SURFACE_PITCH_B:         st->surface_color_pitch[1] = d; break;
-                        case NV4097_SET_SURFACE_COLOR_TARGET:    if (st->color_target != d) { st->color_target = d; chg = 1; } break;
-                        case NV4097_SET_SURFACE_PITCH_C:         st->surface_color_pitch[2] = d; break;
-                        case NV4097_SET_SURFACE_PITCH_D:         st->surface_color_pitch[3] = d; break;
-                        case NV4097_SET_SURFACE_COLOR_COFFSET:   if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; chg = 1; } break;
-                        case NV4097_SET_SURFACE_COLOR_DOFFSET:   if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; chg = 1; } break;
-                        }
-                    }
-                    if (chg) st->surface_dirty = 1;
-                    getoff = next_off;
-                    continue;
-                }
-                if (__builtin_expect((method - 0x64u) <= 8u && (last_method - 0x64u) <= 8u, 0)) {
+                if (getoff < put) last_ring_off = getoff + 4u;
+                if (__builtin_expect((method - 0x64u) <= 8u, 0)) {
                     if (gcm_fifo_handle_sema(getoff, 0u, method, count)) goto stop_sema;
-                    getoff = next_off;
+                } else {
+                    gcm_fifo_handle_generic_slow(st, getoff, 0u, 0u, method, count);
+                }
+                getoff = next_off;
+                break;
+            }
+
+            if (__builtin_expect(hdr_tag == 0x40000000u, 1)) {
+                if (__builtin_expect(count == 0u, 0)) {
+                    getoff += 4u;
+                    if (getoff - 4u < put) last_ring_off = getoff;
+                    if (getoff >= seg_end || budget <= 0) break;
                     continue;
                 }
-                gcm_fifo_handle_misc_args(st, getoff, 0u, method, count, args);
-                getoff = next_off;
-                continue;
-            }
-            /* Cross-page type==0 subch==0 packet */
-            if (__builtin_expect((method - 0x64u) <= 8u, 0)) {
-                if (gcm_fifo_handle_sema(getoff, 0u, method, count)) goto stop_sema;
-            } else {
-                gcm_fifo_handle_generic_slow(st, getoff, 0u, 0u, method, count);
-            }
-            getoff = next_off;
-            continue;
-        }
-
-        /* ULTRA-FAST PATH #2: type==2 (non-incrementing), subch==0, flags==0, count>=1 (DRAW_INDEX_ARRAY!). */
-        if (__builtin_expect(hdr_tag == 0x40000000u && count != 0u, 1)) {
-            const u32 method = w & 0x1FFCu;
-            const u32 bytes = count << 2;
-            const u32 next_off = getoff + 4u + bytes;
-            if (__builtin_expect(method == NV4097_DRAW_INDEX_ARRAY && get_off + 4u + bytes <= 0x100000u, 1)) {
-                const u8* const args = pword + 4u;
-                if (count == 1u) {
-                    const u32 d = gcm_read_be32_direct(args);
-                    rsx_draw_index_run(st, d & 0xFFFFFFu, ((d >> 24) & 0xFFu) + 1u);
-                } else if (drain_dcoal && st->primitive_type == RSX_PRIMITIVE_TRIANGLES) {
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        if (i + 1u < count && ((d >> 24) & 0xFFu) == 0xFFu) {
+                const u32 method = w & 0x1FFCu;
+                const u32 bytes = count << 2;
+                const u32 next_off = getoff + 4u + bytes;
+                if (__builtin_expect(method == NV4097_DRAW_INDEX_ARRAY && get_off + 4u + bytes <= 0x100000u, 1)) {
+                    const u8* const args = pword + 4u;
+                    if (count == 1u) {
+                        const u32 d = gcm_be32_w(args);
+                        rsx_draw_index_run(st, d & 0xFFFFFFu, (d >> 24) + 1u);
+                    } else if (drain_dcoal && st->primitive_type == RSX_PRIMITIVE_TRIANGLES) {
+                        u32 i = 0, d = gcm_be32_w(args);
+                        for (;;) {
                             const u32 f0 = d & 0xFFFFFFu;
-                            u32 tot = 256u, lastc = 256u, j = i;
-                            while (j + 1u < count && lastc == 256u) {
-                                const u32 d2 = gcm_read_be32_direct(args + 4u * (j + 1u));
-                                if ((d2 & 0xFFFFFFu) != f0 + tot) break;
-                                lastc = ((d2 >> 24) & 0xFFu) + 1u;
-                                tot += lastc;
-                                j++;
+                            u32 lastc = (d >> 24) + 1u, tot = lastc, j = i + 1u, next_d = 0u;
+                            int have_next = 0;
+                            while (lastc == 256u && j < count) {
+                                next_d = gcm_be32_w(args + 4u * j);
+                                if ((next_d & 0xFFFFFFu) != f0 + tot) { have_next = 1; break; }
+                                lastc = (next_d >> 24) + 1u; tot += lastc; j++;
                             }
-                            if (j > i) {
-                                rsx_draw_index_run(st, f0, tot);
-                                g_gcm_dcoal_runs++;
-                                g_gcm_dcoal_words += (j - i + 1u);
-                                i = j;
-                                continue;
-                            }
+                            rsx_draw_index_run(st, f0, tot);
+                            if (j > i + 1u) { g_gcm_dcoal_runs++; g_gcm_dcoal_words += (j - i); }
+                            if (j >= count) break;
+                            i = j; d = have_next ? next_d : gcm_be32_w(args + 4u * i);
                         }
-                        rsx_draw_index_run(st, d & 0xFFFFFFu, ((d >> 24) & 0xFFu) + 1u);
+                    } else {
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 d = gcm_be32_w(args + 4u * i);
+                            rsx_draw_index_run(st, d & 0xFFFFFFu, (d >> 24) + 1u);
+                        }
                     }
+                    getoff = next_off;
+                    if (getoff < seg_end && budget > 0) continue;
+                    if (getoff - bytes - 4u < put) last_ring_off = getoff - bytes;
+                    break;
+                }
+                if (getoff < put) last_ring_off = getoff + 4u;
+                if (__builtin_expect((method - 0x64u) <= 8u, 0)) {
+                    if (gcm_fifo_handle_sema(getoff, 2u, method, count)) goto stop_sema;
+                } else if (get_off + 4u + bytes <= 0x100000u) {
+                    gcm_fifo_handle_misc_args(st, getoff, 2u, method, count, pword + 4u);
                 } else {
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        rsx_draw_index_run(st, d & 0xFFFFFFu, ((d >> 24) & 0xFFu) + 1u);
-                    }
+                    gcm_fifo_handle_generic_slow(st, getoff, 2u, 0u, method, count);
                 }
                 getoff = next_off;
-                continue;
+                break;
             }
-            if (__builtin_expect((method - 0x64u) <= 8u, 0)) {
-                if (gcm_fifo_handle_sema(getoff, 2u, method, count)) goto stop_sema;
-            } else if (get_off + 4u + bytes <= 0x100000u) {
-                gcm_fifo_handle_misc_args(st, getoff, 2u, method, count, pword + 4u);
-            } else {
-                gcm_fifo_handle_generic_slow(st, getoff, 2u, 0u, method, count);
-            }
-            getoff = next_off;
-            continue;
-        }
 
-        /* Control words & rare subchannels. */
-        if (__builtin_expect((w - 0xFEAD0000u) < 0x00020000u, 0)) {
-            if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE || (w & 0xFFFF0000u) == 0xFEAD0000u) {
-                if (gcm_fifo_handle_flip_word(w, &getoff, put, p_why)) break;
+            if (getoff < put) last_ring_off = getoff + 4u;
+            if (__builtin_expect((w - 0xFEAD0000u) < 0x00020000u, 0)) {
+                if ((w & 0xFFFFFF00u) == GCM_FLIP_NOTE || (w & 0xFFFF0000u) == 0xFEAD0000u) {
+                    if (gcm_fifo_handle_flip_word(w, &getoff, put, p_why)) goto stop_sema;
+                    break;
+                }
+            }
+            const u32 type = w >> 29;
+            if (type == 1u) {                       /* JUMP */
+                const u32 tgt = w & 0x1FFFFFFCu, tgt_page = tgt >> 20, tgt_off = tgt & 0xFFFFFu;
+                if (__builtin_expect(tgt == getoff, 0)) {
+                    if (put != getoff) {
+                        s_last_ring_off = last_ring_off;
+                        gcm_fifo_dump_around(getoff);
+                        gcm_fifo_resync_why("jump-park", &getoff, put);
+                    }
+                    goto stop_sema;
+                }
+                if (tgt_page != cur_io_page) {
+                    const u16 ep = s_ea_address_table[tgt_page];
+                    if (__builtin_expect(ep == 0xFFFFu, 0)) {
+                        s_last_ring_off = last_ring_off;
+                        gcm_fifo_bad_branch("JUMP", tgt, w);
+                        gcm_fifo_dump_around(getoff);
+                        gcm_fifo_resync_why("unmapped-JUMP", &getoff, put);
+                        goto stop_sema;
+                    }
+                    cur_io_page = tgt_page;
+                    cur_page_ptr = vm + ((u32)ep << 20);
+                    GCM_PREFETCH_R(cur_page_ptr + tgt_off);
+                    base_io = tgt_page << 20;
+                }
+                getoff = tgt;
+                if (__builtin_expect(getoff == put || budget <= 0, 0)) goto stop_sema;
+                seg_end = ((put >> 20) == cur_io_page && put > getoff) ? put : (base_io + 0x100000u);
                 continue;
             }
-        }
-        const u32 type = w >> 29;
-        if (type == 1u) {                       /* JUMP */
-            const u32 tgt = w & 0x1FFFFFFCu;
-            if (__builtin_expect((tgt >> 20) != cur_io_page && s_ea_address_table[tgt >> 20] == 0xFFFFu, 0)) {
-                s_last_ring_off = last_ring_off;
-                gcm_fifo_bad_branch("JUMP", tgt, w);
-                gcm_fifo_dump_around(getoff);
-                gcm_fifo_resync_why("unmapped-JUMP", &getoff, put);
-                break;
-            }
-            if (__builtin_expect(tgt == getoff, 0)) {
-                if (put != getoff) {
-                    s_last_ring_off = last_ring_off;
-                    gcm_fifo_dump_around(getoff);
-                    gcm_fifo_resync_why("jump-park", &getoff, put);
+            if ((w & 3u) == 2u) {                   /* CALL */
+                const u32 tgt = w & 0x1FFFFFFCu, tgt_page = tgt >> 20, tgt_off = tgt & 0xFFFFFu;
+                if (tgt_page != cur_io_page) {
+                    const u16 ep = s_ea_address_table[tgt_page];
+                    if (__builtin_expect(ep == 0xFFFFu, 0)) {
+                        s_last_ring_off = last_ring_off;
+                        gcm_fifo_bad_branch("CALL", tgt, w);
+                        gcm_fifo_resync_why("unmapped-CALL", &getoff, put);
+                        goto stop_sema;
+                    }
+                    cur_io_page = tgt_page;
+                    cur_page_ptr = vm + ((u32)ep << 20);
+                    GCM_PREFETCH_R(cur_page_ptr + tgt_off);
+                    base_io = tgt_page << 20;
                 }
-                break;
+                s_fifo_calloff = getoff + 4u;
+                getoff = tgt;
+                if (__builtin_expect(getoff == put || budget <= 0, 0)) goto stop_sema;
+                seg_end = ((put >> 20) == cur_io_page && put > getoff) ? put : (base_io + 0x100000u);
+                continue;
             }
-            getoff = tgt;
-            pf_off = 0u;
-            continue;
-        }
-        if ((w & 3u) == 2u) {                   /* CALL */
-            const u32 tgt = w & 0x1FFFFFFCu;
-            if (__builtin_expect((tgt >> 20) != cur_io_page && s_ea_address_table[tgt >> 20] == 0xFFFFu, 0)) {
-                s_last_ring_off = last_ring_off;
-                gcm_fifo_bad_branch("CALL", tgt, w);
-                gcm_fifo_resync_why("unmapped-CALL", &getoff, put);
-                break;
-            }
-            s_fifo_calloff = getoff + 4u;
-            getoff = tgt;
-            pf_off = 0u;
-            continue;
-        }
-        if (w == 0x00020000u) {                 /* RET */
-            getoff = s_fifo_calloff;
-            s_fifo_calloff = 0u;
-            pf_off = 0u;
-            continue;
-        }
-        if (type == 0u || type == 2u) {
-            const u32 subch = (w >> 13) & 7u;
-            const u32 method = w & 0x1FFCu;
-            if (count) {
-                if (subch == 0u && (method - 0x64u) <= 8u) {
-                    if (gcm_fifo_handle_sema(getoff, type, method, count)) goto stop_sema;
-                } else {
-                    gcm_fifo_handle_generic_slow(st, getoff, type, subch, method, count);
+            if (w == 0x00020000u) {                 /* RET */
+                getoff = s_fifo_calloff;
+                s_fifo_calloff = 0u;
+                const u32 ret_page = getoff >> 20, ret_off = getoff & 0xFFFFFu;
+                if (ret_page != cur_io_page) {
+                    const u16 ep = s_ea_address_table[ret_page];
+                    if (__builtin_expect(ep != 0xFFFFu, 1)) {
+                        cur_io_page = ret_page;
+                        cur_page_ptr = vm + ((u32)ep << 20);
+                        GCM_PREFETCH_R(cur_page_ptr + ret_off);
+                        base_io = ret_page << 20;
+                    } else {
+                        break;
+                    }
                 }
+                if (__builtin_expect(getoff == put || budget <= 0, 0)) goto stop_sema;
+                seg_end = ((put >> 20) == cur_io_page && put > getoff) ? put : (base_io + 0x100000u);
+                continue;
             }
-            getoff += 4u + (count << 2);
-            continue;
+            if (type == 0u || type == 2u) {
+                const u32 subch = (w >> 13) & 7u, method = w & 0x1FFCu;
+                if (count) {
+                    if (subch == 0u && (method - 0x64u) <= 8u) {
+                        if (gcm_fifo_handle_sema(getoff, type, method, count)) goto stop_sema;
+                    } else {
+                        gcm_fifo_handle_generic_slow(st, getoff, type, subch, method, count);
+                    }
+                }
+                getoff += 4u + (count << 2);
+                break;
+            }
+            getoff += 4u;
+            break;
         }
-        getoff += 4u;
     }
 
 stop_sema:
@@ -2845,13 +3166,131 @@ stop_sema:
     *p_budget = budget;
 }
 
+static int s_gcm_rate_dbg = -1;
+static int s_gcm_ctxdbg = -1;
+static int s_gcm_draindbg = -1;
+static int s_gcm_eq_put = -1;
+static int s_gcm_circle_passes = -1;
+static int s_w12_fast_static_ok = -1;
+static int s_w12_tcf = 0;
+#ifdef GCM_TC_SSE41_X86
+static int s_w12_tv = 0;
+#endif
+static int s_w12_gf = 0;
+static int s_w12_direct = 0, s_w12_direct_phase = 0;
+static int s_w12_idx = 0, s_w12_idx_phase = 0;
+static int s_w12_sp = 0, s_w12_sp_phase = 0;
+static int s_w12_sp2 = 0, s_w12_sp2_load_dbg = 0;
+static int s_w12_recdbg = 0, s_w12_tf = 0, s_w12_fp_dump = 0, s_w12_vdata_dbg = 0, s_w12_surf_dbg = 0;
+
+static GCM_NOINLINE void gcm_init_drain_flags(void)
+{
+    s_gcm_rate_dbg = getenv("GCM_RATE") ? 1 : 0;
+    s_gcm_ctxdbg = getenv("GCM_CTXDBG") ? 1 : 0;
+    s_gcm_draindbg = getenv("GCM_DRAINDBG") ? 1 : 0;
+    { const char* e = getenv("GCM_GET_EQ_PUT"); s_gcm_eq_put = e ? atoi(e) : 0; }
+    { const char* e = getenv("GCM_FIFO_CIRCLE_PASSES"); s_gcm_circle_passes = e ? atoi(e) : 4; }
+    { const char* e = getenv("GCM_TC_FAST"); s_w12_tcf = (e && *e == '0') ? 0 : 1;
+      if (getenv("TCONST_DBG") || getenv("SEQ_DBG") || getenv("LOAD_DBG") ||
+          getenv("RSX_TRACE") || getenv("TCONST_FIFO") || getenv("GCM_VAL_WATCH") ||
+          rsx_live_draw_enabled() || rsx_draw_engine_enabled()) s_w12_tcf = 0; }
+#ifdef GCM_TC_SSE41_X86
+    { const char* e = getenv("TC_VEC"); s_w12_tv = (e && *e == '0') ? 0 : 1;
+      fprintf(stderr, "[TC_VEC] v221C vectorised transform-constant block store: %s (TC_VEC=0 = off; ABX 0x100000 = off)%c", s_w12_tv ? "ON" : "off", 10); }
+#endif
+    { const char* e = getenv("GCM_GEN_FAST"); s_w12_gf = (e && *e == '0') ? 0 : 1;
+      if (getenv("GCM_SUBCH7") || getenv("GCM_OBJDBG") || getenv("GCM_SUBCH_GATE") || getenv("GCM_VAL_WATCH") ||
+          getenv("RSX_LIVE_FEED_DBG") || rsx_live_draw_enabled() || rsx_draw_engine_enabled()) s_w12_gf = 0;
+      fprintf(stderr, "[GCM] v180 generic method fast path %s (GCM_GEN_FAST)%c", s_w12_gf ? "ON" : "off", 10); }
+    { const char* e = getenv("GCM_FIFO_DIRECT");
+      const char* p = getenv("GCM_FIFO_DIRECT_PHASE");
+      s_w12_direct = (e && *e == '0') ? 0 : 1;
+      s_w12_direct_phase = (p && *p == '1') ? 1 : 0;
+      fprintf(stderr, "[GCM] v228 direct mapped FIFO argument reads %s (GCM_FIFO_DIRECT=0 off%s)%c",
+              s_w12_direct ? "ON" : "off",
+              s_w12_direct_phase ? "; GCM_FIFO_DIRECT_PHASE: even=new, odd=old" : "", 10); }
+    { const char* e = getenv("GCM_INDEX_SETUP");
+      const char* p = getenv("GCM_INDEX_SETUP_PHASE");
+      s_w12_idx = (e && *e == '0') ? 0 : 1;
+      s_w12_idx_phase = (p && *p == '1') ? 1 : 0;
+      const char* pd = getenv("RSX_PREDISPATCH");
+      if (getenv("RSX_TRACE") || getenv("IMM_MTRACE") || getenv("RSX_MHIST") || (pd && *pd == '0')) s_w12_idx = 0;
+      fprintf(stderr, "[GCM] v231 paired index-array setup %s (GCM_INDEX_SETUP=0 off%s)%c",
+              s_w12_idx ? "ON" : "off", s_w12_idx_phase ? "; phase even=new, odd=old" : "", 10); }
+    { const char* e = getenv("GCM_STATE_PACKET");
+      const char* p = getenv("GCM_STATE_PACKET_PHASE");
+      s_w12_sp = (e && *e == '0') ? 0 : 1;
+      s_w12_sp_phase = (p && *p == '1') ? 1 : 0;
+      if (getenv("RSX_TRACE") || getenv("IMM_MTRACE") || getenv("RSX_MHIST") ||
+          getenv("TCONST_DBG") || getenv("SEQ_DBG")) s_w12_sp = 0;
+      fprintf(stderr, "[GCM] v245E state-packet dispatch %s (GCM_STATE_PACKET=0 off%s)%c",
+              s_w12_sp ? "ON" : "off", s_w12_sp_phase ? "; phase even=new, odd=old" : "", 10); }
+    { const char* e2 = getenv("GCM_STATE_PACKET2");
+      s_w12_sp2 = (e2 && *e2 == '0') ? 0 : 1;
+      s_w12_sp2_load_dbg = getenv("LOAD_DBG") ? 1 : 0;
+      fprintf(stderr, "[GCM] v246B state-packet ranges 2 (transform program, texture control3, vp/scissor/blend/depth/tc_load) %s (GCM_STATE_PACKET2=0 off)%c",
+              s_w12_sp2 ? "ON" : "off", 10); }
+    s_w12_recdbg = getenv("GCM_RECDBG") ? 1 : 0;
+    { const char* tf_e = getenv("TCONST_FIFO"); s_w12_tf = (tf_e && atoi(tf_e) != 0) ? 1 : 0; }
+    { const char* fp_e = getenv("FP_DUMP"); s_w12_fp_dump = (fp_e && *fp_e) ? 1 : 0; }
+    s_w12_vdata_dbg = getenv("VDATA_DBG") ? 1 : 0;
+    s_w12_surf_dbg = (getenv("SURFDBG") || getenv("RTT_DUMP")) ? 1 : 0;
+    s_w12_fast_static_ok = (s_w12_direct && s_w12_tcf && s_w12_gf && s_w12_idx &&
+                            s_w12_sp && s_w12_sp2 && !s_w12_recdbg && !s_w12_tf &&
+                            !s_w12_sp2_load_dbg && !s_w12_fp_dump && !s_w12_vdata_dbg &&
+                            !s_w12_surf_dbg) ? 1 : 0;
+}
+
+static GCM_FORCEINLINE void gcm_maybe_recycle_title_ring(u32* p_put, const char* why)
+{
+    if (!s_gcm_ctx_out_ea) return;
+    const u32 ctx = vm_read32(s_gcm_ctx_out_ea);
+    if (!ctx) return;
+    const u32 cur = vm_read32(ctx + 0x8);
+    const u32 end = vm_read32(ctx + 0x4);
+    if (__builtin_expect(cur < end && (!s_title_overran || cur + GCM_RECYCLE_SLACK < end), 1))
+        return;
+    const u32 begin = vm_read32(ctx + 0x0);
+    if (!begin || end <= begin) return;
+    const u32 io_begin_chk = gcm_ea2io(begin);
+    u32 put = *p_put;
+    int head_consumed =
+        (io_begin_chk != 0xFFFFFFFFu) &&
+        (s_fifo_getoff == put ||
+         (s_fifo_getoff > io_begin_chk &&
+          s_fifo_getoff - io_begin_chk >= GCM_RECYCLE_MARGIN));
+    if (!strcmp(why, "flip") && s_fifo_getoff != put) head_consumed = 0;
+    if (cur >= end) { head_consumed = 1; s_title_overran = 1; }
+    if (cur >= begin && cur + GCM_RECYCLE_SLACK >= end && head_consumed && s_title_overran) {
+        const u32 io_begin = io_begin_chk;
+        if (io_begin != 0xFFFFFFFFu) {
+            const u32 jmp_at = (cur + 4 <= end) ? cur : end - 4;
+            vm_write32(jmp_at, 0x20000000u | io_begin);
+            vm_write32(ctx + 0x8, begin);
+            vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);
+            s_fifo_getoff = io_begin;
+            *p_put = io_begin;
+            static int n = 0;
+            if ((n < 8 && n++ < 8))
+                fprintf(stderr, "[cellGcmSys] recycled the title's own ring "
+                        "(ctx=0x%08X begin=0x%08X end=0x%08X) -- its callback "
+                        "does not%c", ctx, begin, end, 10);
+        }
+    }
+}
+
 static void gcm_rsx_process_fifo_unlocked(void)
 {
+    static rsx_state s_state;
+    static int  s_inited = 0;
+    extern u32 g_rsx_last_reference;
+    extern uint8_t* vm_base;
+
+    if (__builtin_expect(s_w12_fast_static_ok < 0, 0)) gcm_init_drain_flags();
     { static unsigned _n = 0; static unsigned long long _t0 = 0;
       extern unsigned long long ps3_ms_now(void);
-      _n++;
-      static int _rate = -1; if (__builtin_expect(_rate < 0, 0)) _rate = getenv("GCM_RATE") ? 1 : 0;   /* v180: cached (was a getenv per drain) */
-      if (__builtin_expect(_rate, 0)) {
+      if (__builtin_expect(s_gcm_rate_dbg, 0)) {
+          _n++;
           unsigned long long now = ps3_ms_now();
           if (_t0 == 0) _t0 = now;
           if (now - _t0 >= 2000) {
@@ -2859,51 +3298,60 @@ static void gcm_rsx_process_fifo_unlocked(void)
               _n = 0; _t0 = now;
           }
       } }
-    static rsx_state s_state;
-    static int  s_inited = 0;
-    extern u32 g_rsx_last_reference;
 
-    /* A statically-linked libgcm (PS3 firmware modules -- ps1_netemu) never calls
-     * cellGcmSetupContext, so there is no CellGcmContextData EA to gate on: it gets
-     * its ring through sys_rsx_context_allocate instead. The walk below only needs
-     * `put` and the IO table, both of which the syscall layer fills; the one part
-     * that does read the context (the ring-recycle heuristic) is separately guarded
-     * by s_gcm_ctx_out_ea, which stays 0 on that path. */
     if (__builtin_expect(!s_gcm_context_ea && !s_gcm_syscall_mode, 0)) return;
     if (__builtin_expect(!s_inited, 0)) { rsx_state_init(&s_state); s_inited = 1; }
 
-    /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
-     * offset in the control register), decoding method headers and following
-     * JUMP/CALL/RET control words. The old linear drain copied context->current
-     * onward and treated a JUMP as end-of-buffer -- fine for titles that write
-     * one flat ring (cellmark), but PSL1GHT/Tiny3D immediately JUMPs into its
-     * own command ring, so everything after the jump (including the reference
-     * writes its waits spin on) silently never executed. */
     u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR + 0);
+    const int v243c_rb = v243c_rfbound_on_fast();
+
+    /* Fast empty-FIFO path: avoid rsx_ww_bump, env checks, walker entry, redundant get/drained writes,
+     * and ref-queue lock acquisition when nothing was submitted. */
+    if (__builtin_expect(put == s_fifo_getoff && !s_gcm_ctxdbg && !s_gcm_draindbg && !v243c_rb, 0)) {
+        const u32 cur_iogen = g_gcm_iomap_gen;
+        if (__builtin_expect(cur_iogen != s_last_tex_iogen, 0)) {
+            s_last_tex_iogen = cur_iogen;
+            s_state.texture_dirty = 1;
+            s_state.texture_dirty_mask = 0xFFFFu;
+            s_last_drained_off = 0xFFFFFFFFu;
+        }
+        if (__builtin_expect((s_fifo_burned | s_fifo_stuck) != 0, 0)) {
+            s_fifo_burned = 0;
+            s_fifo_stuck = 0;
+            s_fifo_stuck_last = s_fifo_getoff;
+        }
+        gcm_maybe_recycle_title_ring(&put, "caught-up");
+        if (__builtin_expect(s_fifo_getoff != s_last_drained_off, 0)) {
+            g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
+            s_last_drained_off = s_fifo_getoff;
+        }
+        const u32 pub_get = s_gcm_eq_put ? put : s_fifo_getoff;
+        if (__builtin_expect(pub_get != s_last_pub_get, 0)) {
+            vm_write32(GCM_CONTROL_GUEST_ADDR + 4, pub_get);
+            s_last_pub_get = pub_get;
+        }
+        if (__builtin_expect(GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead) !=
+                             GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qtail), 0)) {
+            AcquireSRWLockExclusive(&s_ref_pub_lock);
+            gcm_ref_publish_one();
+            ReleaseSRWLockExclusive(&s_ref_pub_lock);
+        }
+        return;
+    }
+
     { extern void rsx_ww_bump(void); rsx_ww_bump(); }   /* v219 VC_WW: data behind a new put may be newer than the last poll */
-    /* The words behind `put` were stored by another thread (the title, or the
-     * recycle below) before it stored `put`. On x86 the hardware keeps loads
-     * in order; on arm64 it does not, so without an acquire here the ring
-     * word can be fetched before `put` was and come back stale -- the walker
-     * then runs off the end of the previous frame's bytes until it meets a
-     * word that is not a command, and parks there forever. */
-    atomic_thread_fence(memory_order_acquire);
+    GCM_FENCE_ACQ();
     /* Wave 32: if any IO mapping changed since the previous drain, force a full texture re-bind
      * so skipping unchanged texture register writes can never leave a stale resolved EA. */
-    { static u32 s_last_tex_iogen = 0;
-      const u32 cur_iogen = g_gcm_iomap_gen;
+    { const u32 cur_iogen = g_gcm_iomap_gen;
       if (__builtin_expect(cur_iogen != s_last_tex_iogen, 0)) {
           s_last_tex_iogen = cur_iogen;
           s_state.texture_dirty = 1;
           s_state.texture_dirty_mask = 0xFFFFu;
+          s_last_drained_off = 0xFFFFFFFFu;
       } }
 
-    /* GCM_CTXDBG=1: which context the title is actually driving. Ours is written
-     * once at init; if the title repoints gCellGcmCurrentContext at a buffer of
-     * its own, every field below moves with it and the FIFO the runtime walks
-     * stops being the one the title fills. Reported on change, not per tick. */
-    static int s_ctxdbg = -1; if (__builtin_expect(s_ctxdbg < 0, 0)) s_ctxdbg = getenv("GCM_CTXDBG") ? 1 : 0;   /* v180: cached */
-    if (__builtin_expect(s_ctxdbg && s_gcm_ctx_out_ea, 0)) {
+    if (__builtin_expect(s_gcm_ctxdbg && s_gcm_ctx_out_ea, 0)) {
         static u32 last_ptr = 0xFFFFFFFFu, last_cur = 0xFFFFFFFFu;
         u32 ptr = vm_read32(s_gcm_ctx_out_ea);
         u32 cur = ptr ? vm_read32(ptr + 0x8) : 0;
@@ -2919,10 +3367,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
     }
 
     u32 start_off = s_fifo_getoff;
-    /* v243C RFBOUND: walker latency per guest put (the guest publishes a whole frame with one put) */
     static u32 s_v243c_put = 0xFFFFFFFFu; static int s_v243c_open = 0; static long long s_v243c_t0q = 0, s_v243c_busy = 0;
     LARGE_INTEGER v243c_q0 = {0};
-    const int v243c_rb = v243c_rfbound_on();
     if (__builtin_expect(v243c_rb, 0)) {
         QueryPerformanceCounter(&v243c_q0);
         if (put != s_v243c_put && put != s_fifo_getoff) {
@@ -2930,8 +3376,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
             s_v243c_put = put;
         }
     }
-    static int s_draindbg = -1; if (__builtin_expect(s_draindbg < 0, 0)) s_draindbg = getenv("GCM_DRAINDBG") ? 1 : 0;   /* v180: cached */
-    if (__builtin_expect(s_draindbg, 0)) {
+    if (__builtin_expect(s_gcm_draindbg, 0)) {
         static int n = 0;
         if (n++ % 60 == 0)
             printf("[DRAIN] getoff=%08X put=%08X ref=%08X ctx.current=%08X\n",
@@ -2939,12 +3384,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
                    vm_read32(s_gcm_context_ea + 0x8));
     }
 
-    /* GCM_SCANREF=1 (one-shot): list every NV406E_SET_REFERENCE actually
-     * present in 0..put. "The title waits for a fence we never published" has
-     * two very different causes -- we missed the command, or it was never
-     * submitted -- and only a direct scan of the ring separates them. */
     { static int scanned = 0;
-      static int s_scanref = -1; if (__builtin_expect(s_scanref < 0, 0)) s_scanref = getenv("GCM_SCANREF") ? 1 : 0;   /* v180: cached */
+      static int s_scanref = -1; if (__builtin_expect(s_scanref < 0, 0)) s_scanref = getenv("GCM_SCANREF") ? 1 : 0;
       if (__builtin_expect(!scanned && s_scanref && put >= 0x19F0, 0)) { scanned = 1;
         unsigned found = 0;
         for (u32 io = 0; io + 8 <= put; io += 4) {
@@ -2960,12 +3401,6 @@ static void gcm_rsx_process_fifo_unlocked(void)
         fprintf(stderr, "[SCANREF] %u SET_REFERENCE in 0..%08X\n", found, put);
       } }
 
-    /* GCM_FIFO_SNAP=N: dump N snapshots of the raw words at both ends of the
-     * ring -- what `get` is about to decode, and what the title just wrote at
-     * `put`. When get and put drift apart, the two windows say immediately
-     * whether get is grinding through NOPs/garbage or the title is writing
-     * somewhere get can never reach. The [FIFOSTEP] trace only ever fired on a
-     * bad branch, which is exactly the case where the drift is silent. */
     { static int snap = -1;
       if (__builtin_expect(snap < 0, 0)) { const char* e = getenv("GCM_FIFO_SNAP"); snap = e ? atoi(e) : 0; }
       if (__builtin_expect(snap > 0 && put, 0)) {
@@ -2981,104 +3416,27 @@ static void gcm_rsx_process_fifo_unlocked(void)
           fflush(stderr);
       } }
 
-    int budget = 0x100000;                    /* words per tick cap */
-    /* GCM_DRAINDBG also reports WHY each pass stopped. A drain that ends far
-     * short of `put` every tick is the signature of a FIFO that can never
-     * catch up, and the reason is the whole diagnosis. */
+    int budget = 0x100000;
     const char* why = "caught-up";
 
-    /* Wave 12: Hoist per-drain static flag checks & cache current 1 MB IO page pointer
-     * across consecutive FIFO packets (eliminates 2 gcm_io2ea() + 1 vm_read32() + 5 volatile
-     * global reads on 99.99% of the ~45,000 FIFO packets/frame). */
-    extern uint8_t* vm_base;
     extern volatile int g_abx;
     extern volatile int g_ab_phase;
     const int drain_abx = g_abx;
     const int drain_ab_odd = (g_ab_phase & 1);
-    static int s_w12_tcf = -1;
-    if (__builtin_expect(s_w12_tcf < 0, 0)) {
-        const char* e = getenv("GCM_TC_FAST"); s_w12_tcf = (e && *e == '0') ? 0 : 1;
-        if (getenv("TCONST_DBG") || getenv("SEQ_DBG") || getenv("LOAD_DBG") ||
-            getenv("RSX_TRACE") || getenv("TCONST_FIFO") || getenv("GCM_VAL_WATCH") ||
-            rsx_live_draw_enabled() || rsx_draw_engine_enabled()) s_w12_tcf = 0;
-    }
     const int drain_tcf = s_w12_tcf;
 #ifdef GCM_TC_SSE41_X86
-    static int s_w12_tv = -1;
-    if (__builtin_expect(s_w12_tv < 0, 0)) {
-        const char* e = getenv("TC_VEC"); s_w12_tv = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[TC_VEC] v221C vectorised transform-constant block store: %s (TC_VEC=0 = off; ABX 0x100000 = off)%c", s_w12_tv ? "ON" : "off", 10);
-    }
     const int drain_tv = s_w12_tv && !(drain_abx & 0x100000);
 #endif
-    static int s_w12_gf = -1;
-    if (__builtin_expect(s_w12_gf < 0, 0)) {
-        const char* e = getenv("GCM_GEN_FAST"); s_w12_gf = (e && *e == '0') ? 0 : 1;
-        if (getenv("GCM_SUBCH7") || getenv("GCM_OBJDBG") || getenv("GCM_SUBCH_GATE") || getenv("GCM_VAL_WATCH") ||
-            getenv("RSX_LIVE_FEED_DBG") || rsx_live_draw_enabled() || rsx_draw_engine_enabled()) s_w12_gf = 0;
-        fprintf(stderr, "[GCM] v180 generic method fast path %s (GCM_GEN_FAST)%c", s_w12_gf ? "ON" : "off", 10);
-    }
     const int drain_gf = s_w12_gf && !(drain_abx & 0x2000);
-    static int s_w12_direct = -1, s_w12_direct_phase = 0;
-    if (__builtin_expect(s_w12_direct < 0, 0)) {
-        const char* e = getenv("GCM_FIFO_DIRECT");
-        const char* p = getenv("GCM_FIFO_DIRECT_PHASE");
-        s_w12_direct = (e && *e == '0') ? 0 : 1;
-        s_w12_direct_phase = (p && *p == '1') ? 1 : 0;
-        fprintf(stderr, "[GCM] v228 direct mapped FIFO argument reads %s (GCM_FIFO_DIRECT=0 off%s)%c",
-                s_w12_direct ? "ON" : "off",
-                s_w12_direct_phase ? "; GCM_FIFO_DIRECT_PHASE: even=new, odd=old" : "", 10);
-    }
     const int drain_direct = s_w12_direct && (!s_w12_direct_phase || !drain_ab_odd);
-    static int s_w12_idx = -1, s_w12_idx_phase = 0;
-    if (__builtin_expect(s_w12_idx < 0, 0)) {
-        const char* e = getenv("GCM_INDEX_SETUP");
-        const char* p = getenv("GCM_INDEX_SETUP_PHASE");
-        s_w12_idx = (e && *e == '0') ? 0 : 1;
-        s_w12_idx_phase = (p && *p == '1') ? 1 : 0;
-        const char* pd = getenv("RSX_PREDISPATCH");
-        if (getenv("RSX_TRACE") || getenv("IMM_MTRACE") || getenv("RSX_MHIST") || (pd && *pd == '0')) s_w12_idx = 0;
-        fprintf(stderr, "[GCM] v231 paired index-array setup %s (GCM_INDEX_SETUP=0 off%s)%c",
-                s_w12_idx ? "ON" : "off", s_w12_idx_phase ? "; phase even=new, odd=old" : "", 10);
-    }
     const int drain_idx_setup = s_w12_idx && (!s_w12_idx_phase || !drain_ab_odd);
-    static int s_w12_sp = -1, s_w12_sp_phase = 0;
-    if (__builtin_expect(s_w12_sp < 0, 0)) {
-        const char* e = getenv("GCM_STATE_PACKET");
-        const char* p = getenv("GCM_STATE_PACKET_PHASE");
-        s_w12_sp = (e && *e == '0') ? 0 : 1;
-        s_w12_sp_phase = (p && *p == '1') ? 1 : 0;
-        if (getenv("RSX_TRACE") || getenv("IMM_MTRACE") || getenv("RSX_MHIST") ||
-            getenv("TCONST_DBG") || getenv("SEQ_DBG")) s_w12_sp = 0;
-        fprintf(stderr, "[GCM] v245E state-packet dispatch %s (GCM_STATE_PACKET=0 off%s)%c",
-                s_w12_sp ? "ON" : "off", s_w12_sp_phase ? "; phase even=new, odd=old" : "", 10);
-    }
     const int drain_sp = s_w12_sp && (!s_w12_sp_phase || !drain_ab_odd);
-    static int s_w12_sp2 = -1, s_w12_sp2_load_dbg = 0;
-    if (__builtin_expect(s_w12_sp2 < 0, 0)) {
-        const char* e2 = getenv("GCM_STATE_PACKET2");
-        s_w12_sp2 = (e2 && *e2 == '0') ? 0 : 1;
-        s_w12_sp2_load_dbg = getenv("LOAD_DBG") ? 1 : 0;
-        fprintf(stderr, "[GCM] v246B state-packet ranges 2 (transform program, texture control3, vp/scissor/blend/depth/tc_load) %s (GCM_STATE_PACKET2=0 off)%c",
-                s_w12_sp2 ? "ON" : "off", 10);
-    }
-    static int s_w12_recdbg = -1, s_w12_tf = -1, s_w12_fp_dump = -1, s_w12_vdata_dbg = -1, s_w12_surf_dbg = -1;
-    if (__builtin_expect(s_w12_recdbg < 0, 0)) {
-        s_w12_recdbg = getenv("GCM_RECDBG") ? 1 : 0;
-        const char* tf_e = getenv("TCONST_FIFO");
-        s_w12_tf = (tf_e && atoi(tf_e) != 0) ? 1 : 0;
-        const char* fp_e = getenv("FP_DUMP");
-        s_w12_fp_dump = (fp_e && *fp_e) ? 1 : 0;
-        s_w12_vdata_dbg = getenv("VDATA_DBG") ? 1 : 0;
-        s_w12_surf_dbg = (getenv("SURFDBG") || getenv("RTT_DUMP")) ? 1 : 0;
-    }
     const int drain_sp2 = s_w12_sp2;
     const int sp2_load_dbg = s_w12_sp2_load_dbg;
 
-    if (__builtin_expect(drain_direct && drain_tcf && drain_gf && drain_idx_setup &&
-                         drain_sp && drain_sp2 && !s_w12_recdbg && !s_w12_tf &&
-                         !sp2_load_dbg && !s_w12_fp_dump && !s_w12_vdata_dbg &&
-                         !s_w12_surf_dbg && vm_base != NULL, 1)) {
+    if (__builtin_expect(s_w12_fast_static_ok && !(drain_abx & 0x2000) &&
+                         (!((s_w12_direct_phase | s_w12_idx_phase | s_w12_sp_phase) & drain_ab_odd)) &&
+                         vm_base != NULL, 1)) {
         const int drain_tv_fast =
 #ifdef GCM_TC_SSE41_X86
             drain_tv;
@@ -4021,136 +4379,50 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * ponytail: consecutive-budget-burn is a heuristic, not a proof. The real
      * fix is knowing which buffer the RSX is bound to -- that needs the
      * SetQueueHandler / context-switch path modelled, not a walker rule. */
-    { static int burned = 0, passes = -1;
-      if (passes < 0) { const char* e = getenv("GCM_FIFO_CIRCLE_PASSES");
-                        passes = e ? atoi(e) : 4; }
-      if (passes && budget <= 0 && s_fifo_getoff != put) {
-          if (++burned >= passes) {
+    { if (s_gcm_circle_passes && budget <= 0 && s_fifo_getoff != put) {
+          if (++s_fifo_burned >= s_gcm_circle_passes) {
               static int n = 0;
               if ((n < 8 && n++ < 8))
                   fprintf(stderr, "[cellGcmSys] FIFO walker circling (get=0x%08X, "
                           "put=0x%08X, full budget burned x%d) -- following the "
-                          "write head\n", s_fifo_getoff, put, burned);
+                          "write head\n", s_fifo_getoff, put, s_fifo_burned);
               gcm_fifo_resync_why("circling", &s_fifo_getoff, put);
-              burned = 0;
+              s_fifo_burned = 0;
           }
-      } else burned = 0; }
+      } else s_fifo_burned = 0; }
 
-    { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
-      if (s_fifo_getoff == last && s_fifo_getoff != put) {
-          if (++stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
-                             gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); stuck = 0; }
-      } else { stuck = 0; last = s_fifo_getoff; } }
+    { if (s_fifo_getoff == s_fifo_stuck_last && s_fifo_getoff != put) {
+          if (++s_fifo_stuck >= 8) { gcm_fifo_dump_around(s_fifo_getoff);
+                                     gcm_fifo_resync_why("stuck-get", &s_fifo_getoff, put); s_fifo_stuck = 0; }
+      } else { s_fifo_stuck = 0; s_fifo_stuck_last = s_fifo_getoff; } }
 
     /* Publish progress: get chases put; ref advances at most ONE queued fence
      * per tick (gcm_ref_push/gcm_ref_publish_one above) so every SET_REFERENCE
      * value stays observable to equality-waiters. The wrap recycle path polls
      * the drained EA. */
-    if (s_draindbg) {   /* v180: cached */
+    if (__builtin_expect(s_gcm_draindbg, 0)) {
         static int n2 = 0;
         if (n2++ % 60 == 0)
             fprintf(stderr, "[DRAINEND] %s: %08X -> %08X (%u bytes), put=%08X\n",
                     why, start_off, s_fifo_getoff, s_fifo_getoff - start_off, put);
     }
-    /* Recycle the TITLE'S OWN command buffer when its callback will not.
-     *
-     * gCellGcmCurrentContext points at the title's context, not the one
-     * cellGcmInit handed back: Virtua Fighter 5's is a 512 KB ring at EA
-     * 0x4AE00000, and the buffer-full callback AMGL installs (0x006A8030) only
-     * prints "[AMGL]:[ERROR] Command Buffer Overflow!" and returns 0 -- which
-     * libgcm's gcmReserve reads as "retry", so the title writes straight past
-     * `end` into unmapped memory and never renders again.
-     *
-     * Hardware never reaches that state because the ring is recycled once the
-     * RSX has consumed it. Do the same here, on the title's context, and only
-     * when it is provably safe: the walker has drained everything the title
-     * submitted (get == put) and `current` is within one reserve of `end`.
-     * A title whose own callback recycles never reaches that state, so this is
-     * inert for every port that works today.
-     *
-     * ponytail: append the JUMP at `current` the way the SDK's own callback
-     * does, rather than tracking a second copy of the ring's geometry. */
-    if (s_gcm_ctx_out_ea) {
-        u32 ctx = vm_read32(s_gcm_ctx_out_ea);
-        u32 begin = ctx ? vm_read32(ctx + 0x0) : 0;
-        u32 end   = ctx ? vm_read32(ctx + 0x4) : 0;
-        u32 cur   = ctx ? vm_read32(ctx + 0x8) : 0;
-        /* `get == put` -- a fully drained FIFO -- was too strict. It holds
-         * while a title is only clearing, and stops holding the moment its SPU
-         * work starts producing real command volume: the walker then always has
-         * a backlog, the recycle never fires, and the ring overflows again.
-         * That is exactly where Virtua Fighter 5 stalls once its "SPU Delegate"
-         * group starts feeding the renderer.
-         *
-         * Hardware does not need a drained FIFO either -- only that the bytes
-         * about to be overwritten have already been read. So require the walker
-         * to be a margin PAST `begin` instead: the head of the ring is consumed,
-         * which is the region the guest is about to write. */
-        u32 io_begin_chk = begin ? gcm_ea2io(begin) : 0xFFFFFFFFu;
-        int head_consumed =
-            (io_begin_chk != 0xFFFFFFFFu) &&
-            (s_fifo_getoff == put ||
-             (s_fifo_getoff > io_begin_chk &&
-              s_fifo_getoff - io_begin_chk >= GCM_RECYCLE_MARGIN));
-        /* Already overrun. gcmReserve writes past `end` when its callback
-         * declines to recycle (AMGL's only prints), and once the guest is out
-         * there the walker follows into memory that is not the ring: `get`
-         * stops advancing, head_consumed can never become true again, and the
-         * title is wedged for good -- which is exactly where Virtua Fighter 5
-         * stops, at the same flip every run however long it is left.
-         *
-         * There is nothing left to protect at that point. Recycling loses
-         * whatever was written past the end; not recycling loses the rest of
-         * the run. */
-        /* A pass that stopped at a flip has a backlog on purpose (the next
-         * frame), and teleporting `get` to `begin` would drop it -- fence
-         * writes included, so the title then waits on a reference that never
-         * comes (The Simpsons Arcade Game froze at its 4th recycle). The next
-         * pass drains to `put` and recycles then. */
-        if (!strcmp(why, "flip") && s_fifo_getoff != put) head_consumed = 0;
-        /* Only once the title has been SEEN to overrun. Near `end` is also
-         * where a title whose callback does recycle sits just before calling
-         * it: Tornado Outbreak's steps its context through 64 KB segments of a
-         * larger ring, and recycling under it from this thread rewound put/get
-         * behind its callback's bookkeeping -- which then waited forever for a
-         * GET that could not arrive. A callback that declines (AMGL's) always
-         * overruns first, so the first overrun is recycled by the path above
-         * and near-end recycling is enabled from then on. */
-        static int s_title_overran = 0;
-        if (begin && end > begin && cur >= end) { head_consumed = 1; s_title_overran = 1; }
-        if (begin && end > begin && cur >= begin && cur + GCM_RECYCLE_SLACK >= end
-                && head_consumed && s_title_overran) {
-            u32 io_begin = gcm_ea2io(begin);
-            if (io_begin != 0xFFFFFFFFu) {
-                u32 jmp_at = (cur + 4 <= end) ? cur : end - 4;
-                vm_write32(jmp_at, 0x20000000u | io_begin);   /* JUMP -> begin */
-                vm_write32(ctx + 0x8, begin);                 /* current = begin */
-                vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);  /* put */
-                s_fifo_getoff = io_begin;                          /* get */
-                put = io_begin;
-                static int n = 0;
-                if ((n < 8 && n++ < 8))
-                    fprintf(stderr, "[cellGcmSys] recycled the title's own ring "
-                            "(ctx=0x%08X begin=0x%08X end=0x%08X) -- its callback "
-                            "does not%c", ctx, begin, end, 10);
-            }
-        }
+    gcm_maybe_recycle_title_ring(&put, why);
+
+    if (s_fifo_getoff != s_last_drained_off) {
+        g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
+        s_last_drained_off = s_fifo_getoff;
     }
+    { const u32 pub_get = s_gcm_eq_put ? put : s_fifo_getoff;
+      if (pub_get != s_last_pub_get) {
+          vm_write32(GCM_CONTROL_GUEST_ADDR + 4, pub_get);
+          s_last_pub_get = pub_get;
+      } }
 
-    g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
-    /* GCM_GET_EQ_PUT=1: publish `get` as having reached `put` rather than where
-     * the walker actually is. A probe, not a fix -- it removes the back-pressure
-     * a title uses to avoid overwriting commands the GPU has not read. It exists
-     * to answer one question for a title that reports its ring full while the
-     * walker says it is drained: is the title reading `get`, or something else?
-     * If the overflow survives this, `get` is not what it consults. */
-    { static int eq = -1;
-      if (eq < 0) { const char* e = getenv("GCM_GET_EQ_PUT"); eq = e ? atoi(e) : 0; }
-      vm_write32(GCM_CONTROL_GUEST_ADDR + 4, eq ? put : s_fifo_getoff); }
-
-    AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
-    gcm_ref_publish_one();
-    ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    if (GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead) != GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qtail)) {
+        AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
+        gcm_ref_publish_one();
+        ReleaseSRWLockExclusive(&s_ref_pub_lock);
+    }
     if (__builtin_expect(v243c_rb, 0)) {   /* v243C RFBOUND */
         LARGE_INTEGER q1; QueryPerformanceCounter(&q1);
         s_v243c_busy += q1.QuadPart - v243c_q0.QuadPart;
@@ -4208,7 +4480,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
          * walker's `get`. Program order is not enough on arm64: the walker
          * may observe the new `put`, find `get` != `put`, and read the old
          * word at `current` before the jump lands there. */
-        atomic_thread_fence(memory_order_release);
+        GCM_FENCE_REL();
         vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);        /* put = begin */
     }
 
@@ -4639,7 +4911,11 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
     if (address >= s_config.localAddress &&
         address < s_config.localAddress + s_config.localSize) {
         u32 loff = address - s_config.localAddress;
-        if ((loff >> 20) < sizeof(s_local_offset_page)) s_local_offset_page[loff >> 20] = 1;
+        u32 lpage = loff >> 20;
+        if (lpage < sizeof(s_local_offset_page) && !s_local_offset_page[lpage]) {
+            s_local_offset_page[lpage] = 1;
+            g_gcm_iomap_gen++;
+        }
         vm_write32(off_ea, loff);
         return CELL_OK;
     }
@@ -5285,6 +5561,14 @@ void cellGcmTerminate(void)
      * producing plausible-but-wrong offsets instead of a translation failure. */
     memset(s_io_address_table, 0xFF, sizeof(s_io_address_table));
     memset(s_ea_address_table, 0xFF, sizeof(s_ea_address_table));
+    /* Also reset published/drained trackers when shutting down. */
+    s_last_pub_get = 0xFFFFFFFFu;
+    s_last_drained_off = 0xFFFFFFFFu;
+    s_last_tex_iogen = 0;
+    s_fifo_burned = 0;
+    s_fifo_stuck = 0;
+    s_fifo_stuck_last = 0xFFFFFFFFu;
+    s_title_overran = 0;
     s_current_display_buffer_id = 0;
     s_last_flip_time = 0;
 }
@@ -5616,6 +5900,7 @@ void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size)
         s_io_mapping_count++;
     }
     if (!s_config.ioSize) { s_config.ioAddress = ea; s_config.ioSize = size; }
+    s_last_drained_off = 0xFFFFFFFFu;
 }
 
 void cellGcm_syscall_iounmap(u32 io, u32 size)
@@ -5624,6 +5909,7 @@ void cellGcm_syscall_iounmap(u32 io, u32 size)
     u32 ea = (page < 65536 && s_ea_address_table[page] != 0xFFFF)
              ? ((u32)s_ea_address_table[page] << 20) : 0;
     if (ea) clear_offset_table(ea, io, size);
+    s_last_drained_off = 0xFFFFFFFFu;
 }
 
 /* sys_rsx_context_attribute(0x001): the driver's explicit FIFO reset. Move the
@@ -5635,4 +5921,6 @@ void cellGcm_syscall_set_fifo(u32 put, u32 get)
     vm_write32(GCM_CONTROL_GUEST_ADDR + 4, get);
     s_fifo_getoff  = get;
     s_fifo_calloff = 0;
+    s_last_pub_get = get;
+    s_last_drained_off = 0xFFFFFFFFu;
 }

@@ -380,6 +380,9 @@ typedef struct {
      * prove the shared RSX texture path end to end -- layout, deswizzle,
      * channel order -- on a platform with no GPU at all. */
     u8*  tex;               /* decoded RGBA rows, tex_pitch * tex_h  */
+    size_t tex_cap;         /* allocated capacity of tex             */
+    u8*  tex_tmp;           /* reusable scratch buffer for narrow fmts */
+    size_t tex_tmp_cap;     /* allocated capacity of tex_tmp         */
     u32  tex_w, tex_h, tex_pitch;
     int  tex_ready;
 } NullSoftState;
@@ -390,14 +393,26 @@ static void nullsw_clear(void* ud, u32 flags, u32 color, float depth, u8 stencil
 {
     (void)ud; (void)stencil;                      /* no stencil buffer here */
     s_soft.clear_argb = color;
+    const size_t n = (size_t)s_soft.width * (size_t)s_soft.height;
     /* CLEAR_SURFACE bits: 0x01 depth, 0x02 stencil, 0xF0 the four colour
      * channels. rsx_commands.c decoded `depth` out of ZSTENCIL_CLEAR_VALUE's
      * top 24 bits, so it is already the [0,1] value to store. */
-    if (s_soft.depth && (flags & 0x01u))
-        for (u32 i = 0; i < s_soft.width * s_soft.height; i++) s_soft.depth[i] = depth;
+    if (s_soft.depth && (flags & 0x01u)) {
+        float* const dp = s_soft.depth;
+        if (depth == 0.0f) {
+            memset(dp, 0, n * sizeof(float));
+        } else {
+            for (size_t i = 0; i < n; i++) dp[i] = depth;
+        }
+    }
     if (!s_soft.fb || !(flags & 0xF0u)) return;   /* colour bits only */
-    u32 rgb = color & 0x00FFFFFFu;
-    for (u32 i = 0; i < s_soft.width * s_soft.height; i++) s_soft.fb[i] = rgb;
+    u32* const fb = s_soft.fb;
+    const u32 rgb = color & 0x00FFFFFFu;
+    if (rgb == 0u) {
+        memset(fb, 0, n * sizeof(u32));
+    } else {
+        for (size_t i = 0; i < n; i++) fb[i] = rgb;
+    }
 }
 
 static void nullsw_set_render_target(void* ud, const rsx_state* state)
@@ -479,31 +494,45 @@ static void nullsw_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
     rsx_texture_layout(fmt, w, h, &tl);
     if (tl.compressed) { s_soft.tex_ready = 0; return; }   /* no BC decode here */
 
-    u32 pitch = w * 4u;
-    u8* buf = (u8*)realloc(s_soft.tex, (size_t)pitch * h);
-    if (!buf) { s_soft.tex_ready = 0; return; }
-    s_soft.tex = buf;
+    const u32 pitch = w * 4u;
+    const size_t need = (size_t)pitch * h;
+    if (need > s_soft.tex_cap) {
+        u8* buf = (u8*)realloc(s_soft.tex, need);
+        if (!buf) { s_soft.tex_ready = 0; return; }
+        s_soft.tex = buf;
+        s_soft.tex_cap = need;
+    }
+    u8* const buf = s_soft.tex;
 
     if (tl.fmt == RSX_TEXFMT_R8G8B8A8) {
-        rsx_texture_decode(buf, pitch, vm_base + ea, w, h, &tl,
-                           rsx_texture_argb_is_rgba());
+        const int rgba = rsx_texture_argb_is_rgba();
+        if (!rsx_texture_decode_fast32(buf, pitch, vm_base + ea, w, h, &tl, rgba))
+            rsx_texture_decode(buf, pitch, vm_base + ea, w, h, &tl, rgba);
     } else {
         /* Narrower formats decode to their own width; splay them to RGBA so
          * sampling below has one layout to read. */
-        u32 srcp = tl.row_bytes;
-        u8* tmp = (u8*)malloc((size_t)srcp * h);
-        if (!tmp) { s_soft.tex_ready = 0; return; }
+        const u32 srcp = tl.row_bytes;
+        const size_t tneed = (size_t)srcp * h;
+        if (tneed > s_soft.tex_tmp_cap) {
+            u8* tmp = (u8*)realloc(s_soft.tex_tmp, tneed);
+            if (!tmp) { s_soft.tex_ready = 0; return; }
+            s_soft.tex_tmp = tmp;
+            s_soft.tex_tmp_cap = tneed;
+        }
+        u8* const tmp = s_soft.tex_tmp;
         rsx_texture_decode(tmp, srcp, vm_base + ea, w, h, &tl, 0);
-        for (u32 y = 0; y < h; y++)
-            for (u32 x = 0; x < w; x++) {
-                const u8* sp = tmp + (size_t)y * srcp + (size_t)x * tl.bytes_per_texel;
-                u8* dp = buf + (size_t)y * pitch + (size_t)x * 4u;
-                dp[0] = sp[0];
-                dp[1] = tl.bytes_per_texel > 1 ? sp[1] : sp[0];
-                dp[2] = tl.bytes_per_texel > 2 ? sp[2] : sp[0];
+        const u32 bpt = tl.bytes_per_texel;
+        for (u32 y = 0; y < h; y++) {
+            const u8* sp = tmp + (size_t)y * srcp;
+            u8* dp = buf + (size_t)y * pitch;
+            for (u32 x = 0; x < w; x++, sp += bpt, dp += 4) {
+                const u8 r = sp[0];
+                dp[0] = r;
+                dp[1] = bpt > 1 ? sp[1] : r;
+                dp[2] = bpt > 2 ? sp[2] : r;
                 dp[3] = 255;
             }
-        free(tmp);
+        }
     }
 
     s_soft.tex_w = w; s_soft.tex_h = h; s_soft.tex_pitch = pitch;
@@ -512,18 +541,25 @@ static void nullsw_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
 
 /* Nearest-neighbour point sample, wrapping. No filtering, no mip levels, no
  * addressing modes: the guest UVs in the harness land inside [0,1). */
-static u32 sample_tex(float u, float v)
+static inline u32 sample_tex_fast(const u8* tex, u32 tw, u32 th, u32 tp, float u, float v, int pot_w, int pot_h)
 {
-    if (!s_soft.tex_ready) return 0xFF00FFu;         /* magenta = not bound */
-    long sx = (long)(u * (float)s_soft.tex_w);
-    long sy = (long)(v * (float)s_soft.tex_h);
-    sx %= (long)s_soft.tex_w; if (sx < 0) sx += (long)s_soft.tex_w;
-    sy %= (long)s_soft.tex_h; if (sy < 0) sy += (long)s_soft.tex_h;
-    const u8* px = s_soft.tex + (size_t)sy * s_soft.tex_pitch + (size_t)sx * 4u;
+    long sx = (long)(u * (float)tw);
+    long sy = (long)(v * (float)th);
+    if (pot_w) {
+        sx &= (long)(tw - 1u);
+    } else if ((unsigned long)sx >= (unsigned long)tw) {
+        sx %= (long)tw; if (sx < 0) sx += (long)tw;
+    }
+    if (pot_h) {
+        sy &= (long)(th - 1u);
+    } else if ((unsigned long)sy >= (unsigned long)th) {
+        sy %= (long)th; if (sy < 0) sy += (long)th;
+    }
+    const u8* px = tex + (size_t)sy * tp + (size_t)sx * 4u;
     return ((u32)px[0] << 16) | ((u32)px[1] << 8) | (u32)px[2];
 }
 
-/* Bounding-box scan with the three edge functions; fills when a pixel centre
+/* Bounding-box scan with incremental edge functions; fills when a pixel centre
  * is on the same side of all three edges, so winding does not matter. */
 static void fill_triangle(const float a[4], const float b[4], const float c[4],
                           u32 rgb, const float uv[3][4], int textured)
@@ -533,64 +569,118 @@ static void fill_triangle(const float a[4], const float b[4], const float c[4],
     ndc_to_px(b, &bx, &by, &bz);
     ndc_to_px(c, &cx, &cy, &cz);
 
-    float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    const float area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
     if (area == 0.0f) return;                       /* degenerate */
-    const float inv = 1.0f / area;                  /* barycentric scale */
+    const float sign = (area < 0.0f) ? -1.0f : 1.0f;
+    const float inv = sign / area;                  /* positive barycentric scale */
 
-    /* Depth writes need the test enabled, exactly as on the hardware: with
-     * SET_DEPTH_TEST_ENABLE off the RSX writes no depth whatever the mask
-     * says, and both real backends express that the same way. */
-    const rsx_state* dst = s_soft.state;
-    const int ztest  = s_soft.depth && dst && dst->depth_test_enable;
-    const int zwrite = ztest && dst->depth_mask;
-    const u32 zfunc  = dst ? dst->depth_func : 0u;
+    const u32 width = s_soft.width;
+    const u32 height = s_soft.height;
 
     /* Bounding box. Plain casts truncate toward zero rather than flooring,
      * which only differs for negative coordinates -- and those clamp to 0 on
      * the next line anyway. +1 on the max side covers the truncation. Keeps
      * this file off libm. */
-    float lox = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx);
-    float hix = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx);
-    float loy = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy);
-    float hiy = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy);
+    const float lox = ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx);
+    const float hix = ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx);
+    const float loy = ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy);
+    const float hiy = ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy);
 
     long x0 = (long)lox,       y0 = (long)loy;
     long x1 = (long)hix + 1,   y1 = (long)hiy + 1;
-    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
-    if (x1 > (long)s_soft.width)  x1 = (long)s_soft.width;
-    if (y1 > (long)s_soft.height) y1 = (long)s_soft.height;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (long)width)  x1 = (long)width;
+    if (y1 > (long)height) y1 = (long)height;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    /* Depth writes need the test enabled, exactly as on the hardware: with
+     * SET_DEPTH_TEST_ENABLE off the RSX writes no depth whatever the mask
+     * says, and both real backends express that the same way. */
+    const rsx_state* dst = s_soft.state;
+    u32* const fb = s_soft.fb;
+    float* const depth_buf = s_soft.depth;
+    const int ztest  = depth_buf && dst && dst->depth_test_enable;
+    const int zwrite = ztest && dst->depth_mask;
+    const u32 zfunc  = dst ? dst->depth_func : 0u;
+
+    const u8* const tex = s_soft.tex;
+    const u32 tw = s_soft.tex_w, th = s_soft.tex_h, tp = s_soft.tex_pitch;
+    const int use_tex = textured && s_soft.tex_ready;
+    const int pot_w = use_tex && (tw & (tw - 1u)) == 0u;
+    const int pot_h = use_tex && (th & (th - 1u)) == 0u;
+    const float u0 = use_tex ? uv[0][0] : 0.0f, u1 = use_tex ? uv[1][0] : 0.0f, u2 = use_tex ? uv[2][0] : 0.0f;
+    const float v0 = use_tex ? uv[0][1] : 0.0f, v1 = use_tex ? uv[1][1] : 0.0f, v2 = use_tex ? uv[2][1] : 0.0f;
+
+    /* Sign-normalized edge equations: positive area => inside iff w0,w1,w2 >= 0 */
+    const float e0x = (bx - ax) * sign, e0y = (by - ay) * sign;
+    const float e1x = (cx - bx) * sign, e1y = (cy - by) * sign;
+    const float e2x = (ax - cx) * sign, e2y = (ay - cy) * sign;
+    const float dw0_dx = -e0y, dw1_dx = -e1y, dw2_dx = -e2y;
+    const float dw0_dy =  e0x, dw1_dy =  e1x, dw2_dy =  e2x;
+
+    const float px0 = (float)x0 + 0.5f;
+    const float py0 = (float)y0 + 0.5f;
+    float w0_row = e0x * (py0 - ay) - e0y * (px0 - ax);
+    float w1_row = e1x * (py0 - by) - e1y * (px0 - bx);
+    float w2_row = e2x * (py0 - cy) - e2y * (px0 - cx);
+
+    /* Hoist barycentric scale into edge weights for z and uv interpolation */
+    const float azs = az * inv, bzs = bz * inv, czs = cz * inv;
+    const float dz_dx = dw1_dx * azs + dw2_dx * bzs + dw0_dx * czs;
+    const float dz_dy = dw1_dy * azs + dw2_dy * bzs + dw0_dy * czs;
+    float z_row = w1_row * azs + w2_row * bzs + w0_row * czs;
+
+    if (!use_tex) {
+        for (long y = y0; y < y1; y++) {
+            u32* const fb_row = fb + (size_t)y * width;
+            float* const z_ptr_row = ztest ? (depth_buf + (size_t)y * width) : NULL;
+            float w0 = w0_row, w1 = w1_row, w2 = w2_row;
+            float z = z_row;
+            for (long x = x0; x < x1; x++) {
+                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                    if (!ztest || depth_passes(zfunc, z, z_ptr_row[x])) {
+                        if (zwrite) z_ptr_row[x] = z;
+                        fb_row[x] = rgb;
+                    }
+                }
+                w0 += dw0_dx; w1 += dw1_dx; w2 += dw2_dx;
+                z += dz_dx;
+            }
+            w0_row += dw0_dy; w1_row += dw1_dy; w2_row += dw2_dy;
+            z_row += dz_dy;
+        }
+        return;
+    }
+
+    const float u0s = u0 * inv, u1s = u1 * inv, u2s = u2 * inv;
+    const float v0s = v0 * inv, v1s = v1 * inv, v2s = v2 * inv;
+    const float du_dx = dw1_dx * u0s + dw2_dx * u1s + dw0_dx * u2s;
+    const float dv_dx = dw1_dx * v0s + dw2_dx * v1s + dw0_dx * v2s;
+    const float du_dy = dw1_dy * u0s + dw2_dy * u1s + dw0_dy * u2s;
+    const float dv_dy = dw1_dy * v0s + dw2_dy * v1s + dw0_dy * v2s;
+    float u_row = w1_row * u0s + w2_row * u1s + w0_row * u2s;
+    float v_row = w1_row * v0s + w2_row * v1s + w0_row * v2s;
 
     for (long y = y0; y < y1; y++) {
+        u32* const fb_row = fb + (size_t)y * width;
+        float* const z_ptr_row = ztest ? (depth_buf + (size_t)y * width) : NULL;
+        float w0 = w0_row, w1 = w1_row, w2 = w2_row;
+        float z = z_row, u = u_row, v = v_row;
         for (long x = x0; x < x1; x++) {
-            float px = (float)x + 0.5f, py = (float)y + 0.5f;
-            float w0 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
-            float w1 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
-            float w2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
-            int neg = (w0 < 0) || (w1 < 0) || (w2 < 0);
-            int pos = (w0 > 0) || (w1 > 0) || (w2 > 0);
-            if (neg && pos) continue;               /* outside */
-
-            /* Barycentric weights fall out of the same edge functions, so
-             * interpolating costs nothing extra. Screen-space rather than
-             * perspective-correct: the probe's geometry is drawn in a plane,
-             * where the two agree. */
-            float la = w1 * inv, lb = w2 * inv, lc = w0 * inv;
-
-            if (ztest) {
-                float z = la * az + lb * bz + lc * cz;
-                float* zp = &s_soft.depth[(u32)y * s_soft.width + (u32)x];
-                if (!depth_passes(zfunc, z, *zp)) continue;
-                if (zwrite) *zp = z;
+            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                if (!ztest || depth_passes(zfunc, z, z_ptr_row[x])) {
+                    if (zwrite) z_ptr_row[x] = z;
+                    fb_row[x] = sample_tex_fast(tex, tw, th, tp, u, v, pot_w, pot_h);
+                }
             }
-
-            u32 out = rgb;
-            if (textured) {
-                float u = la * uv[0][0] + lb * uv[1][0] + lc * uv[2][0];
-                float v = la * uv[0][1] + lb * uv[1][1] + lc * uv[2][1];
-                out = sample_tex(u, v);
-            }
-            s_soft.fb[(u32)y * s_soft.width + (u32)x] = out;
+            w0 += dw0_dx; w1 += dw1_dx; w2 += dw2_dx;
+            z += dz_dx;
+            u += du_dx; v += dv_dx;
         }
+        w0_row += dw0_dy; w1_row += dw1_dy; w2_row += dw2_dy;
+        z_row += dz_dy;
+        u_row += du_dy; v_row += dv_dy;
     }
 }
 
@@ -619,9 +709,11 @@ static void draw_prim(u32 prim, u32 first, u32 count)
         rsx_fetch_attrib(st, 0, (i1), p1);                              \
         rsx_fetch_attrib(st, 0, (i2), p2);                              \
         rsx_fetch_attrib(st, 3, (i0), col);                             \
-        rsx_fetch_attrib(st, uva, (i0), uv[0]);                         \
-        rsx_fetch_attrib(st, uva, (i1), uv[1]);                         \
-        rsx_fetch_attrib(st, uva, (i2), uv[2]);                         \
+        if (textured) {                                                 \
+            rsx_fetch_attrib(st, uva, (i0), uv[0]);                     \
+            rsx_fetch_attrib(st, uva, (i1), uv[1]);                     \
+            rsx_fetch_attrib(st, uva, (i2), uv[2]);                     \
+        }                                                               \
         fill_triangle(p0, p1, p2, colour_of(col), uv, textured);        \
     } while (0)
 
@@ -694,14 +786,17 @@ static void nullsw_present(void* ud, u32 buffer_id)
               hd[26]=1; hd[28]=24;
               fwrite(hd, 1, 54, f);
               u8* row = (u8*)calloc(1, rowp);
-              for (u32 y = 0; y < h; y++) {
-                  const u32* src = s_soft.fb + (size_t)(h - 1 - y) * w;
-                  for (u32 x = 0; x < w; x++) {
-                      row[x*3+0] = (u8)src[x]; row[x*3+1] = (u8)(src[x] >> 8); row[x*3+2] = (u8)(src[x] >> 16);
+              if (row) {
+                  for (u32 y = 0; y < h; y++) {
+                      const u32* src = s_soft.fb + (size_t)(h - 1 - y) * w;
+                      for (u32 x = 0; x < w; x++) {
+                          row[x*3+0] = (u8)src[x]; row[x*3+1] = (u8)(src[x] >> 8); row[x*3+2] = (u8)(src[x] >> 16);
+                      }
+                      fwrite(row, 1, rowp, f);
                   }
-                  fwrite(row, 1, rowp, f);
+                  free(row);
               }
-              free(row); fclose(f); written++;
+              fclose(f); written++;
           }
       } }
 }
@@ -722,14 +817,16 @@ int rsx_null_backend_init(u32 width, u32 height, const char* title)
     memset(&s_soft, 0, sizeof(s_soft));
     s_soft.width  = width  ? width  : 1280;
     s_soft.height = height ? height : 720;
-    s_soft.fb = (u32*)calloc((size_t)s_soft.width * s_soft.height, sizeof(u32));
+    const size_t n = (size_t)s_soft.width * (size_t)s_soft.height;
+    s_soft.fb = (u32*)calloc(n, sizeof(u32));
     if (!s_soft.fb) return -1;
     /* The far plane, not calloc's zero: zero is the NEAR plane, so a guest
      * that enables the depth test before its first depth clear would draw
      * nothing at all under LESS. */
-    s_soft.depth = (float*)malloc((size_t)s_soft.width * s_soft.height * sizeof(float));
-    if (!s_soft.depth) { free(s_soft.fb); s_soft.fb = NULL; return -1; }
-    for (u32 i = 0; i < s_soft.width * s_soft.height; i++) s_soft.depth[i] = 1.0f;
+    float* const dp = (float*)malloc(n * sizeof(float));
+    if (!dp) { free(s_soft.fb); s_soft.fb = NULL; return -1; }
+    s_soft.depth = dp;
+    for (size_t i = 0; i < n; i++) dp[i] = 1.0f;
     rsx_set_backend(&s_nullsw_backend);
     printf("[RSX null] headless software backend %ux%u (%s)\n",
            s_soft.width, s_soft.height, title ? title : "");
@@ -739,9 +836,10 @@ int rsx_null_backend_init(u32 width, u32 height, const char* title)
 void rsx_null_backend_shutdown(void)
 {
     rsx_set_backend(NULL);
-    free(s_soft.fb);    s_soft.fb    = NULL;
-    free(s_soft.depth); s_soft.depth = NULL;
-    free(s_soft.tex);   s_soft.tex   = NULL;
+    free(s_soft.fb);      s_soft.fb      = NULL;
+    free(s_soft.depth);   s_soft.depth   = NULL;
+    free(s_soft.tex);     s_soft.tex     = NULL; s_soft.tex_cap = 0;
+    free(s_soft.tex_tmp); s_soft.tex_tmp = NULL; s_soft.tex_tmp_cap = 0;
     s_soft.tex_ready = 0;
 }
 

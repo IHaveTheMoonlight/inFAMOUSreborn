@@ -17,11 +17,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <intrin.h>
 typedef HMODULE bh_lib_t;
 #define bh_sym(lib, name) ((void*)GetProcAddress((lib), (name)))
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 typedef void* bh_lib_t;
 #define bh_sym(lib, name) dlsym((lib), (name))
 #endif
@@ -87,6 +91,8 @@ typedef int32_t  (*fn_blood_rsx_tdec_t)(uint32_t, uint32_t, uint32_t, uint32_t, 
 typedef uint32_t (*fn_blood_rsx_vattr_sz_t)(uint32_t, uint32_t);
 typedef uint32_t (*fn_blood_rsx_velem_i_t)(uint32_t, uint32_t, uint32_t, uint32_t);
 typedef int32_t  (*fn_blood_rsx_vdec_t)(uint32_t, uint32_t, const uint8_t*, size_t, float*, size_t);
+typedef uint64_t (*fn_blood_rsx_vbatch_t)(uint32_t, uint32_t, uint32_t, const uint8_t*, size_t, uint64_t, float*, size_t);
+typedef uint32_t (*fn_blood_rsx_tc_up_t)(uint32_t, uint32_t, const uint32_t*, size_t, float*, size_t, uint32_t*, size_t);
 typedef uint32_t (*fn_blood_rsx_tpitch_t)(uint32_t);
 typedef uint8_t  (*fn_blood_ppu_lflags_t)(uint32_t, uint32_t, uint32_t);
 typedef int32_t  (*fn_blood_ppu_fst_t)(uint32_t, uint32_t, uint32_t, uint32_t);
@@ -96,6 +102,16 @@ typedef uint64_t (*fn_blood_ppu_cntlzw_t)(uint32_t);
 typedef uint32_t (*fn_blood_spu_mfc_cls_t)(uint32_t);
 typedef int32_t  (*fn_blood_spu_ch_mfc_t)(uint32_t);
 typedef int32_t  (*fn_blood_spu_shufb_t)(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t, uint8_t*, size_t);
+typedef int32_t  (*fn_blood_spu_ec2c0_f620_t)(uint8_t*, size_t, uint32_t, uint32_t, const uint8_t*, size_t, uint32_t*, size_t);
+typedef int32_t  (*fn_blood_ppu_47b898_t)(const uint8_t*, size_t, uint32_t, uint32_t);
+typedef uint32_t (*fn_blood_ppu_0041d028_t)(const uint8_t*, size_t, uint32_t);
+typedef int32_t  (*fn_blood_ppu_004bcb70_t)(uint8_t*, size_t, uint32_t, uint32_t);
+typedef int32_t  (*fn_blood_spu_28f0_t)(uint8_t*, size_t, uint32_t*, size_t);
+typedef int32_t  (*fn_blood_spu_2930_t)(uint32_t, uint32_t, uint32_t*, size_t);
+typedef int32_t  (*fn_blood_rsx_vtx_bswap_t)(const uint8_t*, size_t, uint8_t*, size_t, uint64_t);
+typedef uint64_t (*fn_blood_rsx_cnt_keys_t)(const uint32_t*, size_t, const uint32_t*, size_t, uint64_t);
+typedef int32_t  (*fn_blood_spu_4210_sort_t)(const uint8_t*, size_t, uint8_t*, size_t, uint8_t*, size_t, uint32_t);
+typedef int64_t  (*fn_blood_spu_5334_cull_t)(const float*, size_t, const float*, size_t, const uint8_t*, size_t, uint8_t*, size_t, uint64_t);
 
 static bh_lib_t               s_dll = NULL;
 static fn_blood_ver_t         s_fn_ver = NULL;
@@ -141,6 +157,8 @@ static fn_blood_rsx_tdec_t       s_fn_rsx_tdec = NULL;
 static fn_blood_rsx_vattr_sz_t   s_fn_rsx_vattr_sz = NULL;
 static fn_blood_rsx_velem_i_t    s_fn_rsx_velem_i = NULL;
 static fn_blood_rsx_vdec_t       s_fn_rsx_vdec = NULL;
+static fn_blood_rsx_vbatch_t     s_fn_rsx_vbatch = NULL;
+static fn_blood_rsx_tc_up_t      s_fn_rsx_tc_up = NULL;
 static fn_blood_rsx_tpitch_t     s_fn_rsx_tpitch = NULL;
 static fn_blood_ppu_lflags_t     s_fn_ppu_lflags = NULL;
 static fn_blood_ppu_fst_t        s_fn_ppu_fst = NULL;
@@ -150,37 +168,147 @@ static fn_blood_ppu_cntlzw_t     s_fn_ppu_cntlzw = NULL;
 static fn_blood_spu_mfc_cls_t    s_fn_spu_mfc_cls = NULL;
 static fn_blood_spu_ch_mfc_t     s_fn_spu_ch_mfc = NULL;
 static fn_blood_spu_shufb_t      s_fn_spu_shufb = NULL;
+static fn_blood_spu_ec2c0_f620_t s_fn_spu_ec2c0_f620 = NULL;
+static fn_blood_ppu_47b898_t     s_fn_ppu_47b898 = NULL;
+static fn_blood_ppu_0041d028_t   s_fn_ppu_0041d028 = NULL;
+static fn_blood_ppu_004bcb70_t   s_fn_ppu_004bcb70 = NULL;
+static fn_blood_spu_28f0_t       s_fn_spu_28f0 = NULL;
+static fn_blood_spu_2930_t       s_fn_spu_2930 = NULL;
+static fn_blood_rsx_vtx_bswap_t  s_fn_rsx_vtx_bswap = NULL;
+static fn_blood_rsx_cnt_keys_t   s_fn_rsx_cnt_keys = NULL;
+static fn_blood_spu_4210_sort_t  s_fn_spu_4210_sort = NULL;
+static fn_blood_spu_5334_cull_t  s_fn_spu_5334_cull = NULL;
 
-static volatile int s_inited = 0;
+static int s_inited = 0;
 static int s_loaded = 0;
 static int s_mod_on[BLOOD_MOD_COUNT];
+static int s_mod_active[BLOOD_MOD_COUNT];
 static u32 s_total_blood_ui_mods = 0;
 static u32 s_total_ui_mods = 18;
+static unsigned long long s_fallbacks = 0;
 
-static volatile unsigned long long s_calls_total = 0;
-static volatile unsigned long long s_calls_fs = 0;
-static volatile unsigned long long s_calls_input = 0;
-static volatile unsigned long long s_calls_spurs = 0;
-static volatile unsigned long long s_calls_lv2 = 0;
-static volatile unsigned long long s_calls_codec = 0;
-static volatile unsigned long long s_calls_rsx = 0;
-static volatile unsigned long long s_calls_cpu = 0;
-static volatile unsigned long long s_calls_vp = 0;
-static volatile unsigned long long s_calls_fp = 0;
-static volatile unsigned long long s_calls_nid = 0;
-static volatile unsigned long long s_calls_audio = 0;
-static volatile unsigned long long s_calls_rtc = 0;
-static volatile unsigned long long s_fallbacks = 0;
+/* Compiler/CPU atomic helpers (zero overhead on x86-64; MSVC compatible) */
+#ifdef _MSC_VER
+#include <intrin.h>
+#define bh_atomic_load_int_acq(p)      (*(volatile int*)(p))
+#define bh_atomic_store_int_rel(p, v)  do { _WriteBarrier(); *(volatile int*)(p) = (v); } while (0)
+#define bh_atomic_load_u32_acq(p)      (*(volatile uint32_t*)(p))
+#define bh_atomic_store_u32_rel(p, v)  do { _WriteBarrier(); *(volatile uint32_t*)(p) = (v); } while (0)
+#define bh_atomic_load_u64_rlx(p)      (*(volatile unsigned long long*)(p))
+#define bh_atomic_store_u64_rlx(p, v)  (*(volatile unsigned long long*)(p) = (v))
+#define bh_atomic_fetch_add_int(p, d)  ((int)InterlockedExchangeAdd((volatile LONG*)(p), (LONG)(d)))
+#define bh_atomic_fetch_add_u64(p, d)  ((unsigned long long)InterlockedExchangeAdd64((volatile LONGLONG*)(p), (LONGLONG)(d)))
+#define bh_cas_u32(p, expected, des)   (InterlockedCompareExchange((volatile LONG*)(p), (LONG)(des), (LONG)(expected)) == (LONG)(expected))
+#define bh_atomic_load_ptr_acq(p)      (*(void* volatile*)(p))
+#define bh_atomic_store_ptr_rel(p, v)  do { _WriteBarrier(); *(void* volatile*)(p) = (void*)(v); } while (0)
+#define BH_ALIGN64                     __declspec(align(64))
+#else
+#define bh_atomic_load_int_acq(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define bh_atomic_store_int_rel(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define bh_atomic_load_u32_acq(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define bh_atomic_store_u32_rel(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define bh_atomic_load_u64_rlx(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
+#define bh_atomic_store_u64_rlx(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#define bh_atomic_fetch_add_int(p, d)  __atomic_fetch_add((p), (d), __ATOMIC_RELAXED)
+#define bh_atomic_fetch_add_u64(p, d)  __atomic_fetch_add((p), (d), __ATOMIC_RELAXED)
+#define bh_cas_u32(p, expected, des)   __sync_bool_compare_and_swap((p), (expected), (des))
+#define bh_atomic_load_ptr_acq(p)      __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define bh_atomic_store_ptr_rel(p, v)  __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define BH_ALIGN64                     _Alignas(64)
+#endif
 
-/* Lock-free per-thread Blood runtime registration (called once per foreign thread) */
-static _Thread_local int s_tls_blood_ready = 0;
+/* Cache-line-isolated per-thread call counters (eliminates cross-core false sharing
+ * and lost increments; doubles as the single TLS handle for Blood thread registration). */
+enum {
+    BH_CAT_OTHER = 0,
+    BH_CAT_VP,
+    BH_CAT_FP,
+    BH_CAT_NID,
+    BH_CAT_AUDIO,
+    BH_CAT_RTC,
+    BH_CAT_FS,
+    BH_CAT_INPUT,
+    BH_CAT_SPURS,
+    BH_CAT_LV2,
+    BH_CAT_CODEC,
+    BH_CAT_RSX,
+    BH_CAT_CPU,
+    BH_CAT_COUNT
+};
+
+#define BH_MAX_STAT_SLOTS 64
+
+typedef struct {
+    unsigned long long calls[BH_CAT_COUNT];
+    unsigned long long _pad[3]; /* pad 104B -> 128B (2 full cache lines) */
+} BhStatSlot;
+
+static BH_ALIGN64 BhStatSlot s_stat_slots[BH_MAX_STAT_SLOTS];
+static BH_ALIGN64 BhStatSlot s_stat_overflow;
+static int s_stat_slot_count = 0;
+
+/* Single TLS pointer: NULL before thread registration, private slot for threads 0..63,
+ * or &s_stat_overflow for threads 64+. */
+static _Thread_local BhStatSlot* s_tls_stats = NULL;
+
+static BhStatSlot* bh_register_thread_slow(void) {
+    fn_blood_thread_t enter_fn = (fn_blood_thread_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_thread_enter);
+    if (enter_fn) (void)enter_fn();
+    int idx = bh_atomic_fetch_add_int(&s_stat_slot_count, 1);
+    BhStatSlot* slot = (idx >= 0 && idx < BH_MAX_STAT_SLOTS) ? &s_stat_slots[idx] : &s_stat_overflow;
+    s_tls_stats = slot;
+    return slot;
+}
+
+static inline BhStatSlot* bh_ensure_thread_slot(void) {
+    BhStatSlot* slot = s_tls_stats;
+    if (__builtin_expect(!slot, 0)) slot = bh_register_thread_slow();
+    return slot;
+}
 
 static inline void bh_ensure_thread(void) {
-    if (__builtin_expect(!s_tls_blood_ready, 0)) {
-        s_tls_blood_ready = 1;
-        if (s_fn_thread_enter) (void)s_fn_thread_enter();
+    (void)bh_ensure_thread_slot();
+}
+
+static inline void bh_stat_inc(BhStatSlot* slot, int cat) {
+    if (__builtin_expect(slot != &s_stat_overflow, 1)) {
+        unsigned long long v = slot->calls[cat];
+        bh_atomic_store_u64_rlx(&slot->calls[cat], v + 1ULL);
+    } else {
+        (void)bh_atomic_fetch_add_u64(&slot->calls[cat], 1ULL);
     }
 }
+
+static void bh_collect_stats(unsigned long long out_cats[BH_CAT_COUNT], unsigned long long* out_total) {
+    memset(out_cats, 0, sizeof(unsigned long long) * BH_CAT_COUNT);
+    int n = bh_atomic_load_int_acq(&s_stat_slot_count);
+    if (n > BH_MAX_STAT_SLOTS) n = BH_MAX_STAT_SLOTS;
+    for (int i = 0; i < n; i++) {
+        for (int c = 0; c < BH_CAT_COUNT; c++) {
+            out_cats[c] += bh_atomic_load_u64_rlx(&s_stat_slots[i].calls[c]);
+        }
+    }
+    for (int c = 0; c < BH_CAT_COUNT; c++) {
+        out_cats[c] += bh_atomic_load_u64_rlx(&s_stat_overflow.calls[c]);
+    }
+    if (out_total) {
+        unsigned long long tot = 0;
+        for (int c = 0; c < BH_CAT_COUNT; c++) tot += out_cats[c];
+        *out_total = tot;
+    }
+}
+
+/* Single-load fast-path symbol lookup: symbols are published only when s_loaded && s_mod_on[mod],
+ * avoiding blood_hybrid_enabled(), s_inited, s_loaded, and s_mod_on checks on every hot call. */
+#define BH_GET_FN(var, fn_type)                                                     \
+    fn_type fn = (fn_type)bh_atomic_load_ptr_acq((void* const*)&(var));             \
+    if (__builtin_expect(!fn, 0)) {                                                 \
+        if (!bh_atomic_load_int_acq(&s_inited)) {                                   \
+            blood_hybrid_init();                                                    \
+            fn = (fn_type)bh_atomic_load_ptr_acq((void* const*)&(var));             \
+        }                                                                           \
+        if (!fn) return 0;                                                          \
+    }
 
 #ifdef _WIN32
 static CRITICAL_SECTION s_init_lock;
@@ -204,7 +332,9 @@ static void bh_init_unlock(void) { pthread_mutex_unlock(&s_init_lock); }
 #endif
 
 static u32 read_le32(const u8* p) {
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+    u32 v;
+    memcpy(&v, p, 4);
+    return v;
 }
 
 static void parse_modules_env(const char* env_list) {
@@ -246,7 +376,38 @@ static void load_modules_ini_file(const char* path) {
     fclose(f);
 }
 
+static int bh_cpu_has_avx2_fma(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+#ifdef _WIN32
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 0);
+    if (info[0] < 7) return 0;
+    __cpuid(info, 1);
+    /* OSXSAVE (bit 27), AVX (bit 28), FMA (bit 12) */
+    if ((info[2] & ((1 << 27) | (1 << 28) | (1 << 12))) != ((1 << 27) | (1 << 28) | (1 << 12)))
+        return 0;
+    if ((_xgetbv(0) & 6ULL) != 6ULL) return 0;
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0; /* AVX2 */
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid_max(0, NULL) || __get_cpuid_max(0, NULL) < 7) return 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
+    if ((ecx & ((1u << 27) | (1u << 28) | (1u << 12))) != ((1u << 27) | (1u << 28) | (1u << 12)))
+        return 0;
+    unsigned int xcr_lo = 0, xcr_hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr_lo), "=d"(xcr_hi) : "c"(0));
+    if ((xcr_lo & 6u) != 6u) return 0;
+    __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
+    return (ebx & (1u << 5)) != 0; /* AVX2 */
+#endif
+#else
+    return 1;
+#endif
+}
+
 static bh_lib_t bh_load_native_dll(void) {
+    if (!bh_cpu_has_avx2_fma()) return NULL;
 #ifdef _WIN32
     bh_lib_t lib = LoadLibraryA("ps3_blood_bridge.dll");
     if (lib) return lib;
@@ -272,9 +433,9 @@ static bh_lib_t bh_load_native_dll(void) {
 }
 
 void blood_hybrid_init(void) {
-    if (s_inited) return;
+    if (bh_atomic_load_int_acq(&s_inited)) return;
     bh_init_lock();
-    if (s_inited) { bh_init_unlock(); return; }
+    if (bh_atomic_load_int_acq(&s_inited)) { bh_init_unlock(); return; }
 
     /* Defaults matching blood_modules.blood (all Ready native Blood modules ON) */
     for (int i = 0; i < BLOOD_MOD_COUNT; i++) s_mod_on[i] = 0;
@@ -302,75 +463,100 @@ void blood_hybrid_init(void) {
     const char* env_list = getenv("BLOOD_MODULES");
     if (env_list && *env_list) parse_modules_env(env_list);
 
+    uint32_t bridge_ver = 0u;
     s_dll = bh_load_native_dll();
     if (s_dll) {
-        s_fn_ver          = (fn_blood_ver_t)bh_sym(s_dll, "blood_bridge_version");
-        s_fn_thread_enter = (fn_blood_thread_t)bh_sym(s_dll, "blood_thread_enter");
-        s_fn_last_trap    = (fn_blood_trap_t)bh_sym(s_dll, "blood_last_trap_code");
-        s_fn_compute_nid  = (fn_blood_compute_nid_t)bh_sym(s_dll, "blood_compute_ps3_nid");
-        s_fn_resolve_nid  = (fn_blood_resolve_nid_t)bh_sym(s_dll, "blood_resolve_nid_name");
-        s_fn_sha1         = (fn_blood_sha1_t)bh_sym(s_dll, "blood_sha1_hash");
-        s_fn_vp_inputs    = (fn_blood_vp_inputs_t)bh_sym(s_dll, "blood_rsx_vp_analyze_inputs");
-        s_fn_vp_hlsl      = (fn_blood_vp_hlsl_t)bh_sym(s_dll, "blood_rsx_vp_decompile_hlsl");
-        s_fn_fp_hlsl_ex   = (fn_blood_fp_hlsl_ex_t)bh_sym(s_dll, "blood_rsx_fp_decompile_hlsl_ex");
-        s_fn_audio_mix    = (fn_blood_audio_mix_t)bh_sym(s_dll, "blood_audio_mix_port_be_f32");
-        s_fn_audio_acc    = (fn_blood_audio_acc_t)bh_sym(s_dll, "blood_audio_accumulate_f32x4");
-        s_fn_audio_clamp  = (fn_blood_audio_clamp_t)bh_sym(s_dll, "blood_audio_clamp_f32x4");
-        s_fn_rtc_leap     = (fn_blood_rtc_leap_t)bh_sym(s_dll, "blood_rtc_is_leap_year");
-        s_fn_rtc_dim      = (fn_blood_rtc_dim_t)bh_sym(s_dll, "blood_rtc_get_days_in_month");
-        s_fn_rtc_dow      = (fn_blood_rtc_dow_t)bh_sym(s_dll, "blood_rtc_get_day_of_week");
-        s_fn_rtc_u2t      = (fn_blood_rtc_u2t_t)bh_sym(s_dll, "blood_rtc_unix_to_tick");
-        s_fn_rtc_t2u      = (fn_blood_rtc_t2u_t)bh_sym(s_dll, "blood_rtc_tick_to_unix");
-        s_fn_rtc_t2dt     = (fn_blood_rtc_t2dt_t)bh_sym(s_dll, "blood_rtc_tick_to_datetime");
-        s_fn_rtc_dt2t     = (fn_blood_rtc_dt2t_t)bh_sym(s_dll, "blood_rtc_datetime_to_tick");
-        s_fn_vfs_norm     = (fn_blood_vfs_norm_t)bh_sym(s_dll, "blood_vfs_join_normalize_path");
-        s_fn_pad_stick    = (fn_blood_pad_stick_t)bh_sym(s_dll, "blood_pad_stick_to_u8");
-        s_fn_spurs_ef_match = (fn_blood_spurs_ef_match_t)bh_sym(s_dll, "blood_spurs_event_flag_match");
-        s_fn_spurs_ef_recv  = (fn_blood_spurs_ef_recv_t)bh_sym(s_dll, "blood_spurs_event_flag_received");
-        s_fn_lv2_ef_match   = (fn_blood_lv2_ef_match_t)bh_sym(s_dll, "blood_lv2_event_flag_match");
-        s_fn_lv2_us2ticks   = (fn_blood_lv2_us2ticks_t)bh_sym(s_dll, "blood_lv2_timebase_us_to_ticks");
-        s_fn_png_info       = (fn_blood_png_info_t)bh_sym(s_dll, "blood_png_decode_info");
-        s_fn_png_rgba       = (fn_blood_png_rgba_t)bh_sym(s_dll, "blood_png_decode_rgba");
-        s_fn_jpg_info       = (fn_blood_jpg_info_t)bh_sym(s_dll, "blood_jpg_decode_info");
-        s_fn_jpg_rgba       = (fn_blood_jpg_rgba_t)bh_sym(s_dll, "blood_jpg_decode_rgba");
-        s_fn_mod_count      = (fn_blood_mod_count_t)bh_sym(s_dll, "blood_bridge_module_count");
-        s_fn_rsx_hash_rs    = (fn_blood_rsx_hash_rs_t)bh_sym(s_dll, "blood_rsx_hash_render_state");
-        s_fn_rsx_topo_cnt   = (fn_blood_rsx_topo_cnt_t)bh_sym(s_dll, "blood_rsx_topology_index_count");
-        s_fn_rsx_topo_exp   = (fn_blood_rsx_topo_exp_t)bh_sym(s_dll, "blood_rsx_expand_topology_indices");
-        s_fn_rsx_part_sz    = (fn_blood_rsx_part_sz_t)bh_sym(s_dll, "blood_rsx_particle_size");
-        s_fn_rsx_sfmt       = (fn_blood_rsx_sfmt_t)bh_sym(s_dll, "blood_rsx_surface_format_from_rsx");
-        s_fn_rsx_log2c      = (fn_blood_rsx_log2c_t)bh_sym(s_dll, "blood_rsx_log2_ceil");
-        s_fn_rsx_swz_off    = (fn_blood_rsx_swz_off_t)bh_sym(s_dll, "blood_rsx_swizzle_offset");
-        s_fn_rsx_tlay       = (fn_blood_rsx_tlay_t)bh_sym(s_dll, "blood_rsx_texture_layout_pitched");
-        s_fn_rsx_cube_st    = (fn_blood_rsx_cube_st_t)bh_sym(s_dll, "blood_rsx_texture_cube_face_stride");
-        s_fn_rsx_tdec       = (fn_blood_rsx_tdec_t)bh_sym(s_dll, "blood_rsx_texture_decode");
-        s_fn_rsx_vattr_sz   = (fn_blood_rsx_vattr_sz_t)bh_sym(s_dll, "blood_rsx_vertex_attrib_size");
-        s_fn_rsx_velem_i    = (fn_blood_rsx_velem_i_t)bh_sym(s_dll, "blood_rsx_vertex_element_index");
-        s_fn_rsx_vdec       = (fn_blood_rsx_vdec_t)bh_sym(s_dll, "blood_rsx_vertex_decode_element");
-        s_fn_rsx_tpitch     = (fn_blood_rsx_tpitch_t)bh_sym(s_dll, "blood_rsx_get_tiled_pitch_size");
-        s_fn_ppu_lflags     = (fn_blood_ppu_lflags_t)bh_sym(s_dll, "blood_ppu_mem_line_flags");
-        s_fn_ppu_fst        = (fn_blood_ppu_fst_t)bh_sym(s_dll, "blood_ppu_mem_is_fast_store");
-        s_fn_ppu_fld32      = (fn_blood_ppu_fld32_t)bh_sym(s_dll, "blood_ppu_mem_is_fast_load32");
-        s_fn_ppu_rlwinm     = (fn_blood_ppu_rlwinm_t)bh_sym(s_dll, "blood_ppu_rlwinm");
-        s_fn_ppu_cntlzw     = (fn_blood_ppu_cntlzw_t)bh_sym(s_dll, "blood_ppu_cntlzw");
-        s_fn_spu_mfc_cls    = (fn_blood_spu_mfc_cls_t)bh_sym(s_dll, "blood_spu_mfc_classify");
-        s_fn_spu_ch_mfc     = (fn_blood_spu_ch_mfc_t)bh_sym(s_dll, "blood_spu_channel_is_mfc");
-        s_fn_spu_shufb      = (fn_blood_spu_shufb_t)bh_sym(s_dll, "blood_spu_shufb");
-        if (s_fn_ver) {
+        fn_blood_ver_t ver_fn = (fn_blood_ver_t)bh_sym(s_dll, "blood_bridge_version");
+        fn_blood_thread_t enter_fn = (fn_blood_thread_t)bh_sym(s_dll, "blood_thread_enter");
+        bh_atomic_store_ptr_rel(&s_fn_ver, ver_fn);
+        bh_atomic_store_ptr_rel(&s_fn_thread_enter, enter_fn);
+        bh_atomic_store_ptr_rel(&s_fn_last_trap, bh_sym(s_dll, "blood_last_trap_code"));
+        bh_atomic_store_ptr_rel(&s_fn_mod_count, bh_sym(s_dll, "blood_bridge_module_count"));
+        if (ver_fn) {
             bh_ensure_thread();
-            uint32_t ver = s_fn_ver();
-            s_loaded = (ver >= 1u);
+            bridge_ver = ver_fn();
+            s_loaded = (bridge_ver >= 1u);
         }
+        /* Publish module-specific function pointers ONLY when that module is active,
+         * so hot wrappers skip blood_hybrid_enabled()/s_loaded/s_mod_on checks. */
+        #define BH_PUB(dst, sym, mod) \
+            bh_atomic_store_ptr_rel(&(dst), (s_loaded && s_mod_on[(mod)]) ? bh_sym(s_dll, (sym)) : NULL)
+
+        BH_PUB(s_fn_resolve_nid,   "blood_resolve_nid_name",             BLOOD_MOD_NID_DB);
+        BH_PUB(s_fn_compute_nid,   "blood_compute_ps3_nid",              BLOOD_MOD_SFO_CRYPTO);
+        BH_PUB(s_fn_sha1,          "blood_sha1_hash",                    BLOOD_MOD_SFO_CRYPTO);
+        BH_PUB(s_fn_vp_inputs,     "blood_rsx_vp_analyze_inputs",        BLOOD_MOD_RSX_VP_SHADER);
+        BH_PUB(s_fn_vp_hlsl,       "blood_rsx_vp_decompile_hlsl",        BLOOD_MOD_RSX_VP_SHADER);
+        BH_PUB(s_fn_fp_hlsl_ex,    "blood_rsx_fp_decompile_hlsl_ex",     BLOOD_MOD_RSX_FP_SHADER);
+        BH_PUB(s_fn_audio_mix,     "blood_audio_mix_port_be_f32",        BLOOD_MOD_HLE_AUDIO);
+        BH_PUB(s_fn_audio_acc,     "blood_audio_accumulate_f32x4",       BLOOD_MOD_HLE_AUDIO);
+        BH_PUB(s_fn_audio_clamp,   "blood_audio_clamp_f32x4",            BLOOD_MOD_HLE_AUDIO);
+        BH_PUB(s_fn_rtc_leap,      "blood_rtc_is_leap_year",             BLOOD_MOD_HLE_SYSTEM);
+        BH_PUB(s_fn_rtc_dim,       "blood_rtc_get_days_in_month",        BLOOD_MOD_HLE_SYSTEM);
+        BH_PUB(s_fn_rtc_dow,       "blood_rtc_get_day_of_week",          BLOOD_MOD_HLE_SYSTEM);
+        BH_PUB(s_fn_rtc_u2t,       "blood_rtc_unix_to_tick",             BLOOD_MOD_HLE_SYSTEM);
+        BH_PUB(s_fn_rtc_t2u,       "blood_rtc_tick_to_unix",             BLOOD_MOD_HLE_SYSTEM);
+        BH_PUB(s_fn_rtc_t2dt,      "blood_rtc_tick_to_datetime",         BLOOD_MOD_HLE_SYSTEM);
+        BH_PUB(s_fn_rtc_dt2t,      "blood_rtc_datetime_to_tick",         BLOOD_MOD_HLE_SYSTEM);
+        BH_PUB(s_fn_vfs_norm,      "blood_vfs_join_normalize_path",      BLOOD_MOD_HLE_FS);
+        BH_PUB(s_fn_pad_stick,     "blood_pad_stick_to_u8",              BLOOD_MOD_HLE_INPUT);
+        BH_PUB(s_fn_spurs_ef_match,"blood_spurs_event_flag_match",       BLOOD_MOD_HLE_SPURS);
+        BH_PUB(s_fn_spurs_ef_recv, "blood_spurs_event_flag_received",    BLOOD_MOD_HLE_SPURS);
+        BH_PUB(s_fn_lv2_ef_match,  "blood_lv2_event_flag_match",         BLOOD_MOD_SYSCALLS);
+        BH_PUB(s_fn_lv2_us2ticks,  "blood_lv2_timebase_us_to_ticks",     BLOOD_MOD_SYSCALLS);
+        BH_PUB(s_fn_png_info,      "blood_png_decode_info",              BLOOD_MOD_HLE_CODEC);
+        BH_PUB(s_fn_png_rgba,      "blood_png_decode_rgba",              BLOOD_MOD_HLE_CODEC);
+        BH_PUB(s_fn_jpg_info,      "blood_jpg_decode_info",              BLOOD_MOD_HLE_CODEC);
+        BH_PUB(s_fn_jpg_rgba,      "blood_jpg_decode_rgba",              BLOOD_MOD_HLE_CODEC);
+        BH_PUB(s_fn_rsx_hash_rs,   "blood_rsx_hash_render_state",        BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_topo_cnt,  "blood_rsx_topology_index_count",     BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_topo_exp,  "blood_rsx_expand_topology_indices",  BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_part_sz,   "blood_rsx_particle_size",            BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_sfmt,      "blood_rsx_surface_format_from_rsx",  BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_log2c,     "blood_rsx_log2_ceil",                BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_swz_off,   "blood_rsx_swizzle_offset",           BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_tlay,      "blood_rsx_texture_layout_pitched",   BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_cube_st,   "blood_rsx_texture_cube_face_stride", BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_tdec,      "blood_rsx_texture_decode",           BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_vattr_sz,  "blood_rsx_vertex_attrib_size",       BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_velem_i,   "blood_rsx_vertex_element_index",     BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_vdec,      "blood_rsx_vertex_decode_element",    BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_vbatch,    "blood_rsx_vertex_decode_batch",      BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_tc_up,     "blood_rsx_tc_packet_upload",         BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_tpitch,    "blood_rsx_get_tiled_pitch_size",     BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_ppu_lflags,    "blood_ppu_mem_line_flags",           BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_fst,       "blood_ppu_mem_is_fast_store",        BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_fld32,     "blood_ppu_mem_is_fast_load32",       BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_rlwinm,    "blood_ppu_rlwinm",                   BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_cntlzw,    "blood_ppu_cntlzw",                   BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_mfc_cls,   "blood_spu_mfc_classify",             BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_ch_mfc,    "blood_spu_channel_is_mfc",           BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_shufb,     "blood_spu_shufb",                    BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_ec2c0_f620,"blood_spu_eC2C0_F620",               BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_47b898,    "blood_ppu_47B898_table_search",      BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_0041d028,  "blood_ppu_0041D028",                 BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_ppu_004bcb70,  "blood_ppu_004BCB70",                 BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_28f0,      "blood_spu_28F0",                     BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_2930,      "blood_spu_2930",                     BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_rsx_vtx_bswap, "blood_rsx_vtx_bswap_unpack",         BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_cnt_keys,  "blood_rsx_count_key_transitions",    BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_spu_4210_sort, "blood_spu_e3D90_4210_sort",          BLOOD_MOD_PPU_SPU_CPU);
+        BH_PUB(s_fn_spu_5334_cull, "blood_spu_5334_qaabb_cull",          BLOOD_MOD_PPU_SPU_CPU);
+        #undef BH_PUB
     }
 
     /* Count host-side Blood modules (launcher, desktop, settings, doctor) + active runtime modules */
     u32 cnt = 4;
-    for (int i = 0; i < BLOOD_MOD_COUNT; i++) if (s_mod_on[i]) cnt++;
+    for (int i = 0; i < BLOOD_MOD_COUNT; i++) {
+        int active = (s_loaded && s_mod_on[i]) ? 1 : 0;
+        s_mod_active[i] = active;
+        if (s_mod_on[i]) cnt++;
+    }
     s_total_blood_ui_mods = cnt;
 
     if (s_loaded) {
         fprintf(stderr, "[BLOOD-NATIVE] Loaded ps3_blood_bridge.dll in-process (v%u, ZERO TCP shims, %u/%u modules in Pure Blood)\n",
-                s_fn_ver ? s_fn_ver() : 0u, s_total_blood_ui_mods, s_total_ui_mods);
+                bridge_ver, s_total_blood_ui_mods, s_total_ui_mods);
     } else {
 #ifdef _WIN32
         fprintf(stderr, "[BLOOD-NATIVE] ps3_blood_bridge.dll not found (err=%lu) -> Legacy fallback\n",
@@ -380,76 +566,136 @@ void blood_hybrid_init(void) {
 #endif
     }
 
-    s_inited = 1;
+    bh_atomic_store_int_rel(&s_inited, 1);
     bh_init_unlock();
 }
 
 void blood_hybrid_shutdown(void) {
     if (s_loaded) {
+        unsigned long long c[BH_CAT_COUNT], total = 0;
+        bh_collect_stats(c, &total);
         fprintf(stderr, "[BLOOD-NATIVE] Summary: total=%llu (VP=%llu FP=%llu NID=%llu AUD=%llu RTC=%llu FS=%llu PAD=%llu SPURS=%llu LV2=%llu CODEC=%llu RSX=%llu CPU=%llu fallbacks=%llu)\n",
-                s_calls_total, s_calls_vp, s_calls_fp, s_calls_nid, s_calls_audio, s_calls_rtc, s_calls_fs, s_calls_input, s_calls_spurs, s_calls_lv2, s_calls_codec, s_calls_rsx, s_calls_cpu, s_fallbacks);
+                total, c[BH_CAT_VP], c[BH_CAT_FP], c[BH_CAT_NID], c[BH_CAT_AUDIO], c[BH_CAT_RTC],
+                c[BH_CAT_FS], c[BH_CAT_INPUT], c[BH_CAT_SPURS], c[BH_CAT_LV2], c[BH_CAT_CODEC],
+                c[BH_CAT_RSX], c[BH_CAT_CPU], bh_atomic_load_u64_rlx(&s_fallbacks));
     }
 }
 
 int blood_hybrid_enabled(blood_module_id mod) {
-    if (__builtin_expect(!s_inited, 0)) blood_hybrid_init();
-    if (mod < 0 || mod >= BLOOD_MOD_COUNT) return 0;
-    return s_loaded && s_mod_on[mod];
+    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
+    if ((unsigned)mod >= (unsigned)BLOOD_MOD_COUNT) return 0;
+    return s_mod_active[mod];
 }
 
 int blood_hybrid_connected(void) {
-    if (__builtin_expect(!s_inited, 0)) blood_hybrid_init();
+    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
     return s_loaded;
 }
 
 int blood_hybrid_hud_badge(char* out, size_t out_cap) {
     if (!out || out_cap < 16) return 0;
-    if (__builtin_expect(!s_inited, 0)) blood_hybrid_init();
+    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
     if (!s_loaded) {
         snprintf(out, out_cap, "HYBRID (LEGACY)");
         return 1;
     }
+    unsigned long long c[BH_CAT_COUNT];
+    bh_collect_stats(c, NULL);
     snprintf(out, out_cap, "BLOOD %u/%u NATIVE | VP:%llu FP:%llu AUD:%llu",
-             s_total_blood_ui_mods, s_total_ui_mods, s_calls_vp, s_calls_fp, s_calls_audio);
+             s_total_blood_ui_mods, s_total_ui_mods, c[BH_CAT_VP], c[BH_CAT_FP], c[BH_CAT_AUDIO]);
     return 1;
 }
 
+/* Lock-free per-slot seqlock cache for resolved PS3 NID names (avoids rebuilding
+ * ps3_nid_db.NidDatabase.builtin() on repeated lookups). */
+typedef struct {
+    uint32_t seq;
+    uint32_t nid;
+    uint32_t len;
+    char name[116];
+} BhNidCacheSlot;
+
+static BhNidCacheSlot s_nid_cache[512];
+
 int blood_hybrid_resolve_nid(u32 nid, char* out_name, size_t out_cap) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_NID_DB) || !s_fn_resolve_nid || !out_name || out_cap < 2) return 0;
-    bh_ensure_thread();
-    int32_t n = s_fn_resolve_nid(nid, (uint8_t*)out_name, out_cap);
+    if (!out_name || out_cap < 2) return 0;
+    BH_GET_FN(s_fn_resolve_nid, fn_blood_resolve_nid_t);
+
+    uint32_t slot = (nid ^ (nid >> 9) ^ (nid >> 18)) & 511u;
+    BhNidCacheSlot* e = &s_nid_cache[slot];
+    uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
+    if ((s0 & 1u) == 0u && s0 != 0u && e->nid == nid) {
+        uint32_t clen = e->len;
+        if (clen > 0u && clen < sizeof(e->name) && (size_t)clen + 1u <= out_cap) {
+            char tmp[sizeof(e->name)];
+            memcpy(tmp, e->name, (size_t)clen + 1u);
+            if (bh_atomic_load_u32_acq(&e->seq) == s0) {
+                memcpy(out_name, tmp, (size_t)clen + 1u);
+                BhStatSlot* st = bh_ensure_thread_slot();
+                bh_stat_inc(st, BH_CAT_NID);
+                return 1;
+            }
+        }
+    }
+
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t n = fn(nid, (uint8_t*)out_name, out_cap);
     if (n <= 0) return 0;
-    s_calls_total++;
-    s_calls_nid++;
+    if ((size_t)n < sizeof(e->name)) {
+        uint32_t seq = bh_atomic_load_u32_acq(&e->seq);
+        if ((seq & 1u) == 0u && bh_cas_u32(&e->seq, seq, seq + 1u)) {
+            e->nid = nid;
+            e->len = (uint32_t)n;
+            memcpy(e->name, out_name, (size_t)n);
+            e->name[n] = '\0';
+            bh_atomic_store_u32_rel(&e->seq, seq + 2u);
+        }
+    }
+    bh_stat_inc(st, BH_CAT_NID);
     return 1;
 }
 
 int blood_hybrid_compute_nid(const char* name, u32* out_nid) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_SFO_CRYPTO) || !s_fn_compute_nid || !name || !out_nid) return 0;
-    bh_ensure_thread();
+    if (!name || !out_nid) return 0;
+    BH_GET_FN(s_fn_compute_nid, fn_blood_compute_nid_t);
     size_t len = strlen(name);
     if (len == 0) return 0;
-    uint32_t nid = s_fn_compute_nid((const uint8_t*)name, len);
-    if (s_fn_last_trap && s_fn_last_trap() != 0) return 0;
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t nid = fn((const uint8_t*)name, len);
+    /* Blood cdylib traps always return 0; skip the extra cross-DSO TLS call on non-zero NIDs. */
+    if (__builtin_expect(nid == 0u, 0)) {
+        fn_blood_trap_t trap_fn = (fn_blood_trap_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_last_trap);
+        if (trap_fn && trap_fn() != 0) return 0;
+    }
     *out_nid = nid;
-    s_calls_total++;
+    bh_stat_inc(st, BH_CAT_OTHER);
     return 1;
 }
 
 int blood_hybrid_sha1(const u8* data, u32 len, u8 out20[20]) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_SFO_CRYPTO) || !s_fn_sha1 || !data || !out20) return 0;
-    bh_ensure_thread();
-    int32_t n = s_fn_sha1(data, (size_t)len, out20, 20u);
+    if (!data || !out20) return 0;
+    BH_GET_FN(s_fn_sha1, fn_blood_sha1_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t n = fn(data, (size_t)len, out20, 20u);
     if (n != 20) return 0;
-    s_calls_total++;
+    bh_stat_inc(st, BH_CAT_OTHER);
     return 1;
 }
 
 static u64 bh_fnv1a64(const u8* p, u32 n) {
     u64 h = 14695981039346656037ULL;
-    for (u32 i = 0; i < n; i++) {
+    u32 i = 0;
+    while (i + 8u <= n) {
+        u64 w;
+        memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 1099511628211ULL;
+        i += 8u;
+    }
+    while (i < n) {
         h ^= (u64)p[i];
         h *= 1099511628211ULL;
+        i++;
     }
     return h;
 }
@@ -465,8 +711,9 @@ static u32 bh_vp_ucode_bytes(const u8* ucode, u32 max_bytes) {
 }
 
 typedef struct {
-    u64 hash;
+    uint32_t seq;
     u32 len;
+    u64 hash;
     u32 input_mask;
     int instrs;
     int exact;
@@ -476,50 +723,76 @@ static BhVpInputsCache s_vp_in_cache[256];
 
 int blood_hybrid_vp_analyze_inputs(const u8* ucode, u32 max_bytes,
                                    u32* out_input_mask, int* out_exact) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_VP_SHADER) || !s_fn_vp_inputs || !ucode || max_bytes < 16) return -1;
+    if (!ucode || max_bytes < 16) return -1;
+    fn_blood_vp_inputs_t fn = (fn_blood_vp_inputs_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_vp_inputs);
+    if (__builtin_expect(!fn, 0)) {
+        if (!bh_atomic_load_int_acq(&s_inited)) {
+            blood_hybrid_init();
+            fn = (fn_blood_vp_inputs_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_vp_inputs);
+        }
+        if (!fn) return -1;
+    }
     u32 send_bytes = bh_vp_ucode_bytes(ucode, max_bytes);
     if (send_bytes < 16u) return -1;
 
     u64 h = bh_fnv1a64(ucode, send_bytes);
     u32 slot = (u32)((h ^ (h >> 32)) & 255u);
-    if (s_vp_in_cache[slot].instrs > 0 &&
-        s_vp_in_cache[slot].hash == h &&
-        s_vp_in_cache[slot].len == send_bytes) {
-        if (out_input_mask) *out_input_mask = s_vp_in_cache[slot].input_mask;
-        if (out_exact) *out_exact = s_vp_in_cache[slot].exact;
-        return s_vp_in_cache[slot].instrs;
+    BhVpInputsCache* e = &s_vp_in_cache[slot];
+    uint32_t s0 = bh_atomic_load_u32_acq(&e->seq);
+    if ((s0 & 1u) == 0u && s0 != 0u) {
+        u64 eh = e->hash;
+        u32 elen = e->len;
+        int einstrs = e->instrs;
+        u32 emask = e->input_mask;
+        int eexact = e->exact;
+        if (bh_atomic_load_u32_acq(&e->seq) == s0 &&
+            einstrs > 0 && eh == h && elen == send_bytes) {
+            if (out_input_mask) *out_input_mask = emask;
+            if (out_exact) *out_exact = eexact;
+            return einstrs;
+        }
     }
 
-    bh_ensure_thread();
+    BhStatSlot* st = bh_ensure_thread_slot();
     uint32_t mask = 0, exact = 0;
-    int32_t instrs = s_fn_vp_inputs(ucode, (size_t)send_bytes, &mask, 1u, &exact, 1u);
+    int32_t instrs = fn(ucode, (size_t)send_bytes, &mask, 1u, &exact, 1u);
     if (instrs <= 0) return -1;
-    s_vp_in_cache[slot].hash = h;
-    s_vp_in_cache[slot].len = send_bytes;
-    s_vp_in_cache[slot].input_mask = mask;
-    s_vp_in_cache[slot].instrs = (int)instrs;
-    s_vp_in_cache[slot].exact = (int)exact;
+    uint32_t seq = bh_atomic_load_u32_acq(&e->seq);
+    if ((seq & 1u) == 0u && bh_cas_u32(&e->seq, seq, seq + 1u)) {
+        e->hash = h;
+        e->len = send_bytes;
+        e->input_mask = mask;
+        e->instrs = (int)instrs;
+        e->exact = (int)exact;
+        bh_atomic_store_u32_rel(&e->seq, seq + 2u);
+    }
     if (out_input_mask) *out_input_mask = mask;
     if (out_exact) *out_exact = (int)exact;
-    s_calls_total++;
+    bh_stat_inc(st, BH_CAT_OTHER);
     return (int)instrs;
 }
 
 int blood_hybrid_vp_decompile(const u8* ucode, u32 max_bytes,
                               u32 vtex_mask, u32 branch_base,
                               char* out, u32 out_size) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_VP_SHADER) || !s_fn_vp_hlsl ||
-        !ucode || !out || out_size < 64 || max_bytes < 16)
+    if (!ucode || !out || out_size < 64 || max_bytes < 16)
         return -1;
+    fn_blood_vp_hlsl_t fn = (fn_blood_vp_hlsl_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_vp_hlsl);
+    if (__builtin_expect(!fn, 0)) {
+        if (!bh_atomic_load_int_acq(&s_inited)) {
+            blood_hybrid_init();
+            fn = (fn_blood_vp_hlsl_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_vp_hlsl);
+        }
+        if (!fn) return -1;
+    }
     u32 send_bytes = bh_vp_ucode_bytes(ucode, max_bytes);
     if (send_bytes < 16u) return -1;
 
-    bh_ensure_thread();
-    int32_t instrs = s_fn_vp_hlsl(ucode, (size_t)send_bytes, vtex_mask, branch_base,
-                                  (uint8_t*)out, (size_t)out_size);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t instrs = fn(ucode, (size_t)send_bytes, vtex_mask, branch_base,
+                        (uint8_t*)out, (size_t)out_size);
     if (instrs <= 0) return -1;
-    s_calls_total++;
-    s_calls_vp++;
+    bh_stat_inc(st, BH_CAT_VP);
     return (int)instrs;
 }
 
@@ -548,20 +821,26 @@ static u32 bh_fp_ucode_bytes(const u8* ucode, u32 max_bytes) {
 int blood_hybrid_fp_decompile(const u8* ucode, u32 max_bytes,
                               u32 ctrl, u32 tex_cube_mask, int buffered,
                               char* out, u32 out_size, u32* out_const_count) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_FP_SHADER) || !s_fn_fp_hlsl_ex ||
-        !ucode || !out || out_size < 64 || max_bytes < 16)
+    if (!ucode || !out || out_size < 64 || max_bytes < 16)
         return -1;
+    fn_blood_fp_hlsl_ex_t fn = (fn_blood_fp_hlsl_ex_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_fp_hlsl_ex);
+    if (__builtin_expect(!fn, 0)) {
+        if (!bh_atomic_load_int_acq(&s_inited)) {
+            blood_hybrid_init();
+            fn = (fn_blood_fp_hlsl_ex_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_fp_hlsl_ex);
+        }
+        if (!fn) return -1;
+    }
     u32 send_bytes = bh_fp_ucode_bytes(ucode, max_bytes);
     uint32_t kcount = 0;
 
-    bh_ensure_thread();
-    int32_t instrs = s_fn_fp_hlsl_ex(ucode, (size_t)send_bytes, ctrl,
-                                     tex_cube_mask & 0xFFFFu, buffered ? 1u : 0u,
-                                     (uint8_t*)out, (size_t)out_size, &kcount, 1u);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t instrs = fn(ucode, (size_t)send_bytes, ctrl,
+                        tex_cube_mask & 0xFFFFu, buffered ? 1u : 0u,
+                        (uint8_t*)out, (size_t)out_size, &kcount, 1u);
     if (instrs <= 0) return -1;
     if (out_const_count) *out_const_count = kcount;
-    s_calls_total++;
-    s_calls_fp++;
+    bh_stat_inc(st, BH_CAT_FP);
     return (int)instrs;
 }
 
@@ -569,86 +848,85 @@ int blood_hybrid_fp_decompile(const u8* ucode, u32 max_bytes,
 
 int blood_hybrid_audio_mix_port_be_f32(const float* src_be, u32 nch, float level,
                                        float* dst_stereo, u32 nsamples) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_AUDIO) || !s_fn_audio_mix || !src_be || !dst_stereo)
-        return 0;
-    bh_ensure_thread();
-    int32_t r = s_fn_audio_mix((const uint8_t*)src_be, (size_t)nsamples * (size_t)nch * 4u,
-                               nch, level, dst_stereo, (size_t)nsamples * 2u, nsamples);
+    if (!src_be || !dst_stereo) return 0;
+    BH_GET_FN(s_fn_audio_mix, fn_blood_audio_mix_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t r = fn((const uint8_t*)src_be, (size_t)nsamples * (size_t)nch * 4u,
+                   nch, level, dst_stereo, (size_t)nsamples * 2u, nsamples);
     if (r <= 0) return 0;
-    s_calls_total++;
-    s_calls_audio++;
+    bh_stat_inc(st, BH_CAT_AUDIO);
     return 1;
 }
 
 int blood_hybrid_audio_accumulate_f32x4(float* acc, const float* src, u32 count) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_AUDIO) || !s_fn_audio_acc || !acc || !src)
-        return 0;
+    if (!acc || !src) return 0;
+    BH_GET_FN(s_fn_audio_acc, fn_blood_audio_acc_t);
     bh_ensure_thread();
-    s_fn_audio_acc(acc, (size_t)count, src, (size_t)count);
+    fn(acc, (size_t)count, src, (size_t)count);
     return 1;
 }
 
 int blood_hybrid_audio_clamp_f32x4(float* buf, u32 count) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_AUDIO) || !s_fn_audio_clamp || !buf)
-        return 0;
+    if (!buf) return 0;
+    BH_GET_FN(s_fn_audio_clamp, fn_blood_audio_clamp_t);
     bh_ensure_thread();
-    (void)s_fn_audio_clamp(buf, (size_t)count);
+    (void)fn(buf, (size_t)count);
     return 1;
 }
 
 /* --- Native Blood HLE System RTC (lock-free, zero alloc) --- */
 
 int blood_hybrid_rtc_is_leap_year(int year, int* out_leap) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SYSTEM) || !s_fn_rtc_leap || !out_leap) return 0;
-    bh_ensure_thread();
-    *out_leap = (int)s_fn_rtc_leap((int32_t)year);
-    s_calls_total++;
-    s_calls_rtc++;
+    if (!out_leap) return 0;
+    BH_GET_FN(s_fn_rtc_leap, fn_blood_rtc_leap_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_leap = (int)fn((int32_t)year);
+    bh_stat_inc(st, BH_CAT_RTC);
     return 1;
 }
 
 int blood_hybrid_rtc_get_days_in_month(int year, int month, int* out_days) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SYSTEM) || !s_fn_rtc_dim || !out_days) return 0;
-    bh_ensure_thread();
-    *out_days = (int)s_fn_rtc_dim((int32_t)year, (int32_t)month);
-    s_calls_total++;
-    s_calls_rtc++;
+    if (!out_days) return 0;
+    BH_GET_FN(s_fn_rtc_dim, fn_blood_rtc_dim_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_days = (int)fn((int32_t)year, (int32_t)month);
+    bh_stat_inc(st, BH_CAT_RTC);
     return 1;
 }
 
 int blood_hybrid_rtc_get_day_of_week(int year, int month, int day, int* out_dow) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SYSTEM) || !s_fn_rtc_dow || !out_dow) return 0;
-    bh_ensure_thread();
-    *out_dow = (int)s_fn_rtc_dow((int32_t)year, (int32_t)month, (int32_t)day);
-    s_calls_total++;
-    s_calls_rtc++;
+    if (!out_dow) return 0;
+    BH_GET_FN(s_fn_rtc_dow, fn_blood_rtc_dow_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_dow = (int)fn((int32_t)year, (int32_t)month, (int32_t)day);
+    bh_stat_inc(st, BH_CAT_RTC);
     return 1;
 }
 
 int blood_hybrid_rtc_unix_to_tick(s64 unix_sec, u64* out_tick) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SYSTEM) || !s_fn_rtc_u2t || !out_tick) return 0;
-    bh_ensure_thread();
-    *out_tick = (u64)s_fn_rtc_u2t((int64_t)unix_sec);
-    s_calls_total++;
-    s_calls_rtc++;
+    if (!out_tick) return 0;
+    BH_GET_FN(s_fn_rtc_u2t, fn_blood_rtc_u2t_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_tick = (u64)fn((int64_t)unix_sec);
+    bh_stat_inc(st, BH_CAT_RTC);
     return 1;
 }
 
 int blood_hybrid_rtc_tick_to_unix(u64 tick, s64* out_unix) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SYSTEM) || !s_fn_rtc_t2u || !out_unix) return 0;
-    bh_ensure_thread();
-    *out_unix = (s64)s_fn_rtc_t2u((uint64_t)tick);
-    s_calls_total++;
-    s_calls_rtc++;
+    if (!out_unix) return 0;
+    BH_GET_FN(s_fn_rtc_t2u, fn_blood_rtc_t2u_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_unix = (s64)fn((uint64_t)tick);
+    bh_stat_inc(st, BH_CAT_RTC);
     return 1;
 }
 
 int blood_hybrid_rtc_tick_to_datetime(u64 tick, u16* y, u16* mo, u16* d,
                                       u16* h, u16* mi, u16* s, u32* us) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SYSTEM) || !s_fn_rtc_t2dt) return 0;
-    bh_ensure_thread();
-    uint32_t f[7] = {0};
-    if (s_fn_rtc_t2dt((uint64_t)tick, f, 7u) != 0) return 0;
+    BH_GET_FN(s_fn_rtc_t2dt, fn_blood_rtc_t2dt_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t f[7];
+    if (fn((uint64_t)tick, f, 7u) != 0) return 0;
     if (y)  *y  = (u16)f[0];
     if (mo) *mo = (u16)f[1];
     if (d)  *d  = (u16)f[2];
@@ -656,164 +934,160 @@ int blood_hybrid_rtc_tick_to_datetime(u64 tick, u16* y, u16* mo, u16* d,
     if (mi) *mi = (u16)f[4];
     if (s)  *s  = (u16)f[5];
     if (us) *us = (u32)f[6];
-    s_calls_total++;
-    s_calls_rtc++;
+    bh_stat_inc(st, BH_CAT_RTC);
     return 1;
 }
 
 int blood_hybrid_rtc_datetime_to_tick(u16 y, u16 mo, u16 d, u16 h, u16 mi,
                                       u16 s, u32 us, u64* out_tick) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SYSTEM) || !s_fn_rtc_dt2t || !out_tick) return 0;
-    bh_ensure_thread();
-    *out_tick = (u64)s_fn_rtc_dt2t(y, mo, d, h, mi, s, us);
-    s_calls_total++;
-    s_calls_rtc++;
+    if (!out_tick) return 0;
+    BH_GET_FN(s_fn_rtc_dt2t, fn_blood_rtc_dt2t_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_tick = (u64)fn(y, mo, d, h, mi, s, us);
+    bh_stat_inc(st, BH_CAT_RTC);
     return 1;
 }
 
 int blood_hybrid_vfs_join_normalize_path(const char* root, const char* host_rel,
                                          const char* rem, char sep,
                                          char* out_buf, size_t out_cap) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_FS) || !s_fn_vfs_norm || !root || !host_rel || !rem || !out_buf || out_cap == 0)
-        return 0;
-    bh_ensure_thread();
-    int32_t rc = s_fn_vfs_norm((const uint8_t*)root, strlen(root),
-                               (const uint8_t*)host_rel, strlen(host_rel),
-                               (const uint8_t*)rem, strlen(rem),
-                               (uint8_t)sep, (uint8_t*)out_buf, out_cap);
+    if (!root || !host_rel || !rem || !out_buf || out_cap == 0) return 0;
+    BH_GET_FN(s_fn_vfs_norm, fn_blood_vfs_norm_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t rc = fn((const uint8_t*)root, strlen(root),
+                    (const uint8_t*)host_rel, strlen(host_rel),
+                    (const uint8_t*)rem, strlen(rem),
+                    (uint8_t)sep, (uint8_t*)out_buf, out_cap);
     if (rc < 0) return 0;
-    s_calls_total++;
-    s_calls_fs++;
+    bh_stat_inc(st, BH_CAT_FS);
     return 1;
 }
 
 int blood_hybrid_pad_stick_to_u8(int raw, int deadzone, u8* out_u8) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_INPUT) || !s_fn_pad_stick || !out_u8) return 0;
-    bh_ensure_thread();
-    *out_u8 = s_fn_pad_stick((int32_t)raw, (int32_t)deadzone);
-    s_calls_total++;
-    s_calls_input++;
+    if (!out_u8) return 0;
+    BH_GET_FN(s_fn_pad_stick, fn_blood_pad_stick_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_u8 = fn((int32_t)raw, (int32_t)deadzone);
+    bh_stat_inc(st, BH_CAT_INPUT);
     return 1;
 }
 
 int blood_hybrid_spurs_eflag_match(u16 current, u16 pattern, u32 mode, int* out_match) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SPURS) || !s_fn_spurs_ef_match || !out_match) return 0;
-    bh_ensure_thread();
-    *out_match = (int)s_fn_spurs_ef_match((uint16_t)current, (uint16_t)pattern, (uint32_t)mode);
-    s_calls_total++;
-    s_calls_spurs++;
+    if (!out_match) return 0;
+    BH_GET_FN(s_fn_spurs_ef_match, fn_blood_spurs_ef_match_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_match = (int)fn((uint16_t)current, (uint16_t)pattern, (uint32_t)mode);
+    bh_stat_inc(st, BH_CAT_SPURS);
     return 1;
 }
 
 int blood_hybrid_spurs_eflag_received(u16 current, u16 pattern, u32 mode, u16* out_recv) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_SPURS) || !s_fn_spurs_ef_recv || !out_recv) return 0;
-    bh_ensure_thread();
-    *out_recv = (u16)s_fn_spurs_ef_recv((uint16_t)current, (uint16_t)pattern, (uint32_t)mode);
-    s_calls_total++;
-    s_calls_spurs++;
+    if (!out_recv) return 0;
+    BH_GET_FN(s_fn_spurs_ef_recv, fn_blood_spurs_ef_recv_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_recv = (u16)fn((uint16_t)current, (uint16_t)pattern, (uint32_t)mode);
+    bh_stat_inc(st, BH_CAT_SPURS);
     return 1;
 }
 
 int blood_hybrid_lv2_eflag_match(u64 pattern, u64 bitpat, u32 mode, int* out_match) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_SYSCALLS) || !s_fn_lv2_ef_match || !out_match) return 0;
-    bh_ensure_thread();
-    *out_match = (int)s_fn_lv2_ef_match((uint64_t)pattern, (uint64_t)bitpat, (uint32_t)mode);
-    s_calls_total++;
-    s_calls_lv2++;
+    if (!out_match) return 0;
+    BH_GET_FN(s_fn_lv2_ef_match, fn_blood_lv2_ef_match_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_match = (int)fn((uint64_t)pattern, (uint64_t)bitpat, (uint32_t)mode);
+    bh_stat_inc(st, BH_CAT_LV2);
     return 1;
 }
 
 int blood_hybrid_lv2_us_to_ticks(u64 usec, u64* out_ticks) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_SYSCALLS) || !s_fn_lv2_us2ticks || !out_ticks) return 0;
-    bh_ensure_thread();
-    *out_ticks = (u64)s_fn_lv2_us2ticks((uint64_t)usec);
-    s_calls_total++;
-    s_calls_lv2++;
+    if (!out_ticks) return 0;
+    BH_GET_FN(s_fn_lv2_us2ticks, fn_blood_lv2_us2ticks_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_ticks = (u64)fn((uint64_t)usec);
+    bh_stat_inc(st, BH_CAT_LV2);
     return 1;
 }
 
 int blood_hybrid_png_decode_info(const u8* data, u32 len, u32* w, u32* h,
                                  u32* color_type, u32* bit_depth) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) || !s_fn_png_info || !data || len < 24u)
-        return 0;
-    bh_ensure_thread();
-    uint32_t whcb[4] = {0};
-    if (s_fn_png_info(data, (size_t)len, whcb, 4u) != 0) return 0;
+    if (!data || len < 24u) return 0;
+    BH_GET_FN(s_fn_png_info, fn_blood_png_info_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t whcb[4];
+    if (fn(data, (size_t)len, whcb, 4u) != 0) return 0;
     if (w) *w = whcb[0];
     if (h) *h = whcb[1];
     if (color_type) *color_type = whcb[2];
     if (bit_depth) *bit_depth = whcb[3];
-    s_calls_total++;
-    s_calls_codec++;
+    bh_stat_inc(st, BH_CAT_CODEC);
     return 1;
 }
 
 int blood_hybrid_png_decode_rgba(const u8* data, u32 len, u32 desired_channels,
                                  u8* out_pixels, u32 out_cap, u32* w, u32* h) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) || !s_fn_png_rgba || !data || !out_pixels || !out_cap)
-        return 0;
-    bh_ensure_thread();
-    uint32_t wh[2] = {0};
-    int32_t rc = s_fn_png_rgba(data, (size_t)len, desired_channels, out_pixels, (size_t)out_cap, wh, 2u);
+    if (!data || !out_pixels || !out_cap) return 0;
+    BH_GET_FN(s_fn_png_rgba, fn_blood_png_rgba_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t wh[2];
+    int32_t rc = fn(data, (size_t)len, desired_channels, out_pixels, (size_t)out_cap, wh, 2u);
     if (rc <= 0) return 0;
     if (w) *w = wh[0];
     if (h) *h = wh[1];
-    s_calls_total++;
-    s_calls_codec++;
+    bh_stat_inc(st, BH_CAT_CODEC);
     return 1;
 }
 
 int blood_hybrid_jpg_decode_info(const u8* data, u32 len, u32* w, u32* h, u32* comps) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) || !s_fn_jpg_info || !data || len < 4u)
-        return 0;
-    bh_ensure_thread();
-    uint32_t whc[3] = {0};
-    if (s_fn_jpg_info(data, (size_t)len, whc, 3u) != 0) return 0;
+    if (!data || len < 4u) return 0;
+    BH_GET_FN(s_fn_jpg_info, fn_blood_jpg_info_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t whc[3];
+    if (fn(data, (size_t)len, whc, 3u) != 0) return 0;
     if (w) *w = whc[0];
     if (h) *h = whc[1];
     if (comps) *comps = whc[2];
-    s_calls_total++;
-    s_calls_codec++;
+    bh_stat_inc(st, BH_CAT_CODEC);
     return 1;
 }
 
 int blood_hybrid_jpg_decode_rgba(const u8* data, u32 len, u32 desired_channels,
                                  u8* out_pixels, u32 out_cap, u32* w, u32* h) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_HLE_CODEC) || !s_fn_jpg_rgba || !data || !out_pixels || !out_cap)
-        return 0;
-    bh_ensure_thread();
-    uint32_t wh[2] = {0};
-    int32_t rc = s_fn_jpg_rgba(data, (size_t)len, desired_channels, out_pixels, (size_t)out_cap, wh, 2u);
+    if (!data || !out_pixels || !out_cap) return 0;
+    BH_GET_FN(s_fn_jpg_rgba, fn_blood_jpg_rgba_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t wh[2];
+    int32_t rc = fn(data, (size_t)len, desired_channels, out_pixels, (size_t)out_cap, wh, 2u);
     if (rc <= 0) return 0;
     if (w) *w = wh[0];
     if (h) *h = wh[1];
-    s_calls_total++;
-    s_calls_codec++;
+    bh_stat_inc(st, BH_CAT_CODEC);
     return 1;
 }
 
 u32 blood_hybrid_bridge_module_count(void) {
-    if (__builtin_expect(!s_inited, 0)) blood_hybrid_init();
-    if (!s_loaded || !s_fn_mod_count) return s_total_blood_ui_mods;
+    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
+    fn_blood_mod_count_t fn = (fn_blood_mod_count_t)bh_atomic_load_ptr_acq((void* const*)&s_fn_mod_count);
+    if (!s_loaded || !fn) return s_total_blood_ui_mods;
     bh_ensure_thread();
-    return (u32)s_fn_mod_count();
+    return (u32)fn();
 }
 
 int blood_hybrid_rsx_hash_render_state(const u32 fields29[29], u64 seed, u64* out_hash) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_hash_rs || !fields29 || !out_hash) return 0;
-    bh_ensure_thread();
-    *out_hash = (u64)s_fn_rsx_hash_rs(fields29, 29u, (uint64_t)seed);
-    s_calls_total++; s_calls_rsx++;
+    if (!fields29 || !out_hash) return 0;
+    BH_GET_FN(s_fn_rsx_hash_rs, fn_blood_rsx_hash_rs_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_hash = (u64)fn(fields29, 29u, (uint64_t)seed);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_topology_index_count(u32 primitive, u32 source_refs,
                                           const u32* cuts, u32 cut_count, u32* out_count) {
-    static const uint32_t k_dummy = 0;
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_topo_cnt || !out_count) return 0;
-    bh_ensure_thread();
-    *out_count = (u32)s_fn_rsx_topo_cnt(primitive, source_refs, cuts ? cuts : &k_dummy, cuts ? (size_t)cut_count : 0u);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_count) return 0;
+    BH_GET_FN(s_fn_rsx_topo_cnt, fn_blood_rsx_topo_cnt_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_count = (u32)fn(primitive, source_refs, cuts, cuts ? (size_t)cut_count : 0u);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
@@ -821,178 +1095,346 @@ int blood_hybrid_rsx_expand_topology_indices(u32 primitive, u32 source_refs,
                                              const u32* cuts, u32 cut_count,
                                              const u32* occ_to_unique, u32 occ_len,
                                              u32* out_indices, u32 out_cap, int* out_written) {
-    static const uint32_t k_dummy = 0;
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_topo_exp || !out_indices) return 0;
-    bh_ensure_thread();
-    int32_t n = s_fn_rsx_topo_exp(primitive, source_refs,
-                                  cuts ? cuts : &k_dummy, cuts ? (size_t)cut_count : 0u,
-                                  occ_to_unique ? occ_to_unique : &k_dummy, occ_to_unique ? (size_t)occ_len : 0u,
-                                  out_indices, (size_t)out_cap);
+    if (!out_indices) return 0;
+    BH_GET_FN(s_fn_rsx_topo_exp, fn_blood_rsx_topo_exp_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t n = fn(primitive, source_refs,
+                   cuts, cuts ? (size_t)cut_count : 0u,
+                   occ_to_unique, occ_to_unique ? (size_t)occ_len : 0u,
+                   out_indices, (size_t)out_cap);
     if (n < 0) return 0;
     if (out_written) *out_written = (int)n;
-    s_calls_total++; s_calls_rsx++;
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_particle_size(u32* w, u32* h, int enabled, u32 display_w, u32 display_h) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_part_sz || !w || !h) return 0;
-    bh_ensure_thread();
-    uint32_t wh[2] = { *w, *h };
-    if (s_fn_rsx_part_sz(*w, *h, enabled ? 1u : 0u, display_w, display_h, wh, 2u) != 0) return 0;
+    if (!w || !h) return 0;
+    BH_GET_FN(s_fn_rsx_part_sz, fn_blood_rsx_part_sz_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t wh[2];
+    if (fn(*w, *h, enabled ? 1u : 0u, display_w, display_h, wh, 2u) != 0) return 0;
     *w = wh[0]; *h = wh[1];
-    s_calls_total++; s_calls_rsx++;
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_surface_format_from_rsx(u32 color_format, u32* out_fmt) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_sfmt || !out_fmt) return 0;
-    bh_ensure_thread();
-    *out_fmt = (u32)s_fn_rsx_sfmt(color_format);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_fmt) return 0;
+    BH_GET_FN(s_fn_rsx_sfmt, fn_blood_rsx_sfmt_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_fmt = (u32)fn(color_format);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_log2_ceil(u32 v, u32* out_log2) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_log2c || !out_log2) return 0;
-    bh_ensure_thread();
-    *out_log2 = (u32)s_fn_rsx_log2c(v);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_log2) return 0;
+    BH_GET_FN(s_fn_rsx_log2c, fn_blood_rsx_log2c_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_log2 = (u32)fn(v);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_swizzle_offset(u32 x, u32 y, u32 log2w, u32 log2h, u32* out_off) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_swz_off || !out_off) return 0;
-    bh_ensure_thread();
-    *out_off = (u32)s_fn_rsx_swz_off(x, y, log2w, log2h);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_off) return 0;
+    BH_GET_FN(s_fn_rsx_swz_off, fn_blood_rsx_swz_off_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_off = (u32)fn(x, y, log2w, log2h);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch, u32 out11[11]) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_tlay || !out11) return 0;
-    bh_ensure_thread();
-    if (s_fn_rsx_tlay(rsx_fmt, w, h, pitch, out11, 11u) != 0) return 0;
-    s_calls_total++; s_calls_rsx++;
+    if (!out11) return 0;
+    BH_GET_FN(s_fn_rsx_tlay, fn_blood_rsx_tlay_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(rsx_fmt, w, h, pitch, out11, 11u) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_texture_cube_face_stride(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch, u32* out_stride) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_cube_st || !out_stride) return 0;
-    bh_ensure_thread();
-    *out_stride = (u32)s_fn_rsx_cube_st(rsx_fmt, w, h, levels, pitch);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_stride) return 0;
+    BH_GET_FN(s_fn_rsx_cube_st, fn_blood_rsx_cube_st_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_stride = (u32)fn(rsx_fmt, w, h, levels, pitch);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_texture_decode(u32 rsx_fmt, u32 w, u32 h, u32 pitch, int argb_as_rgba,
                                     const u8* src, size_t src_len, u8* dst, size_t dst_len, u32 dst_pitch) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_tdec || !src || !dst) return 0;
-    bh_ensure_thread();
-    if (s_fn_rsx_tdec(rsx_fmt, w, h, pitch, argb_as_rgba ? 1u : 0u, src, src_len, dst, dst_len, dst_pitch) != 0) return 0;
-    s_calls_total++; s_calls_rsx++;
+    if (!src || !dst) return 0;
+    BH_GET_FN(s_fn_rsx_tdec, fn_blood_rsx_tdec_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(rsx_fmt, w, h, pitch, argb_as_rgba ? 1u : 0u, src, src_len, dst, dst_len, dst_pitch) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_vertex_attrib_size(u32 vtype, u32 num_components, u32* out_size) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_vattr_sz || !out_size) return 0;
-    bh_ensure_thread();
-    *out_size = (u32)s_fn_rsx_vattr_sz(vtype, num_components);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_size) return 0;
+    BH_GET_FN(s_fn_rsx_vattr_sz, fn_blood_rsx_vattr_sz_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_size = (u32)fn(vtype, num_components);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_vertex_element_index(u32 vertex_id, u32 base_index, u32 frequency, int modulo, u32* out_idx) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_velem_i || !out_idx) return 0;
-    bh_ensure_thread();
-    *out_idx = (u32)s_fn_rsx_velem_i(vertex_id, base_index, frequency, modulo ? 1u : 0u);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_idx) return 0;
+    BH_GET_FN(s_fn_rsx_velem_i, fn_blood_rsx_velem_i_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_idx = (u32)fn(vertex_id, base_index, frequency, modulo ? 1u : 0u);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_vertex_decode_element(u32 vtype, u32 size, const u8* src, size_t src_len, float out4[4]) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_vdec || !src || !out4) return 0;
-    bh_ensure_thread();
-    if (s_fn_rsx_vdec(vtype, size, src, src_len, out4, 4u) != 0) return 0;
-    s_calls_total++; s_calls_rsx++;
+    if (!src || !out4) return 0;
+    BH_GET_FN(s_fn_rsx_vdec, fn_blood_rsx_vdec_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    /* blood_rsx_vertex_decode_element returns 1 on Some(vec4), 0 on None, -1 on short out4. */
+    if (fn(vtype, size, src, src_len, out4, 4u) != 1) return 0;
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_rsx_vertex_decode_batch(u32 vtype, u32 size, u32 stride,
+                                         const u8* src, size_t src_len,
+                                         u64 count, float* dst, size_t dst_len,
+                                         u64* out_decoded) {
+    if (!src || !dst) return 0;
+    BH_GET_FN(s_fn_rsx_vbatch, fn_blood_rsx_vbatch_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint64_t decoded = (uint64_t)fn(vtype, size, stride, src, src_len,
+                                    (uint64_t)count, dst, dst_len);
+    if (decoded == 0u) return 0;
+    if (out_decoded) *out_decoded = (u64)decoded;
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_rsx_tc_packet_upload(u32 method, u32 count, const u32* words,
+                                      float* constants, u32 state4[4]) {
+    if (!words || !constants || !state4) return 0;
+    BH_GET_FN(s_fn_rsx_tc_up, fn_blood_rsx_tc_up_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(method, count, words, (size_t)count, constants, 2048u, state4, 4u) == 0u)
+        return 0;
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_rsx_get_tiled_pitch_size(u32 size, u32* out_pitch) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER) || !s_fn_rsx_tpitch || !out_pitch) return 0;
-    bh_ensure_thread();
-    *out_pitch = (u32)s_fn_rsx_tpitch(size);
-    s_calls_total++; s_calls_rsx++;
+    if (!out_pitch) return 0;
+    BH_GET_FN(s_fn_rsx_tpitch, fn_blood_rsx_tpitch_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_pitch = (u32)fn(size);
+    bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }
 
 int blood_hybrid_ppu_mem_line_flags(u32 addr, u32 fifo_put_addr, int spu_reserved, u8* out_flags) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_ppu_lflags || !out_flags) return 0;
-    bh_ensure_thread();
-    *out_flags = (u8)s_fn_ppu_lflags(addr, fifo_put_addr, spu_reserved ? 1u : 0u);
-    s_calls_total++; s_calls_cpu++;
+    if (!out_flags) return 0;
+    BH_GET_FN(s_fn_ppu_lflags, fn_blood_ppu_lflags_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_flags = (u8)fn(addr, fifo_put_addr, spu_reserved ? 1u : 0u);
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 int blood_hybrid_ppu_mem_is_fast_store(u32 addr, u32 width_bytes, u32 fifo_put_addr, int spu_reserved, int* out_fast) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_ppu_fst || !out_fast) return 0;
-    bh_ensure_thread();
-    *out_fast = (int)s_fn_ppu_fst(addr, width_bytes, fifo_put_addr, spu_reserved ? 1u : 0u);
-    s_calls_total++; s_calls_cpu++;
+    if (!out_fast) return 0;
+    BH_GET_FN(s_fn_ppu_fst, fn_blood_ppu_fst_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_fast = (int)fn(addr, width_bytes, fifo_put_addr, spu_reserved ? 1u : 0u);
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 int blood_hybrid_ppu_mem_is_fast_load32(u32 addr, u32 fifo_get_addr, int* out_fast) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_ppu_fld32 || !out_fast) return 0;
-    bh_ensure_thread();
-    *out_fast = (int)s_fn_ppu_fld32(addr, fifo_get_addr);
-    s_calls_total++; s_calls_cpu++;
+    if (!out_fast) return 0;
+    BH_GET_FN(s_fn_ppu_fld32, fn_blood_ppu_fld32_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_fast = (int)fn(addr, fifo_get_addr);
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 int blood_hybrid_ppu_rlwinm(u32 v, u32 sh, u32 mb, u32 me, u64* out_val) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_ppu_rlwinm || !out_val) return 0;
-    bh_ensure_thread();
-    *out_val = (u64)s_fn_ppu_rlwinm(v, sh, mb, me);
-    s_calls_total++; s_calls_cpu++;
+    if (!out_val) return 0;
+    BH_GET_FN(s_fn_ppu_rlwinm, fn_blood_ppu_rlwinm_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_val = (u64)fn(v, sh, mb, me);
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 int blood_hybrid_ppu_cntlzw(u32 v, u64* out_val) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_ppu_cntlzw || !out_val) return 0;
-    bh_ensure_thread();
-    *out_val = (u64)s_fn_ppu_cntlzw(v);
-    s_calls_total++; s_calls_cpu++;
+    if (!out_val) return 0;
+    BH_GET_FN(s_fn_ppu_cntlzw, fn_blood_ppu_cntlzw_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_val = (u64)fn(v);
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 int blood_hybrid_spu_mfc_classify(u32 cmd, u32* out_flags) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_spu_mfc_cls || !out_flags) return 0;
-    bh_ensure_thread();
-    *out_flags = (u32)s_fn_spu_mfc_cls(cmd);
-    s_calls_total++; s_calls_cpu++;
+    if (!out_flags) return 0;
+    BH_GET_FN(s_fn_spu_mfc_cls, fn_blood_spu_mfc_cls_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_flags = (u32)fn(cmd);
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 int blood_hybrid_spu_channel_is_mfc(u32 ch, int* out_is_mfc) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_spu_ch_mfc || !out_is_mfc) return 0;
-    bh_ensure_thread();
-    *out_is_mfc = (int)s_fn_spu_ch_mfc(ch);
-    s_calls_total++; s_calls_cpu++;
+    if (!out_is_mfc) return 0;
+    BH_GET_FN(s_fn_spu_ch_mfc, fn_blood_spu_ch_mfc_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_is_mfc = (int)fn(ch);
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 int blood_hybrid_spu_shufb(const u8 a16[16], const u8 b16[16], const u8 pat16[16], u8 out16[16]) {
-    if (!blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU) || !s_fn_spu_shufb || !a16 || !b16 || !pat16 || !out16) return 0;
-    bh_ensure_thread();
-    if (s_fn_spu_shufb(a16, 16u, b16, 16u, pat16, 16u, out16, 16u) != 0) return 0;
-    s_calls_total++; s_calls_cpu++;
+    if (!a16 || !b16 || !pat16 || !out16) return 0;
+    BH_GET_FN(s_fn_spu_shufb, fn_blood_spu_shufb_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(a16, 16u, b16, 16u, pat16, 16u, out16, 16u) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_eC2C0_F620(u8* ls, size_t ls_len, u32 addr, u32 size_bytes,
+                                const u8 pat16[16], u32 out_state[2]) {
+    if (!ls || !pat16) return 0;
+    BH_GET_FN(s_fn_spu_ec2c0_f620, fn_blood_spu_ec2c0_f620_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t dummy[2] = { 0u, 0u };
+    int32_t rc = fn(ls, ls_len, addr, size_bytes, pat16, 16u,
+                    out_state ? out_state : dummy, 2u);
+    if (rc <= 0) return 0;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_ppu_47B898_table_search(const u8* data_be, size_t data_len,
+                                         u32 count, u32 needle, int* out_idx) {
+    if (!data_be || !out_idx) return 0;
+    BH_GET_FN(s_fn_ppu_47b898, fn_blood_ppu_47b898_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_idx = (int)fn(data_be, data_len, count, needle);
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_ppu_0041D028(const u8 slot16[16], u32 target, u32* out_done) {
+    if (!slot16 || !out_done) return 0;
+    BH_GET_FN(s_fn_ppu_0041d028, fn_blood_ppu_0041d028_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_done = (u32)fn(slot16, 16u, target);
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_ppu_004BCB70(u8* dst, size_t dst_len, u32 count, u32 val, int* out_written) {
+    if (!dst) return 0;
+    BH_GET_FN(s_fn_ppu_004bcb70, fn_blood_ppu_004bcb70_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int32_t rc = fn(dst, dst_len, count, val);
+    if (rc < 0) return 0;
+    if (out_written) *out_written = (int)rc;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_28F0(u8 ls16[16], u32 out_words[8], int* out_tag) {
+    if (!ls16 || !out_tag) return 0;
+    BH_GET_FN(s_fn_spu_28f0, fn_blood_spu_28f0_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint32_t dummy[8] = { 0u };
+    *out_tag = (int)fn(ls16, 16u, out_words ? out_words : dummy, 8u);
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_2930(u32 start_bit, u32 bit_len, u32 out8[8]) {
+    if (!out8) return 0;
+    BH_GET_FN(s_fn_spu_2930, fn_blood_spu_2930_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(start_bit, bit_len, out8, 8u) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_rsx_vtx_bswap_unpack(const u8* src_be, size_t src_len,
+                                      u8* dst_le, size_t dst_len, u64 vec4_count) {
+    if (!src_be || !dst_le) return 0;
+    BH_GET_FN(s_fn_rsx_vtx_bswap, fn_blood_rsx_vtx_bswap_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(src_be, src_len, dst_le, dst_len, vec4_count) != 0) return 0;
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_rsx_count_key_transitions(const u32* lo, size_t lo_len,
+                                           const u32* hi, size_t hi_len,
+                                           u64 init_prev, u64* out_count) {
+    static const uint32_t k_empty = 0u;
+    if (!out_count || hi_len < lo_len) return 0;
+    if (lo_len > 0u && (!lo || !hi)) return 0;
+    BH_GET_FN(s_fn_rsx_cnt_keys, fn_blood_rsx_cnt_keys_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    *out_count = (u64)fn(lo ? lo : &k_empty, lo_len, hi ? hi : &k_empty, hi_len, init_prev);
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_spu_e3D90_4210_sort(const u8* in_records, size_t in_len,
+                                     u8* out_payloads, size_t out_len,
+                                     u8 hdr240[240], u32 count) {
+    uint8_t dummy_in = 0u;
+    uint8_t dummy_out = 0u;
+    if (!hdr240) return 0;
+    if (count > 0u && (!in_records || !out_payloads)) return 0;
+    BH_GET_FN(s_fn_spu_4210_sort, fn_blood_spu_4210_sort_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(in_records ? in_records : &dummy_in, in_len,
+           out_payloads ? out_payloads : &dummy_out, out_len,
+           hdr240, 240u, count) != 0) {
+        return 0;
+    }
+    bh_stat_inc(st, BH_CAT_CPU);
+    return 1;
+}
+
+int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16[16],
+                                     const u8* qaabb_bytes, size_t qaabb_len,
+                                     u8* vis_out, size_t vis_len, u64 count,
+                                     u64* out_visible) {
+    uint8_t dummy_q = 0u;
+    uint8_t dummy_v = 0u;
+    if (!planes16 || !mat16 || !out_visible) return 0;
+    if (count > 0u && (!qaabb_bytes || !vis_out)) return 0;
+    BH_GET_FN(s_fn_spu_5334_cull, fn_blood_spu_5334_cull_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    int64_t vis = fn(planes16, 16u, mat16, 16u,
+                     qaabb_bytes ? qaabb_bytes : &dummy_q, qaabb_len,
+                     vis_out ? vis_out : &dummy_v, vis_len, count);
+    if (vis < 0) return 0;
+    *out_visible = (u64)vis;
+    bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }
 
 void blood_hybrid_note_fallback(blood_module_id mod, const char* reason) {
-    s_fallbacks++;
-    if (s_fallbacks <= 16) {
-        const char* k = (mod >= 0 && mod < BLOOD_MOD_COUNT) ? s_mod_keys[mod] : "?";
+    unsigned long long n = bh_atomic_fetch_add_u64(&s_fallbacks, 1ULL) + 1ULL;
+    if (n <= 16ULL) {
+        const char* k = ((unsigned)mod < (unsigned)BLOOD_MOD_COUNT) ? s_mod_keys[mod] : "?";
         fprintf(stderr, "[BLOOD-NATIVE] fallback on %s (%s) -> Legacy C++\n", k, reason ? reason : "error");
     }
 }

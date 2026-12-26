@@ -20,12 +20,18 @@ void spu_mfc_release(struct spu_context* ctx);
 /* Guest memory is big-endian and this file reads descriptors out of it. lv2 has
  * its own copy of this helper; duplicating four lines is cheaper than exporting
  * one from a translation unit full of syscall handlers. */
-static uint32_t rd_be32(uint32_t ea)
+static inline uint32_t rd_be32(uint32_t ea)
 {
-    if (!vm_base) return 0;
-    const uint8_t* p = vm_base + ea;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+    if (__builtin_expect(!vm_base, 0)) return 0;
+    uint32_t v;
+    memcpy(&v, vm_base + ea, 4);
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_bswap32(v);
+#elif defined(_MSC_VER)
+    return _byteswap_ulong(v);
+#else
+    return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+#endif
 }
 
 /* Lay a sys_spu_image's segments into a local store.
@@ -57,9 +63,9 @@ static void spu_deploy_image(spu_context* ctx, uint32_t img_ea)
         if (!src) src = rd_be32(s + 0x14);
         if (size > SPU_LS_SIZE - ls) size = SPU_LS_SIZE - ls;
         if (type == 1) {
-            if (src) memcpy(&ctx->ls[ls], vm_base + src, size);
+            if (src && size) memcpy(&ctx->ls[ls], vm_base + src, size);
         } else if (type == 2) {
-            memset(&ctx->ls[ls], (int)(src & 0xFFu), size);
+            if (size) memset(&ctx->ls[ls], (int)(src & 0xFFu), size);
         }
     }
 }
@@ -124,7 +130,7 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
             ctx->spu_id, ctx->pc, ctx->image_id);
     fflush(stderr);
 
-    ctx->status = SPU_STATUS_RUNNING;
+    __atomic_store_n(&ctx->status, SPU_STATUS_RUNNING, __ATOMIC_RELEASE);
     /* The dispatcher resolves ctx->pc in ctx->image_id and runs it; the halt
      * landing pad catches an SPU that stops from inside a nested call, and
      * drains the tail-transfer chain when it returns normally. */
@@ -137,8 +143,13 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
       int g_spu_in_lifted_raw_thread;
       g_spu_in_lifted_raw_thread = 1;
       { static int ft = -1;
-        if (ft < 0) { const char* e = getenv("SPU_FAST_TAIL"); ft = (e && *e && *e != '0') ? 1 : 0; }
-        g_spu_fast_tail = ft; }
+        int cur = __atomic_load_n(&ft, __ATOMIC_RELAXED);
+        if (__builtin_expect(cur < 0, 0)) {
+            const char* e = getenv("SPU_FAST_TAIL");
+            cur = (e && *e && *e != '0') ? 1 : 0;
+            __atomic_store_n(&ft, cur, __ATOMIC_RELAXED);
+        }
+        g_spu_fast_tail = cur; }
       spu_run_with_halt(spu_indirect_branch, ctx);
       g_spu_fast_tail = 0;
       g_spu_in_lifted_raw_thread = 0; }

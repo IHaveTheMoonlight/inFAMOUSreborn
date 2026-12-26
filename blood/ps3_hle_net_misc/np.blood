@@ -700,7 +700,7 @@ pub fn NpRuntime.sce_np_trophy_get_trophy_info(rt: NpRuntime, mut vm: ps3_vm.Gue
         vm.memset(details_ea, 0u8, 396u64)
         vm.write_u32(details_ea + 0u32, trophy_id.to_u32())
         vm.write_u32(details_ea + 4u32, SCE_NP_TROPHY_GRADE_BRONZE)
-        let tb = std.bytes.Bytes.new()
+        let tb = std.bytes.Bytes.with_capacity(24u64)
         tb.push_str("Trophy ")
         push_u32_dec(mut tb, trophy_id.to_u32())
         let title = tb.into_str_lossy()
@@ -777,7 +777,7 @@ pub fn NpRuntime.sce_np_trophy_get_game_progress(rt: NpRuntime, mut vm: ps3_vm.G
 pub fn NpRuntime.export_trophy_json(rt: NpRuntime, ctx: i32) -> str {
     if !trophy_valid_ctx(rt, ctx) { return "{\"trophies\":[]}" }
     let ci = ctx.to_u64()
-    let b = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.with_capacity(64u64 + rt.trophy_contexts[ci].total_trophies.to_u64() * 48u64)
     b.push_str("{\"trophies\":[")
     let first = true
     for i in 0u64..rt.trophy_contexts[ci].total_trophies.to_u64() {

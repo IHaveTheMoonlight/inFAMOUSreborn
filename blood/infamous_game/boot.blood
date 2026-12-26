@@ -218,30 +218,49 @@ pub fn InfamousSession.take_flip_pending(mut s: InfamousSession) -> bool {
 
 /// Steps one host frame-clock cycle: vblank ticks, flip presentation, FIFO drain,
 /// car_v233 traffic tick, trainer tick, adaptive LOD + frame cap, and heartbeat.
+@overflow(wrap)
 pub fn InfamousSession.tick_frame(mut s: InfamousSession, now_ns: u64) -> FrameTickResult {
     let vblanks = s.clock.tick_vblank_due(now_ns)
     s.vblank_ticks = s.vblank_ticks + vblanks.to_u64()
 
-    let flipped = false
-    if s.take_flip_pending() || (s.flip_requests != s.last_presented_flip) {
+    let flipped = s.flip_pending
+    if flipped {
+        s.flip_pending = false
+    } else {
+        flipped = s.flip_requests != s.last_presented_flip
+    }
+    if flipped {
         s.last_presented_flip = s.flip_requests
         s.frames_presented = s.frames_presented + 1u64
         s.clock.record_flip()
-        flipped = true
     }
 
     s.fifo_drains = s.fifo_drains + 1u64
     s.clock.record_fifo_drain()
 
-    let trainer_report = s.trainer.tick(mut s.vm, now_ns / NS_PER_MS)
+    let now_ms = now_ns / NS_PER_MS
+    let trainer_report = if s.trainer.enabled {
+        s.trainer.tick(mut s.vm, now_ms)
+    } else {
+        TrainerTickReport {
+            player_ea: 0u32,
+            health_updated: false,
+            energy_updated: false,
+            xp_updated: false,
+            karma_updated: false,
+            enemies_killed: 0,
+            civilians_killed: 0,
+            cole_hidden: false,
+            refresh_requested: false,
+        }
+    }
     if s.mode is .Infamous {
         s.car.frame_tick(mut s.vm, s.frames_presented.to_u32(), s.ab_phase)
     }
 
     let sleep_ns = s.clock.step_cap(now_ns, s.ab_phase)
     let hb = s.clock.maybe_heartbeat(now_ns)
-    let frozen = s.clock.poll_frozen(s.vm)
-    let paused = s.clock.poll_paused(s.vm, now_ns / NS_PER_MS)
+    let (frozen, paused) = s.clock.poll_frozen_paused(s.vm, now_ms)
     s.stubs.v237_lodf = s.clock.lodadapt.cur
 
     FrameTickResult {

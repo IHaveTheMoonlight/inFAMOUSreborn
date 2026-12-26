@@ -420,3 +420,42 @@ test "UI overlay renders settings menu, FPS/heartbeat HUD, F10 trainer, and vali
     ov.render(mut fb, 1900u64)
     assert(fb.count_nonzero_pixels() > 500u64)
 }
+
+test "key transition counts SIMD parity" {
+    let empty64: [u64; 0] = []
+    let empty32: [u32; 0] = []
+    let init = 0xFFFFFFFFFFFFFFFFu64
+    assert(count_u64_key_transitions(empty64, init) == 0u64)
+    assert(count_split_key_transitions_simd(empty32, empty32, init) == 0u64)
+    assert(count_split_key_transitions_avx2(empty32, empty32, init) == 0u64)
+
+    let n: u64 = 10215u64
+    let keys = Vec.with_capacity<u64>(n)
+    let lo = Vec.with_capacity<u32>(n)
+    let hi = Vec.with_capacity<u32>(n)
+    let expected: u64 = 0u64
+    let prev = init
+    for d in 0u64..n {
+        let k = (d / 4u64).wrapping_mul(0x517CC1B727220A95u64)
+        // Also flip only the high 32-bit half on select indices to verify full 64-bit comparison
+        let kk = if d == 100u64 || d == 1000u64 { k ^ 0x100000000u64 } else { k }
+        keys.push(kk)
+        lo.push(kk.to_u32())
+        hi.push((kk >> 32u64).to_u32())
+        if kk != prev {
+            prev = kk
+            expected = expected + 1u64
+        }
+    }
+    assert(count_u64_key_transitions(keys.view_of(), init) == expected)
+    assert(count_split_key_transitions_simd(lo.view_of(), hi.view_of(), init) == expected)
+    assert(count_split_key_transitions_avx2(lo.view_of(), hi.view_of(), init) == expected)
+
+    // First element equals init_prev
+    let one64: [u64; 1] = [init]
+    let one_lo: [u32; 1] = [init.to_u32()]
+    let one_hi: [u32; 1] = [(init >> 32u64).to_u32()]
+    assert(count_u64_key_transitions(one64, init) == 0u64)
+    assert(count_split_key_transitions_simd(one_lo, one_hi, init) == 0u64)
+    assert(count_split_key_transitions_avx2(one_lo, one_hi, init) == 0u64)
+}

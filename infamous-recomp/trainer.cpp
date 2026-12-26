@@ -22,9 +22,28 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define TR_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define TR_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define tr_bswap32(x)  __builtin_bswap32(x)
+#elif defined(_MSC_VER)
+#  include <stdlib.h>
+#  define TR_LIKELY(x)   (x)
+#  define TR_UNLIKELY(x) (x)
+#  define tr_bswap32(x)  _byteswap_ulong(x)
+#else
+#  define TR_LIKELY(x)   (x)
+#  define TR_UNLIKELY(x) (x)
+static inline uint32_t tr_bswap32(uint32_t x) { return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | (x >> 24); }
+#endif
 
 extern "C" {
 extern uint8_t* vm_base;
+extern void ppu_stvx16(uint32_t ea, const void* src);
 extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;          /* ppu_loader.cpp */
 extern PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);     /* lifted code */
 }
@@ -80,17 +99,29 @@ long long now_ms()
  * above max here: the game can lower max under a value the Max Health option raised, and we still need Cole then. */
 uint32_t player_object()
 {
-    if (!vm_base) return 0;
-    uint32_t v[5]; int n = 0;
-    for (uint32_t s : kPlayerSlots) v[n++] = vm_read32(s);
+    if (TR_UNLIKELY(!vm_base)) return 0;
+    const uint32_t v0 = vm_read32(kPlayerSlots[0]);
+    const uint32_t v1 = vm_read32(kPlayerSlots[1]);
+    const uint32_t v2 = vm_read32(kPlayerSlots[2]);
+    const uint32_t v3 = vm_read32(kPlayerSlots[3]);
+    const uint32_t v4 = vm_read32(kPlayerSlots[4]);
+    /* Exact majority vote (first valid heap_ptr with highest votes >= 2). */
+    const uint32_t v[5] = { v0, v1, v2, v3, v4 };
     uint32_t best = 0; int best_votes = 0;
-    for (int i = 0; i < n; ++i) {
-        if (!heap_ptr(v[i])) continue;
-        int votes = 0;
-        for (int j = 0; j < n; ++j) votes += (v[j] == v[i]);
-        if (votes > best_votes) { best_votes = votes; best = v[i]; }
+    if (TR_LIKELY(heap_ptr(v0) && v0 == v1 && v0 == v2)) {
+        best = v0; best_votes = 3;
+    } else {
+        for (int i = 0; i < 5; ++i) {
+            const uint32_t cand = v[i];
+            if (!heap_ptr(cand)) continue;
+            const int votes = (v0 == cand) + (v1 == cand) + (v2 == cand) + (v3 == cand) + (v4 == cand);
+            if (votes > best_votes) {
+                best_votes = votes; best = cand;
+                if (votes >= 3) break;   /* strict majority of 5 cannot be beaten */
+            }
+        }
     }
-    if (!best || best_votes < 2) return 0;
+    if (best_votes < 2) return 0;
     const float mx = rdf(best + kOffHpMax), cur = rdf(best + kOffHp);
     if (!(mx >= 1.0f && mx <= 1.0e6f) || !(cur >= -1.0f && cur <= 1.0e6f)) return 0;
     return best;
@@ -478,6 +509,51 @@ void standin_write_bones()
     uint32_t pb, pa, cb, ca; int pn, cn;
     if (!skel(s_si, pb, pn, pa) || !skel(s_cole, cb, cn, ca) || pn - 1 != s_rt.n || cn - 1 != s_cap_cole.n) return;
     if (s_cap_ped.n != s_rt.n) return;
+#if defined(__AVX2__)
+    if (TR_LIKELY(vm_base && ((cb | pb | pa) & 0xFu) == 0u)) {
+        const __m128i v_bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const uint8_t* cmem = vm_base + cb;
+        for (int i = 0; i < s_rt.n; ++i) {
+            const uint8_t* srcp = cmem + 64u * (uint32_t)(s_rt.src[i] + 1);
+            const __m256d c0 = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcp +  0)), v_bswap)));
+            const __m256d c1 = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcp + 16)), v_bswap)));
+            const __m256d c2 = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcp + 32)), v_bswap)));
+            const __m256d c3 = _mm256_cvtps_pd(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(srcp + 48)), v_bswap)));
+            const double (*o)[4] = s_rt.off[i].m;
+            const double (*a)[4] = s_cap_ped.a[i].m;
+            /* Exact IEEE-754 non-FMA row-major 4x4 double multiply: ((a0*b0 + a1*b1) + a2*b2) + a3*b3 */
+            const __m256d b0 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(o[0][0]), c0), _mm256_mul_pd(_mm256_set1_pd(o[0][1]), c1)), _mm256_mul_pd(_mm256_set1_pd(o[0][2]), c2)), _mm256_mul_pd(_mm256_set1_pd(o[0][3]), c3));
+            const __m256d b1 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(o[1][0]), c0), _mm256_mul_pd(_mm256_set1_pd(o[1][1]), c1)), _mm256_mul_pd(_mm256_set1_pd(o[1][2]), c2)), _mm256_mul_pd(_mm256_set1_pd(o[1][3]), c3));
+            const __m256d b2 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(o[2][0]), c0), _mm256_mul_pd(_mm256_set1_pd(o[2][1]), c1)), _mm256_mul_pd(_mm256_set1_pd(o[2][2]), c2)), _mm256_mul_pd(_mm256_set1_pd(o[2][3]), c3));
+            const __m256d b3 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(o[3][0]), c0), _mm256_mul_pd(_mm256_set1_pd(o[3][1]), c1)), _mm256_mul_pd(_mm256_set1_pd(o[3][2]), c2)), _mm256_mul_pd(_mm256_set1_pd(o[3][3]), c3));
+            alignas(16) __m128i br[4];
+            br[0] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(b0)), v_bswap);
+            br[1] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(b1)), v_bswap);
+            br[2] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(b2)), v_bswap);
+            br[3] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(b3)), v_bswap);
+            const uint32_t pdst = pb + 64u * (uint32_t)(i + 1);
+            ppu_stvx16(pdst +  0u, &br[0]); ppu_stvx16(pdst + 16u, &br[1]);
+            ppu_stvx16(pdst + 32u, &br[2]); ppu_stvx16(pdst + 48u, &br[3]);
+            if (TR_UNLIKELY(i == 0)) {
+                ppu_stvx16(pb +  0u, &br[0]); ppu_stvx16(pb + 16u, &br[1]);
+                ppu_stvx16(pb + 32u, &br[2]); ppu_stvx16(pb + 48u, &br[3]);
+            }
+            const __m256d p0 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(a[0][0]), b0), _mm256_mul_pd(_mm256_set1_pd(a[0][1]), b1)), _mm256_mul_pd(_mm256_set1_pd(a[0][2]), b2)), _mm256_mul_pd(_mm256_set1_pd(a[0][3]), b3));
+            const __m256d p1 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(a[1][0]), b0), _mm256_mul_pd(_mm256_set1_pd(a[1][1]), b1)), _mm256_mul_pd(_mm256_set1_pd(a[1][2]), b2)), _mm256_mul_pd(_mm256_set1_pd(a[1][3]), b3));
+            const __m256d p2 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(a[2][0]), b0), _mm256_mul_pd(_mm256_set1_pd(a[2][1]), b1)), _mm256_mul_pd(_mm256_set1_pd(a[2][2]), b2)), _mm256_mul_pd(_mm256_set1_pd(a[2][3]), b3));
+            const __m256d p3 = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(a[3][0]), b0), _mm256_mul_pd(_mm256_set1_pd(a[3][1]), b1)), _mm256_mul_pd(_mm256_set1_pd(a[3][2]), b2)), _mm256_mul_pd(_mm256_set1_pd(a[3][3]), b3));
+            alignas(16) __m128i pr[4];
+            pr[0] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(p0)), v_bswap);
+            pr[1] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(p1)), v_bswap);
+            pr[2] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(p2)), v_bswap);
+            pr[3] = _mm_shuffle_epi8(_mm_castps_si128(_mm256_cvtpd_ps(p3)), v_bswap);
+            const uint32_t adst = pa + 64u * (uint32_t)i;
+            ppu_stvx16(adst +  0u, &pr[0]); ppu_stvx16(adst + 16u, &pr[1]);
+            ppu_stvx16(adst + 32u, &pr[2]); ppu_stvx16(adst + 48u, &pr[3]);
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < s_rt.n; ++i) {
         const M4 b = mul(s_rt.off[i], rd_m4(cb + 64u * (s_rt.src[i] + 1)));
         wr_m4(pb + 64u * (i + 1), b);
@@ -787,17 +863,33 @@ int kill_matching(int which)
 
 void trainer_tick(void)
 {
-    if (!vm_base) return;
-    const uint32_t obj = player_object();
-
+    if (TR_UNLIKELY(!vm_base)) return;
     /* Max health multiplier.  s_base = the game's own max.  If the game changes max while we hold it: a LOWER value
      * means it set max outright (respawn / recompute) -> that is the new base; a HIGHER value means it added to ours
      * (upgrade) -> add the same amount to the base, so the multiplier does not compound. */
-    static uint32_t s_obj = 0;
+    static uint32_t s_obj = 0, s_hidden = 0;
     static float s_base = 0.0f, s_written = 0.0f;
+
+    /* Idle fast path: zero guest VM reads when no trainer feature, request or active state is enabled. */
+    const int maxhp_idx = g_maxhp.load(std::memory_order_relaxed);
+    const int god_on = g_god.load(std::memory_order_relaxed);
+    const int energy_on = g_energy.load(std::memory_order_relaxed);
+    const int hide_on = g_hide_cole.load(std::memory_order_relaxed);
+    const int model_want = g_model_req.load(std::memory_order_relaxed);
+    const int pending_req = g_req_refill.load(std::memory_order_relaxed) |
+                            g_req_xp.load(std::memory_order_relaxed) |
+                            g_req_karma.load(std::memory_order_relaxed) |
+                            g_req_kill.load(std::memory_order_relaxed);
+    if (TR_LIKELY(!(maxhp_idx | god_on | energy_on | hide_on | model_want | pending_req |
+                    s_model_k | s_si | (s_char >= 0) | s_hidden) && s_base <= 0.0f)) {
+        return;
+    }
+
+    const uint32_t obj = player_object();
+
     if (obj != s_obj) { s_obj = obj; s_base = s_written = 0.0f; }
     if (obj) {
-        const int k = kMaxHpMult[g_maxhp.load(std::memory_order_relaxed)];
+        const int k = kMaxHpMult[maxhp_idx];
         const float mx = rdf(obj + kOffHpMax);
         if (k > 1) {
             if (s_base <= 0.0f) s_base = mx;
@@ -820,17 +912,21 @@ void trainer_tick(void)
 
     /* God mode / refill: top current health up to max.  Never "revives" (cur <= 0 means the game's death path ran). */
     const bool refill = g_req_refill.exchange(0, std::memory_order_relaxed) != 0;
-    if (obj && (refill || g_god.load(std::memory_order_relaxed))) {
+    if (obj && (refill || god_on)) {
         const float mx = rdf(obj + kOffHpMax), cur = rdf(obj + kOffHp);
         if (cur > 0.0f && cur != mx) wrf(obj + kOffHp, mx);   /* also pulls a value above max back down */
         if (refill) {
-            g_res_refill.store(cur > 0.0f ? 1 : -1); g_res_refill_ms.store(now_ms());
+            g_res_refill.store(cur > 0.0f ? 1 : -1, std::memory_order_relaxed);
+            g_res_refill_ms.store(now_ms(), std::memory_order_relaxed);
             std::fprintf(stderr, "[TRAINER] refill %.0f -> %.0f\n", cur, rdf(obj + kOffHp));
         }
-    } else if (refill) { g_res_refill.store(-2); g_res_refill_ms.store(now_ms()); }
+    } else if (refill) {
+        g_res_refill.store(-2, std::memory_order_relaxed);
+        g_res_refill_ms.store(now_ms(), std::memory_order_relaxed);
+    }
 
     /* Infinite energy: top current energy up to the max field next to it. */
-    if (obj && g_energy.load(std::memory_order_relaxed)) {
+    if (obj && energy_on) {
         const float emx = rdf(obj + kOffEnergyMax), e = rdf(obj + kOffEnergy);
         if (emx >= 1.0f && emx <= 100000.0f && std::isfinite(e) && e < emx) wrf(obj + kOffEnergy, emx);
     }
@@ -844,9 +940,8 @@ void trainer_tick(void)
      * on respawn / refresh -- removed again next frame).  Off: the game's refresh puts him back.  Also on while a
      * stand-in is live; forced visible while Cole's bind pose is being captured (his palette only updates when drawn). */
     {
-        static uint32_t s_hidden = 0;                         /* Cole object we took out of the draw list */
         const bool capturing_cole = s_si && !s_rt_ok && !(s_cap_cole.state == 2 && obj && s_cap_cole.model == model_id(obj));
-        const bool hide = (g_hide_cole.load(std::memory_order_relaxed) || standin_live()) && !capturing_cole;
+        const bool hide = (hide_on || standin_live()) && !capturing_cole;
         if (obj && hide) {
             const bool body = entity_list_remove(kDrawListLo, obj + kOffDrawSlot);
             const bool shadow = entity_list_remove(kShadowListLo, obj + kOffShadowSlot);
@@ -1025,12 +1120,16 @@ int api_status(char* t, size_t cap)
 
 int api_hud(char* t, size_t cap)
 {
-    const int god = g_god.load(), k = g_maxhp.load(), en = g_energy.load(), sp = g_speed.load(), hc = g_hide_cole.load();
-    const int md = g_model_req.load() != 0 && g_model_status.load() == 2;
-    if (!god && !k && !en && !sp && !hc && !md) return 0;
+    const int god = g_god.load(std::memory_order_relaxed);
+    const int k = g_maxhp.load(std::memory_order_relaxed);
+    const int en = g_energy.load(std::memory_order_relaxed);
+    const int sp = g_speed.load(std::memory_order_relaxed);
+    const int hc = g_hide_cole.load(std::memory_order_relaxed);
+    const int mk = g_model_req.load(std::memory_order_relaxed);
+    const int md = (mk != 0) && (g_model_status.load(std::memory_order_relaxed) == 2);
+    if (TR_LIKELY(!(god | k | en | sp | hc | md))) return 0;
     char mdl[48] = "";
-    if (md) { const int mk = g_model_req.load();
-              std::snprintf(mdl, sizeof mdl, "  Playing as %s", mk <= kCharsN ? kChars[mk - 1].name : "pedestrian"); }
+    if (md) std::snprintf(mdl, sizeof mdl, "  Playing as %s", mk <= kCharsN ? kChars[mk - 1].name : "pedestrian");
     std::snprintf(t, cap, "TRAINER%s%s%s%s%s%s%s%s", god ? "  God Mode" : "", en ? "  Infinite Energy" : "",
                   k ? "  Max Health " : "", k ? kMaxHpName[k] : "", sp ? "  Speed " : "", sp ? kSpeedName[sp] : "",
                   hc ? "  Cole hidden" : "", mdl);
@@ -1073,7 +1172,7 @@ inline void vr_set(ppu_context* ctx, int r, int i, float f)
 
 extern "C" void infamous_trainer_move_pre(ppu_context* ctx)
 {
-    if (!s_mv_act) return;
+    if (TR_LIKELY(!s_mv_act)) return;
     const uint32_t c = (uint32_t)ctx->gpr[5];
     if (c != s_mv_c) return;
     if (rdf(c + kMoveVel) == s_mv_w[0] && rdf(c + kMoveVel + 4) == s_mv_w[1]) {
@@ -1085,7 +1184,7 @@ extern "C" void infamous_trainer_move_pre(ppu_context* ctx)
 extern "C" void infamous_trainer_move_set(ppu_context* ctx)
 {
     const int k = g_speed.load(std::memory_order_relaxed);
-    if (k <= 0) { s_mv_act = false; return; }
+    if (TR_LIKELY(k <= 0)) { if (TR_UNLIKELY(s_mv_act)) s_mv_act = false; return; }
     const uint32_t c = (uint32_t)ctx->gpr[3];
     if (!c || c != cole_move_comp()) return;
     const float vx = vr_get(ctx, 2, 0), vy = vr_get(ctx, 2, 1);
@@ -1110,9 +1209,9 @@ void trainer_entity_hook(ppu_context* ctx)
 {
     const bool thunk = (uint32_t)ctx->ctr == kFnEntityThunk;
     const uint32_t fz = g_frozen_actor.load(std::memory_order_relaxed);
-    if (fz) {
+    if (TR_UNLIKELY(fz != 0u)) {
         const uint32_t E = (uint32_t)ctx->gpr[3] - (thunk ? kThunkAdj : 0u);
-        if (heap_ptr(E) && vm_read32(E + kEntActor) == fz) {
+        if (heap_ptr(E) && TR_UNLIKELY(vm_read32(E + kEntActor) == fz)) {
             g_freeze_skips.fetch_add(1, std::memory_order_relaxed);
             if (vm_read32(fz + kOffUpdEnt2) == E) standin_write_bones();   /* our pose at the game's update time */
             return;                                                         /* the caller does not use r3 */
@@ -1142,7 +1241,8 @@ bool freeze_hooks_install()
  * job is not kicked ("done"); its bones are Cole's, written here and in the tick.  1 = skip. */
 extern "C" int infamous_trainer_anim_hook(uint32_t anim)
 {
-    if (!anim || anim != s_si_anim || !standin_live()) return 0;
+    if (TR_LIKELY(!s_si_anim || anim != s_si_anim)) return 0;
+    if (!standin_live()) return 0;
     standin_write_bones();
     return 1;
 }

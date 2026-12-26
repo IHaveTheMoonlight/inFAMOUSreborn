@@ -56,24 +56,28 @@ pub struct LiftedBloodModule {
 // Formatting Helpers for Generated Blood Source
 // ============================================================================
 
+@inline
 priv fn push_u16_lit(mut out: std.bytes.Bytes, v: u32) {
     out.push_str("0x")
     push_hex_upper(mut out, (v & 0xFFFFu32).to_u64(), 1u64)
     out.push_str("u16")
 }
 
+@inline
 priv fn push_u32_lit(mut out: std.bytes.Bytes, v: u32) {
     out.push_str("0x")
     push_hex_upper(mut out, v.to_u64(), 1u64)
     out.push_str("u32")
 }
 
+@inline
 priv fn push_pc_lit(mut out: std.bytes.Bytes, v: u32) {
     out.push_str("0x")
     push_hex_upper(mut out, v.to_u64(), 8u64)
     out.push_str("u32")
 }
 
+@inline
 priv fn push_code_addr_expr(mut out: std.bytes.Bytes, addr: u32, reloc: bool) {
     if reloc {
         out.push_str("((")
@@ -84,11 +88,13 @@ priv fn push_code_addr_expr(mut out: std.bytes.Bytes, addr: u32, reloc: bool) {
     }
 }
 
+@inline
 priv fn push_i32_lit(mut out: std.bytes.Bytes, v: i32) {
     out.push_i64(v.to_i64())
     out.push_str("i32")
 }
 
+@inline
 priv fn push_disp_u32_expr(mut out: std.bytes.Bytes, disp: i32) {
     if disp >= 0i32 {
         out.push_str("0x")
@@ -102,6 +108,7 @@ priv fn push_disp_u32_expr(mut out: std.bytes.Bytes, disp: i32) {
     }
 }
 
+@inline
 priv fn push_reg_expr(mut out: std.bytes.Bytes, reg: u8, cached: bool) {
     if cached {
         out.push_byte(114u8) // 'r'
@@ -113,6 +120,7 @@ priv fn push_reg_expr(mut out: std.bytes.Bytes, reg: u8, cached: bool) {
     }
 }
 
+@inline
 priv fn push_func_name(mut out: std.bytes.Bytes, pfx: str, addr: u32) {
     out.push_str(pfx)
     out.push_str("spu_func_")

@@ -3,6 +3,7 @@
  */
 
 #include "cellSysmodule.h"
+#include "../../runtime/ps3_log.h"
 #include <stdio.h>
 
 /* ---------------------------------------------------------------------------
@@ -12,13 +13,13 @@
 /* Track which modules have been "loaded". IDs come in two ranges: 0x00xx
  * (core) and 0xF0xx (extended: NP_TROPHY=0xF035, GIFDEC=0xF010, ...). The old
  * `id >= MAX_ID -> ERROR_UNKNOWN` check rejected every 0xF0xx load — LBP's
- * trophy-module load failed at boot. Map both ranges into one table. */
-static int s_module_loaded[2 * CELL_SYSMODULE_MAX_ID];
-static int sysmodule_slot(u16 id)
+ * trophy-module load failed at boot. Map both ranges into one compact table. */
+static u8 s_module_loaded[2 * CELL_SYSMODULE_MAX_ID];
+static inline int sysmodule_slot(u16 id)
 {
     if (id < CELL_SYSMODULE_MAX_ID) return (int)id;
-    if ((id & 0xFF00) == 0xF000 && (id & 0xFF) < CELL_SYSMODULE_MAX_ID)
-        return CELL_SYSMODULE_MAX_ID + (id & 0xFF);
+    const u32 ext = (u32)id - 0xF000u;
+    if (ext < CELL_SYSMODULE_MAX_ID) return (int)(CELL_SYSMODULE_MAX_ID + ext);
     return -1;
 }
 
@@ -86,27 +87,26 @@ s32 cellSysmoduleFinalize(void)   { return CELL_OK; }
 
 s32 cellSysmoduleLoadModule(u16 id)
 {
-    printf("[cellSysmodule] LoadModule(id=0x%04X '%s')\n",
-           id, sysmodule_id_to_name(id));
+    if (ps3_log_verbose())
+        printf("[cellSysmodule] LoadModule(id=0x%04X '%s')\n",
+               id, sysmodule_id_to_name(id));
 
-    int slot = sysmodule_slot(id);
+    const int slot = sysmodule_slot(id);
     if (slot < 0)
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
-    if (s_module_loaded[slot])
-        return CELL_OK;  /* Already loaded — return success (some games treat DUPLICATED as fatal) */
-
     s_module_loaded[slot] = 1;
-    return CELL_OK;
+    return CELL_OK;  /* Already loaded also returns CELL_OK (some games treat DUPLICATED as fatal) */
 }
 
 /* NID: 0x112A5EE9 */
 s32 cellSysmoduleUnloadModule(u16 id)
 {
-    printf("[cellSysmodule] UnloadModule(id=0x%04X '%s')\n",
-           id, sysmodule_id_to_name(id));
+    if (ps3_log_verbose())
+        printf("[cellSysmodule] UnloadModule(id=0x%04X '%s')\n",
+               id, sysmodule_id_to_name(id));
 
-    int slot = sysmodule_slot(id);
+    const int slot = sysmodule_slot(id);
     if (slot < 0)
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 
@@ -120,10 +120,11 @@ s32 cellSysmoduleUnloadModule(u16 id)
 /* NID: 0x5A59E258 */
 s32 cellSysmoduleIsLoaded(u16 id)
 {
-    printf("[cellSysmodule] IsLoaded(id=0x%04X '%s')\n",
-           id, sysmodule_id_to_name(id));
+    if (ps3_log_verbose())
+        printf("[cellSysmodule] IsLoaded(id=0x%04X '%s')\n",
+               id, sysmodule_id_to_name(id));
 
-    int slot = sysmodule_slot(id);
+    const int slot = sysmodule_slot(id);
     if (slot < 0)
         return CELL_SYSMODULE_ERROR_UNKNOWN;
 

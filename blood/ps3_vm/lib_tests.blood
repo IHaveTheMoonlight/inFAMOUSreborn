@@ -25,4 +25,106 @@ test "reservation invalidation on conflicting write" {
     let ep2 = vm.reserve_line(0x00010000u32)
     vm.write_u32(0x00010004u32, 42u32)
     assert !vm.check_and_clear_reservation(0x00010000u32, ep2)
+    // Non-conflicting line preserves reservation
+    let ep3 = vm.reserve_line(0x00010000u32)
+    vm.write_u32(0x00010080u32, 99u32)
+    assert vm.check_and_clear_reservation(0x00010000u32, ep3)
+}
+
+test "u16 u64 u128 and bulk chunk accessors including boundaries" {
+    let vm = GuestVm.new()
+    // u16 aligned and cross-chunk
+    vm.write_u16(0x00020002u32, 0xABCDu16)
+    assert vm.read_u16(0x00020002u32) == 0xABCDu16
+    assert vm.read_u8(0x00020002u32) == 0xABu8
+    assert vm.read_u8(0x00020003u32) == 0xCDu8
+    vm.write_u16(0x0002FFFFu32, 0x1234u16)
+    assert vm.read_u16(0x0002FFFFu32) == 0x1234u16
+
+    // u64 cross-chunk
+    vm.write_u64(0x0003FFFCu32, 0x0102030405060708u64)
+    assert vm.read_u64(0x0003FFFCu32) == 0x0102030405060708u64
+
+    // u128 in-chunk and cross-chunk
+    let v = ps3_core.U128.from_u32s(0x11223344u32, 0x55667788u32, 0x99AABBCCu32, 0xDDEEFF00u32)
+    vm.write_u128(0x00040010u32, v)
+    assert vm.read_u128(0x00040010u32) == v
+    vm.write_u128(0x0004FFF8u32, v)
+    assert vm.read_u128(0x0004FFF8u32) == v
+
+    // memset + read_bytes + write_bytes + memcpy across chunk boundary
+    vm.memset(0x0005FF80u32, 0x5Au8, 256u64)
+    assert vm.read_u8(0x0005FF80u32) == 0x5Au8
+    assert vm.read_u8(0x0006007Fu32) == 0x5Au8
+    let ep = vm.reserve_line(0x00060000u32)
+    vm.memcpy(0x00060000u32, 0x0005FF80u32, 160u64)
+    assert !vm.check_and_clear_reservation(0x00060000u32, ep)
+    let got = vm.read_bytes(0x00060000u32, 160u64)
+    assert got.len() == 160u64 && got[0] == 0x5Au8 && got[159] == 0x5Au8
+}
+
+test "fill_u32_be, SIMD bulk accessors, and overlap-safe memcpy" {
+    let vm = GuestVm.new()
+    // fill_u32_be aligned bulk (exercises 64-byte unrolled vector path)
+    vm.fill_u32_be(0x00080000u32, 0x11223344u32, 20u64)
+    for i in 0u64..20u64 {
+        assert vm.read_u32(0x00080000u32 + (i * 4u64).to_u32()) == 0x11223344u32
+    }
+    // unaligned + cross-chunk fill (starting at 0x8FFFA)
+    vm.fill_u32_be(0x0008FFFAu32, 0xA1B2C3D4u32, 4u64)
+    assert vm.read_u8(0x0008FFFAu32) == 0xA1u8
+    assert vm.read_u8(0x0008FFFBu32) == 0xB2u8
+    assert vm.read_u8(0x0008FFFCu32) == 0xC3u8
+    assert vm.read_u8(0x0008FFFDu32) == 0xD4u8
+    assert vm.read_u8(0x0008FFFEu32) == 0xA1u8
+    assert vm.read_u8(0x0008FFFFu32) == 0xB2u8
+    assert vm.read_u8(0x00090000u32) == 0xC3u8
+    assert vm.read_u8(0x00090001u32) == 0xD4u8
+    assert vm.read_u32(0x00090002u32) == 0xA1B2C3D4u32
+    assert vm.read_u32(0x00090006u32) == 0xA1B2C3D4u32
+    // fill invalidates reservation on overlapping 128-byte line
+    let epf = vm.reserve_line(0x00090000u32)
+    vm.fill_u32_be(0x00090002u32, 5u32, 1u64)
+    assert !vm.check_and_clear_reservation(0x00090000u32, epf)
+
+    // Bulk write_bytes / read_bytes fast path (SIMD 64B + 16B + tail) and cross-chunk
+    let src: [u8; 133] = [0u8; 133]
+    for i in 0u64..133u64 { src[i] = (i * 3u64 + 7u64).to_u8() }
+    vm.write_bytes(0x000A0000u32, src)
+    let back = vm.read_bytes(0x000A0000u32, 133u64)
+    assert back.len() == 133u64
+    for i in 0u64..133u64 { assert back[i] == src[i] }
+    vm.write_bytes(0x000AFFF0u32, src)
+    let back2 = vm.read_bytes(0x000AFFF0u32, 133u64)
+    for i in 0u64..133u64 { assert back2[i] == src[i] }
+
+    // Overlap-safe memcpy: dst > src (backward copy)
+    let base: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { base[i] = i.to_u8() }
+    vm.write_bytes(0x000B0000u32, base)
+    vm.memcpy(0x000B0002u32, 0x000B0000u32, 8u64)
+    assert vm.read_u8(0x000B0000u32) == 0u8
+    assert vm.read_u8(0x000B0001u32) == 1u8
+    assert vm.read_u8(0x000B0002u32) == 0u8
+    assert vm.read_u8(0x000B0009u32) == 7u8
+
+    // Overlap-safe memcpy: dst < src (forward copy)
+    vm.write_bytes(0x000C0000u32, base)
+    vm.memcpy(0x000C0000u32, 0x000C0002u32, 8u64)
+    assert vm.read_u8(0x000C0000u32) == 2u8
+    assert vm.read_u8(0x000C0007u32) == 9u8
+    assert vm.read_u8(0x000C000Fu32) == 15u8
+
+    // Non-overlapping memcpy fast path & unmapped source zero-fill
+    vm.memcpy(0x000D0000u32, 0x000A0000u32, 64u64)
+    let dback = vm.read_bytes(0x000D0000u32, 64u64)
+    for i in 0u64..64u64 { assert dback[i] == src[i] }
+    vm.memcpy(0x000E0000u32, 0x000F0000u32, 32u64)
+    let zeros = vm.read_bytes(0x000E0000u32, 32u64)
+    for i in 0u64..32u64 { assert zeros[i] == 0u8 }
+    // memcpy invalidates destination reservation
+    let epm = vm.reserve_line(0x000D0000u32)
+    vm.write_u32(0x000D0080u32, 0x12345678u32) // unrelated line
+    vm.memcpy(0x000D0000u32, 0x000A0000u32, 16u64)
+    assert !vm.check_and_clear_reservation(0x000D0000u32, epm)
 }

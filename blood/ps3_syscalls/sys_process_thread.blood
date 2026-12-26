@@ -190,7 +190,16 @@ pub fn Lv2Kernel.set_paramsfo(mut kernel: Lv2Kernel, data: [u8]) {
 // PPU Thread Management Syscalls (41..56)
 // ============================================================================
 
+// Wave 36: PPU thread handles are allocated as slot+1, so the hot lookup
+// validates the direct slot in O(1) and only scans if an out-of-band id was
+// injected into the table.
+@inline
 priv fn find_thread_slot(kernel: Lv2Kernel, tid: u64) -> Option<u64> {
+    if tid == 0u64 { return .None }
+    let direct = tid - 1u64
+    if direct < kernel.threads.len() && kernel.threads[direct].active && kernel.threads[direct].id == tid {
+        return .Some(direct)
+    }
     for i in 0u64..kernel.threads.len() {
         if kernel.threads[i].active && kernel.threads[i].id == tid {
             return .Some(i)

@@ -48,25 +48,11 @@ priv const AES_ISBOX: [u8; 256] = [
     0x17u8, 0x2bu8, 0x04u8, 0x7eu8, 0xbau8, 0x77u8, 0xd6u8, 0x26u8, 0xe1u8, 0x69u8, 0x14u8, 0x63u8, 0x55u8, 0x21u8, 0x0cu8, 0x7du8,
 ]
 
+@inline(always)
 @overflow(wrap)
 priv fn aes_xtime(a: u8) -> u8 {
     let hi = if (a & 0x80u8) != 0u8 { 0x1Bu8 } else { 0u8 }
     (a << 1u8) ^ hi
-}
-
-@overflow(wrap)
-priv fn aes_gmul(a_in: u8, b_in: u8) -> u8 {
-    let a = a_in
-    let b = b_in
-    let r: u8 = 0u8
-    for _i in 0u64..8u64 {
-        if (b & 1u8) != 0u8 {
-            r = r ^ a
-        }
-        a = aes_xtime(a)
-        b = b >> 1u8
-    }
-    r
 }
 
 @overflow(wrap)
@@ -112,12 +98,12 @@ pub fn aes128_encrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
         for i in 0u64..16u64 {
             s[i] = AES_SBOX[s[i].to_u64()]
         }
-        let t: [u8; 16] = [0u8; 16]
-        for c in 0u64..4u64 {
-            for r in 0u64..4u64 {
-                t[c * 4u64 + r] = s[((c + r) % 4u64) * 4u64 + r]
-            }
-        }
+        let t: [u8; 16] = [
+            s[0], s[5], s[10], s[15],
+            s[4], s[9], s[14], s[3],
+            s[8], s[13], s[2], s[7],
+            s[12], s[1], s[6], s[11],
+        ]
         s = t
         if round != 10u64 {
             for c in 0u64..4u64 {
@@ -126,10 +112,14 @@ pub fn aes128_encrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
                 let a1 = s[base + 1u64]
                 let a2 = s[base + 2u64]
                 let a3 = s[base + 3u64]
-                s[base + 0u64] = aes_xtime(a0) ^ (aes_xtime(a1) ^ a1) ^ a2 ^ a3
-                s[base + 1u64] = a0 ^ aes_xtime(a1) ^ (aes_xtime(a2) ^ a2) ^ a3
-                s[base + 2u64] = a0 ^ a1 ^ aes_xtime(a2) ^ (aes_xtime(a3) ^ a3)
-                s[base + 3u64] = (aes_xtime(a0) ^ a0) ^ a1 ^ a2 ^ aes_xtime(a3)
+                let x0 = aes_xtime(a0)
+                let x1 = aes_xtime(a1)
+                let x2 = aes_xtime(a2)
+                let x3 = aes_xtime(a3)
+                s[base + 0u64] = x0 ^ x1 ^ a1 ^ a2 ^ a3
+                s[base + 1u64] = a0 ^ x1 ^ x2 ^ a2 ^ a3
+                s[base + 2u64] = a0 ^ a1 ^ x2 ^ x3 ^ a3
+                s[base + 3u64] = x0 ^ a0 ^ a1 ^ a2 ^ x3
             }
         }
         let rbase = round * 16u64
@@ -148,12 +138,12 @@ pub fn aes128_decrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
     }
     for step in 0u64..10u64 {
         let round = 9u64 - step
-        let t: [u8; 16] = [0u8; 16]
-        for c in 0u64..4u64 {
-            for r in 0u64..4u64 {
-                t[((c + r) % 4u64) * 4u64 + r] = s[c * 4u64 + r]
-            }
-        }
+        let t: [u8; 16] = [
+            s[0], s[13], s[10], s[7],
+            s[4], s[1], s[14], s[11],
+            s[8], s[5], s[2], s[15],
+            s[12], s[9], s[6], s[3],
+        ]
         s = t
         let rbase = round * 16u64
         for i in 0u64..16u64 {
@@ -166,10 +156,14 @@ pub fn aes128_decrypt_block(rk: [u8; 176], input: [u8; 16]) -> [u8; 16] {
                 let a1 = s[base + 1u64]
                 let a2 = s[base + 2u64]
                 let a3 = s[base + 3u64]
-                s[base + 0u64] = aes_gmul(a0, 14u8) ^ aes_gmul(a1, 11u8) ^ aes_gmul(a2, 13u8) ^ aes_gmul(a3, 9u8)
-                s[base + 1u64] = aes_gmul(a0, 9u8) ^ aes_gmul(a1, 14u8) ^ aes_gmul(a2, 11u8) ^ aes_gmul(a3, 13u8)
-                s[base + 2u64] = aes_gmul(a0, 13u8) ^ aes_gmul(a1, 9u8) ^ aes_gmul(a2, 14u8) ^ aes_gmul(a3, 11u8)
-                s[base + 3u64] = aes_gmul(a0, 11u8) ^ aes_gmul(a1, 13u8) ^ aes_gmul(a2, 9u8) ^ aes_gmul(a3, 14u8)
+                let a0_2 = aes_xtime(a0); let a0_4 = aes_xtime(a0_2); let a0_8 = aes_xtime(a0_4)
+                let a1_2 = aes_xtime(a1); let a1_4 = aes_xtime(a1_2); let a1_8 = aes_xtime(a1_4)
+                let a2_2 = aes_xtime(a2); let a2_4 = aes_xtime(a2_2); let a2_8 = aes_xtime(a2_4)
+                let a3_2 = aes_xtime(a3); let a3_4 = aes_xtime(a3_2); let a3_8 = aes_xtime(a3_4)
+                s[base + 0u64] = (a0_8 ^ a0_4 ^ a0_2) ^ (a1_8 ^ a1_2 ^ a1) ^ (a2_8 ^ a2_4 ^ a2) ^ (a3_8 ^ a3)
+                s[base + 1u64] = (a0_8 ^ a0) ^ (a1_8 ^ a1_4 ^ a1_2) ^ (a2_8 ^ a2_2 ^ a2) ^ (a3_8 ^ a3_4 ^ a3)
+                s[base + 2u64] = (a0_8 ^ a0_4 ^ a0) ^ (a1_8 ^ a1) ^ (a2_8 ^ a2_4 ^ a2_2) ^ (a3_8 ^ a3_2 ^ a3)
+                s[base + 3u64] = (a0_8 ^ a0_2 ^ a0) ^ (a1_8 ^ a1_4 ^ a1) ^ (a2_8 ^ a2) ^ (a3_8 ^ a3_4 ^ a3_2)
             }
         }
     }

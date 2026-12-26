@@ -22,6 +22,9 @@
 #include <stdint.h>
 #include <math.h>
 #include <time.h>    /* v145 */
+#if defined(__AVX2__) || defined(__SSE4_1__) || defined(__SSSE3__) || defined(__SSE2__)
+  #include <immintrin.h>
+#endif
 
 /* Event-queue push/lookup (runtime/syscalls/sys_event.c). Forward-declared
  * rather than including sys_event.h to avoid pulling PPU context/syscall
@@ -148,6 +151,7 @@ typedef struct {
     u64  key;
 } AudioNotifySlot;
 static AudioNotifySlot s_notify_queues[CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES];
+static int             s_notify_count = 0;
 
 /* Timestamp anchor for cellAudioGetPortTimestamp (microseconds, set at init) */
 static u64            s_audio_start_us = 0;
@@ -164,8 +168,17 @@ static int           s_mix_thread_live = 0;
 #endif
 static mutex_t       s_audio_mutex;
 
+/* Portable 64-byte alignment for Zen 2 cache-line alignment. */
+#if defined(_MSC_VER)
+  #define AUDIO_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+  #define AUDIO_ALIGN64 __attribute__((aligned(64)))
+#else
+  #define AUDIO_ALIGN64
+#endif
+
 /* Output mix buffer (stereo, one block worth) */
-static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+static AUDIO_ALIGN64 float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
 
 /* ---------------------------------------------------------------------------
  * Host audio output backend
@@ -210,36 +223,47 @@ static void audio_backend_shutdown(void)
     }
 }
 
+static int audio_backend_query(int* out_room, int* out_queued)
+{
+    if (!s_sdl_audio_dev) {
+        if (out_room)   *out_room   = -1;
+        if (out_queued) *out_queued = -1;
+        return -1;
+    }
+    int q = (int)(SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)));
+    if (out_queued) *out_queued = q;
+    if (out_room)   *out_room   = q < CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+    return 0;
+}
+
+static u32 audio_backend_submit_direct(const float* stereo_samples, u32 num_samples, int avail_frames)
+{
+    (void)avail_frames;
+    if (!s_sdl_audio_dev || num_samples == 0) return 0;
+    if (SDL_QueueAudio(s_sdl_audio_dev, stereo_samples,
+                       num_samples * 2 * sizeof(float)) != 0)
+        return 0;
+    return num_samples;
+}
+
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
 {
-    if (s_sdl_audio_dev) {
-        SDL_QueueAudio(s_sdl_audio_dev, stereo_samples,
-                       num_samples * 2 * sizeof(float));
-    }
+    (void)audio_backend_submit_direct(stereo_samples, num_samples, (int)num_samples);
 }
 
 /* SDL queues without bound: keep about four blocks ahead of the device. */
-static int audio_backend_room(void)
-{
-    if (!s_sdl_audio_dev) return -1;
-    return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
-           CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
-}
-
-static void audio_backend_wait(void) { SDL_Delay(1); }
-
 static u32 audio_backend_queued_samples(void)
 {
-    if (s_sdl_audio_dev) {
-        return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float));
-    }
-    return 0;
+    int q = -1;
+    (void)audio_backend_query(NULL, &q);
+    return q > 0 ? (u32)q : 0u;
 }
 
 static int audio_backend_queued(void)
 {
-    if (!s_sdl_audio_dev) return -1;
-    return (int)(SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)));
+    int q = -1;
+    (void)audio_backend_query(NULL, &q);
+    return q;
 }
 
 #endif /* AUDIO_BACKEND_SDL2 */
@@ -470,39 +494,40 @@ static void wasapi_maybe_recover(void)
     }
 }
 
-static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+static u32 audio_backend_submit_direct(const float* stereo_samples, u32 num_samples, int avail_frames)
 {
-    if (!s_wasapi_render || !s_wasapi_client) return;
+    if (!s_wasapi_render || !s_wasapi_client || avail_frames <= 0 || num_samples == 0) return 0;
 
-    UINT32 padding = 0;
-    HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
-    if (FAILED(hr)) { wasapi_note_hr(hr); return; }
-
-    UINT32 available = s_wasapi_buf_frames - padding;
+    UINT32 available = (UINT32)avail_frames;
     if (num_samples > available) {
         g_audio_dropped += num_samples - available;
         num_samples = available;
     }
-    if (num_samples == 0) return;
+    if (num_samples == 0) return 0;
 
     BYTE* buf = NULL;
-    hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, num_samples, &buf);
+    HRESULT hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, num_samples, &buf);
     if (SUCCEEDED(hr) && buf) {
         /* v219 AUDIO_MUTE=1 (unattended bench): same copy + timing, device told the buffer is silent. */
         static int s_mute = -1; if (s_mute < 0) { const char* e = getenv("AUDIO_MUTE"); s_mute = (e && *e == '1') ? 1 : 0; }
         memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
         hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples, s_mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
-        if (FAILED(hr)) wasapi_note_hr(hr);
+        if (FAILED(hr)) { wasapi_note_hr(hr); return 0; }
+        return num_samples;
     } else if (FAILED(hr)) {
         wasapi_note_hr(hr);
     }
+    return 0;
 }
 
-/* Frames the device can take right now; -1 with no device open. */
-static int audio_backend_room(void)
+static int audio_backend_query(int* out_room, int* out_queued)
 {
     wasapi_maybe_recover();
-    if (!s_wasapi_client) return -1;
+    if (!s_wasapi_client) {
+        if (out_room)   *out_room   = -1;
+        if (out_queued) *out_queued = -1;
+        return -1;
+    }
     UINT32 padding = 0;
     const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
     if (FAILED(hr)) {
@@ -512,9 +537,28 @@ static int audio_backend_room(void)
         wasapi_note_hr(hr);
         static int _n = 0; if ((_n < 4 && _n++ < 4))
             fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+        if (out_room)   *out_room   = -1;
+        if (out_queued) *out_queued = -1;
         return -1;
     }
-    return (int)(s_wasapi_buf_frames - padding);
+    if (out_queued) *out_queued = (int)padding;
+    if (out_room)   *out_room   = padding < s_wasapi_buf_frames ? (int)(s_wasapi_buf_frames - padding) : 0;
+    return 0;
+}
+
+static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+{
+    int room = -1;
+    if (audio_backend_query(&room, NULL) < 0 || room <= 0) return;
+    (void)audio_backend_submit_direct(stereo_samples, num_samples, room);
+}
+
+/* Frames the device can take right now; -1 with no device open. */
+static int audio_backend_room(void)
+{
+    int room = -1;
+    (void)audio_backend_query(&room, NULL);
+    return room;
 }
 
 /* Block until the device has consumed some of its buffer. */
@@ -527,11 +571,9 @@ static void audio_backend_wait(void)
 /* Frames queued in the device and not yet played; -1 with no device. */
 static int audio_backend_queued(void)
 {
-    if (!s_wasapi_client) return -1;
-    UINT32 padding = 0;
-    const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
-    if (FAILED(hr)) { wasapi_note_hr(hr); return -1; }
-    return (int)padding;
+    int q = -1;
+    (void)audio_backend_query(NULL, &q);
+    return q;
 }
 
 
@@ -549,10 +591,423 @@ static inline float ld_be_f32(const float* p)
 {
     u32 v;
     memcpy(&v, p, 4);
+#if defined(__GNUC__) || defined(__clang__)
+    v = __builtin_bswap32(v);
+#else
     v = (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
+#endif
     float f;
     memcpy(&f, &v, 4);
     return f;
+}
+
+/* Portable cross-vendor SIMD helpers (AVX2 / SSE4.1 / scalar).
+ * Keep exact IEEE-754 operation order (matching -ffp-contract=off). */
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+  #define AUDIO_BE_NEG_ZERO_U32 0x80000000u
+#else
+  #define AUDIO_BE_NEG_ZERO_U32 0x00000080u
+#endif
+
+static void audio_mix_port_be_f32_fast(const float* src, u32 nch, float level,
+                                       float* dst, u32 nsamples)
+{
+#if defined(__AVX2__)
+    if (nch == 8 && (nsamples & 3u) == 0) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const __m256 v_c   = _mm256_set1_ps(0.707f);
+        const __m256 v_hf  = _mm256_set1_ps(0.5f);
+        const __m256 v_sd  = _mm256_set1_ps(0.3f);
+        for (u32 s = 0; s < nsamples; s += 4) {
+            const float* p = src + s * 8u;
+            __m256 f0 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(p +  0)), shuf)), v_lvl);
+            __m256 f1 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(p +  8)), shuf)), v_lvl);
+            __m256 f2 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(p + 16)), shuf)), v_lvl);
+            __m256 f3 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(p + 24)), shuf)), v_lvl);
+            /* Group (frame0, frame2) and (frame1, frame3) so unpack_pd yields [0,1,2,3]. */
+            __m256 lo02 = _mm256_permute2f128_ps(f0, f2, 0x20);
+            __m256 hi02 = _mm256_permute2f128_ps(f0, f2, 0x31);
+            __m256 lo13 = _mm256_permute2f128_ps(f1, f3, 0x20);
+            __m256 hi13 = _mm256_permute2f128_ps(f1, f3, 0x31);
+            __m256 lr   = _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(lo02), _mm256_castps_pd(lo13)));
+            __m256 cc   = _mm256_mul_ps(_mm256_shuffle_ps(lo02, lo13, _MM_SHUFFLE(2,2,2,2)), v_c);
+            __m256 lfe  = _mm256_mul_ps(_mm256_shuffle_ps(lo02, lo13, _MM_SHUFFLE(3,3,3,3)), v_hf);
+            __m256 rl   = _mm256_mul_ps(_mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(hi02), _mm256_castps_pd(hi13))), v_hf);
+            __m256 sl   = _mm256_mul_ps(_mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(hi02), _mm256_castps_pd(hi13))), v_sd);
+            __m256 sum  = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(cc, lfe), rl), sl);
+            _mm256_storeu_ps(dst + s * 2u, _mm256_add_ps(lr, sum));
+        }
+        return;
+    }
+    if (nch == 2 && (nsamples & 3u) == 0) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const u32 nfloats = nsamples * 2u;
+        for (u32 i = 0; i < nfloats; i += 8) {
+            __m256 v = _mm256_castsi256_ps(_mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i)), shuf));
+            _mm256_storeu_ps(dst + i, _mm256_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+#elif defined(__SSSE3__)
+    if (nch == 8 && (nsamples & 1u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        const __m128 v_c   = _mm_set1_ps(0.707f);
+        const __m128 v_hf  = _mm_set1_ps(0.5f);
+        const __m128 v_sd  = _mm_set1_ps(0.3f);
+        for (u32 s = 0; s < nsamples; s += 2) {
+            const float* p = src + s * 8u;
+            __m128 lo0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p +  0)), shuf)), v_lvl);
+            __m128 hi0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p +  4)), shuf)), v_lvl);
+            __m128 lo1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p +  8)), shuf)), v_lvl);
+            __m128 hi1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 12)), shuf)), v_lvl);
+            __m128 lr  = _mm_movelh_ps(lo0, lo1);
+            __m128 cc  = _mm_mul_ps(_mm_shuffle_ps(lo0, lo1, _MM_SHUFFLE(2,2,2,2)), v_c);
+            __m128 lfe = _mm_mul_ps(_mm_shuffle_ps(lo0, lo1, _MM_SHUFFLE(3,3,3,3)), v_hf);
+            __m128 rl  = _mm_mul_ps(_mm_movelh_ps(hi0, hi1), v_hf);
+            __m128 sl  = _mm_mul_ps(_mm_movehl_ps(hi1, hi0), v_sd);
+            __m128 sum = _mm_add_ps(_mm_add_ps(_mm_add_ps(cc, lfe), rl), sl);
+            _mm_storeu_ps(dst + s * 2u, _mm_add_ps(lr, sum));
+        }
+        return;
+    }
+    if (nch == 2 && (nsamples & 1u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        const u32 nfloats = nsamples * 2u;
+        for (u32 i = 0; i < nfloats; i += 4) {
+            __m128 v = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + i)), shuf));
+            _mm_storeu_ps(dst + i, _mm_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+#endif
+#if defined(__SSSE3__)
+    if (nch == 1 && (nsamples & 3u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        for (u32 s = 0; s < nsamples; s += 4) {
+            __m128 v = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + s)), shuf)), v_lvl);
+            _mm_storeu_ps(dst + s * 2u + 0, _mm_unpacklo_ps(v, v));
+            _mm_storeu_ps(dst + s * 2u + 4, _mm_unpackhi_ps(v, v));
+        }
+        return;
+    }
+#endif
+    for (u32 s = 0; s < nsamples; s++) {
+        float left, right;
+        if (nch >= 2) {
+            left  = ld_be_f32(&src[s * nch + 0]) * level;
+            right = ld_be_f32(&src[s * nch + 1]) * level;
+        } else {
+            /* Mono: duplicate to both channels */
+            left = right = ld_be_f32(&src[s]) * level;
+        }
+
+        /* If 7.1, mix center and other channels into stereo */
+        if (nch == 8) {
+            float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
+            float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
+            float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
+            float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
+            float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
+            float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
+            left  += center + lfe + rl + sl;
+            right += center + lfe + rr + sr;
+        }
+
+        dst[s * 2 + 0] = left;
+        dst[s * 2 + 1] = right;
+    }
+}
+
+/* Fused single-pass BE->LE stereo downmix + ring-buffer clear (cuts L1d traffic in half). */
+static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
+                                            float* dst, u32 nsamples, u32 fill_u32)
+{
+#if defined(__AVX2__)
+    if (nch == 8 && (nsamples & 3u) == 0) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256i v_fill = _mm256_set1_epi32((int)fill_u32);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const __m256 v_c   = _mm256_set1_ps(0.707f);
+        const __m256 v_hf  = _mm256_set1_ps(0.5f);
+        const __m256 v_sd  = _mm256_set1_ps(0.3f);
+        for (u32 s = 0; s < nsamples; s += 4) {
+            float* p = src + s * 8u;
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(p +  0));
+            const __m256i r1 = _mm256_loadu_si256((const __m256i*)(p +  8));
+            const __m256i r2 = _mm256_loadu_si256((const __m256i*)(p + 16));
+            const __m256i r3 = _mm256_loadu_si256((const __m256i*)(p + 24));
+            _mm256_storeu_si256((__m256i*)(p +  0), v_fill);
+            _mm256_storeu_si256((__m256i*)(p +  8), v_fill);
+            _mm256_storeu_si256((__m256i*)(p + 16), v_fill);
+            _mm256_storeu_si256((__m256i*)(p + 24), v_fill);
+            __m256 f0 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r0, shuf)), v_lvl);
+            __m256 f1 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r1, shuf)), v_lvl);
+            __m256 f2 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r2, shuf)), v_lvl);
+            __m256 f3 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r3, shuf)), v_lvl);
+            __m256 lo02 = _mm256_permute2f128_ps(f0, f2, 0x20);
+            __m256 hi02 = _mm256_permute2f128_ps(f0, f2, 0x31);
+            __m256 lo13 = _mm256_permute2f128_ps(f1, f3, 0x20);
+            __m256 hi13 = _mm256_permute2f128_ps(f1, f3, 0x31);
+            __m256 lr   = _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(lo02), _mm256_castps_pd(lo13)));
+            __m256 cc   = _mm256_mul_ps(_mm256_shuffle_ps(lo02, lo13, _MM_SHUFFLE(2,2,2,2)), v_c);
+            __m256 lfe  = _mm256_mul_ps(_mm256_shuffle_ps(lo02, lo13, _MM_SHUFFLE(3,3,3,3)), v_hf);
+            __m256 rl   = _mm256_mul_ps(_mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(hi02), _mm256_castps_pd(hi13))), v_hf);
+            __m256 sl   = _mm256_mul_ps(_mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(hi02), _mm256_castps_pd(hi13))), v_sd);
+            __m256 sum  = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(cc, lfe), rl), sl);
+            _mm256_storeu_ps(dst + s * 2u, _mm256_add_ps(lr, sum));
+        }
+        return;
+    }
+    if (nch == 2 && (nsamples & 3u) == 0) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256i v_fill = _mm256_set1_epi32((int)fill_u32);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const u32 nfloats = nsamples * 2u;
+        for (u32 i = 0; i < nfloats; i += 8) {
+            const __m256i r = _mm256_loadu_si256((const __m256i*)(src + i));
+            _mm256_storeu_si256((__m256i*)(src + i), v_fill);
+            __m256 v = _mm256_castsi256_ps(_mm256_shuffle_epi8(r, shuf));
+            _mm256_storeu_ps(dst + i, _mm256_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+#elif defined(__SSSE3__)
+    if (nch == 8 && (nsamples & 1u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        const __m128 v_c   = _mm_set1_ps(0.707f);
+        const __m128 v_hf  = _mm_set1_ps(0.5f);
+        const __m128 v_sd  = _mm_set1_ps(0.3f);
+        for (u32 s = 0; s < nsamples; s += 2) {
+            float* p = src + s * 8u;
+            const __m128i r0 = _mm_loadu_si128((const __m128i*)(p +  0));
+            const __m128i r1 = _mm_loadu_si128((const __m128i*)(p +  4));
+            const __m128i r2 = _mm_loadu_si128((const __m128i*)(p +  8));
+            const __m128i r3 = _mm_loadu_si128((const __m128i*)(p + 12));
+            _mm_storeu_si128((__m128i*)(p +  0), v_fill);
+            _mm_storeu_si128((__m128i*)(p +  4), v_fill);
+            _mm_storeu_si128((__m128i*)(p +  8), v_fill);
+            _mm_storeu_si128((__m128i*)(p + 12), v_fill);
+            __m128 lo0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r0, shuf)), v_lvl);
+            __m128 hi0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r1, shuf)), v_lvl);
+            __m128 lo1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r2, shuf)), v_lvl);
+            __m128 hi1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r3, shuf)), v_lvl);
+            __m128 lr  = _mm_movelh_ps(lo0, lo1);
+            __m128 cc  = _mm_mul_ps(_mm_shuffle_ps(lo0, lo1, _MM_SHUFFLE(2,2,2,2)), v_c);
+            __m128 lfe = _mm_mul_ps(_mm_shuffle_ps(lo0, lo1, _MM_SHUFFLE(3,3,3,3)), v_hf);
+            __m128 rl  = _mm_mul_ps(_mm_movelh_ps(hi0, hi1), v_hf);
+            __m128 sl  = _mm_mul_ps(_mm_movehl_ps(hi1, hi0), v_sd);
+            __m128 sum = _mm_add_ps(_mm_add_ps(_mm_add_ps(cc, lfe), rl), sl);
+            _mm_storeu_ps(dst + s * 2u, _mm_add_ps(lr, sum));
+        }
+        return;
+    }
+    if (nch == 2 && (nsamples & 1u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        const u32 nfloats = nsamples * 2u;
+        for (u32 i = 0; i < nfloats; i += 4) {
+            const __m128i r = _mm_loadu_si128((const __m128i*)(src + i));
+            _mm_storeu_si128((__m128i*)(src + i), v_fill);
+            __m128 v = _mm_castsi128_ps(_mm_shuffle_epi8(r, shuf));
+            _mm_storeu_ps(dst + i, _mm_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+#endif
+    audio_mix_port_be_f32_fast(src, nch, level, dst, nsamples);
+    u32* w = (u32*)src;
+    const u32 nfloats = nsamples * nch;
+    if (fill_u32 == 0u) memset(src, 0, nfloats * sizeof(float));
+    else for (u32 i = 0; i < nfloats; i++) w[i] = fill_u32;
+}
+
+static void audio_accumulate_f32_fast(float* acc, const float* src, u32 count)
+{
+    u32 i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= count; i += 8) {
+        __m256 a = _mm256_loadu_ps(acc + i);
+        __m256 b = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(acc + i, _mm256_add_ps(a, b));
+    }
+#elif defined(__SSE2__)
+    for (; i + 4 <= count; i += 4) {
+        __m128 a = _mm_loadu_ps(acc + i);
+        __m128 b = _mm_loadu_ps(src + i);
+        _mm_storeu_ps(acc + i, _mm_add_ps(a, b));
+    }
+#endif
+    for (; i < count; i++) acc[i] += src[i];
+}
+
+static void audio_clamp_f32_fast(float* buf, u32 count)
+{
+    u32 i = 0;
+#if defined(__AVX2__)
+    const __m256 v_hi = _mm256_set1_ps(1.0f);
+    const __m256 v_lo = _mm256_set1_ps(-1.0f);
+    for (; i + 8 <= count; i += 8) {
+        __m256 v = _mm256_loadu_ps(buf + i);
+        /* Operand order (limit, v) preserves NaN and -0.0 identically to scalar if-checks. */
+        v = _mm256_min_ps(v_hi, v);
+        v = _mm256_max_ps(v_lo, v);
+        _mm256_storeu_ps(buf + i, v);
+    }
+#elif defined(__SSE2__)
+    const __m128 v_hi = _mm_set1_ps(1.0f);
+    const __m128 v_lo = _mm_set1_ps(-1.0f);
+    for (; i + 4 <= count; i += 4) {
+        __m128 v = _mm_loadu_ps(buf + i);
+        v = _mm_min_ps(v_hi, v);
+        v = _mm_max_ps(v_lo, v);
+        _mm_storeu_ps(buf + i, v);
+    }
+#endif
+    for (; i < count; i++) {
+        if (buf[i] > 1.0f) buf[i] = 1.0f;
+        if (buf[i] < -1.0f) buf[i] = -1.0f;
+    }
+}
+
+static inline void audio_dot_energy_f32_d(const float* a, const float* b, u32 n,
+                                          double* out_dot, double* out_eb)
+{
+    u32 i = 0;
+#if defined(__AVX2__)
+    __m256d vc = _mm256_setzero_pd();
+    __m256d ve = _mm256_setzero_pd();
+    for (; i + 8 <= n; i += 8) {
+        __m256 fa = _mm256_loadu_ps(a + i);
+        __m256 fb = _mm256_loadu_ps(b + i);
+        __m256d da0 = _mm256_cvtps_pd(_mm256_castps256_ps128(fa));
+        __m256d db0 = _mm256_cvtps_pd(_mm256_castps256_ps128(fb));
+        __m256d da1 = _mm256_cvtps_pd(_mm256_extractf128_ps(fa, 1));
+        __m256d db1 = _mm256_cvtps_pd(_mm256_extractf128_ps(fb, 1));
+        vc = _mm256_add_pd(vc, _mm256_mul_pd(da0, db0));
+        ve = _mm256_add_pd(ve, _mm256_mul_pd(db0, db0));
+        vc = _mm256_add_pd(vc, _mm256_mul_pd(da1, db1));
+        ve = _mm256_add_pd(ve, _mm256_mul_pd(db1, db1));
+    }
+    __m128d c128 = _mm_add_pd(_mm256_castpd256_pd128(vc), _mm256_extractf128_pd(vc, 1));
+    __m128d e128 = _mm_add_pd(_mm256_castpd256_pd128(ve), _mm256_extractf128_pd(ve, 1));
+    c128 = _mm_add_sd(c128, _mm_unpackhi_pd(c128, c128));
+    e128 = _mm_add_sd(e128, _mm_unpackhi_pd(e128, e128));
+    double c = _mm_cvtsd_f64(c128);
+    double e = _mm_cvtsd_f64(e128);
+#elif defined(__SSE2__)
+    __m128d vc0 = _mm_setzero_pd(), vc1 = _mm_setzero_pd();
+    __m128d ve0 = _mm_setzero_pd(), ve1 = _mm_setzero_pd();
+    for (; i + 4 <= n; i += 4) {
+        __m128 fa = _mm_loadu_ps(a + i);
+        __m128 fb = _mm_loadu_ps(b + i);
+        __m128d da0 = _mm_cvtps_pd(fa);
+        __m128d db0 = _mm_cvtps_pd(fb);
+        __m128d da1 = _mm_cvtps_pd(_mm_movehl_ps(fa, fa));
+        __m128d db1 = _mm_cvtps_pd(_mm_movehl_ps(fb, fb));
+        vc0 = _mm_add_pd(vc0, _mm_mul_pd(da0, db0));
+        ve0 = _mm_add_pd(ve0, _mm_mul_pd(db0, db0));
+        vc1 = _mm_add_pd(vc1, _mm_mul_pd(da1, db1));
+        ve1 = _mm_add_pd(ve1, _mm_mul_pd(db1, db1));
+    }
+    vc0 = _mm_add_pd(vc0, vc1);
+    ve0 = _mm_add_pd(ve0, ve1);
+    vc0 = _mm_add_sd(vc0, _mm_unpackhi_pd(vc0, vc0));
+    ve0 = _mm_add_sd(ve0, _mm_unpackhi_pd(ve0, ve0));
+    double c = _mm_cvtsd_f64(vc0);
+    double e = _mm_cvtsd_f64(ve0);
+#else
+    double c = 0.0, e = 0.0;
+#endif
+    for (; i < n; i++) {
+        c += (double)a[i] * (double)b[i];
+        e += (double)b[i] * (double)b[i];
+    }
+    *out_dot = c;
+    *out_eb  = e;
+}
+
+static inline void audio_dot_energy_stride2_stereo_d(const float* a, const float* b, int n_pairs,
+                                                     double* out_dot, double* out_eb)
+{
+    int i = 0;
+#if defined(__AVX2__)
+    __m256d vc = _mm256_setzero_pd();
+    __m256d ve = _mm256_setzero_pd();
+    for (; i + 2 <= n_pairs; i += 2) {
+        const __m128 fa = _mm_castpd_ps(_mm_unpacklo_pd(
+            _mm_load_sd((const double*)(const void*)(a + i * 4)),
+            _mm_load_sd((const double*)(const void*)(a + i * 4 + 4))));
+        const __m128 fb = _mm_castpd_ps(_mm_unpacklo_pd(
+            _mm_load_sd((const double*)(const void*)(b + i * 4)),
+            _mm_load_sd((const double*)(const void*)(b + i * 4 + 4))));
+        __m256d da = _mm256_cvtps_pd(fa);
+        __m256d db = _mm256_cvtps_pd(fb);
+        vc = _mm256_add_pd(vc, _mm256_mul_pd(da, db));
+        ve = _mm256_add_pd(ve, _mm256_mul_pd(db, db));
+    }
+    __m128d c128 = _mm_add_pd(_mm256_castpd256_pd128(vc), _mm256_extractf128_pd(vc, 1));
+    __m128d e128 = _mm_add_pd(_mm256_castpd256_pd128(ve), _mm256_extractf128_pd(ve, 1));
+    c128 = _mm_add_sd(c128, _mm_unpackhi_pd(c128, c128));
+    e128 = _mm_add_sd(e128, _mm_unpackhi_pd(e128, e128));
+    double c = _mm_cvtsd_f64(c128);
+    double e = _mm_cvtsd_f64(e128);
+#elif defined(__SSE2__)
+    __m128d vc = _mm_setzero_pd();
+    __m128d ve = _mm_setzero_pd();
+    for (; i < n_pairs; i++) {
+        __m128d da = _mm_cvtps_pd(_mm_castpd_ps(_mm_load_sd((const double*)(const void*)(a + i * 4))));
+        __m128d db = _mm_cvtps_pd(_mm_castpd_ps(_mm_load_sd((const double*)(const void*)(b + i * 4))));
+        vc = _mm_add_pd(vc, _mm_mul_pd(da, db));
+        ve = _mm_add_pd(ve, _mm_mul_pd(db, db));
+    }
+    vc = _mm_add_sd(vc, _mm_unpackhi_pd(vc, vc));
+    ve = _mm_add_sd(ve, _mm_unpackhi_pd(ve, ve));
+    double c = _mm_cvtsd_f64(vc);
+    double e = _mm_cvtsd_f64(ve);
+#else
+    double c = 0.0, e = 0.0;
+#endif
+    for (; i < n_pairs; i++) {
+        c += (double)a[i * 4] * (double)b[i * 4] + (double)a[i * 4 + 1] * (double)b[i * 4 + 1];
+        e += (double)b[i * 4] * (double)b[i * 4] + (double)b[i * 4 + 1] * (double)b[i * 4 + 1];
+    }
+    *out_dot = c;
+    *out_eb  = e;
+}
+
+static inline int audio_nc_is_better(double c, double e, double et, float bestc, float* out_nc)
+{
+    if (e <= 1e-12) {
+        if (0.0f > bestc) { *out_nc = 0.0f; return 1; }
+        return 0;
+    }
+    const double b = (double)bestc;
+    if (b > 0.0) {
+        if (c <= 0.0) return 0;
+        const double bm = b > 1e-6 ? b - 1e-6 : 0.0;
+        if (c * c < bm * bm * (e * et)) return 0;
+    } else if (b == 0.0 && c < 0.0) {
+        return 0;
+    }
+    const float nc = (float)(c / sqrt(e * et));
+    if (nc > bestc) { *out_nc = nc; return 1; }
+    return 0;
 }
 
 /* v60 elastic consumption: a port that was playing (non-zero blocks recently) whose
@@ -581,12 +1036,23 @@ static unsigned long long s_n_late_waits, s_n_late_gaps, s_late_wait_us;
  *   1 v145 time-reversed fade + 64-frame fade-in.
  * AUDIO_PLC=0 still turns concealment off entirely. */
 #define PLC_HB 4
-static float s_plc_hist[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2 * PLC_HB];
+static AUDIO_ALIGN64 float s_plc_hist[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2 * PLC_HB];
 static u32 s_plc_L[CELL_AUDIO_PORT_MAX], s_plc_pos[CELL_AUDIO_PORT_MAX];
 static float s_plc_dc[CELL_AUDIO_PORT_MAX][2];
-static float s_plc_tmp[CELL_AUDIO_BLOCK_SAMPLES * 2];
+static AUDIO_ALIGN64 float s_port_tmp[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2];
 static int s_plc_run[CELL_AUDIO_PORT_MAX], s_plc_have[CELL_AUDIO_PORT_MAX];
 static unsigned long long s_n_plc_conceal, s_n_plc_fadein;
+static float s_plc3_xf_lut[128];
+static int   s_plc3_xf_init = 0;
+static inline const float* audio_plc3_xf_lut(void)
+{
+    if (__builtin_expect(!s_plc3_xf_init, 0)) {
+        for (u32 s = 0; s < 128; s++)
+            s_plc3_xf_lut[s] = 0.5f - 0.5f * (float)cos(3.14159265358979 * ((double)s + 0.5) / 128.0);
+        s_plc3_xf_init = 1;
+    }
+    return s_plc3_xf_lut;
+}
 static int audio_plc_on(void)
 {
     static int on = -1;
@@ -626,11 +1092,70 @@ static inline u32 audio_cons_block(const AudioPortSlot* port, u32 nblock)
     return (u32)((port->read_index + nblock - lag) % nblock);
 }
 
-static int audio_block_empty(const float* src, u32 nfloats)
+/* Single-pass SIMD classification: returns 1 if all floats are +0.0 or -0.0
+ * (the BE sentinel 0x80u), and sets *out_unwritten = 1 iff all words equal
+ * AUDIO_BE_NEG_ZERO_U32. Early-outs on the first nonzero sample. */
+static int audio_block_classify(const float* src, u32 nfloats, int* out_unwritten)
 {
     const u32* w = (const u32*)src;
-    for (u32 i = 0; i < nfloats; i++) if (w[i] & ~0x80u) return 0;   /* v145: -0.0 (the sentinel) is silence too */
+    u32 i = 0;
+    u32 not_sent = 0;
+#if defined(__AVX2__)
+    const __m256i v_sent     = _mm256_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    const __m256i v_nz_mask  = _mm256_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
+    __m256i v_diff = _mm256_setzero_si256();
+    for (; i + 8 <= nfloats; i += 8) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(w + i));
+        if (!_mm256_testz_si256(v, v_nz_mask)) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        v_diff = _mm256_or_si256(v_diff, _mm256_xor_si256(v, v_sent));
+    }
+    if (out_unwritten) not_sent = (u32)!_mm256_testz_si256(v_diff, v_diff);
+#elif defined(__SSE4_1__)
+    const __m128i v_sent     = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    const __m128i v_nz_mask  = _mm_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
+    __m128i v_diff = _mm_setzero_si128();
+    for (; i + 4 <= nfloats; i += 4) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
+        if (!_mm_testz_si128(v, v_nz_mask)) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        v_diff = _mm_or_si128(v_diff, _mm_xor_si128(v, v_sent));
+    }
+    if (out_unwritten) not_sent = (u32)!_mm_testz_si128(v_diff, v_diff);
+#elif defined(__SSE2__)
+    const __m128i v_sent     = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    const __m128i v_nz_mask  = _mm_set1_epi32((int)~AUDIO_BE_NEG_ZERO_U32);
+    const __m128i v_zero     = _mm_setzero_si128();
+    __m128i v_diff = v_zero;
+    for (; i + 4 <= nfloats; i += 4) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(v, v_nz_mask), v_zero)) != 0xFFFF) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        v_diff = _mm_or_si128(v_diff, _mm_xor_si128(v, v_sent));
+    }
+    if (out_unwritten) not_sent = (u32)(_mm_movemask_epi8(_mm_cmpeq_epi32(v_diff, v_zero)) != 0xFFFF);
+#endif
+    for (; i < nfloats; i++) {
+        const u32 val = w[i];
+        if (val & ~AUDIO_BE_NEG_ZERO_U32) {
+            if (out_unwritten) *out_unwritten = 0;
+            return 0;
+        }
+        not_sent |= (val ^ AUDIO_BE_NEG_ZERO_U32);
+    }
+    if (out_unwritten) *out_unwritten = (not_sent == 0);
     return 1;
+}
+
+static int audio_block_empty(const float* src, u32 nfloats)
+{
+    return audio_block_classify(src, nfloats, NULL);
 }
 
 /* v145 AUDIO_SENTINEL (default 1; 0 = off): consumed blocks are cleared to -0.0f (BE 80 00 00 00) instead of +0.
@@ -658,7 +1183,27 @@ static int audio_stall_max(void)
 static int audio_block_unwritten(const float* src, u32 nfloats)
 {
     const u32* w = (const u32*)src;
-    for (u32 i = 0; i < nfloats; i++) if (w[i] != 0x80u) return 0;
+    u32 i = 0;
+#if defined(__AVX2__)
+    const __m256i v_sent = _mm256_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    for (; i + 8 <= nfloats; i += 8) {
+        __m256i d = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(w + i)), v_sent);
+        if (!_mm256_testz_si256(d, d)) return 0;
+    }
+#elif defined(__SSE4_1__)
+    const __m128i v_sent = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    for (; i + 4 <= nfloats; i += 4) {
+        __m128i d = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(w + i)), v_sent);
+        if (!_mm_testz_si128(d, d)) return 0;
+    }
+#elif defined(__SSE2__)
+    const __m128i v_sent = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+    for (; i + 4 <= nfloats; i += 4) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(w + i));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi32(v, v_sent)) != 0xFFFF) return 0;
+    }
+#endif
+    for (; i < nfloats; i++) if (w[i] != AUDIO_BE_NEG_ZERO_U32) return 0;
     return 1;
 }
 /* "the producer has not delivered this block": exact with the sentinel, else the old all-zero heuristic */
@@ -668,8 +1213,22 @@ static int audio_block_missing(const float* src, u32 nfloats)
 }
 static void audio_block_clear(float* src, u32 nfloats)
 {
-    if (audio_sent_on()) { u32* w = (u32*)src; for (u32 i = 0; i < nfloats; i++) w[i] = 0x80u; }
-    else memset(src, 0, nfloats * sizeof(float));
+    if (audio_sent_on()) {
+        u32* w = (u32*)src;
+        u32 i = 0;
+#if defined(__AVX2__)
+        const __m256i v_sent = _mm256_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+        for (; i + 8 <= nfloats; i += 8)
+            _mm256_storeu_si256((__m256i*)(w + i), v_sent);
+#elif defined(__SSE2__)
+        const __m128i v_sent = _mm_set1_epi32((int)AUDIO_BE_NEG_ZERO_U32);
+        for (; i + 4 <= nfloats; i += 4)
+            _mm_storeu_si128((__m128i*)(w + i), v_sent);
+#endif
+        for (; i < nfloats; i++) w[i] = AUDIO_BE_NEG_ZERO_U32;
+    } else {
+        memset(src, 0, nfloats * sizeof(float));
+    }
 }
 
 static int audio_ports_late(void)
@@ -707,10 +1266,21 @@ static int audio_ports_ready(void)
     return have;
 }
 
-/* Mix one block from all active ports into s_mix_buffer (stereo float) */
+/* Mix one block from all active ports into s_mix_buffer (stereo float).
+ * Snapshot/mix/clear runs under s_audio_mutex; PLC correlation, crossfade,
+ * accumulation, and clamping run unlocked to minimize mutex hold time. */
+typedef struct {
+    u8 active;
+    u8 blk_empty;
+    u8 hole;
+} AudioMixItem;
+
 static void audio_mix_one_block(void)
 {
-    memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+    AudioMixItem items[CELL_AUDIO_PORT_MAX];
+    memset(items, 0, sizeof(items));
+    const int plc_on = audio_plc_on();
+    int sent_on = audio_sent_on();
 
     mutex_lock(&s_audio_mutex);
 
@@ -746,10 +1316,13 @@ static void audio_mix_one_block(void)
         u32 block_idx = audio_cons_block(port, nblock);   /* v138: read_index % nblock unless ABX 0x20 lag */
         u32 block_offset = block_idx * CELL_AUDIO_BLOCK_SAMPLES * nch;
         float* src = port->buffer + block_offset;
-        const int blk_empty = audio_block_empty(src, CELL_AUDIO_BLOCK_SAMPLES * nch);   /* v145 PLC */
-        const int hole = s_port_recent[p] > 0 && audio_block_missing(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
+        const u32 nfloats = CELL_AUDIO_BLOCK_SAMPLES * nch;
+        int is_unwritten = 0;
+        const int blk_empty = audio_block_classify(src, nfloats, sent_on ? &is_unwritten : NULL);   /* v145 PLC */
+        const int missing = sent_on ? is_unwritten : blk_empty;
+        const int hole = s_port_recent[p] > 0 && missing;
         int stall = 0;
-        if (hole && audio_sent_on()) {
+        if (hole && sent_on) {
             if (s_stall_run[p] < audio_stall_max()) { stall = 1; s_stall_run[p]++; s_n_stall++; }
             else {
                 static unsigned long long s_gu_t0; static int s_gu_n;
@@ -759,12 +1332,13 @@ static void audio_mix_one_block(void)
                 fprintf(stderr, "[audio] v145 port %d: producer silent for %d blocks -> advancing\n", p, audio_stall_max());
                 if (++s_gu_n >= 3) {
                     s_sent = 0;
+                    sent_on = 0;
                     for (int q = 0; q < CELL_AUDIO_PORT_MAX; q++) {
                         AudioPortSlot* pq = &s_ports[q];
                         if (!pq->in_use || !pq->buffer) continue;
                         u32* w = (u32*)pq->buffer;
                         const u32 nw = (u32)pq->param.nBlock * CELL_AUDIO_BLOCK_SAMPLES * (u32)pq->param.nChannel;
-                        for (u32 i = 0; i < nw; i++) if (w[i] == 0x80u) w[i] = 0;
+                        for (u32 i = 0; i < nw; i++) if (w[i] == AUDIO_BE_NEG_ZERO_U32) w[i] = 0;
                     }
                     fprintf(stderr, "[audio] v145 sentinel OFF (3 producer give-ups in 5 s)\n");
                 }
@@ -790,34 +1364,54 @@ static void audio_mix_one_block(void)
                         p, (unsigned long long)port->read_index, block_idx, map);
             } } }
 
-        if (!blood_hybrid_audio_mix_port_be_f32(src, nch, level, s_plc_tmp, CELL_AUDIO_BLOCK_SAMPLES)) {
-            for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
-                float left, right;
-                if (nch >= 2) {
-                    left  = ld_be_f32(&src[s * nch + 0]) * level;
-                    right = ld_be_f32(&src[s * nch + 1]) * level;
-                } else {
-                    /* Mono: duplicate to both channels */
-                    left = right = ld_be_f32(&src[s]) * level;
-                }
+        items[p].active    = 1;
+        items[p].blk_empty = (u8)blk_empty;
+        items[p].hole      = (u8)hole;
 
-                /* If 7.1, mix center and other channels into stereo */
-                if (nch == 8) {
-                    float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
-                    float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
-                    float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
-                    float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
-                    float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
-                    float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
-                    left  += center + lfe + rl + sl;
-                    right += center + lfe + rr + sr;
-                }
-
-                s_plc_tmp[s * 2 + 0] = left;    /* v145: per-port block first, PLC below */
-                s_plc_tmp[s * 2 + 1] = right;
+        int cleared = 0;
+        if (!blk_empty) {
+            if (!blood_hybrid_audio_mix_port_be_f32(src, nch, level, s_port_tmp[p], CELL_AUDIO_BLOCK_SAMPLES)) {
+                audio_mix_and_clear_port_be_f32(src, nch, level, s_port_tmp[p],
+                                                CELL_AUDIO_BLOCK_SAMPLES,
+                                                sent_on ? AUDIO_BE_NEG_ZERO_U32 : 0u);
+                cleared = 1;
             }
+        } else if (plc_on && (hole || s_plc_run[p] > 0)) {
+            memset(s_port_tmp[p], 0, sizeof(s_port_tmp[p]));
         }
-        if (audio_plc_on()) {
+
+        /* Firmware clears a ring-buffer block after consuming it. Besides
+         * preventing stale PCM from replaying when a producer stalls, the
+         * cleared block is an observable consumption signal for producers. */
+        if (hole) s_n_late_gaps++;
+        if (stall) continue;   /* v145: keep the block slot and the read index -- the producer is only late */
+        if (!blk_empty) s_port_recent[p] = 64;
+        else if (s_port_recent[p] > 0) s_port_recent[p]--;
+        if (!cleared) audio_block_clear(src, nfloats);
+
+        /* Keep the monotonic counter for tags/timestamps, but publish the
+         * ring slot to the guest. SurMixer multiplies this value by the block
+         * size directly; an unbounded counter walks beyond the audio buffer. */
+        port->read_index++;
+        if (port->read_idx_addr)
+            vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
+    }
+
+    mutex_unlock(&s_audio_mutex);
+
+    memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+    int mixed_any = 0;
+
+    for (int p = 0; p < CELL_AUDIO_PORT_MAX; p++) {
+        if (!items[p].active) continue;
+        const int blk_empty = items[p].blk_empty;
+        const int hole      = items[p].hole;
+        float* port_out     = s_port_tmp[p];
+
+        if (!plc_on && blk_empty) continue;
+        if (plc_on && blk_empty && !hole && s_plc_run[p] == 0) continue;
+
+        if (plc_on) {
             const int mode = audio_plc_mode();
             const u32 NS = CELL_AUDIO_BLOCK_SAMPLES, HN = PLC_HB * NS;
             float* H = s_plc_hist[p];                 /* H[0..HN) frames, H[HN-1] = last frame played */
@@ -828,16 +1422,18 @@ static void audio_mix_one_block(void)
                     const u32 TW = 64, XF = 128;
                     if (k == 0 && s_plc_have[p]) {
                         double et = 0;
-                        for (u32 i = 0; i < TW; i++) { const float* a = &H[(HN - TW + i) * 2]; et += a[0] * a[0] + a[1] * a[1]; }
+                        const float* tpl = &H[(HN - TW) * 2];
+                        audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
                         float bestc = -2.0f; u32 bestL = HN - TW;
-                        for (u32 Lp = NS + XF; Lp + TW <= HN; Lp++) {
-                            double c = 0, e = 0;
-                            for (u32 i = 0; i < TW; i++) {
-                                const float* a = &H[(HN - TW + i) * 2]; const float* b = &H[(HN - TW - Lp + i) * 2];
-                                c += a[0] * b[0] + a[1] * b[1]; e += b[0] * b[0] + b[1] * b[1];
+                        if (et <= 1e-12) {
+                            bestL = NS + XF;
+                        } else {
+                            for (u32 Lp = NS + XF; Lp + TW <= HN; Lp++) {
+                                double c = 0, e = 0;
+                                audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
+                                float nc = 0.0f;
+                                if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
                             }
-                            const float nc = (e > 1e-12 && et > 1e-12) ? (float)(c / sqrt(e * et)) : 0.0f;
-                            if (nc > bestc) { bestc = nc; bestL = Lp; }
                         }
                         s_plc_L[p] = bestL; s_plc_pos[p] = 0;
                         /* residual step at the join (last played frame vs the frame before the copy): removed
@@ -850,12 +1446,12 @@ static void audio_mix_one_block(void)
                         const u32 Lp = s_plc_L[p];
                         for (u32 s = 0; s < NS; s++) {
                             const u32 pos = s_plc_pos[p] + s;
-                            u32 src = HN - Lp + pos; while (src >= HN) src -= Lp;
+                            u32 src_i = HN - Lp + pos; while (src_i >= HN) src_i -= Lp;
                             const float g = plc3_gain((float)k + (float)s / (float)NS);
                             float d0 = 0, d1 = 0;
                             if (pos < 32) { const float w = 1.0f - (float)pos / 32.0f; d0 = s_plc_dc[p][0] * w; d1 = s_plc_dc[p][1] * w; }
-                            s_plc_tmp[s * 2 + 0] = (H[src * 2 + 0] + d0) * g;
-                            s_plc_tmp[s * 2 + 1] = (H[src * 2 + 1] + d1) * g;
+                            port_out[s * 2 + 0] = (H[src_i * 2 + 0] + d0) * g;
+                            port_out[s * 2 + 1] = (H[src_i * 2 + 1] + d1) * g;
                         }
                         s_plc_pos[p] += NS;
                     }
@@ -864,15 +1460,18 @@ static void audio_mix_one_block(void)
                     if (k == 0 && s_plc_have[p]) {
                         const u32 TW = 64;
                         float bestc = -1e30f; u32 bestL = 0;
-                        double et = 0; for (u32 i = 0; i < TW; i++) { const float* a = &H[(HN - TW + i) * 2]; et += a[0] * a[0] + a[1] * a[1]; }
-                        for (u32 Lp = 40; Lp <= 448; Lp++) {
-                            double c = 0, e = 0;
-                            for (u32 i = 0; i < TW; i++) {
-                                const float* a = &H[(HN - TW + i) * 2]; const float* b = &H[(HN - TW - Lp + i) * 2];
-                                c += a[0] * b[0] + a[1] * b[1]; e += b[0] * b[0] + b[1] * b[1];
+                        double et = 0;
+                        const float* tpl = &H[(HN - TW) * 2];
+                        audio_dot_energy_f32_d(tpl, tpl, TW * 2, &et, &et);
+                        if (et <= 1e-12) {
+                            bestL = 40;
+                        } else {
+                            for (u32 Lp = 40; Lp <= 448; Lp++) {
+                                double c = 0, e = 0;
+                                audio_dot_energy_f32_d(tpl, &H[(HN - TW - Lp) * 2], TW * 2, &c, &e);
+                                float nc = 0.0f;
+                                if (audio_nc_is_better(c, e, et, bestc, &nc)) { bestc = nc; bestL = Lp; }
                             }
-                            const float nc = (e > 1e-12 && et > 1e-12) ? (float)(c / sqrt(e * et)) : 0.0f;
-                            if (nc > bestc) { bestc = nc; bestL = Lp; }
                         }
                         if (bestL == 0) bestL = NS;
                         s_plc_L[p] = bestL; s_plc_pos[p] = 0;
@@ -883,9 +1482,9 @@ static void audio_mix_one_block(void)
                         for (u32 s = 0; s < NS; s++) {
                             const float t = (float)k + (float)s / (float)NS;
                             const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                            const u32 src = HN - Lp + (s_plc_pos[p] % Lp);
-                            s_plc_tmp[s * 2 + 0] = H[src * 2 + 0] * g;
-                            s_plc_tmp[s * 2 + 1] = H[src * 2 + 1] * g;
+                            const u32 src_i = HN - Lp + (s_plc_pos[p] % Lp);
+                            port_out[s * 2 + 0] = H[src_i * 2 + 0] * g;
+                            port_out[s * 2 + 1] = H[src_i * 2 + 1] * g;
                             s_plc_pos[p]++;
                         }
                     }
@@ -895,8 +1494,8 @@ static void audio_mix_one_block(void)
                         const float* L = &H[(HN - NS) * 2];
                         for (u32 s = 0; s < NS; s++) {
                             const float g = 1.0f - (float)(s + 1) / (float)NS;
-                            s_plc_tmp[s * 2 + 0] = L[(NS - 1 - s) * 2 + 0] * g;
-                            s_plc_tmp[s * 2 + 1] = L[(NS - 1 - s) * 2 + 1] * g;
+                            port_out[s * 2 + 0] = L[(NS - 1 - s) * 2 + 0] * g;
+                            port_out[s * 2 + 1] = L[(NS - 1 - s) * 2 + 1] * g;
                         }
                         s_n_plc_conceal++;
                     }
@@ -908,16 +1507,17 @@ static void audio_mix_one_block(void)
                     const float t0 = (float)s_plc_run[p];
                     if (mode == 3) {
                         const u32 XF = 128;
+                        const float* lut = audio_plc3_xf_lut();
                         for (u32 s = 0; s < XF; s++) {
-                            const float a = 0.5f - 0.5f * (float)cos(3.14159265358979 * ((double)s + 0.5) / (double)XF);
+                            const float a = lut[s];
                             float c0 = 0, c1 = 0;
                             if (s_plc_have[p] && Lp) {
-                                u32 src = HN - Lp + s_plc_pos[p] + s; while (src >= HN) src -= Lp;
+                                u32 src_i = HN - Lp + s_plc_pos[p] + s; while (src_i >= HN) src_i -= Lp;
                                 const float g = plc3_gain(t0 + (float)s / (float)NS);
-                                c0 = H[src * 2 + 0] * g; c1 = H[src * 2 + 1] * g;
+                                c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
                             }
-                            s_plc_tmp[s * 2 + 0] = s_plc_tmp[s * 2 + 0] * a + c0 * (1.0f - a);
-                            s_plc_tmp[s * 2 + 1] = s_plc_tmp[s * 2 + 1] * a + c1 * (1.0f - a);
+                            port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
+                            port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
                         }
                     } else if (mode == 2) {
                         const u32 XF = 96;
@@ -927,55 +1527,37 @@ static void audio_mix_one_block(void)
                             if (s_plc_have[p] && Lp) {
                                 const float t = t0 + (float)s / (float)NS;
                                 const float g = t < 2.0f ? 1.0f : (t >= 6.0f ? 0.0f : 1.0f - (t - 2.0f) / 4.0f);
-                                const u32 src = HN - Lp + ((s_plc_pos[p] + s) % Lp);
-                                c0 = H[src * 2 + 0] * g; c1 = H[src * 2 + 1] * g;
+                                const u32 src_i = HN - Lp + ((s_plc_pos[p] + s) % Lp);
+                                c0 = H[src_i * 2 + 0] * g; c1 = H[src_i * 2 + 1] * g;
                             }
-                            s_plc_tmp[s * 2 + 0] = s_plc_tmp[s * 2 + 0] * a + c0 * (1.0f - a);
-                            s_plc_tmp[s * 2 + 1] = s_plc_tmp[s * 2 + 1] * a + c1 * (1.0f - a);
+                            port_out[s * 2 + 0] = port_out[s * 2 + 0] * a + c0 * (1.0f - a);
+                            port_out[s * 2 + 1] = port_out[s * 2 + 1] * a + c1 * (1.0f - a);
                         }
                     } else {
                         for (u32 s = 0; s < 64; s++) {
                             const float g = (float)(s + 1) / 64.0f;
-                            s_plc_tmp[s * 2 + 0] *= g; s_plc_tmp[s * 2 + 1] *= g;
+                            port_out[s * 2 + 0] *= g; port_out[s * 2 + 1] *= g;
                         }
                     }
                     s_n_plc_fadein++;
                 }
                 s_plc_run[p] = 0;
                 memmove(H, H + NS * 2, (HN - NS) * 2 * sizeof(float));   /* history: last PLC_HB delivered blocks */
-                memcpy(H + (HN - NS) * 2, s_plc_tmp, NS * 2 * sizeof(float));
+                memcpy(H + (HN - NS) * 2, port_out, NS * 2 * sizeof(float));
                 s_plc_have[p] = 1;
             }
         }
-        if (!blood_hybrid_audio_accumulate_f32x4(s_mix_buffer, s_plc_tmp, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
-            for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES * 2; s++) s_mix_buffer[s] += s_plc_tmp[s];
+        if (!blood_hybrid_audio_accumulate_f32x4(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
+            audio_accumulate_f32_fast(s_mix_buffer, port_out, CELL_AUDIO_BLOCK_SAMPLES * 2);
         }
-
-        /* Firmware clears a ring-buffer block after consuming it. Besides
-         * preventing stale PCM from replaying when a producer stalls, the
-         * cleared block is an observable consumption signal for producers. */
-        if (hole) s_n_late_gaps++;
-        if (stall) continue;   /* v145: keep the block slot and the read index -- the producer is only late */
-        if (!blk_empty) s_port_recent[p] = 64;
-        else if (s_port_recent[p] > 0) s_port_recent[p]--;
-        audio_block_clear(src, CELL_AUDIO_BLOCK_SAMPLES * nch);
-
-        /* Keep the monotonic counter for tags/timestamps, but publish the
-         * ring slot to the guest. SurMixer multiplies this value by the block
-         * size directly; an unbounded counter walks beyond the audio buffer. */
-        port->read_index++;
-        if (port->read_idx_addr)
-            vm_write64((u32)port->read_idx_addr, port->read_index % nblock);
+        mixed_any = 1;
     }
 
-    mutex_unlock(&s_audio_mutex);
+    if (!mixed_any) return;
 
     /* Clip to [-1.0, 1.0] via Native Blood SIMD when enabled */
     if (!blood_hybrid_audio_clamp_f32x4(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES * 2)) {
-        for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
-            if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
-            if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
-        }
+        audio_clamp_f32_fast(s_mix_buffer, CELL_AUDIO_BLOCK_SAMPLES * 2);
     }
 }
 
@@ -985,22 +1567,28 @@ static void audio_mix_one_block(void)
 
 int cellAudio_is_notify_key(uint64_t key)
 {
-    if (!key) return 0;
+    if (!key || __atomic_load_n(&s_notify_count, __ATOMIC_ACQUIRE) == 0) return 0;
     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++)
-        if (s_notify_queues[i].in_use && (uint64_t)s_notify_queues[i].key == key) return 1;
+        if (__atomic_load_n(&s_notify_queues[i].in_use, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&s_notify_queues[i].key, __ATOMIC_RELAXED) == key)
+            return 1;
     return 0;
 }
 static void audio_notify_event_queues(void)
 {
+    int remaining = __atomic_load_n(&s_notify_count, __ATOMIC_ACQUIRE);
+    if (remaining <= 0) return;
     /* Push the audio-period event (data1 = CELL_AUDIO_EVENT_MIX = 0) to each
      * registered notify queue, so the game's audio loop (blocked on
      * sys_event_queue_receive) wakes once per block and writes the next one.
      * Resolve the queue by its ipc_key (set via cellAudioSetNotifyEventQueue). */
-    for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
-        if (!s_notify_queues[i].in_use) continue;
-        uint32_t qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
+    for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES && remaining > 0; i++) {
+        if (!__atomic_load_n(&s_notify_queues[i].in_use, __ATOMIC_ACQUIRE)) continue;
+        remaining--;
+        u64 key = __atomic_load_n(&s_notify_queues[i].key, __ATOMIC_RELAXED);
+        uint32_t qid = sys_event_find_queue_by_key(key);
         if (qid)
-            sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
+            sys_event_queue_push_by_id(qid, key,
                                        0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0);
     }
 }
@@ -1026,8 +1614,10 @@ static uint64_t audio_now_ns(void)
 {
 #ifdef _WIN32
     static LARGE_INTEGER f; LARGE_INTEGER c;
-    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    if (__builtin_expect(!f.QuadPart, 0)) QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&c);
+    if (__builtin_expect((uint64_t)f.QuadPart == 10000000ULL, 1))
+        return (uint64_t)c.QuadPart * 100ULL;
     return (uint64_t)((double)c.QuadPart * 1e9 / (double)f.QuadPart);
 #else
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1086,7 +1676,18 @@ static long long s_st_tail;           /* absolute input frame where the pending 
 static float     s_st_out[CELL_AUDIO_BLOCK_SAMPLES * 2];
 static int       s_st_outn;
 static float     s_st_tmp[ST_HS * 2];
+static float     s_st_ov_lut[ST_OV];
+static int       s_st_ov_init = 0;
 static unsigned long long s_st_steps, s_st_sx_steps, s_st_added;
+static inline const float* audio_st_ov_lut(void)
+{
+    if (__builtin_expect(!s_st_ov_init, 0)) {
+        for (int i = 0; i < ST_OV; i++)
+            s_st_ov_lut[i] = 0.5f - 0.5f * (float)cos(3.14159265358979 * ((double)i + 0.5) / (double)ST_OV);
+        s_st_ov_init = 1;
+    }
+    return s_st_ov_lut;
+}
 static double    s_st_rsum;
 static float     s_st_rmax;
 static int audio_stretch_on(void)
@@ -1144,17 +1745,18 @@ static void audio_stretch_push(const float* blk, long q, long lo, long mn, int a
             if (hi_q >= lo_q) {
                 const float* T = &s_st_in[(s_st_tail - s_st_base) * 2];
                 double et = 0;
-                for (int i = 0; i < ST_OV; i += 2) et += T[i * 2] * T[i * 2] + T[i * 2 + 1] * T[i * 2 + 1];
+                audio_dot_energy_stride2_stereo_d(T, T, ST_OV / 2, &et, &et);
                 float bestc = -2.0f; long long bestQ = hi_q;
-                for (long long c = lo_q; c <= hi_q; c++) {
-                    const float* S = &s_st_in[(c - s_st_base) * 2];
-                    double xc = 0, es = 0;
-                    for (int i = 0; i < ST_OV; i += 2) {
-                        xc += T[i * 2] * S[i * 2] + T[i * 2 + 1] * S[i * 2 + 1];
-                        es += S[i * 2] * S[i * 2] + S[i * 2 + 1] * S[i * 2 + 1];
+                if (et <= 1e-12) {
+                    bestQ = lo_q;
+                } else {
+                    for (long long c = lo_q; c <= hi_q; c++) {
+                        const float* S = &s_st_in[(c - s_st_base) * 2];
+                        double xc = 0, es = 0;
+                        audio_dot_energy_stride2_stereo_d(T, S, ST_OV / 2, &xc, &es);
+                        float nc = 0.0f;
+                        if (audio_nc_is_better(xc, es, et, bestc, &nc)) { bestc = nc; bestQ = c; }
                     }
-                    const float nc = (es > 1e-12 && et > 1e-12) ? (float)(xc / sqrt(es * et)) : 0.0f;
-                    if (nc > bestc) { bestc = nc; bestQ = c; }
                 }
                 Q = bestQ;
             }
@@ -1164,8 +1766,31 @@ static void audio_stretch_push(const float* blk, long q, long lo, long mn, int a
         } else {
             const float* T = &s_st_in[(s_st_tail - s_st_base) * 2];
             const float* S = &s_st_in[(Q - s_st_base) * 2];
-            for (int i = 0; i < ST_OV; i++) {
-                const float w = 0.5f - 0.5f * (float)cos(3.14159265358979 * ((double)i + 0.5) / (double)ST_OV);
+            const float* lut = audio_st_ov_lut();
+            int i = 0;
+#if defined(__AVX2__)
+            const __m256 v_one = _mm256_set1_ps(1.0f);
+            for (; i + 4 <= ST_OV; i += 4) {
+                __m128 w4 = _mm_loadu_ps(lut + i);
+                __m256 w  = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(w4, w4)),
+                                                 _mm_unpackhi_ps(w4, w4), 1);
+                __m256 om = _mm256_sub_ps(v_one, w);
+                __m256 vt = _mm256_loadu_ps(T + i * 2);
+                __m256 vs = _mm256_loadu_ps(S + i * 2);
+                _mm256_storeu_ps(s_st_tmp + i * 2, _mm256_add_ps(_mm256_mul_ps(vt, om), _mm256_mul_ps(vs, w)));
+            }
+#elif defined(__SSE2__)
+            const __m128 v_one = _mm_set1_ps(1.0f);
+            for (; i + 2 <= ST_OV; i += 2) {
+                __m128 w  = _mm_set_ps(lut[i + 1], lut[i + 1], lut[i], lut[i]);
+                __m128 om = _mm_sub_ps(v_one, w);
+                __m128 vt = _mm_loadu_ps(T + i * 2);
+                __m128 vs = _mm_loadu_ps(S + i * 2);
+                _mm_storeu_ps(s_st_tmp + i * 2, _mm_add_ps(_mm_mul_ps(vt, om), _mm_mul_ps(vs, w)));
+            }
+#endif
+            for (; i < ST_OV; i++) {
+                const float w = lut[i];
                 s_st_tmp[i * 2 + 0] = T[i * 2 + 0] * (1.0f - w) + S[i * 2 + 0] * w;
                 s_st_tmp[i * 2 + 1] = T[i * 2 + 1] * (1.0f - w) + S[i * 2 + 1] * w;
             }
@@ -1186,22 +1811,34 @@ static void audio_stretch_push(const float* blk, long q, long lo, long mn, int a
     }
 }
 
-static void audio_feed_device(int primed)
+static void audio_feed_device_cached(int primed, int has_q, int room, int queued)
 {
     static float s_silence[CELL_AUDIO_BLOCK_SAMPLES * 2];
+    if (!has_q) {
+        if (audio_backend_query(&room, &queued) < 0) { s_fifo_r = s_fifo_w; return; }
+    } else if (room < 0) {
+        s_fifo_r = s_fifo_w;
+        return;       /* no device: discard */
+    }
     for (;;) {
-        int room = audio_backend_room();
-        if (room < 0) { s_fifo_r = s_fifo_w; return; }       /* no device: discard */
         if (room < CELL_AUDIO_BLOCK_SAMPLES) return;
         if (s_fifo_r != s_fifo_w) {
-            audio_backend_submit(s_fifo[s_fifo_r % AUDIO_FIFO_BLOCKS], CELL_AUDIO_BLOCK_SAMPLES);
+            u32 sent = audio_backend_submit_direct(s_fifo[s_fifo_r % AUDIO_FIFO_BLOCKS],
+                                                   CELL_AUDIO_BLOCK_SAMPLES, room);
+            if (sent == 0) return;
             s_fifo_r++;
+            queued += (int)sent;
+#if AUDIO_BACKEND_SDL2
+            room = queued < CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+#else
+            room -= (int)sent;
+#endif
             continue;
         }
         /* FIFO empty: only pad when the device itself is about to run dry. */
-        int q = audio_backend_queued();
-        if (primed && q >= 0 && q < CELL_AUDIO_BLOCK_SAMPLES) {
-            audio_backend_submit(s_silence, CELL_AUDIO_BLOCK_SAMPLES); s_n_pads++;
+        if (primed && queued >= 0 && queued < CELL_AUDIO_BLOCK_SAMPLES) {
+            (void)audio_backend_submit_direct(s_silence, CELL_AUDIO_BLOCK_SAMPLES, room);
+            s_n_pads++;
         }
         return;
     }
@@ -1255,17 +1892,20 @@ static void audio_mix_loop_paced(void)
     fprintf(stderr, "[audio] v148 stretch %s: max %.2fx, starts below %ld blocks, full at %ld; ahead %ld blocks; +%d frames lookahead\n",
             audio_stretch_on() ? "ON" : "off", audio_stretch_max(), st_lo, st_mn, ahead_blocks, ST_HS + ST_OV);
     unsigned long long n_eager = 0;
+    const int rate_on = getenv("AUDIO_RATE") ? 1 : 0;
+    const int stretch_on = audio_stretch_on();
     while (s_mix_thread_running) {
         uint64_t now = audio_now_ns();
         int eager = 0;
+        int cur_room = -1, cur_dq = -1;
         if (now < next) {
             extern volatile int g_abx;
-            int dq = primed ? audio_backend_queued() : -1;
-            long queued = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (dq > 0 ? dq : 0);
-            if (primed && ahead_blocks && (g_abx & 0x20) && dq >= 0 && queued < ahead_blocks * CELL_AUDIO_BLOCK_SAMPLES && audio_ports_ready()) {
+            if (primed) (void)audio_backend_query(&cur_room, &cur_dq);
+            long queued = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (cur_dq > 0 ? cur_dq : 0);
+            if (primed && ahead_blocks && (g_abx & 0x20) && cur_dq >= 0 && queued < ahead_blocks * CELL_AUDIO_BLOCK_SAMPLES && audio_ports_ready()) {
                 eager = 1; n_eager++;
             } else {
-                if (primed) audio_feed_device(1);
+                if (primed) audio_feed_device_cached(1, 1, cur_room, cur_dq);
                 audio_sleep_short(next - now);
                 continue;
             }
@@ -1274,12 +1914,12 @@ static void audio_mix_loop_paced(void)
 
         /* v60: wait (bounded) for a late guest block instead of playing a hole. */
         if (elastic_us && primed && !eager) {
-            int q = audio_backend_queued();
-            long slack = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (q > 0 ? q : 0);
+            (void)audio_backend_query(&cur_room, &cur_dq);
+            long slack = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (cur_dq > 0 ? cur_dq : 0);
             if (slack >= 2 * CELL_AUDIO_BLOCK_SAMPLES && audio_ports_late()) {
                 if (!late_t0) late_t0 = now;
                 if (now - late_t0 < (uint64_t)elastic_us * 1000ull) {
-                    audio_feed_device(1);
+                    audio_feed_device_cached(1, 1, cur_room, cur_dq);
 #ifdef _WIN32
                     Sleep(1);
 #else
@@ -1298,8 +1938,11 @@ static void audio_mix_loop_paced(void)
           if (s_n_late_gaps != g0) { if (++s_run == 3) { extern void ps3_freeze_dump_now(const char*); ps3_freeze_dump_now("audio holes"); } }
           else s_run = 0; }
         n_blocks++;
-        { int nz = 0; for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i += 4) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
-          if (!nz) n_silent++; }
+        if (rate_on) {
+            int nz = 0;
+            for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i += 4) if (s_mix_buffer[i] != 0.0f) { nz = 1; break; }
+            if (!nz) n_silent++;
+        }
         { static int _ap = -1; if (_ap < 0) _ap = getenv("AUDIO_PEAK") ? 1 : 0;
           if (_ap) { static unsigned _n = 0; float pk = 0.0f;
             for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
@@ -1310,37 +1953,44 @@ static void audio_mix_loop_paced(void)
           if (_wf == (FILE*)-1) { const char* e = getenv("AUDIO_WAV"); _wf = e ? fopen(e, "wb") : NULL; }
           if (_wf) fwrite(s_mix_buffer, sizeof(float), CELL_AUDIO_BLOCK_SAMPLES * 2, _wf); }
 
+        /* Single device padding query reused by stretch + feeder + rate log. */
+        int post_room = -1, post_dq = 0;
+        int have_post_q = 0;
+        if (primed) {
+            (void)audio_backend_query(&post_room, &post_dq);
+            have_post_q = 1;
+        }
+
         /* Into the FIFO. If the device runs slower than our clock the FIFO grows;
          * past 12 blocks (64 ms) drop the oldest block (rare: clock drift). */
-        if (audio_stretch_on()) {            /* v148 */
-            const int dq = primed ? audio_backend_queued() : 0;
-            const long qf = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (dq > 0 ? dq : 0);
+        if (stretch_on) {            /* v148 */
+            const long qf = (long)(s_fifo_w - s_fifo_r) * CELL_AUDIO_BLOCK_SAMPLES + (post_dq > 0 ? post_dq : 0);
             audio_stretch_push(s_mix_buffer, qf, st_lo * (long)CELL_AUDIO_BLOCK_SAMPLES, st_mn * (long)CELL_AUDIO_BLOCK_SAMPLES, primed);
         } else audio_fifo_push(s_mix_buffer);
         if (!primed && s_fifo_w - s_fifo_r >= (unsigned)prime) primed = 1;
-        if (primed) audio_feed_device(1);
+        if (primed) audio_feed_device_cached(1, have_post_q, post_room, post_dq);
 
         audio_notify_event_queues();
         next += blk_ns;
 
-        { static int on = -1; if (on < 0) on = getenv("AUDIO_RATE") ? 1 : 0;
-          if (on && now - stat_t0 >= 5000000000ull) {
-              double sec = (double)(now - stat_t0) / 1e9;
-              extern volatile int g_abx;   /* v132 */
-              fprintf(stderr, "[audio-rate] %.1f blocks/s (187.5 = real time), silent %.1f%%, "
-                      "device underrun pads %llu, drift drops %llu, clock skips %llu, fifo %u, device queued %d, "
-                      "late guest blocks waited %llu (%llu ms), late holes played %llu (concealed %llu, fade-ins %llu, stalled %llu, give-ups %llu, sentinel %d), eager %llu (abx 0x%02X)\n",
-                      n_blocks / sec, n_blocks ? 100.0 * n_silent / n_blocks : 0.0,
-                      s_n_pads, s_n_drops, n_skips, s_fifo_w - s_fifo_r, audio_backend_queued(),
-                      s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx);
-              if (audio_stretch_on())
-                  fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",
-                          s_st_steps, s_st_sx_steps, s_st_added * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
-                          s_st_steps ? s_st_rsum / (double)s_st_steps : 1.0, s_st_rmax);
-              s_st_steps = s_st_sx_steps = s_st_added = 0; s_st_rsum = 0; s_st_rmax = 0;
-              n_blocks = n_silent = n_skips = 0; s_n_pads = s_n_drops = 0; stat_t0 = now;
-              s_n_late_waits = s_late_wait_us = s_n_late_gaps = 0; s_n_plc_conceal = s_n_plc_fadein = 0; s_n_stall = s_n_stall_giveup = 0; n_eager = 0;
-          } }
+        if (rate_on && now - stat_t0 >= 5000000000ull) {
+            double sec = (double)(now - stat_t0) / 1e9;
+            extern volatile int g_abx;   /* v132 */
+            int log_dq = have_post_q ? post_dq : audio_backend_queued();
+            fprintf(stderr, "[audio-rate] %.1f blocks/s (187.5 = real time), silent %.1f%%, "
+                    "device underrun pads %llu, drift drops %llu, clock skips %llu, fifo %u, device queued %d, "
+                    "late guest blocks waited %llu (%llu ms), late holes played %llu (concealed %llu, fade-ins %llu, stalled %llu, give-ups %llu, sentinel %d), eager %llu (abx 0x%02X)\n",
+                    n_blocks / sec, n_blocks ? 100.0 * n_silent / n_blocks : 0.0,
+                    s_n_pads, s_n_drops, n_skips, s_fifo_w - s_fifo_r, log_dq,
+                    s_n_late_waits, s_late_wait_us / 1000, s_n_late_gaps, s_n_plc_conceal, s_n_plc_fadein, s_n_stall, s_n_stall_giveup, s_sent, n_eager, g_abx);
+            if (stretch_on)
+                fprintf(stderr, "[audio-stretch] %llu steps, %llu stretched, +%.0f ms added, avg r %.3f, max r %.2f\n",
+                        s_st_steps, s_st_sx_steps, s_st_added * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
+                        s_st_steps ? s_st_rsum / (double)s_st_steps : 1.0, s_st_rmax);
+            s_st_steps = s_st_sx_steps = s_st_added = 0; s_st_rsum = 0; s_st_rmax = 0;
+            n_blocks = n_silent = n_skips = 0; s_n_pads = s_n_drops = 0; stat_t0 = now;
+            s_n_late_waits = s_late_wait_us = s_n_late_gaps = 0; s_n_plc_conceal = s_n_plc_fadein = 0; s_n_stall = s_n_stall_giveup = 0; n_eager = 0;
+        }
     }
     printf("[cellAudio] Mixing thread stopped\n");
 }
@@ -1511,6 +2161,7 @@ s32 cellAudioInit(void)
 
     memset(s_ports, 0, sizeof(s_ports));
     memset(s_notify_queues, 0, sizeof(s_notify_queues));
+    __atomic_store_n(&s_notify_count, 0, __ATOMIC_RELEASE);
     mutex_init(&s_audio_mutex);
 
     if (audio_backend_init() < 0) {
@@ -1555,6 +2206,7 @@ s32 cellAudioQuit(void)
     }
 
     mutex_destroy(&s_audio_mutex);
+    __atomic_store_n(&s_notify_count, 0, __ATOMIC_RELEASE);
     s_audio_initialized = 0;
     return CELL_OK;
 }
@@ -1800,8 +2452,9 @@ s32 cellAudioCreateNotifyEventQueue(u32* id, u64* key)
         if (!s_notify_queues[i].in_use) { slot = i; break; }
     }
     if (slot < 0) { mutex_unlock(&s_audio_mutex); return CELL_AUDIO_ERROR_PARAM; }
-    s_notify_queues[slot].in_use = 1;
-    s_notify_queues[slot].key    = k;
+    __atomic_store_n(&s_notify_queues[slot].key, k, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_notify_queues[slot].in_use, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&s_notify_count, 1, __ATOMIC_RELEASE);
     mutex_unlock(&s_audio_mutex);
 
     vm_write32(id_ea, qid);
@@ -1823,8 +2476,9 @@ s32 cellAudioSetNotifyEventQueue(u64 key)
 
     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
         if (!s_notify_queues[i].in_use) {
-            s_notify_queues[i].in_use = 1;
-            s_notify_queues[i].key = key;
+            __atomic_store_n(&s_notify_queues[i].key, key, __ATOMIC_RELAXED);
+            __atomic_store_n(&s_notify_queues[i].in_use, 1, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&s_notify_count, 1, __ATOMIC_RELEASE);
             mutex_unlock(&s_audio_mutex);
             return CELL_OK;
         }
@@ -1846,7 +2500,8 @@ s32 cellAudioRemoveNotifyEventQueue(u64 key)
 
     for (int i = 0; i < CELL_AUDIO_MAX_NOTIFY_EVENT_QUEUES; i++) {
         if (s_notify_queues[i].in_use && s_notify_queues[i].key == key) {
-            s_notify_queues[i].in_use = 0;
+            __atomic_store_n(&s_notify_queues[i].in_use, 0, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&s_notify_count, 1, __ATOMIC_RELEASE);
             mutex_unlock(&s_audio_mutex);
             return CELL_OK;
         }

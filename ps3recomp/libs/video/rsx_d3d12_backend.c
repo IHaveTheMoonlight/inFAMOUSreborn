@@ -33,9 +33,19 @@
 static int dlss_hooks_on(void) { static int on = -1; if (on < 0) on = rsx_dlss_hooks_on(); return on; }
 #endif
 #include "ps3emu/hz_stats.h"      /* v225A hitch attribution counters */
-#if defined(__SSE4_1__)
-#include <smmintrin.h>   /* v30d: vertex fetch shuffles */
-#include <immintrin.h>   /* v219h: AVX2 index read (read_guest_indices) */
+#if defined(__AVX2__)
+#include <immintrin.h>   /* v219h / Wave 38E: AVX2 index read + VCB/FCB/TexRec/PSO SIMD */
+#elif defined(__SSE4_1__)
+#include <smmintrin.h>   /* v30d / Wave 38E: vertex fetch shuffles + SSE4.1 SIMD */
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+#include <emmintrin.h>   /* baseline x86-64 / MSVC SSE2 */
+#endif
+#ifndef D3D12_ALIGN64
+#if defined(_MSC_VER) && !defined(__clang__)
+#define D3D12_ALIGN64 __declspec(align(64))
+#else
+#define D3D12_ALIGN64 __attribute__((aligned(64)))
+#endif
 #endif
 #include <math.h>
 
@@ -239,7 +249,55 @@ static u32 s_max_draws = MAX_DRAWS;
 #define VP_FPCB_STRIDE    1280
 #define VERTEX_STRIDE       36  /* bytes per host vertex: pos3 + col4 + uv2 */
 
+/* Wave 38E: exact 32-byte texture descriptor snapshot (was 40 B with 32-bit mips/cube/set).
+ * Shrinks D3D12DrawRecord from 1024 B -> 896 B (-10.5 MiB across s_draw_buf[3]) and turns
+ * every per-unit copy/compare into a single AVX2 256-bit op (2x 128-bit on SSE4.1/SSE2). */
 typedef struct {
+    u32 off;        /* resolved vm offset (guest upload source), 0 = none */
+    u32 raw;        /* raw RSX offset (offscreen-RT matching) */
+    u32 w, h;       /* dims */
+    u32 fmt;        /* RSX base format */
+    u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
+    u32 zf;         /* v34: TEXTURE_ADDRESS [31:28] depth-compare func (shadow lookups) */
+    u16 mips;       /* SET_TEXTURE_FORMAT bits 16..31: mipmap level count. */
+    u8  cube;       /* SET_TEXTURE_FORMAT bit 2: a cube texture. */
+    u8  set;
+} D3D12TexRec;
+_Static_assert(sizeof(D3D12TexRec) == 32, "D3D12TexRec must be 32 bytes");
+
+static inline void d3d12_texrec_copy(D3D12TexRec* dst, const D3D12TexRec* src)
+{
+#if defined(__AVX2__)
+    _mm256_storeu_si256((__m256i*)dst, _mm256_loadu_si256((const __m256i*)src));
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+    __m128i v0 = _mm_loadu_si128((const __m128i*)src);
+    __m128i v1 = _mm_loadu_si128((const __m128i*)((const u8*)src + 16));
+    _mm_storeu_si128((__m128i*)dst, v0);
+    _mm_storeu_si128((__m128i*)((u8*)dst + 16), v1);
+#else
+    memcpy(dst, src, sizeof(*dst));
+#endif
+}
+
+static inline int d3d12_texrec_eq(const D3D12TexRec* a, const D3D12TexRec* b)
+{
+#if defined(__AVX2__)
+    __m256i d = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)a),
+                                 _mm256_loadu_si256((const __m256i*)b));
+    return _mm256_testz_si256(d, d);
+#elif defined(__SSE4_1__)
+    __m128i d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)a),
+                               _mm_loadu_si128((const __m128i*)b));
+    __m128i d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)((const u8*)a + 16)),
+                               _mm_loadu_si128((const __m128i*)((const u8*)b + 16)));
+    __m128i d = _mm_or_si128(d0, d1);
+    return _mm_testz_si128(d, d);
+#else
+    return memcmp(a, b, sizeof(*a)) == 0;
+#endif
+}
+
+typedef D3D12_ALIGN64 struct {
     /* Line 0 (64 B): merge-check + vertex/index + core identity (single cache line on pq check) */
     u32 vb_byte_offset; /* offset into vb_mapped where this draw's verts live */
     u32 vertex_count;
@@ -302,21 +360,16 @@ typedef struct {
     u32 srv_src, srv_src_frame;     /* v46 SRV_ALIAS: draw whose SRV window this one binds (valid when frame == s_frame_no) */
     u64 tex_gen;                    /* Wave 32: snapshot of s_d3d.cur_tex_gen at record time for O(1) SRV alias */
     int tex_rt[RSX_D3D_TEX_UNITS];      /* pre-pass: OffRT index sampled by unit, -1 = none */
-    /* Per-unit textures (t0-t15): placed at tail so hot fields stay in cache lines 0-3. */
-    struct {
-        u32 off;        /* resolved vm offset (guest upload source), 0 = none */
-        u32 raw;        /* raw RSX offset (offscreen-RT matching) */
-        u32 w, h, fmt;  /* dims + RSX base format */
-        u32 ctrl1;      /* NV4097 TEXTURE_CONTROL1: component remap crossbar */
-        u32 mips;       /* SET_TEXTURE_FORMAT bits 16..31: mipmap level count. */
-        u32 zf;         /* v34: TEXTURE_ADDRESS [31:28] depth-compare func (shadow lookups) */
-        int cube;       /* SET_TEXTURE_FORMAT bit 2: a cube texture. */
-        int set;
-    } tex[RSX_D3D_TEX_UNITS];
+    /* Per-unit textures (t0-t15): placed at tail so hot fields stay in cache lines 0-3.
+     * Wave 38E: 32 B D3D12TexRec x 16 = 512 B (down from 640 B, saves 2 cache lines/draw). */
+    D3D12TexRec tex[RSX_D3D_TEX_UNITS];
 } D3D12DrawRecord;
 _Static_assert(offsetof(D3D12DrawRecord, fp_uc) == 64, "D3D12DrawRecord line 1 misaligned");
 _Static_assert(offsetof(D3D12DrawRecord, zmin) == 128, "D3D12DrawRecord line 2 misaligned");
+_Static_assert(offsetof(D3D12DrawRecord, zmax) == offsetof(D3D12DrawRecord, zmin) + 4, "D3D12DrawRecord zmin/zmax must be adjacent");
 _Static_assert(offsetof(D3D12DrawRecord, vp_x) == 192, "D3D12DrawRecord line 3 misaligned");
+_Static_assert(offsetof(D3D12DrawRecord, tex) == 384, "D3D12DrawRecord tex array misaligned");
+_Static_assert(sizeof(D3D12DrawRecord) == 896, "D3D12DrawRecord must be 896 bytes (14 cache lines)");
 
 /* v57: descriptor-window cache for a run of ordinary draws.  The old SRV
  * alias only compared with the immediately preceding draw.  City rendering
@@ -399,8 +452,6 @@ static u64 srv_alias_hash(const D3D12DrawRecord* dr)
         memcpy(&w2, p + 16, 8);
         memcpy(&w3, p + 24, 8);
         u64 t = (w0 ^ (w1 * 0xBF58476D1CE4E5B9ull)) ^ (w2 + (w3 * 0x94D049BB133111EBull));
-        if (sizeof dr->tex[u] >= 40) { u64 w4; memcpy(&w4, p + 32, 8); t ^= w4 * 0xD6E8FEB86659FD93ull; }
-        else if (sizeof dr->tex[u] >= 36) { u32 w4; memcpy(&w4, p + 32, 4); t ^= (u64)w4 * 0xD6E8FEB86659FD93ull; }
         h = srv_alias_mix(h, t ^ ((u64)u << 56));
         const u32 bf = dr->tex[u].fmt & 0x9Fu;
         if (__builtin_expect(bf >= 0x90u && bf <= 0x93u, 0))
@@ -464,7 +515,7 @@ static int srv_alias_same(const D3D12DrawRecord* a, const D3D12DrawRecord* b)
     while (m) {
         u32 u = (u32)__builtin_ctz(m);
         m &= m - 1u;
-        if (memcmp(&a->tex[u], &b->tex[u], sizeof a->tex[u])) return 0;
+        if (!d3d12_texrec_eq(&a->tex[u], &b->tex[u])) return 0;
         const u32 bf = a->tex[u].fmt & 0x9Fu;
         if (__builtin_expect(bf >= 0x90u && bf <= 0x93u, 0) && a->zeta_off != b->zeta_off) return 0;
     }
@@ -709,8 +760,8 @@ typedef struct {
     D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_start;  /* cached SRV heap CPU base      */
     /* VP path: latest texture bound per unit (t0-t3). */
     struct { u32 off, raw, w, h, fmt, ctrl1, mips; int cube; int set; u32 samp; u32 zf; } cur_texs[RSX_D3D_TEX_UNITS];
-    /* Wave 23: shadow array matching D3D12DrawRecord.tex[0] layout byte-for-byte for 1-memcpy copy */
-    struct { u32 off, raw, w, h, fmt, ctrl1, mips, zf; int cube; int set; } cur_tex_rec[RSX_D3D_TEX_UNITS];
+    /* Wave 23 / Wave 38E: shadow array matching D3D12DrawRecord.tex[0] (32 B D3D12TexRec) byte-for-byte */
+    D3D12TexRec           cur_tex_rec[RSX_D3D_TEX_UNITS];
     u16                   cur_tex_cube_mask;    /* live bitmask of set+cube texture units */
     u8                    cur_tex_unnorm_mask;  /* Wave 23: units 0..3 with set && (fmt & 0x40) && w && h */
     u32                   cur_tex_samp_gen;     /* Wave 23: bumped on cur_texs[u].samp/set change */
@@ -4232,11 +4283,10 @@ static void dbt_set(float mn, float mx)
     cl1->lpVtbl->OMSetDepthBounds(cl1, mn, mx);
     s_bound_dbmin = mn; s_bound_dbmax = mx; s_bound_db_valid = 1;
 }
-static inline void rec_zrange(D3D12DrawRecord* dr)
+static inline void rec_zrange_st(D3D12DrawRecord* dr, const rsx_state* st)
 {
     static int on = -1;
     if (__builtin_expect(on < 0, 0)) { const char* e = getenv("GUEST_DEPTH_RANGE"); on = (e && *e == '1') ? 1 : 0; }
-    const rsx_state* st = s_d3d.current_rsx_state;
     if (__builtin_expect(!on, 1)) {
         dr->zmin = 0.0f; dr->zmax = 1.0f;
         dr->dbmin = st ? st->depth_bounds_min : 0.0f;
@@ -4250,6 +4300,10 @@ static inline void rec_zrange(D3D12DrawRecord* dr)
     dr->zmin = a; dr->zmax = b;
     dr->dbmin = st ? st->depth_bounds_min : 0.0f;
     dr->dbmax = st ? st->depth_bounds_max : 1.0f;
+}
+static inline void rec_zrange(D3D12DrawRecord* dr)
+{
+    rec_zrange_st(dr, s_d3d.current_rsx_state);
 }
 static inline u32 rsx_cull_key(const rsx_state* st)
 {
@@ -4534,11 +4588,6 @@ static const u8* fpsnap_get_known(u32 fp_addr, const u8* src, u32 used, u32 fh)
     s_fpsc[slot].addr = fp_addr; s_fpsc[slot].h = fh; s_fpsc[slot].len = used; s_fpsc[slot].p = d;
     return d;
 }
-#if defined(_MSC_VER) && !defined(__clang__)
-#define D3D12_ALIGN64 __declspec(align(64))
-#else
-#define D3D12_ALIGN64 __attribute__((aligned(64)))
-#endif
 
 /* v64 FP memo (FP_MEMO=0 off): ~10k draws/frame each re-scanned + FNV-hashed their fragment
  * program byte by byte (fp_fill_consts + fp_scan, ~1-2 us per draw on the FIFO thread). Now:
@@ -4909,22 +4958,26 @@ static inline u32 rsx_mrt_key(const rsx_state* st)
     static int on = -1;
     if (__builtin_expect(on < 0, 0)) { const char* e = getenv("MRT_MASKS"); on = (e && *e == '0') ? 0 : 1;
                   fprintf(stderr, "[MRT] v90 per-target colour masks / blend enables %s (MRT_MASKS)%c", on ? "ON" : "off", 10); }
-    if (!on || !st) return 0;
+    if (!on || !st || !st->mrt_seen) return 0;
     u32 k = 0;
     if (st->mrt_seen & 1) {
-        for (int r = 1; r <= 3; r++) {
-            u32 n = (st->color_mask_mrt >> (4 * r)) & 0xFu;   /* a=bit0 r=bit1 g=bit2 b=bit3 */
-            u32 d = ((n >> 1) & 1u) | (((n >> 2) & 1u) << 1) | (((n >> 3) & 1u) << 2) | ((n & 1u) << 3);
-            k |= d << (4 * (r - 1));
-        }
-        k |= 1u << 12;
+        const u32 cm = st->color_mask_mrt;
+        const u32 n1 = (cm >> 4) & 0xFu, n2 = (cm >> 8) & 0xFu, n3 = (cm >> 12) & 0xFu;
+        k |= (((n1 >> 1) & 7u) | ((n1 & 1u) << 3))
+           | ((((n2 >> 1) & 7u) | ((n2 & 1u) << 3)) << 4)
+           | ((((n3 >> 1) & 7u) | ((n3 & 1u) << 3)) << 8)
+           | (1u << 12);
     }
-    if (st->mrt_seen & 2)
-        for (int r = 1; r <= 3; r++) if (!((st->blend_enable_mrt >> r) & 1u)) k |= 1u << (12 + r);
-    /* v91: RT0 blending OFF but an MRT blend bit ON (inFamous' G-buffer decals: albedo is
-     * written straight, the normal target blends with the global factors so its ALPHA --
-     * material data -- is kept). Record the factors anyway (bit 20) and switch RT0 off (bit 19). */
-    if ((st->mrt_seen & 2) && !st->blend_enable && (st->blend_enable_mrt & 0xEu)) k |= (1u << 19) | (1u << 20);
+    if (st->mrt_seen & 2) {
+        const u32 be = st->blend_enable_mrt;
+        k |= (((be >> 1) & 1u) ^ 1u) << 13;
+        k |= (((be >> 2) & 1u) ^ 1u) << 14;
+        k |= (((be >> 3) & 1u) ^ 1u) << 15;
+        /* v91: RT0 blending OFF but an MRT blend bit ON (inFamous' G-buffer decals: albedo is
+         * written straight, the normal target blends with the global factors so its ALPHA --
+         * material data -- is kept). Record the factors anyway (bit 20) and switch RT0 off (bit 19). */
+        if (!st->blend_enable && (be & 0xEu)) k |= (1u << 19) | (1u << 20);
+    }
     return k;
 }
 static int pso_fp_off(void)
@@ -7922,8 +7975,50 @@ static float s_vcb_sh[512][4]; static int s_vcb_sh_ok = 0;
 /* v219n: b013 showed no extra re-use (22.6 % with or without the compare) -> the compare + shadow copy are dead weight:
  * off unless VCB_CMP=1. */
 static int s_vcb_cmp = -1;
+/* Wave 38E: inline 16B-aligned SIMD equality compare (AVX2 early-exit 64B/32B/16B;
+ * falls back to libc memcmp on non-AVX2 where glibc dispatches AVX2 at runtime). */
+static inline int vp_cb_eq_aligned16(const void* a, const void* b, u32 bytes)
+{
+#if defined(__AVX2__)
+    const u8* p = (const u8*)a;
+    const u8* q = (const u8*)b;
+    while (bytes >= 64u) {
+        __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)p),
+                                      _mm256_loadu_si256((const __m256i*)q));
+        __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(p + 32)),
+                                      _mm256_loadu_si256((const __m256i*)(q + 32)));
+        __m256i d = _mm256_or_si256(d0, d1);
+        if (!_mm256_testz_si256(d, d)) return 0;
+        p += 64; q += 64; bytes -= 64u;
+    }
+    if (bytes >= 32u) {
+        __m256i d = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)p),
+                                     _mm256_loadu_si256((const __m256i*)q));
+        if (!_mm256_testz_si256(d, d)) return 0;
+        p += 32; q += 32; bytes -= 32u;
+    }
+    if (bytes >= 16u) {
+        __m128i d = _mm_xor_si128(_mm_loadu_si128((const __m128i*)p),
+                                  _mm_loadu_si128((const __m128i*)q));
+        if (!_mm_testz_si128(d, d)) return 0;
+    }
+    return 1;
+#else
+    return memcmp(a, b, bytes) == 0;
+#endif
+}
 static int vcb_runs_equal(const VPVSEntry* ve, const rsx_state* st)
 {
+    if (__builtin_expect(ve->cruns_ok, 1)) {
+        const u8* sc = (const u8*)st->vertex_constants;
+        const u8* sd = (const u8*)s_vcb_sh;
+        const u32 nr = ve->ncruns;
+        for (u32 r = 0; r < nr; r++) {
+            const u32 off = ve->crun_off[r];
+            if (!vp_cb_eq_aligned16(sc + off, sd + off, ve->crun_len[r])) return 0;
+        }
+        return 1;
+    }
     u32 i = 0;
     while (i < 512u) {
         const u32 w = ve->cuse[i >> 5] >> (i & 31u);
@@ -7936,18 +8031,29 @@ static int vcb_runs_equal(const VPVSEntry* ve, const rsx_state* st)
             j = (j | 31u) + 1u;
         }
         if (j > 512u) j = 512u;
-        if (memcmp(st->vertex_constants[i], s_vcb_sh[i], (size_t)(j - i) * 16u)) return 0;
+        if (!vp_cb_eq_aligned16(st->vertex_constants[i], s_vcb_sh[i], (j - i) * 16u)) return 0;
         i = j;
     }
     return 1;
 }
-/* Wave 31: inline 16B-aligned SIMD copy for VCB_PARTIAL write-combined uploads (zero CRT call overhead) */
+/* Wave 31 + Wave 38E: inline 16B-aligned SIMD copy (AVX2 128B unroll for Zen 2; zero CRT call overhead) */
 static inline void vp_cb_copy_aligned16(void* dst, const void* src, u32 bytes)
 {
     u8* d = (u8*)dst;
     const u8* s = (const u8*)src;
 #if defined(__AVX2__)
-    while (bytes >= 64u) {
+    while (bytes >= 128u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)s);
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i*)(s + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i*)(s + 96));
+        _mm256_storeu_si256((__m256i*)d, v0);
+        _mm256_storeu_si256((__m256i*)(d + 32), v1);
+        _mm256_storeu_si256((__m256i*)(d + 64), v2);
+        _mm256_storeu_si256((__m256i*)(d + 96), v3);
+        s += 128; d += 128; bytes -= 128u;
+    }
+    if (bytes >= 64u) {
         __m256i v0 = _mm256_loadu_si256((const __m256i*)s);
         __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + 32));
         _mm256_storeu_si256((__m256i*)d, v0);
@@ -7961,7 +8067,7 @@ static inline void vp_cb_copy_aligned16(void* dst, const void* src, u32 bytes)
     if (bytes >= 16u) {
         _mm_storeu_si128((__m128i*)d, _mm_loadu_si128((const __m128i*)s));
     }
-#elif defined(__SSE2__)
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
     while (bytes >= 32u) {
         __m128i v0 = _mm_loadu_si128((const __m128i*)s);
         __m128i v1 = _mm_loadu_si128((const __m128i*)(s + 16));
@@ -7974,6 +8080,53 @@ static inline void vp_cb_copy_aligned16(void* dst, const void* src, u32 bytes)
     }
 #else
     memcpy(d, s, bytes);
+#endif
+}
+/* Wave 38E: single-read dual-store copy into WC upload buffer + L1 shadow (s_vcb_sh / s_fl). */
+static inline void vp_cb_copy_shadow_aligned16(void* dst, void* sh, const void* src, u32 bytes)
+{
+    u8* d = (u8*)dst;
+    u8* h = (u8*)sh;
+    const u8* s = (const u8*)src;
+#if defined(__AVX2__)
+    while (bytes >= 64u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)s);
+        __m256i v1 = _mm256_loadu_si256((const __m256i*)(s + 32));
+        _mm256_storeu_si256((__m256i*)d, v0);
+        _mm256_storeu_si256((__m256i*)(d + 32), v1);
+        _mm256_storeu_si256((__m256i*)h, v0);
+        _mm256_storeu_si256((__m256i*)(h + 32), v1);
+        s += 64; d += 64; h += 64; bytes -= 64u;
+    }
+    if (bytes >= 32u) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i*)s);
+        _mm256_storeu_si256((__m256i*)d, v0);
+        _mm256_storeu_si256((__m256i*)h, v0);
+        s += 32; d += 32; h += 32; bytes -= 32u;
+    }
+    if (bytes >= 16u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)s);
+        _mm_storeu_si128((__m128i*)d, v0);
+        _mm_storeu_si128((__m128i*)h, v0);
+    }
+#elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
+    while (bytes >= 32u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)s);
+        __m128i v1 = _mm_loadu_si128((const __m128i*)(s + 16));
+        _mm_storeu_si128((__m128i*)d, v0);
+        _mm_storeu_si128((__m128i*)(d + 16), v1);
+        _mm_storeu_si128((__m128i*)h, v0);
+        _mm_storeu_si128((__m128i*)(h + 16), v1);
+        s += 32; d += 32; h += 32; bytes -= 32u;
+    }
+    if (bytes >= 16u) {
+        __m128i v0 = _mm_loadu_si128((const __m128i*)s);
+        _mm_storeu_si128((__m128i*)d, v0);
+        _mm_storeu_si128((__m128i*)h, v0);
+    }
+#else
+    memcpy(d, s, bytes);
+    memcpy(h, s, bytes);
 #endif
 }
 /* Wave 31: shared 4-entry FP address resolution cache across fast/slow paths */
@@ -8007,9 +8160,11 @@ static inline int fpr_fast_on(void)
 }
 static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
-    if (dr) ((D3D12DrawRecord*)dr)->fp_meta_valid = 0;
     const rsx_state* st = s_d3d.current_rsx_state;
-    if (!s_d3d.vp_cb_mapped || !st || slot >= s_max_draws) return;
+    if (!s_d3d.vp_cb_mapped || !st || slot >= s_max_draws) {
+        if (dr) ((D3D12DrawRecord*)dr)->fp_meta_valid = 0;
+        return;
+    }
     extern volatile int g_abx;
     const u32 abx = (u32)g_abx;
     const u32 par = (u32)s_d3d.vp_parity;
@@ -8125,6 +8280,8 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                             if (fp_binding_meta_on()) {
                                 wr->fp_code_hash = mf->code_hash; wr->fp_const_count = mf->const_count;
                                 wr->fp_tex_mask = mf->tex_mask; wr->fp_meta_valid = 1;
+                            } else {
+                                wr->fp_meta_valid = 0;
                             }
                             lod_sky_apply(wr, mf->sp);
                             glass_apply(wr);
@@ -8135,6 +8292,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 }
             }
         }
+        if (dr) ((D3D12DrawRecord*)dr)->fp_meta_valid = 0;
         /* Wave 35: defer the WC slot pointer until the fast path missed. */
         ts_wc = (float*)((char*)s_d3d.vp_fpcb_mapped
             + ((u64)par * s_max_draws + slot) * VP_FPCB_STRIDE);
@@ -8303,7 +8461,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             const u32 nw = 20u + kwords;
             u32 chosen_slot;
             if (s_fl_meta.k == kwords && s_fl_meta.slot < s_fcb_alloc && s_fl_meta.frame == s_frame_no && s_fl_meta.batch == s_batch_epoch &&
-                s_fl_meta.par == (int)par && !memcmp(s_fl, tsb, nw * 4u) && !memcmp(&s_fl[280], &tsb[280], 16)) {
+                s_fl_meta.par == (int)par && vp_cb_eq_aligned16(s_fl, tsb, nw * 4u) && vp_cb_eq_aligned16(&s_fl[280], &tsb[280], 16u)) {
                 chosen_slot = s_fl_meta.slot;
                 ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot; s_fl_hit++;
             } else {
@@ -8311,8 +8469,8 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 float* const f_wc = (float*)((char*)s_d3d.vp_fpcb_mapped
                     + ((u64)par * s_max_draws + chosen_slot) * VP_FPCB_STRIDE);
                 ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot;
-                memcpy(f_wc, tsb, nw * 4u); memcpy(&f_wc[280], &tsb[280], 16);
-                memcpy(s_fl, tsb, nw * 4u); memcpy(&s_fl[280], &tsb[280], 16);
+                vp_cb_copy_shadow_aligned16(f_wc, s_fl, tsb, nw * 4u);
+                vp_cb_copy_shadow_aligned16(&f_wc[280], &s_fl[280], &tsb[280], 16u);
                 s_fl_meta.k = kwords; s_fl_meta.slot = chosen_slot; s_fl_meta.frame = s_frame_no; s_fl_meta.batch = s_batch_epoch; s_fl_meta.par = (int)par;
                 s_fl_meta.sp = (!no_alpha && s_d3d.cur_tex_unnorm_mask == 0) ? dr->fp_uc : NULL;
                 s_fl_meta.alpha = dr->alpha_ctl; s_fl_meta.a2c = a2c; s_fl_meta.rwh = fcb_rwh;
@@ -8408,12 +8566,21 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         char* dst = (char*)s_d3d.vp_cb_mapped
             + ((u64)par * s_max_draws + vslot) * VP_CB_STRIDE;
         if (vcb_part && ve && ve->cvalid && !ve->crel && RSX_MAX_VERTEX_CONSTANTS == 512 && !(abx & 0x4000u)) {
-            if (__builtin_expect(ve->cruns_ok && s_vcb_cmp <= 0, 1)) {
-                /* Wave 22 + Wave 31: precomputed byte runs copied with inline SIMD (zero CRT call overhead!) */
+            if (__builtin_expect(ve->cruns_ok, 1)) {
+                /* Wave 22 + Wave 31 + Wave 38E: precomputed byte runs copied with inline SIMD
+                 * (single-read dual-store into WC dst + s_vcb_sh when VCB_CMP=1). */
                 const char* src_c = (const char*)st->vertex_constants;
                 const u32 nr = ve->ncruns;
-                for (u32 r = 0; r < nr; r++)
-                    vp_cb_copy_aligned16(dst + ve->crun_off[r], src_c + ve->crun_off[r], ve->crun_len[r]);
+                if (__builtin_expect(s_vcb_cmp <= 0, 1)) {
+                    for (u32 r = 0; r < nr; r++)
+                        vp_cb_copy_aligned16(dst + ve->crun_off[r], src_c + ve->crun_off[r], ve->crun_len[r]);
+                } else {
+                    char* sh_c = (char*)s_vcb_sh;
+                    for (u32 r = 0; r < nr; r++) {
+                        const u32 off = ve->crun_off[r];
+                        vp_cb_copy_shadow_aligned16(dst + off, sh_c + off, src_c + off, ve->crun_len[r]);
+                    }
+                }
             } else {
                 u32 i = 0;
                 while (i < 512u) {
@@ -8427,8 +8594,10 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                         j = (j | 31u) + 1u;
                     }
                     if (j > 512u) j = 512u;
-                    vp_cb_copy_aligned16(dst + (size_t)i * 16u, st->vertex_constants[i], (j - i) * 16u);
-                    if (s_vcb_cmp > 0) memcpy(s_vcb_sh[i], st->vertex_constants[i], (size_t)(j - i) * 16u);
+                    if (s_vcb_cmp > 0)
+                        vp_cb_copy_shadow_aligned16(dst + (size_t)i * 16u, s_vcb_sh[i], st->vertex_constants[i], (j - i) * 16u);
+                    else
+                        vp_cb_copy_aligned16(dst + (size_t)i * 16u, st->vertex_constants[i], (j - i) * 16u);
                     i = j;
                 }
             }
@@ -8560,10 +8729,9 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
  * offset is the same buffer (surface and texture registers share the offset
  * space; location bits differ but one title doesn't alias local vs main at
  * one offset), which sidesteps guessing the surface's context DMA location. */
-static inline u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
+static inline u32 current_rt_off_st(const rsx_state* st, u32* out_w, u32* out_h, u32 out_mrt[3])
 {
     extern int cellGcmOffsetIsDisplay(u32 offset);
-    const rsx_state* st = s_d3d.current_rsx_state;
     if (out_w) *out_w = 0;
     if (out_h) *out_h = 0;
     if (out_mrt) out_mrt[0] = out_mrt[1] = out_mrt[2] = 0;
@@ -8626,6 +8794,10 @@ static inline u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
     s_c_raw = raw; s_c_cw = cw; s_c_ch = ch; s_c_ct = ct;
     s_c_ret = ret; s_c_ow = ow; s_c_oh = oh;
     return ret;
+}
+static inline u32 current_rt_off(u32* out_w, u32* out_h, u32 out_mrt[3])
+{
+    return current_rt_off_st(s_d3d.current_rsx_state, out_w, out_h, out_mrt);
 }
 
 /* RSX surface colour format (SET_SURFACE_FORMAT bits [4:0]) -> DXGI. Float
@@ -10448,7 +10620,7 @@ static const u64 k_vstr_rec[17] = {
 #define RMTF_FULL_VP   (1u << 12)
 #define RMTF_DISP_REC  (1u << 13)
 
-typedef struct __attribute__((aligned(64))) {
+typedef D3D12_ALIGN64 struct {
     ID3D12PipelineState* pso;
     u32 vcb_slot;
     u32 fcb_slot;
@@ -10470,11 +10642,12 @@ typedef struct __attribute__((aligned(64))) {
     u8  pad;
 } RmtRec;
 _Static_assert(sizeof(RmtRec) == 64, "RmtRec must be 64 bytes");
+_Static_assert(offsetof(RmtRec, zmax_b) == offsetof(RmtRec, zmin_b) + 4, "RmtRec zmin_b/zmax_b must be adjacent");
 _Static_assert(MAX_OFF_RTS <= 127, "RmtRec.rt_slot overflow");
 _Static_assert(SAMP_TBL_MAX <= 32767, "RmtRec.samp_tbl overflow");
 _Static_assert(VP_MAX_CHUNKS < 255 && VC_CHUNK_ID < 256, "RmtRec.vb_chunk overflow");
 
-typedef struct __attribute__((aligned(64))) {
+typedef D3D12_ALIGN64 struct {
     u32 d0, d1;
     int is_first;
     int worker_id;
@@ -11460,8 +11633,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
         r->draw_count = (ib_kind >= 0) ? dr->index_count : dr->vertex_count;
         r->ib_first = (ib_kind >= 0) ? (dr->ib_off >> 2) : 0u;
         r->sref = dr->sref;
-        memcpy(&r->zmin_b, &dr->zmin, 4);
-        memcpy(&r->zmax_b, &dr->zmax, 4);
+        memcpy(&r->zmin_b, &dr->zmin, 8);
         r->vp_x = (u16)dr->vp_x; r->vp_y = (u16)dr->vp_y;
         r->vp_w = (u16)dr->vp_w; r->vp_h = (u16)dr->vp_h;
         r->samp_tbl = (s16)st_;
@@ -12157,21 +12329,28 @@ static void render_frame_exec(void)
     /* Wave 32: 1-entry tex_gen O(1) fast-alias (skips hash + memcmp on consecutive same-material draws) */
     const D3D12DrawRecord* _prev_srv_dr = NULL;
     u32 _prev_srv_gen = 0;
-    /* Wave 32: 256-entry 64B-aligned L1 direct-mapped PSO cache in prepass (16 KB, keyed on exact
-     * buffered-mode uhash/kaddr + vs_hash + nrts + rtfmt so constant-patched FPs & MRT switches hit). */
+    /* Wave 32 + Wave 38E: 256-entry 64B-aligned L1 direct-mapped PSO cache in prepass (16 KiB,
+     * half of Zen 2 32 KiB L1d). 48 B packed PsoL1Key enables SIMD equality compare instead of
+     * 13 separate scalar branches. */
     typedef struct {
-        ID3D12PipelineState* pso;
-        u32 kaddr, uhash, blend, cmask, cull, cube, vs_hash, vp_gen, rtfmt;
+        u32 kaddr, uhash, blend, cmask;
+        u32 cull, cube, vs_hash, vp_gen;
+        u32 rtfmt;
         int vs, expt;
-        u8  nrts, pad[11];
+        u32 nrts;
+    } PsoL1Key;
+    _Static_assert(sizeof(PsoL1Key) == 48, "PsoL1Key must be 48 bytes");
+    typedef D3D12_ALIGN64 struct {
+        PsoL1Key key;
+        ID3D12PipelineState* pso;
+        u64 pad;
     } PsoL1Ent;
     _Static_assert(sizeof(PsoL1Ent) == 64, "PsoL1Ent must be one 64B cache line");
-    static PsoL1Ent s_pso_l1[256] __attribute__((aligned(64)));
+    static D3D12_ALIGN64 PsoL1Ent s_pso_l1[256];
     const u32 _cur_vp_gen = s_d3d.vp_gen;
     /* 1-entry previous-draw PSO fast memo: skips vp_get_fp_pso/L1 lookups across consecutive similar draws */
-    int _p_valid = 0, _p_vs = -1, _p_nrts = 0, _p_expt = 0;
-    u32 _p_kaddr = 0, _p_uhash = 0, _p_vs_hash = 0, _p_blend = 0, _p_cmask = 0, _p_cull = 0, _p_cube = 0;
-    DXGI_FORMAT _p_rtfmt = DXGI_FORMAT_UNKNOWN;
+    int _p_valid = 0;
+    PsoL1Key _p_key = {0};
     ID3D12PipelineState* _p_pso = NULL;
     /* Wave 34 Phase 3B: Fuse RmtRec Pass 1 packing directly into prepass while dr is hot in L1! */
     int _pre_pack = (s_rmt_ready && s_rf_count >= 512u && !s_rf_legacy_draws);
@@ -12316,7 +12495,7 @@ static void render_frame_exec(void)
          * texture, or a null SRV. */
         double _sv0 = perf_on() ? perf_now() : 0.0;
         dr->zsamp_zs = -1; dr->zsamp_rt = -1;
-        dr->shkey = 0; dr->shz[0] = dr->shz[1] = dr->shz[2] = dr->shz[3] = -1;   /* v34 */
+        dr->shkey = 0;   /* Wave 38E: shz[] only read when shkey bit is set */
         dr->srv_src = _d; dr->srv_src_frame = s_rf_frame_no;
         dr->tex_rt_mask = 0;
         /* v46 SRV_ALIAS (default 1, 0 = off): 16 unit resolutions + descriptor writes per draw were
@@ -12644,10 +12823,35 @@ static void render_frame_exec(void)
                 const u32 _vs_hash_k = (_vs_k >= 0) ? s_d3d.vp_vs[_vs_k].hash : 0u;
                 const u32 _kaddr = _pso_use_kaddr ? dr->fp_addr : 0u;
                 const u32 _uhash = dr->fp_code_hash ^ 0xB0FFE7EDu;
-                if (_p_valid && _p_kaddr == _kaddr && _p_uhash == _uhash &&
-                    _p_vs == _vs_k && _p_vs_hash == _vs_hash_k &&
-                    _p_blend == dr->blend_key && _p_nrts == _nrts && _p_rtfmt == _rtfmt &&
-                    _p_expt == _expt && _p_cmask == _cmk && _p_cull == dr->cull && _p_cube == _cbsh) {
+                const PsoL1Key _ck = {
+                    _kaddr, _uhash, dr->blend_key, _cmk,
+                    dr->cull, _cbsh, _vs_hash_k, _cur_vp_gen,
+                    (u32)_rtfmt, _vs_k, _expt, (u32)_nrts
+                };
+                int _pmatch;
+                if (_p_valid) {
+#if defined(__AVX2__)
+                    __m256i _d0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)&_p_key),
+                                                   _mm256_loadu_si256((const __m256i*)&_ck));
+                    __m128i _d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)((const u8*)&_p_key + 32)),
+                                                _mm_loadu_si128((const __m128i*)((const u8*)&_ck + 32)));
+                    _pmatch = _mm256_testz_si256(_d0, _d0) & _mm_testz_si128(_d1, _d1);
+#elif defined(__SSE4_1__)
+                    __m128i _d0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)&_p_key),
+                                                _mm_loadu_si128((const __m128i*)&_ck));
+                    __m128i _d1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)((const u8*)&_p_key + 16)),
+                                                _mm_loadu_si128((const __m128i*)((const u8*)&_ck + 16)));
+                    __m128i _d2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)((const u8*)&_p_key + 32)),
+                                                _mm_loadu_si128((const __m128i*)((const u8*)&_ck + 32)));
+                    __m128i _da = _mm_or_si128(_mm_or_si128(_d0, _d1), _d2);
+                    _pmatch = _mm_testz_si128(_da, _da);
+#else
+                    _pmatch = (memcmp(&_p_key, &_ck, sizeof(_ck)) == 0);
+#endif
+                } else {
+                    _pmatch = 0;
+                }
+                if (_pmatch) {
                     dr->pso_memo = _p_pso;
                 } else {
                     u32 _ph = ((_uhash * 2654435761u) ^ (_kaddr * 1597334677u) ^
@@ -12658,13 +12862,29 @@ static void render_frame_exec(void)
                     _ph = (_ph ^ (_ph >> 16)) * 0x45D9F3Bu;
                     _ph ^= _ph >> 16;
                     PsoL1Ent* _l1 = &s_pso_l1[_ph & 255u];
+                    int _l1match = 0;
+                    if (_l1->pso) {
+#if defined(__AVX2__)
+                        __m256i _d0 = _mm256_xor_si256(_mm256_load_si256((const __m256i*)&_l1->key),
+                                                       _mm256_loadu_si256((const __m256i*)&_ck));
+                        __m128i _d1 = _mm_xor_si128(_mm_load_si128((const __m128i*)((const u8*)&_l1->key + 32)),
+                                                    _mm_loadu_si128((const __m128i*)((const u8*)&_ck + 32)));
+                        _l1match = _mm256_testz_si256(_d0, _d0) & _mm_testz_si128(_d1, _d1);
+#elif defined(__SSE4_1__)
+                        __m128i _d0 = _mm_xor_si128(_mm_load_si128((const __m128i*)&_l1->key),
+                                                    _mm_loadu_si128((const __m128i*)&_ck));
+                        __m128i _d1 = _mm_xor_si128(_mm_load_si128((const __m128i*)((const u8*)&_l1->key + 16)),
+                                                    _mm_loadu_si128((const __m128i*)((const u8*)&_ck + 16)));
+                        __m128i _d2 = _mm_xor_si128(_mm_load_si128((const __m128i*)((const u8*)&_l1->key + 32)),
+                                                    _mm_loadu_si128((const __m128i*)((const u8*)&_ck + 32)));
+                        __m128i _da = _mm_or_si128(_mm_or_si128(_d0, _d1), _d2);
+                        _l1match = _mm_testz_si128(_da, _da);
+#else
+                        _l1match = (memcmp(&_l1->key, &_ck, sizeof(_ck)) == 0);
+#endif
+                    }
                     ID3D12PipelineState* _res;
-                    if (__builtin_expect(_l1->pso && _l1->vp_gen == _cur_vp_gen &&
-                                         _l1->kaddr == _kaddr && _l1->uhash == _uhash &&
-                                         _l1->vs == _vs_k && _l1->vs_hash == _vs_hash_k &&
-                                         _l1->blend == dr->blend_key && _l1->nrts == (u8)_nrts &&
-                                         _l1->rtfmt == (u32)_rtfmt && _l1->expt == _expt &&
-                                         _l1->cmask == _cmk && _l1->cull == dr->cull && _l1->cube == _cbsh, 1)) {
+                    if (__builtin_expect(_l1match, 1)) {
                         _res = _l1->pso;
                     } else {
                         s_fp_meta_override = dr;
@@ -12674,19 +12894,13 @@ static void render_frame_exec(void)
                         s_fp_uc_override = NULL;
                         s_fp_meta_override = NULL;
                         if (_res) {
-                            _l1->pso = _res; _l1->vp_gen = _cur_vp_gen;
-                            _l1->kaddr = _kaddr; _l1->uhash = _uhash;
-                            _l1->vs = _vs_k; _l1->vs_hash = _vs_hash_k;
-                            _l1->blend = dr->blend_key; _l1->nrts = (u8)_nrts;
-                            _l1->rtfmt = (u32)_rtfmt; _l1->expt = _expt;
-                            _l1->cmask = _cmk; _l1->cull = dr->cull; _l1->cube = _cbsh;
+                            _l1->key = _ck;
+                            _l1->pso = _res;
                         }
                     }
                     dr->pso_memo = _res;
-                    _p_valid = 1; _p_kaddr = _kaddr; _p_uhash = _uhash;
-                    _p_vs = _vs_k; _p_vs_hash = _vs_hash_k;
-                    _p_blend = dr->blend_key; _p_nrts = _nrts; _p_rtfmt = _rtfmt;
-                    _p_expt = _expt; _p_cmask = _cmk; _p_cull = dr->cull; _p_cube = _cbsh;
+                    _p_valid = 1;
+                    _p_key = _ck;
                     _p_pso = _res;
                 }
             } else {
@@ -12794,8 +13008,7 @@ static void render_frame_exec(void)
                 r->draw_count = (ib_kind >= 0) ? dr->index_count : dr->vertex_count;
                 r->ib_first = (ib_kind >= 0) ? (dr->ib_off >> 2) : 0u;
                 r->sref = dr->sref;
-                memcpy(&r->zmin_b, &dr->zmin, 4);
-                memcpy(&r->zmax_b, &dr->zmax, 4);
+                memcpy(&r->zmin_b, &dr->zmin, 8);
                 r->vp_x = (u16)dr->vp_x; r->vp_y = (u16)dr->vp_y;
                 r->vp_w = (u16)dr->vp_w; r->vp_h = (u16)dr->vp_h;
                 r->zs_slot = (s16)wz;
@@ -16632,9 +16845,8 @@ static u32 upload_strip_vp_indexed(const rsx_state* state, u32 first, u32 count,
 
 /* Depth surface of the op being recorded: the RSX zeta offset and the size of the
  * colour surface it pairs with (display draws: the window). */
-static inline void rec_zeta(D3D12DrawRecord* dr)
+static inline void rec_zeta_st(D3D12DrawRecord* dr, const rsx_state* st)
 {
-    const rsx_state* st = s_d3d.current_rsx_state;
     /* v37 CT_NONE (default 1): SET_SURFACE_COLOR_TARGET = 0 (CELL_GCM_SURFACE_TARGET_NONE) means the
      * draw writes depth/stencil only. current_rt_off() still picks surface A for it, so such a pass
      * painted its colour into whatever surface A last was. CT_NONE=0 -> old behaviour. */
@@ -16676,12 +16888,16 @@ static inline void rec_zeta(D3D12DrawRecord* dr)
     dr->zh = dr->rt_off ? dr->rt_h : s_d3d.height;
     if (!dr->zw || !dr->zh) { dr->zw = s_d3d.width; dr->zh = s_d3d.height; }
     dr->zsamp_zs = -1; dr->zsamp_rt = -1;
-    dr->shkey = 0; dr->shz[0] = dr->shz[1] = dr->shz[2] = dr->shz[3] = -1;   /* v34 */
+    dr->shkey = 0;   /* Wave 38E: shz[] only read when shkey bit is set */
     dr->disp_off = 0;
     if (st && dr->rt_off == 0) {
         int sel = (st->color_target == 2) ? 1 : 0;
         dr->disp_off = st->surface_color_offset[sel];
     }
+}
+static inline void rec_zeta(D3D12DrawRecord* dr)
+{
+    rec_zeta_st(dr, s_d3d.current_rsx_state);
 }
 
 static u32 phase_fix_prepare(u32 first, const char* path);   /* v172, below */
@@ -16766,10 +16982,10 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                     dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
                     dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips;
+                    dr->tex[_u].cube  = (u8)s_d3d.cur_texs[_u].cube;
+                    dr->tex[_u].mips  = (u16)s_d3d.cur_texs[_u].mips;
                     dr->tex[_u].zf    = s_d3d.cur_texs[_u].zf;   /* v34 */
-                    dr->tex[_u].set = s_d3d.cur_texs[_u].set;
+                    dr->tex[_u].set   = (u8)s_d3d.cur_texs[_u].set;
                     dr->tex_rt[_u]  = -1;
                 }
                 dr->tex_cube_mask = s_d3d.cur_tex_cube_mask;
@@ -16913,10 +17129,10 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
                 dr->tex[_u].h   = s_d3d.cur_texs[_u].h;
                 dr->tex[_u].fmt = s_d3d.cur_texs[_u].fmt;
                     dr->tex[_u].ctrl1 = s_d3d.cur_texs[_u].ctrl1;
-                    dr->tex[_u].cube  = s_d3d.cur_texs[_u].cube;
-                    dr->tex[_u].mips  = s_d3d.cur_texs[_u].mips;
+                    dr->tex[_u].cube  = (u8)s_d3d.cur_texs[_u].cube;
+                    dr->tex[_u].mips  = (u16)s_d3d.cur_texs[_u].mips;
                     dr->tex[_u].zf    = s_d3d.cur_texs[_u].zf;   /* v34 */
-                dr->tex[_u].set = s_d3d.cur_texs[_u].set;
+                dr->tex[_u].set = (u8)s_d3d.cur_texs[_u].set;
                 dr->tex_rt[_u]  = -1;
             }
             dr->tex_cube_mask = s_d3d.cur_tex_cube_mask;
@@ -18908,14 +19124,14 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
         dr->fp_exp32 = st ? fp_ctrl_bits(st->shader_control) : 1;
         dr->cull = rsx_cull_key(st);
         dr->sref = st ? (st->stencil_ref & 0xFFu) : 0;
-        rec_zrange(dr);
+        rec_zrange_st(dr, st);
         dr->cmask = 0xF;
         if (st) {
-            u32 _cm = st->color_mask;
-            dr->cmask = ((_cm & 0x00010000) ? 1u : 0u)   /* R */
-                      | ((_cm & 0x00000100) ? 2u : 0u)   /* G */
-                      | ((_cm & 0x00000001) ? 4u : 0u)   /* B */
-                      | ((_cm & 0x01000000) ? 8u : 0u);  /* A */
+            const u32 _cm = st->color_mask;
+            dr->cmask = ((_cm >> 16) & 1u)   /* R */
+                      | ((_cm >> 7)  & 2u)   /* G */
+                      | ((_cm << 2)  & 4u)   /* B */
+                      | ((_cm >> 21) & 8u);  /* A */
             dr->alpha_ctl = ((st->alpha_test_enable ? 1u : 0u) << 16)
                           | ((st->alpha_func & 0xFFu) << 8)
                           | (st->alpha_ref & 0xFFu);
@@ -18938,16 +19154,16 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
         const int sp_on = samp_pack_on();
         dr->samp_tbl = sp_on ? 0 : samp_table_for_cur();
         dr->vs_idx = vp_get_vs(st);
-        dr->rt_off = current_rt_off(&dr->rt_w, &dr->rt_h, dr->rt_mrt);
-        rec_zeta(dr);
+        dr->rt_off = current_rt_off_st(st, &dr->rt_w, &dr->rt_h, dr->rt_mrt);
+        rec_zeta_st(dr, st);
         vp_record_cb(slot, dr->vs_idx, dr);
-        /* Wave 23b: copy ONLY texture units actually sampled by this FP */
+        /* Wave 23b + Wave 38E: copy ONLY texture units actually sampled by this FP using 32B SIMD */
         if (__builtin_expect(!(g_abx & 0x1000000) && dr->fp_meta_valid, 1)) {
             u32 um = dr->fp_tex_mask & 0xFFFFu;
             while (um) {
                 const int _u = __builtin_ctz(um);
                 um &= um - 1u;
-                memcpy(&dr->tex[_u], &s_d3d.cur_tex_rec[_u], sizeof(dr->tex[0]));
+                d3d12_texrec_copy(&dr->tex[_u], &s_d3d.cur_tex_rec[_u]);
             }
         } else {
             _Static_assert(sizeof(dr->tex) == sizeof(s_d3d.cur_tex_rec), "cur_tex_rec layout mismatch");
@@ -19362,35 +19578,30 @@ static void d3d12_bind_texture(void* ud, u32 unit, const rsx_texture_state* tex)
                         (tex->format>>16)&0xFFFFu, (tex->format&4)?1:0, offset, 10); } } }
         if (!s_d3d.cur_texs[unit].set) s_d3d.cur_tex_samp_gen++;
         s_d3d.cur_texs[unit].set = 1;
-        /* Wave 23: keep layout-matched cur_tex_rec[] & unnorm_mask in sync for 1-memcpy draw recording;
+        /* Wave 23 + Wave 38E: keep layout-matched 32 B cur_tex_rec[] & unnorm_mask in sync via SIMD eq/copy;
          * only bump cur_tex_gen when cur_tex_rec[unit] actually changes (avoids churn on no-op 0x81 re-binds). */
-        if (s_d3d.cur_tex_rec[unit].off   != s_d3d.cur_texs[unit].off   ||
-            s_d3d.cur_tex_rec[unit].raw   != s_d3d.cur_texs[unit].raw   ||
-            s_d3d.cur_tex_rec[unit].w     != s_d3d.cur_texs[unit].w     ||
-            s_d3d.cur_tex_rec[unit].h     != s_d3d.cur_texs[unit].h     ||
-            s_d3d.cur_tex_rec[unit].fmt   != s_d3d.cur_texs[unit].fmt   ||
-            s_d3d.cur_tex_rec[unit].ctrl1 != s_d3d.cur_texs[unit].ctrl1 ||
-            s_d3d.cur_tex_rec[unit].mips  != s_d3d.cur_texs[unit].mips  ||
-            s_d3d.cur_tex_rec[unit].zf    != s_d3d.cur_texs[unit].zf    ||
-            s_d3d.cur_tex_rec[unit].cube  != s_d3d.cur_texs[unit].cube  ||
-            s_d3d.cur_tex_rec[unit].set   != 1) {
-            s_d3d.cur_tex_rec[unit].off   = s_d3d.cur_texs[unit].off;
-            s_d3d.cur_tex_rec[unit].raw   = s_d3d.cur_texs[unit].raw;
-            s_d3d.cur_tex_rec[unit].w     = s_d3d.cur_texs[unit].w;
-            s_d3d.cur_tex_rec[unit].h     = s_d3d.cur_texs[unit].h;
-            s_d3d.cur_tex_rec[unit].fmt   = s_d3d.cur_texs[unit].fmt;
-            s_d3d.cur_tex_rec[unit].ctrl1 = s_d3d.cur_texs[unit].ctrl1;
-            s_d3d.cur_tex_rec[unit].mips  = s_d3d.cur_texs[unit].mips;
-            s_d3d.cur_tex_rec[unit].zf    = s_d3d.cur_texs[unit].zf;
-            s_d3d.cur_tex_rec[unit].cube  = s_d3d.cur_texs[unit].cube;
-            s_d3d.cur_tex_rec[unit].set   = 1;
-            if (unit < 4u) {
-                if ((format & 0x40u) && width && height) s_d3d.cur_tex_unnorm_mask |= (u8)(1u << unit);
-                else s_d3d.cur_tex_unnorm_mask &= (u8)~(1u << unit);
+        {
+            D3D12TexRec nr;
+            nr.off   = s_d3d.cur_texs[unit].off;
+            nr.raw   = s_d3d.cur_texs[unit].raw;
+            nr.w     = s_d3d.cur_texs[unit].w;
+            nr.h     = s_d3d.cur_texs[unit].h;
+            nr.fmt   = s_d3d.cur_texs[unit].fmt;
+            nr.ctrl1 = s_d3d.cur_texs[unit].ctrl1;
+            nr.zf    = s_d3d.cur_texs[unit].zf;
+            nr.mips  = (u16)s_d3d.cur_texs[unit].mips;
+            nr.cube  = (u8)s_d3d.cur_texs[unit].cube;
+            nr.set   = 1u;
+            if (!d3d12_texrec_eq(&s_d3d.cur_tex_rec[unit], &nr)) {
+                d3d12_texrec_copy(&s_d3d.cur_tex_rec[unit], &nr);
+                if (unit < 4u) {
+                    if ((format & 0x40u) && width && height) s_d3d.cur_tex_unnorm_mask |= (u8)(1u << unit);
+                    else s_d3d.cur_tex_unnorm_mask &= (u8)~(1u << unit);
+                }
+                if (s_d3d.cur_texs[unit].cube) s_d3d.cur_tex_cube_mask |= (u16)(1u << unit);
+                else s_d3d.cur_tex_cube_mask &= (u16)~(1u << unit);
+                s_d3d.cur_tex_gen++;
             }
-            if (s_d3d.cur_texs[unit].cube) s_d3d.cur_tex_cube_mask |= (u16)(1u << unit);
-            else s_d3d.cur_tex_cube_mask &= (u16)~(1u << unit);
-            s_d3d.cur_tex_gen++;
         }
         if (base_fmt != 0x81u) {
             LastTexKey* k = &s_ltk[unit];

@@ -333,9 +333,14 @@ priv fn unfilter_scanline_into(filter: u8, bpp: u64, row: [u8], prev: [u8], has_
                 let _ = std.slice.copy_from(mut dst[0u64..n], row[0u64..n])
                 return
             }
-            let end16 = n & 0xFFFFFFFFFFFFFFF0u64
             let i: u64 = 0u64
-            while i < end16 {
+            while i + 32u64 <= n {
+                let vr = std.simd.u8x32.load_slice(row, i)
+                let vp = std.simd.u8x32.load_slice(prev, i)
+                std.simd.u8x32.store_slice(std.simd.u8x32.wrapping_add(vr, vp), mut dst, i)
+                i = i + 32u64
+            }
+            if i + 16u64 <= n {
                 let vr = std.simd.u8x16.load_slice(row, i)
                 let vp = std.simd.u8x16.load_slice(prev, i)
                 std.simd.u8x16.store_slice(std.simd.u8x16.wrapping_add(vr, vp), mut dst, i)
@@ -416,9 +421,14 @@ priv fn unfilter_scanline_in_buf(
                 let _ = std.slice.copy_from(mut buf[cur_off..cur_off + n], row[0u64..n])
                 return
             }
-            let end16 = n & 0xFFFFFFFFFFFFFFF0u64
             let i: u64 = 0u64
-            while i < end16 {
+            while i + 32u64 <= n {
+                let vr = std.simd.u8x32.load_slice(row, i)
+                let vp = std.simd.u8x32.load_slice(buf, prev_off + i)
+                std.simd.u8x32.store_slice(std.simd.u8x32.wrapping_add(vr, vp), mut buf, cur_off + i)
+                i = i + 32u64
+            }
+            if i + 16u64 <= n {
                 let vr = std.simd.u8x16.load_slice(row, i)
                 let vp = std.simd.u8x16.load_slice(buf, prev_off + i)
                 std.simd.u8x16.store_slice(std.simd.u8x16.wrapping_add(vr, vp), mut buf, cur_off + i)

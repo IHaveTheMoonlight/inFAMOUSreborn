@@ -63,7 +63,7 @@ priv fn f64_p2(exp: i32) -> f64 {
 }
 
 // Approximate SPU extended-range float clamp: exponent 255 -> +-FLT_MAX
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_xf(x: f32) -> f32 {
     let u = std.f32.to_bits(x)
@@ -73,7 +73,7 @@ pub fn spu_xf(x: f32) -> f32 {
     x
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_xfv(a: ps3_core.U128) -> ps3_core.U128 {
     ps3_core.U128 {
@@ -84,7 +84,7 @@ pub fn spu_xfv(a: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
-@inline
+@inline(always)
 priv fn f32x4_to_u128(s: simd<f32, 4>) -> ps3_core.U128 {
     let a = std.simd.f32x4.to_array(s)
     ps3_core.U128 {
@@ -228,7 +228,7 @@ priv const FSMBI_NIBBLE_LUT: [u32; 16] = [
     0xFFFF0000u32, 0xFFFF00FFu32, 0xFFFFFF00u32, 0xFFFFFFFFu32,
 ]
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_fsmbi(imm: i32) -> ps3_core.U128 {
     let v = imm.to_u32() & 0xFFFFu32
@@ -1437,16 +1437,11 @@ pub fn spu_shlqbi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     spu_shlqbi_simd(a, b)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_shlqbii(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
     spu_shlqbii_simd(a, sh)
 }
-
-priv const SHUFB_SPEC_TBL: [u8; 16] = [
-    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0x80u8,
-    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
-]
 
 // SPU shufb special selector rules per Cell BE ISA:
 //   sel & 0xE0 == 0xE0 -> 0x80
@@ -1471,6 +1466,7 @@ priv fn u128_from_le_bytes_simd(s: simd<u8, 16>) -> ps3_core.U128 {
     ps3_core.U128 { w0: a[0], w1: a[1], w2: a[2], w3: a[3] }
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn spu_shufb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
     // Operate directly on U128 little-endian lane bytes. Within each 4-byte word the
@@ -1478,19 +1474,21 @@ pub fn spu_shufb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_co
     let av = u128_le_bytes_simd(a)
     let bv = u128_le_bytes_simd(b)
     let cv = u128_le_bytes_simd(c)
-    let perm = std.simd.u8x16.from_array([
-        3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
-        11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
-    ])
-    let idx_v = std.simd.u8x16.swizzle(perm, cv & std.simd.u8x16.splat(0x0Fu8))
+    let idx_v = (cv & std.simd.u8x16.splat(0x0Fu8)) ^ std.simd.u8x16.splat(3u8)
     let from_a = std.simd.u8x16.swizzle(av, idx_v)
     let from_b = std.simd.u8x16.swizzle(bv, idx_v)
     let z = std.simd.u8x16.splat(0u8)
     let picked = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0x10u8)) != z, from_b, from_a)
-    let spec_idx = cv >> std.simd.u8x16.splat(5u8)
-    let spec_val = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(SHUFB_SPEC_TBL), spec_idx)
-    let out = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0x80u8)) != z, spec_val, picked)
-    u128_from_le_bytes_simd(out)
+    // Exact Cell ISA disjoint bitmask compares (Wave 38C pattern):
+    //   (cv & 0xC0) == 0x80 -> 0x00
+    //   (cv & 0xE0) == 0xC0 -> 0xFF
+    //   (cv & 0xE0) == 0xE0 -> 0x80
+    let c0 = std.simd.u8x16.splat(0xC0u8)
+    let e0 = std.simd.u8x16.splat(0xE0u8)
+    let r1 = std.simd.u8x16.select((cv & c0) == std.simd.u8x16.splat(0x80u8), z, picked)
+    let r2 = std.simd.u8x16.select((cv & e0) == c0, std.simd.u8x16.splat(0xFFu8), r1)
+    let r3 = std.simd.u8x16.select((cv & e0) == e0, std.simd.u8x16.splat(0x80u8), r2)
+    u128_from_le_bytes_simd(r3)
 }
 
 @overflow(wrap)
@@ -1533,7 +1531,7 @@ priv fn f32x4_xfloat(v: ps3_core.U128) -> simd<f32, 4> {
     ])
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_fa(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let av = std.simd.f32x4.from_array([
@@ -1551,7 +1549,7 @@ pub fn spu_fa(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     f32x4_to_u128(std.simd.f32x4.add(av, bv))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_fs(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let av = std.simd.f32x4.from_array([
@@ -1569,7 +1567,7 @@ pub fn spu_fs(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     f32x4_to_u128(std.simd.f32x4.sub(av, bv))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_fm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     let av = std.simd.f32x4.from_array([
@@ -1587,7 +1585,7 @@ pub fn spu_fm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     f32x4_to_u128(std.simd.f32x4.mul(av, bv))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_fma(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
     let av = std.simd.f32x4.from_array([
@@ -1611,7 +1609,7 @@ pub fn spu_fma(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core
     f32x4_to_u128(std.simd.f32x4.fma(av, bv, cv))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_fms(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
     let av = std.simd.f32x4.from_array([
@@ -1635,7 +1633,7 @@ pub fn spu_fms(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core
     f32x4_to_u128(std.simd.f32x4.fma(av, bv, std.simd.f32x4.neg(cv)))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spu_fnms(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
     let av = std.simd.f32x4.from_array([
@@ -1719,6 +1717,7 @@ pub fn spu_frsqest(a: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn spu_fi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     spu_fi_simd(a, b)
@@ -1746,6 +1745,7 @@ pub fn spu_fcmeq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
+@inline(always)
 pub fn spu_fcgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     spu_fcgt_simd(a, b)
 }
@@ -1761,6 +1761,7 @@ pub fn spu_fcmgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn spu_cflts(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
     spu_cflts_simd(a, i8_val)

@@ -233,22 +233,14 @@ pub fn spu_channel_is_mfc(ch: u32) -> bool {
 @inline
 @overflow(wrap)
 priv fn copy_line_128(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64) {
-    let v0 = std.simd.u8x16.load(src, src_off)
-    let v1 = std.simd.u8x16.load(src, src_off + 16u64)
-    let v2 = std.simd.u8x16.load(src, src_off + 32u64)
-    let v3 = std.simd.u8x16.load(src, src_off + 48u64)
-    let v4 = std.simd.u8x16.load(src, src_off + 64u64)
-    let v5 = std.simd.u8x16.load(src, src_off + 80u64)
-    let v6 = std.simd.u8x16.load(src, src_off + 96u64)
-    let v7 = std.simd.u8x16.load(src, src_off + 112u64)
-    std.simd.u8x16.store(v0, mut dst, dst_off)
-    std.simd.u8x16.store(v1, mut dst, dst_off + 16u64)
-    std.simd.u8x16.store(v2, mut dst, dst_off + 32u64)
-    std.simd.u8x16.store(v3, mut dst, dst_off + 48u64)
-    std.simd.u8x16.store(v4, mut dst, dst_off + 64u64)
-    std.simd.u8x16.store(v5, mut dst, dst_off + 80u64)
-    std.simd.u8x16.store(v6, mut dst, dst_off + 96u64)
-    std.simd.u8x16.store(v7, mut dst, dst_off + 112u64)
+    let v0 = std.simd.u8x32.load(src, src_off)
+    let v1 = std.simd.u8x32.load(src, src_off + 32u64)
+    let v2 = std.simd.u8x32.load(src, src_off + 64u64)
+    let v3 = std.simd.u8x32.load(src, src_off + 96u64)
+    std.simd.u8x32.store(v0, mut dst, dst_off)
+    std.simd.u8x32.store(v1, mut dst, dst_off + 32u64)
+    std.simd.u8x32.store(v2, mut dst, dst_off + 64u64)
+    std.simd.u8x32.store(v3, mut dst, dst_off + 96u64)
 }
 
 @inline
@@ -260,30 +252,18 @@ priv fn copy_line_128_dual(
     src: [u8],
     src_off: u64,
 ) {
-    let v0 = std.simd.u8x16.load(src, src_off)
-    let v1 = std.simd.u8x16.load(src, src_off + 16u64)
-    let v2 = std.simd.u8x16.load(src, src_off + 32u64)
-    let v3 = std.simd.u8x16.load(src, src_off + 48u64)
-    let v4 = std.simd.u8x16.load(src, src_off + 64u64)
-    let v5 = std.simd.u8x16.load(src, src_off + 80u64)
-    let v6 = std.simd.u8x16.load(src, src_off + 96u64)
-    let v7 = std.simd.u8x16.load(src, src_off + 112u64)
-    std.simd.u8x16.store(v0, mut ls, ls_off)
-    std.simd.u8x16.store(v1, mut ls, ls_off + 16u64)
-    std.simd.u8x16.store(v2, mut ls, ls_off + 32u64)
-    std.simd.u8x16.store(v3, mut ls, ls_off + 48u64)
-    std.simd.u8x16.store(v4, mut ls, ls_off + 64u64)
-    std.simd.u8x16.store(v5, mut ls, ls_off + 80u64)
-    std.simd.u8x16.store(v6, mut ls, ls_off + 96u64)
-    std.simd.u8x16.store(v7, mut ls, ls_off + 112u64)
-    std.simd.u8x16.store(v0, mut snap, 0u64)
-    std.simd.u8x16.store(v1, mut snap, 16u64)
-    std.simd.u8x16.store(v2, mut snap, 32u64)
-    std.simd.u8x16.store(v3, mut snap, 48u64)
-    std.simd.u8x16.store(v4, mut snap, 64u64)
-    std.simd.u8x16.store(v5, mut snap, 80u64)
-    std.simd.u8x16.store(v6, mut snap, 96u64)
-    std.simd.u8x16.store(v7, mut snap, 112u64)
+    let v0 = std.simd.u8x32.load(src, src_off)
+    let v1 = std.simd.u8x32.load(src, src_off + 32u64)
+    let v2 = std.simd.u8x32.load(src, src_off + 64u64)
+    let v3 = std.simd.u8x32.load(src, src_off + 96u64)
+    std.simd.u8x32.store(v0, mut ls, ls_off)
+    std.simd.u8x32.store(v1, mut ls, ls_off + 32u64)
+    std.simd.u8x32.store(v2, mut ls, ls_off + 64u64)
+    std.simd.u8x32.store(v3, mut ls, ls_off + 96u64)
+    std.simd.u8x32.store(v0, mut snap, 0u64)
+    std.simd.u8x32.store(v1, mut snap, 32u64)
+    std.simd.u8x32.store(v2, mut snap, 64u64)
+    std.simd.u8x32.store(v3, mut snap, 96u64)
 }
 
 @inline
@@ -325,15 +305,11 @@ priv fn copy_line_128_if_eq(
 @inline
 @overflow(wrap)
 priv fn zero_line_128(mut dst: [u8], dst_off: u64) {
-    let z = std.simd.u8x16.splat(0u8)
-    std.simd.u8x16.store(z, mut dst, dst_off)
-    std.simd.u8x16.store(z, mut dst, dst_off + 16u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 32u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 48u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 64u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 80u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 96u64)
-    std.simd.u8x16.store(z, mut dst, dst_off + 112u64)
+    let z = std.simd.u8x32.splat(0u8)
+    std.simd.u8x32.store(z, mut dst, dst_off)
+    std.simd.u8x32.store(z, mut dst, dst_off + 32u64)
+    std.simd.u8x32.store(z, mut dst, dst_off + 64u64)
+    std.simd.u8x32.store(z, mut dst, dst_off + 96u64)
 }
 
 @inline
@@ -431,6 +407,7 @@ priv fn getllar_backoff_slow(mut rt: SpuRuntimeState, ea: u32) {
     getllar_backoff_common(mut rt, ea, same)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn mfc_do_transfer(
     mut spu: ps3_cpu_state.SpuContext,
@@ -531,6 +508,7 @@ priv fn mfc_do_transfer(
 // Atomic Lock-Line Commands (GETLLAR / PUTLLC / PUTLLUC / PUTQLLUC)
 // ============================================================================
 
+@inline(never)
 @overflow(wrap)
 priv fn mfc_execute_atomic(
     mut spu: ps3_cpu_state.SpuContext,
@@ -639,6 +617,7 @@ priv fn mfc_execute_atomic(
 // DMA List Runner & Stall-and-Notify Resume
 // ============================================================================
 
+@inline(never)
 @overflow(wrap)
 priv fn mfc_run_list(
     mut spu: ps3_cpu_state.SpuContext,

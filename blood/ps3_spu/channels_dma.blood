@@ -702,6 +702,20 @@ pub fn mfc_execute_cmd(
     mut vm: ps3_vm.GuestVm,
     cmd: u32,
 ) -> i32 {
+    if cmd == ps3_cpu_state.MFC_GET_CMD || cmd == ps3_cpu_state.MFC_PUT_CMD {
+        let tag = spu.mfc_tag & 0x1Fu32
+        let tbit = 1u32 << tag
+        let lsa = spu.mfc_lsa & ps3_cpu_state.SPU_LS_MASK
+        let eal = spu.mfc_eal
+        let size = spu.mfc_size
+        let rc = mfc_do_transfer(mut spu, mut rt, mut vm, lsa, eal, size, cmd)
+        rt.tag_completed = if (rt.list_stall_mask & tbit) == 0u32 {
+            rt.tag_completed | tbit
+        } else {
+            rt.tag_completed & (tbit ^ 0xFFFFFFFFu32)
+        }
+        return rc
+    }
     if cmd >= 0xB0u32 && mfc_execute_atomic(mut spu, mut rt, mut vm, cmd) {
         return if spu.mfc_atomic_stat == MFC_ATOMIC_STAT_PUTLLC_FAIL && rt.last_error == ps3_core.CELL_EFAULT {
             -1i32

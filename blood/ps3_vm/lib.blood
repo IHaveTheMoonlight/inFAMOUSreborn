@@ -323,6 +323,7 @@ pub fn GuestVm.write_f64(mut vm: GuestVm, addr: u32, val: f64) {
     vm.write_u64(addr, std.f64.to_bits(val))
 }
 
+@cold
 @overflow(wrap)
 priv fn read_u128_cross(vm: GuestVm, addr: u32) -> ps3_core.U128 {
     ps3_core.U128 {
@@ -333,6 +334,7 @@ priv fn read_u128_cross(vm: GuestVm, addr: u32) -> ps3_core.U128 {
     }
 }
 
+@cold
 @overflow(wrap)
 priv fn write_u128_cross(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
     vm.write_u32(addr, val.w0)
@@ -341,6 +343,7 @@ priv fn write_u128_cross(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
     vm.write_u32(addr + 12u32, val.w3)
 }
 
+@cold
 @overflow(wrap)
 priv fn write_u128_alloc(mut vm: GuestVm, ci: u64, off: u64, addr: u32, val: ps3_core.U128) {
     let slot = vm.ensure_chunk(ci)
@@ -360,9 +363,9 @@ pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
         let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
         let slot = vm.page_dir[ci]
         if slot < 0i32 { return ps3_core.U128.zero() }
-        let chunk = vm.chunks[slot.to_u64()].view_of()
-        let hi = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, off))
-        let lo = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, off + 8u64))
+        let chunk = vm.chunks[slot.to_u64()].view_of()[off..off + 16u64]
+        let hi = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 0u64))
+        let lo = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 8u64))
         return ps3_core.U128 {
             w0: (hi >> 32u64).to_u32(),
             w1: hi.to_u32(),

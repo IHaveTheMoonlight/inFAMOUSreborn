@@ -5324,12 +5324,24 @@ pub fn pmwws_spu_func_000028C4(mut ctx: ps3_cpu_state.SpuContext, mut rt: ps3_sp
 @overflow(wrap)
 pub fn pmwws_28F0_self_loop(mut ctx: ps3_cpu_state.SpuContext) {
     let ls = ctx.ls.items.slice_mut(0x1290u64, 0x12A0u64)
+    let lo = std.bytes.load_u64_le(ls, 0u64)
+    let hi = std.bytes.load_u64_le(ls, 8u64)
+    let raw0 = lo.to_u32()
+    let raw1 = (lo >> 32u64).to_u32()
+    let raw2 = hi.to_u32()
+    let raw3 = (hi >> 32u64).to_u32()
+    let w0 = std.u32.swap_bytes(raw0)
+    let w1 = std.u32.swap_bytes(raw1)
+    let w2 = std.u32.swap_bytes(raw2)
+    let w3 = std.u32.swap_bytes(raw3)
     loop {
-        let w0 = ps3_core.read_be_u32(ls, 0u64)
-        let w1 = ps3_core.read_be_u32(ls, 4u64)
-        let w2 = ps3_core.read_be_u32(ls, 8u64)
-        let w3 = ps3_core.read_be_u32(ls, 12u64)
         if w0 == 0xFFFFFFFFu32 {
+            let nw0_r = std.u32.swap_bytes(w0)
+            let nw1_r = std.u32.swap_bytes(w1)
+            let nw2_r = std.u32.swap_bytes(w2)
+            let nw3_r = std.u32.swap_bytes(w3)
+            std.bytes.store_u64_le_slice(mut ls, 0u64, nw0_r.to_u64() | (nw1_r.to_u64() << 32u64))
+            std.bytes.store_u64_le_slice(mut ls, 8u64, nw2_r.to_u64() | (nw3_r.to_u64() << 32u64))
             let lz1 = if w1 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32) }
             let lz2 = if w2 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32) }
             let lz3 = if w3 == 0xFFFFFFFFu32 { 32u32 } else { std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32) }
@@ -5345,25 +5357,27 @@ pub fn pmwws_28F0_self_loop(mut ctx: ps3_cpu_state.SpuContext) {
             ctx.pc = 0x291Cu32
             return
         }
-        let lz0 = std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32)
-        let nw0 = w0 | (0x80000000u32 >> lz0)
-        ls[0] = (nw0 >> 24u32).to_u8(); ls[1] = (nw0 >> 16u32).to_u8(); ls[2] = (nw0 >> 8u32).to_u8(); ls[3] = nw0.to_u8()
+        w0 = w0 | (0x80000000u32 >> std.u32.leading_zeros(w0 ^ 0xFFFFFFFFu32))
         if w1 != 0xFFFFFFFFu32 {
-            let lz1 = std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32)
-            let nw1 = w1 | (0x80000000u32 >> lz1)
-            ls[4] = (nw1 >> 24u32).to_u8(); ls[5] = (nw1 >> 16u32).to_u8(); ls[6] = (nw1 >> 8u32).to_u8(); ls[7] = nw1.to_u8()
+            w1 = w1 | (0x80000000u32 >> std.u32.leading_zeros(w1 ^ 0xFFFFFFFFu32))
         }
         if w2 != 0xFFFFFFFFu32 {
-            let lz2 = std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32)
-            let nw2 = w2 | (0x80000000u32 >> lz2)
-            ls[8] = (nw2 >> 24u32).to_u8(); ls[9] = (nw2 >> 16u32).to_u8(); ls[10] = (nw2 >> 8u32).to_u8(); ls[11] = nw2.to_u8()
+            w2 = w2 | (0x80000000u32 >> std.u32.leading_zeros(w2 ^ 0xFFFFFFFFu32))
         }
         if w3 != 0xFFFFFFFFu32 {
-            let lz3 = std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32)
-            let nw3 = w3 | (0x80000000u32 >> lz3)
-            ls[12] = (nw3 >> 24u32).to_u8(); ls[13] = (nw3 >> 16u32).to_u8(); ls[14] = (nw3 >> 8u32).to_u8(); ls[15] = nw3.to_u8()
+            w3 = w3 | (0x80000000u32 >> std.u32.leading_zeros(w3 ^ 0xFFFFFFFFu32))
         }
     }
+}
+
+@cold
+@overflow(wrap)
+priv fn pmwws_28F0_lane0_full(mut ctx: ps3_cpu_state.SpuContext) {
+    ctx.gpr[3] = ps3_core.U128.splat_u32(32u32)
+    ctx.gpr[5] = ps3_core.U128.splat_u32(1u32)
+    ctx.gpr[74] = ps3_core.U128.splat_u32(0xFFFFFFFFu32)
+    ctx.gpr[75] = ps3_core.U128.splat_u32(0xFFFFFFFFu32)
+    ctx.pc = 0x291Cu32
 }
 
 @cold
@@ -5462,11 +5476,7 @@ pub fn pmwws_spu_func_000028F0(mut ctx: ps3_cpu_state.SpuContext, mut rt: ps3_sp
     }
     let raw0 = lo.to_u32()
     if raw0 == 0xFFFFFFFFu32 {
-        ctx.gpr[3] = ps3_core.U128.splat_u32(32u32)
-        ctx.gpr[5] = ps3_core.U128.splat_u32(1u32)
-        ctx.gpr[74] = ps3_core.U128.splat_u32(0xFFFFFFFFu32)
-        ctx.gpr[75] = ps3_core.U128.splat_u32(0xFFFFFFFFu32)
-        ctx.pc = 0x291Cu32
+        pmwws_28F0_lane0_full(mut ctx)
         return
     }
     let w0 = std.u32.swap_bytes(raw0)

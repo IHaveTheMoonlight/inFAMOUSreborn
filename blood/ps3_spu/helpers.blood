@@ -1469,26 +1469,21 @@ priv fn u128_from_le_bytes_simd(s: simd<u8, 16>) -> ps3_core.U128 {
 @inline(always)
 @overflow(wrap)
 pub fn spu_shufb(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
-    // Operate directly on U128 little-endian lane bytes. Within each 4-byte word the
-    // byte index permutation P(t) = t ^ 3 reverses the word to SPU big-endian order.
+    // Operate directly on U128 little-endian lane bytes (P(t) = t ^ 3 reverses each 4B word).
+    // Keep bit 7 so native pshufb automatically zeroes control bytes >= 0x80 (eliminates 0x80..0xBF select).
     let av = u128_le_bytes_simd(a)
     let bv = u128_le_bytes_simd(b)
     let cv = u128_le_bytes_simd(c)
-    let idx_v = (cv & std.simd.u8x16.splat(0x0Fu8)) ^ std.simd.u8x16.splat(3u8)
+    let idx_v = (cv & std.simd.u8x16.splat(0x8Fu8)) ^ std.simd.u8x16.splat(3u8)
     let from_a = std.simd.u8x16.swizzle(av, idx_v)
     let from_b = std.simd.u8x16.swizzle(bv, idx_v)
     let z = std.simd.u8x16.splat(0u8)
     let picked = std.simd.u8x16.select((cv & std.simd.u8x16.splat(0x10u8)) != z, from_b, from_a)
-    // Exact Cell ISA disjoint bitmask compares (Wave 38C pattern):
-    //   (cv & 0xC0) == 0x80 -> 0x00
-    //   (cv & 0xE0) == 0xC0 -> 0xFF
-    //   (cv & 0xE0) == 0xE0 -> 0x80
-    let c0 = std.simd.u8x16.splat(0xC0u8)
     let e0 = std.simd.u8x16.splat(0xE0u8)
-    let r1 = std.simd.u8x16.select((cv & c0) == std.simd.u8x16.splat(0x80u8), z, picked)
-    let r2 = std.simd.u8x16.select((cv & e0) == c0, std.simd.u8x16.splat(0xFFu8), r1)
-    let r3 = std.simd.u8x16.select((cv & e0) == e0, std.simd.u8x16.splat(0x80u8), r2)
-    u128_from_le_bytes_simd(r3)
+    let masked = cv & e0
+    let r1 = std.simd.u8x16.select(masked == std.simd.u8x16.splat(0xC0u8), std.simd.u8x16.splat(0xFFu8), picked)
+    let r2 = std.simd.u8x16.select(masked == e0, std.simd.u8x16.splat(0x80u8), r1)
+    u128_from_le_bytes_simd(r2)
 }
 
 @overflow(wrap)
@@ -1517,7 +1512,8 @@ pub fn spu_shufb_ref(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps
 // Single-Precision Floating-Point (f32x4 + approximate xfloat clamping)
 // ============================================================================
 
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn f32x4_xfloat(v: ps3_core.U128) -> simd<f32, 4> {
     let w0 = if (v.w0 & 0x7F800000u32) == 0x7F800000u32 { (v.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { v.w0 }
     let w1 = if (v.w1 & 0x7F800000u32) == 0x7F800000u32 { (v.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { v.w1 }
@@ -1534,127 +1530,37 @@ priv fn f32x4_xfloat(v: ps3_core.U128) -> simd<f32, 4> {
 @inline(always)
 @overflow(wrap)
 pub fn spu_fa(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let av = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (a.w0 & 0x7F800000u32) == 0x7F800000u32 { (a.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w0 }),
-        std.f32.from_bits(if (a.w1 & 0x7F800000u32) == 0x7F800000u32 { (a.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w1 }),
-        std.f32.from_bits(if (a.w2 & 0x7F800000u32) == 0x7F800000u32 { (a.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w2 }),
-        std.f32.from_bits(if (a.w3 & 0x7F800000u32) == 0x7F800000u32 { (a.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w3 }),
-    ])
-    let bv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (b.w0 & 0x7F800000u32) == 0x7F800000u32 { (b.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w0 }),
-        std.f32.from_bits(if (b.w1 & 0x7F800000u32) == 0x7F800000u32 { (b.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w1 }),
-        std.f32.from_bits(if (b.w2 & 0x7F800000u32) == 0x7F800000u32 { (b.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w2 }),
-        std.f32.from_bits(if (b.w3 & 0x7F800000u32) == 0x7F800000u32 { (b.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w3 }),
-    ])
-    f32x4_to_u128(std.simd.f32x4.add(av, bv))
+    f32x4_to_u128(std.simd.f32x4.add(f32x4_xfloat(a), f32x4_xfloat(b)))
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn spu_fs(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let av = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (a.w0 & 0x7F800000u32) == 0x7F800000u32 { (a.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w0 }),
-        std.f32.from_bits(if (a.w1 & 0x7F800000u32) == 0x7F800000u32 { (a.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w1 }),
-        std.f32.from_bits(if (a.w2 & 0x7F800000u32) == 0x7F800000u32 { (a.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w2 }),
-        std.f32.from_bits(if (a.w3 & 0x7F800000u32) == 0x7F800000u32 { (a.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w3 }),
-    ])
-    let bv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (b.w0 & 0x7F800000u32) == 0x7F800000u32 { (b.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w0 }),
-        std.f32.from_bits(if (b.w1 & 0x7F800000u32) == 0x7F800000u32 { (b.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w1 }),
-        std.f32.from_bits(if (b.w2 & 0x7F800000u32) == 0x7F800000u32 { (b.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w2 }),
-        std.f32.from_bits(if (b.w3 & 0x7F800000u32) == 0x7F800000u32 { (b.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w3 }),
-    ])
-    f32x4_to_u128(std.simd.f32x4.sub(av, bv))
+    f32x4_to_u128(std.simd.f32x4.sub(f32x4_xfloat(a), f32x4_xfloat(b)))
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn spu_fm(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let av = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (a.w0 & 0x7F800000u32) == 0x7F800000u32 { (a.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w0 }),
-        std.f32.from_bits(if (a.w1 & 0x7F800000u32) == 0x7F800000u32 { (a.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w1 }),
-        std.f32.from_bits(if (a.w2 & 0x7F800000u32) == 0x7F800000u32 { (a.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w2 }),
-        std.f32.from_bits(if (a.w3 & 0x7F800000u32) == 0x7F800000u32 { (a.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w3 }),
-    ])
-    let bv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (b.w0 & 0x7F800000u32) == 0x7F800000u32 { (b.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w0 }),
-        std.f32.from_bits(if (b.w1 & 0x7F800000u32) == 0x7F800000u32 { (b.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w1 }),
-        std.f32.from_bits(if (b.w2 & 0x7F800000u32) == 0x7F800000u32 { (b.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w2 }),
-        std.f32.from_bits(if (b.w3 & 0x7F800000u32) == 0x7F800000u32 { (b.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w3 }),
-    ])
-    f32x4_to_u128(std.simd.f32x4.mul(av, bv))
+    f32x4_to_u128(std.simd.f32x4.mul(f32x4_xfloat(a), f32x4_xfloat(b)))
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn spu_fma(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
-    let av = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (a.w0 & 0x7F800000u32) == 0x7F800000u32 { (a.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w0 }),
-        std.f32.from_bits(if (a.w1 & 0x7F800000u32) == 0x7F800000u32 { (a.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w1 }),
-        std.f32.from_bits(if (a.w2 & 0x7F800000u32) == 0x7F800000u32 { (a.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w2 }),
-        std.f32.from_bits(if (a.w3 & 0x7F800000u32) == 0x7F800000u32 { (a.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w3 }),
-    ])
-    let bv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (b.w0 & 0x7F800000u32) == 0x7F800000u32 { (b.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w0 }),
-        std.f32.from_bits(if (b.w1 & 0x7F800000u32) == 0x7F800000u32 { (b.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w1 }),
-        std.f32.from_bits(if (b.w2 & 0x7F800000u32) == 0x7F800000u32 { (b.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w2 }),
-        std.f32.from_bits(if (b.w3 & 0x7F800000u32) == 0x7F800000u32 { (b.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w3 }),
-    ])
-    let cv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (c.w0 & 0x7F800000u32) == 0x7F800000u32 { (c.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w0 }),
-        std.f32.from_bits(if (c.w1 & 0x7F800000u32) == 0x7F800000u32 { (c.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w1 }),
-        std.f32.from_bits(if (c.w2 & 0x7F800000u32) == 0x7F800000u32 { (c.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w2 }),
-        std.f32.from_bits(if (c.w3 & 0x7F800000u32) == 0x7F800000u32 { (c.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w3 }),
-    ])
-    f32x4_to_u128(std.simd.f32x4.fma(av, bv, cv))
+    f32x4_to_u128(std.simd.f32x4.fma(f32x4_xfloat(a), f32x4_xfloat(b), f32x4_xfloat(c)))
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn spu_fms(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
-    let av = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (a.w0 & 0x7F800000u32) == 0x7F800000u32 { (a.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w0 }),
-        std.f32.from_bits(if (a.w1 & 0x7F800000u32) == 0x7F800000u32 { (a.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w1 }),
-        std.f32.from_bits(if (a.w2 & 0x7F800000u32) == 0x7F800000u32 { (a.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w2 }),
-        std.f32.from_bits(if (a.w3 & 0x7F800000u32) == 0x7F800000u32 { (a.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w3 }),
-    ])
-    let bv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (b.w0 & 0x7F800000u32) == 0x7F800000u32 { (b.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w0 }),
-        std.f32.from_bits(if (b.w1 & 0x7F800000u32) == 0x7F800000u32 { (b.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w1 }),
-        std.f32.from_bits(if (b.w2 & 0x7F800000u32) == 0x7F800000u32 { (b.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w2 }),
-        std.f32.from_bits(if (b.w3 & 0x7F800000u32) == 0x7F800000u32 { (b.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w3 }),
-    ])
-    let cv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (c.w0 & 0x7F800000u32) == 0x7F800000u32 { (c.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w0 }),
-        std.f32.from_bits(if (c.w1 & 0x7F800000u32) == 0x7F800000u32 { (c.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w1 }),
-        std.f32.from_bits(if (c.w2 & 0x7F800000u32) == 0x7F800000u32 { (c.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w2 }),
-        std.f32.from_bits(if (c.w3 & 0x7F800000u32) == 0x7F800000u32 { (c.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w3 }),
-    ])
-    f32x4_to_u128(std.simd.f32x4.fma(av, bv, std.simd.f32x4.neg(cv)))
+    f32x4_to_u128(std.simd.f32x4.fma(f32x4_xfloat(a), f32x4_xfloat(b), std.simd.f32x4.neg(f32x4_xfloat(c))))
 }
 
 @inline(always)
 @overflow(wrap)
 pub fn spu_fnms(a: ps3_core.U128, b: ps3_core.U128, c: ps3_core.U128) -> ps3_core.U128 {
-    let av = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (a.w0 & 0x7F800000u32) == 0x7F800000u32 { (a.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w0 }),
-        std.f32.from_bits(if (a.w1 & 0x7F800000u32) == 0x7F800000u32 { (a.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w1 }),
-        std.f32.from_bits(if (a.w2 & 0x7F800000u32) == 0x7F800000u32 { (a.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w2 }),
-        std.f32.from_bits(if (a.w3 & 0x7F800000u32) == 0x7F800000u32 { (a.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { a.w3 }),
-    ])
-    let bv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (b.w0 & 0x7F800000u32) == 0x7F800000u32 { (b.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w0 }),
-        std.f32.from_bits(if (b.w1 & 0x7F800000u32) == 0x7F800000u32 { (b.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w1 }),
-        std.f32.from_bits(if (b.w2 & 0x7F800000u32) == 0x7F800000u32 { (b.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w2 }),
-        std.f32.from_bits(if (b.w3 & 0x7F800000u32) == 0x7F800000u32 { (b.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { b.w3 }),
-    ])
-    let cv = std.simd.f32x4.from_array([
-        std.f32.from_bits(if (c.w0 & 0x7F800000u32) == 0x7F800000u32 { (c.w0 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w0 }),
-        std.f32.from_bits(if (c.w1 & 0x7F800000u32) == 0x7F800000u32 { (c.w1 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w1 }),
-        std.f32.from_bits(if (c.w2 & 0x7F800000u32) == 0x7F800000u32 { (c.w2 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w2 }),
-        std.f32.from_bits(if (c.w3 & 0x7F800000u32) == 0x7F800000u32 { (c.w3 & 0x80000000u32) | 0x7F7FFFFFu32 } else { c.w3 }),
-    ])
-    f32x4_to_u128(std.simd.f32x4.fma(av, std.simd.f32x4.neg(bv), cv))
+    f32x4_to_u128(std.simd.f32x4.fma(f32x4_xfloat(a), std.simd.f32x4.neg(f32x4_xfloat(b)), f32x4_xfloat(c)))
 }
 
 priv const SPU_FREST_FRACTION_LUT: [u32; 32] = [

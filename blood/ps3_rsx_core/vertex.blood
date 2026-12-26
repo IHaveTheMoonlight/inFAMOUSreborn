@@ -605,13 +605,24 @@ pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: 
                 return limit
             }
             if n == 3u32 {
-                for _i in 0u64..limit {
+                let ones = std.simd.f32x4.splat(1.0f32)
+                let xyz_mask = std.simd.boolx4.from_array([true, true, true, false])
+                let i: u64 = 0u64
+                while i < limit && off + 16u64 <= src_len {
+                    let v = std.simd.f32x4.select(xyz_mask, simd_load_f32x4_be_vec(source, off, bswap4), ones)
+                    std.simd.f32x4.store_slice(v, mut dst, d_off)
+                    off = off + st
+                    d_off = d_off + 4u64
+                    i = i + 1u64
+                }
+                while i < limit {
                     dst[d_off] = rsx_rd_bef(source, off)
                     dst[d_off + 1u64] = rsx_rd_bef(source, off + 4u64)
                     dst[d_off + 2u64] = rsx_rd_bef(source, off + 8u64)
                     dst[d_off + 3u64] = 1.0f32
                     off = off + st
                     d_off = d_off + 4u64
+                    i = i + 1u64
                 }
                 return limit
             }
@@ -720,17 +731,158 @@ pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: 
             return limit
         },
         3 => {
+            if n == 4u32 {
+                let sw_h16 = std.simd.u8x16.from_array([
+                    1u8, 0u8, 0x80u8, 0x80u8, 3u8, 2u8, 0x80u8, 0x80u8,
+                    5u8, 4u8, 0x80u8, 0x80u8, 7u8, 6u8, 0x80u8, 0x80u8,
+                ])
+                let sw_h16_hi = std.simd.u8x16.from_array([
+                    9u8, 8u8, 0x80u8, 0x80u8, 11u8, 10u8, 0x80u8, 0x80u8,
+                    13u8, 12u8, 0x80u8, 0x80u8, 15u8, 14u8, 0x80u8, 0x80u8,
+                ])
+                let sgn_m = std.simd.u32x4.splat(0x8000u32)
+                let mag_m = std.simd.u32x4.splat(0x7FFFu32)
+                let exp_m = std.simd.u32x4.splat(0x7C00u32)
+                let zero_u = std.simd.u32x4.splat(0u32)
+                let norm_add = std.simd.u32x4.splat(0x38000000u32)
+                let inf_or = std.simd.u32x4.splat(0x7F800000u32)
+                let tmp: [u8; 16] = [0u8; 16]
+                let i: u64 = 0u64
+                if st == 8u64 {
+                    while i + 2u64 <= limit {
+                        let raw = std.simd.u8x16.load(source, off)
+                        let h_lo = std.simd.u32x4.load(std.simd.u8x16.to_array(std.simd.u8x16.swizzle(raw, sw_h16)), 0u64)
+                        let em0 = (h_lo & mag_m) << std.simd.u32x4.splat(13u32)
+                        let ex0 = h_lo & exp_m
+                        let b0 = ((h_lo & sgn_m) << std.simd.u32x4.splat(16u32)) |
+                            std.simd.u32x4.select(ex0 == zero_u, zero_u, std.simd.u32x4.select(ex0 == exp_m, em0 | inf_or, em0 + norm_add))
+                        std.simd.u32x4.store(b0, mut tmp, 0u64)
+                        std.simd.f32x4.store_slice(std.simd.f32x4.load(tmp, 0u64), mut dst, d_off)
+
+                        let h_hi = std.simd.u32x4.load(std.simd.u8x16.to_array(std.simd.u8x16.swizzle(raw, sw_h16_hi)), 0u64)
+                        let em1 = (h_hi & mag_m) << std.simd.u32x4.splat(13u32)
+                        let ex1 = h_hi & exp_m
+                        let b1 = ((h_hi & sgn_m) << std.simd.u32x4.splat(16u32)) |
+                            std.simd.u32x4.select(ex1 == zero_u, zero_u, std.simd.u32x4.select(ex1 == exp_m, em1 | inf_or, em1 + norm_add))
+                        std.simd.u32x4.store(b1, mut tmp, 0u64)
+                        std.simd.f32x4.store_slice(std.simd.f32x4.load(tmp, 0u64), mut dst, d_off + 4u64)
+                        off = off + 16u64
+                        d_off = d_off + 8u64
+                        i = i + 2u64
+                    }
+                }
+                while i < limit {
+                    let w0 = ps3_core.read_be_u32(source, off)
+                    let w1 = ps3_core.read_be_u32(source, off + 4u64)
+                    dst[d_off] = half_bits_to_f32(w0 >> 16u32)
+                    dst[d_off + 1u64] = half_bits_to_f32(w0 & 0xFFFFu32)
+                    dst[d_off + 2u64] = half_bits_to_f32(w1 >> 16u32)
+                    dst[d_off + 3u64] = half_bits_to_f32(w1 & 0xFFFFu32)
+                    off = off + st
+                    d_off = d_off + 4u64
+                    i = i + 1u64
+                }
+                return limit
+            }
+            if n == 3u32 {
+                for _i in 0u64..limit {
+                    let w0 = ps3_core.read_be_u32(source, off)
+                    dst[d_off] = half_bits_to_f32(w0 >> 16u32)
+                    dst[d_off + 1u64] = half_bits_to_f32(w0 & 0xFFFFu32)
+                    dst[d_off + 2u64] = half_bits_to_f32(ps3_core.read_be_u16(source, off + 4u64).to_u32())
+                    dst[d_off + 3u64] = 1.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
+            if n == 2u32 {
+                for _i in 0u64..limit {
+                    let w0 = ps3_core.read_be_u32(source, off)
+                    dst[d_off] = half_bits_to_f32(w0 >> 16u32)
+                    dst[d_off + 1u64] = half_bits_to_f32(w0 & 0xFFFFu32)
+                    dst[d_off + 2u64] = 0.0f32
+                    dst[d_off + 3u64] = 1.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
             for _i in 0u64..limit {
                 dst[d_off] = if n >= 1u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off).to_u32()) } else { 0.0f32 }
-                dst[d_off + 1u64] = if n >= 2u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off + 2u64).to_u32()) } else { 0.0f32 }
-                dst[d_off + 2u64] = if n >= 3u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off + 4u64).to_u32()) } else { 0.0f32 }
-                dst[d_off + 3u64] = if n == 4u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off + 6u64).to_u32()) } else { 1.0f32 }
+                dst[d_off + 1u64] = 0.0f32
+                dst[d_off + 2u64] = 0.0f32
+                dst[d_off + 3u64] = 1.0f32
                 off = off + st
                 d_off = d_off + 4u64
             }
             return limit
         },
         1 => {
+            if n == 4u32 {
+                let sw_i16 = std.simd.u8x32.from_array([
+                    1u8, 0u8, 0x80u8, 0x80u8, 3u8, 2u8, 0x80u8, 0x80u8,
+                    5u8, 4u8, 0x80u8, 0x80u8, 7u8, 6u8, 0x80u8, 0x80u8,
+                    9u8, 8u8, 0x80u8, 0x80u8, 11u8, 10u8, 0x80u8, 0x80u8,
+                    13u8, 12u8, 0x80u8, 0x80u8, 15u8, 14u8, 0x80u8, 0x80u8,
+                ])
+                let sign_xor = std.simd.u8x32.from_array([
+                    0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8,
+                    0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8,
+                ])
+                let magic_or = std.simd.u8x32.from_array([
+                    0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8,
+                    0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8,
+                ])
+                let bias = std.simd.f32x8.splat(8421376.0f32)
+                let inv_div = std.simd.f32x4.splat(32767.0f32)
+                let i: u64 = 0u64
+                if st == 8u64 {
+                    while i + 2u64 <= limit {
+                        let raw16 = std.simd.u8x16.to_array(std.simd.u8x16.load(source, off))
+                        let raw32 = std.simd.u8x32.from_array([
+                            raw16[0], raw16[1], raw16[2], raw16[3], raw16[4], raw16[5], raw16[6], raw16[7],
+                            raw16[8], raw16[9], raw16[10], raw16[11], raw16[12], raw16[13], raw16[14], raw16[15],
+                            raw16[0], raw16[1], raw16[2], raw16[3], raw16[4], raw16[5], raw16[6], raw16[7],
+                            raw16[8], raw16[9], raw16[10], raw16[11], raw16[12], raw16[13], raw16[14], raw16[15],
+                        ])
+                        let u = (std.simd.u8x32.swizzle(raw32, sw_i16) ^ sign_xor) | magic_or
+                        let f = std.simd.f32x8.load(std.simd.u8x32.to_array(u), 0u64) - bias
+                        let fa = std.simd.f32x8.to_array(f)
+                        let lo = std.simd.f32x4.div(std.simd.f32x4.from_array([fa[0], fa[1], fa[2], fa[3]]), inv_div)
+                        let hi = std.simd.f32x4.div(std.simd.f32x4.from_array([fa[4], fa[5], fa[6], fa[7]]), inv_div)
+                        std.simd.f32x4.store_slice(lo, mut dst, d_off)
+                        std.simd.f32x4.store_slice(hi, mut dst, d_off + 4u64)
+                        off = off + 16u64
+                        d_off = d_off + 8u64
+                        i = i + 2u64
+                    }
+                }
+                while i < limit {
+                    let w0 = ps3_core.read_be_u32(source, off)
+                    let w1 = ps3_core.read_be_u32(source, off + 4u64)
+                    dst[d_off] = (w0 >> 16u32).to_u16().to_i16().to_f32() / 32767.0f32
+                    dst[d_off + 1u64] = (w0 & 0xFFFFu32).to_u16().to_i16().to_f32() / 32767.0f32
+                    dst[d_off + 2u64] = (w1 >> 16u32).to_u16().to_i16().to_f32() / 32767.0f32
+                    dst[d_off + 3u64] = (w1 & 0xFFFFu32).to_u16().to_i16().to_f32() / 32767.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                    i = i + 1u64
+                }
+                return limit
+            }
+            if n == 2u32 {
+                for _i in 0u64..limit {
+                    let w0 = ps3_core.read_be_u32(source, off)
+                    dst[d_off] = (w0 >> 16u32).to_u16().to_i16().to_f32() / 32767.0f32
+                    dst[d_off + 1u64] = (w0 & 0xFFFFu32).to_u16().to_i16().to_f32() / 32767.0f32
+                    dst[d_off + 2u64] = 0.0f32
+                    dst[d_off + 3u64] = 1.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
             for _i in 0u64..limit {
                 dst[d_off] = if n >= 1u32 { ps3_core.read_be_u16(source, off).to_i16().to_f32() / 32767.0f32 } else { 0.0f32 }
                 dst[d_off + 1u64] = if n >= 2u32 { ps3_core.read_be_u16(source, off + 2u64).to_i16().to_f32() / 32767.0f32 } else { 0.0f32 }
@@ -742,6 +894,65 @@ pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: 
             return limit
         },
         5 => {
+            if n == 4u32 {
+                let sw_i16 = std.simd.u8x32.from_array([
+                    1u8, 0u8, 0x80u8, 0x80u8, 3u8, 2u8, 0x80u8, 0x80u8,
+                    5u8, 4u8, 0x80u8, 0x80u8, 7u8, 6u8, 0x80u8, 0x80u8,
+                    9u8, 8u8, 0x80u8, 0x80u8, 11u8, 10u8, 0x80u8, 0x80u8,
+                    13u8, 12u8, 0x80u8, 0x80u8, 15u8, 14u8, 0x80u8, 0x80u8,
+                ])
+                let sign_xor = std.simd.u8x32.from_array([
+                    0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8,
+                    0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8,
+                ])
+                let magic_or = std.simd.u8x32.from_array([
+                    0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8,
+                    0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8, 0u8, 0u8, 0u8, 0x4Bu8,
+                ])
+                let bias = std.simd.f32x8.splat(8421376.0f32)
+                let i: u64 = 0u64
+                if st == 8u64 {
+                    while i + 2u64 <= limit {
+                        let raw16 = std.simd.u8x16.to_array(std.simd.u8x16.load(source, off))
+                        let raw32 = std.simd.u8x32.from_array([
+                            raw16[0], raw16[1], raw16[2], raw16[3], raw16[4], raw16[5], raw16[6], raw16[7],
+                            raw16[8], raw16[9], raw16[10], raw16[11], raw16[12], raw16[13], raw16[14], raw16[15],
+                            raw16[0], raw16[1], raw16[2], raw16[3], raw16[4], raw16[5], raw16[6], raw16[7],
+                            raw16[8], raw16[9], raw16[10], raw16[11], raw16[12], raw16[13], raw16[14], raw16[15],
+                        ])
+                        let u = (std.simd.u8x32.swizzle(raw32, sw_i16) ^ sign_xor) | magic_or
+                        let f = std.simd.f32x8.load(std.simd.u8x32.to_array(u), 0u64) - bias
+                        std.simd.f32x8.store_slice(f, mut dst, d_off)
+                        off = off + 16u64
+                        d_off = d_off + 8u64
+                        i = i + 2u64
+                    }
+                }
+                while i < limit {
+                    let w0 = ps3_core.read_be_u32(source, off)
+                    let w1 = ps3_core.read_be_u32(source, off + 4u64)
+                    dst[d_off] = (w0 >> 16u32).to_u16().to_i16().to_f32()
+                    dst[d_off + 1u64] = (w0 & 0xFFFFu32).to_u16().to_i16().to_f32()
+                    dst[d_off + 2u64] = (w1 >> 16u32).to_u16().to_i16().to_f32()
+                    dst[d_off + 3u64] = (w1 & 0xFFFFu32).to_u16().to_i16().to_f32()
+                    off = off + st
+                    d_off = d_off + 4u64
+                    i = i + 1u64
+                }
+                return limit
+            }
+            if n == 2u32 {
+                for _i in 0u64..limit {
+                    let w0 = ps3_core.read_be_u32(source, off)
+                    dst[d_off] = (w0 >> 16u32).to_u16().to_i16().to_f32()
+                    dst[d_off + 1u64] = (w0 & 0xFFFFu32).to_u16().to_i16().to_f32()
+                    dst[d_off + 2u64] = 0.0f32
+                    dst[d_off + 3u64] = 1.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
             for _i in 0u64..limit {
                 dst[d_off] = if n >= 1u32 { ps3_core.read_be_u16(source, off).to_i16().to_f32() } else { 0.0f32 }
                 dst[d_off + 1u64] = if n >= 2u32 { ps3_core.read_be_u16(source, off + 2u64).to_i16().to_f32() } else { 0.0f32 }

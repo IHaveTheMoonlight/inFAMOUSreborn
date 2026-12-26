@@ -787,24 +787,23 @@ pub fn native_ppu_0041D028_lanes_done(
     if off1 <= ps3_vm.VM_CHUNK_SIZE - 16u64 {
         let s1 = vm.page_dir[ci1]
         if s1 >= 0i32 {
-            let chunk = vm.chunks[s1.to_u64()].view_of()
-            let w0 = std.bytes.load_u32_be(chunk, off1)
-            let w1 = std.bytes.load_u32_be(chunk, off1 + 4u64)
-            let w2 = std.bytes.load_u32_be(chunk, off1 + 8u64)
-            let w3 = std.bytes.load_u32_be(chunk, off1 + 12u64)
-            m = w0 & 0xFFFFu32
-            let c1 = w1 >> 16u32
-            if c1 < m { m = c1 }
-            let c2 = w1 & 0xFFFFu32
-            if c2 < m { m = c2 }
-            let c3 = w2 >> 16u32
-            if c3 < m { m = c3 }
-            let c4 = w2 & 0xFFFFu32
-            if c4 < m { m = c4 }
-            let c5 = w3 >> 16u32
-            if c5 < m { m = c5 }
-            let c6 = w3 & 0xFFFFu32
-            if c6 < m { m = c6 }
+            let chunk = vm.chunks[s1.to_u64()].view_of()[off1..off1 + 16u64]
+            let hi = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 0u64))
+            let lo = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, 8u64))
+            let c0 = ((hi >> 32u64) & 0xFFFFu64).to_u32()
+            let c1 = ((hi >> 16u64) & 0xFFFFu64).to_u32()
+            let c2 = (hi & 0xFFFFu64).to_u32()
+            let c3 = (lo >> 48u64).to_u32()
+            let c4 = ((lo >> 32u64) & 0xFFFFu64).to_u32()
+            let c5 = ((lo >> 16u64) & 0xFFFFu64).to_u32()
+            let c6 = (lo & 0xFFFFu64).to_u32()
+            // Balanced min tree (depth 3 vs serial 6)
+            let m01 = if c0 < c1 { c0 } else { c1 }
+            let m23 = if c2 < c3 { c2 } else { c3 }
+            let m45 = if c4 < c5 { c4 } else { c5 }
+            let m03 = if m01 < m23 { m01 } else { m23 }
+            let m46 = if m45 < c6 { m45 } else { c6 }
+            m = if m03 < m46 { m03 } else { m46 }
         }
     } else {
         let v = vm.read_u128(slot)

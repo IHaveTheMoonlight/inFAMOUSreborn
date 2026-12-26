@@ -1810,21 +1810,34 @@ pub fn nv3089_blit(mut rsx: RsxState, mut gcm: GcmState, mut vm: ps3_vm.GuestVm)
                 let d_slot = vm.ensure_chunk((d_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64())
                 let s_slot_u = s_slot.to_u64()
                 let i: u64 = 0u64
-                while i + 64u64 <= span_bytes {
+                while i + 128u64 <= span_bytes {
                     let (v0, v1, v2, v3) = {
                         let sv_chunk = vm.chunks[s_slot_u].view_of()
                         (
-                            std.simd.u8x16.load_slice(sv_chunk, s_off + i),
-                            std.simd.u8x16.load_slice(sv_chunk, s_off + i + 16u64),
-                            std.simd.u8x16.load_slice(sv_chunk, s_off + i + 32u64),
-                            std.simd.u8x16.load_slice(sv_chunk, s_off + i + 48u64),
+                            std.simd.u8x32.load_slice(sv_chunk, s_off + i),
+                            std.simd.u8x32.load_slice(sv_chunk, s_off + i + 32u64),
+                            std.simd.u8x32.load_slice(sv_chunk, s_off + i + 64u64),
+                            std.simd.u8x32.load_slice(sv_chunk, s_off + i + 96u64),
                         )
                     }
                     let dv_chunk = vm.chunks[d_slot].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
-                    std.simd.u8x16.store_slice(v0, mut dv_chunk, d_off + i)
-                    std.simd.u8x16.store_slice(v1, mut dv_chunk, d_off + i + 16u64)
-                    std.simd.u8x16.store_slice(v2, mut dv_chunk, d_off + i + 32u64)
-                    std.simd.u8x16.store_slice(v3, mut dv_chunk, d_off + i + 48u64)
+                    std.simd.u8x32.store_slice(v0, mut dv_chunk, d_off + i)
+                    std.simd.u8x32.store_slice(v1, mut dv_chunk, d_off + i + 32u64)
+                    std.simd.u8x32.store_slice(v2, mut dv_chunk, d_off + i + 64u64)
+                    std.simd.u8x32.store_slice(v3, mut dv_chunk, d_off + i + 96u64)
+                    i = i + 128u64
+                }
+                while i + 64u64 <= span_bytes {
+                    let (v0, v1) = {
+                        let sv_chunk = vm.chunks[s_slot_u].view_of()
+                        (
+                            std.simd.u8x32.load_slice(sv_chunk, s_off + i),
+                            std.simd.u8x32.load_slice(sv_chunk, s_off + i + 32u64),
+                        )
+                    }
+                    let dv_chunk = vm.chunks[d_slot].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+                    std.simd.u8x32.store_slice(v0, mut dv_chunk, d_off + i)
+                    std.simd.u8x32.store_slice(v1, mut dv_chunk, d_off + i + 32u64)
                     i = i + 64u64
                 }
                 while i + 16u64 <= span_bytes {

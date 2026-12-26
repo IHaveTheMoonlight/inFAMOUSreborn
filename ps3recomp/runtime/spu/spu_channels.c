@@ -14,6 +14,14 @@
 
 #define SPU_CHANNELS_IMPL 1   /* v182b: no inline spu_wrch macro in its own TU (spu_context.h) */
 #include "../../libs/video/rsx_getenv_cache.h"   /* cached getenv(): SPU hot paths called getenv per PM run (2026-10-04) */
+/* Defined before spu_dma.h: its block-scope extern declaration then keeps this
+ * internal linkage, so this TU's hot-path calls still inline. */
+static inline int spu_fast_runtime(void)
+{
+    static int fast = -1;
+    if (__builtin_expect(fast < 0, 0)) { const char* e = getenv("PS3_FAST_RUNTIME"); fast = e && e[0] && e[0] != '0'; }
+    return fast;
+}
 #include "spu_dma.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
@@ -139,25 +147,35 @@ static inline __attribute__((always_inline)) void spu_ch_dma_copy(uint8_t* d, co
 }
 #elif defined(__SSE2__)
 #include <emmintrin.h>
+#if defined(__SSE4_1__)
+#include <smmintrin.h>
+#endif
 static inline int spu_line_eq_128(const uint8_t* a, const uint8_t* b)
 {
-    __m128i any = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +   0)),
-                                _mm_loadu_si128((const __m128i*)(const void*)(b +   0)));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  16)),
-                                          _mm_loadu_si128((const __m128i*)(const void*)(b +  16))));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  32)),
-                                          _mm_loadu_si128((const __m128i*)(const void*)(b +  32))));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  48)),
-                                          _mm_loadu_si128((const __m128i*)(const void*)(b +  48))));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  64)),
-                                          _mm_loadu_si128((const __m128i*)(const void*)(b +  64))));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  80)),
-                                          _mm_loadu_si128((const __m128i*)(const void*)(b +  80))));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  96)),
-                                          _mm_loadu_si128((const __m128i*)(const void*)(b +  96))));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a + 112)),
-                                          _mm_loadu_si128((const __m128i*)(const void*)(b + 112))));
+    __m128i x0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +   0)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b +   0)));
+    __m128i x1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  16)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b +  16)));
+    __m128i x2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  32)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b +  32)));
+    __m128i x3 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  48)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b +  48)));
+    __m128i x4 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  64)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b +  64)));
+    __m128i x5 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  80)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b +  80)));
+    __m128i x6 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a +  96)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b +  96)));
+    __m128i x7 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(a + 112)),
+                               _mm_loadu_si128((const __m128i*)(const void*)(b + 112)));
+    __m128i any = _mm_or_si128(
+        _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3)),
+        _mm_or_si128(_mm_or_si128(x4, x5), _mm_or_si128(x6, x7)));
+#if defined(__SSE4_1__)
+    return _mm_testz_si128(any, any);
+#else
     return _mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) == 0xFFFF;
+#endif
 }
 static inline void spu_line_copy_128(uint8_t* dst, const uint8_t* src)
 {
@@ -215,15 +233,22 @@ static inline int spu_line_eq_and_copy_128_if_eq(uint8_t* dst, const uint8_t* sr
     __m128i r5 = _mm_loadu_si128((const __m128i*)(const void*)(snap +  80));
     __m128i r6 = _mm_loadu_si128((const __m128i*)(const void*)(snap +  96));
     __m128i r7 = _mm_loadu_si128((const __m128i*)(const void*)(snap + 112));
-    __m128i any = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +   0)), r0);
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  16)), r1));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  32)), r2));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  48)), r3));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  64)), r4));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  80)), r5));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  96)), r6));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src + 112)), r7));
+    __m128i x0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +   0)), r0);
+    __m128i x1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  16)), r1);
+    __m128i x2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  32)), r2);
+    __m128i x3 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  48)), r3);
+    __m128i x4 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  64)), r4);
+    __m128i x5 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  80)), r5);
+    __m128i x6 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src +  96)), r6);
+    __m128i x7 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(src + 112)), r7);
+    __m128i any = _mm_or_si128(
+        _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3)),
+        _mm_or_si128(_mm_or_si128(x4, x5), _mm_or_si128(x6, x7)));
+#if defined(__SSE4_1__)
+    if (!_mm_testz_si128(any, any)) return 0;
+#else
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) != 0xFFFF) return 0;
+#endif
     _mm_storeu_si128((__m128i*)(void*)(dst +   0), r0);
     _mm_storeu_si128((__m128i*)(void*)(dst +  16), r1);
     _mm_storeu_si128((__m128i*)(void*)(dst +  32), r2);
@@ -265,15 +290,22 @@ static inline int spu_line_eq_and_diff32_128(
     __m128i r5 = _mm_loadu_si128((const __m128i*)(const void*)(snap +  80));
     __m128i r6 = _mm_loadu_si128((const __m128i*)(const void*)(snap +  96));
     __m128i r7 = _mm_loadu_si128((const __m128i*)(const void*)(snap + 112));
-    __m128i any = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +   0)), r0);
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  16)), r1));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  32)), r2));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  48)), r3));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  64)), r4));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  80)), r5));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  96)), r6));
-    any = _mm_or_si128(any, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem + 112)), r7));
+    __m128i x0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +   0)), r0);
+    __m128i x1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  16)), r1);
+    __m128i x2 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  32)), r2);
+    __m128i x3 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  48)), r3);
+    __m128i x4 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  64)), r4);
+    __m128i x5 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  80)), r5);
+    __m128i x6 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem +  96)), r6);
+    __m128i x7 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)(const void*)(mem + 112)), r7);
+    __m128i any = _mm_or_si128(
+        _mm_or_si128(_mm_or_si128(x0, x1), _mm_or_si128(x2, x3)),
+        _mm_or_si128(_mm_or_si128(x4, x5), _mm_or_si128(x6, x7)));
+#if defined(__SSE4_1__)
+    if (!_mm_testz_si128(any, any)) return 0;
+#else
     if (_mm_movemask_epi8(_mm_cmpeq_epi8(any, _mm_setzero_si128())) != 0xFFFF) return 0;
+#endif
     uint32_t m0 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls +   0)), r0)));
     uint32_t m1 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls +  16)), r1)));
     uint32_t m2 = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)(const void*)(ls +  32)), r2)));
@@ -1166,12 +1198,6 @@ void dep_dump_ea(uint32_t ea)
 }
 
 volatile long g_spu_putllc_conflicts = 0;
-static inline int spu_fast_runtime(void)
-{
-    static int fast = -1;
-    if (__builtin_expect(fast < 0, 0)) { const char* e = getenv("PS3_FAST_RUNTIME"); fast = e && e[0] && e[0] != '0'; }
-    return fast;
-}
 static int s_atom_diag = -1;       /* 0 = no atomic diagnostic envs set */
 static int s_llar_fast = -1;       /* 1 = v215 GETLLAR re-poll fast path ON */
 static int s_putllc_diff_off = -1; /* 0 = word-wise CAS diff commit, 1 = 128B memcpy */
@@ -1358,18 +1384,84 @@ static __attribute__((noinline, cold)) void spu_atom_ea_dump(
     }
 }
 
-static inline void spu_getllar_backoff(spu_context* ctx, uint32_t ea)
+/* Shared per-thread GETLLAR re-poll backoff state. Keyed by (ctx*, ea); the
+ * unchanged fast path can trust the key because every write to resv_line is
+ * followed by the slow helper updating this state. */
+typedef struct {
+    spu_context* ctx;
+    uint32_t ea;
+    uint32_t same;
+    uint8_t line[MFC_ATOMIC_LINE];
+} spu_llb_tls_t;
+static SPU_THREAD_LOCAL spu_llb_tls_t t_llb;
+
+static inline int spu_getllar_backoff_on(void)
 {
     static int s_bo = -1;
     if (__builtin_expect(s_bo < 0, 0)) { const char* e = getenv("SPU_SPIN_BACKOFF"); s_bo = (e && *e == '0') ? 0 : 1; }
     extern volatile int g_ab_mask;   /* v66 PS3_AB: bit5 flips the backoff */
-    if (!(s_bo ^ ((g_ab_mask >> 5) & 1))) return;
-    static SPU_THREAD_LOCAL uint32_t t_bea;
-    static SPU_THREAD_LOCAL uint32_t t_bsame;
-    static SPU_THREAD_LOCAL uint8_t t_bline[MFC_ATOMIC_LINE];
-    if (__builtin_expect(g_spu_bo_reset, 0)) { g_spu_bo_reset = 0; t_bsame = 0; }   /* v132 */
-    if (ea == t_bea && spu_line_eq_128(t_bline, ctx->resv_line)) {
-        if (t_bsame < 0xFFFFFFF0u) t_bsame++;
+    return s_bo ^ ((g_ab_mask >> 5) & 1);
+}
+
+static __attribute__((noinline)) void spu_getllar_backoff_thresholds(spu_context* ctx, uint32_t ea)
+{
+    static int s_fw = -1;
+    if (__builtin_expect(s_fw < 0, 0)) {
+        const char* e3 = getenv("SPU_TASK_FASTWAKE"); s_fw = (e3 && *e3 == '0') ? 0 : 1;
+        fprintf(stderr, "[SPU] v110 task fast wake: %s (SPU_TASK_FASTWAKE)\n", s_fw ? "ON" : "off");
+    }
+    extern
+#if defined(_MSC_VER)
+    __declspec(thread)
+#else
+    __thread
+#endif
+    int g_spu_async_task_tls;
+    extern volatile int g_v242a_llspin;
+    uint32_t cv_at = (s_fw && g_spu_async_task_tls) ? 256u : 50000u;
+    extern volatile unsigned g_v242a_ll_cv, g_v242a_ll_y;
+    uint32_t y_at = 2000u;
+    if (g_v242a_llspin) { if (cv_at > g_v242a_ll_cv) cv_at = g_v242a_ll_cv; y_at = g_v242a_ll_y; }
+    static int s_hot = -1;
+    if (__builtin_expect(s_hot < 0, 0)) {
+        const char* e4 = getenv("SPU_TASK_HOT_US"); s_hot = e4 ? atoi(e4) : 2000; if (s_hot < 0) s_hot = 0;
+        fprintf(stderr, "[SPU] v116 task hot polling window: %d us (SPU_TASK_HOT_US)\n", s_hot);
+    }
+    extern long long spu_task_last_change_us(int set);
+    if (s_hot && g_spu_async_task_tls && spu_task_last_change_us(0) + s_hot > spu_task_last_change_us(-1)) {
+        YieldProcessor();
+    } else if (t_llb.same >= cv_at) {
+        static int s_bs = -1;
+        if (__builtin_expect(s_bs < 0, 0)) { const char* e2 = getenv("SPU_SPIN_BACKOFF_SLEEP"); s_bs = (e2 && *e2 == '1') ? 1 : 0; }
+        uint64_t lpb = spu_lp_raw_begin();   /* v96a */
+        if (s_bs || !ctx->resv_valid) Sleep(1);
+        else {
+            AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+            if (ctx->resv_valid && spu_line_eq_128(vm_base + ea, t_llb.line))
+                SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                                          (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
+            ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+        }
+        spu_lp_raw_end(lpb, LP_BACKOFF);
+    } else if (t_llb.same >= y_at) {
+        uint64_t lpb = spu_lp_raw_begin();
+        SwitchToThread();
+        spu_lp_raw_end(lpb, LP_BACKOFF);
+    }
+}
+
+static inline void spu_getllar_backoff_common(spu_context* ctx, uint32_t ea, int fast)
+{
+    if (__builtin_expect(g_spu_bo_reset, 0)) { g_spu_bo_reset = 0; t_llb.same = 0; }   /* v132 */
+    int same;
+    if (fast)
+        same = (t_llb.ctx == ctx && t_llb.ea == ea) ||
+               (t_llb.ea == ea && spu_line_eq_128(t_llb.line, ctx->resv_line));
+    else
+        same = (t_llb.ea == ea && spu_line_eq_128(t_llb.line, ctx->resv_line));
+    if (__builtin_expect(same, 1)) {
+        t_llb.ctx = ctx;
+        if (t_llb.same < 0xFFFFFFF0u) t_llb.same++;
         { extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls; g_spu_spin_polls++; }
         extern
 #if defined(_MSC_VER)
@@ -1379,46 +1471,12 @@ static inline void spu_getllar_backoff(spu_context* ctx, uint32_t ea)
 #endif
         int g_spu_async_task_tls;
         extern volatile int g_v242a_llspin;
-        if (__builtin_expect(!g_spu_async_task_tls && t_bsame < 2000u && !g_v242a_llspin, 1))
+        if (__builtin_expect(!g_spu_async_task_tls && t_llb.same < 2000u && !g_v242a_llspin, 1))
             return;
-        static int s_fw = -1;
-        if (__builtin_expect(s_fw < 0, 0)) {
-            const char* e3 = getenv("SPU_TASK_FASTWAKE"); s_fw = (e3 && *e3 == '0') ? 0 : 1;
-            fprintf(stderr, "[SPU] v110 task fast wake: %s (SPU_TASK_FASTWAKE)\n", s_fw ? "ON" : "off");
-        }
-        uint32_t cv_at = (s_fw && g_spu_async_task_tls) ? 256u : 50000u;
-        extern volatile unsigned g_v242a_ll_cv, g_v242a_ll_y;
-        uint32_t y_at = 2000u;
-        if (g_v242a_llspin) { if (cv_at > g_v242a_ll_cv) cv_at = g_v242a_ll_cv; y_at = g_v242a_ll_y; }
-        static int s_hot = -1;
-        if (__builtin_expect(s_hot < 0, 0)) {
-            const char* e4 = getenv("SPU_TASK_HOT_US"); s_hot = e4 ? atoi(e4) : 2000; if (s_hot < 0) s_hot = 0;
-            fprintf(stderr, "[SPU] v116 task hot polling window: %d us (SPU_TASK_HOT_US)\n", s_hot);
-        }
-        extern long long spu_task_last_change_us(int set);
-        if (s_hot && g_spu_async_task_tls && spu_task_last_change_us(0) + s_hot > spu_task_last_change_us(-1)) {
-            YieldProcessor();
-        } else if (t_bsame >= cv_at) {
-            static int s_bs = -1;
-            if (__builtin_expect(s_bs < 0, 0)) { const char* e2 = getenv("SPU_SPIN_BACKOFF_SLEEP"); s_bs = (e2 && *e2 == '1') ? 1 : 0; }
-            uint64_t lpb = spu_lp_raw_begin();   /* v96a */
-            if (s_bs || !ctx->resv_valid) Sleep(1);
-            else {
-                AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-                if (ctx->resv_valid && spu_line_eq_128(vm_base + ea, t_bline))
-                    SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
-                                              (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
-                ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-            }
-            spu_lp_raw_end(lpb, LP_BACKOFF);
-        } else if (t_bsame >= y_at) {
-            uint64_t lpb = spu_lp_raw_begin();
-            SwitchToThread();
-            spu_lp_raw_end(lpb, LP_BACKOFF);
-        }
+        spu_getllar_backoff_thresholds(ctx, ea);
     } else {
-        t_bea = ea; t_bsame = 0;
-        spu_line_copy_128(t_bline, ctx->resv_line);
+        t_llb.ctx = ctx; t_llb.ea = ea; t_llb.same = 0;
+        spu_line_copy_128(t_llb.line, ctx->resv_line);
         extern
 #if defined(_MSC_VER)
         __declspec(thread)
@@ -1433,6 +1491,18 @@ static inline void spu_getllar_backoff(spu_context* ctx, uint32_t ea)
             ps3_ftl(2, ea, 0);
         }
     }
+}
+
+static inline void spu_getllar_backoff(spu_context* ctx, uint32_t ea)
+{
+    if (!spu_getllar_backoff_on()) { t_llb.ctx = NULL; return; }
+    spu_getllar_backoff_common(ctx, ea, 0);
+}
+
+static inline void spu_getllar_backoff_fast(spu_context* ctx, uint32_t ea)
+{
+    if (!spu_getllar_backoff_on()) return;
+    spu_getllar_backoff_common(ctx, ea, 1);
 }
 
 /* Returns 1 if `ea` (128-byte aligned) lies on an already-committed 64 KB guest page.
@@ -1480,6 +1550,7 @@ static inline int spu_mfc_atomic_fast(spu_context* ctx, uint32_t cmd)
             spu_line_eq_and_copy_128_if_eq(ls, mem, ctx->resv_line)) {
             if (__builtin_expect(g_yz_lockstep_on == 1, 0)) yz_lockstep_tick(ctx);
             ctx->atomic_stat = 4;
+            spu_getllar_backoff_fast(ctx, ea);
             return 1;
         }
         if (__builtin_expect(g_yz_lockstep_on == 1, 0)) yz_lockstep_tick(ctx);
@@ -1661,6 +1732,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
             if (__builtin_expect(g_spu_lp.on, 0)) { g_spu_lp.llar++; g_spu_lp.llar_rep++; }
             ctx->atomic_stat = 4;
             if (__builtin_expect(!spu_fast_runtime(), 0)) ctx->dbg_getllar++;
+            spu_getllar_backoff_fast(ctx, ea);
             return 1;
         }
         if (__builtin_expect(g_yz_lockstep_on == 1, 0)) yz_lockstep_tick(ctx);
@@ -3727,14 +3799,21 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
 extern uint32_t g_spu_interp_last_pc;
 typedef struct { spu_context* ctx; int in_job; uint32_t link; uint32_t entry; u128 gpr[128]; uint8_t pm_ls[0x3800]; } wws_job_snap;
 static wws_job_snap s_wws_snap[128];   /* was 32; 75+ PM contexts in the cutscene */
+static SPU_THREAD_LOCAL wws_job_snap* t_wws_snap_hit;
 static wws_job_snap* wws_snap_for(spu_context* ctx, int create)
 {
-    for (int i = 0; i < 128; i++) if (s_wws_snap[i].ctx == ctx) return &s_wws_snap[i];
-    if (!create) return 0;
+    wws_job_snap* c = t_wws_snap_hit;
+    if (c && c->ctx == ctx) return c;
+    for (int i = 0; i < 128; i++)
+        if (s_wws_snap[i].ctx == ctx) { t_wws_snap_hit = &s_wws_snap[i]; return &s_wws_snap[i]; }
+    if (!create) { t_wws_snap_hit = 0; return 0; }
     for (int i = 0; i < 128; i++)
         if (!s_wws_snap[i].ctx &&
-            __sync_bool_compare_and_swap(&s_wws_snap[i].ctx, (spu_context*)0, ctx))
+            __sync_bool_compare_and_swap(&s_wws_snap[i].ctx, (spu_context*)0, ctx)) {
+            t_wws_snap_hit = &s_wws_snap[i];
             return &s_wws_snap[i];
+        }
+    t_wws_snap_hit = 0;
     return 0;
 }
 static int wws_trap_skip_enabled(void)
@@ -4165,6 +4244,13 @@ static inline int spu_eq32_fast(const void* a, const void* b)
     __m256i x = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)a),
                                  _mm256_loadu_si256((const __m256i*)b));
     return _mm256_testz_si256(x, x);
+#elif defined(__SSE4_1__)
+    __m128i x0 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)a),
+                               _mm_loadu_si128((const __m128i*)b));
+    __m128i x1 = _mm_xor_si128(_mm_loadu_si128((const __m128i*)a + 1),
+                               _mm_loadu_si128((const __m128i*)b + 1));
+    __m128i x = _mm_or_si128(x0, x1);
+    return _mm_testz_si128(x, x);
 #elif defined(__SSE2__)
     const __m128i* pa = (const __m128i*)a;
     const __m128i* pb = (const __m128i*)b;
@@ -4244,6 +4330,14 @@ static __attribute__((noinline)) void spu_ib_resolve_full(spu_context* ctx);
  * function exists, then queue spu_indirect_branch, which ran both again (perf186 w2: refresh_ovl 2.3 % + lookup
  * 3.5 % left after v183, mostly this path). Same conditions and cache as the lean path in spu_indirect_branch;
  * NULL = not resolvable here (the caller then does exactly what it did before). Masks ctx->pc like the resolver. */
+static SPU_THREAD_LOCAL spu_context* t_ib_miss_ctx;
+static SPU_THREAD_LOCAL uint32_t t_ib_miss_pc;
+static inline spu_fn spu_ib_lean_miss(spu_context* ctx)
+{
+    t_ib_miss_ctx = ctx;
+    t_ib_miss_pc = ctx->pc;
+    return NULL;
+}
 spu_fn spu_ib_lean_resolve(spu_context* ctx)
 {
     ctx->pc &= SPU_LS_MASK;
@@ -4255,7 +4349,7 @@ spu_fn spu_ib_lean_resolve(spu_context* ctx)
         s_task_elf_count || s_task_entry_count ||
         (ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
          ctx->resident_code[2].image_id | ctx->resident_code[3].image_id))
-        return NULL;
+        return spu_ib_lean_miss(ctx);
     spu_wws_job_refresh_ovl_fast(ctx, pc);
     const int img = ctx->image_id, ovl = ctx->resident_ovl;
     const int rc = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active();
@@ -4282,6 +4376,7 @@ spu_fn spu_ib_lean_resolve(spu_context* ctx)
     spu_fn fn = ovl ? spu_lookup(pc, ovl) : NULL;
     if (!fn) fn = spu_lookup(pc, img);
     if (fn) { t_ib[k].pc = pc; t_ib[k].img = img; t_ib[k].ovl = ovl; t_ib[k].gen = gen; t_ib[k].rc = rc; t_ib[k].fn = fn; }
+    else { t_ib_miss_ctx = ctx; t_ib_miss_pc = pc; }
     return fn;
 }
 void spu_indirect_branch(spu_context* ctx)
@@ -4294,8 +4389,12 @@ void spu_indirect_branch(spu_context* ctx)
      * and falls into branch-to-0. All lifted funcs live below SPU_LS_SIZE, so
      * masking is a no-op for already-valid targets. */
     ctx->pc &= SPU_LS_MASK;
-    /* v156 lean path (see spu_ib_fast_init). */
-    if (__builtin_expect(s_ib_fast != 0, 1) && (s_ib_fast > 0 || spu_ib_fast_init())) {
+    const int lean_miss = (t_ib_miss_ctx == ctx && t_ib_miss_pc == ctx->pc);
+    t_ib_miss_ctx = NULL;
+    /* v156 lean path (see spu_ib_fast_init). If the caller already ran
+     * spu_ib_lean_resolve and it missed for this same target, don't repeat the
+     * same pre-pass/cache lookups -- go straight to the full resolver. */
+    if (!lean_miss && __builtin_expect(s_ib_fast != 0, 1) && (s_ib_fast > 0 || spu_ib_fast_init())) {
         const uint32_t pc = ctx->pc;
         if (!ctx->irq_saved && pc != 0 && pc != SPURS_PM_EXIT_TO_KERNEL_LS && pc != SPURS_PM_SELECT_WORKLOAD_LS &&
             pc != SPURS_TASKSET_PM_SYSCALL_LS && pc != 0xA00u && pc != 0x4A40u && pc != SPU_JOB_RETURN_LS &&

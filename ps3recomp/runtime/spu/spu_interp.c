@@ -68,12 +68,16 @@ void spu_interp_clear_pending_event(void)
 }
 
 /* ---- decode: 32-bit insn -> fields (mirrors spu_disasm.spu_decode order) ---- */
+/* Packed decode (16 bytes): keeps the 4096-entry decode cache 128 KB.
+ * Channel ops use the same 7-bit field as `ra` (bits 7..13 of the insn), so no
+ * separate ch byte is needed. */
 typedef struct {
     spu_op   op;
-    uint8_t  rt, ra, rb, rc, ch;
+    uint8_t  rt, ra, rb, rc;
     int32_t  imm;     /* sign/zero-extended immediate or shift, per format */
     uint32_t tgt;     /* absolute LS branch target (br-family) */
 } spu_ins;
+typedef char spu_ins_is_16[sizeof(spu_ins) == 16 ? 1 : -1];
 
 static int32_t sx(uint32_t v, int bits) {
     uint32_t m = 1u << (bits - 1);
@@ -86,7 +90,7 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
     uint32_t op10 = (insn >> 22) & 0x3FF, op11 = (insn >> 21) & 0x7FF;
     d->rt = insn & 0x7F; d->ra = (insn >> 7) & 0x7F;
     d->rb = (insn >> 14) & 0x7F; d->rc = (insn >> 21) & 0x7F;
-    d->ch = (insn >> 7) & 0x7F; d->imm = 0; d->tgt = 0;
+    d->imm = 0; d->tgt = 0;
     int32_t i10 = sx((insn >> 14) & 0x3FF, 10);
     int32_t i16 = sx((insn >> 7) & 0xFFFF, 16);
     uint32_t i18 = (insn >> 7) & 0x3FFFF;
@@ -154,6 +158,7 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
  * the code in local store changes (runtime-generated / per-batch code fragments). */
 #define SPU_DC_N 4096
 typedef struct { uint32_t pc, insn; spu_ins d; uint32_t gen, flags; } spu_dc_ent;   /* v98f stage 2: + gen/flags */
+typedef char spu_dc_ent_is_32[sizeof(spu_dc_ent) == 32 ? 1 : -1];
 static SPU_INTERP_TLS spu_dc_ent t_spu_dc[SPU_DC_N];
 /* v98f differential test (SPU_INTERP_DIFF): dry runs stop BEFORE any instruction with an effect
  * outside gpr/LS (channel ops, stop, iret, interrupt branches, conditional halts). */
@@ -358,9 +363,9 @@ static inline __attribute__((always_inline)) int spu_step_impl(spu_context* ctx,
     case SPU_rotqmbybi:DST = spu_rotqmbybi(A,B); break;
     case SPU_shlqbybi: DST = spu_shlqbybi(A,B); break;
     /* channels */
-    case SPU_wrch: SPU_DRY_GUARD(); spu_wrch(ctx, d.ch, DST); break;
-    case SPU_rdch: SPU_DRY_GUARD(); DST = spu_rdch(ctx, d.ch); break;
-    case SPU_rchcnt: SPU_DRY_GUARD(); DST = spu_splat_u32(spu_rchcnt(ctx, d.ch)); break;
+    case SPU_wrch: SPU_DRY_GUARD(); spu_wrch(ctx, d.ra, DST); break;
+    case SPU_rdch: SPU_DRY_GUARD(); DST = spu_rdch(ctx, d.ra); break;
+    case SPU_rchcnt: SPU_DRY_GUARD(); DST = spu_splat_u32(spu_rchcnt(ctx, d.ra)); break;
     /* hints / no-ops */
     case SPU_nop: case SPU_lnop: case SPU_sync: case SPU_dsync:
     case SPU_hbr: case SPU_hbra: case SPU_hbrr: case SPU_mtspr:
@@ -511,9 +516,10 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
     ctx->pc = start_lsa & 0x3FFFC;
     ctx->status = SPU_STATUS_RUNNING;
     uint64_t steps = 0;
+    const uint8_t* const ls = ctx->ls;
     for (;;) {
         uint32_t pc = ctx->pc, m = pc & SPU_LS_MASK;
-        uint32_t insn; memcpy(&insn, ctx->ls + m, 4);
+        uint32_t insn; memcpy(&insn, ls + m, 4);
 #if defined(__clang__) || defined(__GNUC__)
         insn = __builtin_bswap32(insn);
 #else
@@ -531,28 +537,30 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
                       | ((!lif && (g_abx & 0x10) && spu_plug_lookup(ctx, pc)) ? SPU_DCF_PLUG : 0u);
         }
         const uint32_t fl = ce->flags;
-        if (__builtin_expect(fl & SPU_DCF_A70, 0)) {   /* identical to the old loop */
-            if (t_spu_dry) { t_spu_dry_abort = 1; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 0; }
-            uint32_t sc = ((uint32_t)ctx->ls[0x27C4]<<24)|((uint32_t)ctx->ls[0x27C5]<<16)
-                        | ((uint32_t)ctx->ls[0x27C6]<<8) | ctx->ls[0x27C7];
-            if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
-                extern void spu_spurs_taskset_syscall(spu_context*);
-                int _save = ctx->image_id; ctx->image_id = 22;
-                spu_spurs_taskset_syscall(ctx);
-                ctx->image_id = _save;
-                ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
-                continue;
+        if (__builtin_expect(fl != 0u || (stop_lsa && pc == stop_lsa), 0)) {
+            if (fl & SPU_DCF_A70) {   /* identical to the old loop */
+                if (t_spu_dry) { t_spu_dry_abort = 1; ctx->status = SPU_STATUS_STOPPED_BY_HALT; return 0; }
+                uint32_t sc = ((uint32_t)ls[0x27C4]<<24)|((uint32_t)ls[0x27C5]<<16)
+                            | ((uint32_t)ls[0x27C6]<<8) | ls[0x27C7];
+                if (ctx->image_id == 22 || (ctx->policy_mode && sc == 0xA70u)) {
+                    extern void spu_spurs_taskset_syscall(spu_context*);
+                    int _save = ctx->image_id; ctx->image_id = 22;
+                    spu_spurs_taskset_syscall(ctx);
+                    ctx->image_id = _save;
+                    ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+                    continue;
+                }
             }
-        }
-        /* rejoin: same condition as the old loop; the bitmap only skips lookups that must miss
-         * (registered addresses are exact keys; the flag is re-derived whenever the registry grew). */
-        if (((stop_lsa && pc == stop_lsa) || ((fl & SPU_DCF_LIFTED) && spu_lifted_lookup(ctx, pc))) &&
-            ctx->image_id >= 0) {
-            g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; return pc;
-        }
-        if ((fl & SPU_DCF_PLUG) && steps && (g_abx & 0x10) && ctx->image_id >= 0) {   /* v135 */
-            g_spu_plug_rejoins++;
-            g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; return pc;
+            /* rejoin: same condition as the old loop; the bitmap only skips lookups that must miss
+             * (registered addresses are exact keys; the flag is re-derived whenever the registry grew). */
+            if (((stop_lsa && pc == stop_lsa) || ((fl & SPU_DCF_LIFTED) && spu_lifted_lookup(ctx, pc))) &&
+                ctx->image_id >= 0) {
+                g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; return pc;
+            }
+            if ((fl & SPU_DCF_PLUG) && steps && (g_abx & 0x10) && ctx->image_id >= 0) {   /* v135 */
+                g_spu_plug_rejoins++;
+                g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; return pc;
+            }
         }
         steps++;
         if (spu_step_impl(ctx, pc, insn, ce->d, 1)) {

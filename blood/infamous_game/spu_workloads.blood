@@ -59,6 +59,7 @@ pub struct SpuDispatchResult {
 pub struct SpuWorkloadRegistry {
     pub workloads: Vec<SpuWorkloadEntry>
     pub jobmods: Vec<JobmodEntry>
+    pub jobmod_ht: [u8; 64]
     pub workload_runs: u64
     pub jobmod_runs: u64
     pub active_image_id: i32
@@ -68,6 +69,7 @@ pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
     SpuWorkloadRegistry {
         workloads: [],
         jobmods: [],
+        jobmod_ht: [0u8; 64],
         workload_runs: 0u64,
         jobmod_runs: 0u64,
         active_image_id: 0,
@@ -115,6 +117,11 @@ pub fn SpuWorkloadRegistry.register_all_workloads(mut r: SpuWorkloadRegistry) {
     add_wl(mut r, 0xED2F48B7B9801EE9u64, 9, 0x00004080u32, "spu_0007_at_00700600.text", true, .EngineImage)
 }
 
+@inline(always)
+priv fn jobmod_hash_slot(lo: u64) -> u64 {
+    ((lo >> 14u64) ^ (lo >> 40u64)) & 63u64
+}
+
 priv fn add_jm(
     mut r: SpuWorkloadRegistry,
     image_id: i32,
@@ -127,6 +134,7 @@ priv fn add_jm(
     sig: [u8; 16],
     move extra_offsets: Vec<u32>,
 ) {
+    let idx = r.jobmods.len()
     r.jobmods.push(JobmodEntry {
         image_id,
         name: name.clone(),
@@ -139,6 +147,10 @@ priv fn add_jm(
         sig,
         extra_offsets,
     })
+    let slot = jobmod_hash_slot(std.bytes.load_u64_le(sig, 0u64))
+    if r.jobmod_ht[slot] == 0u8 && idx < 255u64 {
+        r.jobmod_ht[slot] = (idx + 1u64).to_u8()
+    }
 }
 
 /// Registers all 21 WWS jobmods (IDs 200..220) with exact 16-byte signatures,
@@ -257,10 +269,48 @@ pub fn SpuWorkloadRegistry.lookup_workload(r: SpuWorkloadRegistry, image_bytes: 
     r.find_workload_by_hash(h)
 }
 
+@inline(always)
+priv fn jobmod_static_name(image_id: i32) -> str {
+    match image_id {
+        200 => "jobmod_0308a0f1346d_e4E10",
+        201 => "jobmod_153e826b5ad3_e64E0",
+        202 => "jobmod_2e6aac472eee_eC2C0",
+        203 => "jobmod_42f77b31ebf2_e0080",
+        204 => "jobmod_44377568bd76_e0080",
+        205 => "jobmod_50f371dc382d_e3D90",
+        206 => "jobmod_542edebc6499_e0080",
+        207 => "jobmod_54e4b59fdaf0_e2128",
+        208 => "jobmod_68fb7b34a4d0_e0080",
+        209 => "jobmod_6cbbde2f1bfc_e9D68",
+        210 => "jobmod_885c18ea5ccd_e4AE8",
+        211 => "jobmod_8be4e1baa334_e27D0",
+        212 => "jobmod_be8baeee50c2_e9A70",
+        213 => "jobmod_c4539324c102_eBAC8",
+        214 => "jobmod_c83dc5b0b7ee_e6790",
+        215 => "jobmod_cbe85abb417c_e12058",
+        216 => "jobmod_cdea34a3d08b_e2728",
+        217 => "jobmod_d3e362549616_e23F8",
+        218 => "jobmod_d46637430ef9_e5BB8",
+        219 => "jobmod_dd9ad41fb76a_e0BE0",
+        220 => "jobmod_e8de8458194f_eDF40",
+        _ => "",
+    }
+}
+
 @inline
 priv fn find_jobmod_by_u64s(r: SpuWorkloadRegistry, lo: u64, hi: u64) -> Option<u64> {
     let jms = r.jobmods.view_of()
     let n = jms.len()
+    let h = r.jobmod_ht[jobmod_hash_slot(lo)]
+    if h != 0u8 {
+        let idx = (h - 1u8).to_u64()
+        if idx < n {
+            let s = jms[idx].sig
+            if std.bytes.load_u64_le(s, 0u64) == lo && std.bytes.load_u64_le(s, 8u64) == hi {
+                return .Some(idx)
+            }
+        }
+    }
     for i in 0u64..n {
         let s = jms[i].sig
         if std.bytes.load_u64_le(s, 0u64) == lo {
@@ -351,29 +401,15 @@ pub fn SpuWorkloadRegistry.dispatch_workload(
     r.dispatch_workload_by_hash(mut spu, h)
 }
 
-/// Native pure-Blood WWS jobmod handler.
-/// For world-cull jobmod_50f371dc382d_e3D90 (id 205), scales LOD switch table entries
-/// in SPU local store at 0x4000+ when header magic SPU_LOD_TABLE_LS_MAGIC is present.
+@cold
 @overflow(wrap)
-pub fn SpuWorkloadRegistry.dispatch_jobmod(
+priv fn dispatch_jobmod_slow(
     mut r: SpuWorkloadRegistry,
     mut spu: ps3_cpu_state.SpuContext,
-    job_bytes: [u8],
+    lo: u64,
+    hi: u64,
     lod_factor: f32,
 ) -> SpuDispatchResult {
-    if job_bytes.len() < 16u64 {
-        return SpuDispatchResult {
-            matched: false,
-            image_id: 0,
-            entry_pc: 0u32,
-            name: "",
-            stop_code: 0u32,
-            runs: r.jobmod_runs,
-            lod_factor_applied: 1.0f32,
-        }
-    }
-    let lo = std.bytes.load_u64_le(job_bytes, 0u64)
-    let hi = std.bytes.load_u64_le(job_bytes, 8u64)
     let found = find_jobmod_by_u64s(r, lo, hi)
     let .Some(idx) = found else {
         return SpuDispatchResult {
@@ -388,7 +424,8 @@ pub fn SpuWorkloadRegistry.dispatch_jobmod(
     }
     let id = r.jobmods[idx].image_id
     let entry = r.jobmods[idx].entry
-    let name = r.jobmods[idx].name.clone()
+    let sname = jobmod_static_name(id)
+    let name = if sname.len() > 0u64 { sname } else { r.jobmods[idx].name.clone() }
     r.active_image_id = id
     r.jobmod_runs = r.jobmod_runs + 1u64
     spu.image_id = id
@@ -396,7 +433,6 @@ pub fn SpuWorkloadRegistry.dispatch_jobmod(
 
     let applied_lod: f32 = 1.0f32
     if id == SPU_JOBMOD_WORLD_CULL_ID && lod_factor > 0.0f32 && lod_factor != 1.0f32 {
-        // World-cull LOD switch table hook (spu/jobmod_50f371dc382d_e3D90/lodx_v231.h)
         if spu.ls_read_u32(SPU_JOBMOD_BASE_LS) == SPU_LOD_TABLE_LS_MAGIC {
             let count = spu.ls_read_u32(SPU_JOBMOD_BASE_LS + 4u32)
             let clamped = if count > 16u32 { 16u32 } else { count }
@@ -420,4 +456,62 @@ pub fn SpuWorkloadRegistry.dispatch_jobmod(
         runs: r.jobmod_runs,
         lod_factor_applied: applied_lod,
     }
+}
+
+/// Native pure-Blood WWS jobmod handler.
+/// For world-cull jobmod_50f371dc382d_e3D90 (id 205), scales LOD switch table entries
+/// in SPU local store at 0x4000+ when header magic SPU_LOD_TABLE_LS_MAGIC is present.
+@overflow(wrap)
+pub fn SpuWorkloadRegistry.dispatch_jobmod(
+    mut r: SpuWorkloadRegistry,
+    mut spu: ps3_cpu_state.SpuContext,
+    job_bytes: [u8],
+    lod_factor: f32,
+) -> SpuDispatchResult {
+    if job_bytes.len() < 16u64 {
+        return SpuDispatchResult {
+            matched: false,
+            image_id: 0,
+            entry_pc: 0u32,
+            name: "",
+            stop_code: 0u32,
+            runs: r.jobmod_runs,
+            lod_factor_applied: 1.0f32,
+        }
+    }
+    let lo = std.bytes.load_u64_le(job_bytes, 0u64)
+    let hi = std.bytes.load_u64_le(job_bytes, 8u64)
+    let h = r.jobmod_ht[jobmod_hash_slot(lo)]
+    if h != 0u8 && lod_factor == 1.0f32 {
+        let idx = (h - 1u8).to_u64()
+        let jms = r.jobmods.view_of()
+        if idx < jms.len() {
+            let s = jms[idx].sig
+            if std.bytes.load_u64_le(s, 0u64) == lo && std.bytes.load_u64_le(s, 8u64) == hi {
+                let id = jms[idx].image_id
+                let entry = jms[idx].entry
+                let name = jobmod_static_name(id)
+                if name.len() > 0u64 {
+                    let runs = r.jobmod_runs + 1u64
+                    let stop_code = 0x2000u32 + id.to_u32()
+                    r.active_image_id = id
+                    r.jobmod_runs = runs
+                    spu.image_id = id
+                    spu.pc = entry
+                    spu.stop_code = stop_code
+                    spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+                    return SpuDispatchResult {
+                        matched: true,
+                        image_id: id,
+                        entry_pc: entry,
+                        name,
+                        stop_code,
+                        runs,
+                        lod_factor_applied: 1.0f32,
+                    }
+                }
+            }
+        }
+    }
+    dispatch_jobmod_slow(mut r, mut spu, lo, hi, lod_factor)
 }

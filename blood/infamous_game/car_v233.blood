@@ -344,6 +344,7 @@ pub fn CarV233State.add_vmodel(mut s: CarV233State, model_ea: u32) {
     s.num_vmodels = s.num_vmodels + 1u64
 }
 
+@inline
 @overflow(wrap)
 pub fn CarV233State.find_inst(mut s: CarV233State, inst: u32, add: bool) -> Option<u64> {
     let h = ((inst * 2654435761u32) >> 19u32).to_u64() & 8191u64
@@ -374,7 +375,50 @@ priv fn view_index(mut s: CarV233State, view_ea: u32) -> u64 {
     7u64
 }
 
+@cold
+@overflow(wrap)
+priv fn car_on_slot_changed(
+    mut s: CarV233State,
+    mut vm: ps3_vm.GuestVm,
+    i: u64,
+    sl: u32,
+    obj: u32,
+    prev: u32,
+) {
+    let px = vm.read_f32(sl + SLOT_OFF_POS)
+    let py = vm.read_f32(sl + SLOT_OFF_POS + 4u32)
+    let pz = vm.read_f32(sl + SLOT_OFF_POS + 8u32)
+    if prev != 0u32 {
+        s.despawn_n = s.despawn_n + 1u64
+    }
+    s.slot_obj[i] = obj
+    if obj != 0u32 {
+        let cp = vm.read_u128(EA_COLE_POS)
+        s.cole_pos[0] = std.f32.from_bits(cp.w0)
+        s.cole_pos[1] = std.f32.from_bits(cp.w1)
+        s.cole_pos[2] = std.f32.from_bits(cp.w2)
+        let inst = vm.read_u32(obj + OBJ_OFF_INST)
+        if car_va(inst) {
+            let model = vm.read_u32(inst)
+            s.add_vmodel(model)
+            if s.find_inst(inst, true) is .Some(idx) {
+                if (s.tab[idx].flags & CAR_F_TRAFFIC) == 0u8 {
+                    s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
+                }
+            }
+        }
+        let dc = car_dist3(px, py, pz, s.cam_pos[0], s.cam_pos[1], s.cam_pos[2])
+        let ang = car_view_angle(s.cam_pos[0], s.cam_pos[1], s.cole_pos[0], s.cole_pos[1], px, py)
+        s.spawn_n = s.spawn_n + 1u64
+        if ang < 50.0f32 { s.spawn_front = s.spawn_front + 1u64 }
+        if dc < 6000.0f32 { s.spawn_lt60 = s.spawn_lt60 + 1u64 }
+        let bucket: u64 = if dc >= 15000.0f32 { 15u64 } else { (dc / 1000.0f32).to_u64() }
+        s.spawn_hist[bucket] = s.spawn_hist[bucket] + 1u64
+    }
+}
+
 /// Exact port of carv::traffic_tick().
+@inline
 @overflow(wrap)
 pub fn CarV233State.traffic_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, ab_phase: i32) {
     let active = s.knobs_now(ab_phase)
@@ -417,36 +461,15 @@ pub fn CarV233State.traffic_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, ab
                 let inst = vm.read_u32(obj + OBJ_OFF_INST)
                 if car_va(inst) {
                     if s.find_inst(inst, true) is .Some(idx) {
-                        s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
+                        if (s.tab[idx].flags & CAR_F_TRAFFIC) == 0u8 {
+                            s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
+                        }
                     }
                 }
             }
             continue
         }
-        let px = vm.read_f32(sl + SLOT_OFF_POS)
-        let py = vm.read_f32(sl + SLOT_OFF_POS + 4u32)
-        let pz = vm.read_f32(sl + SLOT_OFF_POS + 8u32)
-        if prev != 0u32 {
-            s.despawn_n = s.despawn_n + 1u64
-        }
-        s.slot_obj[i] = obj
-        if obj != 0u32 {
-            let inst = vm.read_u32(obj + OBJ_OFF_INST)
-            if car_va(inst) {
-                let model = vm.read_u32(inst)
-                s.add_vmodel(model)
-                if s.find_inst(inst, true) is .Some(idx) {
-                    s.tab[idx].flags = s.tab[idx].flags | CAR_F_TRAFFIC
-                }
-            }
-            let dc = car_dist3(px, py, pz, s.cam_pos[0], s.cam_pos[1], s.cam_pos[2])
-            let ang = car_view_angle(s.cam_pos[0], s.cam_pos[1], s.cole_pos[0], s.cole_pos[1], px, py)
-            s.spawn_n = s.spawn_n + 1u64
-            if ang < 50.0f32 { s.spawn_front = s.spawn_front + 1u64 }
-            if dc < 6000.0f32 { s.spawn_lt60 = s.spawn_lt60 + 1u64 }
-            let bucket: u64 = if dc >= 15000.0f32 { 15u64 } else { (dc / 1000.0f32).to_u64() }
-            s.spawn_hist[bucket] = s.spawn_hist[bucket] + 1u64
-        }
+        car_on_slot_changed(mut s, mut vm, i, sl, obj, prev)
     }
 }
 
@@ -455,10 +478,6 @@ pub fn CarV233State.frame_tick(mut s: CarV233State, mut vm: ps3_vm.GuestVm, fram
         let _ = s.init_constants(vm)
     }
     s.frame = frame
-    let cp = vm.read_u128(EA_COLE_POS)
-    s.cole_pos[0] = std.f32.from_bits(cp.w0)
-    s.cole_pos[1] = std.f32.from_bits(cp.w1)
-    s.cole_pos[2] = std.f32.from_bits(cp.w2)
     s.traffic_tick(mut vm, ab_phase)
 }
 

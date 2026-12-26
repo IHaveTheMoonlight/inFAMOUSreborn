@@ -222,12 +222,16 @@ pub fn InfamousSession.tick_frame(mut s: InfamousSession, now_ns: u64) -> FrameT
     let vblanks = s.clock.tick_vblank_due(now_ns)
     s.vblank_ticks = s.vblank_ticks + vblanks.to_u64()
 
-    let flipped = false
-    if s.take_flip_pending() || (s.flip_requests != s.last_presented_flip) {
+    let flipped = s.flip_pending
+    if flipped {
+        s.flip_pending = false
+    } else {
+        flipped = s.flip_requests != s.last_presented_flip
+    }
+    if flipped {
         s.last_presented_flip = s.flip_requests
         s.frames_presented = s.frames_presented + 1u64
         s.clock.record_flip()
-        flipped = true
     }
 
     s.fifo_drains = s.fifo_drains + 1u64

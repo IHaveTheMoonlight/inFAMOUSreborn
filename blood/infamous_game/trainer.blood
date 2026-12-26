@@ -319,7 +319,7 @@ priv fn tr_f32_abs(x: f32) -> f32 {
 
 /// Majority vote over the 5 player pointer slots (requires >= 2 matching pointers & valid HP range).
 /// Also returns (mx, cur) fetched in a single big-endian u64 read to eliminate redundant VM lookups.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn trainer_player_object_with_hp(vm: ps3_vm.GuestVm) -> (u32, f32, f32) {
     let v0 = vm.read_u32(0x0091032Cu32)
@@ -705,6 +705,116 @@ priv fn kill_matching(mut t: TrainerState, mut vm: ps3_vm.GuestVm, which: u32) -
     killed
 }
 
+@inline(always)
+priv fn tr_f32_finite(x: f32) -> bool {
+    (std.f32.to_bits(x) & 0x7F800000u32) != 0x7F800000u32
+}
+
+@cold
+@overflow(wrap)
+priv fn trainer_tick_rare(
+    mut t: TrainerState,
+    mut vm: ps3_vm.GuestVm,
+    now_ms: u64,
+    obj: u32,
+    mut report: TrainerTickReport,
+) {
+    // Player Model choice state machine
+    if t.model_req != t.active_model_choice {
+        t.release_standin(mut vm)
+        t.active_model_choice = t.model_req
+        t.char_err = 0
+        if t.model_req == .Cole {
+            t.model_status = 0
+            t.model_show_id = 0u32
+        } else if t.model_req.char_spec() is .Some(spec) {
+            if obj != 0u32 {
+                t.requested_pack_oid = spec.pack_oid
+                t.model_status = 3
+            } else {
+                t.model_status = -2
+                t.char_err = 4
+            }
+        } else if t.model_req == .NearbyPed {
+            t.model_status = if obj != 0u32 { 1 } else { -1 }
+        }
+    }
+    if obj != 0u32 && t.standin_ea != 0u32 && t.standin_live {
+        trainer_standin_place(mut vm, t.standin_ea, obj)
+        let smx = vm.read_f32(t.standin_ea + TR_OFF_HP_MAX)
+        if smx > 0.0f32 && smx < 1000000.0f32 && vm.read_f32(t.standin_ea + TR_OFF_HP) > 0.0f32 {
+            vm.write_f32(t.standin_ea + TR_OFF_HP, smx)
+        }
+    }
+
+    // Hide Cole (draw + shadow lists)
+    let want_hide = t.hide_cole || t.standin_live
+    if obj != 0u32 && want_hide {
+        let body = trainer_entity_list_remove(mut vm, TR_DRAW_LIST_LO, obj + TR_OFF_DRAW_SLOT)
+        let shadow = trainer_entity_list_remove(mut vm, TR_SHADOW_LIST_LO, obj + TR_OFF_SHADOW_SLOT)
+        if body && shadow {
+            t.hidden_cole_obj = obj
+            report.cole_hidden = true
+        }
+    } else if obj != 0u32 && t.hidden_cole_obj != 0u32 {
+        if obj == t.hidden_cole_obj &&
+           (vm.read_u32(obj + TR_OFF_DRAW_SLOT + 4u32).to_i32() < 0 ||
+            vm.read_u32(obj + TR_OFF_SHADOW_SLOT + 4u32).to_i32() < 0) {
+            report.refresh_requested = true
+        }
+        t.hidden_cole_obj = 0u32
+    }
+
+    // XP (+1000 per press to both spendable and lifetime total)
+    let xp_n = t.req_xp_steps
+    t.req_xp_steps = 0
+    if xp_n != 0 {
+        let xp = vm.read_u32(TR_XP_EA)
+        let tot = vm.read_u32(TR_XP_TOTAL_EA)
+        if xp < 10000000u32 && tot < 100000000u32 && tot >= xp && xp_n > 0 {
+            let add = TR_XP_STEP * xp_n.to_u32()
+            vm.write_u32(TR_XP_EA, xp + add)
+            vm.write_u32(TR_XP_TOTAL_EA, tot + add)
+            t.res_xp = (xp + add).to_i32()
+            t.res_xp_ms = now_ms
+            report.xp_updated = true
+        } else {
+            t.res_xp = -1
+            t.res_xp_ms = now_ms
+        }
+    }
+
+    // Karma (+/- 100 per press)
+    let k_n = t.req_karma_steps
+    t.req_karma_steps = 0
+    if k_n != 0 {
+        let k = vm.read_f32(TR_KARMA_EA)
+        if tr_f32_finite(k) && tr_f32_abs(k) < 100000.0f32 {
+            vm.write_f32(TR_KARMA_EA, k + TR_KARMA_STEP * k_n.to_f32())
+            report.karma_updated = true
+        }
+    }
+
+    // Kills (enemies / civilians)
+    let km = t.req_kill_mask
+    t.req_kill_mask = 0u32
+    if km != 0u32 {
+        t.last_kill_events = []
+        if (km & TR_KILL_ENEMIES) != 0u32 {
+            let n = kill_matching(mut t, mut vm, TR_KILL_ENEMIES)
+            t.res_enemies = n
+            t.res_enemies_ms = now_ms
+            report.enemies_killed = n
+        }
+        if (km & TR_KILL_CIVILIANS) != 0u32 {
+            let n = kill_matching(mut t, mut vm, TR_KILL_CIVILIANS)
+            t.res_civilians = n
+            t.res_civilians_ms = now_ms
+            report.civilians_killed = n
+        }
+    }
+}
+
 /// Executes one frame of trainer cheats directly against GuestVm (main PPU thread).
 pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u64) -> TrainerTickReport {
     let report = TrainerTickReport {
@@ -780,105 +890,17 @@ pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u6
         let epair = vm.read_u64(obj + TR_OFF_ENERGY)
         let e = std.f32.from_bits((epair >> 32u64).to_u32())
         let emx = std.f32.from_bits(epair.to_u32())
-        if emx >= 1.0f32 && emx <= 100000.0f32 && std.f32.is_finite(e) && e < emx {
+        if emx >= 1.0f32 && emx <= 100000.0f32 && tr_f32_finite(e) && e < emx {
             vm.write_f32(obj + TR_OFF_ENERGY, emx)
             report.energy_updated = true
         }
     }
 
-    // Player Model choice state machine
-    if t.model_req != t.active_model_choice {
-        t.release_standin(mut vm)
-        t.active_model_choice = t.model_req
-        t.char_err = 0
-        if t.model_req == .Cole {
-            t.model_status = 0
-            t.model_show_id = 0u32
-        } else if t.model_req.char_spec() is .Some(spec) {
-            if obj != 0u32 {
-                t.requested_pack_oid = spec.pack_oid
-                t.model_status = 3
-            } else {
-                t.model_status = -2
-                t.char_err = 4
-            }
-        } else if t.model_req == .NearbyPed {
-            t.model_status = if obj != 0u32 { 1 } else { -1 }
-        }
-    }
-    if obj != 0u32 && t.standin_ea != 0u32 && t.standin_live {
-        trainer_standin_place(mut vm, t.standin_ea, obj)
-        let smx = vm.read_f32(t.standin_ea + TR_OFF_HP_MAX)
-        if smx > 0.0f32 && smx < 1000000.0f32 && vm.read_f32(t.standin_ea + TR_OFF_HP) > 0.0f32 {
-            vm.write_f32(t.standin_ea + TR_OFF_HP, smx)
-        }
-    }
-
-    // Hide Cole (draw + shadow lists)
-    let want_hide = t.hide_cole || t.standin_live
-    if obj != 0u32 && want_hide {
-        let body = trainer_entity_list_remove(mut vm, TR_DRAW_LIST_LO, obj + TR_OFF_DRAW_SLOT)
-        let shadow = trainer_entity_list_remove(mut vm, TR_SHADOW_LIST_LO, obj + TR_OFF_SHADOW_SLOT)
-        if body && shadow {
-            t.hidden_cole_obj = obj
-            report.cole_hidden = true
-        }
-    } else if obj != 0u32 && t.hidden_cole_obj != 0u32 {
-        if obj == t.hidden_cole_obj &&
-           (vm.read_u32(obj + TR_OFF_DRAW_SLOT + 4u32).to_i32() < 0 ||
-            vm.read_u32(obj + TR_OFF_SHADOW_SLOT + 4u32).to_i32() < 0) {
-            report.refresh_requested = true
-        }
-        t.hidden_cole_obj = 0u32
-    }
-
-    // XP (+1000 per press to both spendable and lifetime total)
-    let xp_n = t.req_xp_steps
-    t.req_xp_steps = 0
-    if xp_n != 0 {
-        let xp = vm.read_u32(TR_XP_EA)
-        let tot = vm.read_u32(TR_XP_TOTAL_EA)
-        if xp < 10000000u32 && tot < 100000000u32 && tot >= xp && xp_n > 0 {
-            let add = TR_XP_STEP * xp_n.to_u32()
-            vm.write_u32(TR_XP_EA, xp + add)
-            vm.write_u32(TR_XP_TOTAL_EA, tot + add)
-            t.res_xp = (xp + add).to_i32()
-            t.res_xp_ms = now_ms
-            report.xp_updated = true
-        } else {
-            t.res_xp = -1
-            t.res_xp_ms = now_ms
-        }
-    }
-
-    // Karma (+/- 100 per press)
-    let k_n = t.req_karma_steps
-    t.req_karma_steps = 0
-    if k_n != 0 {
-        let k = vm.read_f32(TR_KARMA_EA)
-        if std.f32.is_finite(k) && tr_f32_abs(k) < 100000.0f32 {
-            vm.write_f32(TR_KARMA_EA, k + TR_KARMA_STEP * k_n.to_f32())
-            report.karma_updated = true
-        }
-    }
-
-    // Kills (enemies / civilians)
-    let km = t.req_kill_mask
-    t.req_kill_mask = 0u32
-    if km != 0u32 {
-        t.last_kill_events = []
-        if (km & TR_KILL_ENEMIES) != 0u32 {
-            let n = kill_matching(mut t, mut vm, TR_KILL_ENEMIES)
-            t.res_enemies = n
-            t.res_enemies_ms = now_ms
-            report.enemies_killed = n
-        }
-        if (km & TR_KILL_CIVILIANS) != 0u32 {
-            let n = kill_matching(mut t, mut vm, TR_KILL_CIVILIANS)
-            t.res_civilians = n
-            t.res_civilians_ms = now_ms
-            report.civilians_killed = n
-        }
+    if t.model_req != t.active_model_choice ||
+       (t.standin_ea != 0u32 && t.standin_live) ||
+       t.hide_cole || t.standin_live || t.hidden_cole_obj != 0u32 ||
+       t.req_xp_steps != 0 || t.req_karma_steps != 0 || t.req_kill_mask != 0u32 {
+        trainer_tick_rare(mut t, mut vm, now_ms, obj, mut report)
     }
     report
 }

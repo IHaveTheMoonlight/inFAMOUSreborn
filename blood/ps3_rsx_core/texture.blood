@@ -1883,7 +1883,20 @@ pub fn rsx_texture_decode_fast32(mut dst: [u8], dst_pitch: u32, src: [u8], w: u3
                         1u8, 2u8, 3u8, 0u8, 5u8, 6u8, 7u8, 4u8, 9u8, 10u8, 11u8, 8u8, 13u8, 14u8, 15u8, 12u8,
                     ])
                     if !is_d8 {
-                        if w >= 16u32 && dp == 512u64 {
+                        if w == 128u32 && h == 128u32 && dp == 512u64 {
+                            // Sequential Morton 16x16 source walk (1 KiB contiguous src/iter,
+                            // zero LUT jumps, keeps L1d/L2 prefetcher locked on Zen 2).
+                            let t: u64 = 0u64
+                            while t < 64u64 {
+                                let dx = ((t & 1u64) << 6u64) | (((t >> 2u64) & 1u64) << 7u64) | (((t >> 4u64) & 1u64) << 8u64)
+                                let dy = (((t >> 1u64) & 1u64) << 13u64) | (((t >> 3u64) & 1u64) << 14u64) | (((t >> 5u64) & 1u64) << 15u64)
+                                let s = t << 10u64
+                                let d = dy | dx
+                                store_16x8_morton_tile_avx2_argb_p512(src, s, mut dst, d, idx_argb32)
+                                store_16x8_morton_tile_avx2_argb_p512(src, s + 512u64, mut dst, d + 4096u64, idx_argb32)
+                                t = t + 1u64
+                            }
+                        } else if w >= 16u32 && dp == 512u64 {
                             let y: u32 = 0u32
                             while y < h {
                                 let sy = MORTON_2D_LUT[y.to_u64()].to_u64() << 3u64

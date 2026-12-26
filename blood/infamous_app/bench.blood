@@ -1044,37 +1044,29 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
     if should_run("rsx_10215_draw_frame_pipeline", filter) {
         // Mirrors real inFamous Empire City frame: 10,215 draws with SRV hash + PSO dedup
         let draws: u64 = 10215u64
-        let tex_keys = Vec.with_capacity<u64>(draws)
-        let pso_keys = Vec.with_capacity<u64>(draws)
+        let tex_lo = Vec.with_capacity<u32>(draws)
+        let tex_hi = Vec.with_capacity<u32>(draws)
+        let pso_lo = Vec.with_capacity<u32>(draws)
+        let pso_hi = Vec.with_capacity<u32>(draws)
         for d in 0u64..draws {
             // Realistic locality: ~90% SRV alias reuse, ~75% consecutive PSO runs
-            tex_keys.push((d / 10u64).wrapping_mul(0x9E3779B97F4A7C15u64))
-            pso_keys.push((d / 4u64).wrapping_mul(0x517CC1B727220A95u64))
+            let tk = (d / 10u64).wrapping_mul(0x9E3779B97F4A7C15u64)
+            let pk = (d / 4u64).wrapping_mul(0x517CC1B727220A95u64)
+            tex_lo.push(tk.to_u32())
+            tex_hi.push((tk >> 32u64).to_u32())
+            pso_lo.push(pk.to_u32())
+            pso_hi.push((pk >> 32u64).to_u32())
         }
         let iters = 400u64 * scale
-        let pso_v = pso_keys.view_of()
-        let tex_v = tex_keys.view_of()
+        let pso_l = pso_lo.view_of()
+        let pso_h = pso_hi.view_of()
+        let tex_l = tex_lo.view_of()
+        let tex_h = tex_hi.view_of()
         let a0 = std.perf.heap_allocs()
         let t0 = std.perf.now_ns()
         for _f in 0u64..iters {
-            let prev_pso: u64 = 0xFFFFFFFFFFFFFFFFu64
-            let pso_binds: u64 = 0u64
-            for d in 0u64..draws {
-                let pk = pso_v[d]
-                if pk != prev_pso {
-                    prev_pso = pk
-                    pso_binds += 1u64
-                }
-            }
-            let prev_srv: u64 = 0xFFFFFFFFFFFFFFFFu64
-            let srv_binds: u64 = 0u64
-            for d in 0u64..draws {
-                let sk = tex_v[d]
-                if sk != prev_srv {
-                    prev_srv = sk
-                    srv_binds += 1u64
-                }
-            }
+            let pso_binds = ps3_rsx_backend.count_split_key_transitions_simd(pso_l, pso_h, 0xFFFFFFFFFFFFFFFFu64)
+            let srv_binds = ps3_rsx_backend.count_split_key_transitions_simd(tex_l, tex_h, 0xFFFFFFFFFFFFFFFFu64)
             sink = sink.wrapping_add(pso_binds + srv_binds)
         }
         let dt = std.perf.now_ns() - t0

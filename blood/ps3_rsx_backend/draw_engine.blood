@@ -1198,3 +1198,86 @@ pub fn RsxDrawEngine.total_completed_records(eng: RsxDrawEngine) -> u64 {
     }
     total
 }
+
+/// Counts exact adjacent transitions across a 64-bit key stream (PSO or SRV keys)
+/// starting from `init_prev`. Uses branchless reduction so LLVM auto-vectorizes
+/// to 256-bit AVX2 `vpcmpeqq` + `vpaddq` with zero loop-carried branches.
+@overflow(wrap)
+pub fn count_u64_key_transitions(keys: [u64], init_prev: u64) -> u64 {
+    let n = keys.len()
+    if n == 0u64 { return 0u64 }
+    let eq: u64 = if keys[0] == init_prev { 1u64 } else { 0u64 }
+    for i in 1u64..n {
+        eq = eq + (if keys[i] == keys[i - 1u64] { 1u64 } else { 0u64 })
+    }
+    n - eq
+}
+
+/// Counts exact adjacent transitions across split 32-bit low/high halves of a
+/// 64-bit key stream using explicit 256-bit AVX2 `std.simd.u32x8` equality,
+/// `std.simd.boolx8.bitmask`, and `std.u32.popcount`.
+@overflow(wrap)
+pub fn count_split_key_transitions_simd(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
+    let n = lo.len()
+    if n == 0u64 || hi.len() < n { return 0u64 }
+    let l = lo[0u64..n]
+    let h = hi[0u64..n]
+    let p_lo = init_prev.to_u32()
+    let p_hi = (init_prev >> 32u64).to_u32()
+    let eq: u64 = if l[0] == p_lo && h[0] == p_hi { 1u64 } else { 0u64 }
+    let i: u64 = 1u64
+    while i + 32u64 <= n {
+        let eq0 = (std.simd.u32x8.load_slice(l, i) == std.simd.u32x8.load_slice(l, i - 1u64)) &
+                  (std.simd.u32x8.load_slice(h, i) == std.simd.u32x8.load_slice(h, i - 1u64))
+        let m0 = std.simd.boolx8.bitmask(eq0)
+        let eq1 = (std.simd.u32x8.load_slice(l, i + 8u64) == std.simd.u32x8.load_slice(l, i + 7u64)) &
+                  (std.simd.u32x8.load_slice(h, i + 8u64) == std.simd.u32x8.load_slice(h, i + 7u64))
+        let m1 = std.simd.boolx8.bitmask(eq1)
+        let eq2 = (std.simd.u32x8.load_slice(l, i + 16u64) == std.simd.u32x8.load_slice(l, i + 15u64)) &
+                  (std.simd.u32x8.load_slice(h, i + 16u64) == std.simd.u32x8.load_slice(h, i + 15u64))
+        let m2 = std.simd.boolx8.bitmask(eq2)
+        let eq3 = (std.simd.u32x8.load_slice(l, i + 24u64) == std.simd.u32x8.load_slice(l, i + 23u64)) &
+                  (std.simd.u32x8.load_slice(h, i + 24u64) == std.simd.u32x8.load_slice(h, i + 23u64))
+        let m3 = std.simd.boolx8.bitmask(eq3)
+        let m = m0 | (m1 << 8u32) | (m2 << 16u32) | (m3 << 24u32)
+        eq = eq + std.u32.popcount(m).to_u64()
+        i = i + 32u64
+    }
+    while i < n {
+        if l[i] == l[i - 1u64] && h[i] == h[i - 1u64] { eq = eq + 1u64 }
+        i = i + 1u64
+    }
+    n - eq
+}
+
+/// Counts exact adjacent transitions across split 32-bit low/high halves using
+/// 256-bit AVX2 `std.simd.u32x8` equality + `select` + `wrapping_add` with low
+/// register pressure (zero YMM stack spills on Zen 2).
+@overflow(wrap)
+pub fn count_split_key_transitions_avx2(lo: [u32], hi: [u32], init_prev: u64) -> u64 {
+    let n = lo.len()
+    if n == 0u64 || hi.len() < n { return 0u64 }
+    let l = lo[0u64..n]
+    let h = hi[0u64..n]
+    let binds: u64 = if l[0] != init_prev.to_u32() || h[0] != (init_prev >> 32u64).to_u32() { 1u64 } else { 0u64 }
+    let zero = std.simd.u32x8.splat(0u32)
+    let one = std.simd.u32x8.splat(1u32)
+    let acc0 = zero
+    let acc1 = zero
+    let i: u64 = 1u64
+    while i + 16u64 <= n {
+        let eq0 = (std.simd.u32x8.load_slice(l, i) == std.simd.u32x8.load_slice(l, i - 1u64)) &
+                  (std.simd.u32x8.load_slice(h, i) == std.simd.u32x8.load_slice(h, i - 1u64))
+        acc0 = std.simd.u32x8.wrapping_add(acc0, std.simd.u32x8.select(eq0, zero, one))
+        let eq1 = (std.simd.u32x8.load_slice(l, i + 8u64) == std.simd.u32x8.load_slice(l, i + 7u64)) &
+                  (std.simd.u32x8.load_slice(h, i + 8u64) == std.simd.u32x8.load_slice(h, i + 7u64))
+        acc1 = std.simd.u32x8.wrapping_add(acc1, std.simd.u32x8.select(eq1, zero, one))
+        i = i + 16u64
+    }
+    binds = binds + std.simd.u32x8.reduce_add(std.simd.u32x8.wrapping_add(acc0, acc1)).to_u64()
+    while i < n {
+        if l[i] != l[i - 1u64] || h[i] != h[i - 1u64] { binds = binds + 1u64 }
+        i = i + 1u64
+    }
+    binds
+}

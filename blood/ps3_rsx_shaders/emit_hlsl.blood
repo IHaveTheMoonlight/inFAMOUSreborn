@@ -1310,8 +1310,9 @@ priv fn hlsl_vp_emit_noflow_tail_bytes(
     .Ok(move out)
 }
 
+@cold
 @overflow(wrap)
-priv fn hlsl_vp_emit_raw_noflow_bytes(
+priv fn hlsl_vp_emit_slow_bytes(
     ucode: [u8],
     vtex_mask: u32,
     compact_inputs: bool,
@@ -1319,146 +1320,6 @@ priv fn hlsl_vp_emit_raw_noflow_bytes(
     branch_base: u32,
     flow_iters: u32,
 ) -> Result<std.bytes.Bytes, str> {
-    if !compact_inputs && vtex_mask == 0u32 {
-        let len = ucode.len()
-        let est = len / 16u64
-        let cap_est = if est > VP_MAX_INSTR.to_u64() { VP_MAX_INSTR.to_u64() } else { est }
-        let hdr: [u8] = HLSL_VP_MAIN_FULL_NO_VTEX
-        let ftr: [u8] = HLSL_VP_FOOTER
-        let cap = cap_est * 200u64 + hdr.len() + ftr.len()
-        let out = std.bytes.Bytes.with_capacity(cap)
-        out.push_bytes(hdr)
-        let tmp: [u8; 256] = [0u8; 256]
-        let v_open = std.simd.u8x32.load(VP_OPEN_32, 0u64)
-        let v_mul = std.simd.u8x32.load(VP_OPEN_MUL_32, 0u64)
-        let v_dp = std.simd.u8x32.load(VP_OPEN_DP_32, 0u64)
-        let v_sat = std.simd.u8x32.load(FP_SAT_END_32, 0u64)
-
-        let off: u64 = 0u64
-        let count: u32 = 0u32
-        let ended = false
-        while off + 16u64 <= len {
-            let blk = ucode[off..off + 16u64]
-            let d0 = std.bytes.load_u32_le(blk, 0u64)
-            let d1 = std.bytes.load_u32_le(blk, 4u64)
-            let d2 = std.bytes.load_u32_le(blk, 8u64)
-            let d3 = std.bytes.load_u32_le(blk, 12u64)
-            let sca_op = (d1 >> 27u32) & 0x1Fu32
-            if vp_is_flow(sca_op) {
-                return hlsl_vp_emit_raw_flow_bytes(ucode, vtex_mask, compact_inputs, input_mask, branch_base, flow_iters)
-            }
-            let sm_raw = (d3 >> 17u32) & 0xFu32
-            let vec_op = (d1 >> 22u32) & 0x1Fu32
-            let vm_raw = (d3 >> 13u32) & 0xFu32
-            let cond_test = (d0 & (1u32 << 13u32)) != 0u32
-            let index_const = ((d3 >> 1u32) & 1u32) != 0u32
-            let vec_result = (d0 & (1u32 << 30u32)) != 0u32
-            let dst_out = (d3 >> 2u32) & 0x1Fu32
-            let dst_tmp = (d0 >> 15u32) & 0x3Fu32
-            let write_o = vec_result && dst_out != VP_NO_OUT_DST
-            let write_r = dst_tmp != VP_NO_TMP_DST
-            let write_cc = (d0 & ((1u32 << 14u32) | (1u32 << 29u32))) == ((1u32 << 14u32) | (1u32 << 29u32))
-            let fast_vec = vm_raw == 0u32 || vec_op == VP_VEC_NOP ||
-                (!cond_test && !index_const && !write_cc &&
-                 (vec_op == 0x01u32 || vec_op == 0x02u32 || vec_op == 0x03u32 ||
-                  vec_op == 0x04u32 || vec_op == 0x05u32 || vec_op == 0x07u32))
-            if (sm_raw != 0u32 && sca_op != VP_SCA_NOP) || !fast_vec {
-                return hlsl_vp_emit_noflow_tail_bytes(move out, ucode, off, count, vtex_mask, compact_inputs, input_mask, branch_base, flow_iters)
-            }
-            if vm_raw != 0u32 && vec_op != VP_VEC_NOP {
-                let p: u64 = 0u64
-                let input_src = (d1 >> 8u32) & 0xFu32
-                let const_src = (d1 >> 12u32) & 0x3FFu32
-                let s0 = ((d2 >> 23u32) & 0x1FFu32) | ((d1 & 0xFFu32) << 9u32)
-                let a0 = (d0 & (1u32 << 21u32)) != 0u32
-                let s1 = (d2 >> 6u32) & 0x1FFFFu32
-                let a1 = (d0 & (1u32 << 22u32)) != 0u32
-                let s2 = ((d3 >> 21u32) & 0x7FFu32) | ((d2 & 0x3Fu32) << 11u32)
-                let a2 = (d0 & (1u32 << 23u32)) != 0u32
-                if vec_op == 0x01u32 {
-                    std.simd.u8x32.store_slice(v_open, mut tmp, 0u64)
-                    p = raw_vp_src(mut tmp, 27u64, s0, a0, input_src, const_src)
-                } else if vec_op == 0x02u32 {
-                    std.simd.u8x32.store_slice(v_mul, mut tmp, 0u64)
-                    tmp[32u64] = 'l'; tmp[33u64] = '('; tmp[34u64] = '('
-                    p = raw_vp_src(mut tmp, 35u64, s0, a0, input_src, const_src)
-                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
-                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
-                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
-                    p += 2u64
-                } else if vec_op == 0x03u32 {
-                    std.simd.u8x32.store_slice(v_open, mut tmp, 0u64)
-                    tmp[27u64] = '('
-                    p = raw_vp_src(mut tmp, 28u64, s0, a0, input_src, const_src)
-                    tmp[p] = ')'; tmp[p + 1u64] = '+'; tmp[p + 2u64] = '('
-                    p = raw_vp_src(mut tmp, p + 3u64, s2, a2, input_src, const_src)
-                    tmp[p] = ')'
-                    p += 1u64
-                } else if vec_op == 0x04u32 {
-                    std.simd.u8x32.store_slice(v_mul, mut tmp, 0u64)
-                    tmp[32u64] = 'l'; tmp[33u64] = '('; tmp[34u64] = '('
-                    p = raw_vp_src(mut tmp, 35u64, s0, a0, input_src, const_src)
-                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
-                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x282B2929u32)
-                    p = raw_vp_src(mut tmp, p + 4u64, s2, a2, input_src, const_src)
-                    tmp[p] = ')'
-                    p += 1u64
-                } else if vec_op == 0x05u32 {
-                    std.simd.u8x32.store_slice(v_dp, mut tmp, 0u64)
-                    std.bytes.store_u32_le_slice(mut tmp, 32u64, 0x28283374u32)
-                    p = raw_vp_src(mut tmp, 36u64, s0, a0, input_src, const_src)
-                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
-                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
-                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
-                    p += 2u64
-                } else {
-                    std.simd.u8x32.store_slice(v_dp, mut tmp, 0u64)
-                    std.bytes.store_u32_le_slice(mut tmp, 32u64, 0x28283474u32)
-                    p = raw_vp_src(mut tmp, 36u64, s0, a0, input_src, const_src)
-                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
-                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
-                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
-                    p += 2u64
-                }
-                if (d0 & (1u32 << 26u32)) != 0u32 {
-                    std.simd.u8x32.store_slice(v_sat, mut tmp, p)
-                    tmp[p + 21u64] = '\n'
-                    p += 22u64
-                } else {
-                    tmp[p] = ')'; tmp[p + 1u64] = ';'; tmp[p + 2u64] = '\n'
-                    p += 3u64
-                }
-                if write_o && !write_r {
-                    p = raw_vp_store_close(mut tmp, p, 'o', dst_out & 15u32, vm_raw)
-                } else if write_r && !write_o {
-                    p = raw_vp_store_close(mut tmp, p, 'r', dst_tmp & 31u32, vm_raw)
-                } else if write_o && write_r {
-                    p = raw_vp_store_line(mut tmp, p, 'o', dst_out & 15u32, vm_raw)
-                    p = raw_vp_store_close(mut tmp, p, 'r', dst_tmp & 31u32, vm_raw)
-                } else {
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x20202020u32)
-                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x0A7Du16)
-                    p += 6u64
-                }
-                out.push_bytes(tmp[0u64..p])
-            }
-            off += 16u64
-            count += 1u32
-            if (d3 & 1u32) != 0u32 {
-                ended = true
-                break
-            }
-            if count >= VP_MAX_INSTR {
-                return .Err("failed to decode VP program")
-            }
-        }
-        if !ended {
-            return .Err("failed to decode VP program")
-        }
-        out.push_bytes(ftr)
-        return .Ok(move out)
-    }
     let len = ucode.len()
     let est = len / 16u64
     let cap_est = if est > VP_MAX_INSTR.to_u64() { VP_MAX_INSTR.to_u64() } else { est }
@@ -1494,6 +1355,168 @@ priv fn hlsl_vp_emit_raw_noflow_bytes(
     }
     out.push_str(HLSL_VP_FOOTER)
     .Ok(move out)
+}
+
+@overflow(wrap)
+priv fn hlsl_vp_emit_raw_noflow_bytes(
+    ucode: [u8],
+    vtex_mask: u32,
+    compact_inputs: bool,
+    input_mask: u32,
+    branch_base: u32,
+    flow_iters: u32,
+) -> Result<std.bytes.Bytes, str> {
+    if !compact_inputs && vtex_mask == 0u32 {
+        let len = ucode.len()
+        let est = len / 16u64
+        let cap_est = if est > VP_MAX_INSTR.to_u64() { VP_MAX_INSTR.to_u64() } else { est }
+        let hdr: [u8] = HLSL_VP_MAIN_FULL_NO_VTEX
+        let ftr: [u8] = HLSL_VP_FOOTER
+        let cap = cap_est * 200u64 + hdr.len() + ftr.len()
+        let out = std.bytes.Bytes.with_capacity(cap)
+        out.push_bytes(hdr)
+        let tmp: [u8; 512] = [0u8; 512]
+        let p: u64 = 0u64
+        let v_open = std.simd.u8x32.load(VP_OPEN_32, 0u64)
+        let v_mul = std.simd.u8x32.load(VP_OPEN_MUL_32, 0u64)
+        let v_dp = std.simd.u8x32.load(VP_OPEN_DP_32, 0u64)
+        let v_sat = std.simd.u8x32.load(FP_SAT_END_32, 0u64)
+
+        let off: u64 = 0u64
+        let count: u32 = 0u32
+        let ended = false
+        while off + 16u64 <= len {
+            let blk = ucode[off..off + 16u64]
+            let d0 = std.bytes.load_u32_le(blk, 0u64)
+            let d1 = std.bytes.load_u32_le(blk, 4u64)
+            let d2 = std.bytes.load_u32_le(blk, 8u64)
+            let d3 = std.bytes.load_u32_le(blk, 12u64)
+            let sca_op = (d1 >> 27u32) & 0x1Fu32
+            if vp_is_flow(sca_op) {
+                return hlsl_vp_emit_raw_flow_bytes(ucode, vtex_mask, compact_inputs, input_mask, branch_base, flow_iters)
+            }
+            let sm_raw = (d3 >> 17u32) & 0xFu32
+            let vec_op = (d1 >> 22u32) & 0x1Fu32
+            let vm_raw = (d3 >> 13u32) & 0xFu32
+            let cond_test = (d0 & (1u32 << 13u32)) != 0u32
+            let index_const = ((d3 >> 1u32) & 1u32) != 0u32
+            let vec_result = (d0 & (1u32 << 30u32)) != 0u32
+            let dst_out = (d3 >> 2u32) & 0x1Fu32
+            let dst_tmp = (d0 >> 15u32) & 0x3Fu32
+            let write_o = vec_result && dst_out != VP_NO_OUT_DST
+            let write_r = dst_tmp != VP_NO_TMP_DST
+            let write_cc = (d0 & ((1u32 << 14u32) | (1u32 << 29u32))) == ((1u32 << 14u32) | (1u32 << 29u32))
+            let fast_vec = vm_raw == 0u32 || vec_op == VP_VEC_NOP ||
+                (!cond_test && !index_const && !write_cc &&
+                 (vec_op == 0x01u32 || vec_op == 0x02u32 || vec_op == 0x03u32 ||
+                  vec_op == 0x04u32 || vec_op == 0x05u32 || vec_op == 0x07u32))
+            if (sm_raw != 0u32 && sca_op != VP_SCA_NOP) || !fast_vec {
+                if p > 0u64 {
+                    out.push_bytes(tmp[0u64..p])
+                }
+                return hlsl_vp_emit_noflow_tail_bytes(move out, ucode, off, count, vtex_mask, compact_inputs, input_mask, branch_base, flow_iters)
+            }
+            if vm_raw != 0u32 && vec_op != VP_VEC_NOP {
+                if p > 300u64 {
+                    out.push_bytes(tmp[0u64..p])
+                    p = 0u64
+                }
+                let p0 = p
+                let input_src = (d1 >> 8u32) & 0xFu32
+                let const_src = (d1 >> 12u32) & 0x3FFu32
+                let s0 = ((d2 >> 23u32) & 0x1FFu32) | ((d1 & 0xFFu32) << 9u32)
+                let a0 = (d0 & (1u32 << 21u32)) != 0u32
+                let s1 = (d2 >> 6u32) & 0x1FFFFu32
+                let a1 = (d0 & (1u32 << 22u32)) != 0u32
+                let s2 = ((d3 >> 21u32) & 0x7FFu32) | ((d2 & 0x3Fu32) << 11u32)
+                let a2 = (d0 & (1u32 << 23u32)) != 0u32
+                if vec_op == 0x01u32 {
+                    std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+                    p = raw_vp_src(mut tmp, p0 + 27u64, s0, a0, input_src, const_src)
+                } else if vec_op == 0x02u32 {
+                    std.simd.u8x32.store_slice(v_mul, mut tmp, p0)
+                    tmp[p0 + 32u64] = 'l'; tmp[p0 + 33u64] = '('; tmp[p0 + 34u64] = '('
+                    p = raw_vp_src(mut tmp, p0 + 35u64, s0, a0, input_src, const_src)
+                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
+                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
+                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
+                    p += 2u64
+                } else if vec_op == 0x03u32 {
+                    std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+                    tmp[p0 + 27u64] = '('
+                    p = raw_vp_src(mut tmp, p0 + 28u64, s0, a0, input_src, const_src)
+                    tmp[p] = ')'; tmp[p + 1u64] = '+'; tmp[p + 2u64] = '('
+                    p = raw_vp_src(mut tmp, p + 3u64, s2, a2, input_src, const_src)
+                    tmp[p] = ')'
+                    p += 1u64
+                } else if vec_op == 0x04u32 {
+                    std.simd.u8x32.store_slice(v_mul, mut tmp, p0)
+                    tmp[p0 + 32u64] = 'l'; tmp[p0 + 33u64] = '('; tmp[p0 + 34u64] = '('
+                    p = raw_vp_src(mut tmp, p0 + 35u64, s0, a0, input_src, const_src)
+                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
+                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x282B2929u32)
+                    p = raw_vp_src(mut tmp, p + 4u64, s2, a2, input_src, const_src)
+                    tmp[p] = ')'
+                    p += 1u64
+                } else if vec_op == 0x05u32 {
+                    std.simd.u8x32.store_slice(v_dp, mut tmp, p0)
+                    std.bytes.store_u32_le_slice(mut tmp, p0 + 32u64, 0x28283374u32)
+                    p = raw_vp_src(mut tmp, p0 + 36u64, s0, a0, input_src, const_src)
+                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
+                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
+                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
+                    p += 2u64
+                } else {
+                    std.simd.u8x32.store_slice(v_dp, mut tmp, p0)
+                    std.bytes.store_u32_le_slice(mut tmp, p0 + 32u64, 0x28283474u32)
+                    p = raw_vp_src(mut tmp, p0 + 36u64, s0, a0, input_src, const_src)
+                    tmp[p] = ')'; tmp[p + 1u64] = ','; tmp[p + 2u64] = '('
+                    p = raw_vp_src(mut tmp, p + 3u64, s1, a1, input_src, const_src)
+                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
+                    p += 2u64
+                }
+                if (d0 & (1u32 << 26u32)) != 0u32 {
+                    std.simd.u8x32.store_slice(v_sat, mut tmp, p)
+                    tmp[p + 21u64] = '\n'
+                    p += 22u64
+                } else {
+                    tmp[p] = ')'; tmp[p + 1u64] = ';'; tmp[p + 2u64] = '\n'
+                    p += 3u64
+                }
+                if write_o && !write_r {
+                    p = raw_vp_store_close(mut tmp, p, 'o', dst_out & 15u32, vm_raw)
+                } else if write_r && !write_o {
+                    p = raw_vp_store_close(mut tmp, p, 'r', dst_tmp & 31u32, vm_raw)
+                } else if write_o && write_r {
+                    p = raw_vp_store_line(mut tmp, p, 'o', dst_out & 15u32, vm_raw)
+                    p = raw_vp_store_close(mut tmp, p, 'r', dst_tmp & 31u32, vm_raw)
+                } else {
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x20202020u32)
+                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x0A7Du16)
+                    p += 6u64
+                }
+            }
+            off += 16u64
+            count += 1u32
+            if (d3 & 1u32) != 0u32 {
+                ended = true
+                break
+            }
+            if count >= VP_MAX_INSTR {
+                return .Err("failed to decode VP program")
+            }
+        }
+        if !ended {
+            return .Err("failed to decode VP program")
+        }
+        if p > 0u64 {
+            out.push_bytes(tmp[0u64..p])
+        }
+        out.push_bytes(ftr)
+        return .Ok(move out)
+    }
+    hlsl_vp_emit_slow_bytes(ucode, vtex_mask, compact_inputs, input_mask, branch_base, flow_iters)
 }
 
 @overflow(wrap)
@@ -2430,6 +2453,18 @@ priv fn hlsl_fp_emit_epilogue(mut out: std.bytes.Bytes, meta: HlslFpMeta) {
     }
 }
 
+@cold
+@overflow(wrap)
+priv fn raw_fp_in_src_slow(mut dst: [u8], p: u64, input_src: u32) -> u64 {
+    raw_copy_bytes(mut dst, p, FP_IN_SRC_LUT[(input_src & 15u32).to_u64()])
+}
+
+@cold
+@overflow(wrap)
+priv fn raw_fp_tex_arr_slow(mut dst: [u8], p: u64, tu: u32) -> u64 {
+    raw_copy_bytes(mut dst, p, FP_TEX_ARR_SAMPLE_LUT[(tu & 15u32).to_u64()])
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn raw_fp_src(
@@ -2473,7 +2508,7 @@ priv fn raw_fp_src(
             std.bytes.store_u32_le_slice(mut dst, p + 8u64, 0x2E293063u32 | ((input_src - 4u32) << 8u32))
             p += 12u64
         } else {
-            p = raw_copy_bytes(mut dst, p, FP_IN_SRC_LUT[(input_src & 15u32).to_u64()])
+            p = raw_fp_in_src_slow(mut dst, p, input_src)
         }
     } else {
         std.bytes.store_u64_le_slice(mut dst, p, 0x736E6F635F706628u64)
@@ -2562,193 +2597,15 @@ priv fn hlsl_fp_emit_buffered_tail_bytes(
     .Ok((move out, meta.const_count))
 }
 
+@cold
 @overflow(wrap)
-priv fn hlsl_fp_emit_raw_bytes(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered: bool) -> Result<(std.bytes.Bytes, u32), str> {
-    let .Ok(meta) = hlsl_fp_prescan(ucode, ctrl) else {
-        return .Err("failed to decode FP program")
-    }
-    let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
-    if buffered && tex_cube_mask == 0u32 && !meta.has_branch && meta.target_count == 1u32 && !meta.depth_out && !depth_ctrl {
-        let len = ucode.len()
-        let hdr_pfx: [u8] = HLSL_FP_HDR_BUF_PFX
-        let hdr_sfx: [u8] = HLSL_FP_HDR_BUF_SFX
-        let cap = meta.instr_count.to_u64() * 240u64 + hdr_pfx.len() + hdr_sfx.len() + 128u64
-        let out = std.bytes.Bytes.with_capacity(cap)
-        out.push_bytes(hdr_pfx)
-        let count_decl = if meta.const_count > 0u32 { meta.const_count } else { 1u32 }
-        let tmp: [u8; 256] = [0u8; 256]
-        let dn = raw_u32_text(mut tmp, 0u64, count_decl)
-        out.push_bytes(tmp[0u64..dn])
-        out.push_bytes(hdr_sfx)
-
-        let v_open = std.simd.u8x32.load(VP_OPEN_32, 0u64)
-        let v_dp3 = std.simd.u8x32.load(FP_OPEN_DP3_32, 0u64)
-        let v_lrp = std.simd.u8x32.load(FP_OPEN_LRP_32, 0u64)
-        let v_sat = std.simd.u8x32.load(FP_SAT_END_32, 0u64)
-
-        let off: u64 = 0u64
-        let const_slot: u32 = 0u32
-        while off + 16u64 <= len {
-            let blk = ucode[off..off + 16u64]
-            let b0 = std.bytes.load_u32_be(blk, 0u64)
-            let b1 = std.bytes.load_u32_be(blk, 4u64)
-            let b2 = std.bytes.load_u32_be(blk, 8u64)
-            let b3 = std.bytes.load_u32_be(blk, 12u64)
-            let w0 = (b0 << 16u32) | (b0 >> 16u32)
-            let w1 = (b1 << 16u32) | (b1 >> 16u32)
-            let w2 = (b2 << 16u32) | (b2 >> 16u32)
-            let w3 = (b3 << 16u32) | (b3 >> 16u32)
-            off += 16u64
-            let has_k = (w1 & 3u32) == 2u32 || (w2 & 3u32) == 2u32 || (w3 & 3u32) == 2u32
-            let const_off = off
-            let const_valid = false
-            let k_slot = const_slot
-            if has_k {
-                if off + 16u64 <= len {
-                    const_valid = true
-                    off += 16u64
-                }
-                const_slot += 1u32
-            }
-
-            let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
-            let cond_bits = (w1 >> 18u32) & 7u32
-            let has_dest = (w0 & FP_OUT_NONE) == 0u32
-            let set_cond = (w0 & FP_COND_WRITE) != 0u32
-            let scale_bits = (w2 >> FP_RES_SCALE_SHIFT) & 7u32
-            let fast_fp = op == 0x00u32 || op == 0x3Du32 || op == 0x3Eu32 ||
-                (cond_bits == 7u32 && has_dest && !set_cond &&
-                 (scale_bits == 0u32 || scale_bits == 4u32) &&
-                 (op == 0x01u32 || op == 0x02u32 || op == 0x03u32 || op == 0x04u32 ||
-                  op == 0x05u32 || op == 0x06u32 || op == 0x17u32 || op == 0x1Fu32))
-            if !fast_fp || (has_k && !const_valid) {
-                return hlsl_fp_emit_buffered_tail_bytes(move out, meta, ucode, w0, w1, w2, w3, off, const_off, const_valid, has_k, k_slot, const_slot, tex_cube_mask, buffered)
-            }
-
-            if op != 0x00u32 && op != 0x3Du32 && op != 0x3Eu32 {
-                let p: u64 = 0u64
-                let input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT
-                let a0 = (w1 & FP_SRC0_ABS) != 0u32
-                let a1 = (w2 & FP_SRC1_ABS) != 0u32
-                if op == 0x01u32 {
-                    std.simd.u8x32.store_slice(v_open, mut tmp, 0u64)
-                    p = raw_fp_src(mut tmp, 27u64, w1, a0, input_src, k_slot)
-                } else if op == 0x02u32 {
-                    std.simd.u8x32.store_slice(v_open, mut tmp, 0u64)
-                    tmp[27u64] = '('
-                    p = raw_fp_src(mut tmp, 28u64, w1, a0, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202A2029u32)
-                    tmp[p + 4u64] = '('
-                    p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
-                    tmp[p] = ')'
-                    p += 1u64
-                } else if op == 0x03u32 {
-                    std.simd.u8x32.store_slice(v_open, mut tmp, 0u64)
-                    tmp[27u64] = '('
-                    p = raw_fp_src(mut tmp, 28u64, w1, a0, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202B2029u32)
-                    tmp[p + 4u64] = '('
-                    p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
-                    tmp[p] = ')'
-                    p += 1u64
-                } else if op == 0x04u32 {
-                    std.simd.u8x32.store_slice(v_open, mut tmp, 0u64)
-                    tmp[27u64] = '('
-                    p = raw_fp_src(mut tmp, 28u64, w1, a0, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202A2029u32)
-                    tmp[p + 4u64] = '('
-                    p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202B2029u32)
-                    tmp[p + 4u64] = '('
-                    p = raw_fp_src(mut tmp, p + 5u64, w3, false, input_src, k_slot)
-                    tmp[p] = ')'
-                    p += 1u64
-                } else if op == 0x05u32 {
-                    std.simd.u8x32.store_slice(v_dp3, mut tmp, 0u64)
-                    p = raw_fp_src(mut tmp, 32u64, w1, a0, input_src, k_slot)
-                    std.bytes.store_u64_le_slice(mut tmp, p, 0x28202C7A79782E29u64)
-                    p = raw_fp_src(mut tmp, p + 8u64, w2, a1, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x79782E29u32)
-                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x297Au16)
-                    p += 6u64
-                } else if op == 0x06u32 {
-                    std.simd.u8x32.store_slice(v_dp3, mut tmp, 0u64)
-                    p = raw_fp_src(mut tmp, 32u64, w1, a0, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
-                    p = raw_fp_src(mut tmp, p + 4u64, w2, a1, input_src, k_slot)
-                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
-                    p += 2u64
-                } else if op == 0x17u32 {
-                    std.simd.u8x32.store_slice(v_open, mut tmp, 0u64)
-                    let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
-                    if tu < 10u32 {
-                        let d = tu.to_u64()
-                        std.bytes.store_u64_le_slice(mut tmp, 27u64, 0x5B7865745F787372u64)
-                        std.bytes.store_u64_le_slice(mut tmp, 35u64, 0x6C706D61532E5D30u64 | d)
-                        std.bytes.store_u64_le_slice(mut tmp, 43u64, 0x61735F7873722865u64)
-                        std.bytes.store_u64_le_slice(mut tmp, 51u64, 0x28202C5D305B706Du64 | (d << 24u64))
-                        p = 59u64
-                    } else {
-                        p = raw_copy_bytes(mut tmp, 27u64, FP_TEX_ARR_SAMPLE_LUT[(tu & 15u32).to_u64()])
-                    }
-                    p = raw_fp_src(mut tmp, p, w1, a0, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x79782E29u32)
-                    tmp[p + 4u64] = ')'
-                    p += 5u64
-                } else {
-                    std.simd.u8x32.store_slice(v_lrp, mut tmp, 0u64)
-                    tmp[32u64] = '('
-                    p = raw_fp_src(mut tmp, 33u64, w3, false, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
-                    p = raw_fp_src(mut tmp, p + 4u64, w2, a1, input_src, k_slot)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
-                    p = raw_fp_src(mut tmp, p + 4u64, w1, a0, input_src, k_slot)
-                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
-                    p += 2u64
-                }
-                if (w0 & FP_OUT_SAT) != 0u32 {
-                    std.simd.u8x32.store_slice(v_sat, mut tmp, p)
-                    p += 21u64
-                } else {
-                    std.bytes.store_u16_le_slice(mut tmp, p, 0x3B29u16)
-                    p += 2u64
-                }
-                let raw_m = (w0 >> FP_OUT_MASK_SHIFT) & 0xFu32
-                let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
-                let reg_ch: u8 = if (w0 & FP_OUT_HALF) != 0u32 { 'h' } else { 'r' }
-                if dst_idx < 10u32 {
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x305B0020u32 | (reg_ch.to_u32() << 8u32) | (dst_idx << 24u32))
-                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x2E5Du16)
-                    p += 6u64
-                } else {
-                    tmp[p] = ' '; tmp[p + 1u64] = reg_ch; tmp[p + 2u64] = '['
-                    p = raw_u32_text(mut tmp, p + 3u64, dst_idx)
-                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2E5Du16)
-                    p += 2u64
-                }
-                if raw_m == 0u32 || raw_m == 15u32 {
-                    std.bytes.store_u64_le_slice(mut tmp, p, 0x5F203D20777A7978u64)
-                    std.bytes.store_u64_le_slice(mut tmp, p + 8u64, 0x203B777A79782E76u64)
-                    std.bytes.store_u16_le_slice(mut tmp, p + 16u64, 0x0A7Du16)
-                    p += 18u64
-                } else {
-                    p = raw_mask_xyzw(mut tmp, p, raw_m)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x5F203D20u32)
-                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x2E76u16)
-                    p = raw_mask_xyzw(mut tmp, p + 6u64, raw_m)
-                    std.bytes.store_u32_le_slice(mut tmp, p, 0x0A7D203Bu32)
-                    p += 4u64
-                }
-                out.push_bytes(tmp[0u64..p])
-            }
-            if (w0 & FP_END) != 0u32 {
-                break
-            }
-        }
-        let epi: [u8] = if meta.half_exports { HLSL_FP_EPI_H } else { HLSL_FP_EPI_R }
-        out.push_bytes(epi)
-        return .Ok((move out, meta.const_count))
-    }
+priv fn hlsl_fp_emit_slow_bytes(
+    meta: HlslFpMeta,
+    ucode: [u8],
+    ctrl: u32,
+    tex_cube_mask: u32,
+    buffered: bool,
+) -> Result<(std.bytes.Bytes, u32), str> {
     let out = make_buf(meta.instr_count.to_u64() * 128u64 + 1280u64)
     hlsl_fp_emit_prologue(mut out, meta, ctrl, tex_cube_mask, buffered)
 
@@ -2887,6 +2744,207 @@ priv fn hlsl_fp_emit_raw_bytes(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffe
 
     hlsl_fp_emit_epilogue(mut out, meta)
     .Ok((move out, meta.const_count))
+}
+
+@overflow(wrap)
+priv fn hlsl_fp_emit_raw_bytes(ucode: [u8], ctrl: u32, tex_cube_mask: u32, buffered: bool) -> Result<(std.bytes.Bytes, u32), str> {
+    let .Ok(meta) = hlsl_fp_prescan(ucode, ctrl) else {
+        return .Err("failed to decode FP program")
+    }
+    let depth_ctrl = (ctrl != FP_CTRL_AUTO) && ((ctrl & FP_CTRL_DEPTH_EXPORT) != 0u32)
+    if buffered && tex_cube_mask == 0u32 && !meta.has_branch && meta.target_count == 1u32 && !meta.depth_out && !depth_ctrl {
+        let len = ucode.len()
+        let hdr_pfx: [u8] = HLSL_FP_HDR_BUF_PFX
+        let hdr_sfx: [u8] = HLSL_FP_HDR_BUF_SFX
+        let cap = meta.instr_count.to_u64() * 240u64 + hdr_pfx.len() + hdr_sfx.len() + 128u64
+        let out = std.bytes.Bytes.with_capacity(cap)
+        out.push_bytes(hdr_pfx)
+        let count_decl = if meta.const_count > 0u32 { meta.const_count } else { 1u32 }
+        let tmp: [u8; 512] = [0u8; 512]
+        let p: u64 = raw_u32_text(mut tmp, 0u64, count_decl)
+        p = raw_copy_bytes(mut tmp, p, hdr_sfx)
+
+        let v_open = std.simd.u8x32.load(VP_OPEN_32, 0u64)
+        let v_dp3 = std.simd.u8x32.load(FP_OPEN_DP3_32, 0u64)
+        let v_lrp = std.simd.u8x32.load(FP_OPEN_LRP_32, 0u64)
+        let v_sat = std.simd.u8x32.load(FP_SAT_END_32, 0u64)
+
+        let off: u64 = 0u64
+        let const_slot: u32 = 0u32
+        while off + 16u64 <= len {
+            let blk = ucode[off..off + 16u64]
+            let b0 = std.bytes.load_u32_be(blk, 0u64)
+            let b1 = std.bytes.load_u32_be(blk, 4u64)
+            let b2 = std.bytes.load_u32_be(blk, 8u64)
+            let b3 = std.bytes.load_u32_be(blk, 12u64)
+            let w0 = (b0 << 16u32) | (b0 >> 16u32)
+            let w1 = (b1 << 16u32) | (b1 >> 16u32)
+            let w2 = (b2 << 16u32) | (b2 >> 16u32)
+            let w3 = (b3 << 16u32) | (b3 >> 16u32)
+            off += 16u64
+            let has_k = (w1 & 3u32) == 2u32 || (w2 & 3u32) == 2u32 || (w3 & 3u32) == 2u32
+            let const_off = off
+            let const_valid = false
+            let k_slot = const_slot
+            if has_k {
+                if off + 16u64 <= len {
+                    const_valid = true
+                    off += 16u64
+                }
+                const_slot += 1u32
+            }
+
+            let op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
+            let cond_bits = (w1 >> 18u32) & 7u32
+            let has_dest = (w0 & FP_OUT_NONE) == 0u32
+            let set_cond = (w0 & FP_COND_WRITE) != 0u32
+            let scale_bits = (w2 >> FP_RES_SCALE_SHIFT) & 7u32
+            let fast_fp = op == 0x00u32 || op == 0x3Du32 || op == 0x3Eu32 ||
+                (cond_bits == 7u32 && has_dest && !set_cond &&
+                 (scale_bits == 0u32 || scale_bits == 4u32) &&
+                 (op == 0x01u32 || op == 0x02u32 || op == 0x03u32 || op == 0x04u32 ||
+                  op == 0x05u32 || op == 0x06u32 || op == 0x17u32 || op == 0x1Fu32))
+            if !fast_fp || (has_k && !const_valid) {
+                if p > 0u64 {
+                    out.push_bytes(tmp[0u64..p])
+                }
+                return hlsl_fp_emit_buffered_tail_bytes(move out, meta, ucode, w0, w1, w2, w3, off, const_off, const_valid, has_k, k_slot, const_slot, tex_cube_mask, buffered)
+            }
+
+            if op != 0x00u32 && op != 0x3Du32 && op != 0x3Eu32 {
+                if p > 300u64 {
+                    out.push_bytes(tmp[0u64..p])
+                    p = 0u64
+                }
+                let p0 = p
+                let input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT
+                let a0 = (w1 & FP_SRC0_ABS) != 0u32
+                let a1 = (w2 & FP_SRC1_ABS) != 0u32
+                if op == 0x01u32 {
+                    std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+                    p = raw_fp_src(mut tmp, p0 + 27u64, w1, a0, input_src, k_slot)
+                } else if op == 0x02u32 {
+                    std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+                    tmp[p0 + 27u64] = '('
+                    p = raw_fp_src(mut tmp, p0 + 28u64, w1, a0, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202A2029u32)
+                    tmp[p + 4u64] = '('
+                    p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
+                    tmp[p] = ')'
+                    p += 1u64
+                } else if op == 0x03u32 {
+                    std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+                    tmp[p0 + 27u64] = '('
+                    p = raw_fp_src(mut tmp, p0 + 28u64, w1, a0, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202B2029u32)
+                    tmp[p + 4u64] = '('
+                    p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
+                    tmp[p] = ')'
+                    p += 1u64
+                } else if op == 0x04u32 {
+                    std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+                    tmp[p0 + 27u64] = '('
+                    p = raw_fp_src(mut tmp, p0 + 28u64, w1, a0, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202A2029u32)
+                    tmp[p + 4u64] = '('
+                    p = raw_fp_src(mut tmp, p + 5u64, w2, a1, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x202B2029u32)
+                    tmp[p + 4u64] = '('
+                    p = raw_fp_src(mut tmp, p + 5u64, w3, false, input_src, k_slot)
+                    tmp[p] = ')'
+                    p += 1u64
+                } else if op == 0x05u32 {
+                    std.simd.u8x32.store_slice(v_dp3, mut tmp, p0)
+                    p = raw_fp_src(mut tmp, p0 + 32u64, w1, a0, input_src, k_slot)
+                    std.bytes.store_u64_le_slice(mut tmp, p, 0x28202C7A79782E29u64)
+                    p = raw_fp_src(mut tmp, p + 8u64, w2, a1, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x79782E29u32)
+                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x297Au16)
+                    p += 6u64
+                } else if op == 0x06u32 {
+                    std.simd.u8x32.store_slice(v_dp3, mut tmp, p0)
+                    p = raw_fp_src(mut tmp, p0 + 32u64, w1, a0, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
+                    p = raw_fp_src(mut tmp, p + 4u64, w2, a1, input_src, k_slot)
+                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
+                    p += 2u64
+                } else if op == 0x17u32 {
+                    std.simd.u8x32.store_slice(v_open, mut tmp, p0)
+                    let tu = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+                    if tu < 10u32 {
+                        let d = tu.to_u64()
+                        std.bytes.store_u64_le_slice(mut tmp, p0 + 27u64, 0x5B7865745F787372u64)
+                        std.bytes.store_u64_le_slice(mut tmp, p0 + 35u64, 0x6C706D61532E5D30u64 | d)
+                        std.bytes.store_u64_le_slice(mut tmp, p0 + 43u64, 0x61735F7873722865u64)
+                        std.bytes.store_u64_le_slice(mut tmp, p0 + 51u64, 0x28202C5D305B706Du64 | (d << 24u64))
+                        p = p0 + 59u64
+                    } else {
+                        p = raw_fp_tex_arr_slow(mut tmp, p0 + 27u64, tu)
+                    }
+                    p = raw_fp_src(mut tmp, p, w1, a0, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x79782E29u32)
+                    tmp[p + 4u64] = ')'
+                    p += 5u64
+                } else {
+                    std.simd.u8x32.store_slice(v_lrp, mut tmp, p0)
+                    tmp[p0 + 32u64] = '('
+                    p = raw_fp_src(mut tmp, p0 + 33u64, w3, false, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
+                    p = raw_fp_src(mut tmp, p + 4u64, w2, a1, input_src, k_slot)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x28202C29u32)
+                    p = raw_fp_src(mut tmp, p + 4u64, w1, a0, input_src, k_slot)
+                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2929u16)
+                    p += 2u64
+                }
+                if (w0 & FP_OUT_SAT) != 0u32 {
+                    std.simd.u8x32.store_slice(v_sat, mut tmp, p)
+                    p += 21u64
+                } else {
+                    std.bytes.store_u16_le_slice(mut tmp, p, 0x3B29u16)
+                    p += 2u64
+                }
+                let raw_m = (w0 >> FP_OUT_MASK_SHIFT) & 0xFu32
+                let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
+                let reg_ch: u8 = if (w0 & FP_OUT_HALF) != 0u32 { 'h' } else { 'r' }
+                if dst_idx < 10u32 {
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x305B0020u32 | (reg_ch.to_u32() << 8u32) | (dst_idx << 24u32))
+                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x2E5Du16)
+                    p += 6u64
+                } else {
+                    tmp[p] = ' '; tmp[p + 1u64] = reg_ch; tmp[p + 2u64] = '['
+                    p = raw_u32_text(mut tmp, p + 3u64, dst_idx)
+                    std.bytes.store_u16_le_slice(mut tmp, p, 0x2E5Du16)
+                    p += 2u64
+                }
+                if raw_m == 0u32 || raw_m == 15u32 {
+                    std.bytes.store_u64_le_slice(mut tmp, p, 0x5F203D20777A7978u64)
+                    std.bytes.store_u64_le_slice(mut tmp, p + 8u64, 0x203B777A79782E76u64)
+                    std.bytes.store_u16_le_slice(mut tmp, p + 16u64, 0x0A7Du16)
+                    p += 18u64
+                } else {
+                    p = raw_mask_xyzw(mut tmp, p, raw_m)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x5F203D20u32)
+                    std.bytes.store_u16_le_slice(mut tmp, p + 4u64, 0x2E76u16)
+                    p = raw_mask_xyzw(mut tmp, p + 6u64, raw_m)
+                    std.bytes.store_u32_le_slice(mut tmp, p, 0x0A7D203Bu32)
+                    p += 4u64
+                }
+            }
+            if (w0 & FP_END) != 0u32 {
+                break
+            }
+        }
+        let epi: [u8] = if meta.half_exports { HLSL_FP_EPI_H } else { HLSL_FP_EPI_R }
+        if p + epi.len() > 512u64 {
+            out.push_bytes(tmp[0u64..p])
+            out.push_bytes(epi)
+        } else {
+            p = raw_copy_bytes(mut tmp, p, epi)
+            out.push_bytes(tmp[0u64..p])
+        }
+        return .Ok((move out, meta.const_count))
+    }
+    hlsl_fp_emit_slow_bytes(meta, ucode, ctrl, tex_cube_mask, buffered)
 }
 
 pub fn fp_decompile_hlsl_bytes(ucode: [u8], ctrl: u32) -> Result<std.bytes.Bytes, str> {

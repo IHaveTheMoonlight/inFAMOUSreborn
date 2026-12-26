@@ -694,28 +694,8 @@ priv fn dec_ri7(op11: u32) -> SpuOp {
 
 @inline
 @overflow(wrap)
-priv fn dec_lsx(op11: u32) -> SpuOp {
-    match op11 {
-        0x144u32 => .Stqx,
-        0x1C4u32 => .Lqx,
-        _ => .Word,
-    }
-}
-
-@inline
-@overflow(wrap)
-priv fn ri7_unsigned(op: SpuOp) -> bool {
-    op == .Cbd || op == .Cdd || op == .Chd || op == .Cwd
-}
-
-@inline
-@overflow(wrap)
 priv fn ls_fetch_u32(ls: [u8], pc: u32) -> u32 {
-    let a = pc.to_u64()
-    (ls[a].to_u32() << 24u32) |
-    (ls[a + 1u64].to_u32() << 16u32) |
-    (ls[a + 2u64].to_u32() << 8u32) |
-    ls[a + 3u64].to_u32()
+    std.bytes.load_u32_be(ls, pc.to_u64())
 }
 
 @inline
@@ -824,14 +804,9 @@ pub fn spu_decode(insn: u32, pc: u32) -> SpuInsn {
     // RI7 (11-bit opcode)
     let ri7 = dec_ri7(op11)
     if ri7 != .Word {
-        let imm = if ri7_unsigned(ri7) { rb.to_i32() } else { sx(rb.to_u32(), 7u32) }
+        // Cbd=0x1F4, Chd=0x1F5, Cwd=0x1F6, Cdd=0x1F7 take unsigned 7-bit immediate
+        let imm = if (op11 & 0x7FCu32) == 0x1F4u32 { rb.to_i32() } else { sx(rb.to_u32(), 7u32) }
         return SpuInsn { op: ri7, rt, ra, rb, rc, ch, imm, tgt: 0u32 }
-    }
-
-    // LSX
-    let lsx = dec_lsx(op11)
-    if lsx != .Word {
-        return SpuInsn { op: lsx, rt, ra, rb, rc, ch, imm: 0i32, tgt: 0u32 }
     }
 
     SpuInsn { op: .Word, rt, ra, rb, rc, ch, imm: 0i32, tgt: 0u32 }

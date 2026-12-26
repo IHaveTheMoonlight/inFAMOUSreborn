@@ -999,3 +999,39 @@ test "bulk single-chunk and cross-chunk dma plus 128b atomics zero-alloc" {
         assert(rt.resv_line[i] == 0u8)
     }
 }
+
+test "mfc classification bitmasks and all quadword byte shift counts" {
+    assert(mfc_is_get(ps3_cpu_state.MFC_GET_CMD))
+    assert(!mfc_is_put(ps3_cpu_state.MFC_GET_CMD))
+    assert(mfc_is_put(ps3_cpu_state.MFC_PUT_CMD))
+    assert(!mfc_is_put(0x60u32))
+    assert(mfc_is_atomic(ps3_cpu_state.MFC_GETLLAR_CMD))
+    assert(mfc_is_atomic(ps3_cpu_state.MFC_PUTLLC_CMD))
+    assert(mfc_is_atomic(ps3_cpu_state.MFC_PUTLLUC_CMD))
+    assert(mfc_is_atomic(ps3_cpu_state.MFC_PUTQLLUC_CMD))
+    assert(!mfc_is_atomic(0xBCu32))
+    assert(!mfc_is_atomic(ps3_cpu_state.MFC_GET_CMD))
+    assert(!mfc_is_atomic(ps3_cpu_state.MFC_PUT_CMD))
+    assert(!mfc_is_atomic(ps3_cpu_state.MFC_BARRIER_CMD))
+
+    for ch in 0u32..36u32 {
+        let want = ch == 9u32 || ch == 12u32 || (ch >= 16u32 && ch <= 27u32)
+        assert(spu_channel_is_mfc(ch) == want)
+    }
+
+    let v = ps3_core.U128.from_be_bytes([
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ])
+    for sh in 0u32..17u32 {
+        let rq = spu_rotqbyi(v, sh.to_i32())
+        let sq = spu_shlqbyi(v, sh.to_i32())
+        let rm = spu_rotqmbyi(v, 0i32 - sh.to_i32())
+        for i in 0u64..16u64 {
+            assert(rq.byte_be(i) == v.byte_be((i + sh.to_u64()) & 15u64))
+            let s_idx = i + sh.to_u64()
+            assert(sq.byte_be(i) == (if s_idx < 16u64 { v.byte_be(s_idx) } else { 0u8 }))
+            assert(rm.byte_be(i) == (if i >= sh.to_u64() { v.byte_be(i - sh.to_u64()) } else { 0u8 }))
+        }
+    }
+}

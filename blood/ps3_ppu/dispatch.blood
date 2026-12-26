@@ -137,6 +137,7 @@ pub enum PpuInterpStatus {
     StepLimit
 }
 
+@inline
 @overflow(wrap)
 priv fn branch_cond_ok(mut ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
     let ctr_ok = if (bo & 0x04u32) != 0u32 {
@@ -154,6 +155,7 @@ priv fn branch_cond_ok(mut ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> b
     ctr_ok && cond_ok
 }
 
+@inline
 @overflow(wrap)
 priv fn branch_cond_ok_no_ctr(ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -> bool {
     if (bo & 0x10u32) != 0u32 {
@@ -164,11 +166,13 @@ priv fn branch_cond_ok_no_ctr(ctx: ps3_cpu_state.PpuContext, bo: u32, bi: u32) -
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn ra_or_zero(ctx: ps3_cpu_state.PpuContext, ra: u64) -> u64 {
     if ra == 0u64 { 0u64 } else { ctx.gpr[ra] }
 }
 
+@inline
 @overflow(wrap)
 priv fn sign_ext_26(v: u32) -> i64 {
     if (v & 0x02000000u32) != 0u32 {
@@ -178,6 +182,7 @@ priv fn sign_ext_26(v: u32) -> i64 {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn sign_ext_16(v: u32) -> i64 {
     v.to_u16().to_i16().to_i64()
@@ -614,10 +619,15 @@ pub fn ppu_interp_step(
                 144 => {
                     // mtcrf
                     let fxm = (insn >> 12u32) & 0xFFu32
-                    for f in 0u32..8u32 {
-                        if ((fxm >> (7u32 - f)) & 1u32) != 0u32 {
-                            let nib = ((ctx.gpr[rs].to_u32() >> (28u32 - f * 4u32)) & 0xFu32).to_u8()
-                            ctx.cr_set(f, nib)
+                    if fxm == 0xFFu32 {
+                        ctx.cr = ctx.gpr[rs].to_u32()
+                    } else {
+                        let val = ctx.gpr[rs].to_u32()
+                        for f in 0u32..8u32 {
+                            if ((fxm >> (7u32 - f)) & 1u32) != 0u32 {
+                                let nib = ((val >> (28u32 - f * 4u32)) & 0xFu32).to_u8()
+                                ctx.cr_set(f, nib)
+                            }
                         }
                     }
                 }

@@ -857,3 +857,47 @@ test "ppu interpreter executes fp atomic and 64-bit rotate ops" {
     assert(ctx.gpr[11] == 0xC000000000000000u64)
     assert(ctx.xer_ca())
 }
+
+test "ppu mem lean line flags and fast load store checks" {
+    let lean = PpuMemLean.new(0x20000000u32)
+    let fifo_put = 0x20002000u32
+    let fifo_get = 0x20002008u32
+    assert(lean.line_flags(0x00000040u32) == PPU_STFLAG_ALL_SLOW)
+    assert(lean.line_flags(0x00100000u32) == 0u8)
+    assert(lean.line_flags(0xDFFFFF80u32) == PPU_STFLAG_W32_SLOW)
+    assert(lean.line_flags(0xDFFFFFFCu32) == PPU_STFLAG_W32_SLOW)
+    assert(lean.line_flags(0xE0000000u32) == PPU_STFLAG_W32_SLOW)
+    assert(lean.line_flags(0xFFFFFF80u32) == (PPU_STFLAG_ALL_SLOW | PPU_STFLAG_W32_SLOW))
+    assert(lean.line_flags(fifo_put) == PPU_STFLAG_W32_SLOW)
+    assert(lean.is_fast_store(0x00100000u32, 4u32))
+    assert(!lean.is_fast_store(fifo_put, 4u32))
+    assert(lean.is_fast_store(fifo_put, 1u32))
+    assert(!lean.is_fast_store(0xDFFFFF80u32, 4u32))
+    assert(lean.is_fast_store(0xDFFFFF80u32, 1u32))
+    assert(!lean.is_fast_store(0x00000040u32, 1u32))
+    assert(lean.is_fast_load32(0x00100000u32))
+    assert(!lean.is_fast_load32(fifo_get))
+    assert(!lean.is_fast_load32(0xE0000000u32))
+
+    lean.reserve_line(0x00100000u32)
+    assert(lean.line_flags(0x0010007Fu32) == PPU_STFLAG_SPU_RESV)
+    assert(!lean.is_fast_store(0x00100000u32, 4u32))
+    assert(!lean.is_fast_store(0x00100000u32, 1u32))
+    lean.release_line(0x00100000u32)
+    assert(lean.is_fast_store(0x00100000u32, 4u32))
+}
+
+test "vmx vsldoi all shifts and halfword merges" {
+    let va = ps3_core.U128.from_be_bytes([0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8])
+    let vb = ps3_core.U128.from_be_bytes([16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8])
+    for sh in 0u32..16u32 {
+        let r = vmx_vsldoi(va, vb, sh)
+        for i in 0u64..16u64 {
+            assert(r.byte_be(i) == (sh.to_u64() + i).to_u8())
+        }
+    }
+    let h1 = ps3_core.U128.from_u32s(0x00010002u32, 0x00030004u32, 0x00050006u32, 0x00070008u32)
+    let h2 = ps3_core.U128.from_u32s(0x10011002u32, 0x10031004u32, 0x10051006u32, 0x10071008u32)
+    assert(vmx_vmrghh(h1, h2) == ps3_core.U128.from_u32s(0x00011001u32, 0x00021002u32, 0x00031003u32, 0x00041004u32))
+    assert(vmx_vmrglh(h1, h2) == ps3_core.U128.from_u32s(0x00051005u32, 0x00061006u32, 0x00071007u32, 0x00081008u32))
+}

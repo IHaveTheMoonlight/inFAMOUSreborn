@@ -177,7 +177,7 @@ pub fn mfc_is_get(cmd: u32) -> bool {
 @inline
 @overflow(wrap)
 pub fn mfc_is_put(cmd: u32) -> bool {
-    (cmd & 0x20u32) != 0u32 && !mfc_is_get(cmd)
+    (cmd & 0x60u32) == 0x20u32
 }
 
 @inline
@@ -201,49 +201,24 @@ pub fn mfc_is_fence(cmd: u32) -> bool {
 @inline
 @overflow(wrap)
 pub fn mfc_is_atomic(cmd: u32) -> bool {
-    cmd == ps3_cpu_state.MFC_GETLLAR_CMD ||
-    cmd == ps3_cpu_state.MFC_PUTLLC_CMD ||
-    cmd == ps3_cpu_state.MFC_PUTLLUC_CMD ||
-    cmd == ps3_cpu_state.MFC_PUTQLLUC_CMD
+    cmd >= 0xB0u32 && (
+        cmd == ps3_cpu_state.MFC_GETLLAR_CMD ||
+        cmd == ps3_cpu_state.MFC_PUTLLC_CMD ||
+        cmd == ps3_cpu_state.MFC_PUTLLUC_CMD ||
+        cmd == ps3_cpu_state.MFC_PUTQLLUC_CMD
+    )
 }
 
 @inline
 @overflow(wrap)
 pub fn spu_channel_is_mfc(ch: u32) -> bool {
-    ch == ps3_cpu_state.MFC_WR_MS_SYNC_REQ ||
-    ch == ps3_cpu_state.MFC_RD_TAG_MASK ||
-    (ch >= ps3_cpu_state.MFC_LSA && ch <= ps3_cpu_state.MFC_RD_ATOMIC_STAT)
+    // Channels 9, 12, and 16..=27 -> bitmask 0x0FFF1200
+    ch < 32u32 && ((0x0FFF1200u32 >> ch) & 1u32) != 0u32
 }
 
 // ============================================================================
 // Guest Memory Range Safety & SIMD Bulk Transfer Helpers
 // ============================================================================
-
-@inline
-@overflow(wrap)
-priv fn bulk_copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, size: u64) {
-    let i: u64 = 0u64
-    while i + 64u64 <= size {
-        let v0 = std.simd.u8x16.load(src, src_off + i)
-        let v1 = std.simd.u8x16.load(src, src_off + i + 16u64)
-        let v2 = std.simd.u8x16.load(src, src_off + i + 32u64)
-        let v3 = std.simd.u8x16.load(src, src_off + i + 48u64)
-        std.simd.u8x16.store(v0, mut dst, dst_off + i)
-        std.simd.u8x16.store(v1, mut dst, dst_off + i + 16u64)
-        std.simd.u8x16.store(v2, mut dst, dst_off + i + 32u64)
-        std.simd.u8x16.store(v3, mut dst, dst_off + i + 48u64)
-        i = i + 64u64
-    }
-    while i + 16u64 <= size {
-        let v = std.simd.u8x16.load(src, src_off + i)
-        std.simd.u8x16.store(v, mut dst, dst_off + i)
-        i = i + 16u64
-    }
-    while i < size {
-        dst[dst_off + i] = src[src_off + i]
-        i = i + 1u64
-    }
-}
 
 @inline
 @overflow(wrap)
@@ -418,14 +393,12 @@ priv fn mfc_do_transfer(
         let slot_idx = slot.to_u64()
         if mfc_is_get(cmd) {
             let src = vm.chunks[slot_idx].view_of()
-            let dst = spu.ls.items.slice_mut(0u64, ps3_cpu_state.SPU_LS_SIZE)
-            bulk_copy_bytes(mut dst, ls_base, src, chunk_off, sz)
+            std.buf.copy_from_slice(mut spu.ls.items, ls_base, src, chunk_off, sz)
             rt.dma_get_count = rt.dma_get_count + 1u64
             rt.dma_get_bytes = rt.dma_get_bytes + sz
         } else if mfc_is_put(cmd) {
             let src = spu.ls.view_of()
-            let dst = vm.chunks[slot_idx].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
-            bulk_copy_bytes(mut dst, chunk_off, src, ls_base, sz)
+            std.buf.copy_from_slice(mut vm.chunks[slot_idx].items, chunk_off, src, ls_base, sz)
             invalidate_vm_reservation_range(mut vm, ea, size)
             rt.dma_put_count = rt.dma_put_count + 1u64
             rt.dma_put_bytes = rt.dma_put_bytes + sz
@@ -439,16 +412,36 @@ priv fn mfc_do_transfer(
         return -1i32
     }
 
+    let rem = sz
+    let done: u64 = 0u64
+    let cur_ea = ea
     if mfc_is_get(cmd) {
-        for i in 0u64..sz {
-            spu.ls[ls_base + i] = vm.read_u8(ea + i.to_u32())
+        while rem > 0u64 {
+            let coff = (cur_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+            let avail = ps3_vm.VM_CHUNK_SIZE - coff
+            let n = if rem < avail { rem } else { avail }
+            let s = vm.page_dir[(cur_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()].to_u64()
+            let src = vm.chunks[s].view_of()
+            std.buf.copy_from_slice(mut spu.ls.items, ls_base + done, src, coff, n)
+            cur_ea = cur_ea + n.to_u32()
+            done = done + n
+            rem = rem - n
         }
         rt.dma_get_count = rt.dma_get_count + 1u64
         rt.dma_get_bytes = rt.dma_get_bytes + sz
     } else if mfc_is_put(cmd) {
-        for i in 0u64..sz {
-            vm.write_u8(ea + i.to_u32(), spu.ls[ls_base + i])
+        let src = spu.ls.view_of()
+        while rem > 0u64 {
+            let coff = (cur_ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+            let avail = ps3_vm.VM_CHUNK_SIZE - coff
+            let n = if rem < avail { rem } else { avail }
+            let s = vm.page_dir[(cur_ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()].to_u64()
+            std.buf.copy_from_slice(mut vm.chunks[s].items, coff, src, ls_base + done, n)
+            cur_ea = cur_ea + n.to_u32()
+            done = done + n
+            rem = rem - n
         }
+        invalidate_vm_reservation_range(mut vm, ea, size)
         rt.dma_put_count = rt.dma_put_count + 1u64
         rt.dma_put_bytes = rt.dma_put_bytes + sz
     }
@@ -639,7 +632,7 @@ pub fn mfc_execute_cmd(
     mut vm: ps3_vm.GuestVm,
     cmd: u32,
 ) -> i32 {
-    if mfc_execute_atomic(mut spu, mut rt, mut vm, cmd) {
+    if cmd >= 0xB0u32 && mfc_execute_atomic(mut spu, mut rt, mut vm, cmd) {
         return if spu.mfc_atomic_stat == MFC_ATOMIC_STAT_PUTLLC_FAIL && rt.last_error == ps3_core.CELL_EFAULT {
             -1i32
         } else {

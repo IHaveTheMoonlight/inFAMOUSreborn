@@ -38,6 +38,7 @@ pub fn PpuStoreObserver.new(begin: u32, size: u32, notify: fn(u32, u32, u32)) ->
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn PpuStoreObserver.matches(obs: PpuStoreObserver, addr: u32) -> bool {
     if obs.size == 0u32 { return false }
@@ -88,39 +89,52 @@ pub fn PpuMemLean.new(hle_inject_base: u32) -> PpuMemLean {
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn PpuMemLean.reserve_line(mut lean: PpuMemLean, addr: u32) {
     let _ = lean.reserved_lines.insert(addr >> 7u32)
 }
 
+@inline
 @overflow(wrap)
 pub fn PpuMemLean.release_line(mut lean: PpuMemLean, addr: u32) {
     let _ = lean.reserved_lines.remove(addr >> 7u32)
 }
 
+@inline
 @overflow(wrap)
 pub fn PpuMemLean.line_flags(lean: PpuMemLean, addr: u32) -> u8 {
     let line = addr >> 7u32
     let flags: u8 = 0u8
-    if lean.reserved_lines.contains(line) {
-        flags = flags | PPU_STFLAG_SPU_RESV
+    if !lean.reserved_lines.is_empty() && lean.reserved_lines.contains(line) {
+        flags = PPU_STFLAG_SPU_RESV
     }
     if addr < 0x1000u32 || line == 0x01FFFFFFu32 {
         flags = flags | PPU_STFLAG_ALL_SLOW
     }
-    if addr >= 0xE0000000u32 || line == (0xDFFFFFFCu32 >> 7u32) || line == (lean.fifo_put_addr >> 7u32) {
+    // 0xDFFFFFFC >> 7 == 0x01BFFFFF and 0xE0000000 >> 7 == 0x01C00000
+    if line >= 0x01BFFFFFu32 || line == (lean.fifo_put_addr >> 7u32) {
         flags = flags | PPU_STFLAG_W32_SLOW
     }
     flags
 }
 
+@inline
 @overflow(wrap)
 pub fn PpuMemLean.is_fast_store(lean: PpuMemLean, addr: u32, width_bytes: u32) -> bool {
     if !lean.enabled { return false }
-    let mask = if width_bytes == 4u32 { 0x07u8 } else { 0x03u8 }
-    (lean.line_flags(addr) & mask) == 0u8
+    let line = addr >> 7u32
+    if width_bytes == 4u32 {
+        if addr < 0x1000u32 || line >= 0x01BFFFFFu32 || line == (lean.fifo_put_addr >> 7u32) {
+            return false
+        }
+    } else if addr < 0x1000u32 || line == 0x01FFFFFFu32 {
+        return false
+    }
+    lean.reserved_lines.is_empty() || !lean.reserved_lines.contains(line)
 }
 
+@inline
 @overflow(wrap)
 pub fn PpuMemLean.is_fast_load32(lean: PpuMemLean, addr: u32) -> bool {
     lean.enabled && addr <= 0xDFFFFFFCu32 && addr != lean.fifo_get_addr

@@ -833,11 +833,14 @@ priv fn zero_alloc_dma_and_atomics_check(
     let rc5 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTL_CMD)
     if rc5 != 0i32 { return rc5 }
 
-    // 128-byte GETLLAR -> modify word -> PUTLLC
+    // 128-byte GETLLAR (slow snapshot) -> unchanged GETLLAR (fast-path re-poll) ->
+    // modify word -> PUTLLC (still succeeds; fast re-poll kept reservation intact)
     spu.mfc_lsa = 0x7000u32
     spu.mfc_eal = ea_line
     let rc6 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD)
     if rc6 != 0i32 { return rc6 }
+    let rc6b = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD)
+    if rc6b != 0i32 { return rc6b }
     spu.ls_write_u32(0x7000u32, 0xCAFE1234u32)
     let rc7 = mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_PUTLLC_CMD)
     if rc7 != 0i32 { return rc7 }
@@ -1034,4 +1037,749 @@ test "mfc classification bitmasks and all quadword byte shift counts" {
             assert(rm.byte_be(i) == (if i >= sh.to_u64() { v.byte_be(i - sh.to_u64()) } else { 0u8 }))
         }
     }
+}
+
+// ============================================================================
+// Tests: Wave 36 Hot SPU Native Kernels & Wave 35A Pure-Blood Optimizations
+// ============================================================================
+
+@overflow(wrap)
+priv fn nk_t_lcg(x: u64) -> u64 {
+    x * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+@overflow(wrap)
+priv fn nk_t_pow2(exp: i32) -> f64 {
+    let bits = (1023i32 + exp).to_i64().to_u64() << 52u64
+    std.f64.from_bits(bits)
+}
+
+@overflow(wrap)
+priv fn nk_t_fi_lane_ref(ra: u32, rb: u32) -> u32 {
+    let exp = ((rb >> 23u32) & 0xFFu32).to_i32()
+    let base = std.f32.from_bits(rb & 0xFFFFFC00u32)
+    let frac = (rb & 0x3FFu32).to_f32()
+    let step_mag = (frac.to_f64() * nk_t_pow2(exp - 140i32)).to_f32()
+    let step = if base < 0.0f32 { 0.0f32 - step_mag } else { step_mag }
+    let y = (ra & 0x7FFFFu32).to_f32() * std.f32.from_bits(0x36000000u32)
+    let prod = std.f32.black_box(step * y)
+    std.f32.to_bits(base - prod)
+}
+
+priv fn nk_t_fcgt_lane_ref(aw: u32, bw: u32) -> u32 {
+    let a = spu_xf(std.f32.from_bits(aw))
+    let b = spu_xf(std.f32.from_bits(bw))
+    if a > b { 0xFFFFFFFFu32 } else { 0u32 }
+}
+
+@overflow(wrap)
+priv fn nk_t_cflts_lane_ref(w: u32, i8_val: i32) -> u32 {
+    let scale = nk_t_pow2(173i32 - i8_val)
+    let v = spu_xf(std.f32.from_bits(w)).to_f64() * scale
+    if std.f64.is_nan(v) { return 0u32 }
+    if v >= 2147483647.0f64 { return 0x7FFFFFFFu32 }
+    if v <= -2147483648.0f64 { return 0x80000000u32 }
+    v.to_i32().to_u32()
+}
+
+@overflow(wrap)
+priv fn nk_t_shlq_ref(a: ps3_core.U128, sh: u32) -> ps3_core.U128 {
+    let s = (sh & 7u32).to_u64()
+    if s == 0u64 { return a }
+    let hi = ps3_core.U128.hi_u64(a)
+    let lo = ps3_core.U128.lo_u64(a)
+    let rsh = 64u64 - s
+    ps3_core.U128.from_u64s((hi << s) | (lo >> rsh), lo << s)
+}
+
+@overflow(wrap)
+priv fn nk_t_expect_u32x4(
+    mut spu: ps3_cpu_state.SpuContext,
+    addr: u32,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+) {
+    assert(spu.ls_read_u32(addr) == w0)
+    assert(spu.ls_read_u32(addr + 4u32) == w1)
+    assert(spu.ls_read_u32(addr + 8u32) == w2)
+    assert(spu.ls_read_u32(addr + 12u32) == w3)
+}
+
+@overflow(wrap)
+priv fn nk_t_write_node(
+    mut spu: ps3_cpu_state.SpuContext,
+    node: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    d: f32,
+    neg_off: u32,
+    pos_off: u32,
+) {
+    spu.ls_write128(node, ps3_core.U128.from_f32s(x, y, z, d))
+    spu.ls_write_u32(node + 16u32, neg_off)
+    spu.ls_write_u32(node + 20u32, pos_off)
+}
+
+@overflow(wrap)
+priv fn nk_t_write_rec(mut spu: ps3_cpu_state.SpuContext, at: u32, key: u8, seed: u8) {
+    spu.ls[at.to_u64()] = key
+    spu.ls[(at + 1u32).to_u64()] = 0x5Au8
+    spu.ls[(at + 2u32).to_u64()] = 0xA5u8
+    spu.ls[(at + 3u32).to_u64()] = 0x3Cu8
+    let j = 0u32
+    while j < 12u32 {
+        spu.ls[(at + 4u32 + j).to_u64()] = seed + j.to_u8()
+        j = j + 1u32
+    }
+}
+
+test "native kernel ec2c0 f620 quadword fill" {
+    // Contiguous 3 quadwords, all four GPR words updated by wrapping add/sub.
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let pat = ps3_core.U128.from_be_bytes([
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+        0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0x10u8,
+    ])
+    spu.gpr[8] = pat
+    spu.gpr[2] = ps3_core.U128.from_u32s(0x30u32, 0x20u32, 0x10u32, 0u32)
+    spu.gpr[5] = ps3_core.U128.from_u32s(0x100u32, 0x200u32, 0x300u32, 0x400u32)
+    spu.ls[0xFF] = 0xAAu8
+    spu.ls[0x130] = 0x55u8
+    assert(spu_nk_eC2C0_F620(mut spu))
+    for q in 0u64..3u64 {
+        let base = 0x100u32 + (q.to_u32() * 16u32)
+        for i in 0u64..4u64 {
+            assert(spu.ls_read_u32(base + (i.to_u32() * 4u32)) == pat.word(i))
+        }
+    }
+    assert(spu.ls[0xFF] == 0xAAu8 && spu.ls[0x130] == 0x55u8)
+    assert(spu.gpr[2] == ps3_core.U128.from_u32s(0u32, 0xFFFFFFF0u32, 0xFFFFFFE0u32, 0xFFFFFFD0u32))
+    assert(spu.gpr[5] == ps3_core.U128.from_u32s(0x130u32, 0x230u32, 0x330u32, 0x430u32))
+
+    // Wrap from last LS slot to slot 0; guard before start untouched.
+    let spu2 = ps3_cpu_state.SpuContext.new(0u32)
+    let pat2 = ps3_core.U128.from_be_bytes([
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ])
+    spu2.gpr[8] = pat2
+    spu2.gpr[2] = ps3_core.U128.splat_u32(0x20u32)
+    spu2.gpr[5] = ps3_core.U128.splat_u32(0x3FFF0u32)
+    spu2.ls[0x3FFE0] = 0x66u8
+    assert(spu_nk_eC2C0_F620(mut spu2))
+    assert(spu2.ls[0x3FFE0] == 0x66u8)
+    nk_t_expect_u32x4(mut spu2, 0x3FFF0u32, pat2.w0, pat2.w1, pat2.w2, pat2.w3)
+    nk_t_expect_u32x4(mut spu2, 0x00000u32, pat2.w0, pat2.w1, pat2.w2, pat2.w3)
+    assert(spu2.gpr[2].w0 == 0u32 && spu2.gpr[2].w1 == 0u32)
+    assert(spu2.gpr[5].w0 == 0x40010u32)
+
+    // Non-multiple r2[0] falls through without touching LS or GPRs.
+    let spu3 = ps3_cpu_state.SpuContext.new(0u32)
+    spu3.gpr[8] = pat
+    spu3.gpr[2] = ps3_core.U128.splat_u32(0x18u32)
+    spu3.gpr[5] = ps3_core.U128.splat_u32(0x400u32)
+    spu3.ls[0x400] = 0x77u8
+    assert(!spu_nk_eC2C0_F620(mut spu3))
+    assert(spu3.ls[0x400] == 0x77u8)
+    assert(spu3.gpr[2] == ps3_core.U128.splat_u32(0x18u32))
+    assert(spu3.gpr[5] == ps3_core.U128.splat_u32(0x400u32))
+
+    // x == 0 clamps to one full 16384-slot pass starting at r5.
+    let spu4 = ps3_cpu_state.SpuContext.new(0u32)
+    spu4.gpr[8] = pat
+    spu4.gpr[2] = ps3_core.U128.splat_u32(0u32)
+    spu4.gpr[5] = ps3_core.U128.splat_u32(0x100u32)
+    assert(spu_nk_eC2C0_F620(mut spu4))
+    for q in 0u64..16384u64 {
+        let addr = ((0x100u64 + q * 16u64) & 0x3FFF0u64).to_u32()
+        assert(spu4.ls_read_u32(addr) == pat.w0)
+        assert(spu4.ls[(addr + 15u32).to_u64()] == 0x10u8)
+    }
+    assert(spu4.gpr[2] == ps3_core.U128.splat_u32(0u32))
+    assert(spu4.gpr[5] == ps3_core.U128.splat_u32(0x100u32))
+
+    // x > 16384 << 4 also clamps, while GPR add/sub wrap per word.
+    spu4.gpr[8] = pat2
+    spu4.gpr[2] = ps3_core.U128.splat_u32(0x41000u32)
+    spu4.gpr[5] = ps3_core.U128.splat_u32(0x200u32)
+    assert(spu_nk_eC2C0_F620(mut spu4))
+    assert(spu4.ls_read_u32(0x200u32) == pat2.w0)
+    assert(spu4.ls_read_u32(0x1F0u32) == pat2.w0)
+    assert(spu4.ls_read_u32(0x3FFF0u32) == pat2.w0)
+    assert(spu4.gpr[2] == ps3_core.U128.splat_u32(0u32))
+    assert(spu4.gpr[5].w0 == 0x41200u32)
+}
+
+test "native kernel e3d90 7ae0 qaabb unpack" {
+    // Unaligned source and destination mask; signed center vs unsigned extent.
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    spu.ls[0x205] = 3u8
+    spu.ls[0x206] = 0xFFu8
+    spu.ls[0x207] = 0x7Fu8
+    spu.ls[0x208] = 0x80u8
+    spu.ls[0x209] = 5u8
+    spu.ls[0x20A] = 0xFFu8
+    spu.ls[0x20B] = 1u8
+    spu.ls[0x20C] = 2u8
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x40Fu32)
+    spu.gpr[4] = ps3_core.U128.splat_u32(0x205u32)
+    spu_nk_e3D90_7AE0(mut spu)
+    nk_t_expect_u32x4(mut spu, 0x400u32, 0xC5FF4000u32, 0x44760000u32, 0xC4880000u32, 0xC4880000u32)
+    nk_t_expect_u32x4(mut spu, 0x410u32, 0x45FEC000u32, 0x44830000u32, 0xC4700000u32, 0xC4700000u32)
+
+    // Shift counts >= 32 produce zero; shift_e is masked & 0x3F.
+    let spu2 = ps3_cpu_state.SpuContext.new(0u32)
+    spu2.ls[0x300] = 0x21u8
+    spu2.ls[0x301] = 0xFFu8
+    spu2.ls[0x302] = 0x7Fu8
+    spu2.ls[0x303] = 0x80u8
+    spu2.ls[0x304] = 0x40u8
+    spu2.ls[0x305] = 0xFFu8
+    spu2.ls[0x306] = 1u8
+    spu2.ls[0x307] = 2u8
+    spu2.gpr[3] = ps3_core.U128.splat_u32(0x500u32)
+    spu2.gpr[4] = ps3_core.U128.splat_u32(0x300u32)
+    spu_nk_e3D90_7AE0(mut spu2)
+    nk_t_expect_u32x4(mut spu2, 0x500u32, 0xC37F0000u32, 0xBF800000u32, 0xC0000000u32, 0xC0000000u32)
+    nk_t_expect_u32x4(mut spu2, 0x510u32, 0x437F0000u32, 0x3F800000u32, 0x40000000u32, 0x40000000u32)
+
+    // Source wraps per byte across LS end; destination max store wraps to 0.
+    let spu3 = ps3_cpu_state.SpuContext.new(0u32)
+    spu3.ls[0x3FFFC] = 1u8
+    spu3.ls[0x3FFFD] = 1u8
+    spu3.ls[0x3FFFE] = 2u8
+    spu3.ls[0x3FFFF] = 0xFEu8
+    spu3.ls[0] = 1u8
+    spu3.ls[1] = 3u8
+    spu3.ls[2] = 4u8
+    spu3.ls[3] = 5u8
+    spu3.gpr[3] = ps3_core.U128.splat_u32(0x3FFF0u32)
+    spu3.gpr[4] = ps3_core.U128.splat_u32(0x3FFFCu32)
+    spu_nk_e3D90_7AE0(mut spu3)
+    nk_t_expect_u32x4(mut spu3, 0x3FFF0u32, 0xC0800000u32, 0xC0800000u32, 0xC1600000u32, 0xC1600000u32)
+    nk_t_expect_u32x4(mut spu3, 0x00000u32, 0x41000000u32, 0x41400000u32, 0x40C00000u32, 0x40C00000u32)
+}
+
+test "native kernel e3d90 7598 aabb transform" {
+    // Fixed vector/matrix with masks on unaligned low nibbles; expected FMA bits from C.
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    spu.ls_write128(0x200u32, ps3_core.U128.from_u32s(0xBFC00000u32, 0x40100000u32, 0xC0700000u32, 0x00000000u32))
+    spu.ls_write128(0x210u32, ps3_core.U128.from_u32s(0x40900000u32, 0xBF000000u32, 0x41040000u32, 0x3F800000u32))
+    spu.ls_write128(0x300u32, ps3_core.U128.from_u32s(0x3F333333u32, 0xBE99999Au32, 0x3F8CCCCDu32, 0x00000000u32))
+    spu.ls_write128(0x310u32, ps3_core.U128.from_u32s(0xBE4CCCCDu32, 0x3F666666u32, 0x3ECCCCCDu32, 0x00000000u32))
+    spu.ls_write128(0x320u32, ps3_core.U128.from_u32s(0x3F19999Au32, 0x3F000000u32, 0xBF4CCCCDu32, 0x00000000u32))
+    spu.ls_write128(0x330u32, ps3_core.U128.from_u32s(0x41200000u32, 0xC1A00000u32, 0x40B00000u32, 0x3F800000u32))
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x403u32)
+    spu.gpr[4] = ps3_core.U128.splat_u32(0x20Fu32)
+    spu.gpr[5] = ps3_core.U128.splat_u32(0x30Cu32)
+    spu_nk_e3D90_7598(mut spu)
+    nk_t_expect_u32x4(mut spu, 0x400u32, 0x40D9999Au32, 0xC1A9999Au32, 0xBFECCCD0u32, 0x3F800000u32)
+    nk_t_expect_u32x4(mut spu, 0x410u32, 0x418D3334u32, 0xC17E0000u32, 0x41540000u32, 0x3F800000u32)
+
+    // xfloat clamp + identity matrix + destination max store wrapping to LS 0.
+    let spu2 = ps3_cpu_state.SpuContext.new(0u32)
+    spu2.ls_write128(0x500u32, ps3_core.U128.from_u32s(0u32, 0u32, 0u32, 0u32))
+    spu2.ls_write128(0x510u32, ps3_core.U128.from_u32s(0x7F800000u32, 0x3F800000u32, 0x40000000u32, 0x40400000u32))
+    spu2.ls_write128(0x600u32, ps3_core.U128.from_u32s(0x3F800000u32, 0u32, 0u32, 0u32))
+    spu2.ls_write128(0x610u32, ps3_core.U128.from_u32s(0u32, 0x3F800000u32, 0u32, 0u32))
+    spu2.ls_write128(0x620u32, ps3_core.U128.from_u32s(0u32, 0u32, 0x3F800000u32, 0u32))
+    spu2.ls_write128(0x630u32, ps3_core.U128.from_u32s(0x41200000u32, 0x41A00000u32, 0x41F00000u32, 0x3F800000u32))
+    spu2.gpr[3] = ps3_core.U128.splat_u32(0x3FFF0u32)
+    spu2.gpr[4] = ps3_core.U128.splat_u32(0x500u32)
+    spu2.gpr[5] = ps3_core.U128.splat_u32(0x600u32)
+    spu_nk_e3D90_7598(mut spu2)
+    nk_t_expect_u32x4(mut spu2, 0x3FFF0u32, 0x00000000u32, 0x41A00000u32, 0x41F00000u32, 0x3F800000u32)
+    nk_t_expect_u32x4(mut spu2, 0x00000u32, 0x7F7FFFFFu32, 0x41A80000u32, 0x42000000u32, 0x3F800000u32)
+
+    spu2.ls_write_u32(0x510u32, 0xFF800000u32)
+    spu_nk_e3D90_7598(mut spu2)
+    nk_t_expect_u32x4(mut spu2, 0x3FFF0u32, 0x00000000u32, 0x41A00000u32, 0x41F00000u32, 0x3F800000u32)
+    nk_t_expect_u32x4(mut spu2, 0x00000u32, 0xFF7FFFFFu32, 0x41A80000u32, 0x42000000u32, 0x3F800000u32)
+}
+
+test "native kernel e3d90 4778 frustum and bsp" {
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    spu.ls_write128(0x100u32, ps3_core.U128.from_f32s(0.0f32, 0.0f32, 0.0f32, 0.0f32))
+    spu.ls_write128(0x110u32, ps3_core.U128.from_f32s(1.0f32, 1.0f32, 1.0f32, 0.0f32))
+
+    // Phase 1: four linked planes at 0x200/0x300/0x400/0x500 (step 8 = 0x100).
+    nk_t_write_node(mut spu, 0x200u32, 1.0f32, 0.0f32, 0.0f32, -100.0f32, 0u32, 8u32)
+    nk_t_write_node(mut spu, 0x300u32, 1.0f32, 0.0f32, 0.0f32, -100.0f32, 0u32, 8u32)
+    nk_t_write_node(mut spu, 0x400u32, 1.0f32, 0.0f32, 0.0f32, -100.0f32, 0u32, 8u32)
+    nk_t_write_node(mut spu, 0x500u32, 1.0f32, 0.0f32, 0.0f32, -100.0f32, 0u32, 8u32)
+
+    // Reject on the second frustum plane.
+    nk_t_write_node(mut spu, 0x300u32, 1.0f32, 0.0f32, 0.0f32, 100.0f32, 0u32, 8u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x200u32)
+    spu.gpr[4] = ps3_core.U128.splat_u32(0x100u32)
+    spu_nk_e3D90_4778(mut spu)
+    assert(spu.gpr[3] == ps3_core.U128.splat_u32(0u32))
+    nk_t_write_node(mut spu, 0x300u32, 1.0f32, 0.0f32, 0.0f32, -100.0f32, 0u32, 8u32)
+
+    // BSP root at 0x600: front face visible.
+    nk_t_write_node(mut spu, 0x600u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x200u32)
+    spu_nk_e3D90_4778(mut spu)
+    assert(spu.gpr[3] == ps3_core.U128.splat_u32(1u32))
+
+    // Front chain to a back-facing leaf returns culled.
+    nk_t_write_node(mut spu, 0x600u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 8u32)
+    nk_t_write_node(mut spu, 0x700u32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 0u32, 0u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x200u32)
+    spu_nk_e3D90_4778(mut spu)
+    assert(spu.gpr[3] == ps3_core.U128.splat_u32(0u32))
+
+    // Back leaf with no negative child returns culled.
+    nk_t_write_node(mut spu, 0x600u32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 0u32, 0u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x200u32)
+    spu_nk_e3D90_4778(mut spu)
+    assert(spu.gpr[3] == ps3_core.U128.splat_u32(0u32))
+
+    // Back face with negative child follows negative branch and sees visible leaf.
+    nk_t_write_node(mut spu, 0x600u32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 8u32, 0u32)
+    nk_t_write_node(mut spu, 0x700u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x200u32)
+    spu_nk_e3D90_4778(mut spu)
+    assert(spu.gpr[3] == ps3_core.U128.splat_u32(1u32))
+
+    // Straddling root with no positive child returns visible.
+    nk_t_write_node(mut spu, 0x600u32, 1.0f32, 0.0f32, 0.0f32, 0.5f32, 0u32, 0u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x200u32)
+    spu_nk_e3D90_4778(mut spu)
+    assert(spu.gpr[3] == ps3_core.U128.splat_u32(1u32))
+
+    // Straddling root pushes negative child, traverses flat front leaf which pops
+    // the stack, then the negative child yields visible.
+    nk_t_write_node(mut spu, 0x600u32, 1.0f32, 0.0f32, 0.0f32, 0.5f32, 16u32, 24u32)
+    nk_t_write_node(mut spu, 0x800u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    nk_t_write_node(mut spu, 0x900u32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 0u32, 0u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x200u32)
+    spu_nk_e3D90_4778(mut spu)
+    assert(spu.gpr[3] == ps3_core.U128.splat_u32(1u32))
+}
+
+test "native kernel e3d90 4210 counting sort" {
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let keys: [u8; 5] = [5u8, 3u8, 5u8, 0u8, 3u8]
+    let seeds: [u8; 5] = [10u8, 20u8, 30u8, 40u8, 50u8]
+    let expected: [u8; 5] = [40u8, 20u8, 50u8, 10u8, 30u8]
+    for i in 0u64..5u64 {
+        nk_t_write_rec(mut spu, 0x3000u32 + (i.to_u32() * 16u32), keys[i], seeds[i])
+    }
+    spu.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    spu.gpr[3] = ps3_core.U128.splat_u32(0x1000u32)
+    spu.gpr[4] = ps3_core.U128.splat_u32(0x2000u32)
+    spu.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+    spu.gpr[6] = ps3_core.U128.splat_u32(5u32)
+    assert(spu_nk_e3D90_4210(mut spu))
+
+    for o in 0u64..5u64 {
+        let base = 0x2000u32 + (o.to_u32() * 12u32)
+        for j in 0u64..12u64 {
+            assert(spu.ls[(base + j.to_u32()).to_u64()] == expected[o] + j.to_u8())
+        }
+    }
+    let cnt: [u32; 120] = [0u32; 120]
+    cnt[0] = 1u32
+    cnt[3] = 2u32
+    cnt[5] = 2u32
+    let running = 0u32
+    let hdr = 0x1010u32
+    for b in 0u64..120u64 {
+        running = running + cnt[b]
+        let hb = hdr.to_u64() + b * 2u64
+        assert(spu.ls[hb] == (running >> 8u32).to_u8())
+        assert(spu.ls[hb + 1u64] == running.to_u8())
+    }
+
+    // count == 0 zeroes the 240-byte header only; header wrap via (r3+16)&0x3FFFF.
+    let spu2 = ps3_cpu_state.SpuContext.new(0u32)
+    for i in 0u64..0x120u64 {
+        spu2.ls[0x4000u64 + i] = 0xAAu8
+    }
+    spu2.ls[0x400Fu64] = 0x7Bu8
+    spu2.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    spu2.gpr[3] = ps3_core.U128.splat_u32(0x4000u32)
+    spu2.gpr[4] = ps3_core.U128.splat_u32(0x5000u32)
+    spu2.gpr[5] = ps3_core.U128.splat_u32(0x6000u32)
+    spu2.gpr[6] = ps3_core.U128.splat_u32(0u32)
+    assert(spu_nk_e3D90_4210(mut spu2))
+    assert(spu2.ls[0x400F] == 0x7Bu8)
+    for i in 0u64..240u64 {
+        assert(spu2.ls[0x4010u64 + i] == 0u8)
+    }
+    assert(spu2.ls[0x4010u64 + 240u64] == 0xAAu8)
+
+    let spu3 = ps3_cpu_state.SpuContext.new(0u32)
+    for i in 0u64..256u64 {
+        spu3.ls[i] = 0xAAu8
+    }
+    spu3.ls[0x3FFF0] = 0xCCu8
+    spu3.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    spu3.gpr[3] = ps3_core.U128.splat_u32(0x3FFF0u32)
+    spu3.gpr[4] = ps3_core.U128.splat_u32(0x5000u32)
+    spu3.gpr[5] = ps3_core.U128.splat_u32(0x6000u32)
+    spu3.gpr[6] = ps3_core.U128.splat_u32(0u32)
+    assert(spu_nk_e3D90_4210(mut spu3))
+    assert(spu3.ls[0x3FFF0] == 0xCCu8)
+    for i in 0u64..240u64 {
+        assert(spu3.ls[i] == 0u8)
+    }
+
+    // Stack wrap to LS end is valid and sorts one record.
+    let spu4 = ps3_cpu_state.SpuContext.new(0u32)
+    nk_t_write_rec(mut spu4, 0x3000u32, 5u8, 0x33u8)
+    spu4.gpr[1] = ps3_core.U128.splat_u32(0x0u32)
+    spu4.gpr[3] = ps3_core.U128.splat_u32(0x1000u32)
+    spu4.gpr[4] = ps3_core.U128.splat_u32(0x2000u32)
+    spu4.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+    spu4.gpr[6] = ps3_core.U128.splat_u32(1u32)
+    assert(spu_nk_e3D90_4210(mut spu4))
+    for b in 0u64..5u64 {
+        assert(spu4.ls[0x1010u64 + b * 2u64] == 0u8 && spu4.ls[0x1011u64 + b * 2u64] == 0u8)
+    }
+    assert(spu4.ls[0x1010u64 + 10u64] == 0u8 && spu4.ls[0x1010u64 + 11u64] == 1u8)
+    assert(spu4.ls[0x1010u64 + 238u64] == 0u8 && spu4.ls[0x1010u64 + 239u64] == 1u8)
+    assert(spu4.ls[0x2000] == 0x33u8)
+
+    // Invalid alignment / count / overlaps / key range / stack wrap rejection.
+    let chk = ps3_cpu_state.SpuContext.new(0u32)
+    chk.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    chk.gpr[3] = ps3_core.U128.splat_u32(0x1000u32)
+    chk.gpr[4] = ps3_core.U128.splat_u32(0x2000u32)
+    chk.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+    chk.gpr[6] = ps3_core.U128.splat_u32(1u32)
+    nk_t_write_rec(mut chk, 0x3000u32, 5u8, 0x22u8)
+    chk.gpr[3] = ps3_core.U128.splat_u32(0x1004u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[3] = ps3_core.U128.splat_u32(0x1000u32)
+    chk.gpr[4] = ps3_core.U128.splat_u32(0x2004u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[4] = ps3_core.U128.splat_u32(0x2000u32)
+    chk.gpr[5] = ps3_core.U128.splat_u32(0x3004u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+    chk.gpr[1] = ps3_core.U128.splat_u32(0x3F004u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    chk.gpr[6] = ps3_core.U128.splat_u32(4097u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[6] = ps3_core.U128.splat_u32(1u32)
+    chk.gpr[4] = ps3_core.U128.splat_u32(0x1010u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[4] = ps3_core.U128.splat_u32(0x2000u32)
+    chk.gpr[5] = ps3_core.U128.splat_u32(0x2000u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[5] = ps3_core.U128.splat_u32(0x3000u32)
+    chk.gpr[1] = ps3_core.U128.splat_u32(0x2110u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[1] = ps3_core.U128.splat_u32(0x80u32)
+    assert(!spu_nk_e3D90_4210(mut chk))
+    chk.gpr[1] = ps3_core.U128.splat_u32(0x3F000u32)
+    chk.ls[0x3000] = 120u8
+    assert(!spu_nk_e3D90_4210(mut chk))
+}
+
+test "wave36 simd fp helpers bit exact" {
+    let state: u64 = 0x123456789ABCDEF0u64
+
+    // --- spu_fi fixed boundary exponents + random fast/fallback lanes ---
+    let fa1 = ps3_core.U128.from_u32s(0x0007FFFFu32, 0u32, 0x00012345u32, 0x0007FFFFu32)
+    let fb1 = ps3_core.U128.from_u32s(0x000003FFu32, 0x068003FFu32, 0x070003FFu32, 0x7A0003FFu32)
+    let fa2 = ps3_core.U128.from_u32s(0x00000000u32, 0x00000001u32, 0x00050000u32, 0x0003ABCDu32)
+    let fb2 = ps3_core.U128.from_u32s(0x7A8003FFu32, 0x7F0003FFu32, 0xBF801234u32, 0xBF800000u32)
+    let fa3 = ps3_core.U128.from_u32s(0x00012345u32, 0x0007FFFFu32, 0x00000001u32, 0x00040000u32)
+    let fb3 = ps3_core.U128.from_u32s(0x7F800000u32, 0xFF800000u32, 0x7F8003FFu32, 0xFF8003FFu32)
+
+    let fix_a: [ps3_core.U128; 3] = [fa1, fa2, fa3]
+    let fix_b: [ps3_core.U128; 3] = [fb1, fb2, fb3]
+    for k in 0u64..3u64 {
+        let got = spu_fi(fix_a[k], fix_b[k])
+        assert(got == spu_fi_simd(fix_a[k], fix_b[k]))
+        for lane in 0u64..4u64 {
+            let want = nk_t_fi_lane_ref(fix_a[k].word(lane), fix_b[k].word(lane))
+            assert(got.word(lane) == want)
+        }
+    }
+
+    for _iter in 0u64..48u64 {
+        let aw: [u32; 4] = [0u32; 4]
+        let bw: [u32; 4] = [0u32; 4]
+        for lane in 0u64..4u64 {
+            state = nk_t_lcg(state)
+            aw[lane] = (state >> 32u64).to_u32()
+            state = nk_t_lcg(state)
+            let exp = (state >> 40u64).to_u32() % 255u32
+            bw[lane] = (state.to_u32() & 0x807FFFFFu32) | (exp << 23u32)
+        }
+        let a = ps3_core.U128.from_u32s(aw[0], aw[1], aw[2], aw[3])
+        let b = ps3_core.U128.from_u32s(bw[0], bw[1], bw[2], bw[3])
+        let got = spu_fi(a, b)
+        assert(got == spu_fi_simd(a, b))
+        for lane in 0u64..4u64 {
+            assert(got.word(lane) == nk_t_fi_lane_ref(aw[lane], bw[lane]))
+        }
+    }
+
+    // --- spu_fcgt xfloat semantics and random raw compares ---
+    let g_inf = ps3_core.U128.from_u32s(0x7F800000u32, 0xFF800000u32, 0x7F800000u32, 0xFF800000u32)
+    let g_max = ps3_core.U128.from_u32s(0x7F7FFFFFu32, 0xFF7FFFFFu32, 0x7F7FFFFEu32, 0xFF7FFFFEu32)
+    let g_res = spu_fcgt(g_inf, g_max)
+    assert(g_res == spu_fcgt_simd(g_inf, g_max))
+    assert(g_res.w0 == 0u32 && g_res.w1 == 0u32 && g_res.w2 == 0xFFFFFFFFu32 && g_res.w3 == 0u32)
+
+    let ga = ps3_core.U128.from_u32s(0x7FC00000u32, 0xFFC00000u32, 0x3F800000u32, 0xBF800000u32)
+    let gb = ps3_core.U128.from_u32s(0x3F800000u32, 0xBF800000u32, 0x3F800000u32, 0xBF800001u32)
+    let gr = spu_fcgt(ga, gb)
+    assert(gr == spu_fcgt_simd(ga, gb))
+    for lane in 0u64..4u64 {
+        assert(gr.word(lane) == nk_t_fcgt_lane_ref(ga.word(lane), gb.word(lane)))
+    }
+    for _iter in 0u64..32u64 {
+        let ra: [u32; 4] = [0u32; 4]
+        let rb: [u32; 4] = [0u32; 4]
+        for lane in 0u64..4u64 {
+            state = nk_t_lcg(state)
+            ra[lane] = (state >> 32u64).to_u32()
+            state = nk_t_lcg(state)
+            rb[lane] = (state >> 32u64).to_u32()
+        }
+        let a = ps3_core.U128.from_u32s(ra[0], ra[1], ra[2], ra[3])
+        let b = ps3_core.U128.from_u32s(rb[0], rb[1], rb[2], rb[3])
+        let r = spu_fcgt(a, b)
+        assert(r == spu_fcgt_simd(a, b))
+        for lane in 0u64..4u64 {
+            assert(r.word(lane) == nk_t_fcgt_lane_ref(ra[lane], rb[lane]))
+        }
+    }
+
+    // --- spu_cflts fixed scales + random scales/lanes ---
+    let ca = ps3_core.U128.from_u32s(
+        std.f32.to_bits(42.9f32),
+        std.f32.to_bits(-42.9f32),
+        0x7F800000u32,
+        0xFF800000u32,
+    )
+    let cb = ps3_core.U128.from_u32s(0x7FC00000u32, 0xFFC00000u32, std.f32.to_bits(2000000000.0f32), std.f32.to_bits(-2000000000.0f32))
+    let c_scales: [i32; 6] = [173i32, 160i32, 186i32, 0i32, -128i32, 127i32]
+    let c_in: [ps3_core.U128; 2] = [ca, cb]
+    for k in 0u64..6u64 {
+        let sc = c_scales[k]
+        for v in 0u64..2u64 {
+            let got = spu_cflts(c_in[v], sc)
+            assert(got == spu_cflts_simd(c_in[v], sc))
+            for lane in 0u64..4u64 {
+                assert(got.word(lane) == nk_t_cflts_lane_ref(c_in[v].word(lane), sc))
+            }
+        }
+    }
+    for _iter in 0u64..16u64 {
+        state = nk_t_lcg(state)
+        let sc = ((state >> 40u64) & 0xFFu64).to_i32() - 128i32
+        let aw: [u32; 4] = [0u32; 4]
+        for lane in 0u64..4u64 {
+            state = nk_t_lcg(state)
+            aw[lane] = (state >> 32u64).to_u32()
+        }
+        let a = ps3_core.U128.from_u32s(aw[0], aw[1], aw[2], aw[3])
+        let got = spu_cflts(a, sc)
+        assert(got == spu_cflts_simd(a, sc))
+        for lane in 0u64..4u64 {
+            assert(got.word(lane) == nk_t_cflts_lane_ref(aw[lane], sc))
+        }
+    }
+
+    // --- spu_shlqbii / spu_shlqbi bit shifts ---
+    let v1 = ps3_core.U128.from_u32s(0x01234567u32, 0x89ABCDEFu32, 0xFEDCBA98u32, 0x76543210u32)
+    let v2 = ps3_core.U128.splat_u32(0xFFFFFFFFu32)
+    let vs: [ps3_core.U128; 2] = [v1, v2]
+    for k in 0u64..2u64 {
+        for sh in 0i32..16i32 {
+            let shu = sh.to_u32()
+            let want = nk_t_shlq_ref(vs[k], shu)
+            assert(spu_shlqbii(vs[k], sh) == want)
+            assert(spu_shlqbii_simd(vs[k], sh) == want)
+            let b = ps3_core.U128.from_u32s(shu | 0xFFFFFF00u32, 0xDEADBEEFu32, 0x12345678u32, 0x9ABCDEF0u32)
+            assert(spu_shlqbi(vs[k], b) == want)
+            assert(spu_shlqbi_simd(vs[k], b) == want)
+        }
+        assert(spu_shlqbii(vs[k], -1i32) == nk_t_shlq_ref(vs[k], 7u32))
+    }
+}
+
+test "wave36 getllar fast repoll and fallback" {
+    let vm = ps3_vm.GuestVm.new()
+    let spu = ps3_cpu_state.SpuContext.new(0u32)
+    let rt = SpuRuntimeState.new()
+    let base = vm.alloc_main(0x1000u32, 0x100u32)
+    assert(base != 0u32)
+    let ea_line = base + 0x2080u32
+    let ea_line2 = ea_line + 0x80u32
+    for i in 0u64..128u64 {
+        vm.write_u8(ea_line + i.to_u32(), pattern_byte(31u64, i))
+        vm.write_u8(ea_line2 + i.to_u32(), pattern_byte(47u64, i))
+    }
+    spu.mfc_lsa = 0x2080u32
+    spu.mfc_eal = ea_line + 0x20u32 // unaligned EAL masks to 128B line
+
+    // Slow snapshot establishes reservation and backoff state.
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(spu.reserve_valid && spu.reserve_ea == ea_line)
+    let ep1 = spu.reserve_epoch
+    assert(vm.reservation_valid && vm.reservation_addr == ea_line && vm.reservation_epoch == ep1)
+    assert(rt.llb_valid && rt.llb_ea == ea_line && rt.llb_same == 0u32 && rt.llb_spin_polls == 0u64)
+    for i in 0u64..128u64 {
+        assert(spu.ls[0x2080u64 + i] == rt.resv_line[i])
+        assert(rt.llb_line[i] == rt.resv_line[i])
+        assert(rt.resv_line[i] == pattern_byte(31u64, i))
+    }
+
+    // Fast unchanged re-poll restores mutated LS without re-reserving/bumping epoch.
+    spu.ls[0x2080] = 0xAAu8
+    spu.ls[(0x2080u32 + 127u32).to_u64()] = 0xBBu8
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(spu.reserve_valid && spu.reserve_epoch == ep1 && vm.reservation_epoch == ep1)
+    assert(rt.llb_same == 1u32 && rt.llb_spin_polls == 1u64)
+    for i in 0u64..128u64 {
+        assert(spu.ls[0x2080u64 + i] == pattern_byte(31u64, i))
+    }
+    spu.ls[0x2080] = 0xCCu8
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(spu.reserve_epoch == ep1 && rt.llb_same == 2u32 && rt.llb_spin_polls == 2u64)
+    assert(spu.ls[0x2080] == pattern_byte(31u64, 0u64))
+
+    // Same-value GuestVm store still invalidates VM reservation -> slow path re-reserves;
+    // unchanged content keeps llb_same incrementing.
+    let same_b = vm.read_u8(ea_line)
+    vm.write_u8(ea_line, same_b)
+    assert(!vm.reservation_valid)
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    let ep2 = spu.reserve_epoch
+    assert(ep2 > ep1 && vm.reservation_valid && vm.reservation_epoch == ep2)
+    assert(spu.reserve_valid && spu.reserve_ea == ea_line && spu.reserve_epoch == ep2)
+    assert(rt.llb_same == 3u32 && rt.llb_spin_polls == 3u64)
+    for i in 0u64..128u64 {
+        assert(rt.llb_line[i] == rt.resv_line[i] && rt.resv_line[i] == pattern_byte(31u64, i))
+    }
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(spu.reserve_epoch == ep2 && rt.llb_same == 4u32 && rt.llb_spin_polls == 4u64)
+
+    // Changed VM byte -> slow snapshot; backoff resets llb_same but keeps spin polls.
+    vm.write_u8((ea_line + 127u32), vm.read_u8(ea_line + 127u32) ^ 0xFFu8)
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    let ep3 = spu.reserve_epoch
+    assert(ep3 > ep2 && vm.reservation_valid && vm.reservation_epoch == ep3)
+    assert(rt.llb_valid && rt.llb_ea == ea_line && rt.llb_same == 0u32 && rt.llb_spin_polls == 4u64)
+    let flipped = pattern_byte(31u64, 127u64) ^ 0xFFu8
+    assert(spu.ls[0x2080u64 + 127u64] == flipped && rt.resv_line[127] == flipped)
+    for i in 0u64..128u64 {
+        assert(rt.llb_line[i] == rt.resv_line[i])
+    }
+
+    // Direct VM chunk mutation keeps reservation valid but mismatches helper snapshot:
+    // fast compare must decline before any store, then slow path refreshes everything.
+    let ci = (ea_line >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+    let slot = vm.page_dir[ci].to_u64()
+    let coff = (ea_line & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let chunk = vm.chunks[slot].items.slice_mut(0u64, ps3_vm.VM_CHUNK_SIZE)
+    chunk[coff + 100u64] = 0x5Au8
+    spu.ls[0x2080] = 0xEEu8
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    let ep4 = spu.reserve_epoch
+    assert(ep4 > ep3 && vm.reservation_valid && vm.reservation_epoch == ep4)
+    assert(rt.llb_same == 0u32 && rt.llb_spin_polls == 4u64)
+    assert(spu.ls[0x2080] == pattern_byte(31u64, 0u64))
+    assert(spu.ls[0x2080u64 + 100u64] == 0x5Au8 && rt.resv_line[100] == 0x5Au8)
+    for i in 0u64..128u64 {
+        assert(rt.llb_line[i] == rt.resv_line[i])
+    }
+
+    // Backoff llb_same saturates at 0xFFFFFFF0 while spin polls keep counting.
+    rt.llb_valid = true
+    rt.llb_ea = ea_line
+    rt.llb_same = 0xFFFFFFEFu32
+    let spin0 = rt.llb_spin_polls
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(rt.llb_same == 0xFFFFFFF0u32 && rt.llb_spin_polls == spin0 + 1u64 && spu.reserve_epoch == ep4)
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(rt.llb_same == 0xFFFFFFF0u32 && rt.llb_spin_polls == spin0 + 2u64)
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(rt.llb_same == 0xFFFFFFF0u32 && rt.llb_spin_polls == spin0 + 3u64)
+
+    // Switching to a different line takes slow path and resets llb_same (polls unchanged).
+    spu.mfc_eal = ea_line2 + 0x40u32
+    assert(mfc_execute_cmd(mut spu, mut rt, mut vm, ps3_cpu_state.MFC_GETLLAR_CMD) == 0i32)
+    assert(spu.reserve_valid && spu.reserve_ea == ea_line2 && spu.reserve_epoch > ep4)
+    assert(rt.llb_valid && rt.llb_ea == ea_line2 && rt.llb_same == 0u32 && rt.llb_spin_polls == spin0 + 3u64)
+    for i in 0u64..128u64 {
+        assert(spu.ls[0x2080u64 + i] == pattern_byte(47u64, i))
+        assert(rt.resv_line[i] == pattern_byte(47u64, i))
+        assert(rt.llb_line[i] == rt.resv_line[i])
+    }
+}
+
+test "wave36 workload registry hash and fallback" {
+    let reg = SpuWorkloadRegistry.new()
+    reg.register(0x23u64, 1i32, 0x100u32, "a")
+    reg.register(0x38u64, 2i32, 0x200u32, "b")
+    reg.register(0x21u64, 3i32, 0x300u32, "c")
+    reg.register(0x3Au64, 4i32, 0x400u32, "d")
+    assert(reg.count() == 4u64)
+    assert(reg.hash[325] == 1u32 && reg.hash[326] == 2u32)
+    assert(reg.hash[263] == 3u32 && reg.hash[264] == 4u32)
+    let f23 = reg.find(0x23u64)
+    assert(f23 is .Some(e) && e.image_id == 1i32 && e.entry_pc == 0x100u32 && e.name == "a")
+    let f38 = reg.find(0x38u64)
+    assert(f38 is .Some(e) && e.image_id == 2i32 && e.entry_pc == 0x200u32 && e.name == "b")
+    let f3a = reg.find(0x3Au64)
+    assert(f3a is .Some(e) && e.image_id == 4i32 && e.entry_pc == 0x400u32 && e.name == "d")
+
+    // Update keeps entry order and hash mapping; clone returned earlier stays intact.
+    reg.register(0x23u64, 22i32, 0x222u32, "a2")
+    assert(reg.count() == 4u64)
+    assert(f23 is .Some(e) && e.image_id == 1i32 && e.name == "a")
+    let n23 = reg.find(0x23u64)
+    assert(n23 is .Some(e) && e.image_id == 22i32 && e.entry_pc == 0x222u32 && e.name == "a2")
+    let n38 = reg.find(0x38u64)
+    assert(n38 is .Some(e) && e.image_id == 2i32 && e.entry_pc == 0x200u32 && e.name == "b")
+    assert(reg.find(0x9999u64) is .None)
+
+    // 513th entry overflows fixed hash table: finds/updates fall back to linear scan.
+    let big = SpuWorkloadRegistry.new()
+    for i in 0u64..513u64 {
+        let fp = i + 1u64
+        big.register(fp, fp.to_i32(), (fp * 4u64).to_u32(), "e")
+    }
+    assert(big.count() == 513u64)
+    let b1 = big.find(1u64)
+    assert(b1 is .Some(e) && e.image_id == 1i32 && e.entry_pc == 4u32 && e.name == "e")
+    let b200 = big.find(200u64)
+    assert(b200 is .Some(e) && e.image_id == 200i32 && e.entry_pc == 800u32)
+    let b512 = big.find(512u64)
+    assert(b512 is .Some(e) && e.image_id == 512i32 && e.entry_pc == 2048u32)
+    let b513 = big.find(513u64)
+    assert(b513 is .Some(e) && e.image_id == 513i32 && e.entry_pc == 2052u32)
+    assert(big.find(9999u64) is .None)
+    big.register(513u64, 999i32, 0xABCu32, "u")
+    assert(big.count() == 513u64)
+    let b513u = big.find(513u64)
+    assert(b513u is .Some(e) && e.image_id == 999i32 && e.entry_pc == 0xABCu32 && e.name == "u")
+    big.register(1u64, 777i32, 0xDEFu32, "v")
+    assert(big.count() == 513u64)
+    let b1u = big.find(1u64)
+    assert(b1u is .Some(e) && e.image_id == 777i32 && e.entry_pc == 0xDEFu32 && e.name == "v")
+}
+
+test "compact spu instruction decodes channel from ra" {
+    let d_wr = spu_decode(enc_ch(0x10Du32, 9u32, 4u32), 0x100u32)
+    assert(d_wr.op == .Wrch && d_wr.ra == 9u8 && d_wr.rt == 4u8)
+    let d_rd = spu_decode(enc_ch(0x00Du32, 12u32, 5u32), 0x100u32)
+    assert(d_rd.op == .Rdch && d_rd.ra == 12u8 && d_rd.rt == 5u8)
+    let d_rc = spu_decode(enc_ch(0x00Fu32, 3u32, 6u32), 0x100u32)
+    assert(d_rc.op == .Rchcnt && d_rc.ra == 3u8 && d_rc.rt == 6u8)
+    let d_ld = spu_decode(enc_ri10(0x34u32, 1i32, 2u32, 3u32), 0x100u32)
+    assert(d_ld.op == .Lqd && d_ld.imm == 16i32 && d_ld.ra == 2u8 && d_ld.rt == 3u8)
 }

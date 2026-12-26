@@ -62,20 +62,6 @@ priv fn f64_p2(exp: i32) -> f64 {
     std.f64.from_bits(bits)
 }
 
-@overflow(wrap)
-priv fn ldexp_f32(x: f32, exp: i32) -> f32 {
-    if x == 0.0f32 { return x }
-    let e = exp
-    if e > 127i32 {
-        return x * std.f32.from_bits(0x7F000000u32) * std.f32.exp2((e - 126i32).to_f32())
-    }
-    if e < -126i32 {
-        return (x.to_f64() * f64_p2(e)).to_f32()
-    }
-    let scale = std.f32.from_bits(((127i32 + e).to_u32()) << 23u32)
-    x * scale
-}
-
 // Approximate SPU extended-range float clamp: exponent 255 -> +-FLT_MAX
 @inline
 @overflow(wrap)
@@ -130,18 +116,6 @@ priv fn u128_from_u64s(hi: u64, lo: u64) -> ps3_core.U128 {
         w2: (lo >> 32u64).to_u32(),
         w3: lo.to_u32(),
     }
-}
-
-@inline
-@overflow(wrap)
-priv fn qshl_bits(a: ps3_core.U128, sh_in: u32) -> ps3_core.U128 {
-    let sh = sh_in & 7u32
-    if sh == 0u32 { return a }
-    let hi = u128_hi_u64(a)
-    let lo = u128_lo_u64(a)
-    let s = sh.to_u64()
-    let rsh = 64u64 - s
-    u128_from_u64s((hi << s) | (lo >> rsh), lo << s)
 }
 
 @inline
@@ -1460,13 +1434,13 @@ pub fn spu_shlqbybi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 @inline
 @overflow(wrap)
 pub fn spu_shlqbi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    qshl_bits(a, b.w0)
+    spu_shlqbi_simd(a, b)
 }
 
 @inline
 @overflow(wrap)
 pub fn spu_shlqbii(a: ps3_core.U128, sh: i32) -> ps3_core.U128 {
-    qshl_bits(a, sh.to_u32())
+    spu_shlqbii_simd(a, sh)
 }
 
 priv const SHUFB_SPEC_TBL: [u8; 16] = [
@@ -1746,24 +1720,8 @@ pub fn spu_frsqest(a: ps3_core.U128) -> ps3_core.U128 {
 }
 
 @overflow(wrap)
-priv fn fi_lane(ra: u32, rb: u32) -> u32 {
-    let exp = ((rb >> 23u32) & 0xFFu32).to_i32()
-    let base = std.f32.from_bits(rb & 0xFFFFFC00u32)
-    let step_frac = (rb & 0x3FFu32).to_f32()
-    let step_mag = ldexp_f32(step_frac, exp - 127i32 - 13i32)
-    let step = if base < 0.0f32 { 0.0f32 - step_mag } else { step_mag }
-    let y = ldexp_f32((ra & 0x7FFFFu32).to_f32(), -19i32)
-    std.f32.to_bits(base - step * y)
-}
-
-@overflow(wrap)
 pub fn spu_fi(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    ps3_core.U128 {
-        w0: fi_lane(a.w0, b.w0),
-        w1: fi_lane(a.w1, b.w1),
-        w2: fi_lane(a.w2, b.w2),
-        w3: fi_lane(a.w3, b.w3),
-    }
+    spu_fi_simd(a, b)
 }
 
 pub fn spu_fceq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -1789,14 +1747,7 @@ pub fn spu_fcmeq(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 }
 
 pub fn spu_fcgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
-    let ax = spu_xfv(a)
-    let bx = spu_xfv(b)
-    ps3_core.U128 {
-        w0: if std.f32.from_bits(ax.w0) > std.f32.from_bits(bx.w0) { 0xFFFFFFFFu32 } else { 0u32 },
-        w1: if std.f32.from_bits(ax.w1) > std.f32.from_bits(bx.w1) { 0xFFFFFFFFu32 } else { 0u32 },
-        w2: if std.f32.from_bits(ax.w2) > std.f32.from_bits(bx.w2) { 0xFFFFFFFFu32 } else { 0u32 },
-        w3: if std.f32.from_bits(ax.w3) > std.f32.from_bits(bx.w3) { 0xFFFFFFFFu32 } else { 0u32 },
-    }
+    spu_fcgt_simd(a, b)
 }
 
 pub fn spu_fcmgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
@@ -1811,23 +1762,8 @@ pub fn spu_fcmgt(a: ps3_core.U128, b: ps3_core.U128) -> ps3_core.U128 {
 }
 
 @overflow(wrap)
-priv fn cflts_lane(w: u32, scale: f64) -> u32 {
-    let v = spu_xf(std.f32.from_bits(w)).to_f64() * scale
-    if std.f64.is_nan(v) { return 0u32 }
-    if v >= 2147483647.0f64 { return 0x7FFFFFFFu32 }
-    if v <= -2147483648.0f64 { return 0x80000000u32 }
-    v.to_i32().to_u32()
-}
-
-@overflow(wrap)
 pub fn spu_cflts(a: ps3_core.U128, i8_val: i32) -> ps3_core.U128 {
-    let scale = f64_p2(173i32 - i8_val)
-    ps3_core.U128 {
-        w0: cflts_lane(a.w0, scale),
-        w1: cflts_lane(a.w1, scale),
-        w2: cflts_lane(a.w2, scale),
-        w3: cflts_lane(a.w3, scale),
-    }
+    spu_cflts_simd(a, i8_val)
 }
 
 @overflow(wrap)

@@ -216,7 +216,6 @@ pub struct SpuInsn {
     pub ra: u8
     pub rb: u8
     pub rc: u8
-    pub ch: u8
     pub imm: i32
     pub tgt: u32
 }
@@ -732,12 +731,11 @@ pub fn spu_decode(insn: u32, pc: u32) -> SpuInsn {
     let ra = ((insn >> 7u32) & 0x7Fu32).to_u8()
     let rb = ((insn >> 14u32) & 0x7Fu32).to_u8()
     let rc = ((insn >> 21u32) & 0x7Fu32).to_u8()
-    let ch = ra
 
     // RRR (4-bit opcode)
     let rrr = dec_rrr((insn >> 28u32) & 0xFu32)
     if rrr != .Word {
-        return SpuInsn { op: rrr, rt, ra, rb, rc, ch, imm: 0i32, tgt: 0u32 }
+        return SpuInsn { op: rrr, rt, ra, rb, rc, imm: 0i32, tgt: 0u32 }
     }
 
     // RI18 (7-bit opcode)
@@ -745,7 +743,7 @@ pub fn spu_decode(insn: u32, pc: u32) -> SpuInsn {
     if ri18 != .Word {
         let i18 = (insn >> 7u32) & 0x3FFFFu32
         let imm = if ri18 == .Ila { i18.to_i32() } else { (i18 & 0xFFFFu32).to_i32() }
-        return SpuInsn { op: ri18, rt, ra, rb, rc, ch, imm, tgt: 0u32 }
+        return SpuInsn { op: ri18, rt, ra, rb, rc, imm, tgt: 0u32 }
     }
 
     // RI16 (9-bit opcode) -- before RI10
@@ -764,19 +762,19 @@ pub fn spu_decode(insn: u32, pc: u32) -> SpuInsn {
             .Il => { imm = i16 }
             _ => { imm = (i16.to_u32() & 0xFFFFu32).to_i32() }
         }
-        return SpuInsn { op: ri16, rt, ra, rb, rc, ch, imm, tgt }
+        return SpuInsn { op: ri16, rt, ra, rb, rc, imm, tgt }
     }
 
     // Channel ops (op11) -- before RI10 (wrch/shli share op8)
     let op11 = (insn >> 21u32) & 0x7FFu32
     if op11 == 0x00Du32 {
-        return SpuInsn { op: .Rdch, rt, ra, rb, rc, ch, imm: 0i32, tgt: 0u32 }
+        return SpuInsn { op: .Rdch, rt, ra, rb, rc, imm: 0i32, tgt: 0u32 }
     }
     if op11 == 0x10Du32 {
-        return SpuInsn { op: .Wrch, rt, ra, rb, rc, ch, imm: 0i32, tgt: 0u32 }
+        return SpuInsn { op: .Wrch, rt, ra, rb, rc, imm: 0i32, tgt: 0u32 }
     }
     if op11 == 0x00Fu32 {
-        return SpuInsn { op: .Rchcnt, rt, ra, rb, rc, ch, imm: 0i32, tgt: 0u32 }
+        return SpuInsn { op: .Rchcnt, rt, ra, rb, rc, imm: 0i32, tgt: 0u32 }
     }
 
     // RI10 (8-bit opcode)
@@ -784,21 +782,21 @@ pub fn spu_decode(insn: u32, pc: u32) -> SpuInsn {
     if ri10 != .Word {
         let i10 = sx((insn >> 14u32) & 0x3FFu32, 10u32)
         let imm = if ri10 == .Lqd || ri10 == .Stqd { i10 << 4i32 } else { i10 }
-        return SpuInsn { op: ri10, rt, ra, rb, rc, ch, imm, tgt: 0u32 }
+        return SpuInsn { op: ri10, rt, ra, rb, rc, imm, tgt: 0u32 }
     }
 
     // RI8 (10-bit opcode): float <-> int conversions
     let ri8 = dec_ri8((insn >> 22u32) & 0x3FFu32)
     if ri8 != .Word {
         let imm = ((insn >> 14u32) & 0xFFu32).to_i32()
-        return SpuInsn { op: ri8, rt, ra, rb, rc, ch, imm, tgt: 0u32 }
+        return SpuInsn { op: ri8, rt, ra, rb, rc, imm, tgt: 0u32 }
     }
 
     // RR (11-bit opcode)
     let rr = dec_rr(op11)
     if rr != .Word {
         let imm = if rr == .Stop { (insn & 0x3FFFu32).to_i32() } else { 0i32 }
-        return SpuInsn { op: rr, rt, ra, rb, rc, ch, imm, tgt: 0u32 }
+        return SpuInsn { op: rr, rt, ra, rb, rc, imm, tgt: 0u32 }
     }
 
     // RI7 (11-bit opcode)
@@ -806,10 +804,10 @@ pub fn spu_decode(insn: u32, pc: u32) -> SpuInsn {
     if ri7 != .Word {
         // Cbd=0x1F4, Chd=0x1F5, Cwd=0x1F6, Cdd=0x1F7 take unsigned 7-bit immediate
         let imm = if (op11 & 0x7FCu32) == 0x1F4u32 { rb.to_i32() } else { sx(rb.to_u32(), 7u32) }
-        return SpuInsn { op: ri7, rt, ra, rb, rc, ch, imm, tgt: 0u32 }
+        return SpuInsn { op: ri7, rt, ra, rb, rc, imm, tgt: 0u32 }
     }
 
-    SpuInsn { op: .Word, rt, ra, rb, rc, ch, imm: 0i32, tgt: 0u32 }
+    SpuInsn { op: .Word, rt, ra, rb, rc, imm: 0i32, tgt: 0u32 }
 }
 
 // ============================================================================
@@ -1036,9 +1034,9 @@ pub fn spu_interp_step(
         .Frds => { spu.gpr[rd] = spu_frds(spu.gpr[ra]) }
 
         // Channels
-        .Wrch => { spu_wrch(mut spu, mut rt, mut vm, d.ch.to_u32(), spu.gpr[rd]) }
-        .Rdch => { spu.gpr[rd] = spu_rdch(mut spu, mut rt, vm, d.ch.to_u32()) }
-        .Rchcnt => { spu.gpr[rd] = spu_pref_u32(spu_rchcnt(mut spu, mut rt, vm, d.ch.to_u32())) }
+        .Wrch => { spu_wrch(mut spu, mut rt, mut vm, d.ra.to_u32(), spu.gpr[rd]) }
+        .Rdch => { spu.gpr[rd] = spu_rdch(mut spu, mut rt, vm, d.ra.to_u32()) }
+        .Rchcnt => { spu.gpr[rd] = spu_pref_u32(spu_rchcnt(mut spu, mut rt, vm, d.ra.to_u32())) }
 
         // No-ops / Hints / SPR
         .Nop | .Lnop | .Sync | .Dsync | .Hbr | .Hbra | .Hbrr | .Mtspr | .Fscrwr => {}

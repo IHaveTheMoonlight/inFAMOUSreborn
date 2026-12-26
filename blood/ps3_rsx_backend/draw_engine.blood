@@ -901,63 +901,73 @@ priv fn targets_eq(a: [u32; 4], ac: u32, ad: u32, b: [u32; 4], bc: u32, bd: u32)
 
 @inline
 priv fn compute_and_dedup_state(mut eng: RsxDrawEngine, pso_handle: u32) -> u32 {
+    if !eng.has_emitted_state {
+        eng.has_emitted_state = true
+        eng.last_pso_handle = pso_handle
+        eng.last_viewport = eng.viewport
+        eng.last_scissor = eng.scissor
+        eng.last_stencil_ref = eng.stencil_ref
+        eng.last_targets = eng.current_targets
+        eng.last_rt_count = eng.current_rt_count
+        eng.last_depth = eng.current_depth
+        eng.last_tex_mask = eng.current_tex_mask
+        eng.pipeline_switches = eng.pipeline_switches + 1u64
+        eng.viewport_switches = eng.viewport_switches + 1u64
+        eng.scissor_switches = eng.scissor_switches + 1u64
+        eng.stencil_ref_switches = eng.stencil_ref_switches + 1u64
+        eng.target_switches = eng.target_switches + 1u64
+        eng.state_changes_emitted = eng.state_changes_emitted + 6u64
+        return STATE_BIT_PIPELINE | STATE_BIT_VIEWPORT | STATE_BIT_SCISSOR |
+               STATE_BIT_STENCIL_REF | STATE_BIT_TARGETS | STATE_BIT_TEX_MASK
+    }
+
     let bits: u32 = 0u32
-    if !eng.has_emitted_state || eng.last_pso_handle != pso_handle {
+    let emitted: u64 = 0u64
+    if eng.last_pso_handle != pso_handle {
         bits = bits | STATE_BIT_PIPELINE
         eng.last_pso_handle = pso_handle
         eng.pipeline_switches = eng.pipeline_switches + 1u64
-        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
-    } else {
-        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+        emitted = emitted + 1u64
     }
 
-    if !eng.has_emitted_state || !viewport_eq(eng.last_viewport, eng.viewport) {
+    if !viewport_eq(eng.last_viewport, eng.viewport) {
         bits = bits | STATE_BIT_VIEWPORT
         eng.last_viewport = eng.viewport
         eng.viewport_switches = eng.viewport_switches + 1u64
-        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
-    } else {
-        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+        emitted = emitted + 1u64
     }
 
-    if !eng.has_emitted_state || eng.last_scissor != eng.scissor {
+    if eng.last_scissor != eng.scissor {
         bits = bits | STATE_BIT_SCISSOR
         eng.last_scissor = eng.scissor
         eng.scissor_switches = eng.scissor_switches + 1u64
-        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
-    } else {
-        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+        emitted = emitted + 1u64
     }
 
-    if !eng.has_emitted_state || eng.last_stencil_ref != eng.stencil_ref {
+    if eng.last_stencil_ref != eng.stencil_ref {
         bits = bits | STATE_BIT_STENCIL_REF
         eng.last_stencil_ref = eng.stencil_ref
         eng.stencil_ref_switches = eng.stencil_ref_switches + 1u64
-        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
-    } else {
-        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+        emitted = emitted + 1u64
     }
 
-    if !eng.has_emitted_state || !targets_eq(eng.last_targets, eng.last_rt_count, eng.last_depth, eng.current_targets, eng.current_rt_count, eng.current_depth) {
+    if !targets_eq(eng.last_targets, eng.last_rt_count, eng.last_depth, eng.current_targets, eng.current_rt_count, eng.current_depth) {
         bits = bits | STATE_BIT_TARGETS
         eng.last_targets = eng.current_targets
         eng.last_rt_count = eng.current_rt_count
         eng.last_depth = eng.current_depth
         eng.target_switches = eng.target_switches + 1u64
-        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
-    } else {
-        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+        emitted = emitted + 1u64
     }
 
-    if !eng.has_emitted_state || eng.last_tex_mask != eng.current_tex_mask {
+    if eng.last_tex_mask != eng.current_tex_mask {
         bits = bits | STATE_BIT_TEX_MASK
         eng.last_tex_mask = eng.current_tex_mask
-        eng.state_changes_emitted = eng.state_changes_emitted + 1u64
-    } else {
-        eng.state_changes_deduped = eng.state_changes_deduped + 1u64
+        emitted = emitted + 1u64
     }
 
-    eng.has_emitted_state = true
+    eng.state_changes_emitted = eng.state_changes_emitted + emitted
+    eng.state_changes_deduped = eng.state_changes_deduped + (6u64 - emitted)
     bits
 }
 

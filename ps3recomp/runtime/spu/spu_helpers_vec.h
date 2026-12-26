@@ -329,21 +329,31 @@ static inline u128 spu__v_cuflt(u128 a, int i8) {
     return spu__fst(_mm256_cvtpd_ps(_mm256_mul_pd(d, _mm256_set1_pd(spu__p2(i8 - 155)))));
 }
 /* fi: base - step * y, with step = (rb & 0x3FF) * 2^(exp-140), y = (ra & 0x7FFFF) * 2^-19 (both EXACT for
- * exp >= 14: no rounding, no subnormal), sign of step = sign of base (base < 0.0f). The reference expression
- * `base - step * y` is contracted to one fused op by clang (-mfma, default -ffp-contract=on) -> vfnmadd here.
- * Any lane with exp < 14 (step could be subnormal: ldexpf/DAZ corner cases) -> reference for the register. */
+ * exp in [14, 244]: no rounding, no subnormal), sign of step = sign of base (base < 0.0f). The reference
+ * spu_fi_scalar does an explicit unfused sub(mul(...)), so compute the product and subtract in two
+ * operations here too (with an anti-contraction barrier for GCC's default -ffp-contract=fast).
+ * Any lane outside exp [14, 244] -> reference for the register. */
 /* v169: forced inline -- prof166 showed it OUT OF LINE at 4.1% of the w2 lane (called from every frest/frsqest
  * Newton step); the scalar reference fallback for tiny exponents stays a cold call. */
 static inline __attribute__((always_inline)) u128 spu__v_fi(u128 a, u128 b) {
     const __m128i A = spu__vi(a), B = spu__vi(b);
     const __m128i e = _mm_and_si128(_mm_srli_epi32(B, 23), _mm_set1_epi32(0xFF));
-    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmplt_epi32(e, _mm_set1_epi32(14)))) != 0, 0)) return spu_fi(a, b);
+    const __m128i bad = _mm_or_si128(_mm_cmplt_epi32(e, _mm_set1_epi32(14)),
+                                     _mm_cmpgt_epi32(e, _mm_set1_epi32(244)));
+    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0)) return spu_fi(a, b);
     const __m128 base = _mm_castsi128_ps(_mm_and_si128(B, _mm_set1_epi32((int)0xFFFFFC00u)));
     const __m128 p2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(e, _mm_set1_epi32(13)), 23));
     __m128 step = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(B, _mm_set1_epi32(0x3FF))), p2);
     step = _mm_xor_ps(step, _mm_and_ps(_mm_cmplt_ps(base, _mm_setzero_ps()), _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u))));
     const __m128 y = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(A, _mm_set1_epi32(0x7FFFF))), _mm_set1_ps(1.0f / 524288.0f));
-    return spu__fst(_mm_fnmadd_ps(step, y, base));
+    __m128 prod = _mm_mul_ps(step, y);
+#if defined(__GNUC__)
+    /* Keep the signed product opaque: prevents both FMA contraction and clang
+     * folding the step sign-flip into the subtract, which would change rounding
+     * of the product under directed MXCSR modes. */
+    __asm__("" : "+x"(prod));
+#endif
+    return spu__fst(_mm_sub_ps(base, prod));
 }
 /* frest / frsqest: the same exponent rules and fraction LUTs as the references, lanes in parallel (gather). */
 static inline u128 spu__v_frest(u128 a) {

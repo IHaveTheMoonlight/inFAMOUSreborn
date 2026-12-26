@@ -2420,7 +2420,8 @@ def transform_file(src, max_sb=48, enable_merge=True):
     has_e9d68_vm = 'jobmod_6cbbde2f1bfc_e9D68_rc_spu_func_00009C18' in fn_by_name
     has_edf40_vm = 'jobmod_e8de8458194f_eDF40_rc_spu_func_00008140' in fn_by_name
     has_ebac8_vm = 'jobmod_c4539324c102_eBAC8_rc_spu_func_0000F650' in fn_by_name
-    if native_in_tu or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm:
+    has_ec2c0_vm = 'jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F620' in fn_by_name
+    if native_in_tu or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm or has_ec2c0_vm:
         sb_fwd_decls.append('#include "spu_native_kernels.h"')
     if has_e3d90_vm:
         sb_fwd_decls.append('#include "spu_e3D90_vm.h"')
@@ -2471,7 +2472,7 @@ def transform_file(src, max_sb=48, enable_merge=True):
             continue
         fn = payload
         if not emitted_fwd:
-            if sb_cores or pure_leaves or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm:
+            if sb_cores or pure_leaves or dma_leaves or has_e2128_vm or has_e5bb8_vm or has_e3d90_vm or has_e4e10_vm or has_e9d68_vm or has_edf40_vm or has_ebac8_vm or has_ec2c0_vm:
                 out_lines.extend(sb_fwd_decls)
                 out_lines.append('')
             emitted_fwd = True
@@ -2643,6 +2644,13 @@ def transform_file(src, max_sb=48, enable_merge=True):
             elif name == 'jobmod_c4539324c102_eBAC8_rc_spu_func_0000EDA0':
                 out_lines.append('#if defined(__SSE4_1__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\tif (__builtin_expect(spu_nk_eBAC8_EDA0(ctx), 1)) { ctx->pc = 0xEE28; SPU_XFER(ctx, jobmod_c4539324c102_eBAC8_rc_spu_func_0000EE28); }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F620':
+                out_lines.append('#if defined(__SSE4_1__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_eC2C0_F620(ctx), 1)) {')
+                out_lines.append('\t    if (__builtin_expect(ctx->gpr[3]._u32[0] == 0u, 1)) { ctx->steps++; SPU_RET(ctx); }')
+                out_lines.append('\t    ctx->pc = 0xF630; SPU_XFER(ctx, jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F630);')
+                out_lines.append('\t}')
                 out_lines.append('#endif')
             elif name == 'jobmod_0308a0f1346d_e4E10_rc_spu_func_000044B8':
                 # Inject native 64x32 wave dispersion loop right before loc_000044B8 and jump to post-loop tail!

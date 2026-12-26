@@ -61,14 +61,9 @@
 #if defined(__SSE4_1__) && defined(__FMA__)
 #include <immintrin.h>
 
-/* Matches spu_helpers_vec.h v130 redirection so ed_fi_* matches spu_fi bit-for-bit
- * in both AVX2+FMA (fused fnmadd) and SSE4.1-only (unfused sub/mul) builds. */
-#if defined(__AVX2__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD && \
-    !defined(SPU_HELPERS_V130_DISABLE) && !defined(SPU_HELPERS_V130_NO_REDIRECT)
-#define ED_FI_FUSED 1
-#else
+/* spu_fi is always unfused (sub(mul)), matching spu_fi_scalar in both AVX2+FMA and
+ * SSE4.1-only builds. */
 #define ED_FI_FUSED 0
-#endif
 
 static inline __attribute__((always_inline)) __m128i ed_bswap_mask(void) {
     return _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
@@ -221,8 +216,9 @@ static inline __attribute__((always_inline)) __m128 ed_fi_v4(__m128i A, __m128i 
     return _mm_fnmadd_ps(step, y, base);
 #else
     __m128 prod = _mm_mul_ps(step, y);
-#if defined(__GNUC__) && !defined(__clang__)
-    /* Prevent GCC -ffp-contract=fast from fusing into vfnmaddps, matching spu_fi_scalar. */
+#if defined(__GNUC__)
+    /* Keep the signed product opaque: prevents FMA contraction and clang folding
+     * the step sign-flip into the subtract (rounding-sensitive under directed MXCSR). */
     __asm__("" : "+x"(prod));
 #endif
     return _mm_sub_ps(base, prod);
@@ -269,7 +265,9 @@ static inline __attribute__((always_inline)) __m128 ed_frest_fi_v2_nz(__m128 a2)
     return _mm_fnmadd_ps(step, y, base);
 #else
     __m128 prod = _mm_mul_ps(step, y);
-#if defined(__GNUC__) && !defined(__clang__)
+#if defined(__GNUC__)
+    /* Keep the signed product opaque: prevents FMA contraction and clang folding
+     * the step sign-flip into the subtract (rounding-sensitive under directed MXCSR). */
     __asm__("" : "+x"(prod));
 #endif
     return _mm_sub_ps(base, prod);

@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <smmintrin.h>
-#if defined(__FMA__)
+#if defined(__FMA__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -765,5 +765,56 @@ static inline __attribute__((always_inline)) void spu_dma_get_inline(
     spu_wrch(ctx, MFC_Cmd,   spu_il((int32_t)cmd));
     ctx->int_enable = 1;
 }
+
+#if defined(__SSE4_1__) && defined(SPU__FSIMD) && SPU__FSIMD
+/* ============================================================================
+ * eC2C0 :: func_0000F620 (local-store quadword fill loop)
+ *   do { r2 = spu_ai(r2, -16); ls_write128(r5.w0, r8); r5 = spu_ai(r5, 16); }
+ *   while (r2.w0 != 0);
+ * Fast path when r2.w0 is a multiple of 16. Every iteration stores the same
+ * r8, so at most one full pass over the 16384 16-byte LS slots is needed
+ * (x == 0 wraps after 2^28 iterations and leaves r2/r5 unchanged, matching
+ * x = 0 below). Non-multiples fall through to the lifted loop.
+ * ============================================================================ */
+static inline __attribute__((always_inline)) int spu_nk_eC2C0_F620(spu_context* ctx) {
+    const u128 r2 = ctx->gpr[2];
+    const u128 r5 = ctx->gpr[5];
+    const uint32_t x = r2._u32[0];
+    if (__builtin_expect((x & 15u) != 0u, 0)) return 0;
+    uint32_t n = x >> 4;
+    if (n == 0u || n > 16384u) n = 16384u;
+    __m128i v;
+    memcpy(&v, &ctx->gpr[8], 16);
+    v = _mm_shuffle_epi8(v, spu_nk_bswap32_mask());
+    uint8_t* ls = ctx->ls;
+    const uint32_t off = r5._u32[0] & (SPU_LS_MASK & ~0xFu);
+    const uint32_t slots_to_end = (SPU_LS_SIZE - off) >> 4;
+    if (__builtin_expect(n <= slots_to_end, 1)) {
+        uint8_t* p = ls + off;
+        uint32_t i = 0;
+#if defined(__AVX2__)
+        const __m256i v32 = _mm256_broadcastsi128_si256(v);
+        for (; i + 1u < n; i += 2u)
+            _mm256_storeu_si256((__m256i*)(void*)(p + (size_t)i * 16u), v32);
+#endif
+        for (; i < n; i++)
+            _mm_storeu_si128((__m128i*)(void*)(p + (size_t)i * 16u), v);
+    } else {
+        uint32_t addr = off;
+        for (uint32_t i = 0; i < n; i++) {
+            _mm_storeu_si128((__m128i*)(void*)(ls + addr), v);
+            addr = (addr + 16u) & (SPU_LS_MASK & ~0xFu);
+        }
+    }
+    u128 nr2 = r2, nr5 = r5;
+    for (int i = 0; i < 4; i++) {
+        nr2._u32[i] -= x;
+        nr5._u32[i] += x;
+    }
+    ctx->gpr[2] = nr2;
+    ctx->gpr[5] = nr5;
+    return 1;
+}
+#endif /* __SSE4_1__ && SPU__FSIMD */
 
 #endif /* SPU_NATIVE_KERNELS_H */

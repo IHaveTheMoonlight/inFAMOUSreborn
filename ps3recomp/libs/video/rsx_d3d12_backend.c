@@ -5588,6 +5588,7 @@ typedef struct {
 } VPTexL1Ent;
 static VPTexL1Ent s_vp_tex_l1[VP_TEX_L1_SIZE];
 static int s_vp_tex_hwm = 0;
+static u32 s_tex_frame = 1;
 
 static inline u32 tex_assoc_hash(u32 key, u32 w, u32 h, u32 fmt, int cube, u32 fs)
 {
@@ -5708,7 +5709,7 @@ static int s_tp_n = 0, s_tp_state = -1;
 static struct { int h; u32 p, n; u64 fence; } s_tp_pending[8192];
 static int s_tp_pending_n = 0;
 static u64 s_tex_bytes = 0;    /* bytes held by vp_tex resources (pool pages or estimate) */
-static u32 s_tex_frame = 1;
+/* s_tex_frame declared above vp_tex_l1_put */
 static int tp_on(void)
 {
     if (s_tp_state < 0) { const char* e = getenv("TEX_POOL"); s_tp_state = (e && *e == '0') ? 0 : 1;

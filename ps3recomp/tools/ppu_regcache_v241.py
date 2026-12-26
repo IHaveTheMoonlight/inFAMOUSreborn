@@ -972,7 +972,7 @@ def _find_vr_fpr_promos(body, frame, stdu_idx, cand_vr, cand_fpr, g_in=None, joi
                 if lm and int(lm.group(3)) == f and int(lm.group(2), 16) == tgt and lj.count('ctx->gpr[1]') == 1:
                     loads_f.append((j, lm.group(1), lm.group(4)))
                     continue
-                if not _line_r1_disjoint(lj, tgt, 8, frame, g_at(j), body=body, line_idx=j):
+                if not _line_r1_disjoint(lj, tgt, 8, frame, g_in[j], body=body, line_idx=j):
                     ok = False
                     break
             if ok and loads_f:

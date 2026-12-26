@@ -56,8 +56,84 @@ uint32_t g_ydkj_real_spurs_ea   = 0;   /* real CellSpurs instance EA (for the ta
  * Internal workload tracking
  * -----------------------------------------------------------------------*/
 
+/* Portable bit-scan helpers (AMD/Intel x86-64, ARM64; zero vendor lock-in).
+ * ctz/clz require non-zero inputs; popcnt accepts any 64-bit value. */
+static inline unsigned spurs_ctz64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctzll(x);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long idx = 0; _BitScanForward64(&idx, x); return (unsigned)idx;
+#else
+    unsigned n = 0;
+    if ((x & 0xFFFFFFFFull) == 0) { n += 32; x >>= 32; }
+    if ((x & 0xFFFFu) == 0)       { n += 16; x >>= 16; }
+    if ((x & 0xFFu) == 0)         { n += 8;  x >>= 8;  }
+    if ((x & 0xFu) == 0)          { n += 4;  x >>= 4;  }
+    if ((x & 0x3u) == 0)          { n += 2;  x >>= 2;  }
+    if ((x & 0x1u) == 0)          { n += 1; }
+    return n;
+#endif
+}
+static inline unsigned spurs_clz64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_clzll(x);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long idx = 0; _BitScanReverse64(&idx, x); return 63u - (unsigned)idx;
+#else
+    unsigned n = 0;
+    if ((x & 0xFFFFFFFF00000000ull) == 0) { n += 32; x <<= 32; }
+    if ((x & 0xFFFF000000000000ull) == 0) { n += 16; x <<= 16; }
+    if ((x & 0xFF00000000000000ull) == 0) { n += 8;  x <<= 8;  }
+    if ((x & 0xF000000000000000ull) == 0) { n += 4;  x <<= 4;  }
+    if ((x & 0xC000000000000000ull) == 0) { n += 2;  x <<= 2;  }
+    if ((x & 0x8000000000000000ull) == 0) { n += 1; }
+    return n;
+#endif
+}
+static inline unsigned spurs_clz32(uint32_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_clz(x);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0; _BitScanReverse(&idx, x); return 31u - (unsigned)idx;
+#else
+    unsigned n = 0;
+    if ((x & 0xFFFF0000u) == 0) { n += 16; x <<= 16; }
+    if ((x & 0xFF000000u) == 0) { n += 8;  x <<= 8;  }
+    if ((x & 0xF0000000u) == 0) { n += 4;  x <<= 4;  }
+    if ((x & 0xC0000000u) == 0) { n += 2;  x <<= 2;  }
+    if ((x & 0x80000000u) == 0) { n += 1; }
+    return n;
+#endif
+}
+static inline unsigned spurs_ctz32(uint32_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctz(x);
+#elif defined(_MSC_VER)
+    unsigned long idx = 0; _BitScanForward(&idx, x); return (unsigned)idx;
+#else
+    return spurs_ctz64((uint64_t)x);
+#endif
+}
+static inline unsigned spurs_popcnt64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_popcountll(x);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    return (unsigned)__popcnt64(x);
+#else
+    x -= (x >> 1) & 0x5555555555555555ull;
+    x = (x & 0x3333333333333333ull) + ((x >> 2) & 0x3333333333333333ull);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0Full;
+    return (unsigned)((x * 0x0101010101010101ull) >> 56);
+#endif
+}
+
 typedef struct {
-    int         in_use;
+    _Alignas(64) int         in_use;
     const void* pm;            /* policy-module image EA (guest) */
     u32         sizePm;
     u64         data;          /* workload data (e.g. joblist EA) */
@@ -81,6 +157,7 @@ typedef struct {
 
 /* Global workload table (per-SPURS instance in a real system, simplified) */
 static SpursWorkload s_workloads[CELL_SPURS_MAX_WORKLOAD];
+static _Alignas(64) volatile uint32_t s_wkl_in_use_mask = 0;   /* bit wid = s_workloads[wid].in_use */
 static SpursTask     s_tasks[CELL_SPURS_MAX_TASK];
 static u32           s_next_task_id = 0;
 
@@ -97,7 +174,7 @@ static u32           s_next_task_id = 0;
 #define MAX_EVENT_FLAGS 64
 
 typedef struct {
-    uint32_t            ea;      /* guest EA of the 128-byte flag */
+    _Alignas(64) uint32_t ea;     /* guest EA of the 128-byte flag */
 #ifdef _WIN32
     CRITICAL_SECTION    cs;
     CONDITION_VARIABLE  cv;
@@ -109,6 +186,8 @@ typedef struct {
 } EventFlagSync;
 
 static EventFlagSync s_ef_sync[MAX_EVENT_FLAGS];
+static _Alignas(64) volatile uint64_t s_ef_claim_mask = 0; /* slot reserved (allocating or live) */
+static _Alignas(64) volatile uint64_t s_ef_init_mask  = 0; /* slot fully initialized (safe to lock/broadcast) */
 /* v115 FTL request timeline (defined further down, next to FRAMEREC) */
 static uint32_t ftl_line(void);
 extern volatile uint32_t g_ftl_line;
@@ -123,8 +202,11 @@ void ps3_fiosreq_woke(uint32_t flag, u16 bits);   /* v118 */
 static volatile long s_ef_ppu_waiters;
 static void ef_line_committed(uint32_t line)
 {
-    if (!s_ef_ppu_waiters) return;
-    for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
+    if (!__atomic_load_n(&s_ef_ppu_waiters, __ATOMIC_SEQ_CST)) return;
+    uint64_t mask = __atomic_load_n(&s_ef_init_mask, __ATOMIC_ACQUIRE);
+    while (mask) {
+        unsigned i = spurs_ctz64(mask);
+        mask &= mask - 1;
         EventFlagSync* s = &s_ef_sync[i];
         if (!s->initialized || (s->ea & ~127u) != line) continue;
         /* Take the waiter's lock so the wake cannot fall between its check of
@@ -139,7 +221,10 @@ static void ef_line_committed(uint32_t line)
 
 static EventFlagSync* ef_sync_find(uint32_t ea)
 {
-    for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
+    uint64_t mask = __atomic_load_n(&s_ef_init_mask, __ATOMIC_ACQUIRE);
+    while (mask) {
+        unsigned i = spurs_ctz64(mask);
+        mask &= mask - 1;
         if (s_ef_sync[i].initialized && s_ef_sync[i].ea == ea)
             return &s_ef_sync[i];
     }
@@ -148,23 +233,27 @@ static EventFlagSync* ef_sync_find(uint32_t ea)
 
 static EventFlagSync* ef_sync_alloc(uint32_t ea)
 {
-    for (int i = 0; i < MAX_EVENT_FLAGS; i++) {
-        if (!s_ef_sync[i].initialized) {
-            s_ef_sync[i].ea = ea;
-            { extern void (*g_spu_line_commit_hook)(uint32_t);
-              g_spu_line_commit_hook = ef_line_committed; }
+    for (;;) {
+        uint64_t free_mask = ~__atomic_load_n(&s_ef_claim_mask, __ATOMIC_ACQUIRE);
+        if (!free_mask) return NULL;
+        unsigned i = spurs_ctz64(free_mask);
+        uint64_t bit = 1ull << i;
+        if (__atomic_fetch_or(&s_ef_claim_mask, bit, __ATOMIC_ACQ_REL) & bit)
+            continue;   /* lost race on this slot; pick another */
+        s_ef_sync[i].ea = ea;
+        { extern void (*g_spu_line_commit_hook)(uint32_t);
+          g_spu_line_commit_hook = ef_line_committed; }
 #ifdef _WIN32
-            InitializeCriticalSection(&s_ef_sync[i].cs);
-            InitializeConditionVariable(&s_ef_sync[i].cv);
+        InitializeCriticalSection(&s_ef_sync[i].cs);
+        InitializeConditionVariable(&s_ef_sync[i].cv);
 #else
-            pthread_mutex_init(&s_ef_sync[i].mtx, NULL);
-            pthread_cond_init(&s_ef_sync[i].cond, NULL);
+        pthread_mutex_init(&s_ef_sync[i].mtx, NULL);
+        pthread_cond_init(&s_ef_sync[i].cond, NULL);
 #endif
-            s_ef_sync[i].initialized = 1;
-            return &s_ef_sync[i];
-        }
+        s_ef_sync[i].initialized = 1;
+        __atomic_fetch_or(&s_ef_init_mask, bit, __ATOMIC_RELEASE);
+        return &s_ef_sync[i];
     }
-    return NULL;
 }
 
 /* Lenient lookup: a flag touched before we saw its Initialize (alternate init
@@ -184,6 +273,11 @@ static EventFlagSync* ef_sync_get(uint32_t ea)
 static void ef_sync_free(EventFlagSync* sync)
 {
     if (!sync) return;
+    ptrdiff_t idx = sync - s_ef_sync;
+    if (idx >= 0 && idx < MAX_EVENT_FLAGS) {
+        uint64_t bit = 1ull << (unsigned)idx;
+        __atomic_fetch_and(&s_ef_init_mask, ~bit, __ATOMIC_ACQ_REL);
+    }
 #ifdef _WIN32
     DeleteCriticalSection(&sync->cs);
     /* CONDITION_VARIABLE has no destroy on Windows */
@@ -193,6 +287,10 @@ static void ef_sync_free(EventFlagSync* sync)
 #endif
     sync->ea = 0;
     sync->initialized = 0;
+    if (idx >= 0 && idx < MAX_EVENT_FLAGS) {
+        uint64_t bit = 1ull << (unsigned)idx;
+        __atomic_fetch_and(&s_ef_claim_mask, ~bit, __ATOMIC_RELEASE);
+    }
 }
 
 static inline void ef_lock(EventFlagSync* s)
@@ -303,9 +401,10 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
     u16 eventsToClear = 0;
     u16 pendingRecv   = 0;
 
-    for (int s = 0; s < CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS; s++) {
+    for (u16 rem = used; rem; ) {
+        int s = (int)spurs_clz32((uint32_t)rem << 16);
         u16 bit = (u16)(0x8000u >> s);
-        if (!(used & bit)) continue;
+        rem = (u16)(rem & ~bit);
         u16 mask = ef_r16(ea + EF_SPU_WAIT_MASK_ARR + 2u * s);
         u16 rel  = (u16)((events | bits) & mask);
         int mode_and = (waitmode & bit) != 0;
@@ -326,9 +425,11 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
     ef_w16(ea + EF_EVENTS, events);
     ef_line_end(ea);   /* before signalling: signal_task takes its own locks */
 
-    for (int s = 0; s < CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS; s++) {
-        if (pendingRecv & (0x8000u >> s)) {
-            uint32_t taskset_ea = (uint32_t)vm_read64(ea + EF_ADDR);
+    if (pendingRecv) {
+        uint32_t taskset_ea = (uint32_t)vm_read64(ea + EF_ADDR);
+        for (u16 rem = pendingRecv; rem; ) {
+            int s = (int)spurs_clz32((uint32_t)rem << 16);
+            rem = (u16)(rem & ~(0x8000u >> s));
             u32 taskId = vm_read8(ea + EF_WAITING_TASK_ID + s);
             if (ps3_log_verbose())
                 fprintf(stderr, "[cellSpurs] EventFlagSet 0x%08X satisfies SPU task "
@@ -521,8 +622,9 @@ static int v97_ab_off(void)
 {
 #ifndef _WIN32
     static int s_tog = -1;
-    if (s_tog < 0) { const char* e = getenv("V97_AB_TOGGLE_SEC"); s_tog = e ? atoi(e) : 0; if (s_tog < 0) s_tog = 0; }
-    if (s_tog) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int)((ts.tv_sec / s_tog) & 1); }
+    int t = __atomic_load_n(&s_tog, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(t < 0, 0)) { const char* e = getenv("V97_AB_TOGGLE_SEC"); t = e ? atoi(e) : 0; if (t < 0) t = 0; __atomic_store_n(&s_tog, t, __ATOMIC_RELEASE); }
+    if (t) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int)((ts.tv_sec / t) & 1); }
 #endif
     return g_ab_mask == 1;
 }
@@ -550,18 +652,25 @@ static u32 spurs_solo_ab_init(void)
     return s_solo_ab_mask;
 }
 /* v97f: per-wid run flag -- a partition change (phase switch) must never let two kernel threads run
- * the same workload's lanes at once. Uncontended: one atomic exchange per dispatch. */
-static volatile long s_wkl_run_flag[16];
+ * the same workload's lanes at once. Uncontended: one atomic exchange per dispatch; cache-line aligned
+ * per workload to eliminate cross-wid RFO bouncing across kernel threads. */
+static struct { _Alignas(64) volatile long flag; } s_wkl_run_flag[16];
 static void spurs_wkl_run_lock(u32 wid)
 {
     if (wid >= 16) return;
-    for (unsigned k = 0; __atomic_exchange_n(&s_wkl_run_flag[wid], 1, __ATOMIC_ACQUIRE); k++) {
-        if (k < 64) YieldProcessor(); else SwitchToThread();
+    volatile long* f = &s_wkl_run_flag[wid].flag;
+    if (__builtin_expect(__atomic_exchange_n(f, 1, __ATOMIC_ACQUIRE) == 0, 1)) return;
+    for (unsigned k = 0; ; k++) {
+        while (__atomic_load_n(f, __ATOMIC_RELAXED)) {
+            if (k < 64) { YieldProcessor(); k++; }
+            else SwitchToThread();
+        }
+        if (__atomic_exchange_n(f, 1, __ATOMIC_ACQUIRE) == 0) return;
     }
 }
 static void spurs_wkl_run_unlock(u32 wid)
 {
-    if (wid < 16) __atomic_store_n(&s_wkl_run_flag[wid], 0, __ATOMIC_RELEASE);
+    if (wid < 16) __atomic_store_n(&s_wkl_run_flag[wid].flag, 0, __ATOMIC_RELEASE);
 }
 /* v102 (2026-10-08) workload lifecycle: ShutdownWorkload / WaitForWorkloadShutdown / RemoveWorkload
  * with the real libspurs state machine (RPCS3 cellSpurs.cpp + cellSpursSpu.cpp, SPURS kernel
@@ -611,9 +720,18 @@ static int spurs_wkl_add_fresh_on(void)
     if (on < 0) { const char* e = getenv("SPURS_WKL_ADD_FRESH"); on = (e && *e == '0') ? 0 : 1; }
     return on;
 }
-/* Per-wid lifecycle telemetry (host only). */
-static volatile long long s_wkl_add_us[16], s_wkl_sd_us[16], s_wkl_last_busy_us[16], s_wkl_last_run_us[16];
-static volatile long s_wkl_busy_runs[16], s_wkl_runs[16], s_wkl_runs_after_sd[16], s_wkl_gen[16];
+/* Per-wid lifecycle telemetry (host only, cache-line isolated per workload). */
+typedef struct {
+    _Alignas(64) volatile long long add_us;
+    volatile long long sd_us;
+    volatile long long last_busy_us;
+    volatile long long last_run_us;
+    volatile long busy_runs;
+    volatile long runs;
+    volatile long runs_after_sd;
+    volatile long gen;
+} WklLifeStats;
+static WklLifeStats s_wkl_life[16];
 static volatile long s_wkl_log_n = 0;
 static volatile unsigned char s_wkl_pm_stale[16];   /* AddWorkload: PM changed -> spurs_resolve_pm re-resolves */
 static int spurs_wkl_log_ok(void) { return __atomic_add_fetch(&s_wkl_log_n, 1, __ATOMIC_RELAXED) <= 400; }
@@ -649,7 +767,7 @@ static int spurs_wkl_try_removable(u32 ea, u32 wid, int holder, const char* who)
     if (wid >= 16) return 0;
     u8 st = wkl_state(ea, wid);
     if (st != WKL_ST_SHUTTING_DOWN) return st == WKL_ST_REMOVABLE;
-    if (!holder && __atomic_load_n(&s_wkl_run_flag[wid], __ATOMIC_SEQ_CST)) return 0;
+    if (!holder && __atomic_load_n(&s_wkl_run_flag[wid].flag, __ATOMIC_SEQ_CST)) return 0;
     u8 exp = WKL_ST_SHUTTING_DOWN;
     if (__atomic_compare_exchange_n(vm_base + ea + SPURS_WKL_STATE1 + wid, &exp, (u8)WKL_ST_REMOVABLE, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
@@ -657,7 +775,7 @@ static int spurs_wkl_try_removable(u32 ea, u32 wid, int holder, const char* who)
         __atomic_fetch_or(vm_base + ea + SPURS_WKL_EVENT1 + wid, (u8)1, __ATOMIC_SEQ_CST);   /* shutdown complete */
         if (spurs_wkl_log_ok())
             fprintf(stderr, "[WKL] t=%.3f wid %u SHUTTING_DOWN -> REMOVABLE by %s, %.1f ms after Shutdown, %ld quanta ran after Shutdown\n",
-                    wkl_t(), wid, who, s_wkl_sd_us[wid] ? (tw_now_us() - s_wkl_sd_us[wid]) / 1000.0 : 0.0, s_wkl_runs_after_sd[wid]);
+                    wkl_t(), wid, who, s_wkl_life[wid].sd_us ? (tw_now_us() - s_wkl_life[wid].sd_us) / 1000.0 : 0.0, s_wkl_life[wid].runs_after_sd);
         return 1;
     }
     return wkl_state(ea, wid) == WKL_ST_REMOVABLE;
@@ -677,10 +795,11 @@ static void spurs_wkl_after_run(u32 ea, u32 wid, unsigned polls)
 {
     if (wid >= 16) return;
     long long now = tw_now_us();
-    s_wkl_runs[wid]++; s_wkl_last_run_us[wid] = now;
-    if (polls) { s_wkl_busy_runs[wid]++; s_wkl_last_busy_us[wid] = now; }
+    WklLifeStats* ls = &s_wkl_life[wid];
+    ls->runs++; ls->last_run_us = now;
+    if (polls) { ls->busy_runs++; ls->last_busy_us = now; }
     if (!spurs_wkl_lifecycle_on()) return;
-    if (s_wkl_sd_us[wid]) s_wkl_runs_after_sd[wid]++;
+    if (ls->sd_us) ls->runs_after_sd++;
     if (wkl_state(ea, wid) == WKL_ST_SHUTTING_DOWN) spurs_wkl_try_removable(ea, wid, 1, "kernel (quantum ended)");
 }
 /* v102 [WKL-QUIET]: called with the [pm-time] window counters BEFORE they are reset. A wid that
@@ -701,7 +820,7 @@ static void spurs_wkl_quiet_report(int sl, u32 ea, const unsigned* runs, const u
             if (st == WKL_ST_RUNNABLE && en && !s_nodisp[sl][w]) {
                 s_nodisp[sl][w] = 1;
                 fprintf(stderr, "[WKL-QUIET] t=%.1f inst %d wid %u (data 0x%08X) is RUNNABLE+enabled but was NOT DISPATCHED in the last %.1f s (run flag %ld)\n",
-                        wkl_t(), sl, w, data, win, (long)s_wkl_run_flag[w]);
+                        wkl_t(), sl, w, data, win, (long)s_wkl_run_flag[w].flag);
             }
             continue;
         }
@@ -716,7 +835,7 @@ static void spurs_wkl_quiet_report(int sl, u32 ea, const unsigned* runs, const u
                 s_quiet[sl][w] = 1;
                 fprintf(stderr, "[WKL-QUIET] t=%.1f inst %d wid %u (data 0x%08X) was busy in %u windows in a row, found NO work in the last %.1f s (%u runs); state %u, last busy run %.1f s ago, PPU wait open %s\n",
                         wkl_t(), sl, w, data, s_streak[sl][w], win, runs[w], st,
-                        s_wkl_last_busy_us[w] ? (tw_now_us() - s_wkl_last_busy_us[w]) / 1e6 : -1.0, g_spurs_tw_open_us ? "yes" : "no");
+                        s_wkl_life[w].last_busy_us ? (tw_now_us() - s_wkl_life[w].last_busy_us) / 1e6 : -1.0, g_spurs_tw_open_us ? "yes" : "no");
                 wkl_dump_line("quiet", w, data);
             }
             s_streak[sl][w] = 0;
@@ -736,18 +855,19 @@ static s32 spurs_wkl_shutdown_impl(u32 ea, u32 wid, const char* why)
         return (s32)SPURS_PM_ERR_STAT;
     }
     const long long now = tw_now_us();
-    s_wkl_sd_us[wid] = now; s_wkl_runs_after_sd[wid] = 0;
-    const long inflight = __atomic_load_n(&s_wkl_run_flag[wid], __ATOMIC_SEQ_CST);
+    WklLifeStats* ls = &s_wkl_life[wid];
+    ls->sd_us = now; ls->runs_after_sd = 0;
+    const long inflight = __atomic_load_n(&s_wkl_run_flag[wid].flag, __ATOMIC_SEQ_CST);
     const u64 d = s_workloads[wid].data;
     const u32 dea = (u32)(d >> 32) ? (u32)(d >> 32) : (u32)d;
     if (spurs_wkl_log_ok()) {
         fprintf(stderr, "[WKL] t=%.3f Shutdown%s wid %u data 0x%08X: RUNNABLE -> SHUTTING_DOWN, quantum in flight %s, "
                         "last busy run %.1f ms ago, last run %.1f ms ago, lifetime %.1f s, %ld runs / %ld busy, PPU wait open %s\n",
                 wkl_t(), why, wid, dea, inflight ? "YES" : "no",
-                s_wkl_last_busy_us[wid] ? (now - s_wkl_last_busy_us[wid]) / 1000.0 : -1.0,
-                s_wkl_last_run_us[wid] ? (now - s_wkl_last_run_us[wid]) / 1000.0 : -1.0,
-                s_wkl_add_us[wid] ? (now - s_wkl_add_us[wid]) / 1e6 : -1.0,
-                s_wkl_runs[wid], s_wkl_busy_runs[wid], g_spurs_tw_open_us ? "yes" : "no");
+                ls->last_busy_us ? (now - ls->last_busy_us) / 1000.0 : -1.0,
+                ls->last_run_us ? (now - ls->last_run_us) / 1000.0 : -1.0,
+                ls->add_us ? (now - ls->add_us) / 1e6 : -1.0,
+                ls->runs, ls->busy_runs, g_spurs_tw_open_us ? "yes" : "no");
         wkl_dump_line("shutdown", wid, dea);
     }
     *(vm_base + ea + SPURS_SYSSRV_MSG) = 0xFF;            /* sysSrvMsgUpdateWorkload, as libspurs does */
@@ -902,6 +1022,7 @@ s32 cellSpursFinalize(CellSpurs* spurs)
         return CELL_SPURS_CORE_ERROR_STAT;
 
     printf("[cellSpurs] Finalize(ea=0x%08X)\n", si->ea);
+    __atomic_store_n(&s_wkl_in_use_mask, 0u, __ATOMIC_RELEASE);
     memset(s_workloads, 0, sizeof(s_workloads));
     si->ea = 0;   /* kernel thread sees a dead instance and idles */
     return CELL_OK;
@@ -1310,8 +1431,12 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
      * last task per slot id -- enough for JoinTask2's lookup; key it by
      * (taskset, id) if a title joins tasks in two tasksets at once. */
     u32 free_slot = CELL_SPURS_MAX_TASK;
-    for (u32 t = 0; t < CELL_SPURS_MAX_TASK; t++)
-        if (!(vm_read8(taskset_ea + 0x30 + t / 8) & (0x80u >> (t % 8)))) { free_slot = t; break; }
+    {
+        uint64_t hi = vm_read64(taskset_ea + 0x30);
+        uint64_t lo = vm_read64(taskset_ea + 0x38);
+        if (~hi)      free_slot = spurs_clz64(~hi);
+        else if (~lo) free_slot = 64u + spurs_clz64(~lo);
+    }
     if (free_slot < CELL_SPURS_MAX_TASK) {
         u32 i = free_slot;
         {
@@ -1635,7 +1760,8 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
         if (!s_workloads[i].in_use && __atomic_compare_exchange_n(&s_workloads[i].in_use, &_free, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
             /* v102: a reused wid starts from a clean host + guest state (SPURS_WKL_ADD_FRESH). The
              * guest state byte is still NON_EXISTENT (Remove) or stale, so publish it last. */
-            const int reused = s_wkl_gen[i] > 0;
+            WklLifeStats* ls = &s_wkl_life[i];
+            const int reused = ls->gen > 0;
             if (spurs_wkl_lifecycle_on()) *(vm_base + spurs_ea + SPURS_WKL_STATE1 + i) = WKL_ST_PREPARING;
             if (reused && spurs_wkl_add_fresh_on()) {
                 extern void spurs_pm_force_fresh(uint32_t);
@@ -1650,9 +1776,9 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
                 *(vm_base + spurs_ea + SPURS_WKL_EVENT1 + i) = 0;
                 wkl_clear_signal(spurs_ea, i);
             }
-            s_wkl_gen[i]++;
-            s_wkl_add_us[i] = tw_now_us(); s_wkl_sd_us[i] = 0; s_wkl_runs_after_sd[i] = 0;
-            s_wkl_runs[i] = 0; s_wkl_busy_runs[i] = 0; s_wkl_last_busy_us[i] = 0; s_wkl_last_run_us[i] = 0;
+            ls->gen++;
+            ls->add_us = tw_now_us(); ls->sd_us = 0; ls->runs_after_sd = 0;
+            ls->runs = 0; ls->busy_runs = 0; ls->last_busy_us = 0; ls->last_run_us = 0;
             s_workloads[i].pm = pm;
             s_workloads[i].sizePm = sizePm;
             s_workloads[i].data = data;
@@ -1660,6 +1786,7 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
             s_workloads[i].minContention = minContention;
             s_workloads[i].maxContention = maxContention;
             s_workloads[i].readyCount = 0;
+            __atomic_fetch_or(&s_wkl_in_use_mask, 1u << i, __ATOMIC_RELEASE);
 
             if (priority_h)
                 memcpy(s_workloads[i].priority, priority_h, CELL_SPURS_MAX_SPU);
@@ -1681,8 +1808,8 @@ s32 cellSpursAddWorkload(CellSpurs* spurs, CellSpursWorkloadId* wid,
             wkl_enabled_bit(spurs_ea, i, 1);
             __atomic_store_n(vm_base + spurs_ea + SPURS_WKL_STATE1 + i, (u8)WKL_ST_RUNNABLE, __ATOMIC_SEQ_CST);   /* runnable (published last) */
             *(vm_base + spurs_ea + SPURS_SYSSRV_MSG) = 0xFF;
-            if (s_wkl_gen[i] > 1 && spurs_wkl_log_ok())
-                fprintf(stderr, "[WKL] t=%.3f Add wid %u (reuse #%ld) data 0x%016llX pm 0x%08X: %s\n", wkl_t(), i, s_wkl_gen[i] - 1,
+            if (ls->gen > 1 && spurs_wkl_log_ok())
+                fprintf(stderr, "[WKL] t=%.3f Add wid %u (reuse #%ld) data 0x%016llX pm 0x%08X: %s\n", wkl_t(), i, ls->gen - 1,
                         (unsigned long long)data, (u32)(uintptr_t)pm,
                         spurs_wkl_add_fresh_on() ? "fresh PM contexts on every lane, readyCount/signal/status/event cleared" : "v101 (SPURS_WKL_ADD_FRESH=0)");
 
@@ -1890,13 +2017,16 @@ s32 cellSpursRemoveWorkload(CellSpurs* spurs, CellSpursWorkloadId wid)
         *(vm_base + ea + SPURS_WKL_CURCONT + wid) = 0;
         wkl_clear_signal(ea, wid);
         const long long now = tw_now_us();
-        if (spurs_wkl_log_ok())
+        if (spurs_wkl_log_ok()) {
+            WklLifeStats* ls = &s_wkl_life[wid];
             fprintf(stderr, "[WKL] t=%.3f Remove wid %u data 0x%016llX: REMOVABLE -> NON_EXISTENT, enabled bit cleared; lifetime %.1f s, %ld runs / %ld busy, %ld quanta after Shutdown, last busy run %.1f ms ago\n",
-                    wkl_t(), wid, (unsigned long long)s_workloads[wid].data, s_wkl_add_us[wid] ? (now - s_wkl_add_us[wid]) / 1e6 : -1.0,
-                    s_wkl_runs[wid], s_wkl_busy_runs[wid], s_wkl_runs_after_sd[wid],
-                    s_wkl_last_busy_us[wid] ? (now - s_wkl_last_busy_us[wid]) / 1000.0 : -1.0);
-        s_wkl_sd_us[wid] = 0;
+                    wkl_t(), wid, (unsigned long long)s_workloads[wid].data, ls->add_us ? (now - ls->add_us) / 1e6 : -1.0,
+                    ls->runs, ls->busy_runs, ls->runs_after_sd,
+                    ls->last_busy_us ? (now - ls->last_busy_us) / 1000.0 : -1.0);
+        }
+        s_wkl_life[wid].sd_us = 0;
     }
+    __atomic_fetch_and(&s_wkl_in_use_mask, ~(1u << wid), __ATOMIC_RELEASE);
     __atomic_store_n(&s_workloads[wid].in_use, 0, __ATOMIC_SEQ_CST);
     printf("[cellSpurs] RemoveWorkload(wid=%u)\n", wid);
     return CELL_OK;
@@ -2011,17 +2141,21 @@ struct LaneResult {
     int last_busy;
 };
 struct LanePool {
-    /* Lock & condition variables (cold on the lock-free spin wake/join fast path) */
+    /* Lock & condition variables (read-mostly on the lock-free spin wake/join fast path) */
     _Alignas(64) SRWLOCK lk;
     CONDITION_VARIABLE cv_go, cv_done, cv_idle;
     u32 nworkers;
     volatile long v242_w;                  /* v242A V242A_WIDTH: active workers this pass (0 = all = old) */
     volatile long width_epoch;             /* bumped whenever v242_w != 0 is dispatched */
-    volatile long go_waiters;              /* workers parked/entering Sleep(cv_go) under lk */
-    volatile long done_waiting;            /* kernel parked/entering Sleep(cv_done) under lk */
-    volatile long go_addr_waiters;         /* Wave 32: workers parked/entering WaitOnAddress(&gen) */
-    volatile long done_addr_waiting;       /* Wave 32: kernel parked/entering WaitOnAddress(&done) */
-    volatile long wake_hint;               /* Wave 32: bumped by pre-wake on PPU taskwait / RCS */
+
+    /* Worker-park / pre-wake state (isolated from lk and kernel-join line) */
+    _Alignas(64) volatile long go_waiters;      /* workers parked/entering Sleep(cv_go) under lk */
+    volatile long go_addr_waiters;              /* Wave 32: workers parked/entering WaitOnAddress(&gen) */
+    volatile long wake_hint;                    /* Wave 32: bumped by pre-wake on PPU taskwait / RCS */
+
+    /* Kernel-join waiter state (isolated from worker-park line) */
+    _Alignas(64) volatile long done_waiting;      /* kernel parked/entering Sleep(cv_done) under lk */
+    volatile long done_addr_waiting;              /* Wave 32: kernel parked/entering WaitOnAddress(&done) */
 
     /* Hot spin targets isolated on separate cache lines (no false sharing) */
     _Alignas(64) volatile long gen;
@@ -2035,12 +2169,12 @@ struct LanePool {
     /* Written at most once per pass by the first lane that finds work */
     _Alignas(64) volatile long pass_busy_gen;
 
-    /* Hot-chain coordination isolated from lp->lk and from gen/done */
+    /* Hot-chain coordination: lock/cv separated from atomic waiter/seq line */
     _Alignas(64) SRWLOCK hot_lk;
     CONDITION_VARIABLE cv_hot;             /* v132 ABX 0x02: idle lanes of a round wait here for a busy run to finish */
-    volatile long hot_waiters;             /* lanes parked/entering Sleep(cv_hot) under hot_lk */
-    volatile long hot_addr_waiters;        /* Wave 32: lanes parked/entering WaitOnAddress(&hot_wake_seq) */
-    volatile long hot_wake_seq;            /* Wave 32: bumped on ch_epoch++ / hot_active-- / all-idle */
+    _Alignas(64) volatile long hot_waiters;     /* lanes parked/entering Sleep(cv_hot) under hot_lk */
+    volatile long hot_addr_waiters;             /* Wave 32: lanes parked/entering WaitOnAddress(&hot_wake_seq) */
+    volatile long hot_wake_seq;                 /* Wave 32: bumped on ch_epoch++ / hot_active-- / all-idle */
     _Alignas(64) volatile long ch_epoch;   /* v97f lane chain: busy lane runs completed (any lane) */
     _Alignas(64) volatile long hot_active; /* v132: lanes currently inside spurs_lane_run_chain (hot mode) */
     _Alignas(64) volatile long hot_idle;   /* v132: of those, lanes waiting idle on cv_hot or hot-poll */
@@ -2107,7 +2241,7 @@ static inline int spurs_tw_boost_wid(u32 w) { return (g_abx & 0x04) && w < 16 &&
  * wake: a change between the snapshot and the wait makes it return at once.
  * The 1 ms timeout is only a correctness safety net for work completed by a
  * path outside the normal policy-module quantum. */
-static volatile LONG s_tw_event_gen[17];
+static struct { _Alignas(64) volatile LONG gen; } s_tw_event_gen[17];
 static volatile LONG s_tw_event_waits, s_tw_event_wakes, s_tw_event_timeouts;
 /* v228 TASKWAIT_ADAPT: TASKWAIT_EVENT proved too coarse for the city path: a
  * kernel wait saved CPU but cost throughput.  Keep polling the real guest
@@ -2342,16 +2476,22 @@ static int taskwait_event_active(void)
 static inline void taskwait_event_signal(u32 wid)
 {
     if (wid >= 16 || g_tw_wid_n[wid] <= 0 || !taskwait_event_active()) return;
-    InterlockedIncrement(&s_tw_event_gen[wid]);
-    WakeByAddressAll((PVOID)&s_tw_event_gen[wid]);
+    InterlockedIncrement(&s_tw_event_gen[wid].gen);
+    WakeByAddressAll((PVOID)&s_tw_event_gen[wid].gen);
 }
 static inline void v242a_twsig(u32 wid)   /* v242A V242A_TWSIG: mid-quantum wake of a blocked PPU waiter */
 {
     if (wid < 16 && g_tw_wid_n[wid] > 0 && v242a_feat(&s_v242a_twsig, -1)) taskwait_event_signal(wid);   /* default auto (b943: +10 % fps at 4 CPUs) */
 }
-/* v96a [LANEPROF] lane-pool timing (spurs_policy.c prints it): [wid] = {wake ticks, wakes, join-wait ticks, joins} */
-extern volatile long long g_lp_pool[16][4];
+/* v96a [LANEPROF] lane-pool timing (spurs_policy.c prints it): [wid] = {wake ticks, wakes, join-wait ticks, joins} (64B/wid) */
+extern volatile long long g_lp_pool[16][8];
 extern int spu_laneprof_on(void);
+static inline int spurs_laneprof_on_cached(void)
+{
+    static int s_on = -1;
+    if (__builtin_expect(s_on < 0, 0)) s_on = spu_laneprof_on();
+    return s_on;
+}
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -2381,13 +2521,15 @@ static u32 v241a_hotx(void);
 static int spurs_pool_fastwake_on(void)
 {
     static int on = -1;
-    if (__builtin_expect(on < 0, 0)) {
+    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("SPURS_POOL_FASTWAKE");
-        on = (e && *e == '1') ? 1 : 0;
-        fprintf(stderr, "[spurs-kern] w32 SPURS_POOL_FASTWAKE %s (lock-free pool wake/join, pre-wake on taskwait/RCS, hot/explicit spin clamp fix)\n",
-                on ? "ON" : "off");
+        v = (e && *e == '1') ? 1 : 0;
+        if (__atomic_exchange_n(&on, v, __ATOMIC_RELEASE) < 0)
+            fprintf(stderr, "[spurs-kern] w32 SPURS_POOL_FASTWAKE %s (lock-free pool wake/join, pre-wake on taskwait/RCS, hot/explicit spin clamp fix)\n",
+                    v ? "ON" : "off");
     }
-    return on;
+    return v;
 }
 /* v96a SPURS_LANE_SPIN_US (default 200; 0 = off; also off in PS3_AB phase 1 = "worker A off").
  * A parallel pass hands lanes 1..n-1 to the pool workers through a condition variable and the
@@ -2403,7 +2545,8 @@ static int spurs_lane_spin_us_wid(u32 wid)
 {
     static int us = -2;
     static int explicit_env = 0;
-    if (us == -2) {
+    int uv = __atomic_load_n(&us, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(uv == -2, 0)) {
         const char* e = getenv("SPURS_LANE_SPIN_US");
         int v = e ? atoi(e) : 200;
         if (!e) {
@@ -2414,23 +2557,25 @@ static int spurs_lane_spin_us_wid(u32 wid)
 #endif
         }
         if (v < 0) v = 0; if (v > 5000) v = 5000;
-        explicit_env = (e && *e) ? 1 : 0;
-        fprintf(stderr, "[spurs-kern] v96a SPURS_LANE_SPIN_US=%d (lane pool spin-waits for the next pass / the join; 0 off; off in PS3_AB phase 1)\n", v);
-        us = v;
+        __atomic_store_n(&explicit_env, (e && *e) ? 1 : 0, __ATOMIC_RELAXED);
+        if (__atomic_exchange_n(&us, v, __ATOMIC_RELEASE) == -2)
+            fprintf(stderr, "[spurs-kern] v96a SPURS_LANE_SPIN_US=%d (lane pool spin-waits for the next pass / the join; 0 off; off in PS3_AB phase 1)\n", v);
+        uv = v;
     }
     if (v242a_lean_bit(0x08)) return 0;   /* v241A lean: no lane-pool spin (v242A: component 08) */
     {
         static int s_ab = -1;
-        if (s_ab < 0) { const char* e = getenv("SPURS_LANE_SPIN_AB"); s_ab = (e && *e == '1') ? 1 : 0; }   /* v97f: phase 1 now belongs to v97f */
-        if (s_ab && g_ab_mask == 1) return 0;
+        int ab = __atomic_load_n(&s_ab, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(ab < 0, 0)) { const char* e = getenv("SPURS_LANE_SPIN_AB"); ab = (e && *e == '1') ? 1 : 0; __atomic_store_n(&s_ab, ab, __ATOMIC_RELEASE); }   /* v97f: phase 1 now belongs to v97f */
+        if (ab && g_ab_mask == 1) return 0;
         if (g_abx & 0x08) {
             if (spurs_pool_fastwake_on() && v242a_ncpu_cached() >= 12) {
                 const int is_hot_or_tw = (wid < 16) && ((((spurs_hot_wids() | v241a_hotx()) >> wid) & 1) || g_tw_wid_n[wid] > 0);
-                if (explicit_env || is_hot_or_tw) return us;
+                if (explicit_env || is_hot_or_tw) return uv;
             }
-            return us < 50 ? us : 50;   /* v132 ABX 0x08 "less spinning": lane spin 200 -> 50 us */
+            return uv < 50 ? uv : 50;   /* v132 ABX 0x08 "less spinning": lane spin 200 -> 50 us */
         }
-        return us;
+        return uv;
     }
 }
 static inline void spurs_lane_pool_prewake(u32 wid)
@@ -2446,10 +2591,14 @@ static inline void spurs_lane_pool_prewake(u32 wid)
 /* Spin (PAUSE) until *p != v (ne=1) or *p >= v (ne=0), at most us microseconds. */
 static void spurs_lane_spin(volatile long* p, long v, int ne, int us)
 {
+    if (ne ? (__atomic_load_n(p, __ATOMIC_ACQUIRE) != v)
+           : (__atomic_load_n(p, __ATOMIC_ACQUIRE) >= v))
+        return;
     static LONGLONG s_f = 0;
-    if (__builtin_expect(!s_f, 0)) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_f = f.QuadPart; }
+    LONGLONG sf = __atomic_load_n(&s_f, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!sf, 0)) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); sf = f.QuadPart; __atomic_store_n(&s_f, sf, __ATOMIC_RELEASE); }
     LARGE_INTEGER q; QueryPerformanceCounter(&q);
-    const LONGLONG dl = q.QuadPart + (LONGLONG)us * s_f / 1000000;
+    const LONGLONG dl = q.QuadPart + (LONGLONG)us * sf / 1000000;
     const unsigned chk_mask = (us <= 16) ? 15u : 63u;
     if (ne) {
         for (unsigned k = 1; ; k++) {
@@ -2468,8 +2617,9 @@ static void spurs_lane_spin(volatile long* p, long v, int ne, int us)
 static int spurs_stats_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char* e = getenv("SPURS_PMTIME"); on = (e && *e == '0') ? 0 : 1; }
-    return on;
+    int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v < 0, 0)) { const char* e = getenv("SPURS_PMTIME"); v = (e && *e == '0') ? 0 : 1; __atomic_store_n(&on, v, __ATOMIC_RELEASE); }
+    return v;
 }
 /* v97f SPURS_LANE_CHAIN (default 1; 0 = off; off in PS3_AB phase 1): a lane whose policy-module run
  * found work runs the module AGAIN right away (same lane, same persistent context) instead of
@@ -2484,22 +2634,25 @@ static int spurs_stats_on(void)
 static int spurs_lane_chain_us(void)
 {
     static int us = -2;
-    if (us == -2) {
+    int uv = __atomic_load_n(&us, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(uv == -2, 0)) {
         const char* e = getenv("SPURS_LANE_CHAIN");
         const char* u = getenv("SPURS_LANE_CHAIN_US");
         int v = u ? atoi(u) : 2000;
         if (e && *e == '0') v = 0;
         if (v < 0) v = 0; if (v > 20000) v = 20000;
-        fprintf(stderr, "[spurs-kern] v97f SPURS_LANE_CHAIN %s (busy lanes re-run at once, <= %d us per pass; off in PS3_AB phase 1)\n", v ? "ON" : "off", v);
-        us = v;
+        if (__atomic_exchange_n(&us, v, __ATOMIC_RELEASE) == -2)
+            fprintf(stderr, "[spurs-kern] v97f SPURS_LANE_CHAIN %s (busy lanes re-run at once, <= %d us per pass; off in PS3_AB phase 1)\n", v ? "ON" : "off", v);
+        uv = v;
     }
-    return v97_ab_off() ? 0 : us;
+    return v97_ab_off() ? 0 : uv;
 }
 static int spurs_wkl_still_runs(u32 wid, u32 ea, uint64_t arg)
 {
     if (wid >= 16 || !s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea) return 0;
-    if (!(vm_read32(ea + SPURS_WKL_ENABLED) & (0x80000000u >> wid))) return 0;
-    if (*(vm_base + ea + SPURS_WKL_STATE1 + wid) != 2) return 0;
+    const u8* base = vm_base + ea;
+    if (!(base[SPURS_WKL_ENABLED + (wid >> 3)] & (u8)(0x80u >> (wid & 7)))) return 0;
+    if (base[SPURS_WKL_STATE1 + wid] != 2) return 0;
     return vm_read64(ea + SPURS_WKL_INFO1 + wid * SPURS_WKL_INFO_SZ + 8) == arg;
 }
 /* v147 ABX 0x800 "hot poll": the v132 hot-lane mode (idle lanes of a round stay in it until every lane
@@ -2515,18 +2668,20 @@ extern volatile long g_spurs_ppu_tw;
 static u32 spurs_hot_wids(void)
 {
     static int done = 0; static u32 m = 0;
-    if (!done) {
+    if (__builtin_expect(!__atomic_load_n(&done, __ATOMIC_ACQUIRE), 0)) {
         const char* e = getenv("SPURS_HOT_WIDS");
         if (!e) e = "2,6,9";
+        u32 tmp = 0;
         if (*e && *e != '-') { const char* q = e;
             while (*q) { while (*q == ',' || *q == ' ') q++; if (!*q) break;
-                int w = atoi(q); if (w >= 0 && w < 16) m |= 1u << w;
+                int w = atoi(q); if (w >= 0 && w < 16) tmp |= 1u << w;
                 while (*q && *q != ',') q++; } }
-        done = 1;
-        fprintf(stderr, "[spurs-kern] v147 hot poll (ABX 0x800): SPURS_HOT_WIDS mask 0x%04X, SPURS_HOT_POLL_US=%s\n", m,
-                getenv("SPURS_HOT_POLL_US") ? getenv("SPURS_HOT_POLL_US") : "40");
+        __atomic_store_n(&m, tmp, __ATOMIC_RELAXED);
+        if (!__atomic_exchange_n(&done, 1, __ATOMIC_RELEASE))
+            fprintf(stderr, "[spurs-kern] v147 hot poll (ABX 0x800): SPURS_HOT_WIDS mask 0x%04X, SPURS_HOT_POLL_US=%s\n", tmp,
+                    getenv("SPURS_HOT_POLL_US") ? getenv("SPURS_HOT_POLL_US") : "40");
     }
-    return m;
+    return __atomic_load_n(&m, __ATOMIC_RELAXED);
 }
 /* v241A V241A_HOTX_WIDS=<wid,...> (default empty = old): extra workloads that get the v147 hot-lane mode + spin poll
  * while the PPU waits on them (e.g. 1 = m_joblistMesh, 8), on top of SPURS_HOT_WIDS. V241A_HOTX_PHASE=0|1: only in that
@@ -2703,7 +2858,7 @@ static void bjc_report(void)
  * Callers must perform their SEQ_CST update (ch_epoch++ or hot_active--) before calling. */
 static inline void spurs_hot_wake(struct LanePool* lp)
 {
-    if (__atomic_load_n(&lp->hot_addr_waiters, __ATOMIC_SEQ_CST) > 0) {
+    if (spurs_pool_fastwake_on() && __atomic_load_n(&lp->hot_addr_waiters, __ATOMIC_SEQ_CST) > 0) {
         __atomic_add_fetch(&lp->hot_wake_seq, 1, __ATOMIC_SEQ_CST);
         WakeByAddressAll((PVOID)&lp->hot_wake_seq);
     }
@@ -2761,7 +2916,7 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
                 const LONGLONG p0 = q.QuadPart;
                 const LONGLONG pdl = p0 + (LONGLONG)spurs_hot_poll_us() * s_f / 1000000;
                 const LONGLONG yield_at = p0 + yield_span;
-                int leave = 0;
+                int leave = 0, q_fresh = 0;
                 for (unsigned sk = 1; ; sk++) {
                     if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) != e) break;                              /* a busy run finished: re-run now */
                     if (__atomic_load_n(&lp->hot_idle, __ATOMIC_ACQUIRE) >= __atomic_load_n(&lp->hot_active, __ATOMIC_ACQUIRE)) { leave = 1; break; }  /* every lane idle: round over */
@@ -2769,14 +2924,14 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
                     if ((sk & 63) == 0) {
                         QueryPerformanceCounter(&q);
                         if (q.QuadPart >= dl) { leave = 1; break; }
-                        if (q.QuadPart >= pdl) break;                         /* poll interval over: run the module again */
+                        if (q.QuadPart >= pdl) { q_fresh = 1; break; }        /* poll interval over: run the module again */
                         if (q.QuadPart >= yield_at && (sk & 1023) == 0) SwitchToThread();
                     }
                 }
                 InterlockedDecrement(&lp->hot_idle);
                 if (leave) break;   /* exit below decrements hot_active and wakes cv_hot waiters */
                 if (spurs_stats_on()) InterlockedIncrement(&lp->st_hot_rerun);
-                QueryPerformanceCounter(&q);
+                if (!q_fresh) QueryPerformanceCounter(&q);
                 if (q.QuadPart >= dl || !spurs_wkl_still_runs(wid, ea, arg)) break;
                 e = __atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE);
                 bjc_pm(fn, image_id, pm, sz, arg, wid, ea, lane);
@@ -3346,17 +3501,17 @@ static inline void spurs_lane_pool_kick(
     }
     *out_w = pw;
     __atomic_store_n(&lp->done, 0, __ATOMIC_RELAXED);
-    lp->kick_tsc = spu_laneprof_on() ? __rdtsc() : 0;
+    lp->kick_tsc = spurs_laneprof_on_cached() ? __rdtsc() : 0;
     const long next_gen = (long)((unsigned long)lp->gen + 1u);
     __atomic_store_n(&lp->gen, next_gen, __ATOMIC_SEQ_CST);
     if (need_lk) {
         if (__atomic_load_n(&lp->go_waiters, __ATOMIC_SEQ_CST) > 0)
             WakeAllConditionVariable(&lp->cv_go);
         ReleaseSRWLockExclusive(&lp->lk);
-        if (__atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) > 0)
+        if (spurs_pool_fastwake_on() && __atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) > 0)
             WakeByAddressAll((PVOID)&lp->gen);
     } else {
-        if (__atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) > 0)
+        if (spurs_pool_fastwake_on() && __atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) > 0)
             WakeByAddressAll((PVOID)&lp->gen);
         if (__atomic_load_n(&lp->go_waiters, __ATOMIC_SEQ_CST) > 0) {
             AcquireSRWLockExclusive(&lp->lk);
@@ -3500,7 +3655,7 @@ static unsigned spurs_run_lanes_parallel(u32 wid, u32 nl, spu_lifted_entry_fn fn
     }
     const u32 tgt = pw ? (u32)pw : lp->nworkers;   /* v242A V242A_WIDTH join target */
     if (pw) sum += v242a_kernel_extra(lp, pw, 0, fn, image_id, pm, sz, arg, wid, ea);
-    unsigned long long jw0 = spu_laneprof_on() ? __rdtsc() : 0;   /* v96a: kernel lane done -> all lanes done */
+    unsigned long long jw0 = spurs_laneprof_on_cached() ? __rdtsc() : 0;   /* v96a: kernel lane done -> all lanes done */
     sum += spurs_lane_pool_join(lp, tgt, wid, stats);
     if (stats) {
         lp->st_ms_q[0] += q1.QuadPart - q0.QuadPart;
@@ -3552,12 +3707,10 @@ extern volatile int g_ab_mask;
  * poll when nobody is parked. */
 #define SPURS_KICK_MAX 64
 static HANDLE s_kick_ev[SPURS_KICK_MAX];
-static volatile long s_kick_waiting[SPURS_KICK_MAX];
-static volatile long s_kick_n = 0, s_kick_parked = 0;
+static _Alignas(64) volatile uint64_t s_kick_parked_mask = 0;   /* bit slot = kernel thread parked */
+static _Alignas(64) volatile uint64_t s_kick_wid_mask[16];      /* bit slot = kernel thread owns wid */
+static volatile long s_kick_n = 0;
 static volatile long s_kick_woke = 0, s_kick_calls = 0;
-/* v221A: wids each registered kernel thread dispatched in its last pass that had any (written by that thread only,
- * and only when it changes); ps3_spurs_kick_wid wakes just the owners of one workload. */
-static volatile u32 s_kick_own[SPURS_KICK_MAX];
 static volatile long s_kt_calls, s_kt_woke, s_kt_fallback, s_rcs_n[16], s_rcs_woke;
 static int spurs_kick_on(void)
 {
@@ -3618,12 +3771,16 @@ static int spurs_taskwait_mode(void)   /* 0 off, 1 owner kernel only, 2 every ke
  * workload's queue line (128 bytes at its workload data EA) changed since its last busy run (weak:
  * BatchJobList w2's line changes ~50x/s while it has nothing runnable). SPURS_STALL_GAP_MS (default 100; 0 off): log "[STALL] late pickup"
  * when published work waited that long before any lane found it. */
-static unsigned char s_stl_line[MAX_SPURS_INST][16][128];
-static u32 s_stl_ea[MAX_SPURS_INST][16];
-static long long s_stl_pend_us[MAX_SPURS_INST][16];   /* first outside change of the line not yet followed by a busy run */
-static long s_stl_chg[MAX_SPURS_INST][16];            /* outside changes since the last busy run */
-static long long s_stl_last_us[MAX_SPURS_INST][16];   /* v103B: time of the LATEST outside change */
-static long long s_stl_busy_us[MAX_SPURS_INST][16];   /* v103B: time of the last busy run */
+/* Cache-line isolated per (inst, wid) queue-line stall tracker (zero cross-wid false sharing). */
+typedef struct {
+    _Alignas(64) unsigned char line[128];
+    u32 ea;
+    long long pend_us;   /* first outside change of the line not yet followed by a busy run */
+    long chg;            /* outside changes since the last busy run */
+    long long last_us;   /* v103B: time of the LATEST outside change */
+    long long busy_us;   /* v103B: time of the last busy run */
+} SpursStallLine;
+static SpursStallLine s_stl[MAX_SPURS_INST][16];
 static long long tw_now_us(void);
 static double stl_t(void)   /* v97b2: seconds since the first [STALL] query (~boot) */
 {
@@ -3657,29 +3814,32 @@ static int spurs_stall_mode(void)
 static void spurs_stall_pre(int sl, u32 wid, u32 line_ea)
 {
     if (sl < 0 || sl >= MAX_SPURS_INST || wid >= 16 || !line_ea) return;
-    static int s_ii = 0; if (!s_ii) { s_ii = 1; (void)stl_t(); }
+    static int s_ii = 0; if (__builtin_expect(!s_ii, 0)) { s_ii = 1; (void)stl_t(); }
+    SpursStallLine* st = &s_stl[sl][wid];
     const unsigned char* p = (const unsigned char*)vm_base + line_ea;
-    if (s_stl_ea[sl][wid] != line_ea) {          /* new list: the PM context is reset anyway */
-        s_stl_ea[sl][wid] = line_ea; memcpy(s_stl_line[sl][wid], p, 128);
-        s_stl_pend_us[sl][wid] = 0; s_stl_chg[sl][wid] = 0;
+    if (__builtin_expect(st->ea != line_ea, 0)) {          /* new list: the PM context is reset anyway */
+        st->ea = line_ea; memcpy(st->line, p, 128);
+        st->pend_us = 0; st->chg = 0;
         return;
     }
-    if (memcmp(p, s_stl_line[sl][wid], 128) != 0) {
+    if (memcmp(p, st->line, 128) != 0) {
         const long long n = tw_now_us();
-        if (!s_stl_pend_us[sl][wid]) s_stl_pend_us[sl][wid] = n;
-        s_stl_last_us[sl][wid] = n;
-        s_stl_chg[sl][wid]++;
-        memcpy(s_stl_line[sl][wid], p, 128);   /* v103B: count changes, not runs that saw the same changed line */
+        if (!st->pend_us) st->pend_us = n;
+        st->last_us = n;
+        st->chg++;
+        memcpy(st->line, p, 128);   /* v103B: count changes, not runs that saw the same changed line */
     }
 }
 /* After the run (all lanes joined): late-pickup log, then snapshot what the run itself left. */
 static void spurs_stall_post(int sl, u32 wid, int busy)
 {
-    if (sl < 0 || sl >= MAX_SPURS_INST || wid >= 16 || !s_stl_ea[sl][wid]) return;
+    if (sl < 0 || sl >= MAX_SPURS_INST || wid >= 16) return;
+    SpursStallLine* st = &s_stl[sl][wid];
+    if (!st->ea) return;
     if (busy) {
         static int s_gap = -1; static long s_late_n = 0;
-        if (s_gap < 0) { const char* e = getenv("SPURS_STALL_GAP_MS"); s_gap = e ? atoi(e) : 100; }
-        long long p0 = s_stl_pend_us[sl][wid];
+        if (__builtin_expect(s_gap < 0, 0)) { const char* e = getenv("SPURS_STALL_GAP_MS"); s_gap = e ? atoi(e) : 100; }
+        long long p0 = st->pend_us;
         if (s_gap > 0 && p0) {
             const long long now = tw_now_us(), d = now - p0;
             if (d > (long long)s_gap * 1000) {
@@ -3688,19 +3848,19 @@ static void spurs_stall_post(int sl, u32 wid, int busy)
                  * changes all the time (BatchJobList w2: ~50x/s with nothing runnable) "waits" from its first
                  * change; if the last change was a few ms before the pickup, the work was picked up at once and
                  * nothing was missed. "last change >= the gap" = a published change that no lane acted on. */
-                const long long dl = s_stl_last_us[sl][wid] ? now - s_stl_last_us[sl][wid] : -1;
+                const long long dl = st->last_us ? now - st->last_us : -1;
                 const int real = dl >= (long long)s_gap * 1000;
                 if (s_late_n <= 200 || (s_late_n % 100) == 0 || real)
                     fprintf(stderr, "[STALL] t=%.1fs late pickup: inst %d wid %u found work %.0f ms after its queue line changed (%ld outside changes, last change %.1f ms before the pickup -> %s, PPU wait open %s, #%ld)\n",
-                            stl_t(), sl, wid, d / 1000.0, s_stl_chg[sl][wid], dl / 1000.0,
+                            stl_t(), sl, wid, d / 1000.0, st->chg, dl / 1000.0,
                             real ? "MISSED: the queue line was unchanged that long before a lane saw work" : "picked up right after the latest change, nothing missed",
                             g_spurs_tw_open_us ? "yes" : "no", s_late_n);
             }
         }
-        s_stl_pend_us[sl][wid] = 0; s_stl_chg[sl][wid] = 0;
-        s_stl_busy_us[sl][wid] = tw_now_us();
+        st->pend_us = 0; st->chg = 0;
+        st->busy_us = tw_now_us();
     }
-    memcpy(s_stl_line[sl][wid], (const unsigned char*)vm_base + s_stl_ea[sl][wid], 128);
+    memcpy(st->line, (const unsigned char*)vm_base + st->ea, 128);
 }
 /* v103B [FREEZE-SPURS]: the F8 dump (sys_ppu_thread.c fz_dump) also prints every SPURS workload: lifecycle
  * state, enabled bit, data EA, runs/busy since Add, ms since its last run / busy run, run flag (quantum in
@@ -3720,16 +3880,18 @@ static void spurs_freeze_dump(const char* why)
             if (!s_workloads[w].in_use || s_workloads[w].spurs_ea != ea) continue;
             const u64 dd = s_workloads[w].data;
             const u32 data = (u32)(dd >> 32) ? (u32)(dd >> 32) : (u32)dd;
+            const WklLifeStats* ls = &s_wkl_life[w];
+            const SpursStallLine* st = &s_stl[sl][w];
             fprintf(stderr, "[FREEZE-SPURS] inst %d \"%s\" w%u: state %u enabled %u data 0x%08X gen %ld | %ld runs / %ld busy since Add, "
                             "last run %.1f ms ago, last busy run %.1f ms ago | run flag %ld | ready %u curcont %u | queue line: %ld outside changes "
                             "pending (first %.1f ms ago, last %.1f ms ago)\n",
-                    sl, s_inst[sl].prefix, w, *(vm_base + ea + SPURS_WKL_STATE1 + w), (en >> (31 - w)) & 1, data, s_wkl_gen[w],
-                    s_wkl_runs[w], s_wkl_busy_runs[w],
-                    s_wkl_last_run_us[w] ? (now - s_wkl_last_run_us[w]) / 1000.0 : -1.0,
-                    s_wkl_last_busy_us[w] ? (now - s_wkl_last_busy_us[w]) / 1000.0 : -1.0,
-                    (long)s_wkl_run_flag[w], *(vm_base + ea + SPURS_WKL_READY1 + w), *(vm_base + ea + SPURS_WKL_CURCONT + w),
-                    s_stl_chg[sl][w], s_stl_pend_us[sl][w] ? (now - s_stl_pend_us[sl][w]) / 1000.0 : -1.0,
-                    s_stl_last_us[sl][w] ? (now - s_stl_last_us[sl][w]) / 1000.0 : -1.0);
+                    sl, s_inst[sl].prefix, w, *(vm_base + ea + SPURS_WKL_STATE1 + w), (en >> (31 - w)) & 1, data, ls->gen,
+                    ls->runs, ls->busy_runs,
+                    ls->last_run_us ? (now - ls->last_run_us) / 1000.0 : -1.0,
+                    ls->last_busy_us ? (now - ls->last_busy_us) / 1000.0 : -1.0,
+                    (long)s_wkl_run_flag[w].flag, *(vm_base + ea + SPURS_WKL_READY1 + w), *(vm_base + ea + SPURS_WKL_CURCONT + w),
+                    st->chg, st->pend_us ? (now - st->pend_us) / 1000.0 : -1.0,
+                    st->last_us ? (now - st->last_us) / 1000.0 : -1.0);
             wkl_dump_line("f8", w, data);
             char b[1024]; b[0] = 0;
             spurs_pm_lane_brief(w, b, (int)sizeof b);
@@ -3782,18 +3944,22 @@ static int tw_wid_of_obj(u32 obj)
 {
     if (!obj || obj >= 0xF0000000u) return 16;
     const u32 base = vm_read32(obj);
-    static volatile u32 s_last_base = 0; static volatile int s_last_wid = 16;
-    if (base && base == s_last_base) {   /* re-validate the cached hit (workloads get re-added) */
-        const int w = s_last_wid;
-        if (w < 16 && s_workloads[w].in_use) {
+    static SPU_PM_TLS u32 t_last_base = 0;
+    static SPU_PM_TLS int t_last_wid = 16;
+    if (base && base == t_last_base) {   /* re-validate the thread-local cached hit (workloads get re-added) */
+        const int w = t_last_wid;
+        if (w < 16 && s_workloads[w].in_use && s_workloads[w].spurs_ea) {
             const u64 a = vm_read64(s_workloads[w].spurs_ea + SPURS_WKL_INFO1 + (u32)w * SPURS_WKL_INFO_SZ + 8);
             if ((u32)a == base || (u32)(a >> 32) == base) return w;
         }
     }
-    for (int w = 0; w < 16; w++) {
-        if (!s_workloads[w].in_use) continue;
+    uint32_t mask = __atomic_load_n(&s_wkl_in_use_mask, __ATOMIC_ACQUIRE) & 0xFFFFu;
+    while (mask) {
+        unsigned w = spurs_ctz32(mask);
+        mask &= mask - 1;
+        if (!s_workloads[w].in_use || !s_workloads[w].spurs_ea) continue;
         const u64 a = vm_read64(s_workloads[w].spurs_ea + SPURS_WKL_INFO1 + (u32)w * SPURS_WKL_INFO_SZ + 8);
-        if ((u32)a == base || (u32)(a >> 32) == base) { s_last_wid = w; s_last_base = base; return w; }
+        if ((u32)a == base || (u32)(a >> 32) == base) { t_last_wid = (int)w; t_last_base = base; return (int)w; }
     }
     return 16;
 }
@@ -3847,9 +4013,14 @@ static FtlEv s_ftl[FTL_N];
 static volatile long s_ftl_head;
 static uint32_t ftl_line(void)
 {
-    if (g_ftl_line == 0xFFFFFFFFu) { const char* e = getenv("FTL_LINE"); g_ftl_line = e ? ((uint32_t)strtoul(e, 0, 16) & ~127u) : 0;
-        if (g_ftl_line) fprintf(stderr, "[FTL] v115 request timeline on flag line 0x%08X (F8 -> ftl_N.txt)\n", g_ftl_line); }
-    return g_ftl_line;
+    uint32_t v = __atomic_load_n(&g_ftl_line, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v == 0xFFFFFFFFu, 0)) {
+        const char* e = getenv("FTL_LINE");
+        v = e ? ((uint32_t)strtoul(e, 0, 16) & ~127u) : 0;
+        if (__atomic_exchange_n(&g_ftl_line, v, __ATOMIC_RELEASE) == 0xFFFFFFFFu && v)
+            fprintf(stderr, "[FTL] v115 request timeline on flag line 0x%08X (F8 -> ftl_N.txt)\n", v);
+    }
+    return v;
 }
 void ps3_ftl(int type, uint32_t a, uint32_t b)
 {
@@ -4105,6 +4276,7 @@ static void w16p_begin(int wid)
 }
 static inline void w16p_end(void) { if (s_w16p_mode > 0 && g_active_ctx && g_active_ctx->thread_id == 1) s_w16p_open = 0; }
 #else
+enum { s_w16p_mode = 0 };
 static inline void w16p_begin(int wid) { (void)wid; }
 static inline void w16p_end(void) {}
 #endif
@@ -4115,7 +4287,7 @@ void ps3_taskwait_begin_obj(u32 obj)
     t_tw_t0 = tw_now_us();
     g_spurs_tw_open_us = t_tw_t0;
     t_tw_marked = 0; t_tw_k = 0; t_tw_adapt_scans = t_tw_adapt_pauses = 0;
-    t_tw_wid = spu_laneprof_on() ? tw_wid_of_obj(obj) : -1;   /* v97f [TWCUR] */
+    t_tw_wid = spurs_laneprof_on_cached() ? tw_wid_of_obj(obj) : -1;   /* v97f [TWCUR] */
     if (s_w16p_mode != 0) w16p_begin(t_tw_wid >= 0 ? t_tw_wid : tw_wid_of_obj(obj));   /* v241A W16PROF */
     if (t_tw_wid >= 0) {   /* v241A [TWSPLIT] */
         if (!s_tws_lim) { LARGE_INTEGER f, q0, q1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&q0);
@@ -4164,9 +4336,9 @@ void ps3_taskwait_spin(void)
      * list. The hook returns to guest code after every wake and rechecks the
      * real predicate, so a spurious wake changes no guest-visible result. */
     if (k > 64 && t_tw_event_wid >= 0) {
-        const LONG before = s_tw_event_gen[t_tw_event_wid];
+        LONG before = __atomic_load_n(&s_tw_event_gen[t_tw_event_wid].gen, __ATOMIC_ACQUIRE);
         InterlockedIncrement(&s_tw_event_waits);
-        if (WaitOnAddress((volatile VOID*)&s_tw_event_gen[t_tw_event_wid], &before,
+        if (WaitOnAddress((volatile VOID*)&s_tw_event_gen[t_tw_event_wid].gen, &before,
                           sizeof(before), 1))
             InterlockedIncrement(&s_tw_event_wakes);
         else
@@ -4287,16 +4459,21 @@ void ps3_taskwait_end(void)
 }
 void ps3_spurs_kick(void)
 {
-    if (s_kick_parked <= 0) return;
-    long n = s_kick_n; if (n > SPURS_KICK_MAX) n = SPURS_KICK_MAX;
+    uint64_t parked = __atomic_load_n(&s_kick_parked_mask, __ATOMIC_ACQUIRE);
+    if (!parked) return;
+    uint64_t claimed = __atomic_fetch_and(&s_kick_parked_mask, ~parked, __ATOMIC_SEQ_CST) & parked;
+    if (!claimed) return;
     long woke = 0;
-    for (long i = 0; i < n; i++)
-        if (s_kick_waiting[i] && InterlockedExchange(&s_kick_waiting[i], 0)) {
+    while (claimed) {
+        unsigned i = spurs_ctz64(claimed);
+        claimed &= claimed - 1;
 #ifdef _WIN32
-            SetEvent(s_kick_ev[i]);
+        SetEvent(s_kick_ev[i]);
+#else
+        (void)i;
 #endif
-            woke++;
-        }
+        woke++;
+    }
     if (woke) { InterlockedExchangeAdd(&s_kick_woke, woke); InterlockedIncrement(&s_kick_calls); }
 }
 /* v221A V221A_KICK: wake only the parked kernel thread(s) owning workload w; nobody known to own it (not dispatched
@@ -4304,21 +4481,26 @@ void ps3_spurs_kick(void)
 static long ps3_spurs_kick_wid(int w)
 {
     if (w >= 0 && w < 16) spurs_lane_pool_prewake((u32)w);   /* Wave 32: overlap worker wake with kernel wake */
-    if (s_kick_parked <= 0) return 0;
+    uint64_t parked = __atomic_load_n(&s_kick_parked_mask, __ATOMIC_ACQUIRE);
+    if (!parked) return 0;
     if (w < 0 || w >= 16) { ps3_spurs_kick(); return 0; }
-    long n = s_kick_n; if (n > SPURS_KICK_MAX) n = SPURS_KICK_MAX;
-    long woke = 0; int found = 0;
-    for (long i = 0; i < n; i++) {
-        if (!((s_kick_own[i] >> w) & 1u)) continue;
-        found = 1;
-        if (s_kick_waiting[i] && InterlockedExchange(&s_kick_waiting[i], 0)) {
+    uint64_t owners = __atomic_load_n(&s_kick_wid_mask[w], __ATOMIC_ACQUIRE);
+    if (!owners) { InterlockedIncrement(&s_kt_fallback); ps3_spurs_kick(); return 0; }
+    long woke = 0;
+    uint64_t target = parked & owners;
+    if (target) {
+        uint64_t claimed = __atomic_fetch_and(&s_kick_parked_mask, ~target, __ATOMIC_SEQ_CST) & target;
+        while (claimed) {
+            unsigned i = spurs_ctz64(claimed);
+            claimed &= claimed - 1;
 #ifdef _WIN32
             SetEvent(s_kick_ev[i]);
+#else
+            (void)i;
 #endif
             woke++;
         }
     }
-    if (!found) { InterlockedIncrement(&s_kt_fallback); ps3_spurs_kick(); return 0; }
     InterlockedIncrement(&s_kt_calls);
     if (woke) InterlockedExchangeAdd(&s_kt_woke, woke);
     return woke;
@@ -4381,7 +4563,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
     }
 #endif
     u32 k_pass_no = 0;          /* per-thread pass counter (idle cadence) */
-    u32 k_owned = 0, k_owned_new = 0;   /* v132: wids this kernel thread dispatched last pass (ABX 0x04) */
+    u32 k_owned = 0, k_owned_new = 0, k_owned_pub = 0;   /* v132: wids this kernel thread dispatched last pass */
     int k_busy_pass = 0;        /* last pass ran a module that found work */
     static volatile long s_pm_off = -1;
     if (s_pm_off < 0) s_pm_off = getenv("PS3_NO_SPURS_PM") ? 1 : 0;
@@ -4417,9 +4599,21 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
     { const char* e = getenv("PS3_SPURS_PCORE"); if ((int)(si - s_inst) == 0 && k_part == 0 && e && *e && *e != '0') k_w0_pin = 1; }
 #endif
     for (;;) {
-        /* v221A: publish the wids the pass that just ended dispatched (ps3_spurs_kick_wid's owner map) */
-        if (kick_slot >= 0 && k_owned_new && s_kick_own[kick_slot] != k_owned_new)
-            s_kick_own[kick_slot] = k_owned_new;
+        /* v221A: publish the wids the pass that just ended dispatched (ps3_spurs_kick_wid's atomic owner bitmask) */
+        if (__builtin_expect(kick_slot >= 0 && k_owned_new && k_owned_pub != k_owned_new, 0)) {
+            const uint64_t sbit = 1ull << (unsigned)kick_slot;
+            u32 added = k_owned_new & ~k_owned_pub;
+            u32 removed = k_owned_pub & ~k_owned_new;
+            while (added) {
+                unsigned w = spurs_ctz32(added); added &= added - 1;
+                __atomic_fetch_or(&s_kick_wid_mask[w], sbit, __ATOMIC_RELEASE);
+            }
+            while (removed) {
+                unsigned w = spurs_ctz32(removed); removed &= removed - 1;
+                __atomic_fetch_and(&s_kick_wid_mask[w], ~sbit, __ATOMIC_RELEASE);
+            }
+            k_owned_pub = k_owned_new;
+        }
 #ifdef _WIN32
         if (k_w0_pin >= 0) { const int want = !(g_abx & 0x40);
             if (want != k_w0_pin) { extern void ps3_thread_pcore_set(const char*, int, int);
@@ -4450,8 +4644,9 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
             /* v60b telemetry: share of wall time this kernel thread spent in passes that
              * found work vs passes that found nothing (spin). PS3_TELEM=0 off. */
             static SPU_PM_TLS LONGLONG t_pass0 = 0, t_win0 = 0, t_busy = 0, t_idle = 0;
-            { static int s_tm = -1; if (s_tm < 0) { const char* e = getenv("PS3_TELEM"); s_tm = (e && *e == '0') ? 0 : 1; }
-              if (s_tm) {
+            static int s_tm = -1;
+            if (__builtin_expect(s_tm < 0, 0)) { const char* e = getenv("PS3_TELEM"); s_tm = (e && *e == '0') ? 0 : 1; }
+            if (s_tm) {
                 if (t_pass0) { if (k_busy_pass) t_busy += now.QuadPart - t_pass0; else t_idle += now.QuadPart - t_pass0; }
                 if (!t_win0) t_win0 = now.QuadPart;
                 if (now.QuadPart - t_win0 >= s_freq * 10) {
@@ -4461,7 +4656,6 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                             100.0 * (w - t_busy - t_idle) / w);
                     t_win0 = now.QuadPart; t_busy = t_idle = 0;
                 }
-              }
             }
             if (kick_slot == 0) {   /* v82: one [SPURS-KICK] line per 10 s */
                 static LONGLONG t_kr = 0;
@@ -4478,8 +4672,12 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 int m = spurs_taskwait_mode();
                 tw_spin = m == 2 || (m == 1 && (int)(si - s_inst) == 0 && k_part == 0);
             }
-            if (!k_busy_pass && !tw_spin && (g_abx & 0x04) && !v242a_feat(&s_v242a_noboost, v242a_ncpu_cached() >= 12 ? 0 : -1))   /* v132: no nap while the PPU waits on one of OUR workloads (v242A V242A_NOBOOST: nap) */
-                for (u32 w = 0; w < 16; w++) if (((k_owned >> w) & 1) && g_tw_wid_n[w] > 0) { tw_spin = 1; break; }
+            if (!k_busy_pass && !tw_spin && k_owned && (g_abx & 0x04) && !v242a_feat(&s_v242a_noboost, v242a_ncpu_cached() >= 12 ? 0 : -1)) {   /* v132: no nap while the PPU waits on one of OUR workloads (v242A V242A_NOBOOST: nap) */
+                for (u32 rem = k_owned; rem; ) {
+                    unsigned w = spurs_ctz32(rem); rem &= rem - 1;
+                    if (g_tw_wid_n[w] > 0) { tw_spin = 1; break; }
+                }
+            }
             const int k_hot = ((int)(si - s_inst) == 1 && k_part == 0 && spurs_inst1_hot());   /* v140 */
             /* v182 SPURS_INST1_NAP (default 0; 1 = v140 behaviour): the hot audio kernel never naps. perf182 heavy-action
              * windows (w3 busy 94-96 %, 120-230 late audio holes per 5 s) still had 5 % of its samples in the timed
@@ -4535,11 +4733,11 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                 if (now.QuadPart - t_last_busy < spin_t) SwitchToThread();
 #ifdef _WIN32
                 else if (kick_slot >= 0 && wait_us > 0) {
-                    /* v82: timed wait that a guest completion poll can cut short */
+                    /* v82: timed wait that a guest completion poll can cut short (single atomic bitmask) */
                     static SPU_PM_TLS HANDLE t_tm2 = NULL; static SPU_PM_TLS int t_tm2_tried = 0;
                     if (!t_tm2_tried) { t_tm2_tried = 1; t_tm2 = CreateWaitableTimerExW(NULL, NULL, 0x00000002, 0x1F0003); }
-                    InterlockedExchange(&s_kick_waiting[kick_slot], 1);
-                    InterlockedIncrement(&s_kick_parked);
+                    const uint64_t kbit = 1ull << (unsigned)kick_slot;
+                    __atomic_fetch_or(&s_kick_parked_mask, kbit, __ATOMIC_SEQ_CST);
                     DWORD r;
                     if (t_tm2) {
                         LARGE_INTEGER due; due.QuadPart = -(wait_us * 10);
@@ -4549,12 +4747,16 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     } else {
                         r = WaitForSingleObject(s_kick_ev[kick_slot], (DWORD)((wait_us + 999) / 1000));
                     }
-                    InterlockedDecrement(&s_kick_parked);
                     /* kicked (WAIT_OBJECT_0): run ONE pass now; only a pass that finds work restarts the
-                     * spin window, so a long PPU poll does not turn the parked threads into spinners */
-                    if (r != WAIT_OBJECT_0 && InterlockedExchange(&s_kick_waiting[kick_slot], 0) == 0) {
-                        /* a kicker claimed the slot after the timer fired: drain its SetEvent */
-                        WaitForSingleObject(s_kick_ev[kick_slot], 0);
+                     * spin window, so a long PPU poll does not turn the parked threads into spinners. */
+                    if (r != WAIT_OBJECT_0) {
+                        if (!(__atomic_fetch_and(&s_kick_parked_mask, ~kbit, __ATOMIC_SEQ_CST) & kbit)) {
+                            /* a kicker claimed the slot after the timer fired: drain its SetEvent */
+                            WaitForSingleObject(s_kick_ev[kick_slot], 0);
+                        }
+                    } else if (__builtin_expect((__atomic_load_n(&s_kick_parked_mask, __ATOMIC_RELAXED) & kbit) != 0, 0)) {
+                        /* Stale SetEvent from a previous timeout race completed before our bit was cleared */
+                        __atomic_fetch_and(&s_kick_parked_mask, ~kbit, __ATOMIC_SEQ_CST);
                     }
                 }
 #endif
@@ -4570,7 +4772,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
 #endif
                 }
             }
-            { LARGE_INTEGER tp; QueryPerformanceCounter(&tp); t_pass0 = tp.QuadPart; }
+            if (s_tm) { LARGE_INTEGER tp; QueryPerformanceCounter(&tp); t_pass0 = tp.QuadPart; }
         }
         k_busy_pass = 0;
         k_owned = k_owned_new; k_owned_new = 0;   /* v132 */
@@ -4604,26 +4806,35 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
         /* Kick visibility (can't-miss): log ANY nonzero readyCount/signal state
          * even for wids the dispatch filter below would skip — the game pokes
          * these bytes with inlined atomics and this is our only tap. */
-        {
+        if (k_part == 0) {
             static int _seen[MAX_SPURS_INST][16];
+            static uint16_t s_seen_done[MAX_SPURS_INST];
             int slot = (int)(si - s_inst);
-            u32 sig = vm_read32(ea + SPURS_WKL_SIGNAL1) >> 16;
-            for (u32 w = 0; w < 16; w++) {
-                u8 rc = *(vm_base + ea + SPURS_WKL_READY1 + w);
-                if (k_part == 0 && (rc || (sig & (0x8000u >> w))) && _seen[slot][w] < 4) {
-                    _seen[slot][w]++;
-                    fprintf(stderr, "[spurs-kern] \"%s\" POKE wid=%u ready=%u sig=%u enabled=%d state=%u\n",
-                            si->prefix, w, rc, (sig >> (15 - w)) & 1,
-                            (enabled >> (31 - w)) & 1,
-                            *(vm_base + ea + SPURS_WKL_STATE1 + w));
+            if (__builtin_expect(s_seen_done[slot] != 0xFFFFu, 0)) {
+                const u8* ib = vm_base + ea;
+                u32 sig = ((u32)ib[SPURS_WKL_SIGNAL1] << 8) | ib[SPURS_WKL_SIGNAL1 + 1];
+                for (u32 w = 0; w < 16; w++) {
+                    if (_seen[slot][w] >= 4) { s_seen_done[slot] |= (uint16_t)(1u << w); continue; }
+                    u8 rc = ib[SPURS_WKL_READY1 + w];
+                    if (rc || (sig & (0x8000u >> w))) {
+                        if (++_seen[slot][w] >= 4) s_seen_done[slot] |= (uint16_t)(1u << w);
+                        fprintf(stderr, "[spurs-kern] \"%s\" POKE wid=%u ready=%u sig=%u enabled=%d state=%u\n",
+                                si->prefix, w, rc, (sig >> (15 - w)) & 1,
+                                (enabled >> (31 - w)) & 1,
+                                ib[SPURS_WKL_STATE1 + w]);
+                    }
                 }
             }
         }
         if (!enabled) continue;
 
-        for (u32 wid = 0; wid < 16; wid++) {
-            if (!(enabled & (0x80000000u >> wid))) continue;
-            if (*(vm_base + ea + SPURS_WKL_STATE1 + wid) != 2) continue;
+        /* Snapshot wklSignal1 BE u16 once per pass; iterate only set bits in wklEnabled (bits 31..16). */
+        const u8* inst_base = vm_base + ea;
+        const u16 pass_sig = (u16)(((u16)inst_base[SPURS_WKL_SIGNAL1] << 8) | inst_base[SPURS_WKL_SIGNAL1 + 1]);
+        for (u32 rem = enabled & 0xFFFF0000u; rem; ) {
+            u32 wid = spurs_clz32(rem);
+            rem &= ~(0x80000000u >> wid);
+            if (inst_base[SPURS_WKL_STATE1 + wid] != 2) continue;
             if (!s_workloads[wid].in_use || s_workloads[wid].spurs_ea != ea) continue;
             if (spurs_wkl_part(wid, k_nparts, si->solo) != k_part) continue;   /* SPURS_WKL_THREADS partition (v29: + SOLO/MAP) */
             k_owned_new |= 1u << wid;   /* v132 */
@@ -4646,12 +4857,15 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * readyCount/wklSignal are still honoured when a title DOES use them:
              * consume one unit so a kick-driven title paces the same as before. */
             volatile u8* rdy = vm_base + ea + SPURS_WKL_READY1 + wid;
-            u32 sig = vm_read32(ea + SPURS_WKL_SIGNAL1) >> 16;    /* be u16 @0x70 */
-            int kicked = (*rdy != 0) || ((sig & (0x8000u >> wid)) != 0);
-            if (*rdy) (*rdy)--;
-            if (sig & (0x8000u >> wid))
-                vm_write32(ea + SPURS_WKL_SIGNAL1,
-                           (vm_read32(ea + SPURS_WKL_SIGNAL1) & ~((0x8000u >> wid) << 16)));
+            const u8 rdy_val = *rdy;
+            const int sig_set = (pass_sig & (0x8000u >> wid)) != 0;
+            int kicked = (rdy_val != 0) || sig_set;
+            if (rdy_val) {
+                /* Safe decrement: avoids 0->255 wrap if cellSpursReadyCountStore(0) races us. */
+                u8 exp = rdy_val;
+                while (exp && !__atomic_compare_exchange_n(rdy, &exp, (u8)(exp - 1u), 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            }
+            if (sig_set) wkl_clear_signal(ea, wid);   /* atomic byte clear: no lost bit vs peer kernel threads */
 
             WklPm* r = spurs_resolve_pm(wid);
             if (!r) continue;
@@ -4664,7 +4878,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * ... up to 16th pass; an explicit kick (readyCount/signal) resets
              * it to every pass, so kick-driven latency is unchanged. */
             {
-                static u8 s_idle[CELL_SPURS_MAX_WORKLOAD];      /* idle streak (log2 cadence) */
+                static SPU_PM_TLS u8 s_idle[CELL_SPURS_MAX_WORKLOAD];      /* thread-local idle streak (no cross-thread false sharing) */
                 if (kicked) s_idle[wid] = 0;
                 /* SPURS_IDLE_SHIFT (2026-10-04, default 1 = an idle workload is still
                  * checked every 2nd pass; was 4 = every 16th). New per-frame CTaskMgr work
@@ -4774,7 +4988,7 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                      * with w9; w0's idle sweeps were ~25% of its own thread. */
                     static int s_irot = -1;
                     if (s_irot < 0) { const char* e = getenv("SPURS_IDLE_ROTATE"); s_irot = (e && *e == '0') ? 0 : 1; }
-                    static u8 s_rot[CELL_SPURS_MAX_WORKLOAD];
+                    static SPU_PM_TLS u8 s_rot[CELL_SPURS_MAX_WORKLOAD];
                     /* v132 ABX 0x04: full sweeps only for the workload the PPU actually waits on (or all when unattributed) */
                     const int tw_full = (g_abx & 0x04) ? (g_tw_wid_n[wid] > 0 || g_tw_wid_n[16] > 0) : (g_spurs_ppu_tw > 0);
                     if (s_irot && nl > 1 && !kicked && s_idle[wid] >= 2 && !tw_full) {   /* v92: full sweeps while the PPU waits */
@@ -4824,31 +5038,38 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
              * kernel thread (one thread at ~92% while the rest idle). */
             {
                 if (spurs_stats_on()) {
-                    static LONGLONG s_tsum[MAX_SPURS_INST][16], s_tmax[MAX_SPURS_INST][16];
-                    static unsigned s_runs[MAX_SPURS_INST][16], s_busy[MAX_SPURS_INST][16];
-                    static unsigned long long s_spin[MAX_SPURS_INST][16];   /* v30c */
+                    typedef struct {
+                        _Alignas(64) LONGLONG tsum, tmax;
+                        unsigned runs, busy;
+                        unsigned long long spin;
+                    } PmTimeSlot;
+                    static PmTimeSlot s_pmt[MAX_SPURS_INST][16];
                     static LONGLONG s_freq2 = 0, s_last_rep[MAX_SPURS_INST];   /* v29: per instance (shared one starved inst 0's report: its sums spanned ~12 windows) */
                     LARGE_INTEGER t1; QueryPerformanceCounter(&t1);
-                    if (!s_freq2) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_freq2 = f.QuadPart; }
+                    if (__builtin_expect(!s_freq2, 0)) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_freq2 = f.QuadPart; }
                     int sl = (int)(si - s_inst);
                     if (!s_last_rep[sl]) s_last_rep[sl] = t1.QuadPart;
                     LONGLONG d = t1.QuadPart - _pmt0.QuadPart;
-                    s_tsum[sl][wid] += d; s_runs[sl][wid]++;
-                    if (d > s_tmax[sl][wid]) s_tmax[sl][wid] = d;
-                    if (g_spurs_pm_polls) s_busy[sl][wid]++;
+                    PmTimeSlot* pmts = &s_pmt[sl][wid];
+                    pmts->tsum += d; pmts->runs++;
+                    if (d > pmts->tmax) pmts->tmax = d;
+                    if (g_spurs_pm_polls) pmts->busy++;
                     if (sl < 2) { g_fr_runs[sl][wid]++; if (g_spurs_pm_polls) g_fr_busy_us[sl][wid] += d * 1000000 / s_freq2; }   /* v113 */
-                    s_spin[sl][wid] += g_spu_spin_polls - _spin0;
+                    pmts->spin += g_spu_spin_polls - _spin0;
                     if (k_part == 0 && t1.QuadPart - s_last_rep[sl] > 10 * s_freq2) {
                         double win = (double)(t1.QuadPart - s_last_rep[sl]) / (double)s_freq2;
                         s_last_rep[sl] = t1.QuadPart;
-                        spurs_wkl_quiet_report(sl, ea, s_runs[sl], s_busy[sl], win);   /* v102 [WKL-QUIET] */
+                        unsigned runs_snap[16], busy_snap[16];
+                        for (int w2 = 0; w2 < 16; w2++) { runs_snap[w2] = s_pmt[sl][w2].runs; busy_snap[w2] = s_pmt[sl][w2].busy; }
+                        spurs_wkl_quiet_report(sl, ea, runs_snap, busy_snap, win);   /* v102 [WKL-QUIET] */
                         fprintf(stderr, "[pm-time] inst %d, last %.1fs (%u threads, %s):", sl, win, k_nparts, si->solo ? "solo+wid%n" : "wid%n");
-                        for (int w2 = 0; w2 < 16; w2++) if (s_runs[sl][w2]) {
+                        for (int w2 = 0; w2 < 16; w2++) if (s_pmt[sl][w2].runs) {
+                            PmTimeSlot* q = &s_pmt[sl][w2];
                             fprintf(stderr, " | w%d t%u %.0fms(%.0f%%) %ur/%ub max%.1fms spin%lluk", w2, spurs_wkl_part((u32)w2, k_nparts, si->solo),
-                                    1000.0 * s_tsum[sl][w2] / s_freq2, 100.0 * s_tsum[sl][w2] / s_freq2 / win,
-                                    s_runs[sl][w2], s_busy[sl][w2], 1000.0 * s_tmax[sl][w2] / s_freq2,
-                                    s_spin[sl][w2] / 1000ull);
-                            s_tsum[sl][w2] = 0; s_tmax[sl][w2] = 0; s_runs[sl][w2] = 0; s_busy[sl][w2] = 0; s_spin[sl][w2] = 0;
+                                    1000.0 * q->tsum / s_freq2, 100.0 * q->tsum / s_freq2 / win,
+                                    q->runs, q->busy, 1000.0 * q->tmax / s_freq2,
+                                    q->spin / 1000ull);
+                            q->tsum = 0; q->tmax = 0; q->runs = 0; q->busy = 0; q->spin = 0;
                         }
                         fprintf(stderr, "%c", 10);
                         if (sl == 0) spurs_lanes_report(win);
@@ -4876,50 +5097,53 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_sfreq = f.QuadPart;
                     fprintf(stderr, "[spurs-kern] stall breaker: %d ms (v31d)%c", s_sms, 10); }
                 if (s_sms > 0) {
-                    static LONGLONG s_last_busy[MAX_SPURS_INST][16], s_last_brk[MAX_SPURS_INST][16];
+                    typedef struct {
+                        _Alignas(64) LONGLONG last_busy, last_brk;
+                        unsigned char armed, noted;   /* v97b: skip already logged this idle stretch */
+                    } StallBrkSlot;
+                    static StallBrkSlot s_brk[MAX_SPURS_INST][16];
                     static long s_brk_n = 0, s_rev_n = 0;
-                    static unsigned char s_armed[MAX_SPURS_INST][16];
-                    static unsigned char s_noted[MAX_SPURS_INST][16];   /* v97b: skip already logged this idle stretch */
                     static long s_skip_n = 0;
                     int sl2 = (int)(si - s_inst);
                     LARGE_INTEGER tn; QueryPerformanceCounter(&tn);
                     LONGLONG lim = (LONGLONG)s_sms * s_sfreq / 1000;
                     if (wid < 16) {
+                        StallBrkSlot* bs = &s_brk[sl2][wid];
                         if (g_spurs_pm_polls) {
-                            if (s_armed[sl2][wid]) {   /* first busy run after a break */
-                                s_armed[sl2][wid] = 0; s_rev_n++;
+                            if (bs->armed) {   /* first busy run after a break */
+                                bs->armed = 0; s_rev_n++;
                                 if (s_rev_n <= 200 || (s_rev_n % 100) == 0)
                                     fprintf(stderr, "[spurs-kern] stall breaker: inst %d wid %u busy again %.0f ms after a restart (#%ld; often just new work)%c",
-                                            sl2, wid, 1000.0 * (double)(tn.QuadPart - s_last_brk[sl2][wid]) / (double)s_sfreq, s_rev_n, 10);
+                                            sl2, wid, 1000.0 * (double)(tn.QuadPart - bs->last_brk) / (double)s_sfreq, s_rev_n, 10);
                             }
-                            s_noted[sl2][wid] = 0;
-                            s_last_busy[sl2][wid] = tn.QuadPart;
+                            bs->noted = 0;
+                            bs->last_busy = tn.QuadPart;
                         } else {
-                            if (!s_last_busy[sl2][wid]) s_last_busy[sl2][wid] = tn.QuadPart;
-                            if (tn.QuadPart - s_last_busy[sl2][wid] > lim && tn.QuadPart - s_last_brk[sl2][wid] > lim) {
+                            if (!bs->last_busy) bs->last_busy = tn.QuadPart;
+                            if (tn.QuadPart - bs->last_busy > lim && tn.QuadPart - bs->last_brk > lim) {
                                 /* v97b: restart only on evidence of a stall (see spurs_stall_pre). */
                                 int mode = spurs_stall_mode();
                                 long long now_us = tw_now_us(), tw0 = g_spurs_tw_open_us;
-                                long long pend = s_stl_pend_us[sl2][wid];
+                                long long pend = s_stl[sl2][wid].pend_us;
                                 int ext = pend != 0;
                                 int twl = tw0 && now_us - tw0 > (long long)s_sms * 1000;
                                 int twh = tw0 && now_us - tw0 > s_stall_hard_us;   /* v100: a real deadlock only */
                                 int doit = mode == 0 || (mode == 1 && twl) || (mode == 3 && (ext || twl)) || (mode == 4 && twh);   /* v97b2, v100 */
-                                double idle_ms = 1000.0 * (double)(tn.QuadPart - s_last_busy[sl2][wid]) / (double)s_sfreq;
-                                s_last_brk[sl2][wid] = tn.QuadPart;
+                                double idle_ms = 1000.0 * (double)(tn.QuadPart - bs->last_busy) / (double)s_sfreq;
+                                bs->last_brk = tn.QuadPart;
                                 if (doit) {
                                     extern void spurs_pm_force_fresh(uint32_t);
                                     spurs_pm_force_fresh(wid);
-                                    s_armed[sl2][wid] = 1; s_brk_n++;
+                                    bs->armed = 1; s_brk_n++;
                                     if (s_brk_n <= 200 || (s_brk_n % 100) == 0)
                                         fprintf(stderr, "[STALL] t=%.1fs inst %d wid %u idle %.0f ms, queue line changed %ld x (first %.0f ms ago), PPU wait open %.0f ms -> fresh lanes (#%ld, mode %d)\n",
-                                                stl_t(), sl2, wid, idle_ms, s_stl_chg[sl2][wid], ext ? (now_us - pend) / 1000.0 : 0.0,
+                                                stl_t(), sl2, wid, idle_ms, s_stl[sl2][wid].chg, ext ? (now_us - pend) / 1000.0 : 0.0,
                                                 tw0 ? (now_us - tw0) / 1000.0 : 0.0, s_brk_n, mode);
-                                } else if (!s_noted[sl2][wid]) {
-                                    s_noted[sl2][wid] = 1; s_skip_n++;
+                                } else if (!bs->noted) {
+                                    bs->noted = 1; s_skip_n++;
                                     if (s_skip_n <= 200 || (s_skip_n % 100) == 0)
                                         fprintf(stderr, "[STALL] t=%.1fs inst %d wid %u idle %.0f ms, queue line changed %ld x, PPU wait open %.0f ms -> %s (#%ld; old v31d would restart its lanes)\n",
-                                                stl_t(), sl2, wid, idle_ms, s_stl_chg[sl2][wid], tw0 ? (now_us - tw0) / 1000.0 : 0.0,
+                                                stl_t(), sl2, wid, idle_ms, s_stl[sl2][wid].chg, tw0 ? (now_us - tw0) / 1000.0 : 0.0,
                                                 mode == 2 ? "log only (SPURS_STALL_MODE=2)" : (mode == 4 && twl) ? "no restart (v100: PPU wait < SPURS_STALL_HARD_MS)" : "no restart (no stuck PPU wait)", s_skip_n);
                                     if (!tw0) { extern void ps3_freeze_note_spurs_idle(int, unsigned); ps3_freeze_note_spurs_idle(sl2, wid); }   /* v98b FREEZE */
                                 }
@@ -5162,16 +5386,21 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
      * (an SPU set that does not reach ef_line_committed, e.g. a plain DMA PUT, wakes nobody). Spinning
      * outside the lock keeps the SPU-side set paths (spurs_ef_set_from_spu takes ef_lock) unblocked. */
     {   static int spin_us = -1;
-        if (spin_us < 0) { const char* e = getenv("SPURS_EF_SPIN_US"); spin_us = e ? atoi(e) : 500; if (spin_us < 0) spin_us = 0;
+        static LONGLONG s_ef_freq = 0;
+        if (__builtin_expect(spin_us < 0, 0)) { const char* e = getenv("SPURS_EF_SPIN_US"); spin_us = e ? atoi(e) : 500; if (spin_us < 0) spin_us = 0;
                            fprintf(stderr, "[cellSpurs] v111 EventFlagWait: spin up to %d us on the flag word before the CV wait (SPURS_EF_SPIN_US)\n", spin_us); }
         if (spin_us > 0 && !v242a_lean_bit(0x10)) {   /* v241A lean: no pre-spin (v242A: component 10) */
-            LARGE_INTEGER sf, st0, st; QueryPerformanceFrequency(&sf); QueryPerformanceCounter(&st0);
-            const long long lim = (long long)sf.QuadPart * spin_us / 1000000;
-            for (unsigned it = 0;; it++) {
-                u16 cur = vm_read16(ea + EF_EVENTS);
-                if (mode == CELL_SPURS_EVENT_FLAG_AND ? ((cur & pattern) == pattern) : ((cur & pattern) != 0)) break;
-                YieldProcessor();
-                if ((it & 63) == 63) { QueryPerformanceCounter(&st); if (st.QuadPart - st0.QuadPart > lim) break; }
+            u16 cur = vm_read16(ea + EF_EVENTS);
+            if (!(mode == CELL_SPURS_EVENT_FLAG_AND ? ((cur & pattern) == pattern) : ((cur & pattern) != 0))) {
+                if (__builtin_expect(!s_ef_freq, 0)) { LARGE_INTEGER sf; QueryPerformanceFrequency(&sf); s_ef_freq = sf.QuadPart; }
+                LARGE_INTEGER st0, st; QueryPerformanceCounter(&st0);
+                const long long lim = (long long)s_ef_freq * spin_us / 1000000;
+                for (unsigned it = 0;; it++) {
+                    YieldProcessor();
+                    cur = vm_read16(ea + EF_EVENTS);
+                    if (mode == CELL_SPURS_EVENT_FLAG_AND ? ((cur & pattern) == pattern) : ((cur & pattern) != 0)) break;
+                    if ((it & 63) == 63) { QueryPerformanceCounter(&st); if (st.QuadPart - st0.QuadPart > lim) break; }
+                }
             }
         }
     }
@@ -5397,8 +5626,8 @@ enum {
  * to the game; we track what we need beside it). */
 #define MAX_JOBCHAINS 32
 static struct {
-    u32 jc_ea;        /* CellSpursJobChain EA (0 = free) */
-    u32 entry_ea;     /* first command word EA */
+    _Alignas(64) u32 jc_ea;  /* CellSpursJobChain EA (0 = free) */
+    u32 entry_ea;            /* first command word EA */
     u16 size_desc;
     u16 max_grab;
     int run_count;
@@ -5627,18 +5856,23 @@ static void jc_run_one_job(u32 job_ea, int idx, u32 size_desc)
 
 #define MAX_JOBGUARDS 32
 static struct {
-    u32 ea;          /* guest CellSpursJobGuard address (128-byte aligned) */
-    u32 count;       /* notifications still outstanding                    */
-    u32 reset;       /* value to restore when autoReset is set             */
-    u32 pending;     /* notifications received, not yet consumed        */
+    _Alignas(64) u32 ea;     /* guest CellSpursJobGuard address (128-byte aligned) */
+    u32 count;               /* notifications still outstanding                    */
+    volatile u32 reset;      /* value to restore when autoReset is set             */
+    volatile u32 pending;    /* notifications received, not yet consumed (atomic)  */
     u32 auto_reset;
     int active;
 } s_jobguards[MAX_JOBGUARDS];
+static _Alignas(64) volatile uint32_t s_jg_active_mask = 0;
 
 static int jg_find(u32 ea)
 {
-    for (int i = 0; i < MAX_JOBGUARDS; i++)
-        if (s_jobguards[i].active && s_jobguards[i].ea == ea) return i;
+    uint32_t mask = __atomic_load_n(&s_jg_active_mask, __ATOMIC_ACQUIRE);
+    while (mask) {
+        unsigned i = spurs_ctz32(mask);
+        mask &= mask - 1;
+        if (s_jobguards[i].active && s_jobguards[i].ea == ea) return (int)i;
+    }
     return -1;
 }
 
@@ -5662,10 +5896,11 @@ s32 cellSpursJobGuardInitialize(u64 jc_ea, u64 guard_ea, u32 notify_count,
 
     s_jobguards[i].ea         = ea;
     s_jobguards[i].count      = notify_count;
-    s_jobguards[i].reset      = notify_count;
-    s_jobguards[i].pending    = 0;
+    __atomic_store_n(&s_jobguards[i].reset, notify_count, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_jobguards[i].pending, 0u, __ATOMIC_RELAXED);
     s_jobguards[i].auto_reset = auto_reset;
     s_jobguards[i].active     = 1;
+    __atomic_fetch_or(&s_jg_active_mask, 1u << (unsigned)i, __ATOMIC_RELEASE);
 
     /* Mirror the count into guest memory. The SPU side reads the guard on
      * hardware; keeping the two consistent costs nothing and makes a guest-side
@@ -5687,19 +5922,18 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
         return CELL_SPURS_TASK_ERROR_INVAL;
     }
     /* Count notifications as CREDITS rather than decrementing to a floor of
-     * zero. The guard used to reload its count at the moment the walker
-     * OBSERVED zero, which threw away any notify that arrived while the job
-     * was still running -- the title notified 6 times and the chain completed
-     * 2 laps, so the thread waiting on the other 4 completions never woke. */
-    s_jobguards[i].pending++;
-    { u32 remaining = (s_jobguards[i].pending >= s_jobguards[i].reset)
-                    ? 0u : s_jobguards[i].reset - s_jobguards[i].pending;
-      s_jobguards[i].count = remaining;
-      vm_write32(ea, remaining); }
+     * zero. Atomic fetch_add prevents lost updates against jg_wait's CAS. */
+    u32 pend = __atomic_add_fetch(&s_jobguards[i].pending, 1u, __ATOMIC_SEQ_CST);
+    u32 rst  = __atomic_load_n(&s_jobguards[i].reset, __ATOMIC_ACQUIRE);
+    u32 remaining = (pend >= rst) ? 0u : rst - pend;
+    __atomic_store_n(&s_jobguards[i].count, remaining, __ATOMIC_RELAXED);
+    vm_write32(ea, remaining);
+    if (pend >= rst)
+        WakeByAddressAll((PVOID)&s_jobguards[i].pending);
     { static int _n = 0;
       if ((_n < 8 && _n++ < 8))
           printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
-                 ea, s_jobguards[i].count); }
+                 ea, remaining); }
     return CELL_OK;
 }
 
@@ -5709,8 +5943,9 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
     u32 ea = (u32)guard_ea;
     int i = jg_find(ea);
     if (i < 0) return CELL_SPURS_TASK_ERROR_INVAL;
-    s_jobguards[i].count = s_jobguards[i].reset;
-    vm_write32(ea, s_jobguards[i].count);
+    u32 rst = __atomic_load_n(&s_jobguards[i].reset, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&s_jobguards[i].count, rst, __ATOMIC_RELAXED);
+    vm_write32(ea, rst);
     return CELL_OK;
 }
 
@@ -5722,21 +5957,26 @@ static int jg_wait(u32 ea)
 {
     int i = jg_find(ea);
     if (i < 0) return 1;
-    for (int spin = 0; spin < 20000; spin++) {     /* ~20 s at 1 ms */
-        if (s_jobguards[i].pending >= s_jobguards[i].reset) {
-            /* Consume exactly one release worth of credits, so notifies that
-             * arrived during the previous lap still count. */
-            s_jobguards[i].pending -= s_jobguards[i].reset;
-            if (!s_jobguards[i].auto_reset) s_jobguards[i].reset = 0;
-            s_jobguards[i].count = s_jobguards[i].reset;
-            vm_write32(ea, s_jobguards[i].count);
-            return 1;
+    const long long t0 = tw_now_us();
+    for (;;) {
+        u32 cur = __atomic_load_n(&s_jobguards[i].pending, __ATOMIC_ACQUIRE);
+        u32 rst = __atomic_load_n(&s_jobguards[i].reset, __ATOMIC_ACQUIRE);
+        if (cur >= rst) {
+            if (__atomic_compare_exchange_n(&s_jobguards[i].pending, &cur, cur - rst,
+                                            0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                if (!s_jobguards[i].auto_reset) {
+                    __atomic_store_n(&s_jobguards[i].reset, 0u, __ATOMIC_RELEASE);
+                    rst = 0u;
+                }
+                __atomic_store_n(&s_jobguards[i].count, rst, __ATOMIC_RELAXED);
+                vm_write32(ea, rst);
+                return 1;
+            }
+            continue;
         }
-#ifdef _WIN32
-        Sleep(1);
-#else
-        usleep(1000);
-#endif
+        if (tw_now_us() - t0 >= 20000000LL) break;
+        /* WaitOnAddress delivers sub-microsecond wakeups from JobGuardNotify instead of Sleep(1) jitter. */
+        WaitOnAddress((volatile VOID*)&s_jobguards[i].pending, &cur, sizeof(cur), 1);
     }
     printf("[cellSpurs] guard 0x%08X still closed after 20 s -- chain gives up\n", ea);
     return 0;
@@ -5890,7 +6130,8 @@ static DWORD WINAPI jc_thread(LPVOID p)
       if (d && *d) Sleep((unsigned)atoi(d)); }
     jc_execute(s_jobchains[slot].entry_ea, s_jobchains[slot].jc_ea,
                s_jobchains[slot].size_desc);
-    s_jobchains[slot].running = 0;
+    __atomic_store_n(&s_jobchains[slot].running, 0, __ATOMIC_RELEASE);
+    WakeByAddressAll((PVOID)&s_jobchains[slot].running);
     /* Tell the application the chain is done. Without this the walk finishes
      * in silence and a thread waiting on the attached queue never runs again. */
     jc_signal_done(s_jobchains[slot].jc_ea);
@@ -5960,7 +6201,8 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
     if ((_n < 8 && _n++ < 8)) printf("[cellSpurs] ShutdownJobChain(jc=0x%08X)\n", (u32)jc_ea);
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
-            s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
+            __atomic_store_n(&s_jobchains[i].running, 0, __ATOMIC_RELEASE);   /* stop the walker; Join can now succeed */
+            WakeByAddressAll((PVOID)&s_jobchains[i].running);
             return CELL_OK;
         }
     }
@@ -5983,12 +6225,11 @@ s32 cellSpursJoinJobChain(u64 jc_ea)
      * so that frame's data was never written at all. */
     for (int i = 0; i < MAX_JOBCHAINS; i++) {
         if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
-        while (s_jobchains[i].running) {
-#ifdef _WIN32
-            Sleep(0);
-#else
-            usleep(0);
-#endif
+        unsigned spin = 0;
+        long cur;
+        while ((cur = __atomic_load_n(&s_jobchains[i].running, __ATOMIC_ACQUIRE)) != 0) {
+            if (spin < 64) { YieldProcessor(); spin++; }
+            else WaitOnAddress((volatile VOID*)&s_jobchains[i].running, &cur, sizeof(cur), 1);
         }
     }
     return CELL_OK;
@@ -6417,11 +6658,7 @@ s32 cellSpursTaskGetContextSaveAreaSize(u64 size_out_ea, u64 pattern_ea)
     u64 hi = vm_read64((uint32_t)pattern_ea);
     u64 lo = vm_read64((uint32_t)pattern_ea + 8);
 
-    uint32_t blocks = 0;
-    for (int i = 0; i < 64; i++) {
-        if (hi & ((u64)1 << i)) blocks++;
-        if (lo & ((u64)1 << i)) blocks++;
-    }
+    uint32_t blocks = spurs_popcnt64(hi) + spurs_popcnt64(lo);
 
     uint32_t size = SPURS_CTX_HDR + blocks * SPURS_LS_BLOCK;
     size = (size + (SPURS_CTX_ALIGN - 1)) & ~(SPURS_CTX_ALIGN - 1);

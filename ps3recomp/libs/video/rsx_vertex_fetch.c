@@ -2,6 +2,7 @@
  * ps3recomp - RSX guest vertex fetch (see rsx_vertex_fetch.h)
  */
 #include "rsx_vertex_fetch.h"
+#include "ps3emu/blood_hybrid.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -246,6 +247,26 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         /* Copy only the tail components not overwritten by the array fetch. */
         const float* def = st->vertex_data4f[idx];
         for (u32 k = n; k < 4u; k++) out[k] = def[k];
+    }
+
+    if (a->type >= 1u && a->type <= 7u) {
+        size_t src_len;
+        switch (a->type) {
+        case 6: src_len = 4u; break;
+        case 2: src_len = (size_t)n * 4u; break;
+        case 3: case 1: case 5: src_len = (size_t)n * 2u; break;
+        default: src_len = (size_t)n; break;
+        }
+        u64 decoded = 0;
+        if (blood_hybrid_rsx_vertex_decode_batch(a->type, n, 0u, p, src_len,
+                                                 1, out, 4, &decoded) &&
+            decoded > 0) {
+            if (n < 4u && a->type != 6u) {
+                const float* def = st->vertex_data4f[idx];
+                for (u32 k = n; k < 4u; k++) out[k] = def[k];
+            }
+            return;
+        }
     }
 
     switch (a->type) {

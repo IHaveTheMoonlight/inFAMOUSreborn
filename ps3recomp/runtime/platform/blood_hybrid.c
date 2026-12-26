@@ -87,6 +87,8 @@ typedef int32_t  (*fn_blood_rsx_tdec_t)(uint32_t, uint32_t, uint32_t, uint32_t, 
 typedef uint32_t (*fn_blood_rsx_vattr_sz_t)(uint32_t, uint32_t);
 typedef uint32_t (*fn_blood_rsx_velem_i_t)(uint32_t, uint32_t, uint32_t, uint32_t);
 typedef int32_t  (*fn_blood_rsx_vdec_t)(uint32_t, uint32_t, const uint8_t*, size_t, float*, size_t);
+typedef uint64_t (*fn_blood_rsx_vbatch_t)(uint32_t, uint32_t, uint32_t, const uint8_t*, size_t, uint64_t, float*, size_t);
+typedef uint32_t (*fn_blood_rsx_tc_up_t)(uint32_t, uint32_t, const uint32_t*, size_t, float*, size_t, uint32_t*, size_t);
 typedef uint32_t (*fn_blood_rsx_tpitch_t)(uint32_t);
 typedef uint8_t  (*fn_blood_ppu_lflags_t)(uint32_t, uint32_t, uint32_t);
 typedef int32_t  (*fn_blood_ppu_fst_t)(uint32_t, uint32_t, uint32_t, uint32_t);
@@ -141,6 +143,8 @@ static fn_blood_rsx_tdec_t       s_fn_rsx_tdec = NULL;
 static fn_blood_rsx_vattr_sz_t   s_fn_rsx_vattr_sz = NULL;
 static fn_blood_rsx_velem_i_t    s_fn_rsx_velem_i = NULL;
 static fn_blood_rsx_vdec_t       s_fn_rsx_vdec = NULL;
+static fn_blood_rsx_vbatch_t     s_fn_rsx_vbatch = NULL;
+static fn_blood_rsx_tc_up_t      s_fn_rsx_tc_up = NULL;
 static fn_blood_rsx_tpitch_t     s_fn_rsx_tpitch = NULL;
 static fn_blood_ppu_lflags_t     s_fn_ppu_lflags = NULL;
 static fn_blood_ppu_fst_t        s_fn_ppu_fst = NULL;
@@ -462,6 +466,8 @@ void blood_hybrid_init(void) {
         BH_PUB(s_fn_rsx_vattr_sz,  "blood_rsx_vertex_attrib_size",       BLOOD_MOD_RSX_RENDERER);
         BH_PUB(s_fn_rsx_velem_i,   "blood_rsx_vertex_element_index",     BLOOD_MOD_RSX_RENDERER);
         BH_PUB(s_fn_rsx_vdec,      "blood_rsx_vertex_decode_element",    BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_vbatch,    "blood_rsx_vertex_decode_batch",      BLOOD_MOD_RSX_RENDERER);
+        BH_PUB(s_fn_rsx_tc_up,     "blood_rsx_tc_packet_upload",         BLOOD_MOD_RSX_RENDERER);
         BH_PUB(s_fn_rsx_tpitch,    "blood_rsx_get_tiled_pitch_size",     BLOOD_MOD_RSX_RENDERER);
         BH_PUB(s_fn_ppu_lflags,    "blood_ppu_mem_line_flags",           BLOOD_MOD_PPU_SPU_CPU);
         BH_PUB(s_fn_ppu_fst,       "blood_ppu_mem_is_fast_store",        BLOOD_MOD_PPU_SPU_CPU);
@@ -1127,6 +1133,32 @@ int blood_hybrid_rsx_vertex_decode_element(u32 vtype, u32 size, const u8* src, s
     BhStatSlot* st = bh_ensure_thread_slot();
     /* blood_rsx_vertex_decode_element returns 1 on Some(vec4), 0 on None, -1 on short out4. */
     if (fn(vtype, size, src, src_len, out4, 4u) != 1) return 0;
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_rsx_vertex_decode_batch(u32 vtype, u32 size, u32 stride,
+                                         const u8* src, size_t src_len,
+                                         u64 count, float* dst, size_t dst_len,
+                                         u64* out_decoded) {
+    if (!src || !dst) return 0;
+    BH_GET_FN(s_fn_rsx_vbatch, fn_blood_rsx_vbatch_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    uint64_t decoded = (uint64_t)fn(vtype, size, stride, src, src_len,
+                                    (uint64_t)count, dst, dst_len);
+    if (decoded == 0u) return 0;
+    if (out_decoded) *out_decoded = (u64)decoded;
+    bh_stat_inc(st, BH_CAT_RSX);
+    return 1;
+}
+
+int blood_hybrid_rsx_tc_packet_upload(u32 method, u32 count, const u32* words,
+                                      float* constants, u32 state4[4]) {
+    if (!words || !constants || !state4) return 0;
+    BH_GET_FN(s_fn_rsx_tc_up, fn_blood_rsx_tc_up_t);
+    BhStatSlot* st = bh_ensure_thread_slot();
+    if (fn(method, count, words, (size_t)count, constants, 2048u, state4, 4u) == 0u)
+        return 0;
     bh_stat_inc(st, BH_CAT_RSX);
     return 1;
 }

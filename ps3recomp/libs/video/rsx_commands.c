@@ -15,12 +15,35 @@
  */
 
 #include "rsx_commands.h"
+#include "ps3emu/blood_hybrid.h"
 #include "ps3emu/milestone.h"   /* ps3_ms -- boot milestone log */
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include "rsx_getenv_cache.h"   /* cached getenv() for hot paths (2026-10-04) */
 #include <stddef.h>
 #include <string.h>
+
+/* Smallest valid tiled pitch >= size (RSX supports only specific pitches).
+ * Routed through Pure-Blood when the RSX renderer module is active. */
+u32 rsx_get_tiled_pitch_size(u32 size)
+{
+    u32 r = 0;
+    if (!blood_hybrid_rsx_get_tiled_pitch_size(size, &r)) {
+        static const u32 k_valid_pitches[] = {
+            0x0200, 0x0300, 0x0400, 0x0500, 0x0600, 0x0700, 0x0800,
+            0x0A00, 0x0C00, 0x0D00, 0x0E00, 0x1000, 0x1400, 0x1800,
+            0x1A00, 0x1C00, 0x2000, 0x2800, 0x3000, 0x3400, 0x3800,
+            0x4000, 0x5000, 0x6000, 0x6800, 0x7000, 0x8000, 0xA000,
+            0xC000, 0xD000, 0xE000, 0x10000,
+        };
+        if (size) {
+            for (size_t i = 0; i < sizeof(k_valid_pitches) / sizeof(k_valid_pitches[0]); i++) {
+                if (k_valid_pitches[i] >= size) { r = k_valid_pitches[i]; break; }
+            }
+        }
+    }
+    return r;
+}
 
 /* Portable x86 SIMD guards (cross-vendor: AMD / Intel / compatible).
  * AVX2 is strictly gated by __AVX2__, SSE4.1 by __SSE4_1__, with pure scalar fallback. */
@@ -1634,6 +1657,24 @@ int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
                             rsx_init_tconst_dbg();
                         if ((s_tconst_dbg_on | s_seq_dbg_on | s_load_dbg_on) != 0)
                             goto slow_increasing;
+                    }
+                    /* Pure-Blood packet upload covers 0x1EFC..0x1F7C; wider
+                     * packets and disabled-module calls fall through to C. */
+                    if (method <= 0x1F7Cu &&
+                        (n - 1u) <= ((0x1F7Cu - method) >> 2u)) {
+                        u32 state4[4];
+                        state4[0] = state->transform_constant_load;
+                        state4[1] = state->vertex_constants_dirty ? 1u : 0u;
+                        state4[2] = state->vertex_constants_lo;
+                        state4[3] = state->vertex_constants_hi;
+                        if (blood_hybrid_rsx_tc_packet_upload(
+                                method, n, args, &state->vertex_constants[0][0], state4)) {
+                            state->transform_constant_load = state4[0];
+                            state->vertex_constants_dirty = state4[1] ? 1 : 0;
+                            state->vertex_constants_lo = state4[2];
+                            state->vertex_constants_hi = state4[3];
+                            continue;
+                        }
                     }
                     u32 i0 = 0u;
                     u32 ld = state->transform_constant_load;

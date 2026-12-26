@@ -145,6 +145,12 @@ int blood_hybrid_rsx_texture_decode(u32 rsx_fmt, u32 w, u32 h, u32 pitch, int ar
 int blood_hybrid_rsx_vertex_attrib_size(u32 vtype, u32 num_components, u32* out_size);
 int blood_hybrid_rsx_vertex_element_index(u32 vertex_id, u32 base_index, u32 frequency, int modulo, u32* out_idx);
 int blood_hybrid_rsx_vertex_decode_element(u32 vtype, u32 size, const u8* src, size_t src_len, float out4[4]);
+int blood_hybrid_rsx_vertex_decode_batch(u32 vtype, u32 size, u32 stride,
+                                         const u8* src, size_t src_len,
+                                         u64 count, float* dst, size_t dst_len,
+                                         u64* out_decoded);
+int blood_hybrid_rsx_tc_packet_upload(u32 method, u32 count, const u32* words,
+                                      float* constants, u32 state4[4]);
 int blood_hybrid_rsx_get_tiled_pitch_size(u32 size, u32* out_pitch);
 
 /* Native Blood PPU & SPU CPU Core (ps3_ppu + ps3_spu, Module #18). */

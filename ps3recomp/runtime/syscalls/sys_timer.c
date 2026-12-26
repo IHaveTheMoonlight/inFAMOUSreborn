@@ -4,6 +4,7 @@
 
 #include "sys_timer.h"
 #include "sys_event.h"
+#include "ps3emu/blood_hybrid.h"
 #include "../memory/vm.h"
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
@@ -75,6 +76,16 @@ int lv2_deadline_passed(int64_t deadline)
  * polled. Overflow-safe split multiply (rem < qpf, so
  * rem * 79.8e6 < ~8e14 << 2^63).
  * -----------------------------------------------------------------------*/
+/* microseconds -> PS3 timebase ticks (79.8 MHz = 798/10 ticks per usec),
+ * routed through Pure-Blood LV2 syscalls (Module #15) when available. */
+static inline uint64_t us_to_ticks(uint64_t usec)
+{
+    uint64_t ticks = 0u;
+    if (blood_hybrid_lv2_us_to_ticks(usec, &ticks))
+        return ticks;
+    return (usec * 798ULL) / 10ULL;
+}
+
 uint64_t ppu_timebase_now(void)
 {
 #ifdef _WIN32
@@ -85,14 +96,24 @@ uint64_t ppu_timebase_now(void)
     if (!t0) t0 = now.QuadPart;   /* benign race: same anchor either way */
     uint64_t d = (uint64_t)(now.QuadPart - t0);
     uint64_t q = (uint64_t)s_qpc_freq.QuadPart;
-    if (__builtin_expect(q == 10000000ULL, 1))
-        return (d / 10000000ULL) * PS3_TIMEBASE_FREQ + ((d % 10000000ULL) * 798ULL) / 100ULL;
+    if (__builtin_expect(q == 10000000ULL, 1)) {
+        uint64_t usec = d / 10ULL;
+        uint64_t rem = d % 10ULL;
+        uint64_t t = us_to_ticks(usec);
+        uint64_t r = ((usec % 10ULL) * 798ULL) % 10ULL;
+        return t + (r * 10ULL + rem * 798ULL) / 100ULL;
+    }
     return (d / q) * PS3_TIMEBASE_FREQ + (d % q) * PS3_TIMEBASE_FREQ / q;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * PS3_TIMEBASE_FREQ +
-           (uint64_t)ts.tv_nsec * PS3_TIMEBASE_FREQ / 1000000000ull;
+    uint64_t sec = (uint64_t)ts.tv_sec;
+    uint64_t nsec = (uint64_t)ts.tv_nsec;
+    uint64_t usec = sec * 1000000ULL + nsec / 1000ULL;
+    uint64_t rem_ns = nsec % 1000ULL;
+    uint64_t t = us_to_ticks(usec);
+    uint64_t r = ((usec % 10ULL) * 798ULL) % 10ULL;
+    return t + (r * 1000ULL + rem_ns * 798ULL) / 10000ULL;
 #endif
 }
 

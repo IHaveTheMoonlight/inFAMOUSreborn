@@ -4867,7 +4867,11 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
     if (address >= s_config.localAddress &&
         address < s_config.localAddress + s_config.localSize) {
         u32 loff = address - s_config.localAddress;
-        if ((loff >> 20) < sizeof(s_local_offset_page)) s_local_offset_page[loff >> 20] = 1;
+        u32 lpage = loff >> 20;
+        if (lpage < sizeof(s_local_offset_page) && !s_local_offset_page[lpage]) {
+            s_local_offset_page[lpage] = 1;
+            g_gcm_iomap_gen++;
+        }
         vm_write32(off_ea, loff);
         return CELL_OK;
     }

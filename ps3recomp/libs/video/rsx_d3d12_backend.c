@@ -9080,6 +9080,8 @@ static int off_rt_find(u32 off)
     return -1;
 }
 
+static D3D12_CPU_DESCRIPTOR_HANDLE off_rt_rtv(int slot);
+
 /* Ensure an RT resource exists for this surface; (re)creates the RTV at
  * rt_rtv_heap[i] and the SRV at srv_heap[RT_SRV_BASE+i]. */
 static int off_rt_get(u32 off, u32 w, u32 h, u32 rsx_fmt)

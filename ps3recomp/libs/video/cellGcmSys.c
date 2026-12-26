@@ -45,6 +45,8 @@ static u32 s_gcm_context_ea = 0;
 #define GCM_ATOMIC_LOAD_ACQ_U32(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define GCM_ATOMIC_STORE_REL_U32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
 #define GCM_ATOMIC_LOAD_ACQ_PTR(p)     __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define GCM_FENCE_ACQ()                __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define GCM_FENCE_REL()                __atomic_thread_fence(__ATOMIC_RELEASE)
 #else
 #define GCM_PREFETCH_R(ptr) ((void)0)
 #define GCM_FORCEINLINE     __forceinline
@@ -56,6 +58,8 @@ static inline void gcm_msvc_store_rel_u32(volatile u32* p, u32 v) { _WriteBarrie
 #define GCM_ATOMIC_LOAD_ACQ_U32(p)     gcm_msvc_load_acq_u32(p)
 #define GCM_ATOMIC_STORE_REL_U32(p, v) gcm_msvc_store_rel_u32((p), (v))
 #define GCM_ATOMIC_LOAD_ACQ_PTR(p)     (*(p))
+#define GCM_FENCE_ACQ()                _ReadWriteBarrier()
+#define GCM_FENCE_REL()                _ReadWriteBarrier()
 #endif
 
 #ifdef _WIN32
@@ -3336,7 +3340,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
     }
 
     { extern void rsx_ww_bump(void); rsx_ww_bump(); }   /* v219 VC_WW: data behind a new put may be newer than the last poll */
-    atomic_thread_fence(memory_order_acquire);
+    GCM_FENCE_ACQ();
     /* Wave 32: if any IO mapping changed since the previous drain, force a full texture re-bind
      * so skipping unchanged texture register writes can never leave a stale resolved EA. */
     { const u32 cur_iogen = g_gcm_iomap_gen;
@@ -4476,7 +4480,7 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
          * walker's `get`. Program order is not enough on arm64: the walker
          * may observe the new `put`, find `get` != `put`, and read the old
          * word at `current` before the jump lands there. */
-        atomic_thread_fence(memory_order_release);
+        GCM_FENCE_REL();
         vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_begin);        /* put = begin */
     }
 

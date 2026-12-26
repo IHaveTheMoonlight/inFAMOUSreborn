@@ -37,7 +37,11 @@
 
 #if !SD_HAVE_STATIC_AESNI && (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #  define SD_HAVE_DYN_AESNI 1
-#  include <cpuid.h>
+#  if defined(_MSC_VER)
+#    include <intrin.h>
+#  else
+#    include <cpuid.h>
+#  endif
 #  include <wmmintrin.h>
 #  include <smmintrin.h>
 #else
@@ -433,10 +437,16 @@ static inline int sd_cpu_has_aesni_(void){
     static int s_state = 0; /* 0 = unknown, 1 = yes, -1 = no */
     int st = __atomic_load_n(&s_state, __ATOMIC_RELAXED);
     if(__builtin_expect(st == 0, 0)){
-        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
         int ok = 0;
+#if defined(_MSC_VER)
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, 1);
+        ok = (((unsigned int)regs[2] & (1u << 25)) != 0) && (((unsigned int)regs[2] & (1u << 19)) != 0); /* AES + SSE4.1 */
+#else
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
         if(__get_cpuid(1, &eax, &ebx, &ecx, &edx))
             ok = ((ecx & (1u << 25)) != 0) && ((ecx & (1u << 19)) != 0); /* AES + SSE4.1 */
+#endif
         st = ok ? 1 : -1;
         __atomic_store_n(&s_state, st, __ATOMIC_RELAXED);
     }

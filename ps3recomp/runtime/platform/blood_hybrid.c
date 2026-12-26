@@ -17,11 +17,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <intrin.h>
 typedef HMODULE bh_lib_t;
 #define bh_sym(lib, name) ((void*)GetProcAddress((lib), (name)))
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 typedef void* bh_lib_t;
 #define bh_sym(lib, name) dlsym((lib), (name))
 #endif
@@ -372,7 +376,38 @@ static void load_modules_ini_file(const char* path) {
     fclose(f);
 }
 
+static int bh_cpu_has_avx2_fma(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+#ifdef _WIN32
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 0);
+    if (info[0] < 7) return 0;
+    __cpuid(info, 1);
+    /* OSXSAVE (bit 27), AVX (bit 28), FMA (bit 12) */
+    if ((info[2] & ((1 << 27) | (1 << 28) | (1 << 12))) != ((1 << 27) | (1 << 28) | (1 << 12)))
+        return 0;
+    if ((_xgetbv(0) & 6ULL) != 6ULL) return 0;
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0; /* AVX2 */
+#else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid_max(0, NULL) || __get_cpuid_max(0, NULL) < 7) return 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) return 0;
+    if ((ecx & ((1u << 27) | (1u << 28) | (1u << 12))) != ((1u << 27) | (1u << 28) | (1u << 12)))
+        return 0;
+    unsigned int xcr_lo = 0, xcr_hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr_lo), "=d"(xcr_hi) : "c"(0));
+    if ((xcr_lo & 6u) != 6u) return 0;
+    __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
+    return (ebx & (1u << 5)) != 0; /* AVX2 */
+#endif
+#else
+    return 1;
+#endif
+}
+
 static bh_lib_t bh_load_native_dll(void) {
+    if (!bh_cpu_has_avx2_fma()) return NULL;
 #ifdef _WIN32
     bh_lib_t lib = LoadLibraryA("ps3_blood_bridge.dll");
     if (lib) return lib;

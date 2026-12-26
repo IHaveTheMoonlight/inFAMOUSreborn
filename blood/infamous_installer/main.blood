@@ -1,0 +1,169 @@
+namespace infamous_installer
+
+// Standalone Pure-Blood entry point for BOTH:
+//   1. `infamous-installer` / `infamous-installer.exe` (CLI installer & packager)
+//   2. `inFamous Setup.exe` / `inFamous-Setup-linux-x64` (self-extracting IFPAYLD1 setup)
+//
+// Zero Rust, zero external DLL dependencies (no SDL3.dll required to extract or install).
+
+priv fn setup_usage() -> str {
+    """
+inFamous Setup 1.2 (Pure Blood Self-Extracting Installer)
+
+USAGE
+  inFamous Setup [options]
+    --out DIR | --dest DIR   extract/install target folder (default: ~/Games/inFamous PC)
+    --extract-only           extract the port files only (skip game install/build)
+    --game DIR               path to your BCES00220 game folder (containing PS3_GAME)
+    --iso FILE               path to your BCES00220 .iso disc image
+    --dkey FILE              disc key (.dkey) for an encrypted .iso
+    --rpcs3 PATH             path to rpcs3 for EBOOT.BIN decryption
+    --list | --list-payload  show embedded payload file count and size
+    --version                show version
+    -h | --help              show this help text
+"""
+}
+
+priv fn run_embedded_setup(self_exe: str, pl: infamous_installer.payload.Payload, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dest_opt: Option<str> = .None
+    let game_opt: Option<str> = .None
+    let iso_opt: Option<str> = .None
+    let dkey_opt: Option<str> = .None
+    let rpcs3_opt: Option<str> = .None
+    let extract_only = false
+    let list_only = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            infamous_installer.util.println_str(setup_usage())
+            return 0u8
+        } else if a == "--version" {
+            infamous_installer.util.println_str("inFamous Setup 1.2 (Pure Blood)")
+            return 0u8
+        } else if a == "--list" || a == "--list-payload" {
+            list_only = true
+            i += 1u64
+        } else if a == "--extract-only" {
+            extract_only = true
+            i += 1u64
+        } else if (a == "--out" || a == "--dest") && i + 1u64 < args.len() {
+            dest_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--game" && i + 1u64 < args.len() {
+            game_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--iso" && i + 1u64 < args.len() {
+            iso_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--dkey" && i + 1u64 < args.len() {
+            dkey_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--rpcs3" && i + 1u64 < args.len() {
+            rpcs3_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if list_only {
+        infamous_installer.util.println_str(
+            "inFamous Setup 1.2 (Pure Blood): ${pl.count} embedded files (${infamous_installer.util.human_bytes(pl.len)})"
+        )
+        return 0u8
+    }
+
+    let dest = dest_opt ?? infamous_installer.setup.default_location(GAME_TITLE)
+    infamous_installer.util.heading("Extracting inFamous PC (Pure Blood Setup 1.2)")
+    infamous_installer.util.info("Destination: $dest")
+    infamous_installer.util.info("Payload: ${pl.count} files (${infamous_installer.util.human_bytes(pl.len)})")
+
+    let extracted = try {
+        infamous_installer.setup.place_files(.Embedded(self_exe.clone()), dest)?
+    } catch {
+        infamous_installer.util.InstallError { msg } => {
+            infamous_installer.util.eprintln_str("setup extraction error: $msg")
+            return 1u8
+        }
+    }
+    let _ = infamous_installer.setup.remove_internal_documents(dest)
+    infamous_installer.util.info("Extracted ${extracted.len()} files cleanly to $dest.")
+
+    if extract_only {
+        return 0u8
+    }
+
+    let final_game = game_opt
+    if iso_opt is .Some(iso_path) {
+        let iso_dest = infamous_installer.util.join_slash(dest, "Infamous (Europe) (Fr,De,Es,It,Nl)")
+        infamous_installer.util.heading("Extracting game disc image")
+        let iso_args: Vec<str> = ["extract-iso", "--iso", iso_path, "--out", iso_dest.clone()]
+        if dkey_opt is .Some(dk) {
+            iso_args.push("--dkey")
+            iso_args.push(dk)
+        }
+        try {
+            let msg = infamous_installer.cli.run_cli(iso_args)?
+            infamous_installer.util.info(msg)
+            final_game = .Some(iso_dest)
+        } catch {
+            infamous_installer.util.InstallError { msg } => {
+                infamous_installer.util.eprintln_str("ISO extraction error: $msg")
+                return 1u8
+            }
+        }
+    }
+
+    if final_game is .Some(gdir) {
+        let inst_args: Vec<str> = ["install", "--root", dest.clone(), "--game", gdir]
+        if rpcs3_opt is .Some(rp) {
+            inst_args.push("--rpcs3")
+            inst_args.push(rp)
+        }
+        try {
+            let msg = infamous_installer.cli.run_cli(inst_args)?
+            infamous_installer.util.info(msg)
+            return 0u8
+        } catch {
+            infamous_installer.util.InstallError { msg } => {
+                infamous_installer.util.eprintln_str("install error: $msg")
+                return 1u8
+            }
+        }
+    }
+
+    let ext = if ps3_core.is_windows() { ".exe" } else { "" }
+    infamous_installer.util.heading("Next step")
+    infamous_installer.util.info("Run: \"$dest/installer/infamous-installer$ext\" install --game <path-to-BCES00220>")
+    infamous_installer.util.info("Then launch \"$dest/inFamous$ext\" (100% Pure-Blood Conduit Launcher).")
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let self_opt: Option<str> = (try std.sys.Process.self_path()).ok()
+    if self_opt is .Some(self_exe) {
+        let pl_opt: Option<infamous_installer.payload.Payload> =
+            (try infamous_installer.payload.Payload.open(self_exe)).ok() ?? .None
+        if pl_opt is .Some(pl) {
+            return run_embedded_setup(self_exe, pl, args)
+        }
+    }
+
+    if args.len() == 1u64 && args[0] == "--version" {
+        infamous_installer.util.println_str("infamous-installer 1.2 (Pure Blood)")
+        return 0u8
+    }
+
+    try {
+        let out = infamous_installer.cli.run_cli(args)?
+        infamous_installer.util.println_str(out)
+        0u8
+    } catch {
+        infamous_installer.util.InstallError { msg } => {
+            infamous_installer.util.eprintln_str("error: $msg")
+            1u8
+        }
+    }
+}

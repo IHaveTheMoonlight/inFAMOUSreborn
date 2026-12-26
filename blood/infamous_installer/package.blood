@@ -1,6 +1,7 @@
 Package {
     name: "infamous_installer"
-    version: "0.1.0"
+    version: "0.2.0"
+    entry: "infamous_installer.main"
     deps: [
         Dep { name: "ps3_core" }
         Dep { name: "ps3_vm" }

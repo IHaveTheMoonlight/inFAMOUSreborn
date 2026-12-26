@@ -425,6 +425,57 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
         }
     }
     let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" {
+        write_stdout("inFAMOUSreborn 1.2 (Pure Blood)\n")
+        return 0u8
+    }
+    if cmd == "--play" {
+        return provide { std.tasks.PoolTasks } { cmd_play(args) }
+    }
+    if cmd == "--settings-only" {
+        let cwd_dir = "."
+        let exe_arg = ""
+        let k: u64 = 1u64
+        while k < args.len() {
+            if args[k] == "--cwd" && k + 1u64 < args.len() {
+                cwd_dir = args[k + 1u64]
+                k += 2u64
+            } else if args[k] == "--exe" && k + 1u64 < args.len() {
+                exe_arg = args[k + 1u64]
+                k += 2u64
+            } else {
+                k += 1u64
+            }
+        }
+        return provide { Sdl3, std.tasks.PoolTasks } {
+            match run_launcher(exe_arg, 0u64) {
+                .Play(_settings, mod_cfg) => {
+                    let win = ps3_core.is_windows()
+                    let ini_opt: Option<str> = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
+                        std.sys.IoError { .. } => .None,
+                        std.Malformed { .. } => .None,
+                    }
+                    if ini_opt is .Some(t) && cwd_dir != "." {
+                        let dst_ini = host_path_join(cwd_dir, "settings.ini", win)
+                        let raw: [u8] = t
+                        let v = Vec.with_capacity<u8>(raw.len())
+                        for j in 0u64..raw.len() { v.push(raw[j]) }
+                        let _ = try std.sys.Fs.write(dst_ini, v)
+                    }
+                    if cwd_dir != "." {
+                        let dst_mod = host_path_join(cwd_dir, "blood_modules.ini", win)
+                        let mt = mod_cfg.format_ini()
+                        let raw: [u8] = mt
+                        let v = Vec.with_capacity<u8>(raw.len())
+                        for j in 0u64..raw.len() { v.push(raw[j]) }
+                        let _ = try std.sys.Fs.write(dst_mod, v)
+                    }
+                    0u8
+                }
+                .Quit => 1u8,
+            }
+        }
+    }
     if cmd == "launcher" {
         return provide { Sdl3, std.tasks.PoolTasks } { cmd_launcher(args) }
     }

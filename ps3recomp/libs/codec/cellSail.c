@@ -33,6 +33,20 @@ static SailPlayer s_players[CELL_SAIL_PLAYER_MAX];
  * need it -- they take that same pointer, not an index into s_players[]. */
 static struct { u32 self_ea, allocator_ea, callback_ea, arg_ea; int in_use; int state; }
     s_sail_players[CELL_SAIL_PLAYER_MAX];
+static u32 s_sail_in_use_mask = 0;
+
+/* Copy a NUL-terminated guest string using libc vectorized memchr + memcpy. */
+static size_t sail_read_guest_str(u32 ea, char* dst, size_t cap)
+{
+    if (!cap) return 0;
+    if (!ea) { dst[0] = '\0'; return 0; }
+    const char* src = (const char*)(vm_base + ea);
+    const void* nul = memchr(src, '\0', cap - 1);
+    size_t n = nul ? (size_t)((const char*)nul - src) : (cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+    return n;
+}
 
 /* A CellSailPlayer is a GUEST POINTER, not a small integer handle.
  *
@@ -48,11 +62,14 @@ static struct { u32 self_ea, allocator_ea, callback_ea, arg_ea; int in_use; int 
  * and then blocks forever joining an audio thread that will not exit.
  *
  * One lookup, used by all of them, so the disagreement cannot come back. */
-static int sail_player_slot(u32 self_ea)
+static inline int sail_player_slot(u32 self_ea)
 {
-    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++)
-        if (s_sail_players[i].in_use && s_sail_players[i].self_ea == self_ea)
+    u32 mask = s_sail_in_use_mask;
+    if (!mask) return -1;
+    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++) {
+        if ((mask & (1u << i)) && s_sail_players[i].self_ea == self_ea)
             return i;
+    }
     return -1;
 }
 
@@ -111,6 +128,7 @@ s32 cellSailPlayerDestroy(CellSailPlayerHandle handle)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     s_sail_players[_sp].in_use = 0;
     s_sail_players[_sp].state = CELL_SAIL_PLAYER_STATE_CLOSED;
+    s_sail_in_use_mask &= ~(1u << _sp);
     return CELL_OK;
 }
 
@@ -169,17 +187,7 @@ s32 cellSailPlayerOpenStream(CellSailPlayerHandle handle, const char* path)
     /* path is a GUEST address; printing it as a host char* faulted here the
      * same way it did in CreateDescriptor. Copy it out of guest memory. */
     char path_host[512];
-    path_host[0] = '\0';
-    if (path) {
-        u32 ea = (u32)(uintptr_t)path;
-        size_t n = 0;
-        while (n < sizeof(path_host) - 1) {
-            char c = (char)vm_read8(ea + (u32)n);
-            if (!c) break;
-            path_host[n++] = c;
-        }
-        path_host[n] = '\0';
-    }
+    sail_read_guest_str((u32)(uintptr_t)path, path_host, sizeof(path_host));
     printf("[cellSail] PlayerOpenStream(%u, \"%s\") - stub\n", handle,
            path ? path_host : "null");
     const int _sp = sail_player_slot((u32)handle);
@@ -281,11 +289,7 @@ s32 cellSailPlayerGetStreamInfo(CellSailPlayerHandle handle, u32 streamIndex,
 s32 cellSailPlayerSetSoundAdapter(CellSailPlayerHandle handle, u32 index, void* adapter)
 {
     (void)index; (void)adapter;
-    u32 self_ea = (u32)handle;
-    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++)
-        if (s_sail_players[i].in_use && s_sail_players[i].self_ea == self_ea)
-            return CELL_OK;
-    return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
+    return (sail_player_slot((u32)handle) >= 0) ? CELL_OK : (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 }
 
 /* r3 is a CellSailPlayer* -- a GUEST POINTER, the same `pSelf` that
@@ -301,11 +305,7 @@ s32 cellSailPlayerSetSoundAdapter(CellSailPlayerHandle handle, u32 index, void* 
 s32 cellSailPlayerSetGraphicsAdapter(CellSailPlayerHandle handle, u32 index, void* adapter)
 {
     (void)index; (void)adapter;
-    u32 self_ea = (u32)handle;
-    for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++)
-        if (s_sail_players[i].in_use && s_sail_players[i].self_ea == self_ea)
-            return CELL_OK;
-    return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
+    return (sail_player_slot((u32)handle) >= 0) ? CELL_OK : (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
 }
 
 s32 cellSailPlayerCancel(CellSailPlayerHandle handle)
@@ -364,17 +364,7 @@ s32 cellSailPlayerCreateDescriptor(CellSailPlayerHandle handle,
      * memory first. The descriptor has always had a uri[512] field; nothing
      * ever filled it, so the URI was discarded even when it did not crash. */
     char uri_host[512];
-    uri_host[0] = '\0';
-    if (uri) {
-        u32 ea = (u32)(uintptr_t)uri;
-        size_t n = 0;
-        while (n < sizeof(uri_host) - 1) {
-            char c = (char)vm_read8(ea + (u32)n);
-            if (!c) break;
-            uri_host[n++] = c;
-        }
-        uri_host[n] = '\0';
-    }
+    size_t uri_len = sail_read_guest_str((u32)(uintptr_t)uri, uri_host, sizeof(uri_host));
 
     printf("[cellSail] CreateDescriptor(player=%u, type=%d, uri=\"%s\")\n", handle,
            streamType, uri ? uri_host : "null");
@@ -382,11 +372,10 @@ s32 cellSailPlayerCreateDescriptor(CellSailPlayerHandle handle,
 
     for (int i = 0; i < MAX_DESCRIPTORS; i++) {
         if (!s_descs[i].in_use) {
-            memset(&s_descs[i], 0, sizeof(SailDescriptor));
             s_descs[i].in_use = 1;
             s_descs[i].streamType = streamType;
             s_descs[i].player = handle;
-            snprintf(s_descs[i].uri, sizeof(s_descs[i].uri), "%s", uri_host);
+            memcpy(s_descs[i].uri, uri_host, uri_len + 1);
             vm_write32((u32)(uintptr_t)desc, (u32)i);   /* guest out-param */
             return CELL_OK;
         }
@@ -458,10 +447,11 @@ s32 cellSailDescriptorSetAutoSelection(CellSailDescriptorHandle desc, s32 enable
 
 s32 cellSailDescriptorGetUri(CellSailDescriptorHandle desc, char* uri, u32 maxLen)
 {
-    if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use || !uri)
+    if (desc >= MAX_DESCRIPTORS || !s_descs[desc].in_use || !uri || maxLen == 0)
         return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
-    strncpy(GUEST_PTR(uri, char*), s_descs[desc].uri, maxLen - 1);
-    uri[maxLen - 1] = '\0';
+    char* dst = (char*)(vm_base + (u32)(uintptr_t)uri);
+    strncpy(dst, s_descs[desc].uri, maxLen - 1);
+    dst[maxLen - 1] = '\0';
     return CELL_OK;
 }
 
@@ -488,7 +478,15 @@ s32 cellSailDescriptorGetUri(CellSailDescriptorHandle desc, char* uri, u32 maxLe
 
 static void sail_zero_guest(u32 ea, u32 n)
 {
-    for (u32 i = 0; i < n; i += 4) vm_write32(ea + i, 0);
+    if (PPU_MEM_UNLIKELY(g_ww_hi && ea < g_ww_hi && (u64)ea + n > g_ww_lo)) {
+        for (u32 i = 0; i < n; i += 4)
+            PS3_WW_CHECK(ea + i, 0u, 4);
+    }
+    vm_memset(ea, 0, n);
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+        for (u32 i = 0; i < n; i += 4)
+            ppu_resv_break_store(ea + i);
+    }
 }
 
 s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
@@ -512,12 +510,13 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
     sail_zero_guest(pSelf, SAIL_PLAYER_CLEAR);
 
     for (int i = 0; i < CELL_SAIL_PLAYER_MAX; i++) {
-        if (!s_sail_players[i].in_use) {
+        if (!(s_sail_in_use_mask & (1u << i))) {
             s_sail_players[i].in_use       = 1;
             s_sail_players[i].self_ea      = pSelf;
             s_sail_players[i].allocator_ea = pAllocator;
             s_sail_players[i].callback_ea  = pCallback;
             s_sail_players[i].arg_ea       = pUserParam;
+            s_sail_in_use_mask |= (1u << i);
             break;
         }
     }
@@ -528,6 +527,7 @@ s32 cellSailPlayerInitialize2(u32 pSelf, u32 pAllocator, u32 pCallback,
  * Same reasoning: zero it rather than leave the guest reading stale memory. */
 s32 cellSailSoundAdapterInitialize(u32 pSelf, u32 pCallbacks, u32 pArg)
 {
+    (void)pArg;
     printf("[cellSail] SoundAdapterInitialize(self=0x%08X funcs=0x%08X)\n",
            pSelf, pCallbacks);
     if (!pSelf) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
@@ -579,8 +579,19 @@ s32 cellSailMemAllocatorInitialize(CellSailMemAllocator* allocator,
            alloc_ea, funcs_ea);
     if (!alloc_ea) return (s32)CELL_SAIL_ERROR_INVALID_ARGUMENT;
     if (funcs_ea) {
-        vm_write32(alloc_ea + 0, vm_read32(funcs_ea + 0));   /* pAlloc */
-        vm_write32(alloc_ea + 4, vm_read32(funcs_ea + 4));   /* pFree  */
+        u8 raw8[8];
+        vm_memcpy_from(raw8, funcs_ea, 8);
+        if (PPU_MEM_UNLIKELY(g_ww_hi && alloc_ea < g_ww_hi && (u64)alloc_ea + 8u > g_ww_lo)) {
+            u32 p0, p1;
+            memcpy(&p0, raw8 + 0, 4); memcpy(&p1, raw8 + 4, 4);
+            PS3_WW_CHECK(alloc_ea + 0, ps3_bswap32(p0), 4);
+            PS3_WW_CHECK(alloc_ea + 4, ps3_bswap32(p1), 4);
+        }
+        vm_memcpy_to(alloc_ea, raw8, 8);
+        if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) {
+            ppu_resv_break_store(alloc_ea + 0);
+            ppu_resv_break_store(alloc_ea + 4);
+        }
     }
     return CELL_OK;
 }

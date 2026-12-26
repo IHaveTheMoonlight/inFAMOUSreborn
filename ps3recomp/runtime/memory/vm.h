@@ -93,17 +93,36 @@ extern uint32_t ppu_hle_inject_base;
  * 16 KB one that eats the bottom of the stack beside it. Everything that
  * changes protection goes through this, so guest-visible layout stays 4 KB
  * granular while the host operations are aligned to what the host needs. */
+/* Portable branch hints */
+#if defined(__clang__) || defined(__GNUC__)
+  #define VM_LIKELY(x)   __builtin_expect(!!(x), 1)
+  #define VM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+  #define VM_LIKELY(x)   (x)
+  #define VM_UNLIKELY(x) (x)
+#endif
+
 static inline uint32_t vm_host_page_size(void)
 {
 #ifdef _WIN32
     return VM_PAGE_SIZE;
 #else
     static uint32_t s_page = 0;
-    if (!s_page) {
+#if defined(__clang__) || defined(__GNUC__)
+    uint32_t p = __atomic_load_n(&s_page, __ATOMIC_RELAXED);
+    if (VM_UNLIKELY(!p)) {
+        long v = sysconf(_SC_PAGESIZE);
+        p = (v > 0) ? (uint32_t)v : VM_PAGE_SIZE;
+        __atomic_store_n(&s_page, p, __ATOMIC_RELAXED);
+    }
+    return p;
+#else
+    if (VM_UNLIKELY(!s_page)) {
         long v = sysconf(_SC_PAGESIZE);
         s_page = (v > 0) ? (uint32_t)v : VM_PAGE_SIZE;
     }
     return s_page;
+#endif
 #endif
 }
 
@@ -408,16 +427,18 @@ static inline uint32_t vm_to_guest(const void* host_ptr)
 
 static inline int vm_is_valid_addr(uint32_t addr)
 {
-    /* Check if address falls within a committed region */
-    if (addr >= VM_MAIN_MEM_BASE && addr < VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE)
-        return 1;
-    if (addr >= VM_STACK_BASE && addr < VM_STACK_BASE + VM_STACK_REGION)
-        return 1;
-    if (addr >= VM_SPU_BASE && addr < VM_SPU_BASE + 8 * VM_SPU_WINDOW_SIZE)
-        return 1;
-    if (addr >= VM_RSX_BASE && addr < VM_RSX_BASE + VM_RSX_SIZE)
-        return 1;
-    return 0;
+    /* Main memory [0x00010000, 0x10010000) overlaps RSX [0x10000000, 0x20000000),
+     * forming one contiguous valid range [VM_MAIN_MEM_BASE, VM_RSX_BASE + VM_RSX_SIZE). */
+    typedef char vm_main_rsx_contiguous_check[
+        ((VM_MAIN_MEM_BASE <= VM_RSX_BASE) &&
+         (VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE >= VM_RSX_BASE) &&
+         (VM_RSX_BASE + VM_RSX_SIZE >= VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE)) ? 1 : -1];
+    (void)sizeof(vm_main_rsx_contiguous_check);
+
+    const uint32_t in_main_rsx = (uint32_t)(addr - VM_MAIN_MEM_BASE) < (VM_RSX_BASE + VM_RSX_SIZE - VM_MAIN_MEM_BASE);
+    const uint32_t in_stack    = (uint32_t)(addr - VM_STACK_BASE)    < VM_STACK_REGION;
+    const uint32_t in_spu      = (uint32_t)(addr - VM_SPU_BASE)      < (8u * VM_SPU_WINDOW_SIZE);
+    return (int)(in_main_rsx | in_stack | in_spu);
 }
 
 #ifdef __cplusplus

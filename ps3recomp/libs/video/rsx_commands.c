@@ -349,6 +349,21 @@ static inline int rsx_diff_copy_tex8(rsx_texture_state* tex, const u32* src)
 #endif
 }
 
+/* Blind copy of one full 8-word fragment texture unit (used once the unit is
+ * already dirty, where change detection would only report a guaranteed rebuild). */
+static inline void rsx_store_tex8(rsx_texture_state* tex, const u32* src)
+{
+    u32* const dst = &tex->offset;
+#ifdef RSX_CMD_AVX2
+    _mm256_storeu_si256((__m256i*)dst, _mm256_loadu_si256((const __m256i*)src));
+#elif defined(RSX_CMD_SSE41)
+    _mm_storeu_si128((__m128i*)dst, _mm_loadu_si128((const __m128i*)src));
+    _mm_storeu_si128((__m128i*)(dst + 4), _mm_loadu_si128((const __m128i*)(src + 4)));
+#else
+    memcpy(dst, src, 8u * sizeof(u32));
+#endif
+}
+
 static inline void rsx_diff_copy_tconst(rsx_state* state, u32 base, const u32* src, u32 n)
 {
     u8* const dst = (u8*)&state->vertex_constants[0][0] + (size_t)base * 4u;
@@ -461,7 +476,14 @@ static inline int process_texture_method(rsx_state* state, u32 method, u32 data)
 
     rsx_texture_state* const tex = &state->textures[unit];
     u32* const slot = &tex->offset + (reg >> 2);
+    const u32 umask = 1u << unit;
 
+    /* Already queued for bind: overwrite directly, no change test or b8 probe
+     * needed (the bind path re-checks the format when it flushes the unit). */
+    if (state->texture_dirty_mask & umask) {
+        if (*slot != data) *slot = data;
+        return 0;
+    }
     if (*slot == data &&
         RSX_LIKELY(!g_rsx_tex_b8_maybe && ((tex->format >> 8) & 0x9Fu) != 0x81u))
         return 0;
@@ -469,7 +491,7 @@ static inline int process_texture_method(rsx_state* state, u32 method, u32 data)
     *slot = data;
     tex->dirty = 1;
     state->texture_dirty = 1;
-    state->texture_dirty_mask |= (1u << unit);
+    state->texture_dirty_mask |= umask;
     return 0;
 }
 
@@ -1647,6 +1669,18 @@ int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
                         const u32 rem = n - i;
                         const u32 take = (rem < space) ? rem : space;
                         rsx_texture_state* const tex = &state->textures[unit];
+                        const u32 umask = 1u << unit;
+                        if (state->texture_dirty_mask & umask) {
+                            /* Unit already queued for bind: overwrite without
+                             * change detection; dirty flags are already set. */
+                            if (take == 8u && reg == 0u) {
+                                rsx_store_tex8(tex, args + i);
+                            } else {
+                                memcpy(&tex->offset + (reg >> 2), args + i, take * sizeof(u32));
+                            }
+                            i += take;
+                            continue;
+                        }
                         int uchg;
                         if (take == 8u && reg == 0u) {
                             uchg = rsx_diff_copy_tex8(tex, args + i);
@@ -1655,7 +1689,7 @@ int rsx_process_command_buffer(rsx_state* state, const u32* buf, u32 size)
                         }
                         if (uchg || RSX_UNLIKELY(g_rsx_tex_b8_maybe || ((tex->format >> 8) & 0x9Fu) == 0x81u)) {
                             tex->dirty = 1;
-                            dmask |= (1u << unit);
+                            dmask |= umask;
                         }
                         i += take;
                     }

@@ -300,6 +300,24 @@ static void vtx_const_fold(rsx_dispatch* rsx, u32 m, u32 arg)
     }
 }
 
+/* Cold RSX_CONST_LOG diagnostic: kept out of rsx_dispatch_method's hot path.
+ * s_const_log_lo == -1 means disabled, -2 means "parse env on first upload". */
+static int s_const_log_lo = -2, s_const_log_hi = 0, s_const_log_n = 0;
+static void rsx_dispatch_const_log(u32 slot, u32 word, u32 arg, u32 method, u32 load_id)
+{
+    if (s_const_log_lo == -2) {
+        const char* e = getenv("RSX_CONST_LOG");
+        s_const_log_lo = -1;
+        if (e) sscanf(e, "%d,%d", &s_const_log_lo, &s_const_log_hi);
+    }
+    if (s_const_log_lo >= 0 && (int)slot >= s_const_log_lo &&
+        (int)slot <= s_const_log_hi && s_const_log_n < 400) {
+        s_const_log_n++;
+        fprintf(stderr, "[const-load] c[%u].%c = 0x%08X (method 0x%04X id=%u)\n", slot,
+                "xyzw"[word & 3], arg, method, load_id);
+    }
+}
+
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
 {
     method &= 0xFFFFC;
@@ -309,7 +327,7 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
      * vp[] and constants[]: Tornado Outbreak's c[461] held two copies of a
      * "load constant 461" command header, i.e. FIFO words stored as shader
      * constants. Drop it, and say what it was. */
-    if (idx >= RSX_DSP_NUM_REGS) {
+    if (__builtin_expect(idx >= RSX_DSP_NUM_REGS, 0)) {
         static int n = 0;
         if ((n < 8 && n++ < 8))
             fprintf(stderr, "[rsx-dispatch] method 0x%05X (arg 0x%08X) out of range -- dropped\n",
@@ -318,6 +336,21 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     }
     rsx->seen[idx]++;
     rsx->regs[idx] = arg;
+
+    /* Transform constant upload window (hot: the bulk of submitted methods):
+     * word i of the burst writes constants[VP_UPLOAD_CONST_ID + i/4][i%4];
+     * the load pointer does NOT advance. */
+    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) {
+        const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
+        const u32 load_id = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
+        const u32 slot = load_id + (word >> 2);
+        if (slot < RSX_DSP_NUM_CONSTANTS)
+            rsx->constants[slot][word & 3] = arg;
+        if (__builtin_expect(s_const_log_lo != -1, 0))
+            rsx_dispatch_const_log(slot, word, arg, method, load_id);
+        return;
+    }
+
     if ((method >= 0x1500 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) ||
         (method >= 0x0A80 && method < 0x0B00))
         vtx_const_fold(rsx, method, arg);
@@ -333,25 +366,6 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
             rsx->vp[pos] = arg;
         if (lane == 3)
             (*load)++;
-        return;
-    }
-
-    /* Transform constant upload window: word i of the burst writes
-     * constants[VP_UPLOAD_CONST_ID + i/4][i%4]; the load pointer does NOT
-     * advance. */
-    if (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4) {
-        const u32 word = (method - M_VP_UPLOAD_CONST) >> 2;
-        const u32 slot = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] + (word >> 2);
-        if (slot < RSX_DSP_NUM_CONSTANTS)
-            rsx->constants[slot][word & 3] = arg;
-        /* RSX_CONST_LOG=<lo>,<hi>: every transform-constant upload into that
-         * slot range (first 400) -- what a shader's constants really were. */
-        { static int lo = -2, hi = 0, n = 0;
-          if (lo == -2) { const char* e = getenv("RSX_CONST_LOG"); lo = -1;
-                          if (e) sscanf(e, "%d,%d", &lo, &hi); }
-          if (lo >= 0 && (int)slot >= lo && (int)slot <= hi && n < 400) { n++;
-              fprintf(stderr, "[const-load] c[%u].%c = 0x%08X (method 0x%04X id=%u)\n", slot,
-                      "xyzw"[word & 3], arg, method, rsx->regs[M_VP_UPLOAD_CONST_ID >> 2]); } }
         return;
     }
 

@@ -1705,7 +1705,23 @@ static void v243c_fence_note(void)
 }
 void cellGcm_ref_on_poll(void)
 {
-    if (__builtin_expect(v243c_rfbound_on_fast(), 0)) v243c_fence_note();   /* v243C RFBOUND */
+    /* Dry fast-path counters, merged into the [REFPOLL] report below. */
+    static unsigned long long s_fast_dry_polls;
+    static unsigned long long s_fast_dry_where[8];
+    const int rfbound = v243c_rfbound_on_fast();
+    if (__builtin_expect(rfbound, 0)) v243c_fence_note();   /* v243C RFBOUND */
+    /* Common spin state: the fence queue is empty. Skip the SRW lock and QPC
+     * read entirely; still coalesce the dry kick so the FIFO thread wakes and
+     * walks the newly posted commands. */
+    if (__builtin_expect(GCM_ATOMIC_LOAD_RELX_U32(&s_ref_qhead) ==
+                         GCM_ATOMIC_LOAD_ACQ_U32(&s_ref_qtail) && !rfbound, 1)) {
+        __atomic_fetch_add(&s_fast_dry_polls, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&s_fast_dry_where[g_fifo_where & 7], 1u, __ATOMIC_RELAXED);
+        HANDLE ev = (HANDLE)GCM_ATOMIC_LOAD_ACQ_PTR(&s_gcm_kick_ev);
+        if (ev && !InterlockedExchange(&s_gcm_kick_pending, 1))
+            SetEvent(ev);
+        return;
+    }
     /* Pace: leave each published value observable for >= ~200us of spins
      * (equality-waiters at any poll rate see every value; still ~5000/s so
      * loading's fence storms clear in seconds, not minutes). */
@@ -1755,6 +1771,9 @@ void cellGcm_ref_on_poll(void)
     }
     if (__builtin_expect(!st_t0, 0)) st_t0 = now.QuadPart;
     else if (__builtin_expect(now.QuadPart - st_t0 >= s_rep_interval, 0)) {
+        const unsigned long long fd = __atomic_exchange_n(&s_fast_dry_polls, 0ull, __ATOMIC_RELAXED);
+        st_polls += fd; st_dry += fd;
+        for (int k = 0; k < 8; k++) s_dry_where[k] += __atomic_exchange_n(&s_fast_dry_where[k], 0ull, __ATOMIC_RELAXED);
         fprintf(stderr, "[REFPOLL] 10s: %llu ref polls, %.1f%% with a drained fence queued (mean depth %.2f), %.1f%% dry (FIFO behind); gap %lld us (ab mask %d)%c",
                 st_polls, st_polls ? 100.0 * st_queued / st_polls : 0.0, st_queued ? (double)st_depth / st_queued : 0.0,
                 st_polls ? 100.0 * st_dry / st_polls : 0.0, (long long)(min_gap * 1000000 / s_freq.QuadPart), g_ab_mask, 10);
@@ -2147,6 +2166,367 @@ static const u8 s_gcm_mblk[128] = {
     [0x1CC0u >> 6] = GCM_MBLK_VD4F,
 };
 
+#ifdef GCM_TC_VEC_X86
+/* AVX2 builds: keep the non-texture block handlers inline in the walker loop.
+ * Outlining them pushes the walker over its register budget and adds a
+ * caller-save spill around every vertex/texture-control block, which measured
+ * slower on both gcc and clang AVX2 builds. */
+#define GCM_MBLK_SLOW_ATTR GCM_FORCEINLINE
+#else
+#define GCM_MBLK_SLOW_ATTR GCM_NOINLINE
+#endif
+static GCM_MBLK_SLOW_ATTR int gcm_fifo_handle_mblk_slow(rsx_state* GCM_RESTRICT const st,
+    u32 blk, u32 method, u32 count, const u8* const args,
+    u32 last_method, u32 getoff, int drain_tv)
+{
+    extern volatile u32 g_rsx_vattr_gen;
+    extern volatile u32 g_rsx_vp_gen;
+    const u32 bytes = count << 2;
+    switch (blk) {
+                case GCM_MBLK_VP: {
+                    if (__builtin_expect(last_method >= NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u, 0)) break;
+                    u32 wp = st->vp_ucode_write;
+                    if (__builtin_expect(wp + bytes <= sizeof(st->vp_ucode), 1)) {
+                        const int grew = (wp + bytes > st->vp_ucode_bytes);
+                        u8* const dst = &st->vp_ucode[wp];
+                        u32 k = 0;
+                        int changed = grew;
+#ifdef GCM_TC_VEC_X86
+                        const __m256i sw256 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                                               3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                        if (!grew) {
+                            for (; k + 8u <= count; k += 8u) {
+                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
+                                const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + 4u * k));
+                                const __m256i x = _mm256_xor_si256(nv, ov);
+                                if (__builtin_expect(!_mm256_testz_si256(x, x), 0)) {
+                                    _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                                    changed = 1;
+                                }
+                            }
+                        } else {
+                            for (; k + 8u <= count; k += 8u) {
+                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
+                                _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
+                            }
+                        }
+                        if (k + 4u <= count) {
+                            const __m128i sw128 = _mm256_castsi256_si128(sw256);
+                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                            if (!grew) {
+                                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
+                                const __m128i x = _mm_xor_si128(nv, ov);
+                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
+                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                                    changed = 1;
+                                }
+                            } else {
+                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                            }
+                            k += 4u;
+                        }
+#elif defined(GCM_TC_SSE41_X86)
+                        const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                        if (!grew) {
+                            for (; k + 4u <= count; k += 4u) {
+                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
+                                const __m128i x = _mm_xor_si128(nv, ov);
+                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
+                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                                    changed = 1;
+                                }
+                            }
+                        } else {
+                            for (; k + 4u <= count; k += 4u) {
+                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
+                            }
+                        }
+#endif
+                        for (; k < count; k++) {
+                            const u32 d = gcm_read_be32_direct(args + 4u * k);
+                            if (!grew) {
+                                u32 old; memcpy(&old, dst + 4u * k, 4);
+                                if (old != d) { memcpy(dst + 4u * k, &d, 4); changed = 1; }
+                            } else {
+                                memcpy(dst + 4u * k, &d, 4);
+                            }
+                        }
+                        wp += bytes;
+                        st->vp_ucode_write = wp;
+                        if (grew) st->vp_ucode_bytes = wp;
+                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+                    } else {
+                        int changed = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 d = gcm_read_be32_direct(args + 4u * i);
+                            if (wp + 4u <= sizeof(st->vp_ucode)) {
+                                u32 old; memcpy(&old, &st->vp_ucode[wp], 4);
+                                const int grew = (wp + 4u > st->vp_ucode_bytes);
+                                if (old != d || grew) {
+                                    memcpy(&st->vp_ucode[wp], &d, 4);
+                                    if (grew) st->vp_ucode_bytes = wp + 4u;
+                                    changed = 1;
+                                }
+                                wp += 4u;
+                            }
+                        }
+                        st->vp_ucode_write = wp;
+                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
+                    }
+                    return 0;
+                }
+                case GCM_MBLK_VOFF: {
+                    if (__builtin_expect(last_method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u, 0)) break;
+                    const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
+                    u32 chg = 0;
+                    for (u32 i = 0; i < count; i++) {
+                        const u32 d = gcm_read_be32_direct(args + 4u * i);
+                        rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
+                        if (a->offset != d) { a->offset = d; chg = 1; }
+                    }
+                    if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
+                    return 0;
+                }
+                case GCM_MBLK_VFMT: {
+                    if (__builtin_expect(last_method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u, 0)) break;
+                    const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
+                    u32 chg = 0;
+                    for (u32 i = 0; i < count; i++) {
+                        const u32 d = gcm_read_be32_direct(args + 4u * i);
+                        rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
+                        if (a->format != d) {
+                            const u32 sz = (d >> 4) & 0xFu;
+                            a->type = d & 0xFu;
+                            a->size = sz;
+                            a->stride = (d >> 8) & 0xFFu;
+                            a->frequency = d >> 16;
+                            a->enabled = (sz != 0u);
+                            a->format = d;
+                            chg = 1;
+                        }
+                    }
+                    if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
+                    return 0;
+                }
+                case GCM_MBLK_TC3: {
+                    if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u, 0)) break;
+                    const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
+                    u32 dmask = 0;
+                    for (u32 i = 0; i < count; i++) {
+                        const u32 d = gcm_read_be32_direct(args + 4u * i);
+                        rsx_texture_state* const t = &st->textures[unit0 + i];
+                        if (t->control3 != d) {
+                            t->control3 = d;
+                            t->dirty = 1;
+                            dmask |= (1u << (unit0 + i));
+                        }
+                    }
+                    if (dmask) {
+                        st->texture_dirty_mask |= dmask;
+                        st->texture_dirty = 1;
+                    }
+                    return 0;
+                }
+                case GCM_MBLK_VD4F: {
+                    if (__builtin_expect(last_method >= 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u || st->in_begin_end, 0)) break;
+                    u32* const dst = (u32*)&st->vertex_data4f[0][0] + ((method - 0x1C00u) >> 2);
+                    u32 chg = 0;
+                    u32 k = 0;
+#ifdef GCM_TC_SSE41_X86
+                    if (__builtin_expect(drain_tv, 1)) {
+#ifdef GCM_TC_VEC_X86
+                        const __m256i sw256 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                                               3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                        for (; k + 8u <= count; k += 8u) {
+                            const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
+                            const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
+                            const __m256i x = _mm256_xor_si256(nv, ov);
+                            if (!_mm256_testz_si256(x, x)) {
+                                _mm256_storeu_si256((__m256i*)(dst + k), nv);
+                                chg = 1;
+                            }
+                        }
+                        if (k + 4u <= count) {
+                            const __m128i sw128 = _mm256_castsi256_si128(sw256);
+                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+                            const __m128i x = _mm_xor_si128(nv, ov);
+                            if (!_mm_testz_si128(x, x)) {
+                                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                                chg = 1;
+                            }
+                            k += 4u;
+                        }
+#else
+                        const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                        for (; k + 4u <= count; k += 4u) {
+                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
+                            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+                            const __m128i x = _mm_xor_si128(nv, ov);
+                            if (!_mm_testz_si128(x, x)) {
+                                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                                chg = 1;
+                            }
+                        }
+#endif
+                    }
+#endif
+                    for (; k < count; k++) {
+                        const u32 d = gcm_read_be32_direct(args + 4u * k);
+                        if (dst[k] != d) { dst[k] = d; chg = 1; }
+                    }
+                    if (chg) g_rsx_vattr_gen++;
+                    return 0;
+                }
+                case GCM_MBLK_VP_REC: {
+                    if (method >= 0x0A20u && last_method < 0x0A40u) {
+                        u32* const dst = (u32*)&st->viewport_offset[0] + ((method - 0x0A20u) >> 2);
+                        for (u32 i = 0; i < count; i++) dst[i] = gcm_read_be32_direct(args + 4u * i);
+                        return 0;
+                    }
+                    if (method >= NV4097_SET_VIEWPORT_HORIZONTAL && last_method <= NV4097_SET_VIEWPORT_VERTICAL) {
+                        int chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                            if (m == NV4097_SET_VIEWPORT_HORIZONTAL) {
+                                const u32 vx = d & 0xFFFFu, vw = d >> 16;
+                                if (st->viewport_x != vx || st->viewport_w != vw) { st->viewport_x = vx; st->viewport_w = vw; chg = 1; }
+                            } else {
+                                const u32 vy = d & 0xFFFFu, vh = d >> 16;
+                                if (st->viewport_y != vy || st->viewport_h != vh) { st->viewport_y = vy; st->viewport_h = vh; chg = 1; }
+                            }
+                        }
+                        if (chg) st->viewport_dirty = 1;
+                        return 0;
+                    }
+                    return 1;
+                }
+                case GCM_MBLK_SCISSOR: {
+                    if (method >= NV4097_SET_SCISSOR_HORIZONTAL && last_method <= NV4097_SET_SCISSOR_VERTICAL) {
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                            if (m == NV4097_SET_SCISSOR_HORIZONTAL) { st->scissor_x = d & 0xFFFFu; st->scissor_w = d >> 16; }
+                            else { st->scissor_y = d & 0xFFFFu; st->scissor_h = d >> 16; }
+                        }
+                        return 0;
+                    }
+                    return 1;
+                }
+                case GCM_MBLK_DEPTH: {
+                    if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
+                        int chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                            if (m == NV4097_SET_DEPTH_FUNC) { if (st->depth_func != d) { st->depth_func = d; chg = 1; } }
+                            else if (m == NV4097_SET_DEPTH_MASK) { const int v = d ? 1 : 0; if (st->depth_mask != v) { st->depth_mask = v; chg = 1; } }
+                            else { const int v = d ? 1 : 0; if (st->depth_test_enable != v) { st->depth_test_enable = v; chg = 1; } }
+                        }
+                        if (chg) st->depth_dirty = 1;
+                        return 0;
+                    }
+                    return 1;
+                }
+                case GCM_MBLK_300: {
+                    if (method >= NV4097_SET_ALPHA_TEST_ENABLE && last_method <= NV4097_SET_ALPHA_REF) {
+                        int chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                            if (m == NV4097_SET_ALPHA_TEST_ENABLE) { const int v = d ? 1 : 0; if (st->alpha_test_enable != v) { st->alpha_test_enable = v; chg = 1; } }
+                            else if (m == NV4097_SET_ALPHA_FUNC) { if (st->alpha_func != d) { st->alpha_func = d; chg = 1; } }
+                            else { if (st->alpha_ref != d) { st->alpha_ref = d; chg = 1; } }
+                        }
+                        if (chg) st->alpha_dirty = 1;
+                        return 0;
+                    }
+                    if (method >= NV4097_SET_BLEND_ENABLE && last_method <= NV4097_SET_BLEND_FUNC_DFACTOR) {
+                        int chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                            if (m == NV4097_SET_BLEND_ENABLE) { const int v = d ? 1 : 0; if (st->blend_enable != v) { st->blend_enable = v; chg = 1; } }
+                            else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) { if (st->blend_sfactor != d) { st->blend_sfactor = d; chg = 1; } }
+                            else { if (st->blend_dfactor != d) { st->blend_dfactor = d; chg = 1; } }
+                        }
+                        if (chg) st->blend_dirty = 1;
+                        return 0;
+                    }
+                    if (method >= 0x0328u && last_method <= 0x0364u) {
+                        int chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                            switch (m) {
+                            case 0x0328u: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; chg = 1; } break; }
+                            case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; chg = 1; } break;
+                            case 0x0330u: if (st->stencil_func != d) { st->stencil_func = d; chg = 1; } break;
+                            case 0x0334u: if (st->stencil_ref != d) { st->stencil_ref = d; chg = 1; } break;
+                            case 0x0338u: if (st->stencil_mask != d) { st->stencil_mask = d; chg = 1; } break;
+                            case 0x033Cu: if (st->stencil_op_fail != d) { st->stencil_op_fail = d; chg = 1; } break;
+                            case 0x0340u: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; chg = 1; } break;
+                            case 0x0344u: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; chg = 1; } break;
+                            case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; chg = 1; } break; }
+                            case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; chg = 1; } break;
+                            case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; chg = 1; } break;
+                            case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; chg = 1; } break;
+                            case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; chg = 1; } break;
+                            case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; chg = 1; } break;
+                            case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; chg = 1; } break;
+                            case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; chg = 1; } break;
+                            }
+                        }
+                        if (chg) st->stencil_dirty = 1;
+                        return 0;
+                    }
+                    return 1;
+                }
+                case GCM_MBLK_SURF: {
+                    if ((method >= 0x0200u && last_method <= 0x0220u) ||
+                        (method >= 0x0280u && last_method <= 0x028Cu)) {
+                        int chg = 0;
+                        for (u32 i = 0; i < count; i++) {
+                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
+                            switch (m) {
+                            case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
+                                const u32 sx = d & 0xFFFFu, sw = d >> 16;
+                                if (st->surface_clip_x != sx || st->surface_clip_w != sw) { st->surface_clip_x = sx; st->surface_clip_w = sw; chg = 1; }
+                                break;
+                            }
+                            case NV4097_SET_SURFACE_CLIP_VERTICAL: {
+                                const u32 sy = d & 0xFFFFu, sh = d >> 16;
+                                if (st->surface_clip_y != sy || st->surface_clip_h != sh) { st->surface_clip_y = sy; st->surface_clip_h = sh; chg = 1; }
+                                break;
+                            }
+                            case NV4097_SET_SURFACE_FORMAT:          if (st->surface_format != d) { st->surface_format = d; chg = 1; } break;
+                            case NV4097_SET_SURFACE_PITCH_A:         st->surface_color_pitch[0] = d; break;
+                            case NV4097_SET_SURFACE_COLOR_AOFFSET:   if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; chg = 1; } break;
+                            case NV4097_SET_SURFACE_ZETA_OFFSET:     if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; chg = 1; } break;
+                            case NV4097_SET_SURFACE_COLOR_BOFFSET:   if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; chg = 1; } break;
+                            case NV4097_SET_SURFACE_PITCH_B:         st->surface_color_pitch[1] = d; break;
+                            case NV4097_SET_SURFACE_COLOR_TARGET:    if (st->color_target != d) { st->color_target = d; chg = 1; } break;
+                            case NV4097_SET_SURFACE_PITCH_C:         st->surface_color_pitch[2] = d; break;
+                            case NV4097_SET_SURFACE_PITCH_D:         st->surface_color_pitch[3] = d; break;
+                            case NV4097_SET_SURFACE_COLOR_COFFSET:   if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; chg = 1; } break;
+                            case NV4097_SET_SURFACE_COLOR_DOFFSET:   if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; chg = 1; } break;
+                            }
+                        }
+                        if (chg) st->surface_dirty = 1;
+                        return 0;
+                    }
+                    return 1;
+                }
+                case GCM_MBLK_SEMA: {
+                    if (__builtin_expect((method - 0x64u) <= 8u, 0)) {
+                        if (gcm_fifo_handle_sema(getoff, 0u, method, count)) return 2;
+                        return 0;
+                    }
+                    return 1;
+                }
+    default:
+        break;
+    }
+    return 1;
+}
+
 static GCM_NOINLINE void gcm_fifo_walk_fast(
     rsx_state* GCM_RESTRICT const st, const u8* const vm,
     u32* const p_getoff, u32* const p_last_ring_off,
@@ -2173,11 +2553,9 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
 
     u32 getoff = *p_getoff;
     u32 last_ring_off = *p_last_ring_off;
-    u32 calloff = s_fifo_calloff;
     int budget = *p_budget;
     u32 cur_io_page = 0xFFFFFFFFu;
     const u8* cur_page_ptr = NULL;
-    u32 pf_off = 0u;
 
     while (getoff != put && budget-- > 0) {
         const u32 get_page = getoff >> 20;
@@ -2196,18 +2574,8 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
             }
             cur_io_page = get_page;
             cur_page_ptr = vm + ((u32)ep << 20);
-            pf_off = 0u;
         }
         const u8* const pword = cur_page_ptr + get_off;
-        if (__builtin_expect(get_off >= pf_off, 0)) {
-            if (get_off + 512u <= 0x100000u) {
-                GCM_PREFETCH_R(pword + 256u);
-                GCM_PREFETCH_R(pword + 320u);
-                GCM_PREFETCH_R(pword + 384u);
-                GCM_PREFETCH_R(pword + 448u);
-            }
-            pf_off = get_off + 256u;
-        }
         const u32 w = gcm_read_be32_direct(pword);
         if (getoff < put) last_ring_off = getoff + 4u;
 
@@ -2477,9 +2845,9 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
 
                 /* 3. Contiguous register-block packets: O(1) 64-byte bucket table dispatch. */
                 const u32 last_method = method + bytes - 4u;
-                switch (s_gcm_mblk[method >> 6]) {
-                case GCM_MBLK_TEX: {
-                    if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u, 0)) break;
+                const u32 mblk = s_gcm_mblk[method >> 6];
+                if (mblk == GCM_MBLK_TEX) {
+                    if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_OFFSET + RSX_MAX_TEXTURES * 0x20u, 0)) goto mblk_unhandled;
                     const u32 base0 = method - NV4097_SET_TEXTURE_OFFSET;
                     const u32 unit0 = base0 >> 5;
                     const u32 reg0 = base0 & 0x1Fu;
@@ -2489,17 +2857,22 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
                                                                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
                         rsx_texture_state* const t = &st->textures[unit0];
                         const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)args), sw256);
-                        const __m256i ov = _mm256_loadu_si256((const __m256i*)&t->offset);
-                        const __m256i diff = _mm256_xor_si256(nv, ov);
-                        if (!_mm256_testz_si256(diff, diff)) {
+                        const u32 umask = 1u << unit0;
+                        if (st->texture_dirty_mask & umask) {
                             _mm256_storeu_si256((__m256i*)&t->offset, nv);
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
-                        } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
+                        } else {
+                            const __m256i ov = _mm256_loadu_si256((const __m256i*)&t->offset);
+                            const __m256i diff = _mm256_xor_si256(nv, ov);
+                            if (!_mm256_testz_si256(diff, diff)) {
+                                _mm256_storeu_si256((__m256i*)&t->offset, nv);
+                                t->dirty = 1;
+                                st->texture_dirty_mask |= umask;
+                                st->texture_dirty = 1;
+                            } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                t->dirty = 1;
+                                st->texture_dirty_mask |= umask;
+                                st->texture_dirty = 1;
+                            }
                         }
                         getoff = next_off;
                         continue;
@@ -2510,19 +2883,27 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
                         rsx_texture_state* const t = &st->textures[unit0];
                         const __m128i nv0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)args), sw128);
                         const __m128i nv1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 16)), sw128);
-                        const __m128i ov0 = _mm_loadu_si128((const __m128i*)&t->offset);
-                        const __m128i ov1 = _mm_loadu_si128((const __m128i*)&t->control1);
-                        const __m128i diff = _mm_or_si128(_mm_xor_si128(nv0, ov0), _mm_xor_si128(nv1, ov1));
-                        if (!_mm_testz_si128(diff, diff)) {
+                        const u32 umask = 1u << unit0;
+                        if (st->texture_dirty_mask & umask) {
+                            /* Unit already queued for bind: values can be overwritten directly without
+                             * the identical-value test; dirty state is already set. */
                             _mm_storeu_si128((__m128i*)&t->offset, nv0);
                             _mm_storeu_si128((__m128i*)&t->control1, nv1);
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
-                        } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
-                            t->dirty = 1;
-                            st->texture_dirty_mask |= (1u << unit0);
-                            st->texture_dirty = 1;
+                        } else {
+                            const __m128i ov0 = _mm_loadu_si128((const __m128i*)&t->offset);
+                            const __m128i ov1 = _mm_loadu_si128((const __m128i*)&t->control1);
+                            const __m128i diff = _mm_or_si128(_mm_xor_si128(nv0, ov0), _mm_xor_si128(nv1, ov1));
+                            if (!_mm_testz_si128(diff, diff)) {
+                                _mm_storeu_si128((__m128i*)&t->offset, nv0);
+                                _mm_storeu_si128((__m128i*)&t->control1, nv1);
+                                t->dirty = 1;
+                                st->texture_dirty_mask |= umask;
+                                st->texture_dirty = 1;
+                            } else if (__builtin_expect(g_rsx_tex_b8_maybe || ((t->format >> 8) & 0x9Fu) == 0x81u, 0)) {
+                                t->dirty = 1;
+                                st->texture_dirty_mask |= umask;
+                                st->texture_dirty = 1;
+                            }
                         }
                         getoff = next_off;
                         continue;
@@ -2587,361 +2968,19 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
                     getoff = next_off;
                     continue;
                 }
-                case GCM_MBLK_VP: {
-                    if (__builtin_expect(last_method >= NV4097_SET_TRANSFORM_PROGRAM + 32u * 4u, 0)) break;
-                    u32 wp = st->vp_ucode_write;
-                    if (__builtin_expect(wp + bytes <= sizeof(st->vp_ucode), 1)) {
-                        const int grew = (wp + bytes > st->vp_ucode_bytes);
-                        u8* const dst = &st->vp_ucode[wp];
-                        u32 k = 0;
-                        int changed = grew;
-#ifdef GCM_TC_VEC_X86
-                        const __m256i sw256 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                                                               3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-                        if (!grew) {
-                            for (; k + 8u <= count; k += 8u) {
-                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
-                                const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + 4u * k));
-                                const __m256i x = _mm256_xor_si256(nv, ov);
-                                if (__builtin_expect(!_mm256_testz_si256(x, x), 0)) {
-                                    _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
-                                    changed = 1;
-                                }
-                            }
-                        } else {
-                            for (; k + 8u <= count; k += 8u) {
-                                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
-                                _mm256_storeu_si256((__m256i*)(dst + 4u * k), nv);
-                            }
-                        }
-                        if (k + 4u <= count) {
-                            const __m128i sw128 = _mm256_castsi256_si128(sw256);
-                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                            if (!grew) {
-                                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
-                                const __m128i x = _mm_xor_si128(nv, ov);
-                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
-                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
-                                    changed = 1;
-                                }
-                            } else {
-                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
-                            }
-                            k += 4u;
-                        }
-#elif defined(GCM_TC_SSE41_X86)
-                        const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-                        if (!grew) {
-                            for (; k + 4u <= count; k += 4u) {
-                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + 4u * k));
-                                const __m128i x = _mm_xor_si128(nv, ov);
-                                if (__builtin_expect(!_mm_testz_si128(x, x), 0)) {
-                                    _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
-                                    changed = 1;
-                                }
-                            }
-                        } else {
-                            for (; k + 4u <= count; k += 4u) {
-                                const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                                _mm_storeu_si128((__m128i*)(dst + 4u * k), nv);
-                            }
-                        }
-#endif
-                        for (; k < count; k++) {
-                            const u32 d = gcm_read_be32_direct(args + 4u * k);
-                            if (!grew) {
-                                u32 old; memcpy(&old, dst + 4u * k, 4);
-                                if (old != d) { memcpy(dst + 4u * k, &d, 4); changed = 1; }
-                            } else {
-                                memcpy(dst + 4u * k, &d, 4);
-                            }
-                        }
-                        wp += bytes;
-                        st->vp_ucode_write = wp;
-                        if (grew) st->vp_ucode_bytes = wp;
-                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
-                    } else {
-                        int changed = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 d = gcm_read_be32_direct(args + 4u * i);
-                            if (wp + 4u <= sizeof(st->vp_ucode)) {
-                                u32 old; memcpy(&old, &st->vp_ucode[wp], 4);
-                                const int grew = (wp + 4u > st->vp_ucode_bytes);
-                                if (old != d || grew) {
-                                    memcpy(&st->vp_ucode[wp], &d, 4);
-                                    if (grew) st->vp_ucode_bytes = wp + 4u;
-                                    changed = 1;
-                                }
-                                wp += 4u;
-                            }
-                        }
-                        st->vp_ucode_write = wp;
-                        if (changed) { g_rsx_vp_gen++; st->vp_dirty = 1; }
-                    }
-                    getoff = next_off;
-                    continue;
-                }
-                case GCM_MBLK_VOFF: {
-                    if (__builtin_expect(last_method >= NV4097_SET_VERTEX_DATA_ARRAY_OFFSET + RSX_MAX_VERTEX_ATTRIBS * 4u, 0)) break;
-                    const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_OFFSET) >> 2;
-                    u32 chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
-                        if (a->offset != d) { a->offset = d; chg = 1; }
-                    }
-                    if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
-                    getoff = next_off;
-                    continue;
-                }
-                case GCM_MBLK_VFMT: {
-                    if (__builtin_expect(last_method >= NV4097_SET_VERTEX_DATA_ARRAY_FORMAT + RSX_MAX_VERTEX_ATTRIBS * 4u, 0)) break;
-                    const u32 index = (method - NV4097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 2;
-                    u32 chg = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        rsx_vertex_attrib* const a = &st->vertex_attribs[index + i];
-                        if (a->format != d) {
-                            const u32 sz = (d >> 4) & 0xFu;
-                            a->type = d & 0xFu;
-                            a->size = sz;
-                            a->stride = (d >> 8) & 0xFFu;
-                            a->frequency = d >> 16;
-                            a->enabled = (sz != 0u);
-                            a->format = d;
-                            chg = 1;
-                        }
-                    }
-                    if (chg) { st->vertex_dirty = 1; g_rsx_vattr_gen++; }
-                    getoff = next_off;
-                    continue;
-                }
-                case GCM_MBLK_TC3: {
-                    if (__builtin_expect(last_method >= NV4097_SET_TEXTURE_CONTROL3 + RSX_MAX_TEXTURES * 4u, 0)) break;
-                    const u32 unit0 = (method - NV4097_SET_TEXTURE_CONTROL3) >> 2;
-                    u32 dmask = 0;
-                    for (u32 i = 0; i < count; i++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * i);
-                        rsx_texture_state* const t = &st->textures[unit0 + i];
-                        if (t->control3 != d) {
-                            t->control3 = d;
-                            t->dirty = 1;
-                            dmask |= (1u << (unit0 + i));
-                        }
-                    }
-                    if (dmask) {
-                        st->texture_dirty_mask |= dmask;
-                        st->texture_dirty = 1;
-                    }
-                    getoff = next_off;
-                    continue;
-                }
-                case GCM_MBLK_VD4F: {
-                    if (__builtin_expect(last_method >= 0x1C00u + RSX_MAX_VERTEX_ATTRIBS * 16u || st->in_begin_end, 0)) break;
-                    u32* const dst = (u32*)&st->vertex_data4f[0][0] + ((method - 0x1C00u) >> 2);
-                    u32 chg = 0;
-                    u32 k = 0;
+                if (mblk != GCM_MBLK_NONE) {
+                    const int mr = gcm_fifo_handle_mblk_slow(st, mblk, method, count, args,
+                                                              last_method, getoff,
 #ifdef GCM_TC_SSE41_X86
-                    if (__builtin_expect(drain_tv, 1)) {
-#ifdef GCM_TC_VEC_X86
-                        const __m256i sw256 = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
-                                                               3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-                        for (; k + 8u <= count; k += 8u) {
-                            const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(args + 4u * k)), sw256);
-                            const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
-                            const __m256i x = _mm256_xor_si256(nv, ov);
-                            if (!_mm256_testz_si256(x, x)) {
-                                _mm256_storeu_si256((__m256i*)(dst + k), nv);
-                                chg = 1;
-                            }
-                        }
-                        if (k + 4u <= count) {
-                            const __m128i sw128 = _mm256_castsi256_si128(sw256);
-                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
-                            const __m128i x = _mm_xor_si128(nv, ov);
-                            if (!_mm_testz_si128(x, x)) {
-                                _mm_storeu_si128((__m128i*)(dst + k), nv);
-                                chg = 1;
-                            }
-                            k += 4u;
-                        }
+                                                              drain_tv
 #else
-                        const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-                        for (; k + 4u <= count; k += 4u) {
-                            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(args + 4u * k)), sw128);
-                            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
-                            const __m128i x = _mm_xor_si128(nv, ov);
-                            if (!_mm_testz_si128(x, x)) {
-                                _mm_storeu_si128((__m128i*)(dst + k), nv);
-                                chg = 1;
-                            }
-                        }
+                                                              0
 #endif
-                    }
-#endif
-                    for (; k < count; k++) {
-                        const u32 d = gcm_read_be32_direct(args + 4u * k);
-                        if (dst[k] != d) { dst[k] = d; chg = 1; }
-                    }
-                    if (chg) g_rsx_vattr_gen++;
-                    getoff = next_off;
-                    continue;
+                    );
+                    if (__builtin_expect(mr == 2, 0)) goto stop_sema;
+                    if (__builtin_expect(mr == 0, 1)) { getoff = next_off; continue; }
                 }
-                case GCM_MBLK_VP_REC: {
-                    if (method >= 0x0A20u && last_method < 0x0A40u) {
-                        u32* const dst = (u32*)&st->viewport_offset[0] + ((method - 0x0A20u) >> 2);
-                        for (u32 i = 0; i < count; i++) dst[i] = gcm_read_be32_direct(args + 4u * i);
-                        getoff = next_off;
-                        continue;
-                    }
-                    if (method >= NV4097_SET_VIEWPORT_HORIZONTAL && last_method <= NV4097_SET_VIEWPORT_VERTICAL) {
-                        int chg = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                            if (m == NV4097_SET_VIEWPORT_HORIZONTAL) {
-                                const u32 vx = d & 0xFFFFu, vw = d >> 16;
-                                if (st->viewport_x != vx || st->viewport_w != vw) { st->viewport_x = vx; st->viewport_w = vw; chg = 1; }
-                            } else {
-                                const u32 vy = d & 0xFFFFu, vh = d >> 16;
-                                if (st->viewport_y != vy || st->viewport_h != vh) { st->viewport_y = vy; st->viewport_h = vh; chg = 1; }
-                            }
-                        }
-                        if (chg) st->viewport_dirty = 1;
-                        getoff = next_off;
-                        continue;
-                    }
-                    break;
-                }
-                case GCM_MBLK_SCISSOR: {
-                    if (method >= NV4097_SET_SCISSOR_HORIZONTAL && last_method <= NV4097_SET_SCISSOR_VERTICAL) {
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                            if (m == NV4097_SET_SCISSOR_HORIZONTAL) { st->scissor_x = d & 0xFFFFu; st->scissor_w = d >> 16; }
-                            else { st->scissor_y = d & 0xFFFFu; st->scissor_h = d >> 16; }
-                        }
-                        getoff = next_off;
-                        continue;
-                    }
-                    break;
-                }
-                case GCM_MBLK_DEPTH: {
-                    if (method >= NV4097_SET_DEPTH_FUNC && last_method <= NV4097_SET_DEPTH_TEST_ENABLE) {
-                        int chg = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                            if (m == NV4097_SET_DEPTH_FUNC) { if (st->depth_func != d) { st->depth_func = d; chg = 1; } }
-                            else if (m == NV4097_SET_DEPTH_MASK) { const int v = d ? 1 : 0; if (st->depth_mask != v) { st->depth_mask = v; chg = 1; } }
-                            else { const int v = d ? 1 : 0; if (st->depth_test_enable != v) { st->depth_test_enable = v; chg = 1; } }
-                        }
-                        if (chg) st->depth_dirty = 1;
-                        getoff = next_off;
-                        continue;
-                    }
-                    break;
-                }
-                case GCM_MBLK_300: {
-                    if (method >= NV4097_SET_ALPHA_TEST_ENABLE && last_method <= NV4097_SET_ALPHA_REF) {
-                        int chg = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                            if (m == NV4097_SET_ALPHA_TEST_ENABLE) { const int v = d ? 1 : 0; if (st->alpha_test_enable != v) { st->alpha_test_enable = v; chg = 1; } }
-                            else if (m == NV4097_SET_ALPHA_FUNC) { if (st->alpha_func != d) { st->alpha_func = d; chg = 1; } }
-                            else { if (st->alpha_ref != d) { st->alpha_ref = d; chg = 1; } }
-                        }
-                        if (chg) st->alpha_dirty = 1;
-                        getoff = next_off;
-                        continue;
-                    }
-                    if (method >= NV4097_SET_BLEND_ENABLE && last_method <= NV4097_SET_BLEND_FUNC_DFACTOR) {
-                        int chg = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                            if (m == NV4097_SET_BLEND_ENABLE) { const int v = d ? 1 : 0; if (st->blend_enable != v) { st->blend_enable = v; chg = 1; } }
-                            else if (m == NV4097_SET_BLEND_FUNC_SFACTOR) { if (st->blend_sfactor != d) { st->blend_sfactor = d; chg = 1; } }
-                            else { if (st->blend_dfactor != d) { st->blend_dfactor = d; chg = 1; } }
-                        }
-                        if (chg) st->blend_dirty = 1;
-                        getoff = next_off;
-                        continue;
-                    }
-                    if (method >= 0x0328u && last_method <= 0x0364u) {
-                        int chg = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                            switch (m) {
-                            case 0x0328u: { const int v = d ? 1 : 0; if (st->stencil_test_enable != v) { st->stencil_test_enable = v; chg = 1; } break; }
-                            case 0x032Cu: if (st->stencil_wmask != d) { st->stencil_wmask = d; chg = 1; } break;
-                            case 0x0330u: if (st->stencil_func != d) { st->stencil_func = d; chg = 1; } break;
-                            case 0x0334u: if (st->stencil_ref != d) { st->stencil_ref = d; chg = 1; } break;
-                            case 0x0338u: if (st->stencil_mask != d) { st->stencil_mask = d; chg = 1; } break;
-                            case 0x033Cu: if (st->stencil_op_fail != d) { st->stencil_op_fail = d; chg = 1; } break;
-                            case 0x0340u: if (st->stencil_op_zfail != d) { st->stencil_op_zfail = d; chg = 1; } break;
-                            case 0x0344u: if (st->stencil_op_zpass != d) { st->stencil_op_zpass = d; chg = 1; } break;
-                            case 0x0348u: { const int v = d ? 1 : 0; if (st->stencil2_enable != v) { st->stencil2_enable = v; chg = 1; } break; }
-                            case 0x034Cu: if (st->bstencil_wmask != d) { st->bstencil_wmask = d; chg = 1; } break;
-                            case 0x0350u: if (st->bstencil_func != d) { st->bstencil_func = d; chg = 1; } break;
-                            case 0x0354u: if (st->bstencil_ref != d) { st->bstencil_ref = d; chg = 1; } break;
-                            case 0x0358u: if (st->bstencil_mask != d) { st->bstencil_mask = d; chg = 1; } break;
-                            case 0x035Cu: if (st->bstencil_op_fail != d) { st->bstencil_op_fail = d; chg = 1; } break;
-                            case 0x0360u: if (st->bstencil_op_zfail != d) { st->bstencil_op_zfail = d; chg = 1; } break;
-                            case 0x0364u: if (st->bstencil_op_zpass != d) { st->bstencil_op_zpass = d; chg = 1; } break;
-                            }
-                        }
-                        if (chg) st->stencil_dirty = 1;
-                        getoff = next_off;
-                        continue;
-                    }
-                    break;
-                }
-                case GCM_MBLK_SURF: {
-                    if ((method >= 0x0200u && last_method <= 0x0220u) ||
-                        (method >= 0x0280u && last_method <= 0x028Cu)) {
-                        int chg = 0;
-                        for (u32 i = 0; i < count; i++) {
-                            const u32 m = method + i * 4u, d = gcm_read_be32_direct(args + 4u * i);
-                            switch (m) {
-                            case NV4097_SET_SURFACE_CLIP_HORIZONTAL: {
-                                const u32 sx = d & 0xFFFFu, sw = d >> 16;
-                                if (st->surface_clip_x != sx || st->surface_clip_w != sw) { st->surface_clip_x = sx; st->surface_clip_w = sw; chg = 1; }
-                                break;
-                            }
-                            case NV4097_SET_SURFACE_CLIP_VERTICAL: {
-                                const u32 sy = d & 0xFFFFu, sh = d >> 16;
-                                if (st->surface_clip_y != sy || st->surface_clip_h != sh) { st->surface_clip_y = sy; st->surface_clip_h = sh; chg = 1; }
-                                break;
-                            }
-                            case NV4097_SET_SURFACE_FORMAT:          if (st->surface_format != d) { st->surface_format = d; chg = 1; } break;
-                            case NV4097_SET_SURFACE_PITCH_A:         st->surface_color_pitch[0] = d; break;
-                            case NV4097_SET_SURFACE_COLOR_AOFFSET:   if (st->surface_color_offset[0] != d) { st->surface_color_offset[0] = d; chg = 1; } break;
-                            case NV4097_SET_SURFACE_ZETA_OFFSET:     if (st->surface_zeta_offset != d) { st->surface_zeta_offset = d; chg = 1; } break;
-                            case NV4097_SET_SURFACE_COLOR_BOFFSET:   if (st->surface_color_offset[1] != d) { st->surface_color_offset[1] = d; chg = 1; } break;
-                            case NV4097_SET_SURFACE_PITCH_B:         st->surface_color_pitch[1] = d; break;
-                            case NV4097_SET_SURFACE_COLOR_TARGET:    if (st->color_target != d) { st->color_target = d; chg = 1; } break;
-                            case NV4097_SET_SURFACE_PITCH_C:         st->surface_color_pitch[2] = d; break;
-                            case NV4097_SET_SURFACE_PITCH_D:         st->surface_color_pitch[3] = d; break;
-                            case NV4097_SET_SURFACE_COLOR_COFFSET:   if (st->surface_color_offset[2] != d) { st->surface_color_offset[2] = d; chg = 1; } break;
-                            case NV4097_SET_SURFACE_COLOR_DOFFSET:   if (st->surface_color_offset[3] != d) { st->surface_color_offset[3] = d; chg = 1; } break;
-                            }
-                        }
-                        if (chg) st->surface_dirty = 1;
-                        getoff = next_off;
-                        continue;
-                    }
-                    break;
-                }
-                case GCM_MBLK_SEMA: {
-                    if (__builtin_expect((method - 0x64u) <= 8u, 0)) {
-                        if (gcm_fifo_handle_sema(getoff, 0u, method, count)) goto stop_sema;
-                        getoff = next_off;
-                        continue;
-                    }
-                    break;
-                }
-                default:
-                    break;
-                }
+mblk_unhandled:
                 gcm_fifo_handle_misc_args(st, getoff, 0u, method, count, args);
                 getoff = next_off;
                 continue;
@@ -3047,10 +3086,6 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
                 }
                 cur_io_page = tgt_page;
                 cur_page_ptr = vm + ((u32)ep << 20);
-                pf_off = 0u;
-                GCM_PREFETCH_R(cur_page_ptr + tgt_off);
-            } else if (tgt_off >= pf_off || pf_off - tgt_off > 512u) {
-                pf_off = 0u;
                 GCM_PREFETCH_R(cur_page_ptr + tgt_off);
             }
             getoff = tgt;
@@ -3070,19 +3105,15 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
                 }
                 cur_io_page = tgt_page;
                 cur_page_ptr = vm + ((u32)ep << 20);
-                pf_off = 0u;
-                GCM_PREFETCH_R(cur_page_ptr + tgt_off);
-            } else if (tgt_off >= pf_off || pf_off - tgt_off > 512u) {
-                pf_off = 0u;
                 GCM_PREFETCH_R(cur_page_ptr + tgt_off);
             }
-            calloff = getoff + 4u;
+            s_fifo_calloff = getoff + 4u;
             getoff = tgt;
             continue;
         }
         if (w == 0x00020000u) {                 /* RET */
-            getoff = calloff;
-            calloff = 0u;
+            getoff = s_fifo_calloff;
+            s_fifo_calloff = 0u;
             const u32 ret_page = getoff >> 20;
             const u32 ret_off = getoff & 0xFFFFFu;
             if (ret_page != cur_io_page) {
@@ -3092,10 +3123,6 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
                     cur_page_ptr = vm + ((u32)ep << 20);
                     GCM_PREFETCH_R(cur_page_ptr + ret_off);
                 }
-                pf_off = 0u;
-            } else if (ret_off >= pf_off || pf_off - ret_off > 512u) {
-                pf_off = 0u;
-                GCM_PREFETCH_R(cur_page_ptr + ret_off);
             }
             continue;
         }
@@ -3116,7 +3143,6 @@ static GCM_NOINLINE void gcm_fifo_walk_fast(
     }
 
 stop_sema:
-    s_fifo_calloff = calloff;
     *p_getoff = getoff;
     *p_last_ring_off = last_ring_off;
     *p_budget = budget;

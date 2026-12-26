@@ -425,7 +425,8 @@ pub fn FramePacer.observe_store(
 
 /// Computes the frame-cap sleep duration (ns) and updates Adaptive LOD and heartbeat counters.
 /// Deterministic (takes explicit `now_ns` instead of blocking/sleeping).
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u64 {
     if fp.lodadapt.enabled {
         let _ = fp.lodadapt.begin(now_ns, ab_phase)
@@ -443,7 +444,7 @@ pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u6
     if should_pace {
         if fp.cap_win_ns == 0u64 { fp.cap_win_ns = now_ns }
         let period = fp.cap_period_ns
-        if fp.cap_next_ns == 0u64 || now_ns > fp.cap_next_ns + (period * 2u64) {
+        if fp.cap_next_ns == 0u64 || (now_ns > fp.cap_next_ns && (now_ns - fp.cap_next_ns) > (period * 2u64)) {
             fp.cap_next_ns = now_ns
         } else if now_ns < fp.cap_next_ns {
             wait_ns = fp.cap_next_ns - now_ns
@@ -478,7 +479,8 @@ pub fn FramePacer.step_cap(mut fp: FramePacer, now_ns: u64, ab_phase: i32) -> u6
 }
 
 /// Returns how many NTSC 59.94 Hz vblank ticks are due at `now_ns` (resyncs if > 240 behind).
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn FramePacer.tick_vblank_due(mut fp: FramePacer, now_ns: u64) -> u32 {
     if fp.vblank_next_ns == 0u64 {
         fp.vblank_next_ns = now_ns
@@ -507,7 +509,8 @@ pub fn FramePacer.record_fifo_drain(mut fp: FramePacer) {
 }
 
 /// Returns true when the 10-second heartbeat window rolls over and computes FPS / avg wait stats.
-@inline
+@inline(always)
+@overflow(wrap)
 pub fn FramePacer.maybe_heartbeat(mut fp: FramePacer, now_ns: u64) -> bool {
     if !fp.heartbeat.enabled { return false }
     if fp.heartbeat.window_start_ns == 0u64 {
@@ -571,15 +574,23 @@ pub fn FramePacer.poll_paused(mut fp: FramePacer, vm: ps3_vm.GuestVm, now_ms: u6
     world_age > PAUSE_THRESHOLD_MS && real_age < PAUSE_THRESHOLD_MS
 }
 
-/// Fused frozen-world + pause probe: reads both clock tick words once per frame.
-@inline
+/// Fused frozen-world + pause probe: reads both clock tick words from one VM chunk lookup per frame.
+@inline(always)
+@overflow(wrap)
 pub fn FramePacer.poll_frozen_paused(
     mut fp: FramePacer,
     vm: ps3_vm.GuestVm,
     now_ms: u64,
 ) -> (bool, bool) {
-    let w = vm.read_u32(CLOCK_BASE_EA + CLOCK_WORLD_TICKS_OFF)
-    let r = vm.read_u32(CLOCK_BASE_EA + CLOCK_REAL_TICKS_OFF)
+    let slot = vm.page_dir[(CLOCK_BASE_EA >> ps3_vm.VM_CHUNK_SHIFT).to_u64()]
+    let w: u32 = 0u32
+    let r: u32 = 0u32
+    if slot >= 0i32 {
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        let base_off = (CLOCK_BASE_EA & ps3_vm.VM_CHUNK_MASK).to_u64()
+        w = std.bytes.load_u32_be(chunk, base_off + CLOCK_WORLD_TICKS_OFF.to_u64())
+        r = std.bytes.load_u32_be(chunk, base_off + CLOCK_REAL_TICKS_OFF.to_u64())
+    }
     let frozen = (w == fp.last_world_ticks) && (r != fp.last_real_ticks)
     fp.frozen = frozen
     fp.last_world_ticks = w

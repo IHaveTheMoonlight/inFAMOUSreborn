@@ -45,9 +45,13 @@ priv fn rb_advance_pos(pos: u64, delta: u64, cap: u64) -> u64 {
 @inline
 @overflow(wrap)
 priv fn copy_f32_range(mut dst: [f32], dst_off: u64, src: [f32], src_off: u64, count: u64) {
-    let end4 = count & 0xFFFFFFFFFFFFFFFCu64
     let i: u64 = 0u64
-    while i < end4 {
+    while i + 8u64 <= count {
+        let v = std.simd.f32x8.load_slice(src, src_off + i)
+        std.simd.f32x8.store_slice(v, mut dst, dst_off + i)
+        i = i + 8u64
+    }
+    if i + 4u64 <= count {
         let v = std.simd.f32x4.load_slice(src, src_off + i)
         std.simd.f32x4.store_slice(v, mut dst, dst_off + i)
         i = i + 4u64

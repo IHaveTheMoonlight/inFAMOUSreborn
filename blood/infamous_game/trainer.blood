@@ -322,18 +322,40 @@ priv fn tr_f32_abs(x: f32) -> f32 {
 @inline(always)
 @overflow(wrap)
 priv fn trainer_player_object_with_hp(vm: ps3_vm.GuestVm) -> (u32, f32, f32) {
-    let v0 = vm.read_u32(0x0091032Cu32)
+    // Fast path: slots 0 (0x0091032C), 1 (0x007BA080), 3 (0x008F7400) agree in most frames,
+    // skipping slots 2 and 4; reuse the chunk 0x0091 lookup if slot 4 (0x009136BC) is needed.
+    let c91_slot = vm.page_dir[0x91u64]
+    let v0: u32 = if c91_slot >= 0i32 {
+        std.bytes.load_u32_be(vm.chunks[c91_slot.to_u64()].view_of(), 0x032Cu64)
+    } else {
+        0u32
+    }
     let v1 = vm.read_u32(0x007BA080u32)
-    let v2 = vm.read_u32(0x007CCE30u32)
-    let v3 = vm.read_u32(0x008F7400u32)
-    let v4 = vm.read_u32(0x009136BCu32)
     let best: u32 = 0u32
     let best_votes: i32 = 0
-    // Fast path: most frames have slots 0, 1, and 3 all pointing to Cole (>= 3 votes is unique).
-    if v0 == v1 && tr_heap_ptr(v0) && (v2 == v0 || v3 == v0 || v4 == v0) {
-        best = v0
-        best_votes = 3
+    if v0 == v1 && tr_heap_ptr(v0) {
+        let v3 = vm.read_u32(0x008F7400u32)
+        if v3 == v0 {
+            best = v0
+            best_votes = 3
+        } else {
+            let v2 = vm.read_u32(0x007CCE30u32)
+            let v4: u32 = if c91_slot >= 0i32 {
+                std.bytes.load_u32_be(vm.chunks[c91_slot.to_u64()].view_of(), 0x36BCu64)
+            } else {
+                0u32
+            }
+            best = v0
+            best_votes = 2 + (if v2 == v0 { 1 } else { 0 }) + (if v4 == v0 { 1 } else { 0 })
+        }
     } else {
+        let v2 = vm.read_u32(0x007CCE30u32)
+        let v3 = vm.read_u32(0x008F7400u32)
+        let v4: u32 = if c91_slot >= 0i32 {
+            std.bytes.load_u32_be(vm.chunks[c91_slot.to_u64()].view_of(), 0x36BCu64)
+        } else {
+            0u32
+        }
         if tr_heap_ptr(v0) {
             best = v0
             best_votes = 1 + (if v1 == v0 { 1 } else { 0 }) + (if v2 == v0 { 1 } else { 0 }) + (if v3 == v0 { 1 } else { 0 }) + (if v4 == v0 { 1 } else { 0 })
@@ -816,6 +838,7 @@ priv fn trainer_tick_rare(
 }
 
 /// Executes one frame of trainer cheats directly against GuestVm (main PPU thread).
+@overflow(wrap)
 pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u64) -> TrainerTickReport {
     let report = TrainerTickReport {
         player_ea: 0u32,
@@ -829,7 +852,80 @@ pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u6
         refresh_requested: false,
     }
     if !t.enabled { return report }
-    let (obj, mx, cur) = trainer_player_object_with_hp(vm)
+
+    // Fast path: 3-read majority vote when slots 0, 1, 3 agree (reusing chunk 0x0091
+    // for slot 4 if needed), then fuse HP (+0x750/+0x754) and Energy (+0xED4/+0xED8).
+    let c91_slot = vm.page_dir[0x91u64]
+    let v0: u32 = if c91_slot >= 0i32 {
+        std.bytes.load_u32_be(vm.chunks[c91_slot.to_u64()].view_of(), 0x032Cu64)
+    } else {
+        0u32
+    }
+    let v1 = vm.read_u32(0x007BA080u32)
+    let obj: u32 = 0u32
+    let best_votes: i32 = 0
+    if v0 == v1 && tr_heap_ptr(v0) {
+        let v3 = vm.read_u32(0x008F7400u32)
+        if v3 == v0 {
+            obj = v0
+            best_votes = 3
+        } else {
+            let v2 = vm.read_u32(0x007CCE30u32)
+            let v4: u32 = if c91_slot >= 0i32 {
+                std.bytes.load_u32_be(vm.chunks[c91_slot.to_u64()].view_of(), 0x36BCu64)
+            } else {
+                0u32
+            }
+            obj = v0
+            best_votes = 2 + (if v2 == v0 { 1 } else { 0 }) + (if v4 == v0 { 1 } else { 0 })
+        }
+    } else {
+        let v2 = vm.read_u32(0x007CCE30u32)
+        let v3 = vm.read_u32(0x008F7400u32)
+        let v4: u32 = if c91_slot >= 0i32 {
+            std.bytes.load_u32_be(vm.chunks[c91_slot.to_u64()].view_of(), 0x36BCu64)
+        } else {
+            0u32
+        }
+        if tr_heap_ptr(v0) {
+            obj = v0
+            best_votes = 1 + (if v1 == v0 { 1 } else { 0 }) + (if v2 == v0 { 1 } else { 0 }) + (if v3 == v0 { 1 } else { 0 }) + (if v4 == v0 { 1 } else { 0 })
+        }
+        if best_votes < 3 && tr_heap_ptr(v1) {
+            let c1 = 1 + (if v0 == v1 { 1 } else { 0 }) + (if v2 == v1 { 1 } else { 0 }) + (if v3 == v1 { 1 } else { 0 }) + (if v4 == v1 { 1 } else { 0 })
+            if c1 > best_votes { obj = v1; best_votes = c1 }
+        }
+        if best_votes < 3 && tr_heap_ptr(v2) {
+            let c2 = 1 + (if v0 == v2 { 1 } else { 0 }) + (if v1 == v2 { 1 } else { 0 }) + (if v3 == v2 { 1 } else { 0 }) + (if v4 == v2 { 1 } else { 0 })
+            if c2 > best_votes { obj = v2; best_votes = c2 }
+        }
+        if best_votes < 3 && tr_heap_ptr(v3) {
+            let c3 = 1 + (if v0 == v3 { 1 } else { 0 }) + (if v1 == v3 { 1 } else { 0 }) + (if v2 == v3 { 1 } else { 0 }) + (if v4 == v3 { 1 } else { 0 })
+            if c3 > best_votes { obj = v3; best_votes = c3 }
+        }
+    }
+
+    let mx: f32 = 0.0f32
+    let cur: f32 = 0.0f32
+    let obj_off = (obj & ps3_vm.VM_CHUNK_MASK).to_u64()
+    let same_chunk = obj != 0u32 && best_votes >= 2 && obj_off <= ps3_vm.VM_CHUNK_SIZE - 0xEDCu64
+    let obj_slot: i32 = if same_chunk { vm.page_dir[(obj >> ps3_vm.VM_CHUNK_SHIFT).to_u64()] } else { -1i32 }
+    if obj != 0u32 && best_votes >= 2 {
+        let hp_pair = if same_chunk && obj_slot >= 0i32 {
+            std.u64.swap_bytes(std.bytes.load_u64_le(vm.chunks[obj_slot.to_u64()].view_of(), obj_off + TR_OFF_HP_MAX.to_u64()))
+        } else if same_chunk {
+            0u64
+        } else {
+            vm.read_u64(obj + TR_OFF_HP_MAX)
+        }
+        mx = std.f32.from_bits((hp_pair >> 32u64).to_u32())
+        cur = std.f32.from_bits(hp_pair.to_u32())
+        if !(mx >= 1.0f32 && mx <= 1000000.0f32) || !(cur >= -1.0f32 && cur <= 1000000.0f32) {
+            obj = 0u32
+        }
+    } else {
+        obj = 0u32
+    }
     report.player_ea = obj
 
     // Max health multiplier with non-compounding base tracking
@@ -838,61 +934,97 @@ pub fn TrainerState.tick(mut t: TrainerState, mut vm: ps3_vm.GuestVm, now_ms: u6
         t.hp_base = 0.0f32
         t.hp_written = 0.0f32
     }
-    if obj != 0u32 {
-        let k = TR_MAX_HP_MULTS[t.max_hp_idx.to_u64()]
-        if k > 1 {
-            if t.hp_base <= 0.0f32 {
-                t.hp_base = mx
-            } else if t.hp_written > 0.0f32 && mx != t.hp_written {
-                t.hp_base = if mx < t.hp_written { mx } else { t.hp_base + (mx - t.hp_written) }
-            }
-            let want = t.hp_base * k.to_f32()
-            if mx != want {
-                vm.write_f32(obj + TR_OFF_HP_MAX, want)
-                mx = want
-                report.health_updated = true
-            }
-            t.hp_written = want
-        } else if t.hp_base > 0.0f32 {
-            if mx == t.hp_written {
-                vm.write_f32(obj + TR_OFF_HP_MAX, t.hp_base)
-                mx = t.hp_base
-                if cur > t.hp_base {
-                    vm.write_f32(obj + TR_OFF_HP, t.hp_base)
-                    cur = t.hp_base
-                }
-                report.health_updated = true
-            }
-            t.hp_base = 0.0f32
-            t.hp_written = 0.0f32
-        }
-    }
-
-    // God Mode / Refill Health (never revives dead Cole where cur <= 0)
     let refill = t.req_refill
     if refill { t.req_refill = false }
-    if obj != 0u32 && (refill || t.god_mode) {
-        if cur > 0.0f32 && cur != mx {
-            vm.write_f32(obj + TR_OFF_HP, mx)
-            report.health_updated = true
+
+    if obj != 0u32 && same_chunk && obj_slot >= 0i32 && t.max_hp_idx == 0 && t.hp_base <= 0.0f32 {
+        // Common steady-state path (max_hp_idx == 0, god_mode / infinite_energy):
+        // one chunk slice_mut covers HP and Energy writes with a single COW check.
+        let write_hp = (refill || t.god_mode) && cur > 0.0f32 && cur != mx
+        let write_en = false
+        let emx: f32 = 0.0f32
+        if t.infinite_energy {
+            let epair = std.u64.swap_bytes(std.bytes.load_u64_le(vm.chunks[obj_slot.to_u64()].view_of(), obj_off + TR_OFF_ENERGY.to_u64()))
+            let e = std.f32.from_bits((epair >> 32u64).to_u32())
+            emx = std.f32.from_bits(epair.to_u32())
+            write_en = emx >= 1.0f32 && emx <= 100000.0f32 && tr_f32_finite(e) && e < emx
+        }
+        if write_hp || write_en {
+            let chunk = vm.chunks[obj_slot.to_u64()].items.slice_mut(obj_off + TR_OFF_HP.to_u64(), obj_off + TR_OFF_ENERGY.to_u64() + 4u64)
+            if write_hp {
+                std.bytes.store_u32_le_slice(mut chunk, 0u64, std.u32.swap_bytes(std.f32.to_bits(mx)))
+                report.health_updated = true
+                if vm.reservation_valid && (((obj + TR_OFF_HP) ^ vm.reservation_addr) & 0xFFFFFF80u32) == 0u32 {
+                    vm.reservation_valid = false
+                    vm.reservation_epoch = vm.reservation_epoch + 1u64
+                }
+            }
+            if write_en {
+                std.bytes.store_u32_le_slice(mut chunk, (TR_OFF_ENERGY - TR_OFF_HP).to_u64(), std.u32.swap_bytes(std.f32.to_bits(emx)))
+                report.energy_updated = true
+                if vm.reservation_valid && (((obj + TR_OFF_ENERGY) ^ vm.reservation_addr) & 0xFFFFFF80u32) == 0u32 {
+                    vm.reservation_valid = false
+                    vm.reservation_epoch = vm.reservation_epoch + 1u64
+                }
+            }
         }
         if refill {
             t.res_refill = if cur > 0.0f32 { 1 } else { -1 }
             t.res_refill_ms = now_ms
         }
-    } else if refill {
-        t.res_refill = -2
-        t.res_refill_ms = now_ms
-    }
-
-    // Infinite Energy (fused u64 read for adjacent +0xED4 energy and +0xED8 energy_max)
-    if obj != 0u32 && t.infinite_energy {
-        let epair = vm.read_u64(obj + TR_OFF_ENERGY)
-        let e = std.f32.from_bits((epair >> 32u64).to_u32())
-        let emx = std.f32.from_bits(epair.to_u32())
-        if emx >= 1.0f32 && emx <= 100000.0f32 && tr_f32_finite(e) && e < emx {
-            vm.write_f32(obj + TR_OFF_ENERGY, emx)
-            report.energy_updated = true
+    } else {
+        if obj != 0u32 {
+            let k = TR_MAX_HP_MULTS[t.max_hp_idx.to_u64()]
+            if k > 1 {
+                if t.hp_base <= 0.0f32 {
+                    t.hp_base = mx
+                } else if t.hp_written > 0.0f32 && mx != t.hp_written {
+                    t.hp_base = if mx < t.hp_written { mx } else { t.hp_base + (mx - t.hp_written) }
+                }
+                let want = t.hp_base * k.to_f32()
+                if mx != want {
+                    vm.write_f32(obj + TR_OFF_HP_MAX, want)
+                    mx = want
+                    report.health_updated = true
+                }
+                t.hp_written = want
+            } else if t.hp_base > 0.0f32 {
+                if mx == t.hp_written {
+                    vm.write_f32(obj + TR_OFF_HP_MAX, t.hp_base)
+                    mx = t.hp_base
+                    if cur > t.hp_base {
+                        vm.write_f32(obj + TR_OFF_HP, t.hp_base)
+                        cur = t.hp_base
+                    }
+                    report.health_updated = true
+                }
+                t.hp_base = 0.0f32
+                t.hp_written = 0.0f32
+            }
+        }
+        // God Mode / Refill Health (never revives dead Cole where cur <= 0)
+        if obj != 0u32 && (refill || t.god_mode) {
+            if cur > 0.0f32 && cur != mx {
+                vm.write_f32(obj + TR_OFF_HP, mx)
+                report.health_updated = true
+            }
+            if refill {
+                t.res_refill = if cur > 0.0f32 { 1 } else { -1 }
+                t.res_refill_ms = now_ms
+            }
+        } else if refill {
+            t.res_refill = -2
+            t.res_refill_ms = now_ms
+        }
+        // Infinite Energy (fused u64 read for adjacent +0xED4 energy and +0xED8 energy_max)
+        if obj != 0u32 && t.infinite_energy {
+            let epair = vm.read_u64(obj + TR_OFF_ENERGY)
+            let e = std.f32.from_bits((epair >> 32u64).to_u32())
+            let emx = std.f32.from_bits(epair.to_u32())
+            if emx >= 1.0f32 && emx <= 100000.0f32 && tr_f32_finite(e) && e < emx {
+                vm.write_f32(obj + TR_OFF_ENERGY, emx)
+                report.energy_updated = true
+            }
         }
     }
 

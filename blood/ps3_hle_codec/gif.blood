@@ -127,12 +127,12 @@ priv fn gif_lzw_decode(data: [u8], start: u64, min_code_size: u32, max_pixels: u
     let old_code: i32 = -1i32
 
     // 4096-entry LZW dictionary: prefix[code] (-1 if root), suffix[code]
-    let prefix = Vec.with_capacity<i32>(4096u64)
-    let suffix = Vec.with_capacity<u8>(4096u64)
-    let stack = Vec.with_capacity<u8>(4096u64)
-    for c in 0u32..4096u32 {
-        prefix.push(-1i32)
-        suffix.push(if c < clear_code { c.to_u8() } else { 0u8 })
+    let prefix: [i32; 4096] = [-1i32; 4096]
+    let suffix: [u8; 4096] = [0u8; 4096]
+    let stack: [u8; 4096] = [0u8; 4096]
+    let sp: u64 = 0u64
+    for c in 0u32..clear_code {
+        suffix[c.to_u64()] = c.to_u8()
     }
 
     let out = Vec.with_capacity<u8>(max_pixels)
@@ -174,7 +174,7 @@ priv fn gif_lzw_decode(data: [u8], start: u64, min_code_size: u32, max_pixels: u
         }
 
         let in_code = code
-        stack.clear()
+        sp = 0u64
         let walk: u32 = code
         if code == next_code {
             // KwKwK special case
@@ -182,27 +182,29 @@ priv fn gif_lzw_decode(data: [u8], start: u64, min_code_size: u32, max_pixels: u
             while prefix[first_of_old.to_u64()] >= 0i32 {
                 first_of_old = prefix[first_of_old.to_u64()].to_u32()
             }
-            stack.push(suffix[first_of_old.to_u64()])
+            stack[sp] = suffix[first_of_old.to_u64()]
+            sp = sp + 1u64
             walk = old_code.to_u32()
         } else if code > next_code {
             return .Err(CELL_GIFDEC_ERROR_STREAM_FORMAT)
         }
 
         let guard: u32 = 0u32
-        while walk < 4096u32 && guard < 4097u32 {
-            stack.push(suffix[walk.to_u64()])
+        while walk < 4096u32 && guard < 4097u32 && sp < 4096u64 {
+            stack[sp] = suffix[walk.to_u64()]
+            sp = sp + 1u64
             let p = prefix[walk.to_u64()]
             if p < 0i32 { break }
             walk = p.to_u32()
             guard = guard + 1u32
         }
-        if stack.len() == 0u64 {
+        if sp == 0u64 {
             return .Err(CELL_GIFDEC_ERROR_STREAM_FORMAT)
         }
-        let first_char = stack[stack.len() - 1u64]
+        let first_char = stack[sp - 1u64]
 
         // Emit stack in reverse order
-        let rem = stack.len()
+        let rem = sp
         while rem > 0u64 && out.len() < max_pixels {
             rem = rem - 1u64
             out.push(stack[rem])
@@ -248,17 +250,26 @@ pub fn gif_decode(data: [u8]) -> Result<GifImage, i32> {
     }
 
     // Initialize RGBA canvas with background color (or transparent black)
-    let canvas = Vec.with_capacity<u8>(w * h * 4u64)
+    let total_bytes = w * h * 4u64
+    let canvas = Vec.filled<u8>(total_bytes, 0u8)
     let bg_idx = hdr.bg_color.to_u64()
     let bg_r: u8 = if hdr.gct_flag != 0u32 && bg_idx * 3u64 + 2u64 < gct.len() { gct[bg_idx * 3u64] } else { 0u8 }
     let bg_g: u8 = if hdr.gct_flag != 0u32 && bg_idx * 3u64 + 2u64 < gct.len() { gct[bg_idx * 3u64 + 1u64] } else { 0u8 }
     let bg_b: u8 = if hdr.gct_flag != 0u32 && bg_idx * 3u64 + 2u64 < gct.len() { gct[bg_idx * 3u64 + 2u64] } else { 0u8 }
     let bg_a: u8 = if hdr.gct_flag != 0u32 { 255u8 } else { 0u8 }
-    for _p in 0u64..(w * h) {
-        canvas.push(bg_r)
-        canvas.push(bg_g)
-        canvas.push(bg_b)
-        canvas.push(bg_a)
+    let bg_px: u32 = bg_r.to_u32() | (bg_g.to_u32() << 8u32) | (bg_b.to_u32() << 16u32) | (bg_a.to_u32() << 24u32)
+    if bg_px != 0u32 {
+        let cm = canvas.items.slice_mut(0u64, total_bytes)
+        let vbg = std.simd.u32x8.splat(bg_px)
+        let off: u64 = 0u64
+        while off + 32u64 <= total_bytes {
+            std.simd.u32x8.store(vbg, mut cm, off)
+            off = off + 32u64
+        }
+        while off < total_bytes {
+            ps3_core.write_le_u32(mut cm, off, bg_px)
+            off = off + 4u64
+        }
     }
 
     let has_trans = false

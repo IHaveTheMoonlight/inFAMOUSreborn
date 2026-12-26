@@ -720,12 +720,31 @@ pub fn SoftwareFramebuffer.set_stencil(mut fb: SoftwareFramebuffer, x: u32, y: u
     fb.stencil[y.to_u64() * fb.width.to_u64() + x.to_u64()] = s
 }
 
+@overflow(wrap)
 pub fn SoftwareFramebuffer.count_nonzero_pixels(fb: SoftwareFramebuffer) -> u64 {
     let count = fb.width.to_u64() * fb.height.to_u64()
+    let total = count << 2u64
     let cv = fb.color.view_of()
-    let nz: u64 = 0u64
+    let mask = std.simd.u32x8.splat(0x00FFFFFFu32)
+    let zero = std.simd.u32x8.splat(0u32)
+    let neg1 = std.simd.u32x8.splat(0xFFFFFFFFu32)
+    let acc0 = zero
+    let acc1 = zero
     let off: u64 = 0u64
-    for _i in 0u64..count {
+    while off + 64u64 <= total {
+        let m0 = (std.simd.u32x8.load(cv, off) & mask) != zero
+        let m1 = (std.simd.u32x8.load(cv, off + 32u64) & mask) != zero
+        acc0 = std.simd.u32x8.wrapping_sub(acc0, std.simd.u32x8.select(m0, neg1, zero))
+        acc1 = std.simd.u32x8.wrapping_sub(acc1, std.simd.u32x8.select(m1, neg1, zero))
+        off = off + 64u64
+    }
+    while off + 32u64 <= total {
+        let m0 = (std.simd.u32x8.load(cv, off) & mask) != zero
+        acc0 = std.simd.u32x8.wrapping_sub(acc0, std.simd.u32x8.select(m0, neg1, zero))
+        off = off + 32u64
+    }
+    let nz = std.simd.u32x8.reduce_add(std.simd.u32x8.wrapping_add(acc0, acc1)).to_u64()
+    while off < total {
         if (ps3_core.read_le_u32(cv, off) & 0x00FFFFFFu32) != 0u32 {
             nz = nz + 1u64
         }

@@ -218,6 +218,7 @@ pub fn InfamousSession.take_flip_pending(mut s: InfamousSession) -> bool {
 
 /// Steps one host frame-clock cycle: vblank ticks, flip presentation, FIFO drain,
 /// car_v233 traffic tick, trainer tick, adaptive LOD + frame cap, and heartbeat.
+@overflow(wrap)
 pub fn InfamousSession.tick_frame(mut s: InfamousSession, now_ns: u64) -> FrameTickResult {
     let vblanks = s.clock.tick_vblank_due(now_ns)
     s.vblank_ticks = s.vblank_ticks + vblanks.to_u64()

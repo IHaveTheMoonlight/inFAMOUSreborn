@@ -1109,13 +1109,33 @@ priv fn encode_filtered_scanlines(
         } else if f == 1u8 {
             let lead = if bpp < row_bytes { bpp } else { row_bytes }
             raw.push_bytes(cur_v[0u64..lead])
-            for i in lead..row_bytes {
+            let i = lead
+            let tmp32: [u8; 32] = [0u8; 32]
+            while i + 32u64 <= row_bytes {
+                let vc = std.simd.u8x32.load_slice(cur_v, i)
+                let vp = std.simd.u8x32.load_slice(cur_v, i - bpp)
+                std.simd.u8x32.store_slice(std.simd.u8x32.wrapping_sub(vc, vp), mut tmp32, 0u64)
+                raw.push_bytes(tmp32)
+                i = i + 32u64
+            }
+            while i < row_bytes {
                 raw.push_byte(cur_v[i] - cur_v[i - bpp])
+                i = i + 1u64
             }
         } else if f == 2u8 {
             if has_prev {
-                for i in 0u64..row_bytes {
+                let i: u64 = 0u64
+                let tmp32: [u8; 32] = [0u8; 32]
+                while i + 32u64 <= row_bytes {
+                    let vc = std.simd.u8x32.load_slice(cur_v, i)
+                    let vp = std.simd.u8x32.load_slice(prev_v, i)
+                    std.simd.u8x32.store_slice(std.simd.u8x32.wrapping_sub(vc, vp), mut tmp32, 0u64)
+                    raw.push_bytes(tmp32)
+                    i = i + 32u64
+                }
+                while i < row_bytes {
                     raw.push_byte(cur_v[i] - prev_v[i])
+                    i = i + 1u64
                 }
             } else {
                 raw.push_bytes(cur_v)

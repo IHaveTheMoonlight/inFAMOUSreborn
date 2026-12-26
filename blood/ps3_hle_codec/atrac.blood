@@ -685,11 +685,7 @@ priv fn atrac_decode_frame(mut s: AtracSlot, k: i32) {
         let at = s.info.data_off.to_u64() + s.next_frame.to_u64() * ba
         let fview = s.file_data.view_of()
         if at + ba <= fview.len() {
-            let pkt = Vec.with_capacity<u8>(ba)
-            for j in 0u64..ba {
-                pkt.push(fview[at + j])
-            }
-            let got = s.dec.decode_packet(pkt.view_of(), mut s.pcm0.slice_mut(0u64, spf), mut s.pcm1.slice_mut(0u64, spf))
+            let got = s.dec.decode_packet(fview[at..at + ba], mut s.pcm0.slice_mut(0u64, spf), mut s.pcm1.slice_mut(0u64, spf))
             if got != s.info.samples_per_frame {
                 for j in 0u64..spf {
                     s.pcm0[j] = 0.0f32

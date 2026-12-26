@@ -269,8 +269,7 @@ pub fn apply_gain_clamp_f32x4(mut dst: [f32], src: [f32], gain: f32) -> u64 {
         let sc1 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(src, i + 8u64), vg)
         std.simd.f32x8.store_slice(sc0, mut dst, i)
         std.simd.f32x8.store_slice(sc1, mut dst, i + 8u64)
-        ok_bits = ok_bits & std.simd.boolx8.bitmask(std.simd.f32x8.abs(sc0) <= vhi)
-        ok_bits = ok_bits & std.simd.boolx8.bitmask(std.simd.f32x8.abs(sc1) <= vhi)
+        ok_bits = ok_bits & std.simd.boolx8.bitmask((std.simd.f32x8.abs(sc0) <= vhi) & (std.simd.f32x8.abs(sc1) <= vhi))
         i = i + 16u64
     }
     while i + 8u64 <= end8 {
@@ -492,6 +491,15 @@ priv fn mix_2port_f32x4(mut out: [f32], p0: [f32], g0: f32, p1: [f32], g1: f32) 
     let s0 = p0[0u64..n]
     let s1 = p1[0u64..n]
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let acc0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
+        let j = i + 8u64
+        let acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, j), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, j), vg0))
+        std.simd.f32x8.store_slice(acc0, mut out, i)
+        std.simd.f32x8.store_slice(acc1, mut out, j)
+        ok_bits = ok_bits & std.simd.boolx8.bitmask((std.simd.f32x8.abs(acc0) <= vhi) & (std.simd.f32x8.abs(acc1) <= vhi))
+        i = i + 16u64
+    }
     while i + 8u64 <= n {
         let acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
         std.simd.f32x8.store_slice(acc, mut out, i)
@@ -535,6 +543,19 @@ priv fn mix_4port_f32x4(
     let s2 = p2[0u64..n]
     let s3 = p3[0u64..n]
     let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
+        let a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, i), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, i), vg2))
+        let acc0 = std.simd.f32x8.add(a0, a1)
+        let j = i + 8u64
+        let b0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, j), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, j), vg0))
+        let b1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, j), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, j), vg2))
+        let acc1 = std.simd.f32x8.add(b0, b1)
+        std.simd.f32x8.store_slice(acc0, mut out, i)
+        std.simd.f32x8.store_slice(acc1, mut out, j)
+        ok_bits = ok_bits & std.simd.boolx8.bitmask((std.simd.f32x8.abs(acc0) <= vhi) & (std.simd.f32x8.abs(acc1) <= vhi))
+        i = i + 16u64
+    }
     while i + 8u64 <= n {
         let a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
         let a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, i), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, i), vg2))
@@ -556,7 +577,7 @@ priv fn mix_4port_f32x4(
     clipped
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn mix_6port_f32x4(
     mut out: [f32],
     p0: [f32], g0: f32,
@@ -567,6 +588,7 @@ priv fn mix_6port_f32x4(
     p5: [f32], g5: f32,
 ) -> u64 {
     let n = out.len()
+    let end16 = n & 0xFFFFFFFFFFFFFFF0u64
     let end8 = n & 0xFFFFFFFFFFFFFFF8u64
     if p0.len() < n || p1.len() < n || p2.len() < n || p3.len() < n || p4.len() < n || p5.len() < n { return 0u64 }
     let s0 = p0[0u64..n]
@@ -585,14 +607,16 @@ priv fn mix_6port_f32x4(
     let ok_bits: u32 = 0xFFu32
     let clipped: u64 = 0u64
     let i: u64 = 0u64
-    while i + 16u64 <= n {
+    // Compute, store, and range-check each 8-float half sequentially so YMM register
+    // pressure stays below 16 (hoists the 0x7FFFFFFF abs mask out of the loop on Zen 2).
+    while i < end16 {
         let a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
         let a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, i), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, i), vg2))
         a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s4, i), vg4, a0)
         a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s5, i), vg5, a1)
         let acc0 = std.simd.f32x8.add(a0, a1)
         std.simd.f32x8.store_slice(acc0, mut out, i)
-        ok_bits = ok_bits & std.simd.boolx8.bitmask(std.simd.f32x8.abs(acc0) <= vhi)
+        let m = std.simd.f32x8.abs(acc0) <= vhi
 
         let j = i + 8u64
         let b0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, j), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, j), vg0))
@@ -601,10 +625,11 @@ priv fn mix_6port_f32x4(
         b1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s5, j), vg5, b1)
         let acc1 = std.simd.f32x8.add(b0, b1)
         std.simd.f32x8.store_slice(acc1, mut out, j)
-        ok_bits = ok_bits & std.simd.boolx8.bitmask(std.simd.f32x8.abs(acc1) <= vhi)
+        m = m & (std.simd.f32x8.abs(acc1) <= vhi)
+        ok_bits = ok_bits & std.simd.boolx8.bitmask(m)
         i = i + 16u64
     }
-    while i + 8u64 <= n {
+    while i < end8 {
         let a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s1, i), vg1, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s0, i), vg0))
         let a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s3, i), vg3, std.simd.f32x8.mul(std.simd.f32x8.load_slice(s2, i), vg2))
         a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(s4, i), vg4, a0)
@@ -772,14 +797,14 @@ pub fn mix_8port_block_f32x4(
     if n == 0u64 {
         return 0u64
     }
-    let a0 = g0 != 0.0f32 && p0.len() >= n
-    let a1 = g1 != 0.0f32 && p1.len() >= n
-    let a2 = g2 != 0.0f32 && p2.len() >= n
-    let a3 = g3 != 0.0f32 && p3.len() >= n
-    let a4 = g4 != 0.0f32 && p4.len() >= n
-    let a5 = g5 != 0.0f32 && p5.len() >= n
-    let a6 = g6 != 0.0f32 && p6.len() >= n
-    let a7 = g7 != 0.0f32 && p7.len() >= n
+    let a0 = (std.f32.to_bits(g0) & 0x7FFFFFFFu32) != 0u32 && p0.len() >= n
+    let a1 = (std.f32.to_bits(g1) & 0x7FFFFFFFu32) != 0u32 && p1.len() >= n
+    let a2 = (std.f32.to_bits(g2) & 0x7FFFFFFFu32) != 0u32 && p2.len() >= n
+    let a3 = (std.f32.to_bits(g3) & 0x7FFFFFFFu32) != 0u32 && p3.len() >= n
+    let a4 = (std.f32.to_bits(g4) & 0x7FFFFFFFu32) != 0u32 && p4.len() >= n
+    let a5 = (std.f32.to_bits(g5) & 0x7FFFFFFFu32) != 0u32 && p5.len() >= n
+    let a6 = (std.f32.to_bits(g6) & 0x7FFFFFFFu32) != 0u32 && p6.len() >= n
+    let a7 = (std.f32.to_bits(g7) & 0x7FFFFFFFu32) != 0u32 && p7.len() >= n
 
     let mask: u32 = (if a0 { 1u32 } else { 0u32 })
         | (if a1 { 2u32 } else { 0u32 })

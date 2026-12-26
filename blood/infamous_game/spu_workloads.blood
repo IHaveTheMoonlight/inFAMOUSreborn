@@ -56,6 +56,22 @@ pub struct SpuDispatchResult {
     pub lod_factor_applied: f32
 }
 
+@derive(Copy, Eq)
+pub struct WorkloadFastEntry {
+    pub hash: u64 = 0u64
+    pub entry_pc: u32 = 0u32
+    pub image_id: i32 = 0
+    pub is_text: u8 = 0u8
+}
+
+@derive(Copy, Eq)
+pub struct JobmodFastEntry {
+    pub sig_lo: u64 = 0u64
+    pub sig_hi: u64 = 0u64
+    pub entry: u32 = 0u32
+    pub image_id: i32 = 0
+}
+
 pub struct SpuWorkloadRegistry {
     pub workloads: Vec<SpuWorkloadEntry>
     pub jobmods: Vec<JobmodEntry>
@@ -63,6 +79,8 @@ pub struct SpuWorkloadRegistry {
     pub workload_runs: u64
     pub jobmod_runs: u64
     pub active_image_id: i32
+    pub jobmod_fast: [JobmodFastEntry; 64]
+    pub workload_fast: [WorkloadFastEntry; 64]
 }
 
 pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
@@ -73,6 +91,44 @@ pub fn SpuWorkloadRegistry.new() -> SpuWorkloadRegistry {
         workload_runs: 0u64,
         jobmod_runs: 0u64,
         active_image_id: 0,
+        jobmod_fast: [JobmodFastEntry {}; 64],
+        workload_fast: [WorkloadFastEntry {}; 64],
+    }
+}
+
+@inline(always)
+priv fn workload_hash_slot(hash: u64) -> u64 {
+    (hash >> 25u64) & 63u64
+}
+
+@inline(always)
+priv fn workload_static_name(image_id: i32, is_text: bool) -> str {
+    if is_text {
+        match image_id {
+            1 => "pm_wwsjob.text",
+            2 => "spu_0000_at_005F6500.text",
+            3 => "spu_0001_at_00674380.text",
+            4 => "spu_0002_at_0068FE00.text",
+            5 => "spu_0003_at_006A3800.text",
+            6 => "spu_0004_at_006BF480.text",
+            7 => "spu_0005_at_006D7700.text",
+            8 => "spu_0006_at_006F1E00.text",
+            9 => "spu_0007_at_00700600.text",
+            _ => "",
+        }
+    } else {
+        match image_id {
+            1 => "pm_wwsjob",
+            2 => "spu_0000_at_005F6500",
+            3 => "spu_0001_at_00674380",
+            4 => "spu_0002_at_0068FE00",
+            5 => "spu_0003_at_006A3800",
+            6 => "spu_0004_at_006BF480",
+            7 => "spu_0005_at_006D7700",
+            8 => "spu_0006_at_006F1E00",
+            9 => "spu_0007_at_00700600",
+            _ => "",
+        }
     }
 }
 
@@ -93,6 +149,15 @@ priv fn add_wl(
         is_text_hash,
         kind,
     })
+    let slot = workload_hash_slot(hash)
+    if r.workload_fast[slot].image_id == 0 {
+        r.workload_fast[slot] = WorkloadFastEntry {
+            hash,
+            entry_pc,
+            image_id,
+            is_text: if is_text_hash { 1u8 } else { 0u8 },
+        }
+    }
 }
 
 /// Registers all 9 lifted SPU images (18 exact FNV-1a-64 hashes) from spu_workloads.c.
@@ -147,9 +212,17 @@ priv fn add_jm(
         sig,
         extra_offsets,
     })
-    let slot = jobmod_hash_slot(std.bytes.load_u64_le(sig, 0u64))
+    let lo = std.bytes.load_u64_le(sig, 0u64)
+    let hi = std.bytes.load_u64_le(sig, 8u64)
+    let slot = jobmod_hash_slot(lo)
     if r.jobmod_ht[slot] == 0u8 && idx < 255u64 {
         r.jobmod_ht[slot] = (idx + 1u64).to_u8()
+        r.jobmod_fast[slot] = JobmodFastEntry {
+            sig_lo: lo,
+            sig_hi: hi,
+            entry,
+            image_id,
+        }
     }
 }
 
@@ -354,8 +427,9 @@ pub fn SpuWorkloadRegistry.note_overlay_dma(
     .None
 }
 
-/// Native pure-Blood SPU workload handler by image fingerprint.
-pub fn SpuWorkloadRegistry.dispatch_workload_by_hash(
+@cold
+@overflow(wrap)
+priv fn dispatch_workload_slow(
     mut r: SpuWorkloadRegistry,
     mut spu: ps3_cpu_state.SpuContext,
     hash: u64,
@@ -374,22 +448,59 @@ pub fn SpuWorkloadRegistry.dispatch_workload_by_hash(
     }
     let id = r.workloads[idx].image_id
     let entry = r.workloads[idx].entry_pc
-    let name = r.workloads[idx].name.clone()
+    let sname = workload_static_name(id, r.workloads[idx].is_text_hash)
+    let name = if sname.len() > 0u64 { sname } else { r.workloads[idx].name.clone() }
+    let runs = r.workload_runs + 1u64
+    let stop_code = 0x2000u32 + id.to_u32()
     r.active_image_id = id
-    r.workload_runs = r.workload_runs + 1u64
+    r.workload_runs = runs
     spu.image_id = id
     spu.pc = entry
-    spu.stop_code = 0x2000u32 + id.to_u32()
+    spu.stop_code = stop_code
     spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
     SpuDispatchResult {
         matched: true,
         image_id: id,
         entry_pc: entry,
         name,
-        stop_code: spu.stop_code,
-        runs: r.workload_runs,
+        stop_code,
+        runs,
         lod_factor_applied: 1.0f32,
     }
+}
+
+/// Native pure-Blood SPU workload handler by image fingerprint.
+@inline(always)
+@overflow(wrap)
+pub fn SpuWorkloadRegistry.dispatch_workload_by_hash(
+    mut r: SpuWorkloadRegistry,
+    mut spu: ps3_cpu_state.SpuContext,
+    hash: u64,
+) -> SpuDispatchResult {
+    let fe = r.workload_fast[workload_hash_slot(hash)]
+    if fe.image_id != 0 && fe.hash == hash {
+        let id = fe.image_id
+        let entry = fe.entry_pc
+        let name = workload_static_name(id, fe.is_text != 0u8)
+        let runs = r.workload_runs + 1u64
+        let stop_code = 0x2000u32 + id.to_u32()
+        r.active_image_id = id
+        r.workload_runs = runs
+        spu.image_id = id
+        spu.pc = entry
+        spu.stop_code = stop_code
+        spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+        return SpuDispatchResult {
+            matched: true,
+            image_id: id,
+            entry_pc: entry,
+            name,
+            stop_code,
+            runs,
+            lod_factor_applied: 1.0f32,
+        }
+    }
+    dispatch_workload_slow(mut r, mut spu, hash)
 }
 
 pub fn SpuWorkloadRegistry.dispatch_workload(
@@ -461,6 +572,7 @@ priv fn dispatch_jobmod_slow(
 /// Native pure-Blood WWS jobmod handler.
 /// For world-cull jobmod_50f371dc382d_e3D90 (id 205), scales LOD switch table entries
 /// in SPU local store at 0x4000+ when header magic SPU_LOD_TABLE_LS_MAGIC is present.
+@inline(always)
 @overflow(wrap)
 pub fn SpuWorkloadRegistry.dispatch_jobmod(
     mut r: SpuWorkloadRegistry,
@@ -481,35 +593,28 @@ pub fn SpuWorkloadRegistry.dispatch_jobmod(
     }
     let lo = std.bytes.load_u64_le(job_bytes, 0u64)
     let hi = std.bytes.load_u64_le(job_bytes, 8u64)
-    let h = r.jobmod_ht[jobmod_hash_slot(lo)]
-    if h != 0u8 && lod_factor == 1.0f32 {
-        let idx = (h - 1u8).to_u64()
-        let jms = r.jobmods.view_of()
-        if idx < jms.len() {
-            let s = jms[idx].sig
-            if std.bytes.load_u64_le(s, 0u64) == lo && std.bytes.load_u64_le(s, 8u64) == hi {
-                let id = jms[idx].image_id
-                let entry = jms[idx].entry
-                let name = jobmod_static_name(id)
-                if name.len() > 0u64 {
-                    let runs = r.jobmod_runs + 1u64
-                    let stop_code = 0x2000u32 + id.to_u32()
-                    r.active_image_id = id
-                    r.jobmod_runs = runs
-                    spu.image_id = id
-                    spu.pc = entry
-                    spu.stop_code = stop_code
-                    spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
-                    return SpuDispatchResult {
-                        matched: true,
-                        image_id: id,
-                        entry_pc: entry,
-                        name,
-                        stop_code,
-                        runs,
-                        lod_factor_applied: 1.0f32,
-                    }
-                }
+    if std.f32.to_bits(lod_factor) == 0x3F800000u32 {
+        let fe = r.jobmod_fast[jobmod_hash_slot(lo)]
+        if fe.image_id != 0 && fe.sig_lo == lo && fe.sig_hi == hi {
+            let id = fe.image_id
+            let entry = fe.entry
+            let name = jobmod_static_name(id)
+            let runs = r.jobmod_runs + 1u64
+            let stop_code = 0x2000u32 + id.to_u32()
+            r.active_image_id = id
+            r.jobmod_runs = runs
+            spu.image_id = id
+            spu.pc = entry
+            spu.stop_code = stop_code
+            spu.status = ps3_cpu_state.SPU_STATUS_STOPPED_BY_STOP
+            return SpuDispatchResult {
+                matched: true,
+                image_id: id,
+                entry_pc: entry,
+                name,
+                stop_code,
+                runs,
+                lod_factor_applied: 1.0f32,
             }
         }
     }

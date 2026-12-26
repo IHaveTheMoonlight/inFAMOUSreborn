@@ -100,7 +100,6 @@ static void lp_flush(void)
  * workload" (g_tw_wid_n, cellSpurs.c; hidden w16 waits count for TASKWAIT_W16_WID) vs not. Answers whether a waited
  * list (w2 BatchJobList = the hidden w16 wait) runs serially on one lane, in parallel, or not at all while the main
  * thread waits for it -- i.e. whether the next lever is lane speed or scheduling. Printed after [LANEPROF]. */
-static struct { _Alignas(64) volatile long count; } s_lc_active[16];
 static volatile long s_lc_on = -1;   /* -1 uninit, 0 off (LANECONC=0), 1 on */
 static volatile long long s_lc_hist[16][2][8];
 static volatile long s_lc_seen;
@@ -264,6 +263,7 @@ typedef struct {
     _Alignas(64) spu_context* volatile ctx;
     volatile uint64_t data;
     volatile unsigned char force_fresh;
+    volatile unsigned char lc_active;   /* LANECONC per-lane flag (plain byte store, zero LOCK XADD) */
     uint32_t stack_slot;      /* cached lqa $1,<slot> from PM prologue (0xFFFFFFFF = none) */
     uint32_t stack_prologue;
 } SpursPmLaneSlot;
@@ -345,8 +345,51 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     SpursPmLaneSlot* pms = &s_pm_lanes[wid][spu_num];
     spu_context* ctx = pms->ctx;
     int first = 0;
-    static int s_fresh = -1;
-    if (__builtin_expect(s_fresh < 0, 0)) s_fresh = getenv("SPURS_PM_FRESH") ? 1 : 0;
+    enum {
+        PM_CFG_FRESH     = 1u << 0,
+        PM_CFG_STACK     = 1u << 1,
+        PM_CFG_R4_LEGACY = 1u << 2,
+        PM_CFG_TRACE     = 1u << 3,
+        PM_CFG_FLOW      = 1u << 4,
+        PM_CFG_FLOW_ALL  = 1u << 5,
+        PM_CFG_PIPE      = 1u << 6,
+        PM_CFG_CLAIMLOG  = 1u << 7,
+        PM_CFG_LATE      = 1u << 8,
+        PM_CFG_DIAG_MASK = PM_CFG_TRACE | PM_CFG_FLOW | PM_CFG_PIPE | PM_CFG_CLAIMLOG | PM_CFG_LATE,
+    };
+    _Alignas(64) static uint32_t s_pm_cfg = 0xFFFFFFFFu;
+    static long long s_late = -1;
+    static int s_late_wid = -1;
+    static unsigned long long s_late_t0 = 0;
+    uint32_t pm_cfg = __atomic_load_n(&s_pm_cfg, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(pm_cfg == 0xFFFFFFFFu, 0)) {
+        extern unsigned long long ps3_ms_now(void);
+        uint32_t f = 0;
+        const char* e;
+        if (getenv("SPURS_PM_FRESH")) f |= PM_CFG_FRESH;
+        e = getenv("SPURS_PM_STACK"); if (!(e && *e == '0')) f |= PM_CFG_STACK;
+        e = getenv("SPURS_PM_R4_LEGACY");
+        if (e && *e == '1') f |= PM_CFG_R4_LEGACY;
+        fprintf(stderr, "[spurs-pm] r4 layout: %s\n",
+                (f & PM_CFG_R4_LEGACY) ? "LEGACY {lo,lo,hi,hi}" : "real {hi,lo} (u64 in preferred dword)");
+        if (getenv("SPURS_PM_TRACE")) f |= PM_CFG_TRACE;
+        if (getenv("SPURS_PM_FLOW")) f |= PM_CFG_FLOW;
+        if (getenv("SPURS_PM_FLOW_ALL")) f |= PM_CFG_FLOW_ALL;
+        if (getenv("SPURS_PM_PIPE")) f |= PM_CFG_PIPE;
+        if (getenv("SPURS_PM_CLAIMLOG")) f |= PM_CFG_CLAIMLOG;
+        e = getenv("WWS_LATE");
+        if (e) {
+            s_late = atoll(e);
+            if (s_late >= 0) {
+                f |= PM_CFG_LATE;
+                if (strchr(e, ':')) s_late_wid = atoi(strchr(e, ':') + 1);
+                s_late_t0 = ps3_ms_now();
+            }
+        }
+        __atomic_store_n(&s_pm_cfg, f, __ATOMIC_RELEASE);
+        pm_cfg = f;
+    }
+    const int s_fresh = (pm_cfg & PM_CFG_FRESH) != 0;
     if (__builtin_expect(!ctx, 0)) {
         ctx = (spu_context*)malloc(sizeof(spu_context));
         if (!ctx) return -1;
@@ -407,9 +450,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
 
     /* SpursKernelContext at LS 0x100 (fields big-endian, like all guest data). */
     uint8_t* ls = ctx->ls;
-#define KBE32(off, v) do { uint32_t _v = (v); ls[(off)] = (uint8_t)(_v >> 24); \
-        ls[(off)+1] = (uint8_t)(_v >> 16); ls[(off)+2] = (uint8_t)(_v >> 8);   \
-        ls[(off)+3] = (uint8_t)_v; } while (0)
+#define KBE32(off, v) do { uint32_t _be = __builtin_bswap32((uint32_t)(v)); \
+        memcpy(ls + (off), &_be, 4); } while (0)
     /* wklCurrentAddr is a 64-BIT pointer (vm::bcptr<void,u64>), so it occupies
      * 0x1D0..0x1D7 and everything after it sits 4 bytes higher than a u32 would
      * put it. Writing it as a u32 shifted the whole tail of the struct:
@@ -446,22 +488,19 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * over its own command stream, `stop 0` trap). Emulate the prologue: find
      * `lqa $1,X` in the first 8 words of the PM and take its stack from LS X
      * (inFamous: 0x1540 -> 0x3F990). SPURS_PM_STACK=0 restores 0x3FFB0. */
-    {   static int s_ps = -1;
-        if (__builtin_expect(s_ps < 0, 0)) { const char* e = getenv("SPURS_PM_STACK"); s_ps = (e && *e == '0') ? 0 : 1; }
-        const uint32_t slot = pms->stack_slot;
+    {   const uint32_t slot = pms->stack_slot;
         const uint32_t prologue = pms->stack_prologue;
-        if (s_ps && slot != 0xFFFFFFFFu) {
-            uint32_t sp = (((uint32_t)ls[slot] << 24) | ((uint32_t)ls[slot+1] << 16) |
-                           ((uint32_t)ls[slot+2] << 8) | ls[slot+3]) & 0x3FFF0;
-            if (sp >= 0x10000 && sp < 0x3FFF0) {
+        if ((pm_cfg & PM_CFG_STACK) && slot != 0xFFFFFFFFu) {
+            uint32_t w0; memcpy(&w0, ls + slot, 4);
+            uint32_t sp = __builtin_bswap32(w0) & 0x3FFF0u;
+            if (sp >= 0x10000u && sp < 0x3FFF0u) {
                 ctx->gpr[1] = spu_ls_read128(ctx, slot);   /* BE LS quad -> host register layout */
-                /* the backchain stores the prologue makes */
-                memset(ls + sp, 0, 48);
+                /* the backchain stores the prologue makes (bytes 0..15 overwritten below) */
+                memset(ls + sp + 16, 0, 32);
                 for (int k = 0; k < 4; k++) {               /* stqd ($1 + 32) */
-                    uint32_t v = (((uint32_t)ls[slot+4*k] << 24) | ((uint32_t)ls[slot+4*k+1] << 16) |
-                                  ((uint32_t)ls[slot+4*k+2] << 8) | ls[slot+4*k+3]) + 32u;
-                    ls[sp+4*k] = (uint8_t)(v >> 24); ls[sp+4*k+1] = (uint8_t)(v >> 16);
-                    ls[sp+4*k+2] = (uint8_t)(v >> 8); ls[sp+4*k+3] = (uint8_t)v;
+                    uint32_t wk; memcpy(&wk, ls + slot + 4 * k, 4);
+                    uint32_t be = __builtin_bswap32(__builtin_bswap32(wk) + 32u);
+                    memcpy(ls + sp + 4 * k, &be, 4);
                 }
                 static int _n = 0;
                 if ((_n < 2 && _n++ < 2)) fprintf(stderr, "[spurs-pm] PM stack from LS 0x%05X: r1=0x%05X (reg %08X) (prologue at 0x%05X)\n", slot, sp, ctx->gpr[1]._u32[0], prologue);
@@ -495,10 +534,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * word 1 (shlqbyi r4,4 -> LS 0x13F0) and is unaffected.
      * SPURS_PM_R4_LEGACY=1 restores the old {lo,lo,hi,hi} layout (it was
      * introduced for LBP; re-test LBP with the real layout before relying on it). */
-    static int s_r4_legacy = -1;
-    if (s_r4_legacy < 0) { const char* e = getenv("SPURS_PM_R4_LEGACY"); s_r4_legacy = (e && *e == '1') ? 1 : 0;
-        fprintf(stderr, "[spurs-pm] r4 layout: %s\n", s_r4_legacy ? "LEGACY {lo,lo,hi,hi}" : "real {hi,lo} (u64 in preferred dword)"); }
-    if (s_r4_legacy) {
+    if (__builtin_expect((pm_cfg & PM_CFG_R4_LEGACY) != 0, 0)) {
         ctx->gpr[4]._u32[0] = (uint32_t)wkl_data;          /* attach reads word0  */
         ctx->gpr[4]._u32[1] = (uint32_t)wkl_data;          /* claim reads word1   */
         ctx->gpr[4]._u32[2] = (uint32_t)(wkl_data >> 32);
@@ -518,12 +554,11 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * unconditional fprintf+fflush pairs a real fraction of movie playback.
      * Default off; SPURS_PM_TRACE=1 restores them (first 64 + every 4096th
      * so an enabled trace can't flood either). */
-    static int s_trace = -1;
-    if (s_trace < 0) s_trace = getenv("SPURS_PM_TRACE") ? 1 : 0;
+    const int s_trace = (pm_cfg & PM_CFG_TRACE) != 0;
     static unsigned long s_runs = 0;
-    unsigned long runno = s_trace ? ++s_runs : 0;
+    unsigned long runno = __builtin_expect(s_trace, 0) ? ++s_runs : 0;
     int log_this = s_trace && (runno <= 64 || (runno & 0xFFF) == 0);
-    if (log_this) {
+    if (__builtin_expect(log_this, 0)) {
         fprintf(stderr, "[spurs-pm] RUN#%lu wid=%u data=0x%llX spurs=0x%08X image=%d entry=0xA00 size=%u\n",
                 runno, wid, (unsigned long long)wkl_data, spurs_ea, image_id, pm_size);
         fflush(stderr);
@@ -539,9 +574,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     extern volatile unsigned g_spu_putllc_count;
     extern volatile unsigned g_spu_putllc_sync_hit;
     extern uint32_t g_barrier_sync_watch;
-    static int s_flow = -1;
-    if (s_flow < 0) s_flow = getenv("SPURS_PM_FLOW") ? 1 : 0;
-    unsigned putllc_before = s_flow ? g_spu_putllc_sync_hit : 0;
+    const int s_flow = (pm_cfg & PM_CFG_FLOW) != 0;
+    unsigned putllc_before = __builtin_expect(s_flow, 0) ? g_spu_putllc_sync_hit : 0;
     (void)g_spu_putllc_count;
     /* Trace ONLY the stalled queue's own runs: wkl_data == the sync EA the PPU
      * barrier/ticket probes armed (ticket-pub arms it at first publish, before
@@ -554,15 +588,14 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * execute?" on a run that never reaches the barrier at all -- the RPCS3
      * guest dump shows a working SPU has 0x11B0 bound and runJobNum=0, ours
      * has 0x11B0 == 0 and runJobNum == -1. */
-    static int s_flow_all = -1;
-    if (s_flow_all < 0) s_flow_all = getenv("SPURS_PM_FLOW_ALL") ? 1 : 0;
-    int tracing = (s_flow && spu_num == 0 && g_pm_flow_ctx == 0 &&
+    const int s_flow_all = (pm_cfg & PM_CFG_FLOW_ALL) != 0;
+    int tracing = (__builtin_expect(s_flow, 0) && spu_num == 0 && g_pm_flow_ctx == 0 &&
                    (s_flow_all ||
                     (g_barrier_sync_watch &&
                      (uint32_t)wkl_data == g_barrier_sync_watch)));
     static volatile unsigned long long s_flow_arm_ms;
     extern unsigned long long ps3_ms_now(void);
-    if (tracing) {
+    if (__builtin_expect(tracing, 0)) {
         g_pm_flow_n = 0; g_pm_flow_ctx = ctx;
         s_flow_arm_ms = ps3_ms_now();
         { static int _a = 0; if ((_a < 8 && _a++ < 8)) {
@@ -584,12 +617,11 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * 0x12E0, storeJobNum@0x12F0) before and after each PM run, plus the pc
      * spu_run_with_halt halted at. Answers: does re-entry advance the pipeline
      * or reset/stall it? Only wid<=1 (jobmanager) traced, first 4000 runs. */
-    static int s_pipe = -1;
-    if (s_pipe < 0) s_pipe = getenv("SPURS_PM_PIPE") ? 1 : 0;
+    const int s_pipe = (pm_cfg & PM_CFG_PIPE) != 0;
     /* trace ALL workloads (the jobmanager is wid=12, not <=1); 4000-run cap bounds volume */
     int pipe_this = s_pipe && spu_num == 0;
     uint32_t st_before = 0;
-    if (pipe_this) {
+    if (__builtin_expect(pipe_this, 0)) {
         const uint8_t* L = ctx->ls;
         #define HW(o) ((L[(o)+2]<<8)|L[(o)+3])   /* preferred hword (bytes 2-3) */
         st_before = HW(0x12A0);
@@ -604,21 +636,16 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
      * (observed: 4-job batch, counter=4, lanes {2,1}). Diffing the sync-PUTLLC
      * and 0xC00-GET counters across each run names that dispatch and shows the
      * LS pipeline state it left behind. */
-    static int s_claimlog = -1;
-    if (s_claimlog < 0) s_claimlog = getenv("SPURS_PM_CLAIMLOG") ? 1 : 0;
-    unsigned batch_before = g_wws_batch_gets;
-    unsigned claim_before = g_spu_putllc_sync_hit;
+    const int s_claimlog = (pm_cfg & PM_CFG_CLAIMLOG) != 0;
+    unsigned batch_before = __builtin_expect((pm_cfg & PM_CFG_DIAG_MASK) != 0, 0) ? g_wws_batch_gets : 0;
+    unsigned claim_before = __builtin_expect((pm_cfg & PM_CFG_DIAG_MASK) != 0, 0) ? g_spu_putllc_sync_hit : 0;
 
     /* WWS_LATE=<sec>[:<wid>]: after <sec> seconds, log the first 80 PM runs
      * (of <wid>, default any) with the job-list sync row 0..1 of the workload's
      * data before/after, the LS pipeline state and the stall/interrupt state.
      * For hangs that only start late (inFamous' BatchJobList, ~30 s in). */
-    static long long s_late = -2; static int s_late_wid = -1; static unsigned long long s_late_t0;
-    if (s_late == -2) { const char* e = getenv("WWS_LATE"); s_late = e ? atoll(e) : -1;
-        if (e && strchr(e, ':')) s_late_wid = atoi(strchr(e, ':') + 1);
-        extern unsigned long long ps3_ms_now(void); s_late_t0 = ps3_ms_now(); }
     int late_this = 0; uint8_t late_row_before[32];
-    if (s_late >= 0 && (s_late_wid < 0 || (int)wid == s_late_wid)) {
+    if (__builtin_expect((pm_cfg & PM_CFG_LATE) != 0 && (s_late_wid < 0 || (int)wid == s_late_wid), 0)) {
         extern unsigned long long ps3_ms_now(void);
         static volatile long s_late_n;
         (void)s_late_n;
@@ -659,6 +686,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
             lp_t0 = __rdtsc();
         }
     }
+    unsigned char lc_prev = 0;
     int lc_tracked = 0;
     if (lp_on) {
         lc_start();
@@ -666,7 +694,8 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
             const long wbit = 1L << (wid & 15);
             if (__builtin_expect(!(__atomic_load_n(&s_lc_seen, __ATOMIC_RELAXED) & wbit), 0))
                 __atomic_fetch_or(&s_lc_seen, wbit, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&s_lc_active[wid & 15].count, 1, __ATOMIC_RELAXED);
+            lc_prev = pms->lc_active;
+            __atomic_store_n(&pms->lc_active, (unsigned char)1u, __ATOMIC_RELAXED);
             lc_tracked = 1;
         }
     }   /* v147 [LANECONC] */
@@ -679,7 +708,7 @@ int spu_run_policy_module(spu_lifted_entry_fn entry, int image_id,
     if (w6tl_t0) w6tl_run((int)spu_num, w6tl_t0, g_spurs_pm_polls != 0);
     if (lcpu_t0) lcpu_end(wid, g_spurs_pm_polls != 0, lcpu_c0, lcpu_t0, lcpu_cpu0);
     { void (*ph)(int) = g_prof_spu_wid_hook; if (ph) ph(-1); }
-    if (lc_tracked) __atomic_sub_fetch(&s_lc_active[wid & 15].count, 1, __ATOMIC_RELAXED);
+    if (lc_tracked) __atomic_store_n(&pms->lc_active, lc_prev, __ATOMIC_RELAXED);
     if (lp_on) {
         g_spu_lp.on = 0;
         t_lp_w = lp_w;
@@ -1076,8 +1105,9 @@ static DWORD WINAPI lc_thread(LPVOID p)
         for (uint32_t rem = seen; rem; ) {
             unsigned w = sp_ctz32(rem);
             rem &= rem - 1;
-            long a = __atomic_load_n(&s_lc_active[w].count, __ATOMIC_RELAXED);
-            if (a < 0) a = 0;
+            long a = 0;
+            for (int l = 0; l < 6; l++)
+                a += __atomic_load_n(&s_pm_lanes[w][l].lc_active, __ATOMIC_RELAXED);
             if (a > 7) a = 7;
             const int waited = g_tw_wid_n[w] > 0 || ((int)w == w16 && g_tw_wid_n[16] > 0);
             __atomic_add_fetch(&s_lc_hist[w][waited][a], 1, __ATOMIC_RELAXED);

@@ -31,7 +31,7 @@
 #define MAX_LWMUTEX 256
 
 typedef struct {
-    int in_use;
+    _Alignas(64) int in_use;
     int recursive;
     char name[8];
 #ifdef _WIN32
@@ -79,7 +79,7 @@ void sys_lwmutex_reset_all(void)
 #define MAX_LWCOND 256
 
 typedef struct {
-    int in_use;
+    _Alignas(64) int in_use;
     u32 lwmutex_id; /* index into s_lwmutex */
 #ifdef _WIN32
     CONDITION_VARIABLE cv;
@@ -677,7 +677,7 @@ static s32 lwmutex_register_locked(sys_lwmutex_t_hle* lwmutex,
 #endif
 
             memset(lwmutex, 0, sizeof(*lwmutex));
-            lwmutex->sleep_queue = slot + 1; /* 1-based ID */
+            __atomic_store_n(&lwmutex->sleep_queue, slot + 1, __ATOMIC_RELEASE); /* 1-based ID */
             s_lwmutex_next = (slot + 1) % MAX_LWMUTEX;
             return CELL_OK;
         }
@@ -741,6 +741,8 @@ s32 sys_lwmutex_create(sys_lwmutex_t_hle* lwmutex, const sys_lwmutex_attribute_t
  * Serialize the first use so competing threads share one host mutex. */
 static s32 lwmutex_ensure_registered(sys_lwmutex_t_hle* lwmutex)
 {
+    if (__builtin_expect(__atomic_load_n(&lwmutex->sleep_queue, __ATOMIC_ACQUIRE) != 0u, 1))
+        return CELL_OK;
     slot_lock();
     s32 rc = CELL_OK;
     if (!lwmutex->sleep_queue) {
@@ -1097,11 +1099,17 @@ s32 sys_heap_destroy_heap(sys_heap_t heap)
 static u32 s_heap_bump = 0;
 static u32 s_heap_bin[YZ_BINS];          /* guest EA of each free list head */
 
-static u32 yz_bin_for(u32 need)
+static inline u32 yz_bin_for(u32 need)
 {
+    if (need <= 16u) return 4u;
+#if defined(__GNUC__) || defined(__clang__)
+    u32 b = 32u - (u32)__builtin_clz(need - 1u);
+    return b < YZ_BINS ? b : (YZ_BINS - 1u);
+#else
     u32 b = 4;                            /* 16 bytes minimum */
     while (b < YZ_BINS - 1 && (1u << b) < need) b++;
     return b;
+#endif
 }
 
 static u32 yz_heap_alloc(u32 size, u32 align)

@@ -164,6 +164,20 @@ static inline void lwm_vm_write_pair(uint32_t lwm, uint32_t owner, uint32_t recu
         }
 #endif
     }
+    if (__builtin_expect((uint64_t)(uint32_t)(lwm - 0x1000u) + 16u <= g_ppu_st32_lim2 &&
+                         (uint32_t)(lwm - (ppu_hle_inject_base + 0x2000u)) >= 16u &&
+                         (lwm & 127u) <= 112u && g_ppu_store_observer.size == 0u, 1)) {
+        const uint32_t line = lwm >> 7;
+        if (__builtin_expect(((s_coh_bitmap[line >> 3] >> (line & 7u)) & 1u) == 0u, 1)) {
+            const uint32_t be_own = __builtin_bswap32(owner);
+            const uint32_t be_rec = __builtin_bswap32(recur);
+            memcpy(vm_base + lwm + 0x00, &be_own, 4);
+            memcpy(vm_base + lwm + 0x0C, &be_rec, 4);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            lwm_rsx_watch_check(lwm, 16u);
+            return;
+        }
+    }
     lwm_vm_write32(lwm + 0x00, owner);
     lwm_vm_write32(lwm + 0x0C, recur);
 }
@@ -753,6 +767,8 @@ extern "C" void hle_sys_lwmutex_unlock_fast(ppu_context* ctx)
         return;
     }
     const uint32_t lwm = (uint32_t)ctx->gpr[3];
+    /* Start the slot cache lookup before guest memory accesses so OoO overlaps them. */
+    struct LwmSlot* sl = lwm_slot_fast(lwm);
     const uint32_t rc  = lwm_vm_read32(lwm + LWM_RECUR);
     if (__builtin_expect(rc > 1u, 0)) {   /* recursive hold: count down, keep the lock */
         lwm_vm_write32(lwm + LWM_RECUR, rc - 1u);
@@ -760,7 +776,6 @@ extern "C" void hle_sys_lwmutex_unlock_fast(ppu_context* ctx)
         return;
     }
     lwm_vm_write_pair(lwm, 0u, 0u);
-    struct LwmSlot* sl = lwm_slot_fast(lwm);
     if (__builtin_expect(sl != nullptr, 1))
         lwm_word_unlock(sl);
     ctx->gpr[3] = 0;
@@ -828,8 +843,8 @@ struct alignas(64) LwcBucket {
     std::mutex m;
     std::condition_variable cv;
     std::unordered_map<uint32_t, LwcState> map;
-    std::atomic<int> waiters{0};
     int waiting_conds = 0;
+    alignas(64) std::atomic<int> waiters{0};   /* isolated from m/cv/map to prevent false sharing on signal */
 };
 LwcBucket g_lwcb[LWC_NB];
 inline LwcBucket& lwc_bucket(uint32_t cond) { return g_lwcb[(uint32_t)((cond >> 3) * 2654435761u) >> 24]; }
@@ -1557,26 +1572,32 @@ static void sys_spinlock_initialize(ppu_context* ctx)
  * Small fixed table, linear scan: contention here is rare by construction (a
  * guest spinlock section is a few instructions), and a miss just means the
  * report says "unknown" rather than being wrong. */
-#define SPIN_OWNER_MAX 64
-static struct { uint32_t ea; unsigned long tid; } s_spin_owner[SPIN_OWNER_MAX];
+#define SPIN_OWNER_MAX 64u
+static struct alignas(64) { uint32_t ea; unsigned long tid; } s_spin_owner[SPIN_OWNER_MAX];
 
-static void spin_note_acquire(uint32_t ea)
+static inline uint32_t spin_owner_idx(uint32_t ea)
 {
-    for (int i = 0; i < SPIN_OWNER_MAX; i++)
-        if (s_spin_owner[i].ea == 0 || s_spin_owner[i].ea == ea) {
-            s_spin_owner[i].ea = ea; s_spin_owner[i].tid = GetCurrentThreadId(); return;
-        }
+    return (ea * 2654435761u) >> 26;
 }
-static void spin_note_release(uint32_t ea)
+static inline void spin_note_acquire(uint32_t ea)
 {
-    for (int i = 0; i < SPIN_OWNER_MAX; i++)
-        if (s_spin_owner[i].ea == ea) { s_spin_owner[i].ea = 0; s_spin_owner[i].tid = 0; return; }
+    const uint32_t idx = spin_owner_idx(ea);
+    __atomic_store_n(&s_spin_owner[idx].ea, ea, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_spin_owner[idx].tid, (unsigned long)GetCurrentThreadId(), __ATOMIC_RELAXED);
+}
+static inline void spin_note_release(uint32_t ea)
+{
+    const uint32_t idx = spin_owner_idx(ea);
+    if (__atomic_load_n(&s_spin_owner[idx].ea, __ATOMIC_RELAXED) == ea) {
+        __atomic_store_n(&s_spin_owner[idx].ea, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_spin_owner[idx].tid, 0ul, __ATOMIC_RELAXED);
+    }
 }
 static unsigned long spin_owner_of(uint32_t ea)
 {
-    for (int i = 0; i < SPIN_OWNER_MAX; i++)
-        if (s_spin_owner[i].ea == ea) return s_spin_owner[i].tid;
-    return 0;
+    const uint32_t idx = spin_owner_idx(ea);
+    return (__atomic_load_n(&s_spin_owner[idx].ea, __ATOMIC_RELAXED) == ea)
+         ? __atomic_load_n(&s_spin_owner[idx].tid, __ATOMIC_RELAXED) : 0ul;
 }
 
 static void sys_spinlock_lock(ppu_context* ctx)
@@ -1623,7 +1644,8 @@ static void sys_spinlock_unlock(ppu_context* ctx)
     uint32_t ea = (uint32_t)ctx->gpr[3];
     if (!ea) return;
     spin_note_release(ea);
-    _InterlockedExchange(spin_word(ea), 0);
+    /* Release store synchronizes-with waiter's acquire XCHG without paying a full locked RMW on unlock. */
+    __atomic_store_n(spin_word(ea), 0, __ATOMIC_RELEASE);
 }
 
 extern "C" void ppu_sysprx_register(void)

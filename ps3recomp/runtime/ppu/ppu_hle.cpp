@@ -49,15 +49,15 @@ static int            g_hle_inited = 0;
 #define HLE_HT_CAP   (1u << HLE_HT_BITS)   /* 8192 */
 #define HLE_HT_MASK  (HLE_HT_CAP - 1u)
 #define HLE_HT_SHIFT (32u - HLE_HT_BITS)   /* 19: top bits of Knuth multiplicative hash */
-struct alignas(32) HleFastEntry {
-    uint32_t    nid;
-    uint32_t    kind;   /* 0 = empty, 1 = generic, 2 = ctx leaf, 3 = ctx full, 4 = force slow path */
-    void*       fn;
-    const char* name;
+struct alignas(16) HleFastEntry {
+    uint32_t nid;
+    uint32_t kind;   /* 0 = empty, 1 = generic, 2 = ctx leaf, 3 = ctx full, 4 = force slow path */
+    void*    fn;
 };
-static_assert(sizeof(HleFastEntry) == 32, "HleFastEntry must stay 32 bytes to avoid line splits");
+static_assert(sizeof(HleFastEntry) == 16, "HleFastEntry must stay 16 bytes (4 entries per cache line)");
 struct alignas(64) HleFastTable {
     HleFastEntry entries[HLE_HT_CAP];
+    const char*  names[HLE_HT_CAP];   /* cold parallel array: touched only when inflight tracking is on or slow */
 };
 static HleFastTable s_hle_ht_buf[2];
 
@@ -424,10 +424,10 @@ static inline void hle_ht_insert(HleFastTable* tab, uint32_t nid, uint32_t kind,
     for (uint32_t p = 0; p < HLE_HT_CAP; p++) {
         HleFastEntry* slot = &tab->entries[h];
         if (slot->kind == 0) {
-            slot->nid  = nid;
-            slot->kind = kind;
-            slot->fn   = fn;
-            slot->name = name ? name : "?";
+            slot->nid     = nid;
+            slot->kind    = kind;
+            slot->fn      = fn;
+            tab->names[h] = name ? name : "?";
             return;
         }
         if (slot->nid == nid) return;   /* first match wins */
@@ -1299,7 +1299,9 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         return;
     }
     void* const fn_ptr = e->fn;
-    const char* const name = e->name;
+    const unsigned t = (unsigned)ctx->thread_id;
+    const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
+    const char* const name = __builtin_expect(rec_inflight || !s_fz_off, 0) ? tab->names[h] : nullptr;
     if (__builtin_expect(!s_fz_off, 0)) {
         ps3_hle_call_ent_fz(nid, ctx, __builtin_return_address(0), kind, fn_ptr, name);
         return;
@@ -1310,8 +1312,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
     const uint64_t sp  = ctx->gpr[1];
     const int spill = !s_nospill;
     if (spill) hle_vm_write64_fast(sp + 0x28, toc);
-    const unsigned t = (unsigned)ctx->thread_id;
-    const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
     if (rec_inflight) g_hle_inflight[t] = name;
     if (__builtin_expect(kind == 1u, 1)) {
         hle_generic fn = (hle_generic)fn_ptr;

@@ -3274,8 +3274,6 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
     }
     const uint32_t addr = (uint32_t)ctx->ctr;
     int* const p_depth = &s_icall_depth;
-    ppu_context** const p_actx = &g_active_ctx;
-    void (**const p_tramp)(void*) = &g_trampoline_fn;
     const int depth = *p_depth;
     if (__builtin_expect(addr == 0u || (unsigned)depth > 4000u, 0)) {
         ps3_indirect_call_v96(ctx);
@@ -3299,12 +3297,12 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
             }
         }
     }
-    if (__builtin_expect(*p_actx != ctx, 0)) *p_actx = ctx;
+    if (__builtin_expect(g_active_ctx != ctx, 0)) g_active_ctx = ctx;
     *p_depth = depth + 1;
     fn(ctx);
-    while (__builtin_expect(*p_tramp != nullptr, 0)) {
-        void (*tf)(void*) = *p_tramp;
-        *p_tramp = 0;
+    while (__builtin_expect(g_trampoline_fn != nullptr, 0)) {
+        void (*tf)(void*) = g_trampoline_fn;
+        g_trampoline_fn = 0;
         tf(ctx);
     }
     *p_depth = depth;

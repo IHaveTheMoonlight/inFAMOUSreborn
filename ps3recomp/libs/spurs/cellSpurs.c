@@ -183,6 +183,7 @@ typedef struct {
     pthread_cond_t      cond;
 #endif
     int                 initialized;
+    volatile long       waiters;  /* PPU threads waiting in cellSpursEventFlagWait */
 } EventFlagSync;
 
 static EventFlagSync s_ef_sync[MAX_EVENT_FLAGS];
@@ -224,6 +225,7 @@ static void ef_line_committed(uint32_t line)
         mask &= mask - 1;
         EventFlagSync* s = &s_ef_sync[i];
         if (!s->initialized || (s->ea & ~127u) != line) continue;
+        if (__atomic_load_n(&s->waiters, __ATOMIC_ACQUIRE) <= 0) continue;
         /* Take the waiter's lock so the wake cannot fall between its check of
          * the flag and its sleep. Caller holds no lock-line lock. */
 #ifdef _WIN32
@@ -266,6 +268,7 @@ static EventFlagSync* ef_sync_alloc(uint32_t ea)
         pthread_mutex_init(&s_ef_sync[i].mtx, NULL);
         pthread_cond_init(&s_ef_sync[i].cond, NULL);
 #endif
+        s_ef_sync[i].waiters = 0;
         s_ef_sync[i].initialized = 1;
         /* Publish the hash bucket before init_mask: a reader that observes
          * init_mask is guaranteed to observe the bucket bit too, and a reader
@@ -420,8 +423,8 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
 {
     spu_lockline_lock();
     u16 events        = ef_r16(ea + EF_EVENTS);
-    u16 used          = (u16)(ef_r16(ea + EF_SPU_USED_SLOTS) &
-                              ~ef_r16(ea + EF_SPU_PENDING_RECV));
+    u16 spu_pend      = ef_r16(ea + EF_SPU_PENDING_RECV);
+    u16 used          = (u16)(ef_r16(ea + EF_SPU_USED_SLOTS) & ~spu_pend);
     u16 waitmode      = ef_r16(ea + EF_SPU_WAIT_MODE);
     u16 eventsToClear = 0;
     u16 pendingRecv   = 0;
@@ -442,8 +445,7 @@ static void spurs_ef_set_locked(uint32_t ea, u16 bits)
 
     events = (u16)(events | bits);
     if (pendingRecv) {
-        ef_w16(ea + EF_SPU_PENDING_RECV,
-               (u16)(ef_r16(ea + EF_SPU_PENDING_RECV) | pendingRecv));
+        ef_w16(ea + EF_SPU_PENDING_RECV, (u16)(spu_pend | pendingRecv));
         if (vm_read8(ea + EF_CLEAR_MODE) == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO)
             events = (u16)(events & ~eventsToClear);
     }
@@ -530,7 +532,7 @@ void spurs_ef_set_from_spu(uint32_t flag_ea, uint16_t bits)
     if (!sync) return;
     ef_lock(sync);
     spurs_ef_set_locked(flag_ea, (u16)bits);
-    ef_broadcast(sync);
+    if (__builtin_expect(sync->waiters > 0, 0)) ef_broadcast(sync);
     ef_unlock(sync);
 }
 
@@ -2207,9 +2209,10 @@ struct LanePool {
     /* Per-worker private completion slots (each on its own 64B cache line) */
     struct LaneResult res[8];
 
-    /* Wave 34 SPURS_SHARED_POOL: lock-free lane-claim cursor for global worker pool */
+    /* Wave 34 SPURS_SHARED_POOL: lock-free lane-claim cursor for global worker pool.
+     * Isolate sh_next (contended LOCK XADD) from read-mostly sh_tgt/sh_w242/sh_wid. */
     _Alignas(64) volatile long sh_next;
-    volatile long sh_tgt;
+    _Alignas(64) volatile long sh_tgt;
     volatile long sh_w242;
     u32 sh_wid;
 
@@ -5614,7 +5617,7 @@ s32 cellSpursEventFlagSet(CellSpursEventFlag* eventFlag, u16 bits)
 
     ef_lock(sync);
     spurs_ef_set_locked(ea, bits);
-    ef_broadcast(sync);
+    if (__builtin_expect(sync->waiters > 0, 0)) ef_broadcast(sync);
     ef_unlock(sync);
 
     return CELL_OK;
@@ -5704,6 +5707,7 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
     if (s_force < 0) s_force = getenv("SPURS_EF_FORCE") ? 1 : 0;
     unsigned waits = 0;
     u16 current;
+    __atomic_add_fetch(&sync->waiters, 1, __ATOMIC_RELEASE);
     __atomic_add_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
     LARGE_INTEGER ef_t0; QueryPerformanceCounter(&ef_t0);
     for (;;) {
@@ -5741,10 +5745,13 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
     }
 
     __atomic_sub_fetch(&s_ef_ppu_waiters, 1, __ATOMIC_SEQ_CST);
+    __atomic_sub_fetch(&sync->waiters, 1, __ATOMIC_RELEASE);
     if (g_ftl_line && g_ftl_line != 0xFFFFFFFFu && (ea & ~127u) == g_ftl_line) { ps3_ftl(9, ea, current); ps3_fiosreq_woke(ea, current); }   /* v115/v118 */
     ef_wait_stats(ea, ef_t0.QuadPart);
-    { LARGE_INTEGER fn, ff; QueryPerformanceCounter(&fn); QueryPerformanceFrequency(&ff);   /* v113 FRAMEREC */
-      g_fr_ef_us += (fn.QuadPart - ef_t0.QuadPart) * 1000000 / ff.QuadPart; g_fr_ef_n++; }
+    { static LONGLONG s_fr_freq = 0;
+      if (__builtin_expect(!s_fr_freq, 0)) { LARGE_INTEGER ff; QueryPerformanceFrequency(&ff); s_fr_freq = ff.QuadPart; }
+      LARGE_INTEGER fn; QueryPerformanceCounter(&fn);   /* v113 FRAMEREC */
+      g_fr_ef_us += (fn.QuadPart - ef_t0.QuadPart) * 1000000 / s_fr_freq; g_fr_ef_n++; }
     /* Hand back the observed bits; consume the received ones on AUTO clear (Native Blood Module #14). */
     vm_write16(bits_ea, current);
     u16 received = 0;
@@ -5782,6 +5789,18 @@ s32 cellSpursEventFlagTryWait(CellSpursEventFlag* eventFlag, u16* bits,
         return CELL_SPURS_TASK_ERROR_STAT;
 
     u16 pattern = vm_read16(bits_ea);
+    /* Lock-free pre-check: avoid mutex lock/unlock when polling an unmet event flag. */
+    {
+        u16 peek = vm_read16(ea + EF_EVENTS);
+        int ef_ok = 0;
+        if (blood_hybrid_spurs_eflag_match(peek, pattern, mode, &ef_ok)) {
+            if (!ef_ok) return CELL_SPURS_TASK_ERROR_BUSY;
+        } else if (mode == CELL_SPURS_EVENT_FLAG_AND) {
+            if ((peek & pattern) != pattern) return CELL_SPURS_TASK_ERROR_BUSY;
+        } else {
+            if ((peek & pattern) == 0) return CELL_SPURS_TASK_ERROR_BUSY;
+        }
+    }
 
     ef_lock(sync);
 

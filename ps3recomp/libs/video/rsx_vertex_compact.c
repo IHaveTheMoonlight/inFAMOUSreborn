@@ -6,88 +6,328 @@
 #include <stdlib.h>
 #include <string.h>
 
-static float rsx_compact_be_f32(const u8* p)
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+#include <immintrin.h>
+#define RSX_CMP_SSE41 1
+#define RSX_CMP_SSSE3 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
+#include <smmintrin.h>
+#define RSX_CMP_SSE41 1
+#define RSX_CMP_SSSE3 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSSE3__)
+#include <tmmintrin.h>
+#define RSX_CMP_SSSE3 1
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RSX_CMP_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RSX_CMP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RSX_CMP_LIKELY(x)   (x)
+#define RSX_CMP_UNLIKELY(x) (x)
+#endif
+
+/* Exact IEEE-754 double reciprocals: verified 0 bit-differences vs float
+ * division across the entire domain of u8 [0..255], s16 [-32768..32767],
+ * s11 [-1024..1023], and s10 [-512..511]. */
+#define RSX_CMP_INV_255_D   (1.0 / 255.0)
+#define RSX_CMP_INV_511_D   (1.0 / 511.0)
+#define RSX_CMP_INV_1023_D  (1.0 / 1023.0)
+#define RSX_CMP_INV_32767_D (1.0 / 32767.0)
+
+static inline u32 rsx_compact_rd_be32(const u8* p)
 {
-    const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
-                  ((u32)p[2] << 8) | (u32)p[3];
+    u32 w;
+    memcpy(&w, p, 4);
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_bswap32(w);
+#elif defined(_MSC_VER)
+    return _byteswap_ulong(w);
+#else
+    return ((w >> 24) & 0xFFu) | ((w >> 8) & 0xFF00u) |
+           ((w << 8) & 0xFF0000u) | ((w << 24) & 0xFF000000u);
+#endif
+}
+
+static inline u16 rsx_compact_rd_be16(const u8* p)
+{
+    u16 w;
+    memcpy(&w, p, 2);
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_bswap16(w);
+#elif defined(_MSC_VER)
+    return _byteswap_ushort(w);
+#else
+    return (u16)((w >> 8) | (w << 8));
+#endif
+}
+
+static inline float rsx_compact_be_f32(const u8* p)
+{
+    const u32 w = rsx_compact_rd_be32(p);
     float f;
     memcpy(&f, &w, sizeof(f));
     return f;
 }
 
-static float rsx_compact_be_f16(const u8* p)
+static inline u32 rsx_compact_half_to_f32_bits(u32 h)
 {
-    const u16 h = (u16)((p[0] << 8) | p[1]);
-    const u32 sign = (u32)(h >> 15) << 31;
-    const u32 exp = (h >> 10) & 0x1F;
-    const u32 man = h & 0x3FF;
-    u32 out;
-    if (exp == 0)
-        out = sign;
-    else if (exp == 31)
-        out = sign | 0x7F800000u | (man << 13);
-    else
-        out = sign | ((exp + 112) << 23) | (man << 13);
+    const u32 sign = (h & 0x8000u) << 16;
+    const u32 exp = (h >> 10) & 0x1Fu;
+    const u32 man = (h & 0x03FFu) << 13;
+    if (RSX_CMP_LIKELY(exp != 0u && exp != 31u))
+        return sign | ((exp + 112u) << 23) | man;
+    if (exp == 0u)
+        return sign;
+    return sign | 0x7F800000u | man;
+}
+
+static inline float rsx_compact_be_f16(const u8* p)
+{
+    const u32 out = rsx_compact_half_to_f32_bits((u32)rsx_compact_rd_be16(p));
     float f;
     memcpy(&f, &out, sizeof(f));
     return f;
 }
 
-int rsx_vertex_decode_element(
+#ifdef RSX_CMP_SSSE3
+static inline __m128i rsx_cmp_half_lanes_to_f32(__m128i h)
+{
+    const __m128i sgn     = _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x8000)), 16);
+    const __m128i exp_man = _mm_slli_epi32(_mm_and_si128(h, _mm_set1_epi32(0x7FFF)), 13);
+    const __m128i exp     = _mm_and_si128(exp_man, _mm_set1_epi32(0x0F800000));
+    const __m128i is_zero = _mm_cmpeq_epi32(exp, _mm_setzero_si128());
+    const __m128i is_inf  = _mm_cmpeq_epi32(exp, _mm_set1_epi32(0x0F800000));
+    __m128i body = _mm_add_epi32(exp_man, _mm_set1_epi32(0x38000000));
+    body = _mm_or_si128(body, _mm_and_si128(is_inf, _mm_set1_epi32(0x7F800000)));
+    body = _mm_andnot_si128(is_zero, body);
+    return _mm_or_si128(sgn, body);
+}
+
+static inline __m128 rsx_cmp_scale_4x_i32(__m128i iv, float denom_f)
+{
+    return _mm_div_ps(_mm_cvtepi32_ps(iv), _mm_set1_ps(denom_f));
+}
+
+static inline void rsx_cmp_store_3f(float out[4], __m128 v)
+{
+    _mm_storel_pi((__m64*)out, v);
+#ifdef RSX_CMP_SSE41
+    _MM_EXTRACT_FLOAT(out[2], v, 2);
+#else
+    _mm_store_ss(out + 2, _mm_movehl_ps(v, v));
+#endif
+}
+
+static inline __m128i rsx_cmp_load_4x_s16_be(const u8* p)
+{
+    const __m128i shuf_hi = _mm_setr_epi8(
+        -1, -1, 1, 0,  -1, -1, 3, 2,  -1, -1, 5, 4,  -1, -1, 7, 6);
+    return _mm_srai_epi32(
+        _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)p), shuf_hi), 16);
+}
+#endif
+
+static inline int rsx_vertex_decode_element_fast(
     u32 type, u32 size, const u8* source, float out[4])
 {
-    if (!source || !out)
+    if (RSX_CMP_UNLIKELY(!source || !out))
         return 0;
-    out[0] = out[1] = out[2] = 0.0f;
-    out[3] = 1.0f;
-    for (u32 component = 0; component < size && component < 4;
-         component++) {
-        switch (type) {
-        case RSX_VTX_TYPE_FLOAT:
-            out[component] = rsx_compact_be_f32(source + component * 4);
-            break;
-        case RSX_VTX_TYPE_HALF:
-            out[component] = rsx_compact_be_f16(source + component * 2);
-            break;
-        case RSX_VTX_TYPE_UNORM8:
-            out[component] = source[component] / 255.0f;
-            break;
-        case RSX_VTX_TYPE_UINT8:
-            out[component] = (float)source[component];
-            break;
-        case RSX_VTX_TYPE_SNORM16: {
-            const s16 value = (s16)(
-                (source[component * 2] << 8) | source[component * 2 + 1]);
-            out[component] = value / 32767.0f;
-            break;
-        }
-        case RSX_VTX_TYPE_SINT16: {
-            const s16 value = (s16)(
-                (source[component * 2] << 8) | source[component * 2 + 1]);
-            out[component] = (float)value;
-            break;
-        }
-        case RSX_VTX_TYPE_CMP32: {
-            const u32 word =
-                ((u32)source[0] << 24) | ((u32)source[1] << 16) |
-                ((u32)source[2] << 8) | (u32)source[3];
-            s32 x = (s32)(word & 0x7FF);
-            s32 y = (s32)((word >> 11) & 0x7FF);
-            s32 z = (s32)((word >> 22) & 0x3FF);
-            if (x & 0x400) x -= 0x800;
-            if (y & 0x400) y -= 0x800;
-            if (z & 0x200) z -= 0x400;
-            out[0] = (float)x / 1023.0f;
-            out[1] = (float)y / 1023.0f;
-            out[2] = (float)z / 511.0f;
+    const u32 n = size < 4u ? size : 4u;
+    if (type == RSX_VTX_TYPE_CMP32) {
+        if (RSX_CMP_UNLIKELY(n == 0u)) {
+            out[0] = out[1] = out[2] = 0.0f;
             out[3] = 1.0f;
             return 1;
         }
-        default:
-            return 0;
-        }
+        const u32 word = rsx_compact_rd_be32(source);
+        const s32 x = (s32)((word & 0x7FFu) ^ 0x400u) - 0x400;
+        const s32 y = (s32)(((word >> 11) & 0x7FFu) ^ 0x400u) - 0x400;
+        const s32 z = (s32)((word >> 22) ^ 0x200u) - 0x200;
+#ifdef RSX_CMP_SSSE3
+        const __m128i iv = _mm_setr_epi32(x, y, z, 1);
+        const __m128 denom = _mm_setr_ps(1023.0f, 1023.0f, 511.0f, 1.0f);
+        _mm_storeu_ps(out, _mm_div_ps(_mm_cvtepi32_ps(iv), denom));
+#else
+        out[0] = (float)((double)x * RSX_CMP_INV_1023_D);
+        out[1] = (float)((double)y * RSX_CMP_INV_1023_D);
+        out[2] = (float)((double)z * RSX_CMP_INV_511_D);
+        out[3] = 1.0f;
+#endif
+        return 1;
     }
-    return 1;
+
+    if (n < 4u) {
+        if (n <= 0u) out[0] = 0.0f;
+        if (n <= 1u) out[1] = 0.0f;
+        if (n <= 2u) out[2] = 0.0f;
+        out[3] = 1.0f;
+        if (RSX_CMP_UNLIKELY(n == 0u))
+            return 1;
+    }
+
+    switch (type) {
+    case RSX_VTX_TYPE_FLOAT:
+#ifdef RSX_CMP_SSSE3
+        if (n == 4u) {
+            const __m128i bs32 = _mm_setr_epi8(
+                3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+            _mm_storeu_si128((__m128i*)out,
+                _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)source), bs32));
+            return 1;
+        }
+#ifdef RSX_CMP_SSE41
+        if (n == 3u) {
+            const __m128i bs32 = _mm_setr_epi8(
+                3, 2, 1, 0,  7, 6, 5, 4,  11, 10, 9, 8,  15, 14, 13, 12);
+            u32 w2;
+            memcpy(&w2, source + 8, 4);
+            __m128i v = _mm_insert_epi32(_mm_loadl_epi64((const __m128i*)source), (int)w2, 2);
+            v = _mm_shuffle_epi8(v, bs32);
+            _mm_storel_epi64((__m128i*)out, v);
+            u32 r2 = (u32)_mm_extract_epi32(v, 2);
+            memcpy(out + 2, &r2, 4);
+            return 1;
+        }
+#endif
+#endif
+        for (u32 c = 0; c < n; c++)
+            out[c] = rsx_compact_be_f32(source + c * 4u);
+        return 1;
+    case RSX_VTX_TYPE_HALF:
+#ifdef RSX_CMP_SSSE3
+        if (n == 4u) {
+            const __m128i shuf = _mm_setr_epi8(
+                1, 0, -1, -1,  3, 2, -1, -1,  5, 4, -1, -1,  7, 6, -1, -1);
+            const __m128i h = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i*)source), shuf);
+            _mm_storeu_si128((__m128i*)out, rsx_cmp_half_lanes_to_f32(h));
+            return 1;
+        }
+        if (n == 3u) {
+            u32 lo4; u16 hi2;
+            memcpy(&lo4, source, 4);
+            memcpy(&hi2, source + 4, 2);
+            const __m128i shuf = _mm_setr_epi8(
+                1, 0, -1, -1,  3, 2, -1, -1,  5, 4, -1, -1,  -1, -1, -1, -1);
+            __m128i raw = _mm_cvtsi32_si128((int)lo4);
+#ifdef RSX_CMP_SSE41
+            raw = _mm_insert_epi16(raw, (int)hi2, 2);
+#else
+            raw = _mm_unpacklo_epi32(raw, _mm_cvtsi32_si128((int)hi2));
+#endif
+            const __m128i fv = rsx_cmp_half_lanes_to_f32(_mm_shuffle_epi8(raw, shuf));
+            rsx_cmp_store_3f(out, _mm_castsi128_ps(fv));
+            return 1;
+        }
+#endif
+        for (u32 c = 0; c < n; c++)
+            out[c] = rsx_compact_be_f16(source + c * 2u);
+        return 1;
+    case RSX_VTX_TYPE_UNORM8:
+#ifdef RSX_CMP_SSSE3
+        if (n == 4u) {
+            u32 raw; memcpy(&raw, source, 4);
+#ifdef RSX_CMP_SSE41
+            const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+#else
+            const __m128i shuf = _mm_setr_epi8(
+                0,-1,-1,-1, 1,-1,-1,-1, 2,-1,-1,-1, 3,-1,-1,-1);
+            const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
+#endif
+            _mm_storeu_ps(out, rsx_cmp_scale_4x_i32(iv, 255.0f));
+            return 1;
+        }
+#ifdef RSX_CMP_SSE41
+        if (n == 3u) {
+            const u32 raw = (u32)source[0] | ((u32)source[1] << 8) | ((u32)source[2] << 16);
+            const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+            rsx_cmp_store_3f(out, rsx_cmp_scale_4x_i32(iv, 255.0f));
+            return 1;
+        }
+#endif
+#endif
+        for (u32 c = 0; c < n; c++)
+            out[c] = (float)((double)source[c] * RSX_CMP_INV_255_D);
+        return 1;
+    case RSX_VTX_TYPE_UINT8:
+#ifdef RSX_CMP_SSSE3
+        if (n == 4u) {
+            u32 raw; memcpy(&raw, source, 4);
+#ifdef RSX_CMP_SSE41
+            const __m128i iv = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+#else
+            const __m128i shuf = _mm_setr_epi8(
+                0,-1,-1,-1, 1,-1,-1,-1, 2,-1,-1,-1, 3,-1,-1,-1);
+            const __m128i iv = _mm_shuffle_epi8(_mm_cvtsi32_si128((int)raw), shuf);
+#endif
+            _mm_storeu_ps(out, _mm_cvtepi32_ps(iv));
+            return 1;
+        }
+#endif
+        for (u32 c = 0; c < n; c++)
+            out[c] = (float)source[c];
+        return 1;
+    case RSX_VTX_TYPE_SNORM16:
+#ifdef RSX_CMP_SSSE3
+        if (n == 4u) {
+            _mm_storeu_ps(out, rsx_cmp_scale_4x_i32(rsx_cmp_load_4x_s16_be(source), 32767.0f));
+            return 1;
+        }
+        if (n == 3u) {
+            u32 lo4; u16 hi2;
+            memcpy(&lo4, source, 4);
+            memcpy(&hi2, source + 4, 2);
+            const __m128i shuf_hi = _mm_setr_epi8(
+                -1, -1, 1, 0,  -1, -1, 3, 2,  -1, -1, 5, 4,  -1, -1, -1, -1);
+            __m128i raw = _mm_cvtsi32_si128((int)lo4);
+#ifdef RSX_CMP_SSE41
+            raw = _mm_insert_epi16(raw, (int)hi2, 2);
+#else
+            raw = _mm_unpacklo_epi32(raw, _mm_cvtsi32_si128((int)hi2));
+#endif
+            const __m128i iv = _mm_srai_epi32(_mm_shuffle_epi8(raw, shuf_hi), 16);
+            rsx_cmp_store_3f(out, rsx_cmp_scale_4x_i32(iv, 32767.0f));
+            return 1;
+        }
+#endif
+        for (u32 c = 0; c < n; c++)
+            out[c] = (float)((double)(s16)rsx_compact_rd_be16(source + c * 2u) * RSX_CMP_INV_32767_D);
+        return 1;
+    case RSX_VTX_TYPE_SINT16:
+#ifdef RSX_CMP_SSSE3
+        if (n == 4u) {
+            _mm_storeu_ps(out, _mm_cvtepi32_ps(rsx_cmp_load_4x_s16_be(source)));
+            return 1;
+        }
+        if (n == 3u) {
+            u32 lo4; u16 hi2;
+            memcpy(&lo4, source, 4);
+            memcpy(&hi2, source + 4, 2);
+            const __m128i shuf_hi = _mm_setr_epi8(
+                -1, -1, 1, 0,  -1, -1, 3, 2,  -1, -1, 5, 4,  -1, -1, -1, -1);
+            __m128i raw = _mm_cvtsi32_si128((int)lo4);
+#ifdef RSX_CMP_SSE41
+            raw = _mm_insert_epi16(raw, (int)hi2, 2);
+#else
+            raw = _mm_unpacklo_epi32(raw, _mm_cvtsi32_si128((int)hi2));
+#endif
+            const __m128i iv = _mm_srai_epi32(_mm_shuffle_epi8(raw, shuf_hi), 16);
+            rsx_cmp_store_3f(out, _mm_cvtepi32_ps(iv));
+            return 1;
+        }
+#endif
+        for (u32 c = 0; c < n; c++)
+            out[c] = (float)(s16)rsx_compact_rd_be16(source + c * 2u);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int rsx_vertex_decode_element(
+    u32 type, u32 size, const u8* source, float out[4])
+{
+    return rsx_vertex_decode_element_fast(type, size, source, out);
 }
 
 void rsx_vertex_layout_plan_init(
@@ -282,7 +522,7 @@ int rsx_vertex_fetch_one(
                 fetch->elem_size);
         }
 
-        if (source && rsx_vertex_decode_element(
+        if (source && rsx_vertex_decode_element_fast(
                 fetch->desc.type, fetch->desc.size, source, value))
             continue;
         if (attr == 0)
@@ -292,14 +532,11 @@ int rsx_vertex_fetch_one(
     return 1;
 }
 
-static u64 rsx_vertex_remap_hash(u64 value)
+static inline u32 rsx_vertex_remap_hash(u64 value, u32 mask)
 {
-    value ^= value >> 33;
-    value *= 0xff51afd7ed558ccdull;
-    value ^= value >> 33;
-    value *= 0xc4ceb9fe1a85ec53ull;
-    value ^= value >> 33;
-    return value;
+    value ^= value >> 32;
+    value *= 0x9e3779b97f4a7c15ull;
+    return (u32)(value >> 32) & mask;
 }
 
 int rsx_vertex_remap_build(
@@ -351,23 +588,27 @@ int rsx_vertex_remap_build(
 
     u32 unique = 0;
     const u32 mask = remap->slot_capacity - 1u;
+    const u32 gen = remap->generation;
+    rsx_vertex_remap_slot* const slots = remap->slots;
+    u32* const occ = remap->occurrence_to_unique;
     for (u32 occurrence = 0; occurrence < count; occurrence++) {
         const rsx_vertex_ref ref = refs[occurrence];
         const u64 key = ((u64)ref.base_index << 32) | ref.vertex_id;
-        u32 slot_index = (u32)rsx_vertex_remap_hash(key) & mask;
+        u32 slot_index = rsx_vertex_remap_hash(key, mask);
         for (;;) {
-            rsx_vertex_remap_slot* slot = &remap->slots[slot_index];
-            if (slot->generation != remap->generation) {
+            rsx_vertex_remap_slot* slot = &slots[slot_index];
+            const u32 sgen = slot->generation;
+            if (sgen != gen) {
                 slot->key = key;
                 slot->value = unique;
-                slot->generation = remap->generation;
+                slot->generation = gen;
                 refs[unique] = ref;
-                remap->occurrence_to_unique[occurrence] = unique;
+                occ[occurrence] = unique;
                 unique++;
                 break;
             }
             if (slot->key == key) {
-                remap->occurrence_to_unique[occurrence] = slot->value;
+                occ[occurrence] = slot->value;
                 break;
             }
             slot_index = (slot_index + 1u) & mask;

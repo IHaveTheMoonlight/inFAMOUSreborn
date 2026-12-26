@@ -35,8 +35,12 @@
 #include <string.h>
 
 /* ---- little-endian word read (RPCS3-capture native order) --------------- */
-static u32 rd_le(const u8* p)
-{ return (u32)p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24); }
+static inline u32 rd_le(const u8* p)
+{
+    u32 w;
+    memcpy(&w, p, 4);
+    return w;
+}
 
 /* ---- opcode names ------------------------------------------------------ */
 const char* rsx_vp_vec_name(u32 op)
@@ -68,69 +72,143 @@ u32 rsx_vp_program_size_instrs(const u8* ucode, u32 max_bytes)
 
 /* ---- output appender --------------------------------------------------- */
 typedef struct { char* p; u32 cap; u32 len; int overflow; } Out;
+
+static inline void out_bytes(Out* o, const char* s, u32 n)
+{
+    if (o->len + n + 1u > o->cap) { o->overflow = 1; return; }
+    memcpy(o->p + o->len, s, n);
+    o->len += n;
+    o->p[o->len] = '\0';
+}
+
+#define out_lit(o, lit) out_bytes((o), "" lit "", (u32)(sizeof("" lit "") - 1u))
+
+static inline void out_ch(Out* o, char ch)
+{
+    if (o->len + 2u > o->cap) { o->overflow = 1; return; }
+    o->p[o->len++] = ch;
+    o->p[o->len] = '\0';
+}
+
+static inline void out_u32(Out* o, u32 v)
+{
+    char tmp[12];
+    u32 n = 0;
+    if (v == 0u) {
+        out_ch(o, '0');
+        return;
+    }
+    while (v) {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    }
+    if (o->len + n + 1u > o->cap) { o->overflow = 1; return; }
+    char* d = o->p + o->len;
+    while (n) *d++ = tmp[--n];
+    *d = '\0';
+    o->len = (u32)(d - o->p);
+}
+
+static inline void out_i32(Out* o, int v)
+{
+    if (v < 0) {
+        out_ch(o, '-');
+        out_u32(o, (u32)(-(long long)v));
+    } else {
+        out_u32(o, (u32)v);
+    }
+}
+
 static void emit(Out* o, const char* s)
 {
-    u32 n = (u32)strlen(s);
-    if (o->len + n + 1 > o->cap) { o->overflow = 1; return; }
-    memcpy(o->p + o->len, s, n); o->len += n; o->p[o->len] = '\0';
+    out_bytes(o, s, (u32)strlen(s));
 }
 
 /* ---- source operand ---------------------------------------------------- */
 static const char SWZ[4] = {'x','y','z','w'};
 
-/* Build the HLSL expression for one 17-bit source field.
+/* Build the HLSL expression for one 17-bit source field directly into `buf`.
+ * Returns length written (excluding NUL).
  * reg_type: 1 = temp r[], 2 = input v[], 3 = constant vp_c[]. */
-static void emit_src(u32 src, int is_abs, u32 input_src, u32 const_src,
-                     int index_const, u32 addr_sel, u32 addr_swz,
-                     char* buf, u32 bufsz)
+static inline u32 fmt_src_fast(u32 src, int is_abs, u32 input_src, u32 const_src,
+                               int index_const, u32 addr_sel, u32 addr_swz,
+                               char* buf)
 {
-    u32 reg_type = src & 3;
-    u32 tmp_src  = (src >> 2) & 0x3F;
-    u32 sw = (src >> 8) & 3, sz = (src >> 10) & 3;
-    u32 sy = (src >> 12) & 3, sx = (src >> 14) & 3;
-    int neg = (src >> 16) & 1;
+    Out s = { buf, 96u, 0u, 0 };
+    const u32 reg_type = src & 3u;
+    const u32 tmp_src  = (src >> 2) & 0x3Fu;
+    const u32 sw = (src >> 8) & 3u, sz = (src >> 10) & 3u;
+    const u32 sy = (src >> 12) & 3u, sx = (src >> 14) & 3u;
+    const int neg = (int)((src >> 16) & 1u);
 
-    char base[64];
+    if (neg) out_ch(&s, '-');
+    if (is_abs) out_lit(&s, "abs(");
+    else        out_ch(&s, '(');
+
     switch (reg_type) {
-    case 2:  snprintf(base, sizeof(base), "v[%u]", input_src & 15); break;
-    case 3:
-        if (index_const)
-            snprintf(base, sizeof(base), "vp_c[(%uu + a%u.%c) & 511u]",
-                     const_src, addr_sel & 1, SWZ[addr_swz & 3]);
-        else
-            snprintf(base, sizeof(base), "vp_c[%u]", const_src & 511);
+    case 2:
+        out_lit(&s, "v[");
+        out_u32(&s, input_src & 15u);
+        out_ch(&s, ']');
         break;
-    default: snprintf(base, sizeof(base), "r[%u]", tmp_src & 31); break;
+    case 3:
+        if (index_const) {
+            out_lit(&s, "vp_c[(");
+            out_u32(&s, const_src);
+            out_lit(&s, "u + a");
+            out_ch(&s, (char)('0' + (addr_sel & 1u)));
+            out_ch(&s, '.');
+            out_ch(&s, SWZ[addr_swz & 3u]);
+            out_lit(&s, ") & 511u]");
+        } else {
+            out_lit(&s, "vp_c[");
+            out_u32(&s, const_src & 511u);
+            out_ch(&s, ']');
+        }
+        break;
+    default:
+        out_lit(&s, "r[");
+        out_u32(&s, tmp_src & 31u);
+        out_ch(&s, ']');
+        break;
     }
 
-    char swz[8];
-    swz[0]='.'; swz[1]=SWZ[sx]; swz[2]=SWZ[sy]; swz[3]=SWZ[sz]; swz[4]=SWZ[sw]; swz[5]='\0';
-
-    const char* pre = neg ? "-" : "";
-    if (is_abs) snprintf(buf, bufsz, "%sabs(%s)%s", pre, base, swz);
-    else        snprintf(buf, bufsz, "%s(%s)%s", pre, base, swz);
+    if (s.len + 7u <= s.cap) {
+        char* d = s.p + s.len;
+        d[0] = ')'; d[1] = '.';
+        d[2] = SWZ[sx]; d[3] = SWZ[sy]; d[4] = SWZ[sz]; d[5] = SWZ[sw];
+        d[6] = '\0';
+        s.len += 6u;
+    }
+    return s.len;
 }
 
 /* writemask string from 4 bits (x,y,z,w order) -> "xyzw" subset */
-static void mask_str(int mx,int my,int mz,int mw, char* m)
+static inline u32 mask_str(int mx, int my, int mz, int mw, char* m)
 {
-    int i=0;
-    if (mx) m[i++]='x';
-    if (my) m[i++]='y';
-    if (mz) m[i++]='z';
-    if (mw) m[i++]='w';
-    m[i]='\0';
+    u32 i = 0;
+    if (mx) m[i++] = 'x';
+    if (my) m[i++] = 'y';
+    if (mz) m[i++] = 'z';
+    if (mw) m[i++] = 'w';
+    m[i] = '\0';
+    return i;
 }
 
-/* Emit "    dst.mask = _v.mask;" (skips when mask empty). */
-static void emit_store(Out* b, const char* dst_fmt, u32 idx, const char* m)
+/* Emit "        dst[idx].mask = _v.mask;\n" (skips when mask empty). */
+static inline void emit_store_fast(Out* b, const char* dst_prefix, u32 prefix_len,
+                                   u32 idx, const char* m, u32 mlen)
 {
-    if (!m[0]) return;
-    char line[96];
-    char dst[32];
-    snprintf(dst, sizeof(dst), dst_fmt, idx);
-    snprintf(line, sizeof(line), "        %s.%s = _v.%s;\n", dst, m, m);
-    emit(b, line);
+    if (!mlen) return;
+    out_lit(b, "        ");
+    out_bytes(b, dst_prefix, prefix_len);
+    out_ch(b, '[');
+    out_u32(b, idx);
+    out_lit(b, "].");
+    out_bytes(b, m, mlen);
+    out_lit(b, " = _v.");
+    out_bytes(b, m, mlen);
+    out_lit(b, ";\n");
 }
 
 /* ---- flow control -------------------------------------------------------- */
@@ -161,19 +239,31 @@ static u32 vp_branch_target(u32 d0, u32 d2, u32 d3)
 typedef struct { int test; u32 cond, sel; char swz[4]; } CondCtx;
 
 /* Emit the store, predicated per component when a cond test is active. */
-static void emit_store_cc(Out* b, const char* dst_fmt, u32 idx, const char* m, const CondCtx* cc)
+static inline void emit_store_cc_fast(Out* b, const char* dst_prefix, u32 prefix_len,
+                                      u32 idx, const char* m, u32 mlen, const CondCtx* cc)
 {
-    if (!cc->test) { emit_store(b, dst_fmt, idx, m); return; }
+    if (!cc->test) { emit_store_fast(b, dst_prefix, prefix_len, idx, m, mlen); return; }
     if (cc->cond == 0) return;                      /* FL: never writes */
-    static const char* cmp[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
-    char dst[32];
-    snprintf(dst, sizeof(dst), dst_fmt, idx);
-    for (const char* c = m; *c; c++) {
-        const int ci = (*c == 'x') ? 0 : (*c == 'y') ? 1 : (*c == 'z') ? 2 : 3;
-        char line[160];
-        snprintf(line, sizeof(line), "        if (cc[%u].%c %s 0.0) %s.%c = _v.%c;\n",
-                 cc->sel, cc->swz[ci], cmp[cc->cond], dst, *c, *c);
-        emit(b, line);
+    static const char* const cmp[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
+    static const u8 cmplen[8] = { 0, 1, 2, 2, 1, 2, 2, 0 };
+    for (u32 k = 0; k < mlen; k++) {
+        const char ch = m[k];
+        const int ci = (ch == 'x') ? 0 : (ch == 'y') ? 1 : (ch == 'z') ? 2 : 3;
+        out_lit(b, "        if (cc[");
+        out_ch(b, (char)('0' + (cc->sel & 1u)));
+        out_lit(b, "].");
+        out_ch(b, cc->swz[ci]);
+        out_ch(b, ' ');
+        out_bytes(b, cmp[cc->cond], cmplen[cc->cond]);
+        out_lit(b, " 0.0) ");
+        out_bytes(b, dst_prefix, prefix_len);
+        out_ch(b, '[');
+        out_u32(b, idx);
+        out_lit(b, "].");
+        out_ch(b, ch);
+        out_lit(b, " = _v.");
+        out_ch(b, ch);
+        out_lit(b, ";\n");
     }
 }
 
@@ -342,16 +432,21 @@ static int rsx_vp_decompile_impl(
      * are emitted exactly as before. Targets are VP slot addresses; the slot
      * the program starts at comes from rsx_vp_set_branch_base(). */
     static u8 leader[RSX_VP_MAX_INSTR + 1];
-    memset(leader, 0, sizeof leader);
     int has_flow = 0;
     {
         u32 o2 = 0; int k = 0;
         while (o2 + 16 <= max_bytes && k < RSX_VP_MAX_INSTR) {
-            const u32 e0 = rd_le(ucode + o2), e1 = rd_le(ucode + o2 + 4);
-            const u32 e2 = rd_le(ucode + o2 + 8), e3 = rd_le(ucode + o2 + 12);
+            const u32 e1 = rd_le(ucode + o2 + 4);
+            const u32 e3 = rd_le(ucode + o2 + 12);
             const u32 so = (e1 >> 27) & 0x1F;
             if (vp_is_flow(so)) {
-                has_flow = 1;
+                if (!has_flow) {
+                    memset(leader, 0, sizeof leader);
+                    leader[0] = 1;
+                    has_flow = 1;
+                }
+                const u32 e0 = rd_le(ucode + o2);
+                const u32 e2 = rd_le(ucode + o2 + 8);
                 const u32 t = vp_branch_target(e0, e2, e3);
                 if (t < RSX_VP_MAX_INSTR) leader[t] = 1;
                 leader[k + 1] = 1;
@@ -359,7 +454,6 @@ static int rsx_vp_decompile_impl(
             k++; o2 += 16;
             if (e3 & 1u) break;
         }
-        leader[0] = 1;
     }
     int block_open = 0;
 
@@ -368,13 +462,14 @@ static int rsx_vp_decompile_impl(
         u32 d0 = rd_le(ucode+off+0), d1 = rd_le(ucode+off+4);
         u32 d2 = rd_le(ucode+off+8), d3 = rd_le(ucode+off+12);
         if (has_flow && instrs < RSX_VP_MAX_INSTR && leader[instrs]) {
-            char line[64];
             if (block_open) {
-                snprintf(line, sizeof line, "        _pc = %d;\n    }\n", instrs);
-                emit(&b, line);
+                out_lit(&b, "        _pc = ");
+                out_i32(&b, instrs);
+                out_lit(&b, ";\n    }\n");
             }
-            snprintf(line, sizeof line, "    if (_pc == %d) {\n", instrs);
-            emit(&b, line);
+            out_lit(&b, "    if (_pc == ");
+            out_i32(&b, instrs);
+            out_lit(&b, ") {\n");
             block_open = 1;
         }
         off += 16; instrs++;
@@ -397,9 +492,7 @@ static int rsx_vp_decompile_impl(
         u32 cond = (d0 >> 10) & 7;
 
         char A[96], B[96], C[96];
-        emit_src(src0, a0, input_src, const_src, index_const, addr_sel, addr_swz, A, sizeof(A));
-        emit_src(src1, a1, input_src, const_src, index_const, addr_sel, addr_swz, B, sizeof(B));
-        emit_src(src2, a2, input_src, const_src, index_const, addr_sel, addr_swz, C, sizeof(C));
+        u32 Alen = 0, Blen = 0, Clen = 0;
 
         u32 dst_tmp     = (d0 >> 15) & 0x3F;
         u32 dst_out     = (d3 >> 2) & 0x1F;
@@ -424,167 +517,314 @@ static int rsx_vp_decompile_impl(
 
         /* ---- vector ALU ---- */
         if ((vmx|vmy|vmz|vmw) && vec_op != 0x00) {
-            char rhs[512];
+            Alen = fmt_src_fast(src0, a0, input_src, const_src, index_const, addr_sel, addr_swz, A);
+            if (vec_op != 0x01 && vec_op != 0x03 && vec_op != 0x0D && vec_op != 0x0E &&
+                vec_op != 0x0F && vec_op != 0x11 && vec_op != 0x15 && vec_op != 0x16 && vec_op != 0x19)
+                Blen = fmt_src_fast(src1, a1, input_src, const_src, index_const, addr_sel, addr_swz, B);
+            if (vec_op == 0x03 || vec_op == 0x04)
+                Clen = fmt_src_fast(src2, a2, input_src, const_src, index_const, addr_sel, addr_swz, C);
+
             int handled = 1;
+            const u32 saved_len = b.len;
             switch (vec_op) {
-            case 0x01: snprintf(rhs,sizeof rhs,"%s",A); break;                 /* MOV */
-            case 0x02: snprintf(rhs,sizeof rhs,"vp_mul((%s),(%s))",A,B); break;  /* MUL */
-            case 0x03: snprintf(rhs,sizeof rhs,"(%s)+(%s)",A,C); break;        /* ADD: src0 + src2 */
-            case 0x04: snprintf(rhs,sizeof rhs,"vp_mul((%s),(%s))+(%s)",A,B,C); break; /* MAD */
-            case 0x05: snprintf(rhs,sizeof rhs,"vp_dot3((%s),(%s))",A,B); break; /* DP3 */
-            case 0x06: snprintf(rhs,sizeof rhs,"(vp_dot3((%s),(%s))+(%s).w)",A,B,B); break; /* DPH */
-            case 0x07: snprintf(rhs,sizeof rhs,"vp_dot4((%s),(%s))",A,B); break; /* DP4 */
-            case 0x08: snprintf(rhs,sizeof rhs,"float4(1,(%s).y*(%s).y,(%s).z,(%s).w)",A,B,A,B); break; /* DST */
-            case 0x09: snprintf(rhs,sizeof rhs,"min((%s),(%s))",A,B); break;   /* MIN */
-            case 0x0A: snprintf(rhs,sizeof rhs,"max((%s),(%s))",A,B); break;   /* MAX */
-            case 0x0B: snprintf(rhs,sizeof rhs,"(float4)((%s)<(%s))",A,B); break;  /* SLT */
-            case 0x0C: snprintf(rhs,sizeof rhs,"(float4)((%s)>=(%s))",A,B); break; /* SGE */
-            case 0x0E: snprintf(rhs,sizeof rhs,"frac(%s)",A); break;           /* FRC */
-            case 0x0F: snprintf(rhs,sizeof rhs,"floor(%s)",A); break;          /* FLR */
-            case 0x10: snprintf(rhs,sizeof rhs,"(float4)((%s)==(%s))",A,B); break; /* SEQ */
-            case 0x11: snprintf(rhs,sizeof rhs,"(float4)0"); break;            /* SFL */
-            case 0x12: snprintf(rhs,sizeof rhs,"(float4)((%s)>(%s))",A,B); break;  /* SGT */
-            case 0x13: snprintf(rhs,sizeof rhs,"(float4)((%s)<=(%s))",A,B); break; /* SLE */
-            case 0x14: snprintf(rhs,sizeof rhs,"(float4)((%s)!=(%s))",A,B); break; /* SNE */
-            case 0x15: snprintf(rhs,sizeof rhs,"float4(1,1,1,1)"); break;      /* STR */
-            case 0x16: snprintf(rhs,sizeof rhs,"sign(%s)",A); break;           /* SSG */
+            case 0x01:
+                out_lit(&b, "    { float4 _v = (float4)(");
+                out_bytes(&b, A, Alen);
+                break;
+            case 0x02:
+                out_lit(&b, "    { float4 _v = (float4)(vp_mul((");
+                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x03:
+                out_lit(&b, "    { float4 _v = (float4)((");
+                out_bytes(&b, A, Alen); out_lit(&b, ")+("); out_bytes(&b, C, Clen); out_ch(&b, ')');
+                break;
+            case 0x04:
+                out_lit(&b, "    { float4 _v = (float4)(vp_mul((");
+                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen);
+                out_lit(&b, "))+("); out_bytes(&b, C, Clen); out_ch(&b, ')');
+                break;
+            case 0x05:
+                out_lit(&b, "    { float4 _v = (float4)(vp_dot3((");
+                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x06:
+                out_lit(&b, "    { float4 _v = (float4)((vp_dot3((");
+                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen);
+                out_lit(&b, "))+("); out_bytes(&b, B, Blen); out_lit(&b, ").w)");
+                break;
+            case 0x07:
+                out_lit(&b, "    { float4 _v = (float4)(vp_dot4((");
+                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x08:
+                out_lit(&b, "    { float4 _v = (float4)(float4(1,(");
+                out_bytes(&b, A, Alen); out_lit(&b, ").y*("); out_bytes(&b, B, Blen);
+                out_lit(&b, ").y,("); out_bytes(&b, A, Alen); out_lit(&b, ").z,(");
+                out_bytes(&b, B, Blen); out_lit(&b, ").w)");
+                break;
+            case 0x09:
+                out_lit(&b, "    { float4 _v = (float4)(min((");
+                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x0A:
+                out_lit(&b, "    { float4 _v = (float4)(max((");
+                out_bytes(&b, A, Alen); out_lit(&b, "),("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x0B:
+                out_lit(&b, "    { float4 _v = (float4)((float4)((");
+                out_bytes(&b, A, Alen); out_lit(&b, ")<("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x0C:
+                out_lit(&b, "    { float4 _v = (float4)((float4)((");
+                out_bytes(&b, A, Alen); out_lit(&b, ")>=("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x0E:
+                out_lit(&b, "    { float4 _v = (float4)(frac(");
+                out_bytes(&b, A, Alen); out_ch(&b, ')');
+                break;
+            case 0x0F:
+                out_lit(&b, "    { float4 _v = (float4)(floor(");
+                out_bytes(&b, A, Alen); out_ch(&b, ')');
+                break;
+            case 0x10:
+                out_lit(&b, "    { float4 _v = (float4)((float4)((");
+                out_bytes(&b, A, Alen); out_lit(&b, ")==("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x11:
+                out_lit(&b, "    { float4 _v = (float4)((float4)0");
+                break;
+            case 0x12:
+                out_lit(&b, "    { float4 _v = (float4)((float4)((");
+                out_bytes(&b, A, Alen); out_lit(&b, ")>("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x13:
+                out_lit(&b, "    { float4 _v = (float4)((float4)((");
+                out_bytes(&b, A, Alen); out_lit(&b, ")<=("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x14:
+                out_lit(&b, "    { float4 _v = (float4)((float4)((");
+                out_bytes(&b, A, Alen); out_lit(&b, ")!=("); out_bytes(&b, B, Blen); out_lit(&b, "))");
+                break;
+            case 0x15:
+                out_lit(&b, "    { float4 _v = (float4)(float4(1,1,1,1)");
+                break;
+            case 0x16:
+                out_lit(&b, "    { float4 _v = (float4)(sign(");
+                out_bytes(&b, A, Alen); out_ch(&b, ')');
+                break;
             case 0x19: {
                 const u32 tex_unit = (d2 >> 8) & 3u;
-                if ((vtex_mask >> tex_unit) & 1u)
-                    snprintf(rhs, sizeof rhs,
-                        "rsx_vtex%u.SampleLevel(rsx_vsamp%u, (%s).xy, 0.0)",
-                        tex_unit, tex_unit, A);
-                else
-                    snprintf(rhs, sizeof rhs, "float4(0,0,0,0)");
+                out_lit(&b, "    { float4 _v = (float4)(");
+                if ((vtex_mask >> tex_unit) & 1u) {
+                    out_lit(&b, "rsx_vtex");
+                    out_ch(&b, (char)('0' + tex_unit));
+                    out_lit(&b, ".SampleLevel(rsx_vsamp");
+                    out_ch(&b, (char)('0' + tex_unit));
+                    out_lit(&b, ", (");
+                    out_bytes(&b, A, Alen);
+                    out_lit(&b, ").xy, 0.0)");
+                } else {
+                    out_lit(&b, "float4(0,0,0,0)");
+                }
                 break;
             }
             case 0x0D: /* ARL: address register load, rounds down */
                 if (vmx|vmy|vmz|vmw) {
-                    char m[6]; mask_str(vmx,vmy,vmz,vmw,m);
-                    char line[256];
-                    snprintf(line,sizeof line,
-                        "    { int4 _a = (int4)floor(%s); a%u.%s = _a.%s; }\n",
-                        A, addr_sel, m, m);
-                    emit(&b, line);
+                    char m[6]; u32 mlen = mask_str(vmx,vmy,vmz,vmw,m);
+                    out_lit(&b, "    { int4 _a = (int4)floor(");
+                    out_bytes(&b, A, Alen);
+                    out_lit(&b, "); a");
+                    out_ch(&b, (char)('0' + (addr_sel & 1u)));
+                    out_ch(&b, '.');
+                    out_bytes(&b, m, mlen);
+                    out_lit(&b, " = _a.");
+                    out_bytes(&b, m, mlen);
+                    out_lit(&b, "; }\n");
                 }
                 handled = 0;
                 break;
             default:
                 n_flow_skipped++;
-                emit(&b, "    /* TODO: unhandled VP vec op */\n");
+                out_lit(&b, "    /* TODO: unhandled VP vec op */\n");
                 handled = 0;
                 break;
             }
 
             if (handled) {
-                char m[6]; mask_str(vmx,vmy,vmz,vmw,m);
-                char line[600];
-                snprintf(line,sizeof line,"    { float4 _v = (float4)(%s);%s\n",
-                         rhs, saturate ? " _v = saturate(_v);" : "");
-                emit(&b, line);
+                char m[6]; u32 mlen = mask_str(vmx,vmy,vmz,vmw,m);
+                out_lit(&b, ");");
+                if (saturate) out_lit(&b, " _v = saturate(_v);");
+                out_ch(&b, '\n');
                 if (vec_result && dst_out != 0x1F)
-                    emit_store_cc(&b, "o[%u]", dst_out & 15, m, &cc);
+                    emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, m, mlen, &cc);
                 if (dst_tmp != 0x3F)
-                    emit_store_cc(&b, "r[%u]", dst_tmp & 31, m, &cc);
+                    emit_store_cc_fast(&b, "r", 1u, dst_tmp & 31u, m, mlen, &cc);
                 if (cc_update)
-                    emit_store_cc(&b, "cc[%u]", cc.sel, m, &cc);
-                emit(&b, "    }\n");
+                    emit_store_cc_fast(&b, "cc", 2u, cc.sel, m, mlen, &cc);
+                out_lit(&b, "    }\n");
+            } else {
+                (void)saved_len;
             }
         }
 
         /* Flow control has no write mask, so the ALU path below skips it
          * silently. Mark it, with the decoded target, so a dump shows where a
          * program branches. */
-        char flow_term[256] = "";
+        char flow_term[256];
+        Out ft = { flow_term, sizeof(flow_term), 0, 0 };
+        flow_term[0] = '\0';
         if (vp_is_flow(sca_op)) {
             const u32 tgt = vp_branch_target(d0, d2, d3);
-            char line[160];
-            snprintf(line, sizeof line, "    /* FLOW %s @%d -> %u cond=%u test=%d swz=%c%c%c%c */\n",
-                     rsx_vp_sca_name(sca_op), instrs - 1, tgt, cond, cond_test,
-                     SWZ[(d0 >> 8) & 3], SWZ[(d0 >> 6) & 3], SWZ[(d0 >> 4) & 3], SWZ[(d0 >> 2) & 3]);
-            emit(&b, line);
+            out_lit(&b, "    /* FLOW ");
+            emit(&b, rsx_vp_sca_name(sca_op));
+            out_lit(&b, " @");
+            out_i32(&b, instrs - 1);
+            out_lit(&b, " -> ");
+            out_u32(&b, tgt);
+            out_lit(&b, " cond=");
+            out_u32(&b, cond);
+            out_lit(&b, " test=");
+            out_ch(&b, (char)('0' + cond_test));
+            out_lit(&b, " swz=");
+            out_ch(&b, SWZ[(d0 >> 8) & 3]);
+            out_ch(&b, SWZ[(d0 >> 6) & 3]);
+            out_ch(&b, SWZ[(d0 >> 4) & 3]);
+            out_ch(&b, SWZ[(d0 >> 2) & 3]);
+            out_lit(&b, " */\n");
             /* The condition applies whether or not cond_test is set: every
              * branch in these programs has test=0 with a real cond. */
-            static const char* cmp[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
+            static const char* const cmp[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
             char c[48];
-            if (cond == 7)      snprintf(c, sizeof c, "true");
-            else if (cond == 0) snprintf(c, sizeof c, "false");
-            else snprintf(c, sizeof c, "(cc[%u].%c %s 0.0)", (d0 >> 25) & 1,
-                          SWZ[(d0 >> 8) & 3], cmp[cond]);
+            Out co = { c, sizeof(c), 0, 0 };
+            if (cond == 7)      out_lit(&co, "true");
+            else if (cond == 0) out_lit(&co, "false");
+            else {
+                out_lit(&co, "(cc[");
+                out_ch(&co, (char)('0' + ((d0 >> 25) & 1u)));
+                out_lit(&co, "].");
+                out_ch(&co, SWZ[(d0 >> 8) & 3]);
+                out_ch(&co, ' ');
+                emit(&co, cmp[cond]);
+                out_lit(&co, " 0.0)");
+            }
             const int next = instrs;
-            if (sca_op == 0x09 || sca_op == 0x08)          /* BRI, BRA */
-                snprintf(flow_term, sizeof flow_term, "        _pc = %s ? %u : %d;\n", c, tgt, next);
-            else if (sca_op == 0x0A || sca_op == 0x0B)     /* CAL, CLI */
-                snprintf(flow_term, sizeof flow_term,
-                         "        if (%s) { _cs[_csp] = %d; _csp = min(_csp + 1, 7); _pc = %u; } else _pc = %d;\n",
-                         c, next, tgt, next);
-            else if (sca_op == 0x0C)                       /* RET */
-                snprintf(flow_term, sizeof flow_term,
-                         "        if (%s) { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = %d;\n",
-                         c, next);
-            else {                                         /* BRB/CLB: boolean-register branches */
+            if (sca_op == 0x09 || sca_op == 0x08) {          /* BRI, BRA */
+                out_lit(&ft, "        _pc = ");
+                out_bytes(&ft, c, co.len);
+                out_lit(&ft, " ? ");
+                out_u32(&ft, tgt);
+                out_lit(&ft, " : ");
+                out_i32(&ft, next);
+                out_lit(&ft, ";\n");
+            } else if (sca_op == 0x0A || sca_op == 0x0B) {   /* CAL, CLI */
+                out_lit(&ft, "        if (");
+                out_bytes(&ft, c, co.len);
+                out_lit(&ft, ") { _cs[_csp] = ");
+                out_i32(&ft, next);
+                out_lit(&ft, "; _csp = min(_csp + 1, 7); _pc = ");
+                out_u32(&ft, tgt);
+                out_lit(&ft, "; } else _pc = ");
+                out_i32(&ft, next);
+                out_lit(&ft, ";\n");
+            } else if (sca_op == 0x0C) {                     /* RET */
+                out_lit(&ft, "        if (");
+                out_bytes(&ft, c, co.len);
+                out_lit(&ft, ") { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = ");
+                out_i32(&ft, next);
+                out_lit(&ft, ";\n");
+            } else {                                         /* BRB/CLB: boolean-register branches */
                 n_flow_skipped++;
-                snprintf(flow_term, sizeof flow_term,
-                         "        _pc = %d; /* TODO: %s not modelled */\n", next, rsx_vp_sca_name(sca_op));
+                out_lit(&ft, "        _pc = ");
+                out_i32(&ft, next);
+                out_lit(&ft, "; /* TODO: ");
+                emit(&ft, rsx_vp_sca_name(sca_op));
+                out_lit(&ft, " not modelled */\n");
             }
         }
         /* ---- scalar ALU (reads SRC2) ---- */
         if ((smx|smy|smz|smw) && sca_op != 0x00) {
-            char rhs[256];
+            if (!Clen)
+                Clen = fmt_src_fast(src2, a2, input_src, const_src, index_const, addr_sel, addr_swz, C);
+            int sca_handled = 1;
             switch (sca_op) {
-            case 0x01: snprintf(rhs,sizeof rhs,"%s",C); break;                /* MOV */
-            case 0x02: snprintf(rhs,sizeof rhs,"(1.0/(%s).x)",C); break;      /* RCP */
-            case 0x03: snprintf(rhs,sizeof rhs,"clamp(1.0/(%s).x, 5.42101e-20, 1.884467e19)",C); break; /* RCC */
-            case 0x04: snprintf(rhs,sizeof rhs,"rsqrt(max(abs((%s).x), 1e-10))",C); break; /* RSQ */
-            case 0x05: snprintf(rhs,sizeof rhs,"exp2((%s).x)",C); break;      /* EXP */
-            case 0x06: snprintf(rhs,sizeof rhs,"log2(max(abs((%s).x), 1e-10))",C); break; /* LOG */
-            case 0x0D: snprintf(rhs,sizeof rhs,"log2(max(abs((%s).x), 1e-10))",C); break; /* LG2 */
-            case 0x0E: snprintf(rhs,sizeof rhs,"exp2((%s).x)",C); break;      /* EX2 */
-            case 0x0F: snprintf(rhs,sizeof rhs,"sin((%s).x)",C); break;       /* SIN */
-            case 0x10: snprintf(rhs,sizeof rhs,"cos((%s).x)",C); break;       /* COS */
+            case 0x01:
+                out_lit(&b, "    { float4 _v = (float4)(");
+                out_bytes(&b, C, Clen);
+                break;
+            case 0x02:
+                out_lit(&b, "    { float4 _v = (float4)((1.0/(");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                break;
+            case 0x03:
+                out_lit(&b, "    { float4 _v = (float4)(clamp(1.0/(");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x, 5.42101e-20, 1.884467e19)");
+                break;
+            case 0x04:
+                out_lit(&b, "    { float4 _v = (float4)(rsqrt(max(abs((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
+                break;
+            case 0x05:
+            case 0x0E:
+                out_lit(&b, "    { float4 _v = (float4)(exp2((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                break;
+            case 0x06:
+            case 0x0D:
+                out_lit(&b, "    { float4 _v = (float4)(log2(max(abs((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x), 1e-10))");
+                break;
+            case 0x0F:
+                out_lit(&b, "    { float4 _v = (float4)(sin((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                break;
+            case 0x10:
+                out_lit(&b, "    { float4 _v = (float4)(cos((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x)");
+                break;
             case 0x07: /* LIT: (1, max(s.x,0), s.x>0 ? 2^(s.w*log2(max(s.y,eps))) : 0, 1) */
-                snprintf(rhs,sizeof rhs,
-                    "float4(1.0, max((%s).x, 0.0), ((%s).x > 0.0) ? "
-                    "exp2(clamp((%s).w, -127.996, 127.996) * log2(max((%s).y, 1e-10))) : 0.0, 1.0)",
-                    C, C, C, C);
+                out_lit(&b, "    { float4 _v = (float4)(float4(1.0, max((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x, 0.0), ((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").x > 0.0) ? exp2(clamp((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").w, -127.996, 127.996) * log2(max((");
+                out_bytes(&b, C, Clen); out_lit(&b, ").y, 1e-10))) : 0.0, 1.0)");
                 break;
             default:
                 n_flow_skipped++;
-                emit(&b, "    /* TODO: VP flow-control op skipped */\n");
-                rhs[0]='\0';
+                out_lit(&b, "    /* TODO: VP flow-control op skipped */\n");
+                sca_handled = 0;
                 break;
             }
-            if (rhs[0]) {
-                char m[6]; mask_str(smx,smy,smz,smw,m);
-                char line[600];
-                snprintf(line,sizeof line,"    { float4 _v = (float4)(%s);%s\n",
-                         rhs, saturate ? " _v = saturate(_v);" : "");
-                emit(&b, line);
+            if (sca_handled) {
+                char m[6]; u32 mlen = mask_str(smx,smy,smz,smw,m);
+                out_lit(&b, ");");
+                if (saturate) out_lit(&b, " _v = saturate(_v);");
+                out_ch(&b, '\n');
                 /* SCA writes the output register when the VEC unit does not
                  * own it; otherwise it targets its own temp. */
                 if (!vec_result && dst_out != 0x1F)
-                    emit_store_cc(&b, "o[%u]", dst_out & 15, m, &cc);
+                    emit_store_cc_fast(&b, "o", 1u, dst_out & 15u, m, mlen, &cc);
                 if (sca_dst_tmp != 0x3F)
-                    emit_store_cc(&b, "r[%u]", sca_dst_tmp & 31, m, &cc);
-                emit(&b, "    }\n");
+                    emit_store_cc_fast(&b, "r", 1u, sca_dst_tmp & 31u, m, mlen, &cc);
+                out_lit(&b, "    }\n");
             }
         }
 
-        if (has_flow && flow_term[0]) {
-            emit(&b, flow_term);
-            emit(&b, "    }\n");
+        if (has_flow && ft.len) {
+            out_bytes(&b, flow_term, ft.len);
+            out_lit(&b, "    }\n");
             block_open = 0;
         }
         if (d3 & 1u) break; /* end */
     }
-    if (block_open) emit(&b, "        _pc = -1;\n    }\n");
+    if (block_open) out_lit(&b, "        _pc = -1;\n    }\n");
 
     if (b.overflow) return -1;
 
     /* ---- assemble full shader ---- */
     Out o = { out, out_size, 0, 0 };
     if (!compact_inputs) {
-        emit(&o,
+        out_lit(&o,
             /* All 16 RSX vertex attributes arrive as float4 (the harness
              * fetches and converts them on the CPU). */
             "struct VSInput {\n"
@@ -594,19 +834,20 @@ static int rsx_vp_decompile_impl(
             "    float4 a12:ATTR12; float4 a13:ATTR13; float4 a14:ATTR14; float4 a15:ATTR15;\n"
             "};\n");
     } else {
-        emit(&o, "struct VSInput {\n");
+        out_lit(&o, "struct VSInput {\n");
         if (!(input_mask & 0xFFFFu))
-            emit(&o, "    uint vertex_id:SV_VertexID;\n");
+            out_lit(&o, "    uint vertex_id:SV_VertexID;\n");
         for (u32 attr = 0; attr < 16; attr++) {
             if (!(input_mask & (1u << attr))) continue;
-            char declaration[64];
-            snprintf(declaration, sizeof(declaration),
-                     "    float4 a%u:ATTR%u;\n", attr, attr);
-            emit(&o, declaration);
+            out_lit(&o, "    float4 a");
+            out_u32(&o, attr);
+            out_lit(&o, ":ATTR");
+            out_u32(&o, attr);
+            out_lit(&o, ";\n");
         }
-        emit(&o, "};\n");
+        out_lit(&o, "};\n");
     }
-    emit(&o,
+    out_lit(&o,
         "struct VSOutput {\n"
         "    float4 pos:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;\n"
         "    float4 fog:FOG;\n"
@@ -635,35 +876,39 @@ static int rsx_vp_decompile_impl(
 
     for (u32 vtu = 0; vtu < 4; vtu++) {
         if (!((vtex_mask >> vtu) & 1u)) continue;
-        char decl[128];
-        snprintf(decl, sizeof(decl),
-            "Texture2D rsx_vtex%u : register(t%u);\n"
-            "SamplerState rsx_vsamp%u : register(s%u);\n",
-            vtu, 16u + vtu, vtu, vtu);
-        emit(&o, decl);
+        out_lit(&o, "Texture2D rsx_vtex");
+        out_ch(&o, (char)('0' + vtu));
+        out_lit(&o, " : register(t");
+        out_u32(&o, 16u + vtu);
+        out_lit(&o, ");\nSamplerState rsx_vsamp");
+        out_ch(&o, (char)('0' + vtu));
+        out_lit(&o, " : register(s");
+        out_ch(&o, (char)('0' + vtu));
+        out_lit(&o, ");\n");
     }
 
-    emit(&o, "VSOutput main(VSInput input) {\n");
+    out_lit(&o, "VSOutput main(VSInput input) {\n");
     if (!compact_inputs) {
-        emit(&o,
+        out_lit(&o,
             "    float4 v[16];\n"
             "    v[0]=input.a0;  v[1]=input.a1;  v[2]=input.a2;  v[3]=input.a3;\n"
             "    v[4]=input.a4;  v[5]=input.a5;  v[6]=input.a6;  v[7]=input.a7;\n"
             "    v[8]=input.a8;  v[9]=input.a9;  v[10]=input.a10; v[11]=input.a11;\n"
             "    v[12]=input.a12; v[13]=input.a13; v[14]=input.a14; v[15]=input.a15;\n");
     } else {
-        emit(&o,
+        out_lit(&o,
             "    float4 v[16];\n"
             "    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n");
         for (u32 attr = 0; attr < 16; attr++) {
             if (!(input_mask & (1u << attr))) continue;
-            char assignment[64];
-            snprintf(assignment, sizeof(assignment),
-                     "    v[%u]=input.a%u;\n", attr, attr);
-            emit(&o, assignment);
+            out_lit(&o, "    v[");
+            out_u32(&o, attr);
+            out_lit(&o, "]=input.a");
+            out_u32(&o, attr);
+            out_lit(&o, ";\n");
         }
     }
-    emit(&o,
+    out_lit(&o,
         "    float4 r[32]; float4 o[16];\n"
         "    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n"
         "    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n"
@@ -681,18 +926,17 @@ static int rsx_vp_decompile_impl(
         { static int n = 0; if ((n < 16 && n++ < 16))
             fprintf(stderr, "[VP] flow-control program (%d instrs) -> state machine, cap %d steps/vertex\n",
                     instrs, s_iters); }
-        char loop_head[160];
-        snprintf(loop_head, sizeof loop_head,
-                 "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
-                 "    [loop] for (int _it = 0; _it < %d && _pc >= 0; _it++) {\n", s_iters);
-        emit(&o, loop_head);
+        out_lit(&o, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
+                    "    [loop] for (int _it = 0; _it < ");
+        out_i32(&o, s_iters);
+        out_lit(&o, " && _pc >= 0; _it++) {\n");
     }
-    emit(&o, body);
-    if (has_flow) emit(&o, "    }\n");
+    out_bytes(&o, body, b.len);
+    if (has_flow) out_lit(&o, "    }\n");
 
     /* Output register map (see header comment): o0 = HPOS through the RSX
      * viewport transform, o1/o2 = colors, o5.x = fog, o7..o14 = TEX0..7. */
-    emit(&o,
+    out_lit(&o,
         "    VSOutput Out;\n"
         "    float4 _p = o[0];\n"
         "    Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);\n"

@@ -22,6 +22,50 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if (defined(_M_X64) || defined(__x86_64__)) && defined(__AVX2__)
+#include <immintrin.h>
+#define RSX_DE_AVX2  1
+#define RSX_DE_SSE41 1
+#elif (defined(_M_X64) || defined(__x86_64__)) && defined(__SSE4_1__)
+#include <smmintrin.h>
+#define RSX_DE_SSE41 1
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RSX_DE_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define RSX_DE_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RSX_DE_LIKELY(x)   (x)
+#define RSX_DE_UNLIKELY(x) (x)
+#endif
+
+static inline u32 rsx_de_rd_be32(const u8* p)
+{
+    u32 w;
+    memcpy(&w, p, 4);
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_bswap32(w);
+#elif defined(_MSC_VER)
+    return _byteswap_ulong(w);
+#else
+    return ((w >> 24) & 0xFFu) | ((w >> 8) & 0xFF00u) |
+           ((w << 8) & 0xFF0000u) | ((w << 24) & 0xFF000000u);
+#endif
+}
+
+static inline u16 rsx_de_rd_be16(const u8* p)
+{
+    u16 w;
+    memcpy(&w, p, 2);
+#if defined(__clang__) || defined(__GNUC__)
+    return __builtin_bswap16(w);
+#elif defined(_MSC_VER)
+    return _byteswap_ushort(w);
+#else
+    return (u16)((w >> 8) | (w << 8));
+#endif
+}
+
 /* Guest memory and the RSX offset resolvers, declared the way every backend
  * that reads guest data declares them (rsx_vertex_fetch.h). */
 extern u8* vm_base;
@@ -40,6 +84,8 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
 #define ENG_MAX_VTEXTURES  64
 #define ENG_MAX_PIPELINES  8192
+#define ENG_PIPE_HASH_CAP  16384u
+#define ENG_TEX_HASH_CAP   2048u
 #define ENG_MAX_BATCHES    256
 #define ENG_VERT_STRIDE    (RSX_DSP_NUM_VERTEX_ATTR * 16u)
 #define ENG_INVALID        0xFFFFFFFFu
@@ -132,8 +178,10 @@ static struct {
     u32 n_zdepths;
     eng_texture textures[ENG_MAX_TEXTURES];
     u32 n_textures;
+    u16 tex_hash_slots[ENG_TEX_HASH_CAP];   /* 0 = empty, else texture index + 1 */
     eng_pipeline pipelines[ENG_MAX_PIPELINES];
     u32 n_pipelines;
+    u16 pipe_hash_slots[ENG_PIPE_HASH_CAP]; /* 0 = empty, else pipeline index + 1 */
     eng_display_buffer display_buffers[8];
 
     u32 frames;
@@ -216,11 +264,97 @@ static const u8* eng_guest_ptr(void* user, u32 location, u32 offset,
     return vm_base + ea;
 }
 
+static inline u64 eng_fnv1a_byte(u64 hash, u8 b)
+{
+    return (hash ^ (u64)b) * 1099511628211ull;
+}
+
+static inline u64 eng_fnv1a_u32_le(u64 hash, u32 v)
+{
+    hash = (hash ^ (u64)(v & 0xFFu)) * 1099511628211ull;
+    hash = (hash ^ (u64)((v >> 8) & 0xFFu)) * 1099511628211ull;
+    hash = (hash ^ (u64)((v >> 16) & 0xFFu)) * 1099511628211ull;
+    hash = (hash ^ (u64)(v >> 24)) * 1099511628211ull;
+    return hash;
+}
+
 static u64 eng_fnv1a(const void* data, u32 n, u64 hash)
 {
     const u8* p = (const u8*)data;
-    for (u32 i = 0; i < n; i++) { hash ^= p[i]; hash *= 1099511628211ull; }
+    u32 i = 0;
+    for (; i + 4u <= n; i += 4u) {
+        hash = eng_fnv1a_byte(hash, p[i + 0u]);
+        hash = eng_fnv1a_byte(hash, p[i + 1u]);
+        hash = eng_fnv1a_byte(hash, p[i + 2u]);
+        hash = eng_fnv1a_byte(hash, p[i + 3u]);
+    }
+    for (; i < n; i++)
+        hash = eng_fnv1a_byte(hash, p[i]);
     return hash;
+}
+
+static inline u32 eng_tex_key_hash(u32 location, u32 offset, u32 fmt,
+                                   u32 w, u32 h, u32 pitch, u32 remap, u32 cube)
+{
+    u64 k = ((u64)offset << 1) ^ (u64)location;
+    k ^= ((u64)fmt << 32) | ((u64)w << 16) | h;
+    k *= 0x9e3779b97f4a7c15ull;
+    k ^= ((u64)pitch << 17) ^ ((u64)remap << 1) ^ cube;
+    k *= 0xbf58476d1ce4e5b9ull;
+    return (u32)(k >> 32) & (ENG_TEX_HASH_CAP - 1u);
+}
+
+static void eng_tex_hash_remove(u32 slot_idx)
+{
+    const eng_texture* e = &g.textures[slot_idx];
+    const u32 mask = ENG_TEX_HASH_CAP - 1u;
+    const u32 target = (u32)(slot_idx + 1u);
+    u32 pos = eng_tex_key_hash(e->location, e->offset, e->format,
+                               e->width, e->height, e->pitch, e->remap, e->cubemap);
+    for (u32 probe = 0; probe < ENG_TEX_HASH_CAP; probe++) {
+        if (g.tex_hash_slots[pos] == 0u) return;
+        if (g.tex_hash_slots[pos] == target) {
+            /* Backward-shift deletion: zero tombstones. */
+            u32 hole = pos;
+            for (;;) {
+                pos = (pos + 1u) & mask;
+                const u16 val = g.tex_hash_slots[pos];
+                if (val == 0u) {
+                    g.tex_hash_slots[hole] = 0u;
+                    return;
+                }
+                const eng_texture* t = &g.textures[val - 1u];
+                const u32 home = eng_tex_key_hash(t->location, t->offset, t->format,
+                                                  t->width, t->height, t->pitch,
+                                                  t->remap, t->cubemap);
+                const u32 dist_pos = (pos - home) & mask;
+                const u32 dist_hole = (hole - home) & mask;
+                if (dist_hole < dist_pos) {
+                    g.tex_hash_slots[hole] = val;
+                    hole = pos;
+                }
+            }
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void eng_tex_hash_insert(u32 slot_idx)
+{
+    const eng_texture* e = &g.textures[slot_idx];
+    const u32 mask = ENG_TEX_HASH_CAP - 1u;
+    u32 pos = eng_tex_key_hash(e->location, e->offset, e->format,
+                               e->width, e->height, e->pitch, e->remap, e->cubemap);
+    while (g.tex_hash_slots[pos] != 0u)
+        pos = (pos + 1u) & mask;
+    g.tex_hash_slots[pos] = (u16)(slot_idx + 1u);
+}
+
+static inline u32 eng_pipe_hash_idx(u64 key)
+{
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdull;
+    return (u32)(key >> 32) & (ENG_PIPE_HASH_CAP - 1u);
 }
 
 /* ---- render state -------------------------------------------------------- */
@@ -269,7 +403,12 @@ void rsx_draw_engine_decode_render_state(const rsx_dispatch* rsx,
 
 u64 rsx_draw_engine_hash_render_state(const rsx_be_render_state* rs, u64 hash)
 {
+#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
+    defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#define ENG_HASH_FIELD(name) hash = eng_fnv1a_u32_le(hash, (u32)rs->name)
+#else
 #define ENG_HASH_FIELD(name) hash = eng_fnv1a(&rs->name, sizeof(rs->name), hash)
+#endif
     /* The alpha REFERENCE is deliberately absent: it lives in the fragment
      * constant block, so a title animating a fade must not compile a new
      * pipeline per frame. Enable and compare mode still select a variant.
@@ -354,11 +493,6 @@ u32 rsx_draw_engine_topology_index_count(u32 primitive, u32 source_refs,
     }
 }
 
-static u32 eng_topology_vertex(const u32* occurrence_to_unique, u32 occurrence)
-{
-    return occurrence_to_unique ? occurrence_to_unique[occurrence] : occurrence;
-}
-
 void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
                                             const u32* cuts, u32 cut_count,
                                             const u32* occurrence_to_unique,
@@ -369,8 +503,12 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
     switch (primitive) {
     case RSX_PRIMITIVE_TRIANGLES: {
         const u32 count = source_refs - source_refs % 3u;
-        for (u32 o = 0; o < count; o++)
-            indices[write++] = eng_topology_vertex(occurrence_to_unique, o);
+        if (occurrence_to_unique) {
+            memcpy(indices, occurrence_to_unique, (size_t)count * sizeof(u32));
+        } else {
+            for (u32 o = 0; o < count; o++)
+                indices[o] = o;
+        }
         break;
     }
     case RSX_PRIMITIVE_TRIANGLE_STRIP:
@@ -379,15 +517,64 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             rsx_restart_segment_bounds(cuts, cut_count, source_refs, s,
                                        &begin, &count);
             if (count < 3) continue;
+            const u32 tris = count - 2u;
+            u32 i = 0;
             /* Odd triangles swap their first two vertices, so the whole strip
-             * keeps one winding. */
-            for (u32 i = 0; i + 2 < count; i++) {
-                indices[write++] = eng_topology_vertex(
-                    occurrence_to_unique, begin + i + (i & 1u));
-                indices[write++] = eng_topology_vertex(
-                    occurrence_to_unique, begin + i + 1u - (i & 1u));
-                indices[write++] = eng_topology_vertex(
-                    occurrence_to_unique, begin + i + 2u);
+             * keeps one winding. Emit 8 triangles (24 indices) per SIMD iteration
+             * with hoisted vectors to eliminate per-triangle branches. */
+            if (!occurrence_to_unique) {
+#ifdef RSX_DE_AVX2
+                __m256i v0 = _mm256_add_epi32(_mm256_set1_epi32((int)begin),
+                                              _mm256_setr_epi32(0, 1, 2, 2, 1, 3, 2, 3));
+                __m256i v1 = _mm256_add_epi32(_mm256_set1_epi32((int)begin),
+                                              _mm256_setr_epi32(4, 4, 3, 5, 4, 5, 6, 6));
+                __m256i v2 = _mm256_add_epi32(_mm256_set1_epi32((int)begin),
+                                              _mm256_setr_epi32(5, 7, 6, 7, 8, 8, 7, 9));
+                const __m256i step8 = _mm256_set1_epi32(8);
+                for (; i + 8u <= tris; i += 8u) {
+                    u32* out = indices + write;
+                    _mm256_storeu_si256((__m256i*)out, v0);
+                    _mm256_storeu_si256((__m256i*)(out + 8u), v1);
+                    _mm256_storeu_si256((__m256i*)(out + 16u), v2);
+                    v0 = _mm256_add_epi32(v0, step8);
+                    v1 = _mm256_add_epi32(v1, step8);
+                    v2 = _mm256_add_epi32(v2, step8);
+                    write += 24u;
+                }
+#endif
+                for (; i + 2u <= tris; i += 2u) {
+                    const u32 b = begin + i;
+                    u32* out = indices + write;
+                    out[0] = b;      out[1] = b + 1u; out[2] = b + 2u;
+                    out[3] = b + 2u; out[4] = b + 1u; out[5] = b + 3u;
+                    write += 6u;
+                }
+                for (; i < tris; i++) {
+                    const u32 b = begin + i;
+                    u32* out = indices + write;
+                    out[0] = b + (i & 1u);
+                    out[1] = b + 1u - (i & 1u);
+                    out[2] = b + 2u;
+                    write += 3u;
+                }
+            } else {
+                const u32* occ = occurrence_to_unique;
+                for (; i + 2u <= tris; i += 2u) {
+                    const u32 b = begin + i;
+                    const u32 v0 = occ[b], v1 = occ[b + 1u], v2 = occ[b + 2u], v3 = occ[b + 3u];
+                    u32* out = indices + write;
+                    out[0] = v0; out[1] = v1; out[2] = v2;
+                    out[3] = v2; out[4] = v1; out[5] = v3;
+                    write += 6u;
+                }
+                for (; i < tris; i++) {
+                    const u32 b = begin + i;
+                    u32* out = indices + write;
+                    out[0] = occ[b + (i & 1u)];
+                    out[1] = occ[b + 1u - (i & 1u)];
+                    out[2] = occ[b + 2u];
+                    write += 3u;
+                }
             }
         }
         break;
@@ -400,10 +587,24 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             rsx_restart_segment_bounds(cuts, cut_count, source_refs, s,
                                        &begin, &count);
             if (count < 3) continue;
-            for (u32 i = 1; i + 1 < count; i++) {
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin);
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + i);
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + i + 1u);
+            if (!occurrence_to_unique) {
+                for (u32 i = 1; i + 1 < count; i++) {
+                    u32* out = indices + write;
+                    out[0] = begin;
+                    out[1] = begin + i;
+                    out[2] = begin + i + 1u;
+                    write += 3u;
+                }
+            } else {
+                const u32* occ = occurrence_to_unique;
+                const u32 v0 = occ[begin];
+                for (u32 i = 1; i + 1 < count; i++) {
+                    u32* out = indices + write;
+                    out[0] = v0;
+                    out[1] = occ[begin + i];
+                    out[2] = occ[begin + i + 1u];
+                    write += 3u;
+                }
             }
         }
         break;
@@ -413,32 +614,67 @@ void rsx_draw_engine_write_topology_indices(u32 primitive, u32 source_refs,
             rsx_restart_segment_bounds(cuts, cut_count, source_refs, s,
                                        &begin, &count);
             if (count < 4) continue;
-            /* Every quad is split along the diagonal between the two pairs,
-             * so each one keeps the strip's winding without alternating the
-             * way a triangle strip has to; a cut simply starts the pairing
-             * again from the segment's own first vertex. This is the
-             * expansion the vtable path's emit_vertices performs. */
-            for (u32 q = 0; q + 3 < count; q += 2) {
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + q);
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + q + 1u);
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + q + 2u);
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + q + 1u);
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + q + 3u);
-                indices[write++] = eng_topology_vertex(occurrence_to_unique, begin + q + 2u);
+            if (!occurrence_to_unique) {
+                for (u32 q = 0; q + 3 < count; q += 2) {
+                    const u32 b = begin + q;
+                    u32* out = indices + write;
+                    out[0] = b;      out[1] = b + 1u; out[2] = b + 2u;
+                    out[3] = b + 1u; out[4] = b + 3u; out[5] = b + 2u;
+                    write += 6u;
+                }
+            } else {
+                const u32* occ = occurrence_to_unique;
+                for (u32 q = 0; q + 3 < count; q += 2) {
+                    const u32 b = begin + q;
+                    const u32 v0 = occ[b], v1 = occ[b + 1u], v2 = occ[b + 2u], v3 = occ[b + 3u];
+                    u32* out = indices + write;
+                    out[0] = v0; out[1] = v1; out[2] = v2;
+                    out[3] = v1; out[4] = v3; out[5] = v2;
+                    write += 6u;
+                }
             }
         }
         break;
-    case RSX_PRIMITIVE_QUADS:
-        for (u32 q = 0; q < source_refs / 4u; q++) {
-            const u32 base = q * 4u;
-            indices[write++] = eng_topology_vertex(occurrence_to_unique, base);
-            indices[write++] = eng_topology_vertex(occurrence_to_unique, base + 1u);
-            indices[write++] = eng_topology_vertex(occurrence_to_unique, base + 2u);
-            indices[write++] = eng_topology_vertex(occurrence_to_unique, base + 2u);
-            indices[write++] = eng_topology_vertex(occurrence_to_unique, base + 3u);
-            indices[write++] = eng_topology_vertex(occurrence_to_unique, base);
+    case RSX_PRIMITIVE_QUADS: {
+        const u32 nquads = source_refs / 4u;
+        if (!occurrence_to_unique) {
+            u32 q = 0;
+#ifdef RSX_DE_AVX2
+            __m256i v0 = _mm256_setr_epi32(0, 1, 2, 2, 3, 0, 4, 5);
+            __m256i v1 = _mm256_setr_epi32(6, 6, 7, 4, 8, 9, 10, 10);
+            __m256i v2 = _mm256_setr_epi32(11, 8, 12, 13, 14, 14, 15, 12);
+            const __m256i step16 = _mm256_set1_epi32(16);
+            for (; q + 4u <= nquads; q += 4u) {
+                u32* out = indices + write;
+                _mm256_storeu_si256((__m256i*)out, v0);
+                _mm256_storeu_si256((__m256i*)(out + 8u), v1);
+                _mm256_storeu_si256((__m256i*)(out + 16u), v2);
+                v0 = _mm256_add_epi32(v0, step16);
+                v1 = _mm256_add_epi32(v1, step16);
+                v2 = _mm256_add_epi32(v2, step16);
+                write += 24u;
+            }
+#endif
+            for (; q < nquads; q++) {
+                const u32 b = q * 4u;
+                u32* out = indices + write;
+                out[0] = b;      out[1] = b + 1u; out[2] = b + 2u;
+                out[3] = b + 2u; out[4] = b + 3u; out[5] = b;
+                write += 6u;
+            }
+        } else {
+            const u32* occ = occurrence_to_unique;
+            for (u32 q = 0; q < nquads; q++) {
+                const u32 b = q * 4u;
+                const u32 v0 = occ[b], v1 = occ[b + 1u], v2 = occ[b + 2u], v3 = occ[b + 3u];
+                u32* out = indices + write;
+                out[0] = v0; out[1] = v1; out[2] = v2;
+                out[3] = v2; out[4] = v3; out[5] = v0;
+                write += 6u;
+            }
         }
         break;
+    }
     default:
         break;
     }
@@ -790,13 +1026,20 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     const u32 span = eng_texture_span(fmt, w, h, levels, pitch, cube);
     if (!span) return 0;
 
-    for (u32 i = 0; i < g.n_textures; i++) {
-        eng_texture* e = &g.textures[i];
+    const u32 cubemap = (u32)(cube != 0);
+    const u32 mask = ENG_TEX_HASH_CAP - 1u;
+    u32 pos = eng_tex_key_hash(location, offset, fmt, w, h, pitch, remap, cubemap);
+    for (u32 probe = 0; probe < ENG_TEX_HASH_CAP; probe++) {
+        const u16 sv = g.tex_hash_slots[pos];
+        if (sv == 0u) break;
+        eng_texture* e = &g.textures[sv - 1u];
         if (e->location != location || e->offset != offset ||
             e->format != fmt || e->width != w || e->height != h ||
             e->pitch != pitch || e->remap != remap ||
-            e->cubemap != (u32)(cube != 0))
+            e->cubemap != cubemap) {
+            pos = (pos + 1u) & mask;
             continue;
+        }
         if (e->handle && e->last_hash_frame != g.frames) {
             int readable = 0;
             const u64 hash = eng_texture_content_hash(location, offset, span,
@@ -832,7 +1075,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     memset(&e, 0, sizeof(e));
     e.location = location; e.offset = offset; e.format = fmt;
     e.width = w; e.height = h; e.pitch = pitch;
-    e.remap = remap; e.cubemap = (u32)(cube != 0);
+    e.remap = remap; e.cubemap = cubemap;
     e.last_hash_frame = g.frames;
     e.last_use_serial = ++g.texture_use_serial;
     { int readable = 0;
@@ -840,7 +1083,11 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     e.handle = eng_texture_upload(location, offset, fmt, w, h, levels, pitch,
                                   cube, remap);
     if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
-    if (e.handle || !evicted) g.textures[index] = e;
+    if (e.handle || !evicted) {
+        if (evicted) eng_tex_hash_remove(index);
+        g.textures[index] = e;
+        eng_tex_hash_insert(index);
+    }
     return e.handle;
 }
 
@@ -1054,11 +1301,18 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     key = eng_fnv1a(&rt_count, sizeof rt_count, key);
     key = rsx_draw_engine_hash_render_state(rs, key);
 
-    for (u32 i = 0; i < g.n_pipelines; i++)
-        if (g.pipelines[i].key == key) {
-            *out_fixed = g.pipelines[i].fixed;
-            return g.pipelines[i].handle;
+    const u32 pipe_mask = ENG_PIPE_HASH_CAP - 1u;
+    u32 ppos = eng_pipe_hash_idx(key);
+    for (u32 probe = 0; probe < ENG_PIPE_HASH_CAP; probe++) {
+        const u16 sv = g.pipe_hash_slots[ppos];
+        if (sv == 0u) break;
+        const eng_pipeline* ep = &g.pipelines[sv - 1u];
+        if (ep->key == key) {
+            *out_fixed = ep->fixed;
+            return ep->handle;
         }
+        ppos = (ppos + 1u) & pipe_mask;
+    }
     if (g.n_pipelines >= ENG_MAX_PIPELINES) return 0;
 
     u32 handle = 0;
@@ -1091,6 +1345,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     g.pipelines[g.n_pipelines].key = key;
     g.pipelines[g.n_pipelines].handle = handle;
     g.pipelines[g.n_pipelines].fixed = (u8)fixed;
+    g.pipe_hash_slots[ppos] = (u16)(g.n_pipelines + 1u);
     g.n_pipelines++;
     *out_fixed = fixed;
     return handle;
@@ -1180,10 +1435,10 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             for (u32 i = 0; i < count && dc.fetch_ok; i++) {
                 const u8* p = run ? run + (size_t)i * esz
                     : eng_guest_ptr(NULL, ia_loc, ia.offset + (first + i) * esz, esz);
-                if (!p) { dc.fetch_ok = 0; break; }
+                if (RSX_DE_UNLIKELY(!p)) { dc.fetch_ok = 0; break; }
                 const u32 index = ia.is_u32
-                    ? (((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3])
-                    : (u32)((p[0] << 8) | p[1]);
+                    ? rsx_de_rd_be32(p)
+                    : (u32)rsx_de_rd_be16(p);
                 if (restart_en && index == restart_val) {
                     if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts,
                                               dc.n_refs))

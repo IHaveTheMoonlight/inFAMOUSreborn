@@ -38,6 +38,7 @@
 #  define HOST_STAT_T     struct __stat64
 #  define HOST_FSTAT      _fstat64
 #else
+#  include <pthread.h>
 #  include <unistd.h>
 #  include <dirent.h>
 #  include <sys/types.h>
@@ -48,39 +49,183 @@
 #endif
 
 /* ---------------------------------------------------------------------------
- * Path translation
+ * Lightweight cache/mapping lock (never held across host I/O syscalls)
+ * -----------------------------------------------------------------------*/
+
+#ifdef _WIN32
+static INIT_ONCE        s_fs_lock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION s_fs_lock;
+
+static BOOL CALLBACK fs_lock_init_cb(PINIT_ONCE once, PVOID param, PVOID* ctx)
+{
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&s_fs_lock);
+    return TRUE;
+}
+
+static inline void fs_lock(void)
+{
+    InitOnceExecuteOnce(&s_fs_lock_once, fs_lock_init_cb, NULL, NULL);
+    EnterCriticalSection(&s_fs_lock);
+}
+
+static inline void fs_unlock(void)
+{
+    LeaveCriticalSection(&s_fs_lock);
+}
+#else
+static pthread_mutex_t s_fs_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void fs_lock(void)   { pthread_mutex_lock(&s_fs_lock); }
+static inline void fs_unlock(void) { pthread_mutex_unlock(&s_fs_lock); }
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Path translation & safe VFS translation / read-only stat caches
  * -----------------------------------------------------------------------*/
 
 #define MAX_PATH_MAPPINGS 16
+#define FS_PATH_CACHE_SIZE 128
+#define FS_STAT_CACHE_SIZE 256
 
 typedef struct {
-    char ps3_prefix[128];
-    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    int  in_use;
+    char   ps3_prefix[128];
+    size_t ps3_prefix_len;
+    char   host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+    int    is_readonly;
+    int    in_use;
 } PathMapping;
 
-static PathMapping s_path_mappings[MAX_PATH_MAPPINGS];
-static char s_root_path[CELL_FS_MAX_FS_PATH_LENGTH] = ".";
+typedef struct {
+    u64  hash;
+    u32  cfg_gen;
+    u32  fb_gen;
+    u16  ps3_len;
+    u16  host_len;
+    u8   valid;
+    u8   needs_fallback;
+    u8   fb_resolved;
+    u8   is_readonly;
+    char ps3_path[CELL_FS_MAX_FS_PATH_LENGTH];
+    char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+} FsPathCacheEntry;
 
-static void init_default_mappings(void)
+typedef struct {
+    u64        hash;
+    u32        cfg_gen;
+    u32        stat_gen;
+    u16        ps3_len;
+    u8         valid;
+    CellFsStat stat;
+    char       ps3_path[CELL_FS_MAX_FS_PATH_LENGTH];
+} FsStatCacheEntry;
+
+static PathMapping      s_path_mappings[MAX_PATH_MAPPINGS];
+static char             s_root_path[CELL_FS_MAX_FS_PATH_LENGTH] = ".";
+static int              s_mappings_initialized = 0;
+static u32              s_cfg_gen  = 1;   /* bumped on root/mapping changes */
+static u32              s_stat_gen = 1;   /* bumped on mutating cellFs calls */
+static FsPathCacheEntry s_path_cache[FS_PATH_CACHE_SIZE];
+static FsStatCacheEntry s_stat_cache[FS_STAT_CACHE_SIZE];
+
+static inline u64 fs_hash_path(const char* s, size_t* out_len)
 {
-    static int s_initialized = 0;
-    if (s_initialized)
-        return;
-    s_initialized = 1;
+    u64 h = 14695981039346656037ULL;
+    const unsigned char* p = (const unsigned char*)s;
+    while (*p) {
+        h ^= (u64)(*p++);
+        h *= 1099511628211ULL;
+    }
+    if (out_len) *out_len = (size_t)((const char*)p - s);
+    return h;
+}
 
-    cellfs_add_path_mapping("/dev_hdd0/",  "gamedata/dev_hdd0/");
-    cellfs_add_path_mapping("/dev_bdvd/",  "gamedata/dev_bdvd/");
-    cellfs_add_path_mapping("/dev_flash/", "gamedata/dev_flash/");
-    cellfs_add_path_mapping("/app_home/",  "gamedata/app_home/");
-    cellfs_add_path_mapping("/dev_usb000/","gamedata/dev_usb/");
+static inline int fs_prefix_is_readonly(const char* ps3_prefix)
+{
+    return strcmp(ps3_prefix, "/dev_bdvd/") == 0 ||
+           strcmp(ps3_prefix, "/dev_flash/") == 0;
+}
+
+/* ps3_vfs_ps3game_fallback() only inspects paths containing PS3_GAME/ or
+ * USRDIR/; skipping it otherwise avoids 1-2 wasted host stat() calls. */
+static int fs_host_path_needs_fallback(const char* path)
+{
+    for (const char* p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            if (p[1] == 'P' && (strncmp(p, "/PS3_GAME/", 10) == 0 || strncmp(p, "\\PS3_GAME\\", 10) == 0))
+                return 1;
+            if (p[1] == 'U' && (strncmp(p, "/USRDIR/", 8) == 0 || strncmp(p, "\\USRDIR\\", 8) == 0))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void fs_bump_stat_gen(void)
+{
+    fs_lock();
+    s_stat_gen++;
+    fs_unlock();
+}
+
+static void add_path_mapping_locked(const char* ps3_prefix, const char* host_path)
+{
+    const size_t plen = strlen(ps3_prefix);
+    const int is_ro = fs_prefix_is_readonly(ps3_prefix);
+
+    /* Try to find existing mapping for this prefix */
+    for (int i = 0; i < MAX_PATH_MAPPINGS; i++) {
+        if (s_path_mappings[i].in_use &&
+            s_path_mappings[i].ps3_prefix_len == plen &&
+            strcmp(s_path_mappings[i].ps3_prefix, ps3_prefix) == 0) {
+            strncpy(s_path_mappings[i].host_path, host_path, sizeof(s_path_mappings[i].host_path) - 1);
+            s_path_mappings[i].host_path[sizeof(s_path_mappings[i].host_path) - 1] = '\0';
+            s_path_mappings[i].is_readonly = is_ro;
+            s_cfg_gen++;
+            s_stat_gen++;
+            return;
+        }
+    }
+
+    /* Add new mapping */
+    for (int i = 0; i < MAX_PATH_MAPPINGS; i++) {
+        if (!s_path_mappings[i].in_use) {
+            s_path_mappings[i].in_use = 1;
+            strncpy(s_path_mappings[i].ps3_prefix, ps3_prefix, sizeof(s_path_mappings[i].ps3_prefix) - 1);
+            s_path_mappings[i].ps3_prefix[sizeof(s_path_mappings[i].ps3_prefix) - 1] = '\0';
+            s_path_mappings[i].ps3_prefix_len = strlen(s_path_mappings[i].ps3_prefix);
+            strncpy(s_path_mappings[i].host_path, host_path, sizeof(s_path_mappings[i].host_path) - 1);
+            s_path_mappings[i].host_path[sizeof(s_path_mappings[i].host_path) - 1] = '\0';
+            s_path_mappings[i].is_readonly = is_ro;
+            s_cfg_gen++;
+            s_stat_gen++;
+            return;
+        }
+    }
+}
+
+static void init_default_mappings_locked(void)
+{
+    if (s_mappings_initialized)
+        return;
+    s_mappings_initialized = 1;
+
+    add_path_mapping_locked("/dev_hdd0/",   "gamedata/dev_hdd0/");
+    add_path_mapping_locked("/dev_bdvd/",   "gamedata/dev_bdvd/");
+    add_path_mapping_locked("/dev_flash/",  "gamedata/dev_flash/");
+    add_path_mapping_locked("/app_home/",   "gamedata/app_home/");
+    add_path_mapping_locked("/dev_usb000/", "gamedata/dev_usb/");
 }
 
 void cellfs_set_root_path(const char* root)
 {
     if (!root) return;
+    fs_lock();
     strncpy(s_root_path, root, sizeof(s_root_path) - 1);
     s_root_path[sizeof(s_root_path) - 1] = '\0';
+    s_cfg_gen++;
+    s_stat_gen++;
+    fs_unlock();
 }
 
 void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path)
@@ -92,69 +237,100 @@ void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path)
      * replaced the port's configuration for all five device roots. Tokyo
      * Jungle's /dev_hdd0 and /app_home mappings were both being discarded this
      * way. Seeding them here means an explicit mapping always wins. */
-    init_default_mappings();
-
-    /* Try to find existing mapping for this prefix */
-    for (int i = 0; i < MAX_PATH_MAPPINGS; i++) {
-        if (s_path_mappings[i].in_use &&
-            strcmp(s_path_mappings[i].ps3_prefix, ps3_prefix) == 0) {
-            strncpy(s_path_mappings[i].host_path, host_path, sizeof(s_path_mappings[i].host_path) - 1);
-            s_path_mappings[i].host_path[sizeof(s_path_mappings[i].host_path) - 1] = '\0';
-            return;
-        }
-    }
-
-    /* Add new mapping */
-    for (int i = 0; i < MAX_PATH_MAPPINGS; i++) {
-        if (!s_path_mappings[i].in_use) {
-            s_path_mappings[i].in_use = 1;
-            strncpy(s_path_mappings[i].ps3_prefix, ps3_prefix, sizeof(s_path_mappings[i].ps3_prefix) - 1);
-            s_path_mappings[i].ps3_prefix[sizeof(s_path_mappings[i].ps3_prefix) - 1] = '\0';
-            strncpy(s_path_mappings[i].host_path, host_path, sizeof(s_path_mappings[i].host_path) - 1);
-            s_path_mappings[i].host_path[sizeof(s_path_mappings[i].host_path) - 1] = '\0';
-            return;
-        }
-    }
+    fs_lock();
+    init_default_mappings_locked();
+    add_path_mapping_locked(ps3_prefix, host_path);
+    fs_unlock();
 }
 
 /* Translate a PS3 path to a host path. Returns 0 on success, -1 if no mapping found.
- * Also exposed publicly as cellfs_translate_path() for use by other modules. */
-static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
+ * Also exposed publicly as cellfs_translate_path() for use by other modules.
+ *
+ * Caching strategy:
+ *   - Non-fallback paths (no /PS3_GAME/ or /USRDIR/): normalized join is pure
+ *     string math and cached across all mounts (invalidated on root/mapping change).
+ *   - Read-only mounts (/dev_bdvd/, /dev_flash/) with fallback: resolved path is
+ *     cached when fallback runs, invalidated on root/mapping change or any mutating
+ *     cellFs call.
+ *   - Writable mounts with fallback: base normalized join is cached, while the
+ *     existence probe runs fresh so newly created/patched files are never stale. */
+static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_size,
+                             int* out_is_ro, int* out_needs_fb, int skip_fallback)
 {
-    init_default_mappings();
-
     if (!ps3_path || !host_buf || buf_size == 0)
         return -1;
 
-    /* Find longest matching prefix */
-    int best = -1;
+    size_t plen = 0;
+    const u64 h = fs_hash_path(ps3_path, &plen);
+    const int cacheable = (plen < CELL_FS_MAX_FS_PATH_LENGTH);
+
+    char root_snap[CELL_FS_MAX_FS_PATH_LENGTH];
+    char mapped_host[CELL_FS_MAX_FS_PATH_LENGTH];
     size_t best_len = 0;
+    int is_ro = 0;
+    u32 cfg_gen = 0;
+    u32 stat_gen = 0;
+
+    fs_lock();
+    init_default_mappings_locked();
+    cfg_gen = s_cfg_gen;
+    stat_gen = s_stat_gen;
+
+    if (cacheable) {
+        FsPathCacheEntry* e = &s_path_cache[h & (FS_PATH_CACHE_SIZE - 1)];
+        if (e->valid && e->cfg_gen == cfg_gen && e->hash == h &&
+            e->ps3_len == (u16)plen && memcmp(e->ps3_path, ps3_path, plen + 1) == 0) {
+            if (!e->fb_resolved || e->fb_gen == stat_gen) {
+                if ((size_t)e->host_len + 1 <= buf_size) {
+                    memcpy(host_buf, e->host_path, (size_t)e->host_len + 1);
+                    is_ro = e->is_readonly;
+                    const int needs_fb = e->needs_fallback;
+                    fs_unlock();
+                    if (needs_fb && !skip_fallback) {
+                        extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+                        ps3_vfs_ps3game_fallback(host_buf, buf_size);
+                    }
+                    if (out_is_ro) *out_is_ro = is_ro;
+                    if (out_needs_fb) *out_needs_fb = needs_fb;
+                    return 0;
+                }
+            }
+        }
+    }
+
+    /* Find longest matching prefix using precomputed lengths */
+    int best = -1;
     for (int i = 0; i < MAX_PATH_MAPPINGS; i++) {
         if (!s_path_mappings[i].in_use)
             continue;
-        size_t plen = strlen(s_path_mappings[i].ps3_prefix);
-        if (plen > best_len && strncmp(ps3_path, s_path_mappings[i].ps3_prefix, plen) == 0) {
+        size_t mlen = s_path_mappings[i].ps3_prefix_len;
+        if (mlen > best_len && plen >= mlen &&
+            memcmp(ps3_path, s_path_mappings[i].ps3_prefix, mlen) == 0) {
             best = i;
-            best_len = plen;
+            best_len = mlen;
             continue;
         }
         /* Every mapping prefix ends in '/', so a bare device root never matched
          * its own mapping: "/dev_hdd0" is not a prefix-match for "/dev_hdd0/".
-         * A title that stats the device to check it exists therefore got a
-         * failure and, in Tokyo Jungle's case, retried forever. Accept the
-         * prefix with its trailing slash removed, mapping to the directory
-         * itself. */
-        if (plen > 1 && s_path_mappings[i].ps3_prefix[plen - 1] == '/' &&
-            plen - 1 > best_len &&
-            strncmp(ps3_path, s_path_mappings[i].ps3_prefix, plen - 1) == 0 &&
-            ps3_path[plen - 1] == '\0') {
+         * Accept the prefix with its trailing slash removed. */
+        if (mlen > 1 && s_path_mappings[i].ps3_prefix[mlen - 1] == '/' &&
+            mlen - 1 > best_len && plen == mlen - 1 &&
+            memcmp(ps3_path, s_path_mappings[i].ps3_prefix, mlen - 1) == 0) {
             best = i;
-            best_len = plen - 1;
+            best_len = mlen - 1;
         }
     }
 
-    if (best < 0)
+    if (best < 0) {
+        fs_unlock();
         return -1;
+    }
+
+    is_ro = s_path_mappings[best].is_readonly;
+    memcpy(root_snap, s_root_path, strlen(s_root_path) + 1);
+    memcpy(mapped_host, s_path_mappings[best].host_path,
+           strlen(s_path_mappings[best].host_path) + 1);
+    fs_unlock();
 
     const char* remainder = ps3_path + best_len;
 #ifdef _WIN32
@@ -163,19 +339,17 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
     const char sep = '/';
 #endif
     extern int blood_hybrid_vfs_join_normalize_path(const char*, const char*, const char*, char, char*, size_t);
-    if (!blood_hybrid_vfs_join_normalize_path(s_root_path, s_path_mappings[best].host_path,
+    if (!blood_hybrid_vfs_join_normalize_path(root_snap, mapped_host,
                                               remainder, sep, host_buf, buf_size)) {
-        snprintf(host_buf, buf_size, "%s/%s%s", s_root_path,
-                 s_path_mappings[best].host_path, remainder);
+        snprintf(host_buf, buf_size, "%s/%s%s", root_snap, mapped_host, remainder);
 
         /* A mapped path with an empty remainder ends in a separator ("…/dev_hdd0/"),
-         * and stat() rejects that on Windows -- so the directory a game asks about
-         * reads as missing even when it is right there. Trim it. */
-        { size_t hl = strlen(host_buf);
-          while (hl > 1 && (host_buf[hl-1] == '/' ||
-                            host_buf[hl-1] == '\\')) {
-              host_buf[hl-1] = '\0'; hl--;
-          } }
+         * and stat() rejects that on Windows -- trim it. */
+        size_t hl = strlen(host_buf);
+        while (hl > 1 && (host_buf[hl - 1] == '/' || host_buf[hl - 1] == '\\')) {
+            host_buf[hl - 1] = '\0';
+            hl--;
+        }
 
         /* Normalize slashes */
         for (char* p = host_buf; *p; p++) {
@@ -187,9 +361,48 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
         }
     }
 
-    extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
-    ps3_vfs_ps3game_fallback(host_buf, buf_size);
+    const int needs_fb = fs_host_path_needs_fallback(host_buf);
+    int fb_resolved = 0;
+
+    if (needs_fb && !skip_fallback) {
+        extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+        ps3_vfs_ps3game_fallback(host_buf, buf_size);
+        if (is_ro) {
+            /* Cache the fallback result only if the resolved target exists. */
+            HOST_STAT_T hst;
+            if (HOST_STAT(host_buf, &hst) == 0)
+                fb_resolved = 1;
+        }
+    }
+
+    const size_t hlen = strlen(host_buf);
+    if (cacheable && hlen < CELL_FS_MAX_FS_PATH_LENGTH && (!needs_fb || fb_resolved || !is_ro)) {
+        fs_lock();
+        if (s_cfg_gen == cfg_gen) {
+            FsPathCacheEntry* e = &s_path_cache[h & (FS_PATH_CACHE_SIZE - 1)];
+            e->hash           = h;
+            e->cfg_gen        = cfg_gen;
+            e->fb_gen         = stat_gen;
+            e->ps3_len        = (u16)plen;
+            e->host_len       = (u16)hlen;
+            e->valid          = 1;
+            e->needs_fallback = fb_resolved ? 0 : (u8)needs_fb;
+            e->fb_resolved    = (u8)fb_resolved;
+            e->is_readonly    = (u8)is_ro;
+            memcpy(e->ps3_path, ps3_path, plen + 1);
+            memcpy(e->host_path, host_buf, hlen + 1);
+        }
+        fs_unlock();
+    }
+
+    if (out_is_ro) *out_is_ro = is_ro;
+    if (out_needs_fb) *out_needs_fb = fb_resolved ? 0 : needs_fb;
     return 0;
+}
+
+static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
+{
+    return translate_path_ex(ps3_path, host_buf, buf_size, NULL, NULL, 0);
 }
 
 /* Public wrapper for translate_path, usable by other modules (e.g. codec libs). */
@@ -310,6 +523,7 @@ static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
 
 typedef struct {
     int    in_use;
+    int    is_readonly;
     char   path[CELL_FS_MAX_FS_PATH_LENGTH];
     FILE*  host_fp;
     s32    flags;
@@ -395,18 +609,24 @@ static void ensure_parent_dirs(const char* path)
     if (!last_sep) return;
     *last_sep = '\0';
 
+    /* Fast path: parent directory already exists (1 stat instead of N mkdirs). */
+    if (tmp[0] == '\0') return;
+    {
+        HOST_STAT_T st;
+        if (HOST_STAT(tmp, &st) == 0) return;
+    }
+
     /* Create each component */
     for (char* p = tmp; *p; p++) {
         if (*p == '/' || *p == '\\') {
+            if (p == tmp) continue;
             char saved = *p;
             *p = '\0';
-            if (strlen(tmp) > 0)
-                HOST_MKDIR(tmp);
+            HOST_MKDIR(tmp);
             *p = saved;
         }
     }
-    if (strlen(tmp) > 0)
-        HOST_MKDIR(tmp);
+    HOST_MKDIR(tmp);
 }
 
 /* ---------------------------------------------------------------------------
@@ -416,20 +636,24 @@ static void ensure_parent_dirs(const char* path)
 /* NID: 0x718BF5F8 */
 s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 size)
 {
-    printf("[cellFs] Open(path='%s', flags=0x%X)\n", gpath(path) ? gpath(path) : "<null>", flags);
+    const char* gp = gpath(path);
+    printf("[cellFs] Open(path='%s', flags=0x%X)\n", gp ? gp : "<null>", flags);
     { extern char* getenv(const char*); static int _bt=-1; if(_bt<0){ const char* e=getenv("PS3_FSLOG_BT"); _bt=(e&&*e&&*e!='0')?1:0; } if(_bt){ extern unsigned int ppu_prof_resolve_host(void*); void* fr[24]; unsigned short n=RtlCaptureStackBackTrace(0,24,fr,0); char ln[600]; int p=snprintf(ln,sizeof ln,"[FSBT]"); unsigned int prev=0; for(unsigned short i=0;i<n;i++){ unsigned int g=ppu_prof_resolve_host(fr[i]); if(g&&g!=prev){ prev=g; p+=snprintf(ln+p,sizeof(ln)-p," %08X",g); } } fprintf(stderr,"%s%c",ln,10); } }
 
-    if (!path || !fd)
+    if (!path || !fd || !gp)
         return CELL_EFAULT;
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0) {
+    int is_ro = 0;
+    if (translate_path_ex(gp, host_path, sizeof(host_path), &is_ro, NULL, 0) != 0) {
         /* gpath(), not the raw parameter: `path` is a GUEST address, and
-         * printing it as a host string faults. The failure path was
-         * crashing the moment any lookup missed. */
-        printf("[cellFs] Open: no path mapping for '%s'\n", gpath(path));
+         * printing it as a host string faults. */
+        printf("[cellFs] Open: no path mapping for '%s'\n", gp);
         return (s32)CELL_ENOENT;
     }
+
+    const int may_mutate = (flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC)) != 0 ||
+                           (flags & CELL_FS_O_ACCMODE) != CELL_FS_O_RDONLY;
 
     /* If creating, ensure parent directories exist */
     if (flags & CELL_FS_O_CREAT) {
@@ -451,6 +675,9 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
         return (s32)CELL_ENOENT;
     }
 
+    if (may_mutate && is_ro)
+        fs_bump_stat_gen();
+
     CellFsFd slot = alloc_fd();
     if (slot < 0) {
         fclose(fp);
@@ -458,13 +685,12 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     }
 
     /* gpath(path), not path: a GUEST address handed to strncpy is read as a
-     * host string and faults. Note the audit does not catch this shape --
-     * it looks for *p and p->, not a pointer parameter passed bare
-      * to a string or memory function. */
-    strncpy(s_files[slot].path, gpath(path), CELL_FS_MAX_FS_PATH_LENGTH - 1);
+     * host string and faults. */
+    strncpy(s_files[slot].path, gp, CELL_FS_MAX_FS_PATH_LENGTH - 1);
     s_files[slot].path[CELL_FS_MAX_FS_PATH_LENGTH - 1] = '\0';
-    s_files[slot].flags   = flags;
-    s_files[slot].host_fp = fp;
+    s_files[slot].flags       = flags;
+    s_files[slot].is_readonly = is_ro;
+    s_files[slot].host_fp     = fp;
 
     *(CellFsFd*)gptr(fd) = (CellFsFd)ps3_bswap32((u32)slot);   /* guest reads the fd big-endian */
     printf("[cellFs] Open: fd=%d -> '%s'\n", slot, host_path);
@@ -548,6 +774,8 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
     if (s_files[fd].host_fp) {
         bytes_written = (u64)fwrite(gptr((void*)buf), 1, (size_t)nbytes, s_files[fd].host_fp);
         fflush(s_files[fd].host_fp);
+        if (s_files[fd].is_readonly)
+            fs_bump_stat_gen();
     }
 
     if (nwrite)
@@ -627,30 +855,73 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
 /* NID: 0x2CB51F0D */
 s32 cellFsStat(const char* path, CellFsStat* sb)
 {
-    printf("[cellFs] Stat(path='%s')\n", gpath(path) ? gpath(path) : "<null>");
+    const char* gp = gpath(path);
+    printf("[cellFs] Stat(path='%s')\n", gp ? gp : "<null>");
 
-    if (!path || !sb)
+    if (!path || !sb || !gp)
         return CELL_EFAULT;
 
+    CellFsStat* dst = (CellFsStat*)gptr(sb);
+    if (!dst) return CELL_EFAULT;
+
+    size_t plen = 0;
+    const u64 h = fs_hash_path(gp, &plen);
+    const int cacheable = (plen < CELL_FS_MAX_FS_PATH_LENGTH);
+    u32 cfg_gen = 0, stat_gen = 0;
+
+    if (cacheable) {
+        fs_lock();
+        init_default_mappings_locked();
+        cfg_gen  = s_cfg_gen;
+        stat_gen = s_stat_gen;
+        FsStatCacheEntry* se = &s_stat_cache[h & (FS_STAT_CACHE_SIZE - 1)];
+        if (se->valid && se->cfg_gen == cfg_gen && se->stat_gen == stat_gen &&
+            se->hash == h && se->ps3_len == (u16)plen &&
+            memcmp(se->ps3_path, gp, plen + 1) == 0) {
+            memcpy(dst, &se->stat, sizeof(CellFsStat));
+            fs_unlock();
+            return CELL_OK;
+        }
+        fs_unlock();
+    }
+
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+    int is_ro = 0, needs_fb = 0;
+    if (translate_path_ex(gp, host_path, sizeof(host_path), &is_ro, &needs_fb, 1) != 0)
         return (s32)CELL_ENOENT;
 
     HOST_STAT_T hst;
     if (HOST_STAT(host_path, &hst) != 0) {
-        printf("[cellFs] Stat: host stat('%s') failed: %s\n", host_path, strerror(errno));
-        return (s32)CELL_ENOENT;
+        if (needs_fb) {
+            extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+            ps3_vfs_ps3game_fallback(host_path, sizeof(host_path));
+        }
+        if (!needs_fb || HOST_STAT(host_path, &hst) != 0) {
+            printf("[cellFs] Stat: host stat('%s') failed: %s\n", host_path, strerror(errno));
+            return (s32)CELL_ENOENT;
+        }
     }
 
     /* Fill a host-local struct, then copy into guest memory: `sb` is a guest
      * address, so fill_cellfs_stat writing through it directly faults. */
-    {
-        CellFsStat tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        fill_cellfs_stat(&tmp, &hst);
-        CellFsStat* dst = (CellFsStat*)gptr(sb);
-        if (!dst) return CELL_EFAULT;
-        memcpy(dst, &tmp, sizeof(tmp));
+    CellFsStat tmp;
+    fill_cellfs_stat(&tmp, &hst);
+    memcpy(dst, &tmp, sizeof(tmp));
+
+    /* Cache positive stats strictly for read-only mounts (/dev_bdvd/, /dev_flash/). */
+    if (cacheable && is_ro) {
+        fs_lock();
+        if (s_cfg_gen == cfg_gen && s_stat_gen == stat_gen) {
+            FsStatCacheEntry* se = &s_stat_cache[h & (FS_STAT_CACHE_SIZE - 1)];
+            se->hash     = h;
+            se->cfg_gen  = cfg_gen;
+            se->stat_gen = stat_gen;
+            se->ps3_len  = (u16)plen;
+            se->valid    = 1;
+            se->stat     = tmp;
+            memcpy(se->ps3_path, gp, plen + 1);
+        }
+        fs_unlock();
     }
     return CELL_OK;
 }
@@ -684,6 +955,7 @@ s32 cellFsTruncate(const char* path, u64 size)
         return (s32)CELL_ENOENT;
 #endif
 
+    fs_bump_stat_gen();
     return CELL_OK;
 }
 
@@ -704,6 +976,8 @@ s32 cellFsFtruncate(CellFsFd fd, u64 size)
         int file_no = fileno(s_files[fd].host_fp);
         ftruncate(file_no, (off_t)size);
 #endif
+        if (s_files[fd].is_readonly)
+            fs_bump_stat_gen();
     }
 
     return CELL_OK;
@@ -860,13 +1134,22 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
     }
 
     memset(ent, 0, sizeof(*ent));
-    char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    snprintf(full_path, sizeof(full_path), "%s/%s", s_dirs[fd].host_path, de->d_name);
-    HOST_STAT_T hst;
-    if (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
+#if defined(DT_DIR) && defined(DT_REG)
+    if (de->d_type == DT_DIR) {
         ent->d_type = CELL_FS_TYPE_DIRECTORY;
-    else
+    } else if (de->d_type == DT_REG) {
         ent->d_type = CELL_FS_TYPE_REGULAR;
+    } else
+#endif
+    {
+        char full_path[CELL_FS_MAX_FS_PATH_LENGTH];
+        snprintf(full_path, sizeof(full_path), "%s/%s", s_dirs[fd].host_path, de->d_name);
+        HOST_STAT_T hst;
+        if (HOST_STAT(full_path, &hst) == 0 && (hst.st_mode & S_IFDIR))
+            ent->d_type = CELL_FS_TYPE_DIRECTORY;
+        else
+            ent->d_type = CELL_FS_TYPE_REGULAR;
+    }
     strncpy(ent->d_name, de->d_name, CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1);
     ent->d_name[CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1] = '\0';
     ent->d_namlen = (u8)strlen(ent->d_name);
@@ -924,24 +1207,27 @@ s32 cellFsMkdir(const char* path, s32 mode)
         return (s32)CELL_EEXIST;
     }
 
+    fs_bump_stat_gen();
     return CELL_OK;
 }
 
 /* NID: 0xE3F6F665 */
 s32 cellFsRename(const char* from, const char* to)
 {
+    const char* gfrom = gpath(from);
+    const char* gto   = gpath(to);
     printf("[cellFs] Rename(from='%s', to='%s')\n",
-           gpath(from) ? gpath(from) : "<null>", gpath(to) ? gpath(to) : "<null>");
+           gfrom ? gfrom : "<null>", gto ? gto : "<null>");
 
-    if (!from || !to)
+    if (!from || !to || !gfrom || !gto)
         return CELL_EFAULT;
 
     char host_from[CELL_FS_MAX_FS_PATH_LENGTH];
     char host_to[CELL_FS_MAX_FS_PATH_LENGTH];
 
-    if (translate_path(gpath(from), host_from, sizeof(host_from)) != 0)
+    if (translate_path(gfrom, host_from, sizeof(host_from)) != 0)
         return (s32)CELL_ENOENT;
-    if (translate_path(gpath(to), host_to, sizeof(host_to)) != 0)
+    if (translate_path(gto, host_to, sizeof(host_to)) != 0)
         return (s32)CELL_ENOENT;
 
     ensure_parent_dirs(host_to);
@@ -952,19 +1238,21 @@ s32 cellFsRename(const char* from, const char* to)
         return (s32)CELL_ENOENT;
     }
 
+    fs_bump_stat_gen();
     return CELL_OK;
 }
 
 /* NID: 0x196CE171 */
 s32 cellFsUnlink(const char* path)
 {
-    printf("[cellFs] Unlink(path='%s')\n", gpath(path) ? gpath(path) : "<null>");
+    const char* gp = gpath(path);
+    printf("[cellFs] Unlink(path='%s')\n", gp ? gp : "<null>");
 
-    if (!path)
+    if (!path || !gp)
         return CELL_EFAULT;
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
         return (s32)CELL_ENOENT;
 
     if (remove(host_path) != 0) {
@@ -972,5 +1260,6 @@ s32 cellFsUnlink(const char* path)
         return (s32)CELL_ENOENT;
     }
 
+    fs_bump_stat_gen();
     return CELL_OK;
 }

@@ -135,100 +135,7 @@ static inline int spu_line_eq_and_diff32_128(
 }
 static inline __attribute__((always_inline)) void spu_ch_dma_copy(uint8_t* d, const uint8_t* s, uint32_t n)
 {
-    switch (n) {
-    case 128u: {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
-        __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
-        __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 96u));
-        _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 96u), v3);
-        return;
-    }
-    case 112u: {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
-        __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
-        __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 96u));
-        _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
-        _mm_storeu_si128((__m128i*)(void*)(d + 96u), v3);
-        return;
-    }
-    case 96u: {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
-        __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
-        _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
-        return;
-    }
-    case 80u: {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
-        __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
-        _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
-        _mm_storeu_si128((__m128i*)(void*)(d + 64u), v2);
-        return;
-    }
-    case 64u: {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
-        __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
-        _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
-        _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
-        return;
-    }
-    case 48u: {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
-        __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
-        _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
-        _mm_storeu_si128((__m128i*)(void*)(d + 32u), v1);
-        return;
-    }
-    case 32u: {
-        __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
-        _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
-        return;
-    }
-    case 16u: {
-        __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
-        _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
-        return;
-    }
-    case  8u: __builtin_memcpy(d, s, 8); return;
-    case  4u: __builtin_memcpy(d, s, 4); return;
-    case  2u: __builtin_memcpy(d, s, 2); return;
-    case  1u: *d = *s; return;
-    default: break;
-    }
-    if (__builtin_expect(n > 128u && (n & 15u) == 0u, 1)) {
-        uint32_t off = 0u;
-        for (; off + 128u <= n; off += 128u) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  0u));
-            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 32u));
-            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 64u));
-            __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 96u));
-            _mm256_storeu_si256((__m256i*)(void*)(d + off +  0u), v0);
-            _mm256_storeu_si256((__m256i*)(void*)(d + off + 32u), v1);
-            _mm256_storeu_si256((__m256i*)(void*)(d + off + 64u), v2);
-            _mm256_storeu_si256((__m256i*)(void*)(d + off + 96u), v3);
-        }
-        for (; off + 32u <= n; off += 32u) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off));
-            _mm256_storeu_si256((__m256i*)(void*)(d + off), v0);
-        }
-        if (off < n) {
-            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off));
-            _mm_storeu_si128((__m128i*)(void*)(d + off), v0);
-        }
-        return;
-    }
-    memcpy(d, s, n);
+    spu_dma_copy(d, s, n);
 }
 #elif defined(__SSE2__)
 #include <emmintrin.h>
@@ -1621,12 +1528,12 @@ static inline int spu_mfc_atomic_fast(spu_context* ctx, uint32_t cmd)
         if (ok) {
             extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
             if (__builtin_expect(g_rsx_watch_pg[ea >> 12] == 1u, 0)) rsx_watch_on_write(ea, 128u);
+            if (__builtin_expect(g_spu_line_commit_hook != NULL, 0))
+                g_spu_line_commit_hook(ea);
+            extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
+            if (__builtin_expect(g_ftl_line + 1u > 1u && ea == g_ftl_line, 0))
+                ps3_ftl(4, ea, MFC_PUTLLC_CMD);
         }
-        if (ok && __builtin_expect(g_spu_line_commit_hook != NULL, 0))
-            g_spu_line_commit_hook(ea);
-        { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);
-          if (ok && __builtin_expect(g_ftl_line + 1u > 1u && ea == g_ftl_line, 0))
-              ps3_ftl(4, ea, MFC_PUTLLC_CMD); }
         return 1;
     }
 
@@ -1980,6 +1887,29 @@ static __attribute__((noinline)) int spu_wrch_fast_init(void)
     fprintf(stderr, "[SPU] v98f wrch fast path for MFC parameter channels: %s (SPU_WRCH_FAST=0 off)\n", s_wrch_fast ? "ON" : "OFF");
     return s_wrch_fast;
 }
+static __attribute__((noinline, cold)) void spu_list_stall_park_slow(
+    spu_context* ctx, uint32_t next_elem_lsa, uint32_t remaining,
+    uint32_t dest_lsa, uint32_t base_cmd)
+{
+    const uint32_t t = ctx->mfc_tag & 0x1Fu;
+    mfc_engine* mfc = mfc_for(ctx);
+    mfc->tag_completed &= ~(1u << t);
+    ctx->list_stall_elem_lsa[t]  = next_elem_lsa & SPU_LS_MASK;
+    ctx->list_stall_remaining[t] = remaining;
+    ctx->list_stall_dest_lsa[t]  = dest_lsa;
+    ctx->list_stall_ea_base[t]   = 0ull;
+    ctx->list_stall_cmd[t]       = base_cmd;
+    ctx->list_stall_mask |= (1u << t);
+    ctx->list_stall_stat |= (1u << t);
+    __atomic_fetch_or(&ctx->event_status, 0x2u, __ATOMIC_SEQ_CST);
+    { extern void* volatile g_sn_defer_ctx;
+      extern volatile unsigned g_sn_defer;
+      extern unsigned spu_sn_defer_ticks(void);
+      unsigned d = spu_sn_defer_ticks();
+      if (d) { g_sn_defer_ctx = (void*)ctx; g_sn_defer = d; } }
+    spu_ch_wake(ctx);
+}
+
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
 {
     /* v98f wrch fast path: MFC_LSA/EAH/EAL/Size/TagID and MFC_WrTagMask are plain stores into the
@@ -2032,12 +1962,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                             !(ctx->image_id == 2 && m_lsa == 0xC00u) &&
                             vm_base != NULL &&
                             ((g_spu_dma_fast ^ 1) | (g_spu_ovl_fast_skip ^ 1) | g_occ_live | g_spu_ls_watch_n) == 0, 1)) {
-                        const uint32_t pg0 = ea >> 16;
-                        const uint32_t pg1 = (ea + sz - 1u) >> 16;
-                        uint32_t ok = (g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) & 1u;
-                        if (__builtin_expect(pg1 != pg0, 0))
-                            ok &= (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u;
-                        if (__builtin_expect(ok != 0u, 1)) {
+                        if (__builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
                             spu_ch_dma_copy(ctx->ls + m_lsa, vm_base + ea, sz);
                             return;
                         }
@@ -2064,37 +1989,28 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                         const uint32_t a0 = ea & ~127u;
                         const uint32_t a1 = (ea + sz - 1u) & ~127u;
                         if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
-                            const uint32_t pg0 = ea >> 16;
-                            const uint32_t pg1 = (ea + sz - 1u) >> 16;
-                            uint32_t ok = (g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) & 1u;
-                            if (__builtin_expect(pg1 != pg0, 0))
-                                ok &= (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u;
-                            if (__builtin_expect(ok != 0u, 1)) {
+                            if (__builtin_expect(mfc_pg_range_ok(g_vm_page_bitmap, ea, sz), 1)) {
                                 spu_ch_dma_copy(vm_base + ea, ctx->ls + m_lsa, sz);
                                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                                if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0)) {
-                                    extern int  spu_coh_is_reserved(uint32_t);
-                                    extern void spu_coh_notify_write_except(uint32_t, const void*);
-                                    extern void spu_lockline_lock_ea(uint32_t);
-                                    extern void spu_lockline_unlock_ea(uint32_t);
-                                    for (uint32_t a = a0; ; a += 128u) {
-                                        if (spu_coh_is_reserved(a)) {
-                                            spu_lockline_lock_ea(a);
-                                            spu_coh_notify_write_except(a, ctx);
-                                            spu_lockline_unlock_ea(a);
-                                        }
-                                        if (a == a1) break;
-                                    }
-                                }
+                                if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
+                                    spu_coh_notify_span_slow(ctx, a0, a1);
                                 if (__builtin_expect(g_spu_put_hook != NULL, 0)) g_spu_put_hook(ea, sz);
                                 return;
                             }
                         }
                     }
-                } else if ((v - 0x44u) <= 2u || (v - 0x24u) <= 2u) {
+                } else if ((v & 0x80u) != 0u) {
+                    /* Wave 30: lean atomic line ops bypassing spu_wrch_impl & spu_mfc_atomic diagnostics.
+                     * Checked before list ops (single sign-bit test, and SPURS policy loops hammer atomics). */
+                    int ad = s_atom_diag;
+                    if (__builtin_expect(ad < 0, 0)) ad = spu_atom_diag_init();
+                    extern uint32_t g_barrier_sync_watch;
+                    if (__builtin_expect(ad == 0 && spu_fast_runtime() && g_barrier_sync_watch == 0u, 1)) {
+                        if (spu_mfc_atomic_fast(ctx, v)) return;
+                    }
+                } else if (((v - 0x44u) <= 2u) | ((v - 0x24u) <= 2u)) {
                     /* Wave 30: fast inline SIMD DMA-list path for MFC_GETL/GETLB/GETLF & PUTL/PUTLB/PUTLF.
-                     * Eliminates spu_wrch_impl, mfc_for, mfc_submit, tag_completed RMW, CRT memcpy,
-                     * and 1 KB-coarse mfc_span_any_reserved_fast on every list element. */
+                     * Specialized GETL vs PUTL loops hoist invariants and keep I-cache tight. */
                     extern uint8_t g_vm_page_bitmap[65536 / 8];
                     extern int g_spu_dma_fast;
                     extern int g_spu_ovl_fast_skip;
@@ -2117,100 +2033,94 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
                             (!is_get || (((g_spu_ovl_fast_skip ^ 1) | g_occ_live |
                                           ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
                                           ctx->resident_code[2].image_id | ctx->resident_code[3].image_id) == 0)), 1)) {
+                        if (__builtin_expect(num_elements == 0u, 0)) return;
                         uint32_t dest_lsa = ctx->mfc_lsa & SPU_LS_MASK;
                         const uint32_t base_cmd = v & ~0x04u;
-                        const uint8_t* ep = ctx->ls + list_lsa;
-                        for (uint32_t i = 0; i < num_elements; i++, ep += 8u) {
-                            uint32_t sf_be, eal_be;
-                            memcpy(&sf_be, ep, 4);
-                            memcpy(&eal_be, ep + 4, 4);
-                            const uint32_t size_and_flags = __builtin_bswap32(sf_be);
-                            const uint32_t eal = __builtin_bswap32(eal_be);
-                            const uint32_t xfer_size = size_and_flags & 0x7FFFu;
-                            const int stall_notify = (int)(size_and_flags >> 31);
-                            if (xfer_size) {
-                                const uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
-                                int done = 0;
-                                if (__builtin_expect(
-                                        xfer_size <= 16384u &&
-                                        transfer_lsa + xfer_size <= SPU_LS_SIZE &&
-                                        (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
-                                        (eal >> 28) != 0xCu, 1)) {
-                                    const uint32_t pg0 = eal >> 16;
-                                    const uint32_t pg1 = (eal + xfer_size - 1u) >> 16;
-                                    uint32_t ok = (g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) & 1u;
-                                    if (__builtin_expect(pg1 != pg0, 0))
-                                        ok &= (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u;
-                                    if (__builtin_expect(ok != 0u, 1)) {
-                                        if (is_get) {
-                                            if (__builtin_expect((xfer_size < 512u || transfer_lsa >= 0x8000u) &&
-                                                                 !(ctx->image_id == 2 && transfer_lsa == 0xC00u), 1)) {
-                                                spu_ch_dma_copy(ctx->ls + transfer_lsa, vm_base + eal, xfer_size);
-                                                done = 1;
-                                            }
-                                        } else {
-                                            const uint32_t a0 = eal & ~127u;
-                                            const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
-                                            if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
-                                                spu_ch_dma_copy(vm_base + eal, ctx->ls + transfer_lsa, xfer_size);
-                                                __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                                                if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0)) {
-                                                    extern int  spu_coh_is_reserved(uint32_t);
-                                                    extern void spu_coh_notify_write_except(uint32_t, const void*);
-                                                    extern void spu_lockline_lock_ea(uint32_t);
-                                                    extern void spu_lockline_unlock_ea(uint32_t);
-                                                    for (uint32_t a = a0; ; a += 128u) {
-                                                        if (spu_coh_is_reserved(a)) {
-                                                            spu_lockline_lock_ea(a);
-                                                            spu_coh_notify_write_except(a, ctx);
-                                                            spu_lockline_unlock_ea(a);
-                                                        }
-                                                        if (a == a1) break;
-                                                    }
-                                                }
-                                                if (__builtin_expect(g_spu_put_hook != NULL, 0))
-                                                    g_spu_put_hook(eal, xfer_size);
-                                                done = 1;
-                                            }
+                        uint8_t* const ls_base = ctx->ls;
+                        uint8_t* const vm = vm_base;
+                        const uint8_t* const pg_bm = g_vm_page_bitmap;
+                        const uint8_t* ep = ls_base + list_lsa;
+                        if (is_get) {
+                            const int img_is_2 = (ctx->image_id == 2);
+                            for (uint32_t i = 0; i < num_elements; i++, ep += 8u) {
+                                uint32_t sf_be, eal_be;
+                                __builtin_memcpy(&sf_be, ep, 4);
+                                __builtin_memcpy(&eal_be, ep + 4, 4);
+                                const uint32_t size_and_flags = __builtin_bswap32(sf_be);
+                                const uint32_t eal = __builtin_bswap32(eal_be);
+                                const uint32_t xfer_size = size_and_flags & 0x7FFFu;
+                                const int stall_notify = (int)(size_and_flags >> 31);
+                                if (xfer_size) {
+                                    const uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
+                                    int done = 0;
+                                    if (__builtin_expect(
+                                            xfer_size <= 16384u &&
+                                            transfer_lsa + xfer_size <= SPU_LS_SIZE &&
+                                            (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
+                                            (eal >> 28) != 0xCu &&
+                                            (xfer_size < 512u || transfer_lsa >= 0x8000u) &&
+                                            !(img_is_2 && transfer_lsa == 0xC00u) &&
+                                            mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
+                                        spu_ch_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
+                                        done = 1;
+                                    }
+                                    if (__builtin_expect(!done, 0)) {
+                                        int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
+                                        if (rc != 0) return;
+                                    }
+                                    dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
+                                }
+                                if (__builtin_expect(stall_notify != 0, 0)) {
+                                    spu_list_stall_park_slow(ctx, list_lsa + (i + 1u) * 8u,
+                                                             num_elements - i - 1u, dest_lsa, base_cmd);
+                                    return;
+                                }
+                            }
+                        } else {
+                            void (*const put_hook)(uint32_t, uint32_t) = g_spu_put_hook;
+                            for (uint32_t i = 0; i < num_elements; i++, ep += 8u) {
+                                uint32_t sf_be, eal_be;
+                                __builtin_memcpy(&sf_be, ep, 4);
+                                __builtin_memcpy(&eal_be, ep + 4, 4);
+                                const uint32_t size_and_flags = __builtin_bswap32(sf_be);
+                                const uint32_t eal = __builtin_bswap32(eal_be);
+                                const uint32_t xfer_size = size_and_flags & 0x7FFFu;
+                                const int stall_notify = (int)(size_and_flags >> 31);
+                                if (xfer_size) {
+                                    const uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
+                                    int done = 0;
+                                    if (__builtin_expect(
+                                            xfer_size <= 16384u &&
+                                            transfer_lsa + xfer_size <= SPU_LS_SIZE &&
+                                            (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
+                                            (eal >> 28) != 0xCu &&
+                                            mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
+                                        const uint32_t a0 = eal & ~127u;
+                                        const uint32_t a1 = (eal + xfer_size - 1u) & ~127u;
+                                        if (__builtin_expect(!spu_coh_range_reserved_fast(a0, a1), 1)) {
+                                            spu_ch_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
+                                            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                                            if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
+                                                spu_coh_notify_span_slow(ctx, a0, a1);
+                                            if (__builtin_expect(put_hook != NULL, 0))
+                                                put_hook(eal, xfer_size);
+                                            done = 1;
                                         }
                                     }
+                                    if (__builtin_expect(!done, 0)) {
+                                        int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
+                                        if (rc != 0) return;
+                                    }
+                                    dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
                                 }
-                                if (__builtin_expect(!done, 0)) {
-                                    int rc = mfc_do_transfer(ctx, transfer_lsa, (uint64_t)eal, xfer_size, base_cmd);
-                                    if (rc != 0) return;
+                                if (__builtin_expect(stall_notify != 0, 0)) {
+                                    spu_list_stall_park_slow(ctx, list_lsa + (i + 1u) * 8u,
+                                                             num_elements - i - 1u, dest_lsa, base_cmd);
+                                    return;
                                 }
-                                dest_lsa = (dest_lsa & ~15u) + ((xfer_size + 15u) & ~15u);
-                            }
-                            if (__builtin_expect(stall_notify != 0, 0)) {
-                                const uint32_t t = ctx->mfc_tag & 0x1Fu;
-                                mfc_engine* mfc = mfc_for(ctx);
-                                mfc->tag_completed &= ~(1u << t);
-                                ctx->list_stall_elem_lsa[t]  = (list_lsa + (i + 1u) * 8u) & SPU_LS_MASK;
-                                ctx->list_stall_remaining[t] = num_elements - i - 1u;
-                                ctx->list_stall_dest_lsa[t]  = dest_lsa;
-                                ctx->list_stall_ea_base[t]   = 0ull;
-                                ctx->list_stall_cmd[t]       = base_cmd;
-                                ctx->list_stall_mask |= (1u << t);
-                                ctx->list_stall_stat |= (1u << t);
-                                __atomic_fetch_or(&ctx->event_status, 0x2u, __ATOMIC_SEQ_CST);
-                                { extern void* volatile g_sn_defer_ctx;
-                                  extern volatile unsigned g_sn_defer;
-                                  extern unsigned spu_sn_defer_ticks(void);
-                                  unsigned d = spu_sn_defer_ticks();
-                                  if (d) { g_sn_defer_ctx = (void*)ctx; g_sn_defer = d; } }
-                                spu_ch_wake(ctx);
-                                return;
                             }
                         }
                         return;
-                    }
-                } else if ((v & 0x80u) != 0u) {
-                    /* Wave 30: lean atomic line ops bypassing spu_wrch_impl & spu_mfc_atomic diagnostics. */
-                    int ad = s_atom_diag;
-                    if (__builtin_expect(ad < 0, 0)) ad = spu_atom_diag_init();
-                    extern uint32_t g_barrier_sync_watch;
-                    if (__builtin_expect(ad == 0 && spu_fast_runtime() && g_barrier_sync_watch == 0u, 1)) {
-                        if (spu_mfc_atomic_fast(ctx, v)) return;
                     }
                 }
             }
@@ -2595,8 +2505,19 @@ static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel)
 /* ===========================================================================
  * Channel count (rchcnt) -- how many entries can be read/written right now
  * ===========================================================================*/
+static int s_rchcnt_diag = -1;
+static __attribute__((noinline, cold)) int spu_rchcnt_diag_init(void)
+{
+    int d = (getenv("SPU_WHOPOLLS") || getenv("SPU_CHHIST") || getenv("SPU_POLLTRACE")) ? 1 : 0;
+    s_rchcnt_diag = d;
+    return d;
+}
+
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
 {
+    int rd = s_rchcnt_diag;
+    if (__builtin_expect(rd < 0, 0)) rd = spu_rchcnt_diag_init();
+    if (__builtin_expect(rd != 0, 0)) {
     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
      * with the pc each SPU is sitting at.
      *
@@ -2736,6 +2657,7 @@ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
                     (unsigned long long)s_cnt[0],(unsigned long long)s_cnt[1],(unsigned long long)s_cnt[2],
                     (unsigned long long)s_cnt[3],(unsigned long long)s_cnt[4],(unsigned long long)s_cnt[5],
                     (unsigned long long)s_cnt[6],(unsigned long long)s_cnt[7], channel); } } }
+    }
     switch (channel) {
     case SPU_RdInMbox:
         /* Synchronous persistent-worker park: after its handshake the SPU polls

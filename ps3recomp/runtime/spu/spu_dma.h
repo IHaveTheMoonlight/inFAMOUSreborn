@@ -23,6 +23,8 @@
 #include "../platform/win32_compat.h"
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #endif
 
 #ifdef __cplusplus
@@ -235,6 +237,183 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
 {
 #if !defined(SPU_DMA_COPY_OLD)
     if (n <= 128u) {
+#if defined(__AVX2__)
+        switch (n) {
+        case 128u: {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
+            __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 96u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 96u), v3);
+            return;
+        }
+        case 112u: {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 96u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 96u), v3);
+            return;
+        }
+        case 96u: {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 64u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 64u), v2);
+            return;
+        }
+        case 80u: {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 64u), v2);
+            return;
+        }
+        case 64u: {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + 32u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + 32u), v1);
+            return;
+        }
+        case 48u: {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v1);
+            return;
+        }
+        case 32u: {
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s +  0u));
+            _mm256_storeu_si256((__m256i*)(void*)(d +  0u), v0);
+            return;
+        }
+        case 16u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            return;
+        }
+        case  8u: __builtin_memcpy(d, s, 8); return;
+        case  4u: __builtin_memcpy(d, s, 4); return;
+        case  2u: __builtin_memcpy(d, s, 2); return;
+        case  1u: *d = *s; return;
+        default: break;
+        }
+#elif defined(__SSE2__)
+        switch (n) {
+        case 128u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +   0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s +  16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s +  32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s +  48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s +  64u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s +  80u));
+            __m128i v6 = _mm_loadu_si128((const __m128i*)(const void*)(s +  96u));
+            __m128i v7 = _mm_loadu_si128((const __m128i*)(const void*)(s + 112u));
+            _mm_storeu_si128((__m128i*)(void*)(d +   0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d +  16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d +  32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d +  48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d +  64u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d +  80u), v5);
+            _mm_storeu_si128((__m128i*)(void*)(d +  96u), v6);
+            _mm_storeu_si128((__m128i*)(void*)(d + 112u), v7);
+            return;
+        }
+        case 112u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s + 80u));
+            __m128i v6 = _mm_loadu_si128((const __m128i*)(const void*)(s + 96u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d + 64u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d + 80u), v5);
+            _mm_storeu_si128((__m128i*)(void*)(d + 96u), v6);
+            return;
+        }
+        case 96u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
+            __m128i v5 = _mm_loadu_si128((const __m128i*)(const void*)(s + 80u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d + 64u), v4);
+            _mm_storeu_si128((__m128i*)(void*)(d + 80u), v5);
+            return;
+        }
+        case 80u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 48u));
+            __m128i v4 = _mm_loadu_si128((const __m128i*)(const void*)(s + 64u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
+            _mm_storeu_si128((__m128i*)(void*)(d + 64u), v4);
+            return;
+        }
+        case 64u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            __m128i v3 = _mm_loadu_si128((const __m128i*)(const void*)(s + 48u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            _mm_storeu_si128((__m128i*)(void*)(d + 48u), v3);
+            return;
+        }
+        case 48u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            __m128i v2 = _mm_loadu_si128((const __m128i*)(const void*)(s + 32u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            _mm_storeu_si128((__m128i*)(void*)(d + 32u), v2);
+            return;
+        }
+        case 32u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            __m128i v1 = _mm_loadu_si128((const __m128i*)(const void*)(s + 16u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            _mm_storeu_si128((__m128i*)(void*)(d + 16u), v1);
+            return;
+        }
+        case 16u: {
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s +  0u));
+            _mm_storeu_si128((__m128i*)(void*)(d +  0u), v0);
+            return;
+        }
+        case  8u: __builtin_memcpy(d, s, 8); return;
+        case  4u: __builtin_memcpy(d, s, 4); return;
+        case  2u: __builtin_memcpy(d, s, 2); return;
+        case  1u: *d = *s; return;
+        default: break;
+        }
+#else
         switch (n) {
         case 128: __builtin_memcpy(d + 112, s + 112, 16); /* fallthrough */
         case 112: __builtin_memcpy(d +  96, s +  96, 16); /* fallthrough */
@@ -250,18 +429,19 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
         case   1: *d = *s; return;
         default: break;
         }
+#endif
     }
 #if defined(__AVX2__)
     /* Fast inline AVX2 path for all 16-byte-aligned SPU DMAs up to MFC_MAX_DMA_SIZE (16 KB):
      * 128-byte unrolled loop eliminates vcruntime140.dll!memcpy calls on large mesh/audio DMAs. */
-    if (__builtin_expect((n & 15u) == 0u, 1)) {
+    if (__builtin_expect(n > 128u && (n & 15u) == 0u, 1)) {
         uint32_t off = 0u;
         for (; off + 128u <= n; off += 128u) {
-            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off));
+            __m256i v0 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off +  0u));
             __m256i v1 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 32u));
             __m256i v2 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 64u));
             __m256i v3 = _mm256_loadu_si256((const __m256i*)(const void*)(s + off + 96u));
-            _mm256_storeu_si256((__m256i*)(void*)(d + off), v0);
+            _mm256_storeu_si256((__m256i*)(void*)(d + off +  0u), v0);
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 32u), v1);
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 64u), v2);
             _mm256_storeu_si256((__m256i*)(void*)(d + off + 96u), v3);
@@ -271,7 +451,8 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
             _mm256_storeu_si256((__m256i*)(void*)(d + off), v0);
         }
         if (off < n) {
-            __builtin_memcpy(d + off, s + off, 16);
+            __m128i v0 = _mm_loadu_si128((const __m128i*)(const void*)(s + off));
+            _mm_storeu_si128((__m128i*)(void*)(d + off), v0);
         }
         return;
     }
@@ -280,9 +461,40 @@ static inline __attribute__((always_inline)) void spu_dma_copy(uint8_t* d, const
     memcpy(d, s, n);
 }
 
+/* Single-page fast check for 64 KB guest page-commitment bitmap (size >= 1). */
+static inline __attribute__((always_inline)) int mfc_pg_range_ok(
+    const uint8_t* pg_bm, uint32_t eal, uint32_t size)
+{
+    const uint32_t pg0 = eal >> 16;
+    const uint32_t pg1 = (eal + size - 1u) >> 16;
+    uint32_t ok = (pg_bm[pg0 >> 3] >> (pg0 & 7u)) & 1u;
+    if (__builtin_expect(pg1 != pg0, 0))
+        ok &= (pg_bm[pg1 >> 3] >> (pg1 & 7u)) & 1u;
+    return (int)ok;
+}
+
+/* Out-of-line cold slow path for notifying SPU reservations after a Dekker
+ * post-PUT __ATOMIC_SEQ_CST fence detects a newly reserved line in [a0, a1]. */
+static __attribute__((noinline, cold)) void spu_coh_notify_span_slow(
+    spu_context* spu, uint32_t a0, uint32_t a1)
+{
+    extern int  spu_coh_is_reserved(uint32_t);
+    extern void spu_coh_notify_write_except(uint32_t, const void*);
+    extern void spu_lockline_lock_ea(uint32_t);
+    extern void spu_lockline_unlock_ea(uint32_t);
+    for (uint32_t a = a0; ; a += 128u) {
+        if (spu_coh_is_reserved(a)) {
+            spu_lockline_lock_ea(a);
+            spu_coh_notify_write_except(a, spu);
+            spu_lockline_unlock_ea(a);
+        }
+        if (a == a1) break;
+    }
+}
+
 /* Inline 64-bit word scan over spu_coherency.c's 1-bit-per-128B-line bitmap.
  * Collapses up to 128 per-line cross-TU calls on a 16 KB PUT into 1 byte load (single line)
- * or 1-3 64-bit bitmap word loads (covering 8 KB of guest RAM per load). */
+ * or 1-4 bitmap word loads (covering 8 KB of guest RAM per 64-bit load). */
 static inline __attribute__((always_inline)) int spu_coh_range_reserved_fast(uint32_t a0, uint32_t a1)
 {
     extern unsigned char s_coh_bitmap[];
@@ -300,7 +512,7 @@ static inline __attribute__((always_inline)) int spu_coh_range_reserved_fast(uin
     }
     /* First partial byte */
     if ((s_coh_bitmap[b0] >> (l0 & 7u)) != 0u) return 1;
-    /* Middle full bytes, scanned 8 bytes (64 lines = 8 KB guest RAM) at a time */
+    /* Middle full bytes, scanned 8/4/2/1 bytes at a time (<= 4 loads for any 16 KB span). */
     uint32_t b = b0 + 1u;
     while (b + 8u <= b1) {
         uint64_t w;
@@ -308,10 +520,19 @@ static inline __attribute__((always_inline)) int spu_coh_range_reserved_fast(uin
         if (w != 0ull) return 1;
         b += 8u;
     }
-    while (b < b1) {
-        if (s_coh_bitmap[b] != 0u) return 1;
-        b++;
+    if (b + 4u <= b1) {
+        uint32_t w;
+        __builtin_memcpy(&w, s_coh_bitmap + b, 4);
+        if (w != 0u) return 1;
+        b += 4u;
     }
+    if (b + 2u <= b1) {
+        uint16_t w;
+        __builtin_memcpy(&w, s_coh_bitmap + b, 2);
+        if (w != 0u) return 1;
+        b += 2u;
+    }
+    if (b < b1 && s_coh_bitmap[b] != 0u) return 1;
     /* Last partial byte (bits 0..(l1 & 7)) */
     const uint32_t end_mask = (2u << (l1 & 7u)) - 1u;
     return (s_coh_bitmap[b1] & end_mask) != 0u;
@@ -394,16 +615,8 @@ static inline int mfc_do_transfer_fast(spu_context* spu, uint32_t lsa, uint64_t 
         } else {
             spu_dma_copy(ea_ptr, ls_ptr, size);
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0)) {
-                for (uint32_t a = a0; ; a += 128u) {
-                    if (spu_coh_is_reserved(a)) {
-                        spu_lockline_lock_ea(a);
-                        spu_coh_notify_write_except(a, spu);
-                        spu_lockline_unlock_ea(a);
-                    }
-                    if (a == a1) break;
-                }
-            }
+            if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
+                spu_coh_notify_span_slow(spu, a0, a1);
         }
         { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
           if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
@@ -1035,15 +1248,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
  * MFC_WrListStallAck to resume the rest (mfc_list_stall_ack below). */
 static inline int mfc_span_any_reserved_fast(uint32_t ea, uint32_t sz)
 {
-    extern unsigned char s_coh_bitmap[];
-    extern volatile int s_coh_armed;
-    if (__builtin_expect(!s_coh_armed, 0)) return 0;
-    const uint32_t b0 = (ea >> 10);
-    const uint32_t b1 = ((ea + sz - 1u) >> 10);
-    for (uint32_t b = b0; b <= b1; b++) {
-        if (__builtin_expect(s_coh_bitmap[b] != 0u, 0)) return 1;
-    }
-    return 0;
+    /* Exact 128-byte line granularity (avoids 1 KB false positives kicking PUTL
+     * elements onto the slow mfc_do_transfer path). */
+    return spu_coh_range_reserved_fast(ea & ~127u, (ea + sz - 1u) & ~127u);
 }
 
 static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
@@ -1066,25 +1273,42 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
                               (spu->resident_code[0].image_id | spu->resident_code[1].image_id |
                                spu->resident_code[2].image_id | spu->resident_code[3].image_id) == 0;
     const int list_fast_put = fast_env && mfc_is_put(base_cmd) && !g_barrier_sync_watch;
+    uint8_t* const ls_base = spu->ls;
+    uint8_t* const vm = vm_base;
+    const uint8_t* const pg_bm = g_vm_page_bitmap;
+    void (*const put_hook)(uint32_t, uint32_t) = g_spu_put_hook;
+    const int direct_elems = fast_env && (elem_lsa <= SPU_LS_SIZE) &&
+                             ((uint64_t)elem_lsa + ((uint64_t)num_left << 3) <= (uint64_t)SPU_LS_SIZE);
+    const uint8_t* ep = ls_base + (elem_lsa & SPU_LS_MASK);
 
     /* v246C V246C_DMAPF bit 1: list lookahead prefetch (GET lists only; exact) */
-    const uint32_t v246c_d = (__builtin_expect(g_v246c_dmapf != 0, 0) && mfc_is_get(base_cmd) && vm_base &&
+    const uint32_t v246c_d = (__builtin_expect(g_v246c_dmapf != 0, 0) && mfc_is_get(base_cmd) && vm &&
                               (v246c_dmapf_now() & 1)) ? (uint32_t)g_v246c_dmapf_d : 0u;
     if (v246c_d)
         for (uint32_t j = 1; j < v246c_d && j < num_left; j++) {
             const uint32_t pel = (elem_lsa + j * 8) & SPU_LS_MASK;
             const uint32_t psz = spu_ls_read32(spu, pel) & 0x7FFF;
-            if (psz) v246c_pf_range(vm_base + spu_ls_read32(spu, pel + 4), psz);
+            if (psz) v246c_pf_range(vm + spu_ls_read32(spu, pel + 4), psz);
         }
-    for (uint32_t i = 0; i < num_left; i++) {
+    for (uint32_t i = 0; i < num_left; i++, ep += 8u) {
         uint32_t el = (elem_lsa + i * 8) & SPU_LS_MASK;
         if (v246c_d && i + v246c_d < num_left) {
             const uint32_t pel = (elem_lsa + (i + v246c_d) * 8) & SPU_LS_MASK;
             const uint32_t psz = spu_ls_read32(spu, pel) & 0x7FFF;
-            if (psz) v246c_pf_range(vm_base + spu_ls_read32(spu, pel + 4), psz);
+            if (psz) v246c_pf_range(vm + spu_ls_read32(spu, pel + 4), psz);
         }
-        uint32_t size_and_flags = spu_ls_read32(spu, el);
-        uint32_t eal = spu_ls_read32(spu, el + 4);
+        uint32_t size_and_flags;
+        uint32_t eal;
+        if (__builtin_expect(direct_elems, 1)) {
+            uint32_t sf_be, eal_be;
+            __builtin_memcpy(&sf_be, ep, 4);
+            __builtin_memcpy(&eal_be, ep + 4, 4);
+            size_and_flags = __builtin_bswap32(sf_be);
+            eal = __builtin_bswap32(eal_be);
+        } else {
+            size_and_flags = spu_ls_read32(spu, el);
+            eal = spu_ls_read32(spu, el + 4);
+        }
 
         /* CBEA list element word0 = [S:1][reserved:16][size:15]: the stall-
          * and-notify bit is BIT 31 (the wwsjob sentinel element is exactly
@@ -1102,49 +1326,32 @@ static inline int mfc_run_list(spu_context* spu, uint32_t elem_lsa,
             uint32_t transfer_lsa = ((dest_lsa & ~15u) | (eal & 15u)) & SPU_LS_MASK;
             int done = 0;
             if (__builtin_expect(list_fast_get &&
+                                 xfer_size <= 16384u &&
                                  (xfer_size < 512u || transfer_lsa >= 0x8000u) &&
                                  transfer_lsa + xfer_size <= SPU_LS_SIZE &&
-                                 eal >= 0x10000u && (eal >> 28) != 0xCu &&
-                                 (uint64_t)eal + (uint64_t)xfer_size <= 0x100000000ull &&
+                                 (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
+                                 (eal >> 28) != 0xCu &&
                                  !(spu->image_id == 2 && transfer_lsa == 0xC00u), 1)) {
-                const uint32_t pg0 = eal >> 16;
-                const uint32_t pg1 = (eal + xfer_size - 1u) >> 16;
-                if (__builtin_expect(((g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) &
-                                      (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u) != 0u, 1)) {
-                    memcpy(spu->ls + transfer_lsa, vm_base + eal, xfer_size);
+                if (__builtin_expect(mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
+                    spu_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
                     done = 1;
                 }
             } else if (__builtin_expect(list_fast_put &&
+                                        xfer_size <= 16384u &&
                                         transfer_lsa + xfer_size <= SPU_LS_SIZE &&
-                                        eal >= 0x10000u && (eal >> 28) != 0xCu &&
-                                        (uint64_t)eal + (uint64_t)xfer_size <= 0x100000000ull &&
+                                        (uint32_t)(eal - 0x10000u) <= (0xFFFF0000u - xfer_size) &&
+                                        (eal >> 28) != 0xCu &&
                                         !mfc_span_any_reserved_fast(eal, xfer_size), 1)) {
-                const uint32_t pg0 = eal >> 16;
-                const uint32_t pg1 = (eal + xfer_size - 1u) >> 16;
-                if (__builtin_expect(((g_vm_page_bitmap[pg0 >> 3] >> (pg0 & 7u)) &
-                                      (g_vm_page_bitmap[pg1 >> 3] >> (pg1 & 7u)) & 1u) != 0u, 1)) {
-                    memcpy(vm_base + eal, spu->ls + transfer_lsa, xfer_size);
+                if (__builtin_expect(mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
+                    spu_dma_copy(vm + eal, ls_base + transfer_lsa, xfer_size);
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                    if (__builtin_expect(mfc_span_any_reserved_fast(eal, xfer_size), 0)) {
-                        extern int  spu_coh_is_reserved(uint32_t);
-                        extern void spu_coh_notify_write_except(uint32_t, const void*);
-                        extern void spu_lockline_lock_ea(uint32_t);
-                        extern void spu_lockline_unlock_ea(uint32_t);
-                        uint32_t a0 = eal & ~127u, a1 = (eal + xfer_size - 1u) & ~127u;
-                        for (uint32_t a = a0; ; a += 128u) {
-                            if (spu_coh_is_reserved(a)) {
-                                spu_lockline_lock_ea(a);
-                                spu_coh_notify_write_except(a, spu);
-                                spu_lockline_unlock_ea(a);
-                            }
-                            if (a == a1) break;
-                        }
-                    }
-                    if (g_spu_put_hook) g_spu_put_hook(eal, xfer_size);
+                    if (__builtin_expect(mfc_span_any_reserved_fast(eal, xfer_size), 0))
+                        spu_coh_notify_span_slow(spu, eal & ~127u, (eal + xfer_size - 1u) & ~127u);
+                    if (__builtin_expect(put_hook != NULL, 0)) put_hook(eal, xfer_size);
                     done = 1;
                 }
             }
-            if (!done) {
+            if (__builtin_expect(!done, 0)) {
                 int rc = mfc_do_transfer(spu, transfer_lsa, ea, xfer_size, base_cmd);
                 if (rc != 0) return rc;
             }

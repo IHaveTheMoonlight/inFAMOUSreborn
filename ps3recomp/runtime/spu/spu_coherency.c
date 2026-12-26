@@ -325,6 +325,44 @@ static inline void v243a_mirror(uint32_t line)
         __atomic_fetch_or(&g_v243a_stflag[line], (unsigned char)1u, __ATOMIC_SEQ_CST);
 }
 
+static inline int coh_find_slot_tls(spu_context* ctx)
+{
+    if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
+        int s = t_coh_slots[0].slot;
+        if (__builtin_expect(s >= 0 && s < SPU_COH_MAX_CTX &&
+                             __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx, 1))
+            return s;
+        t_coh_slots[0].ctx = NULL;
+    }
+    for (int k = 1; k < 16; k++) {
+        if (t_coh_slots[k].ctx == ctx) {
+            int s = t_coh_slots[k].slot;
+            if (s >= 0 && s < SPU_COH_MAX_CTX &&
+                __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx) {
+                /* Promote to MRU slot 0 */
+                CohTlsEnt tmp = t_coh_slots[0];
+                t_coh_slots[0] = t_coh_slots[k];
+                t_coh_slots[k] = tmp;
+                return s;
+            }
+            t_coh_slots[k].ctx = NULL;
+        }
+    }
+    return -1;
+}
+
+static inline void coh_cache_slot_mru(spu_context* ctx, int slot)
+{
+    if (t_coh_slots[0].ctx != NULL && t_coh_slots[0].ctx != ctx) {
+        unsigned dst = t_coh_slot_next + 1u;
+        if (dst >= 16u) dst = 1u;
+        t_coh_slot_next = dst;
+        t_coh_slots[dst] = t_coh_slots[0];
+    }
+    t_coh_slots[0].ctx = ctx;
+    t_coh_slots[0].slot = slot;
+}
+
 void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 {
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
@@ -341,27 +379,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     v243a_mirror(line);   /* v243A: before the reservation becomes observable, like the bitmap bit (no-op while off) */
 
     if (!ctx) return;
-    int slot = -1;
-    int cached = 0;
-    if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
-        int s = t_coh_slots[0].slot;
-        if (s >= 0 && s < SPU_COH_MAX_CTX && __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx) {
-            slot = s; cached = 1;
-        }
-    }
-    if (slot < 0) {
-        for (int k = 1; k < 16; k++) {
-            int s = t_coh_slots[k].slot;
-            if (t_coh_slots[k].ctx == ctx && s >= 0 && s < SPU_COH_MAX_CTX &&
-                __atomic_load_n(&s_coh_ctxs[s], __ATOMIC_ACQUIRE) == ctx) {
-                /* Promote to MRU slot 0 */
-                CohTlsEnt tmp = t_coh_slots[0];
-                t_coh_slots[0] = t_coh_slots[k];
-                t_coh_slots[k] = tmp;
-                slot = s; cached = 1; break;
-            }
-        }
-    }
+    int slot = coh_find_slot_tls(ctx);
+    int cached = (slot >= 0);
     if (slot < 0) for (int i = 0; i < SPU_COH_MAX_CTX; i++) {
         spu_context* cur = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
         if (cur == ctx) { slot = i; break; }
@@ -382,10 +401,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
         const uint32_t lv = line + 1u;
         if (__atomic_load_n(&s_coh_rline[slot].v, __ATOMIC_RELAXED) != lv)
             __atomic_store_n(&s_coh_rline[slot].v, lv, __ATOMIC_RELEASE);
-        if (!cached) {
-            unsigned c = t_coh_slot_next++ & 15u;
-            t_coh_slots[c].ctx = ctx; t_coh_slots[c].slot = slot;
-        }
+        if (!cached)
+            coh_cache_slot_mru(ctx, slot);
         /* Record this slot in the line's own stripe mask (already locked by the caller).
          * No cross-stripe cache-line bounce and no LOCK OR. */
         {
@@ -409,30 +426,15 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
 void spu_coh_release(spu_context* ctx)
 {
     if (!ctx) return;
-    int s = -1;
-    if (__builtin_expect(t_coh_slots[0].ctx == ctx, 1)) {
-        int c0 = t_coh_slots[0].slot;
-        if (c0 >= 0 && c0 < SPU_COH_MAX_CTX &&
-            __atomic_load_n(&s_coh_ctxs[c0], __ATOMIC_ACQUIRE) == ctx)
-            s = c0;
-    }
-    if (s < 0) {
-        for (int k = 1; k < 16; k++) {
-            int ck = t_coh_slots[k].slot;
-            if (t_coh_slots[k].ctx == ctx && ck >= 0 && ck < SPU_COH_MAX_CTX &&
-                __atomic_load_n(&s_coh_ctxs[ck], __ATOMIC_ACQUIRE) == ctx) {
-                CohTlsEnt tmp = t_coh_slots[0];
-                t_coh_slots[0] = t_coh_slots[k];
-                t_coh_slots[k] = tmp;
-                s = ck;
-                break;
-            }
-        }
-    }
+    int s = coh_find_slot_tls(ctx);
     if (s < 0) {
         /* Rare fallback (release on a different host thread than registration). */
         for (int i = 0, hi = __atomic_load_n(&s_coh_hi, __ATOMIC_RELAXED); i < hi; i++)
-            if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == ctx) { s = i; break; }
+            if (__atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE) == ctx) {
+                s = i;
+                coh_cache_slot_mru(ctx, s);
+                break;
+            }
     }
     /* Clear only this slot's private 64B line; notify_write on the stripe lazily
      * clears the stripe bit under its own lock. Zero LOCK ops, zero lock contention
@@ -514,26 +516,29 @@ static inline __attribute__((always_inline)) void coh_notify_write_impl(uint32_t
     const unsigned lmask = g_ll_cfg.mask;
     for (int w = 0; w < SPU_COH_MASK_WORDS; w++) {
         uint64_t bits = rmask[w];
+        if (!bits) continue;
+        uint64_t clr = 0u;
         while (bits) {
             int b = __builtin_ctzll(bits), i = w * 64 + b;
             bits &= bits - 1;
+            const uint64_t bit = 1ull << b;
             if (filt) {
                 uint32_t rl = __atomic_load_n(&s_coh_rline[i].v, __ATOMIC_ACQUIRE);
                 if (rl != lv) {
                     /* Released (0) or moved to a different stripe: drop stale bit under stripe lock. */
                     if (rl == 0u || ((rl - 1u) & lmask) != s)
-                        rmask[w] &= ~(1ull << b);
+                        clr |= bit;
                     continue;
                 }
             }
             spu_context* c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
-            if (!c) { rmask[w] &= ~(1ull << b); continue; }
+            if (!c) { clr |= bit; continue; }
             if (self && (const void*)c == self) continue;
             if (!c->resv_valid) continue;
             if ((c->resv_ea & ~127u) == line) {
                 __atomic_fetch_or(&c->event_status, SPU_EVENT_LR, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
-                rmask[w] &= ~(1ull << b);
+                clr |= bit;
                 if (log_why) {
                     static int s_w = -1;
                     if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
@@ -549,6 +554,7 @@ static inline __attribute__((always_inline)) void coh_notify_write_impl(uint32_t
                 spu_ch_wake(c);
             }
         }
+        if (clr) rmask[w] &= ~clr;
     }
 }
 

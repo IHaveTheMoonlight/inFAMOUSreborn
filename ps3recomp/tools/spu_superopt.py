@@ -128,8 +128,11 @@ ORI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ori\(r(\d+),\s*0(?:x0+)?\);\s*
 XORI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_xori\(r(\d+),\s*0(?:x0+)?\);\s*$')
 AI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ai\(r(\d+),\s*0(?:x0+)?\);\s*$')
 ANDIM1_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_andi\(r(\d+),\s*(?:-1|0x[Ff]{8})\);\s*$')
+ANDI0_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_andi\(r(\d+),\s*0(?:x0+)?\);\s*$')
+ORIM1_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_ori\(r(\d+),\s*(?:-1|0x[Ff]{8})\);\s*$')
+SHL_ROT_IMM_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_(shli|roti|rotmi|rotmai)\(r(\d+),\s*(-?(?:0x[0-9A-Fa-f]+|\d+))\);\s*$')
 COPY_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*r(\d+);\s*$')
-BIN_ALG_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_(or|and|xor|sf|andc|eqv|ceq)\(r(\d+),\s*r(\d+)\);\s*$')
+BIN_ALG_LOCAL_RE = re.compile(r'^\s*r(\d+)\s*=\s*spu_(or|and|xor|a|sf|andc|orc|nand|nor|eqv|ceq)\(r(\d+),\s*r(\d+)\);\s*$')
 SHUFB_SAME_LOCAL_RE = re.compile(r'\bspu_shufb\((r\d+),\s*\1,\s*r(\d+)\)')
 SHUFB_ANY_LOCAL_RE = re.compile(r'\bspu_shufb\((r\d+),\s*(r\d+),\s*(r\d+)\)')
 ASSIGN_LOCAL_RE = re.compile(r'\br(\d+)\s*=(?!=)')
@@ -334,6 +337,31 @@ def optimize_shufb_lines(lines, stats):
                 out.append(ln)
                 continue
 
+        # Fast pre-filter (Wave 40A): skip spu_* regex cascade on plain copy/non-spu lines
+        if 'spu_' not in ln:
+            m = COPY_LOCAL_RE.match(ln) if '=' in ln else None
+            if m:
+                dst, src = int(m.group(1)), int(m.group(2))
+                if dst == src:
+                    stats['peephole_noop'] += 1
+                    continue
+                if src in consts:
+                    consts[dst] = consts[src]
+                else:
+                    consts.pop(dst, None)
+                if src in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append(ln)
+                continue
+            for dm in ASSIGN_LOCAL_RE.finditer(ln):
+                dreg = int(dm.group(1))
+                consts.pop(dreg, None)
+                finite.discard(dreg)
+            out.append(ln)
+            continue
+
         # Update tracked splat constants, algebraic peepholes, & finite-float set
         m = ILA_LOCAL_RE.match(ln)
         if m:
@@ -407,6 +435,59 @@ def optimize_shufb_lines(lines, stats):
                 finite.discard(dst)
             out.append(ln)
             continue
+        m = ANDI0_LOCAL_RE.match(ln)
+        if m:
+            dreg = int(m.group(1))
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            stats['peepholes'] += 1
+            consts[dreg] = 0
+            finite.add(dreg)
+            out.append('%sr%d = spu_il(0);' % (ind, dreg))
+            continue
+        m = ORIM1_LOCAL_RE.match(ln)
+        if m:
+            dreg = int(m.group(1))
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            stats['peepholes'] += 1
+            consts[dreg] = 0xFFFFFFFF
+            finite.discard(dreg)
+            out.append('%sr%d = spu_il(-1);' % (ind, dreg))
+            continue
+        m = SHL_ROT_IMM_LOCAL_RE.match(ln)
+        if m:
+            dst, op, src, imm = int(m.group(1)), m.group(2), int(m.group(3)), int(m.group(4), 0)
+            ind = ln[:len(ln) - len(ln.lstrip())]
+            if op == 'roti':
+                sh = imm & 31
+            elif op == 'shli':
+                sh = imm & 0x3F
+            else:
+                sh = (0 - imm) & 0x3F
+            if sh == 0:
+                stats['peepholes'] += 1
+                if dst == src:
+                    stats['peephole_noop'] += 1
+                    continue
+                if src in consts:
+                    consts[dst] = consts[src]
+                else:
+                    consts.pop(dst, None)
+                if src in finite:
+                    finite.add(dst)
+                else:
+                    finite.discard(dst)
+                out.append('%sr%d = r%d;' % (ind, dst, src))
+                continue
+            if op in ('shli', 'rotmi') and sh >= 32:
+                stats['peepholes'] += 1
+                consts[dst] = 0
+                finite.add(dst)
+                out.append('%sr%d = spu_il(0);' % (ind, dst))
+                continue
+            consts.pop(dst, None)
+            finite.discard(dst)
+            out.append(ln)
+            continue
         m = (ORI0_LOCAL_RE.match(ln) or XORI0_LOCAL_RE.match(ln)
              or AI0_LOCAL_RE.match(ln) or ANDIM1_LOCAL_RE.match(ln))
         if m:
@@ -471,7 +552,10 @@ def optimize_shufb_lines(lines, stats):
         m = SPLAT_W_LOCAL_RE.match(ln)
         if m:
             dst, src = int(m.group(1)), int(m.group(2))
-            consts.pop(dst, None)
+            if src in consts:
+                consts[dst] = consts[src]
+            else:
+                consts.pop(dst, None)
             if src in finite:
                 finite.add(dst)
             else:
@@ -543,7 +627,10 @@ def optimize_shufb_lines(lines, stats):
                     finite.add(dst)
                     out.append('%sr%d = spu_il(0);' % (ind, dst))
                     continue
-            consts.pop(dst, None)
+            if 'spu_rotqbyi(' in ln and (imm & 3) == 0 and src in consts:
+                consts[dst] = consts[src]
+            else:
+                consts.pop(dst, None)
             if (imm & 3) == 0 and src in finite:
                 finite.add(dst)
             else:
@@ -606,14 +693,36 @@ def optimize_shufb_lines(lines, stats):
                     folded_reg = a
                 elif ca == 0:
                     folded_reg = b
+            elif op == 'a':
+                if ca == 0 and cb == 0:
+                    folded_const = 0
+                elif cb == 0:
+                    folded_reg = a
+                elif ca == 0:
+                    folded_reg = b
             elif op == 'sf':
+                # SPU sf(a, b) computes b - a
                 if a == b:
                     folded_const = 0
+                elif ca == 0:
+                    folded_reg = b
             elif op == 'andc':
                 if a == b or ca == 0 or cb == 0xFFFFFFFF:
                     folded_const = 0
                 elif cb == 0:
                     folded_reg = a
+            elif op == 'orc':
+                # SPU orc(a, b) computes a | ~b
+                if a == b or cb == 0 or ca == 0xFFFFFFFF:
+                    folded_const = 0xFFFFFFFF
+                elif cb == 0xFFFFFFFF:
+                    folded_reg = a
+            elif op == 'nand':
+                if ca == 0 or cb == 0:
+                    folded_const = 0xFFFFFFFF
+            elif op == 'nor':
+                if ca == 0xFFFFFFFF or cb == 0xFFFFFFFF:
+                    folded_const = 0
             elif op in ('eqv', 'ceq'):
                 if a == b:
                     folded_const = 0xFFFFFFFF

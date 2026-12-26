@@ -221,11 +221,13 @@ static __attribute__((noinline)) void ll_acq_slow(LLStripe* st)
 {
     volatile long* l = &st->v;
     unsigned backoff = 1u;
+    const unsigned jitter = (unsigned)(((uintptr_t)&backoff >> 4) & 3u);
     for (;;) {
         while (__atomic_load_n(l, __ATOMIC_RELAXED) != 0)
             ll_cpu_pause();
         if (__atomic_exchange_n(l, 1, __ATOMIC_ACQUIRE) == 0) return;
-        for (unsigned p = 0; p < backoff; p++)
+        const unsigned wait = backoff + jitter;
+        for (unsigned p = 0; p < wait; p++)
             ll_cpu_pause();
         if (backoff < 16u) backoff <<= 1;
     }
@@ -321,7 +323,8 @@ unsigned char g_v243a_stflag[1u << 25];          /* one byte per 128-byte guest 
 static _Alignas(64) volatile int s_v243a_mirror = 0;   /* 1 = spu_coh_reserve mirrors reserved lines into bit0 */
 static inline void v243a_mirror(uint32_t line)
 {
-    if (__builtin_expect(__atomic_load_n(&s_v243a_mirror, __ATOMIC_ACQUIRE) != 0, 1) && !(g_v243a_stflag[line] & 1u))
+    if (__builtin_expect(__atomic_load_n(&s_v243a_mirror, __ATOMIC_ACQUIRE) != 0, 1) &&
+        !(__atomic_load_n(&g_v243a_stflag[line], __ATOMIC_RELAXED) & 1u))
         __atomic_fetch_or(&g_v243a_stflag[line], (unsigned char)1u, __ATOMIC_SEQ_CST);
 }
 
@@ -368,12 +371,14 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
     if (coh221_on()) {   /* v221A: no store when nothing changes */
         const unsigned char bit = (unsigned char)(1u << (line & 7));
-        if (!(*(volatile unsigned char*)&s_coh_bitmap[line >> 3] & bit))
+        if (!(__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_ACQUIRE) & bit))
             __atomic_fetch_or(&s_coh_bitmap[line >> 3], bit, __ATOMIC_SEQ_CST);
-        if (!s_coh_armed) s_coh_armed = 1;
+        if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED))
+            __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELEASE);
     } else {
-        s_coh_bitmap[line >> 3] |= (unsigned char)(1u << (line & 7));
-        s_coh_armed = 1;
+        __atomic_fetch_or(&s_coh_bitmap[line >> 3], (unsigned char)(1u << (line & 7)), __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED))
+            __atomic_store_n(&s_coh_armed, 1, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* v243A: bitmap store before the mirror-flag load (Dekker) */
     }
     v243a_mirror(line);   /* v243A: before the reservation becomes observable, like the bitmap bit (no-op while off) */
@@ -499,9 +504,9 @@ void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
 
 int spu_coh_is_reserved(uint32_t addr)
 {
-    if (!s_coh_armed) return 0;
+    if (__builtin_expect(!__atomic_load_n(&s_coh_armed, __ATOMIC_RELAXED), 0)) return 0;
     uint32_t line = addr >> SPU_COH_LINE_SHIFT;
-    return (s_coh_bitmap[line >> 3] >> (line & 7)) & 1u;
+    return (__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1u;
 }
 
 static inline __attribute__((always_inline)) void coh_notify_write_impl(uint32_t ea, const void* self, int log_why)
@@ -534,7 +539,7 @@ static inline __attribute__((always_inline)) void coh_notify_write_impl(uint32_t
             spu_context* c = __atomic_load_n(&s_coh_ctxs[i], __ATOMIC_ACQUIRE);
             if (!c) { clr |= bit; continue; }
             if (self && (const void*)c == self) continue;
-            if (!c->resv_valid) continue;
+            if (!__atomic_load_n(&c->resv_valid, __ATOMIC_ACQUIRE)) continue;
             if ((c->resv_ea & ~127u) == line) {
                 __atomic_fetch_or(&c->event_status, SPU_EVENT_LR, __ATOMIC_SEQ_CST);
                 __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
@@ -549,7 +554,18 @@ static inline __attribute__((always_inline)) void coh_notify_write_impl(uint32_t
                                     n, line, c->image_id, (void*)c);
                     }
                 }
-                g_spu_lr_raise++;
+                {
+                    /* Batch global diagnostic counter per thread (flushing on first event
+                     * and every 64th) to avoid a LOCK XADD + cache-line bounce per LR event. */
+                    static SPU_THREAD_LOCAL unsigned long t_lr_pend = 0;
+                    static SPU_THREAD_LOCAL unsigned long t_lr_seen = 0;
+                    t_lr_pend++;
+                    if (__builtin_expect(!t_lr_seen || t_lr_pend >= 64ul, 0)) {
+                        t_lr_seen = 1ul;
+                        __atomic_fetch_add(&g_spu_lr_raise, t_lr_pend, __ATOMIC_RELAXED);
+                        t_lr_pend = 0ul;
+                    }
+                }
                 /* event_status store is SEQ_CST before waking the waiter. */
                 spu_ch_wake(c);
             }

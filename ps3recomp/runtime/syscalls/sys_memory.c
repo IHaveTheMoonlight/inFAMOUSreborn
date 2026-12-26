@@ -29,6 +29,88 @@ uint32_t g_sys_mem_bump_ptr = 0;
 
 static uint32_t s_total_allocated = 0;
 
+/* O(1) allocation lookup hash map + high-water mark + MRU slot cache.
+ * Protected by bump_lock() so free/get_page_attribute/allocate are TSan-clean. */
+#define MEM_HASH_SIZE 2048u
+#define MEM_HASH_MASK (MEM_HASH_SIZE - 1u)
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  define MEM_BSWAP32(x) _byteswap_ulong((unsigned long)(x))
+#else
+#  define MEM_BSWAP32(x) __builtin_bswap32((uint32_t)(x))
+#endif
+typedef struct mem_hash_entry {
+    uint32_t addr;
+    uint32_t slot_plus1;  /* 0 = empty, 0xFFFFFFFF = tombstone, else 1..MAX */
+} mem_hash_entry;
+static mem_hash_entry s_alloc_hash[MEM_HASH_SIZE];
+static int s_alloc_hwm = 0;
+static int s_alloc_hint = 0;
+static int s_last_alloc_slot = -1;
+
+static inline uint32_t mem_hash_addr(uint32_t addr)
+{
+    addr ^= addr >> 16;
+    addr *= 0x7feb352du;
+    addr ^= addr >> 15;
+    addr *= 0x846ca68bu;
+    addr ^= addr >> 16;
+    return addr & MEM_HASH_MASK;
+}
+
+static void mem_hash_insert(uint32_t addr, int slot)
+{
+    uint32_t h = mem_hash_addr(addr);
+    int first_tomb = -1;
+    for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
+        uint32_t s = (h + i) & MEM_HASH_MASK;
+        uint32_t cur = s_alloc_hash[s].slot_plus1;
+        if (cur == 0) {
+            uint32_t dst = (first_tomb >= 0) ? (uint32_t)first_tomb : s;
+            s_alloc_hash[dst].addr = addr;
+            s_alloc_hash[dst].slot_plus1 = (uint32_t)(slot + 1);
+            return;
+        }
+        if (cur == 0xFFFFFFFFu) {
+            if (first_tomb < 0) first_tomb = (int)s;
+        } else if (s_alloc_hash[s].addr == addr) {
+            s_alloc_hash[s].slot_plus1 = (uint32_t)(slot + 1);
+            return;
+        }
+    }
+    if (first_tomb >= 0) {
+        s_alloc_hash[first_tomb].addr = addr;
+        s_alloc_hash[first_tomb].slot_plus1 = (uint32_t)(slot + 1);
+    }
+}
+
+static int mem_hash_find(uint32_t addr)
+{
+    uint32_t h = mem_hash_addr(addr);
+    for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
+        uint32_t s = (h + i) & MEM_HASH_MASK;
+        uint32_t cur = s_alloc_hash[s].slot_plus1;
+        if (cur == 0) return -1;
+        if (cur != 0xFFFFFFFFu && s_alloc_hash[s].addr == addr)
+            return (int)(cur - 1);
+    }
+    return -1;
+}
+
+static void mem_hash_remove(uint32_t addr, int slot)
+{
+    uint32_t h = mem_hash_addr(addr);
+    for (uint32_t i = 0; i < MEM_HASH_SIZE; i++) {
+        uint32_t s = (h + i) & MEM_HASH_MASK;
+        uint32_t cur = s_alloc_hash[s].slot_plus1;
+        if (cur == 0) return;
+        if (cur == (uint32_t)(slot + 1) && s_alloc_hash[s].addr == addr) {
+            s_alloc_hash[s].slot_plus1 = 0xFFFFFFFFu;
+            return;
+        }
+    }
+}
+
 /* Guest threads are real host threads; serialize the bump allocator. */
 #ifdef _WIN32
 static SRWLOCK s_bump_lock = SRWLOCK_INIT;
@@ -41,14 +123,12 @@ static void bump_lock(void)   { pthread_mutex_lock(&s_bump_mtx); }
 static void bump_unlock(void) { pthread_mutex_unlock(&s_bump_mtx); }
 #endif
 
-static void write_be32(uint32_t addr, uint32_t val)
+static inline void write_be32(uint32_t addr, uint32_t val)
 {
-    uint32_t* p = (uint32_t*)vm_to_host(addr);
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ || defined(_WIN32)
-    val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-          ((val <<  8) & 0xFF0000) | ((val << 24) & 0xFF000000u);
+    val = MEM_BSWAP32(val);
 #endif
-    *p = val;
+    memcpy(vm_to_host(addr), &val, 4);
 }
 
 /* ---------------------------------------------------------------------------
@@ -95,15 +175,19 @@ int64_t sys_memory_allocate(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
-    /* Find a free allocation slot */
+    /* Find a free allocation slot starting from hint cursor */
     int slot = -1;
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
+    int start = s_alloc_hint;
+    for (int n = 0; n < SYS_MEMORY_ALLOC_MAX; n++) {
+        int i = (start + n) & (SYS_MEMORY_ALLOC_MAX - 1);
         if (!g_sys_mem_allocs[i].active) { slot = i; break; }
     }
     if (slot < 0) {
         bump_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
+    s_alloc_hint = (slot + 1) & (SYS_MEMORY_ALLOC_MAX - 1);
+    if (slot + 1 > s_alloc_hwm) s_alloc_hwm = slot + 1;
 
     uint32_t alloc_addr = g_sys_mem_bump_ptr;
     g_sys_mem_bump_ptr += size;
@@ -115,13 +199,20 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     a->size         = size;
     a->container_id = 0;
     a->page_size    = alignment;  /* 0x100000 (1M) or 0x10000 (64K) */
+    mem_hash_insert(alloc_addr, slot);
+    s_last_alloc_slot = slot;
 
     bump_unlock();
 
     /* Commit the pages (window is outside the pre-committed main region);
      * fresh commits are already zeroed by the OS */
     if (vm_commit(alloc_addr, size) != CELL_OK) {
+        bump_lock();
+        mem_hash_remove(alloc_addr, slot);
+        if (s_last_alloc_slot == slot) s_last_alloc_slot = -1;
+        s_total_allocated -= size;
         a->active = 0;
+        bump_unlock();
         return (int64_t)(int32_t)CELL_ENOMEM;
     }
 
@@ -143,13 +234,27 @@ int64_t sys_memory_free(ppu_context* ctx)
 {
     uint32_t addr = LV2_ARG_U32(ctx, 0);
 
+    bump_lock();
+    int slot = mem_hash_find(addr);
+    if (slot >= 0 && g_sys_mem_allocs[slot].active && g_sys_mem_allocs[slot].addr == addr) {
+        mem_hash_remove(addr, slot);
+        if (s_last_alloc_slot == slot) s_last_alloc_slot = -1;
+        s_total_allocated -= g_sys_mem_allocs[slot].size;
+        g_sys_mem_allocs[slot].active = 0;
+        bump_unlock();
+        return CELL_OK;
+    }
+    /* Fallback scan in case an allocation was inserted directly into g_sys_mem_allocs */
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
         if (g_sys_mem_allocs[i].active && g_sys_mem_allocs[i].addr == addr) {
+            if (s_last_alloc_slot == i) s_last_alloc_slot = -1;
             s_total_allocated -= g_sys_mem_allocs[i].size;
             g_sys_mem_allocs[i].active = 0;
+            bump_unlock();
             return CELL_OK;
         }
     }
+    bump_unlock();
 
     return (int64_t)(int32_t)CELL_EINVAL;
 }
@@ -165,8 +270,11 @@ int64_t sys_memory_get_user_memory_size(ppu_context* ctx)
 
     fprintf(stderr, "[sys_memory] get_user_memory_size()\n");
     if (out_addr != 0) {
+        bump_lock();
+        uint32_t used = s_total_allocated;
+        bump_unlock();
         uint32_t total = SYS_MEM_USER_TOTAL;
-        uint32_t avail = total - s_total_allocated;
+        uint32_t avail = total - used;
         write_be32(out_addr + 0, total);
         write_be32(out_addr + 4, avail);
     }
@@ -195,16 +303,44 @@ int64_t sys_memory_get_page_attribute(ppu_context* ctx)
     uint32_t addr     = LV2_ARG_U32(ctx, 0);
     uint32_t attr_out = LV2_ARG_PTR(ctx, 1);
 
-    /* Report the page size of the allocation containing addr. */
+    /* Report the page size of the allocation containing addr.
+     * Fast path: MRU slot cache -> O(1) hash at exact addr / 1MB base / 64KB base ->
+     * bounded scan up to s_alloc_hwm (falling back to full table only when empty). */
     uint32_t page_size = 0x10000;  /* default 64K */
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
-        if (g_sys_mem_allocs[i].active &&
-            addr >= g_sys_mem_allocs[i].addr &&
-            addr <  g_sys_mem_allocs[i].addr + g_sys_mem_allocs[i].size) {
-            page_size = g_sys_mem_allocs[i].page_size ? g_sys_mem_allocs[i].page_size : 0x10000;
-            break;
+    bump_lock();
+    int hit = 0;
+    if (s_last_alloc_slot >= 0) {
+        const sys_mem_alloc_info* m = &g_sys_mem_allocs[s_last_alloc_slot];
+        if (m->active && addr >= m->addr && addr < m->addr + m->size) {
+            page_size = m->page_size ? m->page_size : 0x10000;
+            hit = 1;
         }
     }
+    if (!hit) {
+        int s = mem_hash_find(addr);
+        if (s < 0) s = mem_hash_find(addr & ~0xFFFFFu);
+        if (s < 0) s = mem_hash_find(addr & ~0xFFFFu);
+        if (s >= 0) {
+            const sys_mem_alloc_info* m = &g_sys_mem_allocs[s];
+            if (m->active && addr >= m->addr && addr < m->addr + m->size) {
+                page_size = m->page_size ? m->page_size : 0x10000;
+                s_last_alloc_slot = s;
+                hit = 1;
+            }
+        }
+    }
+    if (!hit) {
+        int limit = (s_alloc_hwm > 0) ? s_alloc_hwm : SYS_MEMORY_ALLOC_MAX;
+        for (int i = 0; i < limit; i++) {
+            const sys_mem_alloc_info* m = &g_sys_mem_allocs[i];
+            if (m->active && addr >= m->addr && addr < m->addr + m->size) {
+                page_size = m->page_size ? m->page_size : 0x10000;
+                s_last_alloc_slot = i;
+                break;
+            }
+        }
+    }
+    bump_unlock();
 
     if (attr_out != 0) {
         write_be32(attr_out + 0x00, 0);          /* attribute    (hi) */
@@ -496,8 +632,12 @@ void sys_memory_init(lv2_syscall_table* tbl)
     memset(g_sys_mem_allocs,     0, sizeof(g_sys_mem_allocs));
     memset(g_sys_mem_containers, 0, sizeof(g_sys_mem_containers));
     memset(g_sys_mmapper_shared, 0, sizeof(g_sys_mmapper_shared));
+    memset(s_alloc_hash,         0, sizeof(s_alloc_hash));
     g_sys_mem_bump_ptr = 0;
     s_total_allocated  = 0;
+    s_alloc_hwm        = 0;
+    s_alloc_hint       = 0;
+    s_last_alloc_slot  = -1;
 
     lv2_syscall_register(tbl, SYS_MEMORY_ALLOCATE,             sys_memory_allocate);
     lv2_syscall_register(tbl, SYS_MEMORY_FREE,                 sys_memory_free);

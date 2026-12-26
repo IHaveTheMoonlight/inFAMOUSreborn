@@ -2,7 +2,7 @@
  * ps3recomp - cellSync2 HLE implementation
  *
  * Extended sync primitives using host OS primitives.
- * Windows: SRWLOCK, CONDITION_VARIABLE
+ * Windows: CRITICAL_SECTION, CONDITION_VARIABLE, Semaphore
  * Unix: pthread_mutex, pthread_cond, ps3_sem_t (runtime/platform/posix_sem.h)
  */
 
@@ -21,6 +21,68 @@
 #include <errno.h>
 #include <time.h>
 #endif
+
+#if defined(__clang__) || defined(__GNUC__)
+#  define SYNC2_LIKELY(x)    __builtin_expect(!!(x), 1)
+#  define SYNC2_UNLIKELY(x)  __builtin_expect(!!(x), 0)
+#  define SYNC2_LOAD_ACQ(p)  __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define SYNC2_LOAD_REL(p)  __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define SYNC2_STORE_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#else
+#  define SYNC2_LIKELY(x)    (x)
+#  define SYNC2_UNLIKELY(x)  (x)
+static inline u32 SYNC2_LOAD_ACQ(const volatile u32* p)
+{
+    u32 v = *p;
+#  ifdef _WIN32
+    MemoryBarrier();
+#  endif
+    return v;
+}
+static inline u32 SYNC2_LOAD_REL(const volatile u32* p) { return *p; }
+static inline void SYNC2_STORE_REL(volatile u32* p, u32 v)
+{
+#  ifdef _WIN32
+    InterlockedExchange((volatile LONG*)p, (LONG)v);
+#  else
+    *p = v;
+#  endif
+}
+#endif
+
+#ifndef _WIN32
+static inline struct timespec sync2_deadline_usec(clockid_t clk, u64 timeoutUsec)
+{
+    struct timespec ts;
+    clock_gettime(clk, &ts);
+    ts.tv_sec  += (time_t)(timeoutUsec / 1000000ull);
+    ts.tv_nsec += (long)((timeoutUsec % 1000000ull) * 1000ull);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    return ts;
+}
+
+static inline void sync2_cond_init(pthread_cond_t* cv)
+{
+#if defined(__linux__)
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(cv, &cattr);
+    pthread_condattr_destroy(&cattr);
+#else
+    pthread_cond_init(cv, NULL);
+#endif
+}
+
+#if defined(__linux__)
+#  define SYNC2_COND_CLOCK CLOCK_MONOTONIC
+#else
+#  define SYNC2_COND_CLOCK CLOCK_REALTIME
+#endif
+#endif /* !_WIN32 */
 
 /* ---------------------------------------------------------------------------
  * Internal layout overlaid on opaque buffers
@@ -66,6 +128,8 @@ typedef struct Sync2QueueInternal {
     u32 count;
     u32 depth;
     u32 elemSize;
+    u32 pushWaiters;  /* guarded by mtx/cs: skips wake when 0 */
+    u32 popWaiters;   /* guarded by mtx/cs: skips wake when 0 */
     u8* buffer;
 #ifdef _WIN32
     CRITICAL_SECTION cs;
@@ -109,18 +173,21 @@ s32 cellSync2MutexInit(CellSync2Mutex* mutex, const CellSync2MutexAttribute* att
     Sync2MutexInternal* m = (Sync2MutexInternal*)mutex;
     memset(m, 0, sizeof(Sync2MutexInternal));
     m->recursive = attr ? attr->recursive : 0;
-    m->initialized = 1;
 
 #ifdef _WIN32
     InitializeCriticalSection(&m->cs);
 #else
-    pthread_mutexattr_t mattr;
-    pthread_mutexattr_init(&mattr);
-    if (m->recursive)
+    if (m->recursive) {
+        pthread_mutexattr_t mattr;
+        pthread_mutexattr_init(&mattr);
         pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&m->mtx, &mattr);
-    pthread_mutexattr_destroy(&mattr);
+        pthread_mutex_init(&m->mtx, &mattr);
+        pthread_mutexattr_destroy(&mattr);
+    } else {
+        pthread_mutex_init(&m->mtx, NULL);
+    }
 #endif
+    SYNC2_STORE_REL(&m->initialized, 1u);
 
     return CELL_OK;
 }
@@ -129,9 +196,17 @@ s32 cellSync2MutexLock(CellSync2Mutex* mutex, u64 timeoutUsec)
 {
     if (!mutex) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2MutexInternal* m = (Sync2MutexInternal*)mutex;
-    if (!m->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&m->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
-    if (timeoutUsec == 0) {
+    if (timeoutUsec == (u64)-1) {
+        /* Infinite wait */
+#ifdef _WIN32
+        EnterCriticalSection(&m->cs);
+#else
+        pthread_mutex_lock(&m->mtx);
+#endif
+    } else if (timeoutUsec == 0) {
         /* Non-blocking: try once */
 #ifdef _WIN32
         if (!TryEnterCriticalSection(&m->cs))
@@ -140,16 +215,11 @@ s32 cellSync2MutexLock(CellSync2Mutex* mutex, u64 timeoutUsec)
         if (pthread_mutex_trylock(&m->mtx) != 0)
             return CELL_SYNC2_ERROR_BUSY;
 #endif
-    } else if (timeoutUsec == (u64)-1) {
-        /* Infinite wait */
-#ifdef _WIN32
-        EnterCriticalSection(&m->cs);
-#else
-        pthread_mutex_lock(&m->mtx);
-#endif
     } else {
-        /* Timed wait: spin with yield until timeout */
+        /* Fast trylock skips clock_gettime / GetTickCount64 when uncontended. */
 #ifdef _WIN32
+        if (SYNC2_LIKELY(TryEnterCriticalSection(&m->cs)))
+            return CELL_OK;
         ULONGLONG start = GetTickCount64();
         ULONGLONG deadline_ms = timeoutUsec / 1000;
         while (!TryEnterCriticalSection(&m->cs)) {
@@ -158,14 +228,9 @@ s32 cellSync2MutexLock(CellSync2Mutex* mutex, u64 timeoutUsec)
             SwitchToThread();
         }
 #else
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += (time_t)(timeoutUsec / 1000000);
-        ts.tv_nsec += (long)((timeoutUsec % 1000000) * 1000);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
+        if (SYNC2_LIKELY(pthread_mutex_trylock(&m->mtx) == 0))
+            return CELL_OK;
+        struct timespec ts = sync2_deadline_usec(CLOCK_REALTIME, timeoutUsec);
         if (pthread_mutex_timedlock(&m->mtx, &ts) != 0)
             return CELL_SYNC2_ERROR_BUSY;
 #endif
@@ -178,7 +243,8 @@ s32 cellSync2MutexTryLock(CellSync2Mutex* mutex)
 {
     if (!mutex) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2MutexInternal* m = (Sync2MutexInternal*)mutex;
-    if (!m->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&m->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&m->cs))
@@ -195,7 +261,8 @@ s32 cellSync2MutexUnlock(CellSync2Mutex* mutex)
 {
     if (!mutex) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2MutexInternal* m = (Sync2MutexInternal*)mutex;
-    if (!m->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&m->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
 #ifdef _WIN32
     LeaveCriticalSection(&m->cs);
@@ -228,13 +295,13 @@ s32 cellSync2CondInit(CellSync2Cond* cond, CellSync2Mutex* mutex,
     Sync2CondInternal* c = (Sync2CondInternal*)cond;
     memset(c, 0, sizeof(Sync2CondInternal));
     c->mutex = (Sync2MutexInternal*)mutex;
-    c->initialized = 1;
 
 #ifdef _WIN32
     InitializeConditionVariable(&c->cv);
 #else
-    pthread_cond_init(&c->cv, NULL);
+    sync2_cond_init(&c->cv);
 #endif
+    SYNC2_STORE_REL(&c->initialized, 1u);
 
     return CELL_OK;
 }
@@ -243,7 +310,8 @@ s32 cellSync2CondWait(CellSync2Cond* cond, u64 timeoutUsec)
 {
     if (!cond) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2CondInternal* c = (Sync2CondInternal*)cond;
-    if (!c->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&c->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
 #ifdef _WIN32
     DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
@@ -255,14 +323,7 @@ s32 cellSync2CondWait(CellSync2Cond* cond, u64 timeoutUsec)
     if (timeoutUsec == 0) {
         pthread_cond_wait(&c->cv, &c->mutex->mtx);
     } else {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec  += (time_t)(timeoutUsec / 1000000);
-        ts.tv_nsec += (long)((timeoutUsec % 1000000) * 1000);
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000L;
-        }
+        struct timespec ts = sync2_deadline_usec(SYNC2_COND_CLOCK, timeoutUsec);
         int rc = pthread_cond_timedwait(&c->cv, &c->mutex->mtx, &ts);
         if (rc == ETIMEDOUT)
             return CELL_SYNC2_ERROR_TIMEDOUT;
@@ -276,7 +337,8 @@ s32 cellSync2CondSignal(CellSync2Cond* cond)
 {
     if (!cond) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2CondInternal* c = (Sync2CondInternal*)cond;
-    if (!c->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&c->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
 #ifdef _WIN32
     WakeConditionVariable(&c->cv);
@@ -291,7 +353,8 @@ s32 cellSync2CondSignalAll(CellSync2Cond* cond)
 {
     if (!cond) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2CondInternal* c = (Sync2CondInternal*)cond;
-    if (!c->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&c->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
 #ifdef _WIN32
     WakeAllConditionVariable(&c->cv);
@@ -325,7 +388,6 @@ s32 cellSync2SemaphoreInit(CellSync2Semaphore* sem, s32 initialValue,
     memset(s, 0, sizeof(Sync2SemInternal));
     s->value = initialValue;
     s->maxValue = attr ? attr->maxValue : 0x7FFFFFFF;
-    s->initialized = 1;
 
 #ifdef _WIN32
     s->sem = CreateSemaphoreW(NULL, initialValue, s->maxValue, NULL);
@@ -334,6 +396,7 @@ s32 cellSync2SemaphoreInit(CellSync2Semaphore* sem, s32 initialValue,
     if (ps3_sem_init(&s->sem, (unsigned)initialValue) != 0)
         return CELL_SYNC2_ERROR_STAT;
 #endif
+    SYNC2_STORE_REL(&s->initialized, 1u);
 
     return CELL_OK;
 }
@@ -343,33 +406,36 @@ s32 cellSync2SemaphoreAcquire(CellSync2Semaphore* sem, u32 count,
 {
     if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2SemInternal* s = (Sync2SemInternal*)sem;
-    if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&s->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
-    for (u32 i = 0; i < count; i++) {
 #ifdef _WIN32
-        DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
+    DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
+    for (u32 i = 0; i < count; i++) {
         DWORD rc = WaitForSingleObject(s->sem, ms);
         if (rc == WAIT_TIMEOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
         if (rc != WAIT_OBJECT_0) return CELL_SYNC2_ERROR_STAT;
+    }
 #else
+    int have_dl = 0;
+    struct timespec ts = { 0, 0 };
+    for (u32 i = 0; i < count; i++) {
         if (timeoutUsec == 0) {
             ps3_sem_wait(&s->sem);
         } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec  += (time_t)(timeoutUsec / 1000000);
-            ts.tv_nsec += (long)((timeoutUsec % 1000000) * 1000);
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec++;
-                ts.tv_nsec -= 1000000000L;
+            if (ps3_sem_trywait(&s->sem) == 0)
+                continue;
+            if (!have_dl) {
+                ts = sync2_deadline_usec(CLOCK_REALTIME, timeoutUsec);
+                have_dl = 1;
             }
             if (ps3_sem_timedwait(&s->sem, &ts) != 0) {
                 if (errno == ETIMEDOUT) return CELL_SYNC2_ERROR_TIMEDOUT;
                 return CELL_SYNC2_ERROR_STAT;
             }
         }
-#endif
     }
+#endif
 
     return CELL_OK;
 }
@@ -378,7 +444,8 @@ s32 cellSync2SemaphoreTryAcquire(CellSync2Semaphore* sem, u32 count)
 {
     if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2SemInternal* s = (Sync2SemInternal*)sem;
-    if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&s->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
     for (u32 i = 0; i < count; i++) {
 #ifdef _WIN32
@@ -400,15 +467,16 @@ s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count)
 {
     if (!sem) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2SemInternal* s = (Sync2SemInternal*)sem;
-    if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&s->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
-    for (u32 i = 0; i < count; i++) {
 #ifdef _WIN32
-        ReleaseSemaphore(s->sem, 1, NULL);
+    if (count > 0)
+        ReleaseSemaphore(s->sem, (LONG)count, NULL);
 #else
+    for (u32 i = 0; i < count; i++)
         ps3_sem_post(&s->sem);
 #endif
-    }
 
     return CELL_OK;
 }
@@ -416,8 +484,9 @@ s32 cellSync2SemaphoreRelease(CellSync2Semaphore* sem, u32 count)
 s32 cellSync2SemaphoreGetValue(const CellSync2Semaphore* sem, s32* value)
 {
     if (!sem || !value) return CELL_SYNC2_ERROR_NULL_POINTER;
-    Sync2SemInternal* s = (Sync2SemInternal*)sem;
-    if (!s->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    const Sync2SemInternal* s = (const Sync2SemInternal*)sem;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&s->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
 #ifdef _WIN32
     /* Windows doesn't have a direct "get value" for semaphores.
@@ -425,7 +494,7 @@ s32 cellSync2SemaphoreGetValue(const CellSync2Semaphore* sem, s32* value)
     vm_write32((u32)(uintptr_t)value, (u32)s->value); /* approximate */
 #else
     int v;
-    ps3_sem_getvalue(&s->sem, &v);
+    ps3_sem_getvalue((ps3_sem_t*)&s->sem, &v);
     vm_write32((u32)(uintptr_t)value, (u32)v);
 #endif
 
@@ -435,6 +504,14 @@ s32 cellSync2SemaphoreGetValue(const CellSync2Semaphore* sem, s32* value)
 /* =========================================================================
  * Queue
  * =====================================================================*/
+
+static inline void sync2_copy_elem(void* dst, const void* src, u32 elemSize)
+{
+    if (SYNC2_LIKELY(elemSize == 16u))
+        memcpy(dst, src, 16u);
+    else
+        memcpy(dst, src, elemSize);
+}
 
 s32 cellSync2QueueAttributeInitialize(CellSync2QueueAttribute* attr)
 {
@@ -466,7 +543,6 @@ s32 cellSync2QueueInit(CellSync2Queue* queue, void* buffer,
     q->depth = depth;
     q->elemSize = elemSize;
     q->buffer = (u8*)buffer;
-    q->initialized = 1;
 
     memset(buffer, 0, (size_t)elemSize * depth);
 
@@ -476,9 +552,10 @@ s32 cellSync2QueueInit(CellSync2Queue* queue, void* buffer,
     InitializeConditionVariable(&q->notEmpty);
 #else
     pthread_mutex_init(&q->mtx, NULL);
-    pthread_cond_init(&q->notFull, NULL);
-    pthread_cond_init(&q->notEmpty, NULL);
+    sync2_cond_init(&q->notFull);
+    sync2_cond_init(&q->notEmpty);
 #endif
+    SYNC2_STORE_REL(&q->initialized, 1u);
 
     return CELL_OK;
 }
@@ -489,47 +566,63 @@ s32 cellSync2QueuePush(CellSync2Queue* queue, const void* data,
     data = GUEST_PTR(data, const void*);
     if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
-    if (!q->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+
+    const u32 depth    = q->depth;
+    const u32 elemSize = q->elemSize;
 
 #ifdef _WIN32
     EnterCriticalSection(&q->cs);
     DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
-    while (q->count >= q->depth) {
-        if (!SleepConditionVariableCS(&q->notFull, &q->cs, ms)) {
+    while (SYNC2_LOAD_REL(&q->count) >= depth) {
+        q->pushWaiters++;
+        BOOL ok = SleepConditionVariableCS(&q->notFull, &q->cs, ms);
+        q->pushWaiters--;
+        if (!ok) {
             LeaveCriticalSection(&q->cs);
             return CELL_SYNC2_ERROR_TIMEDOUT;
         }
     }
 
-    memcpy(q->buffer + (size_t)q->tail * q->elemSize, data, q->elemSize);
-    q->tail = (q->tail + 1) % q->depth;
-    q->count++;
+    u32 tail = q->tail;
+    sync2_copy_elem(q->buffer + (size_t)tail * elemSize, data, elemSize);
+    if (++tail >= depth) tail = 0u;
+    q->tail = tail;
+    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) + 1u);
 
-    WakeConditionVariable(&q->notEmpty);
+    if (q->popWaiters) WakeConditionVariable(&q->notEmpty);
     LeaveCriticalSection(&q->cs);
 #else
     pthread_mutex_lock(&q->mtx);
-    while (q->count >= q->depth) {
+    int have_dl = 0;
+    struct timespec ts = { 0, 0 };
+    while (SYNC2_LOAD_REL(&q->count) >= depth) {
+        q->pushWaiters++;
+        int rc;
         if (timeoutUsec == 0) {
-            pthread_cond_wait(&q->notFull, &q->mtx);
+            rc = pthread_cond_wait(&q->notFull, &q->mtx);
         } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec  += (time_t)(timeoutUsec / 1000000);
-            ts.tv_nsec += (long)((timeoutUsec % 1000000) * 1000);
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            if (pthread_cond_timedwait(&q->notFull, &q->mtx, &ts) == ETIMEDOUT) {
-                pthread_mutex_unlock(&q->mtx);
-                return CELL_SYNC2_ERROR_TIMEDOUT;
+            if (!have_dl) {
+                ts = sync2_deadline_usec(SYNC2_COND_CLOCK, timeoutUsec);
+                have_dl = 1;
             }
+            rc = pthread_cond_timedwait(&q->notFull, &q->mtx, &ts);
+        }
+        q->pushWaiters--;
+        if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&q->mtx);
+            return CELL_SYNC2_ERROR_TIMEDOUT;
         }
     }
 
-    memcpy(q->buffer + (size_t)q->tail * q->elemSize, data, q->elemSize);
-    q->tail = (q->tail + 1) % q->depth;
-    q->count++;
+    u32 tail = q->tail;
+    sync2_copy_elem(q->buffer + (size_t)tail * elemSize, data, elemSize);
+    if (++tail >= depth) tail = 0u;
+    q->tail = tail;
+    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) + 1u);
 
-    pthread_cond_signal(&q->notEmpty);
+    if (q->popWaiters) pthread_cond_signal(&q->notEmpty);
     pthread_mutex_unlock(&q->mtx);
 #endif
 
@@ -541,37 +634,47 @@ s32 cellSync2QueueTryPush(CellSync2Queue* queue, const void* data)
     data = GUEST_PTR(data, const void*);
     if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
-    if (!q->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+
+    const u32 depth    = q->depth;
+    const u32 elemSize = q->elemSize;
 
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&q->cs))
         return CELL_SYNC2_ERROR_BUSY;
 
-    if (q->count >= q->depth) {
+    u32 c = SYNC2_LOAD_REL(&q->count);
+    if (SYNC2_UNLIKELY(c >= depth)) {
         LeaveCriticalSection(&q->cs);
         return CELL_SYNC2_ERROR_OVERFLOW;
     }
 
-    memcpy(q->buffer + (size_t)q->tail * q->elemSize, data, q->elemSize);
-    q->tail = (q->tail + 1) % q->depth;
-    q->count++;
+    u32 tail = q->tail;
+    sync2_copy_elem(q->buffer + (size_t)tail * elemSize, data, elemSize);
+    if (++tail >= depth) tail = 0u;
+    q->tail = tail;
+    SYNC2_STORE_REL(&q->count, c + 1u);
 
-    WakeConditionVariable(&q->notEmpty);
+    if (q->popWaiters) WakeConditionVariable(&q->notEmpty);
     LeaveCriticalSection(&q->cs);
 #else
     if (pthread_mutex_trylock(&q->mtx) != 0)
         return CELL_SYNC2_ERROR_BUSY;
 
-    if (q->count >= q->depth) {
+    u32 c = SYNC2_LOAD_REL(&q->count);
+    if (SYNC2_UNLIKELY(c >= depth)) {
         pthread_mutex_unlock(&q->mtx);
         return CELL_SYNC2_ERROR_OVERFLOW;
     }
 
-    memcpy(q->buffer + (size_t)q->tail * q->elemSize, data, q->elemSize);
-    q->tail = (q->tail + 1) % q->depth;
-    q->count++;
+    u32 tail = q->tail;
+    sync2_copy_elem(q->buffer + (size_t)tail * elemSize, data, elemSize);
+    if (++tail >= depth) tail = 0u;
+    q->tail = tail;
+    SYNC2_STORE_REL(&q->count, c + 1u);
 
-    pthread_cond_signal(&q->notEmpty);
+    if (q->popWaiters) pthread_cond_signal(&q->notEmpty);
     pthread_mutex_unlock(&q->mtx);
 #endif
 
@@ -584,47 +687,63 @@ s32 cellSync2QueuePop(CellSync2Queue* queue, void* data,
     data = GUEST_PTR(data, void*);
     if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
-    if (!q->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+
+    const u32 depth    = q->depth;
+    const u32 elemSize = q->elemSize;
 
 #ifdef _WIN32
     EnterCriticalSection(&q->cs);
     DWORD ms = (timeoutUsec == 0) ? INFINITE : (DWORD)(timeoutUsec / 1000);
-    while (q->count == 0) {
-        if (!SleepConditionVariableCS(&q->notEmpty, &q->cs, ms)) {
+    while (SYNC2_LOAD_REL(&q->count) == 0u) {
+        q->popWaiters++;
+        BOOL ok = SleepConditionVariableCS(&q->notEmpty, &q->cs, ms);
+        q->popWaiters--;
+        if (!ok) {
             LeaveCriticalSection(&q->cs);
             return CELL_SYNC2_ERROR_TIMEDOUT;
         }
     }
 
-    memcpy(data, q->buffer + (size_t)q->head * q->elemSize, q->elemSize);
-    q->head = (q->head + 1) % q->depth;
-    q->count--;
+    u32 head = q->head;
+    sync2_copy_elem(data, q->buffer + (size_t)head * elemSize, elemSize);
+    if (++head >= depth) head = 0u;
+    q->head = head;
+    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) - 1u);
 
-    WakeConditionVariable(&q->notFull);
+    if (q->pushWaiters) WakeConditionVariable(&q->notFull);
     LeaveCriticalSection(&q->cs);
 #else
     pthread_mutex_lock(&q->mtx);
-    while (q->count == 0) {
+    int have_dl = 0;
+    struct timespec ts = { 0, 0 };
+    while (SYNC2_LOAD_REL(&q->count) == 0u) {
+        q->popWaiters++;
+        int rc;
         if (timeoutUsec == 0) {
-            pthread_cond_wait(&q->notEmpty, &q->mtx);
+            rc = pthread_cond_wait(&q->notEmpty, &q->mtx);
         } else {
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec  += (time_t)(timeoutUsec / 1000000);
-            ts.tv_nsec += (long)((timeoutUsec % 1000000) * 1000);
-            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            if (pthread_cond_timedwait(&q->notEmpty, &q->mtx, &ts) == ETIMEDOUT) {
-                pthread_mutex_unlock(&q->mtx);
-                return CELL_SYNC2_ERROR_TIMEDOUT;
+            if (!have_dl) {
+                ts = sync2_deadline_usec(SYNC2_COND_CLOCK, timeoutUsec);
+                have_dl = 1;
             }
+            rc = pthread_cond_timedwait(&q->notEmpty, &q->mtx, &ts);
+        }
+        q->popWaiters--;
+        if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&q->mtx);
+            return CELL_SYNC2_ERROR_TIMEDOUT;
         }
     }
 
-    memcpy(data, q->buffer + (size_t)q->head * q->elemSize, q->elemSize);
-    q->head = (q->head + 1) % q->depth;
-    q->count--;
+    u32 head = q->head;
+    sync2_copy_elem(data, q->buffer + (size_t)head * elemSize, elemSize);
+    if (++head >= depth) head = 0u;
+    q->head = head;
+    SYNC2_STORE_REL(&q->count, SYNC2_LOAD_REL(&q->count) - 1u);
 
-    pthread_cond_signal(&q->notFull);
+    if (q->pushWaiters) pthread_cond_signal(&q->notFull);
     pthread_mutex_unlock(&q->mtx);
 #endif
 
@@ -636,37 +755,47 @@ s32 cellSync2QueueTryPop(CellSync2Queue* queue, void* data)
     data = GUEST_PTR(data, void*);
     if (!queue || !data) return CELL_SYNC2_ERROR_NULL_POINTER;
     Sync2QueueInternal* q = (Sync2QueueInternal*)queue;
-    if (!q->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+
+    const u32 depth    = q->depth;
+    const u32 elemSize = q->elemSize;
 
 #ifdef _WIN32
     if (!TryEnterCriticalSection(&q->cs))
         return CELL_SYNC2_ERROR_BUSY;
 
-    if (q->count == 0) {
+    u32 c = SYNC2_LOAD_REL(&q->count);
+    if (SYNC2_UNLIKELY(c == 0u)) {
         LeaveCriticalSection(&q->cs);
         return CELL_SYNC2_ERROR_EMPTY;
     }
 
-    memcpy(data, q->buffer + (size_t)q->head * q->elemSize, q->elemSize);
-    q->head = (q->head + 1) % q->depth;
-    q->count--;
+    u32 head = q->head;
+    sync2_copy_elem(data, q->buffer + (size_t)head * elemSize, elemSize);
+    if (++head >= depth) head = 0u;
+    q->head = head;
+    SYNC2_STORE_REL(&q->count, c - 1u);
 
-    WakeConditionVariable(&q->notFull);
+    if (q->pushWaiters) WakeConditionVariable(&q->notFull);
     LeaveCriticalSection(&q->cs);
 #else
     if (pthread_mutex_trylock(&q->mtx) != 0)
         return CELL_SYNC2_ERROR_BUSY;
 
-    if (q->count == 0) {
+    u32 c = SYNC2_LOAD_REL(&q->count);
+    if (SYNC2_UNLIKELY(c == 0u)) {
         pthread_mutex_unlock(&q->mtx);
         return CELL_SYNC2_ERROR_EMPTY;
     }
 
-    memcpy(data, q->buffer + (size_t)q->head * q->elemSize, q->elemSize);
-    q->head = (q->head + 1) % q->depth;
-    q->count--;
+    u32 head = q->head;
+    sync2_copy_elem(data, q->buffer + (size_t)head * elemSize, elemSize);
+    if (++head >= depth) head = 0u;
+    q->head = head;
+    SYNC2_STORE_REL(&q->count, c - 1u);
 
-    pthread_cond_signal(&q->notFull);
+    if (q->pushWaiters) pthread_cond_signal(&q->notFull);
     pthread_mutex_unlock(&q->mtx);
 #endif
 
@@ -677,8 +806,9 @@ s32 cellSync2QueueSize(const CellSync2Queue* queue, u32* size)
 {
     if (!queue || !size) return CELL_SYNC2_ERROR_NULL_POINTER;
     const Sync2QueueInternal* q = (const Sync2QueueInternal*)queue;
-    if (!q->initialized) return CELL_SYNC2_ERROR_NOT_INITIALIZED;
+    if (SYNC2_UNLIKELY(!SYNC2_LOAD_ACQ(&q->initialized)))
+        return CELL_SYNC2_ERROR_NOT_INITIALIZED;
 
-    vm_write32((u32)(uintptr_t)size, q->count);
+    vm_write32((u32)(uintptr_t)size, SYNC2_LOAD_ACQ(&q->count));
     return CELL_OK;
 }

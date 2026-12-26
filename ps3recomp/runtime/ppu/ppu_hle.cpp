@@ -51,12 +51,12 @@ static int            g_hle_inited = 0;
 #define HLE_HT_SHIFT (32u - HLE_HT_BITS)   /* 19: top bits of Knuth multiplicative hash */
 struct alignas(32) HleFastEntry {
     uint32_t    nid;
-    uint32_t    kind;   /* 0 = empty, 1 = generic, 2 = ctx, 3 = force slow path */
+    uint32_t    kind;   /* 0 = empty, 1 = generic, 2 = ctx leaf, 3 = ctx full, 4 = force slow path */
     void*       fn;
     const char* name;
 };
 static_assert(sizeof(HleFastEntry) == 32, "HleFastEntry must stay 32 bytes to avoid line splits");
-struct HleFastTable {
+struct alignas(64) HleFastTable {
     HleFastEntry entries[HLE_HT_CAP];
 };
 static HleFastTable s_hle_ht_buf[2];
@@ -66,6 +66,7 @@ alignas(64) static int           s_hle_fast_mode  = 0;   /* 1 = fast table, 2 = 
 static int                       s_fz_off         = 0;
 static int                       s_nospill        = 0;
 static int                       s_inflight_on    = 1;
+static int                       s_ab_active      = 0;   /* 1 iff PS3_AB=1 (avoids reading g_abx line when off) */
 static HleFastTable*             s_hle_ht_cur     = nullptr;
 
 /* Cold init / diag / trace state on a separate cache line. */
@@ -106,7 +107,7 @@ extern "C" uint32_t ps3_hle_count(void) { return g_hle_inited ? g_hle_nids.count
  * Registered separately and dispatched before the generic table. */
 typedef void (*hle_ctx_fn)(ppu_context*);
 #define HLE_CTX_CAP 256
-static struct { uint32_t nid; hle_ctx_fn fn; const char* name; } g_ctx[HLE_CTX_CAP];
+static struct { uint32_t nid; hle_ctx_fn fn; const char* name; uint8_t leaf; } g_ctx[HLE_CTX_CAP];
 static uint32_t g_ctx_count = 0;
 /* v98b FREEZE watchdog: nid -> registered ctx-handler name (watchdog thread only, not hot). */
 extern "C" const char* ps3_hle_ctx_name(uint32_t nid)
@@ -114,15 +115,30 @@ extern "C" const char* ps3_hle_ctx_name(uint32_t nid)
 extern "C" void ps3_fz_enter(ppu_context* ctx, uint32_t kind, uint32_t num, void* save);
 extern "C" void ps3_fz_exit(ppu_context* ctx, const void* save);
 
-extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn fn)
+static void hle_register_ctx_internal(uint32_t nid, const char* name, hle_ctx_fn fn, uint8_t leaf)
 {
     if (g_ctx_count < HLE_CTX_CAP) {
-        g_ctx[g_ctx_count].nid = nid; g_ctx[g_ctx_count].fn = fn;
+        g_ctx[g_ctx_count].nid  = nid;
+        g_ctx[g_ctx_count].fn   = fn;
         g_ctx[g_ctx_count].name = name ? name : "?";   /* named in the milestone log */
+        g_ctx[g_ctx_count].leaf = leaf;
         g_ctx_count++;
         __atomic_store_n(&s_hle_ht_dirty, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&s_hle_fast_mode, 0, __ATOMIC_RELEASE);
     }
+}
+
+extern "C" void ps3_hle_register_ctx(uint32_t nid, const char* name, hle_ctx_fn fn)
+{
+    hle_register_ctx_internal(nid, name, fn, 0u);
+}
+
+/* Leaf ctx handler: guaranteed not to re-enter guest code, modify ctx->gpr[2],
+ * or clobber the caller's [sp+0x28] TOC slot, allowing the fast path to omit
+ * the redundant post-call TOC reload and second guest store. */
+extern "C" void ps3_hle_register_ctx_leaf(uint32_t nid, const char* name, hle_ctx_fn fn)
+{
+    hle_register_ctx_internal(nid, name, fn, 1u);
 }
 
 /* Is this NID implemented here? Lets a host boot harness that owns its own
@@ -448,14 +464,14 @@ HLE_NOINLINE static void hle_fast_rebuild(void)
                                 (void*)g_ctx[i].fn == (void*)hle_sys_lwmutex_unlock_fast);
         }
         if (hle_is_special_nid(nid, gcm_done)) continue;
-        const uint32_t kind = g_ctx[i].fn ? 2u : 3u;
+        const uint32_t kind = !g_ctx[i].fn ? 4u : (g_ctx[i].leaf ? 2u : 3u);
         hle_ht_insert(next, nid, kind, (void*)g_ctx[i].fn, g_ctx[i].name);
     }
     for (uint32_t i = 0; i < nid_n; i++) {
         const uint32_t nid = g_hle_nids.entries[i].nid;
         if (hle_is_special_nid(nid, gcm_done)) continue;
         void* fn = g_hle_nids.entries[i].handler;
-        const uint32_t kind = fn ? 1u : 3u;
+        const uint32_t kind = fn ? 1u : 4u;
         hle_ht_insert(next, nid, kind, fn, g_hle_nids.entries[i].name);
     }
 
@@ -485,6 +501,7 @@ HLE_NOINLINE static void hle_cfg_init(void)
         e = getenv("YDKJ_TUNERFIX");        s_tunerfix     = e ? 1 : 0;
         e = getenv("PS3_EXIT_CHAIN");       s_exit_chain   = e ? 1 : 0;
         e = getenv("INFAMOUS_HANGDUMP");    s_hangdump_on  = e ? 1 : 0;
+        e = getenv("PS3_AB");               s_ab_active    = (e && *e == '1') ? 1 : 0;
         s_inflight_on = (!s_fz_off || s_hangdump_on) ? 1 : 0;
         e = getenv("HLE_BT_EVERY");         s_bt_every     = e ? atoi(e) : 0;
         e = getenv("PS3_HLE_TRACE");        s_trace        = e ? atoi(e) : 0;
@@ -507,15 +524,15 @@ HLE_NOINLINE static void hle_cfg_init(void)
 #define HLE_RA_CACHE_CAP   (1u << HLE_RA_CACHE_BITS)   /* 4096 (32 KB) */
 #define HLE_RA_CACHE_SHIFT (32u - HLE_RA_CACHE_BITS)   /* 20 */
 static inline int hle_cache_on(void) { return s_cache_on; }
-alignas(64) static uint64_t s_hle_ra_cache[HLE_RA_CACHE_CAP];
+alignas(64) static uint64_t s_hle_ra_cache[HLE_RA_CACHE_CAP];   /* guest_addr:32 | host_ra_lo32:32 */
 static inline uint32_t hle_resolve_host_cached_fast(void* ra)
 {
     const uint32_t k = (uint32_t)(uintptr_t)ra;
     const uint32_t h = (k * 2654435761u) >> HLE_RA_CACHE_SHIFT;
     const uint64_t e = __atomic_load_n(&s_hle_ra_cache[h], __ATOMIC_RELAXED);
-    if (__builtin_expect((uint32_t)(e >> 32) == k, 1)) return (uint32_t)e;
+    if (__builtin_expect((uint32_t)e == k, 1)) return (uint32_t)(e >> 32);
     const uint32_t g = ppu_prof_resolve_host(ra);
-    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)k << 32) | g, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)g << 32) | k, __ATOMIC_RELAXED);
     return g;
 }
 static uint32_t hle_resolve_host_cached(void* ra)
@@ -524,9 +541,9 @@ static uint32_t hle_resolve_host_cached(void* ra)
     const uint32_t k = (uint32_t)(uintptr_t)ra;
     const uint32_t h = (k * 2654435761u) >> HLE_RA_CACHE_SHIFT;
     const uint64_t e = __atomic_load_n(&s_hle_ra_cache[h], __ATOMIC_RELAXED);
-    if (e && (uint32_t)(e >> 32) == k) return (uint32_t)e;
+    if (e && (uint32_t)e == k) return (uint32_t)(e >> 32);
     const uint32_t g = ppu_prof_resolve_host(ra);
-    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)k << 32) | g, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_hle_ra_cache[h], ((uint64_t)g << 32) | k, __ATOMIC_RELAXED);
     return g;
 }
 static uint32_t hle_ctx_first(uint32_t nid)   /* start index for the g_ctx scan */
@@ -1186,17 +1203,69 @@ HLE_NOINLINE static void ps3_hle_call_slow(uint32_t nid, ppu_context* ctx, void*
     ps3_hle_call_impl_ra(nid, ctx, caller_ra);
 }
 
+/* Out-of-line freeze-watchdog wrappers keep uint64_t fz_sv[6] (and stack canary /
+ * 48-byte frame overhead) out of ps3_hle_call when FREEZE_DUMP=0. */
+HLE_NOINLINE static void ps3_hle_call_lwm_fz(uint32_t nid, ppu_context* ctx, void* ra)
+{
+    uint64_t fz_sv[6];
+    ps3_fz_enter(ctx, 2, nid, fz_sv);
+    hle_gcm_pump_if_pending();
+    ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(ra));
+    if (!s_nospill) hle_vm_write64_fast(ctx->gpr[1] + 0x28, ctx->gpr[2]);
+    const unsigned t = (unsigned)ctx->thread_id;
+    const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
+    if (nid == 0x1573DC3Fu) {
+        if (rec_inflight) g_hle_inflight[t] = "sys_lwmutex_lock";
+        hle_sys_lwmutex_lock_fast(ctx);
+    } else {
+        if (rec_inflight) g_hle_inflight[t] = "sys_lwmutex_unlock";
+        hle_sys_lwmutex_unlock_fast(ctx);
+    }
+    if (rec_inflight) g_hle_inflight[t] = nullptr;
+    ps3_fz_exit(ctx, fz_sv);
+}
+
+HLE_NOINLINE static void ps3_hle_call_ent_fz(uint32_t nid, ppu_context* ctx, void* ra,
+                                             uint32_t kind, void* fn_ptr, const char* name)
+{
+    uint64_t fz_sv[6];
+    ps3_fz_enter(ctx, 2, nid, fz_sv);
+    hle_gcm_pump_if_pending();
+    ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(ra));
+    const uint64_t toc = ctx->gpr[2];
+    const uint64_t sp  = ctx->gpr[1];
+    const int spill = !s_nospill;
+    if (spill) hle_vm_write64_fast(sp + 0x28, toc);
+    const unsigned t = (unsigned)ctx->thread_id;
+    const int rec_inflight = s_inflight_on && (t < PS3_HLE_INFLIGHT_MAX);
+    if (rec_inflight) g_hle_inflight[t] = name;
+    if (__builtin_expect(kind == 1u, 1)) {
+        hle_generic fn = (hle_generic)fn_ptr;
+        ctx->gpr[3] = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
+                         ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
+    } else {
+        ((hle_ctx_fn)fn_ptr)(ctx);
+        if (__builtin_expect(kind == 3u, 0)) {
+            ctx->gpr[2] = toc;
+            if (spill) hle_vm_write64_fast(sp + 0x28, toc);
+        }
+    }
+    if (rec_inflight) g_hle_inflight[t] = nullptr;
+    ps3_fz_exit(ctx, fz_sv);
+}
+
 extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
 {
     const int fm = __atomic_load_n(&s_hle_fast_mode, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(fm == 0 || (g_abx & 0x100) != 0 || !ctx, 0)) {
+    if (__builtin_expect(fm == 0 || (s_ab_active && (g_abx & 0x100) != 0) || !ctx, 0)) {
         ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
         return;
     }
     if (__builtin_expect(fm == 2 && (nid == 0x1573DC3Fu || nid == 0x1BC200F4u), 1)) {
-        uint64_t fz_sv[6];
-        const int fz_on = !s_fz_off;
-        if (__builtin_expect(fz_on, 0)) ps3_fz_enter(ctx, 2, nid, fz_sv);
+        if (__builtin_expect(!s_fz_off, 0)) {
+            ps3_hle_call_lwm_fz(nid, ctx, __builtin_return_address(0));
+            return;
+        }
         hle_gcm_pump_if_pending();
         ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(__builtin_return_address(0)));
         if (!s_nospill) hle_vm_write64_fast(ctx->gpr[1] + 0x28, ctx->gpr[2]);
@@ -1210,7 +1279,6 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
             hle_sys_lwmutex_unlock_fast(ctx);
         }
         if (rec_inflight) g_hle_inflight[t] = nullptr;
-        if (__builtin_expect(fz_on, 0)) ps3_fz_exit(ctx, fz_sv);
         return;
     }
     const HleFastTable* tab = __atomic_load_n(&s_hle_ht_cur, __ATOMIC_RELAXED);
@@ -1226,15 +1294,16 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
         h = (h + 1u) & HLE_HT_MASK;
     }
     const uint32_t kind = e->kind;
-    if (__builtin_expect((kind - 1u) > 1u, 0)) {   /* empty (nid==0) or force-slow (kind==3) */
+    if (__builtin_expect((kind - 1u) > 2u, 0)) {   /* empty (0) or force-slow (4) */
         ps3_hle_call_slow(nid, ctx, __builtin_return_address(0));
         return;
     }
     void* const fn_ptr = e->fn;
     const char* const name = e->name;
-    uint64_t fz_sv[6];
-    const int fz_on = !s_fz_off;
-    if (__builtin_expect(fz_on, 0)) ps3_fz_enter(ctx, 2, nid, fz_sv);
+    if (__builtin_expect(!s_fz_off, 0)) {
+        ps3_hle_call_ent_fz(nid, ctx, __builtin_return_address(0), kind, fn_ptr, name);
+        return;
+    }
     hle_gcm_pump_if_pending();
     ppu_prof_stamp(ctx, hle_resolve_host_cached_fast(__builtin_return_address(0)));
     const uint64_t toc = ctx->gpr[2];
@@ -1250,9 +1319,10 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
                          ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
     } else {
         ((hle_ctx_fn)fn_ptr)(ctx);
-        ctx->gpr[2] = toc;
-        if (spill) hle_vm_write64_fast(sp + 0x28, toc);
+        if (__builtin_expect(kind == 3u, 0)) {
+            ctx->gpr[2] = toc;
+            if (spill) hle_vm_write64_fast(sp + 0x28, toc);
+        }
     }
     if (rec_inflight) g_hle_inflight[t] = nullptr;
-    if (__builtin_expect(fz_on, 0)) ps3_fz_exit(ctx, fz_sv);
 }

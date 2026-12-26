@@ -325,9 +325,9 @@ s32 _sys_snprintf(char* buf, u32 size, const char* fmt, ...)
 
 s32 _sys_strlen(const char* str)
 {
-    char* s = (char*)yz_g2h(str);
-    if (!s) return 0;
-    return (s32)strlen(s);
+    u32 ea = (u32)(uintptr_t)str;
+    if (__builtin_expect(!ea, 0)) return 0;
+    return (s32)strlen((const char*)(vm_base + ea));
 }
 
 s32 _sys_strncpy(char* dst, const char* src, u32 size)
@@ -390,10 +390,34 @@ extern void dep_note_span(uint32_t, const uint8_t*, const uint8_t*, uint32_t, ui
 extern volatile int s_coh_armed;
 extern unsigned char s_coh_bitmap[];
 
+extern unsigned char g_rsx_watch_pg[];
+extern void rsx_watch_on_write(uint32_t, uint32_t);
+
+#ifdef _MSC_VER
+#define HLE_SYS_NOINLINE    __declspec(noinline)
+#define HLE_SYS_FORCEINLINE __forceinline
+#else
+#define HLE_SYS_NOINLINE    __attribute__((noinline))
+#define HLE_SYS_FORCEINLINE __attribute__((always_inline)) inline
+#endif
+
+static int s_hle_dep_on = -1;
+static inline int hle_dep_trace_on(void)
+{
+    int v = __atomic_load_n(&s_hle_dep_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        v = dep_trace_on();
+        __atomic_store_n(&s_hle_dep_on, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
 static inline int hle_span_any_reserved(uint32_t ea, uint32_t size)
 {
     if (__builtin_expect(!s_coh_armed, 0)) return 0;
-    uint32_t l0 = ea >> 7, l1 = (ea + size - 1u) >> 7;
+    uint32_t l0 = ea >> 7;
+    uint64_t end_ea = (uint64_t)ea + size - 1u;
+    uint32_t l1 = (end_ea < 0x100000000ULL) ? (uint32_t)(end_ea >> 7) : ((1u << 25) - 1u);
     uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
     if (__builtin_expect(b0 == b1, 1)) {
         uint8_t byte = s_coh_bitmap[b0];
@@ -402,53 +426,199 @@ static inline int hle_span_any_reserved(uint32_t ea, uint32_t size)
         return (byte & mask) != 0;
     }
     if (s_coh_bitmap[b0] & (0xFFu << (l0 & 7u))) return 1;
-    for (uint32_t b = b0 + 1u; b < b1; b++) {
+    uint32_t b = b0 + 1u;
+    while (b + 8u <= b1) {
+        uint64_t w;
+        memcpy(&w, s_coh_bitmap + b, 8);
+        if (w) return 1;
+        b += 8u;
+    }
+    for (; b < b1; b++) {
         if (s_coh_bitmap[b]) return 1;
     }
     if (s_coh_bitmap[b1] & ((1u << ((l1 & 7u) + 1u)) - 1u)) return 1;
     return 0;
 }
 
-static void hle_guest_write(void* d, const void* srcbuf, int fill, u32 size)
+/* Strictly post-store RSX page-watch hook with Dekker StoreLoad fence. */
+static inline void hle_rsx_watch_span(uint32_t ea, uint32_t size)
 {
-    if (__builtin_expect(!size, 0)) return;
-    uint32_t ea = (uint32_t)((uint8_t*)d - vm_base);
-    int any = hle_span_any_reserved(ea, size);
-    if (__builtin_expect(size <= 4096u && dep_trace_on(), 0)) {
-        if (srcbuf) dep_note_span(ea, (const uint8_t*)d, (const uint8_t*)srcbuf, size, 6, 0, size);
-        else { uint8_t tmp[4096]; memset(tmp, fill, size); dep_note_span(ea, (const uint8_t*)d, tmp, size, 6, 0, size); }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    const u32 p0 = ea >> 12;
+    const u32 p1_raw = (u32)(((u64)ea + size - 1u) >> 12);
+    if (__builtin_expect(p0 == p1_raw, 1)) {
+        if (__builtin_expect(g_rsx_watch_pg[p0] == 1u, 0))
+            rsx_watch_on_write(ea, size);
+        return;
     }
-    if (__builtin_expect(any, 0)) {
+    const u32 p_lim = (1u << 20);
+    if (p0 >= p_lim) return;
+    const u32 p_hi = (p1_raw < p_lim) ? p1_raw : (p_lim - 1u);
+    u32 pg = p0;
+    while (pg + 8u <= p_hi + 1u) {
+        uint64_t w;
+        memcpy(&w, g_rsx_watch_pg + pg, 8);
+        const uint64_t x = w ^ 0x0101010101010101ULL;
+        if (__builtin_expect(((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0ULL, 0)) {
+            rsx_watch_on_write(ea, size);
+            return;
+        }
+        pg += 8u;
+    }
+    for (; pg <= p_hi; pg++) {
+        if (__builtin_expect(g_rsx_watch_pg[pg] == 1u, 0)) {
+            rsx_watch_on_write(ea, size);
+            return;
+        }
+    }
+}
+
+/* Overlap-safe inline copy for small sizes (all loads complete before any store). */
+static HLE_SYS_FORCEINLINE void hle_copy_bytes_small(u8* d, const u8* s, u32 size)
+{
+    if (size <= 8u) {
+        if (size == 8u) {
+            uint64_t v; memcpy(&v, s, 8); memcpy(d, &v, 8);
+        } else if (size >= 4u) {
+            uint32_t v0, v1;
+            memcpy(&v0, s, 4); memcpy(&v1, s + size - 4u, 4);
+            memcpy(d, &v0, 4); memcpy(d + size - 4u, &v1, 4);
+        } else if (size >= 2u) {
+            uint16_t v0; u8 v2 = s[size - 1u];
+            memcpy(&v0, s, 2);
+            memcpy(d, &v0, 2); d[size - 1u] = v2;
+        } else {
+            *d = *s;
+        }
+        return;
+    }
+    if (size <= 16u) {
+        uint64_t v0, v1;
+        memcpy(&v0, s, 8); memcpy(&v1, s + size - 8u, 8);
+        memcpy(d, &v0, 8); memcpy(d + size - 8u, &v1, 8);
+        return;
+    }
+    uint64_t v0, v1, v2, v3;
+    memcpy(&v0, s, 8);           memcpy(&v1, s + 8u, 8);
+    memcpy(&v2, s + size - 16u, 8); memcpy(&v3, s + size - 8u, 8);
+    memcpy(d, &v0, 8);           memcpy(d + 8u, &v1, 8);
+    memcpy(d + size - 16u, &v2, 8); memcpy(d + size - 8u, &v3, 8);
+}
+
+static HLE_SYS_FORCEINLINE void hle_fill_bytes_small(u8* d, int fill, u32 size)
+{
+    const u8 b = (u8)fill;
+    if (size <= 8u) {
+        if (size == 8u) {
+            const uint64_t v = (uint64_t)b * 0x0101010101010101ULL;
+            memcpy(d, &v, 8);
+        } else if (size >= 4u) {
+            const uint32_t v = (uint32_t)b * 0x01010101u;
+            memcpy(d, &v, 4); memcpy(d + size - 4u, &v, 4);
+        } else if (size >= 2u) {
+            const uint16_t v = (uint16_t)b * 0x0101u;
+            memcpy(d, &v, 2); d[size - 1u] = b;
+        } else {
+            *d = b;
+        }
+        return;
+    }
+    const uint64_t v = (uint64_t)b * 0x0101010101010101ULL;
+    if (size <= 16u) {
+        memcpy(d, &v, 8); memcpy(d + size - 8u, &v, 8);
+        return;
+    }
+    memcpy(d, &v, 8); memcpy(d + 8u, &v, 8);
+    memcpy(d + size - 16u, &v, 8); memcpy(d + size - 8u, &v, 8);
+}
+
+static HLE_SYS_FORCEINLINE void hle_copy_raw(u8* d, const u8* s, u32 ea_d, u32 ea_s, u32 size)
+{
+    if (size <= 32u) {
+        hle_copy_bytes_small(d, s, size);
+        return;
+    }
+    const u64 diff = (ea_d > ea_s) ? (u64)(ea_d - ea_s) : (u64)(ea_s - ea_d);
+    if (__builtin_expect(diff >= (u64)size, 1))
+        memcpy(d, s, size);
+    else
+        memmove(d, s, size);
+}
+
+/* Cold path out-of-line so hot memcpy/memmove/memset never allocate the 4 KB dep_trace
+ * scratch buffer (eliminates __chkstk probe on Windows). */
+HLE_SYS_NOINLINE static void hle_guest_write_slow(u8* d, const u8* srcbuf, int fill,
+                                                  u32 ea, u32 ea_s, u32 size,
+                                                  int do_dep, int any)
+{
+    if (do_dep) {
+        if (srcbuf) dep_note_span(ea, d, srcbuf, size, 6, 0, size);
+        else { uint8_t tmp[4096]; memset(tmp, fill, size); dep_note_span(ea, d, tmp, size, 6, 0, size); }
+    }
+    if (any) {
         spu_lockline_lock();
-        if (srcbuf) memmove(d, srcbuf, size); else memset(d, fill, size);
-        uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
-        for (uint32_t a = a0; ; a += 128u) { if (spu_coh_is_reserved(a)) spu_coh_notify_write(a); if (a == a1) break; }
+        if (srcbuf) hle_copy_raw(d, srcbuf, ea, ea_s, size);
+        else if (size <= 32u) hle_fill_bytes_small(d, fill, size);
+        else memset(d, fill, size);
+        uint32_t a0 = ea & ~127u;
+        uint64_t end_ea = (uint64_t)ea + size - 1u;
+        uint32_t a1 = (end_ea < 0x100000000ULL) ? ((uint32_t)end_ea & ~127u) : 0xFFFFFF80u;
+        for (uint32_t a = a0; ; a += 128u) {
+            if (spu_coh_is_reserved(a)) spu_coh_notify_write(a);
+            if (a == a1) break;
+        }
         spu_lockline_unlock();
     } else {
-        if (srcbuf) memmove(d, srcbuf, size); else memset(d, fill, size);
+        if (srcbuf) hle_copy_raw(d, srcbuf, ea, ea_s, size);
+        else if (size <= 32u) hle_fill_bytes_small(d, fill, size);
+        else memset(d, fill, size);
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    { extern unsigned char g_rsx_watch_pg[]; extern void rsx_watch_on_write(uint32_t, uint32_t);
-      const u32 p0 = ea >> 12, p1 = (u32)(((u64)ea + size - 1u) >> 12);
-      if (__builtin_expect(p0 == p1, 1)) {
-          if (__builtin_expect(g_rsx_watch_pg[p0] == 1u, 0)) rsx_watch_on_write(ea, size);
-      } else {
-          for (u32 pg = p0; pg <= p1 && pg < (1u << 20); pg++)
-              if (__builtin_expect(g_rsx_watch_pg[pg] == 1u, 0)) { rsx_watch_on_write(ea, size); break; }
-      } }
+    hle_rsx_watch_span(ea, size);
+}
+
+static inline void hle_guest_copy(void* dst, const void* src, u32 size)
+{
+    const u32 ea_d = (u32)(uintptr_t)dst;
+    const u32 ea_s = (u32)(uintptr_t)src;
+    if (__builtin_expect(!ea_d || !ea_s || !size || ea_d == ea_s, 0)) return;
+    u8* const d = vm_base + ea_d;
+    const u8* const s = vm_base + ea_s;
+    const int any = hle_span_any_reserved(ea_d, size);
+    const int do_dep = (size <= 4096u && hle_dep_trace_on());
+    if (__builtin_expect(any || do_dep, 0)) {
+        hle_guest_write_slow(d, s, 0, ea_d, ea_s, size, do_dep, any);
+        return;
+    }
+    hle_copy_raw(d, s, ea_d, ea_s, size);
+    hle_rsx_watch_span(ea_d, size);
 }
 
 void* _sys_memset(void* dst, s32 val, u32 size)
 {
-    void* d = yz_g2h(dst);
-    if (d) hle_guest_write(d, NULL, val, size);
+    const u32 ea = (u32)(uintptr_t)dst;
+    if (__builtin_expect(!ea || !size, 0)) return dst;
+    u8* const d = vm_base + ea;
+    const int any = hle_span_any_reserved(ea, size);
+    const int do_dep = (size <= 4096u && hle_dep_trace_on());
+    if (__builtin_expect(any || do_dep, 0)) {
+        hle_guest_write_slow(d, NULL, val, ea, 0, size, do_dep, any);
+        return dst;
+    }
+    if (size <= 32u) hle_fill_bytes_small(d, val, size);
+    else memset(d, val, size);
+    hle_rsx_watch_span(ea, size);
     return dst;
 }
 
 void* _sys_memcpy(void* dst, const void* src, u32 size)
 {
-    void* d = yz_g2h(dst); const void* s = yz_g2h(src);
-    if (d && s) hle_guest_write(d, s, 0, size);
+    hle_guest_copy(dst, src, size);
+    return dst;
+}
+
+void* _sys_memmove(void* dst, const void* src, u32 size)
+{
+    hle_guest_copy(dst, src, size);
     return dst;
 }
 

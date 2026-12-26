@@ -92,6 +92,7 @@ pub fn HleModule.register_var(mut m: HleModule, name: str, handler_id: u32) -> u
 }
 
 /// Borrow a function export by NID.
+@inline
 pub fn HleModule.find_func(m: HleModule, nid: u32) -> Option<view HleExportEntry> {
     if m.func_by_nid.get_view(nid) is .Some(idx_v) {
         let idx = idx_v
@@ -101,6 +102,7 @@ pub fn HleModule.find_func(m: HleModule, nid: u32) -> Option<view HleExportEntry
 }
 
 /// Borrow a variable export by NID.
+@inline
 pub fn HleModule.find_var(m: HleModule, nid: u32) -> Option<view HleExportEntry> {
     if m.var_by_nid.get_view(nid) is .Some(idx_v) {
         let idx = idx_v
@@ -376,6 +378,7 @@ pub fn HleModuleRegistry.unknown_nid_count(reg: HleModuleRegistry) -> u64 {
 }
 
 /// Hit count for a specific unresolved NID (0 if never seen).
+@inline
 pub fn HleModuleRegistry.unknown_nid_hits(reg: HleModuleRegistry, nid: u32) -> u64 {
     if reg.unknown_index.get_view(nid) is .Some(idx_v) {
         let idx = idx_v
@@ -410,7 +413,7 @@ pub fn HleModuleRegistry.format_unknown_nids_report(reg: HleModuleRegistry) -> s
         }
         b.push_str("\n")
     }
-    (try b.to_str()).ok() ?? ""
+    std.bytes.Bytes.into_str(move b) ?? ""
 }
 
 /// Emit a 16-byte big-endian PPU import trampoline stub for `nid` into guest VM memory
@@ -486,6 +489,7 @@ pub fn decode_import_stub(vm: ps3_vm.GuestVm, stub_addr: u32) -> Option<u32> {
 }
 
 /// Lookup a previously bound import stub record by guest address.
+@inline
 pub fn HleModuleRegistry.lookup_stub(reg: HleModuleRegistry, stub_addr: u32) -> Option<view StubBinding> {
     reg.stubs.get_view(stub_addr)
 }
@@ -502,12 +506,16 @@ priv struct GenItem {
 
 priv fn sort_gen_items(mut items: Vec<GenItem>) {
     let n = items.len()
-    for i in 1u64..n {
-        let j = i
-        while j > 0u64 && items[j - 1u64].nid > items[j].nid {
-            items.swap(j - 1u64, j)
-            j = j - 1u64
+    let gap = n >> 1u64
+    while gap > 0u64 {
+        for i in gap..n {
+            let j = i
+            while j >= gap && items[j - gap].nid > items[j].nid {
+                items.swap(j - gap, j)
+                j = j - gap
+            }
         }
+        gap = gap >> 1u64
     }
 }
 
@@ -643,5 +651,5 @@ priv fn emit_blood_dispatch_source(target_ns: str, fn_name: str, items: [GenItem
         b.push_str("    }\n")
     }
     b.push_str("}\n")
-    (try b.to_str()).ok() ?? ""
+    std.bytes.Bytes.into_str(move b) ?? ""
 }

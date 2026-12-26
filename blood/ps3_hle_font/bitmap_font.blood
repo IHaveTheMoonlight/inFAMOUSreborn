@@ -126,6 +126,7 @@ pub fn bitmap_glyph_rows(code: u32) -> [u8; 16] {
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn bitmap_sample(rows: [u8; 16], x: i32, y: i32) -> f32 {
     if x < 0i32 || x >= 8i32 || y < 0i32 || y >= 16i32 {
@@ -138,6 +139,7 @@ pub fn bitmap_sample(rows: [u8; 16], x: i32, y: i32) -> f32 {
 
 /// Bilinear/supersampled 8-bit anti-aliased rasterization of the built-in 8x16 glyph
 /// scaled to (out_w, out_h) with optional synthetic bold weight and italic slant.
+@overflow(wrap)
 pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slant: f32) -> Vec<u8> {
     let w = if out_w < 1i32 { 1i32 } else { out_w }
     let h = if out_h < 1i32 { 1i32 } else { out_h }
@@ -146,30 +148,81 @@ pub fn bitmap_render_scaled(code: u32, out_w: i32, out_h: i32, weight: f32, slan
     let inv_w = 8.0f32 / w.to_f32()
     let inv_h = 16.0f32 / h.to_f32()
     let bold_expand = if weight > 0.0f32 { std.f32.min(weight * 0.4f32, 0.8f32) } else { 0.0f32 }
+    let bold_on = bold_expand > 0.0f32
+    let inv16 = 255.0f32 / 16.0f32
+    let no_slant = slant == 0.0f32
 
     // 4x4 subpixel sampling per output pixel for clean anti-aliased scaling
     for py in 0i32..h {
+        let base_y = py.to_f32()
+        let iy0 = ((base_y + 0.125f32) * inv_h).to_i32()
+        let iy1 = ((base_y + 0.375f32) * inv_h).to_i32()
+        let iy2 = ((base_y + 0.625f32) * inv_h).to_i32()
+        let iy3 = ((base_y + 0.875f32) * inv_h).to_i32()
+        let iys: [i32; 4] = [iy0, iy1, iy2, iy3]
+        let rbytes: [u8; 4] = [
+            if iy0 >= 0i32 && iy0 < 16i32 { rows[iy0.to_u64()] } else { 0u8 },
+            if iy1 >= 0i32 && iy1 < 16i32 { rows[iy1.to_u64()] } else { 0u8 },
+            if iy2 >= 0i32 && iy2 < 16i32 { rows[iy2.to_u64()] } else { 0u8 },
+            if iy3 >= 0i32 && iy3 < 16i32 { rows[iy3.to_u64()] } else { 0u8 },
+        ]
+        if !bold_on && no_slant && (rbytes[0] | rbytes[1] | rbytes[2] | rbytes[3]) == 0u8 {
+            for _px in 0i32..w {
+                buf.push(0u8)
+            }
+            continue
+        }
+        let sh0 = slant * (12.0f32 - (base_y + 0.125f32) * inv_h) * 0.5f32
+        let sh1 = slant * (12.0f32 - (base_y + 0.375f32) * inv_h) * 0.5f32
+        let sh2 = slant * (12.0f32 - (base_y + 0.625f32) * inv_h) * 0.5f32
+        let sh3 = slant * (12.0f32 - (base_y + 0.875f32) * inv_h) * 0.5f32
+        let shears: [f32; 4] = [sh0, sh1, sh2, sh3]
+
         for px in 0i32..w {
+            let base_x = px.to_f32()
             let acc: f32 = 0.0f32
-            for sy in 0i32..4i32 {
-                let fy = (py.to_f32() + (sy.to_f32() + 0.5f32) * 0.25f32) * inv_h
-                let shear = slant * (12.0f32 - fy) * 0.5f32
-                for sx in 0i32..4i32 {
-                    let fx = (px.to_f32() + (sx.to_f32() + 0.5f32) * 0.25f32) * inv_w - shear
-                    let ix = std.f32.floor(fx).to_i32()
-                    let iy = std.f32.floor(fy).to_i32()
-                    let hit = bitmap_sample(rows, ix, iy)
-                    if hit == 0.0f32 && bold_expand > 0.0f32 {
-                        let lx = std.f32.floor(fx - bold_expand).to_i32()
-                        let rx = std.f32.floor(fx + bold_expand).to_i32()
-                        if bitmap_sample(rows, lx, iy) > 0.0f32 || bitmap_sample(rows, rx, iy) > 0.0f32 {
-                            hit = 0.85f32
-                        }
+            if !bold_on && no_slant {
+                let ix0 = ((base_x + 0.125f32) * inv_w).to_i32()
+                let ix1 = ((base_x + 0.375f32) * inv_w).to_i32()
+                let ix2 = ((base_x + 0.625f32) * inv_w).to_i32()
+                let ix3 = ((base_x + 0.875f32) * inv_w).to_i32()
+                let m0 = if ix0 >= 0i32 && ix0 < 8i32 { 1u8 << (7i32 - ix0).to_u8() } else { 0u8 }
+                let m1 = if ix1 >= 0i32 && ix1 < 8i32 { 1u8 << (7i32 - ix1).to_u8() } else { 0u8 }
+                let m2 = if ix2 >= 0i32 && ix2 < 8i32 { 1u8 << (7i32 - ix2).to_u8() } else { 0u8 }
+                let m3 = if ix3 >= 0i32 && ix3 < 8i32 { 1u8 << (7i32 - ix3).to_u8() } else { 0u8 }
+                let hits: u32 = 0u32
+                for sy in 0u64..4u64 {
+                    let rb = rbytes[sy]
+                    if rb != 0u8 {
+                        if (rb & m0) != 0u8 { hits = hits + 1u32 }
+                        if (rb & m1) != 0u8 { hits = hits + 1u32 }
+                        if (rb & m2) != 0u8 { hits = hits + 1u32 }
+                        if (rb & m3) != 0u8 { hits = hits + 1u32 }
                     }
-                    acc = acc + hit
+                }
+                acc = hits.to_f32()
+            } else {
+                for sy in 0u64..4u64 {
+                    let rb = rbytes[sy]
+                    if rb == 0u8 { continue }
+                    let iy = iys[sy]
+                    let shear = shears[sy]
+                    for sx in 0i32..4i32 {
+                        let fx = (base_x + (sx.to_f32() + 0.5f32) * 0.25f32) * inv_w - shear
+                        let ix = std.f32.floor(fx).to_i32()
+                        let hit = if ix >= 0i32 && ix < 8i32 && ((rb >> (7i32 - ix).to_u8()) & 1u8) != 0u8 { 1.0f32 } else { 0.0f32 }
+                        if hit == 0.0f32 && bold_on {
+                            let lx = std.f32.floor(fx - bold_expand).to_i32()
+                            let rx = std.f32.floor(fx + bold_expand).to_i32()
+                            if bitmap_sample(rows, lx, iy) > 0.0f32 || bitmap_sample(rows, rx, iy) > 0.0f32 {
+                                hit = 0.85f32
+                            }
+                        }
+                        acc = acc + hit
+                    }
                 }
             }
-            let alpha = std.f32.round(std.f32.clamp(acc * (255.0f32 / 16.0f32), 0.0f32, 255.0f32)).to_i32()
+            let alpha = std.f32.round(std.f32.clamp(acc * inv16, 0.0f32, 255.0f32)).to_i32()
             buf.push(alpha.to_u8())
         }
     }
@@ -204,6 +257,7 @@ pub fn bitmap_glyph_bounds(code: u32) -> (i32, i32, i32, i32) {
 }
 
 /// Decode one UTF-8 codepoint from a string slice starting at byte offset `pos`.
+@inline
 @overflow(wrap)
 pub fn utf8_next_codepoint(s: [u8], pos: u64) -> (u32, u64) {
     let n = s.len()

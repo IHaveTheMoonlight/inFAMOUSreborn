@@ -14,6 +14,7 @@ pub const MS_PER_SEC: u64 = 1_000u64
 
 // Exact wide-integer scaling: mul_div_u64(x, num, den) = floor(x * num / den)
 // without intermediate u64 overflow.
+@inline
 pub fn mul_div_u64(x: u64, num: u64, den: u64) -> u64 {
     if den == 0u64 { return 0u64 }
     let w = std.u64.mul_wide(x, num)
@@ -27,26 +28,32 @@ pub fn mul_div_u64(x: u64, num: u64, den: u64) -> u64 {
     }
 }
 
+@inline
 pub fn ticks_from_ns(ns: u64) -> u64 {
     mul_div_u64(ns, PS3_TIMEBASE_HZ, NS_PER_SEC)
 }
 
+@inline
 pub fn ns_from_ticks(ticks: u64) -> u64 {
     mul_div_u64(ticks, NS_PER_SEC, PS3_TIMEBASE_HZ)
 }
 
+@inline
 pub fn ticks_from_us(us: u64) -> u64 {
     mul_div_u64(us, PS3_TIMEBASE_HZ, US_PER_SEC)
 }
 
+@inline
 pub fn us_from_ticks(ticks: u64) -> u64 {
     mul_div_u64(ticks, US_PER_SEC, PS3_TIMEBASE_HZ)
 }
 
+@inline
 pub fn ticks_from_ms(ms: u64) -> u64 {
     mul_div_u64(ms, PS3_TIMEBASE_HZ, MS_PER_SEC)
 }
 
+@inline
 pub fn ms_from_ticks(ticks: u64) -> u64 {
     mul_div_u64(ticks, MS_PER_SEC, PS3_TIMEBASE_HZ)
 }
@@ -96,6 +103,7 @@ pub struct FramePacer {
     pub dropped_frames: u64
 }
 
+@inline
 pub fn frame_interval_ns(target_fps: u32) -> u64 {
     if target_fps == 0u32 { return 0u64 }
     NS_PER_SEC / target_fps.to_u64()

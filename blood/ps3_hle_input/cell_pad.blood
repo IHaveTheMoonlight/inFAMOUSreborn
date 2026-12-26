@@ -351,6 +351,8 @@ pub fn pad_axis_from_float(v: f32) -> u8 {
     if r < 0i32 { 0u8 } else if r > 255i32 { 255u8 } else { r.to_u8() }
 }
 
+@inline
+@overflow(wrap)
 pub fn xinput_stick_to_u8(raw: i16, deadzone: i16) -> u8 {
     let r = raw.to_i32()
     let dz = deadzone.to_i32()
@@ -367,6 +369,8 @@ pub fn xinput_stick_to_u8(raw: i16, deadzone: i16) -> u8 {
 }
 
 // Reflect about 128 (256 - x), NOT 255 - x: avoids aliasing center 128 -> 127.
+@inline
+@overflow(wrap)
 pub fn xinput_stick_y_to_u8(raw: i16, deadzone: i16) -> u8 {
     let u = xinput_stick_to_u8(raw, deadzone).to_i32()
     let reflected = 256i32 - u
@@ -374,31 +378,36 @@ pub fn xinput_stick_y_to_u8(raw: i16, deadzone: i16) -> u8 {
 }
 
 // Radial deadzone rescaling from pad_sdl3.c so full deflection remains reachable.
+@inline
+@overflow(wrap)
 pub fn sdl_radial_stick_to_u8(x: i16, y: i16, deadzone: f32) -> (u8, u8) {
-    let fx = x.to_f32() / 32767.0f32
-    let fy = y.to_f32() / 32767.0f32
-    let m = std.f32.sqrt(fx * fx + fy * fy)
-    let ox_f = 0.0f32
-    let oy_f = 0.0f32
-    if m > deadzone && deadzone < 1.0f32 {
-        let k0 = (m - deadzone) / (1.0f32 - deadzone) / m
-        let k = if k0 * m > 1.0f32 { 1.0f32 / m } else { k0 }
-        ox_f = fx * k
-        oy_f = fy * k
+    let inv_max = 1.0f32 / 32767.0f32
+    let fx = x.to_f32() * inv_max
+    let fy = y.to_f32() * inv_max
+    let m2 = fx * fx + fy * fy
+    let dz = if deadzone > 0.0f32 { deadzone } else { 0.0f32 }
+    if deadzone >= 1.0f32 || m2 <= dz * dz {
+        return (128u8, 128u8)
     }
-    let ox_i = 128i32 + std.f32.round_ties_even(ox_f * 127.0f32).to_i32()
-    let oy_i = 128i32 + std.f32.round_ties_even(oy_f * 127.0f32).to_i32()
+    let m = std.f32.sqrt(m2)
+    let k0 = (m - deadzone) / (m * (1.0f32 - deadzone))
+    let k = if k0 * m > 1.0f32 { 1.0f32 / m } else { k0 }
+    let ox_i = 128i32 + std.f32.round_ties_even(fx * k * 127.0f32).to_i32()
+    let oy_i = 128i32 + std.f32.round_ties_even(fy * k * 127.0f32).to_i32()
     let ox = if ox_i < 0i32 { 0u8 } else if ox_i > 255i32 { 255u8 } else { ox_i.to_u8() }
     let oy = if oy_i < 0i32 { 0u8 } else if oy_i > 255i32 { 255u8 } else { oy_i.to_u8() }
     (ox, oy)
 }
 
+@inline
+@overflow(wrap)
 pub fn sdl_trigger_to_u8(raw: i16) -> u8 {
     if raw <= 0i16 { return 0u8 }
     let v = (raw.to_i32() * 255i32 + 16383i32) / 32767i32
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
 
+@inline
 @overflow(wrap)
 pub fn rumble_motor_to_u16(motor: u8) -> u16 {
     motor.to_u16() * 257u16

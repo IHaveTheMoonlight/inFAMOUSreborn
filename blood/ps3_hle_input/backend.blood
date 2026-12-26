@@ -135,6 +135,7 @@ pub fn InputBackend.headless() -> InputBackend {
 }
 
 // v221B: empty XInput slot reprobe throttling (default 1000 ms).
+@inline
 pub fn InputBackend.should_probe_xinput_slot(be: InputBackend, slot: u32, now_ms: u64) -> bool {
     if slot >= 4u32 { return false }
     if be.xinput_reprobe_ms == 0u64 { return true }
@@ -142,6 +143,7 @@ pub fn InputBackend.should_probe_xinput_slot(be: InputBackend, slot: u32, now_ms
     next == 0u64 || now_ms >= next
 }
 
+@inline
 pub fn InputBackend.record_xinput_probe(mut be: InputBackend, slot: u32, connected: bool, now_ms: u64) {
     if slot >= 4u32 { return }
     if connected {

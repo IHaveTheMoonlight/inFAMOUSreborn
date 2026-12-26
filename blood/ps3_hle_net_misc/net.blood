@@ -1509,7 +1509,7 @@ pub fn http_unescape_uri_bytes(src: str) -> Vec<u8> {
 pub fn http_form_url_encode(key: str, value: str) -> str {
     let k: [u8] = key
     let v: [u8] = value
-    let b = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.with_capacity(k.len() + v.len() + 16u64)
     b.push_str(http_escape_uri_bytes(k))
     b.push_byte(61u8) // '='
     b.push_str(http_escape_uri_bytes(v))

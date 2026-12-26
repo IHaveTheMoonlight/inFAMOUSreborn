@@ -110,11 +110,10 @@ pub fn LogFilter.parse(spec: str) -> LogFilter {
 }
 
 pub fn LogFilter.level_for(f: LogFilter, module: str) -> LogLevel {
-    let target = std.text.ascii_lower_str(module)
     let matched: Option<LogLevel> = .None
     for i in 0u64..f.rules.len() {
         let r = f.rules[i]
-        if r.module == target {
+        if std.text.eq_ignore_ascii_case(r.module, module) {
             matched = .Some(r.level)
         }
     }

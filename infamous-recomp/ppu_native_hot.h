@@ -287,18 +287,20 @@ static inline float  pnh_lane0(pnh_f4 v) { return _mm_cvtss_f32(v); }
 static inline pnh_f4 pnh_set_w(pnh_f4 xyz, pnh_f4 w) {
     return _mm_blend_ps(xyz, w, 0x8);
 }
-/* Exact match to lifter's v241_vmax / v241_vmin (signed-zero + NaN). */
+/* Exact match to lifter's v241_vmax / v241_vmin (signed-zero + NaN).
+ * For ordered finite lanes maxps/minps picks the numeric extreme; the
+ * opposite operand order resolves equal values, and AND (vmax) / OR (vmin)
+ * of the two results reproduces the PPC signed-zero tie rule:
+ *   vmax(+0,-0)=+0, vmax(-0,+0)=+0, vmax(-0,-0)=-0;
+ *   vmin(+0,-0)=-0, vmin(-0,+0)=-0, vmin(+0,+0)=+0.
+ * NaN priority is unchanged (quieted a, else quieted b). */
 static inline pnh_f4 pnh_vmax_f4(pnh_f4 a, pnh_f4 b) {
-    __m128 r = _mm_blendv_ps(a, b, a);
-    r = _mm_blendv_ps(r, b, _mm_cmpgt_ps(b, a));
-    r = _mm_blendv_ps(r, a, _mm_cmpgt_ps(a, b));
+    __m128 r = _mm_and_ps(_mm_max_ps(a, b), _mm_max_ps(b, a));
     r = _mm_blendv_ps(r, _mm_add_ps(b, b), _mm_cmpunord_ps(b, b));
     return _mm_blendv_ps(r, _mm_add_ps(a, a), _mm_cmpunord_ps(a, a));
 }
 static inline pnh_f4 pnh_vmin_f4(pnh_f4 a, pnh_f4 b) {
-    __m128 r = _mm_blendv_ps(b, a, a);
-    r = _mm_blendv_ps(r, b, _mm_cmplt_ps(b, a));
-    r = _mm_blendv_ps(r, a, _mm_cmplt_ps(a, b));
+    __m128 r = _mm_or_ps(_mm_min_ps(a, b), _mm_min_ps(b, a));
     r = _mm_blendv_ps(r, _mm_add_ps(b, b), _mm_cmpunord_ps(b, b));
     return _mm_blendv_ps(r, _mm_add_ps(a, a), _mm_cmpunord_ps(a, a));
 }
@@ -822,6 +824,10 @@ static inline int ppu_native_00337030(ppu_context* ctx) {
                 const uint64_t lr = pnh_ld64(vmb, node_ea + 0x10u);
                 left  = (uint32_t)(lr >> 32);
                 right = (uint32_t)lr;
+                /* Issue both child node line prefetches before the plane math
+                 * so either traversal branch has its next node in flight. */
+                if (right != 0u && right < 0xE0000000u) pnh_prefetch_t0(vmb + right);
+                if (left  != 0u && left  < 0xE0000000u) pnh_prefetch_t0(vmb + left);
             }
 #endif
 #if PNH_USE_AVX2

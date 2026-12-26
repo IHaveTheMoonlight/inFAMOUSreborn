@@ -34,6 +34,14 @@ NON_FUNC_DEF_RX = re.compile(r'^(?:extern\s+"C"\s+)?(?:static\s+|inline\s+)*[A-Z
 SIG_RX = re.compile(r'^void (func_[0-9A-Fa-z_]+)\((ppu_context\*(?:\s+__restrict)?\s+ctx)\)\s*\{(.*)$')
 
 
+def _ctx_restrict(params):
+    """Emit the ctx parameter as __restrict without changing its type."""
+    p = params.strip()
+    if '__restrict' in p:
+        return p
+    return re.sub(r'\bppu_context\s*\*\s*ctx\b', 'ppu_context* __restrict ctx', p, count=1)
+
+
 def _count_accessors(body_lines):
     """Count real guest-memory accessor references in body_lines (ignoring comments)."""
     cnt = 0
@@ -107,7 +115,8 @@ def main():
                         if not lean_on:
                             o.extend(LEAN_ON)
                             lean_on = True
-                        o.append(l)
+                        rparams = _ctx_restrict(m.group(2))
+                        o.append(l.replace(m.group(2), rparams, 1))
                         o.extend(body)
                         nt += 1; sites += ac
                     else:
@@ -160,7 +169,7 @@ def main():
             m = SIG_RX.match(l)
             if m and m.group(1) in targets and not l.rstrip().endswith('}'):
                 j = _find_fn_end(L, i)
-                name = m.group(1); params = m.group(2); tail = m.group(3)
+                name = m.group(1); params = _ctx_restrict(m.group(2)); tail = m.group(3)
                 body = L[i + 1:j + 1]
                 ac = _count_accessors(body)
                 if ac == 0:

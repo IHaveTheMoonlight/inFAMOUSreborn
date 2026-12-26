@@ -292,13 +292,11 @@ static inline __m128i v241_lvsl(uint8_t b) { return _mm_add_epi8(_mm_set1_epi8((
 static inline __m128i v241_lane32(uint32_t w, uint32_t k) {
     return _mm_and_si128(_mm_set1_epi32((int)w), _mm_cmpeq_epi32(_mm_set1_epi32((int)k), _mm_setr_epi32(0,1,2,3))); }
 static inline __m128 v241_vmax(__m128 a, __m128 b) {   /* = the lifter's per-lane vmaxfp expression */
-    __m128 r = _mm_blendv_ps(a, b, a);                                   /* equal: signbit(a) ? b : a */
-    r = _mm_blendv_ps(r, b, _mm_cmpgt_ps(b, a)); r = _mm_blendv_ps(r, a, _mm_cmpgt_ps(a, b));
+    __m128 r = _mm_and_ps(_mm_max_ps(a, b), _mm_max_ps(b, a));   /* ordered extreme + PPC +0 tie */
     r = _mm_blendv_ps(r, _mm_add_ps(b, b), _mm_cmpunord_ps(b, b));
     return _mm_blendv_ps(r, _mm_add_ps(a, a), _mm_cmpunord_ps(a, a)); }
 static inline __m128 v241_vmin(__m128 a, __m128 b) {   /* = the lifter's per-lane vminfp expression */
-    __m128 r = _mm_blendv_ps(b, a, a);                                   /* equal: signbit(a) ? a : b */
-    r = _mm_blendv_ps(r, b, _mm_cmplt_ps(b, a)); r = _mm_blendv_ps(r, a, _mm_cmplt_ps(a, b));
+    __m128 r = _mm_or_ps(_mm_min_ps(a, b), _mm_min_ps(b, a));    /* ordered extreme + PPC -0 tie */
     r = _mm_blendv_ps(r, _mm_add_ps(b, b), _mm_cmpunord_ps(b, b));
     return _mm_blendv_ps(r, _mm_add_ps(a, a), _mm_cmpunord_ps(a, a)); }
 static inline uint32_t v241_cr6(__m128 m) { const int k = _mm_movemask_ps(m); return (k == 15 ? 8u : 0u) | (k == 0 ? 2u : 0u); }
@@ -2437,6 +2435,10 @@ def main():
             if not helpers_done and l.startswith('#include "ppu_recomp.h"'):
                 o.append(VR_HELPERS); helpers_done = True
             continue
+        # Wave 35E: tell the optimizer ctx does not alias guest memory written
+        # through vm_base or local temporaries. __restrict on a top-level
+        # parameter is compatible with a prior unqualified declaration.
+        l = l.replace('(ppu_context* ctx)', '(ppu_context* __restrict ctx)', 1)
         j = i + 1
         while j < n and not lines[j].startswith('}'):
             j += 1

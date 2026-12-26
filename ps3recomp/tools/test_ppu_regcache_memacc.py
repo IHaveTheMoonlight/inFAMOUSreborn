@@ -397,7 +397,9 @@ def test_memacc_tool():
         assert 'void func_00001001__v243m' not in out_ab
         assert 'void func_00001002__n__v243m' in out_ab
         assert 'void func_00001002__o__v243m' not in out_ab
-        assert 'void func_00001003__v243m' in out_ab
+        assert 'void func_00001003__v243m(ppu_context* __restrict ctx) {' in out_ab
+        assert 'void func_00001003(ppu_context* __restrict ctx) {' in out_ab
+        assert 'void func_00001003(ppu_context* __restrict ctx) {' in out
 
         bad = os.path.join(td, 'bad.cpp')
         with open(bad, 'w') as fh:
@@ -479,6 +481,11 @@ def test_cpp_differential():
         '    { uint8_t* d=(uint8_t*)&ctx->vr[8]; uint8_t* a=(uint8_t*)&ctx->vr[1]; uint8_t* b=(uint8_t*)&ctx->vr[2]; for(int i=0;i<16;i++) d[i]=a[i]<b[i]?a[i]:b[i]; }\n'
         '    { int8_t* d=(int8_t*)&ctx->vr[9]; int8_t* a=(int8_t*)&ctx->vr[1]; int8_t* b=(int8_t*)&ctx->vr[2]; for(int i=0;i<16;i++){int32_t r=(int32_t)a[i]+(int32_t)b[i]; d[i]=(int8_t)(r>127?127:r<-128?-128:r);} }\n'
         '    { uint8_t* d=(uint8_t*)&ctx->vr[10]; uint8_t* a=(uint8_t*)&ctx->vr[1]; uint8_t* b=(uint8_t*)&ctx->vr[2]; for(int i=0;i<16;i++){int32_t r=(int32_t)a[i]-(int32_t)b[i]; d[i]=(uint8_t)(r<0?0:r);} }\n'
+        '}\n',
+        # vmaxfp/vminfp exact scalar template -> v241_vmax/v241_vmin
+        'void func_00010017(ppu_context* ctx) {\n'
+        '    { float a[4],b[4],d[4]; ppu_vldf4(&ctx->vr[1],a); ppu_vldf4(&ctx->vr[2],b); for(int i=0;i<4;i++) d[i] = (a[i]!=a[i]) ? a[i]+a[i] : (b[i]!=b[i]) ? b[i]+b[i] : ((a[i]>b[i]) ? a[i] : (b[i]>a[i]) ? b[i] : (signbit(a[i]) ? b[i] : a[i])); ppu_vstf4(&ctx->vr[3],d); }\n'
+        '    { float a[4],b[4],d[4]; ppu_vldf4(&ctx->vr[1],a); ppu_vldf4(&ctx->vr[2],b); for(int i=0;i<4;i++) d[i] = (a[i]!=a[i]) ? a[i]+a[i] : (b[i]!=b[i]) ? b[i]+b[i] : ((a[i]<b[i]) ? a[i] : (b[i]<a[i]) ? b[i] : (signbit(a[i]) ? a[i] : b[i])); ppu_vstf4(&ctx->vr[4],d); }\n'
         '}\n',
         # Control-flow + interproc must_wr + conditional call + dead reload + memory ops + vmb + memacc
         'void func_00010010(ppu_context* ctx) {\n'
@@ -661,8 +668,10 @@ extern ppu_context* g_active_ctx;
         orig_src = open(orig_tu).read().replace('#include "ppu_recomp.h"', '')
         opt_raw = open(opt_tu).read()
         assert '/* v241B ppu_regcache.py --vr:' in opt_raw
+        assert 'void func_00010000(ppu_context* __restrict ctx) {' in opt_raw
+        assert 'void func_00010017(ppu_context* __restrict ctx) {' in opt_raw
         for fn_hdr in ('func_00010000', 'func_00010001', 'func_00010002', 'func_00010003', 'func_00010004',
-                       'func_00010005', 'func_00010006', 'func_00010007', 'func_00010008'):
+                       'func_00010005', 'func_00010006', 'func_00010007', 'func_00010008', 'func_00010017'):
             pos = opt_raw.index('void ' + fn_hdr + '(')
             end = opt_raw.index('\n}', pos)
             seg = opt_raw[pos:end]
@@ -781,6 +790,7 @@ int main() {
         check_fn("func_00010006", ORIG::func_00010006, OPT::func_00010006, c, 0);
         check_fn("func_00010007", ORIG::func_00010007, OPT::func_00010007, c, 0);
         check_fn("func_00010008", ORIG::func_00010008, OPT::func_00010008, c, 0);
+        check_fn("func_00010017", ORIG::func_00010017, OPT::func_00010017, c, 0);
         check_fn("func_00010012", ORIG::func_00010012, OPT::func_00010012, c, 1, 0x8000 - 0x10);
         check_fn("func_00010013", ORIG::func_00010013, OPT::func_00010013, c, 1);
         c.gpr[3] = 0xDEAD0000ULL | (uint64_t)s;
@@ -788,6 +798,14 @@ int main() {
         check_fn("func_00010014", ORIG::func_00010014, OPT::func_00010014, c, 0);
         check_fn("func_00010015", ORIG::func_00010015, OPT::func_00010015, c, 0);
         check_fn("func_00010016", ORIG::func_00010016, OPT::func_00010016, c, 0);
+    }
+    for (int i = 0; i < n_spec; i++) for (int j = 0; j < n_spec; j++) {
+        ppu_context c; memset(&c, 0, sizeof(c));
+        for (int l = 0; l < 4; l++) {
+            set_u32be(c.vr[1], l, specials[(i + l) % n_spec]);
+            set_u32be(c.vr[2], l, specials[(j + 3 * l) % n_spec]);
+        }
+        check_fn("func_00010017", ORIG::func_00010017, OPT::func_00010017, c, 0);
     }
     return 0;
 }
@@ -799,13 +817,152 @@ int main() {
                             '-Wno-uninitialized', '-Wno-parentheses', '-Wno-sign-compare',
                             '-I' + td, driver, '-lm', '-o', exe], check=True)
             subprocess.run([exe], check=True)
-            print('PASS: C++ differential bit-exactness with %s -O2 -msse4.1 (220 seeds x 11 functions, 0 diffs)' % cc)
+            print('PASS: C++ differential bit-exactness with %s -O2 -msse4.1 (220 seeds x 12 functions, 0 diffs)' % cc)
             if cc == 'clang++':
                 exe2 = os.path.join(td, 'diff_avx2_' + cc)
                 subprocess.run([cc, '-std=c++17', '-O2', '-mavx2', '-I' + td, driver, '-lm', '-o', exe2], check=True)
                 rc_avx = subprocess.run([exe2])
                 if rc_avx.returncode == 0:
-                    print('PASS: C++ differential bit-exactness with %s -O2 -mavx2 (220 seeds x 11 functions, 0 diffs)' % cc)
+                    print('PASS: C++ differential bit-exactness with %s -O2 -mavx2 (220 seeds x 12 functions, 0 diffs)' % cc)
+
+
+def test_native_hot_vmax_vmin():
+    compilers = [c for c in ('clang++', 'g++') if shutil.which(c)]
+    if not compilers:
+        print('SKIP: no C++ compiler found for native hot tests')
+        return
+    hot_hdr = os.path.join(REPO_ROOT, 'infamous-recomp', 'ppu_native_hot.h')
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, 'native_test.cpp')
+        with open(src, 'w') as fh:
+            fh.write(r'''#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <stdio.h>
+#include <immintrin.h>
+#define PNH_NO_CALLBACKS 1
+struct u128 { uint8_t b[16]; };
+struct ppu_context {
+    uint64_t gpr[32];
+    double fpr[32];
+    alignas(16) u128 vr[32];
+    uint32_t cr;
+    uint64_t lr, ctr;
+    uint32_t xer, fpscr, vscr;
+    uint64_t cia, thread_id;
+    uint64_t reserve_addr, reserve_value;
+    int reserve_valid;
+};
+uint8_t* vm_base = nullptr;
+uint32_t g_ppu_ld_lim = 0xFFFFFFFFu;
+static inline uint8_t vm_read8(uint32_t a) { return vm_base[a]; }
+static inline uint16_t vm_read16(uint32_t a) { uint16_t v; memcpy(&v, vm_base + a, 2); return __builtin_bswap16(v); }
+static inline uint32_t vm_read32(uint32_t a) { uint32_t v; memcpy(&v, vm_base + a, 4); return __builtin_bswap32(v); }
+static inline uint64_t vm_read64(uint32_t a) { uint64_t v; memcpy(&v, vm_base + a, 8); return __builtin_bswap64(v); }
+static inline void vm_write8(uint32_t a, uint8_t v) { vm_base[a] = v; }
+static inline void vm_write16(uint32_t a, uint16_t v) { uint16_t w = __builtin_bswap16(v); memcpy(vm_base + a, &w, 2); }
+static inline void vm_write32(uint32_t a, uint32_t v) { uint32_t w = __builtin_bswap32(v); memcpy(vm_base + a, &w, 4); }
+static inline void vm_write64(uint32_t a, uint64_t v) { uint64_t w = __builtin_bswap64(v); memcpy(vm_base + a, &w, 8); }
+static inline void ppu_stvx16(uint32_t ea, const void* src) { memcpy(vm_base + (ea & ~15u), src, 16); }
+#include "ppu_native_hot.h"
+
+static __m128 old_vmax(__m128 a, __m128 b) {
+    __m128 r = _mm_blendv_ps(a, b, a);
+    r = _mm_blendv_ps(r, b, _mm_cmpgt_ps(b, a));
+    r = _mm_blendv_ps(r, a, _mm_cmpgt_ps(a, b));
+    r = _mm_blendv_ps(r, _mm_add_ps(b, b), _mm_cmpunord_ps(b, b));
+    return _mm_blendv_ps(r, _mm_add_ps(a, a), _mm_cmpunord_ps(a, a));
+}
+static __m128 old_vmin(__m128 a, __m128 b) {
+    __m128 r = _mm_blendv_ps(b, a, a);
+    r = _mm_blendv_ps(r, b, _mm_cmplt_ps(b, a));
+    r = _mm_blendv_ps(r, a, _mm_cmplt_ps(a, b));
+    r = _mm_blendv_ps(r, _mm_add_ps(b, b), _mm_cmpunord_ps(b, b));
+    return _mm_blendv_ps(r, _mm_add_ps(a, a), _mm_cmpunord_ps(a, a));
+}
+static __m128 pack4(pnh_f4 v) {
+#if PNH_USE_SSE41
+    return v;
+#else
+    return _mm_setr_ps(v.x, v.y, v.z, v.w);
+#endif
+}
+static pnh_f4 unpack4(__m128 v) {
+#if PNH_USE_SSE41
+    return v;
+#else
+    float f[4]; _mm_storeu_ps(f, v);
+    pnh_f4 r = { f[0], f[1], f[2], f[3] };
+    return r;
+#endif
+}
+static uint64_t s_rng = 0xA59BC3D1E27F4809ULL;
+static uint64_t xr(void) { s_rng ^= s_rng << 13; s_rng ^= s_rng >> 7; s_rng ^= s_rng << 17; return s_rng; }
+int main(void) {
+    const uint32_t sp[] = {
+        0x00000000u, 0x80000000u, 0x3F800000u, 0xBF800000u,
+        0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x7FC01234u,
+        0x7F801234u, 0xFFC0ABCDu, 0x00000001u, 0x80000001u,
+        0x7F7FFFFFu, 0xFF7FFFFFu, 0x40000000u, 0xC0000000u,
+    };
+    const int nsp = (int)(sizeof(sp) / sizeof(sp[0]));
+    size_t checked = 0;
+    for (int i = 0; i < nsp; i++) {
+        for (int j = 0; j < nsp; j++) {
+            uint32_t av[4], bv[4];
+            for (int l = 0; l < 4; l++) {
+                av[l] = sp[(i + l) % nsp];
+                bv[l] = sp[(j + 3 * l) % nsp];
+            }
+            __m128 a, b;
+            memcpy(&a, av, 16); memcpy(&b, bv, 16);
+            __m128 nmax = pack4(pnh_vmax_f4(unpack4(a), unpack4(b)));
+            __m128 nmin = pack4(pnh_vmin_f4(unpack4(a), unpack4(b)));
+            __m128 omax = old_vmax(a, b), omin = old_vmin(a, b);
+            if (memcmp(&nmax, &omax, 16) != 0 || memcmp(&nmin, &omin, 16) != 0) {
+                fprintf(stderr, "vmax/vmin mismatch at special pair %d,%d\n", i, j);
+                return 1;
+            }
+            checked++;
+        }
+    }
+    for (int it = 0; it < 200000; it++) {
+        uint32_t av[4], bv[4];
+        for (int l = 0; l < 4; l++) { av[l] = (uint32_t)xr(); bv[l] = (uint32_t)xr(); }
+        __m128 a, b;
+        memcpy(&a, av, 16); memcpy(&b, bv, 16);
+        __m128 nmax = pack4(pnh_vmax_f4(unpack4(a), unpack4(b)));
+        __m128 nmin = pack4(pnh_vmin_f4(unpack4(a), unpack4(b)));
+        __m128 omax = old_vmax(a, b), omin = old_vmin(a, b);
+        if (memcmp(&nmax, &omax, 16) != 0 || memcmp(&nmin, &omin, 16) != 0) {
+            fprintf(stderr, "vmax/vmin random mismatch at iter %d\n", it);
+            return 1;
+        }
+        checked++;
+    }
+    printf("native-hot pnh_vmax_f4/pnh_vmin_f4 bit-exact over %zu vector pairs\n", checked);
+    return 0;
+}
+''')
+        for cc in compilers:
+            flags = ['-std=c++17', '-O2', '-msse4.1', '-ffp-contract=off', '-I' + os.path.dirname(hot_hdr)]
+            if cc == compilers[0]:
+                flags += ['-Wall', '-Wextra']
+            exe = os.path.join(td, 'native_' + cc)
+            subprocess.run([cc] + flags + [src, '-lm', '-o', exe], check=True)
+            out = subprocess.run([exe], check=True, capture_output=True, text=True).stdout.strip()
+            assert 'native-hot' in out, out
+            if cc == compilers[0]:
+                exe_avx = os.path.join(td, 'native_avx2_' + cc)
+                subprocess.run([cc, '-std=c++17', '-O2', '-mavx2', '-ffp-contract=off',
+                                '-I' + os.path.dirname(hot_hdr), src, '-lm', '-o', exe_avx], check=True)
+                subprocess.run([exe_avx], check=True, capture_output=True)
+                exe_sc = os.path.join(td, 'native_scalar_' + cc)
+                subprocess.run([cc, '-std=c++17', '-O2', '-msse4.1', '-DPNH_FORCE_SCALAR',
+                                '-ffp-contract=off', '-I' + os.path.dirname(hot_hdr),
+                                src, '-lm', '-o', exe_sc], check=True)
+                subprocess.run([exe_sc], check=True, capture_output=True)
+        print('PASS: ppu_native_hot pnh_vmax_f4/pnh_vmin_f4 bit-exact (SSE4.1, AVX2, scalar; special+random pairs)')
 
 
 def main():
@@ -813,6 +970,7 @@ def main():
     test_prologue_safety_and_promotions()
     test_regcache_liveness_and_vr_rules()
     test_memacc_tool()
+    test_native_hot_vmax_vmin()
     test_cpp_differential()
     print('ALL TESTS PASSED')
 

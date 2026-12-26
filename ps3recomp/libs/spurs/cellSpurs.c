@@ -188,6 +188,20 @@ typedef struct {
 static EventFlagSync s_ef_sync[MAX_EVENT_FLAGS];
 static _Alignas(64) volatile uint64_t s_ef_claim_mask = 0; /* slot reserved (allocating or live) */
 static _Alignas(64) volatile uint64_t s_ef_init_mask  = 0; /* slot fully initialized (safe to lock/broadcast) */
+/* Wave 35E: 64-bucket line hash over the 128-byte guest flag line. A slot
+ * publishes its bit here before init_mask, so every initialized slot is
+ * reachable through its bucket and lookups/wakeups are O(1) instead of
+ * scanning all 64 slots on every Set/Wait/SPU line commit. */
+#define EF_LINE_BUCKETS 64
+static _Alignas(64) volatile uint64_t s_ef_line_mask[EF_LINE_BUCKETS];
+static inline unsigned ef_line_bucket(uint32_t line)
+{
+    uint32_t x = line >> 7;
+    x ^= x >> 11;
+    x *= 0x9E3779B1u;
+    x ^= x >> 16;
+    return x & (EF_LINE_BUCKETS - 1u);
+}
 /* v115 FTL request timeline (defined further down, next to FRAMEREC) */
 static uint32_t ftl_line(void);
 extern volatile uint32_t g_ftl_line;
@@ -203,7 +217,8 @@ static volatile long s_ef_ppu_waiters;
 static void ef_line_committed(uint32_t line)
 {
     if (!__atomic_load_n(&s_ef_ppu_waiters, __ATOMIC_SEQ_CST)) return;
-    uint64_t mask = __atomic_load_n(&s_ef_init_mask, __ATOMIC_ACQUIRE);
+    line &= ~127u;
+    uint64_t mask = __atomic_load_n(&s_ef_line_mask[ef_line_bucket(line)], __ATOMIC_ACQUIRE);
     while (mask) {
         unsigned i = spurs_ctz64(mask);
         mask &= mask - 1;
@@ -221,12 +236,13 @@ static void ef_line_committed(uint32_t line)
 
 static EventFlagSync* ef_sync_find(uint32_t ea)
 {
-    uint64_t mask = __atomic_load_n(&s_ef_init_mask, __ATOMIC_ACQUIRE);
+    uint64_t mask = __atomic_load_n(&s_ef_line_mask[ef_line_bucket(ea & ~127u)], __ATOMIC_ACQUIRE);
     while (mask) {
         unsigned i = spurs_ctz64(mask);
         mask &= mask - 1;
-        if (s_ef_sync[i].initialized && s_ef_sync[i].ea == ea)
-            return &s_ef_sync[i];
+        EventFlagSync* s = &s_ef_sync[i];
+        if (s->initialized && s->ea == ea)
+            return s;
     }
     return NULL;
 }
@@ -251,6 +267,10 @@ static EventFlagSync* ef_sync_alloc(uint32_t ea)
         pthread_cond_init(&s_ef_sync[i].cond, NULL);
 #endif
         s_ef_sync[i].initialized = 1;
+        /* Publish the hash bucket before init_mask: a reader that observes
+         * init_mask is guaranteed to observe the bucket bit too, and a reader
+         * that observes the bucket bit can validate the fully built slot. */
+        __atomic_fetch_or(&s_ef_line_mask[ef_line_bucket(ea & ~127u)], bit, __ATOMIC_RELEASE);
         __atomic_fetch_or(&s_ef_init_mask, bit, __ATOMIC_RELEASE);
         return &s_ef_sync[i];
     }
@@ -274,9 +294,15 @@ static void ef_sync_free(EventFlagSync* sync)
 {
     if (!sync) return;
     ptrdiff_t idx = sync - s_ef_sync;
+    const uint32_t old_ea = sync->ea;
+    uint64_t bit = 0;
     if (idx >= 0 && idx < MAX_EVENT_FLAGS) {
-        uint64_t bit = 1ull << (unsigned)idx;
+        bit = 1ull << (unsigned)idx;
+        /* Clear the slot-valid marker before masks so hash-guided readers
+         * cannot touch a slot whose mutex/condvar is being destroyed. */
+        sync->initialized = 0;
         __atomic_fetch_and(&s_ef_init_mask, ~bit, __ATOMIC_ACQ_REL);
+        __atomic_fetch_and(&s_ef_line_mask[ef_line_bucket(old_ea & ~127u)], ~bit, __ATOMIC_RELEASE);
     }
 #ifdef _WIN32
     DeleteCriticalSection(&sync->cs);
@@ -288,7 +314,6 @@ static void ef_sync_free(EventFlagSync* sync)
     sync->ea = 0;
     sync->initialized = 0;
     if (idx >= 0 && idx < MAX_EVENT_FLAGS) {
-        uint64_t bit = 1ull << (unsigned)idx;
         __atomic_fetch_and(&s_ef_claim_mask, ~bit, __ATOMIC_RELEASE);
     }
 }
@@ -4353,6 +4378,11 @@ static SPU_PM_TLS unsigned t_tw_k;   /* v132: rescans in the open wait */
 static SPU_PM_TLS int t_tw_bw = -1;   /* v132 ABX 0x04: wid counted in g_tw_wid_n by this wait */
 static SPU_PM_TLS int t_tw_event_wid = -1;   /* v226: exact generation this waiter may sleep on */
 static SPU_PM_TLS unsigned t_tw_adapt_scans, t_tw_adapt_pauses;
+/* Wave 35E: per-wait hot-spin statistics stay thread-local during the spin
+ * loop and are folded into the shared 10 s counters once in _end(). Keeps
+ * the event-wait path free of locked RMW traffic on shared cache lines. */
+static SPU_PM_TLS long t_tw_spins;
+static SPU_PM_TLS LONG t_tw_event_waits, t_tw_event_wakes, t_tw_event_timeouts;
 /* v202 BJDIAG=1: what the main thread waits on in the unmatched (w16) waits -- BatchJobList (wid 2) structure and
  * which SPU lanes advance during each wait. data = wid 2 arg; per-lane progress u16 at data+0x40+slot*16+2..0xE
  * (slot = sub-list 0..3), sub-list EAs at data+0x30..0x3C, entries 8 bytes: (0x00300001, job) or (4, n) = sync.
@@ -4534,6 +4564,7 @@ void ps3_taskwait_begin_obj(u32 obj)
     t_tw_t0 = tw_now_us();
     g_spurs_tw_open_us = t_tw_t0;
     t_tw_marked = 0; t_tw_k = 0; t_tw_adapt_scans = t_tw_adapt_pauses = 0;
+    t_tw_spins = 0; t_tw_event_waits = t_tw_event_wakes = t_tw_event_timeouts = 0;
     t_tw_wid = spurs_laneprof_on_cached() ? tw_wid_of_obj(obj) : -1;   /* v97f [TWCUR] */
     if (s_w16p_mode != 0) w16p_begin(t_tw_wid >= 0 ? t_tw_wid : tw_wid_of_obj(obj));   /* v241A W16PROF */
     if (t_tw_wid >= 0) {   /* v241A [TWSPLIT] */
@@ -4569,7 +4600,7 @@ void ps3_taskwait_begin_r3(void)
 }
 void ps3_taskwait_spin(void)
 {
-    s_tw_spins++;
+    t_tw_spins++;
     if (t_tws_t0) {   /* v241A [TWSPLIT] */
         const unsigned long long n = __rdtsc();
         if (n - t_tws_last <= s_tws_lim) t_tws_idle += n - t_tws_last;
@@ -4584,12 +4615,12 @@ void ps3_taskwait_spin(void)
      * real predicate, so a spurious wake changes no guest-visible result. */
     if (k > 64 && t_tw_event_wid >= 0) {
         LONG before = __atomic_load_n(&s_tw_event_gen[t_tw_event_wid].gen, __ATOMIC_ACQUIRE);
-        InterlockedIncrement(&s_tw_event_waits);
+        t_tw_event_waits++;
         if (WaitOnAddress((volatile VOID*)&s_tw_event_gen[t_tw_event_wid].gen, &before,
                           sizeof(before), 1))
-            InterlockedIncrement(&s_tw_event_wakes);
+            t_tw_event_wakes++;
         else
-            InterlockedIncrement(&s_tw_event_timeouts);
+            t_tw_event_timeouts++;
     }
     /* v132 ABX 0x08 "less spinning": after ~64 rescans (~20 us) pause 16x per rescan -- the main thread (HIGHEST,
      * P-core) re-scanned the job list ~1.8M times/s, taking issue slots and cache lines from the SPU threads it waits on */
@@ -4607,6 +4638,12 @@ void ps3_taskwait_spin(void)
 }
 void ps3_taskwait_end(void)
 {
+    if (t_tw_spins) { s_tw_spins += t_tw_spins; t_tw_spins = 0; }
+    if (t_tw_event_waits) {
+        InterlockedExchangeAdd(&s_tw_event_waits, t_tw_event_waits); t_tw_event_waits = 0;
+        InterlockedExchangeAdd(&s_tw_event_wakes, t_tw_event_wakes); t_tw_event_wakes = 0;
+        InterlockedExchangeAdd(&s_tw_event_timeouts, t_tw_event_timeouts); t_tw_event_timeouts = 0;
+    }
     w16p_end();   /* v241A W16PROF */
     if (t_tw_bw >= 0) { InterlockedDecrement(&g_tw_wid_n[t_tw_bw]); t_tw_bw = -1; }   /* v132 */
     if (t_tw_marked & 1) InterlockedDecrement(&g_spurs_ppu_waiting);

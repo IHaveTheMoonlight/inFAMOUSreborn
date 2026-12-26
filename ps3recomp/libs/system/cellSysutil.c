@@ -56,13 +56,14 @@ typedef struct {
 } SysutilEvent;
 
 #define SYSUTIL_EVENT_QUEUE_SIZE 32
+#define SYSUTIL_EVENT_QUEUE_MASK (SYSUTIL_EVENT_QUEUE_SIZE - 1)
 static SysutilEvent s_event_queue[SYSUTIL_EVENT_QUEUE_SIZE];
 static int          s_event_head = 0;  /* next read */
 static int          s_event_tail = 0;  /* next write */
 
 void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
 {
-    int next = (s_event_tail + 1) % SYSUTIL_EVENT_QUEUE_SIZE;
+    int next = (s_event_tail + 1) & SYSUTIL_EVENT_QUEUE_MASK;
     if (next == s_event_head) {
         printf("[cellSysutil] event queue full — dropping status=0x%X\n", status);
         return;
@@ -78,17 +79,37 @@ void cellSysutilQueueEvent(int slot, uint32_t status, uint32_t param)
  * callback may safely enqueue another completion for the next poll. */
 #ifdef _WIN32
 #include <windows.h>
+#include <intrin.h>
 static SRWLOCK s_completion_lock = SRWLOCK_INIT;
 #define COMPLETION_LOCK() AcquireSRWLockExclusive(&s_completion_lock)
 #define COMPLETION_UNLOCK() ReleaseSRWLockExclusive(&s_completion_lock)
 #define COMPLETION_TLS __declspec(thread)
+#define SYSUTIL_ALIGN64 __declspec(align(64))
+#define SYSUTIL_LIKELY(x)   (x)
+#define SYSUTIL_UNLIKELY(x) (x)
+static __forceinline int32_t sysutil_load_acq32(const volatile int32_t* p) { int32_t v = *p; _ReadBarrier(); return v; }
+static __forceinline void sysutil_store_rel32(volatile int32_t* p, int32_t v) { _WriteBarrier(); *p = v; }
+#define SYSUTIL_LOAD_ACQ32(p)    sysutil_load_acq32((const volatile int32_t*)(p))
+#define SYSUTIL_STORE_REL32(p,v) sysutil_store_rel32((volatile int32_t*)(p), (int32_t)(v))
+#define SYSUTIL_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
+#define SYSUTIL_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
 #else
 #include <pthread.h>
 static pthread_mutex_t s_completion_lock = PTHREAD_MUTEX_INITIALIZER;
 #define COMPLETION_LOCK() pthread_mutex_lock(&s_completion_lock)
 #define COMPLETION_UNLOCK() pthread_mutex_unlock(&s_completion_lock)
 #define COMPLETION_TLS _Thread_local
+#define SYSUTIL_ALIGN64 __attribute__((aligned(64)))
+#define SYSUTIL_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define SYSUTIL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define SYSUTIL_LOAD_ACQ32(p)    __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#define SYSUTIL_STORE_REL32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define SYSUTIL_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#define SYSUTIL_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
 #endif
+
+/* Keep empty-poll flag on its own cache line away from s_completion_lock. */
+static SYSUTIL_ALIGN64 int32_t s_completion_pending = 0;
 
 typedef struct GuestCompletion {
     struct GuestCompletion* next;
@@ -108,6 +129,7 @@ s32 cellSysutilQueueGuestCallbackArgs(u32 opd, const u64 args[8])
     if (s_completion_tail) s_completion_tail->next = item;
     else s_completion_head = item;
     s_completion_tail = item;
+    SYSUTIL_STORE_REL32(&s_completion_pending, 1);
     COMPLETION_UNLOCK();
     return CELL_OK;
 }
@@ -120,12 +142,15 @@ s32 cellSysutilQueueGuestCallback(u32 opd, u64 arg0, u64 arg1)
 
 static void drain_guest_completions(void)
 {
+    /* Fast path: skip mutex acquire/release & TLS access when queue is empty. */
+    if (SYSUTIL_LIKELY(!SYSUTIL_LOAD_ACQ32(&s_completion_pending))) return;
     static COMPLETION_TLS int draining;
-    if (draining || !g_ps3_guest_caller) return;
+    if (SYSUTIL_UNLIKELY(draining || !g_ps3_guest_caller)) return;
     draining = 1;
     COMPLETION_LOCK();
     GuestCompletion* item = s_completion_head;
     s_completion_head = s_completion_tail = NULL;
+    SYSUTIL_STORE_REL32(&s_completion_pending, 0);
     COMPLETION_UNLOCK();
     while (item) {
         GuestCompletion* next = item->next;
@@ -210,7 +235,7 @@ s32 cellSysutilCheckCallback(void)
      * instead of pumping it separately. #156 branched before #155 landed, so its
      * context still names the old call. */
     {
-      if (!s_pump_seen) {
+      if (SYSUTIL_UNLIKELY(!s_pump_seen)) {
           s_pump_seen = 1;
           printf("[cellSysutil] CheckCallback: the title pumps sysutil%c", 10);
       }
@@ -224,9 +249,9 @@ s32 cellSysutilCheckCallback(void)
      * Stops when the queue empties OR when no guest caller is installed
      * (in which case we drop pending events to avoid stalling).
      */
-    while (s_event_head != s_event_tail) {
+    while (SYSUTIL_UNLIKELY(s_event_head != s_event_tail)) {
         SysutilEvent e = s_event_queue[s_event_head];
-        s_event_head = (s_event_head + 1) % SYSUTIL_EVENT_QUEUE_SIZE;
+        s_event_head = (s_event_head + 1) & SYSUTIL_EVENT_QUEUE_MASK;
 
         if (e.slot < 0 || e.slot >= CELL_SYSUTIL_MAX_CALLBACKS) continue;
         if (!s_callbacks[e.slot].registered) continue;
@@ -247,7 +272,13 @@ s32 cellSysutilCheckCallback(void)
  * spanish, italian, dutch, polish, portuguese, russian, ...) or the CELL_SYSUTIL_LANG_ number; default English (US).
  * inFamous has no language menu: its spoken dialogue, text and subtitles follow this. The title's hook (inFamous:
  * infamous_lang.h) runs when the game reads it. */
+#ifdef _MSC_VER
 __declspec(selectany) void (*g_sysutil_lang_hook)(int) = NULL;
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) void (*g_sysutil_lang_hook)(int) = NULL;
+#else
+void (*g_sysutil_lang_hook)(int) = NULL;
+#endif
 static int sysutil_lang_eq(const char* a, const char* b)
 {
     for (; *a && *b; a++, b++) { char x = *a, y = *b; if (x >= 'A' && x <= 'Z') x += 32; if (y >= 'A' && y <= 'Z') y += 32; if (x != y) return 0; }
@@ -255,23 +286,25 @@ static int sysutil_lang_eq(const char* a, const char* b)
 }
 static s32 sysutil_lang_from_env(void)
 {
-    static s32 lang = -1;
-    if (lang >= 0) return lang;
+    static int32_t lang = -1;
+    int32_t cached = SYSUTIL_LOAD_RLX32(&lang);
+    if (SYSUTIL_LIKELY(cached >= 0)) return (s32)cached;
     static const struct { const char* n; s32 v; } k[] = {
         { "japanese", 0 }, { "english", 1 }, { "english_us", 1 }, { "french", 2 }, { "spanish", 3 }, { "german", 4 },
         { "italian", 5 }, { "dutch", 6 }, { "portuguese", 7 }, { "portuguese_pt", 7 }, { "russian", 8 }, { "korean", 9 },
         { "chinese_t", 10 }, { "chinese_s", 11 }, { "finnish", 12 }, { "swedish", 13 }, { "danish", 14 }, { "norwegian", 15 },
         { "polish", 16 }, { "portuguese_br", 17 }, { "english_gb", 18 }, { "british", 18 }, { "turkish", 19 } };
-    lang = CELL_SYSUTIL_LANG_ENGLISH_US;
+    s32 resolved = CELL_SYSUTIL_LANG_ENGLISH_US;
     const char* e = getenv("PS3_LANG");
     if (e && *e) {
         char* end = NULL;
         const long n = strtol(e, &end, 10);
-        if (end && end != e && !*end && n >= 0 && n <= 19) lang = (s32)n;
-        else for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (sysutil_lang_eq(e, k[i].n)) { lang = k[i].v; break; }
+        if (end && end != e && !*end && n >= 0 && n <= 19) resolved = (s32)n;
+        else for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (sysutil_lang_eq(e, k[i].n)) { resolved = k[i].v; break; }
     }
-    printf("[cellSysutil] system language %d (PS3_LANG=%s)\n", (int)lang, (e && *e) ? e : "not set");
-    return lang;
+    SYSUTIL_STORE_RLX32(&lang, resolved);
+    printf("[cellSysutil] system language %d (PS3_LANG=%s)\n", (int)resolved, (e && *e) ? e : "not set");
+    return resolved;
 }
 
 /* value_ea is a GUEST address, and it is spelt as one. It used to be declared
@@ -388,7 +421,6 @@ s32 cellSysutilGetBgmPlaybackStatus(s32* status)
     for (uint32_t o = 0; o < 0x28; o += 4)
         vm_write32(out_ea + o, 0);
     vm_write8(out_ea + 0x00, (uint8_t)s_bgm_status);   /* playerState */
-    vm_write32(out_ea + 0x20, 0);                      /* currentFadeRatio */
     return CELL_OK;
 }
 

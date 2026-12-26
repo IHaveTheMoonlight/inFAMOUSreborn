@@ -21,8 +21,24 @@
 #  include <sys/time.h>
 #endif
 
+#if defined(_MSC_VER)
+#  include <intrin.h>
+#  define RTC_LIKELY(x)   (x)
+#  define RTC_UNLIKELY(x) (x)
+static __forceinline uint64_t rtc_load_rlx64(const volatile uint64_t* p) { return *p; }
+static __forceinline void rtc_store_rlx64(volatile uint64_t* p, uint64_t v) { *p = v; }
+#else
+#  define RTC_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define RTC_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define rtc_load_rlx64(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define rtc_store_rlx64(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#endif
+
 /* Seconds between PS3 epoch (0001-01-01) and Unix epoch (1970-01-01) */
 #define PS3_UNIX_EPOCH_DIFF  62135596800ULL
+
+/* Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in microseconds */
+#define WIN_UNIX_EPOCH_DIFF_USEC  11644473600000000ULL
 
 /* Microseconds per second */
 #define USEC_PER_SEC  1000000ULL
@@ -35,14 +51,67 @@
 static u64 get_host_time_usec(void)
 {
 #ifdef _WIN32
-    struct _timeb tb;
-    _ftime_s(&tb);
-    return (u64)tb.time * USEC_PER_SEC + (u64)tb.millitm * 1000ULL;
+    FILETIME ft;
+#  if !defined(_WIN32_WINNT) || _WIN32_WINNT >= 0x0602
+    GetSystemTimePreciseAsFileTime(&ft);
+#  else
+    GetSystemTimeAsFileTime(&ft);
+#  endif
+    ULARGE_INTEGER ui;
+    ui.LowPart  = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    return (u64)(ui.QuadPart / 10ULL) - WIN_UNIX_EPOCH_DIFF_USEC;
+#elif defined(CLOCK_REALTIME_COARSE)
+    /* 1 ms resolution on Linux (matches Windows _ftime_s), pure vDSO (~5 ns vs ~1218 ns HPET). */
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME_COARSE, &ts);
+    return (u64)ts.tv_sec * USEC_PER_SEC + (u64)(ts.tv_nsec / 1000L);
+#elif defined(CLOCK_REALTIME)
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (u64)ts.tv_sec * USEC_PER_SEC + (u64)(ts.tv_nsec / 1000L);
 #else
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (u64)tv.tv_sec * USEC_PER_SEC + (u64)tv.tv_usec;
 #endif
+}
+
+/* Fast coarse wall-clock second (Linux vDSO ~4 ns, zero HPET/syscall). */
+static s64 get_host_time_sec_coarse(void)
+{
+#ifdef CLOCK_REALTIME_COARSE
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME_COARSE, &ts);
+    return (s64)ts.tv_sec;
+#elif defined(CLOCK_REALTIME)
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (s64)ts.tv_sec;
+#else
+    return (s64)time(NULL);
+#endif
+}
+
+/* Two-digit decimal lookup table for lock-free RFC formatting */
+static const char s_digits2[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+static inline void rtc_put2(char* p, u32 v)
+{
+    memcpy(p, s_digits2 + (size_t)v * 2u, 2);
+}
+
+static inline void rtc_put4(char* p, u32 v)
+{
+    u32 hi = v / 100u;
+    u32 lo = v - hi * 100u;
+    rtc_put2(p, hi);
+    rtc_put2(p + 2, lo);
 }
 
 /* Convert Unix time_t to PS3 tick */
@@ -98,6 +167,110 @@ static int is_leap_year(int y)
 static const int s_days_in_month[12] = {
     31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 };
+
+/* Lock-free proleptic Gregorian UTC conversion (Howard Hinnant's civil_from_days).
+ * Replaces gmtime_r/gmtime_s on hot paths: zero locks, zero TZ lookups. */
+static void rtc_civil_from_unix_utc(s64 unix_sec, u32 usec,
+                                    CellRtcDateTime* dt, int* out_wday)
+{
+    s64 days = unix_sec / 86400;
+    s64 rem  = unix_sec % 86400;
+    if (RTC_UNLIKELY(rem < 0)) { rem += 86400; days--; }
+
+    u32 tod = (u32)rem;
+    u32 h   = tod / 3600u;
+    tod    -= h * 3600u;
+    u32 m   = tod / 60u;
+    u32 s   = tod - m * 60u;
+
+    if (out_wday) {
+        s64 wd = (days + 4) % 7;
+        if (RTC_UNLIKELY(wd < 0)) wd += 7;
+        *out_wday = (int)wd;
+    }
+
+    s64 z   = days + 719468;
+    s64 era = (z >= 0 ? z : z - 146096) / 146097;
+    u32 doe = (u32)(z - era * 146097);
+    u32 yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    s64 y   = (s64)yoe + era * 400;
+    u32 doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    u32 mp  = (5u * doy + 2u) / 153u;
+    u32 d   = doy - (153u * mp + 2u) / 5u + 1u;
+    u32 mo  = mp < 10u ? mp + 3u : mp - 9u;
+    y += (mo <= 2u);
+
+    dt->year        = (u16)y;
+    dt->month       = (u16)mo;
+    dt->day         = (u16)d;
+    dt->hour        = (u16)h;
+    dt->minute      = (u16)m;
+    dt->second      = (u16)s;
+    dt->microsecond = usec;
+}
+
+/* Lock-free proleptic Gregorian UTC inverse (Howard Hinnant's days_from_civil).
+ * Out-of-range / unnormalized dates fall back to timegm/_mkgmtime for exact CRT parity. */
+static s64 rtc_unix_from_civil_utc(const CellRtcDateTime* dt)
+{
+    s64 y  = (s64)dt->year;
+    u32 mo = (u32)dt->month;
+    u32 d  = (u32)dt->day;
+    if (RTC_LIKELY(mo >= 1u && mo <= 12u && d >= 1u &&
+                   dt->hour <= 23u && dt->minute <= 59u && dt->second <= 60u)) {
+        u32 max_d = (u32)s_days_in_month[mo - 1u];
+        if (RTC_UNLIKELY(mo == 2u && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))))
+            max_d = 29u;
+        if (RTC_LIKELY(d <= max_d)) {
+            y -= (mo <= 2u);
+            s64 era  = (y >= 0 ? y : y - 399) / 400;
+            u32 yoe  = (u32)(y - era * 400);
+            u32 doy  = (153u * (mo > 2u ? mo - 3u : mo + 9u) + 2u) / 5u + d - 1u;
+            u32 doe  = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+            s64 days = era * 146097 + (s64)doe - 719468;
+            return days * 86400 + (s64)dt->hour * 3600 + (s64)dt->minute * 60 + (s64)dt->second;
+        }
+    }
+    struct tm t = datetime_to_tm(dt);
+#ifdef _WIN32
+    return (s64)_mkgmtime(&t);
+#else
+    return (s64)timegm(&t);
+#endif
+}
+
+/* Compute local-minus-UTC offset in seconds for Unix timestamp `now_sec`.
+ * Cached per minute bucket in a single relaxed-atomic 64-bit word (DST transitions
+ * align on minute boundaries; eliminates 2x mktime + gmtime_r + localtime_r). */
+static uint64_t s_tz_offset_cache = 0;
+
+static s64 rtc_local_utc_offset_for(s64 now_sec)
+{
+    s64 bucket = (now_sec >= 0) ? (now_sec / 60) : ((now_sec - 59) / 60);
+    /* Bias bucket by +2^31 and offset by +0x40000 (19 bits covers +/-262143s > +/-14h). */
+    uint64_t key = (uint64_t)(bucket + (s64)0x80000000LL);
+    uint64_t packed = rtc_load_rlx64(&s_tz_offset_cache);
+    if (RTC_LIKELY(packed != 0 && (packed >> 19) == key))
+        return (s64)(packed & 0x7FFFFULL) - (s64)0x40000LL;
+
+    time_t now = (time_t)now_sec;
+    struct tm local_tm;
+#ifdef _WIN32
+    localtime_s(&local_tm, &now);
+#else
+    localtime_r(&now, &local_tm);
+#endif
+    CellRtcDateTime local_dt;
+    tm_to_datetime(&local_tm, 0, &local_dt);
+    s64 offset_sec = rtc_unix_from_civil_utc(&local_dt) - now_sec;
+
+    if (RTC_LIKELY(offset_sec > -0x40000LL && offset_sec < 0x40000LL &&
+                   key > 0 && key < (1ULL << 45))) {
+        uint64_t new_packed = (key << 19) | (uint64_t)(offset_sec + (s64)0x40000LL);
+        rtc_store_rlx64(&s_tz_offset_cache, new_packed);
+    }
+    return offset_sec;
+}
 
 /* Day of week names for RFC formatting */
 static const char* s_dow_names[] = {
@@ -189,18 +362,11 @@ s32 cellRtcGetCurrentClock(CellRtcDateTime* pClock, s32 iTimeZone)
         return CELL_EINVAL;
 
     u64 host_usec = get_host_time_usec();
-    host_usec += (u64)((s64)iTimeZone * 60 * (s64)USEC_PER_SEC);
-    time_t t = (time_t)(host_usec / USEC_PER_SEC);
+    s64 t = (s64)(host_usec / USEC_PER_SEC) + (s64)iTimeZone * 60;
     u32 usec = (u32)(host_usec % USEC_PER_SEC);
 
-    struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
     CellRtcDateTime dt;
-    tm_to_datetime(&tm_val, usec, &dt);
+    rtc_civil_from_unix_utc(t, usec, &dt, NULL);
     rtc_dt_write(pClock, &dt);
     return CELL_OK;
 }
@@ -211,18 +377,12 @@ s32 cellRtcGetCurrentClockLocalTime(CellRtcDateTime* pClock)
         return CELL_EINVAL;
 
     u64 host_usec = get_host_time_usec();
-    time_t t = (time_t)(host_usec / USEC_PER_SEC);
+    s64 t = (s64)(host_usec / USEC_PER_SEC);
     u32 usec = (u32)(host_usec % USEC_PER_SEC);
-
-    struct tm local_tm;
-#ifdef _WIN32
-    localtime_s(&local_tm, &t);
-#else
-    localtime_r(&t, &local_tm);
-#endif
+    s64 offset_sec = rtc_local_utc_offset_for(t);
 
     CellRtcDateTime dt_l;
-    tm_to_datetime(&local_tm, usec, &dt_l);
+    rtc_civil_from_unix_utc(t + offset_sec, usec, &dt_l, NULL);
     rtc_dt_write(pClock, &dt_l);
     return CELL_OK;
 }
@@ -233,18 +393,11 @@ s32 cellRtcGetCurrentClockUtc(CellRtcDateTime* pClock)
         return CELL_EINVAL;
 
     u64 host_usec = get_host_time_usec();
-    time_t t = (time_t)(host_usec / USEC_PER_SEC);
+    s64 t = (s64)(host_usec / USEC_PER_SEC);
     u32 usec = (u32)(host_usec % USEC_PER_SEC);
 
-    struct tm utc_tm;
-#ifdef _WIN32
-    gmtime_s(&utc_tm, &t);
-#else
-    gmtime_r(&t, &utc_tm);
-#endif
-
     CellRtcDateTime dt_u;
-    tm_to_datetime(&utc_tm, usec, &dt_u);
+    rtc_civil_from_unix_utc(t, usec, &dt_u, NULL);
     rtc_dt_write(pClock, &dt_u);
     return CELL_OK;
 }
@@ -362,21 +515,7 @@ s32 cellRtcConvertLocalTimeToUtc(const CellRtcTick* pLocalTime, CellRtcTick* pUt
     if (!pLocalTime || !pUtc)
         return CELL_EINVAL;
 
-    /* Get local-to-UTC offset using the C runtime */
-    time_t now = time(NULL);
-    struct tm local_tm, utc_tm;
-#ifdef _WIN32
-    localtime_s(&local_tm, &now);
-    gmtime_s(&utc_tm, &now);
-#else
-    localtime_r(&now, &local_tm);
-    gmtime_r(&now, &utc_tm);
-#endif
-
-    time_t local_t = mktime(&local_tm);
-    time_t utc_t   = mktime(&utc_tm);
-    s64 offset_sec = (s64)(local_t - utc_t);
-
+    s64 offset_sec = rtc_local_utc_offset_for(get_host_time_sec_coarse());
     rtc_tick_write(pUtc, rtc_tick_read(pLocalTime) - (u64)(offset_sec * (s64)USEC_PER_SEC));
     return CELL_OK;
 }
@@ -386,20 +525,7 @@ s32 cellRtcConvertUtcToLocalTime(const CellRtcTick* pUtc, CellRtcTick* pLocalTim
     if (!pUtc || !pLocalTime)
         return CELL_EINVAL;
 
-    time_t now = time(NULL);
-    struct tm local_tm, utc_tm;
-#ifdef _WIN32
-    localtime_s(&local_tm, &now);
-    gmtime_s(&utc_tm, &now);
-#else
-    localtime_r(&now, &local_tm);
-    gmtime_r(&now, &utc_tm);
-#endif
-
-    time_t local_t = mktime(&local_tm);
-    time_t utc_t   = mktime(&utc_tm);
-    s64 offset_sec = (s64)(local_t - utc_t);
-
+    s64 offset_sec = rtc_local_utc_offset_for(get_host_time_sec_coarse());
     rtc_tick_write(pLocalTime, rtc_tick_read(pUtc) + (u64)(offset_sec * (s64)USEC_PER_SEC));
     return CELL_OK;
 }
@@ -413,27 +539,48 @@ s32 cellRtcFormatRfc2822(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
     s64 unix_time = tick_to_time_t(rtc_tick_read(pTick));
     unix_time += (s64)iTimeZoneMinutes * 60;
 
-    time_t t = (time_t)unix_time;
-    struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
+    CellRtcDateTime dt;
+    int wday = 0;
+    rtc_civil_from_unix_utc(unix_time, 0, &dt, &wday);
 
-    s32 tz_h = iTimeZoneMinutes / 60;
+    s32 tz_h = abs(iTimeZoneMinutes / 60);
     s32 tz_m = abs(iTimeZoneMinutes) % 60;
+    char* dst = rtc_str(pszDateTime);
 
-    sprintf(rtc_str(pszDateTime), "%s, %02d %s %04d %02d:%02d:%02d %c%02d%02d",
-            s_dow_names[tm_val.tm_wday],
-            tm_val.tm_mday,
-            s_month_names[tm_val.tm_mon],
-            tm_val.tm_year + 1900,
-            tm_val.tm_hour,
-            tm_val.tm_min,
-            tm_val.tm_sec,
+    if (RTC_LIKELY(unix_time >= -(s64)PS3_UNIX_EPOCH_DIFF && dt.year <= 9999u && tz_h <= 99)) {
+        /* "Sun, 06 Nov 1994 08:49:37 +0000\0" (32 bytes) */
+        memcpy(dst + 0, s_dow_names[wday], 3);
+        dst[3] = ',';
+        dst[4] = ' ';
+        rtc_put2(dst + 5, dt.day);
+        dst[7] = ' ';
+        memcpy(dst + 8, s_month_names[dt.month - 1u], 3);
+        dst[11] = ' ';
+        rtc_put4(dst + 12, dt.year);
+        dst[16] = ' ';
+        rtc_put2(dst + 17, dt.hour);
+        dst[19] = ':';
+        rtc_put2(dst + 20, dt.minute);
+        dst[22] = ':';
+        rtc_put2(dst + 23, dt.second);
+        dst[25] = ' ';
+        dst[26] = (iTimeZoneMinutes >= 0) ? '+' : '-';
+        rtc_put2(dst + 27, (u32)tz_h);
+        rtc_put2(dst + 29, (u32)tz_m);
+        dst[31] = '\0';
+        return CELL_OK;
+    }
+
+    sprintf(dst, "%s, %02d %s %04d %02d:%02d:%02d %c%02d%02d",
+            s_dow_names[wday],
+            (int)dt.day,
+            s_month_names[dt.month - 1u],
+            (int)dt.year,
+            (int)dt.hour,
+            (int)dt.minute,
+            (int)dt.second,
             iTimeZoneMinutes >= 0 ? '+' : '-',
-            abs(tz_h), tz_m);
+            tz_h, tz_m);
 
     return CELL_OK;
 }
@@ -446,34 +593,57 @@ s32 cellRtcFormatRfc3339(char* pszDateTime, const CellRtcTick* pTick, s32 iTimeZ
     s64 unix_time = tick_to_time_t(rtc_tick_read(pTick));
     unix_time += (s64)iTimeZoneMinutes * 60;
 
-    time_t t = (time_t)unix_time;
-    struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
+    CellRtcDateTime dt;
+    rtc_civil_from_unix_utc(unix_time, 0, &dt, NULL);
+
+    char* dst = rtc_str(pszDateTime);
+    s32 tz_h = abs(iTimeZoneMinutes / 60);
+    s32 tz_m = abs(iTimeZoneMinutes) % 60;
+
+    if (RTC_LIKELY(unix_time >= -(s64)PS3_UNIX_EPOCH_DIFF && dt.year <= 9999u && tz_h <= 99)) {
+        /* "1994-11-06T08:49:37" (19 bytes) */
+        rtc_put4(dst + 0, dt.year);
+        dst[4] = '-';
+        rtc_put2(dst + 5, dt.month);
+        dst[7] = '-';
+        rtc_put2(dst + 8, dt.day);
+        dst[10] = 'T';
+        rtc_put2(dst + 11, dt.hour);
+        dst[13] = ':';
+        rtc_put2(dst + 14, dt.minute);
+        dst[16] = ':';
+        rtc_put2(dst + 17, dt.second);
+        if (iTimeZoneMinutes == 0) {
+            dst[19] = 'Z';
+            dst[20] = '\0';
+        } else {
+            dst[19] = (iTimeZoneMinutes >= 0) ? '+' : '-';
+            rtc_put2(dst + 20, (u32)tz_h);
+            dst[22] = ':';
+            rtc_put2(dst + 23, (u32)tz_m);
+            dst[25] = '\0';
+        }
+        return CELL_OK;
+    }
 
     if (iTimeZoneMinutes == 0) {
-        sprintf(rtc_str(pszDateTime), "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                tm_val.tm_year + 1900,
-                tm_val.tm_mon + 1,
-                tm_val.tm_mday,
-                tm_val.tm_hour,
-                tm_val.tm_min,
-                tm_val.tm_sec);
+        sprintf(dst, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                (int)dt.year,
+                (int)dt.month,
+                (int)dt.day,
+                (int)dt.hour,
+                (int)dt.minute,
+                (int)dt.second);
     } else {
-        s32 tz_h = iTimeZoneMinutes / 60;
-        s32 tz_m = abs(iTimeZoneMinutes) % 60;
-        sprintf(rtc_str(pszDateTime), "%04d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
-                tm_val.tm_year + 1900,
-                tm_val.tm_mon + 1,
-                tm_val.tm_mday,
-                tm_val.tm_hour,
-                tm_val.tm_min,
-                tm_val.tm_sec,
+        sprintf(dst, "%04d-%02d-%02dT%02d:%02d:%02d%c%02d:%02d",
+                (int)dt.year,
+                (int)dt.month,
+                (int)dt.day,
+                (int)dt.hour,
+                (int)dt.minute,
+                (int)dt.second,
                 iTimeZoneMinutes >= 0 ? '+' : '-',
-                abs(tz_h), tz_m);
+                tz_h, tz_m);
     }
 
     return CELL_OK;
@@ -522,19 +692,9 @@ s32 cellRtcSetTick(CellRtcDateTime* pDateTime, const CellRtcTick* pTick)
     u32 usec = (u32)(tick % USEC_PER_SEC);
     s64 unix_time = tick_to_time_t(tick);
 
-    time_t t = (time_t)unix_time;
-    struct tm tm_val;
-#ifdef _WIN32
-    gmtime_s(&tm_val, &t);
-#else
-    gmtime_r(&t, &tm_val);
-#endif
-
-    {
-        CellRtcDateTime dt_s;
-        tm_to_datetime(&tm_val, usec, &dt_s);
-        rtc_dt_write(pDateTime, &dt_s);
-    }
+    CellRtcDateTime dt_s;
+    rtc_civil_from_unix_utc(unix_time, usec, &dt_s, NULL);
+    rtc_dt_write(pDateTime, &dt_s);
     return CELL_OK;
 }
 
@@ -553,13 +713,7 @@ s32 cellRtcGetTick(const CellRtcDateTime* pDateTime, CellRtcTick* pTick)
         return CELL_OK;
     }
 
-    struct tm t = datetime_to_tm(&dt_g);
-#ifdef _WIN32
-    time_t tt = _mkgmtime(&t);
-#else
-    time_t tt = timegm(&t);
-#endif
-
-    rtc_tick_write(pTick, time_t_to_tick((s64)tt) + dt_g.microsecond);
+    s64 tt = rtc_unix_from_civil_utc(&dt_g);
+    rtc_tick_write(pTick, time_t_to_tick(tt) + dt_g.microsecond);
     return CELL_OK;
 }

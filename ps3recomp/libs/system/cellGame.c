@@ -6,6 +6,7 @@
 
 #include "cellGame.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_write32 (guest mem) */
+#include "../../runtime/ps3_log.h"
 #include "ps3emu/guest_call.h"              /* g_ps3_guest_caller (funcStat dispatch) */
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,49 @@
 #include <limits.h>
 #include <errno.h>
 #include <sys/stat.h>
+
+#if defined(_MSC_VER)
+#  define GAME_LIKELY(x)   (x)
+#  define GAME_UNLIKELY(x) (x)
+#  define GAME_LOAD_RLX32(p)    (*(const volatile int32_t*)(p))
+#  define GAME_STORE_RLX32(p,v) (*(volatile int32_t*)(p) = (int32_t)(v))
+#else
+#  define GAME_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define GAME_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define GAME_LOAD_RLX32(p)    __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define GAME_STORE_RLX32(p,v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#endif
+
+static int32_t s_game_verbose = -1;
+static inline int game_log_verbose(void)
+{
+    int32_t v = GAME_LOAD_RLX32(&s_game_verbose);
+    if (GAME_UNLIKELY(v < 0)) {
+        const char* e = getenv("PS3_VERBOSE");
+        if (e) v = (e[0] && e[0] != '0') ? 1 : 0;
+        else   v = !PS3_ISATTY_STDERR();
+        GAME_STORE_RLX32(&s_game_verbose, v);
+    }
+    return v;
+}
+
+static size_t game_copy_path(char* dst, size_t cap,
+                             const char* p0, size_t l0,
+                             const char* p1, size_t l1,
+                             const char* p2, size_t l2)
+{
+    if (!cap) return 0;
+    size_t pos = 0;
+    size_t rem = cap - 1;
+    if (l0 > rem) l0 = rem;
+    if (l0) { memcpy(dst + pos, p0, l0); pos += l0; rem -= l0; }
+    if (l1 > rem) l1 = rem;
+    if (l1) { memcpy(dst + pos, p1, l1); pos += l1; rem -= l1; }
+    if (l2 > rem) l2 = rem;
+    if (l2) { memcpy(dst + pos, p2, l2); pos += l2; }
+    dst[pos] = '\0';
+    return pos;
+}
 
 #ifdef _WIN32
 #  include <windows.h>
@@ -58,6 +102,7 @@ static char s_app_ver[16]   = "01.00";
  * The literal below is only the fallback for a host with no VFS configured;
  * content_root() resolves the real one on first use. */
 static char s_content_path[CELL_GAME_PATH_MAX] = "./gamedata/dev_hdd0/game";
+static size_t s_content_path_len = sizeof("./gamedata/dev_hdd0/game") - 1;
 static int  s_content_path_resolved = 0;
 
 /* Resolved the same way ppu_fs.cpp resolves the /dev_hdd0 mount: $PS3_HDD0_ROOT
@@ -67,18 +112,21 @@ extern const char* ppu_vfs_root;
 
 static const char* content_root(void)
 {
-    if (!s_content_path_resolved) {
+    if (GAME_UNLIKELY(!s_content_path_resolved)) {
         s_content_path_resolved = 1;
         const char* hdd0 = getenv("PS3_HDD0_ROOT");
         if (hdd0 && *hdd0)
-            snprintf(s_content_path, sizeof s_content_path, "%s/game", hdd0);
+            game_copy_path(s_content_path, sizeof s_content_path,
+                           hdd0, strlen(hdd0), "/game", 5, NULL, 0);
         else if (ppu_vfs_root && *ppu_vfs_root && strcmp(ppu_vfs_root, ".") != 0)
             /* NB: <root>/game, not <root>/dev_hdd0/game. ppu_fs STRIPS the mount
              * prefix -- guest /dev_hdd0/game/<id> resolves to <root>/game/<id>.
              * Spelling the device out here just recreates the same split one
              * directory over, with each side quietly making its own tree. */
-            snprintf(s_content_path, sizeof s_content_path, "%s/game", ppu_vfs_root);
+            game_copy_path(s_content_path, sizeof s_content_path,
+                           ppu_vfs_root, strlen(ppu_vfs_root), "/game", 5, NULL, 0);
         for (char* q = s_content_path; *q; q++) if (*q == 0x5C) *q = 0x2F;
+        s_content_path_len = strlen(s_content_path);
         printf("[cellGame] content root (host /dev_hdd0/game): %s\n", s_content_path);
     }
     return s_content_path;
@@ -100,11 +148,17 @@ static u32  s_game_type = CELL_GAME_GAMETYPE_DISC;
 static int  s_check_is_disc = 1;
 static char s_check_dir[64] = "";
 
+static int dir_exists(const char* path);
+
 static void ensure_dirs(const char* path)
 {
+    /* Fast path: avoid walking parent mkdir() syscalls when directory already exists. */
+    if (dir_exists(path)) return;
+
     char tmp[CELL_GAME_PATH_MAX];
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
+    size_t len = strnlen(path, sizeof(tmp) - 1);
+    memcpy(tmp, path, len);
+    tmp[len] = '\0';
 
     for (char* p = tmp + 1; *p; p++) {
         if (*p == '/' || *p == '\\') {
@@ -134,7 +188,10 @@ static int dir_exists(const char* path)
 static s32 content_free_kb(void)
 {
     char path[CELL_GAME_PATH_MAX];
-    snprintf(path, sizeof(path), "%s", s_content_path[0] ? s_content_path : ".");
+    const char* base = s_content_path[0] ? s_content_path : ".";
+    size_t blen = strnlen(base, sizeof(path) - 1);
+    memcpy(path, base, blen);
+    path[blen] = '\0';
     for (;;) {
 #ifdef _WIN32
         ULARGE_INTEGER available;
@@ -214,8 +271,9 @@ void cellGame_set_content_path(const char* path)
 {
     if (!path) return;
     s_content_path_resolved = 1;   /* explicit override beats content_root() */
-    strncpy(s_content_path, path, sizeof(s_content_path) - 1);
-    s_content_path[sizeof(s_content_path) - 1] = '\0';
+    s_content_path_len = strnlen(path, sizeof(s_content_path) - 1);
+    memcpy(s_content_path, path, s_content_path_len);
+    s_content_path[s_content_path_len] = '\0';
 }
 
 /* ---------------------------------------------------------------------------
@@ -235,50 +293,76 @@ void cellGame_set_content_path(const char* path)
  * data_table@0x0C, entries@0x10), then entries[0x10 each]: key_off(u16)@0,
  * fmt(u16)@2, data_len(u32)@4, data_max(u32)@8, data_off(u32)@0xC.
  * -----------------------------------------------------------------------*/
-static int sfo_read_string(const char* sfo_path, const char* key,
-                           char* out, int out_size)
+typedef struct SfoKeyOut {
+    const char* key;
+    size_t      key_len;
+    char*       out;
+    size_t      out_cap;
+} SfoKeyOut;
+
+/* Single-pass PARAM.SFO loader: reads the file once (stack buffer for typical
+ * <= 4 KiB SFOs, malloc fallback up to 1 MiB) and extracts all requested keys. */
+static unsigned sfo_read_multi(const char* sfo_path, const SfoKeyOut* reqs, unsigned nreqs)
 {
     FILE* fp = fopen(sfo_path, "rb");
-    if (!fp) return -1;
-    fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
-    if (sz < 0x14 || sz > (1 << 20)) { fclose(fp); return -1; }
-    unsigned char* d = (unsigned char*)malloc((size_t)sz);
-    if (!d) { fclose(fp); return -1; }
+    if (!fp) return 0;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz < 0x14 || sz > (1 << 20)) { fclose(fp); return 0; }
+
+    unsigned char stack_buf[4096];
+    unsigned char* d = stack_buf;
+    int heap = 0;
+    if ((size_t)sz > sizeof(stack_buf)) {
+        d = (unsigned char*)malloc((size_t)sz);
+        if (!d) { fclose(fp); return 0; }
+        heap = 1;
+    }
     int ok = (fread(d, 1, (size_t)sz, fp) == (size_t)sz);
     fclose(fp);
-    if (!ok) { free(d); return -1; }
+    if (!ok) { if (heap) free(d); return 0; }
 
-    int ret = -1;
-    if (d[0]==0x00 && d[1]==0x50 && d[2]==0x53 && d[3]==0x46) {  /* "\0PSF" */
+    unsigned found_mask = 0;
+    const unsigned all_mask = (nreqs >= 32u) ? ~0u : ((1u << nreqs) - 1u);
+    if (d[0] == 0x00 && d[1] == 0x50 && d[2] == 0x53 && d[3] == 0x46) {  /* "\0PSF" */
         #define SFO_RD32(o) ((u32)d[o] | ((u32)d[(o)+1]<<8) | ((u32)d[(o)+2]<<16) | ((u32)d[(o)+3]<<24))
         #define SFO_RD16(o) ((u16)d[o] | ((u16)d[(o)+1]<<8))
         u32 key_tab  = SFO_RD32(0x08);
         u32 data_tab = SFO_RD32(0x0C);
         u32 n        = SFO_RD32(0x10);
-        for (u32 i = 0; i < n; i++) {
+        for (u32 i = 0; i < n && found_mask != all_mask; i++) {
             u32 e = 0x14 + i * 0x10;
             if (e + 0x10 > (u32)sz) break;
             u32 key_off  = SFO_RD16(e + 0x00);
             u32 data_len = SFO_RD32(e + 0x04);
             u32 data_off = SFO_RD32(e + 0x0C);
-            if (key_tab + key_off >= (u32)sz) continue;
-            if (strcmp((const char*)(d + key_tab + key_off), key) != 0) continue;
-            u32 src = data_tab + data_off;
-            if (src >= (u32)sz) break;
-            int copy = (int)data_len;
-            if (copy > (int)((u32)sz - src)) copy = (int)((u32)sz - src);
-            if (copy >= out_size) copy = out_size - 1;
-            if (copy < 0) copy = 0;
-            memcpy(out, d + src, (size_t)copy);
-            out[copy] = '\0';
-            ret = 0;
-            break;
+            if (key_tab > (u32)sz || key_off >= (u32)sz - key_tab) continue;
+            u32 kpos = key_tab + key_off;
+            const char* kstr = (const char*)(d + kpos);
+            const char* knul = (const char*)memchr(kstr, '\0', (size_t)((u32)sz - kpos));
+            if (!knul) continue;
+            size_t klen = (size_t)(knul - kstr);
+            for (unsigned r = 0; r < nreqs; r++) {
+                if (found_mask & (1u << r)) continue;
+                if (klen != reqs[r].key_len || memcmp(kstr, reqs[r].key, klen) != 0) continue;
+                if (data_tab > (u32)sz || data_off >= (u32)sz - data_tab) break;
+                u32 src = data_tab + data_off;
+                size_t copy = (size_t)data_len;
+                size_t avail = (size_t)((u32)sz - src);
+                if (copy > avail) copy = avail;
+                if (copy >= reqs[r].out_cap) copy = reqs[r].out_cap - 1;
+                memcpy(reqs[r].out, d + src, copy);
+                reqs[r].out[copy] = '\0';
+                found_mask |= (1u << r);
+                break;
+            }
         }
         #undef SFO_RD32
         #undef SFO_RD16
     }
-    free(d);
-    return ret;
+    if (heap) free(d);
+    return found_mask;
 }
 
 /* Read title/version fields from the game's PARAM.SFO at boot. Call once
@@ -286,27 +370,39 @@ static int sfo_read_string(const char* sfo_path, const char* key,
  * can't be read (keeps the game working without it). */
 void cellGame_init_from_paramsfo(const char* sfo_path)
 {
-    char tmp[256];
-    if (sfo_read_string(sfo_path, "TITLE_ID", tmp, sizeof(tmp)) == 0 && tmp[0]) {
-        strncpy(s_title_id, tmp, sizeof(s_title_id) - 1);
-        s_title_id[sizeof(s_title_id) - 1] = '\0';
+    char tid[256], title[256], ver[64], sysver[64], appver[64];
+    const SfoKeyOut reqs[5] = {
+        { "TITLE_ID",       sizeof("TITLE_ID") - 1,       tid,    sizeof(tid)    },
+        { "TITLE",          sizeof("TITLE") - 1,          title,  sizeof(title)  },
+        { "VERSION",        sizeof("VERSION") - 1,        ver,    sizeof(ver)    },
+        { "PS3_SYSTEM_VER", sizeof("PS3_SYSTEM_VER") - 1, sysver, sizeof(sysver) },
+        { "APP_VER",        sizeof("APP_VER") - 1,        appver, sizeof(appver) },
+    };
+    unsigned mask = sfo_read_multi(sfo_path, reqs, 5u);
+    if ((mask & (1u << 0)) && tid[0]) {
+        size_t n = strnlen(tid, sizeof(s_title_id) - 1);
+        memcpy(s_title_id, tid, n);
+        s_title_id[n] = '\0';
         printf("[cellGame] title id from PARAM.SFO ('%s'): '%s'\n", sfo_path, s_title_id);
     } else {
         printf("[cellGame] PARAM.SFO not read ('%s'); keeping title id '%s'\n",
                sfo_path, s_title_id);
     }
-    if (sfo_read_string(sfo_path, "TITLE", tmp, sizeof(tmp)) == 0 && tmp[0]) {
-        strncpy(s_title, tmp, sizeof(s_title) - 1); s_title[sizeof(s_title) - 1] = '\0';
+    if ((mask & (1u << 1)) && title[0]) {
+        size_t n = strnlen(title, sizeof(s_title) - 1);
+        memcpy(s_title, title, n); s_title[n] = '\0';
     }
-    if (sfo_read_string(sfo_path, "VERSION", tmp, sizeof(tmp)) == 0 && tmp[0]) {
-        strncpy(s_version, tmp, sizeof(s_version) - 1); s_version[sizeof(s_version) - 1] = '\0';
+    if ((mask & (1u << 2)) && ver[0]) {
+        size_t n = strnlen(ver, sizeof(s_version) - 1);
+        memcpy(s_version, ver, n); s_version[n] = '\0';
     }
-    if (sfo_read_string(sfo_path, "PS3_SYSTEM_VER", tmp, sizeof(tmp)) == 0 && tmp[0]) {
-        strncpy(s_system_ver, tmp, sizeof(s_system_ver) - 1);
-        s_system_ver[sizeof(s_system_ver) - 1] = '\0';
+    if ((mask & (1u << 3)) && sysver[0]) {
+        size_t n = strnlen(sysver, sizeof(s_system_ver) - 1);
+        memcpy(s_system_ver, sysver, n); s_system_ver[n] = '\0';
     }
-    if (sfo_read_string(sfo_path, "APP_VER", tmp, sizeof(tmp)) == 0 && tmp[0]) {
-        strncpy(s_app_ver, tmp, sizeof(s_app_ver) - 1); s_app_ver[sizeof(s_app_ver) - 1] = '\0';
+    if ((mask & (1u << 4)) && appver[0]) {
+        size_t n = strnlen(appver, sizeof(s_app_ver) - 1);
+        memcpy(s_app_ver, appver, n); s_app_ver[n] = '\0';
     }
 }
 
@@ -316,15 +412,19 @@ const char* cellGame_get_title_id(void) { return s_title_id; }
 s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
                        char* dirName)
 {
-    printf("[cellGame] BootCheck()\n");
+    if (GAME_UNLIKELY(game_log_verbose()))
+        printf("[cellGame] BootCheck()\n");
 
     /* Build paths based on title ID */
-    snprintf(s_content_info_path, sizeof(s_content_info_path),
-             "%s/%s", content_root(), s_title_id);
-    snprintf(s_usrdir_path, sizeof(s_usrdir_path),
-             "%s/%s/USRDIR", content_root(), s_title_id);
-    snprintf(s_tmp_path, sizeof(s_tmp_path),
-             "%s/%s_TMP", content_root(), s_title_id);
+    const char* root = content_root();
+    size_t rlen = s_content_path_len;
+    size_t tlen = strlen(s_title_id);
+    size_t base_len = game_copy_path(s_content_info_path, sizeof(s_content_info_path),
+                                     root, rlen, "/", 1, s_title_id, tlen);
+    game_copy_path(s_usrdir_path, sizeof(s_usrdir_path),
+                   s_content_info_path, base_len, "/USRDIR", 7, NULL, 0);
+    game_copy_path(s_tmp_path, sizeof(s_tmp_path),
+                   s_content_info_path, base_len, "_TMP", 4, NULL, 0);
 
 #ifdef _WIN32
     for (char* p = s_content_info_path; *p; p++) if (*p == '/') *p = '\\';
@@ -369,8 +469,9 @@ s32 cellGameBootCheck(u32* type, u32* attributes, CellGameContentSize* size,
 
 s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
 {
-    printf("[cellGame] ContentPermit() -> %s\n",
-           s_check_is_disc ? "/dev_bdvd/PS3_GAME" : "game-data dir");
+    if (GAME_UNLIKELY(game_log_verbose()))
+        printf("[cellGame] ContentPermit() -> %s\n",
+               s_check_is_disc ? "/dev_bdvd/PS3_GAME" : "game-data dir");
 
     if (!s_check_is_disc) {
         /* Ensure directories exist. IMPORTANT: also create them at the SAME host
@@ -384,29 +485,38 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
         {
             extern const char* ppu_vfs_root;
             char vpath[CELL_GAME_PATH_MAX];
-            snprintf(vpath, sizeof vpath, "%s/game/%s/USRDIR", ppu_vfs_root, s_check_dir);
+            size_t vlen = game_copy_path(vpath, sizeof vpath,
+                                         ppu_vfs_root, strlen(ppu_vfs_root),
+                                         "/game/", 6,
+                                         s_check_dir, strlen(s_check_dir));
+            game_copy_path(vpath + vlen, sizeof(vpath) - vlen,
+                           "/USRDIR", 7, NULL, 0, NULL, 0);
             ensure_dirs(vpath);
         }
     }
 
-    /* Both paths are GUEST addresses; format into a host temp, copy into the
-     * guest buffer through vm_base (a raw snprintf to the guest addr faults).
+    /* Both paths are GUEST addresses; write directly through vm_base.
      * The paths must match the content the current session checked: the disc
      * for BootCheck/DataCheck(DISC), the game-data dir otherwise. */
-    char tmp[CELL_GAME_PATH_MAX];
     uint32_t cip_ea = (uint32_t)(uintptr_t)contentInfoPath;
     uint32_t usr_ea = (uint32_t)(uintptr_t)usrdirPath;
     if (cip_ea) {
-        int n = s_check_is_disc
-              ? snprintf(tmp, sizeof tmp, "/dev_bdvd/PS3_GAME")
-              : snprintf(tmp, sizeof tmp, "/dev_hdd0/game/%s", s_check_dir);
-        memcpy(vm_base + cip_ea, tmp, (size_t)n + 1);
+        if (s_check_is_disc) {
+            static const char k_disc_cip[] = "/dev_bdvd/PS3_GAME";
+            memcpy(vm_base + cip_ea, k_disc_cip, sizeof(k_disc_cip));
+        } else {
+            game_copy_path((char*)(vm_base + cip_ea), CELL_GAME_PATH_MAX,
+                           "/dev_hdd0/game/", 15, s_check_dir, strlen(s_check_dir), NULL, 0);
+        }
     }
     if (usr_ea) {
-        int n = s_check_is_disc
-              ? snprintf(tmp, sizeof tmp, "/dev_bdvd/PS3_GAME/USRDIR")
-              : snprintf(tmp, sizeof tmp, "/dev_hdd0/game/%s/USRDIR", s_check_dir);
-        memcpy(vm_base + usr_ea, tmp, (size_t)n + 1);
+        if (s_check_is_disc) {
+            static const char k_disc_usr[] = "/dev_bdvd/PS3_GAME/USRDIR";
+            memcpy(vm_base + usr_ea, k_disc_usr, sizeof(k_disc_usr));
+        } else {
+            game_copy_path((char*)(vm_base + usr_ea), CELL_GAME_PATH_MAX,
+                           "/dev_hdd0/game/", 15, s_check_dir, strlen(s_check_dir), "/USRDIR", 7);
+        }
     }
 
     return CELL_OK;
@@ -419,16 +529,15 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
      * 0x94AEA0 = the guest EA of its dir string). */
     uint32_t dir_ea = (uint32_t)(uintptr_t)dirName;   /* guest addr */
     const char* check_dir = dir_ea ? (const char*)(vm_base + dir_ea) : s_title_id;
-    printf("[cellGame] DataCheck(type=%u, dir='%s')\n", type, check_dir);
+    if (GAME_UNLIKELY(game_log_verbose()))
+        printf("[cellGame] DataCheck(type=%u, dir='%s')\n", type, check_dir);
 
     /* Open a check session for this content; the next ContentPermit reports
      * its paths (disc -> /dev_bdvd/PS3_GAME, else the game-data dir). */
     s_check_is_disc = (type == CELL_GAME_GAMETYPE_DISC);
-    strncpy(s_check_dir, check_dir, sizeof(s_check_dir) - 1);
-    s_check_dir[sizeof(s_check_dir) - 1] = '\0';
-
-    char path[CELL_GAME_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", content_root(), check_dir);
+    size_t dlen = strnlen(check_dir, sizeof(s_check_dir) - 1);
+    memcpy(s_check_dir, check_dir, dlen);
+    s_check_dir[dlen] = '\0';
 
     uint32_t size_ea = (uint32_t)(uintptr_t)size;
     if (size_ea) {
@@ -442,6 +551,10 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
      * disc titles bail out of boot. */
     if (type == 1)
         return CELL_OK;
+
+    const char* root = content_root();
+    char path[CELL_GAME_PATH_MAX];
+    game_copy_path(path, sizeof(path), root, s_content_path_len, "/", 1, check_dir, dlen);
 
     if (dir_exists(path)) {
         return CELL_OK;
@@ -626,11 +739,12 @@ s32 cellGameSetParamString(s32 id, const char* buf)
 
 s32 cellGameGetParamInt(s32 id, s32* value)
 {
-    printf("[cellGame] GetParamInt(id=%d)\n", id);
+    if (GAME_UNLIKELY(game_log_verbose()))
+        printf("[cellGame] GetParamInt(id=%d)\n", id);
 
     /* `value` is a GUEST address; write big-endian via vm_write32. */
     uint32_t value_ea = (uint32_t)(uintptr_t)value;
-    if (!value_ea)
+    if (GAME_UNLIKELY(!value_ea))
         return CELL_GAME_ERROR_PARAM;
 
     uint32_t v = 0;
@@ -652,13 +766,14 @@ s32 cellGameGetParamInt(s32 id, s32* value)
 
 s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
 {
-    printf("[cellGame] GetParamString(id=%d, bufsize=%u)\n", id, bufsize);
+    if (GAME_UNLIKELY(game_log_verbose()))
+        printf("[cellGame] GetParamString(id=%d, bufsize=%u)\n", id, bufsize);
 
     /* `buf` is a GUEST address (raw r4); translate through vm_base. Strings are
      * byte data, so no byte-swap -- just write into the guest buffer. A raw
      * strncpy(buf, ...) faulted on the guest stack address. */
     uint32_t buf_ea = (uint32_t)(uintptr_t)buf;
-    if (!buf_ea || bufsize == 0)
+    if (GAME_UNLIKELY(!buf_ea || bufsize == 0))
         return CELL_GAME_ERROR_PARAM;
     char* hbuf = (char*)(vm_base + buf_ea);
 
@@ -678,15 +793,17 @@ s32 cellGameGetParamString(s32 id, char* buf, u32 bufsize)
             break;
         }
     }
-    strncpy(hbuf, src, bufsize - 1);
-    hbuf[bufsize - 1] = '\0';
+    size_t len = strnlen(src, (size_t)bufsize - 1u);
+    memcpy(hbuf, src, len);
+    hbuf[len] = '\0';
     return CELL_OK;
 }
 
 s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPath,
                             char* tmp_usrdirPath)
 {
-    printf("[cellGame] CreateGameData()\n");
+    if (GAME_UNLIKELY(game_log_verbose()))
+        printf("[cellGame] CreateGameData()\n");
 
     uint32_t init_ea = (uint32_t)(uintptr_t)init;   /* guest addrs */
     if (!init_ea)
@@ -705,29 +822,30 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
      * s_check_dir is the dirName from the check session that immediately
      * precedes this call, which is exactly what firmware creates. */
     const char* create_dir = s_check_dir[0] ? s_check_dir : s_title_id;
+    size_t dlen = strlen(create_dir);
+    const char* root = content_root();
 
     char path[CELL_GAME_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", content_root(), create_dir);
-
+    size_t plen = game_copy_path(path, sizeof(path), root, s_content_path_len,
+                                 "/", 1, create_dir, dlen);
     ensure_dirs(path);
 
     /* Also create USRDIR */
     char usrdir[CELL_GAME_PATH_MAX];
-    snprintf(usrdir, sizeof(usrdir), "%s/USRDIR", path);
+    game_copy_path(usrdir, sizeof(usrdir), path, plen, "/USRDIR", 7, NULL, 0);
     ensure_dirs(usrdir);
 
     /* Host paths are only for host filesystem access. Guest code feeds these
      * results back to cellFs, which resolves PS3 virtual paths through VFS. */
     uint32_t cip_ea = (uint32_t)(uintptr_t)tmp_contentInfoPath;
     uint32_t usr_ea = (uint32_t)(uintptr_t)tmp_usrdirPath;
-    char guest_path[CELL_GAME_PATH_MAX];
     if (cip_ea) {
-        snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s", create_dir);
-        memcpy(vm_base + cip_ea, guest_path, strlen(guest_path) + 1);
+        game_copy_path((char*)(vm_base + cip_ea), CELL_GAME_PATH_MAX,
+                       "/dev_hdd0/game/", 15, create_dir, dlen, NULL, 0);
     }
     if (usr_ea) {
-        snprintf(guest_path, sizeof(guest_path), "/dev_hdd0/game/%s/USRDIR", create_dir);
-        memcpy(vm_base + usr_ea, guest_path, strlen(guest_path) + 1);
+        game_copy_path((char*)(vm_base + usr_ea), CELL_GAME_PATH_MAX,
+                       "/dev_hdd0/game/", 15, create_dir, dlen, "/USRDIR", 7);
     }
 
     return CELL_OK;

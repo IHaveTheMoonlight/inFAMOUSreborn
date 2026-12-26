@@ -374,19 +374,27 @@ static __attribute__((noinline)) int spu_nk_eBAC8_F570(spu_context* ctx) {
     const __m256i v_bswap = _mm256_setr_epi8(
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
-    const __m256i v_shift = _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6);
     for (; i + 8 <= i_end + 1; i += 8, p += 64u) {
-        const __m256 v0 = _mm256_castsi256_ps(_mm256_shuffle_epi8(
-            _mm256_loadu_si256((const __m256i*)(p + 0)), v_bswap));
-        const __m256 v1 = _mm256_castsi256_ps(_mm256_shuffle_epi8(
-            _mm256_loadu_si256((const __m256i*)(p + 32)), v_bswap));
-        const __m256 nxp = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0));
-        const __m256 nyp = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1));
-        const __m256 v_nx = eB_xfq8(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(nxp), _MM_SHUFFLE(3, 1, 2, 0))));
-        const __m256 v_ny = eB_xfq8(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(nyp), _MM_SHUFFLE(3, 1, 2, 0))));
+        /* Paired 128b half loads (0,32)/(16,48) eliminate 2 vpermpds; vpalignr replaces vpermps. */
+        const __m256i v0 = _mm256_shuffle_epi8(
+            _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(p + 0))),
+                _mm_loadu_si128((const __m128i*)(p + 32)), 1), v_bswap);
+        const __m256i v1 = _mm256_shuffle_epi8(
+            _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(p + 16))),
+                _mm_loadu_si128((const __m128i*)(p + 48)), 1), v_bswap);
+        const __m256 v_nx = eB_xfq8(_mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0)));
+        const __m256 v_ny = eB_xfq8(_mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1)));
 
-        const __m256 v_px = _mm256_blend_ps(_mm256_permutevar8x32_ps(v_nx, v_shift), _mm256_set1_ps(px_x), 0x01);
-        const __m256 v_py = _mm256_blend_ps(_mm256_permutevar8x32_ps(v_ny, v_shift), _mm256_set1_ps(py_x), 0x01);
+        const __m256i v_nx_i = _mm256_castps_si256(v_nx);
+        const __m256i v_ny_i = _mm256_castps_si256(v_ny);
+        const __m256i v_px_hi = _mm256_permute2x128_si256(
+            _mm256_castsi128_si256(_mm_slli_si128(_mm_castps_si128(_mm_set_ss(px_x)), 12)), v_nx_i, 0x20);
+        const __m256i v_py_hi = _mm256_permute2x128_si256(
+            _mm256_castsi128_si256(_mm_slli_si128(_mm_castps_si128(_mm_set_ss(py_x)), 12)), v_ny_i, 0x20);
+        const __m256 v_px = _mm256_castsi256_ps(_mm256_alignr_epi8(v_nx_i, v_px_hi, 12));
+        const __m256 v_py = _mm256_castsi256_ps(_mm256_alignr_epi8(v_ny_i, v_py_hi, 12));
         const __m256 dx   = eB_xfq8(_mm256_sub_ps(v_px, v_nx));
         const __m256 dy   = eB_xfq8(_mm256_sub_ps(v_py, v_ny));
         const __m256 d2   = _mm256_add_ps(eB_xfq8(_mm256_mul_ps(dx, dx)), eB_xfq8(_mm256_mul_ps(dy, dy)));

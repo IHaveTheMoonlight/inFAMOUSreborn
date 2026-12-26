@@ -37,6 +37,10 @@ static inline __attribute__((always_inline)) float e2_rd_f32_raw(const uint8_t* 
     return f;
 }
 
+static inline __attribute__((always_inline)) u128 e2_pref_u32(uint32_t v) {
+    return spu__vo(_mm_cvtsi32_si128((int)v));
+}
+
 static inline __attribute__((always_inline)) void e2_wr_f32(uint8_t* ls, uint32_t addr, float f) {
     uint32_t v; memcpy(&v, &f, 4);
     v = __builtin_bswap32(v);
@@ -177,8 +181,9 @@ static inline __attribute__((always_inline)) int e2_constants_ok(
             r105._u32[2] == r102._u32[2] && r105._u32[3] == r102._u32[3]);
 }
 
-/* Exact inline narrowphase + impulse (5128 + 5C00 + 5D0C) for body pair (r81, r80). */
-static inline __attribute__((always_inline)) void e2_narrowphase_5128(
+/* Outlined narrowphase + impulse (5128 + 5C00 + 5D0C) shrinks 4E50 from ~16 KiB (half of Zen 2 L1i).
+ * Intentionally omit __attribute__((cold)) to avoid GCC 15 cold propagation into caller loops. */
+static __attribute__((noinline)) void e2_narrowphase_5128(
     uint8_t* __restrict ls, uint32_t r1, uint32_t r81, uint32_t r80,
     float w_a, float w_s, __m128 i_p0, __m128 i_v80, float i_h,
     float r94_f, float r110_f,
@@ -397,8 +402,8 @@ static __attribute__((noinline)) int spu_nk_e2128_broadphase(spu_context* ctx) {
         ls, r1, r81, r89, &r80, &r82, r88, r94_f, r110_f, consts_ok,
         &collided, &last_wa, &last_ws, &last_r85, &last_r86);
 
-    ctx->gpr[80] = spu_make_preferred_u32(r80);
-    ctx->gpr[82] = spu_make_preferred_u32((uint32_t)r82);
+    ctx->gpr[80] = e2_pref_u32(r80);
+    ctx->gpr[82] = e2_pref_u32((uint32_t)r82);
     if (rc == 1) {
         ctx->gpr[17] = spu__fst(_mm_set1_ps(last_wa));
         ctx->gpr[9]  = spu__fst(_mm_set1_ps(last_ws));
@@ -736,9 +741,9 @@ static __attribute__((noinline)) int spu_nk_e2128_5040(spu_context* ctx) {
     if (__builtin_expect(r82 != 0 || (r108 & 15u) != 0u || r88 <= 0, 0)) return 0;
     const float r94_f = e2_xfq1(ctx->gpr[94]._f32[0]);
     e2_phase_5040(ctx->ls, r108, r88, r94_f);
-    ctx->gpr[80]  = spu_make_preferred_u32(r108 + (uint32_t)r88 * 208u);
-    ctx->gpr[82]  = spu_make_preferred_u32((uint32_t)r88);
-    ctx->gpr[107] = spu_make_preferred_u32(ctx->gpr[107]._u32[0] + 1u);
+    ctx->gpr[80]  = e2_pref_u32(r108 + (uint32_t)r88 * 208u);
+    ctx->gpr[82]  = e2_pref_u32((uint32_t)r88);
+    ctx->gpr[107] = e2_pref_u32(ctx->gpr[107]._u32[0] + 1u);
     return 1;
 }
 
@@ -760,9 +765,9 @@ static __attribute__((noinline)) int spu_nk_e2128_52A8(spu_context* ctx) {
             const __m128 bmax = spu__xfq(spu_nk_ld_f4_raw(ls, r83 + 0x10u));
             const __m128 cmp  = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
             if (__builtin_expect((_mm_movemask_ps(cmp) & 7) == 7, 0)) {
-                ctx->gpr[83] = spu_make_preferred_u32(r83);
-                ctx->gpr[87] = spu_make_preferred_u32((uint32_t)r87);
-                ctx->gpr[89] = spu_make_preferred_u32(r89);
+                ctx->gpr[83] = e2_pref_u32(r83);
+                ctx->gpr[87] = e2_pref_u32((uint32_t)r87);
+                ctx->gpr[89] = e2_pref_u32(r89);
                 ctx->gpr[96] = spu_ilhu(0x3F00);
                 return 1;
             }
@@ -773,17 +778,17 @@ static __attribute__((noinline)) int spu_nk_e2128_52A8(spu_context* ctx) {
             const __m128 bmax = spu__xfq(spu_nk_ld_f4(ls, r83 + 0x10u));
             const __m128 cmp  = _mm_and_ps(_mm_cmpgt_ps(bmax, amin), _mm_cmpgt_ps(amax, bmin));
             if (__builtin_expect((_mm_movemask_ps(cmp) & 7) == 7, 0)) {
-                ctx->gpr[83] = spu_make_preferred_u32(r83);
-                ctx->gpr[87] = spu_make_preferred_u32((uint32_t)r87);
-                ctx->gpr[89] = spu_make_preferred_u32(r89);
+                ctx->gpr[83] = e2_pref_u32(r83);
+                ctx->gpr[87] = e2_pref_u32((uint32_t)r87);
+                ctx->gpr[89] = e2_pref_u32(r89);
                 ctx->gpr[96] = spu_ilhu(0x3F00);
                 return 1;
             }
         }
     }
-    ctx->gpr[83] = spu_make_preferred_u32(r83);
-    ctx->gpr[87] = spu_make_preferred_u32((uint32_t)r101);
-    ctx->gpr[89] = spu_make_preferred_u32(r89);
+    ctx->gpr[83] = e2_pref_u32(r83);
+    ctx->gpr[87] = e2_pref_u32((uint32_t)r101);
+    ctx->gpr[89] = e2_pref_u32(r89);
     ctx->gpr[96] = spu_ilhu(0x3F00);
     return 0;
 }

@@ -29,6 +29,10 @@ static inline __attribute__((always_inline)) int32_t e5_rd_i32(const uint8_t* ls
     return (int32_t)spu_nk_rd32_be(ls, addr);
 }
 
+static inline __attribute__((always_inline)) u128 e5_pref_u32(uint32_t v) {
+    return spu__vo(_mm_cvtsi32_si128((int)v));
+}
+
 static inline __attribute__((always_inline)) void e5_wr_f32(uint8_t* ls, uint32_t addr, float f) {
     uint32_t v; memcpy(&v, &f, 4);
     v = __builtin_bswap32(v);
@@ -243,10 +247,10 @@ static __attribute__((noinline)) int e5_visible_exit(
     const uint32_t r8_val = sub_idx << 2;
     const float thresh = e5_rd_f32(ls, r7_val + 0x1E0u);
 
-    ctx->gpr[84]  = spu_make_preferred_u32(r84);
-    ctx->gpr[89]  = spu_make_preferred_u32(r89);
-    ctx->gpr[112] = spu_make_preferred_u32(r112);
-    ctx->gpr[86]  = spu_make_preferred_u32(r86);
+    ctx->gpr[84]  = e5_pref_u32(r84);
+    ctx->gpr[89]  = e5_pref_u32(r89);
+    ctx->gpr[112] = e5_pref_u32(r112);
+    ctx->gpr[86]  = e5_pref_u32(r86);
     ctx->gpr[87]  = spu__fst(v_newpos);
     ctx->gpr[95]  = ctx->gpr[87];
     ctx->gpr[98]  = e5_splat_f32(t);
@@ -255,8 +259,8 @@ static __attribute__((noinline)) int e5_visible_exit(
     ctx->gpr[110] = e5_splat_f32(size_f);
     ctx->gpr[123] = e5_splat_f32(age_sec);
     ctx->gpr[80]  = do_7548 ? spu__fst(v_vel) : spu_il(0);
-    ctx->gpr[7]   = spu_make_preferred_u32(r7_val);
-    ctx->gpr[8]   = spu_make_preferred_u32(r8_val);
+    ctx->gpr[7]   = e5_pref_u32(r7_val);
+    ctx->gpr[8]   = e5_pref_u32(r8_val);
     spu_nk_st_f4(ls, r1 + 0xA0u, v_vel);
 
     return (thresh > t) ? 1 : 2;
@@ -331,6 +335,7 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
     const __m128i bswap4   = spu_nk_bswap32_mask();
     const __m128i vel_pk_m = _mm_setr_epi8(-1,-1, 1,0, 5,4, 9,8, -1,-1,-1,-1, -1,-1,-1,-1);
     uint32_t prev_life_bits = 0xFFFFFFFFu; /* fp16->f32 always has low 13 bits == 0 */
+    uint32_t prev_rcp_bits  = 0xFFFFFFFFu;
     float prev_inv_life = 0.0f;
     int32_t prev_life_ticks = 0;
 
@@ -345,13 +350,16 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
             const float life_ticks_f = e5_fma1(f_life, 1440.0f, 0.5f);
             prev_life_ticks = (life_ticks_f >= 2147483648.0f) ? 0x7FFFFFFF :
                               (life_ticks_f < -2147483648.0f) ? (int32_t)0x80000000 : (int32_t)life_ticks_f;
-            prev_inv_life = e5_rcp_exact(f_life);
         }
         const int32_t life_ticks = prev_life_ticks;
         const __m128i q0_raw = _mm_loadu_si128((const __m128i*)(ls + r84m));
         const int32_t birth_t = (int32_t)__builtin_bswap32((uint32_t)_mm_extract_epi32(q0_raw, 3));
         if ((int32_t)((uint32_t)life_ticks + (uint32_t)birth_t) <= cur_time) {
             goto next_particle;
+        }
+        if (__builtin_expect(life_bits != prev_rcp_bits, 0)) {
+            prev_rcp_bits = life_bits;
+            prev_inv_life = e5_rcp_exact(f_life);
         }
 
         const uint32_t r86   = (r88 + (r112 << 5)) & SPU_LS_MASK;
@@ -444,9 +452,9 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         r89++;
         r84 += 32u;
         if (r89 == r105) {
-            ctx->gpr[84]  = spu_make_preferred_u32(r84);
-            ctx->gpr[89]  = spu_make_preferred_u32(r89);
-            ctx->gpr[112] = spu_make_preferred_u32(r112);
+            ctx->gpr[84]  = e5_pref_u32(r84);
+            ctx->gpr[89]  = e5_pref_u32(r89);
+            ctx->gpr[112] = e5_pref_u32(r112);
             return 0;
         }
     }

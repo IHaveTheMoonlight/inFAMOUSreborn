@@ -71,28 +71,44 @@ static inline __attribute__((always_inline)) float spu_nk_fma1(float a, float b,
 
 /* Call-free bit-exact scalar spu_fi (replaces spu_fi_scalar's ldexpf call which forces
  * compilers to spill all caller-saved XMM registers around hot SPU loops).
- * Matches spu_fi_scalar bit-for-bit across all 256 exponents, 1024 step_fracs, and MXCSR modes. */
+ * Folds pow2(exp-13) * (1/524288) -> pow2(exp-32) for exp in [33, 244] (zero rounding,
+ * strictly normal exponent >= 1). Matches spu_fi_scalar bit-for-bit across all 256
+ * exponents, 1024 step_fracs, and all 4 MXCSR modes. */
 static inline __attribute__((always_inline)) float spu_nk_fi_exact(uint32_t ra, uint32_t rb) {
     const uint32_t exp = (rb >> 23) & 0xFFu;
     const uint32_t base_bits = rb & 0xFFFFFC00u;
     float base; memcpy(&base, &base_bits, 4);
     const float step_frac = (float)(rb & 0x3FFu);
     float step;
-    if (__builtin_expect(exp >= 14u, 1)) {
-        const uint32_t sb = (exp - 13u) << 23;
+    float y;
+    if (__builtin_expect(exp >= 33u && exp <= 244u, 1)) {
+        const uint32_t sb = (exp - 32u) << 23;
         float scale; memcpy(&scale, &sb, 4);
         step = step_frac * scale;
+        y = (float)(ra & 0x7FFFFu);
     } else {
-        const uint32_t sb = (exp + 113u) << 23;
-        const uint32_t u2 = 0x00800000u;
-        float s1, s2;
-        memcpy(&s1, &sb, 4);
-        memcpy(&s2, &u2, 4);
-        step = (step_frac * s1) * s2;
+        if (exp >= 14u) {
+            const uint32_t sb = (exp - 13u) << 23;
+            float scale; memcpy(&scale, &sb, 4);
+            step = step_frac * scale;
+        } else {
+            const uint32_t sb = (exp + 113u) << 23;
+            const uint32_t u2 = 0x00800000u;
+            float s1, s2;
+            memcpy(&s1, &sb, 4);
+            memcpy(&s2, &u2, 4);
+            step = (step_frac * s1) * s2;
+        }
+        y = (float)(ra & 0x7FFFFu) * (1.0f / 524288.0f);
     }
     if (base < 0.0f) step = -step;
-    const float y = (float)(ra & 0x7FFFFu) * (1.0f / 524288.0f);
-    return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(base), _mm_mul_ss(_mm_set_ss(step), _mm_set_ss(y))));
+    __m128 prod = _mm_mul_ss(_mm_set_ss(step), _mm_set_ss(y));
+#if defined(__GNUC__)
+    /* Keep the signed product opaque: prevents both FMA contraction and clang folding
+     * the step sign-flip into vaddss (1-ULP diff under directed MXCSR modes). */
+    __asm__("" : "+x"(prod));
+#endif
+    return _mm_cvtss_f32(_mm_sub_ss(_mm_set_ss(base), prod));
 }
 
 /* ============================================================================

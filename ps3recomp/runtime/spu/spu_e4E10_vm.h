@@ -36,6 +36,14 @@ static inline __attribute__((always_inline)) void e4_wr_f32(uint8_t* ls, uint32_
     memcpy(ls + (addr & (SPU_LS_MASK & ~3u)), &v, 4);
 }
 
+static inline __attribute__((always_inline)) u128 e4_pref_u32(uint32_t v) {
+#if defined(__SSE4_1__) && defined(SPU__FSIMD) && SPU__FSIMD
+    return spu__vo(_mm_cvtsi32_si128((int)v));
+#else
+    return spu_make_preferred_u32(v);
+#endif
+}
+
 static inline __attribute__((always_inline)) void e4_wr_u32(uint8_t* ls, uint32_t addr, uint32_t v) {
     v = __builtin_bswap32(v);
     memcpy(ls + (addr & (SPU_LS_MASK & ~3u)), &v, 4);
@@ -561,7 +569,7 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
 
     ctx->gpr[89] = spu_il(4);
     ctx->gpr[90] = spu_il(64);
-    ctx->gpr[88] = spu_make_preferred_u32(r88 + 256u);
+    ctx->gpr[88] = e4_pref_u32(r88 + 256u);
     return 1;
 }
 
@@ -723,7 +731,7 @@ static __attribute__((noinline)) int spu_nk_e4E10_4810(spu_context* ctx) {
             _mm256_storeu_si256((__m256i*)(ls + p2_base + off4), v_pk);
         }
         ctx->gpr[25] = spu_il(4096);
-        ctx->gpr[24] = spu_make_preferred_u32(r24 + 16384u);
+        ctx->gpr[24] = e4_pref_u32(r24 + 16384u);
         return 1;
     }
 #elif defined(__SSE4_1__)
@@ -798,7 +806,7 @@ static __attribute__((noinline)) int spu_nk_e4E10_4810(spu_context* ctx) {
             _mm_storeu_si128((__m128i*)(ls + p2_base + off4), v_pk);
         }
         ctx->gpr[25] = spu_il(4096);
-        ctx->gpr[24] = spu_make_preferred_u32(r24 + 16384u);
+        ctx->gpr[24] = e4_pref_u32(r24 + 16384u);
         return 1;
     }
 #endif
@@ -814,7 +822,7 @@ static __attribute__((noinline)) int spu_nk_e4E10_4810(spu_context* ctx) {
     }
 
     ctx->gpr[25] = spu_il(4096);
-    ctx->gpr[24] = spu_make_preferred_u32(r24 + 16384u);
+    ctx->gpr[24] = e4_pref_u32(r24 + 16384u);
     return 1;
 }
 
@@ -1166,18 +1174,24 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
 
-    /* Load + byte-swap + deinterleave straight into split SoA re[64][32] / im[64][32]. */
+    /* Load + byte-swap + deinterleave straight into split SoA re[64][32] / im[64][32].
+     * Paired 128-bit half loads (0,32)/(16,48) eliminate all 64 load vpermpds on Zen 2. */
     for (int r = 0; r < 64; r++) {
         const uint8_t* p = ls + row_off[r];
         for (int c = 0; c < 32; c += 8) {
-            const __m256 v0 = _mm256_castsi256_ps(_mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i*)(p + c * 8)), bswap8));
-            const __m256 v1 = _mm256_castsi256_ps(_mm256_shuffle_epi8(
-                _mm256_loadu_si256((const __m256i*)(p + c * 8 + 32)), bswap8));
-            const __m256 rep = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(2, 0, 2, 0));
-            const __m256 imp = _mm256_shuffle_ps(v0, v1, _MM_SHUFFLE(3, 1, 3, 1));
-            _mm256_store_ps(&re[r][c], _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(rep), _MM_SHUFFLE(3, 1, 2, 0))));
-            _mm256_store_ps(&im[r][c], _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(imp), _MM_SHUFFLE(3, 1, 2, 0))));
+            const uint8_t* pc = p + c * 8;
+            const __m256i v0 = _mm256_shuffle_epi8(
+                _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(pc + 0))),
+                    _mm_loadu_si128((const __m128i*)(pc + 32)), 1), bswap8);
+            const __m256i v1 = _mm256_shuffle_epi8(
+                _mm256_inserti128_si256(
+                    _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(pc + 16))),
+                    _mm_loadu_si128((const __m128i*)(pc + 48)), 1), bswap8);
+            const __m256 rep = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(2, 0, 2, 0));
+            const __m256 imp = _mm256_shuffle_ps(_mm256_castsi256_ps(v0), _mm256_castsi256_ps(v1), _MM_SHUFFLE(3, 1, 3, 1));
+            _mm256_store_ps(&re[r][c], rep);
+            _mm256_store_ps(&im[r][c], imp);
         }
     }
 
@@ -1262,13 +1276,14 @@ static __attribute__((noinline)) int spu_nk_e4E10_8670(spu_context* ctx) {
             e4_transpose8x8_avx(tr);
             e4_transpose8x8_avx(ti);
             for (int k = 0; k < 8; k++) {
-                const __m256 rp = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(tr[k]), _MM_SHUFFLE(3, 1, 2, 0)));
-                const __m256 ip = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(ti[k]), _MM_SHUFFLE(3, 1, 2, 0)));
-                const __m256 v0 = _mm256_unpacklo_ps(rp, ip);
-                const __m256 v1 = _mm256_unpackhi_ps(rp, ip);
+                /* Direct 128-bit half stores eliminate all 64 store vpermpds on Zen 2. */
+                const __m256i b0 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpacklo_ps(tr[k], ti[k])), bswap8);
+                const __m256i b1 = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_unpackhi_ps(tr[k], ti[k])), bswap8);
                 uint8_t* dst = ls + row_off[r + k] + (uint32_t)(cb * 8);
-                _mm256_storeu_si256((__m256i*)(dst + 0),  _mm256_shuffle_epi8(_mm256_castps_si256(v0), bswap8));
-                _mm256_storeu_si256((__m256i*)(dst + 32), _mm256_shuffle_epi8(_mm256_castps_si256(v1), bswap8));
+                _mm_storeu_si128((__m128i*)(dst + 0),  _mm256_castsi256_si128(b0));
+                _mm_storeu_si128((__m128i*)(dst + 16), _mm256_castsi256_si128(b1));
+                _mm_storeu_si128((__m128i*)(dst + 32), _mm256_extracti128_si256(b0, 1));
+                _mm_storeu_si128((__m128i*)(dst + 48), _mm256_extracti128_si256(b1, 1));
             }
         }
     }

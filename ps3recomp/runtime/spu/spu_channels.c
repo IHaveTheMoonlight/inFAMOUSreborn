@@ -4338,35 +4338,42 @@ static inline spu_fn spu_ib_lean_miss(spu_context* ctx)
     t_ib_miss_pc = ctx->pc;
     return NULL;
 }
+static inline __attribute__((always_inline)) int spu_is_special_pc(uint32_t pc)
+{
+    return __builtin_expect(
+        ((pc & 0xFu) == 0u) && (pc < 0xA80u || pc == 0x4A40u || pc == SPU_JOB_RETURN_LS), 0);
+}
 spu_fn spu_ib_lean_resolve(spu_context* ctx)
 {
     ctx->pc &= SPU_LS_MASK;
-    if (!(__builtin_expect(s_ib_fast != 0, 1) && (s_ib_fast > 0 || spu_ib_fast_init()))) return NULL;
+    int ibf = s_ib_fast;
+    if (__builtin_expect(ibf < 0, 0)) ibf = spu_ib_fast_init();
+    if (__builtin_expect(ibf <= 0, 0)) return NULL;
     const uint32_t pc = ctx->pc;
-    if (ctx->irq_saved || pc == 0 || pc == SPURS_PM_EXIT_TO_KERNEL_LS || pc == SPURS_PM_SELECT_WORKLOAD_LS ||
-        pc == SPURS_TASKSET_PM_SYSCALL_LS || pc == 0xA00u || pc == 0x4A40u || pc == SPU_JOB_RETURN_LS ||
-        ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID || ctx->resident_task ||
-        s_task_elf_count || s_task_entry_count ||
-        (ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
-         ctx->resident_code[2].image_id | ctx->resident_code[3].image_id))
+    if (__builtin_expect(
+            ctx->irq_saved || spu_is_special_pc(pc) ||
+            ctx->image_id == SPU_RESOLVER_ONLY_IMAGE_ID || ctx->resident_task ||
+            s_task_elf_count || s_task_entry_count ||
+            (ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
+             ctx->resident_code[2].image_id | ctx->resident_code[3].image_id), 0))
         return spu_ib_lean_miss(ctx);
     spu_wws_job_refresh_ovl_fast(ctx, pc);
     const int img = ctx->image_id, ovl = ctx->resident_ovl;
     const int rc = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active();
     const uint32_t gen = g_spu_fn_reg_gen;
     const uint32_t k = ((pc >> 2) ^ ((uint32_t)img * 0x9E3779B1u) ^ ((uint32_t)ovl * 0x85EBCA6Bu)) & (SPU_IB_N - 1);
-    if (t_ib[k].fn && t_ib[k].pc == pc && t_ib[k].img == img && t_ib[k].ovl == ovl &&
-        t_ib[k].gen == gen && t_ib[k].rc == rc)
+    if (t_ib[k].pc == pc && t_ib[k].gen == gen && t_ib[k].img == img &&
+        t_ib[k].ovl == ovl && t_ib[k].rc == rc)
         return t_ib[k].fn;
     {
         const int abx = g_abx;
         if (__builtin_expect((abx & 0x10) != 0 && pc + 32u <= SPU_LS_SIZE, 1)) {
             const uint32_t kp = ((pc >> 2) ^ (pc >> 10)) & (SPU_IB_PLUG_N - 1);
-            if (t_ib_plug[kp].fn && t_ib_plug[kp].pc == pc &&
+            if (t_ib_plug[kp].pc == pc && t_ib_plug[kp].fn &&
                 t_ib_plug[kp].gen == gen && t_ib_plug[kp].abx == abx &&
-                memcmp(ctx->ls + pc, t_ib_plug[kp].b32, 32) == 0 &&
+                spu_eq32_fast(ctx->ls + pc, t_ib_plug[kp].b32) &&
                 (t_ib_plug[kp].frag_delta == 0u ||
-                 memcmp(ctx->ls + t_ib_plug[kp].frag_delta, t_ib_plug[kp].h32, 32) == 0)) {
+                 spu_eq32_fast(ctx->ls + t_ib_plug[kp].frag_delta, t_ib_plug[kp].h32))) {
                 extern SPU_THREAD_LOCAL uint32_t g_spu_frag_delta;
                 g_spu_frag_delta = t_ib_plug[kp].frag_delta;
                 return t_ib_plug[kp].fn;
@@ -4390,26 +4397,28 @@ void spu_indirect_branch(spu_context* ctx)
      * masking is a no-op for already-valid targets. */
     ctx->pc &= SPU_LS_MASK;
     const int lean_miss = (t_ib_miss_ctx == ctx && t_ib_miss_pc == ctx->pc);
-    t_ib_miss_ctx = NULL;
+    if (__builtin_expect(t_ib_miss_ctx != NULL, 0)) t_ib_miss_ctx = NULL;
     /* v156 lean path (see spu_ib_fast_init). If the caller already ran
      * spu_ib_lean_resolve and it missed for this same target, don't repeat the
      * same pre-pass/cache lookups -- go straight to the full resolver. */
-    if (!lean_miss && __builtin_expect(s_ib_fast != 0, 1) && (s_ib_fast > 0 || spu_ib_fast_init())) {
+    int ibf = s_ib_fast;
+    if (__builtin_expect(ibf < 0, 0)) ibf = spu_ib_fast_init();
+    if (!lean_miss && __builtin_expect(ibf > 0, 1)) {
         const uint32_t pc = ctx->pc;
-        if (!ctx->irq_saved && pc != 0 && pc != SPURS_PM_EXIT_TO_KERNEL_LS && pc != SPURS_PM_SELECT_WORKLOAD_LS &&
-            pc != SPURS_TASKSET_PM_SYSCALL_LS && pc != 0xA00u && pc != 0x4A40u && pc != SPU_JOB_RETURN_LS &&
-            ctx->image_id != SPU_RESOLVER_ONLY_IMAGE_ID && !ctx->resident_task &&
-            !s_task_elf_count && !s_task_entry_count &&
-            !(ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
-              ctx->resident_code[2].image_id | ctx->resident_code[3].image_id)) {
+        if (__builtin_expect(
+                !ctx->irq_saved && !spu_is_special_pc(pc) &&
+                ctx->image_id != SPU_RESOLVER_ONLY_IMAGE_ID && !ctx->resident_task &&
+                !s_task_elf_count && !s_task_entry_count &&
+                !(ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
+                  ctx->resident_code[2].image_id | ctx->resident_code[3].image_id), 1)) {
             spu_wws_job_refresh_ovl_fast(ctx, pc);   /* v183 (same image/pc gate inside) */
             const int img = ctx->image_id, ovl = ctx->resident_ovl;
             const int rc = (s_rc_state == 2 && s_rc_mode == 1) ? 1 : spu_rc_active();   /* v183: inline common case */
             const uint32_t gen = g_spu_fn_reg_gen;
             const uint32_t k = ((pc >> 2) ^ ((uint32_t)img * 0x9E3779B1u) ^ ((uint32_t)ovl * 0x85EBCA6Bu)) & (SPU_IB_N - 1);
             spu_fn fn;
-            if (t_ib[k].fn && t_ib[k].pc == pc && t_ib[k].img == img && t_ib[k].ovl == ovl &&
-                t_ib[k].gen == gen && t_ib[k].rc == rc) {
+            if (t_ib[k].pc == pc && t_ib[k].gen == gen && t_ib[k].img == img &&
+                t_ib[k].ovl == ovl && t_ib[k].rc == rc) {
                 fn = t_ib[k].fn;
             } else {
                 /* Wave 19a: check 256-entry per-thread WWS plugin cache BEFORE double spu_lookup / spu_ib_resolve_full! */

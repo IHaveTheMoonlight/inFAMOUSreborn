@@ -2029,89 +2029,123 @@ static GCM_FORCEINLINE void gcm_fifo_copy_tconst(rsx_state* GCM_RESTRICT const s
 #ifdef GCM_TC_SSE41_X86
     if (__builtin_expect(drain_tv, 1)) {
         u32 i0 = 0, ld = st->transform_constant_load;
-        if (method == 0x1EFCu) { ld = gcm_read_be32_direct(p); i0 = 1u; }
-        if (__builtin_expect(ld < RSX_MAX_VERTEX_CONSTANTS, 1)) {
+        if (method == 0x1EFCu) {
+            ld = gcm_read_be32_direct(p);
+            if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) return;
             st->transform_constant_load = ld;
-            const u32 r0 = (method + 4u * i0 - 0x1F00u) >> 2;
-            const u32 base = ld * 4u + r0;
-            u32 n = count - i0;
-            if (__builtin_expect(base >= RSX_MAX_VERTEX_CONSTANTS * 4u, 0)) return;
-            if (__builtin_expect(base + n > RSX_MAX_VERTEX_CONSTANTS * 4u, 0))
-                n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
-            if (__builtin_expect(!n, 0)) return;
-            u32* const dst = (u32*)&st->vertex_constants[0][0] + base;
-            const u8* const sp = p + 4u * i0;
-            const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            i0 = 1u;
+        } else if (__builtin_expect(ld >= RSX_MAX_VERTEX_CONSTANTS, 0)) {
+            return;
+        }
+        const u32 r0 = (method + 4u * i0 - 0x1F00u) >> 2;
+        const u32 base = ld * 4u + r0;
+        u32 n = count - i0;
+        if (__builtin_expect(base >= RSX_MAX_VERTEX_CONSTANTS * 4u, 0)) return;
+        if (__builtin_expect(base + n > RSX_MAX_VERTEX_CONSTANTS * 4u, 0))
+            n = RSX_MAX_VERTEX_CONSTANTS * 4u - base;
+        if (__builtin_expect(!n, 0)) return;
+        u32* const dst = (u32*)&st->vertex_constants[0][0] + base;
+        const u8* const sp = p + 4u * i0;
+        const __m128i sw128 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        const u32 s_first = base >> 2;
+        const u32 s_last  = (base + n - 1u) >> 2;
+        /* Fast path when slots [s_first..s_last] are already inside the dirty range:
+         * pure bswap+store with zero old-value loads, compares, or mask tracking. */
+        if (st->vertex_constants_dirty &&
+            s_first >= st->vertex_constants_lo && s_last <= st->vertex_constants_hi) {
             u32 k = 0;
-            u32 first_k = n, last_k = 0;
-            u32 first_mask = 0u, last_mask = 0u;
 #ifdef GCM_TC_VEC_X86
             if (n >= 8u) {
                 const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
                                                     3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
                 for (; k + 8u <= n; k += 8u) {
                     const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw);
-                    const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
-                    const u32 eqm = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi32(nv, ov));
-                    if (eqm != 0xFFFFFFFFu) {
-                        const u32 neq = ~eqm;
-                        _mm256_storeu_si256((__m256i*)(dst + k), nv);
-                        if (first_k == n) { first_k = k; first_mask = neq; }
-                        last_k = k;
-                        last_mask = neq;
-                    }
+                    _mm256_storeu_si256((__m256i*)(dst + k), nv);
                 }
             }
             if (k + 4u <= n) {
                 const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
-                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
-                const u32 eqm = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(nv, ov));
-                if (eqm != 0xFFFFu) {
-                    const u32 neq = (~eqm) & 0xFFFFu;
-                    _mm_storeu_si128((__m128i*)(dst + k), nv);
-                    if (first_k == n) { first_k = k; first_mask = neq; }
-                    last_k = k;
-                    last_mask = neq;
-                }
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
                 k += 4u;
             }
 #else
             for (; k + 4u <= n; k += 4u) {
                 const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
-                const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
-                const u32 eqm = (u32)_mm_movemask_epi8(_mm_cmpeq_epi32(nv, ov));
-                if (eqm != 0xFFFFu) {
-                    const u32 neq = (~eqm) & 0xFFFFu;
-                    _mm_storeu_si128((__m128i*)(dst + k), nv);
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
+            }
+#endif
+            for (; k < n; k++) dst[k] = gcm_read_be32_direct(sp + 4u * k);
+            return;
+        }
+
+        u32 k = 0;
+        u32 first_k = n, last_k = 0;
+        u32 first_mask = 0u, last_mask = 0u;
+#ifdef GCM_TC_VEC_X86
+        if (n >= 8u) {
+            const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                                                3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            for (; k + 8u <= n; k += 8u) {
+                const __m256i nv = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(sp + 4u * k)), sw);
+                const __m256i ov = _mm256_loadu_si256((const __m256i*)(dst + k));
+                const u32 eqm = (u32)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(nv, ov)));
+                if (eqm != 0xFFu) {
+                    const u32 neq = eqm ^ 0xFFu;
+                    _mm256_storeu_si256((__m256i*)(dst + k), nv);
                     if (first_k == n) { first_k = k; first_mask = neq; }
                     last_k = k;
                     last_mask = neq;
                 }
             }
-#endif
-            for (; k < n; k++) {
-                const u32 nv = gcm_read_be32_direct(sp + 4u * k);
-                if (dst[k] != nv) {
-                    dst[k] = nv;
-                    if (first_k == n) { first_k = k; first_mask = 1u; }
-                    last_k = k;
-                    last_mask = 1u;
-                }
-            }
-            if (first_k < n) {
-                const u32 c0 = base + first_k + ((u32)__builtin_ctz(first_mask) >> 2);
-                const u32 c1 = base + last_k + ((31u - (u32)__builtin_clz(last_mask)) >> 2);
-                const u32 s0 = c0 >> 2, s1 = c1 >> 2;
-                if (!st->vertex_constants_dirty) {
-                    st->vertex_constants_lo = s0; st->vertex_constants_hi = s1;
-                    st->vertex_constants_dirty = 1;
-                } else {
-                    if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
-                    if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1;
-                }
-            }
-            return;
         }
+        if (k + 4u <= n) {
+            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+            const u32 eqm = (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(nv, ov)));
+            if (eqm != 0xFu) {
+                const u32 neq = eqm ^ 0xFu;
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                if (first_k == n) { first_k = k; first_mask = neq; }
+                last_k = k;
+                last_mask = neq;
+            }
+            k += 4u;
+        }
+#else
+        for (; k + 4u <= n; k += 4u) {
+            const __m128i nv = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(sp + 4u * k)), sw128);
+            const __m128i ov = _mm_loadu_si128((const __m128i*)(dst + k));
+            const u32 eqm = (u32)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(nv, ov)));
+            if (eqm != 0xFu) {
+                const u32 neq = eqm ^ 0xFu;
+                _mm_storeu_si128((__m128i*)(dst + k), nv);
+                if (first_k == n) { first_k = k; first_mask = neq; }
+                last_k = k;
+                last_mask = neq;
+            }
+        }
+#endif
+        for (; k < n; k++) {
+            const u32 nv = gcm_read_be32_direct(sp + 4u * k);
+            if (dst[k] != nv) {
+                dst[k] = nv;
+                if (first_k == n) { first_k = k; first_mask = 1u; }
+                last_k = k;
+                last_mask = 1u;
+            }
+        }
+        if (first_k < n) {
+            const u32 s0 = (base + first_k + (u32)__builtin_ctz(first_mask)) >> 2;
+            const u32 s1 = (base + last_k + (31u - (u32)__builtin_clz(last_mask))) >> 2;
+            if (!st->vertex_constants_dirty) {
+                st->vertex_constants_lo = s0; st->vertex_constants_hi = s1;
+                st->vertex_constants_dirty = 1;
+            } else {
+                if (s0 < st->vertex_constants_lo) st->vertex_constants_lo = s0;
+                if (s1 > st->vertex_constants_hi) st->vertex_constants_hi = s1;
+            }
+        }
+        return;
     }
 #else
     (void)drain_tv;

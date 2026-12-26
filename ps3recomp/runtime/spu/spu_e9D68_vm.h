@@ -344,12 +344,44 @@ __attribute__((noinline)) static int spu_nk_e9D68_80B8_args(
         const __m256 yc2 = e9_bcast128_ps(c2);
         const __m256 yc3 = e9_bcast128_ps(c3);
         const __m256 yones = _mm256_set1_ps(1.0f);
-        const int do_pf = (K >= 128);
+        const int pf_end = (K >= 128) ? (K - 6) : 0;
+        for (; i + 1 < pf_end; i += 2) {
+            _mm_prefetch((const char*)(sp + (uint32_t)(i + 4) * 64u), _MM_HINT_T0);
+            _mm_prefetch((const char*)(sp + (uint32_t)(i + 5) * 64u), _MM_HINT_T0);
+            const uint8_t* s0 = sp + (uint32_t)i * 64u;
+            const uint8_t* s1 = s0 + 64u;
+            uint8_t* d0 = dp + (uint32_t)i * 64u;
+            uint8_t* d1 = d0 + 64u;
+
+            __m256 v0 = e9_ld_pair_f(s0 + 0u,  s1 + 0u);
+            __m256 v1 = e9_ld_pair_f(s0 + 16u, s1 + 16u);
+            __m256 v2 = e9_ld_pair_f(s0 + 32u, s1 + 32u);
+            __m256 v3 = e9_ld_pair_f(s0 + 48u, s1 + 48u);
+
+            __m256 s = _mm256_blend_ps(v3, yones, 0x88);
+            __m256 a = _mm256_mul_ps(v0, s);
+            __m256 b = _mm256_mul_ps(s, v1);
+            __m256 c = _mm256_mul_ps(s, v2);
+
+            __m256 o0 = _mm256_fmadd_ps(yc2, _mm256_permute_ps(c, 0x00),
+                        _mm256_fmadd_ps(yc1, _mm256_permute_ps(b, 0x00),
+                                        _mm256_mul_ps(yc0, _mm256_permute_ps(a, 0x00))));
+            __m256 o1 = _mm256_fmadd_ps(yc2, _mm256_permute_ps(c, 0x55),
+                        _mm256_fmadd_ps(yc1, _mm256_permute_ps(b, 0x55),
+                                        _mm256_mul_ps(yc0, _mm256_permute_ps(a, 0x55))));
+            __m256 o2 = _mm256_fmadd_ps(yc2, _mm256_permute_ps(c, 0xAA),
+                        _mm256_fmadd_ps(yc1, _mm256_permute_ps(b, 0xAA),
+                                        _mm256_mul_ps(yc0, _mm256_permute_ps(a, 0xAA))));
+            __m256 o3 = _mm256_fmadd_ps(yc2, _mm256_permute_ps(c, 0xFF),
+                        _mm256_fmadd_ps(yc1, _mm256_permute_ps(b, 0xFF),
+                        _mm256_fmadd_ps(yc0, _mm256_permute_ps(a, 0xFF), yc3)));
+
+            e9_st_pair_f(d0 + 0u,  d1 + 0u,  o0);
+            e9_st_pair_f(d0 + 16u, d1 + 16u, o1);
+            e9_st_pair_f(d0 + 32u, d1 + 32u, o2);
+            e9_st_pair_f(d0 + 48u, d1 + 48u, o3);
+        }
         for (; i + 1 < K; i += 2) {
-            if (__builtin_expect(do_pf, 0) && i + 6 < K) {
-                _mm_prefetch((const char*)(sp + (uint32_t)(i + 4) * 64u), _MM_HINT_T0);
-                _mm_prefetch((const char*)(sp + (uint32_t)(i + 5) * 64u), _MM_HINT_T0);
-            }
             const uint8_t* s0 = sp + (uint32_t)i * 64u;
             const uint8_t* s1 = s0 + 64u;
             uint8_t* d0 = dp + (uint32_t)i * 64u;
@@ -482,9 +514,10 @@ __attribute__((noinline)) static int spu_nk_e9D68_8248_args(
         const __m256 yp1w = _mm256_and_ps(yp1, yz_mask);
         const __m256 yp2w = _mm256_and_ps(yp2, yz_mask);
 
-        const int do_pf = (K >= 128);
+        const __m256i bs256 = e9_bswap_mask256();
+        const int pf_end = (K >= 128) ? (K - 6) : 0;
         for (; i + 1 < K; i += 2) {
-            if (__builtin_expect(do_pf, 0) && i + 6 < K) {
+            if (i < pf_end) {
                 _mm_prefetch((const char*)(sp1 + (uint32_t)(i + 4) * 64u), _MM_HINT_T0);
                 _mm_prefetch((const char*)(sp2 + (uint32_t)(i + 4) * 48u), _MM_HINT_T0);
             }
@@ -532,11 +565,15 @@ __attribute__((noinline)) static int spu_nk_e9D68_8248_args(
 
             __m256 o0, o1, o2, o3;
             e9_transpose4_256(t0, t1, t2, yrow3, &o0, &o1, &o2, &o3);
-
-            e9_st_pair_f(d0 + 0u,  d1 + 0u,  o0);
-            e9_st_pair_f(d0 + 16u, d1 + 16u, o1);
-            e9_st_pair_f(d0 + 32u, d1 + 32u, o2);
-            e9_st_pair_f(d0 + 48u, d1 + 48u, o3);
+            /* Byte-swap before permute2x128 so Clang emits a single mask load and clean 256b stores. */
+            const __m256i b0 = _mm256_shuffle_epi8(_mm256_castps_si256(o0), bs256);
+            const __m256i b1 = _mm256_shuffle_epi8(_mm256_castps_si256(o1), bs256);
+            const __m256i b2 = _mm256_shuffle_epi8(_mm256_castps_si256(o2), bs256);
+            const __m256i b3 = _mm256_shuffle_epi8(_mm256_castps_si256(o3), bs256);
+            _mm256_storeu_si256((__m256i*)(d0 +  0u), _mm256_permute2x128_si256(b0, b1, 0x20));
+            _mm256_storeu_si256((__m256i*)(d0 + 32u), _mm256_permute2x128_si256(b2, b3, 0x20));
+            _mm256_storeu_si256((__m256i*)(d1 +  0u), _mm256_permute2x128_si256(b0, b1, 0x31));
+            _mm256_storeu_si256((__m256i*)(d1 + 32u), _mm256_permute2x128_si256(b2, b3, 0x31));
         }
     }
 #endif

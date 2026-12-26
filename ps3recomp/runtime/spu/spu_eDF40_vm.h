@@ -560,14 +560,14 @@ static inline int spu_nk_eDF40_8140_args(
 
         const uint32_t src_sz = (op == 5u) ? 36u : 16u;
         if (__builtin_expect(src > SPU_LS_SIZE - src_sz, 0)) return 0;
-        if (src < min_src) min_src = src;
-        if (src + src_sz > max_src_end) max_src_end = src + src_sz;
 
         int emit = 1;
         if (do_cmp != 0u && op != 5u) {
             if (__builtin_expect(prev > SPU_LS_SIZE - 16u, 0)) return 0;
-            if (prev < min_prev) min_prev = prev;
-            if (prev + 16u > max_prev_end) max_prev_end = prev + 16u;
+            if (n_emit != 0u) {
+                if (prev < min_prev) min_prev = prev;
+                if (prev + 16u > max_prev_end) max_prev_end = prev + 16u;
+            }
 
             const __m128i ra = _mm_loadu_si128((const __m128i*)(ls + src));
             const __m128i rb = _mm_loadu_si128((const __m128i*)(ls + prev));
@@ -583,6 +583,10 @@ static inline int spu_nk_eDF40_8140_args(
                                             _mm_shuffle_epi8(rb, bswap));
                 emit = ((m & need_mask) != need_mask);
             }
+        }
+        if (n_emit != 0u || emit) {
+            if (src < min_src) min_src = src;
+            if (src + src_sz > max_src_end) max_src_end = src + src_sz;
         }
         if (!emit) continue;
 

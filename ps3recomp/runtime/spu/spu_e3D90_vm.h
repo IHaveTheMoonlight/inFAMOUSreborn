@@ -192,8 +192,8 @@ static __attribute__((noinline)) void e3_load_cache(
     if (wc->bsp_aligned) {
         uint64_t np;
         memcpy(&np, ls + wc->plane_qw[5], 8);
-        wc->bsp_p0_neg_off = __builtin_bswap32((uint32_t)np);
-        wc->bsp_p0_pos_off = __builtin_bswap32((uint32_t)(np >> 32));
+        wc->bsp_p0_neg_off = __builtin_bswap32((uint32_t)np) << 5;
+        wc->bsp_p0_pos_off = __builtin_bswap32((uint32_t)(np >> 32)) << 5;
     } else {
         wc->bsp_p0_neg_off = 0u;
         wc->bsp_p0_pos_off = 0u;
@@ -275,85 +275,15 @@ static __attribute__((noinline, cold)) int e3_test_bsp_unaligned(
     }
 }
 
-/* Exact inline 4778 using preloaded 4-wide SoA frustum planes + combined BSP node load.
- * Note: x86 _mm_max_ps(a, b) is (a > b) ? a : b; _mm_min_ps(b, a) is (b < a) ? b : a.
- * Both match gt(pmin, pmax) ? pmin : pmax / gt ? pmax : pmin bit-for-bit incl. NaN & -0.
- * When ordered != 0 (all lanes 0..2 of bmin/bmax are finite with bmin <= bmax), blendvps
- * selects the exact p/n-vertex per plane (saves 3 mulps + 3 maxps on frustum test and
- * avoids computing both pmin/pmax when min_dot > 0 in BSP). */
-static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
-    const uint8_t* __restrict ls, const e3_walk_cache* __restrict wc,
+/* Outlined depth>=1 aligned BSP traversal: keeps stk[256] and loop body off walk_all's
+ * hot L1i footprint and cuts XMM register pressure in case 1 / case 2. */
+static __attribute__((noinline, cold)) int e3_test_bsp_deep(
+    const uint8_t* __restrict ls, uint32_t node, uint32_t stk0, uint32_t sp0,
     __m128 bmin, __m128 bmax, int ordered)
 {
-    const __m128 bmin_x = _mm_shuffle_ps(bmin, bmin, 0x00);
-    const __m128 bmin_y = _mm_shuffle_ps(bmin, bmin, 0x55);
-    const __m128 bmin_z = _mm_shuffle_ps(bmin, bmin, 0xAA);
-    const __m128 bmax_x = _mm_shuffle_ps(bmax, bmax, 0x00);
-    const __m128 bmax_y = _mm_shuffle_ps(bmax, bmax, 0x55);
-    const __m128 bmax_z = _mm_shuffle_ps(bmax, bmax, 0xAA);
-
-    __m128 hx, hy, hz;
-    if (__builtin_expect(ordered, 1)) {
-        hx = _mm_mul_ps(wc->fp_x, _mm_blendv_ps(bmax_x, bmin_x, wc->fp_x));
-        hy = _mm_mul_ps(wc->fp_y, _mm_blendv_ps(bmax_y, bmin_y, wc->fp_y));
-        hz = _mm_mul_ps(wc->fp_z, _mm_blendv_ps(bmax_z, bmin_z, wc->fp_z));
-    } else {
-        hx = _mm_max_ps(_mm_mul_ps(wc->fp_x, bmin_x), _mm_mul_ps(wc->fp_x, bmax_x));
-        hy = _mm_max_ps(_mm_mul_ps(wc->fp_y, bmin_y), _mm_mul_ps(wc->fp_y, bmax_y));
-        hz = _mm_max_ps(_mm_mul_ps(wc->fp_z, bmin_z), _mm_mul_ps(wc->fp_z, bmax_z));
-    }
-    const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
-    if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
-
-    if (__builtin_expect(!wc->bsp_aligned, 0)) {
-        return e3_test_bsp_unaligned(ls, wc->bsp_entry, bmin, bmax);
-    }
-
-    uint32_t node = wc->bsp_entry;
     uint32_t stk[256];
-    uint32_t sp = 0;
-
-    /* Peeled iteration 0 using preloaded, pre-bswapped, pre-xfq'd BSP root node (p0).
-     * When the root BSP node is a trivial visible/occluding leaf, skips the loop & LS loads completely! */
-    {
-        const __m128 pl = wc->bsp_p0;
-        const __m128 pd = _mm_shuffle_ps(pl, pl, 0xFF);
-        __m128 lo;
-        if (__builtin_expect(ordered, 1)) {
-            lo = _mm_mul_ps(pl, _mm_blendv_ps(bmin, bmax, pl));
-        } else {
-            lo = _mm_min_ps(_mm_mul_ps(pl, bmax), _mm_mul_ps(pl, bmin));
-        }
-        const __m128 lo_sum = _mm_add_ss(
-            _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55)), _mm_shuffle_ps(lo, lo, 0xAA));
-        const float min_dot = _mm_cvtss_f32(_mm_sub_ss(lo_sum, pd));
-        const uint32_t pos_off = wc->bsp_p0_pos_off;
-
-        if (min_dot > 0.0f) {
-            if (pos_off == 0u) return 1;
-            node += (pos_off << 5);
-        } else {
-            __m128 hi;
-            if (__builtin_expect(ordered, 1)) {
-                hi = _mm_mul_ps(pl, _mm_blendv_ps(bmax, bmin, pl));
-            } else {
-                hi = _mm_max_ps(_mm_mul_ps(pl, bmin), _mm_mul_ps(pl, bmax));
-            }
-            const __m128 hi_sum = _mm_add_ss(
-                _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
-            const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
-            const uint32_t neg_off = wc->bsp_p0_neg_off;
-            if (0.0f > max_dot) {
-                if (neg_off == 0u) return 0;
-                node += (neg_off << 5);
-            } else {
-                if (pos_off == 0u) return 1;
-                if (neg_off != 0u) stk[sp++] = node + (neg_off << 5);
-                node += (pos_off << 5);
-            }
-        }
-    }
-
+    uint32_t sp = sp0;
+    if (sp0 != 0u) stk[0] = stk0;
     const __m128i bswap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
     for (;;) {
         const __m128i raw = _mm_loadu_si128((const __m128i*)(ls + (node & (SPU_LS_MASK & ~0xFu))));
@@ -404,6 +334,86 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
             }
         }
     }
+}
+
+/* Outlined unordered (!ordered) frustum + BSP root test so the hot case 1 / case 2
+ * fast path is strictly branch-free ordered blendvps. */
+static __attribute__((noinline, cold)) int e3_test_frustum_bsp_unordered(
+    const uint8_t* __restrict ls, const e3_walk_cache* __restrict wc,
+    __m128 bmin, __m128 bmax)
+{
+    const __m128 bmin_x = _mm_shuffle_ps(bmin, bmin, 0x00);
+    const __m128 bmin_y = _mm_shuffle_ps(bmin, bmin, 0x55);
+    const __m128 bmin_z = _mm_shuffle_ps(bmin, bmin, 0xAA);
+    const __m128 bmax_x = _mm_shuffle_ps(bmax, bmax, 0x00);
+    const __m128 bmax_y = _mm_shuffle_ps(bmax, bmax, 0x55);
+    const __m128 bmax_z = _mm_shuffle_ps(bmax, bmax, 0xAA);
+    const __m128 hx = _mm_max_ps(_mm_mul_ps(wc->fp_x, bmin_x), _mm_mul_ps(wc->fp_x, bmax_x));
+    const __m128 hy = _mm_max_ps(_mm_mul_ps(wc->fp_y, bmin_y), _mm_mul_ps(wc->fp_y, bmax_y));
+    const __m128 hz = _mm_max_ps(_mm_mul_ps(wc->fp_z, bmin_z), _mm_mul_ps(wc->fp_z, bmax_z));
+    const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
+    if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
+    if (!wc->bsp_aligned) return e3_test_bsp_unaligned(ls, wc->bsp_entry, bmin, bmax);
+    return e3_test_bsp_deep(ls, wc->bsp_entry, 0u, 0u, bmin, bmax, 0);
+}
+
+/* Exact inline 4778 using preloaded 4-wide SoA frustum planes + peeled BSP root node (p0).
+ * Note: x86 _mm_max_ps(a, b) is (a > b) ? a : b; _mm_min_ps(b, a) is (b < a) ? b : a.
+ * Both match gt(pmin, pmax) ? pmin : pmax / gt ? pmax : pmin bit-for-bit incl. NaN & -0.
+ * When ordered != 0 (all lanes 0..2 of bmin/bmax are finite with bmin <= bmax), blendvps
+ * selects the exact p/n-vertex per plane (saves 3 mulps + 3 maxps on frustum test and
+ * avoids computing both pmin/pmax when min_dot > 0 in BSP). */
+static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
+    const uint8_t* __restrict ls, const e3_walk_cache* __restrict wc,
+    __m128 bmin, __m128 bmax, int ordered)
+{
+    if (__builtin_expect(!ordered, 0)) {
+        return e3_test_frustum_bsp_unordered(ls, wc, bmin, bmax);
+    }
+
+    const __m128 bmin_x = _mm_shuffle_ps(bmin, bmin, 0x00);
+    const __m128 bmin_y = _mm_shuffle_ps(bmin, bmin, 0x55);
+    const __m128 bmin_z = _mm_shuffle_ps(bmin, bmin, 0xAA);
+    const __m128 bmax_x = _mm_shuffle_ps(bmax, bmax, 0x00);
+    const __m128 bmax_y = _mm_shuffle_ps(bmax, bmax, 0x55);
+    const __m128 bmax_z = _mm_shuffle_ps(bmax, bmax, 0xAA);
+
+    const __m128 hx = _mm_mul_ps(wc->fp_x, _mm_blendv_ps(bmax_x, bmin_x, wc->fp_x));
+    const __m128 hy = _mm_mul_ps(wc->fp_y, _mm_blendv_ps(bmax_y, bmin_y, wc->fp_y));
+    const __m128 hz = _mm_mul_ps(wc->fp_z, _mm_blendv_ps(bmax_z, bmin_z, wc->fp_z));
+    const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
+    if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
+
+    if (__builtin_expect(!wc->bsp_aligned, 0)) {
+        return e3_test_bsp_unaligned(ls, wc->bsp_entry, bmin, bmax);
+    }
+
+    /* Peeled iteration 0 using preloaded, pre-bswapped, pre-shifted, pre-xfq'd BSP root (p0).
+     * When the root BSP node is a trivial visible/occluding leaf, skips the deep loop entirely! */
+    const uint32_t node = wc->bsp_entry;
+    const __m128 pl = wc->bsp_p0;
+    const __m128 pd = _mm_shuffle_ps(pl, pl, 0xFF);
+    const __m128 lo = _mm_mul_ps(pl, _mm_blendv_ps(bmin, bmax, pl));
+    const __m128 lo_sum = _mm_add_ss(
+        _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55)), _mm_shuffle_ps(lo, lo, 0xAA));
+    const float min_dot = _mm_cvtss_f32(_mm_sub_ss(lo_sum, pd));
+    const uint32_t pos_off = wc->bsp_p0_pos_off;
+
+    if (min_dot > 0.0f) {
+        if (pos_off == 0u) return 1;
+        return e3_test_bsp_deep(ls, node + pos_off, 0u, 0u, bmin, bmax, 1);
+    }
+    const __m128 hi = _mm_mul_ps(pl, _mm_blendv_ps(bmax, bmin, pl));
+    const __m128 hi_sum = _mm_add_ss(
+        _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
+    const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
+    const uint32_t neg_off = wc->bsp_p0_neg_off;
+    if (0.0f > max_dot) {
+        if (neg_off == 0u) return 0;
+        return e3_test_bsp_deep(ls, node + neg_off, 0u, 0u, bmin, bmax, 1);
+    }
+    if (pos_off == 0u) return 1;
+    return e3_test_bsp_deep(ls, node + pos_off, node + neg_off, (neg_off != 0u) ? 1u : 0u, bmin, bmax, 1);
 }
 
 static inline __attribute__((always_inline)) int e3_qaabb_vis_cached(
@@ -1083,12 +1093,14 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         return 1;
     }
 
+    uint32_t __attribute__((aligned(16))) off[120];
     uint16_t __attribute__((aligned(32))) cnt[128];
     const uint8_t* __restrict in_p = ls + in;
     if (count >= 64u) {
-        /* 4-way branchless histogram (Pass 1 / 4270): 32B-aligned rows for AVX2 reduction,
-         * single-branch key bounds test, 4x broken L1D store-to-load forwarding latency. */
-        uint16_t __attribute__((aligned(32))) c[4][128];
+        /* 4-way branchless uint32 histogram (Pass 1 / 4270): 32B-aligned rows eliminate
+         * 16-bit operand-size prefixes and partial-word STLF stalls on Zen 2; single-branch
+         * key bounds check; AVX2/SSE4.1 packus reduction into uint16 cnt[]. */
+        uint32_t __attribute__((aligned(32))) c[4][128];
         memset(c, 0, sizeof(c));
         uint32_t i = 0u;
         for (; i + 3u < count; i += 4u) {
@@ -1108,23 +1120,32 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         }
 #if defined(__AVX2__)
         for (uint32_t b = 0u; b < 128u; b += 16u) {
-            const __m256i s01 = _mm256_add_epi16(
-                _mm256_load_si256((const __m256i*)(c[0] + b)),
-                _mm256_load_si256((const __m256i*)(c[1] + b)));
-            const __m256i s23 = _mm256_add_epi16(
-                _mm256_load_si256((const __m256i*)(c[2] + b)),
-                _mm256_load_si256((const __m256i*)(c[3] + b)));
-            _mm256_store_si256((__m256i*)(cnt + b), _mm256_add_epi16(s01, s23));
+            const __m256i a0 = _mm256_add_epi32(
+                _mm256_add_epi32(_mm256_load_si256((const __m256i*)(c[0] + b)),
+                                 _mm256_load_si256((const __m256i*)(c[1] + b))),
+                _mm256_add_epi32(_mm256_load_si256((const __m256i*)(c[2] + b)),
+                                 _mm256_load_si256((const __m256i*)(c[3] + b))));
+            const __m256i a1 = _mm256_add_epi32(
+                _mm256_add_epi32(_mm256_load_si256((const __m256i*)(c[0] + b + 8u)),
+                                 _mm256_load_si256((const __m256i*)(c[1] + b + 8u))),
+                _mm256_add_epi32(_mm256_load_si256((const __m256i*)(c[2] + b + 8u)),
+                                 _mm256_load_si256((const __m256i*)(c[3] + b + 8u))));
+            _mm256_store_si256((__m256i*)(cnt + b),
+                               _mm256_permute4x64_epi64(_mm256_packus_epi32(a0, a1), 0xD8));
         }
 #else
         for (uint32_t b = 0u; b < 120u; b += 8u) {
-            const __m128i s01 = _mm_add_epi16(
-                _mm_load_si128((const __m128i*)(c[0] + b)),
-                _mm_load_si128((const __m128i*)(c[1] + b)));
-            const __m128i s23 = _mm_add_epi16(
-                _mm_load_si128((const __m128i*)(c[2] + b)),
-                _mm_load_si128((const __m128i*)(c[3] + b)));
-            _mm_store_si128((__m128i*)(cnt + b), _mm_add_epi16(s01, s23));
+            const __m128i a0 = _mm_add_epi32(
+                _mm_add_epi32(_mm_load_si128((const __m128i*)(c[0] + b)),
+                              _mm_load_si128((const __m128i*)(c[1] + b))),
+                _mm_add_epi32(_mm_load_si128((const __m128i*)(c[2] + b)),
+                              _mm_load_si128((const __m128i*)(c[3] + b))));
+            const __m128i a1 = _mm_add_epi32(
+                _mm_add_epi32(_mm_load_si128((const __m128i*)(c[0] + b + 4u)),
+                              _mm_load_si128((const __m128i*)(c[1] + b + 4u))),
+                _mm_add_epi32(_mm_load_si128((const __m128i*)(c[2] + b + 4u)),
+                              _mm_load_si128((const __m128i*)(c[3] + b + 4u))));
+            _mm_store_si128((__m128i*)(cnt + b), _mm_packus_epi32(a0, a1));
         }
 #endif
     } else {
@@ -1137,11 +1158,12 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
     }
 
     /* SIMD prefix sum (42D8): 120 = 15 * 8 uint16_t lanes, zero remainder.
-     * Writes exclusive prefix to off[b] and inclusive BE u16 prefix directly to hdr_p. */
-    uint16_t __attribute__((aligned(16))) off[120];
+     * Pre-scales exclusive offsets by 12 into 32-bit off[b] (count <= 4096 => max 49152
+     * fits in uint16_t before zero-extend) and writes inclusive BE u16 prefix to hdr_p. */
     uint8_t* __restrict hdr_p = ls + hdr;
     const __m128i bswap16 = _mm_setr_epi8(1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14);
     const __m128i last16  = _mm_setr_epi8(14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15, 14,15);
+    const __m128i k12     = _mm_set1_epi16(12);
     __m128i carry = _mm_setzero_si128();
     for (uint32_t b = 0u; b < 120u; b += 8u) {
         const __m128i orig = _mm_load_si128((const __m128i*)(cnt + b));
@@ -1150,30 +1172,73 @@ static __attribute__((noinline, unused)) int spu_nk_e3D90_4210(spu_context* __re
         v = _mm_add_epi16(v, _mm_slli_si128(v, 8));
         v = _mm_add_epi16(v, carry);
         carry = _mm_shuffle_epi8(v, last16);
-        _mm_store_si128((__m128i*)(off + b), _mm_sub_epi16(v, orig));
+        const __m128i ex = _mm_mullo_epi16(_mm_sub_epi16(v, orig), k12);
+        _mm_store_si128((__m128i*)(off + b), _mm_cvtepu16_epi32(ex));
+        _mm_store_si128((__m128i*)(off + b + 4u), _mm_cvtepu16_epi32(_mm_srli_si128(ex, 8)));
         _mm_storeu_si128((__m128i*)(hdr_p + b * 2u), _mm_shuffle_epi8(v, bswap16));
     }
 
-    /* Pass 2 (4320): scatter 12-byte payloads verbatim with single-entry key run cache */
+    /* Pass 2 (4320): 2x-unrolled pre-scaled uint32 scatter for random keys (zero prev_k
+     * mispredicts, zero *12 lea), dropping into a register-only run-drain loop whenever
+     * k0 == k1 (zero off[] STLF stalls on clustered/mixed runs). */
     uint8_t* __restrict out_p = ls + out;
-    uint32_t prev_k = in_p[0];
-    uint32_t cur_idx = (uint32_t)off[prev_k];
-    for (uint32_t i = 0u; i < count; i++) {
-        const uint8_t* src = in_p + i * 16u;
-        const uint32_t k = src[0];
-        if (k != prev_k) {
-            off[prev_k] = (uint16_t)cur_idx;
-            prev_k = k;
-            cur_idx = (uint32_t)off[k];
+    const uint8_t* src = in_p;
+    const uint8_t* const end_ptr = in_p + count * 16u;
+    const uint8_t* const end_m1  = end_ptr - 16u;
+    while (src < end_m1) {
+        const uint32_t k0 = src[0];
+        const uint32_t k1 = src[16];
+        const uint32_t b0 = off[k0];
+        if (__builtin_expect(k0 != k1, 1)) {
+            const uint32_t b1 = off[k1];
+            off[k0] = b0 + 12u;
+            off[k1] = b1 + 12u;
+            uint64_t lo0, lo1;
+            uint32_t hi0, hi1;
+            memcpy(&lo0, src + 4u, 8);
+            memcpy(&hi0, src + 12u, 4);
+            memcpy(&lo1, src + 20u, 8);
+            memcpy(&hi1, src + 28u, 4);
+            memcpy(out_p + b0, &lo0, 8);
+            memcpy(out_p + b0 + 8u, &hi0, 4);
+            memcpy(out_p + b1, &lo1, 8);
+            memcpy(out_p + b1 + 8u, &hi1, 4);
+            src += 32u;
+        } else {
+            uint8_t* dst = out_p + b0;
+            uint64_t lo0, lo1;
+            uint32_t hi0, hi1;
+            memcpy(&lo0, src + 4u, 8);
+            memcpy(&hi0, src + 12u, 4);
+            memcpy(&lo1, src + 20u, 8);
+            memcpy(&hi1, src + 28u, 4);
+            memcpy(dst, &lo0, 8);
+            memcpy(dst + 8u, &hi0, 4);
+            memcpy(dst + 12u, &lo1, 8);
+            memcpy(dst + 20u, &hi1, 4);
+            dst += 24u;
+            src += 32u;
+            while (src < end_ptr && src[0] == k0) {
+                uint64_t lo;
+                uint32_t hi;
+                memcpy(&lo, src + 4u, 8);
+                memcpy(&hi, src + 12u, 4);
+                memcpy(dst, &lo, 8);
+                memcpy(dst + 8u, &hi, 4);
+                dst += 12u;
+                src += 16u;
+            }
+            off[k0] = (uint32_t)(dst - out_p);
         }
-        uint8_t* dst = out_p + cur_idx * 12u;
-        cur_idx++;
+    }
+    if (src < end_ptr) {
+        const uint32_t bo = off[src[0]];
         uint64_t lo;
         uint32_t hi;
         memcpy(&lo, src + 4u, 8);
         memcpy(&hi, src + 12u, 4);
-        memcpy(dst, &lo, 8);
-        memcpy(dst + 8u, &hi, 4);
+        memcpy(out_p + bo, &lo, 8);
+        memcpy(out_p + bo + 8u, &hi, 4);
     }
     return 1;
 }

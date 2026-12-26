@@ -210,94 +210,51 @@ pub fn native_ppu_003559D0_quat_to_xform(
 ) -> (ps3_core.U128, ps3_core.U128, ps3_core.U128, ps3_core.U128) {
     let qv = u128_to_f32x4(q)
     let qa = std.simd.f32x4.to_array(qv)
-    let two_q = std.simd.f32x4.add(qv, qv)
+    let two_q = qv + qv
     let ta = std.simd.f32x4.to_array(two_q)
     let oa = std.simd.f32x4.to_array(u128_to_f32x4(one_vec))
 
-    // Exact VMX shuffles from func_003559D0:
-    //   yzxy = (q.y, q.z, q.x, q.y)
-    //   zxyz = (q.z, q.x, q.y, q.z)
-    let yzxy = std.simd.f32x4.from_array([qa[1], qa[2], qa[0], qa[1]])
-    let zxyz = std.simd.f32x4.from_array([qa[2], qa[0], qa[1], qa[2]])
-    let t_yzxy = std.simd.f32x4.from_array([ta[1], ta[2], ta[0], ta[1]])
-    let t_zxyz = std.simd.f32x4.from_array([ta[2], ta[0], ta[1], ta[2]])
+    // Exact packed VMX math from func_003559D0 (operators lower inline with zero calls).
+    let yzxy = std.simd.f32x4.from_array([qa[1], qa[2], qa[0], 0.0f32])
+    let zxyz = std.simd.f32x4.from_array([qa[2], qa[0], qa[1], 0.0f32])
+    let t_yzxy = std.simd.f32x4.from_array([ta[1], ta[2], ta[0], 0.0f32])
+    let t_zxyz = std.simd.f32x4.from_array([ta[2], ta[0], ta[1], 0.0f32])
     let two_w = std.simd.f32x4.splat(ta[3])
 
-    let vr19 = std.simd.f32x4.mul(yzxy, two_q)
-    let vr10 = std.simd.f32x4.from_array([
-        oa[0] - qa[1] * ta[1],
-        oa[1] - qa[2] * ta[2],
-        oa[2] - qa[0] * ta[0],
-        oa[3] - qa[1] * ta[1],
-    ])
-    let vr13 = std.simd.f32x4.mul(yzxy, two_w)
+    let vr19 = yzxy * two_q
+    let vr10 = std.simd.f32x4.from_array([oa[0], oa[1], oa[2], 0.0f32]) - (yzxy * t_yzxy)
+    let vr13 = yzxy * two_w
 
-    let vr19a = std.simd.f32x4.to_array(vr19)
-    let vr10a = std.simd.f32x4.to_array(vr10)
-    let vr13a = std.simd.f32x4.to_array(vr13)
-    let za = std.simd.f32x4.to_array(zxyz)
-    let tza = std.simd.f32x4.to_array(t_zxyz)
-    let tw = ta[3]
+    let sub_a = std.simd.f32x4.to_array(vr19 - (zxyz * two_w))
+    let diag_a = std.simd.f32x4.to_array(vr10 - (zxyz * t_zxyz))
+    let add_a = std.simd.f32x4.to_array((zxyz * two_q) + vr13)
 
-    // sub = vr19 - zxyz * 2w  (2xy-2zw, 2yz-2xw, 2zx-2yw)
-    // diag = vr10 - zxyz * t_zxyz (1-2yy-2zz, 1-2zz-2xx, 1-2xx-2yy)
-    // add = vr13 + zxyz * 2q  (2yw+2zx, 2zw+2xy, 2xw+2yz)
-    let sub_u = ps3_core.U128 {
-        w0: std.f32.to_bits(vr19a[0] - za[0] * tw),
-        w1: std.f32.to_bits(vr19a[1] - za[1] * tw),
-        w2: std.f32.to_bits(vr19a[2] - za[2] * tw),
-        w3: 0u32,
-    }
-    let diag_u = ps3_core.U128 {
-        w0: std.f32.to_bits(vr10a[0] - za[0] * tza[0]),
-        w1: std.f32.to_bits(vr10a[1] - za[1] * tza[1]),
-        w2: std.f32.to_bits(vr10a[2] - za[2] * tza[2]),
-        w3: 0u32,
-    }
-    let add_u = ps3_core.U128 {
-        w0: std.f32.to_bits(za[0] * ta[0] + vr13a[0]),
-        w1: std.f32.to_bits(za[1] * ta[1] + vr13a[1]),
-        w2: std.f32.to_bits(za[2] * ta[2] + vr13a[2]),
-        w3: 0u32,
-    }
+    // Scale rows directly by local_scale.x, .y, .z
+    let row0 = std.simd.f32x4.from_array([diag_a[0], add_a[1], sub_a[2], 0.0f32])
+        * std.simd.f32x4.splat(std.f32.from_bits(local_scale.w0))
+    let row1 = std.simd.f32x4.from_array([sub_a[0], diag_a[1], add_a[2], 0.0f32])
+        * std.simd.f32x4.splat(std.f32.from_bits(local_scale.w1))
+    let row2 = std.simd.f32x4.from_array([add_a[0], sub_a[1], diag_a[2], 0.0f32])
+        * std.simd.f32x4.splat(std.f32.from_bits(local_scale.w2))
 
-    // Reassemble 3x3 rotation rows:
-    //   row0 = (diag.x, add.y,  sub.z,  0)
-    //   row1 = (sub.x,  diag.y, add.z,  0)
-    //   row2 = (add.x,  sub.y,  diag.z, 0)
-    let row0 = u128_to_f32x4(ps3_core.U128 { w0: diag_u.w0, w1: add_u.w1, w2: sub_u.w2, w3: 0u32 })
-    let row1 = u128_to_f32x4(ps3_core.U128 { w0: sub_u.w0, w1: diag_u.w1, w2: add_u.w2, w3: 0u32 })
-    let row2 = u128_to_f32x4(ps3_core.U128 { w0: add_u.w0, w1: sub_u.w1, w2: diag_u.w2, w3: 0u32 })
+    // Compose translation: (row0*(-px) + row1*(-py)) + row2*(-pz) + parent_trans + local_off
+    let neg_px = std.simd.f32x4.splat(-std.f32.from_bits(parent_pivot.w0))
+    let py = std.simd.f32x4.splat(std.f32.from_bits(parent_pivot.w1))
+    let pz = std.simd.f32x4.splat(std.f32.from_bits(parent_pivot.w2))
+    let sum_t = (((row0 * neg_px) - (row1 * py)) - (row2 * pz))
+        + u128_to_f32x4(parent_trans)
+        + u128_to_f32x4(local_off)
 
-    // Scale rows by local_scale.x, .y, .z
-    let sx = f32x4_splat_w(local_scale, 0u32)
-    let sy = f32x4_splat_w(local_scale, 1u32)
-    let sz = f32x4_splat_w(local_scale, 2u32)
-    let srow0 = std.simd.f32x4.mul(row0, sx)
-    let srow1 = std.simd.f32x4.mul(row1, sy)
-    let srow2 = std.simd.f32x4.mul(row2, sz)
-
-    // Compose translation: (srow0*(-px) + srow1*(-py)) + srow2*(-pz) + parent_trans + local_off
-    let neg_p = std.simd.f32x4.neg(u128_to_f32x4(parent_pivot))
-    let npa = std.simd.f32x4.to_array(neg_p)
-    let t0 = std.simd.f32x4.mul(srow0, std.simd.f32x4.splat(npa[0]))
-    let t1 = std.simd.f32x4.mul(srow1, std.simd.f32x4.splat(npa[1]))
-    let t2 = std.simd.f32x4.mul(srow2, std.simd.f32x4.splat(npa[2]))
-    let sum_t = std.simd.f32x4.add(
-        std.simd.f32x4.add(
-            std.simd.f32x4.add(std.simd.f32x4.add(t0, t1), t2),
-            u128_to_f32x4(parent_trans),
-        ),
-        u128_to_f32x4(local_off),
+    let r0a = std.simd.f32x4.to_array(row0)
+    let r1a = std.simd.f32x4.to_array(row1)
+    let r2a = std.simd.f32x4.to_array(row2)
+    let r3a = std.simd.f32x4.to_array(sum_t)
+    (
+        ps3_core.U128 { w0: std.f32.to_bits(r0a[0]), w1: std.f32.to_bits(r0a[1]), w2: std.f32.to_bits(r0a[2]), w3: 0u32 },
+        ps3_core.U128 { w0: std.f32.to_bits(r1a[0]), w1: std.f32.to_bits(r1a[1]), w2: std.f32.to_bits(r1a[2]), w3: 0u32 },
+        ps3_core.U128 { w0: std.f32.to_bits(r2a[0]), w1: std.f32.to_bits(r2a[1]), w2: std.f32.to_bits(r2a[2]), w3: 0u32 },
+        ps3_core.U128 { w0: std.f32.to_bits(r3a[0]), w1: std.f32.to_bits(r3a[1]), w2: std.f32.to_bits(r3a[2]), w3: one_vec.w3 },
     )
-
-    let mask_xyz = ps3_core.U128 { w0: 0xFFFFFFFFu32, w1: 0xFFFFFFFFu32, w2: 0xFFFFFFFFu32, w3: 0u32 }
-    let mask_w = ps3_core.U128 { w0: 0u32, w1: 0u32, w2: 0u32, w3: 0xFFFFFFFFu32 }
-    let out0 = u128_vsel(ps3_core.U128.zero(), f32x4_to_u128(srow0), mask_xyz)
-    let out1 = u128_vsel(ps3_core.U128.zero(), f32x4_to_u128(srow1), mask_xyz)
-    let out2 = u128_vsel(ps3_core.U128.zero(), f32x4_to_u128(srow2), mask_xyz)
-    let out3 = u128_vsel(f32x4_to_u128(sum_t), one_vec, mask_w)
-    (out0, out1, out2, out3)
 }
 
 @inline

@@ -323,25 +323,8 @@ pub fn GuestVm.write_f64(mut vm: GuestVm, addr: u32, val: f64) {
     vm.write_u64(addr, std.f64.to_bits(val))
 }
 
-@inline
 @overflow(wrap)
-pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
-    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
-    let off = (addr & VM_CHUNK_MASK).to_u64()
-    if off <= VM_CHUNK_SIZE - 16u64 {
-        let slot = vm.page_dir[ci]
-        if slot < 0i32 { return ps3_core.U128.zero() }
-        let raw = std.simd.u32x4.to_array(
-            std.simd.u32x4.load(vm.chunks[slot.to_u64()].view_of(), off)
-        )
-        // Host little-endian u32 lanes hold byteswapped guest words.
-        return ps3_core.U128 {
-            w0: std.u32.swap_bytes(raw[0]),
-            w1: std.u32.swap_bytes(raw[1]),
-            w2: std.u32.swap_bytes(raw[2]),
-            w3: std.u32.swap_bytes(raw[3]),
-        }
-    }
+priv fn read_u128_cross(vm: GuestVm, addr: u32) -> ps3_core.U128 {
     ps3_core.U128 {
         w0: vm.read_u32(addr),
         w1: vm.read_u32(addr + 4u32),
@@ -350,29 +333,67 @@ pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
     }
 }
 
-@inline
 @overflow(wrap)
-pub fn GuestVm.write_u128(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
-    let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
-    let off = (addr & VM_CHUNK_MASK).to_u64()
-    if off <= VM_CHUNK_SIZE - 16u64 {
-        let raw_slot = vm.page_dir[ci]
-        let slot = if raw_slot >= 0i32 { raw_slot.to_u64() } else { vm.ensure_chunk(ci) }
-        let be = std.simd.u32x4.from_array([
-            std.u32.swap_bytes(val.w0),
-            std.u32.swap_bytes(val.w1),
-            std.u32.swap_bytes(val.w2),
-            std.u32.swap_bytes(val.w3),
-        ])
-        let chunk = vm.chunks[slot].items.slice_mut(off, off + 16u64)
-        std.simd.u32x4.store(be, mut chunk, 0u64)
-        invalidate_reservation_at(mut vm, addr)
-        return
-    }
+priv fn write_u128_cross(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
     vm.write_u32(addr, val.w0)
     vm.write_u32(addr + 4u32, val.w1)
     vm.write_u32(addr + 8u32, val.w2)
     vm.write_u32(addr + 12u32, val.w3)
+}
+
+@overflow(wrap)
+priv fn write_u128_alloc(mut vm: GuestVm, ci: u64, off: u64, addr: u32, val: ps3_core.U128) {
+    let slot = vm.ensure_chunk(ci)
+    let dst = vm.chunks[slot].items.slice_mut(off, off + 16u64)
+    let hi = (val.w0.to_u64() << 32u64) | val.w1.to_u64()
+    let lo = (val.w2.to_u64() << 32u64) | val.w3.to_u64()
+    std.bytes.store_u64_le_slice(mut dst, 0u64, std.u64.swap_bytes(hi))
+    std.bytes.store_u64_le_slice(mut dst, 8u64, std.u64.swap_bytes(lo))
+    invalidate_reservation_at(mut vm, addr)
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.read_u128(vm: GuestVm, addr: u32) -> ps3_core.U128 {
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 16u64 {
+        let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+        let slot = vm.page_dir[ci]
+        if slot < 0i32 { return ps3_core.U128.zero() }
+        let chunk = vm.chunks[slot.to_u64()].view_of()
+        let hi = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, off))
+        let lo = std.u64.swap_bytes(std.bytes.load_u64_le(chunk, off + 8u64))
+        return ps3_core.U128 {
+            w0: (hi >> 32u64).to_u32(),
+            w1: hi.to_u32(),
+            w2: (lo >> 32u64).to_u32(),
+            w3: lo.to_u32(),
+        }
+    }
+    read_u128_cross(vm, addr)
+}
+
+@inline
+@overflow(wrap)
+pub fn GuestVm.write_u128(mut vm: GuestVm, addr: u32, val: ps3_core.U128) {
+    let off = (addr & VM_CHUNK_MASK).to_u64()
+    if off <= VM_CHUNK_SIZE - 16u64 {
+        let ci = (addr >> VM_CHUNK_SHIFT).to_u64()
+        let raw_slot = vm.page_dir[ci]
+        if raw_slot < 0i32 {
+            write_u128_alloc(mut vm, ci, off, addr, val)
+            return
+        }
+        // Single slice_mut does one COW check on vm.chunks and one on the chunk buffer.
+        let dst = vm.chunks[raw_slot.to_u64()].items.slice_mut(off, off + 16u64)
+        let hi = (val.w0.to_u64() << 32u64) | val.w1.to_u64()
+        let lo = (val.w2.to_u64() << 32u64) | val.w3.to_u64()
+        std.bytes.store_u64_le_slice(mut dst, 0u64, std.u64.swap_bytes(hi))
+        std.bytes.store_u64_le_slice(mut dst, 8u64, std.u64.swap_bytes(lo))
+        invalidate_reservation_at(mut vm, addr)
+        return
+    }
+    write_u128_cross(mut vm, addr, val)
 }
 
 @inline

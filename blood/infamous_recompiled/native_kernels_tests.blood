@@ -208,3 +208,73 @@ test "native jobmod_7548, jobmod_ffd0, and func_000DF220 script VM kernels are e
     assert sum == 55i32
     assert native_kernel_count() == 16u64
 }
+
+test "native_rsx_vtx_bswap_unpack_simd 256-bit unrolled + tails are exact" {
+    let vecs: u64 = 11u64 // 176B = 1x 128B + 1x 32B + 1x 16B
+    let src: [u8; 176] = [0u8; 176]
+    let dst: [u8; 176] = [0u8; 176]
+    for i in 0u64..176u64 {
+        src[i] = ((i * 3u64 + 7u64) & 255u64).to_u8()
+    }
+    native_rsx_vtx_bswap_unpack_simd(src, mut dst, vecs)
+    for w in 0u64..44u64 {
+        let base = w * 4u64
+        assert dst[base] == src[base + 3u64]
+        assert dst[base + 1u64] == src[base + 2u64]
+        assert dst[base + 2u64] == src[base + 1u64]
+        assert dst[base + 3u64] == src[base]
+    }
+}
+
+test "native_frustum_cull_aabb_batch_simd p-vertex + bit-spread store matches exact visibility" {
+    let planes: [simd<f32, 4>; 6] = [
+        std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([-1.0f32, 0.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, -1.0f32, 0.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 10.0f32]),
+        std.simd.f32x4.from_array([0.0f32, 0.0f32, -1.0f32, 10.0f32]),
+    ]
+    let xs: [f32; 8] = [0.0f32, 50.0f32, -50.0f32, 5.0f32, 9.0f32, 12.0f32, -9.0f32, 0.0f32]
+    let bmin: [f32; 32] = [0.0f32; 32]
+    let bmax: [f32; 32] = [0.0f32; 32]
+    for i in 0u64..8u64 {
+        bmin[i * 4u64] = xs[i] - 1.0f32
+        bmin[i * 4u64 + 1u64] = -1.0f32
+        bmin[i * 4u64 + 2u64] = -1.0f32
+        bmax[i * 4u64] = xs[i] + 1.0f32
+        bmax[i * 4u64 + 1u64] = 1.0f32
+        bmax[i * 4u64 + 2u64] = 1.0f32
+    }
+    let vis: [u8; 8] = [9u8; 8]
+    let nvis = native_frustum_cull_aabb_batch_simd(planes, bmin, bmax, mut vis, 8u64)
+    assert nvis == 5u64
+    assert vis[0] == 1u8
+    assert vis[1] == 0u8
+    assert vis[2] == 0u8
+    assert vis[3] == 1u8
+    assert vis[4] == 1u8
+    assert vis[5] == 0u8
+    assert vis[6] == 1u8
+    assert vis[7] == 1u8
+}
+
+test "native_skin_verts_4bone_simd 2x unrolled matches reference" {
+    let bones: [Mat4; 4] = [
+        Mat4.from_rows([1.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32, 1.0f32]),
+        Mat4.from_rows([2.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 2.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 2.0f32, 0.0f32], [0.0f32, 2.0f32, 0.0f32, 1.0f32]),
+        Mat4.from_rows([1.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 1.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 1.0f32, 0.0f32], [0.0f32, 0.0f32, 3.0f32, 1.0f32]),
+        Mat4.from_rows([3.0f32, 0.0f32, 0.0f32, 0.0f32], [0.0f32, 3.0f32, 0.0f32, 0.0f32], [0.0f32, 0.0f32, 3.0f32, 0.0f32], [0.0f32, 0.0f32, 0.0f32, 1.0f32]),
+    ]
+    let pos: [f32; 12] = [1.0f32, 2.0f32, 3.0f32, 1.0f32,  0.0f32, 1.0f32, 0.0f32, 1.0f32,  2.0f32, 0.0f32, 1.0f32, 1.0f32]
+    let wts: [f32; 12] = [0.5f32, 0.5f32, 0.0f32, 0.0f32,  0.25f32, 0.25f32, 0.25f32, 0.25f32,  0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let idx: [u32; 12] = [0u32, 1u32, 2u32, 3u32,  0u32, 1u32, 2u32, 3u32,  0u32, 1u32, 2u32, 3u32]
+    let out: [f32; 12] = [0.0f32; 12]
+    native_skin_verts_4bone_simd(bones, pos, wts, idx, mut out, 3u64)
+    // v0: 0.5*(2,2,3) + 0.5*(2,6,6) = (2,4,4.5)
+    assert out[0] == 2.0f32 && out[1] == 4.0f32 && out[2] == 4.5f32
+    // v1: 0.25*(1,1,0) + 0.25*(0,4,0) + 0.25*(0,1,3) + 0.25*(0,3,0) = (0.25, 2.25, 0.75)
+    assert out[4] == 0.25f32 && out[5] == 2.25f32 && out[6] == 0.75f32
+    // v2: 1.0*(6,0,3) = (6,0,3)
+    assert out[8] == 6.0f32 && out[9] == 0.0f32 && out[10] == 3.0f32
+}

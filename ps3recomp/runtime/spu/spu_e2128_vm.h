@@ -525,7 +525,7 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
         const __m128 mask_z = _mm_castsi128_ps(_mm_setr_epi32(0, 0, -1, 0));
         const __m128 pad    = _mm_setr_ps(r94_f, r94_f, 0.0f, r94_f);
 
-        /* Populate SoA AABBs once before iteration 0. */
+        /* Populate SoA AABBs once before iteration 0; pad tail to multiple of 8 with empty boxes. */
         uint32_t b = r108;
         for (int32_t k = 0; k < r88; k++, b += 208u) {
             const __m128 amin = spu__xfq(spu_nk_ld_f4_raw(ls, b + 0xB0u));
@@ -536,6 +536,11 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
             maxx[k] = _mm_cvtss_f32(amax);
             maxy[k] = _mm_cvtss_f32(_mm_shuffle_ps(amax, amax, 0x55));
             maxz[k] = _mm_cvtss_f32(_mm_shuffle_ps(amax, amax, 0xAA));
+        }
+        const int32_t r88_pad = (r88 + 7) & ~7;
+        for (int32_t k = r88; k < r88_pad; k++) {
+            minx[k] = 3.402823466e+38f; miny[k] = 3.402823466e+38f; minz[k] = 3.402823466e+38f;
+            maxx[k] = -3.402823466e+38f; maxy[k] = -3.402823466e+38f; maxz[k] = -3.402823466e+38f;
         }
 
         for (int iter = 0; iter < 10; iter++) {
@@ -567,9 +572,6 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
                         _mm256_cmp_ps(_mm256_load_ps(&maxy[j_base]), v_aminy, _CMP_GT_OQ),
                         _mm256_cmp_ps(v_amaxy, _mm256_load_ps(&miny[j_base]), _CMP_GT_OQ));
                     uint32_t mask = (uint32_t)_mm256_movemask_ps(_mm256_and_ps(m_x, m_y)) & lane_mask;
-                    if (j_base + 8 > r88) {
-                        mask &= (1u << (uint32_t)(r88 - j_base)) - 1u;
-                    }
                     while (__builtin_expect(mask != 0u, 0)) {
                         const int bit = __builtin_ctz(mask);
                         mask &= mask - 1u;
@@ -621,9 +623,6 @@ static __attribute__((noinline)) int spu_nk_e2128_4E50(spu_context* ctx) {
                         _mm_cmpgt_ps(_mm_load_ps(&maxy[j_base]), v_aminy),
                         _mm_cmpgt_ps(v_amaxy, _mm_load_ps(&miny[j_base])));
                     uint32_t mask = (uint32_t)_mm_movemask_ps(_mm_and_ps(m_x, m_y)) & lane_mask;
-                    if (j_base + 4 > r88) {
-                        mask &= (1u << (uint32_t)(r88 - j_base)) - 1u;
-                    }
                     while (__builtin_expect(mask != 0u, 0)) {
                         const int bit = __builtin_ctz(mask);
                         mask &= mask - 1u;

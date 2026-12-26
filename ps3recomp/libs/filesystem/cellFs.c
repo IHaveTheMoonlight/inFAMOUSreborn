@@ -91,6 +91,7 @@ static inline void fs_unlock(void) { pthread_mutex_unlock(&s_fs_lock); }
 typedef struct {
     char   ps3_prefix[128];
     size_t ps3_prefix_len;
+    size_t host_path_len;
     char   host_path[CELL_FS_MAX_FS_PATH_LENGTH];
     int    is_readonly;
     int    in_use;
@@ -122,21 +123,37 @@ typedef struct {
 
 static PathMapping      s_path_mappings[MAX_PATH_MAPPINGS];
 static char             s_root_path[CELL_FS_MAX_FS_PATH_LENGTH] = ".";
+static size_t           s_root_len = 1;
 static int              s_mappings_initialized = 0;
 static u32              s_cfg_gen  = 1;   /* bumped on root/mapping changes */
 static u32              s_stat_gen = 1;   /* bumped on mutating cellFs calls */
 static FsPathCacheEntry s_path_cache[FS_PATH_CACHE_SIZE];
 static FsStatCacheEntry s_stat_cache[FS_STAT_CACHE_SIZE];
 
+/* Fast portable length-known 8-byte word hash (avoids byte-by-byte FNV multiply chain). */
 static inline u64 fs_hash_path(const char* s, size_t* out_len)
 {
-    u64 h = 14695981039346656037ULL;
+    const size_t len = strlen(s);
+    if (out_len) *out_len = len;
+    u64 h = 0x9E3779B97F4A7C15ULL ^ (u64)len;
     const unsigned char* p = (const unsigned char*)s;
-    while (*p) {
-        h ^= (u64)(*p++);
-        h *= 1099511628211ULL;
+    size_t rem = len;
+    while (rem >= 8) {
+        u64 w;
+        memcpy(&w, p, 8);
+        h = (h ^ w) * 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27;
+        p += 8;
+        rem -= 8;
     }
-    if (out_len) *out_len = (size_t)((const char*)p - s);
+    if (rem > 0) {
+        u64 tail = 0;
+        memcpy(&tail, p, rem);
+        h = (h ^ tail) * 0x94D049BB133111EBULL;
+    }
+    h ^= h >> 31;
+    h *= 0xD6E8FEB86659FD93ULL;
+    h ^= h >> 32;
     return h;
 }
 
@@ -180,6 +197,7 @@ static void add_path_mapping_locked(const char* ps3_prefix, const char* host_pat
             strcmp(s_path_mappings[i].ps3_prefix, ps3_prefix) == 0) {
             strncpy(s_path_mappings[i].host_path, host_path, sizeof(s_path_mappings[i].host_path) - 1);
             s_path_mappings[i].host_path[sizeof(s_path_mappings[i].host_path) - 1] = '\0';
+            s_path_mappings[i].host_path_len = strlen(s_path_mappings[i].host_path);
             s_path_mappings[i].is_readonly = is_ro;
             s_cfg_gen++;
             s_stat_gen++;
@@ -196,6 +214,7 @@ static void add_path_mapping_locked(const char* ps3_prefix, const char* host_pat
             s_path_mappings[i].ps3_prefix_len = strlen(s_path_mappings[i].ps3_prefix);
             strncpy(s_path_mappings[i].host_path, host_path, sizeof(s_path_mappings[i].host_path) - 1);
             s_path_mappings[i].host_path[sizeof(s_path_mappings[i].host_path) - 1] = '\0';
+            s_path_mappings[i].host_path_len = strlen(s_path_mappings[i].host_path);
             s_path_mappings[i].is_readonly = is_ro;
             s_cfg_gen++;
             s_stat_gen++;
@@ -223,6 +242,7 @@ void cellfs_set_root_path(const char* root)
     fs_lock();
     strncpy(s_root_path, root, sizeof(s_root_path) - 1);
     s_root_path[sizeof(s_root_path) - 1] = '\0';
+    s_root_len = strlen(s_root_path);
     s_cfg_gen++;
     s_stat_gen++;
     fs_unlock();
@@ -327,38 +347,52 @@ static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_si
     }
 
     is_ro = s_path_mappings[best].is_readonly;
-    memcpy(root_snap, s_root_path, strlen(s_root_path) + 1);
-    memcpy(mapped_host, s_path_mappings[best].host_path,
-           strlen(s_path_mappings[best].host_path) + 1);
+    const size_t root_len   = s_root_len;
+    const size_t mapped_len = s_path_mappings[best].host_path_len;
+    memcpy(root_snap, s_root_path, root_len + 1);
+    memcpy(mapped_host, s_path_mappings[best].host_path, mapped_len + 1);
     fs_unlock();
 
     const char* remainder = ps3_path + best_len;
+    const size_t rem_len  = plen - best_len;
 #ifdef _WIN32
     const char sep = '\\';
 #else
     const char sep = '/';
 #endif
+    size_t hlen = 0;
     extern int blood_hybrid_vfs_join_normalize_path(const char*, const char*, const char*, char, char*, size_t);
     if (!blood_hybrid_vfs_join_normalize_path(root_snap, mapped_host,
                                               remainder, sep, host_buf, buf_size)) {
-        snprintf(host_buf, buf_size, "%s/%s%s", root_snap, mapped_host, remainder);
+        /* Direct length-checked join (avoids snprintf format parser on every miss). */
+        size_t pos = 0;
+        const size_t cap = buf_size - 1;
+        size_t n = root_len < cap ? root_len : cap;
+        memcpy(host_buf, root_snap, n); pos += n;
+        if (pos < cap) host_buf[pos++] = sep;
+        n = mapped_len < (cap - pos) ? mapped_len : (cap - pos);
+        memcpy(host_buf + pos, mapped_host, n); pos += n;
+        n = rem_len < (cap - pos) ? rem_len : (cap - pos);
+        memcpy(host_buf + pos, remainder, n); pos += n;
+        host_buf[pos] = '\0';
 
         /* A mapped path with an empty remainder ends in a separator ("…/dev_hdd0/"),
          * and stat() rejects that on Windows -- trim it. */
-        size_t hl = strlen(host_buf);
-        while (hl > 1 && (host_buf[hl - 1] == '/' || host_buf[hl - 1] == '\\')) {
-            host_buf[hl - 1] = '\0';
-            hl--;
+        while (pos > 1 && (host_buf[pos - 1] == '/' || host_buf[pos - 1] == '\\')) {
+            host_buf[--pos] = '\0';
         }
+        hlen = pos;
 
         /* Normalize slashes */
-        for (char* p = host_buf; *p; p++) {
+        for (size_t i = 0; i < hlen; i++) {
 #ifdef _WIN32
-            if (*p == '/') *p = '\\';
+            if (host_buf[i] == '/') host_buf[i] = '\\';
 #else
-            if (*p == '\\') *p = '/';
+            if (host_buf[i] == '\\') host_buf[i] = '/';
 #endif
         }
+    } else {
+        hlen = strlen(host_buf);
     }
 
     const int needs_fb = fs_host_path_needs_fallback(host_buf);
@@ -367,6 +401,7 @@ static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_si
     if (needs_fb && !skip_fallback) {
         extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
         ps3_vfs_ps3game_fallback(host_buf, buf_size);
+        hlen = strlen(host_buf);
         if (is_ro) {
             /* Cache the fallback result only if the resolved target exists. */
             HOST_STAT_T hst;
@@ -374,8 +409,6 @@ static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_si
                 fb_resolved = 1;
         }
     }
-
-    const size_t hlen = strlen(host_buf);
     if (cacheable && hlen < CELL_FS_MAX_FS_PATH_LENGTH && (!needs_fb || fb_resolved || !is_ro)) {
         fs_lock();
         if (s_cfg_gen == cfg_gen) {

@@ -169,6 +169,99 @@ static __attribute__((noinline)) float e5_wrap_angle_cold(float a) {
     return out._f32[0];
 }
 
+/* Outlined visible-particle exit (~5% of particles) to eliminate hot-loop XMM spills.
+ * Intentionally omit __attribute__((cold)) to avoid GCC 15 cold-propagation into caller loop. */
+static __attribute__((noinline)) int e5_visible_exit(
+    spu_context* ctx, uint8_t* __restrict ls, uint32_t r1, uint32_t r85,
+    uint32_t r84, uint32_t r89, uint32_t r112, uint32_t r86,
+    int do_7548, float ang0, float size_f, float t, float age_sec,
+    __m128 v_newpos, __m128 v_vel, uint32_t sub_idx) {
+    __m128 v_r109 = _mm_setzero_ps();
+    if (do_7548) {
+        const __m128 mask_xyz   = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+        const __m128 v_r126     = spu__xfq(spu__fld(ctx->gpr[126]));
+        const __m128 v_dot_ref  = spu__xfq(spu_nk_ld_f4(ls, r1 + 0x140u));
+        const __m128 v_rot_axis = _mm_and_ps(spu__xfq(spu_nk_ld_f4(ls, r1 + 0x130u)), mask_xyz);
+        const uint32_t flip_spin_flag = spu_nk_rd32_be(ls, r85 + 0x1D8u);
+
+        float ang = ang0;
+        if (flip_spin_flag == 0u) {
+            const __m128 dprod = _mm_mul_ps(v_dot_ref, v_vel);
+            const float dp = _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(dprod, _mm_shuffle_ps(dprod, dprod, 0x55)),
+                                                      _mm_shuffle_ps(dprod, dprod, 0xAA)));
+            if (dp > 0.0f) ang = -ang0;
+        }
+        const float k_2_pi    = 0.6366197466850281f;
+        const float k_pi_2_hi = 1.5707961320877075f;
+        const float k_pi_2_lo = 7.549789948768648e-8f;
+        float c_c3, c_c2, c_c1, c_s3, c_s2, c_s1;
+        uint32_t u_c3 = 0xBAB24992u, u_c2 = 0x3D2AA035u, u_c1 = 0xBEFFFFDFu;
+        uint32_t u_s3 = 0xB94C8C6Du, u_s2 = 0x3C088342u, u_s1 = 0xBE2AAAA1u;
+        memcpy(&c_c3, &u_c3, 4); memcpy(&c_c2, &u_c2, 4); memcpy(&c_c1, &u_c1, 4);
+        memcpy(&c_s3, &u_s3, 4); memcpy(&c_s2, &u_s2, 4); memcpy(&c_s1, &u_s1, 4);
+
+        const float scaled = ang * k_2_pi;
+        uint32_t sb; memcpy(&sb, &scaled, 4);
+        const float biased = scaled + ((sb & 0x80000000u) ? -0.5f : 0.5f);
+        const int32_t q = (int32_t)biased;
+        const float fq = (float)q;
+        const float x  = e5_fma1(-fq, k_pi_2_lo, e5_fma1(-fq, k_pi_2_hi, ang));
+        const float x2 = x * x;
+        const float x3 = x2 * x;
+        const float pc = e5_fma1(e5_fma1(e5_fma1(x2, c_c3, c_c2), x2, c_c1), x2, 1.0f);
+        const float ps = e5_fma1(e5_fma1(e5_fma1(x2, c_s3, c_s2), x2, c_s1), x3, x);
+        const uint32_t q0 = (uint32_t)q & 3u;
+        const uint32_t q1 = (q0 + 1u) & 3u;
+        float s = ((q0 & 1u) == 0u) ? ps : pc;
+        if (q0 & 2u) s = -s;
+        float c = ((q1 & 1u) == 0u) ? ps : pc;
+        if (q1 & 2u) c = -c;
+
+        const __m128 vs    = _mm_set1_ps(s);
+        const __m128 vc    = _mm_set_ss(c);
+        const __m128 omc   = _mm_set1_ps(1.0f - c);
+        const __m128 ax_s  = _mm_mul_ps(v_rot_axis, vs);
+        const __m128 nax_s = _mm_xor_ps(ax_s, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u)));
+        const __m128 b0 = _mm_insert_ps(_mm_shuffle_ps(ax_s,  nax_s, _MM_SHUFFLE(3, 1, 2, 0)), vc, 0x08);
+        const __m128 b1 = _mm_insert_ps(_mm_shuffle_ps(nax_s, ax_s,  _MM_SHUFFLE(3, 0, 0, 2)), vc, 0x18);
+        const __m128 b2 = _mm_insert_ps(_mm_insert_ps(_mm_shuffle_ps(nax_s, nax_s, 0x00), ax_s, 0x48), vc, 0x20);
+
+        const __m128 ax_x = _mm_shuffle_ps(v_rot_axis, v_rot_axis, 0x00);
+        const __m128 ax_y = _mm_shuffle_ps(v_rot_axis, v_rot_axis, 0x55);
+        const __m128 ax_z = _mm_shuffle_ps(v_rot_axis, v_rot_axis, 0xAA);
+        const __m128 rot0 = e5_fma4(_mm_mul_ps(v_rot_axis, ax_x), omc, b0);
+        const __m128 rot1 = e5_fma4(_mm_mul_ps(v_rot_axis, ax_y), omc, b1);
+        const __m128 rot2 = e5_fma4(_mm_mul_ps(v_rot_axis, ax_z), omc, b2);
+
+        const __m128 v_r83 = _mm_and_ps(_mm_mul_ps(_mm_set1_ps(size_f), v_r126), mask_xyz);
+        const __m128 vx83 = _mm_shuffle_ps(v_r83, v_r83, 0x00);
+        const __m128 vy83 = _mm_shuffle_ps(v_r83, v_r83, 0x55);
+        const __m128 vz83 = _mm_shuffle_ps(v_r83, v_r83, 0xAA);
+        v_r109 = e5_fma4(rot2, vz83, e5_fma4(rot1, vy83, _mm_mul_ps(rot0, vx83)));
+    }
+    const uint32_t r7_val = (r85 + (sub_idx << 5)) & SPU_LS_MASK;
+    const uint32_t r8_val = sub_idx << 2;
+    const float thresh = e5_rd_f32(ls, r7_val + 0x1E0u);
+
+    ctx->gpr[84]  = spu_make_preferred_u32(r84);
+    ctx->gpr[89]  = spu_make_preferred_u32(r89);
+    ctx->gpr[112] = spu_make_preferred_u32(r112);
+    ctx->gpr[86]  = spu_make_preferred_u32(r86);
+    ctx->gpr[87]  = spu__fst(v_newpos);
+    ctx->gpr[95]  = ctx->gpr[87];
+    ctx->gpr[98]  = e5_splat_f32(t);
+    ctx->gpr[102] = ctx->gpr[98];
+    ctx->gpr[109] = spu__fst(v_r109);
+    ctx->gpr[110] = e5_splat_f32(size_f);
+    ctx->gpr[123] = e5_splat_f32(age_sec);
+    ctx->gpr[80]  = do_7548 ? spu__fst(v_vel) : spu_il(0);
+    ctx->gpr[7]   = spu_make_preferred_u32(r7_val);
+    ctx->gpr[8]   = spu_make_preferred_u32(r8_val);
+    spu_nk_st_f4(ls, r1 + 0xA0u, v_vel);
+
+    return (thresh > t) ? 1 : 2;
+}
+
 /* Native e5BB8 particle simulation + frustum cull loop (entry at 0x69F0).
  * Return codes:
  *   0 = finished all particles (r89 == r105) -> caller jumps to 0x72D8
@@ -239,15 +332,22 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
     const __m128i vel_pk_m = _mm_setr_epi8(-1,-1, 1,0, 5,4, 9,8, -1,-1,-1,-1, -1,-1,-1,-1);
     uint32_t prev_life_bits = 0xFFFFFFFFu; /* fp16->f32 always has low 13 bits == 0 */
     float prev_inv_life = 0.0f;
+    int32_t prev_life_ticks = 0;
 
     for (;;) {
         const uint32_t r84m = r84 & SPU_LS_MASK;
         const __m128i q1_raw = _mm_loadu_si128((const __m128i*)(ls + ((r84m + 16u) & SPU_LS_MASK)));
         const __m128 v_lv = e5_fp16x4_be_to_f32(q1_raw); /* (f_life, vx, vy, vz) */
         const float f_life = _mm_cvtss_f32(v_lv);
-        const float life_ticks_f = e5_fma1(f_life, 1440.0f, 0.5f);
-        const int32_t life_ticks = (life_ticks_f >= 2147483648.0f) ? 0x7FFFFFFF :
-                                   (life_ticks_f < -2147483648.0f) ? (int32_t)0x80000000 : (int32_t)life_ticks_f;
+        uint32_t life_bits; memcpy(&life_bits, &f_life, 4);
+        if (__builtin_expect(life_bits != prev_life_bits, 0)) {
+            prev_life_bits = life_bits;
+            const float life_ticks_f = e5_fma1(f_life, 1440.0f, 0.5f);
+            prev_life_ticks = (life_ticks_f >= 2147483648.0f) ? 0x7FFFFFFF :
+                              (life_ticks_f < -2147483648.0f) ? (int32_t)0x80000000 : (int32_t)life_ticks_f;
+            prev_inv_life = e5_rcp_exact(f_life);
+        }
+        const int32_t life_ticks = prev_life_ticks;
         const __m128i q0_raw = _mm_loadu_si128((const __m128i*)(ls + r84m));
         const int32_t birth_t = (int32_t)__builtin_bswap32((uint32_t)_mm_extract_epi32(q0_raw, 3));
         if ((int32_t)((uint32_t)life_ticks + (uint32_t)birth_t) <= cur_time) {
@@ -293,15 +393,9 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
             goto next_particle;
         }
 
-        /* Age & normalized t = (r108_time - birth_t) * k_inv_1440 * rcp_exact(f_life).
-         * 1-slot cache avoids recomputing rcp for particles sharing the emitter's lifetime. */
+        /* Age & normalized t = (r108_time - birth_t) * k_inv_1440 * prev_inv_life. */
         const int32_t age_ticks = (int32_t)((uint32_t)r108_time - (uint32_t)birth_t);
         const float age_sec = (float)age_ticks * k_inv_1440;
-        uint32_t life_bits; memcpy(&life_bits, &f_life, 4);
-        if (__builtin_expect(life_bits != prev_life_bits, 0)) {
-            prev_life_bits = life_bits;
-            prev_inv_life  = e5_rcp_exact(f_life);
-        }
         const float t  = prev_inv_life * age_sec;
         const float t2 = t * t;
 
@@ -341,92 +435,9 @@ static __attribute__((noinline)) int spu_nk_e5BB8_loop(spu_context* ctx) {
         const int culled   = (_mm_movemask_ps(_mm_cmplt_ps(dist, _mm_setzero_ps())) != 0);
 
         if (__builtin_expect(!culled, 0)) {
-            /* Visible particle (~5%): load cold rotation constants only now (returns immediately!). */
-            __m128 v_r109 = _mm_setzero_ps();
-            if (do_7548) {
-                const __m128 mask_xyz   = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
-                const __m128 v_r126     = spu__xfq(spu__fld(ctx->gpr[126]));
-                const __m128 v_dot_ref  = spu__xfq(spu_nk_ld_f4(ls, r1 + 0x140u));
-                const __m128 v_rot_axis = _mm_and_ps(spu__xfq(spu_nk_ld_f4(ls, r1 + 0x130u)), mask_xyz);
-                const uint32_t flip_spin_flag = spu_nk_rd32_be(ls, r85 + 0x1D8u);
-
-                float ang = ang0;
-                if (flip_spin_flag == 0u) {
-                    const __m128 dprod = _mm_mul_ps(v_dot_ref, v_vel);
-                    const float dp = _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(dprod, _mm_shuffle_ps(dprod, dprod, 0x55)),
-                                                              _mm_shuffle_ps(dprod, dprod, 0xAA)));
-                    if (dp > 0.0f) ang = -ang0;
-                }
-                const float k_2_pi    = 0.6366197466850281f;
-                const float k_pi_2_hi = 1.5707961320877075f;
-                const float k_pi_2_lo = 7.549789948768648e-8f;
-                float c_c3, c_c2, c_c1, c_s3, c_s2, c_s1;
-                uint32_t u_c3 = 0xBAB24992u, u_c2 = 0x3D2AA035u, u_c1 = 0xBEFFFFDFu;
-                uint32_t u_s3 = 0xB94C8C6Du, u_s2 = 0x3C088342u, u_s1 = 0xBE2AAAA1u;
-                memcpy(&c_c3, &u_c3, 4); memcpy(&c_c2, &u_c2, 4); memcpy(&c_c1, &u_c1, 4);
-                memcpy(&c_s3, &u_s3, 4); memcpy(&c_s2, &u_s2, 4); memcpy(&c_s1, &u_s1, 4);
-
-                const float scaled = ang * k_2_pi;
-                uint32_t sb; memcpy(&sb, &scaled, 4);
-                const float biased = scaled + ((sb & 0x80000000u) ? -0.5f : 0.5f);
-                const int32_t q = (int32_t)biased;
-                const float fq = (float)q;
-                const float x  = e5_fma1(-fq, k_pi_2_lo, e5_fma1(-fq, k_pi_2_hi, ang));
-                const float x2 = x * x;
-                const float x3 = x2 * x;
-                const float pc = e5_fma1(e5_fma1(e5_fma1(x2, c_c3, c_c2), x2, c_c1), x2, 1.0f);
-                const float ps = e5_fma1(e5_fma1(e5_fma1(x2, c_s3, c_s2), x2, c_s1), x3, x);
-                const uint32_t q0 = (uint32_t)q & 3u;
-                const uint32_t q1 = (q0 + 1u) & 3u;
-                float s = ((q0 & 1u) == 0u) ? ps : pc;
-                if (q0 & 2u) s = -s;
-                float c = ((q1 & 1u) == 0u) ? ps : pc;
-                if (q1 & 2u) c = -c;
-
-                const __m128 vs    = _mm_set1_ps(s);
-                const __m128 vc    = _mm_set_ss(c);
-                const __m128 omc   = _mm_set1_ps(1.0f - c);
-                const __m128 ax_s  = _mm_mul_ps(v_rot_axis, vs);
-                const __m128 nax_s = _mm_xor_ps(ax_s, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u)));
-                const __m128 b0 = _mm_insert_ps(_mm_shuffle_ps(ax_s,  nax_s, _MM_SHUFFLE(3, 1, 2, 0)), vc, 0x08);
-                const __m128 b1 = _mm_insert_ps(_mm_shuffle_ps(nax_s, ax_s,  _MM_SHUFFLE(3, 0, 0, 2)), vc, 0x18);
-                const __m128 b2 = _mm_insert_ps(_mm_insert_ps(_mm_shuffle_ps(nax_s, nax_s, 0x00), ax_s, 0x48), vc, 0x20);
-
-                const __m128 ax_x = _mm_shuffle_ps(v_rot_axis, v_rot_axis, 0x00);
-                const __m128 ax_y = _mm_shuffle_ps(v_rot_axis, v_rot_axis, 0x55);
-                const __m128 ax_z = _mm_shuffle_ps(v_rot_axis, v_rot_axis, 0xAA);
-                const __m128 rot0 = e5_fma4(_mm_mul_ps(v_rot_axis, ax_x), omc, b0);
-                const __m128 rot1 = e5_fma4(_mm_mul_ps(v_rot_axis, ax_y), omc, b1);
-                const __m128 rot2 = e5_fma4(_mm_mul_ps(v_rot_axis, ax_z), omc, b2);
-
-                const __m128 v_r83 = _mm_and_ps(_mm_mul_ps(_mm_set1_ps(size_f), v_r126), mask_xyz);
-                const __m128 vx83 = _mm_shuffle_ps(v_r83, v_r83, 0x00);
-                const __m128 vy83 = _mm_shuffle_ps(v_r83, v_r83, 0x55);
-                const __m128 vz83 = _mm_shuffle_ps(v_r83, v_r83, 0xAA);
-                v_r109 = e5_fma4(rot2, vz83, e5_fma4(rot1, vy83, _mm_mul_ps(rot0, vx83)));
-            }
             const uint32_t sub_idx = (uint32_t)(uint8_t)_mm_extract_epi8(q1_raw, 14);
-            const uint32_t r7_val = (r85 + (sub_idx << 5)) & SPU_LS_MASK;
-            const uint32_t r8_val = sub_idx << 2;
-            const float thresh = e5_rd_f32(ls, r7_val + 0x1E0u);
-
-            ctx->gpr[84]  = spu_make_preferred_u32(r84);
-            ctx->gpr[89]  = spu_make_preferred_u32(r89);
-            ctx->gpr[112] = spu_make_preferred_u32(r112);
-            ctx->gpr[86]  = spu_make_preferred_u32(r86);
-            ctx->gpr[87]  = spu__fst(v_newpos);
-            ctx->gpr[95]  = ctx->gpr[87];
-            ctx->gpr[98]  = e5_splat_f32(t);
-            ctx->gpr[102] = ctx->gpr[98];
-            ctx->gpr[109] = spu__fst(v_r109);
-            ctx->gpr[110] = e5_splat_f32(size_f);
-            ctx->gpr[123] = e5_splat_f32(age_sec);
-            ctx->gpr[80]  = do_7548 ? spu__fst(v_vel) : spu_il(0);
-            ctx->gpr[7]   = spu_make_preferred_u32(r7_val);
-            ctx->gpr[8]   = spu_make_preferred_u32(r8_val);
-            spu_nk_st_f4(ls, r1 + 0xA0u, v_vel);
-
-            return (thresh > t) ? 1 : 2;
+            return e5_visible_exit(ctx, ls, r1, r85, r84, r89, r112, r86,
+                                   do_7548, ang0, size_f, t, age_sec, v_newpos, v_vel, sub_idx);
         }
 
     next_particle:

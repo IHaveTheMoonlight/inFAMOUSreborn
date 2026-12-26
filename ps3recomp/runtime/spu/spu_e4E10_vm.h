@@ -146,13 +146,12 @@ static inline __attribute__((always_inline)) __m128 e4_fnms4(__m128 a, __m128 b,
 #endif
 }
 
-/* Unchecked 4-lane spu_fi for guaranteed exp in [14, 244] (4810 fast path: len2 >= 1.0f). */
+/* Unchecked 4-lane spu_fi for guaranteed exp in [32, 244] (4810 fast path: len2 >= 1.0f). */
 static inline __attribute__((always_inline)) __m128 e4_fi4_pos_unchecked(__m128i ra, __m128i rb, __m128i e) {
     const __m128 base = _mm_castsi128_ps(_mm_and_si128(rb, _mm_set1_epi32((int)0xFFFFFC00u)));
-    const __m128 p2   = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(e, _mm_set1_epi32(13)), 23));
+    const __m128 p2   = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(e, _mm_set1_epi32(32)), 23));
     const __m128 step = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(rb, _mm_set1_epi32(0x3FF))), p2);
-    const __m128 y    = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(ra, _mm_set1_epi32(0x7FFFF))),
-                                   _mm_set1_ps(1.0f / 524288.0f));
+    const __m128 y    = _mm_cvtepi32_ps(_mm_and_si128(ra, _mm_set1_epi32(0x7FFFF)));
     return _mm_sub_ps(base, _mm_mul_ps(step, y));
 }
 #endif
@@ -205,18 +204,19 @@ static inline __attribute__((always_inline)) __m256i e4_frsqest_lut8(__m256i idx
     return res;
 }
 
-/* Unchecked 8-lane spu_fi for guaranteed exp in [14, 244] (4810 fast path: len2 >= 1.0f). */
+/* Unchecked 8-lane spu_fi for guaranteed exp in [32, 244] (4810 fast path: len2 >= 1.0f). */
 static inline __attribute__((always_inline)) __m256 e4_fi8_pos_unchecked(__m256i ra, __m256i rb, __m256i e) {
     const __m256 base = _mm256_castsi256_ps(_mm256_and_si256(rb, _mm256_set1_epi32((int)0xFFFFFC00u)));
-    const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(13)), 23));
+    const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(e, _mm256_set1_epi32(32)), 23));
     const __m256 step = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(rb, _mm256_set1_epi32(0x3FF))), p2);
-    const __m256 y    = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(ra, _mm256_set1_epi32(0x7FFFF))),
-                                      _mm256_set1_ps(1.0f / 524288.0f));
+    const __m256 y    = _mm256_cvtepi32_ps(_mm256_and_si256(ra, _mm256_set1_epi32(0x7FFFF)));
     return _mm256_sub_ps(base, _mm256_mul_ps(step, y));
 }
 #endif
 
-/* Cold exact angle wrap matching e4E10::00008C20 -> 00008B80 -> 00008C64 */
+/* Cold exact angle wrap matching e4E10::00008C20 -> 00008B80 -> 00008C64.
+ * Note: intentionally omit __attribute__((cold)) -- GCC 15 propagates coldness
+ * into the caller's hot vector loop (2.3x regression on Zen 2). */
 static __attribute__((noinline)) float e4_wrap_angle_8C20(float a) {
     u128 pi = spu_iohl(spu_ilhu(0x4049), 0x0FDA);
     u128 two_pi = spu_iohl(spu_ilhu(0x40C9), 0x0FDA);
@@ -342,9 +342,6 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
     const __m256i v_bswap = _mm256_setr_epi8(
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
         3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
-    const __m256i v_one_i  = _mm256_set1_epi32(1);
-    const __m256i v_two_i  = _mm256_set1_epi32(2);
-    const __m256i v_zero_i = _mm256_setzero_si256();
 #elif defined(__SSE4_1__)
     const __m128 v_dt    = _mm_set1_ps(dt);
     const __m128 v_pi    = _mm_set1_ps(k_pi);
@@ -363,9 +360,6 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
     const __m128 v_s1    = _mm_set1_ps(c_s1);
     const __m128 v_sign  = _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u));
     const __m128i v_bswap = spu_nk_bswap32_mask();
-    const __m128i v_one_i  = _mm_set1_epi32(1);
-    const __m128i v_two_i  = _mm_set1_epi32(2);
-    const __m128i v_zero_i = _mm_setzero_si128();
 #endif
 
     for (uint32_t row = 0; row < 64u; row++) {
@@ -420,13 +414,11 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
                 const __m256 v_pc = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(v_x2, v_c3, v_c2), v_x2, v_c1), v_x2, v_one);
                 const __m256 v_ps = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_fmadd_ps(v_x2, v_s3, v_s2), v_x2, v_s1), v_x3, v_x);
 
-                const __m256i v_q1 = _mm256_add_epi32(v_q, v_one_i);
-                const __m256 v_ms = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_and_si256(v_q, v_one_i), v_zero_i));
-                const __m256 v_mc = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_and_si256(v_q1, v_one_i), v_zero_i));
-                const __m256 v_ss = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(v_q, v_two_i), 30));
-                const __m256 v_cs = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(v_q1, v_two_i), 30));
+                const __m256 v_ms = _mm256_castsi256_ps(_mm256_slli_epi32(v_q, 31));
+                const __m256 v_ss = _mm256_and_ps(_mm256_castsi256_ps(_mm256_slli_epi32(v_q, 30)), v_sign);
+                const __m256 v_cs = _mm256_xor_ps(v_ss, v_ms);
                 const __m256 v_s  = _mm256_xor_ps(_mm256_blendv_ps(v_ps, v_pc, v_ms), v_ss);
-                const __m256 v_c  = _mm256_xor_ps(_mm256_blendv_ps(v_ps, v_pc, v_mc), v_cs);
+                const __m256 v_c  = _mm256_xor_ps(_mm256_blendv_ps(v_pc, v_ps, v_ms), v_cs);
 
                 const __m256 v_as  = _mm256_mul_ps(v_amp, v_s);
                 const __m256 v_nac = _mm256_xor_ps(_mm256_mul_ps(v_amp, v_c), v_sign);
@@ -496,13 +488,11 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
                 const __m128 v_pc = e4_fma4(e4_fma4(e4_fma4(v_x2, v_c3, v_c2), v_x2, v_c1), v_x2, v_one);
                 const __m128 v_ps = e4_fma4(e4_fma4(e4_fma4(v_x2, v_s3, v_s2), v_x2, v_s1), v_x3, v_x);
 
-                const __m128i v_q1 = _mm_add_epi32(v_q, v_one_i);
-                const __m128 v_ms = _mm_castsi128_ps(_mm_cmpgt_epi32(_mm_and_si128(v_q, v_one_i), v_zero_i));
-                const __m128 v_mc = _mm_castsi128_ps(_mm_cmpgt_epi32(_mm_and_si128(v_q1, v_one_i), v_zero_i));
-                const __m128 v_ss = _mm_castsi128_ps(_mm_slli_epi32(_mm_and_si128(v_q, v_two_i), 30));
-                const __m128 v_cs = _mm_castsi128_ps(_mm_slli_epi32(_mm_and_si128(v_q1, v_two_i), 30));
+                const __m128 v_ms = _mm_castsi128_ps(_mm_slli_epi32(v_q, 31));
+                const __m128 v_ss = _mm_and_ps(_mm_castsi128_ps(_mm_slli_epi32(v_q, 30)), v_sign);
+                const __m128 v_cs = _mm_xor_ps(v_ss, v_ms);
                 const __m128 v_s  = _mm_xor_ps(_mm_blendv_ps(v_ps, v_pc, v_ms), v_ss);
-                const __m128 v_c  = _mm_xor_ps(_mm_blendv_ps(v_ps, v_pc, v_mc), v_cs);
+                const __m128 v_c  = _mm_xor_ps(_mm_blendv_ps(v_pc, v_ps, v_ms), v_cs);
 
                 const __m128 v_as  = _mm_mul_ps(v_amp, v_s);
                 const __m128 v_nac = _mm_xor_ps(_mm_mul_ps(v_amp, v_c), v_sign);
@@ -576,7 +566,7 @@ static __attribute__((noinline)) int spu_nk_e4E10_4498(spu_context* ctx) {
 }
 
 /* Scalar fallback for 1 pixel in 4810 (used only on extreme overflow/NaN/wrap). */
-static inline void e4_4810_scalar_px(
+static __attribute__((noinline, cold)) void e4_4810_scalar_px(
     uint8_t* __restrict ls, uint32_t p1_base, uint32_t p2_base,
     uint32_t off4, float dx, float dy) {
     const float k_32767 = 32767.0f;
@@ -595,6 +585,18 @@ static inline void e4_4810_scalar_px(
     const uint32_t packed = ((ux & 0xFFFFu) << 16) | (uy & 0xFFFFu);
     e4_wr_u32(ls, p1_base + off4, packed);
     e4_wr_u32(ls, p2_base + off4, packed);
+}
+
+static __attribute__((noinline, cold)) void e4_4810_fallback_batch(
+    uint8_t* __restrict ls, const uint32_t* ptr_dx, const uint32_t* ptr_dy,
+    uint32_t p1_base, uint32_t p2_base, uint32_t idx, uint32_t xb, uint32_t yb4, uint32_t n) {
+    static const uint8_t k_dx[8] = {0,1,0,1,2,3,2,3};
+    static const uint8_t k_dy[8] = {0,0,1,1,0,0,1,1};
+    for (uint32_t k = 0; k < n; k++) {
+        const float dx = e4_rd_f32(ls, ptr_dx[xb + k_dx[k]] + yb4 + ((uint32_t)k_dy[k] << 2));
+        const float dy = e4_rd_f32(ls, ptr_dy[xb + k_dx[k]] + yb4 + ((uint32_t)k_dy[k] << 2));
+        e4_4810_scalar_px(ls, p1_base, p2_base, (idx + k) << 2, dx, dy);
+    }
 }
 
 /* ============================================================================
@@ -686,13 +688,7 @@ static __attribute__((noinline)) int spu_nk_e4E10_4810(spu_context* ctx) {
              * and cexp in [62, 127] -- both strictly positive and inside spu_fi's [14, 244] fast range. */
             if (__builtin_expect(_mm256_movemask_ps(_mm256_castsi256_ps(
                     _mm256_cmpeq_epi32(v_l2e, v_ff))) != 0, 0)) {
-                static const uint8_t k_dx[8] = {0,1,0,1,2,3,2,3};
-                static const uint8_t k_dy[8] = {0,0,1,1,0,0,1,1};
-                for (uint32_t k = 0; k < 8u; k++) {
-                    const float dx = e4_rd_f32(ls, ptr_dx[xb + k_dx[k]] + yb4 + ((uint32_t)k_dy[k] << 2));
-                    const float dy = e4_rd_f32(ls, ptr_dy[xb + k_dx[k]] + yb4 + ((uint32_t)k_dy[k] << 2));
-                    e4_4810_scalar_px(ls, p1_base, p2_base, (idx + k) << 2, dx, dy);
-                }
+                e4_4810_fallback_batch(ls, ptr_dx, ptr_dy, p1_base, p2_base, idx, xb, yb4, 8u);
                 continue;
             }
 
@@ -759,13 +755,7 @@ static __attribute__((noinline)) int spu_nk_e4E10_4810(spu_context* ctx) {
             const __m128i v_l2i = _mm_castps_si128(v_len2);
             const __m128i v_l2e = _mm_and_si128(_mm_srli_epi32(v_l2i, 23), v_ff);
             if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v_l2e, v_ff))) != 0, 0)) {
-                static const uint8_t k_dx[4] = {0,1,0,1};
-                static const uint8_t k_dy[4] = {0,0,1,1};
-                for (uint32_t k = 0; k < 4u; k++) {
-                    const float dx = e4_rd_f32(ls, ptr_dx[xb + k_dx[k]] + yb4 + ((uint32_t)k_dy[k] << 2));
-                    const float dy = e4_rd_f32(ls, ptr_dy[xb + k_dx[k]] + yb4 + ((uint32_t)k_dy[k] << 2));
-                    e4_4810_scalar_px(ls, p1_base, p2_base, (idx + k) << 2, dx, dy);
-                }
+                e4_4810_fallback_batch(ls, ptr_dx, ptr_dy, p1_base, p2_base, idx, xb, yb4, 4u);
                 continue;
             }
 

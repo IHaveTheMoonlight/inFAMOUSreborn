@@ -168,8 +168,17 @@ static int           s_mix_thread_live = 0;
 #endif
 static mutex_t       s_audio_mutex;
 
+/* Portable 64-byte alignment for Zen 2 cache-line alignment. */
+#if defined(_MSC_VER)
+  #define AUDIO_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+  #define AUDIO_ALIGN64 __attribute__((aligned(64)))
+#else
+  #define AUDIO_ALIGN64
+#endif
+
 /* Output mix buffer (stereo, one block worth) */
-static float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
+static AUDIO_ALIGN64 float s_mix_buffer[CELL_AUDIO_BLOCK_SAMPLES * 2];
 
 /* ---------------------------------------------------------------------------
  * Host audio output backend
@@ -718,6 +727,116 @@ static void audio_mix_port_be_f32_fast(const float* src, u32 nch, float level,
     }
 }
 
+/* Fused single-pass BE->LE stereo downmix + ring-buffer clear (cuts L1d traffic in half). */
+static void audio_mix_and_clear_port_be_f32(float* src, u32 nch, float level,
+                                            float* dst, u32 nsamples, u32 fill_u32)
+{
+#if defined(__AVX2__)
+    if (nch == 8 && (nsamples & 3u) == 0) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256i v_fill = _mm256_set1_epi32((int)fill_u32);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const __m256 v_c   = _mm256_set1_ps(0.707f);
+        const __m256 v_hf  = _mm256_set1_ps(0.5f);
+        const __m256 v_sd  = _mm256_set1_ps(0.3f);
+        for (u32 s = 0; s < nsamples; s += 4) {
+            float* p = src + s * 8u;
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(p +  0));
+            const __m256i r1 = _mm256_loadu_si256((const __m256i*)(p +  8));
+            const __m256i r2 = _mm256_loadu_si256((const __m256i*)(p + 16));
+            const __m256i r3 = _mm256_loadu_si256((const __m256i*)(p + 24));
+            _mm256_storeu_si256((__m256i*)(p +  0), v_fill);
+            _mm256_storeu_si256((__m256i*)(p +  8), v_fill);
+            _mm256_storeu_si256((__m256i*)(p + 16), v_fill);
+            _mm256_storeu_si256((__m256i*)(p + 24), v_fill);
+            __m256 f0 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r0, shuf)), v_lvl);
+            __m256 f1 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r1, shuf)), v_lvl);
+            __m256 f2 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r2, shuf)), v_lvl);
+            __m256 f3 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_shuffle_epi8(r3, shuf)), v_lvl);
+            __m256 lo02 = _mm256_permute2f128_ps(f0, f2, 0x20);
+            __m256 hi02 = _mm256_permute2f128_ps(f0, f2, 0x31);
+            __m256 lo13 = _mm256_permute2f128_ps(f1, f3, 0x20);
+            __m256 hi13 = _mm256_permute2f128_ps(f1, f3, 0x31);
+            __m256 lr   = _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(lo02), _mm256_castps_pd(lo13)));
+            __m256 cc   = _mm256_mul_ps(_mm256_shuffle_ps(lo02, lo13, _MM_SHUFFLE(2,2,2,2)), v_c);
+            __m256 lfe  = _mm256_mul_ps(_mm256_shuffle_ps(lo02, lo13, _MM_SHUFFLE(3,3,3,3)), v_hf);
+            __m256 rl   = _mm256_mul_ps(_mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(hi02), _mm256_castps_pd(hi13))), v_hf);
+            __m256 sl   = _mm256_mul_ps(_mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(hi02), _mm256_castps_pd(hi13))), v_sd);
+            __m256 sum  = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(cc, lfe), rl), sl);
+            _mm256_storeu_ps(dst + s * 2u, _mm256_add_ps(lr, sum));
+        }
+        return;
+    }
+    if (nch == 2 && (nsamples & 3u) == 0) {
+        const __m256i shuf = _mm256_setr_epi8(
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12,
+            3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m256i v_fill = _mm256_set1_epi32((int)fill_u32);
+        const __m256 v_lvl = _mm256_set1_ps(level);
+        const u32 nfloats = nsamples * 2u;
+        for (u32 i = 0; i < nfloats; i += 8) {
+            const __m256i r = _mm256_loadu_si256((const __m256i*)(src + i));
+            _mm256_storeu_si256((__m256i*)(src + i), v_fill);
+            __m256 v = _mm256_castsi256_ps(_mm256_shuffle_epi8(r, shuf));
+            _mm256_storeu_ps(dst + i, _mm256_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+#elif defined(__SSSE3__)
+    if (nch == 8 && (nsamples & 1u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        const __m128 v_c   = _mm_set1_ps(0.707f);
+        const __m128 v_hf  = _mm_set1_ps(0.5f);
+        const __m128 v_sd  = _mm_set1_ps(0.3f);
+        for (u32 s = 0; s < nsamples; s += 2) {
+            float* p = src + s * 8u;
+            const __m128i r0 = _mm_loadu_si128((const __m128i*)(p +  0));
+            const __m128i r1 = _mm_loadu_si128((const __m128i*)(p +  4));
+            const __m128i r2 = _mm_loadu_si128((const __m128i*)(p +  8));
+            const __m128i r3 = _mm_loadu_si128((const __m128i*)(p + 12));
+            _mm_storeu_si128((__m128i*)(p +  0), v_fill);
+            _mm_storeu_si128((__m128i*)(p +  4), v_fill);
+            _mm_storeu_si128((__m128i*)(p +  8), v_fill);
+            _mm_storeu_si128((__m128i*)(p + 12), v_fill);
+            __m128 lo0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r0, shuf)), v_lvl);
+            __m128 hi0 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r1, shuf)), v_lvl);
+            __m128 lo1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r2, shuf)), v_lvl);
+            __m128 hi1 = _mm_mul_ps(_mm_castsi128_ps(_mm_shuffle_epi8(r3, shuf)), v_lvl);
+            __m128 lr  = _mm_movelh_ps(lo0, lo1);
+            __m128 cc  = _mm_mul_ps(_mm_shuffle_ps(lo0, lo1, _MM_SHUFFLE(2,2,2,2)), v_c);
+            __m128 lfe = _mm_mul_ps(_mm_shuffle_ps(lo0, lo1, _MM_SHUFFLE(3,3,3,3)), v_hf);
+            __m128 rl  = _mm_mul_ps(_mm_movelh_ps(hi0, hi1), v_hf);
+            __m128 sl  = _mm_mul_ps(_mm_movehl_ps(hi1, hi0), v_sd);
+            __m128 sum = _mm_add_ps(_mm_add_ps(_mm_add_ps(cc, lfe), rl), sl);
+            _mm_storeu_ps(dst + s * 2u, _mm_add_ps(lr, sum));
+        }
+        return;
+    }
+    if (nch == 2 && (nsamples & 1u) == 0) {
+        const __m128i shuf = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+        const __m128i v_fill = _mm_set1_epi32((int)fill_u32);
+        const __m128 v_lvl = _mm_set1_ps(level);
+        const u32 nfloats = nsamples * 2u;
+        for (u32 i = 0; i < nfloats; i += 4) {
+            const __m128i r = _mm_loadu_si128((const __m128i*)(src + i));
+            _mm_storeu_si128((__m128i*)(src + i), v_fill);
+            __m128 v = _mm_castsi128_ps(_mm_shuffle_epi8(r, shuf));
+            _mm_storeu_ps(dst + i, _mm_mul_ps(v, v_lvl));
+        }
+        return;
+    }
+#endif
+    audio_mix_port_be_f32_fast(src, nch, level, dst, nsamples);
+    u32* w = (u32*)src;
+    const u32 nfloats = nsamples * nch;
+    if (fill_u32 == 0u) memset(src, 0, nfloats * sizeof(float));
+    else for (u32 i = 0; i < nfloats; i++) w[i] = fill_u32;
+}
+
 static void audio_accumulate_f32_fast(float* acc, const float* src, u32 count)
 {
     u32 i = 0;
@@ -831,15 +950,12 @@ static inline void audio_dot_energy_stride2_stereo_d(const float* a, const float
     __m256d vc = _mm256_setzero_pd();
     __m256d ve = _mm256_setzero_pd();
     for (; i + 2 <= n_pairs; i += 2) {
-        __m128 fa = _mm_castpd_ps(_mm_setzero_pd());
-        __m128 fb = _mm_castpd_ps(_mm_setzero_pd());
-        double ta0, ta1, tb0, tb1;
-        memcpy(&ta0, a + i * 4, sizeof(ta0));
-        memcpy(&ta1, a + i * 4 + 4, sizeof(ta1));
-        memcpy(&tb0, b + i * 4, sizeof(tb0));
-        memcpy(&tb1, b + i * 4 + 4, sizeof(tb1));
-        fa = _mm_castpd_ps(_mm_set_pd(ta1, ta0));
-        fb = _mm_castpd_ps(_mm_set_pd(tb1, tb0));
+        const __m128 fa = _mm_castpd_ps(_mm_unpacklo_pd(
+            _mm_load_sd((const double*)(const void*)(a + i * 4)),
+            _mm_load_sd((const double*)(const void*)(a + i * 4 + 4))));
+        const __m128 fb = _mm_castpd_ps(_mm_unpacklo_pd(
+            _mm_load_sd((const double*)(const void*)(b + i * 4)),
+            _mm_load_sd((const double*)(const void*)(b + i * 4 + 4))));
         __m256d da = _mm256_cvtps_pd(fa);
         __m256d db = _mm256_cvtps_pd(fb);
         vc = _mm256_add_pd(vc, _mm256_mul_pd(da, db));
@@ -855,11 +971,8 @@ static inline void audio_dot_energy_stride2_stereo_d(const float* a, const float
     __m128d vc = _mm_setzero_pd();
     __m128d ve = _mm_setzero_pd();
     for (; i < n_pairs; i++) {
-        double ta0, tb0;
-        memcpy(&ta0, a + i * 4, sizeof(ta0));
-        memcpy(&tb0, b + i * 4, sizeof(tb0));
-        __m128d da = _mm_cvtps_pd(_mm_castpd_ps(_mm_set_sd(ta0)));
-        __m128d db = _mm_cvtps_pd(_mm_castpd_ps(_mm_set_sd(tb0)));
+        __m128d da = _mm_cvtps_pd(_mm_castpd_ps(_mm_load_sd((const double*)(const void*)(a + i * 4))));
+        __m128d db = _mm_cvtps_pd(_mm_castpd_ps(_mm_load_sd((const double*)(const void*)(b + i * 4))));
         vc = _mm_add_pd(vc, _mm_mul_pd(da, db));
         ve = _mm_add_pd(ve, _mm_mul_pd(db, db));
     }
@@ -923,10 +1036,10 @@ static unsigned long long s_n_late_waits, s_n_late_gaps, s_late_wait_us;
  *   1 v145 time-reversed fade + 64-frame fade-in.
  * AUDIO_PLC=0 still turns concealment off entirely. */
 #define PLC_HB 4
-static float s_plc_hist[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2 * PLC_HB];
+static AUDIO_ALIGN64 float s_plc_hist[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2 * PLC_HB];
 static u32 s_plc_L[CELL_AUDIO_PORT_MAX], s_plc_pos[CELL_AUDIO_PORT_MAX];
 static float s_plc_dc[CELL_AUDIO_PORT_MAX][2];
-static float s_port_tmp[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2];
+static AUDIO_ALIGN64 float s_port_tmp[CELL_AUDIO_PORT_MAX][CELL_AUDIO_BLOCK_SAMPLES * 2];
 static int s_plc_run[CELL_AUDIO_PORT_MAX], s_plc_have[CELL_AUDIO_PORT_MAX];
 static unsigned long long s_n_plc_conceal, s_n_plc_fadein;
 static float s_plc3_xf_lut[128];
@@ -1255,9 +1368,13 @@ static void audio_mix_one_block(void)
         items[p].blk_empty = (u8)blk_empty;
         items[p].hole      = (u8)hole;
 
+        int cleared = 0;
         if (!blk_empty) {
             if (!blood_hybrid_audio_mix_port_be_f32(src, nch, level, s_port_tmp[p], CELL_AUDIO_BLOCK_SAMPLES)) {
-                audio_mix_port_be_f32_fast(src, nch, level, s_port_tmp[p], CELL_AUDIO_BLOCK_SAMPLES);
+                audio_mix_and_clear_port_be_f32(src, nch, level, s_port_tmp[p],
+                                                CELL_AUDIO_BLOCK_SAMPLES,
+                                                sent_on ? AUDIO_BE_NEG_ZERO_U32 : 0u);
+                cleared = 1;
             }
         } else if (plc_on && (hole || s_plc_run[p] > 0)) {
             memset(s_port_tmp[p], 0, sizeof(s_port_tmp[p]));
@@ -1270,7 +1387,7 @@ static void audio_mix_one_block(void)
         if (stall) continue;   /* v145: keep the block slot and the read index -- the producer is only late */
         if (!blk_empty) s_port_recent[p] = 64;
         else if (s_port_recent[p] > 0) s_port_recent[p]--;
-        audio_block_clear(src, nfloats);
+        if (!cleared) audio_block_clear(src, nfloats);
 
         /* Keep the monotonic counter for tags/timestamps, but publish the
          * ring slot to the guest. SurMixer multiplies this value by the block

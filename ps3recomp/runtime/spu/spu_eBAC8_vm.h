@@ -136,10 +136,9 @@ static inline __attribute__((always_inline)) __m256 eB_sqrt8_exact(__m256 d2) {
     const __m256i est  = _mm256_or_si256(_mm256_slli_epi32(rexp, 23), rfr);
     /* For exp in [1, 254], rexp is strictly in [63, 189] (always inside spu_fi fast range [14, 244]). */
     const __m256 base = _mm256_castsi256_ps(_mm256_and_si256(est, _mm256_set1_epi32((int)0xFFFFFC00u)));
-    const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(rexp, _mm256_set1_epi32(13)), 23));
+    const __m256 p2   = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_sub_epi32(rexp, _mm256_set1_epi32(32)), 23));
     const __m256 step = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(est, _mm256_set1_epi32(0x3FF))), p2);
-    const __m256 fy   = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(bits, _mm256_set1_epi32(0x7FFFF))),
-                                      _mm256_set1_ps(1.0f / 524288.0f));
+    const __m256 fy   = _mm256_cvtepi32_ps(_mm256_and_si256(bits, _mm256_set1_epi32(0x7FFFF)));
     const __m256 y    = eB_xfq8(_mm256_sub_ps(base, _mm256_mul_ps(step, fy)));
     const __m256 y2   = _mm256_mul_ps(y, y);
     const __m256 hy   = _mm256_mul_ps(y, _mm256_set1_ps(0.5f));
@@ -165,10 +164,9 @@ static inline __attribute__((always_inline)) __m128 eB_sqrt4_exact(__m128 d2) {
         (int)spu_frsqest_fraction_lut[_mm_extract_epi32(ridx, 3)]);
     const __m128i est  = _mm_or_si128(_mm_slli_epi32(rexp, 23), rfr);
     const __m128 base  = _mm_castsi128_ps(_mm_and_si128(est, _mm_set1_epi32((int)0xFFFFFC00u)));
-    const __m128 p2    = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(rexp, _mm_set1_epi32(13)), 23));
+    const __m128 p2    = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(rexp, _mm_set1_epi32(32)), 23));
     const __m128 step  = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(est, _mm_set1_epi32(0x3FF))), p2);
-    const __m128 fy    = _mm_mul_ps(_mm_cvtepi32_ps(_mm_and_si128(bits, _mm_set1_epi32(0x7FFFF))),
-                                    _mm_set1_ps(1.0f / 524288.0f));
+    const __m128 fy    = _mm_cvtepi32_ps(_mm_and_si128(bits, _mm_set1_epi32(0x7FFFF)));
     const __m128 y     = spu__xfq(_mm_sub_ps(base, _mm_mul_ps(step, fy)));
     const __m128 y2    = _mm_mul_ps(y, y);
     const __m128 hy    = _mm_mul_ps(y, _mm_set1_ps(0.5f));

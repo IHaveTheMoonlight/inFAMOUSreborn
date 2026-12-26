@@ -75,6 +75,16 @@ pub fn rtc_get_day_of_week(year: i32, month: i32, day: i32) -> i32 {
 // Division-free unsigned fast path for years 0..65535 (covers all PS3 CellRtcDateTime values).
 @inline
 pub fn rtc_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    // Wave 36: unsigned constant-division fast path for valid PS3 dates.
+    if year >= 1i64 && year <= 65535i64 && month >= 1i64 && month <= 12i64 && day >= 1i64 && day <= 31i64 {
+        let y = (if month <= 2i64 { year - 1i64 } else { year }).to_u64()
+        let era = y / 400u64
+        let yoe = y - era * 400u64
+        let mp = (if month > 2i64 { month - 3i64 } else { month + 9i64 }).to_u64()
+        let doy = (153u64 * mp + 2u64) / 5u64 + day.to_u64() - 1u64
+        let doe = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+        return (era * 146097u64 + doe).to_i64() - 719468i64
+    }
     let y = if month <= 2i64 { year - 1i64 } else { year }
     let era = if y >= 0i64 { y } else { y - 399i64 } / 400i64
     let yoe = y - era * 400i64

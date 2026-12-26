@@ -4,7 +4,14 @@ namespace ps3_syscalls
 // Helpers: thread priority lookup & waiter ordering
 // ============================================================================
 
+@inline
 priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
+    if tid != 0u64 {
+        let direct = tid - 1u64
+        if direct < kernel.threads.len() && kernel.threads[direct].active && kernel.threads[direct].id == tid {
+            return kernel.threads[direct].priority
+        }
+    }
     for i in 0u64..kernel.threads.len() {
         if kernel.threads[i].active && kernel.threads[i].id == tid {
             return kernel.threads[i].priority
@@ -13,28 +20,39 @@ priv fn thread_priority(kernel: Lv2Kernel, tid: u64) -> i32 {
     1000i32
 }
 
-priv fn insert_waiter(mut waiters: Vec<u64>, kernel: Lv2Kernel, protocol: u32, tid: u64) {
-    for i in 0u64..waiters.len() {
-        if waiters[i] == tid { return }
+@inline
+priv fn remove_waiter_at(mut waiters: Vec<u64>, idx: u64) {
+    let i = idx
+    let last = waiters.len() - 1u64
+    while i < last {
+        waiters[i] = waiters[i + 1u64]
+        i = i + 1u64
+    }
+    let _ = try waiters.pop()
+}
+
+priv fn insert_mutex_waiter(mut kernel: Lv2Kernel, idx: u64, protocol: u32, tid: u64) {
+    for i in 0u64..kernel.mutexes[idx].waiters.len() {
+        if kernel.mutexes[idx].waiters[i] == tid { return }
     }
     if protocol == SYS_SYNC_FIFO {
-        waiters.push(tid)
+        kernel.mutexes[idx].waiters.push(tid)
         return
     }
     let prio = thread_priority(kernel, tid)
-    let insert_at = waiters.len()
-    for i in 0u64..waiters.len() {
-        if prio < thread_priority(kernel, waiters[i]) {
+    let insert_at = kernel.mutexes[idx].waiters.len()
+    for i in 0u64..kernel.mutexes[idx].waiters.len() {
+        if prio < thread_priority(kernel, kernel.mutexes[idx].waiters[i]) {
             insert_at = i
             break
         }
     }
-    waiters.push(tid)
-    let j = waiters.len() - 1u64
+    kernel.mutexes[idx].waiters.push(tid)
+    let j = kernel.mutexes[idx].waiters.len() - 1u64
     while j > insert_at {
-        let tmp = waiters[j - 1u64]
-        waiters[j - 1u64] = waiters[j]
-        waiters[j] = tmp
+        let tmp = kernel.mutexes[idx].waiters[j - 1u64]
+        kernel.mutexes[idx].waiters[j - 1u64] = kernel.mutexes[idx].waiters[j]
+        kernel.mutexes[idx].waiters[j] = tmp
         j = j - 1u64
     }
 }
@@ -161,7 +179,9 @@ pub fn sys_mutex_lock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) 
     if kernel.mutexes[idx].lock_count == 0i32 {
         kernel.mutexes[idx].owner_tid = tid
         kernel.mutexes[idx].lock_count = 1i32
-        remove_waiter(mut kernel.mutexes[idx].waiters, tid)
+        if kernel.mutexes[idx].waiters.len() != 0u64 {
+            remove_waiter(mut kernel.mutexes[idx].waiters, tid)
+        }
         return set_ret(mut ctx, ps3_core.CELL_OK)
     }
     if kernel.mutexes[idx].owner_tid == tid {
@@ -176,35 +196,7 @@ pub fn sys_mutex_lock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext) 
         return set_ret(mut ctx, ps3_core.CELL_ETIMEDOUT)
     }
     let proto = kernel.mutexes[idx].protocol
-    let prio = thread_priority(kernel, tid)
-    let exists = false
-    for i in 0u64..kernel.mutexes[idx].waiters.len() {
-        if kernel.mutexes[idx].waiters[i] == tid {
-            exists = true
-            break
-        }
-    }
-    if !exists {
-        if proto == SYS_SYNC_FIFO {
-            kernel.mutexes[idx].waiters.push(tid)
-        } else {
-            let insert_at = kernel.mutexes[idx].waiters.len()
-            for i in 0u64..kernel.mutexes[idx].waiters.len() {
-                if prio < thread_priority(kernel, kernel.mutexes[idx].waiters[i]) {
-                    insert_at = i
-                    break
-                }
-            }
-            kernel.mutexes[idx].waiters.push(tid)
-            let j = kernel.mutexes[idx].waiters.len() - 1u64
-            while j > insert_at {
-                let tmp = kernel.mutexes[idx].waiters[j - 1u64]
-                kernel.mutexes[idx].waiters[j - 1u64] = kernel.mutexes[idx].waiters[j]
-                kernel.mutexes[idx].waiters[j] = tmp
-                j = j - 1u64
-            }
-        }
-    }
+    insert_mutex_waiter(mut kernel, idx, proto, tid)
     set_ret(mut ctx, ps3_core.CELL_EBUSY)
 }
 
@@ -249,7 +241,7 @@ pub fn sys_mutex_unlock(mut kernel: Lv2Kernel, mut ctx: ps3_cpu_state.PpuContext
     if kernel.mutexes[idx].lock_count == 0i32 {
         if kernel.mutexes[idx].waiters.len() > 0u64 {
             let next_tid = kernel.mutexes[idx].waiters[0]
-            remove_waiter(mut kernel.mutexes[idx].waiters, next_tid)
+            remove_waiter_at(mut kernel.mutexes[idx].waiters, 0u64)
             kernel.mutexes[idx].owner_tid = next_tid
             kernel.mutexes[idx].lock_count = 1i32
         } else {
@@ -359,7 +351,7 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
     // Release mutex while parked (handoff to next waiter if any)
     if kernel.mutexes[midx].waiters.len() > 0u64 {
         let next_tid = kernel.mutexes[midx].waiters[0]
-        remove_waiter(mut kernel.mutexes[midx].waiters, next_tid)
+        remove_waiter_at(mut kernel.mutexes[midx].waiters, 0u64)
         kernel.mutexes[midx].owner_tid = next_tid
         kernel.mutexes[midx].lock_count = 1i32
     } else {
@@ -390,6 +382,17 @@ pub fn Lv2Kernel.cond_begin_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) 
     ps3_core.CELL_OK
 }
 
+@inline
+priv fn remove_cond_waiter_at(mut waiters: Vec<CondWaiter>, idx: u64) {
+    let i = idx
+    let last = waiters.len() - 1u64
+    while i < last {
+        waiters[i] = waiters[i + 1u64]
+        i = i + 1u64
+    }
+    let _ = try waiters.pop()
+}
+
 pub fn Lv2Kernel.cond_complete_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u64) -> i32 {
     if cond_id == 0u32 || cond_id.to_u64() > kernel.conds.len() {
         return ps3_core.CELL_ESRCH
@@ -411,12 +414,7 @@ pub fn Lv2Kernel.cond_complete_wait(mut kernel: Lv2Kernel, cond_id: u32, tid: u6
     }
     let saved_depth = kernel.conds[cidx].waiters[widx].saved_lock_count
     let mid = kernel.conds[cidx].mutex_id
-    let i = widx
-    while i + 1u64 < kernel.conds[cidx].waiters.len() {
-        kernel.conds[cidx].waiters[i] = kernel.conds[cidx].waiters[i + 1u64]
-        i = i + 1u64
-    }
-    let _ = try kernel.conds[cidx].waiters.pop()
+    remove_cond_waiter_at(mut kernel.conds[cidx].waiters, widx)
     let midx = (mid - 1u32).to_u64()
     kernel.mutexes[midx].owner_tid = tid
     kernel.mutexes[midx].lock_count = saved_depth

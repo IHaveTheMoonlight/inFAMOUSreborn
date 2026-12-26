@@ -246,26 +246,15 @@ pub fn atrac_qmf_window() -> [f32; 48] {
 }
 
 /// Pure-Blood two-subband 48-tap inverse QMF synthesis filterbank (matches ff_atrac_iqmf).
-pub fn atrac_iqmf(
-    inlo: [f32],
-    inhi: [f32],
+@inline
+@overflow(wrap)
+priv fn atrac_iqmf_run(
+    temp: [f32],
     n_in: u64,
     mut out: [f32],
     mut delay_buf: [f32],
     qmf_win: [f32; 48],
 ) {
-    let temp = Vec.with_capacity<f32>(46u64 + n_in * 2u64)
-    for i in 0u64..46u64 {
-        temp.push(delay_buf[i])
-    }
-    let i: u64 = 0u64
-    while i + 1u64 < n_in {
-        temp.push(inlo[i] + inhi[i])
-        temp.push(inlo[i] - inhi[i])
-        temp.push(inlo[i + 1u64] + inhi[i + 1u64])
-        temp.push(inlo[i + 1u64] - inhi[i + 1u64])
-        i = i + 2u64
-    }
     let p_off: u64 = 0u64
     for j in 0u64..n_in {
         let s1: f32 = 0.0f32
@@ -284,6 +273,49 @@ pub fn atrac_iqmf(
     for d in 0u64..46u64 {
         delay_buf[d] = temp[tail + d]
     }
+}
+
+pub fn atrac_iqmf(
+    inlo: [f32],
+    inhi: [f32],
+    n_in: u64,
+    mut out: [f32],
+    mut delay_buf: [f32],
+    qmf_win: [f32; 48],
+) {
+    // Wave 36: 128-subband frames (the only decode path) fit in a stack buffer;
+    // remove the per-block heap allocation from the synthesis filterbank.
+    if n_in <= 128u64 {
+        let temp: [f32; 302] = [0.0f32; 302]
+        for i in 0u64..46u64 {
+            temp[i] = delay_buf[i]
+        }
+        let ti: u64 = 46u64
+        let i: u64 = 0u64
+        while i + 1u64 < n_in {
+            temp[ti] = inlo[i] + inhi[i]
+            temp[ti + 1u64] = inlo[i] - inhi[i]
+            temp[ti + 2u64] = inlo[i + 1u64] + inhi[i + 1u64]
+            temp[ti + 3u64] = inlo[i + 1u64] - inhi[i + 1u64]
+            ti = ti + 4u64
+            i = i + 2u64
+        }
+        atrac_iqmf_run(temp[0u64..302u64], n_in, mut out, mut delay_buf, qmf_win)
+        return
+    }
+    let temp = Vec.with_capacity<f32>(46u64 + n_in * 2u64)
+    for i in 0u64..46u64 {
+        temp.push(delay_buf[i])
+    }
+    let i: u64 = 0u64
+    while i + 1u64 < n_in {
+        temp.push(inlo[i] + inhi[i])
+        temp.push(inlo[i] - inhi[i])
+        temp.push(inlo[i + 1u64] + inhi[i + 1u64])
+        temp.push(inlo[i + 1u64] - inhi[i + 1u64])
+        i = i + 2u64
+    }
+    atrac_iqmf_run(temp.view_of(), n_in, mut out, mut delay_buf, qmf_win)
 }
 
 pub struct AtracGainComp {
@@ -331,20 +363,41 @@ pub fn atrac_overlap_add_gain(
 }
 
 /// Pure-Blood N-point IMDCT (inputs N/2 spectral coefficients, outputs N windowed time samples).
-/// Uses direct trigonometric synthesis for exact numerical fidelity (used on 64/128/256-sample subbands).
+/// Wave 36: cosine recurrence + trailing-zero trim. Instead of calling cos()
+/// for every (n, k) pair, each output row uses one cos() plus the Chebyshev
+/// recurrence cos((2k+3)t) = 2*cos(2t)*cos((2k+1)t) - cos((2k-1)t).
+/// f64 accumulation keeps the recurrence error below ~2e-12 for N=256.
 pub fn atrac_imdct_subband(spec: [f32], mut out: [f32], win: [f32]) {
     let n_half = spec.len()
     let n_full = n_half * 2u64
+    let k_end = n_half
+    while k_end > 0u64 && spec[k_end - 1u64] == 0.0f32 {
+        k_end = k_end - 1u64
+    }
+    if k_end == 0u64 {
+        for n in 0u64..n_full {
+            out[n] = 0.0f32
+        }
+        return
+    }
     let n_f = n_full.to_f64()
     let n_quarter = n_f * 0.25f64 + 0.5f64
     let pi_over_n = std.f64.PI / n_f
     let scale = 2.0f64 / n_f
     for n in 0u64..n_full {
+        let theta = pi_over_n * (n.to_f64() + n_quarter)
+        let c0 = std.f64.cos(theta)
+        let factor = 2.0f64 * (2.0f64 * c0 * c0 - 1.0f64)
+        let prev = c0
+        let cur = c0
         let acc = 0.0f64
-        let n_term = n.to_f64() + n_quarter
-        for k in 0u64..n_half {
-            let angle = pi_over_n * n_term * (2.0f64 * k.to_f64() + 1.0f64)
-            acc = acc + spec[k].to_f64() * std.f64.cos(angle)
+        let k: u64 = 0u64
+        while k < k_end {
+            acc = acc + spec[k].to_f64() * cur
+            let next = factor * cur - prev
+            prev = cur
+            cur = next
+            k = k + 1u64
         }
         out[n] = (acc * scale).to_f32() * win[n]
     }
@@ -359,6 +412,7 @@ pub fn atrac_sine_window(n_full: u64) -> Vec<f32> {
     win
 }
 
+@inline
 priv fn clamp_pcm(x: f32) -> f32 {
     if std.f32.is_nan(x) || std.f32.is_infinite(x) {
         return 0.0f32
@@ -468,26 +522,15 @@ pub fn AtracDecoder.decode_packet(
     let sf_hi = dec.sf_tab[(sf_idx_hi % 16u32 + 6u32).to_u64()] * 0.125f32
 
     let sub_blocks = spf / 256u64 // 8 blocks for AT3+ (2048), 4 blocks for AT3 (1024)
-    let spec_lo = Vec.with_capacity<f32>(128u64)
-    let spec_hi = Vec.with_capacity<f32>(128u64)
-    let imdct_lo = Vec.with_capacity<f32>(256u64)
-    let imdct_hi = Vec.with_capacity<f32>(256u64)
-    let time_lo = Vec.with_capacity<f32>(128u64)
-    let time_hi = Vec.with_capacity<f32>(128u64)
-    let synth = Vec.with_capacity<f32>(256u64)
+    // Wave 36: stack-resident per-frame scratch removes seven heap allocations per packet.
+    let spec_lo: [f32; 128] = [0.0f32; 128]
+    let spec_hi: [f32; 128] = [0.0f32; 128]
+    let imdct_lo: [f32; 256] = [0.0f32; 256]
+    let imdct_hi: [f32; 256] = [0.0f32; 256]
+    let time_lo: [f32; 128] = [0.0f32; 128]
+    let time_hi: [f32; 128] = [0.0f32; 128]
+    let synth: [f32; 256] = [0.0f32; 256]
     let win_v = dec.sine_win_256.view_of()
-
-    for _i in 0u64..128u64 {
-        spec_lo.push(0.0f32)
-        spec_hi.push(0.0f32)
-        time_lo.push(0.0f32)
-        time_hi.push(0.0f32)
-    }
-    for _i in 0u64..256u64 {
-        imdct_lo.push(0.0f32)
-        imdct_hi.push(0.0f32)
-        synth.push(0.0f32)
-    }
 
     for ch in 0u32..dec.channels {
         let ch_u = ch.to_u64()
@@ -520,15 +563,15 @@ pub fn AtracDecoder.decode_packet(
             }
 
             // IMDCT + sine windowing on low and high subbands
-            atrac_imdct_subband(spec_lo.view_of(), mut imdct_lo.slice_mut(0u64, 256u64), win_v)
-            atrac_imdct_subband(spec_hi.view_of(), mut imdct_hi.slice_mut(0u64, 256u64), win_v)
+            atrac_imdct_subband(spec_lo[0u64..128u64], mut imdct_lo, win_v)
+            atrac_imdct_subband(spec_hi[0u64..128u64], mut imdct_hi, win_v)
 
             // Overlap-add + gain compensation
-            atrac_overlap_add_gain(imdct_lo.view_of(), mut prev_lo_arr, 128u64, 1.0f32, mut time_lo.slice_mut(0u64, 128u64))
-            atrac_overlap_add_gain(imdct_hi.view_of(), mut prev_hi_arr, 128u64, 1.0f32, mut time_hi.slice_mut(0u64, 128u64))
+            atrac_overlap_add_gain(imdct_lo[0u64..256u64], mut prev_lo_arr, 128u64, 1.0f32, mut time_lo)
+            atrac_overlap_add_gain(imdct_hi[0u64..256u64], mut prev_hi_arr, 128u64, 1.0f32, mut time_hi)
 
             // 48-tap IQMF synthesis combining 128 lo + 128 hi -> 256 PCM samples
-            atrac_iqmf(time_lo.view_of(), time_hi.view_of(), 128u64, mut synth.slice_mut(0u64, 256u64), mut delay_arr, dec.qmf_win)
+            atrac_iqmf(time_lo[0u64..128u64], time_hi[0u64..128u64], 128u64, mut synth, mut delay_arr, dec.qmf_win)
 
             let base_out = blk * 256u64
             for i in 0u64..256u64 {

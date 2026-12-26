@@ -102,6 +102,7 @@ pub struct SpursRuntime {
     pub workload_ready_mask: u32
     pub eq_active_mask: u32
     pub ef_init_mask: u64
+    pub ef_line_mask: [u64; 64]
 }
 
 pub fn SpursRuntime.new() -> SpursRuntime {
@@ -167,6 +168,7 @@ pub fn SpursRuntime.new() -> SpursRuntime {
         workload_ready_mask: 0u32,
         eq_active_mask: 0u32,
         ef_init_mask: 0u64,
+        ef_line_mask: [0u64; 64],
     }
 }
 
@@ -185,13 +187,26 @@ priv fn find_inst(rt: SpursRuntime, ea: u32) -> i32 {
     -1i32
 }
 
+// Wave 36: 64-bucket line hash over the 128-byte guest flag line.
+// Lookups touch only slots sharing the guest cache line, O(1) instead of
+// scanning all 64 event-flag slots on every Set/Wait/Check call.
+@inline
+@overflow(wrap)
+priv fn ef_line_bucket(ea: u32) -> u64 {
+    let x = (ea >> 7u32)
+    x = x ^ (x >> 11u32)
+    x = x * 0x9E3779B1u32
+    x = x ^ (x >> 16u32)
+    x.to_u64() & 63u64
+}
+
 @inline
 @overflow(wrap)
 priv fn find_ef(rt: SpursRuntime, ea: u32) -> i32 {
-    let mask = rt.ef_init_mask
+    let mask = rt.ef_line_mask[ef_line_bucket(ea)]
     while mask != 0u64 {
         let idx = std.u64.trailing_zeros(mask)
-        if rt.event_flags[idx].ea == ea {
+        if rt.event_flags[idx].initialized && rt.event_flags[idx].ea == ea {
             return idx.to_i32()
         }
         mask = std.u64.clear_lowest(mask)
@@ -209,7 +224,7 @@ priv fn alloc_ef(mut rt: SpursRuntime, ea: u32) -> i32 {
     let free = rt.ef_init_mask ^ std.u64.MAX
     if free == 0u64 { return -1i32 }
     let idx = std.u64.trailing_zeros(free)
-    rt.ef_init_mask = rt.ef_init_mask | (1u64 << idx)
+    let bit = 1u64 << idx
     rt.event_flags[idx] = SpursEventFlagSlot {
         initialized: true,
         ea,
@@ -221,6 +236,9 @@ priv fn alloc_ef(mut rt: SpursRuntime, ea: u32) -> i32 {
         has_attached_queue: false,
         wake_count: 0u64,
     }
+    let bucket = ef_line_bucket(ea)
+    rt.ef_line_mask[bucket] = rt.ef_line_mask[bucket] | bit
+    rt.ef_init_mask = rt.ef_init_mask | bit
     idx.to_i32()
 }
 
@@ -1323,14 +1341,17 @@ pub fn SpursRuntime.event_flag_set(
     if pending_recv != 0u16 {
         let taskset_ea = vm.read_u64(flag_ea + EF_ADDR).to_u32()
         let wake_scan = pending_recv.to_u32() << 16u32
+        let woken: u64 = 0u64
         while wake_scan != 0u32 {
             let su = std.u32.leading_zeros(wake_scan)
             wake_scan = wake_scan ^ (0x80000000u32 >> su)
             let task_id = vm.read_u8(flag_ea + EF_WAITING_TASK_ID + su).to_u32()
             let rel = vm.read_u16(flag_ea + EF_PENDING_RECV_EVT + su * 2u32)
             rt.woken_tasks.push(WokenTask { taskset_ea, task_id, flag_ea, bits: rel })
-            rt.event_flags[slot.to_u64()].wake_count = rt.event_flags[slot.to_u64()].wake_count + 1u64
+            woken = woken + 1u64
         }
+        let si = slot.to_u64()
+        rt.event_flags[si].wake_count = rt.event_flags[si].wake_count + woken
     }
 
     let idx = slot.to_u64()

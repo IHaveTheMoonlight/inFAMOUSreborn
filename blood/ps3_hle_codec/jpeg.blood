@@ -576,6 +576,7 @@ priv fn huff_decode_sym(mut br: JpgBitReader, data: [u8], tbl: JpgHuffTable) -> 
     .Err(CELL_JPGDEC_ERROR_STREAM_FORMAT)
 }
 
+@inline
 @overflow(wrap)
 priv fn jpeg_extend(val: u32, nbits: u32) -> i32 {
     if nbits == 0u32 { return 0i32 }
@@ -598,6 +599,7 @@ struct JpgCompInfo {
     pub dc_pred: i32 = 0i32
 }
 
+@inline
 priv fn clamp_u8(v: i32) -> u8 {
     if v < 0i32 { 0u8 } else if v > 255i32 { 255u8 } else { v.to_u8() }
 }
@@ -1003,6 +1005,7 @@ priv fn JpgBitWriter.new_with_capacity(cap: u64) -> JpgBitWriter {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn JpgBitWriter.emit_byte(mut bw: JpgBitWriter, b: u8) {
     bw.out.push_byte(b)
@@ -1011,6 +1014,7 @@ priv fn JpgBitWriter.emit_byte(mut bw: JpgBitWriter, b: u8) {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn JpgBitWriter.write_bits(mut bw: JpgBitWriter, code: u32, nbits: u32) {
     if nbits == 0u32 { return }
@@ -1031,6 +1035,7 @@ priv fn JpgBitWriter.flush(mut bw: JpgBitWriter) {
     }
 }
 
+@inline
 priv fn jpeg_category(val: i32) -> (u32, u32) {
     if val == 0i32 { return (0u32, 0u32) }
     let abs_v = if val < 0i32 { (0i32 - val).to_u32() } else { val.to_u32() }

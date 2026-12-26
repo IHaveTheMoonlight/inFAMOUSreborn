@@ -72,22 +72,11 @@ pub fn ParamSfo.contains(sfo: ParamSfo, key: str) -> bool {
 pub fn ParamSfo.remove(mut sfo: ParamSfo, key: str) -> bool {
     let idx = sfo_find_index(sfo, key)
     if idx < 0i64 { return false }
-    let new_entries: Vec<SfoEntry> = []
+    let new_entries: Vec<SfoEntry> = Vec.with_capacity<SfoEntry>(sfo.entries.len() - 1u64)
     let drop_i = idx.to_u64()
     for i in 0u64..sfo.entries.len() {
         if i != drop_i {
-            let e = sfo.entries[i]
-            let copy_data: Vec<u8> = []
-            for j in 0u64..e.data.len() {
-                copy_data.push(e.data[j])
-            }
-            new_entries.push(SfoEntry {
-                key: e.key,
-                fmt: e.fmt,
-                data_len: e.data_len,
-                data_max_len: e.data_max_len,
-                data: copy_data,
-            })
+            new_entries.push(sfo.entries[i].clone())
         }
     }
     sfo.entries = move new_entries
@@ -125,18 +114,14 @@ pub fn ParamSfo.set_utf8_max(mut sfo: ParamSfo, key: str, value: str, max_len: u
     } else {
         0u64
     }
-    let data = Vec.with_capacity<u8>(max_u64)
-    for i in 0u64..copy_len {
-        data.push(raw[i])
+    let data = Vec.zeroed_u8(max_u64)
+    if copy_len > 0u64 {
+        data.copy_from_slice(0u64, raw, 0u64, copy_len)
     }
     let data_len = if copy_len < max_u64 {
-        data.push(0u8)
         (copy_len + 1u64).to_u32()
     } else {
         copy_len.to_u32()
-    }
-    while data.len() < max_u64 {
-        data.push(0u8)
     }
     sfo_set_entry(mut sfo, key, SFO_FMT_UTF8, data_len, want_max, move data)
 }
@@ -153,12 +138,9 @@ pub fn ParamSfo.set_utf8_special(mut sfo: ParamSfo, key: str, bytes: [u8], max_l
     }
     let max_u64 = want_max.to_u64()
     let copy_len = if bytes.len() < max_u64 { bytes.len() } else { max_u64 }
-    let data = Vec.with_capacity<u8>(max_u64)
-    for i in 0u64..copy_len {
-        data.push(bytes[i])
-    }
-    while data.len() < max_u64 {
-        data.push(0u8)
+    let data = Vec.zeroed_u8(max_u64)
+    if copy_len > 0u64 {
+        data.copy_from_slice(0u64, bytes, 0u64, copy_len)
     }
     sfo_set_entry(mut sfo, key, SFO_FMT_UTF8_SPECIAL, copy_len.to_u32(), want_max, move data)
 }
@@ -181,12 +163,12 @@ pub fn ParamSfo.get_string(sfo: ParamSfo, key: str) -> Option<str> {
         return .None
     }
     let limit = if e.data_len.to_u64() < e.data.len() { e.data_len.to_u64() } else { e.data.len() }
-    let out = std.bytes.Bytes.with_capacity(limit)
-    for i in 0u64..limit {
-        let b = e.data[i]
-        if b == 0u8 { break }
-        out.push_byte(b)
+    let end: u64 = 0u64
+    while end < limit && e.data[end] != 0u8 {
+        end = end + 1u64
     }
+    let out = std.bytes.Bytes.with_capacity(end)
+    out.push_bytes(e.data[0u64..end])
     .Some(out.into_str_lossy())
 }
 
@@ -195,11 +177,9 @@ pub fn ParamSfo.get_bytes(sfo: ParamSfo, key: str) -> Option<Vec<u8>> {
     if idx < 0i64 { return .None }
     let e = sfo.entries[idx.to_u64()]
     let limit = if e.data_len.to_u64() < e.data.len() { e.data_len.to_u64() } else { e.data.len() }
-    let out = Vec.with_capacity<u8>(limit)
-    for i in 0u64..limit {
-        out.push(e.data[i])
-    }
-    .Some(move out)
+    let out = std.bytes.Bytes.with_capacity(limit)
+    out.push_bytes(e.data[0u64..limit])
+    .Some(out.into_vec())
 }
 
 pub fn ParamSfo.get_int(sfo: ParamSfo, key: str) -> Option<u32> {
@@ -239,7 +219,7 @@ pub fn ParamSfo.encode(sfo: ParamSfo) -> Vec<u8> {
     }
 
     // Build key table & record key offsets
-    let key_table = std.bytes.Bytes.new()
+    let key_table = std.bytes.Bytes.with_capacity(n * 8u64 + 4u64)
     let key_offsets = Vec.with_capacity<u16>(n)
     for i in 0u64..n {
         let e = sfo.entries[order[i]]
@@ -247,8 +227,9 @@ pub fn ParamSfo.encode(sfo: ParamSfo) -> Vec<u8> {
         key_table.push_str(e.key)
         key_table.push_byte(0u8)
     }
-    while (key_table.len() & 3u64) != 0u64 {
-        key_table.push_byte(0u8)
+    let key_pad = key_table.len() & 3u64
+    if key_pad != 0u64 {
+        key_table.resize(key_table.len() + (4u64 - key_pad), 0u8)
     }
 
     let key_table_off = SFO_HEADER_SIZE + n * SFO_ENTRY_SIZE
@@ -269,11 +250,11 @@ pub fn ParamSfo.encode(sfo: ParamSfo) -> Vec<u8> {
         let padded_max = align_up_u64(raw_max, 4u64)
         max_lens.push(padded_max.to_u32())
         let copy_n = if e.data.len() < padded_max { e.data.len() } else { padded_max }
-        for j in 0u64..copy_n {
-            data_table.push_byte(e.data[j])
+        if copy_n > 0u64 {
+            data_table.push_bytes(e.data[0u64..copy_n])
         }
-        for _j in copy_n..padded_max {
-            data_table.push_byte(0u8)
+        if padded_max > copy_n {
+            data_table.resize(data_table.len() + (padded_max - copy_n), 0u8)
         }
     }
 
@@ -340,10 +321,7 @@ pub fn ParamSfo.decode(raw: [u8]) -> Result<ParamSfo, i32> {
         while key_end < raw.len() && raw[key_end] != 0u8 {
             key_end = key_end + 1u64
         }
-        let key_len = key_end - key_abs
-        let key_bytes = std.bytes.Bytes.with_capacity(key_len)
-        key_bytes.push_bytes(raw[key_abs..key_end])
-        let key = key_bytes.into_str_lossy()
+        let key = std.text.from_utf8_lossy(raw[key_abs..key_end])
 
         let data_abs = data_table_off + data_rel
         if data_abs > raw.len() {

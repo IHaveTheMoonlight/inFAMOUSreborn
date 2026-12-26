@@ -386,7 +386,18 @@ priv fn join_three_host_path_bytes(root: str, host_rel: str, rem_raw: [u8]) -> s
         let _ = push_normalized_rel_bytes(mut out, rem_raw, false, wrote_base)
     } else {
         push_slash_norm_slice(mut out, r_slice)
-        let _ = push_normalized_rel_bytes(mut out, m_raw, false, true)
+        // Wave 36: mount host paths are usually clean relative paths with a
+        // trailing slash; trim it and take the zero-scan fast append path.
+        let m_end = m_raw.len()
+        while m_end > 0u64 && m_raw[m_end - 1u64] == 47u8 {
+            m_end = m_end - 1u64
+        }
+        if m_end > 0u64 && m_end == m_raw.len() - 1u64 && is_clean_rel_bytes(m_raw[0u64..m_end]) {
+            out.push_byte(47u8)
+            out.push_bytes(m_raw[0u64..m_end])
+        } else {
+            let _ = push_normalized_rel_bytes(mut out, m_raw, false, true)
+        }
         let _ = push_normalized_rel_bytes(mut out, rem_raw, false, true)
     }
     out.into_str_lossy()
@@ -543,11 +554,27 @@ priv fn mount_prefix_matches(ps3_raw: [u8], has_leading_slash: bool, pref_raw: [
         }
         start_k = 1u64
     }
-    for k in start_k..plen {
+    // Wave 36: exact-byte fast path for canonical lowercase paths, falling
+    // back to case/slash folding only from the first differing byte.
+    let k = start_k
+    while k < plen {
         let b = if has_leading_slash { ps3_raw[k] } else { ps3_raw[k - 1u64] }
+        if b == pref_raw[k] {
+            k = k + 1u64
+            continue
+        }
         if ascii_lower_byte(norm_slash_byte(b)) != ascii_lower_byte(pref_raw[k]) {
             return false
         }
+        k = k + 1u64
+        while k < plen {
+            let b2 = if has_leading_slash { ps3_raw[k] } else { ps3_raw[k - 1u64] }
+            if ascii_lower_byte(norm_slash_byte(b2)) != ascii_lower_byte(pref_raw[k]) {
+                return false
+            }
+            k = k + 1u64
+        }
+        return true
     }
     true
 }

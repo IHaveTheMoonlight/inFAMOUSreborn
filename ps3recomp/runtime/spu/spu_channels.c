@@ -4153,13 +4153,28 @@ void spu_wws_jobapi_trace(spu_context* ctx)
  * stop, job-module signature match ...) runs the full resolver from the top, unchanged. */
 #include "spu_ibf.h"   /* v177: g_spu_ibf */
 static int s_ib_fast = -1;
-#define SPU_IB_N 1024
+#define SPU_IB_N 2048
 static SPU_THREAD_LOCAL struct { uint32_t pc; int img, ovl, rc; uint32_t gen; spu_fn fn; } t_ib[SPU_IB_N];
-/* Wave 19a: 256-entry per-thread WWS plugin dispatch cache inside spu_indirect_branch!
- * Validated directly by 32 bytes at pc + 32 bytes at frag_delta (6 cycles via AVX2, zero false
- * invalidations from data DMAs!). Eliminates spu_ib_resolve_full + spu_plug_lookup (FNV32 +
- * binary search + full-fn memcmp) for ~99% of all ~5.2M/10s WWS plugin calls! */
-#define SPU_IB_PLUG_N 512
+/* Wave 19a + Wave 34: 1024-entry per-thread WWS plugin dispatch cache inside spu_indirect_branch!
+ * Validated directly by 32 bytes at pc + 32 bytes at frag_delta via inline AVX2/SSE2 (zero CRT
+ * memcmp overhead, zero false invalidations from data DMAs!). */
+#define SPU_IB_PLUG_N 1024
+static inline int spu_eq32_fast(const void* a, const void* b)
+{
+#if defined(__AVX2__)
+    __m256i x = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)a),
+                                 _mm256_loadu_si256((const __m256i*)b));
+    return _mm256_testz_si256(x, x);
+#elif defined(__SSE2__)
+    const __m128i* pa = (const __m128i*)a;
+    const __m128i* pb = (const __m128i*)b;
+    __m128i x0 = _mm_xor_si128(_mm_loadu_si128(pa), _mm_loadu_si128(pb));
+    __m128i x1 = _mm_xor_si128(_mm_loadu_si128(pa + 1), _mm_loadu_si128(pb + 1));
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(x0, x1), _mm_setzero_si128())) == 0xFFFF;
+#else
+    return memcmp(a, b, 32) == 0;
+#endif
+}
 static SPU_THREAD_LOCAL struct {
     uint32_t pc;
     uint32_t gen;
@@ -4304,9 +4319,9 @@ void spu_indirect_branch(spu_context* ctx)
                     const uint32_t kp = ((pc >> 2) ^ (pc >> 10)) & (SPU_IB_PLUG_N - 1);
                     if (t_ib_plug[kp].fn && t_ib_plug[kp].pc == pc &&
                         t_ib_plug[kp].gen == gen && t_ib_plug[kp].abx == abx &&
-                        memcmp(ctx->ls + pc, t_ib_plug[kp].b32, 32) == 0 &&
+                        spu_eq32_fast(ctx->ls + pc, t_ib_plug[kp].b32) &&
                         (t_ib_plug[kp].frag_delta == 0u ||
-                         memcmp(ctx->ls + t_ib_plug[kp].frag_delta, t_ib_plug[kp].h32, 32) == 0)) {
+                         spu_eq32_fast(ctx->ls + t_ib_plug[kp].frag_delta, t_ib_plug[kp].h32))) {
                         extern SPU_THREAD_LOCAL uint32_t g_spu_frag_delta;
                         g_spu_frag_delta = t_ib_plug[kp].frag_delta;
                         fn = t_ib_plug[kp].fn;

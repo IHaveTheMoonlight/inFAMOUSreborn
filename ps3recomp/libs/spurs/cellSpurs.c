@@ -2182,6 +2182,12 @@ struct LanePool {
     /* Per-worker private completion slots (each on its own 64B cache line) */
     struct LaneResult res[8];
 
+    /* Wave 34 SPURS_SHARED_POOL: lock-free lane-claim cursor for global worker pool */
+    _Alignas(64) volatile long sh_next;
+    volatile long sh_tgt;
+    volatile long sh_w242;
+    u32 sh_wid;
+
     /* v30c/v97f/v132 stats (isolated from all hot synchronization lines) */
     _Alignas(64) volatile long long st_ms_q[8];
     volatile long st_busy[8], st_runs;
@@ -2578,10 +2584,39 @@ static int spurs_lane_spin_us_wid(u32 wid)
         return uv;
     }
 }
+/* Wave 34 SPURS_SHARED_POOL (default 1; =0 restores legacy per-wid thread pools):
+ * Replaces 13 per-workload dedicated worker pools (~56 OS threads) with one shared
+ * global work-stealing pool sized to min(8, max(4, ncpu/2)), eliminating OS thread
+ * oversubscription, 250us wake latency, and starvation of main/FIFO/REC_MT threads. */
+_Alignas(64) static volatile uint32_t s_gpool_pending = 0;   /* bit wid = unclaimed lanes waiting */
+_Alignas(64) static volatile long     s_gpool_waiters = 0;   /* workers parked in WaitOnAddress */
+_Alignas(64) static volatile long     s_gpool_wake_seq = 0;  /* bumped by pre-wake on PPU taskwait */
+static volatile long s_gpool_init_state = 0;                 /* 0 uninit, 1 initing, 2 ready */
+static int s_gpool_n = 0;
+
+static int spurs_shared_pool_on(void)
+{
+    static volatile int s_on = -1;
+    int v = __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v < 0, 0)) {
+        const char* e = getenv("SPURS_SHARED_POOL");
+        v = (e && *e == '0') ? 0 : 1;
+        __atomic_store_n(&s_on, v, __ATOMIC_RELEASE);
+    }
+    return v;
+}
+
 static inline void spurs_lane_pool_prewake(u32 wid)
 {
     if (wid >= 16 || !spurs_pool_fastwake_on() || v242a_lean_bit(0x08)) return;
     if (spurs_lane_spin_us_wid(wid) <= 0) return;
+    if (spurs_shared_pool_on()) {
+        if (__atomic_load_n(&s_gpool_waiters, __ATOMIC_SEQ_CST) > 0) {
+            __atomic_add_fetch(&s_gpool_wake_seq, 1, __ATOMIC_SEQ_CST);
+            WakeByAddressAll((PVOID)&s_gpool_pending);
+        }
+        return;
+    }
     struct LanePool* lp = __atomic_load_n(&s_lp_all[wid], __ATOMIC_ACQUIRE);
     if (!lp) return;
     if (__atomic_load_n(&lp->go_addr_waiters, __ATOMIC_SEQ_CST) <= 0) return;
@@ -3441,6 +3476,176 @@ static int spurs_parallel_sweep_allowed(u32 wid, u32 lanes, u32 maxcont)
     }
     return overcommit;
 }
+/* Execute one claimed worker slot [idx] of lp (used by both global pool workers and kernel self-help). */
+static inline void spurs_gpool_exec_slot(struct LanePool* lp, u32 idx, int stats)
+{
+    const struct spurs_pm_worker_arg j = lp->job;
+    const long w242 = __atomic_load_n(&lp->sh_w242, __ATOMIC_ACQUIRE);
+    const long my_gen = __atomic_load_n(&lp->gen, __ATOMIC_ACQUIRE);
+    const unsigned long long kt = lp->kick_tsc;
+    if (kt && j.wid < 16) {
+        unsigned long long d = __rdtsc() - kt;
+        __atomic_add_fetch(&g_lp_pool[j.wid][0], (long long)d, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_lp_pool[j.wid][1], 1, __ATOMIC_RELAXED);
+    }
+    extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+    unsigned long long sp0 = stats ? g_spu_spin_polls : 0;
+    LARGE_INTEGER q0, q1; if (stats) QueryPerformanceCounter(&q0);
+    const u32 lane = (j.spu_num + 1u + idx) % (lp->nworkers + 1u);
+    spurs_lane_run_chain(lp, j.fn, j.image_id, j.pm, j.pm_size, j.arg, j.wid, j.ea, lane);
+    unsigned w242_polls = g_spurs_pm_polls;
+    if (w242) {
+        for (u32 o = idx + 1u + (u32)(w242 + 1); o <= lp->nworkers; o += (u32)(w242 + 1)) {
+            spurs_lane_run_chain(lp, j.fn, j.image_id, j.pm, j.pm_size, j.arg, j.wid, j.ea, (j.spu_num + o) % (lp->nworkers + 1u));
+            w242_polls += g_spurs_pm_polls;
+        }
+    }
+    if (stats) QueryPerformanceCounter(&q1);
+    if (w242_polls && __atomic_load_n(&lp->pass_busy_gen, __ATOMIC_RELAXED) != my_gen)
+        __atomic_store_n(&lp->pass_busy_gen, my_gen, __ATOMIC_RELEASE);
+    const u32 tgt = (u32)__atomic_load_n(&lp->sh_tgt, __ATOMIC_ACQUIRE);
+    struct LaneResult* lr = &lp->res[idx];
+    lr->polls = w242_polls;
+    lr->spin = stats ? g_spu_spin_polls - sp0 : 0;
+    if (stats) {
+        lr->last_lane = lane;
+        lr->last_dt = q1.QuadPart - q0.QuadPart;
+        lr->last_busy = (g_spurs_pm_polls != 0);
+    }
+    const long d = __atomic_add_fetch(&lp->done, 1, __ATOMIC_SEQ_CST);
+    if ((u32)d == tgt) {
+        if (__atomic_load_n(&lp->done_addr_waiting, __ATOMIC_SEQ_CST)) {
+            WakeByAddressSingle((PVOID)&lp->done);
+        } else if (__atomic_load_n(&lp->done_waiting, __ATOMIC_SEQ_CST)) {
+            AcquireSRWLockExclusive(&lp->lk);
+            if (lp->done_waiting) WakeConditionVariable(&lp->cv_done);
+            ReleaseSRWLockExclusive(&lp->lk);
+        }
+    }
+}
+
+static DWORD WINAPI spurs_gpool_worker(LPVOID p)
+{
+    const u32 worker_id = (u32)(uintptr_t)p;
+#ifdef _WIN32
+    { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+    if (getenv("PS3_FAST_HOST"))
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+    { extern void ps3_prof_register_spu_thread(void); ps3_prof_register_spu_thread(); }
+    static LONGLONG s_gf = 0;
+    LONGLONG sf = __atomic_load_n(&s_gf, __ATOMIC_ACQUIRE);
+    if (!sf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); sf = f.QuadPart; __atomic_store_n(&s_gf, sf, __ATOMIC_RELEASE); }
+    unsigned rr = worker_id & 15u;
+    int last_busy = 0;
+    for (;;) {
+        uint32_t m = __atomic_load_n(&s_gpool_pending, __ATOMIC_ACQUIRE);
+        if (!m) {
+            /* Brief adaptive spin when recently active or PPU is actively in taskwait */
+            const int spin_us = (last_busy || __atomic_load_n(&g_spurs_ppu_tw, __ATOMIC_RELAXED) > 0) ? 80 : 0;
+            if (spin_us) {
+                LARGE_INTEGER q; QueryPerformanceCounter(&q);
+                const LONGLONG dl = q.QuadPart + (LONGLONG)spin_us * sf / 1000000;
+                for (unsigned k = 1; ; k++) {
+                    m = __atomic_load_n(&s_gpool_pending, __ATOMIC_ACQUIRE);
+                    if (m) break;
+                    YieldProcessor();
+                    if ((k & 31u) == 0u) {
+                        QueryPerformanceCounter(&q);
+                        if (q.QuadPart >= dl) break;
+                    }
+                }
+            }
+            if (!m) {
+                last_busy = 0;
+                const long ws0 = __atomic_load_n(&s_gpool_wake_seq, __ATOMIC_ACQUIRE);
+                __atomic_add_fetch(&s_gpool_waiters, 1, __ATOMIC_SEQ_CST);
+                m = __atomic_load_n(&s_gpool_pending, __ATOMIC_SEQ_CST);
+                if (!m && __atomic_load_n(&s_gpool_wake_seq, __ATOMIC_SEQ_CST) == ws0) {
+                    uint32_t zero = 0;
+                    WaitOnAddress((volatile VOID*)&s_gpool_pending, &zero, sizeof(zero), INFINITE);
+                }
+                __atomic_sub_fetch(&s_gpool_waiters, 1, __ATOMIC_SEQ_CST);
+                m = __atomic_load_n(&s_gpool_pending, __ATOMIC_ACQUIRE);
+                if (!m) {
+                    if (__atomic_load_n(&s_gpool_wake_seq, __ATOMIC_ACQUIRE) != ws0)
+                        last_busy = 1;
+                    continue;
+                }
+            }
+        }
+        /* Wave 34 Phase 3C: clean non-spinning 2-tier priority pick:
+         * Tier 0: PPU main thread actively blocked in taskwait (g_tw_wid_n[w] > 0).
+         * Tier 1: Frame-critical hot workloads (SPURS_HOT_WIDS | w9: w2, w6, w9, w10).
+         * Tier 2: Background workloads (w0, w1, w5, w7, w8). */
+        uint32_t pick_m = m;
+        if (__atomic_load_n(&g_spurs_ppu_tw, __ATOMIC_RELAXED) > 0) {
+            uint32_t urg = 0, t = m;
+            while (t) {
+                unsigned w = spurs_ctz32(t);
+                t &= t - 1u;
+                if (g_tw_wid_n[w] > 0 || (w == 2u && g_tw_wid_n[16] > 0))
+                    urg |= (1u << w);
+            }
+            if (urg) pick_m = urg;
+        }
+        if (pick_m == m) {
+            const uint32_t hot_mask = (uint32_t)(spurs_hot_wids() | v241a_hotx() | (1u << 9));
+            const uint32_t hot_m = m & hot_mask;
+            if (hot_m) pick_m = hot_m;
+        }
+        /* Round-robin pick from pick_m starting at rr */
+        uint32_t hi = pick_m >> rr;
+        unsigned wid = hi ? (rr + spurs_ctz32(hi)) : spurs_ctz32(pick_m);
+        rr = (wid + 1u) & 15u;
+        struct LanePool* lp = __atomic_load_n(&s_lp_all[wid], __ATOMIC_ACQUIRE);
+        if (!lp) {
+            __atomic_fetch_and(&s_gpool_pending, ~(1u << wid), __ATOMIC_RELEASE);
+            continue;
+        }
+        const long tgt = __atomic_load_n(&lp->sh_tgt, __ATOMIC_ACQUIRE);
+        long idx = __atomic_load_n(&lp->sh_next, __ATOMIC_ACQUIRE);
+        if (idx >= tgt) continue;
+        idx = __atomic_fetch_add(&lp->sh_next, 1, __ATOMIC_ACQ_REL);
+        /* Only the exact thread claiming the last slot (tgt - 1) clears the pending bit:
+         * lp->done cannot reach tgt until after this slot finishes, so no ABA is possible. */
+        if (idx == tgt - 1)
+            __atomic_fetch_and(&s_gpool_pending, ~(1u << wid), __ATOMIC_RELEASE);
+        if (idx >= tgt) continue;
+        const int stats = spurs_stats_on();
+        spurs_gpool_exec_slot(lp, (u32)idx, stats);
+        last_busy = (lp->res[idx].polls != 0);
+    }
+    return 0;
+}
+
+static void spurs_gpool_ensure_init(void)
+{
+    if (__builtin_expect(__atomic_load_n(&s_gpool_init_state, __ATOMIC_ACQUIRE) == 2, 1)) return;
+    long expected = 0;
+    if (__atomic_compare_exchange_n(&s_gpool_init_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        int nw;
+        const char* e = getenv("SPURS_SHARED_POOL_N");
+        if (e && *e) {
+            nw = atoi(e);
+        } else {
+            int ncpu = v242a_ncpu_cached();
+            nw = ncpu / 2;
+            if (nw < 4) nw = 4;
+            if (nw > 8) nw = 8;
+        }
+        if (nw < 2) nw = 2;
+        if (nw > 16) nw = 16;
+        s_gpool_n = nw;
+        for (int i = 0; i < nw; i++)
+            CreateThread(NULL, 1u << 20, spurs_gpool_worker, (LPVOID)(uintptr_t)i, 0, NULL);
+        fprintf(stderr, "[spurs-kern] Wave 34 SPURS_SHARED_POOL ON: %d global work-stealing SPU workers (replaces per-wid pools; SPURS_SHARED_POOL=0 off)\n", nw);
+        __atomic_store_n(&s_gpool_init_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&s_gpool_init_state, __ATOMIC_ACQUIRE) != 2) YieldProcessor();
+    }
+}
+
 /* Get (create on first use) the persistent lane pool of a workload. Only the
  * workload's owning kernel thread calls this. */
 static struct LanePool* spurs_lane_pool(u32 wid, u32 nl)
@@ -3466,13 +3671,19 @@ static struct LanePool* spurs_lane_pool(u32 wid, u32 nl)
         InitializeSRWLock(&lp->hot_lk);
         InitializeConditionVariable(&lp->cv_hot);
         lp->nworkers = nl - 1;
-        for (u32 i = 0; i < lp->nworkers; i++) {
-            struct LaneWorkerArg* wa = (struct LaneWorkerArg*)malloc(sizeof *wa);
-            wa->lp = lp; wa->idx = i;
-            CreateThread(NULL, 1u << 20, spurs_lane_worker, wa, 0, NULL);
+        lp->sh_wid = wid;
+        if (spurs_shared_pool_on()) {
+            spurs_gpool_ensure_init();
+            s_lp[wid] = lp; __atomic_store_n(&s_lp_all[wid], lp, __ATOMIC_RELEASE);
+        } else {
+            for (u32 i = 0; i < lp->nworkers; i++) {
+                struct LaneWorkerArg* wa = (struct LaneWorkerArg*)malloc(sizeof *wa);
+                wa->lp = lp; wa->idx = i;
+                CreateThread(NULL, 1u << 20, spurs_lane_worker, wa, 0, NULL);
+            }
+            s_lp[wid] = lp; __atomic_store_n(&s_lp_all[wid], lp, __ATOMIC_RELEASE);
+            fprintf(stderr, "[spurs-kern] wid %u: %u persistent lane workers\n", wid, lp->nworkers);
         }
-        s_lp[wid] = lp; __atomic_store_n(&s_lp_all[wid], lp, __ATOMIC_RELEASE);
-        fprintf(stderr, "[spurs-kern] wid %u: %u persistent lane workers\n", wid, lp->nworkers);
     }
     return lp;
 }
@@ -3485,6 +3696,32 @@ static inline void spurs_lane_pool_kick(
     int from_kick_cb, long* out_w)
 {
     const long pw = v242a_width_workers(lp->nworkers);
+    if (spurs_shared_pool_on()) {
+        if (!from_kick_cb) {
+            lp->job.fn = fn; lp->job.image_id = image_id; lp->job.pm = pm; lp->job.pm_size = sz;
+            lp->job.arg = arg; lp->job.wid = wid; lp->job.ea = ea; lp->job.spu_num = sn;
+        } else {
+            lp->prev_pass_busy = 1;
+        }
+        *out_w = pw;
+        const long tgt = pw ? pw : (long)lp->nworkers;
+        __atomic_store_n(&lp->done, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&lp->sh_w242, pw, __ATOMIC_RELAXED);
+        __atomic_store_n(&lp->sh_tgt, tgt, __ATOMIC_RELAXED);
+        __atomic_store_n(&lp->sh_next, 0, __ATOMIC_RELAXED);
+        lp->kick_tsc = spurs_laneprof_on_cached() ? __rdtsc() : 0;
+        const long next_gen = (long)((unsigned long)lp->gen + 1u);
+        __atomic_store_n(&lp->gen, next_gen, __ATOMIC_RELEASE);
+        if (tgt > 0) {
+            const u32 wbit = lp->sh_wid;
+            __atomic_fetch_or(&s_gpool_pending, 1u << wbit, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&s_gpool_waiters, __ATOMIC_SEQ_CST) > 0) {
+                __atomic_add_fetch(&s_gpool_wake_seq, 1, __ATOMIC_RELEASE);
+                WakeByAddressAll((PVOID)&s_gpool_pending);
+            }
+        }
+        return;
+    }
     const long old_w = lp->v242_w;
     const int need_lk = (pw != 0 || old_w != 0);
     if (need_lk) AcquireSRWLockExclusive(&lp->lk);
@@ -3524,6 +3761,16 @@ static inline void spurs_lane_pool_kick(
 /* Join tgt workers and collect their per-lane polls/spin/stats. Lock-free on the fast path. */
 static inline unsigned spurs_lane_pool_join(struct LanePool* lp, u32 tgt, u32 wid, int stats)
 {
+    /* In shared-pool mode, kernel self-helps any unclaimed worker slots immediately (zero starvation). */
+    if (spurs_shared_pool_on()) {
+        while (__atomic_load_n(&lp->sh_next, __ATOMIC_ACQUIRE) < (long)tgt) {
+            long idx = __atomic_fetch_add(&lp->sh_next, 1, __ATOMIC_ACQ_REL);
+            if (idx == (long)tgt - 1)
+                __atomic_fetch_and(&s_gpool_pending, ~(1u << lp->sh_wid), __ATOMIC_RELEASE);
+            if (idx >= (long)tgt) break;
+            spurs_gpool_exec_slot(lp, (u32)idx, stats);
+        }
+    }
     if ((u32)__atomic_load_n(&lp->done, __ATOMIC_ACQUIRE) < tgt) {
         int su = spurs_lane_spin_us_wid(wid);
         if (su) {

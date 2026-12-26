@@ -146,7 +146,7 @@ priv const U8_UNORM_LUT: [f32; 256] = [
     0.972549021f32, 0.97647059f32, 0.980392158f32, 0.984313726f32, 0.988235295f32, 0.992156863f32, 0.996078432f32, 1.0f32,
 ]
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn half_bits_to_f32(h: u32) -> f32 {
     let sgn = (h >> 15u32) & 1u32
@@ -162,7 +162,7 @@ priv fn half_bits_to_f32(h: u32) -> f32 {
     std.f32.from_bits(f)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn cmp_word_decode(w: u32) -> [f32; 4] {
     let x = (w & 0x7FFu32).to_i32()
@@ -203,8 +203,18 @@ pub fn rsx_cmp_decode(p: [u8], at: u64) -> [f32; 4] {
     cmp_word_decode(ps3_core.read_be_u32(p, at))
 }
 
+// Fast SIMD byte-swap of 4 big-endian f32 components (16 bytes) -> simd<f32, 4>.
+@inline(always)
+@overflow(wrap)
+priv fn simd_load_f32x4_be_vec(source: [u8], at: u64, bswap4: simd<u8, 16>) -> simd<f32, 4> {
+    let raw = std.simd.u8x16.load_slice(source, at)
+    let sw = std.simd.u8x16.swizzle(raw, bswap4)
+    let bytes = std.simd.u8x16.to_array(sw)
+    std.simd.f32x4.load(bytes, 0u64)
+}
+
 // Fast SIMD byte-swap of 4 big-endian f32 components (16 bytes) -> [f32; 4].
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn simd_load_f32x4_be(source: [u8], at: u64) -> [f32; 4] {
     let bswap4 = std.simd.u8x16.from_array([
@@ -213,14 +223,11 @@ priv fn simd_load_f32x4_be(source: [u8], at: u64) -> [f32; 4] {
         11u8, 10u8, 9u8, 8u8,
         15u8, 14u8, 13u8, 12u8,
     ])
-    let raw = std.simd.u8x16.load_slice(source, at)
-    let sw = std.simd.u8x16.swizzle(raw, bswap4)
-    let bytes = std.simd.u8x16.to_array(sw)
-    std.simd.f32x4.to_array(std.simd.f32x4.load(bytes, 0u64))
+    std.simd.f32x4.to_array(simd_load_f32x4_be_vec(source, at, bswap4))
 }
 
 // Fast SIMD byte-swap of up to 4 big-endian u16 lanes (8 bytes) -> [u16; 4] (host order).
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn simd_load_u16x4_be(source: [u8], at: u64) -> [u16; 4] {
     let bswap2 = std.simd.u8x16.from_array([
@@ -531,25 +538,234 @@ priv fn rsx_decode_vm_attrib(vtype: u32, n: u32, vm: ps3_vm.GuestVm, ea: u32, de
 }
 
 // Zero-allocation batch decode from a byte slice into tightly-packed [f32; 4] slots.
+// Hoists format dispatch and bounds calculations outside the vertex loop.
 // Returns the number of vertices decoded.
 @overflow(wrap)
 pub fn rsx_vertex_decode_batch_into(vtype: u32, size: u32, stride: u32, source: [u8], base_off: u64, count: u64, mut dst: [f32]) -> u64 {
-    let written: u64 = 0u64
+    let n = if size > 4u32 { 4u32 } else { size }
     let st = stride.to_u64()
     let max_out = dst.len() >> 2u64
     let limit = if count < max_out { count } else { max_out }
-    while written < limit {
-        let off = base_off + written * st
-        let d_off = written << 2u64
-        let decoded = rsx_vertex_decode_element(vtype, size, source, off)
-        if decoded is .Some(v) {
-            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(v), mut dst, d_off)
-            written = written + 1u64
-        } else {
-            break
-        }
+    let src_len = source.len()
+    if limit == 0u64 || base_off > src_len {
+        return 0u64
     }
-    written
+    let need: u64 = match vtype {
+        6 => 4u64,
+        2 => n.to_u64() << 2u64,
+        3 | 1 | 5 => n.to_u64() << 1u64,
+        4 | 7 => n.to_u64(),
+        _ => return 0u64,
+    }
+    if base_off + need > src_len {
+        return 0u64
+    }
+    let avail = if st == 0u64 {
+        limit
+    } else {
+        1u64 + (src_len - base_off - need) / st
+    }
+    if avail < limit {
+        limit = avail
+    }
+
+    let off = base_off
+    let d_off: u64 = 0u64
+    match vtype {
+        2 => {
+            let bswap4 = std.simd.u8x16.from_array([
+                3u8, 2u8, 1u8, 0u8,
+                7u8, 6u8, 5u8, 4u8,
+                11u8, 10u8, 9u8, 8u8,
+                15u8, 14u8, 13u8, 12u8,
+            ])
+            let bswap8 = std.simd.u8x32.from_array([
+                3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+                11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+                3u8, 2u8, 1u8, 0u8, 7u8, 6u8, 5u8, 4u8,
+                11u8, 10u8, 9u8, 8u8, 15u8, 14u8, 13u8, 12u8,
+            ])
+            if n == 4u32 {
+                let i: u64 = 0u64
+                if st == 16u64 {
+                    while i + 2u64 <= limit {
+                        let b = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(std.simd.u8x32.load(source, off), bswap8))
+                        std.simd.f32x8.store_slice(std.simd.f32x8.load(b, 0u64), mut dst, d_off)
+                        off = off + 32u64
+                        d_off = d_off + 8u64
+                        i = i + 2u64
+                    }
+                }
+                while i < limit {
+                    std.simd.f32x4.store_slice(simd_load_f32x4_be_vec(source, off, bswap4), mut dst, d_off)
+                    off = off + st
+                    d_off = d_off + 4u64
+                    i = i + 1u64
+                }
+                return limit
+            }
+            if n == 3u32 {
+                for _i in 0u64..limit {
+                    dst[d_off] = rsx_rd_bef(source, off)
+                    dst[d_off + 1u64] = rsx_rd_bef(source, off + 4u64)
+                    dst[d_off + 2u64] = rsx_rd_bef(source, off + 8u64)
+                    dst[d_off + 3u64] = 1.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
+            if n == 2u32 {
+                for _i in 0u64..limit {
+                    let w = ps3_core.read_be_u64(source, off)
+                    dst[d_off] = std.f32.from_bits((w >> 32u64).to_u32())
+                    dst[d_off + 1u64] = std.f32.from_bits(w.to_u32())
+                    dst[d_off + 2u64] = 0.0f32
+                    dst[d_off + 3u64] = 1.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
+            if n == 1u32 {
+                for _i in 0u64..limit {
+                    dst[d_off] = rsx_rd_bef(source, off)
+                    dst[d_off + 1u64] = 0.0f32
+                    dst[d_off + 2u64] = 0.0f32
+                    dst[d_off + 3u64] = 1.0f32
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
+            let z = std.simd.f32x4.from_array([0.0f32, 0.0f32, 0.0f32, 1.0f32])
+            for _i in 0u64..limit {
+                std.simd.f32x4.store_slice(z, mut dst, d_off)
+                d_off = d_off + 4u64
+            }
+            return limit
+        },
+        4 => {
+            if n == 4u32 {
+                let i: u64 = 0u64
+                if st == 4u64 {
+                    while i + 2u64 <= limit {
+                        let w0 = ps3_core.read_le_u32(source, off)
+                        let w1 = ps3_core.read_le_u32(source, off + 4u64)
+                        let v = std.simd.f32x8.from_array([
+                            U8_UNORM_LUT[(w0 & 0xFFu32).to_u64()],
+                            U8_UNORM_LUT[((w0 >> 8u32) & 0xFFu32).to_u64()],
+                            U8_UNORM_LUT[((w0 >> 16u32) & 0xFFu32).to_u64()],
+                            U8_UNORM_LUT[(w0 >> 24u32).to_u64()],
+                            U8_UNORM_LUT[(w1 & 0xFFu32).to_u64()],
+                            U8_UNORM_LUT[((w1 >> 8u32) & 0xFFu32).to_u64()],
+                            U8_UNORM_LUT[((w1 >> 16u32) & 0xFFu32).to_u64()],
+                            U8_UNORM_LUT[(w1 >> 24u32).to_u64()],
+                        ])
+                        std.simd.f32x8.store_slice(v, mut dst, d_off)
+                        off = off + 8u64
+                        d_off = d_off + 8u64
+                        i = i + 2u64
+                    }
+                }
+                while i < limit {
+                    let w = ps3_core.read_le_u32(source, off)
+                    let v = std.simd.f32x4.from_array([
+                        U8_UNORM_LUT[(w & 0xFFu32).to_u64()],
+                        U8_UNORM_LUT[((w >> 8u32) & 0xFFu32).to_u64()],
+                        U8_UNORM_LUT[((w >> 16u32) & 0xFFu32).to_u64()],
+                        U8_UNORM_LUT[(w >> 24u32).to_u64()],
+                    ])
+                    std.simd.f32x4.store_slice(v, mut dst, d_off)
+                    off = off + st
+                    d_off = d_off + 4u64
+                    i = i + 1u64
+                }
+                return limit
+            }
+            for _i in 0u64..limit {
+                dst[d_off] = if n >= 1u32 { U8_UNORM_LUT[source[off].to_u64()] } else { 0.0f32 }
+                dst[d_off + 1u64] = if n >= 2u32 { U8_UNORM_LUT[source[off + 1u64].to_u64()] } else { 0.0f32 }
+                dst[d_off + 2u64] = if n >= 3u32 { U8_UNORM_LUT[source[off + 2u64].to_u64()] } else { 0.0f32 }
+                dst[d_off + 3u64] = 1.0f32
+                off = off + st
+                d_off = d_off + 4u64
+            }
+            return limit
+        },
+        7 => {
+            if n == 4u32 {
+                for _i in 0u64..limit {
+                    let w = ps3_core.read_le_u32(source, off)
+                    let v = std.simd.f32x4.from_array([
+                        (w & 0xFFu32).to_f32(),
+                        ((w >> 8u32) & 0xFFu32).to_f32(),
+                        ((w >> 16u32) & 0xFFu32).to_f32(),
+                        (w >> 24u32).to_f32(),
+                    ])
+                    std.simd.f32x4.store_slice(v, mut dst, d_off)
+                    off = off + st
+                    d_off = d_off + 4u64
+                }
+                return limit
+            }
+            for _i in 0u64..limit {
+                dst[d_off] = if n >= 1u32 { source[off].to_f32() } else { 0.0f32 }
+                dst[d_off + 1u64] = if n >= 2u32 { source[off + 1u64].to_f32() } else { 0.0f32 }
+                dst[d_off + 2u64] = if n >= 3u32 { source[off + 2u64].to_f32() } else { 0.0f32 }
+                dst[d_off + 3u64] = 1.0f32
+                off = off + st
+                d_off = d_off + 4u64
+            }
+            return limit
+        },
+        3 => {
+            for _i in 0u64..limit {
+                dst[d_off] = if n >= 1u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off).to_u32()) } else { 0.0f32 }
+                dst[d_off + 1u64] = if n >= 2u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off + 2u64).to_u32()) } else { 0.0f32 }
+                dst[d_off + 2u64] = if n >= 3u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off + 4u64).to_u32()) } else { 0.0f32 }
+                dst[d_off + 3u64] = if n == 4u32 { half_bits_to_f32(ps3_core.read_be_u16(source, off + 6u64).to_u32()) } else { 1.0f32 }
+                off = off + st
+                d_off = d_off + 4u64
+            }
+            return limit
+        },
+        1 => {
+            for _i in 0u64..limit {
+                dst[d_off] = if n >= 1u32 { ps3_core.read_be_u16(source, off).to_i16().to_f32() / 32767.0f32 } else { 0.0f32 }
+                dst[d_off + 1u64] = if n >= 2u32 { ps3_core.read_be_u16(source, off + 2u64).to_i16().to_f32() / 32767.0f32 } else { 0.0f32 }
+                dst[d_off + 2u64] = if n >= 3u32 { ps3_core.read_be_u16(source, off + 4u64).to_i16().to_f32() / 32767.0f32 } else { 0.0f32 }
+                dst[d_off + 3u64] = if n == 4u32 { ps3_core.read_be_u16(source, off + 6u64).to_i16().to_f32() / 32767.0f32 } else { 1.0f32 }
+                off = off + st
+                d_off = d_off + 4u64
+            }
+            return limit
+        },
+        5 => {
+            for _i in 0u64..limit {
+                dst[d_off] = if n >= 1u32 { ps3_core.read_be_u16(source, off).to_i16().to_f32() } else { 0.0f32 }
+                dst[d_off + 1u64] = if n >= 2u32 { ps3_core.read_be_u16(source, off + 2u64).to_i16().to_f32() } else { 0.0f32 }
+                dst[d_off + 2u64] = if n >= 3u32 { ps3_core.read_be_u16(source, off + 4u64).to_i16().to_f32() } else { 0.0f32 }
+                dst[d_off + 3u64] = if n == 4u32 { ps3_core.read_be_u16(source, off + 6u64).to_i16().to_f32() } else { 1.0f32 }
+                off = off + st
+                d_off = d_off + 4u64
+            }
+            return limit
+        },
+        6 => {
+            for _i in 0u64..limit {
+                let v = cmp_word_decode(ps3_core.read_be_u32(source, off))
+                dst[d_off] = v[0]
+                dst[d_off + 1u64] = v[1]
+                dst[d_off + 2u64] = v[2]
+                dst[d_off + 3u64] = v[3]
+                off = off + st
+                d_off = d_off + 4u64
+            }
+            return limit
+        },
+        _ => 0u64,
+    }
 }
 
 @overflow(wrap)
@@ -811,6 +1027,35 @@ pub fn rsx_vertex_fetch_plan_set_inline(mut plan: RsxVertexFetchPlan, rsx: RsxDi
     plan.inline_active = true
 }
 
+// Fast zero-allocation VM attribute decode caching the last 64 KB VM chunk.
+@inline(always)
+@overflow(wrap)
+priv fn rsx_decode_vm_attrib_cached(
+    vtype: u32,
+    n: u32,
+    elem_size: u32,
+    vm: ps3_vm.GuestVm,
+    ea: u32,
+    default_val: [f32; 4],
+    mut cached_ci: u64,
+    mut cached_slot: i32,
+) -> Option<[f32; 4]> {
+    let off = (ea & ps3_vm.VM_CHUNK_MASK).to_u64()
+    if off + elem_size.to_u64() <= ps3_vm.VM_CHUNK_SIZE {
+        let ci = (ea >> ps3_vm.VM_CHUNK_SHIFT).to_u64()
+        if ci != cached_ci {
+            cached_ci = ci
+            cached_slot = vm.page_dir[ci]
+        }
+        if cached_slot >= 0i32 {
+            let chunk = vm.chunks[cached_slot.to_u64()].view_of()
+            return rsx_vertex_decode_element(vtype, n, chunk, off)
+        }
+        return rsx_decode_vm_attrib(vtype, n, vm, ea, default_val)
+    }
+    rsx_decode_vm_attrib(vtype, n, vm, ea, default_val)
+}
+
 // Zero-allocation fetch of one compact vertex (count * [f32; 4]) into dst[dst_off..].
 // Returns false if enabled ATTR0 fails to decode or dst is too small.
 @overflow(wrap)
@@ -821,13 +1066,18 @@ pub fn rsx_vertex_fetch_one_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps
     }
     let default_zero = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
     let iv = plan.inline_data.view_of()
+    let cached_ci: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let cached_slot: i32 = -1i32
     for slot in 0u64..nslots {
         let attr = plan.layout.attrs[slot].to_u64()
         let fetch = plan.attrs[attr]
         let def = fetch.default_value
         let d_off = dst_off + (slot << 2u64)
         if fetch.desc.vtype == 0u32 || fetch.desc.size == 0u32 {
-            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(def), mut dst, d_off)
+            dst[d_off] = def[0]
+            dst[d_off + 1u64] = def[1]
+            dst[d_off + 2u64] = def[2]
+            dst[d_off + 3u64] = def[3]
             continue
         }
         let modulo = (plan.divider_mask & (1u32 << attr.to_u32())) != 0u32
@@ -846,35 +1096,101 @@ pub fn rsx_vertex_fetch_one_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps
             let ea = gcm.resolve_located(is_local, off)
             if fetch.elem_size > 0u32 {
                 let n = if fetch.desc.size > 4u32 { 4u32 } else { fetch.desc.size }
-                decoded = rsx_decode_vm_attrib(fetch.desc.vtype, n, vm, ea, default_zero)
+                decoded = rsx_decode_vm_attrib_cached(fetch.desc.vtype, n, fetch.elem_size, vm, ea, default_zero, mut cached_ci, mut cached_slot)
             }
         }
         if decoded is .Some(v) {
-            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(v), mut dst, d_off)
+            dst[d_off] = v[0]
+            dst[d_off + 1u64] = v[1]
+            dst[d_off + 2u64] = v[2]
+            dst[d_off + 3u64] = v[3]
         } else {
             if attr == 0u64 {
                 return false
             }
-            std.simd.f32x4.store_slice(std.simd.f32x4.from_array(def), mut dst, d_off)
+            dst[d_off] = def[0]
+            dst[d_off + 1u64] = def[1]
+            dst[d_off + 2u64] = def[2]
+            dst[d_off + 3u64] = def[3]
         }
     }
     true
 }
 
 // Zero-allocation batch fetch into dst. Writes valid vertices tightly packed at stride count*4 floats.
+// Caches the active 64 KB VM chunk across vertices & slots.
 // Returns the number of vertices written.
 @overflow(wrap)
 pub fn rsx_vertex_fetch_batch_into(plan: RsxVertexFetchPlan, gcm: GcmState, vm: ps3_vm.GuestVm, refs: [RsxVertexRef], mut dst: [f32]) -> u64 {
-    let stride_f32 = plan.layout.count.to_u64() << 2u64
+    let nslots = plan.layout.count.to_u64()
+    let stride_f32 = nslots << 2u64
     let written: u64 = 0u64
     let dlen = dst.len()
-    for i in 0u64..refs.len() {
-        let d_off = written * stride_f32
-        if d_off + stride_f32 > dlen {
+    let rlen = refs.len()
+    if stride_f32 == 0u64 {
+        return rlen
+    }
+    let default_zero = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let iv = plan.inline_data.view_of()
+    let cached_ci: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let cached_slot: i32 = -1i32
+    let d_base: u64 = 0u64
+    for i in 0u64..rlen {
+        if d_base + stride_f32 > dlen {
             break
         }
-        if rsx_vertex_fetch_one_into(plan, gcm, vm, refs[i], mut dst, d_off) {
+        let vref = refs[i]
+        let ok = true
+        for slot in 0u64..nslots {
+            let attr = plan.layout.attrs[slot].to_u64()
+            let fetch = plan.attrs[attr]
+            let def = fetch.default_value
+            let d_off = d_base + (slot << 2u64)
+            if fetch.desc.vtype == 0u32 || fetch.desc.size == 0u32 {
+                dst[d_off] = def[0]
+                dst[d_off + 1u64] = def[1]
+                dst[d_off + 2u64] = def[2]
+                dst[d_off + 3u64] = def[3]
+                continue
+            }
+            let modulo = (plan.divider_mask & (1u32 << attr.to_u32())) != 0u32
+            let element = rsx_vertex_element_index(vref.vertex_id, vref.base_index, fetch.desc.frequency, modulo)
+            let decoded: Option<[f32; 4]> = .None
+            if plan.inline_active {
+                let stride = if plan.inline_stride != 0u32 { plan.inline_stride } else { fetch.stride }
+                let off = plan.inline_off[attr]
+                if stride != 0u32 && off + fetch.elem_size <= stride {
+                    let start = element.to_u64() * stride.to_u64() + off.to_u64()
+                    decoded = rsx_vertex_decode_element(fetch.desc.vtype, fetch.desc.size, iv, start)
+                }
+            } else {
+                let off = plan.base_offset + fetch.desc.offset + element * fetch.stride
+                let is_local = fetch.desc.location == RSX_LOCATION_LOCAL
+                let ea = gcm.resolve_located(is_local, off)
+                if fetch.elem_size > 0u32 {
+                    let n = if fetch.desc.size > 4u32 { 4u32 } else { fetch.desc.size }
+                    decoded = rsx_decode_vm_attrib_cached(fetch.desc.vtype, n, fetch.elem_size, vm, ea, default_zero, mut cached_ci, mut cached_slot)
+                }
+            }
+            if decoded is .Some(v) {
+                dst[d_off] = v[0]
+                dst[d_off + 1u64] = v[1]
+                dst[d_off + 2u64] = v[2]
+                dst[d_off + 3u64] = v[3]
+            } else {
+                if attr == 0u64 {
+                    ok = false
+                    break
+                }
+                dst[d_off] = def[0]
+                dst[d_off + 1u64] = def[1]
+                dst[d_off + 2u64] = def[2]
+                dst[d_off + 3u64] = def[3]
+            }
+        }
+        if ok {
             written = written + 1u64
+            d_base = d_base + stride_f32
         }
     }
     written

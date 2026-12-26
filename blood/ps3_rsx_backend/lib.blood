@@ -353,24 +353,45 @@ pub fn RsxRenderState.default() -> RsxRenderState {
     RsxRenderState {}
 }
 
+priv const FNV_P1: u64 = 1099511628211u64
+priv const FNV_P3: u64 = 624165263380053675u64
+priv const FNV_P4: u64 = 11527715348014283921u64
+
+@inline(always)
 @overflow(wrap)
 priv fn fnv_u32(hash: u64, v: u32) -> u64 {
-    let h = hash
-    h = (h ^ (v & 0xFFu32).to_u64()) * 1099511628211u64
-    h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * 1099511628211u64
-    h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * 1099511628211u64
-    h = (h ^ ((v >> 24u32) & 0xFFu32).to_u64()) * 1099511628211u64
-    h
+    if v < 0x100u32 {
+        return (hash ^ v.to_u64()) * FNV_P4
+    }
+    if v < 0x10000u32 {
+        let h = (hash ^ (v & 0xFFu32).to_u64()) * FNV_P1
+        return (h ^ (v >> 8u32).to_u64()) * FNV_P3
+    }
+    let h = (hash ^ (v & 0xFFu32).to_u64()) * FNV_P1
+    h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * FNV_P1
+    h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * FNV_P1
+    (h ^ (v >> 24u32).to_u64()) * FNV_P1
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn fnv_u32_full(hash: u64, v: u32) -> u64 {
+    let h = (hash ^ (v & 0xFFu32).to_u64()) * FNV_P1
+    h = (h ^ ((v >> 8u32) & 0xFFu32).to_u64()) * FNV_P1
+    h = (h ^ ((v >> 16u32) & 0xFFu32).to_u64()) * FNV_P1
+    (h ^ (v >> 24u32).to_u64()) * FNV_P1
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn fnv_u64(hash: u64, v: u64) -> u64 {
-    let h = fnv_u32(hash, v.to_u32())
-    fnv_u32(h, (v >> 32u64).to_u32())
+    let h = fnv_u32_full(hash, v.to_u32())
+    fnv_u32_full(h, (v >> 32u64).to_u32())
 }
 
 // Structural render state hash (rsx_draw_engine_hash_render_state).
 // alpha_ref_raw, alpha_ref_format, and stencil reference are intentionally omitted!
+@inline
 @overflow(wrap)
 pub fn hash_render_state(rs: RsxRenderState, seed: u64) -> u64 {
     let h = seed
@@ -435,6 +456,7 @@ pub fn PsoKey.fixed(render_state: RsxRenderState, rt_fmt: u32, rt_count: u32) ->
     }
 }
 
+@inline
 @overflow(wrap)
 pub fn PsoKey.hash_key(k: PsoKey) -> u64 {
     let h: u64 = 1469598103934665603u64
@@ -454,6 +476,7 @@ pub fn PsoKey.hash_key(k: PsoKey) -> u64 {
 // Topology Expansion with Restart Cuts (rsx_draw_engine.c)
 // ============================================================================
 
+@inline(always)
 priv fn restart_segment_bounds(cuts: [u32], source_refs: u32, seg_idx: u64) -> (u32, u32) {
     let begin: u32 = if seg_idx == 0u64 { 0u32 } else { cuts[seg_idx - 1u64] }
     let end: u32 = if seg_idx < cuts.len() { cuts[seg_idx] } else { source_refs }
@@ -467,10 +490,14 @@ priv fn restart_segment_bounds(cuts: [u32], source_refs: u32, seg_idx: u64) -> (
 }
 
 pub fn topology_index_count(primitive: u32, source_refs: u32, cuts: [u32]) -> u32 {
-    let segments = cuts.len() + 1u64
+    let ncuts = cuts.len()
     match primitive {
         RSX_PRIMITIVE_TRIANGLES => source_refs - (source_refs % 3u32),
         RSX_PRIMITIVE_TRIANGLE_STRIP | RSX_PRIMITIVE_TRIANGLE_FAN | RSX_PRIMITIVE_POLYGON => {
+            if ncuts == 0u64 {
+                return if source_refs >= 3u32 { (source_refs - 2u32) * 3u32 } else { 0u32 }
+            }
+            let segments = ncuts + 1u64
             let total: u32 = 0u32
             for s in 0u64..segments {
                 let (_, count) = restart_segment_bounds(cuts, source_refs, s)
@@ -481,20 +508,25 @@ pub fn topology_index_count(primitive: u32, source_refs: u32, cuts: [u32]) -> u3
             total
         },
         RSX_PRIMITIVE_QUAD_STRIP => {
+            if ncuts == 0u64 {
+                return if source_refs >= 4u32 { ((source_refs - 2u32) >> 1u32) * 6u32 } else { 0u32 }
+            }
+            let segments = ncuts + 1u64
             let total: u32 = 0u32
             for s in 0u64..segments {
                 let (_, count) = restart_segment_bounds(cuts, source_refs, s)
                 if count >= 4u32 {
-                    total = total + ((count - 2u32) / 2u32) * 6u32
+                    total = total + ((count - 2u32) >> 1u32) * 6u32
                 }
             }
             total
         },
-        RSX_PRIMITIVE_QUADS => (source_refs / 4u32) * 6u32,
+        RSX_PRIMITIVE_QUADS => (source_refs >> 2u32) * 6u32,
         _ => 0u32,
     }
 }
 
+@inline(always)
 priv fn map_occ(occ_to_unique: [u32], occ: u32) -> u32 {
     if occ_to_unique.len() > occ.to_u64() {
         occ_to_unique[occ.to_u64()]
@@ -503,66 +535,305 @@ priv fn map_occ(occ_to_unique: [u32], occ: u32) -> u32 {
     }
 }
 
+@overflow(wrap)
 pub fn expand_topology_indices(primitive: u32, source_refs: u32, cuts: [u32], occ_to_unique: [u32]) -> Vec<u32> {
     let out_cap = topology_index_count(primitive, source_refs, cuts).to_u64()
-    let out = Vec.with_capacity<u32>(out_cap)
+    if out_cap == 0u64 {
+        return []
+    }
+    let out = Vec.filled<u32>(out_cap, 0u32)
+    let ov = out.items.slice_mut(0u64, out_cap)
+    let map_len = occ_to_unique.len()
+    let no_map = map_len == 0u64
+    let full_map = map_len >= source_refs.to_u64()
     let segments = cuts.len() + 1u64
+    let w: u64 = 0u64
     match primitive {
         RSX_PRIMITIVE_TRIANGLES => {
             let count = source_refs - (source_refs % 3u32)
-            for o in 0u32..count {
-                out.push(map_occ(occ_to_unique, o))
+            let cu = count.to_u64()
+            if no_map {
+                let i: u64 = 0u64
+                while i + 4u64 <= cu {
+                    let b = i.to_u32()
+                    ov[i] = b
+                    ov[i + 1u64] = b + 1u32
+                    ov[i + 2u64] = b + 2u32
+                    ov[i + 3u64] = b + 3u32
+                    i = i + 4u64
+                }
+                while i < cu {
+                    ov[i] = i.to_u32()
+                    i = i + 1u64
+                }
+            } else if full_map {
+                let i: u64 = 0u64
+                while i + 4u64 <= cu {
+                    ov[i] = occ_to_unique[i]
+                    ov[i + 1u64] = occ_to_unique[i + 1u64]
+                    ov[i + 2u64] = occ_to_unique[i + 2u64]
+                    ov[i + 3u64] = occ_to_unique[i + 3u64]
+                    i = i + 4u64
+                }
+                while i < cu {
+                    ov[i] = occ_to_unique[i]
+                    i = i + 1u64
+                }
+            } else {
+                for o in 0u32..count {
+                    ov[w] = map_occ(occ_to_unique, o)
+                    w = w + 1u64
+                }
             }
         },
         RSX_PRIMITIVE_TRIANGLE_STRIP => {
-            for s in 0u64..segments {
-                let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
-                if count < 3u32 { continue }
-                for i in 0u32..(count - 2u32) {
-                    let odd = i & 1u32
-                    out.push(map_occ(occ_to_unique, begin + i + odd))
-                    out.push(map_occ(occ_to_unique, begin + i + 1u32 - odd))
-                    out.push(map_occ(occ_to_unique, begin + i + 2u32))
+            if no_map {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let tris = count - 2u32
+                    let i: u32 = 0u32
+                    let v = begin
+                    while i + 2u32 <= tris {
+                        ov[w] = v
+                        ov[w + 1u64] = v + 1u32
+                        ov[w + 2u64] = v + 2u32
+                        ov[w + 3u64] = v + 2u32
+                        ov[w + 4u64] = v + 1u32
+                        ov[w + 5u64] = v + 3u32
+                        w = w + 6u64
+                        v = v + 2u32
+                        i = i + 2u32
+                    }
+                    if i < tris {
+                        ov[w] = v
+                        ov[w + 1u64] = v + 1u32
+                        ov[w + 2u64] = v + 2u32
+                        w = w + 3u64
+                    }
+                }
+            } else if full_map {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let tris = count - 2u32
+                    let bu = begin.to_u64()
+                    let a = occ_to_unique[bu]
+                    let b = occ_to_unique[bu + 1u64]
+                    let i: u32 = 0u32
+                    let idx = bu + 2u64
+                    while i + 2u32 <= tris {
+                        let c = occ_to_unique[idx]
+                        let d = occ_to_unique[idx + 1u64]
+                        ov[w] = a
+                        ov[w + 1u64] = b
+                        ov[w + 2u64] = c
+                        ov[w + 3u64] = c
+                        ov[w + 4u64] = b
+                        ov[w + 5u64] = d
+                        a = c
+                        b = d
+                        w = w + 6u64
+                        idx = idx + 2u64
+                        i = i + 2u32
+                    }
+                    if i < tris {
+                        ov[w] = a
+                        ov[w + 1u64] = b
+                        ov[w + 2u64] = occ_to_unique[idx]
+                        w = w + 3u64
+                    }
+                }
+            } else {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let tris = count - 2u32
+                    let a = map_occ(occ_to_unique, begin)
+                    let b = map_occ(occ_to_unique, begin + 1u32)
+                    let i: u32 = 0u32
+                    while i + 2u32 <= tris {
+                        let c = map_occ(occ_to_unique, begin + i + 2u32)
+                        let d = map_occ(occ_to_unique, begin + i + 3u32)
+                        ov[w] = a
+                        ov[w + 1u64] = b
+                        ov[w + 2u64] = c
+                        ov[w + 3u64] = c
+                        ov[w + 4u64] = b
+                        ov[w + 5u64] = d
+                        a = c
+                        b = d
+                        w = w + 6u64
+                        i = i + 2u32
+                    }
+                    if i < tris {
+                        ov[w] = a
+                        ov[w + 1u64] = b
+                        ov[w + 2u64] = map_occ(occ_to_unique, begin + i + 2u32)
+                        w = w + 3u64
+                    }
                 }
             }
         },
         RSX_PRIMITIVE_TRIANGLE_FAN | RSX_PRIMITIVE_POLYGON => {
-            for s in 0u64..segments {
-                let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
-                if count < 3u32 { continue }
-                for i in 1u32..(count - 1u32) {
-                    out.push(map_occ(occ_to_unique, begin))
-                    out.push(map_occ(occ_to_unique, begin + i))
-                    out.push(map_occ(occ_to_unique, begin + i + 1u32))
+            if no_map {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    for i in 1u32..(count - 1u32) {
+                        ov[w] = begin
+                        ov[w + 1u64] = begin + i
+                        ov[w + 2u64] = begin + i + 1u32
+                        w = w + 3u64
+                    }
+                }
+            } else if full_map {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let bu = begin.to_u64()
+                    let anchor = occ_to_unique[bu]
+                    let prev = occ_to_unique[bu + 1u64]
+                    let end = (begin + count).to_u64()
+                    for idx in (bu + 2u64)..end {
+                        let cur = occ_to_unique[idx]
+                        ov[w] = anchor
+                        ov[w + 1u64] = prev
+                        ov[w + 2u64] = cur
+                        prev = cur
+                        w = w + 3u64
+                    }
+                }
+            } else {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 3u32 { continue }
+                    let anchor = map_occ(occ_to_unique, begin)
+                    let prev = map_occ(occ_to_unique, begin + 1u32)
+                    for i in 2u32..count {
+                        let cur = map_occ(occ_to_unique, begin + i)
+                        ov[w] = anchor
+                        ov[w + 1u64] = prev
+                        ov[w + 2u64] = cur
+                        prev = cur
+                        w = w + 3u64
+                    }
                 }
             }
         },
         RSX_PRIMITIVE_QUAD_STRIP => {
-            for s in 0u64..segments {
-                let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
-                if count < 4u32 { continue }
-                let q: u32 = 0u32
-                while q + 3u32 < count {
-                    out.push(map_occ(occ_to_unique, begin + q))
-                    out.push(map_occ(occ_to_unique, begin + q + 1u32))
-                    out.push(map_occ(occ_to_unique, begin + q + 2u32))
-                    out.push(map_occ(occ_to_unique, begin + q + 1u32))
-                    out.push(map_occ(occ_to_unique, begin + q + 3u32))
-                    out.push(map_occ(occ_to_unique, begin + q + 2u32))
-                    q = q + 2u32
+            if no_map {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 4u32 { continue }
+                    let q: u32 = 0u32
+                    while q + 3u32 < count {
+                        let b = begin + q
+                        ov[w] = b
+                        ov[w + 1u64] = b + 1u32
+                        ov[w + 2u64] = b + 2u32
+                        ov[w + 3u64] = b + 1u32
+                        ov[w + 4u64] = b + 3u32
+                        ov[w + 5u64] = b + 2u32
+                        w = w + 6u64
+                        q = q + 2u32
+                    }
+                }
+            } else if full_map {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 4u32 { continue }
+                    let bu = begin.to_u64()
+                    let v0 = occ_to_unique[bu]
+                    let v1 = occ_to_unique[bu + 1u64]
+                    let q: u32 = 0u32
+                    let idx = bu + 2u64
+                    while q + 3u32 < count {
+                        let v2 = occ_to_unique[idx]
+                        let v3 = occ_to_unique[idx + 1u64]
+                        ov[w] = v0
+                        ov[w + 1u64] = v1
+                        ov[w + 2u64] = v2
+                        ov[w + 3u64] = v1
+                        ov[w + 4u64] = v3
+                        ov[w + 5u64] = v2
+                        v0 = v2
+                        v1 = v3
+                        w = w + 6u64
+                        idx = idx + 2u64
+                        q = q + 2u32
+                    }
+                }
+            } else {
+                for s in 0u64..segments {
+                    let (begin, count) = restart_segment_bounds(cuts, source_refs, s)
+                    if count < 4u32 { continue }
+                    let v0 = map_occ(occ_to_unique, begin)
+                    let v1 = map_occ(occ_to_unique, begin + 1u32)
+                    let q: u32 = 0u32
+                    while q + 3u32 < count {
+                        let v2 = map_occ(occ_to_unique, begin + q + 2u32)
+                        let v3 = map_occ(occ_to_unique, begin + q + 3u32)
+                        ov[w] = v0
+                        ov[w + 1u64] = v1
+                        ov[w + 2u64] = v2
+                        ov[w + 3u64] = v1
+                        ov[w + 4u64] = v3
+                        ov[w + 5u64] = v2
+                        v0 = v2
+                        v1 = v3
+                        w = w + 6u64
+                        q = q + 2u32
+                    }
                 }
             }
         },
         RSX_PRIMITIVE_QUADS => {
-            let quads = source_refs / 4u32
-            for q in 0u32..quads {
-                let b = q * 4u32
-                out.push(map_occ(occ_to_unique, b))
-                out.push(map_occ(occ_to_unique, b + 1u32))
-                out.push(map_occ(occ_to_unique, b + 2u32))
-                out.push(map_occ(occ_to_unique, b + 2u32))
-                out.push(map_occ(occ_to_unique, b + 3u32))
-                out.push(map_occ(occ_to_unique, b))
+            let quads = source_refs >> 2u32
+            if no_map {
+                let b: u32 = 0u32
+                for _q in 0u32..quads {
+                    ov[w] = b
+                    ov[w + 1u64] = b + 1u32
+                    ov[w + 2u64] = b + 2u32
+                    ov[w + 3u64] = b + 2u32
+                    ov[w + 4u64] = b + 3u32
+                    ov[w + 5u64] = b
+                    b = b + 4u32
+                    w = w + 6u64
+                }
+            } else if full_map {
+                let bu: u64 = 0u64
+                for _q in 0u32..quads {
+                    let i0 = occ_to_unique[bu]
+                    let i1 = occ_to_unique[bu + 1u64]
+                    let i2 = occ_to_unique[bu + 2u64]
+                    let i3 = occ_to_unique[bu + 3u64]
+                    ov[w] = i0
+                    ov[w + 1u64] = i1
+                    ov[w + 2u64] = i2
+                    ov[w + 3u64] = i2
+                    ov[w + 4u64] = i3
+                    ov[w + 5u64] = i0
+                    bu = bu + 4u64
+                    w = w + 6u64
+                }
+            } else {
+                let b: u32 = 0u32
+                for _q in 0u32..quads {
+                    let i0 = map_occ(occ_to_unique, b)
+                    let i1 = map_occ(occ_to_unique, b + 1u32)
+                    let i2 = map_occ(occ_to_unique, b + 2u32)
+                    let i3 = map_occ(occ_to_unique, b + 3u32)
+                    ov[w] = i0
+                    ov[w + 1u64] = i1
+                    ov[w + 2u64] = i2
+                    ov[w + 3u64] = i2
+                    ov[w + 4u64] = i3
+                    ov[w + 5u64] = i0
+                    b = b + 4u32
+                    w = w + 6u64
+                }
             }
         },
         _ => {},
@@ -579,6 +850,7 @@ pub fn surface_format_from_rsx(color_format: u32) -> u32 {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn rsx_compare_passes(func: u32, src: f32, dst: f32) -> bool {
     match func {
@@ -593,6 +865,7 @@ pub fn rsx_compare_passes(func: u32, src: f32, dst: f32) -> bool {
     }
 }
 
+@inline(always)
 @overflow(wrap)
 pub fn rsx_compare_passes_u8(func: u32, src: u8, dst: u8) -> bool {
     match func {

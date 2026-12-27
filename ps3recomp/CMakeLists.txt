@@ -8,6 +8,11 @@ project(ps3recomp_runtime
     DESCRIPTION "ps3recomp - Static recompilation runtime for PS3 games"
 )
 
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    # Link MSVC runtime statically (/MT) so Windows builds need zero VC++ Redistributable DLLs.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # ---------------------------------------------------------------------------
 # Standards
 # ---------------------------------------------------------------------------

@@ -7,4 +7,10 @@ Package {
         Dep { name: "ps3_vm" }
         Dep { name: "ps3_cpu_state" }
     ]
+    ffi: .Some { value: Ffi {
+        symbols: ["*"]
+        windows: Link {
+            libs: ["libvcruntime"]
+        }
+    } }
 }

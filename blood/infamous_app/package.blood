@@ -35,7 +35,7 @@ Package {
             libs: ["SDL3"]
         }
         windows: Link {
-            libs: ["SDL3"]
+            libs: ["libvcruntime", "SDL3"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

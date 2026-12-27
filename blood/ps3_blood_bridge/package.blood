@@ -16,5 +16,8 @@ Package {
     ]
     ffi: .Some { value: Ffi {
         symbols: ["blood_*"]
+        windows: Link {
+            libs: ["libvcruntime"]
+        }
     } }
 }

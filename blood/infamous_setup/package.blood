@@ -11,7 +11,7 @@ Package {
         symbols: ["*"]
         windows: Link {
             c_sources: ["win32_dialogs.c"]
-            libs: ["user32", "gdi32", "shell32", "kernel32", "ole32", "uuid"]
+            libs: ["libvcruntime", "user32", "gdi32", "shell32", "kernel32", "ole32", "uuid"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }

@@ -5,6 +5,11 @@ project(inFamousRecomp
     DESCRIPTION "inFamous (BCES00220) static recompilation project"
 )
 
+if(MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    # Link MSVC runtime statically (/MT) so Windows builds work out of the box without VC++ Redistributable.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # ---------------------------------------------------------------------------
 # PORT_SCRUB_PRIVATE (player installs only, set by installer/infamous.toml): removes obsolete files
 # left behind by older setups. Never runs in a source tree (.git or github/ at the root, or no .installer/).

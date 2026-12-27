@@ -960,6 +960,22 @@ pub fn run_cmd_env(
     }
 }
 
+fn win_cmd_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte('"')
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' {
+            b.push_byte('\\')
+            b.push_byte('"')
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte('"')
+    b.into_str_lossy()
+}
+
 pub fn run_cmd_logged(
     program: str,
     args: Vec<str>,
@@ -978,36 +994,73 @@ pub fn run_cmd_logged(
             .None
         },
     }
-    let cmd = std.sys.Command {
-        program: program.clone(),
-        args: args.clone(),
-        cwd: if cwd.len() > 0 { cwd.clone() } else { "." },
-        env: env_opt,
-        stdout: .Capture,
-        stderr: .Capture,
-        timeout_ns: 0u64,
-        raw_win_args: .None,
+    let work_dir = if cwd.len() > 0 { cwd.clone() } else { "." }
+
+    // Stream stdout+stderr directly to log_path at the OS level instead of .Capture,
+    // so multi-megabyte compiler logs never exceed std.sys.Process's in-memory capture limit (EFBIG).
+    let cmd = if log_path.len() > 0 {
+        let _ = try write_text(log_path, "$ $shown\n")
+        if ps3_core.is_windows() {
+            let b = std.bytes.Bytes.with_capacity(shown.len() + log_path.len() + 64)
+            b.push_str("/d /s /c \"")
+            b.push_str(win_cmd_quote(program))
+            for i in 0u64..args.len() {
+                b.push_byte(' ')
+                b.push_str(win_cmd_quote(args[i]))
+            }
+            b.push_str(" >> ")
+            b.push_str(win_cmd_quote(log_path))
+            b.push_str(" 2>&1\"")
+            std.sys.Command {
+                program: "cmd.exe",
+                args: [],
+                cwd: work_dir,
+                env: env_opt,
+                stdout: .Inherit,
+                stderr: .Inherit,
+                timeout_ns: 0u64,
+                raw_win_args: .Some(b.into_str_lossy()),
+            }
+        } else {
+            let sh_args: Vec<str> = ["-c", "log=\"$$1\"; shift; exec \"$$@\" >>\"$$log\" 2>&1", "sh", log_path.clone(), program.clone()]
+            for i in 0u64..args.len() {
+                sh_args.push(args[i].clone())
+            }
+            std.sys.Command {
+                program: "/bin/sh",
+                args: sh_args,
+                cwd: work_dir,
+                env: env_opt,
+                stdout: .Inherit,
+                stderr: .Inherit,
+                timeout_ns: 0u64,
+                raw_win_args: .None,
+            }
+        }
+    } else {
+        std.sys.Command {
+            program: program.clone(),
+            args: args.clone(),
+            cwd: work_dir,
+            env: env_opt,
+            stdout: .Inherit,
+            stderr: .Inherit,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        }
     }
+
     let out = std.sys.Process.run_status(cmd) catch {
         e => fail err("could not start: $shown (${io_err_msg(e)})")
     }
-    let log_buf = std.bytes.Bytes.with_capacity(shown.len() + out.stdout.len() + out.stderr.len() + 32)
-    log_buf.push_str("$ $shown\n")
-    if out.stdout.len() > 0 {
-        log_buf.push_str(out.stdout)
-        if !out.stdout.ends_with("\n") { log_buf.push_byte('\n') }
-    }
-    if out.stderr.len() > 0 {
-        log_buf.push_str(out.stderr)
-        if !out.stderr.ends_with("\n") { log_buf.push_byte('\n') }
-    }
-    let log_txt = log_buf.into_str_lossy()
-    if log_path.len() > 0 {
-        let _ = try write_text(log_path, log_txt)
-    }
     match out.status {
-        .Code { code } if code == 0 => out.stdout,
+        .Code { code } if code == 0 => "",
         .Code { code } => {
+            let log_txt = if log_path.len() > 0 {
+                read_text(log_path) catch { _ => "" }
+            } else {
+                ""
+            }
             let lines = std.text.lines(log_txt)
             let err_lines: Vec<str> = []
             for i in 0u64..lines.len() {
@@ -1021,11 +1074,13 @@ pub fn run_cmd_logged(
                 let head: Vec<str> = []
                 for j in 0u64..lim { head.push(err_lines[j].clone()) }
                 join_strs(head, "\n    ")
-            } else {
+            } else if lines.len() > 0 {
                 let start = if lines.len() > 20 { lines.len() - 20 } else { 0 }
                 let tail: Vec<str> = []
                 for j in start..lines.len() { tail.push(trim_trailing_cr(lines[j]).clone()) }
                 join_strs(tail, "\n    ")
+            } else {
+                "(see full build log for details)"
             }
             let lnk_hint = if summary.contains("LNK1104") {
                 "\n    LNK1104 usually means the game is still running -- close it and run the installer again."

@@ -765,7 +765,13 @@ endif()
 # ---------------------------------------------------------------------------
 # Compiler-specific flags
 # ---------------------------------------------------------------------------
-if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # In clang-cl, -Wall maps to -Weverything (40+ MB of warnings on lifted code).
+    target_compile_options(${PROJECT_NAME} PRIVATE
+        /W3 -Wno-unused-parameter
+        -fno-strict-aliasing
+    )
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(${PROJECT_NAME} PRIVATE
         -Wall -Wextra -Wno-unused-parameter
         -fno-strict-aliasing

@@ -648,44 +648,45 @@ static void pad_poll_kbm(int merge)
         const float n = (lx != 0.0f && ly != 0.0f) ? 0.70710678f : 1.0f;
         lx *= mag * n; ly *= mag * n;
     }
-    /* mouse -> right stick */
+    /* mouse -> right stick (never warps/locks the host cursor) */
     const int alt = KD(VK_MENU);
 #undef KD
+    static int   s_prev_valid = 0;
+    static POINT s_prev_p = { 0, 0 };
     int have_mouse = 0;
     extern volatile int g_uiov_menu_open;   /* v194: settings menu open -> free the mouse pointer */
     if (fg && !alt && !s_menu_free && !g_uiov_menu_open) {
-        RECT rc; POINT c, p;
-        if (GetClientRect(fg, &rc) && rc.right > 8 && rc.bottom > 8) {
-            c.x = (rc.right - rc.left) / 2; c.y = (rc.bottom - rc.top) / 2;
-            ClientToScreen(fg, &c);
-            if (GetCursorPos(&p)) {
-                if (g_pad_mouse_captured && pad_mouse_direct()) {
-                    if (map_now) {
-                        const float dx = (float)(g_pad_raw_ok ? raw_dx : p.x - c.x);
-                        const float dy = (float)(g_pad_raw_ok ? raw_dy : p.y - c.y);
-                        s_mx = s_mx * 0.6f + dx * (float)s_sens;
-                        s_my = s_my * 0.6f + (s_inv ? -dy : dy) * (float)s_sens;
-                    } else if (g_pad_raw_ok) {   /* v153: raw device counts */
-                        InterlockedExchangeAdd(&s_mdx, raw_dx);
-                        InterlockedExchangeAdd(&s_mdy, raw_dy);
-                        s_mx = s_my = 0.0f;
-                    } else {
-                        InterlockedExchangeAdd(&s_mdx, (long)(p.x - c.x));
-                        InterlockedExchangeAdd(&s_mdy, (long)(p.y - c.y));
-                        s_mx = s_my = 0.0f;
-                    }
-                } else if (g_pad_mouse_captured) {
-                    const float dx = (float)(p.x - c.x), dy = (float)(p.y - c.y);
+        RECT rc; POINT p;
+        if (GetClientRect(fg, &rc) && rc.right > 8 && rc.bottom > 8 && GetCursorPos(&p)) {
+            const long pdx = s_prev_valid ? (long)(p.x - s_prev_p.x) : 0;
+            const long pdy = s_prev_valid ? (long)(p.y - s_prev_p.y) : 0;
+            s_prev_p = p;
+            s_prev_valid = 1;
+            if (g_pad_mouse_captured && pad_mouse_direct()) {
+                if (map_now) {
+                    const float dx = (float)(g_pad_raw_ok ? raw_dx : pdx);
+                    const float dy = (float)(g_pad_raw_ok ? raw_dy : pdy);
                     s_mx = s_mx * 0.6f + dx * (float)s_sens;
                     s_my = s_my * 0.6f + (s_inv ? -dy : dy) * (float)s_sens;
-                } else { s_mx = s_my = 0.0f; }
-                if (p.x != c.x || p.y != c.y) SetCursorPos(c.x, c.y);
-                g_pad_mouse_captured = 1;
-                have_mouse = 1;
-            }
+                } else if (g_pad_raw_ok) {   /* v153: raw device counts */
+                    InterlockedExchangeAdd(&s_mdx, raw_dx);
+                    InterlockedExchangeAdd(&s_mdy, raw_dy);
+                    s_mx = s_my = 0.0f;
+                } else {
+                    InterlockedExchangeAdd(&s_mdx, pdx);
+                    InterlockedExchangeAdd(&s_mdy, pdy);
+                    s_mx = s_my = 0.0f;
+                }
+            } else if (g_pad_mouse_captured) {
+                const float dx = (float)pdx, dy = (float)pdy;
+                s_mx = s_mx * 0.6f + dx * (float)s_sens;
+                s_my = s_my * 0.6f + (s_inv ? -dy : dy) * (float)s_sens;
+            } else { s_mx = s_my = 0.0f; }
+            g_pad_mouse_captured = 1;
+            have_mouse = 1;
         }
     }
-    if (!have_mouse) { g_pad_mouse_captured = 0; s_mx = s_my = 0.0f; }
+    if (!have_mouse) { g_pad_mouse_captured = 0; s_prev_valid = 0; s_mx = s_my = 0.0f; }
     float rx = 0.0f, ry = 0.0f;
     if (s_mx > 0.5f || s_mx < -0.5f) rx = (s_mx > 0 ? 1.0f : -1.0f) * (float)s_dz + s_mx;
     if (s_my > 0.5f || s_my < -0.5f) ry = (s_my > 0 ? 1.0f : -1.0f) * (float)s_dz + s_my;

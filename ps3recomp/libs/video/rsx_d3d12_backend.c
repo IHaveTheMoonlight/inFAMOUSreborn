@@ -707,6 +707,7 @@ typedef D3D12_ALIGN64 struct {
     u32  width;
     u32  height;
     int  initialized;
+    u32  vendor_id;
 
     /* D3D12 core */
     ID3D12Device*              device;
@@ -1593,9 +1594,8 @@ static volatile LONG s_hk_f3 = 0, s_hk_f4 = 0, s_hk_f5 = 0, s_hk_f6 = 0, s_hk_f8
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
-    case WM_SETCURSOR: {   /* v150: hide the pointer while cellPad's mouse-look owns it */
-        extern volatile int g_pad_mouse_captured;
-        if (g_pad_mouse_captured && LOWORD(lp) == HTCLIENT) { SetCursor(NULL); return TRUE; }
+    case WM_SETCURSOR: {
+        /* Never hide or trap the host cursor. */
         break;
     }
     case WM_INPUT: {       /* v153: raw mouse counts for cellPad's mouse-look (no pointer acceleration) */
@@ -1698,13 +1698,17 @@ static HWND create_window(u32 width, u32 height, const char* title)
 
     /* Keep the display awake (see rsx_null_backend.c). */
     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-    return CreateWindowExA(
-        0, "ps3recomp_d3d12",
-        title ? title : "ps3recomp (D3D12)",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        wr.right - wr.left, wr.bottom - wr.top,
-        NULL, NULL, GetModuleHandle(NULL), NULL);
+    {
+        const char* offscr = getenv("RSX_OFFSCREEN");
+        const int hidden = (offscr && *offscr == '1');
+        return CreateWindowExA(
+            hidden ? WS_EX_NOACTIVATE : 0, "ps3recomp_d3d12",
+            title ? title : "ps3recomp (D3D12)",
+            hidden ? WS_OVERLAPPEDWINDOW : (WS_OVERLAPPEDWINDOW | WS_VISIBLE),
+            hidden ? -32000 : CW_USEDEFAULT, hidden ? -32000 : CW_USEDEFAULT,
+            wr.right - wr.left, wr.bottom - wr.top,
+            NULL, NULL, GetModuleHandle(NULL), NULL);
+    }
 }
 
 /* ---------------------------------------------------------------------------
@@ -1789,6 +1793,7 @@ static int init_d3d12(u32 width, u32 height)
                     SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
                         D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
                         (void**)&s_d3d.device))) {
+                    s_d3d.vendor_id = (u32)ad.VendorId;
                     printf("[D3D12] adapter: %ls (VRAM %llu MB)\n", ad.Description,
                            (unsigned long long)(ad.DedicatedVideoMemory >> 20));
                     fprintf(stderr, "[D3D12] adapter: %ls (VRAM %llu MB, shared %llu MB)%c", ad.Description,
@@ -2503,10 +2508,18 @@ static int init_d3d12(u32 width, u32 height)
         printf("[D3D12] VP path resources: rootsig=%p vb=%p cb=%p\n",
                (void*)s_d3d.vp_root_sig, (void*)s_d3d.vp_vb, (void*)s_d3d.vp_cb);
 
-        /* Wave 34 Phase 2A: Bindless VPCB + ExecuteIndirect Multi-Draw Batching (Core D3D12 1.0) */
+        /* Wave 34 Phase 2A: Bindless VPCB + ExecuteIndirect Multi-Draw Batching (Core D3D12 1.0).
+         * On native Windows D3D12 (especially NVIDIA PCIe x8 GPUs like RTX 4060), s_d3d.vp_cb
+         * is a large UPLOAD heap in system RAM; replacing cbuffer(b0) (hardware Constant Cache)
+         * with a vertex-attribute-indexed StructuredBuffer(t20) forces uncached per-vertex PCIe
+         * loads and collapses FPS. Default ON only under Wine/vkd3d-proton on AMD (ReBAR VRAM),
+         * and OFF by default on NVIDIA/Intel/native Windows (INDIRECT_BATCH=1/0 overrides). */
         {
             const char* me = getenv("INDIRECT_BATCH");
-            const int want_mdi = (me && *me == '0') ? 0 : 1;
+            HMODULE h_ntdll = GetModuleHandleA("ntdll.dll");
+            const int is_wine = (h_ntdll && GetProcAddress(h_ntdll, "wine_get_version") != NULL);
+            const int default_mdi = (is_wine && s_d3d.vendor_id == 0x1002u) ? 1 : 0;
+            const int want_mdi = (me && *me) ? (*me != '0') : default_mdi;
             int mdi_ok = 0;
             if (want_mdi && s_d3d.vp_root_sig && s_d3d.vp_cb) {
                 mdi_ok = 1;
@@ -2550,8 +2563,9 @@ static int init_d3d12(u32 width, u32 height)
                 }
             }
             s_mdi_on = mdi_ok;
-            fprintf(stderr, "[MDI] Wave 34 Bindless VPCB (t20 rp%d) + ExecuteIndirect batching: %s (INDIRECT_BATCH=0 off)%c",
-                    s_vp_bindless_rp, s_mdi_on ? "ON" : (want_mdi ? "FAILED -> off" : "off"), 10);
+            fprintf(stderr, "[MDI] Wave 34 Bindless VPCB (t20 rp%d) + ExecuteIndirect batching: %s (vendor=0x%04X wine=%d; INDIRECT_BATCH=1/0)%c",
+                    s_vp_bindless_rp, s_mdi_on ? "ON" : (want_mdi ? "FAILED -> off" : "off"),
+                    (unsigned)s_d3d.vendor_id, is_wine, 10);
         }
     }
 
@@ -11636,8 +11650,11 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
 static DWORD WINAPI rmt_worker_fn(LPVOID arg)
 {
     const int id = (int)(intptr_t)arg;
-    if (getenv("PS3_FAST_HOST"))
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    {
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        if (getenv("PS3_FAST_HOST") && si.dwNumberOfProcessors > 12)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     LONG seen = 0;
     for (;;) {
         LONG g = __atomic_load_n(&s_rmt_gen, __ATOMIC_ACQUIRE);
@@ -11672,8 +11689,9 @@ static DWORD WINAPI rmt_worker_fn(LPVOID arg)
             if (sh->frame_ib_bound)
                 cl->lpVtbl->IASetIndexBuffer(cl, &sh->fibv);
             LONG pr = __atomic_load_n(&s_rmt_plan_ready, __ATOMIC_ACQUIRE);
-            while (pr == 0) {
-                _mm_pause();
+            for (unsigned sp = 0; pr == 0; sp++) {
+                if ((sp & 255u) == 255u) SwitchToThread();
+                else _mm_pause();
                 pr = __atomic_load_n(&s_rmt_plan_ready, __ATOMIC_ACQUIRE);
             }
             if (pr > 0)
@@ -11694,7 +11712,7 @@ static int rmt_init(void)
         nw = atoi(e);
     } else {
         SYSTEM_INFO si; GetSystemInfo(&si);
-        nw = (si.dwNumberOfProcessors >= 16) ? 6 : (si.dwNumberOfProcessors >= 8 ? 4 : (si.dwNumberOfProcessors >= 4 ? 2 : 1));
+        nw = (si.dwNumberOfProcessors >= 16) ? 4 : (si.dwNumberOfProcessors >= 8 ? 2 : 1);
     }
     if (nw > REC_MT_MAX) nw = REC_MT_MAX;
     if (nw <= 1) {
@@ -13768,8 +13786,10 @@ static void render_frame_exec(void)
                             s_rmt_epi_cl->lpVtbl->Reset(s_rmt_epi_cl, s_rmt_epi_alloc[fi], NULL);
                             /* Join workers 1..nw-1 (they already closed their own command lists) */
                             const LONG want_done = (LONG)(nw - 1);
-                            while (__atomic_load_n(&s_rmt_done, __ATOMIC_ACQUIRE) < want_done)
-                                _mm_pause();
+                            for (unsigned sp = 0; __atomic_load_n(&s_rmt_done, __ATOMIC_ACQUIRE) < want_done; sp++) {
+                                if ((sp & 255u) == 255u) SwitchToThread();
+                                else _mm_pause();
+                            }
                             if (_mt_tel) {
                                 QueryPerformanceCounter(&_mt2);
                                 static u32 s_ms_n = 0;
@@ -13838,8 +13858,10 @@ static void render_frame_exec(void)
                         } else {
                             /* Fallback: wait for workers to close their empty command lists */
                             const LONG want_done = (LONG)(nw - 1);
-                            while (__atomic_load_n(&s_rmt_done, __ATOMIC_ACQUIRE) < want_done)
-                                _mm_pause();
+                            for (unsigned sp = 0; __atomic_load_n(&s_rmt_done, __ATOMIC_ACQUIRE) < want_done; sp++) {
+                                if ((sp & 255u) == 255u) SwitchToThread();
+                                else _mm_pause();
+                            }
                         }
                     }
                 }

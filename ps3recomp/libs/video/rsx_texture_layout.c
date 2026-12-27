@@ -89,26 +89,6 @@ void rsx_texture_layout_pitched(u32 rsx_fmt, u32 w, u32 h, u32 pitch,
 {
     if (!out) return;
 
-    /* Pure-Blood layout mirrors the C table; 0x95 only matches when decoded as
-     * RGBA8 (TEX95_RGBA8=1). */
-    if (!(((rsx_fmt & 0x9Fu) == 0x95u) && !tex95_rgba8())) {
-        u32 o11[11];
-        if (blood_hybrid_rsx_texture_layout_pitched(rsx_fmt, w, h, pitch, o11)) {
-            out->fmt = (rsx_texfmt)o11[0];
-            out->base_format = o11[1];
-            out->compressed = (int)o11[2];
-            out->swizzled = (int)o11[3];
-            out->bytes_per_texel = o11[4];
-            out->block_bytes = o11[5];
-            out->row_bytes = o11[6];
-            out->rows = o11[7];
-            out->face_bytes = o11[8];
-            out->dst_bytes_per_texel = o11[9];
-            out->dst_row_bytes = o11[10];
-            return;
-        }
-    }
-
     /* Format classes (base = fmt & 0x9F, masking off the LN/UN flag bits).
      * The LBP loading screen exercises the first group: 0x85 A8R8G8B8
      * (swizzled UI art), 0x8B G8B8 (the 1024x2048 linear font atlas -- without
@@ -214,9 +194,6 @@ u32 rsx_texture_mip_chain(u32 rsx_fmt, u32 w, u32 h, u32 levels, u32 pitch,
 u32 rsx_texture_cube_face_stride(u32 rsx_fmt, u32 w, u32 h, u32 levels,
                                  u32 pitch)
 {
-    u32 stride;
-    if (blood_hybrid_rsx_texture_cube_face_stride(rsx_fmt, w, h, levels, pitch, &stride))
-        return stride;
     rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
     const u32 n = rsx_texture_mip_chain(rsx_fmt, w, h, levels, pitch, lv);
     if (!n) return 0;
@@ -1484,21 +1461,6 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
     if (!dst || !src || !tl || !w || !h) return;
 
     u8* d = (u8*)dst;
-
-    /* Pure-Blood decode matches C for every format except 0x95 when C is in
-     * R16G16 mode (TEX95_RGBA8=0). */
-    if (!(tl->base_format == 0x95u && tl->fmt != RSX_TEXFMT_R8G8B8A8)) {
-        const u32 rsx_fmt = tl->base_format | (tl->swizzled ? 0u : 0x20u);
-        const u32 pitch = (!tl->compressed && tl->row_bytes > w * tl->bytes_per_texel)
-                              ? tl->row_bytes : 0u;
-        const size_t src_len = (size_t)tl->row_bytes * (size_t)tl->rows;
-        const u32 dst_rows = tl->compressed ? tl->rows : h;
-        const size_t dst_len = (size_t)dst_rows * (size_t)dst_pitch;
-        if (blood_hybrid_rsx_texture_decode(rsx_fmt, w, h, pitch,
-                                            argb_as_rgba ? 1 : 0,
-                                            src, src_len, d, dst_len, dst_pitch))
-            return;
-    }
 
     if (tl->compressed) {
         /* BC1/2/3 are bit-identical to DXT1/23/45, so the payload is copied

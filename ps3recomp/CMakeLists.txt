@@ -304,7 +304,17 @@ endif()
 # ---------------------------------------------------------------------------
 # Compiler flags
 # ---------------------------------------------------------------------------
-if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+if(MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    # clang-cl: -Wall maps to /Wall (-Weverything, flooding build logs), and
+    # -ffp-contract=off requires /clang: prefix to avoid being ignored.
+    target_compile_options(ps3recomp_runtime PRIVATE
+        /W3 /wd4100 /wd4244 /wd4267 /wd4996
+        -fno-strict-aliasing
+        /clang:-ffp-contract=off
+        $<$<CONFIG:Release,RelWithDebInfo>:/O2>
+        -msse4.1
+    )
+elseif(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(ps3recomp_runtime PRIVATE
         -Wall -Wextra -Wno-unused-parameter
         -fno-strict-aliasing

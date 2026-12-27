@@ -1418,15 +1418,6 @@ static inline int ppu_native_0047B898(ppu_context* ctx) {
 
     if (PNH_LIKELY(pnh_bulk_ld_ok(data_ea, byte_span))) {
         const uint8_t* p = vmb + data_ea;
-#if defined(PS3RECOMP_BLOOD_HYBRID_H)
-        if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
-            int idx = -1;
-            if (blood_hybrid_ppu_47B898_table_search(p, (size_t)byte_span, n, needle, &idx)) {
-                ctx->gpr[3] = (uint64_t)(int64_t)idx;
-                return 1;
-            }
-        }
-#endif
         const uint32_t needle_be = PNH_BSWAP32(needle);
         uint32_t i = 0u;
 #if PNH_USE_AVX2
@@ -1494,15 +1485,6 @@ static inline int ppu_native_0041D028(ppu_context* ctx) {
 
     if (PNH_LIKELY(pnh_bulk_ld_ok(slot, 16u))) {
         const uint8_t* s16 = vmb + slot;
-#if defined(PS3RECOMP_BLOOD_HYBRID_H)
-        if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
-            uint32_t done = 0u;
-            if (blood_hybrid_ppu_0041D028(s16, target, &done)) {
-                ctx->gpr[3] = (uint64_t)done;
-                return 1;
-            }
-        }
-#endif
         uint32_t w0, w1, w2, w3;
         memcpy(&w0, s16 +  0, 4); w0 = PNH_BSWAP32(w0);
         memcpy(&w1, s16 +  4, 4); w1 = PNH_BSWAP32(w1);
@@ -1550,16 +1532,6 @@ static inline int ppu_native_004BCB70(ppu_context* ctx) {
 
     if (PNH_LIKELY(pnh_bulk_st_ok(cur, byte_len))) {
         uint8_t* dst = vmb + cur;
-#if defined(PS3RECOMP_BLOOD_HYBRID_H)
-        if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
-            int written = 0;
-            if (blood_hybrid_ppu_004BCB70(dst, (size_t)byte_len, n, val, &written) &&
-                written == count) {
-                pnh_st32(vmb, vec_ea + 4u, len + n);
-                return 1;
-            }
-        }
-#endif
         const uint32_t be = PNH_BSWAP32(val);
         uint32_t i = 0u;
 #if PNH_USE_AVX2

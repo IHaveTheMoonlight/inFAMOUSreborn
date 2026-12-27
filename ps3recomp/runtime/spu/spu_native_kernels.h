@@ -851,23 +851,6 @@ static inline __attribute__((always_inline)) int spu_nk_eC2C0_F620(spu_context* 
     memcpy(&v, &ctx->gpr[8], 16);
     v = _mm_shuffle_epi8(v, spu_nk_bswap32_mask());
     uint8_t* ls = ctx->ls;
-#if defined(PS3RECOMP_BLOOD_HYBRID_H)
-    if (blood_hybrid_enabled(BLOOD_MOD_PPU_SPU_CPU)) {
-        uint8_t pat16[16];
-        _mm_storeu_si128((__m128i*)(void*)pat16, v);
-        uint32_t out_st[2] = { 0u, 0u };
-        if (blood_hybrid_spu_eC2C0_F620(ls, SPU_LS_SIZE, r5._u32[0], x, pat16, out_st)) {
-            u128 nr2 = r2, nr5 = r5;
-            for (int i = 0; i < 4; i++) {
-                nr2._u32[i] -= x;
-                nr5._u32[i] += x;
-            }
-            ctx->gpr[2] = nr2;
-            ctx->gpr[5] = nr5;
-            return 1;
-        }
-    }
-#endif
     const uint32_t off = r5._u32[0] & (SPU_LS_MASK & ~0xFu);
     const uint32_t slots_to_end = (SPU_LS_SIZE - off) >> 4;
     if (__builtin_expect(n <= slots_to_end, 1)) {

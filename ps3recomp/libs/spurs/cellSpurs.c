@@ -3555,9 +3555,10 @@ static inline void spurs_gpool_exec_slot(struct LanePool* lp, u32 idx, int stats
 static DWORD WINAPI spurs_gpool_worker(LPVOID p)
 {
     const u32 worker_id = (u32)(uintptr_t)p;
+    const int low_core = (v242a_ncpu_cached() <= 12);
 #ifdef _WIN32
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
-    if (getenv("PS3_FAST_HOST"))
+    if (getenv("PS3_FAST_HOST") && !low_core)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     { extern void ps3_prof_register_spu_thread(void); ps3_prof_register_spu_thread(); }
@@ -3570,7 +3571,8 @@ static DWORD WINAPI spurs_gpool_worker(LPVOID p)
         uint32_t m = __atomic_load_n(&s_gpool_pending, __ATOMIC_ACQUIRE);
         if (!m) {
             /* Brief adaptive spin when recently active or PPU is actively in taskwait */
-            const int spin_us = (last_busy || __atomic_load_n(&g_spurs_ppu_tw, __ATOMIC_RELAXED) > 0) ? 80 : 0;
+            const int spin_us = (last_busy || __atomic_load_n(&g_spurs_ppu_tw, __ATOMIC_RELAXED) > 0)
+                              ? (low_core ? 20 : 80) : 0;
             if (spin_us) {
                 LARGE_INTEGER q; QueryPerformanceCounter(&q);
                 const LONGLONG dl = q.QuadPart + (LONGLONG)spin_us * sf / 1000000;

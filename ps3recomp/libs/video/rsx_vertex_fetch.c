@@ -249,30 +249,8 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
         for (u32 k = n; k < 4u; k++) out[k] = def[k];
     }
 
-#ifdef PS3RECOMP_BLOOD_HYBRID_H
-    if (a->type == 2u && n == 4u &&
-        __builtin_expect(blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER), 0) &&
-        blood_hybrid_rsx_vtx_bswap_unpack(p, 16u, (u8*)out, 16u, 1u)) {
-        return;
-    }
-#endif
-    if (a->type >= 1u && a->type <= 7u) {
-        static const u8 k_vtx_elem_bytes[8] = { 0, 2, 4, 2, 1, 2, 0, 1 };
-        const size_t src_len = (a->type == 6u)
-            ? 4u : (size_t)n * (size_t)k_vtx_elem_bytes[a->type];
-        u64 decoded = 0;
-        if (__builtin_expect(
-                blood_hybrid_rsx_vertex_decode_batch(a->type, n, 0u, p, src_len,
-                                                     1, out, 4, &decoded) &&
-                decoded > 0, 0)) {
-            if (n < 4u && a->type != 6u) {
-                const float* def = st->vertex_data4f[idx];
-                for (u32 k = n; k < 4u; k++) out[k] = def[k];
-            }
-            return;
-        }
-    }
-
+    /* Decode per-vertex attributes inline (SSSE3/SSE4.1/scalar) rather than
+     * crossing the ps3_blood_bridge.dll FFI boundary per single element. */
     switch (a->type) {
     case 2: /* CELL_GCM_VERTEX_F: float32 BE */
 #ifdef RSX_VTX_SSSE3
@@ -472,13 +450,6 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
               if (!(seen & (1u << (a->type & 31)))) { seen |= 1u << (a->type & 31);
                   fprintf(stderr, "[VTXTYPE] UNHANDLED type=%u attr=%d size=%u stride=%u\n",
                           a->type, idx, a->size, a->stride); } } }
-#ifdef PS3RECOMP_BLOOD_HYBRID_H
-        if (n == 4u &&
-            __builtin_expect(blood_hybrid_enabled(BLOOD_MOD_RSX_RENDERER), 0) &&
-            blood_hybrid_rsx_vtx_bswap_unpack(p, 16u, (u8*)out, 16u, 1u)) {
-            break;
-        }
-#endif
 #ifdef RSX_VTX_SSSE3
         if (n == 4u) {
             const __m128i bswap32 = _mm_setr_epi8(

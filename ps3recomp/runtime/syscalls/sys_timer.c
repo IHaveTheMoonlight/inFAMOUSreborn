@@ -268,13 +268,6 @@ uint64_t ppu_timebase_now(void)
     }
     uint64_t d = (uint64_t)(now.QuadPart - t0);
     if (__builtin_expect(q == 10000000ULL, 1)) {
-        uint64_t usec = d / 10ULL;
-        uint64_t t = 0;
-        if (blood_hybrid_lv2_us_to_ticks(usec, &t)) {
-            uint64_t rem = d - usec * 10ULL;
-            uint64_t r = ((usec % 10ULL) * 8ULL) % 10ULL;
-            return t + (r * 10ULL + rem * 798ULL) / 100ULL;
-        }
         uint64_t sec = d / 10000000ULL;
         uint64_t rticks = d - sec * 10000000ULL;
         return sec * PS3_TIMEBASE_FREQ + (rticks * 399ULL) / 50ULL;
@@ -288,16 +281,9 @@ uint64_t ppu_timebase_now(void)
         uint64_t dtsc = timer_tsc_sample_dt(&cpu, &a);
         (void)cpu;
         uint64_t mono_ns = a->mono0_ns + (uint64_t)(((__uint128_t)dtsc * s_tsc_to_ns_q32) >> 32);
-        uint64_t t = 0;
-        uint64_t usec = mono_ns / 1000ULL;
-        uint64_t tb;
-        if (TMR_UNLIKELY(blood_hybrid_lv2_us_to_ticks(usec, &t))) {
-            tb = t;
-        } else {
-            uint64_t sec = mono_ns / 1000000000ULL;
-            uint64_t rem_ns = mono_ns - sec * 1000000000ULL;
-            tb = sec * PS3_TIMEBASE_FREQ + (rem_ns * 399ULL) / 5000ULL;
-        }
+        uint64_t sec = mono_ns / 1000000000ULL;
+        uint64_t rem_ns = mono_ns - sec * 1000000000ULL;
+        uint64_t tb = sec * PS3_TIMEBASE_FREQ + (rem_ns * 399ULL) / 5000ULL;
         /* Guarantee strict per-thread monotonicity across CPU migrations. */
         if (tb < t_last_tb) tb = t_last_tb;
         else                t_last_tb = tb;
@@ -308,14 +294,6 @@ uint64_t ppu_timebase_now(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t sec = (uint64_t)ts.tv_sec;
     uint64_t nsec = (uint64_t)ts.tv_nsec;
-    uint64_t ns_us = nsec / 1000ULL;
-    uint64_t usec = sec * 1000000ULL + ns_us;
-    uint64_t t = 0;
-    if (TMR_UNLIKELY(blood_hybrid_lv2_us_to_ticks(usec, &t))) {
-        uint64_t rem_ns = nsec - ns_us * 1000ULL;
-        uint64_t r = ((usec % 10ULL) * 8ULL) % 10ULL;
-        return t + (r * 1000ULL + rem_ns * 798ULL) / 10000ULL;
-    }
     /* Exact: 79800000 / 1000000000 == 399 / 5000 (nsec * 399 < 2^39). */
     return sec * PS3_TIMEBASE_FREQ + (nsec * 399ULL) / 5000ULL;
 #endif

@@ -1977,24 +1977,6 @@ RSX_CMD_NOAVX int rsx_process_command_buffer(rsx_state* state, const u32* buf, u
                         if ((s_tconst_dbg_on | s_seq_dbg_on | s_load_dbg_on) != 0)
                             goto slow_increasing;
                     }
-                    /* Pure-Blood packet upload covers 0x1EFC..0x1F7C; wider
-                     * packets and disabled-module calls fall through to C. */
-                    if (method <= 0x1F7Cu &&
-                        (n - 1u) <= ((0x1F7Cu - method) >> 2u)) {
-                        u32 state4[4];
-                        state4[0] = state->transform_constant_load;
-                        state4[1] = state->vertex_constants_dirty ? 1u : 0u;
-                        state4[2] = state->vertex_constants_lo;
-                        state4[3] = state->vertex_constants_hi;
-                        if (blood_hybrid_rsx_tc_packet_upload(
-                                method, n, args, &state->vertex_constants[0][0], state4)) {
-                            state->transform_constant_load = state4[0];
-                            state->vertex_constants_dirty = state4[1] ? 1 : 0;
-                            state->vertex_constants_lo = state4[2];
-                            state->vertex_constants_hi = state4[3];
-                            continue;
-                        }
-                    }
                     u32 i0 = 0u;
                     u32 ld = state->transform_constant_load;
                     if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {

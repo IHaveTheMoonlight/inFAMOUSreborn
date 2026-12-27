@@ -315,6 +315,9 @@ priv fn deploy_windows_runtime_dlls(root: str, exe_path: str) needs { std.sys.Fs
     if infamous_installer.util.is_file(sdl_src) {
         let sdl_dst = infamous_installer.util.join_slash(exe_dir, "SDL3.dll")
         let _ = try infamous_installer.util.copy_file(sdl_src, sdl_dst)
+        // Also place SDL3.dll next to <root>/inFamous.exe so updated pre-1.2 installs launch cleanly.
+        let root_sdl = infamous_installer.util.join_slash(root, "SDL3.dll")
+        let _ = try infamous_installer.util.copy_file(sdl_src, root_sdl)
     }
 }
 

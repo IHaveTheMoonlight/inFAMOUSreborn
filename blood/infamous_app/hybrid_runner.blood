@@ -24,7 +24,8 @@ pub fn build_perf_defaults(
     spu_tsc_clock_env: str,
 ) -> Vec<(str, str)> {
     [
-        // Production ship performance tuning (from installer/infamous.toml + profiled wins)
+        // Production ship performance tuning aligned with installer/infamous.toml
+        // (proven >60 FPS on Windows + Linux without core starvation or extra worker oversubscription).
         ("RD_SPU_INTERP", "1"),
         ("INFAMOUS_BINK_COMPLETION", "1"),
         ("PS3_VERBOSE", "0"),
@@ -45,17 +46,14 @@ pub fn build_perf_defaults(
         ("SPURS_PAR_KICK", "1"),
         ("SPURS_SPIN_US", "500"),
         ("SPURS_IDLE_WAIT_US", "250"),
-        ("SPURS_INST1_NAP", "1"),
-        ("PS3_SHORT_SLEEP_SPIN", "1"),
+        ("SPURS_INST1_NAP", "0"),
+        ("SPURS_PMTIME", "0"),
+        ("PS3_SHORT_SLEEP_SPIN", "0"),
         ("FREEZE_DUMP", "0"),
         ("SPURS_KICK", "0"),
         ("TASKWAIT_BOOST", "0"),
         ("TASKWAIT_EVENT", "0"),
         ("TASKWAIT_ADAPT", "0"),
-        ("GCM_STATE_PACKET", "1"),
-        ("GCM_STATE_PACKET2", "1"),
-        ("TEX_FAST_DECODE", "1"),
-        ("V246C_DMAPF", "3"),
         ("VTX_ASYNC", "3"),
         ("VTX_ASYNC_MIN", "64"),
         ("RF_ASYNC", "1"),
@@ -63,8 +61,6 @@ pub fn build_perf_defaults(
         ("RF_TRIPLE", "1"),
         ("RF_EARLY", "1"),
         ("VCACHE", "1"),
-        ("VC_SWD", "1"),
-        ("DRW", "1"),
         ("SRV_ALIAS", "1"),
         ("SRV_ALIAS_ASSOC", "1"),
         ("SRV_ALIAS_ASSOC_BIT", "0"),
@@ -74,11 +70,19 @@ pub fn build_perf_defaults(
         ("SPU_DMA_FAST", "1"),
         ("ACCUM_FLIP_MAX", "8"),
         ("FRAME_SPLIT", "1"),
+        ("FRAME_STALL_MS", "250"),
+        ("FRAME_STALL_FLIPS", "3"),
+        ("FRAMESIG", "0"),
+        ("VRAM_DMA_LOG", "0"),
+        ("ANIM_LOD", "0"),
+        ("ANIM_LOD_MAX", "0x70"),
         ("LWCOND_PER_OBJ", "1"),
         ("LWCOND_AB", "8"),
         ("LWCOND_SITE_POLL", "524824:16"),
         ("SPURS_WKL_LIFECYCLE", "1"),
         ("SPURS_WKL_ADD_FRESH", "1"),
+        ("PS3_AB_N", "2"),
+        ("PS3_AB_SEQ", "0,0"),
         ("SPURS_LANE_SPIN_US", "200"),
         ("PS3_ICALL_FAST", "1"),
         ("PS3_LWM_FAST", "1"),
@@ -90,16 +94,46 @@ pub fn build_perf_defaults(
         ("SPURS_PCORE_WIDS", spurs_pcore_wids.clone()),
         ("SPU_INTERP_FAST", "1"),
         ("SPU_WRCH_FAST", "1"),
+        ("LANEPROF_SAMPLE", "8"),
+        ("SPU_TASK_PCORE", "0"),
+        ("SPU_TASK_HOT_US", "0"),
         ("SPU_TASK_FASTWAKE", "1"),
         ("SPURS_EF_SPIN_US", "500"),
         ("SPURS_INST1_PCORE", "1"),
         ("SPURS_INST1_HOT", "1"),
+        ("FS_READ_DELAY_MS", "0"),
         ("FIOS_HLE", "1"),
         ("SPURS_STALL_MODE", "4"),
+        ("SPURS_STALL_HARD_MS", "10000"),
         ("SPU_LL_SLEEP_MS", "4"),
         ("TASKWAIT_W16_WID", "2"),
         ("SPURS_HOT_WIDS", spurs_hot_wids.clone()),
         ("SPURS_HOT_POLL_US", "40"),
+        ("PAD_KBM", "1"),
+        ("PAD_MOUSE_SENS", "6"),
+        ("PAD_MOUSE_DIRECT", "1"),
+        ("PAD_MOUSE_SPEED", "450"),
+        ("PAD_MOUSE_MAX", "8"),
+        ("CELL_PROBE", "0"),
+        ("PAD_MOUSE_LINEAR", "1"),
+        ("PAD_MOUSE_NOSPRING", "1"),
+        ("PAD_MOUSE_RAWTURN", "1"),
+        ("PAD_RAWINPUT", "1"),
+        ("PAD_MOUSE_LSTICK", "1"),
+        ("PAD_MOUSE_LSTICK_GAIN", "1.0"),
+        ("AUDIO_RATE", "1"),
+        ("AUDIO_AHEAD_BLOCKS", "16"),
+        ("AUDIO_PREPAD", "16"),
+        ("AUDIO_ELASTIC_US", "80000"),
+        ("AUDIO_THREAD_BOOST", "1"),
+        ("AUDIO_HOLE_DUMPS", "0"),
+        ("AUDIO_SENTINEL", "1"),
+        ("AUDIO_STALL_MAX", "24"),
+        ("AUDIO_PLC", "1"),
+        ("AUDIO_PLC_MODE", "3"),
+        ("AUDIO_STRETCH", "0"),
+        ("AUDIO_STRETCH_MAX", "1.5"),
+        ("INFAMOUS_FPS_CAP_KEY", "1"),
         ("SPU_DIRECT_TAIL", "1"),
         ("SPU_FAST_HALT", "1"),
         ("SPU_FAST_IRQJMP", "1"),
@@ -116,7 +150,9 @@ pub fn build_perf_defaults(
         ("SHADOW_LIT", "0"),
         ("SHADOW_SKIP", "0"),
         ("SHADOW_RP", "1"),
+        ("ADAPT_LOD", "0"),
         ("LOD_SHADOW_ORIG", "1"),
+        ("LOD_CLASS_SCALE", "1.5"),
         ("GLASS_NEEDS_BACKING", "2"),
         ("DEPTH_BLUR", "1"),
         ("FEEDBACK_RUN", "1000"),
@@ -127,8 +163,6 @@ pub fn build_perf_defaults(
         ("TEX_COLD_REUSE", "1"),
         ("TEX_ASSOC", "1"),
         ("TEX_CSUM_MLP", "1"),
-        ("TEXCS", "1"),
-        ("TEXCS_EARLY", "1"),
         ("FLIP_FIFO_BOUNDARY", "1"),
         ("SHC_PACK", "1"),
         ("PSO_LIB", "1"),
@@ -141,7 +175,9 @@ pub fn build_perf_defaults(
         ("LOD_SKY_ONLY", "2"),
         ("LOD_SKY_START_OFF", "1"),
         ("BLACK_PROBE", "0"),
-        ("PRESENT_TEARING", "1"),
+        ("BLACK_CAP", "0"),
+        ("PRESENT_VSYNC", "0"),
+        ("PRESENT_TEARING", "0"),
         ("LANEPROF", "0"),
         ("LANECONC", "0"),
         ("RSX_RWATCH", "1"),
@@ -314,6 +350,67 @@ pub fn windows_game_program() -> str {
     ".\\inFamousRecomp.exe"
 }
 
+pub fn windows_program_for_cwd(exe_path: str, run_cwd: str) -> str {
+    let en = host_path_normalize(exe_path, true)
+    let cn = host_path_normalize(run_cwd, true)
+    let cw = cn.clone()
+    while cw.len() > 1u64 && cw.byte(cw.len() - 1u64) == 92u8 {
+        if cw.len() == 3u64 && cw.byte(1u64) == 58u8 { break }
+        cw = cw[0u64..(cw.len() - 1u64)].clone()
+    }
+    if cw.len() > 0u64 && cw != "." {
+        let pfx = if cw.byte(cw.len() - 1u64) == 92u8 { cw.clone() } else { "$cw\\" }
+        if en.len() > pfx.len() {
+            let head = en[0u64..pfx.len()].clone()
+            if ascii_lower_str(head) == ascii_lower_str(pfx) {
+                let rel = en[pfx.len()..en.len()].clone()
+                return ".\\$rel"
+            }
+        }
+    }
+    if host_path_is_abs(en) || str_has_byte(en, 92u8) {
+        en
+    } else {
+        ".\\$en"
+    }
+}
+
+pub fn probe_launch_txt_config(root: str, windows: bool) -> Option<infamous_installer.launch.LaunchConfig> needs { std.sys.Fs } {
+    if root.len() == 0u64 { return .None }
+    let lpath = host_path_join(root, "installer/launch.txt", windows)
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(lpath)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(txt) = txt_opt else { return .None }
+    (try infamous_installer.launch.parse_launch_txt(root, txt)).ok()
+}
+
+pub fn resolve_settings_ini_path(self_dir: str, windows: bool) -> str needs { std.sys.Fs } {
+    if windows {
+        let lcfg_opt = probe_launch_txt_config(self_dir, true)
+        if lcfg_opt is .None {
+            lcfg_opt = probe_launch_txt_config(".", true)
+        }
+        if lcfg_opt is .Some(cfg) {
+            let cwd_norm = host_path_normalize(cfg.cwd, true)
+            if (try std.sys.Fs.exists(cwd_norm)).ok() ?? false {
+                return host_path_join(cwd_norm, "settings.ini", true)
+            }
+        }
+        if self_dir.len() > 0u64 {
+            let port_dir = host_path_join(self_dir, "infamous-recomp", true)
+            if (try std.sys.Fs.exists(host_path_join(port_dir, "settings.ini", true))).ok() ?? false {
+                return host_path_join(port_dir, "settings.ini", true)
+            }
+            if (try std.sys.Fs.exists(host_path_join(self_dir, "settings.ini", true))).ok() ?? false {
+                return host_path_join(self_dir, "settings.ini", true)
+            }
+        }
+    }
+    "settings.ini"
+}
+
 priv fn find_proton_or_wine() -> (str, Vec<str>, bool) needs { std.sys.Env, std.sys.Fs } {
     if ps3_core.is_windows() {
         return (windows_game_program(), [], false)
@@ -482,8 +579,41 @@ pub fn launch_hybrid_game(
     let win = ps3_core.is_windows()
     let self_dir = launcher_self_dir()
     let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? (if win { "" } else { "/home/cammie/Documents/coding/inFAMOUSreborn" })
+    let launch_cfg_opt: Option<infamous_installer.launch.LaunchConfig> = .None
+    if win {
+        launch_cfg_opt = probe_launch_txt_config(self_dir, true)
+        if launch_cfg_opt is .None {
+            launch_cfg_opt = probe_launch_txt_config(".", true)
+        }
+    }
     let exe_dir = find_game_exe_dir(repo_dir, self_dir)
     let exe_path = host_path_join(exe_dir, "inFamousRecomp.exe", win)
+    let run_cwd = exe_dir.clone()
+    let launch_txt_env: Vec<(str, str)> = []
+    let launch_txt_args: Vec<str> = []
+    if win {
+        if launch_cfg_opt is .Some(lcfg) {
+            let lexe = host_path_normalize(lcfg.exe, true)
+            if (try std.sys.Fs.exists(lexe)).ok() ?? false {
+                exe_path = lexe.clone()
+                let ep = host_path_parent(exe_path)
+                if ep.len() > 0u64 { exe_dir = ep }
+                let lcwd = host_path_normalize(lcfg.cwd, true)
+                if lcwd.len() > 0u64 && ((try std.sys.Fs.exists(lcwd)).ok() ?? false) {
+                    run_cwd = lcwd
+                }
+                for ei in 0u64..lcfg.env.len() {
+                    launch_txt_env.push((lcfg.env[ei].key.clone(), lcfg.env[ei].value.clone()))
+                }
+                for ai in 0u64..lcfg.args.len() {
+                    let a_norm = host_path_normalize(lcfg.args[ai], true)
+                    if (try std.sys.Fs.exists(a_norm)).ok() ?? false {
+                        launch_txt_args.push(a_norm)
+                    }
+                }
+            }
+        }
+    }
     let has_exe = (try std.sys.Fs.exists(exe_path)).ok() ?? false
     if !has_exe {
         let err_msg = "[inFamous-Blood] error: hybrid runtime executable not found at $exe_path (self_dir=$self_dir)\n"
@@ -492,23 +622,28 @@ pub fn launch_hybrid_game(
         return 1u8
     }
 
-    // Sync settings.ini and blood_modules.ini into exe_dir so the game reads them cleanly
-    let ini_txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-    if ini_txt_opt is .None && self_dir.len() > 0u64 {
-        ini_txt_opt = try { .Some(std.sys.Fs.read_text(host_path_join(self_dir, "settings.ini", win))?) } catch {
+    // Sync settings.ini and blood_modules.ini into run_cwd so the game reads them cleanly
+    // without clobbering an existing infamous-recomp/settings.ini (e.g. DLSS/FSR/resolution).
+    let run_ini_path = host_path_join(run_cwd, "settings.ini", win)
+    let has_run_ini = (try std.sys.Fs.exists(run_ini_path)).ok() ?? false
+    if !has_run_ini {
+        let ini_txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
             std.sys.IoError { .. } => .None,
             std.Malformed { .. } => .None,
         }
-    }
-    if ini_txt_opt is .Some(t) {
-        sync_text_file(host_path_join(exe_dir, "settings.ini", win), t)
+        if ini_txt_opt is .None && self_dir.len() > 0u64 {
+            ini_txt_opt = try { .Some(std.sys.Fs.read_text(host_path_join(self_dir, "settings.ini", win))?) } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+        }
+        if ini_txt_opt is .Some(t) {
+            sync_text_file(run_ini_path, t)
+        }
     }
     let mods_ini = mod_cfg.format_ini()
     sync_text_file("blood_modules.ini", mods_ini)
-    let exe_mods_ini = host_path_join(exe_dir, "blood_modules.ini", win)
+    let exe_mods_ini = host_path_join(run_cwd, "blood_modules.ini", win)
     sync_text_file(exe_mods_ini, mods_ini)
 
     let blood_cnt = mod_cfg.blood_count().to_u32()
@@ -526,7 +661,8 @@ pub fn launch_hybrid_game(
     let use_mangohud = mod_cfg.mangohud
 
     let exit_code: u8 = 0u8
-    let has_native_dll = (try std.sys.Fs.exists(host_path_join(exe_dir, "ps3_blood_bridge.dll", win))).ok() ?? false
+    let has_native_dll = ((try std.sys.Fs.exists(host_path_join(exe_dir, "ps3_blood_bridge.dll", win))).ok() ?? false)
+        || ((try std.sys.Fs.exists(host_path_join(run_cwd, "ps3_blood_bridge.dll", win))).ok() ?? false)
     let overrides: Vec<(str, str)> = []
     overrides.push(("BLOOD_MODULES", env_spec.clone()))
     overrides.push(("BLOOD_MODULES_INI", exe_mods_ini.clone()))
@@ -603,16 +739,31 @@ pub fn launch_hybrid_game(
     let rsx_icache_env = std.sys.Env.var("RSX_ICACHE") ?? "1"
     let spu_tsc_clock_env = std.sys.Env.var("SPU_TSC_CLOCK") ?? "1"
     let ps3_telem_env = std.sys.Env.var("PS3_TELEM") ?? "0"
-    let perf_defaults = build_perf_defaults(
+    let perf_defaults_raw = build_perf_defaults(
         spurs_pcore_wids,
         spurs_hot_wids,
         tex_rwatch_env,
         rsx_icache_env,
         spu_tsc_clock_env,
     )
+    // On Windows with installer/launch.txt, honor launch.txt's proven env defaults first
+    // (preserving SPURS_PCORE_WIDS, RES_SCALE, audio, KBM, etc.) and fill any missing keys.
+    let perf_defaults: Vec<(str, str)> = Vec.with_capacity<(str, str)>(launch_txt_env.len() + perf_defaults_raw.len())
+    for li in 0u64..launch_txt_env.len() {
+        perf_defaults.push(launch_txt_env[li].clone())
+    }
+    for pi in 0u64..perf_defaults_raw.len() {
+        perf_defaults.push(perf_defaults_raw[pi].clone())
+    }
     let child_env = build_child_env(perf_defaults.view_of(), overrides.view_of())
 
-    let cmd_prog = if use_mangohud && !win { "mangohud" } else { runner_prog.clone() }
+    let cmd_prog = if win {
+        windows_program_for_cwd(exe_path, run_cwd)
+    } else if use_mangohud {
+        "mangohud"
+    } else {
+        runner_prog.clone()
+    }
     let cmd_args: Vec<str> = []
     if use_mangohud && !win {
         cmd_args.push(runner_prog.clone())
@@ -621,7 +772,11 @@ pub fn launch_hybrid_game(
         cmd_args.push(runner_args[i].clone())
     }
     if win {
-        if resolve_windows_elf_arg(settings.elf_path, exe_dir, self_dir) is .Some(elf_arg) {
+        if launch_txt_args.len() > 0u64 {
+            for ai in 0u64..launch_txt_args.len() {
+                cmd_args.push(launch_txt_args[ai].clone())
+            }
+        } else if resolve_windows_elf_arg(settings.elf_path, run_cwd, self_dir) is .Some(elf_arg) {
             cmd_args.push(elf_arg)
         }
     }
@@ -630,7 +785,7 @@ pub fn launch_hybrid_game(
     let cmd = std.sys.Command {
         program: cmd_prog.clone(),
         args: cmd_args,
-        cwd: exe_dir.clone(),
+        cwd: run_cwd.clone(),
         env: .Some(child_env),
         stdout: .Inherit,
         stderr: .Inherit,
@@ -646,7 +801,7 @@ pub fn launch_hybrid_game(
     let icache_tag = if !settings.rsx_icache || rsx_icache_env == "0" { "OFF" } else { "ON" }
     let tsc_tag = if !settings.spu_tsc_clock || spu_tsc_clock_env == "0" { "OFF" } else { "ON" }
     write_stdout("[inFamous-Blood] Launching Runtime: $blood_cnt/$total_cnt modules in Pure Blood ($mode_tag)\n")
-    write_stdout("[inFamous-Blood] Runner: $cmd_prog (cwd=$exe_dir) | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
+    write_stdout("[inFamous-Blood] Runner: $cmd_prog (cwd=$run_cwd) | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
     write_stdout("[inFamous-Blood] Perf: SPURS pcore=$spurs_pcore_wids hot=$spurs_hot_wids | RWATCH=$rwatch_tag TEX_RWATCH=$tex_rwatch_tag ICACHE=$icache_tag TSC=$tsc_tag TELEM=$telem_tag\n")
 
     let timed_out = false

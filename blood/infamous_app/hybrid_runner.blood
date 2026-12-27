@@ -714,8 +714,9 @@ pub fn launch_hybrid_game(
         overrides.push(("STEAM_COMPAT_DATA_PATH", pfx_dir.clone()))
         overrides.push(("STEAM_COMPAT_CLIENT_INSTALL_PATH", "$home/.local/share/Steam"))
         overrides.push(("PROTONFIXES_DISABLE", "1"))
-        overrides.push(("SteamAppId", "00220"))
-        overrides.push(("SteamGameId", "00220"))
+        // Use "0" (non-Steam app ID) so Proton never reports Steam AppID 220 (Half-Life 2).
+        overrides.push(("SteamAppId", "0"))
+        overrides.push(("SteamGameId", "0"))
         // DualSense / PlayStation controller reliability under Proton (USB + Bluetooth):
         // - PROTON_PREFER_SDL=1 routes DualSense through Proton's native Linux SDL backend
         //   into Wine XInput + DirectInput, handling BT 0x31 reports, CRC32 & rumble cleanly.

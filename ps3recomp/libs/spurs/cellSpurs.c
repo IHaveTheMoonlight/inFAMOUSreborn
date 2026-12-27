@@ -5752,13 +5752,10 @@ s32 cellSpursEventFlagWait(CellSpursEventFlag* eventFlag, u16* bits,
       if (__builtin_expect(!s_fr_freq, 0)) { LARGE_INTEGER ff; QueryPerformanceFrequency(&ff); s_fr_freq = ff.QuadPart; }
       LARGE_INTEGER fn; QueryPerformanceCounter(&fn);   /* v113 FRAMEREC */
       g_fr_ef_us += (fn.QuadPart - ef_t0.QuadPart) * 1000000 / s_fr_freq; g_fr_ef_n++; }
-    /* Hand back the observed bits; consume the received ones on AUTO clear (Native Blood Module #14). */
+    /* Hand back the observed bits; consume the received ones on AUTO clear. */
     vm_write16(bits_ea, current);
-    u16 received = 0;
-    if (!blood_hybrid_spurs_eflag_received(current, pattern, mode, &received)) {
-        received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
+    u16 received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
                                                        : (u16)(current & pattern);
-    }
     { static int _n = 0; if ((_n < 40 && _n++ < 40))
         fprintf(stderr, "[cellSpurs] EventFlagWait WAKE tid=%lu flagEA=0x%08X "
                 "pattern=0x%04X got=0x%04X (waits=%u)\n",
@@ -5792,10 +5789,7 @@ s32 cellSpursEventFlagTryWait(CellSpursEventFlag* eventFlag, u16* bits,
     /* Lock-free pre-check: avoid mutex lock/unlock when polling an unmet event flag. */
     {
         u16 peek = vm_read16(ea + EF_EVENTS);
-        int ef_ok = 0;
-        if (blood_hybrid_spurs_eflag_match(peek, pattern, mode, &ef_ok)) {
-            if (!ef_ok) return CELL_SPURS_TASK_ERROR_BUSY;
-        } else if (mode == CELL_SPURS_EVENT_FLAG_AND) {
+        if (mode == CELL_SPURS_EVENT_FLAG_AND) {
             if ((peek & pattern) != pattern) return CELL_SPURS_TASK_ERROR_BUSY;
         } else {
             if ((peek & pattern) == 0) return CELL_SPURS_TASK_ERROR_BUSY;
@@ -5806,13 +5800,7 @@ s32 cellSpursEventFlagTryWait(CellSpursEventFlag* eventFlag, u16* bits,
 
     u16 current = vm_read16(ea + EF_EVENTS);
 
-    int ef_matched = 0;
-    if (blood_hybrid_spurs_eflag_match(current, pattern, mode, &ef_matched)) {
-        if (!ef_matched) {
-            ef_unlock(sync);
-            return CELL_SPURS_TASK_ERROR_BUSY;
-        }
-    } else if (mode == CELL_SPURS_EVENT_FLAG_AND) {
+    if (mode == CELL_SPURS_EVENT_FLAG_AND) {
         if ((current & pattern) != pattern) {
             ef_unlock(sync);
             return CELL_SPURS_TASK_ERROR_BUSY;
@@ -5825,11 +5813,8 @@ s32 cellSpursEventFlagTryWait(CellSpursEventFlag* eventFlag, u16* bits,
     }
 
     vm_write16(bits_ea, current);
-    u16 received = 0;
-    if (!blood_hybrid_spurs_eflag_received(current, pattern, mode, &received)) {
-        received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
+    u16 received = (mode == CELL_SPURS_EVENT_FLAG_AND) ? pattern
                                                        : (u16)(current & pattern);
-    }
     if (vm_read8(ea + EF_CLEAR_MODE) == CELL_SPURS_EVENT_FLAG_CLEAR_AUTO) {
         spu_lockline_lock();
         ef_w16(ea + EF_EVENTS, (u16)(ef_r16(ea + EF_EVENTS) & ~received));

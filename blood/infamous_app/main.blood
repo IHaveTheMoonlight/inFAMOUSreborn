@@ -383,9 +383,16 @@ priv fn cmd_play(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
     }
     let rows = build_launcher_rows()
-    let ini_opt: Option<str> = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
+    let ini_path = resolve_settings_ini_path(launcher_self_dir(), ps3_core.is_windows())
+    let ini_opt: Option<str> = try { .Some(std.sys.Fs.read_text(ini_path)?) } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
+    }
+    if ini_opt is .None && ini_path != "settings.ini" {
+        ini_opt = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
     }
     if ini_opt is .Some(t) { load_launcher_ini(mut rows, t) }
     let mod_cfg = load_blood_module_config()

@@ -184,12 +184,30 @@ test "hybrid_runner Wave 30 SPURS and TEX_RWATCH defaults" {
     assert find_env_pair(custom.view_of(), "SPURS_PCORE_WIDS") == "1,6"
     assert find_env_pair(custom.view_of(), "SPURS_HOT_WIDS") == "2,6,9"
     assert find_env_pair(custom.view_of(), "TEX_RWATCH") == "0"
+    assert find_env_pair(defaults.view_of(), "SPURS_PMTIME") == "0"
+    assert find_env_pair(defaults.view_of(), "PS3_SHORT_SLEEP_SPIN") == "0"
+    assert find_env_pair(defaults.view_of(), "SPURS_INST1_NAP") == "0"
+    assert find_env_pair(defaults.view_of(), "PRESENT_TEARING") == "0"
+    assert find_env_pair(defaults.view_of(), "PAD_KBM") == "1"
+    assert find_env_pair(defaults.view_of(), "AUDIO_RATE") == "1"
+    assert find_env_pair(defaults.view_of(), "TEXCS") == ""
 }
 
 test "windows launcher path resolution and child env sanitization" {
     // Windows SystemProcess rejects bare filenames without path separators;
     // ensure we always emit an explicit relative path rebased onto cmd.cwd.
     assert windows_game_program() == ".\\inFamousRecomp.exe"
+    assert windows_program_for_cwd("C:\\Games\\inFamous PC\\infamous-recomp\\build-install\\inFamousRecomp.exe", "C:\\Games\\inFamous PC\\infamous-recomp") == ".\\build-install\\inFamousRecomp.exe"
+    assert windows_program_for_cwd("C:\\Games\\inFamous PC\\infamous-recomp\\build-install\\inFamousRecomp.exe", "C:\\Games\\inFamous PC\\infamous-recomp\\build-install") == ".\\inFamousRecomp.exe"
+
+    // Launcher must preserve user upscaler / custom keys and RES_SCALE=3 when saving settings.ini.
+    let rows_p = build_launcher_rows()
+    let prev = "RES_SCALE=3\nUPSCALER=dlss_quality\nFSR_FG=1\n"
+    load_launcher_ini(mut rows_p, prev)
+    let saved = format_launcher_ini_preserving(rows_p.view_of(), prev)
+    assert saved.contains("RES_SCALE=3")
+    assert saved.contains("UPSCALER=dlss_quality")
+    assert saved.contains("FSR_FG=1")
 
     assert host_path_parent("C:\\Games\\inFAMOUSreborn\\infamous-blood.exe") == "C:\\Games\\inFAMOUSreborn"
     assert host_path_parent("C:\\infamous-blood.exe") == "C:\\"

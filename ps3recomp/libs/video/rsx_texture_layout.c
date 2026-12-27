@@ -75,9 +75,7 @@ static inline u32 rsx_swizzle_offset_i(u32 x, u32 y, u32 log2w, u32 log2h)
 
 u32 rsx_swizzle_offset(u32 x, u32 y, u32 log2w, u32 log2h)
 {
-    u32 off;
-    if (blood_hybrid_rsx_swizzle_offset(x, y, log2w, log2h, &off))
-        return off;
+    /* Inline Morton bit-interleave (avoid per-pixel cross-DLL FFI overhead). */
     return rsx_swizzle_offset_i(x, y, log2w, log2h);
 }
 

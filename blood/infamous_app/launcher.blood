@@ -255,8 +255,8 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
         key: "RES_SCALE",
         label: "Resolution Scale",
         hint: "Internal render scale relative to 1280x720.",
-        vals: ["0.5", "0.75", "1", "1.5", "2"],
-        names: ["50% (360p)", "75% (540p)", "100% (720p)", "150% (1080p)", "200% (1440p)"],
+        vals: ["0.5", "0.75", "1", "1.5", "2", "3"],
+        names: ["50% (360p)", "75% (540p)", "100% (720p)", "150% (1080p)", "200% (1440p)", "300% (4K)"],
         default_idx: 2u64,
         cur_idx: 2u64,
         group: 0u32,
@@ -428,7 +428,7 @@ pub fn load_launcher_ini(mut rows: Vec<LauncherRow>, ini_text: str) {
     }
 }
 
-pub fn format_launcher_ini(rows: [LauncherRow]) -> str {
+pub fn format_launcher_ini_preserving(rows: [LauncherRow], existing_ini: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("; inFamous recomp settings (written by inFamous Pure-Blood Launcher).\n")
     for i in 0u64..rows.len() {
@@ -442,7 +442,37 @@ pub fn format_launcher_ini(rows: [LauncherRow]) -> str {
         b.push_str(rows[i].vals[idx])
         b.push_str("\n")
     }
+    if existing_ini.len() > 0u64 {
+        let lines = existing_ini.lines()
+        for i in 0u64..lines.len() {
+            let line = lines[i].trim()
+            if line.len() == 0u64 || line.starts_with(";") || line.starts_with("#") {
+                continue
+            }
+            let eq_opt = (try line.find("=")).ok()
+            let .Some(eq) = eq_opt else { continue }
+            let k = line[0u64..eq].trim()
+            if k.len() == 0u64 || k == "EXEC_MODE" || k == "MANGOHUD" {
+                continue
+            }
+            let managed = false
+            for r in 0u64..rows.len() {
+                if rows[r].key == k {
+                    managed = true
+                    break
+                }
+            }
+            if !managed {
+                b.push_str(line)
+                b.push_str("\n")
+            }
+        }
+    }
     (try b.to_str()).ok() ?? ""
+}
+
+pub fn format_launcher_ini(rows: [LauncherRow]) -> str {
+    format_launcher_ini_preserving(rows, "")
 }
 
 pub fn rows_to_settings(rows: [LauncherRow], elf_path: str) -> LauncherSettings {
@@ -1957,9 +1987,13 @@ pub fn render_launcher_preview_ppm(elf_path: str, tab_name: str, out_ppm_path: s
 
 // ---- Interactive SDL3 + DualSense Launcher Event Loop ----
 
-priv fn save_all_quiet(rows: [LauncherRow], mut mod_cfg: BloodModuleConfig) needs { std.sys.Fs } {
+priv fn save_all_quiet(settings_path: str, rows: [LauncherRow], mut mod_cfg: BloodModuleConfig) needs { std.sys.Fs } {
     sync_rows_to_mod_cfg(rows, mut mod_cfg)
-    let _ = save_file_text("settings.ini", format_launcher_ini(rows))
+    let prev_txt: str = try { std.sys.Fs.read_text(settings_path)? } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let _ = save_file_text(settings_path, format_launcher_ini_preserving(rows, prev_txt))
     let _ = save_file_text("blood_modules.ini", mod_cfg.format_ini())
 }
 
@@ -2027,13 +2061,20 @@ priv fn resolve_launcher_elf(elf_path: str, self_dir: str) -> (str, bool) needs 
 pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Sdl3 } {
     let win_os = ps3_core.is_windows()
     let self_dir = launcher_self_dir()
+    let settings_path = resolve_settings_ini_path(self_dir, win_os)
     let (resolved_elf, elf_found) = resolve_launcher_elf(elf_path, self_dir)
     let rows = build_launcher_rows()
     let mod_cfg = BloodModuleConfig.defaults()
 
-    let ini_opt: Option<str> = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
+    let ini_opt: Option<str> = try { .Some(std.sys.Fs.read_text(settings_path)?) } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
+    }
+    if ini_opt is .None && settings_path != "settings.ini" {
+        ini_opt = try { .Some(std.sys.Fs.read_text("settings.ini")?) } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
     }
     if ini_opt is .None && self_dir.len() > 0u64 {
         ini_opt = try { .Some(std.sys.Fs.read_text(host_path_join(self_dir, "settings.ini", win_os))?) } catch {
@@ -2163,7 +2204,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                         ui.stage_row = 0i32
                     } else {
                         apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
-                        save_all_quiet(rows.view_of(), mut mod_cfg)
+                        save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                     }
                 } else if sc == SDL_SCANCODE_LEFT {
                     if ui.focus_stage {
@@ -2171,13 +2212,13 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                             ui.focus_stage = false
                         } else {
                             apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, -1i32)
-                            save_all_quiet(rows.view_of(), mut mod_cfg)
+                            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                         }
                     }
                 } else if sc == SDL_SCANCODE_SPACE {
                     if ui.focus_stage {
                         apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
-                        save_all_quiet(rows.view_of(), mut mod_cfg)
+                        save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                     }
                 } else if sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER {
                     if !ui.focus_stage && (ui.rail_idx == 0i32 || ui.tab == TAB_OVERVIEW) {
@@ -2192,7 +2233,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                         else { act_id = HIT_DEFAULTS }
                     } else {
                         apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
-                        save_all_quiet(rows.view_of(), mut mod_cfg)
+                        save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                     }
                 }
             } else if ev_type == SDL_EVENT_GAMEPAD_ADDED {
@@ -2245,7 +2286,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                         if ui.tab == TAB_OVERVIEW { ui.focus_stage = false }
                         else {
                             apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, -1i32)
-                            save_all_quiet(rows.view_of(), mut mod_cfg)
+                            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                         }
                     }
                 } else if btn == SDL_GAMEPAD_BTN_DPAD_RIGHT {
@@ -2254,7 +2295,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                         ui.stage_row = 0i32
                     } else {
                         apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
-                        save_all_quiet(rows.view_of(), mut mod_cfg)
+                        save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                     }
                 } else if btn == SDL_GAMEPAD_BTN_NORTH {
                     act_id = HIT_CYCLE_FPS
@@ -2270,7 +2311,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                         ui.stage_row = 0i32
                     } else {
                         apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
-                        save_all_quiet(rows.view_of(), mut mod_cfg)
+                        save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                     }
                 }
             } else if ev_type == SDL_EVENT_GAMEPAD_AXIS_MOTION {
@@ -2306,7 +2347,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                             if ui.tab == TAB_OVERVIEW { ui.focus_stage = false }
                             else {
                                 apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, -1i32)
-                                save_all_quiet(rows.view_of(), mut mod_cfg)
+                                save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                             }
                         }
                     } else if val_i32 > 18000i32 && pad_axis_x != 1i32 {
@@ -2316,7 +2357,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                             ui.stage_row = 0i32
                         } else {
                             apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
-                            save_all_quiet(rows.view_of(), mut mod_cfg)
+                            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
                         }
                     } else if val_i32 > -10000i32 && val_i32 < 10000i32 {
                         pad_axis_x = 0i32
@@ -2327,7 +2368,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
 
         // Dispatch discrete UI actions
         if act_id == HIT_PLAY {
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
         } else if act_id == HIT_TAB {
             ui.tab = std.num.clamp(act_a0, 0i32, TAB_COUNT - 1i32)
@@ -2336,37 +2377,37 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
             ui.focus_stage = false
         } else if act_id == HIT_CYCLE_FPS {
             let nf = cycle_fps_cap_row(mut rows)
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             ui.status_toast = if nf == 0u32 { "FPS Limit: Unlimited" } else { "FPS Limit: $nf FPS" }
         } else if act_id == HIT_SAVE {
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             ui.status_toast = "Saved settings.ini & blood_modules.ini"
         } else if act_id == HIT_DEFAULTS {
             for r in 0u64..rows.len() { rows[r].cur_idx = rows[r].default_idx }
             mod_cfg.restore_defaults()
             sync_mod_cfg_to_rows(mod_cfg, mut rows)
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             ui.status_toast = "Restored defaults (18/18 Pure Blood)"
         } else if act_id == HIT_ALL_BLOOD {
             for i in 0u64..mod_cfg.modules.len() {
                 mod_cfg.modules[i].backend = .Blood
             }
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             ui.status_toast = "All 18/18 subsystems set to Pure Blood"
         } else if act_id == HIT_SET_KEY_IDX {
             set_row_idx(mut rows, act_a0, act_a1)
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
         } else if act_id == HIT_TOGGLE_KEY {
             step_row(mut rows, act_a0, 1i32)
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
         } else if act_id == HIT_STEP_KEY {
             step_row(mut rows, act_a0, act_a1)
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
         } else if act_id == HIT_MOD_TOGGLE {
             let idx = act_a0.to_u64()
             if idx < mod_cfg.modules.len() {
                 mod_cfg.modules[idx].backend = if mod_cfg.modules[idx].backend is .Blood { .Legacy } else { .Blood }
-                save_all_quiet(rows.view_of(), mut mod_cfg)
+                save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             }
         }
 
@@ -2381,7 +2422,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
 
         frames = frames + 1u64
         if auto_play_frames > 0u64 && frames >= auto_play_frames {
-            save_all_quiet(rows.view_of(), mut mod_cfg)
+            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
         }
     }

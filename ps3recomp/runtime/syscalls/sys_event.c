@@ -1258,12 +1258,9 @@ int64_t sys_event_flag_destroy(ppu_context* ctx)
     return CELL_OK;
 }
 
-/* Check if wait condition is met (routed through Native Blood DLL v4 Module #15) */
+/* Check if wait condition is met (inline bitwise check; avoids per-poll cross-DLL FFI) */
 static inline int flag_check(uint64_t pattern, uint64_t bitpat, uint32_t mode)
 {
-    int blood_res = 0;
-    if (EVT_UNLIKELY(blood_hybrid_lv2_eflag_match(pattern, bitpat, mode, &blood_res)))
-        return blood_res;
     if (mode & SYS_EVENT_FLAG_WAIT_AND) {
         return (pattern & bitpat) == bitpat;
     } else {

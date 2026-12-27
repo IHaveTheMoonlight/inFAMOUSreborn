@@ -179,11 +179,15 @@ pub fn LaunchConfig.settings_path(cfg: LaunchConfig) -> str {
     infamous_installer.util.join_slash(cfg.cwd, "settings.ini")
 }
 
-pub fn LaunchConfig.start_game(cfg: LaunchConfig) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+pub fn LaunchConfig.start_game(cfg: LaunchConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
     if !infamous_installer.util.is_file(cfg.exe) {
         fail infamous_installer.util.err("${cfg.exe} is missing. Run setup again to rebuild the game.")
     }
-    let _ = infamous_installer.util.run_cmd(cfg.exe, cfg.args, cfg.cwd)?
+    let env_ov: Vec<(str, str)> = []
+    for i in 0u64..cfg.env.len() {
+        env_ov.push((cfg.env[i].key.clone(), cfg.env[i].value.clone()))
+    }
+    let _ = infamous_installer.util.run_cmd_env(cfg.exe, cfg.args, cfg.cwd, .None, env_ov, true, .None)?
 }
 
 // ============================================================================

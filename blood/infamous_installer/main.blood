@@ -8,7 +8,7 @@ namespace infamous_installer
 
 priv fn setup_usage() -> str {
     """
-inFamous Setup 1.2 (Pure Blood Self-Extracting Installer)
+inFamous Setup 1.2.1 (Pure Blood Self-Extracting Installer)
 
 USAGE
   inFamous Setup [options]
@@ -18,6 +18,12 @@ USAGE
     --iso FILE               path to your BCES00220 .iso disc image
     --dkey FILE              disc key (.dkey) for an encrypted .iso
     --rpcs3 PATH             path to rpcs3 for EBOOT.BIN decryption
+    --python PATH            path to Python 3.10+ executable
+    --jobs N                 parallel lifter worker processes
+    --build-jobs N           parallel C/C++ compile jobs
+    --no-build               stop after generating and patching sources
+    --regen                  regenerate game sources from scratch
+    --force                  bypass hash/title checks
     --list | --list-payload  show embedded payload file count and size
     --version                show version
     -h | --help              show this help text
@@ -30,6 +36,12 @@ priv fn run_embedded_setup(self_exe: str, pl: infamous_installer.payload.Payload
     let iso_opt: Option<str> = .None
     let dkey_opt: Option<str> = .None
     let rpcs3_opt: Option<str> = .None
+    let py_opt: Option<str> = .None
+    let jobs_opt: Option<str> = .None
+    let bjobs_opt: Option<str> = .None
+    let no_build = false
+    let regen = false
+    let force = false
     let extract_only = false
     let list_only = false
     let i: u64 = 0u64
@@ -39,13 +51,22 @@ priv fn run_embedded_setup(self_exe: str, pl: infamous_installer.payload.Payload
             infamous_installer.util.println_str(setup_usage())
             return 0u8
         } else if a == "--version" {
-            infamous_installer.util.println_str("inFamous Setup 1.2 (Pure Blood)")
+            infamous_installer.util.println_str("inFamous Setup 1.2.1 (Pure Blood)")
             return 0u8
         } else if a == "--list" || a == "--list-payload" {
             list_only = true
             i += 1u64
         } else if a == "--extract-only" {
             extract_only = true
+            i += 1u64
+        } else if a == "--no-build" {
+            no_build = true
+            i += 1u64
+        } else if a == "--regen" {
+            regen = true
+            i += 1u64
+        } else if a == "--force" {
+            force = true
             i += 1u64
         } else if (a == "--out" || a == "--dest") && i + 1u64 < args.len() {
             dest_opt = .Some(args[i + 1u64].clone())
@@ -62,6 +83,15 @@ priv fn run_embedded_setup(self_exe: str, pl: infamous_installer.payload.Payload
         } else if a == "--rpcs3" && i + 1u64 < args.len() {
             rpcs3_opt = .Some(args[i + 1u64].clone())
             i += 2u64
+        } else if a == "--python" && i + 1u64 < args.len() {
+            py_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--jobs" && i + 1u64 < args.len() {
+            jobs_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--build-jobs" && i + 1u64 < args.len() {
+            bjobs_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
         } else {
             i += 1u64
         }
@@ -69,13 +99,13 @@ priv fn run_embedded_setup(self_exe: str, pl: infamous_installer.payload.Payload
 
     if list_only {
         infamous_installer.util.println_str(
-            "inFamous Setup 1.2 (Pure Blood): ${pl.count} embedded files (${infamous_installer.util.human_bytes(pl.len)})"
+            "inFamous Setup 1.2.1 (Pure Blood): ${pl.count} embedded files (${infamous_installer.util.human_bytes(pl.len)})"
         )
         return 0u8
     }
 
     let dest = dest_opt ?? infamous_installer.setup.default_location(GAME_TITLE)
-    infamous_installer.util.heading("Extracting inFamous PC (Pure Blood Setup 1.2)")
+    infamous_installer.util.heading("Extracting inFamous PC (Pure Blood Setup 1.2.1)")
     infamous_installer.util.info("Destination: $dest")
     infamous_installer.util.info("Payload: ${pl.count} files (${infamous_installer.util.human_bytes(pl.len)})")
 
@@ -121,6 +151,21 @@ priv fn run_embedded_setup(self_exe: str, pl: infamous_installer.payload.Payload
             inst_args.push("--rpcs3")
             inst_args.push(rp)
         }
+        if py_opt is .Some(pp) {
+            inst_args.push("--python")
+            inst_args.push(pp)
+        }
+        if jobs_opt is .Some(jv) {
+            inst_args.push("--jobs")
+            inst_args.push(jv)
+        }
+        if bjobs_opt is .Some(bv) {
+            inst_args.push("--build-jobs")
+            inst_args.push(bv)
+        }
+        if no_build { inst_args.push("--no-build") }
+        if regen { inst_args.push("--regen") }
+        if force { inst_args.push("--force") }
         try {
             let msg = infamous_installer.cli.run_cli(inst_args)?
             infamous_installer.util.info(msg)
@@ -152,7 +197,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
     }
 
     if args.len() == 1u64 && args[0] == "--version" {
-        infamous_installer.util.println_str("infamous-installer 1.2 (Pure Blood)")
+        infamous_installer.util.println_str("infamous-installer 1.2.1 (Pure Blood)")
         return 0u8
     }
 

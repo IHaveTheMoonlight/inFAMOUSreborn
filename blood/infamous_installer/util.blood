@@ -460,6 +460,15 @@ pub fn rel_slash(root: str, p: str) -> Option<str> {
         return .Some("")
     }
     let pref = "$rn/"
+    if ps3_core.is_windows() {
+        let qn_own = qn.clone()
+        let pl_own = lower_ascii(pref)
+        if lower_ascii(qn_own).starts_with(pl_own) {
+            let tail: view str = qn[pref.len()..]
+            return .Some(tail.to_owned())
+        }
+        return .None
+    }
     if qn.starts_with(pref) {
         let tail: view str = qn[pref.len()..]
         .Some(tail.to_owned())
@@ -788,23 +797,245 @@ pub fn find_in_path_var(name: str, path_var: str) -> Option<str> needs { std.sys
     .None
 }
 
+pub fn env_var_ci(name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var(name) is .Some(v) {
+        return .Some(v)
+    }
+    if !ps3_core.is_windows() {
+        return .None
+    }
+    let want = lower_ascii(name)
+    let vars = std.sys.Env.vars_bytes()
+    for i in 0u64..vars.len() {
+        let k = (try vars[i].key.view_of().to_str()).ok() ?? ""
+        if lower_ascii(k) == want {
+            return .Some((try vars[i].value.view_of().to_str()).ok() ?? "")
+        }
+    }
+    .None
+}
+
+pub fn env_list_get(env_list: [(str, str)], name: str) -> Option<str> {
+    let win = ps3_core.is_windows()
+    let want = if win { lower_ascii(name) } else { name.clone() }
+    let i = env_list.len()
+    while i > 0 {
+        i -= 1
+        let k = env_list[i].0
+        let kn = if win { lower_ascii(k) } else { k.clone() }
+        if kn == want {
+            return .Some(env_list[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn env_entry_ok(k: str, v: str) -> bool {
+    if k.len() == 0 {
+        return false
+    }
+    if k.contains("=") {
+        return false
+    }
+    for i in 0u64..k.len() {
+        if k.byte(i) == 0u8 { return false }
+    }
+    for i in 0u64..v.len() {
+        if v.byte(i) == 0u8 { return false }
+    }
+    true
+}
+
+pub fn merge_env(base_env: [(str, str)], overrides: [(str, str)]) -> Vec<str> {
+    let win = ps3_core.is_windows()
+    let ov_keys = Set.new<str>()
+    for j in 0u64..overrides.len() {
+        if env_entry_ok(overrides[j].0, overrides[j].1) {
+            let kn = if win { lower_ascii(overrides[j].0) } else { overrides[j].0.clone() }
+            let _ = ov_keys.insert(kn)
+        }
+    }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for i in 0u64..base_env.len() {
+        let k = base_env[i].0
+        let v = base_env[i].1
+        if !env_entry_ok(k, v) { continue }
+        let kn = if win { lower_ascii(k) } else { k.clone() }
+        if !ov_keys.contains(kn) && !seen.contains(kn) {
+            let _ = seen.insert(kn)
+            out.push("$k=$v")
+        }
+    }
+    for j in 0u64..overrides.len() {
+        let k = overrides[j].0
+        let v = overrides[j].1
+        if !env_entry_ok(k, v) { continue }
+        out.push("$k=$v")
+    }
+    out
+}
+
+pub fn current_env_pairs() -> Vec<(str, str)> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars_bytes()
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(vars.len())
+    for i in 0u64..vars.len() {
+        let k = (try vars[i].key.view_of().to_str()).ok() ?? ""
+        if k.len() == 0 { continue }
+        let v = (try vars[i].value.view_of().to_str()).ok() ?? ""
+        out.push((k, v))
+    }
+    out
+}
+
 pub fn find_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(pv) = std.sys.Env.var("PATH") else { return .None }
+    let .Some(pv) = env_var_ci("PATH") else { return .None }
     find_in_path_var(name, pv)
 }
 
-pub fn capture_cmd(program: str, args: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
-    for i in 0u64..args.len() {
-        std.sys.arg(mut cmd, args[i])
-    }
-    if cwd.len() > 0 {
-        std.sys.in_dir(mut cmd, cwd)
+pub fn capture_cmd_raw(program: str, args: Vec<str>, cwd: str, raw_win_args: Option<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: if cwd.len() > 0 { cwd.clone() } else { "." },
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+        raw_win_args: raw_win_args.clone(),
     }
     let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
     match out.status {
         .Code { code } if code == 0 => .Some(out.stdout),
         _ => .None,
+    }
+}
+
+pub fn capture_cmd(program: str, args: Vec<str>, cwd: str) -> Option<str> needs { std.sys.Process } {
+    capture_cmd_raw(program, args, cwd, .None)
+}
+
+pub fn run_cmd_env(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    base_env: Option<Vec<(str, str)>>,
+    env_overrides: Vec<(str, str)>,
+    inherit_stdio: bool,
+    raw_win_args: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Process } fails { InstallError } {
+    let shown = show_cmd(program, args)
+    let env_opt: Option<Vec<str>> = match base_env {
+        .Some(be) => .Some(merge_env(be.view_of(), env_overrides.view_of())),
+        .None => if env_overrides.len() > 0 {
+            let cur = current_env_pairs()
+            .Some(merge_env(cur.view_of(), env_overrides.view_of()))
+        } else {
+            .None
+        },
+    }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: if cwd.len() > 0 { cwd.clone() } else { "." },
+        env: env_opt,
+        stdout: if inherit_stdio { .Inherit } else { .Capture },
+        stderr: if inherit_stdio { .Inherit } else { .Capture },
+        timeout_ns: 0u64,
+        raw_win_args: raw_win_args.clone(),
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail err("could not start: $shown (${io_err_msg(e)})")
+    }
+    match out.status {
+        .Code { code } if code == 0 => out.stdout,
+        .Code { code } => {
+            if !inherit_stdio && out.stderr.len() > 0 {
+                fail err("command failed ($code): $shown\n${out.stderr.trim()}")
+            }
+            fail err("command failed ($code): $shown")
+        }
+        .Signal { number } => fail err("command killed by signal $number: $shown"),
+        .Unknown => fail err("command failed: $shown"),
+    }
+}
+
+pub fn run_cmd_logged(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    base_env: Option<Vec<(str, str)>>,
+    env_overrides: Vec<(str, str)>,
+    log_path: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { InstallError } {
+    let shown = show_cmd(program, args)
+    let env_opt: Option<Vec<str>> = match base_env {
+        .Some(be) => .Some(merge_env(be.view_of(), env_overrides.view_of())),
+        .None => if env_overrides.len() > 0 {
+            let cur = current_env_pairs()
+            .Some(merge_env(cur.view_of(), env_overrides.view_of()))
+        } else {
+            .None
+        },
+    }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: if cwd.len() > 0 { cwd.clone() } else { "." },
+        env: env_opt,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail err("could not start: $shown (${io_err_msg(e)})")
+    }
+    let log_buf = std.bytes.Bytes.with_capacity(shown.len() + out.stdout.len() + out.stderr.len() + 32)
+    log_buf.push_str("$ $shown\n")
+    if out.stdout.len() > 0 {
+        log_buf.push_str(out.stdout)
+        if !out.stdout.ends_with("\n") { log_buf.push_byte('\n') }
+    }
+    if out.stderr.len() > 0 {
+        log_buf.push_str(out.stderr)
+        if !out.stderr.ends_with("\n") { log_buf.push_byte('\n') }
+    }
+    let log_txt = log_buf.into_str_lossy()
+    if log_path.len() > 0 {
+        let _ = try write_text(log_path, log_txt)
+    }
+    match out.status {
+        .Code { code } if code == 0 => out.stdout,
+        .Code { code } => {
+            let lines = std.text.lines(log_txt)
+            let err_lines: Vec<str> = []
+            for i in 0u64..lines.len() {
+                let l = trim_trailing_cr(lines[i])
+                if l.contains("error:") || l.starts_with("FAILED:") || l.contains("LNK1") || l.contains("fatal error") {
+                    err_lines.push(l.clone())
+                }
+            }
+            let summary = if err_lines.len() > 0 {
+                let lim = if err_lines.len() > 20 { 20 } else { err_lines.len() }
+                let head: Vec<str> = []
+                for j in 0u64..lim { head.push(err_lines[j].clone()) }
+                join_strs(head, "\n    ")
+            } else {
+                let start = if lines.len() > 20 { lines.len() - 20 } else { 0 }
+                let tail: Vec<str> = []
+                for j in start..lines.len() { tail.push(trim_trailing_cr(lines[j]).clone()) }
+                join_strs(tail, "\n    ")
+            }
+            let lnk_hint = if summary.contains("LNK1104") {
+                "\n    LNK1104 usually means the game is still running -- close it and run the installer again."
+            } else {
+                ""
+            }
+            fail err("build failed (exit $code); full log: $log_path\n    $summary$lnk_hint")
+        }
+        .Signal { number } => fail err("build killed by signal $number; full log: $log_path"),
+        .Unknown => fail err("build failed; full log: $log_path"),
     }
 }
 

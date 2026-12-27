@@ -196,6 +196,348 @@ pub fn blood_target_for_linux() -> str {
     "x86_64-unknown-linux-gnu"
 }
 
+// ============================================================================
+// Python 3.10+ discovery & private venv management (for the recompiler pipeline)
+// ============================================================================
+
+pub struct PyInterp {
+    pub prog: Vec<str>
+}
+
+pub fn PyInterp.display(py: PyInterp) -> str {
+    infamous_installer.util.join_strs(py.prog, " ")
+}
+
+pub fn python_version(py: PyInterp) -> Option<(u32, u32)> needs { std.sys.Process } {
+    if py.prog.len() == 0 {
+        return .None
+    }
+    let args: Vec<str> = []
+    for i in 1u64..py.prog.len() {
+        args.push(py.prog[i].clone())
+    }
+    args.push("-c")
+    args.push("import sys;print('%d.%d'%sys.version_info[:2])")
+    let .Some(out) = infamous_installer.util.capture_cmd(py.prog[0], args, "") else {
+        return .None
+    }
+    let trimmed = out.trim()
+    let parts = std.text.split(trimmed, ".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let maj = (infamous_installer.util.parse_u64_radix(parts[0], 10u8) catch { _ => return .None }).to_u32()
+    let min = (infamous_installer.util.parse_u64_radix(parts[1], 10u8) catch { _ => return .None }).to_u32()
+    .Some((maj, min))
+}
+
+priv fn py_dir_version(name: str) -> Option<u32> {
+    let low = infamous_installer.util.lower_ascii(name)
+    if !low.starts_with("python3") {
+        return .None
+    }
+    let rest: str = low[7..]
+    let digits = std.bytes.Bytes.new()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b >= '0' && b <= '9' {
+            digits.push_byte(b)
+        } else {
+            break
+        }
+    }
+    if digits.len() == 0 {
+        return .None
+    }
+    let ds = digits.into_str_lossy()
+    let v = infamous_installer.util.parse_u64_radix(ds, 10u8) catch { _ => return .None }
+    .Some(v.to_u32())
+}
+
+pub fn python_install_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if !ps3_core.is_windows() {
+        return []
+    }
+    let roots: Vec<str> = []
+    if infamous_installer.util.env_var_ci("LOCALAPPDATA") is .Some(la) {
+        roots.push(infamous_installer.util.join_slash(la, "Programs/Python"))
+    }
+    if infamous_installer.util.env_var_ci("ProgramFiles") is .Some(pf) {
+        roots.push(pf)
+    }
+    if infamous_installer.util.env_var_ci("ProgramW6432") is .Some(pf64) {
+        roots.push(pf64)
+    }
+    if infamous_installer.util.env_var_ci("ProgramFiles(x86)") is .Some(pf86) {
+        roots.push(pf86)
+    }
+    roots.push("C:\\")
+
+    let found: Vec<(u32, str)> = []
+    for ri in 0u64..roots.len() {
+        let entries = std.sys.Fs.list(roots[ri]) catch { _ => continue }
+        for ei in 0u64..entries.len() {
+            if !(entries[ei].kind is .Dir) {
+                continue
+            }
+            if py_dir_version(entries[ei].name) is .Some(ver) {
+                let exe = infamous_installer.util.join_slash(
+                    infamous_installer.util.join_slash(roots[ri], entries[ei].name),
+                    "python.exe",
+                )
+                if infamous_installer.util.is_file(exe) {
+                    found.push((ver, exe))
+                }
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        if a.0 > b.0 { .Less }
+        else if a.0 < b.0 { .Greater }
+        else { .Equal }
+    }
+    let out: Vec<str> = Vec.with_capacity(found.len())
+    for i in 0u64..found.len() {
+        out.push(found[i].1.clone())
+    }
+    out
+}
+
+pub fn find_python_min(
+    explicit: Option<str>,
+    min_major: u32,
+    min_minor: u32,
+) -> (PyInterp, (u32, u32)) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let cands: Vec<Vec<str>> = []
+    if explicit is .Some(p) {
+        cands.push([p.clone()])
+    } else {
+        if ps3_core.is_windows() {
+            cands.push(["py", "-3.12"])
+            cands.push(["py", "-3.13"])
+            cands.push(["py", "-3.11"])
+            cands.push(["py", "-3.10"])
+            cands.push(["py", "-3"])
+        }
+        cands.push(["python3"])
+        cands.push(["python"])
+        let dirs = python_install_dirs()
+        for i in 0u64..dirs.len() {
+            cands.push([dirs[i].clone()])
+        }
+    }
+    let seen_old: Option<(u32, u32)> = .None
+    for i in 0u64..cands.len() {
+        let py = PyInterp { prog: cands[i].clone() }
+        if python_version(py) is .Some(v) {
+            let ok = v.0 > min_major || (v.0 == min_major && v.1 >= min_minor)
+            if ok {
+                return (py, v)
+            }
+            seen_old = .Some(v)
+        }
+    }
+    if explicit is .Some(p) {
+        fail infamous_installer.util.err("$p is not a working Python $min_major.$min_minor+")
+    }
+    if seen_old is .Some(v) {
+        fail infamous_installer.util.err(
+            "found Python ${v.0}.${v.1}, but $min_major.$min_minor or newer is needed. Install it from https://www.python.org/downloads/ (tick \"Add python.exe to PATH\"), or pass --python <path>."
+        )
+    }
+    fail infamous_installer.util.err(
+        "Python $min_major.$min_minor+ was not found. Install it from https://www.python.org/downloads/ (tick \"Add python.exe to PATH\"), or pass --python <path>."
+    )
+}
+
+pub fn prepare_venv(
+    base: PyInterp,
+    dir: str,
+    requirements: Vec<str>,
+    packages: Vec<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
+    let vpy = infamous_installer.util.join_slash(
+        dir,
+        if ps3_core.is_windows() { "Scripts/python.exe" } else { "bin/python" },
+    )
+    if !infamous_installer.util.is_file(vpy) {
+        infamous_installer.util.info("Creating a private Python environment in $dir")
+        let vargs: Vec<str> = []
+        for i in 1u64..base.prog.len() {
+            vargs.push(base.prog[i].clone())
+        }
+        vargs.push("-m")
+        vargs.push("venv")
+        vargs.push(dir.clone())
+        let _ = infamous_installer.util.run_cmd_env(base.prog[0], vargs, "", .None, [], true, .None)?
+    }
+    let key_buf = std.bytes.Bytes.new()
+    for i in 0u64..requirements.len() {
+        let content = std.sys.Fs.read_text(requirements[i]) catch { _ => "" }
+        key_buf.push_str(content)
+    }
+    key_buf.push_str(infamous_installer.util.join_strs(packages, " "))
+    let key = infamous_installer.hash.sha256_hex(key_buf.view_of())
+    let stamp = infamous_installer.util.join_slash(dir, ".installer-deps")
+    let cur_stamp = std.sys.Fs.read_text(stamp) catch { _ => "" }
+    if cur_stamp.trim() == key {
+        return vpy
+    }
+    if requirements.len() == 0 && packages.len() == 0 {
+        infamous_installer.util.write_text(stamp, key)?
+        return vpy
+    }
+    infamous_installer.util.info("Installing Python packages (needs internet the first time) ...")
+    let pargs: Vec<str> = ["-m", "pip", "install", "--disable-pip-version-check"]
+    for i in 0u64..requirements.len() {
+        pargs.push("-r")
+        pargs.push(requirements[i].clone())
+    }
+    for i in 0u64..packages.len() {
+        pargs.push(packages[i].clone())
+    }
+    let _ = infamous_installer.util.run_cmd_env(vpy.clone(), pargs, "", .None, [], true, .None)?
+    infamous_installer.util.write_text(stamp, key)?
+    vpy
+}
+
+// ============================================================================
+// Native C/C++ Build Environment (VS Build Tools + clang-cl + CMake + Ninja)
+// ============================================================================
+
+pub struct BuildEnv {
+    pub env: Vec<(str, str)>
+    pub cmake: str
+    pub ninja: str
+    pub cc: str
+    pub cxx: str
+    pub vs_path: Option<str>
+}
+
+priv fn vs_installation() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !ps3_core.is_windows() {
+        return .None
+    }
+    let pf = infamous_installer.util.env_var_ci("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+    let vswhere = infamous_installer.util.join_slash(pf, "Microsoft Visual Studio/Installer/vswhere.exe")
+    if !infamous_installer.util.is_file(vswhere) {
+        return .None
+    }
+    let probes: Vec<Option<str>> = [
+        .Some("Microsoft.VisualStudio.Component.VC.Llvm.Clang"),
+        .None,
+    ]
+    for pi in 0u64..probes.len() {
+        let args: Vec<str> = [
+            "-latest",
+            "-products", "*",
+            "-property", "installationPath",
+            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        ]
+        if probes[pi] is .Some(extra) {
+            args.push(extra.clone())
+        }
+        if infamous_installer.util.capture_cmd(vswhere.clone(), args, "") is .Some(out) {
+            let lines = std.text.lines(out)
+            for li in 0u64..lines.len() {
+                let t = infamous_installer.util.trim_trailing_cr(lines[li]).trim()
+                if t.len() > 0 {
+                    return .Some(t.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vs_dev_env(vs_path: str) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let bat = infamous_installer.util.join_slash(vs_path, "Common7/Tools/VsDevCmd.bat")
+    if !infamous_installer.util.is_file(bat) {
+        fail infamous_installer.util.err("$bat is missing")
+    }
+    let raw_args = "/s /c \"\"$bat\" -arch=x64 -host_arch=x64 >nul 2>&1 && set\""
+    let .Some(out) = infamous_installer.util.capture_cmd_raw("cmd", [], "", .Some(raw_args)) else {
+        fail infamous_installer.util.err("could not run $bat")
+    }
+    let env: Vec<(str, str)> = []
+    let lines = std.text.lines(out)
+    for i in 0u64..lines.len() {
+        let l = infamous_installer.util.trim_trailing_cr(lines[i])
+        if l.len() == 0 { continue }
+        let pair = std.text.split_once(l, "=") catch { _ => continue }
+        if pair.before.len() == 0 { continue }
+        env.push((pair.before.clone(), pair.after.clone()))
+    }
+    if infamous_installer.util.env_list_get(env.view_of(), "PATH") is .None {
+        fail infamous_installer.util.err("VsDevCmd.bat produced no environment")
+    }
+    env
+}
+
+priv fn find_tool_in_env(name: str, env_list: [(str, str)], fallback: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if infamous_installer.util.env_list_get(env_list, "PATH") is .Some(pv) {
+        if infamous_installer.util.find_in_path_var(name, pv) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    if infamous_installer.util.find_in_path(name) is .Some(found) {
+        return .Some(found)
+    }
+    if fallback.len() > 0 && infamous_installer.util.is_file(fallback) {
+        return .Some(fallback.clone())
+    }
+    .None
+}
+
+pub fn detect_build_env() -> BuildEnv needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    if ps3_core.is_windows() {
+        let vs_opt = vs_installation()
+        let env: Vec<(str, str)> = []
+        let cc_fb = ""
+        let cmake_fb = ""
+        let ninja_fb = ""
+        if vs_opt is .Some(vs) {
+            env = vs_dev_env(vs)?
+            let ide = infamous_installer.util.join_slash(vs, "Common7/IDE/CommonExtensions/Microsoft/CMake")
+            cc_fb = infamous_installer.util.join_slash(vs, "VC/Tools/Llvm/x64/bin/clang-cl.exe")
+            cmake_fb = infamous_installer.util.join_slash(ide, "CMake/bin/cmake.exe")
+            ninja_fb = infamous_installer.util.join_slash(ide, "Ninja/ninja.exe")
+        } else {
+            env = infamous_installer.util.current_env_pairs()
+        }
+        let .Some(cc) = find_tool_in_env("clang-cl", env.view_of(), cc_fb) else {
+            if vs_opt is .None {
+                fail infamous_installer.util.err(
+                    "Visual Studio 2022 (or Build Tools) with \"Desktop development with C++\" and \"C++ Clang Compiler for Windows\" was not found (and clang-cl is not on PATH).\n    Install Build Tools from https://visualstudio.microsoft.com/downloads/"
+                )
+            }
+            fail infamous_installer.util.err(
+                "clang-cl was not found. In the Visual Studio Installer, modify your installation and add \"C++ Clang Compiler for Windows\" (Individual components)."
+            )
+        }
+        let .Some(cmake) = find_tool_in_env("cmake", env.view_of(), cmake_fb) else {
+            fail infamous_installer.util.err("CMake was not found (add \"C++ CMake tools for Windows\" in the Visual Studio Installer, or install CMake on PATH)")
+        }
+        let .Some(ninja) = find_tool_in_env("ninja", env.view_of(), ninja_fb) else {
+            fail infamous_installer.util.err("Ninja was not found (add \"C++ CMake tools for Windows\" in the Visual Studio Installer, or install Ninja on PATH)")
+        }
+        return BuildEnv { env, cmake, ninja, cxx: cc.clone(), cc, vs_path: vs_opt }
+    }
+    let .Some(cmake) = infamous_installer.util.find_in_path("cmake") else {
+        fail infamous_installer.util.err("cmake was not found on PATH")
+    }
+    let .Some(ninja) = infamous_installer.util.find_in_path("ninja") else {
+        fail infamous_installer.util.err("ninja was not found on PATH")
+    }
+    let .Some(cc) = infamous_installer.util.find_in_path("clang") else {
+        fail infamous_installer.util.err("clang was not found on PATH")
+    }
+    let .Some(cxx) = infamous_installer.util.find_in_path("clang++") else {
+        fail infamous_installer.util.err("clang++ was not found on PATH")
+    }
+    BuildEnv { env: [], cmake, ninja, cc, cxx, vs_path: .None }
+}
+
 /// Runs environment doctor checks (Blood compiler, Wine/Windows cross-build readiness,
 /// update tools, patch set lock, RAM, optional game dump validation).
 pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -203,21 +545,98 @@ pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorRepor
     let items: Vec<DoctorItem> = []
     let all_ok = true
 
-    // 1. Blood compiler (required — pure Blood replaces CMake/MSVC/Python)
-    if tc.blood_bin.len() > 0 {
+    // 1. Python 3.10+ (required by the recompiler pipeline)
+    let py_err = ""
+    let py_ok_msg = ""
+    let _ = try {
+        let (py, ver) = find_python_min(.None, 3u32, 10u32)?
+        py_ok_msg = "Python ${ver.0}.${ver.1} (${py.display()})"
+    } catch {
+        e => { py_err = e.msg }
+    }
+    if py_err.len() == 0 {
         items.push(DoctorItem {
-            category: "Blood Toolchain",
-            name: "blood",
-            status: .Ok("${tc.blood_version} (${tc.blood_bin})"),
+            category: "Python",
+            name: "python",
+            status: .Ok(py_ok_msg),
             required: true,
         })
     } else {
         all_ok = false
         items.push(DoctorItem {
+            category: "Python",
+            name: "python",
+            status: .Missing(py_err),
+            required: true,
+        })
+    }
+
+    // 2. C/C++ build tools (required to compile inFamousRecomp)
+    let build_err = ""
+    let build_vs: Option<str> = .None
+    let build_cc = ""
+    let build_cmake = ""
+    let build_ninja = ""
+    let _ = try {
+        let benv = detect_build_env()?
+        build_vs = benv.vs_path
+        build_cc = benv.cc
+        build_cmake = benv.cmake
+        build_ninja = benv.ninja
+    } catch {
+        e => { build_err = e.msg }
+    }
+    if build_err.len() == 0 {
+        if build_vs is .Some(vs) {
+            items.push(DoctorItem {
+                category: "Compiler",
+                name: "Visual Studio",
+                status: .Ok(vs),
+                required: false,
+            })
+        }
+        items.push(DoctorItem {
+            category: "Compiler",
+            name: "cc",
+            status: .Ok(build_cc),
+            required: true,
+        })
+        items.push(DoctorItem {
+            category: "Compiler",
+            name: "cmake",
+            status: .Ok(build_cmake),
+            required: true,
+        })
+        items.push(DoctorItem {
+            category: "Compiler",
+            name: "ninja",
+            status: .Ok(build_ninja),
+            required: true,
+        })
+    } else {
+        all_ok = false
+        items.push(DoctorItem {
+            category: "Compiler",
+            name: "toolchain",
+            status: .Missing(build_err),
+            required: true,
+        })
+    }
+
+    // 3. Blood compiler (optional on player PCs; prebuilt ps3_blood_bridge.dll is shipped!)
+    if tc.blood_bin.len() > 0 {
+        items.push(DoctorItem {
             category: "Blood Toolchain",
             name: "blood",
-            status: .Missing("blood compiler not found on PATH or ~/.blood/bin"),
-            required: true,
+            status: .Ok("${tc.blood_version} (${tc.blood_bin})"),
+            required: false,
+        })
+    } else {
+        items.push(DoctorItem {
+            category: "Blood Toolchain",
+            name: "blood",
+            status: .Note("not installed (optional on player PCs; prebuilt Pure-Blood binaries are bundled)"),
+            required: false,
         })
     }
 

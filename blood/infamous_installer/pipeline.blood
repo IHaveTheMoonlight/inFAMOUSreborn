@@ -110,12 +110,18 @@ pub fn game_vars(mut v: Vars, g: infamous_installer.game.Game, elf: str) {
 // Game folder symlink (Linux/Unix) / junction (Windows)
 // ============================================================================
 
-pub fn link_game(ws_root: str, link_name: str, game_root: str) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+pub fn link_game(ws_root: str, link_name: str, game_root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
     let dst = infamous_installer.util.join_slash(ws_root, link_name)
     if infamous_installer.util.is_symlink(dst) || infamous_installer.util.is_dir(dst) {
-        let resolved = std.sys.Fs.resolve(dst) catch { _ => dst }
-        let target_res = std.sys.Fs.resolve(game_root) catch { _ => game_root }
-        if resolved == target_res {
+        let resolved = std.sys.Fs.resolve(dst) catch { _ => dst.clone() }
+        let target_res = std.sys.Fs.resolve(game_root) catch { _ => game_root.clone() }
+        if ps3_core.is_windows() {
+            if infamous_installer.util.lower_ascii(infamous_installer.util.strip_win_verbatim(resolved))
+                == infamous_installer.util.lower_ascii(infamous_installer.util.strip_win_verbatim(target_res))
+            {
+                return
+            }
+        } else if resolved == target_res {
             return
         }
         if infamous_installer.util.is_symlink(dst) {
@@ -125,7 +131,8 @@ pub fn link_game(ws_root: str, link_name: str, game_root: str) needs { std.sys.F
         }
     }
     if ps3_core.is_windows() {
-        let _ = infamous_installer.util.run_cmd("cmd", ["/c", "mklink", "/J", dst.clone(), game_root.clone()], "")?
+        let raw_args = "/c mklink /J \"$dst\" \"$game_root\""
+        let _ = infamous_installer.util.run_cmd_env("cmd", [], "", .None, [], false, .Some(raw_args))?
     } else {
         std.sys.Fs.symlink(game_root, dst) catch {
             e => fail infamous_installer.util.err("linking $dst -> $game_root: ${infamous_installer.util.io_err_msg(e)}")
@@ -261,7 +268,18 @@ priv fn run_one_step(
     for i in 1u64..argv.len() {
         rest.push(argv[i].clone())
     }
-    let _ = infamous_installer.util.run_cmd(prog, rest, cwd)?
+    // Python tools print non-ASCII; avoid cp1252 crashes on Windows and pass step.env (e.g. JOBMOD_EXTRA_MAP).
+    let env_ov: Vec<(str, str)> = [
+        ("PYTHONUTF8", "1"),
+        ("PYTHONIOENCODING", "utf-8"),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+    ]
+    for ei in 0u64..step.env.len() {
+        let ek = step.env[ei].key.clone()
+        let ev = vars.expand(step.env[ei].value)?
+        env_ov.push((ek, ev))
+    }
+    let _ = infamous_installer.util.run_cmd_env(prog, rest, cwd, .None, env_ov, true, .None)?
 }
 
 /// Runs manifest steps incrementally, resuming after completed steps for the same EBOOT.
@@ -273,7 +291,7 @@ pub fn run_steps(
     eboot_sha: str,
     regen: bool,
     db_path: str,
-) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
     let state_path = infamous_installer.util.join_slash(root, ".installer/state")
     let st = infamous_installer.lock.InstallState.load(state_path)
     let same_eboot = match st.eboot {
@@ -290,13 +308,19 @@ pub fn run_steps(
     }
     let failed: Vec<str> = []
     let rerun_rest = false
-    for i in 0u64..m.steps.len() {
+    let n = m.steps.len()
+    for i in 0u64..n {
         let step = m.steps[i]
         if !rerun_rest && st.is_done(step.id) {
+            infamous_installer.util.info("[${i + 1}/$n] ${step.title} (already done)")
             continue
         }
         rerun_rest = true
         st.applied = false
+        infamous_installer.util.heading("[${i + 1}/$n] ${step.title}")
+        if step.note is .Some(note) {
+            infamous_installer.util.info(note)
+        }
         let res_err: Option<str> = match step.for_each {
             .None => {
                 let captured: Option<str> = .None

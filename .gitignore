@@ -60,6 +60,7 @@ __pycache__/
 .blood/
 blood/.blood/
 /infamous-blood
+/infamous-installer
 /libps3_blood_bridge.so
 /settings.ini
 /blood_modules.ini

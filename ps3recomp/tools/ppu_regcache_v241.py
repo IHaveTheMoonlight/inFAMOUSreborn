@@ -2618,10 +2618,11 @@ def main():
             if not helpers_done and l.startswith('#include "ppu_recomp.h"'):
                 o.append(VR_HELPERS); helpers_done = True
             continue
-        # Wave 35E: tell the optimizer ctx does not alias guest memory written
-        # through vm_base or local temporaries. __restrict on a top-level
-        # parameter is compatible with a prior unqualified declaration.
-        l = l.replace('(ppu_context* ctx)', '(ppu_context* __restrict ctx)', 1)
+        # Do NOT add __restrict to `ctx`: lifted PPU functions alias `ctx` via the
+        # thread-local `g_active_ctx` (e.g. ppu_stwcx32/ppu_stdcx64 read
+        # `g_active_ctx->reserve_addr` without taking `ctx`). Marking `ctx` as
+        # __restrict lets LLVM DSE `ctx->reserve_addr = ea;` before ppu_stwcx32,
+        # turning every lwarx/stwcx. loop (e.g. func_004203A8) into an infinite hang.
         j = i + 1
         while j < n and not lines[j].startswith('}'):
             j += 1

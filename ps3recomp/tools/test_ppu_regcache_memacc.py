@@ -382,7 +382,8 @@ def test_memacc_tool():
                        check=True, capture_output=True)
         out = open(dst, 'rb').read().decode('latin-1')
         assert '/* caf\xe9 comment */' in out
-        assert 'void func_00001000(ppu_context* __restrict ctx) {' in out
+        assert 'void func_00001000(ppu_context* ctx) {' in out
+        assert '__restrict' not in out
         helper_pos = out.index('static void local_helper(')
         prefix = out[:helper_pos]
         assert prefix.count('#pragma push_macro("vm_read8")') == prefix.count('#pragma pop_macro("vm_read8")'), out
@@ -392,14 +393,15 @@ def test_memacc_tool():
         subprocess.run([sys.executable, MEMACC_PY, src, dst, '--list=' + lst, '--hdr=' + MEMACC_HDR, '--mode=ab', '--stats'],
                        check=True, capture_output=True)
         out_ab = open(dst, 'rb').read().decode('latin-1')
-        assert 'void func_00001000__v243m(ppu_context* __restrict ctx) {' in out_ab
-        assert 'void func_00001000__v243l(ppu_context* __restrict ctx) {' in out_ab
+        assert 'void func_00001000__v243m(ppu_context* ctx) {' in out_ab
+        assert 'void func_00001000__v243l(ppu_context* ctx) {' in out_ab
         assert 'void func_00001001__v243m' not in out_ab
         assert 'void func_00001002__n__v243m' in out_ab
         assert 'void func_00001002__o__v243m' not in out_ab
-        assert 'void func_00001003__v243m(ppu_context* __restrict ctx) {' in out_ab
-        assert 'void func_00001003(ppu_context* __restrict ctx) {' in out_ab
-        assert 'void func_00001003(ppu_context* __restrict ctx) {' in out
+        assert 'void func_00001003__v243m(ppu_context* ctx) {' in out_ab
+        assert 'void func_00001003(ppu_context* ctx) {' in out_ab
+        assert 'void func_00001003(ppu_context* ctx) {' in out
+        assert '__restrict' not in out_ab
 
         bad = os.path.join(td, 'bad.cpp')
         with open(bad, 'w') as fh:
@@ -408,7 +410,7 @@ def test_memacc_tool():
                            capture_output=True, text=True)
         assert r.returncode != 0 and 'ppu_recomp.h' in r.stderr, r.stderr
 
-    print('PASS: ppu_memacc_v243 unit checks (latin-1, CRLF, __restrict, ALL/AB, helper isolation)')
+    print('PASS: ppu_memacc_v243 unit checks (latin-1, CRLF, no-__restrict, ALL/AB, helper isolation)')
 
 
 def test_cpp_differential():
@@ -707,8 +709,9 @@ extern ppu_context* g_active_ctx;
         orig_src = open(orig_tu).read().replace('#include "ppu_recomp.h"', '')
         opt_raw = open(opt_tu).read()
         assert '/* v241B ppu_regcache.py --vr:' in opt_raw
-        assert 'void func_00010000(ppu_context* __restrict ctx) {' in opt_raw
-        assert 'void func_00010017(ppu_context* __restrict ctx) {' in opt_raw
+        assert 'void func_00010000(ppu_context* ctx) {' in opt_raw
+        assert 'void func_00010017(ppu_context* ctx) {' in opt_raw
+        assert 'ppu_context* __restrict ctx' not in opt_raw
         for fn_hdr in ('func_00010000', 'func_00010001', 'func_00010002', 'func_00010003', 'func_00010004',
                        'func_00010005', 'func_00010006', 'func_00010007', 'func_00010008', 'func_00010017',
                        'func_00010018', 'func_00010019', 'func_0001001A'):
@@ -1022,11 +1025,87 @@ int main(void) {
         print('PASS: ppu_native_hot pnh_vmax_f4/pnh_vmin_f4 bit-exact (SSE4.1, AVX2, scalar; special+random pairs)')
 
 
+def test_stwcx_reserve_addr_not_dse():
+    """Regression test for the 1.2 startup blue-screen freeze:
+    ppu_stwcx32 reads g_active_ctx->reserve_addr via TLS without taking ctx.
+    If ctx is marked __restrict, LLVM DSEs `ctx->reserve_addr = ea;` right
+    before ppu_stwcx32(), causing every lwarx/stwcx. loop to spin forever."""
+    compilers = [c for c in ('clang++', 'g++') if shutil.which(c)]
+    if not compilers:
+        print('SKIP: stwcx reserve_addr regression (no C++ compiler found)')
+        return
+    with tempfile.TemporaryDirectory() as td:
+        orig_tu = os.path.join(td, 'ppu_recomp_000.cpp')
+        opt_tu = os.path.join(td, 'ppu_recomp_000_opt.cpp')
+        lst = os.path.join(td, 'list.txt')
+        with open(lst, 'w') as fh:
+            fh.write('*\n')
+        with open(orig_tu, 'w') as fh:
+            fh.write(
+                '#include "ppu_recomp.h"\n'
+                'void func_004203A8(ppu_context* ctx) {\n'
+                'loc_00420480:\n'
+                '        { uint64_t ea = ctx->gpr[11]; ctx->gpr[9] = vm_read32(ea); ctx->reserve_addr = (uint32_t)ea; ctx->reserve_value = ctx->gpr[9]; }\n'
+                '        ctx->gpr[9] = ctx->gpr[9] + (int64_t)(1);\n'
+                '        ctx->gpr[11] = ctx->gpr[10];\n'
+                '        { uint64_t ea = ctx->gpr[10]; int _sc = (ctx->reserve_addr == (uint32_t)ea) && ppu_stwcx32(ea, (uint32_t)ctx->reserve_value, (uint32_t)ctx->gpr[9]); ctx->cr = (ctx->cr & ~(0xFu << 28)) | (_sc ? (2u << 28) : 0u); ctx->reserve_addr = 0; }\n'
+                '        if (!((ctx->cr >> 28) & 2)) goto loc_00420480;\n'
+                '}\n'
+            )
+        subprocess.run([sys.executable, REGCACHE_PY, orig_tu, opt_tu, '--vr', '--interproc', '--vmb'], check=True)
+        subprocess.run([sys.executable, MEMACC_PY, opt_tu, opt_tu, '--list=' + lst, '--hdr=' + MEMACC_HDR, '--mode=all'], check=True)
+        opt_raw = open(opt_tu).read()
+        assert 'ppu_context* __restrict' not in opt_raw
+        fn_pos = opt_raw.index('#pragma push_macro("vm_read8")')
+        opt_body = opt_raw[fn_pos:] + '\n'
+        driver = os.path.join(td, 'stwcx_driver.cpp')
+        with open(driver, 'w') as fh:
+            fh.write(
+                '#include <cstdint>\n'
+                '#include <cstdio>\n'
+                '#include <cstring>\n'
+                '#include <cstdlib>\n'
+                'struct ppu_context { uint64_t gpr[32]; uint32_t cr; uint64_t reserve_addr; uint64_t reserve_value; };\n'
+                'static uint8_t g_mem[4096];\n'
+                'uint8_t* vm_base = g_mem;\n'
+                '#define PPU_VMB vm_base\n'
+                'thread_local ppu_context* g_active_ctx = nullptr;\n'
+                'static int g_calls = 0;\n'
+                'static inline uint32_t vm_read32(uint64_t ea) { uint32_t v; memcpy(&v, vm_base + ea, 4); return __builtin_bswap32(v); }\n'
+                'static inline uint32_t ppu__ld32L(uint8_t* b, uint64_t ea) { uint32_t v; memcpy(&v, b + ea, 4); return __builtin_bswap32(v); }\n'
+                'extern "C" __attribute__((noinline)) int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val) {\n'
+                '    if (++g_calls > 16) { fprintf(stderr, "FAIL: infinite stwcx loop (reserve_addr DSE)\\n"); std::abort(); }\n'
+                '    ppu_context* self = g_active_ctx;\n'
+                '    if (self && self->reserve_addr != (uint32_t)ea) return 0;\n'
+                '    uint32_t cur = vm_read32(ea);\n'
+                '    if (cur != expected) return 0;\n'
+                '    uint32_t be = __builtin_bswap32(val); memcpy(vm_base + ea, &be, 4);\n'
+                '    return 1;\n'
+                '}\n'
+                + opt_body +
+                'int main() {\n'
+                '    ppu_context ctx{};\n'
+                '    g_active_ctx = &ctx;\n'
+                '    uint32_t init = __builtin_bswap32(41u); memcpy(g_mem + 0x100, &init, 4);\n'
+                '    ctx.gpr[10] = 0x100; ctx.gpr[11] = 0x100;\n'
+                '    func_004203A8(&ctx);\n'
+                '    if (vm_read32(0x100) != 42u || g_calls != 1) { fprintf(stderr, "FAIL: val=%u calls=%d\\n", vm_read32(0x100), g_calls); return 1; }\n'
+                '    return 0;\n'
+                '}\n'
+            )
+        for cc in compilers:
+            exe = os.path.join(td, 'stwcx_' + cc)
+            subprocess.run([cc, '-std=c++17', '-O2', driver, '-o', exe], check=True)
+            subprocess.run([exe], check=True, timeout=5)
+    print('PASS: lwarx/stwcx. reserve_addr preserved across ppu_stwcx32 (no __restrict DSE)')
+
+
 def main():
     test_vr_needles_invariant()
     test_prologue_safety_and_promotions()
     test_regcache_liveness_and_vr_rules()
     test_memacc_tool()
+    test_stwcx_reserve_addr_not_dse()
     test_native_hot_vmax_vmin()
     test_cpp_differential()
     print('ALL TESTS PASSED')

@@ -2304,11 +2304,11 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
             return;
         }
     }
-#if defined(__clang__)
-    __attribute__((musttail)) return spu_wrch_slow(ctx, channel, value);
-#else
+    /* Do NOT use __attribute__((musttail)) here: under Windows x64 ABI + ThinLTO
+     * (clang-cl), u128 is passed by hidden pointer, and LLVM's inliner + musttail
+     * drops the copy of `value` into the caller temporary when inlining spu_wrch,
+     * passing uninitialized stack memory to spu_wrch_slow (e.g. SPU_WrEventAck). */
     spu_wrch_slow(ctx, channel, value);
-#endif
 }
 static void spu_wrch_impl(spu_context* ctx, uint32_t channel, u128 value)
 {
@@ -2592,11 +2592,9 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             return spu_ch_ret_u32(m);
         }
     }
-#if defined(__clang__)
-    __attribute__((musttail)) return spu_rdch_slow(ctx, channel);
-#else
+    /* Do NOT use __attribute__((musttail)) here (same Win64 x64 indirect u128
+     * return-value + ThinLTO inliner hazard as spu_wrch above). */
     return spu_rdch_slow(ctx, channel);
-#endif
 }
 static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel)
 {

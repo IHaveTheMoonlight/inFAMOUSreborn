@@ -34,17 +34,20 @@ NON_FUNC_DEF_RX = re.compile(r'^(?:extern\s+"C"\s+)?(?:static\s+|inline\s+)*[A-Z
 SIG_RX = re.compile(r'^void (func_[0-9A-Fa-z_]+)\((ppu_context\*(?:\s+__restrict)?\s+ctx)\)\s*\{(.*)$')
 
 
-CTX_RESTRICT_RX = re.compile(r'\bppu_context\s*\*\s*ctx\b')
+CTX_RESTRICT_RX = re.compile(r'\bppu_context\s*\*\s*__restrict\s+ctx\b')
 
 
 def _ctx_restrict(params):
-    """Emit the ctx parameter as __restrict without changing its type."""
+    """Strip any __restrict from `ctx` (do NOT emit __restrict on ppu_context*).
+    Lifted PPU functions alias `ctx` through TLS `g_active_ctx` (e.g. ppu_stwcx32
+    reads `g_active_ctx->reserve_addr` without taking `ctx`), so `__restrict`
+    causes LLVM DSE to delete `ctx->reserve_addr = ea;` before `ppu_stwcx32`."""
     p = params.strip()
-    if '__restrict' in p:
+    if '__restrict' not in p:
         return p
-    if 'ppu_context* ctx' in p:
-        return p.replace('ppu_context* ctx', 'ppu_context* __restrict ctx', 1)
-    return CTX_RESTRICT_RX.sub('ppu_context* __restrict ctx', p, count=1)
+    if 'ppu_context* __restrict ctx' in p:
+        return p.replace('ppu_context* __restrict ctx', 'ppu_context* ctx', 1)
+    return CTX_RESTRICT_RX.sub('ppu_context* ctx', p, count=1)
 
 
 def _count_accessors(body_lines):

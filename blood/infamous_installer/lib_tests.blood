@@ -303,7 +303,7 @@ test "parse real installer/infamous.toml manifest if present" {
             assert m.title_ids.len() == 1
             assert m.title_ids[0] == "BCES00220"
             assert m.steps.len() >= 15
-            assert (m.update_repo ?? "") == "whompay/inFAMOUSreborn"
+            assert (m.update_repo ?? "") == "IHaveTheMoonlight/inFAMOUSreborn"
             assert m.update_branch == "main"
             assert m.is_generated("infamous-recomp/recompiled/ppu_recomp_000.cpp")
             assert !m.is_generated("infamous-recomp/spu/jobmods_extra_map.json")

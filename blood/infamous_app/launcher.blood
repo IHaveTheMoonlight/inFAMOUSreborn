@@ -61,6 +61,7 @@ const HIT_CYCLE_FPS: i32   = 3i32
 const HIT_SAVE: i32        = 4i32
 const HIT_DEFAULTS: i32    = 5i32
 const HIT_ALL_BLOOD: i32   = 6i32
+const HIT_RUN_SETUP: i32   = 7i32
 const HIT_SET_KEY_IDX: i32 = 10i32
 const HIT_TOGGLE_KEY: i32  = 11i32
 const HIT_STEP_KEY: i32    = 12i32
@@ -689,6 +690,8 @@ struct InfamousUi {
     pub mouse_y: i32 = -1i32
     pub pad_count: u32 = 0u32
     pub elf_ok: bool = false
+    pub exe_ok: bool = false
+    pub setup_exe_path: str = ""
     pub status_toast: str = ""
     pub frame_tick: u64 = 0u64
     pub hits: Vec<HitRect> = []
@@ -1276,23 +1279,27 @@ fn render_left_rail(
     // Official inFAMOUS ink-splatter logo
     lc_draw_logo(mut fb, assets)
 
-    // Primary Electric-Blue PLAY Button
+    // Primary Electric-Blue PLAY / SETUP Button
     let play_focused = !ui.focus_stage && ui.rail_idx == 0i32
+    let play_lbl = if ui.exe_ok { "PLAY" } else if ui.setup_exe_path.len() > 0u64 { "SETUP GAME" } else { "PLAY" }
+    let play_hit = if !ui.exe_ok && ui.setup_exe_path.len() > 0u64 { HIT_RUN_SETUP } else { HIT_PLAY }
     ui_draw_button(
         mut fb, mut ui,
         28i32, 172i32, LC_RAIL_W - 56i32, 50i32,
-        "PLAY",
+        play_lbl,
         true, false, play_focused, true, LF_SERIF_19B,
-        HIT_PLAY, 0i32, 0i32,
+        play_hit, 0i32, 0i32,
     )
-    let hint = if ui.pad_count > 0u32 {
+    let hint = if !ui.exe_ok {
+        "Run Setup to build game first"
+    } else if ui.pad_count > 0u32 {
         "Press Cross / Enter to launch"
     } else if ui.elf_ok {
         "Press Enter to launch"
     } else {
         "EBOOT.elf not detected"
     }
-    lfont_draw(mut fb, LC_RAIL_W / 2i32, 230i32, LF_SANS_12, hint, if ui.elf_ok { IC_STEEL } else { IC_AMBER }, 0i32, 0i32, true)
+    lfont_draw(mut fb, LC_RAIL_W / 2i32, 230i32, LF_SANS_12, hint, if ui.exe_ok && ui.elf_ok { IC_STEEL } else { IC_AMBER }, 0i32, 0i32, true)
 
     // Tapered Conduit rule below PLAY
     lc_conduit_rule_h(mut fb, 26i32, LC_RAIL_W - 26i32, 264i32, true)
@@ -1341,7 +1348,7 @@ fn render_left_rail(
     lfont_draw(mut fb, 24i32, 556i32, LF_MONO_12, "BRIDGE", IC_STEEL_DIM, 0i32, -1i32, false)
     lfont_draw(mut fb, 86i32, 556i32, LF_MONO_12, "v6 Native (0 Shims)", IC_CYAN_BRIGHT, 0i32, -1i32, false)
     lfont_draw(mut fb, 24i32, 575i32, LF_MONO_12, "ENGINE", IC_STEEL_DIM, 0i32, -1i32, false)
-    lfont_draw(mut fb, 86i32, 575i32, LF_MONO_12, "Wave 31 Portable", IC_STEEL_HI, 0i32, -1i32, false)
+    lfont_draw(mut fb, 86i32, 575i32, LF_MONO_12, "v1.2.3 Pure Blood", IC_STEEL_HI, 0i32, -1i32, false)
     lfont_draw(mut fb, 24i32, 594i32, LF_MONO_12, "PAD/KB", IC_STEEL_DIM, 0i32, -1i32, false)
     let pad_ft = if ui.pad_count > 0u32 { "DualSense Active" } else { "L1/R1 Tabs | F Cap" }
     lfont_draw(mut fb, 86i32, 594i32, LF_MONO_12, pad_ft, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_AMBER }, 0i32, -1i32, false)
@@ -1404,14 +1411,22 @@ fn render_tab_overview(
     lfont_draw(mut fb, cx + 20i32, c1y + 16i32, LF_SERIF_14, "EMPIRE CITY  //  BCES00220", IC_CYAN_BRIGHT, 1i32, -1i32, true)
     lc_fill_rect(mut fb, cx + 20i32, c1y + 38i32, cw - 84i32, 1i32, IC_CYAN_HAIR)
 
-    let title_line = if ui.elf_ok { "inFAMOUS (EU Multi-Language)" } else { "EBOOT.elf Not Found" }
-    lfont_draw(mut fb, cx + 20i32, c1y + 48i32, LF_SANS_14B, title_line, if ui.elf_ok { IC_WHITE } else { IC_AMBER }, 0i32, -1i32, true)
-    let sub_line = if ui.elf_ok {
+    let title_line = if !ui.exe_ok {
+        "Game Build Required (Run Setup)"
+    } else if ui.elf_ok {
+        "inFAMOUS (EU Multi-Language)"
+    } else {
+        "EBOOT.elf Not Found"
+    }
+    lfont_draw(mut fb, cx + 20i32, c1y + 48i32, LF_SANS_14B, title_line, if ui.exe_ok && ui.elf_ok { IC_WHITE } else { IC_AMBER }, 0i32, -1i32, true)
+    let sub_line = if !ui.exe_ok {
+        "Click Setup Game to build from your PS3 BCES00220 copy"
+    } else if ui.elf_ok {
         "Ready to launch  |  Full Quality + Live FPS HUD"
     } else {
         "Place PS3_GAME/USRDIR/EBOOT.elf in game folder"
     }
-    lfont_draw(mut fb, cx + 20i32, c1y + 70i32, LF_SANS_12, sub_line, if ui.elf_ok { IC_EMERALD } else { IC_AMBER }, 0i32, -1i32, false)
+    lfont_draw(mut fb, cx + 20i32, c1y + 70i32, LF_SANS_12, sub_line, if ui.exe_ok && ui.elf_ok { IC_EMERALD } else { IC_AMBER }, 0i32, -1i32, false)
 
     // Quick-action buttons inside Card 1
     let fps_btn_lbl = if cur_fps == 0u32 { "FPS: UNLIMITED [F]" } else { "FPS: $cur_fps [F]" }
@@ -1454,7 +1469,7 @@ fn render_tab_overview(
         "$fps_tag | $vs_s",
         sched_s,
         pad_s,
-        "Wave 31 Portable (186+ FPS)",
+        "v1.2.3 Pure Blood (Win/Linux)",
     ]
     let vcols: [u32; 7] = [
         IC_WHITE,
@@ -2058,7 +2073,31 @@ priv fn resolve_launcher_elf(elf_path: str, self_dir: str) -> (str, bool) needs 
     (host_path_normalize(rel, win), false)
 }
 
-pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, Sdl3 } {
+priv fn detect_launcher_setup_exe(self_dir: str, win: bool) -> str needs { std.sys.Fs } {
+    if !win { return "" }
+    let names: [str; 2] = ["inFamous Setup.exe", "inFamous.Setup.exe"]
+    for i in 0u64..2u64 {
+        if self_dir.len() > 0u64 {
+            let p = host_path_join(self_dir, names[i], true)
+            if (try std.sys.Fs.exists(p)).ok() ?? false {
+                return p
+            }
+        }
+        if (try std.sys.Fs.exists(names[i])).ok() ?? false {
+            return names[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn detect_launcher_exe_ok(self_dir: str, win: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let repo_dir = std.sys.Env.var("INFAMOUS_REPO_DIR") ?? (if win { "" } else { "/home/cammie/Documents/coding/inFAMOUSreborn" })
+    let exe_dir = find_game_exe_dir(repo_dir, self_dir)
+    let exe_path = host_path_join(exe_dir, "inFamousRecomp.exe", win)
+    (try std.sys.Fs.exists(exe_path)).ok() ?? false
+}
+
+pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Sdl3 } {
     let win_os = ps3_core.is_windows()
     let self_dir = launcher_self_dir()
     let settings_path = resolve_settings_ini_path(self_dir, win_os)
@@ -2134,6 +2173,8 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
     let fb = ps3_rsx_backend.SoftwareFramebuffer.new(LC_W.to_u32(), LC_H.to_u32())
     let ui = InfamousUi {}
     ui.elf_ok = elf_found
+    ui.exe_ok = detect_launcher_exe_ok(self_dir, win_os)
+    ui.setup_exe_path = detect_launcher_setup_exe(self_dir, win_os)
 
     let ev_buf: [u8; 128] = [0u8; 128]
     let frames: u64 = 0u64
@@ -2367,9 +2408,31 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
         }
 
         // Dispatch discrete UI actions
-        if act_id == HIT_PLAY {
+        if act_id == HIT_RUN_SETUP {
+            if ui.setup_exe_path.len() > 0u64 {
+                let raw = "/c start \"\" \"${ui.setup_exe_path}\""
+                let scmd = std.sys.Command {
+                    program: "cmd.exe",
+                    args: [],
+                    cwd: if self_dir.len() > 0u64 { self_dir.clone() } else { "." },
+                    env: .None,
+                    stdout: .Null,
+                    stderr: .Null,
+                    timeout_ns: 0u64,
+                    raw_win_args: .Some(raw),
+                }
+                let _ = try std.sys.Process.run_status(scmd)
+                return .Quit
+            } else {
+                ui.status_toast = "Run inFamous.Setup.exe to build the game first"
+            }
+        } else if act_id == HIT_PLAY {
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-            return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
+            if !ui.exe_ok && !(mod_cfg.exec_mode is .BloodOnly) && auto_play_frames == 0u64 {
+                ui.status_toast = "inFamousRecomp.exe not built yet -- run inFamous Setup.exe!"
+            } else {
+                return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
+            }
         } else if act_id == HIT_TAB {
             ui.tab = std.num.clamp(act_a0, 0i32, TAB_COUNT - 1i32)
             ui.rail_idx = ui.tab + 1i32

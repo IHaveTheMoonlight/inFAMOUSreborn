@@ -513,9 +513,11 @@ pub fn is_protected(m: infamous_installer.manifest.Manifest, p: str) -> bool {
         }
     }
     let title_exe = "${infamous_installer.util.lower_ascii(m.game_title)}.exe"
+    let setup_exe = "${infamous_installer.util.lower_ascii(m.game_title)} setup.exe"
     l == "installer/infamous-installer.exe"
         || l == "installer/infamous-installer"
         || l == title_exe
+        || l == setup_exe
         || l.starts_with("installer/target/")
         || m.is_generated(p)
 }
@@ -552,10 +554,15 @@ pub fn plan_from_tree_json(
         }
         let local_raw: str = rp[prefix.len()..].clone()
         let ll = infamous_installer.util.lower_ascii(local_raw)
+        if ll.starts_with("blood/") || ll.starts_with(".blood/") || ll == "workspace.blood" {
+            continue
+        }
         let local = if ll == "installer/bin/infamous-installer.exe" && ps3_core.is_windows() {
             "installer/infamous-installer.exe"
         } else if ll == "installer/bin/infamous-launch.exe" && ps3_core.is_windows() {
             "${m.game_title}.exe"
+        } else if ll == "installer/bin/infamous-setup.exe" && ps3_core.is_windows() {
+            "${m.game_title} Setup.exe"
         } else if ll.starts_with("installer/bin/") {
             continue
         } else {
@@ -576,8 +583,10 @@ pub fn plan_from_tree_json(
             continue
         }
         let title_exe = "${infamous_installer.util.lower_ascii(m.game_title)}.exe"
+        let setup_exe = "${infamous_installer.util.lower_ascii(m.game_title)} setup.exe"
         let binary = infamous_installer.util.eq_ascii_ci(local, "installer/infamous-installer.exe")
             || infamous_installer.util.eq_ascii_ci(local, title_exe)
+            || infamous_installer.util.eq_ascii_ci(local, setup_exe)
         if !binary && is_protected(m, local) {
             continue
         }
@@ -711,6 +720,13 @@ pub fn apply(root: str, r: Remote, p: UpdatePlan) needs { std.sys.Env, std.sys.F
         let data = infamous_installer.util.read_bytes(staged)?
         let dst = infamous_installer.util.join_slash(root, e.path)
         let l = infamous_installer.util.lower_ascii(e.path)
+        // On Windows, a running .exe/.dll cannot be overwritten in-place, but it CAN be renamed
+        // aside to `.old` before writing the updated binary.
+        if ps3_core.is_windows() && (l.ends_with(".exe") || l.ends_with(".dll")) && infamous_installer.util.is_file(dst) {
+            let old_dst = "$dst.old"
+            infamous_installer.util.remove_file_quiet(old_dst)
+            let _ = try std.sys.Fs.rename(dst, old_dst)
+        }
         let wants_crlf = ps3_core.is_windows() && (l.ends_with(".cmd") || l.ends_with(".bat") || l.ends_with(".ps1"))
         if wants_crlf {
             let conv = lf_to_crlf(data.view_of())

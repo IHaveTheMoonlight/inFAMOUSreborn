@@ -1085,7 +1085,17 @@ pub fn total_ram_bytes() -> Option<u64> needs { std.sys.Fs } {
 
 pub fn free_space(p: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
     if std.os.target() is .Windows {
-        return .None
+        let drive = if p.len() >= 2 && std.text.is_ascii_alpha(p.byte(0)) && p.byte(1) == ':' {
+            p[0..1]
+        } else {
+            "C"
+        }
+        let ps = "(Get-PSDrive -Name '$drive' -ErrorAction SilentlyContinue).Free"
+        let .Some(out) = capture_cmd("powershell", ["-NoProfile", "-Command", ps], "") else { return .None }
+        let t = out.trim()
+        if t.len() == 0 { return .None }
+        let b = parse_u64_radix(t, 10u8) catch { _ => return .None }
+        return .Some(b)
     }
     let probe = p.clone()
     let steps: u64 = 0

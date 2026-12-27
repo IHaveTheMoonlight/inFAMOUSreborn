@@ -4,8 +4,8 @@ namespace infamous_installer.launch
 // launcher settings state, launch script writer (.sh on Linux / .cmd on Windows),
 // and lightning-bolt RGBA icon generator.
 
-pub const REPO_URL: str = "https://github.com/whompay/inFAMOUSreborn"
-pub const REPO_TEXT: str = "github.com/whompay/inFAMOUSreborn"
+pub const REPO_URL: str = "https://github.com/IHaveTheMoonlight/inFAMOUSreborn"
+pub const REPO_TEXT: str = "github.com/IHaveTheMoonlight/inFAMOUSreborn"
 
 pub struct LaunchConfig {
     pub root: str

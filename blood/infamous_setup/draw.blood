@@ -1,0 +1,357 @@
+namespace infamous_setup
+
+// ============================================================================
+// Pure-Blood 2D UI Drawing Primitives (Empire City Conduit Dark Theme)
+// Identical software rendering on Windows (Win32 StretchDIBits) & Linux preview.
+// ============================================================================
+
+pub const SW_W: i32      = 920i32
+pub const SW_H: i32      = 620i32
+pub const SW_SIDE_W: i32 = 220i32
+
+// Palette (0xAARRGGBB)
+pub const C_BG: u32         = 0xFF0C1018u32
+pub const C_SIDE: u32       = 0xFF070A10u32
+pub const C_CARD: u32       = 0xFF131924u32
+pub const C_CARD_HI: u32    = 0xFF192232u32
+pub const C_INPUT: u32      = 0xFF0A0E16u32
+pub const C_BORDER: u32     = 0xFF233246u32
+pub const C_CYAN: u32       = 0xFF38C6FFu32
+pub const C_CYAN_HI: u32    = 0xFF9EE6FFu32
+pub const C_ARC_TOP: u32    = 0xFF1A84DCu32
+pub const C_ARC_BOT: u32    = 0xFF0E5398u32
+pub const C_ARC_HT: u32     = 0xFF2A9BF5u32
+pub const C_ARC_HB: u32     = 0xFF166BBBu32
+pub const C_WHITE: u32      = 0xFFF2F7FFu32
+pub const C_TEXT: u32       = 0xFFD8E4F2u32
+pub const C_MUTED: u32      = 0xFF8397B0u32
+pub const C_DIM: u32        = 0xFF53657Cu32
+pub const C_OK: u32         = 0xFF3FD68Cu32
+pub const C_OK_BG: u32      = 0xFF0F261Eu32
+pub const C_WARN: u32       = 0xFFF0B43Au32
+pub const C_WARN_BG: u32    = 0xFF28200Eu32
+pub const C_ERR: u32        = 0xFFF45B5Bu32
+pub const C_ERR_BG: u32     = 0xFF2A1318u32
+
+pub struct HitBox {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub id: i32
+    pub arg: i32
+}
+
+pub fn sw_blend_px(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, argb: u32) {
+    if x < 0i32 || y < 0i32 || x >= fb.width.to_i32() || y >= fb.height.to_i32() {
+        return
+    }
+    let a = (argb >> 24u32) & 0xFFu32
+    if a == 0u32 { return }
+    let r = (argb >> 16u32) & 0xFFu32
+    let g = (argb >> 8u32) & 0xFFu32
+    let b = argb & 0xFFu32
+    let idx = ((y.to_u64() * fb.width.to_u64()) + x.to_u64()) * 4u64
+    if a == 255u32 {
+        fb.color[idx] = r.to_u8()
+        fb.color[idx + 1u64] = g.to_u8()
+        fb.color[idx + 2u64] = b.to_u8()
+        fb.color[idx + 3u64] = 255u8
+        return
+    }
+    let inv = 255u32 - a
+    let dr = fb.color[idx].to_u32()
+    let dg = fb.color[idx + 1u64].to_u32()
+    let db = fb.color[idx + 2u64].to_u32()
+    fb.color[idx] = ((r * a + dr * inv + 127u32) / 255u32).to_u8()
+    fb.color[idx + 1u64] = ((g * a + dg * inv + 127u32) / 255u32).to_u8()
+    fb.color[idx + 2u64] = ((b * a + db * inv + 127u32) / 255u32).to_u8()
+    fb.color[idx + 3u64] = 255u8
+}
+
+pub fn sw_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, argb: u32) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let x0 = if x < 0i32 { 0i32 } else { x }
+    let y0 = if y < 0i32 { 0i32 } else { y }
+    let x1 = if x + w > fb.width.to_i32() { fb.width.to_i32() } else { x + w }
+    let y1 = if y + h > fb.height.to_i32() { fb.height.to_i32() } else { y + h }
+    if x0 >= x1 || y0 >= y1 { return }
+    let a = (argb >> 24u32) & 0xFFu32
+    if a == 0u32 { return }
+    let r = ((argb >> 16u32) & 0xFFu32).to_u8()
+    let g = ((argb >> 8u32) & 0xFFu32).to_u8()
+    let b = (argb & 0xFFu32).to_u8()
+    let fw = fb.width.to_u64()
+    if a == 255u32 {
+        for py in y0..y1 {
+            let row = py.to_u64() * fw
+            for px in x0..x1 {
+                let idx = (row + px.to_u64()) * 4u64
+                fb.color[idx] = r
+                fb.color[idx + 1u64] = g
+                fb.color[idx + 2u64] = b
+                fb.color[idx + 3u64] = 255u8
+            }
+        }
+    } else {
+        for py in y0..y1 {
+            for px in x0..x1 {
+                sw_blend_px(mut fb, px, py, argb)
+            }
+        }
+    }
+}
+
+pub fn sw_fill_grad_v(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, c0: u32, c1: u32) {
+    if w <= 0i32 || h <= 0i32 { return }
+    let r0 = ((c0 >> 16u32) & 0xFFu32).to_i32()
+    let g0 = ((c0 >> 8u32) & 0xFFu32).to_i32()
+    let b0 = (c0 & 0xFFu32).to_i32()
+    let r1 = ((c1 >> 16u32) & 0xFFu32).to_i32()
+    let g1 = ((c1 >> 8u32) & 0xFFu32).to_i32()
+    let b1 = (c1 & 0xFFu32).to_i32()
+    let denom = if h > 1i32 { h - 1i32 } else { 1i32 }
+    for row in 0i32..h {
+        let r = (r0 + (r1 - r0) * row / denom).to_u32()
+        let g = (g0 + (g1 - g0) * row / denom).to_u32()
+        let b = (b0 + (b1 - b0) * row / denom).to_u32()
+        let col = 0xFF000000u32 | (r << 16u32) | (g << 8u32) | b
+        sw_fill_rect(mut fb, x, y + row, w, 1i32, col)
+    }
+}
+
+pub fn sw_stroke_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, argb: u32) {
+    if w <= 0i32 || h <= 0i32 { return }
+    sw_fill_rect(mut fb, x, y, w, 1i32, argb)
+    sw_fill_rect(mut fb, x, y + h - 1i32, w, 1i32, argb)
+    sw_fill_rect(mut fb, x, y, 1i32, h, argb)
+    sw_fill_rect(mut fb, x + w - 1i32, y, 1i32, h, argb)
+}
+
+pub fn sw_card(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, fill: u32, border: u32) {
+    sw_fill_rect(mut fb, x, y, w, h, fill)
+    sw_stroke_rect(mut fb, x, y, w, h, border)
+}
+
+pub fn sw_diamond(mut fb: ps3_rsx_backend.SoftwareFramebuffer, cx: i32, cy: i32, r: i32, argb: u32) {
+    for dy in (0i32 - r)..(r + 1i32) {
+        let ady = if dy < 0i32 { 0i32 - dy } else { dy }
+        let span = r - ady
+        sw_fill_rect(mut fb, cx - span, cy + dy, span * 2i32 + 1i32, 1i32, argb)
+    }
+}
+
+pub fn sw_hit_add(mut hits: Vec<HitBox>, mx: i32, my: i32, x: i32, y: i32, w: i32, h: i32, id: i32, arg: i32) -> bool {
+    hits.push(HitBox { x, y, w, h, id, arg })
+    mx >= x && mx < x + w && my >= y && my < y + h
+}
+
+pub fn sw_hit_find(hits: [HitBox], mx: i32, my: i32) -> Option<(i32, i32)> {
+    let i = hits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = hits[i]
+        if mx >= h.x && mx < h.x + h.w && my >= h.y && my < h.y + h.h {
+            return .Some((h.id, h.arg))
+        }
+    }
+    .None
+}
+
+pub fn sw_button(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    mut hits: Vec<HitBox>,
+    mx: i32,
+    my: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: str,
+    primary: bool,
+    disabled: bool,
+    id: i32,
+    arg: i32,
+) {
+    let hov = if disabled { false } else { sw_hit_add(mut hits, mx, my, x, y, w, h, id, arg) }
+    if primary && !disabled {
+        sw_fill_grad_v(mut fb, x, y, w, h, if hov { C_ARC_HT } else { C_ARC_TOP }, if hov { C_ARC_HB } else { C_ARC_BOT })
+        sw_stroke_rect(mut fb, x, y, w, h, if hov { C_WHITE } else { C_CYAN_HI })
+    } else {
+        let bg = if disabled { 0xFF0E131Cu32 } else if hov { 0xFF1D2C42u32 } else { 0xFF16202Eu32 }
+        let br = if disabled { 0xFF1D2634u32 } else if hov { C_CYAN } else { C_BORDER }
+        sw_card(mut fb, x, y, w, h, bg, br)
+    }
+    let tc = if disabled { C_DIM } else if primary || hov { C_WHITE } else { C_TEXT }
+    let lh = lfont_line_height(LF_SANS_14B)
+    lfont_draw(mut fb, x + w / 2i32, y + (h - lh) / 2i32, LF_SANS_14B, label, tc, 0i32, 0i32, primary && !disabled)
+}
+
+pub fn sw_pill(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    mut hits: Vec<HitBox>,
+    mx: i32,
+    my: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    label: str,
+    active: bool,
+    id: i32,
+    arg: i32,
+) {
+    let hov = sw_hit_add(mut hits, mx, my, x, y, w, h, id, arg)
+    if active {
+        sw_fill_grad_v(mut fb, x, y, w, h, C_ARC_TOP, C_ARC_BOT)
+        sw_stroke_rect(mut fb, x, y, w, h, C_CYAN_HI)
+    } else {
+        sw_card(mut fb, x, y, w, h, if hov { C_CARD_HI } else { C_CARD }, if hov { C_CYAN } else { C_BORDER })
+    }
+    let st = if active { LF_SANS_14B } else { LF_SANS_12 }
+    let lh = lfont_line_height(st)
+    lfont_draw(mut fb, x + w / 2i32, y + (h - lh) / 2i32, st, label, if active || hov { C_WHITE } else { C_TEXT }, 0i32, 0i32, active)
+}
+
+pub fn sw_fit_left(text: str, style: u32, max_w: i32) -> str {
+    if lfont_measure(style, text, 0i32) <= max_w {
+        return text.clone()
+    }
+    let n = text.len()
+    let cut = n
+    while cut > 3u64 {
+        let sub = "${text[0u64..cut]}..."
+        if lfont_measure(style, sub, 0i32) <= max_w {
+            return sub
+        }
+        cut -= 1u64
+    }
+    "..."
+}
+
+pub fn sw_fit_tail(text: str, style: u32, max_w: i32) -> str {
+    if lfont_measure(style, text, 0i32) <= max_w {
+        return text.clone()
+    }
+    let n = text.len()
+    let start: u64 = 1u64
+    while start + 4u64 < n {
+        let sub = "...${text[start..n]}"
+        if lfont_measure(style, sub, 0i32) <= max_w {
+            return sub
+        }
+        start += 1u64
+    }
+    text.clone()
+}
+
+pub fn sw_text_input(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    mut hits: Vec<HitBox>,
+    mx: i32,
+    my: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    value: str,
+    placeholder: str,
+    focused: bool,
+    blink_on: bool,
+    id: i32,
+    arg: i32,
+) {
+    let hov = sw_hit_add(mut hits, mx, my, x, y, w, h, id, arg)
+    let br = if focused { C_CYAN_HI } else if hov { C_CYAN } else { C_BORDER }
+    sw_card(mut fb, x, y, w, h, C_INPUT, br)
+    if focused {
+        sw_stroke_rect(mut fb, x + 1i32, y + 1i32, w - 2i32, h - 2i32, 0x5538C6FFu32)
+    }
+    let lh = lfont_line_height(LF_MONO_12)
+    let ty = y + (h - lh) / 2i32
+    let inner_w = w - 22i32
+    if value.len() == 0u64 {
+        let ph = sw_fit_left(placeholder, LF_SANS_12, inner_w)
+        lfont_draw(mut fb, x + 10i32, ty, LF_SANS_12, ph, C_DIM, 0i32, -1i32, false)
+        if focused && blink_on {
+            sw_fill_rect(mut fb, x + 10i32, y + 7i32, 2i32, h - 14i32, C_CYAN_HI)
+        }
+    } else {
+        let shown = sw_fit_tail(value, LF_MONO_12, inner_w)
+        lfont_draw(mut fb, x + 10i32, ty, LF_MONO_12, shown, C_WHITE, 0i32, -1i32, false)
+        if focused && blink_on {
+            let tw = lfont_measure(LF_MONO_12, shown, 0i32)
+            sw_fill_rect(mut fb, x + 11i32 + tw, y + 7i32, 2i32, h - 14i32, C_CYAN_HI)
+        }
+    }
+}
+
+pub fn sw_checkbox(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    mut hits: Vec<HitBox>,
+    mx: i32,
+    my: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    checked: bool,
+    label: str,
+    id: i32,
+    arg: i32,
+) {
+    let hov = sw_hit_add(mut hits, mx, my, x, y, w, 26i32, id, arg)
+    let bx = x
+    let by = y + 4i32
+    sw_card(mut fb, bx, by, 18i32, 18i32, if checked { C_ARC_TOP } else { C_INPUT }, if checked || hov { C_CYAN_HI } else { C_BORDER })
+    if checked {
+        sw_fill_rect(mut fb, bx + 4i32, by + 4i32, 10i32, 10i32, C_WHITE)
+    }
+    lfont_draw(mut fb, x + 28i32, y + 5i32, LF_SANS_12, label, if hov { C_WHITE } else { C_TEXT }, 0i32, -1i32, false)
+}
+
+pub fn sw_draw_wrapped(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    x: i32,
+    y: i32,
+    max_w: i32,
+    style: u32,
+    text: str,
+    color: u32,
+    max_lines: i32,
+) -> i32 {
+    let lh = lfont_line_height(style) + 4i32
+    let words = std.text.split_whitespace(text)
+    let cur = ""
+    let cy = y
+    let drawn = 0i32
+    for i in 0u64..words.len() {
+        let w = words[i]
+        let cand = if cur.len() == 0u64 { w.clone() } else { "$cur $w" }
+        if lfont_measure(style, cand, 0i32) <= max_w {
+            cur = cand
+        } else {
+            if cur.len() > 0u64 {
+                if drawn < max_lines {
+                    lfont_draw(mut fb, x, cy, style, cur, color, 0i32, -1i32, false)
+                    cy += lh
+                    drawn += 1i32
+                }
+            }
+            cur = w.clone()
+        }
+    }
+    if cur.len() > 0u64 && drawn < max_lines {
+        lfont_draw(mut fb, x, cy, style, sw_fit_left(cur, style, max_w), color, 0i32, -1i32, false)
+        cy += lh
+    }
+    cy
+}
+
+pub fn sw_progress_bar(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, frac: f32) {
+    let f = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+    sw_card(mut fb, x, y, w, h, C_INPUT, C_BORDER)
+    let fw = ((w - 4i32).to_f32() * f).to_i32()
+    if fw > 0i32 {
+        sw_fill_grad_v(mut fb, x + 2i32, y + 2i32, fw, h - 4i32, C_CYAN, C_ARC_BOT)
+    }
+}

@@ -1,0 +1,1351 @@
+namespace infamous_setup
+
+// ============================================================================
+// Pure-Blood 6-Page Point-and-Click Windows Setup Wizard
+// Pages:
+//   0 = Welcome (fresh install OR 1-click update of existing installation)
+//   1 = Requirements (Python 3.10+ & VS Build Tools + 1-click auto-install)
+//   2 = Your Game (PS3 Game Folder OR .iso + .dkey + auto-detected RPCS3)
+//   3 = Install Location (folder picker, disk space, shortcuts, Update detect)
+//   4 = Installing (live progress bar, friendly phase label, scrollable log)
+//   5 = Done (Launch inFamous, Open Install Folder, Close)
+// ============================================================================
+
+pub const SETUP_VERSION: str = "1.2.3"
+pub const GAME_TITLE: str    = "inFamous"
+pub const LINK_NAME: str     = "Infamous (Europe) (Fr,De,Es,It,Nl)"
+
+pub const PAGE_WELCOME: i32  = 0i32
+pub const PAGE_REQS: i32     = 1i32
+pub const PAGE_GAME: i32     = 2i32
+pub const PAGE_LOC: i32      = 3i32
+pub const PAGE_INSTALL: i32  = 4i32
+pub const PAGE_DONE: i32     = 5i32
+
+// Hit IDs
+const H_NONE: i32              = 0i32
+const H_NEXT: i32              = 1i32
+const H_BACK: i32              = 2i32
+const H_CLOSE: i32             = 3i32
+const H_UPDATE_EXISTING: i32   = 4i32
+const H_BROWSE_EXISTING: i32   = 5i32
+const H_RECHECK_REQS: i32      = 6i32
+const H_INSTALL_PY: i32        = 7i32
+const H_INSTALL_VS: i32        = 8i32
+const H_CONTINUE_ANYWAY: i32   = 9i32
+const H_MODE_FOLDER: i32       = 10i32
+const H_MODE_ISO: i32          = 11i32
+const H_FOCUS_INPUT: i32       = 12i32
+const H_BROWSE_GAME: i32       = 13i32
+const H_BROWSE_DKEY: i32       = 14i32
+const H_BROWSE_RPCS3: i32      = 15i32
+const H_BROWSE_DEST: i32       = 16i32
+const H_TOGGLE_DESKTOP: i32    = 17i32
+const H_TOGGLE_STARTMENU: i32  = 18i32
+const H_START_INSTALL: i32     = 19i32
+const H_CANCEL_JOB: i32        = 20i32
+const H_RETRY_JOB: i32         = 21i32
+const H_COPY_LOG: i32          = 22i32
+const H_LAUNCH_GAME: i32       = 23i32
+const H_OPEN_FOLDER: i32       = 24i32
+const H_OPEN_REPO: i32         = 25i32
+
+// Focused text input IDs
+const INP_NONE: i32   = 0i32
+const INP_GAME: i32   = 1i32
+const INP_DKEY: i32   = 2i32
+const INP_RPCS3: i32  = 3i32
+const INP_DEST: i32   = 4i32
+
+// Async install state machine stages
+const STAGE_IDLE: i32          = 0i32
+const STAGE_REQ_PY: i32        = 1i32
+const STAGE_REQ_VS: i32        = 2i32
+const STAGE_EXTRACT_PORT: i32  = 3i32
+const STAGE_EXTRACT_ISO: i32   = 4i32
+const STAGE_RUN_CLI: i32       = 5i32
+const STAGE_SHORTCUTS: i32     = 6i32
+const STAGE_FINISHED: i32      = 7i32
+const STAGE_FAILED: i32        = 8i32
+
+pub struct WizardState {
+    pub page: i32
+    pub self_exe: str
+    pub self_dir: str
+    pub has_payload: bool
+    pub payload_count: u64
+    pub payload_bytes: u64
+
+    // Existing install detection
+    pub existing_dir: str
+    pub update_mode: bool
+
+    // Requirements page
+    pub reqs_checked: bool
+    pub py_ok: bool
+    pub py_msg: str
+    pub vs_ok: bool
+    pub vs_msg: str
+    pub winget_ok: bool
+    pub req_status: str
+
+    // Your Game page
+    pub use_iso: bool
+    pub game_path: str
+    pub dkey_path: str
+    pub rpcs3_path: str
+    pub game_ok: bool
+    pub game_needs_key: bool
+    pub game_needs_rpcs3: bool
+    pub game_title: str
+    pub game_title_id: str
+    pub game_copy_bytes: u64
+    pub game_msg: str
+
+    // Install Location page
+    pub dest_dir: str
+    pub free_bytes: u64
+    pub has_free_bytes: bool
+    pub desktop_shortcut: bool
+    pub start_menu: bool
+
+    // Input & hover state
+    pub focused_input: i32
+    pub mouse_x: i32
+    pub mouse_y: i32
+    pub tick: u64
+    pub toast: str
+
+    // Async execution state
+    pub stage: i32
+    pub progress: f32
+    pub phase_title: str
+    pub phase_detail: str
+    pub error_msg: str
+    pub log_lines: Vec<str>
+    pub log_scroll: i32
+    pub auto_scroll: bool
+    pub proc_h: u64
+    pub proc_t: u64
+    pub log_file: str
+    pub log_byte_pos: u64
+    pub extracted_game_dir: str
+}
+
+pub fn WizardState.new(
+    self_exe: str,
+    self_dir: str,
+    has_payload: bool,
+    payload_count: u64,
+    payload_bytes: u64,
+) -> WizardState needs { std.sys.Env, std.sys.Fs } {
+    let existing = infamous_installer.setup.auto_detect_install_dir(GAME_TITLE, self_dir) ?? ""
+    let def_dest = if !has_payload && self_dir.len() > 0u64 && infamous_installer.util.is_file(infamous_installer.util.join_slash(self_dir, "installer/infamous.toml")) {
+        self_dir.clone()
+    } else if existing.len() > 0u64 {
+        existing.clone()
+    } else {
+        infamous_installer.setup.default_location(GAME_TITLE)
+    }
+    let rpcs3 = infamous_installer.setup.find_rpcs3() ?? ""
+    WizardState {
+        page: PAGE_WELCOME,
+        self_exe: self_exe.clone(),
+        self_dir: self_dir.clone(),
+        has_payload,
+        payload_count,
+        payload_bytes,
+        existing_dir: existing,
+        update_mode: false,
+        reqs_checked: false,
+        py_ok: false,
+        py_msg: "Not checked yet",
+        vs_ok: false,
+        vs_msg: "Not checked yet",
+        winget_ok: false,
+        req_status: "",
+        use_iso: false,
+        game_path: "",
+        dkey_path: "",
+        rpcs3_path: rpcs3,
+        game_ok: false,
+        game_needs_key: false,
+        game_needs_rpcs3: false,
+        game_title: "",
+        game_title_id: "",
+        game_copy_bytes: 0u64,
+        game_msg: "Choose your BCES00220 game folder (containing PS3_GAME) or .iso disc image.",
+        dest_dir: def_dest,
+        free_bytes: 0u64,
+        has_free_bytes: false,
+        desktop_shortcut: true,
+        start_menu: true,
+        focused_input: INP_NONE,
+        mouse_x: -1i32,
+        mouse_y: -1i32,
+        tick: 0u64,
+        toast: "",
+        stage: STAGE_IDLE,
+        progress: 0.0f32,
+        phase_title: "Ready",
+        phase_detail: "",
+        error_msg: "",
+        log_lines: [],
+        log_scroll: 0i32,
+        auto_scroll: true,
+        proc_h: 0u64,
+        proc_t: 0u64,
+        log_file: "",
+        log_byte_pos: 0u64,
+        extracted_game_dir: "",
+    }
+}
+
+priv fn wz_log(mut st: WizardState, line: str) {
+    let clean = infamous_installer.util.trim_trailing_cr(line)
+    if clean.len() == 0u64 { return }
+    st.log_lines.push(clean.clone())
+    if st.log_lines.len() > 2000u64 {
+        let trimmed: Vec<str> = []
+        let start = st.log_lines.len() - 1500u64
+        for i in start..st.log_lines.len() {
+            trimmed.push(st.log_lines[i].clone())
+        }
+        st.log_lines = trimmed
+    }
+    if st.auto_scroll {
+        let vis = 15i32
+        let n = st.log_lines.len().to_i32()
+        st.log_scroll = if n > vis { n - vis } else { 0i32 }
+    }
+}
+
+pub fn wz_refresh_reqs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match infamous_installer.setup.check_python_status() {
+        .Ok(m) => { st.py_ok = true; st.py_msg = m }
+        .Missing(m) => { st.py_ok = false; st.py_msg = m }
+        _ => { st.py_ok = false; st.py_msg = "Python 3.10+ not found" }
+    }
+    match infamous_installer.setup.check_build_tools_status() {
+        .Ok(m) => { st.vs_ok = true; st.vs_msg = m }
+        .Missing(m) => { st.vs_ok = false; st.vs_msg = m }
+        _ => { st.vs_ok = false; st.vs_msg = "Visual Studio 2022 Build Tools + Clang not found" }
+    }
+    st.winget_ok = infamous_installer.setup.has_winget()
+    st.reqs_checked = true
+}
+
+pub fn wz_validate_game(mut st: WizardState) needs { std.sys.Fs } {
+    let gp = st.game_path.trim()
+    st.game_ok = false
+    st.game_needs_key = false
+    st.game_needs_rpcs3 = false
+    st.game_title = ""
+    st.game_title_id = ""
+    st.game_copy_bytes = 0u64
+    if gp.len() == 0u64 {
+        st.game_msg = if st.use_iso {
+            "Choose your PS3 .iso disc image for inFamous (BCES00220)."
+        } else {
+            "Choose your BCES00220 game folder (the folder containing PS3_GAME)."
+        }
+        return
+    }
+    let src = if st.use_iso {
+        let dk: Option<str> = if st.dkey_path.trim().len() > 0u64 {
+            .Some(st.dkey_path.trim())
+        } else {
+            let auto_dk = infamous_installer.util.with_extension(gp, "dkey")
+            if infamous_installer.util.is_file(auto_dk) {
+                st.dkey_path = auto_dk.clone()
+                .Some(auto_dk)
+            } else {
+                .None
+            }
+        }
+        infamous_installer.setup.GameSource.Iso { path: gp.clone(), key: dk }
+    } else {
+        infamous_installer.setup.GameSource.Folder(gp.clone())
+    }
+    let title_ids: Vec<str> = ["BCES00220"]
+    match infamous_installer.setup.check_game(src, title_ids) {
+        .Ok(info) => {
+            st.game_ok = true
+            st.game_title = info.title.clone()
+            st.game_title_id = info.title_id.clone()
+            st.game_copy_bytes = info.copy_bytes
+            st.game_needs_rpcs3 = info.needs_rpcs3
+            st.game_msg = if info.needs_rpcs3 {
+                "Verified ${info.title} [${info.title_id}] -- EBOOT.BIN is encrypted; select rpcs3.exe below to decrypt it."
+            } else {
+                "Verified ${info.title} [${info.title_id}] -- EBOOT.elf is ready!"
+            }
+        }
+        .Err(prob) => {
+            st.game_ok = false
+            st.game_needs_key = prob is .NeedsKey | .BadKey
+            st.game_msg = prob.display()
+        }
+    }
+}
+
+pub fn wz_refresh_space(mut st: WizardState) needs { std.sys.Fs, std.sys.Process } {
+    if infamous_installer.util.free_space(st.dest_dir) is .Some(b) {
+        st.free_bytes = b
+        st.has_free_bytes = true
+    } else {
+        st.has_free_bytes = false
+    }
+}
+
+priv fn wz_get_input(st: WizardState, which: i32) -> str {
+    if which == INP_GAME { st.game_path.clone() }
+    else if which == INP_DKEY { st.dkey_path.clone() }
+    else if which == INP_RPCS3 { st.rpcs3_path.clone() }
+    else if which == INP_DEST { st.dest_dir.clone() }
+    else { "" }
+}
+
+priv fn wz_set_input(mut st: WizardState, which: i32, val: str) needs { std.sys.Fs, std.sys.Process } {
+    if which == INP_GAME {
+        st.game_path = val.clone()
+        wz_validate_game(mut st)
+    } else if which == INP_DKEY {
+        st.dkey_path = val.clone()
+        wz_validate_game(mut st)
+    } else if which == INP_RPCS3 {
+        st.rpcs3_path = val.clone()
+    } else if which == INP_DEST {
+        st.dest_dir = val.clone()
+        wz_refresh_space(mut st)
+    }
+}
+
+priv fn wz_quote_win_arg(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    b.push_byte('"')
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == '"' {
+            b.push_str("\\\"")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte('"')
+    b.into_str_lossy()
+}
+
+priv fn wz_build_cmd_redirect(prog: str, args: Vec<str>, log_file: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("cmd.exe /d /s /c \"")
+    b.push_str(wz_quote_win_arg(prog))
+    for i in 0u64..args.len() {
+        b.push_byte(' ')
+        b.push_str(wz_quote_win_arg(args[i]))
+    }
+    b.push_str(" > ")
+    b.push_str(wz_quote_win_arg(log_file))
+    b.push_str(" 2>&1\"")
+    b.into_str_lossy()
+}
+
+priv fn wz_start_bg_proc(mut st: WizardState, prog: str, args: Vec<str>, cwd: str, log_path: str) -> bool needs { std.sys.Fs, Win32 } {
+    let _ = try infamous_installer.util.ensure_parent(log_path)
+    let _ = try infamous_installer.util.write_text(log_path, "")
+    st.log_file = log_path.clone()
+    st.log_byte_pos = 0u64
+    let cmdline = wz_build_cmd_redirect(prog, args, log_path)
+    let (hp, ht) = win32_spawn_hidden(cmdline, cwd)
+    if hp == 0u64 {
+        st.error_msg = "Failed to start $prog."
+        wz_log(mut st, "ERROR: Failed to start $prog")
+        return false
+    }
+    st.proc_h = hp
+    st.proc_t = ht
+    true
+}
+
+priv fn wz_parse_ninja_line(mut st: WizardState, line: str) {
+    let t = line.trim()
+    if t.starts_with("[") {
+        let pair = std.text.split_once(t[1u64..], "]") catch { _ => return }
+        let nm = std.text.split_once(pair.before, "/") catch { _ => return }
+        let n = infamous_installer.util.parse_u64_radix(nm.before.trim(), 10u8) catch { _ => return }
+        let m = infamous_installer.util.parse_u64_radix(nm.after.trim(), 10u8) catch { _ => return }
+        if m > 0u64 && n <= m {
+            st.progress = 0.58f32 + 0.40f32 * (n.to_f32() / m.to_f32())
+            st.phase_title = "Compiling the game (part $n of $m)"
+            st.phase_detail = pair.after.trim()
+        }
+    }
+}
+
+priv fn wz_pump_log_file(mut st: WizardState) needs { std.sys.Fs } {
+    if st.log_file.len() == 0u64 { return }
+    let data = std.sys.Fs.read(st.log_file) catch { _ => return }
+    if data.len() <= st.log_byte_pos { return }
+    let slice_b = std.bytes.Bytes.with_capacity(data.len() - st.log_byte_pos)
+    for i in st.log_byte_pos..data.len() {
+        slice_b.push_byte(data[i])
+    }
+    let text = slice_b.into_str_lossy()
+    // Only consume up to the last newline so partial lines aren't split.
+    let last_nl: u64 = 0u64
+    let has_nl = false
+    for i in 0u64..text.len() {
+        if text.byte(i) == '\n' {
+            last_nl = i + 1u64
+            has_nl = true
+        }
+    }
+    if !has_nl { return }
+    st.log_byte_pos += last_nl
+    let chunk: str = text[0u64..last_nl]
+    let lines = std.text.lines(chunk)
+    for i in 0u64..lines.len() {
+        let l = infamous_installer.util.trim_trailing_cr(lines[i])
+        if l.len() == 0u64 { continue }
+        let t = l.trim()
+        if t.starts_with("==> ") {
+            let h: str = t[4u64..]
+            if infamous_installer.setup.phase_for(h) is .Some(pi) {
+                st.progress = pi.fraction
+                st.phase_title = pi.label.clone()
+                st.phase_detail = ""
+            }
+        } else if t.starts_with("[") {
+            wz_parse_ninja_line(mut st, t)
+        } else if t.starts_with("Lifting") || t.contains("lifted ") || t.starts_with("Writing") {
+            st.phase_detail = t.clone()
+        }
+        wz_log(mut st, l.clone())
+    }
+}
+
+priv fn wz_flush_remaining_log(mut st: WizardState) needs { std.sys.Fs } {
+    if st.log_file.len() == 0u64 { return }
+    let data = std.sys.Fs.read(st.log_file) catch { _ => return }
+    if data.len() <= st.log_byte_pos { return }
+    let slice_b = std.bytes.Bytes.with_capacity(data.len() - st.log_byte_pos)
+    for i in st.log_byte_pos..data.len() {
+        slice_b.push_byte(data[i])
+    }
+    st.log_byte_pos = data.len()
+    let lines = std.text.lines(slice_b.into_str_lossy())
+    for i in 0u64..lines.len() {
+        wz_log(mut st, lines[i])
+    }
+}
+
+priv fn wz_begin_install(mut st: WizardState) {
+    st.page = PAGE_INSTALL
+    st.stage = STAGE_EXTRACT_PORT
+    st.progress = 0.01f32
+    st.phase_title = if st.update_mode { "Updating PC port files..." } else { "Extracting PC port files..." }
+    st.phase_detail = st.dest_dir.clone()
+    st.error_msg = ""
+    st.log_lines = []
+    st.log_scroll = 0i32
+    st.auto_scroll = true
+    st.extracted_game_dir = ""
+    wz_log(mut st, "inFamous Setup $SETUP_VERSION (Pure Blood)")
+    wz_log(mut st, "Target folder: ${st.dest_dir}")
+}
+
+priv fn wz_step_jobs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32 } {
+    if st.stage == STAGE_IDLE || st.stage == STAGE_FINISHED || st.stage == STAGE_FAILED {
+        return
+    }
+
+    // Requirements auto-installers (running on PAGE_REQS)
+    if st.stage == STAGE_REQ_PY || st.stage == STAGE_REQ_VS {
+        wz_pump_log_file(mut st)
+        if win32_poll_process(st.proc_h) is .Some(code) {
+            wz_flush_remaining_log(mut st)
+            win32_close_proc(st.proc_h, st.proc_t)
+            st.proc_h = 0u64
+            st.proc_t = 0u64
+            let was_py = st.stage == STAGE_REQ_PY
+            st.stage = STAGE_IDLE
+            wz_refresh_reqs(mut st)
+            if code == 0u32 || (was_py && st.py_ok) || (!was_py && st.vs_ok) {
+                st.req_status = if was_py { "Python 3.12 installed successfully." } else { "Visual Studio Build Tools installed successfully." }
+            } else {
+                st.req_status = "Installer exited with code $code. Click Re-check or install manually."
+            }
+        }
+        return
+    }
+
+    // Stage 1: Extract embedded payload or copy portable tree into dest_dir
+    if st.stage == STAGE_EXTRACT_PORT {
+        let dest = st.dest_dir.trim()
+        if dest.len() == 0u64 {
+            st.stage = STAGE_FAILED
+            st.error_msg = "Install location cannot be empty."
+            return
+        }
+        let _ = try std.sys.Fs.make_dir_all(dest)
+        if st.has_payload {
+            let res: Result<u64, str> = try {
+                let placed = infamous_installer.setup.place_files(.Embedded(st.self_exe.clone()), dest.clone())?
+                let _ = infamous_installer.setup.remove_internal_documents(dest.clone())
+                .Ok(placed.len())
+            } catch {
+                infamous_installer.util.InstallError { msg } => .Err(msg),
+            }
+            match res {
+                .Ok(cnt) => {
+                    wz_log(mut st, "Extracted $cnt port files to $dest")
+                }
+                .Err(msg) => {
+                    st.stage = STAGE_FAILED
+                    st.error_msg = "Extraction failed: $msg"
+                    wz_log(mut st, "ERROR: $msg")
+                    return
+                }
+            }
+        } else {
+            // Portable mode: if installing in-place, files are already here; otherwise verify manifest exists.
+            let mpath = infamous_installer.util.join_slash(dest, "installer/infamous.toml")
+            if !infamous_installer.util.is_file(mpath) {
+                let src_m = infamous_installer.util.join_slash(st.self_dir, "installer/infamous.toml")
+                if infamous_installer.util.is_file(src_m) {
+                    let exp_res: Result<u64, str> = try {
+                        let sum = infamous_installer.cli.cmd_export(st.self_dir.clone(), dest.clone())?
+                        .Ok(sum.files)
+                    } catch {
+                        infamous_installer.util.InstallError { msg } => .Err(msg),
+                    }
+                    match exp_res {
+                        .Ok(cnt) => {
+                            let _ = try infamous_installer.util.copy_file(
+                                infamous_installer.util.join_slash(st.self_dir, "inFamous.exe"),
+                                infamous_installer.util.join_slash(dest, "inFamous.exe"),
+                            )
+                            let _ = try infamous_installer.util.copy_file(
+                                infamous_installer.util.join_slash(st.self_dir, "SDL3.dll"),
+                                infamous_installer.util.join_slash(dest, "SDL3.dll"),
+                            )
+                            let _ = try infamous_installer.util.copy_file(
+                                infamous_installer.util.join_slash(st.self_dir, "installer/infamous-installer.exe"),
+                                infamous_installer.util.join_slash(dest, "installer/infamous-installer.exe"),
+                            )
+                            wz_log(mut st, "Copied $cnt portable port files to $dest")
+                        }
+                        .Err(msg) => {
+                            st.stage = STAGE_FAILED
+                            st.error_msg = "Copy failed: $msg"
+                            wz_log(mut st, "ERROR: $msg")
+                            return
+                        }
+                    }
+                } else {
+                    st.stage = STAGE_FAILED
+                    st.error_msg = "Missing installer/infamous.toml in $dest."
+                    wz_log(mut st, "ERROR: installer/infamous.toml not found")
+                    return
+                }
+            } else {
+                wz_log(mut st, "Using port files already present in $dest")
+            }
+        }
+
+        st.progress = 0.05f32
+        let cli_exe = infamous_installer.util.join_slash(dest, "installer/infamous-installer.exe")
+        if !infamous_installer.util.is_file(cli_exe) {
+            st.stage = STAGE_FAILED
+            st.error_msg = "installer/infamous-installer.exe is missing in $dest."
+            return
+        }
+
+        // Next stage: ISO extraction (if fresh install with .iso) or directly invoke CLI install/update
+        if !st.update_mode && st.use_iso {
+            let iso_out = infamous_installer.util.join_slash(dest, LINK_NAME)
+            st.extracted_game_dir = iso_out.clone()
+            let iargs: Vec<str> = ["extract-iso", "--iso", st.game_path.trim(), "--out", iso_out.clone()]
+            if st.dkey_path.trim().len() > 0u64 {
+                iargs.push("--dkey")
+                iargs.push(st.dkey_path.trim())
+            }
+            st.phase_title = "Extracting game files from your PS3 disc image..."
+            st.phase_detail = st.game_path.trim()
+            wz_log(mut st, "Extracting ISO -> $iso_out")
+            let logp = infamous_installer.util.join_slash(dest, ".installer/setup-iso.log")
+            if wz_start_bg_proc(mut st, cli_exe, iargs, dest, logp) {
+                st.stage = STAGE_EXTRACT_ISO
+            } else {
+                st.stage = STAGE_FAILED
+            }
+        } else {
+            st.extracted_game_dir = st.game_path.trim()
+            wz_launch_cli_stage(mut st, dest, cli_exe)
+        }
+        return
+    }
+
+    // Stage 2: Poll ISO extraction
+    if st.stage == STAGE_EXTRACT_ISO {
+        wz_pump_log_file(mut st)
+        if st.progress < 0.24f32 {
+            st.progress += 0.001f32
+        }
+        if win32_poll_process(st.proc_h) is .Some(code) {
+            wz_flush_remaining_log(mut st)
+            win32_close_proc(st.proc_h, st.proc_t)
+            st.proc_h = 0u64
+            st.proc_t = 0u64
+            if code != 0u32 {
+                st.stage = STAGE_FAILED
+                st.error_msg = "ISO extraction failed (exit code $code). See the log below."
+                return
+            }
+            st.progress = 0.25f32
+            let dest = st.dest_dir.trim()
+            let cli_exe = infamous_installer.util.join_slash(dest, "installer/infamous-installer.exe")
+            wz_launch_cli_stage(mut st, dest, cli_exe)
+        }
+        return
+    }
+
+    // Stage 3: Poll infamous-installer.exe install / update
+    if st.stage == STAGE_RUN_CLI {
+        wz_pump_log_file(mut st)
+        if win32_poll_process(st.proc_h) is .Some(code) {
+            wz_flush_remaining_log(mut st)
+            win32_close_proc(st.proc_h, st.proc_t)
+            st.proc_h = 0u64
+            st.proc_t = 0u64
+            if code != 0u32 {
+                st.stage = STAGE_FAILED
+                st.error_msg = "Installer exited with code $code. Review the log below (click Copy Log to share)."
+                return
+            }
+            st.stage = STAGE_SHORTCUTS
+            st.progress = 0.99f32
+            st.phase_title = "Creating shortcuts..."
+            st.phase_detail = ""
+        }
+        return
+    }
+
+    // Stage 4: Create Desktop & Start Menu shortcuts and finish
+    if st.stage == STAGE_SHORTCUTS {
+        let dest = st.dest_dir.trim()
+        // Copy ourselves as `<dest>/inFamous Setup.exe` if running standalone from Downloads without overwriting ourself
+        if st.has_payload {
+            let dst_setup = infamous_installer.util.join_slash(dest, "$GAME_TITLE Setup.exe")
+            if !infamous_installer.util.is_file(dst_setup) {
+                let _ = try infamous_installer.util.copy_file(st.self_exe, dst_setup)
+            }
+        }
+        let sc_logs = infamous_installer.setup.create_install_shortcuts(dest, GAME_TITLE, st.desktop_shortcut, st.start_menu)
+        for i in 0u64..sc_logs.len() {
+            wz_log(mut st, sc_logs[i])
+        }
+        st.progress = 1.0f32
+        st.phase_title = "Installation complete!"
+        st.phase_detail = dest.clone()
+        st.stage = STAGE_FINISHED
+        st.page = PAGE_DONE
+    }
+}
+
+priv fn wz_launch_cli_stage(mut st: WizardState, dest: str, cli_exe: str) needs { std.sys.Fs, Win32 } {
+    let args: Vec<str> = []
+    if st.update_mode && !st.has_payload {
+        args.push("update")
+        args.push("--root")
+        args.push(dest.clone())
+        args.push("-y")
+        st.phase_title = "Checking GitHub for updates & rebuilding..."
+    } else {
+        args.push("install")
+        args.push("--root")
+        args.push(dest.clone())
+        if st.extracted_game_dir.len() > 0u64 {
+            args.push("--game")
+            args.push(st.extracted_game_dir.clone())
+        }
+        if st.rpcs3_path.trim().len() > 0u64 {
+            args.push("--rpcs3")
+            args.push(st.rpcs3_path.trim())
+        }
+        args.push("-y")
+        st.phase_title = if st.update_mode { "Rebuilding inFamous with the latest 1.2.3 fixes..." } else { "Preparing Python, lifting game code & compiling..." }
+    }
+    st.phase_detail = "This step compiles inFamousRecomp.exe — keep this window open."
+    wz_log(mut st, "Running: ${infamous_installer.util.show_cmd(cli_exe, args)}")
+    let logp = infamous_installer.util.join_slash(dest, ".installer/setup-install.log")
+    if wz_start_bg_proc(mut st, cli_exe, args, dest, logp) {
+        st.stage = STAGE_RUN_CLI
+    } else {
+        st.stage = STAGE_FAILED
+    }
+}
+
+// ============================================================================
+// Wizard Rendering (920 x 620 — identical on Win32 & off-screen --preview)
+// ============================================================================
+
+pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardState) -> Vec<HitBox> {
+    let hits: Vec<HitBox> = []
+    let mx = st.mouse_x
+    let my = st.mouse_y
+    let blink = ((st.tick / 18u64) % 2u64) == 0u64
+
+    // Main background + left sidebar
+    sw_fill_rect(mut fb, 0i32, 0i32, SW_W, SW_H, C_BG)
+    sw_fill_grad_v(mut fb, 0i32, 0i32, SW_SIDE_W, SW_H, 0xFF0A0F18u32, C_SIDE)
+    sw_fill_rect(mut fb, SW_SIDE_W - 1i32, 0i32, 1i32, SW_H, C_BORDER)
+
+    // Sidebar header
+    lfont_draw(mut fb, 24i32, 26i32, LF_SERIF_24, "inFAMOUS", C_WHITE, 1i32, -1i32, true)
+    lfont_draw(mut fb, 24i32, 56i32, LF_MONO_12, "PC SETUP  //  v$SETUP_VERSION", C_CYAN, 0i32, -1i32, false)
+    sw_fill_rect(mut fb, 24i32, 80i32, SW_SIDE_W - 48i32, 1i32, C_BORDER)
+
+    // Step list
+    let step_names: [str; 6] = [
+        "1. Welcome",
+        "2. Requirements",
+        "3. Your Game",
+        "4. Install Location",
+        "5. Installing",
+        "6. Done",
+    ]
+    for si in 0i32..6i32 {
+        let sy = 104i32 + si * 42i32
+        let active = st.page == si
+        let done = st.page > si
+        if active {
+            sw_fill_rect(mut fb, 14i32, sy, SW_SIDE_W - 28i32, 34i32, 0xFF13243Au32)
+            sw_fill_rect(mut fb, 14i32, sy, 3i32, 34i32, C_CYAN_HI)
+        }
+        let dot_c = if active { C_CYAN_HI } else if done { C_OK } else { C_DIM }
+        sw_diamond(mut fb, 30i32, sy + 17i32, 4i32, dot_c)
+        let tc = if active { C_WHITE } else if done { C_OK } else { C_MUTED }
+        lfont_draw(mut fb, 44i32, sy + 9i32, if active { LF_SANS_14B } else { LF_SANS_12 }, step_names[si.to_u64()], tc, 0i32, -1i32, active)
+    }
+
+    // Sidebar footer
+    sw_fill_rect(mut fb, 24i32, SW_H - 86i32, SW_SIDE_W - 48i32, 1i32, C_BORDER)
+    let mode_lbl = if st.has_payload {
+        "Embedded: ${st.payload_count} files"
+    } else {
+        "Mode: Portable Folder"
+    }
+    lfont_draw(mut fb, 24i32, SW_H - 72i32, LF_MONO_12, mode_lbl, C_MUTED, 0i32, -1i32, false)
+    lfont_draw(mut fb, 24i32, SW_H - 52i32, LF_MONO_12, "100% Pure Blood", C_CYAN, 0i32, -1i32, false)
+    let _hr = sw_hit_add(mut hits, mx, my, 20i32, SW_H - 36i32, SW_SIDE_W - 40i32, 24i32, H_OPEN_REPO, 0i32)
+    lfont_draw(mut fb, 24i32, SW_H - 32i32, LF_MONO_12, "IHaveTheMoonlight", C_DIM, 0i32, -1i32, false)
+
+    // Content area geometry
+    let cx = SW_SIDE_W + 32i32
+    let cw = SW_W - SW_SIDE_W - 64i32
+    let footer_y = SW_H - 68i32
+    sw_fill_rect(mut fb, SW_SIDE_W, footer_y - 12i32, SW_W - SW_SIDE_W, 1i32, C_BORDER)
+
+    if st.page == PAGE_WELCOME {
+        lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, "Welcome to inFAMOUS PC", C_WHITE, 0i32, -1i32, true)
+        let _ = sw_draw_wrapped(
+            mut fb, cx, 66i32, cw, LF_SANS_12,
+            "This wizard installs inFAMOUSreborn $SETUP_VERSION (Pure Blood Edition) and builds a native Windows PC version from your own PS3 copy of inFamous (BCES00220). Your saves, settings, and shader cache are always preserved.",
+            C_TEXT, 4i32,
+        )
+
+        if st.existing_dir.len() > 0u64 {
+            sw_card(mut fb, cx, 132i32, cw, 140i32, C_OK_BG, C_OK)
+            lfont_draw(mut fb, cx + 18i32, 146i32, LF_SANS_14B, "Existing installation detected", C_OK, 0i32, -1i32, false)
+            lfont_draw(mut fb, cx + 18i32, 170i32, LF_MONO_12, sw_fit_left(st.existing_dir, LF_MONO_12, cw - 36i32), C_WHITE, 0i32, -1i32, false)
+            let _ = sw_draw_wrapped(
+                mut fb, cx + 18i32, 192i32, cw - 36i32, LF_SANS_12,
+                "Update your existing installation to v$SETUP_VERSION (fixes native Windows/NVIDIA FPS, removes cursor lock, and keeps all your saves).",
+                C_TEXT, 2i32,
+            )
+            sw_button(mut fb, mut hits, mx, my, cx + 18i32, 234i32, 236i32, 28i32, "Update Existing Install", true, false, H_UPDATE_EXISTING, 0i32)
+        } else {
+            sw_card(mut fb, cx, 132i32, cw, 128i32, C_CARD, C_BORDER)
+            lfont_draw(mut fb, cx + 18i32, 148i32, LF_SANS_14B, "Already have inFamous PC installed?", C_CYAN_HI, 0i32, -1i32, false)
+            let _ = sw_draw_wrapped(
+                mut fb, cx + 18i32, 174i32, cw - 36i32, LF_SANS_12,
+                "If you already installed an earlier version (1.1 / 1.2) in a custom folder, pick it below to update in place without losing saves.",
+                C_MUTED, 2i32,
+            )
+            sw_button(mut fb, mut hits, mx, my, cx + 18i32, 218i32, 240i32, 28i32, "Browse Existing Install...", false, false, H_BROWSE_EXISTING, 0i32)
+        }
+
+        // What you'll need card
+        let wy = 286i32
+        sw_card(mut fb, cx, wy, cw, 218i32, C_CARD, C_BORDER)
+        lfont_draw(mut fb, cx + 18i32, wy + 16i32, LF_SANS_14B, "What this setup will do", C_WHITE, 0i32, -1i32, false)
+        let bullets: [str; 5] = [
+            "1. Check Python 3.10+ and Visual Studio C++ / Clang Build Tools (auto-install available).",
+            "2. Verify your PS3 copy of inFamous (BCES00220) -- folder (PS3_GAME) or .iso + .dkey.",
+            "3. Lift your game's code, apply the PC port patches, and compile inFamousRecomp.exe.",
+            "4. Install the Pure-Blood Conduit Launcher (inFamous.exe) + native ps3_blood_bridge.dll.",
+            "5. Create Desktop and Start Menu shortcuts so you can launch in one click.",
+        ]
+        for bi in 0u64..5u64 {
+            let by = wy + 48i32 + bi.to_i32() * 30i32
+            lfont_draw(mut fb, cx + 20i32, by, LF_SANS_12, bullets[bi], C_TEXT, 0i32, -1i32, false)
+        }
+
+        sw_button(mut fb, mut hits, mx, my, cx, footer_y, 110i32, 38i32, "Close", false, false, H_CLOSE, 0i32)
+        sw_button(mut fb, mut hits, mx, my, cx + cw - 170i32, footer_y, 170i32, 38i32, "Get Started ->", true, false, H_NEXT, 0i32)
+    } else if st.page == PAGE_REQS {
+        lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, "Requirements", C_WHITE, 0i32, -1i32, true)
+        let _ = sw_draw_wrapped(
+            mut fb, cx, 66i32, cw, LF_SANS_12,
+            "Building the game from your PS3 copy requires Python 3.10+ and Visual Studio 2022 Build Tools (Clang + CMake + Ninja). Both are free from Microsoft and python.org.",
+            C_TEXT, 2i32,
+        )
+
+        let busy = st.stage == STAGE_REQ_PY || st.stage == STAGE_REQ_VS
+
+        // Python card
+        let py_bg = if st.py_ok { C_OK_BG } else { C_WARN_BG }
+        let py_br = if st.py_ok { C_OK } else { C_WARN }
+        sw_card(mut fb, cx, 118i32, cw, 122i32, py_bg, py_br)
+        lfont_draw(mut fb, cx + 18i32, 132i32, LF_SANS_14B, "Python 3.10+", C_WHITE, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + cw - 18i32, 132i32, LF_MONO_12, if st.py_ok { "READY" } else { "MISSING" }, py_br, 0i32, 1i32, false)
+        let _ = sw_draw_wrapped(mut fb, cx + 18i32, 156i32, cw - 36i32, LF_SANS_12, st.py_msg, C_TEXT, 2i32)
+        if !st.py_ok {
+            sw_button(mut fb, mut hits, mx, my, cx + 18i32, 202i32, 210i32, 28i32, if st.stage == STAGE_REQ_PY { "Installing Python..." } else { "Install Python 3.12" }, true, busy, H_INSTALL_PY, 0i32)
+        }
+
+        // Build Tools card
+        let vs_bg = if st.vs_ok { C_OK_BG } else { C_WARN_BG }
+        let vs_br = if st.vs_ok { C_OK } else { C_WARN }
+        sw_card(mut fb, cx, 252i32, cw, 148i32, vs_bg, vs_br)
+        lfont_draw(mut fb, cx + 18i32, 266i32, LF_SANS_14B, "Visual Studio 2022 C++ / Clang / CMake / Ninja", C_WHITE, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + cw - 18i32, 266i32, LF_MONO_12, if st.vs_ok { "READY" } else { "MISSING" }, vs_br, 0i32, 1i32, false)
+        let _ = sw_draw_wrapped(mut fb, cx + 18i32, 290i32, cw - 36i32, LF_SANS_12, st.vs_msg, C_TEXT, 3i32)
+        if !st.vs_ok {
+            sw_button(mut fb, mut hits, mx, my, cx + 18i32, 360i32, 250i32, 28i32, if st.stage == STAGE_REQ_VS { "Installing Build Tools..." } else { "Install VS Build Tools" }, true, busy, H_INSTALL_VS, 0i32)
+        }
+
+        // Status / mini-log area
+        sw_card(mut fb, cx, 412i32, cw, 108i32, C_INPUT, C_BORDER)
+        let status_hdr = if busy {
+            "Installing prerequisite (please wait, may prompt for administrator permission)..."
+        } else if st.req_status.len() > 0u64 {
+            st.req_status.clone()
+        } else if st.py_ok && st.vs_ok {
+            "All prerequisites are ready! Click Next to select your PS3 game files."
+        } else {
+            "Install any missing tool above, then click Re-check."
+        }
+        lfont_draw(mut fb, cx + 14i32, 422i32, LF_SANS_12, sw_fit_left(status_hdr, LF_SANS_12, cw - 28i32), if st.py_ok && st.vs_ok { C_OK } else { C_CYAN_HI }, 0i32, -1i32, false)
+        let start_l = if st.log_lines.len() > 3u64 { st.log_lines.len() - 3u64 } else { 0u64 }
+        let ly = 446i32
+        for li in start_l..st.log_lines.len() {
+            lfont_draw(mut fb, cx + 14i32, ly, LF_MONO_12, sw_fit_left(st.log_lines[li], LF_MONO_12, cw - 28i32), C_MUTED, 0i32, -1i32, false)
+            ly += 18i32
+        }
+
+        sw_button(mut fb, mut hits, mx, my, cx, footer_y, 100i32, 38i32, "<- Back", false, busy, H_BACK, 0i32)
+        sw_button(mut fb, mut hits, mx, my, cx + 112i32, footer_y, 120i32, 38i32, "Re-check", false, busy, H_RECHECK_REQS, 0i32)
+        if !st.py_ok || !st.vs_ok {
+            sw_button(mut fb, mut hits, mx, my, cx + cw - 310i32, footer_y, 150i32, 38i32, "Continue Anyway", false, busy, H_CONTINUE_ANYWAY, 0i32)
+        }
+        sw_button(mut fb, mut hits, mx, my, cx + cw - 144i32, footer_y, 144i32, 38i32, "Next ->", true, busy || !st.py_ok || !st.vs_ok, H_NEXT, 0i32)
+    } else if st.page == PAGE_GAME {
+        lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, "Your PS3 Copy of inFAMOUS", C_WHITE, 0i32, -1i32, true)
+        let _ = sw_draw_wrapped(
+            mut fb, cx, 66i32, cw, LF_SANS_12,
+            "Select your European BCES00220 disc dump folder (containing PS3_GAME) or a PS3 .iso disc image. Click Browse or paste a path with Ctrl+V.",
+            C_TEXT, 2i32,
+        )
+
+        // Source mode pills
+        sw_pill(mut fb, mut hits, mx, my, cx, 114i32, 220i32, 34i32, "Game Folder (PS3_GAME)", !st.use_iso, H_MODE_FOLDER, 0i32)
+        sw_pill(mut fb, mut hits, mx, my, cx + 232i32, 114i32, 220i32, 34i32, "Disc Image (.iso)", st.use_iso, H_MODE_ISO, 0i32)
+
+        // Path input + Browse button
+        let glbl = if st.use_iso { "PS3 Disc Image (.iso)" } else { "Game Folder (containing PS3_GAME)" }
+        lfont_draw(mut fb, cx, 164i32, LF_SANS_14B, glbl, C_TEXT, 0i32, -1i32, false)
+        sw_text_input(
+            mut fb, mut hits, mx, my, cx, 188i32, cw - 134i32, 34i32,
+            st.game_path, if st.use_iso { "C:\\Games\\inFamous.iso" } else { "C:\\Games\\Infamous (Europe) (Fr,De,Es,It,Nl)" },
+            st.focused_input == INP_GAME, blink, H_FOCUS_INPUT, INP_GAME,
+        )
+        sw_button(mut fb, mut hits, mx, my, cx + cw - 122i32, 188i32, 122i32, 34i32, "Browse...", false, false, H_BROWSE_GAME, 0i32)
+
+        let next_y = 236i32
+        if st.use_iso {
+            lfont_draw(mut fb, cx, next_y, LF_SANS_12, "Disc Key (.dkey) -- required only for encrypted ISOs (auto-detected if next to .iso)", C_MUTED, 0i32, -1i32, false)
+            sw_text_input(
+                mut fb, mut hits, mx, my, cx, next_y + 20i32, cw - 134i32, 32i32,
+                st.dkey_path, "Optional: inFamous.dkey",
+                st.focused_input == INP_DKEY, blink, H_FOCUS_INPUT, INP_DKEY,
+            )
+            sw_button(mut fb, mut hits, mx, my, cx + cw - 122i32, next_y + 20i32, 122i32, 32i32, "Browse...", false, false, H_BROWSE_DKEY, 0i32)
+            next_y += 66i32
+        }
+
+        // Validation status card
+        let v_bg = if st.game_ok { C_OK_BG } else if st.game_path.trim().len() == 0u64 { C_CARD } else { C_ERR_BG }
+        let v_br = if st.game_ok { C_OK } else if st.game_path.trim().len() == 0u64 { C_BORDER } else { C_ERR }
+        sw_card(mut fb, cx, next_y, cw, 74i32, v_bg, v_br)
+        let vhdr = if st.game_ok { "Game Verified: ${st.game_title} [${st.game_title_id}]" } else if st.game_path.trim().len() == 0u64 { "Waiting for game files" } else { "Could not verify game" }
+        lfont_draw(mut fb, cx + 16i32, next_y + 12i32, LF_SANS_14B, vhdr, if st.game_ok { C_OK } else if st.game_path.trim().len() == 0u64 { C_MUTED } else { C_ERR }, 0i32, -1i32, false)
+        let _ = sw_draw_wrapped(mut fb, cx + 16i32, next_y + 36i32, cw - 32i32, LF_SANS_12, st.game_msg, C_TEXT, 2i32)
+        next_y += 90i32
+
+        // Optional / required RPCS3 picker
+        if st.game_needs_rpcs3 || st.rpcs3_path.len() > 0u64 {
+            let r_br = if st.game_needs_rpcs3 && st.rpcs3_path.trim().len() == 0u64 { C_WARN } else { C_BORDER }
+            sw_card(mut fb, cx, next_y, cw, 92i32, C_CARD, r_br)
+            let rlbl = if st.game_needs_rpcs3 { "RPCS3 (required once to decrypt EBOOT.BIN -> EBOOT.elf)" } else { "RPCS3 (optional -- already decrypted)" }
+            lfont_draw(mut fb, cx + 16i32, next_y + 12i32, LF_SANS_14B, rlbl, if st.game_needs_rpcs3 { C_WARN } else { C_TEXT }, 0i32, -1i32, false)
+            sw_text_input(
+                mut fb, mut hits, mx, my, cx + 16i32, next_y + 42i32, cw - 154i32, 32i32,
+                st.rpcs3_path, "Path to rpcs3.exe",
+                st.focused_input == INP_RPCS3, blink, H_FOCUS_INPUT, INP_RPCS3,
+            )
+            sw_button(mut fb, mut hits, mx, my, cx + cw - 128i32, next_y + 42i32, 112i32, 32i32, "Browse...", false, false, H_BROWSE_RPCS3, 0i32)
+        }
+
+        let can_next = st.game_ok && (!st.game_needs_rpcs3 || st.rpcs3_path.trim().len() > 0u64)
+        sw_button(mut fb, mut hits, mx, my, cx, footer_y, 100i32, 38i32, "<- Back", false, false, H_BACK, 0i32)
+        sw_button(mut fb, mut hits, mx, my, cx + cw - 144i32, footer_y, 144i32, 38i32, "Next ->", true, !can_next, H_NEXT, 0i32)
+    } else if st.page == PAGE_LOC {
+        lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, "Install Location", C_WHITE, 0i32, -1i32, true)
+        let _ = sw_draw_wrapped(
+            mut fb, cx, 66i32, cw, LF_SANS_12,
+            "Choose where to install inFamous PC. An SSD with at least 8 GB free is recommended for the first build.",
+            C_TEXT, 2i32,
+        )
+
+        lfont_draw(mut fb, cx, 118i32, LF_SANS_14B, "Destination Folder", C_TEXT, 0i32, -1i32, false)
+        sw_text_input(
+            mut fb, mut hits, mx, my, cx, 144i32, cw - 134i32, 34i32,
+            st.dest_dir, "C:\\Users\\You\\Games\\inFamous PC",
+            st.focused_input == INP_DEST, blink, H_FOCUS_INPUT, INP_DEST,
+        )
+        sw_button(mut fb, mut hits, mx, my, cx + cw - 122i32, 144i32, 122i32, 34i32, "Browse...", false, false, H_BROWSE_DEST, 0i32)
+
+        // Disk space indicator
+        let need = infamous_installer.setup.space_needed(st.payload_bytes, st.game_copy_bytes)
+        let sp_txt = if st.has_free_bytes {
+            "Space needed: ~${infamous_installer.util.human_bytes(need)}   |   Available on drive: ${infamous_installer.util.human_bytes(st.free_bytes)}"
+        } else {
+            "Space needed: ~${infamous_installer.util.human_bytes(need)}"
+        }
+        let sp_col = if st.has_free_bytes && st.free_bytes < need { C_ERR } else { C_MUTED }
+        lfont_draw(mut fb, cx, 190i32, LF_MONO_12, sp_txt, sp_col, 0i32, -1i32, false)
+
+        // Shortcut checkboxes
+        sw_card(mut fb, cx, 224i32, cw, 92i32, C_CARD, C_BORDER)
+        lfont_draw(mut fb, cx + 18i32, 238i32, LF_SANS_14B, "Shortcuts", C_WHITE, 0i32, -1i32, false)
+        sw_checkbox(mut fb, mut hits, mx, my, cx + 18i32, 266i32, 260i32, st.desktop_shortcut, "Create Desktop shortcut (inFamous)", H_TOGGLE_DESKTOP, 0i32)
+        sw_checkbox(mut fb, mut hits, mx, my, cx + 310i32, 266i32, 300i32, st.start_menu, "Create Start Menu shortcuts (Play + Update)", H_TOGGLE_STARTMENU, 0i32)
+
+        // Summary card
+        sw_card(mut fb, cx, 332i32, cw, 166i32, C_CARD, C_BORDER)
+        let action_title = if st.update_mode { "Ready to Update Existing Install" } else { "Ready to Install" }
+        lfont_draw(mut fb, cx + 18i32, 348i32, LF_SANS_14B, action_title, C_CYAN_HI, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 18i32, 378i32, LF_MONO_12, "Version : inFAMOUSreborn $SETUP_VERSION (Pure Blood)", C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 18i32, 400i32, LF_MONO_12, sw_fit_left("Folder  : ${st.dest_dir}", LF_MONO_12, cw - 36i32), C_TEXT, 0i32, -1i32, false)
+        let gline = if st.update_mode {
+            "Game    : Keep existing linked BCES00220 files & saves"
+        } else {
+            "Game    : ${st.game_title} [${st.game_title_id}] (${st.game_path})"
+        }
+        lfont_draw(mut fb, cx + 18i32, 422i32, LF_MONO_12, sw_fit_left(gline, LF_MONO_12, cw - 36i32), C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 18i32, 448i32, LF_SANS_12, "First-time compilation takes ~10-20 minutes depending on your CPU. You can watch live progress.", C_MUTED, 0i32, -1i32, false)
+
+        sw_button(mut fb, mut hits, mx, my, cx, footer_y, 100i32, 38i32, "<- Back", false, false, H_BACK, 0i32)
+        let btn_lbl = if st.update_mode { "Update Now" } else { "Install Now" }
+        sw_button(mut fb, mut hits, mx, my, cx + cw - 170i32, footer_y, 170i32, 38i32, btn_lbl, true, st.dest_dir.trim().len() == 0u64, H_START_INSTALL, 0i32)
+    } else if st.page == PAGE_INSTALL {
+        let failed = st.stage == STAGE_FAILED
+        lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, if failed { "Installation Stopped" } else { "Installing inFAMOUS PC" }, if failed { C_ERR } else { C_WHITE }, 0i32, -1i32, true)
+        let pct = (st.progress * 100.0f32).to_i32()
+        lfont_draw(mut fb, cx, 68i32, LF_SANS_14B, sw_fit_left(st.phase_title, LF_SANS_14B, cw - 70i32), if failed { C_ERR } else { C_CYAN_HI }, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + cw, 68i32, LF_MONO_12, "$pct%", C_WHITE, 0i32, 1i32, false)
+        sw_progress_bar(mut fb, cx, 94i32, cw, 22i32, st.progress)
+        if st.phase_detail.len() > 0u64 {
+            lfont_draw(mut fb, cx, 124i32, LF_MONO_12, sw_fit_left(st.phase_detail, LF_MONO_12, cw), C_MUTED, 0i32, -1i32, false)
+        }
+
+        let log_y = if failed { 210i32 } else { 150i32 }
+        if failed {
+            sw_card(mut fb, cx, 146i32, cw, 54i32, C_ERR_BG, C_ERR)
+            let _ = sw_draw_wrapped(mut fb, cx + 14i32, 156i32, cw - 28i32, LF_SANS_12, st.error_msg, C_WHITE, 2i32)
+        }
+
+        // Scrollable live log box
+        let log_h = footer_y - 24i32 - log_y
+        sw_card(mut fb, cx, log_y, cw, log_h, C_INPUT, C_BORDER)
+        let line_h = 18i32
+        let vis_lines = (log_h - 16i32) / line_h
+        let total = st.log_lines.len().to_i32()
+        let max_scroll = if total > vis_lines { total - vis_lines } else { 0i32 }
+        let sc = if st.log_scroll < 0i32 { 0i32 } else if st.log_scroll > max_scroll { max_scroll } else { st.log_scroll }
+        let ly = log_y + 8i32
+        for k in 0i32..vis_lines {
+            let idx = sc + k
+            if idx >= total { break }
+            let txt = st.log_lines[idx.to_u64()]
+            let lc = if txt.contains("ERROR") || txt.contains("error:") || txt.contains("FAILED:") { C_ERR } else if txt.starts_with("==>") { C_CYAN_HI } else { C_TEXT }
+            lfont_draw(mut fb, cx + 12i32, ly, LF_MONO_12, sw_fit_left(txt, LF_MONO_12, cw - 24i32), lc, 0i32, -1i32, false)
+            ly += line_h
+        }
+
+        if failed {
+            sw_button(mut fb, mut hits, mx, my, cx, footer_y, 100i32, 38i32, "<- Back", false, false, H_BACK, 0i32)
+            sw_button(mut fb, mut hits, mx, my, cx + 112i32, footer_y, 120i32, 38i32, "Copy Log", false, false, H_COPY_LOG, 0i32)
+            sw_button(mut fb, mut hits, mx, my, cx + cw - 252i32, footer_y, 120i32, 38i32, "Retry", true, false, H_RETRY_JOB, 0i32)
+            sw_button(mut fb, mut hits, mx, my, cx + cw - 120i32, footer_y, 120i32, 38i32, "Close", false, false, H_CLOSE, 0i32)
+        } else {
+            sw_button(mut fb, mut hits, mx, my, cx, footer_y, 120i32, 38i32, "Copy Log", false, false, H_COPY_LOG, 0i32)
+            sw_button(mut fb, mut hits, mx, my, cx + cw - 130i32, footer_y, 130i32, 38i32, "Cancel", false, false, H_CANCEL_JOB, 0i32)
+        }
+    } else {
+        // PAGE_DONE
+        sw_card(mut fb, cx, 36i32, cw, 118i32, C_OK_BG, C_OK)
+        lfont_draw(mut fb, cx + 22i32, 54i32, LF_SERIF_24, "inFAMOUS PC is Ready!", C_OK, 0i32, -1i32, true)
+        let _ = sw_draw_wrapped(
+            mut fb, cx + 22i32, 92i32, cw - 44i32, LF_SANS_12,
+            "inFAMOUSreborn $SETUP_VERSION has been installed and compiled cleanly. Launch the game now or use your Desktop / Start Menu shortcut anytime.",
+            C_WHITE, 2i32,
+        )
+
+        sw_card(mut fb, cx, 174i32, cw, 180i32, C_CARD, C_BORDER)
+        lfont_draw(mut fb, cx + 20i32, 192i32, LF_SANS_14B, "Installation Summary", C_CYAN_HI, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 20i32, 224i32, LF_MONO_12, sw_fit_left("Install Folder : ${st.dest_dir}", LF_MONO_12, cw - 40i32), C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 20i32, 248i32, LF_MONO_12, "Launcher       : inFamous.exe (Pure-Blood Conduit Launcher)", C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 20i32, 272i32, LF_MONO_12, "Bridge DLL     : ps3_blood_bridge.dll (v6 Native)", C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 20i32, 296i32, LF_MONO_12, "Cursor & FPS   : Free cursor + Windows/NVIDIA high-FPS profile", C_OK, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 20i32, 322i32, LF_SANS_12, "Tip: Re-run inFamous Setup anytime to update to newer releases while keeping all saves.", C_MUTED, 0i32, -1i32, false)
+
+        sw_button(mut fb, mut hits, mx, my, cx, 382i32, 230i32, 46i32, "Launch inFAMOUS", true, false, H_LAUNCH_GAME, 0i32)
+        sw_button(mut fb, mut hits, mx, my, cx + 246i32, 382i32, 210i32, 46i32, "Open Install Folder", false, false, H_OPEN_FOLDER, 0i32)
+
+        sw_button(mut fb, mut hits, mx, my, cx + cw - 120i32, footer_y, 120i32, 38i32, "Close", false, false, H_CLOSE, 0i32)
+    }
+
+    // Toast notification at bottom center of content area
+    if st.toast.len() > 0u64 {
+        lfont_draw(mut fb, cx + cw / 2i32, footer_y + 11i32, LF_MONO_12, sw_fit_left(st.toast, LF_MONO_12, 260i32), C_CYAN_HI, 0i32, 0i32, false)
+    }
+
+    hits
+}
+
+pub fn render_wizard_preview_ppm(page: i32, out_ppm: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let st = WizardState.new("inFamous.Setup.exe", ".", true, 1188u64, 17800000u64)
+    st.page = if page < 0i32 { 0i32 } else if page > PAGE_DONE { PAGE_DONE } else { page }
+    st.existing_dir = "C:\\Users\\Player\\Games\\inFamous PC"
+    st.py_ok = true
+    st.py_msg = "Python 3.12 (C:\\Users\\Player\\AppData\\Local\\Programs\\Python\\Python312\\python.exe)"
+    st.vs_ok = false
+    st.vs_msg = "Visual Studio 2022 Build Tools with Clang & CMake not found."
+    st.game_path = "D:\\PS3\\Infamous (Europe) (Fr,De,Es,It,Nl)"
+    st.game_ok = true
+    st.game_title = "inFAMOUS"
+    st.game_title_id = "BCES00220"
+    st.game_msg = "Verified inFAMOUS [BCES00220] -- EBOOT.elf is ready!"
+    st.dest_dir = "C:\\Users\\Player\\Games\\inFamous PC"
+    st.has_free_bytes = true
+    st.free_bytes = 128849018880u64
+    st.progress = 0.67f32
+    st.phase_title = "Compiling the game (part 142 of 230)"
+    st.phase_detail = "ppu_recomp_087.cpp.obj"
+    st.log_lines = [
+        "inFamous Setup 1.2.3 (Pure Blood)",
+        "Extracted 1188 port files to C:\\Users\\Player\\Games\\inFamous PC",
+        "==> Game files",
+        "    Game: inFAMOUS [BCES00220]",
+        "==> Applying the port's patches",
+        "    Applied: 12 same, 144 patched, 0 created, 0 removed.",
+        "==> Compiling -- the lifted code is huge; expect a long first build",
+        "[142/230] Building CXX object ppu_recomp_087.cpp.obj",
+    ]
+    let fb = ps3_rsx_backend.SoftwareFramebuffer.new(SW_W.to_u32(), SW_H.to_u32())
+    let _ = render_wizard(mut fb, st)
+    fb.dump_ppm(out_ppm) == 0i32
+}
+
+// ============================================================================
+// Interactive Win32 Event Loop (Zero external DLLs)
+// ============================================================================
+
+pub fn run_win32_wizard(
+    self_exe: str,
+    self_dir: str,
+    has_payload: bool,
+    payload_count: u64,
+    payload_bytes: u64,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32, std.Unsafe } {
+    let hwnd = win32_create_dialog_window(c"inFAMOUS PC Setup 1.2.3", SW_W, SW_H)
+    if hwnd == 0u64 {
+        return 1u8
+    }
+
+    let st = WizardState.new(self_exe, self_dir, has_payload, payload_count, payload_bytes)
+    let fb = ps3_rsx_backend.SoftwareFramebuffer.new(SW_W.to_u32(), SW_H.to_u32())
+    let bgra = Vec.with_capacity<u8>((SW_W * SW_H * 4i32).to_u64())
+    for _ in 0u64..((SW_W * SW_H * 4i32).to_u64()) { bgra.push(0u8) }
+    let bmi = make_bmi_topdown(SW_W, SW_H)
+
+    let hits = render_wizard(mut fb, st)
+    rgba_to_bgra(fb.color.view_of(), mut bgra)
+    win32_present(hwnd, SW_W, SW_H, bgra.view_of(), bmi)
+
+    let msg: [u8; 48] = [0u8; 48]
+    let running = true
+
+    while running && Win32.is_window(hwnd) != 0i32 {
+        let act_id = H_NONE
+        let act_arg = 0i32
+
+        while Win32.peek_message_a(mut msg, 0u64, 0u32, 0u32, PM_REMOVE) != 0i32 {
+            let mtype = ps3_core.read_le_u32(msg, 8u64)
+            let wparam = ps3_core.read_le_u64(msg, 16u64)
+            let lparam = ps3_core.read_le_u64(msg, 24u64)
+
+            if mtype == WM_QUIT || mtype == WM_CLOSE || mtype == WM_DESTROY {
+                running = false
+                break
+            } else if mtype == WM_PAINT {
+                win32_paint_present(hwnd, SW_W, SW_H, bgra.view_of(), bmi)
+                continue
+            } else if mtype == WM_MOUSEMOVE {
+                let lx = (lparam & 0xFFFFu64).to_u16()
+                let ly = ((lparam >> 16u64) & 0xFFFFu64).to_u16()
+                st.mouse_x = if lx >= 32768u16 { lx.to_i32() - 65536i32 } else { lx.to_i32() }
+                st.mouse_y = if ly >= 32768u16 { ly.to_i32() - 65536i32 } else { ly.to_i32() }
+                continue
+            } else if mtype == WM_LBUTTONDOWN {
+                let _ = Win32.set_focus(hwnd)
+                let lx = (lparam & 0xFFFFu64).to_u16()
+                let ly = ((lparam >> 16u64) & 0xFFFFu64).to_u16()
+                st.mouse_x = if lx >= 32768u16 { lx.to_i32() - 65536i32 } else { lx.to_i32() }
+                st.mouse_y = if ly >= 32768u16 { ly.to_i32() - 65536i32 } else { ly.to_i32() }
+                if sw_hit_find(hits.view_of(), st.mouse_x, st.mouse_y) is .Some((hid, harg)) {
+                    act_id = hid
+                    act_arg = harg
+                } else {
+                    st.focused_input = INP_NONE
+                }
+                continue
+            } else if mtype == WM_MOUSEWHEEL {
+                let raw_d = ((wparam >> 16u64) & 0xFFFFu64).to_u16()
+                let delta = if raw_d >= 32768u16 { raw_d.to_i32() - 65536i32 } else { raw_d.to_i32() }
+                if st.page == PAGE_INSTALL {
+                    st.auto_scroll = false
+                    if delta > 0i32 { st.log_scroll -= 3i32 } else { st.log_scroll += 3i32 }
+                    if st.log_scroll < 0i32 { st.log_scroll = 0i32 }
+                }
+                continue
+            } else if mtype == WM_KEYDOWN {
+                let vk = (wparam & 0xFFFFu64).to_u32()
+                let ctrl = Win32.get_key_state(VK_CONTROL) < 0i16
+                if ctrl && (vk == 0x56u32) && st.focused_input != INP_NONE {
+                    // Ctrl+V paste into focused input
+                    if win32_clipboard_get(hwnd) is .Some(clip) {
+                        let cur = wz_get_input(st, st.focused_input)
+                        let clean = infamous_installer.util.trim_quotes(clip.trim())
+                        wz_set_input(mut st, st.focused_input, "$cur$clean")
+                    }
+                    continue
+                } else if vk == VK_BACK && st.focused_input != INP_NONE {
+                    let cur = wz_get_input(st, st.focused_input)
+                    if cur.len() > 0u64 {
+                        wz_set_input(mut st, st.focused_input, cur[0u64..(cur.len() - 1u64)].clone())
+                    }
+                    continue
+                } else if vk == VK_ESCAPE {
+                    if st.focused_input != INP_NONE {
+                        st.focused_input = INP_NONE
+                    }
+                    continue
+                }
+            } else if mtype == WM_CHAR {
+                let ch = (wparam & 0xFFFFu64).to_u32()
+                if st.focused_input != INP_NONE && ch >= 32u32 && ch <= 126u32 {
+                    let cur = wz_get_input(st, st.focused_input)
+                    let b = std.bytes.Bytes.with_capacity(cur.len() + 1u64)
+                    b.push_str(cur)
+                    b.push_byte(ch.to_u8())
+                    wz_set_input(mut st, st.focused_input, b.into_str_lossy())
+                }
+                continue
+            }
+
+            let _ = Win32.translate_message(msg)
+            let _ = Win32.dispatch_message_a(msg)
+        }
+
+        if !running { break }
+
+        // Handle discrete click action
+        if act_id == H_CLOSE {
+            if st.proc_h != 0u64 {
+                win32_kill_and_close(st.proc_h, st.proc_t)
+                st.proc_h = 0u64
+                st.proc_t = 0u64
+            }
+            running = false
+            break
+        } else if act_id == H_FOCUS_INPUT {
+            st.focused_input = act_arg
+        } else if act_id == H_OPEN_REPO {
+            win32_shell_open(hwnd, infamous_installer.launch.REPO_URL, ".")
+        } else if act_id == H_UPDATE_EXISTING {
+            st.update_mode = true
+            st.dest_dir = st.existing_dir.clone()
+            wz_refresh_space(mut st)
+            st.page = PAGE_LOC
+            st.focused_input = INP_NONE
+        } else if act_id == H_BROWSE_EXISTING {
+            if win32_pick_folder(hwnd, "Select your existing inFamous PC installation folder") is .Some(dir) {
+                st.existing_dir = dir.clone()
+                st.dest_dir = dir
+                st.update_mode = true
+                wz_refresh_space(mut st)
+                st.page = PAGE_LOC
+            }
+        } else if act_id == H_NEXT || act_id == H_CONTINUE_ANYWAY {
+            st.focused_input = INP_NONE
+            st.toast = ""
+            if st.page == PAGE_WELCOME {
+                st.update_mode = false
+                st.page = PAGE_REQS
+                if !st.reqs_checked {
+                    wz_refresh_reqs(mut st)
+                }
+            } else if st.page == PAGE_REQS {
+                st.page = PAGE_GAME
+            } else if st.page == PAGE_GAME {
+                wz_refresh_space(mut st)
+                st.page = PAGE_LOC
+            }
+        } else if act_id == H_BACK {
+            st.focused_input = INP_NONE
+            st.toast = ""
+            if st.page == PAGE_INSTALL && st.stage == STAGE_FAILED {
+                st.stage = STAGE_IDLE
+                st.page = PAGE_LOC
+            } else if st.page == PAGE_LOC && st.update_mode {
+                st.update_mode = false
+                st.page = PAGE_WELCOME
+            } else if st.page > PAGE_WELCOME {
+                st.page -= 1i32
+            }
+        } else if act_id == H_RECHECK_REQS {
+            wz_refresh_reqs(mut st)
+            st.req_status = if st.py_ok && st.vs_ok { "All prerequisites detected!" } else { "Re-checked requirements." }
+        } else if act_id == H_INSTALL_PY {
+            match infamous_installer.setup.python_install_command() {
+                .Ok((prog, args)) => {
+                    st.log_lines = []
+                    wz_log(mut st, "Installing Python 3.12 via winget...")
+                    let lp = infamous_installer.util.join_slash(infamous_installer.util.home_dir(), ".infamous-setup-py.log")
+                    if wz_start_bg_proc(mut st, prog, args, ".", lp) {
+                        st.stage = STAGE_REQ_PY
+                    } else {
+                        st.req_status = st.error_msg.clone()
+                    }
+                }
+                .Err(e) => { st.req_status = e }
+            }
+        } else if act_id == H_INSTALL_VS {
+            match infamous_installer.setup.build_tools_install_command() {
+                .Ok((prog, args)) => {
+                    st.log_lines = []
+                    wz_log(mut st, "Installing Visual Studio 2022 Build Tools + Clang + CMake...")
+                    let lp = infamous_installer.util.join_slash(infamous_installer.util.home_dir(), ".infamous-setup-vs.log")
+                    if wz_start_bg_proc(mut st, prog, args, ".", lp) {
+                        st.stage = STAGE_REQ_VS
+                    } else {
+                        st.req_status = st.error_msg.clone()
+                    }
+                }
+                .Err(e) => { st.req_status = e }
+            }
+        } else if act_id == H_MODE_FOLDER {
+            st.use_iso = false
+            wz_validate_game(mut st)
+        } else if act_id == H_MODE_ISO {
+            st.use_iso = true
+            wz_validate_game(mut st)
+        } else if act_id == H_BROWSE_GAME {
+            if st.use_iso {
+                if win32_pick_file(hwnd, "Select inFamous PS3 Disc Image (.iso)", ["PS3 Disc Images (*.iso)", "*.iso", "All Files (*.*)", "*.*"]) is .Some(p) {
+                    st.game_path = p
+                    wz_validate_game(mut st)
+                }
+            } else {
+                if win32_pick_folder(hwnd, "Select your BCES00220 game folder (containing PS3_GAME)") is .Some(p) {
+                    st.game_path = p
+                    wz_validate_game(mut st)
+                }
+            }
+        } else if act_id == H_BROWSE_DKEY {
+            if win32_pick_file(hwnd, "Select Disc Key (.dkey)", ["Disc Key Files (*.dkey;*.key)", "*.dkey;*.key", "All Files (*.*)", "*.*"]) is .Some(p) {
+                st.dkey_path = p
+                wz_validate_game(mut st)
+            }
+        } else if act_id == H_BROWSE_RPCS3 {
+            if win32_pick_file(hwnd, "Select rpcs3.exe", ["RPCS3 Executable (rpcs3.exe)", "rpcs3.exe", "Executables (*.exe)", "*.exe"]) is .Some(p) {
+                st.rpcs3_path = p
+            }
+        } else if act_id == H_BROWSE_DEST {
+            if win32_pick_folder(hwnd, "Choose where to install inFamous PC") is .Some(p) {
+                st.dest_dir = p
+                wz_refresh_space(mut st)
+            }
+        } else if act_id == H_TOGGLE_DESKTOP {
+            st.desktop_shortcut = !st.desktop_shortcut
+        } else if act_id == H_TOGGLE_STARTMENU {
+            st.start_menu = !st.start_menu
+        } else if act_id == H_START_INSTALL || act_id == H_RETRY_JOB {
+            wz_begin_install(mut st)
+        } else if act_id == H_CANCEL_JOB {
+            if st.proc_h != 0u64 {
+                win32_kill_and_close(st.proc_h, st.proc_t)
+                st.proc_h = 0u64
+                st.proc_t = 0u64
+            }
+            st.stage = STAGE_FAILED
+            st.error_msg = "Installation cancelled by user."
+            wz_log(mut st, "Cancelled by user.")
+        } else if act_id == H_COPY_LOG {
+            let full = infamous_installer.util.join_strs(st.log_lines, "\r\n")
+            if win32_clipboard_set(hwnd, full) {
+                st.toast = "Log copied to clipboard"
+            }
+        } else if act_id == H_LAUNCH_GAME {
+            let dest = st.dest_dir.trim()
+            let exe = infamous_installer.util.join_slash(dest, "$GAME_TITLE.exe")
+            win32_shell_open(hwnd, exe, dest)
+            running = false
+            break
+        } else if act_id == H_OPEN_FOLDER {
+            win32_shell_open(hwnd, st.dest_dir.trim(), st.dest_dir.trim())
+        }
+
+        // Advance background installation / prerequisite jobs
+        wz_step_jobs(mut st)
+
+        // Render & present frame (~30 FPS while idle, ultra low CPU)
+        st.tick += 1u64
+        hits = render_wizard(mut fb, st)
+        rgba_to_bgra(fb.color.view_of(), mut bgra)
+        win32_present(hwnd, SW_W, SW_H, bgra.view_of(), bmi)
+        Win32.sleep(33u32)
+    }
+
+    if st.proc_h != 0u64 {
+        win32_kill_and_close(st.proc_h, st.proc_t)
+    }
+    if Win32.is_window(hwnd) != 0i32 {
+        let _ = Win32.destroy_window(hwnd)
+    }
+    0u8
+}

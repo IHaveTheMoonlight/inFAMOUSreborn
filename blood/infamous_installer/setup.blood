@@ -253,3 +253,306 @@ pub fn place_files(src: SetupSource, dest: str) -> Vec<str> needs { std.sys.Fs }
         }
     }
 }
+
+// ============================================================================
+// Windows & Cross-Platform Setup Wizard Backend Helpers (ported from setup.rs)
+// ============================================================================
+
+pub fn check_python_status() -> CheckStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ok_msg = ""
+    let err_msg = ""
+    let _ = try {
+        let (py, ver) = infamous_installer.toolchain.find_python_min(.None, 3u32, 10u32)?
+        ok_msg = "Python ${ver.0}.${ver.1} (${py.display()})"
+    } catch {
+        e => { err_msg = e.msg }
+    }
+    if ok_msg.len() > 0 {
+        .Ok(ok_msg)
+    } else {
+        .Missing(err_msg)
+    }
+}
+
+pub fn check_build_tools_status() -> CheckStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let ok_msg = ""
+    let err_msg = ""
+    let _ = try {
+        let benv = infamous_installer.toolchain.detect_build_env()?
+        ok_msg = if benv.vs_path is .Some(vs) {
+            "Clang + CMake + Ninja ($vs)"
+        } else {
+            "Clang + CMake + Ninja (${benv.cc})"
+        }
+    } catch {
+        e => { err_msg = e.msg }
+    }
+    if ok_msg.len() > 0 {
+        .Ok(ok_msg)
+    } else {
+        .Missing(err_msg)
+    }
+}
+
+pub fn has_winget() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !ps3_core.is_windows() {
+        return false
+    }
+    if infamous_installer.util.find_in_path("winget") is .Some(_) {
+        return true
+    }
+    infamous_installer.util.capture_cmd("winget", ["--version"], "") is .Some(_)
+}
+
+pub fn any_vs_install() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !ps3_core.is_windows() {
+        return .None
+    }
+    let pf = infamous_installer.util.env_var_ci("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+    let vswhere = infamous_installer.util.join_slash(pf, "Microsoft Visual Studio/Installer/vswhere.exe")
+    if !infamous_installer.util.is_file(vswhere) {
+        return .None
+    }
+    let .Some(out) = infamous_installer.util.capture_cmd(
+        vswhere,
+        ["-products", "*", "-version", "[17.0,18.0)", "-latest", "-property", "installationPath"],
+        "",
+    ) else {
+        return .None
+    }
+    let lines = std.text.lines(out)
+    for i in 0u64..lines.len() {
+        let t = infamous_installer.util.trim_trailing_cr(lines[i]).trim()
+        if t.len() > 0 {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn python_install_command() -> Result<(str, Vec<str>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !ps3_core.is_windows() {
+        return .Err("Install Python 3.10+ using your system package manager.")
+    }
+    if !has_winget() {
+        return .Err("winget is not available on this PC. Install Python 3.12 from python.org (tick \"Add python.exe to PATH\").")
+    }
+    .Ok((
+        "winget",
+        [
+            "install", "-e", "--id", "Python.Python.3.12",
+            "--scope", "user", "--silent",
+            "--accept-package-agreements", "--accept-source-agreements",
+            "--disable-interactivity",
+            "--override", "/quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_test=0",
+        ],
+    ))
+}
+
+priv fn ps_quote(s: str) -> str {
+    std.text.replace(s, "'", "''")
+}
+
+pub fn build_tools_install_command() -> Result<(str, Vec<str>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !ps3_core.is_windows() {
+        return .Err("Install clang, cmake, and ninja using your system package manager.")
+    }
+    let comps: Vec<str> = [
+        "Microsoft.VisualStudio.Workload.VCTools",
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+        "Microsoft.VisualStudio.Component.Windows11SDK.22621",
+        "Microsoft.VisualStudio.Component.VC.CMake.Project",
+        "Microsoft.VisualStudio.Component.VC.Llvm.Clang",
+        "Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset",
+    ]
+    if any_vs_install() is .Some(vs) {
+        let pf = infamous_installer.util.env_var_ci("ProgramFiles(x86)") ?? "C:\\Program Files (x86)"
+        let setup_exe = infamous_installer.util.join_slash(pf, "Microsoft Visual Studio/Installer/setup.exe")
+        let arg_parts: Vec<str> = ["'modify'", "'--installPath'", "'${ps_quote(vs)}'"]
+        for i in 0u64..comps.len() {
+            arg_parts.push("'--add'")
+            arg_parts.push("'${comps[i]}'")
+        }
+        arg_parts.push("'--includeRecommended'")
+        arg_parts.push("'--passive'")
+        arg_parts.push("'--norestart'")
+        let list = infamous_installer.util.join_strs(arg_parts, ",")
+        let ps = "$$p = Start-Process -FilePath '${ps_quote(setup_exe)}' -ArgumentList $list -Verb RunAs -Wait -PassThru; exit $$p.ExitCode"
+        return .Ok(("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]))
+    }
+    if has_winget() {
+        let adds = std.bytes.Bytes.new()
+        adds.push_str("--wait --passive --norestart --includeRecommended")
+        for i in 0u64..comps.len() {
+            adds.push_str(" --add ")
+            adds.push_str(comps[i])
+        }
+        return .Ok((
+            "winget",
+            [
+                "install", "-e", "--id", "Microsoft.VisualStudio.2022.BuildTools",
+                "--accept-package-agreements", "--accept-source-agreements",
+                "--disable-interactivity",
+                "--override", adds.into_str_lossy(),
+            ],
+        ))
+    }
+    .Err("winget is not available. Install Build Tools for Visual Studio 2022 from visualstudio.microsoft.com with Desktop development with C++ and C++ Clang tools for Windows.")
+}
+
+pub fn find_rpcs3() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let exe = if ps3_core.is_windows() { "rpcs3.exe" } else { "rpcs3" }
+    if infamous_installer.util.find_in_path(exe) is .Some(p) {
+        return .Some(p)
+    }
+    let roots: Vec<str> = []
+    if ps3_core.is_windows() {
+        let env_keys: Vec<str> = ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA", "APPDATA"]
+        for i in 0u64..env_keys.len() {
+            if infamous_installer.util.env_var_ci(env_keys[i]) is .Some(v) {
+                roots.push(v)
+            }
+        }
+        if infamous_installer.util.env_var_ci("USERPROFILE") is .Some(h) {
+            let subs: Vec<str> = [
+                "Desktop", "Downloads", "Documents", "Games", "Emulators",
+                "OneDrive/Desktop", "OneDrive/Documents",
+            ]
+            for i in 0u64..subs.len() {
+                roots.push(infamous_installer.util.join_slash(h, subs[i]))
+            }
+            roots.push(h)
+        }
+        let fixed: Vec<str> = [
+            "C:\\", "D:\\", "E:\\", "C:\\Games", "D:\\Games", "C:\\Emulators", "D:\\Emulators",
+        ]
+        for i in 0u64..fixed.len() {
+            roots.push(fixed[i].clone())
+        }
+    } else if std.sys.Env.var("HOME") is .Some(h) {
+        roots.push(h.clone())
+        roots.push(infamous_installer.util.join_slash(h, "Games"))
+        roots.push(infamous_installer.util.join_slash(h, "Applications"))
+    }
+    for ri in 0u64..roots.len() {
+        let r = roots[ri]
+        let direct = infamous_installer.util.join_slash(r, exe)
+        if infamous_installer.util.is_file(direct) {
+            return .Some(direct)
+        }
+        let entries = std.sys.Fs.list(r) catch { _ => continue }
+        for ei in 0u64..entries.len() {
+            if !(entries[ei].kind is .Dir) {
+                continue
+            }
+            if infamous_installer.util.contains_ci(entries[ei].name, "rpcs3") {
+                let p = infamous_installer.util.join_slash(
+                    infamous_installer.util.join_slash(r, entries[ei].name),
+                    exe,
+                )
+                if infamous_installer.util.is_file(p) {
+                    return .Some(p)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn shell_folder(name: str) -> Option<str> needs { std.sys.Process } {
+    if !ps3_core.is_windows() {
+        return .None
+    }
+    let ps = "[Environment]::GetFolderPath('$name')"
+    let .Some(out) = infamous_installer.util.capture_cmd("powershell", ["-NoProfile", "-Command", ps], "") else {
+        return .None
+    }
+    let s = out.trim()
+    if s.len() == 0 { .None } else { .Some(s.clone()) }
+}
+
+pub fn make_shortcut(lnk: str, target: str, cwd: str, args_str: str) -> Result<(), str> needs { std.sys.Process } {
+    if !ps3_core.is_windows() {
+        return .Ok(())
+    }
+    let q_lnk = ps_quote(lnk)
+    let q_tgt = ps_quote(target)
+    let q_cwd = ps_quote(cwd)
+    let q_arg = ps_quote(args_str)
+    let arg_part = if args_str.len() > 0 { "$$s.Arguments = '$q_arg'; " } else { "" }
+    let ps = "$$s = (New-Object -ComObject WScript.Shell).CreateShortcut('$q_lnk'); $$s.TargetPath = '$q_tgt'; $$s.WorkingDirectory = '$q_cwd'; ${arg_part}$$s.IconLocation = '$q_tgt,0'; $$s.Save()"
+    let cmd = std.sys.Command {
+        program: "powershell",
+        args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+        cwd: ".",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 15_000_000_000u64,
+        raw_win_args: .None,
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => return .Err(infamous_installer.util.io_err_msg(e))
+    }
+    match out.status {
+        .Code { code } if code == 0 => .Ok(()),
+        _ => .Err("PowerShell could not create shortcut"),
+    }
+}
+
+pub fn create_install_shortcuts(dest: str, title: str, desktop: bool, start_menu: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let logs: Vec<str> = []
+    if !ps3_core.is_windows() {
+        return logs
+    }
+    let launcher = infamous_installer.util.join_slash(dest, "$title.exe")
+    if desktop {
+        if shell_folder("Desktop") is .Some(d) {
+            let lnk = infamous_installer.util.join_slash(d, "$title.lnk")
+            match make_shortcut(lnk, launcher, dest, "") {
+                .Ok(_) => logs.push("Shortcut: $lnk"),
+                .Err(e) => logs.push("Could not create $lnk: $e"),
+            }
+        }
+    }
+    if start_menu {
+        if shell_folder("Programs") is .Some(d) {
+            let lnk = infamous_installer.util.join_slash(d, "$title.lnk")
+            match make_shortcut(lnk, launcher, dest, "") {
+                .Ok(_) => logs.push("Shortcut: $lnk"),
+                .Err(e) => logs.push("Could not create $lnk: $e"),
+            }
+            let setup_exe = infamous_installer.util.join_slash(dest, "$title Setup.exe")
+            if infamous_installer.util.is_file(setup_exe) {
+                let ulnk = infamous_installer.util.join_slash(d, "Update $title.lnk")
+                match make_shortcut(ulnk, setup_exe, dest, "") {
+                    .Ok(_) => logs.push("Shortcut: $ulnk"),
+                    .Err(e) => logs.push("Could not create $ulnk: $e"),
+                }
+            }
+        }
+    }
+    logs
+}
+
+pub fn auto_detect_install_dir(title: str, self_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if self_dir.len() > 0 && is_installed(self_dir) {
+        return .Some(self_dir.clone())
+    }
+    let def_dir = default_location(title)
+    if is_installed(def_dir) {
+        return .Some(def_dir)
+    }
+    if ps3_core.is_windows() {
+        let cands: Vec<str> = [
+            "C:\\Games\\$title PC",
+            "D:\\Games\\$title PC",
+        ]
+        for i in 0u64..cands.len() {
+            if is_installed(cands[i]) {
+                return .Some(cands[i].clone())
+            }
+        }
+    }
+    .None
+}

@@ -305,11 +305,15 @@ exclude = [
   "infamous-recomp/*.cmd", "infamous-recomp/tools/*.cmd", "infamous-recomp/tools/v242b/",
   "infamous-recomp/settings.ini", "infamous-recomp/memcmd*", "infamous-recomp/good", "**/*.out",
   "installer/launcher-preview.png",
+  # Pure-Blood source/cache & Linux host binaries / local user configs (prebuilt binaries are packed directly)
+  "blood/", ".blood/", "workspace.blood",
+  "infamous-blood", "infamous-installer", "libps3_blood_bridge.so",
+  "settings.ini", "blood_modules.ini",
 ]
 keep = [
   "installer/pgo/infamous.profdata",
-  # Published for self-update: mapped to installer/infamous-installer.exe and inFamous.exe.
-  "installer/bin/infamous-installer.exe", "installer/bin/infamous-launch.exe",
+  # Published for self-update: mapped to installer/infamous-installer.exe, inFamous.exe and inFamous Setup.exe.
+  "installer/bin/infamous-installer.exe", "installer/bin/infamous-launch.exe", "installer/bin/infamous-setup.exe",
   # only the build files the tree needs ("**/CMakeLists.txt" also pulled in excluded folders that have one)
   "infamous-recomp/CMakeLists.txt",
   "ps3recomp/CMakeLists.txt",
@@ -335,7 +339,7 @@ forbid = [
 # `infamous-installer update` and the setup's "Update now": where new versions come from. The repository
 # is the curated github/ working copy (publish-github.cmd pushes it). Only files whose content differs are downloaded.
 [update]
-repo = "whompay/inFAMOUSreborn"
+repo = "IHaveTheMoonlight/inFAMOUSreborn"
 branch = "main"
 # Folder inside the repository that holds this tree ("" = the repository root).
 path = ""

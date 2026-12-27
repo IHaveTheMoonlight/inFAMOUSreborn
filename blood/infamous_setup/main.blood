@@ -1,0 +1,230 @@
+namespace infamous_setup
+
+// Standalone Pure-Blood Setup Wizard entry point for `inFamous.Setup.exe` / `inFamous Setup.exe`:
+//   - Double-clicked (no CLI flags) on Windows: opens the 6-page Native Win32 Setup Wizard
+//     with ZERO external DLL dependencies (no SDL3.dll required!).
+//   - Works BOTH with an embedded IFPAYLD1 payload (self-extracting `inFamous.Setup.exe`)
+//     AND inside a portable folder (next to `installer/infamous.toml`).
+//   - CLI flags (`--help`, `--version`, `--list`, `--extract-only`, `--game`, `--iso`,
+//     `--out`, `--preview`) run cleanly in headless CLI mode.
+
+priv fn setup_usage() -> str {
+    """
+inFamous Setup $SETUP_VERSION (Pure Blood Native Setup Wizard)
+
+USAGE
+  inFamous Setup                     launch the point-and-click Setup Wizard (Windows)
+  inFamous Setup [options]           run headless CLI install/extract
+    --out DIR | --dest DIR           extract/install target folder (default: ~/Games/inFamous PC)
+    --extract-only                   extract the port files only (skip game install/build)
+    --game DIR                       path to your BCES00220 game folder (containing PS3_GAME)
+    --iso FILE                       path to your BCES00220 .iso disc image
+    --dkey FILE                      disc key (.dkey) for an encrypted .iso
+    --rpcs3 PATH                     path to rpcs3 for EBOOT.BIN decryption
+    --python PATH                    path to Python 3.10+ executable
+    --jobs N                         parallel lifter worker processes
+    --build-jobs N                   parallel C/C++ compile jobs
+    --no-build                       stop after generating and patching sources
+    --regen                          regenerate game sources from scratch
+    --force                          bypass hash/title checks
+    --list | --list-payload          show embedded payload file count and size
+    --preview FILE [--page 0..5]     render an off-screen PPM preview of a wizard page
+    --version                        show version
+    -h | --help                      show this help text
+"""
+}
+
+priv fn run_cli_setup(
+    self_exe: str,
+    pl_opt: Option<infamous_installer.payload.Payload>,
+    args: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dest_opt: Option<str> = .None
+    let game_opt: Option<str> = .None
+    let iso_opt: Option<str> = .None
+    let dkey_opt: Option<str> = .None
+    let rpcs3_opt: Option<str> = .None
+    let py_opt: Option<str> = .None
+    let jobs_opt: Option<str> = .None
+    let bjobs_opt: Option<str> = .None
+    let preview_out = ""
+    let preview_page = 0i32
+    let no_build = false
+    let regen = false
+    let force = false
+    let extract_only = false
+    let list_only = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            infamous_installer.util.println_str(setup_usage())
+            return 0u8
+        } else if a == "--version" {
+            infamous_installer.util.println_str("inFamous Setup $SETUP_VERSION (Pure Blood)")
+            return 0u8
+        } else if a == "--list" || a == "--list-payload" {
+            list_only = true
+            i += 1u64
+        } else if a == "--extract-only" {
+            extract_only = true
+            i += 1u64
+        } else if a == "--no-build" {
+            no_build = true
+            i += 1u64
+        } else if a == "--regen" {
+            regen = true
+            i += 1u64
+        } else if a == "--force" {
+            force = true
+            i += 1u64
+        } else if a == "--preview" && i + 1u64 < args.len() {
+            preview_out = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--page" && i + 1u64 < args.len() {
+            preview_page = (infamous_installer.util.parse_u64_radix(args[i + 1u64], 10u8) catch { _ => 0u64 }).to_i32()
+            i += 2u64
+        } else if (a == "--out" || a == "--dest") && i + 1u64 < args.len() {
+            dest_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--game" && i + 1u64 < args.len() {
+            game_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--iso" && i + 1u64 < args.len() {
+            iso_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--dkey" && i + 1u64 < args.len() {
+            dkey_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--rpcs3" && i + 1u64 < args.len() {
+            rpcs3_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--python" && i + 1u64 < args.len() {
+            py_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--jobs" && i + 1u64 < args.len() {
+            jobs_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--build-jobs" && i + 1u64 < args.len() {
+            bjobs_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    if preview_out.len() > 0u64 {
+        if render_wizard_preview_ppm(preview_page, preview_out) {
+            infamous_installer.util.println_str("Rendered setup wizard preview (page $preview_page) -> $preview_out")
+            return 0u8
+        }
+        infamous_installer.util.eprintln_str("error: failed to render setup preview -> $preview_out")
+        return 1u8
+    }
+
+    if list_only {
+        match pl_opt {
+            .Some(pl) => infamous_installer.util.println_str(
+                "inFamous Setup $SETUP_VERSION (Pure Blood): ${pl.count} embedded files (${infamous_installer.util.human_bytes(pl.len)})"
+            ),
+            .None => infamous_installer.util.println_str("inFamous Setup $SETUP_VERSION (Pure Blood): portable mode (no embedded payload)"),
+        }
+        return 0u8
+    }
+
+    let dest = dest_opt ?? infamous_installer.setup.default_location(GAME_TITLE)
+    if pl_opt is .Some(pl) {
+        infamous_installer.util.heading("Extracting inFamous PC (Pure Blood Setup $SETUP_VERSION)")
+        infamous_installer.util.info("Destination: $dest")
+        infamous_installer.util.info("Payload: ${pl.count} files (${infamous_installer.util.human_bytes(pl.len)})")
+        let extracted = try {
+            infamous_installer.setup.place_files(.Embedded(self_exe.clone()), dest.clone())?
+        } catch {
+            infamous_installer.util.InstallError { msg } => {
+                infamous_installer.util.eprintln_str("setup extraction error: $msg")
+                return 1u8
+            }
+        }
+        let _ = infamous_installer.setup.remove_internal_documents(dest.clone())
+        infamous_installer.util.info("Extracted ${extracted.len()} files cleanly to $dest.")
+    }
+
+    if extract_only {
+        return 0u8
+    }
+
+    let final_game = game_opt
+    if iso_opt is .Some(iso_path) {
+        let iso_dest = infamous_installer.util.join_slash(dest, LINK_NAME)
+        infamous_installer.util.heading("Extracting game disc image")
+        let iso_args: Vec<str> = ["extract-iso", "--iso", iso_path, "--out", iso_dest.clone()]
+        if dkey_opt is .Some(dk) {
+            iso_args.push("--dkey")
+            iso_args.push(dk)
+        }
+        try {
+            let msg = infamous_installer.cli.run_cli(iso_args)?
+            infamous_installer.util.info(msg)
+            final_game = .Some(iso_dest)
+        } catch {
+            infamous_installer.util.InstallError { msg } => {
+                infamous_installer.util.eprintln_str("ISO extraction error: $msg")
+                return 1u8
+            }
+        }
+    }
+
+    if final_game is .Some(gdir) {
+        let inst_args: Vec<str> = ["install", "--root", dest.clone(), "--game", gdir]
+        if rpcs3_opt is .Some(rp) { inst_args.push("--rpcs3"); inst_args.push(rp) }
+        if py_opt is .Some(pp) { inst_args.push("--python"); inst_args.push(pp) }
+        if jobs_opt is .Some(jv) { inst_args.push("--jobs"); inst_args.push(jv) }
+        if bjobs_opt is .Some(bv) { inst_args.push("--build-jobs"); inst_args.push(bv) }
+        if no_build { inst_args.push("--no-build") }
+        if regen { inst_args.push("--regen") }
+        if force { inst_args.push("--force") }
+        try {
+            let msg = infamous_installer.cli.run_cli(inst_args)?
+            infamous_installer.util.info(msg)
+            return 0u8
+        } catch {
+            infamous_installer.util.InstallError { msg } => {
+                infamous_installer.util.eprintln_str("install error: $msg")
+                return 1u8
+            }
+        }
+    }
+
+    infamous_installer.util.println_str(setup_usage())
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    let self_exe = (try std.sys.Process.self_path()).ok() ?? ""
+    let self_dir = if self_exe.len() > 0u64 {
+        infamous_installer.util.parent_dir(self_exe) ?? "."
+    } else {
+        "."
+    }
+    let pl_opt: Option<infamous_installer.payload.Payload> = if self_exe.len() > 0u64 {
+        (try infamous_installer.payload.Payload.open(self_exe)).ok() ?? .None
+    } else {
+        .None
+    }
+
+    // Open the native Win32 GUI Setup Wizard automatically when double-clicked (no CLI flags)
+    // or explicitly asked with `--gui`.
+    let want_gui = ps3_core.is_windows() && (args.len() == 0u64 || (args.len() == 1u64 && args[0] == "--gui"))
+    if want_gui {
+        let (has_pl, pl_cnt, pl_bytes) = match pl_opt {
+            .Some(pl) => (true, pl.count, pl.len),
+            .None => (false, 0u64, 0u64),
+        }
+        return provide { Win32, std.Unsafe } {
+            run_win32_wizard(self_exe, self_dir, has_pl, pl_cnt, pl_bytes)
+        }
+    }
+
+    run_cli_setup(self_exe, pl_opt, args)
+}

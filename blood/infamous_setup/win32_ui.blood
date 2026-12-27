@@ -1,0 +1,490 @@
+namespace infamous_setup
+
+// ============================================================================
+// Native Win32 GUI, Common Dialogs, Clipboard & Background Process FFI
+// Zero external DLLs — links ONLY built-in Windows system libraries:
+//   user32, gdi32, comdlg32, shell32, kernel32, ole32
+// ============================================================================
+
+extern service Win32 {
+    // user32.dll
+    fn create_window_ex_a(
+        ex_style: u32,
+        cls: std.ffi.CStr,
+        title: std.ffi.CStr,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: u64,
+        menu: u64,
+        inst: u64,
+        param: u64,
+    ) -> u64 = "CreateWindowExA"
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn update_window(hwnd: u64) -> i32 = "UpdateWindow"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn is_window(hwnd: u64) -> i32 = "IsWindow"
+    fn adjust_window_rect_ex(@ptr mut rect: [u8], style: u32, menu: i32, ex_style: u32) -> i32 = "AdjustWindowRectEx"
+    fn get_system_metrics(index: i32) -> i32 = "GetSystemMetrics"
+    fn peek_message_a(@ptr mut msg: [u8], hwnd: u64, min_f: u32, max_f: u32, remove: u32) -> i32 = "PeekMessageA"
+    fn translate_message(@ptr msg: [u8]) -> i32 = "TranslateMessage"
+    fn dispatch_message_a(@ptr msg: [u8]) -> i64 = "DispatchMessageA"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC"
+    fn begin_paint(hwnd: u64, @ptr mut ps: [u8]) -> u64 = "BeginPaint"
+    fn end_paint(hwnd: u64, @ptr ps: [u8]) -> i32 = "EndPaint"
+    fn set_focus(hwnd: u64) -> u64 = "SetFocus"
+    fn get_key_state(vkey: i32) -> i16 = "GetKeyState"
+    fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+    fn empty_clipboard() -> i32 = "EmptyClipboard"
+    fn get_clipboard_data(fmt: u32) -> u64 = "GetClipboardData"
+    fn set_clipboard_data(fmt: u32, hmem: u64) -> u64 = "SetClipboardData"
+
+    // gdi32.dll
+    fn stretch_di_bits(
+        hdc: u64,
+        xd: i32,
+        yd: i32,
+        wd: i32,
+        hd: i32,
+        xs: i32,
+        ys: i32,
+        ws: i32,
+        hs: i32,
+        @ptr bits: [u8],
+        @ptr bmi: [u8],
+        usage: u32,
+        rop: u32,
+    ) -> i32 = "StretchDIBits"
+
+    // comdlg32.dll
+    fn get_open_file_name_a(@ptr mut ofn: [u8]) -> i32 = "GetOpenFileNameA"
+
+    // shell32.dll
+    fn sh_browse_for_folder_a(@ptr mut bi: [u8]) -> u64 = "SHBrowseForFolderA"
+    fn sh_get_path_from_id_list_a(pidl: u64, @ptr mut path_buf: [u8]) -> i32 = "SHGetPathFromIDListA"
+    fn shell_execute_a(
+        hwnd: u64,
+        @ptr op: [u8],
+        @ptr file: [u8],
+        @ptr params: [u8],
+        @ptr dir: [u8],
+        show: i32,
+    ) -> u64 = "ShellExecuteA"
+
+    // ole32.dll
+    fn co_initialize(reserved: u64) -> i32 = "CoInitialize"
+    fn co_task_mem_free(ptr: u64) = "CoTaskMemFree"
+
+    // kernel32.dll
+    fn get_module_handle_a(name: u64) -> u64 = "GetModuleHandleA"
+    fn get_process_heap() -> u64 = "GetProcessHeap"
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
+    fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn global_lock(hmem: u64) -> u64 = "GlobalLock"
+    fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock"
+    fn sleep(ms: u32) = "Sleep"
+    fn create_process_a(
+        app: u64,
+        @ptr mut cmdline: [u8],
+        pa: u64,
+        ta: u64,
+        inherit: i32,
+        flags: u32,
+        env: u64,
+        @ptr cwd: [u8],
+        @ptr si: [u8],
+        @ptr mut pi: [u8],
+    ) -> i32 = "CreateProcessA"
+    fn get_exit_code_process(handle: u64, @ptr mut code: [u8]) -> i32 = "GetExitCodeProcess"
+    fn terminate_process(handle: u64, code: u32) -> i32 = "TerminateProcess"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+}
+
+pub const WS_OVERLAPPED: u32      = 0x00000000u32
+pub const WS_CAPTION: u32         = 0x00C00000u32
+pub const WS_SYSMENU: u32         = 0x00080000u32
+pub const WS_MINIMIZEBOX: u32     = 0x00020000u32
+pub const WS_VISIBLE: u32         = 0x10000000u32
+pub const SS_NOTIFY: u32          = 0x00000100u32
+
+pub const SW_SHOW: i32            = 5i32
+pub const SM_CXSCREEN: i32        = 0i32
+pub const SM_CYSCREEN: i32        = 1i32
+
+pub const PM_REMOVE: u32          = 0x0001u32
+pub const WM_DESTROY: u32         = 0x0002u32
+pub const WM_PAINT: u32           = 0x000Fu32
+pub const WM_CLOSE: u32           = 0x0010u32
+pub const WM_QUIT: u32            = 0x0012u32
+pub const WM_KEYDOWN: u32         = 0x0100u32
+pub const WM_CHAR: u32            = 0x0102u32
+pub const WM_MOUSEMOVE: u32       = 0x0200u32
+pub const WM_LBUTTONDOWN: u32     = 0x0201u32
+pub const WM_LBUTTONUP: u32       = 0x0202u32
+pub const WM_MOUSEWHEEL: u32      = 0x020Au32
+
+pub const VK_BACK: u32            = 0x08u32
+pub const VK_TAB: u32             = 0x09u32
+pub const VK_RETURN: u32          = 0x0Du32
+pub const VK_ESCAPE: u32          = 0x1Bu32
+pub const VK_CONTROL: i32         = 0x11i32
+
+pub const DIB_RGB_COLORS: u32     = 0u32
+pub const SRCCOPY: u32            = 0x00CC0020u32
+
+pub const HEAP_ZERO_MEMORY: u32   = 0x00000008u32
+pub const GMEM_MOVEABLE: u32      = 0x0002u32
+pub const CF_TEXT: u32            = 1u32
+
+pub const OFN_NOCHANGEDIR: u32    = 0x00000008u32
+pub const OFN_PATHMUSTEXIST: u32  = 0x00000800u32
+pub const OFN_FILEMUSTEXIST: u32  = 0x00001000u32
+
+pub const BIF_RETURNONLYFSDIRS: u32 = 0x00000001u32
+pub const BIF_NEWDIALOGSTYLE: u32   = 0x00000040u32
+
+pub const CREATE_NO_WINDOW: u32   = 0x08000000u32
+pub const STILL_ACTIVE: u32       = 259u32
+
+pub fn write_le_u32(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn write_le_u16(mut buf: [u8], off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+pub fn write_le_u64(mut buf: [u8], off: u64, v: u64) {
+    write_le_u32(mut buf, off, (v & 0xFFFFFFFFu64).to_u32())
+    write_le_u32(mut buf, off + 4u64, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+pub fn make_cstr_bytes(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    b.into_vec()
+}
+
+pub fn read_cstr_from_buf(buf: [u8]) -> str {
+    let n: u64 = 0u64
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1u64
+    }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(buf[0u64..n])
+    b.into_str_lossy()
+}
+
+priv fn heap_write_bytes(addr: u64, data: [u8]) needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u8>(addr)
+    for i in 0u64..data.len() {
+        p.write_at(i, data[i])
+    }
+}
+
+priv fn heap_read_cstr(addr: u64, max_len: u64) -> str needs { std.Unsafe } {
+    if addr == 0u64 {
+        return ""
+    }
+    let p = std.ffi.Ptr.from_raw<u8>(addr)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < max_len {
+        let ch = p.read_at(i)
+        if ch == 0u8 {
+            break
+        }
+        out.push_byte(ch)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn make_bmi_topdown(w: i32, h: i32) -> [u8; 40] {
+    let bmi: [u8; 40] = [0u8; 40]
+    write_le_u32(mut bmi, 0u64, 40u32)
+    write_le_u32(mut bmi, 4u64, w.to_u32())
+    write_le_u32(mut bmi, 8u64, (0i32 - h).to_u32())
+    write_le_u16(mut bmi, 12u64, 1u16)
+    write_le_u16(mut bmi, 14u64, 32u16)
+    bmi
+}
+
+pub fn rgba_to_bgra(src: [u8], mut dst: Vec<u8>) {
+    let n = src.len()
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        dst[i] = src[i + 2u64]
+        dst[i + 1u64] = src[i + 1u64]
+        dst[i + 2u64] = src[i]
+        dst[i + 3u64] = 255u8
+        i += 4u64
+    }
+}
+
+pub fn win32_present(hwnd: u64, w: i32, h: i32, bgra: [u8], bmi: [u8]) needs { Win32 } {
+    let hdc = Win32.get_dc(hwnd)
+    if hdc != 0u64 {
+        let _ = Win32.stretch_di_bits(hdc, 0i32, 0i32, w, h, 0i32, 0i32, w, h, bgra, bmi, DIB_RGB_COLORS, SRCCOPY)
+        let _ = Win32.release_dc(hwnd, hdc)
+    }
+}
+
+pub fn win32_paint_present(hwnd: u64, w: i32, h: i32, bgra: [u8], bmi: [u8]) needs { Win32 } {
+    let ps: [u8; 80] = [0u8; 80]
+    let hdc = Win32.begin_paint(hwnd, mut ps)
+    if hdc != 0u64 {
+        let _ = Win32.stretch_di_bits(hdc, 0i32, 0i32, w, h, 0i32, 0i32, w, h, bgra, bmi, DIB_RGB_COLORS, SRCCOPY)
+        let _ = Win32.end_paint(hwnd, ps)
+    }
+}
+
+pub fn win32_create_dialog_window(title: std.ffi.CStr, w: i32, h: i32) -> u64 needs { Win32 } {
+    let _ = Win32.co_initialize(0u64)
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE | SS_NOTIFY
+    let rect: [u8; 16] = [0u8; 16]
+    write_le_u32(mut rect, 8u64, w.to_u32())
+    write_le_u32(mut rect, 12u64, h.to_u32())
+    let _ = Win32.adjust_window_rect_ex(mut rect, style, 0i32, 0u32)
+    let left = ps3_core.read_le_u32(rect, 0u64).to_i32()
+    let top = ps3_core.read_le_u32(rect, 4u64).to_i32()
+    let right = ps3_core.read_le_u32(rect, 8u64).to_i32()
+    let bottom = ps3_core.read_le_u32(rect, 12u64).to_i32()
+    let ww = right - left
+    let wh = bottom - top
+    let sw = Win32.get_system_metrics(SM_CXSCREEN)
+    let sh = Win32.get_system_metrics(SM_CYSCREEN)
+    let wx = if sw > ww { (sw - ww) / 2i32 } else { 40i32 }
+    let wy = if sh > wh { (sh - wh) / 2i32 } else { 40i32 }
+    let hinst = Win32.get_module_handle_a(0u64)
+    let hwnd = Win32.create_window_ex_a(
+        0u32,
+        c"STATIC",
+        title,
+        style,
+        wx,
+        wy,
+        ww,
+        wh,
+        0u64,
+        0u64,
+        hinst,
+        0u64,
+    )
+    if hwnd != 0u64 {
+        let _ = Win32.show_window(hwnd, SW_SHOW)
+        let _ = Win32.update_window(hwnd)
+        let _ = Win32.set_focus(hwnd)
+    }
+    hwnd
+}
+
+// Native Windows Open File Dialog (comdlg32 GetOpenFileNameA).
+// `filter_pairs`: alternating display name and pattern, e.g. ["PS3 ISO (*.iso)", "*.iso", "All files", "*.*"].
+pub fn win32_pick_file(hwnd: u64, title: str, filter_pairs: Vec<str>) -> Option<str> needs { Win32, std.Unsafe } {
+    let heap = Win32.get_process_heap()
+    if heap == 0u64 { return .None }
+
+    let flt = std.bytes.Bytes.new()
+    for i in 0u64..filter_pairs.len() {
+        flt.push_str(filter_pairs[i])
+        flt.push_byte(0u8)
+    }
+    flt.push_byte(0u8)
+    let flt_vec = flt.into_vec()
+    let title_vec = make_cstr_bytes(title)
+
+    let p_file = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, 2048u64)
+    let p_flt = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, flt_vec.len() + 2u64)
+    let p_title = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, title_vec.len() + 2u64)
+    if p_file == 0u64 || p_flt == 0u64 || p_title == 0u64 {
+        if p_file != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_file) }
+        if p_flt != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_flt) }
+        if p_title != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_title) }
+        return .None
+    }
+    heap_write_bytes(p_flt, flt_vec.view_of())
+    heap_write_bytes(p_title, title_vec.view_of())
+
+    let ofn: [u8; 152] = [0u8; 152]
+    write_le_u32(mut ofn, 0u64, 152u32)
+    write_le_u64(mut ofn, 8u64, hwnd)
+    write_le_u64(mut ofn, 24u64, p_flt)
+    write_le_u32(mut ofn, 44u64, 1u32)
+    write_le_u64(mut ofn, 48u64, p_file)
+    write_le_u32(mut ofn, 56u64, 2040u32)
+    write_le_u64(mut ofn, 88u64, p_title)
+    write_le_u32(mut ofn, 96u64, OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR)
+
+    let ok = Win32.get_open_file_name_a(mut ofn)
+    let res: Option<str> = if ok != 0i32 {
+        let chosen = heap_read_cstr(p_file, 2040u64)
+        if chosen.len() > 0u64 { .Some(chosen) } else { .None }
+    } else {
+        .None
+    }
+    let _ = Win32.heap_free(heap, 0u32, p_file)
+    let _ = Win32.heap_free(heap, 0u32, p_flt)
+    let _ = Win32.heap_free(heap, 0u32, p_title)
+    res
+}
+
+// Native Windows Browse Folder Dialog (shell32 SHBrowseForFolderA + SHGetPathFromIDListA).
+pub fn win32_pick_folder(hwnd: u64, title: str) -> Option<str> needs { Win32, std.Unsafe } {
+    let heap = Win32.get_process_heap()
+    if heap == 0u64 { return .None }
+
+    let title_vec = make_cstr_bytes(title)
+    let p_disp = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, 1024u64)
+    let p_title = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, title_vec.len() + 2u64)
+    if p_disp == 0u64 || p_title == 0u64 {
+        if p_disp != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_disp) }
+        if p_title != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_title) }
+        return .None
+    }
+    heap_write_bytes(p_title, title_vec.view_of())
+
+    let bi: [u8; 64] = [0u8; 64]
+    write_le_u64(mut bi, 0u64, hwnd)
+    write_le_u64(mut bi, 16u64, p_disp)
+    write_le_u64(mut bi, 24u64, p_title)
+    write_le_u32(mut bi, 32u64, BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE)
+
+    let pidl = Win32.sh_browse_for_folder_a(mut bi)
+    let res: Option<str> = if pidl != 0u64 {
+        let path_buf: [u8; 2048] = [0u8; 2048]
+        let ok = Win32.sh_get_path_from_id_list_a(pidl, mut path_buf)
+        Win32.co_task_mem_free(pidl)
+        if ok != 0i32 {
+            let chosen = read_cstr_from_buf(path_buf)
+            if chosen.len() > 0u64 { .Some(chosen) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let _ = Win32.heap_free(heap, 0u32, p_disp)
+    let _ = Win32.heap_free(heap, 0u32, p_title)
+    res
+}
+
+pub fn win32_clipboard_get(hwnd: u64) -> Option<str> needs { Win32, std.Unsafe } {
+    if Win32.open_clipboard(hwnd) == 0i32 {
+        return .None
+    }
+    let h = Win32.get_clipboard_data(CF_TEXT)
+    let out: Option<str> = if h != 0u64 {
+        let p = Win32.global_lock(h)
+        let s = if p != 0u64 {
+            let txt = heap_read_cstr(p, 4096u64)
+            let _ = Win32.global_unlock(h)
+            txt
+        } else {
+            ""
+        }
+        if s.len() > 0u64 { .Some(s) } else { .None }
+    } else {
+        .None
+    }
+    let _ = Win32.close_clipboard()
+    out
+}
+
+pub fn win32_clipboard_set(hwnd: u64, text: str) -> bool needs { Win32, std.Unsafe } {
+    if Win32.open_clipboard(hwnd) == 0i32 {
+        return false
+    }
+    let _ = Win32.empty_clipboard()
+    let data = make_cstr_bytes(text)
+    let h = Win32.global_alloc(GMEM_MOVEABLE, data.len())
+    if h == 0u64 {
+        let _ = Win32.close_clipboard()
+        return false
+    }
+    let p = Win32.global_lock(h)
+    if p != 0u64 {
+        heap_write_bytes(p, data.view_of())
+        let _ = Win32.global_unlock(h)
+        let _ = Win32.set_clipboard_data(CF_TEXT, h)
+    }
+    let _ = Win32.close_clipboard()
+    true
+}
+
+pub fn win32_shell_open(hwnd: u64, target: str, dir: str) needs { Win32 } {
+    let op = make_cstr_bytes("open")
+    let file = make_cstr_bytes(target)
+    let params = make_cstr_bytes("")
+    let cwd = make_cstr_bytes(dir)
+    let _ = Win32.shell_execute_a(hwnd, op.view_of(), file.view_of(), params.view_of(), cwd.view_of(), SW_SHOW)
+}
+
+// Spawn a background Windows process with CREATE_NO_WINDOW; returns (hProcess, hThread) or (0, 0).
+pub fn win32_spawn_hidden(cmdline: str, cwd: str) -> (u64, u64) needs { Win32 } {
+    let cmd_buf = make_cstr_bytes(cmdline)
+    let cwd_buf = make_cstr_bytes(if cwd.len() > 0u64 { cwd } else { "." })
+    let si: [u8; 104] = [0u8; 104]
+    write_le_u32(mut si, 0u64, 104u32)
+    let pi: [u8; 24] = [0u8; 24]
+    let ok = Win32.create_process_a(
+        0u64,
+        mut cmd_buf.view_of_mut(),
+        0u64,
+        0u64,
+        0i32,
+        CREATE_NO_WINDOW,
+        0u64,
+        cwd_buf.view_of(),
+        si,
+        mut pi,
+    )
+    if ok == 0i32 {
+        return (0u64, 0u64)
+    }
+    let hp = ps3_core.read_le_u64(pi, 0u64)
+    let ht = ps3_core.read_le_u64(pi, 8u64)
+    (hp, ht)
+}
+
+pub fn win32_poll_process(hp: u64) -> Option<u32> needs { Win32 } {
+    if hp == 0u64 {
+        return .Some(1u32)
+    }
+    let code_buf: [u8; 4] = [0u8; 4]
+    let ok = Win32.get_exit_code_process(hp, mut code_buf)
+    if ok == 0i32 {
+        return .Some(1u32)
+    }
+    let code = ps3_core.read_le_u32(code_buf, 0u64)
+    if code == STILL_ACTIVE {
+        .None
+    } else {
+        .Some(code)
+    }
+}
+
+pub fn win32_kill_and_close(hp: u64, ht: u64) needs { Win32 } {
+    if hp != 0u64 {
+        let _ = Win32.terminate_process(hp, 1u32)
+        let _ = Win32.close_handle(hp)
+    }
+    if ht != 0u64 {
+        let _ = Win32.close_handle(ht)
+    }
+}
+
+pub fn win32_close_proc(hp: u64, ht: u64) needs { Win32 } {
+    if hp != 0u64 { let _ = Win32.close_handle(hp) }
+    if ht != 0u64 { let _ = Win32.close_handle(ht) }
+}

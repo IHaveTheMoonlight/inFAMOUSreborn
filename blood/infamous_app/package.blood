@@ -36,6 +36,7 @@ Package {
         }
         windows: Link {
             libs: ["SDL3"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     } }
 }

@@ -22,6 +22,7 @@ Workspace {
         "blood/ps3_ppu_lifter",
         "blood/ps3_spu_lifter",
         "blood/infamous_installer",
+        "blood/infamous_setup",
         "blood/infamous_game",
         "blood/infamous_recompiled",
         "blood/ps3_blood_bridge",

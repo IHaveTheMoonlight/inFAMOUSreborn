@@ -559,9 +559,10 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
     "Installed! Launch with $root/inFamous$ext (Conduit Launcher) or $script"
 }
 
-pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
     let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(root, "installer/infamous.toml"))?
     let remote = infamous_installer.update.Remote.new(m, o.repo, o.branch)?
+    infamous_installer.util.heading("Checking for updates")
     let p = infamous_installer.update.plan(root, m, remote)?
     let ver_len = if p.commit.len() < 10 { p.commit.len() } else { 10 }
     let short: view str = p.commit[0..ver_len]
@@ -570,9 +571,38 @@ pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, st
         return "UPDATE-CHECK $status ${p.commit} ${p.fetch.len()} ${p.download_bytes()}"
     }
     if p.is_empty() {
+        infamous_installer.util.heading("Up to date")
         return "up-to-date ($short)"
     }
+    infamous_installer.util.heading("Downloading the update")
+    infamous_installer.util.info("Updating ${p.fetch.len()} file(s) (${infamous_installer.util.human_bytes(p.download_bytes())}) from ${remote.repo} @ $short")
     infamous_installer.update.apply(root, remote, p)?
+    // Refresh runtime DLLs next to any existing build directories and root launcher.
+    if ps3_core.is_windows() {
+        let root_sdl = infamous_installer.util.join_slash(root, "SDL3.dll")
+        let src_sdl = infamous_installer.util.join_slash(root, "sdl3/lib/x64/SDL3.dll")
+        if infamous_installer.util.is_file(src_sdl) {
+            let _ = try infamous_installer.util.copy_file(src_sdl, root_sdl)
+        }
+        let bdirs: Vec<str> = ["infamous-recomp/build-install", "infamous-recomp/build-win"]
+        for bi in 0u64..bdirs.len() {
+            let probe_exe = infamous_installer.util.join_slash(root, "${bdirs[bi]}/inFamousRecomp.exe")
+            if infamous_installer.util.is_file(probe_exe) {
+                deploy_windows_runtime_dlls(root, probe_exe)
+            }
+        }
+    }
+    if !o.no_build {
+        let has_game = (o.game is .Some(_))
+            || infamous_installer.setup.is_installed(root)
+            || infamous_installer.util.is_file(infamous_installer.util.join_slash(root, "installer/launch.txt"))
+        if has_game {
+            let _ = cmd_install(o, root)?
+            infamous_installer.util.heading("Done")
+            return "Updated to $short and rebuilt inFamous."
+        }
+    }
+    infamous_installer.util.heading("Done")
     "updated ($short)"
 }
 
@@ -673,6 +703,7 @@ pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
             }
             let inst_src = o.installer_bin ?? infamous_installer.util.join_slash(installer_dir, "bin/infamous-installer$ext")
             let launch_src = o.launcher ?? infamous_installer.util.join_slash(installer_dir, "bin/infamous-launch$ext")
+            let setup_src = o.stub ?? infamous_installer.util.join_slash(installer_dir, "bin/infamous-setup$ext")
             if infamous_installer.util.is_file(inst_src) {
                 items.push(infamous_installer.payload.PayloadItem {
                     path: "installer/infamous-installer$ext",
@@ -685,6 +716,12 @@ pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
                     src: launch_src.clone(),
                 })
             }
+            if target_win && infamous_installer.util.is_file(setup_src) {
+                items.push(infamous_installer.payload.PayloadItem {
+                    path: "${m.game_title} Setup$ext",
+                    src: setup_src.clone(),
+                })
+            }
             if target_win {
                 let sdl_src = o.sdl3_dll ?? infamous_installer.util.join_slash(root, "sdl3/lib/x64/SDL3.dll")
                 if infamous_installer.util.is_file(sdl_src) {
@@ -694,7 +731,7 @@ pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
                     })
                 }
             }
-            let stub = o.stub ?? inst_src
+            let stub = if infamous_installer.util.is_file(setup_src) { setup_src } else { inst_src }
             let total = infamous_installer.payload.write_payload(stub, items, out_file)?
             "Packaged ${items.len()} files -> $out_file (${infamous_installer.util.human_bytes(total)})."
         }

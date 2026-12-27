@@ -11,16 +11,15 @@ namespace infamous_setup
 //   5 = Done (Launch inFamous, Open Install Folder, Close)
 // ============================================================================
 
-pub const SETUP_VERSION: str = "1.2.3"
+pub const SETUP_VERSION: str = "1.2.4"
 pub const GAME_TITLE: str    = "inFamous"
 pub const LINK_NAME: str     = "Infamous (Europe) (Fr,De,Es,It,Nl)"
 
 pub const PAGE_WELCOME: i32  = 0i32
-pub const PAGE_REQS: i32     = 1i32
-pub const PAGE_GAME: i32     = 2i32
-pub const PAGE_LOC: i32      = 3i32
-pub const PAGE_INSTALL: i32  = 4i32
-pub const PAGE_DONE: i32     = 5i32
+pub const PAGE_GAME: i32     = 1i32
+pub const PAGE_LOC: i32      = 2i32
+pub const PAGE_INSTALL: i32  = 3i32
+pub const PAGE_DONE: i32     = 4i32
 
 // Hit IDs
 const H_NONE: i32              = 0i32
@@ -674,7 +673,7 @@ priv fn wz_launch_cli_stage(mut st: WizardState, dest: str, cli_exe: str) needs 
             args.push(st.rpcs3_path.trim())
         }
         args.push("-y")
-        st.phase_title = if st.update_mode { "Rebuilding inFamous with the latest 1.2.3 fixes..." } else { "Preparing Python, lifting game code & compiling..." }
+        st.phase_title = if st.update_mode { "Rebuilding inFamous with the latest $SETUP_VERSION fixes..." } else { "Setting up portable build tools, lifting game code & compiling..." }
     }
     st.phase_detail = "This step compiles inFamousRecomp.exe — keep this window open."
     wz_log(mut st, "Running: ${infamous_installer.util.show_cmd(cli_exe, args)}")
@@ -706,16 +705,15 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
     lfont_draw(mut fb, 24i32, 56i32, LF_MONO_12, "PC SETUP  //  v$SETUP_VERSION", C_CYAN, 0i32, -1i32, false)
     sw_fill_rect(mut fb, 24i32, 80i32, SW_SIDE_W - 48i32, 1i32, C_BORDER)
 
-    // Step list
-    let step_names: [str; 6] = [
+    // Step list (zero prerequisites required!)
+    let step_names: [str; 5] = [
         "1. Welcome",
-        "2. Requirements",
-        "3. Your Game",
-        "4. Install Location",
-        "5. Installing",
-        "6. Done",
+        "2. Your Game",
+        "3. Install Location",
+        "4. Installing",
+        "5. Done",
     ]
-    for si in 0i32..6i32 {
+    for si in 0i32..5i32 {
         let sy = 104i32 + si * 42i32
         let active = st.page == si
         let done = st.page > si
@@ -779,13 +777,13 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
         // What you'll need card
         let wy = 286i32
         sw_card(mut fb, cx, wy, cw, 218i32, C_CARD, C_BORDER)
-        lfont_draw(mut fb, cx + 18i32, wy + 16i32, LF_SANS_14B, "What this setup will do", C_WHITE, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 18i32, wy + 16i32, LF_SANS_14B, "Zero prerequisites -- works out of the box", C_WHITE, 0i32, -1i32, false)
         let bullets: [str; 5] = [
-            "1. Check Python 3.10+ and Visual Studio C++ / Clang Build Tools (auto-install available).",
-            "2. Verify your PS3 copy of inFamous (BCES00220) -- folder (PS3_GAME) or .iso + .dkey.",
-            "3. Lift your game's code, apply the PC port patches, and compile inFamousRecomp.exe.",
-            "4. Install the Pure-Blood Conduit Launcher (inFamous.exe) + native ps3_blood_bridge.dll.",
-            "5. Create Desktop and Start Menu shortcuts so you can launch in one click.",
+            "1. Nothing to pre-install -- no Python, Visual Studio, CMake, or admin rights needed.",
+            "2. Pick your PS3 copy of inFamous (BCES00220) -- folder (PS3_GAME) or .iso + .dkey.",
+            "3. Setup privately handles build tools, lifts your game code, and compiles inFamousRecomp.exe.",
+            "4. Installs the Pure-Blood Conduit Launcher (inFamous.exe) + native ps3_blood_bridge.dll.",
+            "5. Creates Desktop and Start Menu shortcuts so you can launch in one click.",
         ]
         for bi in 0u64..5u64 {
             let by = wy + 48i32 + bi.to_i32() * 30i32
@@ -794,63 +792,6 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
 
         sw_button(mut fb, mut hits, mx, my, cx, footer_y, 110i32, 38i32, "Close", false, false, H_CLOSE, 0i32)
         sw_button(mut fb, mut hits, mx, my, cx + cw - 170i32, footer_y, 170i32, 38i32, "Get Started ->", true, false, H_NEXT, 0i32)
-    } else if st.page == PAGE_REQS {
-        lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, "Requirements", C_WHITE, 0i32, -1i32, true)
-        let _ = sw_draw_wrapped(
-            mut fb, cx, 66i32, cw, LF_SANS_12,
-            "Building the game from your PS3 copy requires Python 3.10+ and Visual Studio 2022 Build Tools (Clang + CMake + Ninja). Both are free from Microsoft and python.org.",
-            C_TEXT, 2i32,
-        )
-
-        let busy = st.stage == STAGE_REQ_PY || st.stage == STAGE_REQ_VS
-
-        // Python card
-        let py_bg = if st.py_ok { C_OK_BG } else { C_WARN_BG }
-        let py_br = if st.py_ok { C_OK } else { C_WARN }
-        sw_card(mut fb, cx, 118i32, cw, 122i32, py_bg, py_br)
-        lfont_draw(mut fb, cx + 18i32, 132i32, LF_SANS_14B, "Python 3.10+", C_WHITE, 0i32, -1i32, false)
-        lfont_draw(mut fb, cx + cw - 18i32, 132i32, LF_MONO_12, if st.py_ok { "READY" } else { "MISSING" }, py_br, 0i32, 1i32, false)
-        let _ = sw_draw_wrapped(mut fb, cx + 18i32, 156i32, cw - 36i32, LF_SANS_12, st.py_msg, C_TEXT, 2i32)
-        if !st.py_ok {
-            sw_button(mut fb, mut hits, mx, my, cx + 18i32, 202i32, 210i32, 28i32, if st.stage == STAGE_REQ_PY { "Installing Python..." } else { "Install Python 3.12" }, true, busy, H_INSTALL_PY, 0i32)
-        }
-
-        // Build Tools card
-        let vs_bg = if st.vs_ok { C_OK_BG } else { C_WARN_BG }
-        let vs_br = if st.vs_ok { C_OK } else { C_WARN }
-        sw_card(mut fb, cx, 252i32, cw, 148i32, vs_bg, vs_br)
-        lfont_draw(mut fb, cx + 18i32, 266i32, LF_SANS_14B, "Visual Studio 2022 C++ / Clang / CMake / Ninja", C_WHITE, 0i32, -1i32, false)
-        lfont_draw(mut fb, cx + cw - 18i32, 266i32, LF_MONO_12, if st.vs_ok { "READY" } else { "MISSING" }, vs_br, 0i32, 1i32, false)
-        let _ = sw_draw_wrapped(mut fb, cx + 18i32, 290i32, cw - 36i32, LF_SANS_12, st.vs_msg, C_TEXT, 3i32)
-        if !st.vs_ok {
-            sw_button(mut fb, mut hits, mx, my, cx + 18i32, 360i32, 250i32, 28i32, if st.stage == STAGE_REQ_VS { "Installing Build Tools..." } else { "Install VS Build Tools" }, true, busy, H_INSTALL_VS, 0i32)
-        }
-
-        // Status / mini-log area
-        sw_card(mut fb, cx, 412i32, cw, 108i32, C_INPUT, C_BORDER)
-        let status_hdr = if busy {
-            "Installing prerequisite (please wait, may prompt for administrator permission)..."
-        } else if st.req_status.len() > 0u64 {
-            st.req_status.clone()
-        } else if st.py_ok && st.vs_ok {
-            "All prerequisites are ready! Click Next to select your PS3 game files."
-        } else {
-            "Install any missing tool above, then click Re-check."
-        }
-        lfont_draw(mut fb, cx + 14i32, 422i32, LF_SANS_12, sw_fit_left(status_hdr, LF_SANS_12, cw - 28i32), if st.py_ok && st.vs_ok { C_OK } else { C_CYAN_HI }, 0i32, -1i32, false)
-        let start_l = if st.log_lines.len() > 3u64 { st.log_lines.len() - 3u64 } else { 0u64 }
-        let ly = 446i32
-        for li in start_l..st.log_lines.len() {
-            lfont_draw(mut fb, cx + 14i32, ly, LF_MONO_12, sw_fit_left(st.log_lines[li], LF_MONO_12, cw - 28i32), C_MUTED, 0i32, -1i32, false)
-            ly += 18i32
-        }
-
-        sw_button(mut fb, mut hits, mx, my, cx, footer_y, 100i32, 38i32, "<- Back", false, busy, H_BACK, 0i32)
-        sw_button(mut fb, mut hits, mx, my, cx + 112i32, footer_y, 120i32, 38i32, "Re-check", false, busy, H_RECHECK_REQS, 0i32)
-        if !st.py_ok || !st.vs_ok {
-            sw_button(mut fb, mut hits, mx, my, cx + cw - 310i32, footer_y, 150i32, 38i32, "Continue Anyway", false, busy, H_CONTINUE_ANYWAY, 0i32)
-        }
-        sw_button(mut fb, mut hits, mx, my, cx + cw - 144i32, footer_y, 144i32, 38i32, "Next ->", true, busy || !st.py_ok || !st.vs_ok, H_NEXT, 0i32)
     } else if st.page == PAGE_GAME {
         lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, "Your PS3 Copy of inFAMOUS", C_WHITE, 0i32, -1i32, true)
         let _ = sw_draw_wrapped(
@@ -1056,7 +997,7 @@ pub fn render_wizard_preview_ppm(page: i32, out_ppm: str) -> bool needs { std.sy
     st.phase_title = "Compiling the game (part 142 of 230)"
     st.phase_detail = "ppu_recomp_087.cpp.obj"
     st.log_lines = [
-        "inFamous Setup 1.2.3 (Pure Blood)",
+        "inFamous Setup $SETUP_VERSION (Pure Blood)",
         "Extracted 1188 port files to C:\\Users\\Player\\Games\\inFamous PC",
         "==> Game files",
         "    Game: inFAMOUS [BCES00220]",
@@ -1081,7 +1022,7 @@ pub fn run_win32_wizard(
     payload_count: u64,
     payload_bytes: u64,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, Win32, std.Unsafe } {
-    let hwnd = win32_create_dialog_window(c"inFAMOUS PC Setup 1.2.3", SW_W, SW_H)
+    let hwnd = win32_create_dialog_window(c"inFAMOUS PC Setup 1.2.4", SW_W, SW_H)
     if hwnd == 0u64 {
         return 1u8
     }
@@ -1215,11 +1156,6 @@ pub fn run_win32_wizard(
             st.toast = ""
             if st.page == PAGE_WELCOME {
                 st.update_mode = false
-                st.page = PAGE_REQS
-                if !st.reqs_checked {
-                    wz_refresh_reqs(mut st)
-                }
-            } else if st.page == PAGE_REQS {
                 st.page = PAGE_GAME
             } else if st.page == PAGE_GAME {
                 wz_refresh_space(mut st)

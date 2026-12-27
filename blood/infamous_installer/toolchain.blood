@@ -412,6 +412,7 @@ pub struct BuildEnv {
     pub cc: str
     pub cxx: str
     pub vs_path: Option<str>
+    pub extra_cmake_args: Vec<str>
 }
 
 priv fn vs_installation() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -521,7 +522,7 @@ pub fn detect_build_env() -> BuildEnv needs { std.sys.Env, std.sys.Fs, std.sys.P
         let .Some(ninja) = find_tool_in_env("ninja", env.view_of(), ninja_fb) else {
             fail infamous_installer.util.err("Ninja was not found (add \"C++ CMake tools for Windows\" in the Visual Studio Installer, or install Ninja on PATH)")
         }
-        return BuildEnv { env, cmake, ninja, cxx: cc.clone(), cc, vs_path: vs_opt }
+        return BuildEnv { env, cmake, ninja, cxx: cc.clone(), cc, vs_path: vs_opt, extra_cmake_args: [] }
     }
     let .Some(cmake) = infamous_installer.util.find_in_path("cmake") else {
         fail infamous_installer.util.err("cmake was not found on PATH")
@@ -535,7 +536,286 @@ pub fn detect_build_env() -> BuildEnv needs { std.sys.Env, std.sys.Fs, std.sys.P
     let .Some(cxx) = infamous_installer.util.find_in_path("clang++") else {
         fail infamous_installer.util.err("clang++ was not found on PATH")
     }
-    BuildEnv { env: [], cmake, ninja, cc, cxx, vs_path: .None }
+    BuildEnv { env: [], cmake, ninja, cc, cxx, vs_path: .None, extra_cmake_args: [] }
+}
+
+// ============================================================================
+// Zero-Install Self-Contained Portable Windows Toolchain Bootstrap
+// Downloads portable Python, Ninja, CMake, Clang/LLD, and Windows SDK into
+// <root>/.installer/tools/ — ZERO installers, ZERO Visual Studio, ZERO UAC!
+// ============================================================================
+
+const PORTABLE_PYTHON_URL: str = "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-x86_64-pc-windows-msvc-install_only_stripped.tar.gz"
+const PORTABLE_NINJA_URL: str  = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip"
+const PORTABLE_CMAKE_URL: str  = "https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-windows-x86_64.zip"
+const PORTABLE_LLVM_URL: str   = "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip"
+const PORTABLE_XWIN_URL: str   = "https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-pc-windows-msvc.tar.gz"
+
+priv fn download_file_win(url: str, dst: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    infamous_installer.util.ensure_parent(dst)?
+    let tmp = "$dst.part"
+    infamous_installer.util.remove_file_quiet(tmp)
+    let curl = if ps3_core.is_windows() { "curl.exe" } else { "curl" }
+    let _ = infamous_installer.util.run_cmd_env(
+        curl,
+        ["-fsSL", "--retry", "3", "--retry-delay", "2", "--connect-timeout", "30", "-A", "infamous-installer", "-o", tmp.clone(), url.clone()],
+        "",
+        .None,
+        [],
+        false,
+        .None,
+    )?
+    infamous_installer.util.remove_file_quiet(dst)
+    std.sys.Fs.rename(tmp, dst) catch {
+        e => fail infamous_installer.util.err("renaming downloaded archive -> $dst: ${infamous_installer.util.io_err_msg(e)}")
+    }
+}
+
+priv fn extract_archive_win(archive: str, dest_dir: str, strip_one: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    std.sys.Fs.make_dir_all(dest_dir) catch {
+        e => fail infamous_installer.util.err("creating $dest_dir: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    let tar = if ps3_core.is_windows() { "tar.exe" } else { "tar" }
+    let args: Vec<str> = ["-xf", archive.clone(), "-C", dest_dir.clone()]
+    if strip_one {
+        args.push("--strip-components=1")
+    }
+    let _ = infamous_installer.util.run_cmd_env(tar, args, "", .None, [], false, .None)?
+}
+
+priv fn find_first_subdir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return .None }
+    for i in 0u64..entries.len() {
+        if entries[i].kind is .Dir && entries[i].name != "." && entries[i].name != ".." {
+            return .Some(infamous_installer.util.join_slash(dir, entries[i].name))
+        }
+    }
+    .None
+}
+
+pub fn ensure_python(
+    root: str,
+    explicit: Option<str>,
+    min_major: u32,
+    min_minor: u32,
+) -> (PyInterp, (u32, u32)) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
+    // 1. Reuse already-bootstrapped private portable Python if present
+    let port_py_dir = infamous_installer.util.join_slash(root, ".installer/tools/python")
+    let port_py_exe = infamous_installer.util.join_slash(port_py_dir, "python.exe")
+    if ps3_core.is_windows() && explicit is .None && infamous_installer.util.is_file(port_py_exe) {
+        let p = PyInterp { prog: [port_py_exe.clone()] }
+        if python_version(p) is .Some(v) {
+            return (p, v)
+        }
+    }
+    // 2. Try existing system Python (or explicit --python)
+    let sys_opt: Option<(PyInterp, (u32, u32))> = try {
+        .Some(find_python_min(explicit.clone(), min_major, min_minor)?)
+    } catch {
+        _ => .None,
+    }
+    if sys_opt is .Some(found) {
+        return found
+    }
+    if !ps3_core.is_windows() || explicit is .Some(_) {
+        return find_python_min(explicit, min_major, min_minor)?
+    }
+    // 3. Auto-download self-contained portable Python 3.12 (zero installation!)
+    infamous_installer.util.heading("Portable Python")
+    infamous_installer.util.info("Downloading self-contained Python 3.12 (~22 MB, nothing installed on your system)...")
+    let dl = infamous_installer.util.join_slash(root, ".installer/tools/dl/python.tar.gz")
+    download_file_win(PORTABLE_PYTHON_URL, dl)?
+    infamous_installer.util.remove_tree_quiet(port_py_dir)
+    extract_archive_win(dl, port_py_dir, true)?
+    infamous_installer.util.remove_file_quiet(dl)
+    let final_py = if infamous_installer.util.is_file(port_py_exe) {
+        port_py_exe
+    } else {
+        infamous_installer.util.join_slash(port_py_dir, "python/python.exe")
+    }
+    let interp = PyInterp { prog: [final_py.clone()] }
+    let .Some(ver) = python_version(interp) else {
+        fail infamous_installer.util.err("portable Python downloaded to $final_py but failed to run")
+    }
+    infamous_installer.util.info("Portable Python ${ver.0}.${ver.1} ready at $final_py")
+    (interp, ver)
+}
+
+priv fn build_portable_env_vars(
+    llvm_bin: str,
+    cmake_bin: str,
+    ninja_dir: str,
+    winsdk_dir: str,
+) -> Option<Vec<(str, str)>> needs { std.sys.Env, std.sys.Fs } {
+    let msvc_root = infamous_installer.util.join_slash(winsdk_dir, "VC/Tools/MSVC")
+    let .Some(msvc_ver_dir) = find_first_subdir(msvc_root) else { return .None }
+    let kits_inc_root = infamous_installer.util.join_slash(winsdk_dir, "Windows Kits/10/Include")
+    let .Some(sdk_inc_dir) = find_first_subdir(kits_inc_root) else { return .None }
+    let kits_lib_root = infamous_installer.util.join_slash(winsdk_dir, "Windows Kits/10/Lib")
+    let .Some(sdk_lib_dir) = find_first_subdir(kits_lib_root) else { return .None }
+
+    let msvc_inc = infamous_installer.util.join_slash(msvc_ver_dir, "include")
+    let msvc_lib = infamous_installer.util.join_slash(msvc_ver_dir, "lib/x64")
+    let ucrt_inc = infamous_installer.util.join_slash(sdk_inc_dir, "ucrt")
+    let um_inc = infamous_installer.util.join_slash(sdk_inc_dir, "um")
+    let shared_inc = infamous_installer.util.join_slash(sdk_inc_dir, "shared")
+    let ucrt_lib = infamous_installer.util.join_slash(sdk_lib_dir, "ucrt/x64")
+    let um_lib = infamous_installer.util.join_slash(sdk_lib_dir, "um/x64")
+    if !infamous_installer.util.is_dir(msvc_inc) || !infamous_installer.util.is_dir(um_inc) || !infamous_installer.util.is_dir(um_lib) {
+        return .None
+    }
+
+    let inc_val = "$msvc_inc;$ucrt_inc;$um_inc;$shared_inc"
+    let lib_val = "$msvc_lib;$ucrt_lib;$um_lib"
+    let cur = infamous_installer.util.current_env_pairs()
+    let cur_path = infamous_installer.util.env_list_get(cur.view_of(), "PATH") ?? ""
+    let new_path = if cur_path.len() > 0 { "$llvm_bin;$cmake_bin;$ninja_dir;$cur_path" } else { "$llvm_bin;$cmake_bin;$ninja_dir" }
+    let out: Vec<(str, str)> = []
+    for i in 0u64..cur.len() {
+        let lk = infamous_installer.util.lower_ascii(cur[i].0)
+        if lk == "path" || lk == "include" || lk == "lib" {
+            continue
+        }
+        out.push(cur[i].clone())
+    }
+    out.push(("PATH", new_path))
+    out.push(("INCLUDE", inc_val))
+    out.push(("LIB", lib_val))
+    .Some(out)
+}
+
+priv fn try_existing_portable_build_env(root: str) -> Option<BuildEnv> needs { std.sys.Env, std.sys.Fs } {
+    if !ps3_core.is_windows() { return .None }
+    let tools = infamous_installer.util.join_slash(root, ".installer/tools")
+    let llvm_bin = infamous_installer.util.join_slash(tools, "llvm/bin")
+    let cc = infamous_installer.util.join_slash(llvm_bin, "clang-cl.exe")
+    let lld = infamous_installer.util.join_slash(llvm_bin, "lld-link.exe")
+    let libtool = infamous_installer.util.join_slash(llvm_bin, "llvm-lib.exe")
+    let rc = infamous_installer.util.join_slash(llvm_bin, "llvm-rc.exe")
+    let cmake_bin = infamous_installer.util.join_slash(tools, "cmake/bin")
+    let cmake = infamous_installer.util.join_slash(cmake_bin, "cmake.exe")
+    let ninja_dir = infamous_installer.util.join_slash(tools, "ninja")
+    let ninja = infamous_installer.util.join_slash(ninja_dir, "ninja.exe")
+    let winsdk = infamous_installer.util.join_slash(tools, "winsdk")
+    if !infamous_installer.util.is_file(cc) || !infamous_installer.util.is_file(lld) || !infamous_installer.util.is_file(cmake) || !infamous_installer.util.is_file(ninja) {
+        return .None
+    }
+    let .Some(env) = build_portable_env_vars(llvm_bin, cmake_bin, ninja_dir, winsdk) else { return .None }
+    let lld_fwd = infamous_installer.util.to_forward_slashes(lld)
+    let lib_fwd = infamous_installer.util.to_forward_slashes(libtool)
+    let rc_fwd = infamous_installer.util.to_forward_slashes(rc)
+    let extra: Vec<str> = [
+        "-DCMAKE_LINKER=$lld_fwd",
+        "-DCMAKE_AR=$lib_fwd",
+        "-DCMAKE_RC_COMPILER=$rc_fwd",
+        "-DCMAKE_EXE_LINKER_FLAGS=/manifest:no",
+    ]
+    .Some(BuildEnv { env, cmake, ninja, cxx: cc.clone(), cc, vs_path: .None, extra_cmake_args: extra })
+}
+
+pub fn ensure_build_env(root: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
+    // 1. Prefer already-installed Visual Studio / system Clang+CMake+Ninja if present
+    let sys_opt: Option<BuildEnv> = try { .Some(detect_build_env()?) } catch { _ => .None }
+    if sys_opt is .Some(b) {
+        return b
+    }
+    if !ps3_core.is_windows() {
+        return detect_build_env()?
+    }
+    // 2. Reuse already-bootstrapped portable toolchain if present
+    if try_existing_portable_build_env(root) is .Some(pb) {
+        return pb
+    }
+    // 3. Auto-download 100% self-contained portable Clang + CMake + Ninja + Windows SDK (ZERO Visual Studio / admin!)
+    infamous_installer.util.heading("Portable Build Tools")
+    infamous_installer.util.info("No system compiler needed -- setting up private portable build tools inside .installer/tools/...")
+    let tools = infamous_installer.util.join_slash(root, ".installer/tools")
+    let dl_dir = infamous_installer.util.join_slash(tools, "dl")
+
+    // 3a. Ninja (~0.3 MB)
+    let ninja_dir = infamous_installer.util.join_slash(tools, "ninja")
+    let ninja_exe = infamous_installer.util.join_slash(ninja_dir, "ninja.exe")
+    if !infamous_installer.util.is_file(ninja_exe) {
+        infamous_installer.util.info("Downloading portable Ninja (0.3 MB)...")
+        let z = infamous_installer.util.join_slash(dl_dir, "ninja.zip")
+        download_file_win(PORTABLE_NINJA_URL, z)?
+        extract_archive_win(z, ninja_dir, false)?
+        infamous_installer.util.remove_file_quiet(z)
+    }
+
+    // 3b. CMake (~46 MB)
+    let cmake_dir = infamous_installer.util.join_slash(tools, "cmake")
+    let cmake_exe = infamous_installer.util.join_slash(cmake_dir, "bin/cmake.exe")
+    if !infamous_installer.util.is_file(cmake_exe) {
+        infamous_installer.util.info("Downloading portable CMake 3.31 (46 MB)...")
+        let z = infamous_installer.util.join_slash(dl_dir, "cmake.zip")
+        download_file_win(PORTABLE_CMAKE_URL, z)?
+        infamous_installer.util.remove_tree_quiet(cmake_dir)
+        extract_archive_win(z, cmake_dir, true)?
+        infamous_installer.util.remove_file_quiet(z)
+    }
+
+    // 3c. Portable LLVM / Clang-CL / LLD-Link (~190 MB)
+    let llvm_dir = infamous_installer.util.join_slash(tools, "llvm")
+    let llvm_bin = infamous_installer.util.join_slash(llvm_dir, "bin")
+    let clang_cl = infamous_installer.util.join_slash(llvm_bin, "clang-cl.exe")
+    let lld_link = infamous_installer.util.join_slash(llvm_bin, "lld-link.exe")
+    if !infamous_installer.util.is_file(clang_cl) || !infamous_installer.util.is_file(lld_link) {
+        infamous_installer.util.info("Downloading portable LLVM/Clang 23 (190 MB)...")
+        let z = infamous_installer.util.join_slash(dl_dir, "llvm.zip")
+        download_file_win(PORTABLE_LLVM_URL, z)?
+        infamous_installer.util.remove_tree_quiet(llvm_dir)
+        extract_archive_win(z, llvm_dir, true)?
+        infamous_installer.util.remove_file_quiet(z)
+        let clang_real = infamous_installer.util.join_slash(llvm_bin, "clang-23.exe")
+        if !infamous_installer.util.is_file(clang_cl) && infamous_installer.util.is_file(clang_real) {
+            infamous_installer.util.copy_file(clang_real, clang_cl)?
+        }
+        let ld_lld = infamous_installer.util.join_slash(llvm_bin, "ld.lld.exe")
+        if !infamous_installer.util.is_file(lld_link) && infamous_installer.util.is_file(ld_lld) {
+            infamous_installer.util.copy_file(ld_lld, lld_link)?
+        }
+    }
+
+    // 3d. Portable Windows SDK + MSVC CRT via xwin (~3 MB tool -> ~300 MB headers/libs, ZERO admin!)
+    let winsdk_dir = infamous_installer.util.join_slash(tools, "winsdk")
+    let xwin_dir = infamous_installer.util.join_slash(tools, "xwin")
+    let xwin_exe = infamous_installer.util.join_slash(xwin_dir, "xwin.exe")
+    let has_sdk = build_portable_env_vars(llvm_bin, infamous_installer.util.join_slash(cmake_dir, "bin"), ninja_dir, winsdk_dir) is .Some(_)
+    if !has_sdk {
+        if !infamous_installer.util.is_file(xwin_exe) {
+            infamous_installer.util.info("Downloading Windows SDK fetcher (3 MB)...")
+            let z = infamous_installer.util.join_slash(dl_dir, "xwin.tar.gz")
+            download_file_win(PORTABLE_XWIN_URL, z)?
+            infamous_installer.util.remove_tree_quiet(xwin_dir)
+            extract_archive_win(z, xwin_dir, true)?
+            infamous_installer.util.remove_file_quiet(z)
+        }
+        infamous_installer.util.info("Fetching portable Windows SDK & MSVC headers/libs (zero Visual Studio install required)...")
+        let cache_dir = infamous_installer.util.join_slash(tools, "xwin-cache")
+        let _ = infamous_installer.util.run_cmd_env(
+            xwin_exe,
+            [
+                "--accept-license", "--arch", "x86_64",
+                "--cache-dir", cache_dir.clone(),
+                "splat", "--use-winsysroot-style", "--preserve-ms-arch-notation", "--disable-symlinks",
+                "--output", winsdk_dir.clone(),
+            ],
+            root.clone(),
+            .None,
+            [],
+            true,
+            .None,
+        )?
+        infamous_installer.util.remove_tree_quiet(cache_dir)
+    }
+    infamous_installer.util.remove_tree_quiet(dl_dir)
+
+    let .Some(pb) = try_existing_portable_build_env(root) else {
+        fail infamous_installer.util.err("portable build tools finished downloading but could not be verified in $tools")
+    }
+    infamous_installer.util.info("Portable Clang + CMake + Ninja + Windows SDK ready!")
+    pb
 }
 
 /// Runs environment doctor checks (Blood compiler, Wine/Windows cross-build readiness,
@@ -560,6 +840,13 @@ pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorRepor
             name: "python",
             status: .Ok(py_ok_msg),
             required: true,
+        })
+    } else if ps3_core.is_windows() {
+        items.push(DoctorItem {
+            category: "Python",
+            name: "python",
+            status: .Note("portable Python 3.12 will be fetched automatically during install (nothing to pre-install)"),
+            required: false,
         })
     } else {
         all_ok = false
@@ -612,6 +899,13 @@ pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorRepor
             name: "ninja",
             status: .Ok(build_ninja),
             required: true,
+        })
+    } else if ps3_core.is_windows() {
+        items.push(DoctorItem {
+            category: "Compiler",
+            name: "toolchain",
+            status: .Note("portable Clang + CMake + Ninja + Windows SDK will be fetched automatically during install (no Visual Studio needed)"),
+            required: false,
         })
     } else {
         all_ok = false

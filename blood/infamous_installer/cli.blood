@@ -328,9 +328,11 @@ priv fn build_game_cmake(
     mut vars: infamous_installer.pipeline.Vars,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
     infamous_installer.util.heading("Compiler")
-    let benv = infamous_installer.toolchain.detect_build_env()?
+    let benv = infamous_installer.toolchain.ensure_build_env(root)?
     if benv.vs_path is .Some(vs) {
         infamous_installer.util.info("Visual Studio: $vs")
+    } else if benv.extra_cmake_args.len() > 0 {
+        infamous_installer.util.info("Toolchain: self-contained portable Clang + Windows SDK")
     }
     infamous_installer.util.info("clang-cl/clang: ${benv.cc}")
     infamous_installer.util.info("CMake: ${benv.cmake}  Ninja: ${benv.ninja}")
@@ -363,6 +365,7 @@ priv fn build_game_cmake(
     let cfg_argv = bvars.expand_all(configure_tpl)?
     let cfg_rest: Vec<str> = []
     for i in 1u64..cfg_argv.len() { cfg_rest.push(cfg_argv[i].clone()) }
+    for ei in 0u64..benv.extra_cmake_args.len() { cfg_rest.push(benv.extra_cmake_args[ei].clone()) }
     let build_base_env: Option<Vec<(str, str)>> = if benv.env.len() > 0 { .Some(benv.env.clone()) } else { .None }
     infamous_installer.util.heading("Configuring (CMake)")
     let _ = infamous_installer.util.run_cmd_env(cfg_argv[0], cfg_rest, root.clone(), build_base_env.clone(), [], true, .None)?
@@ -437,11 +440,11 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
         }
     }
 
-    // Prepare Python 3.10+ venv (needed for the lifter pipeline AND CMake regcache scripts).
+    // Prepare Python 3.10+ venv (auto-bootstraps portable Python on Windows if none installed!).
     let py = ""
     if !ready || !o.no_build {
         infamous_installer.util.heading("Python")
-        let (base_py, py_ver) = infamous_installer.toolchain.find_python_min(o.python, m.py_min_major, m.py_min_minor)?
+        let (base_py, py_ver) = infamous_installer.toolchain.ensure_python(root, o.python, m.py_min_major, m.py_min_minor)?
         infamous_installer.util.info("Using Python ${py_ver.0}.${py_ver.1} (${base_py.display()})")
         let reqs: Vec<str> = []
         for i in 0u64..m.py_requirements.len() {

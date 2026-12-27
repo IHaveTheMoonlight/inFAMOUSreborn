@@ -168,13 +168,15 @@ pub fn phase_for(heading: str) -> Option<PhaseInfo> {
         })
     }
     match heading {
-        "Python" => .Some(PhaseInfo { fraction: 0.25f32, label: "Setting up Python" }),
+        "Portable Python" => .Some(PhaseInfo { fraction: 0.22f32, label: "Downloading portable Python (zero install)" }),
+        "Python" => .Some(PhaseInfo { fraction: 0.25f32, label: "Setting up Python environment" }),
         "Blood Toolchain" => .Some(PhaseInfo { fraction: 0.25f32, label: "Checking Blood toolchain" }),
         "Game files" => .Some(PhaseInfo { fraction: 0.25f32, label: "Checking your game" }),
         "Checking the generated sources" => .Some(PhaseInfo { fraction: 0.26f32, label: "Checking for an earlier installation" }),
         "Executable" => .Some(PhaseInfo { fraction: 0.26f32, label: "Unlocking the game's program file" }),
         "Regenerating the game code from your files" => .Some(PhaseInfo { fraction: 0.27f32, label: "Rebuilding the game code" }),
         "Applying the port's patches" => .Some(PhaseInfo { fraction: 0.53f32, label: "Applying the PC port's changes" }),
+        "Portable Build Tools" => .Some(PhaseInfo { fraction: 0.54f32, label: "Downloading portable Clang + CMake + Windows SDK (zero install)" }),
         "Compiler" => .Some(PhaseInfo { fraction: 0.55f32, label: "Preparing the compiler" }),
         "Configuring (CMake)" => .Some(PhaseInfo { fraction: 0.57f32, label: "Preparing the build" }),
         "Done" => .Some(PhaseInfo { fraction: 0.99f32, label: "Finishing" }),

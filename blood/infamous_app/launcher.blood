@@ -1348,7 +1348,7 @@ fn render_left_rail(
     lfont_draw(mut fb, 24i32, 556i32, LF_MONO_12, "BRIDGE", IC_STEEL_DIM, 0i32, -1i32, false)
     lfont_draw(mut fb, 86i32, 556i32, LF_MONO_12, "v6 Native (0 Shims)", IC_CYAN_BRIGHT, 0i32, -1i32, false)
     lfont_draw(mut fb, 24i32, 575i32, LF_MONO_12, "ENGINE", IC_STEEL_DIM, 0i32, -1i32, false)
-    lfont_draw(mut fb, 86i32, 575i32, LF_MONO_12, "v1.2.3 Pure Blood", IC_STEEL_HI, 0i32, -1i32, false)
+    lfont_draw(mut fb, 86i32, 575i32, LF_MONO_12, "v1.2.4 Pure Blood", IC_STEEL_HI, 0i32, -1i32, false)
     lfont_draw(mut fb, 24i32, 594i32, LF_MONO_12, "PAD/KB", IC_STEEL_DIM, 0i32, -1i32, false)
     let pad_ft = if ui.pad_count > 0u32 { "DualSense Active" } else { "L1/R1 Tabs | F Cap" }
     lfont_draw(mut fb, 86i32, 594i32, LF_MONO_12, pad_ft, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_AMBER }, 0i32, -1i32, false)
@@ -1469,7 +1469,7 @@ fn render_tab_overview(
         "$fps_tag | $vs_s",
         sched_s,
         pad_s,
-        "v1.2.3 Pure Blood (Win/Linux)",
+        "v1.2.4 Pure Blood (Win/Linux)",
     ]
     let vcols: [u32; 7] = [
         IC_WHITE,

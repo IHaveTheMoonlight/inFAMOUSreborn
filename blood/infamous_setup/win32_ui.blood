@@ -1,9 +1,9 @@
 namespace infamous_setup
 
 // ============================================================================
-// Native Win32 GUI, Common Dialogs, Clipboard & Background Process FFI
+// Native Win32 GUI, Modern IFileOpenDialog Pickers, Clipboard & Async Process
 // Zero external DLLs — links ONLY built-in Windows system libraries:
-//   user32, gdi32, comdlg32, shell32, kernel32, ole32
+//   user32, gdi32, shell32, kernel32, ole32, uuid
 // ============================================================================
 
 extern service Win32 {
@@ -60,12 +60,18 @@ extern service Win32 {
         rop: u32,
     ) -> i32 = "StretchDIBits"
 
-    // comdlg32.dll
-    fn get_open_file_name_a(@ptr mut ofn: [u8]) -> i32 = "GetOpenFileNameA"
+    // Modern Windows 10/11 Explorer IFileOpenDialog (win32_dialogs.c)
+    fn modern_pick_folder(hwnd: u64, @ptr title: [u8], @ptr mut out_buf: [u8], cap: u32) -> i32 = "infamous_win32_pick_folder"
+    fn modern_pick_file(
+        hwnd: u64,
+        @ptr title: [u8],
+        @ptr flt_label: [u8],
+        @ptr flt_spec: [u8],
+        @ptr mut out_buf: [u8],
+        cap: u32,
+    ) -> i32 = "infamous_win32_pick_file"
 
     // shell32.dll
-    fn sh_browse_for_folder_a(@ptr mut bi: [u8]) -> u64 = "SHBrowseForFolderA"
-    fn sh_get_path_from_id_list_a(pidl: u64, @ptr mut path_buf: [u8]) -> i32 = "SHGetPathFromIDListA"
     fn shell_execute_a(
         hwnd: u64,
         @ptr op: [u8],
@@ -77,13 +83,9 @@ extern service Win32 {
 
     // ole32.dll
     fn co_initialize(reserved: u64) -> i32 = "CoInitialize"
-    fn co_task_mem_free(ptr: u64) = "CoTaskMemFree"
 
     // kernel32.dll
     fn get_module_handle_a(name: u64) -> u64 = "GetModuleHandleA"
-    fn get_process_heap() -> u64 = "GetProcessHeap"
-    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc"
-    fn heap_free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree"
     fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
     fn global_lock(hmem: u64) -> u64 = "GlobalLock"
     fn global_unlock(hmem: u64) -> i32 = "GlobalUnlock"
@@ -137,16 +139,8 @@ pub const VK_CONTROL: i32         = 0x11i32
 pub const DIB_RGB_COLORS: u32     = 0u32
 pub const SRCCOPY: u32            = 0x00CC0020u32
 
-pub const HEAP_ZERO_MEMORY: u32   = 0x00000008u32
 pub const GMEM_MOVEABLE: u32      = 0x0002u32
 pub const CF_TEXT: u32            = 1u32
-
-pub const OFN_NOCHANGEDIR: u32    = 0x00000008u32
-pub const OFN_PATHMUSTEXIST: u32  = 0x00000800u32
-pub const OFN_FILEMUSTEXIST: u32  = 0x00001000u32
-
-pub const BIF_RETURNONLYFSDIRS: u32 = 0x00000001u32
-pub const BIF_NEWDIALOGSTYLE: u32   = 0x00000040u32
 
 pub const CREATE_NO_WINDOW: u32   = 0x08000000u32
 pub const STILL_ACTIVE: u32       = 259u32
@@ -289,94 +283,39 @@ pub fn win32_create_dialog_window(title: std.ffi.CStr, w: i32, h: i32) -> u64 ne
     hwnd
 }
 
-// Native Windows Open File Dialog (comdlg32 GetOpenFileNameA).
-// `filter_pairs`: alternating display name and pattern, e.g. ["PS3 ISO (*.iso)", "*.iso", "All files", "*.*"].
-pub fn win32_pick_file(hwnd: u64, title: str, filter_pairs: Vec<str>) -> Option<str> needs { Win32, std.Unsafe } {
-    let heap = Win32.get_process_heap()
-    if heap == 0u64 { return .None }
-
-    let flt = std.bytes.Bytes.new()
-    for i in 0u64..filter_pairs.len() {
-        flt.push_str(filter_pairs[i])
-        flt.push_byte(0u8)
-    }
-    flt.push_byte(0u8)
-    let flt_vec = flt.into_vec()
+// Modern Windows 10/11 Explorer Open File Dialog (COM IFileOpenDialog).
+pub fn win32_pick_file(hwnd: u64, title: str, filter_pairs: Vec<str>) -> Option<str> needs { Win32 } {
     let title_vec = make_cstr_bytes(title)
-
-    let p_file = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, 2048u64)
-    let p_flt = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, flt_vec.len() + 2u64)
-    let p_title = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, title_vec.len() + 2u64)
-    if p_file == 0u64 || p_flt == 0u64 || p_title == 0u64 {
-        if p_file != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_file) }
-        if p_flt != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_flt) }
-        if p_title != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_title) }
-        return .None
+    let flt_lbl = if filter_pairs.len() >= 1u64 { filter_pairs[0].clone() } else { "All Files (*.*)" }
+    let flt_spc = if filter_pairs.len() >= 2u64 { filter_pairs[1].clone() } else { "*.*" }
+    let lbl_vec = make_cstr_bytes(flt_lbl)
+    let spc_vec = make_cstr_bytes(flt_spc)
+    let out_buf: [u8; 4096] = [0u8; 4096]
+    let ok = Win32.modern_pick_file(
+        hwnd,
+        title_vec.view_of(),
+        lbl_vec.view_of(),
+        spc_vec.view_of(),
+        mut out_buf,
+        4096u32,
+    )
+    if ok != 0i32 {
+        let chosen = read_cstr_from_buf(out_buf)
+        if chosen.len() > 0u64 { return .Some(chosen) }
     }
-    heap_write_bytes(p_flt, flt_vec.view_of())
-    heap_write_bytes(p_title, title_vec.view_of())
-
-    let ofn: [u8; 152] = [0u8; 152]
-    write_le_u32(mut ofn, 0u64, 152u32)
-    write_le_u64(mut ofn, 8u64, hwnd)
-    write_le_u64(mut ofn, 24u64, p_flt)
-    write_le_u32(mut ofn, 44u64, 1u32)
-    write_le_u64(mut ofn, 48u64, p_file)
-    write_le_u32(mut ofn, 56u64, 2040u32)
-    write_le_u64(mut ofn, 88u64, p_title)
-    write_le_u32(mut ofn, 96u64, OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR)
-
-    let ok = Win32.get_open_file_name_a(mut ofn)
-    let res: Option<str> = if ok != 0i32 {
-        let chosen = heap_read_cstr(p_file, 2040u64)
-        if chosen.len() > 0u64 { .Some(chosen) } else { .None }
-    } else {
-        .None
-    }
-    let _ = Win32.heap_free(heap, 0u32, p_file)
-    let _ = Win32.heap_free(heap, 0u32, p_flt)
-    let _ = Win32.heap_free(heap, 0u32, p_title)
-    res
+    .None
 }
 
-// Native Windows Browse Folder Dialog (shell32 SHBrowseForFolderA + SHGetPathFromIDListA).
-pub fn win32_pick_folder(hwnd: u64, title: str) -> Option<str> needs { Win32, std.Unsafe } {
-    let heap = Win32.get_process_heap()
-    if heap == 0u64 { return .None }
-
+// Modern Windows 10/11 Explorer Folder Picker (COM IFileOpenDialog + FOS_PICKFOLDERS).
+pub fn win32_pick_folder(hwnd: u64, title: str) -> Option<str> needs { Win32 } {
     let title_vec = make_cstr_bytes(title)
-    let p_disp = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, 1024u64)
-    let p_title = Win32.heap_alloc(heap, HEAP_ZERO_MEMORY, title_vec.len() + 2u64)
-    if p_disp == 0u64 || p_title == 0u64 {
-        if p_disp != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_disp) }
-        if p_title != 0u64 { let _ = Win32.heap_free(heap, 0u32, p_title) }
-        return .None
+    let out_buf: [u8; 4096] = [0u8; 4096]
+    let ok = Win32.modern_pick_folder(hwnd, title_vec.view_of(), mut out_buf, 4096u32)
+    if ok != 0i32 {
+        let chosen = read_cstr_from_buf(out_buf)
+        if chosen.len() > 0u64 { return .Some(chosen) }
     }
-    heap_write_bytes(p_title, title_vec.view_of())
-
-    let bi: [u8; 64] = [0u8; 64]
-    write_le_u64(mut bi, 0u64, hwnd)
-    write_le_u64(mut bi, 16u64, p_disp)
-    write_le_u64(mut bi, 24u64, p_title)
-    write_le_u32(mut bi, 32u64, BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE)
-
-    let pidl = Win32.sh_browse_for_folder_a(mut bi)
-    let res: Option<str> = if pidl != 0u64 {
-        let path_buf: [u8; 2048] = [0u8; 2048]
-        let ok = Win32.sh_get_path_from_id_list_a(pidl, mut path_buf)
-        Win32.co_task_mem_free(pidl)
-        if ok != 0i32 {
-            let chosen = read_cstr_from_buf(path_buf)
-            if chosen.len() > 0u64 { .Some(chosen) } else { .None }
-        } else {
-            .None
-        }
-    } else {
-        .None
-    }
-    let _ = Win32.heap_free(heap, 0u32, p_disp)
-    let _ = Win32.heap_free(heap, 0u32, p_title)
-    res
+    .None
 }
 
 pub fn win32_clipboard_get(hwnd: u64) -> Option<str> needs { Win32, std.Unsafe } {

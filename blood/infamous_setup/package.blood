@@ -1,6 +1,6 @@
 Package {
     name: "infamous_setup"
-    version: "1.2.4"
+    version: "1.2.5"
     entry: "infamous_setup.main"
     deps: [
         Dep { name: "ps3_core" }

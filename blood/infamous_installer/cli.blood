@@ -8,8 +8,10 @@ pub const USAGE: str = """
 infamous-installer -- build the inFamous PC port in pure Blood from your own game files
 
 USAGE
-  infamous-installer [install] [options]       regenerate code, apply patches, build with blood
-  infamous-installer doctor [options]          check Blood toolchain + Wine/Windows readiness
+  infamous-installer [install] [options]       regenerate code, apply patches, build inFamousRecomp
+    --game DIR | --rpcs3 PATH | --python PATH | --jobs N | --build-jobs N
+    --no-build | --regen | --force | --root DIR
+  infamous-installer doctor [options]          check Python, C/C++ build tools, Blood & Wine readiness
   infamous-installer verify [options]          verify generated.lock SHA-256 hashes
   infamous-installer launch [options]          write/load settings.ini and launch the game
   infamous-installer update [options]          get latest version from GitHub and rebuild
@@ -30,6 +32,7 @@ pub struct Opts {
     pub iso: Option<str>
     pub dkey: Option<str>
     pub key: Option<str>
+    pub python: Option<str>
     pub db: Option<str>
     pub target: Option<str>
     pub jobs: Option<u64>
@@ -60,6 +63,7 @@ pub fn Opts.defaults() -> Opts {
         iso: .None,
         dkey: .None,
         key: .None,
+        python: .None,
         db: .None,
         target: .None,
         jobs: .None,
@@ -124,6 +128,10 @@ pub fn parse_args(args: Vec<str>) -> Opts fails { infamous_installer.util.Instal
             i += 1
             if i >= args.len() { fail infamous_installer.util.err("--key needs a value") }
             o.key = .Some(args[i].clone())
+        } else if a == "--python" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--python needs a value") }
+            o.python = .Some(args[i].clone())
         } else if a == "--db" {
             i += 1
             if i >= args.len() { fail infamous_installer.util.err("--db needs a value") }
@@ -197,23 +205,37 @@ priv fn has_manifest(d: str) -> bool needs { std.sys.Fs } {
     infamous_installer.util.is_file(infamous_installer.util.join_slash(d, "installer/infamous.toml"))
 }
 
-pub fn find_root(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { infamous_installer.util.InstallError } {
-    if explicit is .Some(r) {
-        if has_manifest(r) {
-            return r.clone()
-        }
-        fail infamous_installer.util.err("$r has no installer/infamous.toml")
-    }
-    let cur = infamous_installer.util.current_dir_env()
+priv fn walk_up_for_manifest(start: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = start.clone()
     for _ in 0u64..8 {
         if has_manifest(cur) {
-            return cur
+            return .Some(cur)
         }
         let .Some(par) = infamous_installer.util.parent_dir(cur) else { break }
         if par == cur {
             break
         }
         cur = par
+    }
+    .None
+}
+
+pub fn find_root(explicit: Option<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    if explicit is .Some(r) {
+        if has_manifest(r) {
+            return r.clone()
+        }
+        fail infamous_installer.util.err("$r has no installer/infamous.toml")
+    }
+    if walk_up_for_manifest(infamous_installer.util.current_dir_env()) is .Some(found) {
+        return found
+    }
+    if (try std.sys.Process.self_path()).ok() is .Some(me) {
+        if infamous_installer.util.parent_dir(me) is .Some(exe_dir) {
+            if walk_up_for_manifest(exe_dir) is .Some(found) {
+                return found
+            }
+        }
     }
     fail infamous_installer.util.err("could not find the port checkout (a folder with installer/infamous.toml). Pass --root.")
 }
@@ -267,7 +289,7 @@ pub fn cmd_export(root: str, out_dir: str) -> infamous_installer.pipeline.Export
     infamous_installer.pipeline.export_tree(m, root, out_dir)?
 }
 
-pub fn cmd_launch(root: str, settings_only: bool) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+pub fn cmd_launch(root: str, settings_only: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
     let cfg = infamous_installer.launch.load_launch_txt(root)?
     cfg.settings_only = settings_only
     let s = infamous_installer.game.GameSettings.load(cfg.settings_path())
@@ -277,21 +299,160 @@ pub fn cmd_launch(root: str, settings_only: bool) needs { std.sys.Fs, std.sys.Pr
     }
 }
 
-pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+priv fn deploy_windows_runtime_dlls(root: str, exe_path: str) needs { std.sys.Fs } {
+    if !ps3_core.is_windows() {
+        return
+    }
+    let .Some(exe_dir) = infamous_installer.util.parent_dir(exe_path) else {
+        return
+    }
+    let bridge_src = infamous_installer.util.join_slash(root, "infamous-recomp/ps3_blood_bridge.dll")
+    if infamous_installer.util.is_file(bridge_src) {
+        let bridge_dst = infamous_installer.util.join_slash(exe_dir, "ps3_blood_bridge.dll")
+        let _ = try infamous_installer.util.copy_file(bridge_src, bridge_dst)
+    }
+    let sdl_src = infamous_installer.util.join_slash(root, "sdl3/lib/x64/SDL3.dll")
+    if infamous_installer.util.is_file(sdl_src) {
+        let sdl_dst = infamous_installer.util.join_slash(exe_dir, "SDL3.dll")
+        let _ = try infamous_installer.util.copy_file(sdl_src, sdl_dst)
+    }
+}
+
+priv fn build_game_cmake(
+    m: infamous_installer.manifest.Manifest,
+    root: str,
+    o: Opts,
+    mut vars: infamous_installer.pipeline.Vars,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
+    infamous_installer.util.heading("Compiler")
+    let benv = infamous_installer.toolchain.detect_build_env()?
+    if benv.vs_path is .Some(vs) {
+        infamous_installer.util.info("Visual Studio: $vs")
+    }
+    infamous_installer.util.info("clang-cl/clang: ${benv.cc}")
+    infamous_installer.util.info("CMake: ${benv.cmake}  Ninja: ${benv.ninja}")
+    vars.set("cmake", benv.cmake.clone())
+    vars.set("ninja", benv.ninja.clone())
+    vars.set("cc", benv.cc.clone())
+    vars.set("cxx", benv.cxx.clone())
+    let bj = o.build_jobs ?? infamous_installer.toolchain.default_build_jobs()
+    infamous_installer.util.info("Compiling with $bj parallel job(s)")
+    vars.set("build_jobs", "$bj")
+
+    let configure_tpl = if ps3_core.is_windows() { m.build_configure } else { m.build_configure_unix }
+    let compile_tpl = if ps3_core.is_windows() { m.build_compile } else { m.build_compile_unix }
+    let exe_tpl = if ps3_core.is_windows() { m.build_exe } else { m.build_exe_unix }
+    if configure_tpl.len() == 0 || compile_tpl.len() == 0 {
+        fail infamous_installer.util.err("the manifest has no build commands for this platform")
+    }
+
+    // CMake treats backslashes in -D values as escapes; convert all placeholders to forward slashes on Windows.
+    let bvars = infamous_installer.pipeline.Vars.new()
+    for i in 0u64..vars.entries.len() {
+        let val = if ps3_core.is_windows() {
+            infamous_installer.util.to_forward_slashes(vars.entries[i].value)
+        } else {
+            vars.entries[i].value.clone()
+        }
+        bvars.set(vars.entries[i].key, val)
+    }
+
+    let cfg_argv = bvars.expand_all(configure_tpl)?
+    let cfg_rest: Vec<str> = []
+    for i in 1u64..cfg_argv.len() { cfg_rest.push(cfg_argv[i].clone()) }
+    let build_base_env: Option<Vec<(str, str)>> = if benv.env.len() > 0 { .Some(benv.env.clone()) } else { .None }
+    infamous_installer.util.heading("Configuring (CMake)")
+    let _ = infamous_installer.util.run_cmd_env(cfg_argv[0], cfg_rest, root.clone(), build_base_env.clone(), [], true, .None)?
+
+    let cmp_argv = bvars.expand_all(compile_tpl)?
+    let cmp_rest: Vec<str> = []
+    for i in 1u64..cmp_argv.len() { cmp_rest.push(cmp_argv[i].clone()) }
+    let log_path = vars.expand(m.build_log)?
+    infamous_installer.util.heading("Compiling -- the lifted code is huge; expect a long first build")
+    infamous_installer.util.info("Build log: $log_path")
+    let _ = infamous_installer.util.run_cmd_logged(cmp_argv[0], cmp_rest, root.clone(), build_base_env, [], log_path)?
+
+    let exe = vars.expand(exe_tpl)?
+    if !infamous_installer.util.is_file(exe) {
+        fail infamous_installer.util.err("the build finished but $exe is missing")
+    }
+    deploy_windows_runtime_dlls(root, exe)
+    infamous_installer.util.info("Built $exe")
+    exe
+}
+
+pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
     let installer_dir = infamous_installer.util.join_slash(root, "installer")
     let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(installer_dir, "infamous.toml"))?
     let .Some(lock) = infamous_installer.lock.Lock.load(infamous_installer.util.join_slash(installer_dir, "generated.lock"))? else {
         fail infamous_installer.util.err("installer/generated.lock is missing")
     }
+    infamous_installer.util.heading("Game files")
     let game_dir = match o.game {
         .Some(g) => g,
         .None => match m.link_name {
-            .Some(l) => infamous_installer.util.join_slash(root, l),
+            .Some(l) => {
+                let p = infamous_installer.util.join_slash(root, l)
+                if infamous_installer.util.is_dir(infamous_installer.util.join_slash(p, "PS3_GAME")) {
+                    p
+                } else {
+                    fail infamous_installer.util.err("pass --game <folder containing PS3_GAME>")
+                }
+            }
             .None => fail infamous_installer.util.err("pass --game <folder containing PS3_GAME>"),
         },
     }
     let g = infamous_installer.game.locate(game_dir)?
+    infamous_installer.util.info("Game: ${g.title()} [${g.title_id()}] at ${g.root}")
     infamous_installer.game.validate_title_id(g, m.title_ids, o.force)?
+
+    infamous_installer.util.heading("Checking the generated sources")
+    let ready = !o.regen && infamous_installer.pipeline.lock_satisfied(root, lock)?
+    if ready {
+        infamous_installer.util.info("All ${lock.files.len()} generated files already match the port's patch set.")
+    }
+
+    let state_path = infamous_installer.util.join_slash(root, ".installer/state")
+    let st = infamous_installer.lock.InstallState.load(state_path)
+    if !ready && (st.eboot is .None) && !o.force {
+        let existing_raw = infamous_installer.util.select_files(
+            root,
+            m.gen_include,
+            m.gen_exclude,
+            infamous_installer.pipeline.skip_dirs(),
+        )?
+        let existing: Vec<str> = []
+        for i in 0u64..existing_raw.len() {
+            if !m.is_loose(existing_raw[i]) {
+                existing.push(existing_raw[i].clone())
+            }
+        }
+        if existing.len() > 0 {
+            fail infamous_installer.util.err(
+                "${existing.len()} generated file(s) already exist here (e.g. ${existing[0]}) and do not match the port's patch set. Use a clean folder or pass --force to replace them."
+            )
+        }
+    }
+
+    // Prepare Python 3.10+ venv (needed for the lifter pipeline AND CMake regcache scripts).
+    let py = ""
+    if !ready || !o.no_build {
+        infamous_installer.util.heading("Python")
+        let (base_py, py_ver) = infamous_installer.toolchain.find_python_min(o.python, m.py_min_major, m.py_min_minor)?
+        infamous_installer.util.info("Using Python ${py_ver.0}.${py_ver.1} (${base_py.display()})")
+        let reqs: Vec<str> = []
+        for i in 0u64..m.py_requirements.len() {
+            let rp = infamous_installer.util.join_slash(root, m.py_requirements[i])
+            if !infamous_installer.util.is_file(rp) {
+                fail infamous_installer.util.err("missing $rp")
+            }
+            reqs.push(rp)
+        }
+        let venv_dir = infamous_installer.util.join_slash(root, ".installer/venv")
+        py = infamous_installer.toolchain.prepare_venv(base_py, venv_dir, reqs, m.py_packages)?
+    }
+
+    infamous_installer.util.heading("Executable")
     let elf = g.eboot_elf()
     if !infamous_installer.util.is_file(elf) {
         let bin = g.eboot_bin()
@@ -301,9 +462,27 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
         let kind = infamous_installer.game.classify(bin)?
         match kind {
             .Elf => infamous_installer.util.copy_file(bin, elf)?,
+            .DebugSelf => {
+                if py.len() == 0 {
+                    fail infamous_installer.util.err("python is required to run unfself.py")
+                }
+                let unfself = infamous_installer.util.join_slash(
+                    infamous_installer.util.join_slash(root, m.toolkit),
+                    "tools/unfself.py",
+                )
+                let _ = infamous_installer.util.run_cmd_env(py.clone(), [unfself, bin, "-o", elf.clone()], root.clone(), .None, [], true, .None)?
+            }
             .RetailSelf => {
-                if o.rpcs3 is .Some(rp) {
+                let local_rpcs3 = infamous_installer.util.join_slash(root, "tools/rpcs3/rpcs3.exe")
+                let rpcs3_opt: Option<str> = match o.rpcs3 {
+                    .Some(rp) => .Some(rp.clone()),
+                    .None => if infamous_installer.util.is_file(local_rpcs3) { .Some(local_rpcs3) } else { .None },
+                }
+                if rpcs3_opt is .Some(rp) {
                     infamous_installer.game.decrypt_with_rpcs3(rp, bin)?
+                    if !infamous_installer.util.is_file(elf) {
+                        fail infamous_installer.util.err("RPCS3 finished but $elf was not created.\n${infamous_installer.game.manual_decrypt_help(bin)}")
+                    }
                 } else {
                     fail infamous_installer.util.err(infamous_installer.game.manual_decrypt_help(bin))
                 }
@@ -312,16 +491,37 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
         }
     }
     let sha = infamous_installer.hash.sha256_file(elf)?
-    if m.eboot_sha256.len() > 0 && !infamous_installer.util.vec_contains_str(m.eboot_sha256, sha) && !o.force {
-        fail infamous_installer.util.err("EBOOT.elf sha256 mismatch ($sha)")
+    infamous_installer.util.info("EBOOT.elf sha256 $sha")
+    let expected_shas: Vec<str> = []
+    for i in 0u64..m.eboot_sha256.len() { expected_shas.push(m.eboot_sha256[i].clone()) }
+    if lock.eboot is .Some(le) { expected_shas.push(le.clone()) }
+    if expected_shas.len() > 0 && !infamous_installer.util.vec_contains_str(expected_shas, sha) && !o.force {
+        fail infamous_installer.util.err(
+            "this EBOOT.elf is not the version the port was made from (expected BCES00220 v1.00 disc executable, got $sha). --force tries anyway."
+        )
     }
-    let ready = !o.regen && infamous_installer.pipeline.lock_satisfied(root, lock)?
+
+    if m.link_name is .Some(l) {
+        infamous_installer.util.info("Linking $l -> ${g.root}")
+        infamous_installer.pipeline.link_game(root, l, g.root)?
+    }
+
     let vars = infamous_installer.pipeline.workspace_vars(m, root, installer_dir)
     infamous_installer.pipeline.game_vars(mut vars, g, elf)
+    if py.len() > 0 {
+        vars.set("python", py.clone())
+    }
     vars.set("jobs", "${o.jobs ?? infamous_installer.toolchain.default_build_jobs()}")
     let db = o.db ?? ""
-    if !ready {
+    if ready {
+        infamous_installer.util.info("Skipping regeneration (--regen redoes it).")
+    } else {
+        infamous_installer.util.heading("Regenerating the game code from your files")
         let failed = infamous_installer.pipeline.run_steps(m, root, vars, sha, o.regen, db)?
+        if failed.len() > 0 {
+            infamous_installer.util.warn("optional steps failed: ${infamous_installer.util.join_strs(failed, ", ")} (matching features stay off)")
+        }
+        infamous_installer.util.heading("Applying the port's patches")
         let tolerate: Vec<str> = []
         for i in 0u64..m.steps.len() {
             if infamous_installer.util.vec_contains_str(failed, m.steps[i].id) {
@@ -330,17 +530,16 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
                 }
             }
         }
-        let _ = infamous_installer.pipeline.apply_lock(m, root, installer_dir, lock, tolerate)?
+        let stats = infamous_installer.pipeline.apply_lock(m, root, installer_dir, lock, tolerate)?
+        infamous_installer.util.info("Applied: ${stats.same} same, ${stats.patched} patched, ${stats.created} created, ${stats.removed} removed.")
+        let st2 = infamous_installer.lock.InstallState.load(state_path)
+        st2.applied = true
+        st2.save(state_path)?
     }
     if o.no_build {
-        return "sources-ready"
+        return "Sources are ready (--no-build)."
     }
-    // Pure-Blood build replaces CMake/MSVC/Ninja/Python
-    let blood_pkg = infamous_installer.util.join_slash(root, "blood/infamous_installer")
-    let target = o.target ?? ""
-    let _ = infamous_installer.pipeline.build_blood_package(blood_pkg, true, target, db)?
-    let exe_rel = if ps3_core.is_windows() { m.build_exe } else { m.build_exe_unix }
-    let exe = vars.expand(exe_rel)?
+    let exe = build_game_cmake(m, root, o, mut vars)?
     let cfg = infamous_installer.launch.LaunchConfig {
         root: root.clone(),
         exe,
@@ -352,7 +551,9 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
         settings_only: false,
     }
     infamous_installer.launch.write_launch_file(cfg, installer_dir)?
-    infamous_installer.launch.write_launch_script(cfg, m.launch_name)?
+    let script = infamous_installer.launch.write_launch_script(cfg, m.launch_name)?
+    let ext = if ps3_core.is_windows() { ".exe" } else { "" }
+    "Installed! Launch with $root/inFamous$ext (Conduit Launcher) or $script"
 }
 
 pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
@@ -372,7 +573,7 @@ pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, st
     "updated ($short)"
 }
 
-pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
     let o = parse_args(args)?
     match o.cmd {
         "help" => USAGE,

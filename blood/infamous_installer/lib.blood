@@ -1,6 +1,6 @@
 namespace infamous_installer
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "1.2.1"
 pub const GAME_TITLE: str = "inFamous"
 pub const DEFAULT_TITLE_ID: str = "BCES00220"
 

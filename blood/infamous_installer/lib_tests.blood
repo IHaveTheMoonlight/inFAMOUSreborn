@@ -756,12 +756,17 @@ test "cli argument parsing across all installer subcommands" {
     let o7 = infamous_installer.cli.parse_args(["apply-patches", "--root", "."])?
     assert o7.cmd == "apply-patches"
 
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
         let help = infamous_installer.cli.run_cli(["help"])?
         assert help.contains("extract-iso")
         assert help.contains("apply-patches")
         assert help.contains("doctor")
     }
+    let o8 = infamous_installer.cli.parse_args(["install", "--game", "dump", "--python", "C:\\Python312\\python.exe", "--build-jobs", "6"])?
+    assert (o8.python ?? "") == "C:\\Python312\\python.exe"
+    assert (o8.build_jobs ?? 0) == 6
+    let merged = infamous_installer.util.merge_env([("FOO", "1"), ("BAR", "2")], [("BAR", "9"), ("PYTHONUTF8", "1")])
+    assert merged.len() == 3
 }
 
 test "pipeline build_patch_set, apply_lock, incremental step resume, and export forbid" {
@@ -952,7 +957,7 @@ obsolete = ["old_leftover.txt"]
 }
 
 test "cli extract-iso end-to-end with encrypted PS3 ISO and .dkey" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let dir = std.test.TempDir.with_prefix("infamous-cli-iso-")?
         defer std.test.TempDir.close_quiet(move dir)
         let sfo = make_sfo("inFamous", "BCES00220")

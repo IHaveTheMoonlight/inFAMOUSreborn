@@ -571,7 +571,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
     { extern volatile uint32_t g_ftl_line; extern void ps3_ftl(int, uint32_t, uint32_t);   /* v115 */
-      if (g_ftl_line + 1u > 1u && mfc_is_put(cmd) && (uint32_t)ea < g_ftl_line + 128u && (uint32_t)ea + size > g_ftl_line)
+      if (__builtin_expect(g_ftl_line + 1u > 1u, 0) && mfc_is_put(cmd) &&
+          (uint32_t)ea < g_ftl_line + 128u && (uint32_t)ea + size > g_ftl_line)
           ps3_ftl(3, (uint32_t)ea, size); }
     {   extern
 #if defined(_MSC_VER)
@@ -580,9 +581,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         __thread
 #endif
         int g_spu_async_task_tls;   /* v117 FIOSREQ: the FIOS task's DMAs */
-        if (g_spu_async_task_tls) { extern void ps3_fiosreq_dma(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*);
+        if (__builtin_expect(g_spu_async_task_tls != 0, 0)) { extern void ps3_fiosreq_dma(uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*);
                                     ps3_fiosreq_dma(cmd, lsa, (uint32_t)ea, size, spu->ls); } }
-    if (spu_dma_fast_now()) return mfc_do_transfer_fast(spu, lsa, ea, size, cmd);   /* v102 */
+    if (__builtin_expect(spu_dma_fast_now(), 1)) return mfc_do_transfer_fast(spu, lsa, ea, size, cmd);   /* v102 */
     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
      * this guest address. A DMA landing in the loaded ELF image is always a
      * bug, and it is invisible to the sampling traces -- YDKJ had an SPU job

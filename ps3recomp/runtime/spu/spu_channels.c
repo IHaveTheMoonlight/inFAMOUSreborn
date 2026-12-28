@@ -2069,6 +2069,25 @@ static __attribute__((noinline)) void spu_wrch_slow(spu_context* ctx, uint32_t c
     } else spu_lp_end(0, 0);
 }
 static __attribute__((noinline)) int spu_wrch_mfc_list_fast(spu_context* ctx, uint32_t v);
+/* Wave 53B: does [m_lsa, m_lsa+sz) intersect any resident code overlay span?
+ * One predictable branch when no code overlay is resident (the common case);
+ * otherwise lets data DMAs elsewhere in LS stay on the inline SIMD fast path. */
+static inline __attribute__((always_inline)) int spu_rc_overlaps_lsa(
+    const spu_context* ctx, uint32_t m_lsa, uint32_t sz)
+{
+    if (__builtin_expect(
+            (ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
+             ctx->resident_code[2].image_id | ctx->resident_code[3].image_id) == 0u, 1))
+        return 0;
+    const uint32_t end = m_lsa + sz;
+    for (unsigned i = 0; i < 4u; i++) {
+        if (!ctx->resident_code[i].image_id) continue;
+        const uint32_t base = ctx->resident_code[i].lsa;
+        const uint32_t rend = base + ctx->resident_code[i].size;
+        if (m_lsa < rend && end > base) return 1;
+    }
+    return 0;
+}
 /* Wave 45A: lean MFC_Cmd fast path (no redundant wf/ab_mask/channel checks, u32 arg only,
  * GETL/PUTL outlined to keep GET/PUT/atomic tight in Zen 2's 32 KiB L1i). */
 static __attribute__((noinline)) void spu_wrch_mfc_cmd_fast(spu_context* ctx, uint32_t v)
@@ -2090,9 +2109,8 @@ static __attribute__((noinline)) void spu_wrch_mfc_cmd_fast(spu_context* ctx, ui
                             (ea >> 28) != 0xCu &&
                             m_lsa + sz <= SPU_LS_SIZE &&
                             (sz < 512u || m_lsa >= 0x8000u) &&
-                            (ctx->mfc_eah | ctx->list_stall_mask |
-                             (uint32_t)(ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
-                                        ctx->resident_code[2].image_id | ctx->resident_code[3].image_id)) == 0u &&
+                            (ctx->mfc_eah | ctx->list_stall_mask) == 0u &&
+                            !spu_rc_overlaps_lsa(ctx, m_lsa, sz) &&
                             !(ctx->image_id == 2 && m_lsa == 0xC00u) &&
                             vm_base != NULL &&
                             ((g_spu_dma_fast ^ 1) | (g_spu_ovl_fast_skip ^ 1) | g_occ_live | g_spu_ls_watch_n) == 0, 1)) {
@@ -2170,11 +2188,13 @@ static __attribute__((noinline)) int spu_wrch_mfc_list_fast(spu_context* ctx, ui
                             ctx->mfc_size <= SPU_LS_SIZE &&
                             list_lsa + (num_elements << 3) <= SPU_LS_SIZE &&
                             vm_base != NULL &&
-                            ((g_spu_dma_fast ^ 1) | g_spu_ls_watch_n | g_spu_dmastat_enabled | g_v246c_dmapf) == 0 &&
+                            ((g_spu_dma_fast ^ 1) | g_spu_ls_watch_n | g_v246c_dmapf) == 0 &&
                             spu_fast_runtime() &&
-                            (!is_get || (((g_spu_ovl_fast_skip ^ 1) | g_occ_live |
-                                          ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
-                                          ctx->resident_code[2].image_id | ctx->resident_code[3].image_id) == 0)), 1)) {
+                            (!is_get || (((g_spu_ovl_fast_skip ^ 1) | g_occ_live) == 0)), 1)) {
+                        const int dmastat = __builtin_expect(g_spu_dmastat_enabled, 0);
+                        const int rc_any = (ctx->resident_code[0].image_id | ctx->resident_code[1].image_id |
+                                            ctx->resident_code[2].image_id | ctx->resident_code[3].image_id) != 0;
+                        if (__builtin_expect(dmastat, 0)) g_spu_dmastat.n_list++;
                         if (__builtin_expect(num_elements == 0u, 0)) return 1;
                         uint32_t dest_lsa = ctx->mfc_lsa & SPU_LS_MASK;
                         const uint32_t base_cmd = v & ~0x04u;
@@ -2202,8 +2222,13 @@ static __attribute__((noinline)) int spu_wrch_mfc_list_fast(spu_context* ctx, ui
                                             (eal >> 28) != 0xCu &&
                                             (xfer_size < 512u || transfer_lsa >= 0x8000u) &&
                                             !(img_is_2 && transfer_lsa == 0xC00u) &&
+                                            (!rc_any || !spu_rc_overlaps_lsa(ctx, transfer_lsa, xfer_size)) &&
                                             mfc_pg_range_ok(pg_bm, eal, xfer_size), 1)) {
                                         spu_ch_dma_copy(ls_base + transfer_lsa, vm + eal, xfer_size);
+                                        if (__builtin_expect(dmastat, 0)) {
+                                            g_spu_dmastat.n_get++;
+                                            g_spu_dmastat.b_get += xfer_size;
+                                        }
                                         done = 1;
                                     }
                                     if (__builtin_expect(!done, 0)) {
@@ -2244,6 +2269,10 @@ static __attribute__((noinline)) int spu_wrch_mfc_list_fast(spu_context* ctx, ui
                                             __atomic_thread_fence(__ATOMIC_SEQ_CST);
                                             if (__builtin_expect(spu_coh_range_reserved_fast(a0, a1), 0))
                                                 spu_coh_notify_span_slow(ctx, a0, a1);
+                                            if (__builtin_expect(dmastat, 0)) {
+                                                g_spu_dmastat.n_put++;
+                                                g_spu_dmastat.b_put += xfer_size;
+                                            }
                                             if (__builtin_expect(put_hook != NULL, 0))
                                                 put_hook(eal, xfer_size);
                                             done = 1;
@@ -2311,6 +2340,15 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
         }
         if (channel == SPU_WrEventAck) {
             __atomic_fetch_and(&ctx->event_status, ~value._u32[0], __ATOMIC_SEQ_CST);
+            return;
+        }
+        if (channel == SPU_WrSRR0) {
+            ctx->srr0 = value._u32[0];
+            return;
+        }
+        if (channel == SPU_WrDec) {
+            ctx->decrementer = value._u32[0];
+            ctx->dec_base_ns = spu_host_ns();
             return;
         }
     }
@@ -4453,6 +4491,16 @@ static inline __attribute__((always_inline)) int spu_is_special_pc(uint32_t pc)
     return __builtin_expect(
         ((pc & 0xFu) == 0u) && (pc < 0xA80u || pc == 0x4A40u || pc == SPU_JOB_RETURN_LS), 0);
 }
+static inline int spu_pm_trace_on(void)
+{
+    static int s_t = -1;
+    int t = spu_ch_load_int(&s_t);
+    if (__builtin_expect(t < 0, 0)) {
+        t = getenv("SPURS_PM_TRACE") ? 1 : 0;
+        spu_ch_store_int(&s_t, t);
+    }
+    return t;
+}
 spu_fn spu_ib_lean_resolve(spu_context* ctx)
 {
     ctx->pc &= SPU_LS_MASK;
@@ -4512,6 +4560,33 @@ void spu_indirect_branch(spu_context* ctx)
     ctx->pc &= SPU_LS_MASK;
     const int lean_miss = (t_ib_miss_ctx == ctx && t_ib_miss_pc == ctx->pc);
     if (__builtin_expect(t_ib_miss_ctx != NULL, 0)) t_ib_miss_ctx = NULL;
+    /* Wave 53B: SPURS policy module service addresses (selectWorkload / exitToKernel)
+     * are 16-aligned special PCs (< 0xA80) that used to fall out of the lean path into
+     * spu_ib_resolve_full on every poll/exit. Handle the hot policy cases inline; the
+     * diagnostic/trace modes (SPURS_PM_TRACE, !spu_fast_runtime) still take the full
+     * resolver so their output is unchanged. */
+    if (__builtin_expect(ctx->policy_mode && !ctx->irq_saved, 0) &&
+        __builtin_expect(spu_fast_runtime() && !spu_pm_trace_on(), 1)) {
+        if (ctx->pc == SPURS_PM_SELECT_WORKLOAD_LS) {
+            extern SPU_PM_TLS volatile unsigned g_spurs_pm_polls;
+            unsigned n = ++g_spurs_pm_polls;
+            if (__builtin_expect(n == 1u, 0)) {
+                extern SPU_PM_TLS void (*g_spurs_pm_poll_hook)(void);
+                void (*h)(void) = g_spurs_pm_poll_hook;
+                if (h) { g_spurs_pm_poll_hook = 0; h(); }
+            }
+            ctx->gpr[3] = spu_make_preferred_u32(0);
+            ctx->pc = ctx->gpr[0]._u32[0] & SPU_LS_MASK;
+            return;
+        }
+        if (ctx->pc == SPURS_PM_EXIT_TO_KERNEL_LS) {
+            extern SPU_PM_TLS volatile unsigned g_spurs_pm_exited;
+            g_spurs_pm_exited = 1;
+            ctx->status = SPU_STATUS_STOPPED_BY_STOP;
+            spu_halt(ctx);
+            return;
+        }
+    }
     /* v156 lean path (see spu_ib_fast_init). If the caller already ran
      * spu_ib_lean_resolve and it missed for this same target, don't repeat the
      * same pre-pass/cache lookups -- go straight to the full resolver. */

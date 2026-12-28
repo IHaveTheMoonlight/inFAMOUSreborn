@@ -43,8 +43,10 @@ static int       g_lock;              /* 0 = free, 1 = held (insert path only) *
 static unsigned  g_next_ord;          /* guarded by g_lock */
 static int       g_full_warned;       /* guarded by g_lock */
 
-/* -1 = not yet resolved, 0 = disabled, 1 = enabled. */
-static int       g_enabled = -1;
+/* -1 = not yet resolved, 0 = disabled, 1 = enabled.  Exposed so hot callers can
+ * skip the cross-TU ps3_ms() call once the log is known to be disabled. */
+volatile int     g_ms_enabled = -1;
+#define g_enabled g_ms_enabled
 static FILE*     g_out;               /* guarded by g_lock */
 static int       g_dumped;            /* guarded by g_lock */
 

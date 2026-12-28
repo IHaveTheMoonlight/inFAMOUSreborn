@@ -52,6 +52,15 @@ extern "C" {
  * "load:" loader events. */
 void ps3_ms(const char* key);
 
+/* Wave 59: inline fast guard for hot call sites (e.g. per-draw RSX paths).
+ * g_ms_enabled is -1 until the first ps3_ms() resolves PS3_MILESTONE_OUT, then
+ * 0 (disabled) or 1 (enabled).  Only the resolved-disabled case skips the call. */
+extern volatile int g_ms_enabled;
+static inline void ps3_ms_fast(const char* key)
+{
+    if (__builtin_expect(g_ms_enabled != 0, 0)) ps3_ms(key);
+}
+
 /* Same, with a formatted key. Formats before it can know whether the key is
  * already known, so keep it off hot paths -- callers with a cheap "have I seen
  * this?" test of their own (an array indexed by syscall number, say) should use

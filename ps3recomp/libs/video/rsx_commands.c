@@ -1046,7 +1046,7 @@ volatile int g_rsx_dcoal_ok = 0;
 void rsx_draw_index_run(rsx_state* state, u32 first, u32 count)
 {
     frame_vert_account(state, count);
-    ps3_ms("rsx:draw_indexed");
+    ps3_ms_fast("rsx:draw_indexed");
     rsx_backend* const bk = s_backend;
     if (__builtin_expect(bk != NULL && bk->draw_indexed != NULL, 1)) {
         rsx_stencil_log(state);

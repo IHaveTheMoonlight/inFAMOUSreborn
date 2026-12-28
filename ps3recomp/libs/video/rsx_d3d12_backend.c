@@ -1346,11 +1346,14 @@ static u32 samp_key_from_regs(u32 filter, u32 address, u32 ctrl0)
       if (q < -128) q = -128;
       if (q > 127) q = 127;
       k |= ((u32)q & 0xFFu) << 19; }
-    { static u32 seen[16]; static int ns = 0; u32 sk = (ctrl0 & 0x70u) | ((filter & 0x1FFFu) << 8); int f = 0;
-      for (int i = 0; i < ns; i++) if (seen[i] == sk) f = 1;
-      if (!f && ns < 16) { seen[ns++] = sk;
-          fprintf(stderr, "[TEXANISO] guest max aniso code %u, lod bias %.3f (ctrl0 0x%08X filter 0x%08X)%c",
-                  (ctrl0 >> 4) & 7u, (double)((int)((filter & 0x1FFFu) << 19) >> 19) / 256.0, ctrl0, filter, 10); } }
+    { static u32 seen[16]; static int ns = 0;
+      if (__builtin_expect(ns < 16, 0)) {
+          u32 sk = (ctrl0 & 0x70u) | ((filter & 0x1FFFu) << 8); int f = 0;
+          for (int i = 0; i < ns; i++) if (seen[i] == sk) f = 1;
+          if (!f) { seen[ns++] = sk;
+              fprintf(stderr, "[TEXANISO] guest max aniso code %u, lod bias %.3f (ctrl0 0x%08X filter 0x%08X)%c",
+                      (ctrl0 >> 4) & 7u, (double)((int)((filter & 0x1FFFu) << 19) >> 19) / 256.0, ctrl0, filter, 10); }
+      } }
     if (magf != 1) k |= 1u;                                   /* 2 linear, 4 convolution */
     if (minf == 2 || minf == 4 || minf == 6 || minf == 7) k |= 2u;
     if (minf == 3 || minf == 4) k |= 1u << 2;
@@ -4619,7 +4622,7 @@ static int fp_depth_export_on(void)
     if (__builtin_expect(v < 0, 0)) { const char* e = getenv("FP_DEPTH_EXPORT"); v = (e && *e == '0') ? 0 : 1; }
     return v;
 }
-static int fp_ctrl_bits(u32 sc)
+static inline int fp_ctrl_bits(u32 sc)
 {
     return ((sc & 0x40u) ? 1 : 0) | (((sc & 0x0Eu) && fp_depth_export_on()) ? 2 : 0);
 }
@@ -8953,11 +8956,14 @@ static void glass_apply(D3D12DrawRecord* dr)
       static int mv = -1; if (__builtin_expect(mv < 0, 0)) { const char* e = getenv("GLASS_MAXVERTS"); mv = e ? atoi(e) : 800; }
       if (mv > 0 && dr->vertex_count >= (u32)mv) return; }
     dr->cull |= 1u << 24; dr->dbmin = 0.0f; dr->dbmax = 0.99999f;
-    { static u32 seen[16]; static int ns = 0; int k = 0;
-      for (int i = 0; i < ns; i++) if (seen[i] == dr->fp_uh) k = 1;
-      if (!k && ns < 16) { seen[ns++] = dr->fp_uh;
-          fprintf(stderr, "[GLASS] fp=0x%X (fph %08X, rt 0x%X): only over existing geometry%c",
-                  dr->fp_addr, dr->fp_uh, dr->rt_off, 10); } }
+    { static u32 seen[16]; static int ns = 0;
+      if (__builtin_expect(ns < 16, 0)) {
+          int k = 0;
+          for (int i = 0; i < ns; i++) if (seen[i] == dr->fp_uh) k = 1;
+          if (!k) { seen[ns++] = dr->fp_uh;
+              fprintf(stderr, "[GLASS] fp=0x%X (fph %08X, rt 0x%X): only over existing geometry%c",
+                      dr->fp_addr, dr->fp_uh, dr->rt_off, 10); }
+      } }
 }
 /* v219m: cached shadow of the constants last written to a VP slot (only the VS's used runs are valid), so a draw whose
  * constants were RE-SENT with the same values (dirty flag set, bytes equal) can still re-use that slot. */

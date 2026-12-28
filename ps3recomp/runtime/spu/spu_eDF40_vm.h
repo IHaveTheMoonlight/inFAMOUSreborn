@@ -43,6 +43,12 @@
  *      normalizations, and 56B BE command emit (replacing 32 cwd/shufb RMWs
  *      and ~133 KB of lifted code).
  *      Returns 0=fallback, 1=jump to 0xB498, 2=jump to 0xBD88, 3=jump to 0xBD60.
+ *   8. spu_nk_eDF40_9940 (0x9940 -> 0xA5C0/0x9D18/0xB1B8/0x9B70; #1 hotspot on
+ *      the heaviest SPURS worker, 20.2% of thread):
+ *      4x4 affine matrix inverse (3x3 cofactor/determinant + SPU frest/fi/NR)
+ *      + cached-matrix equality check + cache update.
+ *      Returns 0=fallback, 1=jump to 0xA5C0, 2=jump to 0x9D18,
+ *              3=jump to 0xB1B8, 4=jump to 0x9B70.
  *
  * 100% cross-vendor portable (SSE4.1 + FMA3, optional AVX2 DMA copy via
  * spu_nk_dma_copy: AMD, Intel, NVIDIA/any x86-64).
@@ -1992,6 +1998,201 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     return 1;
 }
 
+/* ============================================================================
+ * Kernel 8: eDF40::00009940 -> 0000A5C0 / 00009D18 / 0000B1B8 / 00009B70
+ *   4x4 affine matrix inverse (3x3 cofactor/determinant + SPU frest/fi/NR)
+ *   + cached-matrix equality check + cache update.
+ *   Returns: 0=fallback, 1=jump to 0xA5C0, 2=jump to 0x9D18,
+ *            3=jump to 0xB1B8, 4=jump to 0x9B70.
+ * ============================================================================ */
+static inline int spu_nk_eDF40_9940(spu_context* ctx) {
+    uint8_t* __restrict ls = ctx->ls;
+    const uint32_t r9_in = ctx->gpr[9]._u32[0];
+    const uint32_t r83   = ctx->gpr[83]._u32[0];
+    const uint32_t r84   = ctx->gpr[84]._u32[0];
+    const uint32_t r88   = ctx->gpr[88]._u32[0];
+    const uint32_t r89   = ctx->gpr[89]._u32[0];
+
+    /* Verify the LS shuffle/constant tables match the standard values before any
+     * side effect; non-standard tables fall back to the lifted body (return 0). */
+    const __m128i p12490 = _mm_loadu_si128((const __m128i*)(ls + 0x12490u));
+    const __m128i p12160 = _mm_loadu_si128((const __m128i*)(ls + 0x12160u));
+    const __m128i p12170 = _mm_loadu_si128((const __m128i*)(ls + 0x12170u));
+    const __m128i p12180 = _mm_loadu_si128((const __m128i*)(ls + 0x12180u));
+    const __m128i p12190 = _mm_loadu_si128((const __m128i*)(ls + 0x12190u));
+    const __m128i p12200 = _mm_loadu_si128((const __m128i*)(ls + 0x12200u));
+
+    const __m128i std_yzx   = _mm_setr_epi8(4,5,6,7, 8,9,10,11, 0,1,2,3, 12,13,14,15);
+    const __m128i std_rot1  = _mm_setr_epi8(4,5,6,7, 8,9,10,11, 12,13,14,15, 0,1,2,3);
+    const __m128i std_rot2  = _mm_setr_epi8(8,9,10,11, 12,13,14,15, 0,1,2,3, 4,5,6,7);
+    const __m128i std_12200 = _mm_setr_epi8(0,0,0,0, 0,0,0,0, 0,0,0,0, 0x3F,(char)0x80,0,0);
+    const __m128i mask_ef   = _mm_set1_epi8((char)0xEF);
+    const __m128i mask_1f   = _mm_set1_epi8(0x1F);
+    const __m128i d_yzx   = _mm_and_si128(_mm_xor_si128(_mm_and_si128(p12490, mask_1f), std_yzx), mask_ef);
+    const __m128i d_rot1  = _mm_and_si128(_mm_xor_si128(p12180, std_rot1), mask_ef);
+    const __m128i d_rot2  = _mm_and_si128(_mm_xor_si128(p12190, std_rot2), mask_ef);
+    const __m128i d_mh    = _mm_xor_si128(p12160, ed_std_mh_mask());
+    const __m128i d_ml    = _mm_xor_si128(p12170, ed_std_ml_mask());
+    const __m128i d_12200 = _mm_xor_si128(p12200, std_12200);
+    const __m128i any_diff = _mm_or_si128(
+        _mm_or_si128(_mm_or_si128(d_yzx, d_rot1), _mm_or_si128(d_rot2, d_mh)),
+        _mm_or_si128(d_ml, d_12200));
+    if (__builtin_expect(!_mm_testz_si128(any_diff, any_diff), 0)) return 0;
+
+    /* Load the 4x4 matrix A (r84) and cached matrix C (r9 + 21616), 16B-aligned. */
+    const __m128 A0 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x00u) & 0x3FFF0u));
+    const __m128 A1 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x10u) & 0x3FFF0u));
+    const __m128 A2 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x20u) & 0x3FFF0u));
+    const __m128 A3 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x30u) & 0x3FFF0u));
+    const __m128 C0 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r9_in + 21616u + 0x00u) & 0x3FFF0u));
+    const __m128 C1 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r9_in + 21616u + 0x10u) & 0x3FFF0u));
+    const __m128 C2 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r9_in + 21616u + 0x20u) & 0x3FFF0u));
+    const __m128 C3 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r9_in + 21616u + 0x30u) & 0x3FFF0u));
+
+    /* Exact SPU fceq on lanes 0..2 (lane 3 is ignored by the lifted selb masks). */
+    const __m128 qA0 = spu__xfq(A0);
+    const __m128 qA1 = spu__xfq(A1);
+    const __m128 qA2 = spu__xfq(A2);
+    const __m128 qA3 = spu__xfq(A3);
+    const __m128 qC0 = spu__xfq(C0);
+    const __m128 qC1 = spu__xfq(C1);
+    const __m128 qC2 = spu__xfq(C2);
+    const __m128 qC3 = spu__xfq(C3);
+    const int eq0 = _mm_movemask_ps(_mm_cmpeq_ps(qA0, qC0)) & 0x7;
+    const int eq1 = _mm_movemask_ps(_mm_cmpeq_ps(qA1, qC1)) & 0x7;
+    const int eq2 = _mm_movemask_ps(_mm_cmpeq_ps(qA2, qC2)) & 0x7;
+    const int eq3 = _mm_movemask_ps(_mm_cmpeq_ps(qA3, qC3)) & 0x7;
+
+    /* 3x3 cofactor cross products (exact FMA order and operand clamps). */
+    const __m128 yzxA0 = _mm_shuffle_ps(qA0, qA0, _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 yzxA1 = _mm_shuffle_ps(qA1, qA1, _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 yzxA2 = _mm_shuffle_ps(qA2, qA2, _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 p29 = _mm_mul_ps(qA0, yzxA1);
+    const __m128 p22 = _mm_mul_ps(qA2, yzxA0);
+    const __m128 p27 = _mm_mul_ps(qA1, yzxA2);
+    const __m128 r8  = _mm_fnmadd_ps(qA1, yzxA0, p29);
+    const __m128 r11 = _mm_fnmadd_ps(qA0, yzxA2, p22);
+    const __m128 cr9 = _mm_fnmadd_ps(qA2, yzxA1, p27);
+    ctx->gpr[8] = spu__vo(_mm_castps_si128(r8));
+    const __m128 r76 = _mm_shuffle_ps(r8,  r8,  _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 r71 = _mm_shuffle_ps(r11, r11, _MM_SHUFFLE(3, 0, 2, 1));
+    const __m128 r75 = _mm_shuffle_ps(cr9, cr9, _MM_SHUFFLE(3, 0, 2, 1));
+
+    /* Determinant = sum of the first 3 lanes of cross(A0,A1)*A2. */
+    const __m128 r80 = _mm_mul_ps(spu__xfq(r76), qA2);
+    const __m128 r81 = _mm_shuffle_ps(r80, r80, _MM_SHUFFLE(0, 3, 2, 1));
+    const __m128 r60 = _mm_shuffle_ps(r80, r80, _MM_SHUFFLE(1, 0, 3, 2));
+    const __m128 r59 = _mm_add_ps(r80, spu__xfq(r81));
+    const __m128 r58 = _mm_add_ps(r59, spu__xfq(r60));
+    const __m128 det = _mm_shuffle_ps(r58, r58, _MM_SHUFFLE(0, 0, 0, 0));
+    ctx->gpr[80] = spu__vo(_mm_castps_si128(r80));
+    ctx->gpr[81] = spu__vo(_mm_castps_si128(r81));
+
+    /* Exact SPU frest + fi + Newton-Raphson reciprocal of det. */
+    const __m128 r21   = ed_frest_fi_v2(det);
+    const __m128 v_one = _mm_set1_ps(1.0f);
+    const __m128 qr21  = spu__xfq(r21);
+    const __m128 r19   = _mm_fnmadd_ps(qr21, det, v_one);
+    const __m128 r15   = _mm_fmadd_ps(r19, qr21, qr21);
+    const __m128 xyz_mask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
+    const __m128 r13   = _mm_and_ps(r15, xyz_mask);
+    ctx->gpr[21] = spu__vo(_mm_castps_si128(r21));
+    ctx->gpr[19] = spu__vo(_mm_castps_si128(r19));
+    ctx->gpr[15] = spu__vo(_mm_castps_si128(r15));
+    ctx->gpr[29] = spu__vo(_mm_castps_si128(v_one));
+
+    /* Adjugate columns (transpose of the 3 cross products, lane 3 zeroed). */
+    const __m128 t0  = _mm_unpacklo_ps(r75, r71);
+    const __m128 t1  = _mm_unpackhi_ps(r75, r71);
+    const __m128 r20 = _mm_and_ps(_mm_shuffle_ps(t0, r76, _MM_SHUFFLE(0, 0, 1, 0)), xyz_mask);
+    const __m128 r26 = _mm_and_ps(_mm_shuffle_ps(t0, r76, _MM_SHUFFLE(1, 1, 3, 2)), xyz_mask);
+    const __m128 r9  = _mm_and_ps(_mm_shuffle_ps(t1, r76, _MM_SHUFFLE(2, 2, 1, 0)), xyz_mask);
+    ctx->gpr[26] = spu__vo(_mm_castps_si128(r26));
+    ctx->gpr[9]  = spu__vo(_mm_castps_si128(r9));
+
+    /* Inverse translation row + scaled columns. */
+    const __m128 r7   = A3;
+    const __m128 r68  = _mm_xor_ps(r7, _mm_castsi128_ps(_mm_set1_epi32((int)0x80000000u)));
+    const __m128 r85  = _mm_shuffle_ps(r68, r68, _MM_SHUFFLE(0, 0, 0, 0));
+    const __m128 r62  = _mm_shuffle_ps(r68, r68, _MM_SHUFFLE(1, 1, 1, 1));
+    const __m128 r41  = _mm_shuffle_ps(r68, r68, _MM_SHUFFLE(2, 2, 2, 2));
+    const __m128 q_r20 = spu__xfq(r20);
+    const __m128 q_r26 = spu__xfq(r26);
+    const __m128 q_r9  = spu__xfq(r9);
+    const __m128 r63 = _mm_mul_ps(q_r20, spu__xfq(r85));
+    const __m128 r42 = _mm_fmadd_ps(q_r26, spu__xfq(r62), r63);
+    const __m128 r10 = _mm_fmadd_ps(q_r9, spu__xfq(r41), r42);
+    const __m128 r14 = _mm_castsi128_ps(ed_ld_u32x4(ls, 0x12200u));
+    const __m128 r96 = _mm_fmadd_ps(r10, r13, spu__xfq(r14));
+    const __m128 r92 = _mm_mul_ps(q_r20, r13);
+    const __m128 r95 = _mm_mul_ps(q_r26, r13);
+    const __m128 r94 = _mm_mul_ps(q_r9,  r13);
+    ctx->gpr[7]  = spu__vo(_mm_castps_si128(r7));
+    ctx->gpr[10] = spu__vo(_mm_castps_si128(r10));
+    ctx->gpr[14] = spu__vo(_mm_castps_si128(r14));
+    ctx->gpr[96] = spu__vo(_mm_castps_si128(r96));
+    ctx->gpr[92] = spu__vo(_mm_castps_si128(r92));
+    ctx->gpr[95] = spu__vo(_mm_castps_si128(r95));
+    ctx->gpr[94] = spu__vo(_mm_castps_si128(r94));
+    ctx->gpr[85] = spu__vo(_mm_castps_si128(r85));
+
+    /* Other live-out values. */
+    const __m128 r2  = _mm_castsi128_ps(ed_ld_u32x4(ls, 0x12180u));
+    const __m128 r3  = _mm_shuffle_ps(A0, A0, _MM_SHUFFLE(2, 2, 1, 0));
+    const __m128 r82 = _mm_shuffle_ps(C3, C3, _MM_SHUFFLE(1, 0, 3, 2));
+    const __m128i r86_vec = _mm_add_epi32(spu__vi(ctx->gpr[88]), _mm_set1_epi32(1152));
+    const __m128i r22 = _mm_setr_epi32((eq2 == 7) ? 0 : 1, 1, 1, 1);
+    const __m128i r23 = _mm_setr_epi32((eq3 == 7) ? 0 : 1, 1, 1, 1);
+    const __m128i r27_eq = _mm_setr_epi32((eq3 == 7) ? 0 : -1, -1, -1, -1);
+    ctx->gpr[2]  = spu__vo(_mm_castps_si128(r2));
+    ctx->gpr[3]  = spu__vo(_mm_castps_si128(r3));
+    ctx->gpr[6]  = spu__vo(_mm_castps_si128(A1));
+    ctx->gpr[22] = spu__vo(r22);
+    ctx->gpr[23] = spu__vo(r23);
+    ctx->gpr[27] = spu__vo(r27_eq);
+    ctx->gpr[82] = spu__vo(_mm_castps_si128(r82));
+    ctx->gpr[86] = spu__vo(r86_vec);
+
+    if (__builtin_expect(eq0 == 7 && eq1 == 7 && eq2 == 7 && eq3 == 7, 1)) {
+        ctx->pc = 0xA5C0u;
+        ctx->steps += 1u;
+        return 1;
+    }
+
+    /* Update the cached matrix in the exact lifted order (handles aliasing). */
+    ed_st_u32x4(ls, (r89 + 21616u) & 0x3FFF0u, _mm_castps_si128(A0));
+    const __m128 r38 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x10u) & 0x3FFF0u));
+    const __m128 r37 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r88 + 1152u + 0x10u) & 0x3FFF0u));
+    ed_st_u32x4(ls, (r9_in + 21616u + 0x10u) & 0x3FFF0u, _mm_castps_si128(r38));
+    const __m128 r36 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x20u) & 0x3FFF0u));
+    const __m128 r80_out = _mm_shuffle_ps(r37, r37, _MM_SHUFFLE(1, 0, 3, 2));
+    ed_st_u32x4(ls, (r9_in + 21616u + 0x20u) & 0x3FFF0u, _mm_castps_si128(r36));
+    const __m128 r35 = _mm_castsi128_ps(ed_ld_u32x4(ls, (r84 + 0x30u) & 0x3FFF0u));
+    ed_st_u32x4(ls, (r9_in + 21616u + 0x30u) & 0x3FFF0u, _mm_castps_si128(r35));
+    ctx->gpr[80] = spu__vo(_mm_castps_si128(r80_out));
+
+    if (__builtin_expect(_mm_extract_epi32(_mm_castps_si128(r37), 2) < 0, 0)) {
+        ctx->pc = 0x9D18u;
+        ctx->steps += 1u;
+        return 2;
+    }
+
+    const __m128 r43 = _mm_castsi128_ps(ed_ld_u32x4(ls, r83 & 0x3FFF0u));
+    const __m128 r27_out = _mm_shuffle_ps(r43, r43, _MM_SHUFFLE(1, 0, 3, 2));
+    const uint32_t r43_w1 = (uint32_t)_mm_extract_epi32(_mm_castps_si128(r43), 1);
+    const uint32_t r43_w2 = (uint32_t)_mm_extract_epi32(_mm_castps_si128(r43), 2);
+    if (__builtin_expect((uint32_t)(r43_w2 + 72u) > r43_w1, 0)) {
+        ctx->pc = 0xB1B8u;
+        ctx->steps += 1u;
+        return 3;
+    }
+
+    ctx->gpr[27] = spu__vo(_mm_castps_si128(r27_out));
+    ctx->pc = 0x9B70u;
+    ctx->steps += 1u;
+    return 4;
+}
+
 #else /* !(__SSE4_1__ && __FMA__) */
 static inline int spu_nk_eDF40_8140(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_7298(spu_context* ctx) { (void)ctx; return 0; }
@@ -2000,6 +2201,7 @@ static inline int spu_nk_eDF40_FCA0(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_FE38(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_10000(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_B398(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_eDF40_9940(spu_context* ctx) { (void)ctx; return 0; }
 #endif
 
 #endif /* PS3RECOMP_SPU_EDF40_VM_H */

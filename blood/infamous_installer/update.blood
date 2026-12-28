@@ -1,19 +1,41 @@
 namespace infamous_installer.update
 
-// Pure-Blood updater matching installer/src/update.rs:
-// - Normalizes GitHub repo specs (owner/name or URL)
-// - Minimal RFC 8259 JSON parser for GitHub tree API responses
-// - Git blob SHA-1 computation & CRLF/LF equivalence check
-// - Pure `plan_from_tree_json` planner + `curl`/`unzip` downloader/applier
-// - `.installer/update.state` tracking and obsolete file removal
+// Pure-Blood updater:
+// - Primary source: uwucammie.com release manifest (manifest.json + tree.json / portable bundles)
+//   with SHA-1 per-file delta verification and FIPS 180-4 SHA-256 bundle verification.
+// - Legacy optional `--repo owner/name` support via GitHub tree API.
+// - `.installer/update.state` tracking and obsolete file removal.
 
 pub const ZIP_THRESHOLD: u64 = 150
+pub const DEFAULT_MANIFEST_URL: str = "https://www.uwucammie.com/infamous/downloads/manifest.json"
+pub const RELEASES_PAGE_URL: str = "https://www.uwucammie.com/infamous/"
 
 pub struct Remote {
     pub repo: str
     pub branch: str
     pub path: str
     pub token: Option<str>
+    pub raw_base_override: Option<str>
+}
+
+pub struct VpsArtifact {
+    pub url: str
+    pub sha256: str
+    pub size: u64
+}
+
+pub struct VpsManifest {
+    pub version: str
+    pub commit: str
+    pub released_at: str
+    pub notes: str
+    pub page_url: str
+    pub windows_setup: Option<VpsArtifact>
+    pub windows_portable: Option<VpsArtifact>
+    pub linux_setup: Option<VpsArtifact>
+    pub linux_portable: Option<VpsArtifact>
+    pub tree_url: Option<str>
+    pub raw_base: Option<str>
 }
 
 priv fn is_repo_seg_char(c: u8) -> bool {
@@ -92,6 +114,148 @@ pub fn Remote.new(
         branch: branch_opt.clone() ?? m.update_branch.clone(),
         path: m.update_path.clone(),
         token,
+        raw_base_override: .None,
+    }
+}
+
+pub fn manifest_url(override_opt: Option<str>, m_opt: Option<str>) -> str needs { std.sys.Env } {
+    if override_opt is .Some(u) {
+        let t = u.trim()
+        if t.len() > 0 { return t.clone() }
+    }
+    if std.sys.Env.var("INFAMOUS_UPDATE_MANIFEST") is .Some(ev) {
+        let t = ev.trim()
+        if t.len() > 0 { return t.clone() }
+    }
+    if m_opt is .Some(mu) {
+        let t = mu.trim()
+        if t.len() > 0 { return t.clone() }
+    }
+    DEFAULT_MANIFEST_URL
+}
+
+priv fn parse_ver_parts(raw: str) -> Vec<u64> {
+    let s = raw.trim().clone()
+    if s.starts_with("v") || s.starts_with("V") {
+        let tail: view str = s[1..]
+        s = tail.to_owned()
+    }
+    // Strip optional pre-release/build suffix (-rc1, +meta)
+    let cut = s.len()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '-' || b == '+' || b == ' ' {
+            cut = i
+            break
+        }
+    }
+    let core_v: view str = s[0..cut]
+    let core: str = core_v.to_owned()
+    let parts = std.text.split(core, ".")
+    let out: Vec<u64> = []
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if p.len() == 0 {
+            out.push(0)
+        } else {
+            let v = std.num.parse_u64(p) catch { _ => 0 }
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Returns -1 if a < b, 0 if a == b, 1 if a > b.
+pub fn compare_semver(a: str, b: str) -> i32 {
+    let pa = parse_ver_parts(a)
+    let pb = parse_ver_parts(b)
+    let n = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    for i in 0u64..n {
+        let va = if i < pa.len() { pa[i] } else { 0 }
+        let vb = if i < pb.len() { pb[i] } else { 0 }
+        if va < vb { return -1i32 }
+        if va > vb { return 1i32 }
+    }
+    0i32
+}
+
+priv fn parse_artifact(j: JsonVal, key: str) -> Option<VpsArtifact> {
+    match j.get_view(key) {
+        .Some(sub) => {
+            let .Some(url) = sub.get_str("url") else { return .None }
+            if url.trim().len() == 0 { return .None }
+            let sha256 = infamous_installer.util.lower_ascii((sub.get_str("sha256") ?? "").trim())
+            let size: u64 = match sub.get_num("size") {
+                .Some(n) if n >= 0.0 => n.to_u64(),
+                _ => 0,
+            }
+            .Some(VpsArtifact { url: url.trim().clone(), sha256, size })
+        }
+        .None => .None,
+    }
+}
+
+pub fn parse_vps_manifest(data: [u8]) -> VpsManifest fails { infamous_installer.util.InstallError } {
+    let j = parse_json(data)?
+    let .Some(version) = j.get_str("version") else {
+        fail infamous_installer.util.err("update manifest missing 'version'")
+    }
+    if version.trim().len() == 0 {
+        fail infamous_installer.util.err("update manifest has empty 'version'")
+    }
+    let commit = (j.get_str("commit") ?? "").trim().clone()
+    let released_at = (j.get_str("released_at") ?? "").trim().clone()
+    let notes = (j.get_str("notes") ?? "").clone()
+    let page_url = match j.get_str("page_url") {
+        .Some(p) if p.trim().len() > 0 => p.trim().clone(),
+        _ => RELEASES_PAGE_URL,
+    }
+    let tree_url: Option<str> = .None
+    let raw_base: Option<str> = .None
+    if j.get_view("source_tree") is .Some(st) {
+        if st.get_str("tree_url") is .Some(tu) {
+            if tu.trim().len() > 0 { tree_url = .Some(tu.trim().clone()) }
+        }
+        if st.get_str("raw_base") is .Some(rb) {
+            if rb.trim().len() > 0 {
+                let norm = infamous_installer.util.trim_trailing_char(rb.trim(), '/')
+                raw_base = .Some("$norm/")
+            }
+        }
+    }
+    VpsManifest {
+        version: version.trim().clone(),
+        commit,
+        released_at,
+        notes,
+        page_url,
+        windows_setup: parse_artifact(j, "windows_setup"),
+        windows_portable: parse_artifact(j, "windows_portable"),
+        linux_setup: parse_artifact(j, "linux_setup"),
+        linux_portable: parse_artifact(j, "linux_portable"),
+        tree_url,
+        raw_base,
+    }
+}
+
+pub fn VpsManifest.platform_portable(vm: VpsManifest) -> Option<VpsArtifact> {
+    if ps3_core.is_windows() { vm.windows_portable.clone() } else { vm.linux_portable.clone() }
+}
+
+pub fn VpsManifest.platform_setup(vm: VpsManifest) -> Option<VpsArtifact> {
+    if ps3_core.is_windows() { vm.windows_setup.clone() } else { vm.linux_setup.clone() }
+}
+
+pub fn VpsManifest.to_remote(vm: VpsManifest, m: infamous_installer.manifest.Manifest) -> Option<Remote> {
+    match vm.raw_base {
+        .Some(rb) => .Some(Remote {
+            repo: "uwucammie.com/infamous",
+            branch: m.update_branch.clone(),
+            path: m.update_path.clone(),
+            token: .None,
+            raw_base_override: .Some(rb.clone()),
+        }),
+        .None => .None,
     }
 }
 
@@ -696,6 +860,141 @@ pub fn plan(root: str, m: infamous_installer.manifest.Manifest, r: Remote) -> Up
     plan_from_tree_json(root, m, r, commit, tb.view_of())?
 }
 
+priv fn curl_fetch_raw(url: str, out_path: Option<str>, connect_timeout_sec: u64, max_time_sec: u64) -> str needs { std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let args: Vec<str> = [
+        "-fsSL",
+        "--retry", "2",
+        "--retry-delay", "1",
+        "--connect-timeout", "$connect_timeout_sec",
+        "--max-time", "$max_time_sec",
+        "-A", "infamous-updater",
+    ]
+    if out_path is .Some(dest) {
+        args.push("-o")
+        args.push(dest.clone())
+    }
+    args.push(url.clone())
+    infamous_installer.util.run_cmd(curl_program(), args, "")?
+}
+
+pub fn fetch_vps_manifest(url: str, timeout_sec: u64) -> VpsManifest needs { std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let connect_t = if timeout_sec < 5u64 { timeout_sec } else { 8u64 }
+    let txt = curl_fetch_raw(url, .None, connect_t, timeout_sec)?
+    let b = std.bytes.Bytes.with_capacity(txt.len())
+    b.push_str(txt)
+    parse_vps_manifest(b.view_of())?
+}
+
+pub fn plan_vps(
+    root: str,
+    m: infamous_installer.manifest.Manifest,
+    vm: VpsManifest,
+) -> (Remote, UpdatePlan) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let .Some(tu) = vm.tree_url else {
+        fail infamous_installer.util.err("update manifest has no source_tree.tree_url")
+    }
+    let .Some(r) = vm.to_remote(m) else {
+        fail infamous_installer.util.err("update manifest has no source_tree.raw_base")
+    }
+    let tree_txt = curl_fetch_raw(tu, .None, 10u64, 30u64)?
+    let tb = std.bytes.Bytes.with_capacity(tree_txt.len())
+    tb.push_str(tree_txt)
+    let commit = if vm.commit.len() > 0 { vm.commit.clone() } else { "v${vm.version}" }
+    let p = plan_from_tree_json(root, m, r, commit, tb.view_of())?
+    (r, p)
+}
+
+priv fn should_preserve_user_rel(rel: str) -> bool {
+    let l = infamous_installer.util.lower_ascii(rel)
+    let parts = std.text.split(l, "/")
+    let top = if parts.len() > 0 { parts[0].clone() } else { l.clone() }
+    top == ".installer" || top == ".git" || top == "gamedata" || top == "savedata"
+        || top == "dev_hdd0" || top == "shadercache"
+        || l == "settings.ini" || l == "blood_modules.ini" || l == "installer/launch.txt"
+        || l.ends_with("/settings.ini") || l.ends_with("/blood_modules.ini")
+        || l == "infamousrecomp.exe" || l == "infamousrecomp"
+        || l.ends_with("/inFamousRecomp.exe") || l.ends_with("/infamousrecomp.exe")
+        || l.ends_with("/inFamousRecomp") || l.ends_with("/infamousrecomp")
+        || top == "infamous (europe) (fr,de,es,it,nl)"
+}
+
+priv fn copy_bundle_tree(src_dir: str, dst_dir: str, rel_prefix: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+    let entries = std.sys.Fs.list(src_dir) catch {
+        e => fail infamous_installer.util.err("listing $src_dir: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    let copied: u64 = 0
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if name == "." || name == ".." { continue }
+        let rel = if rel_prefix.len() == 0 { name.clone() } else { "$rel_prefix/$name" }
+        if should_preserve_user_rel(rel) { continue }
+        let sp = infamous_installer.util.join_slash(src_dir, name)
+        let dp = infamous_installer.util.join_slash(dst_dir, name)
+        if infamous_installer.util.is_dir(sp) {
+            std.sys.Fs.make_dir_all(dp) catch {
+                e => fail infamous_installer.util.err("creating $dp: ${infamous_installer.util.io_err_msg(e)}")
+            }
+            copied += copy_bundle_tree(sp, dp, rel)?
+        } else if infamous_installer.util.is_file(sp) {
+            let l = infamous_installer.util.lower_ascii(dp)
+            if infamous_installer.util.is_file(dp) {
+                if ps3_core.is_windows() && (l.ends_with(".exe") || l.ends_with(".dll")) {
+                    let old_dst = "$dp.old"
+                    infamous_installer.util.remove_file_quiet(old_dst)
+                    let _ = try std.sys.Fs.rename(dp, old_dst)
+                } else if !ps3_core.is_windows() {
+                    infamous_installer.util.remove_file_quiet(dp)
+                }
+            }
+            let _ = infamous_installer.util.copy_file(sp, dp)?
+            copied += 1
+        }
+    }
+    copied
+}
+
+/// Downloads a portable update bundle (.zip or .tar.gz) from uwucammie.com, verifies SHA-256
+/// if provided, extracts via built-in tar, and safely overlays non-user files into `root`.
+pub fn apply_portable_bundle(root: str, art: VpsArtifact, version: str, commit: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    let work = infamous_installer.util.join_slash(root, ".installer/update-bundle")
+    infamous_installer.util.remove_tree_quiet(work)
+    let extract_dir = infamous_installer.util.join_slash(work, "extracted")
+    std.sys.Fs.make_dir_all(extract_dir) catch {
+        e => fail infamous_installer.util.err("creating $extract_dir: ${infamous_installer.util.io_err_msg(e)}")
+    }
+    let ext = if infamous_installer.util.lower_ascii(art.url).ends_with(".zip") { "zip" } else { "tar.gz" }
+    let archive = infamous_installer.util.join_slash(work, "update.$ext")
+    let _ = curl_fetch_raw(art.url, .Some(archive.clone()), 20u64, 300u64)?
+    if art.sha256.len() > 0 {
+        let got = infamous_installer.hash.sha256_file(archive)?
+        if infamous_installer.util.lower_ascii(got) != art.sha256 {
+            fail infamous_installer.util.err("SHA-256 mismatch on update bundle (expected ${art.sha256}, got $got)")
+        }
+    }
+    let tar_prog = if ps3_core.is_windows() { "tar.exe" } else { "tar" }
+    let _ = infamous_installer.util.run_cmd(tar_prog, ["-xf", archive.clone(), "-C", extract_dir.clone()], "")?
+    // Handle single top-level directory inside archive (e.g. inFAMOUSreborn-1.2.7-win64/...).
+    let copy_root = extract_dir.clone()
+    let top_entries = std.sys.Fs.list(extract_dir) catch { _ => [] }
+    let non_dot: Vec<str> = []
+    for i in 0u64..top_entries.len() {
+        let nm = top_entries[i].name.clone()
+        if nm != "." && nm != ".." { non_dot.push(nm) }
+    }
+    if non_dot.len() == 1 {
+        let candidate = infamous_installer.util.join_slash(extract_dir, non_dot[0])
+        if infamous_installer.util.is_dir(candidate) {
+            copy_root = candidate
+        }
+    }
+    let n = copy_bundle_tree(copy_root, root, "")?
+    let st = UpdateState.load(root)
+    let stamp = if commit.len() > 0 { commit } else { "v$version" }
+    save_state(root, stamp, st.files)?
+    infamous_installer.util.remove_tree_quiet(work)
+    n
+}
+
 pub fn apply(root: str, r: Remote, p: UpdatePlan) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
     let work = infamous_installer.util.join_slash(root, ".installer/update")
     infamous_installer.util.remove_tree_quiet(work)
@@ -707,8 +1006,14 @@ pub fn apply(root: str, r: Remote, p: UpdatePlan) needs { std.sys.Env, std.sys.F
         let e = p.fetch[i]
         let staged = infamous_installer.util.join_slash(work, "f/$i")
         infamous_installer.util.ensure_parent(staged)?
-        let url = "$rb/${r.repo}/${p.commit}/${url_path(e.repo_path)}"
-        let _ = curl_fetch(r, url, .None, .Some(staged.clone()))?
+        let url = match r.raw_base_override {
+            .Some(base) => "$base${url_path(e.repo_path)}",
+            .None => "$rb/${r.repo}/${p.commit}/${url_path(e.repo_path)}",
+        }
+        let _ = match r.raw_base_override {
+            .Some(_) => curl_fetch_raw(url, .Some(staged.clone()), 15u64, 60u64)?,
+            .None => curl_fetch(r, url, .None, .Some(staged.clone()))?,
+        }
         let got_sha = infamous_installer.hash.git_blob_sha_file(staged)
         let ok = match got_sha {
             .Some(h) => h == e.sha,

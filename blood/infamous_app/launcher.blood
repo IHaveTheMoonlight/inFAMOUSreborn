@@ -62,6 +62,7 @@ const HIT_SAVE: i32        = 4i32
 const HIT_DEFAULTS: i32    = 5i32
 const HIT_ALL_BLOOD: i32   = 6i32
 const HIT_RUN_SETUP: i32   = 7i32
+const HIT_UPDATE: i32      = 8i32
 const HIT_SET_KEY_IDX: i32 = 10i32
 const HIT_TOGGLE_KEY: i32  = 11i32
 const HIT_STEP_KEY: i32    = 12i32
@@ -693,6 +694,16 @@ struct InfamousUi {
     pub exe_ok: bool = false
     pub setup_exe_path: str = ""
     pub status_toast: str = ""
+    pub update_state: i32 = 0i32     // 0=idle 1=current 2=available 3=error 4=updated
+    pub update_checked_once: bool = false
+    pub update_ver: str = ""
+    pub update_commit: str = ""
+    pub update_manifest_url: str = ""
+    pub update_dl_url: str = ""
+    pub update_dl_sha256: str = ""
+    pub update_dl_size: u64 = 0u64
+    pub update_tree_url: str = ""
+    pub update_raw_base: str = ""
     pub frame_tick: u64 = 0u64
     pub hits: Vec<HitRect> = []
 }
@@ -1347,8 +1358,8 @@ fn render_left_rail(
     lc_conduit_rule_h(mut fb, 26i32, LC_RAIL_W - 26i32, 542i32, false)
     lfont_draw(mut fb, 24i32, 556i32, LF_MONO_12, "BRIDGE", IC_STEEL_DIM, 0i32, -1i32, false)
     lfont_draw(mut fb, 86i32, 556i32, LF_MONO_12, "v6 Native (0 Shims)", IC_CYAN_BRIGHT, 0i32, -1i32, false)
-    lfont_draw(mut fb, 24i32, 575i32, LF_MONO_12, "ENGINE", IC_STEEL_DIM, 0i32, -1i32, false)
-    lfont_draw(mut fb, 86i32, 575i32, LF_MONO_12, "v1.2.6 Pure Blood", IC_STEEL_HI, 0i32, -1i32, false)
+    lfont_draw(mut fb, 24i32, 575i32, LF_MONO_12, "UPDATES", IC_STEEL_DIM, 0i32, -1i32, false)
+    lfont_draw(mut fb, 86i32, 575i32, LF_MONO_12, "uwucammie.com", IC_CYAN_BRIGHT, 0i32, -1i32, false)
     lfont_draw(mut fb, 24i32, 594i32, LF_MONO_12, "PAD/KB", IC_STEEL_DIM, 0i32, -1i32, false)
     let pad_ft = if ui.pad_count > 0u32 { "DualSense Active" } else { "L1/R1 Tabs | F Cap" }
     lfont_draw(mut fb, 86i32, 594i32, LF_MONO_12, pad_ft, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_AMBER }, 0i32, -1i32, false)
@@ -1403,13 +1414,13 @@ fn render_tab_overview(
     let cx = 286i32
     let cw = 398i32
 
-    // Card 1: Game Build & Quick-Launch Controls (y=210, h=134)
-    let c1y = 210i32
-    let c1h = 134i32
+    // Card 1: Game Build, Quick-Launch & uwucammie.com Auto-Update (y=200, h=166)
+    let c1y = 200i32
+    let c1h = 166i32
     lc_draw_conduit_panel(mut fb, cx, c1y, cw, c1h, IC_PANEL_GLASS, true)
     lc_draw_conduit_crest(mut fb, cx + cw - 60i32, c1y + 12i32, 46i32, 130u32)
-    lfont_draw(mut fb, cx + 20i32, c1y + 16i32, LF_SERIF_14, "EMPIRE CITY  //  BCES00220", IC_CYAN_BRIGHT, 1i32, -1i32, true)
-    lc_fill_rect(mut fb, cx + 20i32, c1y + 38i32, cw - 84i32, 1i32, IC_CYAN_HAIR)
+    lfont_draw(mut fb, cx + 20i32, c1y + 14i32, LF_SERIF_14, "EMPIRE CITY  //  BCES00220", IC_CYAN_BRIGHT, 1i32, -1i32, true)
+    lc_fill_rect(mut fb, cx + 20i32, c1y + 36i32, cw - 84i32, 1i32, IC_CYAN_HAIR)
 
     let title_line = if !ui.exe_ok {
         "Game Build Required (Run Setup)"
@@ -1418,15 +1429,26 @@ fn render_tab_overview(
     } else {
         "EBOOT.elf Not Found"
     }
-    lfont_draw(mut fb, cx + 20i32, c1y + 48i32, LF_SANS_14B, title_line, if ui.exe_ok && ui.elf_ok { IC_WHITE } else { IC_AMBER }, 0i32, -1i32, true)
-    let sub_line = if !ui.exe_ok {
+    lfont_draw(mut fb, cx + 20i32, c1y + 46i32, LF_SANS_14B, title_line, if ui.exe_ok && ui.elf_ok { IC_WHITE } else { IC_AMBER }, 0i32, -1i32, true)
+    let sub_line = if ui.update_state == 2i32 {
+        "Update v${ui.update_ver} ready from uwucammie.com!"
+    } else if ui.update_state == 4i32 {
+        "Updated to v${ui.update_ver} -- restart launcher to finish"
+    } else if !ui.exe_ok {
         "Click Setup Game to build from your PS3 BCES00220 copy"
     } else if ui.elf_ok {
         "Ready to launch  |  Full Quality + Live FPS HUD"
     } else {
         "Place PS3_GAME/USRDIR/EBOOT.elf in game folder"
     }
-    lfont_draw(mut fb, cx + 20i32, c1y + 70i32, LF_SANS_12, sub_line, if ui.exe_ok && ui.elf_ok { IC_EMERALD } else { IC_AMBER }, 0i32, -1i32, false)
+    let sub_col = if ui.update_state == 2i32 {
+        IC_CYAN_BRIGHT
+    } else if ui.update_state == 4i32 || (ui.exe_ok && ui.elf_ok) {
+        IC_EMERALD
+    } else {
+        IC_AMBER
+    }
+    lfont_draw(mut fb, cx + 20i32, c1y + 68i32, LF_SANS_12, sub_line, sub_col, 0i32, -1i32, false)
 
     // Quick-action buttons inside Card 1
     let fps_btn_lbl = if cur_fps == 0u32 { "FPS: UNLIMITED [F]" } else { "FPS: $cur_fps [F]" }
@@ -1434,26 +1456,44 @@ fn render_tab_overview(
     let b1w = (cw - 50i32) / 2i32
     ui_draw_button(
         mut fb, mut ui,
-        cx + 20i32, c1y + 94i32, b1w, 28i32,
+        cx + 20i32, c1y + 90i32, b1w, 28i32,
         fps_btn_lbl,
         false, false, ui.focus_stage && ui.stage_row == 0i32, false, LF_SANS_12,
         HIT_CYCLE_FPS, 0i32, 0i32,
     )
     ui_draw_button(
         mut fb, mut ui,
-        cx + 30i32 + b1w, c1y + 94i32, cw - 50i32 - b1w, 28i32,
+        cx + 30i32 + b1w, c1y + 90i32, cw - 50i32 - b1w, 28i32,
         mod_btn_lbl,
         false, false, ui.focus_stage && ui.stage_row == 1i32, false, LF_SANS_12,
         HIT_TAB, TAB_MODULES, 0i32,
     )
+    let upd_lbl = if ui.update_state == 1i32 {
+        "UP TO DATE (v${infamous_installer.VERSION}) - CHECK AGAIN"
+    } else if ui.update_state == 2i32 {
+        "DOWNLOAD & INSTALL v${ui.update_ver}"
+    } else if ui.update_state == 3i32 {
+        "UPDATE CHECK FAILED - RETRY"
+    } else if ui.update_state == 4i32 {
+        "UPDATED TO v${ui.update_ver} - RESTART LAUNCHER"
+    } else {
+        "CHECK FOR UPDATES (uwucammie.com)"
+    }
+    ui_draw_button(
+        mut fb, mut ui,
+        cx + 20i32, c1y + 126i32, cw - 40i32, 28i32,
+        upd_lbl,
+        ui.update_state == 2i32, false, ui.focus_stage && ui.stage_row == 2i32, false, LF_SANS_12,
+        HIT_UPDATE, 0i32, 0i32,
+    )
 
-    // Card 2: Runtime & Hardware Verification Plaque (y=358, h=250)
-    let c2y = 358i32
-    let c2h = 250i32
+    // Card 2: Runtime & Hardware Verification Plaque (y=376, h=238)
+    let c2y = 376i32
+    let c2h = 238i32
     lc_draw_conduit_panel(mut fb, cx, c2y, cw, c2h, IC_PANEL_GLASS, true)
     lc_draw_conduit_crest(mut fb, cx + cw - 62i32, c2y + 12i32, 48i32, 110u32)
-    lfont_draw(mut fb, cx + 20i32, c2y + 17i32, LF_SERIF_14, "CONDUIT RUNTIME TELEMETRY", IC_GOLD_HI, 1i32, -1i32, true)
-    lc_fill_rect(mut fb, cx + 20i32, c2y + 40i32, cw - 86i32, 1i32, IC_CYAN_HAIR)
+    lfont_draw(mut fb, cx + 20i32, c2y + 14i32, LF_SERIF_14, "CONDUIT RUNTIME TELEMETRY", IC_GOLD_HI, 1i32, -1i32, true)
+    lc_fill_rect(mut fb, cx + 20i32, c2y + 36i32, cw - 86i32, 1i32, IC_CYAN_HAIR)
 
     let res_s = row_name(rows, RK_RES_SCALE)
     let disp_s = row_name(rows, RK_FULLSCREEN)
@@ -1469,7 +1509,7 @@ fn render_tab_overview(
         "$fps_tag | $vs_s",
         sched_s,
         pad_s,
-        "v1.2.6 Pure Blood (Win/Linux)",
+        "v${infamous_installer.VERSION} (uwucammie.com)",
     ]
     let vcols: [u32; 7] = [
         IC_WHITE,
@@ -1481,25 +1521,25 @@ fn render_tab_overview(
         IC_GOLD_HI,
     ]
     for ri in 0u64..7u64 {
-        let ry = c2y + 52i32 + ri.to_i32() * 22i32
+        let ry = c2y + 46i32 + ri.to_i32() * 21i32
         lfont_draw(mut fb, cx + 20i32, ry, LF_MONO_12, keys[ri], IC_STEEL, 0i32, -1i32, false)
         lfont_draw(mut fb, cx + 114i32, ry, LF_MONO_12, vals[ri], vcols[ri], 0i32, -1i32, false)
     }
 
     // Bottom quick buttons on Telemetry Plaque
-    let by = c2y + c2h - 40i32
+    let by = c2y + c2h - 38i32
     ui_draw_button(
         mut fb, mut ui,
         cx + 20i32, by, b1w, 26i32,
         "Save Config",
-        false, false, ui.focus_stage && ui.stage_row == 2i32, false, LF_SANS_12,
+        false, false, ui.focus_stage && ui.stage_row == 3i32, false, LF_SANS_12,
         HIT_SAVE, 0i32, 0i32,
     )
     ui_draw_button(
         mut fb, mut ui,
         cx + 30i32 + b1w, by, cw - 50i32 - b1w, 26i32,
         "Restore Defaults",
-        false, false, ui.focus_stage && ui.stage_row == 3i32, false, LF_SANS_12,
+        false, false, ui.focus_stage && ui.stage_row == 4i32, false, LF_SANS_12,
         HIT_DEFAULTS, 0i32, 0i32,
     )
 }
@@ -1952,7 +1992,7 @@ priv fn find_hit(hits: [HitRect], mx: i32, my: i32) -> HitRect {
 }
 
 priv fn stage_row_count(tab: i32) -> i32 {
-    if tab == TAB_OVERVIEW { return 4i32 }
+    if tab == TAB_OVERVIEW { return 5i32 }
     if tab == TAB_GRAPHICS { return 6i32 }
     if tab == TAB_PERF { return 6i32 }
     if tab == TAB_AUDIO { return 4i32 }
@@ -2088,6 +2128,128 @@ priv fn detect_launcher_setup_exe(self_dir: str, win: bool) -> str needs { std.s
         }
     }
     ""
+}
+
+priv fn launcher_update_check(mut ui: InfamousUi, self_dir: str, timeout_sec: u64, quiet_if_fail: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let win = ps3_core.is_windows()
+    let m_url_opt: Option<str> = .None
+    if self_dir.len() > 0u64 {
+        let mp = host_path_join(self_dir, "installer/infamous.toml", win)
+        if (try std.sys.Fs.exists(mp)).ok() ?? false {
+            if (try infamous_installer.manifest.Manifest.load(mp)).ok() is .Some(mm) {
+                m_url_opt = mm.update_manifest.clone()
+            }
+        }
+    }
+    let url = infamous_installer.update.manifest_url(.None, m_url_opt)
+    ui.update_manifest_url = url.clone()
+    let res: Result<infamous_installer.update.VpsManifest, str> = try { Result.Ok(infamous_installer.update.fetch_vps_manifest(url, timeout_sec)?) } catch {
+        infamous_installer.util.InstallError { msg } => Result.Err(msg),
+    }
+    match res {
+        .Ok(vm) => {
+            ui.update_ver = vm.version.clone()
+            ui.update_commit = vm.commit.clone()
+            ui.update_tree_url = vm.tree_url.clone() ?? ""
+            ui.update_raw_base = vm.raw_base.clone() ?? ""
+            if vm.platform_portable() is .Some(art) {
+                ui.update_dl_url = art.url.clone()
+                ui.update_dl_sha256 = art.sha256.clone()
+                ui.update_dl_size = art.size
+            } else {
+                ui.update_dl_url = ""
+                ui.update_dl_sha256 = ""
+                ui.update_dl_size = 0u64
+            }
+            if infamous_installer.update.compare_semver(vm.version, infamous_installer.VERSION) > 0i32 {
+                ui.update_state = 2i32
+                ui.status_toast = "Update v${vm.version} available on uwucammie.com!"
+            } else {
+                ui.update_state = 1i32
+                if !quiet_if_fail {
+                    ui.status_toast = "Up to date (v${infamous_installer.VERSION}) via uwucammie.com"
+                }
+            }
+        }
+        .Err(msg) => {
+            if !quiet_if_fail {
+                ui.update_state = 3i32
+                ui.status_toast = "Update check failed: $msg"
+            }
+        }
+    }
+}
+
+priv fn launcher_update_install(mut ui: InfamousUi, self_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let win = ps3_core.is_windows()
+    let root = if self_dir.len() > 0u64 { self_dir.clone() } else { "." }
+    let inst_name = if win { "installer/infamous-installer.exe" } else { "installer/infamous-installer" }
+    let inst_bin = host_path_join(root, inst_name, win)
+    let has_inst = (try std.sys.Fs.exists(inst_bin)).ok() ?? false
+    let has_toml = (try std.sys.Fs.exists(host_path_join(root, "installer/infamous.toml", win))).ok() ?? false
+    let has_tree = ui.update_tree_url.len() > 0u64 && ui.update_raw_base.len() > 0u64
+
+    // Preferred path: delta update via infamous-installer (SHA-1 verified, refreshes DLLs, rebuilds game).
+    if has_inst && has_toml && has_tree {
+        let murl = if ui.update_manifest_url.len() > 0u64 {
+            ui.update_manifest_url.clone()
+        } else {
+            infamous_installer.update.DEFAULT_MANIFEST_URL
+        }
+        let ucmd = std.sys.Command {
+            program: inst_bin,
+            args: ["update", "--yes", "--root", root.clone(), "--manifest", murl],
+            cwd: root.clone(),
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
+        }
+        let run_res: Result<std.sys.Output, str> = try { Result.Ok(std.sys.Process.run_status(ucmd)?) } catch {
+            std.sys.IoError { .. } => Result.Err("failed to start updater"),
+        }
+        match run_res {
+            .Ok(out) => {
+                let ok = match out.status {
+                    .Code { code } => code == 0u8,
+                    .Signal { .. } => false,
+                    .Unknown => false,
+                }
+                if ok {
+                    ui.update_state = 4i32
+                    ui.status_toast = "Updated to v${ui.update_ver}! Restart launcher to finish."
+                    return
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    // Fallback path: download & SHA-256 verify platform portable bundle directly from uwucammie.com.
+    if ui.update_dl_url.len() == 0u64 {
+        ui.update_state = 3i32
+        ui.status_toast = "No update bundle available for this platform"
+        return
+    }
+    let art = infamous_installer.update.VpsArtifact {
+        url: ui.update_dl_url.clone(),
+        sha256: ui.update_dl_sha256.clone(),
+        size: ui.update_dl_size,
+    }
+    let res: Result<u64, str> = try { Result.Ok(infamous_installer.update.apply_portable_bundle(root, art, ui.update_ver, ui.update_commit)?) } catch {
+        infamous_installer.util.InstallError { msg } => Result.Err(msg),
+    }
+    match res {
+        .Ok(_) => {
+            ui.update_state = 4i32
+            ui.status_toast = "Installed v${ui.update_ver}! Restart launcher to finish."
+        }
+        .Err(msg) => {
+            ui.update_state = 3i32
+            ui.status_toast = "Update failed: $msg"
+        }
+    }
 }
 
 priv fn detect_launcher_exe_ok(self_dir: str, win: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -2270,7 +2432,8 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     } else if ui.tab == TAB_OVERVIEW {
                         if ui.stage_row == 0i32 { act_id = HIT_CYCLE_FPS }
                         else if ui.stage_row == 1i32 { act_id = HIT_TAB; act_a0 = TAB_MODULES }
-                        else if ui.stage_row == 2i32 { act_id = HIT_SAVE }
+                        else if ui.stage_row == 2i32 { act_id = HIT_UPDATE }
+                        else if ui.stage_row == 3i32 { act_id = HIT_SAVE }
                         else { act_id = HIT_DEFAULTS }
                     } else {
                         apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
@@ -2438,6 +2601,26 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
             ui.rail_idx = ui.tab + 1i32
             ui.stage_row = 0i32
             ui.focus_stage = false
+        } else if act_id == HIT_UPDATE {
+            if ui.update_state == 2i32 {
+                ui.status_toast = "Downloading & installing v${ui.update_ver} from uwucammie.com..."
+                render_launcher_frame(mut fb, mut ui, rows.view_of(), mod_cfg, assets)
+                let _ = Sdl3.update_texture(tex, .None, fb.color.view_of(), LC_W * 4i32)
+                let _ = Sdl3.render_clear(ren)
+                let _ = Sdl3.render_texture(ren, tex, .None, .None)
+                let _ = Sdl3.render_present(ren)
+                launcher_update_install(mut ui, self_dir)
+            } else if ui.update_state == 4i32 {
+                return .Quit
+            } else {
+                ui.status_toast = "Checking uwucammie.com for updates..."
+                render_launcher_frame(mut fb, mut ui, rows.view_of(), mod_cfg, assets)
+                let _ = Sdl3.update_texture(tex, .None, fb.color.view_of(), LC_W * 4i32)
+                let _ = Sdl3.render_clear(ren)
+                let _ = Sdl3.render_texture(ren, tex, .None, .None)
+                let _ = Sdl3.render_present(ren)
+                launcher_update_check(mut ui, self_dir, 12u64, false)
+            }
         } else if act_id == HIT_CYCLE_FPS {
             let nf = cycle_fps_cap_row(mut rows)
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
@@ -2484,6 +2667,13 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
         let _ = Sdl3.render_present(ren)
 
         frames = frames + 1u64
+        if auto_play_frames == 0u64 && frames == 2u64 && !ui.update_checked_once {
+            ui.update_checked_once = true
+            let no_ac = std.sys.Env.var("INFAMOUS_NO_AUTOCHECK") ?? "0"
+            if no_ac != "1" {
+                launcher_update_check(mut ui, self_dir, 3u64, true)
+            }
+        }
         if auto_play_frames > 0u64 && frames >= auto_play_frames {
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
             return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)

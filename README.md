@@ -1,8 +1,8 @@
 # inFamous PC
 
-> **Official repo: [github.com/whompay/inFAMOUSreborn](https://github.com/whompay/inFAMOUSreborn).**
-> Only download the Setup from the [Releases page](https://github.com/whompay/inFAMOUSreborn/releases) here.
-> Forks are not supported, and bugs from forks won't be fixed.
+> **Official source repo: [github.com/IHaveTheMoonlight/inFAMOUSreborn](https://github.com/IHaveTheMoonlight/inFAMOUSreborn).**
+> **Releases have moved to [uwucammie.com/infamous](https://www.uwucammie.com/infamous/).**
+> Source commits continue to be pushed to GitHub, but no more releases will be published on GitHub Releases — download installers, portable builds, and auto-updates from **uwucammie.com**.
 
 An unofficial native Windows port of **inFamous** (PlayStation 3, 2009, European
 release `BCES00220`). The game's PowerPC (PPU) and SPU code is statically
@@ -14,24 +14,20 @@ on your own PC, from your own copy of the game.
 
 ## Easy install
 
-Download **inFamous Setup.exe** from the latest release, run it, choose your
+Download **inFamous Setup.exe** from [uwucammie.com/infamous](https://www.uwucammie.com/infamous/), run it, choose your
 `.iso` (an encrypted image works with its `.dkey` next to it) or your game
 folder (the one with `PS3_GAME` in it), pick an install location and press
 **Install**.
 
-Setup checks for Python and the C++ build tools and offers to install them,
+Setup downloads its self-contained portable toolchain automatically (no Python or Visual Studio required),
 copies the game out of the disc image, regenerates the recompiled code from your
 copy, builds it and adds an inFamous shortcut. Running Setup again on the same
 folder updates or repairs the install and only redoes what changed.
 
 ## Updating
 
-When a new version is published here, players update in place instead of reinstalling:
-**Update now** in Setup (it finds the existing install), the **Update inFamous** shortcut in
-the Start menu, or `Update inFamous.cmd` in the install folder. The updater compares every file
-with this repository, downloads only what changed, regenerates the game code only if the
-port's patches changed, and recompiles only the affected parts. Installs made with an older
-Setup need one run of the new Setup on the same folder first.
+Releases and auto-updates are served directly from **[uwucammie.com/infamous](https://www.uwucammie.com/infamous/)** (no longer GitHub Releases).
+Open the **Conduit Launcher** (`inFamous.exe` / `infamous-blood`) and click **Check for Updates** — it automatically checks `uwucammie.com`, downloads the latest release (verified via SHA-1/SHA-256), installs it in place while preserving your saves, `settings.ini`, `blood_modules.ini`, and `shadercache/`, and rebuilds if needed. You can also update via `infamous-installer update` or **Update now** in Setup.
 
 ## Requirements
 
@@ -44,11 +40,10 @@ Setup need one run of the new Setup on the same folder first.
   cores saturated, running every lane of a parallel pass on its own thread finishes the pass faster
   (bench on a 6/6 i5-9400 without a frame limiter: 50.2 -> 54.2 fps average in the same run, p99
   frame time 25.4 -> 24.0 ms, task wait 11.4 -> 9.3 ms).
-- [Python 3.10+](https://www.python.org/downloads/) with "Add python.exe to
-  PATH" ticked.
-- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/)
-  with the **Desktop development with C++** workload and the **C++ Clang
-  Compiler for Windows** component.
+- *(Optional)* [Python 3.10+](https://www.python.org/downloads/) with "Add python.exe to
+  PATH" ticked, and [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/)
+  with **Desktop development with C++** + **C++ Clang Compiler for Windows** (if not installed,
+  Setup downloads its own portable toolchain automatically).
 - [RPCS3](https://rpcs3.net), only if your `PS3_GAME\USRDIR` has `EBOOT.BIN`
   but no decrypted `EBOOT.elf`. Setup uses it to decrypt the executable.
 - About 10 GB of free disk space and 16 GB of RAM.

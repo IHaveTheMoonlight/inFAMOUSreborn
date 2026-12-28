@@ -336,12 +336,13 @@ forbid = [
   "**/gamedata*/**", "**/savedata*/**", "**/dev_hdd0/**",
 ]
 
-# `infamous-installer update` and the setup's "Update now": where new versions come from. The repository
-# is the curated github/ working copy (publish-github.cmd pushes it). Only files whose content differs are downloaded.
+# `infamous-installer update`, the launcher's "Check for Updates" button, and Setup's "Update now":
+# releases are published on uwucammie.com (no longer on GitHub Releases). Source commits still live
+# on GitHub (IHaveTheMoonlight/inFAMOUSreborn). Only changed files are downloaded.
 [update]
-repo = "IHaveTheMoonlight/inFAMOUSreborn"
+manifest = "https://www.uwucammie.com/infamous/downloads/manifest.json"
 branch = "main"
-# Folder inside the repository that holds this tree ("" = the repository root).
+# Folder inside a published tree ("" = root).
 path = ""
 # Files older setups placed that the repository does not have: `update` deletes them wherever they
 # exist (the 2026-10-18 setup carried extra files whose leftovers broke updated builds).

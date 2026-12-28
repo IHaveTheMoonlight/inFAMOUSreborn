@@ -737,7 +737,7 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
     lfont_draw(mut fb, 24i32, SW_H - 72i32, LF_MONO_12, mode_lbl, C_MUTED, 0i32, -1i32, false)
     lfont_draw(mut fb, 24i32, SW_H - 52i32, LF_MONO_12, "100% Pure Blood", C_CYAN, 0i32, -1i32, false)
     let _hr = sw_hit_add(mut hits, mx, my, 20i32, SW_H - 36i32, SW_SIDE_W - 40i32, 24i32, H_OPEN_REPO, 0i32)
-    lfont_draw(mut fb, 24i32, SW_H - 32i32, LF_MONO_12, "IHaveTheMoonlight", C_DIM, 0i32, -1i32, false)
+    lfont_draw(mut fb, 24i32, SW_H - 32i32, LF_MONO_12, "uwucammie.com/infamous", C_DIM, 0i32, -1i32, false)
 
     // Content area geometry
     let cx = SW_SIDE_W + 32i32

@@ -14,7 +14,8 @@ USAGE
   infamous-installer doctor [options]          check Python, C/C++ build tools, Blood & Wine readiness
   infamous-installer verify [options]          verify generated.lock SHA-256 hashes
   infamous-installer launch [options]          write/load settings.ini and launch the game
-  infamous-installer update [options]          get latest version from GitHub and rebuild
+  infamous-installer update [options]          get latest version from uwucammie.com and rebuild
+    --manifest URL | --check | --yes | --no-build | [--repo OWNER/NAME]
   infamous-installer extract-iso --iso FILE --out DIR [--dkey FILE | --key HEX]
   infamous-installer apply-patches [options]   apply installer/patches/ using generated.lock
   infamous-installer make-patches --game DIR   rebuild installer/patches + generated.lock
@@ -46,6 +47,7 @@ pub struct Opts {
     pub settings_only: bool
     pub repo: Option<str>
     pub branch: Option<str>
+    pub manifest: Option<str>
     pub stub: Option<str>
     pub launcher: Option<str>
     pub installer_bin: Option<str>
@@ -77,6 +79,7 @@ pub fn Opts.defaults() -> Opts {
         settings_only: false,
         repo: .None,
         branch: .None,
+        manifest: .None,
         stub: .None,
         launcher: .None,
         installer_bin: .None,
@@ -170,6 +173,10 @@ pub fn parse_args(args: Vec<str>) -> Opts fails { infamous_installer.util.Instal
             i += 1
             if i >= args.len() { fail infamous_installer.util.err("--branch needs a value") }
             o.branch = .Some(args[i].clone())
+        } else if a == "--manifest" {
+            i += 1
+            if i >= args.len() { fail infamous_installer.util.err("--manifest needs a value") }
+            o.manifest = .Some(args[i].clone())
         } else if a == "--stub" {
             i += 1
             if i >= args.len() { fail infamous_installer.util.err("--stub needs a value") }
@@ -564,22 +571,80 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
 
 pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
     let m = infamous_installer.manifest.Manifest.load(infamous_installer.util.join_slash(root, "installer/infamous.toml"))?
-    let remote = infamous_installer.update.Remote.new(m, o.repo, o.branch)?
-    infamous_installer.util.heading("Checking for updates")
-    let p = infamous_installer.update.plan(root, m, remote)?
-    let ver_len = if p.commit.len() < 10 { p.commit.len() } else { 10 }
-    let short: view str = p.commit[0..ver_len]
-    if o.check {
-        let status = if p.is_empty() { "current" } else { "available" }
-        return "UPDATE-CHECK $status ${p.commit} ${p.fetch.len()} ${p.download_bytes()}"
+    let ver_label = ""
+    let short = ""
+    if o.repo is .Some(_) {
+        // Explicit legacy GitHub override (`--repo owner/name`).
+        let remote = infamous_installer.update.Remote.new(m, o.repo, o.branch)?
+        infamous_installer.util.heading("Checking for updates")
+        let p = infamous_installer.update.plan(root, m, remote)?
+        let ver_len = if p.commit.len() < 10 { p.commit.len() } else { 10 }
+        let s_view: view str = p.commit[0..ver_len]
+        short = s_view.to_owned()
+        ver_label = short.clone()
+        if o.check {
+            let status = if p.is_empty() { "current" } else { "available" }
+            return "UPDATE-CHECK $status ${p.commit} ${p.fetch.len()} ${p.download_bytes()}"
+        }
+        if p.is_empty() {
+            infamous_installer.util.heading("Up to date")
+            return "up-to-date ($short)"
+        }
+        infamous_installer.util.heading("Downloading the update")
+        infamous_installer.util.info("Updating ${p.fetch.len()} file(s) (${infamous_installer.util.human_bytes(p.download_bytes())}) from ${remote.repo} @ $short")
+        infamous_installer.update.apply(root, remote, p)?
+    } else {
+        // Default: uwucammie.com release manifest (no GitHub Releases).
+        let murl = infamous_installer.update.manifest_url(o.manifest, m.update_manifest)
+        infamous_installer.util.heading("Checking uwucammie.com for updates")
+        let vm = infamous_installer.update.fetch_vps_manifest(murl, 20u64)?
+        let cur_ver = infamous_installer.VERSION
+        let newer = infamous_installer.update.compare_semver(vm.version, cur_ver) > 0i32
+        ver_label = "v${vm.version}"
+        short = if vm.commit.len() >= 10 {
+            let sv: view str = vm.commit[0..10]
+            sv.to_owned()
+        } else if vm.commit.len() > 0 {
+            vm.commit.clone()
+        } else {
+            ver_label.clone()
+        }
+        let has_tree = (vm.tree_url is .Some(_)) && (vm.raw_base is .Some(_))
+        if o.check {
+            if has_tree {
+                let (_, p) = infamous_installer.update.plan_vps(root, m, vm)?
+                let is_avail = newer || !p.is_empty()
+                let status = if is_avail { "available" } else { "current" }
+                return "UPDATE-CHECK $status ${vm.version} ${p.commit} ${p.fetch.len()} ${p.download_bytes()}"
+            }
+            let status = if newer { "available" } else { "current" }
+            let sz: u64 = match vm.platform_portable() { .Some(a) => a.size, .None => 0u64 }
+            return "UPDATE-CHECK $status ${vm.version} $short 1 $sz"
+        }
+        if newer && vm.platform_portable() is .Some(art) {
+            // New version release: download SHA-256 verified portable bundle so prebuilt
+            // launcher, setup, installer, and ps3_blood_bridge binaries update alongside source.
+            infamous_installer.util.heading("Downloading $ver_label from uwucammie.com")
+            let n = infamous_installer.update.apply_portable_bundle(root, art, vm.version, vm.commit)?
+            infamous_installer.util.info("Installed $n file(s) from ${art.url}")
+        } else if has_tree {
+            let (remote, p) = infamous_installer.update.plan_vps(root, m, vm)?
+            if !newer && p.is_empty() {
+                infamous_installer.util.heading("Up to date")
+                return "up-to-date ($ver_label)"
+            }
+            if !p.is_empty() {
+                infamous_installer.util.heading("Downloading update $ver_label from uwucammie.com")
+                infamous_installer.util.info("Updating ${p.fetch.len()} file(s) (${infamous_installer.util.human_bytes(p.download_bytes())}) from uwucammie.com @ $short")
+                infamous_installer.update.apply(root, remote, p)?
+            }
+        } else if newer {
+            fail infamous_installer.util.err("update $ver_label has no downloadable bundle for this platform (${vm.page_url})")
+        } else {
+            infamous_installer.util.heading("Up to date")
+            return "up-to-date ($ver_label)"
+        }
     }
-    if p.is_empty() {
-        infamous_installer.util.heading("Up to date")
-        return "up-to-date ($short)"
-    }
-    infamous_installer.util.heading("Downloading the update")
-    infamous_installer.util.info("Updating ${p.fetch.len()} file(s) (${infamous_installer.util.human_bytes(p.download_bytes())}) from ${remote.repo} @ $short")
-    infamous_installer.update.apply(root, remote, p)?
     // Refresh runtime DLLs next to any existing build directories and root launcher.
     if ps3_core.is_windows() {
         let root_sdl = infamous_installer.util.join_slash(root, "SDL3.dll")
@@ -602,11 +667,11 @@ pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, st
         if has_game {
             let _ = cmd_install(o, root)?
             infamous_installer.util.heading("Done")
-            return "Updated to $short and rebuilt inFamous."
+            return "Updated to $ver_label ($short) and rebuilt inFamous."
         }
     }
     infamous_installer.util.heading("Done")
-    "updated ($short)"
+    "updated ($ver_label)"
 }
 
 pub fn run_cli(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {

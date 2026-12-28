@@ -61,6 +61,7 @@ pub struct Manifest {
     pub export_keep: Vec<str>
     pub export_forbid: Vec<str>
 
+    pub update_manifest: Option<str>
     pub update_repo: Option<str>
     pub update_branch: str
     pub update_path: str
@@ -232,6 +233,13 @@ pub fn Manifest.parse(src: str) -> Manifest fails { infamous_installer.util.Inst
     }
     let build_exe = req_str(build, "build", "exe")?
     let build_exe_unix = opt_str(build, "build", "exe_unix")? ?? build_exe
+    let update_manifest: Option<str> = match opt_str(update, "update", "manifest")? {
+        .Some(u) => {
+            let trimmed = u.trim()
+            if trimmed.len() == 0 { .None } else { .Some(trimmed.clone()) }
+        }
+        .None => .None,
+    }
     let update_repo: Option<str> = match opt_str(update, "update", "repo")? {
         .Some(r) => {
             let trimmed = infamous_installer.util.trim_trailing_char(r.trim(), '/')
@@ -280,6 +288,7 @@ pub fn Manifest.parse(src: str) -> Manifest fails { infamous_installer.util.Inst
         export_exclude: opt_list(export, "export", "exclude")?,
         export_keep: opt_list(export, "export", "keep")?,
         export_forbid: opt_list(export, "export", "forbid")?,
+        update_manifest,
         update_repo,
         update_branch,
         update_path,

@@ -303,7 +303,7 @@ test "parse real installer/infamous.toml manifest if present" {
             assert m.title_ids.len() == 1
             assert m.title_ids[0] == "BCES00220"
             assert m.steps.len() >= 15
-            assert (m.update_repo ?? "") == "IHaveTheMoonlight/inFAMOUSreborn"
+            assert (m.update_manifest ?? "") == "https://www.uwucammie.com/infamous/downloads/manifest.json"
             assert m.update_branch == "main"
             assert m.is_generated("infamous-recomp/recompiled/ppu_recomp_000.cpp")
             assert !m.is_generated("infamous-recomp/spu/jobmods_extra_map.json")
@@ -979,5 +979,76 @@ test "cli extract-iso end-to-end with encrypted PS3 ISO and .dkey" {
         assert msg.contains("Extracted 2 file(s)")
         let got = infamous_installer.util.read_bytes(infamous_installer.util.join_slash(out_dir, "PS3_GAME/USRDIR/EBOOT.BIN"))?
         assert std.bytes.eq(got.view_of(), eboot.view_of())
+    }
+}
+
+test "uwucammie.com semver, manifest_url, and VPS manifest parsing" {
+    provide { std.sys.SystemEnv } {
+        assert infamous_installer.update.compare_semver("1.2.6", "1.2.6") == 0i32
+        assert infamous_installer.update.compare_semver("v1.2.7", "1.2.6") == 1i32
+        assert infamous_installer.update.compare_semver("1.2.6", "1.2.10") == -1i32
+        assert infamous_installer.update.compare_semver("1.3", "1.2.99") == 1i32
+        assert infamous_installer.update.compare_semver("1.2.7-rc1", "1.2.7") == 0i32
+
+        assert infamous_installer.update.manifest_url(.None, .None) == "https://www.uwucammie.com/infamous/downloads/manifest.json"
+        assert infamous_installer.update.manifest_url(.None, .Some("https://example.com/m.json")) == "https://example.com/m.json"
+        assert infamous_installer.update.manifest_url(.Some("http://127.0.0.1:9999/m.json"), .Some("https://example.com/m.json")) == "http://127.0.0.1:9999/m.json"
+
+        let sample = """
+{
+  "version": "1.2.7",
+  "commit": "abcdef0123456789",
+  "page_url": "https://www.uwucammie.com/infamous/",
+  "notes": "Moves releases to uwucammie.com",
+  "windows_portable": { "url": "https://www.uwucammie.com/infamous/downloads/inFAMOUSreborn-1.2.7-win64.zip", "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "size": 12345 },
+  "windows_setup": { "url": "https://www.uwucammie.com/infamous/downloads/inFamous.Setup.exe", "sha256": "bbbb", "size": 99999 },
+  "linux_portable": { "url": "https://www.uwucammie.com/infamous/downloads/inFAMOUSreborn-1.2.7-linux-x64.tar.gz", "sha256": "CCCC", "size": 54321 },
+  "linux_setup": { "url": "https://www.uwucammie.com/infamous/downloads/inFamous-Setup-linux-x64", "sha256": "dddd", "size": 88888 },
+  "source_tree": {
+    "tree_url": "https://www.uwucammie.com/infamous/downloads/releases/1.2.7/tree.json",
+    "raw_base": "https://www.uwucammie.com/infamous/downloads/releases/1.2.7/files"
+  }
+}
+"""
+        let vm = infamous_installer.update.parse_vps_manifest(str_bytes(sample).view_of())?
+        assert vm.version == "1.2.7"
+        assert vm.commit == "abcdef0123456789"
+        assert vm.page_url == "https://www.uwucammie.com/infamous/"
+        assert (vm.tree_url ?? "") == "https://www.uwucammie.com/infamous/downloads/releases/1.2.7/tree.json"
+        assert (vm.raw_base ?? "") == "https://www.uwucammie.com/infamous/downloads/releases/1.2.7/files/"
+        assert vm.notes == "Moves releases to uwucammie.com"
+        let manifest_txt = """
+[game]
+title = "inFamous"
+title_ids = ["BCES00220"]
+[layout]
+port = "port"
+toolkit = "tk"
+[python]
+min_version = "3.10"
+[generated]
+include = ["port/recompiled/"]
+[build]
+exe = "port/out"
+[launch]
+name = "Play"
+[update]
+manifest = "https://www.uwucammie.com/infamous/downloads/manifest.json"
+branch = "main"
+"""
+        let m = infamous_installer.manifest.Manifest.parse(manifest_txt)?
+        let r_opt = vm.to_remote(m)
+        assert r_opt is .Some(_)
+        if r_opt is .Some(r) {
+            assert (r.raw_base_override ?? "") == "https://www.uwucammie.com/infamous/downloads/releases/1.2.7/files/"
+        }
+        let port = vm.platform_portable()
+        assert port is .Some(_)
+        if port is .Some(a) {
+            assert a.size > 0u64
+            assert a.sha256 == infamous_installer.util.lower_ascii(a.sha256)
+        }
+        let bad = "{\"notes\":\"missing version\"}"
+        assert (try infamous_installer.update.parse_vps_manifest(str_bytes(bad).view_of())) is .Err(_)
     }
 }

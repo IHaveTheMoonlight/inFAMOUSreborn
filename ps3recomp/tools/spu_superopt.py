@@ -2874,6 +2874,16 @@ def transform_file(src, max_sb=48, enable_merge=True):
                 out_lines.append('\t{ uint8_t _b6 = ctx->ls[ctx->gpr[6]._u32[0] & 0x3FFF0u];')
                 out_lines.append('\t  uint8_t _b7 = ctx->ls[ctx->gpr[7]._u32[0] & 0x3FFF0u];')
                 out_lines.append('\t  if (__builtin_expect((_b6 & 0x40u) != 0u || _b7 != 0u, 1)) { SPU_RET(ctx); } }')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_00009838':
+                # Wave 54C: exact same 2-byte fast early-out BEFORE saving/restoring 20 LS stack quadwords
+                # (000102E0 -> 00009838 -> 000098E0 pure epilogue; 20.2% of heaviest SPURS worker TID 3879940!).
+                out_lines.append('\t{ uint8_t _b6 = ctx->ls[ctx->gpr[6]._u32[0] & 0x3FFF0u];')
+                out_lines.append('\t  uint8_t _b7 = ctx->ls[ctx->gpr[7]._u32[0] & 0x3FFF0u];')
+                out_lines.append('\t  if (__builtin_expect((_b6 & 0x40u) != 0u || _b7 != 0u, 1)) { SPU_RET(ctx); } }')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_00009940':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\t{ int _edrc = spu_nk_eDF40_9940(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xA5C0; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000A5C0); } if (_edrc == 2) { ctx->pc = 0x9D18; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00009D18); } if (_edrc == 3) { ctx->pc = 0xB1B8; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000B1B8); } ctx->pc = 0x9B70; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00009B70); } }')
+                out_lines.append('#endif')
             elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_0000FCA0':
                 out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\t{ int _edrc = spu_nk_eDF40_FCA0(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xFE38; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FE38); } ctx->pc = 0xFC50; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000FC50); } }')

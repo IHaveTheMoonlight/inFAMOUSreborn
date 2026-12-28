@@ -1741,6 +1741,304 @@ static inline int ppu_native_00361A30(ppu_context* ctx) {
 }
 
 /* ===========================================================================
+ * 7d. func_0027FDF0 -- Visibility/update dispatcher wrapper (1 indirect call)
+ *    Inputs: r3 = object.  If *(u32*)(obj+0x258) != 0: call vtable fn at
+ *    *(*(obj)+0x9C); else if *(u32*)(obj+0x160) != 0: call func_000285A0;
+ *    else call vtable fn at *(*(obj)+0x8C).  If the call returns 1, run the
+ *    cleanup path (func_00354D88, func_0016DDD8, then func_00114250 /
+ *    func_00202E98 when the byte result is nonzero); otherwise return it.
+ * =========================================================================*/
+static inline int ppu_native_0027FDF0(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t r1_0 = (uint32_t)ctx->gpr[1];
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint32_t r27_0 = (uint32_t)ctx->gpr[27];
+    const uint32_t r28_0 = (uint32_t)ctx->gpr[28];
+    const uint32_t r29_0 = (uint32_t)ctx->gpr[29];
+    const uint32_t r31_0 = (uint32_t)ctx->gpr[31];
+    const uint32_t lr = (uint32_t)ctx->lr;
+    pnh_st64(vmb, r1_0 - 0xA0u, r1_0);
+    const uint32_t r1 = r1_0 - 0xA0u;
+    uint32_t cr = ctx->cr;
+    uint32_t r0 = pnh_ld32(vmb, r3_0 + 0x258u);
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
+    uint32_t r29 = r3_0, r27 = r3_0, r28 = r3_0, r31 = 0, r3 = r29;
+    if (r0 == 0u) {
+        r0 = pnh_ld32(vmb, r28 + 0x160u);
+        r3 = r29;
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
+        if (r0 != 0u) {
+            r3 = (uint32_t)r0;
+            ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[3] = r3;
+            ctx->gpr[27] = r27; ctx->gpr[28] = r28; ctx->gpr[29] = r29; ctx->cr = cr;
+            func_000285A0(ctx);
+            r27 = (uint32_t)ctx->gpr[27]; r28 = (uint32_t)ctx->gpr[28];
+            r31 = (uint32_t)ctx->gpr[3];
+            r29 = (uint32_t)ctx->gpr[29]; r3 = r29;
+            cr = ctx->cr;
+            cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r31, 1);
+            if (r31 != 1u) goto ret_0027FE58;
+            goto loc_0027FEB0;
+        }
+        const uint32_t r9 = pnh_ld32(vmb, r28 + 0u);
+        const uint32_t r11 = pnh_ld32(vmb, r9 + 0x8Cu);
+        const uint32_t ctr = pnh_ld32(vmb, r11 + 0u);
+        ctx->ctr = ctr;
+        ctx->gpr[2] = pnh_ld32(vmb, r11 + 4u);
+        ctx->gpr[0] = ctr; ctx->gpr[1] = r1; ctx->gpr[3] = r3; ctx->gpr[9] = r9; ctx->gpr[11] = r11; ctx->cr = cr;
+        ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+        ctx->gpr[2] = 0x0078BFC0u;
+        r31 = (uint32_t)ctx->gpr[3];
+        r3 = r29;
+        cr = ctx->cr;
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r31, 1);
+        if (r31 != 1u) goto ret_0027FE58;
+        goto loc_0027FEB0;
+    }
+    {
+        const uint32_t r9 = pnh_ld32(vmb, r28 + 0u);
+        const uint32_t r11 = pnh_ld32(vmb, r9 + 0x9Cu);
+        const uint32_t ctr = pnh_ld32(vmb, r11 + 0u);
+        ctx->ctr = ctr;
+        ctx->gpr[2] = pnh_ld32(vmb, r11 + 4u);
+        ctx->gpr[0] = ctr; ctx->gpr[1] = r1; ctx->gpr[3] = r3; ctx->gpr[9] = r9; ctx->gpr[11] = r11; ctx->cr = cr;
+        ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+        ctx->gpr[2] = 0x0078BFC0u;
+        r31 = (uint32_t)ctx->gpr[3];
+        r3 = r29;
+        cr = ctx->cr;
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r31, 1);
+        if (r31 != 1u) goto ret_0027FE58;
+    }
+loc_0027FEB0:
+    ctx->gpr[3] = r3; ctx->gpr[28] = r28; ctx->gpr[29] = r29; ctx->gpr[31] = r31; ctx->cr = cr;
+    func_00354D88(ctx);
+    ctx->gpr[3] = r29;
+    func_0016DDD8(ctx);
+    r3 = (uint32_t)ctx->gpr[3] & 0xFFu;
+    cr = ctx->cr;
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r3, 0);
+    if (r3 == 0u) goto ret_0027FE58;
+    r3 = pnh_ld32(vmb, r28 + 0x11Cu);
+    ctx->gpr[3] = r3; ctx->gpr[27] = r27; ctx->cr = cr;
+    func_00114250(ctx);
+    r3 = (uint32_t)(r27 + 0x120u);
+    ctx->gpr[3] = r3;
+    func_00202E98(ctx);
+    {
+        const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0xA0u;
+        ctx->lr = lr;
+        ctx->gpr[0] = lr;
+        ctx->gpr[1] = r1b;
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)r31;
+        ctx->gpr[27] = r27_0; ctx->gpr[28] = r28_0; ctx->gpr[29] = r29_0; ctx->gpr[31] = r31_0;
+        return 1;
+    }
+ret_0027FE58:
+    {
+        const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0xA0u;
+        ctx->lr = lr;
+        ctx->gpr[0] = lr;
+        ctx->gpr[1] = r1b;
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)r31;
+        ctx->gpr[27] = r27_0; ctx->gpr[28] = r28_0; ctx->gpr[29] = r29_0; ctx->gpr[31] = r31_0;
+        ctx->cr = cr;
+        return 1;
+    }
+}
+
+/* ===========================================================================
+ * 7e. Small vtable-call wrappers (Wave 63): 003546A0, 00354F20, 00361B78,
+ *     0032DC80, 00354780.  Each mirrors the lifted body's exact register and
+ *     guest-stack side effects; all are pure wrappers around one/two calls.
+ * =========================================================================*/
+static inline int ppu_native_003546A0(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t r1_0 = (uint32_t)ctx->gpr[1];
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint32_t r29_0 = (uint32_t)ctx->gpr[29];
+    const uint32_t r31_0 = (uint32_t)ctx->gpr[31];
+    const uint32_t lr = (uint32_t)ctx->lr;
+    pnh_st64(vmb, r1_0 - 0x90u, r1_0);
+    const uint32_t r1 = r1_0 - 0x90u;
+    uint32_t cr = ctx->cr;
+    uint32_t r3 = pnh_ld32(vmb, r3_0 + 0xF4u);
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r3, 0);
+    const uint32_t r29 = r3_0, r31 = r3_0;
+    if (r3 != 0u) {
+        const uint32_t r0 = pnh_ld32(vmb, r31 + 0xA8u);
+        const uint32_t r9 = r3;
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 1);
+        r3 = r9;
+        if (r0 == 1u) {
+            uint32_t r9b = pnh_ld32(vmb, r9 + 0u);
+            uint32_t r11 = pnh_ld32(vmb, r9b + 0xCu);
+            uint32_t r0b = pnh_ld32(vmb, r11 + 0u);
+            ctx->ctr = r0b;
+            ctx->gpr[2] = pnh_ld32(vmb, r11 + 4u);
+            ctx->gpr[0] = r0b; ctx->gpr[1] = r1; ctx->gpr[2] = (uint32_t)ctx->gpr[2];
+            ctx->gpr[3] = r3; ctx->gpr[9] = r9b; ctx->gpr[11] = r11; ctx->cr = cr;
+            ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+            ctx->gpr[2] = 0x0078BFC0u;
+            r9b = pnh_ld32(vmb, r31 + 0u);
+            r3 = r29;
+            r11 = pnh_ld32(vmb, r9b + 0x90u);
+            r0b = pnh_ld32(vmb, r11 + 0u);
+            ctx->ctr = r0b;
+            ctx->gpr[2] = pnh_ld32(vmb, r11 + 4u);
+            ctx->gpr[0] = r0b; ctx->gpr[2] = (uint32_t)ctx->gpr[2]; ctx->gpr[3] = r3;
+            ctx->gpr[9] = r9b; ctx->gpr[11] = r11;
+            ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+            ctx->gpr[2] = 0x0078BFC0u;
+            const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0x90u;
+            ctx->lr = lr;
+            ctx->gpr[0] = lr; ctx->gpr[1] = r1b; ctx->gpr[3] = 1u;
+            ctx->gpr[29] = r29_0; ctx->gpr[31] = r31_0;
+            return 1;
+        }
+    }
+    {
+        const uint32_t r9 = pnh_ld32(vmb, r31 + 0u);
+        r3 = r29;
+        const uint32_t r11 = pnh_ld32(vmb, r9 + 0x90u);
+        const uint32_t r0 = pnh_ld32(vmb, r11 + 0u);
+        ctx->ctr = r0;
+        ctx->gpr[2] = pnh_ld32(vmb, r11 + 4u);
+        ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[2] = (uint32_t)ctx->gpr[2];
+        ctx->gpr[3] = r3; ctx->gpr[9] = r9; ctx->gpr[11] = r11; ctx->cr = cr;
+        ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+        ctx->gpr[2] = 0x0078BFC0u;
+        const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0x90u;
+        ctx->lr = lr;
+        ctx->gpr[0] = lr; ctx->gpr[1] = r1b; ctx->gpr[3] = 1u;
+        ctx->gpr[29] = r29_0; ctx->gpr[31] = r31_0;
+        return 1;
+    }
+}
+
+static inline int ppu_native_00354F20(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t r1_0 = (uint32_t)ctx->gpr[1];
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint32_t r28_0 = (uint32_t)ctx->gpr[28];
+    const uint32_t r29_0 = (uint32_t)ctx->gpr[29];
+    const uint32_t lr = (uint32_t)ctx->lr;
+    pnh_st64(vmb, r1_0 - 0x90u, r1_0);
+    const uint32_t r1 = r1_0 - 0x90u;
+    const uint32_t r29 = r3_0;
+    ctx->gpr[9] = pnh_ld32(vmb, r29 + 0u);
+    ctx->gpr[11] = pnh_ld32(vmb, (uint32_t)ctx->gpr[9] + 0x8Cu);
+    const uint32_t r0 = pnh_ld32(vmb, (uint32_t)ctx->gpr[11] + 0u);
+    ctx->ctr = r0;
+    ctx->gpr[2] = pnh_ld32(vmb, (uint32_t)ctx->gpr[11] + 4u);
+    ctx->gpr[0] = r0; ctx->gpr[1] = r1;
+    ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+    ctx->gpr[2] = 0x0078BFC0u;
+    const uint32_t r28 = (uint32_t)ctx->gpr[3];
+    ctx->gpr[3] = r29; ctx->gpr[28] = r28; ctx->gpr[29] = r29;
+    func_00354D88(ctx);
+    const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0x90u;
+    ctx->lr = lr;
+    ctx->gpr[0] = lr; ctx->gpr[1] = r1b;
+    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)r28;
+    ctx->gpr[28] = r28_0; ctx->gpr[29] = r29_0;
+    return 1;
+}
+
+static inline int ppu_native_00361B78(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t r1_0 = (uint32_t)ctx->gpr[1];
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint32_t r4_0 = (uint32_t)ctx->gpr[4];
+    const uint32_t lr = (uint32_t)ctx->lr;
+    pnh_st64(vmb, r1_0 - 0x80u, r1_0);
+    const uint32_t r1 = r1_0 - 0x80u;
+    uint32_t cr = ctx->cr;
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r4_0, 0);
+    uint32_t r3 = r3_0, r4 = r4_0, r9 = r3_0;
+    if (r4 != 0u) {
+        r9 = pnh_ld32(vmb, r9 + 0u);
+        ctx->gpr[11] = pnh_ld32(vmb, r9 + 0x14u);
+        const uint32_t r0 = pnh_ld32(vmb, (uint32_t)ctx->gpr[11] + 0u);
+        ctx->ctr = r0;
+        ctx->gpr[2] = pnh_ld32(vmb, (uint32_t)ctx->gpr[11] + 4u);
+        ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[3] = r3; ctx->gpr[4] = r4;
+        ctx->gpr[9] = r9; ctx->cr = cr;
+        ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+        ctx->gpr[2] = 0x0078BFC0u;
+        r3 = (uint32_t)ctx->gpr[3]; r4 = (uint32_t)ctx->gpr[4]; r9 = (uint32_t)ctx->gpr[9];
+        cr = ctx->cr;
+    }
+    const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0x80u;
+    ctx->lr = lr;
+    ctx->gpr[0] = lr; ctx->gpr[1] = r1b; ctx->gpr[3] = r3; ctx->gpr[4] = r4; ctx->gpr[9] = r9;
+    ctx->cr = cr;
+    return 1;
+}
+
+static inline int ppu_native_0032DC80(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t r1_0 = (uint32_t)ctx->gpr[1];
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint32_t r4_0 = (uint32_t)ctx->gpr[4];
+    const uint32_t r29_0 = (uint32_t)ctx->gpr[29];
+    const uint32_t lr = (uint32_t)ctx->lr;
+    pnh_st64(vmb, r1_0 - 0xA0u, r1_0);
+    const uint32_t r1 = r1_0 - 0xA0u;
+    ctx->gpr[9] = r4_0;
+    ctx->gpr[7] = r4_0 + 0x202Cu;
+    pnh_st64(vmb, r1 + 0xB0u, lr);
+    pnh_st64(vmb, r1 + 0x88u, r29_0);
+    const uint32_t r29 = r3_0;
+    ctx->gpr[8] = pnh_ld32(vmb, r4_0 + 0x2030u);
+    ctx->gpr[3] = r1 + 0x70u;
+    ctx->gpr[4] = r4_0;
+    ctx->gpr[7] = r4_0 + 0x202Cu;
+    ctx->gpr[9] = 0x80u;
+    ctx->gpr[1] = r1; ctx->gpr[29] = r29;
+    func_0032DB80(ctx);
+    const uint32_t r1b = (uint32_t)ctx->gpr[1];
+    const uint32_t r0 = pnh_ld32(vmb, r1b + 0x70u);
+    ctx->gpr[3] = r29;
+    pnh_st32(vmb, r29 + 0u, r0);
+    const uint32_t lr2 = pnh_ld64(vmb, r1b + 0xB0u);
+    const uint32_t r1c = r1b + 0xA0u;
+    ctx->lr = lr2;
+    ctx->gpr[0] = lr2; ctx->gpr[1] = r1c; ctx->gpr[29] = r29_0;
+    return 1;
+}
+
+static inline int ppu_native_00354780(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint32_t r9 = pnh_ld32(vmb, r3_0 + 0x1Cu);
+    uint32_t cr = ctx->cr;
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r9, 0);
+    ctx->gpr[11] = r9;
+    if (r9 != 0u) {
+        const uint32_t r0 = pnh_ld32(vmb, r9 + 0xA8u);
+        ctx->gpr[0] = r0;
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, -1);
+        if (r0 != 0xFFFFFFFFu) {
+            ctx->gpr[3] = (uint32_t)(r9 + 0xA0u);
+            ctx->gpr[9] = r9;
+            ctx->cr = cr;
+            return 1;
+        }
+    }
+    ctx->gpr[3] = 0u;
+    ctx->gpr[9] = r9;
+    ctx->cr = cr;
+    return 1;
+}
+
+/* ===========================================================================
  * 8. func_00221F90 -- Linked-list node processor / BVH query driver
  *    (Wave 55A; #1 non-wait hotspot on Main PPU in Wave 54 profiling).
  *    Inputs:  r1 = SP, r2 = TOC, r3 = context base, r4 = object base,

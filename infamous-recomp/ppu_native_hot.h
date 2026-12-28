@@ -173,6 +173,8 @@ static inline int      pnh_bulk_st_ok(uint32_t lo, uint64_t byte_len) {
  * 128-byte guest line.  A bulk raw store is safe only when every destination
  * line is clear (and no write-watch / PPU reservation is active). */
 extern "C" unsigned char s_coh_bitmap[];
+extern "C" int g_resv_store_active;
+extern "C" uint32_t g_ww_lo, g_ww_hi;
 static inline int pnh_coh_lines_clear(uint32_t lo, uint32_t hi) {
     const uint32_t l0 = lo >> 7, l1 = hi >> 7;
     const uint32_t b0 = l0 >> 3, b1 = l1 >> 3;

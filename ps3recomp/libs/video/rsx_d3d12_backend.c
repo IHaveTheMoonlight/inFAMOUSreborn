@@ -9740,8 +9740,8 @@ static inline int srv_src_copy_on(void)
 {
     if (__builtin_expect(s_srv_copy_cfg < 0, 0)) {
         const char* e = getenv("SRV_COPY");
-        s_srv_copy_cfg = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[SRV_COPY] Wave 48A CPU SRV staging heap + batched CopyDescriptors: %s (SRV_COPY=0 off)%c",
+        s_srv_copy_cfg = (e && *e == '1') ? 1 : 0;
+        fprintf(stderr, "[SRV_COPY] CPU SRV staging heap + batched CopyDescriptors: %s (SRV_COPY=1 on, 0 off)%c",
                 s_srv_copy_cfg ? "ON" : "off", 10);
     }
     return s_srv_copy_cfg;

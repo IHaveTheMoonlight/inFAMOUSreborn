@@ -30,7 +30,7 @@
 #include "rsx_dlss.h"           /* optional NVIDIA DLAA (DLSS=1), rsx_dlss.cpp */
 /* v243K: per-draw DLSS bookkeeping only when DLSS / FSR (or its probe) is configured -> with it off the FIFO thread
  * runs exactly the pre-PR path (no qualify test, no draw-info fill, no zeta-vote map, VCB_DEDUP identity unchanged). */
-static int dlss_hooks_on(void) { static int on = -1; if (on < 0) on = rsx_dlss_hooks_on(); return on; }
+static int dlss_hooks_on(void) { static int on = -1; if (__builtin_expect(on < 0, 0)) on = rsx_dlss_hooks_on(); return on; }
 #endif
 #include "ps3emu/hz_stats.h"      /* v225A hitch attribution counters */
 #if defined(__AVX2__)
@@ -8778,7 +8778,7 @@ static void glass_apply(D3D12DrawRecord* dr)
     { /* v72: the CLOUD DOME (vs 49, fph 4C75F513/4AC2CFBA, ~1000-1300 verts per draw) has the same
        * signature; restricting it to "over geometry" split the sky into a hard-edged cloudy block and a
        * clear one. Glass/window draws are small (24-367 verts in every capture). GLASS_MAXVERTS=<n>. */
-      static int mv = -1; if (mv < 0) { const char* e = getenv("GLASS_MAXVERTS"); mv = e ? atoi(e) : 800; }
+      static int mv = -1; if (__builtin_expect(mv < 0, 0)) { const char* e = getenv("GLASS_MAXVERTS"); mv = e ? atoi(e) : 800; }
       if (mv > 0 && dr->vertex_count >= (u32)mv) return; }
     dr->cull |= 1u << 24; dr->dbmin = 0.0f; dr->dbmax = 0.99999f;
     { static u32 seen[16]; static int ns = 0; int k = 0;
@@ -8976,6 +8976,226 @@ static inline int fpr_fast_on(void)
     if (__builtin_expect(s_fpr_fast_cfg < 0, 0)) fpr_fast_on_impl();
     return s_fpr_fast_cfg && !(g_abx & 0x100000);
 }
+/* Wave 53D: shared FP slot dedup state between vp_record_cb's hot fast path and the outlined slow packer. */
+static float s_fl[VP_FPCB_STRIDE / 4];
+/* Wave 37E: pack all FPCB last-slot match state into one 64 B L1d cache line. */
+static D3D12_ALIGN64 struct {
+    const u8* sp;
+    u32 k, slot, frame, batch, alpha, a2c, rwh;
+    int par;
+} s_fl_meta = { NULL, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, -1 };
+static u64 s_fl_hit = 0, s_fl_wr = 0; static u32 s_fl_rep = 0;
+/* Wave 34: dense per-frame FCB slot compaction (~200 unique slots = 230 KB contiguous vs 11.7 MB sparse!) */
+static u32 s_fcb_alloc = 0, s_fcb_alloc_fr = 0xFFFFFFFFu, s_fcb_alloc_ba = 0xFFFFFFFFu;
+
+/* Wave 53D: outline the FP constant-buffer packing slow path so vp_record_cb's hot entry
+ * does not allocate the 1,280-byte tsb[] stack buffer / alignment prologue. */
+static __attribute__((noinline)) void vp_record_fpcb_slow(
+    const rsx_state* st, u32 slot, const D3D12DrawRecord* dr,
+    u32 par, u32 a2c, u32 fcb_rwh,
+    int stage, int fpr_on, int fpm_on, int rw_on, int rw_rdy, u32 rwt,
+    int no_alpha, int s_snap, u32 fpi_cached)
+{
+    D3D12_ALIGN64 float tsb[VP_FPCB_STRIDE / 4];
+    float* ts_wc;
+    float* ts;
+    if (dr) ((D3D12DrawRecord*)dr)->fp_meta_valid = 0;
+    /* Wave 35: defer the WC slot pointer until the fast path missed. */
+    ts_wc = (float*)((char*)s_d3d.vp_fpcb_mapped
+        + ((u64)par * s_max_draws + slot) * VP_FPCB_STRIDE);
+    ts = stage ? tsb : ts_wc;
+    u32 kwords = 0;   /* inline-constant floats written at ts[20..] */
+    if (__builtin_expect(!dr || s_d3d.cur_tex_unnorm_mask == 0, 1)) {
+        static const float s_unit_ts[16] = {
+            1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f,
+            1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f
+        };
+        memcpy(ts, s_unit_ts, sizeof s_unit_ts);
+    } else {
+        for (int _u = 0; _u < 4; _u++) {
+            float sx = 1.0f, sy = 1.0f;
+            if (s_d3d.cur_tex_rec[_u].set && (s_d3d.cur_tex_rec[_u].fmt & 0x40) &&
+                s_d3d.cur_tex_rec[_u].w && s_d3d.cur_tex_rec[_u].h) {
+                sx = 1.0f / (float)s_d3d.cur_tex_rec[_u].w;
+                sy = 1.0f / (float)s_d3d.cur_tex_rec[_u].h;
+            }
+            ts[_u*4+0] = sx; ts[_u*4+1] = sy; ts[_u*4+2] = 0.0f; ts[_u*4+3] = 0.0f;
+        }
+    }
+    /* rsx_alphatest (b1[4]): x=enable, y=ref/255, z=func-0x200. */
+    if (dr && !no_alpha) {
+        { static int _at = 0;
+          if (((dr->alpha_ctl >> 16) & 1u) && (_at < 4 && _at++ < 4))
+              printf("[ALPHATEST] enable func=%u ref=%u\n",
+                     (dr->alpha_ctl >> 8) & 0xFFu, dr->alpha_ctl & 0xFFu); }
+        ts[16] = (float)((dr->alpha_ctl >> 16) & 1u);
+        ts[17] = (float)(dr->alpha_ctl & 0xFFu) / 255.0f;
+        ts[18] = (float)((dr->alpha_ctl >> 8) & 0x07u);
+        ts[19] = 0.0f;
+    } else {
+        ts[16] = 0.0f; ts[17] = 0.0f; ts[18] = 7.0f; ts[19] = 0.0f;
+    }
+    if (a2c) {   /* v39 alpha-to-coverage: alpha >= 0.5 */
+        ts[16] = 1.0f; ts[17] = 0.5f; ts[18] = 6.0f; ts[19] = 0.0f;
+    }
+    {   /* v154 rsx_wscale (b1[70]): fragment WPOS -> guest pixels on a RES_SCALE target */
+        float wx = 1.0f, wy = 1.0f;
+        if (dr && s_res_scale > 1.0f) {
+            u32 gw0 = dr->rt_off ? dr->rt_w : s_d3d.width, gh0 = dr->rt_off ? dr->rt_h : s_d3d.height;
+            if (!gw0 || !gh0) { gw0 = s_d3d.width; gh0 = s_d3d.height; }
+            u32 pw = gw0, ph = gh0; particle_size(&pw, &ph);
+            wx = (float)gw0 / (float)pw; wy = (float)gh0 / (float)ph;
+        }
+        ts[280] = wx; ts[281] = wy; ts[282] = 1.0f; ts[283] = 1.0f;
+    }
+
+    /* fp_k[]: the program's inline fragment constants, re-read from the guest ucode. */
+    FpMemo* m_slow = NULL;
+    if (dr && dr->fp_addr) {
+        extern uint8_t* vm_base;
+        extern volatile u32 g_gcm_iomap_gen;
+        const u32 foff_iog = g_gcm_iomap_gen;
+        const u32 foff = fp_resolve_cached(dr->fp_addr);
+        if (vm_base && foff != 0xFFFFFFFFu) {
+            u32 uh = 0;
+            const u8* src = vm_base + foff;
+            const u32 fpi = (fpi_cached != 0xFFFFFFFFu) ? fpi_cached : (((dr->fp_addr >> 2) * 2654435761u) >> 20);
+            FpMemo* m = &s_fpm[fpi];
+            FpMemoCold* mc = &s_fpm_cold[fpi];
+            const u32 mlen_s = fpm_len(m);
+            /* Wave 35: memoized map resolution -- only if the slot still holds
+             * this fp_addr; a colliding draw must not clobber it before rebuild. */
+            if (m->addr == dr->fp_addr && mlen_s) { m->foff = foff; m->iomap_gen = foff_iog; }
+            m_slow = m;
+            u32 mh = 0;
+            int fpr_eq = 0;
+            if (fpr_on && s_snap && fpm_on && m->addr == dr->fp_addr && mlen_s && m->sp &&
+                m->sep == s_fpsnap_ep && fpm_spar(m) == par) {
+                if (__builtin_expect(rwt && m->swd_tg == rwt && (u32)(s_frame_no - m->swd_gen) < 64u, 1)) {
+                    fpr_eq = 1; s_rw_fp_skip++;
+                } else if (__builtin_expect(rw_rdy && (u32)(s_frame_no - m->swd_gen) < 64u &&
+                                            rsx_watch_region_clean(src, mlen_s, m->swd_gen), 1)) {
+                    m->swd_tg = rwt;
+                    fpr_eq = 1; s_rw_fp_skip++;
+                } else {
+                    if (rw_on) rsx_watch_arm_region(src, mlen_s);
+                    fpr_eq = (memcmp(src, m->sp, mlen_s) == 0);
+                    s_rw_fp_cmp++;
+                    if (fpr_eq) { m->swd_gen = s_frame_no; m->swd_tg = 0; }
+                }
+            }
+            if (fpr_eq) {
+                const u32 skw = fpm_skw(m);
+                memcpy(&ts[20], mc->klast, (size_t)skw * 4u);
+                ((D3D12DrawRecord*)dr)->fp_uc = m->sp;
+                uh = m->smh; kwords = skw;
+                s_fpm_hit++; s_fpr_fast++;
+            } else
+            if (fpm_on && m->addr == dr->fp_addr && mlen_s && fp_memo_match(m, mc, src, &ts[20], &mh)) {
+                const u8* uc_ = s_snap ? fpsnap_get_known(dr->fp_addr, src, mlen_s, mh) : NULL;
+                ((D3D12DrawRecord*)dr)->fp_uc = uc_;
+                uh = uc_ ? mh : 0;
+                s_fpm_hit++;
+                kwords = 4u * (mc->nisk < FP_K_SLOTS ? mc->nisk : FP_K_SLOTS);
+                if (fpr_on && uc_) {
+                    m->sp = uc_; m->sep = s_fpsnap_ep; m->smh = mh;
+                    fpm_set_skw_spar_inv(m, kwords, par);
+                    m->swd_gen = 0; m->swd_tg = 0;
+                    memcpy(mc->klast, &ts[20], (size_t)kwords * 4u); s_fpr_slow++;
+                }
+            } else {
+            m->sp = NULL; m->swd_tg = 0; fpm_clear_fcb(m);
+            int nk = fp_fill_consts(src, 4096, &ts[20], FP_K_SLOTS);
+            kwords = 4u * (u32)(nk < 0 ? 0 : nk < FP_K_SLOTS ? nk : FP_K_SLOTS);
+            ((D3D12DrawRecord*)dr)->fp_uc = s_snap ? fpsnap_get(dr->fp_addr, src, &uh) : NULL;
+            if (fpm_on) {
+                u32 k_ = 0, ch_ = 0, fh_ = 0, used_ = 0;
+                if (fp_scan(src, 4096, &k_, &ch_, &fh_, &used_) && used_) {
+                    if (mc->cap < used_) { u8* nc = (u8*)realloc(mc->code, used_); if (nc) { mc->code = nc; mc->cap = used_; } }
+                    if (mc->cap >= used_ && used_ <= 4096u) {
+                        memcpy(mc->code, src, used_);
+                        m->addr = dr->fp_addr; fpm_set_len(m, used_);   /* Wave 35: fh/nk/k copy was write-only and dropped */
+                        m->foff = foff; m->iomap_gen = foff_iog;
+                        m->code_hash = ch_; m->const_count = (u16)k_;
+                        m->tex_mask = (u16)rsx_fp_texture_mask(src, used_);
+                        memset(mc->isk, 0, sizeof mc->isk);
+                        for (u32 off = 0; off + 16 <= used_; ) {
+                            u32 w1 = rsx_fp_read_word(src + off + 4), w2 = rsx_fp_read_word(src + off + 8), w3 = rsx_fp_read_word(src + off + 12);
+                            off += 16;
+                            if (fp_has_const(w1, w2, w3) && off + 16 <= used_) { mc->isk[off >> 4] = 1; off += 16; }
+                        }
+                        mc->nisk = 0; for (u32 b_ = 0; b_ < (used_ >> 4) && b_ < 256u; b_++) mc->nisk += mc->isk[b_];
+                    } else { fpm_set_len(m, 0u); fpm_clear_fcb(m); }
+                } else { fpm_set_len(m, 0u); fpm_clear_fcb(m); }
+                s_fpm_miss++;
+            }
+            }
+            ((D3D12DrawRecord*)dr)->fp_uh = uh;
+            if (fp_binding_meta_on() && fpm_on && m->addr == dr->fp_addr && fpm_len(m) && dr->fp_uc) {
+                D3D12DrawRecord* wr = (D3D12DrawRecord*)dr;
+                wr->fp_code_hash = m->code_hash; wr->fp_const_count = m->const_count;
+                wr->fp_tex_mask = m->tex_mask; wr->fp_meta_valid = 1;
+            }
+            lod_sky_apply((D3D12DrawRecord*)dr, dr->fp_uc ? dr->fp_uc : vm_base + foff);
+            glass_apply((D3D12DrawRecord*)dr);
+        } else {
+            ((D3D12DrawRecord*)dr)->fp_uc = NULL;
+            ((D3D12DrawRecord*)dr)->fp_uh = 0;
+        }
+        { static int fk = -1; if (__builtin_expect(fk < 0, 0)) fk = getenv("FPK_DBG") ? 1 : 0;
+          static int n = 0;
+          if (__builtin_expect(fk, 0)) {
+              extern u32 cellGcmResolveLocated(int, u32);
+              if (n < 12 && dr->fp_addr != 0x00EC2B02u) { n++;
+                  fprintf(stderr, "[FPK] tex0=0x%08X fp=0x%08X k0=(%g %g %g %g)"
+                                  " k1=(%g %g %g %g)%c",
+                          dr_tex_ptr(dr)[0].raw, dr->fp_addr,
+                          ts[20], ts[21], ts[22], ts[23],
+                          ts[24], ts[25], ts[26], ts[27], 10);
+                  const u32 raw = dr->fp_addr & ~0x3u;
+                  const u32 ea_main  = cellGcmResolveLocated(0, raw);
+                  (void)cellGcmResolveLocated(1, raw);
+                  fprintf(stderr, "[FPK]   ucode main@0x%08X:", ea_main);
+                  for (int b = 0; b < 48; b++) fprintf(stderr, "%s%02X", (b%16)?" ":"  |", vm_base[ea_main + b]);
+                  fputc(10, stderr); }
+              { static u32 seen[16]; static int ns = 0; int f = 0;
+                for (int q = 0; q < ns; q++) if (seen[q] == dr->fp_addr) f = 1;
+                if (!f && ns < 16) { seen[ns++] = dr->fp_addr;
+                    fprintf(stderr, "[FPK] distinct fp #%d = 0x%08X%c", ns, dr->fp_addr, 10); } }
+          } }
+    }
+    if (stage) {   /* v219j + Wave 34 + Wave 37E: 1-entry L1-hot dedup or dense sequential copy into WC slot */
+        const u32 nw = 20u + kwords;
+        u32 chosen_slot;
+        if (s_fl_meta.k == kwords && s_fl_meta.slot < s_fcb_alloc && s_fl_meta.frame == s_frame_no && s_fl_meta.batch == s_batch_epoch &&
+            s_fl_meta.par == (int)par && vp_cb_eq_aligned16(s_fl, tsb, nw * 4u) && vp_cb_eq_aligned16(&s_fl[280], &tsb[280], 16u)) {
+            chosen_slot = s_fl_meta.slot;
+            ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot; s_fl_hit++;
+        } else {
+            chosen_slot = (s_fcb_alloc < s_max_draws) ? s_fcb_alloc++ : slot;
+            float* const f_wc = (float*)((char*)s_d3d.vp_fpcb_mapped
+                + ((u64)par * s_max_draws + chosen_slot) * VP_FPCB_STRIDE);
+            ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot;
+            vp_cb_copy_shadow_aligned16(f_wc, s_fl, tsb, nw * 4u);
+            vp_cb_copy_shadow_aligned16(&f_wc[280], &s_fl[280], &tsb[280], 16u);
+            s_fl_meta.k = kwords; s_fl_meta.slot = chosen_slot; s_fl_meta.frame = s_frame_no; s_fl_meta.batch = s_batch_epoch; s_fl_meta.par = (int)par;
+            s_fl_meta.sp = (!no_alpha && s_d3d.cur_tex_unnorm_mask == 0) ? dr->fp_uc : NULL;
+            s_fl_meta.alpha = dr->alpha_ctl; s_fl_meta.a2c = a2c; s_fl_meta.rwh = fcb_rwh;
+            s_fl_wr++;
+        }
+        if (m_slow && !no_alpha && s_d3d.cur_tex_unnorm_mask == 0 && fpr_on && fpm_on &&
+            m_slow->addr == dr->fp_addr && fpm_len(m_slow) && m_slow->sp && m_slow->sp == dr->fp_uc &&
+            m_slow->sep == s_fpsnap_ep && fpm_spar(m_slow) == par &&
+            !(dr->alpha_ctl & ~FPM_ALPHA_MASK) && chosen_slot < 32768u) {
+            fpm_set_fcb(m_slow, chosen_slot, s_frame_no, s_batch_epoch, dr->alpha_ctl, a2c, fcb_rwh);
+        }
+        if (s_frame_no / 600u != s_fl_rep) { s_fl_rep = s_frame_no / 600u;
+            fprintf(stderr, "[FPCB_STAGE] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_fl_hit,
+                    (unsigned long long)s_fl_wr, 100.0 * s_fl_hit / (double)(s_fl_hit + s_fl_wr + 1), 10);
+            s_fl_hit = s_fl_wr = 0; }
+    }
+}
+
 static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
 {
     const rsx_state* st = s_d3d.current_rsx_state;
@@ -9016,16 +9236,6 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
         const int rw_rdy = rw_on && rsx_watch_ready();
         const u32 rwt = rw_rdy ? rsx_watch_trip_gen() : 0u;
         const u32 a2c = dr ? ((dr->cull >> 29) & 1u) : 0u;
-        static float s_fl[VP_FPCB_STRIDE / 4];
-        /* Wave 37E: pack all FPCB last-slot match state into one 64 B L1d cache line. */
-        static D3D12_ALIGN64 struct {
-            const u8* sp;
-            u32 k, slot, frame, batch, alpha, a2c, rwh;
-            int par;
-        } s_fl_meta = { NULL, 0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, -1 };
-        static u64 s_fl_hit = 0, s_fl_wr = 0; static u32 s_fl_rep = 0;
-        /* Wave 34: dense per-frame FCB slot compaction (~200 unique slots = 230 KB contiguous vs 11.7 MB sparse!) */
-        static u32 s_fcb_alloc = 0, s_fcb_alloc_fr = 0xFFFFFFFFu, s_fcb_alloc_ba = 0xFFFFFFFFu;
         if (__builtin_expect(s_fcb_alloc_fr != s_frame_no || s_fcb_alloc_ba != s_batch_epoch, 0)) {
             s_fcb_alloc = 0; s_fcb_alloc_fr = s_frame_no; s_fcb_alloc_ba = s_batch_epoch;
         }
@@ -9037,9 +9247,6 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
             if (!gw0 || !gh0) { gw0 = s_d3d.width; gh0 = s_d3d.height; }
             fcb_rwh = ((gw0 & 0xFFFFu) << 16) | (gh0 & 0xFFFFu);
         }
-        D3D12_ALIGN64 float tsb[VP_FPCB_STRIDE / 4];
-        float* ts_wc;
-        float* ts;
         u32 fpi_cached = 0xFFFFFFFFu;
         /* Wave 23b + Wave 31 + Wave 34 + Wave 37E ULTRA-FAST FPCB SHORT-CIRCUIT: reuse either the last slot
          * (s_fl_meta) OR this FP's own cached slot inside 64 B FpMemo (1 cache line, zero s_fpm_cold touch,
@@ -9110,201 +9317,7 @@ static void vp_record_cb(u32 slot, int vs_idx, const D3D12DrawRecord* dr)
                 }
             }
         }
-        if (dr) ((D3D12DrawRecord*)dr)->fp_meta_valid = 0;
-        /* Wave 35: defer the WC slot pointer until the fast path missed. */
-        ts_wc = (float*)((char*)s_d3d.vp_fpcb_mapped
-            + ((u64)par * s_max_draws + slot) * VP_FPCB_STRIDE);
-        ts = stage ? tsb : ts_wc;
-        u32 kwords = 0;   /* inline-constant floats written at ts[20..] */
-        if (__builtin_expect(!dr || s_d3d.cur_tex_unnorm_mask == 0, 1)) {
-            static const float s_unit_ts[16] = {
-                1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f,
-                1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f
-            };
-            memcpy(ts, s_unit_ts, sizeof s_unit_ts);
-        } else {
-            for (int _u = 0; _u < 4; _u++) {
-                float sx = 1.0f, sy = 1.0f;
-                if (s_d3d.cur_tex_rec[_u].set && (s_d3d.cur_tex_rec[_u].fmt & 0x40) &&
-                    s_d3d.cur_tex_rec[_u].w && s_d3d.cur_tex_rec[_u].h) {
-                    sx = 1.0f / (float)s_d3d.cur_tex_rec[_u].w;
-                    sy = 1.0f / (float)s_d3d.cur_tex_rec[_u].h;
-                }
-                ts[_u*4+0] = sx; ts[_u*4+1] = sy; ts[_u*4+2] = 0.0f; ts[_u*4+3] = 0.0f;
-            }
-        }
-        /* rsx_alphatest (b1[4]): x=enable, y=ref/255, z=func-0x200. */
-        if (dr && !no_alpha) {
-            { static int _at = 0;
-              if (((dr->alpha_ctl >> 16) & 1u) && (_at < 4 && _at++ < 4))
-                  printf("[ALPHATEST] enable func=%u ref=%u\n",
-                         (dr->alpha_ctl >> 8) & 0xFFu, dr->alpha_ctl & 0xFFu); }
-            ts[16] = (float)((dr->alpha_ctl >> 16) & 1u);
-            ts[17] = (float)(dr->alpha_ctl & 0xFFu) / 255.0f;
-            ts[18] = (float)((dr->alpha_ctl >> 8) & 0x07u);
-            ts[19] = 0.0f;
-        } else {
-            ts[16] = 0.0f; ts[17] = 0.0f; ts[18] = 7.0f; ts[19] = 0.0f;
-        }
-        if (a2c) {   /* v39 alpha-to-coverage: alpha >= 0.5 */
-            ts[16] = 1.0f; ts[17] = 0.5f; ts[18] = 6.0f; ts[19] = 0.0f;
-        }
-        {   /* v154 rsx_wscale (b1[70]): fragment WPOS -> guest pixels on a RES_SCALE target */
-            float wx = 1.0f, wy = 1.0f;
-            if (dr && s_res_scale > 1.0f) {
-                u32 gw0 = dr->rt_off ? dr->rt_w : s_d3d.width, gh0 = dr->rt_off ? dr->rt_h : s_d3d.height;
-                if (!gw0 || !gh0) { gw0 = s_d3d.width; gh0 = s_d3d.height; }
-                u32 pw = gw0, ph = gh0; particle_size(&pw, &ph);
-                wx = (float)gw0 / (float)pw; wy = (float)gh0 / (float)ph;
-            }
-            ts[280] = wx; ts[281] = wy; ts[282] = 1.0f; ts[283] = 1.0f;
-        }
-
-        /* fp_k[]: the program's inline fragment constants, re-read from the guest ucode. */
-        FpMemo* m_slow = NULL;
-        if (dr && dr->fp_addr) {
-            extern uint8_t* vm_base;
-            extern volatile u32 g_gcm_iomap_gen;
-            const u32 foff_iog = g_gcm_iomap_gen;
-            const u32 foff = fp_resolve_cached(dr->fp_addr);
-            if (vm_base && foff != 0xFFFFFFFFu) {
-                u32 uh = 0;
-                const u8* src = vm_base + foff;
-                const u32 fpi = (fpi_cached != 0xFFFFFFFFu) ? fpi_cached : (((dr->fp_addr >> 2) * 2654435761u) >> 20);
-                FpMemo* m = &s_fpm[fpi];
-                FpMemoCold* mc = &s_fpm_cold[fpi];
-                const u32 mlen_s = fpm_len(m);
-                /* Wave 35: memoized map resolution -- only if the slot still holds
-                 * this fp_addr; a colliding draw must not clobber it before rebuild. */
-                if (m->addr == dr->fp_addr && mlen_s) { m->foff = foff; m->iomap_gen = foff_iog; }
-                m_slow = m;
-                u32 mh = 0;
-                int fpr_eq = 0;
-                if (fpr_on && s_snap && fpm_on && m->addr == dr->fp_addr && mlen_s && m->sp &&
-                    m->sep == s_fpsnap_ep && fpm_spar(m) == par) {
-                    if (__builtin_expect(rwt && m->swd_tg == rwt && (u32)(s_frame_no - m->swd_gen) < 64u, 1)) {
-                        fpr_eq = 1; s_rw_fp_skip++;
-                    } else if (__builtin_expect(rw_rdy && (u32)(s_frame_no - m->swd_gen) < 64u &&
-                                                rsx_watch_region_clean(src, mlen_s, m->swd_gen), 1)) {
-                        m->swd_tg = rwt;
-                        fpr_eq = 1; s_rw_fp_skip++;
-                    } else {
-                        if (rw_on) rsx_watch_arm_region(src, mlen_s);
-                        fpr_eq = (memcmp(src, m->sp, mlen_s) == 0);
-                        s_rw_fp_cmp++;
-                        if (fpr_eq) { m->swd_gen = s_frame_no; m->swd_tg = 0; }
-                    }
-                }
-                if (fpr_eq) {
-                    const u32 skw = fpm_skw(m);
-                    memcpy(&ts[20], mc->klast, (size_t)skw * 4u);
-                    ((D3D12DrawRecord*)dr)->fp_uc = m->sp;
-                    uh = m->smh; kwords = skw;
-                    s_fpm_hit++; s_fpr_fast++;
-                } else
-                if (fpm_on && m->addr == dr->fp_addr && mlen_s && fp_memo_match(m, mc, src, &ts[20], &mh)) {
-                    const u8* uc_ = s_snap ? fpsnap_get_known(dr->fp_addr, src, mlen_s, mh) : NULL;
-                    ((D3D12DrawRecord*)dr)->fp_uc = uc_;
-                    uh = uc_ ? mh : 0;
-                    s_fpm_hit++;
-                    kwords = 4u * (mc->nisk < FP_K_SLOTS ? mc->nisk : FP_K_SLOTS);
-                    if (fpr_on && uc_) {
-                        m->sp = uc_; m->sep = s_fpsnap_ep; m->smh = mh;
-                        fpm_set_skw_spar_inv(m, kwords, par);
-                        m->swd_gen = 0; m->swd_tg = 0;
-                        memcpy(mc->klast, &ts[20], (size_t)kwords * 4u); s_fpr_slow++;
-                    }
-                } else {
-                m->sp = NULL; m->swd_tg = 0; fpm_clear_fcb(m);
-                int nk = fp_fill_consts(src, 4096, &ts[20], FP_K_SLOTS);
-                kwords = 4u * (u32)(nk < 0 ? 0 : nk < FP_K_SLOTS ? nk : FP_K_SLOTS);
-                ((D3D12DrawRecord*)dr)->fp_uc = s_snap ? fpsnap_get(dr->fp_addr, src, &uh) : NULL;
-                if (fpm_on) {
-                    u32 k_ = 0, ch_ = 0, fh_ = 0, used_ = 0;
-                    if (fp_scan(src, 4096, &k_, &ch_, &fh_, &used_) && used_) {
-                        if (mc->cap < used_) { u8* nc = (u8*)realloc(mc->code, used_); if (nc) { mc->code = nc; mc->cap = used_; } }
-                        if (mc->cap >= used_ && used_ <= 4096u) {
-                            memcpy(mc->code, src, used_);
-                            m->addr = dr->fp_addr; fpm_set_len(m, used_);   /* Wave 35: fh/nk/k copy was write-only and dropped */
-                            m->foff = foff; m->iomap_gen = foff_iog;
-                            m->code_hash = ch_; m->const_count = (u16)k_;
-                            m->tex_mask = (u16)rsx_fp_texture_mask(src, used_);
-                            memset(mc->isk, 0, sizeof mc->isk);
-                            for (u32 off = 0; off + 16 <= used_; ) {
-                                u32 w1 = rsx_fp_read_word(src + off + 4), w2 = rsx_fp_read_word(src + off + 8), w3 = rsx_fp_read_word(src + off + 12);
-                                off += 16;
-                                if (fp_has_const(w1, w2, w3) && off + 16 <= used_) { mc->isk[off >> 4] = 1; off += 16; }
-                            }
-                            mc->nisk = 0; for (u32 b_ = 0; b_ < (used_ >> 4) && b_ < 256u; b_++) mc->nisk += mc->isk[b_];
-                        } else { fpm_set_len(m, 0u); fpm_clear_fcb(m); }
-                    } else { fpm_set_len(m, 0u); fpm_clear_fcb(m); }
-                    s_fpm_miss++;
-                }
-                }
-                ((D3D12DrawRecord*)dr)->fp_uh = uh;
-                if (fp_binding_meta_on() && fpm_on && m->addr == dr->fp_addr && fpm_len(m) && dr->fp_uc) {
-                    D3D12DrawRecord* wr = (D3D12DrawRecord*)dr;
-                    wr->fp_code_hash = m->code_hash; wr->fp_const_count = m->const_count;
-                    wr->fp_tex_mask = m->tex_mask; wr->fp_meta_valid = 1;
-                }
-                lod_sky_apply((D3D12DrawRecord*)dr, dr->fp_uc ? dr->fp_uc : vm_base + foff);
-                glass_apply((D3D12DrawRecord*)dr);
-            } else {
-                ((D3D12DrawRecord*)dr)->fp_uc = NULL;
-                ((D3D12DrawRecord*)dr)->fp_uh = 0;
-            }
-            { static int fk = -1; if (fk < 0) fk = getenv("FPK_DBG") ? 1 : 0;
-              static int n = 0;
-              if (__builtin_expect(fk, 0)) {
-                  extern u32 cellGcmResolveLocated(int, u32);
-                  if (n < 12 && dr->fp_addr != 0x00EC2B02u) { n++;
-                      fprintf(stderr, "[FPK] tex0=0x%08X fp=0x%08X k0=(%g %g %g %g)"
-                                      " k1=(%g %g %g %g)%c",
-                              dr_tex_ptr(dr)[0].raw, dr->fp_addr,
-                              ts[20], ts[21], ts[22], ts[23],
-                              ts[24], ts[25], ts[26], ts[27], 10);
-                      const u32 raw = dr->fp_addr & ~0x3u;
-                      const u32 ea_main  = cellGcmResolveLocated(0, raw);
-                      (void)cellGcmResolveLocated(1, raw);
-                      fprintf(stderr, "[FPK]   ucode main@0x%08X:", ea_main);
-                      for (int b = 0; b < 48; b++) fprintf(stderr, "%s%02X", (b%16)?" ":"  |", vm_base[ea_main + b]);
-                      fputc(10, stderr); }
-                  { static u32 seen[16]; static int ns = 0; int f = 0;
-                    for (int q = 0; q < ns; q++) if (seen[q] == dr->fp_addr) f = 1;
-                    if (!f && ns < 16) { seen[ns++] = dr->fp_addr;
-                        fprintf(stderr, "[FPK] distinct fp #%d = 0x%08X%c", ns, dr->fp_addr, 10); } }
-              } }
-        }
-        if (stage) {   /* v219j + Wave 34 + Wave 37E: 1-entry L1-hot dedup or dense sequential copy into WC slot */
-            const u32 nw = 20u + kwords;
-            u32 chosen_slot;
-            if (s_fl_meta.k == kwords && s_fl_meta.slot < s_fcb_alloc && s_fl_meta.frame == s_frame_no && s_fl_meta.batch == s_batch_epoch &&
-                s_fl_meta.par == (int)par && vp_cb_eq_aligned16(s_fl, tsb, nw * 4u) && vp_cb_eq_aligned16(&s_fl[280], &tsb[280], 16u)) {
-                chosen_slot = s_fl_meta.slot;
-                ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot; s_fl_hit++;
-            } else {
-                chosen_slot = (s_fcb_alloc < s_max_draws) ? s_fcb_alloc++ : slot;
-                float* const f_wc = (float*)((char*)s_d3d.vp_fpcb_mapped
-                    + ((u64)par * s_max_draws + chosen_slot) * VP_FPCB_STRIDE);
-                ((D3D12DrawRecord*)dr)->fcb_slot = chosen_slot;
-                vp_cb_copy_shadow_aligned16(f_wc, s_fl, tsb, nw * 4u);
-                vp_cb_copy_shadow_aligned16(&f_wc[280], &s_fl[280], &tsb[280], 16u);
-                s_fl_meta.k = kwords; s_fl_meta.slot = chosen_slot; s_fl_meta.frame = s_frame_no; s_fl_meta.batch = s_batch_epoch; s_fl_meta.par = (int)par;
-                s_fl_meta.sp = (!no_alpha && s_d3d.cur_tex_unnorm_mask == 0) ? dr->fp_uc : NULL;
-                s_fl_meta.alpha = dr->alpha_ctl; s_fl_meta.a2c = a2c; s_fl_meta.rwh = fcb_rwh;
-                s_fl_wr++;
-            }
-            if (m_slow && !no_alpha && s_d3d.cur_tex_unnorm_mask == 0 && fpr_on && fpm_on &&
-                m_slow->addr == dr->fp_addr && fpm_len(m_slow) && m_slow->sp && m_slow->sp == dr->fp_uc &&
-                m_slow->sep == s_fpsnap_ep && fpm_spar(m_slow) == par &&
-                !(dr->alpha_ctl & ~FPM_ALPHA_MASK) && chosen_slot < 32768u) {
-                fpm_set_fcb(m_slow, chosen_slot, s_frame_no, s_batch_epoch, dr->alpha_ctl, a2c, fcb_rwh);
-            }
-            if (s_frame_no / 600u != s_fl_rep) { s_fl_rep = s_frame_no / 600u;
-                fprintf(stderr, "[FPCB_STAGE] %llu re-used, %llu written (%.1f %% re-used)%c", (unsigned long long)s_fl_hit,
-                        (unsigned long long)s_fl_wr, 100.0 * s_fl_hit / (double)(s_fl_hit + s_fl_wr + 1), 10);
-                s_fl_hit = s_fl_wr = 0; }
-        }
+        vp_record_fpcb_slow(st, slot, dr, par, a2c, fcb_rwh, stage, fpr_on, fpm_on, rw_on, rw_rdy, rwt, no_alpha, s_snap, fpi_cached);
         fpcb_done:;
     }
 #ifdef PS3RECOMP_DLSS
@@ -20284,29 +20297,242 @@ static int dc_reuse_on(void)
     return v;
 }
 
+/* Wave 53D: cold debug/logging helper for d3d12_draw_indexed_one (keeps the hot entry tiny). */
+static int s_di_dbg = -1;
+static int s_di_log_count = 0;
+static long long s_di_dbg_n = 0;
+static __attribute__((noinline)) void draw_indexed_dbg_log(u32 primitive, u32 first, u32 count)
+{
+    if (s_di_dbg) {
+        if (((++s_di_dbg_n) % 20000) == 0)
+            printf("[backend] indexed callbacks=%lld (prim=%u count=%u)\n", s_di_dbg_n, primitive, count), fflush(stdout);
+    }
+    if (s_di_log_count < 8) {
+        printf("[D3D12] draw_indexed(prim=%u, first=%u, count=%u)\n", primitive, first, count);
+        s_di_log_count++;
+    }
+}
+
+/* Wave 53D: cold ICACHE promotion (first replay / epoch change). */
+static __attribute__((noinline)) void draw_indexed_icache_promote(DrwEnt* dw, u32 nout)
+{
+    const u32 bytes = nout * 4u;
+    if ((u64)s_ic_off + bytes <= IC_BYTES) {
+        DrwCold* dwc = &s_drw_cold[dw - s_drw];
+        memcpy(s_ic_map[s_ic_bank] + s_ic_off, dwc->ib, bytes);
+        dw->ic_off  = s_ic_off;
+        dw->ic_ep   = (u16)s_ic_epoch;
+        dwc->ic_ih   = dw->ih;
+        dwc->ic_data = dw->data;
+        dwc->ic_n    = dw->n;
+        s_ic_off += bytes;
+    }
+}
+
+/* Wave 53D: cold ph_cont (merged triangle stream) path. Returns 1 when the caller must return. */
+static __attribute__((noinline)) int draw_indexed_phcont(
+    const rsx_state* st, u32 first, u32 count, u32 nout, int cont_old,
+    D3D12DrawRecord* pq, DrwEnt* dw, u32 par, u32 vstride, int ic_avail,
+    int p_on, double _tv,
+    u32* out_ib_rec, u32* out_ib_n, u32* out_emitted, int* out_ib_mode)
+{
+    u32 span = 0;
+    const int pq_vc_tri = !cont_old && pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
+                          pq->fp_addr == st->shader_program && pq->begin_epoch == st->begin_epoch &&
+                          pq->vb_stride == vstride;
+    const u32 ic_st = IC_STAMP_CUR;
+    if (ic_avail && pq_vc_tri && pq->ib_stamp == ic_st &&
+        pq->ib_off + pq->index_count * 4u == dw->ic_off) {
+        drw_emit(dw, NULL, &span);
+        s_ic_hits++; s_ic_merges++;
+        if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
+        pq->vertex_count += span; pq->index_count += nout;
+        s_d3d.merge_first_end = first + count;
+        return 1;
+    }
+    if (pq_vc_tri && pq->ib_stamp == s_frame_no &&
+        pq->ib_off + pq->index_count * 4u == s_ib_off) {
+        u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
+        drw_emit(dw, ib, &span);
+        s_ic_misses++;
+        if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
+        pq->vertex_count += span; pq->index_count += nout;
+        s_ib_off += nout * 4u;
+        s_d3d.merge_first_end = first + count;
+        return 1;
+    }
+    const int cont_mid_tri = (pq->index_count % 3u) != 0u;
+    if (__builtin_expect(ic_avail && !cont_mid_tri, 1)) {
+        drw_emit(dw, NULL, &span);
+        s_ic_hits++;
+        *out_ib_mode = 2; *out_ib_rec = dw->ic_off; *out_ib_n = nout; *out_emitted = span;
+    } else {
+        u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
+        drw_emit(dw, ib, &span);
+        s_ic_misses++;
+        *out_ib_mode = 1; *out_ib_rec = s_ib_off; *out_ib_n = nout; *out_emitted = span;
+        s_ib_off += nout * 4u;
+    }
+    return 0;
+}
+
+/* Wave 53D: cold non-DRW-hit path (vc_lookup / vib_build / guest index read). */
+static __attribute__((noinline)) int draw_indexed_vc_slow(
+    const rsx_state* st, u32 primitive, u32 first, u32 count, u32 nout,
+    int is_tri, int ph_cont, int cont_old, int vc_avail,
+    D3D12DrawRecord* pq, DrwEnt* dw, u64 dw_id, u64 dw_ih,
+    u32 vstride, u32 par,
+    u32* out_rec, u32* out_rec_chunk,
+    u32* out_ib_rec, u32* out_ib_n, u32* out_emitted, int* out_ib_mode)
+{
+    /* Wave 41E: s_dc_reuse_active is only set in d3d12_draw_indexed when dc_reuse_on() is true. */
+    const int dc_hit = is_tri && s_dc_reuse_active &&
+                       first >= s_dc_reuse_first &&
+                       (u64)(first - s_dc_reuse_first) + count <= s_dc_reuse_count;
+    u32* L = dc_hit ? s_dc_buf + (first - s_dc_reuse_first) : vlist_get(nout + 1);
+    u32* G = (!is_tri) ? vlist_tmp_get(count) : NULL;
+    int vc_done = 0;
+    if (L && (is_tri || G)) {
+        if (is_tri) {
+            if (!dc_hit) read_guest_indices(st, first, count, L);
+            else { s_dc_reuse_chunks++; s_dc_reuse_indices += count; }
+        } else {
+            read_guest_indices(st, first, count, G);
+            u32 o = 0, tris = count - 2;
+            for (u32 t = 0; t < tris; t++) { L[o++] = G[primitive == RSX_PRIMITIVE_TRIANGLE_FAN ? 0 : t]; L[o++] = G[t + 1]; L[o++] = G[t + 2]; }
+        }
+        if (vc_avail) {
+            u32 span = 0;
+            const int p_on = perf_on();
+            const double _tv = __builtin_expect(p_on, 0) ? perf_now() : 0.0;
+            const int vc_merge = ph_cont && !cont_old && pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
+                    pq->fp_addr == st->shader_program && pq->begin_epoch == st->begin_epoch &&
+                    pq->vb_stride == vstride &&
+                    pq->ib_stamp == s_frame_no && pq->ib_off + pq->index_count * 4u == s_ib_off;
+            u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
+            const int vc_ok = !cont_old && vc_lookup(st, L, nout, ib, &span, vc_merge);
+            if (vc_ok && dw) drw_store(dw, dw_id, dw_ih, L, nout);
+            if (vc_ok) {
+                s_ic_misses++;
+                if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
+                if (vc_merge) {
+                    pq->vertex_count += span; pq->index_count += nout;
+                    s_ib_off += nout * 4u;
+                    s_d3d.merge_first_end = first + count;
+                    return 1;
+                }
+                *out_ib_mode = 1; *out_ib_rec = s_ib_off; *out_ib_n = nout; *out_emitted = span;
+                s_ib_off += nout * 4u;
+                *out_rec = 0; *out_rec_chunk = VC_CHUNK_ID;
+                vc_done = 1;
+            }
+        }
+        if (!vc_done) {
+            const int want_merge = ph_cont && pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
+                pq->fp_addr == st->shader_program && pq->begin_epoch == st->begin_epoch &&
+                pq->vb_chunk == *out_rec_chunk && pq->vb_stride == vstride &&
+                pq->vb_byte_offset + pq->vertex_count * vstride == *out_rec;
+            const int pv_idx = want_merge && pq->ib_stamp == s_frame_no &&
+                         pq->ib_off + pq->index_count * 4u == s_ib_off;
+            if (!want_merge || pv_idx) {
+                const int p_on = perf_on();
+                const double _tv = __builtin_expect(p_on, 0) ? perf_now() : 0.0;
+                VPSlot* out = (VPSlot*)(vp_cur_base() + s_d3d.vp_vb_offset);
+                u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
+                u32 uq = vib_build(st, L, nout, out, ib, pv_idx ? pq->vertex_count : 0);
+                if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
+                if (uq) {
+                    s_d3d.vp_vb_offset += uq * vstride;
+                    if (pv_idx) {
+                        pq->vertex_count += uq; pq->index_count += nout;
+                        s_ib_off += nout * 4u;
+                        s_d3d.merge_first_end = first + count;
+                        return 1;
+                    }
+                    *out_ib_mode = 1; *out_ib_rec = s_ib_off; *out_ib_n = nout; *out_emitted = uq;
+                    s_ib_off += nout * 4u;
+                }
+            }
+        }
+    }
+    return vc_done ? 2 : 0;
+}
+
+/* Wave 53D: cold upload fallback when VTX_INDEXED did not produce an ib_mode. */
+static __attribute__((noinline)) int draw_indexed_upload_fallback(
+    const rsx_state* st, u32 primitive, u32 first, u32 count, u32 nout_exp,
+    int is_tri, int ph_cont, D3D12DrawRecord* pq, u32 vstride,
+    u32* rec_io, u32* rec_chunk_io, u32* emitted_out)
+{
+    vp_reserve(nout_exp);
+    *rec_io = s_d3d.vp_vb_offset; *rec_chunk_io = s_vpc_cur;
+    u32 emitted;
+    if (primitive == RSX_PRIMITIVE_QUADS)             emitted = upload_quads_vp_indexed(st, first, count);
+    else if (is_tri)                                  emitted = upload_tris_vp_indexed(st, first, count);
+    else if (primitive == RSX_PRIMITIVE_TRIANGLE_STRIP) emitted = upload_strip_vp_indexed(st, first, count, 0);
+    else if (primitive == RSX_PRIMITIVE_TRIANGLE_FAN)   emitted = upload_strip_vp_indexed(st, first, count, 1);
+    else {
+        static int _skip = 0;
+        if ((_skip < 3 && _skip++ < 3))
+            printf("[D3D12] draw_indexed: skipping prim=%u (not wired)\n", primitive);
+        return 1;
+    }
+    *emitted_out = emitted;
+    if (emitted && ph_cont &&
+        pq->ib_stamp != s_frame_no &&
+        pq->ib_stamp != IC_STAMP_0 &&
+        pq->ib_stamp != IC_STAMP_1) {
+        u32 fpnow = st ? st->shader_program : 0;
+        if (pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
+            pq->fp_addr == fpnow &&
+            pq->begin_epoch == (st ? st->begin_epoch : 0) &&
+            pq->vb_chunk == *rec_chunk_io && pq->vb_stride == vstride &&
+            pq->vb_byte_offset + pq->vertex_count * vstride == *rec_io) {
+            pq->vertex_count += emitted;
+            s_d3d.merge_first_end = first + count;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count);
+
+/* Wave 53D: cold PHASE_FIX recursive re-read. */
+static __attribute__((noinline)) int draw_indexed_phase_fix(
+    void* ud, u32 primitive, u32 first, u32 count, int ib_mode, u32 rec_chunk)
+{
+    u32 c = phase_fix_prepare(first, ib_mode ? (rec_chunk == VC_CHUNK_ID ? "indexed/vcache" : "indexed/upload") : "indexed/expanded");
+    if (c) {
+        const int ra = s_drw_runact; s_drw_runact = 0;
+        const int vc = s_vf_run_cached; s_vf_run_cached = 0;
+        d3d12_draw_indexed_one(ud, primitive, first - c, count + c);
+        s_vf_run_cached = vc;
+        s_drw_runact = ra;
+        return 1;
+    }
+    return 0;
+}
+
 static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count)
 {
-    /* RSX_LIVE_FEED_DBG=1 + initial 8-draw log (combined check on hot path) */
-    { static int s_di_dbg = -1; static int log_count = 0;
-      if (__builtin_expect(s_di_dbg < 0, 0)) s_di_dbg = getenv("RSX_LIVE_FEED_DBG") ? 1 : 0;
-      if (__builtin_expect(s_di_dbg || log_count < 8, 0)) {
-          if (s_di_dbg) { static long long n = 0;
-              if (((++n) % 20000) == 0)
-                  printf("[backend] indexed callbacks=%lld (prim=%u count=%u)\n", n, primitive, count), fflush(stdout); }
-          if (log_count < 8) {
-              printf("[D3D12] draw_indexed(prim=%u, first=%u, count=%u)\n", primitive, first, count);
-              log_count++;
-          }
-      }
+    /* RSX_LIVE_FEED_DBG=1 + initial 8-draw log (single combined cold check on hot path) */
+    if (__builtin_expect(s_di_dbg != 0 || s_di_log_count < 8, 0)) {
+        if (s_di_dbg < 0) s_di_dbg = getenv("RSX_LIVE_FEED_DBG") ? 1 : 0;
+        if (s_di_dbg || s_di_log_count < 8) draw_indexed_dbg_log(primitive, first, count);
     }
     (void)ud;
     if (__builtin_expect(!s_d3d.pipeline_ready || count == 0 || count > s_vp_max_verts ||
                          !s_d3d.vp_vb_mapped || !s_d3d.vp_root_sig, 0)) return;
     const rsx_state* st = s_d3d.current_rsx_state;
     if (__builtin_expect(shadow_skip_draw(st) != 0, 0)) return;   /* v30e */
-    geom_dump(st, primitive, first, count);   /* v174 (F3) */
-    frame_split_check();   /* v103A: before anything reserves vertex space or a record */
-    st = s_d3d.current_rsx_state;
+    /* Wave 53D: collapse the cold GEOM dump + FRAME_SPLIT checks into one branch. */
+    if (__builtin_expect(g_geom_arm_req != 0 || s_geom_arm != 0 ||
+                         s_d3d.draw_count + 64u >= frame_split_cap(), 0)) {
+        geom_dump(st, primitive, first, count);   /* v174 (F3) */
+        frame_split_check();   /* v103A: before anything reserves vertex space or a record */
+        st = s_d3d.current_rsx_state;
+    }
     const u32 slot = s_d3d.draw_count;
     D3D12DrawRecord* const pq = (slot > 0) ? &s_d3d.draws[slot - 1] : NULL;
     const int is_tri = (primitive == RSX_PRIMITIVE_TRIANGLES);
@@ -20346,69 +20572,29 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
                 }
                 if (is_tri) { s_req_verts += count; s_req_draws++; }
 
-                int vc_done = 0;
                 if (__builtin_expect(vc_avail && dw_hit, 1)) {
                     u32 span = 0;
                     const int p_on = perf_on();
-                    const double _tv = __builtin_expect(p_on, 0) ? perf_now() : 0.0;
-                    if (__builtin_expect(s_drw_chk, 0)) {
-                        u32* Lc = vlist_get(nout + 1);
-                        if (Lc) drw_check(st, dw, first, count, Lc);
+                    double _tv = 0.0;
+                    /* Wave 53D: collapse the cold DRW_CHECK + PERF flags into one branch. */
+                    const u32 cold_mask = (u32)(s_drw_chk != 0) | ((u32)p_on << 1);
+                    if (__builtin_expect(cold_mask != 0, 0)) {
+                        if (p_on) _tv = perf_now();
+                        if (s_drw_chk) {
+                            u32* Lc = vlist_get(nout + 1);
+                            if (Lc) drw_check(st, dw, first, count, Lc);
+                        }
                     }
                     const int ic_ok = ic_ready() && ((nout % 3u) == 0u);
                     /* Wave 27b ICACHE: promote static whole-triangle draw to persistent GPU s_ic_res on first replay
                      * (skip nout%3!=0 mid-triangle stream chunks so DCOAL/ph_cont merges cleanly in s_ib_map without PHASE_FIX!). */
-                    if (__builtin_expect(ic_ok && (dw->ic_ep != (u16)s_ic_epoch || dw->ic_off == 0xFFFFFFFFu), 0)) {
-                        const u32 bytes = nout * 4u;
-                        if ((u64)s_ic_off + bytes <= IC_BYTES) {
-                            DrwCold* dwc = &s_drw_cold[dw - s_drw];
-                            memcpy(s_ic_map[s_ic_bank] + s_ic_off, dwc->ib, bytes);
-                            dw->ic_off  = s_ic_off;
-                            dw->ic_ep   = (u16)s_ic_epoch;
-                            dwc->ic_ih   = dw->ih;
-                            dwc->ic_data = dw->data;
-                            dwc->ic_n    = dw->n;
-                            s_ic_off += bytes;
-                        }
-                    }
+                    if (__builtin_expect(ic_ok && (dw->ic_ep != (u16)s_ic_epoch || dw->ic_off == 0xFFFFFFFFu), 0))
+                        draw_indexed_icache_promote(dw, nout);
                     const int ic_avail = (ic_ok && dw->ic_ep == (u16)s_ic_epoch && dw->ic_off != 0xFFFFFFFFu);
                     if (__builtin_expect(ph_cont, 0)) {
-                        const int pq_vc_tri = !cont_old && pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
-                                              pq->fp_addr == st->shader_program && pq->begin_epoch == st->begin_epoch &&
-                                              pq->vb_stride == vstride;
-                        const u32 ic_st = IC_STAMP_CUR;
-                        if (ic_avail && pq_vc_tri && pq->ib_stamp == ic_st &&
-                            pq->ib_off + pq->index_count * 4u == dw->ic_off) {
-                            drw_emit(dw, NULL, &span);
-                            s_ic_hits++; s_ic_merges++;
-                            if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
-                            pq->vertex_count += span; pq->index_count += nout;
-                            s_d3d.merge_first_end = first + count;
+                        if (draw_indexed_phcont(st, first, count, nout, cont_old, pq, dw, par, vstride, ic_avail,
+                                                p_on, _tv, &ib_rec, &ib_n, &emitted, &ib_mode))
                             return;
-                        }
-                        if (pq_vc_tri && pq->ib_stamp == s_frame_no &&
-                            pq->ib_off + pq->index_count * 4u == s_ib_off) {
-                            u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-                            drw_emit(dw, ib, &span);
-                            s_ic_misses++;
-                            if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
-                            pq->vertex_count += span; pq->index_count += nout;
-                            s_ib_off += nout * 4u;
-                            s_d3d.merge_first_end = first + count;
-                            return;
-                        }
-                        const int cont_mid_tri = (pq->index_count % 3u) != 0u;
-                        if (__builtin_expect(ic_avail && !cont_mid_tri, 1)) {
-                            drw_emit(dw, NULL, &span);
-                            s_ic_hits++;
-                            ib_mode = 2; ib_rec = dw->ic_off; ib_n = nout; emitted = span;
-                        } else {
-                            u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-                            drw_emit(dw, ib, &span);
-                            s_ic_misses++;
-                            ib_mode = 1; ib_rec = s_ib_off; ib_n = nout; emitted = span;
-                            s_ib_off += nout * 4u;
-                        }
                     } else if (__builtin_expect(ic_avail, 1)) {
                         drw_emit(dw, NULL, &span);
                         s_ic_hits++;
@@ -20422,120 +20608,23 @@ static void d3d12_draw_indexed_one(void* ud, u32 primitive, u32 first, u32 count
                     }
                     if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
                     rec = 0; rec_chunk = VC_CHUNK_ID;
-                    vc_done = 1;
                 } else {
-                    /* Wave 41E: s_dc_reuse_active is only set in d3d12_draw_indexed when dc_reuse_on() is true. */
-                    const int dc_hit = is_tri && s_dc_reuse_active &&
-                                       first >= s_dc_reuse_first &&
-                                       (u64)(first - s_dc_reuse_first) + count <= s_dc_reuse_count;
-                    u32* L = dc_hit ? s_dc_buf + (first - s_dc_reuse_first) : vlist_get(nout + 1);
-                    u32* G = (!is_tri) ? vlist_tmp_get(count) : NULL;
-                    if (L && (is_tri || G)) {
-                        if (is_tri) {
-                            if (!dc_hit) read_guest_indices(st, first, count, L);
-                            else { s_dc_reuse_chunks++; s_dc_reuse_indices += count; }
-                        } else {
-                            read_guest_indices(st, first, count, G);
-                            u32 o = 0, tris = count - 2;
-                            for (u32 t = 0; t < tris; t++) { L[o++] = G[primitive == RSX_PRIMITIVE_TRIANGLE_FAN ? 0 : t]; L[o++] = G[t + 1]; L[o++] = G[t + 2]; }
-                        }
-                        if (vc_avail) {
-                            u32 span = 0;
-                            const int p_on = perf_on();
-                            const double _tv = __builtin_expect(p_on, 0) ? perf_now() : 0.0;
-                            const int vc_merge = ph_cont && !cont_old && pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
-                                    pq->fp_addr == st->shader_program && pq->begin_epoch == st->begin_epoch &&
-                                    pq->vb_stride == vstride &&
-                                    pq->ib_stamp == s_frame_no && pq->ib_off + pq->index_count * 4u == s_ib_off;
-                            u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-                            const int vc_ok = !cont_old && vc_lookup(st, L, nout, ib, &span, vc_merge);
-                            if (vc_ok && dw) drw_store(dw, dw_id, dw_ih, L, nout);
-                            if (vc_ok) {
-                                s_ic_misses++;
-                                if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
-                                if (vc_merge) {
-                                    pq->vertex_count += span; pq->index_count += nout;
-                                    s_ib_off += nout * 4u;
-                                    s_d3d.merge_first_end = first + count;
-                                    return;
-                                }
-                                ib_mode = 1; ib_rec = s_ib_off; ib_n = nout; emitted = span;
-                                s_ib_off += nout * 4u;
-                                rec = 0; rec_chunk = VC_CHUNK_ID;
-                                vc_done = 1;
-                            }
-                        }
-                        if (!vc_done) {
-                            const int want_merge = ph_cont && pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
-                                pq->fp_addr == st->shader_program && pq->begin_epoch == st->begin_epoch &&
-                                pq->vb_chunk == rec_chunk && pq->vb_stride == vstride &&
-                                pq->vb_byte_offset + pq->vertex_count * vstride == rec;
-                            const int pv_idx = want_merge && pq->ib_stamp == s_frame_no &&
-                                         pq->ib_off + pq->index_count * 4u == s_ib_off;
-                            if (!want_merge || pv_idx) {
-                                const int p_on = perf_on();
-                                const double _tv = __builtin_expect(p_on, 0) ? perf_now() : 0.0;
-                                VPSlot* out = (VPSlot*)(vp_cur_base() + s_d3d.vp_vb_offset);
-                                u32* ib = (u32*)(s_ib_map[par] + s_ib_off);
-                                u32 uq = vib_build(st, L, nout, out, ib, pv_idx ? pq->vertex_count : 0);
-                                if (__builtin_expect(p_on, 0)) { s_perf_vtx += perf_now() - _tv; s_perf_nverts += nout; }
-                                if (uq) {
-                                    s_d3d.vp_vb_offset += uq * vstride;
-                                    if (pv_idx) {
-                                        pq->vertex_count += uq; pq->index_count += nout;
-                                        s_ib_off += nout * 4u;
-                                        s_d3d.merge_first_end = first + count;
-                                        return;
-                                    }
-                                    ib_mode = 1; ib_rec = s_ib_off; ib_n = nout; emitted = uq;
-                                    s_ib_off += nout * 4u;
-                                }
-                            }
-                        }
-                    }
+                    const int sr = draw_indexed_vc_slow(st, primitive, first, count, nout, is_tri, ph_cont, cont_old,
+                                                        vc_avail, pq, dw, dw_id, dw_ih, vstride, par,
+                                                        &rec, &rec_chunk, &ib_rec, &ib_n, &emitted, &ib_mode);
+                    if (__builtin_expect(sr == 1, 0)) return;
                 }
             }
         }
     }
     if (__builtin_expect(!ib_mode, 0)) {
-        vp_reserve(nout_exp);
-        rec = s_d3d.vp_vb_offset; rec_chunk = s_vpc_cur;
-        if (primitive == RSX_PRIMITIVE_QUADS)             emitted = upload_quads_vp_indexed(st, first, count);
-        else if (is_tri)                                  emitted = upload_tris_vp_indexed(st, first, count);
-        else if (primitive == RSX_PRIMITIVE_TRIANGLE_STRIP) emitted = upload_strip_vp_indexed(st, first, count, 0);
-        else if (primitive == RSX_PRIMITIVE_TRIANGLE_FAN)   emitted = upload_strip_vp_indexed(st, first, count, 1);
-        else {
-            static int _skip = 0;
-            if ((_skip < 3 && _skip++ < 3))
-                printf("[D3D12] draw_indexed: skipping prim=%u (not wired)\n", primitive);
+        if (draw_indexed_upload_fallback(st, primitive, first, count, nout_exp, is_tri, ph_cont, pq, vstride,
+                                         &rec, &rec_chunk, &emitted))
             return;
-        }
-        if (emitted && ph_cont &&
-            pq->ib_stamp != s_frame_no &&
-            pq->ib_stamp != IC_STAMP_0 &&
-            pq->ib_stamp != IC_STAMP_1) {
-            u32 fpnow = st ? st->shader_program : 0;
-            if (pq->is_vp && pq->topology == RSX_TOPOLOGY_TRIANGLES &&
-                pq->fp_addr == fpnow &&
-                pq->begin_epoch == (st ? st->begin_epoch : 0) &&
-                pq->vb_chunk == rec_chunk && pq->vb_stride == vstride &&
-                pq->vb_byte_offset + pq->vertex_count * vstride == rec) {
-                pq->vertex_count += emitted;
-                s_d3d.merge_first_end = first + count;
-                return;
-            }
-        }
     }
     if (__builtin_expect(emitted && ph_cont && slot < s_max_draws, 0)) {   /* v172 PHASE_FIX */
-        u32 c = phase_fix_prepare(first, ib_mode ? (rec_chunk == VC_CHUNK_ID ? "indexed/vcache" : "indexed/upload") : "indexed/expanded");
-        if (c) {   /* v223: the re-read starts before the DCOAL run -> its bytes are not covered by the run hash */
-            const int ra = s_drw_runact; s_drw_runact = 0;
-            const int vc = s_vf_run_cached; s_vf_run_cached = 0;
-            d3d12_draw_indexed_one(ud, primitive, first - c, count + c);
-            s_vf_run_cached = vc;
-            s_drw_runact = ra;
+        if (draw_indexed_phase_fix(ud, primitive, first, count, ib_mode, rec_chunk))
             return;
-        }
     }
     if (__builtin_expect(emitted && slot < s_max_draws, 1)) {
         D3D12DrawRecord* dr = &s_d3d.draws[slot];

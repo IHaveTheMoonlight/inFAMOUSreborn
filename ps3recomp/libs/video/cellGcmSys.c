@@ -61,6 +61,11 @@ static inline void gcm_msvc_store_rel_u32(volatile u32* p, u32 v) { _WriteBarrie
 #define GCM_FENCE_ACQ()                _ReadWriteBarrier()
 #define GCM_FENCE_REL()                _ReadWriteBarrier()
 #endif
+#if defined(GCM_TC_SSE41_X86)
+#define GCM_PREFETCH_T0(ptr) _mm_prefetch((const char*)(ptr), _MM_HINT_T0)
+#else
+#define GCM_PREFETCH_T0(ptr) GCM_PREFETCH_R(ptr)
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -2646,6 +2651,12 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
             const u32 get_off = getoff - base_io;
             budget--;
             const u8* const pword = cur_page_ptr + get_off;
+            /* Wave 53D: prefetch upcoming GCM command words within the current valid FIFO span. */
+            {
+                const u32 pf_rem = seg_end - getoff;
+                if (__builtin_expect(pf_rem > 16u, 1)) GCM_PREFETCH_T0(pword + 16);
+                if (__builtin_expect(pf_rem > 64u, 1)) GCM_PREFETCH_T0(pword + 64);
+            }
             const u32 w = gcm_be32_w(pword);
             const u32 count = (w >> 18) & 0x7FFu;
             const u32 hdr_tag = w & 0xE003E003u;
@@ -2675,7 +2686,7 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                             break;
                         }
                     }
-                    if (count == 1u) {
+                    if (__builtin_expect(count == 1u, 1)) {
                         const u32 d = gcm_be32_w(args);
                         if (method == NV4097_SET_BEGIN_END) {
                             if (d == 0u) {
@@ -2742,19 +2753,19 @@ static GCM_NOINLINE GCM_WALK_TARGET void gcm_fifo_walk_fast(
                             if (st->alpha_test_enable != v) { st->alpha_test_enable = v; st->alpha_dirty = 1; }
                             getoff = next_off; goto next_pkt4;
                         }
-                        if (method == 0x0050u) {
+                        if (__builtin_expect(method == 0x0050u, 0)) {
                             if (g_rsx_vtx_sync) g_rsx_vtx_sync();
                             g_rsx_last_reference = d;
                             gcm_ref_push_at(d, getoff);
                             getoff = next_off; goto next_pkt4;
                         }
-                        if ((method - NV4097_SET_TEXTURE_OFFSET) >= RSX_MAX_TEXTURES * 0x20u) {
+                        if (__builtin_expect((method - NV4097_SET_TEXTURE_OFFSET) >= RSX_MAX_TEXTURES * 0x20u, 0)) {
                             const int sr = gcm_fifo_handle_state1_cold(st, method, d, getoff);
                             if (__builtin_expect(sr == 2, 0)) goto stop_sema;
                             if (__builtin_expect(sr == 0, 1)) { getoff = next_off; goto next_pkt4; }
                             goto mblk_unhandled;
                         }
-                    } else if (method == NV4097_SET_INDEX_ARRAY_ADDRESS && count == 2u) {
+                    } else if (__builtin_expect(method == NV4097_SET_INDEX_ARRAY_ADDRESS && count == 2u, 1)) {
                         st->index_array_offset = gcm_be32_w(args);
                         st->index_array_dma = gcm_be32_w(args + 4u);
                         getoff = next_off; goto next_pkt_n;
@@ -3074,7 +3085,7 @@ next_pkt4:
                 }
             }
             const u32 type = w >> 29;
-            if (type == 1u) {                       /* JUMP */
+            if (__builtin_expect(type == 1u, 0)) {  /* JUMP */
                 const u32 tgt = w & 0x1FFFFFFCu, tgt_page = tgt >> 20, tgt_off = tgt & 0xFFFFFu;
                 if (__builtin_expect(tgt == getoff, 0)) {
                     if (put != getoff) {
@@ -3103,7 +3114,7 @@ next_pkt4:
                 seg_end = ((put >> 20) == cur_io_page && put > getoff) ? put : (base_io + 0x100000u);
                 continue;
             }
-            if ((w & 3u) == 2u) {                   /* CALL */
+            if (__builtin_expect((w & 3u) == 2u, 0)) {  /* CALL */
                 const u32 tgt = w & 0x1FFFFFFCu, tgt_page = tgt >> 20, tgt_off = tgt & 0xFFFFFu;
                 if (tgt_page != cur_io_page) {
                     const u16 ep = s_ea_address_table[tgt_page];
@@ -3124,7 +3135,7 @@ next_pkt4:
                 seg_end = ((put >> 20) == cur_io_page && put > getoff) ? put : (base_io + 0x100000u);
                 continue;
             }
-            if (w == 0x00020000u) {                 /* RET */
+            if (__builtin_expect(w == 0x00020000u, 0)) {  /* RET */
                 getoff = s_fifo_calloff;
                 s_fifo_calloff = 0u;
                 const u32 ret_page = getoff >> 20, ret_off = getoff & 0xFFFFFu;
@@ -3143,7 +3154,7 @@ next_pkt4:
                 seg_end = ((put >> 20) == cur_io_page && put > getoff) ? put : (base_io + 0x100000u);
                 continue;
             }
-            if (type == 0u || type == 2u) {
+            if (__builtin_expect(type == 0u || type == 2u, 0)) {
                 const u32 subch = (w >> 13) & 7u, method = w & 0x1FFCu;
                 if (count) {
                     if (subch == 0u && (method - 0x64u) <= 8u) {

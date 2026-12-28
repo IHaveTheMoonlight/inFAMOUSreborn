@@ -3726,8 +3726,11 @@ static void spurs_gpool_ensure_init(void)
         if (e && *e) {
             nw = atoi(e);
         } else {
+            /* Wave 58: reserve 4 logical threads for Main PPU + RSX FIFO + Render + Audio w3
+             * so gpool workers don't oversubscribe 6C/12T (4 workers) or 8C/16T (6 workers),
+             * while 10C/20T+ CPUs still scale to 8 workers. Explicit SPURS_SHARED_POOL_N overrides. */
             int ncpu = v242a_ncpu_cached();
-            nw = ncpu / 2;
+            nw = (ncpu - 4) / 2;
             if (nw < 4) nw = 4;
             if (nw > 8) nw = 8;
         }

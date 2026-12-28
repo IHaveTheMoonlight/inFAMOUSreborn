@@ -2494,12 +2494,15 @@ static int v242a_lean_bit(int bit)
         fprintf(stderr, "[LEAN] v242A lean components 0x%02X, lite components 0x%02X (V241A_LEAN_BITS / V242A_LITE_BITS)\n", lb, li);
     }
     if (v241a_lean()) {
-        /* v242A V242A_AUDKEEP (default 1 = on for >= V242A_AUDKEEP_CPUS (14) CPUs; 0 = off; _PHASE A/B): with lean on a
-         * 14-16 CPU machine the audio kernel keeps its old spin (no lean audio nap): b947 16 CPUs lean raised late
-         * audio holes 9.9 -> 15.9 per report, b950 the nap alone doubled them on 28 CPUs; at 12 CPUs lean lowered them. */
+        /* v242A V242A_AUDKEEP (Wave 60: default 0 = audio kernel naps; 1 = keep the old spin; _PHASE A/B): the audio
+         * kernel's 50 us PAUSE spin burns ~0.8 of a logical CPU.  On a 16T Zen 2 with the game's ~14 busy threads the
+         * freed core goes straight to the SPURS workers / main thread: 3 interleaved A/B pairs on the 16T bench
+         * (V242A_AUDKEEP=0 vs default) gave +11..+23% steady-state FPS, 1% low 51-64 -> 75-77 fps, taskwait 3.2 -> 2.2 ms,
+         * with 0 late audio holes during gameplay (only startup/loading holes).  On >= 28 CPUs the spin is free, so
+         * V242A_AUDKEEP=1 restores the old behaviour.  V242A_AUDKEEP_CPUS still gates the spin default by CPU count. */
         if (bit == 0x02 && (s_lb & 0x02)) {
             static int s_ak = -1; if (s_ak < 0) { const char* e = getenv("V242A_AUDKEEP_CPUS"); s_ak = (e && *e) ? atoi(e) : 14; }
-            if (v242a_ncpu_cached() >= s_ak && v242a_feat(&s_v242a_audkeep, 1)) return 0;
+            if (v242a_ncpu_cached() >= s_ak && v242a_feat(&s_v242a_audkeep, 0)) return 0;
         }
         return (s_lb & bit) != 0;
     }

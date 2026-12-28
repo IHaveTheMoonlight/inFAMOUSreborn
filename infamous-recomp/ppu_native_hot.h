@@ -1618,34 +1618,6 @@ static inline void pnh_raw16_stvx(uint8_t* vmb, uint32_t ea, pnh_raw16 v) {
     pnh_stvx16(vmb, ea, &t);
 }
 
-/* Wave 59: func_002208A0 is a 26-line wrapper that saves r30/lr on the guest stack and calls
- * func_002CFFE0 with r3 = *(*(r2-0x7C8C)-0x7F9C), r4 = r3+0xB8.  Inline it here (and replace
- * the func_002208E0 + DRAIN_TRAMPOLINE indirection with a direct call) so the hot loop does
- * not pay the lifted wrapper's prologue/epilogue and trampoline dispatch on every node. */
-static inline void pnh_002208A0_inline(ppu_context* ctx) {
-    uint8_t* const vmb = vm_base;
-    uint64_t r1 = ctx->gpr[1];
-    const uint64_t r30 = ctx->gpr[30];
-    const uint64_t lr = ctx->lr;
-    pnh_st64(vmb, (uint32_t)(r1 - 0x80), r1);
-    r1 -= 0x80;
-    pnh_st64(vmb, (uint32_t)(r1 + 0x70), r30);
-    const uint64_t toc = pnh_ld32(vmb, (uint32_t)(ctx->gpr[2] - 0x7C8C));
-    ctx->gpr[4] = (uint64_t)(uint32_t)(ctx->gpr[3] + 0xB8);
-    pnh_st64(vmb, (uint32_t)(r1 + 0x90), lr);
-    ctx->gpr[3] = pnh_ld32(vmb, (uint32_t)(toc - 0x7F9C));
-    ctx->lr = 0x002208C4;
-    ctx->gpr[1] = r1;
-    func_002CFFE0(ctx);
-    r1 = ctx->gpr[1];
-    const uint64_t r0 = pnh_ld64(vmb, (uint32_t)(r1 + 0x90));
-    ctx->lr = r0;
-    r1 += 0x80;
-    ctx->gpr[0] = r0;
-    ctx->gpr[1] = r1;
-    ctx->gpr[30] = r30;
-}
-
 static PNH_NOINLINE int pnh_00221F90_body(ppu_context* ctx) {
     uint8_t* const vmb = vm_base;
     uint64_t r0 = 0;
@@ -1778,7 +1750,7 @@ loc_00222098:
     ctx->gpr[30] = r30;
     ctx->gpr[31] = r31;
     ctx->cr = cr;
-    pnh_002208A0_inline(ctx);
+    func_002208A0(ctx);
     r1 = ctx->gpr[1];
     cr = ctx->cr;
     r9 = pnh_ld32(vmb, (uint32_t)(r31 + 0x88));
@@ -2238,7 +2210,8 @@ loc_00222304:
     pnh_raw16_st(ctx->vr[29].b, v29);
     pnh_raw16_st(ctx->vr[30].b, v30);
     pnh_raw16_st(ctx->vr[31].b, v31);
-    pnh_002208A0_inline(ctx);
+    func_002208E0(ctx);
+    DRAIN_TRAMPOLINE(ctx);
     r1 = ctx->gpr[1];
     r2 = ctx->gpr[2];
     r11 = ctx->gpr[11];

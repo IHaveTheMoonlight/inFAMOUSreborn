@@ -659,9 +659,110 @@ pub fn ensure_parent(p: str) needs { std.sys.Fs } fails { InstallError } {
     }
 }
 
+priv fn is_win_locked_ext(p: str) -> bool {
+    ps3_core.is_windows() && (ends_with_ci(p, ".exe") || ends_with_ci(p, ".dll"))
+}
+
+priv fn old_backup_path(p: str, idx: u32) -> str {
+    if idx == 0u32 {
+        "$p.old"
+    } else {
+        "$p.old.$idx"
+    }
+}
+
+priv fn try_remove_old_siblings(p: str) needs { std.sys.Fs } {
+    for i in 0u32..6u32 {
+        let cand = old_backup_path(p, i)
+        if is_file(cand) {
+            remove_file_quiet(cand)
+        }
+    }
+}
+
+priv fn move_aside_existing(p: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_file(p) {
+        return .None
+    }
+    for i in 0u32..6u32 {
+        let cand = old_backup_path(p, i)
+        if is_file(cand) {
+            remove_file_quiet(cand)
+        }
+        let ok = try {
+            std.sys.Fs.rename(p, cand)?
+            true
+        } catch {
+            _ => false,
+        }
+        if ok {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn file_bytes_equal(p: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(sz) = file_size(p) else { return false }
+    if sz != data.len() {
+        return false
+    }
+    let existing = std.sys.Fs.read(p) catch { _ => return false }
+    bytes_eq(existing.view_of(), data)
+}
+
+priv fn is_replace_retry_err(e: std.sys.IoError, p: str) -> bool {
+    match e.kind {
+        .Denied => true,
+        .Exists => true,
+        .Other { code: _ } => is_win_locked_ext(p),
+        _ => false,
+    }
+}
+
 pub fn write_file(p: str, data: [u8]) needs { std.sys.Fs } fails { InstallError } {
     ensure_parent(p)?
-    std.sys.Fs.write_atomic(p, data) catch { e => fail err("writing $p: ${io_err_msg(e)}") }
+    let win_bin = is_win_locked_ext(p)
+    if win_bin && is_file(p) {
+        try_remove_old_siblings(p)
+        if file_bytes_equal(p, data) {
+            return
+        }
+    }
+    let first_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_atomic(p, data)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let .Some(e1) = first_err else { return }
+    if is_file(p) && is_replace_retry_err(e1, p) {
+        if ps3_core.is_windows() {
+            if move_aside_existing(p) is .Some(old_p) {
+                let retry_err: Option<std.sys.IoError> = try {
+                    std.sys.Fs.write_atomic(p, data)?
+                    .None
+                } catch {
+                    e2 => .Some(e2),
+                }
+                let .Some(e2) = retry_err else { return }
+                let _ = try std.sys.Fs.rename(old_p, p)
+                fail err("writing $p: ${io_err_msg(e2)}")
+            }
+        } else {
+            remove_file_quiet(p)
+            std.sys.Fs.write_atomic(p, data) catch {
+                e2 => fail err("writing $p: ${io_err_msg(e2)}")
+            }
+            return
+        }
+    }
+    let hint = if win_bin && (e1.kind is .Denied) {
+        " (close any running inFamous, Setup, or infamous-installer process or check folder permissions)"
+    } else {
+        ""
+    }
+    fail err("writing $p: ${io_err_msg(e1)}$hint")
 }
 
 pub fn write_text(p: str, text: str) needs { std.sys.Fs } fails { InstallError } {
@@ -672,9 +773,44 @@ pub fn write_text(p: str, text: str) needs { std.sys.Fs } fails { InstallError }
 
 pub fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { InstallError } {
     ensure_parent(dst)?
-    let _ = std.sys.Fs.copy_file(src, dst) catch {
-        e => fail err("copying $src -> $dst: ${io_err_msg(e)}")
+    let win_bin = is_win_locked_ext(dst)
+    if win_bin && is_file(dst) {
+        try_remove_old_siblings(dst)
     }
+    let first_err: Option<std.sys.IoError> = try {
+        let _ = std.sys.Fs.copy_file(src, dst)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let .Some(e1) = first_err else { return }
+    if is_file(dst) && is_replace_retry_err(e1, dst) {
+        if ps3_core.is_windows() {
+            if move_aside_existing(dst) is .Some(old_p) {
+                let retry_err: Option<std.sys.IoError> = try {
+                    let _ = std.sys.Fs.copy_file(src, dst)?
+                    .None
+                } catch {
+                    e2 => .Some(e2),
+                }
+                let .Some(e2) = retry_err else { return }
+                let _ = try std.sys.Fs.rename(old_p, dst)
+                fail err("copying $src -> $dst: ${io_err_msg(e2)}")
+            }
+        } else {
+            remove_file_quiet(dst)
+            let _ = std.sys.Fs.copy_file(src, dst) catch {
+                e2 => fail err("copying $src -> $dst: ${io_err_msg(e2)}")
+            }
+            return
+        }
+    }
+    let hint = if win_bin && (e1.kind is .Denied) {
+        " (close any running inFamous, Setup, or infamous-installer process or check folder permissions)"
+    } else {
+        ""
+    }
+    fail err("copying $src -> $dst: ${io_err_msg(e1)}$hint")
 }
 
 pub fn remove_file_quiet(p: str) needs { std.sys.Fs } {

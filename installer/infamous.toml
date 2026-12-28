@@ -306,7 +306,7 @@ exclude = [
   "infamous-recomp/settings.ini", "infamous-recomp/memcmd*", "infamous-recomp/good", "**/*.out",
   "installer/launcher-preview.png",
   # Pure-Blood source/cache & Linux host binaries / local user configs (prebuilt binaries are packed directly)
-  "blood/", ".blood/", "workspace.blood",
+  "blood/", ".blood/", "workspace.blood", ".git", "bin-linux/",
   "infamous-blood", "infamous-installer", "libps3_blood_bridge.so",
   "settings.ini", "blood_modules.ini",
 ]

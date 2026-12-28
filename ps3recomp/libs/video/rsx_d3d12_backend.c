@@ -257,7 +257,35 @@ static int vp_hlsl_to_bindless(const char* src, char* dst, size_t dst_cap)
     return 1;
 }
 
+/* Wave 49C/50: 4 KiB open-addressing negative cache of FP ucode_hashes that declined bindless ps_5_1. */
+static u32 s_bt_bad[1024];
+static u32 s_bt_bad_n = 0;
+static inline int bt_bad_has(u32 h)
+{
+    if (__builtin_expect(s_bt_bad_n == 0u, 1)) return 0;
+    const u32 k = h ? h : 1u;
+    const u32 base = (k * 2654435761u) >> 22;
+    for (u32 pr = 0; pr < 16u; pr++) {
+        const u32 v = s_bt_bad[(base + pr) & 1023u];
+        if (!v) return 0;
+        if (v == k) return 1;
+    }
+    return 0;
+}
+static void bt_bad_add(u32 h)
+{
+    if (s_bt_bad_n >= 512u) return;
+    const u32 k = h ? h : 1u;
+    const u32 base = (k * 2654435761u) >> 22;
+    for (u32 pr = 0; pr < 16u; pr++) {
+        u32* slot = &s_bt_bad[(base + pr) & 1023u];
+        if (!*slot) { *slot = k; s_bt_bad_n++; return; }
+        if (*slot == k) return;
+    }
+}
+
 /* Wave 49C: Rewrite a buffered plain-2D FP HLSL shader for SM 5.1 bindless VPTEX + FPCB.
+ * Inserts _dmeta BEFORE SV_IsFrontFace (HLSL error X4576 forbids non-SV inputs after SV inputs).
  * Returns 0 cleanly on any unsupported pattern so the caller falls back to ps_5_0 + t0..t15. */
 static int fp_hlsl_to_bindless(const char* src, char* dst, size_t dst_cap)
 {
@@ -283,9 +311,9 @@ static int fp_hlsl_to_bindless(const char* src, char* dst, size_t dst_cap)
     } while (0)
 #define BT_LIT(lit) BT_APP((lit), sizeof(lit) - 1u)
 
-    BT_APP(src, (size_t)(p_in_end - src));
-    BT_LIT("    nointerpolation uint _dmeta : TEXCOORD15;\n");
-    BT_APP(p_in_end, (size_t)(p_tx - p_in_end));
+    BT_APP(src, (size_t)(p_face - src));
+    BT_LIT("    nointerpolation uint _dmeta : TEXCOORD15;\n    ");
+    BT_APP(p_face, (size_t)(p_tx - p_face));
     BT_LIT(
         "Texture2D g_vptex[4096] : register(t0, space1);\n"
         "StructuredBuffer<uint> g_draw_meta : register(t21);\n"
@@ -6054,13 +6082,20 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
         if (rp) memcpy(rp, "return float4(1,0,1,1)", 23);
     }
     ID3DBlob* pb = NULL; ID3DBlob* e = NULL;
-    const int bt_want = (s_bt_on && fp_buffered && (exp32 & 0x40000000) != 0);
+    const int bt_req = (s_bt_on && (exp32 & 0x40000000) != 0);
+    if (bt_req && (!fp_buffered || bt_bad_has(uhash))) {
+        bt_bad_add(uhash);
+        return NULL;
+    }
+    const int bt_want = bt_req;
     static char bt_hlsl[64 * 1024];
     const char* ps_src = hlsl;
     const char* ps_tgt = "ps_5_0";
     if (bt_want) {
-        if (!fp_hlsl_to_bindless(hlsl, bt_hlsl, sizeof bt_hlsl))
+        if (!fp_hlsl_to_bindless(hlsl, bt_hlsl, sizeof bt_hlsl)) {
+            bt_bad_add(uhash);
             return NULL;
+        }
         ps_src = bt_hlsl;
         ps_tgt = "ps_5_1";
     }
@@ -6080,6 +6115,7 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
             printf("[FP] PS compile FAIL (fp=0x%08X): %s\n", fp_addr,
                    e ? (const char*)e->lpVtbl->GetBufferPointer(e) : "?");
         if (e) e->lpVtbl->Release(e);
+        if (bt_want) bt_bad_add(uhash);
         return NULL;
     }
     if (e) e->lpVtbl->Release(e);
@@ -6291,6 +6327,7 @@ static ID3D12PipelineState* vp_get_fp_pso_impl(int vs_idx, u32 fp_addr, u32 blen
         }
         if (FAILED(hr)) pso = NULL;
     }
+    if (bt_want && !pso) bt_bad_add(uhash);
     pb->lpVtbl->Release(pb);
     if (pso) { static int _ok=0; if ((_ok < 32 && _ok++ < 32)) printf("[FP] guest FP pipeline ready (fp=0x%08X)\n", fp_addr); }
 
@@ -13675,7 +13712,8 @@ static void render_frame_exec(void)
         u32* _bt_dst = (s_bt_on && s_bt_meta_map[fi]) ? (s_bt_meta_map[fi] + _d * BT_META_WORDS) : NULL;
         if (_bt_dst) _bt_dst[0] = dr->vcb_slot;
         if (__builtin_expect(_bt_dst && _pre_pack && dr->fp_meta_valid && dr->fp_addr &&
-                             !_rtt_viewrt && _cube_mask == 0u, 1)) {
+                             !_rtt_viewrt && _cube_mask == 0u &&
+                             !bt_bad_has(dr->fp_code_hash ^ 0xB0FFE7EDu), 1)) {
             u32 _bm = dr->fp_tex_mask & 0xFFFFu;
             u16 _tslots[RSX_D3D_TEX_UNITS];
             for (int _ti = 0; _ti < RSX_D3D_TEX_UNITS; _ti++) _tslots[_ti] = (u16)BT_NULL_TEX_SLOT;

@@ -12706,7 +12706,7 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
             cost += 2u;
         }
         if (want != prev_want || wz != prev_zs || ((fl & RMTF_MRT) != 0) != prev_has_mrt) {
-            cost += 6u;
+            cost += 24u;
             prev_want = want; prev_zs = wz; prev_has_mrt = (fl & RMTF_MRT) != 0;
         }
         r->zs_slot = (s16)wz;
@@ -12811,9 +12811,9 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
         r->ib_kind = (s8)ib_kind;
         r->pad = 0;
         {
-            if (pso_use != p1_pso) cost += 3u;
-            if (srv_s != p1_srv) cost += 3u;
-            if (dr->fcb_slot != p1_fcb) cost += 2u;
+            if (pso_use != p1_pso) cost += 12u;
+            if (srv_s != p1_srv) cost += 12u;
+            if (dr->fcb_slot != p1_fcb) cost += 6u;
             const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
                 !(fl & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
                         RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
@@ -12824,6 +12824,8 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
                 dr->sref == p1_sref && ib_kind == p1_ib_kind &&
                 vp_xywh == p1_vp_xywh && zmm == p1_zmm && bc_fl == p1_bc_fl) {
                 fl |= RMTF_BATCH_CONT;
+            } else {
+                cost += 8u;
             }
             p1_bc_ok = bc_elig;
             p1_want_bc = want; p1_zs_bc = wz;
@@ -13711,12 +13713,13 @@ static void render_frame_exec(void)
         static u64 _bt_st_sh = 0, _bt_st_rt = 0, _bt_st_zs = 0, _bt_st_scr = 0, _bt_st_sub = 0;
         static u64 _bt_st_rem = 0, _bt_st_up = 0, _bt_st_pso = 0, _bt_st_rep = 0;
         const u32 _cube_mask = dr_cube_mask(dr);
+        const u32 _cube_active = _cube_mask & (dr->fp_tex_mask & 0xFFFFu);
         int _bt_ok = 0;
         u32* _bt_dst = (s_bt_on && s_bt_meta_map[fi]) ? (s_bt_meta_map[fi] + _d * BT_META_WORDS) : NULL;
         if (_bt_dst) _bt_dst[0] = dr->vcb_slot;
         if (_bt_dst && _pre_pack && dr->fp_addr && !_rtt_viewrt) {
             if (!dr->fp_meta_valid) _bt_st_meta++;
-            else if (_cube_mask != 0u) _bt_st_cube++;
+            else if (_cube_active != 0u) _bt_st_cube++;
             else if (bt_bad_has(dr->fp_code_hash ^ 0xB0FFE7EDu)) _bt_st_bad++;
             else {
             u32 _bm = dr->fp_tex_mask & 0xFFFFu;
@@ -14219,7 +14222,7 @@ bt_skip_srv:
                 u32 cost = _pre_mdi_on ? 1u : 2u;
                 if (__builtin_expect((dr->rt_mrt[0] | dr->rt_mrt[1] | dr->rt_mrt[2]) != 0u, 0)) { fl |= RMTF_MRT; cost += 2u; }
                 if (want != _pp_want || wz != _pp_zs || ((fl & RMTF_MRT) != 0) != _pp_mrt) {
-                    cost += 6u; _pp_want = want; _pp_zs = wz; _pp_mrt = (fl & RMTF_MRT) != 0;
+                    cost += 24u; _pp_want = want; _pp_zs = wz; _pp_mrt = (fl & RMTF_MRT) != 0;
                 }
                 if (__builtin_expect(dr->zsamp_zs >= 0 && dr->zsamp_rt >= 0, 0)) { _pp_need_zconv = 1; fl |= RMTF_ZSAMP | RMTF_SLOW; cost += 16u; }
                 if (__builtin_expect(_pre_has_lsk && lsk_is_coarse(dr), 0)) { _pp_need_lsk = 1; fl |= RMTF_LSK_C | RMTF_SLOW; cost += 10u; }
@@ -14268,10 +14271,10 @@ bt_skip_srv:
                 if (_bt_ok) fl |= RMTF_BTEX;
                 ID3D12PipelineState* const pso_use = dr->pso_memo ? dr->pso_memo : _pre_vpso;
                 const u32 srv_s = (dr->srv_src_frame == s_rf_frame_no && dr->srv_src <= _d) ? dr->srv_src : _d;
-                if (pso_use != _pp_pso) { cost += 3u; _pp_pso = pso_use; }
+                if (pso_use != _pp_pso) { cost += 12u; _pp_pso = pso_use; }
                 if (!_bt_ok) {
-                    if (srv_s != _pp_srv) { cost += 3u; _pp_srv = srv_s; }
-                    if (dr->fcb_slot != _pp_fcb) { cost += 2u; _pp_fcb = dr->fcb_slot; }
+                    if (srv_s != _pp_srv) { cost += 12u; _pp_srv = srv_s; }
+                    if (dr->fcb_slot != _pp_fcb) { cost += 6u; _pp_fcb = dr->fcb_slot; }
                 }
                 const u16 vb_stride_c = (u16)((dr->vb_stride >= 16u && dr->vb_stride <= 256u) ? dr->vb_stride : 256u);
                 /* Wave 40E: pack zmm & vp_xywh before storing as 8B words to avoid 4x u16 -> u64 STLF stall */
@@ -14307,6 +14310,8 @@ bt_skip_srv:
                         dr->sref == _pp_bc_sref && ib_kind == _pp_bc_ib &&
                         vp_xywh == _pp_bc_xywh && zmm == _pp_bc_zmm && bc_fl == _pp_bc_fl) {
                         fl |= RMTF_BATCH_CONT;
+                    } else {
+                        cost += 8u;
                     }
                     _pp_bc_ok = bc_elig;
                     _pp_bc_want = want; _pp_bc_zs = wz;

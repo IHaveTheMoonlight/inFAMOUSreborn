@@ -2303,6 +2303,16 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
             ctx->mfc_tag_status = ctx->mfc_tag_mask;
             return;
         }
+        /* Wave 52: pm_wwsjob::2BF0 writes SPU_WrEventMask on every policy-module run
+         * (~3.1M/10s on w3 alone, plus w0/w6/w9/w10). Avoid spu_wrch_slow/impl frame. */
+        if (channel == SPU_WrEventMask) {
+            ctx->event_mask = value._u32[0];
+            return;
+        }
+        if (channel == SPU_WrEventAck) {
+            __atomic_fetch_and(&ctx->event_status, ~value._u32[0], __ATOMIC_SEQ_CST);
+            return;
+        }
     }
     /* Do NOT use __attribute__((musttail)) here: under Windows x64 ABI + ThinLTO
      * (clang-cl), u128 is passed by hidden pointer, and LLVM's inliner + musttail

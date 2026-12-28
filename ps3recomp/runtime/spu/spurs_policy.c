@@ -75,8 +75,8 @@ static inline unsigned sp_ctz32(uint32_t x)
 int spu_laneprof_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char* e = getenv("LANEPROF"); on = (e && *e == '0') ? 0 : 1;
-        fprintf(stderr, "[LANEPROF] v96a lane-time profiler %s (LANEPROF=0 off)\n", on ? "ON" : "off"); }
+    if (on < 0) { const char* e = getenv("LANEPROF"); on = (e && *e == '1') ? 1 : 0;
+        fprintf(stderr, "[LANEPROF] v96a lane-time profiler %s (LANEPROF=1 on)\n", on ? "ON" : "off"); }
     return on;
 }
 static unsigned long long lp_now_ns(void)

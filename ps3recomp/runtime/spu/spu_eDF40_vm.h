@@ -49,6 +49,19 @@
  *      + cached-matrix equality check + cache update.
  *      Returns 0=fallback, 1=jump to 0xA5C0, 2=jump to 0x9D18,
  *              3=jump to 0xB1B8, 4=jump to 0x9B70.
+ *   9. spu_nk_eDF40_9450 (0x9450 -> 0x94F0/0x9510; 18.9% of w6):
+ *      Fast early-out when 0x94F0 returns 0: skips the 6 stack saves/restores
+ *      and SPU_RETs directly. Otherwise transfers to 0x9510 or 0x94F0 with
+ *      exact stack/register state.
+ *      Returns 0=fallback, 1=SPU_RET directly, 2=jump to 0x9510, 3=jump to 0x94F0.
+ *  10. spu_nk_eDF40_5DE8 (0x5DE8 -> 0x6154/0x63B8/0x5EA0; called by 0xB498):
+ *      Material-dirty check comparing 3 unaligned words at r3+21680/21684/21688
+ *      against cached words at r5+0x30/0x40, with direct LS stack saves.
+ *      Returns 0=fallback, 1=jump to 0x6154, 2=jump to 0x63B8, 3=jump to 0x5EA0.
+ *  11. spu_nk_eDF40_63D8 (0x63D8 -> 0x661C/0x6510; called by 0xFF40, 9.9% of w6):
+ *      Saves 33 stack quadwords, loads 3 unaligned words around r3+348/360/0x160,
+ *      and prepares the 0x6510 jump-table dispatch state.
+ *      Returns 0=fallback, 1=jump to 0x661C, 2=jump to 0x6510.
  *
  * 100% cross-vendor portable (SSE4.1 + FMA3, optional AVX2 DMA copy via
  * spu_nk_dma_copy: AMD, Intel, NVIDIA/any x86-64).
@@ -60,6 +73,7 @@
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "spu_helpers_vec.h"
+#include "spu_xfk.h"
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
@@ -172,6 +186,30 @@ static inline __attribute__((always_inline)) __m128i ed_ld_u32x4(const uint8_t* 
 /* Store 4 consecutive 4-byte-aligned big-endian words from __m128i (lane i = word i). */
 static inline __attribute__((always_inline)) void ed_st_u32x4(uint8_t* ls, uint32_t addr, __m128i v) {
     _mm_storeu_si128((__m128i*)(ls + (addr & 0x3FFFCu)), _mm_shuffle_epi8(v, ed_bswap_mask()));
+}
+
+/* 16-byte-aligned LS quadword load/store matching spu_ls_read128/write128 masking. */
+static inline __attribute__((always_inline)) __m128i ed_ld_ls128(const uint8_t* ls, uint32_t addr) {
+    return ed_ld_u32x4(ls, addr & 0x3FFF0u);
+}
+
+static inline __attribute__((always_inline)) void ed_st_ls128(uint8_t* ls, uint32_t addr, __m128i v) {
+    ed_st_u32x4(ls, addr & 0x3FFF0u, v);
+}
+
+/* Rotate a loaded quadword by (sh & 0xF) bytes, matching spu_rotqby(a, sh). */
+static inline __attribute__((always_inline)) __m128i ed_rotqby_u128(__m128i a, uint32_t sh) {
+    const __m128i ctl = _mm_load_si128((const __m128i*)spu__t_rot[sh & 0x0Fu]);
+    return _mm_shuffle_epi8(a, ctl);
+}
+
+/* Word-lane rotates matching spu_rotqbyi(..., 8) and spu_rotqbyi(..., 4). */
+static inline __attribute__((always_inline)) __m128i ed_rotqbyi8(__m128i a) {
+    return _mm_shuffle_epi32(a, _MM_SHUFFLE(1, 0, 3, 2));
+}
+
+static inline __attribute__((always_inline)) __m128i ed_rotqbyi4(__m128i a) {
+    return _mm_shuffle_epi32(a, _MM_SHUFFLE(0, 3, 2, 1));
 }
 
 /* Load 16-byte-aligned quadword at (addr & 0x3FFF0) and rotate left by (addr & 0xC) bytes
@@ -2193,6 +2231,394 @@ static inline int spu_nk_eDF40_9940(spu_context* ctx) {
     return 4;
 }
 
+/* ============================================================================
+ * Kernel 9: eDF40::00009450 -> 000094F0 / 00009510
+ *   Fast early-out: when the 0x94F0 branch is taken and bit 3 of the byte at
+ *   ls[r6] is clear, 000094F0 restores the saved stack quadwords and returns
+ *   with r3 = 0.  We skip the 6 stack writes/reads entirely and SPU_RET.
+ *   Returns: 0=fallback, 1=SPU_RET directly, 2=jump to 0x9510, 3=jump to 0x94F0.
+ * ============================================================================ */
+static inline int spu_nk_eDF40_9450(spu_context* ctx) {
+    uint8_t* __restrict ls = ctx->ls;
+    const __m128i r0_in  = spu__vi(ctx->gpr[0]);
+    const __m128i r1_in  = spu__vi(ctx->gpr[1]);
+    const __m128i r3_in  = spu__vi(ctx->gpr[3]);
+    const __m128i r4_in  = spu__vi(ctx->gpr[4]);
+    const __m128i r5_in  = spu__vi(ctx->gpr[5]);
+    const __m128i r8_in  = spu__vi(ctx->gpr[8]);
+    const __m128i r9_in  = spu__vi(ctx->gpr[9]);
+    const __m128i r10_in = spu__vi(ctx->gpr[10]);
+    const __m128i r80_in = spu__vi(ctx->gpr[80]);
+    const __m128i r81_in = spu__vi(ctx->gpr[81]);
+    const __m128i r82_in = spu__vi(ctx->gpr[82]);
+    const __m128i r83_in = spu__vi(ctx->gpr[83]);
+    const uint32_t r1 = ctx->gpr[1]._u32[0];
+    const uint32_t r5 = ctx->gpr[5]._u32[0];
+    const uint32_t r6 = ctx->gpr[6]._u32[0];
+    const uint32_t r7 = ctx->gpr[7]._u32[0];
+
+    const uint32_t base = r1 & 0x3FFF0u;
+    const uint32_t d0 = r6 & 0x3FFF0u;
+    const uint32_t d1 = (r7 + 0x10u) & 0x3FFF0u;
+    const uint32_t d2 = (r5 + 0x60u) & 0x3FFF0u;
+
+    /* If any data read aliases a stack write, fall back to the lifted body
+     * (the fast path must not touch the stack, and the reads depend on the
+     * stack writes in the lifted order). */
+    const uint32_t i0 = (d0 - base - 0x3FFA0u) & 0x3FFFFu;
+    const uint32_t i1 = (d1 - base - 0x3FFA0u) & 0x3FFFFu;
+    const uint32_t i2 = (d2 - base - 0x3FFA0u) & 0x3FFFFu;
+    if (__builtin_expect(
+            (i0 <= 0x70u && ((0xBDu >> (i0 >> 4)) & 1u)) ||
+            (i1 <= 0x70u && ((0xBDu >> (i1 >> 4)) & 1u)) ||
+            (i2 <= 0x70u && ((0xBDu >> (i2 >> 4)) & 1u)), 0))
+        return 0;
+
+    const __m128i r11 = ed_ld_ls128(ls, d0);
+    const __m128i r13 = ed_ld_ls128(ls, d1);
+    const __m128i r3_loaded = ed_ld_ls128(ls, d2);
+    const __m128i r4 = _mm_srli_epi32(r11, 24);
+    const __m128i r6_rot = ed_rotqbyi8(r13);
+    const __m128i r44 = _mm_and_si128(r3_loaded, r6_rot);
+    const __m128i r2 = _mm_and_si128(r4, _mm_set1_epi32(16));
+
+    const uint32_t r2_w0 = (uint32_t)_mm_cvtsi128_si32(r2);
+    const uint32_t b0 = (uint32_t)_mm_cvtsi128_si32(r4) & 0xFFu;
+    int branch_94f0 = (r2_w0 == 0u);
+    if (!branch_94f0) {
+        const __m128i r8 = _mm_cmpeq_epi32(r3_loaded, r44);
+        branch_94f0 = ((_mm_movemask_ps(_mm_castsi128_ps(r8)) & 0x3) == 0x3);
+    }
+
+    if (branch_94f0) {
+        if ((b0 & 8u) == 0u) {
+            /* Fast early-out: 000094F0 restores r0/r1/r80..r83 and returns r3=0. */
+            ctx->gpr[2]  = spu__vo(r2);
+            ctx->gpr[3]  = spu_zero();
+            ctx->gpr[4]  = spu__vo(r4);
+            ctx->gpr[12] = spu__vo(r4_in);
+            ctx->gpr[40] = spu__vo(r3_in);
+            ctx->gpr[41] = spu__vo(r5_in);
+            ctx->gpr[43] = spu__vo(r8_in);
+            ctx->gpr[44] = spu__vo(r44);
+            ctx->gpr[45] = spu__vo(r10_in);
+            return 1;
+        }
+        /* Transfer to 0x94F0 with the exact 00009450 branch state. */
+        ed_st_ls128(ls, base + 0x3FFD0u, r82_in); /* r1 - 0x30 */
+        ed_st_ls128(ls, base + 0x00010u, r0_in);  /* r1 + 0x10 */
+        ed_st_ls128(ls, base + 0x3FFF0u, r80_in); /* r1 - 0x10 */
+        ed_st_ls128(ls, base + 0x3FFE0u, r81_in); /* r1 - 0x20 */
+        ed_st_ls128(ls, base + 0x3FFC0u, r83_in); /* r1 - 0x40 */
+        ed_st_ls128(ls, base + 0x3FFA0u, r1_in);  /* r1 - 0x60 */
+        const __m128i r1_new = _mm_sub_epi32(r1_in, _mm_set1_epi32(96));
+        ctx->gpr[1]  = spu__vo(r1_new);
+        ctx->gpr[2]  = spu__vo(r2);
+        ctx->gpr[3]  = spu__vo(r2_w0 == 0u ? r3_loaded : _mm_set1_epi32(2));
+        ctx->gpr[4]  = spu__vo(r4);
+        ctx->gpr[12] = spu__vo(r4_in);
+        ctx->gpr[40] = spu__vo(r3_in);
+        ctx->gpr[41] = spu__vo(r5_in);
+        ctx->gpr[43] = spu__vo(r8_in);
+        ctx->gpr[44] = spu__vo(r44);
+        ctx->gpr[45] = spu__vo(r10_in);
+        ctx->gpr[82] = spu__vo(r9_in);
+        return 3;
+    }
+
+    /* Neither 0x94F0 branch taken: compute the 0x9510 branch state. */
+    const __m128i r15 = _mm_srli_epi32(r4, 3);
+    const __m128i r14 = _mm_and_si128(r15, _mm_set1_epi32(1));
+    const __m128i r42 = _mm_or_si128(_mm_set1_epi32(2), r14);
+    const __m128i r10 = _mm_cmpeq_epi8(r42, _mm_setzero_si128());
+    const __m128i r9 = _mm_srai_epi16(_mm_slli_epi16(r10, 8), 8);
+    if (__builtin_expect((uint16_t)_mm_cvtsi128_si32(r9) != 0u, 0))
+        return 0; /* unreachable epilogue path; fall back to lifted */
+
+    ed_st_ls128(ls, base + 0x3FFD0u, r82_in);
+    ed_st_ls128(ls, base + 0x00010u, r0_in);
+    ed_st_ls128(ls, base + 0x3FFF0u, r80_in);
+    ed_st_ls128(ls, base + 0x3FFE0u, r81_in);
+    ed_st_ls128(ls, base + 0x3FFC0u, r83_in);
+    ed_st_ls128(ls, base + 0x3FFA0u, r1_in);
+    const __m128i r1_new = _mm_sub_epi32(r1_in, _mm_set1_epi32(96));
+    ctx->gpr[1]  = spu__vo(r1_new);
+    ctx->gpr[2]  = spu__vo(r2);
+    ctx->gpr[3]  = spu__vo(_mm_set1_epi32(2));
+    ctx->gpr[12] = spu__vo(r4_in);
+    ctx->gpr[40] = spu__vo(r3_in);
+    ctx->gpr[41] = spu__vo(r5_in);
+    ctx->gpr[42] = spu__vo(r42);
+    ctx->gpr[43] = spu__vo(r8_in);
+    ctx->gpr[44] = spu__vo(r44);
+    ctx->gpr[45] = spu__vo(r10_in);
+    ctx->gpr[82] = spu__vo(r9_in);
+    return 2;
+}
+
+/* ============================================================================
+ * Kernel 10: eDF40::00005DE8 -> 00006154 / 000063B8 / 00005EA0
+ *   Material-dirty check: compares 3 unaligned words at r3+21680/21684/21688
+ *   against cached words at r5+0x30/0x40, saves 10 stack quadwords, and
+ *   branches to 0x6154 (unchanged), 0x63B8 (overflow), or 0x5EA0 (dirty).
+ *   Returns: 0=fallback, 1=jump to 0x6154, 2=jump to 0x63B8, 3=jump to 0x5EA0.
+ * ============================================================================ */
+static inline int spu_nk_eDF40_5DE8(spu_context* ctx) {
+    uint8_t* __restrict ls = ctx->ls;
+    const __m128i r0_in  = spu__vi(ctx->gpr[0]);
+    const __m128i r1_in  = spu__vi(ctx->gpr[1]);
+    const __m128i r3_in  = spu__vi(ctx->gpr[3]);
+    const __m128i r4_in  = spu__vi(ctx->gpr[4]);
+    const __m128i r5_in  = spu__vi(ctx->gpr[5]);
+    const __m128i r6_in  = spu__vi(ctx->gpr[6]);
+    const __m128i r7_in  = spu__vi(ctx->gpr[7]);
+    const __m128i r80_in = spu__vi(ctx->gpr[80]);
+    const __m128i r81_in = spu__vi(ctx->gpr[81]);
+    const __m128i r82_in = spu__vi(ctx->gpr[82]);
+    const __m128i r83_in = spu__vi(ctx->gpr[83]);
+    const __m128i r84_in = spu__vi(ctx->gpr[84]);
+    const __m128i r85_in = spu__vi(ctx->gpr[85]);
+    const __m128i r86_in = spu__vi(ctx->gpr[86]);
+    const __m128i r87_in = spu__vi(ctx->gpr[87]);
+    const uint32_t r1 = ctx->gpr[1]._u32[0];
+    const uint32_t r3 = ctx->gpr[3]._u32[0];
+    const uint32_t r5 = ctx->gpr[5]._u32[0];
+    const uint32_t r6 = ctx->gpr[6]._u32[0];
+
+    /* Stack saves 1-3 (before the data reads). */
+    ed_st_ls128(ls, r1 - 0x50u, r84_in);
+    ed_st_ls128(ls, r1 - 0x70u, r86_in);
+    ed_st_ls128(ls, r1 - 0x80u, r87_in);
+
+    /* Data reads (exact lifted order). */
+    const __m128i r22 = ed_ld_ls128(ls, r5 + 0x30u);
+    const __m128i r19 = ed_ld_ls128(ls, r3 + 21680u);
+    const __m128i r16 = ed_ld_ls128(ls, r3 + 21684u);
+    const __m128i r21 = ed_ld_ls128(ls, r5 + 0x40u);
+    const __m128i r14 = ed_ld_ls128(ls, r3 + 21688u);
+
+    /* Stack saves 4-10. */
+    ed_st_ls128(ls, r1 - 0x10u, r80_in);
+    ed_st_ls128(ls, r1 - 0x20u, r81_in);
+    ed_st_ls128(ls, r1 - 0x30u, r82_in);
+    ed_st_ls128(ls, r1 - 0x40u, r83_in);
+    ed_st_ls128(ls, r1 - 0x60u, r85_in);
+    ed_st_ls128(ls, r1 + 0x10u, r0_in);
+    ed_st_ls128(ls, r1 - 0xA0u, r1_in);
+
+    const __m128i r18 = ed_rotqbyi8(r22);
+    const __m128i r17 = ed_rotqby_u128(r19, r3);
+    const __m128i r15 = ed_rotqby_u128(r16, r3 + 4u);
+    const __m128i r9  = ed_rotqbyi8(r21);
+    const __m128i r8  = ed_rotqby_u128(r14, r3 + 8u);
+    const __m128i r11 = _mm_sub_epi32(r17, r18);
+    const __m128i r3_new = _mm_sub_epi32(r15, r21);
+    const __m128i r5_new = _mm_sub_epi32(r8, r9);
+    const __m128i r4_new = _mm_or_si128(r11, r3_new);
+    const __m128i r2 = _mm_or_si128(r4_new, r5_new);
+    const __m128i r10 = _mm_add_epi32(r3_in, _mm_set1_epi32(21688));
+    const __m128i r1_new = _mm_sub_epi32(r1_in, _mm_set1_epi32(160));
+    const __m128i r86 = _mm_set1_epi32(21684);
+    const __m128i r87 = _mm_set1_epi32(21688);
+    const __m128i r84 = _mm_set1_epi32(21680);
+    const __m128i r80 = r3_in;
+    const __m128i r81 = r5_in;
+    const __m128i r82 = r4_in;
+    const __m128i r83 = r6_in;
+    const __m128i r85 = r7_in;
+
+    if ((uint32_t)_mm_cvtsi128_si32(r2) == 0u) {
+        ctx->gpr[1]  = spu__vo(r1_new);
+        ctx->gpr[2]  = spu__vo(r2);
+        ctx->gpr[3]  = spu__vo(r3_new);
+        ctx->gpr[8]  = spu__vo(r8);
+        ctx->gpr[9]  = spu__vo(r9);
+        ctx->gpr[10] = spu__vo(r10);
+        ctx->gpr[81] = spu__vo(r81);
+        ctx->gpr[83] = spu__vo(r83);
+        ctx->gpr[85] = spu__vo(r85);
+        ctx->gpr[86] = spu__vo(r86);
+        ctx->gpr[87] = spu__vo(r87);
+        return 1;
+    }
+
+    const __m128i r25 = ed_ld_ls128(ls, r6);
+    const __m128i r38 = ed_rotqbyi8(r25);
+    const __m128i r23 = ed_rotqbyi4(r25);
+    const __m128i r7_new = _mm_add_epi32(r38, _mm_set1_epi32(48));
+    const __m128i sign = _mm_set1_epi32((int)0x80000000u);
+    const __m128i r6_new = _mm_cmpgt_epi32(_mm_xor_si128(r7_new, sign),
+                                           _mm_xor_si128(r23, sign));
+
+    if ((uint32_t)_mm_cvtsi128_si32(r6_new) != 0u) {
+        ctx->gpr[1]  = spu__vo(r1_new);
+        ctx->gpr[2]  = spu__vo(r2);
+        ctx->gpr[3]  = spu__vo(r3_new);
+        ctx->gpr[6]  = spu__vo(r6_new);
+        ctx->gpr[7]  = spu__vo(r7_new);
+        ctx->gpr[8]  = spu__vo(r8);
+        ctx->gpr[9]  = spu__vo(r9);
+        ctx->gpr[10] = spu__vo(r10);
+        ctx->gpr[80] = spu__vo(r80);
+        ctx->gpr[81] = spu__vo(r81);
+        ctx->gpr[82] = spu__vo(r82);
+        ctx->gpr[83] = spu__vo(r83);
+        ctx->gpr[84] = spu__vo(r84);
+        ctx->gpr[85] = spu__vo(r85);
+        ctx->gpr[86] = spu__vo(r86);
+        ctx->gpr[87] = spu__vo(r87);
+        return 2;
+    }
+
+    ctx->gpr[1]  = spu__vo(r1_new);
+    ctx->gpr[2]  = spu__vo(r2);
+    ctx->gpr[3]  = spu__vo(r3_new);
+    ctx->gpr[38] = spu__vo(r38);
+    ctx->gpr[80] = spu__vo(r80);
+    ctx->gpr[81] = spu__vo(r81);
+    ctx->gpr[82] = spu__vo(r82);
+    ctx->gpr[83] = spu__vo(r83);
+    ctx->gpr[84] = spu__vo(r84);
+    ctx->gpr[85] = spu__vo(r85);
+    ctx->gpr[86] = spu__vo(r86);
+    ctx->gpr[87] = spu__vo(r87);
+    return 3;
+}
+
+/* ============================================================================
+ * Kernel 11: eDF40::000063D8 -> 0000661C / 00006510
+ *   Saves 33 stack quadwords, loads 3 unaligned words around r3+348/360/0x160,
+ *   branches to 0x661C when word 0 of the r3+360 load is <= 0, else prepares
+ *   the 0x6510 jump-table dispatch state.
+ *   Returns: 0=fallback, 1=jump to 0x661C, 2=jump to 0x6510.
+ * ============================================================================ */
+static inline int spu_nk_eDF40_63D8(spu_context* ctx) {
+    uint8_t* __restrict ls = ctx->ls;
+    const __m128i r1_in  = spu__vi(ctx->gpr[1]);
+    const __m128i r3_in  = spu__vi(ctx->gpr[3]);
+    const __m128i r4_in  = spu__vi(ctx->gpr[4]);
+    const __m128i r5_in  = spu__vi(ctx->gpr[5]);
+    const __m128i r6_in  = spu__vi(ctx->gpr[6]);
+    const __m128i r7_in  = spu__vi(ctx->gpr[7]);
+    const __m128i r8_in  = spu__vi(ctx->gpr[8]);
+    const __m128i r9_in  = spu__vi(ctx->gpr[9]);
+    const __m128i r10_in = spu__vi(ctx->gpr[10]);
+    const uint32_t r1 = ctx->gpr[1]._u32[0];
+    const uint32_t r3 = ctx->gpr[3]._u32[0];
+
+    /* LS reads/writes in the exact lifted order. */
+    const __m128i r17 = ed_ld_ls128(ls, r3 + 0x160u);
+    ed_st_ls128(ls, r1 - 0x30u, spu__vi(ctx->gpr[82]));
+    const __m128i r11 = ed_ld_ls128(ls, r3 + 360u);
+    const __m128i r12 = ed_ld_ls128(ls, r3 + 348u);
+
+    const __m128i r16 = ed_rotqby_u128(r17, r3);
+    const __m128i r15 = ed_rotqby_u128(r11, r3 + 8u);
+    const __m128i r3_new = ed_rotqby_u128(r12, r3 + 12u);
+    const __m128i r2 = _mm_cmpgt_epi32(r15, _mm_setzero_si128());
+
+    /* Remaining 32 stack saves (all after the r3-based reads). */
+    ed_st_ls128(ls, r1 - 0x40u,  spu__vi(ctx->gpr[83]));
+    ed_st_ls128(ls, r1 - 0xF0u,  spu__vi(ctx->gpr[94]));
+    ed_st_ls128(ls, r1 - 0x160u, spu__vi(ctx->gpr[101]));
+    ed_st_ls128(ls, r1 - 0x170u, spu__vi(ctx->gpr[102]));
+    ed_st_ls128(ls, r1 - 0x180u, spu__vi(ctx->gpr[103]));
+    ed_st_ls128(ls, r1 - 0x190u, spu__vi(ctx->gpr[104]));
+    ed_st_ls128(ls, r1 - 0x1A0u, spu__vi(ctx->gpr[105]));
+    ed_st_ls128(ls, r1 + 0x10u,  spu__vi(ctx->gpr[0]));
+    ed_st_ls128(ls, r1 - 0x10u,  spu__vi(ctx->gpr[80]));
+    ed_st_ls128(ls, r1 - 0x20u,  spu__vi(ctx->gpr[81]));
+    ed_st_ls128(ls, r1 - 0x50u,  spu__vi(ctx->gpr[84]));
+    ed_st_ls128(ls, r1 - 0x60u,  spu__vi(ctx->gpr[85]));
+    ed_st_ls128(ls, r1 - 0x70u,  spu__vi(ctx->gpr[86]));
+    ed_st_ls128(ls, r1 - 0x80u,  spu__vi(ctx->gpr[87]));
+    ed_st_ls128(ls, r1 - 0x90u,  spu__vi(ctx->gpr[88]));
+    ed_st_ls128(ls, r1 - 0xA0u,  spu__vi(ctx->gpr[89]));
+    ed_st_ls128(ls, r1 - 0xB0u,  spu__vi(ctx->gpr[90]));
+    ed_st_ls128(ls, r1 - 0xC0u,  spu__vi(ctx->gpr[91]));
+    ed_st_ls128(ls, r1 - 0xD0u,  spu__vi(ctx->gpr[92]));
+    ed_st_ls128(ls, r1 - 0xE0u,  spu__vi(ctx->gpr[93]));
+    ed_st_ls128(ls, r1 - 0x100u, spu__vi(ctx->gpr[95]));
+    ed_st_ls128(ls, r1 - 0x110u, spu__vi(ctx->gpr[96]));
+    ed_st_ls128(ls, r1 - 0x120u, spu__vi(ctx->gpr[97]));
+    ed_st_ls128(ls, r1 - 0x130u, spu__vi(ctx->gpr[98]));
+    ed_st_ls128(ls, r1 - 0x140u, spu__vi(ctx->gpr[99]));
+    ed_st_ls128(ls, r1 - 0x150u, spu__vi(ctx->gpr[100]));
+    ed_st_ls128(ls, r1 - 0x1B0u, spu__vi(ctx->gpr[106]));
+    ed_st_ls128(ls, r1 - 0x1C0u, spu__vi(ctx->gpr[107]));
+    ed_st_ls128(ls, r1 - 0x1D0u, spu__vi(ctx->gpr[108]));
+    ed_st_ls128(ls, r1 - 0x1E0u, spu__vi(ctx->gpr[109]));
+    ed_st_ls128(ls, r1 - 0x1F0u, spu__vi(ctx->gpr[110]));
+    ed_st_ls128(ls, r1 - 0x300u, r1_in);
+
+    const __m128i r1_new = _mm_sub_epi32(r1_in, _mm_set1_epi32(768));
+    const __m128i r18 = _mm_set1_epi32(348);
+
+    if ((uint32_t)_mm_cvtsi128_si32(r2) == 0u) {
+        ctx->gpr[1]  = spu__vo(r1_new);
+        ctx->gpr[2]  = spu__vo(r2);
+        ctx->gpr[3]  = spu__vo(r3_new);
+        ctx->gpr[18] = spu__vo(r18);
+        return 1;
+    }
+
+    const __m128i r106 = ed_ld_ls128(ls, 0x121F0u);
+    const __m128i r107 = ed_ld_ls128(ls, 0x12200u);
+    const __m128i r100 = _mm_and_si128(r5_in, _mm_set1_epi32(255));
+    const __m128i r22 = _mm_set1_epi32(44);
+    const __m128i r21 = _mm_mullo_epi32(_mm_and_si128(r3_new, _mm_set1_epi32(0xFFFF)), r22);
+    const __m128i r10 = _mm_slli_epi32(_mm_mullo_epi16(_mm_srli_epi32(r3_new, 16), r22), 16);
+    const __m128i r89 = _mm_setzero_si128();
+    const __m128i r8 = spu__vi(spu_cuflt(spu__vo(r100), 155));
+    const __m128i r7 = _mm_set1_epi32(0x3B808080);
+    const __m128i r5 = _mm_slli_epi32(r16, 2);
+    const __m128i r97 = _mm_set1_epi32(0x6544);
+    const __m128i r9 = _mm_add_epi32(r10, r21);
+    const __m128i r110 = spu__vi(spu_fm_k(spu__vo(r8), spu__vo(r7), 0));
+    const __m128i r6 = _mm_add_epi32(r4_in, r9);
+    const __m128i r4 = _mm_add_epi32(r6, _mm_set1_epi32(4));
+    const __m128i r13 = _mm_add_epi32(r4, r5);
+    const __m128i r14 = _mm_add_epi32(r3_in, _mm_set1_epi32(348));
+    const __m128i r19 = _mm_set1_epi32(360);
+    const __m128i r20 = _mm_set1_epi32(-768);
+
+    ctx->gpr[1]   = spu__vo(r1_new);
+    ctx->gpr[2]   = spu__vo(r2);
+    ctx->gpr[3]   = spu__vo(r3_new);
+    ctx->gpr[4]   = spu__vo(r4);
+    ctx->gpr[5]   = spu__vo(r5);
+    ctx->gpr[6]   = spu__vo(r6);
+    ctx->gpr[7]   = spu__vo(r7);
+    ctx->gpr[13]  = spu__vo(r13);
+    ctx->gpr[14]  = spu__vo(r14);
+    ctx->gpr[15]  = spu__vo(r15);
+    ctx->gpr[16]  = spu__vo(r16);
+    ctx->gpr[17]  = spu__vo(r17);
+    ctx->gpr[18]  = spu__vo(r18);
+    ctx->gpr[19]  = spu__vo(r19);
+    ctx->gpr[20]  = spu__vo(r20);
+    ctx->gpr[21]  = spu__vo(r21);
+    ctx->gpr[22]  = spu__vo(r22);
+    ctx->gpr[82]  = spu__vo(r3_in);
+    ctx->gpr[83]  = spu__vo(r10_in);
+    ctx->gpr[84]  = spu__vo(r3_in);
+    ctx->gpr[89]  = spu__vo(r89);
+    ctx->gpr[94]  = spu__vo(r8_in);
+    ctx->gpr[97]  = spu__vo(r97);
+    ctx->gpr[100] = spu__vo(r100);
+    ctx->gpr[101] = spu__vo(r4_in);
+    ctx->gpr[102] = spu__vo(r5_in);
+    ctx->gpr[103] = spu__vo(r6_in);
+    ctx->gpr[104] = spu__vo(r9_in);
+    ctx->gpr[105] = spu__vo(r7_in);
+    ctx->gpr[106] = spu__vo(r106);
+    ctx->gpr[107] = spu__vo(r107);
+    ctx->gpr[108] = spu__vo(r106);
+    ctx->gpr[109] = spu__vo(r107);
+    ctx->gpr[110] = spu__vo(r110);
+    return 2;
+}
+
 #else /* !(__SSE4_1__ && __FMA__) */
 static inline int spu_nk_eDF40_8140(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_7298(spu_context* ctx) { (void)ctx; return 0; }
@@ -2202,6 +2628,9 @@ static inline int spu_nk_eDF40_FE38(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_10000(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_B398(spu_context* ctx) { (void)ctx; return 0; }
 static inline int spu_nk_eDF40_9940(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_eDF40_9450(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_eDF40_5DE8(spu_context* ctx) { (void)ctx; return 0; }
+static inline int spu_nk_eDF40_63D8(spu_context* ctx) { (void)ctx; return 0; }
 #endif
 
 #endif /* PS3RECOMP_SPU_EDF40_VM_H */

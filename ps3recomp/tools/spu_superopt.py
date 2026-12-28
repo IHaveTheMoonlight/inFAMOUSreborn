@@ -2900,6 +2900,18 @@ def transform_file(src, max_sb=48, enable_merge=True):
                 out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
                 out_lines.append('\t{ int _edrc = spu_nk_eDF40_B398(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0xB498; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000B498); } if (_edrc == 2) { ctx->pc = 0xBD88; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000BD88); } ctx->pc = 0xBD60; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000BD60); } }')
                 out_lines.append('#endif')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_00009450':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\t{ int _edrc = spu_nk_eDF40_9450(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { SPU_RET(ctx); } if (_edrc == 2) { ctx->pc = 0x9510; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00009510); } ctx->pc = 0x94F0; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_000094F0); } }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_00005DE8':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\t{ int _edrc = spu_nk_eDF40_5DE8(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0x6154; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00006154); } if (_edrc == 2) { ctx->pc = 0x63B8; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_000063B8); } ctx->pc = 0x5EA0; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00005EA0); } }')
+                out_lines.append('#endif')
+            elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_000063D8':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\t{ int _edrc = spu_nk_eDF40_63D8(ctx); if (__builtin_expect(_edrc > 0, 1)) { if (_edrc == 1) { ctx->pc = 0x661C; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_0000661C); } ctx->pc = 0x6510; SPU_XFER(ctx, jobmod_e8de8458194f_eDF40_rc_spu_func_00006510); } }')
+                out_lines.append('#endif')
             elif name == 'jobmod_e8de8458194f_eDF40_rc_spu_func_0000FD68':
                 # Wave 22: replace 32-step bit-by-bit software division loop for (r89+1)/3, (r89+1)%3 with native div/mod
                 patched = []

@@ -2832,6 +2832,7 @@ static int spurs_hot_poll_us(void)
 {
     static int us = -1;
     if (us < 0) { const char* e = getenv("SPURS_HOT_POLL_US"); int v = e ? atoi(e) : 40; if (v < 5) v = 5; if (v > 1000) v = 1000; us = v; }
+    if (__builtin_expect((g_abx & 0x20000) != 0, 0)) { int h = us / 2; return h < 5 ? 5 : h; }   /* Wave 62 ABX 0x20000: half hot poll */
     return us;
 }
 /* v204 BJDIAG=1 [BJCONC]: lane concurrency of one workload (BJCONC_WID, default 2 = BatchJobList) against the main
@@ -3018,7 +3019,8 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
      * real SPUs do (they re-enter the module at once). Before: idle lanes parked until the slowest lane, the join and
      * the next kernel round (~260-290 us per round, ~12-25 rounds per slow PPU wait). Scheduling only. */
     /* v147: ABX 0x800 = hot mode + spin-poll while the PPU waits, for SPURS_HOT_WIDS only */
-    const int hotpoll = cus && (g_abx & 0x800) && wid < 16 && (((spurs_hot_wids() | v241a_hotx()) >> wid) & 1) && !v242a_lean_bit(0x04);   /* v241A lean: no hot-poll spin (v242A: component 04) */
+    const int hotpoll = cus && (g_abx & 0x800) && wid < 16 && (((spurs_hot_wids() | v241a_hotx()) >> wid) & 1) && !v242a_lean_bit(0x04)
+        && !((g_abx & 0x800000) && wid == 2) && !((g_abx & 0x1000000) && (wid == 6 || wid == 10));   /* Wave 62 ABX 0x800000/0x1000000: drop w2 / w6+w10 hot poll */
     const int hot = cus && (hotpoll || (g_abx & 0x200));
     if (hot) spurs_hot_lane_set(&lp->hot_active_b, lane, 1);
     long e = cus ? __atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) : 0;
@@ -3639,6 +3641,7 @@ static int spurs_gpool_spin_us(int low_core)
         __atomic_store_n(&us, nv, __ATOMIC_RELEASE);
         v = nv;
     }
+    if (__builtin_expect((g_abx & 0x2000) != 0, 0)) return v / 2;   /* Wave 62 ABX 0x2000: half gpool spin */
     return v;
 }
 

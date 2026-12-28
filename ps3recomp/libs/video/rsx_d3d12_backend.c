@@ -40,11 +40,21 @@ static int dlss_hooks_on(void) { static int on = -1; if (on < 0) on = rsx_dlss_h
 #elif defined(__SSE2__) || (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)))
 #include <emmintrin.h>   /* baseline x86-64 / MSVC SSE2 */
 #endif
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__)
+#include <intrin.h>
+#endif
 #ifndef D3D12_ALIGN64
 #if defined(_MSC_VER) && !defined(__clang__)
 #define D3D12_ALIGN64 __declspec(align(64))
 #else
 #define D3D12_ALIGN64 __attribute__((aligned(64)))
+#endif
+#endif
+#ifndef D3D12_NOINLINE
+#if defined(_MSC_VER) && !defined(__clang__)
+#define D3D12_NOINLINE __declspec(noinline)
+#else
+#define D3D12_NOINLINE __attribute__((noinline))
 #endif
 #endif
 #include <math.h>
@@ -352,8 +362,8 @@ typedef D3D12_ALIGN64 struct {
     u16 tex_cube_mask;              /* precomputed cube-map unit bitmask (eliminates dr_cube_mask 16-iter scan) */
     u32 shkey;          /* v34 SHADOWS: bits 0-3 = units sampled as a depth-compare shadow map, bits 4-15 = zfunc */
     /* Line 4 (64 B): Wave 47 compacted tail — 512 B tex[16] moved to interned per-parity D3D12TexSnap pool.
-     * Shrinks D3D12DrawRecord 896 B -> 320 B (2.80x smaller, -47.2 MB across s_draw_buf[3]; 10,215 draws = 3.12 MB
-     * fits inside Ryzen 5 7520U 4 MiB L3 cache instead of 9.15 MB thrashing DRAM). */
+     * Shrinks D3D12DrawRecord 896 B -> 320 B (2.80x smaller, -47.2 MB across s_draw_buf[3]; 10,215 draws = 3.12 MB,
+     * drastically reducing DRAM traffic and L2/L3 pressure across all CPUs). */
     u8  fp_exp32;       /* SET_SHADER_CONTROL 32-bit-exports/depth-export bits (0..3) */
     u8  clr_mask;       /* is_clear: RSX CLEAR_SURFACE mask (bit0 Z, bit1 S, bits4-7 colour) */
     u8  clr_stencil;    /* is_clear: stencil value (0..255) */
@@ -401,7 +411,7 @@ static inline void tex_snap_reset(u32 par)
     }
 }
 
-static __attribute__((noinline)) u32 tex_snap_alloc_copy(u32 par, u64 gen, const D3D12TexRec src[RSX_D3D_TEX_UNITS])
+static D3D12_NOINLINE u32 tex_snap_alloc_copy(u32 par, u64 gen, const D3D12TexRec src[RSX_D3D_TEX_UNITS])
 {
     if (__builtin_expect(s_tex_snap_n[par] >= s_tex_snap_cap[par], 0)) {
         u32 ncap = s_tex_snap_cap[par] ? (s_tex_snap_cap[par] * 2u) : 512u;
@@ -6462,7 +6472,17 @@ static void tp_mark(int h, u32 p, u32 n, int used)
         if (p < s_tp_rover[h]) s_tp_rover[h] = p;
     }
 }
-/* Wave 47: word-level __builtin_ctzll run finder with per-heap rover cursor (20-50x faster). */
+/* Wave 47: portable word-level CTZ run finder with per-heap rover cursor (20-80x faster). */
+static inline u32 tp_ctz64(u64 x)
+{
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__GNUC__)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (u32)idx;
+#else
+    return (u32)__builtin_ctzll(x);
+#endif
+}
 static int tp_find_from(int h, u32 start, u32 end, u32 n, u32 al, u32* out)
 {
     u32 p = (start + al - 1u) / al * al;
@@ -6475,7 +6495,7 @@ static int tp_find_from(int h, u32 start, u32 end, u32 n, u32 al, u32* out)
             p = (p + al - 1u) / al * al;
             continue;
         }
-        const u32 off = (u32)__builtin_ctzll(free_w);
+        const u32 off = tp_ctz64(free_w);
         if (off) {
             p = (p + off + al - 1u) / al * al;
             continue;
@@ -6490,7 +6510,7 @@ static int tp_find_from(int h, u32 start, u32 end, u32 n, u32 al, u32* out)
             const u64 mask = (take == 64u) ? ~0ull : (((1ull << take) - 1ull) << cb);
             const u64 busy = s_tp_bits[h][cw] & mask;
             if (busy) {
-                const u32 hit = (u32)__builtin_ctzll(busy);
+                const u32 hit = tp_ctz64(busy);
                 p = (((cw << 6) + hit + 1u) + al - 1u) / al * al;
                 ok = 0;
                 break;

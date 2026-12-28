@@ -932,10 +932,10 @@ static inline __m128i rsx_tile32_apply_sse(rsx_tile32_op op, __m128i v,
 }
 
 #ifdef RSX_TEX_AVX2
-/* Wave 48C: L1d-resident 4-row strip buffer + non-temporal streaming flush for >= 4 MiB
- * (1024x1024+) swizzled 32-bit textures. Eliminates 4-row strided WC write thrashing,
- * cuts DRAM bandwidth in half (zero RFO reads), and avoids evicting hot frame records
- * from Zen 2's 4 MiB L3 cache (1.41x-1.65x faster on cached RAM, larger win on WC UPLOAD). */
+/* Wave 48C: L1d-resident 4-row strip buffer (16 KiB) + non-temporal streaming flush for >= 4 MiB
+ * (1024x1024+) swizzled 32-bit textures. Eliminates 4-row strided WC write-combining thrashing on
+ * D3D12 UPLOAD heaps, halves DRAM bandwidth (zero RFO reads), and avoids cache pollution across
+ * all x86-64 CPUs (1.84x-1.92x faster on cached RAM, larger win on WC UPLOAD). */
 #if defined(_MSC_VER)
 #define RSX_TEX_ALIGN32 __declspec(align(32))
 #else

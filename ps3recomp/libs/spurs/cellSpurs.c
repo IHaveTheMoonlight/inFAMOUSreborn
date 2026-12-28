@@ -3007,6 +3007,9 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
     const LONGLONG sf = spurs_tsc_freq();
     const LONGLONG dl = spurs_tsc_now() + (LONGLONG)cus * sf / 1000000;
     const LONGLONG yield_span = 100 * sf / 1000000;
+    const int stats = spurs_stats_on();
+    const int hot_poll_us = hotpoll ? spurs_hot_poll_us() : 0;
+    const int v221a_hot = hotpoll ? (v221a_on() && v221a_env(1)) : 0;
     for (unsigned k = 0; k < (hot ? 1024u : 64u); k++) {
         if (p) {
             InterlockedIncrement(&lp->ch_epoch);
@@ -3019,16 +3022,18 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
             int waited = 0;
             /* v147 hot poll: while the PPU waits on this workload, spin-poll instead of sleeping until a busy run ends */
             if (hotpoll && (g_tw_wid_n[wid] > 0 || g_tw_wid_n[16] > 0 ||
-                            (!(v221a_on() && v221a_env(1)) && g_spurs_ppu_tw > 0))) {   /* v221A V221A_HOT: waited wid only */
+                            (!v221a_hot && g_spurs_ppu_tw > 0))) {   /* v221A V221A_HOT: waited wid only */
                 InterlockedIncrement(&lp->hot_idle);
                 const LONGLONG p0 = spurs_tsc_now();
-                const LONGLONG pdl = p0 + (LONGLONG)spurs_hot_poll_us() * sf / 1000000;
+                const LONGLONG pdl = p0 + (LONGLONG)hot_poll_us * sf / 1000000;
                 const LONGLONG yield_at = p0 + yield_span;
                 int leave = 0;
-                for (unsigned sk = 1; ; sk++) {
+                unsigned sk = 0;
+                for (;;) {
                     if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) != e) break;                              /* a busy run finished: re-run now */
                     if (__atomic_load_n(&lp->hot_idle, __ATOMIC_ACQUIRE) >= __atomic_load_n(&lp->hot_active, __ATOMIC_ACQUIRE)) { leave = 1; break; }  /* every lane idle: round over */
-                    YieldProcessor();
+                    for (int b = 0; b < 8; b++) YieldProcessor();
+                    sk += 8;
                     if ((sk & 63) == 0) {
                         const LONGLONG now = spurs_tsc_now();
                         if (now >= dl) { leave = 1; break; }
@@ -3038,13 +3043,13 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
                 }
                 InterlockedDecrement(&lp->hot_idle);
                 if (leave) break;   /* exit below decrements hot_active and wakes cv_hot waiters */
-                if (spurs_stats_on()) InterlockedIncrement(&lp->st_hot_rerun);
+                if (stats) InterlockedIncrement(&lp->st_hot_rerun);
                 if (spurs_tsc_now() >= dl || !spurs_wkl_still_runs(wid, ea, arg)) break;
                 e = __atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE);
                 bjc_pm(fn, image_id, pm, sz, arg, wid, ea, lane);
                 p = g_spurs_pm_polls; sum += p;
                 if (p) v242a_twsig(wid);   /* v242A */
-                if (spurs_stats_on()) { InterlockedIncrement(&lp->st_ch_re); if (!p) InterlockedIncrement(&lp->st_ch_idle); }
+                if (stats) { InterlockedIncrement(&lp->st_ch_re); if (!p) InterlockedIncrement(&lp->st_ch_idle); }
                 continue;
             }
             if (spurs_pool_fastwake_on()) {
@@ -3082,9 +3087,9 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
                 __atomic_sub_fetch(&lp->hot_waiters, 1, __ATOMIC_SEQ_CST);
                 ReleaseSRWLockExclusive(&lp->hot_lk);
             }
-            if (spurs_stats_on() && waited) InterlockedIncrement(&lp->st_hot_wait);
+            if (stats && waited) InterlockedIncrement(&lp->st_hot_wait);
             if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) == e) break;   /* everyone else left without new work (or deadline) */
-            if (spurs_stats_on()) InterlockedIncrement(&lp->st_hot_rerun);
+            if (stats) InterlockedIncrement(&lp->st_hot_rerun);
         }
         else if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) == e || idle_re >= 2) break;
         else idle_re++;
@@ -3093,7 +3098,7 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
         bjc_pm(fn, image_id, pm, sz, arg, wid, ea, lane);
         p = g_spurs_pm_polls; sum += p;
         if (p) v242a_twsig(wid);   /* v242A */
-        if (spurs_stats_on()) { InterlockedIncrement(&lp->st_ch_re); if (!p) InterlockedIncrement(&lp->st_ch_idle); }
+        if (stats) { InterlockedIncrement(&lp->st_ch_re); if (!p) InterlockedIncrement(&lp->st_ch_idle); }
     }
     if (hot) {
         InterlockedDecrement(&lp->hot_active);
@@ -3621,14 +3626,22 @@ static DWORD WINAPI spurs_gpool_worker(LPVOID p)
 #endif
     { extern void ps3_prof_register_spu_thread(void); ps3_prof_register_spu_thread(); }
     const LONGLONG sf = spurs_tsc_freq();
+    const int stats = spurs_stats_on();
     unsigned rr = worker_id & 15u;
     int last_busy = 0;
     for (;;) {
         uint32_t m = __atomic_load_n(&s_gpool_pending, __ATOMIC_ACQUIRE);
         if (!m) {
-            /* Brief adaptive spin when recently active or PPU is actively in taskwait */
-            const int spin_us = (last_busy || __atomic_load_n(&g_spurs_ppu_tw, __ATOMIC_RELAXED) > 0)
-                              ? spurs_gpool_spin_us(low_core) : 0;
+            /* Brief adaptive spin when recently active or PPU is actively in taskwait.
+             * Only recently-busy workers get the full window; idle workers spin at most
+             * half (capped at 12 us) while the PPU waits, avoiding 8-way idle spin burn. */
+            int spin_us = 0;
+            if (last_busy) {
+                spin_us = spurs_gpool_spin_us(low_core);
+            } else if (__atomic_load_n(&g_spurs_ppu_tw, __ATOMIC_RELAXED) > 0) {
+                spin_us = spurs_gpool_spin_us(low_core) / 2;
+                if (spin_us > 12) spin_us = 12;
+            }
             if (spin_us) {
                 const LONGLONG dl = spurs_tsc_now() + (LONGLONG)spin_us * sf / 1000000;
                 const unsigned chk_mask = (spin_us <= 20) ? 31u : 63u;
@@ -3697,7 +3710,6 @@ static DWORD WINAPI spurs_gpool_worker(LPVOID p)
         if (idx == tgt - 1)
             __atomic_fetch_and(&s_gpool_pending, ~(1u << wid), __ATOMIC_RELEASE);
         if (idx >= tgt) continue;
-        const int stats = spurs_stats_on();
         spurs_gpool_exec_slot(lp, (u32)idx, stats);
         last_busy = (lp->res[idx].polls != 0);
     }
@@ -3800,9 +3812,16 @@ static inline void spurs_lane_pool_kick(
         if (tgt > 0) {
             const u32 wbit = lp->sh_wid;
             __atomic_fetch_or(&s_gpool_pending, 1u << wbit, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&s_gpool_waiters, __ATOMIC_SEQ_CST) > 0) {
+            const long waiters = __atomic_load_n(&s_gpool_waiters, __ATOMIC_SEQ_CST);
+            if (waiters > 0) {
                 __atomic_add_fetch(&s_gpool_wake_seq, 1, __ATOMIC_RELEASE);
-                WakeByAddressAll((PVOID)&s_gpool_pending);
+                if (tgt == 1) {
+                    WakeByAddressSingle((PVOID)&s_gpool_pending);
+                } else if (tgt <= 2 && waiters > tgt) {
+                    for (long i = 0; i < tgt; i++) WakeByAddressSingle((PVOID)&s_gpool_pending);
+                } else {
+                    WakeByAddressAll((PVOID)&s_gpool_pending);
+                }
             }
         }
         return;

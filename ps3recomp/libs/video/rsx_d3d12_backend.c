@@ -13706,14 +13706,19 @@ static void render_frame_exec(void)
         dr->shkey = 0;   /* Wave 38E: shz[] only read when shkey bit is set */
         dr->srv_src = _d; dr->srv_src_frame = s_rf_frame_no;
         dr->tex_rt_mask = 0;
-        /* Wave 49C: Bindless VPTEX fast-path (skips srv_alias & all per-draw SRV descriptor copies!). */
+        /* Wave 49C/51: Bindless VPTEX fast-path (skips srv_alias & all per-draw SRV descriptor copies!). */
+        static u64 _bt_st_ok = 0, _bt_st_bad = 0, _bt_st_meta = 0, _bt_st_cube = 0, _bt_st_fmt = 0;
+        static u64 _bt_st_sh = 0, _bt_st_rt = 0, _bt_st_zs = 0, _bt_st_scr = 0, _bt_st_sub = 0;
+        static u64 _bt_st_rem = 0, _bt_st_up = 0, _bt_st_pso = 0, _bt_st_rep = 0;
         const u32 _cube_mask = dr_cube_mask(dr);
         int _bt_ok = 0;
         u32* _bt_dst = (s_bt_on && s_bt_meta_map[fi]) ? (s_bt_meta_map[fi] + _d * BT_META_WORDS) : NULL;
         if (_bt_dst) _bt_dst[0] = dr->vcb_slot;
-        if (__builtin_expect(_bt_dst && _pre_pack && dr->fp_meta_valid && dr->fp_addr &&
-                             !_rtt_viewrt && _cube_mask == 0u &&
-                             !bt_bad_has(dr->fp_code_hash ^ 0xB0FFE7EDu), 1)) {
+        if (_bt_dst && _pre_pack && dr->fp_addr && !_rtt_viewrt) {
+            if (!dr->fp_meta_valid) _bt_st_meta++;
+            else if (_cube_mask != 0u) _bt_st_cube++;
+            else if (bt_bad_has(dr->fp_code_hash ^ 0xB0FFE7EDu)) _bt_st_bad++;
+            else {
             u32 _bm = dr->fp_tex_mask & 0xFFFFu;
             u16 _tslots[RSX_D3D_TEX_UNITS];
             for (int _ti = 0; _ti < RSX_D3D_TEX_UNITS; _ti++) _tslots[_ti] = (u16)BT_NULL_TEX_SLOT;
@@ -13727,26 +13732,31 @@ static void render_frame_exec(void)
                 if (!dtex[_u].off || dtex[_u].cube ||
                     !(_bf == 0x81u || _bf == 0x85u || _bf == 0x8Bu ||
                       (_bf == 0x95u && tex95_upload()) || (_bf >= 0x86u && _bf <= 0x88u))) {
-                    _all_ok = 0; break;
+                    _bt_st_fmt++; _all_ok = 0; break;
                 }
-                if (_shadows_frame && _u < 4 && _bf >= 0x90u && _bf <= 0x93u) { _all_ok = 0; break; }
-                if (off_rt_latest(dtex[_u].raw) >= 0) { _all_ok = 0; break; }
+                if (_shadows_frame && _u < 4 && _bf >= 0x90u && _bf <= 0x93u) { _bt_st_sh++; _all_ok = 0; break; }
+                if (off_rt_latest(dtex[_u].raw) >= 0) { _bt_st_rt++; _all_ok = 0; break; }
                 if (_zs_frame && _bf == 0x85u) {
                     int _zi = zs_find_off(dtex[_u].raw & 0x7FFFFFFFu, dtex[_u].w, dtex[_u].h);
                     if (_zi < 0 && (dtex[_u].raw & 0x80000000u)) _zi = zs_find_off(dtex[_u].raw, dtex[_u].w, dtex[_u].h);
-                    if (_zi >= 0) { _all_ok = 0; break; }
+                    if (_zi >= 0) { _bt_st_zs++; _all_ok = 0; break; }
                 }
                 if (s_screen_copy && dtex[_u].w == s_d3d.width && dtex[_u].h == s_d3d.height &&
-                    !(_bf == 0x81u || _bf == 0x8Bu || (_bf >= 0x86u && _bf <= 0x88u))) { _all_ok = 0; break; }
-                if (s_subvp_n) { _all_ok = 0; break; }
+                    !(_bf == 0x81u || _bf == 0x8Bu || (_bf >= 0x86u && _bf <= 0x88u))) { _bt_st_scr++; _all_ok = 0; break; }
+                if (s_subvp_n) {
+                    int _shit = 0;
+                    for (int _si = 0; _si < s_subvp_n; _si++)
+                        if (s_subvp[_si].res && s_subvp[_si].w == dtex[_u].w && s_subvp[_si].h == dtex[_u].h) { _shit = 1; break; }
+                    if (_shit) { _bt_st_sub++; _all_ok = 0; break; }
+                }
                 if (_bf != 0x81u && rsx_remap_to_d3d(dtex[_u].ctrl1, _bf) != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
-                    _all_ok = 0; break;
+                    _bt_st_rem++; _all_ok = 0; break;
                 }
                 double _tt = perf_on() ? perf_now() : 0.0;
                 int _ts = vp_upload_tex_slot(dtex[_u].off, dtex[_u].w, dtex[_u].h, dtex[_u].fmt, 0, dtex[_u].mips);
                 if (perf_on()) { s_perf_tex += perf_now() - _tt; s_perf_ntex++;
                     s_perf_texbytes += (u64)dtex[_u].w * dtex[_u].h * 4u; }
-                if (_ts < 0 || _ts >= BT_NULL_TEX_SLOT || s_d3d.vp_tex[_ts].cube) { _all_ok = 0; break; }
+                if (_ts < 0 || _ts >= BT_NULL_TEX_SLOT || s_d3d.vp_tex[_ts].cube) { _bt_st_up++; _all_ok = 0; break; }
                 _tslots[_u] = (u16)_ts;
             }
             if (_all_ok) {
@@ -13754,9 +13764,33 @@ static void render_frame_exec(void)
                 for (int _pi = 0; _pi < 8; _pi++)
                     _bt_dst[2 + _pi] = (u32)_tslots[_pi * 2] | ((u32)_tslots[_pi * 2 + 1] << 16);
                 _bt_ok = 1;
+                _bt_st_ok++;
                 _srv_aliased++;
+                if (s_rf_frame_no / 600u != _bt_st_rep) {
+                    _bt_st_rep = s_rf_frame_no / 600u;
+                    fprintf(stderr, "[BTEX_STAT] ok=%llu bad=%llu meta=%llu cube=%llu fmt=%llu sh=%llu rt=%llu zs=%llu scr=%llu sub=%llu rem=%llu up=%llu pso=%llu%c",
+                            (unsigned long long)_bt_st_ok, (unsigned long long)_bt_st_bad, (unsigned long long)_bt_st_meta,
+                            (unsigned long long)_bt_st_cube, (unsigned long long)_bt_st_fmt, (unsigned long long)_bt_st_sh,
+                            (unsigned long long)_bt_st_rt, (unsigned long long)_bt_st_zs, (unsigned long long)_bt_st_scr,
+                            (unsigned long long)_bt_st_sub, (unsigned long long)_bt_st_rem, (unsigned long long)_bt_st_up,
+                            (unsigned long long)_bt_st_pso, 10);
+                    _bt_st_ok = _bt_st_bad = _bt_st_meta = _bt_st_cube = _bt_st_fmt = _bt_st_sh = 0;
+                    _bt_st_rt = _bt_st_zs = _bt_st_scr = _bt_st_sub = _bt_st_rem = _bt_st_up = _bt_st_pso = 0;
+                }
                 goto bt_skip_srv;
             }
+            }
+        }
+        if (_bt_dst && s_rf_frame_no / 600u != _bt_st_rep) {
+            _bt_st_rep = s_rf_frame_no / 600u;
+            fprintf(stderr, "[BTEX_STAT] ok=%llu bad=%llu meta=%llu cube=%llu fmt=%llu sh=%llu rt=%llu zs=%llu scr=%llu sub=%llu rem=%llu up=%llu pso=%llu%c",
+                    (unsigned long long)_bt_st_ok, (unsigned long long)_bt_st_bad, (unsigned long long)_bt_st_meta,
+                    (unsigned long long)_bt_st_cube, (unsigned long long)_bt_st_fmt, (unsigned long long)_bt_st_sh,
+                    (unsigned long long)_bt_st_rt, (unsigned long long)_bt_st_zs, (unsigned long long)_bt_st_scr,
+                    (unsigned long long)_bt_st_sub, (unsigned long long)_bt_st_rem, (unsigned long long)_bt_st_up,
+                    (unsigned long long)_bt_st_pso, 10);
+            _bt_st_ok = _bt_st_bad = _bt_st_meta = _bt_st_cube = _bt_st_fmt = _bt_st_sh = 0;
+            _bt_st_rt = _bt_st_zs = _bt_st_scr = _bt_st_sub = _bt_st_rem = _bt_st_up = _bt_st_pso = 0;
         }
 bt_legacy_fallback:
         /* v46 SRV_ALIAS (default 1, 0 = off): 16 unit resolutions + descriptor writes per draw were
@@ -14145,6 +14179,7 @@ bt_skip_srv:
             if (__builtin_expect(_bt_ok && dr->pso_memo == NULL, 0)) {
                 /* Bindless ps_5_1 rewrite/compile declined this FP: retry via legacy ps_5_0 + t0..t15. */
                 _bt_ok = 0;
+                _bt_st_pso++;
                 _aliased = 0; _aliased_subset = 0;
                 goto bt_legacy_fallback;
             }

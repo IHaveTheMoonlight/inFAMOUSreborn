@@ -11081,17 +11081,29 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
             __builtin_prefetch(&s_rmt_recs[d + 4u], 0, 1);
         const RmtRec* r = &s_rmt_recs[d];
         const u16 f = r->flags;
-        /* Wave 39E: consecutive identical-state indexed MDI draw fast-path (skips all 12 state compares). */
+        /* Wave 39E / Wave 46: consecutive identical-state indexed draw fast-path (skips all 12 state compares).
+         * Works for BOTH mdi_on==1 (ExecuteIndirect) and mdi_on==0 (native Windows/NVIDIA direct cbuffer(b0) path). */
         if (__builtin_expect((f & RMTF_BATCH_CONT) && bc_ok, 1)) {
             if (cur_rt >= 0) { last_drawn_slot = cur_rt; last_drawn_idx = d; }
             if (telem_on) { st_batch_cb++; st_draws++; }
-            if (__builtin_expect(mdi_run_len == 1u, 0)) {
-                mdi_run_start = mdi_cursor;
-                mdi_dst = mdi_args + mdi_run_start;
-                *mdi_dst++ = mdi_first;
+            if (mdi_on) {
+                if (__builtin_expect(mdi_run_len == 1u, 0)) {
+                    mdi_run_start = mdi_cursor;
+                    mdi_dst = mdi_args + mdi_run_start;
+                    *mdi_dst++ = mdi_first;
+                }
+                rmt_mdi_write_zero_vbase(mdi_dst++, r);
+                mdi_run_len++;
+            } else {
+                if (r->vcb_slot != cur_vcb_slot) {
+                    cl->lpVtbl->SetGraphicsRootConstantBufferView(cl, 0,
+                        vcb_frame_base + (u64)r->vcb_slot * VP_CB_STRIDE);
+                    cur_vcb_slot = r->vcb_slot;
+                    st_vcb++;
+                }
+                cl->lpVtbl->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, 0, 0);
+                if (telem_on) st_exec_calls++;
             }
-            rmt_mdi_write_zero_vbase(mdi_dst++, r);
-            mdi_run_len++;
             continue;
         }
         if (__builtin_expect(!(f & RMTF_VP), 0)) { bc_ok = 0; continue; }
@@ -11523,16 +11535,20 @@ static void rmt_record_chunk(const RmtShared* sh, RmtChunkJob* jb)
                                 RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
             } else {
                 RMT_FLUSH_MDI();
-                bc_ok = 0;
                 const UINT sinst = mdi_on ? r->vcb_slot : 0u;
                 cl->lpVtbl->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, (INT)vbase, sinst);
                 if (telem_on) st_exec_calls++;
                 /* v166 signed blend pass N (pre-resolved in rmt_plan_chunks) */
                 if (__builtin_expect((f & RMTF_PSO_NEG) != 0, 0)) {
+                    bc_ok = 0;
                     ID3D12PipelineState* const pn = s_rmt_pso_neg[d];
                     if (pn != bound_pso) { cl->lpVtbl->SetPipelineState(cl, pn); bound_pso = pn; }
                     cl->lpVtbl->DrawIndexedInstanced(cl, r->draw_count, 1, r->ib_first, (INT)vbase, sinst);
                     if (telem_on) st_exec_calls++;
+                } else {
+                    bc_ok = (!mdi_on && vc_gpu_va != 0 && r->vb_chunk == VC_CHUNK_ID &&
+                             !(f & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
+                                    RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
                 }
             }
         } else {
@@ -11711,7 +11727,6 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
     const int disp_rt_on = sh->disp_rt_enabled;
     const int zs_on_f = sh->zs_enabled;
     const int fib_ok = sh->frame_ib_bound;
-    const int mdi_on_p = s_mdi_on;
 
     u32 last_zoff = 0, last_zw = 0, last_zh = 0;
     int last_zs = -1;
@@ -11872,7 +11887,10 @@ static int rmt_plan_chunks(const RmtShared* sh, int nw)
         r->ib_kind = (s8)ib_kind;
         r->pad = 0;
         {
-            const int bc_elig = (mdi_on_p && ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
+            if (pso_use != p1_pso) cost += 3u;
+            if (srv_s != p1_srv) cost += 3u;
+            if (dr->fcb_slot != p1_fcb) cost += 2u;
+            const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
                 !(fl & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
                         RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
             const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY));
@@ -13266,11 +13284,9 @@ static void render_frame_exec(void)
                 if (st_ < 0 || st_ >= _pre_samp_n) st_ = 0;
                 ID3D12PipelineState* const pso_use = dr->pso_memo ? dr->pso_memo : _pre_vpso;
                 const u32 srv_s = (dr->srv_src_frame == s_rf_frame_no && dr->srv_src <= _d) ? dr->srv_src : _d;
-                if (_pre_mdi_on) {
-                    if (pso_use != _pp_pso) { cost += 3u; _pp_pso = pso_use; }
-                    if (srv_s != _pp_srv) { cost += 3u; _pp_srv = srv_s; }
-                    if (dr->fcb_slot != _pp_fcb) { cost += 2u; _pp_fcb = dr->fcb_slot; }
-                }
+                if (pso_use != _pp_pso) { cost += 3u; _pp_pso = pso_use; }
+                if (srv_s != _pp_srv) { cost += 3u; _pp_srv = srv_s; }
+                if (dr->fcb_slot != _pp_fcb) { cost += 2u; _pp_fcb = dr->fcb_slot; }
                 const u16 vb_stride_c = (u16)((dr->vb_stride >= 16u && dr->vb_stride <= 256u) ? dr->vb_stride : 256u);
                 /* Wave 40E: pack zmm & vp_xywh before storing as 8B words to avoid 4x u16 -> u64 STLF stall */
                 u64 zmm; memcpy(&zmm, &dr->zmin, 8);
@@ -13294,7 +13310,7 @@ static void render_frame_exec(void)
                 r->ib_kind = (s8)ib_kind;
                 r->pad = 0;
                 {
-                    const int bc_elig = (_pre_mdi_on && ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
+                    const int bc_elig = (ib_kind >= 0 && dr->vb_chunk == VC_CHUNK_ID &&
                         !(fl & (RMTF_SLOW | RMTF_MRT | RMTF_CLEAR | RMTF_FULL_VP | RMTF_DISP_REC |
                                 RMTF_DB | RMTF_SHKEY | RMTF_TEX_RT | RMTF_PSO_NEG)));
                     const u16 bc_fl = (u16)(fl & (RMTF_RT_OFF_NZ | RMTF_ZS_DIRTY));

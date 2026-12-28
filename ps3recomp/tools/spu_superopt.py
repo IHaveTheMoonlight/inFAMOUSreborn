@@ -2567,6 +2567,8 @@ def transform_file(src, max_sb=48, enable_merge=True):
         sb_fwd_decls.append('#include "spu_eDF40_vm.h"')
     if has_ebac8_vm:
         sb_fwd_decls.append('#include "spu_eBAC8_vm.h"')
+    if has_ec2c0_vm:
+        sb_fwd_decls.append('#include "spu_eC2C0_vm.h"')
     for _, (sb_fn_name, _) in sb_cores.items():
         sb_fwd_decls.append('static void %s(spu_context* ctx);' % sb_fn_name)
     for lname in sorted(pure_leaves.keys()):
@@ -2760,6 +2762,10 @@ def transform_file(src, max_sb=48, enable_merge=True):
                 out_lines.append('\t    if (__builtin_expect(ctx->gpr[3]._u32[0] == 0u, 1)) { ctx->steps++; SPU_RET(ctx); }')
                 out_lines.append('\t    ctx->pc = 0xF630; SPU_XFER(ctx, jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F630);')
                 out_lines.append('\t}')
+                out_lines.append('#endif')
+            elif name == 'jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000F8C0':
+                out_lines.append('#if defined(__SSE4_1__) && defined(__FMA__) && defined(SPU__FSIMD) && SPU__FSIMD')
+                out_lines.append('\tif (__builtin_expect(spu_nk_eC2C0_F8C0(ctx), 1)) { ctx->pc = 0xFDE0; SPU_XFER(ctx, jobmod_2e6aac472eee_eC2C0_rc_spu_func_0000FDE0); }')
                 out_lines.append('#endif')
             elif name == 'jobmod_0308a0f1346d_e4E10_rc_spu_func_000044B8':
                 # Inject native 64x32 wave dispersion loop right before loc_000044B8 and jump to post-loop tail!

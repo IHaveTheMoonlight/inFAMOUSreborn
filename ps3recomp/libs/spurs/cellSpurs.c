@@ -2277,13 +2277,14 @@ static inline int spurs_tw_boost_wid(u32 w) { return (g_abx & 0x04) && w < 16 &&
  * path outside the normal policy-module quantum. */
 static struct { _Alignas(64) volatile LONG gen; } s_tw_event_gen[17];
 static volatile LONG s_tw_event_waits, s_tw_event_wakes, s_tw_event_timeouts;
-/* v228 TASKWAIT_ADAPT: TASKWAIT_EVENT proved too coarse for the city path: a
- * kernel wait saved CPU but cost throughput.  Keep polling the real guest
- * predicate, but progressively increase PAUSE density only after a wait has
- * already missed the short latency window.  There are no sleeps, yields or
- * synthetic completions here, so the next rescan is always bounded by at most
- * 64 PAUSEs.  TASKWAIT_ADAPT_PHASE selects alternating PS3_AB phases (0=even,
- * 1=odd) so this can be measured independently of the legacy mask/ABX knobs. */
+/* v228/53E TASKWAIT_ADAPT (default ON; TASKWAIT_ADAPT=0 disables): TASKWAIT_EVENT
+ * proved too coarse for the city path: a kernel wait saved CPU but cost throughput.
+ * Keep polling the real guest predicate, but progressively increase PAUSE density
+ * only after a wait has already missed the short latency window.  There are no
+ * sleeps, yields or synthetic completions here, so the next rescan is always
+ * bounded by at most 64 PAUSEs.  TASKWAIT_ADAPT_PHASE selects alternating PS3_AB
+ * phases (0=even, 1=odd) so this can be measured independently of the legacy
+ * mask/ABX knobs. */
 static volatile LONG64 s_tw_adapt_scans, s_tw_adapt_pauses, s_tw_adapt_waits;
 static int taskwait_adapt_active(void)
 {
@@ -2292,7 +2293,7 @@ static int taskwait_adapt_active(void)
     if (__builtin_expect(on < 0, 0)) {
         const char* e = getenv("TASKWAIT_ADAPT");
         const char* p = getenv("TASKWAIT_ADAPT_PHASE");
-        on = (e && *e == '1') ? 1 : 0;
+        on = (e && *e == '0') ? 0 : 1;   /* Wave 53E: default ON (TASKWAIT_ADAPT=0 disables) */
         phase = (p && *p) ? atoi(p) : -1;
         fprintf(stderr, "[spurs-kern] v228 TASKWAIT_ADAPT %s (pause-only tiers after 256/1024 rescans; A/B parity %d)\n",
                 on ? "ON" : "off", phase);
@@ -2538,7 +2539,53 @@ extern SPU_THREAD_LOCAL unsigned long long g_spu_spin_polls;
 static struct LanePool* s_lp_all[16];
 static u32 spurs_hot_wids(void);
 static u32 v241a_hotx(void);
-/* Wave 32 SPURS_POOL_FASTWAKE (default 1; 0 = exact legacy SRW+CV pool wake/join and 50 us ABX 0x08 clamp).
+/* Wave 52/53E: calibrated TSC clock (x86-64 invariant TSC; QPC fallback on non-x86).
+ * Used by spurs_kernel_thread, spurs_lane_spin and tw_now_us to eliminate Wine/OS
+ * QueryPerformanceCounter syscalls on hot spin/wait paths. */
+#if defined(__x86_64__) || defined(_M_X64)
+static volatile LONGLONG s_spurs_tsc_hz = 0;
+static volatile int s_spurs_tsc_init = 0;
+static LONGLONG spurs_tsc_freq_slow(void)
+{
+    LONGLONG f = __atomic_load_n(&s_spurs_tsc_hz, __ATOMIC_ACQUIRE);
+    if (f > 0) return f;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&s_spurs_tsc_init, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        LARGE_INTEGER qf, q0, q1;
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        const unsigned long long c0 = __rdtsc();
+        const LONGLONG target = qf.QuadPart / 200; /* 5 ms one-time calibration */
+        do { QueryPerformanceCounter(&q1); } while (q1.QuadPart - q0.QuadPart < target);
+        const unsigned long long c1 = __rdtsc();
+        const LONGLONG dq = q1.QuadPart - q0.QuadPart;
+        LONGLONG hz = (dq > 0 && c1 > c0)
+            ? (LONGLONG)((double)(c1 - c0) * (double)qf.QuadPart / (double)dq)
+            : qf.QuadPart;
+        if (hz <= 0) hz = qf.QuadPart;
+        __atomic_store_n(&s_spurs_tsc_hz, hz, __ATOMIC_RELEASE);
+        return hz;
+    }
+    while ((f = __atomic_load_n(&s_spurs_tsc_hz, __ATOMIC_ACQUIRE)) <= 0) YieldProcessor();
+    return f;
+}
+static inline LONGLONG spurs_tsc_freq(void)
+{
+    LONGLONG f = __atomic_load_n(&s_spurs_tsc_hz, __ATOMIC_RELAXED);
+    return __builtin_expect(f > 0, 1) ? f : spurs_tsc_freq_slow();
+}
+static inline LONGLONG spurs_tsc_now(void) { return (LONGLONG)__rdtsc(); }
+#else
+static inline LONGLONG spurs_tsc_freq(void)
+{
+    static LONGLONG s_qf = 0;
+    if (__builtin_expect(!s_qf, 0)) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qf = f.QuadPart; }
+    return s_qf;
+}
+static inline LONGLONG spurs_tsc_now(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
+#endif
+/* Wave 32/53E SPURS_POOL_FASTWAKE (default auto: ON for >= 8 logical CPUs, off below;
+ * explicit 0 = exact legacy SRW+CV pool wake/join and 50 us ABX 0x08 clamp).
  * Cross-vendor portable (AMD/NVIDIA/Intel, Windows & Wine/Proton):
  *  1. Lock-free WaitOnAddress/WakeByAddressAll for LanePool gen (when v242_w == 0),
  *     WaitOnAddress/WakeByAddressSingle for done, and WaitOnAddress/WakeByAddressAll
@@ -2558,7 +2605,7 @@ static int spurs_pool_fastwake_on(void)
     int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("SPURS_POOL_FASTWAKE");
-        v = (e && *e == '1') ? 1 : 0;
+        v = (e && *e) ? (*e == '1') : (v242a_ncpu_cached() >= 8);
         if (__atomic_exchange_n(&on, v, __ATOMIC_RELEASE) < 0)
             fprintf(stderr, "[spurs-kern] w32 SPURS_POOL_FASTWAKE %s (lock-free pool wake/join, pre-wake on taskwait/RCS, hot/explicit spin clamp fix)\n",
                     v ? "ON" : "off");
@@ -2657,23 +2704,20 @@ static void spurs_lane_spin(volatile long* p, long v, int ne, int us)
     if (ne ? (__atomic_load_n(p, __ATOMIC_ACQUIRE) != v)
            : (__atomic_load_n(p, __ATOMIC_ACQUIRE) >= v))
         return;
-    static LONGLONG s_f = 0;
-    LONGLONG sf = __atomic_load_n(&s_f, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!sf, 0)) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); sf = f.QuadPart; __atomic_store_n(&s_f, sf, __ATOMIC_RELEASE); }
-    LARGE_INTEGER q; QueryPerformanceCounter(&q);
-    const LONGLONG dl = q.QuadPart + (LONGLONG)us * sf / 1000000;
+    const LONGLONG sf = spurs_tsc_freq();
+    const LONGLONG dl = spurs_tsc_now() + (LONGLONG)us * sf / 1000000;
     const unsigned chk_mask = (us <= 16) ? 15u : 63u;
     if (ne) {
         for (unsigned k = 1; ; k++) {
             if (__atomic_load_n(p, __ATOMIC_ACQUIRE) != v) return;
             YieldProcessor();
-            if ((k & chk_mask) == 0) { QueryPerformanceCounter(&q); if (q.QuadPart >= dl) return; }
+            if ((k & chk_mask) == 0) { if (spurs_tsc_now() >= dl) return; }
         }
     } else {
         for (unsigned k = 1; ; k++) {
             if (__atomic_load_n(p, __ATOMIC_ACQUIRE) >= v) return;
             YieldProcessor();
-            if ((k & chk_mask) == 0) { QueryPerformanceCounter(&q); if (q.QuadPart >= dl) return; }
+            if ((k & chk_mask) == 0) { if (spurs_tsc_now() >= dl) return; }
         }
     }
 }
@@ -4184,10 +4228,8 @@ static SPU_PM_TLS int t_tw_marked;
 static long long s_tw_n, s_tw_us, s_tw_max, s_tw_fast, s_tw_win0, s_tw_spins;
 static long long tw_now_us(void)
 {
-    static LONGLONG f = 0; LARGE_INTEGER q;
-    if (!f) { LARGE_INTEGER ff; QueryPerformanceFrequency(&ff); f = ff.QuadPart; }
-    QueryPerformanceCounter(&q);
-    return (long long)(q.QuadPart / f) * 1000000LL + (long long)(q.QuadPart % f) * 1000000LL / f;
+    /* Wave 53E: calibrated TSC (0 Wine/OS syscalls on the ~1,800/s taskwait hooks). */
+    return (long long)((double)spurs_tsc_now() * 1000000.0 / (double)spurs_tsc_freq());
 }
 /* v97f [TWCUR]: WHICH workload the PPU's CTaskMgr wait (func_0041FC38 -> func_0041D028) waits on.
  * The waited object's first word is the task list = the workload's data EA (wklInfo arg; the cursor
@@ -4800,50 +4842,6 @@ static long ps3_spurs_kick_wid(int w)
  * the w3 thread also gave its CPU away: SwitchToThread after EVERY busy pass (~11k/s) at ABOVE_NORMAL among ~20
  * busy P-core threads, plus timed naps when idle (16% of its samples). Hot: HIGHEST priority, never yields after
  * a busy pass, spins (PAUSE) up to 2 ms after the last work before it naps -> one logical CPU acts as the SPU. */
-/* Wave 52: calibrated TSC clock for spurs_kernel_thread (x86-64 invariant TSC; QPC fallback
- * on non-x86). Eliminates ~630k/s Wine/OS QueryPerformanceCounter syscalls across kernel threads. */
-#if defined(__x86_64__) || defined(_M_X64)
-static volatile LONGLONG s_spurs_tsc_hz = 0;
-static volatile int s_spurs_tsc_init = 0;
-static LONGLONG spurs_tsc_freq_slow(void)
-{
-    LONGLONG f = __atomic_load_n(&s_spurs_tsc_hz, __ATOMIC_ACQUIRE);
-    if (f > 0) return f;
-    int expected = 0;
-    if (__atomic_compare_exchange_n(&s_spurs_tsc_init, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        LARGE_INTEGER qf, q0, q1;
-        QueryPerformanceFrequency(&qf);
-        QueryPerformanceCounter(&q0);
-        const unsigned long long c0 = __rdtsc();
-        const LONGLONG target = qf.QuadPart / 200; /* 5 ms one-time calibration */
-        do { QueryPerformanceCounter(&q1); } while (q1.QuadPart - q0.QuadPart < target);
-        const unsigned long long c1 = __rdtsc();
-        const LONGLONG dq = q1.QuadPart - q0.QuadPart;
-        LONGLONG hz = (dq > 0 && c1 > c0)
-            ? (LONGLONG)((double)(c1 - c0) * (double)qf.QuadPart / (double)dq)
-            : qf.QuadPart;
-        if (hz <= 0) hz = qf.QuadPart;
-        __atomic_store_n(&s_spurs_tsc_hz, hz, __ATOMIC_RELEASE);
-        return hz;
-    }
-    while ((f = __atomic_load_n(&s_spurs_tsc_hz, __ATOMIC_ACQUIRE)) <= 0) YieldProcessor();
-    return f;
-}
-static inline LONGLONG spurs_tsc_freq(void)
-{
-    LONGLONG f = __atomic_load_n(&s_spurs_tsc_hz, __ATOMIC_RELAXED);
-    return __builtin_expect(f > 0, 1) ? f : spurs_tsc_freq_slow();
-}
-static inline LONGLONG spurs_tsc_now(void) { return (LONGLONG)__rdtsc(); }
-#else
-static inline LONGLONG spurs_tsc_freq(void)
-{
-    static LONGLONG s_qf = 0;
-    if (__builtin_expect(!s_qf, 0)) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_qf = f.QuadPart; }
-    return s_qf;
-}
-static inline LONGLONG spurs_tsc_now(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
-#endif
 static int spurs_inst1_hot(void)
 {
     static int v = -1;
@@ -5041,26 +5039,30 @@ static DWORD WINAPI spurs_kernel_thread(LPVOID p)
                     t_last_busy = now_q;
                     k_hot_idle = 0;
                 } else {
-                    /* Wave 52: adaptive TSC-paced PAUSE backoff (2 -> 4 -> 8 -> 16 -> max_us, default 25 us).
+                    /* Wave 52/53E: adaptive TSC-paced PAUSE backoff (2 -> 4 -> 8 -> 16 -> 32 -> max_us, default 50 us).
                      * Cuts ~315k/s empty w3 pm_wwsjob/getllar/DMA spins & L3 coherence thrash across ALL CPUs
-                     * while keeping wakeup latency <= 25 us (<1% of a 2.67 ms 128-sample audio frame).
+                     * while keeping wakeup latency <= 50 us (<2% of a 2.67 ms 128-sample audio frame).
                      * SPURS_INST1_IDLE_US=0 restores legacy flat 32-PAUSE spin. */
                     static long s_hot_idle_us = -1;
                     if (__builtin_expect(s_hot_idle_us < 0, 0)) {
                         const char* e = getenv("SPURS_INST1_IDLE_US");
-                        long v = e ? atol(e) : 25;
+                        long v = e ? atol(e) : 50;
                         if (v < 0) v = 0; if (v > 250) v = 250;
                         s_hot_idle_us = v;
                         fprintf(stderr, "[spurs-kern] w52 audio kernel idle PAUSE backoff max: %ld us (SPURS_INST1_IDLE_US)\n", v);
                     }
                     if (s_hot_idle_us > 0) {
                         if (k_hot_idle < 64u) k_hot_idle++;
-                        long target_us = (k_hot_idle < 2u) ? 2 : (k_hot_idle < 4u) ? 4 : (k_hot_idle < 8u) ? 8 : (k_hot_idle < 16u) ? 16 : s_hot_idle_us;
+                        long target_us = (k_hot_idle < 2u) ? 2 : (k_hot_idle < 4u) ? 4 : (k_hot_idle < 8u) ? 8 : (k_hot_idle < 16u) ? 16 : (k_hot_idle < 32u) ? 32 : s_hot_idle_us;
                         if (target_us > s_hot_idle_us) target_us = s_hot_idle_us;
                         const LONGLONG wait_t = (LONGLONG)target_us * s_freq / 1000000;
                         do {
                             for (int z = 0; z < 32; z++) YieldProcessor();
                         } while (spurs_tsc_now() - now_q < wait_t);
+                        /* Wave 53E: after ~1.5 ms of empty w3 passes, yield once every 8 idle passes
+                         * (~0.4 ms) so critical-path w6/w10/w2/main PPU can use the SMT sibling/core
+                         * without paying a 1 ms sleep. k_hot_idle resets to 0 on the next busy pass. */
+                        if (k_hot_idle >= 32u && (k_hot_idle & 7u) == 0u) SwitchToThread();
                     } else {
                         for (int z = 0; z < 32; z++) YieldProcessor();
                     }

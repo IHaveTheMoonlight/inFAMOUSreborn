@@ -2584,8 +2584,12 @@ static inline LONGLONG spurs_tsc_freq(void)
 }
 static inline LONGLONG spurs_tsc_now(void) { LARGE_INTEGER q; QueryPerformanceCounter(&q); return q.QuadPart; }
 #endif
-/* Wave 32/53E SPURS_POOL_FASTWAKE (default auto: ON for >= 8 logical CPUs, off below;
- * explicit 0 = exact legacy SRW+CV pool wake/join and 50 us ABX 0x08 clamp).
+/* Wave 32/53E SPURS_POOL_FASTWAKE (default OFF; explicit SPURS_POOL_FASTWAKE=1 opt-in;
+ * 0 = exact legacy SRW+CV pool wake/join and 50 us ABX 0x08 clamp).
+ * Wave 56A: reverted the Wave 53E default-ON (>= 8 CPUs) after production-env A/B showed
+ * it regressed 188.17 -> 171.38 FPS under SPURS_PAR_LANES: it lifted the ABX 0x08 spin
+ * clamp 50 -> 200 us, extended lane_pool_join spin floor to 400 us, and pre-woke all
+ * pool workers on every kick.
  * Cross-vendor portable (AMD/NVIDIA/Intel, Windows & Wine/Proton):
  *  1. Lock-free WaitOnAddress/WakeByAddressAll for LanePool gen (when v242_w == 0),
  *     WaitOnAddress/WakeByAddressSingle for done, and WaitOnAddress/WakeByAddressAll
@@ -2605,7 +2609,7 @@ static int spurs_pool_fastwake_on(void)
     int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     if (__builtin_expect(v < 0, 0)) {
         const char* e = getenv("SPURS_POOL_FASTWAKE");
-        v = (e && *e) ? (*e == '1') : (v242a_ncpu_cached() >= 8);
+        v = (e && *e == '1') ? 1 : 0;
         if (__atomic_exchange_n(&on, v, __ATOMIC_RELEASE) < 0)
             fprintf(stderr, "[spurs-kern] w32 SPURS_POOL_FASTWAKE %s (lock-free pool wake/join, pre-wake on taskwait/RCS, hot/explicit spin clamp fix)\n",
                     v ? "ON" : "off");
@@ -3000,11 +3004,9 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
         g_spurs_pm_polls = sum;
         return sum;
     }
-    static LONGLONG s_f = 0;
-    if (__builtin_expect(!s_f, 0)) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); s_f = f.QuadPart; }
-    LARGE_INTEGER q; QueryPerformanceCounter(&q);
-    const LONGLONG dl = q.QuadPart + (LONGLONG)cus * s_f / 1000000;
-    const LONGLONG yield_span = 100 * s_f / 1000000;
+    const LONGLONG sf = spurs_tsc_freq();
+    const LONGLONG dl = spurs_tsc_now() + (LONGLONG)cus * sf / 1000000;
+    const LONGLONG yield_span = 100 * sf / 1000000;
     for (unsigned k = 0; k < (hot ? 1024u : 64u); k++) {
         if (p) {
             InterlockedIncrement(&lp->ch_epoch);
@@ -3019,27 +3021,25 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
             if (hotpoll && (g_tw_wid_n[wid] > 0 || g_tw_wid_n[16] > 0 ||
                             (!(v221a_on() && v221a_env(1)) && g_spurs_ppu_tw > 0))) {   /* v221A V221A_HOT: waited wid only */
                 InterlockedIncrement(&lp->hot_idle);
-                QueryPerformanceCounter(&q);
-                const LONGLONG p0 = q.QuadPart;
-                const LONGLONG pdl = p0 + (LONGLONG)spurs_hot_poll_us() * s_f / 1000000;
+                const LONGLONG p0 = spurs_tsc_now();
+                const LONGLONG pdl = p0 + (LONGLONG)spurs_hot_poll_us() * sf / 1000000;
                 const LONGLONG yield_at = p0 + yield_span;
-                int leave = 0, q_fresh = 0;
+                int leave = 0;
                 for (unsigned sk = 1; ; sk++) {
                     if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) != e) break;                              /* a busy run finished: re-run now */
                     if (__atomic_load_n(&lp->hot_idle, __ATOMIC_ACQUIRE) >= __atomic_load_n(&lp->hot_active, __ATOMIC_ACQUIRE)) { leave = 1; break; }  /* every lane idle: round over */
                     YieldProcessor();
                     if ((sk & 63) == 0) {
-                        QueryPerformanceCounter(&q);
-                        if (q.QuadPart >= dl) { leave = 1; break; }
-                        if (q.QuadPart >= pdl) { q_fresh = 1; break; }        /* poll interval over: run the module again */
-                        if (q.QuadPart >= yield_at && (sk & 1023) == 0) SwitchToThread();
+                        const LONGLONG now = spurs_tsc_now();
+                        if (now >= dl) { leave = 1; break; }
+                        if (now >= pdl) break;        /* poll interval over: run the module again */
+                        if (now >= yield_at && (sk & 1023) == 0) SwitchToThread();
                     }
                 }
                 InterlockedDecrement(&lp->hot_idle);
                 if (leave) break;   /* exit below decrements hot_active and wakes cv_hot waiters */
                 if (spurs_stats_on()) InterlockedIncrement(&lp->st_hot_rerun);
-                if (!q_fresh) QueryPerformanceCounter(&q);
-                if (q.QuadPart >= dl || !spurs_wkl_still_runs(wid, ea, arg)) break;
+                if (spurs_tsc_now() >= dl || !spurs_wkl_still_runs(wid, ea, arg)) break;
                 e = __atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE);
                 bjc_pm(fn, image_id, pm, sz, arg, wid, ea, lane);
                 p = g_spurs_pm_polls; sum += p;
@@ -3059,8 +3059,7 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
                         if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_SEQ_CST) != e ||
                             __atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) >= __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST))
                             break;
-                        QueryPerformanceCounter(&q);
-                        if (q.QuadPart >= dl) break;
+                        if (spurs_tsc_now() >= dl) break;
                         waited = 1;
                         WaitOnAddress((volatile VOID*)&lp->hot_wake_seq, &ws, sizeof(ws), 1);
                     }
@@ -3075,8 +3074,7 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
                     WakeAllConditionVariable(&lp->cv_hot);
                 while (__atomic_load_n(&lp->ch_epoch, __ATOMIC_SEQ_CST) == e &&
                        __atomic_load_n(&lp->hot_idle, __ATOMIC_SEQ_CST) < __atomic_load_n(&lp->hot_active, __ATOMIC_SEQ_CST)) {
-                    QueryPerformanceCounter(&q);
-                    if (q.QuadPart >= dl) break;
+                    if (spurs_tsc_now() >= dl) break;
                     waited = 1;
                     SleepConditionVariableSRW(&lp->cv_hot, &lp->hot_lk, 1, 0);
                 }
@@ -3090,8 +3088,7 @@ static unsigned spurs_lane_run_chain(struct LanePool* lp, spu_lifted_entry_fn fn
         }
         else if (__atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE) == e || idle_re >= 2) break;
         else idle_re++;
-        QueryPerformanceCounter(&q);
-        if (q.QuadPart >= dl || !spurs_wkl_still_runs(wid, ea, arg)) break;
+        if (spurs_tsc_now() >= dl || !spurs_wkl_still_runs(wid, ea, arg)) break;
         e = __atomic_load_n(&lp->ch_epoch, __ATOMIC_ACQUIRE);
         bjc_pm(fn, image_id, pm, sz, arg, wid, ea, lane);
         p = g_spurs_pm_polls; sum += p;
@@ -3596,6 +3593,23 @@ static inline void spurs_gpool_exec_slot(struct LanePool* lp, u32 idx, int stats
     }
 }
 
+/* Wave 56A SPURS_GPOOL_SPIN_US (default 20 us on <= 12 CPUs, 40 us otherwise; 0 disables):
+ * shared-pool worker spin window before parking in WaitOnAddress. */
+static int spurs_gpool_spin_us(int low_core)
+{
+    static int us = -2;
+    int v = __atomic_load_n(&us, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(v == -2, 0)) {
+        const char* e = getenv("SPURS_GPOOL_SPIN_US");
+        int nv = e ? atoi(e) : (low_core ? 20 : 40);
+        if (nv < 0) nv = 0;
+        if (nv > 1000) nv = 1000;
+        __atomic_store_n(&us, nv, __ATOMIC_RELEASE);
+        v = nv;
+    }
+    return v;
+}
+
 static DWORD WINAPI spurs_gpool_worker(LPVOID p)
 {
     const u32 worker_id = (u32)(uintptr_t)p;
@@ -3606,9 +3620,7 @@ static DWORD WINAPI spurs_gpool_worker(LPVOID p)
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
     { extern void ps3_prof_register_spu_thread(void); ps3_prof_register_spu_thread(); }
-    static LONGLONG s_gf = 0;
-    LONGLONG sf = __atomic_load_n(&s_gf, __ATOMIC_ACQUIRE);
-    if (!sf) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); sf = f.QuadPart; __atomic_store_n(&s_gf, sf, __ATOMIC_RELEASE); }
+    const LONGLONG sf = spurs_tsc_freq();
     unsigned rr = worker_id & 15u;
     int last_busy = 0;
     for (;;) {
@@ -3616,17 +3628,16 @@ static DWORD WINAPI spurs_gpool_worker(LPVOID p)
         if (!m) {
             /* Brief adaptive spin when recently active or PPU is actively in taskwait */
             const int spin_us = (last_busy || __atomic_load_n(&g_spurs_ppu_tw, __ATOMIC_RELAXED) > 0)
-                              ? (low_core ? 20 : 80) : 0;
+                              ? spurs_gpool_spin_us(low_core) : 0;
             if (spin_us) {
-                LARGE_INTEGER q; QueryPerformanceCounter(&q);
-                const LONGLONG dl = q.QuadPart + (LONGLONG)spin_us * sf / 1000000;
+                const LONGLONG dl = spurs_tsc_now() + (LONGLONG)spin_us * sf / 1000000;
+                const unsigned chk_mask = (spin_us <= 20) ? 31u : 63u;
                 for (unsigned k = 1; ; k++) {
                     m = __atomic_load_n(&s_gpool_pending, __ATOMIC_ACQUIRE);
                     if (m) break;
                     YieldProcessor();
-                    if ((k & 31u) == 0u) {
-                        QueryPerformanceCounter(&q);
-                        if (q.QuadPart >= dl) break;
+                    if ((k & chk_mask) == 0u) {
+                        if (spurs_tsc_now() >= dl) break;
                     }
                 }
             }

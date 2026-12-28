@@ -9,8 +9,9 @@
  *      & 3c latency per frustum test and 2 mulps + minps/maxps per BSP node).
  *   2. Pre-bswapped BSP root offsets (bsp_p0_neg_off / bsp_p0_pos_off) + leaf-first push
  *      skip in BSP traversal.
- *   3. 64-byte e3_mat_frame (16B-aligned to avoid frame-pointer theft; removed dead
- *      w0/w2; parallel 8B mat_w with direct BE w2_be copy) + register-cached cur_mat_ref
+ *   3. 128-byte e3_mat_frame (16B-aligned to avoid frame-pointer theft; removed dead
+ *      w0/w2; parallel 8B mat_w with direct BE w2_be copy; Wave 53C caches am0..am2 +
+ *      mat_fin) + register-cached cur_mat_ref
  *      (eliminates mat_ref RMW on non-op11 push/pop and duplicate cur_mat register) +
  *      64-bit vis_lo/vis_hi mask pair (eliminates stack vis_w[4] lookup in op 6/14).
  *   4. Split op 1/2 (drops dynamic op==1 branch mispredict; skips QAABB/frustum/BSP on
@@ -20,6 +21,13 @@
  *   5. Counting sort spu_nk_e3D90_4210: 32B-aligned 4-way histograms, single-branch
  *      key-range check, AVX2 4-way sum + SSE4.1 SIMD prefix sum & BE byte-swap directly
  *      into off[]/hdr[], and tuned 4-way threshold.
+ *
+ * Wave 53C surgical optimizations (bit-exact, hardware-neutral):
+ *   1. Split aligned deep BSP traversal into ordered (hot, no cold) and unordered
+ *      (cold) specializations with child-node prefetch before the plane test.
+ *   2. Per-walk 1-entry 64 KiB page cache for single-page e3_ea_ok validation.
+ *   3. Cache am0..am2 + mat_fin in each e3_mat_frame on push; pop restores directly.
+ *   4. Bounded prefetch of the next command line and draw output slots.
  *
  * Preserves the exact 1-slot double-buffer prefetch visitation order and exact SPU
  * floating-point / rounding semantics (bit-exact under FZ+DAZ+RTZ, RN, RU, and RD).
@@ -42,11 +50,34 @@ extern uint8_t* vm_base;
 static inline __attribute__((always_inline)) int e3_ea_ok(uint32_t ea, uint32_t sz) {
     return sz > 0u && sz <= 0x4000u && (ea & 15u) == 0u && mfc_ea_range_committed((uint64_t)ea, sz);
 }
+static inline __attribute__((always_inline)) int e3_ea_ok_fast(uint32_t ea, uint32_t sz) {
+    return sz > 0u && sz <= 0x4000u && (ea & 15u) == 0u;
+}
 #else
 static inline int e3_ea_ok(uint32_t ea, uint32_t sz) {
     (void)ea; return vm_base != NULL && sz > 0u;
 }
+static inline __attribute__((always_inline)) int e3_ea_ok_fast(uint32_t ea, uint32_t sz) {
+    (void)ea; return sz > 0u;
+}
 #endif
+
+/* Per-walk 1-entry 64 KiB page cache for e3_ea_ok: a single-page aligned range
+ * inside a page already validated as committed skips the bitmap check. Cross-page,
+ * wrapping, zero-size, unaligned or oversized ranges fall through to e3_ea_ok and
+ * only valid single-page ranges update *cached_pg. */
+static inline __attribute__((always_inline)) int e3_ea_ok_cached(
+    uint32_t ea, uint32_t sz, uint32_t* cached_pg)
+{
+    if (!e3_ea_ok_fast(ea, sz)) return 0;
+    const uint32_t pg = ea >> 16;
+    const uint32_t end = ea + sz - 1u;
+    if (__builtin_expect(end >= ea && (end >> 16) == pg && pg == *cached_pg, 1))
+        return 1;
+    if (!e3_ea_ok(ea, sz)) return 0;
+    if (end >= ea && (end >> 16) == pg) *cached_pg = pg;
+    return 1;
+}
 
 static inline __attribute__((always_inline)) uint16_t e3_rd16(const uint8_t* p, uint32_t off) {
     uint16_t v;
@@ -276,8 +307,10 @@ static __attribute__((noinline, cold)) int e3_test_bsp_unaligned(
 }
 
 /* Outlined depth>=1 aligned BSP traversal: keeps stk[256] and loop body off walk_all's
- * hot L1i footprint and cuts XMM register pressure in case 1 / case 2. */
-static __attribute__((noinline, cold)) int e3_test_bsp_deep(
+ * hot L1i footprint and cuts XMM register pressure in case 1 / case 2. The ordered
+ * (finite bmin <= bmax) and unordered specializations are instantiated from one
+ * always_inline body so the inner loop has no branch on `ordered`. */
+static inline __attribute__((always_inline)) int e3_test_bsp_deep_body(
     const uint8_t* __restrict ls, uint32_t node, uint32_t stk0, uint32_t sp0,
     __m128 bmin, __m128 bmax, int ordered)
 {
@@ -291,6 +324,15 @@ static __attribute__((noinline, cold)) int e3_test_bsp_deep(
         uint64_t np;
         memcpy(&np, ls + ((node + 16u) & (SPU_LS_MASK & ~0xFu)), 8);
 
+        const uint32_t pos_raw = (uint32_t)(np >> 32);
+        const uint32_t neg_raw = (uint32_t)np;
+        const uint32_t pos_off = __builtin_bswap32(pos_raw) << 5;
+        const uint32_t neg_off = __builtin_bswap32(neg_raw) << 5;
+        if (pos_raw != 0u)
+            _mm_prefetch((const char*)(ls + ((node + pos_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
+        if (neg_raw != 0u)
+            _mm_prefetch((const char*)(ls + ((node + neg_off) & (SPU_LS_MASK & ~0xFu))), _MM_HINT_T0);
+
         const __m128 pd = _mm_shuffle_ps(pl, pl, 0xFF);
         __m128 lo;
         if (__builtin_expect(ordered, 1)) {
@@ -301,11 +343,10 @@ static __attribute__((noinline, cold)) int e3_test_bsp_deep(
         const __m128 lo_sum = _mm_add_ss(
             _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 0x55)), _mm_shuffle_ps(lo, lo, 0xAA));
         const float min_dot = _mm_cvtss_f32(_mm_sub_ss(lo_sum, pd));
-        const uint32_t pos_raw = (uint32_t)(np >> 32);
 
         if (min_dot > 0.0f) {
             if (pos_raw == 0u) return 1;
-            node += (__builtin_bswap32(pos_raw) << 5);
+            node += pos_off;
         } else {
             __m128 hi;
             if (__builtin_expect(ordered, 1)) {
@@ -316,10 +357,9 @@ static __attribute__((noinline, cold)) int e3_test_bsp_deep(
             const __m128 hi_sum = _mm_add_ss(
                 _mm_add_ss(hi, _mm_shuffle_ps(hi, hi, 0x55)), _mm_shuffle_ps(hi, hi, 0xAA));
             const float max_dot = _mm_cvtss_f32(_mm_sub_ss(hi_sum, pd));
-            const uint32_t neg_raw = (uint32_t)np;
             if (0.0f > max_dot) {
                 if (neg_raw != 0u) {
-                    node += (__builtin_bswap32(neg_raw) << 5);
+                    node += neg_off;
                 } else if (sp == 0u) {
                     return 0;
                 } else {
@@ -328,12 +368,26 @@ static __attribute__((noinline, cold)) int e3_test_bsp_deep(
             } else {
                 if (pos_raw == 0u) return 1;
                 if (neg_raw != 0u && sp < 256u) {
-                    stk[sp++] = node + (__builtin_bswap32(neg_raw) << 5);
+                    stk[sp++] = node + neg_off;
                 }
-                node += (__builtin_bswap32(pos_raw) << 5);
+                node += pos_off;
             }
         }
     }
+}
+
+static __attribute__((noinline)) int e3_test_bsp_deep_ordered(
+    const uint8_t* __restrict ls, uint32_t node, uint32_t stk0, uint32_t sp0,
+    __m128 bmin, __m128 bmax)
+{
+    return e3_test_bsp_deep_body(ls, node, stk0, sp0, bmin, bmax, 1);
+}
+
+static __attribute__((noinline, cold)) int e3_test_bsp_deep_unordered(
+    const uint8_t* __restrict ls, uint32_t node, uint32_t stk0, uint32_t sp0,
+    __m128 bmin, __m128 bmax)
+{
+    return e3_test_bsp_deep_body(ls, node, stk0, sp0, bmin, bmax, 0);
 }
 
 /* Outlined unordered (!ordered) frustum + BSP root test so the hot case 1 / case 2
@@ -354,7 +408,7 @@ static __attribute__((noinline, cold)) int e3_test_frustum_bsp_unordered(
     const __m128 fmax_dot = _mm_add_ps(_mm_add_ps(hx, hy), hz);
     if (_mm_movemask_ps(_mm_cmpgt_ps(wc->fp_d, fmax_dot)) != 0) return 0;
     if (!wc->bsp_aligned) return e3_test_bsp_unaligned(ls, wc->bsp_entry, bmin, bmax);
-    return e3_test_bsp_deep(ls, wc->bsp_entry, 0u, 0u, bmin, bmax, 0);
+    return e3_test_bsp_deep_unordered(ls, wc->bsp_entry, 0u, 0u, bmin, bmax);
 }
 
 /* Exact inline 4778 using preloaded 4-wide SoA frustum planes + peeled BSP root node (p0).
@@ -401,7 +455,7 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
 
     if (min_dot > 0.0f) {
         if (pos_off == 0u) return 1;
-        return e3_test_bsp_deep(ls, node + pos_off, 0u, 0u, bmin, bmax, 1);
+        return e3_test_bsp_deep_ordered(ls, node + pos_off, 0u, 0u, bmin, bmax);
     }
     const __m128 hi = _mm_mul_ps(pl, _mm_blendv_ps(bmax, bmin, pl));
     const __m128 hi_sum = _mm_add_ss(
@@ -410,10 +464,10 @@ static inline __attribute__((always_inline)) int e3_test_frustum_bsp_cached(
     const uint32_t neg_off = wc->bsp_p0_neg_off;
     if (0.0f > max_dot) {
         if (neg_off == 0u) return 0;
-        return e3_test_bsp_deep(ls, node + neg_off, 0u, 0u, bmin, bmax, 1);
+        return e3_test_bsp_deep_ordered(ls, node + neg_off, 0u, 0u, bmin, bmax);
     }
     if (pos_off == 0u) return 1;
-    return e3_test_bsp_deep(ls, node + pos_off, node + neg_off, (neg_off != 0u) ? 1u : 0u, bmin, bmax, 1);
+    return e3_test_bsp_deep_ordered(ls, node + pos_off, node + neg_off, (neg_off != 0u) ? 1u : 0u, bmin, bmax);
 }
 
 static inline __attribute__((always_inline)) int e3_qaabb_vis_cached(
@@ -610,7 +664,29 @@ static __attribute__((noinline, cold)) int e3_op10_visible(
 
 typedef struct {
     __m128 m0, m1, m2, m3;
+    __m128 am0, am1, am2;
+    uint8_t mat_fin;
 } __attribute__((aligned(16))) e3_mat_frame;
+
+static inline __attribute__((always_inline)) void e3_mat_frame_store(
+    e3_mat_frame* mf, __m128 m0, __m128 m1, __m128 m2, __m128 m3, __m128 abs_mask)
+{
+    const __m128 am0 = _mm_and_ps(m0, abs_mask);
+    const __m128 am1 = _mm_and_ps(m1, abs_mask);
+    const __m128 am2 = _mm_and_ps(m2, abs_mask);
+    mf->m0 = m0; mf->m1 = m1; mf->m2 = m2; mf->m3 = m3;
+    mf->am0 = am0; mf->am1 = am1; mf->am2 = am2;
+    mf->mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask);
+}
+
+static inline __attribute__((always_inline)) void e3_mat_frame_load(
+    const e3_mat_frame* mf, __m128* m0, __m128* m1, __m128* m2, __m128* m3,
+    __m128* am0, __m128* am1, __m128* am2, uint8_t* mat_fin)
+{
+    *m0 = mf->m0; *m1 = mf->m1; *m2 = mf->m2; *m3 = mf->m3;
+    *am0 = mf->am0; *am1 = mf->am1; *am2 = mf->am2;
+    *mat_fin = mf->mat_fin;
+}
 
 typedef struct {
     uint32_t w1, w2_be;
@@ -692,8 +768,11 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
     uint16_t cur_mat = 0;
     uint32_t cur_mat_ref = 1u;
     mat_pool[0].m0 = m0; mat_pool[0].m1 = m1; mat_pool[0].m2 = m2; mat_pool[0].m3 = m3;
+    mat_pool[0].am0 = am0; mat_pool[0].am1 = am1; mat_pool[0].am2 = am2;
+    mat_pool[0].mat_fin = mat_fin;
     mat_w[0].w1 = w1; mat_w[0].w2_be = w2_be;
 
+    uint32_t cached_pg = ~0u;
     int has_pref = 0, pref_ok = 0;
     uint32_t pref_ea = 0;
     uint16_t pref_sz = 0, pref_mat = 0;
@@ -703,6 +782,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
 
     for (;;) {
         while (cur < end) {
+            if (end - cur > 64) _mm_prefetch((const char*)(cur + 64), _MM_HINT_T0);
             const uint8_t op = cur[0];
             switch (op) {
             case 0: { /* 5310 -> 5320: skip u16 at cur+2 */
@@ -793,6 +873,8 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                     const uint32_t start_cnt = out_cnt;
                     uint32_t rem = 1792u - out_cnt;
                     for (;;) {
+                        if (end - cur > 64) _mm_prefetch((const char*)(cur + 64), _MM_HINT_T0);
+                        if (rem > 4u) _mm_prefetch((const char*)(out_p + 64), _MM_HINT_T0);
                         if (((uint32_t)(cur[2] >> 5) & draw_mask) != 0u) {
                             const uint32_t d2 = __builtin_bswap32(
                                 w1 + (uint32_t)(e3_rd16(cur, 2) & 0x1FFFu) * draw_stride);
@@ -824,10 +906,11 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
                         e3_load_cache(ls, bsp_root, r87_72, r104, out_ptr, out_cnt, &wc);
                         if (has_pref && !pref_ok) {
                             const uint32_t pref_asz = ((uint32_t)pref_sz + 15u) & 0x1FFF0u;
-                            pref_ok = (pref_sz != 0u && e3_ea_ok(pref_ea, pref_asz));
+                            pref_ok = (pref_sz != 0u && e3_ea_ok_cached(pref_ea, pref_asz, &cached_pg));
                         }
                     }
                     const uint32_t dst = out_ptr & SPU_LS_MASK;
+                    _mm_prefetch((const char*)(ls + dst), _MM_HINT_T0);
                     const uint32_t d2 = __builtin_bswap32(
                         w1 + (uint32_t)(e3_rd16(cur, 2) & 0x1FFFu) * draw_stride);
                     if (__builtin_expect(out_aligned, 1)) {
@@ -899,7 +982,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
 #endif
                     const uint16_t mid = (mat_free_sp > 0u) ? mat_free[--mat_free_sp] : (uint16_t)(mat_hi++);
                     e3_mat_frame* mf = &mat_pool[mid];
-                    mf->m0 = nm0; mf->m1 = nm1; mf->m2 = nm2; mf->m3 = nm3;
+                    e3_mat_frame_store(mf, nm0, nm1, nm2, nm3, abs_mask);
                     mat_w[mid].w1 = e3_rd32(cur, 16);
                     memcpy(&mat_w[mid].w2_be, cur + 20, 4u);
                     mat_ref[mid] = 1u;
@@ -982,7 +1065,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             next_lod = stk_lod[sp];
             next_mat = stk_mat[sp];
             const uint32_t asz = ((uint32_t)next_sz + 15u) & 0x1FFF0u;
-            next_ok = (next_sz != 0u && e3_ea_ok(next_ea, asz));
+            next_ok = (next_sz != 0u && e3_ea_ok_cached(next_ea, asz, &cached_pg));
         } else {
             next_ea  = pref_ea;
             next_sz  = pref_sz;
@@ -992,7 +1075,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             has_pref = 0;
             if (__builtin_expect(!next_ok, 0)) {
                 const uint32_t asz = ((uint32_t)next_sz + 15u) & 0x1FFF0u;
-                next_ok = (next_sz != 0u && e3_ea_ok(next_ea, asz));
+                next_ok = (next_sz != 0u && e3_ea_ok_cached(next_ea, asz, &cached_pg));
             }
         }
 
@@ -1004,7 +1087,7 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             pref_mat = stk_mat[sp];
             has_pref = 1;
             const uint32_t pref_asz = ((uint32_t)pref_sz + 15u) & 0x1FFF0u;
-            pref_ok = (pref_sz != 0u && e3_ea_ok(pref_ea, pref_asz));
+            pref_ok = (pref_sz != 0u && e3_ea_ok_cached(pref_ea, pref_asz, &cached_pg));
             if (__builtin_expect(pref_ok, 1)) {
                 const char* pp = (const char*)(vmb + pref_ea);
                 _mm_prefetch(pp, _MM_HINT_T0);
@@ -1022,12 +1105,8 @@ static __attribute__((noinline)) void spu_nk_e3D90_walk_all(
             cur_mat = next_mat;
             cur_mat_ref = mat_ref[next_mat];
             const e3_mat_frame* mf = &mat_pool[next_mat];
-            m0 = mf->m0; m1 = mf->m1; m2 = mf->m2; m3 = mf->m3;
+            e3_mat_frame_load(mf, &m0, &m1, &m2, &m3, &am0, &am1, &am2, &mat_fin);
             w1 = mat_w[next_mat].w1; w2_be = mat_w[next_mat].w2_be;
-            am0 = _mm_and_ps(m0, abs_mask);
-            am1 = _mm_and_ps(m1, abs_mask);
-            am2 = _mm_and_ps(m2, abs_mask);
-            mat_fin = e3_mat_is_finite(m3, am0, am1, am2, abs_mask);
         } else {
             cur_mat_ref--;
         }

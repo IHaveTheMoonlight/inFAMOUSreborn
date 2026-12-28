@@ -107,6 +107,41 @@ static inline __attribute__((always_inline)) void ed_wr_pkt_hdr(
     memcpy(ls + (addr & 0x3FFFCu), &hdr, 8);
 }
 
+/* Pointer-based LS accessors for loops whose bounds are already proven. */
+static inline __attribute__((always_inline)) uint32_t ed_ld32_be_p(const uint8_t* p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+}
+
+static inline __attribute__((always_inline)) uint32_t ed_ld32_raw_p(const uint8_t* p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static inline __attribute__((always_inline)) void ed_wr32_be_p(uint8_t* p, uint32_t v) {
+    v = __builtin_bswap32(v);
+    memcpy(p, &v, 4);
+}
+
+static inline __attribute__((always_inline)) void ed_wr_pkt_hdr_p(
+    uint8_t* p, uint32_t magic_raw_le, uint32_t word1)
+{
+    const uint64_t hdr = (uint64_t)magic_raw_le | ((uint64_t)__builtin_bswap32(word1) << 32);
+    memcpy(p, &hdr, 8);
+}
+
+/* 128-bit equality test: ptest under SSE4.1/AVX2, pcmpeqb+pmovmskb fallback. */
+static inline __attribute__((always_inline)) int ed_eq128(__m128i a, __m128i b) {
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    const __m128i d = _mm_xor_si128(a, b);
+    return _mm_testz_si128(d, d);
+#else
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) == 0xFFFF;
+#endif
+}
+
 static inline __attribute__((always_inline)) uint16_t ed_rd16_be(const uint8_t* ls, uint32_t addr) {
     uint16_t v;
     memcpy(&v, ls + (addr & 0x3FFFEu), 2);
@@ -213,7 +248,12 @@ static inline __attribute__((always_inline)) float ed_frest_fi_s(float a) {
 static inline __attribute__((always_inline)) __m128 ed_fi_v4(__m128i A, __m128i B) {
     const __m128i e = _mm_and_si128(_mm_srli_epi32(B, 23), _mm_set1_epi32(0xFF));
 #if ED_FI_FUSED
-    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmplt_epi32(e, _mm_set1_epi32(14)))) != 0, 0)) {
+    const __m128i bad_fused = _mm_cmplt_epi32(e, _mm_set1_epi32(14));
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    if (__builtin_expect(!_mm_testz_si128(bad_fused, bad_fused), 0)) {
+#else
+    if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad_fused)) != 0, 0)) {
+#endif
         return ed_fi_v4_slow(A, B);
     }
     const __m128 base = _mm_castsi128_ps(_mm_and_si128(B, _mm_set1_epi32((int)0xFFFFFC00u)));
@@ -227,7 +267,11 @@ static inline __attribute__((always_inline)) __m128 ed_fi_v4(__m128i A, __m128i 
 #else
     const __m128i bad = _mm_or_si128(_mm_cmplt_epi32(e, _mm_set1_epi32(33)),
                                      _mm_cmpgt_epi32(e, _mm_set1_epi32(244)));
+#if defined(__SSE4_1__) || defined(__AVX2__)
+    if (__builtin_expect(!_mm_testz_si128(bad, bad), 0))
+#else
     if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0, 0))
+#endif
         return ed_fi_v4_slow(A, B);
     const __m128 base = _mm_castsi128_ps(_mm_and_si128(B, _mm_set1_epi32((int)0xFFFFFC00u)));
     const __m128 p2   = _mm_castsi128_ps(_mm_slli_epi32(_mm_sub_epi32(e, _mm_set1_epi32(32)), 23));
@@ -374,8 +418,9 @@ typedef struct {
 } ed_fe38_dma_regs_t;
 
 /* Fused 3x DMA GET fast path for FE38: checks volatile DMA globals and page boundaries once,
- * copies 112B @ 0x12840, 48B @ 0x12810, 64B @ 0x127D0 via 128-bit SSE loads/stores (zero
- * 256->128 STLF penalty), captures needed qwords into *out, and writes final mfc_* once.
+ * prefetches ea1/ea2, copies 112B @ 0x12840, 48B @ 0x12810, 64B @ 0x127D0 via unrolled AVX2
+ * 32B chunks when available (128-bit SSE2 fallback), captures needed qwords into *out, and
+ * writes final mfc_* once.
  * Returns 1 if fast path succeeded (*out populated), 0 if cold fallback ran. */
 static inline __attribute__((always_inline)) int ed_dma_get_fe38_triple(
     spu_context* ctx, uint32_t ea0, uint32_t ea1, uint32_t ea2, uint32_t tag,
@@ -407,6 +452,39 @@ static inline __attribute__((always_inline)) int ed_dma_get_fe38_triple(
             const uint8_t* s1 = vm_base + ea1;
             const uint8_t* s2 = vm_base + ea2;
             uint8_t* ls = ctx->ls;
+            /* Prefetch the two smaller DMA sources while the 112B copy runs. */
+            _mm_prefetch((const char*)s1, _MM_HINT_T0);
+            _mm_prefetch((const char*)s2, _MM_HINT_T0);
+#if defined(__AVX2__)
+            /* Copy 112B @ 0x12840: 3x32B + 16B */
+            const __m256i a0 = _mm256_loadu_si256((const __m256i*)(s0 +  0u));
+            const __m256i a1 = _mm256_loadu_si256((const __m256i*)(s0 + 32u));
+            const __m256i a2 = _mm256_loadu_si256((const __m256i*)(s0 + 64u));
+            const __m128i a3 = _mm_loadu_si128((const __m128i*)(s0 + 96u));
+            _mm256_storeu_si256((__m256i*)(ls + 0x12840u), a0);
+            _mm256_storeu_si256((__m256i*)(ls + 0x12860u), a1);
+            _mm256_storeu_si256((__m256i*)(ls + 0x12880u), a2);
+            _mm_storeu_si128((__m128i*)(ls + 0x128A0u), a3);
+            /* Copy 48B @ 0x12810: 32B + 16B */
+            const __m256i b0 = _mm256_loadu_si256((const __m256i*)(s1 +  0u));
+            const __m128i b1 = _mm_loadu_si128((const __m128i*)(s1 + 32u));
+            _mm256_storeu_si256((__m256i*)(ls + 0x12810u), b0);
+            _mm_storeu_si128((__m128i*)(ls + 0x12830u), b1);
+            /* Copy 64B @ 0x127D0: 2x32B */
+            const __m256i c0 = _mm256_loadu_si256((const __m256i*)(s2 +  0u));
+            const __m256i c1 = _mm256_loadu_si256((const __m256i*)(s2 + 32u));
+            _mm256_storeu_si256((__m256i*)(ls + 0x127D0u), c0);
+            _mm256_storeu_si256((__m256i*)(ls + 0x127F0u), c1);
+            out->m20 = _mm256_castsi256_si128(c0);
+            out->m72 = _mm256_extracti128_si256(c0, 1);
+            out->m61 = _mm256_castsi256_si128(c1);
+            out->m37 = _mm256_extracti128_si256(c1, 1);
+            out->q82 = _mm256_castsi256_si128(b0);
+            out->q42 = _mm256_extracti128_si256(b0, 1);
+            out->q44 = b1;
+            out->q53 = _mm256_castsi256_si128(a1);
+            out->q23 = _mm256_extracti128_si256(a1, 1);
+#else
             /* Copy 112B @ 0x12840 */
             __m128i a0 = _mm_loadu_si128((const __m128i*)(s0 +  0u));
             __m128i a1 = _mm_loadu_si128((const __m128i*)(s0 + 16u));
@@ -441,6 +519,7 @@ static inline __attribute__((always_inline)) int ed_dma_get_fe38_triple(
             out->m20 = c0; out->m72 = c1; out->m61 = c2; out->m37 = c3;
             out->q82 = b0; out->q42 = b1; out->q44 = b2;
             out->q53 = a2; out->q23 = a3;
+#endif
             return 1;
         }
     }
@@ -525,7 +604,7 @@ static inline __attribute__((always_inline)) __m128i ed_shufb_same_i(__m128i a, 
  *   spu_nk_eDF40_8140_args: pure helper used by both 8140 and FE38.
  *   Returns 1 if handled (*dirty_out set), 0 to fall back to lifted.
  * ============================================================================ */
-static inline int spu_nk_eDF40_8140_args(
+static __attribute__((noinline)) int spu_nk_eDF40_8140_args(
     spu_context* ctx, uint32_t obj, uint32_t r94, uint32_t r5in,
     uint32_t r6in, uint32_t r84, int32_t* dirty_out, uint64_t* steps_out)
 {
@@ -578,14 +657,17 @@ static inline int spu_nk_eDF40_8140_args(
     uint32_t min_src = 0xFFFFFFFFu;
     uint32_t max_prev_end = r92;
     uint32_t min_prev = 0xFFFFFFFFu;
+    int has_prev = 0;
 
-    for (uint32_t i = 0; i < count; i++) {
-        const uint32_t desc = obj + 80u + i * 12u;
-        const uint32_t op   = ed_rd32_be(ls, desc + 4u);
+    const uint8_t* pdesc = ls + obj + 80u;
+    for (uint32_t i = 0; i < count; i++, pdesc += 12u) {
+        const uint32_t op = ed_ld32_be_p(pdesc + 4u);
         if (__builtin_expect(op >= 11u, 0)) return 0;
         if (op == 10u) continue;
 
-        const uint32_t data_idx = ed_rd32_be(ls, desc + 12u);
+        const uint8_t* pdata = pdesc + 12u;
+        if (__builtin_expect(pdata == ls + SPU_LS_SIZE, 0)) pdata = ls;
+        const uint32_t data_idx = ed_ld32_be_p(pdata);
         const uint32_t data_off = data_idx * 4u;
         const uint32_t src      = r93 + data_off;
         const uint32_t prev     = r92 + data_off;
@@ -599,6 +681,7 @@ static inline int spu_nk_eDF40_8140_args(
             if (n_emit != 0u) {
                 if (prev < min_prev) min_prev = prev;
                 if (prev + 16u > max_prev_end) max_prev_end = prev + 16u;
+                has_prev = 1;
             }
 
             const __m128i ra = _mm_loadu_si128((const __m128i*)(ls + src));
@@ -622,7 +705,7 @@ static inline int spu_nk_eDF40_8140_args(
         }
         if (!emit) continue;
 
-        const uint32_t cmd_id = ed_rd32_be(ls, desc + 8u);
+        const uint32_t cmd_id = ed_ld32_be_p(pdesc + 8u);
         if (op <= 3u) {
             need += 24u;
             items[n_emit++] = ((uint64_t)op << 60) | ((uint64_t)src << 42) | (uint64_t)cmd_id;
@@ -661,12 +744,19 @@ static inline int spu_nk_eDF40_8140_args(
         return 1;
     }
 
+    /* Hoist the input bounding-box predicates once; has_prev is only set when a
+     * comparison read prev after an earlier emitted packet (the only case where
+     * interleaved lifted writes could alias it). */
+    const int has_src = (min_src < max_src_end);
+    const uint32_t src_sz_range = max_src_end - min_src;
+    const uint32_t prev_sz = max_prev_end - min_prev;
+
     if (need > 0u) {
         if (__builtin_expect(cur0 + need < cur0 || cur0 + need > buf_end || cur0 + need > SPU_LS_SIZE, 0)) return 0;
         if (__builtin_expect(ed_ovl(cur0, need, r84, 16u) ||
                              ed_ovl(cur0, need, obj, 80u + count * 12u), 0)) return 0;
-        if (min_src < max_src_end && __builtin_expect(ed_ovl(cur0, need, min_src, max_src_end - min_src), 0)) return 0;
-        if (min_prev < max_prev_end && __builtin_expect(ed_ovl(cur0, need, min_prev, max_prev_end - min_prev), 0)) return 0;
+        if (has_src && __builtin_expect(ed_ovl(cur0, need, min_src, src_sz_range), 0)) return 0;
+        if (has_prev && __builtin_expect(ed_ovl(cur0, need, min_prev, prev_sz), 0)) return 0;
         if (has_op4 && __builtin_expect(ed_ovl(cur0, need, 0x12500u, 32u), 0)) return 0;
         if (has_op5 && __builtin_expect(ed_ovl(cur0, need, 0x124D0u, 48u), 0)) return 0;
     }
@@ -674,8 +764,8 @@ static inline int spu_nk_eDF40_8140_args(
     const uint32_t s_hi = has_op4 ? 0x12520u : 0x12500u;
     const uint32_t s_sz = s_hi - s_lo;
     if (has_op4 || has_op5) {
-        if (min_src < max_src_end && __builtin_expect(ed_ovl(s_lo, s_sz, min_src, max_src_end - min_src), 0)) return 0;
-        if (min_prev < max_prev_end && __builtin_expect(ed_ovl(s_lo, s_sz, min_prev, max_prev_end - min_prev), 0)) return 0;
+        if (has_src && __builtin_expect(ed_ovl(s_lo, s_sz, min_src, src_sz_range), 0)) return 0;
+        if (has_prev && __builtin_expect(ed_ovl(s_lo, s_sz, min_prev, prev_sz), 0)) return 0;
         if (__builtin_expect(ed_ovl(s_lo, s_sz, r84, 16u) ||
                              ed_ovl(s_lo, s_sz, obj, 80u + count * 12u), 0)) return 0;
     }
@@ -683,8 +773,8 @@ static inline int spu_nk_eDF40_8140_args(
         const uint32_t dst_tbl = r94 + 10896u;
         if (__builtin_expect(ed_ovl(dst_tbl, 4096u, obj, 80u + count * 12u) ||
                              ed_ovl(dst_tbl, 4096u, r84, 16u), 0)) return 0;
-        if (min_src < max_src_end && __builtin_expect(ed_ovl(dst_tbl, 4096u, min_src, max_src_end - min_src), 0)) return 0;
-        if (min_prev < max_prev_end && __builtin_expect(ed_ovl(dst_tbl, 4096u, min_prev, max_prev_end - min_prev), 0)) return 0;
+        if (has_src && __builtin_expect(ed_ovl(dst_tbl, 4096u, min_src, src_sz_range), 0)) return 0;
+        if (has_prev && __builtin_expect(ed_ovl(dst_tbl, 4096u, min_prev, prev_sz), 0)) return 0;
         if (need > 0u && __builtin_expect(ed_ovl(dst_tbl, 4096u, cur0, need), 0)) return 0;
         if ((has_op4 || has_op5) && __builtin_expect(ed_ovl(dst_tbl, 4096u, s_lo, s_sz), 0)) return 0;
     }
@@ -696,14 +786,16 @@ static inline int spu_nk_eDF40_8140_args(
     int32_t dirty = 0;
 
     if (__builtin_expect(!has_op4 && !has_op5 && !has_tbl, 1)) {
+        uint8_t* dst = ls + cur;
         for (uint32_t j = 0u; j < n_emit; j++) {
             const uint64_t it  = items[j];
             const uint32_t src = (uint32_t)((it >> 42) & 0x3FFFFu);
             const __m128i raw  = _mm_loadu_si128((const __m128i*)(ls + src));
-            ed_wr_pkt_hdr(ls, cur, 0xFC1E1400u, (uint32_t)it);
-            _mm_storeu_si128((__m128i*)(ls + cur + 8u), raw);
-            cur += 24u;
+            ed_wr_pkt_hdr_p(dst, 0xFC1E1400u, (uint32_t)it);
+            _mm_storeu_si128((__m128i*)(dst + 8u), raw);
+            dst += 24u;
         }
+        cur = (uint32_t)(dst - ls);
     } else {
         if (has_op4) {
             memcpy(&p4_0, ls + 0x12508u, 8);
@@ -716,48 +808,51 @@ static inline int spu_nk_eDF40_8140_args(
         }
         const __m128i swap16_be = _mm_setr_epi8(2,3,0,1, 6,7,4,5, 10,11,8,9, 14,15,12,13);
         uint8_t* const dst_tbl_ptr = ls + (r94 + 10896u);
+        uint8_t* dst = ls + cur;
 
         for (uint32_t j = 0; j < n_emit; j++) {
             const uint64_t it  = items[j];
             const uint32_t op  = (uint32_t)(it >> 60);
             const uint32_t src = (uint32_t)((it >> 42) & 0x3FFFFu);
+            const uint8_t* psrc = ls + src;
 
             if (op <= 3u) {
-                ed_wr_pkt_hdr(ls, cur, 0xFC1E1400u, (uint32_t)it);
-                __m128i raw = _mm_loadu_si128((const __m128i*)(ls + src));
-                _mm_storeu_si128((__m128i*)(ls + cur + 8u), raw);
-                cur += 24u;
+                ed_wr_pkt_hdr_p(dst, 0xFC1E1400u, (uint32_t)it);
+                __m128i raw = _mm_loadu_si128((const __m128i*)psrc);
+                _mm_storeu_si128((__m128i*)(dst + 8u), raw);
+                dst += 24u;
             } else if (op == 4u) {
                 uint64_t s0, s1;
-                memcpy(&s0, ls + src + 0u, 8);
-                memcpy(&s1, ls + src + 8u, 8);
+                memcpy(&s0, psrc + 0u, 8);
+                memcpy(&s1, psrc + 8u, 8);
                 last_op4_s0 = s0;
                 last_op4_s1 = s1;
-                ed_wr_pkt_hdr(ls, cur, 0xFC1E2400u, (uint32_t)it);
-                memcpy(ls + cur +  8u, &s0,   8);
-                memcpy(ls + cur + 16u, &p4_0, 8);
-                memcpy(ls + cur + 24u, &s1,   8);
-                memcpy(ls + cur + 32u, &p4_1, 8);
-                cur += 40u;
+                ed_wr_pkt_hdr_p(dst, 0xFC1E2400u, (uint32_t)it);
+                memcpy(dst +  8u, &s0,   8);
+                memcpy(dst + 16u, &p4_0, 8);
+                memcpy(dst + 24u, &s1,   8);
+                memcpy(dst + 32u, &p4_1, 8);
+                dst += 40u;
             } else if (op == 5u) {
                 last_op5_src = src;
-                ed_wr_pkt_hdr(ls, cur, 0xFC1E3400u, (uint32_t)it);
-                memcpy(ls + cur +  8u, ls + src +  0u, 12);
-                memcpy(ls + cur + 20u, &p5_0,           4);
-                memcpy(ls + cur + 24u, ls + src + 12u, 12);
-                memcpy(ls + cur + 36u, &p5_1,           4);
-                memcpy(ls + cur + 40u, ls + src + 24u, 12);
-                memcpy(ls + cur + 52u, &p5_2,           4);
-                cur += 56u;
+                ed_wr_pkt_hdr_p(dst, 0xFC1E3400u, (uint32_t)it);
+                memcpy(dst +  8u, psrc +  0u, 12);
+                memcpy(dst + 20u, &p5_0,       4);
+                memcpy(dst + 24u, psrc + 12u, 12);
+                memcpy(dst + 36u, &p5_1,       4);
+                memcpy(dst + 40u, psrc + 24u, 12);
+                memcpy(dst + 52u, &p5_2,       4);
+                dst += 56u;
             } else {
                 const uint32_t list = (uint32_t)((it >> 16) & 0x3FFFFu);
                 const uint32_t n    = (uint32_t)(it & 0xFFFFu);
-                const __m128i raw    = _mm_loadu_si128((const __m128i*)(ls + src));
+                const __m128i raw    = _mm_loadu_si128((const __m128i*)psrc);
                 const __m128i be_rot = _mm_shuffle_epi8(raw, swap16_be);
                 ed_scatter16(dst_tbl_ptr, ls + list + 3u, n, be_rot);
                 dirty = 1;
             }
         }
+        cur = (uint32_t)(dst - ls);
         if (has_op4) {
             memcpy(ls + 0x12500u, &last_op4_s0, 8);
             memcpy(ls + 0x12510u, &last_op4_s1, 8);
@@ -1094,7 +1189,7 @@ static inline int spu_nk_eDF40_FCA0(spu_context* ctx) {
  *   10 unaligned cwd/shufb RMWs per 40-byte packet.
  *   Returns 1 if handled, 0 to fall back.
  * ============================================================================ */
-static inline __attribute__((always_inline)) int spu_nk_eDF40_5348_inline(
+static __attribute__((noinline)) int ed_5348_slow(
     spu_context* ctx, uint32_t r3_obj, uint32_t r4_prev, uint32_t r6_buf)
 {
     uint8_t* __restrict ls = ctx->ls;
@@ -1116,9 +1211,10 @@ static inline __attribute__((always_inline)) int spu_nk_eDF40_5348_inline(
     /* Pre-pass validates bounds and caches (tag, r19) so commit never re-reads r81 or recomputes idx*44. */
     uint64_t pkts[256];
     uint32_t min_src = 0xFFFFFFFFu, max_src_end = 0u;
-    for (uint32_t i = 0; i < count; i++) {
-        const uint32_t tag = ed_rd32_be(ls, r81 + i * 8u + 0u);
-        const uint32_t idx = ed_rd32_be(ls, r81 + i * 8u + 4u);
+    const uint8_t* p81 = ls + r81;
+    for (uint32_t i = 0; i < count; i++, p81 += 8u) {
+        const uint32_t tag = ed_ld32_be_p(p81 + 0u);
+        const uint32_t idx = ed_ld32_be_p(p81 + 4u);
         const uint64_t r19_64 = (uint64_t)r4_prev + (uint64_t)idx * 44ull;
         if (__builtin_expect(r19_64 > (uint64_t)(SPU_LS_SIZE - 40u), 0)) return 0;
         const uint32_t r19 = (uint32_t)r19_64;
@@ -1132,26 +1228,33 @@ static inline __attribute__((always_inline)) int spu_nk_eDF40_5348_inline(
                          (min_src < max_src_end && ed_ovl(cur0, total, min_src, max_src_end - min_src)), 0))
         return 0;
 
-    uint32_t cur = cur0;
+    uint8_t* dst = ls + cur0;
     for (uint32_t i = 0; i < count; i++) {
         const uint64_t pk  = pkts[i];
         const uint32_t tag = (uint32_t)(pk >> 32);
         const uint32_t r19 = (uint32_t)pk;
         const uint32_t hdr0 = ((tag << 5) + 6656u) | 0x001C0000u;
         const uint32_t hdr1 = ((tag << 2) + 6208u) | 0x00040000u;
+        const uint8_t* src = ls + r19;
         /* Overlapping 16B+16B copy covers exact 28B [r19+4..r19+31] (proven non-aliasing). */
-        const __m128i m0 = _mm_loadu_si128((const __m128i*)(ls + r19 +  4u));
-        const __m128i m1 = _mm_loadu_si128((const __m128i*)(ls + r19 + 16u));
-        const uint32_t w36_raw = ed_rd32_raw(ls, r19 + 36u);
+        const __m128i m0 = _mm_loadu_si128((const __m128i*)(src +  4u));
+        const __m128i m1 = _mm_loadu_si128((const __m128i*)(src + 16u));
+        const uint32_t w36_raw = ed_ld32_raw_p(src + 36u);
         const uint64_t tail = (uint64_t)__builtin_bswap32(hdr1) | ((uint64_t)w36_raw << 32);
-        ed_wr32_be(ls, cur + 0u, hdr0);
-        _mm_storeu_si128((__m128i*)(ls + cur +  4u), m0);
-        _mm_storeu_si128((__m128i*)(ls + cur + 16u), m1);
-        memcpy(ls + cur + 32u, &tail, 8);
-        cur += 40u;
+        ed_wr32_be_p(dst + 0u, hdr0);
+        _mm_storeu_si128((__m128i*)(dst +  4u), m0);
+        _mm_storeu_si128((__m128i*)(dst + 16u), m1);
+        memcpy(dst + 32u, &tail, 8);
+        dst += 40u;
     }
-    ed_wr32_be(ls, r6_buf + 8u, cur);
+    ed_wr32_be_p(ls + r6_buf + 8u, cur0 + total);
     return 1;
+}
+
+static inline __attribute__((always_inline)) int spu_nk_eDF40_5348_inline(
+    spu_context* ctx, uint32_t r3_obj, uint32_t r4_prev, uint32_t r6_buf)
+{
+    return ed_5348_slow(ctx, r3_obj, r4_prev, r6_buf);
 }
 
 /* ============================================================================
@@ -1195,11 +1298,9 @@ static inline __attribute__((always_inline)) int ed_10000_body_ex(
     const __m128i std_mh = ed_std_mh_mask();
     const __m128i std_ml = ed_std_ml_mask();
     const int is_std_merge = merge_is_be
-        ? (_mm_movemask_epi8(_mm_cmpeq_epi8(q29_in, _mm_shuffle_epi8(std_mh, bswap))) == 0xFFFF &&
-           _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_shuffle_epi8(q10_raw, bswap),
-                                            _mm_shuffle_epi8(std_ml, bswap))) == 0xFFFF)
-        : (_mm_movemask_epi8(_mm_cmpeq_epi8(q29_in, std_mh)) == 0xFFFF &&
-           _mm_movemask_epi8(_mm_cmpeq_epi8(q10_raw, std_ml)) == 0xFFFF);
+        ? (ed_eq128(q29_in, _mm_shuffle_epi8(std_mh, bswap)) &&
+           ed_eq128(_mm_shuffle_epi8(q10_raw, bswap), _mm_shuffle_epi8(std_ml, bswap)))
+        : (ed_eq128(q29_in, std_mh) && ed_eq128(q10_raw, std_ml));
 
     __m128i c0i, c1i, c2i, c3i;
     if (__builtin_expect(is_std_merge, 1)) {
@@ -1548,6 +1649,7 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     const uint32_t c0_dst = r84 + 21616u;
     const uint32_t r88    = r85 + 1152u;
     const __m128i bswap   = ed_bswap_mask();
+    const __m128i xyz_mask_i = _mm_setr_epi32(-1, -1, -1, 0);
 
     /* Load raw BE 4x4 A (r80) and cached 4x4 C (r9 + 21616) without byte-swapping. */
     const __m128i A0r = _mm_loadu_si128((const __m128i*)(ls + r80 +  0u));
@@ -1565,7 +1667,7 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     const __m128i dr = _mm_or_si128(
         _mm_or_si128(_mm_xor_si128(A0r, C0r), _mm_xor_si128(A1r, C1r)),
         _mm_or_si128(_mm_xor_si128(A2r, C2r), _mm_xor_si128(A3r, C3r)));
-    if (__builtin_expect(_mm_testz_si128(dr, _mm_setr_epi32(-1, -1, -1, 0)), 1)) {
+    if (__builtin_expect(_mm_testz_si128(dr, xyz_mask_i), 1)) {
         ctx->gpr[17] = spu__vo(_mm_shuffle_epi8(A0r, bswap));
         ctx->gpr[18] = ed_pref_u32(r18);
         ctx->gpr[19] = spu_il(21616);
@@ -1583,11 +1685,17 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     const __m128i A2i = _mm_shuffle_epi8(A2r, bswap);
     const __m128i A3i = _mm_shuffle_epi8(A3r, bswap);
 
+    /* Hoist spu__xfq once per row (32 pmins -> 8 pmins); qA0..qA2 are reused in 0xB834. */
+    const __m128 qA0 = spu__xfq(_mm_castsi128_ps(A0i));
+    const __m128 qA1 = spu__xfq(_mm_castsi128_ps(A1i));
+    const __m128 qA2 = spu__xfq(_mm_castsi128_ps(A2i));
+    const __m128 qA3 = spu__xfq(_mm_castsi128_ps(A3i));
+
     /* Exact SPU fceq check on lanes 0..2 (short-circuits on first unequal row; no pshufd needed). */
-    if ((ed_fceq4_mask(A0i, _mm_shuffle_epi8(C0r, bswap)) & 0x7) == 0x7 &&
-        (ed_fceq4_mask(A1i, _mm_shuffle_epi8(C1r, bswap)) & 0x7) == 0x7 &&
-        (ed_fceq4_mask(A2i, _mm_shuffle_epi8(C2r, bswap)) & 0x7) == 0x7 &&
-        (ed_fceq4_mask(A3i, _mm_shuffle_epi8(C3r, bswap)) & 0x7) == 0x7) {
+    if ((_mm_movemask_ps(_mm_cmpeq_ps(qA0, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C0r, bswap))))) & 0x7) == 0x7 &&
+        (_mm_movemask_ps(_mm_cmpeq_ps(qA1, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C1r, bswap))))) & 0x7) == 0x7 &&
+        (_mm_movemask_ps(_mm_cmpeq_ps(qA2, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C2r, bswap))))) & 0x7) == 0x7 &&
+        (_mm_movemask_ps(_mm_cmpeq_ps(qA3, spu__xfq(_mm_castsi128_ps(_mm_shuffle_epi8(C3r, bswap))))) & 0x7) == 0x7) {
         ctx->gpr[17] = spu__vo(A0i);
         ctx->gpr[18] = ed_pref_u32(r18);
         ctx->gpr[19] = spu_il(21616);
@@ -1653,13 +1761,7 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
 
     const __m128 v_one  = _mm_set1_ps(1.0f);
     const __m128 v_zero = _mm_setzero_ps();
-    const __m128 xyz_mask = _mm_castsi128_ps(_mm_setr_epi32(-1, -1, -1, 0));
-
-    /* Hoist spu__xfq once per row (32 pmins -> 8 pmins); qA0..qA2 are reused in 0xB834. */
-    const __m128 qA0 = spu__xfq(_mm_castsi128_ps(A0i));
-    const __m128 qA1 = spu__xfq(_mm_castsi128_ps(A1i));
-    const __m128 qA2 = spu__xfq(_mm_castsi128_ps(A2i));
-    const __m128 qA3 = spu__xfq(_mm_castsi128_ps(A3i));
+    const __m128 xyz_mask = _mm_castsi128_ps(xyz_mask_i);
 
     const __m128 B0 = spu__xfq(ed_f4_ld(ls, r85 + 112u));
     const __m128 B1 = spu__xfq(ed_f4_ld(ls, r85 + 128u));
@@ -1741,7 +1843,7 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
 
     const __m128i std_yzx = _mm_setr_epi8(4,5,6,7, 8,9,10,11, 0,1,2,3, 12,13,14,15);
     const __m128i m_diff = _mm_or_si128(
-        _mm_and_si128(_mm_xor_si128(p59_raw, std_yzx), _mm_setr_epi32(-1, -1, -1, 0)),
+        _mm_and_si128(_mm_xor_si128(p59_raw, std_yzx), xyz_mask_i),
         _mm_or_si128(_mm_xor_si128(p160_raw, ed_std_mh_mask()),
                      _mm_xor_si128(p170_raw, ed_std_ml_mask())));
     const uint32_t w180_0 = (uint32_t)_mm_cvtsi128_si32(p180_raw);
@@ -1838,9 +1940,8 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
         L = ed_b398_nonstd_lens(s0, s1, s2, p180_raw, p190_raw);
     }
 
-    const uint32_t eps_u = 0x0DA2425Fu;
-    float eps_f; memcpy(&eps_f, &eps_u, 4);
-    const __m128 G   = _mm_cmpgt_ps(spu__xfq(L), spu__xfq(_mm_set1_ps(eps_f)));
+    const __m128 v_eps = _mm_castsi128_ps(_mm_set1_epi32(0x0DA2425F));
+    const __m128 G   = _mm_cmpgt_ps(spu__xfq(L), v_eps);
     const __m128 QY  = spu__xfq(ed_frsqest_fi_v3(L));
     const __m128 RS  = _mm_fmadd_ps(_mm_fnmadd_ps(L, _mm_mul_ps(QY, QY), v_one),
                                     _mm_mul_ps(QY, _mm_set1_ps(0.5f)), QY);
@@ -1853,8 +1954,7 @@ static inline int spu_nk_eDF40_B398(spu_context* ctx) {
     const __m128 rs2 = _mm_shuffle_ps(RS, RS, _MM_SHUFFLE(2,2,2,2));
 
     const uint32_t sc_u = ed_rd32_be(ls, r88 + 0xB8u);
-    float sc_f; memcpy(&sc_f, &sc_u, 4);
-    const __m128 v_sc = spu__xfq(_mm_set1_ps(sc_f));
+    const __m128 v_sc = spu__xfq(_mm_castsi128_ps(_mm_set1_epi32((int)sc_u)));
 
     const __m128 o0 = _mm_mul_ps(v_sc, spu__xfq(_mm_and_ps(g0, _mm_mul_ps(u0, rs0))));
     const __m128 o1 = _mm_mul_ps(v_sc, spu__xfq(_mm_and_ps(g1, _mm_mul_ps(u1, rs1))));

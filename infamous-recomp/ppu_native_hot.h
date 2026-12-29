@@ -65,6 +65,8 @@ void ps3_taskwait_begin_r3(void);
 void ps3_taskwait_spin(void);
 void ps3_taskwait_end(void);
 int infamous_anim_lod_skip(ppu_context* ctx);
+double car_v233_dscale(ppu_context* ctx);
+void car_v233_vis(ppu_context* ctx);
 }
 
 #if defined(PNH_USE_BLOOD_HYBRID) && !defined(PS3RECOMP_BLOOD_HYBRID_H)

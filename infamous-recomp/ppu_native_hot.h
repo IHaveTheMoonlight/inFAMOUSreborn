@@ -6326,6 +6326,283 @@ loc_002239D8:
 }
 
 /* ===========================================================================
+ * 7w. func_00323E40 -- SIMD matrix/transform block + 6 calls (Wave 76 profile
+ *     0.8% of main thread; 251 lifted lines).  Keeps v0..v19 in locals and
+ *     skips the dead ctx->vr stores before func_0041AF30 (leaf + trampoline
+ *     never touch vector regs); restores r27..r31 at exit for exact ctx state.
+ * =========================================================================*/
+static inline int ppu_native_00323E40(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint32_t r1_0 = (uint32_t)ctx->gpr[1];
+    const uint32_t r2_0 = (uint32_t)ctx->gpr[2];
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint32_t r4_0 = (uint32_t)ctx->gpr[4];
+    const uint32_t r27_0 = (uint32_t)ctx->gpr[27], r28_0 = (uint32_t)ctx->gpr[28];
+    const uint32_t r29_0 = (uint32_t)ctx->gpr[29], r30_0 = (uint32_t)ctx->gpr[30];
+    const uint32_t r31_0 = (uint32_t)ctx->gpr[31];
+    const uint64_t lr64 = ctx->lr;
+    uint32_t cr = ctx->cr;
+
+    uint32_t r1 = r1_0 - 0xF0u;
+    pnh_st64(vmb, r1, (uint64_t)r1_0);
+    pnh_st64(vmb, r1 + 0xE8u, (uint64_t)r31_0);
+    pnh_st64(vmb, r1 + 0x100u, lr64);
+    pnh_st64(vmb, r1 + 0xC8u, (uint64_t)r27_0);
+    pnh_st64(vmb, r1 + 0xD0u, (uint64_t)r28_0);
+    pnh_st64(vmb, r1 + 0xE0u, (uint64_t)r30_0);
+    pnh_st64(vmb, r1 + 0xD8u, (uint64_t)r29_0);
+    uint32_t r31 = r3_0;
+    uint32_t r27 = r4_0, r28 = r4_0;
+    uint32_t r4 = pnh_ld32(vmb, r31 + 0x330u);
+    uint32_t r5 = r27;
+    uint32_t r30 = pnh_ld32(vmb, r2_0 - 0x7B4Cu);
+    r4 = (uint32_t)(int32_t)r4;
+    uint32_t r29 = r3_0;
+    ctx->lr = 0x00323E84u;
+    ctx->gpr[1] = r1;
+    ctx->gpr[4] = (uint64_t)(int64_t)(int32_t)r4;
+    ctx->gpr[5] = r5;
+    ctx->gpr[27] = r27; ctx->gpr[28] = r28; ctx->gpr[29] = r29; ctx->gpr[30] = r30; ctx->gpr[31] = r31;
+    func_00261360(ctx);
+    cr = ctx->cr;
+    r4 = pnh_ld32(vmb, r31 + 0x334u);
+    uint32_t r3 = r31;
+    r4 = (uint32_t)(int32_t)r4;
+    r5 = r27;
+    ctx->lr = 0x00323E9Cu;
+    ctx->gpr[3] = r3;
+    ctx->gpr[4] = (uint64_t)(int64_t)(int32_t)r4;
+    ctx->gpr[5] = r5;
+    func_00261748(ctx);
+    cr = ctx->cr;
+    r4 = pnh_ld32(vmb, r31 + 0x338u);
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r4, 0);
+    if ((cr & 8u) != 0u) goto loc_003240CC;
+
+    {
+        __m128i v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19;
+        uint32_t r0, r6, r7, r8, r9, r10, r11;
+        float f0, f12, f13;
+        v0 = _mm_set1_epi32(16777216);
+        v1 = _mm_setzero_si128();
+        r9 = pnh_ld32(vmb, r27 + 0u);
+        r7 = 0x10u;
+        r6 = 0x20u;
+        v15 = _mm_set1_epi32(-1);
+        v2 = _mm_setzero_si128();
+        v1 = _mm_alignr_epi8(v0, v1, 4);
+        r5 = 0x30u;
+        r0 = 0x70u;
+        ctx->gpr[10] = pnh_ld32(vmb, r9 + 0x14u);
+        v7 = _mm_alignr_epi8(v2, v15, 4);
+        r11 = pnh_ld32(vmb, r9 + 0xCu);
+        v15 = _mm_alignr_epi8(v15, v2, 4);
+        v1 = v241_i(_mm_cvtepi32_ps(v241_bs(v1)));
+        r11 = r11 + 0x28u;
+        r9 = pnh_ld32(vmb, (uint32_t)ctx->gpr[10] + 8u);
+        r8 = pnh_ld32(vmb, (uint32_t)ctx->gpr[10] + 0xCu);
+        v9 = _mm_loadu_si128((const __m128i*)(vmb + ((r9 + r6) & ~0xFu)));
+        v13 = _mm_loadu_si128((const __m128i*)(vmb + (r9 & ~0xFu)));
+        v0 = _mm_loadu_si128((const __m128i*)(vmb + ((r9 + r7) & ~0xFu)));
+        v11 = _mm_unpacklo_epi32(v13, v9);
+        r9 = pnh_ld32(vmb, r30 - 0x7E64u);
+        v10 = _mm_unpacklo_epi32(v0, v1);
+        v5 = _mm_loadu_si128((const __m128i*)(vmb + (r8 & ~0xFu)));
+        v13 = _mm_unpackhi_epi32(v13, v9);
+        v19 = _mm_loadu_si128((const __m128i*)(vmb + ((r8 + r7) & ~0xFu)));
+        v12 = _mm_unpacklo_epi32(v11, v10);
+        v11 = _mm_unpackhi_epi32(v11, v10);
+        v0 = _mm_unpackhi_epi32(v0, v1);
+        v8 = _mm_loadu_si128((const __m128i*)(vmb + ((r8 + r6) & ~0xFu)));
+        v10 = _mm_shuffle_epi32(v12, 0x00);
+        v9 = _mm_shuffle_epi32(v11, 0x00);
+        v3 = _mm_shuffle_epi32(v12, 0x55);
+        v1 = _mm_unpackhi_epi32(v13, v0);
+        v10 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v5), v241_f(v10)), v241_f(v2)));
+        v13 = _mm_unpacklo_epi32(v13, v0);
+        v9 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v5), v241_f(v9)), v241_f(v2)));
+        v6 = _mm_shuffle_epi32(v11, 0x55);
+        v12 = _mm_shuffle_epi32(v12, 0xAA);
+        v4 = _mm_shuffle_epi32(v1, 0x00);
+        v0 = _mm_shuffle_epi32(v13, 0x00);
+        f12 = pnh_ldf32(vmb, r11 + 0u);
+        f13 = pnh_ldf32(vmb, r11 + 4u);
+        f0 = pnh_ldf32(vmb, r11 + 8u);
+        v4 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v5), v241_f(v4)), v241_f(v2)));
+        v5 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v5), v241_f(v0)), v241_f(v2)));
+        v16 = _mm_loadu_si128((const __m128i*)(vmb + ((r8 + r5) & ~0xFu)));
+        pnh_stf32(vmb, r1 + 0x70u, f12);
+        pnh_stf32(vmb, r1 + 0x74u, f13);
+        v3 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v3)), v241_f(v10)));
+        pnh_stf32(vmb, r1 + 0x7Cu, f0);
+        v6 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v6)), v241_f(v9)));
+        pnh_stf32(vmb, r1 + 0x78u, f0);
+        v0 = _mm_loadu_si128((const __m128i*)(vmb + ((r1 + r0) & ~0xFu)));
+        r0 = 0x40u;
+        v10 = _mm_shuffle_epi32(v1, 0x55);
+        r11 = pnh_ld32(vmb, r30 - 0x7FD4u);
+        v0 = _mm_and_si128(v0, v7);
+        v11 = _mm_shuffle_epi32(v11, 0xAA);
+        v1 = _mm_shuffle_epi32(v1, 0xAA);
+        v10 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v10)), v241_f(v4)));
+        v9 = _mm_shuffle_epi32(v0, 0x00);
+        v17 = _mm_loadu_si128((const __m128i*)(vmb + ((r11 + r7) & ~0xFu)));
+        v18 = _mm_loadu_si128((const __m128i*)(vmb + ((r11 + r6) & ~0xFu)));
+        v12 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v8), v241_f(v12)), v241_f(v3)));
+        v3 = _mm_shuffle_epi32(v13, 0x55);
+        v11 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v8), v241_f(v11)), v241_f(v6)));
+        v13 = _mm_shuffle_epi32(v13, 0xAA);
+        v6 = _mm_loadu_si128((const __m128i*)(vmb + (r9 & ~0xFu)));
+        r9 = pnh_ld32(vmb, r30 - 0x7F0Cu);
+        v19 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v3)), v241_f(v5)));
+        v5 = _mm_shuffle_epi32(v0, 0x55);
+        v14 = _mm_shuffle_epi32(v6, 0x00);
+        v0 = _mm_shuffle_epi32(v0, 0xAA);
+        v1 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v8), v241_f(v1)), v241_f(v10)));
+        r3 = pnh_ld32(vmb, r9 + 0u);
+        r9 = 0x90u;
+        v9 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v12), v241_f(v9)), v241_f(v2)));
+        v12 = _mm_and_si128(v12, v7);
+        v6 = _mm_and_si128(v11, v7);
+        v8 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v8), v241_f(v13)), v241_f(v19)));
+        v19 = _mm_loadu_si128((const __m128i*)(vmb + ((r11 + r5) & ~0xFu)));
+        v13 = _mm_shuffle_epi32(v12, 0x00);
+        r5 = r1 + 0x80u;
+        v10 = _mm_shuffle_epi32(v6, 0x00);
+        v1 = v241_i(_mm_add_ps(v241_f(v1), v241_f(v16)));
+        v3 = _mm_shuffle_epi32(v12, 0xAA);
+        v4 = _mm_shuffle_epi32(v6, 0xAA);
+        r5 = ppc_rlwinm(r5, 0, 0, 27);
+        v13 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v17), v241_f(v13)), v241_f(v2)));
+        v10 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v17), v241_f(v10)), v241_f(v2)));
+        v11 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v11), v241_f(v5)), v241_f(v9)));
+        v9 = _mm_shuffle_epi32(v12, 0x55);
+        v5 = _mm_shuffle_epi32(v6, 0x55);
+        v12 = _mm_shuffle_epi32(v12, 0xFF);
+        v6 = _mm_shuffle_epi32(v6, 0xFF);
+        v7 = _mm_and_si128(v8, v7);
+        v9 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v18), v241_f(v9)), v241_f(v13)));
+        v16 = _mm_shuffle_epi32(v7, 0xAA);
+        v5 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v18), v241_f(v5)), v241_f(v10)));
+        v13 = _mm_loadu_si128((const __m128i*)(vmb + ((r11 + r0) & ~0xFu)));
+        v8 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v8), v241_f(v0)), v241_f(v11)));
+        v0 = _mm_shuffle_epi32(v7, 0x00);
+        v11 = _mm_shuffle_epi32(v7, 0x55);
+        r0 = 0x80u;
+        v7 = _mm_shuffle_epi32(v7, 0xFF);
+        v0 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v17), v241_f(v0)), v241_f(v2)));
+        v3 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v3)), v241_f(v9)));
+        v4 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v4)), v241_f(v5)));
+        v1 = v241_i(_mm_add_ps(v241_f(v1), v241_f(v8)));
+        v11 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v18), v241_f(v11)), v241_f(v0)));
+        v12 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(v12)), v241_f(v3)));
+        v6 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(v6)), v241_f(v4)));
+        v1 = _mm_or_si128(_mm_andnot_si128(v15, v1), _mm_and_si128(v14, v15));
+        v16 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v16)), v241_f(v11)));
+        v1 = _mm_or_si128(_mm_andnot_si128(v15, v1), _mm_and_si128(v14, v15));
+        v0 = _mm_shuffle_epi32(v1, 0x00);
+        v11 = _mm_shuffle_epi32(v1, 0x55);
+        v10 = _mm_shuffle_epi32(v1, 0xAA);
+        v1 = _mm_shuffle_epi32(v1, 0xFF);
+        v17 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v17), v241_f(v0)), v241_f(v2)));
+        ppu_stvx16((r1 + r0) & ~0xFu, &v12);
+        r0 = 0xA0u;
+        ppu_stvx16((r1 + r9) & ~0xFu, &v6);
+        v7 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(v7)), v241_f(v16)));
+        v18 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v18), v241_f(v11)), v241_f(v17)));
+        ppu_stvx16((r1 + r0) & ~0xFu, &v7);
+        r0 = 0xB0u;
+        v19 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v19), v241_f(v10)), v241_f(v18)));
+        v13 = v241_i(_mm_add_ps(_mm_mul_ps(v241_f(v13), v241_f(v1)), v241_f(v19)));
+        ppu_stvx16((r1 + r0) & ~0xFu, &v13);
+        ctx->lr = 0x003240C8u;
+        ctx->gpr[0] = r0;
+        ctx->gpr[3] = r3;
+        ctx->gpr[4] = r4;
+        ctx->gpr[5] = r5;
+        ctx->gpr[6] = r6;
+        ctx->gpr[7] = r7;
+        ctx->gpr[8] = r8;
+        ctx->gpr[9] = r9;
+        ctx->gpr[11] = r11;
+        ctx->fpr[0] = (double)f0;
+        ctx->fpr[12] = (double)f12;
+        ctx->fpr[13] = (double)f13;
+        ctx->cr = cr;
+        func_0041AF30(ctx);
+        DRAIN_TRAMPOLINE(ctx);
+        r31 = (uint32_t)ctx->gpr[31];
+        cr = ctx->cr;
+    }
+
+loc_003240CC:
+    r31 = pnh_ld32(vmb, r31 + 0x33Cu);
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r31, 0);
+    if ((cr & 8u) != 0u) goto loc_00324128;
+    r27 = (uint32_t)ctx->gpr[27];
+    r4 = pnh_ld32(vmb, r27 + 0u);
+    {
+        uint32_t r9 = pnh_ld32(vmb, r4 + 4u);
+        r3 = pnh_ld32(vmb, r9 + 4u);
+        cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r3, 0);
+        if ((cr & 2u) != 0u) goto loc_00324128;
+        r9 = pnh_ld32(vmb, r4 + 8u);
+        r4 = pnh_ld16(vmb, r9 + 0u);
+        r4 = ppc_rlwinm(r4, 0, 21, 31);
+        r4 = r4 - 1u;
+        r4 = (uint32_t)(int32_t)r4;
+        ctx->lr = 0x00324108u;
+        ctx->gpr[3] = r3;
+        ctx->gpr[4] = (uint64_t)(int64_t)(int32_t)r4;
+        ctx->cr = cr;
+        func_0031BBC8(ctx);
+        cr = ctx->cr;
+    }
+    r30 = (uint32_t)ctx->gpr[30];
+    {
+        float f2 = pnh_ldf32(vmb, r30 - 0x7FF8u);
+        ctx->fpr[3] = (double)f2;
+        uint32_t r9 = pnh_ld32(vmb, r30 - 0x7F0Cu);
+        r4 = r31;
+        ctx->fpr[4] = (double)pnh_ldf32(vmb, r30 - 0x7FE4u);
+        r3 = pnh_ld32(vmb, r9 + 0u);
+        ctx->lr = 0x00324124u;
+        ctx->gpr[3] = r3;
+        ctx->gpr[4] = r4;
+        ctx->gpr[9] = r9;
+        ctx->gpr[31] = r31;
+        ctx->fpr[2] = (double)f2;
+        func_0041AC80(ctx);
+        DRAIN_TRAMPOLINE(ctx);
+        r31 = (uint32_t)ctx->gpr[31];
+        cr = ctx->cr;
+    }
+
+loc_00324128:
+    r29 = (uint32_t)ctx->gpr[29];
+    r3 = r29;
+    r28 = (uint32_t)ctx->gpr[28];
+    r4 = r28;
+    ctx->lr = 0x00324134u;
+    ctx->gpr[3] = r3;
+    ctx->gpr[4] = r4;
+    ctx->gpr[31] = r31;
+    ctx->cr = cr;
+    func_0025B9C8(ctx);
+    cr = ctx->cr;
+    ctx->lr = lr64;
+    ctx->gpr[0] = lr64;
+    ctx->gpr[1] = r1_0;
+    ctx->gpr[27] = r27_0;
+    ctx->gpr[28] = r28_0;
+    ctx->gpr[29] = r29_0;
+    ctx->gpr[30] = r30_0;
+    ctx->gpr[31] = r31_0;
+    return 1;
+}
+
+/* ===========================================================================
  * 8. func_00221F90 -- Linked-list node processor / BVH query driver
  *    (Wave 55A; #1 non-wait hotspot on Main PPU in Wave 54 profiling).
  *    Inputs:  r1 = SP, r2 = TOC, r3 = context base, r4 = object base,

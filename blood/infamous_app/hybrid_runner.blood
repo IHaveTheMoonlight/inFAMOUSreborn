@@ -1,12 +1,12 @@
 namespace infamous_app
 
 // ============================================================================
-// Hybrid Game Runner (Pure-Blood Bridge + Real inFamousRecomp.exe)
+// Hybrid Game Runner (Native In-Process Bridge + Real inFamousRecomp.exe)
 //
-// Starts the live Pure-Blood RPC Bridge on 127.0.0.1:<ephemeral_port> in a
+// Starts the live RPC Bridge on 127.0.0.1:<ephemeral_port> in a
 // background OS thread, syncs settings.ini & blood_modules.ini, and launches
 // the real playable inFamous (BCES00220) executable via Proton/Wine on Linux
-// (or directly on Windows) with live FPS + Blood Hybrid HUD enabled.
+// (or directly on Windows) with live FPS + Hybrid HUD enabled.
 // ============================================================================
 
 // Wave 30 proven cross-vendor SPURS & static DXT write-watch defaults
@@ -29,8 +29,11 @@ pub fn build_perf_defaults(
         ("RD_SPU_INTERP", "1"),
         ("INFAMOUS_BINK_COMPLETION", "1"),
         ("PS3_VERBOSE", "0"),
+        // MSGDIALOG_NATIVE=1 draws dialogs in-game (controller-friendly overlay),
+        // never the blocking Windows MessageBox ("box"). SAVEDATA_NATIVE_UI=0
+        // disables Windows MessageBox save/load prompts entirely.
         ("MSGDIALOG_NATIVE", "1"),
-        ("SAVEDATA_NATIVE_UI", "1"),
+        ("SAVEDATA_NATIVE_UI", "0"),
         ("PS3_FAST_HOST", "1"),
         ("PS3_FAST_RUNTIME", "1"),
         ("PS3_PCORE", "1"),
@@ -616,7 +619,7 @@ pub fn launch_hybrid_game(
     }
     let has_exe = (try std.sys.Fs.exists(exe_path)).ok() ?? false
     if !has_exe {
-        let err_msg = "[inFamous-Blood] error: hybrid runtime executable not found at $exe_path (self_dir=$self_dir)\n"
+        let err_msg = "[inFAMOUS] error: hybrid runtime executable not found at $exe_path (self_dir=$self_dir)\n"
         write_stdout(err_msg)
         write_launch_error_log(exe_dir, self_dir, err_msg)
         return 1u8
@@ -666,6 +669,10 @@ pub fn launch_hybrid_game(
     let overrides: Vec<(str, str)> = []
     overrides.push(("BLOOD_MODULES", env_spec.clone()))
     overrides.push(("BLOOD_MODULES_INI", exe_mods_ini.clone()))
+    // Always keep dialogs in the controller-friendly in-game overlay and never
+    // let inherited env or a stale launch.txt enable MessageBox prompts.
+    overrides.push(("MSGDIALOG_NATIVE", "1"))
+    overrides.push(("SAVEDATA_NATIVE_UI", "0"))
     overrides.push(("SHOW_FPS", if show_fps { "1" } else { "0" }))
     overrides.push(("HEARTBEAT", "1"))
     if settings.hud_telem || settings.ps3_telem {
@@ -802,8 +809,8 @@ pub fn launch_hybrid_game(
     let icache_tag = if !settings.rsx_icache || rsx_icache_env == "0" { "OFF" } else { "ON" }
     let tsc_tag = if !settings.spu_tsc_clock || spu_tsc_clock_env == "0" { "OFF" } else { "ON" }
     write_stdout("[inFAMOUS] Launching runtime ($mode_tag)\n")
-    write_stdout("[inFamous-Blood] Runner: $cmd_prog (cwd=$run_cwd) | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
-    write_stdout("[inFamous-Blood] Perf: SPURS pcore=$spurs_pcore_wids hot=$spurs_hot_wids | RWATCH=$rwatch_tag TEX_RWATCH=$tex_rwatch_tag ICACHE=$icache_tag TSC=$tsc_tag TELEM=$telem_tag\n")
+    write_stdout("[inFAMOUS] Runner: $cmd_prog (cwd=$run_cwd) | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
+    write_stdout("[inFAMOUS] Perf: SPURS pcore=$spurs_pcore_wids hot=$spurs_hot_wids | RWATCH=$rwatch_tag TEX_RWATCH=$tex_rwatch_tag ICACHE=$icache_tag TSC=$tsc_tag TELEM=$telem_tag\n")
 
     let timed_out = false
     let out_res = try std.sys.Process.run_status(cmd)
@@ -816,17 +823,17 @@ pub fn launch_hybrid_game(
                 .Unknown => 1u8,
             }
             if exit_code != 0u8 && !timed_out {
-                let msg = "[inFamous-Blood] Game exited with code $exit_code | prog=$cmd_prog | cwd=$exe_dir | self_dir=$self_dir\n"
+                let msg = "[inFAMOUS] Game exited with code $exit_code | prog=$cmd_prog | cwd=$exe_dir | self_dir=$self_dir\n"
                 write_launch_error_log(exe_dir, self_dir, msg)
             }
         }
         .Err(e) => {
             timed_out = e.kind is .TimedOut
             if timed_out {
-                write_stdout("[inFamous-Blood] Session timeout reached (${timeout_sec}s), stopping cleanly\n")
+                write_stdout("[inFAMOUS] Session timeout reached (${timeout_sec}s), stopping cleanly\n")
                 exit_code = 0u8
             } else {
-                let msg = "[inFamous-Blood] Failed to start game: ${e.kind.message()} | prog=$cmd_prog | cwd=$exe_dir | self_dir=$self_dir\n"
+                let msg = "[inFAMOUS] Failed to start game: ${e.kind.message()} | prog=$cmd_prog | cwd=$exe_dir | self_dir=$self_dir\n"
                 write_stdout(msg)
                 write_launch_error_log(exe_dir, self_dir, msg)
                 exit_code = 1u8
@@ -848,6 +855,6 @@ pub fn launch_hybrid_game(
         let _ = try std.sys.Process.run_status(ws_cmd)
     }
 
-    write_stdout("[inFamous-Blood] Session finished (exit=$exit_code) | In-Process Native Blood DLL active\n")
+    write_stdout("[inFAMOUS] Session finished (exit=$exit_code) | In-Process Native DLL active\n")
     exit_code
 }

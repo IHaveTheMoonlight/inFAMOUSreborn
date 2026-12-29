@@ -183,6 +183,8 @@ test "hybrid_runner Wave 30 SPURS and TEX_RWATCH defaults" {
     assert find_env_pair(defaults.view_of(), "PRESENT_TEARING") == "0"
     assert find_env_pair(defaults.view_of(), "PAD_KBM") == "1"
     assert find_env_pair(defaults.view_of(), "AUDIO_RATE") == "1"
+    assert find_env_pair(defaults.view_of(), "MSGDIALOG_NATIVE") == "1"
+    assert find_env_pair(defaults.view_of(), "SAVEDATA_NATIVE_UI") == "0"
     assert find_env_pair(defaults.view_of(), "TEXCS") == ""
 }
 

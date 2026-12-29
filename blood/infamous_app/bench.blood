@@ -636,7 +636,7 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
             let ep = sr.engine_checks - sr.engine_failures
             let bms = fmt_f2(sr.bridge_ns.to_f64() / 1000000.0f64)
             let ems = fmt_f2(sr.engine_ns.to_f64() / 1000000.0f64)
-            write_stdout("inFamous Reborn Pure-Blood smoke suite (bridge + engine hot paths)\n")
+            write_stdout("inFAMOUS Reborn Smoke Test\n")
             write_stdout("  bridge: $bp/${sr.bridge_checks} checks passed, ${sr.bridge_failures} failed (${bms} ms)\n")
             write_stdout("  engine: $ep/${sr.engine_checks} checks passed, ${sr.engine_failures} failed (${ems} ms)\n")
             write_stdout(if ok { "  smoke: OK\n" } else { "  smoke: FAILED\n" })
@@ -696,7 +696,7 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("spu_28F0_native_blood", "recomp_spu", iters, dt, 0u64, da, "32 DMA tags (native Blood)"))
+        results.push(make_entry("spu_28F0_native_blood", "recomp_spu", iters, dt, 0u64, da, "32 DMA tags (native)"))
     }
 
     if should_run("spu_2930_lifted", filter) {
@@ -729,7 +729,7 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
         }
         let dt = std.perf.now_ns() - t0
         let da = std.perf.heap_allocs() - a0
-        results.push(make_entry("spu_2930_native_blood", "recomp_spu", iters, dt, 0u64, da, "256-bit mask (native Blood)"))
+        results.push(make_entry("spu_2930_native_blood", "recomp_spu", iters, dt, 0u64, da, "256-bit mask (native)"))
     }
 
     if should_run("ppu_47B898_table_search_native", filter) {
@@ -2037,7 +2037,7 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
     let has_cmp = cmp_map.len() > 0u64
 
     write_stdout("=====================================================================================================\n")
-    write_stdout("  inFamous Reborn (Pure Blood) — Standalone Headless Performance Benchmark Suite (NO GAME BOOT)\n")
+    write_stdout("  inFAMOUS Reborn — Performance Benchmark Suite (No Game Boot)\n")
     write_stdout("=====================================================================================================\n")
     let hdr = "${pad_right("Benchmark", 32u64)} ${pad_left("ns/op", 11u64)} ${pad_left("ops/sec", 13u64)} ${pad_left("MB/s", 10u64)} ${pad_left("alloc/op", 9u64)}"
     if has_cmp {
@@ -2081,11 +2081,11 @@ pub fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.
     write_stdout("-----------------------------------------------------------------------------------------------------\n")
     if lifted_28f0 > 0.0f64 && native_28f0 > 0.0f64 {
         let sp1 = lifted_28f0 / native_28f0
-        write_stdout("  Native Blood Recomp Speedup (SPU pm_wwsjob_000028F0 — #1 hot guest fn): ${fmt_f2(sp1)}x faster\n")
+        write_stdout("  Native Speedup (SPU pm_wwsjob_000028F0 — hot function #1): ${fmt_f2(sp1)}x faster\n")
     }
     if lifted_2930 > 0.0f64 && native_2930 > 0.0f64 {
         let sp2 = lifted_2930 / native_2930
-        write_stdout("  Native Blood Recomp Speedup (SPU pm_wwsjob_00002930 — 256b bitmask):    ${fmt_f2(sp2)}x faster\n")
+        write_stdout("  Native Speedup (SPU pm_wwsjob_00002930 — 256-bit bitmask):    ${fmt_f2(sp2)}x faster\n")
     }
     if save_path.len() > 0u64 {
         write_stdout("  Saved baseline -> $save_path\n")

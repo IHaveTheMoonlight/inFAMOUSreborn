@@ -141,7 +141,7 @@ pub fn FullPs3Host.render_demo_frame(mut host: FullPs3Host, frame_idx: u64) {
 
 pub fn FullPs3Host.run_selftest(mut host: FullPs3Host) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("=== inFAMOUSreborn Pure-Blood Runtime Selftest ===\n")
+    out.push_str("=== inFAMOUS Reborn Runtime Selftest ===\n")
     out.push_str("Target OS: ")
     out.push_str(ps3_core.target_name())
     out.push_str("\n")
@@ -220,10 +220,10 @@ pub fn FullPs3Host.run_selftest(mut host: FullPs3Host) -> str {
     out.push_str("\n")
 
     // 6. Native lifted counts
-    out.push_str("Native Blood lifted PPU functions linked: ")
+    out.push_str("Native lifted PPU functions linked: ")
     out.push_u64(infamous_recompiled.lifted_ppu_count())
     out.push_str("\n")
-    out.push_str("Native Blood lifted SPU functions linked: ")
+    out.push_str("Native lifted SPU functions linked: ")
     out.push_u64(infamous_recompiled.lifted_spu_count())
     out.push_str("\n")
 

@@ -8123,6 +8123,52 @@ loc_00484274:
 }
 
 /* ===========================================================================
+ * 7ad. func_003F3890 -- tiny wrapper: compares *(u32*)(r3+0xC0) vs
+ *      *(u32*)(r3+0xBC); if equal calls func_0041D3E0 and returns
+ *      (ret & 0xFF) != 0, else returns 0.  Wave 85 (76 samples, 0.5% main).
+ * =========================================================================*/
+static inline int ppu_native_003F3890(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint64_t r1_0 = ctx->gpr[1];
+    const uint64_t r3_0 = ctx->gpr[3];
+    const uint64_t lr64 = ctx->lr;
+    uint32_t cr = ctx->cr;
+    uint64_t r1 = r1_0 - 0x80u;
+    pnh_st64(vmb, (uint32_t)r1, r1_0);
+    ctx->gpr[9] = r3_0;
+    const uint32_t r11 = pnh_ld32(vmb, (uint32_t)(r3_0 + 0xC0u));
+    ctx->gpr[11] = r11;
+    const uint32_t r0 = pnh_ld32(vmb, (uint32_t)(r3_0 + 0xBCu));
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r11, (int32_t)r0);
+    if ((cr & 2u) != 0u) {
+        ctx->lr = 0x003F38CCu;
+        ctx->gpr[1] = r1;
+        ctx->gpr[10] = 0;
+        ctx->cr = cr;
+        func_0041D3E0(ctx);
+        uint64_t r3 = ctx->gpr[3];
+        r3 = ppc_rldicl(r3, 0, 56);
+        r1 = ctx->gpr[1] + 0x80u;
+        r3 = 0u - r3;
+        const uint64_t r10 = ppc_rldicl(r3, 1, 63);
+        ctx->lr = lr64;
+        ctx->gpr[0] = lr64;
+        ctx->gpr[1] = r1;
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)r10;
+        ctx->gpr[10] = r10;
+        return 1;
+    }
+    ctx->lr = lr64;
+    ctx->gpr[0] = lr64;
+    ctx->gpr[1] = r1 + 0x80u;
+    ctx->gpr[3] = 0;
+    ctx->gpr[10] = 0;
+    ctx->cr = cr;
+    return 1;
+}
+
+/* ===========================================================================
  * 8. func_00221F90 -- Linked-list node processor / BVH query driver
  *    (Wave 55A; #1 non-wait hotspot on Main PPU in Wave 54 profiling).
  *    Inputs:  r1 = SP, r2 = TOC, r3 = context base, r4 = object base,

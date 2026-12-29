@@ -1951,6 +1951,24 @@ static u32    s_lock_n  = 0;
  * GetForegroundWindow + GetAsyncKeyState wineserver RPCs per frame in tail2). */
 static volatile LONG s_hk_f3 = 0, s_hk_f4 = 0, s_hk_f5 = 0, s_hk_f6 = 0, s_hk_f8 = 0, s_hk_f9 = 0;
 
+/* Developer dump hotkeys are opt-in: F3 writes the whole guest memory image + a
+ * geom dump + 3 RSX frame captures, and F9 captures 3 RSX frames. Both can stall
+ * the game for seconds and write hundreds of MB, so a stray key press must do
+ * nothing unless the matching env var is explicitly set. */
+static int dev_f3_dump_enabled(void)
+{
+    static int en = -1;
+    if (en < 0) { const char* e = getenv("INFAMOUS_DEV_F3_DUMP"); en = (e && *e && strcmp(e, "0") != 0) ? 1 : 0; }
+    return en;
+}
+
+static int dev_f9_capture_enabled(void)
+{
+    static int en = -1;
+    if (en < 0) { const char* e = getenv("INFAMOUS_DEV_F9_CAPTURE"); en = (e && *e && strcmp(e, "0") != 0) ? 1 : 0; }
+    return en;
+}
+
 static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
@@ -1994,7 +2012,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == VK_F1 && !(lp & (1 << 30))) {   /* v212: F1 = FPS counter on/off (rsx_ui_overlay.c) */
             extern volatile int g_uiov_show_fps; g_uiov_show_fps = !g_uiov_show_fps;
         } else if (wp == VK_F3 && !(lp & (1 << 30))) {
-            InterlockedIncrement(&s_hk_f3);
+            if (dev_f3_dump_enabled()) InterlockedIncrement(&s_hk_f3);
         } else if (wp == VK_F4 && !(lp & (1 << 30))) {
             InterlockedIncrement(&s_hk_f4);
         } else if (wp == VK_F5 && !(lp & (1 << 30))) {
@@ -2004,7 +2022,7 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == VK_F8 && !(lp & (1 << 30))) {
             InterlockedIncrement(&s_hk_f8);
         } else if (wp == VK_F9 && !(lp & (1 << 30))) {
-            InterlockedIncrement(&s_hk_f9);
+            if (dev_f9_capture_enabled()) InterlockedIncrement(&s_hk_f9);
         } else if (wp == VK_F11 && !(lp & (1 << 30))) {   /* F11 = fullscreen (v212: F1 no longer) */
             static int fs = 0; static WINDOWPLACEMENT wpl; static LONG style = 0;
             if (!fs) {
@@ -8794,7 +8812,7 @@ static void lod_scale_tick(void)
         fprintf(stderr, "[LODSCALE] heap pass done: %u LOD records scaled x%.2f%c", s_lod_n, s_lod_k, 10); } }
 }
 
-/* v159 F3: full guest memory dump (+ the F9 capture) for reverse-engineering the game's LOD/streaming state.
+/* v159 F3 (opt-in: INFAMOUS_DEV_F3_DUMP=1): full guest memory dump (+ the F9 capture) for reverse-engineering the game's LOD/streaming state.
  * memdump\\dump_NNN.bin = "PS3MEM01", u64 frame, then records {u32 guest ea, u32 size, bytes} for every
  * committed, readable region of the 4 GB guest window (vm_base). Guest threads keep running while it writes
  * (a ~1 s stall of the render thread only); good enough to locate structures. */
@@ -16245,20 +16263,25 @@ skip_dump_consider: ;
             fprintf(stderr, "[LODX] F5 -> draw-distance scale %s%c", g_lodx_f5_off ? "OFF (original pop-in)" : "ON", 10); } }
       lodtab_tick();             /* v231 LOD_CLASS_SCALE draw-distance table */
       lod_scale_tick();          /* v160 LOD_DIST_SCALE (+ F5 toggle) */
-      { static LONG f3_seen = 0;   /* v159: F3 = guest memory dump + the F9 capture */
+      { static LONG f3_seen = 0;   /* v159: F3 = guest memory dump + the F9 capture (only with INFAMOUS_DEV_F3_DUMP=1) */
         const LONG cur = s_hk_f3;
         if (cur != f3_seen) {
             f3_seen = cur;
-            ps3_guest_memdump();
-            { static int ge = -1; if (ge < 0) { const char* e = getenv("GEOM_DUMP"); ge = (e && *e == '0') ? 0 : 1; }
-              extern volatile int g_geom_arm_req; if (ge) g_geom_arm_req = 1; }   /* v174 */
-            if (!f9_left) { f9_left = 3; s_cp_armed = 1;
-                fprintf(stderr, "[RSXCAP] F3: capturing the next 3 frames (with the memory dump)%c", 10); }
+            if (dev_f3_dump_enabled()) {
+                ps3_guest_memdump();
+                { static int ge = -1; if (ge < 0) { const char* e = getenv("GEOM_DUMP"); ge = (e && *e == '0') ? 0 : 1; }
+                  extern volatile int g_geom_arm_req; if (ge) g_geom_arm_req = 1; }   /* v174 */
+                if (!f9_left) { f9_left = 3; s_cp_armed = 1;
+                    fprintf(stderr, "[RSXCAP] F3: capturing the next 3 frames (with the memory dump)%c", 10); }
+            }
         } }
-      { static LONG f9_seen = 0;
+      { static LONG f9_seen = 0;   /* F9 capture is opt-in: INFAMOUS_DEV_F9_CAPTURE=1 */
         const LONG cur = s_hk_f9;
-        if (cur != f9_seen) { f9_seen = cur; f9_left = 3; s_cp_armed = 1;
-            fprintf(stderr, "[RSXCAP] F9: capturing the next 3 frames%c", 10); } }
+        if (cur != f9_seen) {
+            f9_seen = cur;
+            if (dev_f9_capture_enabled()) { f9_left = 3; s_cp_armed = 1;
+                fprintf(stderr, "[RSXCAP] F9: capturing the next 3 frames%c", 10); }
+        } }
       /* v33 CAP_AUTO=<s,s,...>: like F9, at those seconds after the first frame with >= 2000 draws */
       { static int ca_n = -1; static double ca_t[16]; static int ca_i = 0; static DWORD w0 = 0;
         if (ca_n < 0) { ca_n = 0; const char* e = getenv("CAP_AUTO");
@@ -20105,7 +20128,7 @@ static void vc_reset_parity(int par) { vcw_drain(); s_vc_ncp[par] = 0; s_vcw_sta
  * so every triangle of that batch was assembled out of phase -- mostly back-facing (culled) slivers: the holes and
  * white/blue specks around Cole's eyes, nostrils and mouth (rsxcap/frame_100..102, stream ops 534-600). Repair:
  * trim the previous record to whole triangles and re-read this batch from the start of the cut triangle. */
-/* v174 GEOM dump (F3, always armed; GEOM_DUMP=0 off): for ONE whole frame after F3, every indexed TRIANGLES-family
+/* v174 GEOM dump (F3 with INFAMOUS_DEV_F3_DUMP=1, always armed; GEOM_DUMP=0 off): for ONE whole frame after F3, every indexed TRIANGLES-family
  * draw into a 3-MRT target (the character G-buffer pass) or with stencil ref 3/7 is written to
  * rsxcap/geom/g_<seq>.bin AT RECORD TIME, from guest memory, through the generic fetch: header, viewport, the VS
  * transform constants c256..c259 and c464..c467, the guest index list and the fetched attribute-0 (position) of

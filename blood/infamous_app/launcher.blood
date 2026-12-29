@@ -232,7 +232,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     let rows: Vec<LauncherRow> = []
     rows.push(LauncherRow {
         key: "EXEC_MODE",
-        label: "Runtime Mode",
+        label: "Game Mode",
         hint: "Standard playable game mode.",
         vals: ["hybrid"],
         names: ["Standard"],
@@ -263,7 +263,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "PS3_TELEM",
         label: "Performance Logs",
-        hint: "Writes frame timing diagnostics to disk (Off for best performance).",
+        hint: "Writes frame timing logs to disk (Off for best performance).",
         vals: ["0", "1"],
         names: ["Off", "On"],
         default_idx: 0u64,
@@ -293,7 +293,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "RES_SCALE",
         label: "Resolution Scale",
-        hint: "Internal render resolution relative to 720p.",
+        hint: "Render resolution relative to 720p.",
         vals: ["0.5", "0.75", "1", "1.5", "2", "3"],
         names: ["50% (360p)", "75% (540p)", "100% (720p)", "150% (1080p)", "200% (1440p)", "300% (4K)"],
         default_idx: 2u64,
@@ -323,7 +323,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "RSX_RWATCH",
         label: "Shader & Buffer Cache",
-        hint: "Fast-path tracking for static shaders and geometry.",
+        hint: "Speeds up static shaders and geometry.",
         vals: ["1", "0"],
         names: ["On (Recommended)", "Off (Compat)"],
         default_idx: 0u64,
@@ -332,8 +332,8 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     })
     rows.push(LauncherRow {
         key: "TEX_RWATCH",
-        label: "Texture Fast-Path",
-        hint: "Avoids redundant texture hashing for higher frame rates.",
+        label: "Texture Caching",
+        hint: "Less texture work for higher frame rates.",
         vals: ["1", "0"],
         names: ["On (Recommended)", "Off (Compat)"],
         default_idx: 0u64,
@@ -342,8 +342,8 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     })
     rows.push(LauncherRow {
         key: "RSX_ICACHE",
-        label: "GPU Index Cache",
-        hint: "Caches static geometry indices on the GPU.",
+        label: "Geometry Cache",
+        hint: "Caches static geometry on the GPU.",
         vals: ["1", "0"],
         names: ["On (Recommended)", "Off (Compat)"],
         default_idx: 0u64,
@@ -352,8 +352,8 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     })
     rows.push(LauncherRow {
         key: "SPU_TSC_CLOCK",
-        label: "High-Precision Timer",
-        hint: "Low-overhead hardware timer for smooth pacing.",
+        label: "Precise Timer",
+        hint: "Precise timing for smooth frame pacing.",
         vals: ["1", "0"],
         names: ["On", "Fallback"],
         default_idx: 0u64,
@@ -807,6 +807,14 @@ fn lc_lerp_argb(c0: u32, c1: u32, num: i32, den: i32) -> u32 {
     let g = ((((c0 >> 8u32) & 0xFFu32) * inv + ((c1 >> 8u32) & 0xFFu32) * t) / d) & 0xFFu32
     let b = (((c0 & 0xFFu32) * inv + (c1 & 0xFFu32) * t) / d) & 0xFFu32
     (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+// Smooth 0..100 triangular pulse used for subtle electric border breathing
+@inline(always)
+priv fn lc_pulse_amount(tick: u64) -> i32 {
+    let t = (tick % 120u64).to_i32()
+    let tri = if t < 60i32 { t } else { 120i32 - t }
+    (tri * 100i32) / 60i32
 }
 
 fn lc_fill_rect(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, argb: u32) {
@@ -1365,8 +1373,18 @@ fn ui_draw_button(
     arg0: i32,
     arg1: i32,
 ) {
-    let hov = ui_push_hit(mut ui, x, y, w, h, hit_id, arg0, arg1) && !disabled
+    let hov = if disabled { false } else { ui_push_hit(mut ui, x, y, w, h, hit_id, arg0, arg1) }
     if primary && !disabled {
+        // Subtle animated electric-blue border pulse so the primary action feels alive
+        let pulse = lc_pulse_amount(ui.frame_tick)
+        let pu = pulse.to_u32()
+        let cyan_rgb = IC_CYAN & 0x00FFFFFFu32
+        let glow_outer = 16u32 + (pu * 52u32) / 100u32
+        let glow_mid = 24u32 + (pu * 74u32) / 100u32
+        let glow_inner = 34u32 + (pu * 96u32) / 100u32
+        lc_stroke_rect(mut fb, x - 3i32, y - 3i32, w + 6i32, h + 6i32, (glow_outer << 24u32) | cyan_rgb)
+        lc_stroke_rect(mut fb, x - 2i32, y - 2i32, w + 4i32, h + 4i32, (glow_mid << 24u32) | cyan_rgb)
+        lc_stroke_rect(mut fb, x - 1i32, y - 1i32, w + 2i32, h + 2i32, (glow_inner << 24u32) | cyan_rgb)
         if hov || focused {
             lc_stroke_rect(mut fb, x - 2i32, y - 2i32, w + 4i32, h + 4i32, 0x5538C6FFu32)
             lc_stroke_rect(mut fb, x - 1i32, y - 1i32, w + 2i32, h + 2i32, 0x888CE2FFu32)
@@ -1375,9 +1393,10 @@ fn ui_draw_button(
         let cb = if hov || focused { IC_ARC_HB } else { IC_ARC_B }
         lc_fill_grad_v(mut fb, x, y, w, h, ct, cb)
         lc_fill_grad_v(mut fb, x + 2i32, y + 2i32, w - 4i32, h / 3i32, 0x30D8F4FFu32, 0x00D8F4FFu32)
-        let bcol = if hov || focused { IC_WHITE } else { IC_CYAN_BRIGHT }
+        let bcol = if hov || focused { IC_WHITE } else { lc_lerp_argb(IC_CYAN_BRIGHT, IC_WHITE, pulse, 100i32) }
         lc_stroke_rect(mut fb, x, y, w, h, bcol)
-        lc_stroke_rect(mut fb, x + 3i32, y + 3i32, w - 6i32, h - 6i32, 0x50D8F4FFu32)
+        let inner_pulse_a = 56u32 + (pu * 96u32) / 100u32
+        lc_stroke_rect(mut fb, x + 3i32, y + 3i32, w - 6i32, h - 6i32, (inner_pulse_a << 24u32) | 0xD8F4FFu32)
     } else {
         let bg = if disabled { 0xA80A0F18u32 } else if hov || focused { 0xEC162942u32 } else { 0xDA0C1422u32 }
         lc_fill_rect(mut fb, x, y, w, h, bg)
@@ -1479,13 +1498,18 @@ fn render_left_rail(
     } else if ui.elf_ok {
         "Press Enter to launch"
     } else {
-        "Game files not detected"
+        "Game data not found"
     }
     lfont_draw(mut fb, rw / 2i32, 224i32, LF_SANS_12, hint, if ui.exe_ok && ui.elf_ok { IC_STEEL } else { IC_AMBER }, 0i32, 0i32, true)
 
     lc_conduit_rule_h(mut fb, 24i32, rw - 24i32, 254i32, true)
 
-    // 4 Clean Navigation Tabs
+    // Quiet bottom footer anchored to window height
+    let fy = wh - 84i32
+    let rule_y = fy - 14i32
+    lc_conduit_rule_h(mut fb, 24i32, rw - 24i32, rule_y, false)
+
+    // 4 Clean Navigation Tabs (compress cleanly on compact heights so footer never overlaps)
     let nav_labels: [str; 4] = [
         "OVERVIEW",
         "GRAPHICS",
@@ -1493,32 +1517,32 @@ fn render_left_rail(
         "AUDIO & INPUT",
     ]
     let nav_y0 = 272i32
-    let nav_stride = 48i32
+    let nav_avail = std.num.max(120i32, rule_y - 10i32 - nav_y0)
+    let nav_stride = std.num.clamp(nav_avail / 4i32, 40i32, 48i32)
+    let nav_h = std.num.min(40i32, nav_stride - 6i32)
     for ti in 0i32..TAB_COUNT {
         let ny = nav_y0 + ti * nav_stride
         let active = ui.tab == ti
         let focused = !ui.focus_stage && ui.rail_idx == (ti + 1i32)
-        let hov = ui_push_hit(mut ui, 16i32, ny, rw - 32i32, 40i32, HIT_TAB, ti, 0i32)
+        let hov = ui_push_hit(mut ui, 16i32, ny, rw - 32i32, nav_h, HIT_TAB, ti, 0i32)
         if active {
-            lc_fill_grad_h(mut fb, 16i32, ny, rw - 32i32, 40i32, 0x761276C8u32, 0x0A070C15u32)
-            lc_fill_rect(mut fb, 16i32, ny, 3i32, 40i32, if focused { IC_WHITE } else { IC_CYAN_BRIGHT })
+            lc_fill_grad_h(mut fb, 16i32, ny, rw - 32i32, nav_h, 0x761276C8u32, 0x0A070C15u32)
+            lc_fill_rect(mut fb, 16i32, ny, 3i32, nav_h, if focused { IC_WHITE } else { IC_CYAN_BRIGHT })
             lc_fill_rect(mut fb, 19i32, ny, rw - 42i32, 1i32, 0x4238C6FFu32)
-            lc_fill_rect(mut fb, 19i32, ny + 39i32, rw - 42i32, 1i32, 0x4238C6FFu32)
-            lc_diamond(mut fb, 31i32, ny + 20i32, 3i32, IC_CYAN_BRIGHT)
+            lc_fill_rect(mut fb, 19i32, ny + nav_h - 1i32, rw - 42i32, 1i32, 0x4238C6FFu32)
+            lc_diamond(mut fb, 31i32, ny + nav_h / 2i32, 3i32, IC_CYAN_BRIGHT)
         } else if hov || focused {
-            lc_fill_grad_h(mut fb, 16i32, ny, rw - 32i32, 40i32, 0x3812426Cu32, 0x06070C15u32)
+            lc_fill_grad_h(mut fb, 16i32, ny, rw - 32i32, nav_h, 0x3812426Cu32, 0x06070C15u32)
             if focused {
-                lc_fill_rect(mut fb, 16i32, ny, 2i32, 40i32, IC_CYAN_DIM)
+                lc_fill_rect(mut fb, 16i32, ny, 2i32, nav_h, IC_CYAN_DIM)
             }
         }
         let tx = if active { 44i32 } else { 40i32 }
+        let ty = ny + (nav_h - 14i32) / 2i32
         let tcol = if active { IC_WHITE } else if hov || focused { IC_STEEL_HI } else { IC_STEEL }
-        lfont_draw(mut fb, tx, ny + 12i32, LF_SERIF_14, nav_labels[ti.to_u64()], tcol, 1i32, -1i32, true)
+        lfont_draw(mut fb, tx, ty, LF_SERIF_14, nav_labels[ti.to_u64()], tcol, 1i32, -1i32, true)
     }
 
-    // Quiet bottom footer anchored to window height
-    let fy = wh - 84i32
-    lc_conduit_rule_h(mut fb, 24i32, rw - 24i32, fy - 14i32, false)
     lfont_draw(mut fb, 22i32, fy, LF_MONO_12, "VERSION", IC_STEEL_DIM, 0i32, -1i32, false)
     lfont_draw(mut fb, rw - 22i32, fy, LF_MONO_12, "v${infamous_installer.VERSION}", IC_CYAN_BRIGHT, 0i32, 1i32, false)
     lfont_draw(mut fb, 22i32, fy + 20i32, LF_MONO_12, "STATUS", IC_STEEL_DIM, 0i32, -1i32, false)
@@ -1526,7 +1550,7 @@ fn render_left_rail(
     let st_col = if ui.update_state == 2i32 { IC_CYAN_BRIGHT } else if ui.exe_ok && ui.elf_ok { IC_EMERALD } else { IC_AMBER }
     lfont_draw(mut fb, rw - 22i32, fy + 20i32, LF_MONO_12, st_lbl, st_col, 0i32, 1i32, false)
     lfont_draw(mut fb, 22i32, fy + 40i32, LF_MONO_12, "INPUT", IC_STEEL_DIM, 0i32, -1i32, false)
-    let pad_ft = if ui.pad_count > 0u32 { "DualSense Ready" } else { "Gamepad / KBM" }
+    let pad_ft = if ui.pad_count > 0u32 { "DualSense Ready" } else { "Gamepad / Keyboard" }
     lfont_draw(mut fb, rw - 22i32, fy + 40i32, LF_MONO_12, pad_ft, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_STEEL }, 0i32, 1i32, false)
 }
 
@@ -1571,6 +1595,37 @@ fn render_drawer_footer_plaque(
 
 // ---- Tab 0: OVERVIEW (Cole MacGrath Unobstructed on Right + Smoked-Glass Cards on Left) ----
 
+priv fn overview_legend_item(use_pad: bool, idx: u64) -> str {
+    if use_pad {
+        if idx == 0u64 { "L1/R1 Tabs" } else if idx == 1u64 { "Cross Launch" } else { "Triangle FPS" }
+    } else {
+        if idx == 0u64 { "Tab Switch" } else if idx == 1u64 { "F FPS Cap" } else { "Enter Play" }
+    }
+}
+
+// Minimal shortcut legend sitting in the safe strip below the cards and clear of the resize grip
+priv fn render_overview_legend(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    lay: LauncherLayout,
+    ui: InfamousUi,
+) {
+    let use_pad = ui.pad_count > 0u32
+    let cx = lay.stage_x + std.num.clamp(lay.stage_w / 32i32, 16i32, 32i32)
+    let y = lay.win_h - 22i32
+    let gap = 10i32
+    let sep_w = 5i32
+    let cur = cx
+    for i in 0u64..3u64 {
+        let item = overview_legend_item(use_pad, i)
+        lfont_draw(mut fb, cur, y, LF_MONO_12, item, IC_STEEL, 0i32, -1i32, false)
+        cur = cur + lfont_measure(LF_MONO_12, item, 0i32)
+        if i < 2u64 {
+            lc_diamond(mut fb, cur + gap + sep_w / 2i32, y + 7i32, 2i32, IC_CYAN)
+            cur = cur + gap + sep_w + gap
+        }
+    }
+}
+
 fn render_tab_overview(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut ui: InfamousUi,
@@ -1598,7 +1653,7 @@ fn render_tab_overview(
     let c1h = if ui.busy_active { 206i32 } else { 164i32 }
     let c2h = 224i32
     let total_cards_h = c1h + gap_y + c2h
-    let c1y = std.num.max(66i32, lay.win_h - total_cards_h - 24i32)
+    let c1y = std.num.max(66i32, lay.win_h - total_cards_h - 30i32)
     let c2y = c1y + c1h + gap_y
 
     // Card 1: Game Status, Quick Actions & Updates
@@ -1612,7 +1667,7 @@ fn render_tab_overview(
     } else if ui.elf_ok {
         "inFAMOUS PC"
     } else {
-        "Game Files Not Found"
+        "Game Data Not Found"
     }
     lfont_draw(mut fb, cx + 20i32, c1y + 45i32, LF_SANS_14B, title_line, if ui.exe_ok && ui.elf_ok { IC_WHITE } else { IC_AMBER }, 0i32, -1i32, true)
     let sub_line = if ui.update_state == 2i32 {
@@ -1620,11 +1675,11 @@ fn render_tab_overview(
     } else if ui.update_state == 4i32 {
         "Updated to v${ui.update_ver} -- restart launcher to finish"
     } else if !ui.exe_ok {
-        "Run Setup to install from your PS3 copy of inFAMOUS"
+        "Run Setup to install from your inFAMOUS disc"
     } else if ui.elf_ok {
         "Ready to play  |  Press Enter or click PLAY"
     } else {
-        "Place PS3_GAME/USRDIR/EBOOT.elf in the game folder"
+        "Run Setup to install the game files"
     }
     let sub_col = if ui.update_state == 2i32 {
         IC_CYAN_BRIGHT
@@ -1708,7 +1763,7 @@ fn render_tab_overview(
     }
     let aud_s = if row_val(rows, RK_AUDIO_MUTE) == "1" { "Muted" } else { "7.1 / Stereo" }
     let lang_s = row_name(rows, RK_PS3_LANG)
-    let pad_s = if ui.pad_count > 0u32 { "DualSense Connected" } else { "Controller + KBM" }
+    let pad_s = if ui.pad_count > 0u32 { "DualSense Connected" } else { "Controller + Keyboard" }
 
     let keys: [str; 6] = ["DISPLAY", "FRAME RATE", "VISUALS", "AUDIO", "LANGUAGE", "CONTROLLER"]
     let vals: [str; 6] = [
@@ -1750,6 +1805,8 @@ fn render_tab_overview(
         false, ui.busy_active, ui.focus_stage && ui.stage_row == 4i32, false, LF_SANS_12,
         HIT_DEFAULTS, 0i32, 0i32,
     )
+
+    render_overview_legend(mut fb, lay, ui)
 }
 
 // ---- Tab 1: GRAPHICS & PRESENTATION ----
@@ -1798,7 +1855,7 @@ fn render_tab_graphics(
     let y1 = ry0 + stride
     ui_draw_row_bg(mut fb, lx, y1, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 1i32, true)
     lfont_draw(mut fb, lx, y1 + 4i32, LF_SANS_14B, "Display Mode", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y1 + 23i32, LF_SANS_12, lc_fit_left("Windowed or fullscreen (F11 toggles)", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y1 + 23i32, LF_SANS_12, lc_fit_left("Windowed or fullscreen (F11)", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let is_fs = row_val(rows, RK_FULLSCREEN) == "1"
     let pw2 = (seg_w - gap) / 2i32
     ui_draw_pill(mut fb, mut ui, seg_l, y1 + py_off, pw2, ph, "Windowed", !is_fs, HIT_SET_KEY_IDX, RK_FULLSCREEN, 0i32)
@@ -1808,7 +1865,7 @@ fn render_tab_graphics(
     let y2 = ry0 + stride * 2i32
     ui_draw_row_bg(mut fb, lx, y2, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 2i32, true)
     lfont_draw(mut fb, lx, y2 + 4i32, LF_SANS_14B, "Frame Rate & VSync", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y2 + 23i32, LF_SANS_12, lc_fit_left("Uncapped or capped FPS + vertical sync", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y2 + 23i32, LF_SANS_12, lc_fit_left("Capped or uncapped FPS + VSync", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let fps_lbls: [str; 5] = ["Uncap", "60", "120", "144", "240"]
     let fps_ridxs: [i32; 5] = [0i32, 5i32, 4i32, 3i32, 1i32]
     let cur_fps = current_fps_cap(rows)
@@ -1829,7 +1886,7 @@ fn render_tab_graphics(
     let y3 = ry0 + stride * 3i32
     ui_draw_row_bg(mut fb, lx, y3, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 3i32, true)
     lfont_draw(mut fb, lx, y3 + 4i32, LF_SANS_14B, "Visual Quality", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y3 + 23i32, LF_SANS_12, lc_fit_left("Dynamic shadows, depth of field & mipmaps", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y3 + 23i32, LF_SANS_12, lc_fit_left("Shadows, DoF & mipmaps", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let sh_on = row_val(rows, RK_SHADOWS) != "0"
     let db_on = row_val(rows, RK_DEPTH_BLUR) != "0"
     let mp_on = row_val(rows, RK_TEX_MIPS) != "0"
@@ -1843,7 +1900,7 @@ fn render_tab_graphics(
     let y4 = ry0 + stride * 4i32
     ui_draw_row_bg(mut fb, lx, y4, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 4i32, true)
     lfont_draw(mut fb, lx, y4 + 4i32, LF_SANS_14B, "Texture Filtering", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y4 + 23i32, LF_SANS_12, lc_fit_left("Hardware anisotropic surface filtering", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y4 + 23i32, LF_SANS_12, lc_fit_left("Anisotropic texture filtering", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let af_lbls: [str; 5] = ["Default", "Bilinear", "4x AF", "8x AF", "16x AF"]
     let pw5 = (seg_w - gap * 4i32) / 5i32
     let cur_af = rows[RK_TEX_ANISO.to_u64()].cur_idx.to_i32()
@@ -1857,11 +1914,11 @@ fn render_tab_graphics(
     let y5 = ry0 + stride * 5i32
     ui_draw_row_bg(mut fb, lx, y5, rw, stride - 8i32, ui.focus_stage && ui.stage_row == 5i32, false)
     lfont_draw(mut fb, lx, y5 + 4i32, LF_SANS_14B, "FPS Counter", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y5 + 23i32, LF_SANS_12, lc_fit_left("In-game FPS overlay (F1) & MangoHud", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y5 + 23i32, LF_SANS_12, lc_fit_left("FPS overlay (F1) & MangoHud", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let cur_hud = rows[RK_SHOW_FPS.to_u64()].cur_idx.to_i32()
     let mh_on = row_val(rows, RK_MANGOHUD) == "1"
     let pw4 = (seg_w - gap * 3i32) / 4i32
-    ui_draw_pill(mut fb, mut ui, seg_l, y5 + py_off, pw4, ph, "Compact FPS", cur_hud == 0i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y5 + py_off, pw4, ph, "Compact", cur_hud == 0i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 0i32)
     ui_draw_pill(mut fb, mut ui, seg_l + pw4 + gap, y5 + py_off, pw4, ph, "Detailed", cur_hud == 1i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 1i32)
     ui_draw_pill(mut fb, mut ui, seg_l + (pw4 + gap) * 2i32, y5 + py_off, pw4, ph, "Off", cur_hud == 2i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 2i32)
     let x4 = seg_l + (pw4 + gap) * 3i32
@@ -1904,7 +1961,7 @@ fn render_tab_perf(
     let y0 = ry0
     ui_draw_row_bg(mut fb, lx, y0, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 0i32, true)
     lfont_draw(mut fb, lx, y0 + 6i32, LF_SANS_14B, "CPU Profile", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y0 + 26i32, LF_SANS_12, lc_fit_left("Balances CPU usage and frame pacing", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y0 + 26i32, LF_SANS_12, lc_fit_left("Balances CPU use and frame pacing", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let cur_pp = rows[RK_PERF_PROFILE.to_u64()].cur_idx.to_i32()
     ui_draw_pill(mut fb, mut ui, seg_l, y0 + py_off, pw3, ph, "Auto", cur_pp == 0i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 0i32)
     ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y0 + py_off, pw3, ph, "Max Perf", cur_pp == 1i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 1i32)
@@ -1915,16 +1972,16 @@ fn render_tab_perf(
     let y1 = ry0 + stride
     ui_draw_row_bg(mut fb, lx, y1, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 1i32, true)
     lfont_draw(mut fb, lx, y1 + 6i32, LF_SANS_14B, "Shader & Buffer Cache", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y1 + 26i32, LF_SANS_12, lc_fit_left("Fast-path tracking for static shaders & geometry", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y1 + 26i32, LF_SANS_12, lc_fit_left("Speeds up shaders and geometry", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let rw_on = row_val(rows, RK_RSX_RWATCH) != "0"
     ui_draw_pill(mut fb, mut ui, seg_l, y1 + py_off, pw2, ph, "On (Recommended)", rw_on, HIT_SET_KEY_IDX, RK_RSX_RWATCH, 0i32)
     ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y1 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !rw_on, HIT_SET_KEY_IDX, RK_RSX_RWATCH, 1i32)
 
-    // Row 2: Texture Fast-Path
+    // Row 2: Texture Caching
     let y2 = ry0 + stride * 2i32
     ui_draw_row_bg(mut fb, lx, y2, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 2i32, true)
-    lfont_draw(mut fb, lx, y2 + 6i32, LF_SANS_14B, "Texture Fast-Path", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y2 + 26i32, LF_SANS_12, lc_fit_left("Avoids redundant texture hashing for higher FPS", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y2 + 6i32, LF_SANS_14B, "Texture Caching", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y2 + 26i32, LF_SANS_12, lc_fit_left("Less texture work for higher FPS", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let trw_on = row_val(rows, RK_TEX_RWATCH) != "0"
     ui_draw_pill(mut fb, mut ui, seg_l, y2 + py_off, pw2, ph, "On (Recommended)", trw_on, HIT_SET_KEY_IDX, RK_TEX_RWATCH, 0i32)
     ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y2 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !trw_on, HIT_SET_KEY_IDX, RK_TEX_RWATCH, 1i32)
@@ -1932,26 +1989,26 @@ fn render_tab_perf(
     // Row 3: GPU Index Cache
     let y3 = ry0 + stride * 3i32
     ui_draw_row_bg(mut fb, lx, y3, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 3i32, true)
-    lfont_draw(mut fb, lx, y3 + 6i32, LF_SANS_14B, "GPU Index Cache", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y3 + 26i32, LF_SANS_12, lc_fit_left("Caches static geometry indices on the GPU", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y3 + 6i32, LF_SANS_14B, "Geometry Cache", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y3 + 26i32, LF_SANS_12, lc_fit_left("Caches static geometry on the GPU", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let ic_on = row_val(rows, RK_RSX_ICACHE) != "0"
     ui_draw_pill(mut fb, mut ui, seg_l, y3 + py_off, pw2, ph, "On (Recommended)", ic_on, HIT_SET_KEY_IDX, RK_RSX_ICACHE, 0i32)
     ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y3 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !ic_on, HIT_SET_KEY_IDX, RK_RSX_ICACHE, 1i32)
 
-    // Row 4: Timer & Diagnostics
+    // Row 4: Timing & Logs
     let y4 = ry0 + stride * 4i32
     ui_draw_row_bg(mut fb, lx, y4, rw, stride - 8i32, ui.focus_stage && ui.stage_row == 4i32, false)
-    lfont_draw(mut fb, lx, y4 + 6i32, LF_SANS_14B, "Timer & Diagnostics", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y4 + 26i32, LF_SANS_12, lc_fit_left("High-precision timer & optional frame logs", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y4 + 6i32, LF_SANS_14B, "Timing & Logs", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y4 + 26i32, LF_SANS_12, lc_fit_left("Precise timing & optional logs", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let tsc_on = row_val(rows, RK_SPU_TSC_CLOCK) != "0"
     let tel_on = row_val(rows, RK_PS3_TELEM) == "1"
     ui_draw_pill(mut fb, mut ui, seg_l, y4 + py_off, pw2, ph, if tsc_on { "Fast Timer: On" } else { "Fast Timer: Off" }, tsc_on, HIT_TOGGLE_KEY, RK_SPU_TSC_CLOCK, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y4 + py_off, seg_r - (seg_l + pw2 + gap), ph, if tel_on { "Perf Logs: On" } else { "Perf Logs: Off" }, tel_on, HIT_TOGGLE_KEY, RK_PS3_TELEM, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y4 + py_off, seg_r - (seg_l + pw2 + gap), ph, if tel_on { "Frame Logs: On" } else { "Frame Logs: Off" }, tel_on, HIT_TOGGLE_KEY, RK_PS3_TELEM, 0i32)
 
     render_drawer_footer_plaque(mut fb, lay, ui, "All optimizations are enabled by default for best performance")
 }
 
-// ---- Tab 3: AUDIO & INPUT (DualSense + KBM Controls) ----
+// ---- Tab 3: AUDIO & INPUT (Controller + Keyboard Controls) ----
 
 fn render_tab_audio(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
@@ -1972,10 +2029,10 @@ fn render_tab_audio(
     let seg_l = lx + lbl_w
     let seg_r = lx + rw
     let seg_w = seg_r - seg_l
-    let ry0 = lay.drawer_y + 88i32
     let compact = lay.drawer_h < 540i32
-    let stride = if compact { 46i32 } else { 52i32 }
-    let ph = if compact { 26i32 } else { 30i32 }
+    let ry0 = lay.drawer_y + (if compact { 84i32 } else { 88i32 })
+    let stride = if compact { 40i32 } else { 52i32 }
+    let ph = if compact { 24i32 } else { 30i32 }
     let py_off = (stride - 6i32 - ph) / 2i32
     let gap = 5i32
     let pw2 = (seg_w - gap) / 2i32
@@ -1995,18 +2052,18 @@ fn render_tab_audio(
     let y1 = ry0 + stride
     ui_draw_row_bg(mut fb, lx, y1, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 1i32, true)
     lfont_draw(mut fb, lx, y1 + 2i32, LF_SANS_14B, "Button Prompts", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y1 + 20i32, LF_SANS_12, lc_fit_left("HUD icons follow controller or KBM", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y1 + 20i32, LF_SANS_12, lc_fit_left("HUD icons match your device", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let cur_gl = rows[RK_KBM_GLYPHS.to_u64()].cur_idx.to_i32()
     ui_draw_pill(mut fb, mut ui, seg_l, y1 + py_off, pw3, ph, "Automatic", cur_gl == 0i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 0i32)
     ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y1 + py_off, pw3, ph, "PlayStation", cur_gl == 1i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 1i32)
     let x1_3 = seg_l + (pw3 + gap) * 2i32
-    ui_draw_pill(mut fb, mut ui, x1_3, y1 + py_off, seg_r - x1_3, ph, "KBM", cur_gl == 2i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 2i32)
+    ui_draw_pill(mut fb, mut ui, x1_3, y1 + py_off, seg_r - x1_3, ph, "Keyboard", cur_gl == 2i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 2i32)
 
     // Row 2: Mouse Speed
     let y2 = ry0 + stride * 2i32
     ui_draw_row_bg(mut fb, lx, y2, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 2i32, true)
     lfont_draw(mut fb, lx, y2 + 2i32, LF_SANS_14B, "Mouse Camera Speed", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y2 + 20i32, LF_SANS_12, lc_fit_left("Direct raw-input look sensitivity", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y2 + 20i32, LF_SANS_12, lc_fit_left("Mouse look sensitivity", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let ms_lbls: [str; 5] = ["1 Slow", "2", "3 Def", "4", "5 Fast"]
     let cur_ms = rows[RK_PAD_MOUSE_SPEED.to_u64()].cur_idx.to_i32()
     for i in 0i32..5i32 {
@@ -2017,7 +2074,7 @@ fn render_tab_audio(
 
     // Row 3: Game Language
     let y3 = ry0 + stride * 3i32
-    ui_draw_row_bg(mut fb, lx, y3, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 3i32, false)
+    ui_draw_row_bg(mut fb, lx, y3, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 3i32, false)
     lfont_draw(mut fb, lx, y3 + 2i32, LF_SANS_14B, "Game Language", IC_WHITE, 0i32, -1i32, true)
     lfont_draw(mut fb, lx, y3 + 20i32, LF_SANS_12, lc_fit_left("Dialogue, subtitles & HUD", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let nav_w = 42i32
@@ -2027,18 +2084,18 @@ fn render_tab_audio(
     ui_draw_pill(mut fb, mut ui, mid_x, y3 + py_off, mid_w, ph, row_name(rows, RK_PS3_LANG), true, HIT_STEP_KEY, RK_PS3_LANG, 1i32)
     ui_draw_pill(mut fb, mut ui, seg_r - nav_w, y3 + py_off, nav_w, ph, ">", false, HIT_STEP_KEY, RK_PS3_LANG, 1i32)
 
-    // Tapered Conduit divider + DualSense & KBM Control Map
+    // Tapered Conduit divider + Controller & Keyboard Control Map
     let dy_div = y3 + stride + 4i32
     lc_conduit_rule_h(mut fb, lx, seg_r, dy_div, true)
     lfont_draw(mut fb, lx, dy_div + 10i32, LF_SERIF_14, "CONTROLLER & KEYBOARD CONTROLS", IC_CYAN_BRIGHT, 1i32, -1i32, true)
-    let pad_lbl = if ui.pad_count > 0u32 { "DualSense Connected (${ui.pad_count})" } else { "DualSense / XInput Auto" }
+    let pad_lbl = if ui.pad_count > 0u32 { "DualSense Connected (${ui.pad_count})" } else { "Controller Auto-Detect" }
     lfont_draw(mut fb, seg_r, dy_div + 11i32, LF_MONO_12, pad_lbl, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_STEEL }, 0i32, 1i32, false)
 
     let bx = lx
     let by = dy_div + 34i32
     let bw = rw
     let bottom_pad = if ui.busy_active { 72i32 } else { 18i32 }
-    let bh = std.num.max(132i32, (lay.drawer_y + lay.drawer_h - bottom_pad) - by)
+    let bh = std.num.max(108i32, (lay.drawer_y + lay.drawer_h - bottom_pad) - by)
     lc_fill_rect(mut fb, bx, by, bw, bh, IC_SUBPANEL)
     lc_stroke_rect(mut fb, bx, by, bw, bh, IC_CYAN_BORDER)
 
@@ -2051,12 +2108,12 @@ fn render_tab_audio(
         "Melee / Bio Drain",
     ]
     let l_key: [str; 6] = [
-        "L-Stick  | WASD",
-        "R-Stick  | Mouse",
-        "R1       | LMB",
-        "L1       | RMB",
-        "Cross    | Space",
-        "Square/O | F / C",
+        "L-Stick | WASD",
+        "R-Stick | Mouse",
+        "R1 | LMB",
+        "L1 | RMB",
+        "Cross | Space",
+        "Square/O | F/C",
     ]
     let r_act: [str; 6] = [
         "Shockwave / Grenade",
@@ -2067,23 +2124,26 @@ fn render_tab_audio(
         "Trainer / Fullscreen",
     ]
     let r_key: [str; 6] = [
-        "L2 / R2  | Q / R",
-        "L3 / Tri | V / E",
+        "L2/R2 | Q/R",
+        "L3/Tri | V/E",
         "Touchpad | Tab",
-        "Options  | Esc",
-        "F1       | Toggle",
+        "Options | Esc",
+        "F1 | Toggle",
         "F10 / F11",
     ]
 
     let col_mid = bx + bw / 2i32
     lc_fill_rect(mut fb, col_mid, by + 10i32, 1i32, bh - 20i32, 0x3038C6FFu32)
-    let row_step = std.num.max(20i32, (bh - 16i32) / 6i32)
-    let text_y_off = std.num.max(3i32, (row_step - 14i32) / 2i32)
+    let row_step = std.num.max(18i32, (bh - 16i32) / 6i32)
+    let text_y_off = std.num.max(2i32, (row_step - 14i32) / 2i32)
+    let left_act_max = (col_mid - 12i32) - 10i32 - (bx + 14i32)
     for ri in 0u64..6u64 {
         let ry = by + 8i32 + ri.to_i32() * row_step + text_y_off
-        lfont_draw(mut fb, bx + 14i32, ry, LF_SANS_12, l_act[ri], IC_STEEL_HI, 0i32, -1i32, false)
+        let rkey_w = lfont_measure(LF_MONO_12, r_key[ri], 0i32)
+        let right_act_max = (bx + bw - 14i32) - rkey_w - 10i32 - (col_mid + 14i32)
+        lfont_draw(mut fb, bx + 14i32, ry, LF_SANS_12, lc_fit_left(l_act[ri], LF_SANS_12, left_act_max), IC_STEEL_HI, 0i32, -1i32, false)
         lfont_draw(mut fb, col_mid - 12i32, ry, LF_MONO_12, l_key[ri], IC_WHITE, 0i32, 1i32, false)
-        lfont_draw(mut fb, col_mid + 14i32, ry, LF_SANS_12, r_act[ri], IC_STEEL_HI, 0i32, -1i32, false)
+        lfont_draw(mut fb, col_mid + 14i32, ry, LF_SANS_12, lc_fit_left(r_act[ri], LF_SANS_12, right_act_max), IC_STEEL_HI, 0i32, -1i32, false)
         lfont_draw(mut fb, bx + bw - 14i32, ry, LF_MONO_12, r_key[ri], IC_WHITE, 0i32, 1i32, false)
         if ri < 5u64 {
             let line_y = by + 8i32 + (ri.to_i32() + 1i32) * row_step
@@ -2120,9 +2180,12 @@ fn render_launcher_frame(
         render_tab_audio(mut fb, mut ui, lay, rows)
     }
 
-    // Transient Conduit status toast (bottom-right of Overview)
+    // Transient Conduit status toast (bottom-right of Overview, clear of cards and legend)
     if ui.status_toast.len() > 0u64 && ui.tab == TAB_OVERVIEW {
-        let max_tw = std.num.max(120i32, lay.stage_w - 60i32)
+        let cx = lay.stage_x + std.num.clamp(lay.stage_w / 32i32, 16i32, 32i32)
+        let cw = std.num.clamp((lay.stage_w * 52i32) / 100i32, 360i32, 468i32)
+        let right_space = (lay.win_w - 24i32) - (cx + cw + 16i32)
+        let max_tw = std.num.max(120i32, std.num.min(lay.stage_w - 60i32, right_space))
         let shown_toast = lc_fit_left(ui.status_toast, LF_SANS_12, max_tw - 28i32)
         let tw = lfont_measure(LF_SANS_12, shown_toast, 0i32) + 28i32
         let tx = lay.win_w - tw - 24i32
@@ -2856,11 +2919,11 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                 Sdl3.destroy_texture(tex)
                 return .Quit
             } else {
-                ui_set_toast(mut ui, "Run inFamous.Setup.exe to install the game first")
+                ui_set_toast(mut ui, "Run Setup to install the game first")
             }
         } else if act_id == HIT_PLAY {
             if !ui.exe_ok && auto_play_frames == 0u64 {
-                ui_set_toast(mut ui, "Game not installed yet -- run inFamous Setup first")
+                ui_set_toast(mut ui, "Game not installed yet -- run Setup first")
             } else {
                 ui_set_progress(mut ui, "Saving settings...", "Step 1/3", 0.30f32, false)
                 present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)

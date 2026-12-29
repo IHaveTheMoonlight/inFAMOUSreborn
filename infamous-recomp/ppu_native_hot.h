@@ -64,6 +64,7 @@ void ps3_taskwait_begin(void);
 void ps3_taskwait_begin_r3(void);
 void ps3_taskwait_spin(void);
 void ps3_taskwait_end(void);
+int infamous_anim_lod_skip(ppu_context* ctx);
 }
 
 #if defined(PNH_USE_BLOOD_HYBRID) && !defined(PS3RECOMP_BLOOD_HYBRID_H)
@@ -4819,6 +4820,104 @@ loc_0026107C:
     r8 = (uint32_t)ctx->gpr[8]; r9 = (uint32_t)ctx->gpr[9]; r10 = (uint32_t)ctx->gpr[10];
     r11 = (uint32_t)ctx->gpr[11]; cr = ctx->cr;
     goto loc_00260CAC;
+}
+
+/* ===========================================================================
+ * 7p. func_000285A0 -- animation job kick/poll wrapper (Wave 69 profile 0.9%
+ *     of main thread; 63 lifted lines, 3 calls + 1 indirect call).  Preserves
+ *     the v216 infamous_anim_lod_skip trainer/LOD hook at entry.
+ * =========================================================================*/
+static inline int ppu_native_000285A0(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    if (infamous_anim_lod_skip(ctx)) { ctx->gpr[3] = 1; return 1; }
+    uint8_t* const vmb = vm_base;
+    const uint64_t r1_0 = ctx->gpr[1];
+    const uint32_t r3_0 = (uint32_t)ctx->gpr[3];
+    const uint64_t r29_0 = ctx->gpr[29], r31_0 = ctx->gpr[31];
+    const uint64_t lr64 = ctx->lr;
+    uint32_t cr = ctx->cr;
+    uint32_t r1 = (uint32_t)r1_0 - 0x90u;
+    ctx->gpr[1] = r1;
+    ctx->gpr[0] = lr64;
+    pnh_st64(vmb, (uint32_t)r1_0 - 0x90u, r1_0);
+    pnh_st64(vmb, r1 + 0x88u, r31_0);
+    pnh_st64(vmb, r1 + 0xA0u, lr64);
+    pnh_st64(vmb, r1 + 0x78u, r29_0);
+    uint32_t r0 = 0, r2 = (uint32_t)ctx->gpr[2], r3 = r3_0, r9 = 0, r10 = 0, r11 = 0;
+    uint32_t r29 = r3_0, r31 = r3_0;
+    r3 = r3_0 + 0x684u;
+    r3 = r3;
+    r0 = pnh_ld8(vmb, r31 + 0x694u);
+    ctx->gpr[0] = r0;
+    r29 = r31;
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
+    ctx->cr = cr;
+    if (r0 == 0u) goto loc_00028610;
+    ctx->lr = 0x000285D4u;
+    ctx->gpr[3] = r3;
+    func_004015D8(ctx);
+    r3 = (uint32_t)ctx->gpr[3];
+    cr = ctx->cr;
+    r3 = ppc_rlwinm(r3, 0, 24, 31);
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r3, 0);
+    ctx->cr = cr;
+    r3 = 1;
+    if ((cr & 2u) == 0u) goto loc_00028650;
+loc_000285E8:
+    r0 = pnh_ld8(vmb, r31 + 0x694u);
+    r29 = (uint32_t)r29_0;
+    r3 = r0 ^ 1u;
+    {
+        const uint64_t lr2 = pnh_ld64(vmb, r1 + 0xA0u);
+        r31 = (uint32_t)r31_0;
+        r1 = r1 + 0x90u;
+        r3 = (uint32_t)(int32_t)r3;
+        ctx->lr = lr2;
+        ctx->gpr[0] = lr2;
+    }
+    ctx->gpr[1] = r1_0;
+    ctx->gpr[3] = r3;
+    ctx->gpr[29] = r29_0;
+    ctx->gpr[31] = r31_0;
+    return 1;
+loc_00028610:
+    r11 = pnh_ld32(vmb, r31 + 0x614u);
+    r3 = r11;
+    r9 = pnh_ld32(vmb, r11 + 0u);
+    r10 = pnh_ld32(vmb, r9 + 0x8Cu);
+    r0 = pnh_ld32(vmb, r10 + 0u);
+    pnh_st64(vmb, r1 + 0x28u, r2);
+    ctx->ctr = r0;
+    r2 = pnh_ld32(vmb, r10 + 4u);
+    ctx->gpr[0] = r0; ctx->gpr[2] = r2; ctx->gpr[3] = r3; ctx->gpr[9] = r9; ctx->gpr[10] = r10; ctx->gpr[11] = r11;
+    ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
+    r2 = 0x0078BFC0u;
+    r3 = r3_0;
+    ctx->lr = 0x00028640u;
+    ctx->gpr[3] = r3;
+    func_000282C8(ctx);
+    r3 = r3_0;
+    ctx->lr = 0x00028648u;
+    ctx->gpr[3] = r3;
+    func_00023B00(ctx);
+    goto loc_000285E8;
+loc_00028650:
+    r0 = 0;
+    r29 = (uint32_t)r29_0;
+    r3 = (uint32_t)(int32_t)r3;
+    pnh_st8(vmb, r31 + 0x694u, 0);
+    {
+        const uint64_t lr2 = pnh_ld64(vmb, r1 + 0xA0u);
+        r31 = (uint32_t)r31_0;
+        r1 = r1 + 0x90u;
+        ctx->lr = lr2;
+        ctx->gpr[0] = lr2;
+    }
+    ctx->gpr[1] = r1_0;
+    ctx->gpr[3] = r3;
+    ctx->gpr[29] = r29_0;
+    ctx->gpr[31] = r31_0;
+    return 1;
 }
 
 /* ===========================================================================

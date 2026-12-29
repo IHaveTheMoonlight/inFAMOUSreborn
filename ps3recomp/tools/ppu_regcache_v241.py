@@ -408,6 +408,13 @@ NATIVE_HOT_FNS = {
     'func_002039A0': 'ppu_native_002039A0',
     'func_0037F258': 'ppu_native_0037F258',
     'func_0025B9C8': 'ppu_native_0025B9C8',
+    'func_00362588': 'ppu_native_00362588',
+    'func_003559D0': 'ppu_native_003559D0',
+    'func_003530A0': 'ppu_native_003530A0',
+    'func_0025CD40': 'ppu_native_0025CD40',
+    'func_00354D88': 'ppu_native_00354D88',
+    'func_00355420': 'ppu_native_00355420',
+    'func_00355B10': 'ppu_native_00355B10',
 }
 NATIVE_HOT_INC = '#include "ppu_native_hot.h"\n'
 

@@ -59,6 +59,13 @@
 #include <string.h>
 #include <math.h>
 
+extern "C" {
+void ps3_taskwait_begin(void);
+void ps3_taskwait_begin_r3(void);
+void ps3_taskwait_spin(void);
+void ps3_taskwait_end(void);
+}
+
 #if defined(PNH_USE_BLOOD_HYBRID) && !defined(PS3RECOMP_BLOOD_HYBRID_H)
 #  include "ps3emu/blood_hybrid.h"
 #endif

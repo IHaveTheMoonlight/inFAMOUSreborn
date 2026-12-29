@@ -1,6 +1,6 @@
 namespace infamous_installer.toml
 
-// Pure-Blood TOML parser & serializer supporting:
+// TOML parser & serializer supporting:
 // - Comments (#)
 // - [table] / [a.b] headers
 // - [[array.of.tables]]

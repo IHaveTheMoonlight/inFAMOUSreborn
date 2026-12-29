@@ -1,6 +1,6 @@
 namespace infamous_installer.diff
 
-// Pure-Blood patience-style unified diff generator & strict patch applier.
+// Patience-style unified diff generator & strict patch applier.
 // Mirrors installer/src/diff.rs:
 // - Unique-line anchors with patience-sorting LIS
 // - Bounded Myers O(ND) fallback for gaps without unique lines

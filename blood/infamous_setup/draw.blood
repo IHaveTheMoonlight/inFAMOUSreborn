@@ -1,7 +1,7 @@
 namespace infamous_setup
 
 // ============================================================================
-// Pure-Blood 2D UI Drawing Primitives (Empire City Conduit Dark Theme)
+// inFAMOUS Setup 2D UI Drawing Primitives (Empire City Dark Theme)
 // Identical software rendering on Windows (Win32 StretchDIBits) & Linux preview.
 // ============================================================================
 

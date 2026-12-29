@@ -1,6 +1,6 @@
 namespace infamous_installer.setup
 
-// Pure-Blood setup engine (no GUI dependencies), mirroring installer/src/setup.rs.
+// Setup engine (no GUI dependencies), mirroring installer/src/setup.rs.
 
 pub enum CheckStatus {
     Unknown
@@ -168,17 +168,15 @@ pub fn phase_for(heading: str) -> Option<PhaseInfo> {
         })
     }
     match heading {
-        "Portable Python" => .Some(PhaseInfo { fraction: 0.22f32, label: "Downloading portable Python (zero install)" }),
-        "Python" => .Some(PhaseInfo { fraction: 0.25f32, label: "Setting up Python environment" }),
-        "Blood Toolchain" => .Some(PhaseInfo { fraction: 0.25f32, label: "Checking Blood toolchain" }),
+        "Support tools" => .Some(PhaseInfo { fraction: 0.25f32, label: "Preparing support tools" }),
+        "Build Toolchain" => .Some(PhaseInfo { fraction: 0.25f32, label: "Checking build tools" }),
         "Game files" => .Some(PhaseInfo { fraction: 0.25f32, label: "Checking your game" }),
         "Checking the generated sources" => .Some(PhaseInfo { fraction: 0.26f32, label: "Checking for an earlier installation" }),
         "Executable" => .Some(PhaseInfo { fraction: 0.26f32, label: "Unlocking the game's program file" }),
         "Regenerating the game code from your files" => .Some(PhaseInfo { fraction: 0.27f32, label: "Rebuilding the game code" }),
         "Applying the port's patches" => .Some(PhaseInfo { fraction: 0.53f32, label: "Applying the PC port's changes" }),
-        "Portable Build Tools" => .Some(PhaseInfo { fraction: 0.54f32, label: "Downloading portable Clang + CMake + Windows SDK (zero install)" }),
-        "Compiler" => .Some(PhaseInfo { fraction: 0.55f32, label: "Preparing the compiler" }),
-        "Configuring (CMake)" => .Some(PhaseInfo { fraction: 0.57f32, label: "Preparing the build" }),
+        "Build tools" => .Some(PhaseInfo { fraction: 0.54f32, label: "Preparing the build tools" }),
+        "Preparing the build" => .Some(PhaseInfo { fraction: 0.57f32, label: "Preparing the build" }),
         "Done" => .Some(PhaseInfo { fraction: 0.99f32, label: "Finishing" }),
         "Checking for updates" => .Some(PhaseInfo { fraction: 0.02f32, label: "Checking GitHub for a new version" }),
         "Downloading the update" => .Some(PhaseInfo { fraction: 0.05f32, label: "Downloading the changed files" }),
@@ -282,9 +280,9 @@ pub fn check_build_tools_status() -> CheckStatus needs { std.sys.Env, std.sys.Fs
     let _ = try {
         let benv = infamous_installer.toolchain.detect_build_env()?
         ok_msg = if benv.vs_path is .Some(vs) {
-            "Clang + CMake + Ninja ($vs)"
+            "Build tools ready ($vs)"
         } else {
-            "Clang + CMake + Ninja (${benv.cc})"
+            "Build tools ready (${benv.cc})"
         }
     } catch {
         e => { err_msg = e.msg }

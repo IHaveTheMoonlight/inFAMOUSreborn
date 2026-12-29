@@ -1,6 +1,6 @@
 namespace infamous_installer.launch
 
-// Pure-Blood launcher config (`installer/launch.txt`), upscaler feature scanner,
+// Launcher config (`installer/launch.txt`), upscaler feature scanner,
 // launcher settings state, launch script writer (.sh on Linux / .cmd on Windows),
 // and lightning-bolt RGBA icon generator.
 

@@ -1,6 +1,6 @@
 namespace infamous_setup
 
-// Standalone Pure-Blood Setup Wizard entry point for `inFamous.Setup.exe` / `inFamous Setup.exe`:
+// Standalone inFAMOUS Setup Wizard entry point for `inFamous.Setup.exe` / `inFamous Setup.exe`:
 //   - Double-clicked (no CLI flags) on Windows: opens the 6-page Native Win32 Setup Wizard
 //     with ZERO external DLL dependencies (no SDL3.dll required!).
 //   - Works BOTH with an embedded IFPAYLD1 payload (self-extracting `inFamous.Setup.exe`)

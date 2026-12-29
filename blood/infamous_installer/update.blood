@@ -1,6 +1,6 @@
 namespace infamous_installer.update
 
-// Pure-Blood updater:
+// Updater:
 // - Primary source: uwucammie.com release manifest (manifest.json + tree.json / portable bundles)
 //   with SHA-1 per-file delta verification and FIPS 180-4 SHA-256 bundle verification.
 // - Legacy optional `--repo owner/name` support via GitHub tree API.

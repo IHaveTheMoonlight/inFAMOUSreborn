@@ -1,6 +1,6 @@
 namespace infamous_installer.hash
 
-// Pure-Blood FIPS 180-4 SHA-256 + SHA-1 / git blob hashing (zero dependencies).
+// FIPS 180-4 SHA-256 + SHA-1 / git blob hashing (zero dependencies).
 
 const K256: [u32; 64] = [
     0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,

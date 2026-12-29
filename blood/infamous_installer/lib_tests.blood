@@ -1,6 +1,6 @@
 namespace infamous_installer.tests
 
-// Comprehensive pure-Blood test suite for infamous_installer.
+// Comprehensive test suite for infamous_installer.
 
 priv fn str_bytes(s: str) -> Vec<u8> {
     infamous_installer.util.str_to_vec(s)
@@ -724,7 +724,7 @@ test "setup phases, cleanup, and doctor diagnostics" {
         let rep = infamous_installer.toolchain.run_doctor(".", .None, "")
         assert rep.items.len() >= 3
         let formatted = infamous_installer.toolchain.format_doctor_report(rep)
-        assert formatted.contains("Blood Toolchain")
+        assert formatted.contains("Build Toolchain")
         assert formatted.contains("host-target")
         assert infamous_installer.toolchain.default_build_jobs_for_ram(.Some(17179869184u64), 8) == 4
     }

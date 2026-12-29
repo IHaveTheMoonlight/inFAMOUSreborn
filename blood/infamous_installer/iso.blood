@@ -1,6 +1,6 @@
 namespace infamous_installer.iso
 
-// Pure-Blood ISO 9660 + Joliet filesystem reader and PS3 disc AES-128-CBC decryptor.
+// ISO 9660 + Joliet filesystem reader and PS3 disc AES-128-CBC decryptor.
 // Mirrors installer/src/iso.rs:
 // - Sector size = 2048 bytes
 // - Sector 0 plain-region table (big-endian u32 count at 0, inclusive (first, last) pairs from offset 8)
@@ -11,7 +11,7 @@ namespace infamous_installer.iso
 pub const SECTOR: u64 = 2048u64
 
 // ============================================================================
-// Pure-Blood FIPS 197 AES-128 (decrypt + encrypt for round-trip verification)
+// FIPS 197 AES-128 (decrypt + encrypt for round-trip verification)
 // ============================================================================
 
 @overflow(wrap)

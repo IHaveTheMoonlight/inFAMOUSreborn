@@ -1,7 +1,7 @@
 namespace infamous_setup
 
 // ============================================================================
-// Pure-Blood 6-Page Point-and-Click Windows Setup Wizard
+// inFAMOUS Setup 6-Page Point-and-Click Windows Setup Wizard
 // Pages:
 //   0 = Welcome (fresh install OR 1-click update of existing installation)
 //   1 = Requirements (Python 3.10+ & VS Build Tools + 1-click auto-install)
@@ -470,7 +470,7 @@ priv fn wz_step_jobs(mut st: WizardState) needs { std.sys.Env, std.sys.Fs, std.s
             st.stage = STAGE_IDLE
             wz_refresh_reqs(mut st)
             if code == 0u32 || (was_py && st.py_ok) || (!was_py && st.vs_ok) {
-                st.req_status = if was_py { "Python 3.12 installed successfully." } else { "Visual Studio Build Tools installed successfully." }
+                st.req_status = if was_py { "Support tools installed successfully." } else { "Build tools installed successfully." }
             } else {
                 st.req_status = "Installer exited with code $code. Click Re-check or install manually."
             }
@@ -673,9 +673,9 @@ priv fn wz_launch_cli_stage(mut st: WizardState, dest: str, cli_exe: str) needs 
             args.push(st.rpcs3_path.trim())
         }
         args.push("-y")
-        st.phase_title = if st.update_mode { "Rebuilding inFamous with the latest $SETUP_VERSION fixes..." } else { "Setting up portable build tools, lifting game code & compiling..." }
+        st.phase_title = if st.update_mode { "Rebuilding inFAMOUS PC with the latest $SETUP_VERSION fixes..." } else { "Preparing the game and building inFAMOUS PC..." }
     }
-    st.phase_detail = "This step compiles inFamousRecomp.exe — keep this window open."
+    st.phase_detail = "This step builds the game — keep this window open."
     wz_log(mut st, "Running: ${infamous_installer.util.show_cmd(cli_exe, args)}")
     let logp = infamous_installer.util.join_slash(dest, ".installer/setup-install.log")
     if wz_start_bg_proc(mut st, cli_exe, args, dest, logp) {
@@ -779,9 +779,9 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
         sw_card(mut fb, cx, wy, cw, 218i32, C_CARD, C_BORDER)
         lfont_draw(mut fb, cx + 18i32, wy + 16i32, LF_SANS_14B, "Zero prerequisites -- works out of the box", C_WHITE, 0i32, -1i32, false)
         let bullets: [str; 5] = [
-            "1. Nothing to pre-install -- no Python, Visual Studio, CMake, or admin rights needed.",
+            "1. Nothing to pre-install -- no extra tools or admin rights needed.",
             "2. Pick your PS3 copy of inFamous (BCES00220) -- folder (PS3_GAME) or .iso + .dkey.",
-            "3. Setup privately handles build tools, lifts your game code, and compiles inFamousRecomp.exe.",
+            "3. Setup privately prepares your game files and builds the PC version for you.",
             "4. Installs the inFAMOUS Launcher (inFamous.exe) and game runtime.",
             "5. Creates Desktop and Start Menu shortcuts so you can launch in one click.",
         ]
@@ -1003,7 +1003,7 @@ pub fn render_wizard_preview_ppm(page: i32, out_ppm: str) -> bool needs { std.sy
         "    Game: inFAMOUS [BCES00220]",
         "==> Applying the port's patches",
         "    Applied: 12 same, 144 patched, 0 created, 0 removed.",
-        "==> Compiling -- the lifted code is huge; expect a long first build",
+        "==> Compiling the game -- the first build takes a while",
         "[142/230] Building CXX object ppu_recomp_087.cpp.obj",
     ]
     let fb = ps3_rsx_backend.SoftwareFramebuffer.new(SW_W.to_u32(), SW_H.to_u32())
@@ -1180,7 +1180,7 @@ pub fn run_win32_wizard(
             match infamous_installer.setup.python_install_command() {
                 .Ok((prog, args)) => {
                     st.log_lines = []
-                    wz_log(mut st, "Installing Python 3.12 via winget...")
+                    wz_log(mut st, "Installing support tools...")
                     let lp = infamous_installer.util.join_slash(infamous_installer.util.home_dir(), ".infamous-setup-py.log")
                     if wz_start_bg_proc(mut st, prog, args, ".", lp) {
                         st.stage = STAGE_REQ_PY
@@ -1194,7 +1194,7 @@ pub fn run_win32_wizard(
             match infamous_installer.setup.build_tools_install_command() {
                 .Ok((prog, args)) => {
                     st.log_lines = []
-                    wz_log(mut st, "Installing Visual Studio 2022 Build Tools + Clang + CMake...")
+                    wz_log(mut st, "Installing build tools...")
                     let lp = infamous_installer.util.join_slash(infamous_installer.util.home_dir(), ".infamous-setup-vs.log")
                     if wz_start_bg_proc(mut st, prog, args, ".", lp) {
                         st.stage = STAGE_REQ_VS

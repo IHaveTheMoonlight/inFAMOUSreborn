@@ -1,6 +1,6 @@
 namespace infamous_setup
 
-// Pure Blood Antialiased 4-bit Coverage Typography Atlas (SIL OFL Liberation Family).
+// Antialiased 4-bit Coverage Typography Atlas (SIL OFL Liberation Family).
 // Zero runtime font files, zero FFI, identical rendering on Linux, Windows, and macOS.
 
 pub const LF_SERIF_24: u32  = 0u32

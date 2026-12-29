@@ -5,13 +5,13 @@ namespace infamous_installer.cli
 //   make-patches | export | package | help
 
 pub const USAGE: str = """
-infamous-installer -- build the inFamous PC port in pure Blood from your own game files
+infamous-installer -- build the inFAMOUS PC port from your own game files
 
 USAGE
   infamous-installer [install] [options]       regenerate code, apply patches, build inFamousRecomp
     --game DIR | --rpcs3 PATH | --python PATH | --jobs N | --build-jobs N
     --no-build | --regen | --force | --root DIR
-  infamous-installer doctor [options]          check Python, C/C++ build tools, Blood & Wine readiness
+  infamous-installer doctor [options]          check that your PC is ready to install and build
   infamous-installer verify [options]          verify generated.lock SHA-256 hashes
   infamous-installer launch [options]          write/load settings.ini and launch the game
   infamous-installer update [options]          get latest version from uwucammie.com and rebuild
@@ -334,12 +334,12 @@ priv fn build_game_cmake(
     o: Opts,
     mut vars: infamous_installer.pipeline.Vars,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {
-    infamous_installer.util.heading("Compiler")
+    infamous_installer.util.heading("Build tools")
     let benv = infamous_installer.toolchain.ensure_build_env(root)?
     if benv.vs_path is .Some(vs) {
         infamous_installer.util.info("Visual Studio: $vs")
     } else if benv.extra_cmake_args.len() > 0 {
-        infamous_installer.util.info("Toolchain: self-contained portable Clang + Windows SDK")
+        infamous_installer.util.info("Build tools: self-contained portable compiler + Windows SDK")
     }
     infamous_installer.util.info("clang-cl/clang: ${benv.cc}")
     infamous_installer.util.info("CMake: ${benv.cmake}  Ninja: ${benv.ninja}")
@@ -374,14 +374,14 @@ priv fn build_game_cmake(
     for i in 1u64..cfg_argv.len() { cfg_rest.push(cfg_argv[i].clone()) }
     for ei in 0u64..benv.extra_cmake_args.len() { cfg_rest.push(benv.extra_cmake_args[ei].clone()) }
     let build_base_env: Option<Vec<(str, str)>> = if benv.env.len() > 0 { .Some(benv.env.clone()) } else { .None }
-    infamous_installer.util.heading("Configuring (CMake)")
+    infamous_installer.util.heading("Preparing the build")
     let _ = infamous_installer.util.run_cmd_env(cfg_argv[0], cfg_rest, root.clone(), build_base_env.clone(), [], true, .None)?
 
     let cmp_argv = bvars.expand_all(compile_tpl)?
     let cmp_rest: Vec<str> = []
     for i in 1u64..cmp_argv.len() { cmp_rest.push(cmp_argv[i].clone()) }
     let log_path = vars.expand(m.build_log)?
-    infamous_installer.util.heading("Compiling -- the lifted code is huge; expect a long first build")
+    infamous_installer.util.heading("Compiling the game -- the first build takes a while")
     infamous_installer.util.info("Build log: $log_path")
     let _ = infamous_installer.util.run_cmd_logged(cmp_argv[0], cmp_rest, root.clone(), build_base_env, [], log_path)?
 
@@ -450,7 +450,7 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
     // Prepare Python 3.10+ venv (auto-bootstraps portable Python on Windows if none installed!).
     let py = ""
     if !ready || !o.no_build {
-        infamous_installer.util.heading("Python")
+        infamous_installer.util.heading("Support tools")
         let (base_py, py_ver) = infamous_installer.toolchain.ensure_python(root, o.python, m.py_min_major, m.py_min_minor)?
         infamous_installer.util.info("Using Python ${py_ver.0}.${py_ver.1} (${base_py.display()})")
         let reqs: Vec<str> = []
@@ -566,7 +566,7 @@ pub fn cmd_install(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, s
     infamous_installer.launch.write_launch_file(cfg, installer_dir)?
     let script = infamous_installer.launch.write_launch_script(cfg, m.launch_name)?
     let ext = if ps3_core.is_windows() { ".exe" } else { "" }
-    "Installed! Launch with $root/inFamous$ext (Conduit Launcher) or $script"
+    "Installed! Launch with $root/inFamous$ext (inFAMOUS Launcher) or $script"
 }
 
 pub fn cmd_update(o: Opts, root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { infamous_installer.util.InstallError } {

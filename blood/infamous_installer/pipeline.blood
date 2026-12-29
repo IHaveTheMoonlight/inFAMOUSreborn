@@ -1,7 +1,7 @@
 namespace infamous_installer.pipeline
 
 // Incremental pipeline runner, placeholder expansion, patch application/generation,
-// export tree filtering (with [export] forbid enforcement), and pure-Blood build orchestration.
+// export tree filtering (with [export] forbid enforcement), and Blood build orchestration.
 
 pub fn skip_dirs() -> Vec<str> {
     [".installer", ".git", "__pycache__", ".blood", ".xwin-cache", "dist", "target", "node_modules"]
@@ -193,7 +193,7 @@ pub fn run_builtin(name: str, args: Vec<str>, db_path: str) needs { std.sys.Env,
     }
 }
 
-/// Orchestrates a pure-Blood build (`blood build`), replacing CMake/MSVC/Ninja/Python.
+/// Orchestrates a Blood build (`blood build`), replacing CMake/MSVC/Ninja/Python.
 pub fn build_blood_package(
     pkg_dir: str,
     release: bool,

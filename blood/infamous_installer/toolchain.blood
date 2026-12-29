@@ -1,6 +1,6 @@
 namespace infamous_installer.toolchain
 
-// Pure-Blood toolchain discovery, doctor diagnostics (Linux native + Windows/Wine
+// Toolchain discovery, doctor diagnostics (Linux native + Windows/Wine
 // cross-build readiness), and Blood build command generation (replacing CMake/MSVC/Python).
 
 pub enum ToolStatus {
@@ -147,7 +147,7 @@ pub fn default_build_jobs() -> u64 needs { std.sys.Fs } {
     default_build_jobs_for_ram(infamous_installer.util.total_ram_bytes(), 4)
 }
 
-/// Pure-Blood build command arguments (replaces CMake/MSVC/Ninja invocation).
+/// Blood build command arguments (replaces CMake/MSVC/Ninja invocation).
 pub fn blood_build_args(pkg_dir: str, release: bool, target_triple: str, db_path: str) -> Vec<str> {
     let args: Vec<str> = []
     if db_path.len() > 0 {
@@ -621,8 +621,8 @@ pub fn ensure_python(
         return find_python_min(explicit, min_major, min_minor)?
     }
     // 3. Auto-download self-contained portable Python 3.12 (zero installation!)
-    infamous_installer.util.heading("Portable Python")
-    infamous_installer.util.info("Downloading self-contained Python 3.12 (~22 MB, nothing installed on your system)...")
+    infamous_installer.util.heading("Support tools")
+    infamous_installer.util.info("Downloading support tools (~22 MB, nothing installed on your system)...")
     let dl = infamous_installer.util.join_slash(root, ".installer/tools/dl/python.tar.gz")
     download_file_win(PORTABLE_PYTHON_URL, dl)?
     infamous_installer.util.remove_tree_quiet(port_py_dir)
@@ -635,9 +635,9 @@ pub fn ensure_python(
     }
     let interp = PyInterp { prog: [final_py.clone()] }
     let .Some(ver) = python_version(interp) else {
-        fail infamous_installer.util.err("portable Python downloaded to $final_py but failed to run")
+        fail infamous_installer.util.err("support tools downloaded to $final_py but failed to run")
     }
-    infamous_installer.util.info("Portable Python ${ver.0}.${ver.1} ready at $final_py")
+    infamous_installer.util.info("Support tools ready.")
     (interp, ver)
 }
 
@@ -727,8 +727,8 @@ pub fn ensure_build_env(root: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs, 
         return pb
     }
     // 3. Auto-download 100% self-contained portable Clang + CMake + Ninja + Windows SDK (ZERO Visual Studio / admin!)
-    infamous_installer.util.heading("Portable Build Tools")
-    infamous_installer.util.info("No system compiler needed -- setting up private portable build tools inside .installer/tools/...")
+    infamous_installer.util.heading("Build tools")
+    infamous_installer.util.info("Nothing to pre-install -- setting up private build tools...")
     let tools = infamous_installer.util.join_slash(root, ".installer/tools")
     let dl_dir = infamous_installer.util.join_slash(tools, "dl")
 
@@ -736,7 +736,7 @@ pub fn ensure_build_env(root: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs, 
     let ninja_dir = infamous_installer.util.join_slash(tools, "ninja")
     let ninja_exe = infamous_installer.util.join_slash(ninja_dir, "ninja.exe")
     if !infamous_installer.util.is_file(ninja_exe) {
-        infamous_installer.util.info("Downloading portable Ninja (0.3 MB)...")
+        infamous_installer.util.info("Downloading build tools (0.3 MB)...")
         let z = infamous_installer.util.join_slash(dl_dir, "ninja.zip")
         download_file_win(PORTABLE_NINJA_URL, z)?
         extract_archive_win(z, ninja_dir, false)?
@@ -747,7 +747,7 @@ pub fn ensure_build_env(root: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs, 
     let cmake_dir = infamous_installer.util.join_slash(tools, "cmake")
     let cmake_exe = infamous_installer.util.join_slash(cmake_dir, "bin/cmake.exe")
     if !infamous_installer.util.is_file(cmake_exe) {
-        infamous_installer.util.info("Downloading portable CMake 3.31 (46 MB)...")
+        infamous_installer.util.info("Downloading build tools (46 MB)...")
         let z = infamous_installer.util.join_slash(dl_dir, "cmake.zip")
         download_file_win(PORTABLE_CMAKE_URL, z)?
         infamous_installer.util.remove_tree_quiet(cmake_dir)
@@ -761,7 +761,7 @@ pub fn ensure_build_env(root: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs, 
     let clang_cl = infamous_installer.util.join_slash(llvm_bin, "clang-cl.exe")
     let lld_link = infamous_installer.util.join_slash(llvm_bin, "lld-link.exe")
     if !infamous_installer.util.is_file(clang_cl) || !infamous_installer.util.is_file(lld_link) {
-        infamous_installer.util.info("Downloading portable LLVM/Clang 23 (190 MB)...")
+        infamous_installer.util.info("Downloading build tools (190 MB)...")
         let z = infamous_installer.util.join_slash(dl_dir, "llvm.zip")
         download_file_win(PORTABLE_LLVM_URL, z)?
         infamous_installer.util.remove_tree_quiet(llvm_dir)
@@ -784,14 +784,14 @@ pub fn ensure_build_env(root: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs, 
     let has_sdk = build_portable_env_vars(llvm_bin, infamous_installer.util.join_slash(cmake_dir, "bin"), ninja_dir, winsdk_dir) is .Some(_)
     if !has_sdk {
         if !infamous_installer.util.is_file(xwin_exe) {
-            infamous_installer.util.info("Downloading Windows SDK fetcher (3 MB)...")
+            infamous_installer.util.info("Downloading build tools (3 MB)...")
             let z = infamous_installer.util.join_slash(dl_dir, "xwin.tar.gz")
             download_file_win(PORTABLE_XWIN_URL, z)?
             infamous_installer.util.remove_tree_quiet(xwin_dir)
             extract_archive_win(z, xwin_dir, true)?
             infamous_installer.util.remove_file_quiet(z)
         }
-        infamous_installer.util.info("Fetching portable Windows SDK & MSVC headers/libs (zero Visual Studio install required)...")
+        infamous_installer.util.info("Fetching build tools (nothing to install)...")
         let cache_dir = infamous_installer.util.join_slash(tools, "xwin-cache")
         let _ = infamous_installer.util.run_cmd_env(
             xwin_exe,
@@ -812,9 +812,9 @@ pub fn ensure_build_env(root: str) -> BuildEnv needs { std.sys.Env, std.sys.Fs, 
     infamous_installer.util.remove_tree_quiet(dl_dir)
 
     let .Some(pb) = try_existing_portable_build_env(root) else {
-        fail infamous_installer.util.err("portable build tools finished downloading but could not be verified in $tools")
+        fail infamous_installer.util.err("build tools finished downloading but could not be verified in $tools")
     }
-    infamous_installer.util.info("Portable Clang + CMake + Ninja + Windows SDK ready!")
+    infamous_installer.util.info("Build tools ready!")
     pb
 }
 
@@ -845,7 +845,7 @@ pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorRepor
         items.push(DoctorItem {
             category: "Python",
             name: "python",
-            status: .Note("portable Python 3.12 will be fetched automatically during install (nothing to pre-install)"),
+            status: .Note("support tools will be fetched automatically during install (nothing to pre-install)"),
             required: false,
         })
     } else {
@@ -904,7 +904,7 @@ pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorRepor
         items.push(DoctorItem {
             category: "Compiler",
             name: "toolchain",
-            status: .Note("portable Clang + CMake + Ninja + Windows SDK will be fetched automatically during install (no Visual Studio needed)"),
+            status: .Note("build tools will be fetched automatically during install (nothing to pre-install)"),
             required: false,
         })
     } else {
@@ -917,38 +917,38 @@ pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorRepor
         })
     }
 
-    // 3. Blood compiler (optional on player PCs; prebuilt ps3_blood_bridge.dll is shipped!)
+    // 3. Blood compiler (optional on player PCs; prebuilt runtime binaries are bundled)
     if tc.blood_bin.len() > 0 {
         items.push(DoctorItem {
-            category: "Blood Toolchain",
-            name: "blood",
+            category: "Build Toolchain",
+            name: "compiler",
             status: .Ok("${tc.blood_version} (${tc.blood_bin})"),
             required: false,
         })
     } else {
         items.push(DoctorItem {
-            category: "Blood Toolchain",
-            name: "blood",
-            status: .Note("not installed (optional on player PCs; prebuilt Pure-Blood binaries are bundled)"),
+            category: "Build Toolchain",
+            name: "compiler",
+            status: .Note("not installed (optional on player PCs; prebuilt binaries are bundled)"),
             required: false,
         })
     }
 
-    // Check Blood workspace directory if root provided
+    // Check build workspace file if root provided
     if root.len() > 0 {
         let ws = infamous_installer.util.join_slash(root, "workspace.blood")
         if infamous_installer.util.is_file(ws) {
             items.push(DoctorItem {
-                category: "Blood Toolchain",
-                name: "workspace.blood",
+                category: "Build Toolchain",
+                name: "workspace",
                 status: .Ok(ws),
                 required: false,
             })
         } else {
             items.push(DoctorItem {
-                category: "Blood Toolchain",
-                name: "workspace.blood",
-                status: .Note("no workspace.blood at $root (standalone or legacy checkout)"),
+                category: "Build Toolchain",
+                name: "workspace",
+                status: .Note("not found at $root (standalone or legacy checkout)"),
                 required: false,
             })
         }
@@ -1030,7 +1030,7 @@ pub fn run_doctor(root: str, game_dir: Option<str>, db_path: str) -> DoctorRepor
         items.push(DoctorItem {
             category: "Tools",
             name: "python",
-            status: .Note("not installed (not required for pure-Blood builds)"),
+            status: .Note("not installed (not required to build the game)"),
             required: false,
         })
     }
@@ -1165,7 +1165,7 @@ pub fn format_doctor_report(rep: DoctorReport) -> str {
     }
     out.push_byte('\n')
     if rep.all_ok {
-        out.push_str("Everything required for pure-Blood build on ${rep.target} is ready.\n")
+        out.push_str("Everything required to build on ${rep.target} is ready.\n")
     } else {
         out.push_str("Some required components are missing (see above).\n")
     }

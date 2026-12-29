@@ -1,6 +1,6 @@
 namespace infamous_installer
 
-// Standalone Pure-Blood entry point for BOTH:
+// Standalone entry point for BOTH:
 //   1. `infamous-installer` / `infamous-installer.exe` (CLI installer & packager)
 //   2. `inFamous Setup.exe` / `inFamous-Setup-linux-x64` (self-extracting IFPAYLD1 setup)
 //

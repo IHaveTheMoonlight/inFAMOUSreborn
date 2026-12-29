@@ -15,7 +15,7 @@ test "desktop entry and SVG icon generation" {
     assert svg.contains("<svg")
     assert svg.contains("</svg>")
     let entry = render_desktop_entry("/repo", "/repo/infamous-blood", "/repo/EBOOT.elf", "/icons/infamous-blood.svg")
-    assert entry.contains("Name=inFamous (Blood)")
+    assert entry.contains("Name=inFAMOUS")
     assert entry.contains("launcher --elf")
     assert entry.contains("Actions=DirectPlay;Bench;UncappedFPS;Selftest;Doctor;")
 }
@@ -93,8 +93,8 @@ test "blood_modules INI roundtrip and live RPC bridge dispatch" {
     let mcfg = BloodModuleConfig.defaults()
     assert mcfg.modules.len() == 18u64
     assert mcfg.blood_count() == 18u64
-    assert mcfg.format_badge() == "18/18 PURE BLOOD"
-    assert mcfg.format_report().contains("18/18 PURE BLOOD")
+    assert mcfg.format_badge() == "18/18"
+    assert mcfg.format_report().contains("18/18")
     assert mcfg.is_blood("rsx_vp_shader")
     assert mcfg.is_blood("rsx_fp_shader")
     assert mcfg.is_blood("hle_audio")
@@ -113,21 +113,14 @@ test "blood_modules INI roundtrip and live RPC bridge dispatch" {
     assert ini.contains("rsx_renderer=blood")
     assert ini.contains("ppu_spu_cpu=blood")
 
-    // schema=5 auto-promotes rsx_renderer & ppu_spu_cpu to Pure Blood
-    let mcfg_v5 = BloodModuleConfig.defaults()
-    mcfg_v5.load_ini("schema=5\nrsx_renderer=legacy\nppu_spu_cpu=legacy\n")
-    assert mcfg_v5.blood_count() == 18u64
-    assert mcfg_v5.is_blood("rsx_renderer")
-    assert mcfg_v5.is_blood("ppu_spu_cpu")
-
-    // schema=6 respects explicit user override to legacy
+    // All native modules stay locked ON regardless of legacy entries in INI
     let mcfg2 = BloodModuleConfig.defaults()
     mcfg2.load_ini("schema=6\nexec_mode=blood_only\nmangohud=1\nrsx_vp_shader=legacy\nrsx_renderer=legacy\nhle_fs=blood\n")
-    assert mcfg2.exec_mode is .BloodOnly
+    assert mcfg2.exec_mode is .Hybrid
     assert mcfg2.mangohud
-    assert !mcfg2.is_blood("rsx_vp_shader")
-    assert !mcfg2.is_blood("rsx_renderer")
-    assert mcfg2.format_badge() == "BLOOD 16/18"
+    assert mcfg2.blood_count() == 18u64
+    assert mcfg2.is_blood("rsx_vp_shader")
+    assert mcfg2.is_blood("rsx_renderer")
     assert mcfg2.is_blood("hle_fs")
 
     // Verify real Pure-Blood RPC Bridge handlers directly

@@ -3,6 +3,8 @@ Package {
     version: "0.3.0"
     deps: [
         Dep { name: "ps3_core" }
+        Dep { name: "ps3_cpu_state" }
+        Dep { name: "ps3_vm" }
         Dep { name: "ps3_nid_db" }
         Dep { name: "ps3_rsx_shaders" }
         Dep { name: "ps3_rsx_core" }

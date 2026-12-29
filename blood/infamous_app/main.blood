@@ -7,26 +7,26 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
 
 priv fn usage_text() -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("inFAMOUSreborn (100% Pure Blood Edition)\n")
+    b.push_str("inFAMOUSreborn\n")
     b.push_str("Usage: infamous-blood <command> [options]\n\n")
     b.push_str("Commands:\n")
-    b.push_str("  launcher [--elf PATH]                 Open pure-Blood inFamous Launcher (Settings + Blood Modules + Play)\n")
+    b.push_str("  launcher [--elf PATH]                 Open inFAMOUS Launcher (Settings + Updates + Play)\n")
     b.push_str("  play [--timeout SEC] [--fps-cap N|unlimited] [--unlimited] [--mute] [--telem]\n")
-    b.push_str("                                        Launch real playable inFamous (Hybrid Blood+Legacy + Live FPS HUD)\n")
+    b.push_str("                                        Launch inFAMOUS directly\n")
     b.push_str("  bench [--quick] [--smoke] [--json] [--save F] [--compare F] [--filter S]\n")
     b.push_str("                                        Run standalone headless performance benchmark suite (NO game boot)\n")
-    b.push_str("  gui [--elf PATH] [--uncapped]         Open experimental standalone Pure-Blood runtime window\n")
+    b.push_str("  gui [--elf PATH] [--uncapped]         Open standalone runtime preview window\n")
     b.push_str("  install-desktop [REPO_DIR]            Install KDE/Linux Start Menu launcher & icon\n")
-    b.push_str("  selftest                              Run full 24-package pure-Blood integration selftest\n")
+    b.push_str("  selftest                              Run integration selftest\n")
     b.push_str("  run [--elf PATH] [--frames N] [--dump-frame OUT.ppm] [--dump-audio OUT.wav]\n")
     b.push_str("                                        Boot inFamous ELF & run Linux software runtime\n")
     b.push_str("  lift-ppu <EBOOT.elf> <OUT.blood> [--limit N] [--namespace NAME]\n")
     b.push_str("                                        Lift PS3 PPU ELF64 to native Blood code\n")
     b.push_str("  lift-spu <SPU.elf> <OUT.blood> [--prefix PFX] [--namespace NAME]\n")
     b.push_str("                                        Lift PS3 SPU ELF32 to native Blood code\n")
-    b.push_str("  modules                               Show Pure-Blood module registry status (schema=6)\n")
+    b.push_str("  modules                               Show runtime module status\n")
     b.push_str("  doctor | install | verify | extract-iso | update | launch\n")
-    b.push_str("                                        Delegate to pure-Blood infamous_installer CLI\n")
+    b.push_str("                                        Delegate to infamous_installer CLI\n")
     (try b.to_str()).ok() ?? ""
 }
 
@@ -277,6 +277,9 @@ priv fn cmd_launcher(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let timeout_sec: u64 = 0u64
     let preview_out: str = ""
     let preview_tab: str = "overview"
+    let preview_w: i32 = 0i32
+    let preview_h: i32 = 0i32
+    let preview_progress = false
     let i: u64 = 1u64
     while i < args.len() {
         let a = args[i]
@@ -298,12 +301,21 @@ priv fn cmd_launcher(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
         } else if a == "--tab" && i + 1u64 < args.len() {
             preview_tab = args[i + 1u64]
             i += 2u64
+        } else if a == "--width" && i + 1u64 < args.len() {
+            preview_w = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64).to_i32()
+            i += 2u64
+        } else if a == "--height" && i + 1u64 < args.len() {
+            preview_h = ((try std.num.parse_u64(args[i + 1u64])).ok() ?? 0u64).to_i32()
+            i += 2u64
+        } else if a == "--preview-progress" {
+            preview_progress = true
+            i += 1u64
         } else {
             i += 1u64
         }
     }
     if preview_out.len() > 0u64 {
-        let ok = render_launcher_preview_ppm(elf_path, preview_tab, preview_out)
+        let ok = render_launcher_preview_ppm_sized(elf_path, preview_tab, preview_out, preview_w, preview_h, preview_progress)
         if ok {
             write_stdout("Rendered launcher preview ($preview_tab) -> $preview_out\n")
             return 0u8
@@ -433,7 +445,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Proces
     }
     let cmd = args[0]
     if cmd == "--version" || cmd == "-V" {
-        write_stdout("inFAMOUSreborn 1.2.9 (Pure Blood)\n")
+        write_stdout("inFAMOUSreborn 1.2.9\n")
         return 0u8
     }
     if cmd == "--play" {

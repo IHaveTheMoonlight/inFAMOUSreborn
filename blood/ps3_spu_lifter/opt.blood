@@ -196,7 +196,7 @@ pub fn analyze_regcache(func_insns: [SpuInsn], start: u32, end: u32) -> SpuRegCa
         } else if (mn == "br" || mn == "bra") && ins.has_target {
             if ins.target >= start && ins.target < end {
                 if addr_to_idx.get_view(ins.target) is .Some(t) {
-                    s0 = t.to_owned()
+                    s0 = t
                 } else {
                     s0 = n
                 }
@@ -206,7 +206,7 @@ pub fn analyze_regcache(func_insns: [SpuInsn], start: u32, end: u32) -> SpuRegCa
         } else if spu_is_cond_branch(mn) && ins.has_target {
             if ins.target >= start && ins.target < end {
                 if addr_to_idx.get_view(ins.target) is .Some(t) {
-                    s0 = t.to_owned()
+                    s0 = t
                     s1 = i + 1u64
                 } else {
                     s0 = i + 1u64

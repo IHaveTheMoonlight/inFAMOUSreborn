@@ -443,7 +443,7 @@ pub fn list_dir_portable(path: str) -> Result<Vec<DirentEntry>, i32> needs { std
             for i in 0u64..entries.len() {
                 let e = entries[i]
                 out.push(DirentEntry {
-                    name: e.name,
+                    name: e.name.clone(),
                     is_dir: e.kind is .Dir,
                     is_file: e.kind is .File,
                 })

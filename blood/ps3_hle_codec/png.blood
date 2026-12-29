@@ -1559,7 +1559,7 @@ pub fn cell_png_dec_decode_data(
         return res.err() ?? CELL_PNGDEC_ERROR_STREAM_FORMAT
     }
 
-    let pixels = move img.pixels
+    let pixels = img.pixels.clone()
     if out_cs == CELL_PNGDEC_COLOR_SPACE_ARGB && desired == 4u32 {
         let count = pixels.len() / 4u64
         for i in 0u64..count {

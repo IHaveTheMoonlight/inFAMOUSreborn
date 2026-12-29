@@ -10,7 +10,7 @@ namespace infamous_setup
 
 priv fn setup_usage() -> str {
     """
-inFamous Setup $SETUP_VERSION (Pure Blood Native Setup Wizard)
+inFamous Setup $SETUP_VERSION
 
 USAGE
   inFamous Setup                     launch the point-and-click Setup Wizard (Windows)
@@ -61,7 +61,7 @@ priv fn run_cli_setup(
             infamous_installer.util.println_str(setup_usage())
             return 0u8
         } else if a == "--version" {
-            infamous_installer.util.println_str("inFamous Setup $SETUP_VERSION (Pure Blood)")
+            infamous_installer.util.println_str("inFamous Setup $SETUP_VERSION")
             return 0u8
         } else if a == "--list" || a == "--list-payload" {
             list_only = true
@@ -125,16 +125,16 @@ priv fn run_cli_setup(
     if list_only {
         match pl_opt {
             .Some(pl) => infamous_installer.util.println_str(
-                "inFamous Setup $SETUP_VERSION (Pure Blood): ${pl.count} embedded files (${infamous_installer.util.human_bytes(pl.len)})"
+                "inFamous Setup $SETUP_VERSION: ${pl.count} embedded files (${infamous_installer.util.human_bytes(pl.len)})"
             ),
-            .None => infamous_installer.util.println_str("inFamous Setup $SETUP_VERSION (Pure Blood): portable mode (no embedded payload)"),
+            .None => infamous_installer.util.println_str("inFamous Setup $SETUP_VERSION: portable mode (no embedded payload)"),
         }
         return 0u8
     }
 
     let dest = dest_opt ?? infamous_installer.setup.default_location(GAME_TITLE)
     if pl_opt is .Some(pl) {
-        infamous_installer.util.heading("Extracting inFamous PC (Pure Blood Setup $SETUP_VERSION)")
+        infamous_installer.util.heading("Extracting inFamous PC (Setup $SETUP_VERSION)")
         infamous_installer.util.info("Destination: $dest")
         infamous_installer.util.info("Payload: ${pl.count} files (${infamous_installer.util.human_bytes(pl.len)})")
         let extracted = try {

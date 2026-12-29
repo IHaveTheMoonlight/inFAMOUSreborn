@@ -1,26 +1,22 @@
 namespace infamous_app
 
 // ============================================================================
-// Pure-Blood inFAMOUS Reborn Stylized Desktop Launcher (1060x640)
+// inFAMOUS Desktop Launcher (Resizable Responsive Layout)
 //
 // Empire City Conduit architecture:
-//   - Left obsidian navigation rail with official ICON0.PNG ink-splatter logo,
-//     electric-blue primary PLAY button, and 5 structured tabs
-//   - Full-bleed bilinear PIC1.PNG backdrop (Cole MacGrath & lightning hero)
+//   - Left obsidian navigation rail with official ICON0.PNG logo,
+//     electric-blue primary PLAY button, and 4 structured tabs
+//   - Full-bleed bilinear PIC1.PNG backdrop that re-bakes crisply on resize
 //   - Frosted storm-glass drawers with chamfered Conduit brackets, tapered
-//     electric dividers, procedural lightning crest watermarks, and SIL OFL
-//     antialiased typography (launcher_font.blood)
-//   - Full mouse (hover + click), keyboard, and DualSense / SDL3 gamepad nav
-//   - Auto-saves settings.ini and blood_modules.ini on every change
+//     electric dividers, animated progress bars, and antialiased typography
+//   - Full mouse (hover + click + wheel), keyboard, and DualSense / gamepad nav
+//   - Auto-saves settings.ini on every change
 // ============================================================================
 
 const LC_W: i32        = 1060i32
 const LC_H: i32        = 640i32
-const LC_RAIL_W: i32   = 268i32
-const LC_DRAWER_X: i32 = 304i32
-const LC_DRAWER_Y: i32 = 34i32
-const LC_DRAWER_W: i32 = 720i32
-const LC_DRAWER_H: i32 = 572i32
+const LC_MIN_W: i32    = 860i32
+const LC_MIN_H: i32    = 540i32
 
 // Empire City Conduit Palette (0xAARRGGBB)
 const IC_BG: u32           = 0xFF060A12u32
@@ -50,8 +46,7 @@ const TAB_OVERVIEW: i32    = 0i32
 const TAB_GRAPHICS: i32    = 1i32
 const TAB_PERF: i32        = 2i32
 const TAB_AUDIO: i32       = 3i32
-const TAB_MODULES: i32     = 4i32
-const TAB_COUNT: i32       = 5i32
+const TAB_COUNT: i32       = 4i32
 
 // Immediate-mode Hit IDs
 const HIT_NONE: i32        = 0i32
@@ -60,43 +55,45 @@ const HIT_TAB: i32         = 2i32
 const HIT_CYCLE_FPS: i32   = 3i32
 const HIT_SAVE: i32        = 4i32
 const HIT_DEFAULTS: i32    = 5i32
-const HIT_ALL_BLOOD: i32   = 6i32
 const HIT_RUN_SETUP: i32   = 7i32
 const HIT_UPDATE: i32      = 8i32
 const HIT_SET_KEY_IDX: i32 = 10i32
 const HIT_TOGGLE_KEY: i32  = 11i32
 const HIT_STEP_KEY: i32    = 12i32
-const HIT_MOD_TOGGLE: i32  = 20i32
 
 // SDL3 Events & Controls
-const SDL_EVENT_MOUSE_MOTION: u32        = 0x400u32
-const SDL_EVENT_MOUSE_BUTTON_DOWN: u32   = 0x401u32
-const SDL_EVENT_MOUSE_WHEEL: u32         = 0x403u32
-const SDL_EVENT_GAMEPAD_AXIS_MOTION: u32 = 0x650u32
-const SDL_EVENT_GAMEPAD_BUTTON_DOWN: u32 = 0x651u32
-const SDL_EVENT_GAMEPAD_ADDED: u32       = 0x653u32
-const SDL_EVENT_GAMEPAD_REMOVED: u32     = 0x654u32
-const SDL_GAMEPAD_BTN_SOUTH: u8          = 0u8
-const SDL_GAMEPAD_BTN_EAST: u8           = 1u8
-const SDL_GAMEPAD_BTN_WEST: u8           = 2u8
-const SDL_GAMEPAD_BTN_NORTH: u8          = 3u8
-const SDL_GAMEPAD_BTN_START: u8          = 6u8
-const SDL_GAMEPAD_BTN_L1: u8             = 9u8
-const SDL_GAMEPAD_BTN_R1: u8             = 10u8
-const SDL_GAMEPAD_BTN_DPAD_UP: u8        = 11u8
-const SDL_GAMEPAD_BTN_DPAD_DOWN: u8      = 12u8
-const SDL_GAMEPAD_BTN_DPAD_LEFT: u8      = 13u8
-const SDL_GAMEPAD_BTN_DPAD_RIGHT: u8     = 14u8
-const SDL_GAMEPAD_AXIS_LEFTX: u8         = 0u8
-const SDL_GAMEPAD_AXIS_LEFTY: u8         = 1u8
-const SDL_SCANCODE_F: u32                = 9u32
-const SDL_SCANCODE_RETURN: u32           = 40u32
-const SDL_SCANCODE_TAB: u32              = 43u32
-const SDL_SCANCODE_RIGHT: u32            = 79u32
-const SDL_SCANCODE_LEFT: u32             = 80u32
-const SDL_SCANCODE_DOWN: u32             = 81u32
-const SDL_SCANCODE_UP: u32               = 82u32
-const SDL_SCANCODE_KP_ENTER: u32         = 88u32
+const SDL_EVENT_WINDOW_EXPOSED: u32            = 0x204u32
+const SDL_EVENT_WINDOW_RESIZED: u32            = 0x206u32
+const SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207u32
+const SDL_EVENT_MOUSE_MOTION: u32              = 0x400u32
+const SDL_EVENT_MOUSE_BUTTON_DOWN: u32         = 0x401u32
+const SDL_EVENT_MOUSE_WHEEL: u32               = 0x403u32
+const SDL_EVENT_GAMEPAD_AXIS_MOTION: u32       = 0x650u32
+const SDL_EVENT_GAMEPAD_BUTTON_DOWN: u32       = 0x651u32
+const SDL_EVENT_GAMEPAD_ADDED: u32             = 0x653u32
+const SDL_EVENT_GAMEPAD_REMOVED: u32           = 0x654u32
+const SDL_GAMEPAD_BTN_SOUTH: u8                = 0u8
+const SDL_GAMEPAD_BTN_EAST: u8                 = 1u8
+const SDL_GAMEPAD_BTN_WEST: u8                 = 2u8
+const SDL_GAMEPAD_BTN_NORTH: u8                = 3u8
+const SDL_GAMEPAD_BTN_START: u8                = 6u8
+const SDL_GAMEPAD_BTN_L1: u8                   = 9u8
+const SDL_GAMEPAD_BTN_R1: u8                   = 10u8
+const SDL_GAMEPAD_BTN_DPAD_UP: u8              = 11u8
+const SDL_GAMEPAD_BTN_DPAD_DOWN: u8            = 12u8
+const SDL_GAMEPAD_BTN_DPAD_LEFT: u8            = 13u8
+const SDL_GAMEPAD_BTN_DPAD_RIGHT: u8           = 14u8
+const SDL_GAMEPAD_AXIS_LEFTX: u8               = 0u8
+const SDL_GAMEPAD_AXIS_LEFTY: u8               = 1u8
+const SDL_SCANCODE_F: u32                      = 9u32
+const SDL_SCANCODE_RETURN: u32                 = 40u32
+const SDL_SCANCODE_TAB: u32                    = 43u32
+const SDL_SCANCODE_RIGHT: u32                  = 79u32
+const SDL_SCANCODE_LEFT: u32                   = 80u32
+const SDL_SCANCODE_DOWN: u32                   = 81u32
+const SDL_SCANCODE_UP: u32                     = 82u32
+const SDL_SCANCODE_KP_ENTER: u32               = 88u32
+const SDL_SCALEMODE_LINEAR: i32                = 1i32
 
 // Row keys indexed for quick HitRect dispatch
 const RK_EXEC_MODE: i32      = 0i32
@@ -120,6 +117,46 @@ const RK_AUDIO_MUTE: i32     = 17i32
 const RK_KBM_GLYPHS: i32     = 18i32
 const RK_PAD_MOUSE_SPEED: i32 = 19i32
 const RK_PS3_LANG: i32       = 20i32
+
+// ---- Responsive Layout Metrics ----
+
+@derive(Copy)
+struct LauncherLayout {
+    pub win_w: i32
+    pub win_h: i32
+    pub rail_w: i32
+    pub stage_x: i32
+    pub stage_w: i32
+    pub drawer_x: i32
+    pub drawer_y: i32
+    pub drawer_w: i32
+    pub drawer_h: i32
+}
+
+priv fn compute_layout(win_w: i32, win_h: i32) -> LauncherLayout {
+    let w = std.num.max(LC_MIN_W, win_w)
+    let h = std.num.max(LC_MIN_H, win_h)
+    let rail_w = std.num.clamp((w * 24i32) / 100i32, 236i32, 284i32)
+    let stage_x = rail_w
+    let stage_w = w - rail_w
+    let pad_x = std.num.clamp(stage_w / 24i32, 18i32, 44i32)
+    let pad_y = std.num.clamp(h / 20i32, 18i32, 36i32)
+    let drawer_w = std.num.min(stage_w - pad_x * 2i32, 860i32)
+    let drawer_x = stage_x + (stage_w - drawer_w) / 2i32
+    let drawer_y = pad_y
+    let drawer_h = h - pad_y * 2i32
+    LauncherLayout {
+        win_w: w,
+        win_h: h,
+        rail_w,
+        stage_x,
+        stage_w,
+        drawer_x,
+        drawer_y,
+        drawer_w,
+        drawer_h,
+    }
+}
 
 // ---- Public Configuration & Settings Model (100% Backwards-Compatible) ----
 
@@ -196,49 +233,49 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "EXEC_MODE",
         label: "Runtime Mode",
-        hint: "Hybrid runs playable game + live Blood modules; Pure Blood runs experimental standalone.",
-        vals: ["hybrid", "blood_only"],
-        names: ["Hybrid (Playable)", "Pure Blood (Exp)"],
+        hint: "Standard playable game mode.",
+        vals: ["hybrid"],
+        names: ["Standard"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
     })
     rows.push(LauncherRow {
         key: "PERF_PROFILE",
-        label: "CPU Scheduler Profile",
-        hint: "Cross-vendor AMD/Intel SPURS tuning: Auto adapts to core count; Max Perf spins for lowest latency.",
+        label: "CPU Profile",
+        hint: "Balances CPU usage and frame pacing across desktop and laptop systems.",
         vals: ["auto", "max", "lean"],
-        names: ["Auto (Cross-Vendor)", "Max Performance", "Low-Core / Laptop"],
+        names: ["Auto", "Max Performance", "Laptop / Low-Core"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
     })
     rows.push(LauncherRow {
         key: "SHOW_FPS",
-        label: "FPS & Telemetry HUD",
-        hint: "Show live FPS + Native Blood badge in-game (F1 toggles); Full adds frame-time telemetry logs.",
+        label: "FPS Counter",
+        hint: "Show live FPS counter in-game (press F1 to toggle).",
         vals: ["1", "2", "0"],
-        names: ["Compact FPS + Blood", "Full Telemetry", "Off"],
+        names: ["Compact FPS", "Detailed", "Off"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
     })
     rows.push(LauncherRow {
         key: "PS3_TELEM",
-        label: "Perf Telemetry Logs",
-        hint: "Writes PS3_TELEM=1 SPURS/DMA/frame timing logs (minor overhead; Off for max FPS).",
+        label: "Performance Logs",
+        hint: "Writes frame timing diagnostics to disk (Off for best performance).",
         vals: ["0", "1"],
-        names: ["Off (Max FPS)", "On (PS3_TELEM)"],
+        names: ["Off", "On"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
     })
     rows.push(LauncherRow {
         key: "MANGOHUD",
-        label: "MangoHud Telemetry",
-        hint: "Optional full GPU/CPU/frametime MangoHud overlay on Linux.",
+        label: "MangoHud Overlay",
+        hint: "Optional GPU/CPU overlay on Linux.",
         vals: ["0", "1"],
-        names: ["Off", "On (MangoHud)"],
+        names: ["Off", "On"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
@@ -256,7 +293,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "RES_SCALE",
         label: "Resolution Scale",
-        hint: "Internal render scale relative to 1280x720.",
+        hint: "Internal render resolution relative to 720p.",
         vals: ["0.5", "0.75", "1", "1.5", "2", "3"],
         names: ["50% (360p)", "75% (540p)", "100% (720p)", "150% (1080p)", "200% (1440p)", "300% (4K)"],
         default_idx: 2u64,
@@ -266,9 +303,9 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "PRESENT_VSYNC",
         label: "V-Sync",
-        hint: "Synchronise frames with monitor refresh rate (Off = Unlimited FPS).",
+        hint: "Synchronise frames with monitor refresh rate.",
         vals: ["0", "1"],
-        names: ["Off (Unlimited)", "On"],
+        names: ["Off", "On"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
@@ -276,7 +313,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "UI_FPS_CAP",
         label: "Frame Rate Limit",
-        hint: "Unlimited runs uncapped; press F or click FPS LIMIT to cycle 0/240/144/120/60.",
+        hint: "Uncapped or capped FPS; press F to cycle presets.",
         vals: ["0", "240", "165", "144", "120", "60", "50", "45", "40", "30"],
         names: ["Unlimited", "240 FPS", "165 FPS", "144 FPS", "120 FPS", "60 FPS", "50 FPS", "45 FPS", "40 FPS", "30 FPS"],
         default_idx: 0u64,
@@ -285,40 +322,40 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     })
     rows.push(LauncherRow {
         key: "RSX_RWATCH",
-        label: "RSX Page Write-Watch",
-        hint: "Zero-overhead static index/shader write-watch for maximum FPS & zero stutters.",
+        label: "Shader & Buffer Cache",
+        hint: "Fast-path tracking for static shaders and geometry.",
         vals: ["1", "0"],
-        names: ["On (Fastest)", "Off (Compat)"],
+        names: ["On (Recommended)", "Off (Compat)"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
     })
     rows.push(LauncherRow {
         key: "TEX_RWATCH",
-        label: "TEX Static Write-Watch",
-        hint: "Zero-checksum static DXT texture write-watch (TEX_RWATCH=1; fastest, zero visual loss).",
+        label: "Texture Fast-Path",
+        hint: "Avoids redundant texture hashing for higher frame rates.",
         vals: ["1", "0"],
-        names: ["On (Static DXT)", "Off (Compat)"],
+        names: ["On (Recommended)", "Off (Compat)"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
     })
     rows.push(LauncherRow {
         key: "RSX_ICACHE",
-        label: "RSX Static Index Cache",
-        hint: "2-bank ping-pong GPU static index buffer cache (RSX_ICACHE=1; zero visual loss).",
+        label: "GPU Index Cache",
+        hint: "Caches static geometry indices on the GPU.",
         vals: ["1", "0"],
-        names: ["On (2-Bank GPU)", "Off (Compat)"],
+        names: ["On (Recommended)", "Off (Compat)"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
     })
     rows.push(LauncherRow {
         key: "SPU_TSC_CLOCK",
-        label: "SPU TSC Fast Clock",
-        hint: "Uses invariant RDTSC for SPU decrementer clock (SPU_TSC_CLOCK=1, 0 syscalls).",
+        label: "High-Precision Timer",
+        hint: "Low-overhead hardware timer for smooth pacing.",
         vals: ["1", "0"],
-        names: ["On (Invariant TSC)", "Off (QPC Fallback)"],
+        names: ["On", "Fallback"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 0u32,
@@ -326,26 +363,26 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "SHADOWS",
         label: "Shadows",
-        hint: "Dynamic shadow map pass (full high-quality shadows).",
+        hint: "Dynamic shadow maps.",
         vals: ["1", "0"],
-        names: ["On (High Quality)", "Off"],
+        names: ["On", "Off"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 1u32,
     })
     rows.push(LauncherRow {
         key: "DEPTH_BLUR",
-        label: "Depth Blur / DoF",
-        hint: "PS3 post-processing depth-of-field blur pass.",
+        label: "Depth of Field",
+        hint: "Post-processing depth blur effect.",
         vals: ["1", "0"],
-        names: ["On (High Quality)", "Off"],
+        names: ["On", "Off"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 1u32,
     })
     rows.push(LauncherRow {
         key: "TEX_ANISO",
-        label: "Texture Filter",
+        label: "Texture Filtering",
         hint: "Anisotropic texture filtering level.",
         vals: ["-1", "0", "4", "8", "16"],
         names: ["Game Default", "Bilinear", "Anisotropic 4x", "Anisotropic 8x", "Anisotropic 16x"],
@@ -356,9 +393,9 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "TEX_MIPS",
         label: "Texture Mipmaps",
-        hint: "Full hardware mipmap chains for crisp distant surfaces (high quality).",
+        hint: "Hardware mipmap chains for crisp distant surfaces.",
         vals: ["1", "0"],
-        names: ["On (High Quality)", "Off"],
+        names: ["On", "Off"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 1u32,
@@ -366,9 +403,9 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "AUDIO_MUTE",
         label: "Audio Output",
-        hint: "Game audio output (Mute disables sound without dropping audio timing).",
+        hint: "Game audio output (7.1 / Stereo or Muted).",
         vals: ["0", "1"],
-        names: ["On (Full 7.1/Stereo)", "Muted"],
+        names: ["On (7.1 / Stereo)", "Muted"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 2u32,
@@ -378,7 +415,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
         label: "Button Prompts",
         hint: "Automatic follows whichever device you used last.",
         vals: ["1", "0", "2"],
-        names: ["Automatic", "Controller", "Keyboard & Mouse"],
+        names: ["Automatic", "PlayStation", "Keyboard & Mouse"],
         default_idx: 0u64,
         cur_idx: 0u64,
         group: 2u32,
@@ -396,7 +433,7 @@ pub fn build_launcher_rows() -> Vec<LauncherRow> {
     rows.push(LauncherRow {
         key: "PS3_LANG",
         label: "Language",
-        hint: "Dialogue, subtitles and HUD (BCES00220 EU multi-lang).",
+        hint: "Dialogue, subtitles and HUD.",
         vals: ["english", "british", "french", "german", "italian", "spanish", "dutch", "polish", "portuguese", "russian", "korean", "chinese_t"],
         names: ["English (US)", "English (UK)", "French", "German", "Italian", "Spanish", "Dutch", "Polish", "Portuguese", "Russian", "Korean", "Chinese"],
         default_idx: 0u64,
@@ -432,7 +469,7 @@ pub fn load_launcher_ini(mut rows: Vec<LauncherRow>, ini_text: str) {
 
 pub fn format_launcher_ini_preserving(rows: [LauncherRow], existing_ini: str) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("; inFamous recomp settings (written by inFamous Pure-Blood Launcher).\n")
+    b.push_str("; inFAMOUS settings (written by inFAMOUS Launcher).\n")
     for i in 0u64..rows.len() {
         let k = rows[i].key
         if k == "EXEC_MODE" || k == "MANGOHUD" {
@@ -582,12 +619,14 @@ priv fn current_fps_cap(rows: [LauncherRow]) -> u32 {
 }
 
 priv fn sync_rows_to_mod_cfg(rows: [LauncherRow], mut mod_cfg: BloodModuleConfig) {
+    mod_cfg.exec_mode = .Hybrid
+    for m in 0u64..mod_cfg.modules.len() {
+        mod_cfg.modules[m].backend = .Blood
+    }
     for i in 0u64..rows.len() {
         let idx = if rows[i].cur_idx < rows[i].vals.len() { rows[i].cur_idx } else { 0u64 }
         let v = rows[i].vals[idx]
-        if rows[i].key == "EXEC_MODE" {
-            mod_cfg.exec_mode = if v == "blood_only" { .BloodOnly } else { .Hybrid }
-        } else if rows[i].key == "MANGOHUD" {
+        if rows[i].key == "MANGOHUD" {
             mod_cfg.mangohud = v == "1"
         }
     }
@@ -596,7 +635,7 @@ priv fn sync_rows_to_mod_cfg(rows: [LauncherRow], mut mod_cfg: BloodModuleConfig
 priv fn sync_mod_cfg_to_rows(mod_cfg: BloodModuleConfig, mut rows: Vec<LauncherRow>) {
     for i in 0u64..rows.len() {
         if rows[i].key == "EXEC_MODE" {
-            rows[i].cur_idx = if mod_cfg.exec_mode is .BloodOnly { 1u64 } else { 0u64 }
+            rows[i].cur_idx = 0u64
         } else if rows[i].key == "MANGOHUD" {
             rows[i].cur_idx = if mod_cfg.mangohud { 1u64 } else { 0u64 }
         }
@@ -627,17 +666,6 @@ priv fn row_name(rows: [LauncherRow], rk: i32) -> str {
     if r >= rows.len() { return "" }
     let idx = if rows[r].cur_idx < rows[r].names.len() { rows[r].cur_idx } else { 0u64 }
     rows[r].names[idx].clone()
-}
-
-priv fn set_row_val(mut rows: Vec<LauncherRow>, rk: i32, val: str) {
-    let r = rk.to_u64()
-    if r >= rows.len() { return }
-    for j in 0u64..rows[r].vals.len() {
-        if rows[r].vals[j] == val {
-            rows[r].cur_idx = j
-            return
-        }
-    }
 }
 
 priv fn set_row_idx(mut rows: Vec<LauncherRow>, rk: i32, idx: i32) {
@@ -677,7 +705,11 @@ struct RgbaImage {
 }
 
 struct InfamousAssets {
-    pub backdrop: Vec<u8> = []     // Pre-baked 1060x640 RGBA8 full-bleed backdrop
+    pub pic1_src: RgbaImage = RgbaImage {}
+    pub has_pic1_src: bool = false
+    pub backdrop: Vec<u8> = []
+    pub backdrop_w: i32 = 0i32
+    pub backdrop_h: i32 = 0i32
     pub has_backdrop: bool = false
     pub logo: RgbaImage = RgbaImage {}
 }
@@ -685,7 +717,7 @@ struct InfamousAssets {
 struct InfamousUi {
     pub tab: i32 = TAB_OVERVIEW
     pub focus_stage: bool = false
-    pub rail_idx: i32 = 0i32       // 0 = PLAY, 1..5 = tabs 0..4
+    pub rail_idx: i32 = 0i32       // 0 = PLAY, 1..4 = tabs 0..3
     pub stage_row: i32 = 0i32
     pub mouse_x: i32 = -1i32
     pub mouse_y: i32 = -1i32
@@ -694,6 +726,7 @@ struct InfamousUi {
     pub exe_ok: bool = false
     pub setup_exe_path: str = ""
     pub status_toast: str = ""
+    pub toast_frames: u64 = 0u64
     pub update_state: i32 = 0i32     // 0=idle 1=current 2=available 3=error 4=updated
     pub update_checked_once: bool = false
     pub update_ver: str = ""
@@ -704,8 +737,35 @@ struct InfamousUi {
     pub update_dl_size: u64 = 0u64
     pub update_tree_url: str = ""
     pub update_raw_base: str = ""
+    // Progress bar state (updates & launch)
+    pub busy_active: bool = false
+    pub busy_indeterminate: bool = false
+    pub busy_progress: f32 = 0.0f32
+    pub busy_title: str = ""
+    pub busy_detail: str = ""
     pub frame_tick: u64 = 0u64
     pub hits: Vec<HitRect> = []
+}
+
+priv fn ui_set_toast(mut ui: InfamousUi, msg: str) {
+    ui.status_toast = msg.clone()
+    ui.toast_frames = 240u64
+}
+
+priv fn ui_set_progress(mut ui: InfamousUi, title: str, detail: str, frac: f32, indeterminate: bool) {
+    ui.busy_active = true
+    ui.busy_title = title.clone()
+    ui.busy_detail = detail.clone()
+    ui.busy_progress = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+    ui.busy_indeterminate = indeterminate
+}
+
+priv fn ui_clear_progress(mut ui: InfamousUi) {
+    ui.busy_active = false
+    ui.busy_indeterminate = false
+    ui.busy_progress = 0.0f32
+    ui.busy_title = ""
+    ui.busy_detail = ""
 }
 
 // ---- Low-Level Conduit Alpha-Blending & Drawing Primitives ----
@@ -809,6 +869,22 @@ fn lc_diamond(mut fb: ps3_rsx_backend.SoftwareFramebuffer, cx: i32, cy: i32, rad
     }
 }
 
+fn lc_fit_left(text: str, style: u32, max_w: i32) -> str {
+    if max_w <= 12i32 { return "" }
+    if lfont_measure(style, text, 0i32) <= max_w {
+        return text.clone()
+    }
+    let cut = text.len()
+    while cut > 3u64 {
+        let sub = "${text[0u64..cut]}..."
+        if lfont_measure(style, sub, 0i32) <= max_w {
+            return sub
+        }
+        cut -= 1u64
+    }
+    "..."
+}
+
 // Draw a crisp electric line (Bresenham + soft halo) for Conduit bolts
 fn lc_draw_bolt_seg(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, y0: i32, x1: i32, y1: i32, core: u32, glow: u32) {
     let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
@@ -843,7 +919,7 @@ fn lc_conduit_rule_h(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x0: i32, x1: i
     }
 }
 
-// Procedural inFAMOUS Conduit Lightning Crest Watermark (drawn in top-right of drawers/cards)
+// Procedural inFAMOUS Conduit Lightning Crest Watermark
 fn lc_draw_conduit_crest(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, size: i32, alpha: u32) {
     let cx = x + size / 2i32
     let cy = y + size / 2i32
@@ -868,17 +944,14 @@ fn lc_draw_conduit_crest(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y:
             }
         }
     }
-    // Stylized lightning bolt polygon (scaled to crest size)
     let s = std.num.max(8i32, (size * 34i32) / 100i32)
     let core = ((alpha * 220u32 / 255u32) << 24u32) | (IC_CYAN_BRIGHT & 0x00FFFFFFu32)
     let glow = ((alpha * 115u32 / 255u32) << 24u32) | (IC_CYAN & 0x00FFFFFFu32)
-    // Upper bolt stroke -> horizontal jog -> lower bolt tip
     lc_draw_bolt_seg(mut fb, cx + s / 4i32, cy - s, cx - s / 2i32, cy + 1i32, core, glow)
     lc_draw_bolt_seg(mut fb, cx + s / 4i32 + 1i32, cy - s, cx - s / 2i32 + 2i32, cy + 1i32, core, glow)
     lc_draw_bolt_seg(mut fb, cx - s / 2i32, cy + 1i32, cx + s / 2i32, cy - 1i32, core, glow)
     lc_draw_bolt_seg(mut fb, cx + s / 2i32, cy - 1i32, cx - s / 4i32, cy + s, core, glow)
     lc_draw_bolt_seg(mut fb, cx + s / 2i32 - 1i32, cy - 1i32, cx - s / 4i32 - 1i32, cy + s, core, glow)
-    // 4 cardinal circuit ticks on outer ring
     lc_fill_rect(mut fb, cx - 1i32, cy - r - 2i32, 3i32, 4i32, col_ring)
     lc_fill_rect(mut fb, cx - 1i32, cy + r - 1i32, 3i32, 4i32, col_ring)
     lc_fill_rect(mut fb, cx - r - 2i32, cy - 1i32, 4i32, 3i32, col_ring)
@@ -887,16 +960,11 @@ fn lc_draw_conduit_crest(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y:
 
 // Signature inFAMOUS Frosted Storm-Glass Panel with Conduit L-Brackets & Electric Nodes
 fn lc_draw_conduit_panel(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, fill: u32, ornate_corners: bool) {
-    // Soft outer drop shadow
     lc_fill_rect(mut fb, x + 4i32, y + 5i32, w, h, 0x62000000u32)
-    // Frosted storm-obsidian glass gradient
     let bot_c = (fill & 0xFF000000u32) | 0x050911u32
     lc_fill_grad_v(mut fb, x, y, w, h, fill, bot_c)
-    // Subtle top internal cyan sheen
     lc_fill_grad_v(mut fb, x + 1i32, y + 1i32, w - 2i32, 18i32, 0x1638C6FFu32, 0x0038C6FFu32)
-    // Outer steel-cyan rim
     lc_stroke_rect(mut fb, x, y, w, h, 0xE2235478u32)
-    // 4px inset delicate cyan hairline
     lc_stroke_rect(mut fb, x + 4i32, y + 4i32, w - 8i32, h - 8i32, 0x3E38C6FFu32)
     if ornate_corners {
         let cl = 12i32
@@ -912,6 +980,99 @@ fn lc_draw_conduit_panel(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y:
         lc_diamond(mut fb, x + w - 2i32, y + 1i32, 2i32, IC_CYAN_BRIGHT)
         lc_diamond(mut fb, x + 1i32, y + h - 2i32, 2i32, IC_CYAN_BRIGHT)
         lc_diamond(mut fb, x + w - 2i32, y + h - 2i32, 2i32, IC_CYAN_BRIGHT)
+    }
+}
+
+// Animated Conduit Progress Bar (determinate 0..1 or indeterminate pulse)
+fn ui_draw_progress_bar(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    frac: f32,
+    indeterminate: bool,
+    tick: u64,
+    label: str,
+    detail: str,
+) {
+    // Label + percentage / detail row above the track
+    let label_y = y - 18i32
+    let pct_str = if indeterminate {
+        if detail.len() > 0u64 { detail.clone() } else { "Working..." }
+    } else {
+        let clamped = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+        let pct = (clamped * 100.0f32 + 0.5f32).to_i32()
+        if detail.len() > 0u64 { "$detail  $pct%" } else { "$pct%" }
+    }
+    let pct_w = lfont_measure(LF_MONO_12, pct_str, 0i32)
+    let max_lbl_w = std.num.max(40i32, w - pct_w - 12i32)
+    lfont_draw(mut fb, x, label_y, LF_SANS_12, lc_fit_left(label, LF_SANS_12, max_lbl_w), IC_CYAN_BRIGHT, 0i32, -1i32, true)
+    lfont_draw(mut fb, x + w, label_y, LF_MONO_12, pct_str, IC_WHITE, 0i32, 1i32, false)
+
+    // Recessed dark glass track
+    lc_fill_rect(mut fb, x, y, w, h, 0xE6050912u32)
+    lc_stroke_rect(mut fb, x, y, w, h, IC_CYAN_BORDER)
+    lc_fill_rect(mut fb, x + 1i32, y + 1i32, w - 2i32, 1i32, 0x20000000u32)
+
+    let inner_x = x + 2i32
+    let inner_y = y + 2i32
+    let inner_w = std.num.max(0i32, w - 4i32)
+    let inner_h = std.num.max(0i32, h - 4i32)
+    if inner_w <= 0i32 || inner_h <= 0i32 { return }
+
+    if indeterminate {
+        let seg_w = std.num.clamp(inner_w / 3i32, 36i32, 140i32)
+        let travel = inner_w + seg_w
+        let pos = ((tick * 5u64) % travel.to_u64()).to_i32() - seg_w
+        let sx0 = std.num.max(inner_x, inner_x + pos)
+        let sx1 = std.num.min(inner_x + inner_w, inner_x + pos + seg_w)
+        let sw = sx1 - sx0
+        if sw > 0i32 {
+            lc_fill_grad_h(mut fb, sx0, inner_y, sw, inner_h, 0x401276C8u32, IC_CYAN)
+            if sw > 6i32 {
+                lc_fill_rect(mut fb, sx1 - 3i32, inner_y, 3i32, inner_h, IC_CYAN_BRIGHT)
+            }
+            lc_fill_rect(mut fb, sx0, inner_y, sw, 1i32, 0x80E8FAFFu32)
+        }
+    } else {
+        let f = if frac < 0.0f32 { 0.0f32 } else if frac > 1.0f32 { 1.0f32 } else { frac }
+        let fw = (inner_w.to_f32() * f).to_i32()
+        if fw > 0i32 {
+            lc_fill_grad_v(mut fb, inner_x, inner_y, fw, inner_h, IC_CYAN, IC_ARC_B)
+            // Top highlight sheen
+            lc_fill_rect(mut fb, inner_x, inner_y, fw, std.num.max(1i32, inner_h / 3i32), 0x40E8FAFFu32)
+            // Subtle animated shimmer highlight inside filled region
+            if fw > 24i32 {
+                let sh_w = 28i32
+                let sh_pos = ((tick * 3u64) % (fw + sh_w).to_u64()).to_i32() - sh_w
+                let ax0 = std.num.max(inner_x, inner_x + sh_pos)
+                let ax1 = std.num.min(inner_x + fw, inner_x + sh_pos + sh_w)
+                if ax1 > ax0 {
+                    lc_fill_rect(mut fb, ax0, inner_y, ax1 - ax0, inner_h, 0x24FFFFFFu32)
+                }
+            }
+            // Bright leading spark edge
+            if fw >= 3i32 && fw < inner_w {
+                lc_fill_rect(mut fb, inner_x + fw - 2i32, inner_y, 2i32, inner_h, IC_WHITE)
+            }
+        }
+    }
+}
+
+// Subtle bottom-right resize grip so users can see the window is resizable
+fn lc_draw_resize_grip(mut fb: ps3_rsx_backend.SoftwareFramebuffer, win_w: i32, win_h: i32) {
+    let col = 0x7238C6FFu32
+    let hi = 0x90AEEBFFu32
+    for line in 0i32..3i32 {
+        let len = 5i32 + line * 4i32
+        let bx = win_w - 5i32
+        let by = win_h - 5i32
+        for k in 0i32..len {
+            let px = bx - k
+            let py = by - (len - 1i32 - k)
+            lc_blend_px(mut fb, px, py, if line == 0i32 { hi } else { col })
+        }
     }
 }
 
@@ -973,7 +1134,7 @@ fn lc_blit_rgba_bilinear(
     }
 }
 
-// ---- Official PS3_GAME Asset Loading (PIC1.PNG & ICON0.PNG in Pure Blood) ----
+// ---- Official PS3_GAME Asset Loading (PIC1.PNG & ICON0.PNG) ----
 
 priv fn load_png_rgba(rel_paths: [str]) -> Option<RgbaImage> needs { std.sys.Fs } {
     for c in 0u64..rel_paths.len() {
@@ -999,18 +1160,23 @@ priv fn load_png_rgba(rel_paths: [str]) -> Option<RgbaImage> needs { std.sys.Fs 
     .None
 }
 
-// Pre-bake 1060x640 cover-cropped PIC1.PNG backdrop once (bilinear, right-weighted so Cole stands heroically on the right!)
+// Cover-crop PIC1.PNG to any (tw, th), right-weighted so Cole stays heroically framed
 priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
     let sw = src.width.to_i32()
     let sh = src.height.to_i32()
     let px = src.pixels.view_of()
     let out = Vec.with_capacity<u8>((tw * th * 4i32).to_u64())
-    // Cover-crop: fit height (1080 -> 640 gives scaled_w = 1138), shift right so Cole (right side of PIC1) stays fully framed
-    let scaled_w = (sw * th) / std.num.max(1i32, sh)
-    let crop_x = if scaled_w > tw { ((scaled_w - tw) * 72i32) / 100i32 } else { 0i32 }
+
+    // Cover-crop: maintain aspect ratio, filling both width and height
+    let scaled_w_by_h = (sw * th) / std.num.max(1i32, sh)
+    let scaled_h_by_w = (sh * tw) / std.num.max(1i32, sw)
+    let use_w = if scaled_w_by_h >= tw { scaled_w_by_h } else { tw }
+    let use_h = if scaled_w_by_h >= tw { th } else { scaled_h_by_w }
+    let crop_x = if use_w > tw { ((use_w - tw) * 72i32) / 100i32 } else { 0i32 }
+    let crop_y = if use_h > th { ((use_h - th) * 35i32) / 100i32 } else { 0i32 }
 
     for y in 0i32..th {
-        let sy_fp = ((y.to_i64() * sh.to_i64()) << 8i64) / th.to_i64()
+        let sy_fp = (((y + crop_y).to_i64() * sh.to_i64()) << 8i64) / std.num.max(1i32, use_h).to_i64()
         let sy0 = std.num.clamp((sy_fp >> 8i64).to_i32(), 0i32, sh - 1i32)
         let sy1 = std.num.min(sh - 1i32, sy0 + 1i32)
         let wy = (sy_fp & 255i64).to_u32()
@@ -1018,11 +1184,7 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
         let row0 = sy0.to_u64() * sw.to_u64() * 4u64
         let row1 = sy1.to_u64() * sw.to_u64() * 4u64
         for x in 0i32..tw {
-            let sx_fp = if scaled_w > tw {
-                (((x + crop_x).to_i64() * sw.to_i64()) << 8i64) / scaled_w.to_i64()
-            } else {
-                ((x.to_i64() * sw.to_i64()) << 8i64) / tw.to_i64()
-            }
+            let sx_fp = (((x + crop_x).to_i64() * sw.to_i64()) << 8i64) / std.num.max(1i32, use_w).to_i64()
             let sx0 = std.num.clamp((sx_fp >> 8i64).to_i32(), 0i32, sw - 1i32)
             let sx1 = std.num.min(sw - 1i32, sx0 + 1i32)
             let wx = (sx_fp & 255i64).to_u32()
@@ -1038,7 +1200,6 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
             let r = (px[o00 + 0u64].to_u32() * w00 + px[o10 + 0u64].to_u32() * w10 + px[o01 + 0u64].to_u32() * w01 + px[o11 + 0u64].to_u32() * w11 + 32768u32) >> 16u32
             let g = (px[o00 + 1u64].to_u32() * w00 + px[o10 + 1u64].to_u32() * w10 + px[o01 + 1u64].to_u32() * w01 + px[o11 + 1u64].to_u32() * w11 + 32768u32) >> 16u32
             let b = (px[o00 + 2u64].to_u32() * w00 + px[o10 + 2u64].to_u32() * w10 + px[o01 + 2u64].to_u32() * w01 + px[o11 + 2u64].to_u32() * w11 + 32768u32) >> 16u32
-            // Preserve Cole's rich golden-lightning tones with subtle Empire City storm-blue shadow lift
             let rr = std.num.min(255u32, (r * 96u32) / 100u32)
             let gg = std.num.min(255u32, (g * 97u32) / 100u32 + 2u32)
             let bb = std.num.min(255u32, (b * 102u32) / 100u32 + 6u32)
@@ -1051,7 +1212,16 @@ priv fn bake_pic1_backdrop(src: RgbaImage, tw: i32, th: i32) -> Vec<u8> {
     out
 }
 
-priv fn load_infamous_assets(self_dir: str) -> InfamousAssets needs { std.sys.Fs } {
+priv fn ensure_backdrop_size(mut assets: InfamousAssets, tw: i32, th: i32) {
+    if !assets.has_pic1_src { return }
+    if assets.has_backdrop && assets.backdrop_w == tw && assets.backdrop_h == th { return }
+    assets.backdrop = bake_pic1_backdrop(assets.pic1_src, tw, th)
+    assets.backdrop_w = tw
+    assets.backdrop_h = th
+    assets.has_backdrop = true
+}
+
+priv fn load_infamous_assets(self_dir: str, init_w: i32, init_h: i32) -> InfamousAssets needs { std.sys.Fs } {
     let win = ps3_core.is_windows()
     let pic1_cands: Vec<str> = [
         "Infamous (Europe) (Fr,De,Es,It,Nl)/PS3_GAME/PIC1.PNG",
@@ -1081,8 +1251,9 @@ priv fn load_infamous_assets(self_dir: str) -> InfamousAssets needs { std.sys.Fs
     }
     let assets = InfamousAssets {}
     if load_png_rgba(pic1_cands.view_of()) is .Some(pic1) {
-        assets.backdrop = bake_pic1_backdrop(pic1, LC_W, LC_H)
-        assets.has_backdrop = true
+        assets.pic1_src = move pic1
+        assets.has_pic1_src = true
+        ensure_backdrop_size(mut assets, init_w, init_h)
     }
     if load_png_rgba(icon_cands.view_of()) is .Some(icon) {
         assets.logo = move icon
@@ -1092,24 +1263,23 @@ priv fn load_infamous_assets(self_dir: str) -> InfamousAssets needs { std.sys.Fs
 
 // ---- Backdrop, Logo & Procedural Storm-City Fallbacks ----
 
-fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, assets: InfamousAssets) {
-    if assets.has_backdrop && assets.backdrop.len() >= fb.color.len() {
+fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLayout, assets: InfamousAssets) {
+    if assets.has_backdrop && assets.backdrop_w == lay.win_w && assets.backdrop_h == lay.win_h && assets.backdrop.len() >= fb.color.len() {
         let n = fb.color.len()
         for i in 0u64..n {
             fb.color[i] = assets.backdrop[i]
         }
-        // Subtle atmospheric electric-blue storm edge vignette + rail blend
-        lc_fill_grad_h(mut fb, LC_RAIL_W, 0i32, 76i32, LC_H, 0x8C060A12u32, 0x00060A12u32)
-        lc_fill_grad_v(mut fb, LC_RAIL_W, LC_H - 64i32, LC_W - LC_RAIL_W, 64i32, 0x00050810u32, 0xA8050810u32)
+        lc_fill_grad_h(mut fb, lay.rail_w, 0i32, 76i32, lay.win_h, 0x8C060A12u32, 0x00060A12u32)
+        lc_fill_grad_v(mut fb, lay.rail_w, lay.win_h - 64i32, lay.stage_w, 64i32, 0x00050810u32, 0xA8050810u32)
         return
     }
-    // Procedural Empire City storm-night fallback when PIC1.PNG is absent
-    lc_fill_grad_v(mut fb, 0i32, 0i32, LC_W, LC_H, 0xFF0C182Au32, 0xFF050810u32)
-    let cx = 810i32
-    let cy = 220i32
-    for py in 0i32..LC_H {
+    // Procedural Empire City storm-night fallback
+    lc_fill_grad_v(mut fb, 0i32, 0i32, lay.win_w, lay.win_h, 0xFF0C182Au32, 0xFF050810u32)
+    let cx = lay.rail_w + (lay.stage_w * 68i32) / 100i32
+    let cy = (lay.win_h * 34i32) / 100i32
+    for py in 0i32..lay.win_h {
         let dy = py - cy
-        for px in LC_RAIL_W..LC_W {
+        for px in lay.rail_w..lay.win_w {
             let dx = px - cx
             let d2 = (dx * dx) / 3i32 + dy * dy
             if d2 < 95000i32 {
@@ -1119,28 +1289,27 @@ fn lc_draw_backdrop(mut fb: ps3_rsx_backend.SoftwareFramebuffer, assets: Infamou
             }
         }
     }
-    // Stylized Empire City skyline silhouettes + lightning bolt
-    let towers: [i32; 7] = [310i32, 410i32, 520i32, 640i32, 760i32, 870i32, 965i32]
-    let heights: [i32; 7] = [260i32, 340i32, 220i32, 390i32, 310i32, 430i32, 280i32]
+    let heights: [i32; 7] = [40i32, 53i32, 34i32, 61i32, 48i32, 67i32, 44i32]
+    let step = std.num.max(60i32, lay.stage_w / 7i32)
     for i in 0u64..7u64 {
-        let tx = towers[i]
-        let th = heights[i]
-        lc_fill_rect(mut fb, tx, LC_H - th, 74i32, th, 0xA0070C16u32)
-        lc_fill_rect(mut fb, tx + 74i32, LC_H - th, 2i32, th, 0x2638C6FFu32)
+        let tx = lay.rail_w + 30i32 + i.to_i32() * step
+        let th = (lay.win_h * heights[i]) / 100i32
+        let tw = std.num.max(44i32, (step * 68i32) / 100i32)
+        lc_fill_rect(mut fb, tx, lay.win_h - th, tw, th, 0xA0070C16u32)
+        lc_fill_rect(mut fb, tx + tw, lay.win_h - th, 2i32, th, 0x2638C6FFu32)
     }
-    lc_draw_bolt_seg(mut fb, 825i32, 10i32, 795i32, 145i32, 0xE0E6F8FFu32, 0x6038C6FFu32)
-    lc_draw_bolt_seg(mut fb, 795i32, 145i32, 822i32, 152i32, 0xE0E6F8FFu32, 0x6038C6FFu32)
-    lc_draw_bolt_seg(mut fb, 822i32, 152i32, 782i32, 310i32, 0xE0E6F8FFu32, 0x6038C6FFu32)
+    lc_draw_bolt_seg(mut fb, cx + 15i32, 10i32, cx - 15i32, (lay.win_h * 23i32) / 100i32, 0xE0E6F8FFu32, 0x6038C6FFu32)
+    lc_draw_bolt_seg(mut fb, cx - 15i32, (lay.win_h * 23i32) / 100i32, cx + 12i32, (lay.win_h * 24i32) / 100i32, 0xE0E6F8FFu32, 0x6038C6FFu32)
+    lc_draw_bolt_seg(mut fb, cx + 12i32, (lay.win_h * 24i32) / 100i32, cx - 28i32, (lay.win_h * 48i32) / 100i32, 0xE0E6F8FFu32, 0x6038C6FFu32)
 }
 
-fn lc_draw_logo(mut fb: ps3_rsx_backend.SoftwareFramebuffer, assets: InfamousAssets) {
+fn lc_draw_logo(mut fb: ps3_rsx_backend.SoftwareFramebuffer, lay: LauncherLayout, assets: InfamousAssets) {
     let box_x = 14i32
     let box_y = 14i32
-    let box_w = LC_RAIL_W - 28i32
-    let box_h = 128i32
+    let box_w = lay.rail_w - 28i32
+    let box_h = 122i32
     if assets.logo.width > 0u32 && assets.logo.height > 0u32 {
-        // Soft radial Conduit cyan halo behind the black ink-splatter logo so it pops against obsidian!
-        let hcx = LC_RAIL_W / 2i32
+        let hcx = lay.rail_w / 2i32
         let hcy = box_y + box_h / 2i32
         for py in (box_y - 6i32)..(box_y + box_h + 6i32) {
             let dy = py - hcy
@@ -1164,13 +1333,12 @@ fn lc_draw_logo(mut fb: ps3_rsx_backend.SoftwareFramebuffer, assets: InfamousAss
         let lx = box_x + (box_w - dw) / 2i32
         let ly = box_y + (box_h - dh) / 2i32
         lc_blit_rgba_bilinear(mut fb, assets.logo, lx, ly, dw, dh, 255u32, true)
-        lfont_draw(mut fb, LC_RAIL_W / 2i32, 144i32, LF_MONO_12, "REBORN  //  PURE BLOOD", IC_CYAN_BRIGHT, 1i32, 0i32, true)
+        lfont_draw(mut fb, lay.rail_w / 2i32, 140i32, LF_MONO_12, "EMPIRE CITY  //  PC", IC_CYAN_BRIGHT, 1i32, 0i32, true)
         return
     }
-    // Procedural Conduit masthead fallback
-    lfont_draw(mut fb, LC_RAIL_W / 2i32, 42i32, LF_SERIF_24, "inFAMOUS", IC_WHITE, 2i32, 0i32, true)
-    lc_conduit_rule_h(mut fb, 32i32, LC_RAIL_W - 32i32, 78i32, true)
-    lfont_draw(mut fb, LC_RAIL_W / 2i32, 92i32, LF_SERIF_14, "REBORN  //  PURE BLOOD", IC_CYAN, 1i32, 0i32, true)
+    lfont_draw(mut fb, lay.rail_w / 2i32, 42i32, LF_SERIF_24, "inFAMOUS", IC_WHITE, 2i32, 0i32, true)
+    lc_conduit_rule_h(mut fb, 30i32, lay.rail_w - 30i32, 78i32, true)
+    lfont_draw(mut fb, lay.rail_w / 2i32, 92i32, LF_SERIF_14, "PC EDITION", IC_CYAN, 2i32, 0i32, true)
 }
 
 // ---- Reusable Conduit Interactive Controls (HitRects + Hover + Focus) ----
@@ -1199,7 +1367,6 @@ fn ui_draw_button(
 ) {
     let hov = ui_push_hit(mut ui, x, y, w, h, hit_id, arg0, arg1) && !disabled
     if primary && !disabled {
-        // Subtle electric glow aura around primary PLAY button
         if hov || focused {
             lc_stroke_rect(mut fb, x - 2i32, y - 2i32, w + 4i32, h + 4i32, 0x5538C6FFu32)
             lc_stroke_rect(mut fb, x - 1i32, y - 1i32, w + 2i32, h + 2i32, 0x888CE2FFu32)
@@ -1207,7 +1374,6 @@ fn ui_draw_button(
         let ct = if hov || focused { IC_ARC_HT } else { IC_ARC_T }
         let cb = if hov || focused { IC_ARC_HB } else { IC_ARC_B }
         lc_fill_grad_v(mut fb, x, y, w, h, ct, cb)
-        // Top arc-white highlight sheen
         lc_fill_grad_v(mut fb, x + 2i32, y + 2i32, w - 4i32, h / 3i32, 0x30D8F4FFu32, 0x00D8F4FFu32)
         let bcol = if hov || focused { IC_WHITE } else { IC_CYAN_BRIGHT }
         lc_stroke_rect(mut fb, x, y, w, h, bcol)
@@ -1227,7 +1393,8 @@ fn ui_draw_button(
     let lh = lfont_line_height(font_style)
     let ty = y + (h - lh) / 2i32
     let track = if font_style == LF_SERIF_19B { 2i32 } else { 0i32 }
-    lfont_draw(mut fb, x + w / 2i32, ty, font_style, label, tcol, track, 0i32, true)
+    let shown = lc_fit_left(label, font_style, w - (if with_nodes { 44i32 } else { 14i32 }))
+    lfont_draw(mut fb, x + w / 2i32, ty, font_style, shown, tcol, track, 0i32, true)
 }
 
 fn ui_draw_pill(
@@ -1258,7 +1425,8 @@ fn ui_draw_pill(
     let lh = lfont_line_height(style)
     let ty = y + (h - lh) / 2i32
     let tcol = if active || hov { IC_WHITE } else { IC_STEEL_HI }
-    lfont_draw(mut fb, x + w / 2i32, ty, style, label, tcol, 0i32, 0i32, active)
+    let shown = lc_fit_left(label, style, w - 8i32)
+    lfont_draw(mut fb, x + w / 2i32, ty, style, shown, tcol, 0i32, 0i32, active)
 }
 
 fn ui_draw_row_bg(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w: i32, h: i32, focused: bool, divider: bool) {
@@ -1276,68 +1444,69 @@ fn ui_draw_row_bg(mut fb: ps3_rsx_backend.SoftwareFramebuffer, x: i32, y: i32, w
 fn render_left_rail(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut ui: InfamousUi,
-    mod_cfg: BloodModuleConfig,
+    lay: LauncherLayout,
     assets: InfamousAssets,
 ) {
-    // Smoked storm-obsidian vertical rail
-    lc_fill_grad_v(mut fb, 0i32, 0i32, LC_RAIL_W, LC_H, 0xEE070C15u32, 0xF704070Eu32)
-    // Electric-cyan seam line + soft energy bleed + top/bottom diamond finials
-    lc_fill_rect(mut fb, LC_RAIL_W - 2i32, 0i32, 1i32, LC_H, 0x3538C6FFu32)
-    lc_fill_rect(mut fb, LC_RAIL_W - 1i32, 0i32, 1i32, LC_H, 0xDC226E98u32)
-    lc_diamond(mut fb, LC_RAIL_W - 1i32, 14i32, 3i32, IC_CYAN_BRIGHT)
-    lc_diamond(mut fb, LC_RAIL_W - 1i32, LC_H - 15i32, 3i32, IC_CYAN_BRIGHT)
+    let rw = lay.rail_w
+    let wh = lay.win_h
 
-    // Official inFAMOUS ink-splatter logo
-    lc_draw_logo(mut fb, assets)
+    lc_fill_grad_v(mut fb, 0i32, 0i32, rw, wh, 0xEE070C15u32, 0xF704070Eu32)
+    lc_fill_rect(mut fb, rw - 2i32, 0i32, 1i32, wh, 0x3538C6FFu32)
+    lc_fill_rect(mut fb, rw - 1i32, 0i32, 1i32, wh, 0xDC226E98u32)
+    lc_diamond(mut fb, rw - 1i32, 14i32, 3i32, IC_CYAN_BRIGHT)
+    lc_diamond(mut fb, rw - 1i32, wh - 15i32, 3i32, IC_CYAN_BRIGHT)
+
+    lc_draw_logo(mut fb, lay, assets)
 
     // Primary Electric-Blue PLAY / SETUP Button
     let play_focused = !ui.focus_stage && ui.rail_idx == 0i32
     let play_lbl = if ui.exe_ok { "PLAY" } else if ui.setup_exe_path.len() > 0u64 { "SETUP GAME" } else { "PLAY" }
     let play_hit = if !ui.exe_ok && ui.setup_exe_path.len() > 0u64 { HIT_RUN_SETUP } else { HIT_PLAY }
+    let btn_pad = std.num.clamp((rw * 10i32) / 100i32, 20i32, 28i32)
     ui_draw_button(
         mut fb, mut ui,
-        28i32, 172i32, LC_RAIL_W - 56i32, 50i32,
+        btn_pad, 168i32, rw - btn_pad * 2i32, 48i32,
         play_lbl,
-        true, false, play_focused, true, LF_SERIF_19B,
+        true, ui.busy_active, play_focused, true, LF_SERIF_19B,
         play_hit, 0i32, 0i32,
     )
-    let hint = if !ui.exe_ok {
-        "Run Setup to build game first"
+    let hint = if ui.busy_active {
+        "Please wait..."
+    } else if !ui.exe_ok {
+        "Run Setup to install game"
     } else if ui.pad_count > 0u32 {
-        "Press Cross / Enter to launch"
+        "Cross / Enter to launch"
     } else if ui.elf_ok {
         "Press Enter to launch"
     } else {
-        "EBOOT.elf not detected"
+        "Game files not detected"
     }
-    lfont_draw(mut fb, LC_RAIL_W / 2i32, 230i32, LF_SANS_12, hint, if ui.exe_ok && ui.elf_ok { IC_STEEL } else { IC_AMBER }, 0i32, 0i32, true)
+    lfont_draw(mut fb, rw / 2i32, 224i32, LF_SANS_12, hint, if ui.exe_ok && ui.elf_ok { IC_STEEL } else { IC_AMBER }, 0i32, 0i32, true)
 
-    // Tapered Conduit rule below PLAY
-    lc_conduit_rule_h(mut fb, 26i32, LC_RAIL_W - 26i32, 264i32, true)
+    lc_conduit_rule_h(mut fb, 24i32, rw - 24i32, 254i32, true)
 
-    // 5 Navigation Tabs
-    let nav_labels: [str; 5] = [
+    // 4 Clean Navigation Tabs
+    let nav_labels: [str; 4] = [
         "OVERVIEW",
         "GRAPHICS",
         "PERFORMANCE",
         "AUDIO & INPUT",
-        "BLOOD MODULES",
     ]
-    let nav_y0 = 282i32
-    let nav_stride = 46i32
+    let nav_y0 = 272i32
+    let nav_stride = 48i32
     for ti in 0i32..TAB_COUNT {
         let ny = nav_y0 + ti * nav_stride
         let active = ui.tab == ti
         let focused = !ui.focus_stage && ui.rail_idx == (ti + 1i32)
-        let hov = ui_push_hit(mut ui, 16i32, ny, LC_RAIL_W - 32i32, 40i32, HIT_TAB, ti, 0i32)
+        let hov = ui_push_hit(mut ui, 16i32, ny, rw - 32i32, 40i32, HIT_TAB, ti, 0i32)
         if active {
-            lc_fill_grad_h(mut fb, 16i32, ny, LC_RAIL_W - 32i32, 40i32, 0x761276C8u32, 0x0A070C15u32)
+            lc_fill_grad_h(mut fb, 16i32, ny, rw - 32i32, 40i32, 0x761276C8u32, 0x0A070C15u32)
             lc_fill_rect(mut fb, 16i32, ny, 3i32, 40i32, if focused { IC_WHITE } else { IC_CYAN_BRIGHT })
-            lc_fill_rect(mut fb, 19i32, ny, LC_RAIL_W - 42i32, 1i32, 0x4238C6FFu32)
-            lc_fill_rect(mut fb, 19i32, ny + 39i32, LC_RAIL_W - 42i32, 1i32, 0x4238C6FFu32)
+            lc_fill_rect(mut fb, 19i32, ny, rw - 42i32, 1i32, 0x4238C6FFu32)
+            lc_fill_rect(mut fb, 19i32, ny + 39i32, rw - 42i32, 1i32, 0x4238C6FFu32)
             lc_diamond(mut fb, 31i32, ny + 20i32, 3i32, IC_CYAN_BRIGHT)
         } else if hov || focused {
-            lc_fill_grad_h(mut fb, 16i32, ny, LC_RAIL_W - 32i32, 40i32, 0x3812426Cu32, 0x06070C15u32)
+            lc_fill_grad_h(mut fb, 16i32, ny, rw - 32i32, 40i32, 0x3812426Cu32, 0x06070C15u32)
             if focused {
                 lc_fill_rect(mut fb, 16i32, ny, 2i32, 40i32, IC_CYAN_DIM)
             }
@@ -1345,48 +1514,59 @@ fn render_left_rail(
         let tx = if active { 44i32 } else { 40i32 }
         let tcol = if active { IC_WHITE } else if hov || focused { IC_STEEL_HI } else { IC_STEEL }
         lfont_draw(mut fb, tx, ny + 12i32, LF_SERIF_14, nav_labels[ti.to_u64()], tcol, 1i32, -1i32, true)
-        if ti == TAB_MODULES {
-            let b_n = mod_cfg.blood_count()
-            let t_n = mod_cfg.modules.len()
-            let badge = "$b_n/$t_n"
-            let bcol = if b_n == t_n { IC_EMERALD } else { IC_AMBER }
-            lfont_draw(mut fb, LC_RAIL_W - 26i32, ny + 13i32, LF_MONO_12, badge, bcol, 0i32, 1i32, false)
-        }
     }
 
-    // Quiet bottom footer telemetry
-    lc_conduit_rule_h(mut fb, 26i32, LC_RAIL_W - 26i32, 542i32, false)
-    lfont_draw(mut fb, 24i32, 556i32, LF_MONO_12, "BRIDGE", IC_STEEL_DIM, 0i32, -1i32, false)
-    lfont_draw(mut fb, 86i32, 556i32, LF_MONO_12, "v6 Native (0 Shims)", IC_CYAN_BRIGHT, 0i32, -1i32, false)
-    lfont_draw(mut fb, 24i32, 575i32, LF_MONO_12, "UPDATES", IC_STEEL_DIM, 0i32, -1i32, false)
-    lfont_draw(mut fb, 86i32, 575i32, LF_MONO_12, "uwucammie.com", IC_CYAN_BRIGHT, 0i32, -1i32, false)
-    lfont_draw(mut fb, 24i32, 594i32, LF_MONO_12, "PAD/KB", IC_STEEL_DIM, 0i32, -1i32, false)
-    let pad_ft = if ui.pad_count > 0u32 { "DualSense Active" } else { "L1/R1 Tabs | F Cap" }
-    lfont_draw(mut fb, 86i32, 594i32, LF_MONO_12, pad_ft, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_AMBER }, 0i32, -1i32, false)
+    // Quiet bottom footer anchored to window height
+    let fy = wh - 84i32
+    lc_conduit_rule_h(mut fb, 24i32, rw - 24i32, fy - 14i32, false)
+    lfont_draw(mut fb, 22i32, fy, LF_MONO_12, "VERSION", IC_STEEL_DIM, 0i32, -1i32, false)
+    lfont_draw(mut fb, rw - 22i32, fy, LF_MONO_12, "v${infamous_installer.VERSION}", IC_CYAN_BRIGHT, 0i32, 1i32, false)
+    lfont_draw(mut fb, 22i32, fy + 20i32, LF_MONO_12, "STATUS", IC_STEEL_DIM, 0i32, -1i32, false)
+    let st_lbl = if ui.update_state == 2i32 { "Update Ready" } else if ui.exe_ok && ui.elf_ok { "Ready" } else { "Setup Needed" }
+    let st_col = if ui.update_state == 2i32 { IC_CYAN_BRIGHT } else if ui.exe_ok && ui.elf_ok { IC_EMERALD } else { IC_AMBER }
+    lfont_draw(mut fb, rw - 22i32, fy + 20i32, LF_MONO_12, st_lbl, st_col, 0i32, 1i32, false)
+    lfont_draw(mut fb, 22i32, fy + 40i32, LF_MONO_12, "INPUT", IC_STEEL_DIM, 0i32, -1i32, false)
+    let pad_ft = if ui.pad_count > 0u32 { "DualSense Ready" } else { "Gamepad / KBM" }
+    lfont_draw(mut fb, rw - 22i32, fy + 40i32, LF_MONO_12, pad_ft, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_STEEL }, 0i32, 1i32, false)
 }
 
-// ---- Shared Drawer Header & Footer for Tabs 1..4 ----
+// ---- Shared Drawer Header & Footer for Tabs 1..3 ----
 
 fn render_drawer_chrome(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    lay: LauncherLayout,
     title: str,
     subtitle: str,
 ) {
-    lc_draw_conduit_panel(mut fb, LC_DRAWER_X, LC_DRAWER_Y, LC_DRAWER_W, LC_DRAWER_H, IC_PANEL_GLASS, true)
-    lc_draw_conduit_crest(mut fb, LC_DRAWER_X + LC_DRAWER_W - 92i32, LC_DRAWER_Y + 14i32, 64i32, 135u32)
-    lfont_draw(mut fb, LC_DRAWER_X + 28i32, LC_DRAWER_Y + 21i32, LF_SERIF_24, title, IC_WHITE, 1i32, -1i32, true)
-    lfont_draw(mut fb, LC_DRAWER_X + 28i32, LC_DRAWER_Y + 53i32, LF_SANS_12, subtitle, IC_STEEL, 0i32, -1i32, false)
-    lc_conduit_rule_h(mut fb, LC_DRAWER_X + 26i32, LC_DRAWER_X + LC_DRAWER_W - 26i32, LC_DRAWER_Y + 79i32, false)
+    lc_draw_conduit_panel(mut fb, lay.drawer_x, lay.drawer_y, lay.drawer_w, lay.drawer_h, IC_PANEL_GLASS, true)
+    lc_draw_conduit_crest(mut fb, lay.drawer_x + lay.drawer_w - 86i32, lay.drawer_y + 12i32, 60i32, 125u32)
+    lfont_draw(mut fb, lay.drawer_x + 26i32, lay.drawer_y + 19i32, LF_SERIF_24, title, IC_WHITE, 1i32, -1i32, true)
+    let sub_max = lay.drawer_w - 124i32
+    lfont_draw(mut fb, lay.drawer_x + 26i32, lay.drawer_y + 50i32, LF_SANS_12, lc_fit_left(subtitle, LF_SANS_12, sub_max), IC_STEEL, 0i32, -1i32, false)
+    lc_conduit_rule_h(mut fb, lay.drawer_x + 24i32, lay.drawer_x + lay.drawer_w - 24i32, lay.drawer_y + 74i32, false)
 }
 
-fn render_drawer_footer_plaque(mut fb: ps3_rsx_backend.SoftwareFramebuffer, text: str) {
-    let fx = LC_DRAWER_X + 26i32
-    let fy = LC_DRAWER_Y + LC_DRAWER_H - 56i32
-    let fw = LC_DRAWER_W - 52i32
-    let fh = 36i32
+fn render_drawer_footer_plaque(
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    lay: LauncherLayout,
+    ui: InfamousUi,
+    text: str,
+) {
+    let fx = lay.drawer_x + 24i32
+    let fw = lay.drawer_w - 48i32
+    if ui.busy_active {
+        let fh = 46i32
+        let fy = lay.drawer_y + lay.drawer_h - fh - 16i32
+        lc_fill_rect(mut fb, fx, fy, fw, fh, IC_SUBPANEL)
+        lc_stroke_rect(mut fb, fx, fy, fw, fh, IC_CYAN)
+        ui_draw_progress_bar(mut fb, fx + 14i32, fy + 24i32, fw - 28i32, 14i32, ui.busy_progress, ui.busy_indeterminate, ui.frame_tick, ui.busy_title, ui.busy_detail)
+        return
+    }
+    let fh = 34i32
+    let fy = lay.drawer_y + lay.drawer_h - fh - 16i32
     lc_fill_rect(mut fb, fx, fy, fw, fh, IC_SUBPANEL)
     lc_stroke_rect(mut fb, fx, fy, fw, fh, IC_CYAN_BORDER)
-    lfont_draw(mut fb, fx + 16i32, fy + 11i32, LF_MONO_12, text, IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, fx + 16i32, fy + 10i32, LF_MONO_12, lc_fit_left(text, LF_MONO_12, fw - 32i32), IC_STEEL, 0i32, -1i32, false)
 }
 
 // ---- Tab 0: OVERVIEW (Cole MacGrath Unobstructed on Right + Smoked-Glass Cards on Left) ----
@@ -1394,52 +1574,57 @@ fn render_drawer_footer_plaque(mut fb: ps3_rsx_backend.SoftwareFramebuffer, text
 fn render_tab_overview(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut ui: InfamousUi,
+    lay: LauncherLayout,
     rows: [LauncherRow],
-    mod_cfg: BloodModuleConfig,
 ) {
     let cur_fps = current_fps_cap(rows)
     let fps_tag = if cur_fps == 0u32 { "UNLIMITED FPS" } else { "$cur_fps FPS CAP" }
-    let badge = mod_cfg.format_badge()
 
-    // Top-right floating Conduit status pill
-    let px_top = LC_W - 318i32
-    let py_top = 20i32
-    lc_fill_grad_h(mut fb, px_top, py_top, 294i32, 32i32, 0xDF0A1E34u32, 0xDF07111Eu32)
-    lc_stroke_rect(mut fb, px_top, py_top, 294i32, 32i32, IC_CYAN)
-    let _h_top = ui_push_hit(mut ui, px_top, py_top, 294i32, 32i32, HIT_CYCLE_FPS, 0i32, 0i32)
+    // Top-right floating status pill (clickable to cycle FPS cap)
+    let pill_txt = "v${infamous_installer.VERSION}  |  $fps_tag"
+    let pill_w = std.num.max(210i32, lfont_measure(LF_MONO_12, pill_txt, 0i32) + 46i32)
+    let px_top = lay.win_w - pill_w - 22i32
+    let py_top = 18i32
+    let top_hov = ui_push_hit(mut ui, px_top, py_top, pill_w, 32i32, HIT_CYCLE_FPS, 0i32, 0i32)
+    lc_fill_grad_h(mut fb, px_top, py_top, pill_w, 32i32, if top_hov { 0xEC102B48u32 } else { 0xDF0A1E34u32 }, 0xDF07111Eu32)
+    lc_stroke_rect(mut fb, px_top, py_top, pill_w, 32i32, if top_hov { IC_CYAN_BRIGHT } else { IC_CYAN })
     lc_diamond(mut fb, px_top + 14i32, py_top + 16i32, 3i32, IC_EMERALD)
-    lfont_draw(mut fb, px_top + 26i32, py_top + 9i32, LF_MONO_12, "$badge | $fps_tag", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, px_top + 26i32, py_top + 9i32, LF_MONO_12, pill_txt, IC_WHITE, 0i32, -1i32, true)
 
-    // Cards sit on the lower-left of the right stage (x=286..684) so Cole MacGrath & both electric hands are 100% unobstructed!
-    let cx = 286i32
-    let cw = 398i32
+    // Cards sit on the lower-left of the right stage so Cole MacGrath stays framed on the right
+    let cx = lay.stage_x + std.num.clamp(lay.stage_w / 32i32, 16i32, 32i32)
+    let cw = std.num.clamp((lay.stage_w * 52i32) / 100i32, 360i32, 468i32)
+    let gap_y = 14i32
+    let c1h = if ui.busy_active { 206i32 } else { 164i32 }
+    let c2h = 224i32
+    let total_cards_h = c1h + gap_y + c2h
+    let c1y = std.num.max(66i32, lay.win_h - total_cards_h - 24i32)
+    let c2y = c1y + c1h + gap_y
 
-    // Card 1: Game Build, Quick-Launch & uwucammie.com Auto-Update (y=200, h=166)
-    let c1y = 200i32
-    let c1h = 166i32
+    // Card 1: Game Status, Quick Actions & Updates
     lc_draw_conduit_panel(mut fb, cx, c1y, cw, c1h, IC_PANEL_GLASS, true)
-    lc_draw_conduit_crest(mut fb, cx + cw - 60i32, c1y + 12i32, 46i32, 130u32)
-    lfont_draw(mut fb, cx + 20i32, c1y + 14i32, LF_SERIF_14, "EMPIRE CITY  //  BCES00220", IC_CYAN_BRIGHT, 1i32, -1i32, true)
-    lc_fill_rect(mut fb, cx + 20i32, c1y + 36i32, cw - 84i32, 1i32, IC_CYAN_HAIR)
+    lc_draw_conduit_crest(mut fb, cx + cw - 58i32, c1y + 10i32, 44i32, 125u32)
+    lfont_draw(mut fb, cx + 20i32, c1y + 14i32, LF_SERIF_14, "EMPIRE CITY  //  inFAMOUS", IC_CYAN_BRIGHT, 1i32, -1i32, true)
+    lc_fill_rect(mut fb, cx + 20i32, c1y + 36i32, cw - 82i32, 1i32, IC_CYAN_HAIR)
 
     let title_line = if !ui.exe_ok {
-        "Game Build Required (Run Setup)"
+        "Game Setup Required"
     } else if ui.elf_ok {
-        "inFAMOUS (EU Multi-Language)"
+        "inFAMOUS PC"
     } else {
-        "EBOOT.elf Not Found"
+        "Game Files Not Found"
     }
-    lfont_draw(mut fb, cx + 20i32, c1y + 46i32, LF_SANS_14B, title_line, if ui.exe_ok && ui.elf_ok { IC_WHITE } else { IC_AMBER }, 0i32, -1i32, true)
+    lfont_draw(mut fb, cx + 20i32, c1y + 45i32, LF_SANS_14B, title_line, if ui.exe_ok && ui.elf_ok { IC_WHITE } else { IC_AMBER }, 0i32, -1i32, true)
     let sub_line = if ui.update_state == 2i32 {
-        "Update v${ui.update_ver} ready from uwucammie.com!"
+        "Update v${ui.update_ver} is available to download"
     } else if ui.update_state == 4i32 {
         "Updated to v${ui.update_ver} -- restart launcher to finish"
     } else if !ui.exe_ok {
-        "Click Setup Game to build from your PS3 BCES00220 copy"
+        "Run Setup to install from your PS3 copy of inFAMOUS"
     } else if ui.elf_ok {
-        "Ready to launch  |  Full Quality + Live FPS HUD"
+        "Ready to play  |  Press Enter or click PLAY"
     } else {
-        "Place PS3_GAME/USRDIR/EBOOT.elf in game folder"
+        "Place PS3_GAME/USRDIR/EBOOT.elf in the game folder"
     }
     let sub_col = if ui.update_state == 2i32 {
         IC_CYAN_BRIGHT
@@ -1448,25 +1633,24 @@ fn render_tab_overview(
     } else {
         IC_AMBER
     }
-    lfont_draw(mut fb, cx + 20i32, c1y + 68i32, LF_SANS_12, sub_line, sub_col, 0i32, -1i32, false)
+    lfont_draw(mut fb, cx + 20i32, c1y + 67i32, LF_SANS_12, lc_fit_left(sub_line, LF_SANS_12, cw - 40i32), sub_col, 0i32, -1i32, false)
 
     // Quick-action buttons inside Card 1
     let fps_btn_lbl = if cur_fps == 0u32 { "FPS: UNLIMITED [F]" } else { "FPS: $cur_fps [F]" }
-    let mod_btn_lbl = "MODULES (${mod_cfg.blood_count()}/${mod_cfg.modules.len()})"
     let b1w = (cw - 50i32) / 2i32
     ui_draw_button(
         mut fb, mut ui,
         cx + 20i32, c1y + 90i32, b1w, 28i32,
         fps_btn_lbl,
-        false, false, ui.focus_stage && ui.stage_row == 0i32, false, LF_SANS_12,
+        false, ui.busy_active, ui.focus_stage && ui.stage_row == 0i32, false, LF_SANS_12,
         HIT_CYCLE_FPS, 0i32, 0i32,
     )
     ui_draw_button(
         mut fb, mut ui,
         cx + 30i32 + b1w, c1y + 90i32, cw - 50i32 - b1w, 28i32,
-        mod_btn_lbl,
-        false, false, ui.focus_stage && ui.stage_row == 1i32, false, LF_SANS_12,
-        HIT_TAB, TAB_MODULES, 0i32,
+        "GRAPHICS SETTINGS",
+        false, ui.busy_active, ui.focus_stage && ui.stage_row == 1i32, false, LF_SANS_12,
+        HIT_TAB, TAB_GRAPHICS, 0i32,
     )
     let upd_lbl = if ui.update_state == 1i32 {
         "UP TO DATE (v${infamous_installer.VERSION}) - CHECK AGAIN"
@@ -1477,69 +1661,93 @@ fn render_tab_overview(
     } else if ui.update_state == 4i32 {
         "UPDATED TO v${ui.update_ver} - RESTART LAUNCHER"
     } else {
-        "CHECK FOR UPDATES (uwucammie.com)"
+        "CHECK FOR UPDATES"
     }
     ui_draw_button(
         mut fb, mut ui,
-        cx + 20i32, c1y + 126i32, cw - 40i32, 28i32,
+        cx + 20i32, c1y + 124i32, cw - 40i32, 28i32,
         upd_lbl,
-        ui.update_state == 2i32, false, ui.focus_stage && ui.stage_row == 2i32, false, LF_SANS_12,
+        ui.update_state == 2i32, ui.busy_active, ui.focus_stage && ui.stage_row == 2i32, false, LF_SANS_12,
         HIT_UPDATE, 0i32, 0i32,
     )
 
-    // Card 2: Runtime & Hardware Verification Plaque (y=376, h=238)
-    let c2y = 376i32
-    let c2h = 238i32
+    // Integrated live progress bar inside Card 1 during updates or launch
+    if ui.busy_active {
+        ui_draw_progress_bar(
+            mut fb,
+            cx + 20i32,
+            c1y + 178i32,
+            cw - 40i32,
+            16i32,
+            ui.busy_progress,
+            ui.busy_indeterminate,
+            ui.frame_tick,
+            ui.busy_title,
+            ui.busy_detail,
+        )
+    }
+
+    // Card 2: Current Configuration Summary
     lc_draw_conduit_panel(mut fb, cx, c2y, cw, c2h, IC_PANEL_GLASS, true)
-    lc_draw_conduit_crest(mut fb, cx + cw - 62i32, c2y + 12i32, 48i32, 110u32)
-    lfont_draw(mut fb, cx + 20i32, c2y + 14i32, LF_SERIF_14, "CONDUIT RUNTIME TELEMETRY", IC_GOLD_HI, 1i32, -1i32, true)
-    lc_fill_rect(mut fb, cx + 20i32, c2y + 36i32, cw - 86i32, 1i32, IC_CYAN_HAIR)
+    lc_draw_conduit_crest(mut fb, cx + cw - 58i32, c2y + 10i32, 44i32, 105u32)
+    lfont_draw(mut fb, cx + 20i32, c2y + 14i32, LF_SERIF_14, "CURRENT SETTINGS", IC_GOLD_HI, 1i32, -1i32, true)
+    lc_fill_rect(mut fb, cx + 20i32, c2y + 36i32, cw - 82i32, 1i32, IC_CYAN_HAIR)
 
     let res_s = row_name(rows, RK_RES_SCALE)
     let disp_s = row_name(rows, RK_FULLSCREEN)
     let vs_s = if row_val(rows, RK_PRESENT_VSYNC) == "1" { "VSync On" } else { "VSync Off" }
-    let sched_s = row_name(rows, RK_PERF_PROFILE)
-    let mode_s = if mod_cfg.exec_mode is .BloodOnly { "Pure Blood (Exp)" } else { "Hybrid + Native DLL" }
-    let pad_s = if ui.pad_count > 0u32 { "DualSense / Pad Ready" } else { "Auto (USB/BT + KBM)" }
-    let keys: [str; 7] = ["RUNTIME", "MODULES", "DISPLAY", "PACING", "SCHEDULER", "CONTROLLER", "ENGINE"]
-    let vals: [str; 7] = [
-        mode_s,
-        "$badge (Native DLL)",
+    let sh_on = row_val(rows, RK_SHADOWS) != "0"
+    let db_on = row_val(rows, RK_DEPTH_BLUR) != "0"
+    let mp_on = row_val(rows, RK_TEX_MIPS) != "0"
+    let vis_s = if sh_on && db_on && mp_on {
+        "High (Shadows, DoF, Mips)"
+    } else if !sh_on && !db_on && !mp_on {
+        "Performance (Effects Off)"
+    } else {
+        "Custom"
+    }
+    let aud_s = if row_val(rows, RK_AUDIO_MUTE) == "1" { "Muted" } else { "7.1 / Stereo" }
+    let lang_s = row_name(rows, RK_PS3_LANG)
+    let pad_s = if ui.pad_count > 0u32 { "DualSense Connected" } else { "Controller + KBM" }
+
+    let keys: [str; 6] = ["DISPLAY", "FRAME RATE", "VISUALS", "AUDIO", "LANGUAGE", "CONTROLLER"]
+    let vals: [str; 6] = [
         "$res_s | $disp_s",
         "$fps_tag | $vs_s",
-        sched_s,
+        vis_s,
+        aud_s,
+        lang_s,
         pad_s,
-        "v${infamous_installer.VERSION} (uwucammie.com)",
     ]
-    let vcols: [u32; 7] = [
+    let vcols: [u32; 6] = [
         IC_WHITE,
-        if mod_cfg.blood_count() == mod_cfg.modules.len() { IC_EMERALD } else { IC_AMBER },
-        IC_STEEL_HI,
         IC_CYAN_BRIGHT,
         IC_STEEL_HI,
+        IC_STEEL_HI,
+        IC_STEEL_HI,
         if ui.pad_count > 0u32 { IC_EMERALD } else { IC_STEEL_HI },
-        IC_GOLD_HI,
     ]
-    for ri in 0u64..7u64 {
-        let ry = c2y + 46i32 + ri.to_i32() * 21i32
+    let val_x = cx + 112i32
+    let val_max_w = cw - 130i32
+    for ri in 0u64..6u64 {
+        let ry = c2y + 46i32 + ri.to_i32() * 22i32
         lfont_draw(mut fb, cx + 20i32, ry, LF_MONO_12, keys[ri], IC_STEEL, 0i32, -1i32, false)
-        lfont_draw(mut fb, cx + 114i32, ry, LF_MONO_12, vals[ri], vcols[ri], 0i32, -1i32, false)
+        lfont_draw(mut fb, val_x, ry, LF_MONO_12, lc_fit_left(vals[ri], LF_MONO_12, val_max_w), vcols[ri], 0i32, -1i32, false)
     }
 
-    // Bottom quick buttons on Telemetry Plaque
     let by = c2y + c2h - 38i32
     ui_draw_button(
         mut fb, mut ui,
         cx + 20i32, by, b1w, 26i32,
-        "Save Config",
-        false, false, ui.focus_stage && ui.stage_row == 3i32, false, LF_SANS_12,
+        "Save Settings",
+        false, ui.busy_active, ui.focus_stage && ui.stage_row == 3i32, false, LF_SANS_12,
         HIT_SAVE, 0i32, 0i32,
     )
     ui_draw_button(
         mut fb, mut ui,
         cx + 30i32 + b1w, by, cw - 50i32 - b1w, 26i32,
-        "Restore Defaults",
-        false, false, ui.focus_stage && ui.stage_row == 4i32, false, LF_SANS_12,
+        "Reset Defaults",
+        false, ui.busy_active, ui.focus_stage && ui.stage_row == 4i32, false, LF_SANS_12,
         HIT_DEFAULTS, 0i32, 0i32,
     )
 }
@@ -1549,196 +1757,198 @@ fn render_tab_overview(
 fn render_tab_graphics(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut ui: InfamousUi,
+    lay: LauncherLayout,
     rows: [LauncherRow],
 ) {
     render_drawer_chrome(
         mut fb,
-        "GRAPHICS & PRESENTATION",
-        "Internal resolution, display mode, uncapped frame pacing, and full-quality passes",
+        lay,
+        "GRAPHICS & DISPLAY",
+        "Resolution, display mode, frame rate limit, and visual quality",
     )
 
-    let lx = LC_DRAWER_X + 28i32
-    let rw = LC_DRAWER_W - 56i32
-    let seg_l = 606i32
-    let seg_r = LC_DRAWER_X + LC_DRAWER_W - 28i32
+    let lx = lay.drawer_x + 26i32
+    let rw = lay.drawer_w - 52i32
+    let lbl_w = std.num.clamp((rw * 36i32) / 100i32, 200i32, 268i32)
+    let seg_l = lx + lbl_w
+    let seg_r = lx + rw
     let seg_w = seg_r - seg_l
-    let ry0 = LC_DRAWER_Y + 96i32
-    let stride = 64i32
-    let ph = 32i32
+    let ry0 = lay.drawer_y + 90i32
+    let avail_h = lay.drawer_h - 156i32
+    let stride = std.num.clamp(avail_h / 6i32, 50i32, 72i32)
+    let ph = std.num.clamp(stride - 26i32, 28i32, 34i32)
+    let py_off = (stride - 8i32 - ph) / 2i32
     let gap = 5i32
 
-    // Row 0: Resolution Scale (5 presets)
+    // Row 0: Resolution Scale (6 presets including 4K)
     let y0 = ry0
-    ui_draw_row_bg(mut fb, lx, y0, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 0i32, true)
-    lfont_draw(mut fb, lx, y0 + 5i32, LF_SANS_14B, "Resolution Scale", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y0 + 25i32, LF_SANS_12, "Active: ${row_name(rows, RK_RES_SCALE)} internal RSX", IC_STEEL, 0i32, -1i32, false)
-    let res_lbls: [str; 5] = ["360p", "540p", "720p", "1080p", "1440p"]
-    let pw5 = (seg_w - gap * 4i32) / 5i32
+    ui_draw_row_bg(mut fb, lx, y0, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 0i32, true)
+    lfont_draw(mut fb, lx, y0 + 4i32, LF_SANS_14B, "Resolution Scale", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y0 + 23i32, LF_SANS_12, lc_fit_left("Active: ${row_name(rows, RK_RES_SCALE)}", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    let res_lbls: [str; 6] = ["360p", "540p", "720p", "1080p", "1440p", "4K"]
+    let pw6 = (seg_w - gap * 5i32) / 6i32
     let cur_res = rows[RK_RES_SCALE.to_u64()].cur_idx.to_i32()
-    for i in 0i32..5i32 {
-        let px = seg_l + i * (pw5 + gap)
-        let w_i = if i == 4i32 { seg_r - px } else { pw5 }
-        ui_draw_pill(mut fb, mut ui, px, y0 + 7i32, w_i, ph, res_lbls[i.to_u64()], cur_res == i, HIT_SET_KEY_IDX, RK_RES_SCALE, i)
+    for i in 0i32..6i32 {
+        let px = seg_l + i * (pw6 + gap)
+        let w_i = if i == 5i32 { seg_r - px } else { pw6 }
+        ui_draw_pill(mut fb, mut ui, px, y0 + py_off, w_i, ph, res_lbls[i.to_u64()], cur_res == i, HIT_SET_KEY_IDX, RK_RES_SCALE, i)
     }
 
     // Row 1: Display Mode
     let y1 = ry0 + stride
-    ui_draw_row_bg(mut fb, lx, y1, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 1i32, true)
-    lfont_draw(mut fb, lx, y1 + 5i32, LF_SANS_14B, "Display Mode", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y1 + 25i32, LF_SANS_12, "Windowed or fullscreen (F11 toggles)", IC_STEEL, 0i32, -1i32, false)
+    ui_draw_row_bg(mut fb, lx, y1, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 1i32, true)
+    lfont_draw(mut fb, lx, y1 + 4i32, LF_SANS_14B, "Display Mode", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y1 + 23i32, LF_SANS_12, lc_fit_left("Windowed or fullscreen (F11 toggles)", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let is_fs = row_val(rows, RK_FULLSCREEN) == "1"
     let pw2 = (seg_w - gap) / 2i32
-    ui_draw_pill(mut fb, mut ui, seg_l, y1 + 7i32, pw2, ph, "Windowed", !is_fs, HIT_SET_KEY_IDX, RK_FULLSCREEN, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y1 + 7i32, seg_r - (seg_l + pw2 + gap), ph, "Fullscreen (F11)", is_fs, HIT_SET_KEY_IDX, RK_FULLSCREEN, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y1 + py_off, pw2, ph, "Windowed", !is_fs, HIT_SET_KEY_IDX, RK_FULLSCREEN, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y1 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Fullscreen (F11)", is_fs, HIT_SET_KEY_IDX, RK_FULLSCREEN, 1i32)
 
     // Row 2: Frame Rate Limit & VSync
     let y2 = ry0 + stride * 2i32
-    ui_draw_row_bg(mut fb, lx, y2, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 2i32, true)
-    lfont_draw(mut fb, lx, y2 + 5i32, LF_SANS_14B, "Frame Rate & VSync", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y2 + 25i32, LF_SANS_12, "Uncapped or capped FPS + vertical sync", IC_STEEL, 0i32, -1i32, false)
+    ui_draw_row_bg(mut fb, lx, y2, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 2i32, true)
+    lfont_draw(mut fb, lx, y2 + 4i32, LF_SANS_14B, "Frame Rate & VSync", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y2 + 23i32, LF_SANS_12, lc_fit_left("Uncapped or capped FPS + vertical sync", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let fps_lbls: [str; 5] = ["Uncap", "60", "120", "144", "240"]
     let fps_ridxs: [i32; 5] = [0i32, 5i32, 4i32, 3i32, 1i32]
     let cur_fps = current_fps_cap(rows)
     let fps_vals: [u32; 5] = [0u32, 60u32, 120u32, 144u32, 240u32]
-    let vs_w = 94i32
+    let vs_w = std.num.clamp((seg_w * 24i32) / 100i32, 76i32, 108i32)
     let fps_area = seg_w - vs_w - gap * 5i32
     let fpw = fps_area / 5i32
     let fx = seg_l
     for i in 0i32..5i32 {
-        let w_i = if i == 0i32 { fpw + 12i32 } else { fpw - 3i32 }
-        ui_draw_pill(mut fb, mut ui, fx, y2 + 7i32, w_i, ph, fps_lbls[i.to_u64()], cur_fps == fps_vals[i.to_u64()], HIT_SET_KEY_IDX, RK_UI_FPS_CAP, fps_ridxs[i.to_u64()])
+        let w_i = if i == 0i32 { fpw + 10i32 } else { fpw - 2i32 }
+        ui_draw_pill(mut fb, mut ui, fx, y2 + py_off, w_i, ph, fps_lbls[i.to_u64()], cur_fps == fps_vals[i.to_u64()], HIT_SET_KEY_IDX, RK_UI_FPS_CAP, fps_ridxs[i.to_u64()])
         fx = fx + w_i + gap
     }
     let is_vs = row_val(rows, RK_PRESENT_VSYNC) == "1"
-    ui_draw_pill(mut fb, mut ui, fx, y2 + 7i32, seg_r - fx, ph, if is_vs { "VSync: On" } else { "VSync: Off" }, is_vs, HIT_TOGGLE_KEY, RK_PRESENT_VSYNC, 0i32)
+    ui_draw_pill(mut fb, mut ui, fx, y2 + py_off, seg_r - fx, ph, if is_vs { "VSync: On" } else { "VSync: Off" }, is_vs, HIT_TOGGLE_KEY, RK_PRESENT_VSYNC, 0i32)
 
     // Row 3: Shadows, Depth Blur & Mipmaps
     let y3 = ry0 + stride * 3i32
-    ui_draw_row_bg(mut fb, lx, y3, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 3i32, true)
-    lfont_draw(mut fb, lx, y3 + 5i32, LF_SANS_14B, "Visual Quality Passes", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y3 + 25i32, LF_SANS_12, "Dynamic shadows, PS3 DoF blur & mipmaps", IC_STEEL, 0i32, -1i32, false)
+    ui_draw_row_bg(mut fb, lx, y3, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 3i32, true)
+    lfont_draw(mut fb, lx, y3 + 4i32, LF_SANS_14B, "Visual Quality", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y3 + 23i32, LF_SANS_12, lc_fit_left("Dynamic shadows, depth of field & mipmaps", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let sh_on = row_val(rows, RK_SHADOWS) != "0"
     let db_on = row_val(rows, RK_DEPTH_BLUR) != "0"
     let mp_on = row_val(rows, RK_TEX_MIPS) != "0"
     let pw3 = (seg_w - gap * 2i32) / 3i32
-    ui_draw_pill(mut fb, mut ui, seg_l, y3 + 7i32, pw3, ph, if sh_on { "Shadows: On" } else { "Shadows: Off" }, sh_on, HIT_TOGGLE_KEY, RK_SHADOWS, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y3 + 7i32, pw3, ph, if db_on { "Depth Blur: On" } else { "Depth Blur: Off" }, db_on, HIT_TOGGLE_KEY, RK_DEPTH_BLUR, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y3 + py_off, pw3, ph, if sh_on { "Shadows: On" } else { "Shadows: Off" }, sh_on, HIT_TOGGLE_KEY, RK_SHADOWS, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y3 + py_off, pw3, ph, if db_on { "DoF: On" } else { "DoF: Off" }, db_on, HIT_TOGGLE_KEY, RK_DEPTH_BLUR, 0i32)
     let x3 = seg_l + (pw3 + gap) * 2i32
-    ui_draw_pill(mut fb, mut ui, x3, y3 + 7i32, seg_r - x3, ph, if mp_on { "Mipmaps: On" } else { "Mipmaps: Off" }, mp_on, HIT_TOGGLE_KEY, RK_TEX_MIPS, 0i32)
+    ui_draw_pill(mut fb, mut ui, x3, y3 + py_off, seg_r - x3, ph, if mp_on { "Mipmaps: On" } else { "Mipmaps: Off" }, mp_on, HIT_TOGGLE_KEY, RK_TEX_MIPS, 0i32)
 
     // Row 4: Texture Filtering (Anisotropic)
     let y4 = ry0 + stride * 4i32
-    ui_draw_row_bg(mut fb, lx, y4, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 4i32, true)
-    lfont_draw(mut fb, lx, y4 + 5i32, LF_SANS_14B, "Texture Filtering", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y4 + 25i32, LF_SANS_12, "Hardware anisotropic surface filtering", IC_STEEL, 0i32, -1i32, false)
+    ui_draw_row_bg(mut fb, lx, y4, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 4i32, true)
+    lfont_draw(mut fb, lx, y4 + 4i32, LF_SANS_14B, "Texture Filtering", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y4 + 23i32, LF_SANS_12, lc_fit_left("Hardware anisotropic surface filtering", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let af_lbls: [str; 5] = ["Default", "Bilinear", "4x AF", "8x AF", "16x AF"]
+    let pw5 = (seg_w - gap * 4i32) / 5i32
     let cur_af = rows[RK_TEX_ANISO.to_u64()].cur_idx.to_i32()
     for i in 0i32..5i32 {
         let px = seg_l + i * (pw5 + gap)
         let w_i = if i == 4i32 { seg_r - px } else { pw5 }
-        ui_draw_pill(mut fb, mut ui, px, y4 + 7i32, w_i, ph, af_lbls[i.to_u64()], cur_af == i, HIT_SET_KEY_IDX, RK_TEX_ANISO, i)
+        ui_draw_pill(mut fb, mut ui, px, y4 + py_off, w_i, ph, af_lbls[i.to_u64()], cur_af == i, HIT_SET_KEY_IDX, RK_TEX_ANISO, i)
     }
 
-    // Row 5: FPS HUD & MangoHud
+    // Row 5: FPS Counter & MangoHud
     let y5 = ry0 + stride * 5i32
-    ui_draw_row_bg(mut fb, lx, y5, rw, stride - 10i32, ui.focus_stage && ui.stage_row == 5i32, false)
-    lfont_draw(mut fb, lx, y5 + 5i32, LF_SANS_14B, "FPS & Telemetry HUD", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y5 + 25i32, LF_SANS_12, "Live FPS + Blood HUD (F1) & MangoHud", IC_STEEL, 0i32, -1i32, false)
+    ui_draw_row_bg(mut fb, lx, y5, rw, stride - 8i32, ui.focus_stage && ui.stage_row == 5i32, false)
+    lfont_draw(mut fb, lx, y5 + 4i32, LF_SANS_14B, "FPS Counter", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y5 + 23i32, LF_SANS_12, lc_fit_left("In-game FPS overlay (F1) & MangoHud", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let cur_hud = rows[RK_SHOW_FPS.to_u64()].cur_idx.to_i32()
     let mh_on = row_val(rows, RK_MANGOHUD) == "1"
     let pw4 = (seg_w - gap * 3i32) / 4i32
-    ui_draw_pill(mut fb, mut ui, seg_l, y5 + 7i32, pw4, ph, "Compact FPS", cur_hud == 0i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw4 + gap, y5 + 7i32, pw4, ph, "Full Telem", cur_hud == 1i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 1i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + (pw4 + gap) * 2i32, y5 + 7i32, pw4, ph, "HUD Off", cur_hud == 2i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 2i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y5 + py_off, pw4, ph, "Compact FPS", cur_hud == 0i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw4 + gap, y5 + py_off, pw4, ph, "Detailed", cur_hud == 1i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + (pw4 + gap) * 2i32, y5 + py_off, pw4, ph, "Off", cur_hud == 2i32, HIT_SET_KEY_IDX, RK_SHOW_FPS, 2i32)
     let x4 = seg_l + (pw4 + gap) * 3i32
-    ui_draw_pill(mut fb, mut ui, x4, y5 + 7i32, seg_r - x4, ph, if mh_on { "Mango: On" } else { "Mango: Off" }, mh_on, HIT_TOGGLE_KEY, RK_MANGOHUD, 0i32)
+    ui_draw_pill(mut fb, mut ui, x4, y5 + py_off, seg_r - x4, ph, if mh_on { "Mango: On" } else { "Mango: Off" }, mh_on, HIT_TOGGLE_KEY, RK_MANGOHUD, 0i32)
 
-    render_drawer_footer_plaque(mut fb, "Saved automatically to settings.ini   |   100% Full High-Quality Graphics")
+    render_drawer_footer_plaque(mut fb, lay, ui, "Changes are saved automatically")
 }
 
-// ---- Tab 2: PERFORMANCE & CROSS-VENDOR ENGINE ----
+// ---- Tab 2: PERFORMANCE ----
 
 fn render_tab_perf(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut ui: InfamousUi,
+    lay: LauncherLayout,
     rows: [LauncherRow],
 ) {
     render_drawer_chrome(
         mut fb,
-        "PERFORMANCE & ENGINE",
-        "Cross-vendor AMD, NVIDIA & Intel SPURS scheduling, RSX caches, and SPU timing",
+        lay,
+        "PERFORMANCE",
+        "CPU scheduling, frame pacing, and rendering optimizations",
     )
 
-    let lx = LC_DRAWER_X + 28i32
-    let rw = LC_DRAWER_W - 56i32
-    let seg_l = 606i32
-    let seg_r = LC_DRAWER_X + LC_DRAWER_W - 28i32
+    let lx = lay.drawer_x + 26i32
+    let rw = lay.drawer_w - 52i32
+    let lbl_w = std.num.clamp((rw * 40i32) / 100i32, 220i32, 290i32)
+    let seg_l = lx + lbl_w
+    let seg_r = lx + rw
     let seg_w = seg_r - seg_l
-    let ry0 = LC_DRAWER_Y + 96i32
-    let stride = 64i32
-    let ph = 32i32
-    let gap = 5i32
+    let ry0 = lay.drawer_y + 92i32
+    let avail_h = lay.drawer_h - 160i32
+    let stride = std.num.clamp(avail_h / 5i32, 56i32, 82i32)
+    let ph = std.num.clamp(stride - 28i32, 28i32, 34i32)
+    let py_off = (stride - 8i32 - ph) / 2i32
+    let gap = 6i32
     let pw2 = (seg_w - gap) / 2i32
     let pw3 = (seg_w - gap * 2i32) / 3i32
 
-    // Row 0: Runtime Mode
+    // Row 0: CPU Profile
     let y0 = ry0
-    ui_draw_row_bg(mut fb, lx, y0, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 0i32, true)
-    lfont_draw(mut fb, lx, y0 + 5i32, LF_SANS_14B, "Runtime Mode", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y0 + 25i32, LF_SANS_12, "Hybrid native DLL or standalone mode", IC_STEEL, 0i32, -1i32, false)
-    let is_bo = row_val(rows, RK_EXEC_MODE) == "blood_only"
-    ui_draw_pill(mut fb, mut ui, seg_l, y0 + 7i32, pw2, ph, "Hybrid (Playable)", !is_bo, HIT_SET_KEY_IDX, RK_EXEC_MODE, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y0 + 7i32, seg_r - (seg_l + pw2 + gap), ph, "Pure Blood (Exp)", is_bo, HIT_SET_KEY_IDX, RK_EXEC_MODE, 1i32)
-
-    // Row 1: CPU Scheduler Profile
-    let y1 = ry0 + stride
-    ui_draw_row_bg(mut fb, lx, y1, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 1i32, true)
-    lfont_draw(mut fb, lx, y1 + 5i32, LF_SANS_14B, "CPU Scheduler Profile", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y1 + 25i32, LF_SANS_12, "Portable SPURS thread affinity (AMD / Intel)", IC_STEEL, 0i32, -1i32, false)
+    ui_draw_row_bg(mut fb, lx, y0, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 0i32, true)
+    lfont_draw(mut fb, lx, y0 + 6i32, LF_SANS_14B, "CPU Profile", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y0 + 26i32, LF_SANS_12, lc_fit_left("Balances CPU usage and frame pacing", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let cur_pp = rows[RK_PERF_PROFILE.to_u64()].cur_idx.to_i32()
-    ui_draw_pill(mut fb, mut ui, seg_l, y1 + 7i32, pw3, ph, "Auto (Portable)", cur_pp == 0i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y1 + 7i32, pw3, ph, "Max Perf", cur_pp == 1i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 1i32)
-    let x1_3 = seg_l + (pw3 + gap) * 2i32
-    ui_draw_pill(mut fb, mut ui, x1_3, y1 + 7i32, seg_r - x1_3, ph, "Low-Core", cur_pp == 2i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 2i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y0 + py_off, pw3, ph, "Auto", cur_pp == 0i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y0 + py_off, pw3, ph, "Max Perf", cur_pp == 1i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 1i32)
+    let x0_3 = seg_l + (pw3 + gap) * 2i32
+    ui_draw_pill(mut fb, mut ui, x0_3, y0 + py_off, seg_r - x0_3, ph, "Low-Core", cur_pp == 2i32, HIT_SET_KEY_IDX, RK_PERF_PROFILE, 2i32)
 
-    // Row 2: RSX Page Write-Watch
-    let y2 = ry0 + stride * 2i32
-    ui_draw_row_bg(mut fb, lx, y2, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 2i32, true)
-    lfont_draw(mut fb, lx, y2 + 5i32, LF_SANS_14B, "RSX Page Write-Watch", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y2 + 25i32, LF_SANS_12, "Zero-overhead static shader & buffer tracking", IC_STEEL, 0i32, -1i32, false)
+    // Row 1: Shader & Buffer Cache
+    let y1 = ry0 + stride
+    ui_draw_row_bg(mut fb, lx, y1, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 1i32, true)
+    lfont_draw(mut fb, lx, y1 + 6i32, LF_SANS_14B, "Shader & Buffer Cache", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y1 + 26i32, LF_SANS_12, lc_fit_left("Fast-path tracking for static shaders & geometry", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let rw_on = row_val(rows, RK_RSX_RWATCH) != "0"
-    ui_draw_pill(mut fb, mut ui, seg_l, y2 + 7i32, pw2, ph, "On (Fastest)", rw_on, HIT_SET_KEY_IDX, RK_RSX_RWATCH, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y2 + 7i32, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !rw_on, HIT_SET_KEY_IDX, RK_RSX_RWATCH, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y1 + py_off, pw2, ph, "On (Recommended)", rw_on, HIT_SET_KEY_IDX, RK_RSX_RWATCH, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y1 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !rw_on, HIT_SET_KEY_IDX, RK_RSX_RWATCH, 1i32)
 
-    // Row 3: TEX Static Write-Watch
-    let y3 = ry0 + stride * 3i32
-    ui_draw_row_bg(mut fb, lx, y3, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 3i32, true)
-    lfont_draw(mut fb, lx, y3 + 5i32, LF_SANS_14B, "TEX Static Write-Watch", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y3 + 25i32, LF_SANS_12, "Zero-checksum static DXT texture fast-path", IC_STEEL, 0i32, -1i32, false)
+    // Row 2: Texture Fast-Path
+    let y2 = ry0 + stride * 2i32
+    ui_draw_row_bg(mut fb, lx, y2, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 2i32, true)
+    lfont_draw(mut fb, lx, y2 + 6i32, LF_SANS_14B, "Texture Fast-Path", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y2 + 26i32, LF_SANS_12, lc_fit_left("Avoids redundant texture hashing for higher FPS", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let trw_on = row_val(rows, RK_TEX_RWATCH) != "0"
-    ui_draw_pill(mut fb, mut ui, seg_l, y3 + 7i32, pw2, ph, "On (Static DXT)", trw_on, HIT_SET_KEY_IDX, RK_TEX_RWATCH, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y3 + 7i32, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !trw_on, HIT_SET_KEY_IDX, RK_TEX_RWATCH, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y2 + py_off, pw2, ph, "On (Recommended)", trw_on, HIT_SET_KEY_IDX, RK_TEX_RWATCH, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y2 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !trw_on, HIT_SET_KEY_IDX, RK_TEX_RWATCH, 1i32)
 
-    // Row 4: RSX Static Index Cache
-    let y4 = ry0 + stride * 4i32
-    ui_draw_row_bg(mut fb, lx, y4, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 4i32, true)
-    lfont_draw(mut fb, lx, y4 + 5i32, LF_SANS_14B, "RSX Static Index Cache", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y4 + 25i32, LF_SANS_12, "2-bank GPU static index buffer cache", IC_STEEL, 0i32, -1i32, false)
+    // Row 3: GPU Index Cache
+    let y3 = ry0 + stride * 3i32
+    ui_draw_row_bg(mut fb, lx, y3, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 3i32, true)
+    lfont_draw(mut fb, lx, y3 + 6i32, LF_SANS_14B, "GPU Index Cache", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y3 + 26i32, LF_SANS_12, lc_fit_left("Caches static geometry indices on the GPU", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let ic_on = row_val(rows, RK_RSX_ICACHE) != "0"
-    ui_draw_pill(mut fb, mut ui, seg_l, y4 + 7i32, pw2, ph, "On (2-Bank GPU)", ic_on, HIT_SET_KEY_IDX, RK_RSX_ICACHE, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y4 + 7i32, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !ic_on, HIT_SET_KEY_IDX, RK_RSX_ICACHE, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y3 + py_off, pw2, ph, "On (Recommended)", ic_on, HIT_SET_KEY_IDX, RK_RSX_ICACHE, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y3 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Off (Compat)", !ic_on, HIT_SET_KEY_IDX, RK_RSX_ICACHE, 1i32)
 
-    // Row 5: SPU TSC Clock & Telemetry Logs
-    let y5 = ry0 + stride * 5i32
-    ui_draw_row_bg(mut fb, lx, y5, rw, stride - 10i32, ui.focus_stage && ui.stage_row == 5i32, false)
-    lfont_draw(mut fb, lx, y5 + 5i32, LF_SANS_14B, "SPU Clock & Diagnostics", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y5 + 25i32, LF_SANS_12, "Invariant RDTSC clock & PS3_TELEM logs", IC_STEEL, 0i32, -1i32, false)
+    // Row 4: Timer & Diagnostics
+    let y4 = ry0 + stride * 4i32
+    ui_draw_row_bg(mut fb, lx, y4, rw, stride - 8i32, ui.focus_stage && ui.stage_row == 4i32, false)
+    lfont_draw(mut fb, lx, y4 + 6i32, LF_SANS_14B, "Timer & Diagnostics", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y4 + 26i32, LF_SANS_12, lc_fit_left("High-precision timer & optional frame logs", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let tsc_on = row_val(rows, RK_SPU_TSC_CLOCK) != "0"
     let tel_on = row_val(rows, RK_PS3_TELEM) == "1"
-    ui_draw_pill(mut fb, mut ui, seg_l, y5 + 7i32, pw2, ph, if tsc_on { "TSC Clock: On" } else { "TSC Clock: QPC" }, tsc_on, HIT_TOGGLE_KEY, RK_SPU_TSC_CLOCK, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y5 + 7i32, seg_r - (seg_l + pw2 + gap), ph, if tel_on { "PS3_TELEM: On" } else { "PS3_TELEM: Off" }, tel_on, HIT_TOGGLE_KEY, RK_PS3_TELEM, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y4 + py_off, pw2, ph, if tsc_on { "Fast Timer: On" } else { "Fast Timer: Off" }, tsc_on, HIT_TOGGLE_KEY, RK_SPU_TSC_CLOCK, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y4 + py_off, seg_r - (seg_l + pw2 + gap), ph, if tel_on { "Perf Logs: On" } else { "Perf Logs: Off" }, tel_on, HIT_TOGGLE_KEY, RK_PS3_TELEM, 0i32)
 
-    render_drawer_footer_plaque(mut fb, "Wave 31 Cross-Vendor Engine  |  SPURS pcore=6,10 hot=2,6,10  |  0 Stutters")
+    render_drawer_footer_plaque(mut fb, lay, ui, "All optimizations are enabled by default for best performance")
 }
 
 // ---- Tab 3: AUDIO & INPUT (DualSense + KBM Controls) ----
@@ -1746,22 +1956,27 @@ fn render_tab_perf(
 fn render_tab_audio(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut ui: InfamousUi,
+    lay: LauncherLayout,
     rows: [LauncherRow],
 ) {
     render_drawer_chrome(
         mut fb,
+        lay,
         "AUDIO & INPUT",
-        "Native PS3 audio output, DualSense Bluetooth/USB support, prompts & language",
+        "Audio output, controller prompts, mouse sensitivity, and language",
     )
 
-    let lx = LC_DRAWER_X + 28i32
-    let rw = LC_DRAWER_W - 56i32
-    let seg_l = 606i32
-    let seg_r = LC_DRAWER_X + LC_DRAWER_W - 28i32
+    let lx = lay.drawer_x + 26i32
+    let rw = lay.drawer_w - 52i32
+    let lbl_w = std.num.clamp((rw * 38i32) / 100i32, 200i32, 270i32)
+    let seg_l = lx + lbl_w
+    let seg_r = lx + rw
     let seg_w = seg_r - seg_l
-    let ry0 = LC_DRAWER_Y + 92i32
-    let stride = 54i32
-    let ph = 30i32
+    let ry0 = lay.drawer_y + 88i32
+    let compact = lay.drawer_h < 540i32
+    let stride = if compact { 46i32 } else { 52i32 }
+    let ph = if compact { 26i32 } else { 30i32 }
+    let py_off = (stride - 6i32 - ph) / 2i32
     let gap = 5i32
     let pw2 = (seg_w - gap) / 2i32
     let pw3 = (seg_w - gap * 2i32) / 3i32
@@ -1770,69 +1985,70 @@ fn render_tab_audio(
     // Row 0: Audio Output
     let y0 = ry0
     ui_draw_row_bg(mut fb, lx, y0, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 0i32, true)
-    lfont_draw(mut fb, lx, y0 + 3i32, LF_SANS_14B, "Audio Output", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y0 + 22i32, LF_SANS_12, "Full 7.1 / Stereo mixer or silent muted output", IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y0 + 2i32, LF_SANS_14B, "Audio Output", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y0 + 20i32, LF_SANS_12, lc_fit_left("7.1 / Stereo mixer or muted output", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let is_mute = row_val(rows, RK_AUDIO_MUTE) == "1"
-    ui_draw_pill(mut fb, mut ui, seg_l, y0 + 6i32, pw2, ph, "On (7.1 / Stereo)", !is_mute, HIT_SET_KEY_IDX, RK_AUDIO_MUTE, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y0 + 6i32, seg_r - (seg_l + pw2 + gap), ph, "Muted", is_mute, HIT_SET_KEY_IDX, RK_AUDIO_MUTE, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y0 + py_off, pw2, ph, "On (7.1 / Stereo)", !is_mute, HIT_SET_KEY_IDX, RK_AUDIO_MUTE, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw2 + gap, y0 + py_off, seg_r - (seg_l + pw2 + gap), ph, "Muted", is_mute, HIT_SET_KEY_IDX, RK_AUDIO_MUTE, 1i32)
 
     // Row 1: Button Prompts
     let y1 = ry0 + stride
     ui_draw_row_bg(mut fb, lx, y1, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 1i32, true)
-    lfont_draw(mut fb, lx, y1 + 3i32, LF_SANS_14B, "Button Prompts", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y1 + 22i32, LF_SANS_12, "HUD icons follow PlayStation pad or KBM", IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y1 + 2i32, LF_SANS_14B, "Button Prompts", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y1 + 20i32, LF_SANS_12, lc_fit_left("HUD icons follow controller or KBM", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let cur_gl = rows[RK_KBM_GLYPHS.to_u64()].cur_idx.to_i32()
-    ui_draw_pill(mut fb, mut ui, seg_l, y1 + 6i32, pw3, ph, "Automatic", cur_gl == 0i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 0i32)
-    ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y1 + 6i32, pw3, ph, "PlayStation", cur_gl == 1i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_l, y1 + py_off, pw3, ph, "Automatic", cur_gl == 0i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 0i32)
+    ui_draw_pill(mut fb, mut ui, seg_l + pw3 + gap, y1 + py_off, pw3, ph, "PlayStation", cur_gl == 1i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 1i32)
     let x1_3 = seg_l + (pw3 + gap) * 2i32
-    ui_draw_pill(mut fb, mut ui, x1_3, y1 + 6i32, seg_r - x1_3, ph, "KBM", cur_gl == 2i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 2i32)
+    ui_draw_pill(mut fb, mut ui, x1_3, y1 + py_off, seg_r - x1_3, ph, "KBM", cur_gl == 2i32, HIT_SET_KEY_IDX, RK_KBM_GLYPHS, 2i32)
 
     // Row 2: Mouse Speed
     let y2 = ry0 + stride * 2i32
     ui_draw_row_bg(mut fb, lx, y2, rw, stride - 4i32, ui.focus_stage && ui.stage_row == 2i32, true)
-    lfont_draw(mut fb, lx, y2 + 3i32, LF_SANS_14B, "Mouse Camera Speed", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y2 + 22i32, LF_SANS_12, "Direct raw-input look sensitivity (KBM)", IC_STEEL, 0i32, -1i32, false)
+    lfont_draw(mut fb, lx, y2 + 2i32, LF_SANS_14B, "Mouse Camera Speed", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y2 + 20i32, LF_SANS_12, lc_fit_left("Direct raw-input look sensitivity", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
     let ms_lbls: [str; 5] = ["1 Slow", "2", "3 Def", "4", "5 Fast"]
     let cur_ms = rows[RK_PAD_MOUSE_SPEED.to_u64()].cur_idx.to_i32()
     for i in 0i32..5i32 {
         let px = seg_l + i * (pw5 + gap)
         let w_i = if i == 4i32 { seg_r - px } else { pw5 }
-        ui_draw_pill(mut fb, mut ui, px, y2 + 6i32, w_i, ph, ms_lbls[i.to_u64()], cur_ms == i, HIT_SET_KEY_IDX, RK_PAD_MOUSE_SPEED, i)
+        ui_draw_pill(mut fb, mut ui, px, y2 + py_off, w_i, ph, ms_lbls[i.to_u64()], cur_ms == i, HIT_SET_KEY_IDX, RK_PAD_MOUSE_SPEED, i)
     }
 
     // Row 3: Game Language
     let y3 = ry0 + stride * 3i32
     ui_draw_row_bg(mut fb, lx, y3, rw, stride - 6i32, ui.focus_stage && ui.stage_row == 3i32, false)
-    lfont_draw(mut fb, lx, y3 + 3i32, LF_SANS_14B, "Game Language", IC_WHITE, 0i32, -1i32, true)
-    lfont_draw(mut fb, lx, y3 + 22i32, LF_SANS_12, "Dialogue, subtitles & HUD (BCES00220)", IC_STEEL, 0i32, -1i32, false)
-    let nav_w = 46i32
-    ui_draw_pill(mut fb, mut ui, seg_l, y3 + 6i32, nav_w, ph, "<", false, HIT_STEP_KEY, RK_PS3_LANG, -1i32)
+    lfont_draw(mut fb, lx, y3 + 2i32, LF_SANS_14B, "Game Language", IC_WHITE, 0i32, -1i32, true)
+    lfont_draw(mut fb, lx, y3 + 20i32, LF_SANS_12, lc_fit_left("Dialogue, subtitles & HUD", LF_SANS_12, lbl_w - 10i32), IC_STEEL, 0i32, -1i32, false)
+    let nav_w = 42i32
+    ui_draw_pill(mut fb, mut ui, seg_l, y3 + py_off, nav_w, ph, "<", false, HIT_STEP_KEY, RK_PS3_LANG, -1i32)
     let mid_x = seg_l + nav_w + gap
     let mid_w = seg_w - (nav_w + gap) * 2i32
-    ui_draw_pill(mut fb, mut ui, mid_x, y3 + 6i32, mid_w, ph, row_name(rows, RK_PS3_LANG), true, HIT_STEP_KEY, RK_PS3_LANG, 1i32)
-    ui_draw_pill(mut fb, mut ui, seg_r - nav_w, y3 + 6i32, nav_w, ph, ">", false, HIT_STEP_KEY, RK_PS3_LANG, 1i32)
+    ui_draw_pill(mut fb, mut ui, mid_x, y3 + py_off, mid_w, ph, row_name(rows, RK_PS3_LANG), true, HIT_STEP_KEY, RK_PS3_LANG, 1i32)
+    ui_draw_pill(mut fb, mut ui, seg_r - nav_w, y3 + py_off, nav_w, ph, ">", false, HIT_STEP_KEY, RK_PS3_LANG, 1i32)
 
     // Tapered Conduit divider + DualSense & KBM Control Map
-    let dy_div = LC_DRAWER_Y + 314i32
+    let dy_div = y3 + stride + 4i32
     lc_conduit_rule_h(mut fb, lx, seg_r, dy_div, true)
-    lfont_draw(mut fb, lx, dy_div + 12i32, LF_SERIF_14, "DUALSENSE & KEYBOARD CONTROLS", IC_CYAN_BRIGHT, 1i32, -1i32, true)
-    let pad_lbl = if ui.pad_count > 0u32 { "DualSense Connected (${ui.pad_count})" } else { "DualSense USB/BT + XInput Auto" }
-    lfont_draw(mut fb, seg_r, dy_div + 13i32, LF_MONO_12, pad_lbl, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_STEEL }, 0i32, 1i32, false)
+    lfont_draw(mut fb, lx, dy_div + 10i32, LF_SERIF_14, "CONTROLLER & KEYBOARD CONTROLS", IC_CYAN_BRIGHT, 1i32, -1i32, true)
+    let pad_lbl = if ui.pad_count > 0u32 { "DualSense Connected (${ui.pad_count})" } else { "DualSense / XInput Auto" }
+    lfont_draw(mut fb, seg_r, dy_div + 11i32, LF_MONO_12, pad_lbl, if ui.pad_count > 0u32 { IC_EMERALD } else { IC_STEEL }, 0i32, 1i32, false)
 
     let bx = lx
-    let by = dy_div + 36i32
+    let by = dy_div + 34i32
     let bw = rw
-    let bh = 202i32
+    let bottom_pad = if ui.busy_active { 72i32 } else { 18i32 }
+    let bh = std.num.max(132i32, (lay.drawer_y + lay.drawer_h - bottom_pad) - by)
     lc_fill_rect(mut fb, bx, by, bw, bh, IC_SUBPANEL)
     lc_stroke_rect(mut fb, bx, by, bw, bh, IC_CYAN_BORDER)
 
     let l_act: [str; 6] = [
         "Move / Climb",
         "Camera Look",
-        "Lightning Bolt / Fire",
+        "Lightning Bolt",
         "Aim / Zoom",
         "Jump / Parkour",
-        "Melee / Drain Bio",
+        "Melee / Bio Drain",
     ]
     let l_key: [str; 6] = [
         "L-Stick  | WASD",
@@ -1847,7 +2063,7 @@ fn render_tab_audio(
         "Radar Pulse / Drain",
         "World Map",
         "Pause / Settings",
-        "FPS HUD Toggle",
+        "FPS Counter",
         "Trainer / Fullscreen",
     ]
     let r_key: [str; 6] = [
@@ -1855,92 +2071,30 @@ fn render_tab_audio(
         "L3 / Tri | V / E",
         "Touchpad | Tab",
         "Options  | Esc",
-        "F1       | Live",
-        "F10 / F11 | Tools",
+        "F1       | Toggle",
+        "F10 / F11",
     ]
 
     let col_mid = bx + bw / 2i32
     lc_fill_rect(mut fb, col_mid, by + 10i32, 1i32, bh - 20i32, 0x3038C6FFu32)
+    let row_step = std.num.max(20i32, (bh - 16i32) / 6i32)
+    let text_y_off = std.num.max(3i32, (row_step - 14i32) / 2i32)
     for ri in 0u64..6u64 {
-        let ry = by + 13i32 + ri.to_i32() * 31i32
+        let ry = by + 8i32 + ri.to_i32() * row_step + text_y_off
         lfont_draw(mut fb, bx + 14i32, ry, LF_SANS_12, l_act[ri], IC_STEEL_HI, 0i32, -1i32, false)
         lfont_draw(mut fb, col_mid - 12i32, ry, LF_MONO_12, l_key[ri], IC_WHITE, 0i32, 1i32, false)
         lfont_draw(mut fb, col_mid + 14i32, ry, LF_SANS_12, r_act[ri], IC_STEEL_HI, 0i32, -1i32, false)
         lfont_draw(mut fb, bx + bw - 14i32, ry, LF_MONO_12, r_key[ri], IC_WHITE, 0i32, 1i32, false)
         if ri < 5u64 {
-            lc_fill_rect(mut fb, bx + 12i32, ry + 22i32, bw / 2i32 - 24i32, 1i32, 0x1E38C6FFu32)
-            lc_fill_rect(mut fb, col_mid + 12i32, ry + 22i32, bw / 2i32 - 24i32, 1i32, 0x1E38C6FFu32)
-        }
-    }
-}
-
-// ---- Tab 4: BLOOD MODULES (All 18 Native Subsystems in a Clean 2x9 Grid!) ----
-
-fn render_tab_modules(
-    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
-    mut ui: InfamousUi,
-    mod_cfg: BloodModuleConfig,
-) {
-    let b_n = mod_cfg.blood_count()
-    let t_n = mod_cfg.modules.len()
-    render_drawer_chrome(
-        mut fb,
-        "PURE BLOOD MODULES ($b_n/$t_n)",
-        "Hot-swap any PS3 subsystem between Pure Blood native DLL and Legacy C++ fallback",
-    )
-
-    let lx = LC_DRAWER_X + 28i32
-    let rw = LC_DRAWER_W - 56i32
-    let col_gap = 12i32
-    let cw = (rw - col_gap) / 2i32
-    let row_h = 40i32
-    let row_gap = 5i32
-    let y0 = LC_DRAWER_Y + 92i32
-
-    let n_mods = mod_cfg.modules.len()
-    for i in 0u64..n_mods {
-        let col = if i < 9u64 { 0i32 } else { 1i32 }
-        let row = if i < 9u64 { i.to_i32() } else { (i - 9u64).to_i32() }
-        let cx = lx + col * (cw + col_gap)
-        let cy = y0 + row * (row_h + row_gap)
-        let is_b = mod_cfg.modules[i].backend is .Blood
-        let foc = ui.focus_stage && ui.stage_row == i.to_i32()
-        let hov = ui_push_hit(mut ui, cx, cy, cw, row_h, HIT_MOD_TOGGLE, i.to_i32(), 0i32)
-
-        let bg = if hov || foc { 0xE814263Cu32 } else { IC_SUBPANEL }
-        lc_fill_rect(mut fb, cx, cy, cw, row_h, bg)
-        let bcol = if foc { IC_WHITE } else if hov { IC_CYAN_BRIGHT } else if is_b { 0xB8215D88u32 } else { 0x90354252u32 }
-        lc_stroke_rect(mut fb, cx, cy, cw, row_h, bcol)
-        if is_b {
-            lc_fill_rect(mut fb, cx, cy, 3i32, row_h, IC_CYAN)
-        }
-
-        // Status gem + module label
-        lc_diamond(mut fb, cx + 14i32, cy + row_h / 2i32, 3i32, if is_b { IC_EMERALD } else { IC_AMBER })
-        lfont_draw(mut fb, cx + 24i32, cy + 12i32, LF_SANS_12, mod_cfg.modules[i].label, if is_b { IC_WHITE } else { IC_STEEL }, 0i32, -1i32, false)
-
-        // Compact right-aligned backend pill
-        let pw = 70i32
-        let px = cx + cw - pw - 8i32
-        let py = cy + 8i32
-        let ph = 24i32
-        if is_b {
-            lc_fill_grad_v(mut fb, px, py, pw, ph, IC_ARC_T, IC_ARC_B)
-            lc_stroke_rect(mut fb, px, py, pw, ph, IC_CYAN_BRIGHT)
-            lfont_draw(mut fb, px + pw / 2i32, py + 5i32, LF_MONO_12, "BLOOD", IC_WHITE, 0i32, 0i32, true)
-        } else {
-            lc_fill_rect(mut fb, px, py, pw, ph, 0xD8151C26u32)
-            lc_stroke_rect(mut fb, px, py, pw, ph, 0xA0485A6Eu32)
-            lfont_draw(mut fb, px + pw / 2i32, py + 5i32, LF_MONO_12, "LEGACY", IC_STEEL, 0i32, 0i32, false)
+            let line_y = by + 8i32 + (ri.to_i32() + 1i32) * row_step
+            lc_fill_rect(mut fb, bx + 12i32, line_y, bw / 2i32 - 24i32, 1i32, 0x1E38C6FFu32)
+            lc_fill_rect(mut fb, col_mid + 12i32, line_y, bw / 2i32 - 24i32, 1i32, 0x1E38C6FFu32)
         }
     }
 
-    // Bottom 3 action buttons
-    let by = LC_DRAWER_Y + LC_DRAWER_H - 54i32
-    let bw3 = (rw - 24i32) / 3i32
-    ui_draw_button(mut fb, mut ui, lx, by, bw3, 34i32, "Enable All Pure Blood", false, false, false, false, LF_SANS_14B, HIT_ALL_BLOOD, 0i32, 0i32)
-    ui_draw_button(mut fb, mut ui, lx + bw3 + 12i32, by, bw3, 34i32, "Save Config", false, false, false, false, LF_SANS_14B, HIT_SAVE, 0i32, 0i32)
-    ui_draw_button(mut fb, mut ui, lx + (bw3 + 12i32) * 2i32, by, rw - (bw3 + 12i32) * 2i32, 34i32, "Restore Defaults", false, false, false, false, LF_SANS_14B, HIT_DEFAULTS, 0i32, 0i32)
+    if ui.busy_active {
+        render_drawer_footer_plaque(mut fb, lay, ui, "")
+    }
 }
 
 // ---- Master Render Frame ----
@@ -1949,34 +2103,37 @@ fn render_launcher_frame(
     mut fb: ps3_rsx_backend.SoftwareFramebuffer,
     mut ui: InfamousUi,
     rows: [LauncherRow],
-    mod_cfg: BloodModuleConfig,
     assets: InfamousAssets,
 ) {
+    let lay = compute_layout(fb.width.to_i32(), fb.height.to_i32())
     ui.hits.clear()
-    lc_draw_backdrop(mut fb, assets)
-    render_left_rail(mut fb, mut ui, mod_cfg, assets)
+    lc_draw_backdrop(mut fb, lay, assets)
+    render_left_rail(mut fb, mut ui, lay, assets)
 
     if ui.tab == TAB_OVERVIEW {
-        render_tab_overview(mut fb, mut ui, rows, mod_cfg)
+        render_tab_overview(mut fb, mut ui, lay, rows)
     } else if ui.tab == TAB_GRAPHICS {
-        render_tab_graphics(mut fb, mut ui, rows)
+        render_tab_graphics(mut fb, mut ui, lay, rows)
     } else if ui.tab == TAB_PERF {
-        render_tab_perf(mut fb, mut ui, rows)
-    } else if ui.tab == TAB_AUDIO {
-        render_tab_audio(mut fb, mut ui, rows)
+        render_tab_perf(mut fb, mut ui, lay, rows)
     } else {
-        render_tab_modules(mut fb, mut ui, mod_cfg)
+        render_tab_audio(mut fb, mut ui, lay, rows)
     }
 
-    // Transient Conduit status toast (bottom-right of Overview or bottom-left of stage)
+    // Transient Conduit status toast (bottom-right of Overview)
     if ui.status_toast.len() > 0u64 && ui.tab == TAB_OVERVIEW {
-        let tw = lfont_measure(LF_SANS_12, ui.status_toast, 0i32) + 28i32
-        let tx = LC_W - tw - 24i32
-        let ty = LC_H - 38i32
+        let max_tw = std.num.max(120i32, lay.stage_w - 60i32)
+        let shown_toast = lc_fit_left(ui.status_toast, LF_SANS_12, max_tw - 28i32)
+        let tw = lfont_measure(LF_SANS_12, shown_toast, 0i32) + 28i32
+        let tx = lay.win_w - tw - 24i32
+        let ty = lay.win_h - 38i32
         lc_fill_rect(mut fb, tx, ty, tw, 24i32, 0xDF07111Eu32)
         lc_stroke_rect(mut fb, tx, ty, tw, 24i32, IC_CYAN)
-        lfont_draw(mut fb, tx + 14i32, ty + 5i32, LF_SANS_12, ui.status_toast, IC_CYAN_BRIGHT, 0i32, -1i32, false)
+        lfont_draw(mut fb, tx + 14i32, ty + 5i32, LF_SANS_12, shown_toast, IC_CYAN_BRIGHT, 0i32, -1i32, false)
     }
+
+    // Subtle bottom-right resize grip indicator
+    lc_draw_resize_grip(mut fb, lay.win_w, lay.win_h)
 }
 
 priv fn find_hit(hits: [HitRect], mx: i32, my: i32) -> HitRect {
@@ -1994,22 +2151,29 @@ priv fn find_hit(hits: [HitRect], mx: i32, my: i32) -> HitRect {
 priv fn stage_row_count(tab: i32) -> i32 {
     if tab == TAB_OVERVIEW { return 5i32 }
     if tab == TAB_GRAPHICS { return 6i32 }
-    if tab == TAB_PERF { return 6i32 }
-    if tab == TAB_AUDIO { return 4i32 }
-    18i32
+    if tab == TAB_PERF { return 5i32 }
+    4i32
 }
 
 priv fn parse_tab_name(name: str) -> i32 {
     if name == "graphics" || name == "gfx" || name == "video" { return TAB_GRAPHICS }
     if name == "performance" || name == "perf" || name == "engine" { return TAB_PERF }
     if name == "audio" || name == "input" || name == "controls" { return TAB_AUDIO }
-    if name == "modules" || name == "blood" { return TAB_MODULES }
     TAB_OVERVIEW
 }
 
-// ---- Off-Screen Visual Preview Renderer (--preview-launcher <out.ppm> [--tab <name>]) ----
+// ---- Off-Screen Visual Preview Renderer (--preview <out.ppm> [--tab <name>] [--width W] [--height H]) ----
 
-pub fn render_launcher_preview_ppm(elf_path: str, tab_name: str, out_ppm_path: str) -> bool needs { std.sys.Fs } {
+pub fn render_launcher_preview_ppm_sized(
+    elf_path: str,
+    tab_name: str,
+    out_ppm_path: str,
+    req_w: i32,
+    req_h: i32,
+    show_progress: bool,
+) -> bool needs { std.sys.Fs } {
+    let w = std.num.clamp(if req_w > 0i32 { req_w } else { LC_W }, LC_MIN_W, 3840i32)
+    let h = std.num.clamp(if req_h > 0i32 { req_h } else { LC_H }, LC_MIN_H, 2160i32)
     let resolved_elf = if elf_path.len() > 0u64 {
         elf_path.clone()
     } else {
@@ -2022,22 +2186,26 @@ pub fn render_launcher_preview_ppm(elf_path: str, tab_name: str, out_ppm_path: s
         std.Malformed { .. } => .None,
     }
     if ini_opt is .Some(t) { load_launcher_ini(mut rows, t) }
-    let mod_opt: Option<str> = try { .Some(std.sys.Fs.read_text("blood_modules.ini")?) } catch {
-        std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
-    }
-    if mod_opt is .Some(mt) { mod_cfg.load_ini(mt) }
     sync_mod_cfg_to_rows(mod_cfg, mut rows)
 
-    let assets = load_infamous_assets("")
-    let fb = ps3_rsx_backend.SoftwareFramebuffer.new(LC_W.to_u32(), LC_H.to_u32())
+    let assets = load_infamous_assets("", w, h)
+    let fb = ps3_rsx_backend.SoftwareFramebuffer.new(w.to_u32(), h.to_u32())
     let ui = InfamousUi {}
     ui.tab = parse_tab_name(tab_name)
     ui.rail_idx = if ui.tab == TAB_OVERVIEW { 0i32 } else { ui.tab + 1i32 }
     ui.elf_ok = (try std.sys.Fs.exists(resolved_elf)).ok() ?? false
+    ui.exe_ok = true
     ui.pad_count = 1u32
-    render_launcher_frame(mut fb, mut ui, rows.view_of(), mod_cfg, assets)
+    if show_progress {
+        ui_set_progress(mut ui, "Downloading update v1.3.0...", "14.2 / 21.8 MB", 0.65f32, false)
+        ui.frame_tick = 42u64
+    }
+    render_launcher_frame(mut fb, mut ui, rows.view_of(), assets)
     fb.dump_ppm(out_ppm_path) == 0i32
+}
+
+pub fn render_launcher_preview_ppm(elf_path: str, tab_name: str, out_ppm_path: str) -> bool needs { std.sys.Fs } {
+    render_launcher_preview_ppm_sized(elf_path, tab_name, out_ppm_path, LC_W, LC_H, false)
 }
 
 // ---- Interactive SDL3 + DualSense Launcher Event Loop ----
@@ -2061,22 +2229,16 @@ priv fn apply_stage_step(mut rows: Vec<LauncherRow>, mut mod_cfg: BloodModuleCon
         else if row == 4i32 { step_row(mut rows, RK_TEX_ANISO, delta) }
         else if row == 5i32 { step_row(mut rows, RK_SHOW_FPS, delta) }
     } else if tab == TAB_PERF {
-        if row == 0i32 { step_row(mut rows, RK_EXEC_MODE, delta) }
-        else if row == 1i32 { step_row(mut rows, RK_PERF_PROFILE, delta) }
-        else if row == 2i32 { step_row(mut rows, RK_RSX_RWATCH, delta) }
-        else if row == 3i32 { step_row(mut rows, RK_TEX_RWATCH, delta) }
-        else if row == 4i32 { step_row(mut rows, RK_RSX_ICACHE, delta) }
-        else if row == 5i32 { step_row(mut rows, RK_SPU_TSC_CLOCK, delta) }
+        if row == 0i32 { step_row(mut rows, RK_PERF_PROFILE, delta) }
+        else if row == 1i32 { step_row(mut rows, RK_RSX_RWATCH, delta) }
+        else if row == 2i32 { step_row(mut rows, RK_TEX_RWATCH, delta) }
+        else if row == 3i32 { step_row(mut rows, RK_RSX_ICACHE, delta) }
+        else if row == 4i32 { step_row(mut rows, RK_SPU_TSC_CLOCK, delta) }
     } else if tab == TAB_AUDIO {
         if row == 0i32 { step_row(mut rows, RK_AUDIO_MUTE, delta) }
         else if row == 1i32 { step_row(mut rows, RK_KBM_GLYPHS, delta) }
         else if row == 2i32 { step_row(mut rows, RK_PAD_MOUSE_SPEED, delta) }
         else if row == 3i32 { step_row(mut rows, RK_PS3_LANG, delta) }
-    } else if tab == TAB_MODULES {
-        let idx = row.to_u64()
-        if idx < mod_cfg.modules.len() {
-            mod_cfg.modules[idx].backend = if mod_cfg.modules[idx].backend is .Blood { .Legacy } else { .Blood }
-        }
     }
     sync_rows_to_mod_cfg(rows.view_of(), mut mod_cfg)
 }
@@ -2130,6 +2292,23 @@ priv fn detect_launcher_setup_exe(self_dir: str, win: bool) -> str needs { std.s
     ""
 }
 
+priv fn present_launcher_now(
+    ren: u64,
+    tex: u64,
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    mut ui: InfamousUi,
+    rows: [LauncherRow],
+    assets: InfamousAssets,
+) needs { Sdl3 } {
+    ui.frame_tick = ui.frame_tick + 1u64
+    render_launcher_frame(mut fb, mut ui, rows, assets)
+    let pitch = fb.width.to_i32() * 4i32
+    let _ = Sdl3.update_texture(tex, .None, fb.color.view_of(), pitch)
+    let _ = Sdl3.render_clear(ren)
+    let _ = Sdl3.render_texture(ren, tex, .None, .None)
+    let _ = Sdl3.render_present(ren)
+}
+
 priv fn launcher_update_check(mut ui: InfamousUi, self_dir: str, timeout_sec: u64, quiet_if_fail: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let win = ps3_core.is_windows()
     let m_url_opt: Option<str> = .None
@@ -2163,24 +2342,32 @@ priv fn launcher_update_check(mut ui: InfamousUi, self_dir: str, timeout_sec: u6
             }
             if infamous_installer.update.compare_semver(vm.version, infamous_installer.VERSION) > 0i32 {
                 ui.update_state = 2i32
-                ui.status_toast = "Update v${vm.version} available on uwucammie.com!"
+                ui_set_toast(mut ui, "Update v${vm.version} available!")
             } else {
                 ui.update_state = 1i32
                 if !quiet_if_fail {
-                    ui.status_toast = "Up to date (v${infamous_installer.VERSION}) via uwucammie.com"
+                    ui_set_toast(mut ui, "Up to date (v${infamous_installer.VERSION})")
                 }
             }
         }
         .Err(msg) => {
             if !quiet_if_fail {
                 ui.update_state = 3i32
-                ui.status_toast = "Update check failed: $msg"
+                ui_set_toast(mut ui, "Update check failed: $msg")
             }
         }
     }
 }
 
-priv fn launcher_update_install(mut ui: InfamousUi, self_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn launcher_update_install(
+    ren: u64,
+    tex: u64,
+    mut fb: ps3_rsx_backend.SoftwareFramebuffer,
+    mut ui: InfamousUi,
+    rows: [LauncherRow],
+    assets: InfamousAssets,
+    self_dir: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Sdl3 } {
     let win = ps3_core.is_windows()
     let root = if self_dir.len() > 0u64 { self_dir.clone() } else { "." }
     let inst_name = if win { "installer/infamous-installer.exe" } else { "installer/infamous-installer" }
@@ -2189,8 +2376,14 @@ priv fn launcher_update_install(mut ui: InfamousUi, self_dir: str) needs { std.s
     let has_toml = (try std.sys.Fs.exists(host_path_join(root, "installer/infamous.toml", win))).ok() ?? false
     let has_tree = ui.update_tree_url.len() > 0u64 && ui.update_raw_base.len() > 0u64
 
-    // Preferred path: delta update via infamous-installer (SHA-1 verified, refreshes DLLs, rebuilds game).
+    ui_set_progress(mut ui, "Preparing update v${ui.update_ver}...", "Step 1/3", 0.15f32, false)
+    present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
+
+    // Preferred path: delta update via infamous-installer
     if has_inst && has_toml && has_tree {
+        ui_set_progress(mut ui, "Downloading & applying v${ui.update_ver}...", "Step 2/3", 0.45f32, false)
+        present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
+
         let murl = if ui.update_manifest_url.len() > 0u64 {
             ui.update_manifest_url.clone()
         } else {
@@ -2217,8 +2410,11 @@ priv fn launcher_update_install(mut ui: InfamousUi, self_dir: str) needs { std.s
                     .Unknown => false,
                 }
                 if ok {
+                    ui_set_progress(mut ui, "Update v${ui.update_ver} installed!", "Done", 1.0f32, false)
+                    present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
                     ui.update_state = 4i32
-                    ui.status_toast = "Updated to v${ui.update_ver}! Restart launcher to finish."
+                    ui_set_toast(mut ui, "Updated to v${ui.update_ver}! Restart launcher to finish.")
+                    ui_clear_progress(mut ui)
                     return
                 }
             }
@@ -2226,12 +2422,21 @@ priv fn launcher_update_install(mut ui: InfamousUi, self_dir: str) needs { std.s
         }
     }
 
-    // Fallback path: download & SHA-256 verify platform portable bundle directly from uwucammie.com.
+    // Fallback path: download & SHA-256 verify platform portable bundle
     if ui.update_dl_url.len() == 0u64 {
+        ui_clear_progress(mut ui)
         ui.update_state = 3i32
-        ui.status_toast = "No update bundle available for this platform"
+        ui_set_toast(mut ui, "No update bundle available for this platform")
         return
     }
+    let size_lbl = if ui.update_dl_size > 0u64 {
+        infamous_installer.util.human_bytes(ui.update_dl_size)
+    } else {
+        "Step 2/3"
+    }
+    ui_set_progress(mut ui, "Downloading update v${ui.update_ver}...", size_lbl, 0.45f32, false)
+    present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
+
     let art = infamous_installer.update.VpsArtifact {
         url: ui.update_dl_url.clone(),
         sha256: ui.update_dl_sha256.clone(),
@@ -2242,14 +2447,17 @@ priv fn launcher_update_install(mut ui: InfamousUi, self_dir: str) needs { std.s
     }
     match res {
         .Ok(_) => {
+            ui_set_progress(mut ui, "Installed v${ui.update_ver}!", "Done", 1.0f32, false)
+            present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
             ui.update_state = 4i32
-            ui.status_toast = "Installed v${ui.update_ver}! Restart launcher to finish."
+            ui_set_toast(mut ui, "Installed v${ui.update_ver}! Restart launcher to finish.")
         }
         .Err(msg) => {
             ui.update_state = 3i32
-            ui.status_toast = "Update failed: $msg"
+            ui_set_toast(mut ui, "Update failed: $msg")
         }
     }
+    ui_clear_progress(mut ui)
 }
 
 priv fn detect_launcher_exe_ok(self_dir: str, win: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -2309,12 +2517,13 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
     }
     defer Sdl3.quit()
 
-    let win = Sdl3.create_window(c"inFAMOUS Reborn — Pure Blood Launcher", LC_W, LC_H, 0u64)
+    let win = Sdl3.create_window(c"inFAMOUS", LC_W, LC_H, SDL_WINDOW_RESIZABLE)
     if win == 0u64 {
         write_stdout("error: SDL_CreateWindow failed\n")
         return .Quit
     }
     defer Sdl3.destroy_window(win)
+    let _ = Sdl3.set_window_minimum_size(win, LC_MIN_W, LC_MIN_H)
 
     let ren = Sdl3.create_renderer(win, .None)
     if ren == 0u64 {
@@ -2324,37 +2533,46 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
     defer Sdl3.destroy_renderer(ren)
     let _ = Sdl3.set_render_vsync(ren, 1i32)
 
-    let tex = Sdl3.create_texture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, LC_W, LC_H)
+    let cur_w = LC_W
+    let cur_h = LC_H
+    let tex = Sdl3.create_texture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, cur_w, cur_h)
     if tex == 0u64 {
         write_stdout("error: SDL_CreateTexture failed\n")
         return .Quit
     }
-    defer Sdl3.destroy_texture(tex)
+    let _ = Sdl3.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR)
 
-    let assets = load_infamous_assets(self_dir)
-    let fb = ps3_rsx_backend.SoftwareFramebuffer.new(LC_W.to_u32(), LC_H.to_u32())
+    let assets = load_infamous_assets(self_dir, cur_w, cur_h)
+    let fb = ps3_rsx_backend.SoftwareFramebuffer.new(cur_w.to_u32(), cur_h.to_u32())
     let ui = InfamousUi {}
     ui.elf_ok = elf_found
     ui.exe_ok = detect_launcher_exe_ok(self_dir, win_os)
     ui.setup_exe_path = detect_launcher_setup_exe(self_dir, win_os)
 
     let ev_buf: [u8; 128] = [0u8; 128]
+    let win_w_arr: [i32; 1] = [cur_w]
+    let win_h_arr: [i32; 1] = [cur_h]
     let frames: u64 = 0u64
     let pad_axis_x: i32 = 0i32
     let pad_axis_y: i32 = 0i32
+    let rail_slots = TAB_COUNT + 1i32
 
     // Initial render so hits[] are populated on frame 0
-    render_launcher_frame(mut fb, mut ui, rows.view_of(), mod_cfg, assets)
+    render_launcher_frame(mut fb, mut ui, rows.view_of(), assets)
 
     while true {
         let act_id = HIT_NONE
         let act_a0 = 0i32
         let act_a1 = 0i32
+        let need_resize = false
 
         while Sdl3.poll_event(mut ev_buf) {
             let ev_type = ps3_core.read_le_u32(ev_buf, 0u64)
             if ev_type == SDL_EVENT_QUIT {
+                Sdl3.destroy_texture(tex)
                 return .Quit
+            } else if ev_type == SDL_EVENT_WINDOW_RESIZED || ev_type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || ev_type == SDL_EVENT_WINDOW_EXPOSED {
+                need_resize = true
             } else if ev_type == SDL_EVENT_MOUSE_MOTION {
                 ui.mouse_x = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 28u64)).to_i32()
                 ui.mouse_y = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 32u64)).to_i32()
@@ -2370,12 +2588,26 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                         act_a1 = h.arg1
                     }
                 }
+            } else if ev_type == SDL_EVENT_MOUSE_WHEEL {
+                let wy = std.f32.from_bits(ps3_core.read_le_u32(ev_buf, 28u64))
+                if wy > 0.1f32 {
+                    ui.tab = (ui.tab + TAB_COUNT - 1i32) % TAB_COUNT
+                    ui.rail_idx = ui.tab + 1i32
+                    ui.stage_row = 0i32
+                    ui.focus_stage = false
+                } else if wy < -0.1f32 {
+                    ui.tab = (ui.tab + 1i32) % TAB_COUNT
+                    ui.rail_idx = ui.tab + 1i32
+                    ui.stage_row = 0i32
+                    ui.focus_stage = false
+                }
             } else if ev_type == SDL_EVENT_KEY_DOWN {
                 let sc = ps3_core.read_le_u32(ev_buf, 24u64)
                 if sc == SDL_SCANCODE_ESCAPE {
                     if ui.focus_stage {
                         ui.focus_stage = false
                     } else {
+                        Sdl3.destroy_texture(tex)
                         return .Quit
                     }
                 } else if sc == SDL_SCANCODE_TAB {
@@ -2387,7 +2619,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     act_id = HIT_CYCLE_FPS
                 } else if sc == SDL_SCANCODE_UP {
                     if !ui.focus_stage {
-                        ui.rail_idx = (ui.rail_idx + 5i32) % 6i32
+                        ui.rail_idx = (ui.rail_idx + rail_slots - 1i32) % rail_slots
                         if ui.rail_idx > 0i32 { ui.tab = ui.rail_idx - 1i32; ui.stage_row = 0i32 }
                     } else {
                         let nr = stage_row_count(ui.tab)
@@ -2395,7 +2627,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     }
                 } else if sc == SDL_SCANCODE_DOWN {
                     if !ui.focus_stage {
-                        ui.rail_idx = (ui.rail_idx + 1i32) % 6i32
+                        ui.rail_idx = (ui.rail_idx + 1i32) % rail_slots
                         if ui.rail_idx > 0i32 { ui.tab = ui.rail_idx - 1i32; ui.stage_row = 0i32 }
                     } else {
                         let nr = stage_row_count(ui.tab)
@@ -2431,7 +2663,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                         ui.stage_row = 0i32
                     } else if ui.tab == TAB_OVERVIEW {
                         if ui.stage_row == 0i32 { act_id = HIT_CYCLE_FPS }
-                        else if ui.stage_row == 1i32 { act_id = HIT_TAB; act_a0 = TAB_MODULES }
+                        else if ui.stage_row == 1i32 { act_id = HIT_TAB; act_a0 = TAB_GRAPHICS }
                         else if ui.stage_row == 2i32 { act_id = HIT_UPDATE }
                         else if ui.stage_row == 3i32 { act_id = HIT_SAVE }
                         else { act_id = HIT_DEFAULTS }
@@ -2445,7 +2677,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                 let gp = Sdl3.open_gamepad(which)
                 if gp != 0u64 {
                     ui.pad_count += 1u32
-                    ui.status_toast = "DualSense / Gamepad connected"
+                    ui_set_toast(mut ui, "Controller connected")
                 }
             } else if ev_type == SDL_EVENT_GAMEPAD_REMOVED {
                 let which = ps3_core.read_le_u32(ev_buf, 16u64)
@@ -2458,7 +2690,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                 let btn = ev_buf[20]
                 if btn == SDL_GAMEPAD_BTN_EAST {
                     if ui.focus_stage { ui.focus_stage = false }
-                    else { return .Quit }
+                    else { Sdl3.destroy_texture(tex); return .Quit }
                 } else if btn == SDL_GAMEPAD_BTN_L1 {
                     ui.tab = (ui.tab + TAB_COUNT - 1i32) % TAB_COUNT
                     ui.rail_idx = ui.tab + 1i32
@@ -2471,7 +2703,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     ui.focus_stage = false
                 } else if btn == SDL_GAMEPAD_BTN_DPAD_UP {
                     if !ui.focus_stage {
-                        ui.rail_idx = (ui.rail_idx + 5i32) % 6i32
+                        ui.rail_idx = (ui.rail_idx + rail_slots - 1i32) % rail_slots
                         if ui.rail_idx > 0i32 { ui.tab = ui.rail_idx - 1i32; ui.stage_row = 0i32 }
                     } else {
                         let nr = stage_row_count(ui.tab)
@@ -2479,7 +2711,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     }
                 } else if btn == SDL_GAMEPAD_BTN_DPAD_DOWN {
                     if !ui.focus_stage {
-                        ui.rail_idx = (ui.rail_idx + 1i32) % 6i32
+                        ui.rail_idx = (ui.rail_idx + 1i32) % rail_slots
                         if ui.rail_idx > 0i32 { ui.tab = ui.rail_idx - 1i32; ui.stage_row = 0i32 }
                     } else {
                         let nr = stage_row_count(ui.tab)
@@ -2513,6 +2745,12 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     } else if !ui.focus_stage {
                         ui.focus_stage = true
                         ui.stage_row = 0i32
+                    } else if ui.tab == TAB_OVERVIEW {
+                        if ui.stage_row == 0i32 { act_id = HIT_CYCLE_FPS }
+                        else if ui.stage_row == 1i32 { act_id = HIT_TAB; act_a0 = TAB_GRAPHICS }
+                        else if ui.stage_row == 2i32 { act_id = HIT_UPDATE }
+                        else if ui.stage_row == 3i32 { act_id = HIT_SAVE }
+                        else { act_id = HIT_DEFAULTS }
                     } else {
                         apply_stage_step(mut rows, mut mod_cfg, ui.tab, ui.stage_row, 1i32)
                         save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
@@ -2526,7 +2764,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     if val_i32 < -18000i32 && pad_axis_y != -1i32 {
                         pad_axis_y = -1i32
                         if !ui.focus_stage {
-                            ui.rail_idx = (ui.rail_idx + 5i32) % 6i32
+                            ui.rail_idx = (ui.rail_idx + rail_slots - 1i32) % rail_slots
                             if ui.rail_idx > 0i32 { ui.tab = ui.rail_idx - 1i32; ui.stage_row = 0i32 }
                         } else {
                             let nr = stage_row_count(ui.tab)
@@ -2535,7 +2773,7 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     } else if val_i32 > 18000i32 && pad_axis_y != 1i32 {
                         pad_axis_y = 1i32
                         if !ui.focus_stage {
-                            ui.rail_idx = (ui.rail_idx + 1i32) % 6i32
+                            ui.rail_idx = (ui.rail_idx + 1i32) % rail_slots
                             if ui.rail_idx > 0i32 { ui.tab = ui.rail_idx - 1i32; ui.stage_row = 0i32 }
                         } else {
                             let nr = stage_row_count(ui.tab)
@@ -2570,9 +2808,39 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
             }
         }
 
+        // Dynamic window resize handling (crisp native framebuffer & backdrop re-bake)
+        if need_resize {
+            if Sdl3.get_window_size(win, mut win_w_arr, mut win_h_arr) {
+                let nw = std.num.clamp(win_w_arr[0], LC_MIN_W, 3840i32)
+                let nh = std.num.clamp(win_h_arr[0], LC_MIN_H, 2160i32)
+                if nw != cur_w || nh != cur_h {
+                    let new_tex = Sdl3.create_texture(ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, nw, nh)
+                    if new_tex != 0u64 {
+                        Sdl3.destroy_texture(tex)
+                        tex = new_tex
+                        let _ = Sdl3.set_texture_scale_mode(tex, SDL_SCALEMODE_LINEAR)
+                        cur_w = nw
+                        cur_h = nh
+                        fb = ps3_rsx_backend.SoftwareFramebuffer.new(cur_w.to_u32(), cur_h.to_u32())
+                        ensure_backdrop_size(mut assets, cur_w, cur_h)
+                    }
+                }
+            }
+        }
+
+        // Auto-fade transient status toast
+        if ui.toast_frames > 0u64 {
+            ui.toast_frames = ui.toast_frames - 1u64
+            if ui.toast_frames == 0u64 {
+                ui.status_toast = ""
+            }
+        }
+
         // Dispatch discrete UI actions
         if act_id == HIT_RUN_SETUP {
             if ui.setup_exe_path.len() > 0u64 {
+                ui_set_progress(mut ui, "Starting inFAMOUS Setup...", "", 0.60f32, true)
+                present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)
                 let raw = "/c start \"\" \"${ui.setup_exe_path}\""
                 let scmd = std.sys.Command {
                     program: "cmd.exe",
@@ -2585,15 +2853,25 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
                     raw_win_args: .Some(raw),
                 }
                 let _ = try std.sys.Process.run_status(scmd)
+                Sdl3.destroy_texture(tex)
                 return .Quit
             } else {
-                ui.status_toast = "Run inFamous.Setup.exe to build the game first"
+                ui_set_toast(mut ui, "Run inFamous.Setup.exe to install the game first")
             }
         } else if act_id == HIT_PLAY {
-            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-            if !ui.exe_ok && !(mod_cfg.exec_mode is .BloodOnly) && auto_play_frames == 0u64 {
-                ui.status_toast = "inFamousRecomp.exe not built yet -- run inFamous Setup.exe!"
+            if !ui.exe_ok && auto_play_frames == 0u64 {
+                ui_set_toast(mut ui, "Game not installed yet -- run inFamous Setup first")
             } else {
+                ui_set_progress(mut ui, "Saving settings...", "Step 1/3", 0.30f32, false)
+                present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)
+                save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
+
+                ui_set_progress(mut ui, "Preparing game environment...", "Step 2/3", 0.70f32, false)
+                present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)
+
+                ui_set_progress(mut ui, "Launching inFAMOUS...", "Ready", 1.0f32, false)
+                present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)
+                Sdl3.destroy_texture(tex)
                 return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
             }
         } else if act_id == HIT_TAB {
@@ -2603,43 +2881,29 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
             ui.focus_stage = false
         } else if act_id == HIT_UPDATE {
             if ui.update_state == 2i32 {
-                ui.status_toast = "Downloading & installing v${ui.update_ver} from uwucammie.com..."
-                render_launcher_frame(mut fb, mut ui, rows.view_of(), mod_cfg, assets)
-                let _ = Sdl3.update_texture(tex, .None, fb.color.view_of(), LC_W * 4i32)
-                let _ = Sdl3.render_clear(ren)
-                let _ = Sdl3.render_texture(ren, tex, .None, .None)
-                let _ = Sdl3.render_present(ren)
-                launcher_update_install(mut ui, self_dir)
+                launcher_update_install(ren, tex, mut fb, mut ui, rows.view_of(), assets, self_dir)
             } else if ui.update_state == 4i32 {
+                Sdl3.destroy_texture(tex)
                 return .Quit
             } else {
-                ui.status_toast = "Checking uwucammie.com for updates..."
-                render_launcher_frame(mut fb, mut ui, rows.view_of(), mod_cfg, assets)
-                let _ = Sdl3.update_texture(tex, .None, fb.color.view_of(), LC_W * 4i32)
-                let _ = Sdl3.render_clear(ren)
-                let _ = Sdl3.render_texture(ren, tex, .None, .None)
-                let _ = Sdl3.render_present(ren)
+                ui_set_progress(mut ui, "Checking for updates...", "Connecting", 0.25f32, true)
+                present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)
                 launcher_update_check(mut ui, self_dir, 12u64, false)
+                ui_clear_progress(mut ui)
             }
         } else if act_id == HIT_CYCLE_FPS {
             let nf = cycle_fps_cap_row(mut rows)
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-            ui.status_toast = if nf == 0u32 { "FPS Limit: Unlimited" } else { "FPS Limit: $nf FPS" }
+            ui_set_toast(mut ui, if nf == 0u32 { "FPS Limit: Unlimited" } else { "FPS Limit: $nf FPS" })
         } else if act_id == HIT_SAVE {
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-            ui.status_toast = "Saved settings.ini & blood_modules.ini"
+            ui_set_toast(mut ui, "Settings saved")
         } else if act_id == HIT_DEFAULTS {
             for r in 0u64..rows.len() { rows[r].cur_idx = rows[r].default_idx }
             mod_cfg.restore_defaults()
             sync_mod_cfg_to_rows(mod_cfg, mut rows)
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-            ui.status_toast = "Restored defaults (18/18 Pure Blood)"
-        } else if act_id == HIT_ALL_BLOOD {
-            for i in 0u64..mod_cfg.modules.len() {
-                mod_cfg.modules[i].backend = .Blood
-            }
-            save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-            ui.status_toast = "All 18/18 subsystems set to Pure Blood"
+            ui_set_toast(mut ui, "Default settings restored")
         } else if act_id == HIT_SET_KEY_IDX {
             set_row_idx(mut rows, act_a0, act_a1)
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
@@ -2649,35 +2913,27 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
         } else if act_id == HIT_STEP_KEY {
             step_row(mut rows, act_a0, act_a1)
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-        } else if act_id == HIT_MOD_TOGGLE {
-            let idx = act_a0.to_u64()
-            if idx < mod_cfg.modules.len() {
-                mod_cfg.modules[idx].backend = if mod_cfg.modules[idx].backend is .Blood { .Legacy } else { .Blood }
-                save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
-            }
         }
 
-        ui.frame_tick = ui.frame_tick + 1u64
-        render_launcher_frame(mut fb, mut ui, rows.view_of(), mod_cfg, assets)
-
-        let pitch = LC_W * 4i32
-        let _ = Sdl3.update_texture(tex, .None, fb.color.view_of(), pitch)
-        let _ = Sdl3.render_clear(ren)
-        let _ = Sdl3.render_texture(ren, tex, .None, .None)
-        let _ = Sdl3.render_present(ren)
+        present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)
 
         frames = frames + 1u64
         if auto_play_frames == 0u64 && frames == 2u64 && !ui.update_checked_once {
             ui.update_checked_once = true
             let no_ac = std.sys.Env.var("INFAMOUS_NO_AUTOCHECK") ?? "0"
             if no_ac != "1" {
+                ui_set_progress(mut ui, "Checking for updates...", "", 0.0f32, true)
+                present_launcher_now(ren, tex, mut fb, mut ui, rows.view_of(), assets)
                 launcher_update_check(mut ui, self_dir, 3u64, true)
+                ui_clear_progress(mut ui)
             }
         }
         if auto_play_frames > 0u64 && frames >= auto_play_frames {
             save_all_quiet(settings_path, rows.view_of(), mut mod_cfg)
+            Sdl3.destroy_texture(tex)
             return .Play(rows_to_settings(rows.view_of(), resolved_elf), move mod_cfg)
         }
     }
+    Sdl3.destroy_texture(tex)
     .Quit
 }

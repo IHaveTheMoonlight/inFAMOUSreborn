@@ -449,7 +449,7 @@ priv fn wz_begin_install(mut st: WizardState) {
     st.log_scroll = 0i32
     st.auto_scroll = true
     st.extracted_game_dir = ""
-    wz_log(mut st, "inFamous Setup $SETUP_VERSION (Pure Blood)")
+    wz_log(mut st, "inFamous Setup $SETUP_VERSION")
     wz_log(mut st, "Target folder: ${st.dest_dir}")
 }
 
@@ -735,7 +735,7 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
         "Mode: Portable Folder"
     }
     lfont_draw(mut fb, 24i32, SW_H - 72i32, LF_MONO_12, mode_lbl, C_MUTED, 0i32, -1i32, false)
-    lfont_draw(mut fb, 24i32, SW_H - 52i32, LF_MONO_12, "100% Pure Blood", C_CYAN, 0i32, -1i32, false)
+    lfont_draw(mut fb, 24i32, SW_H - 52i32, LF_MONO_12, "Version $SETUP_VERSION", C_CYAN, 0i32, -1i32, false)
     let _hr = sw_hit_add(mut hits, mx, my, 20i32, SW_H - 36i32, SW_SIDE_W - 40i32, 24i32, H_OPEN_REPO, 0i32)
     lfont_draw(mut fb, 24i32, SW_H - 32i32, LF_MONO_12, "uwucammie.com/infamous", C_DIM, 0i32, -1i32, false)
 
@@ -749,7 +749,7 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
         lfont_draw(mut fb, cx, 30i32, LF_SERIF_24, "Welcome to inFAMOUS PC", C_WHITE, 0i32, -1i32, true)
         let _ = sw_draw_wrapped(
             mut fb, cx, 66i32, cw, LF_SANS_12,
-            "This wizard installs inFAMOUSreborn $SETUP_VERSION (Pure Blood Edition) and builds a native Windows PC version from your own PS3 copy of inFamous (BCES00220). Your saves, settings, and shader cache are always preserved.",
+            "This wizard installs inFAMOUS PC ($SETUP_VERSION) and builds a native Windows PC version from your own PS3 copy of inFamous (BCES00220). Your saves, settings, and shader cache are always preserved.",
             C_TEXT, 4i32,
         )
 
@@ -782,7 +782,7 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
             "1. Nothing to pre-install -- no Python, Visual Studio, CMake, or admin rights needed.",
             "2. Pick your PS3 copy of inFamous (BCES00220) -- folder (PS3_GAME) or .iso + .dkey.",
             "3. Setup privately handles build tools, lifts your game code, and compiles inFamousRecomp.exe.",
-            "4. Installs the Pure-Blood Conduit Launcher (inFamous.exe) + native ps3_blood_bridge.dll.",
+            "4. Installs the inFAMOUS Launcher (inFamous.exe) and game runtime.",
             "5. Creates Desktop and Start Menu shortcuts so you can launch in one click.",
         ]
         for bi in 0u64..5u64 {
@@ -888,7 +888,7 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
         sw_card(mut fb, cx, 332i32, cw, 166i32, C_CARD, C_BORDER)
         let action_title = if st.update_mode { "Ready to Update Existing Install" } else { "Ready to Install" }
         lfont_draw(mut fb, cx + 18i32, 348i32, LF_SANS_14B, action_title, C_CYAN_HI, 0i32, -1i32, false)
-        lfont_draw(mut fb, cx + 18i32, 378i32, LF_MONO_12, "Version : inFAMOUSreborn $SETUP_VERSION (Pure Blood)", C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 18i32, 378i32, LF_MONO_12, "Version : inFAMOUS PC $SETUP_VERSION", C_TEXT, 0i32, -1i32, false)
         lfont_draw(mut fb, cx + 18i32, 400i32, LF_MONO_12, sw_fit_left("Folder  : ${st.dest_dir}", LF_MONO_12, cw - 36i32), C_TEXT, 0i32, -1i32, false)
         let gline = if st.update_mode {
             "Game    : Keep existing linked BCES00220 files & saves"
@@ -958,8 +958,8 @@ pub fn render_wizard(mut fb: ps3_rsx_backend.SoftwareFramebuffer, st: WizardStat
         sw_card(mut fb, cx, 174i32, cw, 180i32, C_CARD, C_BORDER)
         lfont_draw(mut fb, cx + 20i32, 192i32, LF_SANS_14B, "Installation Summary", C_CYAN_HI, 0i32, -1i32, false)
         lfont_draw(mut fb, cx + 20i32, 224i32, LF_MONO_12, sw_fit_left("Install Folder : ${st.dest_dir}", LF_MONO_12, cw - 40i32), C_TEXT, 0i32, -1i32, false)
-        lfont_draw(mut fb, cx + 20i32, 248i32, LF_MONO_12, "Launcher       : inFamous.exe (Pure-Blood Conduit Launcher)", C_TEXT, 0i32, -1i32, false)
-        lfont_draw(mut fb, cx + 20i32, 272i32, LF_MONO_12, "Bridge DLL     : ps3_blood_bridge.dll (v6 Native)", C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 20i32, 248i32, LF_MONO_12, "Launcher       : inFamous.exe", C_TEXT, 0i32, -1i32, false)
+        lfont_draw(mut fb, cx + 20i32, 272i32, LF_MONO_12, "Version        : $SETUP_VERSION", C_TEXT, 0i32, -1i32, false)
         lfont_draw(mut fb, cx + 20i32, 296i32, LF_MONO_12, "Cursor & FPS   : Free cursor + Windows/NVIDIA high-FPS profile", C_OK, 0i32, -1i32, false)
         lfont_draw(mut fb, cx + 20i32, 322i32, LF_SANS_12, "Tip: Re-run inFamous Setup anytime to update to newer releases while keeping all saves.", C_MUTED, 0i32, -1i32, false)
 
@@ -997,7 +997,7 @@ pub fn render_wizard_preview_ppm(page: i32, out_ppm: str) -> bool needs { std.sy
     st.phase_title = "Compiling the game (part 142 of 230)"
     st.phase_detail = "ppu_recomp_087.cpp.obj"
     st.log_lines = [
-        "inFamous Setup $SETUP_VERSION (Pure Blood)",
+        "inFamous Setup $SETUP_VERSION",
         "Extracted 1188 port files to C:\\Users\\Player\\Games\\inFamous PC",
         "==> Game files",
         "    Game: inFAMOUS [BCES00220]",

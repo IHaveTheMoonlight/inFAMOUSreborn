@@ -1432,7 +1432,7 @@ pub fn rsx_vertex_remap_build(refs: [RsxVertexRef]) -> (Vec<RsxVertexRef>, Vec<u
         let key = (r.base_index.to_u64() << 32u64) | r.vertex_id.to_u64()
         let existing = table.get_view(key)
         if existing is .Some(uid) {
-            remap.push(uid.to_owned())
+            remap.push(uid)
         } else {
             let uid = unique.len().to_u32()
             unique.push(r)

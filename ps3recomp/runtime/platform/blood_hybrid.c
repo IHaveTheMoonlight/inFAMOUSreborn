@@ -593,17 +593,9 @@ int blood_hybrid_connected(void) {
 }
 
 int blood_hybrid_hud_badge(char* out, size_t out_cap) {
-    if (!out || out_cap < 16) return 0;
-    if (__builtin_expect(!bh_atomic_load_int_acq(&s_inited), 0)) blood_hybrid_init();
-    if (!s_loaded) {
-        snprintf(out, out_cap, "HYBRID (LEGACY)");
-        return 1;
-    }
-    unsigned long long c[BH_CAT_COUNT];
-    bh_collect_stats(c, NULL);
-    snprintf(out, out_cap, "BLOOD %u/%u NATIVE | VP:%llu FP:%llu AUD:%llu",
-             s_total_blood_ui_mods, s_total_ui_mods, c[BH_CAT_VP], c[BH_CAT_FP], c[BH_CAT_AUDIO]);
-    return 1;
+    (void)out;
+    (void)out_cap;
+    return 0;
 }
 
 /* Lock-free per-slot seqlock cache for resolved PS3 NID names (avoids rebuilding

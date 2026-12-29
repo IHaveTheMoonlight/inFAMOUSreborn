@@ -222,7 +222,6 @@ pub fn BloodModuleConfig.restore_defaults(mut cfg: BloodModuleConfig) {
 }
 
 pub fn BloodModuleConfig.load_ini(mut cfg: BloodModuleConfig, text: str) {
-    let schema: u32 = 0u32
     let lines = text.lines()
     for i in 0u64..lines.len() {
         let line = lines[i].trim()
@@ -233,68 +232,29 @@ pub fn BloodModuleConfig.load_ini(mut cfg: BloodModuleConfig, text: str) {
         let .Some(eq) = eq_opt else { continue }
         let k = line[0u64..eq].trim()
         let v = line[eq + 1u64..line.len()].trim()
-        if k == "schema" {
-            schema = ((try std.num.parse_u64(v)).ok() ?? 0u64).to_u32()
-        } else if k == "exec_mode" {
-            cfg.exec_mode = if v == "blood_only" { .BloodOnly } else { .Hybrid }
-        } else if k == "mangohud" {
+        if k == "mangohud" {
             cfg.mangohud = v == "1" || v == "true"
-        } else {
-            for m in 0u64..cfg.modules.len() {
-                if cfg.modules[m].key == k {
-                    cfg.modules[m].backend = if v == "blood" { .Blood } else { .Legacy }
-                }
-            }
         }
     }
-    // Auto-promote newly .Ready Native Blood modules (v3: hle_fs, hle_input; v4: hle_spurs, syscalls_lv2; v5: hle_codec_font; v6: rsx_renderer, ppu_spu_cpu)
-    if schema < 3u32 {
-        for m in 0u64..cfg.modules.len() {
-            if cfg.modules[m].key == "hle_fs" || cfg.modules[m].key == "hle_input" {
-                cfg.modules[m].backend = .Blood
-            }
-        }
-    }
-    if schema < 4u32 {
-        for m in 0u64..cfg.modules.len() {
-            if cfg.modules[m].key == "hle_spurs" || cfg.modules[m].key == "syscalls_lv2" {
-                cfg.modules[m].backend = .Blood
-            }
-        }
-    }
-    if schema < 5u32 {
-        for m in 0u64..cfg.modules.len() {
-            if cfg.modules[m].key == "hle_codec_font" {
-                cfg.modules[m].backend = .Blood
-            }
-        }
-    }
-    if schema < 6u32 {
-        for m in 0u64..cfg.modules.len() {
-            if cfg.modules[m].key == "rsx_renderer" || cfg.modules[m].key == "ppu_spu_cpu" {
-                cfg.modules[m].backend = .Blood
-            }
-        }
+    // Always keep all native subsystems enabled in playable mode.
+    cfg.exec_mode = .Hybrid
+    for m in 0u64..cfg.modules.len() {
+        cfg.modules[m].backend = .Blood
     }
 }
 
 pub fn BloodModuleConfig.format_ini(cfg: BloodModuleConfig) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("; inFamous Reborn — Modular Blood <-> Legacy Subsystem Registry\n")
-    b.push_str("; Flip any module between `blood` (Pure Blood rewrite) and `legacy` (original C++).\n\n")
+    b.push_str("; inFAMOUS runtime configuration\n\n")
     b.push_str("[runtime]\n")
     b.push_str("schema=6\n")
-    b.push_str("exec_mode=")
-    b.push_str(if cfg.exec_mode is .BloodOnly { "blood_only" } else { "hybrid" })
-    b.push_str("\n")
+    b.push_str("exec_mode=hybrid\n")
     b.push_str("mangohud=")
     b.push_str(if cfg.mangohud { "1" } else { "0" })
     b.push_str("\n\n[modules]\n")
     for i in 0u64..cfg.modules.len() {
         b.push_str(cfg.modules[i].key)
-        b.push_str("=")
-        b.push_str(if cfg.modules[i].backend is .Blood { "blood" } else { "legacy" })
-        b.push_str("\n")
+        b.push_str("=blood\n")
     }
     (try b.to_str()).ok() ?? ""
 }
@@ -315,11 +275,7 @@ pub fn BloodModuleConfig.format_env_spec(cfg: BloodModuleConfig) -> str {
 pub fn BloodModuleConfig.format_badge(cfg: BloodModuleConfig) -> str {
     let blood_n = cfg.blood_count()
     let total_n = cfg.modules.len()
-    if blood_n == total_n {
-        "$blood_n/$total_n PURE BLOOD"
-    } else {
-        "BLOOD $blood_n/$total_n"
-    }
+    "$blood_n/$total_n"
 }
 
 pub fn BloodModuleConfig.format_report(cfg: BloodModuleConfig) -> str {

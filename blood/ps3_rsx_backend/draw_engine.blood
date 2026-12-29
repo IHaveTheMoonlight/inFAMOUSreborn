@@ -713,7 +713,7 @@ pub fn RsxDrawEngine.texture_get_or_upload(
 
     let tk = tex_cache_key_hash(location, offset, format, width, height, pitch, remap, cubemap)
     if eng.tex_index_map.get_view(tk) is .Some(idx_v) {
-        let i = idx_v.to_owned()
+        let i = idx_v
         if i < eng.textures.len() {
             let e = eng.textures[i]
             if tex_entry_matches(e, location, offset, format, width, height, pitch, remap, cubemap) {
@@ -846,7 +846,7 @@ priv fn pso_key_structural_eq(a: PsoKey, b: PsoKey) -> bool {
 priv fn get_or_create_pso_hashed(mut eng: RsxDrawEngine, kh: u64, is_fixed: bool) -> u32 {
     if eng.pso_key_map.get_view(kh) is .Some(existing) {
         eng.pso_hits = eng.pso_hits + 1u64
-        return existing.to_owned()
+        return existing
     }
     eng.pso_misses = eng.pso_misses + 1u64
     if eng.pipelines.len() >= ENG_MAX_PIPELINES {

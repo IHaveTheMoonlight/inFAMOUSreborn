@@ -801,7 +801,7 @@ pub fn launch_hybrid_game(
     let tex_rwatch_tag = if !settings.tex_rwatch || tex_rwatch_env == "0" { "OFF" } else { "ON" }
     let icache_tag = if !settings.rsx_icache || rsx_icache_env == "0" { "OFF" } else { "ON" }
     let tsc_tag = if !settings.spu_tsc_clock || spu_tsc_clock_env == "0" { "OFF" } else { "ON" }
-    write_stdout("[inFamous-Blood] Launching Runtime: $blood_cnt/$total_cnt modules in Pure Blood ($mode_tag)\n")
+    write_stdout("[inFAMOUS] Launching runtime ($mode_tag)\n")
     write_stdout("[inFamous-Blood] Runner: $cmd_prog (cwd=$run_cwd) | FPS HUD: ${if show_fps { "ON (F1 toggle)" } else { "OFF" }} | FPS Limit: $fps_mode | Mute: ${if settings.audio_mute { "ON" } else { "OFF" }}\n")
     write_stdout("[inFamous-Blood] Perf: SPURS pcore=$spurs_pcore_wids hot=$spurs_hot_wids | RWATCH=$rwatch_tag TEX_RWATCH=$tex_rwatch_tag ICACHE=$icache_tag TSC=$tsc_tag TELEM=$telem_tag\n")
 

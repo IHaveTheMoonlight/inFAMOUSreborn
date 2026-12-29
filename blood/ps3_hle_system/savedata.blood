@@ -442,7 +442,7 @@ priv fn enumerate_save_files(save_path: str, max_files: u32) -> (u32, Vec<SaveDa
                 atime: sec,
                 mtime: sec,
                 ctime: csec,
-                file_name: e.name,
+                file_name: e.name.clone(),
             })
         }
         total = total + 1u32

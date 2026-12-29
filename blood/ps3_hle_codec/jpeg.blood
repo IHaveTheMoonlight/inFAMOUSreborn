@@ -1635,7 +1635,7 @@ pub fn cell_jpg_dec_decode_data(
         vm.write_u32(data_info_addr, CELL_JPGDEC_DEC_STATUS_STOP)
         return res.err() ?? CELL_JPGDEC_ERROR_STREAM_FORMAT
     }
-    let pixels = move img.pixels
+    let pixels = img.pixels.clone()
     if out_cs == CELL_JPGDEC_ARGB && desired == 4u32 {
         let count = pixels.len() / 4u64
         for i in 0u64..count {

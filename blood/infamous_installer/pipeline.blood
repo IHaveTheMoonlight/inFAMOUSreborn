@@ -230,10 +230,10 @@ pub fn plan_steps(
     for i in 0u64..m.steps.len() {
         let step = m.steps[i]
         if !rerun_rest && st.is_done(step.id) {
-            out.push(StepPlan { step_id: step.id, title: step.title, skip: true })
+            out.push(StepPlan { step_id: step.id.clone(), title: step.title.clone(), skip: true })
         } else {
             rerun_rest = true
-            out.push(StepPlan { step_id: step.id, title: step.title, skip: false })
+            out.push(StepPlan { step_id: step.id.clone(), title: step.title.clone(), skip: false })
         }
     }
     out
@@ -358,7 +358,7 @@ pub fn run_steps(
                 st.save(state_path)?
             }
             .Some(_) if step.optional => {
-                failed.push(step.id)
+                failed.push(step.id.clone())
             }
             .Some(msg) => fail infamous_installer.util.err("step '${step.id}' failed: $msg"),
         }

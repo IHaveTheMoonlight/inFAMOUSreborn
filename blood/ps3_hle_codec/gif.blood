@@ -673,7 +673,7 @@ pub fn cell_gif_dec_decode_data(
         vm.write_u32(data_info_addr + 4u32, CELL_GIFDEC_DEC_STATUS_STOP)
         return res.err() ?? CELL_GIFDEC_ERROR_STREAM_FORMAT
     }
-    let pixels = move img.pixels
+    let pixels = img.pixels.clone()
     if st.subs[si].output_color_space == CELL_GIFDEC_ARGB {
         let count = pixels.len() / 4u64
         for i in 0u64..count {

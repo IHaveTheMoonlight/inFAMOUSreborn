@@ -7934,6 +7934,89 @@ loc_0011538C:
 }
 
 /* ===========================================================================
+ * 7ab. func_00261360 -- SIMD lane-mask builder (Wave 80 profile 0.5% of main
+ *      thread; 82 lifted lines, 2 calls: 004B8B58 + 0041AF30).  Keeps the
+ *      vector temps in locals and skips the dead ctx->vr stores before
+ *      0041AF30 (leaf + trampoline never touch vector regs).
+ * =========================================================================*/
+static inline int ppu_native_00261360(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint64_t r1_0 = ctx->gpr[1];
+    const uint64_t r2_0 = ctx->gpr[2];
+    const uint64_t r4_0 = ctx->gpr[4];
+    const uint64_t r5_0 = ctx->gpr[5];
+    const uint64_t r30_0 = ctx->gpr[30], r31_0 = ctx->gpr[31];
+    const uint64_t lr64 = ctx->lr;
+    uint32_t cr = ctx->cr;
+    __m128i v0 = _mm_setzero_si128(), v1 = _mm_setzero_si128(), v9 = _mm_setzero_si128();
+    __m128i v10 = _mm_setzero_si128(), v11 = _mm_setzero_si128(), v12 = _mm_setzero_si128(), v13 = _mm_setzero_si128();
+    uint64_t r0 = 0, r1 = r1_0 - 0x100u, r4 = r4_0, r5 = r5_0, r9 = 0, r30 = r30_0, r31 = r31_0;
+
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r4, 0);
+    pnh_st64(vmb, (uint32_t)r1, r1_0);
+    pnh_st64(vmb, (uint32_t)(r1 + 0xF0u), r30_0);
+    pnh_st64(vmb, (uint32_t)(r1 + 0xF8u), r31_0);
+    pnh_st64(vmb, (uint32_t)(r1 + 0x110u), lr64);
+    r30 = pnh_ld32(vmb, (uint32_t)(r2_0 - 0x7C2Cu));
+    ctx->gpr[3] = r1 + 0xB0u;
+    r31 = r4;
+    if ((cr & 8u) != 0u) goto loc_0026141C;
+    r5 = r5_0;
+    r4 = pnh_ld32(vmb, (uint32_t)(r5 + 0u));
+    ctx->lr = 0x00261390u;
+    ctx->gpr[1] = r1; ctx->gpr[4] = r4; ctx->gpr[30] = r30;
+    func_004B8B58(ctx);
+    r9 = pnh_ld32(vmb, (uint32_t)(r30 - 0x7DB8u));
+    v1 = _mm_set1_epi32(-1);
+    ctx->gpr[11] = pnh_ld32(vmb, (uint32_t)(r30 - 0x7FD8u));
+    r0 = 0xE0u;
+    v0 = _mm_setzero_si128();
+    r5 = r1 + 0x70u;
+    v13 = _mm_loadu_si128((const __m128i*)(vmb + (r9 & ~0xFu)));
+    r9 = 0xD0u;
+    v9 = _mm_alignr_epi8(v1, v0, 4);
+    ctx->gpr[3] = pnh_ld32(vmb, (uint32_t)(ctx->gpr[11] + 0u));
+    v11 = _mm_loadu_si128((const __m128i*)(vmb + ((r1 + r0) & ~0xFu)));
+    r0 = 0xC0u;
+    v1 = _mm_alignr_epi8(v0, v1, 4);
+    r5 = ppc_rlwinm((uint32_t)r5, 0, 0, 27);
+    v10 = _mm_shuffle_epi32(v13, 0x00);
+    r4 = (uint32_t)r31;
+    v12 = _mm_loadu_si128((const __m128i*)(vmb + ((r1 + r9) & ~0xFu)));
+    r9 = 0xB0u;
+    v13 = _mm_loadu_si128((const __m128i*)(vmb + ((r1 + r0) & ~0xFu)));
+    r0 = 0x70u;
+    v11 = _mm_or_si128(_mm_andnot_si128(v9, v11), _mm_and_si128(v10, v9));
+    v12 = _mm_and_si128(v12, v1);
+    v13 = _mm_and_si128(v13, v1);
+    v0 = _mm_loadu_si128((const __m128i*)(vmb + ((r1 + r9) & ~0xFu)));
+    r9 = 0x80u;
+    v0 = _mm_and_si128(v0, v1);
+    ppu_stvx16((uint32_t)((r1 + r0) & ~0xFu), &v0);
+    r0 = 0x90u;
+    ppu_stvx16((uint32_t)((r1 + r9) & ~0xFu), &v13);
+    r9 = 0xA0u;
+    ppu_stvx16((uint32_t)((r1 + r0) & ~0xFu), &v12);
+    ppu_stvx16((uint32_t)((r1 + r9) & ~0xFu), &v11);
+    ctx->lr = 0x00261418u;
+    ctx->gpr[0] = r0; ctx->gpr[4] = r4; ctx->gpr[5] = r5; ctx->gpr[9] = r9; ctx->gpr[31] = r31; ctx->cr = cr;
+    func_0041AF30(ctx);
+    DRAIN_TRAMPOLINE(ctx);
+    r1 = (uint32_t)ctx->gpr[1];
+    cr = ctx->cr;
+
+loc_0026141C:
+    r0 = pnh_ld64(vmb, (uint32_t)(r1 + 0x110u));
+    r30 = r30_0;
+    r31 = r31_0;
+    ctx->lr = r0;
+    r1 = r1 + 0x100u;
+    ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[30] = r30; ctx->gpr[31] = r31; ctx->cr = cr;
+    return 1;
+}
+
+/* ===========================================================================
  * 8. func_00221F90 -- Linked-list node processor / BVH query driver
  *    (Wave 55A; #1 non-wait hotspot on Main PPU in Wave 54 profiling).
  *    Inputs:  r1 = SP, r2 = TOC, r3 = context base, r4 = object base,

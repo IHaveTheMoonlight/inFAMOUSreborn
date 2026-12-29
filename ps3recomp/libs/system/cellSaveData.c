@@ -172,14 +172,6 @@ static int savedata_probe_save(const char* path, HOST_STAT_T* out_dir_st,
     return HOST_STAT(sfo, &sfo_st) == 0;
 }
 
-#ifdef _WIN32
-static int dir_has_save(const char* path)
-{
-    return savedata_probe_save(path, NULL, NULL);
-}
-#endif
-
-
 /* ---------------------------------------------------------------------------
  * Guest-callback marshalling
  *
@@ -446,9 +438,13 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
     scratch_reset();
     uint32_t cb_ea  = scratch_alloc(SAVEDATA_CBRESULT_SIZE);
     uint32_t get_ea = scratch_alloc(SAVEDATA_STATGET_SIZE);
-    uint32_t set_ea = scratch_alloc(SAVEDATA_STATSET_SIZE);
+    /* CellSaveDataListSet is 24 bytes (focusPosition, focusDirName,
+     * fixedListNum, fixedList, newData, reserved). */
+    uint32_t set_ea = scratch_alloc(24u);
     if (!cb_ea || !get_ea || !set_ea) return CELL_SAVEDATA_CBRESULT_ERR_FAILURE;
     vm_memset(set_ea, 0, 24u);
+    /* Firmware seeds the list with the list head focused before funcList. */
+    vm_write32(set_ea + 0, CELL_SAVEDATA_FOCUSPOS_LISTHEAD);
 
     uint32_t buf_ea = setBuf_ea ? vm_read32(setBuf_ea + 36) : 0;
     uint32_t cap = setBuf_ea ? vm_read32(setBuf_ea + 32) / 48u : 0;
@@ -471,10 +467,10 @@ static s32 dispatch_func_select(uint32_t func_opd, const CellSaveDataDirList* di
     const uint32_t newd = vm_read32(set_ea + 16), focus = vm_read32(set_ea + 4);
     const uint32_t new_name = newd ? vm_read32(newd + 4) : 0;
     uint32_t pick = 0;
-    if (is_save && new_name && fixed_n == 0) pick = new_name;
-    else if (fixed_n && fixed)               pick = fixed;
-    else if (new_name)                       pick = new_name;
-    else if (focus)                          pick = focus;
+    if (fixed_n && fixed)         pick = fixed;
+    else if (is_save && new_name) pick = new_name;
+    else if (focus)               pick = focus;
+    else if (new_name)            pick = new_name;
     if (pick) {
         for (int i = 0; i < 63; i++) {
             selected[i] = (char)vm_read8(pick + (uint32_t)i);
@@ -942,44 +938,9 @@ static void read_param_sfo(const char* save_path, CellSaveDataSystemFileParam* p
     fclose(fp);
 }
 
-/* ListSave/ListLoad normally ask the PS3 firmware to display a selector.  The
- * static runtime has no firmware compositor, so a perfectly successful file
- * operation used to look like a dead button.  inFamous exposes one fixed slot;
- * a native confirmation gives that slot visible, cancellable UI without
- * making automatic boot loads or checkpoint saves interactive. */
-static int savedata_native_confirm(const char* dirName, int is_save)
-{
-#ifdef _WIN32
-    const char* e = getenv("SAVEDATA_NATIVE_UI");
-    if (!e || !e[0] || e[0] == '0') return 1;
-
-    char path[1024];
-    CellSaveDataSystemFileParam param;
-    build_save_path(path, sizeof(path), dirName);
-    read_param_sfo(path, &param);
-
-    char message[1800];
-    const char* title = param.title[0] ? param.title : "inFamous save data";
-    const char* subtitle = param.subTitle[0] ? param.subTitle : dirName;
-    snprintf(message, sizeof(message),
-             "%s this save?\n\n%s\n%s%s%s",
-             is_save ? (dir_has_save(path) ? "Overwrite" : "Create") : "Load",
-             title, subtitle,
-             param.detail[0] ? "\n\n" : "",
-             param.detail[0] ? param.detail : "");
-    UINT flags = MB_OKCANCEL | MB_ICONQUESTION | MB_TASKMODAL |
-                 MB_SETFOREGROUND | MB_TOPMOST;
-    int accepted = MessageBoxA(GetForegroundWindow(), message,
-                               is_save ? "inFamous - Save Game" : "inFamous - Load Game",
-                               flags) == IDOK;
-    printf("[cellSaveData] native %s selector: %s '%s'\n",
-           is_save ? "save" : "load", accepted ? "accepted" : "cancelled", dirName);
-    return accepted;
-#else
-    (void)dirName; (void)is_save;
-    return 1;
-#endif
-}
+/* Save and load run headlessly: no host OS prompts. The configured save
+ * directory is the only destination, and controller input stays entirely
+ * inside the title's own menus. */
 
 /* Core save/load implementation shared by List/Fixed/Auto variants */
 static s32 savedata_execute(const char* dirName, int is_save,
@@ -1148,6 +1109,7 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf + 0);
     if (dir_max == 0) dir_max = CELL_SAVEDATA_DIRLIST_MAX;
     CellSaveDataDirList* dirList = (CellSaveDataDirList*)calloc(dir_max, sizeof(CellSaveDataDirList));
+    if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
 
     const char* prefix = savedata_host_str((const char*)(uintptr_t)vm_read32((u32)(uintptr_t)setList + 8));
     u32 dirCount = enumerate_save_dirs(prefix ? prefix : "", dirList, dir_max);
@@ -1171,6 +1133,12 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
     (void)listSet;
 
+    if (cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST ||
+        cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM) {
+        /* funcList ended the selection early (e.g. no slot to show). */
+        free(dirList);
+        return CELL_OK;
+    }
     if (cbResult.result < 0) {
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
@@ -1179,11 +1147,7 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
     if (!selectedDir[0]) {
         free(dirList);
-        return CELL_SAVEDATA_ERROR_NODATA;
-    }
-
-    if (!savedata_native_confirm(selectedDir, 1)) {
-        free(dirList);
+        /* Empty list with no new-save slot: firmware returns cancel. */
         return CELL_SAVEDATA_RET_CANCEL;
     }
 
@@ -1213,6 +1177,7 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf + 0);
     if (dir_max == 0) dir_max = CELL_SAVEDATA_DIRLIST_MAX;
     CellSaveDataDirList* dirList = (CellSaveDataDirList*)calloc(dir_max, sizeof(CellSaveDataDirList));
+    if (!dirList) return CELL_SAVEDATA_ERROR_INTERNAL;
 
     const char* prefix = savedata_host_str((const char*)(uintptr_t)vm_read32((u32)(uintptr_t)setList + 8));
     u32 dirCount = enumerate_save_dirs(prefix ? prefix : "", dirList, dir_max);
@@ -1235,6 +1200,14 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
     (void)listSet;
 
+    if (cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST ||
+        cbResult.result == CELL_SAVEDATA_CBRESULT_OK_LAST_NOCONFIRM) {
+        /* funcList ended the selection early (the no-save-data path).  The
+         * firmware reports success here, not NODATA; returning an error left
+         * inFAMOUS parked on its load-menu black overlay. */
+        free(dirList);
+        return CELL_OK;
+    }
     if (cbResult.result < 0) {
         free(dirList);
         return CELL_SAVEDATA_ERROR_CBRESULT;
@@ -1243,16 +1216,18 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
     if (!selectedDir[0]) {
         free(dirList);
-        return CELL_SAVEDATA_ERROR_NODATA;
-    }
-
-    if (!savedata_native_confirm(selectedDir, 0)) {
-        free(dirList);
+        /* No saves to select and no newData entry: this is a user cancel,
+         * not a fatal error.  A non-error return lets the title close its
+         * load menu instead of leaving the screen black. */
         return CELL_SAVEDATA_RET_CANCEL;
     }
 
     s32 result = savedata_execute(selectedDir, 0, setBuf, funcStat, funcFile, userdata);
     free(dirList);
+    /* No save behind the selected slot: cancel cleanly rather than surfacing
+     * an error that can strand the title in its load-menu transition. */
+    if (result == CELL_SAVEDATA_ERROR_NODATA)
+        return CELL_SAVEDATA_RET_CANCEL;
     return result;
 }
 

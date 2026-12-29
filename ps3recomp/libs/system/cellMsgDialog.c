@@ -2,9 +2,11 @@
  * ps3recomp - cellMsgDialog HLE implementation
  *
  * Prints dialog messages to stdout and queues callbacks for sysutil polling.
- * On Windows, ports may opt into native foreground dialogs with
- * MSGDIALOG_NATIVE=1.  This supplies the firmware UI that a static port does
- * not otherwise have, while leaving automated/headless users unchanged.
+ * On Windows, ports may opt into the in-game D3D12 dialog overlay with
+ * MSGDIALOG_NATIVE=1 (rsx_ui_overlay.c).  This supplies the firmware UI that a
+ * static port does not otherwise have, while leaving automated/headless users
+ * unchanged.  This file must NEVER open a blocking Windows MessageBox: an OS
+ * prompt is invisible/uncontrollable in fullscreen and freezes the title.
  */
 
 #include "cellMsgDialog.h"
@@ -67,18 +69,20 @@ static CellMsgDialogType     s_type        = 0;
 static ULONGLONG s_nobutton_deadline = 0;
 
 /* In-game dialog (libs/video/rsx_ui_overlay.c): with MSGDIALOG_NATIVE=1 an OK or YES/NO
- * dialog is drawn into the game's frame instead of a blocking MessageBox. Open2 returns at
- * once (as on hardware), the title keeps running and polling sysutil, and cellMsgDialog_tick
- * queues the callback when the player answers. MSGDIALOG_NATIVE=box keeps the MessageBox.
- * If the renderer stops presenting frames while the dialog is up (> 2 s), the dialog falls
- * back to the MessageBox so it can still be answered. */
+ * dialog is drawn into the game's frame. Open2 returns at once (as on hardware), the title
+ * keeps running and polling sysutil, and cellMsgDialog_tick queues the callback when the
+ * player answers. uiov_dialog_poll() lets controller input be read from the sysutil poll as
+ * well as the render thread, so a title that stops presenting frames while its modal dialog
+ * is up still gets answered instead of freezing on the dimmed backdrop. */
 extern int  uiov_dialog_available(void);
-extern unsigned long long uiov_last_draw_ms(void);
 extern void uiov_dialog_open(const char* msg, int kind, int default_no);
 extern int  uiov_dialog_result(void);
 extern void uiov_dialog_close(void);
+extern void uiov_dialog_poll(void);
+extern int  uiov_dialog_was_drawn(void);
 static int  s_overlay = 0;               /* the open dialog is the in-game one */
 static char s_overlay_msg[2048];
+static ULONGLONG s_overlay_open_ms = 0;
 
 
 
@@ -141,15 +145,15 @@ static int msg_offers_save_before_load(const char* msg)
     return ascii_contains_ci(msg, "save before loading", 19);
 }
 
-/* Cache MSGDIALOG_NATIVE once: 0 = off, 1 = in-game overlay, 2 = MessageBox. */
+/* Cache MSGDIALOG_NATIVE once: 0 = off, non-zero = in-game overlay.  The old
+ * "box" mode (a blocking Win32 MessageBox) is deliberately gone: an OS prompt
+ * can end up hidden behind the fullscreen game and stalls the PPU thread. */
 static int native_dialog_mode(void)
 {
     static int mode = -1;
     if (mode < 0) {
         const char* e = getenv("MSGDIALOG_NATIVE");
-        if (!e || !e[0] || e[0] == '0') mode = 0;
-        else if (e[0] == 'b' || e[0] == 'B') mode = 2;
-        else mode = 1;
+        mode = (!e || !e[0] || e[0] == '0') ? 0 : 1;
     }
     return mode;
 }
@@ -163,40 +167,78 @@ static inline int native_dialogs_enabled(void)
 #endif
 }
 
-static inline int overlay_wanted(void)
+/* Pick the answer a headless / auto-dismissed dialog reports.  Never opens an
+ * OS prompt: the port's UI is the in-game overlay or nothing at all. */
+static s32 auto_answer_dialog(CellMsgDialogType type, const char* msg)
 {
-    return native_dialog_mode() != 2;     /* MSGDIALOG_NATIVE=box -> MessageBox */
-}
-
-/* Return a PS3 button value, or BUTTON_NONE when native UI is disabled. */
-static s32 show_native_dialog(CellMsgDialogType type, const char* message)
-{
-#ifdef _WIN32
-    if (!native_dialogs_enabled()) return CELL_MSGDIALOG_BUTTON_NONE;
     const u32 button_type = type & 0x00000030;
-    UINT flags = MB_TASKMODAL | MB_SETFOREGROUND | MB_TOPMOST;
+
     if (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO) {
-        flags |= MB_YESNO | MB_ICONQUESTION;
-        return MessageBoxA(GetForegroundWindow(), message, "inFamous", flags) == IDYES
-             ? CELL_MSGDIALOG_BUTTON_YES : CELL_MSGDIALOG_BUTTON_NO;
+        /* MSGDIALOG_ANSWER=no answers every yes/no prompt NO instead. The
+         * auto-answer is a guess about what the title wants, and yes is not
+         * always the boot-friendliest one: a "use game data?" prompt
+         * answered yes sends the title down an install/cache path a port may
+         * have nothing behind, where no just plays from disc. A knob costs
+         * less than a rebuild to try the other branch. */
+        /* MSGDIALOG_ANSWER=auto answers whichever button lets the title
+         * CONTINUE -- NO for a prompt that offers to abort something, YES
+         * otherwise:
+         *
+         *   "Do you want to use game data?"               -> YES
+         *   "Are you sure you want to cancel checking the
+         *    game data?"                                  -> NO
+         *   "Do you want to cancel the load operation?"   -> NO
+         *
+         * That is what a person would answer, and it stops the runtime
+         * cancelling a title's own work. It is NOT the default, and that is
+         * a measurement rather than a preference.
+         *
+         * Virtua Fighter 5 asks the last two during its boot. Answered YES
+         * it cancels its own game-data check and then its own load, which
+         * sounds unambiguously bad -- but cancelling the check is how that
+         * title gets ON with its boot here, and answering NO instead leaves
+         * it reopening the check forever. Over five minutes, =auto executes
+         * 0 draw groups; the default YES executes 12,829 and reaches
+         * cellSaveDataFixedLoad2. So the destructive answer is currently
+         * the one that works, which means something downstream of a
+         * COMPLETED check is missing, and being right about the button is
+         * worth less than the title booting until that is found.
+         *
+         * The dialog TYPE cannot decide this either way: both VF5 prompts
+         * arrive as 0x11 with the default cursor on YES, because on
+         * hardware the cursor only says where the highlight starts and a
+         * person reads the sentence. So =auto keys on the text, English
+         * words only, and a localised build falls through to YES. */
+        static int forced = -1;   /* 0 = force YES, 1 = force NO, 2 = auto */
+        if (forced < 0) {
+            const char* e = getenv("MSGDIALOG_ANSWER");
+            if      (e && (e[0] == 'n' || e[0] == 'N')) forced = 1;   /* always NO */
+            else if (e && (e[0] == 'a' || e[0] == 'A')) forced = 2;   /* heuristic */
+            else                                        forced = 0;   /* always YES (default) */
+        }
+        int preserve_save = msg_offers_save_before_load(msg);
+        int auto_no = (forced == 2) ? msg_offers_to_abort(msg) : 0;
+        int no_ = preserve_save || ((forced == 2) ? auto_no : forced);
+        printf("[cellMsgDialog] Auto-responding: %s%s\n", no_ ? "NO" : "YES",
+               preserve_save ? " (preserve selected save before load)" :
+               (auto_no ? " (prompt offers to abort)" : ""));
+        return no_ ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES;
     }
     if (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK) {
-        MessageBoxA(GetForegroundWindow(), message, "inFamous", flags | MB_OK | MB_ICONINFORMATION);
+        printf("[cellMsgDialog] Auto-responding: OK\n");
         return CELL_MSGDIALOG_BUTTON_OK;
     }
-#else
-    (void)type; (void)message;
-#endif
+    printf("[cellMsgDialog] Auto-responding: NONE (no buttons)\n");
     return CELL_MSGDIALOG_BUTTON_NONE;
 }
 
-s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
-                        CellMsgDialogCallback callback, void* userdata,
-                        void* extParam)
+/* Open a dialog from a host-side string (Open2 resolves the guest EA first;
+ * OpenErrorCode formats its own message). */
+static s32 dialog_open_impl(CellMsgDialogType type, const char* msg,
+                            CellMsgDialogCallback callback, void* userdata)
 {
-    (void)extParam;
-    const char* msg = guest_str(msgString);
-    printf("[cellMsgDialog] Open2(type=0x%08X, msg='%s')\n",
+    if (!msg) msg = "";
+    printf("[cellMsgDialog] Open(type=0x%08X, msg='%s')\n",
            type, msg);
 
     if (s_dialog_open) {
@@ -208,10 +250,11 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     s_callback    = callback;
     s_userdata    = userdata;
     s_type        = type;
+    s_nobutton_deadline = 0;
     memset(s_progress, 0, sizeof(s_progress));
 
     /* Print the message so developers can see it */
-    if (msgString) {
+    if (msg[0]) {
         printf("========================================\n");
         printf("[DIALOG] %s\n", msg);
         printf("========================================\n");
@@ -220,6 +263,7 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     /* Determine button type and auto-respond */
     u32 button_type = type & 0x00000030;
     int has_progress = (type & 0x0000F000) != 0;
+    const int msg_empty = msg[0] == '\0';
 
     /* A BUTTON_TYPE_NONE dialog is an informational notice with no buttons: on
      * hardware it stays on screen until the TITLE takes it down with
@@ -254,90 +298,24 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     static int nobutton_waits = -1;
     if (nobutton_waits < 0) nobutton_waits = getenv("MSGDIALOG_NOBUTTON_WAITS") ? 1 : 0;
     int stays_open = has_progress ||
-                     (nobutton_waits &&
+                     (nobutton_waits && !msg_empty &&
                       button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_NONE);
 
     if (!stays_open) {
-        /* Queue the headless auto-response for non-progress dialogs */
-        s32 result = CELL_MSGDIALOG_BUTTON_OK;
-        if (native_dialogs_enabled() && overlay_wanted() &&
-            (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK || button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO) &&
-            uiov_dialog_available()) {
+        const int interactive = !msg_empty &&
+            (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK ||
+             button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO);
+        if (native_dialogs_enabled() && interactive && uiov_dialog_available()) {
             strncpy(s_overlay_msg, msg, sizeof s_overlay_msg - 1);
             s_overlay_msg[sizeof s_overlay_msg - 1] = 0;
             uiov_dialog_open(s_overlay_msg, button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO ? 2 : 1,
                              (type & CELL_MSGDIALOG_TYPE_DEFAULT_CURSOR_NO) ? 1 : 0);
             s_overlay = 1;
+            s_overlay_open_ms = GetTickCount64();
             printf("[cellMsgDialog] shown in-game; waiting for the player\n");
             return CELL_OK;                  /* s_dialog_open stays 1; the tick delivers the answer */
         }
-        s32 native_result = show_native_dialog(type, msg);
-
-        if (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO) {
-            /* MSGDIALOG_ANSWER=no answers every yes/no prompt NO instead. The
-             * auto-answer is a guess about what the title wants, and yes is not
-             * always the boot-friendliest one: a "use game data?" prompt
-             * answered yes sends the title down an install/cache path a port may
-             * have nothing behind, where no just plays from disc. A knob costs
-             * less than a rebuild to try the other branch. */
-            /* MSGDIALOG_ANSWER=auto answers whichever button lets the title
-             * CONTINUE -- NO for a prompt that offers to abort something, YES
-             * otherwise:
-             *
-             *   "Do you want to use game data?"               -> YES
-             *   "Are you sure you want to cancel checking the
-             *    game data?"                                  -> NO
-             *   "Do you want to cancel the load operation?"   -> NO
-             *
-             * That is what a person would answer, and it stops the runtime
-             * cancelling a title's own work. It is NOT the default, and that is
-             * a measurement rather than a preference.
-             *
-             * Virtua Fighter 5 asks the last two during its boot. Answered YES
-             * it cancels its own game-data check and then its own load, which
-             * sounds unambiguously bad -- but cancelling the check is how that
-             * title gets ON with its boot here, and answering NO instead leaves
-             * it reopening the check forever. Over five minutes, =auto executes
-             * 0 draw groups; the default YES executes 12,829 and reaches
-             * cellSaveDataFixedLoad2. So the destructive answer is currently
-             * the one that works, which means something downstream of a
-             * COMPLETED check is missing, and being right about the button is
-             * worth less than the title booting until that is found.
-             *
-             * The dialog TYPE cannot decide this either way: both VF5 prompts
-             * arrive as 0x11 with the default cursor on YES, because on
-             * hardware the cursor only says where the highlight starts and a
-             * person reads the sentence. So =auto keys on the text, English
-             * words only, and a localised build falls through to YES. */
-            static int forced = -1;   /* 0 = force YES, 1 = force NO, 2 = auto */
-            if (forced < 0) {
-                const char* e = getenv("MSGDIALOG_ANSWER");
-                if      (e && (e[0] == 'n' || e[0] == 'N')) forced = 1;   /* always NO */
-                else if (e && (e[0] == 'a' || e[0] == 'A')) forced = 2;   /* heuristic */
-                else                                        forced = 0;   /* always YES (default) */
-            }
-            if (native_result == CELL_MSGDIALOG_BUTTON_YES ||
-                native_result == CELL_MSGDIALOG_BUTTON_NO) {
-                result = native_result;
-                printf("[cellMsgDialog] Native response: %s\n",
-                       result == CELL_MSGDIALOG_BUTTON_YES ? "YES" : "NO");
-            } else {
-                int preserve_save = msg_offers_save_before_load(msg);
-                int auto_no = (forced == 2) ? msg_offers_to_abort(msg) : 0;
-                int no_ = preserve_save || ((forced == 2) ? auto_no : forced);
-                result = no_ ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES;
-                printf("[cellMsgDialog] Auto-responding: %s%s\n", no_ ? "NO" : "YES",
-                       preserve_save ? " (preserve selected save before load)" :
-                       (auto_no ? " (prompt offers to abort)" : ""));
-            }
-        } else if (button_type == CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK) {
-            result = CELL_MSGDIALOG_BUTTON_OK;
-            printf("[cellMsgDialog] %s: OK\n",
-                   native_result == CELL_MSGDIALOG_BUTTON_OK ? "Native response" : "Auto-responding");
-        } else {
-            result = CELL_MSGDIALOG_BUTTON_NONE;
-            printf("[cellMsgDialog] Auto-responding: NONE (no buttons)\n");
-        }
+        s32 result = auto_answer_dialog(type, msg);
 
         /* Close and queue the callback; never enter guest code here. */
         s_dialog_open = 0;
@@ -356,6 +334,16 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
     return CELL_OK;
 }
 
+s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
+                        CellMsgDialogCallback callback, void* userdata,
+                        void* extParam)
+{
+    (void)extParam;
+    uint32_t ea = (uint32_t)(uintptr_t)msgString;
+    const char* msg = (ea && vm_base) ? (const char*)(vm_base + ea) : "";
+    return dialog_open_impl(type, msg, callback, userdata);
+}
+
 /* cellMsgDialogOpen -- the pre-3.40 entry point, identical arguments and
  * behaviour to Open2 (RPCS3 forwards it the same way). Registering only Open2
  * meant a title on the older API got the unresolved-NID default and then waited
@@ -366,6 +354,25 @@ s32 cellMsgDialogOpen(CellMsgDialogType type, const char* msgString,
                       void* extParam)
 {
     return cellMsgDialogOpen2(type, msgString, callback, userdata, extParam);
+}
+
+/* cellMsgDialogOpenErrorCode -- the title's "show a system error" entry point.
+ * Without this registration the NID dispatcher faked CELL_OK and never
+ * delivered the callback, leaving the title (e.g. Load Game with no save data)
+ * waiting forever behind a black transition overlay. Present the error as a
+ * normal OK dialog so it is dismissable with Cross/A or Circle/B. */
+s32 cellMsgDialogOpenErrorCode(u32 errorCode, CellMsgDialogCallback callback,
+                               void* userdata, void* extParam)
+{
+    (void)extParam;
+    char msg[160];
+    snprintf(msg, sizeof msg,
+             "An error has occurred.\n\nError code: 0x%08X", errorCode);
+    printf("[cellMsgDialog] OpenErrorCode(0x%08X)\n", errorCode);
+    CellMsgDialogType type = CELL_MSGDIALOG_TYPE_SE_TYPE_ERROR |
+                             CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK |
+                             CELL_MSGDIALOG_TYPE_BG_VISIBLE;
+    return dialog_open_impl(type, msg, callback, userdata);
 }
 
 s32 cellMsgDialogClose(float delayMs)
@@ -471,14 +478,27 @@ void cellMsgDialog_tick(void)
 {
     if (!s_dialog_open) return;
     if (s_overlay) {
+        /* Poll controller/keyboard here too: a title that stops presenting
+         * frames while its modal dialog is up still pumps sysutil, so this is
+         * what lets the player dismiss the dialog instead of freezing on the
+         * dimmed backdrop. */
+        uiov_dialog_poll();
         int r = uiov_dialog_result();
         const u32 bt = s_type & 0x00000030;
-        if (!r && GetTickCount64() - uiov_last_draw_ms() > 2000) {
-            /* frames stopped: answer it the old way rather than leave it unanswerable */
-            printf("[cellMsgDialog] renderer idle -> MessageBox fallback\n");
+        if (!r && !uiov_dialog_was_drawn() &&
+            GetTickCount64() - s_overlay_open_ms > 2000) {
+            /* The overlay never rendered (no font/renderer): auto-answer rather
+             * than popping a blocking Windows MessageBox or stalling forever. */
+            printf("[cellMsgDialog] overlay never drawn -> auto-answering\n");
             uiov_dialog_close();
-            s32 nr = show_native_dialog(s_type, s_overlay_msg);
-            r = (nr == CELL_MSGDIALOG_BUTTON_NO) ? 2 : 1;
+            s_overlay = 0; s_dialog_open = 0;
+            s32 result = auto_answer_dialog(s_type, s_overlay_msg);
+            if (s_callback) {
+                CellMsgDialogCallback cb = s_callback;
+                s_callback = NULL;
+                queue_dialog_callback(cb, result, s_userdata);
+            }
+            return;
         }
         if (!r) return;
         uiov_dialog_close();

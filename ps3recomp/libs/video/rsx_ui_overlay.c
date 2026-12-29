@@ -215,11 +215,16 @@ static struct {
     ULONGLONG t_open, t_close;
     int need_clear;           /* pad latch must be dropped once after the dialog */
     int held;                 /* a dialog key is still held after the answer */
+    int drawn;                /* the current dialog has been presented at least once */
+    ULONGLONG t_drawn;        /* last time the active dialog was actually built */
     unsigned prev;            /* input bits last frame (edge detection) */
     float fade_close;         /* alpha the dialog had when it was answered (fade-out) */
     int last_kind, last_sel; char last_msg[2048];
 } D;
 static volatile ULONGLONG s_last_draw_ms;
+static HWND s_last_hwnd;      /* render thread's window, used by the PPU-side input poll */
+static unsigned s_last_bbw, s_last_bbh;   /* last backbuffer size, for mouse hit-testing */
+static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now);
 
 int uiov_dialog_available(void)
 {
@@ -234,9 +239,23 @@ void uiov_dialog_open(const char* msg, int kind, int default_no)
 {
     lock();
     memset(D.msg, 0, sizeof D.msg);
-    strncpy(D.msg, msg ? msg : "", sizeof D.msg - 1);
+    if (msg) strncpy(D.msg, msg, sizeof D.msg - 1);
+    if (kind != 1 && kind != 2) kind = 1;
+    if (!D.msg[0]) {
+        /* An empty dialog has nothing to draw or read: never let it own the
+         * screen/pad forever. Answer it immediately with its default button. */
+        D.kind = kind; D.sel = (kind == 2 && default_no) ? 1 : 0;
+        D.result = (kind == 2 && default_no) ? 2 : 1;
+        D.active = 0; D.held = 0; D.need_clear = 0; D.drawn = 0; D.t_drawn = 0;
+        D.t_open = 0; D.t_close = 0; D.fade_close = 0.0f;
+        unlock();
+        fprintf(stderr, "[uiov] dialog open (empty) -> auto-answered\n");
+        return;
+    }
     D.kind = kind; D.sel = (kind == 2 && default_no) ? 1 : 0; D.result = 0;
-    D.t_open = GetTickCount64(); D.active = 1; D.prev = 0xFFFFFFFFu;   /* keys already down at open are ignored */
+    D.t_open = GetTickCount64(); D.t_close = 0; D.fade_close = 0.0f;
+    D.need_clear = 0; D.held = 0; D.drawn = 0; D.t_drawn = 0;
+    D.active = 1; D.prev = 0xFFFFFFFFu;   /* keys already down at open are ignored */
     unlock();
     fprintf(stderr, "[uiov] dialog open (%s): %s\n", kind == 2 ? "yes/no" : "ok", msg ? msg : "");
 }
@@ -247,12 +266,37 @@ int uiov_dialog_result(void)
     return r;
 }
 
+int uiov_dialog_was_drawn(void)
+{
+    if (s_cs_ready != 2) return 0;
+    lock(); int d = D.drawn; unlock();
+    return d;
+}
+
 void uiov_dialog_close(void)
 {
     lock();
     if (D.active) { D.active = 0; D.t_close = GetTickCount64(); D.need_clear = 1; D.fade_close = 1.0f;
                     memcpy(D.last_msg, D.msg, sizeof D.msg); D.last_kind = D.kind; D.last_sel = D.sel; }
     D.result = 0;
+    unlock();
+}
+
+/* Called from cellMsgDialog_tick on the PPU/sysutil thread so controller and
+ * keyboard input still answer a dialog even when the title stops presenting
+ * frames (the render-thread path alone would freeze on the dimmed frame). */
+void uiov_dialog_poll(void)
+{
+    if (s_cs_ready != 2) return;
+    ULONGLONG now = GetTickCount64();
+    static ULONGLONG last_poll;
+    if (now - last_poll < 16) return;
+    last_poll = now;
+    lock();
+    /* While the renderer is drawing the active dialog it already polls input
+     * once per frame; take over only when frames (or the dialog draw) stop. */
+    if ((D.active || D.held) && !(D.t_drawn && now - D.t_drawn < 50))
+        dialog_poll_input_locked(s_last_hwnd, s_last_bbw, s_last_bbh, now);
     unlock();
 }
 
@@ -453,6 +497,8 @@ static int s_nb;
 /* Builds the dialog; returns the button hit rectangles (virtual px). */
 static int build_dialog(const char* msg, int kind, int sel, float alpha, float grow, BtnRect* br)
 {
+    (void)grow;   /* draw the complete dialog on its first frame (no blank band if frames stall) */
+    if (!(alpha > 0.0f)) return 0;
     const float cx = s_vw * 0.5f, cy = UIOV_VW_H * 0.5f;
     float c0[4], c1[4];
     static const float BLUE[3] = { 0.36f, 0.72f, 1.0f };
@@ -461,7 +507,7 @@ static int build_dialog(const char* msg, int kind, int sel, float alpha, float g
     float size = 30.0f, lh = 40.0f; int st[12], ln[12];
     int nl = wrap(msg, size, 720.0f, st, ln);
     if (nl > 5) { size = 25.0f; lh = 33.0f; nl = wrap(msg, size, 760.0f, st, ln); }
-    float bh = (nl * lh + 110.0f) * grow, y0 = cy - bh * 0.5f, y1 = cy + bh * 0.5f, fade = 36.0f;
+    float bh = nl * lh + 110.0f, y0 = cy - bh * 0.5f, y1 = cy + bh * 0.5f, fade = 36.0f;
     /* the band, with soft top/bottom edges */
     rgba(c0, 0, 0, 0, 0); rgba(c1, 0, 0, 0, 0.80f * alpha);
     rect(0, y0 - fade, s_vw, y0, c0, c1, 0);
@@ -476,7 +522,6 @@ static int build_dialog(const char* msg, int kind, int sel, float alpha, float g
         rgba(c1, BLUE[0], BLUE[1], BLUE[2], 0.95f * alpha);
         rect(lx0, y, cx, y + 2, c0, c1, 1); rect(cx, y, lx1, y + 2, c1, c0, 1);
     }
-    if (grow < 0.999f) return 0;
     /* message */
     float ty = y0 + 28.0f; float white[4]; rgba(white, 0.96f, 0.96f, 0.96f, alpha);
     for (int i = 0; i < nl; i++) {
@@ -1188,10 +1233,57 @@ static void fps_only(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU
     fps_build();
     if (s_nv) uiov_draw_list(cl, rtv, bbw, bbh);
 }
+/* Shared input handling for the modal dialog; caller holds s_cs. */
+static void dialog_poll_input_locked(HWND hwnd, unsigned bbw, unsigned bbh, ULONGLONG now)
+{
+    if (!D.active && !D.held) return;
+    unsigned in = read_input(hwnd);
+    /* v168 FIX: 'held' only covers the key that ANSWERED the dialog, until it is released (v164 re-armed it on
+     * every later Space/C/X/Z/Enter/Esc press after any dialog -> the game saw a neutral pad: no jump, WASD dropped). */
+    if (!D.active && D.held && (!(in & (IN_OK | IN_BACK)) || now - D.t_close > 3000)) D.held = 0;
+    if (D.active && now - D.t_open > 200) {
+        unsigned prev = D.prev == 0xFFFFFFFFu ? in : D.prev;
+        unsigned dn = in & ~prev;
+        D.prev = in;
+        /* D-pad / left stick (left/right or up/down), Tab and mouse hover switch Yes/No. */
+        if (D.kind == 2 && (dn & (IN_LEFT | IN_RIGHT | IN_UP | IN_DOWN | IN_TAB))) D.sel ^= 1;
+        int answer = 0;
+        if (dn & IN_OK)   answer = (D.kind == 2 && D.sel == 1) ? 2 : 1;   /* Cross/A confirms */
+        if (dn & IN_BACK) answer = D.kind == 2 ? 2 : 1;                    /* Circle/B cancels/closes */
+        /* mouse: hover selects, click answers (positions from the last frame's layout) */
+        static int s_lbtn;
+        int lb = (hwnd && GetForegroundWindow() == hwnd && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ? 1 : 0;
+        POINT pt; RECT rc;
+        if (hwnd && bbw && bbh && s_nb && GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &rc) &&
+            rc.bottom > 0 && rc.right > 0) {
+            float vx = pt.x * (UIOV_VW_H / (float)rc.bottom), vy = pt.y * (UIOV_VW_H / (float)rc.bottom);
+            vx *= ((float)rc.bottom / rc.right) * ((float)bbw / bbh);   /* client aspect may differ from backbuffer */
+            for (int i = 0; i < s_nb; i++)
+                if (vx >= s_br[i].x0 && vx <= s_br[i].x1 && vy >= s_br[i].y0 && vy <= s_br[i].y1) {
+                    static POINT s_last; if (pt.x != s_last.x || pt.y != s_last.y) D.sel = i;
+                    s_last = pt;
+                    if (lb && !s_lbtn) answer = (D.kind == 2 && i == 1) ? 2 : 1;
+                }
+        }
+        s_lbtn = lb;
+        if (answer) {
+            D.result = answer; D.active = 0; D.t_close = now; D.need_clear = 1; D.held = 1;
+            D.fade_close = 1.0f; memcpy(D.last_msg, D.msg, sizeof D.msg); D.last_kind = D.kind;
+            D.last_sel = answer == 2 && D.kind == 2 ? 1 : 0;
+            fprintf(stderr, "[uiov] dialog answered: %s\n", answer == 1 ? (D.kind == 2 ? "YES" : "OK") : "NO");
+            s_nb = 0;
+        }
+    } else if (D.active) {
+        D.prev = D.prev == 0xFFFFFFFFu ? in : D.prev;
+    }
+}
+
 void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
                  unsigned bbw, unsigned bbh, DXGI_FORMAT rtfmt, HWND hwnd)
 {
     fps_tick();   /* v212 */
+    if (hwnd) s_last_hwnd = hwnd;
+    if (bbw && bbh) { s_last_bbw = bbw; s_last_bbh = bbh; }
     /* v194: settings menu / pause hint (when no system dialog is up) */
     if (!D.active && font_load()) {
         s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
@@ -1215,56 +1307,26 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     lock();
     int active = D.active;
     float a_close = 0.0f;
-    if (!active && D.t_close && now - D.t_close < 140) a_close = D.fade_close * (1.0f - (now - D.t_close) / 140.0f);
+    if (!active && D.t_close && now - D.t_close < 140) {
+        a_close = D.fade_close * (1.0f - (now - D.t_close) / 140.0f);
+        if (!(a_close > 0.0f)) a_close = 0.0f;   /* NaN/negative guard: never keep the dim quad */
+    }
     /* v168: nothing on screen and no answering key to wait for -> no input polling (XInputGetState on empty
      * slots is slow and this runs every frame). */
     if (!active && !D.held && a_close <= 0.0f) { unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt); return; }
-    /* input */
-    unsigned in = read_input(hwnd);
-    /* v168 FIX: 'held' only covers the key that ANSWERED the dialog, until it is released (v164 re-armed it on
-     * every later Space/C/X/Z/Enter/Esc press after any dialog -> the game saw a neutral pad: no jump, WASD dropped). */
-    if (!active && D.held && (!(in & (IN_OK | IN_BACK)) || now - D.t_close > 3000)) D.held = 0;
-    BtnRect br[2]; int nb = 0;
-    if (active && now - D.t_open > 200) {
-        unsigned prev = D.prev == 0xFFFFFFFFu ? in : D.prev;
-        unsigned dn = in & ~prev;
-        D.prev = in;
-        if (D.kind == 2 && (dn & (IN_LEFT | IN_RIGHT | IN_TAB))) D.sel ^= 1;
-        int answer = 0;
-        if (dn & IN_OK)   answer = (D.kind == 2 && D.sel == 1) ? 2 : 1;
-        if (dn & IN_BACK) answer = D.kind == 2 ? 2 : 1;
-        /* mouse: hover selects, click answers (positions from the last frame's layout) */
-        static int s_lbtn;
-        int lb = (hwnd && GetForegroundWindow() == hwnd && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) ? 1 : 0;
-        POINT pt; RECT rc;
-        if (hwnd && s_nb && GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &rc) && rc.bottom > 0) {
-            float vx = pt.x * (UIOV_VW_H / (float)rc.bottom), vy = pt.y * (UIOV_VW_H / (float)rc.bottom);
-            vx *= ((float)rc.bottom / rc.right) * ((float)bbw / bbh);   /* client aspect may differ from backbuffer */
-            for (int i = 0; i < s_nb; i++)
-                if (vx >= s_br[i].x0 && vx <= s_br[i].x1 && vy >= s_br[i].y0 && vy <= s_br[i].y1) {
-                    static POINT s_last; if (pt.x != s_last.x || pt.y != s_last.y) D.sel = i;
-                    s_last = pt;
-                    if (lb && !s_lbtn) answer = (D.kind == 2 && i == 1) ? 2 : 1;
-                }
-        }
-        s_lbtn = lb;
-        if (answer) {
-            D.result = answer; D.active = 0; D.t_close = now; D.need_clear = 1; D.held = 1;
-            D.fade_close = 1.0f; memcpy(D.last_msg, D.msg, sizeof D.msg); D.last_kind = D.kind; D.last_sel = answer == 2 && D.kind == 2 ? 1 : 0;
-            fprintf(stderr, "[uiov] dialog answered: %s\n", answer == 1 ? (D.kind == 2 ? "YES" : "OK") : "NO");
-            active = 0; a_close = 1.0f;
-        }
-        if (!active) s_nb = 0;
-    } else if (active) {
-        D.prev = D.prev == 0xFFFFFFFFu ? in : D.prev;
+    if (active || D.held) dialog_poll_input_locked(hwnd, bbw, bbh, now);
+    active = D.active;
+    a_close = 0.0f;
+    if (!active && D.t_close && now - D.t_close < 140) {
+        a_close = D.fade_close * (1.0f - (now - D.t_close) / 140.0f);
+        if (!(a_close > 0.0f)) a_close = 0.0f;
     }
     if (!active && a_close <= 0.0f) { unlock(); fps_only(dev, cl, rtv, bbw, bbh, rtfmt); return; }
-    char msg[2048]; int kind, sel; float alpha, grow = 1.0f;
+    char msg[2048]; int kind, sel; float alpha;
     if (active) {
         memcpy(msg, D.msg, sizeof msg); kind = D.kind; sel = D.sel;
         float t = (now - D.t_open) / 180.0f; if (t > 1) t = 1;
         alpha = 1.0f - (1.0f - t) * (1.0f - t);
-        grow = 0.85f + 0.15f * alpha; if (t >= 1) grow = 1.0f;
     } else { memcpy(msg, D.last_msg, sizeof msg); kind = D.last_kind; sel = D.last_sel; alpha = a_close; }
     unlock();
 
@@ -1272,9 +1334,13 @@ void uiov_render(ID3D12Device* dev, ID3D12GraphicsCommandList* cl, D3D12_CPU_DES
     s_vbi = (s_vbi + 1) % UIOV_FRAMES;
     s_v = s_vbmap[s_vbi]; s_nv = 0;
     s_k = bbh / UIOV_VW_H; s_vw = bbw / s_k;
-    nb = build_dialog(msg, kind, sel, alpha, grow, br);
-    s_nb = active ? nb : 0;                      /* button rects for next frame's mouse test */
+    BtnRect br[2]; int nb = build_dialog(msg, kind, sel, alpha, 1.0f, br);
+    lock();
+    int still_active = D.active;
+    if (still_active) { D.drawn = 1; D.t_drawn = now; }
+    s_nb = (still_active && nb > 0) ? nb : 0;    /* button rects for next frame's mouse test */
     if (s_nb) memcpy(s_br, br, sizeof(BtnRect) * s_nb);
+    unlock();
     fps_build();   /* v212 */
     if (!s_nv) return;
     uiov_draw_list(cl, rtv, bbw, bbh);
@@ -1322,5 +1388,7 @@ unsigned long long uiov_last_draw_ms(void) { return 0; }
 void uiov_dialog_open(const char* m, int k, int d) { (void)m; (void)k; (void)d; }
 int  uiov_dialog_result(void) { return 0; }
 void uiov_dialog_close(void) {}
+void uiov_dialog_poll(void) {}
+int  uiov_dialog_was_drawn(void) { return 0; }
 int  uiov_pad_gate(void) { return 0; }
 #endif

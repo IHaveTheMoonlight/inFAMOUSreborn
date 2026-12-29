@@ -1770,6 +1770,7 @@ static inline int ppu_native_0027FDF0(ppu_context* ctx) {
         cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r0, 0);
         if (r0 != 0u) {
             r3 = (uint32_t)r0;
+            ctx->lr = 0x0027FE98u;
             ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[3] = r3;
             ctx->gpr[27] = r27; ctx->gpr[28] = r28; ctx->gpr[29] = r29; ctx->cr = cr;
             func_000285A0(ctx);
@@ -1812,8 +1813,10 @@ static inline int ppu_native_0027FDF0(ppu_context* ctx) {
         if (r31 != 1u) goto ret_0027FE58;
     }
 loc_0027FEB0:
+    ctx->lr = 0x0027FEB4u;
     ctx->gpr[3] = r3; ctx->gpr[28] = r28; ctx->gpr[29] = r29; ctx->gpr[31] = r31; ctx->cr = cr;
     func_00354D88(ctx);
+    ctx->lr = 0x0027FEC0u;
     ctx->gpr[3] = r29;
     func_0016DDD8(ctx);
     r3 = (uint32_t)ctx->gpr[3] & 0xFFu;
@@ -1821,9 +1824,11 @@ loc_0027FEB0:
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r3, 0);
     if (r3 == 0u) goto ret_0027FE58;
     r3 = pnh_ld32(vmb, r28 + 0x11Cu);
+    ctx->lr = 0x0027FED8u;
     ctx->gpr[3] = r3; ctx->gpr[27] = r27; ctx->cr = cr;
     func_00114250(ctx);
     r3 = (uint32_t)(r27 + 0x120u);
+    ctx->lr = 0x0027FEE8u;
     ctx->gpr[3] = r3;
     func_00202E98(ctx);
     {
@@ -1938,6 +1943,7 @@ static inline int ppu_native_00354F20(ppu_context* ctx) {
     ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
     ctx->gpr[2] = 0x0078BFC0u;
     const uint32_t r28 = (uint32_t)ctx->gpr[3];
+    ctx->lr = 0x00354F64u;
     ctx->gpr[3] = r29; ctx->gpr[28] = r28; ctx->gpr[29] = r29;
     func_00354D88(ctx);
     const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0x90u;
@@ -1956,7 +1962,7 @@ static inline int ppu_native_00361B78(ppu_context* ctx) {
     const uint32_t r4_0 = (uint32_t)ctx->gpr[4];
     const uint32_t lr = (uint32_t)ctx->lr;
     pnh_st64(vmb, r1_0 - 0x80u, r1_0);
-    const uint32_t r1 = r1_0 - 0x80u;
+    uint32_t r1 = r1_0 - 0x80u;
     uint32_t cr = ctx->cr;
     cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r4_0, 0);
     uint32_t r3 = r3_0, r4 = r4_0, r9 = r3_0;
@@ -1970,10 +1976,11 @@ static inline int ppu_native_00361B78(ppu_context* ctx) {
         ctx->gpr[9] = r9; ctx->cr = cr;
         ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);
         ctx->gpr[2] = 0x0078BFC0u;
+        r1 = (uint32_t)ctx->gpr[1];
         r3 = (uint32_t)ctx->gpr[3]; r4 = (uint32_t)ctx->gpr[4]; r9 = (uint32_t)ctx->gpr[9];
         cr = ctx->cr;
     }
-    const uint32_t r1b = (uint32_t)ctx->gpr[1] + 0x80u;
+    const uint32_t r1b = r1 + 0x80u;
     ctx->lr = lr;
     ctx->gpr[0] = lr; ctx->gpr[1] = r1b; ctx->gpr[3] = r3; ctx->gpr[4] = r4; ctx->gpr[9] = r9;
     ctx->cr = cr;
@@ -2000,6 +2007,7 @@ static inline int ppu_native_0032DC80(ppu_context* ctx) {
     ctx->gpr[4] = r4_0;
     ctx->gpr[7] = r4_0 + 0x202Cu;
     ctx->gpr[9] = 0x80u;
+    ctx->lr = 0x0032DCB4u;
     ctx->gpr[1] = r1; ctx->gpr[29] = r29;
     func_0032DB80(ctx);
     const uint32_t r1b = (uint32_t)ctx->gpr[1];

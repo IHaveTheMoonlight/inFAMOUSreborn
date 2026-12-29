@@ -8017,6 +8017,112 @@ loc_0026141C:
 }
 
 /* ===========================================================================
+ * 7ac. func_004841F0 -- hash-table lookup (Wave 81 profile 0.5% of main
+ *      thread; 276 lifted lines but only the first ~60 are reachable from
+ *      this entry -- the rest is merged adjacent-function dead code).
+ *      Pure leaf, 0 calls; mirrors the 64-bit abs/AND hash check and xer.
+ * =========================================================================*/
+static inline int ppu_native_004841F0(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint64_t r4_0 = ctx->gpr[4];
+    const uint64_t r5_0 = ctx->gpr[5];
+    const uint64_t r6_0 = ctx->gpr[6];
+    const uint64_t r7_0 = ctx->gpr[7];
+    const uint64_t r9_0 = ctx->gpr[9];
+    const uint64_t r10_0 = ctx->gpr[10];
+    const uint64_t r11_0 = ctx->gpr[11];
+    const uint64_t r12_0 = ctx->gpr[12];
+    const uint64_t r28_0 = ctx->gpr[28], r29_0 = ctx->gpr[29], r31_0 = ctx->gpr[31];
+    uint32_t cr = ctx->cr;
+    uint32_t xer = ctx->xer;
+    uint64_t r0 = 0, r3 = ctx->gpr[3], r4 = r4_0, r5 = r5_0, r6 = r6_0, r7 = r7_0, r8 = 0;
+    uint64_t r9 = r9_0, r10 = r10_0, r11 = r11_0, r12 = r12_0;
+    uint64_t r28 = 0, r29 = 0, r31 = 0;
+
+    r8 = pnh_ld32(vmb, (uint32_t)(r3 + 0u));
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r8, 0);
+    if ((cr & 2u) == 0u) goto loc_00484220;
+loc_00484208:
+    r0 = 0;
+loc_0048420C:
+    r3 = (uint32_t)r0;
+    r28 = r28_0; r29 = r29_0; r31 = r31_0;
+    ctx->gpr[0] = r0; ctx->gpr[3] = r3; ctx->gpr[4] = r4; ctx->gpr[5] = r5; ctx->gpr[6] = r6;
+    ctx->gpr[7] = r7; ctx->gpr[8] = r8; ctx->gpr[9] = r9; ctx->gpr[10] = r10; ctx->gpr[11] = r11;
+    ctx->gpr[12] = r12; ctx->gpr[28] = r28; ctx->gpr[29] = r29; ctx->gpr[31] = r31;
+    ctx->cr = cr; ctx->xer = xer;
+    return 1;
+
+loc_00484220:
+    r28 = pnh_ld32(vmb, (uint32_t)(r4 + 0xCu));
+    r29 = pnh_ld32(vmb, (uint32_t)(r4 + 0u));
+    r31 = pnh_ld32(vmb, (uint32_t)(r4 + 4u));
+    r4 = pnh_ld32(vmb, (uint32_t)(r4 + 8u));
+    r11 = r29 ^ r31;
+    r10 = pnh_ld32(vmb, (uint32_t)(r3 + 4u));
+    r0 = r4 ^ r28;
+    r12 = r11 ^ r0;
+    {
+        uint32_t _b = (uint32_t)r8;
+        r9 = (uint64_t)(int64_t)(int32_t)(_b == 0 ? 0 : (uint32_t)r12 / _b);
+    }
+    r9 = (uint64_t)((int64_t)(int32_t)r9 * (int64_t)(int32_t)r8);
+    r9 = r12 - r9;
+    r9 = ppc_rlwinm((uint32_t)r9, 2, 0, 29);
+    r9 = r9 + r10;
+    r9 = (uint32_t)r9;
+    r3 = pnh_ld32(vmb, (uint32_t)(r9 + 0u));
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r3, 0);
+    if ((cr & 2u) == 0u) goto loc_00484274;
+    goto loc_00484208;
+
+loc_00484268:
+    r3 = pnh_ld32(vmb, (uint32_t)(r5 + 0x18u));
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r3, 0);
+    if ((cr & 2u) != 0u) goto loc_00484208;
+
+loc_00484274:
+    r5 = (uint32_t)r3;
+    r0 = r3 + 4u;
+    r11 = (uint32_t)r0;
+    r9 = pnh_ld32(vmb, (uint32_t)(r5 + 0u));
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r9, (int32_t)r12);
+    if ((cr & 2u) == 0u) goto loc_00484268;
+    r0 = pnh_ld32(vmb, (uint32_t)(r11 + 0u));
+    r9 = pnh_ld32(vmb, (uint32_t)(r11 + 8u));
+    r0 = r29 ^ r0;
+    r6 = pnh_ld32(vmb, (uint32_t)(r11 + 0xCu));
+    r9 = r4 ^ r9;
+    r10 = pnh_ld32(vmb, (uint32_t)(r11 + 4u));
+    r11 = (uint64_t)ppc_sraw(&xer, (int32_t)r0, 0x1F);
+    r10 = r31 ^ r10;
+    r7 = r11 ^ r0;
+    r0 = (uint64_t)ppc_sraw(&xer, (int32_t)r9, 0x1F);
+    r7 = r7 - r11;
+    r11 = r0 ^ r9;
+    r6 = r28 ^ r6;
+    r11 = r11 - r0;
+    r0 = (uint64_t)ppc_sraw(&xer, (int32_t)r10, 0x1F);
+    r7 = r7 - 1u;
+    r8 = r0 ^ r10;
+    r11 = r11 - 1u;
+    r8 = r8 - r0;
+    r0 = (uint64_t)ppc_sraw(&xer, (int32_t)r6, 0x1F);
+    r8 = r8 - 1u;
+    r9 = r0 ^ r6;
+    r11 = r11 & r7;
+    r9 = r9 - r0;
+    r9 = r9 - 1u;
+    r9 = r9 & r8;
+    r0 = r9 & r11;
+    cr = (cr & ~(0xFu << 28)) | (pnh_cr_s32((int32_t)r0, 0) << 28);
+    if ((cr & (8u << 28)) == 0u) goto loc_00484268;
+    r0 = r3 + 0x14u;
+    goto loc_0048420C;
+}
+
+/* ===========================================================================
  * 8. func_00221F90 -- Linked-list node processor / BVH query driver
  *    (Wave 55A; #1 non-wait hotspot on Main PPU in Wave 54 profiling).
  *    Inputs:  r1 = SP, r2 = TOC, r3 = context base, r4 = object base,

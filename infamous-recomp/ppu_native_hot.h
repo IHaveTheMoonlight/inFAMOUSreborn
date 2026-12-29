@@ -7072,6 +7072,135 @@ loc_000B13CC:
 }
 
 /* ===========================================================================
+ * 7y. func_003D6130 -- command-list emitter (Wave 76 profile 0.7% of main
+ *     thread; 113 lifted lines, 1 call to 003AA4C0 on the slow path).
+ *     Two loops: per-entry 8-byte command writes, then a 16-bit mask loop.
+ * =========================================================================*/
+static inline int ppu_native_003D6130(ppu_context* ctx) {
+    if (PNH_UNLIKELY(!pnh_gate_ok())) return 0;
+    uint8_t* const vmb = vm_base;
+    const uint64_t r1_0 = ctx->gpr[1];
+    const uint64_t r3_0 = ctx->gpr[3];
+    const uint64_t r4_0 = ctx->gpr[4];
+    const uint64_t r5_0 = ctx->gpr[5];
+    const uint64_t r11_0 = ctx->gpr[11];
+    const uint64_t r28_0 = ctx->gpr[28];
+    const uint64_t r29_0 = ctx->gpr[29];
+    const uint64_t r31_0 = ctx->gpr[31];
+    const uint64_t lr64 = ctx->lr;
+    uint32_t cr = ctx->cr;
+
+    uint64_t r0 = 0, r1 = r1_0 - 0x90u, r3 = 0, r4 = r4_0, r5 = r5_0;
+    uint64_t r7 = 0, r8 = 0, r9 = 0, r10 = 0, r11 = r11_0;
+    uint64_t r28 = r28_0, r29 = r29_0, r31 = r31_0;
+
+    pnh_st64(vmb, (uint32_t)r1, r1_0);
+    r28 = r4_0;
+    r4 = pnh_ld32(vmb, (uint32_t)(r5_0 + 8u));
+    r0 = pnh_ld32(vmb, (uint32_t)(r5_0 + 4u));
+    r9 = r4 + 0x80u;
+    cr = (cr & ~0xFu) | pnh_cr_u32((uint32_t)r9, (uint32_t)r0);
+    r29 = r5_0;
+    r3 = r3_0;
+    r31 = r3_0;
+    r3 = (uint32_t)r5_0;
+    if ((cr & 4u) != 0u) goto loc_003D6268;
+
+loc_003D616C:
+    cr = (cr & ~0xFu) | pnh_cr_s32((int32_t)r28, 0);
+    r28 = ppc_rldicl(r28, 0, 56);
+    r3 = 0;
+    ctx->ctr = (uint32_t)r28;
+    if ((cr & 2u) != 0u) goto loc_003D6204;
+    r4 = pnh_ld32(vmb, (uint32_t)(r29 + 8u));
+    r9 = (uint64_t)(int64_t)(int32_t)r31;
+    r28 = 1;
+    r11 = (uint64_t)(int64_t)(int32_t)r4;
+    r9 = r9 + 2u;
+    r11 = r11 + 4u;
+
+loc_003D61A0:
+    r11 = pnh_ld16(vmb, (uint32_t)(r31 + 2u));
+    r8 = (uint32_t)r4;
+    r0 = pnh_ld8(vmb, (uint32_t)(r31 + 2u));
+    ctx->gpr[6] = r31 + 0x82u;
+    r10 = pnh_ld16(vmb, (uint32_t)(r31 + 0u));
+    r7 = ppc_rlwinm((uint32_t)r11, 0, 28, 31);
+    r0 = ppc_rlwinm((uint32_t)r0, 8, 0, 23);
+    r9 = ppc_rlwinm((uint32_t)r10, 2, 0, 29);
+    r5 = r8 + 0x84u;
+    r11 = ppc_rlwinm((uint32_t)r11, 0, 24, 27);
+    r0 = r0 | r7;
+    r9 = r9 + 0x1740u;
+    r10 = (r10 & 0x20u) ? 0u : (uint64_t)((uint32_t)r28 << (r10 & 0x1Fu));
+    r11 = r11 | r0;
+    r9 = r9 | ((uint64_t)0x4u << 16);
+    r4 = r4 + 8u;
+    r10 = (uint64_t)(int64_t)(int32_t)r10;
+    pnh_st32(vmb, (uint32_t)(r8 + 4u), (uint32_t)r11);
+    pnh_st32(vmb, (uint32_t)(r8 + 0u), (uint32_t)r9);
+    r3 = r3 | r10;
+    pnh_st32(vmb, (uint32_t)(r29 + 8u), (uint32_t)r4);
+    r31 = r31 + 4u;
+    ctx->ctr = ctx->ctr - 1u;
+    if (ctx->ctr != 0u) goto loc_003D61A0;
+
+loc_003D6204:
+    r0 = 0x10u;
+    r8 = 1;
+    r10 = 0x1740u;
+    ctx->ctr = (uint32_t)r0;
+    r7 = 2;
+
+loc_003D6218:
+    r0 = r3 & r8;
+    r8 = ppc_rldicr(r8, 1, 62);
+    cr = (cr & ~0xFu) | ((r0 == 0u) ? 2u : 4u);
+    r0 = r10 | ((uint64_t)0x4u << 16);
+    r10 = r10 + 4u;
+    if ((cr & 2u) == 0u) goto loc_003D6248;
+    r9 = pnh_ld32(vmb, (uint32_t)(r29 + 8u));
+    r11 = (uint32_t)r9;
+    r9 = r9 + 8u;
+    pnh_st32(vmb, (uint32_t)(r29 + 8u), (uint32_t)r9);
+    pnh_st32(vmb, (uint32_t)(r11 + 0u), (uint32_t)r0);
+    pnh_st32(vmb, (uint32_t)(r11 + 4u), (uint32_t)r7);
+
+loc_003D6248:
+    ctx->ctr = ctx->ctr - 1u;
+    if (ctx->ctr != 0u) goto loc_003D6218;
+    ctx->lr = lr64;
+    r1 = r1 + 0x90u;
+    ctx->gpr[0] = lr64;
+    ctx->gpr[1] = r1;
+    ctx->gpr[3] = r3;
+    ctx->gpr[4] = r4;
+    ctx->gpr[5] = r5;
+    ctx->gpr[7] = r7;
+    ctx->gpr[8] = r8;
+    ctx->gpr[9] = r9;
+    ctx->gpr[10] = r10;
+    ctx->gpr[11] = r11;
+    ctx->gpr[28] = r28_0;
+    ctx->gpr[29] = r29_0;
+    ctx->gpr[31] = r31_0;
+    ctx->cr = cr;
+    return 1;
+
+loc_003D6268:
+    r4 = 0x20u;
+    ctx->lr = 0x003D6270u;
+    ctx->gpr[0] = r0; ctx->gpr[1] = r1; ctx->gpr[3] = r3; ctx->gpr[4] = r4;
+    ctx->gpr[9] = r9; ctx->gpr[28] = r28; ctx->gpr[29] = r29; ctx->gpr[31] = r31;
+    ctx->cr = cr;
+    func_003AA4C0(ctx);
+    DRAIN_TRAMPOLINE(ctx);
+    r1 = ctx->gpr[1]; r4 = ctx->gpr[4]; r5 = ctx->gpr[5]; r9 = ctx->gpr[9];
+    r11 = ctx->gpr[11]; r28 = ctx->gpr[28]; r29 = ctx->gpr[29]; r31 = ctx->gpr[31]; cr = ctx->cr;
+    goto loc_003D616C;
+}
+
+/* ===========================================================================
  * 8. func_00221F90 -- Linked-list node processor / BVH query driver
  *    (Wave 55A; #1 non-wait hotspot on Main PPU in Wave 54 profiling).
  *    Inputs:  r1 = SP, r2 = TOC, r3 = context base, r4 = object base,

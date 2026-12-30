@@ -1,0 +1,776 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 kernels for PPU func_000285A0, func_000286D8,
+// func_000DB480 and func_00261360.
+//
+// Source: infamous-recomp/ppu_native_hot.h
+//   - ppu_native_000285A0 (lines 4836-4927): animation job kick/poll wrapper.
+//     Reads the kicked flag at obj+0x694.  A zero flag runs the kick path:
+//     resolve obj+0x614 -> [..] -> +0x8C function descriptor {target, toc},
+//     call it, then re-read obj+0x694 and return (flag ^ 1).  A nonzero flag
+//     polls func_004015D8(obj+0x684); a nonzero low result byte clears the
+//     flag and returns 1, otherwise the flag is re-read and (flag ^ 1) is
+//     returned.  The trainer LOD hook short-circuits to gpr[3] = 1.
+//   - ppu_native_000286D8 (lines 8261-8299): indirect-call wrapper resolving
+//     r6 -> [r6] -> [[r6]+0x14] -> {target, toc} and remapping the call
+//     argument registers r3..r6/r9..r11 and r2 (TOC).
+//   - ppu_native_000DB480 (lines 8356-8417): linked-list lookup through the
+//     TOC context r2-0x7E60.  Fields at r30-0x7FF4 (anchor slot) and
+//     r30-0x8000+4 (head slot) drive a list walk over node+0x88 links,
+//     comparing node+0x78 with r3.  The result pair at stack-0x20 is
+//     {matched_node+0x88, saved_anchor} on a hit and {0x88, saved_anchor} on
+//     a miss; the anchor slot is overwritten with the pair EA in both cases.
+//   - ppu_native_00261360 (lines 7946-8021): SIMD lane-mask builder.  After
+//     func_004B8B58 fills the stack buffer, it masks four aligned 16-byte
+//     stack vectors with palignr-style lane masks and splices the low four
+//     bytes of the aligned source vector into the last four bytes of the
+//     fourth output vector, then prepares the func_0041AF30 call.
+//
+// All kernels operate on a flat guest-memory byte slice (`vm`), use big-endian
+// scalar guest words via std.bytes, use portable std.simd for the 16-byte
+// vector phase, use wrapping 32-bit guest address arithmetic, allocate no heap
+// memory (@budget(max_heap_allocs: 0), @overflow(wrap)), and validate every
+// guest range before mutating `vm`.  ABI stack-frame save/restore and external
+// call targets are represented by explicit plan/result fields; the semantic
+// stack buffers of 00261360 (and 000DB480's result pair) are modelled in vm.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared status and helpers
+// ----------------------------------------------------------------------------
+
+pub const PPU_000285_STATUS_OK: i32 = 0i32
+pub const PPU_000285_STATUS_OOB: i32 = -1i32
+
+@inline
+@overflow(wrap)
+priv fn ppu000285_in_range(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu000285_ld_u32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu000285_st_u32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+// PPC CR0 field encoding for cmpwi value, 0 (LT=8, GT=4, EQ=2, SO=1).
+@inline
+@overflow(wrap)
+priv fn ppu000285_cr0_s32(value: u32) -> u32 {
+    if (value & 0x80000000u32) != 0u32 {
+        8u32
+    } else if value == 0u32 {
+        2u32
+    } else {
+        4u32
+    }
+}
+
+// ============================================================================
+// 1. func_000285A0 -- animation job kick/poll wrapper
+// ============================================================================
+
+pub const PPU_000285A0_OBJ_FLAG_OFF: u32 = 0x694u32
+pub const PPU_000285A0_OBJ_JOB_OFF: u32 = 0x684u32
+pub const PPU_000285A0_OBJ_OWNER_PTR_OFF: u32 = 0x614u32
+pub const PPU_000285A0_VTABLE_OPD_OFF: u32 = 0x8Cu32
+pub const PPU_000285A0_CALL_FUNC_000282C8: u32 = 0x000282C8u32
+pub const PPU_000285A0_CALL_FUNC_00023B00: u32 = 0x00023B00u32
+pub const PPU_000285A0_POST_TOC: u32 = 0x0078BFC0u32
+
+pub const PPU_000285A0_KIND_SKIP: u32 = 0u32
+pub const PPU_000285A0_KIND_KICK: u32 = 1u32
+pub const PPU_000285A0_KIND_POLL: u32 = 2u32
+
+@derive(Copy)
+pub struct Ppu000285A0Plan {
+    pub ok: bool,
+    pub kind: u32,
+    pub obj_ea: u32,
+    pub job_ea: u32,
+    pub kick_flag: u8,
+    pub call_obj_ea: u32,
+    pub call_vtable_ea: u32,
+    pub call_opd_ea: u32,
+    pub call_target_ea: u32,
+    pub call_toc_ea: u32,
+    pub out_gpr3: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu000285a0_empty_plan() -> Ppu000285A0Plan {
+    Ppu000285A0Plan {
+        ok: false,
+        kind: PPU_000285A0_KIND_SKIP,
+        obj_ea: 0u32,
+        job_ea: 0u32,
+        kick_flag: 0u8,
+        call_obj_ea: 0u32,
+        call_vtable_ea: 0u32,
+        call_opd_ea: 0u32,
+        call_target_ea: 0u32,
+        call_toc_ea: 0u32,
+        out_gpr3: 0u32,
+    }
+}
+
+// Entry decision and pointer-chain resolution.
+//   lod_skip == true reproduces infamous_anim_lod_skip(ctx): no guest access,
+//   out_gpr3 = 1, kind = SKIP.
+//   flag != 0 -> kind POLL, job_ea = obj+0x684.
+//   flag == 0 -> kind KICK, resolves the indirect-call descriptor chain.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_000285a0_entry_plan(
+    vm: [u8],
+    obj_ea: u32,
+    lod_skip: bool,
+) -> Ppu000285A0Plan {
+    let res = ppu000285a0_empty_plan()
+    if lod_skip {
+        res.ok = true
+        res.kind = PPU_000285A0_KIND_SKIP
+        res.obj_ea = obj_ea
+        res.out_gpr3 = 1u32
+        return res
+    }
+
+    let flag_ea = obj_ea.wrapping_add(PPU_000285A0_OBJ_FLAG_OFF)
+    if !ppu000285_in_range(vm, flag_ea, 1u64) {
+        return res
+    }
+    let flag = vm[flag_ea.to_u64()]
+    let job_ea = obj_ea.wrapping_add(PPU_000285A0_OBJ_JOB_OFF)
+    res.ok = true
+    res.obj_ea = obj_ea
+    res.job_ea = job_ea
+    res.kick_flag = flag
+    if flag != 0u8 {
+        res.kind = PPU_000285A0_KIND_POLL
+        return res
+    }
+
+    // Kick path:
+    //   r11 = be32[obj+0x614]
+    //   r9  = be32[r11+0]
+    //   r10 = be32[r9+0x8C]
+    //   target = be32[r10], toc = be32[r10+4]
+    let owner_slot_ea = obj_ea.wrapping_add(PPU_000285A0_OBJ_OWNER_PTR_OFF)
+    if !ppu000285_in_range(vm, owner_slot_ea, 4u64) {
+        return ppu000285a0_empty_plan()
+    }
+    let call_obj = ppu000285_ld_u32(vm, owner_slot_ea)
+    if !ppu000285_in_range(vm, call_obj, 4u64) {
+        return ppu000285a0_empty_plan()
+    }
+    let vtable = ppu000285_ld_u32(vm, call_obj)
+    let opd_slot_ea = vtable.wrapping_add(PPU_000285A0_VTABLE_OPD_OFF)
+    if !ppu000285_in_range(vm, opd_slot_ea, 4u64) {
+        return ppu000285a0_empty_plan()
+    }
+    let opd = ppu000285_ld_u32(vm, opd_slot_ea)
+    if !ppu000285_in_range(vm, opd, 8u64) {
+        return ppu000285a0_empty_plan()
+    }
+    let target = ppu000285_ld_u32(vm, opd)
+    let toc = ppu000285_ld_u32(vm, opd.wrapping_add(4u32))
+
+    res.kind = PPU_000285A0_KIND_KICK
+    res.call_obj_ea = call_obj
+    res.call_vtable_ea = vtable
+    res.call_opd_ea = opd
+    res.call_target_ea = target
+    res.call_toc_ea = toc
+    res
+}
+
+// Poll branch after func_004015D8(obj+0x684) returns poll_result.
+//   low byte != 0 -> store 0 at obj+0x694, out_gpr3 = 1, cleared = true
+//   low byte == 0 -> re-read flag, out_gpr3 = flag ^ 1, cleared = false
+// Returns (status, out_gpr3, cleared).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_000285a0_poll_decision(
+    mut vm: [u8],
+    obj_ea: u32,
+    poll_result: u32,
+) -> (i32, u32, bool) {
+    let flag_ea = obj_ea.wrapping_add(PPU_000285A0_OBJ_FLAG_OFF)
+    if !ppu000285_in_range(vm, flag_ea, 1u64) {
+        return (PPU_000285_STATUS_OOB, 0u32, false)
+    }
+    let flag_off = flag_ea.to_u64()
+    if (poll_result & 0xFFu32) != 0u32 {
+        vm[flag_off] = 0u8
+        return (PPU_000285_STATUS_OK, 1u32, true)
+    }
+    let flag = vm[flag_off]
+    (PPU_000285_STATUS_OK, flag.to_u32() ^ 1u32, false)
+}
+
+// Kick branch tail after the indirect call and func_000282C8/func_00023B00:
+// re-read obj+0x694 and return (flag ^ 1).  Returns (status, out_gpr3).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_000285a0_after_kick_result(
+    vm: [u8],
+    obj_ea: u32,
+) -> (i32, u32) {
+    let flag_ea = obj_ea.wrapping_add(PPU_000285A0_OBJ_FLAG_OFF)
+    if !ppu000285_in_range(vm, flag_ea, 1u64) {
+        return (PPU_000285_STATUS_OOB, 0u32)
+    }
+    let flag = vm[flag_ea.to_u64()]
+    (PPU_000285_STATUS_OK, flag.to_u32() ^ 1u32)
+}
+
+// ============================================================================
+// 2. func_000286D8 -- indirect-call wrapper
+// ============================================================================
+
+pub const PPU_000286D8_OBJ_SLOT_OFF: u32 = 0u32
+pub const PPU_000286D8_OPD_SLOT_OFF: u32 = 0x14u32
+pub const PPU_000286D8_FRAME_BYTES: u32 = 0x80u32
+pub const PPU_000286D8_POST_TOC: u32 = 0x0078BFC0u32
+
+@derive(Copy)
+pub struct Ppu000286D8Plan {
+    pub ok: bool,
+    pub stack_frame_ea: u32,
+    pub obj_ea: u32,
+    pub opd_ea: u32,
+    pub target_ea: u32,
+    pub toc_ea: u32,
+    pub call_r3: u32,
+    pub call_r4: u32,
+    pub call_r5: u32,
+    pub call_r6: u32,
+    pub call_r9: u32,
+    pub call_r10: u32,
+    pub call_r11: u32,
+    pub call_r2: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu000286d8_empty_plan() -> Ppu000286D8Plan {
+    Ppu000286D8Plan {
+        ok: false,
+        stack_frame_ea: 0u32,
+        obj_ea: 0u32,
+        opd_ea: 0u32,
+        target_ea: 0u32,
+        toc_ea: 0u32,
+        call_r3: 0u32,
+        call_r4: 0u32,
+        call_r5: 0u32,
+        call_r6: 0u32,
+        call_r9: 0u32,
+        call_r10: 0u32,
+        call_r11: 0u32,
+        call_r2: 0u32,
+    }
+}
+
+// Resolve the indirect call:
+//   r11 = be32[r6+0]
+//   r9  = be32[r11+0x14]
+//   target = be32[r9+0], toc = be32[r9+4]
+// Argument remap performed by the lifted function:
+//   r3  = (u32)r6, r4 = r3, r5 = r4, r6 = r5, r10 = r5,
+//   r9  = r9,     r11 = r11, r2 = toc, r1 = r1_0 - 0x80.
+// The post-call sequence restores r1 and lr, sets r2 = 0x0078BFC0
+// (PPU_000286D8_POST_TOC), and passes through the callee's r3.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_000286d8_resolve_call(
+    vm: [u8],
+    stack_ea: u32,
+    r3: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+) -> Ppu000286D8Plan {
+    let res = ppu000286d8_empty_plan()
+    let obj_slot_ea = r6.wrapping_add(PPU_000286D8_OBJ_SLOT_OFF)
+    if !ppu000285_in_range(vm, obj_slot_ea, 4u64) {
+        return res
+    }
+    let obj = ppu000285_ld_u32(vm, obj_slot_ea)
+    let opd_slot_ea = obj.wrapping_add(PPU_000286D8_OPD_SLOT_OFF)
+    if !ppu000285_in_range(vm, opd_slot_ea, 4u64) {
+        return res
+    }
+    let opd = ppu000285_ld_u32(vm, opd_slot_ea)
+    if !ppu000285_in_range(vm, opd, 8u64) {
+        return res
+    }
+    let target = ppu000285_ld_u32(vm, opd)
+    let toc = ppu000285_ld_u32(vm, opd.wrapping_add(4u32))
+
+    res.ok = true
+    res.stack_frame_ea = stack_ea.wrapping_sub(PPU_000286D8_FRAME_BYTES)
+    res.obj_ea = obj
+    res.opd_ea = opd
+    res.target_ea = target
+    res.toc_ea = toc
+    res.call_r3 = r6
+    res.call_r4 = r3
+    res.call_r5 = r4
+    res.call_r6 = r5
+    res.call_r9 = opd
+    res.call_r10 = r5
+    res.call_r11 = obj
+    res.call_r2 = toc
+    res
+}
+
+// ============================================================================
+// 3. func_000DB480 -- linked-list lookup
+// ============================================================================
+
+pub const PPU_000DB480_TOC_CTX_OFF: u32 = 0x7E60u32
+pub const PPU_000DB480_TOC_ANCHOR_OFF: u32 = 0x7FF4u32
+pub const PPU_000DB480_TOC_HEAD_OFF: u32 = 0x8000u32
+pub const PPU_000DB480_NODE_KEY_OFF: u32 = 0x78u32
+pub const PPU_000DB480_NODE_NEXT_OFF: u32 = 0x88u32
+pub const PPU_000DB480_HEAD_SLOT_BIAS: u32 = 4u32
+pub const PPU_000DB480_PAIR_STACK_BACK: u32 = 0x20u32
+pub const PPU_000DB480_NULL_CURSOR: u32 = 0x88u32
+pub const PPU_000DB480_CR0_EQ: u32 = 2u32
+
+@derive(Copy)
+pub struct Ppu000DB480Result {
+    pub ok: bool,
+    pub found: bool,
+    pub node_ea: u32,
+    pub pair_ea: u32,
+    pub pair_cursor_ea: u32,
+    pub saved_head: u32,
+    pub toc_obj_ea: u32,
+    pub anchor_slot_ea: u32,
+    pub head_slot_ea: u32,
+    pub call_r0: u64,
+    pub call_r11: u32,
+    pub call_r30: u32,
+    pub call_r3: u32,
+    pub call_r8: u32,
+    pub call_cr0: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu000db480_empty_result() -> Ppu000DB480Result {
+    Ppu000DB480Result {
+        ok: false,
+        found: false,
+        node_ea: 0u32,
+        pair_ea: 0u32,
+        pair_cursor_ea: 0u32,
+        saved_head: 0u32,
+        toc_obj_ea: 0u32,
+        anchor_slot_ea: 0u32,
+        head_slot_ea: 0u32,
+        call_r0: 0u64,
+        call_r11: 0u32,
+        call_r30: 0u32,
+        call_r3: 0u32,
+        call_r8: 0u32,
+        call_cr0: 0u32,
+    }
+}
+
+// Pure-memory linked-list lookup:
+//   r30 = be32[toc-0x7E60]
+//   anchor_slot = be32[r30-0x7FF4]
+//   head_slot   = be32[r30-0x8000] + 4
+//   saved_head  = be32[anchor_slot]
+//   pair_ea     = stack_ea - 0x20   (lifted r1+0x70)
+//   st32[anchor_slot] = pair_ea
+//   for node = be32[cursor]; node != 0; cursor = node+0x88:
+//       if be32[node+0x78] == key: hit, pair[0] = node+0x88
+//   miss: pair[0] = 0x88 (0+0x88), returned node = 0
+//   pair[1] = saved_head in both cases.
+// The call-plan fields mirror the func_00488EB8 arguments and return values.
+// All guest reads/writes are validated before any mutation.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_000db480_lookup(
+    mut vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    key: u32,
+    lr: u64,
+) -> Ppu000DB480Result {
+    let res = ppu000db480_empty_result()
+    let toc_ctx_slot_ea = toc_ea.wrapping_sub(PPU_000DB480_TOC_CTX_OFF)
+    if !ppu000285_in_range(vm, toc_ctx_slot_ea, 4u64) {
+        return res
+    }
+    let toc_obj = ppu000285_ld_u32(vm, toc_ctx_slot_ea)
+
+    let anchor_ptr_slot_ea = toc_obj.wrapping_sub(PPU_000DB480_TOC_ANCHOR_OFF)
+    let head_ptr_slot_ea = toc_obj.wrapping_sub(PPU_000DB480_TOC_HEAD_OFF)
+    if !ppu000285_in_range(vm, anchor_ptr_slot_ea, 4u64)
+        || !ppu000285_in_range(vm, head_ptr_slot_ea, 4u64) {
+        return res
+    }
+    let anchor_slot = ppu000285_ld_u32(vm, anchor_ptr_slot_ea)
+    let head_slot = ppu000285_ld_u32(vm, head_ptr_slot_ea)
+        .wrapping_add(PPU_000DB480_HEAD_SLOT_BIAS)
+
+    if !ppu000285_in_range(vm, anchor_slot, 4u64) {
+        return res
+    }
+    let saved_head = ppu000285_ld_u32(vm, anchor_slot)
+    let pair_ea = stack_ea.wrapping_sub(PPU_000DB480_PAIR_STACK_BACK)
+    if !ppu000285_in_range(vm, pair_ea, 8u64) {
+        return res
+    }
+
+    let cursor_slot_ea = head_slot
+    let found = false
+    let node_ea = 0u32
+    let pair_cursor_ea = PPU_000DB480_NULL_CURSOR
+    // r0 starts as lr64; each visited node overwrites it with the node key
+    // (zero-extended).  On a miss it keeps the last visited key, or lr64 when
+    // the list was empty.
+    let call_r0 = lr
+    let searching = true
+    while searching {
+        if !ppu000285_in_range(vm, cursor_slot_ea, 4u64) {
+            return ppu000db480_empty_result()
+        }
+        let node = ppu000285_ld_u32(vm, cursor_slot_ea)
+        if node == 0u32 {
+            pair_cursor_ea = PPU_000DB480_NULL_CURSOR
+            searching = false
+        } else {
+            let key_ea = node.wrapping_add(PPU_000DB480_NODE_KEY_OFF)
+            if !ppu000285_in_range(vm, key_ea, 4u64) {
+                return ppu000db480_empty_result()
+            }
+            let node_key = ppu000285_ld_u32(vm, key_ea)
+            call_r0 = node_key.to_u64()
+            if node_key == key {
+                found = true
+                node_ea = node
+                pair_cursor_ea = node.wrapping_add(PPU_000DB480_NODE_NEXT_OFF)
+                searching = false
+            } else {
+                cursor_slot_ea = node.wrapping_add(PPU_000DB480_NODE_NEXT_OFF)
+            }
+        }
+    }
+
+    // Lifted order: anchor slot write before the walk, then pair[0], pair[1].
+    ppu000285_st_u32(mut vm, anchor_slot, pair_ea)
+    ppu000285_st_u32(mut vm, pair_ea, pair_cursor_ea)
+    ppu000285_st_u32(mut vm, pair_ea.wrapping_add(4u32), saved_head)
+
+    res.ok = true
+    res.found = found
+    res.node_ea = node_ea
+    res.pair_ea = pair_ea
+    res.pair_cursor_ea = pair_cursor_ea
+    res.saved_head = saved_head
+    res.toc_obj_ea = toc_obj
+    res.anchor_slot_ea = anchor_slot
+    res.head_slot_ea = head_slot
+    res.call_r0 = call_r0
+    res.call_r11 = node_ea
+    res.call_r30 = toc_obj
+    res.call_r3 = pair_ea
+    res.call_r8 = pair_ea
+    res.call_cr0 = PPU_000DB480_CR0_EQ
+    res
+}
+
+// ============================================================================
+// 4. func_00261360 -- SIMD lane-mask builder
+// ============================================================================
+
+pub const PPU_00261360_TOC_CTX_OFF: u32 = 0x7C2Cu32
+pub const PPU_00261360_TOC_SOURCE_OFF: u32 = 0x7DB8u32
+pub const PPU_00261360_TOC_GLOBAL_SLOT_OFF: u32 = 0x7FD8u32
+pub const PPU_00261360_FRAME_BYTES: u32 = 0x100u32
+pub const PPU_00261360_BUFFER_OFF: u32 = 0xB0u32
+pub const PPU_00261360_OUT0_OFF: u32 = 0x70u32
+pub const PPU_00261360_OUT1_OFF: u32 = 0x80u32
+pub const PPU_00261360_OUT2_OFF: u32 = 0x90u32
+pub const PPU_00261360_OUT3_OFF: u32 = 0xA0u32
+pub const PPU_00261360_IN0_OFF: u32 = 0xB0u32
+pub const PPU_00261360_IN1_OFF: u32 = 0xC0u32
+pub const PPU_00261360_IN2_OFF: u32 = 0xD0u32
+pub const PPU_00261360_IN3_OFF: u32 = 0xE0u32
+pub const PPU_00261360_CALL_R9: u32 = 0xA0u32
+pub const PPU_00261360_CALL_R0: u32 = 0x90u32
+pub const PPU_00261360_ALIGN_MASK: u32 = 0xFFFFFFF0u32
+
+@derive(Copy)
+pub struct Ppu00261360EntryPlan {
+    pub ok: bool,
+    pub skip: bool,
+    pub toc_obj_ea: u32,
+    pub r4_orig: u32,
+    pub r5_ea: u32,
+    pub call_r3_buffer_ea: u32,
+    pub call_r4_value: u32,
+    pub call_cr0: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00261360_empty_entry_plan() -> Ppu00261360EntryPlan {
+    Ppu00261360EntryPlan {
+        ok: false,
+        skip: false,
+        toc_obj_ea: 0u32,
+        r4_orig: 0u32,
+        r5_ea: 0u32,
+        call_r3_buffer_ea: 0u32,
+        call_r4_value: 0u32,
+        call_cr0: 0u32,
+    }
+}
+
+@derive(Copy)
+pub struct Ppu00261360PostPlan {
+    pub ok: bool,
+    pub toc_obj_ea: u32,
+    pub source_ea: u32,
+    pub global_slot_ea: u32,
+    pub call_r3: u32,
+    pub call_r4: u32,
+    pub call_r5_out_ea: u32,
+    pub call_r9: u32,
+    pub call_r0: u32,
+    pub call_r31: u32,
+    pub call_cr0: u32,
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00261360_empty_post_plan() -> Ppu00261360PostPlan {
+    Ppu00261360PostPlan {
+        ok: false,
+        toc_obj_ea: 0u32,
+        source_ea: 0u32,
+        global_slot_ea: 0u32,
+        call_r3: 0u32,
+        call_r4: 0u32,
+        call_r5_out_ea: 0u32,
+        call_r9: 0u32,
+        call_r0: 0u32,
+        call_r31: 0u32,
+        call_cr0: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00261360_stack_aligned(stack_ea: u32, frame_off: u32) -> u32 {
+    let frame_ea = stack_ea.wrapping_sub(PPU_00261360_FRAME_BYTES)
+    frame_ea.wrapping_add(frame_off) & PPU_00261360_ALIGN_MASK
+}
+
+// Entry decision before func_004B8B58:
+//   r30 = be32[toc-0x7C2C] (read even when the sign gate skips the body)
+//   r31 = r4
+//   cr0 = cmpwi r4, 0; if r4 < 0 skip everything (no r5 read)
+//   else call_r4_value = be32[r5], call_r3_buffer_ea = stack_ea - 0x50
+//   (lifted r1+0xB0 with r1 = stack_ea - 0x100).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_00261360_entry_plan(
+    vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r4: u32,
+    r5_ea: u32,
+) -> Ppu00261360EntryPlan {
+    let res = ppu00261360_empty_entry_plan()
+    let toc_obj_slot_ea = toc_ea.wrapping_sub(PPU_00261360_TOC_CTX_OFF)
+    if !ppu000285_in_range(vm, toc_obj_slot_ea, 4u64) {
+        return res
+    }
+    let toc_obj = ppu000285_ld_u32(vm, toc_obj_slot_ea)
+
+    res.ok = true
+    res.toc_obj_ea = toc_obj
+    res.r4_orig = r4
+    res.r5_ea = r5_ea
+    // Lifted r3 = r1 + 0xB0 is passed unaligned to func_004B8B58; only the
+    // vector loads later mask it with & ~0xF.
+    let frame_ea = stack_ea.wrapping_sub(PPU_00261360_FRAME_BYTES)
+    res.call_r3_buffer_ea = frame_ea.wrapping_add(PPU_00261360_BUFFER_OFF)
+    res.call_cr0 = ppu000285_cr0_s32(r4)
+    if (r4 & 0x80000000u32) != 0u32 {
+        res.skip = true
+        return res
+    }
+    if !ppu000285_in_range(vm, r5_ea, 4u64) {
+        return ppu00261360_empty_entry_plan()
+    }
+    res.call_r4_value = ppu000285_ld_u32(vm, r5_ea)
+    res
+}
+
+// Post-func_004B8B58 resolution:
+//   r9  = be32[r30-0x7DB8]   (source vector EA, masked in build_masks)
+//   r11 = be32[r30-0x7FD8]
+//   call_r3 = be32[r11+0]
+//   call_r5_out_ea = aligned(stack_ea-0x100+0x70)
+//   call_r4 = r4, call_r31 = r4, call_r9 = 0xA0, call_r0 = 0x90,
+//   call_cr0 = cmpwi r4, 0.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_00261360_post_plan(
+    vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r4: u32,
+) -> Ppu00261360PostPlan {
+    let res = ppu00261360_empty_post_plan()
+    let toc_obj_slot_ea = toc_ea.wrapping_sub(PPU_00261360_TOC_CTX_OFF)
+    if !ppu000285_in_range(vm, toc_obj_slot_ea, 4u64) {
+        return res
+    }
+    let toc_obj = ppu000285_ld_u32(vm, toc_obj_slot_ea)
+    let source_slot_ea = toc_obj.wrapping_sub(PPU_00261360_TOC_SOURCE_OFF)
+    let global_slot_ptr_ea = toc_obj.wrapping_sub(PPU_00261360_TOC_GLOBAL_SLOT_OFF)
+    if !ppu000285_in_range(vm, source_slot_ea, 4u64)
+        || !ppu000285_in_range(vm, global_slot_ptr_ea, 4u64) {
+        return res
+    }
+    let source_ea = ppu000285_ld_u32(vm, source_slot_ea)
+    let global_slot_ea = ppu000285_ld_u32(vm, global_slot_ptr_ea)
+    if !ppu000285_in_range(vm, global_slot_ea, 4u64) {
+        return res
+    }
+    let call_r3 = ppu000285_ld_u32(vm, global_slot_ea)
+    let out0_ea = ppu00261360_stack_aligned(stack_ea, PPU_00261360_OUT0_OFF)
+
+    res.ok = true
+    res.toc_obj_ea = toc_obj
+    res.source_ea = source_ea
+    res.global_slot_ea = global_slot_ea
+    res.call_r3 = call_r3
+    res.call_r4 = r4
+    res.call_r5_out_ea = out0_ea
+    res.call_r9 = PPU_00261360_CALL_R9
+    res.call_r0 = PPU_00261360_CALL_R0
+    res.call_r31 = r4
+    res.call_cr0 = ppu000285_cr0_s32(r4)
+    res
+}
+
+// Exact 16-byte lane-mask / blend phase of ppu_native_00261360:
+//   v0  = load(in_b0) & mask_keep12        -> store at out0 (frame+0x70)
+//   v13 = load(in_c0) & mask_keep12        -> store at out1 (frame+0x80)
+//   v12 = load(in_d0) & mask_keep12        -> store at out2 (frame+0x90)
+//   v11 = (load(in_e0) & mask_keep12)
+//       | (splat_lane0(load(source)) & mask_last4) -> store at out3 (frame+0xA0)
+// where mask_keep12 = alignr(FF..FF, 00..00, 4) = 12 x FF, 4 x 00 and
+// mask_last4 = alignr(00..00, FF..FF, 4) = 12 x 00, 4 x FF.
+// Source and all four stack inputs/outputs use the lifted & ~0xF masks.
+// Returns PPU_000285_STATUS_OK or PPU_000285_STATUS_OOB (no writes on OOB).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_00261360_build_masks(
+    mut vm: [u8],
+    stack_ea: u32,
+    source_ea: u32,
+) -> i32 {
+    let source_base = source_ea & PPU_00261360_ALIGN_MASK
+    let in_b0 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_IN0_OFF)
+    let in_c0 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_IN1_OFF)
+    let in_d0 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_IN2_OFF)
+    let in_e0 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_IN3_OFF)
+    let out_70 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_OUT0_OFF)
+    let out_80 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_OUT1_OFF)
+    let out_90 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_OUT2_OFF)
+    let out_a0 = ppu00261360_stack_aligned(stack_ea, PPU_00261360_OUT3_OFF)
+
+    if !ppu000285_in_range(vm, source_base, 16u64)
+        || !ppu000285_in_range(vm, in_b0, 16u64)
+        || !ppu000285_in_range(vm, in_c0, 16u64)
+        || !ppu000285_in_range(vm, in_d0, 16u64)
+        || !ppu000285_in_range(vm, in_e0, 16u64)
+        || !ppu000285_in_range(vm, out_70, 16u64)
+        || !ppu000285_in_range(vm, out_80, 16u64)
+        || !ppu000285_in_range(vm, out_90, 16u64)
+        || !ppu000285_in_range(vm, out_a0, 16u64) {
+        return PPU_000285_STATUS_OOB
+    }
+
+    // Load every input before the first store, matching the lifted order.
+    let src_vec = std.simd.u8x16.load(vm, source_base.to_u64())
+    let in_e0_vec = std.simd.u8x16.load(vm, in_e0.to_u64())
+    let in_d0_vec = std.simd.u8x16.load(vm, in_d0.to_u64())
+    let in_c0_vec = std.simd.u8x16.load(vm, in_c0.to_u64())
+    let in_b0_vec = std.simd.u8x16.load(vm, in_b0.to_u64())
+
+    let ones = std.simd.u8x16.splat(0xFFu8)
+    let zeros = std.simd.u8x16.splat(0u8)
+    let mask_keep12 = std.simd.u8x16.alignr(ones, zeros, 4u32)
+    let mask_last4 = std.simd.u8x16.alignr(zeros, ones, 4u32)
+    let splat_idx = std.simd.u8x16.from_array([
+        0u8, 1u8, 2u8, 3u8,
+        0u8, 1u8, 2u8, 3u8,
+        0u8, 1u8, 2u8, 3u8,
+        0u8, 1u8, 2u8, 3u8,
+    ])
+    let lane0_splat = std.simd.u8x16.swizzle(src_vec, splat_idx)
+
+    let out_v0 = in_b0_vec & mask_keep12
+    let out_v13 = in_c0_vec & mask_keep12
+    let out_v12 = in_d0_vec & mask_keep12
+    let out_v11 = (in_e0_vec & mask_keep12) | (lane0_splat & mask_last4)
+
+    std.simd.u8x16.store(out_v0, mut vm, out_70.to_u64())
+    std.simd.u8x16.store(out_v13, mut vm, out_80.to_u64())
+    std.simd.u8x16.store(out_v12, mut vm, out_90.to_u64())
+    std.simd.u8x16.store(out_v11, mut vm, out_a0.to_u64())
+    PPU_000285_STATUS_OK
+}
+
+// Convenience kernel for the full post-call pure-memory phase: resolves the
+// post_plan and, when valid, performs build_masks atomically.  `ok` is false
+// on any OOB (including a source vector whose aligned 16-byte range is OOB).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_00261360_apply_post_call(
+    mut vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r4: u32,
+) -> Ppu00261360PostPlan {
+    let plan = native_00261360_post_plan(vm, stack_ea, toc_ea, r4)
+    if !plan.ok {
+        return plan
+    }
+    // Verify the aligned output base computed by post_plan with the same
+    // wrapping 32-bit guest address arithmetic.
+    let expected_out0 = stack_ea
+        .wrapping_sub(PPU_00261360_FRAME_BYTES - PPU_00261360_OUT0_OFF)
+        & PPU_00261360_ALIGN_MASK
+    if plan.call_r5_out_ea != expected_out0 {
+        plan.ok = false
+        return plan
+    }
+    let rc = native_00261360_build_masks(mut vm, stack_ea, plan.source_ea)
+    if rc != PPU_000285_STATUS_OK {
+        plan.ok = false
+    }
+    plan
+}

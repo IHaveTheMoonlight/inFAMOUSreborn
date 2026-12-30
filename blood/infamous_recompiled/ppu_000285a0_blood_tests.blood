@@ -1,0 +1,807 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, edge-case, bounds & zero-allocation tests for
+// ppu_000285a0_blood.blood (func_000285A0, func_000286D8, func_000DB480 and
+// func_00261360).
+//
+// Every test name contains "000285" so
+//   blood test infamous_recompiled -k 000285
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn t_285a0_entry(vm: [u8], obj_ea: u32, lod_skip: bool) -> Ppu000285A0Plan {
+    native_000285a0_entry_plan(vm, obj_ea, lod_skip)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_285a0_poll(mut vm: [u8], obj_ea: u32, poll_result: u32) -> (i32, u32, bool) {
+    native_000285a0_poll_decision(mut vm, obj_ea, poll_result)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_285a0_after_kick(vm: [u8], obj_ea: u32) -> (i32, u32) {
+    native_000285a0_after_kick_result(vm, obj_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_286d8_resolve(
+    vm: [u8],
+    stack_ea: u32,
+    r3: u32,
+    r4: u32,
+    r5: u32,
+    r6: u32,
+) -> Ppu000286D8Plan {
+    native_000286d8_resolve_call(vm, stack_ea, r3, r4, r5, r6)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_db480_lookup(
+    mut vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    key: u32,
+    lr: u64,
+) -> Ppu000DB480Result {
+    native_000db480_lookup(mut vm, stack_ea, toc_ea, key, lr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_00261360_entry(
+    vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r4: u32,
+    r5_ea: u32,
+) -> Ppu00261360EntryPlan {
+    native_00261360_entry_plan(vm, stack_ea, toc_ea, r4, r5_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_00261360_post(
+    vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r4: u32,
+) -> Ppu00261360PostPlan {
+    native_00261360_post_plan(vm, stack_ea, toc_ea, r4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_00261360_masks(mut vm: [u8], stack_ea: u32, source_ea: u32) -> i32 {
+    native_00261360_build_masks(mut vm, stack_ea, source_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_00261360_apply(
+    mut vm: [u8],
+    stack_ea: u32,
+    toc_ea: u32,
+    r4: u32,
+) -> Ppu00261360PostPlan {
+    native_00261360_apply_post_call(mut vm, stack_ea, toc_ea, r4)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t_put_u8(mut vm: [u8], ea: u32, value: u8) {
+    vm[ea.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get_u8(vm: [u8], ea: u32) -> u8 {
+    vm[ea.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+priv fn t_put_u32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t_get_u32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@overflow(wrap)
+priv fn t_fill_span(mut vm: [u8], ea: u32, count: u64, value: u8) {
+    let i: u64 = 0u64
+    while i < count {
+        vm[ea.to_u64() + i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn t_fill_block_pattern(mut vm: [u8], ea: u32, start: u32) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        vm[ea.to_u64() + i] = (start + i.to_u32()).to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn t_db480_setup(
+    mut vm: [u8],
+    toc_ea: u32,
+    r30: u32,
+    anchor_slot: u32,
+    head_base: u32,
+    old_head: u32,
+) {
+    t_put_u32(mut vm, toc_ea - 0x7E60u32, r30)
+    t_put_u32(mut vm, r30 - 0x7FF4u32, anchor_slot)
+    t_put_u32(mut vm, r30 - 0x8000u32, head_base)
+    t_put_u32(mut vm, anchor_slot, old_head)
+}
+
+// ----------------------------------------------------------------------------
+// 1. func_000285A0 entry plan
+// ----------------------------------------------------------------------------
+
+test "ppu_000285 000285a0 entry plan skip, poll, kick chain, and OOB" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    let obj: u32 = 0x200u32
+
+    // Trainer LOD hook short-circuits before any guest memory access.
+    let skip_plan = t_285a0_entry(vm, 0xFFFF0000u32, true)
+    assert skip_plan.ok
+    assert skip_plan.kind == PPU_000285A0_KIND_SKIP
+    assert skip_plan.out_gpr3 == 1u32
+    assert skip_plan.obj_ea == 0xFFFF0000u32
+
+    // flag == 0 -> kick path resolves obj+0x614 -> [..] -> +0x8C OPD.
+    t_put_u8(mut vm, obj + 0x694u32, 0u8)
+    let owner: u32 = 0x300u32
+    let vtable: u32 = 0x400u32
+    let opd: u32 = 0x500u32
+    t_put_u32(mut vm, obj + 0x614u32, owner)
+    t_put_u32(mut vm, owner, vtable)
+    t_put_u32(mut vm, vtable + 0x8Cu32, opd)
+    t_put_u32(mut vm, opd, 0x12345678u32)
+    t_put_u32(mut vm, opd + 4u32, 0x9ABCDEF0u32)
+
+    let kick = t_285a0_entry(vm, obj, false)
+    assert kick.ok
+    assert kick.kind == PPU_000285A0_KIND_KICK
+    assert kick.obj_ea == obj
+    assert kick.job_ea == obj + 0x684u32
+    assert kick.kick_flag == 0u8
+    assert kick.call_obj_ea == owner
+    assert kick.call_vtable_ea == vtable
+    assert kick.call_opd_ea == opd
+    assert kick.call_target_ea == 0x12345678u32
+    assert kick.call_toc_ea == 0x9ABCDEF0u32
+    assert kick.out_gpr3 == 0u32
+
+    // Any nonzero flag -> poll path (job = obj+0x684), no descriptor reads.
+    t_put_u8(mut vm, obj + 0x694u32, 1u8)
+    let poll1 = t_285a0_entry(vm, obj, false)
+    assert poll1.ok
+    assert poll1.kind == PPU_000285A0_KIND_POLL
+    assert poll1.kick_flag == 1u8
+    assert poll1.job_ea == obj + 0x684u32
+    assert poll1.call_target_ea == 0u32 && poll1.call_toc_ea == 0u32
+    t_put_u8(mut vm, obj + 0x694u32, 0xFFu8)
+    let poll2 = t_285a0_entry(vm, obj, false)
+    assert poll2.ok && poll2.kind == PPU_000285A0_KIND_POLL
+    assert poll2.kick_flag == 0xFFu8
+
+    // OOB flag byte.
+    let oob_obj: u32 = 4096u32 - 0x694u32 + 1u32
+    assert !t_285a0_entry(vm, oob_obj, false).ok
+
+    // OOB pointer chain at each hop.
+    t_put_u8(mut vm, obj + 0x694u32, 0u8)
+    t_put_u32(mut vm, obj + 0x614u32, 4094u32)
+    assert !t_285a0_entry(vm, obj, false).ok
+    t_put_u32(mut vm, obj + 0x614u32, owner)
+    t_put_u32(mut vm, owner, 4092u32)
+    assert !t_285a0_entry(vm, obj, false).ok
+    t_put_u32(mut vm, owner, vtable)
+    t_put_u32(mut vm, vtable + 0x8Cu32, 4092u32)
+    assert !t_285a0_entry(vm, obj, false).ok
+    t_put_u32(mut vm, vtable + 0x8Cu32, 0xFFFFFFFCu32)
+    assert !t_285a0_entry(vm, obj, false).ok
+}
+
+// ----------------------------------------------------------------------------
+// 2. func_000285A0 poll decision and kick tail
+// ----------------------------------------------------------------------------
+
+test "ppu_000285 000285a0 poll decision and after-kick flag semantics" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    let obj: u32 = 0x100u32
+    let flag_ea = obj + 0x694u32
+
+    // Low byte 0 -> re-read flag, return flag ^ 1, do not clear.
+    t_put_u8(mut vm, flag_ea, 1u8)
+    let (s0, g0, c0) = t_285a0_poll(mut vm, obj, 0u32)
+    assert s0 == 0i32 && g0 == 0u32 && !c0
+    assert t_get_u8(vm, flag_ea) == 1u8
+    let (s1, g1, c1) = t_285a0_poll(mut vm, obj, 0x100u32)
+    assert s1 == 0i32 && g1 == 0u32 && !c1
+    assert t_get_u8(vm, flag_ea) == 1u8
+
+    // Low byte nonzero -> clear flag to 0 and return gpr3 = 1.
+    let (s2, g2, c2) = t_285a0_poll(mut vm, obj, 0xFFFFFF01u32)
+    assert s2 == 0i32 && g2 == 1u32 && c2
+    assert t_get_u8(vm, flag_ea) == 0u8
+
+    // Non-0/1 flag preserves exact xor value on the zero-result branch.
+    t_put_u8(mut vm, flag_ea, 2u8)
+    let (s3, g3, c3) = t_285a0_poll(mut vm, obj, 0x200u32)
+    assert s3 == 0i32 && g3 == 3u32 && !c3
+    assert t_get_u8(vm, flag_ea) == 2u8
+    t_put_u8(mut vm, flag_ea, 0u8)
+    let (s4, g4, c4) = t_285a0_poll(mut vm, obj, 0u32)
+    assert s4 == 0i32 && g4 == 1u32 && !c4
+
+    // Kick tail re-reads flag and returns flag ^ 1.
+    t_put_u8(mut vm, flag_ea, 0u8)
+    let (ks0, kg0) = t_285a0_after_kick(vm, obj)
+    assert ks0 == 0i32 && kg0 == 1u32
+    t_put_u8(mut vm, flag_ea, 1u8)
+    let (ks1, kg1) = t_285a0_after_kick(vm, obj)
+    assert ks1 == 0i32 && kg1 == 0u32
+    t_put_u8(mut vm, flag_ea, 0x55u8)
+    let (ks2, kg2) = t_285a0_after_kick(vm, obj)
+    assert ks2 == 0i32 && kg2 == 0x54u32
+
+    // OOB flag access is rejected without mutation.
+    let bad_obj: u32 = 2048u32 - 0x694u32 + 1u32
+    let (bs, bg, bc) = t_285a0_poll(mut vm, bad_obj, 1u32)
+    assert bs == -1i32 && bg == 0u32 && !bc
+    let (bk, bkg) = t_285a0_after_kick(vm, bad_obj)
+    assert bk == -1i32 && bkg == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 3. func_000286D8 indirect-call plan
+// ----------------------------------------------------------------------------
+
+test "ppu_000285 000286d8 indirect call plan resolution and OOB" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    let r6: u32 = 0x100u32
+    let obj: u32 = 0x200u32
+    let opd: u32 = 0x300u32
+    t_put_u32(mut vm, r6, obj)
+    t_put_u32(mut vm, obj + 0x14u32, opd)
+    t_put_u32(mut vm, opd, 0x11223344u32)
+    t_put_u32(mut vm, opd + 4u32, 0x55667788u32)
+
+    let p = t_286d8_resolve(vm, 0x800u32, 0xAAu32, 0xBBu32, 0xCCu32, r6)
+    assert p.ok
+    assert p.stack_frame_ea == 0x780u32
+    assert p.obj_ea == obj && p.opd_ea == opd
+    assert p.target_ea == 0x11223344u32
+    assert p.toc_ea == 0x55667788u32
+    assert p.call_r3 == r6
+    assert p.call_r4 == 0xAAu32
+    assert p.call_r5 == 0xBBu32
+    assert p.call_r6 == 0xCCu32
+    assert p.call_r9 == opd
+    assert p.call_r10 == 0xCCu32
+    assert p.call_r11 == obj
+    assert p.call_r2 == 0x55667788u32
+    assert PPU_000286D8_POST_TOC == 0x0078BFC0u32
+
+    // Wrapping stack frame arithmetic.
+    let wrap = t_286d8_resolve(vm, 0x10u32, 0u32, 0u32, 0u32, r6)
+    assert wrap.ok && wrap.stack_frame_ea == 0xFFFFFF90u32
+
+    // OOB r6 slot, obj+0x14, and OPD 8-byte range.
+    assert !t_286d8_resolve(vm, 0x800u32, 0u32, 0u32, 0u32, 4094u32).ok
+    t_put_u32(mut vm, r6, 4080u32)
+    assert !t_286d8_resolve(vm, 0x800u32, 0u32, 0u32, 0u32, r6).ok
+    t_put_u32(mut vm, r6, obj)
+    t_put_u32(mut vm, obj + 0x14u32, 4092u32)
+    assert !t_286d8_resolve(vm, 0x800u32, 0u32, 0u32, 0u32, r6).ok
+    t_put_u32(mut vm, obj + 0x14u32, 0xFFFFFFFCu32)
+    assert !t_286d8_resolve(vm, 0x800u32, 0u32, 0u32, 0u32, r6).ok
+}
+
+// ----------------------------------------------------------------------------
+// 4. func_000DB480 linked-list lookup
+// ----------------------------------------------------------------------------
+
+test "ppu_000285 000db480 lookup hits, misses, empty list and call args" {
+    let vm: [u8; 0x9000] = [0u8; 0x9000]
+    let toc: u32 = 0xFE60u32
+    let r30: u32 = 0x8000u32
+    let anchor: u32 = 0x200u32
+    let head_base: u32 = 0x100u32
+    let head_slot: u32 = 0x104u32
+    let stack_ea: u32 = 0x2000u32
+    let pair: u32 = 0x1FE0u32
+    let node1: u32 = 0x400u32
+    let node2: u32 = 0x500u32
+    let lr: u64 = 0xCAFEBABE12345678u64
+
+    t_db480_setup(mut vm, toc, r30, anchor, head_base, 0xDEADBEEFu32)
+    t_put_u32(mut vm, head_slot, node1)
+    t_put_u32(mut vm, node1 + 0x78u32, 0x1111u32)
+    t_put_u32(mut vm, node1 + 0x88u32, node2)
+    t_put_u32(mut vm, node2 + 0x78u32, 0x2222u32)
+    t_put_u32(mut vm, node2 + 0x88u32, 0u32)
+    t_fill_span(mut vm, pair, 8u64, 0xAAu8)
+
+    // Second-node hit.
+    let hit2 = t_db480_lookup(mut vm, stack_ea, toc, 0x2222u32, lr)
+    assert hit2.ok && hit2.found
+    assert hit2.node_ea == node2
+    assert hit2.pair_ea == pair
+    assert hit2.pair_cursor_ea == node2 + 0x88u32
+    assert hit2.saved_head == 0xDEADBEEFu32
+    assert hit2.toc_obj_ea == r30
+    assert hit2.anchor_slot_ea == anchor
+    assert hit2.head_slot_ea == head_slot
+    assert hit2.call_r0 == 0x2222u64
+    assert hit2.call_r11 == node2
+    assert hit2.call_r30 == r30
+    assert hit2.call_r3 == pair && hit2.call_r8 == pair
+    assert hit2.call_cr0 == 2u32
+    assert t_get_u32(vm, anchor) == pair
+    assert t_get_u32(vm, pair) == node2 + 0x88u32
+    assert t_get_u32(vm, pair + 4u32) == 0xDEADBEEFu32
+
+    // First-node hit.
+    t_put_u32(mut vm, anchor, 0xDEADBEEFu32)
+    let hit1 = t_db480_lookup(mut vm, stack_ea, toc, 0x1111u32, lr)
+    assert hit1.ok && hit1.found && hit1.node_ea == node1
+    assert hit1.pair_cursor_ea == node1 + 0x88u32
+    assert hit1.call_r0 == 0x1111u64
+    assert hit1.call_r11 == node1
+    assert t_get_u32(vm, pair) == node1 + 0x88u32
+
+    // Miss after visiting both nodes: r0 keeps the last visited node key.
+    t_put_u32(mut vm, anchor, 0xDEADBEEFu32)
+    t_fill_span(mut vm, pair, 8u64, 0xAAu8)
+    let miss = t_db480_lookup(mut vm, stack_ea, toc, 0x3333u32, lr)
+    assert miss.ok && !miss.found && miss.node_ea == 0u32
+    assert miss.pair_cursor_ea == 0x88u32
+    assert miss.call_r0 == 0x2222u64
+    assert miss.call_r11 == 0u32
+    assert miss.call_cr0 == 2u32
+    assert t_get_u32(vm, anchor) == pair
+    assert t_get_u32(vm, pair) == 0x88u32
+    assert t_get_u32(vm, pair + 4u32) == 0xDEADBEEFu32
+
+    // Empty list miss: r0 keeps the full 64-bit lr value.
+    t_put_u32(mut vm, head_slot, 0u32)
+    t_put_u32(mut vm, anchor, 0x77777777u32)
+    t_fill_span(mut vm, pair, 8u64, 0xAAu8)
+    let empty = t_db480_lookup(mut vm, stack_ea, toc, 0x1111u32, lr)
+    assert empty.ok && !empty.found && empty.node_ea == 0u32
+    assert empty.pair_cursor_ea == 0x88u32
+    assert empty.call_r0 == lr
+    assert empty.call_r11 == 0u32
+    assert empty.saved_head == 0x77777777u32
+    assert t_get_u32(vm, pair) == 0x88u32
+    assert t_get_u32(vm, pair + 4u32) == 0x77777777u32
+}
+
+test "ppu_000285 000db480 OOB checks are atomic" {
+    let vm: [u8; 0x9000] = [0u8; 0x9000]
+    let toc: u32 = 0xFE60u32
+    let r30: u32 = 0x8000u32
+    let anchor: u32 = 0x200u32
+    let head_base: u32 = 0x100u32
+    let head_slot: u32 = 0x104u32
+    let stack_ea: u32 = 0x2000u32
+    let pair: u32 = 0x1FE0u32
+    let node1: u32 = 0x400u32
+
+    t_db480_setup(mut vm, toc, r30, anchor, head_base, 0xDEADBEEFu32)
+    t_put_u32(mut vm, head_slot, node1)
+    t_put_u32(mut vm, node1 + 0x78u32, 0x1111u32)
+    t_put_u32(mut vm, node1 + 0x88u32, 0u32)
+    t_fill_span(mut vm, pair, 8u64, 0x55u8)
+
+    // OOB TOC slot.
+    assert !t_db480_lookup(mut vm, stack_ea, 0x100u32, 0x1111u32, 0u64).ok
+    // OOB r30-derived fields.
+    t_put_u32(mut vm, toc - 0x7E60u32, 0x100u32)
+    assert !t_db480_lookup(mut vm, stack_ea, toc, 0x1111u32, 0u64).ok
+    t_put_u32(mut vm, toc - 0x7E60u32, r30)
+    // OOB anchor slot pointer.
+    t_put_u32(mut vm, r30 - 0x7FF4u32, 0x8FFEu32)
+    assert !t_db480_lookup(mut vm, stack_ea, toc, 0x1111u32, 0u64).ok
+    t_put_u32(mut vm, r30 - 0x7FF4u32, anchor)
+    // OOB head slot pointer (head_base + 4 crosses vm end).
+    t_put_u32(mut vm, r30 - 0x8000u32, 0x8FFEu32)
+    assert !t_db480_lookup(mut vm, stack_ea, toc, 0x1111u32, 0u64).ok
+    t_put_u32(mut vm, r30 - 0x8000u32, head_base)
+    // OOB stack pair range.
+    assert !t_db480_lookup(mut vm, 0x10u32, toc, 0x1111u32, 0u64).ok
+    // OOB node key.
+    t_put_u32(mut vm, head_slot, 0x8FF0u32)
+    assert !t_db480_lookup(mut vm, stack_ea, toc, 0x1111u32, 0u64).ok
+    // OOB next cursor slot after a key mismatch: anchor/pair untouched.
+    t_put_u32(mut vm, head_slot, 0x8F80u32)
+    t_put_u32(mut vm, 0x8F80u32 + 0x78u32, 0x1111u32)
+    t_put_u32(mut vm, anchor, 0x12345678u32)
+    t_fill_span(mut vm, pair, 8u64, 0x55u8)
+    let r = t_db480_lookup(mut vm, stack_ea, toc, 0x9999u32, 0u64)
+    assert !r.ok
+    assert t_get_u32(vm, anchor) == 0x12345678u32
+    assert t_get_u32(vm, pair) == 0x55555555u32
+    assert t_get_u32(vm, pair + 4u32) == 0x55555555u32
+}
+
+// ----------------------------------------------------------------------------
+// 5. func_00261360 entry / post plans
+// ----------------------------------------------------------------------------
+
+test "ppu_000285 00261360 entry plan sign gate, buffer EA, and OOB" {
+    let vm: [u8; 0x9000] = [0u8; 0x9000]
+    let toc: u32 = 0xFC2Cu32
+    let r30: u32 = 0x8000u32
+    let r5: u32 = 0x100u32
+    t_put_u32(mut vm, toc - 0x7C2Cu32, r30)
+    t_put_u32(mut vm, r5, 0x1234u32)
+
+    let p = t_00261360_entry(vm, 0x4000u32, toc, 5u32, r5)
+    assert p.ok && !p.skip
+    assert p.toc_obj_ea == r30
+    assert p.r4_orig == 5u32
+    assert p.r5_ea == r5
+    assert p.call_r3_buffer_ea == 0x3FB0u32
+    assert p.call_r4_value == 0x1234u32
+    assert p.call_cr0 == 4u32
+
+    // Unaligned stack keeps the unaligned call r3 = frame+0xB0.
+    let pu = t_00261360_entry(vm, 0x4005u32, toc, 1u32, r5)
+    assert pu.ok && !pu.skip && pu.call_r3_buffer_ea == 0x3FB5u32
+
+    // r4 == 0 and max positive do not skip.
+    let pz = t_00261360_entry(vm, 0x4000u32, toc, 0u32, r5)
+    assert pz.ok && !pz.skip && pz.call_cr0 == 2u32
+    let pm = t_00261360_entry(vm, 0x4000u32, toc, 0x7FFFFFFFu32, r5)
+    assert pm.ok && !pm.skip && pm.call_cr0 == 4u32
+
+    // Negative r4 skips the body and never reads r5.
+    let ps = t_00261360_entry(vm, 0x4000u32, toc, 0x80000000u32, 0xFFFFFFFCu32)
+    assert ps.ok && ps.skip && ps.call_cr0 == 8u32
+    assert ps.call_r4_value == 0u32
+    let ps2 = t_00261360_entry(vm, 0x4000u32, toc, 0xFFFFFFFFu32, 0xFFFFFFFCu32)
+    assert ps2.ok && ps2.skip
+
+    // r30 is read before the sign gate, so an OOB TOC slot fails even when
+    // r4 is negative.
+    assert !t_00261360_entry(vm, 0x4000u32, 0x100u32, 0x80000000u32, r5).ok
+    // OOB r5 read on the nonnegative path.
+    assert !t_00261360_entry(vm, 0x4000u32, toc, 5u32, 0x8FFEu32).ok
+}
+
+test "ppu_000285 00261360 post plan resolves source, global slot, and call args" {
+    let vm: [u8; 0x9000] = [0u8; 0x9000]
+    let toc: u32 = 0xFC2Cu32
+    let r30: u32 = 0x8000u32
+    t_put_u32(mut vm, toc - 0x7C2Cu32, r30)
+    t_put_u32(mut vm, r30 - 0x7DB8u32, 0x1013u32)
+    t_put_u32(mut vm, r30 - 0x7FD8u32, 0x300u32)
+    t_put_u32(mut vm, 0x300u32, 0x7777u32)
+
+    let p = t_00261360_post(vm, 0x4000u32, toc, 5u32)
+    assert p.ok
+    assert p.toc_obj_ea == r30
+    assert p.source_ea == 0x1013u32
+    assert p.global_slot_ea == 0x300u32
+    assert p.call_r3 == 0x7777u32
+    assert p.call_r4 == 5u32
+    assert p.call_r5_out_ea == 0x3F70u32
+    assert p.call_r9 == 0xA0u32
+    assert p.call_r0 == 0x90u32
+    assert p.call_r31 == 5u32
+    assert p.call_cr0 == 4u32
+
+    // Output base is aligned down to 16 bytes.
+    assert t_00261360_post(vm, 0x400Fu32, toc, 5u32).call_r5_out_ea == 0x3F70u32
+    assert t_00261360_post(vm, 0x4010u32, toc, 5u32).call_r5_out_ea == 0x3F80u32
+    assert t_00261360_post(vm, 0x4000u32, toc, 0u32).call_cr0 == 2u32
+    assert t_00261360_post(vm, 0x4000u32, toc, 0x80000000u32).call_cr0 == 8u32
+
+    // OOB TOC slot.
+    assert !t_00261360_post(vm, 0x4000u32, 0x100u32, 5u32).ok
+    // OOB global slot pointer.
+    t_put_u32(mut vm, r30 - 0x7FD8u32, 0x8FFEu32)
+    assert !t_00261360_post(vm, 0x4000u32, toc, 5u32).ok
+    t_put_u32(mut vm, r30 - 0x7FD8u32, 0x300u32)
+    // Source slot OOB while global slot slot happens to be valid.
+    t_put_u32(mut vm, toc - 0x7C2Cu32, 0x10FD4u32)
+    assert !t_00261360_post(vm, 0x4000u32, toc, 5u32).ok
+    t_put_u32(mut vm, toc - 0x7C2Cu32, r30)
+    // Global pointer target OOB.
+    t_put_u32(mut vm, r30 - 0x7FD8u32, 0x8FFEu32)
+    assert !t_00261360_post(vm, 0x4000u32, toc, 5u32).ok
+}
+
+// ----------------------------------------------------------------------------
+// 6. func_00261360 lane-mask / blend phase
+// ----------------------------------------------------------------------------
+
+test "ppu_000285 00261360 build masks exact bytes, masks, and alignment" {
+    let vm: [u8; 0x8000] = [0u8; 0x8000]
+    let stack_ea: u32 = 0x2000u32
+    let frame: u32 = stack_ea - 0x100u32
+    let in_b0: u32 = frame + 0xB0u32
+    let in_c0: u32 = frame + 0xC0u32
+    let in_d0: u32 = frame + 0xD0u32
+    let in_e0: u32 = frame + 0xE0u32
+    let out_70: u32 = frame + 0x70u32
+    let out_80: u32 = frame + 0x80u32
+    let out_90: u32 = frame + 0x90u32
+    let out_a0: u32 = frame + 0xA0u32
+    let source_ea: u32 = 0x3013u32
+    let source_base: u32 = 0x3010u32
+
+    t_fill_span(mut vm, 0x1F00u32, 0x100u64, 0xEEu8)
+    t_fill_block_pattern(mut vm, in_b0, 0x10u32)
+    t_fill_block_pattern(mut vm, in_c0, 0x20u32)
+    t_fill_block_pattern(mut vm, in_d0, 0x30u32)
+    t_fill_block_pattern(mut vm, in_e0, 0x40u32)
+    t_fill_block_pattern(mut vm, source_base, 0xA0u32)
+
+    assert t_00261360_masks(mut vm, stack_ea, source_ea) == 0i32
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let expected_b0 = if i < 12u64 {
+            (0x10u32 + i.to_u32()).to_u8()
+        } else {
+            0u8
+        }
+        let expected_c0 = if i < 12u64 {
+            (0x20u32 + i.to_u32()).to_u8()
+        } else {
+            0u8
+        }
+        let expected_d0 = if i < 12u64 {
+            (0x30u32 + i.to_u32()).to_u8()
+        } else {
+            0u8
+        }
+        let expected_e0 = if i < 12u64 {
+            (0x40u32 + i.to_u32()).to_u8()
+        } else {
+            (0xA0u32 + (i - 12u64).to_u32()).to_u8()
+        }
+        assert vm[out_70.to_u64() + i] == expected_b0
+        assert vm[out_80.to_u64() + i] == expected_c0
+        assert vm[out_90.to_u64() + i] == expected_d0
+        assert vm[out_a0.to_u64() + i] == expected_e0
+        i += 1u64
+    }
+    assert vm[out_70.to_u64() - 1u64] == 0xEEu8
+    assert vm[out_a0.to_u64() + 16u64] == 0x10u8
+    assert vm[in_e0.to_u64()] == 0x40u8
+    assert vm[source_base.to_u64()] == 0xA0u8
+
+    // Unaligned stack/source EAs exercise the lifted & ~0xF masks.
+    let stack2: u32 = 0x4005u32
+    let out2_70: u32 = 0x3F70u32
+    let out2_80: u32 = 0x3F80u32
+    let out2_90: u32 = 0x3F90u32
+    let out2_a0: u32 = 0x3FA0u32
+    let in2_b0: u32 = 0x3FB0u32
+    let in2_c0: u32 = 0x3FC0u32
+    let in2_d0: u32 = 0x3FD0u32
+    let in2_e0: u32 = 0x3FE0u32
+    let src2_ea: u32 = 0x500Fu32
+    let src2_base: u32 = 0x5000u32
+
+    t_fill_span(mut vm, 0x3F60u32, 0x50u64, 0xEEu8)
+    t_fill_block_pattern(mut vm, in2_b0, 0x50u32)
+    t_fill_block_pattern(mut vm, in2_c0, 0x60u32)
+    t_fill_block_pattern(mut vm, in2_d0, 0x70u32)
+    t_fill_block_pattern(mut vm, in2_e0, 0x80u32)
+    t_fill_block_pattern(mut vm, src2_base, 0xB0u32)
+
+    assert t_00261360_masks(mut vm, stack2, src2_ea) == 0i32
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let eb0 = if j < 12u64 {
+            (0x50u32 + j.to_u32()).to_u8()
+        } else {
+            0u8
+        }
+        let ec0 = if j < 12u64 {
+            (0x60u32 + j.to_u32()).to_u8()
+        } else {
+            0u8
+        }
+        let ed0 = if j < 12u64 {
+            (0x70u32 + j.to_u32()).to_u8()
+        } else {
+            0u8
+        }
+        let ee0 = if j < 12u64 {
+            (0x80u32 + j.to_u32()).to_u8()
+        } else {
+            (0xB0u32 + (j - 12u64).to_u32()).to_u8()
+        }
+        assert vm[out2_70.to_u64() + j] == eb0
+        assert vm[out2_80.to_u64() + j] == ec0
+        assert vm[out2_90.to_u64() + j] == ed0
+        assert vm[out2_a0.to_u64() + j] == ee0
+        j += 1u64
+    }
+    assert vm[out2_70.to_u64() - 1u64] == 0xEEu8
+}
+
+test "ppu_000285 00261360 build masks OOB checks are clean and atomic" {
+    // Exact boundary: stack=0x410 -> frame=0x310, in_e0=0x3F0 ends at 0x400.
+    let vm: [u8; 0x400] = [0u8; 0x400]
+    t_fill_span(mut vm, 0x380u32, 0x30u64, 0xCCu8)
+    t_fill_span(mut vm, 0x3C0u32, 0x40u64, 0xDDu8)
+    t_fill_block_pattern(mut vm, 0x10u32, 0x30u32)
+    t_fill_block_pattern(mut vm, 0x3C0u32, 0x30u32)
+    t_fill_block_pattern(mut vm, 0x3D0u32, 0x40u32)
+    t_fill_block_pattern(mut vm, 0x3E0u32, 0x50u32)
+    t_fill_block_pattern(mut vm, 0x3F0u32, 0x60u32)
+
+    assert t_00261360_masks(mut vm, 0x410u32, 0x10u32) == 0i32
+    assert t_get_u8(vm, 0x380u32) == 0x30u8
+    assert t_get_u8(vm, 0x38Bu32) == 0x3Bu8
+    assert t_get_u8(vm, 0x38Cu32) == 0u8
+    assert t_get_u8(vm, 0x390u32) == 0x40u8
+    assert t_get_u8(vm, 0x3A0u32) == 0x50u8
+    assert t_get_u8(vm, 0x3B0u32) == 0x60u8
+    assert t_get_u8(vm, 0x3BCu32) == 0x30u8
+    assert t_get_u8(vm, 0x3BFu32) == 0x33u8
+
+    // Last input vector OOB while all four output blocks are in range:
+    // validation happens before any store.
+    let vm2: [u8; 0x400] = [0u8; 0x400]
+    t_fill_span(mut vm2, 0u32, 0x400u64, 0xCCu8)
+    t_fill_block_pattern(mut vm2, 0x10u32, 0x30u32)
+    assert t_00261360_masks(mut vm2, 0x420u32, 0x10u32) == -1i32
+    assert t_get_u8(vm2, 0x390u32) == 0xCCu8
+    assert t_get_u8(vm2, 0x3C0u32) == 0xCCu8
+    assert t_get_u8(vm2, 0x3CFu32) == 0xCCu8
+
+    // Source aligned base OOB: outputs remain untouched.
+    let vm3: [u8; 0x400] = [0u8; 0x400]
+    t_fill_span(mut vm3, 0u32, 0x400u64, 0xCCu8)
+    assert t_00261360_masks(mut vm3, 0x200u32, 0x400u32) == -1i32
+    assert t_get_u8(vm3, 0x170u32) == 0xCCu8
+    assert t_get_u8(vm3, 0x1AFu32) == 0xCCu8
+    assert t_00261360_masks(mut vm3, 0x200u32, 0x401u32) == -1i32
+    // Source base 0x3F0 ends exactly at vm end and succeeds.
+    t_fill_block_pattern(mut vm3, 0x3F0u32, 0x90u32)
+    assert t_00261360_masks(mut vm3, 0x200u32, 0x3F0u32) == 0i32
+    assert t_get_u8(vm3, 0x1ACu32) == 0x90u8
+
+    // Wrapped stack EA yields high OOB output blocks and fails cleanly.
+    let vm4: [u8; 0x400] = [0u8; 0x400]
+    t_fill_span(mut vm4, 0u32, 0x400u64, 0xCCu8)
+    t_fill_block_pattern(mut vm4, 0x10u32, 0x30u32)
+    assert t_00261360_masks(mut vm4, 0x20u32, 0x10u32) == -1i32
+    assert t_get_u8(vm4, 0u32) == 0xCCu8
+    assert t_get_u8(vm4, 0x10u32) == 0x30u8
+}
+
+test "ppu_000285 00261360 apply post call full phase and atomic failure" {
+    let vm: [u8; 0x9000] = [0u8; 0x9000]
+    let toc: u32 = 0xFC2Cu32
+    let r30: u32 = 0x8000u32
+    let stack_ea: u32 = 0x2000u32
+    let frame: u32 = 0x1F00u32
+
+    t_put_u32(mut vm, toc - 0x7C2Cu32, r30)
+    t_put_u32(mut vm, r30 - 0x7DB8u32, 0x3013u32)
+    t_put_u32(mut vm, r30 - 0x7FD8u32, 0x300u32)
+    t_put_u32(mut vm, 0x300u32, 0x7777u32)
+    t_fill_span(mut vm, 0x1F70u32, 0x40u64, 0xEEu8)
+    t_fill_block_pattern(mut vm, frame + 0xB0u32, 0x10u32)
+    t_fill_block_pattern(mut vm, frame + 0xC0u32, 0x20u32)
+    t_fill_block_pattern(mut vm, frame + 0xD0u32, 0x30u32)
+    t_fill_block_pattern(mut vm, frame + 0xE0u32, 0x40u32)
+    t_fill_block_pattern(mut vm, 0x3010u32, 0xA0u32)
+
+    let plan = t_00261360_apply(mut vm, stack_ea, toc, 7u32)
+    assert plan.ok
+    assert plan.source_ea == 0x3013u32
+    assert plan.global_slot_ea == 0x300u32
+    assert plan.call_r3 == 0x7777u32
+    assert plan.call_r4 == 7u32
+    assert plan.call_r5_out_ea == 0x1F70u32
+    assert plan.call_r9 == 0xA0u32 && plan.call_r0 == 0x90u32
+    assert plan.call_r31 == 7u32 && plan.call_cr0 == 4u32
+    assert t_get_u8(vm, 0x1F70u32) == 0x10u8
+    assert t_get_u8(vm, 0x1F7Bu32) == 0x1Bu8
+    assert t_get_u8(vm, 0x1F7Cu32) == 0u8
+    assert t_get_u8(vm, 0x1F80u32) == 0x20u8
+    assert t_get_u8(vm, 0x1F90u32) == 0x30u8
+    assert t_get_u8(vm, 0x1FA0u32) == 0x40u8
+    assert t_get_u8(vm, 0x1FACu32) == 0xA0u8
+    assert t_get_u8(vm, 0x1FAFu32) == 0xA3u8
+
+    // Failure in post_plan leaves outputs untouched.
+    t_fill_span(mut vm, 0x1F70u32, 0x40u64, 0xAAu8)
+    t_put_u32(mut vm, r30 - 0x7FD8u32, 0x8FFEu32)
+    let bad1 = t_00261360_apply(mut vm, stack_ea, toc, 7u32)
+    assert !bad1.ok
+    assert t_get_u8(vm, 0x1F70u32) == 0xAAu8
+    assert t_get_u8(vm, 0x1FAFu32) == 0xAAu8
+
+    // Failure in build_masks (source base OOB) also leaves outputs untouched.
+    t_put_u32(mut vm, r30 - 0x7FD8u32, 0x300u32)
+    t_put_u32(mut vm, r30 - 0x7DB8u32, 0x9001u32)
+    let bad2 = t_00261360_apply(mut vm, stack_ea, toc, 7u32)
+    assert !bad2.ok
+    assert t_get_u8(vm, 0x1F70u32) == 0xAAu8
+    assert t_get_u8(vm, 0x1FAFu32) == 0xAAu8
+}
+
+// ----------------------------------------------------------------------------
+// 7. Explicit zero-allocation smoke test across every kernel
+// ----------------------------------------------------------------------------
+
+test "ppu_000285 all kernels run under zero-allocation budgets" {
+    let vm: [u8; 0x9000] = [0u8; 0x9000]
+    let obj: u32 = 0x100u32
+
+    // 000285A0 setup
+    t_put_u8(mut vm, obj + 0x694u32, 0u8)
+    t_put_u32(mut vm, obj + 0x614u32, 0x200u32)
+    t_put_u32(mut vm, 0x200u32, 0x300u32)
+    t_put_u32(mut vm, 0x300u32 + 0x8Cu32, 0x400u32)
+    t_put_u32(mut vm, 0x400u32, 0x11111111u32)
+    t_put_u32(mut vm, 0x404u32, 0x22222222u32)
+
+    // 000286D8 setup
+    t_put_u32(mut vm, 0x500u32, 0x600u32)
+    t_put_u32(mut vm, 0x600u32 + 0x14u32, 0x700u32)
+    t_put_u32(mut vm, 0x700u32, 0x33333333u32)
+    t_put_u32(mut vm, 0x704u32, 0x44444444u32)
+
+    // 000DB480 setup (empty list)
+    t_db480_setup(mut vm, 0xFE60u32, 0x8000u32, 0x900u32, 0xA00u32, 0x1234u32)
+
+    // 00261360 setup
+    t_put_u32(mut vm, 0xFC2Cu32 - 0x7C2Cu32, 0x8000u32)
+    t_put_u32(mut vm, 0x8000u32 - 0x7DB8u32, 0x1300u32)
+    t_put_u32(mut vm, 0x8000u32 - 0x7FD8u32, 0x1400u32)
+    t_put_u32(mut vm, 0x1400u32, 0x7777u32)
+    t_put_u32(mut vm, 0x110u32, 0x1111u32)
+
+    let p0 = t_285a0_entry(vm, obj, true)
+    assert p0.ok && p0.kind == PPU_000285A0_KIND_SKIP
+    let p1 = t_285a0_entry(vm, obj, false)
+    assert p1.ok && p1.kind == PPU_000285A0_KIND_KICK
+    t_put_u8(mut vm, obj + 0x694u32, 1u8)
+    let (ps, pg, pc) = t_285a0_poll(mut vm, obj, 1u32)
+    assert ps == 0i32 && pg == 1u32 && pc
+    let (ak, ag) = t_285a0_after_kick(vm, obj)
+    assert ak == 0i32 && ag == 1u32
+
+    let cplan = t_286d8_resolve(vm, 0x800u32, 1u32, 2u32, 3u32, 0x500u32)
+    assert cplan.ok
+
+    let db = t_db480_lookup(mut vm, 0x1000u32, 0xFE60u32, 0x55u32, 0u64)
+    assert db.ok && !db.found
+
+    let ep = t_00261360_entry(vm, 0x1200u32, 0xFC2Cu32, 5u32, 0x110u32)
+    assert ep.ok && !ep.skip
+    let pp = t_00261360_post(vm, 0x1200u32, 0xFC2Cu32, 5u32)
+    assert pp.ok
+    assert t_00261360_masks(mut vm, 0x1200u32, pp.source_ea) == 0i32
+    let ap = t_00261360_apply(mut vm, 0x1200u32, 0xFC2Cu32, 5u32)
+    assert ap.ok
+}

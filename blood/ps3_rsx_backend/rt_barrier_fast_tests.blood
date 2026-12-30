@@ -1,0 +1,620 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_barrier_fast.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn rt_bar_t_zero_alloc_plan(
+    mut cur_states: [u32],
+    req_res_ids: [u32],
+    req_states: [u32],
+    req_count: u32,
+    res_cap: u32,
+    mut out_barriers3: [u32],
+    max_barriers: u32,
+) -> i32 {
+    native_rsx_plan_barriers_batch(
+        mut cur_states,
+        req_res_ids,
+        req_states,
+        req_count,
+        res_cap,
+        mut out_barriers3,
+        max_barriers,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_bar_t_zero_alloc_hazards(
+    rt_offsets4: [u32],
+    rt_count: u32,
+    tex_offsets16: [u32],
+    tex_mask: u32,
+) -> u32 {
+    native_rsx_detect_rt_tex_hazards(rt_offsets4, rt_count, tex_offsets16, tex_mask)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_bar_t_zero_alloc_subres(
+    mip: u32,
+    array_slice: u32,
+    plane: u32,
+    mip_levels: u32,
+    array_size: u32,
+) -> u32 {
+    native_rsx_compute_subresource_idx(mip, array_slice, plane, mip_levels, array_size)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_bar_t_zero_alloc_load_op(
+    clear_mask: u32,
+    write_mask: u32,
+    is_full_viewport: u32,
+) -> u32 {
+    native_rsx_classify_render_pass_load_op(clear_mask, write_mask, is_full_viewport)
+}
+
+// ----------------------------------------------------------------------------
+// Barrier batch planning: redundant suppression & output layout
+// ----------------------------------------------------------------------------
+
+test "rt_barrier batch emits transitions and suppresses redundant barriers" {
+    let cur: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let ids: [u32; 5] = [0u32, 1u32, 2u32, 3u32, 1u32]
+    let req: [u32; 5] = [1u32, 7u32, 3u32, 9u32, 7u32]
+    let out: [u32; 12] = [0xAAAAAAAAu32; 12]
+
+    let n = native_rsx_plan_barriers_batch(
+        mut cur,
+        ids,
+        req,
+        5u32,
+        4u32,
+        mut out,
+        4u32,
+    )
+    assert n == 2i32
+
+    // Triple 0: res 1, 2 -> 7.
+    assert out[0] == 1u32
+    assert out[1] == 2u32
+    assert out[2] == 7u32
+    // Triple 1: res 3, 4 -> 9.
+    assert out[3] == 3u32
+    assert out[4] == 4u32
+    assert out[5] == 9u32
+    // Unused output words remain untouched.
+    assert out[6] == 0xAAAAAAAAu32
+    assert out[11] == 0xAAAAAAAAu32
+
+    // State table reflects every request, including redundant ones.
+    assert cur[0] == 1u32
+    assert cur[1] == 7u32
+    assert cur[2] == 3u32
+    assert cur[3] == 9u32
+
+    // All-no-op batch emits nothing and leaves output untouched.
+    let out2: [u32; 6] = [0x55555555u32; 6]
+    let n2 = native_rsx_plan_barriers_batch(
+        mut cur,
+        ids,
+        req,
+        5u32,
+        4u32,
+        mut out2,
+        2u32,
+    )
+    assert n2 == 0i32
+    assert out2[0] == 0x55555555u32
+    assert out2[5] == 0x55555555u32
+
+    // Empty batch returns 0 even with zero output capacity.
+    let empty_out: [u32; 0] = []
+    let n3 = native_rsx_plan_barriers_batch(
+        mut cur,
+        ids,
+        req,
+        0u32,
+        4u32,
+        mut empty_out,
+        0u32,
+    )
+    assert n3 == 0i32
+}
+
+test "rt_barrier batch handles multi-step chains on the same resource" {
+    let cur: [u32; 3] = [0u32, 0u32, 0u32]
+    // res 1: 0 -> 1 -> 2 -> (no-op 2) -> 0; res 0: 0 -> 4; res 1: 0 -> 4.
+    let ids: [u32; 6] = [1u32, 1u32, 1u32, 1u32, 0u32, 1u32]
+    let req: [u32; 6] = [1u32, 2u32, 2u32, 0u32, 4u32, 4u32]
+    let out: [u32; 18] = [0u32; 18]
+
+    let n = native_rsx_plan_barriers_batch(
+        mut cur,
+        ids,
+        req,
+        6u32,
+        3u32,
+        mut out,
+        6u32,
+    )
+    assert n == 5i32
+
+    assert out[0] == 1u32 && out[1] == 0u32 && out[2] == 1u32
+    assert out[3] == 1u32 && out[4] == 1u32 && out[5] == 2u32
+    assert out[6] == 1u32 && out[7] == 2u32 && out[8] == 0u32
+    assert out[9] == 0u32 && out[10] == 0u32 && out[11] == 4u32
+    assert out[12] == 1u32 && out[13] == 0u32 && out[14] == 4u32
+
+    assert cur[0] == 4u32
+    assert cur[1] == 4u32
+    assert cur[2] == 0u32
+
+    // Interleaved chains across resources preserve per-request ordering.
+    let cur2: [u32; 2] = [10u32, 20u32]
+    let ids2: [u32; 4] = [0u32, 1u32, 0u32, 1u32]
+    let req2: [u32; 4] = [11u32, 21u32, 12u32, 21u32]
+    let out2: [u32; 12] = [0u32; 12]
+    let n2 = native_rsx_plan_barriers_batch(
+        mut cur2,
+        ids2,
+        req2,
+        4u32,
+        2u32,
+        mut out2,
+        4u32,
+    )
+    assert n2 == 3i32
+    assert out2[0] == 0u32 && out2[1] == 10u32 && out2[2] == 11u32
+    assert out2[3] == 1u32 && out2[4] == 20u32 && out2[5] == 21u32
+    assert out2[6] == 0u32 && out2[7] == 11u32 && out2[8] == 12u32
+    assert cur2[0] == 12u32
+    assert cur2[1] == 21u32
+}
+
+// ----------------------------------------------------------------------------
+// Barrier batch planning: OOB & capacity rejection
+// ----------------------------------------------------------------------------
+
+test "rt_barrier batch rejects OOB and capacity overflow without mutating state" {
+    // req_count exceeds req_res_ids slice length.
+    let cur: [u32; 3] = [1u32, 2u32, 3u32]
+    let ids: [u32; 2] = [0u32, 1u32]
+    let req: [u32; 3] = [4u32, 5u32, 6u32]
+    let out: [u32; 9] = [0x11111111u32; 9]
+    assert native_rsx_plan_barriers_batch(
+        mut cur,
+        ids,
+        req,
+        3u32,
+        3u32,
+        mut out,
+        3u32,
+    ) == -1i32
+    assert cur[0] == 1u32 && cur[1] == 2u32 && cur[2] == 3u32
+    assert out[0] == 0x11111111u32
+
+    // req_count exceeds req_states slice length.
+    let ids_ok: [u32; 3] = [0u32, 1u32, 2u32]
+    let req_short: [u32; 2] = [4u32, 5u32]
+    assert native_rsx_plan_barriers_batch(
+        mut cur,
+        ids_ok,
+        req_short,
+        3u32,
+        3u32,
+        mut out,
+        3u32,
+    ) == -1i32
+    assert cur[0] == 1u32 && cur[1] == 2u32 && cur[2] == 3u32
+    assert out[0] == 0x11111111u32
+
+    // Resource id equal to / above res_cap is OOB.
+    let ids_oob: [u32; 2] = [0u32, 3u32]
+    let req_oob: [u32; 2] = [7u32, 8u32]
+    assert native_rsx_plan_barriers_batch(
+        mut cur,
+        ids_oob,
+        req_oob,
+        2u32,
+        3u32,
+        mut out,
+        3u32,
+    ) == -1i32
+    assert cur[0] == 1u32 && cur[1] == 2u32 && cur[2] == 3u32
+    assert out[0] == 0x11111111u32
+
+    // res_cap larger than cur_states slice is rejected.
+    let ids_small: [u32; 1] = [0u32]
+    let req_small: [u32; 1] = [9u32]
+    assert native_rsx_plan_barriers_batch(
+        mut cur,
+        ids_small,
+        req_small,
+        1u32,
+        4u32,
+        mut out,
+        3u32,
+    ) == -1i32
+    assert cur[0] == 1u32
+
+    // max_barriers too small: 2 required, only 1 allowed.
+    let ids2: [u32; 2] = [0u32, 1u32]
+    let req2: [u32; 2] = [10u32, 20u32]
+    let out_small: [u32; 3] = [0x22222222u32; 3]
+    assert native_rsx_plan_barriers_batch(
+        mut cur,
+        ids2,
+        req2,
+        2u32,
+        3u32,
+        mut out_small,
+        1u32,
+    ) == -1i32
+    assert cur[0] == 1u32 && cur[1] == 2u32
+    assert out_small[0] == 0x22222222u32
+
+    // Slice length limits capacity: 8 words hold only 2 full triples.
+    let ids3: [u32; 3] = [0u32, 1u32, 2u32]
+    let req3: [u32; 3] = [10u32, 20u32, 30u32]
+    let out8: [u32; 8] = [0x33333333u32; 8]
+    assert native_rsx_plan_barriers_batch(
+        mut cur,
+        ids3,
+        req3,
+        3u32,
+        3u32,
+        mut out8,
+        10u32,
+    ) == -1i32
+    assert cur[0] == 1u32 && cur[1] == 2u32 && cur[2] == 3u32
+    assert out8[0] == 0x33333333u32 && out8[5] == 0x33333333u32
+}
+
+test "rt_barrier batch tight output capacity succeeds when redundant barriers fit" {
+    // 4 requests but only 2 actual transitions: fits in 2 triples.
+    let cur: [u32; 2] = [5u32, 6u32]
+    let ids: [u32; 4] = [0u32, 1u32, 0u32, 1u32]
+    let req: [u32; 4] = [5u32, 9u32, 8u32, 9u32]
+    let out: [u32; 8] = [0xDEADBEEFu32; 8]
+
+    // 8 words = 2 triple slots, max_barriers larger.
+    let n = native_rsx_plan_barriers_batch(
+        mut cur,
+        ids,
+        req,
+        4u32,
+        2u32,
+        mut out,
+        10u32,
+    )
+    assert n == 2i32
+    assert out[0] == 1u32 && out[1] == 6u32 && out[2] == 9u32
+    assert out[3] == 0u32 && out[4] == 5u32 && out[5] == 8u32
+    assert out[6] == 0xDEADBEEFu32
+    assert cur[0] == 8u32
+    assert cur[1] == 9u32
+
+    // Same batch with capacity 1 fails and leaves everything untouched.
+    let cur_fail: [u32; 2] = [5u32, 6u32]
+    let out_fail: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_rsx_plan_barriers_batch(
+        mut cur_fail,
+        ids,
+        req,
+        4u32,
+        2u32,
+        mut out_fail,
+        1u32,
+    ) == -1i32
+    assert cur_fail[0] == 5u32 && cur_fail[1] == 6u32
+    assert out_fail[0] == 0xCAFEBABEu32
+
+    // Single barrier chain on the same resource fits in 1 triple.
+    let cur_one: [u32; 1] = [0u32]
+    let ids_one: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let req_one: [u32; 4] = [0u32, 7u32, 7u32, 7u32]
+    let out_one: [u32; 4] = [0x44444444u32; 4]
+    assert native_rsx_plan_barriers_batch(
+        mut cur_one,
+        ids_one,
+        req_one,
+        4u32,
+        1u32,
+        mut out_one,
+        1u32,
+    ) == 1i32
+    assert out_one[0] == 0u32 && out_one[1] == 0u32 && out_one[2] == 7u32
+    assert out_one[3] == 0x44444444u32
+    assert cur_one[0] == 7u32
+}
+
+// ----------------------------------------------------------------------------
+// Render-target vs. texture VRAM alias hazard detection
+// ----------------------------------------------------------------------------
+
+test "rt_barrier RT-texture hazard detector returns active alias mask" {
+    let rts: [u32; 4] = [0x1000u32, 0x2000u32, 0x3000u32, 0x4000u32]
+    let texs: [u32; 16] = [
+        0x1000u32, // unit 0 aliases RT 0 (active)
+        0x9000u32, // unit 1 non-alias
+        0x2000u32, // unit 2 aliases RT 1 (active)
+        0x9004u32, // unit 3 non-alias
+        0x9008u32, // unit 4 non-alias
+        0x3000u32, // unit 5 aliases RT 2 (active)
+        0x900Cu32, // unit 6 non-alias
+        0x9010u32, // unit 7 non-alias (active)
+        0x9014u32, // unit 8 non-alias
+        0x4000u32, // unit 9 aliases RT 3 (inactive)
+        0x9018u32, // unit 10 non-alias
+        0x901Cu32, // unit 11 non-alias
+        0x9020u32, // unit 12 non-alias
+        0x9024u32, // unit 13 non-alias
+        0x9028u32, // unit 14 non-alias
+        0x4000u32, // unit 15 aliases RT 3 (active)
+    ]
+
+    // Active units: 0, 2, 5, 7, 15 (unit 9 aliases but is inactive).
+    let mask: u32 = (1u32 << 0u32)
+        | (1u32 << 2u32)
+        | (1u32 << 5u32)
+        | (1u32 << 7u32)
+        | (1u32 << 15u32)
+    let expected: u32 = (1u32 << 0u32)
+        | (1u32 << 2u32)
+        | (1u32 << 5u32)
+        | (1u32 << 15u32)
+    assert native_rsx_detect_rt_tex_hazards(rts, 4u32, texs, mask) == expected
+
+    // Only 2 RTs bound: RT 2/3 aliases (units 5, 15) are no longer hazards.
+    let expected_2: u32 = (1u32 << 0u32) | (1u32 << 2u32)
+    assert native_rsx_detect_rt_tex_hazards(rts, 2u32, texs, mask) == expected_2
+
+    // All 16 texture units active: still excludes inactive units only via mask.
+    assert native_rsx_detect_rt_tex_hazards(rts, 4u32, texs, 0xFFFFu32) == (
+        (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 5u32) | (1u32 << 9u32) | (1u32 << 15u32)
+    )
+
+    // Zero RTs bound: no hazards regardless of textures.
+    assert native_rsx_detect_rt_tex_hazards(rts, 0u32, texs, 0xFFFFu32) == 0u32
+
+    // Zero texture mask: no active units, no hazards.
+    assert native_rsx_detect_rt_tex_hazards(rts, 4u32, texs, 0u32) == 0u32
+
+    // Upper mask bits above bit 15 are ignored.
+    assert native_rsx_detect_rt_tex_hazards(rts, 4u32, texs, 0xFFFF0000u32) == 0u32
+}
+
+test "rt_barrier RT-texture hazard detector clamps oversized counts and short slices" {
+    // rt_count 99 with 4-entry slice only inspects the 4 slice entries.
+    let rts: [u32; 4] = [0x100u32, 0x200u32, 0x300u32, 0x400u32]
+    let texs: [u32; 4] = [0x400u32, 0x100u32, 0x999u32, 0x400u32]
+    // Units 0 and 3 alias RT 3; unit 1 aliases RT 0; unit 2 no alias.
+    let expected: u32 = (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 3u32)
+    assert native_rsx_detect_rt_tex_hazards(rts, 99u32, texs, 0xFFFFu32) == expected
+
+    // Short RT slice (1 entry) with rt_count 4 only compares the first entry.
+    let rts1: [u32; 1] = [0x100u32]
+    assert native_rsx_detect_rt_tex_hazards(rts1, 4u32, texs, 0xFFFFu32) == (1u32 << 1u32)
+
+    // Empty RT slice is safe.
+    let rts0: [u32; 0] = []
+    assert native_rsx_detect_rt_tex_hazards(rts0, 4u32, texs, 0xFFFFu32) == 0u32
+
+    // Empty texture slice is safe.
+    let texs0: [u32; 0] = []
+    assert native_rsx_detect_rt_tex_hazards(rts, 4u32, texs0, 0xFFFFu32) == 0u32
+
+    // Texture slice longer than 16: unit 16+ is ignored (no 32-bit mask spill).
+    let texs17: [u32; 17] = [
+        0x1u32, 0x2u32, 0x3u32, 0x4u32, 0x5u32, 0x6u32, 0x7u32, 0x8u32,
+        0x9u32, 0xAu32, 0xBu32, 0xCu32, 0xDu32, 0xEu32, 0xFu32, 0x10u32,
+        0x100u32,
+    ]
+    let rts_match: [u32; 1] = [0x100u32]
+    assert native_rsx_detect_rt_tex_hazards(rts_match, 1u32, texs17, 0xFFFFu32) == 0u32
+
+    // Unit 15 still detected in the 17-entry slice.
+    let rts15: [u32; 1] = [0x10u32]
+    assert native_rsx_detect_rt_tex_hazards(rts15, 1u32, texs17, 0xFFFFu32) == (
+        1u32 << 15u32
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Subresource indexing
+// ----------------------------------------------------------------------------
+
+test "rt_barrier subresource index matches D3D12/Vulkan formula" {
+    // Explicit spot checks.
+    assert native_rsx_compute_subresource_idx(0u32, 0u32, 0u32, 5u32, 3u32) == 0u32
+    assert native_rsx_compute_subresource_idx(4u32, 0u32, 0u32, 5u32, 3u32) == 4u32
+    assert native_rsx_compute_subresource_idx(2u32, 1u32, 0u32, 5u32, 3u32) == 7u32
+    assert native_rsx_compute_subresource_idx(2u32, 1u32, 1u32, 5u32, 3u32) == 22u32
+    assert native_rsx_compute_subresource_idx(0u32, 2u32, 2u32, 4u32, 5u32) == 48u32
+    assert native_rsx_compute_subresource_idx(3u32, 2u32, 1u32, 4u32, 6u32) == 35u32
+
+    // Zero mip levels / array size degenerate to just the mip offset.
+    assert native_rsx_compute_subresource_idx(2u32, 7u32, 3u32, 0u32, 9u32) == 2u32
+
+    // Exhaustive small-grid cross-check against the reference formula.
+    let mip_levels: u32 = 1u32
+    while mip_levels <= 5u32 {
+        let array_size: u32 = 1u32
+        while array_size <= 4u32 {
+            let plane: u32 = 0u32
+            while plane <= 2u32 {
+                let slice: u32 = 0u32
+                while slice <= array_size {
+                    let mip: u32 = 0u32
+                    while mip <= mip_levels {
+                        let expected = mip.to_u64()
+                            + slice.to_u64() * mip_levels.to_u64()
+                            + plane.to_u64()
+                                * mip_levels.to_u64()
+                                * array_size.to_u64()
+                        assert native_rsx_compute_subresource_idx(
+                            mip,
+                            slice,
+                            plane,
+                            mip_levels,
+                            array_size,
+                        ) == expected.to_u32()
+                        mip += 1u32
+                    }
+                    slice += 1u32
+                }
+                plane += 1u32
+            }
+            array_size += 1u32
+        }
+        mip_levels += 1u32
+    }
+
+    // All (mip, slice) pairs are unique for a representative cube array.
+    let ml: u32 = 7u32
+    let asz: u32 = 6u32
+    let slice_a: u32 = 0u32
+    while slice_a < asz {
+        let mip_a: u32 = 0u32
+        while mip_a < ml {
+            let idx_a = native_rsx_compute_subresource_idx(
+                mip_a,
+                slice_a,
+                0u32,
+                ml,
+                asz,
+            )
+            assert idx_a < ml * asz
+            let slice_b: u32 = 0u32
+            while slice_b < asz {
+                let mip_b: u32 = 0u32
+                while mip_b < ml {
+                    let idx_b = native_rsx_compute_subresource_idx(
+                        mip_b,
+                        slice_b,
+                        0u32,
+                        ml,
+                        asz,
+                    )
+                    if mip_a != mip_b || slice_a != slice_b {
+                        assert idx_a != idx_b
+                    }
+                    mip_b += 1u32
+                }
+                slice_b += 1u32
+            }
+            mip_a += 1u32
+        }
+        slice_a += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Render-pass load-op classification
+// ----------------------------------------------------------------------------
+
+test "rt_barrier load-op classification covers all states" {
+    // Nothing touches the target -> discard.
+    assert native_rsx_classify_render_pass_load_op(0u32, 0u32, 0u32) == RSX_LOAD_OP_DONT_CARE
+    assert native_rsx_classify_render_pass_load_op(0u32, 0u32, 1u32) == RSX_LOAD_OP_DONT_CARE
+
+    // Full-target clear -> CLEAR, regardless of writes.
+    assert native_rsx_classify_render_pass_load_op(1u32, 0u32, 1u32) == RSX_LOAD_OP_CLEAR
+    assert native_rsx_classify_render_pass_load_op(1u32, 1u32, 1u32) == RSX_LOAD_OP_CLEAR
+    assert native_rsx_classify_render_pass_load_op(
+        0x10u32,
+        0x20u32,
+        0xFFFFFFFFu32,
+    ) == RSX_LOAD_OP_CLEAR
+
+    // Partial clear must preserve untouched pixels.
+    assert native_rsx_classify_render_pass_load_op(1u32, 0u32, 0u32) == RSX_LOAD_OP_LOAD
+    assert native_rsx_classify_render_pass_load_op(1u32, 1u32, 0u32) == RSX_LOAD_OP_LOAD
+    assert native_rsx_classify_render_pass_load_op(0x10u32, 0u32, 0u32) == RSX_LOAD_OP_LOAD
+
+    // Full-target draws without clear overwrite everything -> discard.
+    assert native_rsx_classify_render_pass_load_op(0u32, 1u32, 1u32) == RSX_LOAD_OP_DONT_CARE
+    assert native_rsx_classify_render_pass_load_op(0u32, 0x20u32, 2u32) == RSX_LOAD_OP_DONT_CARE
+
+    // Partial draws without clear must load existing contents.
+    assert native_rsx_classify_render_pass_load_op(0u32, 1u32, 0u32) == RSX_LOAD_OP_LOAD
+    assert native_rsx_classify_render_pass_load_op(0u32, 0x20u32, 0u32) == RSX_LOAD_OP_LOAD
+
+    // Exhaustive matrix over representative mask values.
+    let clears: [u32; 3] = [0u32, 1u32, 0x10u32]
+    let writes: [u32; 3] = [0u32, 1u32, 0x20u32]
+    let fulls: [u32; 3] = [0u32, 1u32, 0x80000000u32]
+    let ci: u64 = 0u64
+    while ci < 3u64 {
+        let wi: u64 = 0u64
+        while wi < 3u64 {
+            let fi: u64 = 0u64
+            while fi < 3u64 {
+                let clear = clears[ci]
+                let write = writes[wi]
+                let full = fulls[fi]
+                let got = native_rsx_classify_render_pass_load_op(clear, write, full)
+                let expected = if clear == 0u32 && write == 0u32 {
+                    RSX_LOAD_OP_DONT_CARE
+                } else if clear != 0u32 {
+                    if full != 0u32 { RSX_LOAD_OP_CLEAR } else { RSX_LOAD_OP_LOAD }
+                } else if full != 0u32 {
+                    RSX_LOAD_OP_DONT_CARE
+                } else {
+                    RSX_LOAD_OP_LOAD
+                }
+                assert got == expected
+                fi += 1u64
+            }
+            wi += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rt_barrier fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Barrier batch planning under zero-alloc budget.
+    let cur: [u32; 4] = [0u32, 1u32, 2u32, 3u32]
+    let ids: [u32; 5] = [0u32, 1u32, 2u32, 3u32, 0u32]
+    let req: [u32; 5] = [4u32, 1u32, 5u32, 6u32, 7u32]
+    let out: [u32; 15] = [0u32; 15]
+    assert rt_bar_t_zero_alloc_plan(
+        mut cur,
+        ids,
+        req,
+        5u32,
+        4u32,
+        mut out,
+        5u32,
+    ) == 4i32
+    assert out[0] == 0u32 && out[1] == 0u32 && out[2] == 4u32
+    assert out[3] == 2u32 && out[4] == 2u32 && out[5] == 5u32
+    assert out[6] == 3u32 && out[7] == 3u32 && out[8] == 6u32
+    assert out[9] == 0u32 && out[10] == 4u32 && out[11] == 7u32
+    assert cur[0] == 7u32 && cur[1] == 1u32 && cur[2] == 5u32 && cur[3] == 6u32
+
+    // RT/texture hazard detection under zero-alloc budget.
+    let rts: [u32; 4] = [0x100u32, 0x200u32, 0x300u32, 0x400u32]
+    let texs: [u32; 16] = [
+        0x100u32, 0u32, 0u32, 0x300u32, 0u32, 0u32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0x400u32,
+    ]
+    assert rt_bar_t_zero_alloc_hazards(rts, 4u32, texs, 0xFFFFu32) == (
+        (1u32 << 0u32) | (1u32 << 3u32) | (1u32 << 15u32)
+    )
+
+    // Subresource indexing under zero-alloc budget.
+    assert rt_bar_t_zero_alloc_subres(2u32, 3u32, 1u32, 5u32, 4u32) == 37u32
+
+    // Load-op classification under zero-alloc budget.
+    assert rt_bar_t_zero_alloc_load_op(1u32, 1u32, 1u32) == RSX_LOAD_OP_CLEAR
+    assert rt_bar_t_zero_alloc_load_op(0u32, 1u32, 1u32) == RSX_LOAD_OP_DONT_CARE
+    assert rt_bar_t_zero_alloc_load_op(0u32, 1u32, 0u32) == RSX_LOAD_OP_LOAD
+    assert rt_bar_t_zero_alloc_load_op(0u32, 0u32, 0u32) == RSX_LOAD_OP_DONT_CARE
+}

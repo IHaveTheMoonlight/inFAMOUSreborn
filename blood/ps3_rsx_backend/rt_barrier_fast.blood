@@ -1,0 +1,262 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX GPU resource-state tracking & barrier-batching kernels
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// scalar operations.  No vendor intrinsics or backend-specific code is used,
+// so the same kernels drive D3D12, Vulkan, Metal and software backends:
+//   - Batched resource-state tracker that suppresses redundant barriers and
+//     emits minimal {res_id, before_state, after_state} barrier triples.
+//   - O(1) render-target vs. texture VRAM-alias (read-after-write) hazard
+//     detector returning a 16-bit active-texture hazard mask.
+//   - Canonical D3D12/Vulkan subresource index calculator.
+//   - Render-pass load-op classifier (LOAD / CLEAR / DONT_CARE) tuned for
+//     both tile-based and immediate-mode desktop GPUs.
+// ============================================================================
+
+pub const RSX_LOAD_OP_LOAD: u32 = 0u32
+pub const RSX_LOAD_OP_CLEAR: u32 = 1u32
+pub const RSX_LOAD_OP_DONT_CARE: u32 = 2u32
+
+// Barrier triple layout in [u32]: {res_id, before_state, after_state}.
+pub const RSX_BARRIER_TRIPLE_WORDS: u64 = 3u64
+
+// Bound RT / texture-unit limits for the VRAM-alias hazard detector.
+pub const RSX_BARRIER_MAX_RTS: u64 = 4u64
+pub const RSX_BARRIER_MAX_TEX: u64 = 16u64
+pub const RSX_BARRIER_TEX_MASK: u32 = 0xFFFFu32
+
+// ----------------------------------------------------------------------------
+// Plan minimal GPU barriers for a batch of resource-state transitions.
+//
+// Each request i asks for resource `req_res_ids[i]` to move to
+// `req_states[i]`.  Transitions whose current state already equals the
+// requested state are dropped, avoiding redundant barriers and the GPU
+// pipeline stalls they cause.  Surviving transitions update
+// `cur_states[id] = new_state` and emit one triple:
+//     out_barriers3[3*k + 0] = res_id
+//     out_barriers3[3*k + 1] = before_state
+//     out_barriers3[3*k + 2] = after_state
+// Requests are processed in order, so multi-step chains on the same resource
+// emit one barrier per actual state change.
+//
+// All bounds are validated before any write: `req_count` must fit both
+// request slices, `res_cap` must not exceed `cur_states.len()`, every
+// requested `res_id` must be `< res_cap`, and the output must hold all emitted
+// triples within min(out_barriers3.len() / 3, max_barriers).
+//
+// Returns the number of emitted barriers, 0 for an empty batch, or -1i32 on
+// OOB / capacity overflow (cur_states and out_barriers3 are left untouched on
+// error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_plan_barriers_batch(
+    mut cur_states: [u32],
+    req_res_ids: [u32],
+    req_states: [u32],
+    req_count: u32,
+    res_cap: u32,
+    mut out_barriers3: [u32],
+    max_barriers: u32,
+) -> i32 {
+    let n = req_count.to_u64()
+    let cap = res_cap.to_u64()
+    if n > req_res_ids.len() || n > req_states.len() {
+        return -1i32
+    }
+    if cap > cur_states.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    // Pass 1: validate every requested resource id before mutating state.
+    let i: u64 = 0u64
+    while i < n {
+        if req_res_ids[i].to_u64() >= cap {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    let slice_triples = out_barriers3.len() / RSX_BARRIER_TRIPLE_WORDS
+    let max_cap = max_barriers.to_u64()
+    let out_cap = if slice_triples < max_cap { slice_triples } else { max_cap }
+
+    // Worst case is one barrier per request.  When the output can hold the
+    // whole batch, skip the exact-count pass entirely.
+    if out_cap < n {
+        let needed: u64 = 0u64
+        let r: u64 = 0u64
+        while r < n {
+            let rid = req_res_ids[r].to_u64()
+            let new_state = req_states[r]
+            let before = cur_states[rid]
+            // Resolve the state produced by earlier requests to this resource.
+            let k: u64 = r
+            let scanning = true
+            while scanning && k > 0u64 {
+                k -= 1u64
+                if req_res_ids[k].to_u64() == rid {
+                    before = req_states[k]
+                    scanning = false
+                }
+            }
+            if before != new_state {
+                needed += 1u64
+            }
+            r += 1u64
+        }
+        if needed > out_cap {
+            return -1i32
+        }
+    }
+
+    // Pass 2: emit minimal barriers and advance the tracked state.
+    let emitted: u64 = 0u64
+    let out_idx: u64 = 0u64
+    i = 0u64
+    while i < n {
+        let rid = req_res_ids[i].to_u64()
+        let new_state = req_states[i]
+        let before = cur_states[rid]
+        if before != new_state {
+            out_barriers3[out_idx] = rid.to_u32()
+            out_barriers3[out_idx + 1u64] = before
+            out_barriers3[out_idx + 2u64] = new_state
+            out_idx += RSX_BARRIER_TRIPLE_WORDS
+            emitted += 1u64
+        }
+        cur_states[rid] = new_state
+        i += 1u64
+    }
+    emitted.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// O(1) render-target / texture read-after-write VRAM alias detector.
+//
+// Up to four bound render-target offsets (`rt_offsets4`, limited by
+// `rt_count`) are compared against up to sixteen active texture offsets
+// (`tex_offsets16`, gated by `tex_mask`).  Bit i is set in the returned 16-bit
+// mask when texture unit i is active in `tex_mask` and its VRAM offset equals
+// any bound render-target offset, flagging an aliasing hazard that requires a
+// barrier before sampling.
+//
+// Counts and lengths are clamped to 4 render targets and 16 texture units, so
+// short slices or oversized counts never read out of bounds.  Bits above bit
+// 15 in `tex_mask` are ignored.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_detect_rt_tex_hazards(
+    rt_offsets4: [u32],
+    rt_count: u32,
+    tex_offsets16: [u32],
+    tex_mask: u32,
+) -> u32 {
+    let active = tex_mask & RSX_BARRIER_TEX_MASK
+    let rt_n = rt_count.to_u64()
+    if rt_n > RSX_BARRIER_MAX_RTS {
+        rt_n = RSX_BARRIER_MAX_RTS
+    }
+    if rt_n > rt_offsets4.len() {
+        rt_n = rt_offsets4.len()
+    }
+    let tex_n = tex_offsets16.len()
+    if tex_n > RSX_BARRIER_MAX_TEX {
+        tex_n = RSX_BARRIER_MAX_TEX
+    }
+
+    let hazards: u32 = 0u32
+    let t: u64 = 0u64
+    while t < tex_n {
+        let bit = 1u32 << t.to_u32()
+        if (active & bit) != 0u32 {
+            let off = tex_offsets16[t]
+            let r: u64 = 0u64
+            let hit = false
+            while r < rt_n && !hit {
+                if rt_offsets4[r] == off {
+                    hit = true
+                }
+                r += 1u64
+            }
+            if hit {
+                hazards |= bit
+            }
+        }
+        t += 1u64
+    }
+    hazards
+}
+
+// ----------------------------------------------------------------------------
+// Canonical D3D12/Vulkan subresource index:
+//     mip + array_slice * mip_levels + plane * mip_levels * array_size
+//
+// Intermediates are widened to u64 and the final index is truncated to u32,
+// preserving exact modulo-2^32 wrap semantics for extreme inputs.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_compute_subresource_idx(
+    mip: u32,
+    array_slice: u32,
+    plane: u32,
+    mip_levels: u32,
+    array_size: u32,
+) -> u32 {
+    let ml = mip_levels.to_u64()
+    let idx = mip.to_u64()
+        + array_slice.to_u64() * ml
+        + plane.to_u64() * ml * array_size.to_u64()
+    idx.to_u32()
+}
+
+// ----------------------------------------------------------------------------
+// Pick the optimal render-pass load op for one render target.
+//
+//   clear_mask      : nonzero when the pass clears this target
+//   write_mask      : nonzero when the pass draws into this target
+//   is_full_viewport: nonzero when the clear/draw covers the whole target
+//
+// Returns:
+//   RSX_LOAD_OP_DONT_CARE (2): nothing touches the target, or full-target
+//                              draws overwrite every pixel without a clear
+//                              (discarding stale tile contents is a win on
+//                              tile-based GPUs)
+//   RSX_LOAD_OP_CLEAR     (1): the pass clears the full target
+//   RSX_LOAD_OP_LOAD      (0): partial clear/draw must preserve prior pixels
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_classify_render_pass_load_op(
+    clear_mask: u32,
+    write_mask: u32,
+    is_full_viewport: u32,
+) -> u32 {
+    if (clear_mask | write_mask) == 0u32 {
+        return RSX_LOAD_OP_DONT_CARE
+    }
+    if clear_mask != 0u32 {
+        if is_full_viewport != 0u32 {
+            return RSX_LOAD_OP_CLEAR
+        }
+        return RSX_LOAD_OP_LOAD
+    }
+    if is_full_viewport != 0u32 {
+        return RSX_LOAD_OP_DONT_CARE
+    }
+    RSX_LOAD_OP_LOAD
+}

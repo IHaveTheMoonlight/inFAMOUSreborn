@@ -1,0 +1,286 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for portable SPU native kernels.
+//
+// C/C++ callers fetch the hidden @c_fn pointers once at init through
+// blood_spu_fast_kernel_addr(slot) and call them directly on the hot path,
+// bypassing the @export trap-firewall prologue. Slots 0..15 map to:
+//
+//   0  e5bb8_loop              8  e3d90_4778
+//   1  e5bb8_9390              9  edf40_9450
+//   2  e5bb8_9888             10  edf40_5de8
+//   3  e5bb8_9640             11  edf40_63d8
+//   4  e5bb8_8e30             12  mfc_copy_aligned16
+//   5  e3d90_7ae0             13  mfc_exec_get_list
+//   6  e3d90_7598             14  mfc_exec_put_list
+//   7  e3d90_4030             15  spu_ls_zero_range_simd
+// ============================================================================
+
+extern service SpuFastKernels {
+    @c_symbol("blood_spu_e5bb8_loop_fast")
+    fn e5bb8_loop_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> i32>
+    @c_symbol("blood_spu_e5bb8_9390_fast")
+    fn e5bb8_9390_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_e5bb8_9888_fast")
+    fn e5bb8_9888_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_e5bb8_9640_fast")
+    fn e5bb8_9640_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_e5bb8_8e30_fast")
+    fn e5bb8_8e30_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_e3d90_7ae0_fast")
+    fn e3d90_7ae0_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_e3d90_7598_fast")
+    fn e3d90_7598_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_e3d90_4030_fast")
+    fn e3d90_4030_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_e3d90_4778_fast")
+    fn e3d90_4778_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> ()>
+    @c_symbol("blood_spu_edf40_9450_fast")
+    fn edf40_9450_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> i32>
+    @c_symbol("blood_spu_edf40_5de8_fast")
+    fn edf40_5de8_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> i32>
+    @c_symbol("blood_spu_edf40_63d8_fast")
+    fn edf40_63d8_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32]) -> i32>
+    @c_symbol("blood_spu_mfc_copy_aligned16_fast")
+    fn mfc_copy_aligned16_fast() -> std.ffi.CFn<fn(mut [u8], u32, [u8], u32, u32) -> i32>
+    @c_symbol("blood_spu_mfc_exec_get_list_fast")
+    fn mfc_exec_get_list_fast() -> std.ffi.CFn<fn(mut [u8], [u8], u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_spu_mfc_exec_put_list_fast")
+    fn mfc_exec_put_list_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_spu_ls_zero_range_simd_fast")
+    fn spu_ls_zero_range_simd_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// 0..4: e5BB8 particle loop and FP16 / rotation helpers
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spu_e5bb8_loop_fast", signal_safe: true)
+pub fn blood_spu_e5bb8_loop_fast_impl(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    infamous_recompiled.native_e5bb8_loop(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_e5bb8_9390_fast", signal_safe: true)
+pub fn blood_spu_e5bb8_9390_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.spu_nk_e5BB8_9390(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_e5bb8_9888_fast", signal_safe: true)
+pub fn blood_spu_e5bb8_9888_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.spu_nk_e5BB8_9888(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_e5bb8_9640_fast", signal_safe: true)
+pub fn blood_spu_e5bb8_9640_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.spu_nk_e5BB8_9640(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_e5bb8_8e30_fast", signal_safe: true)
+pub fn blood_spu_e5bb8_8e30_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.spu_nk_e5BB8_8E30(mut ls, mut gpr)
+}
+
+// ----------------------------------------------------------------------------
+// 5..8: e3D90 AABB / transform / cull helpers
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spu_e3d90_7ae0_fast", signal_safe: true)
+pub fn blood_spu_e3d90_7ae0_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.native_e3d90_7ae0(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_e3d90_7598_fast", signal_safe: true)
+pub fn blood_spu_e3d90_7598_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.native_e3d90_7598(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_e3d90_4030_fast", signal_safe: true)
+pub fn blood_spu_e3d90_4030_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.native_e3d90_4030(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_e3d90_4778_fast", signal_safe: true)
+pub fn blood_spu_e3d90_4778_fast_impl(mut ls: [u8], mut gpr: [u32]) {
+    infamous_recompiled.native_e3d90_4778(mut ls, mut gpr)
+}
+
+// ----------------------------------------------------------------------------
+// 9..11: eDF40 kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spu_edf40_9450_fast", signal_safe: true)
+pub fn blood_spu_edf40_9450_fast_impl(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    infamous_recompiled.native_edf40_9450(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_edf40_5de8_fast", signal_safe: true)
+pub fn blood_spu_edf40_5de8_fast_impl(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    infamous_recompiled.native_edf40_5de8(mut ls, mut gpr)
+}
+
+@c_fn("blood_spu_edf40_63d8_fast", signal_safe: true)
+pub fn blood_spu_edf40_63d8_fast_impl(mut ls: [u8], mut gpr: [u32]) -> i32 {
+    infamous_recompiled.native_edf40_63d8(mut ls, mut gpr)
+}
+
+// ----------------------------------------------------------------------------
+// 12..14: MFC DMA fast paths
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spu_mfc_copy_aligned16_fast", signal_safe: true)
+pub fn blood_spu_mfc_copy_aligned16_fast_impl(
+    mut dst: [u8],
+    dst_off: u32,
+    src: [u8],
+    src_off: u32,
+    size_bytes: u32,
+) -> i32 {
+    ps3_spu.native_spu_mfc_copy_aligned16(mut dst, dst_off, src, src_off, size_bytes)
+}
+
+@c_fn("blood_spu_mfc_exec_get_list_fast", signal_safe: true)
+pub fn blood_spu_mfc_exec_get_list_fast_impl(
+    mut ls: [u8],
+    vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    ps3_spu.native_spu_mfc_exec_get_list(
+        mut ls,
+        vm,
+        base_lsa,
+        list_lsa,
+        list_bytes,
+        mut out_total,
+    )
+}
+
+@c_fn("blood_spu_mfc_exec_put_list_fast", signal_safe: true)
+pub fn blood_spu_mfc_exec_put_list_fast_impl(
+    ls: [u8],
+    mut vm: [u8],
+    base_lsa: u32,
+    list_lsa: u32,
+    list_bytes: u32,
+    mut out_total: [u32],
+) -> i32 {
+    ps3_spu.native_spu_mfc_exec_put_list(
+        ls,
+        mut vm,
+        base_lsa,
+        list_lsa,
+        list_bytes,
+        mut out_total,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 15: Local Store zero-fill
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spu_ls_zero_range_simd_fast", signal_safe: true)
+pub fn blood_spu_ls_zero_range_simd_fast_impl(
+    mut ls: [u8],
+    start_lsa: u32,
+    byte_len: u32,
+) -> i32 {
+    ps3_spu.native_spu_ls_zero_range_simd(mut ls, start_lsa, byte_len)
+}
+
+// ----------------------------------------------------------------------------
+// Address table exports
+// ----------------------------------------------------------------------------
+
+@export("blood_spu_fast_kernel_addr")
+pub fn blood_spu_fast_kernel_addr(slot: u32) -> u64 needs { SpuFastKernels } {
+    match slot {
+        0u32 => SpuFastKernels.e5bb8_loop_fast().raw(),
+        1u32 => SpuFastKernels.e5bb8_9390_fast().raw(),
+        2u32 => SpuFastKernels.e5bb8_9888_fast().raw(),
+        3u32 => SpuFastKernels.e5bb8_9640_fast().raw(),
+        4u32 => SpuFastKernels.e5bb8_8e30_fast().raw(),
+        5u32 => SpuFastKernels.e3d90_7ae0_fast().raw(),
+        6u32 => SpuFastKernels.e3d90_7598_fast().raw(),
+        7u32 => SpuFastKernels.e3d90_4030_fast().raw(),
+        8u32 => SpuFastKernels.e3d90_4778_fast().raw(),
+        9u32 => SpuFastKernels.edf40_9450_fast().raw(),
+        10u32 => SpuFastKernels.edf40_5de8_fast().raw(),
+        11u32 => SpuFastKernels.edf40_63d8_fast().raw(),
+        12u32 => SpuFastKernels.mfc_copy_aligned16_fast().raw(),
+        13u32 => SpuFastKernels.mfc_exec_get_list_fast().raw(),
+        14u32 => SpuFastKernels.mfc_exec_put_list_fast().raw(),
+        15u32 => SpuFastKernels.spu_ls_zero_range_simd_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_spu_fast_kernel_count")
+pub fn blood_spu_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn spu_br_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "spu_fast_bridge kernel count and address table" {
+    assert blood_spu_fast_kernel_count() == 16u32
+    provide { SpuFastKernels } {
+        for s in 0u32..16u32 {
+            assert blood_spu_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_spu_fast_kernel_addr(16u32) == 0u64
+        assert blood_spu_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "spu_fast_bridge mfc_copy_aligned16 wrapper smoke" {
+    let src: [u8; 48] = [0u8; 48]
+    let dst: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 {
+        src[i] = (i.to_u32().wrapping_mul(7u32).wrapping_add(3u32)).to_u8()
+    }
+    let copied = blood_spu_mfc_copy_aligned16_fast_impl(
+        mut dst,
+        0u32,
+        src,
+        0u32,
+        48u32,
+    )
+    assert copied == 48i32
+    assert spu_br_bytes_equal(dst, src)
+}
+
+test "spu_fast_bridge spu_ls_zero_range_simd wrapper smoke" {
+    let ls: [u8; 64] = [0xAAu8; 64]
+    let zeroed = blood_spu_ls_zero_range_simd_fast_impl(mut ls, 8u32, 32u32)
+    assert zeroed == 32i32
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if i >= 8u64 && i < 40u64 {
+            assert ls[i] == 0u8
+        } else {
+            assert ls[i] == 0xAAu8
+        }
+        i += 1u64
+    }
+}

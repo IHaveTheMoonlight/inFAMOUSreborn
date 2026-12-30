@@ -1,0 +1,668 @@
+namespace ps3_spu
+
+// ============================================================================
+// Unit, Edge-Case, Accuracy, Bounds and Zero-Allocation Tests for
+// spu_float_math_fast.blood
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_t_za_rcp(src: [f32], mut dst: [f32], count: u32) -> i32 {
+    native_spu_rcp_nr_batch_f32x4(src, mut dst, count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_t_za_rsqrt(src: [f32], mut dst: [f32], count: u32) -> i32 {
+    native_spu_rsqrt_nr_batch_f32x4(src, mut dst, count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_t_za_cflts(
+    src: [f32],
+    scale_exp: u32,
+    mut dst_i32: [i32],
+    count: u32,
+) -> i32 {
+    native_spu_cflts_batch(src, scale_exp, mut dst_i32, count)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn spu_fm_t_za_csflt(
+    src_i32: [i32],
+    scale_exp: u32,
+    mut dst: [f32],
+    count: u32,
+) -> i32 {
+    native_spu_csflt_batch(src_i32, scale_exp, mut dst, count)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers (all prefixed spu_fm_t_)
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn spu_fm_t_rel_err(got: f32, want: f32) -> f32 {
+    let d = std.f32.abs(got - want)
+    let w = std.f32.abs(want)
+    if w == 0.0f32 { d } else { d / w }
+}
+
+@overflow(wrap)
+priv fn spu_fm_t_expect_rel(got: f32, want: f32, tol: f32) {
+    assert(!std.f32.is_nan(got))
+    assert(std.f32.is_finite(got))
+    assert(spu_fm_t_rel_err(got, want) <= tol)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_fm_t_f32_bits(bits: u32) -> f32 {
+    std.f32.from_bits(bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn spu_fm_t_f32_is_finite(x: f32) -> bool {
+    std.f32.is_finite(x)
+}
+
+@overflow(wrap)
+priv fn spu_fm_t_fill_f32(mut buf: [f32], start: u64, n: u64, value: f32) {
+    let i: u64 = 0u64
+    while i < n {
+        buf[start + i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn spu_fm_t_fill_i32(mut buf: [i32], start: u64, n: u64, value: i32) {
+    let i: u64 = 0u64
+    while i < n {
+        buf[start + i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn spu_fm_t_f64_p2(exp: i32) -> f64 {
+    let bits = (1023i32 + exp).to_i64().to_u64() << 52u64
+    std.f64.from_bits(bits)
+}
+
+// Reference cflts: float * 2^scale_exp -> saturating i32, NaN -> 0.
+@overflow(wrap)
+priv fn spu_fm_t_cflts_ref(x: f32, scale_exp: u32) -> i32 {
+    if std.f32.is_nan(x) {
+        return 0i32
+    }
+    if scale_exp >= 180u32 {
+        if x == 0.0f32 {
+            return 0i32
+        }
+        let b = std.f32.to_bits(x)
+        if (b & 0x80000000u32) != 0u32 {
+            return std.i32.MIN
+        }
+        return std.i32.MAX
+    }
+    let scale = spu_fm_t_f64_p2(scale_exp.to_i32())
+    let v = x.to_f64() * scale
+    if std.f64.is_nan(v) {
+        return 0i32
+    }
+    if v >= 2147483648.0f64 {
+        return std.i32.MAX
+    }
+    if v <= -2147483648.0f64 {
+        return std.i32.MIN
+    }
+    v.to_i32()
+}
+
+// Reference csflt: signed i32 -> float * 2^-scale_exp, single rounding.
+@overflow(wrap)
+priv fn spu_fm_t_csflt_ref(v: i32, scale_exp: u32) -> f32 {
+    if scale_exp >= 181u32 {
+        if v < 0i32 {
+            return std.f32.from_bits(0x80000000u32)
+        }
+        return 0.0f32
+    }
+    let scale = spu_fm_t_f64_p2(-(scale_exp.to_i32()))
+    (v.to_f64() * scale).to_f32()
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: rcp accuracy, counts 0/1/3/4/15/16/64, and SPU edge clamping
+// ----------------------------------------------------------------------------
+
+test "spu_float_math rcp batch accuracy edge cases counts" {
+    let base: [f32; 64] = [1.0f32; 64]
+    let table: [f32; 8] = [
+        1.0f32, -1.0f32, 2.0f32, 4.0f32,
+        0.5f32, -0.25f32, 3.0f32, -10.0f32,
+    ]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        base[i] = table[i % 8u64]
+        i += 1u64
+    }
+
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let sentinel: f32 = -12345.0f32
+    let dst: [f32; 64] = [sentinel; 64]
+    let ci: u64 = 0u64
+    while ci < counts.len() {
+        let cnt = counts[ci]
+        spu_fm_t_fill_f32(mut dst, 0u64, 64u64, sentinel)
+        let rc = native_spu_rcp_nr_batch_f32x4(base, mut dst, cnt)
+        assert(rc == cnt.to_i32())
+        let j: u64 = 0u64
+        while j < cnt.to_u64() {
+            let want = 1.0f32 / base[j]
+            spu_fm_t_expect_rel(dst[j], want, 1.0e-6f32)
+            j += 1u64
+        }
+        if cnt.to_u64() < 64u64 {
+            assert(std.f32.to_bits(dst[cnt.to_u64()]) == std.f32.to_bits(sentinel))
+        }
+        ci += 1u64
+    }
+
+    // Accuracy over wide normal/subnormal magnitudes.
+    let wide: [f32; 16] = [
+        0.1f32,
+        -0.1f32,
+        100.0f32,
+        -1000.0f32,
+        1.0e-10f32,
+        1.0e10f32,
+        spu_fm_t_f32_bits(0x00800000u32), // FLT_MIN
+        spu_fm_t_f32_bits(0x7F7FFFFFu32), // FLT_MAX
+        spu_fm_t_f32_bits(0x007FFFFFu32), // max subnormal
+        spu_fm_t_f32_bits(0x80400000u32), // -2^-127 (subnormal)
+        0.33333334f32,
+        -7.5f32,
+        2.5f32,
+        -3.25f32,
+        0.001953125f32,
+        512.0f32,
+    ]
+    let wdst: [f32; 16] = [0.0f32; 16]
+    assert(native_spu_rcp_nr_batch_f32x4(wide, mut wdst, 16u32) == 16i32)
+    let wi: u64 = 0u64
+    while wi < 16u64 {
+        let want = 1.0f32 / wide[wi]
+        assert(std.f32.is_finite(want))
+        spu_fm_t_expect_rel(wdst[wi], want, 1.0e-6f32)
+        // Sign must match the source sign.
+        let gb = std.f32.to_bits(wdst[wi])
+        let wb = std.f32.to_bits(wide[wi])
+        assert((gb & 0x80000000u32) == (wb & 0x80000000u32))
+        wi += 1u64
+    }
+
+    // SPU zero clamping: +0 -> +FLT_MAX, -0 -> -FLT_MAX.
+    let zeros: [f32; 4] = [
+        spu_fm_t_f32_bits(0x00000000u32),
+        spu_fm_t_f32_bits(0x80000000u32),
+        spu_fm_t_f32_bits(0x00000001u32), // min positive subnormal
+        spu_fm_t_f32_bits(0x80000001u32), // min negative subnormal
+    ]
+    let zdst: [f32; 4] = [0.0f32; 4]
+    assert(native_spu_rcp_nr_batch_f32x4(zeros, mut zdst, 4u32) == 4i32)
+    assert(std.f32.to_bits(zdst[0]) == 0x7F7FFFFFu32)
+    assert(std.f32.to_bits(zdst[1]) == 0xFF7FFFFFu32)
+    assert(std.f32.to_bits(zdst[2]) == 0x7F7FFFFFu32)
+    assert(std.f32.to_bits(zdst[3]) == 0xFF7FFFFFu32)
+
+    // Non-finite inputs are clamped to signed FLT_MAX before reciprocal, so
+    // no Inf/NaN ever propagates.
+    let nonfinite: [f32; 4] = [
+        spu_fm_t_f32_bits(0x7F800000u32), // +Inf
+        spu_fm_t_f32_bits(0xFF800000u32), // -Inf
+        spu_fm_t_f32_bits(0x7FC00000u32), // qNaN
+        spu_fm_t_f32_bits(0xFFC00000u32), // -qNaN
+    ]
+    let ndst: [f32; 4] = [0.0f32; 4]
+    assert(native_spu_rcp_nr_batch_f32x4(nonfinite, mut ndst, 4u32) == 4i32)
+    let flt_max = spu_fm_t_f32_bits(0x7F7FFFFFu32)
+    let rcp_max = 1.0f32 / flt_max
+    let ni: u64 = 0u64
+    while ni < 4u64 {
+        assert(spu_fm_t_f32_is_finite(ndst[ni]))
+        assert(!std.f32.is_nan(ndst[ni]))
+        if ni == 0u64 || ni == 2u64 {
+            assert(std.f32.to_bits(ndst[ni]) == std.f32.to_bits(rcp_max))
+        } else {
+            let neg_ref = 0.0f32 - rcp_max
+            assert(std.f32.to_bits(ndst[ni]) == std.f32.to_bits(neg_ref))
+        }
+        ni += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: rsqrt accuracy, counts 0/1/3/4/15/16/64, and SPU edge clamping
+// ----------------------------------------------------------------------------
+
+test "spu_float_math rsqrt batch accuracy edge cases counts" {
+    let base: [f32; 64] = [1.0f32; 64]
+    let table: [f32; 8] = [
+        1.0f32, -1.0f32, 4.0f32, -4.0f32,
+        9.0f32, 0.25f32, 2.0f32, -16.0f32,
+    ]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        base[i] = table[i % 8u64]
+        i += 1u64
+    }
+
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let sentinel: f32 = -12345.0f32
+    let dst: [f32; 64] = [sentinel; 64]
+    let ci: u64 = 0u64
+    while ci < counts.len() {
+        let cnt = counts[ci]
+        spu_fm_t_fill_f32(mut dst, 0u64, 64u64, sentinel)
+        let rc = native_spu_rsqrt_nr_batch_f32x4(base, mut dst, cnt)
+        assert(rc == cnt.to_i32())
+        let j: u64 = 0u64
+        while j < cnt.to_u64() {
+            let want = 1.0f32 / std.f32.sqrt(std.f32.abs(base[j]))
+            spu_fm_t_expect_rel(dst[j], want, 1.0e-6f32)
+            j += 1u64
+        }
+        if cnt.to_u64() < 64u64 {
+            assert(std.f32.to_bits(dst[cnt.to_u64()]) == std.f32.to_bits(sentinel))
+        }
+        ci += 1u64
+    }
+
+    // Accuracy over wide normal/subnormal magnitudes and both signs.
+    let wide: [f32; 16] = [
+        1.0f32,
+        -1.0f32,
+        2.0f32,
+        -2.0f32,
+        3.0f32,
+        10.0f32,
+        -0.1f32,
+        100.0f32,
+        1.0e-10f32,
+        1.0e10f32,
+        spu_fm_t_f32_bits(0x00800000u32), // FLT_MIN
+        spu_fm_t_f32_bits(0x7F7FFFFFu32), // FLT_MAX
+        spu_fm_t_f32_bits(0x007FFFFFu32), // max subnormal
+        spu_fm_t_f32_bits(0x00000001u32), // min subnormal
+        spu_fm_t_f32_bits(0x80000001u32), // -min subnormal
+        512.0f32,
+    ]
+    let wdst: [f32; 16] = [0.0f32; 16]
+    assert(native_spu_rsqrt_nr_batch_f32x4(wide, mut wdst, 16u32) == 16i32)
+    let wi: u64 = 0u64
+    while wi < 16u64 {
+        let want = 1.0f32 / std.f32.sqrt(std.f32.abs(wide[wi]))
+        spu_fm_t_expect_rel(wdst[wi], want, 1.0e-6f32)
+        // |x| makes every result non-negative.
+        let gb = std.f32.to_bits(wdst[wi])
+        assert((gb & 0x80000000u32) == 0u32)
+        wi += 1u64
+    }
+
+    // Zero clamping: both +0 and -0 map to +FLT_MAX.
+    let zeros: [f32; 4] = [
+        spu_fm_t_f32_bits(0x00000000u32),
+        spu_fm_t_f32_bits(0x80000000u32),
+        spu_fm_t_f32_bits(0x00000000u32),
+        spu_fm_t_f32_bits(0x80000000u32),
+    ]
+    let zdst: [f32; 4] = [0.0f32; 4]
+    assert(native_spu_rsqrt_nr_batch_f32x4(zeros, mut zdst, 4u32) == 4i32)
+    let zi: u64 = 0u64
+    while zi < 4u64 {
+        assert(std.f32.to_bits(zdst[zi]) == 0x7F7FFFFFu32)
+        zi += 1u64
+    }
+
+    // Non-finite inputs clamp to FLT_MAX before rsqrt: finite tiny positive.
+    let nonfinite: [f32; 4] = [
+        spu_fm_t_f32_bits(0x7F800000u32),
+        spu_fm_t_f32_bits(0xFF800000u32),
+        spu_fm_t_f32_bits(0x7FC00000u32),
+        spu_fm_t_f32_bits(0xFFC00000u32),
+    ]
+    let ndst: [f32; 4] = [0.0f32; 4]
+    assert(native_spu_rsqrt_nr_batch_f32x4(nonfinite, mut ndst, 4u32) == 4i32)
+    let flt_max = spu_fm_t_f32_bits(0x7F7FFFFFu32)
+    let rsqrt_max = 1.0f32 / std.f32.sqrt(flt_max)
+    let ni: u64 = 0u64
+    while ni < 4u64 {
+        assert(spu_fm_t_f32_is_finite(ndst[ni]))
+        assert(!std.f32.is_nan(ndst[ni]))
+        spu_fm_t_expect_rel(ndst[ni], rsqrt_max, 1.0e-6f32)
+        ni += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: cflts exact semantics across scales, saturation, NaN and subnormals
+// ----------------------------------------------------------------------------
+
+test "spu_float_math cflts batch exact edges scales counts" {
+    let vals: [f32; 24] = [
+        0.0f32,
+        spu_fm_t_f32_bits(0x80000000u32), // -0.0
+        1.0f32,
+        -1.0f32,
+        42.5f32,
+        -42.5f32,
+        42.999f32,
+        -42.999f32,
+        0.5f32,
+        -0.5f32,
+        1.5f32,
+        -1.5f32,
+        spu_fm_t_f32_bits(0x4F000000u32), // 2^31
+        spu_fm_t_f32_bits(0xCF000000u32), // -2^31
+        spu_fm_t_f32_bits(0x4EFFFFFFu32), // 2^31 - 128
+        spu_fm_t_f32_bits(0xCEFFFFFFu32), // -(2^31 - 128)
+        spu_fm_t_f32_bits(0x7FC00000u32), // NaN
+        spu_fm_t_f32_bits(0x7F800000u32), // +Inf
+        spu_fm_t_f32_bits(0xFF800000u32), // -Inf
+        spu_fm_t_f32_bits(0x00000001u32), // min subnormal
+        spu_fm_t_f32_bits(0x80000001u32), // -min subnormal
+        spu_fm_t_f32_bits(0x007FFFFFu32), // max subnormal
+        spu_fm_t_f32_bits(0x7F7FFFFFu32), // FLT_MAX
+        spu_fm_t_f32_bits(0xFF7FFFFFu32), // -FLT_MAX
+    ]
+
+    let scales: [u32; 18] = [
+        0u32, 1u32, 8u32, 23u32, 24u32, 25u32, 31u32, 32u32, 64u32,
+        126u32, 127u32, 128u32, 150u32, 179u32, 180u32, 200u32,
+        1000u32, 0xFFFFFFFFu32,
+    ]
+    let dst: [i32; 24] = [0i32; 24]
+    let si: u64 = 0u64
+    while si < scales.len() {
+        let sc = scales[si]
+        assert(native_spu_cflts_batch(vals, sc, mut dst, 24u32) == 24i32)
+        let vi: u64 = 0u64
+        while vi < 24u64 {
+            let want = spu_fm_t_cflts_ref(vals[vi], sc)
+            assert(dst[vi] == want)
+            // Cross-check against helpers.spu_cflts for raw-i8-representable
+            // scales and finite non-NaN inputs (NaN differs by spec: 0).
+            if sc <= 155u32 && std.f32.is_finite(vals[vi]) && !std.f32.is_nan(vals[vi]) {
+                let u = ps3_core.U128.splat_f32(vals[vi])
+                let raw = spu_cflts(u, 173i32 - sc.to_i32()).w0.to_i32()
+                assert(dst[vi] == raw)
+            }
+            vi += 1u64
+        }
+        si += 1u64
+    }
+
+    // Explicit NaN -> 0 and saturation boundary checks.
+    let edges: [f32; 8] = [
+        spu_fm_t_f32_bits(0x7FC00000u32), // NaN
+        spu_fm_t_f32_bits(0xFFC00000u32), // -NaN
+        spu_fm_t_f32_bits(0x4F000000u32), // 2^31 -> INT32_MAX
+        spu_fm_t_f32_bits(0xCF000000u32), // -2^31 -> INT32_MIN
+        spu_fm_t_f32_bits(0x4EFFFFFFu32), // 2^31-128 stays
+        spu_fm_t_f32_bits(0xCEFFFFFFu32), // -(2^31-128) stays
+        0.0f32,
+        spu_fm_t_f32_bits(0x80000000u32),
+    ]
+    let edst: [i32; 8] = [0i32; 8]
+    assert(native_spu_cflts_batch(edges, 0u32, mut edst, 8u32) == 8i32)
+    assert(edst[0] == 0i32)
+    assert(edst[1] == 0i32)
+    assert(edst[2] == std.i32.MAX)
+    assert(edst[3] == std.i32.MIN)
+    assert(edst[4] == 2147483520i32)
+    assert(edst[5] == -2147483520i32)
+    assert(edst[6] == 0i32)
+    assert(edst[7] == 0i32)
+
+    // Subnormal input scaled into exact integers and saturation.
+    let subs: [f32; 4] = [
+        spu_fm_t_f32_bits(0x00000001u32), // 2^-149
+        spu_fm_t_f32_bits(0x80000001u32), // -2^-149
+        spu_fm_t_f32_bits(0x00000001u32),
+        spu_fm_t_f32_bits(0x80000001u32),
+    ]
+    let sdst: [i32; 4] = [0i32; 4]
+    assert(native_spu_cflts_batch(subs, 149u32, mut sdst, 4u32) == 4i32)
+    assert(sdst[0] == 1i32)
+    assert(sdst[1] == -1i32)
+    assert(native_spu_cflts_batch(subs, 179u32, mut sdst, 4u32) == 4i32)
+    assert(sdst[0] == 1073741824i32)
+    assert(sdst[1] == -1073741824i32)
+    assert(native_spu_cflts_batch(subs, 180u32, mut sdst, 4u32) == 4i32)
+    assert(sdst[0] == std.i32.MAX)
+    assert(sdst[1] == std.i32.MIN)
+
+    // Counts 0/1/3/4/15/16/64 with tail preservation.
+    let base: [f32; 64] = [1.0f32; 64]
+    let bi: u64 = 0u64
+    while bi < 64u64 {
+        base[bi] = (bi.to_i32() - 20i32).to_f32() * 1.5f32
+        bi += 1u64
+    }
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let cdst: [i32; 64] = [-777i32; 64]
+    let ci: u64 = 0u64
+    while ci < counts.len() {
+        let cnt = counts[ci]
+        spu_fm_t_fill_i32(mut cdst, 0u64, 64u64, -777i32)
+        assert(native_spu_cflts_batch(base, 3u32, mut cdst, cnt) == cnt.to_i32())
+        let j: u64 = 0u64
+        while j < cnt.to_u64() {
+            assert(cdst[j] == spu_fm_t_cflts_ref(base[j], 3u32))
+            j += 1u64
+        }
+        if cnt.to_u64() < 64u64 {
+            assert(cdst[cnt.to_u64()] == -777i32)
+        }
+        ci += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: csflt exact single rounding across scales, subnormal outputs, counts
+// ----------------------------------------------------------------------------
+
+test "spu_float_math csflt batch exact edges scales counts" {
+    let vals: [i32; 24] = [
+        0i32,
+        1i32,
+        -1i32,
+        42i32,
+        -42i32,
+        std.i32.MAX,
+        std.i32.MIN,
+        16777215i32,
+        16777216i32,
+        16777217i32,
+        16777219i32,
+        -16777217i32,
+        -16777219i32,
+        123456789i32,
+        -123456789i32,
+        3i32,
+        -3i32,
+        7i32,
+        -7i32,
+        1073741824i32,
+        -1073741824i32,
+        2147483520i32,
+        -2147483520i32,
+        1000003i32,
+    ]
+
+    let scales: [u32; 23] = [
+        0u32, 1u32, 2u32, 23u32, 24u32, 31u32, 32u32, 64u32,
+        100u32, 126u32, 127u32, 128u32, 149u32, 150u32, 151u32,
+        155u32, 157u32, 158u32, 160u32, 180u32, 181u32, 200u32,
+        1000u32,
+    ]
+    let dst: [f32; 24] = [0.0f32; 24]
+    let si: u64 = 0u64
+    while si < scales.len() {
+        let sc = scales[si]
+        assert(native_spu_csflt_batch(vals, sc, mut dst, 24u32) == 24i32)
+        let vi: u64 = 0u64
+        while vi < 24u64 {
+            let want = spu_fm_t_csflt_ref(vals[vi], sc)
+            assert(std.f32.to_bits(dst[vi]) == std.f32.to_bits(want))
+            // Cross-check against helpers.spu_csflt bit-for-bit.
+            let u = ps3_core.U128.splat_u32(vals[vi].to_u32())
+            let raw = spu_csflt(u, 155i32 - sc.to_i32()).f32_lane(0u64)
+            assert(std.f32.to_bits(dst[vi]) == std.f32.to_bits(raw))
+            vi += 1u64
+        }
+        si += 1u64
+    }
+
+    // Explicit subnormal / signed-zero rounding checks.
+    let tiny: [i32; 4] = [1i32, -1i32, 3i32, -3i32]
+    let tdst: [f32; 4] = [0.0f32; 4]
+    assert(native_spu_csflt_batch(tiny, 127u32, mut tdst, 4u32) == 4i32)
+    assert(std.f32.to_bits(tdst[0]) == 0x00400000u32) // 2^-127
+    assert(std.f32.to_bits(tdst[1]) == 0x80400000u32) // -2^-127
+    assert(std.f32.to_bits(tdst[2]) == 0x00C00000u32) // 3 * 2^-127
+    assert(std.f32.to_bits(tdst[3]) == 0x80C00000u32)
+
+    assert(native_spu_csflt_batch(tiny, 149u32, mut tdst, 4u32) == 4i32)
+    assert(std.f32.to_bits(tdst[0]) == 0x00000001u32) // 2^-149
+    assert(std.f32.to_bits(tdst[1]) == 0x80000001u32)
+    assert(std.f32.to_bits(tdst[2]) == 0x00000003u32)
+
+    assert(native_spu_csflt_batch(tiny, 150u32, mut tdst, 4u32) == 4i32)
+    assert(std.f32.to_bits(tdst[0]) == 0x00000000u32) // tie -> +0
+    assert(std.f32.to_bits(tdst[1]) == 0x80000000u32) // tie -> -0
+    assert(std.f32.to_bits(tdst[2]) == 0x00000002u32) // 1.5 ulp -> 2 ulp
+    assert(std.f32.to_bits(tdst[3]) == 0x80000002u32)
+
+    assert(native_spu_csflt_batch(tiny, 181u32, mut tdst, 4u32) == 4i32)
+    assert(std.f32.to_bits(tdst[0]) == 0x00000000u32)
+    assert(std.f32.to_bits(tdst[1]) == 0x80000000u32)
+    assert(std.f32.to_bits(tdst[2]) == 0x00000000u32)
+    assert(std.f32.to_bits(tdst[3]) == 0x80000000u32)
+
+    // Counts 0/1/3/4/15/16/64 with tail preservation.
+    let base: [i32; 64] = [0i32; 64]
+    let bi: u64 = 0u64
+    while bi < 64u64 {
+        base[bi] = bi.to_i32() * 97i32 - 3000i32
+        bi += 1u64
+    }
+    let counts: [u32; 7] = [0u32, 1u32, 3u32, 4u32, 15u32, 16u32, 64u32]
+    let sentinel: f32 = -54321.0f32
+    let cdst: [f32; 64] = [sentinel; 64]
+    let ci: u64 = 0u64
+    while ci < counts.len() {
+        let cnt = counts[ci]
+        spu_fm_t_fill_f32(mut cdst, 0u64, 64u64, sentinel)
+        assert(native_spu_csflt_batch(base, 7u32, mut cdst, cnt) == cnt.to_i32())
+        let j: u64 = 0u64
+        while j < cnt.to_u64() {
+            assert(std.f32.to_bits(cdst[j]) == std.f32.to_bits(spu_fm_t_csflt_ref(base[j], 7u32)))
+            j += 1u64
+        }
+        if cnt.to_u64() < 64u64 {
+            assert(std.f32.to_bits(cdst[cnt.to_u64()]) == std.f32.to_bits(sentinel))
+        }
+        ci += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: OOB rejection leaves destinations untouched; zero-alloc budgets
+// ----------------------------------------------------------------------------
+
+test "spu_float_math oob rejection and zero alloc budgets" {
+    let src: [f32; 16] = [
+        1.0f32, -1.0f32, 2.0f32, -2.0f32,
+        4.0f32, -4.0f32, 0.5f32, -0.5f32,
+        9.0f32, 16.0f32, 0.25f32, 3.0f32,
+        0.0f32, spu_fm_t_f32_bits(0x80000000u32),
+        spu_fm_t_f32_bits(0x7F800000u32),
+        spu_fm_t_f32_bits(0x7FC00000u32),
+    ]
+    let sentinel: f32 = -9999.0f32
+    let dst: [f32; 16] = [sentinel; 16]
+    let dst_i32: [i32; 16] = [-9999i32; 16]
+    let src_i32: [i32; 16] = [
+        0i32, 1i32, -1i32, 42i32, -42i32, 16777217i32, -16777219i32,
+        std.i32.MAX, std.i32.MIN, 3i32, -3i32, 7i32, -7i32, 100i32, -100i32, 999i32,
+    ]
+
+    // Count exceeds slice lengths: -1 and destination untouched.
+    spu_fm_t_fill_f32(mut dst, 0u64, 16u64, sentinel)
+    assert(native_spu_rcp_nr_batch_f32x4(src, mut dst, 17u32) == -1i32)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert(std.f32.to_bits(dst[i]) == std.f32.to_bits(sentinel))
+        i += 1u64
+    }
+    assert(native_spu_rsqrt_nr_batch_f32x4(src, mut dst, 17u32) == -1i32)
+    i = 0u64
+    while i < 16u64 {
+        assert(std.f32.to_bits(dst[i]) == std.f32.to_bits(sentinel))
+        i += 1u64
+    }
+    assert(native_spu_csflt_batch(src_i32, 0u32, mut dst, 17u32) == -1i32)
+    i = 0u64
+    while i < 16u64 {
+        assert(std.f32.to_bits(dst[i]) == std.f32.to_bits(sentinel))
+        i += 1u64
+    }
+    assert(native_spu_cflts_batch(src, 0u32, mut dst_i32, 17u32) == -1i32)
+    i = 0u64
+    while i < 16u64 {
+        assert(dst_i32[i] == -9999i32)
+        i += 1u64
+    }
+
+    // Oversized counts reject without touching memory.
+    assert(native_spu_rcp_nr_batch_f32x4(src, mut dst, 0xFFFFFFFFu32) == -1i32)
+    assert(native_spu_rsqrt_nr_batch_f32x4(src, mut dst, 0xFFFFFFFFu32) == -1i32)
+    assert(native_spu_cflts_batch(src, 0u32, mut dst_i32, 0xFFFFFFFFu32) == -1i32)
+    assert(native_spu_csflt_batch(src_i32, 0u32, mut dst, 0xFFFFFFFFu32) == -1i32)
+
+    // Zero count succeeds even at the exact end of both slices.
+    assert(native_spu_rcp_nr_batch_f32x4(src, mut dst, 0u32) == 0i32)
+    assert(native_spu_rsqrt_nr_batch_f32x4(src, mut dst, 0u32) == 0i32)
+    assert(native_spu_cflts_batch(src, 0u32, mut dst_i32, 0u32) == 0i32)
+    assert(native_spu_csflt_batch(src_i32, 0u32, mut dst, 0u32) == 0i32)
+
+    // Zero-allocation budget wrappers for all four kernels.
+    assert(spu_fm_t_za_rcp(src, mut dst, 16u32) == 16i32)
+    assert(spu_fm_t_rel_err(dst[4], 0.25f32) < 1.0e-6f32)
+    assert(std.f32.to_bits(dst[12]) == 0x7F7FFFFFu32)
+    assert(spu_fm_t_za_rsqrt(src, mut dst, 16u32) == 16i32)
+    assert(spu_fm_t_rel_err(dst[4], 0.5f32) < 1.0e-6f32)
+    assert(spu_fm_t_rel_err(dst[0], 1.0f32) < 1.0e-6f32)
+
+    assert(spu_fm_t_za_cflts(src, 2u32, mut dst_i32, 16u32) == 16i32)
+    assert(dst_i32[0] == 4i32)
+    assert(dst_i32[1] == -4i32)
+    assert(dst_i32[12] == 0i32)
+    assert(dst_i32[15] == 0i32) // NaN -> 0
+
+    assert(spu_fm_t_za_csflt(src_i32, 2u32, mut dst, 16u32) == 16i32)
+    assert(spu_fm_t_rel_err(dst[1], 0.25f32) < 1.0e-6f32)
+    assert(spu_fm_t_rel_err(dst[2], -0.25f32) < 1.0e-6f32)
+    assert(std.f32.to_bits(dst[0]) == 0x00000000u32)
+}

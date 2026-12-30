@@ -1,0 +1,633 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// Unit, Boundary, OOB and Zero-Allocation Budget Tests for
+// ppu_regalloc_fast.blood
+//
+// Every test title contains "ppu_regalloc" so
+//   blood test ps3_ppu_lifter -k ppu_regalloc
+// runs the complete suite.
+//
+// All private helpers are prefixed `ppura_t_` to stay collision-free in the
+// shared ps3_ppu_lifter namespace.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn ppura_t_bit(r: u32) -> u32 {
+    1u32 << (r & 31u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppura_t_zero_alloc_rpo(
+    succ0: [i32],
+    succ1: [i32],
+    block_count: u32,
+    entry_block: u32,
+    mut out_rpo: [u32],
+) -> i32 {
+    native_ppu_cfg_rpo_order(
+        succ0,
+        succ1,
+        block_count,
+        entry_block,
+        mut out_rpo,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppura_t_zero_alloc_liveness(
+    gen_mask: [u32],
+    kill_mask: [u32],
+    succ0: [i32],
+    succ1: [i32],
+    block_count: u32,
+    mut live_in: [u32],
+    mut live_out: [u32],
+) -> i32 {
+    native_ppu_liveness_dataflow_gpr32(
+        gen_mask,
+        kill_mask,
+        succ0,
+        succ1,
+        block_count,
+        mut live_in,
+        mut live_out,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ppura_t_zero_alloc_scan(
+    start32: [i32],
+    end32: [i32],
+    host_gpr_count: u32,
+    mut out_assign32: [u32],
+) -> i32 {
+    native_ppu_linear_scan_gpr32(
+        start32,
+        end32,
+        host_gpr_count,
+        mut out_assign32,
+    )
+}
+
+// Checks every slot assignment and verifies that no two overlapping active
+// intervals share a host register.
+@overflow(wrap)
+priv fn ppura_t_verify_alloc(
+    start32: [i32],
+    end32: [i32],
+    assign32: [u32],
+    host_gpr_count: u32,
+    spill_slots: i32,
+) {
+    assert spill_slots >= 0i32
+    let spills = spill_slots.to_u32()
+    let spill_limit = 0x8000u32 + spills
+    let r: u64 = 0u64
+    while r < 32u64 {
+        let s = start32[r]
+        let e = end32[r]
+        let a = assign32[r]
+        if s >= 0i32 && e >= s {
+            if a >= host_gpr_count {
+                assert a >= 0x8000u32 && a < spill_limit
+            }
+        } else {
+            assert a == 0xFFFFFFFFu32
+        }
+        r += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let si = start32[i]
+        let ei = end32[i]
+        if si >= 0i32 && ei >= si {
+            let ai = assign32[i]
+            if ai < host_gpr_count {
+                let j: u64 = i + 1u64
+                while j < 32u64 {
+                    let sj = start32[j]
+                    let ej = end32[j]
+                    if sj >= 0i32 && ej >= sj {
+                        let aj = assign32[j]
+                        if aj < host_gpr_count {
+                            if si <= ej && sj <= ei {
+                                assert ai != aj
+                            }
+                        }
+                    }
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: CFG Reverse Post-Order
+// ----------------------------------------------------------------------------
+
+test "ppu_regalloc rpo diamond exact order" {
+    // 0 -> 1, 2; 1 -> 3; 2 -> 3; 3 -> none.
+    let succ0: [i32; 4] = [1i32, 3i32, 3i32, -1i32]
+    let succ1: [i32; 4] = [2i32, -1i32, -1i32, -1i32]
+    let rpo: [u32; 4] = [0xDEADBEEFu32; 4]
+    let rc = native_ppu_cfg_rpo_order(succ0, succ1, 4u32, 0u32, mut rpo)
+    assert rc == 4i32
+    assert rpo[0] == 0u32
+    assert rpo[1] == 2u32
+    assert rpo[2] == 1u32
+    assert rpo[3] == 3u32
+}
+
+test "ppu_regalloc rpo loop backedge and unreachable exclusion" {
+    // 0 -> 1; 1 -> 2 or 3; 2 -> 1 (back-edge); 4 unreachable -> 2.
+    let succ0: [i32; 5] = [1i32, 2i32, 1i32, -1i32, 2i32]
+    let succ1: [i32; 5] = [-1i32, 3i32, -1i32, -1i32, -1i32]
+    let rpo: [u32; 5] = [0xAAAAAAAAu32; 5]
+    let rc = native_ppu_cfg_rpo_order(succ0, succ1, 5u32, 0u32, mut rpo)
+    assert rc == 4i32
+    assert rpo[0] == 0u32
+    assert rpo[1] == 1u32
+    assert rpo[2] == 3u32
+    assert rpo[3] == 2u32
+    assert rpo[4] == 0xAAAAAAAAu32
+}
+
+test "ppu_regalloc rpo single block nonentry and max blocks" {
+    let s0: [i32; 1] = [-1i32]
+    let s1: [i32; 1] = [-1i32]
+    let o1: [u32; 1] = [77u32]
+    assert native_ppu_cfg_rpo_order(s0, s1, 1u32, 0u32, mut o1) == 1i32
+    assert o1[0] == 0u32
+
+    // Entry at block 2 of a 5-block graph reaches only 2 and 4.
+    let g0: [i32; 5] = [1i32, -1i32, 4i32, -1i32, -1i32]
+    let g1: [i32; 5] = [-1i32, -1i32, -1i32, -1i32, -1i32]
+    let o2: [u32; 5] = [0xCCCCCCCCu32; 5]
+    assert native_ppu_cfg_rpo_order(g0, g1, 5u32, 2u32, mut o2) == 2i32
+    assert o2[0] == 2u32
+    assert o2[1] == 4u32
+    assert o2[2] == 0xCCCCCCCCu32
+    assert o2[3] == 0xCCCCCCCCu32
+    assert o2[4] == 0xCCCCCCCCu32
+
+    // Maximum block count 256: full linear chain fills the DFS stack.
+    let big0: [i32; 256] = [-1i32; 256]
+    let big1: [i32; 256] = [-1i32; 256]
+    let i: u64 = 0u64
+    while i < 255u64 {
+        big0[i] = (i + 1u64).to_i32()
+        i += 1u64
+    }
+    let big_out: [u32; 256] = [0u32; 256]
+    let rc = native_ppu_cfg_rpo_order(
+        big0,
+        big1,
+        256u32,
+        0u32,
+        mut big_out,
+    )
+    assert rc == 256i32
+    assert big_out[0] == 0u32
+    assert big_out[255] == 255u32
+}
+
+test "ppu_regalloc rpo rejects bad bounds and successors" {
+    let good0: [i32; 4] = [1i32, -1i32, -1i32, -1i32]
+    let good1: [i32; 4] = [-1i32; 4]
+    let out: [u32; 4] = [0xDDDDDDDDu32; 4]
+
+    assert native_ppu_cfg_rpo_order(
+        good0, good1, 0u32, 0u32, mut out,
+    ) == -1i32
+    assert native_ppu_cfg_rpo_order(
+        good0, good1, 257u32, 0u32, mut out,
+    ) == -1i32
+    assert native_ppu_cfg_rpo_order(
+        good0, good1, 4u32, 4u32, mut out,
+    ) == -1i32
+
+    let short: [i32; 3] = [1i32, -1i32, -1i32]
+    assert native_ppu_cfg_rpo_order(
+        short, good1, 4u32, 0u32, mut out,
+    ) == -1i32
+    assert native_ppu_cfg_rpo_order(
+        good0, short, 4u32, 0u32, mut out,
+    ) == -1i32
+    let out_short: [u32; 3] = [0xEEEEEEEEu32; 3]
+    assert native_ppu_cfg_rpo_order(
+        good0, good1, 4u32, 0u32, mut out_short,
+    ) == -1i32
+    assert out_short[0] == 0xEEEEEEEEu32
+    assert out_short[1] == 0xEEEEEEEEu32
+    assert out_short[2] == 0xEEEEEEEEu32
+
+    let bad_hi: [i32; 4] = [1i32, -1i32, -1i32, 4i32]
+    assert native_ppu_cfg_rpo_order(
+        bad_hi, good1, 4u32, 0u32, mut out,
+    ) == -1i32
+    let bad_neg: [i32; 4] = [-1i32; 4]
+    let bad_neg1: [i32; 4] = [1i32, -2i32, -1i32, -1i32]
+    assert native_ppu_cfg_rpo_order(
+        bad_neg, bad_neg1, 4u32, 0u32, mut out,
+    ) == -1i32
+    // Unreachable block 3 still has an invalid successor.
+    let bad_unreach0: [i32; 4] = [1i32, -1i32, -1i32, 99i32]
+    assert native_ppu_cfg_rpo_order(
+        bad_unreach0, good1, 4u32, 0u32, mut out,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out[i] == 0xDDDDDDDDu32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 32-GPR liveness dataflow
+// ----------------------------------------------------------------------------
+
+test "ppu_regalloc liveness loop backedge propagates header" {
+    // 0 -> 1; 1 -> 2 or 3; 2 -> 1 (back-edge); 3 -> none.
+    // Block 2 generates r5 and r7; block 1 kills r7. r5 is loop-carried
+    // through the back-edge into the header's live-in set.
+    let gen: [u32; 4] = [
+        0u32,
+        0u32,
+        ppura_t_bit(5u32) | ppura_t_bit(7u32),
+        0u32,
+    ]
+    let kill: [u32; 4] = [0u32, ppura_t_bit(7u32), 0u32, 0u32]
+    let succ0: [i32; 4] = [1i32, 2i32, 1i32, -1i32]
+    let succ1: [i32; 4] = [-1i32, 3i32, -1i32, -1i32]
+    let live_in: [u32; 4] = [0xDEADBEEFu32; 4]
+    let live_out: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    let rc = native_ppu_liveness_dataflow_gpr32(
+        gen,
+        kill,
+        succ0,
+        succ1,
+        4u32,
+        mut live_in,
+        mut live_out,
+    )
+    assert rc >= 2i32
+    let b5 = ppura_t_bit(5u32)
+    let b7 = ppura_t_bit(7u32)
+    assert live_in[0] == b5
+    assert live_out[0] == b5
+    assert live_in[1] == b5
+    assert live_out[1] == b5 | b7
+    assert live_in[2] == b5 | b7
+    assert live_out[2] == b5
+    assert live_in[3] == 0u32
+    assert live_out[3] == 0u32
+}
+
+test "ppu_regalloc liveness zero masks single block" {
+    let gen: [u32; 1] = [0u32]
+    let kill: [u32; 1] = [0u32]
+    let succ0: [i32; 1] = [-1i32]
+    let succ1: [i32; 1] = [-1i32]
+    let live_in: [u32; 2] = [0x11111111u32, 0x22222222u32]
+    let live_out: [u32; 2] = [0x33333333u32, 0x44444444u32]
+    let rc = native_ppu_liveness_dataflow_gpr32(
+        gen,
+        kill,
+        succ0,
+        succ1,
+        1u32,
+        mut live_in,
+        mut live_out,
+    )
+    assert rc == 1i32
+    assert live_in[0] == 0u32
+    assert live_out[0] == 0u32
+    // Slot beyond block_count is untouched.
+    assert live_in[1] == 0x22222222u32
+    assert live_out[1] == 0x44444444u32
+}
+
+test "ppu_regalloc liveness rejects bad bounds and successors" {
+    let gen: [u32; 4] = [0u32; 4]
+    let kill: [u32; 4] = [0u32; 4]
+    let succ0: [i32; 4] = [1i32, -1i32, -1i32, -1i32]
+    let succ1: [i32; 4] = [-1i32; 4]
+    let lin: [u32; 4] = [0xAAAAAAAAu32; 4]
+    let lout: [u32; 4] = [0xBBBBBBBBu32; 4]
+
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, succ0, succ1, 0u32, mut lin, mut lout,
+    ) == -1i32
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, succ0, succ1, 257u32, mut lin, mut lout,
+    ) == -1i32
+
+    let short_u32: [u32; 3] = [0u32; 3]
+    let short_i32: [i32; 3] = [-1i32; 3]
+    assert native_ppu_liveness_dataflow_gpr32(
+        short_u32, kill, succ0, succ1, 4u32, mut lin, mut lout,
+    ) == -1i32
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, short_u32, succ0, succ1, 4u32, mut lin, mut lout,
+    ) == -1i32
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, short_i32, succ1, 4u32, mut lin, mut lout,
+    ) == -1i32
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, succ0, short_i32, 4u32, mut lin, mut lout,
+    ) == -1i32
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, succ0, succ1, 4u32, mut short_u32, mut lout,
+    ) == -1i32
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, succ0, succ1, 4u32, mut lin, mut short_u32,
+    ) == -1i32
+
+    let bad_hi: [i32; 4] = [4i32, -1i32, -1i32, -1i32]
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, bad_hi, succ1, 4u32, mut lin, mut lout,
+    ) == -1i32
+    let bad_neg: [i32; 4] = [1i32, -1i32, -1i32, -2i32]
+    assert native_ppu_liveness_dataflow_gpr32(
+        gen, kill, succ0, bad_neg, 4u32, mut lin, mut lout,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert lin[i] == 0xAAAAAAAAu32
+        assert lout[i] == 0xBBBBBBBBu32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: parametric linear-scan GPR allocator
+// ----------------------------------------------------------------------------
+
+test "ppu_regalloc linear scan x86_64 12 host regs" {
+    let starts: [i32; 32] = [-1i32; 32]
+    let ends: [i32; 32] = [-1i32; 32]
+    let r: u64 = 0u64
+    while r < 12u64 {
+        starts[r] = r.to_i32()
+        ends[r] = r.to_i32() + 20i32
+        r += 1u64
+    }
+    let assign: [u32; 32] = [0xDEADBEEFu32; 32]
+    let spills = native_ppu_linear_scan_gpr32(
+        starts,
+        ends,
+        12u32,
+        mut assign,
+    )
+    assert spills == 0i32
+    ppura_t_verify_alloc(starts, ends, assign, 12u32, spills)
+
+    // All 12 intervals overlap at point 11, so all 12 host regs are used.
+    r = 0u64
+    while r < 12u64 {
+        assert assign[r] < 12u32
+        r += 1u64
+    }
+    r = 12u64
+    while r < 32u64 {
+        assert assign[r] == 0xFFFFFFFFu32
+        r += 1u64
+    }
+}
+
+test "ppu_regalloc linear scan arm64 24 host regs" {
+    let starts: [i32; 32] = [-1i32; 32]
+    let ends: [i32; 32] = [-1i32; 32]
+    let r: u64 = 0u64
+    while r < 32u64 {
+        if r < 24u64 {
+            starts[r] = r.to_i32()
+            ends[r] = r.to_i32() + 40i32
+        } else if r < 28u64 {
+            starts[r] = -1i32
+            ends[r] = -1i32
+        } else {
+            // Negative start or end < start are both inactive.
+            starts[r] = 100i32
+            ends[r] = 50i32
+        }
+        r += 1u64
+    }
+    let assign: [u32; 32] = [0xDEADBEEFu32; 32]
+    let spills = native_ppu_linear_scan_gpr32(
+        starts,
+        ends,
+        24u32,
+        mut assign,
+    )
+    assert spills == 0i32
+    ppura_t_verify_alloc(starts, ends, assign, 24u32, spills)
+
+    r = 0u64
+    while r < 24u64 {
+        assert assign[r] < 24u32
+        r += 1u64
+    }
+    r = 24u64
+    while r < 32u64 {
+        assert assign[r] == 0xFFFFFFFFu32
+        r += 1u64
+    }
+}
+
+test "ppu_regalloc linear scan tight 4 host regs" {
+    // Eight identical overlapping intervals with only 4 host registers.
+    let starts: [i32; 32] = [-1i32; 32]
+    let ends: [i32; 32] = [-1i32; 32]
+    let r: u64 = 0u64
+    while r < 8u64 {
+        starts[r] = 0i32
+        ends[r] = 100i32
+        r += 1u64
+    }
+    let assign: [u32; 32] = [0xDEADBEEFu32; 32]
+    let spills = native_ppu_linear_scan_gpr32(
+        starts,
+        ends,
+        4u32,
+        mut assign,
+    )
+    assert spills == 4i32
+    ppura_t_verify_alloc(starts, ends, assign, 4u32, spills)
+
+    r = 0u64
+    while r < 4u64 {
+        assert assign[r] < 4u32
+        r += 1u64
+    }
+    r = 4u64
+    while r < 8u64 {
+        assert assign[r] >= 0x8000u32
+        r += 1u64
+    }
+    r = 8u64
+    while r < 32u64 {
+        assert assign[r] == 0xFFFFFFFFu32
+        r += 1u64
+    }
+}
+
+test "ppu_regalloc linear scan spills farthest end and inclusive overlap" {
+    // Host 4: reg0 [0,100] is evicted for reg4 [4,10] because its end is
+    // farther than the current interval's end.
+    let starts: [i32; 32] = [-1i32; 32]
+    let ends: [i32; 32] = [-1i32; 32]
+    starts[0] = 0i32
+    ends[0] = 100i32
+    starts[1] = 1i32
+    ends[1] = 50i32
+    starts[2] = 2i32
+    ends[2] = 40i32
+    starts[3] = 3i32
+    ends[3] = 30i32
+    starts[4] = 4i32
+    ends[4] = 10i32
+
+    let assign: [u32; 32] = [0u32; 32]
+    let spills = native_ppu_linear_scan_gpr32(
+        starts,
+        ends,
+        4u32,
+        mut assign,
+    )
+    assert spills == 1i32
+    assert assign[0] >= 0x8000u32
+    ppura_t_verify_alloc(starts, ends, assign, 4u32, spills)
+
+    // Inclusive live ranges: [0,5] and [5,10] overlap at position 5.
+    let starts2: [i32; 32] = [-1i32; 32]
+    let ends2: [i32; 32] = [-1i32; 32]
+    starts2[0] = 0i32
+    ends2[0] = 5i32
+    starts2[1] = 5i32
+    ends2[1] = 10i32
+    let assign2: [u32; 32] = [0u32; 32]
+    let spills2 = native_ppu_linear_scan_gpr32(
+        starts2,
+        ends2,
+        4u32,
+        mut assign2,
+    )
+    assert spills2 == 0i32
+    ppura_t_verify_alloc(starts2, ends2, assign2, 4u32, spills2)
+    assert assign2[0] != assign2[1]
+}
+
+test "ppu_regalloc linear scan rejects bad bounds" {
+    let starts: [i32; 32] = [-1i32; 32]
+    let ends: [i32; 32] = [-1i32; 32]
+    let out: [u32; 32] = [0xFFFFFFFFu32; 32]
+    let out_sentinel: [u32; 32] = [0x12345678u32; 32]
+
+    assert native_ppu_linear_scan_gpr32(
+        starts, ends, 3u32, mut out_sentinel,
+    ) == -1i32
+    assert native_ppu_linear_scan_gpr32(
+        starts, ends, 29u32, mut out_sentinel,
+    ) == -1i32
+
+    let short_i: [i32; 31] = [-1i32; 31]
+    let short_u: [u32; 31] = [0x77777777u32; 31]
+    assert native_ppu_linear_scan_gpr32(
+        short_i, ends, 12u32, mut out_sentinel,
+    ) == -1i32
+    assert native_ppu_linear_scan_gpr32(
+        starts, short_i, 12u32, mut out_sentinel,
+    ) == -1i32
+    assert native_ppu_linear_scan_gpr32(
+        starts, ends, 12u32, mut short_u,
+    ) == -1i32
+    assert short_u[0] == 0x77777777u32
+    assert short_u[30] == 0x77777777u32
+
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert out_sentinel[i] == 0x12345678u32
+        i += 1u64
+    }
+
+    // Host 28 upper boundary with no active intervals is valid.
+    let out28: [u32; 33] = [0x55555555u32; 33]
+    assert native_ppu_linear_scan_gpr32(
+        starts, ends, 28u32, mut out28,
+    ) == 0i32
+    i = 0u64
+    while i < 32u64 {
+        assert out28[i] == 0xFFFFFFFFu32
+        i += 1u64
+    }
+    assert out28[32] == 0x55555555u32
+    let _ = out
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "ppu_regalloc kernels run under @budget(max_heap_allocs: 0)" {
+    // CFG RPO.
+    let succ0: [i32; 4] = [1i32, 3i32, 3i32, -1i32]
+    let succ1: [i32; 4] = [2i32, -1i32, -1i32, -1i32]
+    let rpo: [u32; 4] = [0u32; 4]
+    assert ppura_t_zero_alloc_rpo(
+        succ0,
+        succ1,
+        4u32,
+        0u32,
+        mut rpo,
+    ) == 4i32
+    assert rpo[0] == 0u32
+    assert rpo[3] == 3u32
+
+    // Liveness dataflow across a loop back-edge.
+    let gen: [u32; 4] = [0u32, 0u32, ppura_t_bit(5u32), 0u32]
+    let kill: [u32; 4] = [0u32; 4]
+    let lsucc0: [i32; 4] = [1i32, 2i32, 1i32, -1i32]
+    let lsucc1: [i32; 4] = [-1i32, 3i32, -1i32, -1i32]
+    let lin: [u32; 4] = [0u32; 4]
+    let lout: [u32; 4] = [0u32; 4]
+    let lrc = ppura_t_zero_alloc_liveness(
+        gen,
+        kill,
+        lsucc0,
+        lsucc1,
+        4u32,
+        mut lin,
+        mut lout,
+    )
+    assert lrc >= 1i32
+    assert lin[1] == ppura_t_bit(5u32)
+
+    // Linear scan with spills on 4 host registers.
+    let starts: [i32; 32] = [-1i32; 32]
+    let ends: [i32; 32] = [-1i32; 32]
+    let r: u64 = 0u64
+    while r < 8u64 {
+        starts[r] = 0i32
+        ends[r] = 100i32
+        r += 1u64
+    }
+    let assign: [u32; 32] = [0u32; 32]
+    let spills = ppura_t_zero_alloc_scan(
+        starts,
+        ends,
+        4u32,
+        mut assign,
+    )
+    assert spills == 4i32
+    assert assign[0] < 4u32
+    assert assign[4] >= 0x8000u32
+}

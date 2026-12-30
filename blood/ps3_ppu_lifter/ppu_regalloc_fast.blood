@@ -1,0 +1,379 @@
+namespace ps3_ppu_lifter
+
+// ============================================================================
+// Portable Fast PowerPC/Cell PPU CFG and Register-Allocation Kernels
+//
+// 100% hardware-agnostic, architecture-agnostic and zero-allocation pure-Blood
+// kernels using only standard `std.u32` / `std.u64` scalar operations. No
+// recursion, no heap allocation, and no architecture-specific intrinsics:
+//
+//   1. native_ppu_cfg_rpo_order
+//        Iterative stack-based DFS computing exact Reverse Post-Order (RPO)
+//        of every block reachable from `entry_block`.
+//   2. native_ppu_liveness_dataflow_gpr32
+//        32-GPR backward iterative liveness dataflow to fixed point.
+//   3. native_ppu_linear_scan_gpr32
+//        Parametric Poletto-Sarkar linear-scan register allocator mapping the
+//        32 PPU GPRs onto `host_gpr_count` host registers or spill slots.
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing anything, and returns -1i32 on invalid input with outputs untouched.
+// ============================================================================
+
+priv const PPU_REGALLOC_MAX_BLOCKS: u32 = 256u32
+priv const PPU_REGALLOC_PPU_GPRS: u32 = 32u32
+priv const PPU_REGALLOC_MIN_HOST_GPRS: u32 = 4u32
+priv const PPU_REGALLOC_MAX_HOST_GPRS: u32 = 28u32
+priv const PPU_REGALLOC_SPILL_TAG: u32 = 0x8000u32
+priv const PPU_REGALLOC_UNUSED: u32 = 0xFFFFFFFFu32
+
+@inline
+@overflow(wrap)
+priv fn ppu_regalloc_succ_valid(succ: i32, block_count_i32: i32) -> bool {
+    succ >= -1i32 && succ < block_count_i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: exact Reverse Post-Order over a CFG of `block_count` blocks.
+//
+// `succ0`/`succ1` hold each block's two successors: a valid block index in
+// `0..block_count-1`, or -1i32 for "no successor". Both arrays must have at
+// least `block_count` entries, `out_rpo` must have at least `block_count`
+// slots, and every successor in every block (reachable or not) must be valid.
+//
+// Iterative DFS explores `succ0` before `succ1` using fixed stack arrays
+// `[u16; 256]` and `[u8; 256]` (no recursion, no heap allocation). Postorder
+// is reversed into `out_rpo[0..reachable_count]`; slots beyond
+// `reachable_count` are left untouched.
+//
+// Returns the number of reachable blocks (>= 1), or -1i32 on invalid input.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_cfg_rpo_order(
+    succ0: [i32],
+    succ1: [i32],
+    block_count: u32,
+    entry_block: u32,
+    mut out_rpo: [u32],
+) -> i32 {
+    if block_count < 1u32 || block_count > PPU_REGALLOC_MAX_BLOCKS {
+        return -1i32
+    }
+    if entry_block >= block_count {
+        return -1i32
+    }
+    let n = block_count.to_u64()
+    if succ0.len() < n || succ1.len() < n || out_rpo.len() < n {
+        return -1i32
+    }
+
+    let bc_i32 = block_count.to_i32()
+    let b: u32 = 0u32
+    while b < block_count {
+        let bu = b.to_u64()
+        if !ppu_regalloc_succ_valid(succ0[bu], bc_i32) {
+            return -1i32
+        }
+        if !ppu_regalloc_succ_valid(succ1[bu], bc_i32) {
+            return -1i32
+        }
+        b += 1u32
+    }
+
+    let visited: [u8; 256] = [0u8; 256]
+    let stack_node: [u16; 256] = [0u16; 256]
+    let stack_state: [u8; 256] = [0u8; 256]
+    let postorder: [u16; 256] = [0u16; 256]
+
+    let sp: u32 = 1u32
+    stack_node[0] = entry_block.to_u16()
+    stack_state[0] = 0u8
+    visited[entry_block.to_u64()] = 1u8
+    let post_count: u32 = 0u32
+
+    while sp > 0u32 {
+        let top = (sp - 1u32).to_u64()
+        let node = stack_node[top].to_u32()
+        let st = stack_state[top]
+        if st >= 2u8 {
+            postorder[post_count.to_u64()] = node.to_u16()
+            post_count += 1u32
+            sp -= 1u32
+        } else {
+            stack_state[top] = st + 1u8
+            let node_i = node.to_u64()
+            let child: i32 = if st == 0u8 {
+                succ0[node_i]
+            } else {
+                succ1[node_i]
+            }
+            if child >= 0i32 {
+                let cu = child.to_u32()
+                let cu_i = cu.to_u64()
+                if visited[cu_i] == 0u8 {
+                    visited[cu_i] = 1u8
+                    stack_node[sp.to_u64()] = cu.to_u16()
+                    stack_state[sp.to_u64()] = 0u8
+                    sp += 1u32
+                }
+            }
+        }
+    }
+
+    let i: u32 = 0u32
+    while i < post_count {
+        let src = (post_count - 1u32 - i).to_u64()
+        out_rpo[i.to_u64()] = postorder[src].to_u32()
+        i += 1u32
+    }
+    post_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 32-GPR backward liveness dataflow.
+//
+// Each block has 32-bit `gen_mask` and `kill_mask` (bit r = GPR r). Starting
+// from all-zero `live_in`/`live_out`, sweeps blocks backward in index order
+// until a fixed point:
+//
+//   out[b] = (succ0[b] >= 0 ? in[succ0[b]] : 0) |
+//            (succ1[b] >= 0 ? in[succ1[b]] : 0)
+//   in[b]  = gen[b] | (out[b] & ~kill[b])
+//
+// All scalar parameters, successor IDs and slice bounds are validated before
+// `live_in`/`live_out` are zeroed. Only the first `block_count` slots are
+// touched. Returns the number of backward sweeps performed to reach the fixed
+// point (>= 1), or -1i32 on invalid input (outputs untouched).
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_liveness_dataflow_gpr32(
+    gen_mask: [u32],
+    kill_mask: [u32],
+    succ0: [i32],
+    succ1: [i32],
+    block_count: u32,
+    mut live_in: [u32],
+    mut live_out: [u32],
+) -> i32 {
+    if block_count < 1u32 || block_count > PPU_REGALLOC_MAX_BLOCKS {
+        return -1i32
+    }
+    let n = block_count.to_u64()
+    if gen_mask.len() < n || kill_mask.len() < n || succ0.len() < n ||
+        succ1.len() < n || live_in.len() < n || live_out.len() < n {
+        return -1i32
+    }
+
+    let bc_i32 = block_count.to_i32()
+    let b: u32 = 0u32
+    while b < block_count {
+        let bu = b.to_u64()
+        if !ppu_regalloc_succ_valid(succ0[bu], bc_i32) {
+            return -1i32
+        }
+        if !ppu_regalloc_succ_valid(succ1[bu], bc_i32) {
+            return -1i32
+        }
+        b += 1u32
+    }
+
+    b = 0u32
+    while b < block_count {
+        let bu = b.to_u64()
+        live_in[bu] = 0u32
+        live_out[bu] = 0u32
+        b += 1u32
+    }
+
+    let iterations: u32 = 0u32
+    let changed = true
+    while changed {
+        changed = false
+        iterations += 1u32
+        let bi = block_count.to_i32() - 1i32
+        while bi >= 0i32 {
+            let bu = bi.to_u32().to_u64()
+            let s0 = succ0[bu]
+            let s1 = succ1[bu]
+            let out0 = if s0 >= 0i32 {
+                live_in[s0.to_u64()]
+            } else {
+                0u32
+            }
+            let out1 = if s1 >= 0i32 {
+                live_in[s1.to_u64()]
+            } else {
+                0u32
+            }
+            let new_out = out0 | out1
+            let keep = kill_mask[bu] ^ 0xFFFFFFFFu32
+            let new_in = gen_mask[bu] | (new_out & keep)
+            if new_out != live_out[bu] || new_in != live_in[bu] {
+                live_out[bu] = new_out
+                live_in[bu] = new_in
+                changed = true
+            }
+            bi -= 1i32
+        }
+    }
+    iterations.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: parametric Poletto-Sarkar linear-scan GPR allocator.
+//
+// For each of the 32 PPU GPRs `r`:
+//   - active when `start32[r] >= 0 && end32[r] >= start32[r]`
+//   - inactive slots are assigned `0xFFFFFFFF`
+//   - active intervals are processed in ascending `(start, r)` order using
+//     inclusive live ranges `[start, end]` (touching endpoints conflict)
+//   - intervals receive either a host register in `0..host_gpr_count-1`
+//     (lowest free first) or a spill slot encoded as `0x8000 | spill_slot`
+//
+// When all host registers are occupied, the active interval with the farthest
+// end is spilled if it extends past the current interval; otherwise the
+// current interval is spilled. `host_gpr_count` must be in `4..=28`, and all
+// three slices must have at least 32 entries.
+//
+// Returns the total number of spill slots allocated (>= 0), or -1i32 on
+// invalid input with `out_assign32` untouched.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_linear_scan_gpr32(
+    start32: [i32],
+    end32: [i32],
+    host_gpr_count: u32,
+    mut out_assign32: [u32],
+) -> i32 {
+    if host_gpr_count < PPU_REGALLOC_MIN_HOST_GPRS ||
+        host_gpr_count > PPU_REGALLOC_MAX_HOST_GPRS {
+        return -1i32
+    }
+    let gpr_count_u64 = PPU_REGALLOC_PPU_GPRS.to_u64()
+    if start32.len() < gpr_count_u64 || end32.len() < gpr_count_u64 ||
+        out_assign32.len() < gpr_count_u64 {
+        return -1i32
+    }
+
+    let r: u32 = 0u32
+    while r < PPU_REGALLOC_PPU_GPRS {
+        out_assign32[r.to_u64()] = PPU_REGALLOC_UNUSED
+        r += 1u32
+    }
+
+    // Collect active intervals sorted by (start ascending, register ascending).
+    let ord_start: [i32; 32] = [0i32; 32]
+    let ord_end: [i32; 32] = [0i32; 32]
+    let ord_orig: [u8; 32] = [0u8; 32]
+    let active_n: u32 = 0u32
+
+    r = 0u32
+    while r < PPU_REGALLOC_PPU_GPRS {
+        let s = start32[r.to_u64()]
+        let e = end32[r.to_u64()]
+        if s >= 0i32 && e >= s {
+            let pos = active_n
+            while pos > 0u32 {
+                let prev = (pos - 1u32).to_u64()
+                let ps = ord_start[prev]
+                let po = ord_orig[prev].to_u32()
+                if ps > s || (ps == s && po > r) {
+                    ord_start[pos.to_u64()] = ps
+                    ord_end[pos.to_u64()] = ord_end[prev]
+                    ord_orig[pos.to_u64()] = ord_orig[prev]
+                    pos -= 1u32
+                } else {
+                    break
+                }
+            }
+            ord_start[pos.to_u64()] = s
+            ord_end[pos.to_u64()] = e
+            ord_orig[pos.to_u64()] = r.to_u8()
+            active_n += 1u32
+        }
+        r += 1u32
+    }
+
+    let active_end: [i32; 32] = [0i32; 32]
+    let active_reg: [u32; 32] = [0u32; 32]
+    let active_orig: [u8; 32] = [0u8; 32]
+    let reg_used: [u8; 28] = [0u8; 28]
+    let active_count: u32 = 0u32
+    let spill_count: u32 = 0u32
+
+    let idx: u32 = 0u32
+    while idx < active_n {
+        let cs = ord_start[idx.to_u64()]
+        let ce = ord_end[idx.to_u64()]
+        let co = ord_orig[idx.to_u64()]
+
+        // Expire active intervals that ended before the current start.
+        let k: u32 = 0u32
+        while k < active_count {
+            let ke = active_end[k.to_u64()]
+            if ke < cs {
+                let kr = active_reg[k.to_u64()].to_u64()
+                reg_used[kr] = 0u8
+                let last = (active_count - 1u32).to_u64()
+                active_end[k.to_u64()] = active_end[last]
+                active_reg[k.to_u64()] = active_reg[last]
+                active_orig[k.to_u64()] = active_orig[last]
+                active_count -= 1u32
+            } else {
+                k += 1u32
+            }
+        }
+
+        // Find the lowest-numbered free host register, if any.
+        let free_reg = PPU_REGALLOC_UNUSED
+        let fr: u32 = 0u32
+        while fr < host_gpr_count {
+            if reg_used[fr.to_u64()] == 0u8 {
+                free_reg = fr
+                break
+            }
+            fr += 1u32
+        }
+
+        if free_reg != PPU_REGALLOC_UNUSED {
+            out_assign32[co.to_u64()] = free_reg
+            reg_used[free_reg.to_u64()] = 1u8
+            let slot = active_count.to_u64()
+            active_end[slot] = ce
+            active_reg[slot] = free_reg
+            active_orig[slot] = co
+            active_count += 1u32
+        } else {
+            // All host registers busy: spill the farthest-ending interval if
+            // it extends past the current one, otherwise spill the current.
+            let victim: u32 = 0u32
+            let victim_end = active_end[0u64]
+            let vi: u32 = 1u32
+            while vi < active_count {
+                let ve = active_end[vi.to_u64()]
+                if ve > victim_end {
+                    victim_end = ve
+                    victim = vi
+                }
+                vi += 1u32
+            }
+            if ce < victim_end {
+                let vo = active_orig[victim.to_u64()]
+                out_assign32[vo.to_u64()] = PPU_REGALLOC_SPILL_TAG | spill_count
+                spill_count += 1u32
+                let vr = active_reg[victim.to_u64()]
+                out_assign32[co.to_u64()] = vr
+                active_end[victim.to_u64()] = ce
+                active_orig[victim.to_u64()] = co
+            } else {
+                out_assign32[co.to_u64()] = PPU_REGALLOC_SPILL_TAG | spill_count
+                spill_count += 1u32
+            }
+        }
+        idx += 1u32
+    }
+    spill_count.to_i32()
+}

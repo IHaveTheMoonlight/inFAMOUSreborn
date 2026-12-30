@@ -170,7 +170,7 @@ pub fn spurs_taskset_taskinfo_ea(taskset_ea: u32, task_id: u32) -> u32 {
     taskset_ea + CSTS_TASKINFO + task_id * TI_SIZE
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spurs_bitset_set(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
     let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
@@ -178,7 +178,7 @@ pub fn spurs_bitset_set(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
     vm.write_u32(word_ea, vm.read_u32(word_ea) | mask)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spurs_bitset_clear(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) {
     let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
@@ -186,7 +186,7 @@ pub fn spurs_bitset_clear(mut vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) 
     vm.write_u32(word_ea, vm.read_u32(word_ea) & (mask ^ 0xFFFFFFFFu32))
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn spurs_bitset_test(vm: ps3_vm.GuestVm, bitset_ea: u32, task_id: u32) -> bool {
     let word_ea = bitset_ea + (task_id >> 5u32) * 4u32
@@ -263,6 +263,7 @@ pub fn spurs_taskset_set_exit_handler(
 // 4 ready & ~running u32 words (at most 8 guest memory reads instead of 256).
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_pm_select_task(vm: ps3_vm.GuestVm, taskset_ea: u32, last_scheduled: u32) -> i32 {
     let ready_ea = taskset_ea + CSTS_READY
     let running_ea = taskset_ea + CSTS_RUNNING
@@ -301,6 +302,7 @@ pub fn spurs_pm_select_task(vm: ps3_vm.GuestVm, taskset_ea: u32, last_scheduled:
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn spurs_pm_mark_running(mut vm: ps3_vm.GuestVm, taskset_ea: u32, task_id: u32) {
     spurs_bitset_clear(mut vm, taskset_ea + CSTS_READY, task_id)
     spurs_bitset_set(mut vm, taskset_ea + CSTS_RUNNING, task_id)
@@ -440,7 +442,7 @@ pub fn task_get_context_save_area_size(
     ps3_core.CELL_OK
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn pattern_bit_set(pat: [u32; 4], block: u32) -> bool {
     let w = pat[(block >> 5u32).to_u64()]
@@ -780,13 +782,13 @@ pub fn SpursTasksetManager.create_task(
         has_saved_ctx: false,
         exit_code: 0i32,
     }
-    let reused = false
-    for i in 0u64..mgr.tasks.len() {
+    let reused = for i in 0u64..mgr.tasks.len() {
         if !mgr.tasks[i].in_use {
             mgr.tasks[i] = new_slot
-            reused = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !reused {
         mgr.tasks.push(new_slot)

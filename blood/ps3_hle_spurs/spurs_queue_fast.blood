@@ -75,6 +75,7 @@ pub fn native_spurs_decode_chain_batch(
     let vm_len = vm.len()
     let max_steps = cap * SPURS_CHAIN_STEPS_PER_CMD + SPURS_CHAIN_STEP_SLACK
     let seen: [u32; 64] = [0u32; 64]
+    let seen_occ: u64 = 0u64
     let seen_count: u64 = 0u64
     let pc: u32 = chain_ea
     let steps: u64 = 0u64
@@ -86,21 +87,28 @@ pub fn native_spurs_decode_chain_batch(
             break
         }
 
-        // Cycle guard over the bounded visited-address window.
+        // Cycle guard over the bounded visited-address window. The window is
+        // an open-addressed 64-slot table (keys + occupancy bitset): lookups
+        // touch at most one slot for short chains and stay bounded at 64
+        // probes once the window is full, instead of scanning every entry.
+        let hash = ((pc * 0x9E3779B1u32) >> 26u32).to_u64()
+        let probe_slot: u64 = hash
+        let probes: u64 = 0u64
         let visited = false
-        let si: u64 = 0u64
-        while si < seen_count {
-            if seen[si] == pc {
+        while probes < SPURS_CHAIN_SEEN_CAP && ((seen_occ >> probe_slot) & 1u64) != 0u64 {
+            if seen[probe_slot] == pc {
                 visited = true
                 break
             }
-            si += 1u64
+            probe_slot = (probe_slot + 1u64) & 63u64
+            probes += 1u64
         }
         if visited {
             break
         }
         if seen_count < SPURS_CHAIN_SEEN_CAP {
-            seen[seen_count] = pc
+            seen[probe_slot] = pc
+            seen_occ = seen_occ | (1u64 << probe_slot)
             seen_count += 1u64
         }
 
@@ -119,17 +127,6 @@ pub fn native_spurs_decode_chain_batch(
             pc = pc + 8u32
             continue
         }
-        if op == JC_OP_JTS_OR_RESET {
-            let target = (cmd & 0xFFFFFFF8u64).to_u32()
-            out_ops[emitted] = SPURS_CHAIN_OP_JTS | target.to_u64()
-            emitted += 1u64
-            break
-        }
-        if op == JC_OP_SYNC {
-            out_ops[emitted] = SPURS_CHAIN_OP_SYNC
-            emitted += 1u64
-            break
-        }
         if op == JC_OP_NEXT {
             let target = (cmd & 0xFFFFFFF8u64).to_u32()
             out_ops[emitted] = SPURS_CHAIN_OP_NEXT | target.to_u64()
@@ -138,13 +135,6 @@ pub fn native_spurs_decode_chain_batch(
                 break
             }
             pc = target
-            continue
-        }
-        if op == JC_OP_CALL {
-            let target = (cmd & 0xFFFFFFF8u64).to_u32()
-            out_ops[emitted] = SPURS_CHAIN_OP_CALL | target.to_u64()
-            emitted += 1u64
-            pc = pc + 8u32
             continue
         }
         if op == JC_OP_EXT {
@@ -170,6 +160,26 @@ pub fn native_spurs_decode_chain_batch(
             if ext == JC_EXT_ABORT {
                 break
             }
+            pc = pc + 8u32
+            continue
+        }
+        if op == JC_OP_CALL {
+            let target = (cmd & 0xFFFFFFF8u64).to_u32()
+            out_ops[emitted] = SPURS_CHAIN_OP_CALL | target.to_u64()
+            emitted += 1u64
+            pc = pc + 8u32
+            continue
+        }
+        if op == JC_OP_JTS_OR_RESET {
+            let target = (cmd & 0xFFFFFFF8u64).to_u32()
+            out_ops[emitted] = SPURS_CHAIN_OP_JTS | target.to_u64()
+            emitted += 1u64
+            break
+        }
+        if op == JC_OP_SYNC {
+            out_ops[emitted] = SPURS_CHAIN_OP_SYNC
+            emitted += 1u64
+            break
         }
 
         // NOP-like word, FLUSH, JOBLIST, or unknown extended command.
@@ -229,17 +239,20 @@ pub fn native_spurs_parse_job_header(
         return -1i32
     }
 
-    let ea_raw = std.bytes.load_u64_be(vm, base + JH_EA_BINARY.to_u64())
-    let ea_binary = (ea_raw & 0xFFFFFFF8u64).to_u32()
-    let size_binary = std.bytes.load_u16_be(vm, base + JH_SIZE_BINARY.to_u64()).to_u32()
-    let size_dma_list = std.bytes.load_u16_be(vm, base + JH_SIZE_DMA_LIST.to_u64()).to_u32()
-    let ea_high_input = std.bytes.load_u16_be(vm, base + JH_EA_HIGH_INPUT.to_u64()).to_u32()
-    let use_inout = vm[base + JH_USE_INOUT_BUF.to_u64()].to_u32()
-    let size_in_or_inout = vm[base + JH_SIZE_IN_OR_INOUT.to_u64()].to_u32()
-    let size_out = std.bytes.load_u32_be(vm, base + JH_SIZE_OUT.to_u64())
-    let size_stack = std.bytes.load_u16_be(vm, base + JH_SIZE_STACK.to_u64()).to_u32()
-    let size_scratch = std.bytes.load_u16_be(vm, base + JH_SIZE_SCRATCH.to_u64()).to_u32()
+    let ea_raw = std.bytes.load_u64_be(vm, base)
+    let hdr_hi = std.bytes.load_u64_be(vm, base + 8u64)
+    let hdr_mid = std.bytes.load_u64_be(vm, base + 16u64)
     let size_cache_dma = std.bytes.load_u32_be(vm, base + JH_SIZE_CACHE_DMA.to_u64())
+
+    let ea_binary = (ea_raw & 0xFFFFFFF8u64).to_u32()
+    let size_binary = ((hdr_hi >> 48u64) & 0xFFFFu64).to_u32()
+    let size_dma_list = ((hdr_hi >> 32u64) & 0xFFFFu64).to_u32()
+    let ea_high_input = ((hdr_hi >> 16u64) & 0xFFFFu64).to_u32()
+    let use_inout = ((hdr_hi >> 8u64) & 0xFFu64).to_u32()
+    let size_in_or_inout = (hdr_hi & 0xFFu64).to_u32()
+    let size_out = (hdr_mid >> 32u64).to_u32()
+    let size_stack = ((hdr_mid >> 16u64) & 0xFFFFu64).to_u32()
+    let size_scratch = (hdr_mid & 0xFFFFu64).to_u32()
 
     out_hdr[SPURS_JOB_HDR_EA_BINARY.to_u64()] = ea_binary
     out_hdr[SPURS_JOB_HDR_SIZE_BINARY.to_u64()] = size_binary
@@ -297,24 +310,24 @@ pub fn native_spurs_sum_dma_list_bytes(
     }
 
     let entries = bytes >> 3u64
+    let end = base + bytes
+    let off: u64 = base
     let total: u64 = 0u64
-    let i: u64 = 0u64
-    while i < entries {
-        let off = base + i * 8u64
-        let size_flags = std.bytes.load_u32_be(vm, off)
-        let eal = std.bytes.load_u32_be(vm, off + 4u64)
-        let size = (size_flags & 0x7FFFu32).to_u64()
+    while off < end {
+        let raw = std.bytes.load_u64_be(vm, off)
+        let size = (raw >> 32u64) & 0x7FFFu64
         if size == 0u64 {
             return -1i32
         }
-        if eal.to_u64() + size > vm_len {
+        let eal = raw.to_u32().to_u64()
+        if eal + size > vm_len {
             return -1i32
         }
         total += size
         if total > 0x7FFFFFFFu64 {
             return -1i32
         }
-        i += 1u64
+        off += 8u64
     }
 
     out_count[0] = entries.to_u32()
@@ -363,20 +376,17 @@ pub fn native_spurs_select_highest_prio_workload(
 
     let best_prio: u32 = SPURS_WORKLOAD_PRIO_INVALID
     let best_wid: u32 = 0u32
-    let wid: u32 = 0u32
-    while wid < SPURS_WORKLOAD_SLOTS {
-        let ready_bit = (eligible >> wid) & 1u32
-        let rmask = 0u32 - ready_bit
-        let p = std.simd.u8x16.lane(prio_vec, wid.to_u64()).to_u32()
-        let key = (p & rmask) | (SPURS_WORKLOAD_PRIO_INVALID & (rmask ^ 0xFFFFFFFFu32))
-
-        // key and best_prio are in 0..16, so the wrapped difference's sign bit
-        // is exactly (key < best_prio): strict compare keeps the lowest wid on ties.
-        let lt_bit = ((key - best_prio) >> 31u32) & 1u32
-        let bmask = 0u32 - lt_bit
-        best_prio = (key & bmask) | (best_prio & (bmask ^ 0xFFFFFFFFu32))
-        best_wid = (wid & bmask) | (best_wid & (bmask ^ 0xFFFFFFFFu32))
-        wid += 1u32
+    // Iterate only eligible set bits in ascending workload-id order; the
+    // strict comparison keeps the lowest id on equal priorities.
+    let bits = eligible
+    while bits != 0u32 {
+        let wid = std.u32.trailing_zeros(bits)
+        let p = prios_16[wid.to_u64()].to_u32()
+        if p < best_prio {
+            best_prio = p
+            best_wid = wid
+        }
+        bits = bits & (bits - 1u32)
     }
 
     out_best[0] = best_wid

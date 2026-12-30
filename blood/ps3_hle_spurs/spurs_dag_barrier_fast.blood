@@ -57,8 +57,9 @@ pub fn native_spurs_dag_complete_job(
     if edge_offs.len() < num_jobs.to_u64() + 1u64 {
         return -1i32
     }
-    let start = edge_offs[job_id.to_u64()]
-    let end = edge_offs[job_id.to_u64() + 1u64]
+    let ji = job_id.to_u64()
+    let start = edge_offs[ji]
+    let end = edge_offs[ji + 1u64]
     if start > end || end.to_u64() > edge_targets.len() {
         return -1i32
     }
@@ -69,10 +70,12 @@ pub fn native_spurs_dag_complete_job(
         return -1i32
     }
 
+    let start_idx = start.to_u64()
     let end_idx = end.to_u64()
+    let edge_count = end_idx - start_idx
 
     // Validate every target id before touching any state.
-    let v: u64 = start.to_u64()
+    let v: u64 = start_idx
     while v < end_idx {
         if edge_targets[v] >= num_jobs {
             return -1i32
@@ -80,27 +83,55 @@ pub fn native_spurs_dag_complete_job(
         v += 1u64
     }
 
-    // Count newly ready jobs without mutating. Duplicate edges to the same
-    // dependent are accounted for by counting earlier occurrences.
+    // Count newly ready jobs without mutating. For typical SPURS task counts use
+    // a local remaining-degree copy (O(num_jobs + edges), exact for duplicate
+    // edges); larger job counts keep the zero-scratch prior-occurrence count,
+    // bounded as soon as a dependent's threshold is reached.
     let ready_count: u32 = 0u32
-    let i1: u64 = start.to_u64()
-    while i1 < end_idx {
-        let dep = edge_targets[i1]
-        let degree = in_degree[dep.to_u64()].to_u32()
-        if degree > 0u32 {
-            let prior: u32 = 0u32
-            let j: u64 = start.to_u64()
-            while j < i1 {
-                if edge_targets[j] == dep {
-                    prior += 1u32
-                }
-                j += 1u64
-            }
-            if prior < degree && degree == prior + 1u32 {
-                ready_count += 1u32
-            }
+    if num_jobs <= 128u32 && edge_count >= 16u64 {
+        let rem: [u16; 128] = [0u16; 128]
+        let d: u32 = 0u32
+        while d < num_jobs {
+            let du = d.to_u64()
+            rem[du] = in_degree[du]
+            d += 1u32
         }
-        i1 += 1u64
+        let i: u64 = start_idx
+        while i < end_idx {
+            let dep = edge_targets[i].to_u64()
+            let cur = rem[dep].to_u32()
+            if cur > 0u32 {
+                let next_deg = cur - 1u32
+                rem[dep] = next_deg.to_u16()
+                if next_deg == 0u32 {
+                    ready_count += 1u32
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        let i1: u64 = start_idx
+        while i1 < end_idx {
+            let dep = edge_targets[i1]
+            let degree = in_degree[dep.to_u64()].to_u32()
+            if degree > 0u32 {
+                let prior: u32 = 0u32
+                let j: u64 = start_idx
+                while j < i1 {
+                    if edge_targets[j] == dep {
+                        prior += 1u32
+                        if prior >= degree {
+                            break
+                        }
+                    }
+                    j += 1u64
+                }
+                if degree == prior + 1u32 {
+                    ready_count += 1u32
+                }
+            }
+            i1 += 1u64
+        }
     }
     if ready_count > max_ready {
         return -2i32
@@ -108,7 +139,7 @@ pub fn native_spurs_dag_complete_job(
 
     // Capacity is sufficient: apply decrements and fill the ready queue.
     let ready_count2: u32 = 0u32
-    let i2: u64 = start.to_u64()
+    let i2: u64 = start_idx
     while i2 < end_idx {
         let dep = edge_targets[i2]
         let idx = dep.to_u64()
@@ -148,17 +179,15 @@ pub fn native_spurs_barrier_arrive(
     if state2.len() < 2u64 {
         return -1i32
     }
-    if expected_mask == 0u32 {
+    if expected_mask == 0u32 || spu_bit >= SPURS_DAG_FAST_MAX_SPUS {
         return -1i32
     }
-    if spu_bit >= SPURS_DAG_FAST_MAX_SPUS {
-        return -1i32
-    }
-    if ((expected_mask >> spu_bit) & 1u32) == 0u32 {
+    let bit = 1u32 << spu_bit
+    if (expected_mask & bit) == 0u32 {
         return -1i32
     }
 
-    let arrived = state2[0] | (1u32 << spu_bit)
+    let arrived = state2[0] | bit
     if (arrived & expected_mask) == expected_mask {
         state2[0] = 0u32
         state2[1] = state2[1].wrapping_add(1u32)

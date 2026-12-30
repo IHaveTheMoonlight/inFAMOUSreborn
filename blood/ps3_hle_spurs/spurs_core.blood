@@ -190,7 +190,7 @@ priv fn find_inst(rt: SpursRuntime, ea: u32) -> i32 {
 // Wave 36: 64-bucket line hash over the 128-byte guest flag line.
 // Lookups touch only slots sharing the guest cache line, O(1) instead of
 // scanning all 64 event-flag slots on every Set/Wait/Check call.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn ef_line_bucket(ea: u32) -> u64 {
     let x = (ea >> 7u32)
@@ -242,7 +242,7 @@ priv fn alloc_ef(mut rt: SpursRuntime, ea: u32) -> i32 {
     idx.to_i32()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn set_wkl_enabled_bit(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32, enabled: bool) {
     let byte_ea = spurs_ea + SPURS_WKL_ENABLED + (wid >> 3u32)
@@ -255,7 +255,7 @@ priv fn set_wkl_enabled_bit(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32, ena
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn clamp_ready_count(value: u32) -> u32 {
     if value > 255u32 { 255u32 } else { value }
@@ -285,6 +285,7 @@ priv fn write_ready_count(
 // bitmask scanning over workload_ready_mask. Returns -1 if none are ready.
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.select_ready_workload(rt: SpursRuntime, spurs_ea: u32, spu_num: u32) -> i32 {
     if spurs_ea == 0u32 || spu_num >= 8u32 { return -1i32 }
     let mask = rt.workload_ready_mask & rt.workload_in_use_mask & 0xFFFFu32
@@ -308,6 +309,7 @@ pub fn SpursRuntime.select_ready_workload(rt: SpursRuntime, spurs_ea: u32, spu_n
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.set_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) {
     if spurs_ea == 0u32 || wid >= 16u32 { return }
     let byte_ea = spurs_ea + SPURS_WKL_SIGNAL1 + (wid >> 3u32)
@@ -317,6 +319,7 @@ pub fn SpursRuntime.set_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, w
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.clear_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) {
     if spurs_ea == 0u32 || wid >= 16u32 { return }
     let byte_ea = spurs_ea + SPURS_WKL_SIGNAL1 + (wid >> 3u32)
@@ -326,6 +329,7 @@ pub fn SpursRuntime.clear_workload_signal(mut vm: ps3_vm.GuestVm, spurs_ea: u32,
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.recv_workload_flag(vm: ps3_vm.GuestVm, spurs_ea: u32, wid: u32) -> u64 {
     if spurs_ea == 0u32 || wid >= 16u32 { return 0xFFFFFFFFFFFFFFFFu64 }
     vm.read_u64(spurs_ea + SPURS_WKL_FLAG)
@@ -1094,6 +1098,7 @@ pub fn SpursRuntime.get_workload_info(
 // ----------------------------------------------------------------------------
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_store(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1110,6 +1115,7 @@ pub fn SpursRuntime.ready_count_store(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_add(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1129,6 +1135,7 @@ pub fn SpursRuntime.ready_count_add(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_swap(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1147,6 +1154,7 @@ pub fn SpursRuntime.ready_count_swap(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.ready_count_compare_and_swap(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1168,6 +1176,7 @@ pub fn SpursRuntime.ready_count_compare_and_swap(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.wake_up(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1196,6 +1205,7 @@ pub fn SpursRuntime.wake_up(
 // Event Flags (real 128-byte big-endian guest layout + wait slots + Lv2 queue)
 // ----------------------------------------------------------------------------
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.event_flag_initialize(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1234,6 +1244,7 @@ pub fn SpursRuntime.event_flag_initialize(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.event_flag_attach_lv2_event_queue(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1253,6 +1264,7 @@ pub fn SpursRuntime.event_flag_attach_lv2_event_queue(
     ps3_core.CELL_OK
 }
 
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.event_flag_detach_lv2_event_queue(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1272,6 +1284,7 @@ pub fn SpursRuntime.event_flag_detach_lv2_event_queue(
 
 // Register an SPU task into one of the 16 wait slots in the BE CellSpursEventFlag.
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.event_flag_register_spu_wait(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1415,6 +1428,7 @@ priv fn ef_check_and_consume(
 }
 
 // Non-blocking deterministic wait: returns CELL_OK when satisfied, AGAIN otherwise.
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.event_flag_wait(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1425,6 +1439,7 @@ pub fn SpursRuntime.event_flag_wait(
     ef_check_and_consume(mut rt, mut vm, flag_ea, bits_ea, mode, CELL_SPURS_TASK_ERROR_AGAIN)
 }
 
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.event_flag_try_wait(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,
@@ -1436,6 +1451,7 @@ pub fn SpursRuntime.event_flag_try_wait(
 }
 
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursRuntime.event_flag_clear(
     mut rt: SpursRuntime,
     mut vm: ps3_vm.GuestVm,

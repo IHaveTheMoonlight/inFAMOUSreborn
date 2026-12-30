@@ -52,13 +52,13 @@ pub fn native_sync_mutex_try_lock_word(cur_word: u32, mut out_next: [u32]) -> i3
     if out_next.len() < 1u64 {
         return -1i32
     }
-    let acq_order = (cur_word >> 16u32).to_u16()
-    let next_order = (cur_word & SP_SYNC_FAST_LO16_MASK).to_u16()
+    let acq_order = cur_word >> 16u32
+    let next_order = cur_word & SP_SYNC_FAST_LO16_MASK
     if acq_order != next_order {
         return 0i32
     }
-    let next_ticket = next_order + 1u16
-    out_next[0] = (acq_order.to_u32() << 16u32) | next_ticket.to_u32()
+    let next_ticket = (next_order + 1u32) & SP_SYNC_FAST_LO16_MASK
+    out_next[0] = (acq_order << 16u32) | next_ticket
     1i32
 }
 
@@ -79,17 +79,17 @@ pub fn native_sync_barrier_step_word(cur_word: u32, mut out_next: [u32]) -> i32 
     if out_next.len() < 1u64 {
         return -1i32
     }
-    let count = (cur_word >> 16u32).to_u16()
-    let total = (cur_word & SP_SYNC_FAST_LO16_MASK).to_u16()
-    if total == 0u16 {
+    let count = cur_word >> 16u32
+    let total = cur_word & SP_SYNC_FAST_LO16_MASK
+    if total == 0u32 {
         return 0i32
     }
-    let next_count = count + 1u16
+    let next_count = (count + 1u32) & SP_SYNC_FAST_LO16_MASK
     if next_count >= total {
-        out_next[0] = total.to_u32()
+        out_next[0] = total
         return 2i32
     }
-    out_next[0] = (next_count.to_u32() << 16u32) | total.to_u32()
+    out_next[0] = (next_count << 16u32) | total
     1i32
 }
 

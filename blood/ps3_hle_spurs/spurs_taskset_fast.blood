@@ -53,11 +53,9 @@ pub fn native_spurs_taskset_select_ready(
         if run_hi != 0u64 {
             return (64u64 + std.u64.trailing_zeros(run_hi)).to_i32()
         }
-        if s_lo != 0u64 {
-            let lo_wrap = run_lo & ((1u64 << s_lo) - 1u64)
-            if lo_wrap != 0u64 {
-                return std.u64.trailing_zeros(lo_wrap).to_i32()
-            }
+        let lo_wrap = run_lo & ((1u64 << s_lo) - 1u64)
+        if lo_wrap != 0u64 {
+            return std.u64.trailing_zeros(lo_wrap).to_i32()
         }
         return -1i32
     }
@@ -70,11 +68,9 @@ pub fn native_spurs_taskset_select_ready(
     if run_lo != 0u64 {
         return std.u64.trailing_zeros(run_lo).to_i32()
     }
-    if s_hi != 0u64 {
-        let hi_wrap = run_hi & ((1u64 << s_hi) - 1u64)
-        if hi_wrap != 0u64 {
-            return (64u64 + std.u64.trailing_zeros(hi_wrap)).to_i32()
-        }
+    let hi_wrap = run_hi & ((1u64 << s_hi) - 1u64)
+    if hi_wrap != 0u64 {
+        return (64u64 + std.u64.trailing_zeros(hi_wrap)).to_i32()
     }
     -1i32
 }
@@ -119,10 +115,11 @@ pub fn native_spurs_taskset_signal_batch(
     let latched_lo = sig_lo & (waiting_lo ^ 0xFFFFFFFFFFFFFFFFu64)
     let latched_hi = sig_hi & (waiting_hi ^ 0xFFFFFFFFFFFFFFFFu64)
 
+    // woken_* is a subset of waiting_*, so XOR clears exactly those bits.
     state[0] = ready_lo | woken_lo
     state[1] = ready_hi | woken_hi
-    state[2] = waiting_lo & (woken_lo ^ 0xFFFFFFFFFFFFFFFFu64)
-    state[3] = waiting_hi & (woken_hi ^ 0xFFFFFFFFFFFFFFFFu64)
+    state[2] = waiting_lo ^ woken_lo
+    state[3] = waiting_hi ^ woken_hi
     state[4] = pending_lo | latched_lo
     state[5] = pending_hi | latched_hi
 

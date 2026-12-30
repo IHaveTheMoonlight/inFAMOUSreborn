@@ -71,42 +71,42 @@ pub const JC_EXT_RET: u32 = 119u32        // 7 | (14 << 3)
 pub const JC_EXT_END: u32 = 127u32        // 7 | (15 << 3)
 
 // Helper command constructors (for building/testing job chains in guest RAM)
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_job(job_ea: u32) -> u64 { (job_ea & 0xFFFFFFF8u32).to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_jts() -> u64 { JC_OP_JTS_OR_RESET.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_reset_pc(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_JTS_OR_RESET.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_sync() -> u64 { JC_OP_SYNC.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_next(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_NEXT.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_call(target_ea: u32) -> u64 { (target_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_CALL.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_flush() -> u64 { JC_OP_FLUSH.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_joblist(list_ea: u32, count: u32) -> u64 {
     (count.to_u64() << 32u64) | (list_ea & 0xFFFFFFF8u32).to_u64() | JC_OP_JOBLIST.to_u64()
 }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_guard(guard_ea: u32) -> u64 { (guard_ea & 0xFFFFFF80u32).to_u64() | JC_EXT_GUARD.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_ret() -> u64 { JC_EXT_RET.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_end() -> u64 { JC_EXT_END.to_u64() }
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn jc_cmd_abort() -> u64 { JC_EXT_ABORT.to_u64() }
 
@@ -284,7 +284,7 @@ pub fn SpursJobChainManager.new() -> SpursJobChainManager {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn find_guard(mgr: SpursJobChainManager, ea: u32) -> i32 {
     let mask = mgr.guard_active_mask
@@ -298,7 +298,7 @@ priv fn find_guard(mgr: SpursJobChainManager, ea: u32) -> i32 {
     -1i32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn find_chain(mgr: SpursJobChainManager, jc_ea: u32) -> i32 {
     let mask = mgr.chain_active_mask
@@ -910,6 +910,7 @@ priv fn jq_is_completed(q: SpursJobQueueSlot, id: u32) -> bool {
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.push_id(
     mut mgr: SpursJobQueueManager,
     mut vm: ps3_vm.GuestVm,
@@ -947,6 +948,7 @@ pub fn SpursJobQueueManager.push_id(
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.push(
     mut mgr: SpursJobQueueManager,
     mut vm: ps3_vm.GuestVm,
@@ -961,6 +963,7 @@ pub fn SpursJobQueueManager.push(
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.push_job256(
     mut mgr: SpursJobQueueManager,
     mut vm: ps3_vm.GuestVm,
@@ -974,6 +977,7 @@ pub fn SpursJobQueueManager.push_job256(
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.pop(mut mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32) -> Result<QueuedJob, i32> {
     if jq_ea == 0u32 { return .Err(CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT) }
     let slot = vm.read_u32(jq_ea).to_u64()
@@ -994,6 +998,7 @@ pub fn SpursJobQueueManager.pop(mut mgr: SpursJobQueueManager, vm: ps3_vm.GuestV
 
 // Drain & mark all pending jobs complete (sync barrier)
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.sync(mut mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32) -> i32 {
     if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
     let slot = vm.read_u32(jq_ea).to_u64()
@@ -1027,6 +1032,7 @@ pub fn SpursJobQueueManager.port2_create(mut vm: ps3_vm.GuestVm, jq_ea: u32, por
 
 @inline
 @overflow(wrap)
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.port2_push_sync(
     mut mgr: SpursJobQueueManager,
     mut vm: ps3_vm.GuestVm,
@@ -1054,6 +1060,7 @@ pub fn SpursJobQueueManager.port2_push_sync(
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32, job_id: u32) -> i32 {
     if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
     let slot = vm.read_u32(jq_ea).to_u64()
@@ -1067,6 +1074,7 @@ pub fn SpursJobQueueManager.wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, 
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.try_wait(mgr: SpursJobQueueManager, vm: ps3_vm.GuestVm, jq_ea: u32, job_id: u32) -> i32 {
     if jq_ea == 0u32 { return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT }
     let slot = vm.read_u32(jq_ea).to_u64()
@@ -1080,6 +1088,7 @@ pub fn SpursJobQueueManager.try_wait(mgr: SpursJobQueueManager, vm: ps3_vm.Guest
 }
 
 @inline
+@budget(max_heap_allocs: 0)
 pub fn SpursJobQueueManager.get_count(mgr: SpursJobQueueManager, mut vm: ps3_vm.GuestVm, jq_ea: u32, count_out_ea: u32) -> i32 {
     if jq_ea == 0u32 || count_out_ea == 0u32 {
         return CELL_SPURS_JQ_ERROR_INVALID_ARGUMENT

@@ -54,6 +54,20 @@ extern "C" void     vm_write64(uint64_t a, uint64_t v);
 /* Host root that the PS3 mount points map into (dir containing PS3_GAME). */
 extern "C" const char* ppu_vfs_root = ".";
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define FS_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define FS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define FS_NOINLINE    __attribute__((noinline))
+#elif defined(_MSC_VER)
+#  define FS_LIKELY(x)   (x)
+#  define FS_UNLIKELY(x) (x)
+#  define FS_NOINLINE    __declspec(noinline)
+#else
+#  define FS_LIKELY(x)   (x)
+#  define FS_UNLIKELY(x) (x)
+#  define FS_NOINLINE
+#endif
+
 /* CELL_FS return / mode / flag constants. */
 #define CELL_OK              0
 #define CELL_FS_ENOENT       (-2147418106)   /* 0x80010006 -- was -2147418090, which is 0x80010016 = CELL_ENOTCONN, not ENOENT */
@@ -74,6 +88,24 @@ extern "C" const char* ppu_vfs_root = ".";
 #define CELL_FS_TYPE_REG     2
 
 /* ---- cached diagnostic & mount environment vars (zero getenv on hot path) ---- */
+/* All cold tracing knobs collapse into one bitmask so the hot read/write/stat
+ * paths test a single value instead of a chain of per-flag loads/branches. */
+enum {
+    FS_DIAG_LOG        = 1u << 0,  /* PS3_FSLOG: [FSDBG]/open/stat/read tracing */
+    FS_DIAG_CALLER     = 1u << 1,  /* FS_CALLER: guest caller on open/close/lseek/fstat */
+    FS_DIAG_LOG_BT     = 1u << 2,  /* PS3_FSLOG_BT: open backtraces + write config chain */
+    FS_DIAG_READ_ALL   = 1u << 3,  /* FS_READ_ALL: log every read */
+    FS_DIAG_READ_PATH  = 1u << 4,  /* FS_READ_PATH: print guest path on reads */
+    FS_DIAG_LOG_TOC    = 1u << 5,  /* PS3_FSLOG_TOC: data.toc read stack scan */
+    FS_DIAG_READ_DELAY = 1u << 6,  /* FS_READ_DELAY_MS > 0 */
+    FS_DIAG_EOF        = 1u << 7,  /* PS3_FSLOG_EOF=<fd>,<lim> */
+    FS_DIAG_READS_ANY  = 1u << 8,  /* PS3_FSLOG_READS set: USM read tracing */
+    FS_DIAG_READS_FD   = 1u << 9,  /* PS3_FSLOG_READS=<fd>: per-fd read log */
+    FS_DIAG_FSTAT_CAP  = 1u << 10, /* FS_FSTAT_CAP=<bytes> */
+    FS_DIAG_FPOS       = FS_DIAG_LOG | FS_DIAG_EOF | FS_DIAG_READS_FD,
+    FS_DIAG_NEEDS_FDPATH = FS_DIAG_READ_PATH | FS_DIAG_FSTAT_CAP,
+};
+
 struct FsEnvCfg {
     const char* hdd0_root;
     const char* dev_flash_root;
@@ -84,14 +116,7 @@ struct FsEnvCfg {
     int         eof_fd;
     long        eof_lim;
     int         log_reads_fd;
-    int         log_reads_any;
-    int         fs_log;
-    int         fs_caller;
-    int         fs_log_bt;
-    int         fs_read_all;
-    int         fs_read_path;
-    int         fs_log_toc;
-    int         need_fpos;
+    uint32_t    diag;
     uint64_t    block_size;
 };
 
@@ -142,12 +167,15 @@ static const FsEnvCfg* fs_env_init_slow_(void)
     cfg.fs_stack = getenv("FS_STACK");
     const char* cap = getenv("FS_FSTAT_CAP");
     cfg.fstat_cap = cap ? strtol(cap, 0, 0) : 0;
+    if (cfg.fstat_cap > 0) cfg.diag |= FS_DIAG_FSTAT_CAP;
     cfg.fstat_cap_path = getenv("FS_FSTAT_CAP_PATH");
     const char* dly = getenv("FS_READ_DELAY_MS");
     cfg.read_delay_ms = dly ? atol(dly) : 0;
     if (cfg.read_delay_ms < 0) cfg.read_delay_ms = 0;
-    if (cfg.read_delay_ms)
+    if (cfg.read_delay_ms) {
+        cfg.diag |= FS_DIAG_READ_DELAY;
         fprintf(stderr, "[fs] v114 CAUSAL TEST: +%ld ms after every 64 KB read (FS_READ_DELAY_MS)\n", cfg.read_delay_ms);
+    }
     const char* eof_e = getenv("PS3_FSLOG_EOF");
     if (eof_e) {
         cfg.eof_fd = atoi(eof_e);
@@ -156,16 +184,17 @@ static const FsEnvCfg* fs_env_init_slow_(void)
     } else {
         cfg.eof_fd = -1;
     }
+    if (cfg.eof_fd >= 0) cfg.diag |= FS_DIAG_EOF;
     const char* lr = getenv("PS3_FSLOG_READS");
-    cfg.log_reads_any = (lr != nullptr);
-    cfg.log_reads_fd  = lr ? atoi(lr) : -1;
-    cfg.fs_log        = (getenv("PS3_FSLOG") != nullptr);
-    cfg.fs_caller     = (getenv("FS_CALLER") != nullptr);
-    cfg.fs_log_bt     = (getenv("PS3_FSLOG_BT") != nullptr);
-    cfg.fs_read_all   = (getenv("FS_READ_ALL") != nullptr);
-    cfg.fs_read_path  = (getenv("FS_READ_PATH") != nullptr);
-    cfg.fs_log_toc    = (getenv("PS3_FSLOG_TOC") != nullptr);
-    cfg.need_fpos     = cfg.fs_log || (cfg.eof_fd >= 0) || (cfg.log_reads_fd >= 0);
+    if (lr) cfg.diag |= FS_DIAG_READS_ANY;
+    cfg.log_reads_fd = lr ? atoi(lr) : -1;
+    if (cfg.log_reads_fd >= 0) cfg.diag |= FS_DIAG_READS_FD;
+    if (getenv("PS3_FSLOG") != nullptr)      cfg.diag |= FS_DIAG_LOG;
+    if (getenv("FS_CALLER") != nullptr)      cfg.diag |= FS_DIAG_CALLER;
+    if (getenv("PS3_FSLOG_BT") != nullptr)   cfg.diag |= FS_DIAG_LOG_BT;
+    if (getenv("FS_READ_ALL") != nullptr)    cfg.diag |= FS_DIAG_READ_ALL;
+    if (getenv("FS_READ_PATH") != nullptr)   cfg.diag |= FS_DIAG_READ_PATH;
+    if (getenv("PS3_FSLOG_TOC") != nullptr)  cfg.diag |= FS_DIAG_LOG_TOC;
     const char* bs_e = getenv("PS3_FS_BLOCK_SIZE");
     uint64_t bs = (bs_e && *bs_e) ? (uint64_t)strtoull(bs_e, nullptr, 0) : 4096ull;
     cfg.block_size = bs ? bs : 4096ull;
@@ -244,9 +273,67 @@ static inline void fs_copy_trunc_(char* dst, size_t cap, const char* src)
  * translators. (extern "C" is ill-formed at block scope.) */
 extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
 
-/* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
- * prefixes are stripped; the rest is appended to the root. */
-static void host_path(char* out, size_t cap, const char* guest)
+/* NPDRM: an EDAT is decrypted once into a <path>.dec cache file and that is
+ * opened in its place. Kept out-of-line so the common non-EDAT open path does
+ * not reserve a 1.2 KB dec_path stack buffer. */
+static FS_NOINLINE void fs_edat_resolve_path_(char* hpath, size_t cap)
+{
+    char dec_path[1200];
+    const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
+    if (use != hpath) fs_copy_trunc_(hpath, cap, use);
+}
+
+/* Read the first four bytes without disturbing the fd's file offset. */
+static inline int fs_read_magic4(int fd, unsigned char magic[4])
+{
+#ifdef _WIN32
+    int n = _read(fd, magic, 4);
+    _lseek(fd, 0, SEEK_SET);
+    return n;
+#else
+    return (int)pread(fd, magic, 4, 0);
+#endif
+}
+
+static FS_NOINLINE void fs_open_log_(const FsEnvCfg* env, const char* gpath, int fd, uint32_t diag)
+{
+    if (diag & FS_DIAG_CALLER) {
+        char who[64] = "?";
+        ppu_guest_caller(who, sizeof who);
+        fprintf(stderr, "[fs] open '%s' -> fd %d  (opened by %s)\n", gpath, fd, who);
+        /* FS_STACK=<substr>: every open funnels through one guest wrapper, so
+         * one caller level says nothing about WHICH subsystem wanted the file.
+         * Dump the guest call chain for the opens that matter. */
+        if (env->fs_stack && *env->fs_stack && strstr(gpath, env->fs_stack)) ydkj_host_bt("fs-open");
+    } else if (diag & (FS_DIAG_LOG | FS_DIAG_LOG_BT)) {
+        fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd);
+    }
+    if ((diag & FS_DIAG_LOG_BT) && strstr(gpath, ".usm")) {
+        /* Resolve to GUEST functions (raw host RVAs are useless here): this tells us
+         * which criMv/criFs function opened the movie, so the reader-attach path
+         * (stream+0x10, never wired => movie opened but never read) can be found. */
+        fprintf(stderr,"[USMBT] open '%s' -> fd %d\n", gpath, fd); fflush(stderr);
+        ydkj_host_bt("usm-open");
+    }
+}
+
+/* ps3_vfs_ps3game_fallback() only does work for paths containing /PS3_GAME/
+ * or /USRDIR/. Host paths are slash-normalized, so a single scan skips the
+ * fallback's stat() on every ordinary path. */
+static inline int fs_path_needs_fallback(const char* path)
+{
+    for (const char* p = path; *p; p++) {
+        if (*p != '/') continue;
+        if (p[1] == 'P' && strncmp(p, "/PS3_GAME/", 10) == 0) return 1;
+        if (p[1] == 'U' && strncmp(p, "/USRDIR/", 8) == 0) return 1;
+    }
+    return 0;
+}
+
+/* Translate a guest path to a host path under ppu_vfs_root (no fallback
+ * probe; callers apply ps3_vfs_ps3game_fallback only on a miss or when they
+ * are about to create a file). */
+static void host_path_base(char* out, size_t cap, const char* guest)
 {
     const FsEnvCfg* env = fs_env();
     const char* rel = guest;
@@ -254,28 +341,17 @@ static void host_path(char* out, size_t cap, const char* guest)
      * e.g. v1.30 runs the update's EBOOT and reads its patchN.farc from
      * /dev_hdd0/game/<title>/), mirroring the PS3/RPCS3 layout: base data on
      * /dev_bdvd (disc), update data on /dev_hdd0. Set PS3_HDD0_ROOT to the host
-     * dir that /dev_hdd0 maps into (the one containing game/<title>/). */
-    if (env->hdd0_root && strncmp(guest, "/dev_hdd0/", 10) == 0) {
-        fs_join_norm_(out, cap, env->hdd0_root, guest + 10);
-        return;
-    }
-
-    /* /dev_flash is FIRMWARE, not game data — mapping it into the game root (the
-     * old behaviour) makes every firmware lookup miss. YDKJ's FMOD asks for
-     * /dev_flash/sys/external/flashMP3.pic and, on a miss, prints "mp3 failed to
-     * load MP3 codec (are you using the correct flash?)" and then crashes.
-     * Serve it from a real dev_flash tree instead ($PS3_DEV_FLASH, else RPCS3's). */
-    if (strncmp(guest, "/dev_flash/", 11) == 0) {
-        fs_join_norm_(out, cap, env->dev_flash_root, guest + 11);
-        return;
-    }
-
+     * dir that /dev_hdd0 maps into (the one containing game/<title>/).
+     *
+     * /dev_flash is FIRMWARE, not game data -- serve it from its own tree
+     * ($PS3_DEV_FLASH, else RPCS3's). Both overrides and the mount-prefix
+     * match are folded into one table pass. */
     if (guest[0] == '/') {
-        /* Single-pass prefix match handling both "/mount/..." and bare "/mount". */
-        static const struct { const char* p; uint8_t n; } mounts[] = {
-            { "/dev_bdvd/",   10 }, { "/app_home/",   10 }, { "/dev_hdd0/",   10 },
-            { "/dev_hdd1/",   10 }, { "/dev_flash/",  11 }, { "/host_root/",  11 },
-            { "/dev_usb000/", 12 }, { "/dev_usb/",     9 }
+        static const struct { const char* p; uint8_t n; uint8_t kind; } mounts[] = {
+            { "/dev_hdd0/",   10, 1 }, { "/dev_bdvd/",   10, 0 },
+            { "/dev_flash/",  11, 2 }, { "/app_home/",   10, 0 },
+            { "/dev_hdd1/",   10, 0 }, { "/host_root/",  11, 0 },
+            { "/dev_usb000/", 12, 0 }, { "/dev_usb/",     9, 0 }
         };
         const unsigned char c1 = (unsigned char)guest[1];
         if (c1 == 'd' || c1 == 'a' || c1 == 'h') {
@@ -284,7 +360,17 @@ static void host_path(char* out, size_t cap, const char* guest)
                 if ((unsigned char)mounts[i].p[1] != c1) continue;
                 if (strncmp(guest, mounts[i].p, n - 1) == 0) {
                     const char term = guest[n - 1];
-                    if (term == '/') { rel = guest + n; break; }
+                    if (term == '/') {
+                        if (mounts[i].kind == 1 && env->hdd0_root) {
+                            fs_join_norm_(out, cap, env->hdd0_root, guest + n);
+                            return;
+                        }
+                        if (mounts[i].kind == 2) {
+                            fs_join_norm_(out, cap, env->dev_flash_root, guest + n);
+                            return;
+                        }
+                        rel = guest + n; break;
+                    }
                     if (term == '\0') { rel = guest + n - 1; break; }
                 }
             }
@@ -292,36 +378,43 @@ static void host_path(char* out, size_t cap, const char* guest)
         if (rel == guest) rel = guest + 1;   /* strip leading '/' */
     }
     fs_join_norm_(out, cap, ppu_vfs_root, rel);
-    ps3_vfs_ps3game_fallback(out, cap);
+}
+
+/* Eager translation (kept for create/rename paths where a fallback target
+ * must be chosen before the host operation). */
+static void host_path(char* out, size_t cap, const char* guest)
+{
+    host_path_base(out, cap, guest);
+    if (fs_path_needs_fallback(out))
+        ps3_vfs_ps3game_fallback(out, cap);
 }
 
 /* ---- fd / dir handle tables ---- */
 #define FS_MAX 256
+#define FD_FLAG_RDONLY   0x01
+#define FD_FLAG_USM      0x02
+#define FD_FLAG_CUT      0x04
+#define FD_FLAG_INTRO    0x08
+#define FD_FLAG_POSVALID 0x10
 static FILE* g_files[FS_MAX];
-static uint8_t g_fd_usm[FS_MAX];
-static uint8_t g_fd_rdonly[FS_MAX];
+static uint8_t g_fd_flags[FS_MAX];
+static int64_t g_fd_pos[FS_MAX];         /* logical offset, tracked for read-only fds */
 /* Story-cutscene movies currently open (inFamous: movies/cutscene/<name>.bik other than the startup splash/logo
  * videos). The file stays open for exactly as long as the movie plays; rsx_ui_overlay.c hides the pause
  * watermark while this is non-zero, so it shows in menus and startup videos but not in cutscenes. */
 extern "C" volatile int g_fs_cutscene_open = 0;
 extern "C" volatile int g_fs_intro_fmv_open = 0;
-static uint8_t g_fd_cut[FS_MAX];
-static uint8_t g_fd_intro_fmv[FS_MAX];
-static int fs_is_story_cutscene(const char* gpath)
+/* 0 = none, 1 = story cutscene, 2 = intro/splash FMV. Single scan of the path;
+ * keeps the two counters' classification exactly complementary. */
+static int fs_classify_movie(const char* gpath)
 {
     const char* d = strstr(gpath, "/movies/cutscene/");
     if (!d) return 0;
     const char* name = d + 17;
     if (!strstr(name, ".bik")) return 0;
-    return strncmp(name, "splash_", 7) != 0 && strncmp(name, "infamous_logo", 13) != 0;
-}
-static int fs_is_intro_fmv(const char* gpath)
-{
-    const char* d = strstr(gpath, "/movies/cutscene/");
-    if (!d) return 0;
-    const char* name = d + 17;
-    if (!strstr(name, ".bik")) return 0;
-    return strncmp(name, "splash_", 7) == 0 || strncmp(name, "infamous_logo", 13) == 0;
+    if (strncmp(name, "splash_", 7) == 0 || strncmp(name, "infamous_logo", 13) == 0)
+        return 2;
+    return 1;
 }
 static char    g_fd_path[FS_MAX][192];   /* guest path per fd (diagnostics) */
 static DIR*    g_dirs[FS_MAX];
@@ -352,13 +445,8 @@ static void cellFsOpen(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
-    host_path(hpath, sizeof hpath, gpath);
-
-    /* NPDRM: see the note in sys_fs.c -- an EDAT is decrypted once into a cache
-     * file and that is opened in its place. */
-    { char dec_path[1200];
-      const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
-      if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use); }
+    const FsEnvCfg* env = fs_env();
+    const uint32_t diag = env->diag;
 
     /* fopen() mode strings can't express the PS3/POSIX open semantics (e.g.
      * O_WRONLY without create+truncate, or O_CREAT without O_TRUNC), so build
@@ -372,45 +460,126 @@ static void cellFsOpen(ppu_context* ctx)
     if (flags & CELL_FS_O_TRUNC)  oflags |= O_TRUNC;
     if (flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
 
-    /* A bare device root ("/dev_bdvd") resolves to a DIRECTORY, and open() on a
-     * directory fails on Windows. Real cellFsOpen answers EISDIR there, and a
-     * title reads that as "the medium is mounted" -- YDKJ probes the disc this
-     * way before loading its Scaleform UI and FMOD banks, so the ENOENT it got
-     * instead read as "no disc" and it drew nothing but a clear colour.
-     * S_IFMT/S_IFDIR rather than S_ISDIR: MSVC's CRT does not define the macro.
-     * On POSIX, avoid a second path lookup by checking errno/fstat on the open fd. */
+    int hfd;
+    if (oflags == O_RDONLY) {
+        /* Common read-only open: translate without an eager fallback stat;
+         * only probe the fallback if the direct path fails. Then detect NPD
+         * from the fd we just opened instead of edat_is_npd's extra
+         * fopen/fread/fclose pair. */
+        host_path_base(hpath, sizeof hpath, gpath);
+        hfd = open(hpath, oflags | O_BINARY, 0666);
+        if (hfd < 0 && fs_path_needs_fallback(hpath)) {
+            ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
+            hfd = open(hpath, oflags | O_BINARY, 0666);
+        }
+        if (hfd < 0) {
+            if (errno == EISDIR) {
+                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                return;
+            }
 #ifdef _WIN32
-    {
-        struct stat _dst;
-        if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
-            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
-            return;
-        }
-    }
-    int hfd = open(hpath, oflags | O_BINARY, 0666);
-    if (hfd < 0) {
-        fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
-        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
-    }
-#else
-    int hfd = open(hpath, oflags | O_BINARY, 0666);
-    if (hfd < 0) {
-        if (errno == EISDIR) {
-            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
-            return;
-        }
-        fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
-        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
-    }
-    {
-        struct stat _dst;
-        if (fstat(hfd, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
-            close(hfd);
-            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
-            return;
-        }
-    }
+            {
+                struct stat _dst;
+                if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                    ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                    return;
+                }
+            }
 #endif
+            fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+        }
+        unsigned char magic[4];
+        int got = fs_read_magic4(hfd, magic);
+        if (got == 4 && magic[0]=='N' && magic[1]=='P' && magic[2]=='D' && magic[3]==0) {
+            close(hfd);
+            fs_edat_resolve_path_(hpath, sizeof hpath);
+            hfd = open(hpath, oflags | O_BINARY, 0666);
+            if (hfd < 0) {
+                if (errno == EISDIR) {
+                    ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                    return;
+                }
+#ifdef _WIN32
+                {
+                    struct stat _dst;
+                    if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                        return;
+                    }
+                }
+#endif
+                fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
+                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+            }
+        }
+        /* A directory opens successfully with open(O_RDONLY) on POSIX (and
+         * must be rejected with EISDIR); one fstat on the open fd answers it
+         * without a second path lookup. */
+#ifdef _WIN32
+        {
+            struct __stat64 _dst;
+            if (_fstat64(hfd, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                close(hfd);
+                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                return;
+            }
+        }
+#else
+        {
+            struct stat _dst;
+            if (fstat(hfd, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                close(hfd);
+                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                return;
+            }
+        }
+#endif
+    } else {
+        /* Mutating/create paths keep the eager fallback so CREAT cannot create a
+         * shadow file when the PS3_GAME/USRDIR alternate already exists. */
+        host_path(hpath, sizeof hpath, gpath);
+        fs_edat_resolve_path_(hpath, sizeof hpath);
+        /* A bare device root ("/dev_bdvd") resolves to a DIRECTORY, and open() on a
+         * directory fails on Windows. Real cellFsOpen answers EISDIR there, and a
+         * title reads that as "the medium is mounted" -- YDKJ probes the disc this
+         * way before loading its Scaleform UI and FMOD banks, so the ENOENT it got
+         * instead read as "no disc" and it drew nothing but a clear colour.
+         * S_IFMT/S_IFDIR rather than S_ISDIR: MSVC's CRT does not define the macro.
+         * On POSIX, avoid a second path lookup by checking errno/fstat on the open fd. */
+#ifdef _WIN32
+        {
+            struct stat _dst;
+            if (stat(hpath, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                return;
+            }
+        }
+        hfd = open(hpath, oflags | O_BINARY, 0666);
+        if (hfd < 0) {
+            fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+        }
+#else
+        hfd = open(hpath, oflags | O_BINARY, 0666);
+        if (hfd < 0) {
+            if (errno == EISDIR) {
+                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                return;
+            }
+            fprintf(stderr, "[fs] open FAIL '%s' -> '%s'\n", gpath, hpath);
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+        }
+        {
+            struct stat _dst;
+            if (fstat(hfd, &_dst) == 0 && (_dst.st_mode & S_IFMT) == S_IFDIR) {
+                close(hfd);
+                ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR;
+                return;
+            }
+        }
+#endif
+    }
     const char* fmode = (acc == CELL_FS_O_RDWR)
                         ? ((flags & CELL_FS_O_APPEND) ? "ab+" : "rb+")
                         : (acc == CELL_FS_O_WRONLY)
@@ -424,33 +593,20 @@ static void cellFsOpen(ppu_context* ctx)
     int fd = fd_alloc_file(f);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
-    g_fd_rdonly[fd] = (acc == CELL_FS_O_RDONLY) ? 1 : 0;
-    g_fd_usm[fd] = (strstr(gpath, ".usm") != nullptr) ? 1 : 0;
-    g_fd_cut[fd] = (uint8_t)fs_is_story_cutscene(gpath);
-    if (g_fd_cut[fd]) g_fs_cutscene_open++;
-    g_fd_intro_fmv[fd] = (uint8_t)fs_is_intro_fmv(gpath);
-    if (g_fd_intro_fmv[fd]) g_fs_intro_fmv_open++;
-    /* FS_CALLER=1: name the guest function that opened each file. A title whose
-     * streaming layer opens a file and never reads it (You Don't Know Jack's
-     * movies) is diagnosed from the opener: its sibling read path is the one
-     * that is not running. */
-    if (fd >= 0 && fd < FS_MAX) fs_copy_trunc_(g_fd_path[fd], sizeof g_fd_path[fd], gpath);
-    const FsEnvCfg* env = fs_env();
-    { char who[64] = "?";
-      if (env->fs_caller) { ppu_guest_caller(who, sizeof who);
-          fprintf(stderr, "[fs] open '%s' -> fd %d  (opened by %s)\n", gpath, fd, who);
-          /* FS_STACK=<substr>: every open funnels through one guest wrapper, so
-           * one caller level says nothing about WHICH subsystem wanted the file.
-           * Dump the guest call chain for the opens that matter. */
-          if (env->fs_stack && *env->fs_stack && strstr(gpath, env->fs_stack)) ydkj_host_bt("fs-open"); }
-      else fprintf(stderr, "[fs] open '%s' -> fd %d\n", gpath, fd); }
-    if (env->fs_log_bt && strstr(gpath, ".usm")) {
-        /* Resolve to GUEST functions (raw host RVAs are useless here): this tells us
-         * which criMv/criFs function opened the movie, so the reader-attach path
-         * (stream+0x10, never wired => movie opened but never read) can be found. */
-        fprintf(stderr,"[USMBT] open '%s' -> fd %d\n", gpath, fd); fflush(stderr);
-        ydkj_host_bt("usm-open");
-    }
+    uint8_t fflags = 0;
+    if (acc == CELL_FS_O_RDONLY) fflags |= (uint8_t)(FD_FLAG_RDONLY | FD_FLAG_POSVALID);
+    if ((diag & FS_DIAG_READS_ANY) && strstr(gpath, ".usm") != nullptr)
+        fflags |= FD_FLAG_USM;
+    int movie = fs_classify_movie(gpath);
+    if (movie == 1) { fflags |= FD_FLAG_CUT; g_fs_cutscene_open++; }
+    else if (movie == 2) { fflags |= FD_FLAG_INTRO; g_fs_intro_fmv_open++; }
+    g_fd_flags[fd] = fflags;
+    g_fd_pos[fd] = 0;
+    /* Only diagnostics that print the path need the per-fd guest path copy. */
+    if (FS_UNLIKELY((diag & FS_DIAG_NEEDS_FDPATH) != 0))
+        fs_copy_trunc_(g_fd_path[fd], sizeof g_fd_path[fd], gpath);
+    if (FS_UNLIKELY((diag & (FS_DIAG_CALLER | FS_DIAG_LOG | FS_DIAG_LOG_BT)) != 0))
+        fs_open_log_(env, gpath, fd, diag);
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -472,23 +628,33 @@ static void cellFsSdataOpen(ppu_context* ctx)
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
-    host_path(hpath, sizeof hpath, gpath);
-
-    /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
-     * into a cache file and that is opened in its place. This used to be a
-     * second, weaker decryptor local to this function (sdata_decrypt below),
-     * which handled the self-keyed SDATA form only and refused every real EDAT
-     * -- so a title whose data file was EDAT rather than SDATA got "success
-     * without a handle" here while the very same file opened fine through
-     * cellFsOpen. One decryptor, reached from both doors. */
-    { char dec_path[1200];
-      const char* use = edat_resolve(hpath, dec_path, sizeof dec_path);
-      if (use != hpath) snprintf(hpath, sizeof hpath, "%s", use); }
+    const FsEnvCfg* env = fs_env();
+    const uint32_t diag = env->diag;
+    host_path_base(hpath, sizeof hpath, gpath);
 
     int hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
+    if (hfd < 0 && fs_path_needs_fallback(hpath)) {
+        ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
+        hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
+    }
     if (hfd < 0) {
         fprintf(stderr, "[fs] SdataOpen FAIL '%s' -> '%s'\n", gpath, hpath);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+    }
+    /* Same NPDRM step cellFsOpen does: an encrypted container is decrypted once
+     * into a cache file and that is opened in its place. Probe the magic on the
+     * fd we already opened; only NPD files pay for edat_resolve and a reopen. */
+    unsigned char magic[4] = {0};
+    int got = fs_read_magic4(hfd, magic);
+    if (got == 4 && magic[0]=='N' && magic[1]=='P' && magic[2]=='D' && magic[3]==0) {
+        close(hfd);
+        fs_edat_resolve_path_(hpath, sizeof hpath);
+        hfd = open(hpath, O_RDONLY | O_BINARY, 0666);
+        if (hfd < 0) {
+            fprintf(stderr, "[fs] SdataOpen FAIL '%s' -> '%s'\n", gpath, hpath);
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
+        }
+        got = fs_read_magic4(hfd, magic);
     }
     FILE* f = fdopen(hfd, "rb");
     if (!f) { close(hfd); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
@@ -496,8 +662,6 @@ static void cellFsSdataOpen(ppu_context* ctx)
      * warn loudly rather than hand back ciphertext the title will choke on.
      * Use portable fread/fseek (POSIX read()/ssize_t aren't available under the
      * exe's compiler). */
-    unsigned char magic[4] = {0};
-    size_t got = fread(magic, 1, 4, f);
     if (got == 4 && magic[0]=='N' && magic[1]=='P' && magic[2]=='D') {
         /* NPD-encrypted SDATA: decrypt it in full and serve the plaintext from
          * an anonymous tmpfile so the title's reads see the real container. */
@@ -525,22 +689,26 @@ static void cellFsSdataOpen(ppu_context* ctx)
         rewind(tf);
         int fd = fd_alloc_file(tf);
         if (fd < 0) { fclose(tf); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-        g_fd_rdonly[fd] = 1;
+        g_fd_flags[fd] = (uint8_t)(FD_FLAG_RDONLY | FD_FLAG_POSVALID);
+        g_fd_pos[fd] = 0;
         if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
-        fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (NPD decrypted, 0x%zX bytes, magic '%c%c%c%c')\n",
-                gpath, fd, dec_sz,
-                dmagic[0]?dmagic[0]:'?', dmagic[1]?dmagic[1]:'?',
-                dmagic[2]?dmagic[2]:'?', dmagic[3]?dmagic[3]:'?');
+        if (FS_UNLIKELY(diag & FS_DIAG_LOG))
+            fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (NPD decrypted, 0x%zX bytes, magic '%c%c%c%c')\n",
+                    gpath, fd, dec_sz,
+                    dmagic[0]?dmagic[0]:'?', dmagic[1]?dmagic[1]:'?',
+                    dmagic[2]?dmagic[2]:'?', dmagic[3]?dmagic[3]:'?');
         ctx->gpr[3] = CELL_OK;
         return;
     }
-    fseek(f, 0, SEEK_SET);
+    /* fs_read_magic4 leaves the fd offset at 0, so no rewind is needed. */
     int fd = fd_alloc_file(f);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-    g_fd_rdonly[fd] = 1;
+    g_fd_flags[fd] = (uint8_t)(FD_FLAG_RDONLY | FD_FLAG_POSVALID);
+    g_fd_pos[fd] = 0;
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
-    fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (magic %c%c%c%c)\n", gpath, fd,
-            magic[0]?magic[0]:'?', magic[1]?magic[1]:'?', magic[2]?magic[2]:'?', magic[3]?magic[3]:'?');
+    if (FS_UNLIKELY(diag & FS_DIAG_LOG))
+        fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (magic %c%c%c%c)\n", gpath, fd,
+                magic[0]?magic[0]:'?', magic[1]?magic[1]:'?', magic[2]?magic[2]:'?', magic[3]?magic[3]:'?');
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -548,13 +716,16 @@ static void cellFsClose(ppu_context* ctx)
 {
     int fd = (int)(uint32_t)ctx->gpr[3];
     const FsEnvCfg* env = fs_env();
-    if (env->fs_caller) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
+    const uint32_t diag = env->diag;
+    if (FS_UNLIKELY(diag & FS_DIAG_CALLER)) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] close fd=%d  (by %s)\n", fd, w); }
     if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
-        if (g_fd_usm[fd] && env->log_reads_any) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
-        fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_usm[fd] = 0; g_fd_rdonly[fd] = 0;
-        if (g_fd_cut[fd]) { g_fd_cut[fd] = 0; if (g_fs_cutscene_open > 0) g_fs_cutscene_open--; }
-        if (g_fd_intro_fmv[fd]) { g_fd_intro_fmv[fd] = 0; if (g_fs_intro_fmv_open > 0) g_fs_intro_fmv_open--; }
+        const uint8_t fflags = g_fd_flags[fd];
+        if (FS_UNLIKELY((diag & FS_DIAG_READS_ANY) && (fflags & FD_FLAG_USM)))
+            fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
+        fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_flags[fd] = 0;
+        if (fflags & FD_FLAG_CUT)   { if (g_fs_cutscene_open > 0) g_fs_cutscene_open--; }
+        if (fflags & FD_FLAG_INTRO) { if (g_fs_intro_fmv_open > 0) g_fs_intro_fmv_open--; }
         if (fd < g_fd_hint) g_fd_hint = fd;
     }
     ctx->gpr[3] = CELL_OK;
@@ -576,12 +747,75 @@ static void cellFsClose(ppu_context* ctx)
  * nothing already in the buffer is disturbed. */
 static inline void fs_prefault(uint32_t buf, uint64_t len)
 {
+#ifdef _WIN32
     if (!vm_base || !len) return;
     volatile uint8_t* p = (volatile uint8_t*)(vm_base + buf);
-    const uint64_t last = len - 1;
-    for (uint64_t o = 0; o < len; o += 0x1000) p[o] = p[o];
-    if ((((uint64_t)buf + last) >> 12) != (((uint64_t)buf + (last & ~0xFFFull)) >> 12))
-        p[last] = p[last];
+    /* The VM's demand-commit handler commits a whole 64 KB chunk per fault,
+     * so one read-modify-write per 64 KB chunk is enough to bring every page
+     * the kernel will touch into the working set. */
+    p[0] = p[0];
+    uint64_t off = 0x10000u - ((uint64_t)buf & 0xFFFFu);
+    for (; off < len; off += 0x10000u) p[off] = p[off];
+#else
+    /* POSIX maps the whole guest arena read/write (MAP_NORESERVE); the kernel
+     * faults fresh pages in itself during fread/fwrite. */
+    (void)buf; (void)len;
+#endif
+}
+
+/* All cold read diagnostics live out of line behind one diag bitmask check. */
+static FS_NOINLINE size_t fs_read_diag_slow_(const FsEnvCfg* env, int fd, uint64_t raw_nbytes,
+                                              uint64_t nbytes, uint32_t buf, size_t n,
+                                              long fpos_before, uint8_t fflags, ppu_context* ctx)
+{
+    const uint32_t diag = env->diag;
+    /* v114 FS_READ_DELAY_MS=<ms> (default 0 = off): CAUSAL TEST, not a fix. */
+    if ((diag & FS_DIAG_READ_DELAY) && nbytes == 65536)
+        std::this_thread::sleep_for(std::chrono::milliseconds(env->read_delay_ms));
+    /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor. */
+    if ((diag & FS_DIAG_EOF) && fd == env->eof_fd && env->eof_lim > 0 && fpos_before >= env->eof_lim) {
+        static int once = 0;
+        if (!once++) fprintf(stderr, "[fs] PS3_FSLOG_EOF: fd=%d truncated at %ld bytes\n", fd, env->eof_lim);
+        n = 0;
+    }
+    if ((diag & FS_DIAG_READS_ANY) && (fflags & FD_FLAG_USM))
+        fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%ld lr=0x%08X\n",
+                fd, (unsigned long long)nbytes, n, vm_base[buf], vm_base[buf+1], vm_base[buf+2], vm_base[buf+3],
+                fpos_before, (uint32_t)ctx->lr);
+    if ((diag & FS_DIAG_READS_FD) && env->log_reads_fd >= 0 && fd == env->log_reads_fd)
+        fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%ld\n",
+                fd, (unsigned long long)nbytes, n, fpos_before);
+    if (diag & FS_DIAG_LOG) {
+        static int _fd=0;
+        if((_fd < 20 && _fd++ < 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%ld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,fpos_before,n,feof(g_files[fd]),ferror(g_files[fd]));
+    }
+#ifdef _WIN32
+    if ((diag & FS_DIAG_LOG) && buf==0 && raw_nbytes>0x10000) { static int _b=0; if((_b < 2 && _b++ < 2)){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
+#endif
+    /* Per-fd totals, not just the first 50 lines. */
+    { static uint64_t tot=0; static int _n=0;
+      static uint64_t per_fd[64]; static uint32_t cnt_fd[64];
+      tot+=n;
+      if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
+      int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
+      if((_n < 50 && _n++ < 50) || first_for_fd || (diag & FS_DIAG_READ_ALL))
+        fprintf(stderr,"[fs] read fd=%d nbytes=%llu -> %zu (magic=%02X%02X%02X%02X, total=%llu)%s\n",
+                fd,(unsigned long long)nbytes,n,vm_base[buf],vm_base[buf+1],vm_base[buf+2],vm_base[buf+3],
+                (unsigned long long)tot, first_for_fd?"  <= FIRST READ ON THIS FD":"");
+      if ((diag & FS_DIAG_READ_PATH) && fd>=0 && fd<64 && g_fd_path[fd][0])
+          fprintf(stderr, "        from %s\n", g_fd_path[fd]);
+      if ((_n % 2000)==0) { fprintf(stderr,"[fs] read summary after %d reads:",_n);
+          for (int i=0;i<64;i++) if (cnt_fd[i]) fprintf(stderr," fd%d=%ux/%lluB",i,cnt_fd[i],(unsigned long long)per_fd[i]);
+          fprintf(stderr,"\n"); } }
+    if ((diag & FS_DIAG_LOG_TOC) && nbytes >= 50000) {  /* data.toc read -> who parses it? */
+        fprintf(stderr, "[TOC] data.toc read into buf=0x%08X n=%zu; lr=0x%08llX; guest-stack RAs:\n", buf, n, (unsigned long long)ctx->lr);
+        uint32_t sp = (uint32_t)ctx->gpr[1];
+        for (uint32_t i = 0; i < 128 && sp + i*4 + 4 <= ppu_vm_size; i++) {
+            uint32_t a = sp + i*4; uint32_t w; memcpy(&w, vm_base + a, 4); w = ps3_bswap32(w);
+            if (w >= 0x10000u && w < 0x600000u) fprintf(stderr, "[TOC]   ra 0x%08X (@sp+0x%X)\n", w, i*4);
+        }
+    }
+    return n;
 }
 
 static void cellFsRead(ppu_context* ctx)
@@ -592,58 +826,25 @@ static void cellFsRead(ppu_context* ctx)
     uint32_t nread_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     const FsEnvCfg* env = fs_env();
-    uint64_t raw_nbytes = ctx->gpr[5];
-    const int want_fpos = env->need_fpos || (g_fd_usm[fd] && env->log_reads_any);
-    long fpos_before = want_fpos ? ftell(g_files[fd]) : 0;
-    if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
+    const uint32_t diag = env->diag;
+    const uint8_t fflags = g_fd_flags[fd];
+    uint64_t raw_nbytes = nbytes;
+    long fpos_before = 0;
+    if (FS_UNLIKELY(diag != 0 && ((diag & FS_DIAG_FPOS) ||
+                                  ((diag & FS_DIAG_READS_ANY) && (fflags & FD_FLAG_USM)))))
+        fpos_before = ftell(g_files[fd]);
+    if (FS_UNLIKELY(ppu_vm_size != 0)) {
+        uint64_t avail = ((uint64_t)buf < ppu_vm_size) ? (uint64_t)(ppu_vm_size - buf) : 0;
+        if (nbytes > avail) nbytes = avail;
+    }
     fs_prefault(buf, nbytes);
     const unsigned long long _hz0 = hz_tsc();   /* v225A */
     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
     { const long long _hzd = (long long)(hz_tsc() - _hz0); hz_add(HZ_FS_TSC, _hzd); hz_add(HZ_FS_N, 1); hz_add(HZ_FS_BYTES, (long long)n);
       if (ps3_hz_is_main()) { hz_add(HZ_FS_MAIN_TSC, _hzd); hz_add(HZ_FS_MAIN_N, 1); } }
-    /* v114 FS_READ_DELAY_MS=<ms> (default 0 = off): CAUSAL TEST, not a fix. */
-    if (env->read_delay_ms && nbytes == 65536)
-        std::this_thread::sleep_for(std::chrono::milliseconds(env->read_delay_ms));
-    /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor. */
-    if (env->eof_fd >= 0 && fd == env->eof_fd && env->eof_lim > 0 && fpos_before >= env->eof_lim) {
-        static int once = 0;
-        if (!once++) fprintf(stderr, "[fs] PS3_FSLOG_EOF: fd=%d truncated at %ld bytes\n", fd, env->eof_lim);
-        n = 0;
-    }
-    if (g_fd_usm[fd] && env->log_reads_any)
-        fprintf(stderr, "[USMRD] READ usm fd=%d nbytes=%llu -> %zu magic=%02X%02X%02X%02X pos=%ld lr=0x%08X\n",
-                fd, (unsigned long long)nbytes, n, vm_base[buf], vm_base[buf+1], vm_base[buf+2], vm_base[buf+3],
-                fpos_before, (uint32_t)ctx->lr);
-    if (env->log_reads_fd >= 0 && fd == env->log_reads_fd)
-        fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%ld\n",
-                fd, (unsigned long long)nbytes, n, fpos_before);
-    if (env->fs_log) { static int _fd=0; if((_fd < 20 && _fd++ < 20)) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%ld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,fpos_before,n,feof(g_files[fd]),ferror(g_files[fd])); }
-#ifdef _WIN32
-    if (env->fs_log && buf==0 && raw_nbytes>0x10000) { static int _b=0; if((_b < 2 && _b++ < 2)){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
-#endif
-    /* Per-fd totals, not just the first 50 lines. */
-    { static uint64_t tot=0; static int _n=0;
-      static uint64_t per_fd[64]; static uint32_t cnt_fd[64];
-      tot+=n;
-      if (fd>=0 && fd<64) { per_fd[fd]+=n; cnt_fd[fd]++; }
-      int first_for_fd = (fd>=0 && fd<64 && cnt_fd[fd]==1);
-      if((_n < 50 && _n++ < 50) || first_for_fd || env->fs_read_all)
-        fprintf(stderr,"[fs] read fd=%d nbytes=%llu -> %zu (magic=%02X%02X%02X%02X, total=%llu)%s\n",
-                fd,(unsigned long long)nbytes,n,vm_base[buf],vm_base[buf+1],vm_base[buf+2],vm_base[buf+3],
-                (unsigned long long)tot, first_for_fd?"  <= FIRST READ ON THIS FD":"");
-      if (env->fs_read_path && fd>=0 && fd<64 && g_fd_path[fd][0])
-          fprintf(stderr, "        from %s\n", g_fd_path[fd]);
-      if ((_n % 2000)==0) { fprintf(stderr,"[fs] read summary after %d reads:",_n);
-          for (int i=0;i<64;i++) if (cnt_fd[i]) fprintf(stderr," fd%d=%ux/%lluB",i,cnt_fd[i],(unsigned long long)per_fd[i]);
-          fprintf(stderr,"\n"); } }
-    if (env->fs_log_toc && nbytes >= 50000) {  /* data.toc read -> who parses it? */
-        fprintf(stderr, "[TOC] data.toc read into buf=0x%08X n=%zu; lr=0x%08llX; guest-stack RAs:\n", buf, n, (unsigned long long)ctx->lr);
-        uint32_t sp = (uint32_t)ctx->gpr[1];
-        for (uint32_t i = 0; i < 128 && sp + i*4 + 4 <= ppu_vm_size; i++) {
-            uint32_t a = sp + i*4; uint32_t w; memcpy(&w, vm_base + a, 4); w = ps3_bswap32(w);
-            if (w >= 0x10000u && w < 0x600000u) fprintf(stderr, "[TOC]   ra 0x%08X (@sp+0x%X)\n", w, i*4);
-        }
-    }
+    if (fflags & FD_FLAG_RDONLY) g_fd_pos[fd] += (int64_t)n;
+    if (FS_UNLIKELY(diag != 0))
+        n = fs_read_diag_slow_(env, fd, raw_nbytes, nbytes, buf, n, fpos_before, fflags, ctx);
     if (nread_ptr) vm_write64(nread_ptr, n);
     ctx->gpr[3] = CELL_OK;
 }
@@ -659,7 +860,8 @@ static void cellFsWrite(ppu_context* ctx)
     size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
-    if (fs_env()->fs_log_bt && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
+    const FsEnvCfg* env = fs_env();
+    if (FS_UNLIKELY(env->diag & FS_DIAG_LOG_BT) && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
         char tmp[256]; uint32_t nn = (uint32_t)(nbytes < 255 ? nbytes : 255);
         memcpy(tmp, vm_base + buf, nn); tmp[nn] = 0;
         if (strstr(tmp,"config") || strstr(tmp,"Config") || strstr(tmp,"Mystery") ||
@@ -730,11 +932,53 @@ static void cellFsLseek(ppu_context* ctx)
     uint32_t wh   = (uint32_t)ctx->gpr[5];
     uint32_t pos_ptr = (uint32_t)ctx->gpr[6];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-    if (fs_env()->fs_caller) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
+    FILE* f = g_files[fd];
+    const FsEnvCfg* env = fs_env();
+    if (FS_UNLIKELY(env->diag & FS_DIAG_CALLER)) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u  (by %s)\n", fd, (long long)off, wh, w); }
+    const uint8_t fflags = g_fd_flags[fd];
+    if (fflags & FD_FLAG_RDONLY) {
+        int have_target = 0;
+        long target = 0;
+        if (wh == CELL_FS_SEEK_SET) { target = (long)off; have_target = 1; }
+        else if (wh == CELL_FS_SEEK_CUR && (fflags & FD_FLAG_POSVALID)) {
+            target = (long)(g_fd_pos[fd] + off);
+            have_target = 1;
+        }
+        if (have_target) {
+            /* Read-only handles: tracked logical position lets absolute seeks be
+             * resolved without ftell(), and a seek to the current offset does
+             * not touch the stdio stream at all. */
+            if ((fflags & FD_FLAG_POSVALID) && target == (long)g_fd_pos[fd]) {
+                if (pos_ptr) vm_write64(pos_ptr, (uint64_t)target);
+                ctx->gpr[3] = CELL_OK;
+                return;
+            }
+            if (fseek(f, target, SEEK_SET) == 0) {
+                g_fd_pos[fd] = (int64_t)target;
+                g_fd_flags[fd] = (uint8_t)(fflags | FD_FLAG_POSVALID);
+                if (pos_ptr) vm_write64(pos_ptr, (uint64_t)target);
+                ctx->gpr[3] = CELL_OK;
+                return;
+            }
+            long p = ftell(f);
+            g_fd_flags[fd] = (uint8_t)(fflags & ~FD_FLAG_POSVALID);
+            if (pos_ptr) vm_write64(pos_ptr, (uint64_t)p);
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
+    }
     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
-    fseek(g_files[fd], (long)off, worigin);
-    long p = ftell(g_files[fd]);
+    int rc = fseek(f, (long)off, worigin);
+    long p = 0;
+    if (fflags & FD_FLAG_RDONLY) {
+        p = ftell(f);
+        if (p >= 0) { g_fd_pos[fd] = (int64_t)p; g_fd_flags[fd] = (uint8_t)(fflags | FD_FLAG_POSVALID); }
+        else g_fd_flags[fd] = (uint8_t)(fflags & ~FD_FLAG_POSVALID);
+    } else if (pos_ptr) {
+        if (rc == 0 && wh == CELL_FS_SEEK_SET) p = (long)off;
+        else p = ftell(f);
+    }
     if (pos_ptr) vm_write64(pos_ptr, (uint64_t)p);
     ctx->gpr[3] = CELL_OK;
 }
@@ -759,24 +1003,63 @@ static void write_stat(uint32_t sb, uint32_t mode, uint64_t size)
     vm_write64(sb + 0x2C, 0x200);        /* blksize */
 }
 
+static FS_NOINLINE void fs_stat_diag_(const FsEnvCfg* env, const char* gpath, const struct stat* st)
+{
+    if (!(env->diag & FS_DIAG_LOG)) return;
+    if (!st) {
+        fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
+        return;
+    }
+    fprintf(stderr, "[fs] stat '%s' -> OK (size=%lld)\n", gpath, (long long)st->st_size);
+    if (strstr(gpath, ".toc"))
+        fprintf(stderr, "[FSDBG] cellFsStat('%s') -> size=0x%llX\n", gpath, (unsigned long long)st->st_size);
+}
+
 static void cellFsStat(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
-    host_path(hpath, sizeof hpath, gpath);
-    const FsEnvCfg* env = fs_env();
+    host_path_base(hpath, sizeof hpath, gpath);
     struct stat st;
-    if (stat(hpath, &st) != 0) {
-        if (env->fs_log) fprintf(stderr, "[fs] stat '%s' -> ENOENT\n", gpath);
+    int rc = stat(hpath, &st);
+    if (rc != 0 && fs_path_needs_fallback(hpath)) {
+        ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
+        rc = stat(hpath, &st);
+    }
+    const FsEnvCfg* env = fs_env();
+    if (FS_UNLIKELY(env->diag != 0))
+        fs_stat_diag_(env, gpath, rc == 0 ? &st : nullptr);
+    if (rc != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return;
     }
-    if (env->fs_log) fprintf(stderr, "[fs] stat '%s' -> OK (size=%lld)\n", gpath, (long long)st.st_size);
     uint32_t mode = (st.st_mode & S_IFDIR) ? (CELL_FS_S_IFDIR | 0x1FF)
                                            : (CELL_FS_S_IFREG | 0x1B6);
     if (sb) write_stat(sb, mode, (uint64_t)st.st_size);
-    if (env->fs_log && strstr(gpath,".toc")) fprintf(stderr,"[FSDBG] cellFsStat('%s') -> size=0x%llX\n",gpath,(unsigned long long)st.st_size);
     ctx->gpr[3] = CELL_OK;
+}
+
+static FS_NOINLINE void fs_fstat_diag_(const FsEnvCfg* env, int fd, uint64_t* szp)
+{
+    const uint32_t diag = env->diag;
+    if (diag & FS_DIAG_CALLER) {
+        char w[64] = "?";
+        ppu_guest_caller(w, sizeof w);
+        fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w);
+    }
+    /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. */
+    if ((diag & FS_DIAG_FSTAT_CAP) && env->fstat_cap > 0 && *szp > (uint64_t)env->fstat_cap) {
+        if (!env->fstat_cap_path || !*env->fstat_cap_path ||
+            (g_fd_path[fd][0] && strstr(g_fd_path[fd], env->fstat_cap_path))) {
+            fprintf(stderr, "[fs] fstat fd=%d size %llu -> capped %ld (FS_FSTAT_CAP)\n",
+                    fd, (unsigned long long)*szp, env->fstat_cap);
+            *szp = (uint64_t)env->fstat_cap;
+        }
+    }
+    if (diag & FS_DIAG_LOG) {
+        static int _n=0;
+        if((_n < 12 && _n++ < 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%llX\n",fd,(unsigned long long)*szp);
+    }
 }
 
 static void cellFsFstat(ppu_context* ctx)
@@ -785,10 +1068,9 @@ static void cellFsFstat(ppu_context* ctx)
     uint32_t sb = (uint32_t)ctx->gpr[4];
     if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     const FsEnvCfg* env = fs_env();
-    if (env->fs_caller) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
-        fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
+    const uint8_t fflags = g_fd_flags[fd];
     uint64_t sz = 0;
-    if (g_fd_rdonly[fd]) {
+    if (fflags & FD_FLAG_RDONLY) {
         /* Read-only fd: single fstat avoids 3 seek/tell syscalls and preserves stdio read buffer. */
 #ifdef _WIN32
         struct _stat64 st;
@@ -804,17 +1086,9 @@ static void cellFsFstat(ppu_context* ctx)
         fseek(g_files[fd], cur, SEEK_SET);
         sz = (end > 0) ? (uint64_t)end : 0;
     }
-    /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. */
-    if (env->fstat_cap > 0 && sz > (uint64_t)env->fstat_cap) {
-        if (!env->fstat_cap_path || !*env->fstat_cap_path ||
-            (g_fd_path[fd][0] && strstr(g_fd_path[fd], env->fstat_cap_path))) {
-            fprintf(stderr, "[fs] fstat fd=%d size %llu -> capped %ld (FS_FSTAT_CAP)\n",
-                    fd, (unsigned long long)sz, env->fstat_cap);
-            sz = (uint64_t)env->fstat_cap;
-        }
-    }
+    if (FS_UNLIKELY(env->diag != 0))
+        fs_fstat_diag_(env, fd, &sz);
     if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, sz);
-    if (env->fs_log) { static int _n=0; if((_n < 12 && _n++ < 12)) fprintf(stderr,"[FSDBG] cellFsFstat(fd=%d) -> size=0x%llX\n",fd,(unsigned long long)sz); }
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -823,9 +1097,15 @@ static void cellFsOpendir(ppu_context* ctx)
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[4];
-    host_path(hpath, sizeof hpath, gpath);
+    const FsEnvCfg* env = fs_env();
+    host_path_base(hpath, sizeof hpath, gpath);
     DIR* d = opendir(hpath);
-    if (fs_env()->fs_log) fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, d ? "OK" : "ENOENT");
+    if (!d && fs_path_needs_fallback(hpath)) {
+        ps3_vfs_ps3game_fallback(hpath, sizeof hpath);
+        d = opendir(hpath);
+    }
+    if (FS_UNLIKELY(env->diag & FS_DIAG_LOG))
+        fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, d ? "OK" : "ENOENT");
     if (!d) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
     int fd = fd_alloc_dir(d);
     if (fd < 0) { closedir(d); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
@@ -908,9 +1188,11 @@ static void cellFsMkdir(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    const FsEnvCfg* env = fs_env();
     host_path(hpath, sizeof hpath, gpath);
     int r = host_mkdir_p(hpath);
-    if (fs_env()->fs_log) fprintf(stderr, "[fs] mkdir '%s' -> '%s' (%s)\n", gpath, hpath, r == 0 ? "OK" : "FAIL");
+    if (FS_UNLIKELY(env->diag & FS_DIAG_LOG))
+        fprintf(stderr, "[fs] mkdir '%s' -> '%s' (%s)\n", gpath, hpath, r == 0 ? "OK" : "FAIL");
     ctx->gpr[3] = CELL_OK;   /* existing dir is benign for boot */
 }
 static void cellFsRmdir(ppu_context* ctx)  { ctx->gpr[3] = CELL_OK; }
@@ -949,14 +1231,14 @@ static void cellFsAllocateFileAreaWithoutZeroFill(ppu_context* ctx) { ctx->gpr[3
 
 static uint32_t guest_be32(uint32_t a)
 {
-    if (ppu_vm_size && (uint64_t)a + 4 > ppu_vm_size) return 0;
+    if (FS_UNLIKELY(ppu_vm_size != 0 && (uint64_t)a + 4 > ppu_vm_size)) return 0;
     uint32_t v;
     memcpy(&v, vm_base + a, 4);
     return ps3_bswap32(v);
 }
 static uint64_t guest_be64(uint32_t a)
 {
-    if (ppu_vm_size && (uint64_t)a + 8 > ppu_vm_size) return 0;
+    if (FS_UNLIKELY(ppu_vm_size != 0 && (uint64_t)a + 8 > ppu_vm_size)) return 0;
     uint64_t v;
     memcpy(&v, vm_base + a, 8);
     return ps3_bswap64(v);
@@ -974,6 +1256,7 @@ static void cellFsAioRead(ppu_context* ctx)
     uint32_t aio    = (uint32_t)ctx->gpr[3];
     uint32_t id_ptr = (uint32_t)ctx->gpr[4];
     uint32_t cb_opd = (uint32_t)ctx->gpr[5];
+    const FsEnvCfg* env = fs_env();
 
     int      fd     = (int)guest_be32(aio + 0x00);
     uint64_t offset = guest_be64(aio + 0x08);
@@ -987,18 +1270,31 @@ static void cellFsAioRead(ppu_context* ctx)
     size_t n = 0;
     int32_t err = CELL_FS_ENOENT;
     if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
-        if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
+        if (FS_UNLIKELY(ppu_vm_size != 0)) {
+            uint64_t avail = ((uint64_t)buf < ppu_vm_size) ? (uint64_t)(ppu_vm_size - buf) : 0;
+            if (size > avail) size = avail;
+        }
         fs_prefault(buf, size);
         /* AIO reads are absolute -- they do not disturb the fd's own file
          * position, and the guest interleaves them freely across threads. */
+        const uint8_t fflags = g_fd_flags[fd];
         const unsigned long long _hz0 = hz_tsc();   /* v225A */
-        if (HOST_FSEEK64(g_files[fd], offset) == 0)
+        int seek_ok = (HOST_FSEEK64(g_files[fd], offset) == 0);
+        if (seek_ok)
             n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
+        if (fflags & FD_FLAG_RDONLY) {
+            if (seek_ok) {
+                g_fd_pos[fd] = (int64_t)offset + (int64_t)n;
+                g_fd_flags[fd] = (uint8_t)(fflags | FD_FLAG_POSVALID);
+            } else {
+                g_fd_flags[fd] = (uint8_t)(fflags & ~FD_FLAG_POSVALID);
+            }
+        }
         { const long long _hzd = (long long)(hz_tsc() - _hz0); hz_add(HZ_FS_TSC, _hzd); hz_add(HZ_FS_N, 1); hz_add(HZ_FS_BYTES, (long long)n);
           if (ps3_hz_is_main()) { hz_add(HZ_FS_MAIN_TSC, _hzd); hz_add(HZ_FS_MAIN_N, 1); } }
         err = CELL_OK;
     }
-    if (fs_env()->fs_log)
+    if (FS_UNLIKELY(env->diag & FS_DIAG_LOG))
         fprintf(stderr, "[fs] aio read id=%d fd=%d off=%llu size=%llu -> %zu\n",
                 id, fd, (unsigned long long)offset, (unsigned long long)size, n);
 

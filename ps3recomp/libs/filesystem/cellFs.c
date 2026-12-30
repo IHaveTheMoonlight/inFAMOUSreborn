@@ -33,6 +33,9 @@
 #  include <windows.h>
 #  include <io.h>
 #  include <direct.h>
+#  ifdef _MSC_VER
+#    include <intrin.h>
+#  endif
 #  define HOST_MKDIR(p)   _mkdir(p)
 #  define HOST_STAT       _stat64
 #  define HOST_STAT_T     struct __stat64
@@ -47,6 +50,70 @@
 #  define HOST_STAT_T     struct stat
 #  define HOST_FSTAT      fstat
 #endif
+
+#if defined(_MSC_VER)
+#  define CFS_THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#  define CFS_THREAD_LOCAL _Thread_local
+#else
+#  define CFS_THREAD_LOCAL
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define CFS_LIKELY(x)   __builtin_expect(!!(x), 1)
+#  define CFS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#  define CFS_NOINLINE    __attribute__((noinline))
+#  define CFS_LOAD_RLX32(p)   __atomic_load_n((p), __ATOMIC_RELAXED)
+#  define CFS_STORE_RLX32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#  define CFS_LOAD_ACQ32(p)   __atomic_load_n((p), __ATOMIC_ACQUIRE)
+#  define CFS_STORE_REL32(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#elif defined(_MSC_VER)
+#  define CFS_LIKELY(x)   (x)
+#  define CFS_UNLIKELY(x) (x)
+#  define CFS_NOINLINE    __declspec(noinline)
+static inline int  cfs_load_rlx32(const int* p) { return *(const volatile int*)p; }
+static inline void cfs_store_rlx32(int* p, int v) { *(volatile int*)p = v; }
+static inline u32  cfs_load_acq32(const u32* p) { u32 v = *(const volatile u32*)p; _ReadBarrier(); return v; }
+static inline void cfs_store_rel32(u32* p, u32 v) { _WriteBarrier(); *(volatile u32*)p = v; }
+#  define CFS_LOAD_RLX32(p)   cfs_load_rlx32((const int*)(p))
+#  define CFS_STORE_RLX32(p, v) cfs_store_rlx32((int*)(p), (int)(v))
+#  define CFS_LOAD_ACQ32(p)   cfs_load_acq32((const u32*)(p))
+#  define CFS_STORE_REL32(p, v) cfs_store_rel32((u32*)(p), (u32)(v))
+#else
+#  define CFS_LIKELY(x)   (x)
+#  define CFS_UNLIKELY(x) (x)
+#  define CFS_NOINLINE
+#  define CFS_LOAD_RLX32(p)   (*(const volatile int*)(p))
+#  define CFS_STORE_RLX32(p, v) (*(volatile int*)(p) = (int)(v))
+#  define CFS_LOAD_ACQ32(p)   (*(const volatile u32*)(p))
+#  define CFS_STORE_REL32(p, v) (*(volatile u32*)(p) = (u32)(v))
+#endif
+
+/* All cellFs per-call tracing (and the open backtrace) collapses into one
+ * cached bitmask so hot paths only pay a single load-and-test. Set
+ * PS3_FSLOG, CELLFS_LOG or PS3_FSLOG_BT to re-enable the chatty traces. */
+enum {
+    CFS_DIAG_LOG = 1u << 0,
+    CFS_DIAG_BT  = 1u << 1,
+};
+static int s_cellfs_diag_cache = -1;
+
+static inline u32 cellfs_diag(void)
+{
+    int v = CFS_LOAD_RLX32(&s_cellfs_diag_cache);
+    if (CFS_UNLIKELY(v < 0)) {
+        u32 m = 0;
+        if (getenv("PS3_FSLOG") != NULL || getenv("CELLFS_LOG") != NULL)
+            m |= CFS_DIAG_LOG;
+        {
+            const char* e = getenv("PS3_FSLOG_BT");
+            if (e && *e && *e != '0') m |= CFS_DIAG_BT | CFS_DIAG_LOG;
+        }
+        v = (int)m;
+        CFS_STORE_RLX32(&s_cellfs_diag_cache, v);
+    }
+    return (u32)v;
+}
 
 /* ---------------------------------------------------------------------------
  * Lightweight cache/mapping lock (never held across host I/O syscalls)
@@ -129,6 +196,17 @@ static u32              s_cfg_gen  = 1;   /* bumped on root/mapping changes */
 static u32              s_stat_gen = 1;   /* bumped on mutating cellFs calls */
 static FsPathCacheEntry s_path_cache[FS_PATH_CACHE_SIZE];
 static FsStatCacheEntry s_stat_cache[FS_STAT_CACHE_SIZE];
+/* Lock-free fast copies of the generations for the thread-local hot caches. */
+static u32              s_cfg_gen_pub  = 1;
+static u32              s_stat_gen_pub = 1;
+static CFS_THREAD_LOCAL FsPathCacheEntry s_tls_path_cache;
+static CFS_THREAD_LOCAL FsStatCacheEntry s_tls_stat_cache;
+
+static inline void fs_publish_gens_locked(void)
+{
+    CFS_STORE_REL32(&s_cfg_gen_pub, s_cfg_gen);
+    CFS_STORE_REL32(&s_stat_gen_pub, s_stat_gen);
+}
 
 /* Fast portable length-known 8-byte word hash (avoids byte-by-byte FNV multiply chain). */
 static inline u64 fs_hash_path(const char* s, size_t* out_len)
@@ -182,6 +260,7 @@ static inline void fs_bump_stat_gen(void)
 {
     fs_lock();
     s_stat_gen++;
+    fs_publish_gens_locked();
     fs_unlock();
 }
 
@@ -201,6 +280,7 @@ static void add_path_mapping_locked(const char* ps3_prefix, const char* host_pat
             s_path_mappings[i].is_readonly = is_ro;
             s_cfg_gen++;
             s_stat_gen++;
+            fs_publish_gens_locked();
             return;
         }
     }
@@ -218,6 +298,7 @@ static void add_path_mapping_locked(const char* ps3_prefix, const char* host_pat
             s_path_mappings[i].is_readonly = is_ro;
             s_cfg_gen++;
             s_stat_gen++;
+            fs_publish_gens_locked();
             return;
         }
     }
@@ -245,6 +326,7 @@ void cellfs_set_root_path(const char* root)
     s_root_len = strlen(s_root_path);
     s_cfg_gen++;
     s_stat_gen++;
+    fs_publish_gens_locked();
     fs_unlock();
 }
 
@@ -274,16 +356,11 @@ void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path)
  *     cellFs call.
  *   - Writable mounts with fallback: base normalized join is cached, while the
  *     existence probe runs fresh so newly created/patched files are never stale. */
-static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_size,
-                             int* out_is_ro, int* out_needs_fb, int skip_fallback)
+static CFS_NOINLINE int translate_path_slow(const char* ps3_path, char* host_buf, size_t buf_size,
+                                             u64 h, size_t plen, int* out_is_ro, int* out_needs_fb,
+                                             int skip_fallback)
 {
-    if (!ps3_path || !host_buf || buf_size == 0)
-        return -1;
-
-    size_t plen = 0;
-    const u64 h = fs_hash_path(ps3_path, &plen);
     const int cacheable = (plen < CELL_FS_MAX_FS_PATH_LENGTH);
-
     char root_snap[CELL_FS_MAX_FS_PATH_LENGTH];
     char mapped_host[CELL_FS_MAX_FS_PATH_LENGTH];
     size_t best_len = 0;
@@ -302,9 +379,23 @@ static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_si
             e->ps3_len == (u16)plen && memcmp(e->ps3_path, ps3_path, plen + 1) == 0) {
             if (!e->fb_resolved || e->fb_gen == stat_gen) {
                 if ((size_t)e->host_len + 1 <= buf_size) {
-                    memcpy(host_buf, e->host_path, (size_t)e->host_len + 1);
+                    const u16 hlen = e->host_len;
+                    memcpy(host_buf, e->host_path, (size_t)hlen + 1);
                     is_ro = e->is_readonly;
                     const int needs_fb = e->needs_fallback;
+                    /* Seed the thread-local hot cache from the shared entry. */
+                    FsPathCacheEntry* t = &s_tls_path_cache;
+                    t->hash           = h;
+                    t->cfg_gen        = cfg_gen;
+                    t->fb_gen         = stat_gen;
+                    t->ps3_len        = (u16)plen;
+                    t->host_len       = hlen;
+                    t->valid          = 1;
+                    t->needs_fallback = (u8)needs_fb;
+                    t->fb_resolved    = e->fb_resolved;
+                    t->is_readonly    = (u8)is_ro;
+                    memcpy(t->ps3_path, ps3_path, plen + 1);
+                    memcpy(t->host_path, host_buf, (size_t)hlen + 1);
                     fs_unlock();
                     if (needs_fb && !skip_fallback) {
                         extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
@@ -410,6 +501,7 @@ static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_si
         }
     }
     if (cacheable && hlen < CELL_FS_MAX_FS_PATH_LENGTH && (!needs_fb || fb_resolved || !is_ro)) {
+        const u8 needs_store = (u8)(fb_resolved ? 0 : needs_fb);
         fs_lock();
         if (s_cfg_gen == cfg_gen) {
             FsPathCacheEntry* e = &s_path_cache[h & (FS_PATH_CACHE_SIZE - 1)];
@@ -419,18 +511,62 @@ static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_si
             e->ps3_len        = (u16)plen;
             e->host_len       = (u16)hlen;
             e->valid          = 1;
-            e->needs_fallback = fb_resolved ? 0 : (u8)needs_fb;
+            e->needs_fallback = needs_store;
             e->fb_resolved    = (u8)fb_resolved;
             e->is_readonly    = (u8)is_ro;
             memcpy(e->ps3_path, ps3_path, plen + 1);
             memcpy(e->host_path, host_buf, hlen + 1);
         }
         fs_unlock();
+        FsPathCacheEntry* t = &s_tls_path_cache;
+        t->hash           = h;
+        t->cfg_gen        = cfg_gen;
+        t->fb_gen         = stat_gen;
+        t->ps3_len        = (u16)plen;
+        t->host_len       = (u16)hlen;
+        t->valid          = 1;
+        t->needs_fallback = needs_store;
+        t->fb_resolved    = (u8)fb_resolved;
+        t->is_readonly    = (u8)is_ro;
+        memcpy(t->ps3_path, ps3_path, plen + 1);
+        memcpy(t->host_path, host_buf, hlen + 1);
     }
 
     if (out_is_ro) *out_is_ro = is_ro;
     if (out_needs_fb) *out_needs_fb = fb_resolved ? 0 : needs_fb;
     return 0;
+}
+
+static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_size,
+                             int* out_is_ro, int* out_needs_fb, int skip_fallback)
+{
+    if (!ps3_path || !host_buf || buf_size == 0)
+        return -1;
+
+    size_t plen = 0;
+    const u64 h = fs_hash_path(ps3_path, &plen);
+    if (plen < CELL_FS_MAX_FS_PATH_LENGTH) {
+        const u32 cfg_now = CFS_LOAD_ACQ32(&s_cfg_gen_pub);
+        const u32 stat_now = CFS_LOAD_ACQ32(&s_stat_gen_pub);
+        FsPathCacheEntry* t = &s_tls_path_cache;
+        if (t->valid && t->cfg_gen == cfg_now && t->fb_gen == stat_now &&
+            t->hash == h && t->ps3_len == (u16)plen &&
+            memcmp(t->ps3_path, ps3_path, plen + 1) == 0 &&
+            (size_t)t->host_len + 1 <= buf_size) {
+            memcpy(host_buf, t->host_path, (size_t)t->host_len + 1);
+            const int needs_fb = t->needs_fallback;
+            const int is_ro = t->is_readonly;
+            if (needs_fb && !skip_fallback) {
+                extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+                ps3_vfs_ps3game_fallback(host_buf, buf_size);
+            }
+            if (out_is_ro) *out_is_ro = is_ro;
+            if (out_needs_fb) *out_needs_fb = needs_fb;
+            return 0;
+        }
+    }
+    return translate_path_slow(ps3_path, host_buf, buf_size, h, plen,
+                               out_is_ro, out_needs_fb, skip_fallback);
 }
 
 static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
@@ -492,8 +628,7 @@ static void cellfs_stat_to_be(CellFsStat* sb)
 
 static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
 {
-    memset(sb, 0, sizeof(CellFsStat));
-
+    /* Every CellFsStat field is assigned below; the packed struct has no padding. */
 #ifdef _WIN32
     if (hst->st_mode & _S_IFDIR)
         sb->st_mode = CELL_FS_S_IFDIR;
@@ -555,11 +690,12 @@ static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
 #define MAX_OPEN_DIRS  64
 
 typedef struct {
-    int    in_use;
-    int    is_readonly;
-    char   path[CELL_FS_MAX_FS_PATH_LENGTH];
     FILE*  host_fp;
-    s32    flags;
+    s64    pos;          /* logical stream offset, tracked for read-only fds */
+    u8     in_use;
+    u8     is_readonly;  /* mount is read-only (stat-cache invalidation) */
+    u8     fd_readonly;  /* opened with CELL_FS_O_RDONLY */
+    u8     pos_valid;    /* pos is trustworthy for seek elision */
 } FsFileSlot;
 
 typedef struct {
@@ -577,12 +713,16 @@ typedef struct {
 
 static FsFileSlot s_files[MAX_OPEN_FILES];
 static FsDirSlot  s_dirs[MAX_OPEN_DIRS];
+static int        s_fd_alloc_hint = 3;
 
 static CellFsFd alloc_fd(void)
 {
-    for (int i = 3; i < MAX_OPEN_FILES; i++) {  /* skip 0,1,2 = stdin/out/err */
+    /* Skip 0,1,2 = stdin/out/err; start at the last-freed slot. */
+    for (int k = 0; k < MAX_OPEN_FILES - 3; k++) {
+        int i = 3 + ((s_fd_alloc_hint - 3 + k) % (MAX_OPEN_FILES - 3));
         if (!s_files[i].in_use) {
             s_files[i].in_use = 1;
+            s_fd_alloc_hint = (i + 1 < MAX_OPEN_FILES) ? i + 1 : 3;
             return i;
         }
     }
@@ -666,12 +806,34 @@ static void ensure_parent_dirs(const char* path)
  * File operations
  * -----------------------------------------------------------------------*/
 
+#ifdef _MSC_VER
+static inline int cfs_fseek64(FILE* f, s64 off, int wh) { return _fseeki64(f, off, wh); }
+static inline s64 cfs_ftell64(FILE* f) { return _ftelli64(f); }
+#else
+static inline int cfs_fseek64(FILE* f, s64 off, int wh) { return fseeko(f, (off_t)off, wh); }
+static inline s64 cfs_ftell64(FILE* f) { return (s64)ftello(f); }
+#endif
+
 /* NID: 0x718BF5F8 */
 s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 size)
 {
+    (void)arg; (void)size;
     const char* gp = gpath(path);
-    printf("[cellFs] Open(path='%s', flags=0x%X)\n", gp ? gp : "<null>", flags);
-    { extern char* getenv(const char*); static int _bt=-1; if(_bt<0){ const char* e=getenv("PS3_FSLOG_BT"); _bt=(e&&*e&&*e!='0')?1:0; } if(_bt){ extern unsigned int ppu_prof_resolve_host(void*); void* fr[24]; unsigned short n=RtlCaptureStackBackTrace(0,24,fr,0); char ln[600]; int p=snprintf(ln,sizeof ln,"[FSBT]"); unsigned int prev=0; for(unsigned short i=0;i<n;i++){ unsigned int g=ppu_prof_resolve_host(fr[i]); if(g&&g!=prev){ prev=g; p+=snprintf(ln+p,sizeof(ln)-p," %08X",g); } } fprintf(stderr,"%s%c",ln,10); } }
+    const u32 diag = cellfs_diag();
+    if (CFS_UNLIKELY(diag != 0)) {
+        if (diag & CFS_DIAG_LOG)
+            printf("[cellFs] Open(path='%s', flags=0x%X)\n", gp ? gp : "<null>", flags);
+        if (diag & CFS_DIAG_BT) {
+            extern unsigned int ppu_prof_resolve_host(void*);
+            void* fr[24]; unsigned short n = RtlCaptureStackBackTrace(0,24,fr,0);
+            char ln[600]; int p = snprintf(ln,sizeof ln,"[FSBT]"); unsigned int prev = 0;
+            for(unsigned short i=0;i<n;i++){
+                unsigned int g = ppu_prof_resolve_host(fr[i]);
+                if(g && g != prev){ prev = g; p += snprintf(ln+p,sizeof(ln)-p," %08X",g); }
+            }
+            fprintf(stderr,"%s%c",ln,10);
+        }
+    }
 
     if (!path || !fd || !gp)
         return CELL_EFAULT;
@@ -681,7 +843,8 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     if (translate_path_ex(gp, host_path, sizeof(host_path), &is_ro, NULL, 0) != 0) {
         /* gpath(), not the raw parameter: `path` is a GUEST address, and
          * printing it as a host string faults. */
-        printf("[cellFs] Open: no path mapping for '%s'\n", gp);
+        if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+            printf("[cellFs] Open: no path mapping for '%s'\n", gp);
         return (s32)CELL_ENOENT;
     }
 
@@ -702,9 +865,11 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
     }
 
     if (!fp) {
-        printf("[cellFs] Open: fopen('%s', '%s') failed: %s\n", host_path, mode, strerror(errno));
-        if (errno == ENOENT) return (s32)CELL_ENOENT;
-        if (errno == EACCES) return (s32)CELL_EPERM;
+        int err = errno;
+        if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+            printf("[cellFs] Open: fopen('%s', '%s') failed: %s\n", host_path, mode, strerror(err));
+        if (err == ENOENT) return (s32)CELL_ENOENT;
+        if (err == EACCES) return (s32)CELL_EPERM;
         return (s32)CELL_ENOENT;
     }
 
@@ -717,32 +882,38 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
         return CELL_FS_ERROR_EMFILE;
     }
 
-    /* gpath(path), not path: a GUEST address handed to strncpy is read as a
-     * host string and faults. */
-    strncpy(s_files[slot].path, gp, CELL_FS_MAX_FS_PATH_LENGTH - 1);
-    s_files[slot].path[CELL_FS_MAX_FS_PATH_LENGTH - 1] = '\0';
-    s_files[slot].flags       = flags;
-    s_files[slot].is_readonly = is_ro;
-    s_files[slot].host_fp     = fp;
+    FsFileSlot* sf = &s_files[slot];
+    const int fd_ro = (flags & CELL_FS_O_ACCMODE) == CELL_FS_O_RDONLY;
+    sf->host_fp     = fp;
+    sf->pos         = 0;
+    sf->pos_valid   = (u8)fd_ro;
+    sf->fd_readonly = (u8)fd_ro;
+    sf->is_readonly = (u8)(is_ro ? 1 : 0);
 
     *(CellFsFd*)gptr(fd) = (CellFsFd)ps3_bswap32((u32)slot);   /* guest reads the fd big-endian */
-    printf("[cellFs] Open: fd=%d -> '%s'\n", slot, host_path);
+    if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+        printf("[cellFs] Open: fd=%d -> '%s'\n", slot, host_path);
     return CELL_OK;
 }
 
 /* NID: 0x4D5FF8E2 */
 s32 cellFsClose(CellFsFd fd)
 {
-    printf("[cellFs] Close(fd=%d)\n", fd);
+    if (CFS_UNLIKELY(cellfs_diag() != 0))
+        printf("[cellFs] Close(fd=%d)\n", fd);
 
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
         return CELL_FS_ERROR_EBADF;
 
-    if (s_files[fd].host_fp) {
-        fclose(s_files[fd].host_fp);
-        s_files[fd].host_fp = NULL;
+    FsFileSlot* sf = &s_files[fd];
+    if (sf->host_fp) {
+        fclose(sf->host_fp);
+        sf->host_fp = NULL;
     }
-    s_files[fd].in_use = 0;
+    sf->in_use = 0;
+    sf->pos_valid = 0;
+    sf->fd_readonly = 0;
+    if (fd < s_fd_alloc_hint) s_fd_alloc_hint = fd;
 
     return CELL_OK;
 }
@@ -756,24 +927,28 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
     if (!buf)
         return CELL_EFAULT;
 
+    FsFileSlot* sf = &s_files[fd];
     u64 bytes_read = 0;
 
-    if (s_files[fd].host_fp) {
+    if (sf->host_fp) {
         /* gptr(buf): the DATA buffer is a guest address like every other
          * pointer parameter. The nread out-param below was already translated,
          * which made this look handled -- but the file contents were being read
          * to a raw guest address interpreted as a host one, so nothing the
          * title loaded ever landed in guest memory. */
-        bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
+        bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, sf->host_fp);
         if (bytes_read > 0) {
             extern void rsx_watch_on_write(uint32_t, uint32_t);
             rsx_watch_on_write((uint32_t)(uintptr_t)buf, (uint32_t)bytes_read);
         }
+        if (sf->fd_readonly)
+            sf->pos += (s64)bytes_read;
     }
 
-    { static int _n = 0;
-      if ((_n < 32 && _n++ < 32))
-          { printf("[cellFs] Read(fd=%d, buf=0x%08X, %llu bytes) -> %llu", fd,
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG)) {
+        static int _n = 0;
+        if ((_n < 32 && _n++ < 32)) {
+            printf("[cellFs] Read(fd=%d, buf=0x%08X, %llu bytes) -> %llu", fd,
                    (uint32_t)(uintptr_t)buf,
                    (unsigned long long)nbytes, (unsigned long long)bytes_read);
             /* First bytes as they landed in GUEST memory. Confirms the data
@@ -785,7 +960,9 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
                 for (int k = 0; k < 16 && (u64)k < bytes_read; k++)
                     printf(" %02X", g[k]);
             }
-            printf("\n"); } }
+            printf("\n");
+        }
+    }
 
     if (nread)
         *(u64*)gptr(nread) = ps3_bswap64(bytes_read);
@@ -802,12 +979,15 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
     if (!buf)
         return CELL_EFAULT;
 
+    FsFileSlot* sf = &s_files[fd];
     u64 bytes_written = 0;
 
-    if (s_files[fd].host_fp) {
-        bytes_written = (u64)fwrite(gptr((void*)buf), 1, (size_t)nbytes, s_files[fd].host_fp);
-        fflush(s_files[fd].host_fp);
-        if (s_files[fd].is_readonly)
+    if (sf->host_fp) {
+        bytes_written = (u64)fwrite(gptr((void*)buf), 1, (size_t)nbytes, sf->host_fp);
+        fflush(sf->host_fp);
+        if (sf->fd_readonly)
+            sf->pos += (s64)bytes_written;
+        if (sf->is_readonly)
             fs_bump_stat_gen();
     }
 
@@ -823,18 +1003,49 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
         return CELL_FS_ERROR_EBADF;
 
-    if (s_files[fd].host_fp) {
+    FsFileSlot* sf = &s_files[fd];
+    if (sf->host_fp) {
+        s64 cur = 0;
+        if (sf->fd_readonly) {
+            int have_abs = 0;
+            s64 abs_off = 0;
+            if (whence == CELL_FS_SEEK_SET) {
+                abs_off = offset;
+                have_abs = 1;
+            } else if (whence == CELL_FS_SEEK_CUR && sf->pos_valid) {
+                abs_off = sf->pos + offset;
+                have_abs = 1;
+            }
+            if (have_abs) {
+                if (sf->pos_valid && abs_off == sf->pos) {
+                    cur = abs_off;
+                    if (pos) *(u64*)gptr(pos) = ps3_bswap64((u64)cur);
+                    return CELL_OK;
+                }
+                if (cfs_fseek64(sf->host_fp, abs_off, SEEK_SET) == 0) {
+                    sf->pos = abs_off;
+                    sf->pos_valid = 1;
+                    cur = abs_off;
+                } else {
+                    cur = cfs_ftell64(sf->host_fp);
+                    sf->pos_valid = 0;
+                }
+                if (pos) *(u64*)gptr(pos) = ps3_bswap64((u64)cur);
+                return CELL_OK;
+            }
+        }
         int host_whence = SEEK_SET;
         if (whence == CELL_FS_SEEK_CUR) host_whence = SEEK_CUR;
         if (whence == CELL_FS_SEEK_END) host_whence = SEEK_END;
-
-#ifdef _MSC_VER
-        _fseeki64(s_files[fd].host_fp, offset, host_whence);
-        s64 cur = _ftelli64(s_files[fd].host_fp);
-#else
-        fseeko(s_files[fd].host_fp, (off_t)offset, host_whence);
-        s64 cur = (s64)ftello(s_files[fd].host_fp);
-#endif
+        int rc = cfs_fseek64(sf->host_fp, offset, host_whence);
+        if (sf->fd_readonly) {
+            cur = cfs_ftell64(sf->host_fp);
+            if (cur >= 0) { sf->pos = cur; sf->pos_valid = 1; }
+            else sf->pos_valid = 0;
+        } else if (pos) {
+            if (rc == 0 && whence == CELL_FS_SEEK_SET) cur = offset;
+            else cur = cfs_ftell64(sf->host_fp);
+        }
         if (pos)
             *(u64*)gptr(pos) = ps3_bswap64((u64)cur);
     } else {
@@ -848,7 +1059,8 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
 /* NID: 0xEF3BBD5A */
 s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
 {
-    printf("[cellFs] Fstat(fd=%d)\n", fd);
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] Fstat(fd=%d)\n", fd);
 
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
         return CELL_FS_ERROR_EBADF;
@@ -859,16 +1071,17 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
     CellFsStat* sbh = (CellFsStat*)gptr(sb);
     if (!sbh) return CELL_EFAULT;
 
-    if (s_files[fd].host_fp) {
+    FsFileSlot* sf = &s_files[fd];
+    if (sf->host_fp) {
 #ifdef _WIN32
-        int file_no = _fileno(s_files[fd].host_fp);
+        int file_no = _fileno(sf->host_fp);
         HOST_STAT_T hst;
         if (HOST_FSTAT(file_no, &hst) == 0) {
             fill_cellfs_stat(sbh, &hst);
             return CELL_OK;
         }
 #else
-        int file_no = fileno(s_files[fd].host_fp);
+        int file_no = fileno(sf->host_fp);
         HOST_STAT_T hst;
         if (HOST_FSTAT(file_no, &hst) == 0) {
             fill_cellfs_stat(sbh, &hst);
@@ -889,7 +1102,8 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
 s32 cellFsStat(const char* path, CellFsStat* sb)
 {
     const char* gp = gpath(path);
-    printf("[cellFs] Stat(path='%s')\n", gp ? gp : "<null>");
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] Stat(path='%s')\n", gp ? gp : "<null>");
 
     if (!path || !sb || !gp)
         return CELL_EFAULT;
@@ -903,6 +1117,15 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
     u32 cfg_gen = 0, stat_gen = 0;
 
     if (cacheable) {
+        const u32 cfg_now = CFS_LOAD_ACQ32(&s_cfg_gen_pub);
+        const u32 stat_now = CFS_LOAD_ACQ32(&s_stat_gen_pub);
+        FsStatCacheEntry* ts = &s_tls_stat_cache;
+        if (ts->valid && ts->cfg_gen == cfg_now && ts->stat_gen == stat_now &&
+            ts->hash == h && ts->ps3_len == (u16)plen &&
+            memcmp(ts->ps3_path, gp, plen + 1) == 0) {
+            memcpy(dst, &ts->stat, sizeof(CellFsStat));
+            return CELL_OK;
+        }
         fs_lock();
         init_default_mappings_locked();
         cfg_gen  = s_cfg_gen;
@@ -912,6 +1135,13 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
             se->hash == h && se->ps3_len == (u16)plen &&
             memcmp(se->ps3_path, gp, plen + 1) == 0) {
             memcpy(dst, &se->stat, sizeof(CellFsStat));
+            ts->hash     = h;
+            ts->cfg_gen  = cfg_gen;
+            ts->stat_gen = stat_gen;
+            ts->ps3_len  = (u16)plen;
+            ts->valid    = 1;
+            ts->stat     = se->stat;
+            memcpy(ts->ps3_path, gp, plen + 1);
             fs_unlock();
             return CELL_OK;
         }
@@ -930,7 +1160,8 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
             ps3_vfs_ps3game_fallback(host_path, sizeof(host_path));
         }
         if (!needs_fb || HOST_STAT(host_path, &hst) != 0) {
-            printf("[cellFs] Stat: host stat('%s') failed: %s\n", host_path, strerror(errno));
+            if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+                printf("[cellFs] Stat: host stat('%s') failed: %s\n", host_path, strerror(errno));
             return (s32)CELL_ENOENT;
         }
     }
@@ -955,6 +1186,14 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
             memcpy(se->ps3_path, gp, plen + 1);
         }
         fs_unlock();
+        FsStatCacheEntry* ts = &s_tls_stat_cache;
+        ts->hash     = h;
+        ts->cfg_gen  = cfg_gen;
+        ts->stat_gen = stat_gen;
+        ts->ps3_len  = (u16)plen;
+        ts->valid    = 1;
+        ts->stat     = tmp;
+        memcpy(ts->ps3_path, gp, plen + 1);
     }
     return CELL_OK;
 }
@@ -962,14 +1201,16 @@ s32 cellFsStat(const char* path, CellFsStat* sb)
 /* NID: 0x6D3BB15B */
 s32 cellFsTruncate(const char* path, u64 size)
 {
-    printf("[cellFs] Truncate(path='%s', size=%llu)\n", gpath(path) ? gpath(path) : "<null>",
-           (unsigned long long)size);
+    const char* gp = gpath(path);
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] Truncate(path='%s', size=%llu)\n", gp ? gp : "<null>",
+               (unsigned long long)size);
 
     if (!path)
         return CELL_EFAULT;
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
         return (s32)CELL_ENOENT;
 
 #ifdef _WIN32
@@ -995,21 +1236,23 @@ s32 cellFsTruncate(const char* path, u64 size)
 /* NID: 0x82D3AB53 */
 s32 cellFsFtruncate(CellFsFd fd, u64 size)
 {
-    printf("[cellFs] Ftruncate(fd=%d, size=%llu)\n", fd, (unsigned long long)size);
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] Ftruncate(fd=%d, size=%llu)\n", fd, (unsigned long long)size);
 
     if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
         return CELL_FS_ERROR_EBADF;
 
-    if (s_files[fd].host_fp) {
-        fflush(s_files[fd].host_fp);
+    FsFileSlot* sf = &s_files[fd];
+    if (sf->host_fp) {
+        fflush(sf->host_fp);
 #ifdef _WIN32
-        int file_no = _fileno(s_files[fd].host_fp);
+        int file_no = _fileno(sf->host_fp);
         _chsize_s(file_no, (long long)size);
 #else
-        int file_no = fileno(s_files[fd].host_fp);
+        int file_no = fileno(sf->host_fp);
         ftruncate(file_no, (off_t)size);
 #endif
-        if (s_files[fd].is_readonly)
+        if (sf->is_readonly)
             fs_bump_stat_gen();
     }
 
@@ -1019,7 +1262,8 @@ s32 cellFsFtruncate(CellFsFd fd, u64 size)
 /* NID: 0xC1C507E7 */
 s32 cellFsGetBlockSize(const char* path, u64* sector_size, u64* block_size)
 {
-    printf("[cellFs] GetBlockSize(path='%s')\n", gpath(path) ? gpath(path) : "<null>");
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] GetBlockSize(path='%s')\n", gpath(path) ? gpath(path) : "<null>");
 
     if (!path)
         return CELL_EFAULT;
@@ -1033,7 +1277,9 @@ s32 cellFsGetBlockSize(const char* path, u64* sector_size, u64* block_size)
 /* NID: 0x2C2C5F71 */
 s32 cellFsGetFreeSize(const char* path, u32* block_size, u64* free_block_count)
 {
-    printf("[cellFs] GetFreeSize(path='%s')\n", gpath(path) ? gpath(path) : "<null>");
+    const char* gp = gpath(path);
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] GetFreeSize(path='%s')\n", gp ? gp : "<null>");
 
     if (!path)
         return CELL_EFAULT;
@@ -1046,7 +1292,7 @@ s32 cellFsGetFreeSize(const char* path, u32* block_size, u64* free_block_count)
 #ifdef _WIN32
     {
         char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-        if (translate_path(gpath(path), host_path, sizeof(host_path)) == 0) {
+        if (translate_path(gp, host_path, sizeof(host_path)) == 0) {
             ULARGE_INTEGER free_bytes;
             if (GetDiskFreeSpaceExA(host_path, &free_bytes, NULL, NULL)) {
                 free_blocks = (u64)(free_bytes.QuadPart / 4096);
@@ -1063,7 +1309,8 @@ s32 cellFsGetFreeSize(const char* path, u32* block_size, u64* free_block_count)
 /* NID: 0x3F61245C */
 s32 cellFsChmod(const char* path, s32 mode)
 {
-    printf("[cellFs] Chmod(path='%s', mode=0%o)\n", gpath(path) ? gpath(path) : "<null>", mode);
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] Chmod(path='%s', mode=0%o)\n", gpath(path) ? gpath(path) : "<null>", mode);
 
     if (!path)
         return CELL_EFAULT;
@@ -1079,13 +1326,16 @@ s32 cellFsChmod(const char* path, s32 mode)
 /* NID: 0x5C74903D */
 s32 cellFsOpendir(const char* path, CellFsDir* fd)
 {
-    printf("[cellFs] Opendir(path='%s')\n", gpath(path) ? gpath(path) : "<null>");
+    const char* gp = gpath(path);
+    const u32 diag = cellfs_diag();
+    if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+        printf("[cellFs] Opendir(path='%s')\n", gp ? gp : "<null>");
 
     if (!path || !fd)
         return CELL_EFAULT;
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
         return (s32)CELL_ENOENT;
 
     CellFsDir slot = alloc_dir();
@@ -1102,7 +1352,8 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
         s_dirs[slot].find_handle = FindFirstFileA(search_path, &s_dirs[slot].find_data);
         if (s_dirs[slot].find_handle == INVALID_HANDLE_VALUE) {
             s_dirs[slot].in_use = 0;
-            printf("[cellFs] Opendir: FindFirstFile('%s') failed\n", search_path);
+            if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+                printf("[cellFs] Opendir: FindFirstFile('%s') failed\n", search_path);
             return (s32)CELL_ENOENT;
         }
         s_dirs[slot].first_read = 1;
@@ -1112,13 +1363,15 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
     s_dirs[slot].host_dir = opendir(host_path);
     if (!s_dirs[slot].host_dir) {
         s_dirs[slot].in_use = 0;
-        printf("[cellFs] Opendir: opendir('%s') failed: %s\n", host_path, strerror(errno));
+        if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+            printf("[cellFs] Opendir: opendir('%s') failed: %s\n", host_path, strerror(errno));
         return (s32)CELL_ENOENT;
     }
 #endif
 
     *(CellFsDir*)gptr(fd) = (CellFsDir)ps3_bswap32((u32)slot);   /* guest reads the dir fd big-endian */
-    printf("[cellFs] Opendir: dir_fd=%d -> '%s'\n", slot, host_path);
+    if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+        printf("[cellFs] Opendir: dir_fd=%d -> '%s'\n", slot, host_path);
     return CELL_OK;
 }
 
@@ -1196,7 +1449,8 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
 /* NID: 0xFF42DCC3 */
 s32 cellFsClosedir(CellFsDir fd)
 {
-    printf("[cellFs] Closedir(fd=%d)\n", fd);
+    if (CFS_UNLIKELY(cellfs_diag() & CFS_DIAG_LOG))
+        printf("[cellFs] Closedir(fd=%d)\n", fd);
 
     if (fd < 0 || fd >= MAX_OPEN_DIRS || !s_dirs[fd].in_use)
         return CELL_FS_ERROR_EBADF;
@@ -1220,20 +1474,24 @@ s32 cellFsClosedir(CellFsDir fd)
 /* NID: 0x7C1B2FCC */
 s32 cellFsMkdir(const char* path, s32 mode)
 {
-    printf("[cellFs] Mkdir(path='%s', mode=0%o)\n", gpath(path) ? gpath(path) : "<null>", mode);
+    const char* gp = gpath(path);
+    const u32 diag = cellfs_diag();
+    if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+        printf("[cellFs] Mkdir(path='%s', mode=0%o)\n", gp ? gp : "<null>", mode);
 
     if (!path)
         return CELL_EFAULT;
 
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+    if (translate_path(gp, host_path, sizeof(host_path)) != 0)
         return (s32)CELL_ENOENT;
 
     ensure_parent_dirs(host_path);
 
     int ret = HOST_MKDIR(host_path);
     if (ret != 0 && errno != EEXIST) {
-        printf("[cellFs] Mkdir: mkdir('%s') failed: %s\n", host_path, strerror(errno));
+        if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+            printf("[cellFs] Mkdir: mkdir('%s') failed: %s\n", host_path, strerror(errno));
         return (s32)CELL_ENOENT;
     }
     if (ret != 0 && errno == EEXIST) {
@@ -1249,8 +1507,10 @@ s32 cellFsRename(const char* from, const char* to)
 {
     const char* gfrom = gpath(from);
     const char* gto   = gpath(to);
-    printf("[cellFs] Rename(from='%s', to='%s')\n",
-           gfrom ? gfrom : "<null>", gto ? gto : "<null>");
+    const u32 diag = cellfs_diag();
+    if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+        printf("[cellFs] Rename(from='%s', to='%s')\n",
+               gfrom ? gfrom : "<null>", gto ? gto : "<null>");
 
     if (!from || !to || !gfrom || !gto)
         return CELL_EFAULT;
@@ -1266,8 +1526,9 @@ s32 cellFsRename(const char* from, const char* to)
     ensure_parent_dirs(host_to);
 
     if (rename(host_from, host_to) != 0) {
-        printf("[cellFs] Rename: rename('%s', '%s') failed: %s\n",
-               host_from, host_to, strerror(errno));
+        if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+            printf("[cellFs] Rename: rename('%s', '%s') failed: %s\n",
+                   host_from, host_to, strerror(errno));
         return (s32)CELL_ENOENT;
     }
 
@@ -1279,7 +1540,9 @@ s32 cellFsRename(const char* from, const char* to)
 s32 cellFsUnlink(const char* path)
 {
     const char* gp = gpath(path);
-    printf("[cellFs] Unlink(path='%s')\n", gp ? gp : "<null>");
+    const u32 diag = cellfs_diag();
+    if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+        printf("[cellFs] Unlink(path='%s')\n", gp ? gp : "<null>");
 
     if (!path || !gp)
         return CELL_EFAULT;
@@ -1289,7 +1552,8 @@ s32 cellFsUnlink(const char* path)
         return (s32)CELL_ENOENT;
 
     if (remove(host_path) != 0) {
-        printf("[cellFs] Unlink: remove('%s') failed: %s\n", host_path, strerror(errno));
+        if (CFS_UNLIKELY(diag & CFS_DIAG_LOG))
+            printf("[cellFs] Unlink: remove('%s') failed: %s\n", host_path, strerror(errno));
         return (s32)CELL_ENOENT;
     }
 

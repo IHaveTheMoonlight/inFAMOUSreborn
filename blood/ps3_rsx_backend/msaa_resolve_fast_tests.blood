@@ -1,0 +1,735 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for msaa_resolve_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn msaa_r_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@overflow(wrap)
+priv fn msaa_r_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn msaa_r_t_all_eq_f32(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn msaa_r_t_put_px(mut buf: [u8], off: u64, r: u8, g: u8, b: u8, a: u8) {
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@inline
+@overflow(wrap)
+priv fn msaa_r_t_put_sample(
+    mut buf: [u8],
+    pixel: u64,
+    sample: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    msaa_r_t_put_px(mut buf, pixel * 16u64 + sample * 4u64, r, g, b, a)
+}
+
+@inline
+@overflow(wrap)
+priv fn msaa_r_t_px_eq(
+    buf: [u8],
+    off: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> bool {
+    buf[off] == r &&
+        buf[off + 1u64] == g &&
+        buf[off + 2u64] == b &&
+        buf[off + 3u64] == a
+}
+
+@inline
+@overflow(wrap)
+priv fn msaa_r_t_avg4(a: u8, b: u8, c: u8, d: u8) -> u8 {
+    ((a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn msaa_r_t_clamp_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0f32, 255.0f32)
+    std.f32.to_u32_sat(c + 0.5f32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn msaa_r_t_ref_unsharp_px(
+    c: u8,
+    l: u8,
+    r: u8,
+    u: u8,
+    d: u8,
+    strength: f32,
+) -> u8 {
+    let cf = c.to_f32()
+    let lf = l.to_f32()
+    let rf = r.to_f32()
+    let uf = u.to_f32()
+    let df = d.to_f32()
+    let blur = ((lf + rf) + (uf + df)) * 0.25f32
+    let mn = std.f32.min(std.f32.min(std.f32.min(cf, lf), std.f32.min(rf, uf)), df)
+    let mx = std.f32.max(std.f32.max(std.f32.max(cf, lf), std.f32.max(rf, uf)), df)
+    let contrast = (mx - mn) * (1.0f32 / 255.0f32)
+    let boost = contrast * strength
+    let res = cf + (cf - blur) * boost
+    msaa_r_t_clamp_u8(res)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Halton(2,3) subpixel jitter
+// ----------------------------------------------------------------------------
+
+test "msaa_resolve halton_2_3 exact sequence and period wrap" {
+    // With render_w = render_h = 1, out_xy is exactly Halton(base) - 0.5.
+    let expected2: [f32; 16] = [
+        0.5f32,
+        0.25f32,
+        0.75f32,
+        0.125f32,
+        0.625f32,
+        0.375f32,
+        0.875f32,
+        0.0625f32,
+        0.5625f32,
+        0.3125f32,
+        0.8125f32,
+        0.1875f32,
+        0.6875f32,
+        0.4375f32,
+        0.9375f32,
+        0.03125f32,
+    ]
+    let expected3: [f32; 16] = [
+        1.0f32 / 3.0f32,
+        2.0f32 / 3.0f32,
+        1.0f32 / 9.0f32,
+        4.0f32 / 9.0f32,
+        7.0f32 / 9.0f32,
+        2.0f32 / 9.0f32,
+        5.0f32 / 9.0f32,
+        8.0f32 / 9.0f32,
+        1.0f32 / 27.0f32,
+        10.0f32 / 27.0f32,
+        19.0f32 / 27.0f32,
+        4.0f32 / 27.0f32,
+        13.0f32 / 27.0f32,
+        22.0f32 / 27.0f32,
+        7.0f32 / 27.0f32,
+        16.0f32 / 27.0f32,
+    ]
+
+    let out: [f32; 2] = [0.0f32; 2]
+    let f: u32 = 0u32
+    while f < 16u32 {
+        let fi = f.to_u64()
+        assert native_rsx_halton_2_3_jitter(f, 16u32, 1u32, 1u32, mut out) == 1i32
+        assert msaa_r_t_approx(out[0], expected2[fi] - 0.5f32, 1.0e-6f32)
+        assert msaa_r_t_approx(out[1], expected3[fi] - 0.5f32, 1.0e-6f32)
+        f += 1u32
+    }
+
+    // Period wrap: frame 16 repeats frame 0, frame 17 repeats frame 1.
+    let a: [f32; 2] = [0.0f32; 2]
+    let b: [f32; 2] = [0.0f32; 2]
+    assert native_rsx_halton_2_3_jitter(0u32, 16u32, 1920u32, 1080u32, mut a) == 1i32
+    assert native_rsx_halton_2_3_jitter(16u32, 16u32, 1920u32, 1080u32, mut b) == 1i32
+    assert a[0] == b[0] && a[1] == b[1]
+    assert native_rsx_halton_2_3_jitter(17u32, 16u32, 1920u32, 1080u32, mut b) == 1i32
+    assert msaa_r_t_approx(b[0], -0.25f32 / 1920.0f32, 1.0e-8f32)
+    assert msaa_r_t_approx(b[1], (1.0f32 / 6.0f32) / 1080.0f32, 1.0e-8f32)
+
+    // period == 0 selects the default 16-phase sequence.
+    assert native_rsx_halton_2_3_jitter(16u32, 0u32, 1920u32, 1080u32, mut b) == 1i32
+    assert a[0] == b[0] && a[1] == b[1]
+
+    // Frame 0 at 1920x1080: hx = 0.5 -> 0, hy = 1/3 -> -1/6480.
+    assert a[0] == 0.0f32
+    assert msaa_r_t_approx(a[1], -1.0f32 / 6480.0f32, 1.0e-8f32)
+
+    // Single-phase period always uses index 1.
+    assert native_rsx_halton_2_3_jitter(999u32, 1u32, 1920u32, 1080u32, mut b) == 1i32
+    assert b[0] == a[0] && b[1] == a[1]
+}
+
+test "msaa_resolve halton_2_3 NDC bounds across frames and resolutions" {
+    let widths: [u32; 3] = [640u32, 1920u32, 3840u32]
+    let heights: [u32; 3] = [360u32, 1080u32, 2160u32]
+    let out: [f32; 2] = [0.0f32; 2]
+    let d: u64 = 0u64
+    while d < 3u64 {
+        let w = widths[d]
+        let h = heights[d]
+        let bound_x = 0.5f32 / w.to_f32()
+        let bound_y = 0.5f32 / h.to_f32()
+        let saw_nonzero_x = false
+        let saw_nonzero_y = false
+        let f: u32 = 0u32
+        while f < 64u32 {
+            assert native_rsx_halton_2_3_jitter(f, 32u32, w, h, mut out) == 1i32
+            assert std.f32.is_finite(out[0]) && std.f32.is_finite(out[1])
+            assert std.f32.abs(out[0]) <= bound_x + 1.0e-9f32
+            assert std.f32.abs(out[1]) <= bound_y + 1.0e-9f32
+            if out[0] != 0.0f32 {
+                saw_nonzero_x = true
+            }
+            if out[1] != 0.0f32 {
+                saw_nonzero_y = true
+            }
+            f += 1u32
+        }
+        assert saw_nonzero_x && saw_nonzero_y
+        d += 1u64
+    }
+
+    // Huge frame indices wrap safely without overflowing the phase index.
+    let ok: [f32; 2] = [0.0f32; 2]
+    assert native_rsx_halton_2_3_jitter(0xFFFFFFFFu32, 16u32, 1920u32, 1080u32, mut ok) == 1i32
+    assert std.f32.abs(ok[0]) <= 0.5f32 / 1920.0f32 + 1.0e-9f32
+    assert std.f32.abs(ok[1]) <= 0.5f32 / 1080.0f32 + 1.0e-9f32
+}
+
+test "msaa_resolve halton_2_3 bounds rejection" {
+    let out2: [f32; 2] = [123.0f32, 456.0f32]
+    assert native_rsx_halton_2_3_jitter(0u32, 16u32, 0u32, 1080u32, mut out2) == -1i32
+    assert out2[0] == 123.0f32 && out2[1] == 456.0f32
+    assert native_rsx_halton_2_3_jitter(0u32, 16u32, 1920u32, 0u32, mut out2) == -1i32
+    assert out2[0] == 123.0f32 && out2[1] == 456.0f32
+    assert native_rsx_halton_2_3_jitter(0u32, 16u32, 0u32, 0u32, mut out2) == -1i32
+    assert out2[0] == 123.0f32 && out2[1] == 456.0f32
+
+    let out1: [f32; 1] = [789.0f32]
+    assert native_rsx_halton_2_3_jitter(0u32, 16u32, 1920u32, 1080u32, mut out1) == -1i32
+    assert out1[0] == 789.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 4x MSAA RGBA8 resolve
+// ----------------------------------------------------------------------------
+
+test "msaa_resolve msaa4x_resolve_rgba8 rounding and layout" {
+    let src: [u8; 64] = [0u8; 64]
+    let dst: [u8; 16] = [0xA5u8; 16]
+
+    // Pixel 0: per-channel rounding boundaries.
+    msaa_r_t_put_sample(mut src, 0u64, 0u64, 0u8, 0u8, 0u8, 1u8)
+    msaa_r_t_put_sample(mut src, 0u64, 1u64, 0u8, 0u8, 0u8, 1u8)
+    msaa_r_t_put_sample(mut src, 0u64, 2u64, 0u8, 1u8, 0u8, 1u8)
+    msaa_r_t_put_sample(mut src, 0u64, 3u64, 1u8, 1u8, 2u8, 1u8)
+    // R: (0+0+0+1+2)>>2 = 0
+    // G: (0+0+1+1+2)>>2 = 1
+    // B: (0+0+0+2+2)>>2 = 1
+    // A: (1+1+1+1+2)>>2 = 1
+
+    // Pixel 1: all 255 -> 255.
+    let s: u64 = 0u64
+    while s < 4u64 {
+        msaa_r_t_put_sample(mut src, 1u64, s, 255u8, 255u8, 255u8, 255u8)
+        s += 1u64
+    }
+
+    // Pixel 2: mixed channels with 255 alpha rounding.
+    msaa_r_t_put_sample(mut src, 2u64, 0u64, 100u8, 0u8, 0u8, 254u8)
+    msaa_r_t_put_sample(mut src, 2u64, 1u64, 100u8, 0u8, 0u8, 255u8)
+    msaa_r_t_put_sample(mut src, 2u64, 2u64, 100u8, 2u8, 0u8, 255u8)
+    msaa_r_t_put_sample(mut src, 2u64, 3u64, 100u8, 2u8, 2u8, 255u8)
+    // R: (400+2)>>2 = 100
+    // G: (0+0+2+2+2)>>2 = 1
+    // B: (0+0+0+2+2)>>2 = 1
+    // A: (254+255+255+255+2)>>2 = 1021>>2 = 255
+
+    // Pixel 3: sequential sample values.
+    msaa_r_t_put_sample(mut src, 3u64, 0u64, 50u8, 1u8, 253u8, 10u8)
+    msaa_r_t_put_sample(mut src, 3u64, 1u64, 60u8, 2u8, 254u8, 20u8)
+    msaa_r_t_put_sample(mut src, 3u64, 2u64, 70u8, 3u8, 255u8, 30u8)
+    msaa_r_t_put_sample(mut src, 3u64, 3u64, 80u8, 4u8, 255u8, 40u8)
+    // R: (260+2)>>2 = 65
+    // G: (10+2)>>2 = 3
+    // B: (1017+2)>>2 = 254
+    // A: (100+2)>>2 = 25
+
+    assert native_rsx_msaa4x_resolve_rgba8(src, 4u32, mut dst) == 4i32
+    assert std.bytes.load_u32_le(dst, 0u64) == 0x01010100u32
+    assert std.bytes.load_u32_le(dst, 4u64) == 0xFFFFFFFFu32
+    assert std.bytes.load_u32_le(dst, 8u64) == 0xFF010164u32
+    assert std.bytes.load_u32_le(dst, 12u64) == 0x19FE0341u32
+
+    // Destination padding beyond pixel_count * 4 stays untouched.
+    let dst_pad: [u8; 20] = [0xA5u8; 20]
+    assert native_rsx_msaa4x_resolve_rgba8(src, 4u32, mut dst_pad) == 4i32
+    let p: u64 = 16u64
+    while p < 20u64 {
+        assert dst_pad[p] == 0xA5u8
+        p += 1u64
+    }
+}
+
+test "msaa_resolve msaa4x_resolve_rgba8 full parity, empty and bounds" {
+    let pixels: u32 = 9u32
+    let src: [u8; 144] = [0u8; 144]
+    let dst: [u8; 36] = [0xA5u8; 36]
+    let i: u64 = 0u64
+    while i < 144u64 {
+        src[i] = ((i * 73u64 + 19u64) % 256u64).to_u8()
+        i += 1u64
+    }
+
+    assert native_rsx_msaa4x_resolve_rgba8(src, pixels, mut dst) == 9i32
+    let p: u64 = 0u64
+    while p < 9u64 {
+        let s = p * 16u64
+        let d = p * 4u64
+        let ch: u64 = 0u64
+        while ch < 4u64 {
+            let exp = msaa_r_t_avg4(
+                src[s + ch],
+                src[s + 4u64 + ch],
+                src[s + 8u64 + ch],
+                src[s + 12u64 + ch],
+            )
+            assert dst[d + ch] == exp
+            ch += 1u64
+        }
+        p += 1u64
+    }
+
+    // Empty resolve is a no-op returning 0.
+    let empty_src: [u8; 4] = [0x11u8; 4]
+    let empty_dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_msaa4x_resolve_rgba8(empty_src, 0u32, mut empty_dst) == 0i32
+    assert msaa_r_t_all_eq(empty_dst, 0xA5u8)
+
+    // Bounds rejection leaves destination untouched.
+    let src_short: [u8; 15] = [0xFFu8; 15]
+    let dst1: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_msaa4x_resolve_rgba8(src_short, 1u32, mut dst1) == -1i32
+    assert msaa_r_t_all_eq(dst1, 0xA5u8)
+
+    let src1: [u8; 16] = [0xFFu8; 16]
+    let dst_short: [u8; 3] = [0xA5u8; 3]
+    assert native_rsx_msaa4x_resolve_rgba8(src1, 1u32, mut dst_short) == -1i32
+    assert msaa_r_t_all_eq(dst_short, 0xA5u8)
+
+    assert native_rsx_msaa4x_resolve_rgba8(src1, 0x80000000u32, mut dst1) == -1i32
+    assert msaa_r_t_all_eq(dst1, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: bilateral luma weights f32x4
+// ----------------------------------------------------------------------------
+
+test "msaa_resolve bilateral_luma_weights symmetry and range" {
+    let nbr: [f32; 4] = [100.0f32, 90.0f32, 110.0f32, 80.0f32]
+    let w: [f32; 4] = [-1.0f32; 4]
+    let rc = native_rsx_bilateral_luma_weights_f32x4(
+        100.0f32,
+        nbr,
+        1.0f32 / 100.0f32,
+        mut w,
+    )
+    assert rc == 4i32
+
+    // Equal neighbor => full weight 1.0.
+    assert msaa_r_t_approx(w[0], 1.0f32, 1.0e-6f32)
+    // Symmetric +10 and -10 distances produce identical weights.
+    assert msaa_r_t_approx(w[1], w[2], 1.0e-6f32)
+    assert msaa_r_t_approx(w[1], std.f32.exp(-1.0f32), 1.0e-6f32)
+    // Distance 20 => exp(-4).
+    assert msaa_r_t_approx(w[3], std.f32.exp(-4.0f32), 1.0e-6f32)
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert w[i] >= 0.0f32 && w[i] <= 1.0f32
+        i += 1u64
+    }
+
+    // Flipping neighbor signs preserves lane-wise weights (even symmetry).
+    let nbr_neg: [f32; 4] = [100.0f32, 110.0f32, 90.0f32, 120.0f32]
+    let w_neg: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        100.0f32,
+        nbr_neg,
+        0.01f32,
+        mut w_neg,
+    ) == 4i32
+    assert msaa_r_t_approx(w_neg[0], w[0], 1.0e-6f32)
+    assert msaa_r_t_approx(w_neg[1], w[1], 1.0e-6f32)
+    assert msaa_r_t_approx(w_neg[2], w[2], 1.0e-6f32)
+    assert msaa_r_t_approx(w_neg[3], w[3], 1.0e-6f32)
+
+    // inv_sigma_sq == 0 yields flat weights of 1.0.
+    let far: [f32; 4] = [0.0f32, 255.0f32, 1.0f32, 49.0f32]
+    let flat: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_bilateral_luma_weights_f32x4(50.0f32, far, 0.0f32, mut flat) == 4i32
+    let j: u64 = 0u64
+    while j < 4u64 {
+        assert flat[j] == 1.0f32
+        j += 1u64
+    }
+
+    // Huge distances saturate to 0 (never negative or > 1).
+    let extreme: [f32; 4] = [1000.0f32, -1000.0f32, 100.5f32, 100.0f32]
+    let ew: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        100.0f32,
+        extreme,
+        10.0f32,
+        mut ew,
+    ) == 4i32
+    assert ew[0] == 0.0f32
+    assert ew[1] == 0.0f32
+    assert ew[2] >= 0.0f32 && ew[2] <= 1.0f32
+    assert ew[3] == 1.0f32
+
+    // NaN luma lanes fail closed to 0; other lanes stay in range.
+    let nan_nbr: [f32; 4] = [std.f32.NAN, 100.0f32, 101.0f32, 99.0f32]
+    let nw: [f32; 4] = [-1.0f32; 4]
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        100.0f32,
+        nan_nbr,
+        0.01f32,
+        mut nw,
+    ) == 4i32
+    assert nw[0] == 0.0f32
+    assert nw[1] == 1.0f32
+    assert nw[2] >= 0.0f32 && nw[2] <= 1.0f32
+    assert msaa_r_t_approx(nw[2], nw[3], 1.0e-6f32)
+}
+
+test "msaa_resolve bilateral_luma_weights bounds rejection" {
+    let nbr3: [f32; 3] = [1.0f32, 2.0f32, 3.0f32]
+    let out4: [f32; 4] = [7.0f32; 4]
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        0.0f32,
+        nbr3,
+        0.01f32,
+        mut out4,
+    ) == -1i32
+    assert msaa_r_t_all_eq_f32(out4, 7.0f32)
+
+    let nbr4: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let out3: [f32; 3] = [7.0f32; 3]
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        0.0f32,
+        nbr4,
+        0.01f32,
+        mut out3,
+    ) == -1i32
+    assert msaa_r_t_all_eq_f32(out3, 7.0f32)
+
+    // Invalid inv_sigma_sq values reject without touching the output.
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        0.0f32,
+        nbr4,
+        -1.0f32,
+        mut out4,
+    ) == -1i32
+    assert msaa_r_t_all_eq_f32(out4, 7.0f32)
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        0.0f32,
+        nbr4,
+        std.f32.NAN,
+        mut out4,
+    ) == -1i32
+    assert msaa_r_t_all_eq_f32(out4, 7.0f32)
+    assert native_rsx_bilateral_luma_weights_f32x4(
+        0.0f32,
+        nbr4,
+        std.f32.INFINITY,
+        mut out4,
+    ) == -1i32
+    assert msaa_r_t_all_eq_f32(out4, 7.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: contrast-adaptive unsharp mask scanline
+// ----------------------------------------------------------------------------
+
+test "msaa_resolve unsharp_mask_rgba8_row sharpening and alpha" {
+    let w: u32 = 5u32
+    let prev: [u8; 20] = [0u8; 20]
+    let cur: [u8; 20] = [0u8; 20]
+    let next: [u8; 20] = [0u8; 20]
+    let out: [u8; 20] = [0xA5u8; 20]
+
+    let x: u32 = 0u32
+    while x < w {
+        let off = x.to_u64() * 4u64
+        msaa_r_t_put_px(mut prev, off, 100u8, 100u8, 100u8, 128u8)
+        msaa_r_t_put_px(mut cur, off, 100u8, 100u8, 100u8, (10u32 + x * 11u32).to_u8())
+        msaa_r_t_put_px(mut next, off, 100u8, 100u8, 100u8, 128u8)
+        x += 1u32
+    }
+    // Bright center pixel at x = 2 with a distinct alpha.
+    msaa_r_t_put_px(mut cur, 8u64, 200u8, 200u8, 200u8, 44u8)
+
+    assert native_rsx_unsharp_mask_rgba8_row(prev, cur, next, w, 1.0f32, mut out) == 5i32
+
+    // Flat outer pixels are unchanged; neighbors darken, center brightens.
+    // x = 1: 100 + (100 - 125) * (100/255) = 90.196 -> 90.
+    // x = 2: 200 + (200 - 100) * (100/255) = 239.216 -> 239.
+    assert msaa_r_t_px_eq(out, 0u64, 100u8, 100u8, 100u8, 10u8)
+    assert msaa_r_t_px_eq(out, 4u64, 90u8, 90u8, 90u8, 21u8)
+    assert msaa_r_t_px_eq(out, 8u64, 239u8, 239u8, 239u8, 44u8)
+    assert msaa_r_t_px_eq(out, 12u64, 90u8, 90u8, 90u8, 43u8)
+    assert msaa_r_t_px_eq(out, 16u64, 100u8, 100u8, 100u8, 54u8)
+}
+
+test "msaa_resolve unsharp_mask_rgba8_row clamping and zero strength" {
+    // x = 1 is a bright spike on black; x = 3 is a dark dip on white.
+    let w: u32 = 5u32
+    let prev: [u8; 20] = [0u8; 20]
+    let cur: [u8; 20] = [0u8; 20]
+    let next: [u8; 20] = [0u8; 20]
+    let out: [u8; 20] = [0xA5u8; 20]
+
+    msaa_r_t_put_px(mut cur, 4u64, 250u8, 250u8, 250u8, 255u8)
+    msaa_r_t_put_px(mut cur, 8u64, 250u8, 250u8, 250u8, 255u8)
+    msaa_r_t_put_px(mut cur, 12u64, 0u8, 0u8, 0u8, 255u8)
+    msaa_r_t_put_px(mut cur, 16u64, 250u8, 250u8, 250u8, 255u8)
+    msaa_r_t_put_px(mut prev, 12u64, 250u8, 250u8, 250u8, 255u8)
+    msaa_r_t_put_px(mut next, 12u64, 250u8, 250u8, 250u8, 255u8)
+
+    assert native_rsx_unsharp_mask_rgba8_row(prev, cur, next, w, 1.0f32, mut out) == 5i32
+    // Bright spike clamps to 255 instead of wrapping.
+    assert msaa_r_t_px_eq(out, 4u64, 255u8, 255u8, 255u8, 255u8)
+    // Dark dip clamps to 0 instead of wrapping.
+    assert msaa_r_t_px_eq(out, 12u64, 0u8, 0u8, 0u8, 255u8)
+
+    // Zero, negative, NaN and infinite strength all copy the row unchanged.
+    let strengths: [f32; 4] = [
+        0.0f32,
+        -2.0f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+    ]
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let copy_out: [u8; 20] = [0xA5u8; 20]
+        assert native_rsx_unsharp_mask_rgba8_row(
+            prev,
+            cur,
+            next,
+            w,
+            strengths[s],
+            mut copy_out,
+        ) == 5i32
+        let b: u64 = 0u64
+        while b < 20u64 {
+            assert copy_out[b] == cur[b]
+            b += 1u64
+        }
+        s += 1u64
+    }
+}
+
+test "msaa_resolve unsharp_mask_rgba8_row width one, edge clamp and parity" {
+    // Width 1: left/right clamp to the center pixel itself.
+    let prev1: [u8; 4] = [50u8, 50u8, 50u8, 255u8]
+    let cur1: [u8; 4] = [100u8, 100u8, 100u8, 255u8]
+    let next1: [u8; 4] = [50u8, 50u8, 50u8, 255u8]
+    let out1: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_unsharp_mask_rgba8_row(prev1, cur1, next1, 1u32, 1.0f32, mut out1) == 1i32
+    // blur = (100+100+50+50)/4 = 75; 100 + 25*(50/255) = 104.902 -> 105.
+    assert msaa_r_t_px_eq(out1, 0u64, 105u8, 105u8, 105u8, 255u8)
+
+    // Full-row parity against the scalar reference, including edge pixels.
+    let w: u32 = 7u32
+    let prev: [u8; 28] = [0u8; 28]
+    let cur: [u8; 28] = [0u8; 28]
+    let next: [u8; 28] = [0u8; 28]
+    let out: [u8; 28] = [0xA5u8; 28]
+    let i: u64 = 0u64
+    while i < 28u64 {
+        prev[i] = ((i * 29u64 + 3u64) % 256u64).to_u8()
+        cur[i] = ((i * 53u64 + 17u64) % 256u64).to_u8()
+        next[i] = ((i * 97u64 + 41u64) % 256u64).to_u8()
+        i += 1u64
+    }
+    let strength = 0.75f32
+    assert native_rsx_unsharp_mask_rgba8_row(prev, cur, next, w, strength, mut out) == 7i32
+    let x: u32 = 0u32
+    while x < w {
+        let xm = if x > 0u32 { x - 1u32 } else { 0u32 }
+        let xp = if x + 1u32 < w { x + 1u32 } else { w - 1u32 }
+        let off = x.to_u64() * 4u64
+        let om = xm.to_u64() * 4u64
+        let op = xp.to_u64() * 4u64
+        let ch: u64 = 0u64
+        while ch < 3u64 {
+            let exp = msaa_r_t_ref_unsharp_px(
+                cur[off + ch],
+                cur[om + ch],
+                cur[op + ch],
+                prev[off + ch],
+                next[off + ch],
+                strength,
+            )
+            assert out[off + ch] == exp
+            ch += 1u64
+        }
+        assert out[off + 3u64] == cur[off + 3u64]
+        x += 1u32
+    }
+}
+
+test "msaa_resolve unsharp_mask_rgba8_row bounds rejection" {
+    let row: [u8; 8] = [0x22u8; 8]
+    let out: [u8; 8] = [0xA5u8; 8]
+    let short: [u8; 7] = [0x33u8; 7]
+
+    assert native_rsx_unsharp_mask_rgba8_row(short, row, row, 2u32, 1.0f32, mut out) == -1i32
+    assert msaa_r_t_all_eq(out, 0xA5u8)
+    assert native_rsx_unsharp_mask_rgba8_row(row, short, row, 2u32, 1.0f32, mut out) == -1i32
+    assert msaa_r_t_all_eq(out, 0xA5u8)
+    assert native_rsx_unsharp_mask_rgba8_row(row, row, short, 2u32, 1.0f32, mut out) == -1i32
+    assert msaa_r_t_all_eq(out, 0xA5u8)
+
+    let out_short: [u8; 7] = [0xA5u8; 7]
+    assert native_rsx_unsharp_mask_rgba8_row(row, row, row, 2u32, 1.0f32, mut out_short) == -1i32
+    assert msaa_r_t_all_eq(out_short, 0xA5u8)
+
+    // Overflowing width is rejected before any length math.
+    assert native_rsx_unsharp_mask_rgba8_row(
+        row,
+        row,
+        row,
+        0x80000000u32,
+        1.0f32,
+        mut out,
+    ) == -1i32
+    assert msaa_r_t_all_eq(out, 0xA5u8)
+
+    // Empty row is a no-op returning 0.
+    let empty: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_unsharp_mask_rgba8_row(row, row, row, 0u32, 1.0f32, mut empty) == 0i32
+    assert msaa_r_t_all_eq(empty, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_t_zero_alloc_jitter(
+    frame_idx: u32,
+    period: u32,
+    render_w: u32,
+    render_h: u32,
+    mut out_xy: [f32],
+) -> i32 {
+    native_rsx_halton_2_3_jitter(frame_idx, period, render_w, render_h, mut out_xy)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_t_zero_alloc_resolve(
+    src_4x: [u8],
+    pixel_count: u32,
+    mut dst_1x: [u8],
+) -> i32 {
+    native_rsx_msaa4x_resolve_rgba8(src_4x, pixel_count, mut dst_1x)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_t_zero_alloc_bilateral(
+    center_luma: f32,
+    nbr_luma4: [f32],
+    inv_sigma_sq: f32,
+    mut out_w4: [f32],
+) -> i32 {
+    native_rsx_bilateral_luma_weights_f32x4(center_luma, nbr_luma4, inv_sigma_sq, mut out_w4)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn msaa_r_t_zero_alloc_unsharp(
+    prev_row: [u8],
+    cur_row: [u8],
+    next_row: [u8],
+    width: u32,
+    strength: f32,
+    mut out_row: [u8],
+) -> i32 {
+    native_rsx_unsharp_mask_rgba8_row(
+        prev_row,
+        cur_row,
+        next_row,
+        width,
+        strength,
+        mut out_row,
+    )
+}
+
+test "msaa_resolve kernels run under @budget(max_heap_allocs: 0)" {
+    // Jitter pair.
+    let xy: [f32; 2] = [0.0f32; 2]
+    assert msaa_r_t_zero_alloc_jitter(3u32, 16u32, 1920u32, 1080u32, mut xy) == 1i32
+    assert std.f32.abs(xy[0]) <= 0.5f32 / 1920.0f32 + 1.0e-9f32
+    assert std.f32.abs(xy[1]) <= 0.5f32 / 1080.0f32 + 1.0e-9f32
+
+    // 2-pixel MSAA resolve.
+    let src: [u8; 32] = [0u8; 32]
+    msaa_r_t_put_sample(mut src, 0u64, 0u64, 10u8, 20u8, 30u8, 40u8)
+    msaa_r_t_put_sample(mut src, 0u64, 1u64, 10u8, 20u8, 30u8, 40u8)
+    msaa_r_t_put_sample(mut src, 0u64, 2u64, 10u8, 20u8, 30u8, 40u8)
+    msaa_r_t_put_sample(mut src, 0u64, 3u64, 10u8, 20u8, 30u8, 40u8)
+    let s: u64 = 0u64
+    while s < 4u64 {
+        msaa_r_t_put_sample(mut src, 1u64, s, 200u8, 100u8, 50u8, 255u8)
+        s += 1u64
+    }
+    let dst: [u8; 8] = [0xA5u8; 8]
+    assert msaa_r_t_zero_alloc_resolve(src, 2u32, mut dst) == 2i32
+    assert std.bytes.load_u32_le(dst, 0u64) == 0x281E140Au32
+    assert std.bytes.load_u32_le(dst, 4u64) == 0xFF3264C8u32
+
+    // Four bilateral weights.
+    let nbr: [f32; 4] = [100.0f32, 110.0f32, 90.0f32, 120.0f32]
+    let w: [f32; 4] = [-1.0f32; 4]
+    assert msaa_r_t_zero_alloc_bilateral(100.0f32, nbr, 0.01f32, mut w) == 4i32
+    assert w[0] == 1.0f32
+    assert msaa_r_t_approx(w[1], w[2], 1.0e-6f32)
+    assert w[1] >= 0.0f32 && w[1] <= 1.0f32
+
+    // 2-pixel unsharp scanline.
+    let prev: [u8; 8] = [100u8; 8]
+    let cur: [u8; 8] = [100u8, 100u8, 100u8, 255u8, 200u8, 200u8, 200u8, 128u8]
+    let next: [u8; 8] = [100u8; 8]
+    let out: [u8; 8] = [0xA5u8; 8]
+    assert msaa_r_t_zero_alloc_unsharp(prev, cur, next, 2u32, 1.0f32, mut out) == 2i32
+    assert out[3] == 255u8
+    assert out[7] == 128u8
+}

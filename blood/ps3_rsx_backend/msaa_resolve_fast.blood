@@ -1,0 +1,335 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX anti-aliasing & temporal-upscaling math kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.simd.f32x4`, `std.f32` and `std.bytes` operations. No architecture- or
+// vendor-specific intrinsics are used:
+//   1. Zero-centered Halton(2,3) subpixel jitter in NDC space (TAA/FSR/XeSS/DLSS)
+//   2. 4x MSAA RGBA8 -> 1x RGBA8 resolve with rounded channel averaging
+//   3. Portable f32x4 bilateral range-kernel luma weights
+//   4. Contrast-adaptive unsharp-mask RGBA8 scanline sharpening
+//
+// Every kernel validates all slice bounds before writing; rejected calls
+// return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Exact radical-inverse Halton sequence value for `index` in `base`.
+// Returns 0 for index 0 or an invalid base (base <= 1).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_halton(index: u32, base: u32) -> f32 {
+    if index == 0u32 || base <= 1u32 {
+        return 0.0f32
+    }
+    let f: f32 = 1.0f32
+    let r: f32 = 0.0f32
+    let bf = base.to_f32()
+    let i = index
+    while i > 0u32 {
+        f = f / bf
+        r = r + f * (i % base).to_f32()
+        i = i / base
+    }
+    r
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Zero-centered Halton(2,3) subpixel jitter in NDC space.
+//
+// Frame phase `idx = (frame_idx % period) + 1`, where `period == 0` selects
+// the conventional 16-phase TAA sequence. Halton(2,3) values lie in (0, 1);
+// subtracting 0.5 centers them on zero and dividing by the render width/height
+// maps them into the NDC bounds [-0.5/render_w, +0.5/render_w] and
+// [-0.5/render_h, +0.5/render_h]. The same portable math runs identically on
+// every CPU and GPU, independent of any vendor upscaler.
+//
+// Writes [x_ndc, y_ndc] into `out_xy`. Returns 1 on success, or -1 when
+// `out_xy` has fewer than 2 elements or either render dimension is zero
+// (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_halton_2_3_jitter(
+    frame_idx: u32,
+    period: u32,
+    render_w: u32,
+    render_h: u32,
+    mut out_xy: [f32],
+) -> i32 {
+    if out_xy.len() < 2u64 || render_w == 0u32 || render_h == 0u32 {
+        return -1i32
+    }
+    let phases = if period == 0u32 { 16u32 } else { period }
+    let idx = (frame_idx % phases) + 1u32
+    let jx = msaa_r_halton(idx, 2u32) - 0.5f32
+    let jy = msaa_r_halton(idx, 3u32) - 0.5f32
+    out_xy[0u64] = jx / render_w.to_f32()
+    out_xy[1u64] = jy / render_h.to_f32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Rounded 4-sample average of one RGBA8 channel: (s0+s1+s2+s3+2) >> 2.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_avg4_u8(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() + b.to_u32() + c.to_u32() + d.to_u32() + 2u32) >> 2u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 4x MSAA RGBA8 -> 1x RGBA8 resolve.
+//
+// Source layout is 16 bytes per pixel: four contiguous RGBA8 samples
+// (sample 0 at +0..3, sample 1 at +4..7, sample 2 at +8..11, sample 3 at
+// +12..15). Each output channel is the rounded average
+// (s0 + s1 + s2 + s3 + 2) >> 2, matching the PS3 4x MSAA resolve convention.
+//
+// Returns the number of resolved pixels (`pixel_count`), 0 for an empty
+// resolve, or -1 when either slice is too small or `pixel_count` overflows
+// i32 (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_msaa4x_resolve_rgba8(
+    src_4x: [u8],
+    pixel_count: u32,
+    mut dst_1x: [u8],
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let src_need = count * 16u64
+    let dst_need = count * 4u64
+    if src_4x.len() < src_need || dst_1x.len() < dst_need {
+        return -1i32
+    }
+
+    let p: u64 = 0u64
+    while p < count {
+        let s = p * 16u64
+        let d = p * 4u64
+        let r = msaa_r_avg4_u8(
+            src_4x[s],
+            src_4x[s + 4u64],
+            src_4x[s + 8u64],
+            src_4x[s + 12u64],
+        )
+        let g = msaa_r_avg4_u8(
+            src_4x[s + 1u64],
+            src_4x[s + 5u64],
+            src_4x[s + 9u64],
+            src_4x[s + 13u64],
+        )
+        let b = msaa_r_avg4_u8(
+            src_4x[s + 2u64],
+            src_4x[s + 6u64],
+            src_4x[s + 10u64],
+            src_4x[s + 14u64],
+        )
+        let a = msaa_r_avg4_u8(
+            src_4x[s + 3u64],
+            src_4x[s + 7u64],
+            src_4x[s + 11u64],
+            src_4x[s + 15u64],
+        )
+        let packed = r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+        std.bytes.store_u32_le_slice(mut dst_1x, d, packed)
+        p += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Portable f32x4 bilateral range-kernel luma weights.
+//
+// For each of four neighbor luma samples the range weight is
+//     w_i = exp(-(nbr_i - center)^2 * inv_sigma_sq)
+// clamped to [0, 1]. The difference and squared-difference are evaluated as
+// one portable `std.simd.f32x4` vector, then the scalar `std.f32.exp` is
+// applied per lane so the result is bit-identical on every CPU/GPU.
+//
+// `inv_sigma_sq` is 1 / (2 * sigma_range^2) or any non-negative scale; 0
+// yields flat weights of 1.0. NaN luma samples fail closed to weight 0.0.
+//
+// Returns 4 (weights written), or -1 when a slice has fewer than 4 elements
+// or `inv_sigma_sq` is negative, NaN or non-finite (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bilateral_luma_weights_f32x4(
+    center_luma: f32,
+    nbr_luma4: [f32],
+    inv_sigma_sq: f32,
+    mut out_w4: [f32],
+) -> i32 {
+    if nbr_luma4.len() < 4u64 || out_w4.len() < 4u64 {
+        return -1i32
+    }
+    if std.f32.is_nan(inv_sigma_sq) || !std.f32.is_finite(inv_sigma_sq) ||
+        inv_sigma_sq < 0.0f32 {
+        return -1i32
+    }
+
+    let center_v = std.simd.f32x4.splat(center_luma)
+    let nbr_v = std.simd.f32x4.load_slice(nbr_luma4, 0u64)
+    let diff = std.simd.f32x4.sub(nbr_v, center_v)
+    let d2 = std.simd.f32x4.mul(diff, diff)
+    let d2_arr = std.simd.f32x4.to_array(d2)
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let d2v = d2_arr[i]
+        let w = if std.f32.is_nan(d2v) {
+            0.0f32
+        } else if inv_sigma_sq == 0.0f32 {
+            1.0f32
+        } else {
+            let raw = std.f32.exp(-d2v * inv_sigma_sq)
+            if std.f32.is_nan(raw) {
+                0.0f32
+            } else {
+                std.f32.clamp(raw, 0.0f32, 1.0f32)
+            }
+        }
+        out_w4[i] = w
+        i += 1u64
+    }
+    4i32
+}
+
+// ----------------------------------------------------------------------------
+// Load one RGBA8 pixel as four f32 lanes [R, G, B, A].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_load_rgba_f32x4(row: [u8], off: u64) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        row[off].to_f32(),
+        row[off + 1u64].to_f32(),
+        row[off + 2u64].to_f32(),
+        row[off + 3u64].to_f32(),
+    ])
+}
+
+// ----------------------------------------------------------------------------
+// Round a clamped [0..255] f32 channel to u8 (round-half-up, saturated).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn msaa_r_f32_to_u8(v: f32) -> u8 {
+    let c = std.f32.clamp(v, 0.0f32, 255.0f32)
+    std.f32.to_u32_sat(c + 0.5f32).to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: Contrast-adaptive unsharp-mask RGBA8 scanline pass.
+//
+// Each pixel uses the 3x3 cross neighborhood (left/right from `cur_row`,
+// up/down from `prev_row`/`next_row`, horizontal edges clamped to x=0/width-1).
+// Per channel:
+//     blur    = (left + right + up + down) * 0.25
+//     contrast = (local_max - local_min) / 255
+//     boost   = strength * contrast
+//     result  = clamp(center + (center - blur) * boost, 0..255)
+// The contrast term suppresses sharpening of low-contrast noise while still
+// sharpening strong edges. All four channels are evaluated in portable
+// `std.simd.f32x4`; the alpha channel is preserved from `cur_row`. Negative or
+// non-finite `strength` is treated as 0 (identity copy).
+//
+// Returns the number of pixels written (`width`), 0 for an empty row, or -1
+// when any slice is shorter than width * 4 bytes or width overflows i32
+// (destination untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_unsharp_mask_rgba8_row(
+    prev_row: [u8],
+    cur_row: [u8],
+    next_row: [u8],
+    width: u32,
+    strength: f32,
+    mut out_row: [u8],
+) -> i32 {
+    if width > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let bytes = w * 4u64
+    if prev_row.len() < bytes || cur_row.len() < bytes ||
+        next_row.len() < bytes || out_row.len() < bytes {
+        return -1i32
+    }
+    if width == 0u32 {
+        return 0i32
+    }
+
+    let s = if std.f32.is_nan(strength) || !std.f32.is_finite(strength) ||
+        strength < 0.0f32 {
+        0.0f32
+    } else {
+        strength
+    }
+    let s_v = std.simd.f32x4.splat(s)
+    let quarter = std.simd.f32x4.splat(0.25f32)
+    let inv255 = std.simd.f32x4.splat(1.0f32 / 255.0f32)
+
+    let x: u32 = 0u32
+    while x < width {
+        let xm = if x > 0u32 { x - 1u32 } else { 0u32 }
+        let xp = if x + 1u32 < width { x + 1u32 } else { width - 1u32 }
+        let off = x.to_u64() * 4u64
+        let c = msaa_r_load_rgba_f32x4(cur_row, off)
+        let l = msaa_r_load_rgba_f32x4(cur_row, xm.to_u64() * 4u64)
+        let r = msaa_r_load_rgba_f32x4(cur_row, xp.to_u64() * 4u64)
+        let u = msaa_r_load_rgba_f32x4(prev_row, off)
+        let d = msaa_r_load_rgba_f32x4(next_row, off)
+
+        let blur = std.simd.f32x4.mul(
+            std.simd.f32x4.add(
+                std.simd.f32x4.add(l, r),
+                std.simd.f32x4.add(u, d),
+            ),
+            quarter,
+        )
+        let mn = std.simd.f32x4.min(
+            std.simd.f32x4.min(
+                std.simd.f32x4.min(c, l),
+                std.simd.f32x4.min(r, u),
+            ),
+            d,
+        )
+        let mx = std.simd.f32x4.max(
+            std.simd.f32x4.max(
+                std.simd.f32x4.max(c, l),
+                std.simd.f32x4.max(r, u),
+            ),
+            d,
+        )
+        let contrast = std.simd.f32x4.mul(std.simd.f32x4.sub(mx, mn), inv255)
+        let boost = std.simd.f32x4.mul(contrast, s_v)
+        let delta = std.simd.f32x4.sub(c, blur)
+        let sharpened = std.simd.f32x4.add(
+            c,
+            std.simd.f32x4.mul(delta, boost),
+        )
+        let clamped = std.simd.f32x4.clamp(sharpened, 0.0f32, 255.0f32)
+        let arr = std.simd.f32x4.to_array(clamped)
+
+        out_row[off] = msaa_r_f32_to_u8(arr[0])
+        out_row[off + 1u64] = msaa_r_f32_to_u8(arr[1])
+        out_row[off + 2u64] = msaa_r_f32_to_u8(arr[2])
+        out_row[off + 3u64] = cur_row[off + 3u64]
+        x += 1u32
+    }
+    width.to_i32()
+}

@@ -1,0 +1,657 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case & Zero-Alloc Budget Tests for vp_cb_fast.blood
+// ============================================================================
+
+priv const VCB_TEST_SLOTS: u64 = 512u64
+priv const VCB_TEST_BYTES: u64 = 8192u64
+
+@overflow(wrap)
+priv fn vcb_fill_pattern(mut buf: [u8], seed: u8) {
+    let n = buf.len()
+    let i: u64 = 0u64
+    while i < n {
+        buf[i] = ((i.to_u32() * 37u32 + seed.to_u32() + 11u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn vcb_xor_slot(mut buf: [u8], slot: u32, value: u8) {
+    let off = slot.to_u64() * 16u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        buf[off + k] = buf[off + k] ^ value
+        k += 1u64
+    }
+}
+
+priv fn vcb_slot_equal(a: [u8], b: [u8], slot: u32) -> bool {
+    let off = slot.to_u64() * 16u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        if a[off + k] != b[off + k] { return false }
+        k += 1u64
+    }
+    true
+}
+
+priv fn vcb_bytes_equal(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    a.len() == b.len()
+}
+
+@overflow(wrap)
+priv fn vcb_mask_set(mut mask: [u32], slot: u32) {
+    let w = (slot >> 5u32).to_u64()
+    mask[w] = mask[w] | (1u32 << (slot & 31u32))
+}
+
+@overflow(wrap)
+priv fn vcb_mask_fill(mut mask: [u32], value: u32) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        mask[i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn vcb_hist_word(hist: [u32], entry: u32, word: u32) -> u32 {
+    hist[entry.to_u64() * 16u64 + word.to_u64()]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vcb_zero_alloc_mark(mut hist: [u32], count: u32, rlo: u32, rhi: u32) {
+    native_vcb_mark_dirty_range(mut hist, count, rlo, rhi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vcb_zero_alloc_diff_copy(
+    src: [u8],
+    mut dst: [u8],
+    dirty: [u32],
+    used: [u32],
+) -> u32 {
+    native_vcb_diff_and_copy_masked(src, mut dst, dirty, used)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vcb_zero_alloc_copy_used(src: [u8], mut dst: [u8], used: [u32]) -> u32 {
+    native_vcb_copy_used_consts(src, mut dst, used)
+}
+
+test "native_vcb_mark_dirty_range single-word ranges" {
+    let hist: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut hist, 1u32, 5u32, 12u32)
+    assert vcb_hist_word(hist, 0u32, 0u32) == 0x00001FE0u32
+    let w: u32 = 1u32
+    while w < 16u32 {
+        assert vcb_hist_word(hist, 0u32, w) == 0u32
+        w += 1u32
+    }
+
+    // OR accumulation and bit boundaries.
+    native_vcb_mark_dirty_range(mut hist, 1u32, 0u32, 0u32)
+    assert vcb_hist_word(hist, 0u32, 0u32) == 0x00001FE1u32
+    native_vcb_mark_dirty_range(mut hist, 1u32, 31u32, 31u32)
+    assert vcb_hist_word(hist, 0u32, 0u32) == 0x80001FE1u32
+
+    let h2: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h2, 1u32, 0u32, 31u32)
+    assert vcb_hist_word(h2, 0u32, 0u32) == 0xFFFFFFFFu32
+    let w2: u32 = 1u32
+    while w2 < 16u32 {
+        assert vcb_hist_word(h2, 0u32, w2) == 0u32
+        w2 += 1u32
+    }
+
+    let h3: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h3, 1u32, 30u32, 31u32)
+    assert vcb_hist_word(h3, 0u32, 0u32) == 0xC0000000u32
+
+    let h4: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h4, 1u32, 16u32, 23u32)
+    assert vcb_hist_word(h4, 0u32, 0u32) == 0x00FF0000u32
+
+    // A range inside word 1 leaves word 0 untouched.
+    let h5: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h5, 1u32, 37u32, 44u32)
+    assert vcb_hist_word(h5, 0u32, 0u32) == 0u32
+    assert vcb_hist_word(h5, 0u32, 1u32) == 0x00001FE0u32
+}
+
+test "native_vcb_mark_dirty_range multi-word ranges" {
+    let h1: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h1, 1u32, 30u32, 35u32)
+    assert vcb_hist_word(h1, 0u32, 0u32) == 0xC0000000u32
+    assert vcb_hist_word(h1, 0u32, 1u32) == 0x0000000Fu32
+    let w1: u32 = 2u32
+    while w1 < 16u32 {
+        assert vcb_hist_word(h1, 0u32, w1) == 0u32
+        w1 += 1u32
+    }
+
+    let h2: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h2, 1u32, 33u32, 511u32)
+    assert vcb_hist_word(h2, 0u32, 0u32) == 0u32
+    assert vcb_hist_word(h2, 0u32, 1u32) == 0xFFFFFFFEu32
+    let w2: u32 = 2u32
+    while w2 < 16u32 {
+        assert vcb_hist_word(h2, 0u32, w2) == 0xFFFFFFFFu32
+        w2 += 1u32
+    }
+
+    let h3: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h3, 1u32, 0u32, 64u32)
+    assert vcb_hist_word(h3, 0u32, 0u32) == 0xFFFFFFFFu32
+    assert vcb_hist_word(h3, 0u32, 1u32) == 0xFFFFFFFFu32
+    assert vcb_hist_word(h3, 0u32, 2u32) == 1u32
+    let w3: u32 = 3u32
+    while w3 < 16u32 {
+        assert vcb_hist_word(h3, 0u32, w3) == 0u32
+        w3 += 1u32
+    }
+
+    let h4: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h4, 1u32, 31u32, 32u32)
+    assert vcb_hist_word(h4, 0u32, 0u32) == 0x80000000u32
+    assert vcb_hist_word(h4, 0u32, 1u32) == 1u32
+
+    let h5: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h5, 1u32, 0u32, 511u32)
+    let w5: u32 = 0u32
+    while w5 < 16u32 {
+        assert vcb_hist_word(h5, 0u32, w5) == 0xFFFFFFFFu32
+        w5 += 1u32
+    }
+}
+
+test "native_vcb_mark_dirty_range ORs across history entries and clamps invalid ranges" {
+    let hist: [u32; 128] = [0u32; 128]
+    // Seed each entry with sentinels in words 0 and 15.
+    let e: u32 = 0u32
+    while e < 8u32 {
+        let base = e.to_u64() * 16u64
+        hist[base] = 1u32
+        hist[base + 15u64] = 0x80000000u32
+        e += 1u32
+    }
+    native_vcb_mark_dirty_range(mut hist, 8u32, 4u32, 40u32)
+    let e2: u32 = 0u32
+    while e2 < 8u32 {
+        assert vcb_hist_word(hist, e2, 0u32) == 0xFFFFFFF1u32
+        assert vcb_hist_word(hist, e2, 1u32) == 0x000001FFu32
+        assert vcb_hist_word(hist, e2, 15u32) == 0x80000000u32
+        let w: u32 = 2u32
+        while w < 15u32 {
+            assert vcb_hist_word(hist, e2, w) == 0u32
+            w += 1u32
+        }
+        e2 += 1u32
+    }
+
+    // hist_count = 3 only touches the first 3 entries.
+    let h3: [u32; 128] = [0u32; 128]
+    native_vcb_mark_dirty_range(mut h3, 3u32, 5u32, 12u32)
+    let e3: u32 = 0u32
+    while e3 < 8u32 {
+        let expected = if e3 < 3u32 { 0x00001FE0u32 } else { 0u32 }
+        assert vcb_hist_word(h3, e3, 0u32) == expected
+        e3 += 1u32
+    }
+
+    // hist_count = 0 is a no-op.
+    let h0: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut h0, 0u32, 0u32, 511u32)
+    assert vcb_hist_word(h0, 0u32, 0u32) == 0u32
+    assert vcb_hist_word(h0, 0u32, 15u32) == 0u32
+
+    // hist_count > 8 and oversized counts clamp to available entries.
+    let h8: [u32; 128] = [0u32; 128]
+    native_vcb_mark_dirty_range(mut h8, 12u32, 100u32, 100u32)
+    let e8: u32 = 0u32
+    while e8 < 8u32 {
+        assert vcb_hist_word(h8, e8, 3u32) == (1u32 << 4u32)
+        e8 += 1u32
+    }
+    let h2: [u32; 32] = [0u32; 32]
+    native_vcb_mark_dirty_range(mut h2, 8u32, 100u32, 100u32)
+    assert vcb_hist_word(h2, 0u32, 3u32) == (1u32 << 4u32)
+    assert vcb_hist_word(h2, 1u32, 3u32) == (1u32 << 4u32)
+
+    // Invalid ranges mark all 16 words dirty in every history entry.
+    let hi: [u32; 32] = [0u32; 32]
+    hi[0] = 0x12345678u32
+    hi[15] = 0x9ABCDEF0u32
+    native_vcb_mark_dirty_range(mut hi, 2u32, 10u32, 5u32)
+    let ei: u32 = 0u32
+    while ei < 2u32 {
+        let w: u32 = 0u32
+        while w < 16u32 {
+            assert vcb_hist_word(hi, ei, w) == 0xFFFFFFFFu32
+            w += 1u32
+        }
+        ei += 1u32
+    }
+    let hi2: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut hi2, 1u32, 0u32, 512u32)
+    assert vcb_hist_word(hi2, 0u32, 0u32) == 0xFFFFFFFFu32
+    assert vcb_hist_word(hi2, 0u32, 15u32) == 0xFFFFFFFFu32
+    let hi3: [u32; 16] = [0u32; 16]
+    native_vcb_mark_dirty_range(mut hi3, 1u32, 512u32, 512u32)
+    assert vcb_hist_word(hi3, 0u32, 8u32) == 0xFFFFFFFFu32
+}
+
+test "native_vcb_diff_and_copy_masked zero-change and mask filtering" {
+    let src: [u8; 8192] = [0u8; 8192]
+    let dst: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src, 7u8)
+    vcb_fill_pattern(mut dst, 7u8)
+
+    let dirty: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let used: [u32; 16] = [0xFFFFFFFFu32; 16]
+    assert native_vcb_diff_and_copy_masked(src, mut dst, dirty, used) == 0u32
+    assert vcb_bytes_equal(src, dst)
+
+    // No active bits => no work even when src differs.
+    vcb_xor_slot(mut src, 7u32, 0x5Au8)
+    let empty: [u32; 16] = [0u32; 16]
+    assert native_vcb_diff_and_copy_masked(src, mut dst, empty, used) == 0u32
+    assert !vcb_slot_equal(src, dst, 7u32)
+    assert native_vcb_diff_and_copy_masked(src, mut dst, dirty, empty) == 0u32
+    assert !vcb_slot_equal(src, dst, 7u32)
+
+    // Only dirty & used bits are considered.
+    let dirty7: [u32; 16] = [0u32; 16]
+    let used7: [u32; 16] = [0u32; 16]
+    let used8: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut dirty7, 7u32)
+    vcb_mask_set(mut used7, 7u32)
+    vcb_mask_set(mut used8, 8u32)
+    assert native_vcb_diff_and_copy_masked(src, mut dst, dirty7, used8) == 0u32
+    assert !vcb_slot_equal(src, dst, 7u32)
+
+    vcb_xor_slot(mut src, 8u32, 0x33u8)
+    assert native_vcb_diff_and_copy_masked(src, mut dst, dirty7, used7) == 1u32
+    assert vcb_slot_equal(src, dst, 7u32)
+    assert !vcb_slot_equal(src, dst, 8u32)
+
+    // Slot 8 is used but not dirty; still not copied.
+    let dirty8: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut dirty8, 8u32)
+    assert native_vcb_diff_and_copy_masked(src, mut dst, dirty8, used8) == 1u32
+    assert vcb_slot_equal(src, dst, 8u32)
+}
+
+test "native_vcb_diff_and_copy_masked partial change and sparse/dense masks" {
+    let changed_slots: [u32; 12] = [
+        0u32, 5u32, 31u32, 32u32, 63u32, 64u32,
+        127u32, 200u32, 255u32, 256u32, 400u32, 511u32,
+    ]
+    let src: [u8; 8192] = [0u8; 8192]
+    let dst: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src, 19u8)
+    vcb_fill_pattern(mut dst, 19u8)
+
+    let dirty: [u32; 16] = [0u32; 16]
+    let used: [u32; 16] = [0u32; 16]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let slot = changed_slots[i]
+        vcb_xor_slot(mut src, slot, 0xA5u8)
+        vcb_mask_set(mut dirty, slot)
+        vcb_mask_set(mut used, slot)
+        i += 1u64
+    }
+    // Extra dirty-only and used-only bits must not affect the result.
+    vcb_mask_set(mut dirty, 1u32)
+    vcb_mask_set(mut dirty, 2u32)
+    vcb_mask_set(mut dirty, 300u32)
+    vcb_mask_set(mut dirty, 401u32)
+    vcb_mask_set(mut used, 3u32)
+    vcb_mask_set(mut used, 4u32)
+    vcb_mask_set(mut used, 300u32)
+    vcb_mask_set(mut used, 401u32)
+
+    assert native_vcb_diff_and_copy_masked(src, mut dst, dirty, used) == 12u32
+    let j: u64 = 0u64
+    while j < 12u64 {
+        assert vcb_slot_equal(src, dst, changed_slots[j])
+        j += 1u64
+    }
+    // Second pass sees identical contents and reports zero changes.
+    assert native_vcb_diff_and_copy_masked(src, mut dst, dirty, used) == 0u32
+    assert vcb_bytes_equal(src, dst)
+
+    // Dense all-slot change.
+    let src_all: [u8; 8192] = [0u8; 8192]
+    let dst_all: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src_all, 23u8)
+    vcb_fill_pattern(mut dst_all, 41u8)
+    let all: [u32; 16] = [0xFFFFFFFFu32; 16]
+    assert native_vcb_diff_and_copy_masked(src_all, mut dst_all, all, all) == 512u32
+    assert vcb_bytes_equal(src_all, dst_all)
+    assert native_vcb_diff_and_copy_masked(src_all, mut dst_all, all, all) == 0u32
+
+    // Sparse even-slot used mask across dense dirty mask.
+    let src_even: [u8; 8192] = [0u8; 8192]
+    let dst_even: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src_even, 29u8)
+    vcb_fill_pattern(mut dst_even, 31u8)
+    let even: [u32; 16] = [0u32; 16]
+    let s: u32 = 0u32
+    while s < 512u32 {
+        if (s & 1u32) == 0u32 {
+            vcb_mask_set(mut even, s)
+        }
+        s += 1u32
+    }
+    assert native_vcb_diff_and_copy_masked(src_even, mut dst_even, all, even) == 256u32
+    let k: u32 = 0u32
+    while k < 512u32 {
+        if (k & 1u32) == 0u32 {
+            assert vcb_slot_equal(src_even, dst_even, k)
+        } else {
+            assert !vcb_slot_equal(src_even, dst_even, k)
+        }
+        k += 1u32
+    }
+}
+
+test "native_vcb_diff_and_copy_masked adjacent-pair coalescing and accurate counts" {
+    let src: [u8; 8192] = [0u8; 8192]
+    let dst: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src, 5u8)
+    vcb_fill_pattern(mut dst, 5u8)
+
+    // Same-word adjacent pair [10, 11].
+    let pair10: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut pair10, 10u32)
+    vcb_mask_set(mut pair10, 11u32)
+
+    vcb_xor_slot(mut src, 10u32, 0x11u8)
+    assert native_vcb_diff_and_copy_masked(src, mut dst, pair10, pair10) == 1u32
+    assert vcb_slot_equal(src, dst, 10u32)
+    assert vcb_slot_equal(src, dst, 11u32)
+
+    vcb_fill_pattern(mut src, 5u8)
+    vcb_fill_pattern(mut dst, 5u8)
+    vcb_xor_slot(mut src, 11u32, 0x22u8)
+    assert native_vcb_diff_and_copy_masked(src, mut dst, pair10, pair10) == 1u32
+    assert vcb_slot_equal(src, dst, 10u32)
+    assert vcb_slot_equal(src, dst, 11u32)
+
+    vcb_fill_pattern(mut src, 5u8)
+    vcb_fill_pattern(mut dst, 5u8)
+    vcb_xor_slot(mut src, 10u32, 0x44u8)
+    vcb_xor_slot(mut src, 11u32, 0x44u8)
+    assert native_vcb_diff_and_copy_masked(src, mut dst, pair10, pair10) == 2u32
+    assert vcb_slot_equal(src, dst, 10u32)
+    assert vcb_slot_equal(src, dst, 11u32)
+
+    // Cross-word adjacent pair [31, 32].
+    let src2: [u8; 8192] = [0u8; 8192]
+    let dst2: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src2, 9u8)
+    vcb_fill_pattern(mut dst2, 9u8)
+    let pair31: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut pair31, 31u32)
+    vcb_mask_set(mut pair31, 32u32)
+    vcb_xor_slot(mut src2, 31u32, 0x55u8)
+    vcb_xor_slot(mut src2, 32u32, 0x66u8)
+    assert native_vcb_diff_and_copy_masked(src2, mut dst2, pair31, pair31) == 2u32
+    assert vcb_slot_equal(src2, dst2, 31u32)
+    assert vcb_slot_equal(src2, dst2, 32u32)
+
+    // Only the upper half of the cross-word pair changed.
+    vcb_fill_pattern(mut dst2, 9u8)
+    let src2b: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src2b, 9u8)
+    vcb_xor_slot(mut src2b, 32u32, 0x77u8)
+    assert native_vcb_diff_and_copy_masked(src2b, mut dst2, pair31, pair31) == 1u32
+    assert vcb_slot_equal(src2b, dst2, 32u32)
+
+    // Final-slot adjacent pair [510, 511].
+    let src3: [u8; 8192] = [0u8; 8192]
+    let dst3: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src3, 13u8)
+    vcb_fill_pattern(mut dst3, 13u8)
+    let pair510: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut pair510, 510u32)
+    vcb_mask_set(mut pair510, 511u32)
+    vcb_xor_slot(mut src3, 510u32, 0x88u8)
+    vcb_xor_slot(mut src3, 511u32, 0x99u8)
+    assert native_vcb_diff_and_copy_masked(src3, mut dst3, pair510, pair510) == 2u32
+    assert vcb_slot_equal(src3, dst3, 510u32)
+    assert vcb_slot_equal(src3, dst3, 511u32)
+
+    // Three-slot run [20, 21, 22]: pair (20,21) + single 22.
+    let src4: [u8; 8192] = [0u8; 8192]
+    let dst4: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src4, 17u8)
+    vcb_fill_pattern(mut dst4, 17u8)
+    let run20: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut run20, 20u32)
+    vcb_mask_set(mut run20, 21u32)
+    vcb_mask_set(mut run20, 22u32)
+    vcb_xor_slot(mut src4, 21u32, 0xAAu8)
+    vcb_xor_slot(mut src4, 22u32, 0xBBu8)
+    assert native_vcb_diff_and_copy_masked(src4, mut dst4, run20, run20) == 2u32
+    assert vcb_slot_equal(src4, dst4, 21u32)
+    assert vcb_slot_equal(src4, dst4, 22u32)
+
+    // Adjacent dirty slots but only one used: intersection has one slot.
+    let src5: [u8; 8192] = [0u8; 8192]
+    let dst5: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src5, 21u8)
+    vcb_fill_pattern(mut dst5, 21u8)
+    let dirty_pair: [u32; 16] = [0u32; 16]
+    let used_one: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut dirty_pair, 10u32)
+    vcb_mask_set(mut dirty_pair, 11u32)
+    vcb_mask_set(mut used_one, 11u32)
+    vcb_xor_slot(mut src5, 10u32, 0xCCu8)
+    vcb_xor_slot(mut src5, 11u32, 0xDDu8)
+    assert native_vcb_diff_and_copy_masked(src5, mut dst5, dirty_pair, used_one) == 1u32
+    assert !vcb_slot_equal(src5, dst5, 10u32)
+    assert vcb_slot_equal(src5, dst5, 11u32)
+
+    // Non-adjacent bits 10 and 12 use independent 16-byte compares.
+    let src6: [u8; 8192] = [0u8; 8192]
+    let dst6: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src6, 25u8)
+    vcb_fill_pattern(mut dst6, 25u8)
+    let gap: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut gap, 10u32)
+    vcb_mask_set(mut gap, 12u32)
+    vcb_xor_slot(mut src6, 10u32, 0x12u8)
+    vcb_xor_slot(mut src6, 12u32, 0x34u8)
+    assert native_vcb_diff_and_copy_masked(src6, mut dst6, gap, gap) == 2u32
+    assert vcb_slot_equal(src6, dst6, 10u32)
+    assert vcb_slot_equal(src6, dst6, 12u32)
+    assert vcb_slot_equal(src6, dst6, 11u32)
+}
+
+test "native_vcb_copy_used_consts sparse, dense and run coalescing" {
+    let src: [u8; 8192] = [0u8; 8192]
+    let dst: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src, 1u8)
+    vcb_fill_pattern(mut dst, 2u8)
+
+    let empty: [u32; 16] = [0u32; 16]
+    assert native_vcb_copy_used_consts(src, mut dst, empty) == 0u32
+    assert !vcb_slot_equal(src, dst, 0u32)
+
+    // Single slots at both ends.
+    let one0: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut one0, 0u32)
+    assert native_vcb_copy_used_consts(src, mut dst, one0) == 1u32
+    assert vcb_slot_equal(src, dst, 0u32)
+    assert !vcb_slot_equal(src, dst, 1u32)
+
+    let one511: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut one511, 511u32)
+    assert native_vcb_copy_used_consts(src, mut dst, one511) == 1u32
+    assert vcb_slot_equal(src, dst, 511u32)
+    assert !vcb_slot_equal(src, dst, 510u32)
+
+    // Sparse mask.
+    let src_s: [u8; 8192] = [0u8; 8192]
+    let dst_s: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src_s, 3u8)
+    vcb_fill_pattern(mut dst_s, 4u8)
+    let sparse: [u32; 16] = [0u32; 16]
+    let sparse_slots: [u32; 8] = [0u32, 5u32, 31u32, 32u32, 100u32, 255u32, 256u32, 511u32]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        vcb_mask_set(mut sparse, sparse_slots[i])
+        i += 1u64
+    }
+    assert native_vcb_copy_used_consts(src_s, mut dst_s, sparse) == 8u32
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert vcb_slot_equal(src_s, dst_s, sparse_slots[j])
+        j += 1u64
+    }
+    assert !vcb_slot_equal(src_s, dst_s, 1u32)
+    assert !vcb_slot_equal(src_s, dst_s, 6u32)
+    assert !vcb_slot_equal(src_s, dst_s, 33u32)
+    assert !vcb_slot_equal(src_s, dst_s, 510u32)
+
+    // Dense all-slots copy, and copy still reports 512 when src == dst.
+    let src_d: [u8; 8192] = [0u8; 8192]
+    let dst_d: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src_d, 6u8)
+    vcb_fill_pattern(mut dst_d, 7u8)
+    let all: [u32; 16] = [0xFFFFFFFFu32; 16]
+    assert native_vcb_copy_used_consts(src_d, mut dst_d, all) == 512u32
+    assert vcb_bytes_equal(src_d, dst_d)
+    assert native_vcb_copy_used_consts(src_d, mut dst_d, all) == 512u32
+
+    // Contiguous runs of several lengths exercise unrolled 32-byte stores,
+    // single 32-byte stores, and odd 16-byte tails.
+    let run_lengths: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 7u32, 8u32, 9u32, 11u32]
+    let r: u64 = 0u64
+    while r < 8u64 {
+        let src_r: [u8; 8192] = [0u8; 8192]
+        let dst_r: [u8; 8192] = [0u8; 8192]
+        vcb_fill_pattern(mut src_r, 11u8)
+        vcb_fill_pattern(mut dst_r, 12u8)
+        let mask: [u32; 16] = [0u32; 16]
+        let len = run_lengths[r]
+        let s: u32 = 0u32
+        while s < len {
+            vcb_mask_set(mut mask, s)
+            s += 1u32
+        }
+        assert native_vcb_copy_used_consts(src_r, mut dst_r, mask) == len
+        let k: u32 = 0u32
+        while k < len {
+            assert vcb_slot_equal(src_r, dst_r, k)
+            k += 1u32
+        }
+        if len < 512u32 {
+            assert !vcb_slot_equal(src_r, dst_r, len)
+        }
+        r += 1u64
+    }
+
+    // Runs crossing word boundaries and ending at slot 511.
+    let src_b: [u8; 8192] = [0u8; 8192]
+    let dst_b: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src_b, 13u8)
+    vcb_fill_pattern(mut dst_b, 14u8)
+    let mask_b: [u32; 16] = [0u32; 16]
+    // [30..35] (6 slots), [63..65] (2 slots), [500..512] (12 slots).
+    let sb: u32 = 30u32
+    while sb < 36u32 {
+        vcb_mask_set(mut mask_b, sb)
+        sb += 1u32
+    }
+    let sb2: u32 = 63u32
+    while sb2 < 65u32 {
+        vcb_mask_set(mut mask_b, sb2)
+        sb2 += 1u32
+    }
+    let sb3: u32 = 500u32
+    while sb3 < 512u32 {
+        vcb_mask_set(mut mask_b, sb3)
+        sb3 += 1u32
+    }
+    assert native_vcb_copy_used_consts(src_b, mut dst_b, mask_b) == 20u32
+    let kb: u32 = 0u32
+    while kb < 512u32 {
+        let used_slot = (kb >= 30u32 && kb < 36u32) ||
+            (kb >= 63u32 && kb < 65u32) ||
+            (kb >= 500u32 && kb < 512u32)
+        if used_slot {
+            assert vcb_slot_equal(src_b, dst_b, kb)
+        } else {
+            assert !vcb_slot_equal(src_b, dst_b, kb)
+        }
+        kb += 1u32
+    }
+}
+
+test "vp_cb_fast kernels respect short buffers and run zero-allocation" {
+    // Short slices only expose complete 16-byte slots.
+    let src_short: [u8; 64] = [0u8; 64]
+    let dst_short: [u8; 64] = [0u8; 64]
+    vcb_fill_pattern(mut src_short, 1u8)
+    vcb_fill_pattern(mut dst_short, 2u8)
+    let used_short: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut used_short, 0u32)
+    vcb_mask_set(mut used_short, 1u32)
+    vcb_mask_set(mut used_short, 2u32)
+    vcb_mask_set(mut used_short, 4u32)
+    assert native_vcb_copy_used_consts(src_short, mut dst_short, used_short) == 3u32
+    assert vcb_slot_equal(src_short, dst_short, 0u32)
+    assert vcb_slot_equal(src_short, dst_short, 1u32)
+    assert vcb_slot_equal(src_short, dst_short, 2u32)
+    assert !vcb_slot_equal(src_short, dst_short, 3u32)
+
+    let src_short2: [u8; 64] = [0u8; 64]
+    let dst_short2: [u8; 64] = [0u8; 64]
+    vcb_fill_pattern(mut src_short2, 3u8)
+    vcb_fill_pattern(mut dst_short2, 4u8)
+    let dirty_short: [u32; 16] = [0u32; 16]
+    vcb_mask_set(mut dirty_short, 0u32)
+    vcb_mask_set(mut dirty_short, 1u32)
+    vcb_mask_set(mut dirty_short, 2u32)
+    assert native_vcb_diff_and_copy_masked(src_short2, mut dst_short2, dirty_short, used_short) == 3u32
+    assert vcb_slot_equal(src_short2, dst_short2, 0u32)
+    assert vcb_slot_equal(src_short2, dst_short2, 1u32)
+    assert vcb_slot_equal(src_short2, dst_short2, 2u32)
+    assert !vcb_slot_equal(src_short2, dst_short2, 3u32)
+
+    // Empty slices are safe no-ops.
+    let empty_src: [u8; 0] = []
+    let empty_dst: [u8; 0] = []
+    assert native_vcb_copy_used_consts(empty_src, mut empty_dst, used_short) == 0u32
+    assert native_vcb_diff_and_copy_masked(empty_src, mut empty_dst, dirty_short, used_short) == 0u32
+
+    // Zero heap allocation under @budget(max_heap_allocs: 0).
+    let src: [u8; 8192] = [0u8; 8192]
+    let dst: [u8; 8192] = [0u8; 8192]
+    vcb_fill_pattern(mut src, 3u8)
+    vcb_fill_pattern(mut dst, 4u8)
+    let dirty: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let used: [u32; 16] = [0xFFFFFFFFu32; 16]
+    let hist: [u32; 128] = [0u32; 128]
+
+    vcb_zero_alloc_mark(mut hist, 8u32, 17u32, 300u32)
+    assert vcb_hist_word(hist, 0u32, 0u32) == 0xFFFE0000u32
+    assert vcb_hist_word(hist, 7u32, 9u32) == 0x00001FFFu32
+
+    assert vcb_zero_alloc_diff_copy(src, mut dst, dirty, used) == 512u32
+    assert vcb_bytes_equal(src, dst)
+    assert vcb_zero_alloc_diff_copy(src, mut dst, dirty, used) == 0u32
+    assert vcb_zero_alloc_copy_used(src, mut dst, used) == 512u32
+}

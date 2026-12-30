@@ -1,0 +1,288 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Fast RSX FIFO vertex-program constant-buffer hot-path kernels
+//
+// Mirrors the Wave 48B VCB_DEDUP / dirty_mask[16] hot path in
+// ps3recomp/libs/video/rsx_d3d12_backend.c (vp_record_cb):
+//   - 8-entry history of 16-word (512-bit) dirty masks, one bit per 16-byte
+//     vertex constant slot
+//   - AVX2-style 256-bit constant comparison / copying for the 512 constant
+//     slots (8192 bytes total)
+//   - coalesced used-constant copies for shader-specific cuse[] masks
+//
+// Every kernel is branch-minimized, SIMD-backed, and performs zero heap
+// allocation.
+// ============================================================================
+
+priv const VCB_WORDS: u32 = 16u32
+priv const VCB_SLOTS: u32 = 512u32
+priv const VCB_HIST_MAX: u32 = 8u32
+priv const VCB_SLOT_BYTES: u64 = 16u64
+priv const VCB_BYTES: u64 = 8192u64
+
+// ----------------------------------------------------------------------------
+// Mark the dirty bit range [rlo..=rhi] across `hist_count` (up to 8) history
+// dirty masks. Each mask is 16 u32 words (512 bits, one bit per constant slot)
+// and masks are packed contiguously at stride 16 words.
+//
+// An invalid range (rlo > rhi or rhi >= 512) marks every word dirty, matching
+// the reference memset(dirty_mask, 0xFF, 64) fallback.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vcb_mark_dirty_range(
+    mut hist_masks: [u32],
+    hist_count: u32,
+    rlo: u32,
+    rhi: u32,
+) {
+    let cap64 = hist_masks.len() / VCB_WORDS.to_u64()
+    let cap = if cap64 > VCB_HIST_MAX.to_u64() {
+        VCB_HIST_MAX
+    } else {
+        cap64.to_u32()
+    }
+    let entries = if hist_count < cap { hist_count } else { cap }
+    if entries == 0u32 { return }
+
+    // Invalid range: all 16 words of every history entry become 0xFFFFFFFF.
+    if rlo > rhi || rhi >= VCB_SLOTS {
+        let all_ones = std.simd.u32x8.splat(0xFFFFFFFFu32)
+        let h: u32 = 0u32
+        while h < entries {
+            let base = h.to_u64() * VCB_WORDS.to_u64()
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, base)
+            std.simd.u32x8.store_slice(all_ones, mut hist_masks, base + 8u64)
+            h += 1u32
+        }
+        return
+    }
+
+    let w0 = rlo >> 5u32
+    let w1 = rhi >> 5u32
+    let lo_bit = rlo & 31u32
+    let hi_bit = rhi & 31u32
+    // Bits [lo_bit..=31] and [0..=hi_bit], both branchless for 0 <= bit <= 31.
+    let lo_mask = 0xFFFFFFFFu32 << lo_bit
+    let hi_mask = 0xFFFFFFFFu32 >> (31u32 - hi_bit)
+
+    if w0 == w1 {
+        let word_mask = lo_mask & hi_mask
+        let h: u32 = 0u32
+        while h < entries {
+            let idx = h.to_u64() * VCB_WORDS.to_u64() + w0.to_u64()
+            hist_masks[idx] = hist_masks[idx] | word_mask
+            h += 1u32
+        }
+        return
+    }
+
+    // Multi-word range: partial first word, full interior words, partial last.
+    let h: u32 = 0u32
+    while h < entries {
+        let base = h.to_u64() * VCB_WORDS.to_u64()
+        let first = base + w0.to_u64()
+        hist_masks[first] = hist_masks[first] | lo_mask
+        let wi = w0 + 1u32
+        while wi < w1 {
+            hist_masks[base + wi.to_u64()] = 0xFFFFFFFFu32
+            wi += 1u32
+        }
+        let last = base + w1.to_u64()
+        hist_masks[last] = hist_masks[last] | hi_mask
+        h += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Diff and copy only the active dirty constant slots.
+//
+// For each 32-bit mask word, only the set bits of
+// `(dirty_mask16[w] & used_mask16[w])` are visited using `trailing_zeros`.
+// Adjacent active slots are compared as a 32-byte pair with
+// `std.simd.u32x8`; isolated slots use `std.simd.u32x4`. Only slots whose
+// contents differ from `dst` are copied from `src`.
+//
+// Returns the number of modified 16-byte constant slots (0 means every active
+// dirty slot already matches `src`, so the caller can skip the WC upload).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vcb_diff_and_copy_masked(
+    src: [u8],
+    mut dst: [u8],
+    dirty_mask16: [u32],
+    used_mask16: [u32],
+) -> u32 {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    let min_len = if src_len < dst_len { src_len } else { dst_len }
+    let max_slots = min_len / VCB_SLOT_BYTES
+    if max_slots > VCB_SLOTS.to_u64() {
+        max_slots = VCB_SLOTS.to_u64()
+    }
+
+    let dirty_words = dirty_mask16.len()
+    let used_words = used_mask16.len()
+    let mask_words = if dirty_words < used_words { dirty_words } else { used_words }
+    let mask_slots = mask_words * 32u64
+    if max_slots > mask_slots {
+        max_slots = mask_slots
+    }
+    let slot_limit = max_slots.to_u32()
+    if slot_limit == 0u32 { return 0u32 }
+
+    // Materialize active bits so cross-word adjacent pairs coalesce cleanly.
+    let active: [u32; 16] = [0u32; 16]
+    let word_limit = (slot_limit + 31u32) >> 5u32
+    let wi: u32 = 0u32
+    while wi < word_limit {
+        let word = dirty_mask16[wi.to_u64()] & used_mask16[wi.to_u64()]
+        let base_slot = wi << 5u32
+        let remaining = slot_limit - base_slot
+        active[wi.to_u64()] = if remaining >= 32u32 {
+            word
+        } else {
+            word & ((1u32 << remaining) - 1u32)
+        }
+        wi += 1u32
+    }
+
+    let changed: u32 = 0u32
+    let w: u32 = 0u32
+    while w < word_limit {
+        let bits = active[w.to_u64()]
+        while bits != 0u32 {
+            let bit = std.u32.trailing_zeros(bits)
+            let slot = (w << 5u32) + bit
+            let off = slot.to_u64() << 4u64
+
+            let next_adjacent = if bit < 31u32 {
+                ((bits >> (bit + 1u32)) & 1u32) != 0u32
+            } else if w < 15u32 {
+                (active[(w + 1u32).to_u64()] & 1u32) != 0u32
+            } else {
+                false
+            }
+
+            if next_adjacent {
+                // 32-byte pair compare; count each changed 16-byte half.
+                let sv = std.simd.u32x8.load(src, off)
+                let dv = std.simd.u32x8.load(dst, off)
+                let diff = std.simd.boolx8.bitmask(sv != dv)
+                if diff != 0u32 {
+                    std.simd.u32x8.store(sv, mut dst, off)
+                    if (diff & 0x0Fu32) != 0u32 { changed += 1u32 }
+                    if (diff & 0xF0u32) != 0u32 { changed += 1u32 }
+                }
+                if bit < 31u32 {
+                    bits = bits & (0xFFFFFFFFu32 ^ (3u32 << bit))
+                } else {
+                    bits = 0u32
+                    let next_w = (w + 1u32).to_u64()
+                    active[next_w] = active[next_w] & 0xFFFFFFFEu32
+                }
+            } else {
+                let sv = std.simd.u32x4.load(src, off)
+                let dv = std.simd.u32x4.load(dst, off)
+                if std.simd.boolx4.bitmask(sv != dv) != 0u32 {
+                    std.simd.u32x4.store(sv, mut dst, off)
+                    changed += 1u32
+                }
+                bits = bits & (0xFFFFFFFFu32 ^ (1u32 << bit))
+            }
+        }
+        w += 1u32
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// Copy only the active constant slots set in `used_mask16`.
+//
+// Consecutive active slots are coalesced into runs: even pairs are stored with
+// 32-byte `std.simd.u32x8` stores (four-pair unrolled for long runs), and an
+// odd trailing slot uses a 16-byte `std.simd.u32x4` store.
+//
+// Returns the total number of 16-byte constant slots copied.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vcb_copy_used_consts(
+    src: [u8],
+    mut dst: [u8],
+    used_mask16: [u32],
+) -> u32 {
+    let src_len = src.len()
+    let dst_len = dst.len()
+    let min_len = if src_len < dst_len { src_len } else { dst_len }
+    let max_slots = min_len / VCB_SLOT_BYTES
+    if max_slots > VCB_SLOTS.to_u64() {
+        max_slots = VCB_SLOTS.to_u64()
+    }
+    let mask_slots = used_mask16.len() * 32u64
+    if max_slots > mask_slots {
+        max_slots = mask_slots
+    }
+    let slot_limit = max_slots.to_u32()
+    if slot_limit == 0u32 { return 0u32 }
+
+    let copied: u32 = 0u32
+    let slot: u32 = 0u32
+    while slot < slot_limit {
+        let word = used_mask16[(slot >> 5u32).to_u64()] >> (slot & 31u32)
+        if word == 0u32 {
+            slot = (slot | 31u32) + 1u32
+            continue
+        }
+        slot += std.u32.trailing_zeros(word)
+        if slot >= slot_limit { break }
+        let run_start = slot
+
+        // Find the first inactive slot at or after run_start + 1.
+        let j = run_start + 1u32
+        while j < slot_limit {
+            let shifted = used_mask16[(j >> 5u32).to_u64()] >> (j & 31u32)
+            let zero_bits = 0xFFFFFFFFu32 ^ shifted
+            if zero_bits != 0u32 {
+                j += std.u32.trailing_zeros(zero_bits)
+                break
+            }
+            j = (j | 31u32) + 1u32
+        }
+        let run_end = if j > slot_limit { slot_limit } else { j }
+
+        let s = run_start
+        while s + 8u32 <= run_end {
+            let off = s.to_u64() << 4u64
+            let v0 = std.simd.u32x8.load(src, off)
+            let v1 = std.simd.u32x8.load(src, off + 32u64)
+            let v2 = std.simd.u32x8.load(src, off + 64u64)
+            let v3 = std.simd.u32x8.load(src, off + 96u64)
+            std.simd.u32x8.store(v0, mut dst, off)
+            std.simd.u32x8.store(v1, mut dst, off + 32u64)
+            std.simd.u32x8.store(v2, mut dst, off + 64u64)
+            std.simd.u32x8.store(v3, mut dst, off + 96u64)
+            s += 8u32
+        }
+        while s + 2u32 <= run_end {
+            let off = s.to_u64() << 4u64
+            let v = std.simd.u32x8.load(src, off)
+            std.simd.u32x8.store(v, mut dst, off)
+            s += 2u32
+        }
+        if s < run_end {
+            let off = s.to_u64() << 4u64
+            let v = std.simd.u32x4.load(src, off)
+            std.simd.u32x4.store(v, mut dst, off)
+        }
+
+        copied += run_end - run_start
+        slot = run_end
+    }
+    copied
+}

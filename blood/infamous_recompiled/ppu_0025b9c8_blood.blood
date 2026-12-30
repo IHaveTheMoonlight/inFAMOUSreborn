@@ -1,0 +1,871 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable Blood 0.0.28 rewrites of the 0025xxxx render/state cluster from
+// infamous-recomp/ppu_native_hot.h:
+//
+//   1. native_ppu_0025aa18_submit        -- ppu_native_0025AA18 (L5350-5402)
+//   2. native_ppu_0025b7d8_scan          -- ppu_native_0025B7D8 (L8486-8565)
+//   3. native_ppu_0025b9c8_setup         -- ppu_native_0025B9C8 (L9105-9227)
+//   4. native_ppu_0025cd40_copy_vertices -- ppu_native_0025CD40 (L9531-9629)
+//
+// Every kernel operates directly on a flat guest-memory byte slice (`vm`,
+// guest EA == byte offset), uses portable std.bytes big-endian accessors,
+// performs zero heap allocations, and applies wrapping 32-bit PPC address and
+// arithmetic semantics.  CPU stack-frame save/restore is outside these kernels.
+// Every direct guest access is bounds-checked against `vm.len()`; an
+// out-of-bounds access returns PPU0025_STATUS_OOB (-1) instead of trapping.
+//
+// Calls into external lifted functions are represented by explicit zero-
+// allocation function hooks.  Each hook receives the exact argument values the
+// lifted code places in the guest registers at that call site, and may mutate
+// `vm` to model the callee's guest-memory effects.  Values that the lifted
+// function reloads from `ctx` after a call (r4/r9/cr) are returned by the hook
+// result records, so call ordering and post-call reloads remain 1:1.
+//
+// Guest words are big-endian; 32-bit guest addresses wrap modulo 2^32.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared status codes
+// ----------------------------------------------------------------------------
+
+pub const PPU0025_STATUS_OK: i32 = 0i32
+pub const PPU0025_STATUS_OOB: i32 = -1i32
+
+// ----------------------------------------------------------------------------
+// Shared bounds-checked guest-memory helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_range_ok(vm: [u8], ea: u32, width: u64) -> bool {
+    ea.to_u64() + width <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_ld_u8(vm: [u8], ea: u32) -> u8 {
+    vm[ea.to_u64()]
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_ld_u16(vm: [u8], ea: u32) -> u16 {
+    std.bytes.load_u16_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_ld_u32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_ld_u64(vm: [u8], ea: u32) -> u64 {
+    std.bytes.load_u64_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_st_u32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+// PPC CR0 field encoding for cmpwi/cmpw: LT=8, GT=4, EQ=2, SO=1.
+@inline
+@overflow(wrap)
+priv fn ppu0025_cr_s32(a: i32, b: i32) -> u32 {
+    if a < b {
+        8u32
+    } else if a > b {
+        4u32
+    } else {
+        2u32
+    }
+}
+
+// ============================================================================
+// 1. func_0025AA18 -- per-frame object submit helper
+// ============================================================================
+//
+// Lifted memory flow:
+//   r9   = be32[obj + 0x08]
+//   r30  = be32[toc - 0x7C2C]
+//   r4   = be32[r9 + 0x50]                 (raw signed count)
+//   if signed(r4) > 0:
+//       func_003D6130(r3 = be32[r9 + 0x4C],
+//                     r4 = r4 & 0xFF,
+//                     r5 = be32[r30 - 0x7FD4])
+//   r31  = be32[r30 - 0x7FF8]
+//   r0   = be32[r31 + 0x7D4]
+//   if r0 != 0:
+//       func_0041A1B0(r3 = be32[be32[r30 - 0x7FD8]])
+//       be32[r31 + 0x7D4] = 0
+//
+// Note the gate tests the *unmasked* signed 32-bit count while the call passes
+// only its low 8 bits (ppc_rldicl r4, 0, 56).
+// ============================================================================
+
+@derive(Copy)
+pub struct Ppu0025AA18Hooks {
+    // func_003D6130(command_obj_ea, count_u8, source_ea) -> status.
+    // native_ppu_003d6130_emit has this exact signature.
+    pub emit_003d6130: fn(mut [u8], u32, u32, u32) -> i32
+    // func_0041A1B0(r3, r4, r9, r0, cr) -> ignored lifted return.
+    // The lifted call sets r0 = flag value, r3 = be32[ptr], r4 = 0,
+    // r9 = ptr, cr = cr_s32(flag, 0).
+    pub submit_0041a1b0: fn(mut [u8], u32, u32, u32, u32, u32) -> i32
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0025aa18_submit(
+    mut vm: [u8],
+    toc_ea: u32,
+    obj_ea: u32,
+    hooks: Ppu0025AA18Hooks,
+) -> i32 {
+    let emit = hooks.emit_003d6130
+    let submit = hooks.submit_0041a1b0
+
+    // r9 = be32[obj + 0x08]
+    let obj_ptr_ea = obj_ea.wrapping_add(8u32)
+    if !ppu0025_range_ok(vm, obj_ptr_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let r9 = ppu0025_ld_u32(vm, obj_ptr_ea)
+
+    // r30 = be32[toc - 0x7C2C]
+    let toc_global_ea = toc_ea.wrapping_sub(0x7C2Cu32)
+    if !ppu0025_range_ok(vm, toc_global_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let r30 = ppu0025_ld_u32(vm, toc_global_ea)
+
+    // r4 = be32[r9 + 0x50]
+    let count_ea = r9.wrapping_add(0x50u32)
+    if !ppu0025_range_ok(vm, count_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let count_raw = ppu0025_ld_u32(vm, count_ea)
+
+    if count_raw.to_i32() > 0i32 {
+        let cmd_obj_ea = r9.wrapping_add(0x4Cu32)
+        if !ppu0025_range_ok(vm, cmd_obj_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let emit_r3 = ppu0025_ld_u32(vm, cmd_obj_ea)
+
+        let emit_src_slot_ea = r30.wrapping_sub(0x7FD4u32)
+        if !ppu0025_range_ok(vm, emit_src_slot_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let emit_r5 = ppu0025_ld_u32(vm, emit_src_slot_ea)
+
+        // Low 8 bits via ppc_rldicl(r4, 0, 56).
+        let emit_count = count_raw & 0xFFu32
+        let _ = emit(mut vm, emit_r3, emit_count, emit_r5)
+    }
+
+    // r31 = be32[r30 - 0x7FF8]
+    let flag_obj_slot_ea = r30.wrapping_sub(0x7FF8u32)
+    if !ppu0025_range_ok(vm, flag_obj_slot_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let flag_obj_ea = ppu0025_ld_u32(vm, flag_obj_slot_ea)
+
+    // r0 = be32[r31 + 0x7D4]
+    let reset_ea = flag_obj_ea.wrapping_add(0x7D4u32)
+    if !ppu0025_range_ok(vm, reset_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let flag = ppu0025_ld_u32(vm, reset_ea)
+
+    if flag != 0u32 {
+        let reset_ptr_slot_ea = r30.wrapping_sub(0x7FD8u32)
+        if !ppu0025_range_ok(vm, reset_ptr_slot_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let reset_ptr_ea = ppu0025_ld_u32(vm, reset_ptr_slot_ea)
+        if !ppu0025_range_ok(vm, reset_ptr_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let reset_arg = ppu0025_ld_u32(vm, reset_ptr_ea)
+        let reset_cr = ppu0025_cr_s32(flag.to_i32(), 0i32)
+        let _ = submit(mut vm, reset_arg, 0u32, reset_ptr_ea, flag, reset_cr)
+        ppu0025_st_u32(mut vm, reset_ea, 0u32)
+    }
+
+    PPU0025_STATUS_OK
+}
+
+// ============================================================================
+// 2. func_0025B7D8 -- array scan with two helper calls per element
+// ============================================================================
+//
+// Lifted memory flow (r29 = obj + 0x88):
+//   count = be32[obj + 0x8C]
+//   if signed(count) <= 0: return 0
+//   i = 0
+//   loop:
+//       array = be32[obj + 0x88]
+//       slot  = array + ((i << 2) & 0xFFFFFFFC)
+//       elem  = be32[slot]
+//       r3    = func_003AA448(be32[elem + 0x10], arg4)
+//       r3    = func_0044B4B8(r3, arg4)
+//       if r3 == 0: return be32[be32[obj + 0x88] + i*4]
+//       i = i + 1
+//       if !(signed(be32[obj + 0x8C]) > signed(i)): return 0
+//
+// Both the array base and the count are reloaded every iteration, and the
+// returned element pointer is reloaded from the array slot after the final
+// helper call, exactly matching the lifted reloads.
+// ============================================================================
+
+@derive(Copy)
+pub struct Ppu0025B7D8Hooks {
+    // func_003AA448(r3, r4) -> r3 (low 32 bits used).
+    pub call_003aa448: fn(mut [u8], u32, u32) -> u32
+    // func_0044B4B8(r3, r4) -> r3 (low 32 bits compared against zero).
+    pub call_0044b4b8: fn(mut [u8], u32, u32) -> u32
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0025b7d8_scan(
+    mut vm: [u8],
+    obj_ea: u32,
+    arg4: u32,
+    hooks: Ppu0025B7D8Hooks,
+) -> (i32, u32) {
+    let f_003aa448 = hooks.call_003aa448
+    let f_0044b4b8 = hooks.call_0044b4b8
+
+    let count_ea = obj_ea.wrapping_add(0x8Cu32)
+    if !ppu0025_range_ok(vm, count_ea, 4u64) {
+        return (PPU0025_STATUS_OOB, 0u32)
+    }
+    let count0 = ppu0025_ld_u32(vm, count_ea)
+    if count0.to_i32() <= 0i32 {
+        return (PPU0025_STATUS_OK, 0u32)
+    }
+
+    let array_slot_ea = obj_ea.wrapping_add(0x88u32)
+    let i: u64 = 0u64
+
+    while true {
+        if !ppu0025_range_ok(vm, array_slot_ea, 4u64) {
+            return (PPU0025_STATUS_OOB, 0u32)
+        }
+        let array_base = ppu0025_ld_u32(vm, array_slot_ea)
+        let r28 = (i.to_u32() << 2u32) & 0xFFFFFFFCu32
+        let slot_ea = array_base.wrapping_add(r28)
+        if !ppu0025_range_ok(vm, slot_ea, 4u64) {
+            return (PPU0025_STATUS_OOB, 0u32)
+        }
+        let elem_ea = ppu0025_ld_u32(vm, slot_ea)
+
+        let elem_field_ea = elem_ea.wrapping_add(0x10u32)
+        if !ppu0025_range_ok(vm, elem_field_ea, 4u64) {
+            return (PPU0025_STATUS_OOB, 0u32)
+        }
+        let call_r3 = ppu0025_ld_u32(vm, elem_field_ea)
+
+        let ret_aa = f_003aa448(mut vm, call_r3, arg4)
+        let ret_b4 = f_0044b4b8(mut vm, ret_aa, arg4)
+
+        if (ret_b4 & 0xFFFFFFFFu32) == 0u32 {
+            // Reload the array base and slot after the helper calls.
+            if !ppu0025_range_ok(vm, array_slot_ea, 4u64) {
+                return (PPU0025_STATUS_OOB, 0u32)
+            }
+            let array_base2 = ppu0025_ld_u32(vm, array_slot_ea)
+            let slot_ea2 = array_base2.wrapping_add(r28)
+            if !ppu0025_range_ok(vm, slot_ea2, 4u64) {
+                return (PPU0025_STATUS_OOB, 0u32)
+            }
+            let elem_ea2 = ppu0025_ld_u32(vm, slot_ea2)
+            return (PPU0025_STATUS_OK, elem_ea2)
+        }
+
+        let next_i = i + 1u64
+        if !ppu0025_range_ok(vm, count_ea, 4u64) {
+            return (PPU0025_STATUS_OOB, 0u32)
+        }
+        let count_now = ppu0025_ld_u32(vm, count_ea)
+        if !(count_now.to_i32() > next_i.to_u32().to_i32()) {
+            return (PPU0025_STATUS_OK, 0u32)
+        }
+        i = next_i
+    }
+
+    (PPU0025_STATUS_OK, 0u32)
+}
+
+// ============================================================================
+// 3. func_0025B9C8 -- setup + 0041AC80 / 0029B460 / 0025B920 / indirect call
+// ============================================================================
+//
+// All direct guest writes are absent in this lifted function: it resolves the
+// TOC object, loads constants and fields, computes single-precision-converted
+// call arguments, and issues four calls.  The exact call argument bundles are:
+//
+//   Call 1 (func_0041AC80), only if signed(be32[obj+0x300]) >= 0:
+//     r3  = be32[be32[r30 - 0x7FD8]]
+//     r4  = be32[obj + 0x300]
+//     r9  = be32[r11 + 0x14]            (r11 = be32[r4_ea + 0])
+//     r10 = be32[r30 - 0x7FD8]
+//     r11 = be32[r4_ea + 0]
+//     cr  = cr_s32(be32[obj+0x300], 0)
+//     fpr0 = f32->f64(be32[r30 - 0x7F0C])
+//     fpr1 = fp_single(fmul_f(frsp(double(byte&0x1F)), fpr0))
+//     fpr13 = double(byte & 0x1F)       (byte = vm[r9 + 3])
+//     fpr2 = fpr3 = f32->f64(be32[r30 - 0x7EFC])
+//     fpr4 = f32->f64(be32[r30 - 0x7EF4])
+//     After the call r4 is reloaded from ctx; r9 remains the pre-call value.
+//
+//   Call 2 (func_0029B460), only if signed(be32[obj+0x1E8]) > 0:
+//     r3  = obj + 0x80
+//     r4  = be32[be32[be32[be32[r30 - 0x7F04]]] + 0x1C]
+//     r5  = byte[be32[be32[r4_ea + 0] + 0x14] + 1]
+//     r6  = be64[be32[be32[r4_ea + 0] + 0x14]] & 0xF
+//     r7  = be32[be32[r4_ea + 0] + 4] + 0x70
+//     r8  = be32[be32[r30 - 0x7F00]] + 0x400
+//     r9  = r9 from call 1 (or 0 if call 1 skipped)
+//     r10 = be32[r30 - 0x7FD4]
+//     cr  = cr_s32(be32[obj+0x1E8], 0)
+//     After the call r4/r9/cr are reloaded from ctx.
+//
+//   Call 3 (func_0025B920):
+//     r3 = obj, r4 = current r4, r9 = current r9, cr = current cr
+//     After the call r4/cr are reloaded from ctx.
+//
+//   Call 4 (indirect, via ps3_indirect_call):
+//     r11 = be32[r4_ea + 0]; r9b = be32[r11 + 0]; r10 = be32[r9b + 8]
+//     ctr = be32[r10 + 0]; r2 = be32[r10 + 4]
+//     r3 = r11, r4 = current r4, r9 = r9b, r10 = r10, r11 = r11, cr = current cr
+//     After the call r2 = 0x0078BFC0.
+//
+// Floating-point helpers reproduce the lifted PPC NaN and rounding semantics:
+// an input NaN is quieted and propagated in operand order, an invalid operation
+// without NaN inputs yields the positive default QNaN, and ppu_fp_single
+// rounds non-NaN results through f32.
+// ============================================================================
+
+@derive(Copy)
+pub struct Ppu0025B9C8After0029b460 {
+    pub r4: u32
+    pub r9: u32
+    pub cr: u32
+}
+
+@derive(Copy)
+pub struct Ppu0025B9C8After0025b920 {
+    pub r4: u32
+    pub cr: u32
+}
+
+@derive(Copy)
+pub struct Ppu0025B9C8Hooks {
+    // func_0041AC80(r3,r4,r9,r10,r11,cr,r0,f0,f1,f13,f2,f3,f4) -> reloaded r4.
+    // Floating-point registers are passed as raw IEEE-754 f64 bit patterns;
+    // r0 is the low-5-bit byte value (ppc_rldicl r0, 0, 59).
+    pub call_0041ac80: fn(
+        mut [u8],
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) -> u32
+    // func_0029B460(r3,r4,r5,r6,r7,r8,r9,r10,cr) -> reloaded r4/r9/cr.
+    pub call_0029b460: fn(
+        mut [u8],
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    ) -> Ppu0025B9C8After0029b460
+    // func_0025B920(r3,r4,r9,cr) -> reloaded r4/cr.
+    pub call_0025b920: fn(mut [u8], u32, u32, u32, u32) -> Ppu0025B9C8After0025b920
+    // ps3_indirect_call(ctr,r2,r3,r4,r9,r10,r11,cr) -> ignored status.
+    pub call_indirect: fn(
+        mut [u8],
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    ) -> i32
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_f32_bits_to_f64_bits(bits: u32) -> u64 {
+    let sign = (bits >> 31u32).to_u64() << 63u64
+    let exp = (bits >> 23u32) & 0xFFu32
+    let mant = bits & 0x007FFFFFu32
+
+    if exp == 0xFFu32 {
+        if mant == 0u32 {
+            return sign | 0x7FF0000000000000u64
+        }
+        // IEEE f32 -> f64 conversion quiets NaNs and shifts the payload.
+        let dmant = (mant.to_u64() << 29u64) | 0x0008000000000000u64
+        return sign | 0x7FF0000000000000u64 | dmant
+    }
+
+    if exp == 0u32 {
+        if mant == 0u32 {
+            return sign
+        }
+        // Subnormal f32: normalize into a normal f64.
+        let lz = std.u32.leading_zeros(mant)
+        let h = 31u32 - lz
+        let dexp = (h + 874u32).to_u64() << 52u64
+        let dmant = (mant.to_u64() << (52u32 - h).to_u64()) & 0x000FFFFFFFFFFFFFu64
+        return sign | dexp | dmant
+    }
+
+    let dexp = (exp + 896u32).to_u64() << 52u64
+    let dmant = mant.to_u64() << 29u64
+    sign | dexp | dmant
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_fp_quiet_f64_bits(bits: u64) -> u64 {
+    bits | 0x0008000000000000u64
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_fp_single_f64_bits(bits: u64) -> u64 {
+    let value = std.f64.from_bits(bits)
+    if std.f64.is_nan(value) {
+        return bits
+    }
+    let narrowed = std.f64.to_f32(value)
+    ppu0025_f32_bits_to_f64_bits(std.f32.to_bits(narrowed))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_frsp_f64_bits(bits: u64) -> u64 {
+    let value = std.f64.from_bits(bits)
+    if std.f64.is_nan(value) {
+        return ppu0025_fp_quiet_f64_bits(bits)
+    }
+    let narrowed = std.f64.to_f32(value)
+    ppu0025_f32_bits_to_f64_bits(std.f32.to_bits(narrowed))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0025_fmul_f_f64_bits(a_bits: u64, b_bits: u64) -> u64 {
+    let a = std.f64.from_bits(a_bits)
+    let b = std.f64.from_bits(b_bits)
+    let result = a * b
+    if std.f64.is_nan(result) {
+        if std.f64.is_nan(a) {
+            return ppu0025_fp_quiet_f64_bits(a_bits)
+        }
+        if std.f64.is_nan(b) {
+            return ppu0025_fp_quiet_f64_bits(b_bits)
+        }
+        return 0x7FF8000000000000u64
+    }
+    std.f64.to_bits(result)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0025b9c8_setup(
+    mut vm: [u8],
+    toc_ea: u32,
+    obj_ea: u32,
+    r4_ea: u32,
+    hooks: Ppu0025B9C8Hooks,
+) -> i32 {
+    let f_0041ac80 = hooks.call_0041ac80
+    let f_0029b460 = hooks.call_0029b460
+    let f_0025b920 = hooks.call_0025b920
+    let f_indirect = hooks.call_indirect
+
+    // r30 = be32[toc - 0x7C2C]
+    let toc_global_ea = toc_ea.wrapping_sub(0x7C2Cu32)
+    if !ppu0025_range_ok(vm, toc_global_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let r30 = ppu0025_ld_u32(vm, toc_global_ea)
+
+    // r4 = be32[obj + 0x300]
+    let field300_ea = obj_ea.wrapping_add(0x300u32)
+    if !ppu0025_range_ok(vm, field300_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let field300 = ppu0025_ld_u32(vm, field300_ea)
+    let cr_gate1 = ppu0025_cr_s32(field300.to_i32(), 0i32)
+
+    // TOC f32 constants loaded before the first branch (fpr2/fpr3/fpr4).
+    let fpr23_f32_ea = r30.wrapping_sub(0x7EFCu32)
+    if !ppu0025_range_ok(vm, fpr23_f32_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let fpr23_bits = ppu0025_f32_bits_to_f64_bits(ppu0025_ld_u32(vm, fpr23_f32_ea))
+
+    let fpr4_f32_ea = r30.wrapping_sub(0x7EF4u32)
+    if !ppu0025_range_ok(vm, fpr4_f32_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let fpr4_bits = ppu0025_f32_bits_to_f64_bits(ppu0025_ld_u32(vm, fpr4_f32_ea))
+
+    let r4 = field300
+    let r9: u32 = 0u32
+    let cr = cr_gate1
+
+    // Call 1: func_0041AC80, only when signed(field300) >= 0.
+    if field300.to_i32() >= 0i32 {
+        let r11_ea = r4_ea
+        if !ppu0025_range_ok(vm, r11_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r11 = ppu0025_ld_u32(vm, r11_ea)
+
+        let r10_ea = r30.wrapping_sub(0x7FD8u32)
+        if !ppu0025_range_ok(vm, r10_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r10 = ppu0025_ld_u32(vm, r10_ea)
+
+        let f0_f32_ea = r30.wrapping_sub(0x7F0Cu32)
+        if !ppu0025_range_ok(vm, f0_f32_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let f0_bits = ppu0025_f32_bits_to_f64_bits(ppu0025_ld_u32(vm, f0_f32_ea))
+
+        let r9_ea = r11.wrapping_add(0x14u32)
+        if !ppu0025_range_ok(vm, r9_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r9_loaded = ppu0025_ld_u32(vm, r9_ea)
+
+        if !ppu0025_range_ok(vm, r10, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let call1_r3 = ppu0025_ld_u32(vm, r10)
+
+        let byte_ea = r9_loaded.wrapping_add(3u32)
+        if !ppu0025_range_ok(vm, byte_ea, 1u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let low5 = (ppu0025_ld_u8(vm, byte_ea) & 0x1Fu8).to_u32()
+
+        // f13 = (double)(int64_t)bits_of_double_bits(low5); low5 is 0..31.
+        let f13_bits = std.f64.to_bits(low5.to_f64())
+        let frsp_bits = ppu0025_frsp_f64_bits(f13_bits)
+        let mul_bits = ppu0025_fmul_f_f64_bits(frsp_bits, f0_bits)
+        let f1_bits = ppu0025_fp_single_f64_bits(mul_bits)
+
+        let new_r4 = f_0041ac80(
+            mut vm,
+            call1_r3,
+            field300,
+            r9_loaded,
+            r10,
+            r11,
+            cr,
+            low5,
+            f0_bits,
+            f1_bits,
+            f13_bits,
+            fpr23_bits,
+            fpr23_bits,
+            fpr4_bits,
+        )
+        r4 = new_r4
+        r9 = r9_loaded
+    }
+
+    // loc_0025BA50: r0 = be32[obj + 0x1E8]
+    let field1e8_ea = obj_ea.wrapping_add(0x1E8u32)
+    if !ppu0025_range_ok(vm, field1e8_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let field1e8 = ppu0025_ld_u32(vm, field1e8_ea)
+    let cr_gate2 = ppu0025_cr_s32(field1e8.to_i32(), 0i32)
+    cr = cr_gate2
+
+    // Call 2: func_0029B460, only when signed(field1e8) > 0.
+    if field1e8.to_i32() > 0i32 {
+        let r8_ptr_ea = r30.wrapping_sub(0x7F04u32)
+        if !ppu0025_range_ok(vm, r8_ptr_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r8_ptr = ppu0025_ld_u32(vm, r8_ptr_ea)
+
+        if !ppu0025_range_ok(vm, r4_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r11_old = ppu0025_ld_u32(vm, r4_ea)
+
+        let r6_ptr_ea = r30.wrapping_sub(0x7F00u32)
+        if !ppu0025_range_ok(vm, r6_ptr_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r6_ptr = ppu0025_ld_u32(vm, r6_ptr_ea)
+
+        let r10_ea = r30.wrapping_sub(0x7FD4u32)
+        if !ppu0025_range_ok(vm, r10_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let call2_r10 = ppu0025_ld_u32(vm, r10_ea)
+
+        if !ppu0025_range_ok(vm, r8_ptr, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let gpr5_tmp = ppu0025_ld_u32(vm, r8_ptr)
+
+        let r4b_ptr_ea = r11_old.wrapping_add(0x14u32)
+        if !ppu0025_range_ok(vm, r4b_ptr_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r4b_ptr = ppu0025_ld_u32(vm, r4b_ptr_ea)
+
+        let r7_ea = r11_old.wrapping_add(4u32)
+        if !ppu0025_range_ok(vm, r7_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r7_val = ppu0025_ld_u32(vm, r7_ea)
+
+        if !ppu0025_range_ok(vm, r6_ptr, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r8_val = ppu0025_ld_u32(vm, r6_ptr)
+
+        let call2_r7 = r7_val.wrapping_add(0x70u32)
+
+        if !ppu0025_range_ok(vm, gpr5_tmp, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let r11_new = ppu0025_ld_u32(vm, gpr5_tmp)
+
+        let call2_r8 = r8_val.wrapping_add(0x400u32)
+
+        if !ppu0025_range_ok(vm, r4b_ptr, 8u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let call2_r6 = ppu0025_ld_u64(vm, r4b_ptr) & 0xFu64
+
+        let byte_ea = r4b_ptr.wrapping_add(1u32)
+        if !ppu0025_range_ok(vm, byte_ea, 1u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let call2_r5 = ppu0025_ld_u8(vm, byte_ea).to_u32()
+
+        let r4_new_ea = r11_new.wrapping_add(0x1Cu32)
+        if !ppu0025_range_ok(vm, r4_new_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let call2_r4 = ppu0025_ld_u32(vm, r4_new_ea)
+
+        let call2_r3 = obj_ea.wrapping_add(0x80u32)
+        let after2 = f_0029b460(
+            mut vm,
+            call2_r3,
+            call2_r4,
+            call2_r5,
+            call2_r6.to_u32(),
+            call2_r7,
+            call2_r8,
+            r9,
+            call2_r10,
+            cr,
+        )
+        r4 = after2.r4
+        r9 = after2.r9
+        cr = after2.cr
+    }
+
+    // Call 3: func_0025B920(r3 = obj, r4, r9, cr)
+    let after3 = f_0025b920(mut vm, obj_ea, r4, r9, cr)
+    r4 = after3.r4
+    cr = after3.cr
+
+    // Indirect call target resolution (r29b = r4_ea, preserved across calls).
+    if !ppu0025_range_ok(vm, r4_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let r11 = ppu0025_ld_u32(vm, r4_ea)
+    if !ppu0025_range_ok(vm, r11, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let r9b = ppu0025_ld_u32(vm, r11)
+    let r9b_opd_ea = r9b.wrapping_add(8u32)
+    if !ppu0025_range_ok(vm, r9b_opd_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let r10 = ppu0025_ld_u32(vm, r9b_opd_ea)
+    if !ppu0025_range_ok(vm, r10, 8u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let ctr = ppu0025_ld_u32(vm, r10)
+    let r2_new = ppu0025_ld_u32(vm, r10.wrapping_add(4u32))
+
+    let _ = f_indirect(mut vm, ctr, r2_new, r11, r4, r9b, r10, r11, cr)
+    PPU0025_STATUS_OK
+}
+
+// ============================================================================
+// 4. func_0025CD40 -- vertex/index copy loop
+// ============================================================================
+//
+// Guest layout used by the lifted loop (r3 = obj):
+//   obj + 0x1C : base field (u32)
+//   obj + 0x24 : destination table base (u32)
+//   obj + 0x28 : lazy-setup flag byte (if zero, call func_0025BB08 first)
+//
+// Loop setup:
+//   start = arg r4, count = arg r5, records = arg r6
+//   end   = start + count (u32 wrap)
+//   if signed(start) >= signed(end): return
+//   table_base = be32[obj + 0x24]
+//   base_field = be32[obj + 0x1C]
+//   for k in 0..(end - start) (u32 wrap count):
+//       record = records + 16*k
+//       w0..w3 = be32[record + 0..0xC], each rotated left 16 bits
+//       r29 = ((start + k) << 2) + 0x10 (u32 wrap)
+//       offset = be32[base_field + r29 + 8]
+//       list_ea = base_field + offset (u32 wrap)
+//       n16 = be16[list_ea]
+//       for j in 0..n16:
+//           idx = be16[list_ea + 2 + 2*j]
+//           dest = table_base + ((idx & 0xFF) << 4)
+//           be32[dest + 0xC] = w3
+//           be32[dest + 0x0] = w0
+//           be32[dest + 0x4] = w1
+//           be32[dest + 0x8] = w2
+//
+// `n16` is zero-extended before the signed compare, so every nonzero u16 value
+// (1..65535) enters the index loop.  The signed start/end guard reproduces the
+// lifted cmpw wrap behavior exactly.
+// ============================================================================
+
+@derive(Copy)
+pub struct Ppu0025CD40Hooks {
+    // func_0025BB08(obj, start, count, records) -> ignored lifted return.
+    pub setup_0025bb08: fn(mut [u8], u32, u32, u32, u32) -> i32
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_ppu_0025cd40_copy_vertices(
+    mut vm: [u8],
+    obj_ea: u32,
+    start_index: u32,
+    count: u32,
+    records_ea: u32,
+    hooks: Ppu0025CD40Hooks,
+) -> i32 {
+    let f_setup = hooks.setup_0025bb08
+
+    // r0 = byte[obj + 0x28]
+    let flag_ea = obj_ea.wrapping_add(0x28u32)
+    if !ppu0025_range_ok(vm, flag_ea, 1u64) {
+        return PPU0025_STATUS_OOB
+    }
+    if ppu0025_ld_u8(vm, flag_ea) == 0u8 {
+        let _ = f_setup(mut vm, obj_ea, start_index, count, records_ea)
+    }
+
+    // loc_0025CD84: r5 = r29 + r26 (start + count), signed cmpw r29, r5.
+    let end_low = start_index.wrapping_add(count)
+    if !(start_index.to_i32() < end_low.to_i32()) {
+        return PPU0025_STATUS_OK
+    }
+    let total_iters = end_low.wrapping_sub(start_index)
+
+    // Setup fields are only read when the loop is entered.
+    let base_field_ea = obj_ea.wrapping_add(0x1Cu32)
+    let table_base_ea = obj_ea.wrapping_add(0x24u32)
+    if !ppu0025_range_ok(vm, base_field_ea, 4u64)
+        || !ppu0025_range_ok(vm, table_base_ea, 4u64) {
+        return PPU0025_STATUS_OOB
+    }
+    let base_field = ppu0025_ld_u32(vm, base_field_ea)
+    let table_base = ppu0025_ld_u32(vm, table_base_ea)
+
+    let k: u64 = 0u64
+    while k < total_iters.to_u64() {
+        let k32 = k.to_u32()
+        let r28_low = start_index.wrapping_add(k32)
+        let r29_low = ((r28_low << 2u32) & 0xFFFFFFFCu32).wrapping_add(0x10u32)
+
+        let record_ea = records_ea.wrapping_add(k32.wrapping_mul(16u32))
+        if !ppu0025_range_ok(vm, record_ea, 16u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let w0 = std.u32.rotate_left(ppu0025_ld_u32(vm, record_ea), 16u32)
+        let w1 = std.u32.rotate_left(ppu0025_ld_u32(vm, record_ea.wrapping_add(4u32)), 16u32)
+        let w2 = std.u32.rotate_left(ppu0025_ld_u32(vm, record_ea.wrapping_add(8u32)), 16u32)
+        let w3 = std.u32.rotate_left(ppu0025_ld_u32(vm, record_ea.wrapping_add(12u32)), 16u32)
+
+        let offset_ea = base_field.wrapping_add(r29_low).wrapping_add(8u32)
+        if !ppu0025_range_ok(vm, offset_ea, 4u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let offset = ppu0025_ld_u32(vm, offset_ea)
+
+        let list_ea = base_field.wrapping_add(offset)
+        if !ppu0025_range_ok(vm, list_ea, 2u64) {
+            return PPU0025_STATUS_OOB
+        }
+        let n16 = ppu0025_ld_u16(vm, list_ea)
+
+        if n16 != 0u16 {
+            let j: u32 = 0u32
+            while j < n16.to_u32() {
+                let idx_ea = list_ea
+                    .wrapping_add(2u32)
+                    .wrapping_add(j.wrapping_mul(2u32))
+                if !ppu0025_range_ok(vm, idx_ea, 2u64) {
+                    return PPU0025_STATUS_OOB
+                }
+                let idx = ppu0025_ld_u16(vm, idx_ea)
+                let slot_off = (idx & 0x00FFu16).to_u32() << 4u32
+                let dest_ea = table_base.wrapping_add(slot_off)
+                if !ppu0025_range_ok(vm, dest_ea, 16u64) {
+                    return PPU0025_STATUS_OOB
+                }
+
+                // Original store order: +0xC, +0x0, +0x4, +0x8.
+                ppu0025_st_u32(mut vm, dest_ea.wrapping_add(12u32), w3)
+                ppu0025_st_u32(mut vm, dest_ea, w0)
+                ppu0025_st_u32(mut vm, dest_ea.wrapping_add(4u32), w1)
+                ppu0025_st_u32(mut vm, dest_ea.wrapping_add(8u32), w2)
+                j += 1u32
+            }
+        }
+        k += 1u64
+    }
+
+    PPU0025_STATUS_OK
+}

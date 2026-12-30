@@ -1,0 +1,1379 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, differential, SIMD-edge, bounds-safety and zero-allocation tests for
+// spu_e3d90_helpers_blood.blood:
+//   1. native_e3d90_7ae0  (quantized 8-byte AABB unpack)
+//   2. native_e3d90_7598  (Arvo OBB transform)
+//   3. native_e3d90_4030  (Point3 x 4x4 matrix transform)
+//   4. native_e3d90_4778  (4-plane frustum cull + occlusion BSP walk)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Test helpers: big-endian LS access and flat GPR access
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_rd_u32(ls: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(ls, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_wr_u32(mut ls: [u8], off: u64, v: u32) {
+    std.bytes.store_u32_be_slice(mut ls, off, v)
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_wr_f32(mut ls: [u8], off: u64, v: f32) {
+    e3h_t_wr_u32(mut ls, off, std.f32.to_bits(v))
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_wr_vec_bits(mut ls: [u8], off: u64, b: [u32; 4]) {
+    let l: u64 = 0u64
+    while l < 4u64 {
+        e3h_t_wr_u32(mut ls, off + l * 4u64, b[l])
+        l += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_wr_vec_f32(mut ls: [u8], off: u64, v: [f32; 4]) {
+    let l: u64 = 0u64
+    while l < 4u64 {
+        e3h_t_wr_f32(mut ls, off + l * 4u64, v[l])
+        l += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_expect_vec_bits(ls: [u8], off: u64, want: [u32; 4]) {
+    let l: u64 = 0u64
+    while l < 4u64 {
+        assert e3h_t_rd_u32(ls, off + l * 4u64) == want[l]
+        l += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_set_gpr_u32(mut gpr: [u32], reg: u64, lane: u64, v: u32) {
+    gpr[reg * 4u64 + lane] = v
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_set_gpr_vec(
+    mut gpr: [u32],
+    reg: u64,
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+) {
+    let base = reg * 4u64
+    gpr[base] = w0
+    gpr[base + 1u64] = w1
+    gpr[base + 2u64] = w2
+    gpr[base + 3u64] = w3
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_get_gpr_vec(gpr: [u32], reg: u64) -> [u32; 4] {
+    let base = reg * 4u64
+    [gpr[base], gpr[base + 1u64], gpr[base + 2u64], gpr[base + 3u64]]
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_expect_gpr_vec(gpr: [u32], reg: u64, want: [u32; 4]) {
+    let got = e3h_t_get_gpr_vec(gpr, reg)
+    assert got[0] == want[0]
+    assert got[1] == want[1]
+    assert got[2] == want[2]
+    assert got[3] == want[3]
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_expect_gpr_splat(gpr: [u32], reg: u64, want: u32) {
+    e3h_t_expect_gpr_vec(gpr, reg, [want, want, want, want])
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_wr_plane(
+    mut ls: [u8],
+    off: u64,
+    px: f32,
+    py: f32,
+    pz: f32,
+    pd: f32,
+) {
+    e3h_t_wr_f32(mut ls, off, px)
+    e3h_t_wr_f32(mut ls, off + 4u64, py)
+    e3h_t_wr_f32(mut ls, off + 8u64, pz)
+    e3h_t_wr_f32(mut ls, off + 12u64, pd)
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_wr_node(
+    mut ls: [u8],
+    node: u32,
+    px: f32,
+    py: f32,
+    pz: f32,
+    pd: f32,
+    neg: u32,
+    pos: u32,
+) {
+    let off = node.to_u64()
+    e3h_t_wr_plane(mut ls, off, px, py, pz, pd)
+    e3h_t_wr_u32(mut ls, off + 16u64, neg)
+    e3h_t_wr_u32(mut ls, off + 20u64, pos)
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_wr_aabb(
+    mut ls: [u8],
+    off: u64,
+    min_v: [f32; 4],
+    max_v: [f32; 4],
+) {
+    e3h_t_wr_vec_f32(mut ls, off, min_v)
+    e3h_t_wr_vec_f32(mut ls, off + 16u64, max_v)
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_setup_frustum(mut ls: [u8], base: u32) {
+    // Four loose planes chained by step = 1; BSP root ends at base + 0x80.
+    e3h_t_wr_node(mut ls, base, 1.0f32, 0.0f32, 0.0f32, -1000.0f32, 0u32, 1u32)
+    e3h_t_wr_node(mut ls, base + 0x20u32, -1.0f32, 0.0f32, 0.0f32, -1000.0f32, 0u32, 1u32)
+    e3h_t_wr_node(mut ls, base + 0x40u32, 0.0f32, 1.0f32, 0.0f32, -1000.0f32, 0u32, 1u32)
+    e3h_t_wr_node(mut ls, base + 0x60u32, 0.0f32, -1.0f32, 0.0f32, -1000.0f32, 0u32, 1u32)
+}
+
+// ----------------------------------------------------------------------------
+// Test helpers: portable scalar reference semantics
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_xfq_bits(u: u32) -> u32 {
+    if (u & 0x7F800000u32) == 0x7F800000u32 {
+        (u & 0x80000000u32) | 0x7F7FFFFFu32
+    } else {
+        u
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_shl32(v: u32, sh: u32) -> u32 {
+    if sh >= 32u32 { 0u32 } else { v << sh }
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_rd32_be(ls: [u8], addr: u32) -> u32 {
+    std.bytes.load_u32_be(ls, (addr & 0x3FFFCu32).to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_load_f4_f32(ls: [u8], addr: u32) -> [f32; 4] {
+    let off = (addr & 0x3FFF0u32).to_u64()
+    let out: [f32; 4] = [0.0f32; 4]
+    let l: u64 = 0u64
+    while l < 4u64 {
+        let bits = std.bytes.load_u32_be(ls, off + l * 4u64)
+        out[l] = std.f32.from_bits(e3h_t_xfq_bits(bits))
+        l += 1u64
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_ref_7ae0(ls: [u8], src_in: u32) -> ([u32; 4], [u32; 4]) {
+    let src_m = src_in & 0x3FFFFu32
+    let sh_c: u32 = 0u32
+    let sh_e: u32 = 0u32
+    let cx: i32 = 0i32
+    let cy: i32 = 0i32
+    let cz: i32 = 0i32
+    let ex: u32 = 0u32
+    let ey: u32 = 0u32
+    let ez: u32 = 0u32
+
+    if src_m <= 0x3FFF8u32 {
+        let off = src_m.to_u64()
+        sh_c = ls[off].to_u32() & 0x3Fu32
+        sh_e = ls[off + 4u64].to_u32() & 0x3Fu32
+        cx = ls[off + 1u64].to_i8().to_i32()
+        cy = ls[off + 2u64].to_i8().to_i32()
+        cz = ls[off + 3u64].to_i8().to_i32()
+        ex = ls[off + 5u64].to_u32()
+        ey = ls[off + 6u64].to_u32()
+        ez = ls[off + 7u64].to_u32()
+    } else {
+        sh_c = ls[src_m.to_u64()].to_u32() & 0x3Fu32
+        sh_e = ls[((src_m + 4u32) & 0x3FFFFu32).to_u64()].to_u32() & 0x3Fu32
+        cx = ls[((src_m + 1u32) & 0x3FFFFu32).to_u64()].to_i8().to_i32()
+        cy = ls[((src_m + 2u32) & 0x3FFFFu32).to_u64()].to_i8().to_i32()
+        cz = ls[((src_m + 3u32) & 0x3FFFFu32).to_u64()].to_i8().to_i32()
+        ex = ls[((src_m + 5u32) & 0x3FFFFu32).to_u64()].to_u32()
+        ey = ls[((src_m + 6u32) & 0x3FFFFu32).to_u64()].to_u32()
+        ez = ls[((src_m + 7u32) & 0x3FFFFu32).to_u64()].to_u32()
+    }
+
+    let ic: [f32; 4] = [0.0f32; 4]
+    let ie: [f32; 4] = [0.0f32; 4]
+    ic[0] = e3h_t_shl32(cx.to_u32(), sh_c).to_i32().to_f32()
+    ic[1] = e3h_t_shl32(cy.to_u32(), sh_c).to_i32().to_f32()
+    ic[2] = e3h_t_shl32(cz.to_u32(), sh_c).to_i32().to_f32()
+    ic[3] = ic[2]
+    ie[0] = e3h_t_shl32(ex, sh_e).to_i32().to_f32()
+    ie[1] = e3h_t_shl32(ey, sh_e).to_i32().to_f32()
+    ie[2] = e3h_t_shl32(ez, sh_e).to_i32().to_f32()
+    ie[3] = ie[2]
+
+    let min_bits: [u32; 4] = [0u32; 4]
+    let max_bits: [u32; 4] = [0u32; 4]
+    let l: u64 = 0u64
+    while l < 4u64 {
+        min_bits[l] = std.f32.to_bits(ic[l] - ie[l])
+        max_bits[l] = std.f32.to_bits(ic[l] + ie[l])
+        l += 1u64
+    }
+    (min_bits, max_bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_ref_7598(
+    ls: [u8],
+    src_in: u32,
+    mat_in: u32,
+) -> ([u32; 4], [u32; 4]) {
+    let src_m = src_in & 0x3FFF0u32
+    let mat_m = mat_in & 0x3FFF0u32
+    let bmin = e3h_t_load_f4_f32(ls, src_m)
+    let bmax = e3h_t_load_f4_f32(ls, src_m + 0x10u32)
+    let m0 = e3h_t_load_f4_f32(ls, mat_m)
+    let m1 = e3h_t_load_f4_f32(ls, mat_m + 0x10u32)
+    let m2 = e3h_t_load_f4_f32(ls, mat_m + 0x20u32)
+    let m3 = e3h_t_load_f4_f32(ls, mat_m + 0x30u32)
+
+    let c: [f32; 4] = [0.0f32; 4]
+    let e: [f32; 4] = [0.0f32; 4]
+    let l: u64 = 0u64
+    while l < 4u64 {
+        c[l] = (bmin[l] + bmax[l]) * 0.5f32
+        e[l] = bmax[l] - c[l]
+        l += 1u64
+    }
+
+    let min_bits: [u32; 4] = [0u32; 4]
+    let max_bits: [u32; 4] = [0u32; 4]
+    l = 0u64
+    while l < 4u64 {
+        let tc0 = m0[l] * c[0]
+        let tc1 = std.f32.fma(m1[l], c[1], tc0)
+        let tc2 = std.f32.fma(m2[l], c[2], tc1)
+        let tc = tc2 + m3[l]
+        let am0 = std.f32.abs(m0[l])
+        let am1 = std.f32.abs(m1[l])
+        let am2 = std.f32.abs(m2[l])
+        let te0 = e[1] * am1
+        let te1 = std.f32.fma(e[0], am0, te0)
+        let te = std.f32.fma(e[2], am2, te1)
+        min_bits[l] = std.f32.to_bits(tc - te)
+        max_bits[l] = std.f32.to_bits(tc + te)
+        l += 1u64
+    }
+    (min_bits, max_bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_ref_4030(ls: [u8], p_bits: [u32; 4], mat_in: u32) -> [u32; 4] {
+    let mat_m = mat_in & 0x3FFF0u32
+    let p: [f32; 4] = [0.0f32; 4]
+    let l: u64 = 0u64
+    while l < 4u64 {
+        p[l] = std.f32.from_bits(e3h_t_xfq_bits(p_bits[l]))
+        l += 1u64
+    }
+    let m0 = e3h_t_load_f4_f32(ls, mat_m)
+    let m1 = e3h_t_load_f4_f32(ls, mat_m + 0x10u32)
+    let m2 = e3h_t_load_f4_f32(ls, mat_m + 0x20u32)
+    let m3 = e3h_t_load_f4_f32(ls, mat_m + 0x30u32)
+    let out: [u32; 4] = [0u32; 4]
+    l = 0u64
+    while l < 4u64 {
+        let t0 = m0[l] * p[0]
+        let t1 = std.f32.fma(m1[l], p[1], t0)
+        let t2 = std.f32.fma(m2[l], p[2], t1)
+        out[l] = std.f32.to_bits(t2 + m3[l])
+        l += 1u64
+    }
+    out
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_ref_4778(ls: [u8], node_in: u32, aabb: u32) -> bool {
+    let bmin = e3h_t_load_f4_f32(ls, aabb)
+    let bmax = e3h_t_load_f4_f32(ls, aabb + 0x10u32)
+    let node = node_in
+    let i: u32 = 0u32
+    while i < 4u32 {
+        let pl = e3h_t_load_f4_f32(ls, node)
+        let step = e3h_t_rd32_be(ls, node + 0x14u32)
+        let hi: [f32; 4] = [0.0f32; 4]
+        let l: u64 = 0u64
+        while l < 4u64 {
+            hi[l] = e3h_t_max(pl[l] * bmin[l], pl[l] * bmax[l])
+            l += 1u64
+        }
+        let max_dot = (hi[0] + hi[1]) + hi[2]
+        if pl[3] > max_dot {
+            return false
+        }
+        node = node.wrapping_add(step << 5u32)
+        i += 1u32
+    }
+
+    let stk: [u32; 256] = [0u32; 256]
+    let sp: u32 = 0u32
+    while true {
+        let pl = e3h_t_load_f4_f32(ls, node)
+        let pmin: [f32; 4] = [0.0f32; 4]
+        let pmax: [f32; 4] = [0.0f32; 4]
+        let lo: [f32; 4] = [0.0f32; 4]
+        let hi: [f32; 4] = [0.0f32; 4]
+        let l: u64 = 0u64
+        while l < 4u64 {
+            pmin[l] = pl[l] * bmin[l]
+            pmax[l] = pl[l] * bmax[l]
+            lo[l] = e3h_t_min(pmin[l], pmax[l])
+            hi[l] = e3h_t_max(pmin[l], pmax[l])
+            l += 1u64
+        }
+        let lo_sum = (lo[0] + lo[1]) + lo[2]
+        let min_dot = lo_sum - pl[3]
+        if min_dot > 0.0f32 {
+            let pos_off = e3h_t_rd32_be(ls, node + 0x14u32)
+            if pos_off == 0u32 {
+                return true
+            }
+            node = node.wrapping_add(pos_off << 5u32)
+        } else {
+            let hi_sum = (hi[0] + hi[1]) + hi[2]
+            let max_dot = hi_sum - pl[3]
+            let neg_off = e3h_t_rd32_be(ls, node + 0x10u32)
+            if 0.0f32 > max_dot {
+                if neg_off != 0u32 {
+                    node = node.wrapping_add(neg_off << 5u32)
+                } else if sp == 0u32 {
+                    return false
+                } else {
+                    sp -= 1u32
+                    node = stk[sp.to_u64()]
+                }
+            } else {
+                if neg_off != 0u32 && sp < 256u32 {
+                    stk[sp.to_u64()] = node.wrapping_add(neg_off << 5u32)
+                    sp += 1u32
+                }
+                let pos_off = e3h_t_rd32_be(ls, node + 0x14u32)
+                if pos_off == 0u32 {
+                    return true
+                }
+                node = node.wrapping_add(pos_off << 5u32)
+            }
+        }
+    }
+    false
+}
+
+// ----------------------------------------------------------------------------
+// Test helpers: deterministic PRNG and moderate f32 bit generator
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_rand_u64(mut rng: [u64]) -> u64 {
+    let x = rng[0]
+    let y = x ^ (x << 13u64)
+    let z = y ^ (y >> 7u64)
+    let w = z ^ (z << 17u64)
+    rng[0] = w
+    w
+}
+
+@inline
+@overflow(wrap)
+priv fn e3h_t_rand_f32_bits(mut rng: [u64]) -> u32 {
+    let r = e3h_t_rand_u64(mut rng)
+    let sign = ((r & 1u64).to_u32()) << 31u32
+    let kind = (r >> 1u64) & 15u64
+    if kind == 0u64 {
+        sign
+    } else if kind == 1u64 {
+        sign | (((r >> 5u64) & 0x7FFFFu64).to_u32())
+    } else {
+        let exp = 120u32 + ((r >> 5u64) & 15u64).to_u32()
+        let mant = ((r >> 12u64) & 0x7FFFFFu64).to_u32()
+        sign | (exp << 23u32) | mant
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: 7AE0 fast path unpack, lane-3 duplication, alignment and sentinels
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 7ae0 unpack fast path and lane duplication" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Source at unaligned byte address 0x103 (7AE0 masks only to 0x3FFFF).
+    // sh_c = 2, center = (-3, 7, -128), sh_e = 1, extent = (255, 1, 10).
+    ls[0x103] = 2u8
+    ls[0x104] = 0xFDu8
+    ls[0x105] = 7u8
+    ls[0x106] = 0x80u8
+    ls[0x107] = 1u8
+    ls[0x108] = 0xFFu8
+    ls[0x109] = 1u8
+    ls[0x10A] = 10u8
+
+    // Destination low bits must be cleared (0x20F -> 0x200).
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x20Fu32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x103u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 1u64, 0x11111111u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 2u64, 0x22222222u32)
+
+    // Sentinels around the 32-byte destination block.
+    ls[0x1FF] = 0xA5u8
+    ls[0x220] = 0x5Au8
+
+    native_e3d90_7ae0(mut ls, mut gpr)
+
+    // ic = (-12, 28, -512, -512), ie = (510, 2, 20, 20)
+    // min = (-522, 26, -532, -532), max = (498, 30, -492, -492)
+    let want_min: [u32; 4] = [
+        std.f32.to_bits(-522.0f32),
+        std.f32.to_bits(26.0f32),
+        std.f32.to_bits(-532.0f32),
+        std.f32.to_bits(-532.0f32),
+    ]
+    let want_max: [u32; 4] = [
+        std.f32.to_bits(498.0f32),
+        std.f32.to_bits(30.0f32),
+        std.f32.to_bits(-492.0f32),
+        std.f32.to_bits(-492.0f32),
+    ]
+    e3h_t_expect_vec_bits(ls, 0x200u64, want_min)
+    e3h_t_expect_vec_bits(ls, 0x210u64, want_max)
+
+    assert ls[0x1FF] == 0xA5u8
+    assert ls[0x220] == 0x5Au8
+    assert gpr[3u64 * 4u64] == 0x20Fu32
+    assert gpr[4u64 * 4u64] == 0x103u32
+    assert gpr[3u64 * 4u64 + 1u64] == 0x11111111u32
+    assert gpr[4u64 * 4u64 + 2u64] == 0x22222222u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: 7AE0 shift counts >= 32, signed 32-bit wrap at shift 31, and LS
+//         boundary wrapping for both source and destination
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 7ae0 shift edge cases and wrap boundaries" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Case A: shifts >= 32 produce all-zero lanes (SSE pslld semantics).
+    ls[0x100] = 32u8
+    ls[0x101] = 0x7Fu8
+    ls[0x102] = 0x80u8
+    ls[0x103] = 0xFFu8
+    ls[0x104] = 63u8
+    ls[0x105] = 0xFFu8
+    ls[0x106] = 0xFFu8
+    ls[0x107] = 0xFFu8
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x300u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x100u32)
+    native_e3d90_7ae0(mut ls, mut gpr)
+    let zeros: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    e3h_t_expect_vec_bits(ls, 0x300u64, zeros)
+    e3h_t_expect_vec_bits(ls, 0x310u64, zeros)
+
+    // Case B: shift 31 wraps to signed i32 patterns before i32->f32.
+    // center = (0x7F, 0x00, 0x01), extent = (0xFF, 0x00, 0x80).
+    ls[0x180] = 31u8
+    ls[0x181] = 0x7Fu8
+    ls[0x182] = 0x00u8
+    ls[0x183] = 0x01u8
+    ls[0x184] = 31u8
+    ls[0x185] = 0xFFu8
+    ls[0x186] = 0x00u8
+    ls[0x187] = 0x80u8
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x380u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x180u32)
+    native_e3d90_7ae0(mut ls, mut gpr)
+    let neg_i32_min = -2147483648.0f32
+    let neg_2p32 = -4294967296.0f32
+    let want_min_b: [u32; 4] = [
+        std.f32.to_bits(0.0f32),
+        std.f32.to_bits(0.0f32),
+        std.f32.to_bits(neg_i32_min),
+        std.f32.to_bits(neg_i32_min),
+    ]
+    let want_max_b: [u32; 4] = [
+        std.f32.to_bits(neg_2p32),
+        std.f32.to_bits(0.0f32),
+        std.f32.to_bits(neg_i32_min),
+        std.f32.to_bits(neg_i32_min),
+    ]
+    e3h_t_expect_vec_bits(ls, 0x380u64, want_min_b)
+    e3h_t_expect_vec_bits(ls, 0x390u64, want_max_b)
+
+    // Case C: source fast-path boundary src = 0x3FFF8 (8 contiguous bytes fit).
+    ls[0x3FFF8] = 1u8
+    ls[0x3FFF9] = 2u8
+    ls[0x3FFFA] = 3u8
+    ls[0x3FFFB] = 4u8
+    ls[0x3FFFC] = 2u8
+    ls[0x3FFFD] = 5u8
+    ls[0x3FFFE] = 6u8
+    ls[0x3FFFF] = 7u8
+    let (want_min_c, want_max_c) = e3h_t_ref_7ae0(ls, 0x3FFF8u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x400u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x3FFF8u32)
+    native_e3d90_7ae0(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(ls, 0x400u64, want_min_c)
+    e3h_t_expect_vec_bits(ls, 0x410u64, want_max_c)
+
+    // Case D: source wraps at 0x3FFFD and destination wraps at 0x3FFF0.
+    // Bytes of the source wrap from the top of LS to offset 0..4.
+    ls[0x3FFFD] = 0u8
+    ls[0x3FFFE] = 0xFEu8
+    ls[0x3FFFF] = 0x05u8
+    ls[0x00000] = 0xFBu8
+    ls[0x00001] = 0u8
+    ls[0x00002] = 0x03u8
+    ls[0x00003] = 0x04u8
+    ls[0x00004] = 0u8
+    let (want_min_d, want_max_d) = e3h_t_ref_7ae0(ls, 0x3FFFDu32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x3FFF3u32) // masks to 0x3FFF0
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x13FFFDu32) // masks to 0x3FFFD
+    native_e3d90_7ae0(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(ls, 0x3FFF0u64, want_min_d)
+    e3h_t_expect_vec_bits(ls, 0x00000u64, want_max_d)
+
+    // Case E: destination fast-path boundary dst = 0x3FFE0 writes 32 bytes.
+    ls[0x500] = 0u8
+    ls[0x501] = 0x01u8
+    ls[0x502] = 0x02u8
+    ls[0x503] = 0x03u8
+    ls[0x504] = 1u8
+    ls[0x505] = 4u8
+    ls[0x506] = 5u8
+    ls[0x507] = 6u8
+    let (want_min_e, want_max_e) = e3h_t_ref_7ae0(ls, 0x500u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x3FFE0u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x500u32)
+    native_e3d90_7ae0(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(ls, 0x3FFE0u64, want_min_e)
+    e3h_t_expect_vec_bits(ls, 0x3FFF0u64, want_max_e)
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: 7AE0 randomized differential vs scalar reference
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 7ae0 randomized differential vs scalar reference" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    let rng: [u64; 1] = [0x9E3779B97F4A7C15u64]
+
+    let iter: u64 = 0u64
+    while iter < 96u64 {
+        let r1 = e3h_t_rand_u64(mut rng)
+        let r2 = e3h_t_rand_u64(mut rng)
+        let src_use = if (iter % 8u64) == 0u64 {
+            0x3FFF8u32 + (r1.to_u32() & 7u32)
+        } else {
+            r1.to_u32() & 0x3FFFFu32
+        }
+        let dst_use = if (iter % 8u64) == 1u64 {
+            0x3FFE0u32 + ((r1.to_u32() & 1u32) << 4u32)
+        } else {
+            r2.to_u32() & 0x3FFF0u32
+        }
+
+        let b: u64 = 0u64
+        while b < 8u64 {
+            let rv = e3h_t_rand_u64(mut rng)
+            ls[((src_use.to_u64() + b) & 0x3FFFFu64)] = (rv & 0xFFu64).to_u8()
+            b += 1u64
+        }
+
+        let (want_min, want_max) = e3h_t_ref_7ae0(ls, src_use)
+        e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, dst_use | 0xFu32)
+        e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, src_use)
+        native_e3d90_7ae0(mut ls, mut gpr)
+
+        let dst_m = dst_use & 0x3FFF0u32
+        if dst_m <= 0x3FFE0u32 {
+            e3h_t_expect_vec_bits(ls, dst_m.to_u64(), want_min)
+            e3h_t_expect_vec_bits(ls, (dst_m + 0x10u32).to_u64(), want_max)
+        } else {
+            e3h_t_expect_vec_bits(ls, dst_m.to_u64(), want_min)
+            e3h_t_expect_vec_bits(ls, 0x00000u64, want_max)
+        }
+        iter += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: 7598 exact OBB transform, negative rows/abs extents, FMA distinction
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 7598 OBB transform exact values and FMA order" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Identity rotation + translation (10, -20, 30), AABB [-1..3] x [-2..4] x [-3..5].
+    e3h_t_wr_aabb(
+        mut ls,
+        0x200u64,
+        [-1.0f32, -2.0f32, -3.0f32, 0.0f32],
+        [3.0f32, 4.0f32, 5.0f32, 0.0f32],
+    )
+    e3h_t_wr_vec_f32(mut ls, 0x300u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x310u64, [0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x320u64, [0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x330u64, [10.0f32, -20.0f32, 30.0f32, 0.0f32])
+
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x507u32) // dst 0x500
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x20Fu32) // src 0x200
+    e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0x305u32) // mat 0x300
+    native_e3d90_7598(mut ls, mut gpr)
+
+    let want_min: [u32; 4] = [
+        std.f32.to_bits(9.0f32),
+        std.f32.to_bits(-22.0f32),
+        std.f32.to_bits(27.0f32),
+        std.f32.to_bits(0.0f32),
+    ]
+    let want_max: [u32; 4] = [
+        std.f32.to_bits(13.0f32),
+        std.f32.to_bits(-16.0f32),
+        std.f32.to_bits(35.0f32),
+        std.f32.to_bits(0.0f32),
+    ]
+    e3h_t_expect_vec_bits(ls, 0x500u64, want_min)
+    e3h_t_expect_vec_bits(ls, 0x510u64, want_max)
+
+    // Negative matrix entries: te must use abs(row) values.
+    e3h_t_wr_aabb(
+        mut ls,
+        0x600u64,
+        [-1.0f32, -2.0f32, -3.0f32, 0.0f32],
+        [3.0f32, 4.0f32, 5.0f32, 0.0f32],
+    )
+    e3h_t_wr_vec_f32(mut ls, 0x700u64, [-2.0f32, 1.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x710u64, [0.0f32, -3.0f32, 1.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x720u64, [1.0f32, 0.0f32, -4.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x730u64, [5.0f32, 6.0f32, 7.0f32, 0.0f32])
+    let (want_min_n, want_max_n) = e3h_t_ref_7598(ls, 0x600u32, 0x700u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x800u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x600u32)
+    e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0x700u32)
+    native_e3d90_7598(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(ls, 0x800u64, want_min_n)
+    e3h_t_expect_vec_bits(ls, 0x810u64, want_max_n)
+
+    // FMA distinction:
+    //   a = 1 + 2^-23 (0x3F800001), b = 1 - 2^-24 (0x3F7FFFFF)
+    //   a*b = 1 + 2^-24 - 2^-47 rounds to 1.0, so (a*b) + (-1) == 0,
+    //   but fma(a, b, -1) == 2^-24 - 2^-47 (0x337FFFFE).
+    let a = std.f32.from_bits(0x3F800001u32)
+    let b = std.f32.from_bits(0x3F7FFFFFu32)
+    let nonfused = (a * b) + (-1.0f32)
+    assert std.f32.to_bits(nonfused) == 0u32
+    let want_fma = 0x337FFFFEu32 // 2^-24 - 2^-47
+
+    // c = (1, b, 0, 0), e = 0; row0 = (-1, 0, 0, 0), row1 = (a, 0, 0, 0).
+    // tc lane0 = fma(a, b, (-1)*1) = 2^-24 - 2^-47, te lane0 = 0.
+    e3h_t_wr_aabb(
+        mut ls,
+        0x900u64,
+        [1.0f32, b, 0.0f32, 0.0f32],
+        [1.0f32, b, 0.0f32, 0.0f32],
+    )
+    e3h_t_wr_vec_f32(mut ls, 0xA00u64, [-1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0xA10u64, [a, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0xA20u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0xA30u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0xB00u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x900u32)
+    e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0xA00u32)
+    native_e3d90_7598(mut ls, mut gpr)
+    let want_fma_vec: [u32; 4] = [want_fma, 0u32, 0u32, 0u32]
+    e3h_t_expect_vec_bits(ls, 0xB00u64, want_fma_vec)
+    e3h_t_expect_vec_bits(ls, 0xB10u64, want_fma_vec)
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: 7598 xfloat clamp, source/matrix/destination wrap, randomized diff
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 7598 xfloat clamp, wrap paths, and randomized differential" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Extended-range xfloat clamp: +Inf/-Inf bit patterns become +-FLT_MAX.
+    // bmin lane0 = +0x7F800000, bmax lane0 = -0xFF800000; identity matrix.
+    e3h_t_wr_vec_bits(mut ls, 0x200u64, [0x7F800000u32, 0u32, 0u32, 0u32])
+    e3h_t_wr_vec_bits(mut ls, 0x210u64, [0xFF800000u32, 0u32, 0u32, 0u32])
+    e3h_t_wr_vec_f32(mut ls, 0x300u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x310u64, [0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x320u64, [0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x330u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let (want_min_x, want_max_x) = e3h_t_ref_7598(ls, 0x200u32, 0x300u32)
+    assert want_min_x[0] == 0x7F7FFFFFu32
+    assert want_max_x[0] == 0xFF7FFFFFu32
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x400u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x200u32)
+    e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0x300u32)
+    native_e3d90_7598(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(ls, 0x400u64, want_min_x)
+    e3h_t_expect_vec_bits(ls, 0x410u64, want_max_x)
+
+    // Wrap path: src_m=0x3FFF0 (bmin at 0x3FFF0, bmax wraps to 0),
+    // mat_m=0x3FFE0 (rows at 0x3FFE0, 0x3FFF0, 0x0, 0x10), dst_m=0x3FFF0
+    // (max wraps to 0, min at 0x3FFF0).  The overlapping bytes are shared by
+    // bmin/m1 and bmax/m2 exactly as in the C reference.
+    e3h_t_wr_vec_f32(mut ls, 0x3FFE0u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x3FFF0u64, [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x00000u64, [5.0f32, 6.0f32, 7.0f32, 8.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x00010u64, [0.5f32, 0.25f32, 0.125f32, 0.0f32])
+    let (want_min_w, want_max_w) = e3h_t_ref_7598(ls, 0x3FFF0u32, 0x3FFE0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x3FFF0u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x3FFF0u32)
+    e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0x3FFE0u32)
+    native_e3d90_7598(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(ls, 0x3FFF0u64, want_min_w)
+    e3h_t_expect_vec_bits(ls, 0x00000u64, want_max_w)
+
+    // Randomized differential with finite moderate values.
+    let rng: [u64; 1] = [0xD1B54A32D192ED03u64]
+    let iter: u64 = 0u64
+    while iter < 64u64 {
+        let bmin_bits: [u32; 4] = [
+            e3h_t_rand_f32_bits(mut rng),
+            e3h_t_rand_f32_bits(mut rng),
+            e3h_t_rand_f32_bits(mut rng),
+            0u32,
+        ]
+        let bmax_bits: [u32; 4] = [
+            e3h_t_rand_f32_bits(mut rng),
+            e3h_t_rand_f32_bits(mut rng),
+            e3h_t_rand_f32_bits(mut rng),
+            0u32,
+        ]
+        e3h_t_wr_vec_bits(mut ls, 0x1000u64, bmin_bits)
+        e3h_t_wr_vec_bits(mut ls, 0x1010u64, bmax_bits)
+        let m: u64 = 0u64
+        while m < 16u64 {
+            let mb = e3h_t_rand_f32_bits(mut rng)
+            e3h_t_wr_u32(mut ls, 0x2000u64 + m * 4u64, mb)
+            m += 1u64
+        }
+        let (want_min_r, want_max_r) = e3h_t_ref_7598(ls, 0x1000u32, 0x2000u32)
+        e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x3000u32)
+        e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x1000u32)
+        e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0x2000u32)
+        native_e3d90_7598(mut ls, mut gpr)
+        e3h_t_expect_vec_bits(ls, 0x3000u64, want_min_r)
+        e3h_t_expect_vec_bits(ls, 0x3010u64, want_max_r)
+        iter += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: 4030 exact point transform, FMA distinction, xfloat clamp
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 4030 point transform exact values and xfloat clamp" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // p = (2, -3, 4, 1); matrix scales/translates to (14, 29, 46, 0).
+    e3h_t_set_gpr_vec(
+        mut gpr,
+        3u64,
+        std.f32.to_bits(2.0f32),
+        std.f32.to_bits(-3.0f32),
+        std.f32.to_bits(4.0f32),
+        std.f32.to_bits(1.0f32),
+    )
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x300u32)
+    e3h_t_set_gpr_u32(mut gpr, 2u64, 0u64, 0xAAAAAAAAu32)
+    e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0xBBBBBBBBu32)
+    e3h_t_wr_vec_f32(mut ls, 0x300u64, [2.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x310u64, [0.0f32, -3.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x320u64, [0.0f32, 0.0f32, 4.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x330u64, [10.0f32, 20.0f32, 30.0f32, 0.0f32])
+    native_e3d90_4030(mut ls, mut gpr)
+
+    let want: [u32; 4] = [
+        std.f32.to_bits(14.0f32),
+        std.f32.to_bits(29.0f32),
+        std.f32.to_bits(46.0f32),
+        std.f32.to_bits(0.0f32),
+    ]
+    e3h_t_expect_gpr_vec(gpr, 3u64, want)
+    assert gpr[2u64 * 4u64] == 0xAAAAAAAAu32
+    assert gpr[5u64 * 4u64] == 0xBBBBBBBBu32
+
+    // FMA distinction: p = (1, b, 0, 0), row0 = (-1,0,0,0), row1 = (a,0,0,0).
+    // lane0 = fma(a, b, (-1)*1) = 2^-24 - 2^-47 (non-fused would be 0).
+    let a = std.f32.from_bits(0x3F800001u32)
+    let b = std.f32.from_bits(0x3F7FFFFFu32)
+    let want_fma = 0x337FFFFEu32
+    e3h_t_set_gpr_vec(
+        mut gpr,
+        3u64,
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(b),
+        0u32,
+        0u32,
+    )
+    e3h_t_wr_vec_f32(mut ls, 0x400u64, [-1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x410u64, [a, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x420u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x430u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x400u32)
+    native_e3d90_4030(mut ls, mut gpr)
+    e3h_t_expect_gpr_vec(gpr, 3u64, [want_fma, 0u32, 0u32, 0u32])
+
+    // xfloat clamp of point lanes: +Inf -> +FLT_MAX, -Inf -> -FLT_MAX,
+    // +NaN -> +FLT_MAX, -NaN -> -FLT_MAX. Identity matrix makes lane3 = 0
+    // (0 * clamped finite = 0, never NaN).
+    e3h_t_wr_vec_f32(mut ls, 0x500u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x510u64, [0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x520u64, [0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x530u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_set_gpr_vec(
+        mut gpr,
+        3u64,
+        0x7F800000u32,
+        0xFF800000u32,
+        0x7FC00001u32,
+        0xFFC00001u32,
+    )
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x500u32)
+    native_e3d90_4030(mut ls, mut gpr)
+    e3h_t_expect_gpr_vec(
+        gpr,
+        3u64,
+        [0x7F7FFFFFu32, 0xFF7FFFFFu32, 0x7F7FFFFFu32, 0u32],
+    )
+
+    // Matrix row extended lane: p=(1,0,0,0), row0 lane0=+Inf bits -> +FLT_MAX.
+    e3h_t_wr_vec_bits(mut ls, 0x600u64, [0x7F800000u32, 0u32, 0u32, 0u32])
+    e3h_t_wr_vec_f32(mut ls, 0x610u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x620u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x630u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_set_gpr_vec(mut gpr, 3u64, std.f32.to_bits(1.0f32), 0u32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x600u32)
+    native_e3d90_4030(mut ls, mut gpr)
+    e3h_t_expect_gpr_vec(
+        gpr,
+        3u64,
+        [0x7F7FFFFFu32, 0u32, 0u32, 0u32],
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: 4030 matrix wrap path and randomized differential
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 4030 wrap path and randomized differential" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // Matrix at 0x3FFF0: rows at 0x3FFF0, 0x0, 0x10, 0x20.
+    e3h_t_wr_vec_f32(mut ls, 0x3FFF0u64, [1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x00000u64, [5.0f32, 6.0f32, 7.0f32, 8.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x00010u64, [9.0f32, 10.0f32, 11.0f32, 12.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x00020u64, [13.0f32, 14.0f32, 15.0f32, 16.0f32])
+    let p_bits: [u32; 4] = [
+        std.f32.to_bits(0.5f32),
+        std.f32.to_bits(-1.5f32),
+        std.f32.to_bits(2.0f32),
+        std.f32.to_bits(3.0f32),
+    ]
+    let want_wrap = e3h_t_ref_4030(ls, p_bits, 0x3FFF5u32)
+    e3h_t_set_gpr_vec(mut gpr, 3u64, p_bits[0], p_bits[1], p_bits[2], p_bits[3])
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x3FFF5u32) // masks to 0x3FFF0
+    native_e3d90_4030(mut ls, mut gpr)
+    e3h_t_expect_gpr_vec(gpr, 3u64, want_wrap)
+
+    // Randomized differential with finite moderate values.
+    let rng: [u64; 1] = [0x94D049BB133111EBu64]
+    let iter: u64 = 0u64
+    while iter < 64u64 {
+        let pb: [u32; 4] = [
+            e3h_t_rand_f32_bits(mut rng),
+            e3h_t_rand_f32_bits(mut rng),
+            e3h_t_rand_f32_bits(mut rng),
+            e3h_t_rand_f32_bits(mut rng),
+        ]
+        let m: u64 = 0u64
+        while m < 16u64 {
+            let mb = e3h_t_rand_f32_bits(mut rng)
+            e3h_t_wr_u32(mut ls, 0x2000u64 + m * 4u64, mb)
+            m += 1u64
+        }
+        let want_r = e3h_t_ref_4030(ls, pb, 0x2000u32)
+        e3h_t_set_gpr_vec(mut gpr, 3u64, pb[0], pb[1], pb[2], pb[3])
+        e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x2000u32)
+        e3h_t_set_gpr_u32(mut gpr, 1u64, 0u64, 0x12345678u32)
+        native_e3d90_4030(mut ls, mut gpr)
+        e3h_t_expect_gpr_vec(gpr, 3u64, want_r)
+        assert gpr[1u64 * 4u64] == 0x12345678u32
+        iter += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: 4778 frustum rejection and BSP visibility paths
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 4778 frustum rejection and BSP visibility paths" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    e3h_t_wr_aabb(
+        mut ls,
+        0x8000u64,
+        [-1.0f32, -1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32, 0.0f32],
+    )
+    e3h_t_setup_frustum(mut ls, 0x10000u32)
+
+    // 1. Visible leaf: plane d=-10 -> min_dot > 0 -> pos_off=0 -> visible.
+    e3h_t_wr_node(mut ls, 0x10080u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x8000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+
+    // 2. Phase 1 rejection: plane (-1,0,0,10) rejects box x <= 1.
+    e3h_t_wr_node(mut ls, 0x10040u32, -1.0f32, 0.0f32, 0.0f32, 10.0f32, 0u32, 1u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 0u32)
+    e3h_t_wr_node(mut ls, 0x10040u32, 0.0f32, 1.0f32, 0.0f32, -1000.0f32, 0u32, 1u32)
+
+    // 3. Phase 2 cull: plane d=10 -> max_dot < 0, neg_off=0, sp=0 -> culled.
+    e3h_t_wr_node(mut ls, 0x10080u32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 0u32)
+
+    // 4. Straddle with pos_off=0 and neg_off!=0 -> visible immediately.
+    e3h_t_wr_node(mut ls, 0x10080u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+
+    // 5. Straddle: push neg child (visible), follow pos child (culled),
+    //    then pop neg child -> visible.
+    e3h_t_wr_node(mut ls, 0x10080u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1u32, 2u32)
+    e3h_t_wr_node(mut ls, 0x100A0u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    e3h_t_wr_node(mut ls, 0x100C0u32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+
+    // 6. Straddle: neg child culls, pos child visible -> visible.
+    e3h_t_wr_node(mut ls, 0x100A0u32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0u32, 0u32)
+    e3h_t_wr_node(mut ls, 0x100C0u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+
+    // 7. Straddle: both children cull -> pop neg child, then cull.
+    e3h_t_wr_node(mut ls, 0x100A0u32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0u32, 0u32)
+    e3h_t_wr_node(mut ls, 0x100C0u32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 0u32)
+
+    // 8. xfloat clamp in 4778: AABB lane0 has exponent-255 bits, plane is
+    //    (0,0,0,10).  With xfq, 0 * FLT_MAX = 0 -> max_dot = 0 -> 10 > 0
+    //    rejects; without the clamp 0 * Inf would be NaN and not reject.
+    e3h_t_wr_vec_bits(mut ls, 0x8000u64, [0x7F800000u32, 0u32, 0u32, 0u32])
+    e3h_t_wr_vec_bits(mut ls, 0x8010u64, [0x7F800000u32, 0u32, 0u32, 0u32])
+    e3h_t_wr_node(mut ls, 0x10000u32, 0.0f32, 0.0f32, 0.0f32, 10.0f32, 0u32, 1u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 9: 4778 address masking, LS wrap, and 256-entry BSP stack cap
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 4778 BSP stack cap, wrap, and address masking" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    e3h_t_wr_aabb(
+        mut ls,
+        0x8000u64,
+        [-1.0f32, -1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32, 0.0f32],
+    )
+    e3h_t_setup_frustum(mut ls, 0x10000u32)
+    e3h_t_wr_node(mut ls, 0x10080u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+
+    // Unaligned node and AABB addresses are aligned down by ld_f4 / rd32_be.
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10003u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x8007u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+
+    // Wrap chain: node 0x3FFF0 plane, step word at (node+0x14)&0x3FFFC = 0x4.
+    // Subsequent aligned nodes are 0x10, 0x30, 0x50 and BSP leaf at 0x70.
+    e3h_t_wr_plane(mut ls, 0x3FFF0u64, 1.0f32, 0.0f32, 0.0f32, -1000.0f32)
+    e3h_t_wr_u32(mut ls, 0x00004u64, 1u32)
+    e3h_t_wr_plane(mut ls, 0x00010u64, -1.0f32, 0.0f32, 0.0f32, -1000.0f32)
+    e3h_t_wr_u32(mut ls, 0x00024u64, 1u32)
+    e3h_t_wr_plane(mut ls, 0x00030u64, 0.0f32, 1.0f32, 0.0f32, -1000.0f32)
+    e3h_t_wr_u32(mut ls, 0x00044u64, 1u32)
+    e3h_t_wr_plane(mut ls, 0x00050u64, 0.0f32, -1.0f32, 0.0f32, -1000.0f32)
+    e3h_t_wr_u32(mut ls, 0x00064u64, 1u32)
+    e3h_t_wr_node(mut ls, 0x00070u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x3FFF0u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x8000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+
+    // 256-entry stack cap: root jumps to a 260-node straddling chain at
+    // 0x20000. Each node pushes its neg child until sp == 256, then keeps
+    // following pos children to the final visible leaf.
+    e3h_t_setup_frustum(mut ls, 0x10000u32)
+    let jump = (0x20000u32 - 0x10080u32) >> 5u32 // 0x7FC
+    e3h_t_wr_node(mut ls, 0x10080u32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, jump, jump)
+    let idx: u32 = 0u32
+    while idx < 260u32 {
+        let n = 0x20000u32 + idx * 0x20u32
+        if idx < 259u32 {
+            e3h_t_wr_node(mut ls, n, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1u32, 1u32)
+        } else {
+            e3h_t_wr_node(mut ls, n, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32, 0u32)
+        }
+        idx += 1u32
+    }
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x8000u32)
+    native_e3d90_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: 4778 randomized tree differential vs scalar reference
+// ----------------------------------------------------------------------------
+
+test "e3d90_h 4778 randomized tree differential vs scalar reference" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+    let rng: [u64; 1] = [0xC6A4A7935BD1E995u64]
+
+    let iter: u64 = 0u64
+    while iter < 32u64 {
+        // Moderate random AABB around sorted min/max pairs.
+        let a0 = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+        let a1 = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+        let b0 = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+        let b1 = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+        let c0 = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+        let c1 = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+        let min_v: [f32; 4] = [
+            e3h_t_min(a0, a1),
+            e3h_t_min(b0, b1),
+            e3h_t_min(c0, c1),
+            0.0f32,
+        ]
+        let max_v: [f32; 4] = [
+            e3h_t_max(a0, a1),
+            e3h_t_max(b0, b1),
+            e3h_t_max(c0, c1),
+            0.0f32,
+        ]
+        e3h_t_wr_aabb(mut ls, 0x8000u64, min_v, max_v)
+
+        // Four random loose planes (always accept) chained to 0x10080.
+        let p: u32 = 0u32
+        while p < 4u32 {
+            let node = 0x10000u32 + p * 0x20u32
+            let px = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+            let py = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+            let pz = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+            e3h_t_wr_node(mut ls, node, px, py, pz, -100000.0f32, 0u32, 1u32)
+            p += 1u32
+        }
+        if (iter % 4u64) == 3u64 {
+            // Force a phase-1 rejection on one quarter of iterations.
+            e3h_t_wr_node(mut ls, 0x10060u32, -1.0f32, 0.0f32, 0.0f32, 100000.0f32, 0u32, 1u32)
+        }
+
+        // Acyclic 15-node BSP tree with strictly increasing child indices.
+        let n: u32 = 0u32
+        while n < 15u32 {
+            let node = 0x10080u32 + n * 0x20u32
+            let px = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+            let py = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+            let pz = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+            let pd = std.f32.from_bits(e3h_t_rand_f32_bits(mut rng))
+            let rn = e3h_t_rand_u64(mut rng)
+            let rp = e3h_t_rand_u64(mut rng)
+            let neg = if n == 14u32 || (rn & 3u64) == 0u64 {
+                0u32
+            } else {
+                1u32 + ((rn >> 2u64) % (14u64 - n.to_u64())).to_u32()
+            }
+            let pos = if n == 14u32 || (rp & 3u64) == 0u64 {
+                0u32
+            } else {
+                1u32 + ((rp >> 2u64) % (14u64 - n.to_u64())).to_u32()
+            }
+            e3h_t_wr_node(mut ls, node, px, py, pz, pd, neg, pos)
+            n += 1u32
+        }
+
+        let want_visible = e3h_t_ref_4778(ls, 0x10000u32, 0x8000u32)
+        e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+        e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x8000u32)
+        e3h_t_set_gpr_u32(mut gpr, 0u64, 0u64, 0xDEADBEEFu32)
+        e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0xCAFEBABEu32)
+        native_e3d90_4778(mut ls, mut gpr)
+        e3h_t_expect_gpr_splat(gpr, 3u64, if want_visible { 1u32 } else { 0u32 })
+        assert gpr[0u64 * 4u64] == 0xDEADBEEFu32
+        assert gpr[5u64 * 4u64] == 0xCAFEBABEu32
+        iter += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 11: bounds safety with undersized LS / GPR slices
+// ----------------------------------------------------------------------------
+
+test "e3d90_h all kernels bounds-safe on undersized ls/gpr" {
+    let ls_small: [u8; 0x100] = [0x5Au8; 0x100]
+    let ls_short: [u8; 0x3FFFF] = [0x3Cu8; 0x3FFFF]
+    let ls_valid: [u8; 0x40000] = [0xA5u8; 0x40000]
+    let gpr_small: [u32; 16] = [0x87654321u32; 16]
+    let gpr_valid: [u32; 512] = [0x12345678u32; 512]
+
+    // Valid addresses that would be touched if the length guard failed.
+    gpr_valid[3u64 * 4u64] = 0x200u32
+    gpr_valid[4u64 * 4u64] = 0x100u32
+    gpr_valid[5u64 * 4u64] = 0x300u32
+
+    // Undersized LS (both 0x100 and 0x3FFFF) + valid GPR.
+    native_e3d90_7ae0(mut ls_small, mut gpr_valid)
+    native_e3d90_7598(mut ls_small, mut gpr_valid)
+    native_e3d90_4030(mut ls_small, mut gpr_valid)
+    native_e3d90_4778(mut ls_small, mut gpr_valid)
+    native_e3d90_7ae0(mut ls_short, mut gpr_valid)
+    native_e3d90_7598(mut ls_short, mut gpr_valid)
+    native_e3d90_4030(mut ls_short, mut gpr_valid)
+    native_e3d90_4778(mut ls_short, mut gpr_valid)
+
+    assert ls_small[0] == 0x5Au8
+    assert ls_small[0xFF] == 0x5Au8
+    assert ls_short[0] == 0x3Cu8
+    assert ls_short[0x3FFFE] == 0x3Cu8
+    assert gpr_valid[3u64 * 4u64] == 0x200u32
+    assert gpr_valid[4u64 * 4u64] == 0x100u32
+    assert gpr_valid[5u64 * 4u64] == 0x300u32
+    assert gpr_valid[0] == 0x12345678u32
+    assert gpr_valid[511] == 0x12345678u32
+
+    // Valid LS + undersized GPR (16 words < 512).
+    native_e3d90_7ae0(mut ls_valid, mut gpr_small)
+    native_e3d90_7598(mut ls_valid, mut gpr_small)
+    native_e3d90_4030(mut ls_valid, mut gpr_small)
+    native_e3d90_4778(mut ls_valid, mut gpr_small)
+    assert ls_valid[0] == 0xA5u8
+    assert ls_valid[0x100] == 0xA5u8
+    assert ls_valid[0x3FFFF] == 0xA5u8
+    assert gpr_small[0] == 0x87654321u32
+    assert gpr_small[15] == 0x87654321u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 12: zero heap allocations under @budget(max_heap_allocs: 0)
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn e3h_t_budget_7ae0(mut ls: [u8], mut gpr: [u32]) {
+    native_e3d90_7ae0(mut ls, mut gpr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn e3h_t_budget_7598(mut ls: [u8], mut gpr: [u32]) {
+    native_e3d90_7598(mut ls, mut gpr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn e3h_t_budget_4030(mut ls: [u8], mut gpr: [u32]) {
+    native_e3d90_4030(mut ls, mut gpr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn e3h_t_budget_4778(mut ls: [u8], mut gpr: [u32]) {
+    native_e3d90_4778(mut ls, mut gpr)
+}
+
+test "e3d90_h all kernels zero-allocation under budget" {
+    let ls: [u8; 0x40000] = [0u8; 0x40000]
+    let gpr: [u32; 512] = [0u32; 512]
+
+    // 7AE0
+    ls[0x100] = 1u8
+    ls[0x101] = 2u8
+    ls[0x102] = 3u8
+    ls[0x103] = 4u8
+    ls[0x104] = 0u8
+    ls[0x105] = 5u8
+    ls[0x106] = 6u8
+    ls[0x107] = 7u8
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x200u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x100u32)
+    e3h_t_budget_7ae0(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(
+        ls,
+        0x200u64,
+        [
+            std.f32.to_bits(-1.0f32),
+            std.f32.to_bits(0.0f32),
+            std.f32.to_bits(1.0f32),
+            std.f32.to_bits(1.0f32),
+        ],
+    )
+    e3h_t_expect_vec_bits(
+        ls,
+        0x210u64,
+        [
+            std.f32.to_bits(9.0f32),
+            std.f32.to_bits(12.0f32),
+            std.f32.to_bits(15.0f32),
+            std.f32.to_bits(15.0f32),
+        ],
+    )
+
+    // 7598
+    e3h_t_wr_aabb(
+        mut ls,
+        0x400u64,
+        [-1.0f32, -1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32, 0.0f32],
+    )
+    e3h_t_wr_vec_f32(mut ls, 0x500u64, [1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x510u64, [0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x520u64, [0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    e3h_t_wr_vec_f32(mut ls, 0x530u64, [0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x600u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x400u32)
+    e3h_t_set_gpr_u32(mut gpr, 5u64, 0u64, 0x500u32)
+    e3h_t_budget_7598(mut ls, mut gpr)
+    e3h_t_expect_vec_bits(
+        ls,
+        0x600u64,
+        [
+            std.f32.to_bits(-1.0f32),
+            std.f32.to_bits(-1.0f32),
+            std.f32.to_bits(-1.0f32),
+            std.f32.to_bits(0.0f32),
+        ],
+    )
+    e3h_t_expect_vec_bits(
+        ls,
+        0x610u64,
+        [
+            std.f32.to_bits(1.0f32),
+            std.f32.to_bits(1.0f32),
+            std.f32.to_bits(1.0f32),
+            std.f32.to_bits(0.0f32),
+        ],
+    )
+
+    // 4030
+    e3h_t_set_gpr_vec(
+        mut gpr,
+        3u64,
+        std.f32.to_bits(1.0f32),
+        std.f32.to_bits(2.0f32),
+        std.f32.to_bits(3.0f32),
+        std.f32.to_bits(1.0f32),
+    )
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x500u32)
+    e3h_t_budget_4030(mut ls, mut gpr)
+    e3h_t_expect_gpr_vec(
+        gpr,
+        3u64,
+        [
+            std.f32.to_bits(1.0f32),
+            std.f32.to_bits(2.0f32),
+            std.f32.to_bits(3.0f32),
+            std.f32.to_bits(0.0f32),
+        ],
+    )
+
+    // 4778
+    e3h_t_wr_aabb(
+        mut ls,
+        0x8000u64,
+        [-1.0f32, -1.0f32, -1.0f32, 0.0f32],
+        [1.0f32, 1.0f32, 1.0f32, 0.0f32],
+    )
+    e3h_t_setup_frustum(mut ls, 0x10000u32)
+    e3h_t_wr_node(mut ls, 0x10080u32, 1.0f32, 0.0f32, 0.0f32, -10.0f32, 0u32, 0u32)
+    e3h_t_set_gpr_u32(mut gpr, 3u64, 0u64, 0x10000u32)
+    e3h_t_set_gpr_u32(mut gpr, 4u64, 0u64, 0x8000u32)
+    e3h_t_budget_4778(mut ls, mut gpr)
+    e3h_t_expect_gpr_splat(gpr, 3u64, 1u32)
+}

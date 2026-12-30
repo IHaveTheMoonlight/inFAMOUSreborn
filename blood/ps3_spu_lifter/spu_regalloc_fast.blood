@@ -1,0 +1,395 @@
+namespace ps3_spu_lifter
+
+// ============================================================================
+// Portable Cell SPU 128-GPR Live-Interval, Linear-Scan Register Allocation &
+// Backward Dead-Def Elimination Kernels (Blood 0.0.28)
+//
+// Architecture-agnostic, zero-heap-allocation kernels built only from portable
+// scalar std.u32/std.u64 operations. The linear-scan allocator is parametric
+// over `host_vreg_count` (4..=32), covering x86-64 (16), ARM64 (32) and
+// RISC-V (32) targets from the same code path.
+//
+// Instruction tuple layout (`insns4: [u8]`, 4 bytes per instruction):
+//   [def_reg, use0, use1, use2]
+// where 0..=127 is an SPU GPR and 255 means "none".
+// `flags: [u8]` bit 0 (1) marks instructions with side effects (store, branch,
+// channel, ...) that may never be dead-eliminated.
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds up front, and returns -1 without modifying any
+// outputs on invalid input.
+// ============================================================================
+
+priv const SPU_RA_FAST_REG_COUNT: u32 = 128u32
+priv const SPU_RA_FAST_MIN_HOST_VREGS: u32 = 4u32
+priv const SPU_RA_FAST_MAX_HOST_VREGS: u32 = 32u32
+priv const SPU_RA_FAST_UNUSED: u32 = 0xFFFFFFFFu32
+priv const SPU_RA_FAST_SPILL_BIT: u32 = 0x8000u32
+
+// ----------------------------------------------------------------------------
+// Shared private helpers
+// ----------------------------------------------------------------------------
+
+// Record one PC into the inclusive [start, end] interval of a valid GPR.
+@inline
+@overflow(wrap)
+priv fn spu_ra_fast_touch_interval(
+    mut start128: [i32],
+    mut end128: [i32],
+    reg: u8,
+    pc_i32: i32,
+) {
+    if reg < 128u8 {
+        let r = reg.to_u64()
+        if start128[r] < 0i32 {
+            start128[r] = pc_i32
+        } else if pc_i32 < start128[r] {
+            start128[r] = pc_i32
+        }
+        if pc_i32 > end128[r] {
+            end128[r] = pc_i32
+        }
+    }
+}
+
+// Test bit `reg` (0..=127) in a two-word 128-bit register mask.
+@inline
+@overflow(wrap)
+priv fn spu_ra_fast_mask_test(mask: [u64; 2], reg: u8) -> bool {
+    if reg >= 128u8 {
+        return false
+    }
+    let r = reg.to_u64()
+    if r < 64u64 {
+        ((mask[0] >> r) & 1u64) != 0u64
+    } else {
+        ((mask[1] >> (r - 64u64)) & 1u64) != 0u64
+    }
+}
+
+// Set bit `reg` (0..=127) in a two-word 128-bit register mask.
+@inline
+@overflow(wrap)
+priv fn spu_ra_fast_mask_set(mut mask: [u64; 2], reg: u8) {
+    if reg >= 128u8 {
+        return
+    }
+    let r = reg.to_u64()
+    if r < 64u64 {
+        mask[0] = mask[0] | (1u64 << r)
+    } else {
+        mask[1] = mask[1] | (1u64 << (r - 64u64))
+    }
+}
+
+// Clear bit `reg` (0..=127) in a two-word 128-bit register mask.
+@inline
+@overflow(wrap)
+priv fn spu_ra_fast_mask_clear(mut mask: [u64; 2], reg: u8) {
+    if reg >= 128u8 {
+        return
+    }
+    let r = reg.to_u64()
+    if r < 64u64 {
+        mask[0] = mask[0] & ((1u64 << r) ^ 0xFFFFFFFFFFFFFFFFu64)
+    } else {
+        mask[1] = mask[1] & ((1u64 << (r - 64u64)) ^ 0xFFFFFFFFFFFFFFFFu64)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. 128-GPR live-interval builder
+//
+// For each instruction pc in 0..insn_count, records the minimum and maximum
+// pc at which every valid GPR r < 128 appears in [def, use0, use1, use2].
+// Byte values >= 128 (including the 255 "none" sentinel) are ignored.
+//
+// Outputs:
+//   out_start128[r] : first pc touching r, or -1 when r is unused
+//   out_end128[r]   : last pc touching r, or -1 when r is unused
+//
+// Returns the number of active SPU registers (0..=128), or -1 on OOB /
+// invalid slices (outputs left untouched).
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_spu_live_intervals_build(
+    insns4: [u8],
+    insn_count: u32,
+    mut out_start128: [i32],
+    mut out_end128: [i32],
+) -> i32 {
+    let count64 = insn_count.to_u64()
+    if count64 * 4u64 > insns4.len() {
+        return -1i32
+    }
+    if out_start128.len() < SPU_RA_FAST_REG_COUNT.to_u64()
+        || out_end128.len() < SPU_RA_FAST_REG_COUNT.to_u64() {
+        return -1i32
+    }
+
+    let r: u32 = 0u32
+    while r < SPU_RA_FAST_REG_COUNT {
+        let idx = r.to_u64()
+        out_start128[idx] = -1i32
+        out_end128[idx] = -1i32
+        r += 1u32
+    }
+
+    let pc: u32 = 0u32
+    while pc < insn_count {
+        let base = pc.to_u64() * 4u64
+        let pc_i32 = pc.to_i32()
+        let d = insns4[base]
+        let u0 = insns4[base + 1u64]
+        let u1 = insns4[base + 2u64]
+        let u2 = insns4[base + 3u64]
+        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, d, pc_i32)
+        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, u0, pc_i32)
+        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, u1, pc_i32)
+        spu_ra_fast_touch_interval(mut out_start128, mut out_end128, u2, pc_i32)
+        pc += 1u32
+    }
+
+    let active: i32 = 0i32
+    let i: u32 = 0u32
+    while i < SPU_RA_FAST_REG_COUNT {
+        if out_start128[i.to_u64()] >= 0i32 {
+            active += 1i32
+        }
+        i += 1u32
+    }
+    active
+}
+
+// ----------------------------------------------------------------------------
+// 2. Poletto-Sarkar linear-scan register allocator
+//
+// Active intervals satisfy start >= 0 && end >= start. They are sorted by
+// (start, end, reg) with a stack-resident `[u8; 128]` insertion sort, then
+// scanned while maintaining the active set (at most 32 entries) in stack
+// arrays. Each interval receives either a host vreg in 0..host_vreg_count-1
+// (lowest free) or a spill encoding `0x8000 | spill_slot`.
+//
+// Outputs:
+//   out_assign128[r] : host vreg / spill encoding, or 0xFFFFFFFF when unused
+//
+// Returns the total number of spill slots allocated (>= 0), or -1 on invalid
+// arguments / OOB (outputs left untouched).
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_spu_linear_scan_alloc(
+    start128: [i32],
+    end128: [i32],
+    host_vreg_count: u32,
+    mut out_assign128: [u32],
+) -> i32 {
+    if host_vreg_count < SPU_RA_FAST_MIN_HOST_VREGS
+        || host_vreg_count > SPU_RA_FAST_MAX_HOST_VREGS {
+        return -1i32
+    }
+    if start128.len() < SPU_RA_FAST_REG_COUNT.to_u64()
+        || end128.len() < SPU_RA_FAST_REG_COUNT.to_u64()
+        || out_assign128.len() < SPU_RA_FAST_REG_COUNT.to_u64() {
+        return -1i32
+    }
+
+    let r: u32 = 0u32
+    while r < SPU_RA_FAST_REG_COUNT {
+        out_assign128[r.to_u64()] = SPU_RA_FAST_UNUSED
+        r += 1u32
+    }
+
+    // Collect active interval register indices into a stack array.
+    let order: [u8; 128] = [0u8; 128]
+    let n: u32 = 0u32
+    let i: u32 = 0u32
+    while i < SPU_RA_FAST_REG_COUNT {
+        let idx = i.to_u64()
+        let s = start128[idx]
+        let e = end128[idx]
+        if s >= 0i32 && e >= s {
+            order[n.to_u64()] = i.to_u8()
+            n += 1u32
+        }
+        i += 1u32
+    }
+
+    // Insertion sort by (start, end, reg) using the stack index array.
+    let a: u32 = 1u32
+    while a < n {
+        let key = order[a.to_u64()]
+        let key64 = key.to_u64()
+        let ks = start128[key64]
+        let ke = end128[key64]
+        let b: u32 = a
+        while b > 0u32 {
+            let prev = order[(b - 1u32).to_u64()]
+            let prev64 = prev.to_u64()
+            let ps = start128[prev64]
+            let pe = end128[prev64]
+            let prev_after_key = ps > ks
+                || (ps == ks && (pe > ke || (pe == ke && prev > key)))
+            if !prev_after_key {
+                break
+            }
+            order[b.to_u64()] = prev
+            b -= 1u32
+        }
+        order[b.to_u64()] = key
+        a += 1u32
+    }
+
+    // Active set: one entry per currently live interval (max 32 host vregs).
+    let active_reg: [u8; 32] = [0u8; 32]
+    let active_end: [i32; 32] = [0i32; 32]
+    let active_vreg: [u32; 32] = [0u32; 32]
+    let active_count: u32 = 0u32
+    let spill_slots: u32 = 0u32
+
+    let cur_i: u32 = 0u32
+    while cur_i < n {
+        let cur_reg = order[cur_i.to_u64()]
+        let cur64 = cur_reg.to_u64()
+        let cur_start = start128[cur64]
+        let cur_end = end128[cur64]
+
+        // Expire active intervals whose end is strictly before cur.start.
+        let w: u32 = 0u32
+        let q: u32 = 0u32
+        while q < active_count {
+            let q64 = q.to_u64()
+            if active_end[q64] >= cur_start {
+                let w64 = w.to_u64()
+                active_reg[w64] = active_reg[q64]
+                active_end[w64] = active_end[q64]
+                active_vreg[w64] = active_vreg[q64]
+                w += 1u32
+            }
+            q += 1u32
+        }
+        active_count = w
+
+        // Mark host vregs occupied by the active set.
+        let used: [u8; 32] = [0u8; 32]
+        let u: u32 = 0u32
+        while u < active_count {
+            let hv = active_vreg[u.to_u64()]
+            used[hv.to_u64()] = 1u8
+            u += 1u32
+        }
+
+        // Find the lowest free host vreg in 0..host_vreg_count-1.
+        let free_vreg: u32 = SPU_RA_FAST_UNUSED
+        let v: u32 = 0u32
+        while v < host_vreg_count {
+            if used[v.to_u64()] == 0u8 {
+                free_vreg = v
+                break
+            }
+            v += 1u32
+        }
+
+        if free_vreg != SPU_RA_FAST_UNUSED {
+            out_assign128[cur64] = free_vreg
+            let slot = active_count.to_u64()
+            active_reg[slot] = cur_reg
+            active_end[slot] = cur_end
+            active_vreg[slot] = free_vreg
+            active_count += 1u32
+        } else {
+            // No free host vreg: spill the longest-ending interval among the
+            // active set and the current interval.
+            let longest_idx: u32 = 0u32
+            let longest_end = active_end[0u64]
+            let k: u32 = 1u32
+            while k < active_count {
+                let cand_end = active_end[k.to_u64()]
+                if cand_end > longest_end {
+                    longest_end = cand_end
+                    longest_idx = k
+                }
+                k += 1u32
+            }
+            if active_count > 0u32 && longest_end > cur_end {
+                let li = longest_idx.to_u64()
+                let victim = active_reg[li]
+                let vreg = active_vreg[li]
+                out_assign128[victim.to_u64()] = SPU_RA_FAST_SPILL_BIT | spill_slots
+                spill_slots += 1u32
+                out_assign128[cur64] = vreg
+                active_reg[li] = cur_reg
+                active_end[li] = cur_end
+            } else {
+                out_assign128[cur64] = SPU_RA_FAST_SPILL_BIT | spill_slots
+                spill_slots += 1u32
+            }
+        }
+
+        cur_i += 1u32
+    }
+
+    spill_slots.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 3. Backward dead-def eliminator
+//
+// Walks pc = insn_count-1 ..= 0 maintaining the 128-bit live set
+// (live_out_lo, live_out_hi), where regs 0..63 live in `lo` and regs 64..127
+// live in `hi`. A pure instruction (flags bit 0 clear) defining a valid GPR
+// that is not live is marked dead and does NOT add its uses to the live set.
+// All other instructions are marked live, clear their def (if valid), and add
+// their uses (if valid) to the live set.
+//
+// Outputs:
+//   out_dead[pc] : 1 when instruction pc is dead, else 0
+//
+// Returns the total number of dead instructions marked (>= 0), or -1 on OOB /
+// invalid slices (outputs left untouched).
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_spu_mark_dead_defs(
+    insns4: [u8],
+    flags: [u8],
+    insn_count: u32,
+    live_out_lo: u64,
+    live_out_hi: u64,
+    mut out_dead: [u8],
+) -> i32 {
+    let count64 = insn_count.to_u64()
+    if count64 * 4u64 > insns4.len()
+        || count64 > flags.len()
+        || count64 > out_dead.len() {
+        return -1i32
+    }
+
+    let live: [u64; 2] = [live_out_lo, live_out_hi]
+    let dead: i32 = 0i32
+    let pc: u32 = insn_count
+    while pc > 0u32 {
+        pc -= 1u32
+        let pc64 = pc.to_u64()
+        let base = pc64 * 4u64
+        let def = insns4[base]
+        let u0 = insns4[base + 1u64]
+        let u1 = insns4[base + 2u64]
+        let u2 = insns4[base + 3u64]
+        let side_effect = (flags[pc64] & 1u8) != 0u8
+        let is_dead = !side_effect && def < 128u8
+            && !spu_ra_fast_mask_test(live, def)
+        if is_dead {
+            out_dead[pc64] = 1u8
+            dead += 1i32
+        } else {
+            out_dead[pc64] = 0u8
+            spu_ra_fast_mask_clear(mut live, def)
+            spu_ra_fast_mask_set(mut live, u0)
+            spu_ra_fast_mask_set(mut live, u1)
+            spu_ra_fast_mask_set(mut live, u2)
+        }
+    }
+    dead
+}

@@ -1,0 +1,628 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Unit, edge-case, OOB and zero-allocation tests for resampler_fast.blood.
+// Every test name contains "resampler" so
+//   blood test ps3_hle_audio -k resampler
+// runs the complete suite.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn aud_rs_t_abs(x: f32) -> f32 {
+    if x < 0.0f32 { 0.0f32 - x } else { x }
+}
+
+@inline
+@overflow(wrap)
+priv fn aud_rs_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    aud_rs_t_abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn aud_rs_t_ratio_fp(num: u64, den: u64) -> u64 {
+    (num << 32u64) / den
+}
+
+@inline
+@overflow(wrap)
+priv fn aud_rs_t_soft_clip_ref(x: f32) -> f32 {
+    if std.f32.is_nan(x) {
+        return 0.0f32
+    }
+    let xc = std.f32.clamp(x, -3.0f32, 3.0f32)
+    let x2 = xc * xc
+    let y = xc * (27.0f32 + x2) / (27.0f32 + 9.0f32 * x2)
+    std.f32.clamp(y, -1.0f32, 1.0f32)
+}
+
+// Zero-allocation budget wrappers (the public kernels also carry @budget).
+@budget(max_heap_allocs: 0)
+priv fn aud_rs_t_z_resample(
+    src: [f32],
+    src_frames: u32,
+    mut dst: [f32],
+    dst_frames: u32,
+    mut phase_fp: [u64],
+    step_fp: u64,
+) -> i32 {
+    native_audio_resample_linear_stereo(src, src_frames, mut dst, dst_frames, mut phase_fp, step_fp)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_rs_t_z_gain_ramp(
+    mut buf: [f32],
+    count: u32,
+    start_gain: f32,
+    end_gain: f32,
+) -> i32 {
+    native_audio_gain_ramp_f32x4(mut buf, count, start_gain, end_gain)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_rs_t_z_soft_clip(mut buf: [f32], count: u32) -> i32 {
+    native_audio_soft_clip_tanh_approx_f32x4(mut buf, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_rs_t_z_peak_rms(buf: [f32], count: u32, mut out_peak_rms: [f32]) -> i32 {
+    native_audio_peak_rms_f32x4(buf, count, mut out_peak_rms)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn aud_rs_t_z_all(
+    src: [f32],
+    mut dst: [f32],
+    mut phase_fp: [u64],
+    mut ramp_buf: [f32],
+    mut clip_buf: [f32],
+    mut meter_out: [f32],
+) -> (i32, i32, i32, i32) {
+    let a = native_audio_resample_linear_stereo(
+        src, 4u32, mut dst, 4u32, mut phase_fp, 1u64 << 32u64,
+    )
+    let b = native_audio_gain_ramp_f32x4(mut ramp_buf, 4u32, 0.0f32, 1.0f32)
+    let c = native_audio_soft_clip_tanh_approx_f32x4(mut clip_buf, 4u32)
+    let d = native_audio_peak_rms_f32x4(ramp_buf, 4u32, mut meter_out)
+    (a, b, c, d)
+}
+
+// ============================================================================
+// Resampler: linear interpolation, fixed-point phase and ratios
+// ============================================================================
+
+test "resampler_fast resampler linear stereo 1:1 preserves samples and phase" {
+    let src: [f32; 18] = [
+        0.1f32, -0.1f32,
+        0.2f32, -0.2f32,
+        0.3f32, -0.3f32,
+        0.4f32, -0.4f32,
+        0.5f32, -0.5f32,
+        0.6f32, -0.6f32,
+        0.7f32, -0.7f32,
+        0.8f32, -0.8f32,
+        9.0f32, -9.0f32, // beyond src_frames, must be ignored
+    ]
+    let dst: [f32; 20] = [7.0f32; 20]
+    let phase: [u64; 2] = [0u64, 0x1234u64]
+    let rc = aud_rs_t_z_resample(src, 8u32, mut dst, 8u32, mut phase, 1u64 << 32u64)
+    assert rc == 8i32
+    for f in 0u64..8u64 {
+        assert dst[f * 2u64] == src[f * 2u64]
+        assert dst[f * 2u64 + 1u64] == src[f * 2u64 + 1u64]
+    }
+    assert dst[16u64] == 7.0f32 && dst[17u64] == 7.0f32
+    assert dst[18u64] == 7.0f32 && dst[19u64] == 7.0f32
+    assert phase[0u64] == 8u64 << 32u64
+    assert phase[1u64] == 0x1234u64
+}
+
+test "resampler_fast resampler linear stereo 2:1 upsample interpolates midpoints" {
+    let src: [f32; 10] = [
+        0.0f32, 1.0f32,
+        1.0f32, 3.0f32,
+        2.0f32, 5.0f32,
+        3.0f32, 7.0f32,
+        4.0f32, 9.0f32,
+    ]
+    let dst: [f32; 16] = [0.0f32; 16]
+    let phase: [u64; 1] = [0u64]
+    let rc = aud_rs_t_z_resample(src, 5u32, mut dst, 8u32, mut phase, 0x80000000u64)
+    assert rc == 8i32
+    // Output phases are 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5.
+    let expected: [f32; 16] = [
+        0.0f32, 1.0f32,
+        0.5f32, 2.0f32,
+        1.0f32, 3.0f32,
+        1.5f32, 4.0f32,
+        2.0f32, 5.0f32,
+        2.5f32, 6.0f32,
+        3.0f32, 7.0f32,
+        3.5f32, 8.0f32,
+    ]
+    for i in 0u64..16u64 {
+        assert aud_rs_t_approx(dst[i], expected[i], 0.000001f32)
+    }
+    assert phase[0u64] == 4u64 << 32u64
+}
+
+test "resampler_fast resampler linear stereo 0.5:1 downsample decimates and clamps edge" {
+    let src: [f32; 20] = [0.0f32; 20]
+    for f in 0u64..10u64 {
+        src[f * 2u64] = f.to_f32()
+        src[f * 2u64 + 1u64] = (0.0f32 - f.to_f32()) * 0.5f32
+    }
+    let dst: [f32; 20] = [7.0f32; 20]
+    let phase: [u64; 1] = [0u64]
+    let rc = aud_rs_t_z_resample(src, 10u32, mut dst, 7u32, mut phase, 0x200000000u64)
+    assert rc == 7i32
+    // Phases 0, 2, 4, 6, 8 then 10 and 12 clamp to the final frame (9).
+    let expected_l: [f32; 7] = [0.0f32, 2.0f32, 4.0f32, 6.0f32, 8.0f32, 9.0f32, 9.0f32]
+    let expected_r: [f32; 7] = [0.0f32, -1.0f32, -2.0f32, -3.0f32, -4.0f32, -4.5f32, -4.5f32]
+    for f in 0u64..7u64 {
+        assert dst[f * 2u64] == expected_l[f]
+        assert dst[f * 2u64 + 1u64] == expected_r[f]
+    }
+    assert dst[14u64] == 7.0f32 && dst[15u64] == 7.0f32
+    assert phase[0u64] == 14u64 << 32u64
+}
+
+test "resampler_fast resampler linear stereo 48k to 44.1k ratios and phase continuity" {
+    // 44.1 kHz -> 48 kHz: step = 44100 / 48000 = 147 / 160 frames.
+    let step_up = aud_rs_t_ratio_fp(147u64, 160u64)
+    // 48 kHz -> 44.1 kHz: step = 48000 / 44100 = 160 / 147 frames.
+    let step_down = aud_rs_t_ratio_fp(160u64, 147u64)
+
+    let src: [f32; 64] = [0.0f32; 64]
+    for f in 0u64..32u64 {
+        src[f * 2u64] = f.to_f32()
+        src[f * 2u64 + 1u64] = 0.0f32 - f.to_f32()
+    }
+
+    let dst_one: [f32; 32] = [0.0f32; 32]
+    let phase_one: [u64; 1] = [0u64]
+    let rc = aud_rs_t_z_resample(src, 32u32, mut dst_one, 16u32, mut phase_one, step_up)
+    assert rc == 16i32
+    assert phase_one[0u64] == 16u64 * step_up
+    for k in 0u64..16u64 {
+        let p = k * step_up
+        let idx = p >> 32u64
+        let frac = (p & 0xFFFFFFFFu64).to_f32() * 2.3283064365386963e-10f32
+        let exp_l = std.f32.fma(1.0f32, frac, idx.to_f32())
+        let exp_r = std.f32.fma(-1.0f32, frac, 0.0f32 - idx.to_f32())
+        assert aud_rs_t_approx(dst_one[k * 2u64], exp_l, 0.00001f32)
+        assert aud_rs_t_approx(dst_one[k * 2u64 + 1u64], exp_r, 0.00001f32)
+    }
+
+    // Splitting into two calls must be bit-identical to a single call.
+    let dst_a: [f32; 32] = [0.0f32; 32]
+    let dst_b: [f32; 32] = [0.0f32; 32]
+    let phase_split: [u64; 1] = [0u64]
+    assert aud_rs_t_z_resample(src, 32u32, mut dst_a, 8u32, mut phase_split, step_up) == 8i32
+    let phase_mid = phase_split[0u64]
+    assert phase_mid == 8u64 * step_up
+    assert aud_rs_t_z_resample(src, 32u32, mut dst_b, 8u32, mut phase_split, step_up) == 8i32
+    assert phase_split[0u64] == 16u64 * step_up
+    for k in 0u64..8u64 {
+        assert dst_a[k * 2u64] == dst_one[k * 2u64]
+        assert dst_a[k * 2u64 + 1u64] == dst_one[k * 2u64 + 1u64]
+        assert dst_b[k * 2u64] == dst_one[(k + 8u64) * 2u64]
+        assert dst_b[k * 2u64 + 1u64] == dst_one[(k + 8u64) * 2u64 + 1u64]
+    }
+
+    // 48 kHz -> 44.1 kHz phase advance and interpolation positions.
+    let dst_down: [f32; 24] = [0.0f32; 24]
+    let phase_down: [u64; 1] = [0u64]
+    let rc2 = aud_rs_t_z_resample(src, 32u32, mut dst_down, 12u32, mut phase_down, step_down)
+    assert rc2 == 12i32
+    assert phase_down[0u64] == 12u64 * step_down
+    for k in 0u64..12u64 {
+        let p = k * step_down
+        let idx = p >> 32u64
+        let frac = (p & 0xFFFFFFFFu64).to_f32() * 2.3283064365386963e-10f32
+        let exp_l = std.f32.fma(1.0f32, frac, idx.to_f32())
+        let exp_r = std.f32.fma(-1.0f32, frac, 0.0f32 - idx.to_f32())
+        assert aud_rs_t_approx(dst_down[k * 2u64], exp_l, 0.00001f32)
+        assert aud_rs_t_approx(dst_down[k * 2u64 + 1u64], exp_r, 0.00001f32)
+    }
+
+    // Non-zero initial phase (0.5 frame) with 1:1 step.
+    let dst_phase: [f32; 8] = [0.0f32; 8]
+    let phase_init: [u64; 1] = [0x0000000080000000u64]
+    assert aud_rs_t_z_resample(src, 32u32, mut dst_phase, 4u32, mut phase_init, 1u64 << 32u64) == 4i32
+    for k in 0u64..4u64 {
+        let exp_l = k.to_f32() + 0.5f32
+        let exp_r = 0.0f32 - exp_l
+        assert aud_rs_t_approx(dst_phase[k * 2u64], exp_l, 0.000001f32)
+        assert aud_rs_t_approx(dst_phase[k * 2u64 + 1u64], exp_r, 0.000001f32)
+    }
+    assert phase_init[0u64] == (4u64 << 32u64) + 0x80000000u64
+}
+
+test "resampler_fast resampler linear stereo single frame zero step and phase wrap" {
+    // Single source frame repeats for every output frame.
+    let single: [f32; 2] = [0.25f32, -0.75f32]
+    let dst: [f32; 6] = [0.0f32; 6]
+    let phase: [u64; 1] = [0u64]
+    assert aud_rs_t_z_resample(single, 1u32, mut dst, 3u32, mut phase, 0x80000000u64) == 3i32
+    for f in 0u64..3u64 {
+        assert dst[f * 2u64] == 0.25f32
+        assert dst[f * 2u64 + 1u64] == -0.75f32
+    }
+    assert phase[0u64] == 3u64 * 0x80000000u64
+
+    // Zero step freezes the phase and repeats the current frame.
+    let src: [f32; 8] = [
+        0.0f32, 1.0f32,
+        2.0f32, 3.0f32,
+        4.0f32, 5.0f32,
+        6.0f32, 7.0f32,
+    ]
+    let dst_freeze: [f32; 8] = [0.0f32; 8]
+    let phase_freeze: [u64; 1] = [1u64 << 32u64]
+    assert aud_rs_t_z_resample(src, 4u32, mut dst_freeze, 4u32, mut phase_freeze, 0u64) == 4i32
+    for f in 0u64..4u64 {
+        assert dst_freeze[f * 2u64] == 2.0f32
+        assert dst_freeze[f * 2u64 + 1u64] == 3.0f32
+    }
+    assert phase_freeze[0u64] == 1u64 << 32u64
+
+    // Phase accumulation wraps modulo 2^64 and clamps to the last frame.
+    let dst_wrap: [f32; 8] = [0.0f32; 8]
+    let phase_wrap: [u64; 1] = [0xFFFFFFFE00000000u64]
+    assert aud_rs_t_z_resample(src, 4u32, mut dst_wrap, 4u32, mut phase_wrap, 0x80000000u64) == 4i32
+    for f in 0u64..4u64 {
+        assert dst_wrap[f * 2u64] == 6.0f32
+        assert dst_wrap[f * 2u64 + 1u64] == 7.0f32
+    }
+    assert phase_wrap[0u64] == 0u64
+}
+
+test "resampler_fast resampler linear stereo rejects OOB without modifying outputs" {
+    let src: [f32; 8] = [
+        0.25f32, -0.25f32,
+        0.5f32, -0.5f32,
+        0.75f32, -0.75f32,
+        1.0f32, -1.0f32,
+    ]
+    let dst: [f32; 8] = [7.0f32; 8]
+    let phase: [u64; 1] = [0u64]
+    let phase_empty: [u64; 0] = []
+
+    // Empty phase slice is rejected.
+    assert aud_rs_t_z_resample(src, 4u32, mut dst, 4u32, mut phase_empty, 1u64 << 32u64) == -1i32
+    assert dst[0u64] == 7.0f32 && dst[7u64] == 7.0f32
+
+    // Source slice shorter than src_frames * 2.
+    assert aud_rs_t_z_resample(src, 5u32, mut dst, 4u32, mut phase, 1u64 << 32u64) == -1i32
+    assert dst[0u64] == 7.0f32 && phase[0u64] == 0u64
+
+    // Destination slice shorter than dst_frames * 2.
+    assert aud_rs_t_z_resample(src, 4u32, mut dst, 5u32, mut phase, 1u64 << 32u64) == -1i32
+    assert dst[0u64] == 7.0f32 && phase[0u64] == 0u64
+
+    // dst_frames cannot be represented as a non-negative i32.
+    assert aud_rs_t_z_resample(src, 4u32, mut dst, 0x80000000u32, mut phase, 1u64 << 32u64) == -1i32
+    assert dst[0u64] == 7.0f32 && phase[0u64] == 0u64
+
+    // Zero source frames with non-zero destination is invalid.
+    assert aud_rs_t_z_resample(src, 0u32, mut dst, 4u32, mut phase, 1u64 << 32u64) == -1i32
+    assert dst[0u64] == 7.0f32 && phase[0u64] == 0u64
+
+    // Zero destination frames succeeds without touching dst or phase.
+    assert aud_rs_t_z_resample(src, 4u32, mut dst, 0u32, mut phase, 1u64 << 32u64) == 0i32
+    assert dst[0u64] == 7.0f32 && phase[0u64] == 0u64
+
+    // Valid call still works.
+    assert aud_rs_t_z_resample(src, 4u32, mut dst, 4u32, mut phase, 1u64 << 32u64) == 4i32
+    assert dst[0u64] == src[0u64] && dst[1u64] == src[1u64]
+    assert phase[0u64] == 4u64 << 32u64
+}
+
+// ============================================================================
+// Gain ramp: endpoints, monotonicity, constant/single/non-finite and OOB
+// ============================================================================
+
+test "resampler_fast resampler gain ramp endpoints and monotonicity" {
+    let counts: [u32; 8] = [2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 9u32, 17u32]
+    for ci in 0u64..8u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let buf: [f32; 32] = [1.0f32; 32]
+        if n < 32u64 {
+            buf[n] = 5.0f32
+        }
+        let rc = aud_rs_t_z_gain_ramp(mut buf, count, -0.25f32, 1.25f32)
+        assert rc == count.to_i32()
+        assert buf[0u64] == -0.25f32
+        assert buf[n - 1u64] == 1.25f32
+        let step = (1.25f32 - (-0.25f32)) / (n - 1u64).to_f32()
+        let prev: f32 = buf[0u64]
+        for i in 1u64..n {
+            assert buf[i] >= prev - 0.000001f32
+            if i < n - 1u64 {
+                let expected = std.f32.fma(i.to_f32(), step, -0.25f32)
+                assert aud_rs_t_approx(buf[i], expected, 0.00001f32)
+            }
+            prev = buf[i]
+        }
+        if n < 32u64 {
+            assert buf[n] == 5.0f32
+        }
+    }
+
+    // Descending ramp is monotonically non-increasing with exact endpoints.
+    let desc: [f32; 10] = [1.0f32; 10]
+    assert aud_rs_t_z_gain_ramp(mut desc, 9u32, 1.0f32, -1.0f32) == 9i32
+    assert desc[0u64] == 1.0f32
+    assert desc[8u64] == -1.0f32
+    for i in 1u64..9u64 {
+        assert desc[i] <= desc[i - 1u64] + 0.000001f32
+    }
+    assert desc[9u64] == 1.0f32
+}
+
+test "resampler_fast resampler gain ramp constant single zero and non-finite gains" {
+    let empty: [f32; 0] = []
+    assert aud_rs_t_z_gain_ramp(mut empty, 0u32, 0.0f32, 1.0f32) == 0i32
+
+    // count == 1 applies start_gain and leaves trailing data untouched.
+    let one: [f32; 2] = [0.5f32, 3.0f32]
+    assert aud_rs_t_z_gain_ramp(mut one, 1u32, 0.5f32, 2.0f32) == 1i32
+    assert one[0u64] == 0.25f32
+    assert one[1u64] == 3.0f32
+
+    // Constant gain (start == end) uses the vector fast path plus scalar tail.
+    let flat: [f32; 10] = [2.0f32; 10]
+    assert aud_rs_t_z_gain_ramp(mut flat, 9u32, 0.5f32, 0.5f32) == 9i32
+    for i in 0u64..9u64 {
+        assert flat[i] == 1.0f32
+    }
+    assert flat[9u64] == 2.0f32
+
+    // Non-finite gains are treated as zero: NaN -> 0, 1.0 -> ramp from 0.
+    let nf_buf: [f32; 5] = [1.0f32; 5]
+    assert aud_rs_t_z_gain_ramp(mut nf_buf, 5u32, std.f32.NAN, 1.0f32) == 5i32
+    assert nf_buf[0u64] == 0.0f32
+    assert nf_buf[4u64] == 1.0f32
+    for i in 0u64..5u64 {
+        assert std.f32.is_finite(nf_buf[i])
+    }
+
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    let nf2: [f32; 4] = [2.0f32; 4]
+    assert aud_rs_t_z_gain_ramp(mut nf2, 4u32, inf, ninf) == 4i32
+    for i in 0u64..4u64 {
+        assert nf2[i] == 0.0f32
+    }
+}
+
+test "resampler_fast resampler gain ramp rejects OOB without modifying buffer" {
+    let buf: [f32; 4] = [0.5f32, -0.5f32, 1.0f32, -1.0f32]
+    assert aud_rs_t_z_gain_ramp(mut buf, 5u32, 0.0f32, 1.0f32) == -1i32
+    assert buf[0u64] == 0.5f32 && buf[3u64] == -1.0f32
+    assert aud_rs_t_z_gain_ramp(mut buf, 0x80000000u32, 0.0f32, 1.0f32) == -1i32
+    assert buf[0u64] == 0.5f32 && buf[3u64] == -1.0f32
+    let empty: [f32; 0] = []
+    assert aud_rs_t_z_gain_ramp(mut empty, 0u32, 0.0f32, 1.0f32) == 0i32
+}
+
+// ============================================================================
+// Soft clip: symmetry, bounds, NaN/Inf safety, reference and monotonicity
+// ============================================================================
+
+test "resampler_fast resampler soft clip symmetry bounds NaN and Inf safety" {
+    let vals: [f32; 10] = [
+        0.0f32, 0.25f32, 0.5f32, 1.0f32, 2.0f32,
+        3.0f32, 5.0f32, 100.0f32, 1.0e20f32, 1.0e30f32,
+    ]
+    for vi in 0u64..10u64 {
+        let x = vals[vi]
+        let pos_buf: [f32; 4] = [x, x, x, x]
+        let neg_buf: [f32; 4] = [0.0f32 - x, 0.0f32 - x, 0.0f32 - x, 0.0f32 - x]
+        assert aud_rs_t_z_soft_clip(mut pos_buf, 4u32) == 4i32
+        assert aud_rs_t_z_soft_clip(mut neg_buf, 4u32) == 4i32
+        for i in 0u64..4u64 {
+            assert pos_buf[i] >= -1.0f32 && pos_buf[i] <= 1.0f32
+            assert neg_buf[i] >= -1.0f32 && neg_buf[i] <= 1.0f32
+            assert aud_rs_t_approx(pos_buf[i], 0.0f32 - neg_buf[i], 0.000001f32)
+        }
+    }
+
+    // NaN in vector lanes and scalar tail maps to exactly zero.
+    let nan_buf: [f32; 9] = [
+        std.f32.NAN, 0.5f32, 0.25f32, -0.25f32,
+        std.f32.NAN, 1.0f32, -1.0f32, 2.0f32,
+        std.f32.NAN,
+    ]
+    assert aud_rs_t_z_soft_clip(mut nan_buf, 9u32) == 9i32
+    assert nan_buf[0u64] == 0.0f32
+    assert nan_buf[4u64] == 0.0f32
+    assert nan_buf[8u64] == 0.0f32
+    for i in 0u64..9u64 {
+        assert std.f32.is_finite(nan_buf[i])
+        assert nan_buf[i] >= -1.0f32 && nan_buf[i] <= 1.0f32
+    }
+
+    // +/-Inf saturates to +/-1 in both vector and tail paths.
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let ninf = std.f32.from_bits(0xFF800000u32)
+    let inf_buf: [f32; 6] = [inf, ninf, inf, ninf, inf, ninf]
+    assert aud_rs_t_z_soft_clip(mut inf_buf, 6u32) == 6i32
+    for i in 0u64..6u64 {
+        if i % 2u64 == 0u64 {
+            assert inf_buf[i] == 1.0f32
+        } else {
+            assert inf_buf[i] == -1.0f32
+        }
+    }
+}
+
+test "resampler_fast resampler soft clip matches reference across SIMD and tail" {
+    let input: [f32; 12] = [
+        0.0f32, 0.25f32, 0.5f32, 0.75f32,
+        1.0f32, 1.5f32, 2.0f32, 3.0f32,
+        -0.5f32, -1.0f32, -2.0f32, -3.0f32,
+    ]
+    let buf: [f32; 14] = [0.0f32; 14]
+    for i in 0u64..12u64 {
+        buf[i] = input[i]
+    }
+    buf[12u64] = 99.0f32
+    buf[13u64] = -99.0f32
+    assert aud_rs_t_z_soft_clip(mut buf, 12u32) == 12i32
+    for i in 0u64..12u64 {
+        let expected = aud_rs_t_soft_clip_ref(input[i])
+        assert aud_rs_t_approx(buf[i], expected, 0.000001f32)
+        assert buf[i] >= -1.0f32 && buf[i] <= 1.0f32
+    }
+    assert buf[12u64] == 99.0f32 && buf[13u64] == -99.0f32
+
+    // Exact anchor points: 0 -> 0, 1 -> 7/9, 3 -> 1, -3 -> -1.
+    assert buf[0u64] == 0.0f32
+    assert aud_rs_t_approx(buf[4u64], 7.0f32 / 9.0f32, 0.000001f32)
+    assert buf[7u64] == 1.0f32
+    assert buf[11u64] == -1.0f32
+
+    // Monotonic over a grid spanning vector body and scalar tail (33 samples).
+    let out: [f32; 33] = [0.0f32; 33]
+    for i in 0u64..33u64 {
+        out[i] = (i.to_f32() - 16.0f32) * 0.25f32
+    }
+    assert aud_rs_t_z_soft_clip(mut out, 33u32) == 33i32
+    for i in 1u64..33u64 {
+        assert out[i] >= out[i - 1u64] - 0.000001f32
+    }
+    assert out[0u64] == -1.0f32
+    assert out[32u64] == 1.0f32
+}
+
+test "resampler_fast resampler soft clip rejects OOB without modifying buffer" {
+    let buf: [f32; 3] = [0.25f32, -0.5f32, 0.75f32]
+    assert aud_rs_t_z_soft_clip(mut buf, 4u32) == -1i32
+    assert buf[0u64] == 0.25f32
+    assert buf[1u64] == -0.5f32
+    assert buf[2u64] == 0.75f32
+    assert aud_rs_t_z_soft_clip(mut buf, 0x80000000u32) == -1i32
+    assert buf[0u64] == 0.25f32
+    let empty: [f32; 0] = []
+    assert aud_rs_t_z_soft_clip(mut empty, 0u32) == 0i32
+}
+
+// ============================================================================
+// Peak / RMS meter: accuracy, zero-length, NaN safety and OOB
+// ============================================================================
+
+test "resampler_fast resampler peak rms accuracy across sizes" {
+    let counts: [u32; 8] = [1u32, 2u32, 3u32, 4u32, 5u32, 8u32, 9u32, 100u32]
+    let src: [f32; 128] = [0.0f32; 128]
+    for i in 0u64..128u64 {
+        let v = ((i * 37u64 + 13u64) % 101u64).to_f32() / 50.5f32 - 1.0f32
+        src[i] = v
+    }
+    for ci in 0u64..8u64 {
+        let count = counts[ci]
+        let n = count.to_u64()
+        let out: [f32; 4] = [-9.0f32; 4]
+        let rc = aud_rs_t_z_peak_rms(src, count, mut out)
+        assert rc == count.to_i32()
+        let peak: f32 = 0.0f32
+        let sum: f64 = 0.0f64
+        for i in 0u64..n {
+            let x = src[i]
+            let ax = aud_rs_t_abs(x)
+            if ax > peak {
+                peak = ax
+            }
+            let xd = x.to_f64()
+            sum = sum + xd * xd
+        }
+        let rms = std.f64.sqrt(sum / n.to_f64()).to_f32()
+        assert aud_rs_t_approx(out[0u64], peak, 0.000001f32)
+        assert aud_rs_t_approx(out[1u64], rms, 0.00001f32)
+        assert out[2u64] == -9.0f32 && out[3u64] == -9.0f32
+    }
+
+    // Constant 0.5 has peak = RMS = 0.5.
+    let ones: [f32; 8] = [0.5f32; 8]
+    let out: [f32; 2] = [0.0f32; 2]
+    assert aud_rs_t_z_peak_rms(ones, 8u32, mut out) == 8i32
+    assert aud_rs_t_approx(out[0u64], 0.5f32, 0.000001f32)
+    assert aud_rs_t_approx(out[1u64], 0.5f32, 0.000001f32)
+
+    // Negative constant -0.75 with scalar tail: peak = RMS = 0.75.
+    let negs: [f32; 9] = [-0.75f32; 9]
+    assert aud_rs_t_z_peak_rms(negs, 9u32, mut out) == 9i32
+    assert aud_rs_t_approx(out[0u64], 0.75f32, 0.000001f32)
+    assert aud_rs_t_approx(out[1u64], 0.75f32, 0.000001f32)
+}
+
+test "resampler_fast resampler peak rms zero length NaN and OOB" {
+    let empty: [f32; 0] = []
+    let out: [f32; 2] = [5.0f32, -5.0f32]
+    assert aud_rs_t_z_peak_rms(empty, 0u32, mut out) == 0i32
+    assert out[0u64] == 0.0f32 && out[1u64] == 0.0f32
+
+    // NaN samples are treated as zero in both vector lanes and scalar tail.
+    let nan_buf: [f32; 5] = [
+        std.f32.NAN, 0.5f32, -0.5f32, 0.25f32, std.f32.NAN,
+    ]
+    let out2: [f32; 2] = [0.0f32; 2]
+    assert aud_rs_t_z_peak_rms(nan_buf, 5u32, mut out2) == 5i32
+    assert out2[0u64] == 0.5f32
+    let expected_rms = std.f64.sqrt((0.25f64 + 0.25f64 + 0.0625f64) / 5.0f64).to_f32()
+    assert aud_rs_t_approx(out2[1u64], expected_rms, 0.000001f32)
+
+    // Buffer shorter than count is rejected without touching outputs.
+    let short_buf: [f32; 3] = [0.1f32, 0.2f32, 0.3f32]
+    let out3: [f32; 2] = [7.0f32, -7.0f32]
+    assert aud_rs_t_z_peak_rms(short_buf, 4u32, mut out3) == -1i32
+    assert out3[0u64] == 7.0f32 && out3[1u64] == -7.0f32
+
+    // Output slice with fewer than two floats is rejected.
+    let out1: [f32; 1] = [7.0f32]
+    assert aud_rs_t_z_peak_rms(short_buf, 3u32, mut out1) == -1i32
+    assert out1[0u64] == 7.0f32
+    let out0: [f32; 0] = []
+    assert aud_rs_t_z_peak_rms(short_buf, 3u32, mut out0) == -1i32
+
+    // Count too large for an i32 return is rejected.
+    assert aud_rs_t_z_peak_rms(short_buf, 0x80000000u32, mut out3) == -1i32
+    assert out3[0u64] == 7.0f32 && out3[1u64] == -7.0f32
+}
+
+// ============================================================================
+// Zero heap allocation budget check across all four kernels
+// ============================================================================
+
+test "resampler_fast resampler kernels run with zero heap allocations" {
+    let src: [f32; 8] = [
+        0.0f32, 0.0f32,
+        0.25f32, -0.25f32,
+        0.5f32, -0.5f32,
+        0.75f32, -0.75f32,
+    ]
+    let dst: [f32; 8] = [0.0f32; 8]
+    let phase: [u64; 1] = [0u64]
+    let ramp_buf: [f32; 4] = [1.0f32; 4]
+    let clip_buf: [f32; 4] = [0.5f32, -0.5f32, 2.0f32, -2.0f32]
+    let meter_out: [f32; 2] = [0.0f32; 2]
+
+    let (a, b, c, d) = aud_rs_t_z_all(
+        src, mut dst, mut phase, mut ramp_buf, mut clip_buf, mut meter_out,
+    )
+    assert a == 4i32 && b == 4i32 && c == 4i32 && d == 4i32
+    assert dst[0u64] == 0.0f32 && dst[2u64] == 0.25f32
+    assert dst[4u64] == 0.5f32 && dst[6u64] == 0.75f32
+    assert phase[0u64] == 4u64 << 32u64
+    assert ramp_buf[0u64] == 0.0f32
+    assert ramp_buf[3u64] == 1.0f32
+    assert clip_buf[0u64] > 0.0f32 && clip_buf[1u64] < 0.0f32
+    assert clip_buf[2u64] > 0.0f32 && clip_buf[3u64] < 0.0f32
+    assert meter_out[0u64] == 1.0f32
+    // RMS of [0, 1/3, 2/3, 1] = sqrt((14/9) / 4) = sqrt(7/18).
+    let expected_rms = std.f64.sqrt(7.0f64 / 18.0f64).to_f32()
+    assert aud_rs_t_approx(meter_out[1u64], expected_rms, 0.00001f32)
+}

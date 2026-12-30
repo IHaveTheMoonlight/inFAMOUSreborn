@@ -1,0 +1,295 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Portable PS3 SIXAXIS motion, button, rumble & stick-curve kernels
+//
+// Hardware-agnostic (portable std.f32 / std.u32 only, zero allocation) kernels
+// shared by every input backend and controller type:
+//   - Complementary SIXAXIS accelerometer + gyro attitude step.
+//   - Per-bit button edge detection with frame-count debouncing.
+//   - Attack/hold/release rumble envelope evaluation.
+//   - Radial deadzone + rescaling + power response analog-stick curve.
+//
+// Every kernel validates all slice bounds and scalar inputs before writing any
+// output, so invalid input returns -1 with outputs left untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Complementary SIXAXIS attitude step.
+//
+// ax/ay/az are accelerometer readings (any consistent unit, e.g. m/s^2),
+// gx_rad_s/gy_rad_s are angular rates in rad/s, dt is the step in seconds and
+// alpha in [0..1] is the gyro weight (1 = pure gyro integration, 0 = pure
+// accelerometer tilt). state_pitch_roll holds [pitch, roll] in radians and is
+// updated in place.
+//
+// Accelerometer tilt angles:
+//   acc_pitch = atan2(ay, sqrt(ax^2 + az^2))
+//   acc_roll  = atan2(-ax, az)
+// Complementary fusion:
+//   pitch = alpha * (state[0] + gx_rad_s * dt) + (1 - alpha) * acc_pitch
+//   roll  = alpha * (state[1] + gy_rad_s * dt) + (1 - alpha) * acc_roll
+//
+// Returns 1 on success, or -1 on OOB / non-finite / out-of-range input
+// (state_pitch_roll is untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_input_sixaxis_complementary_step(
+    ax: f32,
+    ay: f32,
+    az: f32,
+    gx_rad_s: f32,
+    gy_rad_s: f32,
+    dt: f32,
+    alpha: f32,
+    mut state_pitch_roll: [f32],
+) -> i32 {
+    if state_pitch_roll.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(ax) || !std.f32.is_finite(ay) || !std.f32.is_finite(az) {
+        return -1i32
+    }
+    if !std.f32.is_finite(gx_rad_s) || !std.f32.is_finite(gy_rad_s) {
+        return -1i32
+    }
+    if !std.f32.is_finite(dt) || !std.f32.is_finite(alpha) {
+        return -1i32
+    }
+    if dt < 0.0f32 || alpha < 0.0f32 || alpha > 1.0f32 {
+        return -1i32
+    }
+
+    let prev_pitch = state_pitch_roll[0]
+    let prev_roll = state_pitch_roll[1]
+    if !std.f32.is_finite(prev_pitch) || !std.f32.is_finite(prev_roll) {
+        return -1i32
+    }
+
+    let horiz = std.f32.sqrt(ax * ax + az * az)
+    let acc_pitch = if horiz > 0.0f32 {
+        std.f32.atan2(ay, horiz)
+    } else {
+        std.f32.atan2(ay, 0.0f32)
+    }
+    let acc_roll = std.f32.atan2(-ax, az)
+
+    let gyro_weight = alpha
+    let acc_weight = 1.0f32 - alpha
+    let pitch = gyro_weight * (prev_pitch + gx_rad_s * dt) + acc_weight * acc_pitch
+    let roll = gyro_weight * (prev_roll + gy_rad_s * dt) + acc_weight * acc_roll
+
+    state_pitch_roll[0] = pitch
+    state_pitch_roll[1] = roll
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Per-bit button edge detection with frame-count debouncing.
+//
+// stable_mask[0] holds the debounced 32-bit button state. counters[0..32] are
+// per-bit consecutive-mismatch frame counters. debounce_frames must be >= 1:
+// a bit flips in stable_mask only after its raw state has disagreed with the
+// stable state for debounce_frames consecutive calls; matching raw/stable
+// resets that bit's counter to 0.
+//
+// out_edges receives:
+//   [0] pressed  = new_stable & ~old_stable
+//   [1] released = old_stable & ~new_stable
+//   [2] held     = new_stable
+//
+// Returns 1 on success, or -1 on OOB / debounce_frames == 0 (no slice is
+// modified on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_input_button_edges_debounce(
+    raw_mask: u32,
+    mut stable_mask: [u32],
+    mut counters: [u8],
+    debounce_frames: u8,
+    mut out_edges: [u32],
+) -> i32 {
+    if stable_mask.len() < 1u64 {
+        return -1i32
+    }
+    if counters.len() < 32u64 {
+        return -1i32
+    }
+    if out_edges.len() < 3u64 {
+        return -1i32
+    }
+    if debounce_frames < 1u8 {
+        return -1i32
+    }
+
+    let old_stable = stable_mask[0]
+    let new_stable = old_stable
+    let threshold = debounce_frames.to_u32()
+    let b: u32 = 0u32
+    while b < 32u32 {
+        let idx = b.to_u64()
+        let raw_bit = (raw_mask >> b) & 1u32
+        let stable_bit = (old_stable >> b) & 1u32
+        if raw_bit != stable_bit {
+            let next = counters[idx].to_u32() + 1u32
+            if next >= threshold {
+                new_stable = new_stable ^ (1u32 << b)
+                counters[idx] = 0u8
+            } else {
+                counters[idx] = next.to_u8()
+            }
+        } else {
+            counters[idx] = 0u8
+        }
+        b += 1u32
+    }
+
+    out_edges[0] = new_stable & (old_stable ^ 0xFFFFFFFFu32)
+    out_edges[1] = old_stable & (new_stable ^ 0xFFFFFFFFu32)
+    out_edges[2] = new_stable
+    stable_mask[0] = new_stable
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Attack/hold/release rumble envelope evaluation.
+//
+// Timeline (milliseconds):
+//   [0, attack_ms)                         linear ramp 0 -> 1
+//   [attack_ms, attack_ms + hold_ms)       constant 1
+//   [attack_ms + hold_ms, total)           linear ramp 1 -> 0
+//   [total, +inf)                          finished (both motors 0)
+// where total = attack_ms + hold_ms + release_ms.
+//
+// Writes [large_u8, small_u8] scaled from peak_large/peak_small to
+// out_motors[0..2]. Returns 1 while active (elapsed < total), 0 when finished,
+// or -1 on OOB (out_motors untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_input_rumble_envelope_eval(
+    elapsed_ms: u32,
+    attack_ms: u32,
+    hold_ms: u32,
+    release_ms: u32,
+    peak_large: u8,
+    peak_small: u8,
+    mut out_motors: [u8],
+) -> i32 {
+    if out_motors.len() < 2u64 {
+        return -1i32
+    }
+
+    let e = elapsed_ms.to_u64()
+    let attack = attack_ms.to_u64()
+    let hold = hold_ms.to_u64()
+    let release = release_ms.to_u64()
+    let hold_end = attack + hold
+    let total = hold_end + release
+
+    if e >= total {
+        out_motors[0] = 0u8
+        out_motors[1] = 0u8
+        return 0i32
+    }
+
+    let scale = if e < attack {
+        e.to_f32() / attack.to_f32()
+    } else if e < hold_end {
+        1.0f32
+    } else {
+        1.0f32 - (e - hold_end).to_f32() / release.to_f32()
+    }
+
+    out_motors[0] = sixaxis_fast_motor_u8(peak_large, scale)
+    out_motors[1] = sixaxis_fast_motor_u8(peak_small, scale)
+    1i32
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sixaxis_fast_motor_u8(peak: u8, scale: f32) -> u8 {
+    if std.f32.is_nan(scale) {
+        return 0u8
+    }
+    let s = std.f32.clamp(scale, 0.0f32, 1.0f32)
+    let peak_f = peak.to_f32()
+    let v = std.f32.round_ties_even(peak_f * s)
+    if v <= 0.0f32 {
+        return 0u8
+    }
+    if v >= peak_f {
+        return peak
+    }
+    v.to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Radial deadzone + rescaling + power response analog-stick curve.
+//
+// x_in/y_in are normalized axes. inner_dz in [0..1) and outer_dz in
+// (inner_dz..1] define the radial deadzone and saturation radius. Points with
+// magnitude <= inner_dz snap to (0, 0); outside, the magnitude is rescaled
+// from [inner_dz..outer_dz] to [0..1], clamped at 1, and shaped by
+// pow(normalized, exponent) with exponent > 0 while preserving direction.
+//
+// Writes [x_out, y_out] to out_xy[0..2]. Returns 1 on success, or -1 on OOB /
+// non-finite / out-of-range input (out_xy untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_input_stick_curve_remap(
+    x_in: f32,
+    y_in: f32,
+    inner_dz: f32,
+    outer_dz: f32,
+    exponent: f32,
+    mut out_xy: [f32],
+) -> i32 {
+    if out_xy.len() < 2u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(x_in) || !std.f32.is_finite(y_in) {
+        return -1i32
+    }
+    if !std.f32.is_finite(inner_dz) || !std.f32.is_finite(outer_dz) {
+        return -1i32
+    }
+    if !std.f32.is_finite(exponent) {
+        return -1i32
+    }
+    if inner_dz < 0.0f32 || outer_dz > 1.0f32 {
+        return -1i32
+    }
+    if inner_dz >= outer_dz || exponent <= 0.0f32 {
+        return -1i32
+    }
+
+    let mag = std.f32.sqrt(x_in * x_in + y_in * y_in)
+    if mag <= inner_dz {
+        out_xy[0] = 0.0f32
+        out_xy[1] = 0.0f32
+        return 1i32
+    }
+
+    let norm = std.f32.clamp(
+        (mag - inner_dz) / (outer_dz - inner_dz),
+        0.0f32,
+        1.0f32,
+    )
+    let mag_out = if exponent == 1.0f32 {
+        norm
+    } else {
+        std.f32.pow(norm, exponent)
+    }
+    let scale = mag_out / mag
+    out_xy[0] = std.f32.clamp(x_in * scale, -1.0f32, 1.0f32)
+    out_xy[1] = std.f32.clamp(y_in * scale, -1.0f32, 1.0f32)
+    1i32
+}

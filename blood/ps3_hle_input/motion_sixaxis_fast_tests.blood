@@ -1,0 +1,1390 @@
+namespace ps3_hle_input
+
+// ============================================================================
+// Unit, Edge-Case, OOB, NaN & Zero-Alloc Budget Tests for motion_sixaxis_fast
+//
+// Every test name contains "motion_sixaxis" so
+//   blood test ps3_hle_input -k motion_sixaxis
+// runs the complete suite.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn six_t_imu(
+    ax: f32,
+    ay: f32,
+    az: f32,
+    gx: f32,
+    gy: f32,
+    dt: f32,
+    alpha: f32,
+    mut state_pitch_roll: [f32],
+) -> i32 {
+    native_input_sixaxis_complementary_step(
+        ax,
+        ay,
+        az,
+        gx,
+        gy,
+        dt,
+        alpha,
+        mut state_pitch_roll,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn six_t_buttons(
+    raw_mask: u32,
+    mut stable_mask: [u32],
+    mut counters: [u8],
+    debounce_frames: u8,
+    mut out_edges: [u32],
+) -> i32 {
+    native_input_button_edges_debounce(
+        raw_mask,
+        mut stable_mask,
+        mut counters,
+        debounce_frames,
+        mut out_edges,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn six_t_rumble(
+    elapsed_ms: u32,
+    attack_ms: u32,
+    hold_ms: u32,
+    release_ms: u32,
+    peak_large: u8,
+    peak_small: u8,
+    mut out_motors: [u8],
+) -> i32 {
+    native_input_rumble_envelope_eval(
+        elapsed_ms,
+        attack_ms,
+        hold_ms,
+        release_ms,
+        peak_large,
+        peak_small,
+        mut out_motors,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn six_t_stick(
+    x_in: f32,
+    y_in: f32,
+    inner_dz: f32,
+    outer_dz: f32,
+    exponent: f32,
+    mut out_xy: [f32],
+) -> i32 {
+    native_input_stick_curve_remap(
+        x_in,
+        y_in,
+        inner_dz,
+        outer_dz,
+        exponent,
+        mut out_xy,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers (all prefixed six_t_ to avoid namespace collisions).
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn six_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn six_t_nan() -> f32 {
+    std.f32.from_bits(0x7FC00000u32)
+}
+
+priv fn six_t_inf(negative: bool) -> f32 {
+    if negative {
+        std.f32.from_bits(0xFF800000u32)
+    } else {
+        std.f32.from_bits(0x7F800000u32)
+    }
+}
+
+priv fn six_t_half_pi() -> f32 {
+    1.5707964f32
+}
+
+priv fn six_t_quarter_pi() -> f32 {
+    0.7853982f32
+}
+
+@overflow(wrap)
+priv fn six_t_all_u32_eq(buf: [u32], value: u32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn six_t_all_u8_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn six_t_all_f32_eq(buf: [f32], value: f32) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: complementary SIXAXIS attitude step
+// ----------------------------------------------------------------------------
+
+test "motion_sixaxis complementary level, tilt, gyro and accel modes" {
+    // Level with accel-only: pitch = roll = 0.
+    let st_level: [f32; 2] = [99.0f32, -99.0f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        9.81f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.0f32,
+        mut st_level,
+    ) == 1i32
+    assert six_t_approx(st_level[0], 0.0f32, 1e-5f32)
+    assert six_t_approx(st_level[1], 0.0f32, 1e-5f32)
+
+    // 90-degree pitch tilt: ay = +g, az = 0 -> +pi/2.
+    let st_pitch: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        9.81f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.0f32,
+        mut st_pitch,
+    ) == 1i32
+    assert six_t_approx(st_pitch[0], six_t_half_pi(), 1e-4f32)
+    assert six_t_approx(st_pitch[1], 0.0f32, 1e-4f32)
+
+    // 90-degree roll tilt: ax = -g, az = 0 -> +pi/2 roll.
+    let st_roll: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_input_sixaxis_complementary_step(
+        -9.81f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.0f32,
+        mut st_roll,
+    ) == 1i32
+    assert six_t_approx(st_roll[0], 0.0f32, 1e-4f32)
+    assert six_t_approx(st_roll[1], six_t_half_pi(), 1e-4f32)
+
+    // 45-degree pitch tilt: ay = az -> pi/4.
+    let st_diag: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.0f32,
+        mut st_diag,
+    ) == 1i32
+    assert six_t_approx(st_diag[0], six_t_quarter_pi(), 1e-5f32)
+
+    // Gyro-only integration with alpha = 1.0 ignores accelerometer.
+    let st_gyro: [f32; 2] = [0.1f32, -0.2f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        9.81f32,
+        0.0f32,
+        1.0f32,
+        -0.5f32,
+        0.1f32,
+        1.0f32,
+        mut st_gyro,
+    ) == 1i32
+    assert six_t_approx(st_gyro[0], 0.2f32, 1e-5f32)
+    assert six_t_approx(st_gyro[1], -0.25f32, 1e-5f32)
+
+    // Accel-only with alpha = 0.0 ignores both prior state and gyro rates.
+    let st_acc: [f32; 2] = [100.0f32, -100.0f32]
+    assert native_input_sixaxis_complementary_step(
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        5.0f32,
+        5.0f32,
+        1.0f32,
+        0.0f32,
+        mut st_acc,
+    ) == 1i32
+    let expected_pitch = std.f32.atan2(1.0f32, std.f32.sqrt(2.0f32))
+    let expected_roll = std.f32.atan2(-1.0f32, 1.0f32)
+    assert six_t_approx(st_acc[0], expected_pitch, 1e-5f32)
+    assert six_t_approx(st_acc[1], expected_roll, 1e-5f32)
+
+    // Extra state capacity past the two written lanes is preserved.
+    let st_extra: [f32; 4] = [0.0f32, 0.0f32, 12.5f32, -3.25f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        -1.0f32,
+        0.5f32,
+        1.0f32,
+        mut st_extra,
+    ) == 1i32
+    assert six_t_approx(st_extra[0], 0.5f32, 1e-5f32)
+    assert six_t_approx(st_extra[1], -0.5f32, 1e-5f32)
+    assert st_extra[2] == 12.5f32
+    assert st_extra[3] == -3.25f32
+}
+
+test "motion_sixaxis complementary blend and convergence" {
+    // Explicit fusion blend at alpha = 0.5.
+    // state = [0.0, 0.0], gyro = (1.0, -1.0), dt = 0.1, level accel.
+    let st_blend: [f32; 2] = [0.0f32, 0.0f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        -1.0f32,
+        0.1f32,
+        0.5f32,
+        mut st_blend,
+    ) == 1i32
+    assert six_t_approx(st_blend[0], 0.05f32, 1e-5f32)
+    assert six_t_approx(st_blend[1], -0.05f32, 1e-5f32)
+
+    // Repeated steps converge to the accelerometer attitude when gyro = 0.
+    let st_conv: [f32; 2] = [0.0f32, 0.0f32]
+    let i: u32 = 0u32
+    while i < 200u32 {
+        assert native_input_sixaxis_complementary_step(
+            0.0f32,
+            1.0f32,
+            1.0f32,
+            0.0f32,
+            0.0f32,
+            0.01f32,
+            0.9f32,
+            mut st_conv,
+        ) == 1i32
+        i += 1u32
+    }
+    assert six_t_approx(st_conv[0], six_t_quarter_pi(), 1e-3f32)
+    assert six_t_approx(st_conv[1], 0.0f32, 1e-3f32)
+
+    // Convergence to a non-zero roll target as well.
+    let st_conv_roll: [f32; 2] = [0.0f32, 0.0f32]
+    let j: u32 = 0u32
+    while j < 200u32 {
+        assert native_input_sixaxis_complementary_step(
+            -1.0f32,
+            0.0f32,
+            1.0f32,
+            0.0f32,
+            0.0f32,
+            0.01f32,
+            0.9f32,
+            mut st_conv_roll,
+        ) == 1i32
+        j += 1u32
+    }
+    assert six_t_approx(st_conv_roll[0], 0.0f32, 1e-3f32)
+    assert six_t_approx(st_conv_roll[1], six_t_quarter_pi(), 1e-3f32)
+
+    // dt = 0.0 is valid and applies no gyro integration.
+    let st_zero_dt: [f32; 2] = [0.25f32, -0.5f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        10.0f32,
+        10.0f32,
+        0.0f32,
+        1.0f32,
+        mut st_zero_dt,
+    ) == 1i32
+    assert st_zero_dt[0] == 0.25f32
+    assert st_zero_dt[1] == -0.5f32
+}
+
+test "motion_sixaxis complementary OOB and NaN rejection" {
+    // OOB state slices reject without writes.
+    let empty: [f32; 0] = []
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.5f32,
+        mut empty,
+    ) == -1i32
+
+    let one: [f32; 1] = [42.0f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.5f32,
+        mut one,
+    ) == -1i32
+    assert one[0] == 42.0f32
+
+    // Negative dt rejects and leaves state untouched.
+    let st: [f32; 2] = [0.25f32, -0.75f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        1.0f32,
+        1.0f32,
+        -0.01f32,
+        0.5f32,
+        mut st,
+    ) == -1i32
+    assert st[0] == 0.25f32
+    assert st[1] == -0.75f32
+
+    // Alpha out of [0..1] rejects.
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        -0.1f32,
+        mut st,
+    ) == -1i32
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        1.1f32,
+        mut st,
+    ) == -1i32
+    assert st[0] == 0.25f32
+    assert st[1] == -0.75f32
+
+    // NaN / infinity in every scalar input rejects.
+    let nan = six_t_nan()
+    let inf = six_t_inf(false)
+    let ninf = six_t_inf(true)
+    assert native_input_sixaxis_complementary_step(nan, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.01f32, 0.5f32, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, nan, 1.0f32, 0.0f32, 0.0f32, 0.01f32, 0.5f32, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, 0.0f32, inf, 0.0f32, 0.0f32, 0.01f32, 0.5f32, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, 0.0f32, 1.0f32, ninf, 0.0f32, 0.01f32, 0.5f32, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, 0.0f32, 1.0f32, 0.0f32, inf, 0.01f32, 0.5f32, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, nan, 0.5f32, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, inf, 0.5f32, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.01f32, nan, mut st) == -1i32
+    assert native_input_sixaxis_complementary_step(0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.01f32, inf, mut st) == -1i32
+    assert st[0] == 0.25f32
+    assert st[1] == -0.75f32
+
+    // Corrupt non-finite state rejects without modifying the slice.
+    let st_nan: [f32; 2] = [nan, 0.5f32]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.5f32,
+        mut st_nan,
+    ) == -1i32
+    assert std.f32.is_nan(st_nan[0])
+    assert st_nan[1] == 0.5f32
+
+    let st_inf: [f32; 2] = [0.5f32, inf]
+    assert native_input_sixaxis_complementary_step(
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.5f32,
+        mut st_inf,
+    ) == -1i32
+    assert st_inf[0] == 0.5f32
+    assert st_inf[1] == inf
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: button edge detection with debounce
+// ----------------------------------------------------------------------------
+
+test "motion_sixaxis button debounce rejects glitches and fires sustained edges" {
+    let stable: [u32; 1] = [0u32]
+    let counters: [u8; 32] = [0u8; 32]
+    let edges: [u32; 3] = [0xFFFFFFFFu32; 3]
+
+    // First mismatch frame: counter increments, no edge yet.
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0u32
+    assert counters[0] == 1u8
+    assert edges[0] == 0u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0u32
+
+    // 1-frame glitch: raw returns to stable, counter resets, no edge fires.
+    assert native_input_button_edges_debounce(
+        0x00000000u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0u32
+    assert counters[0] == 0u8
+    assert edges[0] == 0u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0u32
+
+    // Sustained press frame 1: still pending.
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0u32
+    assert counters[0] == 1u8
+    assert edges[0] == 0u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0u32
+
+    // Sustained press frame 2: flips stable and fires pressed edge.
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x00000001u32
+    assert counters[0] == 0u8
+    assert edges[0] == 0x00000001u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0x00000001u32
+
+    // Continued hold: no new edges, held mask stays set.
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x00000001u32
+    assert counters[0] == 0u8
+    assert edges[0] == 0u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0x00000001u32
+
+    // Release frame 1: counter increments, stable still held.
+    assert native_input_button_edges_debounce(
+        0x00000000u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x00000001u32
+    assert counters[0] == 1u8
+    assert edges[0] == 0u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0x00000001u32
+
+    // Release frame 2: flips off and fires released edge.
+    assert native_input_button_edges_debounce(
+        0x00000000u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0u32
+    assert counters[0] == 0u8
+    assert edges[0] == 0u32
+    assert edges[1] == 0x00000001u32
+    assert edges[2] == 0u32
+
+    // 1-frame release glitch while held is also rejected.
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x00000001u32
+    assert native_input_button_edges_debounce(
+        0x00000000u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        2u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x00000001u32
+    assert counters[0] == 0u8
+    assert edges[0] == 0u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0x00000001u32
+}
+
+test "motion_sixaxis button debounce bit31, independence and invalid rejection" {
+    // debounce_frames = 1 flips immediately; bit 31 is not dropped.
+    let stable: [u32; 1] = [0u32]
+    let counters: [u8; 32] = [0u8; 32]
+    let edges: [u32; 3] = [0u32; 3]
+    assert native_input_button_edges_debounce(
+        0x80000000u32,
+        mut stable,
+        mut counters,
+        1u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x80000000u32
+    assert edges[0] == 0x80000000u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0x80000000u32
+
+    // Press bit 0 while bit 31 stays held.
+    assert native_input_button_edges_debounce(
+        0x80000001u32,
+        mut stable,
+        mut counters,
+        1u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x80000001u32
+    assert edges[0] == 0x00000001u32
+    assert edges[1] == 0u32
+    assert edges[2] == 0x80000001u32
+
+    // Release bit 31 only.
+    assert native_input_button_edges_debounce(
+        0x00000001u32,
+        mut stable,
+        mut counters,
+        1u8,
+        mut edges,
+    ) == 1i32
+    assert stable[0] == 0x00000001u32
+    assert edges[0] == 0u32
+    assert edges[1] == 0x80000000u32
+    assert edges[2] == 0x00000001u32
+
+    // Independent per-bit counters with debounce 3: bit 0 holds a sustained
+    // mismatch while bit 1 glitches and resets.
+    let stable3: [u32; 1] = [0u32]
+    let counters3: [u8; 32] = [0u8; 32]
+    let edges3: [u32; 3] = [0u32; 3]
+    assert native_input_button_edges_debounce(0x1u32, mut stable3, mut counters3, 3u8, mut edges3) == 1i32
+    assert counters3[0] == 1u8
+    assert native_input_button_edges_debounce(0x3u32, mut stable3, mut counters3, 3u8, mut edges3) == 1i32
+    assert counters3[0] == 2u8
+    assert counters3[1] == 1u8
+    // Third frame: bit 1 drops back to raw 0 and resets its counter, while
+    // bit 0 reaches the threshold, flips, and fires the pressed edge.
+    assert native_input_button_edges_debounce(0x1u32, mut stable3, mut counters3, 3u8, mut edges3) == 1i32
+    assert counters3[0] == 0u8
+    assert stable3[0] == 0x1u32
+    assert counters3[1] == 0u8
+    assert edges3[0] == 0x1u32
+    assert edges3[1] == 0u32
+    assert edges3[2] == 0x1u32
+
+    // Extra capacity past the written slots is preserved.
+    let stable_extra: [u32; 2] = [0u32, 0xDEADBEEFu32]
+    let counters_extra: [u8; 33] = [0u8; 33]
+    let edges_extra: [u32; 4] = [0u32, 0u32, 0u32, 0xCAFEBABEu32]
+    assert native_input_button_edges_debounce(
+        0x2u32,
+        mut stable_extra,
+        mut counters_extra,
+        1u8,
+        mut edges_extra,
+    ) == 1i32
+    assert stable_extra[0] == 0x2u32
+    assert stable_extra[1] == 0xDEADBEEFu32
+    assert counters_extra[32] == 0u8
+    assert edges_extra[0] == 0x2u32
+    assert edges_extra[3] == 0xCAFEBABEu32
+
+    // Invalid: empty stable mask.
+    let empty_stable: [u32; 0] = []
+    let counters_ok: [u8; 32] = [0u8; 32]
+    let edges_ok: [u32; 3] = [7u32; 3]
+    assert native_input_button_edges_debounce(
+        0x1u32,
+        mut empty_stable,
+        mut counters_ok,
+        1u8,
+        mut edges_ok,
+    ) == -1i32
+    assert six_t_all_u8_eq(counters_ok, 0u8)
+    assert six_t_all_u32_eq(edges_ok, 7u32)
+
+    // Invalid: counters shorter than 32 leaves everything untouched.
+    let stable_guard: [u32; 1] = [0x5u32]
+    let counters_short: [u8; 31] = [0xAAu8; 31]
+    let edges_guard: [u32; 3] = [9u32; 3]
+    assert native_input_button_edges_debounce(
+        0x1u32,
+        mut stable_guard,
+        mut counters_short,
+        1u8,
+        mut edges_guard,
+    ) == -1i32
+    assert stable_guard[0] == 0x5u32
+    assert six_t_all_u8_eq(counters_short, 0xAAu8)
+    assert six_t_all_u32_eq(edges_guard, 9u32)
+
+    // Invalid: out_edges shorter than 3 leaves everything untouched.
+    let counters_guard: [u8; 32] = [0x55u8; 32]
+    let edges_short: [u32; 2] = [11u32; 2]
+    assert native_input_button_edges_debounce(
+        0x1u32,
+        mut stable_guard,
+        mut counters_guard,
+        1u8,
+        mut edges_short,
+    ) == -1i32
+    assert stable_guard[0] == 0x5u32
+    assert six_t_all_u8_eq(counters_guard, 0x55u8)
+    assert edges_short[0] == 11u32
+    assert edges_short[1] == 11u32
+
+    // Invalid: debounce_frames == 0 leaves everything untouched.
+    assert native_input_button_edges_debounce(
+        0xFFFFFFFFu32,
+        mut stable_guard,
+        mut counters_guard,
+        0u8,
+        mut edges_guard,
+    ) == -1i32
+    assert stable_guard[0] == 0x5u32
+    assert six_t_all_u8_eq(counters_guard, 0x55u8)
+    assert six_t_all_u32_eq(edges_guard, 9u32)
+
+    // Invalid: empty counters slice.
+    let empty_counters: [u8; 0] = []
+    assert native_input_button_edges_debounce(
+        0x1u32,
+        mut stable_guard,
+        mut empty_counters,
+        1u8,
+        mut edges_guard,
+    ) == -1i32
+    assert stable_guard[0] == 0x5u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: rumble ADSR envelope
+// ----------------------------------------------------------------------------
+
+test "motion_sixaxis rumble ADSR attack, hold, release and done phases" {
+    // attack = 100ms, hold = 200ms, release = 200ms, total = 500ms.
+    let motors: [u8; 2] = [0xFFu8; 2]
+
+    // Attack start.
+    assert native_input_rumble_envelope_eval(
+        0u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+
+    // Attack midpoint (50% -> 100 / 50).
+    assert native_input_rumble_envelope_eval(
+        50u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 100u8
+    assert motors[1] == 50u8
+
+    // Attack end enters hold at full peak.
+    assert native_input_rumble_envelope_eval(
+        100u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 200u8
+    assert motors[1] == 100u8
+
+    // Hold end minus one remains at full peak.
+    assert native_input_rumble_envelope_eval(
+        299u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 200u8
+    assert motors[1] == 100u8
+
+    // Release start (300ms) is still full peak.
+    assert native_input_rumble_envelope_eval(
+        300u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 200u8
+    assert motors[1] == 100u8
+
+    // Release midpoint (400ms, 50% -> 100 / 50).
+    assert native_input_rumble_envelope_eval(
+        400u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 100u8
+    assert motors[1] == 50u8
+
+    // Release 75% (450ms, 25% -> 50 / 25).
+    assert native_input_rumble_envelope_eval(
+        450u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 50u8
+    assert motors[1] == 25u8
+
+    // Exactly at total: finished, both motors zero, returns 0.
+    assert native_input_rumble_envelope_eval(
+        500u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 0i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+
+    // Far past total stays finished.
+    assert native_input_rumble_envelope_eval(
+        100000u32,
+        100u32,
+        200u32,
+        200u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 0i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+}
+
+test "motion_sixaxis rumble zero durations, large values and OOB rejection" {
+    let motors: [u8; 2] = [0xAAu8; 2]
+
+    // All zero durations: immediately finished.
+    assert native_input_rumble_envelope_eval(
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        255u8,
+        255u8,
+        mut motors,
+    ) == 0i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+
+    // Zero attack, positive hold, zero release.
+    assert native_input_rumble_envelope_eval(
+        0u32,
+        0u32,
+        100u32,
+        0u32,
+        180u8,
+        90u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 180u8
+    assert motors[1] == 90u8
+    assert native_input_rumble_envelope_eval(
+        99u32,
+        0u32,
+        100u32,
+        0u32,
+        180u8,
+        90u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 180u8
+    assert native_input_rumble_envelope_eval(
+        100u32,
+        0u32,
+        100u32,
+        0u32,
+        180u8,
+        90u8,
+        mut motors,
+    ) == 0i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+
+    // Zero hold/release: pure attack ramp then done.
+    assert native_input_rumble_envelope_eval(
+        25u32,
+        50u32,
+        0u32,
+        0u32,
+        100u8,
+        40u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 50u8
+    assert motors[1] == 20u8
+    assert native_input_rumble_envelope_eval(
+        50u32,
+        50u32,
+        0u32,
+        0u32,
+        100u8,
+        40u8,
+        mut motors,
+    ) == 0i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+
+    // Large u32 durations do not wrap the total.
+    assert native_input_rumble_envelope_eval(
+        0u32,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        255u8,
+        255u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+
+    // Extra output capacity past the two motors is preserved.
+    let motors_extra: [u8; 4] = [0u8, 0u8, 0x5Au8, 0xA5u8]
+    assert native_input_rumble_envelope_eval(
+        50u32,
+        100u32,
+        100u32,
+        100u32,
+        200u8,
+        100u8,
+        mut motors_extra,
+    ) == 1i32
+    assert motors_extra[0] == 100u8
+    assert motors_extra[1] == 50u8
+    assert motors_extra[2] == 0x5Au8
+    assert motors_extra[3] == 0xA5u8
+
+    // OOB: one slot rejects and leaves it untouched.
+    let one: [u8; 1] = [77u8]
+    assert native_input_rumble_envelope_eval(
+        50u32,
+        100u32,
+        100u32,
+        100u32,
+        200u8,
+        100u8,
+        mut one,
+    ) == -1i32
+    assert one[0] == 77u8
+
+    // OOB: empty slice rejects.
+    let empty: [u8; 0] = []
+    assert native_input_rumble_envelope_eval(
+        50u32,
+        100u32,
+        100u32,
+        100u32,
+        200u8,
+        100u8,
+        mut empty,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: radial deadzone + power response stick curve
+// ----------------------------------------------------------------------------
+
+test "motion_sixaxis stick curve deadzone, clamp, exponent and symmetry" {
+    let xy: [f32; 2] = [9.0f32; 2]
+
+    // Center snaps to zero.
+    assert native_input_stick_curve_remap(
+        0.0f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert xy[0] == 0.0f32
+    assert xy[1] == 0.0f32
+
+    // Inside the radial deadzone snaps to zero.
+    assert native_input_stick_curve_remap(
+        0.1f32,
+        0.1f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert xy[0] == 0.0f32
+    assert xy[1] == 0.0f32
+
+    // Exactly on the deadzone circle snaps to zero.
+    assert native_input_stick_curve_remap(
+        0.2f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 0.0f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+
+    // Midpoint between inner and outer: exponent 1 is linear (0.5).
+    assert native_input_stick_curve_remap(
+        0.55f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        1.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 0.5f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+
+    // Same input with exponent 2 -> 0.5^2 = 0.25.
+    assert native_input_stick_curve_remap(
+        0.55f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 0.25f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+
+    // Exponent 0.5 -> sqrt(0.5) ~= 0.7071.
+    assert native_input_stick_curve_remap(
+        0.55f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        0.5f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], std.f32.sqrt(0.5f32), 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+
+    // Outer radius maps to full deflection.
+    assert native_input_stick_curve_remap(
+        0.9f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 1.0f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+
+    // Beyond outer radius clamps to full deflection.
+    assert native_input_stick_curve_remap(
+        1.5f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 1.0f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+
+    // Negative axis is symmetric in magnitude and opposite in sign.
+    assert native_input_stick_curve_remap(
+        -0.55f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], -0.25f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+
+    // Y axis follows the same curve.
+    assert native_input_stick_curve_remap(
+        0.0f32,
+        0.55f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 0.0f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.25f32, 1e-5f32)
+
+    assert native_input_stick_curve_remap(
+        0.0f32,
+        -0.55f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 0.0f32, 1e-5f32)
+    assert six_t_approx(xy[1], -0.25f32, 1e-5f32)
+
+    // Diagonal preserves equal components and opposite diagonal negates.
+    let diag_pos: [f32; 2] = [0.0f32; 2]
+    let diag_neg: [f32; 2] = [0.0f32; 2]
+    assert native_input_stick_curve_remap(
+        0.4f32,
+        0.4f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut diag_pos,
+    ) == 1i32
+    assert native_input_stick_curve_remap(
+        -0.4f32,
+        -0.4f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut diag_neg,
+    ) == 1i32
+    assert six_t_approx(diag_pos[0], diag_pos[1], 1e-5f32)
+    assert diag_pos[0] > 0.0f32
+    assert six_t_approx(diag_neg[0], -diag_pos[0], 1e-5f32)
+    assert six_t_approx(diag_neg[1], -diag_pos[1], 1e-5f32)
+
+    // Extra output capacity past the two axes is preserved.
+    let xy_extra: [f32; 4] = [0.0f32, 0.0f32, 3.5f32, -4.5f32]
+    assert native_input_stick_curve_remap(
+        0.9f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy_extra,
+    ) == 1i32
+    assert six_t_approx(xy_extra[0], 1.0f32, 1e-5f32)
+    assert xy_extra[2] == 3.5f32
+    assert xy_extra[3] == -4.5f32
+}
+
+test "motion_sixaxis stick curve OOB and invalid input rejection" {
+    let xy: [f32; 2] = [7.5f32, -8.5f32]
+
+    // OOB output slices reject without writes.
+    let one: [f32; 1] = [42.0f32]
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut one,
+    ) == -1i32
+    assert one[0] == 42.0f32
+
+    let empty: [f32; 0] = []
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut empty,
+    ) == -1i32
+
+    // Invalid deadzone ordering / range.
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        -0.1f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        0.5f32,
+        2.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        0.6f32,
+        0.4f32,
+        2.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        0.2f32,
+        1.1f32,
+        2.0f32,
+        mut xy,
+    ) == -1i32
+
+    // Invalid exponent.
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        0.2f32,
+        0.9f32,
+        0.0f32,
+        mut xy,
+    ) == -1i32
+    assert native_input_stick_curve_remap(
+        0.5f32,
+        0.5f32,
+        0.2f32,
+        0.9f32,
+        -1.0f32,
+        mut xy,
+    ) == -1i32
+
+    // NaN / infinity in every scalar input rejects.
+    let nan = six_t_nan()
+    let inf = six_t_inf(false)
+    let ninf = six_t_inf(true)
+    assert native_input_stick_curve_remap(nan, 0.5f32, 0.2f32, 0.9f32, 2.0f32, mut xy) == -1i32
+    assert native_input_stick_curve_remap(0.5f32, inf, 0.2f32, 0.9f32, 2.0f32, mut xy) == -1i32
+    assert native_input_stick_curve_remap(0.5f32, 0.5f32, nan, 0.9f32, 2.0f32, mut xy) == -1i32
+    assert native_input_stick_curve_remap(0.5f32, 0.5f32, 0.2f32, ninf, 2.0f32, mut xy) == -1i32
+    assert native_input_stick_curve_remap(0.5f32, 0.5f32, 0.2f32, 0.9f32, nan, mut xy) == -1i32
+    assert native_input_stick_curve_remap(0.5f32, 0.5f32, 0.2f32, 0.9f32, inf, mut xy) == -1i32
+    assert xy[0] == 7.5f32
+    assert xy[1] == -8.5f32
+}
+
+// ----------------------------------------------------------------------------
+// Integration and zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "motion_sixaxis kernels zero-allocation budget" {
+    // Complementary IMU step under zero-allocation budget.
+    let state: [f32; 2] = [0.0f32, 0.0f32]
+    assert six_t_imu(
+        0.0f32,
+        0.0f32,
+        9.81f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.0f32,
+        mut state,
+    ) == 1i32
+    assert six_t_approx(state[0], 0.0f32, 1e-5f32)
+    assert six_t_approx(state[1], 0.0f32, 1e-5f32)
+    assert six_t_imu(
+        0.0f32,
+        0.0f32,
+        9.81f32,
+        1.0f32,
+        -1.0f32,
+        0.1f32,
+        1.0f32,
+        mut state,
+    ) == 1i32
+    assert six_t_approx(state[0], 0.1f32, 1e-5f32)
+    assert six_t_approx(state[1], -0.1f32, 1e-5f32)
+    let bad_state: [f32; 1] = [1.0f32]
+    assert six_t_imu(
+        0.0f32,
+        0.0f32,
+        9.81f32,
+        0.0f32,
+        0.0f32,
+        0.01f32,
+        0.5f32,
+        mut bad_state,
+    ) == -1i32
+    assert bad_state[0] == 1.0f32
+
+    // Button debounce under zero-allocation budget.
+    let stable: [u32; 1] = [0u32]
+    let counters: [u8; 32] = [0u8; 32]
+    let edges: [u32; 3] = [0u32; 3]
+    assert six_t_buttons(0x1u32, mut stable, mut counters, 2u8, mut edges) == 1i32
+    assert stable[0] == 0u32
+    assert edges[0] == 0u32
+    assert six_t_buttons(0x1u32, mut stable, mut counters, 2u8, mut edges) == 1i32
+    assert stable[0] == 0x1u32
+    assert edges[0] == 0x1u32
+    assert edges[2] == 0x1u32
+    let bad_edges: [u32; 2] = [5u32; 2]
+    assert six_t_buttons(0u32, mut stable, mut counters, 2u8, mut bad_edges) == -1i32
+    assert bad_edges[0] == 5u32
+    assert bad_edges[1] == 5u32
+
+    // Rumble envelope under zero-allocation budget.
+    let motors: [u8; 2] = [0u8; 2]
+    assert six_t_rumble(
+        50u32,
+        100u32,
+        100u32,
+        100u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 1i32
+    assert motors[0] == 100u8
+    assert motors[1] == 50u8
+    assert six_t_rumble(
+        300u32,
+        100u32,
+        100u32,
+        100u32,
+        200u8,
+        100u8,
+        mut motors,
+    ) == 0i32
+    assert motors[0] == 0u8
+    assert motors[1] == 0u8
+    let bad_motors: [u8; 1] = [9u8]
+    assert six_t_rumble(
+        50u32,
+        100u32,
+        100u32,
+        100u32,
+        200u8,
+        100u8,
+        mut bad_motors,
+    ) == -1i32
+    assert bad_motors[0] == 9u8
+
+    // Stick curve under zero-allocation budget.
+    let xy: [f32; 2] = [0.0f32; 2]
+    assert six_t_stick(
+        0.55f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut xy,
+    ) == 1i32
+    assert six_t_approx(xy[0], 0.25f32, 1e-5f32)
+    assert six_t_approx(xy[1], 0.0f32, 1e-5f32)
+    let bad_xy: [f32; 1] = [3.0f32]
+    assert six_t_stick(
+        0.55f32,
+        0.0f32,
+        0.2f32,
+        0.9f32,
+        2.0f32,
+        mut bad_xy,
+    ) == -1i32
+    assert bad_xy[0] == 3.0f32
+}

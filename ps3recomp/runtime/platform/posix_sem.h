@@ -15,6 +15,13 @@
  *
  * Deadlines are absolute CLOCK_REALTIME, matching sem_timedwait, so a caller
  * that computed one for sem_timedwait passes it here unchanged.
+ *
+ * The count and waiter count are atomic. Wait/trywait decrement count with a
+ * CAS without taking the mutex on the uncontended path, and post only takes
+ * the mutex and signals when a sleeper is registered. The waiters++/count
+ * re-check uses SEQ_CST and pairs with post's SEQ_CST count RMW before its
+ * waiters load, so a post racing a waiter that has not yet slept is never
+ * lost; the mutex still serialises sleepers and condition signaling.
  */
 #ifndef PS3RECOMP_POSIX_SEM_H
 #define PS3RECOMP_POSIX_SEM_H
@@ -30,6 +37,7 @@ typedef struct ps3_sem_impl {
     pthread_mutex_t m;
     pthread_cond_t  c;
     unsigned        count;
+    unsigned        waiters;
 } ps3_sem_impl;
 
 typedef struct { ps3_sem_impl* p; } ps3_sem_t;
@@ -42,7 +50,7 @@ static inline int ps3_sem_init(ps3_sem_t* s, unsigned initial)
     if (rc != 0) { free(p); errno = rc; return -1; }
     rc = pthread_cond_init(&p->c, NULL);
     if (rc != 0) { pthread_mutex_destroy(&p->m); free(p); errno = rc; return -1; }
-    p->count = initial;
+    __atomic_store_n(&p->count, initial, __ATOMIC_RELEASE);
     s->p = p;
     return 0;
 }
@@ -58,43 +66,94 @@ static inline int ps3_sem_destroy(ps3_sem_t* s)
     return 0;
 }
 
+/* Try to take one unit without blocking. ACQ_REL on success publishes the
+ * take and acquires the poster's release; failure legs acquire the value
+ * they observed. */
+static inline int ps3_sem_try_dec(ps3_sem_impl* p)
+{
+    unsigned c = __atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
+    while (c != 0u) {
+        if (__atomic_compare_exchange_n(&p->count, &c, c - 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+    }
+    return 0;
+}
+
+/* Same take, but the load participates in the SEQ_CST waiters/count
+ * handshake with ps3_sem_post. Used by sleepers after waiters++ and after
+ * every condition wake/timeout. */
+static inline int ps3_sem_try_dec_seq(ps3_sem_impl* p)
+{
+    unsigned c = __atomic_load_n(&p->count, __ATOMIC_SEQ_CST);
+    while (c != 0u) {
+        if (__atomic_compare_exchange_n(&p->count, &c, c - 1u, 0,
+                                        __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return 1;
+    }
+    return 0;
+}
+
 static inline int ps3_sem_post(ps3_sem_t* s)
 {
     ps3_sem_impl* p = s->p;
+    __atomic_fetch_add(&p->count, 1u, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&p->waiters, __ATOMIC_SEQ_CST) == 0u, 1))
+        return 0;
     pthread_mutex_lock(&p->m);
-    p->count++;
-    pthread_cond_signal(&p->c);
+    /* Re-check under the mutex: waiters can only leave (or arrive) under it,
+     * and a waiter arriving now will see count > 0 without sleeping. */
+    if (__atomic_load_n(&p->waiters, __ATOMIC_RELAXED) != 0u)
+        pthread_cond_signal(&p->c);
     pthread_mutex_unlock(&p->m);
     return 0;
+}
+
+static inline void ps3_sem_wait_slow(ps3_sem_impl* p)
+{
+    pthread_mutex_lock(&p->m);
+    int registered = 0;
+    for (;;) {
+        if (!registered) {
+            if (ps3_sem_try_dec(p)) {
+                pthread_mutex_unlock(&p->m);
+                return;
+            }
+            /* Publish ourselves before the SEQ_CST count re-check so a post
+             * that does not see the count stolen sees waiters != 0. */
+            __atomic_fetch_add(&p->waiters, 1u, __ATOMIC_SEQ_CST);
+            registered = 1;
+            continue;
+        }
+        if (ps3_sem_try_dec_seq(p)) break;
+        pthread_cond_wait(&p->c, &p->m);
+    }
+    __atomic_fetch_sub(&p->waiters, 1u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&p->m);
 }
 
 static inline int ps3_sem_wait(ps3_sem_t* s)
 {
     ps3_sem_impl* p = s->p;
-    pthread_mutex_lock(&p->m);
-    while (p->count == 0) pthread_cond_wait(&p->c, &p->m);
-    p->count--;
-    pthread_mutex_unlock(&p->m);
+    if (__builtin_expect(ps3_sem_try_dec(p), 1))
+        return 0;
+    ps3_sem_wait_slow(p);
     return 0;
 }
 
 static inline int ps3_sem_trywait(ps3_sem_t* s)
 {
     ps3_sem_impl* p = s->p;
-    pthread_mutex_lock(&p->m);
-    int ok = p->count > 0;
-    if (ok) p->count--;
-    pthread_mutex_unlock(&p->m);
-    if (!ok) { errno = EAGAIN; return -1; }
-    return 0;
+    if (ps3_sem_try_dec(p))
+        return 0;
+    errno = EAGAIN;
+    return -1;
 }
 
 static inline int ps3_sem_getvalue(ps3_sem_t* s, int* value)
 {
     ps3_sem_impl* p = s->p;
-    pthread_mutex_lock(&p->m);
-    *value = (int)p->count;
-    pthread_mutex_unlock(&p->m);
+    *value = (int)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE);
     return 0;
 }
 
@@ -102,12 +161,28 @@ static inline int ps3_sem_getvalue(ps3_sem_t* s, int* value)
 static inline int ps3_sem_timedwait(ps3_sem_t* s, const struct timespec* abs_deadline)
 {
     ps3_sem_impl* p = s->p;
+    if (__builtin_expect(ps3_sem_try_dec(p), 1))
+        return 0;
+
     pthread_mutex_lock(&p->m);
+    int registered = 0;
     int rc = 0;
-    while (p->count == 0 && rc == 0)
+    int ok = 0;
+    for (;;) {
+        if (!registered) {
+            if (ps3_sem_try_dec_seq(p)) { ok = 1; break; }
+            __atomic_fetch_add(&p->waiters, 1u, __ATOMIC_SEQ_CST);
+            registered = 1;
+            continue;
+        }
+        /* Check count before and after the timeout return: a post that raced
+         * the deadline still counts, as before. */
+        if (ps3_sem_try_dec_seq(p)) { ok = 1; break; }
+        if (rc != 0) break;
         rc = pthread_cond_timedwait(&p->c, &p->m, abs_deadline);
-    int ok = p->count > 0;         /* a post that raced the deadline still counts */
-    if (ok) p->count--;
+    }
+    if (registered)
+        __atomic_fetch_sub(&p->waiters, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&p->m);
     if (!ok) { errno = ETIMEDOUT; return -1; }
     return 0;

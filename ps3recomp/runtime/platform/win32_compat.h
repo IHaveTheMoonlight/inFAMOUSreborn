@@ -68,6 +68,14 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#  define PS3__ALWAYS_INLINE inline __attribute__((always_inline))
+#  define PS3__NOINLINE      __attribute__((noinline, unused))
+#else
+#  define PS3__ALWAYS_INLINE inline
+#  define PS3__NOINLINE      inline
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -232,10 +240,23 @@ typedef struct {
 #define PAGE_NOCACHE                  0x200u
 
 /* ---------------------------------------------------------------------------
- * Last error (thread-local, in win32_compat.c)
+ * Last error (thread-local, shared with win32_compat.c)
+ *
+ * The out-of-line functions remain exported for ABI compatibility, but every
+ * translation unit that includes this header reads and writes the TLS slot
+ * directly, so hot paths do not pay a call for GetLastError/SetLastError.
  * -----------------------------------------------------------------------*/
+extern __thread DWORD ps3__last_error_tls;
 DWORD GetLastError(void);
 void  SetLastError(DWORD err);
+#ifndef PS3_WIN32_COMPAT_IMPL
+static PS3__ALWAYS_INLINE DWORD ps3__get_last_error_inline(void)
+{ return ps3__last_error_tls; }
+static PS3__ALWAYS_INLINE void ps3__set_last_error_inline(DWORD err)
+{ ps3__last_error_tls = err; }
+#  define GetLastError()     ps3__get_last_error_inline()
+#  define SetLastError(err)  ps3__set_last_error_inline((err))
+#endif
 
 /* ---------------------------------------------------------------------------
  * Lazy, race-free materialisation of a pthread object into a void* slot
@@ -247,12 +268,10 @@ void  SetLastError(DWORD err);
  * extension, which is exactly the kind of difference that hides until the
  * other compiler tries). The builtins mean the same thing in both languages.
  * -----------------------------------------------------------------------*/
-static inline void* ps3_lazy_obj_d(void** slot, size_t sz,
-                                   void (*init)(void*),
-                                   void (*fini)(void*))
+static PS3__NOINLINE void* ps3_lazy_obj_slow(void** slot, size_t sz,
+                                             void (*init)(void*),
+                                             void (*fini)(void*))
 {
-    void* cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cur != NULL, 1)) return cur;
     void* fresh = calloc(1, sz);
     if (!fresh) return NULL;
     init(fresh);
@@ -265,6 +284,15 @@ static inline void* ps3_lazy_obj_d(void** slot, size_t sz,
     return expected;
 }
 
+static PS3__ALWAYS_INLINE void* ps3_lazy_obj_d(void** slot, size_t sz,
+                                               void (*init)(void*),
+                                               void (*fini)(void*))
+{
+    void* cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cur != NULL, 1)) return cur;
+    return ps3_lazy_obj_slow(slot, sz, init, fini);
+}
+
 static inline void* ps3_lazy_obj(void** slot, size_t sz,
                                  void (*init)(void*))
 {
@@ -273,7 +301,7 @@ static inline void* ps3_lazy_obj(void** slot, size_t sz,
 
 /* Absolute CLOCK_REALTIME deadline `ms` from now, for pthread_cond_timedwait
  * on hosts without pthread_condattr_setclock (Darwin). */
-static inline struct timespec ps3__deadline_ms(DWORD ms)
+static PS3__ALWAYS_INLINE struct timespec ps3__deadline_ms(DWORD ms)
 {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -284,7 +312,7 @@ static inline struct timespec ps3__deadline_ms(DWORD ms)
 }
 
 #if defined(__linux__)
-static inline struct timespec ps3__deadline_mono_ms(DWORD ms)
+static PS3__ALWAYS_INLINE struct timespec ps3__deadline_mono_ms(DWORD ms)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -294,6 +322,22 @@ static inline struct timespec ps3__deadline_mono_ms(DWORD ms)
     return ts;
 }
 #endif
+
+/* Condition variables on this platform use CLOCK_MONOTONIC on Linux and
+ * CLOCK_REALTIME elsewhere (Darwin has no condattr clock); both the header
+ * wrappers and win32_compat.c's waitable objects use this one initialiser. */
+static inline void ps3__cond_init(pthread_cond_t* c)
+{
+#if defined(__linux__)
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
 
 /* ---------------------------------------------------------------------------
  * Interlocked operations and barriers
@@ -313,15 +357,15 @@ static inline struct timespec ps3__deadline_mono_ms(DWORD ms)
  * _Generic, C++ by overloading; the ps3__ilk* functions are the bodies.
  * -----------------------------------------------------------------------*/
 #define PS3__ILK_DEFINE(SUF, T) \
-static inline T ps3__ilk_inc_##SUF(volatile T* t)            { return __atomic_add_fetch(t, 1, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_dec_##SUF(volatile T* t)            { return __atomic_sub_fetch(t, 1, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_xchg_##SUF(volatile T* t, T v)      { return __atomic_exchange_n(t, v, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_xadd_##SUF(volatile T* t, T v)      { return __atomic_fetch_add(t, v, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_add_##SUF(volatile T* t, T v)       { return __atomic_add_fetch(t, v, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_and_##SUF(volatile T* t, T v)       { return __atomic_fetch_and(t, v, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_or_##SUF(volatile T* t, T v)        { return __atomic_fetch_or(t, v, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_xor_##SUF(volatile T* t, T v)       { return __atomic_fetch_xor(t, v, __ATOMIC_SEQ_CST); } \
-static inline T ps3__ilk_cas_##SUF(volatile T* t, T x, T c)  \
+static PS3__ALWAYS_INLINE T ps3__ilk_inc_##SUF(volatile T* t)            { return __atomic_add_fetch(t, 1, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_dec_##SUF(volatile T* t)            { return __atomic_sub_fetch(t, 1, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_xchg_##SUF(volatile T* t, T v)      { return __atomic_exchange_n(t, v, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_xadd_##SUF(volatile T* t, T v)      { return __atomic_fetch_add(t, v, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_add_##SUF(volatile T* t, T v)       { return __atomic_add_fetch(t, v, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_and_##SUF(volatile T* t, T v)       { return __atomic_fetch_and(t, v, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_or_##SUF(volatile T* t, T v)        { return __atomic_fetch_or(t, v, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_xor_##SUF(volatile T* t, T v)       { return __atomic_fetch_xor(t, v, __ATOMIC_SEQ_CST); } \
+static PS3__ALWAYS_INLINE T ps3__ilk_cas_##SUF(volatile T* t, T x, T c)  \
 { __atomic_compare_exchange_n(t, &c, x, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return c; }
 
 PS3__ILK_DEFINE(i, int)          /* LONG */
@@ -404,8 +448,8 @@ static inline long long InterlockedCompareExchange64(volatile long long* t, long
 #define InterlockedCompareExchange64(p, x, c) PS3__ILK_PICK64((p), cas)((p), (x), (c))
 #endif
 
-static inline PVOID InterlockedExchangePointer(PVOID volatile* t, PVOID v) { return __atomic_exchange_n(t, v, __ATOMIC_SEQ_CST); }
-static inline PVOID InterlockedCompareExchangePointer(PVOID volatile* t, PVOID exchange, PVOID comparand)
+static PS3__ALWAYS_INLINE PVOID InterlockedExchangePointer(PVOID volatile* t, PVOID v) { return __atomic_exchange_n(t, v, __ATOMIC_SEQ_CST); }
+static PS3__ALWAYS_INLINE PVOID InterlockedCompareExchangePointer(PVOID volatile* t, PVOID exchange, PVOID comparand)
 {
     __atomic_compare_exchange_n(t, &comparand, exchange, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return comparand;
@@ -433,30 +477,30 @@ static inline PVOID InterlockedCompareExchangePointer(PVOID volatile* t, PVOID e
 
 /* Acquire/release loads and stores (winnt.h), for the code that publishes a
  * flag after its data rather than through an RMW. */
-static inline LONG   ReadAcquire(const volatile LONG* p)          { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline LONG   ReadNoFence(const volatile LONG* p)          { return __atomic_load_n(p, __ATOMIC_RELAXED); }
-static inline void   WriteRelease(volatile LONG* p, LONG v)       { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline void   WriteNoFence(volatile LONG* p, LONG v)       { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
-static inline LONG64 ReadAcquire64(const volatile LONG64* p)      { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline LONG64 ReadNoFence64(const volatile LONG64* p)      { return __atomic_load_n(p, __ATOMIC_RELAXED); }
-static inline void   WriteRelease64(volatile LONG64* p, LONG64 v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
-static inline void   WriteNoFence64(volatile LONG64* p, LONG64 v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
-static inline PVOID  ReadPointerAcquire(PVOID const volatile* p)  { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
-static inline void   WritePointerRelease(PVOID volatile* p, PVOID v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static PS3__ALWAYS_INLINE LONG   ReadAcquire(const volatile LONG* p)          { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static PS3__ALWAYS_INLINE LONG   ReadNoFence(const volatile LONG* p)          { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static PS3__ALWAYS_INLINE void   WriteRelease(volatile LONG* p, LONG v)       { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static PS3__ALWAYS_INLINE void   WriteNoFence(volatile LONG* p, LONG v)       { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static PS3__ALWAYS_INLINE LONG64 ReadAcquire64(const volatile LONG64* p)      { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static PS3__ALWAYS_INLINE LONG64 ReadNoFence64(const volatile LONG64* p)      { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static PS3__ALWAYS_INLINE void   WriteRelease64(volatile LONG64* p, LONG64 v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+static PS3__ALWAYS_INLINE void   WriteNoFence64(volatile LONG64* p, LONG64 v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+static PS3__ALWAYS_INLINE PVOID  ReadPointerAcquire(PVOID const volatile* p)  { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static PS3__ALWAYS_INLINE void   WritePointerRelease(PVOID volatile* p, PVOID v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
 /* Full hardware fence vs. compiler-only fence: MSVC's MemoryBarrier is the
  * former, _ReadWriteBarrier the latter. Keep them distinct -- collapsing both
  * to a compiler fence is exactly what x86-TSO lets you get away with and arm64
  * does not. */
-static inline void MemoryBarrier(void)     { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-static inline void _ReadWriteBarrier(void) { __asm__ __volatile__("" ::: "memory"); }
-static inline void _ReadBarrier(void)      { __asm__ __volatile__("" ::: "memory"); }
-static inline void _WriteBarrier(void)     { __asm__ __volatile__("" ::: "memory"); }
+static PS3__ALWAYS_INLINE void MemoryBarrier(void)     { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static PS3__ALWAYS_INLINE void _ReadWriteBarrier(void) { __asm__ __volatile__("" ::: "memory"); }
+static PS3__ALWAYS_INLINE void _ReadBarrier(void)      { __asm__ __volatile__("" ::: "memory"); }
+static PS3__ALWAYS_INLINE void _WriteBarrier(void)     { __asm__ __volatile__("" ::: "memory"); }
 
 /* Spin hint: tells the core this is a wait loop, so it can back off rather
  * than burn the pipeline. Purely advisory -- doing nothing is correct, just
  * slower, which is why the fallback is empty rather than a syscall. */
-static inline void YieldProcessor(void)
+static PS3__ALWAYS_INLINE void YieldProcessor(void)
 {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
@@ -479,16 +523,16 @@ typedef SRWLOCK* PSRWLOCK;
 
 static inline void ps3__rwl_init(void* p) { pthread_rwlock_init((pthread_rwlock_t*)p, NULL); }
 static inline void ps3__rwl_fini(void* p) { pthread_rwlock_destroy((pthread_rwlock_t*)p); }
-static inline pthread_rwlock_t* ps3_srw(SRWLOCK* l)
+static PS3__ALWAYS_INLINE pthread_rwlock_t* ps3_srw(SRWLOCK* l)
 { return (pthread_rwlock_t*)ps3_lazy_obj_d((void**)l, sizeof(pthread_rwlock_t), ps3__rwl_init, ps3__rwl_fini); }
 
-static inline void InitializeSRWLock(SRWLOCK* l)          { *l = NULL; }
-static inline void AcquireSRWLockExclusive(SRWLOCK* l)    { pthread_rwlock_wrlock(ps3_srw(l)); }
-static inline void ReleaseSRWLockExclusive(SRWLOCK* l)    { pthread_rwlock_unlock(ps3_srw(l)); }
-static inline BOOL TryAcquireSRWLockExclusive(SRWLOCK* l) { return pthread_rwlock_trywrlock(ps3_srw(l)) == 0; }
-static inline void AcquireSRWLockShared(SRWLOCK* l)       { pthread_rwlock_rdlock(ps3_srw(l)); }
-static inline void ReleaseSRWLockShared(SRWLOCK* l)       { pthread_rwlock_unlock(ps3_srw(l)); }
-static inline BOOL TryAcquireSRWLockShared(SRWLOCK* l)    { return pthread_rwlock_tryrdlock(ps3_srw(l)) == 0; }
+static PS3__ALWAYS_INLINE void InitializeSRWLock(SRWLOCK* l)          { *l = NULL; }
+static PS3__ALWAYS_INLINE void AcquireSRWLockExclusive(SRWLOCK* l)    { pthread_rwlock_wrlock(ps3_srw(l)); }
+static PS3__ALWAYS_INLINE void ReleaseSRWLockExclusive(SRWLOCK* l)    { pthread_rwlock_unlock(ps3_srw(l)); }
+static PS3__ALWAYS_INLINE BOOL TryAcquireSRWLockExclusive(SRWLOCK* l) { return pthread_rwlock_trywrlock(ps3_srw(l)) == 0; }
+static PS3__ALWAYS_INLINE void AcquireSRWLockShared(SRWLOCK* l)       { pthread_rwlock_rdlock(ps3_srw(l)); }
+static PS3__ALWAYS_INLINE void ReleaseSRWLockShared(SRWLOCK* l)       { pthread_rwlock_unlock(ps3_srw(l)); }
+static PS3__ALWAYS_INLINE BOOL TryAcquireSRWLockShared(SRWLOCK* l)    { return pthread_rwlock_tryrdlock(ps3_srw(l)) == 0; }
 
 /* ---------------------------------------------------------------------------
  * Critical sections: a recursive mutex, as on Windows.
@@ -517,9 +561,9 @@ static inline BOOL InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION* cs, D
 { (void)spin; InitializeCriticalSection(cs); return TRUE; }
 static inline BOOL InitializeCriticalSectionEx(CRITICAL_SECTION* cs, DWORD spin, DWORD flags)
 { (void)spin; (void)flags; InitializeCriticalSection(cs); return TRUE; }
-static inline void EnterCriticalSection(CRITICAL_SECTION* cs)    { pthread_mutex_lock(&cs->m); }
-static inline void LeaveCriticalSection(CRITICAL_SECTION* cs)    { pthread_mutex_unlock(&cs->m); }
-static inline BOOL TryEnterCriticalSection(CRITICAL_SECTION* cs) { return pthread_mutex_trylock(&cs->m) == 0; }
+static PS3__ALWAYS_INLINE void EnterCriticalSection(CRITICAL_SECTION* cs)    { pthread_mutex_lock(&cs->m); }
+static PS3__ALWAYS_INLINE void LeaveCriticalSection(CRITICAL_SECTION* cs)    { pthread_mutex_unlock(&cs->m); }
+static PS3__ALWAYS_INLINE BOOL TryEnterCriticalSection(CRITICAL_SECTION* cs) { return pthread_mutex_trylock(&cs->m) == 0; }
 static inline void DeleteCriticalSection(CRITICAL_SECTION* cs)
 { if (cs->initialised) { pthread_mutex_destroy(&cs->m); cs->initialised = 0; } }
 
@@ -552,15 +596,7 @@ static inline void ps3__cv_init(void* p)
 {
     ps3_condvar* cv = (ps3_condvar*)p;
     pthread_mutex_init(&cv->m, NULL);
-#if defined(__linux__)
-    pthread_condattr_t a;
-    pthread_condattr_init(&a);
-    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-    pthread_cond_init(&cv->c, &a);
-    pthread_condattr_destroy(&a);
-#else
-    pthread_cond_init(&cv->c, NULL);
-#endif
+    ps3__cond_init(&cv->c);
     cv->gen = 0;
     cv->waiters = 0;
 }
@@ -570,19 +606,12 @@ static inline void ps3__cv_fini(void* p)
     pthread_cond_destroy(&cv->c);
     pthread_mutex_destroy(&cv->m);
 }
-static inline ps3_condvar* ps3_cv(CONDITION_VARIABLE* c)
+static PS3__ALWAYS_INLINE ps3_condvar* ps3_cv(CONDITION_VARIABLE* c)
 { return (ps3_condvar*)ps3_lazy_obj_d((void**)c, sizeof(ps3_condvar), ps3__cv_init, ps3__cv_fini); }
 
-static inline void InitializeConditionVariable(CONDITION_VARIABLE* c) { *c = NULL; }
-static inline void ps3__cv_wake(CONDITION_VARIABLE* c, int all)
+static PS3__ALWAYS_INLINE void InitializeConditionVariable(CONDITION_VARIABLE* c) { *c = NULL; }
+static PS3__NOINLINE void ps3__cv_wake_slow(ps3_condvar* cv, int all)
 {
-    /* Dekker edge against SleepConditionVariable*'s waiters++ (SEQ_CST)
-     * before unlocking the caller's lock: skips allocation, mutex lock, and
-     * cond signal/broadcast when nobody is sleeping. */
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    ps3_condvar* cv = (ps3_condvar*)__atomic_load_n((void**)c, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cv == NULL, 0)) return;
-    if (__builtin_expect(__atomic_load_n(&cv->waiters, __ATOMIC_RELAXED) == 0u, 1)) return;
     pthread_mutex_lock(&cv->m);
     if (__atomic_load_n(&cv->waiters, __ATOMIC_RELAXED) != 0u) {
         cv->gen++;
@@ -591,19 +620,49 @@ static inline void ps3__cv_wake(CONDITION_VARIABLE* c, int all)
     }
     pthread_mutex_unlock(&cv->m);
 }
-static inline void WakeConditionVariable(CONDITION_VARIABLE* c)    { ps3__cv_wake(c, 0); }
-static inline void WakeAllConditionVariable(CONDITION_VARIABLE* c) { ps3__cv_wake(c, 1); }
+static PS3__ALWAYS_INLINE void ps3__cv_wake(CONDITION_VARIABLE* c, int all)
+{
+    /* If the pointer is still NULL no waiter can have registered yet: the
+     * waiter publishes the object before incrementing waiters. When it is
+     * present, the fence pairs with SleepConditionVariable*'s waiters++
+     * (SEQ_CST) before unlocking the caller's lock, letting the common
+     * no-waiter wake skip the mutex and cond signal entirely. */
+    ps3_condvar* cv = (ps3_condvar*)__atomic_load_n((void**)c, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(cv == NULL, 0)) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&cv->waiters, __ATOMIC_RELAXED) == 0u, 1)) return;
+    ps3__cv_wake_slow(cv, all);
+}
+static PS3__ALWAYS_INLINE void WakeConditionVariable(CONDITION_VARIABLE* c)    { ps3__cv_wake(c, 0); }
+static PS3__ALWAYS_INLINE void WakeAllConditionVariable(CONDITION_VARIABLE* c) { ps3__cv_wake(c, 1); }
 
-/* The wait body, shared by the SRW and CS entry points. `unlock`/`relock`
- * are the caller's lock in the mode it holds it. */
-static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms,
-                                 void (*unlock)(void*), void (*relock)(void*), void* lock)
+/* The wait body, shared by the SRW and CS entry points. The lock kind is a
+ * compile-time constant at each call site so the direct switch folds away
+ * without materialising callback pointers. */
+enum { PS3__CV_LOCK_SRW_X = 0, PS3__CV_LOCK_SRW_S = 1, PS3__CV_LOCK_CS = 2 };
+static PS3__ALWAYS_INLINE void ps3__cv_unlock(int kind, void* lock)
+{
+    switch (kind) {
+    case PS3__CV_LOCK_SRW_X: ReleaseSRWLockExclusive((SRWLOCK*)lock); break;
+    case PS3__CV_LOCK_SRW_S: ReleaseSRWLockShared((SRWLOCK*)lock); break;
+    default:                 LeaveCriticalSection((CRITICAL_SECTION*)lock); break;
+    }
+}
+static PS3__ALWAYS_INLINE void ps3__cv_relock(int kind, void* lock)
+{
+    switch (kind) {
+    case PS3__CV_LOCK_SRW_X: AcquireSRWLockExclusive((SRWLOCK*)lock); break;
+    case PS3__CV_LOCK_SRW_S: AcquireSRWLockShared((SRWLOCK*)lock); break;
+    default:                 EnterCriticalSection((CRITICAL_SECTION*)lock); break;
+    }
+}
+static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms, int kind, void* lock)
 {
     if (!cv) return FALSE;
     pthread_mutex_lock(&cv->m);
     unsigned g = cv->gen;
     __atomic_fetch_add(&cv->waiters, 1u, __ATOMIC_SEQ_CST);
-    unlock(lock);
+    ps3__cv_unlock(kind, lock);
     int rc = 0;
     if (ms == INFINITE) {
         while (cv->gen == g && rc == 0) rc = pthread_cond_wait(&cv->c, &cv->m);
@@ -618,26 +677,20 @@ static inline BOOL ps3__cv_sleep(ps3_condvar* cv, DWORD ms,
     BOOL woke = (cv->gen != g);
     __atomic_fetch_sub(&cv->waiters, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&cv->m);
-    relock(lock);
+    ps3__cv_relock(kind, lock);
     if (!woke) SetLastError(ERROR_TIMEOUT);
     return woke;
 }
-static inline void ps3__srw_unlock_x(void* l) { ReleaseSRWLockExclusive((SRWLOCK*)l); }
-static inline void ps3__srw_lock_x  (void* l) { AcquireSRWLockExclusive((SRWLOCK*)l); }
-static inline void ps3__srw_unlock_s(void* l) { ReleaseSRWLockShared((SRWLOCK*)l); }
-static inline void ps3__srw_lock_s  (void* l) { AcquireSRWLockShared((SRWLOCK*)l); }
-static inline void ps3__cs_unlock   (void* l) { LeaveCriticalSection((CRITICAL_SECTION*)l); }
-static inline void ps3__cs_lock     (void* l) { EnterCriticalSection((CRITICAL_SECTION*)l); }
 
 static inline BOOL SleepConditionVariableSRW(CONDITION_VARIABLE* c, SRWLOCK* l, DWORD ms, ULONG flags)
 {
-    if (flags & CONDITION_VARIABLE_LOCKMODE_SHARED)
-        return ps3__cv_sleep(ps3_cv(c), ms, ps3__srw_unlock_s, ps3__srw_lock_s, l);
-    return ps3__cv_sleep(ps3_cv(c), ms, ps3__srw_unlock_x, ps3__srw_lock_x, l);
+    int kind = (flags & CONDITION_VARIABLE_LOCKMODE_SHARED)
+             ? PS3__CV_LOCK_SRW_S : PS3__CV_LOCK_SRW_X;
+    return ps3__cv_sleep(ps3_cv(c), ms, kind, l);
 }
 static inline BOOL SleepConditionVariableCS(CONDITION_VARIABLE* c, CRITICAL_SECTION* cs, DWORD ms)
 {
-    return ps3__cv_sleep(ps3_cv(c), ms, ps3__cs_unlock, ps3__cs_lock, cs);
+    return ps3__cv_sleep(ps3_cv(c), ms, PS3__CV_LOCK_CS, cs);
 }
 
 /* ---------------------------------------------------------------------------
@@ -696,24 +749,15 @@ static inline void ps3__once_fini(void* p)
     pthread_cond_destroy(&o->c);
     pthread_mutex_destroy(&o->m);
 }
-static inline ps3_init_once* ps3_once(INIT_ONCE* once)
+static PS3__ALWAYS_INLINE ps3_init_once* ps3_once(INIT_ONCE* once)
 { return (ps3_init_once*)ps3_lazy_obj_d((void**)&once->Ptr, sizeof(ps3_init_once), ps3__once_init, ps3__once_fini); }
 
-static inline void InitOnceInitialize(PINIT_ONCE once) { once->Ptr = NULL; }
+static PS3__ALWAYS_INLINE void InitOnceInitialize(PINIT_ONCE once) { once->Ptr = NULL; }
 
-static inline BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
-                                       PVOID parameter, PVOID* context)
+static PS3__NOINLINE BOOL ps3__once_execute_slow(ps3_init_once* o, PINIT_ONCE once,
+                                                 PINIT_ONCE_FN fn, PVOID parameter,
+                                                 PVOID* context)
 {
-    ps3_init_once* o = (once && fn) ? ps3_once(once) : NULL;
-    if (__builtin_expect(!o, 0)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
-
-    /* Lock-free fast path once initialisation completed (ACQUIRE pairs with
-     * RELEASE store of PS3_ONCE_DONE after o->context is published). */
-    if (__builtin_expect(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) == PS3_ONCE_DONE, 1)) {
-        if (context) *context = o->context;
-        return TRUE;
-    }
-
     pthread_mutex_lock(&o->m);
     while (__atomic_load_n(&o->state, __ATOMIC_RELAXED) == PS3_ONCE_RUNNING)
         pthread_cond_wait(&o->c, &o->m);
@@ -742,6 +786,21 @@ static inline BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
     return TRUE;
 }
 
+static PS3__ALWAYS_INLINE BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
+                                                   PVOID parameter, PVOID* context)
+{
+    ps3_init_once* o = (once && fn) ? ps3_once(once) : NULL;
+    if (__builtin_expect(!o, 0)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+
+    /* Lock-free fast path once initialisation completed (ACQUIRE pairs with
+     * RELEASE store of PS3_ONCE_DONE after o->context is published). */
+    if (__builtin_expect(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) == PS3_ONCE_DONE, 1)) {
+        if (context) *context = o->context;
+        return TRUE;
+    }
+    return ps3__once_execute_slow(o, once, fn, parameter, context);
+}
+
 /* ---------------------------------------------------------------------------
  * Timing
  * -----------------------------------------------------------------------*/
@@ -751,7 +810,7 @@ static inline BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn,
  * that do not link win32_compat.c still compile and fall back cleanly. */
 extern unsigned long long ps3_mono_ns_fast(void) __attribute__((weak));
 #endif
-static inline unsigned long long ps3__mono_ns(void)
+static PS3__ALWAYS_INLINE unsigned long long ps3__mono_ns(void)
 {
 #if defined(__linux__) && defined(__x86_64__)
     if (__builtin_expect(ps3_mono_ns_fast != NULL, 1))
@@ -761,13 +820,15 @@ static inline unsigned long long ps3__mono_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long long)ts.tv_sec * 1000000000ull + (unsigned long long)ts.tv_nsec;
 }
-static inline ULONGLONG GetTickCount64(void) { return ps3__mono_ns() / 1000000ull; }
-static inline DWORD     GetTickCount(void)   { return (DWORD)(ps3__mono_ns() / 1000000ull); }
-static inline BOOL QueryPerformanceFrequency(LARGE_INTEGER* f) { f->QuadPart = 1000000000LL; return TRUE; }
-static inline BOOL QueryPerformanceCounter  (LARGE_INTEGER* c) { c->QuadPart = (LONGLONG)ps3__mono_ns(); return TRUE; }
+/* QPC is defined as a fixed 1 GHz (nanosecond) clock, so both frequency and
+ * counter need no per-call frequency query or reciprocal scaling. */
+static PS3__ALWAYS_INLINE ULONGLONG GetTickCount64(void) { return ps3__mono_ns() / 1000000ull; }
+static PS3__ALWAYS_INLINE DWORD     GetTickCount(void)   { return (DWORD)(ps3__mono_ns() / 1000000ull); }
+static PS3__ALWAYS_INLINE BOOL QueryPerformanceFrequency(LARGE_INTEGER* f) { f->QuadPart = 1000000000LL; return TRUE; }
+static PS3__ALWAYS_INLINE BOOL QueryPerformanceCounter  (LARGE_INTEGER* c) { c->QuadPart = (LONGLONG)ps3__mono_ns(); return TRUE; }
 
 /* 100 ns units since 1601-01-01, as GetSystemTimeAsFileTime reports. */
-static inline void GetSystemTimeAsFileTime(FILETIME* ft)
+static PS3__ALWAYS_INLINE void GetSystemTimeAsFileTime(FILETIME* ft)
 {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -777,18 +838,18 @@ static inline void GetSystemTimeAsFileTime(FILETIME* ft)
     ft->dwLowDateTime  = (DWORD)t;
     ft->dwHighDateTime = (DWORD)(t >> 32);
 }
-static inline void GetSystemTimePreciseAsFileTime(FILETIME* ft) { GetSystemTimeAsFileTime(ft); }
+static PS3__ALWAYS_INLINE void GetSystemTimePreciseAsFileTime(FILETIME* ft) { GetSystemTimeAsFileTime(ft); }
 
-static inline void Sleep(DWORD ms)
+static PS3__ALWAYS_INLINE void Sleep(DWORD ms)
 {
     if (ms == 0) { sched_yield(); return; }      /* Sleep(0) yields, as on Windows */
     struct timespec d = { (time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L };
     nanosleep(&d, NULL);
 }
-static inline DWORD SleepEx(DWORD ms, BOOL alertable) { (void)alertable; Sleep(ms); return 0; }
-static inline BOOL  SwitchToThread(void)              { sched_yield(); return TRUE; }
-static inline UINT  timeBeginPeriod(UINT period)      { (void)period; return TIMERR_NOERROR; }
-static inline UINT  timeEndPeriod(UINT period)        { (void)period; return TIMERR_NOERROR; }
+static PS3__ALWAYS_INLINE DWORD SleepEx(DWORD ms, BOOL alertable) { (void)alertable; Sleep(ms); return 0; }
+static PS3__ALWAYS_INLINE BOOL  SwitchToThread(void)              { sched_yield(); return TRUE; }
+static PS3__ALWAYS_INLINE UINT  timeBeginPeriod(UINT period)      { (void)period; return TIMERR_NOERROR; }
+static PS3__ALWAYS_INLINE UINT  timeEndPeriod(UINT period)        { (void)period; return TIMERR_NOERROR; }
 
 /* A stable, per-thread integer id. Only ever logged or hashed, never handed
  * back to the OS, so any injective-per-thread value will do. Darwin and Linux
@@ -798,12 +859,20 @@ static inline UINT  timeEndPeriod(UINT period)        { (void)period; return TIM
  * pthread_threadid_np is Darwin-only. Calling it unguarded built fine under
  * GCC -- an implicit declaration into a static archive, which links nothing --
  * and only failed once Clang rejected it. Hence the CI symbol check. */
-static inline DWORD GetCurrentThreadId(void)
+static PS3__ALWAYS_INLINE DWORD GetCurrentThreadId(void)
 {
 #if defined(__APPLE__)
-    uint64_t tid = 0;
-    pthread_threadid_np(NULL, &tid);
-    return (DWORD)tid;
+    /* Cache per thread: pthread_threadid_np is stable for the thread's life
+     * and hot callers should pay a TLS load, not the lookup. */
+    static __thread DWORD ps3__cached_tid = 0;
+    DWORD tid = ps3__cached_tid;
+    if (__builtin_expect(tid == 0, 0)) {
+        uint64_t ptid = 0;
+        pthread_threadid_np(NULL, &ptid);
+        tid = (DWORD)ptid;
+        if (tid != 0) ps3__cached_tid = tid;
+    }
+    return tid;
 #elif defined(__linux__)
     /* Not gettid(3): that wrapper only appeared in glibc 2.30.
      * Cache per thread so hot callers pay a TLS load instead of a syscall. */
@@ -818,9 +887,9 @@ static inline DWORD GetCurrentThreadId(void)
     return (DWORD)(uintptr_t)pthread_self();
 #endif
 }
-static inline DWORD  GetCurrentProcessId(void) { return (DWORD)getpid(); }
-static inline HANDLE GetCurrentProcess(void)   { return (HANDLE)(intptr_t)-1; }   /* pseudo-handle */
-static inline HANDLE GetCurrentThread(void)    { return (HANDLE)(intptr_t)-2; }   /* pseudo-handle */
+static PS3__ALWAYS_INLINE DWORD  GetCurrentProcessId(void) { return (DWORD)getpid(); }
+static PS3__ALWAYS_INLINE HANDLE GetCurrentProcess(void)   { return (HANDLE)(intptr_t)-1; }   /* pseudo-handle */
+static PS3__ALWAYS_INLINE HANDLE GetCurrentThread(void)    { return (HANDLE)(intptr_t)-2; }   /* pseudo-handle */
 
 /* ---------------------------------------------------------------------------
  * Waitable handles: events, semaphores, threads, waitable timers

@@ -34,6 +34,7 @@
 #  define _GNU_SOURCE          /* pthread_setaffinity_np, CPU_SET, REG_RIP */
 #endif
 
+#define PS3_WIN32_COMPAT_IMPL 1
 #include "win32_compat.h"
 
 #include <errno.h>
@@ -223,9 +224,9 @@ unsigned long long ps3_mono_ns_fast(void)
 /* ---------------------------------------------------------------------------
  * Last error
  * -----------------------------------------------------------------------*/
-static _Thread_local DWORD t_last_error;
-DWORD GetLastError(void)     { return t_last_error; }
-void  SetLastError(DWORD e)  { t_last_error = e; }
+__thread DWORD ps3__last_error_tls;
+DWORD GetLastError(void)     { return ps3__last_error_tls; }
+void  SetLastError(DWORD e)  { ps3__last_error_tls = e; }
 
 /* ---------------------------------------------------------------------------
  * Waitable objects
@@ -238,6 +239,7 @@ typedef struct ps3_obj {
     int            kind;
     int            refs;
     pthread_cond_t cv;                 /* used with s_lock */
+    int            waiters;            /* single-object waiters, under s_lock */
 
     /* event */
     int            manual, signaled;
@@ -278,9 +280,12 @@ typedef struct ps3_obj {
 } ps3_obj;
 
 static pthread_mutex_t s_lock  = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  s_multi = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  s_multi;                   /* initialised by wait_conds_init */
+static pthread_once_t  s_wait_once = PTHREAD_ONCE_INIT;
 static int             s_multi_waiters;
 static ps3_obj*        s_threads;                 /* the thread table head */
+
+static void wait_conds_init(void) { ps3__cond_init(&s_multi); }
 
 static _Thread_local ps3_obj* t_current_thread;   /* set by the trampoline */
 
@@ -291,7 +296,7 @@ static ps3_obj* obj_new(int kind)
     o->magic = OBJ_MAGIC;
     o->kind  = kind;
     o->refs  = 1;
-    pthread_cond_init(&o->cv, NULL);
+    ps3__cond_init(&o->cv);
     return o;
 }
 
@@ -323,7 +328,7 @@ static void obj_release_locked(ps3_obj* o)
 /* Something a waiter might be waiting for changed. Call with s_lock held. */
 static void obj_changed_locked(ps3_obj* o)
 {
-    pthread_cond_broadcast(&o->cv);
+    if (o->waiters) pthread_cond_broadcast(&o->cv);
     if (s_multi_waiters) pthread_cond_broadcast(&s_multi);
 }
 
@@ -408,14 +413,21 @@ static int wait_until_locked(pthread_cond_t* cv, unsigned long long deadline_ns,
     if (deadline_ns && now >= deadline_ns) return ETIMEDOUT;
     if (now >= target) return 0;               /* a timer came due: re-check */
 
+    struct timespec ts;
+#if defined(__linux__)
+    /* Waitable-object condvars use CLOCK_MONOTONIC on Linux, and target is
+     * already a CLOCK_MONOTONIC absolute deadline in nanoseconds. */
+    ts.tv_sec  = (time_t)(target / 1000000000ull);
+    ts.tv_nsec = (long)(target % 1000000000ull);
+#else
     /* pthread_cond_timedwait takes an absolute CLOCK_REALTIME time (Darwin has
      * no condattr clock), so convert the monotonic remainder. */
     unsigned long long remain = target - now;
-    struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec  += (time_t)(remain / 1000000000ull);
     ts.tv_nsec += (long)(remain % 1000000000ull);
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+#endif
     int rc = pthread_cond_timedwait(cv, &s_lock, &ts);
     /* Only the caller's own deadline is a timeout. Waking at a timer's due
      * time, or early through REALTIME/MONOTONIC jitter, means "look again". */
@@ -1435,7 +1447,10 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms)
         unsigned long long now = is_timer ? mono_ns() : 0ull;
         if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; break; }
         if (ms == 0) break;
-        if (wait_until_locked(&o->cv, deadline, obj_next_due_locked(o)) == ETIMEDOUT) {
+        o->waiters++;
+        int wrc = wait_until_locked(&o->cv, deadline, obj_next_due_locked(o));
+        o->waiters--;
+        if (wrc == ETIMEDOUT) {
             /* One last look: the state may have changed exactly at the deadline. */
             now = is_timer ? mono_ns() : 0ull;
             if (obj_signaled_locked(o, now)) { obj_consume_locked(o, now); result = WAIT_OBJECT_0; }
@@ -1464,6 +1479,7 @@ DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wait_all, 
     }
     unsigned long long deadline = (ms == 0 || ms == INFINITE) ? 0ull : deadline_from_ms(ms);
     DWORD result = WAIT_TIMEOUT;
+    pthread_once(&s_wait_once, wait_conds_init);
 
     pthread_mutex_lock(&s_lock);
     for (DWORD i = 0; i < count; i++) objs[i]->refs++;
@@ -1538,15 +1554,7 @@ static void pl_init(void)
 {
     for (int i = 0; i < PL_BUCKETS; i++) {
         pthread_mutex_init(&s_pl[i].m, NULL);
-#if defined(__linux__)
-        pthread_condattr_t a;
-        pthread_condattr_init(&a);
-        pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-        pthread_cond_init(&s_pl[i].c, &a);
-        pthread_condattr_destroy(&a);
-#else
-        pthread_cond_init(&s_pl[i].c, NULL);
-#endif
+        ps3__cond_init(&s_pl[i].c);
     }
 }
 static inline unsigned pl_bucket(const volatile void* a)

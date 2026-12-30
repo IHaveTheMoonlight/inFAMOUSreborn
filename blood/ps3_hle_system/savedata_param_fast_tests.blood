@@ -1,0 +1,548 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// savedata_param_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn sys_sfo_t_put_u16(mut buf: [u8], off: u64, v: u16) {
+    buf[off] = (v & 0xFFu16).to_u8()
+    buf[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+@overflow(wrap)
+priv fn sys_sfo_t_put_u32(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+priv fn sys_sfo_t_put_bytes(mut buf: [u8], off: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        buf[off + i] = src[i]
+        i += 1u64
+    }
+}
+
+// Build an 80-byte synthetic PS3 PARAM.SFO:
+//   header @ 0x00, 2 entries @ 0x14 (0x10 each), key table @ 0x34,
+//   data table @ 0x40.
+//   entry 0: "SCORE" INT32 (0x0404) = 123456789, 4 bytes
+//   entry 1: "TITLE" UTF8  (0x0204) = "inFAMOUS\0", 9 bytes / max 12
+@overflow(wrap)
+priv fn sys_sfo_t_build_sample(mut buf: [u8]) -> u32 {
+    let i: u64 = 0u64
+    while i < 80u64 {
+        buf[i] = 0u8
+        i += 1u64
+    }
+
+    buf[0u64] = 0x00u8
+    buf[1u64] = 0x50u8
+    buf[2u64] = 0x53u8
+    buf[3u64] = 0x46u8
+    sys_sfo_t_put_u32(mut buf, 4u64, 0x00000101u32)
+    sys_sfo_t_put_u32(mut buf, 8u64, 52u32)
+    sys_sfo_t_put_u32(mut buf, 12u64, 64u32)
+    sys_sfo_t_put_u32(mut buf, 16u64, 2u32)
+
+    // Entry 0: SCORE / INT32
+    sys_sfo_t_put_u16(mut buf, 20u64, 0u16)
+    sys_sfo_t_put_u16(mut buf, 22u64, 0x0404u16)
+    sys_sfo_t_put_u32(mut buf, 24u64, 4u32)
+    sys_sfo_t_put_u32(mut buf, 28u64, 4u32)
+    sys_sfo_t_put_u32(mut buf, 32u64, 0u32)
+
+    // Entry 1: TITLE / UTF8
+    sys_sfo_t_put_u16(mut buf, 36u64, 6u16)
+    sys_sfo_t_put_u16(mut buf, 38u64, 0x0204u16)
+    sys_sfo_t_put_u32(mut buf, 40u64, 9u32)
+    sys_sfo_t_put_u32(mut buf, 44u64, 12u32)
+    sys_sfo_t_put_u32(mut buf, 48u64, 4u32)
+
+    // Key table @ 52: "SCORE\0TITLE\0"
+    let score_key: [u8] = "SCORE"
+    let title_key: [u8] = "TITLE"
+    sys_sfo_t_put_bytes(mut buf, 52u64, score_key)
+    sys_sfo_t_put_bytes(mut buf, 58u64, title_key)
+
+    // Data table @ 64: 123456789 LE then "inFAMOUS\0" + padding
+    buf[64u64] = 0x15u8
+    buf[65u64] = 0xCDu8
+    buf[66u64] = 0x5Bu8
+    buf[67u64] = 0x07u8
+    let title_val: [u8] = "inFAMOUS"
+    sys_sfo_t_put_bytes(mut buf, 68u64, title_val)
+    80u32
+}
+
+// Minimal 20-byte empty SFO header (0 entries).
+@overflow(wrap)
+priv fn sys_sfo_t_build_empty(mut buf: [u8]) -> u32 {
+    buf[0u64] = 0x00u8
+    buf[1u64] = 0x50u8
+    buf[2u64] = 0x53u8
+    buf[3u64] = 0x46u8
+    sys_sfo_t_put_u32(mut buf, 4u64, 0x00000101u32)
+    sys_sfo_t_put_u32(mut buf, 8u64, 20u32)
+    sys_sfo_t_put_u32(mut buf, 12u64, 20u32)
+    sys_sfo_t_put_u32(mut buf, 16u64, 0u32)
+    20u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sys_sfo_t_zero_validate(buf: [u8], len: u32, mut out_hdr: [u32]) -> i32 {
+    native_sys_sfo_validate_header(buf, len, mut out_hdr)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sys_sfo_t_zero_find(
+    buf: [u8],
+    len: u32,
+    key: [u8],
+    key_len: u32,
+    mut out_span: [u32],
+) -> i32 {
+    native_sys_sfo_find_key(buf, len, key, key_len, mut out_span)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sys_sfo_t_zero_crc(data: [u8], len: u32, seed: u32) -> u32 {
+    native_sys_crc32_ieee(data, len, seed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sys_sfo_t_zero_newest(mtimes: [u64], valid_mask: u32, count: u32) -> i32 {
+    native_sys_select_newest_save_slot(mtimes, valid_mask, count)
+}
+
+// ----------------------------------------------------------------------------
+// PARAM.SFO header validation
+// ----------------------------------------------------------------------------
+
+test "savedata_param_fast validate_header accepts canonical SFO" {
+    let buf: [u8; 80] = [0u8; 80]
+    let len = sys_sfo_t_build_sample(mut buf)
+    assert len == 80u32
+
+    let hdr: [u32; 4] = [0u32; 4]
+    assert native_sys_sfo_validate_header(buf, len, mut hdr) == 1i32
+    assert hdr[0u64] == 0x00000101u32
+    assert hdr[1u64] == 52u32
+    assert hdr[2u64] == 64u32
+    assert hdr[3u64] == 2u32
+
+    // Empty SFO with zero entries is valid.
+    let empty: [u8; 20] = [0u8; 20]
+    let elen = sys_sfo_t_build_empty(mut empty)
+    let ehdr: [u32; 4] = [0xFFFFFFFFu32; 4]
+    assert native_sys_sfo_validate_header(empty, elen, mut ehdr) == 1i32
+    assert ehdr[0u64] == 0x00000101u32
+    assert ehdr[1u64] == 20u32
+    assert ehdr[2u64] == 20u32
+    assert ehdr[3u64] == 0u32
+}
+
+test "savedata_param_fast validate_header rejects malformed and OOB" {
+    let buf: [u8; 80] = [0u8; 80]
+    let len = sys_sfo_t_build_sample(mut buf)
+
+    // Sentinel proves invalid calls do not clobber the output array.
+    let hdr: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // Bad magic bytes at each position.
+    let bad0: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad0)
+    bad0[0u64] = 0x01u8
+    assert native_sys_sfo_validate_header(bad0, 80u32, mut hdr) == 0i32
+    assert hdr[0u64] == 0xDEADBEEFu32
+
+    let bad1: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad1)
+    bad1[1u64] = 0x58u8
+    assert native_sys_sfo_validate_header(bad1, 80u32, mut hdr) == 0i32
+
+    let bad3: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad3)
+    bad3[3u64] = 0x45u8
+    assert native_sys_sfo_validate_header(bad3, 80u32, mut hdr) == 0i32
+
+    // Length errors: too short, zero, and longer than backing buffer.
+    assert native_sys_sfo_validate_header(buf, 0u32, mut hdr) == 0i32
+    assert native_sys_sfo_validate_header(buf, 19u32, mut hdr) == 0i32
+    assert native_sys_sfo_validate_header(buf, 20u32, mut hdr) == 0i32 // count=2 needs 52 bytes
+    assert native_sys_sfo_validate_header(buf, 81u32, mut hdr) == 0i32
+    assert native_sys_sfo_validate_header(buf, 0xFFFFFFFFu32, mut hdr) == 0i32
+
+    // Entry count overflow / too many entries for the buffer.
+    let too_many: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut too_many)
+    sys_sfo_t_put_u32(mut too_many, 16u64, 5u32) // 20 + 5*16 = 100 > 80
+    assert native_sys_sfo_validate_header(too_many, 80u32, mut hdr) == 0i32
+
+    let huge_count: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut huge_count)
+    sys_sfo_t_put_u32(mut huge_count, 16u64, 0xFFFFFFFFu32)
+    assert native_sys_sfo_validate_header(huge_count, 80u32, mut hdr) == 0i32
+
+    // key_table_off before end of entry table / past end of buffer.
+    let key_low: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut key_low)
+    sys_sfo_t_put_u32(mut key_low, 8u64, 51u32)
+    assert native_sys_sfo_validate_header(key_low, 80u32, mut hdr) == 0i32
+
+    let key_oob: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut key_oob)
+    sys_sfo_t_put_u32(mut key_oob, 8u64, 81u32)
+    assert native_sys_sfo_validate_header(key_oob, 80u32, mut hdr) == 0i32
+
+    // data_table_off before key table / past end of buffer.
+    let data_low: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut data_low)
+    sys_sfo_t_put_u32(mut data_low, 12u64, 51u32)
+    assert native_sys_sfo_validate_header(data_low, 80u32, mut hdr) == 0i32
+
+    let data_oob: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut data_oob)
+    sys_sfo_t_put_u32(mut data_oob, 12u64, 81u32)
+    assert native_sys_sfo_validate_header(data_oob, 80u32, mut hdr) == 0i32
+
+    // Truncated data table: header claims data_off=64 but len=63.
+    assert native_sys_sfo_validate_header(buf, 63u32, mut hdr) == 0i32
+    // Truncated entry table: len=51 < 52.
+    assert native_sys_sfo_validate_header(buf, 51u32, mut hdr) == 0i32
+
+    // out_hdr slice too small.
+    let small_hdr: [u32; 3] = [0u32; 3]
+    assert native_sys_sfo_validate_header(buf, len, mut small_hdr) == 0i32
+    assert small_hdr[0u64] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// PARAM.SFO key lookup
+// ----------------------------------------------------------------------------
+
+test "savedata_param_fast find_key locates UTF-8 and INT32 values" {
+    let buf: [u8; 80] = [0u8; 80]
+    let len = sys_sfo_t_build_sample(mut buf)
+
+    let span: [u32; 3] = [0xFFFFFFFFu32; 3]
+    let score_key: [u8] = "SCORE"
+    assert native_sys_sfo_find_key(buf, len, score_key, 5u32, mut span) == 1i32
+    assert span[0u64] == 64u32
+    assert span[1u64] == 4u32
+    assert span[2u64] == 0x0404u32
+    let val_off = span[0u64].to_u64()
+    assert buf[val_off] == 0x15u8
+    assert buf[val_off + 1u64] == 0xCDu8
+    assert buf[val_off + 2u64] == 0x5Bu8
+    assert buf[val_off + 3u64] == 0x07u8
+    let int_val = ps3_core.read_le_u32(buf, val_off)
+    assert int_val == 123456789u32
+
+    let title_key: [u8] = "TITLE"
+    let span2: [u32; 3] = [0u32; 3]
+    assert native_sys_sfo_find_key(buf, len, title_key, 5u32, mut span2) == 1i32
+    assert span2[0u64] == 68u32
+    assert span2[1u64] == 9u32
+    assert span2[2u64] == 0x0204u32
+    let expected: [u8] = "inFAMOUS"
+    let t_off = span2[0u64].to_u64()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert buf[t_off + i] == expected[i]
+        i += 1u64
+    }
+    assert buf[t_off + expected.len()] == 0u8
+
+    // key_len may be shorter than the backing slice.
+    let long_key: [u8] = "TITLEx"
+    let span3: [u32; 3] = [0u32; 3]
+    assert native_sys_sfo_find_key(buf, len, long_key, 5u32, mut span3) == 1i32
+    assert span3[0u64] == 68u32
+
+    // Missing keys and prefix mismatches return 0.
+    let missing: [u8] = "MISSING"
+    let untouched: [u32; 3] = [0xAAAAu32, 0xBBBBu32, 0xCCCCu32]
+    assert native_sys_sfo_find_key(buf, len, missing, 7u32, mut untouched) == 0i32
+    assert untouched[0u64] == 0xAAAAu32
+    assert untouched[1u64] == 0xBBBBu32
+    assert untouched[2u64] == 0xCCCCu32
+
+    let prefix: [u8] = "SCOR"
+    let prefix_long: [u8] = "SCOREX"
+    let title_short: [u8] = "TITL"
+    let span4: [u32; 3] = [0u32; 3]
+    assert native_sys_sfo_find_key(buf, len, prefix, 4u32, mut span4) == 0i32
+    assert native_sys_sfo_find_key(buf, len, prefix_long, 6u32, mut span4) == 0i32
+    assert native_sys_sfo_find_key(buf, len, title_short, 4u32, mut span4) == 0i32
+
+    // Empty key never matches.
+    let empty_key: [u8] = []
+    assert native_sys_sfo_find_key(buf, len, empty_key, 0u32, mut span4) == 0i32
+
+    // Empty SFO has no keys.
+    let empty_buf: [u8; 20] = [0u8; 20]
+    let elen = sys_sfo_t_build_empty(mut empty_buf)
+    assert native_sys_sfo_find_key(empty_buf, elen, score_key, 5u32, mut span4) == 0i32
+
+    // Invalid arguments.
+    let big_key: [u8] = "SCORE"
+    assert native_sys_sfo_find_key(buf, len, big_key, 6u32, mut span4) == -1i32
+    let small_span: [u32; 2] = [0u32; 2]
+    assert native_sys_sfo_find_key(buf, len, score_key, 5u32, mut small_span) == -1i32
+}
+
+test "savedata_param_fast find_key integrates with encoded ParamSfo" {
+    let sfo = ParamSfo.new()
+    sfo.set_utf8_max("TITLE_ID", "BCUS98119", 16u32)
+    sfo.set_utf8_max("TITLE", "inFAMOUS", 128u32)
+    sfo.set_int32("PARENTAL_LEVEL", 7u32)
+    let encoded = sfo.encode()
+    let raw = encoded.view_of()
+
+    let hdr: [u32; 4] = [0u32; 4]
+    assert native_sys_sfo_validate_header(raw, raw.len().to_u32(), mut hdr) == 1i32
+    assert hdr[0u64] == SFO_VERSION_1_1
+    assert hdr[3u64] == 3u32
+
+    let span: [u32; 3] = [0u32; 3]
+    let k_title: [u8] = "TITLE"
+    assert native_sys_sfo_find_key(raw, raw.len().to_u32(), k_title, 5u32, mut span) == 1i32
+    assert span[1u64] == 9u32
+    assert span[2u64] == SFO_FMT_UTF8.to_u32()
+    let off = span[0u64].to_u64()
+    let expected: [u8] = "inFAMOUS"
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert raw[off + i] == expected[i]
+        i += 1u64
+    }
+
+    let k_level: [u8] = "PARENTAL_LEVEL"
+    let span2: [u32; 3] = [0u32; 3]
+    assert native_sys_sfo_find_key(raw, raw.len().to_u32(), k_level, 14u32, mut span2) == 1i32
+    assert span2[1u64] == 4u32
+    assert span2[2u64] == SFO_FMT_INT32.to_u32()
+    assert ps3_core.read_le_u32(raw, span2[0u64].to_u64()) == 7u32
+
+    let k_id: [u8] = "TITLE_ID"
+    let span3: [u32; 3] = [0u32; 3]
+    assert native_sys_sfo_find_key(raw, raw.len().to_u32(), k_id, 8u32, mut span3) == 1i32
+    assert span3[1u64] == 10u32
+    assert span3[2u64] == SFO_FMT_UTF8.to_u32()
+}
+
+test "savedata_param_fast find_key rejects malformed and OOB SFO" {
+    let buf: [u8; 80] = [0u8; 80]
+    let len = sys_sfo_t_build_sample(mut buf)
+    let key: [u8] = "SCORE"
+    let span: [u32; 3] = [0u32; 3]
+
+    // Bad magic / truncated / overlong buffers.
+    let bad_magic: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad_magic)
+    bad_magic[1u64] = 0x00u8
+    assert native_sys_sfo_find_key(bad_magic, 80u32, key, 5u32, mut span) == -1i32
+    assert native_sys_sfo_find_key(buf, 10u32, key, 5u32, mut span) == -1i32
+    assert native_sys_sfo_find_key(buf, 81u32, key, 5u32, mut span) == -1i32
+
+    // Header points key table before the entry table.
+    let bad_keyoff: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad_keyoff)
+    sys_sfo_t_put_u32(mut bad_keyoff, 8u64, 20u32)
+    assert native_sys_sfo_find_key(bad_keyoff, 80u32, key, 5u32, mut span) == -1i32
+
+    // Entry 0 key_offset points past end of buffer.
+    let bad_keyrel: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad_keyrel)
+    sys_sfo_t_put_u16(mut bad_keyrel, 20u64, 0xFFFFu16)
+    // Even searching for a different key must report malformed.
+    let title: [u8] = "TITLE"
+    assert native_sys_sfo_find_key(bad_keyrel, 80u32, title, 5u32, mut span) == -1i32
+
+    // Entry 1 data_offset points past end of buffer.
+    let bad_datarel: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad_datarel)
+    sys_sfo_t_put_u32(mut bad_datarel, 48u64, 0xFFFFu32)
+    assert native_sys_sfo_find_key(bad_datarel, 80u32, key, 5u32, mut span) == -1i32
+
+    // Entry 1 data_len extends past end of buffer.
+    let bad_datalen: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad_datalen)
+    sys_sfo_t_put_u32(mut bad_datalen, 40u64, 0xFFFFFFFFu32)
+    assert native_sys_sfo_find_key(bad_datalen, 80u32, key, 5u32, mut span) == -1i32
+
+    // Missing NUL terminator for keys (fill key+data region with 'A').
+    let no_nul: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut no_nul)
+    let i: u64 = 52u64
+    while i < 80u64 {
+        no_nul[i] = 0x41u8
+        i += 1u64
+    }
+    assert native_sys_sfo_find_key(no_nul, 80u32, key, 5u32, mut span) == -1i32
+
+    // Corrupt entry count fails header validation.
+    let bad_count: [u8; 80] = [0u8; 80]
+    let _ = sys_sfo_t_build_sample(mut bad_count)
+    sys_sfo_t_put_u32(mut bad_count, 16u64, 0xFFFFFFFFu32)
+    assert native_sys_sfo_find_key(bad_count, 80u32, key, 5u32, mut span) == -1i32
+
+    // Sanity: pristine sample still works after all negative cases.
+    assert native_sys_sfo_find_key(buf, len, key, 5u32, mut span) == 1i32
+    assert span[0u64] == 64u32
+}
+
+// ----------------------------------------------------------------------------
+// IEEE 802.3 CRC32
+// ----------------------------------------------------------------------------
+
+test "savedata_param_fast crc32_ieee matches standard vectors" {
+    let v: [u8] = "123456789"
+    assert native_sys_crc32_ieee(v, v.len().to_u32(), 0u32) == 0xCBF43926u32
+
+    let fox: [u8] = "The quick brown fox jumps over the lazy dog"
+    assert native_sys_crc32_ieee(fox, fox.len().to_u32(), 0u32) == 0x414FA339u32
+
+    let a: [u8] = "a"
+    assert native_sys_crc32_ieee(a, 1u32, 0u32) == 0xE8B7BE43u32
+
+    let abc: [u8] = "abc"
+    assert native_sys_crc32_ieee(abc, 3u32, 0u32) == 0x352441C2u32
+
+    let v4: [u8] = "1234"
+    assert native_sys_crc32_ieee(v4, 4u32, 0u32) == 0x9BE3E0A3u32
+
+    let empty: [u8] = []
+    assert native_sys_crc32_ieee(empty, 0u32, 0u32) == 0x00000000u32
+
+    let zero: [u8; 1] = [0x00u8; 1]
+    assert native_sys_crc32_ieee(zero, 1u32, 0u32) == 0xD202EF8Du32
+
+    let famous: [u8] = "inFAMOUS"
+    assert native_sys_crc32_ieee(famous, famous.len().to_u32(), 0u32) == 0xEA8B288Bu32
+}
+
+test "savedata_param_fast crc32_ieee seed chaining and bounds" {
+    let p1: [u8] = "1234"
+    let p2: [u8] = "56789"
+    let whole: [u8] = "123456789"
+
+    let c1 = native_sys_crc32_ieee(p1, 4u32, 0u32)
+    assert c1 == 0x9BE3E0A3u32
+    let c2 = native_sys_crc32_ieee(p2, 5u32, c1)
+    assert c2 == 0xCBF43926u32
+    assert c2 == native_sys_crc32_ieee(whole, 9u32, 0u32)
+
+    // Arbitrary non-zero seed matches standard CRC continuation semantics.
+    assert native_sys_crc32_ieee(whole, 9u32, 0x12345678u32) == 0x01F4807Bu32
+
+    // len is clamped to the slice length: never reads out of bounds.
+    let short: [u8] = "abc"
+    let full_crc = native_sys_crc32_ieee(short, 3u32, 0u32)
+    assert native_sys_crc32_ieee(short, 0u32, 0u32) == 0x00000000u32
+    assert native_sys_crc32_ieee(short, 100u32, 0u32) == full_crc
+    assert native_sys_crc32_ieee(short, 0xFFFFFFFFu32, 0u32) == full_crc
+
+    // Single-byte and zero-length prefixes chain to the full value.
+    let acc: [u8] = "123456789"
+    let crc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < acc.len() {
+        let one = acc[i..i + 1u64]
+        crc = native_sys_crc32_ieee(one, 1u32, crc)
+        i += 1u64
+    }
+    assert crc == 0xCBF43926u32
+}
+
+// ----------------------------------------------------------------------------
+// Newest valid save-slot selection
+// ----------------------------------------------------------------------------
+
+test "savedata_param_fast select_newest_save_slot picks latest valid" {
+    let mtimes: [u64; 4] = [100u64, 300u64, 200u64, 400u64]
+    assert native_sys_select_newest_save_slot(mtimes, 0x0Fu32, 4u32) == 3i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x07u32, 4u32) == 1i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x05u32, 4u32) == 2i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x02u32, 4u32) == 1i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x01u32, 4u32) == 0i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x00u32, 4u32) == -1i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x0Fu32, 0u32) == -1i32
+
+    // Bits outside count are ignored; count=3 ignores slot 3's higher mtime.
+    assert native_sys_select_newest_save_slot(mtimes, 0x0Fu32, 3u32) == 1i32
+    // Only out-of-range bits set -> none valid.
+    assert native_sys_select_newest_save_slot(mtimes, 0x08u32, 3u32) == -1i32
+    // count > mtimes.len() is rejected as OOB.
+    assert native_sys_select_newest_save_slot(mtimes, 0x0Fu32, 5u32) == -1i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x0Fu32, 0xFFFFFFFFu32) == -1i32
+
+    // Ties pick the lowest slot index.
+    let ties: [u64; 3] = [500u64, 500u64, 500u64]
+    assert native_sys_select_newest_save_slot(ties, 0x07u32, 3u32) == 0i32
+    assert native_sys_select_newest_save_slot(ties, 0x06u32, 3u32) == 1i32
+
+    // A valid slot with mtime 0 still wins over "none".
+    let zeros: [u64; 2] = [0u64, 0u64]
+    assert native_sys_select_newest_save_slot(zeros, 0x02u32, 2u32) == 1i32
+    assert native_sys_select_newest_save_slot(zeros, 0x00u32, 2u32) == -1i32
+}
+
+test "savedata_param_fast select_newest_save_slot handles slot 31 and high count" {
+    let mtimes: [u64; 32] = [0u64; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        mtimes[i] = (i + 1u64) * 10u64
+        i += 1u64
+    }
+    mtimes[31u64] = 9999u64
+    assert native_sys_select_newest_save_slot(mtimes, 0x80000000u32, 32u32) == 31i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x80000000u32, 31u32) == -1i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x80000001u32, 32u32) == 31i32
+    assert native_sys_select_newest_save_slot(mtimes, 0xFFFFFFFFu32, 32u32) == 31i32
+    assert native_sys_select_newest_save_slot(mtimes, 0x7FFFFFFFu32, 32u32) == 30i32
+
+    // count above 32: only bits representable in u32 can be valid.
+    let many: [u64; 40] = [0u64; 40]
+    many[0u64] = 5u64
+    many[39u64] = 1000u64
+    assert native_sys_select_newest_save_slot(many, 0x00000001u32, 40u32) == 0i32
+    assert native_sys_select_newest_save_slot(many, 0x00000000u32, 40u32) == -1i32
+    assert native_sys_select_newest_save_slot(many, 0xFFFFFFFFu32, 40u32) == 0i32
+    assert native_sys_select_newest_save_slot(many, 0xFFFFFFFFu32, 41u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "savedata_param_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let buf: [u8; 80] = [0u8; 80]
+    let len = sys_sfo_t_build_sample(mut buf)
+
+    let hdr: [u32; 4] = [0u32; 4]
+    assert sys_sfo_t_zero_validate(buf, len, mut hdr) == 1i32
+    assert hdr[1u64] == 52u32
+    assert hdr[2u64] == 64u32
+    assert hdr[3u64] == 2u32
+
+    let key: [u8] = "TITLE"
+    let span: [u32; 3] = [0u32; 3]
+    assert sys_sfo_t_zero_find(buf, len, key, 5u32, mut span) == 1i32
+    assert span[0u64] == 68u32
+    assert span[1u64] == 9u32
+    assert span[2u64] == 0x0204u32
+
+    let check: [u8] = "123456789"
+    assert sys_sfo_t_zero_crc(check, check.len().to_u32(), 0u32) == 0xCBF43926u32
+
+    let mtimes: [u64; 4] = [10u64, 50u64, 30u64, 20u64]
+    assert sys_sfo_t_zero_newest(mtimes, 0x0Bu32, 4u32) == 1i32
+    assert sys_sfo_t_zero_newest(mtimes, 0x00u32, 4u32) == -1i32
+}

@@ -1,0 +1,279 @@
+namespace ps3_hle_system
+
+// ============================================================================
+// Portable PS3 PARAM.SFO & Save-Integrity Kernels
+//
+// Hardware-agnostic, zero-allocation byte kernels for validating PARAM.SFO
+// headers, locating SFO keys without building a heap-backed document, IEEE
+// 802.3 CRC32 checksums for save/archive verification, and picking the newest
+// valid save slot for prompt-free auto-load. All kernels perform explicit
+// bounds checks and use only portable scalar operations over std.bytes-style
+// slices, so they behave identically on every CPU architecture.
+// ============================================================================
+
+pub const SFO_FAST_MAGIC_0: u8 = 0x00u8
+pub const SFO_FAST_MAGIC_1: u8 = 0x50u8
+pub const SFO_FAST_MAGIC_2: u8 = 0x53u8
+pub const SFO_FAST_MAGIC_3: u8 = 0x46u8
+pub const SFO_FAST_HEADER_SIZE: u64 = 20u64
+pub const SFO_FAST_ENTRY_SIZE: u64 = 16u64
+
+@inline
+@overflow(wrap)
+priv fn sys_sfo_read_u16(buf: [u8], off: u64) -> u16 {
+    buf[off].to_u16() | (buf[off + 1u64].to_u16() << 8u16)
+}
+
+@inline
+@overflow(wrap)
+priv fn sys_sfo_read_u32(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+// ----------------------------------------------------------------------------
+// Validate a PS3 PARAM.SFO header.
+//
+// Layout (all little-endian):
+//   +0x00 magic[4] = { 0x00, 'P', 'S', 'F' }
+//   +0x04 u32 version
+//   +0x08 u32 key_table_off
+//   +0x0C u32 data_table_off
+//   +0x10 u32 entry_count
+//
+// Verifies the buffer length, magic, entry-table fit, key table placement and
+// data table placement. On success writes
+//   out_hdr[0] = version, out_hdr[1] = key_table_off,
+//   out_hdr[2] = data_table_off, out_hdr[3] = entry_count
+// and returns 1. Returns 0 for malformed headers, OOB offsets/lengths, or a
+// too-small out_hdr slice.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sys_sfo_validate_header(buf: [u8], len: u32, mut out_hdr: [u32]) -> i32 {
+    let n = len.to_u64()
+    if n > buf.len() || n < SFO_FAST_HEADER_SIZE {
+        return 0i32
+    }
+    if out_hdr.len() < 4u64 {
+        return 0i32
+    }
+    if buf[0u64] != SFO_FAST_MAGIC_0
+        || buf[1u64] != SFO_FAST_MAGIC_1
+        || buf[2u64] != SFO_FAST_MAGIC_2
+        || buf[3u64] != SFO_FAST_MAGIC_3
+    {
+        return 0i32
+    }
+
+    let version = sys_sfo_read_u32(buf, 4u64)
+    let key_off = sys_sfo_read_u32(buf, 8u64).to_u64()
+    let data_off = sys_sfo_read_u32(buf, 12u64).to_u64()
+    let count = sys_sfo_read_u32(buf, 16u64).to_u64()
+
+    // Entry table must fit inside the buffer.
+    if count > (n - SFO_FAST_HEADER_SIZE) / SFO_FAST_ENTRY_SIZE {
+        return 0i32
+    }
+    let entries_end = SFO_FAST_HEADER_SIZE + count * SFO_FAST_ENTRY_SIZE
+    if key_off < entries_end || key_off > n {
+        return 0i32
+    }
+    if data_off < key_off || data_off > n {
+        return 0i32
+    }
+
+    out_hdr[0u64] = version
+    out_hdr[1u64] = key_off.to_u32()
+    out_hdr[2u64] = data_off.to_u32()
+    out_hdr[3u64] = count.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Locate a key in a PS3 PARAM.SFO without any heap allocation.
+//
+// Validates the header and every index entry first (NUL-terminated key inside
+// the buffer, data span inside the buffer). On match writes
+//   out_val_span[0] = absolute byte offset of value in `buf`,
+//   out_val_span[1] = data_len,
+//   out_val_span[2] = data_fmt
+// and returns 1. Returns 0 when the key is absent, or -1 when the SFO is
+// malformed/OOB or the key/out slices are invalid.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sys_sfo_find_key(
+    buf: [u8],
+    len: u32,
+    key: [u8],
+    key_len: u32,
+    mut out_val_span: [u32],
+) -> i32 {
+    let n = len.to_u64()
+    let klen = key_len.to_u64()
+    if klen > key.len() {
+        return -1i32
+    }
+    if out_val_span.len() < 3u64 {
+        return -1i32
+    }
+
+    let hdr: [u32; 4] = [0u32; 4]
+    if native_sys_sfo_validate_header(buf, len, mut hdr) != 1i32 {
+        return -1i32
+    }
+    let key_off = hdr[1u64].to_u64()
+    let data_off = hdr[2u64].to_u64()
+    let count = hdr[3u64].to_u64()
+
+    // Pass 1: structural validation of every entry.
+    let i: u64 = 0u64
+    while i < count {
+        let base = SFO_FAST_HEADER_SIZE + i * SFO_FAST_ENTRY_SIZE
+        let key_rel = sys_sfo_read_u16(buf, base).to_u64()
+        let data_len = sys_sfo_read_u32(buf, base + 4u64).to_u64()
+        let data_rel = sys_sfo_read_u32(buf, base + 12u64).to_u64()
+
+        if key_rel > n - key_off {
+            return -1i32
+        }
+        let key_abs = key_off + key_rel
+        let key_scan = key_abs
+        while key_scan < n && buf[key_scan] != 0u8 {
+            key_scan += 1u64
+        }
+        if key_scan >= n {
+            return -1i32
+        }
+
+        if data_rel > n - data_off {
+            return -1i32
+        }
+        let data_abs = data_off + data_rel
+        if data_len > n - data_abs {
+            return -1i32
+        }
+        i += 1u64
+    }
+
+    // Pass 2: compare each NUL-terminated key against the requested bytes.
+    i = 0u64
+    while i < count {
+        let base = SFO_FAST_HEADER_SIZE + i * SFO_FAST_ENTRY_SIZE
+        let key_rel = sys_sfo_read_u16(buf, base).to_u64()
+        let fmt = sys_sfo_read_u16(buf, base + 2u64)
+        let data_len = sys_sfo_read_u32(buf, base + 4u64)
+        let data_rel = sys_sfo_read_u32(buf, base + 12u64).to_u64()
+        let key_abs = key_off + key_rel
+
+        let key_end = key_abs
+        while buf[key_end] != 0u8 {
+            key_end += 1u64
+        }
+        if key_end - key_abs == klen {
+            let same = true
+            let j: u64 = 0u64
+            while j < klen {
+                if buf[key_abs + j] != key[j] {
+                    same = false
+                    break
+                }
+                j += 1u64
+            }
+            if same {
+                let data_abs = data_off + data_rel
+                out_val_span[0u64] = data_abs.to_u32()
+                out_val_span[1u64] = data_len
+                out_val_span[2u64] = fmt.to_u32()
+                return 1i32
+            }
+        }
+        i += 1u64
+    }
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320), nibble-table driven.
+//
+// `seed` is the running CRC state: passing 0 yields the standard CRC32, and
+// passing the result of a previous call continues the checksum over the next
+// chunk. `len` is clamped to `data.len()` so reads never go out of bounds.
+// Uses only a 16-entry constant table and scalar byte ops (zero heap).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn sys_sfo_crc32_nibble(idx: u32) -> u32 {
+    if idx == 0u32 { return 0x00000000u32 }
+    if idx == 1u32 { return 0x1DB71064u32 }
+    if idx == 2u32 { return 0x3B6E20C8u32 }
+    if idx == 3u32 { return 0x26D930ACu32 }
+    if idx == 4u32 { return 0x76DC4190u32 }
+    if idx == 5u32 { return 0x6B6B51F4u32 }
+    if idx == 6u32 { return 0x4DB26158u32 }
+    if idx == 7u32 { return 0x5005713Cu32 }
+    if idx == 8u32 { return 0xEDB88320u32 }
+    if idx == 9u32 { return 0xF00F9344u32 }
+    if idx == 10u32 { return 0xD6D6A3E8u32 }
+    if idx == 11u32 { return 0xCB61B38Cu32 }
+    if idx == 12u32 { return 0x9B64C2B0u32 }
+    if idx == 13u32 { return 0x86D3D2D4u32 }
+    if idx == 14u32 { return 0xA00AE278u32 }
+    0xBDBDF21Cu32
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sys_crc32_ieee(data: [u8], len: u32, seed: u32) -> u32 {
+    let avail = data.len()
+    let n = len.to_u64()
+    let limit = if n < avail { n } else { avail }
+
+    let crc = seed ^ 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    while i < limit {
+        crc = crc ^ data[i].to_u32()
+        crc = (crc >> 4u32) ^ sys_sfo_crc32_nibble(crc & 0xFu32)
+        crc = (crc >> 4u32) ^ sys_sfo_crc32_nibble(crc & 0xFu32)
+        i += 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+// ----------------------------------------------------------------------------
+// Pick the most recently modified valid save slot for prompt-free auto-load.
+//
+// Scans slots 0..count-1, considering only slots whose bit is set in
+// valid_mask. Returns the index of the valid slot with the largest mtime
+// (lowest index wins ties), or -1 when none are valid or the arguments are
+// out of range (`count > mtimes.len()`). Slots beyond bit 31 of valid_mask
+// cannot be marked valid and are ignored.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sys_select_newest_save_slot(mtimes: [u64], valid_mask: u32, count: u32) -> i32 {
+    let c = count.to_u64()
+    if c > mtimes.len() {
+        return -1i32
+    }
+    let scan = if c < 32u64 { c } else { 32u64 }
+
+    let best_idx: i32 = -1i32
+    let best_time: u64 = 0u64
+    let i: u64 = 0u64
+    while i < scan {
+        let bit = 1u32 << i.to_u32()
+        if (valid_mask & bit) != 0u32 {
+            let t = mtimes[i]
+            if best_idx < 0i32 || t > best_time {
+                best_idx = i.to_i32()
+                best_time = t
+            }
+        }
+        i += 1u64
+    }
+    best_idx
+}

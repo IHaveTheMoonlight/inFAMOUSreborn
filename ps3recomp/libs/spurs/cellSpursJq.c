@@ -27,6 +27,9 @@ typedef struct {
      */
     u32 completedIds[CELL_SPURS_JQ_MAX_JOBS];
     u32 completedHead;  /* next write position in the ring */
+    u32 completedCount; /* valid entries in the ring (0..MAX_JOBS) */
+    u32 lastCompletedId;
+    u32 completedMaxId;
 } JqState;
 
 static JqState s_queues[CELL_SPURS_JQ_MAX_QUEUES];
@@ -36,22 +39,35 @@ static int jq_is_completed(const JqState* q, CellSpursJobId id)
 {
     /* Job ID 0 is invalid / never assigned */
     if (id == 0) return 0;
+    if (q->completedCount == 0) return 0;
+    /* Job IDs are assigned monotonically; anything above the high-water
+     * mark has definitely never completed. */
+    if (id > q->completedMaxId) return 0;
+    /* Most waits target the most recently pushed job. */
+    if (id == q->lastCompletedId) return 1;
 
-    for (int i = 0; i < CELL_SPURS_JQ_MAX_JOBS; i++) {
-        if (q->completedIds[i] == id)
+    /* Scan newest-to-oldest over the valid portion of the completion ring. */
+    u32 pos = (q->completedHead - 1u) & (CELL_SPURS_JQ_MAX_JOBS - 1u);
+    for (u32 n = q->completedCount; n != 0; n--) {
+        if (q->completedIds[pos] == id)
             return 1;
+        pos = (pos - 1u) & (CELL_SPURS_JQ_MAX_JOBS - 1u);
     }
     return 0;
 }
 
-/* Record a job as completed */
+/* Record a job as completed. Callers mark jobs complete immediately, so the
+ * pending jobCount stays zero (the queue is only full for maxJobs == 0). */
 static void jq_mark_completed(JqState* q, CellSpursJobId id)
 {
     q->completedIds[q->completedHead] = id;
-    q->completedHead = (q->completedHead + 1) % CELL_SPURS_JQ_MAX_JOBS;
+    q->completedHead = (q->completedHead + 1u) & (CELL_SPURS_JQ_MAX_JOBS - 1u);
+    if (q->completedCount < CELL_SPURS_JQ_MAX_JOBS)
+        q->completedCount++;
+    q->lastCompletedId = id;
+    if (id > q->completedMaxId)
+        q->completedMaxId = id;
     q->completeCount++;
-    if (q->jobCount > 0)
-        q->jobCount--;
 }
 
 static int jq_alloc(void)
@@ -73,8 +89,7 @@ s32 cellSpursJobQueueAttributeInitialize(CellSpursJobQueueAttribute* attr)
     attr->maxJobs = 64;
     attr->maxGrab = 1;
     /* Default priority: normal on all SPUs */
-    for (int i = 0; i < 8; i++)
-        attr->priorities[i] = CELL_SPURS_JQ_PRIORITY_NORMAL;
+    memset(attr->priorities, CELL_SPURS_JQ_PRIORITY_NORMAL, sizeof(attr->priorities));
 
     return CELL_OK;
 }
@@ -101,14 +116,11 @@ s32 cellSpursCreateJobQueue(void* spurs, CellSpursJobQueue* jq,
     int slot = jq_alloc();
     if (slot < 0) return (s32)CELL_SPURS_JQ_ERROR_OUT_OF_MEMORY;
 
-    memset(&s_queues[slot], 0, sizeof(JqState));
-    s_queues[slot].in_use = 1;
-    s_queues[slot].maxJobs = attr->maxJobs;
-    s_queues[slot].jobCount = 0;
-    s_queues[slot].nextJobId = 1;
-    s_queues[slot].submitCount = 0;
-    s_queues[slot].completeCount = 0;
-    s_queues[slot].completedHead = 0;
+    JqState* q = &s_queues[slot];
+    memset(q, 0, sizeof(*q));
+    q->in_use = 1;
+    q->maxJobs = attr->maxJobs;
+    q->nextJobId = 1;
 
     *jq = (u32)slot;
     return CELL_OK;
@@ -150,7 +162,6 @@ static s32 jq_push_host(const u32* jq, const void* job,
         return (s32)CELL_SPURS_JQ_ERROR_QUEUE_FULL;
 
     u32 jobId = q->nextJobId++;
-    q->jobCount++;
     q->submitCount++;
 
     if (id_ea) vm_write32((u32)(uintptr_t)id_ea, jobId);

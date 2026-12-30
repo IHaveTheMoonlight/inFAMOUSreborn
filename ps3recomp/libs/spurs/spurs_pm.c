@@ -11,18 +11,72 @@
  */
 #include "spurs_taskset.h"
 #include <stdint.h>
+#include <string.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#  include <intrin.h>
+#endif
+
+/* Count leading zero bits of a non-zero 32-bit value. Task bit (n % 32) lives
+ * at bit (31 - n % 32) of its big-endian bitset word, so the leading-zero
+ * count is directly the bit offset of the first matching task in the word. */
+static inline int pm_clz32(uint32_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_clz(v);
+#elif defined(_MSC_VER)
+    unsigned long idx;
+    _BitScanReverse(&idx, v);
+    return 31 - (int)idx;
+#else
+    int n = 0;
+    while ((v & 0x80000000u) == 0u) { v <<= 1; n++; }
+    return n;
+#endif
+}
 
 /* Select the next task to run: first task that is ready and not running, scanning
  * round-robin from (last_scheduled_task + 1). Returns the taskId (0..127) or -1 if none
- * is runnable. (The wkl_flag_wait_task exclusion is a refinement we add when needed.) */
+ * is runnable. (The wkl_flag_wait_task exclusion is a refinement we add when needed.)
+ *
+ * Works a whole 32-task bitset word at a time: at most 8 guest reads instead
+ * of up to 256 bit tests, with the same MSB-first round-robin order. */
 int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
 {
-    uint32_t ready_ea   = taskset_ea + CSTS_READY;
-    uint32_t running_ea = taskset_ea + CSTS_RUNNING;
-    for (uint32_t i = 1; i <= 128; i++) {
-        uint32_t t = (last_scheduled_task + i) & 127;     /* round-robin, wrap at 128 */
-        if (spurs_bitset_test(ready_ea, t) && !spurs_bitset_test(running_ea, t))
-            return (int)t;
+    const uint32_t ready_ea   = taskset_ea + CSTS_READY;
+    const uint32_t running_ea = taskset_ea + CSTS_RUNNING;
+    const uint32_t start      = (last_scheduled_task + 1u) & 127u;
+    const uint32_t start_w    = start >> 5;
+    const uint32_t start_b    = start & 31u;
+    /* Bits at offsets start_b..31 of the starting word (MSB-first). */
+    const uint32_t head_mask  = 0xFFFFFFFFu >> start_b;
+    uint32_t avail0           = 0;
+
+    /* Starting word: check offsets start_b..31. */
+    uint32_t off = start_w << 2;
+    uint32_t rdy = vm_read32(ready_ea + off);
+    if (rdy != 0u) {
+        avail0 = rdy & ~vm_read32(running_ea + off);
+        uint32_t c = avail0 & head_mask;
+        if (c != 0u)
+            return (int)((start_w << 5) | (uint32_t)pm_clz32(c));
+    }
+
+    /* Remaining three words in wraparound order. */
+    for (uint32_t k = 1u; k < 4u; k++) {
+        uint32_t w = (start_w + k) & 3u;
+        off = w << 2;
+        rdy = vm_read32(ready_ea + off);
+        if (rdy == 0u) continue;
+        uint32_t avail = rdy & ~vm_read32(running_ea + off);
+        if (avail != 0u)
+            return (int)((w << 5) | (uint32_t)pm_clz32(avail));
+    }
+
+    /* Wrap back to offsets 0..start_b-1 of the starting word (cached). */
+    if (start_b != 0u && avail0 != 0u) {
+        uint32_t c = avail0 & ~head_mask;
+        if (c != 0u)
+            return (int)((start_w << 5) | (uint32_t)pm_clz32(c));
     }
     return -1;
 }
@@ -32,11 +86,15 @@ int spurs_pm_select_task(uint32_t taskset_ea, uint32_t last_scheduled_task)
  * CSTS_LAST_SCHEDULED (0x73) = the low byte of the big-endian word at 0x70. */
 void spurs_pm_mark_running(uint32_t taskset_ea, uint32_t taskId)
 {
-    spurs_bitset_clear(taskset_ea + CSTS_READY, taskId);
-    spurs_bitset_set(taskset_ea + CSTS_RUNNING, taskId);
-    uint32_t w = vm_read32(taskset_ea + 0x70);
-    w = (w & 0xFFFFFF00u) | (taskId & 0xFFu);
-    vm_write32(taskset_ea + 0x70, w);
+    uint32_t word_off = (taskId >> 5) << 2;
+    uint32_t mask = 0x80000000u >> (taskId & 31u);
+    uint32_t ready_ea   = taskset_ea + CSTS_READY + word_off;
+    uint32_t running_ea = taskset_ea + CSTS_RUNNING + word_off;
+
+    vm_write32(ready_ea, vm_read32(ready_ea) & ~mask);
+    vm_write32(running_ea, vm_read32(running_ea) | mask);
+    /* 0x70..0x72 are unrelated header bytes; only byte 0x73 changes. */
+    vm_write8(taskset_ea + CSTS_LAST_SCHEDULED, (uint8_t)(taskId & 0xFFu));
 }
 
 /* Build the SpursTasksetContext at LS 0x2700 for the selected task, and DMA its TaskInfo
@@ -57,9 +115,9 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * spursTasksetStartTask reads taskset->spurs / taskset->args from LS 0x2700+0x60/0x68
      * to build the leaf's r4 = {args (d0), spurs EA (d1)}; without this the leaf gets a
      * garbage SPURS base and DMAs from a bad address. The STC fields written below sit at
-     * offsets >= 0x80 (TaskInfo array region in the union view) so they don't overlap. */
-    for (int o = 0; o < 0x80; o += 4)
-        LS_BE32(STC_BASE + o, vm_read32(taskset_ea + o));
+     * offsets >= 0x80 (TaskInfo array region in the union view) so they don't overlap.
+     * Guest memory is already big-endian like LS, so a raw byte copy is exact. */
+    vm_memcpy_from(ls + STC_BASE, taskset_ea, 0x80u);
 
     LS_BE64(STC_TASKSET_PTR,  (uint64_t)taskset_ea);
     LS_BE32(STC_SPU_NUM,      spuNum);
@@ -86,7 +144,11 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * (@0x1C0, read from the taskset header) + spuNum/dmaTagId, which the
      * library reads next to the moduleId. */
     {
-        uint32_t spurs_lo = vm_read32(taskset_ea + 0x64);   /* be64 spurs @0x60 */
+        /* Low 32 bits of the be64 spurs pointer copied at LS 0x2760..0x2767. */
+        uint32_t spurs_lo = ((uint32_t)ls[STC_BASE + 0x64] << 24) |
+                            ((uint32_t)ls[STC_BASE + 0x65] << 16) |
+                            ((uint32_t)ls[STC_BASE + 0x66] << 8)  |
+                            (uint32_t)ls[STC_BASE + 0x67];
         LS_BE64(0x1C0, (uint64_t)spurs_lo);
         LS_BE32(0x1C8, spuNum);
         LS_BE32(0x1CC, dmaTagId);
@@ -100,10 +162,13 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
     }
 
     /* DMA the selected task's TaskInfo (48 bytes) into LS 0x2780 (the kernel temp area).
-     * Read each word BE and re-store BE -> the raw bytes are preserved verbatim. */
+     * Args are raw BE bytes; ELF is also returned, and the ls-pattern field is
+     * overwritten below, so neither needs to be copied from guest memory first. */
     uint32_t ti = spurs_taskset_taskinfo_ea(taskset_ea, taskId);
-    for (int o = 0; o < TI_SIZE; o += 4)
-        LS_BE32(STC_TEMP_TASKINFO + o, vm_read32(ti + o));
+    vm_memcpy_from(ls + STC_TEMP_TASKINFO + TI_ARGS, ti + TI_ARGS, 16u);
+    uint64_t elf = vm_read64(ti + TI_ELF);
+    LS_BE64(STC_TEMP_TASKINFO + TI_ELF, elf);
+    LS_BE64(STC_TEMP_TASKINFO + TI_CONTEXT, vm_read64(ti + TI_CONTEXT));
 
     /* Force a FULL-COVERAGE ls pattern (TaskInfo +0x20, 128 bits). The real
      * taskset PM computes a precise bitmask of the 2KB LS blocks the task's
@@ -115,12 +180,9 @@ uint64_t spurs_pm_build_context(uint8_t* ls, uint32_t taskset_ea, uint32_t taskI
      * wait-capable task (LBP's binkspu movie IO) spun forever and the intro
      * movie never decoded a frame. The game's own pattern reaches us mangled
      * anyway (its lsPattern EA arrives unaligned through the attribute ABI). */
-    LS_BE32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0x0, 0xFFFFFFFFu);
-    LS_BE32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0x4, 0xFFFFFFFFu);
-    LS_BE32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0x8, 0xFFFFFFFFu);
-    LS_BE32(STC_TEMP_TASKINFO + TI_LS_PATTERN + 0xC, 0xFFFFFFFFu);
+    memset(ls + STC_TEMP_TASKINFO + TI_LS_PATTERN, 0xFF, 16u);
 
-    return vm_read64(ti + TI_ELF);       /* caller masks elf & ~7 to load */
+    return elf;       /* caller masks elf & ~7 to load */
     #undef LS_BE32
     #undef LS_BE64
 }

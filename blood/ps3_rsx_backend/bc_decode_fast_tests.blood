@@ -1,0 +1,1013 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for bc_decode_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn bc_dec_t_put_u16_le(mut buf: [u8], off: u64, v: u16) {
+    let u = v.to_u32()
+    buf[off] = (u & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn bc_dec_t_put_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn bc_dec_t_make_bc1(
+    mut buf: [u8],
+    off: u64,
+    c0: u16,
+    c1: u16,
+    bits: u32,
+) {
+    bc_dec_t_put_u16_le(mut buf, off, c0)
+    bc_dec_t_put_u16_le(mut buf, off + 2u64, c1)
+    bc_dec_t_put_u32_le(mut buf, off + 4u64, bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn bc_dec_t_make_bc3(
+    mut buf: [u8],
+    off: u64,
+    a0: u8,
+    a1: u8,
+    abits: u64,
+    c0: u16,
+    c1: u16,
+    cbits: u32,
+) {
+    buf[off] = a0
+    buf[off + 1u64] = a1
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b = ((abits >> (i * 8u64)) & 0xFFu64).to_u32().to_u8()
+        buf[off + 2u64 + i] = b
+        i += 1u64
+    }
+    bc_dec_t_put_u16_le(mut buf, off + 8u64, c0)
+    bc_dec_t_put_u16_le(mut buf, off + 10u64, c1)
+    bc_dec_t_put_u32_le(mut buf, off + 12u64, cbits)
+}
+
+@inline
+@overflow(wrap)
+priv fn bc_dec_t_load_u16_le(buf: [u8], off: u64) -> u16 {
+    let lo = buf[off].to_u32()
+    let hi = buf[off + 1u64].to_u32()
+    (lo | (hi << 8u32)).to_u16()
+}
+
+@inline
+@overflow(wrap)
+priv fn bc_dec_t_load_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32() |
+    (buf[off + 1u64].to_u32() << 8u32) |
+    (buf[off + 2u64].to_u32() << 16u32) |
+    (buf[off + 3u64].to_u32() << 24u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn bc_dec_t_load_u48_le(buf: [u8], off: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 6u64 {
+        v |= buf[off + i].to_u32().to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_t_rgb565(c: u16, alpha: u8) -> u32 {
+    let v = c.to_u32()
+    let r5 = (v >> 11u32) & 0x1Fu32
+    let g6 = (v >> 5u32) & 0x3Fu32
+    let b5 = v & 0x1Fu32
+    let r = (r5 << 3u32) | (r5 >> 2u32)
+    let g = (g6 << 2u32) | (g6 >> 4u32)
+    let b = (b5 << 3u32) | (b5 >> 2u32)
+    r | (g << 8u32) | (b << 16u32) | (alpha.to_u32() << 24u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_t_ref_color_pal(
+    c0: u16,
+    c1: u16,
+    allow_transparent: bool,
+) -> [u32; 4] {
+    let p0 = bc_dec_t_rgb565(c0, 0xFFu8)
+    let p1 = bc_dec_t_rgb565(c1, 0xFFu8)
+    let r0 = p0 & 0xFFu32
+    let g0 = (p0 >> 8u32) & 0xFFu32
+    let b0 = (p0 >> 16u32) & 0xFFu32
+    let r1 = p1 & 0xFFu32
+    let g1 = (p1 >> 8u32) & 0xFFu32
+    let b1 = (p1 >> 16u32) & 0xFFu32
+    if !allow_transparent || c0 > c1 {
+        let p2 = ((2u32 * r0 + r1 + 1u32) / 3u32)
+            | (((2u32 * g0 + g1 + 1u32) / 3u32) << 8u32)
+            | (((2u32 * b0 + b1 + 1u32) / 3u32) << 16u32)
+            | 0xFF000000u32
+        let p3 = ((r0 + 2u32 * r1 + 1u32) / 3u32)
+            | (((g0 + 2u32 * g1 + 1u32) / 3u32) << 8u32)
+            | (((b0 + 2u32 * b1 + 1u32) / 3u32) << 16u32)
+            | 0xFF000000u32
+        [p0, p1, p2, p3]
+    } else {
+        let p2 = ((r0 + r1) >> 1u32)
+            | (((g0 + g1) >> 1u32) << 8u32)
+            | (((b0 + b1) >> 1u32) << 16u32)
+            | 0xFF000000u32
+        [p0, p1, p2, 0u32]
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_t_ref_alpha_pal(a0: u32, a1: u32) -> [u8; 8] {
+    let pal: [u8; 8] = [0u8; 8]
+    pal[0] = a0.to_u8()
+    pal[1] = a1.to_u8()
+    if a0 > a1 {
+        pal[2] = ((6u32 * a0 + a1) / 7u32).to_u8()
+        pal[3] = ((5u32 * a0 + 2u32 * a1) / 7u32).to_u8()
+        pal[4] = ((4u32 * a0 + 3u32 * a1) / 7u32).to_u8()
+        pal[5] = ((3u32 * a0 + 4u32 * a1) / 7u32).to_u8()
+        pal[6] = ((2u32 * a0 + 5u32 * a1) / 7u32).to_u8()
+        pal[7] = ((a0 + 6u32 * a1) / 7u32).to_u8()
+    } else {
+        pal[2] = ((4u32 * a0 + a1) / 5u32).to_u8()
+        pal[3] = ((3u32 * a0 + 2u32 * a1) / 5u32).to_u8()
+        pal[4] = ((2u32 * a0 + 3u32 * a1) / 5u32).to_u8()
+        pal[5] = ((a0 + 4u32 * a1) / 5u32).to_u8()
+        pal[6] = 0u8
+        pal[7] = 255u8
+    }
+    pal
+}
+
+@overflow(wrap)
+priv fn bc_dec_t_ref_block(blk: [u8], off: u64, is_bc3: bool) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    if !is_bc3 {
+        let c0 = bc_dec_t_load_u16_le(blk, off)
+        let c1 = bc_dec_t_load_u16_le(blk, off + 2u64)
+        let bits = bc_dec_t_load_u32_le(blk, off + 4u64)
+        let pal = bc_dec_t_ref_color_pal(c0, c1, true)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let idx = ((bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+            let p = pal[idx]
+            let d = i * 4u64
+            out[d] = (p & 0xFFu32).to_u8()
+            out[d + 1u64] = ((p >> 8u32) & 0xFFu32).to_u8()
+            out[d + 2u64] = ((p >> 16u32) & 0xFFu32).to_u8()
+            out[d + 3u64] = ((p >> 24u32) & 0xFFu32).to_u8()
+            i += 1u64
+        }
+    } else {
+        let a0 = blk[off].to_u32()
+        let a1 = blk[off + 1u64].to_u32()
+        let abits = bc_dec_t_load_u48_le(blk, off + 2u64)
+        let apal = bc_dec_t_ref_alpha_pal(a0, a1)
+        let c0 = bc_dec_t_load_u16_le(blk, off + 8u64)
+        let c1 = bc_dec_t_load_u16_le(blk, off + 10u64)
+        let cbits = bc_dec_t_load_u32_le(blk, off + 12u64)
+        let cpal = bc_dec_t_ref_color_pal(c0, c1, false)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let ci = ((cbits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+            let ai = (abits >> (i * 3u64)) & 7u64
+            let p = (cpal[ci] & 0x00FFFFFFu32) | (apal[ai].to_u32() << 24u32)
+            let d = i * 4u64
+            out[d] = (p & 0xFFu32).to_u8()
+            out[d + 1u64] = ((p >> 8u32) & 0xFFu32).to_u8()
+            out[d + 2u64] = ((p >> 16u32) & 0xFFu32).to_u8()
+            out[d + 3u64] = ((p >> 24u32) & 0xFFu32).to_u8()
+            i += 1u64
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bc_dec_t_bytes_eq_range(
+    a: [u8],
+    a_off: u64,
+    b: [u8],
+    b_off: u64,
+    n: u64,
+) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if a[a_off + i] != b[b_off + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bc_dec_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bc_dec_t_range_eq(buf: [u8], from: u64, to: u64, value: u8) -> bool {
+    let i = from
+    while i < to {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bc_dec_t_check_surface(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    dst: [u8],
+    dst_pitch: u32,
+    is_bc3: bool,
+) -> bool {
+    let block_bytes: u64 = if is_bc3 { 16u64 } else { 8u64 }
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let bx = (x >> 2u32).to_u64()
+            let by = (y >> 2u32).to_u64()
+            let block_off = by * src_pitch.to_u64() + bx * block_bytes
+            let ref = bc_dec_t_ref_block(src, block_off, is_bc3)
+            let px = (x & 3u32).to_u64()
+            let py = (y & 3u32).to_u64()
+            let ref_off = (py * 4u64 + px) * 4u64
+            let dst_off = y.to_u64() * dst_pitch.to_u64() + x.to_u64() * 4u64
+            let c: u64 = 0u64
+            while c < 4u64 {
+                if dst[dst_off + c] != ref[ref_off + c] {
+                    return false
+                }
+                c += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_dec_t_zero_alloc_bc1_block(
+    blk8: [u8],
+    blk_off: u32,
+    mut out_rgba64: [u8],
+    out_off: u32,
+) -> i32 {
+    native_rsx_decode_bc1_block(blk8, blk_off, mut out_rgba64, out_off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_dec_t_zero_alloc_bc1_surface(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_decode_bc1_surface(src, width, height, src_pitch, mut dst_rgba, dst_pitch)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_dec_t_zero_alloc_bc3_block(
+    blk16: [u8],
+    blk_off: u32,
+    mut out_rgba64: [u8],
+    out_off: u32,
+) -> i32 {
+    native_rsx_decode_bc3_block(blk16, blk_off, mut out_rgba64, out_off)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc_dec_t_zero_alloc_bc3_surface(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_decode_bc3_surface(src, width, height, src_pitch, mut dst_rgba, dst_pitch)
+}
+
+// ----------------------------------------------------------------------------
+// BC1 block decode
+// ----------------------------------------------------------------------------
+
+test "bc_decode bc1 block 4-color opaque mode exact RGB565 replication" {
+    // c0 = 0xF800 red > c1 = 0x001F blue; indices 0,1,2,3 then 0.
+    let blk: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut blk, 0u64, 0xF800u16, 0x001Fu16, 0x000000E4u32)
+    let out: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc1_block(blk, 0u32, mut out, 0u32) == 16i32
+
+    // Pixel 0: red (255, 0, 0, 255)
+    assert std.bytes.load_u32_le(out, 0u64) == 0xFF0000FFu32
+    // Pixel 1: blue (0, 0, 255, 255)
+    assert std.bytes.load_u32_le(out, 4u64) == 0xFFFF0000u32
+    // Pixel 2: (2*red + blue + 1) / 3 = (170, 0, 85, 255)
+    assert std.bytes.load_u32_le(out, 8u64) == 0xFF5500AAu32
+    // Pixel 3: (red + 2*blue + 1) / 3 = (85, 0, 170, 255)
+    assert std.bytes.load_u32_le(out, 12u64) == 0xFFAA0055u32
+    // Remaining pixels all use index 0 (red).
+    let i: u64 = 4u64
+    while i < 16u64 {
+        assert std.bytes.load_u32_le(out, i * 4u64) == 0xFF0000FFu32
+        i += 1u64
+    }
+
+    // Exact bit replication (not naive zero-padding): r5=5, g6=10, b5=20
+    // expands to (41, 40, 165, 255), i.e. 0xFFA52829.
+    let blk2: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut blk2, 0u64, 0x2954u16, 0x0000u16, 0u32)
+    let out2: [u8; 64] = [0x00u8; 64]
+    assert native_rsx_decode_bc1_block(blk2, 0u32, mut out2, 0u32) == 16i32
+    let k: u64 = 0u64
+    while k < 16u64 {
+        assert std.bytes.load_u32_le(out2, k * 4u64) == 0xFFA52829u32
+        k += 1u64
+    }
+
+    // Max endpoints expand to full 255 in every channel.
+    let blk3: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut blk3, 0u64, 0xFFFFu16, 0x0000u16, 0u32)
+    let out3: [u8; 64] = [0x00u8; 64]
+    assert native_rsx_decode_bc1_block(blk3, 0u32, mut out3, 0u32) == 16i32
+    assert std.bytes.load_u32_le(out3, 0u64) == 0xFFFFFFFFu32
+
+    // Cross-check against the independent reference decoder.
+    let ref = bc_dec_t_ref_block(blk, 0u64, false)
+    assert bc_dec_t_bytes_eq_range(out, 0u64, ref, 0u64, 64u64)
+}
+
+test "bc_decode bc1 block 3-color transparent mode" {
+    // c0 = 0x001F blue <= c1 = 0xF800 red: 3-color + transparent black.
+    let blk: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut blk, 0u64, 0x001Fu16, 0xF800u16, 0x000000E4u32)
+    let out: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc1_block(blk, 0u32, mut out, 0u32) == 16i32
+    assert std.bytes.load_u32_le(out, 0u64) == 0xFFFF0000u32
+    assert std.bytes.load_u32_le(out, 4u64) == 0xFF0000FFu32
+    // p2 = ((0 + 255) >> 1) in R and B = (127, 0, 127, 255)
+    assert std.bytes.load_u32_le(out, 8u64) == 0xFF7F007Fu32
+    // p3 is transparent black.
+    assert std.bytes.load_u32_le(out, 12u64) == 0x00000000u32
+    let i: u64 = 4u64
+    while i < 16u64 {
+        assert std.bytes.load_u32_le(out, i * 4u64) == 0xFFFF0000u32
+        i += 1u64
+    }
+    let ref = bc_dec_t_ref_block(blk, 0u64, false)
+    assert bc_dec_t_bytes_eq_range(out, 0u64, ref, 0u64, 64u64)
+
+    // Equal endpoints (c0 == c1) must also use the 3-color mode (c0 <= c1).
+    // Green 0x07E0 expands to (0, 255, 0, 255); index 3 is transparent.
+    let eq: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut eq, 0u64, 0x07E0u16, 0x07E0u16, 0xFFFFFFE4u32)
+    let out_eq: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc1_block(eq, 0u32, mut out_eq, 0u32) == 16i32
+    assert std.bytes.load_u32_le(out_eq, 0u64) == 0xFF00FF00u32
+    assert std.bytes.load_u32_le(out_eq, 4u64) == 0xFF00FF00u32
+    assert std.bytes.load_u32_le(out_eq, 8u64) == 0xFF00FF00u32
+    assert std.bytes.load_u32_le(out_eq, 12u64) == 0x00000000u32
+    let k: u64 = 4u64
+    while k < 16u64 {
+        assert std.bytes.load_u32_le(out_eq, k * 4u64) == 0x00000000u32
+        k += 1u64
+    }
+}
+
+test "bc_decode bc1 block offset bounds and OOB rejection" {
+    let blk: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut blk, 0u64, 0xF800u16, 0x001Fu16, 0u32)
+
+    // Source too short by one byte.
+    let short_blk: [u8; 7] = [0u8; 7]
+    let out: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc1_block(short_blk, 0u32, mut out, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out, 0xA5u8)
+
+    // Output too short by one byte.
+    let out63: [u8; 63] = [0xA5u8; 63]
+    assert native_rsx_decode_bc1_block(blk, 0u32, mut out63, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out63, 0xA5u8)
+
+    // Source offset pushes read past end.
+    let out2: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc1_block(blk, 1u32, mut out2, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+
+    // Output offset pushes write past end.
+    assert native_rsx_decode_bc1_block(blk, 0u32, mut out2, 1u32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+
+    // Huge offsets must reject without u32 wrap-around.
+    assert native_rsx_decode_bc1_block(blk, 0xFFFFFFFFu32, mut out2, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+    assert native_rsx_decode_bc1_block(blk, 0u32, mut out2, 0xFFFFFFFFu32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+
+    // Valid non-zero offsets touch only the requested 64-byte window.
+    let blk_pad: [u8; 11] = [0xCCu8; 11]
+    bc_dec_t_make_bc1(mut blk_pad, 3u64, 0xF800u16, 0x001Fu16, 0x000000E4u32)
+    let out_pad: [u8; 69] = [0xA5u8; 69]
+    assert native_rsx_decode_bc1_block(blk_pad, 3u32, mut out_pad, 5u32) == 16i32
+    assert bc_dec_t_range_eq(out_pad, 0u64, 5u64, 0xA5u8)
+    let ref = bc_dec_t_ref_block(blk_pad, 3u64, false)
+    assert bc_dec_t_bytes_eq_range(out_pad, 5u64, ref, 0u64, 64u64)
+}
+
+// ----------------------------------------------------------------------------
+// BC3 block decode
+// ----------------------------------------------------------------------------
+
+test "bc_decode bc3 block 8-alpha mode all indices" {
+    // a0=200 > a1=60 => alpha palette 200,60,180,160,140,120,100,80.
+    let abits: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        abits |= (k & 7u64) << (k * 3u64)
+        k += 1u64
+    }
+    let blk: [u8; 16] = [0u8; 16]
+    bc_dec_t_make_bc3(
+        mut blk,
+        0u64,
+        200u8,
+        60u8,
+        abits,
+        0xF800u16,
+        0x001Fu16,
+        0xE4E4E4E4u32,
+    )
+    let out: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc3_block(blk, 0u32, mut out, 0u32) == 16i32
+
+    let alphas: [u8; 8] = [200u8, 60u8, 180u8, 160u8, 140u8, 120u8, 100u8, 80u8]
+    let colors: [u32; 4] = [0xFF0000FFu32, 0xFFFF0000u32, 0xFF5500AAu32, 0xFFAA0055u32]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let cidx = i & 3u64
+        let aidx = i & 7u64
+        let expected = (colors[cidx] & 0x00FFFFFFu32) | (alphas[aidx].to_u32() << 24u32)
+        assert std.bytes.load_u32_le(out, i * 4u64) == expected
+        i += 1u64
+    }
+    let ref = bc_dec_t_ref_block(blk, 0u64, true)
+    assert bc_dec_t_bytes_eq_range(out, 0u64, ref, 0u64, 64u64)
+}
+
+test "bc_decode bc3 block 6-alpha mode and truncation" {
+    // a0=50 <= a1=200 => alpha palette 50,200,80,110,140,170,0,255.
+    let abits: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 16u64 {
+        abits |= (k & 7u64) << (k * 3u64)
+        k += 1u64
+    }
+    // Color endpoints c0 <= c1 still use 4-color interpolation in BC3.
+    // All color indices are 2 (0xAAAAAAAA): 2*blue + red => (85, 0, 170).
+    let blk: [u8; 16] = [0u8; 16]
+    bc_dec_t_make_bc3(
+        mut blk,
+        0u64,
+        50u8,
+        200u8,
+        abits,
+        0x001Fu16,
+        0xF800u16,
+        0xAAAAAAAAu32,
+    )
+    let out: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc3_block(blk, 0u32, mut out, 0u32) == 16i32
+
+    let alphas: [u8; 8] = [50u8, 200u8, 80u8, 110u8, 140u8, 170u8, 0u8, 255u8]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let aidx = i & 7u64
+        let expected = 0x00AA0055u32 | (alphas[aidx].to_u32() << 24u32)
+        assert std.bytes.load_u32_le(out, i * 4u64) == expected
+        i += 1u64
+    }
+    // Pixel 6 has alpha 0 and pixel 7 alpha 255, colors intact.
+    assert std.bytes.load_u32_le(out, 24u64) == 0x00AA0055u32
+    assert std.bytes.load_u32_le(out, 28u64) == 0xFFAA0055u32
+    let ref = bc_dec_t_ref_block(blk, 0u64, true)
+    assert bc_dec_t_bytes_eq_range(out, 0u64, ref, 0u64, 64u64)
+
+    // Non-exact 8-alpha divisions truncate: a0=10 > a1=0 yields
+    // 10,0,8,7,5,4,2,1 for indices 0..7.
+    let abits2: u64 = 0u64
+    let j: u64 = 0u64
+    while j < 8u64 {
+        abits2 |= j << (j * 3u64)
+        j += 1u64
+    }
+    let blk2: [u8; 16] = [0u8; 16]
+    bc_dec_t_make_bc3(
+        mut blk2,
+        0u64,
+        10u8,
+        0u8,
+        abits2,
+        0xFFFFu16,
+        0x0000u16,
+        0u32,
+    )
+    let out2: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc3_block(blk2, 0u32, mut out2, 0u32) == 16i32
+    let trunc: [u8; 8] = [10u8, 0u8, 8u8, 7u8, 5u8, 4u8, 2u8, 1u8]
+    let m: u64 = 0u64
+    while m < 8u64 {
+        assert out2[m * 4u64 + 3u64] == trunc[m]
+        m += 1u64
+    }
+
+    // Equal alpha endpoints (a0 == a1) take the 6-alpha branch: indices
+    // 2..5 collapse to a0, index 6 = 0, index 7 = 255.
+    let blk3: [u8; 16] = [0u8; 16]
+    bc_dec_t_make_bc3(
+        mut blk3,
+        0u64,
+        77u8,
+        77u8,
+        abits2,
+        0xFFFFu16,
+        0x0000u16,
+        0u32,
+    )
+    let out3: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc3_block(blk3, 0u32, mut out3, 0u32) == 16i32
+    assert out3[3u64] == 77u8
+    assert out3[7u64] == 77u8
+    assert out3[11u64] == 77u8
+    assert out3[15u64] == 77u8
+    assert out3[19u64] == 77u8
+    assert out3[23u64] == 77u8
+    assert out3[27u64] == 0u8
+    assert out3[31u64] == 255u8
+}
+
+test "bc_decode bc3 block offset bounds and OOB rejection" {
+    let blk: [u8; 16] = [0u8; 16]
+    bc_dec_t_make_bc3(
+        mut blk,
+        0u64,
+        200u8,
+        60u8,
+        0u64,
+        0xF800u16,
+        0x001Fu16,
+        0u32,
+    )
+
+    let short_blk: [u8; 15] = [0u8; 15]
+    let out: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc3_block(short_blk, 0u32, mut out, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out, 0xA5u8)
+
+    let out63: [u8; 63] = [0xA5u8; 63]
+    assert native_rsx_decode_bc3_block(blk, 0u32, mut out63, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out63, 0xA5u8)
+
+    let out2: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc3_block(blk, 1u32, mut out2, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+    assert native_rsx_decode_bc3_block(blk, 0u32, mut out2, 1u32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+    assert native_rsx_decode_bc3_block(blk, 0xFFFFFFFFu32, mut out2, 0u32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+    assert native_rsx_decode_bc3_block(blk, 0u32, mut out2, 0xFFFFFFFFu32) == -1i32
+    assert bc_dec_t_all_eq(out2, 0xA5u8)
+
+    // Valid non-zero offsets touch only the requested 64-byte window.
+    let blk_pad: [u8; 20] = [0xCCu8; 20]
+    bc_dec_t_make_bc3(
+        mut blk_pad,
+        4u64,
+        200u8,
+        60u8,
+        0x123456789ABCu64 & 0xFFFFFFFFFFFFu64,
+        0xF800u16,
+        0x001Fu16,
+        0xE4E4E4E4u32,
+    )
+    let out_pad: [u8; 69] = [0xA5u8; 69]
+    assert native_rsx_decode_bc3_block(blk_pad, 4u32, mut out_pad, 5u32) == 16i32
+    assert bc_dec_t_range_eq(out_pad, 0u64, 5u64, 0xA5u8)
+    let ref = bc_dec_t_ref_block(blk_pad, 4u64, true)
+    assert bc_dec_t_bytes_eq_range(out_pad, 5u64, ref, 0u64, 64u64)
+}
+
+// ----------------------------------------------------------------------------
+// BC1 surface decode
+// ----------------------------------------------------------------------------
+
+test "bc_decode bc1 surface aligned 8x8 pitched" {
+    let src: [u8; 48] = [0xCCu8; 48]
+    // 2x2 blocks, block row bytes = 16, src_pitch = 24 (8 bytes padding).
+    bc_dec_t_make_bc1(mut src, 0u64, 0xF800u16, 0x001Fu16, 0xE4E4E4E4u32)
+    bc_dec_t_make_bc1(mut src, 8u64, 0x001Fu16, 0xF800u16, 0x1B1B1B1Bu32)
+    bc_dec_t_make_bc1(mut src, 24u64, 0x07E0u16, 0x0000u16, 0xE4E4E4E4u32)
+    bc_dec_t_make_bc1(mut src, 32u64, 0xFFFFu16, 0xF800u16, 0x4E4E4E4Eu32)
+
+    let dst: [u8; 320] = [0xA5u8; 320]
+    // dst row bytes = 32, dst_pitch = 40 (8 bytes padding per row).
+    let rc = native_rsx_decode_bc1_surface(src, 8u32, 8u32, 24u32, mut dst, 40u32)
+    assert rc == 64i32
+    assert bc_dec_t_check_surface(src, 8u32, 8u32, 24u32, dst, 40u32, false)
+    let y: u64 = 0u64
+    while y < 8u64 {
+        assert bc_dec_t_range_eq(dst, y * 40u64 + 32u64, y * 40u64 + 40u64, 0xA5u8)
+        y += 1u64
+    }
+}
+
+test "bc_decode bc1 surface clips 6x6 edges and preserves padding" {
+    let src: [u8; 48] = [0xCCu8; 48]
+    // 6x6 => 2x2 blocks, block row bytes = 16, src_pitch = 24.
+    bc_dec_t_make_bc1(mut src, 0u64, 0xF800u16, 0x001Fu16, 0xE4E4E4E4u32)
+    bc_dec_t_make_bc1(mut src, 8u64, 0x07E0u16, 0x0000u16, 0x1B1B1B1Bu32)
+    bc_dec_t_make_bc1(mut src, 24u64, 0x001Fu16, 0xF800u16, 0xE4E4E4E4u32)
+    bc_dec_t_make_bc1(mut src, 32u64, 0xFFFFu16, 0x07E0u16, 0x4E4E4E4Eu32)
+
+    // dst row bytes = 24, dst_pitch = 32 (8 bytes padding per row).
+    let dst: [u8; 192] = [0xA5u8; 192]
+    let rc = native_rsx_decode_bc1_surface(src, 6u32, 6u32, 24u32, mut dst, 32u32)
+    assert rc == 36i32
+    assert bc_dec_t_check_surface(src, 6u32, 6u32, 24u32, dst, 32u32, false)
+    let y: u64 = 0u64
+    while y < 6u64 {
+        assert bc_dec_t_range_eq(dst, y * 32u64 + 24u64, y * 32u64 + 32u64, 0xA5u8)
+        y += 1u64
+    }
+}
+
+test "bc_decode bc1 surface clips odd sizes 1x1 5x3 7x5" {
+    let sizes: [u32; 6] = [1u32, 1u32, 5u32, 3u32, 7u32, 5u32]
+    let s: u64 = 0u64
+    while s < 6u64 {
+        let w = sizes[s]
+        let h = sizes[s + 1u64]
+        let bw = (w + 3u32) >> 2u32
+        let bh = (h + 3u32) >> 2u32
+        let src_row_bytes = bw * 8u32
+        let src_pitch = src_row_bytes + 4u32
+        let dst_pitch = w * 4u32 + 4u32
+
+        let src: [u8; 256] = [0xCCu8; 256]
+        let by: u32 = 0u32
+        while by < bh {
+            let bx: u32 = 0u32
+            while bx < bw {
+                let bi = by * bw + bx
+                let even = (bi & 1u32) == 0u32
+                let c0: u16 = if even { 0xF800u16 } else { 0x001Fu16 }
+                let c1: u16 = if even { 0x001Fu16 } else { 0xF800u16 }
+                let bits = 0xE4E4E4E4u32 ^ (bi * 0x1B1B1B1Bu32)
+                let off = by.to_u64() * src_pitch.to_u64() + bx.to_u64() * 8u64
+                bc_dec_t_make_bc1(mut src, off, c0, c1, bits)
+                bx += 1u32
+            }
+            by += 1u32
+        }
+
+        let dst: [u8; 256] = [0xA5u8; 256]
+        let rc = native_rsx_decode_bc1_surface(
+            src,
+            w,
+            h,
+            src_pitch,
+            mut dst,
+            dst_pitch,
+        )
+        assert rc == (w * h).to_i32()
+        assert bc_dec_t_check_surface(src, w, h, src_pitch, dst, dst_pitch, false)
+        let dst_need = h.to_u64() * dst_pitch.to_u64()
+        let y: u64 = 0u64
+        while y < h.to_u64() {
+            let row = y * dst_pitch.to_u64()
+            assert bc_dec_t_range_eq(dst, row + w.to_u64() * 4u64, row + dst_pitch.to_u64(), 0xA5u8)
+            y += 1u64
+        }
+        assert bc_dec_t_range_eq(dst, dst_need, 256u64, 0xA5u8)
+        s += 2u64
+    }
+}
+
+test "bc_decode bc1 surface tight pitch 4x4" {
+    let src: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut src, 0u64, 0xF800u16, 0x001Fu16, 0xE4E4E4E4u32)
+    let dst: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc1_surface(src, 4u32, 4u32, 8u32, mut dst, 16u32) == 16i32
+    assert bc_dec_t_check_surface(src, 4u32, 4u32, 8u32, dst, 16u32, false)
+    let ref = bc_dec_t_ref_block(src, 0u64, false)
+    assert bc_dec_t_bytes_eq_range(dst, 0u64, ref, 0u64, 64u64)
+}
+
+test "bc_decode bc1 surface bounds rejection" {
+    let src: [u8; 48] = [0xCCu8; 48]
+    bc_dec_t_make_bc1(mut src, 0u64, 0xF800u16, 0x001Fu16, 0u32)
+
+    // src_pitch too small (6x6 needs 16 bytes per block row).
+    let dst: [u8; 192] = [0xA5u8; 192]
+    assert native_rsx_decode_bc1_surface(src, 6u32, 6u32, 15u32, mut dst, 32u32) == -1i32
+    assert bc_dec_t_all_eq(dst, 0xA5u8)
+
+    // dst_pitch too small (6 pixels * 4 = 24 bytes per row).
+    let dst2: [u8; 192] = [0xA5u8; 192]
+    assert native_rsx_decode_bc1_surface(src, 6u32, 6u32, 24u32, mut dst2, 23u32) == -1i32
+    assert bc_dec_t_all_eq(dst2, 0xA5u8)
+
+    // Source slice too short: 8x8 needs 2 block rows of 16 bytes = 32.
+    let src31: [u8; 31] = [0xCCu8; 31]
+    let dst3: [u8; 256] = [0xA5u8; 256]
+    assert native_rsx_decode_bc1_surface(src31, 8u32, 8u32, 16u32, mut dst3, 32u32) == -1i32
+    assert bc_dec_t_all_eq(dst3, 0xA5u8)
+
+    // Destination slice too short by one byte.
+    let dst255: [u8; 255] = [0xA5u8; 255]
+    assert native_rsx_decode_bc1_surface(src, 8u32, 8u32, 16u32, mut dst255, 32u32) == -1i32
+    assert bc_dec_t_all_eq(dst255, 0xA5u8)
+
+    // Pixel count overflow beyond i32.
+    let dst_small: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc1_surface(
+        src,
+        65536u32,
+        65536u32,
+        8u32,
+        mut dst_small,
+        16u32,
+    ) == -1i32
+    assert bc_dec_t_all_eq(dst_small, 0xA5u8)
+
+    // Empty dimensions return 0 and leave destination untouched.
+    assert native_rsx_decode_bc1_surface(src, 0u32, 8u32, 16u32, mut dst_small, 32u32) == 0i32
+    assert native_rsx_decode_bc1_surface(src, 8u32, 0u32, 16u32, mut dst_small, 32u32) == 0i32
+    assert bc_dec_t_all_eq(dst_small, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// BC3 surface decode
+// ----------------------------------------------------------------------------
+
+test "bc_decode bc3 surface aligned 8x8 pitched" {
+    let src: [u8; 80] = [0xCCu8; 80]
+    // 2x2 blocks, block row bytes = 32, src_pitch = 40 (8 bytes padding).
+    bc_dec_t_make_bc3(
+        mut src,
+        0u64,
+        200u8,
+        60u8,
+        0x123456789ABCu64 & 0xFFFFFFFFFFFFu64,
+        0xF800u16,
+        0x001Fu16,
+        0xE4E4E4E4u32,
+    )
+    bc_dec_t_make_bc3(
+        mut src,
+        16u64,
+        50u8,
+        200u8,
+        0x0FEDCBA98765u64 & 0xFFFFFFFFFFFFu64,
+        0x001Fu16,
+        0xF800u16,
+        0x1B1B1B1Bu32,
+    )
+    bc_dec_t_make_bc3(
+        mut src,
+        40u64,
+        255u8,
+        0u8,
+        0xFFFFFFFFFFFFu64,
+        0x07E0u16,
+        0x0000u16,
+        0x4E4E4E4Eu32,
+    )
+    bc_dec_t_make_bc3(
+        mut src,
+        56u64,
+        0u8,
+        0u8,
+        0u64,
+        0xFFFFu16,
+        0xF800u16,
+        0xAAAAAAAAu32,
+    )
+
+    let dst: [u8; 288] = [0xA5u8; 288]
+    // dst row bytes = 32, dst_pitch = 36 (4 bytes padding per row).
+    let rc = native_rsx_decode_bc3_surface(src, 8u32, 8u32, 40u32, mut dst, 36u32)
+    assert rc == 64i32
+    assert bc_dec_t_check_surface(src, 8u32, 8u32, 40u32, dst, 36u32, true)
+    let y: u64 = 0u64
+    while y < 8u64 {
+        assert bc_dec_t_range_eq(dst, y * 36u64 + 32u64, y * 36u64 + 36u64, 0xA5u8)
+        y += 1u64
+    }
+}
+
+test "bc_decode bc3 surface clips 6x6 edges and preserves padding" {
+    let src: [u8; 80] = [0xCCu8; 80]
+    // 6x6 => 2x2 blocks, block row bytes = 32, src_pitch = 40.
+    bc_dec_t_make_bc3(
+        mut src,
+        0u64,
+        200u8,
+        60u8,
+        0x123456789ABCu64 & 0xFFFFFFFFFFFFu64,
+        0xF800u16,
+        0x001Fu16,
+        0xE4E4E4E4u32,
+    )
+    bc_dec_t_make_bc3(
+        mut src,
+        16u64,
+        50u8,
+        200u8,
+        0x0FEDCBA98765u64 & 0xFFFFFFFFFFFFu64,
+        0x001Fu16,
+        0xF800u16,
+        0x1B1B1B1Bu32,
+    )
+    bc_dec_t_make_bc3(
+        mut src,
+        40u64,
+        255u8,
+        0u8,
+        0xFFFFFFFFFFFFu64,
+        0x07E0u16,
+        0x0000u16,
+        0x4E4E4E4Eu32,
+    )
+    bc_dec_t_make_bc3(
+        mut src,
+        56u64,
+        0u8,
+        0u8,
+        0u64,
+        0xFFFFu16,
+        0xF800u16,
+        0xAAAAAAAAu32,
+    )
+
+    // dst row bytes = 24, dst_pitch = 28 (4 bytes padding per row).
+    let dst: [u8; 168] = [0xA5u8; 168]
+    let rc = native_rsx_decode_bc3_surface(src, 6u32, 6u32, 40u32, mut dst, 28u32)
+    assert rc == 36i32
+    assert bc_dec_t_check_surface(src, 6u32, 6u32, 40u32, dst, 28u32, true)
+    let y: u64 = 0u64
+    while y < 6u64 {
+        assert bc_dec_t_range_eq(dst, y * 28u64 + 24u64, y * 28u64 + 28u64, 0xA5u8)
+        y += 1u64
+    }
+}
+
+test "bc_decode bc3 surface tight pitch 4x4" {
+    let src: [u8; 16] = [0u8; 16]
+    bc_dec_t_make_bc3(
+        mut src,
+        0u64,
+        200u8,
+        60u8,
+        0x123456789ABCu64 & 0xFFFFFFFFFFFFu64,
+        0xF800u16,
+        0x001Fu16,
+        0xE4E4E4E4u32,
+    )
+    let dst: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc3_surface(src, 4u32, 4u32, 16u32, mut dst, 16u32) == 16i32
+    assert bc_dec_t_check_surface(src, 4u32, 4u32, 16u32, dst, 16u32, true)
+    let ref = bc_dec_t_ref_block(src, 0u64, true)
+    assert bc_dec_t_bytes_eq_range(dst, 0u64, ref, 0u64, 64u64)
+}
+
+test "bc_decode bc3 surface bounds rejection" {
+    let src: [u8; 80] = [0xCCu8; 80]
+    bc_dec_t_make_bc3(
+        mut src,
+        0u64,
+        200u8,
+        60u8,
+        0u64,
+        0xF800u16,
+        0x001Fu16,
+        0u32,
+    )
+
+    // src_pitch too small (6x6 needs 32 bytes per block row).
+    let dst: [u8; 168] = [0xA5u8; 168]
+    assert native_rsx_decode_bc3_surface(src, 6u32, 6u32, 31u32, mut dst, 28u32) == -1i32
+    assert bc_dec_t_all_eq(dst, 0xA5u8)
+
+    // dst_pitch too small (6 pixels * 4 = 24 bytes per row).
+    let dst2: [u8; 168] = [0xA5u8; 168]
+    assert native_rsx_decode_bc3_surface(src, 6u32, 6u32, 40u32, mut dst2, 23u32) == -1i32
+    assert bc_dec_t_all_eq(dst2, 0xA5u8)
+
+    // Source slice too short: 8x8 needs 2 block rows of 32 bytes = 64.
+    let src63: [u8; 63] = [0xCCu8; 63]
+    let dst3: [u8; 256] = [0xA5u8; 256]
+    assert native_rsx_decode_bc3_surface(src63, 8u32, 8u32, 32u32, mut dst3, 32u32) == -1i32
+    assert bc_dec_t_all_eq(dst3, 0xA5u8)
+
+    // Destination slice too short by one byte.
+    let dst255: [u8; 255] = [0xA5u8; 255]
+    assert native_rsx_decode_bc3_surface(src, 8u32, 8u32, 32u32, mut dst255, 32u32) == -1i32
+    assert bc_dec_t_all_eq(dst255, 0xA5u8)
+
+    // Pixel count overflow beyond i32.
+    let dst_small: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc3_surface(
+        src,
+        65536u32,
+        65536u32,
+        16u32,
+        mut dst_small,
+        16u32,
+    ) == -1i32
+    assert bc_dec_t_all_eq(dst_small, 0xA5u8)
+
+    // Empty dimensions return 0 and leave destination untouched.
+    assert native_rsx_decode_bc3_surface(src, 0u32, 8u32, 32u32, mut dst_small, 32u32) == 0i32
+    assert native_rsx_decode_bc3_surface(src, 8u32, 0u32, 32u32, mut dst_small, 32u32) == 0i32
+    assert bc_dec_t_all_eq(dst_small, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget verification
+// ----------------------------------------------------------------------------
+
+test "bc_decode kernels run under @budget(max_heap_allocs: 0)" {
+    // BC1 block
+    let b1: [u8; 8] = [0u8; 8]
+    bc_dec_t_make_bc1(mut b1, 0u64, 0xF800u16, 0x001Fu16, 0x000000E4u32)
+    let out1: [u8; 64] = [0u8; 64]
+    assert bc_dec_t_zero_alloc_bc1_block(b1, 0u32, mut out1, 0u32) == 16i32
+    assert std.bytes.load_u32_le(out1, 0u64) == 0xFF0000FFu32
+
+    // BC1 surface
+    let dst1: [u8; 64] = [0u8; 64]
+    assert bc_dec_t_zero_alloc_bc1_surface(b1, 4u32, 4u32, 8u32, mut dst1, 16u32) == 16i32
+    assert bc_dec_t_bytes_eq_range(dst1, 0u64, out1, 0u64, 64u64)
+
+    // BC3 block
+    let b3: [u8; 16] = [0u8; 16]
+    bc_dec_t_make_bc3(
+        mut b3,
+        0u64,
+        200u8,
+        60u8,
+        0x123456789ABCu64 & 0xFFFFFFFFFFFFu64,
+        0xF800u16,
+        0x001Fu16,
+        0x000000E4u32,
+    )
+    let out3: [u8; 64] = [0u8; 64]
+    assert bc_dec_t_zero_alloc_bc3_block(b3, 0u32, mut out3, 0u32) == 16i32
+    // Low 3 bits of 0x...ABC are 4 => alpha pal[4] = (4*200 + 3*60) / 7 = 140.
+    assert out3[3u64] == 140u8
+
+    // BC3 surface
+    let dst3: [u8; 64] = [0u8; 64]
+    assert bc_dec_t_zero_alloc_bc3_surface(b3, 4u32, 4u32, 16u32, mut dst3, 16u32) == 16i32
+    assert bc_dec_t_bytes_eq_range(dst3, 0u64, out3, 0u64, 64u64)
+}

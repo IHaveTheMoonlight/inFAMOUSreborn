@@ -1,0 +1,414 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Fast portable RSX BC1/DXT1 & BC3/DXT5 block-compressed texture decoders
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// `std.bytes` operations. No architecture- or vendor-specific code is used.
+//
+// Block layouts (little-endian):
+//   BC1/DXT1 (8 bytes):  c0 u16 | c1 u16 | 16 x 2-bit color indices
+//   BC3/DXT5 (16 bytes): a0 u8 | a1 u8 | 48-bit 3-bit alpha indices
+//                        | c0 u16 | c1 u16 | 16 x 2-bit color indices
+//
+// Color endpoints are RGB565 expanded to RGB888 by exact bit replication:
+//   R8 = (R5 << 3) | (R5 >> 2)
+//   G8 = (G6 << 2) | (G6 >> 4)
+//   B8 = (B5 << 3) | (B5 >> 2)
+//
+// BC1 supports 4-color opaque mode (c0 > c1) and 3-color + transparent black
+// mode (c0 <= c1). BC3 always uses 4-color color interpolation and its alpha
+// block supports 8-alpha (a0 > a1) and 6-alpha + {0, 255} (a0 <= a1) modes.
+//
+// All decoders emit little-endian RGBA8 pixels, validate every slice bound
+// before writing, and return -1 on OOB/invalid input without touching output.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Exact RGB565 -> packed RGBA8 expansion (R in byte 0, G in byte 1, B in
+// byte 2, alpha in byte 3).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_rgb565_to_u32(c: u16, alpha: u32) -> u32 {
+    let v = c.to_u32()
+    let r5 = (v >> 11u32) & 0x1Fu32
+    let g6 = (v >> 5u32) & 0x3Fu32
+    let b5 = v & 0x1Fu32
+    let r = (r5 << 3u32) | (r5 >> 2u32)
+    let g = (g6 << 2u32) | (g6 >> 4u32)
+    let b = (b5 << 3u32) | (b5 >> 2u32)
+    r | (g << 8u32) | (b << 16u32) | alpha
+}
+
+// ----------------------------------------------------------------------------
+// Build the 4-entry BC1/BC3 color palette. When `allow_transparent` is true
+// and c0 <= c1, index 2 is the 1/2 average and index 3 is transparent black.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_color_palette(
+    c0: u16,
+    c1: u16,
+    allow_transparent: bool,
+) -> [u32; 4] {
+    let p0 = bc_dec_rgb565_to_u32(c0, 0xFF000000u32)
+    let p1 = bc_dec_rgb565_to_u32(c1, 0xFF000000u32)
+    let r0 = p0 & 0xFFu32
+    let g0 = (p0 >> 8u32) & 0xFFu32
+    let b0 = (p0 >> 16u32) & 0xFFu32
+    let r1 = p1 & 0xFFu32
+    let g1 = (p1 >> 8u32) & 0xFFu32
+    let b1 = (p1 >> 16u32) & 0xFFu32
+    if !allow_transparent || c0 > c1 {
+        let p2 = ((2u32 * r0 + r1 + 1u32) / 3u32)
+            | (((2u32 * g0 + g1 + 1u32) / 3u32) << 8u32)
+            | (((2u32 * b0 + b1 + 1u32) / 3u32) << 16u32)
+            | 0xFF000000u32
+        let p3 = ((r0 + 2u32 * r1 + 1u32) / 3u32)
+            | (((g0 + 2u32 * g1 + 1u32) / 3u32) << 8u32)
+            | (((b0 + 2u32 * b1 + 1u32) / 3u32) << 16u32)
+            | 0xFF000000u32
+        [p0, p1, p2, p3]
+    } else {
+        let p2 = ((r0 + r1) >> 1u32)
+            | (((g0 + g1) >> 1u32) << 8u32)
+            | (((b0 + b1) >> 1u32) << 16u32)
+            | 0xFF000000u32
+        [p0, p1, p2, 0u32]
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Build the 8-entry BC3 alpha palette (raw 0..255 values).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_alpha_palette(a0: u32, a1: u32) -> [u32; 8] {
+    let pal: [u32; 8] = [0u32; 8]
+    pal[0] = a0
+    pal[1] = a1
+    if a0 > a1 {
+        pal[2] = (6u32 * a0 + a1) / 7u32
+        pal[3] = (5u32 * a0 + 2u32 * a1) / 7u32
+        pal[4] = (4u32 * a0 + 3u32 * a1) / 7u32
+        pal[5] = (3u32 * a0 + 4u32 * a1) / 7u32
+        pal[6] = (2u32 * a0 + 5u32 * a1) / 7u32
+        pal[7] = (a0 + 6u32 * a1) / 7u32
+    } else {
+        pal[2] = (4u32 * a0 + a1) / 5u32
+        pal[3] = (3u32 * a0 + 2u32 * a1) / 5u32
+        pal[4] = (2u32 * a0 + 3u32 * a1) / 5u32
+        pal[5] = (a0 + 4u32 * a1) / 5u32
+        pal[6] = 0u32
+        pal[7] = 255u32
+    }
+    pal
+}
+
+// ----------------------------------------------------------------------------
+// Core BC1 block decode into 64 contiguous RGBA8 bytes. Caller guarantees
+// `blk8` has 8 readable bytes at `blk_off` and `out_rgba64` has 64 writable
+// bytes at `out_off`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn bc_dec_bc1_block_core(
+    blk8: [u8],
+    blk_off: u64,
+    mut out_rgba64: [u8],
+    out_off: u64,
+) {
+    let c0 = std.bytes.load_u16_le(blk8, blk_off)
+    let c1 = std.bytes.load_u16_le(blk8, blk_off + 2u64)
+    let bits = std.bytes.load_u32_le(blk8, blk_off + 4u64)
+    let pal = bc_dec_color_palette(c0, c1, true)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let idx = ((bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+        std.bytes.store_u32_le_slice(mut out_rgba64, out_off + i * 4u64, pal[idx])
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Core BC3 block decode into 64 contiguous RGBA8 bytes. Caller guarantees
+// `blk16` has 16 readable bytes at `blk_off` and `out_rgba64` has 64 writable
+// bytes at `out_off`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn bc_dec_bc3_block_core(
+    blk16: [u8],
+    blk_off: u64,
+    mut out_rgba64: [u8],
+    out_off: u64,
+) {
+    let a0 = blk16[blk_off].to_u32()
+    let a1 = blk16[blk_off + 1u64].to_u32()
+    let a_bits = std.bytes.load_u64_le(blk16, blk_off + 2u64) & 0xFFFFFFFFFFFFu64
+    let apal = bc_dec_alpha_palette(a0, a1)
+    let c0 = std.bytes.load_u16_le(blk16, blk_off + 8u64)
+    let c1 = std.bytes.load_u16_le(blk16, blk_off + 10u64)
+    let cbits = std.bytes.load_u32_le(blk16, blk_off + 12u64)
+    // BC3 color blocks always use 4-color interpolation (no punchthrough).
+    let cpal = bc_dec_color_palette(c0, c1, false)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let ci = ((cbits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+        let ai = (a_bits >> (i * 3u64)) & 7u64
+        let px = (cpal[ci] & 0x00FFFFFFu32) | (apal[ai] << 24u32)
+        std.bytes.store_u32_le_slice(mut out_rgba64, out_off + i * 4u64, px)
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Decode a single BC1/DXT1 8-byte block into 16 RGBA8 pixels at
+// `out_rgba64[out_off .. out_off + 64)`.
+//
+// Returns 16 on success, or -1 when `blk_off + 8` or `out_off + 64` exceeds
+// the corresponding slice (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc1_block(
+    blk8: [u8],
+    blk_off: u32,
+    mut out_rgba64: [u8],
+    out_off: u32,
+) -> i32 {
+    let bo = blk_off.to_u64()
+    let oo = out_off.to_u64()
+    if bo + 8u64 > blk8.len() || oo + 64u64 > out_rgba64.len() {
+        return -1i32
+    }
+    bc_dec_bc1_block_core(blk8, bo, mut out_rgba64, oo)
+    16i32
+}
+
+// ----------------------------------------------------------------------------
+// Decode a single BC3/DXT5 16-byte block into 16 RGBA8 pixels at
+// `out_rgba64[out_off .. out_off + 64)`.
+//
+// Returns 16 on success, or -1 when `blk_off + 16` or `out_off + 64` exceeds
+// the corresponding slice (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc3_block(
+    blk16: [u8],
+    blk_off: u32,
+    mut out_rgba64: [u8],
+    out_off: u32,
+) -> i32 {
+    let bo = blk_off.to_u64()
+    let oo = out_off.to_u64()
+    if bo + 16u64 > blk16.len() || oo + 64u64 > out_rgba64.len() {
+        return -1i32
+    }
+    bc_dec_bc3_block_core(blk16, bo, mut out_rgba64, oo)
+    16i32
+}
+
+// ----------------------------------------------------------------------------
+// Shared compressed-surface validation.
+//
+// `src_pitch` is the byte stride between block rows (blocks_x * block_bytes at
+// minimum); `dst_pitch` is the byte stride between RGBA8 pixel rows.
+// Returns (blocks_x, blocks_y, src_pitch, dst_pitch), or all zeros when any
+// dimension, pitch, or slice bound is invalid. Callers handle zero-sized
+// surfaces before invoking this helper.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_dec_surface_validate(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    dst_rgba: [u8],
+    dst_pitch: u32,
+    block_bytes: u64,
+) -> (u64, u64, u64, u64) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w * h > 0x7FFFFFFFu64 {
+        return (0u64, 0u64, 0u64, 0u64)
+    }
+    let bw = (w + 3u64) >> 2u64
+    let bh = (h + 3u64) >> 2u64
+    let src_row_bytes = bw * block_bytes
+    if src_row_bytes > 0xFFFFFFFFu64 {
+        return (0u64, 0u64, 0u64, 0u64)
+    }
+    let dst_row_bytes = w * 4u64
+    let sp = src_pitch.to_u64()
+    let dp = dst_pitch.to_u64()
+    if sp < src_row_bytes || dp < dst_row_bytes {
+        return (0u64, 0u64, 0u64, 0u64)
+    }
+    let src_need = (bh - 1u64) * sp + src_row_bytes
+    let dst_need = (h - 1u64) * dp + dst_row_bytes
+    if src.len() < src_need || dst_rgba.len() < dst_need {
+        return (0u64, 0u64, 0u64, 0u64)
+    }
+    (bw, bh, sp, dp)
+}
+
+// ----------------------------------------------------------------------------
+// Copy the clipped rows/columns of one decoded 4x4 RGBA8 block into a pitched
+// destination surface.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn bc_dec_blit_clipped(
+    px: [u8],
+    mut dst_rgba: [u8],
+    dst_off: u64,
+    dst_pitch: u64,
+    rows: u32,
+    cols: u32,
+) {
+    let py: u32 = 0u32
+    while py < rows {
+        let srow = py.to_u64() * 16u64
+        let drow = dst_off + py.to_u64() * dst_pitch
+        if cols == 4u32 {
+            let lo = std.bytes.load_u64_le(px, srow)
+            let hi = std.bytes.load_u64_le(px, srow + 8u64)
+            std.bytes.store_u64_le_slice(mut dst_rgba, drow, lo)
+            std.bytes.store_u64_le_slice(mut dst_rgba, drow + 8u64, hi)
+        } else {
+            let x: u32 = 0u32
+            while x < cols {
+                let p = std.bytes.load_u32_le(px, srow + x.to_u64() * 4u64)
+                std.bytes.store_u32_le_slice(mut dst_rgba, drow + x.to_u64() * 4u64, p)
+                x += 1u32
+            }
+        }
+        py += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Decode a full BC1/DXT1 compressed surface to a pitched RGBA8 surface.
+//
+// Handles dimensions that are not multiples of 4 by clipping edge blocks.
+// `src_pitch` is the compressed block-row stride in bytes; `dst_pitch` is the
+// RGBA8 pixel-row stride in bytes.
+//
+// Returns width * height pixels written, 0 for an empty surface, or -1 on
+// invalid pitch / slice OOB / i32 pixel-count overflow (nothing is written on
+// error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc1_surface(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return 0i32
+    }
+    let (bw, bh, sp, dp) = bc_dec_surface_validate(
+        src,
+        width,
+        height,
+        src_pitch,
+        dst_rgba,
+        dst_pitch,
+        8u64,
+    )
+    if bw == 0u64 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let scratch: [u8; 64] = [0u8; 64]
+    let by: u64 = 0u64
+    while by < bh {
+        let sy0 = by * sp
+        let y0 = by << 2u64
+        let rows = if h - y0 < 4u64 { (h - y0).to_u32() } else { 4u32 }
+        let bx: u64 = 0u64
+        while bx < bw {
+            let s_off = sy0 + bx * 8u64
+            bc_dec_bc1_block_core(src, s_off, mut scratch, 0u64)
+            let x0 = bx << 2u64
+            let cols = if w - x0 < 4u64 { (w - x0).to_u32() } else { 4u32 }
+            let d_off = y0 * dp + x0 * 4u64
+            bc_dec_blit_clipped(scratch, mut dst_rgba, d_off, dp, rows, cols)
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    (w * h).to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Decode a full BC3/DXT5 compressed surface to a pitched RGBA8 surface.
+//
+// Handles dimensions that are not multiples of 4 by clipping edge blocks.
+// `src_pitch` is the compressed block-row stride in bytes; `dst_pitch` is the
+// RGBA8 pixel-row stride in bytes.
+//
+// Returns width * height pixels written, 0 for an empty surface, or -1 on
+// invalid pitch / slice OOB / i32 pixel-count overflow (nothing is written on
+// error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc3_surface(
+    src: [u8],
+    width: u32,
+    height: u32,
+    src_pitch: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return 0i32
+    }
+    let (bw, bh, sp, dp) = bc_dec_surface_validate(
+        src,
+        width,
+        height,
+        src_pitch,
+        dst_rgba,
+        dst_pitch,
+        16u64,
+    )
+    if bw == 0u64 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let scratch: [u8; 64] = [0u8; 64]
+    let by: u64 = 0u64
+    while by < bh {
+        let sy0 = by * sp
+        let y0 = by << 2u64
+        let rows = if h - y0 < 4u64 { (h - y0).to_u32() } else { 4u32 }
+        let bx: u64 = 0u64
+        while bx < bw {
+            let s_off = sy0 + bx * 16u64
+            bc_dec_bc3_block_core(src, s_off, mut scratch, 0u64)
+            let x0 = bx << 2u64
+            let cols = if w - x0 < 4u64 { (w - x0).to_u32() } else { 4u32 }
+            let d_off = y0 * dp + x0 * 4u64
+            bc_dec_blit_clipped(scratch, mut dst_rgba, d_off, dp, rows, cols)
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    (w * h).to_i32()
+}

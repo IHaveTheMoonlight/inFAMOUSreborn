@@ -1,0 +1,989 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// lighting_sh_fast.blood
+//
+// Every test title contains "lighting_sh" so
+//   blood test ps3_rsx_backend -k lighting_sh
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `lsh_t_`.
+// ============================================================================
+
+@overflow(wrap)
+priv fn lsh_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+@overflow(wrap)
+priv fn lsh_t_clear_sh(mut sh: [f32; 27]) {
+    let i: u64 = 0u64
+    while i < 27u64 {
+        sh[i] = 0.0f32
+        i += 1u64
+    }
+}
+
+// Fills 14 unit probe normals: 8 octant diagonals followed by 6 poles.
+@overflow(wrap)
+priv fn lsh_t_fill_probe_normals(mut out: [f32; 42]) {
+    let s = 1.0f32 / std.f32.sqrt(3.0f32)
+    let idx: u64 = 0u64
+    let o: u64 = 0u64
+    while o < 8u64 {
+        let sx = if (o & 1u64) == 0u64 { s } else { -s }
+        let sy = if (o & 2u64) == 0u64 { s } else { -s }
+        let sz = if (o & 4u64) == 0u64 { s } else { -s }
+        out[idx] = sx
+        out[idx + 1u64] = sy
+        out[idx + 2u64] = sz
+        idx += 3u64
+        o += 1u64
+    }
+    let poles: [f32; 18] = [
+        1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+    ]
+    let p: u64 = 0u64
+    while p < 18u64 {
+        out[idx + p] = poles[p]
+        p += 1u64
+    }
+}
+
+// 20 unit normals: the 14 probe normals plus 6 oblique directions.
+@overflow(wrap)
+priv fn lsh_t_fill_oct_normals(mut out: [f32; 60]) {
+    let probe: [f32; 42] = [0.0f32; 42]
+    lsh_t_fill_probe_normals(mut probe)
+    let i: u64 = 0u64
+    while i < 42u64 {
+        out[i] = probe[i]
+        i += 1u64
+    }
+    let extra: [f32; 18] = [
+        0.6f32, 0.8f32, 0.0f32,
+        0.0f32, 0.6f32, -0.8f32,
+        -0.8f32, 0.0f32, 0.6f32,
+        0.48f32, 0.6f32, -0.64f32,
+        0.36f32, -0.48f32, 0.8f32,
+        0.8f32, 0.36f32, -0.48f32,
+    ]
+    let e: u64 = 0u64
+    while e < 18u64 {
+        out[42u64 + e] = extra[e]
+        e += 1u64
+    }
+}
+
+// Raw real SH basis (Ramamoorthi/Hanrahan convention), band-major.
+@overflow(wrap)
+priv fn lsh_t_sh9_basis(nx: f32, ny: f32, nz: f32) -> [f32; 9] {
+    [
+        0.282094792f32,
+        0.488602512f32 * ny,
+        0.488602512f32 * nz,
+        0.488602512f32 * nx,
+        1.092548431f32 * (nx * ny),
+        1.092548431f32 * (ny * nz),
+        0.315391565f32 * (3.0f32 * nz * nz - 1.0f32),
+        1.092548431f32 * (nx * nz),
+        0.546274215f32 * (nx * nx - ny * ny),
+    ]
+}
+
+// Scalar reference irradiance evaluation with explicit convolution factors.
+@overflow(wrap)
+priv fn lsh_t_sh9_ref(
+    sh_rgb27: [f32],
+    nx: f32,
+    ny: f32,
+    nz: f32,
+) -> [f32; 3] {
+    let b = lsh_t_sh9_basis(nx, ny, nz)
+    let a0 = std.f32.PI
+    let a1 = 2.0f32 * std.f32.PI / 3.0f32
+    let a2 = std.f32.PI / 4.0f32
+    let conv: [f32; 9] = [
+        a0, a1, a1, a1, a2, a2, a2, a2, a2,
+    ]
+    let out: [f32; 3] = [0.0f32; 3]
+    let c: u64 = 0u64
+    while c < 3u64 {
+        let acc: f32 = 0.0f32
+        let k: u64 = 0u64
+        while k < 9u64 {
+            acc = acc + sh_rgb27[k * 3u64 + c] * b[k] * conv[k]
+            k += 1u64
+        }
+        out[c] = std.f32.max(acc, 0.0f32)
+        c += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn lsh_t_sh9_fill_directional(
+    mut sh: [f32; 27],
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    ir: f32,
+    ig: f32,
+    ib: f32,
+) {
+    let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let ux = dx / len
+    let uy = dy / len
+    let uz = dz / len
+    let b = lsh_t_sh9_basis(ux, uy, uz)
+    let colors: [f32; 3] = [ir, ig, ib]
+    let k: u64 = 0u64
+    while k < 9u64 {
+        let c: u64 = 0u64
+        while c < 3u64 {
+            sh[k * 3u64 + c] = b[k] * colors[c]
+            c += 1u64
+        }
+        k += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn lsh_t_eval_sh_point(
+    sh: [f32; 27],
+    nx: f32,
+    ny: f32,
+    nz: f32,
+) -> [f32; 3] {
+    let normals: [f32; 3] = [nx, ny, nz]
+    let out: [f32; 3] = [-1.0f32; 3]
+    let rc = native_rsx_sh9_eval_irradiance_batch(sh, normals, 1u32, mut out)
+    assert rc == 1i32
+    out
+}
+
+// Scalar reference for Gram-Schmidt tangent projection (unit normal input).
+@overflow(wrap)
+priv fn lsh_t_orthonormalize_ref(
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) -> [f32; 3] {
+    let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    let ux = nx / nlen
+    let uy = ny / nlen
+    let uz = nz / nlen
+    let d = ux * tx + uy * ty + uz * tz
+    let rx = tx - ux * d
+    let ry = ty - uy * d
+    let rz = tz - uz * d
+    let rlen = std.f32.sqrt(rx * rx + ry * ry + rz * rz)
+    [rx / rlen, ry / rlen, rz / rlen]
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: SH9 diffuse irradiance
+// ----------------------------------------------------------------------------
+
+test "lighting_sh native_rsx_sh9_eval_irradiance_batch constant ambient probe" {
+    let normals: [f32; 42] = [0.0f32; 42]
+    lsh_t_fill_probe_normals(mut normals)
+
+    // Constant radiance C projects onto L00 = C * 2*sqrt(pi), and its diffuse
+    // irradiance is pi * C for every normal direction.
+    let sh: [f32; 27] = [0.0f32; 27]
+    let k = 2.0f32 * std.f32.sqrt(std.f32.PI)
+    let amb_r = 0.25f32
+    let amb_g = 0.5f32
+    let amb_b = 0.75f32
+    sh[0] = amb_r * k
+    sh[1] = amb_g * k
+    sh[2] = amb_b * k
+
+    let out: [f32; 48] = [-99.0f32; 48]
+    let rc = native_rsx_sh9_eval_irradiance_batch(sh, normals, 14u32, mut out)
+    assert rc == 14i32
+
+    let pi = std.f32.PI
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let base = i * 3u64
+        assert lsh_t_approx(out[base], pi * amb_r, 1.0e-4f32)
+        assert lsh_t_approx(out[base + 1u64], pi * amb_g, 1.0e-4f32)
+        assert lsh_t_approx(out[base + 2u64], pi * amb_b, 1.0e-4f32)
+        i += 1u64
+    }
+    // Tail elements beyond count * 3 stay untouched.
+    let tail: u64 = 42u64
+    while tail < 48u64 {
+        assert out[tail] == -99.0f32
+        tail += 1u64
+    }
+}
+
+test "lighting_sh native_rsx_sh9_eval_irradiance_batch basis band probes" {
+    let c1 = 1.023326708f32
+    let cxy = 0.858085531f32
+    let c22 = 0.429042765f32
+    let cz2 = 0.743123868f32
+    let cz0 = 0.247707956f32
+    let s = 0.707106781f32
+
+    let sh: [f32; 27] = [0.0f32; 27]
+
+    // Band 0: L00 constant response.
+    sh[0] = 1.0f32
+    let p0 = lsh_t_eval_sh_point(sh, 0.0f32, 0.0f32, 1.0f32)
+    assert lsh_t_approx(p0[0], 0.886226925f32, 1.0e-5f32)
+    assert lsh_t_approx(p0[1], 0.0f32, 1.0e-6f32)
+    assert lsh_t_approx(p0[2], 0.0f32, 1.0e-6f32)
+    lsh_t_clear_sh(mut sh)
+
+    // Band 1: L1,-1 (y). Per-channel coefficients and negative clamp.
+    sh[3] = 1.0f32
+    sh[4] = 0.5f32
+    sh[5] = 2.0f32
+    let py = lsh_t_eval_sh_point(sh, 0.0f32, 1.0f32, 0.0f32)
+    assert lsh_t_approx(py[0], c1, 1.0e-5f32)
+    assert lsh_t_approx(py[1], 0.5f32 * c1, 1.0e-5f32)
+    assert lsh_t_approx(py[2], 2.0f32 * c1, 1.0e-5f32)
+    let pny = lsh_t_eval_sh_point(sh, 0.0f32, -1.0f32, 0.0f32)
+    assert pny[0] == 0.0f32 && pny[1] == 0.0f32 && pny[2] == 0.0f32
+    let px_only = lsh_t_eval_sh_point(sh, 1.0f32, 0.0f32, 0.0f32)
+    assert px_only[0] == 0.0f32
+    lsh_t_clear_sh(mut sh)
+
+    // Band 2: L10 (z).
+    sh[6] = 1.0f32
+    let pz = lsh_t_eval_sh_point(sh, 0.0f32, 0.0f32, 1.0f32)
+    assert lsh_t_approx(pz[0], c1, 1.0e-5f32)
+    lsh_t_clear_sh(mut sh)
+
+    // Band 3: L11 (x).
+    sh[9] = 1.0f32
+    let px = lsh_t_eval_sh_point(sh, 1.0f32, 0.0f32, 0.0f32)
+    assert lsh_t_approx(px[0], c1, 1.0e-5f32)
+    lsh_t_clear_sh(mut sh)
+
+    // Band 4: L2,-2 (xy).
+    sh[12] = 1.0f32
+    let pxy = lsh_t_eval_sh_point(sh, s, s, 0.0f32)
+    assert lsh_t_approx(pxy[0], 0.5f32 * cxy, 1.0e-5f32)
+    let pnxy = lsh_t_eval_sh_point(sh, -s, s, 0.0f32)
+    assert pnxy[0] == 0.0f32
+    let pz4 = lsh_t_eval_sh_point(sh, 0.0f32, 0.0f32, 1.0f32)
+    assert pz4[0] == 0.0f32
+    lsh_t_clear_sh(mut sh)
+
+    // Band 5: L2,-1 (yz).
+    sh[15] = 1.0f32
+    let pyz = lsh_t_eval_sh_point(sh, 0.0f32, s, s)
+    assert lsh_t_approx(pyz[0], 0.5f32 * cxy, 1.0e-5f32)
+    let pnyz = lsh_t_eval_sh_point(sh, 0.0f32, -s, s)
+    assert pnyz[0] == 0.0f32
+    lsh_t_clear_sh(mut sh)
+
+    // Band 6: L20 (3z^2 - 1).
+    sh[18] = 1.0f32
+    let pz6 = lsh_t_eval_sh_point(sh, 0.0f32, 0.0f32, 1.0f32)
+    assert lsh_t_approx(pz6[0], cz2 - cz0, 1.0e-5f32)
+    let pz6n = lsh_t_eval_sh_point(sh, 0.0f32, 0.0f32, -1.0f32)
+    assert lsh_t_approx(pz6n[0], cz2 - cz0, 1.0e-5f32)
+    let px6 = lsh_t_eval_sh_point(sh, 1.0f32, 0.0f32, 0.0f32)
+    assert px6[0] == 0.0f32
+    lsh_t_clear_sh(mut sh)
+
+    // Band 7: L21 (xz).
+    sh[21] = 1.0f32
+    let pxz = lsh_t_eval_sh_point(sh, s, 0.0f32, s)
+    assert lsh_t_approx(pxz[0], 0.5f32 * cxy, 1.0e-5f32)
+    let pnxz = lsh_t_eval_sh_point(sh, -s, 0.0f32, s)
+    assert pnxz[0] == 0.0f32
+    lsh_t_clear_sh(mut sh)
+
+    // Band 8: L22 (x^2 - y^2).
+    sh[24] = 1.0f32
+    let px8 = lsh_t_eval_sh_point(sh, 1.0f32, 0.0f32, 0.0f32)
+    assert lsh_t_approx(px8[0], c22, 1.0e-5f32)
+    let py8 = lsh_t_eval_sh_point(sh, 0.0f32, 1.0f32, 0.0f32)
+    assert py8[0] == 0.0f32
+    let pdiag8 = lsh_t_eval_sh_point(sh, s, s, 0.0f32)
+    assert pdiag8[0] == 0.0f32
+}
+
+test "lighting_sh native_rsx_sh9_eval_irradiance_batch matches scalar reference" {
+    let normals: [f32; 42] = [0.0f32; 42]
+    lsh_t_fill_probe_normals(mut normals)
+
+    let sh: [f32; 27] = [0.0f32; 27]
+    lsh_t_sh9_fill_directional(
+        mut sh,
+        0.3f32,
+        -0.5f32,
+        0.8f32,
+        1.5f32,
+        0.75f32,
+        0.25f32,
+    )
+    let amb = 2.0f32 * std.f32.sqrt(std.f32.PI)
+    sh[0] += 0.2f32 * amb
+    sh[1] += 0.4f32 * amb
+    sh[2] += 0.6f32 * amb
+
+    let counts: [u32; 9] = [
+        1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 8u32, 9u32, 14u32,
+    ]
+    let ci: u64 = 0u64
+    while ci < 9u64 {
+        let count = counts[ci]
+        let out: [f32; 48] = [-77.0f32; 48]
+        let rc = native_rsx_sh9_eval_irradiance_batch(sh, normals, count, mut out)
+        assert rc == count.to_i32()
+        let k: u64 = 0u64
+        while k < count.to_u64() {
+            let base = k * 3u64
+            let ref = lsh_t_sh9_ref(
+                sh,
+                normals[base],
+                normals[base + 1u64],
+                normals[base + 2u64],
+            )
+            assert lsh_t_approx(out[base], ref[0], 1.0e-4f32)
+            assert lsh_t_approx(out[base + 1u64], ref[1], 1.0e-4f32)
+            assert lsh_t_approx(out[base + 2u64], ref[2], 1.0e-4f32)
+            k += 1u64
+        }
+        while k < 16u64 {
+            let base = k * 3u64
+            assert out[base] == -77.0f32
+            assert out[base + 1u64] == -77.0f32
+            assert out[base + 2u64] == -77.0f32
+            k += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+test "lighting_sh native_rsx_sh9_eval_irradiance_batch clamps negatives and validates bounds" {
+    let s = 1.0f32 / std.f32.sqrt(3.0f32)
+    let normals: [f32; 12] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        s, s, s,
+    ]
+
+    // Entirely negative irradiance clamps to zero.
+    let sh_neg: [f32; 27] = [0.0f32; 27]
+    sh_neg[0] = -5.0f32
+    sh_neg[3] = -2.0f32
+    sh_neg[6] = -1.0f32
+    let out: [f32; 12] = [9.0f32; 12]
+    assert native_rsx_sh9_eval_irradiance_batch(sh_neg, normals, 4u32, mut out) == 4i32
+    let i: u64 = 0u64
+    while i < 12u64 {
+        assert out[i] == 0.0f32
+        i += 1u64
+    }
+
+    // Mixed sign: positive on +Y, clamped to zero on -Y.
+    let sh_mix: [f32; 27] = [0.0f32; 27]
+    sh_mix[3] = 1.0f32
+    let mix_normals: [f32; 6] = [
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32,
+    ]
+    let mix_out: [f32; 6] = [-3.0f32; 6]
+    assert native_rsx_sh9_eval_irradiance_batch(sh_mix, mix_normals, 2u32, mut mix_out) == 2i32
+    assert lsh_t_approx(mix_out[0], 1.023326708f32, 1.0e-5f32)
+    assert mix_out[3] == 0.0f32
+
+    // Zero count is a no-op.
+    let out_zero: [f32; 6] = [3.5f32; 6]
+    assert native_rsx_sh9_eval_irradiance_batch(sh_neg, normals, 0u32, mut out_zero) == 0i32
+    let z: u64 = 0u64
+    while z < 6u64 {
+        assert out_zero[z] == 3.5f32
+        z += 1u64
+    }
+
+    // Out-of-bounds inputs fail without writing.
+    let sh_short: [f32; 26] = [0.0f32; 26]
+    let out_bad: [f32; 12] = [4.25f32; 12]
+    assert native_rsx_sh9_eval_irradiance_batch(sh_short, normals, 4u32, mut out_bad) == -1i32
+    let normals_short: [f32; 9] = [0.0f32; 9]
+    assert native_rsx_sh9_eval_irradiance_batch(sh_neg, normals_short, 4u32, mut out_bad) == -1i32
+    let out_short: [f32; 9] = [4.25f32; 9]
+    assert native_rsx_sh9_eval_irradiance_batch(sh_neg, normals, 4u32, mut out_short) == -1i32
+    assert native_rsx_sh9_eval_irradiance_batch(sh_neg, normals, 0x80000000u32, mut out_bad) == -1i32
+    let bad: u64 = 0u64
+    while bad < 12u64 {
+        assert out_bad[bad] == 4.25f32
+        bad += 1u64
+    }
+    let bad_short: u64 = 0u64
+    while bad_short < 9u64 {
+        assert out_short[bad_short] == 4.25f32
+        bad_short += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2 & 3: octahedral normal encode/decode
+// ----------------------------------------------------------------------------
+
+test "lighting_sh native_rsx_oct_encode_normals_sn16 known directions" {
+    let normals: [f32; 24] = [
+        0.0f32, 0.0f32, 1.0f32,    // +Z
+        1.0f32, 0.0f32, 0.0f32,    // +X
+        -1.0f32, 0.0f32, 0.0f32,   // -X
+        0.0f32, 1.0f32, 0.0f32,    // +Y
+        0.0f32, -1.0f32, 0.0f32,   // -Y
+        0.0f32, 0.0f32, -1.0f32,   // -Z
+        0.0f32, 0.0f32, 5.0f32,    // non-unit +Z
+        0.0f32, 0.0f32, 0.0f32,    // zero vector -> +Z
+    ]
+    let enc: [i16; 20] = [-12345i16; 20]
+    let rc = native_rsx_oct_encode_normals_sn16(normals, 8u32, mut enc)
+    assert rc == 8i32
+
+    assert enc[0] == 0i16 && enc[1] == 0i16
+    assert enc[2] == 32767i16 && enc[3] == 0i16
+    assert enc[4] == -32767i16 && enc[5] == 0i16
+    assert enc[6] == 0i16 && enc[7] == 32767i16
+    assert enc[8] == 0i16 && enc[9] == -32767i16
+    assert enc[10] == 32767i16 && enc[11] == 32767i16
+    assert enc[12] == 0i16 && enc[13] == 0i16
+    assert enc[14] == 0i16 && enc[15] == 0i16
+
+    // Sentinel elements beyond count * 2 stay untouched.
+    let i: u64 = 16u64
+    while i < 20u64 {
+        assert enc[i] == -12345i16
+        i += 1u64
+    }
+}
+
+test "lighting_sh native_rsx_oct_encode_normals_sn16 round-trip across octants and poles" {
+    let normals: [f32; 60] = [0.0f32; 60]
+    lsh_t_fill_oct_normals(mut normals)
+
+    let enc: [i16; 44] = [-12345i16; 44]
+    let rc = native_rsx_oct_encode_normals_sn16(normals, 20u32, mut enc)
+    assert rc == 20i32
+
+    let e: u64 = 0u64
+    while e < 40u64 {
+        assert enc[e] >= -32767i16
+        assert enc[e] <= 32767i16
+        e += 1u64
+    }
+    let esent: u64 = 40u64
+    while esent < 44u64 {
+        assert enc[esent] == -12345i16
+        esent += 1u64
+    }
+
+    let dec: [f32; 64] = [-9.0f32; 64]
+    let rd = native_rsx_oct_decode_normals_sn16(enc, 20u32, mut dec)
+    assert rd == 20i32
+
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let base = i * 3u64
+        let dx = dec[base] - normals[base]
+        let dy = dec[base + 1u64] - normals[base + 1u64]
+        let dz = dec[base + 2u64] - normals[base + 2u64]
+        let err = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        assert err < 1.0e-3f32
+        // Poles (indices 8..13) decode essentially exactly.
+        if i >= 8u64 && i < 14u64 {
+            assert err < 1.0e-4f32
+        }
+        let x = dec[base]
+        let y = dec[base + 1u64]
+        let z = dec[base + 2u64]
+        let len = std.f32.sqrt(x * x + y * y + z * z)
+        assert lsh_t_approx(len, 1.0f32, 1.0e-5f32)
+        i += 1u64
+    }
+    let dsent: u64 = 60u64
+    while dsent < 64u64 {
+        assert dec[dsent] == -9.0f32
+        dsent += 1u64
+    }
+
+    // Non-multiple-of-4 counts exercise every SIMD/tail split.
+    let counts: [u32; 6] = [1u32, 2u32, 3u32, 4u32, 5u32, 14u32]
+    let ci: u64 = 0u64
+    while ci < 6u64 {
+        let count = counts[ci]
+        let enc2: [i16; 40] = [-12345i16; 40]
+        assert native_rsx_oct_encode_normals_sn16(normals, count, mut enc2) == count.to_i32()
+        let k: u64 = count.to_u64() * 2u64
+        while k < 40u64 {
+            assert enc2[k] == -12345i16
+            k += 1u64
+        }
+        let dec2: [f32; 60] = [-9.0f32; 60]
+        assert native_rsx_oct_decode_normals_sn16(enc2, count, mut dec2) == count.to_i32()
+        let v: u64 = 0u64
+        while v < count.to_u64() {
+            let base = v * 3u64
+            let dx = dec2[base] - normals[base]
+            let dy = dec2[base + 1u64] - normals[base + 1u64]
+            let dz = dec2[base + 2u64] - normals[base + 2u64]
+            assert std.f32.sqrt(dx * dx + dy * dy + dz * dz) < 1.0e-3f32
+            v += 1u64
+        }
+        let dk: u64 = count.to_u64() * 3u64
+        while dk < 60u64 {
+            assert dec2[dk] == -9.0f32
+            dk += 1u64
+        }
+        ci += 1u64
+    }
+}
+
+test "lighting_sh native_rsx_oct_decode_normals_sn16 handles SNORM extremes and known encodings" {
+    let enc: [i16; 16] = [
+        0i16, 0i16,
+        32767i16, 0i16,
+        -32767i16, 0i16,
+        0i16, 32767i16,
+        0i16, -32767i16,
+        32767i16, 32767i16,
+        -32768i16, -32768i16,
+        -32768i16, 32767i16,
+    ]
+    let out: [f32; 24] = [0.0f32; 24]
+    assert native_rsx_oct_decode_normals_sn16(enc, 8u32, mut out) == 8i32
+
+    // (0, 0) -> +Z.
+    assert lsh_t_approx(out[0], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(out[1], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(out[2], 1.0f32, 1.0e-5f32)
+    // (32767, 0) -> +X.
+    assert lsh_t_approx(out[3], 1.0f32, 1.0e-5f32)
+    assert lsh_t_approx(out[4], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(out[5], 0.0f32, 1.0e-5f32)
+    // (-32767, 0) -> -X.
+    assert lsh_t_approx(out[6], -1.0f32, 1.0e-5f32)
+    assert lsh_t_approx(out[8], 0.0f32, 1.0e-5f32)
+    // (0, 32767) -> +Y.
+    assert lsh_t_approx(out[10], 1.0f32, 1.0e-5f32)
+    // (0, -32767) -> -Y.
+    assert lsh_t_approx(out[13], -1.0f32, 1.0e-5f32)
+    // (32767, 32767) -> -Z.
+    assert lsh_t_approx(out[15], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(out[16], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(out[17], -1.0f32, 1.0e-5f32)
+
+    // Every decoded direction is finite and unit length, including -32768.
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let base = i * 3u64
+        let x = out[base]
+        let y = out[base + 1u64]
+        let z = out[base + 2u64]
+        assert !std.f32.is_nan(x)
+        assert !std.f32.is_nan(y)
+        assert !std.f32.is_nan(z)
+        assert std.f32.is_finite(x)
+        assert std.f32.is_finite(y)
+        assert std.f32.is_finite(z)
+        assert lsh_t_approx(std.f32.sqrt(x * x + y * y + z * z), 1.0f32, 1.0e-5f32)
+        i += 1u64
+    }
+
+    // Bounds and zero count.
+    let in_short: [i16; 4] = [0i16; 4]
+    let out_bad: [f32; 24] = [5.5f32; 24]
+    assert native_rsx_oct_decode_normals_sn16(in_short, 3u32, mut out_bad) == -1i32
+    let out_short: [f32; 6] = [5.5f32; 6]
+    assert native_rsx_oct_decode_normals_sn16(enc, 3u32, mut out_short) == -1i32
+    assert native_rsx_oct_decode_normals_sn16(enc, 0x80000000u32, mut out_bad) == -1i32
+    assert native_rsx_oct_decode_normals_sn16(enc, 0u32, mut out_bad) == 0i32
+
+    let b: u64 = 0u64
+    while b < 24u64 {
+        assert out_bad[b] == 5.5f32
+        b += 1u64
+    }
+    let bs: u64 = 0u64
+    while bs < 6u64 {
+        assert out_short[bs] == 5.5f32
+        bs += 1u64
+    }
+}
+
+test "lighting_sh native_rsx_oct_encode_normals_sn16 validates bounds" {
+    let normals: [f32; 12] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+    ]
+    let out_short: [i16; 6] = [-777i16; 6]
+    assert native_rsx_oct_encode_normals_sn16(normals, 4u32, mut out_short) == -1i32
+    let normals_short: [f32; 9] = [0.0f32; 9]
+    let out: [i16; 8] = [-777i16; 8]
+    assert native_rsx_oct_encode_normals_sn16(normals_short, 4u32, mut out) == -1i32
+    assert native_rsx_oct_encode_normals_sn16(normals, 0x80000000u32, mut out) == -1i32
+
+    let out_zero: [i16; 8] = [-777i16; 8]
+    assert native_rsx_oct_encode_normals_sn16(normals, 0u32, mut out_zero) == 0i32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert out_short[i] == -777i16
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 8u64 {
+        assert out[j] == -777i16
+        assert out_zero[j] == -777i16
+        j += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: Gram-Schmidt tangent orthonormalization
+// ----------------------------------------------------------------------------
+
+test "lighting_sh native_rsx_orthonormalize_tangents_batch orthogonality and handedness" {
+    let s = 1.0f32 / std.f32.sqrt(3.0f32)
+    let normals: [f32; 27] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        s, s, s,
+        -s, s, s,
+        s, -s, s,
+        s, s, -s,
+        0.6f32, 0.8f32, 0.0f32,
+        -0.48f32, 0.6f32, 0.64f32,
+    ]
+    let tangents: [f32; 36] = [
+        1.0f32, 0.0f32, 0.5f32, 1.0f32,
+        0.25f32, 1.0f32, 0.5f32, -1.0f32,
+        0.5f32, 0.75f32, 1.0f32, 0.5f32,
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        -1.0f32, 2.0f32, 0.5f32, -1.0f32,
+        0.3f32, 0.4f32, 1.2f32, 2.0f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        0.6f32, 0.8f32, 0.9f32, -0.5f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let orig_w: [f32; 9] = [
+        1.0f32, -1.0f32, 0.5f32, 1.0f32, -1.0f32, 2.0f32,
+        0.0f32, -0.5f32, 1.0f32,
+    ]
+    // Degenerate tangents: vertex 6 is parallel to its normal, vertex 8 is zero.
+    let non_degenerate: [bool; 9] = [
+        true, true, true, true, true, true, false, true, false,
+    ]
+
+    assert native_rsx_orthonormalize_tangents_batch(normals, mut tangents, 9u32) == 9i32
+
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let nbase = i * 3u64
+        let tbase = i * 4u64
+        let nx = normals[nbase]
+        let ny = normals[nbase + 1u64]
+        let nz = normals[nbase + 2u64]
+        let tx = tangents[tbase]
+        let ty = tangents[tbase + 1u64]
+        let tz = tangents[tbase + 2u64]
+        let w = tangents[tbase + 3u64]
+
+        assert !std.f32.is_nan(tx)
+        assert !std.f32.is_nan(ty)
+        assert !std.f32.is_nan(tz)
+        // Unit length.
+        let len = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+        assert lsh_t_approx(len, 1.0f32, 1.0e-5f32)
+        // Orthogonal to the surface normal.
+        let dot = nx * tx + ny * ty + nz * tz
+        assert std.f32.abs(dot) < 1.0e-5f32
+        // Handedness preserved bit-for-bit.
+        assert std.f32.to_bits(w) == std.f32.to_bits(orig_w[i])
+
+        if non_degenerate[i] {
+            let ref = lsh_t_orthonormalize_ref(
+                nx,
+                ny,
+                nz,
+                lsh_t_orig_tangent_x(i),
+                lsh_t_orig_tangent_y(i),
+                lsh_t_orig_tangent_z(i),
+            )
+            let align = tx * ref[0] + ty * ref[1] + tz * ref[2]
+            assert align > 0.9999f32
+        }
+        i += 1u64
+    }
+}
+
+// Original tangent xyz triples for the reference direction comparison above.
+@overflow(wrap)
+priv fn lsh_t_orig_tangent_x(i: u64) -> f32 {
+    let xs: [f32; 9] = [
+        1.0f32, 0.25f32, 0.5f32, 1.0f32, -1.0f32, 0.3f32, 1.0f32, 0.6f32, 0.0f32,
+    ]
+    xs[i]
+}
+
+@overflow(wrap)
+priv fn lsh_t_orig_tangent_y(i: u64) -> f32 {
+    let ys: [f32; 9] = [
+        0.0f32, 1.0f32, 0.75f32, 0.0f32, 2.0f32, 0.4f32, 1.0f32, 0.8f32, 0.0f32,
+    ]
+    ys[i]
+}
+
+@overflow(wrap)
+priv fn lsh_t_orig_tangent_z(i: u64) -> f32 {
+    let zs: [f32; 9] = [
+        0.5f32, 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.2f32, 1.0f32, 0.9f32, 0.0f32,
+    ]
+    zs[i]
+}
+
+test "lighting_sh native_rsx_orthonormalize_tangents_batch degenerate and non-unit cases" {
+    // Parallel tangent falls back to a deterministic unit orthogonal vector.
+    let n_par: [f32; 3] = [0.0f32, 0.0f32, 1.0f32]
+    let t_par: [f32; 4] = [0.0f32, 0.0f32, 5.0f32, -1.0f32]
+    assert native_rsx_orthonormalize_tangents_batch(n_par, mut t_par, 1u32) == 1i32
+    assert lsh_t_approx(t_par[0], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(t_par[1], 1.0f32, 1.0e-5f32)
+    assert lsh_t_approx(t_par[2], 0.0f32, 1.0e-5f32)
+    assert t_par[3] == -1.0f32
+
+    // Zero normal defaults to +Z; tangent projects onto the XY plane.
+    let n_zero: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let t_zero_n: [f32; 4] = [0.0f32, 1.0f32, 0.5f32, 1.0f32]
+    assert native_rsx_orthonormalize_tangents_batch(n_zero, mut t_zero_n, 1u32) == 1i32
+    assert lsh_t_approx(t_zero_n[0], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(t_zero_n[1], 1.0f32, 1.0e-5f32)
+    assert lsh_t_approx(t_zero_n[2], 0.0f32, 1.0e-5f32)
+    assert t_zero_n[3] == 1.0f32
+
+    // Non-unit normal is normalized before projection.
+    let n_big: [f32; 3] = [0.0f32, 0.0f32, 5.0f32]
+    let t_big: [f32; 4] = [2.0f32, 0.0f32, 7.0f32, -1.0f32]
+    assert native_rsx_orthonormalize_tangents_batch(n_big, mut t_big, 1u32) == 1i32
+    assert lsh_t_approx(t_big[0], 1.0f32, 1.0e-5f32)
+    assert lsh_t_approx(t_big[1], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(t_big[2], 0.0f32, 1.0e-5f32)
+    assert t_big[3] == -1.0f32
+
+    // SIMD batch with degenerate lanes mixed among valid lanes.
+    let n_mix: [f32; 12] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+    ]
+    let t_mix: [f32; 16] = [
+        0.0f32, 0.0f32, 2.0f32, 1.0f32,     // parallel
+        0.0f32, 0.0f32, 0.0f32, -1.0f32,    // zero
+        0.5f32, 1.0f32, 0.25f32, 0.5f32,    // valid
+        0.0f32, 0.0f32, -3.0f32, 1.0f32,    // parallel
+    ]
+    assert native_rsx_orthonormalize_tangents_batch(n_mix, mut t_mix, 4u32) == 4i32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let nbase = i * 3u64
+        let tbase = i * 4u64
+        let nx = n_mix[nbase]
+        let ny = n_mix[nbase + 1u64]
+        let nz = n_mix[nbase + 2u64]
+        let tx = t_mix[tbase]
+        let ty = t_mix[tbase + 1u64]
+        let tz = t_mix[tbase + 2u64]
+        let len = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+        assert lsh_t_approx(len, 1.0f32, 1.0e-5f32)
+        assert std.f32.abs(nx * tx + ny * ty + nz * tz) < 1.0e-5f32
+        i += 1u64
+    }
+    assert t_mix[3] == 1.0f32
+    assert t_mix[7] == -1.0f32
+    assert t_mix[11] == 0.5f32
+    assert t_mix[15] == 1.0f32
+}
+
+test "lighting_sh native_rsx_orthonormalize_tangents_batch validates bounds and tails" {
+    let normals: [f32; 15] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+    ]
+    // Count 5 uses 20 tangent floats; trailing 8 stay untouched.
+    let tangents: [f32; 28] = [3.25f32; 28]
+    tangents[0] = 1.0f32
+    tangents[1] = 0.0f32
+    tangents[2] = 0.5f32
+    tangents[3] = 1.0f32
+    tangents[4] = 0.25f32
+    tangents[5] = 1.0f32
+    tangents[6] = 0.5f32
+    tangents[7] = -1.0f32
+    tangents[8] = 0.5f32
+    tangents[9] = 0.75f32
+    tangents[10] = 1.0f32
+    tangents[11] = 0.5f32
+    tangents[12] = 1.0f32
+    tangents[13] = 0.0f32
+    tangents[14] = 0.0f32
+    tangents[15] = 1.0f32
+    tangents[16] = 0.0f32
+    tangents[17] = 0.0f32
+    tangents[18] = 2.0f32
+    tangents[19] = -1.0f32
+    assert native_rsx_orthonormalize_tangents_batch(normals, mut tangents, 5u32) == 5i32
+    let i: u64 = 20u64
+    while i < 28u64 {
+        assert tangents[i] == 3.25f32
+        i += 1u64
+    }
+
+    // Zero count is a no-op.
+    let t_zero: [f32; 4] = [7.5f32; 4]
+    assert native_rsx_orthonormalize_tangents_batch(normals, mut t_zero, 0u32) == 0i32
+    assert t_zero[0] == 7.5f32 && t_zero[3] == 7.5f32
+
+    // Out-of-bounds normals/tangents fail without writing.
+    let n_short: [f32; 8] = [0.0f32; 8]
+    let t_bad: [f32; 12] = [6.25f32; 12]
+    assert native_rsx_orthonormalize_tangents_batch(n_short, mut t_bad, 3u32) == -1i32
+    let t_short: [f32; 11] = [6.25f32; 11]
+    assert native_rsx_orthonormalize_tangents_batch(normals, mut t_short, 3u32) == -1i32
+    assert native_rsx_orthonormalize_tangents_batch(normals, mut t_bad, 0x80000000u32) == -1i32
+    let b: u64 = 0u64
+    while b < 12u64 {
+        assert t_bad[b] == 6.25f32
+        b += 1u64
+    }
+    let bs: u64 = 0u64
+    while bs < 11u64 {
+        assert t_short[bs] == 6.25f32
+        bs += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn lsh_t_zero_alloc_sh(
+    sh_rgb27: [f32],
+    normals_xyz: [f32],
+    count: u32,
+    mut out_rgb: [f32],
+) -> i32 {
+    native_rsx_sh9_eval_irradiance_batch(sh_rgb27, normals_xyz, count, mut out_rgb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lsh_t_zero_alloc_oct_encode(
+    normals_xyz: [f32],
+    count: u32,
+    mut out_xy_i16: [i16],
+) -> i32 {
+    native_rsx_oct_encode_normals_sn16(normals_xyz, count, mut out_xy_i16)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lsh_t_zero_alloc_oct_decode(
+    in_xy_i16: [i16],
+    count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    native_rsx_oct_decode_normals_sn16(in_xy_i16, count, mut out_xyz)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lsh_t_zero_alloc_orthonormalize(
+    normals_xyz: [f32],
+    mut tangents_xyzw: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_orthonormalize_tangents_batch(normals_xyz, mut tangents_xyzw, count)
+}
+
+test "lighting_sh_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // SH9 irradiance (5 normals -> SIMD group + scalar tail).
+    let sh: [f32; 27] = [0.0f32; 27]
+    let k = 2.0f32 * std.f32.sqrt(std.f32.PI)
+    sh[0] = 0.25f32 * k
+    sh[1] = 0.5f32 * k
+    sh[2] = 0.75f32 * k
+    let sh_normals: [f32; 15] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+    ]
+    let sh_out: [f32; 15] = [-1.0f32; 15]
+    assert lsh_t_zero_alloc_sh(sh, sh_normals, 5u32, mut sh_out) == 5i32
+    assert lsh_t_approx(sh_out[0], std.f32.PI * 0.25f32, 1.0e-4f32)
+    assert lsh_t_approx(sh_out[14], std.f32.PI * 0.75f32, 1.0e-4f32)
+
+    // Octahedral encode -> decode round-trip (5 normals -> tail included).
+    let oct_normals: [f32; 15] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+        0.6f32, 0.8f32, 0.0f32,
+    ]
+    let enc: [i16; 10] = [0i16; 10]
+    assert lsh_t_zero_alloc_oct_encode(oct_normals, 5u32, mut enc) == 5i32
+    assert enc[0] == 0i16 && enc[1] == 0i16
+    let dec: [f32; 15] = [-1.0f32; 15]
+    assert lsh_t_zero_alloc_oct_decode(enc, 5u32, mut dec) == 5i32
+    assert lsh_t_approx(dec[12], 0.6f32, 1.0e-3f32)
+    assert lsh_t_approx(dec[13], 0.8f32, 1.0e-3f32)
+    assert lsh_t_approx(dec[14], 0.0f32, 1.0e-3f32)
+
+    // Gram-Schmidt tangents (5 vertices -> tail included).
+    let tan_normals: [f32; 15] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+    ]
+    let tan: [f32; 20] = [
+        1.0f32, 0.0f32, 0.5f32, 1.0f32,
+        0.0f32, 1.0f32, 0.25f32, -1.0f32,
+        0.5f32, 0.5f32, 1.0f32, 0.5f32,
+        1.0f32, 0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 2.0f32, 0.0f32, -1.0f32,
+    ]
+    assert lsh_t_zero_alloc_orthonormalize(tan_normals, mut tan, 5u32) == 5i32
+    assert lsh_t_approx(tan[0], 1.0f32, 1.0e-5f32)
+    assert lsh_t_approx(tan[2], 0.0f32, 1.0e-5f32)
+    assert lsh_t_approx(tan[17], 1.0f32, 1.0e-5f32)
+    assert tan[3] == 1.0f32 && tan[7] == -1.0f32 && tan[19] == -1.0f32
+}

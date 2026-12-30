@@ -1,0 +1,797 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX lighting & normal-compression kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation kernels built exclusively from portable
+// `std.simd.f32x4` operations and scalar f32 helpers. No x86/AVX, vendor
+// intrinsics, or GPU-specific code is used: the same code runs well on every
+// CPU and GPU backend Blood targets.
+//
+//   - 9-band (L2) Spherical Harmonics diffuse irradiance evaluation using the
+//     Ramamoorthi/Hanrahan convolution constants
+//   - Octahedral normal encoding/decoding (3x f32 <-> 2x i16 SNORM16)
+//   - Gram-Schmidt tangent-frame orthonormalization (handedness `w` kept)
+//
+// Every public kernel validates all slice bounds before writing and returns
+// -1i32 on out-of-bounds input (0 for an empty batch).
+// ============================================================================
+
+// Folded Ramamoorthi/Hanrahan diffuse-irradiance constants:
+//
+//   E(n) = c0 * L00
+//        + c1 * (L1,-1 * y + L10 * z + L11 * x)
+//        + cxy * (L2,-2 * xy + L2,-1 * yz + L21 * xz)
+//        + (cz2 * z^2 - cz0) * L20
+//        + c22 * (x^2 - y^2) * L22
+//
+// `sh_rgb27` holds raw SH projections of incident radiance (not pre-convolved)
+// in band-major RGB triplets: sh[3 * band + channel] with bands ordered
+// L00, L1,-1, L10, L11, L2,-2, L2,-1, L20, L21, L22.
+// The basis uses Y00 = 0.28209479, Y1 = 0.48860251, Y2 diag = 1.09254843,
+// Y20 = 0.31539157, Y22 = 0.54627422, convolved with A0 = pi,
+// A1 = 2*pi/3, A2 = pi/4.
+priv const LSH_SH9_C0: f32 = 0.886226925f32
+priv const LSH_SH9_C1: f32 = 1.023326708f32
+priv const LSH_SH9_C2XY: f32 = 0.858085531f32
+priv const LSH_SH9_C2Z2: f32 = 0.743123868f32
+priv const LSH_SH9_C2Z0: f32 = 0.247707956f32
+priv const LSH_SH9_C22: f32 = 0.429042765f32
+
+// SNORM16 full-scale magnitude and the residual-length threshold below which
+// the Gram-Schmidt projection is considered degenerate (tangent ~ parallel).
+priv const LSH_SNORM16_MAX: f32 = 32767.0f32
+priv const LSH_TANGENT_EPS: f32 = 1e-12f32
+
+// ----------------------------------------------------------------------------
+// SH9 scalar tail evaluation (one normal -> clamped RGB irradiance).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn lsh_sh9_eval_one(
+    sh_rgb27: [f32],
+    nx: f32,
+    ny: f32,
+    nz: f32,
+) -> (f32, f32, f32) {
+    let xx = nx * nx
+    let yy = ny * ny
+    let zz = nz * nz
+    let b0 = LSH_SH9_C0
+    let b1 = LSH_SH9_C1 * ny
+    let b2 = LSH_SH9_C1 * nz
+    let b3 = LSH_SH9_C1 * nx
+    let b4 = LSH_SH9_C2XY * (nx * ny)
+    let b5 = LSH_SH9_C2XY * (ny * nz)
+    let b6 = LSH_SH9_C2Z2 * zz - LSH_SH9_C2Z0
+    let b7 = LSH_SH9_C2XY * (nx * nz)
+    let b8 = LSH_SH9_C22 * (xx - yy)
+
+    let r = sh_rgb27[0] * b0 + sh_rgb27[3] * b1 + sh_rgb27[6] * b2 +
+        sh_rgb27[9] * b3 + sh_rgb27[12] * b4 + sh_rgb27[15] * b5 +
+        sh_rgb27[18] * b6 + sh_rgb27[21] * b7 + sh_rgb27[24] * b8
+    let g = sh_rgb27[1] * b0 + sh_rgb27[4] * b1 + sh_rgb27[7] * b2 +
+        sh_rgb27[10] * b3 + sh_rgb27[13] * b4 + sh_rgb27[16] * b5 +
+        sh_rgb27[19] * b6 + sh_rgb27[22] * b7 + sh_rgb27[25] * b8
+    let b = sh_rgb27[2] * b0 + sh_rgb27[5] * b1 + sh_rgb27[8] * b2 +
+        sh_rgb27[11] * b3 + sh_rgb27[14] * b4 + sh_rgb27[17] * b5 +
+        sh_rgb27[20] * b6 + sh_rgb27[23] * b7 + sh_rgb27[26] * b8
+
+    (
+        std.f32.max(r, 0.0f32),
+        std.f32.max(g, 0.0f32),
+        std.f32.max(b, 0.0f32),
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 9-band (L2) Spherical Harmonics diffuse irradiance batch evaluator.
+//
+// Evaluates the Ramamoorthi/Hanrahan diffuse irradiance response for `count`
+// unit surface normals stored as packed xyz triples in `normals_xyz`, writing
+// clamped RGB radiance triples to `out_rgb`. Negative radiance is clamped to
+// 0.0 per channel. Four normals are processed per `std.simd.f32x4` step.
+//
+// Returns `count` on success, 0 for an empty batch, or -1i32 when any slice
+// bound is exceeded (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_sh9_eval_irradiance_batch(
+    sh_rgb27: [f32],
+    normals_xyz: [f32],
+    count: u32,
+    mut out_rgb: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if sh_rgb27.len() < 27u64 {
+        return -1i32
+    }
+    if n * 3u64 > normals_xyz.len() {
+        return -1i32
+    }
+    if n * 3u64 > out_rgb.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let c0v = std.simd.f32x4.splat(LSH_SH9_C0)
+    let c1v = std.simd.f32x4.splat(LSH_SH9_C1)
+    let c2xyv = std.simd.f32x4.splat(LSH_SH9_C2XY)
+    let c2z2v = std.simd.f32x4.splat(LSH_SH9_C2Z2)
+    let c2z0v = std.simd.f32x4.splat(LSH_SH9_C2Z0)
+    let c22v = std.simd.f32x4.splat(LSH_SH9_C22)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let base = i * 3u64
+        let xv = std.simd.f32x4.from_array([
+            normals_xyz[base],
+            normals_xyz[base + 3u64],
+            normals_xyz[base + 6u64],
+            normals_xyz[base + 9u64],
+        ])
+        let yv = std.simd.f32x4.from_array([
+            normals_xyz[base + 1u64],
+            normals_xyz[base + 4u64],
+            normals_xyz[base + 7u64],
+            normals_xyz[base + 10u64],
+        ])
+        let zv = std.simd.f32x4.from_array([
+            normals_xyz[base + 2u64],
+            normals_xyz[base + 5u64],
+            normals_xyz[base + 8u64],
+            normals_xyz[base + 11u64],
+        ])
+
+        let xx = std.simd.f32x4.mul(xv, xv)
+        let yy = std.simd.f32x4.mul(yv, yv)
+        let zz = std.simd.f32x4.mul(zv, zv)
+        let xy = std.simd.f32x4.mul(xv, yv)
+        let yz = std.simd.f32x4.mul(yv, zv)
+        let xz = std.simd.f32x4.mul(xv, zv)
+
+        let b0 = c0v
+        let b1 = std.simd.f32x4.mul(c1v, yv)
+        let b2 = std.simd.f32x4.mul(c1v, zv)
+        let b3 = std.simd.f32x4.mul(c1v, xv)
+        let b4 = std.simd.f32x4.mul(c2xyv, xy)
+        let b5 = std.simd.f32x4.mul(c2xyv, yz)
+        let b6 = std.simd.f32x4.sub(std.simd.f32x4.mul(c2z2v, zz), c2z0v)
+        let b7 = std.simd.f32x4.mul(c2xyv, xz)
+        let b8 = std.simd.f32x4.mul(c22v, std.simd.f32x4.sub(xx, yy))
+
+        let r0 = std.simd.f32x4.mul(std.simd.f32x4.splat(sh_rgb27[0]), b0)
+        let r1 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[3]), b1, r0)
+        let r2 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[6]), b2, r1)
+        let r3 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[9]), b3, r2)
+        let r4 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[12]), b4, r3)
+        let r5 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[15]), b5, r4)
+        let r6 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[18]), b6, r5)
+        let r7 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[21]), b7, r6)
+        let r_acc = std.simd.f32x4.fma(
+            std.simd.f32x4.splat(sh_rgb27[24]),
+            b8,
+            r7,
+        )
+
+        let g0 = std.simd.f32x4.mul(std.simd.f32x4.splat(sh_rgb27[1]), b0)
+        let g1 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[4]), b1, g0)
+        let g2 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[7]), b2, g1)
+        let g3 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[10]), b3, g2)
+        let g4 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[13]), b4, g3)
+        let g5 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[16]), b5, g4)
+        let g6 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[19]), b6, g5)
+        let g7 = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[22]), b7, g6)
+        let g_acc = std.simd.f32x4.fma(
+            std.simd.f32x4.splat(sh_rgb27[25]),
+            b8,
+            g7,
+        )
+
+        let b0c = std.simd.f32x4.mul(std.simd.f32x4.splat(sh_rgb27[2]), b0)
+        let b1c = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[5]), b1, b0c)
+        let b2c = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[8]), b2, b1c)
+        let b3c = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[11]), b3, b2c)
+        let b4c = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[14]), b4, b3c)
+        let b5c = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[17]), b5, b4c)
+        let b6c = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[20]), b6, b5c)
+        let b7c = std.simd.f32x4.fma(std.simd.f32x4.splat(sh_rgb27[23]), b7, b6c)
+        let b_acc = std.simd.f32x4.fma(
+            std.simd.f32x4.splat(sh_rgb27[26]),
+            b8,
+            b7c,
+        )
+
+        let rv = std.simd.f32x4.max(r_acc, zero)
+        let gv = std.simd.f32x4.max(g_acc, zero)
+        let bv = std.simd.f32x4.max(b_acc, zero)
+        let ra = std.simd.f32x4.to_array(rv)
+        let ga = std.simd.f32x4.to_array(gv)
+        let ba = std.simd.f32x4.to_array(bv)
+
+        out_rgb[base] = ra[0]
+        out_rgb[base + 1u64] = ga[0]
+        out_rgb[base + 2u64] = ba[0]
+        out_rgb[base + 3u64] = ra[1]
+        out_rgb[base + 4u64] = ga[1]
+        out_rgb[base + 5u64] = ba[1]
+        out_rgb[base + 6u64] = ra[2]
+        out_rgb[base + 7u64] = ga[2]
+        out_rgb[base + 8u64] = ba[2]
+        out_rgb[base + 9u64] = ra[3]
+        out_rgb[base + 10u64] = ga[3]
+        out_rgb[base + 11u64] = ba[3]
+        i += 4u64
+    }
+
+    while i < n {
+        let base = i * 3u64
+        let (r, g, b) = lsh_sh9_eval_one(
+            sh_rgb27,
+            normals_xyz[base],
+            normals_xyz[base + 1u64],
+            normals_xyz[base + 2u64],
+        )
+        out_rgb[base] = r
+        out_rgb[base + 1u64] = g
+        out_rgb[base + 2u64] = b
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Octahedral normal encoding helpers (3x f32 -> 2x i16 SNORM16).
+//
+// `sign_not_zero` maps zero to +1 so the octahedron fold stays continuous on
+// the negative hemisphere. Input normals are normalized so non-unit vectors
+// still encode their direction; a zero vector encodes as +Z.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn lsh_oct_sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0f32 {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn lsh_oct_encode_one(nx: f32, ny: f32, nz: f32) -> (i16, i16) {
+    let len2 = nx * nx + ny * ny + nz * nz
+    let inv_len: f32 = if len2 > 0.0f32 {
+        1.0f32 / std.f32.sqrt(len2)
+    } else {
+        0.0f32
+    }
+    let ux = if len2 > 0.0f32 { nx * inv_len } else { 0.0f32 }
+    let uy = if len2 > 0.0f32 { ny * inv_len } else { 0.0f32 }
+    let uz = if len2 > 0.0f32 { nz * inv_len } else { 1.0f32 }
+
+    let l1 = std.f32.abs(ux) + std.f32.abs(uy) + std.f32.abs(uz)
+    let px0 = ux / l1
+    let py0 = uy / l1
+    let px: f32 = if uz < 0.0f32 {
+        (1.0f32 - std.f32.abs(py0)) * lsh_oct_sign_not_zero(px0)
+    } else {
+        px0
+    }
+    let py: f32 = if uz < 0.0f32 {
+        (1.0f32 - std.f32.abs(px0)) * lsh_oct_sign_not_zero(py0)
+    } else {
+        py0
+    }
+    let qx = std.f32.round(std.f32.clamp(px, -1.0f32, 1.0f32) * LSH_SNORM16_MAX).to_i16()
+    let qy = std.f32.round(std.f32.clamp(py, -1.0f32, 1.0f32) * LSH_SNORM16_MAX).to_i16()
+    (qx, qy)
+}
+
+@inline
+@overflow(wrap)
+priv fn lsh_oct_decode_one(qx: i16, qy: i16) -> (f32, f32, f32) {
+    let x0 = std.f32.clamp(qx.to_f32() / LSH_SNORM16_MAX, -1.0f32, 1.0f32)
+    let y0 = std.f32.clamp(qy.to_f32() / LSH_SNORM16_MAX, -1.0f32, 1.0f32)
+    let z0 = 1.0f32 - std.f32.abs(x0) - std.f32.abs(y0)
+    let x: f32 = if z0 < 0.0f32 {
+        (1.0f32 - std.f32.abs(y0)) * lsh_oct_sign_not_zero(x0)
+    } else {
+        x0
+    }
+    let y: f32 = if z0 < 0.0f32 {
+        (1.0f32 - std.f32.abs(x0)) * lsh_oct_sign_not_zero(y0)
+    } else {
+        y0
+    }
+    let len = std.f32.sqrt(x * x + y * y + z0 * z0)
+    (x / len, y / len, z0 / len)
+}
+
+// ----------------------------------------------------------------------------
+// Octahedral normal encoding (3x f32 -> 2x i16 SNORM16).
+//
+// Encodes `count` packed xyz normals into packed xy SNORM16 pairs, cutting
+// vertex normal bandwidth by ~67% (12 bytes -> 4 bytes per vertex) on every
+// GPU backend. Four normals are mapped per `std.simd.f32x4` step.
+//
+// Returns `count` on success, 0 for an empty batch, or -1i32 when any slice
+// bound is exceeded (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_oct_encode_normals_sn16(
+    normals_xyz: [f32],
+    count: u32,
+    mut out_xy_i16: [i16],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 3u64 > normals_xyz.len() {
+        return -1i32
+    }
+    if n * 2u64 > out_xy_i16.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let neg_one = std.simd.f32x4.splat(-1.0f32)
+    let snorm_max = std.simd.f32x4.splat(LSH_SNORM16_MAX)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let base = i * 3u64
+        let xv = std.simd.f32x4.from_array([
+            normals_xyz[base],
+            normals_xyz[base + 3u64],
+            normals_xyz[base + 6u64],
+            normals_xyz[base + 9u64],
+        ])
+        let yv = std.simd.f32x4.from_array([
+            normals_xyz[base + 1u64],
+            normals_xyz[base + 4u64],
+            normals_xyz[base + 7u64],
+            normals_xyz[base + 10u64],
+        ])
+        let zv = std.simd.f32x4.from_array([
+            normals_xyz[base + 2u64],
+            normals_xyz[base + 5u64],
+            normals_xyz[base + 8u64],
+            normals_xyz[base + 11u64],
+        ])
+
+        let len2 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(xv, xv),
+                std.simd.f32x4.mul(yv, yv),
+            ),
+            std.simd.f32x4.mul(zv, zv),
+        )
+        let valid = len2 > zero
+        let safe_len2 = std.simd.f32x4.select(valid, len2, one)
+        let inv_len = std.simd.f32x4.div(one, std.simd.f32x4.sqrt(safe_len2))
+        let ux = std.simd.f32x4.select(valid, std.simd.f32x4.mul(xv, inv_len), zero)
+        let uy = std.simd.f32x4.select(valid, std.simd.f32x4.mul(yv, inv_len), zero)
+        let uz = std.simd.f32x4.select(valid, std.simd.f32x4.mul(zv, inv_len), one)
+
+        let l1 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.abs(ux),
+                std.simd.f32x4.abs(uy),
+            ),
+            std.simd.f32x4.abs(uz),
+        )
+        let px0 = std.simd.f32x4.div(ux, l1)
+        let py0 = std.simd.f32x4.div(uy, l1)
+        let fold = uz < zero
+        let sx = std.simd.f32x4.select(px0 >= zero, one, neg_one)
+        let sy = std.simd.f32x4.select(py0 >= zero, one, neg_one)
+        let fx = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(one, std.simd.f32x4.abs(py0)),
+            sx,
+        )
+        let fy = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(one, std.simd.f32x4.abs(px0)),
+            sy,
+        )
+        let px = std.simd.f32x4.clamp(
+            std.simd.f32x4.select(fold, fx, px0),
+            -1.0f32,
+            1.0f32,
+        )
+        let py = std.simd.f32x4.clamp(
+            std.simd.f32x4.select(fold, fy, py0),
+            -1.0f32,
+            1.0f32,
+        )
+        let qxa = std.simd.f32x4.to_array(std.simd.f32x4.mul(px, snorm_max))
+        let qya = std.simd.f32x4.to_array(std.simd.f32x4.mul(py, snorm_max))
+
+        let obase = i * 2u64
+        out_xy_i16[obase] = std.f32.round(qxa[0]).to_i16()
+        out_xy_i16[obase + 1u64] = std.f32.round(qya[0]).to_i16()
+        out_xy_i16[obase + 2u64] = std.f32.round(qxa[1]).to_i16()
+        out_xy_i16[obase + 3u64] = std.f32.round(qya[1]).to_i16()
+        out_xy_i16[obase + 4u64] = std.f32.round(qxa[2]).to_i16()
+        out_xy_i16[obase + 5u64] = std.f32.round(qya[2]).to_i16()
+        out_xy_i16[obase + 6u64] = std.f32.round(qxa[3]).to_i16()
+        out_xy_i16[obase + 7u64] = std.f32.round(qya[3]).to_i16()
+        i += 4u64
+    }
+
+    while i < n {
+        let base = i * 3u64
+        let (qx, qy) = lsh_oct_encode_one(
+            normals_xyz[base],
+            normals_xyz[base + 1u64],
+            normals_xyz[base + 2u64],
+        )
+        let obase = i * 2u64
+        out_xy_i16[obase] = qx
+        out_xy_i16[obase + 1u64] = qy
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Octahedral normal decoding (2x i16 SNORM16 -> 3x f32 unit normal).
+//
+// Decodes packed SNORM16 xy pairs back to unit-length xyz normals with the
+// exact inverse octahedron fold. Four normals are decoded per `f32x4` step.
+//
+// Returns `count` on success, 0 for an empty batch, or -1i32 when any slice
+// bound is exceeded (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_oct_decode_normals_sn16(
+    in_xy_i16: [i16],
+    count: u32,
+    mut out_xyz: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 2u64 > in_xy_i16.len() {
+        return -1i32
+    }
+    if n * 3u64 > out_xyz.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let neg_one = std.simd.f32x4.splat(-1.0f32)
+    let snorm_max = std.simd.f32x4.splat(LSH_SNORM16_MAX)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let ibase = i * 2u64
+        let qxi = std.simd.i32x4.from_array([
+            in_xy_i16[ibase].to_i32(),
+            in_xy_i16[ibase + 2u64].to_i32(),
+            in_xy_i16[ibase + 4u64].to_i32(),
+            in_xy_i16[ibase + 6u64].to_i32(),
+        ])
+        let qyi = std.simd.i32x4.from_array([
+            in_xy_i16[ibase + 1u64].to_i32(),
+            in_xy_i16[ibase + 3u64].to_i32(),
+            in_xy_i16[ibase + 5u64].to_i32(),
+            in_xy_i16[ibase + 7u64].to_i32(),
+        ])
+        let x0 = std.simd.f32x4.clamp(
+            std.simd.f32x4.div(std.simd.i32x4.to_f32(qxi), snorm_max),
+            -1.0f32,
+            1.0f32,
+        )
+        let y0 = std.simd.f32x4.clamp(
+            std.simd.f32x4.div(std.simd.i32x4.to_f32(qyi), snorm_max),
+            -1.0f32,
+            1.0f32,
+        )
+        let z0 = std.simd.f32x4.sub(
+            std.simd.f32x4.sub(one, std.simd.f32x4.abs(x0)),
+            std.simd.f32x4.abs(y0),
+        )
+        let fold = z0 < zero
+        let sx = std.simd.f32x4.select(x0 >= zero, one, neg_one)
+        let sy = std.simd.f32x4.select(y0 >= zero, one, neg_one)
+        let fx = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(one, std.simd.f32x4.abs(y0)),
+            sx,
+        )
+        let fy = std.simd.f32x4.mul(
+            std.simd.f32x4.sub(one, std.simd.f32x4.abs(x0)),
+            sy,
+        )
+        let xv = std.simd.f32x4.select(fold, fx, x0)
+        let yv = std.simd.f32x4.select(fold, fy, y0)
+        let len2 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(xv, xv),
+                std.simd.f32x4.mul(yv, yv),
+            ),
+            std.simd.f32x4.mul(z0, z0),
+        )
+        let len = std.simd.f32x4.sqrt(len2)
+        let nx = std.simd.f32x4.to_array(std.simd.f32x4.div(xv, len))
+        let ny = std.simd.f32x4.to_array(std.simd.f32x4.div(yv, len))
+        let nz = std.simd.f32x4.to_array(std.simd.f32x4.div(z0, len))
+
+        let obase = i * 3u64
+        out_xyz[obase] = nx[0]
+        out_xyz[obase + 1u64] = ny[0]
+        out_xyz[obase + 2u64] = nz[0]
+        out_xyz[obase + 3u64] = nx[1]
+        out_xyz[obase + 4u64] = ny[1]
+        out_xyz[obase + 5u64] = nz[1]
+        out_xyz[obase + 6u64] = nx[2]
+        out_xyz[obase + 7u64] = ny[2]
+        out_xyz[obase + 8u64] = nz[2]
+        out_xyz[obase + 9u64] = nx[3]
+        out_xyz[obase + 10u64] = ny[3]
+        out_xyz[obase + 11u64] = nz[3]
+        i += 4u64
+    }
+
+    while i < n {
+        let ibase = i * 2u64
+        let (nx, ny, nz) = lsh_oct_decode_one(
+            in_xy_i16[ibase],
+            in_xy_i16[ibase + 1u64],
+        )
+        let obase = i * 3u64
+        out_xyz[obase] = nx
+        out_xyz[obase + 1u64] = ny
+        out_xyz[obase + 2u64] = nz
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Gram-Schmidt tangent-frame orthonormalization helpers.
+//
+// Projects the tangent onto the plane perpendicular to the (normalized)
+// normal, normalizes the result, and falls back to a deterministic orthogonal
+// tangent when the input tangent is parallel to the normal or zero. The
+// handedness component `w` is never modified.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn lsh_orthonormalize_one(
+    nx: f32,
+    ny: f32,
+    nz: f32,
+    tx: f32,
+    ty: f32,
+    tz: f32,
+) -> (f32, f32, f32) {
+    let nlen2 = nx * nx + ny * ny + nz * nz
+    let n_inv: f32 = if nlen2 > 0.0f32 {
+        1.0f32 / std.f32.sqrt(nlen2)
+    } else {
+        0.0f32
+    }
+    let ux = if nlen2 > 0.0f32 { nx * n_inv } else { 0.0f32 }
+    let uy = if nlen2 > 0.0f32 { ny * n_inv } else { 0.0f32 }
+    let uz = if nlen2 > 0.0f32 { nz * n_inv } else { 1.0f32 }
+
+    let d = ux * tx + uy * ty + uz * tz
+    let rx = tx - ux * d
+    let ry = ty - uy * d
+    let rz = tz - uz * d
+    let rlen2 = rx * rx + ry * ry + rz * rz
+    if rlen2 > LSH_TANGENT_EPS {
+        let inv = 1.0f32 / std.f32.sqrt(rlen2)
+        (rx * inv, ry * inv, rz * inv)
+    } else {
+        let use_x = std.f32.abs(ux) < 0.9f32
+        let ax = if use_x { 1.0f32 } else { 0.0f32 }
+        let ay = if use_x { 0.0f32 } else { 1.0f32 }
+        let fbx = -uz * ay
+        let fby = uz * ax
+        let fbz = ux * ay - uy * ax
+        let fblen = std.f32.sqrt(fbx * fbx + fby * fby + fbz * fbz)
+        (fbx / fblen, fby / fblen, fbz / fblen)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Gram-Schmidt tangent-frame orthonormalizer batch.
+//
+// For each of `count` vertices:
+//   t' = normalize(t - n * dot(n, t))
+// where n is the packed xyz normal and t is the packed xyzw tangent. The
+// tangent handedness `w` is preserved bit-for-bit. Normals are normalized
+// internally so slightly non-unit normals still yield an orthonormal frame;
+// degenerate tangents (zero or parallel to n) receive a deterministic
+// orthogonal fallback. Four vertices are processed per `f32x4` step.
+//
+// Returns `count` on success, 0 for an empty batch, or -1i32 when any slice
+// bound is exceeded (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_orthonormalize_tangents_batch(
+    normals_xyz: [f32],
+    mut tangents_xyzw: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 3u64 > normals_xyz.len() {
+        return -1i32
+    }
+    if n * 4u64 > tangents_xyzw.len() {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let one = std.simd.f32x4.splat(1.0f32)
+    let eps = std.simd.f32x4.splat(LSH_TANGENT_EPS)
+    let align_limit = std.simd.f32x4.splat(0.9f32)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let nbase = i * 3u64
+        let nx = std.simd.f32x4.from_array([
+            normals_xyz[nbase],
+            normals_xyz[nbase + 3u64],
+            normals_xyz[nbase + 6u64],
+            normals_xyz[nbase + 9u64],
+        ])
+        let ny = std.simd.f32x4.from_array([
+            normals_xyz[nbase + 1u64],
+            normals_xyz[nbase + 4u64],
+            normals_xyz[nbase + 7u64],
+            normals_xyz[nbase + 10u64],
+        ])
+        let nz = std.simd.f32x4.from_array([
+            normals_xyz[nbase + 2u64],
+            normals_xyz[nbase + 5u64],
+            normals_xyz[nbase + 8u64],
+            normals_xyz[nbase + 11u64],
+        ])
+        let tbase = i * 4u64
+        let tx = std.simd.f32x4.from_array([
+            tangents_xyzw[tbase],
+            tangents_xyzw[tbase + 4u64],
+            tangents_xyzw[tbase + 8u64],
+            tangents_xyzw[tbase + 12u64],
+        ])
+        let ty = std.simd.f32x4.from_array([
+            tangents_xyzw[tbase + 1u64],
+            tangents_xyzw[tbase + 5u64],
+            tangents_xyzw[tbase + 9u64],
+            tangents_xyzw[tbase + 13u64],
+        ])
+        let tz = std.simd.f32x4.from_array([
+            tangents_xyzw[tbase + 2u64],
+            tangents_xyzw[tbase + 6u64],
+            tangents_xyzw[tbase + 10u64],
+            tangents_xyzw[tbase + 14u64],
+        ])
+
+        let nlen2 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(nx, nx),
+                std.simd.f32x4.mul(ny, ny),
+            ),
+            std.simd.f32x4.mul(nz, nz),
+        )
+        let nvalid = nlen2 > zero
+        let nsafe = std.simd.f32x4.select(nvalid, nlen2, one)
+        let ninv = std.simd.f32x4.div(one, std.simd.f32x4.sqrt(nsafe))
+        let ux = std.simd.f32x4.select(nvalid, std.simd.f32x4.mul(nx, ninv), zero)
+        let uy = std.simd.f32x4.select(nvalid, std.simd.f32x4.mul(ny, ninv), zero)
+        let uz = std.simd.f32x4.select(nvalid, std.simd.f32x4.mul(nz, ninv), one)
+
+        let d = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(ux, tx),
+                std.simd.f32x4.mul(uy, ty),
+            ),
+            std.simd.f32x4.mul(uz, tz),
+        )
+        let rx = std.simd.f32x4.sub(tx, std.simd.f32x4.mul(ux, d))
+        let ry = std.simd.f32x4.sub(ty, std.simd.f32x4.mul(uy, d))
+        let rz = std.simd.f32x4.sub(tz, std.simd.f32x4.mul(uz, d))
+        let rlen2 = std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(rx, rx),
+                std.simd.f32x4.mul(ry, ry),
+            ),
+            std.simd.f32x4.mul(rz, rz),
+        )
+        let rvalid = rlen2 > eps
+        let rsafe = std.simd.f32x4.select(rvalid, rlen2, one)
+        let rinv = std.simd.f32x4.div(one, std.simd.f32x4.sqrt(rsafe))
+        let px = std.simd.f32x4.mul(rx, rinv)
+        let py = std.simd.f32x4.mul(ry, rinv)
+        let pz = std.simd.f32x4.mul(rz, rinv)
+
+        let use_x = std.simd.f32x4.abs(ux) < align_limit
+        let ax = std.simd.f32x4.select(use_x, one, zero)
+        let ay = std.simd.f32x4.select(use_x, zero, one)
+        let fbx = std.simd.f32x4.neg(std.simd.f32x4.mul(uz, ay))
+        let fby = std.simd.f32x4.mul(uz, ax)
+        let fbz = std.simd.f32x4.sub(
+            std.simd.f32x4.mul(ux, ay),
+            std.simd.f32x4.mul(uy, ax),
+        )
+        let fblen = std.simd.f32x4.sqrt(std.simd.f32x4.add(
+            std.simd.f32x4.add(
+                std.simd.f32x4.mul(fbx, fbx),
+                std.simd.f32x4.mul(fby, fby),
+            ),
+            std.simd.f32x4.mul(fbz, fbz),
+        ))
+        let fbx_n = std.simd.f32x4.div(fbx, fblen)
+        let fby_n = std.simd.f32x4.div(fby, fblen)
+        let fbz_n = std.simd.f32x4.div(fbz, fblen)
+
+        let ox = std.simd.f32x4.to_array(std.simd.f32x4.select(rvalid, px, fbx_n))
+        let oy = std.simd.f32x4.to_array(std.simd.f32x4.select(rvalid, py, fby_n))
+        let oz = std.simd.f32x4.to_array(std.simd.f32x4.select(rvalid, pz, fbz_n))
+
+        tangents_xyzw[tbase] = ox[0]
+        tangents_xyzw[tbase + 1u64] = oy[0]
+        tangents_xyzw[tbase + 2u64] = oz[0]
+        tangents_xyzw[tbase + 4u64] = ox[1]
+        tangents_xyzw[tbase + 5u64] = oy[1]
+        tangents_xyzw[tbase + 6u64] = oz[1]
+        tangents_xyzw[tbase + 8u64] = ox[2]
+        tangents_xyzw[tbase + 9u64] = oy[2]
+        tangents_xyzw[tbase + 10u64] = oz[2]
+        tangents_xyzw[tbase + 12u64] = ox[3]
+        tangents_xyzw[tbase + 13u64] = oy[3]
+        tangents_xyzw[tbase + 14u64] = oz[3]
+        i += 4u64
+    }
+
+    while i < n {
+        let nbase = i * 3u64
+        let tbase = i * 4u64
+        let (ox, oy, oz) = lsh_orthonormalize_one(
+            normals_xyz[nbase],
+            normals_xyz[nbase + 1u64],
+            normals_xyz[nbase + 2u64],
+            tangents_xyzw[tbase],
+            tangents_xyzw[tbase + 1u64],
+            tangents_xyzw[tbase + 2u64],
+        )
+        tangents_xyzw[tbase] = ox
+        tangents_xyzw[tbase + 1u64] = oy
+        tangents_xyzw[tbase + 2u64] = oz
+        i += 1u64
+    }
+    n.to_i32()
+}

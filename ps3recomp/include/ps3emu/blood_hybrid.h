@@ -186,7 +186,7 @@ int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16
                                      u64* out_visible);
 
 /* Native Blood Subsystem Exports (Draw-List Introsort, SPURS Dispatch, e3D90 Walk, RSX VCB). */
-int blood_hybrid_ppu_drawlist_sort(u8* vm, size_t vm_len, u32 list_ea, u32 count);
+int blood_hybrid_ppu_drawlist_sort(u8* vm, size_t vm_len, u32 list_ea, u32 count, u32 depth_in, u32 size_in);
 int blood_hybrid_ppu_spurs_stamp_and_zero_done(u8* vm, size_t vm_len, u32 ptrs_ea, u32 done_ea, u32 job_count);
 int blood_hybrid_ppu_spurs_scan_done_window(const u8* vm, size_t vm_len, u32 done_ea, u32 start_idx, u32 job_count, u64* out_window);
 int blood_hybrid_ppu_spurs_topo_pack_chain(u8* vm, size_t vm_len, u32 slot_jobs_ea, u32 state_ea, u32 ids_ea, u32 ptrs_ea, u32 stack_ea, u32 job_count);

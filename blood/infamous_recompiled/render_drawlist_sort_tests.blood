@@ -5,13 +5,30 @@ namespace infamous_recompiled
 // ============================================================================
 
 priv const DLS_TEST_LIST_EA: u32 = 0x00000100u32
-priv const DLS_TEST_OBJ_BASE: u32 = 0x00002000u32
+priv const DLS_TEST_OBJ_BASE: u32 = 0x00010000u32
 priv const DLS_TEST_OBJ_STRIDE: u32 = 0x00000330u32
-priv const DLS_TEST_VM_SIZE: u64 = 0x00070000u64
+priv const DLS_TEST_VT_BASE: u32 = 0x00100000u32
+priv const DLS_TEST_VT_STRIDE: u32 = 0x00000340u32
+priv const DLS_TEST_VM_SIZE: u64 = 0x00200000u64
 
 @budget(max_heap_allocs: 0)
-priv fn dls_zero_alloc_sort(mut vm: [u8], list_ea: u32, count: u32) -> i32 {
-    native_drawlist_sort_00449fc0(mut vm, list_ea, count)
+priv fn dls_zero_alloc_sort(
+    mut vm: [u8],
+    list_ea: u32,
+    count: u32,
+    depth_in: u32,
+    size_in: u32,
+) -> i32 {
+    native_drawlist_sort_00449fc0(mut vm, list_ea, count, depth_in, size_in)
+}
+
+@inline
+priv fn dls_default_depth(count: u32) -> u32 {
+    if count == 0u32 {
+        0u32
+    } else {
+        2u32 * (31u32 - std.u32.leading_zeros(count))
+    }
 }
 
 @overflow(wrap)
@@ -30,6 +47,16 @@ priv fn dls_obj_ea(index: u32) -> u32 {
 }
 
 @overflow(wrap)
+priv fn dls_vt_ea(index: u32) -> u32 {
+    DLS_TEST_VT_BASE + index * DLS_TEST_VT_STRIDE
+}
+
+@overflow(wrap)
+priv fn dls_pattern_byte(id: u32, offset: u32) -> u8 {
+    ((id * 37u32 + offset * 11u32 + 0x5Au32) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
 priv fn dls_set_object(
     mut vm: [u8],
     index: u32,
@@ -38,19 +65,40 @@ priv fn dls_set_object(
     k2: u32,
     k3: u32,
 ) {
-    let base = dls_obj_ea(index).to_u64()
-    dls_put_be32(mut vm, base + 0x004u64, k1)
-    dls_put_be32(mut vm, base + 0x008u64, index)
-    dls_put_be32(mut vm, base + 0x324u64, k0)
-    dls_put_be32(mut vm, base + 0x328u64, k2)
-    dls_put_be32(mut vm, base + 0x32Cu64, k3)
+    let obj_base = dls_obj_ea(index).to_u64()
+    let vt_base = dls_vt_ea(index).to_u64()
+    dls_put_be32(mut vm, obj_base, dls_vt_ea(index))
+    dls_put_be32(mut vm, obj_base + 0x004u64, k1)
+    dls_put_be32(mut vm, obj_base + 0x008u64, index)
+    dls_put_be32(mut vm, vt_base + 0x324u64, k0)
+    dls_put_be32(mut vm, vt_base + 0x328u64, k2)
+    dls_put_be32(mut vm, vt_base + 0x32Cu64, k3)
 }
 
 @overflow(wrap)
-priv fn dls_set_entry(mut vm: [u8], list_ea: u32, index: u32, obj_index: u32) {
-    let off = list_ea.to_u64() + (index.to_u64() << 3u64)
+priv fn dls_poison_object_key_area(mut vm: [u8], index: u32) {
+    let obj_base = dls_obj_ea(index).to_u64()
+    dls_put_be32(mut vm, obj_base + 0x324u64, 0xDEADBEEFu32)
+    dls_put_be32(mut vm, obj_base + 0x328u64, 0xCAFEBABEu32)
+    dls_put_be32(mut vm, obj_base + 0x32Cu64, 0x0BADF00Du32)
+}
+
+@overflow(wrap)
+priv fn dls_set_entry(
+    mut vm: [u8],
+    list_ea: u32,
+    index: u32,
+    obj_index: u32,
+    size_in: u32,
+) {
+    let size = size_in.to_u64()
+    let off = list_ea.to_u64() + index.to_u64() * size
     dls_put_be32(mut vm, off, dls_obj_ea(obj_index))
-    dls_put_be32(mut vm, off + 4u64, 0xD0000000u32 | obj_index)
+    let k: u32 = 4u32
+    while k < size_in {
+        vm[off + k.to_u64()] = dls_pattern_byte(obj_index, k)
+        k += 1u32
+    }
 }
 
 @overflow(wrap)
@@ -62,32 +110,39 @@ priv fn dls_setup_item(
     k1: u32,
     k2: u32,
     k3: u32,
+    size_in: u32,
 ) {
     dls_set_object(mut vm, index, k0, k1, k2, k3)
-    dls_set_entry(mut vm, list_ea, index, index)
+    dls_set_entry(mut vm, list_ea, index, index, size_in)
 }
 
 @overflow(wrap)
 priv fn dls_read_key(vm: [u8], obj_ea: u32) -> (u32, u32, u32, u32) {
-    let base = obj_ea.to_u64()
+    let obj_base = obj_ea.to_u64()
+    let vt_base = dls_get_be32(vm, obj_base).to_u64()
     (
-        dls_get_be32(vm, base + 0x324u64),
-        dls_get_be32(vm, base + 0x004u64),
-        dls_get_be32(vm, base + 0x328u64),
-        dls_get_be32(vm, base + 0x32Cu64),
+        dls_get_be32(vm, vt_base + 0x324u64),
+        dls_get_be32(vm, obj_base + 0x004u64),
+        dls_get_be32(vm, vt_base + 0x328u64),
+        dls_get_be32(vm, vt_base + 0x32Cu64),
     )
 }
 
 @overflow(wrap)
-priv fn dls_entry_key(vm: [u8], list_ea: u32, index: u32) -> (u32, u32, u32, u32) {
-    let off = list_ea.to_u64() + (index.to_u64() << 3u64)
+priv fn dls_entry_key(
+    vm: [u8],
+    list_ea: u32,
+    index: u32,
+    size_in: u32,
+) -> (u32, u32, u32, u32) {
+    let off = list_ea.to_u64() + index.to_u64() * size_in.to_u64()
     let obj = dls_get_be32(vm, off)
     dls_read_key(vm, obj)
 }
 
 @overflow(wrap)
-priv fn dls_sorted_id(vm: [u8], list_ea: u32, index: u32) -> u32 {
-    let off = list_ea.to_u64() + (index.to_u64() << 3u64)
+priv fn dls_sorted_id(vm: [u8], list_ea: u32, index: u32, size_in: u32) -> u32 {
+    let off = list_ea.to_u64() + index.to_u64() * size_in.to_u64()
     let obj = dls_get_be32(vm, off)
     dls_get_be32(vm, obj.to_u64() + 0x008u64)
 }
@@ -96,25 +151,32 @@ priv fn dls_sorted_id(vm: [u8], list_ea: u32, index: u32) -> u32 {
 priv fn dls_key_leq(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
     let (a0, a1, a2, a3) = a
     let (b0, b1, b2, b3) = b
-    if a0 != b0 { return a0 < b0 }
-    if a1 != b1 { return a1 < b1 }
-    if a2 != b2 { return a2 < b2 }
-    a3 <= b3
+    let d0 = a0.wrapping_sub(b0)
+    if d0 != 0u32 { return d0.to_i32() < 0i32 }
+    let d1 = a1.wrapping_sub(b1)
+    if d1 != 0u32 { return d1.to_i32() < 0i32 }
+    let d2 = a2.wrapping_sub(b2)
+    if d2 != 0u32 { return d2.to_i32() < 0i32 }
+    let d3 = a3.wrapping_sub(b3)
+    d3.to_i32() <= 0i32
 }
 
 @overflow(wrap)
-priv fn dls_verify_sorted(vm: [u8], list_ea: u32, count: u32) {
+priv fn dls_verify_sorted(vm: [u8], list_ea: u32, count: u32, size_in: u32) {
     if count == 0u32 { return }
-    let previous = dls_entry_key(vm, list_ea, 0u32)
+    let previous = dls_entry_key(vm, list_ea, 0u32, size_in)
     let i: u32 = 0u32
     while i < count {
-        let off = list_ea.to_u64() + (i.to_u64() << 3u64)
+        let off = list_ea.to_u64() + i.to_u64() * size_in.to_u64()
         let obj = dls_get_be32(vm, off)
-        let payload = dls_get_be32(vm, off + 4u64)
         let id = dls_get_be32(vm, obj.to_u64() + 0x008u64)
         assert id < count
-        assert payload == (0xD0000000u32 | id)
         assert obj == dls_obj_ea(id)
+        let k: u32 = 4u32
+        while k < size_in {
+            assert vm[off + k.to_u64()] == dls_pattern_byte(id, k)
+            k += 1u32
+        }
         let key = dls_read_key(vm, obj)
         if i > 0u32 {
             assert dls_key_leq(previous, key)
@@ -125,16 +187,54 @@ priv fn dls_verify_sorted(vm: [u8], list_ea: u32, count: u32) {
 }
 
 @overflow(wrap)
-priv fn dls_verify_ids_unique(vm: [u8], list_ea: u32, count: u32) {
+priv fn dls_verify_ids_unique(vm: [u8], list_ea: u32, count: u32, size_in: u32) {
     let i: u32 = 0u32
     while i < count {
-        let id = dls_sorted_id(vm, list_ea, i)
+        let id = dls_sorted_id(vm, list_ea, i, size_in)
         let j: u32 = 0u32
         while j < i {
-            assert dls_sorted_id(vm, list_ea, j) != id
+            assert dls_sorted_id(vm, list_ea, j, size_in) != id
             j += 1u32
         }
         i += 1u32
+    }
+}
+
+@overflow(wrap)
+priv fn dls_run_size_case(size_in: u32) {
+    let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
+    let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
+    let n: u32 = 128u32
+    let i: u32 = 0u32
+    while i < n {
+        let k0 = (i * 29u32 + 7u32) % n
+        dls_setup_item(
+            mut vm,
+            DLS_TEST_LIST_EA,
+            i,
+            k0,
+            i,
+            (i * 5u32) % 11u32,
+            i % 3u32,
+            size_in,
+        )
+        i += 1u32
+    }
+    assert dls_zero_alloc_sort(
+        mut vm,
+        DLS_TEST_LIST_EA,
+        n,
+        dls_default_depth(n),
+        size_in,
+    ) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, n, size_in)
+    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, n, size_in)
+
+    let j: u32 = 0u32
+    while j < n {
+        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j, size_in)
+        assert k0 == j
+        j += 1u32
     }
 }
 
@@ -142,25 +242,25 @@ test "render_drawlist_sort_00449fc0 handles 0 and 1 entries" {
     let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
     let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
 
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 0u32) == 0i32
-    assert dls_zero_alloc_sort(mut vm, 0xFFFFFFFFu32, 0u32) == 0i32
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 0u32, 0u32, 8u32) == 0i32
+    assert dls_zero_alloc_sort(mut vm, 0xFFFFFFFFu32, 0u32, 0u32, 8u32) == 0i32
 
-    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 7u32, 1u32, 2u32, 3u32)
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 1u32) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 1u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 7u32, 1u32, 2u32, 3u32, 8u32)
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 1u32, 0u32, 8u32) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 1u32, 8u32)
 }
 
 test "render_drawlist_sort_00449fc0 sorts 2 entries and swaps full 8-byte entries" {
     let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
     let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
 
-    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 5u32, 0u32, 0u32, 0u32)
-    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 1u32, 3u32, 0u32, 0u32, 0u32)
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 2u32) == 0i32
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 5u32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 1u32, 3u32, 0u32, 0u32, 0u32, 8u32)
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 2u32, 2u32, 8u32) == 0i32
 
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 2u32)
-    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 0u32) == 1u32
-    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 1u32) == 0u32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 2u32, 8u32)
+    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 0u32, 8u32) == 1u32
+    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 1u32, 8u32) == 0u32
 }
 
 test "render_drawlist_sort_00449fc0 sorts 16 entries via insertion sort" {
@@ -170,16 +270,49 @@ test "render_drawlist_sort_00449fc0 sorts 16 entries via insertion sort" {
     let i: u32 = 0u32
     while i < 16u32 {
         let k0 = (i * 5u32 + 3u32) % 16u32
-        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, i * 2u32, i % 3u32)
+        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, i * 2u32, i % 3u32, 8u32)
         i += 1u32
     }
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 16u32) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 16u32)
+    assert dls_zero_alloc_sort(
+        mut vm,
+        DLS_TEST_LIST_EA,
+        16u32,
+        dls_default_depth(16u32),
+        8u32,
+    ) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 16u32, 8u32)
 
     let j: u32 = 0u32
     while j < 16u32 {
-        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j)
+        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j, 8u32)
         assert k0 == j
+        j += 1u32
+    }
+}
+
+test "render_drawlist_sort_00449fc0 sorts 32 entries at the insertion-sort cutoff" {
+    let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
+    let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
+
+    let i: u32 = 0u32
+    while i < 32u32 {
+        let k0 = 32u32 - i
+        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, 0u32, 0u32, 8u32)
+        i += 1u32
+    }
+    assert dls_zero_alloc_sort(
+        mut vm,
+        DLS_TEST_LIST_EA,
+        32u32,
+        dls_default_depth(32u32),
+        8u32,
+    ) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 32u32, 8u32)
+
+    let j: u32 = 0u32
+    while j < 32u32 {
+        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j, 8u32)
+        assert k0 == j + 1u32
         j += 1u32
     }
 }
@@ -191,15 +324,21 @@ test "render_drawlist_sort_00449fc0 sorts 64 entries" {
     let i: u32 = 0u32
     while i < 64u32 {
         let k0 = (i * 13u32 + 5u32) % 64u32
-        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, i % 7u32, i % 3u32)
+        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, i % 7u32, i % 3u32, 8u32)
         i += 1u32
     }
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 64u32) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 64u32)
+    assert dls_zero_alloc_sort(
+        mut vm,
+        DLS_TEST_LIST_EA,
+        64u32,
+        dls_default_depth(64u32),
+        8u32,
+    ) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 64u32, 8u32)
 
     let j: u32 = 0u32
     while j < 64u32 {
-        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j)
+        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j, 8u32)
         assert k0 == j
         j += 1u32
     }
@@ -212,16 +351,31 @@ test "render_drawlist_sort_00449fc0 sorts 512 entries" {
     let i: u32 = 0u32
     while i < 512u32 {
         let k0 = (i * 73u32 + 17u32) % 512u32
-        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, (i * 3u32) % 17u32, i % 5u32)
+        dls_setup_item(
+            mut vm,
+            DLS_TEST_LIST_EA,
+            i,
+            k0,
+            i,
+            (i * 3u32) % 17u32,
+            i % 5u32,
+            8u32,
+        )
         i += 1u32
     }
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 512u32) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 512u32)
-    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, 512u32)
+    assert dls_zero_alloc_sort(
+        mut vm,
+        DLS_TEST_LIST_EA,
+        512u32,
+        dls_default_depth(512u32),
+        8u32,
+    ) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 512u32, 8u32)
+    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, 512u32, 8u32)
 
     let j: u32 = 0u32
     while j < 512u32 {
-        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j)
+        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j, 8u32)
         assert k0 == j
         j += 1u32
     }
@@ -237,12 +391,18 @@ test "render_drawlist_sort_00449fc0 handles duplicate keys via 3-way partition" 
         let k1 = (i / 4u32) % 2u32
         let k2 = (i / 8u32) % 2u32
         let k3 = i % 3u32
-        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, k1, k2, k3)
+        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, k1, k2, k3, 8u32)
         i += 1u32
     }
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 128u32) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 128u32)
-    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, 128u32)
+    assert dls_zero_alloc_sort(
+        mut vm,
+        DLS_TEST_LIST_EA,
+        128u32,
+        dls_default_depth(128u32),
+        8u32,
+    ) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 128u32, 8u32)
+    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, 128u32, 8u32)
 }
 
 test "render_drawlist_sort_00449fc0 sorts reverse-sorted input" {
@@ -252,65 +412,162 @@ test "render_drawlist_sort_00449fc0 sorts reverse-sorted input" {
     let n: u32 = 100u32
     let i: u32 = 0u32
     while i < n {
-        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, n - i, i, 0u32, 0u32)
+        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, n - i, i, 0u32, 0u32, 8u32)
         i += 1u32
     }
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, n) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, n)
+    assert dls_zero_alloc_sort(
+        mut vm,
+        DLS_TEST_LIST_EA,
+        n,
+        dls_default_depth(n),
+        8u32,
+    ) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, n, 8u32)
 
     let j: u32 = 0u32
     while j < n {
-        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j)
+        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j, 8u32)
         assert k0 == j + 1u32
         j += 1u32
     }
 }
 
-test "render_drawlist_sort_00449fc0 comparator tie-breaks on object fields" {
+test "render_drawlist_sort_00449fc0 comparator tie-breaks on vtable-dereferenced keys" {
     let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
     let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
 
+    // Keys live on the vtable (+0x324, +0x328, +0x32C) and object (+0x004).
     // obj 0: k0=1, k1=9, k2=0, k3=0
     // obj 1: k0=1, k1=2, k2=5, k3=0
     // obj 2: k0=1, k1=2, k2=5, k3=1
     // obj 3: k0=1, k1=2, k2=4, k3=99
     // obj 4: k0=0, k1=100, k2=100, k3=100
     // obj 5: k0=1, k1=2, k2=5, k3=1 (duplicate key of obj 2)
-    // Insert entries in reverse order so every key field must matter.
     dls_set_object(mut vm, 0u32, 1u32, 9u32, 0u32, 0u32)
     dls_set_object(mut vm, 1u32, 1u32, 2u32, 5u32, 0u32)
     dls_set_object(mut vm, 2u32, 1u32, 2u32, 5u32, 1u32)
     dls_set_object(mut vm, 3u32, 1u32, 2u32, 4u32, 99u32)
     dls_set_object(mut vm, 4u32, 0u32, 100u32, 100u32, 100u32)
     dls_set_object(mut vm, 5u32, 1u32, 2u32, 5u32, 1u32)
-    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 0u32, 5u32)
-    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 1u32, 4u32)
-    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 2u32, 3u32)
-    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 3u32, 2u32)
-    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 4u32, 1u32)
-    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 5u32, 0u32)
+    // Poison the legacy object-side key offsets so only vtable keys are valid.
+    let poison: u32 = 0u32
+    while poison < 6u32 {
+        dls_poison_object_key_area(mut vm, poison)
+        poison += 1u32
+    }
+    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 0u32, 5u32, 8u32)
+    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 1u32, 4u32, 8u32)
+    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 2u32, 3u32, 8u32)
+    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 3u32, 2u32, 8u32)
+    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 4u32, 1u32, 8u32)
+    dls_set_entry(mut vm, DLS_TEST_LIST_EA, 5u32, 0u32, 8u32)
 
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 6u32) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 6u32)
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 6u32, 4u32, 8u32) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 6u32, 8u32)
 
     // Expected order: 4, 3, 1, {2, 5}, 0
-    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 0u32) == 4u32
-    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 1u32) == 3u32
-    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 2u32) == 1u32
-    let tie_a = dls_sorted_id(vm, DLS_TEST_LIST_EA, 3u32)
-    let tie_b = dls_sorted_id(vm, DLS_TEST_LIST_EA, 4u32)
+    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 0u32, 8u32) == 4u32
+    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 1u32, 8u32) == 3u32
+    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 2u32, 8u32) == 1u32
+    let tie_a = dls_sorted_id(vm, DLS_TEST_LIST_EA, 3u32, 8u32)
+    let tie_b = dls_sorted_id(vm, DLS_TEST_LIST_EA, 4u32, 8u32)
     assert (tie_a == 2u32 && tie_b == 5u32) || (tie_a == 5u32 && tie_b == 2u32)
-    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 5u32) == 0u32
+    assert dls_sorted_id(vm, DLS_TEST_LIST_EA, 5u32, 8u32) == 0u32
 }
 
-test "render_drawlist_sort_00449fc0 handles median-of-3 killer (heapsort fallback)" {
+test "render_drawlist_sort_00449fc0 uses wrapping signed differences near zero" {
+    let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
+    let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
+
+    // Input keys: 0, 0xFFFFFFFF (-1), 1, 0xFFFFFFFE (-2), 2
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 0u32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 1u32, 0xFFFFFFFFu32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 2u32, 1u32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 3u32, 0xFFFFFFFEu32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 4u32, 2u32, 0u32, 0u32, 0u32, 8u32)
+
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 5u32, 4u32, 8u32) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 5u32, 8u32)
+
+    let (k0, _a1, _a2, _a3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 0u32, 8u32)
+    assert k0 == 0xFFFFFFFEu32
+    let (k1, _b1, _b2, _b3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 1u32, 8u32)
+    assert k1 == 0xFFFFFFFFu32
+    let (k2, _c1, _c2, _c3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 2u32, 8u32)
+    assert k2 == 0u32
+    let (k3, _d1, _d2, _d3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 3u32, 8u32)
+    assert k3 == 1u32
+    let (k4, _e1, _e2, _e3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 4u32, 8u32)
+    assert k4 == 2u32
+}
+
+test "render_drawlist_sort_00449fc0 uses wrapping signed differences across 0x80000000" {
+    let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
+    let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
+
+    // Input keys: 0x7FFFFFFF, 0x80000000, 0x7FFFFFFD, 0x80000001, 0x7FFFFFFE
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 0x7FFFFFFFu32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 1u32, 0x80000000u32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 2u32, 0x7FFFFFFDu32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 3u32, 0x80000001u32, 0u32, 0u32, 0u32, 8u32)
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 4u32, 0x7FFFFFFEu32, 0u32, 0u32, 0u32, 8u32)
+
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 5u32, 4u32, 8u32) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, 5u32, 8u32)
+
+    // Wrapping difference treats 0x80000000 as greater than 0x7FFFFFFF.
+    let (k0, _a1, _a2, _a3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 0u32, 8u32)
+    assert k0 == 0x7FFFFFFDu32
+    let (k1, _b1, _b2, _b3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 1u32, 8u32)
+    assert k1 == 0x7FFFFFFEu32
+    let (k2, _c1, _c2, _c3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 2u32, 8u32)
+    assert k2 == 0x7FFFFFFFu32
+    let (k3, _d1, _d2, _d3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 3u32, 8u32)
+    assert k3 == 0x80000000u32
+    let (k4, _e1, _e2, _e3) = dls_entry_key(vm, DLS_TEST_LIST_EA, 4u32, 8u32)
+    assert k4 == 0x80000001u32
+}
+
+test "render_drawlist_sort_00449fc0 supports 4-byte elements" {
+    dls_run_size_case(4u32)
+}
+
+test "render_drawlist_sort_00449fc0 supports 8-byte elements" {
+    dls_run_size_case(8u32)
+}
+
+test "render_drawlist_sort_00449fc0 supports 12-byte elements" {
+    dls_run_size_case(12u32)
+}
+
+test "render_drawlist_sort_00449fc0 supports 16-byte elements" {
+    dls_run_size_case(16u32)
+}
+
+test "render_drawlist_sort_00449fc0 heapsort fallback when depth budget is zero" {
+    let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
+    let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
+
+    let n: u32 = 200u32
+    let i: u32 = 0u32
+    while i < n {
+        let k0 = (i * 89u32 + 31u32) % n
+        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, 0u32, 0u32, 8u32)
+        i += 1u32
+    }
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, n, 0u32, 8u32) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, n, 8u32)
+    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, n, 8u32)
+}
+
+test "render_drawlist_sort_00449fc0 handles median-of-3/ninther killer input" {
     let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
     let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
 
     // Median-of-3 killer permutation for n = 255:
     //   odds ascending (1,3,...,255), then evens descending (254,252,...,2).
-    // Forces the recursion depth budget (2 * floor_log2(255) = 14) to hit zero
-    // while a large partition remains, exercising the heapsort fallback.
+    // A shallow depth budget (2) forces the depth update
+    // (depth>>1)+(depth>>2) to zero and exercises the heapsort fallback.
     let n: u32 = 255u32
     let half = (n + 1u32) / 2u32
     let i: u32 = 0u32
@@ -321,45 +578,62 @@ test "render_drawlist_sort_00449fc0 handles median-of-3 killer (heapsort fallbac
             let j = i - half
             (n - 1u32) - 2u32 * j
         }
-        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, 0u32, 0u32)
+        dls_setup_item(mut vm, DLS_TEST_LIST_EA, i, k0, i, 0u32, 0u32, 8u32)
         i += 1u32
     }
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, n) == 0i32
-    dls_verify_sorted(vm, DLS_TEST_LIST_EA, n)
-    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, n)
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, n, 2u32, 8u32) == 0i32
+    dls_verify_sorted(vm, DLS_TEST_LIST_EA, n, 8u32)
+    dls_verify_ids_unique(vm, DLS_TEST_LIST_EA, n, 8u32)
 
     let j: u32 = 0u32
     while j < n {
-        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j)
+        let (k0, _k1, _k2, _k3) = dls_entry_key(vm, DLS_TEST_LIST_EA, j, 8u32)
         assert k0 == j + 1u32
         j += 1u32
     }
 }
 
-test "render_drawlist_sort_00449fc0 rejects out-of-bounds list and object pointers" {
+test "render_drawlist_sort_00449fc0 rejects invalid element sizes" {
+    let backing = std.bytes.Bytes.zeroed(DLS_TEST_VM_SIZE)
+    let vm = backing.slice_mut(0u64, DLS_TEST_VM_SIZE)
+
+    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 1u32, 0u32, 0u32, 0u32, 8u32)
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 0u32, 0u32, 0u32) == -1i32
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 0u32, 0u32, 3u32) == -1i32
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 1u32, 0u32, 3u32) == -1i32
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 1u32, 0u32, 65u32) == -1i32
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 1u32, 0u32, 8u32) == 0i32
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 1u32, 0u32, 4u32) == 0i32
+    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 1u32, 0u32, 64u32) == 0i32
+}
+
+test "render_drawlist_sort_00449fc0 rejects out-of-bounds list, object and vtable pointers" {
     let vm_size: u64 = 0x4000u64
     let backing = std.bytes.Bytes.zeroed(vm_size)
     let vm = backing.slice_mut(0u64, vm_size)
 
     // List itself out of bounds.
-    assert dls_zero_alloc_sort(mut vm, 0x3FF0u32, 3u32) == -1i32
-    assert dls_zero_alloc_sort(mut vm, 0x3FF9u32, 1u32) == -1i32
+    assert dls_zero_alloc_sort(mut vm, 0x3FF0u32, 3u32, 4u32, 8u32) == -1i32
+    assert dls_zero_alloc_sort(mut vm, 0x3FF9u32, 1u32, 4u32, 8u32) == -1i32
 
-    // Object pointer out of bounds (0x3D00 + 0x330 > 0x4000).
-    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 0u32, 1u32, 0u32, 0u32, 0u32)
-    dls_setup_item(mut vm, DLS_TEST_LIST_EA, 1u32, 2u32, 0u32, 0u32, 0u32)
-    dls_put_be32(mut vm, DLS_TEST_LIST_EA.to_u64() + 8u64, 0x3D00u32)
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 2u32) == -1i32
+    // Object pointer out of bounds (0x3FFA + 0x008 > 0x4000).
+    dls_put_be32(mut vm, 0x100u64, 0x3FFAu32)
+    assert dls_zero_alloc_sort(mut vm, 0x100u32, 1u32, 4u32, 8u32) == -1i32
+
+    // Vtable pointer out of bounds: obj at 0x200 -> vt 0x3D00 + 0x330 > 0x4000.
+    dls_put_be32(mut vm, 0x200u64, 0x3D00u32)
+    dls_put_be32(mut vm, 0x204u64, 0u32)
+    dls_put_be32(mut vm, 0x100u64, 0x200u32)
+    assert dls_zero_alloc_sort(mut vm, 0x100u32, 1u32, 4u32, 8u32) == -1i32
+
+    // Exact last valid vtable: 0x3CD0 + 0x330 == 0x4000.
+    dls_put_be32(mut vm, 0x200u64, 0x3CD0u32)
+    assert dls_zero_alloc_sort(mut vm, 0x100u32, 1u32, 4u32, 8u32) == 0i32
 
     // Pre-validation rejects before mutating the list.
-    assert dls_get_be32(vm, DLS_TEST_LIST_EA.to_u64()) == dls_obj_ea(0u32)
-    assert dls_get_be32(vm, DLS_TEST_LIST_EA.to_u64() + 8u64) == 0x3D00u32
-
-    // Count 1 still validates its object pointer.
-    dls_put_be32(mut vm, 0x200u64, 0x3D00u32)
-    assert dls_zero_alloc_sort(mut vm, 0x200u32, 1u32) == -1i32
-
-    // Exact last valid object: 0x3CD0 + 0x330 == 0x4000.
-    dls_put_be32(mut vm, DLS_TEST_LIST_EA.to_u64() + 8u64, 0x3CD0u32)
-    assert dls_zero_alloc_sort(mut vm, DLS_TEST_LIST_EA, 2u32) == 0i32
+    dls_put_be32(mut vm, 0x100u64, 0x200u32)
+    dls_put_be32(mut vm, 0x108u64, 0x3FFAu32)
+    assert dls_zero_alloc_sort(mut vm, 0x100u32, 2u32, 4u32, 8u32) == -1i32
+    assert dls_get_be32(vm, 0x100u64) == 0x200u32
+    assert dls_get_be32(vm, 0x108u64) == 0x3FFAu32
 }

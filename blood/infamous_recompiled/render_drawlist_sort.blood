@@ -3,34 +3,41 @@ namespace infamous_recompiled
 // ============================================================================
 // Renderer draw-list introsort (func_00449FC0 + inlined comparator 000B0608)
 //
-// Sorts `count` 8-byte big-endian draw-list entries at `list_ea` in guest
-// memory `vm`. Each entry is { obj_ptr: u32, payload: u32 }; the comparator
-// orders entries by four unsigned 32-bit keys stored on the referenced object:
-//   obj + 0x324, obj + 0x004, obj + 0x328, obj + 0x32C.
+// Sorts `count` big-endian draw-list entries of `size_in` bytes at `list_ea`
+// in guest memory `vm`. Element stride is `size_in` (4..64 bytes); the first
+// four bytes of each element hold a big-endian object pointer.
+//
+// Comparator 000B0608 dereferences both the object and its vtable:
+//   obj_a = be32(vm, ea_a), vt_a = be32(vm, obj_a)
+// and compares, in order, using wrapping signed-32-bit differences:
+//   1. be32(vm, vt_a + 0x324) vs be32(vm, vt_b + 0x324)
+//   2. be32(vm, obj_a + 0x004) vs be32(vm, obj_b + 0x004)
+//   3. be32(vm, vt_a + 0x328) vs be32(vm, vt_b + 0x328)
+//   4. be32(vm, vt_a + 0x32C) vs be32(vm, vt_b + 0x32C)
 //
 // Algorithm: introsort with an iterative explicit stack (no recursion):
-//   - insertion sort for partitions <= 16 entries
-//   - heapsort fallback when depth budget (2 * floor_log2(count)) is exhausted
-//   - median-of-3 pivot with 3-way (Dutch national flag) partitioning
-//   - swaps move complete 8-byte entries (object pointer + payload)
+//   - insertion sort for partitions <= 32 entries (0x20)
+//   - heapsort fallback when the depth budget reaches zero
+//   - median-of-3 pivot for small partitions, ninther for larger ones
+//   - 3-way (Dutch national flag) partitioning around the pivot key
+//   - swaps/moves copy the full `size_in` bytes of each element
+//   - depth budget update matches the lifted `depth/2 + depth/4`
 //
-// Zero heap allocation. Returns 0 on success, -1 if any entry or object key
-// lies outside `vm`.
+// Zero heap allocation. Returns 0 on success, -1 on invalid element size or
+// when any entry, object, or vtable lies outside `vm`.
 // ============================================================================
 
-priv const DRAW_INSERTION_CUTOFF: u32 = 16u32
-priv const DRAW_OBJ_KEY0_OFF: u64 = 0x324u64
+priv const DRAW_INSERTION_CUTOFF: u32 = 32u32
+priv const DRAW_MIN_ELEM_SIZE: u32 = 4u32
+priv const DRAW_MAX_ELEM_SIZE: u32 = 64u32
+priv const DRAW_NINTHER_MIN_LEN: u64 = 64u64
+priv const DRAW_VT_KEY0_OFF: u64 = 0x324u64
 priv const DRAW_OBJ_KEY1_OFF: u64 = 0x004u64
-priv const DRAW_OBJ_KEY2_OFF: u64 = 0x328u64
-priv const DRAW_OBJ_KEY3_OFF: u64 = 0x32Cu64
-priv const DRAW_OBJ_SPAN: u64 = 0x330u64
+priv const DRAW_VT_KEY2_OFF: u64 = 0x328u64
+priv const DRAW_VT_KEY3_OFF: u64 = 0x32Cu64
+priv const DRAW_VT_SPAN: u64 = 0x330u64
+priv const DRAW_OBJ_SPAN: u64 = 0x008u64
 priv const DRAW_STACK_CAP: u64 = 64u64
-
-@derive(Copy)
-priv struct DrawlistEntry {
-    pub obj: u32
-    pub payload: u32
-}
 
 @derive(Copy)
 priv struct DrawlistKey {
@@ -54,58 +61,59 @@ priv fn drawlist_store_be32(mut vm: [u8], off: u64, value: u32) {
 
 @inline
 @overflow(wrap)
-priv fn drawlist_load_entry(vm: [u8], list_off: u64, index: u64) -> DrawlistEntry {
-    let off = list_off + (index << 3u64)
-    DrawlistEntry {
-        obj: drawlist_load_be32(vm, off),
-        payload: drawlist_load_be32(vm, off + 4u64),
-    }
-}
-
-@inline
-@overflow(wrap)
-priv fn drawlist_store_entry(mut vm: [u8], list_off: u64, index: u64, entry: DrawlistEntry) {
-    let off = list_off + (index << 3u64)
-    drawlist_store_be32(mut vm, off, entry.obj)
-    drawlist_store_be32(mut vm, off + 4u64, entry.payload)
-}
-
-@inline
-@overflow(wrap)
-priv fn drawlist_swap_entries(mut vm: [u8], list_off: u64, a: u64, b: u64) {
-    if a == b { return }
-    let entry_a = drawlist_load_entry(vm, list_off, a)
-    let entry_b = drawlist_load_entry(vm, list_off, b)
-    drawlist_store_entry(mut vm, list_off, a, entry_b)
-    drawlist_store_entry(mut vm, list_off, b, entry_a)
-}
-
-@inline
-@overflow(wrap)
 priv fn drawlist_load_key(vm: [u8], obj_ea: u32) -> DrawlistKey {
-    let base = obj_ea.to_u64()
+    let obj_base = obj_ea.to_u64()
+    let vt_base = drawlist_load_be32(vm, obj_base).to_u64()
     DrawlistKey {
-        k0: drawlist_load_be32(vm, base + DRAW_OBJ_KEY0_OFF),
-        k1: drawlist_load_be32(vm, base + DRAW_OBJ_KEY1_OFF),
-        k2: drawlist_load_be32(vm, base + DRAW_OBJ_KEY2_OFF),
-        k3: drawlist_load_be32(vm, base + DRAW_OBJ_KEY3_OFF),
+        k0: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY0_OFF),
+        k1: drawlist_load_be32(vm, obj_base + DRAW_OBJ_KEY1_OFF),
+        k2: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY2_OFF),
+        k3: drawlist_load_be32(vm, vt_base + DRAW_VT_KEY3_OFF),
     }
 }
 
 @inline
 @overflow(wrap)
-priv fn drawlist_entry_key(vm: [u8], list_off: u64, index: u64) -> DrawlistKey {
-    let entry = drawlist_load_entry(vm, list_off, index)
-    drawlist_load_key(vm, entry.obj)
+priv fn drawlist_element_key(vm: [u8], elem_off: u64) -> DrawlistKey {
+    let obj_ea = drawlist_load_be32(vm, elem_off)
+    drawlist_load_key(vm, obj_ea)
 }
 
 @inline
+@overflow(wrap)
 priv fn drawlist_key_compare(a: DrawlistKey, b: DrawlistKey) -> i32 {
-    if a.k0 != b.k0 { return if a.k0 < b.k0 { -1i32 } else { 1i32 } }
-    if a.k1 != b.k1 { return if a.k1 < b.k1 { -1i32 } else { 1i32 } }
-    if a.k2 != b.k2 { return if a.k2 < b.k2 { -1i32 } else { 1i32 } }
-    if a.k3 != b.k3 { return if a.k3 < b.k3 { -1i32 } else { 1i32 } }
+    let d0 = a.k0.wrapping_sub(b.k0)
+    if d0 != 0u32 { return d0.to_i32() }
+    let d1 = a.k1.wrapping_sub(b.k1)
+    if d1 != 0u32 { return d1.to_i32() }
+    let d2 = a.k2.wrapping_sub(b.k2)
+    if d2 != 0u32 { return d2.to_i32() }
+    let d3 = a.k3.wrapping_sub(b.k3)
+    if d3 != 0u32 { return d3.to_i32() }
     0i32
+}
+
+@inline
+priv fn drawlist_median3(a: DrawlistKey, b: DrawlistKey, c: DrawlistKey) -> DrawlistKey {
+    let lo = a
+    let mid = b
+    let hi = c
+    if drawlist_key_compare(lo, mid) > 0i32 {
+        let t = lo
+        lo = mid
+        mid = t
+    }
+    if drawlist_key_compare(mid, hi) > 0i32 {
+        let t = mid
+        mid = hi
+        hi = t
+    }
+    if drawlist_key_compare(lo, mid) > 0i32 {
+        let t = lo
+        lo = mid
+        mid = t
+    }
+    mid
 }
 
 @inline
@@ -119,24 +127,61 @@ priv fn drawlist_floor_log2(value: u32) -> u32 {
 
 @inline
 @overflow(wrap)
-priv fn drawlist_insertion_sort(mut vm: [u8], list_off: u64, lo: u64, hi: u64) {
+priv fn drawlist_swap_elements(mut vm: [u8], list_off: u64, a: u64, b: u64, size: u64) {
+    if a == b { return }
+    let off_a = list_off + a * size
+    let off_b = list_off + b * size
+    let k: u64 = 0u64
+    while k < size {
+        let tmp = vm[off_a + k]
+        vm[off_a + k] = vm[off_b + k]
+        vm[off_b + k] = tmp
+        k += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn drawlist_insertion_sort(
+    mut vm: [u8],
+    list_off: u64,
+    lo: u64,
+    hi: u64,
+    size: u64,
+) {
+    let current: [u8; 64] = [0u8; 64]
     let i: u64 = lo + 1u64
     while i <= hi {
-        let current = drawlist_load_entry(vm, list_off, i)
-        let current_key = drawlist_load_key(vm, current.obj)
+        let cur_off = list_off + i * size
+        let k: u64 = 0u64
+        while k < size {
+            current[k] = vm[cur_off + k]
+            k += 1u64
+        }
+        let current_key = drawlist_element_key(vm, cur_off)
         let j: u64 = i
         let placing = true
         while placing && j > lo {
-            let previous = drawlist_load_entry(vm, list_off, j - 1u64)
-            let previous_key = drawlist_load_key(vm, previous.obj)
-            if drawlist_key_compare(previous_key, current_key) > 0i32 {
-                drawlist_store_entry(mut vm, list_off, j, previous)
+            let prev_off = list_off + (j - 1u64) * size
+            let prev_key = drawlist_element_key(vm, prev_off)
+            if drawlist_key_compare(prev_key, current_key) > 0i32 {
+                let dst_off = list_off + j * size
+                let b: u64 = 0u64
+                while b < size {
+                    vm[dst_off + b] = vm[prev_off + b]
+                    b += 1u64
+                }
                 j -= 1u64
             } else {
                 placing = false
             }
         }
-        drawlist_store_entry(mut vm, list_off, j, current)
+        let dst_off = list_off + j * size
+        let b2: u64 = 0u64
+        while b2 < size {
+            vm[dst_off + b2] = current[b2]
+            b2 += 1u64
+        }
         i += 1u64
     }
 }
@@ -149,10 +194,17 @@ priv fn drawlist_sift_down(
     base: u64,
     root_start: u64,
     end: u64,
+    size: u64,
 ) {
     let root = root_start
-    let root_entry = drawlist_load_entry(vm, list_off, base + root)
-    let root_key = drawlist_load_key(vm, root_entry.obj)
+    let root_off = list_off + (base + root) * size
+    let root_elem: [u8; 64] = [0u8; 64]
+    let rk: u64 = 0u64
+    while rk < size {
+        root_elem[rk] = vm[root_off + rk]
+        rk += 1u64
+    }
+    let root_key = drawlist_element_key(vm, root_off)
     let running = true
     while running {
         let child = root * 2u64 + 1u64
@@ -160,88 +212,134 @@ priv fn drawlist_sift_down(
             running = false
         } else {
             let best_index = child
-            let best_entry = drawlist_load_entry(vm, list_off, base + child)
-            let best_key = drawlist_load_key(vm, best_entry.obj)
+            let best_off = list_off + (base + child) * size
+            let best_key = drawlist_element_key(vm, best_off)
             let right = child + 1u64
             if right <= end {
-                let right_entry = drawlist_load_entry(vm, list_off, base + right)
-                let right_key = drawlist_load_key(vm, right_entry.obj)
+                let right_off = list_off + (base + right) * size
+                let right_key = drawlist_element_key(vm, right_off)
                 if drawlist_key_compare(best_key, right_key) < 0i32 {
                     best_index = right
-                    best_entry = right_entry
+                    best_off = right_off
                     best_key = right_key
                 }
             }
             if drawlist_key_compare(root_key, best_key) < 0i32 {
-                drawlist_store_entry(mut vm, list_off, base + root, best_entry)
+                let root_dst = list_off + (base + root) * size
+                let b: u64 = 0u64
+                while b < size {
+                    vm[root_dst + b] = vm[best_off + b]
+                    b += 1u64
+                }
                 root = best_index
             } else {
                 running = false
             }
         }
     }
-    drawlist_store_entry(mut vm, list_off, base + root, root_entry)
+    let final_dst = list_off + (base + root) * size
+    let b2: u64 = 0u64
+    while b2 < size {
+        vm[final_dst + b2] = root_elem[b2]
+        b2 += 1u64
+    }
 }
 
 @inline
 @overflow(wrap)
-priv fn drawlist_heapsort(mut vm: [u8], list_off: u64, lo: u64, hi: u64) {
+priv fn drawlist_heapsort(mut vm: [u8], list_off: u64, lo: u64, hi: u64, size: u64) {
     if hi <= lo { return }
     let length = hi - lo + 1u64
     let start = length / 2u64
     while start > 0u64 {
         start -= 1u64
-        drawlist_sift_down(mut vm, list_off, lo, start, length - 1u64)
+        drawlist_sift_down(mut vm, list_off, lo, start, length - 1u64, size)
     }
     let end = length - 1u64
     while end > 0u64 {
-        drawlist_swap_entries(mut vm, list_off, lo, lo + end)
+        drawlist_swap_elements(mut vm, list_off, lo, lo + end, size)
         end -= 1u64
-        drawlist_sift_down(mut vm, list_off, lo, 0u64, end)
+        drawlist_sift_down(mut vm, list_off, lo, 0u64, end, size)
     }
 }
 
 @inline
 @overflow(wrap)
-priv fn drawlist_median_of_three_key(mut vm: [u8], list_off: u64, lo: u64, hi: u64) -> DrawlistKey {
-    let mid = lo + ((hi - lo) >> 1u64)
-
-    let lo_key = drawlist_entry_key(vm, list_off, lo)
-    let mid_key = drawlist_entry_key(vm, list_off, mid)
-    if drawlist_key_compare(mid_key, lo_key) < 0i32 {
-        drawlist_swap_entries(mut vm, list_off, lo, mid)
+priv fn drawlist_pivot_key(
+    vm: [u8],
+    list_off: u64,
+    lo: u64,
+    hi: u64,
+    size: u64,
+) -> DrawlistKey {
+    let pivot = drawlist_element_key(vm, list_off + lo * size)
+    let length = hi - lo + 1u64
+    if length >= DRAW_NINTHER_MIN_LEN {
+        let step = (hi - lo) / 8u64
+        let p1 = lo
+        let p2 = lo + step
+        let p3 = lo + step * 2u64
+        let p4 = lo + step * 3u64
+        let p5 = lo + step * 4u64
+        let p6 = lo + step * 5u64
+        let p7 = lo + step * 6u64
+        let p8 = lo + step * 7u64
+        let m1 = drawlist_median3(
+            drawlist_element_key(vm, list_off + p1 * size),
+            drawlist_element_key(vm, list_off + p2 * size),
+            drawlist_element_key(vm, list_off + p3 * size),
+        )
+        let m2 = drawlist_median3(
+            drawlist_element_key(vm, list_off + p4 * size),
+            drawlist_element_key(vm, list_off + p5 * size),
+            drawlist_element_key(vm, list_off + p6 * size),
+        )
+        let m3 = drawlist_median3(
+            drawlist_element_key(vm, list_off + p7 * size),
+            drawlist_element_key(vm, list_off + p8 * size),
+            drawlist_element_key(vm, list_off + hi * size),
+        )
+        pivot = drawlist_median3(m1, m2, m3)
+    } else {
+        let mid = lo + ((hi - lo) >> 1u64)
+        pivot = drawlist_median3(
+            drawlist_element_key(vm, list_off + lo * size),
+            drawlist_element_key(vm, list_off + mid * size),
+            drawlist_element_key(vm, list_off + hi * size),
+        )
     }
-
-    let hi_key = drawlist_entry_key(vm, list_off, hi)
-    let lo_key_now = drawlist_entry_key(vm, list_off, lo)
-    if drawlist_key_compare(hi_key, lo_key_now) < 0i32 {
-        drawlist_swap_entries(mut vm, list_off, lo, hi)
-    }
-
-    let hi_key_now = drawlist_entry_key(vm, list_off, hi)
-    let mid_key_now = drawlist_entry_key(vm, list_off, mid)
-    if drawlist_key_compare(hi_key_now, mid_key_now) < 0i32 {
-        drawlist_swap_entries(mut vm, list_off, mid, hi)
-    }
-
-    drawlist_entry_key(vm, list_off, mid)
+    pivot
 }
 
 @overflow(wrap)
-pub fn native_drawlist_sort_00449fc0(mut vm: [u8], list_ea: u32, count: u32) -> i32 {
+pub fn native_drawlist_sort_00449fc0(
+    mut vm: [u8],
+    list_ea: u32,
+    count: u32,
+    depth_in: u32,
+    size_in: u32,
+) -> i32 {
+    if size_in < DRAW_MIN_ELEM_SIZE || size_in > DRAW_MAX_ELEM_SIZE {
+        return -1i32
+    }
     if count == 0u32 { return 0i32 }
 
     let list_off = list_ea.to_u64()
-    let total_bytes = count.to_u64() << 3u64
+    let size = size_in.to_u64()
+    let total_bytes = count.to_u64() * size
     if list_off + total_bytes > vm.len() { return -1i32 }
 
-    // Validate every referenced object before mutating the list, so an
-    // out-of-bounds object pointer fails cleanly without partial sorting.
+    // Validate every referenced object and vtable before mutating the list, so
+    // an out-of-bounds pointer fails cleanly without partial sorting.
     let checked: u64 = 0u64
     let total_entries = count.to_u64()
     while checked < total_entries {
-        let obj = drawlist_load_be32(vm, list_off + (checked << 3u64))
-        if obj.to_u64() + DRAW_OBJ_SPAN > vm.len() { return -1i32 }
+        let elem_off = list_off + checked * size
+        let obj_ea = drawlist_load_be32(vm, elem_off)
+        let obj_base = obj_ea.to_u64()
+        if obj_base + DRAW_OBJ_SPAN > vm.len() { return -1i32 }
+        let vt_ea = drawlist_load_be32(vm, obj_base)
+        if vt_ea.to_u64() + DRAW_VT_SPAN > vm.len() { return -1i32 }
         checked += 1u64
     }
 
@@ -253,7 +351,7 @@ pub fn native_drawlist_sort_00449fc0(mut vm: [u8], list_ea: u32, count: u32) -> 
     let sp: u64 = 1u64
     stack_lo[0] = 0u32
     stack_hi[0] = count - 1u32
-    stack_depth[0] = 2u32 * drawlist_floor_log2(count)
+    stack_depth[0] = depth_in
 
     while sp > 0u64 {
         sp -= 1u64
@@ -266,33 +364,33 @@ pub fn native_drawlist_sort_00449fc0(mut vm: [u8], list_ea: u32, count: u32) -> 
         if hi > lo {
             let length = hi - lo + 1u64
             if length <= DRAW_INSERTION_CUTOFF.to_u64() {
-                drawlist_insertion_sort(mut vm, list_off, lo, hi)
+                drawlist_insertion_sort(mut vm, list_off, lo, hi, size)
             } else if range_depth == 0u32 {
-                drawlist_heapsort(mut vm, list_off, lo, hi)
+                drawlist_heapsort(mut vm, list_off, lo, hi, size)
             } else {
-                let pivot_key = drawlist_median_of_three_key(mut vm, list_off, lo, hi)
+                let pivot_key = drawlist_pivot_key(vm, list_off, lo, hi, size)
 
                 // Dutch national flag 3-way partition around pivot_key.
                 let lt: i64 = lo.to_i64()
                 let scan: i64 = lt
                 let gt: i64 = hi.to_i64()
                 while scan <= gt {
-                    let entry = drawlist_load_entry(vm, list_off, scan.to_u64())
-                    let key = drawlist_load_key(vm, entry.obj)
+                    let elem_off = list_off + scan.to_u64() * size
+                    let key = drawlist_element_key(vm, elem_off)
                     let order = drawlist_key_compare(key, pivot_key)
                     if order < 0i32 {
-                        drawlist_swap_entries(mut vm, list_off, lt.to_u64(), scan.to_u64())
+                        drawlist_swap_elements(mut vm, list_off, lt.to_u64(), scan.to_u64(), size)
                         lt += 1i64
                         scan += 1i64
                     } else if order > 0i32 {
-                        drawlist_swap_entries(mut vm, list_off, scan.to_u64(), gt.to_u64())
+                        drawlist_swap_elements(mut vm, list_off, scan.to_u64(), gt.to_u64(), size)
                         gt -= 1i64
                     } else {
                         scan += 1i64
                     }
                 }
 
-                let next_depth = range_depth - 1u32
+                let next_depth = (range_depth >> 1u32) + (range_depth >> 2u32)
                 let left_hi = lt - 1i64
                 if left_hi >= lo.to_i64() {
                     if sp < DRAW_STACK_CAP {
@@ -301,7 +399,7 @@ pub fn native_drawlist_sort_00449fc0(mut vm: [u8], list_ea: u32, count: u32) -> 
                         stack_depth[sp] = next_depth
                         sp += 1u64
                     } else {
-                        drawlist_heapsort(mut vm, list_off, lo, left_hi.to_u64())
+                        drawlist_heapsort(mut vm, list_off, lo, left_hi.to_u64(), size)
                     }
                 }
 
@@ -313,7 +411,7 @@ pub fn native_drawlist_sort_00449fc0(mut vm: [u8], list_ea: u32, count: u32) -> 
                         stack_depth[sp] = next_depth
                         sp += 1u64
                     } else {
-                        drawlist_heapsort(mut vm, list_off, right_lo.to_u64(), hi)
+                        drawlist_heapsort(mut vm, list_off, right_lo.to_u64(), hi, size)
                     }
                 }
             }

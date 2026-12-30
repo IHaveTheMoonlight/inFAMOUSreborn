@@ -1960,8 +1960,20 @@ pub fn blood_spu_5334_qaabb_cull(
 
 @export("blood_ppu_drawlist_sort")
 @overflow(wrap)
-pub fn blood_ppu_drawlist_sort(mut vm: [u8], list_ea: u32, count: u32) -> i32 {
-    infamous_recompiled.native_drawlist_sort_00449fc0(mut vm, list_ea, count)
+pub fn blood_ppu_drawlist_sort(
+    mut vm: [u8],
+    list_ea: u32,
+    count: u32,
+    depth_in: u32,
+    size_in: u32,
+) -> i32 {
+    infamous_recompiled.native_drawlist_sort_00449fc0(
+        mut vm,
+        list_ea,
+        count,
+        depth_in,
+        size_in,
+    )
 }
 
 @export("blood_ppu_spurs_stamp_and_zero_done")

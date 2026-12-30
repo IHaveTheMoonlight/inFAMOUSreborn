@@ -112,7 +112,7 @@ typedef int32_t  (*fn_blood_rsx_vtx_bswap_t)(const uint8_t*, size_t, uint8_t*, s
 typedef uint64_t (*fn_blood_rsx_cnt_keys_t)(const uint32_t*, size_t, const uint32_t*, size_t, uint64_t);
 typedef int32_t  (*fn_blood_spu_4210_sort_t)(const uint8_t*, size_t, uint8_t*, size_t, uint8_t*, size_t, uint32_t);
 typedef int64_t  (*fn_blood_spu_5334_cull_t)(const float*, size_t, const float*, size_t, const uint8_t*, size_t, uint8_t*, size_t, uint64_t);
-typedef int32_t  (*fn_blood_ppu_drawlist_sort_t)(uint8_t*, size_t, uint32_t, uint32_t);
+typedef int32_t  (*fn_blood_ppu_drawlist_sort_t)(uint8_t*, size_t, uint32_t, uint32_t, uint32_t, uint32_t);
 typedef int32_t  (*fn_blood_ppu_spurs_stamp_t)(uint8_t*, size_t, uint32_t, uint32_t, uint32_t);
 typedef uint64_t (*fn_blood_ppu_spurs_scan_t)(const uint8_t*, size_t, uint32_t, uint32_t, uint32_t);
 typedef int32_t  (*fn_blood_ppu_spurs_topo_t)(uint8_t*, size_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -1465,11 +1465,11 @@ int blood_hybrid_spu_5334_qaabb_cull(const float planes16[16], const float mat16
     return 1;
 }
 
-int blood_hybrid_ppu_drawlist_sort(u8* vm, size_t vm_len, u32 list_ea, u32 count) {
+int blood_hybrid_ppu_drawlist_sort(u8* vm, size_t vm_len, u32 list_ea, u32 count, u32 depth_in, u32 size_in) {
     if (!vm || vm_len == 0u) return 0;
     BH_GET_FN(s_fn_ppu_drawlist_sort, fn_blood_ppu_drawlist_sort_t);
     BhStatSlot* st = bh_ensure_thread_slot();
-    if (fn(vm, vm_len, list_ea, count) != 0) return 0;
+    if (fn(vm, vm_len, list_ea, count, depth_in, size_in) != 0) return 0;
     bh_stat_inc(st, BH_CAT_CPU);
     return 1;
 }

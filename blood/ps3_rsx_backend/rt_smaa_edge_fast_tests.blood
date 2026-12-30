@@ -1,0 +1,610 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// rt_smaa_edge_fast.blood
+//
+// Every test title contains "rt_smaa_edge" so
+//   blood test ps3_rsx_backend -k rt_smaa_edge
+// runs the complete suite.
+//
+// Every private helper/constant in this file is prefixed with `smaa_t_`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn smaa_t_all_eq_u8(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn smaa_t_slices_eq_u8(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn smaa_t_put_rgba(
+    mut buf: [u8],
+    idx: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let off = idx * 4u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn smaa_t_px_eq(
+    buf: [u8],
+    off: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> bool {
+    buf[off] == r &&
+        buf[off + 1u64] == g &&
+        buf[off + 2u64] == b &&
+        buf[off + 3u64] == a
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn smaa_t_alpha_of(idx: u64) -> u8 {
+    (idx * 13u64 + 5u64).to_u32().to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: SMAA luma edge bitmask detection
+// ----------------------------------------------------------------------------
+
+test "rt_smaa_edge luma flat vertical horizontal and corner bitmasks" {
+    // Flat luma produces zero edges.
+    let flat: [f32; 16] = [0.5f32; 16]
+    let flat_out: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_smaa_luma_edges_2d(
+        flat, mut flat_out, 4u32, 4u32, 0.25f32,
+    ) == 0i32
+    assert smaa_t_all_eq_u8(flat_out, 0u8)
+
+    // Vertical step at x == 2 sets bit 0 (1u8) on column 2.
+    let vert: [f32; 16] = [0.0f32; 16]
+    let vy: u32 = 0u32
+    while vy < 4u32 {
+        let vx: u32 = 0u32
+        while vx < 4u32 {
+            let idx = vy.to_u64() * 4u64 + vx.to_u64()
+            vert[idx] = if vx < 2u32 { 0.0f32 } else { 1.0f32 }
+            vx += 1u32
+        }
+        vy += 1u32
+    }
+    let vert_out: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_smaa_luma_edges_2d(
+        vert, mut vert_out, 4u32, 4u32, 0.5f32,
+    ) == 4i32
+    vy = 0u32
+    while vy < 4u32 {
+        let vx: u32 = 0u32
+        while vx < 4u32 {
+            let idx = vy.to_u64() * 4u64 + vx.to_u64()
+            assert vert_out[idx] == if vx == 2u32 { 1u8 } else { 0u8 }
+            vx += 1u32
+        }
+        vy += 1u32
+    }
+
+    // Horizontal step at y == 2 sets bit 1 (2u8) on row 2.
+    let horiz: [f32; 16] = [0.0f32; 16]
+    let hy: u32 = 0u32
+    while hy < 4u32 {
+        let hx: u32 = 0u32
+        while hx < 4u32 {
+            let idx = hy.to_u64() * 4u64 + hx.to_u64()
+            horiz[idx] = if hy < 2u32 { 0.0f32 } else { 1.0f32 }
+            hx += 1u32
+        }
+        hy += 1u32
+    }
+    let horiz_out: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_smaa_luma_edges_2d(
+        horiz, mut horiz_out, 4u32, 4u32, 0.5f32,
+    ) == 4i32
+    hy = 0u32
+    while hy < 4u32 {
+        let hx: u32 = 0u32
+        while hx < 4u32 {
+            let idx = hy.to_u64() * 4u64 + hx.to_u64()
+            assert horiz_out[idx] == if hy == 2u32 { 2u8 } else { 0u8 }
+            hx += 1u32
+        }
+        hy += 1u32
+    }
+
+    // A lone bright center pixel flags both left and top edges (mask 3u8).
+    let corner: [f32; 9] = [0.0f32; 9]
+    corner[4] = 1.0f32
+    let corner_out: [u8; 9] = [0xAAu8; 9]
+    assert native_rsx_smaa_luma_edges_2d(
+        corner, mut corner_out, 3u32, 3u32, 0.5f32,
+    ) == 3i32
+    assert corner_out[0] == 0u8 && corner_out[1] == 0u8
+    assert corner_out[2] == 0u8 && corner_out[3] == 0u8
+    assert corner_out[4] == 3u8
+    assert corner_out[5] == 1u8
+    assert corner_out[6] == 0u8
+    assert corner_out[7] == 2u8
+    assert corner_out[8] == 0u8
+
+    // A difference exactly equal to threshold still triggers the edge.
+    let eq_luma: [f32; 2] = [0.0f32, 0.5f32]
+    let eq_out: [u8; 2] = [0xAAu8; 2]
+    assert native_rsx_smaa_luma_edges_2d(
+        eq_luma, mut eq_out, 2u32, 1u32, 0.5f32,
+    ) == 1i32
+    assert eq_out[0] == 0u8 && eq_out[1] == 1u8
+
+    // NaN luma samples are sanitized to 0.0 rather than creating edges.
+    let nan_luma: [f32; 4] = [std.f32.NAN, 0.0f32, 0.0f32, 0.0f32]
+    let nan_out: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_smaa_luma_edges_2d(
+        nan_luma, mut nan_out, 2u32, 2u32, 0.1f32,
+    ) == 0i32
+    assert smaa_t_all_eq_u8(nan_out, 0u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: SMAA horizontal span search
+// ----------------------------------------------------------------------------
+
+test "rt_smaa_edge horizontal span exact run max_steps and borders" {
+    // Row 0 has bit 2 set on columns 2..5 only.
+    let edges: [u8; 16] = [0u8; 16]
+    let ex: u32 = 2u32
+    while ex <= 5u32 {
+        edges[ex.to_u64()] = 2u8
+        ex += 1u32
+    }
+    let lr: [u32; 2] = [0xDEADBEEFu32, 0xCAFEBABEu32]
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 8u32, 2u32, 3u32, 0u32, 64u32, mut lr,
+    ) == 3i32
+    assert lr[0] == 1u32 && lr[1] == 2u32
+
+    lr[0] = 0u32
+    lr[1] = 0u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 8u32, 2u32, 2u32, 0u32, 64u32, mut lr,
+    ) == 3i32
+    assert lr[0] == 0u32 && lr[1] == 3u32
+
+    lr[0] = 0u32
+    lr[1] = 0u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 8u32, 2u32, 5u32, 0u32, 64u32, mut lr,
+    ) == 3i32
+    assert lr[0] == 3u32 && lr[1] == 0u32
+
+    // max_steps caps both directions independently.
+    lr[0] = 0u32
+    lr[1] = 0u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 8u32, 2u32, 3u32, 0u32, 1u32, mut lr,
+    ) == 2i32
+    assert lr[0] == 1u32 && lr[1] == 1u32
+
+    lr[0] = 7u32
+    lr[1] = 9u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 8u32, 2u32, 3u32, 0u32, 0u32, mut lr,
+    ) == 0i32
+    assert lr[0] == 0u32 && lr[1] == 0u32
+
+    // Row 1 is all vertical-only (bit 0); it must not extend a horizontal span.
+    let vy: u32 = 0u32
+    while vy < 8u32 {
+        edges[8u64 + vy.to_u64()] = 1u8
+        vy += 1u32
+    }
+    lr[0] = 0u32
+    lr[1] = 0u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 8u32, 2u32, 4u32, 1u32, 64u32, mut lr,
+    ) == 0i32
+    assert lr[0] == 0u32 && lr[1] == 0u32
+
+    // Image borders stop the march even when every pixel has bit 2 set.
+    let full: [u8; 4] = [2u8; 4]
+    assert native_rsx_smaa_search_horiz_span(
+        full, 4u32, 1u32, 0u32, 0u32, 64u32, mut lr,
+    ) == 3i32
+    assert lr[0] == 0u32 && lr[1] == 3u32
+    assert native_rsx_smaa_search_horiz_span(
+        full, 4u32, 1u32, 2u32, 0u32, 64u32, mut lr,
+    ) == 3i32
+    assert lr[0] == 2u32 && lr[1] == 1u32
+    assert native_rsx_smaa_search_horiz_span(
+        full, 4u32, 1u32, 3u32, 0u32, 64u32, mut lr,
+    ) == 3i32
+    assert lr[0] == 3u32 && lr[1] == 0u32
+
+    // max_steps == 64 is accepted on a full 64-wide row.
+    let wide: [u8; 64] = [2u8; 64]
+    assert native_rsx_smaa_search_horiz_span(
+        wide, 64u32, 1u32, 32u32, 0u32, 64u32, mut lr,
+    ) == 63i32
+    assert lr[0] == 32u32 && lr[1] == 31u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: SMAA single-row RGBA8 weighted edge blend
+// ----------------------------------------------------------------------------
+
+test "rt_smaa_edge blend row zero weights copy identically" {
+    let src: [u8; 36] = [0u8; 36]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let off = i * 4u64
+        src[off] = (i * 17u64 + 1u64).to_u32().to_u8()
+        src[off + 1u64] = (i * 29u64 + 2u64).to_u32().to_u8()
+        src[off + 2u64] = (i * 43u64 + 3u64).to_u32().to_u8()
+        src[off + 3u64] = smaa_t_alpha_of(i)
+        i += 1u64
+    }
+
+    let weights: [f32; 12] = [0.0f32; 12]
+    let dst: [u8; 36] = [0x5Au8; 36]
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut dst, 3u32, 3u32, 1u32,
+    ) == 3i32
+    let j: u64 = 0u64
+    while j < 36u64 {
+        if j >= 12u64 && j < 24u64 {
+            assert dst[j] == src[j]
+        } else {
+            assert dst[j] == 0x5Au8
+        }
+        j += 1u64
+    }
+
+    // NaN, negative and zero weights all clamp to 0 on row 0, copying it.
+    let weird: [f32; 12] = [
+        std.f32.NAN, -1.0f32, 0.0f32, 0.0f32,
+        std.f32.NAN, 0.0f32, -0.5f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, std.f32.NAN,
+    ]
+    let dst0: [u8; 36] = [0x5Au8; 36]
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weird, mut dst0, 3u32, 3u32, 0u32,
+    ) == 3i32
+    j = 0u64
+    while j < 36u64 {
+        if j < 12u64 {
+            assert dst0[j] == src[j]
+        } else {
+            assert dst0[j] == 0x5Au8
+        }
+        j += 1u64
+    }
+}
+
+test "rt_smaa_edge blend row horizontal weights smooth and preserve alpha" {
+    let src: [u8; 36] = [0u8; 36]
+    let py: u32 = 0u32
+    while py < 3u32 {
+        let px: u32 = 0u32
+        while px < 3u32 {
+            let idx = py.to_u64() * 3u64 + px.to_u64()
+            let a = smaa_t_alpha_of(idx)
+            if py == 1u32 {
+                let v = (px * 100u32).to_u8()
+                smaa_t_put_rgba(mut src, idx, v, v, v, a)
+            } else {
+                smaa_t_put_rgba(mut src, idx, 50u8, 60u8, 70u8, a)
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    // Row 1: x=0 (0), x=1 (100), x=2 (200). Blend x=1 with wl=0.5, wr=0.25.
+    let weights: [f32; 12] = [0.0f32; 12]
+    weights[4] = 0.5f32
+    weights[5] = 0.25f32
+    let dst: [u8; 36] = [0x5Au8; 36]
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut dst, 3u32, 3u32, 1u32,
+    ) == 3i32
+
+    // Expected: (100 + 0.5*0 + 0.25*200) / 1.75 = 85.714 -> 86.
+    let center_off = (1u64 * 3u64 + 1u64) * 4u64
+    assert smaa_t_px_eq(dst, center_off, 86u8, 86u8, 86u8, smaa_t_alpha_of(4u64))
+    // Unweighted pixels in row 1 copy through with their own alpha.
+    assert smaa_t_px_eq(
+        dst, 12u64,
+        src[12u64], src[13u64], src[14u64], smaa_t_alpha_of(3u64),
+    )
+    assert smaa_t_px_eq(
+        dst, 20u64,
+        src[20u64], src[21u64], src[22u64], smaa_t_alpha_of(5u64),
+    )
+    // Other rows stay untouched.
+    let j: u64 = 0u64
+    while j < 36u64 {
+        if j < 12u64 || j >= 24u64 {
+            assert dst[j] == 0x5Au8
+        }
+        j += 1u64
+    }
+
+    // Clamped edge coordinates: at the top-left corner, wl=1 and wt=1 both
+    // sample the center pixel itself, so the blend equals the center exactly.
+    let src2: [u8; 16] = [0u8; 16]
+    smaa_t_put_rgba(mut src2, 0u64, 10u8, 20u8, 30u8, 40u8)
+    smaa_t_put_rgba(mut src2, 1u64, 200u8, 210u8, 220u8, 230u8)
+    smaa_t_put_rgba(mut src2, 2u64, 90u8, 80u8, 70u8, 60u8)
+    smaa_t_put_rgba(mut src2, 3u64, 5u8, 6u8, 7u8, 8u8)
+    let w2: [f32; 8] = [
+        1.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    ]
+    let dst2: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_smaa_blend_row_rgba8(
+        src2, w2, mut dst2, 2u32, 2u32, 0u32,
+    ) == 2i32
+    assert smaa_t_px_eq(dst2, 0u64, 10u8, 20u8, 30u8, 40u8)
+    assert smaa_t_px_eq(dst2, 4u64, 200u8, 210u8, 220u8, 230u8)
+}
+
+// ----------------------------------------------------------------------------
+// OOB / invalid parameter rejection
+// ----------------------------------------------------------------------------
+
+test "rt_smaa_edge rejects oob bad threshold NaN and y out of range" {
+    let luma: [f32; 4] = [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+    let out: [u8; 4] = [0xAAu8; 4]
+    // threshold <= 0 / non-finite / NaN.
+    let bad_thresholds: [f32; 6] = [
+        0.0f32,
+        -0.5f32,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        -1.0e9f32,
+    ]
+    let ti: u64 = 0u64
+    while ti < 6u64 {
+        assert native_rsx_smaa_luma_edges_2d(
+            luma, mut out, 2u32, 2u32, bad_thresholds[ti],
+        ) == -1i32
+        assert smaa_t_all_eq_u8(out, 0xAAu8)
+        ti += 1u64
+    }
+    // OOB dimensions and short slices.
+    assert native_rsx_smaa_luma_edges_2d(
+        luma, mut out, 0u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(out, 0xAAu8)
+    assert native_rsx_smaa_luma_edges_2d(
+        luma, mut out, 2u32, 0u32, 1.0f32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(out, 0xAAu8)
+    let short_luma: [f32; 3] = [0.0f32; 3]
+    assert native_rsx_smaa_luma_edges_2d(
+        short_luma, mut out, 2u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(out, 0xAAu8)
+    let short_out: [u8; 3] = [0xAAu8; 3]
+    assert native_rsx_smaa_luma_edges_2d(
+        luma, mut short_out, 2u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(short_out, 0xAAu8)
+    assert native_rsx_smaa_luma_edges_2d(
+        luma, mut out, 65536u32, 65536u32, 1.0f32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(out, 0xAAu8)
+    assert native_rsx_smaa_luma_edges_2d(
+        luma, mut out, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 1.0f32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(out, 0xAAu8)
+
+    // Kernel 2: bounds, max_steps > 64 and short buffers leave out_lr2 intact.
+    let edges: [u8; 4] = [2u8; 4]
+    let lr: [u32; 3] = [0x11111111u32, 0x22222222u32, 0x33333333u32]
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 2u32, 2u32, 0u32, 0u32, 64u32, mut lr,
+    ) == 1i32
+    lr[0] = 0x11111111u32
+    lr[1] = 0x22222222u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 0u32, 2u32, 0u32, 0u32, 8u32, mut lr,
+    ) == -1i32
+    assert lr[0] == 0x11111111u32 && lr[1] == 0x22222222u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 2u32, 0u32, 0u32, 0u32, 8u32, mut lr,
+    ) == -1i32
+    assert lr[0] == 0x11111111u32 && lr[1] == 0x22222222u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 2u32, 2u32, 2u32, 0u32, 8u32, mut lr,
+    ) == -1i32
+    assert lr[0] == 0x11111111u32 && lr[1] == 0x22222222u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 2u32, 2u32, 0u32, 2u32, 8u32, mut lr,
+    ) == -1i32
+    assert lr[0] == 0x11111111u32 && lr[1] == 0x22222222u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 2u32, 2u32, 0u32, 0u32, 65u32, mut lr,
+    ) == -1i32
+    assert lr[0] == 0x11111111u32 && lr[1] == 0x22222222u32
+    let short_edges: [u8; 3] = [2u8; 3]
+    assert native_rsx_smaa_search_horiz_span(
+        short_edges, 2u32, 2u32, 0u32, 0u32, 8u32, mut lr,
+    ) == -1i32
+    assert lr[0] == 0x11111111u32 && lr[1] == 0x22222222u32
+    let lr_short: [u32; 1] = [0x44444444u32]
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 2u32, 2u32, 0u32, 0u32, 8u32, mut lr_short,
+    ) == -1i32
+    assert lr_short[0] == 0x44444444u32
+    assert native_rsx_smaa_search_horiz_span(
+        edges, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0u32, 0u32, 8u32, mut lr,
+    ) == -1i32
+    assert lr[0] == 0x11111111u32 && lr[1] == 0x22222222u32
+
+    // Kernel 3: y >= h, zero dims, short slices and overflow dimensions.
+    let src: [u8; 16] = [0u8; 16]
+    let weights: [f32; 8] = [0.0f32; 8]
+    let dst: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut dst, 2u32, 2u32, 2u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(dst, 0xAAu8)
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut dst, 0u32, 2u32, 0u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(dst, 0xAAu8)
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut dst, 2u32, 0u32, 0u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(dst, 0xAAu8)
+    let short_src: [u8; 15] = [0u8; 15]
+    assert native_rsx_smaa_blend_row_rgba8(
+        short_src, weights, mut dst, 2u32, 2u32, 0u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(dst, 0xAAu8)
+    let short_dst: [u8; 15] = [0xAAu8; 15]
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut short_dst, 2u32, 2u32, 0u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(short_dst, 0xAAu8)
+    let short_weights: [f32; 7] = [0.0f32; 7]
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, short_weights, mut dst, 2u32, 2u32, 0u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(dst, 0xAAu8)
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut dst, 65536u32, 65536u32, 0u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(dst, 0xAAu8)
+    assert native_rsx_smaa_blend_row_rgba8(
+        src, weights, mut dst, 0xFFFFFFFFu32, 2u32, 0u32,
+    ) == -1i32
+    assert smaa_t_all_eq_u8(dst, 0xAAu8)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn smaa_t_zero_alloc_edges(
+    luma: [f32],
+    mut out_edges: [u8],
+    w: u32,
+    h: u32,
+    threshold: f32,
+) -> i32 {
+    native_rsx_smaa_luma_edges_2d(luma, mut out_edges, w, h, threshold)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smaa_t_zero_alloc_span(
+    edges: [u8],
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    max_steps: u32,
+    mut out_lr2: [u32],
+) -> i32 {
+    native_rsx_smaa_search_horiz_span(
+        edges, w, h, x, y, max_steps, mut out_lr2,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn smaa_t_zero_alloc_blend(
+    src_rgba: [u8],
+    edge_weights4: [f32],
+    mut dst_rgba: [u8],
+    w: u32,
+    h: u32,
+    y: u32,
+) -> i32 {
+    native_rsx_smaa_blend_row_rgba8(
+        src_rgba, edge_weights4, mut dst_rgba, w, h, y,
+    )
+}
+
+test "rt_smaa_edge kernels run under @budget(max_heap_allocs: 0)" {
+    // 3x3 horizontal step at y == 1 (top row 0.0, rows 1..2 1.0).
+    let luma: [f32; 9] = [0.0f32; 9]
+    let ly: u32 = 0u32
+    while ly < 3u32 {
+        let lx: u32 = 0u32
+        while lx < 3u32 {
+            let idx = ly.to_u64() * 3u64 + lx.to_u64()
+            luma[idx] = if ly < 1u32 { 0.0f32 } else { 1.0f32 }
+            lx += 1u32
+        }
+        ly += 1u32
+    }
+    let edges: [u8; 9] = [0xAAu8; 9]
+    assert smaa_t_zero_alloc_edges(
+        luma, mut edges, 3u32, 3u32, 0.5f32,
+    ) == 3i32
+    assert edges[3] == 2u8 && edges[4] == 2u8 && edges[5] == 2u8
+    assert edges[0] == 0u8 && edges[8] == 0u8
+
+    let lr: [u32; 2] = [0u32; 2]
+    assert smaa_t_zero_alloc_span(
+        edges, 3u32, 3u32, 1u32, 1u32, 8u32, mut lr,
+    ) == 2i32
+    assert lr[0] == 1u32 && lr[1] == 1u32
+
+    let src: [u8; 36] = [0u8; 36]
+    let sy: u32 = 0u32
+    while sy < 3u32 {
+        let sx: u32 = 0u32
+        while sx < 3u32 {
+            let idx = sy.to_u64() * 3u64 + sx.to_u64()
+            let v = if sy == 1u32 { (sx * 100u32).to_u8() } else { 50u8 }
+            smaa_t_put_rgba(mut src, idx, v, v, v, 0xA5u8)
+            sx += 1u32
+        }
+        sy += 1u32
+    }
+    let weights: [f32; 12] = [0.0f32; 12]
+    weights[4] = 0.5f32
+    weights[5] = 0.25f32
+    let dst: [u8; 36] = [0x5Au8; 36]
+    assert smaa_t_zero_alloc_blend(
+        src, weights, mut dst, 3u32, 3u32, 1u32,
+    ) == 3i32
+    let coff = (1u64 * 3u64 + 1u64) * 4u64
+    assert smaa_t_px_eq(dst, coff, 86u8, 86u8, 86u8, 0xA5u8)
+}

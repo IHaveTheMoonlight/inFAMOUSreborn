@@ -1,0 +1,344 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX SMAA edge-detection, horizontal span-search and row-blend
+// kernels.
+//
+// 100% hardware-agnostic and zero-allocation: only portable scalar
+// `std.f32` / `std.u32` operations are used. No architecture- or
+// vendor-specific intrinsics are referenced, so the same kernels run unchanged
+// on D3D12, Vulkan, Metal and software backends:
+//   1. Luma-plane edge bitmask detection (vertical left / horizontal top).
+//   2. Horizontal edge span search with bounded step count.
+//   3. Single-row RGBA8 four-neighbor weighted edge blend.
+//
+// Every kernel validates all slice bounds and scalar parameters before any
+// destination element is written. Rejected calls return -1 and leave caller
+// buffers untouched.
+// ============================================================================
+
+priv const smaa_k_MAX_STEPS: u32 = 64u32
+priv const smaa_k_EDGE_HORIZ: u8 = 2u8
+priv const smaa_k_WSUM_EPS: f32 = 1.0e-6f32
+
+// ----------------------------------------------------------------------------
+// Replace NaN with 0.0 while preserving every other value (including +/-Inf).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn smaa_k_sanitize_f32(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Clamp an edge weight to [0.0, 1.0]; NaN maps to 0.0.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn smaa_k_clamp_weight(v: f32) -> f32 {
+    let safe = smaa_k_sanitize_f32(v)
+    std.f32.clamp(safe, 0.0f32, 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Clamp a finite f32 to [0.0, 255.0] and round half-up to u8.
+// NaN maps to 0, values outside [0, 255] saturate.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn smaa_k_round_u8(v: f32) -> u8 {
+    let safe = smaa_k_sanitize_f32(v)
+    let clamped = std.f32.clamp(safe, 0.0f32, 255.0f32)
+    std.f32.to_u32_sat(clamped + 0.5f32).to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Blend one RGBA8 channel from the center and four edge-clamped neighbors:
+//   out = (center + wl*left + wr*right + wt*top + wb*bottom) / denom
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn smaa_k_blend_channel(
+    center: u8,
+    left: u8,
+    right: u8,
+    top: u8,
+    bottom: u8,
+    wl: f32,
+    wr: f32,
+    wt: f32,
+    wb: f32,
+    denom: f32,
+) -> u8 {
+    let v = (center.to_f32() +
+        wl * left.to_f32() +
+        wr * right.to_f32() +
+        wt * top.to_f32() +
+        wb * bottom.to_f32()) / denom
+    smaa_k_round_u8(v)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: SMAA luma edge bitmask detection.
+//
+// `luma` holds width * height row-major f32 luma values; NaN samples are
+// sanitized to 0.0 before comparison. For each pixel (x, y):
+//   left = (max(x - 1, 0), y), dl = |c - left|
+//   top  = (x, max(y - 1, 0)), dt = |c - top|
+// Bit 0 (1) is set when dl >= threshold (vertical edge on the left) and bit 1
+// (2) is set when dt >= threshold (horizontal edge on the top). The bitmask is
+// written to out_edges[y * w + x].
+//
+// Returns the total number of edge pixels (mask != 0), or -1 when a dimension
+// is zero, threshold is non-finite or <= 0.0, the pixel count overflows i32,
+// or either slice is too short (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_smaa_luma_edges_2d(
+    luma: [f32],
+    mut out_edges: [u8],
+    w: u32,
+    h: u32,
+    threshold: f32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(threshold) || !(threshold > 0.0f32) {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let pixels = w64 * h64
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if luma.len() < pixels || out_edges.len() < pixels {
+        return -1i32
+    }
+
+    let edges: u64 = 0u64
+    let y: u32 = 0u32
+    while y < h {
+        let y64 = y.to_u64()
+        let row = y64 * w64
+        let yt = if y == 0u32 { 0u32 } else { y - 1u32 }
+        let row_t = yt.to_u64() * w64
+        let x: u32 = 0u32
+        while x < w {
+            let x64 = x.to_u64()
+            let idx = row + x64
+            let c = smaa_k_sanitize_f32(luma[idx])
+            let xl = if x == 0u32 { 0u32 } else { x - 1u32 }
+            let l = smaa_k_sanitize_f32(luma[row + xl.to_u64()])
+            let t = smaa_k_sanitize_f32(luma[row_t + x64])
+            let dl = std.f32.abs(c - l)
+            let dt = std.f32.abs(c - t)
+            let bit0 = if dl >= threshold { 1u8 } else { 0u8 }
+            let bit1 = if dt >= threshold { 2u8 } else { 0u8 }
+            let mask = bit0 | bit1
+            out_edges[idx] = mask
+            if mask != 0u8 {
+                edges += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    edges.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: SMAA horizontal edge span search.
+//
+// Starting from (x, y), march left one pixel at a time for at most max_steps
+// steps while the candidate pixel lies inside [0, w) and has bit 1 (2u8) set
+// in `edges`. left_dist counts the consecutive horizontal-edge pixels to the
+// left of x. The right march counts consecutive horizontal-edge pixels to the
+// right of x in the same way. The two distances are written to out_lr2[0] and
+// out_lr2[1].
+//
+// Returns left_dist + right_dist, or -1 when a dimension is zero, (x, y) is
+// outside the image, max_steps > 64, edges is shorter than w * h, or out_lr2
+// has fewer than 2 slots (out_lr2 untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_smaa_search_horiz_span(
+    edges: [u8],
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    max_steps: u32,
+    mut out_lr2: [u32],
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if x >= w || y >= h {
+        return -1i32
+    }
+    if max_steps > smaa_k_MAX_STEPS {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let pixels = w64 * h.to_u64()
+    if edges.len() < pixels || out_lr2.len() < 2u64 {
+        return -1i32
+    }
+
+    let row = y.to_u64() * w64
+    let left_dist: u32 = 0u32
+    let cx: u32 = x
+    while left_dist < max_steps && cx > 0u32 {
+        cx -= 1u32
+        if (edges[row + cx.to_u64()] & smaa_k_EDGE_HORIZ) == 0u8 {
+            break
+        }
+        left_dist += 1u32
+    }
+
+    let right_dist: u32 = 0u32
+    cx = x
+    while right_dist < max_steps && cx < w - 1u32 {
+        cx += 1u32
+        if (edges[row + cx.to_u64()] & smaa_k_EDGE_HORIZ) == 0u8 {
+            break
+        }
+        right_dist += 1u32
+    }
+
+    out_lr2[0] = left_dist
+    out_lr2[1] = right_dist
+    (left_dist + right_dist).to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: SMAA single-row RGBA8 weighted edge blend.
+//
+// For each pixel x in [0, w) of row y, four weights are read from
+// edge_weights4[x * 4 .. x * 4 + 4] as (wl, wr, wt, wb), each sanitized
+// (NaN -> 0.0) and clamped to [0.0, 1.0]. Let wsum = wl + wr + wt + wb.
+// When wsum <= 1e-6 the source pixel is copied byte-for-byte. Otherwise each
+// RGB channel is blended as
+//   (center + wl*left + wr*right + wt*top + wb*bottom) / (1.0 + wsum)
+// using edge-clamped neighbor coordinates and rounded to u8 [0..255]. The
+// center alpha byte is preserved unchanged.
+//
+// Returns w, or -1 when a dimension is zero, y >= h, the pixel count or width
+// overflows i32, or any slice is too short (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_smaa_blend_row_rgba8(
+    src_rgba: [u8],
+    edge_weights4: [f32],
+    mut dst_rgba: [u8],
+    w: u32,
+    h: u32,
+    y: u32,
+) -> i32 {
+    if w < 1u32 || h < 1u32 {
+        return -1i32
+    }
+    if y >= h {
+        return -1i32
+    }
+    if w > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let w64 = w.to_u64()
+    let h64 = h.to_u64()
+    let pixels = w64 * h64
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let bytes = pixels * 4u64
+    let weight_count = w64 * 4u64
+    if src_rgba.len() < bytes ||
+        dst_rgba.len() < bytes ||
+        edge_weights4.len() < weight_count {
+        return -1i32
+    }
+
+    let row = y.to_u64() * w64
+    let yt = if y == 0u32 { 0u32 } else { y - 1u32 }
+    let yb = if y + 1u32 >= h { h - 1u32 } else { y + 1u32 }
+    let row_t = yt.to_u64() * w64
+    let row_b = yb.to_u64() * w64
+
+    let x: u32 = 0u32
+    while x < w {
+        let x64 = x.to_u64()
+        let woff = x64 * 4u64
+        let wl = smaa_k_clamp_weight(edge_weights4[woff])
+        let wr = smaa_k_clamp_weight(edge_weights4[woff + 1u64])
+        let wt = smaa_k_clamp_weight(edge_weights4[woff + 2u64])
+        let wb = smaa_k_clamp_weight(edge_weights4[woff + 3u64])
+        let wsum = wl + wr + wt + wb
+        let idx = row + x64
+        let coff = idx * 4u64
+        if wsum <= smaa_k_WSUM_EPS {
+            dst_rgba[coff] = src_rgba[coff]
+            dst_rgba[coff + 1u64] = src_rgba[coff + 1u64]
+            dst_rgba[coff + 2u64] = src_rgba[coff + 2u64]
+            dst_rgba[coff + 3u64] = src_rgba[coff + 3u64]
+        } else {
+            let xl = if x == 0u32 { 0u32 } else { x - 1u32 }
+            let xr = if x + 1u32 >= w { w - 1u32 } else { x + 1u32 }
+            let loff = (row + xl.to_u64()) * 4u64
+            let roff = (row + xr.to_u64()) * 4u64
+            let toff = (row_t + x64) * 4u64
+            let boff = (row_b + x64) * 4u64
+            let denom = 1.0f32 + wsum
+            dst_rgba[coff] = smaa_k_blend_channel(
+                src_rgba[coff],
+                src_rgba[loff],
+                src_rgba[roff],
+                src_rgba[toff],
+                src_rgba[boff],
+                wl,
+                wr,
+                wt,
+                wb,
+                denom,
+            )
+            dst_rgba[coff + 1u64] = smaa_k_blend_channel(
+                src_rgba[coff + 1u64],
+                src_rgba[loff + 1u64],
+                src_rgba[roff + 1u64],
+                src_rgba[toff + 1u64],
+                src_rgba[boff + 1u64],
+                wl,
+                wr,
+                wt,
+                wb,
+                denom,
+            )
+            dst_rgba[coff + 2u64] = smaa_k_blend_channel(
+                src_rgba[coff + 2u64],
+                src_rgba[loff + 2u64],
+                src_rgba[roff + 2u64],
+                src_rgba[toff + 2u64],
+                src_rgba[boff + 2u64],
+                wl,
+                wr,
+                wt,
+                wb,
+                denom,
+            )
+            dst_rgba[coff + 3u64] = src_rgba[coff + 3u64]
+        }
+        x += 1u32
+    }
+    w.to_i32()
+}

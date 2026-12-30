@@ -1,0 +1,305 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for portable PPU native hot
+// kernels from infamous_recompiled.
+//
+// C/C++ callers fetch the raw C function pointers once at init via
+// blood_ppu_hot_fast_kernel_addr(slot) and invoke them directly on the hot
+// path without the @export trap-firewall prologue.  All wrappers are
+// pure-memory, allocation-free and only use C-ABI-compatible parameter and
+// return types (i32/u32/u64/f32/slices).  Struct/tuple kernel results are
+// unpacked into caller-provided mutable [u32] out slices.
+// ============================================================================
+
+extern service PpuHotFastKernels {
+    @c_symbol("blood_ppu_hot_003d6130_emit_fast")
+    fn ppu_hot_003d6130_emit_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32) -> i32>
+    @c_symbol("blood_ppu_hot_0041aa70_copy_fast")
+    fn ppu_hot_0041aa70_copy_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32) -> i32>
+    @c_symbol("blood_ppu_hot_0041dc00_poll_fast")
+    fn ppu_hot_0041dc00_poll_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> i32>
+    @c_symbol("blood_ppu_hot_0025e418_tag_fast")
+    fn ppu_hot_0025e418_tag_fast() -> std.ffi.CFn<fn(u32) -> u32>
+    @c_symbol("blood_ppu_hot_0025e418_emit_item_fast")
+    fn ppu_hot_0025e418_emit_item_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_ppu_hot_00207d10_insert_fast")
+    fn ppu_hot_00207d10_insert_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32) -> u32>
+    @c_symbol("blood_ppu_hot_00354780_active_fast")
+    fn ppu_hot_00354780_active_fast() -> std.ffi.CFn<fn([u8], u32) -> u32>
+    @c_symbol("blood_ppu_hot_004841f0_hash_fast")
+    fn ppu_hot_004841f0_hash_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32) -> u32>
+    @c_symbol("blood_ppu_hot_004841f0_bucket_fast")
+    fn ppu_hot_004841f0_bucket_fast() -> std.ffi.CFn<fn(u32, u32) -> u32>
+    @c_symbol("blood_ppu_hot_00387640_remap_fast")
+    fn ppu_hot_00387640_remap_fast() -> std.ffi.CFn<fn(u32, u32, u32) -> u32>
+    @c_symbol("blood_ppu_hot_0037f258_gram_fast")
+    fn ppu_hot_0037f258_gram_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32) -> i32>
+    @c_symbol("blood_ppu_hot_00362588_queue_fast")
+    fn ppu_hot_00362588_queue_fast() -> std.ffi.CFn<fn(mut [u8], u32, mut [u32]) -> i32>
+}
+
+@c_fn("blood_ppu_hot_003d6130_emit_fast", signal_safe: true)
+pub fn blood_ppu_hot_003d6130_emit_fast_impl(
+    mut vm: [u8],
+    cmd_obj_ea: u32,
+    count_u8: u32,
+    src_ea: u32,
+) -> i32 {
+    infamous_recompiled.native_ppu_003d6130_emit(
+        mut vm,
+        cmd_obj_ea,
+        count_u8,
+        src_ea,
+    )
+}
+
+@c_fn("blood_ppu_hot_0041aa70_copy_fast", signal_safe: true)
+pub fn blood_ppu_hot_0041aa70_copy_fast_impl(
+    mut vm: [u8],
+    dst_ea: u32,
+    src_ea: u32,
+) -> i32 {
+    infamous_recompiled.native_ppu_0041aa70_copy_packet(mut vm, dst_ea, src_ea)
+}
+
+@c_fn("blood_ppu_hot_0041dc00_poll_fast", signal_safe: true)
+pub fn blood_ppu_hot_0041dc00_poll_fast_impl(
+    vm: [u8],
+    desc_ea: u32,
+    info_ea: u32,
+) -> i32 {
+    infamous_recompiled.native_ppu_0041dc00_drain_poll(vm, desc_ea, info_ea)
+}
+
+@c_fn("blood_ppu_hot_0025e418_tag_fast", signal_safe: true)
+pub fn blood_ppu_hot_0025e418_tag_fast_impl(sum: u32) -> u32 {
+    infamous_recompiled.native_ppu_0025E418_header_tag(sum)
+}
+
+@c_fn("blood_ppu_hot_0025e418_emit_item_fast", signal_safe: true)
+pub fn blood_ppu_hot_0025e418_emit_item_fast_impl(
+    mut vm: [u8],
+    item_ea: u32,
+    toc_ea: u32,
+    rect_ea: u32,
+    packet_src_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    let r = infamous_recompiled.native_ppu_0025E418_emit_item(
+        mut vm,
+        item_ea,
+        toc_ea,
+        rect_ea,
+        packet_src_ea,
+    )
+    if out.len() >= 3u64 {
+        out[0] = if r.ok { 1u32 } else { 0u32 }
+        out[1] = if r.special_range { 1u32 } else { 0u32 }
+        out[2] = r.constants_emitted
+    }
+    if r.ok { 1i32 } else { 0i32 }
+}
+
+@c_fn("blood_ppu_hot_00207d10_insert_fast", signal_safe: true)
+pub fn blood_ppu_hot_00207d10_insert_fast_impl(
+    mut vm: [u8],
+    base_ea: u32,
+    end_ea: u32,
+    bucket_index: u32,
+) -> u32 {
+    infamous_recompiled.native_ppu_00207D10_sorted_insert(
+        mut vm,
+        base_ea,
+        end_ea,
+        bucket_index,
+    )
+}
+
+@c_fn("blood_ppu_hot_00354780_active_fast", signal_safe: true)
+pub fn blood_ppu_hot_00354780_active_fast_impl(
+    vm: [u8],
+    self_ea: u32,
+) -> u32 {
+    infamous_recompiled.native_ppu_00354780_active_ptr(vm, self_ea)
+}
+
+@c_fn("blood_ppu_hot_004841f0_hash_fast", signal_safe: true)
+pub fn blood_ppu_hot_004841f0_hash_fast_impl(
+    k0: u32,
+    k1: u32,
+    k2: u32,
+    k3: u32,
+) -> u32 {
+    infamous_recompiled.native_ppu_004841f0_hash(k0, k1, k2, k3)
+}
+
+@c_fn("blood_ppu_hot_004841f0_bucket_fast", signal_safe: true)
+pub fn blood_ppu_hot_004841f0_bucket_fast_impl(
+    hash: u32,
+    bucket_count: u32,
+) -> u32 {
+    infamous_recompiled.native_ppu_004841f0_bucket_byte_offset(hash, bucket_count)
+}
+
+@c_fn("blood_ppu_hot_00387640_remap_fast", signal_safe: true)
+pub fn blood_ppu_hot_00387640_remap_fast_impl(
+    lo: u32,
+    hi: u32,
+    raw: u32,
+) -> u32 {
+    infamous_recompiled.native_ppu_00387640_remap(lo, hi, raw)
+}
+
+@c_fn("blood_ppu_hot_0037f258_gram_fast", signal_safe: true)
+pub fn blood_ppu_hot_0037f258_gram_fast_impl(
+    mut vm: [u8],
+    src_ea: u32,
+    dst_ea: u32,
+) -> i32 {
+    infamous_recompiled.native_ppu_0037f258_gram_matrix(mut vm, src_ea, dst_ea)
+}
+
+@c_fn("blood_ppu_hot_00362588_queue_fast", signal_safe: true)
+pub fn blood_ppu_hot_00362588_queue_fast_impl(
+    mut vm: [u8],
+    obj_ea: u32,
+    mut out: [u32],
+) -> i32 {
+    let (ok, value, entry_ea) = infamous_recompiled.native_ppu_00362588_queue_append(
+        mut vm,
+        obj_ea,
+    )
+    if out.len() >= 3u64 {
+        out[0] = if ok { 1u32 } else { 0u32 }
+        out[1] = value
+        out[2] = entry_ea
+    }
+    if ok { 1i32 } else { 0i32 }
+}
+
+@export("blood_ppu_hot_fast_kernel_addr")
+pub fn blood_ppu_hot_fast_kernel_addr(slot: u32) -> u64 needs { PpuHotFastKernels } {
+    match slot {
+        0u32 => PpuHotFastKernels.ppu_hot_003d6130_emit_fast().raw(),
+        1u32 => PpuHotFastKernels.ppu_hot_0041aa70_copy_fast().raw(),
+        2u32 => PpuHotFastKernels.ppu_hot_0041dc00_poll_fast().raw(),
+        3u32 => PpuHotFastKernels.ppu_hot_0025e418_tag_fast().raw(),
+        4u32 => PpuHotFastKernels.ppu_hot_0025e418_emit_item_fast().raw(),
+        5u32 => PpuHotFastKernels.ppu_hot_00207d10_insert_fast().raw(),
+        6u32 => PpuHotFastKernels.ppu_hot_00354780_active_fast().raw(),
+        7u32 => PpuHotFastKernels.ppu_hot_004841f0_hash_fast().raw(),
+        8u32 => PpuHotFastKernels.ppu_hot_004841f0_bucket_fast().raw(),
+        9u32 => PpuHotFastKernels.ppu_hot_00387640_remap_fast().raw(),
+        10u32 => PpuHotFastKernels.ppu_hot_0037f258_gram_fast().raw(),
+        11u32 => PpuHotFastKernels.ppu_hot_00362588_queue_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_ppu_hot_fast_kernel_count")
+pub fn blood_ppu_hot_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ----------------------------------------------------------------------------
+// Test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppuh_br_put_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppuh_br_get_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+test "ppu_hot_fast_bridge count is 12 and addresses cover slots 0..11" {
+    assert blood_ppu_hot_fast_kernel_count() == 12u32
+
+    provide { PpuHotFastKernels } {
+        let s: u32 = 0u32
+        while s < 12u32 {
+            assert blood_ppu_hot_fast_kernel_addr(s) != 0u64
+            s += 1u32
+        }
+        assert blood_ppu_hot_fast_kernel_addr(12u32) == 0u64
+        assert blood_ppu_hot_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "ppu_hot_fast_bridge scalar wrapper smoke" {
+    assert blood_ppu_hot_0025e418_tag_fast_impl(0u32) == 0u32
+    assert blood_ppu_hot_0025e418_tag_fast_impl(0x2Fu32) == 0x2F000000u32
+    assert blood_ppu_hot_0025e418_tag_fast_impl(0x30u32) == 0x30000000u32
+
+    assert blood_ppu_hot_004841f0_hash_fast_impl(1u32, 2u32, 3u32, 4u32) == 4u32
+    assert blood_ppu_hot_004841f0_bucket_fast_impl(10u32, 3u32) == 4u32
+
+    assert blood_ppu_hot_00387640_remap_fast_impl(10u32, 20u32, 25u32) == 13u32
+}
+
+test "ppu_hot_fast_bridge memory wrapper smoke" {
+    let vm: [u8; 256] = [0u8; 256]
+
+    // 00207D10 sorted_insert: single entry range is a no-op returning 0.
+    assert blood_ppu_hot_00207d10_insert_fast_impl(mut vm, 0x10u32, 0x10u32, 0u32) == 0u32
+
+    // 00354780 active_ptr: null object field returns 0.
+    assert blood_ppu_hot_00354780_active_fast_impl(vm, 0x20u32) == 0u32
+
+    // 0041DC00 drain_poll: null spurs descriptor returns DONE (0).
+    assert blood_ppu_hot_0041dc00_poll_fast_impl(vm, 0x30u32, 0x40u32) == 0i32
+
+    // 003D6130 emit: zero-count command list succeeds with no writes.
+    ppuh_br_put_be32(mut vm, 0x54u64, 0x00000200u32)
+    ppuh_br_put_be32(mut vm, 0x58u64, 0x00000080u32)
+    assert blood_ppu_hot_003d6130_emit_fast_impl(mut vm, 0x50u32, 0u32, 0x60u32) == 1i32
+
+    // 0041AA70 copy_packet: truncated destination struct falls back (-1).
+    let tiny: [u8; 4] = [0u8; 4]
+    assert blood_ppu_hot_0041aa70_copy_fast_impl(mut tiny, 0u32, 0u32) == -1i32
+
+    // 004841F0 / 0037F258 gram matrix: 4x4 all-ones matrix -> all 4.0f.
+    let mat: [u8; 256] = [0u8; 256]
+    let row: u32 = 0u32
+    while row < 16u32 {
+        ppuh_br_put_be32(mut mat, row.to_u64() * 4u64, 0x3F800000u32)
+        row += 1u32
+    }
+    assert blood_ppu_hot_0037f258_gram_fast_impl(mut mat, 0x00u32, 0x80u32) == 0i32
+    assert ppuh_br_get_be32(mat, 0x80u64) == 0x40800000u32
+    assert ppuh_br_get_be32(mat, 0xBCu64) == 0x40800000u32
+
+    // 00362588 queue_append: appends index with zero value when lookup is off.
+    let qvm: [u8; 256] = [0u8; 256]
+    let obj: u32 = 0x10u32
+    ppuh_br_put_be32(mut qvm, (obj + 0x24u32).to_u64(), 0x80u32)
+    ppuh_br_put_be32(mut qvm, (obj + 0x28u32).to_u64(), 0u32)
+    ppuh_br_put_be32(mut qvm, (obj + 0x1Cu32).to_u64(), 7u32)
+    ppuh_br_put_be32(mut qvm, (obj + 0x10u32).to_u64(), 0u32)
+    let qout: [u32; 3] = [0u32; 3]
+    assert blood_ppu_hot_00362588_queue_fast_impl(mut qvm, obj, mut qout) == 1i32
+    assert qout[0] == 1u32
+    assert qout[1] == 0u32
+    assert qout[2] == 0x80u32
+    assert ppuh_br_get_be32(qvm, 0x80u64) == 7u32
+
+    // 0025E418 emit_item: empty vm fails cleanly and reports zero outputs.
+    let evm: [u8; 4] = [0u8; 4]
+    let eout: [u32; 3] = [9u32; 3]
+    assert blood_ppu_hot_0025e418_emit_item_fast_impl(
+        mut evm, 0u32, 0u32, 0u32, 0u32, mut eout,
+    ) == 0i32
+    assert eout[0] == 0u32
+    assert eout[1] == 0u32
+    assert eout[2] == 0u32
+}

@@ -1,0 +1,430 @@
+namespace ps3_hle_codec
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for h264_yuv_fast.blood.
+//
+// Every test name contains "h264_yuv" so
+//   blood test ps3_hle_codec -k h264_yuv
+// runs the complete suite. All private helpers and constants are prefixed
+// with vdec_t_ to avoid colliding with other test files in this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn vdec_t_fill_u8(mut buf: [u8], value: u8) {
+    for i in 0u64..buf.len() {
+        buf[i] = value
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vdec_t_zero_alloc_all(
+    coeffs: [i16],
+    mut pred: [u8],
+    y_plane: [u8],
+    uv_plane: [u8],
+    mut dst: [u8],
+    bs: [u8],
+    mut bit_pos: [u32],
+    mut out_val: [u32],
+) -> (i32, i32, i32, i32) {
+    let r1 = native_codec_h264_idct4x4_add(coeffs, mut pred, 4u32)
+    let r2 = native_codec_nv12_bt709_to_rgba8(
+        y_plane, 4u32, uv_plane, 4u32, 4u32, 4u32, mut dst, 16u32,
+    )
+    let r3 = native_codec_h264_read_ue(bs, 4u32, mut bit_pos, mut out_val)
+    let r4 = native_codec_h264_ue_to_se(out_val[0])
+    (r1, r2, r3, r4)
+}
+
+// ============================================================================
+// 1. H.264 4x4 integer IDCT
+// ============================================================================
+
+test "h264_yuv idct4x4_add dc-only coeff 64 adds one to all pixels" {
+    let coeffs: [i16; 16] = [0i16; 16]
+    coeffs[0] = 64i16
+    let pred: [u8; 20] = [100u8; 20]
+    let got = native_codec_h264_idct4x4_add(coeffs, mut pred, 4u32)
+    assert got == 1i32
+    for i in 0u64..16u64 {
+        assert pred[i] == 101u8
+    }
+    // Bytes past the 3*stride+4 footprint remain untouched.
+    for i in 16u64..20u64 {
+        assert pred[i] == 100u8
+    }
+
+    // Negative DC-only coefficient adds -1 to every pixel.
+    let coeffs_neg: [i16; 16] = [0i16; 16]
+    coeffs_neg[0] = -64i16
+    let pred_neg: [u8; 16] = [100u8; 16]
+    assert native_codec_h264_idct4x4_add(coeffs_neg, mut pred_neg, 4u32) == 1i32
+    for i in 0u64..16u64 {
+        assert pred_neg[i] == 99u8
+    }
+}
+
+test "h264_yuv idct4x4_add clamps saturation at zero and 255" {
+    // Large positive DC saturates at 255 from both 0 and 255 predictions.
+    let pos: [i16; 16] = [0i16; 16]
+    pos[0] = 32767i16
+    let pred_low: [u8; 16] = [0u8; 16]
+    let pred_high: [u8; 16] = [255u8; 16]
+    assert native_codec_h264_idct4x4_add(pos, mut pred_low, 4u32) == 1i32
+    assert native_codec_h264_idct4x4_add(pos, mut pred_high, 4u32) == 1i32
+    for i in 0u64..16u64 {
+        assert pred_low[i] == 255u8
+        assert pred_high[i] == 255u8
+    }
+
+    // Large negative DC saturates at 0 from both 0 and 255 predictions.
+    let neg: [i16; 16] = [0i16; 16]
+    neg[0] = -32768i16
+    let pred_zero: [u8; 16] = [0u8; 16]
+    let pred_mid: [u8; 16] = [255u8; 16]
+    assert native_codec_h264_idct4x4_add(neg, mut pred_zero, 4u32) == 1i32
+    assert native_codec_h264_idct4x4_add(neg, mut pred_mid, 4u32) == 1i32
+    for i in 0u64..16u64 {
+        assert pred_zero[i] == 0u8
+        assert pred_mid[i] == 0u8
+    }
+}
+
+test "h264_yuv idct4x4_add non-trivial AC pattern matches expected pixels" {
+    let coeffs: [i16; 16] = [
+        64i16, 12i16, -8i16, 4i16,
+        -16i16, 20i16, 0i16, -4i16,
+        8i16, -12i16, 24i16, 0i16,
+        0i16, 4i16, -4i16, 16i16,
+    ]
+    let expected: [u8; 16] = [
+        102u8, 102u8, 103u8, 104u8,
+        105u8, 107u8, 107u8, 107u8,
+        109u8, 110u8, 112u8, 111u8,
+        113u8, 114u8, 115u8, 117u8,
+    ]
+
+    // Use stride 8 to verify row addressing and that padding bytes stay intact.
+    let pred: [u8; 32] = [77u8; 32]
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            pred[y * 8u64 + x] = (100u64 + y * 4u64 + x).to_u8()
+        }
+    }
+    assert native_codec_h264_idct4x4_add(coeffs, mut pred, 8u32) == 1i32
+    for y in 0u64..4u64 {
+        for x in 0u64..4u64 {
+            assert pred[y * 8u64 + x] == expected[y * 4u64 + x]
+        }
+        for x in 4u64..8u64 {
+            assert pred[y * 8u64 + x] == 77u8
+        }
+    }
+}
+
+test "h264_yuv idct4x4_add rejects invalid slices without writes" {
+    let coeffs: [i16; 16] = [0i16; 16]
+    let short_coeffs: [i16; 15] = [0i16; 15]
+    let pred: [u8; 32] = [42u8; 32]
+    let short_pred15: [u8; 15] = [42u8; 15]
+    let short_pred27: [u8; 27] = [42u8; 27]
+
+    assert native_codec_h264_idct4x4_add(short_coeffs, mut pred, 4u32) == -1i32
+    assert native_codec_h264_idct4x4_add(coeffs, mut pred, 3u32) == -1i32
+    assert native_codec_h264_idct4x4_add(coeffs, mut pred, 0xFFFFFFFFu32) == -1i32
+    assert native_codec_h264_idct4x4_add(coeffs, mut short_pred15, 4u32) == -1i32
+    assert native_codec_h264_idct4x4_add(coeffs, mut short_pred27, 8u32) == -1i32
+
+    for i in 0u64..32u64 {
+        assert pred[i] == 42u8
+    }
+    for i in 0u64..15u64 {
+        assert short_pred15[i] == 42u8
+    }
+    for i in 0u64..27u64 {
+        assert short_pred27[i] == 42u8
+    }
+}
+
+// ============================================================================
+// 2. NV12 BT.709 -> RGBA8 converter
+// ============================================================================
+
+test "h264_yuv nv12 bt709 pure black and white exact rgba8" {
+    let y_plane: [u8; 16] = [16u8; 16]
+    let uv_plane: [u8; 8] = [128u8; 8]
+    let dst: [u8; 40] = [77u8; 40]
+
+    // 4x2 frame, y_pitch 8, uv_pitch 4, dst_pitch 20 (4 padding bytes/row).
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_plane, 8u32, uv_plane, 4u32, 4u32, 2u32, mut dst, 20u32,
+    ) == 8i32
+    for y in 0u64..2u64 {
+        let row = y * 20u64
+        for x in 0u64..4u64 {
+            let o = row + x * 4u64
+            assert dst[o] == 0u8
+            assert dst[o + 1u64] == 0u8
+            assert dst[o + 2u64] == 0u8
+            assert dst[o + 3u64] == 255u8
+        }
+        for x in 16u64..20u64 {
+            assert dst[row + x] == 77u8
+        }
+    }
+    for i in 36u64..40u64 {
+        assert dst[i] == 77u8
+    }
+
+    // Pure white: Y=235, U=V=128.
+    vdec_t_fill_u8(mut y_plane, 235u8)
+    vdec_t_fill_u8(mut dst, 77u8)
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_plane, 8u32, uv_plane, 4u32, 4u32, 2u32, mut dst, 20u32,
+    ) == 8i32
+    for y in 0u64..2u64 {
+        let row = y * 20u64
+        for x in 0u64..4u64 {
+            let o = row + x * 4u64
+            assert dst[o] == 255u8
+            assert dst[o + 1u64] == 255u8
+            assert dst[o + 2u64] == 255u8
+            assert dst[o + 3u64] == 255u8
+        }
+        for x in 16u64..20u64 {
+            assert dst[row + x] == 77u8
+        }
+    }
+    for i in 36u64..40u64 {
+        assert dst[i] == 77u8
+    }
+}
+
+test "h264_yuv nv12 bt709 odd 3x3 dimensions and chroma subsampling" {
+    let y_plane: [u8; 12] = [
+        16u8, 235u8, 100u8, 0xEEu8,
+        50u8, 126u8, 200u8, 0xEEu8,
+        80u8, 160u8, 240u8, 0xEEu8,
+    ]
+    let uv_plane: [u8; 8] = [
+        128u8, 128u8, 200u8, 50u8,
+        64u8, 192u8, 180u8, 60u8,
+    ]
+    let expected: [u8; 36] = [
+        0u8, 0u8, 0u8, 255u8,
+        255u8, 255u8, 255u8, 255u8,
+        0u8, 124u8, 250u8, 255u8,
+        40u8, 40u8, 40u8, 255u8,
+        128u8, 128u8, 128u8, 255u8,
+        74u8, 240u8, 255u8, 255u8,
+        189u8, 54u8, 0u8, 255u8,
+        255u8, 147u8, 32u8, 255u8,
+        139u8, 255u8, 255u8, 255u8,
+    ]
+    let dst: [u8; 48] = [0xAAu8; 48]
+
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_plane, 4u32, uv_plane, 4u32, 3u32, 3u32, mut dst, 16u32,
+    ) == 9i32
+
+    for y in 0u64..3u64 {
+        let row = y * 16u64
+        for x in 0u64..3u64 {
+            let src = (y * 3u64 + x) * 4u64
+            let o = row + x * 4u64
+            for c in 0u64..4u64 {
+                assert dst[o + c] == expected[src + c]
+            }
+        }
+        for x in 12u64..16u64 {
+            assert dst[row + x] == 0xAAu8
+        }
+    }
+    for i in 44u64..48u64 {
+        assert dst[i] == 0xAAu8
+    }
+}
+
+test "h264_yuv nv12 bt709 rejects invalid slices and pitches without writes" {
+    let y_short: [u8; 7] = [16u8; 7]
+    let y_ok: [u8; 16] = [16u8; 16]
+    let uv_ok: [u8; 8] = [128u8; 8]
+    let uv_short: [u8; 3] = [128u8; 3]
+    let dst: [u8; 64] = [99u8; 64]
+    let dst_short: [u8; 31] = [99u8; 31]
+    let y_odd: [u8; 3] = [16u8; 3]
+    let uv_odd: [u8; 3] = [128u8; 3]
+
+    // Luma plane too short: 4x2 pitch 4 needs 8 bytes.
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_short, 4u32, uv_ok, 4u32, 4u32, 2u32, mut dst, 16u32,
+    ) == -1i32
+    // Chroma plane too short: needs 4 bytes.
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_ok, 4u32, uv_short, 4u32, 4u32, 2u32, mut dst, 16u32,
+    ) == -1i32
+    // Destination too short: 4x2 pitch 16 needs 32 bytes.
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_ok, 4u32, uv_ok, 4u32, 4u32, 2u32, mut dst_short, 16u32,
+    ) == -1i32
+    // Pitch smaller than row width.
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_ok, 3u32, uv_ok, 4u32, 4u32, 2u32, mut dst, 16u32,
+    ) == -1i32
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_ok, 4u32, uv_ok, 3u32, 4u32, 2u32, mut dst, 16u32,
+    ) == -1i32
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_ok, 4u32, uv_ok, 4u32, 4u32, 2u32, mut dst, 15u32,
+    ) == -1i32
+    // Odd width 3 requires a 4-byte UV row (uv_x=2 reads U,V at 2,3).
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_odd, 3u32, uv_odd, 3u32, 3u32, 1u32, mut dst, 12u32,
+    ) == -1i32
+    // Huge dimensions must fail validation instead of overflowing.
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_ok, 4u32, uv_ok, 4u32, 0xFFFFFFFFu32, 1u32, mut dst, 16u32,
+    ) == -1i32
+    assert native_codec_nv12_bt709_to_rgba8(
+        y_ok, 4u32, uv_ok, 4u32, 1u32, 0xFFFFFFFFu32, mut dst, 16u32,
+    ) == -1i32
+
+    for i in 0u64..64u64 {
+        assert dst[i] == 99u8
+    }
+    for i in 0u64..31u64 {
+        assert dst_short[i] == 99u8
+    }
+}
+
+// ============================================================================
+// 3. Exp-Golomb ue(v) / se(v) bitstream decoder
+// ============================================================================
+
+test "h264_yuv exp-golomb ue decodes values across byte boundaries" {
+    // Concatenated ue(v) codes for 0,1,2,3,4,7,14:
+    // 1 | 010 | 011 | 00100 | 00101 | 0001000 | 0001111 (31 bits)
+    let bs: [u8; 4] = [0xA6u8, 0x42u8, 0x88u8, 0x1Eu8]
+    let expected: [u32; 7] = [0u32, 1u32, 2u32, 3u32, 4u32, 7u32, 14u32]
+    let end_pos: [u32; 7] = [1u32, 4u32, 7u32, 12u32, 17u32, 24u32, 31u32]
+    let bit_pos: [u32; 1] = [0u32]
+    let out_val: [u32; 1] = [0xDEADBEEFu32]
+
+    for i in 0u64..7u64 {
+        assert native_codec_h264_read_ue(bs, 4u32, mut bit_pos, mut out_val) == 1i32
+        assert out_val[0] == expected[i]
+        assert bit_pos[0] == end_pos[i]
+    }
+
+    // Only the padding zero bit remains: EOF returns -2 and leaves state alone.
+    assert native_codec_h264_read_ue(bs, 4u32, mut bit_pos, mut out_val) == -2i32
+    assert bit_pos[0] == 31u32
+    assert out_val[0] == 14u32
+}
+
+test "h264_yuv exp-golomb ue returns -2 on eof and overlong zero prefix" {
+    let empty: [u8; 0] = []
+    let pos: [u32; 1] = [0u32]
+    let val: [u32; 1] = [1234u32]
+
+    assert native_codec_h264_read_ue(empty, 0u32, mut pos, mut val) == -2i32
+    assert pos[0] == 0u32 && val[0] == 1234u32
+
+    // Start at bit 6 of 0x01 ("00000001"): zero then one, then EOF before suffix.
+    let trunc: [u8; 1] = [0x01u8]
+    pos[0] = 6u32
+    assert native_codec_h264_read_ue(trunc, 1u32, mut pos, mut val) == -2i32
+    assert pos[0] == 6u32 && val[0] == 1234u32
+
+    // 32 leading zero bits followed by a one exceeds the 31-bit limit.
+    let zeros32: [u8; 5] = [0u8, 0u8, 0u8, 0u8, 0x80u8]
+    pos[0] = 0u32
+    assert native_codec_h264_read_ue(zeros32, 5u32, mut pos, mut val) == -2i32
+    assert pos[0] == 0u32 && val[0] == 1234u32
+
+    // Exactly 31 leading zeros + one + 31 zero suffix bits -> 0x7FFFFFFF.
+    let max31: [u8; 8] = [0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8, 0u8]
+    pos[0] = 0u32
+    assert native_codec_h264_read_ue(max31, 8u32, mut pos, mut val) == 1i32
+    assert val[0] == 0x7FFFFFFFu32
+    assert pos[0] == 63u32
+
+    // bit_pos at total_bits is EOF and leaves outputs untouched.
+    let one: [u8; 1] = [0x80u8]
+    pos[0] = 8u32
+    val[0] = 4321u32
+    assert native_codec_h264_read_ue(one, 1u32, mut pos, mut val) == -2i32
+    assert pos[0] == 8u32 && val[0] == 4321u32
+}
+
+test "h264_yuv exp-golomb ue rejects out-of-bounds slices without writes" {
+    let bs: [u8; 2] = [0x80u8, 0x00u8]
+    let empty_pos: [u32; 0] = []
+    let empty_val: [u32; 0] = []
+    let pos: [u32; 1] = [3u32]
+    let val: [u32; 1] = [777u32]
+
+    assert native_codec_h264_read_ue(bs, 2u32, mut empty_pos, mut val) == -1i32
+    assert val[0] == 777u32
+    assert native_codec_h264_read_ue(bs, 2u32, mut pos, mut empty_val) == -1i32
+    assert pos[0] == 3u32
+    // byte_len exceeds bitstream slice length.
+    assert native_codec_h264_read_ue(bs, 3u32, mut pos, mut val) == -1i32
+    assert pos[0] == 3u32 && val[0] == 777u32
+    let empty_bs: [u8; 0] = []
+    assert native_codec_h264_read_ue(empty_bs, 1u32, mut pos, mut val) == -1i32
+    assert pos[0] == 3u32 && val[0] == 777u32
+}
+
+test "h264_yuv exp-golomb se mapping is exact" {
+    let ues: [u32; 9] = [
+        0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 14u32,
+    ]
+    let ses: [i32; 9] = [
+        0i32, 1i32, -1i32, 2i32, -2i32, 3i32, -3i32, 4i32, -7i32,
+    ]
+    for i in 0u64..9u64 {
+        assert native_codec_h264_ue_to_se(ues[i]) == ses[i]
+    }
+    assert native_codec_h264_ue_to_se(0xFFFFFFFDu32) == 2147483647i32
+    assert native_codec_h264_ue_to_se(0xFFFFFFFEu32) == -2147483647i32
+}
+
+// ============================================================================
+// 4. Zero heap allocation budget across all four kernels
+// ============================================================================
+
+test "h264_yuv kernels run with zero heap allocations" {
+    let coeffs: [i16; 16] = [0i16; 16]
+    coeffs[0] = 64i16
+    let pred: [u8; 16] = [0u8; 16]
+    let y_plane: [u8; 16] = [16u8; 16]
+    let uv_plane: [u8; 8] = [128u8; 8]
+    let dst: [u8; 64] = [0u8; 64]
+    let bs: [u8; 4] = [0xA6u8, 0x42u8, 0x88u8, 0x1Eu8]
+    let bit_pos: [u32; 1] = [0u32]
+    let out_val: [u32; 1] = [99u32]
+
+    let (r1, r2, r3, r4) = vdec_t_zero_alloc_all(
+        coeffs, mut pred,
+        y_plane, uv_plane,
+        mut dst,
+        bs, mut bit_pos, mut out_val,
+    )
+    assert r1 == 1i32
+    assert r2 == 16i32
+    assert r3 == 1i32
+    assert r4 == 0i32
+    assert bit_pos[0] == 1u32
+    assert out_val[0] == 0u32
+    for i in 0u64..16u64 {
+        assert pred[i] == 1u8
+    }
+    for i in 0u64..16u64 {
+        let o = i * 4u64
+        assert dst[o] == 0u8
+        assert dst[o + 1u64] == 0u8
+        assert dst[o + 2u64] == 0u8
+        assert dst[o + 3u64] == 255u8
+    }
+}

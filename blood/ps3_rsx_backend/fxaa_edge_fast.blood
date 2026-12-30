@@ -1,0 +1,317 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX BT.709 luma extraction & FXAA 3x3 edge-blend kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.u32` and `std.f32` operations. No architecture- or vendor-specific
+// intrinsics are used, so the same code runs on every CPU and GPU:
+//   1. Exact integer BT.709 luma extraction from packed RGBA8 pixels
+//   2. FXAA 3x3 cross edge-orientation detector over an 8-bit luma plane
+//   3. Sub-pixel directional edge blend over packed RGBA8 pixels
+//
+// Every kernel validates all slice bounds and scalar parameters before writing;
+// rejected calls return -1 and leave the destination untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Clamp a finite f32 to a rounded [0, 255] byte (round-half-up).
+// NaN maps to 0, values outside [0, 255] saturate.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_edge_round_u8(v: f32) -> u8 {
+    let safe = if std.f32.is_nan(v) { 0.0f32 } else { v }
+    let clamped = std.f32.clamp(safe, 0.0f32, 255.0f32)
+    std.f32.to_u32_sat(clamped + 0.5f32).to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Blend one channel toward the average of two neighbors:
+//   avg = (n0 + n1) / 2
+//   out = round(cur + (avg - cur) * weight)
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_edge_blend_channel(cur: u8, n0: u8, n1: u8, weight: f32) -> u8 {
+    let avg = (n0.to_f32() + n1.to_f32()) * 0.5f32
+    let c = cur.to_f32()
+    fxaa_edge_round_u8(c + (avg - c) * weight)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_edge_min_u32(a: u32, b: u32) -> u32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_edge_max_u32(a: u32, b: u32) -> u32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_edge_absdiff_u32(a: u32, b: u32) -> u32 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Exact integer BT.709 luma extraction from packed RGBA8 pixels.
+//
+// For each pixel the RGB bytes are combined with the fixed-point BT.709 luma
+// weights (54, 183, 19) / 256 and rounded with +128 before the shift:
+//   luma = (54 * R + 183 * G + 19 * B + 128) >> 8
+// The weights sum to 256 and the bias guarantees 0 -> 0 and 255 -> 255.
+// Alpha is ignored; `out_luma` receives one byte per pixel.
+//
+// Returns pixel_count, or -1 when pixel_count overflows the non-negative i32
+// range or either slice is too short (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rgba8_to_luma_u8_batch(
+    src_rgba: [u8],
+    pixel_count: u32,
+    mut out_luma: [u8],
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let src_need = count * 4u64
+    if src_rgba.len() < src_need || out_luma.len() < count {
+        return -1i32
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        let off = i * 4u64
+        let r = src_rgba[off].to_u32()
+        let g = src_rgba[off + 1u64].to_u32()
+        let b = src_rgba[off + 2u64].to_u32()
+        let luma = (54u32 * r + 183u32 * g + 19u32 * b + 128u32) >> 8u32
+        out_luma[i] = luma.to_u8()
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: FXAA 3x3 cross edge-orientation detection over a luma plane.
+//
+// `luma` holds width * height row-major luma bytes. Border pixels always write
+// 0. Each interior pixel examines the 5-tap cross (C, N, S, W, E):
+//   range = max(C, N, S, W, E) - min(C, N, S, W, E)
+// If range < min_contrast the pixel writes 0. Otherwise the vertical gradient
+// |N - S| and horizontal gradient |W - E| are compared: |N - S| >= |W - E|
+// writes 1 (horizontal edge, blended vertically) and the other case writes 2
+// (vertical edge, blended horizontally).
+//
+// Returns the total number of detected edge pixels, or -1 when either
+// dimension is zero, the pixel count overflows i32, or a slice is too short
+// (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fxaa_detect_edges_2d(
+    luma: [u8],
+    width: u32,
+    height: u32,
+    min_contrast: u8,
+    mut out_edge_dir: [u8],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixels = w * h
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if luma.len() < pixels || out_edge_dir.len() < pixels {
+        return -1i32
+    }
+
+    let threshold = min_contrast.to_u32()
+    let edges: u64 = 0u64
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let idx = y.to_u64() * w + x.to_u64()
+            if x == 0u32 || x == width - 1u32 ||
+                y == 0u32 || y == height - 1u32 {
+                out_edge_dir[idx] = 0u8
+            } else {
+                let c = luma[idx].to_u32()
+                let n = luma[idx - w].to_u32()
+                let s = luma[idx + w].to_u32()
+                let west = luma[idx - 1u64].to_u32()
+                let east = luma[idx + 1u64].to_u32()
+
+                let mx0 = fxaa_edge_max_u32(c, n)
+                let mx1 = fxaa_edge_max_u32(s, west)
+                let mx2 = fxaa_edge_max_u32(mx0, mx1)
+                let mx = fxaa_edge_max_u32(mx2, east)
+                let mn0 = fxaa_edge_min_u32(c, n)
+                let mn1 = fxaa_edge_min_u32(s, west)
+                let mn2 = fxaa_edge_min_u32(mn0, mn1)
+                let mn = fxaa_edge_min_u32(mn2, east)
+                let range = mx - mn
+
+                let dir = if range < threshold {
+                    0u8
+                } else {
+                    let vgrad = fxaa_edge_absdiff_u32(n, s)
+                    let hgrad = fxaa_edge_absdiff_u32(west, east)
+                    if vgrad >= hgrad {
+                        1u8
+                    } else {
+                        2u8
+                    }
+                }
+                out_edge_dir[idx] = dir
+                if dir != 0u8 {
+                    edges += 1u64
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    edges.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: FXAA directional sub-pixel edge blend over packed RGBA8 pixels.
+//
+// `src_rgba` holds width * height row-major RGBA8 pixels and `edge_dir` holds
+// the matching width * height edge-orientation bytes. `blend_weight` must be
+// finite and in [0.0, 0.5]. Non-edge (edge_dir == 0), unknown-direction and
+// border pixels are copied byte-for-byte. For horizontal edges (edge_dir == 1)
+// each RGB channel is blended toward the average of (x, y-1) and (x, y+1); for
+// vertical edges (edge_dir == 2) it is blended toward the average of (x-1, y)
+// and (x+1, y). Alpha is always copied through bit-exact.
+//
+// Returns width * height, or -1 when a dimension is zero, the pixel count
+// overflows i32, blend_weight is NaN/non-finite/outside [0.0, 0.5], or a slice
+// is too short (destination untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_fxaa_blend_2d_rgba8(
+    src_rgba: [u8],
+    edge_dir: [u8],
+    width: u32,
+    height: u32,
+    blend_weight: f32,
+    mut dst_rgba: [u8],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(blend_weight) ||
+        blend_weight < 0.0f32 || blend_weight > 0.5f32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let pixels = w * h
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let bytes_need = pixels * 4u64
+    if src_rgba.len() < bytes_need ||
+        edge_dir.len() < pixels ||
+        dst_rgba.len() < bytes_need {
+        return -1i32
+    }
+
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let idx = y.to_u64() * w + x.to_u64()
+            let off = idx * 4u64
+            let dir = edge_dir[idx]
+            let is_border = x == 0u32 || x == width - 1u32 ||
+                y == 0u32 || y == height - 1u32
+            if is_border || dir == 0u8 {
+                dst_rgba[off] = src_rgba[off]
+                dst_rgba[off + 1u64] = src_rgba[off + 1u64]
+                dst_rgba[off + 2u64] = src_rgba[off + 2u64]
+                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
+            } else if dir == 1u8 {
+                let n_off = off - w * 4u64
+                let s_off = off + w * 4u64
+                dst_rgba[off] = fxaa_edge_blend_channel(
+                    src_rgba[off],
+                    src_rgba[n_off],
+                    src_rgba[s_off],
+                    blend_weight,
+                )
+                dst_rgba[off + 1u64] = fxaa_edge_blend_channel(
+                    src_rgba[off + 1u64],
+                    src_rgba[n_off + 1u64],
+                    src_rgba[s_off + 1u64],
+                    blend_weight,
+                )
+                dst_rgba[off + 2u64] = fxaa_edge_blend_channel(
+                    src_rgba[off + 2u64],
+                    src_rgba[n_off + 2u64],
+                    src_rgba[s_off + 2u64],
+                    blend_weight,
+                )
+                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
+            } else if dir == 2u8 {
+                let w_off = off - 4u64
+                let e_off = off + 4u64
+                dst_rgba[off] = fxaa_edge_blend_channel(
+                    src_rgba[off],
+                    src_rgba[w_off],
+                    src_rgba[e_off],
+                    blend_weight,
+                )
+                dst_rgba[off + 1u64] = fxaa_edge_blend_channel(
+                    src_rgba[off + 1u64],
+                    src_rgba[w_off + 1u64],
+                    src_rgba[e_off + 1u64],
+                    blend_weight,
+                )
+                dst_rgba[off + 2u64] = fxaa_edge_blend_channel(
+                    src_rgba[off + 2u64],
+                    src_rgba[w_off + 2u64],
+                    src_rgba[e_off + 2u64],
+                    blend_weight,
+                )
+                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
+            } else {
+                dst_rgba[off] = src_rgba[off]
+                dst_rgba[off + 1u64] = src_rgba[off + 1u64]
+                dst_rgba[off + 2u64] = src_rgba[off + 2u64]
+                dst_rgba[off + 3u64] = src_rgba[off + 3u64]
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    pixels.to_i32()
+}

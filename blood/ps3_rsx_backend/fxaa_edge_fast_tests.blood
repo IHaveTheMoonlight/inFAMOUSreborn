@@ -1,0 +1,579 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN & Zero-Alloc Budget Tests for
+// fxaa_edge_fast.blood
+//
+// Every test title contains "fxaa_edge" so
+//   blood test ps3_rsx_backend -k fxaa_edge
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with `fxaa_t_`.
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_t_all_eq_u8(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn fxaa_t_slices_eq_u8(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_t_put_rgba(
+    mut buf: [u8],
+    idx: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let off = idx * 4u64
+    buf[off] = r
+    buf[off + 1u64] = g
+    buf[off + 2u64] = b
+    buf[off + 3u64] = a
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_t_px_eq(
+    buf: [u8],
+    off: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> bool {
+    buf[off] == r &&
+        buf[off + 1u64] == g &&
+        buf[off + 2u64] == b &&
+        buf[off + 3u64] == a
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fxaa_t_alpha_of(idx: u64) -> u8 {
+    (idx * 7u64 + 3u64).to_u32().to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: BT.709 integer luma extraction
+// ----------------------------------------------------------------------------
+
+test "fxaa_edge luma bt709 extremes, ordering and exact rounding" {
+    let src: [u8; 32] = [
+        0u8, 0u8, 0u8, 7u8,
+        255u8, 255u8, 255u8, 255u8,
+        0u8, 255u8, 0u8, 11u8,
+        255u8, 0u8, 0u8, 22u8,
+        0u8, 0u8, 255u8, 33u8,
+        128u8, 128u8, 128u8, 44u8,
+        10u8, 20u8, 30u8, 55u8,
+        255u8, 255u8, 254u8, 66u8,
+    ]
+    let out: [u8; 9] = [0xAAu8; 9]
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 8u32, mut out) == 8i32
+    assert out[0] == 0u8
+    assert out[1] == 255u8
+    let g = out[2].to_u32()
+    let r = out[3].to_u32()
+    let b = out[4].to_u32()
+    assert g > r && r > b
+    assert g == 182u32 && r == 54u32 && b == 19u32
+    assert out[5] == 128u8
+
+    let e6 = (54u32 * 10u32 + 183u32 * 20u32 + 19u32 * 30u32 + 128u32) >> 8u32
+    assert out[6].to_u32() == e6
+    let e7 = (54u32 * 255u32 + 183u32 * 255u32 + 19u32 * 254u32 + 128u32) >> 8u32
+    assert out[7].to_u32() == e7
+    assert out[8] == 0xAAu8
+
+    // Zero-pixel batch succeeds even with empty slices.
+    let empty: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    assert native_rsx_rgba8_to_luma_u8_batch(empty, 0u32, mut empty_out) == 0i32
+
+    // Extra destination elements stay untouched.
+    let out2: [u8; 3] = [0x5Au8; 3]
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 1u32, mut out2) == 1i32
+    assert out2[0] == 0u8
+    assert out2[1] == 0x5Au8 && out2[2] == 0x5Au8
+}
+
+test "fxaa_edge luma oob and overflow rejection leaves output untouched" {
+    let src: [u8; 8] = [1u8; 8]
+    let short_src: [u8; 7] = [1u8; 7]
+    let short_out: [u8; 1] = [0xAAu8; 1]
+    let out: [u8; 3] = [0xAAu8; 3]
+
+    assert native_rsx_rgba8_to_luma_u8_batch(short_src, 2u32, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 2u32, mut short_out) == -1i32
+    assert short_out[0] == 0xAAu8
+
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 3u32, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 0x80000000u32, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 0xFFFFFFFFu32, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+
+    // Zero pixels is valid and writes nothing.
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 0u32, mut out) == 0i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: FXAA 3x3 cross edge-orientation detection
+// ----------------------------------------------------------------------------
+
+test "fxaa_edge detects horizontal step edges and flat regions" {
+    let luma: [u8; 25] = [0u8; 25]
+    let hy: u32 = 0u32
+    while hy < 5u32 {
+        let hx: u32 = 0u32
+        while hx < 5u32 {
+            let idx = hy.to_u64() * 5u64 + hx.to_u64()
+            luma[idx] = if hy < 2u32 { 0u8 } else { 255u8 }
+            hx += 1u32
+        }
+        hy += 1u32
+    }
+    let out: [u8; 26] = [0xAAu8; 26]
+    assert native_rsx_fxaa_detect_edges_2d(luma, 5u32, 5u32, 16u8, mut out) == 6i32
+    assert out[25] == 0xAAu8
+
+    let cy: u32 = 0u32
+    while cy < 5u32 {
+        let cx: u32 = 0u32
+        while cx < 5u32 {
+            let oidx = cy.to_u64() * 5u64 + cx.to_u64()
+            if cx == 0u32 || cx == 4u32 || cy == 0u32 || cy == 4u32 {
+                assert out[oidx] == 0u8
+            } else if cy == 1u32 || cy == 2u32 {
+                assert out[oidx] == 1u8
+            } else {
+                assert out[oidx] == 0u8
+            }
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+
+    // Flat region has zero edges.
+    let flat: [u8; 25] = [100u8; 25]
+    let flat_out: [u8; 25] = [0xAAu8; 25]
+    assert native_rsx_fxaa_detect_edges_2d(flat, 5u32, 5u32, 8u8, mut flat_out) == 0i32
+    assert fxaa_t_all_eq_u8(flat_out, 0u8)
+
+    // Contrast range below min_contrast is suppressed.
+    let low: [u8; 25] = [0u8; 25]
+    let ly: u32 = 0u32
+    while ly < 5u32 {
+        let lx: u32 = 0u32
+        while lx < 5u32 {
+            let idx = ly.to_u64() * 5u64 + lx.to_u64()
+            low[idx] = if ly < 2u32 { 100u8 } else { 110u8 }
+            lx += 1u32
+        }
+        ly += 1u32
+    }
+    let low_out: [u8; 25] = [0xAAu8; 25]
+    assert native_rsx_fxaa_detect_edges_2d(low, 5u32, 5u32, 16u8, mut low_out) == 0i32
+    assert fxaa_t_all_eq_u8(low_out, 0u8)
+
+    // A range exactly equal to min_contrast is detected.
+    let exact: [u8; 25] = [0u8; 25]
+    let ey: u32 = 0u32
+    while ey < 5u32 {
+        let ex: u32 = 0u32
+        while ex < 5u32 {
+            let idx = ey.to_u64() * 5u64 + ex.to_u64()
+            exact[idx] = if ey < 2u32 { 100u8 } else { 116u8 }
+            ex += 1u32
+        }
+        ey += 1u32
+    }
+    let exact_out: [u8; 25] = [0xAAu8; 25]
+    assert native_rsx_fxaa_detect_edges_2d(exact, 5u32, 5u32, 16u8, mut exact_out) == 6i32
+    assert exact_out[1u64 * 5u64 + 1u64] == 1u8
+}
+
+test "fxaa_edge detects vertical step edges" {
+    let luma: [u8; 25] = [0u8; 25]
+    let vy: u32 = 0u32
+    while vy < 5u32 {
+        let vx: u32 = 0u32
+        while vx < 5u32 {
+            let idx = vy.to_u64() * 5u64 + vx.to_u64()
+            luma[idx] = if vx < 2u32 { 0u8 } else { 255u8 }
+            vx += 1u32
+        }
+        vy += 1u32
+    }
+    let out: [u8; 25] = [0xAAu8; 25]
+    assert native_rsx_fxaa_detect_edges_2d(luma, 5u32, 5u32, 16u8, mut out) == 6i32
+
+    let cy: u32 = 0u32
+    while cy < 5u32 {
+        let cx: u32 = 0u32
+        while cx < 5u32 {
+            let oidx = cy.to_u64() * 5u64 + cx.to_u64()
+            if cx == 0u32 || cx == 4u32 || cy == 0u32 || cy == 4u32 {
+                assert out[oidx] == 0u8
+            } else if cx == 1u32 || cx == 2u32 {
+                assert out[oidx] == 2u8
+            } else {
+                assert out[oidx] == 0u8
+            }
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+}
+
+test "fxaa_edge detect handles small grids and rejects oob" {
+    let one: [u8; 1] = [123u8]
+    let one_out: [u8; 1] = [0xAAu8; 1]
+    assert native_rsx_fxaa_detect_edges_2d(one, 1u32, 1u32, 1u8, mut one_out) == 0i32
+    assert one_out[0] == 0u8
+
+    let two: [u8; 4] = [0u8, 255u8, 255u8, 0u8]
+    let two_out: [u8; 4] = [0xAAu8; 4]
+    assert native_rsx_fxaa_detect_edges_2d(two, 2u32, 2u32, 1u8, mut two_out) == 0i32
+    assert fxaa_t_all_eq_u8(two_out, 0u8)
+
+    let luma: [u8; 9] = [0u8; 9]
+    let out: [u8; 9] = [0xAAu8; 9]
+    assert native_rsx_fxaa_detect_edges_2d(luma, 0u32, 3u32, 1u8, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+    assert native_rsx_fxaa_detect_edges_2d(luma, 3u32, 0u32, 1u8, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+
+    let short_luma: [u8; 8] = [0u8; 8]
+    assert native_rsx_fxaa_detect_edges_2d(short_luma, 3u32, 3u32, 1u8, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+
+    let short_out: [u8; 8] = [0xAAu8; 8]
+    assert native_rsx_fxaa_detect_edges_2d(luma, 3u32, 3u32, 1u8, mut short_out) == -1i32
+    assert fxaa_t_all_eq_u8(short_out, 0xAAu8)
+
+    assert native_rsx_fxaa_detect_edges_2d(luma, 65536u32, 65536u32, 1u8, mut out) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+    assert native_rsx_fxaa_detect_edges_2d(
+        luma, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 1u8, mut out,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(out, 0xAAu8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: FXAA directional sub-pixel edge blend
+// ----------------------------------------------------------------------------
+
+test "fxaa_edge blend smooths horizontal edges and preserves alpha" {
+    let src: [u8; 100] = [0u8; 100]
+    let sy: u32 = 0u32
+    while sy < 5u32 {
+        let sx: u32 = 0u32
+        while sx < 5u32 {
+            let idx = sy.to_u64() * 5u64 + sx.to_u64()
+            let alpha = fxaa_t_alpha_of(idx)
+            if sy < 2u32 {
+                fxaa_t_put_rgba(mut src, idx, 0u8, 0u8, 0u8, alpha)
+            } else {
+                fxaa_t_put_rgba(mut src, idx, 255u8, 255u8, 255u8, alpha)
+            }
+            sx += 1u32
+        }
+        sy += 1u32
+    }
+
+    let luma: [u8; 25] = [0u8; 25]
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 25u32, mut luma) == 25i32
+    let edge_dir: [u8; 25] = [0xAAu8; 25]
+    assert native_rsx_fxaa_detect_edges_2d(luma, 5u32, 5u32, 32u8, mut edge_dir) == 6i32
+
+    let dst: [u8; 100] = [0x5Au8; 100]
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge_dir, 5u32, 5u32, 0.5f32, mut dst,
+    ) == 25i32
+
+    let cy: u32 = 0u32
+    while cy < 5u32 {
+        let cx: u32 = 0u32
+        while cx < 5u32 {
+            let idx = cy.to_u64() * 5u64 + cx.to_u64()
+            let off = idx * 4u64
+            let alpha = fxaa_t_alpha_of(idx)
+            assert dst[off + 3u64] == alpha
+            if cx == 0u32 || cx == 4u32 || cy == 0u32 || cy == 4u32 {
+                assert fxaa_t_px_eq(
+                    dst, off,
+                    src[off], src[off + 1u64], src[off + 2u64], alpha,
+                )
+            } else if cy == 1u32 {
+                assert fxaa_t_px_eq(dst, off, 64u8, 64u8, 64u8, alpha)
+            } else if cy == 2u32 {
+                assert fxaa_t_px_eq(dst, off, 191u8, 191u8, 191u8, alpha)
+            } else {
+                assert fxaa_t_px_eq(dst, off, 255u8, 255u8, 255u8, alpha)
+            }
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+}
+
+test "fxaa_edge blend smooths vertical edges and weight zero is identity" {
+    let src: [u8; 100] = [0u8; 100]
+    let sy: u32 = 0u32
+    while sy < 5u32 {
+        let sx: u32 = 0u32
+        while sx < 5u32 {
+            let idx = sy.to_u64() * 5u64 + sx.to_u64()
+            let alpha = fxaa_t_alpha_of(idx)
+            if sx < 2u32 {
+                fxaa_t_put_rgba(mut src, idx, 10u8, 20u8, 30u8, alpha)
+            } else {
+                fxaa_t_put_rgba(mut src, idx, 210u8, 220u8, 230u8, alpha)
+            }
+            sx += 1u32
+        }
+        sy += 1u32
+    }
+
+    let luma: [u8; 25] = [0u8; 25]
+    assert native_rsx_rgba8_to_luma_u8_batch(src, 25u32, mut luma) == 25i32
+    let edge_dir: [u8; 25] = [0xAAu8; 25]
+    assert native_rsx_fxaa_detect_edges_2d(luma, 5u32, 5u32, 32u8, mut edge_dir) == 6i32
+
+    let dst: [u8; 100] = [0x5Au8; 100]
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge_dir, 5u32, 5u32, 0.25f32, mut dst,
+    ) == 25i32
+
+    let cy: u32 = 0u32
+    while cy < 5u32 {
+        let cx: u32 = 0u32
+        while cx < 5u32 {
+            let idx = cy.to_u64() * 5u64 + cx.to_u64()
+            let off = idx * 4u64
+            let alpha = fxaa_t_alpha_of(idx)
+            assert dst[off + 3u64] == alpha
+            if cx == 0u32 || cx == 4u32 || cy == 0u32 || cy == 4u32 {
+                assert fxaa_t_px_eq(
+                    dst, off,
+                    src[off], src[off + 1u64], src[off + 2u64], alpha,
+                )
+            } else if cx == 1u32 {
+                assert fxaa_t_px_eq(dst, off, 35u8, 45u8, 55u8, alpha)
+            } else if cx == 2u32 {
+                assert fxaa_t_px_eq(dst, off, 185u8, 195u8, 205u8, alpha)
+            } else {
+                assert fxaa_t_px_eq(dst, off, 210u8, 220u8, 230u8, alpha)
+            }
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+
+    let ident: [u8; 100] = [0x5Au8; 100]
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge_dir, 5u32, 5u32, 0.0f32, mut ident,
+    ) == 25i32
+    assert fxaa_t_slices_eq_u8(src, ident)
+}
+
+test "fxaa_edge blend averages both neighbors and copies border unchanged" {
+    let src: [u8; 36] = [0x33u8; 36]
+    fxaa_t_put_rgba(mut src, 1u64, 0u8, 0u8, 0u8, 10u8)
+    fxaa_t_put_rgba(mut src, 4u64, 200u8, 200u8, 200u8, 123u8)
+    fxaa_t_put_rgba(mut src, 7u64, 100u8, 100u8, 100u8, 20u8)
+
+    let edge_dir: [u8; 9] = [0u8; 9]
+    edge_dir[4] = 1u8
+    // Non-zero directions on border pixels must still be copied unchanged.
+    edge_dir[0] = 1u8
+    edge_dir[1] = 2u8
+    edge_dir[8] = 1u8
+
+    let dst: [u8; 36] = [0xAAu8; 36]
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge_dir, 3u32, 3u32, 0.5f32, mut dst,
+    ) == 9i32
+
+    // Center: avg = (0 + 100) / 2 = 50, 200 + (50 - 200) * 0.5 = 125.
+    assert fxaa_t_px_eq(dst, 16u64, 125u8, 125u8, 125u8, 123u8)
+
+    let i: u64 = 0u64
+    while i < 9u64 {
+        if i != 4u64 {
+            let off = i * 4u64
+            assert fxaa_t_px_eq(
+                dst, off,
+                src[off], src[off + 1u64], src[off + 2u64], src[off + 3u64],
+            )
+        }
+        i += 1u64
+    }
+}
+
+test "fxaa_edge blend rejects NaN, bad weight, dimensions and slices" {
+    let src: [u8; 16] = [0u8; 16]
+    let edge: [u8; 4] = [0u8; 4]
+    let dst: [u8; 16] = [0xAAu8; 16]
+
+    let bad_weights: [f32; 7] = [
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        -0.01f32,
+        0.5001f32,
+        0.51f32,
+        1.0f32,
+    ]
+    let wi: u64 = 0u64
+    while wi < 7u64 {
+        assert native_rsx_fxaa_blend_2d_rgba8(
+            src, edge, 2u32, 2u32, bad_weights[wi], mut dst,
+        ) == -1i32
+        assert fxaa_t_all_eq_u8(dst, 0xAAu8)
+        wi += 1u64
+    }
+
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge, 0u32, 2u32, 0.25f32, mut dst,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(dst, 0xAAu8)
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge, 2u32, 0u32, 0.25f32, mut dst,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(dst, 0xAAu8)
+
+    let short_src: [u8; 15] = [0u8; 15]
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        short_src, edge, 2u32, 2u32, 0.25f32, mut dst,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(dst, 0xAAu8)
+
+    let short_edge: [u8; 3] = [0u8; 3]
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, short_edge, 2u32, 2u32, 0.25f32, mut dst,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(dst, 0xAAu8)
+
+    let short_dst: [u8; 15] = [0xAAu8; 15]
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge, 2u32, 2u32, 0.25f32, mut short_dst,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(short_dst, 0xAAu8)
+
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge, 65536u32, 65536u32, 0.25f32, mut dst,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(dst, 0xAAu8)
+    assert native_rsx_fxaa_blend_2d_rgba8(
+        src, edge, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0.25f32, mut dst,
+    ) == -1i32
+    assert fxaa_t_all_eq_u8(dst, 0xAAu8)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn fxaa_t_zero_alloc_luma(
+    src_rgba: [u8],
+    pixel_count: u32,
+    mut out_luma: [u8],
+) -> i32 {
+    native_rsx_rgba8_to_luma_u8_batch(src_rgba, pixel_count, mut out_luma)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fxaa_t_zero_alloc_detect(
+    luma: [u8],
+    width: u32,
+    height: u32,
+    min_contrast: u8,
+    mut out_edge_dir: [u8],
+) -> i32 {
+    native_rsx_fxaa_detect_edges_2d(
+        luma, width, height, min_contrast, mut out_edge_dir,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fxaa_t_zero_alloc_blend(
+    src_rgba: [u8],
+    edge_dir: [u8],
+    width: u32,
+    height: u32,
+    blend_weight: f32,
+    mut dst_rgba: [u8],
+) -> i32 {
+    native_rsx_fxaa_blend_2d_rgba8(
+        src_rgba, edge_dir, width, height, blend_weight, mut dst_rgba,
+    )
+}
+
+test "fxaa_edge kernels run under @budget(max_heap_allocs: 0)" {
+    // 4x4 horizontal step: top two rows black, bottom two rows white.
+    let src: [u8; 64] = [0u8; 64]
+    let py: u32 = 0u32
+    while py < 4u32 {
+        let px: u32 = 0u32
+        while px < 4u32 {
+            let idx = py.to_u64() * 4u64 + px.to_u64()
+            let v = if py < 2u32 { 0u8 } else { 255u8 }
+            fxaa_t_put_rgba(mut src, idx, v, v, v, 0xA5u8)
+            px += 1u32
+        }
+        py += 1u32
+    }
+
+    let luma: [u8; 16] = [0xAAu8; 16]
+    assert fxaa_t_zero_alloc_luma(src, 16u32, mut luma) == 16i32
+    assert luma[0] == 0u8 && luma[15] == 255u8
+
+    let edge_dir: [u8; 16] = [0xAAu8; 16]
+    assert fxaa_t_zero_alloc_detect(luma, 4u32, 4u32, 32u8, mut edge_dir) == 4i32
+    assert edge_dir[0] == 0u8
+    assert edge_dir[1u64 * 4u64 + 1u64] == 1u8
+
+    let dst: [u8; 64] = [0x5Au8; 64]
+    assert fxaa_t_zero_alloc_blend(
+        src, edge_dir, 4u32, 4u32, 0.5f32, mut dst,
+    ) == 16i32
+    let off_dark = (1u64 * 4u64 + 1u64) * 4u64
+    assert fxaa_t_px_eq(dst, off_dark, 64u8, 64u8, 64u8, 0xA5u8)
+    let off_bright = (2u64 * 4u64 + 1u64) * 4u64
+    assert fxaa_t_px_eq(dst, off_bright, 191u8, 191u8, 191u8, 0xA5u8)
+    assert fxaa_t_px_eq(dst, 0u64, 0u8, 0u8, 0u8, 0xA5u8)
+}

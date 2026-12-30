@@ -1,0 +1,402 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX HDR bloom pyramid kernels (Blood 0.0.28)
+//
+// 100% hardware-agnostic and zero-allocation implementations using only
+// portable `std.f32` / `std.u32` scalar operations. No architecture- or
+// vendor-specific intrinsics are used, so the same code runs on every CPU and
+// GPU backend:
+//   - soft-knee prefilter with firefly component clamp
+//   - Karis-weighted 2x2 downsample (suppresses sub-pixel fireflies)
+//   - bilinear / tent upsample with additive blend
+//   - radial chromatic aberration row split for RGBA8
+//
+// Every public kernel validates all scalar parameters and slice bounds before
+// writing and returns -1i32 on invalid input with outputs left untouched.
+// ============================================================================
+
+// Clamp one HDR component: negative and NaN values become 0.0, and values
+// above `max_clamp` (including +Inf) saturate to `max_clamp`.
+@inline
+@overflow(wrap)
+priv fn bloom_prefilter_component(v: f32, max_clamp: f32) -> f32 {
+    if std.f32.is_nan(v) || v <= 0.0f32 {
+        0.0f32
+    } else if v > max_clamp {
+        max_clamp
+    } else {
+        v
+    }
+}
+
+// Rec.709 luminance clamped to be non-negative and NaN-safe.
+@inline
+@overflow(wrap)
+priv fn bloom_karis_luma(r: f32, g: f32, b: f32) -> f32 {
+    let l = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+    if std.f32.is_nan(l) || l < 0.0f32 {
+        0.0f32
+    } else {
+        l
+    }
+}
+
+// Karis firefly-suppression weight 1 / (1 + luma).
+@inline
+@overflow(wrap)
+priv fn bloom_karis_weight(r: f32, g: f32, b: f32) -> f32 {
+    1.0f32 / (1.0f32 + bloom_karis_luma(r, g, b))
+}
+
+// Clamp a signed coordinate to [0, max_index].
+@inline
+@overflow(wrap)
+priv fn bloom_clamp_index(raw: i64, max_index: i64) -> u64 {
+    let c = if raw < 0i64 {
+        0i64
+    } else if raw > max_index {
+        max_index
+    } else {
+        raw
+    }
+    c.to_u64()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: HDR bloom soft-knee prefilter over RGB32F pixels.
+//
+// Each input component is sanitized to [0, max_clamp] (negative / NaN -> 0).
+// With `br = max(r, max(g, b))`:
+//   soft_raw = clamp(br - threshold + knee, 0, 2 * knee)
+//   soft     = knee > 0 ? soft_raw^2 / (4 * knee + 1e-5) : 0
+//   contrib  = max(soft, br - threshold) / max(br, 1e-5)
+//   dst      = rgb * contrib
+// Pixels with br <= threshold - knee produce exact zero, while brighter
+// pixels pass through smoothly and fireflies are capped at max_clamp.
+//
+// Returns pixel_count, or -1 when a parameter is non-finite / out of range,
+// pixel_count overflows the non-negative i32 range, or either slice has fewer
+// than pixel_count * 3 elements. Destination is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bloom_prefilter_rgb32f(
+    src_rgb: [f32],
+    pixel_count: u32,
+    threshold: f32,
+    knee: f32,
+    max_clamp: f32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(threshold) || !(threshold >= 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(knee) || !(knee >= 0.0f32) {
+        return -1i32
+    }
+    if !std.f32.is_finite(max_clamp) || !(max_clamp > 0.0f32) {
+        return -1i32
+    }
+    let floats = pixel_count.to_u64() * 3u64
+    if src_rgb.len() < floats || dst_rgb.len() < floats {
+        return -1i32
+    }
+
+    let double_knee = 2.0f32 * knee
+    let knee_denom = 4.0f32 * knee + 1.0e-5f32
+    let i: u64 = 0u64
+    while i < pixel_count.to_u64() {
+        let base = i * 3u64
+        let r = bloom_prefilter_component(src_rgb[base], max_clamp)
+        let g = bloom_prefilter_component(src_rgb[base + 1u64], max_clamp)
+        let b = bloom_prefilter_component(src_rgb[base + 2u64], max_clamp)
+        let br = std.f32.max(r, std.f32.max(g, b))
+        let soft_raw = std.f32.clamp(
+            br - threshold + knee,
+            0.0f32,
+            double_knee,
+        )
+        let soft = if knee > 0.0f32 {
+            (soft_raw * soft_raw) / knee_denom
+        } else {
+            0.0f32
+        }
+        let contrib = std.f32.max(soft, br - threshold) /
+            std.f32.max(br, 1.0e-5f32)
+        dst_rgb[base] = r * contrib
+        dst_rgb[base + 1u64] = g * contrib
+        dst_rgb[base + 2u64] = b * contrib
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Karis-weighted 2x2 bloom downsample over RGB32F pixels.
+//
+// Output dimensions are max(1, src_w >> 1) by max(1, src_h >> 1). Each output
+// texel gathers the 2x2 source footprint with odd NPOT edge clamping:
+//   x1 = min(2*x + 1, src_w - 1), y1 = min(2*y + 1, src_h - 1)
+// Per-texel Karis weights suppress bright fireflies:
+//   luma_i = max(0, 0.2126*r_i + 0.7152*g_i + 0.0722*b_i)
+//   w_i    = 1 / (1 + luma_i)
+//   dst    = sum(w_i * rgb_i) / sum(w_i)
+// Uniform fields are preserved exactly up to f32 rounding.
+//
+// Returns dst_w * dst_h, or -1 on zero dimensions, i32 overflow of the output
+// count, or short source / destination slices. Destination untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bloom_downsample_karis_rgb32f(
+    src_rgb: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    if src_w < 1u32 || src_h < 1u32 {
+        return -1i32
+    }
+    if src_w > 0x7FFFFFFFu32 || src_h > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let dst_w_u32 = if (src_w >> 1u32) < 1u32 {
+        1u32
+    } else {
+        src_w >> 1u32
+    }
+    let dst_h_u32 = if (src_h >> 1u32) < 1u32 {
+        1u32
+    } else {
+        src_h >> 1u32
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w_u32.to_u64()
+    let dh = dst_h_u32.to_u64()
+    let src_texels = sw * sh
+    let dst_texels = dw * dh
+    if dst_texels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src_rgb.len() < src_texels * 3u64 ||
+        dst_rgb.len() < dst_texels * 3u64 {
+        return -1i32
+    }
+
+    let max_x = sw - 1u64
+    let max_y = sh - 1u64
+    let y: u64 = 0u64
+    while y < dh {
+        let y0 = y * 2u64
+        let y1 = if y0 + 1u64 > max_y { max_y } else { y0 + 1u64 }
+        let row0 = y0 * sw
+        let row1 = y1 * sw
+        let x: u64 = 0u64
+        while x < dw {
+            let x0 = x * 2u64
+            let x1 = if x0 + 1u64 > max_x { max_x } else { x0 + 1u64 }
+            let p00 = (row0 + x0) * 3u64
+            let p10 = (row0 + x1) * 3u64
+            let p01 = (row1 + x0) * 3u64
+            let p11 = (row1 + x1) * 3u64
+
+            let r00 = src_rgb[p00]
+            let g00 = src_rgb[p00 + 1u64]
+            let b00 = src_rgb[p00 + 2u64]
+            let r10 = src_rgb[p10]
+            let g10 = src_rgb[p10 + 1u64]
+            let b10 = src_rgb[p10 + 2u64]
+            let r01 = src_rgb[p01]
+            let g01 = src_rgb[p01 + 1u64]
+            let b01 = src_rgb[p01 + 2u64]
+            let r11 = src_rgb[p11]
+            let g11 = src_rgb[p11 + 1u64]
+            let b11 = src_rgb[p11 + 2u64]
+
+            let w00 = bloom_karis_weight(r00, g00, b00)
+            let w10 = bloom_karis_weight(r10, g10, b10)
+            let w01 = bloom_karis_weight(r01, g01, b01)
+            let w11 = bloom_karis_weight(r11, g11, b11)
+            let wsum = w00 + w10 + w01 + w11
+
+            let out = (y * dw + x) * 3u64
+            dst_rgb[out] = (w00 * r00 + w10 * r10 +
+                w01 * r01 + w11 * r11) / wsum
+            dst_rgb[out + 1u64] = (w00 * g00 + w10 * g10 +
+                w01 * g01 + w11 * g11) / wsum
+            dst_rgb[out + 2u64] = (w00 * b00 + w10 * b10 +
+                w01 * b01 + w11 * b11) / wsum
+            x += 1u64
+        }
+        y += 1u64
+    }
+    dst_texels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: bilinear / tent upsample with additive blend over RGB32F pixels.
+//
+// For each high-resolution pixel (x, y) the low-resolution sample position is
+//   sx = (x + 0.5) / high_w * low_w - 0.5
+//   sy = (y + 0.5) / high_h * low_h - 0.5
+// clamped to [0, low_w - 1] x [0, low_h - 1] for clamp-to-edge addressing.
+// The four surrounding texels are blended bilinearly and accumulated:
+//   high_rgb += sample * intensity
+//
+// Returns high_w * high_h, or -1 when any dimension is zero / overflows i32,
+// intensity is negative / non-finite, or either slice is too short.
+// `high_rgb` is untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_bloom_upsample_tent_add_rgb32f(
+    low_rgb: [f32],
+    low_w: u32,
+    low_h: u32,
+    mut high_rgb: [f32],
+    high_w: u32,
+    high_h: u32,
+    intensity: f32,
+) -> i32 {
+    if low_w < 1u32 || low_h < 1u32 ||
+        high_w < 1u32 || high_h < 1u32 {
+        return -1i32
+    }
+    if low_w > 0x7FFFFFFFu32 || low_h > 0x7FFFFFFFu32 ||
+        high_w > 0x7FFFFFFFu32 || high_h > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    if !std.f32.is_finite(intensity) || !(intensity >= 0.0f32) {
+        return -1i32
+    }
+    let lw = low_w.to_u64()
+    let lh = low_h.to_u64()
+    let hw = high_w.to_u64()
+    let hh = high_h.to_u64()
+    let low_texels = lw * lh
+    let high_texels = hw * hh
+    if high_texels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if low_rgb.len() < low_texels * 3u64 ||
+        high_rgb.len() < high_texels * 3u64 {
+        return -1i32
+    }
+
+    let hw_f = high_w.to_f32()
+    let hh_f = high_h.to_f32()
+    let lw_f = low_w.to_f32()
+    let lh_f = low_h.to_f32()
+    let max_x = (low_w - 1u32).to_f32()
+    let max_y = (low_h - 1u32).to_f32()
+    let max_xi = (lw - 1u64)
+    let max_yi = (lh - 1u64)
+
+    let y: u64 = 0u64
+    while y < hh {
+        let sy_raw = ((y.to_f32() + 0.5f32) / hh_f) * lh_f - 0.5f32
+        let sy = std.f32.clamp(sy_raw, 0.0f32, max_y)
+        let iy0f = std.f32.floor(sy)
+        let fy = sy - iy0f
+        let iy0 = iy0f.to_i32().to_u32().to_u64()
+        let iy1 = if iy0 + 1u64 > max_yi { max_yi } else { iy0 + 1u64 }
+        let row0 = iy0 * lw
+        let row1 = iy1 * lw
+        let x: u64 = 0u64
+        while x < hw {
+            let sx_raw = ((x.to_f32() + 0.5f32) / hw_f) * lw_f - 0.5f32
+            let sx = std.f32.clamp(sx_raw, 0.0f32, max_x)
+            let ix0f = std.f32.floor(sx)
+            let fx = sx - ix0f
+            let ix0 = ix0f.to_i32().to_u32().to_u64()
+            let ix1 = if ix0 + 1u64 > max_xi {
+                max_xi
+            } else {
+                ix0 + 1u64
+            }
+            let p00 = (row0 + ix0) * 3u64
+            let p10 = (row0 + ix1) * 3u64
+            let p01 = (row1 + ix0) * 3u64
+            let p11 = (row1 + ix1) * 3u64
+            let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+            let w10 = fx * (1.0f32 - fy)
+            let w01 = (1.0f32 - fx) * fy
+            let w11 = fx * fy
+            let out = (y * hw + x) * 3u64
+            let s0 = w00 * low_rgb[p00] + w10 * low_rgb[p10] +
+                w01 * low_rgb[p01] + w11 * low_rgb[p11]
+            let s1 = w00 * low_rgb[p00 + 1u64] +
+                w10 * low_rgb[p10 + 1u64] +
+                w01 * low_rgb[p01 + 1u64] +
+                w11 * low_rgb[p11 + 1u64]
+            let s2 = w00 * low_rgb[p00 + 2u64] +
+                w10 * low_rgb[p10 + 2u64] +
+                w01 * low_rgb[p01 + 2u64] +
+                w11 * low_rgb[p11 + 2u64]
+            high_rgb[out] = high_rgb[out] + s0 * intensity
+            high_rgb[out + 1u64] = high_rgb[out + 1u64] + s1 * intensity
+            high_rgb[out + 2u64] = high_rgb[out + 2u64] + s2 * intensity
+            x += 1u64
+        }
+        y += 1u64
+    }
+    high_texels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: radial chromatic aberration row split for packed RGBA8 pixels.
+//
+// For each pixel x in 0..width:
+//   dst[x].r = src[clamp(x + shift_px, 0, width - 1)].r
+//   dst[x].g = src[x].g
+//   dst[x].b = src[clamp(x - shift_px, 0, width - 1)].b
+//   dst[x].a = src[x].a
+// Shifted channels clamp to the edge pixels instead of wrapping.
+//
+// Returns width, or -1 when width is 0 / overflows i32, or either row slice
+// has fewer than width * 4 bytes. Destination untouched on error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_chromatic_aberration_row_rgba8(
+    src_row: [u8],
+    width: u32,
+    shift_px: i32,
+    mut dst_row: [u8],
+) -> i32 {
+    if width < 1u32 || width > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let bytes = width.to_u64() * 4u64
+    if src_row.len() < bytes || dst_row.len() < bytes {
+        return -1i32
+    }
+
+    let max_x = width.to_i64() - 1i64
+    let shift = shift_px.to_i64()
+    let w = width.to_u64()
+    let x: u64 = 0u64
+    while x < w {
+        let xi = x.to_i64()
+        let rx = bloom_clamp_index(xi + shift, max_x)
+        let bx = bloom_clamp_index(xi - shift, max_x)
+        let out = x * 4u64
+        let roff = rx * 4u64
+        let boff = bx * 4u64
+        dst_row[out] = src_row[roff]
+        dst_row[out + 1u64] = src_row[out + 1u64]
+        dst_row[out + 2u64] = src_row[boff + 2u64]
+        dst_row[out + 3u64] = src_row[out + 3u64]
+        x += 1u64
+    }
+    width.to_i32()
+}

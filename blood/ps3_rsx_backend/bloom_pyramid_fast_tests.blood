@@ -1,0 +1,906 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds, NaN-Safety & Zero-Alloc Budget Tests for
+// bloom_pyramid_fast.blood
+//
+// Every test title contains "bloom_pyramid" so
+//   blood test ps3_rsx_backend -k bloom_pyramid
+// runs the complete suite.
+//
+// Every private helper and constant in this file is prefixed with `blm_t_`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn blm_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return false
+    }
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn blm_t_karis_luma(r: f32, g: f32, b: f32) -> f32 {
+    let l = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+    if std.f32.is_nan(l) || l < 0.0f32 {
+        0.0f32
+    } else {
+        l
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn blm_t_karis_weight(r: f32, g: f32, b: f32) -> f32 {
+    1.0f32 / (1.0f32 + blm_t_karis_luma(r, g, b))
+}
+
+// Reference bilinear clamp-to-edge sample using the literal coordinate
+// formula and per-texel index clamping.
+@inline
+@overflow(wrap)
+priv fn blm_t_bilinear_sample(
+    low: [f32],
+    low_w: u32,
+    low_h: u32,
+    high_w: u32,
+    high_h: u32,
+    x: u64,
+    y: u64,
+    channel: u64,
+) -> f32 {
+    let sx = ((x.to_f32() + 0.5f32) / high_w.to_f32()) *
+        low_w.to_f32() - 0.5f32
+    let sy = ((y.to_f32() + 0.5f32) / high_h.to_f32()) *
+        low_h.to_f32() - 0.5f32
+    let ix0f = std.f32.floor(sx)
+    let iy0f = std.f32.floor(sy)
+    let fx = sx - ix0f
+    let fy = sy - iy0f
+    let max_x = low_w.to_i64() - 1i64
+    let max_y = low_h.to_i64() - 1i64
+    let ix0_raw = ix0f.to_i32().to_i64()
+    let iy0_raw = iy0f.to_i32().to_i64()
+    let ix0 = if ix0_raw < 0i64 {
+        0i64
+    } else if ix0_raw > max_x {
+        max_x
+    } else {
+        ix0_raw
+    }
+    let ix1 = if ix0_raw + 1i64 < 0i64 {
+        0i64
+    } else if ix0_raw + 1i64 > max_x {
+        max_x
+    } else {
+        ix0_raw + 1i64
+    }
+    let iy0 = if iy0_raw < 0i64 {
+        0i64
+    } else if iy0_raw > max_y {
+        max_y
+    } else {
+        iy0_raw
+    }
+    let iy1 = if iy0_raw + 1i64 < 0i64 {
+        0i64
+    } else if iy0_raw + 1i64 > max_y {
+        max_y
+    } else {
+        iy0_raw + 1i64
+    }
+    let lw = low_w.to_u64()
+    let p00 = (iy0.to_u64() * lw + ix0.to_u64()) * 3u64 + channel
+    let p10 = (iy0.to_u64() * lw + ix1.to_u64()) * 3u64 + channel
+    let p01 = (iy1.to_u64() * lw + ix0.to_u64()) * 3u64 + channel
+    let p11 = (iy1.to_u64() * lw + ix1.to_u64()) * 3u64 + channel
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+    let w10 = fx * (1.0f32 - fy)
+    let w01 = (1.0f32 - fx) * fy
+    let w11 = fx * fy
+    w00 * low[p00] + w10 * low[p10] + w01 * low[p01] + w11 * low[p11]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blm_t_zero_alloc_prefilter(
+    src_rgb: [f32],
+    pixel_count: u32,
+    threshold: f32,
+    knee: f32,
+    max_clamp: f32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    native_rsx_bloom_prefilter_rgb32f(
+        src_rgb,
+        pixel_count,
+        threshold,
+        knee,
+        max_clamp,
+        mut dst_rgb,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blm_t_zero_alloc_downsample(
+    src_rgb: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst_rgb: [f32],
+) -> i32 {
+    native_rsx_bloom_downsample_karis_rgb32f(
+        src_rgb,
+        src_w,
+        src_h,
+        mut dst_rgb,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blm_t_zero_alloc_upsample(
+    low_rgb: [f32],
+    low_w: u32,
+    low_h: u32,
+    mut high_rgb: [f32],
+    high_w: u32,
+    high_h: u32,
+    intensity: f32,
+) -> i32 {
+    native_rsx_bloom_upsample_tent_add_rgb32f(
+        low_rgb,
+        low_w,
+        low_h,
+        mut high_rgb,
+        high_w,
+        high_h,
+        intensity,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blm_t_zero_alloc_chroma(
+    src_row: [u8],
+    width: u32,
+    shift_px: i32,
+    mut dst_row: [u8],
+) -> i32 {
+    native_rsx_chromatic_aberration_row_rgba8(
+        src_row,
+        width,
+        shift_px,
+        mut dst_row,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: HDR bloom soft-knee prefilter
+// ----------------------------------------------------------------------------
+
+test "bloom_pyramid prefilter dark cutoff, soft knee, firefly clamp and sanitization" {
+    let threshold = 1.0f32
+    let knee = 0.5f32
+    let max_clamp = 10.0f32
+    let src: [f32; 15] = [
+        0.1f32, 0.2f32, 0.3f32,         // below threshold - knee
+        0.5f32, 0.5f32, 0.5f32,         // exactly threshold - knee
+        1.25f32, 0.625f32, 0.3125f32,   // inside soft-knee band
+        100.0f32, 5.0f32, 2.0f32,       // firefly: components cap at 10
+        -2.0f32, std.f32.NAN, 2.0f32,   // negative / NaN sanitize
+    ]
+    let dst: [f32; 18] = [-9.0f32; 18]
+    let rc = native_rsx_bloom_prefilter_rgb32f(
+        src,
+        5u32,
+        threshold,
+        knee,
+        max_clamp,
+        mut dst,
+    )
+    assert rc == 5i32
+
+    // Dark pixels below threshold - knee are zeroed exactly.
+    assert dst[0] == 0.0f32
+    assert dst[1] == 0.0f32
+    assert dst[2] == 0.0f32
+    // Boundary pixel br == threshold - knee is also zero.
+    assert dst[3] == 0.0f32
+    assert dst[4] == 0.0f32
+    assert dst[5] == 0.0f32
+
+    // Soft-knee band matches the reference formula.
+    let soft_raw = std.f32.clamp(
+        1.25f32 - threshold + knee,
+        0.0f32,
+        2.0f32 * knee,
+    )
+    let soft = (soft_raw * soft_raw) / (4.0f32 * knee + 1.0e-5f32)
+    let contrib = std.f32.max(soft, 1.25f32 - threshold) / 1.25f32
+    assert blm_t_approx(dst[6], 1.25f32 * contrib, 1.0e-5f32)
+    assert blm_t_approx(dst[7], 0.625f32 * contrib, 1.0e-5f32)
+    assert blm_t_approx(dst[8], 0.3125f32 * contrib, 1.0e-5f32)
+    assert dst[6] > 0.0f32 && dst[6] < 1.25f32
+
+    // Firefly components clamp to max_clamp = 10 before thresholding:
+    // br = 10, contrib = (10 - 1) / 10 = 0.9.
+    assert blm_t_approx(dst[9], 9.0f32, 1.0e-5f32)
+    assert blm_t_approx(dst[10], 4.5f32, 1.0e-5f32)
+    assert blm_t_approx(dst[11], 1.8f32, 1.0e-5f32)
+    assert dst[9] <= max_clamp
+
+    // Negative and NaN components become 0; b = 2.0 passes at 0.5.
+    assert dst[12] == 0.0f32
+    assert dst[13] == 0.0f32
+    assert blm_t_approx(dst[14], 1.0f32, 1.0e-5f32)
+    assert std.f32.is_finite(dst[14])
+
+    // Tail beyond pixel_count is untouched.
+    assert dst[15] == -9.0f32
+    assert dst[16] == -9.0f32
+    assert dst[17] == -9.0f32
+
+    // knee == 0: hard threshold, no soft term.
+    let hard_src: [f32; 6] = [
+        0.99f32, 0.5f32, 0.25f32,
+        2.0f32, 1.0f32, 0.5f32,
+    ]
+    let hard_dst: [f32; 6] = [-9.0f32; 6]
+    assert native_rsx_bloom_prefilter_rgb32f(
+        hard_src,
+        2u32,
+        1.0f32,
+        0.0f32,
+        10.0f32,
+        mut hard_dst,
+    ) == 2i32
+    assert hard_dst[0] == 0.0f32
+    assert hard_dst[1] == 0.0f32
+    assert hard_dst[2] == 0.0f32
+    // br = 2, contrib = (2 - 1) / 2 = 0.5.
+    assert blm_t_approx(hard_dst[3], 1.0f32, 1.0e-5f32)
+    assert blm_t_approx(hard_dst[4], 0.5f32, 1.0e-5f32)
+    assert blm_t_approx(hard_dst[5], 0.25f32, 1.0e-5f32)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Karis-weighted downsample
+// ----------------------------------------------------------------------------
+
+test "bloom_pyramid karis downsample suppresses firefly and preserves uniform fields" {
+    let firefly: [f32; 12] = [
+        100.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let dst: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        firefly,
+        2u32,
+        2u32,
+        mut dst,
+    ) == 1i32
+    let firefly_w = blm_t_karis_weight(100.0f32, 0.0f32, 0.0f32)
+    let expected_r = (firefly_w * 100.0f32) / (firefly_w + 3.0f32)
+    let naive_box_r = 25.0f32
+    assert blm_t_approx(dst[0], expected_r, 1.0e-4f32)
+    assert dst[0] > 0.0f32
+    // Karis weighting heavily suppresses the 100.0 firefly.
+    assert dst[0] < naive_box_r * 0.25f32
+    assert blm_t_approx(dst[1], 0.0f32, 1.0e-6f32)
+    assert blm_t_approx(dst[2], 0.0f32, 1.0e-6f32)
+
+    // A uniform 4x4 field downsamples to the exact same color in every texel.
+    let uniform: [f32; 48] = [0.0f32; 48]
+    let p: u64 = 0u64
+    while p < 16u64 {
+        let off = p * 3u64
+        uniform[off] = 0.25f32
+        uniform[off + 1u64] = 0.5f32
+        uniform[off + 2u64] = 0.75f32
+        p += 1u64
+    }
+    let uni_dst: [f32; 12] = [-9.0f32; 12]
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        uniform,
+        4u32,
+        4u32,
+        mut uni_dst,
+    ) == 4i32
+    let q: u64 = 0u64
+    while q < 4u64 {
+        let off = q * 3u64
+        assert blm_t_approx(uni_dst[off], 0.25f32, 1.0e-5f32)
+        assert blm_t_approx(uni_dst[off + 1u64], 0.5f32, 1.0e-5f32)
+        assert blm_t_approx(uni_dst[off + 2u64], 0.75f32, 1.0e-5f32)
+        q += 1u64
+    }
+}
+
+test "bloom_pyramid karis downsample odd NPOT dimensions and 1x1 source" {
+    // 3x3 -> 1x1: x1 = min(1, 2) = 1, y1 = min(1, 2) = 1, so only the
+    // top-left 2x2 footprint contributes; row 2 and column 2 are ignored.
+    let odd: [f32; 27] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        50.0f32, 50.0f32, 50.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+        50.0f32, 50.0f32, 50.0f32,
+        50.0f32, 50.0f32, 50.0f32,
+        50.0f32, 50.0f32, 50.0f32,
+        50.0f32, 50.0f32, 50.0f32,
+    ]
+    let odd_dst: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        odd,
+        3u32,
+        3u32,
+        mut odd_dst,
+    ) == 1i32
+    let w00 = blm_t_karis_weight(1.0f32, 0.0f32, 0.0f32)
+    let w10 = blm_t_karis_weight(0.0f32, 1.0f32, 0.0f32)
+    let w01 = blm_t_karis_weight(0.0f32, 0.0f32, 1.0f32)
+    let w11 = blm_t_karis_weight(1.0f32, 1.0f32, 1.0f32)
+    let wsum = w00 + w10 + w01 + w11
+    assert blm_t_approx(
+        odd_dst[0],
+        (w00 * 1.0f32 + w11 * 1.0f32) / wsum,
+        1.0e-5f32,
+    )
+    assert blm_t_approx(
+        odd_dst[1],
+        (w10 * 1.0f32 + w11 * 1.0f32) / wsum,
+        1.0e-5f32,
+    )
+    assert blm_t_approx(
+        odd_dst[2],
+        (w01 * 1.0f32 + w11 * 1.0f32) / wsum,
+        1.0e-5f32,
+    )
+    assert odd_dst[0] < 1.0f32 && odd_dst[1] < 1.0f32 && odd_dst[2] < 1.0f32
+
+    // 1x1 -> 1x1 preserves the single texel.
+    let one: [f32; 3] = [0.4f32, 0.5f32, 0.6f32]
+    let one_dst: [f32; 3] = [-9.0f32; 3]
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        one,
+        1u32,
+        1u32,
+        mut one_dst,
+    ) == 1i32
+    assert blm_t_approx(one_dst[0], 0.4f32, 1.0e-6f32)
+    assert blm_t_approx(one_dst[1], 0.5f32, 1.0e-6f32)
+    assert blm_t_approx(one_dst[2], 0.6f32, 1.0e-6f32)
+
+    // 5x3 -> 2x1 with a uniform field still preserves the color everywhere.
+    let wide: [f32; 45] = [0.0f32; 45]
+    let p: u64 = 0u64
+    while p < 15u64 {
+        let off = p * 3u64
+        wide[off] = 0.125f32
+        wide[off + 1u64] = 0.25f32
+        wide[off + 2u64] = 0.5f32
+        p += 1u64
+    }
+    let wide_dst: [f32; 6] = [-9.0f32; 6]
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        wide,
+        5u32,
+        3u32,
+        mut wide_dst,
+    ) == 2i32
+    let q: u64 = 0u64
+    while q < 2u64 {
+        let off = q * 3u64
+        assert blm_t_approx(wide_dst[off], 0.125f32, 1.0e-5f32)
+        assert blm_t_approx(wide_dst[off + 1u64], 0.25f32, 1.0e-5f32)
+        assert blm_t_approx(wide_dst[off + 2u64], 0.5f32, 1.0e-5f32)
+        q += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: bilinear / tent upsample with additive blend
+// ----------------------------------------------------------------------------
+
+test "bloom_pyramid tent upsample additive blend, zero intensity invariance and edge clamp" {
+    let low: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 2.0f32, 0.0f32,
+        0.0f32, 0.0f32, 4.0f32,
+        8.0f32, 8.0f32, 8.0f32,
+    ]
+    let base_high: [f32; 48] = [0.0f32; 48]
+    let i: u64 = 0u64
+    while i < 48u64 {
+        base_high[i] = 0.5f32
+        i += 1u64
+    }
+
+    // intensity == 0 must leave every destination value untouched.
+    let zero_high: [f32; 48] = [0.0f32; 48]
+    let z: u64 = 0u64
+    while z < 48u64 {
+        zero_high[z] = base_high[z]
+        z += 1u64
+    }
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low,
+        2u32,
+        2u32,
+        mut zero_high,
+        4u32,
+        4u32,
+        0.0f32,
+    ) == 16i32
+    z = 0u64
+    while z < 48u64 {
+        assert zero_high[z] == 0.5f32
+        z += 1u64
+    }
+
+    // intensity == 0.5: high += 0.5 * bilinear_sample(low).
+    let high: [f32; 48] = [0.0f32; 48]
+    let h: u64 = 0u64
+    while h < 48u64 {
+        high[h] = 0.5f32
+        h += 1u64
+    }
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low,
+        2u32,
+        2u32,
+        mut high,
+        4u32,
+        4u32,
+        0.5f32,
+    ) == 16i32
+
+    // Corners clamp to the edge low-res texels.
+    let c00 = 0u64
+    assert blm_t_approx(high[c00], 1.0f32, 1.0e-5f32)
+    assert blm_t_approx(high[c00 + 1u64], 0.5f32, 1.0e-5f32)
+    assert blm_t_approx(high[c00 + 2u64], 0.5f32, 1.0e-5f32)
+    let c30 = (0u64 * 4u64 + 3u64) * 3u64
+    assert blm_t_approx(high[c30], 0.5f32, 1.0e-5f32)
+    assert blm_t_approx(high[c30 + 1u64], 1.5f32, 1.0e-5f32)
+    assert blm_t_approx(high[c30 + 2u64], 0.5f32, 1.0e-5f32)
+    let c03 = (3u64 * 4u64 + 0u64) * 3u64
+    assert blm_t_approx(high[c03], 0.5f32, 1.0e-5f32)
+    assert blm_t_approx(high[c03 + 1u64], 0.5f32, 1.0e-5f32)
+    assert blm_t_approx(high[c03 + 2u64], 2.5f32, 1.0e-5f32)
+    let c33 = (3u64 * 4u64 + 3u64) * 3u64
+    assert blm_t_approx(high[c33], 4.5f32, 1.0e-5f32)
+    assert blm_t_approx(high[c33 + 1u64], 4.5f32, 1.0e-5f32)
+    assert blm_t_approx(high[c33 + 2u64], 4.5f32, 1.0e-5f32)
+
+    // Interior pixel (1, 1): fx = fy = 0.25 gives
+    // sample = (1.0625, 0.875, 1.25), blended at 0.5 onto 0.5.
+    let c11 = (1u64 * 4u64 + 1u64) * 3u64
+    assert blm_t_approx(high[c11], 1.03125f32, 1.0e-5f32)
+    assert blm_t_approx(high[c11 + 1u64], 0.9375f32, 1.0e-5f32)
+    assert blm_t_approx(high[c11 + 2u64], 1.125f32, 1.0e-5f32)
+
+    // Every pixel matches the literal clamp-to-edge bilinear reference.
+    let y: u64 = 0u64
+    while y < 4u64 {
+        let x: u64 = 0u64
+        while x < 4u64 {
+            let off = (y * 4u64 + x) * 3u64
+            let s0 = blm_t_bilinear_sample(
+                low, 2u32, 2u32, 4u32, 4u32, x, y, 0u64,
+            )
+            let s1 = blm_t_bilinear_sample(
+                low, 2u32, 2u32, 4u32, 4u32, x, y, 1u64,
+            )
+            let s2 = blm_t_bilinear_sample(
+                low, 2u32, 2u32, 4u32, 4u32, x, y, 2u64,
+            )
+            assert blm_t_approx(high[off], 0.5f32 + s0 * 0.5f32, 1.0e-5f32)
+            assert blm_t_approx(
+                high[off + 1u64],
+                0.5f32 + s1 * 0.5f32,
+                1.0e-5f32,
+            )
+            assert blm_t_approx(
+                high[off + 2u64],
+                0.5f32 + s2 * 0.5f32,
+                1.0e-5f32,
+            )
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // 1x1 -> 2x2 with intensity 1 fills every output with the low texel.
+    let low_one: [f32; 3] = [2.0f32, 4.0f32, 6.0f32]
+    let up: [f32; 12] = [0.0f32; 12]
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low_one,
+        1u32,
+        1u32,
+        mut up,
+        2u32,
+        2u32,
+        1.0f32,
+    ) == 4i32
+    let u: u64 = 0u64
+    while u < 4u64 {
+        let off = u * 3u64
+        assert blm_t_approx(up[off], 2.0f32, 1.0e-6f32)
+        assert blm_t_approx(up[off + 1u64], 4.0f32, 1.0e-6f32)
+        assert blm_t_approx(up[off + 2u64], 6.0f32, 1.0e-6f32)
+        u += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: chromatic aberration RGBA8 row
+// ----------------------------------------------------------------------------
+
+test "bloom_pyramid chromatic aberration identity, shift and edge clamping" {
+    let src: [u8; 20] = [
+        100u8, 120u8, 140u8, 160u8,
+        101u8, 121u8, 141u8, 161u8,
+        102u8, 122u8, 142u8, 162u8,
+        103u8, 123u8, 143u8, 163u8,
+        104u8, 124u8, 144u8, 164u8,
+    ]
+
+    // shift == 0 is an exact identity, including alpha.
+    let ident: [u8; 20] = [0u8; 20]
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        src,
+        5u32,
+        0i32,
+        mut ident,
+    ) == 5i32
+    let i: u64 = 0u64
+    while i < 20u64 {
+        assert ident[i] == src[i]
+        i += 1u64
+    }
+
+    // shift == +2 moves R left (sampling x + 2) and B right (x - 2),
+    // clamping to the edge pixels; G and A stay put.
+    let shifted: [u8; 20] = [0u8; 20]
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        src,
+        5u32,
+        2i32,
+        mut shifted,
+    ) == 5i32
+    // Pixel 0: R from pixel 2, B clamped to pixel 0.
+    assert shifted[0] == 102u8
+    assert shifted[1] == 120u8
+    assert shifted[2] == 140u8
+    assert shifted[3] == 160u8
+    // Pixel 1: R from pixel 3, B clamped to pixel 0.
+    assert shifted[4] == 103u8
+    assert shifted[5] == 121u8
+    assert shifted[6] == 140u8
+    assert shifted[7] == 161u8
+    // Pixel 2: R from pixel 4, B clamped to pixel 0.
+    assert shifted[8] == 104u8
+    assert shifted[9] == 122u8
+    assert shifted[10] == 140u8
+    assert shifted[11] == 162u8
+    // Pixel 3: R clamped to pixel 4, B from pixel 1.
+    assert shifted[12] == 104u8
+    assert shifted[13] == 123u8
+    assert shifted[14] == 141u8
+    assert shifted[15] == 163u8
+    // Pixel 4: R clamped to pixel 4, B from pixel 2.
+    assert shifted[16] == 104u8
+    assert shifted[17] == 124u8
+    assert shifted[18] == 142u8
+    assert shifted[19] == 164u8
+
+    // Negative shift swaps the channel sampling directions.
+    let neg: [u8; 20] = [0u8; 20]
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        src,
+        5u32,
+        -1i32,
+        mut neg,
+    ) == 5i32
+    // Pixel 0: R clamped to pixel 0, B from pixel 1.
+    assert neg[0] == 100u8
+    assert neg[1] == 120u8
+    assert neg[2] == 141u8
+    assert neg[3] == 160u8
+    // Pixel 4: R from pixel 3, B clamped to pixel 4.
+    assert neg[16] == 103u8
+    assert neg[17] == 124u8
+    assert neg[18] == 144u8
+    assert neg[19] == 164u8
+
+    // Large positive shift clamps R to the last pixel and B to the first.
+    let far: [u8; 20] = [0u8; 20]
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        src,
+        5u32,
+        100i32,
+        mut far,
+    ) == 5i32
+    let x: u64 = 0u64
+    while x < 5u64 {
+        let off = x * 4u64
+        assert far[off] == 104u8
+        assert far[off + 1u64] == src[off + 1u64]
+        assert far[off + 2u64] == 140u8
+        assert far[off + 3u64] == src[off + 3u64]
+        x += 1u64
+    }
+
+    // Width 1 with a large shift still copies the single pixel.
+    let one_src: [u8; 4] = [7u8, 8u8, 9u8, 10u8]
+    let one_dst: [u8; 4] = [0u8; 4]
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        one_src,
+        1u32,
+        -12345i32,
+        mut one_dst,
+    ) == 1i32
+    assert one_dst[0] == 7u8
+    assert one_dst[1] == 8u8
+    assert one_dst[2] == 9u8
+    assert one_dst[3] == 10u8
+}
+
+// ----------------------------------------------------------------------------
+// Invalid parameters and OOB rejection leave outputs untouched
+// ----------------------------------------------------------------------------
+
+test "bloom_pyramid invalid inputs and OOB rejection leave outputs untouched" {
+    // Prefilter: bad params, count overflow and short slices.
+    let src6: [f32; 6] = [
+        1.0f32, 2.0f32, 3.0f32,
+        4.0f32, 5.0f32, 6.0f32,
+    ]
+    let src5: [f32; 5] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+    let pre_out: [f32; 6] = [-7.0f32; 6]
+    let pre_short: [f32; 5] = [-7.0f32; 5]
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, -0.1f32, 0.5f32, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, std.f32.NAN, 0.5f32, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, std.f32.INFINITY, 0.5f32, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, -0.1f32, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, std.f32.NAN, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, std.f32.INFINITY, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, 0.5f32, 0.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, 0.5f32, -1.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, 0.5f32, std.f32.NAN, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, 0.5f32, std.f32.INFINITY, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 0x80000000u32, 1.0f32, 0.5f32, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src5, 2u32, 1.0f32, 0.5f32, 10.0f32, mut pre_out,
+    ) == -1i32
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 2u32, 1.0f32, 0.5f32, 10.0f32, mut pre_short,
+    ) == -1i32
+    let pi: u64 = 0u64
+    while pi < 6u64 {
+        assert pre_out[pi] == -7.0f32
+        pi += 1u64
+    }
+    pi = 0u64
+    while pi < 5u64 {
+        assert pre_short[pi] == -7.0f32
+        pi += 1u64
+    }
+    // pixel_count == 0 is a successful no-op.
+    assert native_rsx_bloom_prefilter_rgb32f(
+        src6, 0u32, 1.0f32, 0.5f32, 10.0f32, mut pre_out,
+    ) == 0i32
+    pi = 0u64
+    while pi < 6u64 {
+        assert pre_out[pi] == -7.0f32
+        pi += 1u64
+    }
+
+    // Downsample: zero / overflow dimensions and short slices.
+    let ds_src: [f32; 12] = [1.0f32; 12]
+    let ds_src_short: [f32; 11] = [1.0f32; 11]
+    let ds_out: [f32; 3] = [-7.0f32; 3]
+    let ds_short: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        ds_src, 0u32, 2u32, mut ds_out,
+    ) == -1i32
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        ds_src, 2u32, 0u32, mut ds_out,
+    ) == -1i32
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        ds_src, 0x80000000u32, 2u32, mut ds_out,
+    ) == -1i32
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        ds_src, 2u32, 0xFFFFFFFFu32, mut ds_out,
+    ) == -1i32
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        ds_src_short, 2u32, 2u32, mut ds_out,
+    ) == -1i32
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        ds_src, 2u32, 2u32, mut ds_short,
+    ) == -1i32
+    assert native_rsx_bloom_downsample_karis_rgb32f(
+        ds_src,
+        0x7FFFFFFFu32,
+        0x7FFFFFFFu32,
+        mut ds_out,
+    ) == -1i32
+    let di: u64 = 0u64
+    while di < 3u64 {
+        assert ds_out[di] == -7.0f32
+        di += 1u64
+    }
+    di = 0u64
+    while di < 2u64 {
+        assert ds_short[di] == -7.0f32
+        di += 1u64
+    }
+
+    // Upsample: zero dimensions, bad intensity, overflow and short slices.
+    let low4: [f32; 12] = [1.0f32; 12]
+    let low3: [f32; 11] = [1.0f32; 11]
+    let high4: [f32; 12] = [-7.0f32; 12]
+    let high3: [f32; 11] = [-7.0f32; 11]
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 0u32, 2u32, mut high4, 2u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 0u32, mut high4, 2u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 2u32, mut high4, 0u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 2u32, mut high4, 2u32, 0u32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 2u32, mut high4, 2u32, 2u32, -0.5f32,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 2u32, mut high4, 2u32, 2u32, std.f32.NAN,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 2u32, mut high4, 2u32, 2u32, std.f32.INFINITY,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 2u32, mut high4, 2u32, 2u32, std.f32.NEG_INFINITY,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low3, 2u32, 2u32, mut high4, 2u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4, 2u32, 2u32, mut high3, 2u32, 2u32, 1.0f32,
+    ) == -1i32
+    assert native_rsx_bloom_upsample_tent_add_rgb32f(
+        low4,
+        0x80000000u32,
+        2u32,
+        mut high4,
+        2u32,
+        2u32,
+        1.0f32,
+    ) == -1i32
+    let ui: u64 = 0u64
+    while ui < 12u64 {
+        assert high4[ui] == -7.0f32
+        ui += 1u64
+    }
+    ui = 0u64
+    while ui < 11u64 {
+        assert high3[ui] == -7.0f32
+        ui += 1u64
+    }
+
+    // Chromatic aberration: zero / overflow width and short rows.
+    let chroma_src: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let chroma_src_short: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let chroma_out: [u8; 8] = [0xEEu8; 8]
+    let chroma_short: [u8; 7] = [0xEEu8; 7]
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        chroma_src, 0u32, 1i32, mut chroma_out,
+    ) == -1i32
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        chroma_src, 0x80000000u32, 1i32, mut chroma_out,
+    ) == -1i32
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        chroma_src_short, 2u32, 1i32, mut chroma_out,
+    ) == -1i32
+    assert native_rsx_chromatic_aberration_row_rgba8(
+        chroma_src, 2u32, 1i32, mut chroma_short,
+    ) == -1i32
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        assert chroma_out[ci] == 0xEEu8
+        ci += 1u64
+    }
+    ci = 0u64
+    while ci < 7u64 {
+        assert chroma_short[ci] == 0xEEu8
+        ci += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "bloom_pyramid_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Prefilter.
+    let src: [f32; 12] = [
+        0.25f32, 0.5f32, 0.75f32,
+        2.0f32, 1.0f32, 0.5f32,
+        0.0f32, 0.0f32, 0.0f32,
+        100.0f32, 0.0f32, 0.0f32,
+    ]
+    let pre: [f32; 12] = [-1.0f32; 12]
+    assert blm_t_zero_alloc_prefilter(
+        src,
+        4u32,
+        1.0f32,
+        0.5f32,
+        10.0f32,
+        mut pre,
+    ) == 4i32
+    assert std.f32.is_finite(pre[3])
+
+    // Karis downsample.
+    let down: [f32; 3] = [-1.0f32; 3]
+    assert blm_t_zero_alloc_downsample(
+        src,
+        2u32,
+        2u32,
+        mut down,
+    ) == 1i32
+    assert std.f32.is_finite(down[0])
+
+    // Tent upsample.
+    let low: [f32; 3] = [0.5f32, 0.25f32, 0.125f32]
+    let up: [f32; 12] = [0.0f32; 12]
+    assert blm_t_zero_alloc_upsample(
+        low,
+        1u32,
+        1u32,
+        mut up,
+        2u32,
+        2u32,
+        0.5f32,
+    ) == 4i32
+    assert blm_t_approx(up[0], 0.25f32, 1.0e-6f32)
+
+    // Chromatic aberration.
+    let row_src: [u8; 8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+    let row_dst: [u8; 8] = [0u8; 8]
+    assert blm_t_zero_alloc_chroma(
+        row_src,
+        2u32,
+        1i32,
+        mut row_dst,
+    ) == 2i32
+    assert row_dst[0] == 50u8
+    assert row_dst[2] == 30u8
+}

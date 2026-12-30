@@ -1,0 +1,773 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for vertex_unpack_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vuf_test_write_be16(mut buf: [u8], off: u64, value: u16) {
+    buf[off] = ((value.to_u32() >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 1u64] = (value.to_u32() & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn vuf_test_write_be32(mut buf: [u8], off: u64, value: u32) {
+    buf[off] = ((value >> 24u32) & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = (value & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn vuf_test_snorm_ref(v: u16) -> f32 {
+    let scaled = v.to_i16().to_f32() / 32767.0f32
+    if scaled < -1.0f32 {
+        -1.0f32
+    } else {
+        scaled
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn vuf_test_unorm_ref(v: u8) -> f32 {
+    v.to_f32() / 255.0f32
+}
+
+// Scalar reference matching ps3_rsx_core.vertex.cmp_word_decode.
+@inline
+@overflow(wrap)
+priv fn vuf_test_cmp_ref(w: u32) -> [f32; 3] {
+    let x = (w & 0x7FFu32).to_i32()
+    if (x & 0x400i32) != 0i32 {
+        x = x - 0x800i32
+    }
+    let y = ((w >> 11u32) & 0x7FFu32).to_i32()
+    if (y & 0x400i32) != 0i32 {
+        y = y - 0x800i32
+    }
+    let z = ((w >> 22u32) & 0x3FFu32).to_i32()
+    if (z & 0x200i32) != 0i32 {
+        z = z - 0x400i32
+    }
+    [
+        x.to_f32() / 1023.0f32,
+        y.to_f32() / 1023.0f32,
+        z.to_f32() / 511.0f32,
+    ]
+}
+
+@inline
+@overflow(wrap)
+priv fn vuf_test_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+// ----------------------------------------------------------------------------
+// 16-bit index unpack
+// ----------------------------------------------------------------------------
+
+test "vertex_unpack u16 bswap indices across counts and min/max" {
+    let src: [u8; 128] = [0u8; 128]
+    let vals: [u16; 64] = [0u16; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        vals[k] = ((k.to_u32() * 1031u32 + 7u32) & 0xFFFFu32).to_u16()
+        k += 1u64
+    }
+    // Force edge values: 0xFFFF is a normal index when restart is disabled.
+    vals[0] = 0xFFFFu16
+    vals[1] = 0x0000u16
+    vals[2] = 0x1234u16
+    vals[3] = 0xABCDu16
+    k = 0u64
+    while k < 64u64 {
+        vuf_test_write_be16(mut src, k * 2u64, vals[k])
+        k += 1u64
+    }
+
+    let counts: [u32; 7] = [0u32, 1u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    let c: u64 = 0u64
+    while c < 7u64 {
+        let count = counts[c]
+        let dst: [u16; 64] = [0xAAAAu16; 64]
+        let mm: [u32; 2] = [0x12345678u32, 0x87654321u32]
+        let rc = native_rsx_bswap_indices_u16_batch(src, mut dst, count, mut mm)
+        assert rc == count.to_i32()
+
+        let exp_min: u32 = 0xFFFFFFFFu32
+        let exp_max: u32 = 0u32
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            assert dst[j] == vals[j]
+            let v = vals[j].to_u32()
+            if v < exp_min {
+                exp_min = v
+            }
+            if v > exp_max {
+                exp_max = v
+            }
+            j += 1u64
+        }
+        while j < 64u64 {
+            assert dst[j] == 0xAAAAu16
+            j += 1u64
+        }
+        assert mm[0] == exp_min
+        assert mm[1] == exp_max
+        c += 1u64
+    }
+
+    // Known big-endian byte patterns.
+    let known: [u8; 8] = [
+        0x12u8, 0x34u8, 0xABu8, 0xCDu8,
+        0xFFu8, 0xFFu8, 0x00u8, 0x01u8,
+    ]
+    let kd: [u16; 4] = [0u16; 4]
+    let kmm: [u32; 2] = [0u32; 2]
+    assert native_rsx_bswap_indices_u16_batch(known, mut kd, 4u32, mut kmm) == 4i32
+    assert kd[0] == 0x1234u16
+    assert kd[1] == 0xABCDu16
+    assert kd[2] == 0xFFFFu16
+    assert kd[3] == 0x0001u16
+    assert kmm[0] == 1u32
+    assert kmm[1] == 0xFFFFu32
+}
+
+test "vertex_unpack u16 bswap restart sentinel handling" {
+    let src: [u8; 128] = [0u8; 128]
+    let vals: [u16; 64] = [0u16; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        // Put a 0xFFFF restart sentinel every 5th lane, with valid values around it.
+        if (k % 5u64) == 1u64 {
+            vals[k] = 0xFFFFu16
+        } else {
+            vals[k] = ((k.to_u32() * 17u32 + 3u32) & 0x7FFFu32).to_u16()
+        }
+        vuf_test_write_be16(mut src, k * 2u64, vals[k])
+        k += 1u64
+    }
+    vals[0] = 0x0100u16
+    vals[1] = 0xFFFFu16
+    vals[2] = 0x0200u16
+    vuf_test_write_be16(mut src, 0u64, vals[0])
+    vuf_test_write_be16(mut src, 2u64, vals[1])
+    vuf_test_write_be16(mut src, 4u64, vals[2])
+
+    let counts: [u32; 7] = [0u32, 1u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    let c: u64 = 0u64
+    while c < 7u64 {
+        let count = counts[c]
+        let dst: [u16; 64] = [0x5555u16; 64]
+        let mm: [u32; 2] = [0u32; 2]
+        let rc = native_rsx_bswap_indices_u16_batch_restart(src, mut dst, count, 1u32, mut mm)
+        assert rc == count.to_i32()
+
+        let exp_min: u32 = 0xFFFFFFFFu32
+        let exp_max: u32 = 0u32
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            // Restart sentinels still land in the unpacked index buffer.
+            assert dst[j] == vals[j]
+            if vals[j] != 0xFFFFu16 {
+                let v = vals[j].to_u32()
+                if v < exp_min {
+                    exp_min = v
+                }
+                if v > exp_max {
+                    exp_max = v
+                }
+            }
+            j += 1u64
+        }
+        assert mm[0] == exp_min
+        assert mm[1] == exp_max
+        c += 1u64
+    }
+
+    // restart_en = 0 keeps 0xFFFF eligible for min/max.
+    let dst0: [u16; 3] = [0u16; 3]
+    let mm0: [u32; 2] = [0u32; 2]
+    assert native_rsx_bswap_indices_u16_batch_restart(src, mut dst0, 3u32, 0u32, mut mm0) == 3i32
+    assert mm0[0] == 0x0100u32
+    assert mm0[1] == 0xFFFFu32
+
+    // All-restart batch has no valid min/max.
+    let all_src: [u8; 16] = [0xFFu8; 16]
+    let all_dst: [u16; 8] = [0u16; 8]
+    let all_mm: [u32; 2] = [7u32, 9u32]
+    assert native_rsx_bswap_indices_u16_batch_restart(all_src, mut all_dst, 8u32, 1u32, mut all_mm) == 8i32
+    let ai: u64 = 0u64
+    while ai < 8u64 {
+        assert all_dst[ai] == 0xFFFFu16
+        ai += 1u64
+    }
+    assert all_mm[0] == 0xFFFFFFFFu32
+    assert all_mm[1] == 0u32
+}
+
+test "vertex_unpack u16 bswap bounds rejection" {
+    let src: [u8; 16] = [0u8; 16]
+    let dst: [u16; 8] = [0xBEEFu16; 8]
+    let mm: [u32; 2] = [7u32, 9u32]
+
+    // Source too short for 9 indices.
+    assert native_rsx_bswap_indices_u16_batch(src, mut dst, 9u32, mut mm) == -1i32
+    assert dst[0] == 0xBEEFu16
+    assert mm[0] == 7u32
+    assert mm[1] == 9u32
+
+    // Destination too short for 5 indices.
+    let dst_small: [u16; 4] = [0xCAFEu16; 4]
+    assert native_rsx_bswap_indices_u16_batch(src, mut dst_small, 5u32, mut mm) == -1i32
+    assert dst_small[0] == 0xCAFEu16
+    assert mm[0] == 7u32
+
+    // out_min_max too short.
+    let mm_small: [u32; 1] = [11u32]
+    assert native_rsx_bswap_indices_u16_batch(src, mut dst, 4u32, mut mm_small) == -1i32
+    assert dst[0] == 0xBEEFu16
+    assert mm_small[0] == 11u32
+    assert native_rsx_bswap_indices_u16_batch_restart(src, mut dst, 4u32, 1u32, mut mm_small) == -1i32
+
+    // Count beyond i32 return range.
+    assert native_rsx_bswap_indices_u16_batch(src, mut dst, 0x80000000u32, mut mm) == -1i32
+
+    // Trailing odd byte is allowed for a full index, rejected for a partial one.
+    let odd: [u8; 3] = [0x12u8, 0x34u8, 0x56u8]
+    let one: [u16; 1] = [0u16; 1]
+    let ok_mm: [u32; 2] = [0u32; 2]
+    assert native_rsx_bswap_indices_u16_batch(odd, mut one, 1u32, mut ok_mm) == 1i32
+    assert one[0] == 0x1234u16
+    assert ok_mm[0] == 0x1234u32
+    assert ok_mm[1] == 0x1234u32
+    assert native_rsx_bswap_indices_u16_batch(odd, mut one, 2u32, mut ok_mm) == -1i32
+    assert one[0] == 0x1234u16
+}
+
+// ----------------------------------------------------------------------------
+// 32-bit index unpack
+// ----------------------------------------------------------------------------
+
+test "vertex_unpack u32 bswap indices across counts and restart" {
+    let src: [u8; 256] = [0u8; 256]
+    let vals: [u32; 64] = [0u32; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        vals[k] = (k * 2654435761u64 + 17u64).to_u32()
+        k += 1u64
+    }
+    vals[0] = 0xFFFFFFFFu32
+    vals[1] = 0x00000000u32
+    vals[2] = 0xDEADBEEFu32
+    vals[3] = 0x12345678u32
+    k = 0u64
+    while k < 64u64 {
+        vuf_test_write_be32(mut src, k * 4u64, vals[k])
+        k += 1u64
+    }
+
+    let counts: [u32; 7] = [0u32, 1u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    let c: u64 = 0u64
+    while c < 7u64 {
+        let count = counts[c]
+
+        // No restart: all indices participate in min/max.
+        let dst: [u32; 64] = [0xA5A5A5A5u32; 64]
+        let mm: [u32; 2] = [0x11111111u32, 0x22222222u32]
+        let rc = native_rsx_bswap_indices_u32_batch(src, mut dst, count, 0u32, 0u32, mut mm)
+        assert rc == count.to_i32()
+        let exp_min: u32 = 0xFFFFFFFFu32
+        let exp_max: u32 = 0u32
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            assert dst[j] == vals[j]
+            if vals[j] < exp_min {
+                exp_min = vals[j]
+            }
+            if vals[j] > exp_max {
+                exp_max = vals[j]
+            }
+            j += 1u64
+        }
+        while j < 64u64 {
+            assert dst[j] == 0xA5A5A5A5u32
+            j += 1u64
+        }
+        assert mm[0] == exp_min
+        assert mm[1] == exp_max
+
+        // Restart enabled: 0xDEADBEEF is written but excluded from min/max.
+        let dst_r: [u32; 64] = [0x5A5A5A5Au32; 64]
+        let mm_r: [u32; 2] = [0x33333333u32, 0x44444444u32]
+        let rc_r = native_rsx_bswap_indices_u32_batch(
+            src,
+            mut dst_r,
+            count,
+            1u32,
+            0xDEADBEEFu32,
+            mut mm_r,
+        )
+        assert rc_r == count.to_i32()
+        let r_min: u32 = 0xFFFFFFFFu32
+        let r_max: u32 = 0u32
+        j = 0u64
+        while j < count.to_u64() {
+            assert dst_r[j] == vals[j]
+            if vals[j] != 0xDEADBEEFu32 {
+                if vals[j] < r_min {
+                    r_min = vals[j]
+                }
+                if vals[j] > r_max {
+                    r_max = vals[j]
+                }
+            }
+            j += 1u64
+        }
+        assert mm_r[0] == r_min
+        assert mm_r[1] == r_max
+        c += 1u64
+    }
+
+    // Known big-endian word patterns.
+    let known: [u8; 16] = [
+        0x12u8, 0x34u8, 0x56u8, 0x78u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xDEu8, 0xADu8, 0xBEu8, 0xEFu8,
+    ]
+    let kd: [u32; 4] = [0u32; 4]
+    let kmm: [u32; 2] = [0u32; 2]
+    assert native_rsx_bswap_indices_u32_batch(known, mut kd, 4u32, 1u32, 0xFFFFFFFFu32, mut kmm) == 4i32
+    assert kd[0] == 0x12345678u32
+    assert kd[1] == 0x00000001u32
+    assert kd[2] == 0xFFFFFFFFu32
+    assert kd[3] == 0xDEADBEEFu32
+    assert kmm[0] == 1u32
+    assert kmm[1] == 0xDEADBEEFu32
+
+    // All-restart batch has no valid min/max.
+    let all_src: [u8; 32] = [0u8; 32]
+    let ai: u64 = 0u64
+    while ai < 8u64 {
+        vuf_test_write_be32(mut all_src, ai * 4u64, 0xDEADBEEFu32)
+        ai += 1u64
+    }
+    let all_dst: [u32; 8] = [0u32; 8]
+    let all_mm: [u32; 2] = [5u32, 6u32]
+    assert native_rsx_bswap_indices_u32_batch(all_src, mut all_dst, 8u32, 1u32, 0xDEADBEEFu32, mut all_mm) == 8i32
+    ai = 0u64
+    while ai < 8u64 {
+        assert all_dst[ai] == 0xDEADBEEFu32
+        ai += 1u64
+    }
+    assert all_mm[0] == 0xFFFFFFFFu32
+    assert all_mm[1] == 0u32
+}
+
+test "vertex_unpack u32 bswap bounds rejection" {
+    let src: [u8; 16] = [0u8; 16]
+    let dst: [u32; 4] = [0xC0FFEE00u32; 4]
+    let mm: [u32; 2] = [13u32, 17u32]
+
+    // Source too short for 5 words.
+    assert native_rsx_bswap_indices_u32_batch(src, mut dst, 5u32, 0u32, 0u32, mut mm) == -1i32
+    assert dst[0] == 0xC0FFEE00u32
+    assert mm[0] == 13u32
+    assert mm[1] == 17u32
+
+    // Destination too short for 4 words.
+    let dst_small: [u32; 3] = [0xCAFEBABEu32; 3]
+    assert native_rsx_bswap_indices_u32_batch(src, mut dst_small, 4u32, 0u32, 0u32, mut mm) == -1i32
+    assert dst_small[0] == 0xCAFEBABEu32
+    assert mm[0] == 13u32
+
+    // out_min_max too short.
+    let mm_small: [u32; 1] = [19u32]
+    assert native_rsx_bswap_indices_u32_batch(src, mut dst, 4u32, 0u32, 0u32, mut mm_small) == -1i32
+    assert dst[0] == 0xC0FFEE00u32
+    assert mm_small[0] == 19u32
+
+    // Count beyond i32 return range.
+    assert native_rsx_bswap_indices_u32_batch(src, mut dst, 0x80000000u32, 0u32, 0u32, mut mm) == -1i32
+
+    // Trailing partial bytes: one full word fits, two do not.
+    let odd: [u8; 7] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let one: [u32; 1] = [0u32; 1]
+    let ok_mm: [u32; 2] = [0u32; 2]
+    assert native_rsx_bswap_indices_u32_batch(odd, mut one, 1u32, 0u32, 0u32, mut ok_mm) == 1i32
+    assert one[0] == 0x01020304u32
+    assert native_rsx_bswap_indices_u32_batch(odd, mut one, 2u32, 0u32, 0u32, mut ok_mm) == -1i32
+    assert one[0] == 0x01020304u32
+}
+
+// ----------------------------------------------------------------------------
+// SNORM16 -> f32
+// ----------------------------------------------------------------------------
+
+test "vertex_unpack s16n to f32 exact edges and counts" {
+    let edge_vals: [u16; 8] = [
+        0x8000u16,  // -32768 -> clamped to -1.0
+        0x8001u16,  // -32767 -> -1.0
+        0xFFFFu16,  // -1
+        0x0000u16,  // 0
+        0x0001u16,  // 1
+        0x4000u16,  // 16384
+        0xC000u16,  // -16384
+        0x7FFFu16,  // 32767 -> 1.0
+    ]
+    let src: [u8; 128] = [0u8; 128]
+    let vals: [u16; 64] = [0u16; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        vals[k] = ((k.to_u32() * 7919u32 + 12345u32) & 0xFFFFu32).to_u16()
+        k += 1u64
+    }
+    k = 0u64
+    while k < 8u64 {
+        vals[k] = edge_vals[k]
+        k += 1u64
+    }
+    k = 0u64
+    while k < 64u64 {
+        vuf_test_write_be16(mut src, k * 2u64, vals[k])
+        k += 1u64
+    }
+
+    let counts: [u32; 7] = [0u32, 1u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    let c: u64 = 0u64
+    while c < 7u64 {
+        let count = counts[c]
+        let dst: [f32; 64] = [123.5f32; 64]
+        let rc = native_rsx_unpack_s16n_to_f32_batch(src, mut dst, count)
+        assert rc == count.to_i32()
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            assert vuf_test_bits_eq(dst[j], vuf_test_snorm_ref(vals[j]))
+            j += 1u64
+        }
+        while j < 64u64 {
+            assert vuf_test_bits_eq(dst[j], 123.5f32)
+            j += 1u64
+        }
+        c += 1u64
+    }
+
+    let edge_dst: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_unpack_s16n_to_f32_batch(src, mut edge_dst, 8u32) == 8i32
+    assert vuf_test_bits_eq(edge_dst[0], -1.0f32)
+    assert vuf_test_bits_eq(edge_dst[1], -1.0f32)
+    assert vuf_test_bits_eq(edge_dst[2], -1.0f32 / 32767.0f32)
+    assert vuf_test_bits_eq(edge_dst[3], 0.0f32)
+    assert vuf_test_bits_eq(edge_dst[4], 1.0f32 / 32767.0f32)
+    assert vuf_test_bits_eq(edge_dst[5], 16384.0f32 / 32767.0f32)
+    assert vuf_test_bits_eq(edge_dst[6], -16384.0f32 / 32767.0f32)
+    assert vuf_test_bits_eq(edge_dst[7], 1.0f32)
+}
+
+test "vertex_unpack s16n to f32 bounds rejection" {
+    let src: [u8; 8] = [0u8; 8]
+    let dst: [f32; 4] = [3.25f32; 4]
+
+    // Source too short for 5 values.
+    assert native_rsx_unpack_s16n_to_f32_batch(src, mut dst, 5u32) == -1i32
+    assert vuf_test_bits_eq(dst[0], 3.25f32)
+
+    // Destination too short for 4 values.
+    let dst_small: [f32; 3] = [4.5f32; 3]
+    assert native_rsx_unpack_s16n_to_f32_batch(src, mut dst_small, 4u32) == -1i32
+    assert vuf_test_bits_eq(dst_small[0], 4.5f32)
+
+    // Count beyond i32 return range.
+    assert native_rsx_unpack_s16n_to_f32_batch(src, mut dst, 0x80000000u32) == -1i32
+
+    // Trailing odd byte: three values fit, four do not.
+    let odd: [u8; 7] = [0x7Fu8, 0xFFu8, 0x00u8, 0x00u8, 0x80u8, 0x00u8, 0x55u8]
+    let three: [f32; 3] = [0.0f32; 3]
+    assert native_rsx_unpack_s16n_to_f32_batch(odd, mut three, 3u32) == 3i32
+    assert vuf_test_bits_eq(three[0], 1.0f32)
+    assert vuf_test_bits_eq(three[1], 0.0f32)
+    assert vuf_test_bits_eq(three[2], -1.0f32)
+    assert native_rsx_unpack_s16n_to_f32_batch(odd, mut dst, 4u32) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// UNORM8 -> f32
+// ----------------------------------------------------------------------------
+
+test "vertex_unpack u8n to f32 exact edges and counts" {
+    let edges: [u8; 8] = [0u8, 1u8, 2u8, 63u8, 127u8, 128u8, 254u8, 255u8]
+    let src: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        src[k] = ((k.to_u32() * 37u32 + 11u32) & 0xFFu32).to_u8()
+        k += 1u64
+    }
+    k = 0u64
+    while k < 8u64 {
+        src[k] = edges[k]
+        k += 1u64
+    }
+
+    let counts: [u32; 7] = [0u32, 1u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    let c: u64 = 0u64
+    while c < 7u64 {
+        let count = counts[c]
+        let dst: [f32; 64] = [7.25f32; 64]
+        let rc = native_rsx_unpack_u8n_to_f32_batch(src, mut dst, count)
+        assert rc == count.to_i32()
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            assert vuf_test_bits_eq(dst[j], vuf_test_unorm_ref(src[j]))
+            j += 1u64
+        }
+        while j < 64u64 {
+            assert vuf_test_bits_eq(dst[j], 7.25f32)
+            j += 1u64
+        }
+        c += 1u64
+    }
+
+    let edge_dst: [f32; 8] = [0.0f32; 8]
+    assert native_rsx_unpack_u8n_to_f32_batch(src, mut edge_dst, 8u32) == 8i32
+    assert vuf_test_bits_eq(edge_dst[0], 0.0f32)
+    assert vuf_test_bits_eq(edge_dst[1], 1.0f32 / 255.0f32)
+    assert vuf_test_bits_eq(edge_dst[4], 127.0f32 / 255.0f32)
+    assert vuf_test_bits_eq(edge_dst[5], 128.0f32 / 255.0f32)
+    assert vuf_test_bits_eq(edge_dst[6], 254.0f32 / 255.0f32)
+    assert vuf_test_bits_eq(edge_dst[7], 1.0f32)
+}
+
+test "vertex_unpack u8n to f32 bounds rejection" {
+    let src: [u8; 4] = [0u8, 64u8, 128u8, 255u8]
+    let dst: [f32; 3] = [8.75f32; 3]
+
+    // Source too short for 5 values.
+    assert native_rsx_unpack_u8n_to_f32_batch(src, mut dst, 5u32) == -1i32
+    assert vuf_test_bits_eq(dst[0], 8.75f32)
+
+    // Destination too short for 4 values.
+    let dst_small: [f32; 2] = [9.5f32; 2]
+    assert native_rsx_unpack_u8n_to_f32_batch(src, mut dst_small, 4u32) == -1i32
+    assert vuf_test_bits_eq(dst_small[0], 9.5f32)
+
+    // Count beyond i32 return range.
+    assert native_rsx_unpack_u8n_to_f32_batch(src, mut dst, 0x80000000u32) == -1i32
+
+    // Exact fit succeeds.
+    let ok: [f32; 4] = [0.0f32; 4]
+    assert native_rsx_unpack_u8n_to_f32_batch(src, mut ok, 4u32) == 4i32
+    assert vuf_test_bits_eq(ok[0], 0.0f32)
+    assert vuf_test_bits_eq(ok[1], 64.0f32 / 255.0f32)
+    assert vuf_test_bits_eq(ok[2], 128.0f32 / 255.0f32)
+    assert vuf_test_bits_eq(ok[3], 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// CMP 11-11-10 -> 3x f32
+// ----------------------------------------------------------------------------
+
+test "vertex_unpack cmp11_11_10 exact edges and counts" {
+    let src: [u8; 256] = [0u8; 256]
+    let words: [u32; 64] = [0u32; 64]
+    let k: u64 = 0u64
+    while k < 64u64 {
+        words[k] = (k * 0x9E3779B9u64 + 0x12345678u64).to_u32()
+        k += 1u64
+    }
+    words[0] = 0u32
+    words[1] = 0x3FFu32 | (0x400u32 << 11u32) | (0x200u32 << 22u32)
+    words[2] = 0x400u32 | (0x3FFu32 << 11u32) | (0x1FFu32 << 22u32)
+    words[3] = 0x3FFu32 | (0x3FFu32 << 11u32) | (0x1FFu32 << 22u32)
+    words[4] = 0x400u32 | (0x400u32 << 11u32) | (0x200u32 << 22u32)
+    words[5] = 0x7FFu32 | (0x000u32 << 11u32) | (0x3FFu32 << 22u32)
+    k = 0u64
+    while k < 64u64 {
+        vuf_test_write_be32(mut src, k * 4u64, words[k])
+        k += 1u64
+    }
+
+    let counts: [u32; 7] = [0u32, 1u32, 7u32, 8u32, 15u32, 16u32, 64u32]
+    let c: u64 = 0u64
+    while c < 7u64 {
+        let count = counts[c]
+        let dst: [f32; 192] = [99.25f32; 192]
+        let rc = native_rsx_unpack_cmp11_11_10_batch(src, mut dst, count)
+        assert rc == count.to_i32()
+        let j: u64 = 0u64
+        while j < count.to_u64() {
+            let ref = vuf_test_cmp_ref(words[j])
+            let base = j * 3u64
+            assert vuf_test_bits_eq(dst[base], ref[0])
+            assert vuf_test_bits_eq(dst[base + 1u64], ref[1])
+            assert vuf_test_bits_eq(dst[base + 2u64], ref[2])
+            j += 1u64
+        }
+        j = count.to_u64() * 3u64
+        while j < 192u64 {
+            assert vuf_test_bits_eq(dst[j], 99.25f32)
+            j += 1u64
+        }
+        c += 1u64
+    }
+
+    let edge_dst: [f32; 24] = [0.0f32; 24]
+    assert native_rsx_unpack_cmp11_11_10_batch(src, mut edge_dst, 8u32) == 8i32
+    // Vertex 0: all zero.
+    assert vuf_test_bits_eq(edge_dst[0], 0.0f32)
+    assert vuf_test_bits_eq(edge_dst[1], 0.0f32)
+    assert vuf_test_bits_eq(edge_dst[2], 0.0f32)
+    // Vertex 1: x = 1023, y = -1024, z = -512.
+    assert vuf_test_bits_eq(edge_dst[3], 1.0f32)
+    assert vuf_test_bits_eq(edge_dst[4], -1024.0f32 / 1023.0f32)
+    assert vuf_test_bits_eq(edge_dst[5], -512.0f32 / 511.0f32)
+    // Vertex 2: x = -1024, y = 1023, z = 511.
+    assert vuf_test_bits_eq(edge_dst[6], -1024.0f32 / 1023.0f32)
+    assert vuf_test_bits_eq(edge_dst[7], 1.0f32)
+    assert vuf_test_bits_eq(edge_dst[8], 1.0f32)
+    // Vertex 3: all positive maxima.
+    assert vuf_test_bits_eq(edge_dst[9], 1.0f32)
+    assert vuf_test_bits_eq(edge_dst[10], 1.0f32)
+    assert vuf_test_bits_eq(edge_dst[11], 1.0f32)
+    // Vertex 4: all negative minima.
+    assert vuf_test_bits_eq(edge_dst[12], -1024.0f32 / 1023.0f32)
+    assert vuf_test_bits_eq(edge_dst[13], -1024.0f32 / 1023.0f32)
+    assert vuf_test_bits_eq(edge_dst[14], -512.0f32 / 511.0f32)
+    // Vertex 5: x = -1, y = 0, z = -1.
+    assert vuf_test_bits_eq(edge_dst[15], -1.0f32 / 1023.0f32)
+    assert vuf_test_bits_eq(edge_dst[16], 0.0f32)
+    assert vuf_test_bits_eq(edge_dst[17], -1.0f32 / 511.0f32)
+}
+
+test "vertex_unpack cmp11_11_10 bounds rejection" {
+    let src: [u8; 16] = [0u8; 16]
+    let dst: [f32; 12] = [1.25f32; 12]
+
+    // Source too short for 5 vertices.
+    assert native_rsx_unpack_cmp11_11_10_batch(src, mut dst, 5u32) == -1i32
+    assert vuf_test_bits_eq(dst[0], 1.25f32)
+
+    // Destination too short for 4 vertices (needs 12 floats; give 11).
+    let dst_small: [f32; 11] = [2.5f32; 11]
+    assert native_rsx_unpack_cmp11_11_10_batch(src, mut dst_small, 4u32) == -1i32
+    assert vuf_test_bits_eq(dst_small[0], 2.5f32)
+
+    // Count beyond i32 return range.
+    assert native_rsx_unpack_cmp11_11_10_batch(src, mut dst, 0x80000000u32) == -1i32
+
+    // Trailing partial bytes: three vertices fit, four do not.
+    let odd: [u8; 15] = [0u8; 15]
+    let three: [f32; 9] = [0.0f32; 9]
+    assert native_rsx_unpack_cmp11_11_10_batch(odd, mut three, 3u32) == 3i32
+    assert vuf_test_bits_eq(three[0], 0.0f32)
+    assert native_rsx_unpack_cmp11_11_10_batch(odd, mut dst, 4u32) == -1i32
+    assert vuf_test_bits_eq(dst[0], 1.25f32)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn vuf_zero_alloc_u16(
+    src_be: [u8],
+    mut dst_le: [u16],
+    count: u32,
+    mut out_min_max: [u32],
+) -> i32 {
+    native_rsx_bswap_indices_u16_batch(src_be, mut dst_le, count, mut out_min_max)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vuf_zero_alloc_u16_restart(
+    src_be: [u8],
+    mut dst_le: [u16],
+    count: u32,
+    restart_en: u32,
+    mut out_min_max: [u32],
+) -> i32 {
+    native_rsx_bswap_indices_u16_batch_restart(src_be, mut dst_le, count, restart_en, mut out_min_max)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vuf_zero_alloc_u32(
+    src_be: [u8],
+    mut dst_le: [u32],
+    count: u32,
+    restart_en: u32,
+    restart_idx: u32,
+    mut out_min_max: [u32],
+) -> i32 {
+    native_rsx_bswap_indices_u32_batch(src_be, mut dst_le, count, restart_en, restart_idx, mut out_min_max)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vuf_zero_alloc_s16n(src_be: [u8], mut dst_f32: [f32], count: u32) -> i32 {
+    native_rsx_unpack_s16n_to_f32_batch(src_be, mut dst_f32, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vuf_zero_alloc_u8n(src: [u8], mut dst_f32: [f32], count: u32) -> i32 {
+    native_rsx_unpack_u8n_to_f32_batch(src, mut dst_f32, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vuf_zero_alloc_cmp(src_be: [u8], mut dst_f32: [f32], vertex_count: u32) -> i32 {
+    native_rsx_unpack_cmp11_11_10_batch(src_be, mut dst_f32, vertex_count)
+}
+
+test "vertex_unpack fast kernels run under @budget(max_heap_allocs: 0)" {
+    let src16: [u8; 32] = [0u8; 32]
+    let k16: u64 = 0u64
+    while k16 < 16u64 {
+        vuf_test_write_be16(mut src16, k16 * 2u64, (0x100u16 + k16.to_u16()))
+        k16 += 1u64
+    }
+    let dst16: [u16; 16] = [0u16; 16]
+    let mm16: [u32; 2] = [0u32; 2]
+    assert vuf_zero_alloc_u16(src16, mut dst16, 16u32, mut mm16) == 16i32
+    assert dst16[0] == 0x0100u16
+    assert dst16[15] == 0x010Fu16
+    assert mm16[0] == 0x0100u32
+    assert mm16[1] == 0x010Fu32
+
+    let dst16r: [u16; 16] = [0u16; 16]
+    let mm16r: [u32; 2] = [0u32; 2]
+    assert vuf_zero_alloc_u16_restart(src16, mut dst16r, 16u32, 1u32, mut mm16r) == 16i32
+    assert dst16r[15] == 0x010Fu16
+
+    let src32: [u8; 64] = [0u8; 64]
+    let k32: u64 = 0u64
+    while k32 < 16u64 {
+        vuf_test_write_be32(mut src32, k32 * 4u64, 0x200u32 + k32.to_u32())
+        k32 += 1u64
+    }
+    let dst32: [u32; 16] = [0u32; 16]
+    let mm32: [u32; 2] = [0u32; 2]
+    assert vuf_zero_alloc_u32(src32, mut dst32, 16u32, 1u32, 0x200u32, mut mm32) == 16i32
+    assert dst32[0] == 0x200u32
+    assert dst32[15] == 0x20Fu32
+    assert mm32[0] == 0x201u32
+    assert mm32[1] == 0x20Fu32
+
+    let dst_s16: [f32; 16] = [0.0f32; 16]
+    assert vuf_zero_alloc_s16n(src16, mut dst_s16, 16u32) == 16i32
+    assert vuf_test_bits_eq(dst_s16[0], 256.0f32 / 32767.0f32)
+    assert vuf_test_bits_eq(dst_s16[15], 271.0f32 / 32767.0f32)
+
+    let dst_u8: [f32; 16] = [0.0f32; 16]
+    assert vuf_zero_alloc_u8n(src16, mut dst_u8, 16u32) == 16i32
+    assert vuf_test_bits_eq(dst_u8[0], src16[0].to_f32() / 255.0f32)
+    assert vuf_test_bits_eq(dst_u8[15], src16[15].to_f32() / 255.0f32)
+
+    let dst_cmp: [f32; 48] = [0.0f32; 48]
+    assert vuf_zero_alloc_cmp(src32, mut dst_cmp, 16u32) == 16i32
+    let cmp_ref = vuf_test_cmp_ref(0x200u32)
+    assert vuf_test_bits_eq(dst_cmp[0], cmp_ref[0])
+    assert vuf_test_bits_eq(dst_cmp[1], cmp_ref[1])
+    assert vuf_test_bits_eq(dst_cmp[2], cmp_ref[2])
+}

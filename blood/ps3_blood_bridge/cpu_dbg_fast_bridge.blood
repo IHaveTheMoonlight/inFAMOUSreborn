@@ -1,0 +1,245 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for portable CPU debug,
+// hex format/parse, SPU ELF32 loader and SPU shufb/rotqby kernels.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_cpu_dbg_fast_kernel_addr() and call them directly on the hot path.
+// ============================================================================
+
+extern service CpuDbgFastKernels {
+    @c_symbol("blood_cdbg_watchpoint_match_fast")
+    fn watchpoint_match_fast() -> std.ffi.CFn<fn([u32], u32, u32, u32, u32) -> i32>
+    @c_symbol("blood_cdbg_pc_trace_push_fast")
+    fn pc_trace_push_fast() -> std.ffi.CFn<fn(mut [u32], mut [u32], u32, mut [u64], u32, u32) -> i32>
+    @c_symbol("blood_cdbg_hot_pc_record_fast")
+    fn hot_pc_record_fast() -> std.ffi.CFn<fn(mut [u32], mut [u64], u32, u32, u32) -> i32>
+    @c_symbol("blood_cdbg_u64_to_hex_upper_fast")
+    fn u64_to_hex_upper_fast() -> std.ffi.CFn<fn(u64, u32, mut [u8]) -> i32>
+    @c_symbol("blood_cdbg_parse_u64_hex_fast")
+    fn parse_u64_hex_fast() -> std.ffi.CFn<fn([u8], u32, mut [u64]) -> i32>
+    @c_symbol("blood_cdbg_spu_elf32_validate_be_fast")
+    fn spu_elf32_validate_be_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_cdbg_spu_elf32_load_to_ls_fast")
+    fn spu_elf32_load_to_ls_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], mut [u32]) -> i32>
+    @c_symbol("blood_cdbg_spu_ls_code_hash64_fast")
+    fn spu_ls_code_hash64_fast() -> std.ffi.CFn<fn([u8], u32, u32) -> u64>
+    @c_symbol("blood_cdbg_spu_shufb_batch_fast")
+    fn spu_shufb_batch_fast() -> std.ffi.CFn<fn([u8], [u8], [u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_cdbg_spu_rotqby_batch_fast")
+    fn spu_rotqby_batch_fast() -> std.ffi.CFn<fn([u8], u32, mut [u8], u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// 0..2: CPU watchpoint matcher, PC trace ring and hot-PC profiler
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_cdbg_watchpoint_match_fast", signal_safe: true)
+pub fn cdbg_br_watchpoint_match_fast(
+    wp_table3: [u32],
+    wp_count: u32,
+    access_ea: u32,
+    access_len: u32,
+    access_flags: u32,
+) -> i32 {
+    ps3_cpu_state.native_cpu_watchpoint_match(
+        wp_table3,
+        wp_count,
+        access_ea,
+        access_len,
+        access_flags,
+    )
+}
+
+@c_fn("blood_cdbg_pc_trace_push_fast", signal_safe: true)
+pub fn cdbg_br_pc_trace_push_fast(
+    mut ring_pc: [u32],
+    mut ring_tid: [u32],
+    cap: u32,
+    mut cursor_io: [u64],
+    pc: u32,
+    tid: u32,
+) -> i32 {
+    ps3_cpu_state.native_cpu_pc_trace_push(
+        mut ring_pc,
+        mut ring_tid,
+        cap,
+        mut cursor_io,
+        pc,
+        tid,
+    )
+}
+
+@c_fn("blood_cdbg_hot_pc_record_fast", signal_safe: true)
+pub fn cdbg_br_hot_pc_record_fast(
+    mut keys_pc: [u32],
+    mut hits: [u64],
+    cap: u32,
+    pc: u32,
+    max_probe: u32,
+) -> i32 {
+    ps3_cpu_state.native_cpu_hot_pc_record(
+        mut keys_pc,
+        mut hits,
+        cap,
+        pc,
+        max_probe,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// 3..4: Core hex formatting and parsing
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_cdbg_u64_to_hex_upper_fast", signal_safe: true)
+pub fn cdbg_br_u64_to_hex_upper_fast(
+    val: u64,
+    min_digits: u32,
+    mut out_ascii: [u8],
+) -> i32 {
+    ps3_core.native_core_u64_to_hex_upper(val, min_digits, mut out_ascii)
+}
+
+@c_fn("blood_cdbg_parse_u64_hex_fast", signal_safe: true)
+pub fn cdbg_br_parse_u64_hex_fast(
+    ascii: [u8],
+    len: u32,
+    mut out_val: [u64],
+) -> i32 {
+    ps3_core.native_core_parse_u64_hex(ascii, len, mut out_val)
+}
+
+// ----------------------------------------------------------------------------
+// 5..7: SPU ELF32 header validation, Local-Store load and code hash
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_cdbg_spu_elf32_validate_be_fast", signal_safe: true)
+pub fn cdbg_br_spu_elf32_validate_be_fast(
+    elf_bytes: [u8],
+    len: u32,
+    mut out_hdr: [u32],
+) -> i32 {
+    ps3_spu.native_spu_elf32_validate_be(elf_bytes, len, mut out_hdr)
+}
+
+@c_fn("blood_cdbg_spu_elf32_load_to_ls_fast", signal_safe: true)
+pub fn cdbg_br_spu_elf32_load_to_ls_fast(
+    elf_bytes: [u8],
+    len: u32,
+    mut ls: [u8],
+    mut out_entry: [u32],
+) -> i32 {
+    ps3_spu.native_spu_elf32_load_to_ls(elf_bytes, len, mut ls, mut out_entry)
+}
+
+@c_fn("blood_cdbg_spu_ls_code_hash64_fast", signal_safe: true)
+pub fn cdbg_br_spu_ls_code_hash64_fast(
+    ls: [u8],
+    start_lsa: u32,
+    byte_len: u32,
+) -> u64 {
+    ps3_spu.native_spu_ls_code_hash64(ls, start_lsa, byte_len)
+}
+
+// ----------------------------------------------------------------------------
+// 8..9: SPU shufb and rotqby batch kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_cdbg_spu_shufb_batch_fast", signal_safe: true)
+pub fn cdbg_br_spu_shufb_batch_fast(
+    a_buf: [u8],
+    b_buf: [u8],
+    pat_buf: [u8],
+    mut out_buf: [u8],
+    quad_count: u32,
+) -> i32 {
+    ps3_spu.native_spu_shufb_batch(
+        a_buf,
+        b_buf,
+        pat_buf,
+        mut out_buf,
+        quad_count,
+    )
+}
+
+@c_fn("blood_cdbg_spu_rotqby_batch_fast", signal_safe: true)
+pub fn cdbg_br_spu_rotqby_batch_fast(
+    in_buf: [u8],
+    shift_bytes: u32,
+    mut out_buf: [u8],
+    quad_count: u32,
+) -> i32 {
+    ps3_spu.native_spu_rotqby_batch(in_buf, shift_bytes, mut out_buf, quad_count)
+}
+
+// ----------------------------------------------------------------------------
+// Address table exports
+// ----------------------------------------------------------------------------
+
+@export("blood_cpu_dbg_fast_kernel_addr")
+pub fn blood_cpu_dbg_fast_kernel_addr(slot: u32) -> u64 needs { CpuDbgFastKernels } {
+    match slot {
+        0u32 => CpuDbgFastKernels.watchpoint_match_fast().raw(),
+        1u32 => CpuDbgFastKernels.pc_trace_push_fast().raw(),
+        2u32 => CpuDbgFastKernels.hot_pc_record_fast().raw(),
+        3u32 => CpuDbgFastKernels.u64_to_hex_upper_fast().raw(),
+        4u32 => CpuDbgFastKernels.parse_u64_hex_fast().raw(),
+        5u32 => CpuDbgFastKernels.spu_elf32_validate_be_fast().raw(),
+        6u32 => CpuDbgFastKernels.spu_elf32_load_to_ls_fast().raw(),
+        7u32 => CpuDbgFastKernels.spu_ls_code_hash64_fast().raw(),
+        8u32 => CpuDbgFastKernels.spu_shufb_batch_fast().raw(),
+        9u32 => CpuDbgFastKernels.spu_rotqby_batch_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_cpu_dbg_fast_kernel_count")
+pub fn blood_cpu_dbg_fast_kernel_count() -> u32 {
+    10u32
+}
+
+// ----------------------------------------------------------------------------
+// Tests
+// ----------------------------------------------------------------------------
+
+test "cpu_dbg_fast_bridge kernel count and addr table" {
+    assert blood_cpu_dbg_fast_kernel_count() == 10u32
+    provide { CpuDbgFastKernels } {
+        for s in 0u32..10u32 {
+            assert blood_cpu_dbg_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_cpu_dbg_fast_kernel_addr(10u32) == 0u64
+        assert blood_cpu_dbg_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "cpu_dbg_fast_bridge smoke watchpoint match and hex format" {
+    let wp: [u32; 6] = [
+        0x1000u32, 0x100u32, 1u32,
+        0x2000u32, 0x10u32, 1u32,
+    ]
+    assert cdbg_br_watchpoint_match_fast(wp, 2u32, 0x1050u32, 4u32, 1u32) == 0i32
+    assert cdbg_br_watchpoint_match_fast(wp, 2u32, 0x2008u32, 4u32, 1u32) == 1i32
+    assert cdbg_br_watchpoint_match_fast(wp, 2u32, 0x5000u32, 4u32, 1u32) == -2i32
+    assert cdbg_br_watchpoint_match_fast(wp, 2u32, 0x1050u32, 0u32, 1u32) == -1i32
+
+    let out: [u8; 16] = [0u8; 16]
+    assert cdbg_br_u64_to_hex_upper_fast(0xDEADBEEFu64, 4u32, mut out) == 8i32
+    assert out[0] == 68u8
+    assert out[1] == 69u8
+    assert out[2] == 65u8
+    assert out[3] == 68u8
+    assert out[4] == 66u8
+    assert out[5] == 69u8
+    assert out[6] == 69u8
+    assert out[7] == 70u8
+
+    let padded: [u8; 4] = [0u8; 4]
+    assert cdbg_br_u64_to_hex_upper_fast(0xABu64, 4u32, mut padded) == 4i32
+    assert padded[0] == 48u8
+    assert padded[1] == 48u8
+    assert padded[2] == 65u8
+    assert padded[3] == 66u8
+}

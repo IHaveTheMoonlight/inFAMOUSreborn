@@ -1,0 +1,891 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, NaN-Safety, OOB & Zero-Alloc Budget Tests for
+// tiled_light_cull_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn til_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+@inline
+@overflow(wrap)
+priv fn til_t_min2(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn til_t_max2(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn til_t_min4(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    til_t_min2(til_t_min2(a, b), til_t_min2(c, d))
+}
+
+@inline
+@overflow(wrap)
+priv fn til_t_max4(a: f32, b: f32, c: f32, d: f32) -> f32 {
+    til_t_max2(til_t_max2(a, b), til_t_max2(c, d))
+}
+
+// Brute-force reference for one clipped 16x16 tile.
+@overflow(wrap)
+priv fn til_t_ref_tile_bounds(
+    depth_buf: [f32],
+    width: u64,
+    height: u64,
+    tx: u64,
+    ty: u64,
+) -> (f32, f32) {
+    let x0 = tx * 16u64
+    let y0 = ty * 16u64
+    let x1_raw = x0 + 16u64
+    let y1_raw = y0 + 16u64
+    let x1 = if x1_raw < width { x1_raw } else { width }
+    let y1 = if y1_raw < height { y1_raw } else { height }
+    let min_z = 1.0f32
+    let max_z = 0.0f32
+    let seen = false
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let v = depth_buf[y * width + x]
+            if !std.f32.is_nan(v) {
+                if !seen {
+                    min_z = v
+                    max_z = v
+                    seen = true
+                } else {
+                    if v < min_z {
+                        min_z = v
+                    }
+                    if v > max_z {
+                        max_z = v
+                    }
+                }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (min_z, max_z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn til_t_zero_alloc_downsample(
+    src_min: [f32],
+    src_max: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst_min: [f32],
+    mut dst_max: [f32],
+) -> i32 {
+    native_rsx_hiz_minmax_downsample_2x2(
+        src_min,
+        src_max,
+        src_w,
+        src_h,
+        mut dst_min,
+        mut dst_max,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn til_t_zero_alloc_tile_bounds(
+    depth_buf: [f32],
+    width: u32,
+    height: u32,
+    mut out_tile_min: [f32],
+    mut out_tile_max: [f32],
+) -> i32 {
+    native_rsx_tile_depth_bounds_16x16(
+        depth_buf,
+        width,
+        height,
+        mut out_tile_min,
+        mut out_tile_max,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn til_t_zero_alloc_cull(
+    tile_aabbs6: [f32],
+    tile_count: u32,
+    lights4: [f32],
+    light_count: u32,
+    max_lights_per_tile: u32,
+    mut out_counts: [u32],
+    mut out_indices: [u16],
+) -> i32 {
+    native_rsx_tile_cull_point_lights(
+        tile_aabbs6,
+        tile_count,
+        lights4,
+        light_count,
+        max_lights_per_tile,
+        mut out_counts,
+        mut out_indices,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Hi-Z min/max 2x2 downsample
+// ----------------------------------------------------------------------------
+
+test "tiled_light_cull_hiz_minmax_downsample even and odd NPOT dimensions" {
+    // Even 4x4 -> 2x2.
+    let src_min4: [f32; 16] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32,
+        5.0f32, 6.0f32, 7.0f32, 8.0f32,
+        9.0f32, 10.0f32, 11.0f32, 12.0f32,
+        13.0f32, 14.0f32, 15.0f32, 16.0f32,
+    ]
+    let src_max4: [f32; 16] = [
+        101.0f32, 102.0f32, 103.0f32, 104.0f32,
+        105.0f32, 106.0f32, 107.0f32, 108.0f32,
+        109.0f32, 110.0f32, 111.0f32, 112.0f32,
+        113.0f32, 114.0f32, 115.0f32, 116.0f32,
+    ]
+    let dst_min4: [f32; 6] = [-999.0f32; 6]
+    let dst_max4: [f32; 6] = [-888.0f32; 6]
+    let rc4 = native_rsx_hiz_minmax_downsample_2x2(
+        src_min4,
+        src_max4,
+        4u32,
+        4u32,
+        mut dst_min4,
+        mut dst_max4,
+    )
+    assert rc4 == 4i32
+    assert dst_min4[0] == 1.0f32
+    assert dst_min4[1] == 3.0f32
+    assert dst_min4[2] == 9.0f32
+    assert dst_min4[3] == 11.0f32
+    assert dst_max4[0] == 106.0f32
+    assert dst_max4[1] == 108.0f32
+    assert dst_max4[2] == 114.0f32
+    assert dst_max4[3] == 116.0f32
+    assert dst_min4[4] == -999.0f32
+    assert dst_min4[5] == -999.0f32
+    assert dst_max4[4] == -888.0f32
+    assert dst_max4[5] == -888.0f32
+
+    // Cross-check every destination texel against a scalar reference.
+    let dy: u64 = 0u64
+    while dy < 2u64 {
+        let dx: u64 = 0u64
+        while dx < 2u64 {
+            let r0 = dy * 2u64 * 4u64 + dx * 2u64
+            let r1 = r0 + 4u64
+            let idx = dy * 2u64 + dx
+            assert dst_min4[idx] == til_t_min4(
+                src_min4[r0],
+                src_min4[r0 + 1u64],
+                src_min4[r1],
+                src_min4[r1 + 1u64],
+            )
+            assert dst_max4[idx] == til_t_max4(
+                src_max4[r0],
+                src_max4[r0 + 1u64],
+                src_max4[r1],
+                src_max4[r1 + 1u64],
+            )
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+
+    // Odd 5x3 -> 2x1: trailing column 4 and row 2 are outside the mip.
+    let src_min5x3: [f32; 15] = [
+        10.0f32, 20.0f32, 30.0f32, 40.0f32, 999.0f32,
+        12.0f32, 22.0f32, 32.0f32, 42.0f32, 999.0f32,
+        1.0f32, 2.0f32, 3.0f32, 4.0f32, 0.001f32,
+    ]
+    let src_max5x3: [f32; 15] = [
+        110.0f32, 120.0f32, 130.0f32, 140.0f32, 999.0f32,
+        112.0f32, 122.0f32, 132.0f32, 142.0f32, 999.0f32,
+        900.0f32, 901.0f32, 902.0f32, 903.0f32, 999.0f32,
+    ]
+    let dst_min5x3: [f32; 3] = [-999.0f32; 3]
+    let dst_max5x3: [f32; 3] = [-888.0f32; 3]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src_min5x3,
+        src_max5x3,
+        5u32,
+        3u32,
+        mut dst_min5x3,
+        mut dst_max5x3,
+    ) == 2i32
+    assert dst_min5x3[0] == 10.0f32
+    assert dst_min5x3[1] == 30.0f32
+    assert dst_min5x3[2] == -999.0f32
+    assert dst_max5x3[0] == 122.0f32
+    assert dst_max5x3[1] == 142.0f32
+    assert dst_max5x3[2] == -888.0f32
+
+    // Even width with odd output count: 6x2 -> 3x1 exercises the scalar tail.
+    let src_min6x2: [f32; 12] = [
+        1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32,
+        7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32,
+    ]
+    let src_max6x2: [f32; 12] = [
+        101.0f32, 102.0f32, 103.0f32, 104.0f32, 105.0f32, 106.0f32,
+        107.0f32, 108.0f32, 109.0f32, 110.0f32, 111.0f32, 112.0f32,
+    ]
+    let dst_min6x2: [f32; 3] = [-999.0f32; 3]
+    let dst_max6x2: [f32; 3] = [-888.0f32; 3]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src_min6x2,
+        src_max6x2,
+        6u32,
+        2u32,
+        mut dst_min6x2,
+        mut dst_max6x2,
+    ) == 3i32
+    assert dst_min6x2[0] == 1.0f32
+    assert dst_min6x2[1] == 3.0f32
+    assert dst_min6x2[2] == 5.0f32
+    assert dst_max6x2[0] == 108.0f32
+    assert dst_max6x2[1] == 110.0f32
+    assert dst_max6x2[2] == 112.0f32
+
+    // 1x1 -> 1x1 clamps both axes to index 0.
+    let src_min1: [f32; 1] = [0.4f32]
+    let src_max1: [f32; 1] = [0.6f32]
+    let dst_min1: [f32; 1] = [-999.0f32; 1]
+    let dst_max1: [f32; 1] = [-888.0f32; 1]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src_min1,
+        src_max1,
+        1u32,
+        1u32,
+        mut dst_min1,
+        mut dst_max1,
+    ) == 1i32
+    assert dst_min1[0] == 0.4f32
+    assert dst_max1[0] == 0.6f32
+
+    // 1x4 -> 1x2 clamps x1 to 0 while pairing rows.
+    let src_min1x4: [f32; 4] = [0.1f32, 0.5f32, 0.2f32, 0.9f32]
+    let src_max1x4: [f32; 4] = [0.3f32, 0.7f32, 0.4f32, 0.8f32]
+    let dst_min1x4: [f32; 2] = [-999.0f32; 2]
+    let dst_max1x4: [f32; 2] = [-888.0f32; 2]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src_min1x4,
+        src_max1x4,
+        1u32,
+        4u32,
+        mut dst_min1x4,
+        mut dst_max1x4,
+    ) == 2i32
+    assert dst_min1x4[0] == 0.1f32
+    assert dst_min1x4[1] == 0.2f32
+    assert dst_max1x4[0] == 0.7f32
+    assert dst_max1x4[1] == 0.8f32
+
+    // 4x1 -> 2x1 clamps y1 to 0 while pairing columns.
+    let src_min4x1: [f32; 4] = [0.1f32, 0.2f32, 0.3f32, 0.4f32]
+    let src_max4x1: [f32; 4] = [0.5f32, 0.6f32, 0.7f32, 0.8f32]
+    let dst_min4x1: [f32; 2] = [-999.0f32; 2]
+    let dst_max4x1: [f32; 2] = [-888.0f32; 2]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src_min4x1,
+        src_max4x1,
+        4u32,
+        1u32,
+        mut dst_min4x1,
+        mut dst_max4x1,
+    ) == 2i32
+    assert dst_min4x1[0] == 0.1f32
+    assert dst_min4x1[1] == 0.3f32
+    assert dst_max4x1[0] == 0.6f32
+    assert dst_max4x1[1] == 0.8f32
+}
+
+test "tiled_light_cull_hiz_minmax_downsample NaN sanitization and OOB rejection" {
+    // All-NaN min block -> 1.0, all-NaN max block -> 0.0; partial NaN blocks
+    // take the min/max of the remaining finite samples.
+    let src_min_nan: [f32; 16] = [
+        std.f32.NAN, std.f32.NAN, 0.2f32, 0.3f32,
+        std.f32.NAN, std.f32.NAN, 0.4f32, 0.1f32,
+        0.9f32, 0.8f32, std.f32.NAN, 0.7f32,
+        0.6f32, 0.5f32, std.f32.NAN, 0.7f32,
+    ]
+    let src_max_nan: [f32; 16] = [
+        std.f32.NAN, std.f32.NAN, 0.2f32, 0.3f32,
+        std.f32.NAN, std.f32.NAN, 0.4f32, 0.1f32,
+        0.9f32, 0.8f32, std.f32.NAN, 0.7f32,
+        0.6f32, 0.5f32, std.f32.NAN, 0.7f32,
+    ]
+    let dst_min_nan: [f32; 4] = [-999.0f32; 4]
+    let dst_max_nan: [f32; 4] = [-888.0f32; 4]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src_min_nan,
+        src_max_nan,
+        4u32,
+        4u32,
+        mut dst_min_nan,
+        mut dst_max_nan,
+    ) == 4i32
+    assert dst_min_nan[0] == 1.0f32
+    assert dst_min_nan[1] == 0.1f32
+    assert dst_min_nan[2] == 0.5f32
+    assert dst_min_nan[3] == 0.7f32
+    assert dst_max_nan[0] == 0.0f32
+    assert dst_max_nan[1] == 0.4f32
+    assert dst_max_nan[2] == 0.9f32
+    assert dst_max_nan[3] == 0.7f32
+
+    // OOB / invalid bounds rejection without partial writes.
+    let src: [f32; 16] = [1.0f32; 16]
+    let dst_min: [f32; 6] = [-7.0f32; 6]
+    let dst_max: [f32; 6] = [-8.0f32; 6]
+
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src,
+        src,
+        0u32,
+        4u32,
+        mut dst_min,
+        mut dst_max,
+    ) == -1i32
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src,
+        src,
+        4u32,
+        0u32,
+        mut dst_min,
+        mut dst_max,
+    ) == -1i32
+
+    let src_short: [f32; 15] = [1.0f32; 15]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src_short,
+        src,
+        4u32,
+        4u32,
+        mut dst_min,
+        mut dst_max,
+    ) == -1i32
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src,
+        src_short,
+        4u32,
+        4u32,
+        mut dst_min,
+        mut dst_max,
+    ) == -1i32
+
+    let dst_min_short: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src,
+        src,
+        4u32,
+        4u32,
+        mut dst_min_short,
+        mut dst_max,
+    ) == -1i32
+    let dst_max_short: [f32; 3] = [-8.0f32; 3]
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src,
+        src,
+        4u32,
+        4u32,
+        mut dst_min,
+        mut dst_max_short,
+    ) == -1i32
+
+    // Output texel count beyond i32 range.
+    assert native_rsx_hiz_minmax_downsample_2x2(
+        src,
+        src,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut dst_min,
+        mut dst_max,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert dst_min[i] == -7.0f32
+        assert dst_max[i] == -8.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert dst_min_short[i] == -7.0f32
+        assert dst_max_short[i] == -8.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 16x16 tile depth bounds
+// ----------------------------------------------------------------------------
+
+test "tiled_light_cull_tile_depth_bounds 16x16 partial edges and NaN skipping" {
+    // 20x18 => 2x2 tiles: right column clipped to 4 px, bottom row to 2 px.
+    let depth: [f32; 360] = [0.5f32; 360]
+    depth[0] = 0.11f32
+    depth[15u64 * 20u64 + 15u64] = 0.99f32
+    depth[3u64 * 20u64 + 3u64] = std.f32.NAN
+    depth[0u64 * 20u64 + 16u64] = 0.05f32
+    depth[15u64 * 20u64 + 19u64] = 0.88f32
+    depth[5u64 * 20u64 + 17u64] = std.f32.NAN
+    depth[16u64 * 20u64 + 0u64] = 0.02f32
+    depth[17u64 * 20u64 + 15u64] = 0.77f32
+    depth[16u64 * 20u64 + 5u64] = std.f32.NAN
+    depth[17u64 * 20u64 + 16u64] = 0.03f32
+    depth[16u64 * 20u64 + 19u64] = 0.66f32
+    depth[17u64 * 20u64 + 18u64] = std.f32.NAN
+
+    let out_min: [f32; 6] = [-999.0f32; 6]
+    let out_max: [f32; 6] = [-888.0f32; 6]
+    let rc = native_rsx_tile_depth_bounds_16x16(
+        depth,
+        20u32,
+        18u32,
+        mut out_min,
+        mut out_max,
+    )
+    assert rc == 4i32
+    assert til_t_approx(out_min[0], 0.11f32, 1.0e-6f32)
+    assert til_t_approx(out_max[0], 0.99f32, 1.0e-6f32)
+    assert til_t_approx(out_min[1], 0.05f32, 1.0e-6f32)
+    assert til_t_approx(out_max[1], 0.88f32, 1.0e-6f32)
+    assert til_t_approx(out_min[2], 0.02f32, 1.0e-6f32)
+    assert til_t_approx(out_max[2], 0.77f32, 1.0e-6f32)
+    assert til_t_approx(out_min[3], 0.03f32, 1.0e-6f32)
+    assert til_t_approx(out_max[3], 0.66f32, 1.0e-6f32)
+    assert out_min[4] == -999.0f32
+    assert out_min[5] == -999.0f32
+    assert out_max[4] == -888.0f32
+    assert out_max[5] == -888.0f32
+
+    // Cross-check every tile against the brute-force reference.
+    let ty: u64 = 0u64
+    while ty < 2u64 {
+        let tx: u64 = 0u64
+        while tx < 2u64 {
+            let (rmin, rmax) = til_t_ref_tile_bounds(
+                depth,
+                20u64,
+                18u64,
+                tx,
+                ty,
+            )
+            let idx = ty * 2u64 + tx
+            assert out_min[idx] == rmin
+            assert out_max[idx] == rmax
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+
+    // All-NaN tile yields (1.0, 0.0).
+    let all_nan: [f32; 256] = [std.f32.NAN; 256]
+    let nan_min: [f32; 1] = [-999.0f32; 1]
+    let nan_max: [f32; 1] = [-888.0f32; 1]
+    assert native_rsx_tile_depth_bounds_16x16(
+        all_nan,
+        16u32,
+        16u32,
+        mut nan_min,
+        mut nan_max,
+    ) == 1i32
+    assert nan_min[0] == 1.0f32
+    assert nan_max[0] == 0.0f32
+
+    // 1x1 buffer.
+    let one: [f32; 1] = [0.25f32]
+    let one_min: [f32; 1] = [-999.0f32; 1]
+    let one_max: [f32; 1] = [-888.0f32; 1]
+    assert native_rsx_tile_depth_bounds_16x16(
+        one,
+        1u32,
+        1u32,
+        mut one_min,
+        mut one_max,
+    ) == 1i32
+    assert one_min[0] == 0.25f32
+    assert one_max[0] == 0.25f32
+
+    // 17x1 => two tiles, the second clipped to a single pixel.
+    let row17: [f32; 17] = [
+        0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.5f32, 0.6f32, 0.7f32, 0.8f32,
+        0.9f32, 0.15f32, 0.25f32, 0.35f32, 0.45f32, 0.55f32, 0.65f32, 0.75f32,
+        0.33f32,
+    ]
+    let row17_min: [f32; 2] = [-999.0f32; 2]
+    let row17_max: [f32; 2] = [-888.0f32; 2]
+    assert native_rsx_tile_depth_bounds_16x16(
+        row17,
+        17u32,
+        1u32,
+        mut row17_min,
+        mut row17_max,
+    ) == 2i32
+    assert row17_min[0] == 0.1f32
+    assert row17_max[0] == 0.9f32
+    assert row17_min[1] == 0.33f32
+    assert row17_max[1] == 0.33f32
+}
+
+test "tiled_light_cull_tile_depth_bounds OOB rejection" {
+    let depth: [f32; 360] = [0.5f32; 360]
+    let out_min: [f32; 4] = [-7.0f32; 4]
+    let out_max: [f32; 4] = [-8.0f32; 4]
+
+    assert native_rsx_tile_depth_bounds_16x16(
+        depth,
+        0u32,
+        18u32,
+        mut out_min,
+        mut out_max,
+    ) == -1i32
+    assert native_rsx_tile_depth_bounds_16x16(
+        depth,
+        20u32,
+        0u32,
+        mut out_min,
+        mut out_max,
+    ) == -1i32
+
+    let depth_short: [f32; 359] = [0.5f32; 359]
+    assert native_rsx_tile_depth_bounds_16x16(
+        depth_short,
+        20u32,
+        18u32,
+        mut out_min,
+        mut out_max,
+    ) == -1i32
+
+    let out_min_short: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_tile_depth_bounds_16x16(
+        depth,
+        20u32,
+        18u32,
+        mut out_min_short,
+        mut out_max,
+    ) == -1i32
+    let out_max_short: [f32; 3] = [-8.0f32; 3]
+    assert native_rsx_tile_depth_bounds_16x16(
+        depth,
+        20u32,
+        18u32,
+        mut out_min,
+        mut out_max_short,
+    ) == -1i32
+
+    // Total tile count beyond i32 range.
+    assert native_rsx_tile_depth_bounds_16x16(
+        depth,
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+        mut out_min,
+        mut out_max,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert out_min[i] == -7.0f32
+        assert out_max[i] == -8.0f32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 3u64 {
+        assert out_min_short[i] == -7.0f32
+        assert out_max_short[i] == -8.0f32
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Forward+ tiled point-light culling
+// ----------------------------------------------------------------------------
+
+test "tiled_light_cull_point_lights inside, touching corner, outside and zero radius" {
+    let tiles: [f32; 18] = [
+        -1.0f32, -1.0f32, -1.0f32, 1.0f32, 1.0f32, 1.0f32,
+        2.0f32, 2.0f32, 2.0f32, 4.0f32, 4.0f32, 4.0f32,
+        20.0f32, 20.0f32, 20.0f32, 22.0f32, 22.0f32, 22.0f32,
+    ]
+    let lights: [f32; 24] = [
+        0.0f32, 0.0f32, 0.0f32, 0.5f32,
+        2.5f32, 2.5f32, 2.5f32, 0.25f32,
+        6.0f32, 7.0f32, 10.0f32, 7.0f32,
+        6.0f32, 7.0f32, 10.0f32, 6.9f32,
+        1.0f32, 1.0f32, 1.0f32, 0.0f32,
+        1.5f32, 1.5f32, 1.5f32, 0.0f32,
+    ]
+    let counts: [u32; 5] = [0xAAAAu32; 5]
+    let indices: [u16; 24] = [0xFFFFu16; 24]
+    let rc = native_rsx_tile_cull_point_lights(
+        tiles,
+        3u32,
+        lights,
+        6u32,
+        8u32,
+        mut counts,
+        mut indices,
+    )
+    assert rc == 4i32
+    assert counts[0] == 2u32
+    assert counts[1] == 2u32
+    assert counts[2] == 0u32
+    assert counts[3] == 0xAAAAu32
+    assert counts[4] == 0xAAAAu32
+    assert indices[0] == 0u16
+    assert indices[1] == 4u16
+    assert indices[2] == 0xFFFFu16
+    assert indices[8] == 1u16
+    assert indices[9] == 2u16
+    assert indices[10] == 0xFFFFu16
+    assert indices[16] == 0xFFFFu16
+    assert indices[23] == 0xFFFFu16
+}
+
+test "tiled_light_cull_point_lights cap, empty inputs and OOB rejection" {
+    // Cap at 2 on a tile hit by four lights.
+    let one_tile: [f32; 6] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32,
+    ]
+    let four_lights: [f32; 16] = [
+        0.5f32, 0.5f32, 0.5f32, 0.1f32,
+        0.25f32, 0.25f32, 0.25f32, 0.1f32,
+        0.75f32, 0.75f32, 0.75f32, 0.1f32,
+        0.5f32, 0.25f32, 0.75f32, 0.1f32,
+    ]
+    let cap_counts: [u32; 1] = [7u32; 1]
+    let cap_indices: [u16; 2] = [0xFFFFu16; 2]
+    assert native_rsx_tile_cull_point_lights(
+        one_tile,
+        1u32,
+        four_lights,
+        4u32,
+        2u32,
+        mut cap_counts,
+        mut cap_indices,
+    ) == 2i32
+    assert cap_counts[0] == 2u32
+    assert cap_indices[0] == 0u16
+    assert cap_indices[1] == 1u16
+
+    // Cap of zero writes zero counts and no indices.
+    let zero_counts: [u32; 1] = [9u32; 1]
+    let zero_indices: [u16; 1] = [0xABCDu16; 1]
+    assert native_rsx_tile_cull_point_lights(
+        one_tile,
+        1u32,
+        four_lights,
+        4u32,
+        0u32,
+        mut zero_counts,
+        mut zero_indices,
+    ) == 0i32
+    assert zero_counts[0] == 0u32
+    assert zero_indices[0] == 0xABCDu16
+
+    // Zero lights: every tile gets a zero count.
+    let two_tiles: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32,
+        2.0f32, 2.0f32, 2.0f32, 3.0f32, 3.0f32, 3.0f32,
+    ]
+    let dummy_light: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    let empty_counts: [u32; 2] = [5u32; 2]
+    let empty_indices: [u16; 2] = [0x1234u16; 2]
+    assert native_rsx_tile_cull_point_lights(
+        two_tiles,
+        2u32,
+        dummy_light,
+        0u32,
+        1u32,
+        mut empty_counts,
+        mut empty_indices,
+    ) == 0i32
+    assert empty_counts[0] == 0u32
+    assert empty_counts[1] == 0u32
+    assert empty_indices[0] == 0x1234u16
+    assert empty_indices[1] == 0x1234u16
+
+    // Zero tiles: succeeds without touching outputs.
+    let zero_tile_counts: [u32; 2] = [5u32; 2]
+    let zero_tile_indices: [u16; 2] = [0x1234u16; 2]
+    assert native_rsx_tile_cull_point_lights(
+        one_tile,
+        0u32,
+        dummy_light,
+        1u32,
+        1u32,
+        mut zero_tile_counts,
+        mut zero_tile_indices,
+    ) == 0i32
+    assert zero_tile_counts[0] == 5u32
+    assert zero_tile_counts[1] == 5u32
+    assert zero_tile_indices[0] == 0x1234u16
+    assert zero_tile_indices[1] == 0x1234u16
+
+    // OOB and short slices: outputs stay untouched.
+    let lights3: [f32; 12] = [
+        0.5f32, 0.5f32, 0.5f32, 0.25f32,
+        2.5f32, 2.5f32, 2.5f32, 0.25f32,
+        10.0f32, 10.0f32, 10.0f32, 1.0f32,
+    ]
+    let out_counts: [u32; 2] = [0xDEADu32; 2]
+    let out_indices: [u16; 4] = [0xBEEFu16; 4]
+
+    let tiles_short: [f32; 11] = [0.0f32; 11]
+    assert native_rsx_tile_cull_point_lights(
+        tiles_short,
+        2u32,
+        lights3,
+        3u32,
+        2u32,
+        mut out_counts,
+        mut out_indices,
+    ) == -1i32
+    let lights_short: [f32; 11] = [0.0f32; 11]
+    assert native_rsx_tile_cull_point_lights(
+        two_tiles,
+        2u32,
+        lights_short,
+        3u32,
+        2u32,
+        mut out_counts,
+        mut out_indices,
+    ) == -1i32
+
+    // light_count > 65535.
+    assert native_rsx_tile_cull_point_lights(
+        two_tiles,
+        2u32,
+        lights3,
+        65536u32,
+        2u32,
+        mut out_counts,
+        mut out_indices,
+    ) == -1i32
+
+    // Output index capacity overflow beyond i32.
+    assert native_rsx_tile_cull_point_lights(
+        two_tiles,
+        2u32,
+        lights3,
+        3u32,
+        0x80000000u32,
+        mut out_counts,
+        mut out_indices,
+    ) == -1i32
+
+    let counts_short: [u32; 1] = [0xDEADu32; 1]
+    assert native_rsx_tile_cull_point_lights(
+        two_tiles,
+        2u32,
+        lights3,
+        3u32,
+        2u32,
+        mut counts_short,
+        mut out_indices,
+    ) == -1i32
+    let indices_short: [u16; 3] = [0xBEEFu16; 3]
+    assert native_rsx_tile_cull_point_lights(
+        two_tiles,
+        2u32,
+        lights3,
+        3u32,
+        2u32,
+        mut out_counts,
+        mut indices_short,
+    ) == -1i32
+
+    let i: u64 = 0u64
+    while i < 2u64 {
+        assert out_counts[i] == 0xDEADu32
+        i += 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        assert out_indices[i] == 0xBEEFu16
+        i += 1u64
+    }
+    assert counts_short[0] == 0xDEADu32
+    i = 0u64
+    while i < 3u64 {
+        assert indices_short[i] == 0xBEEFu16
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "tiled_light_cull_fast kernels run under @budget(max_heap_allocs: 0)" {
+    // Hi-Z min/max downsample 2x2 -> 1x1.
+    let src_min: [f32; 4] = [0.2f32, 0.4f32, 0.1f32, 0.3f32]
+    let src_max: [f32; 4] = [0.6f32, 0.8f32, 0.5f32, 0.7f32]
+    let dst_min: [f32; 1] = [-999.0f32; 1]
+    let dst_max: [f32; 1] = [-888.0f32; 1]
+    assert til_t_zero_alloc_downsample(
+        src_min,
+        src_max,
+        2u32,
+        2u32,
+        mut dst_min,
+        mut dst_max,
+    ) == 1i32
+    assert dst_min[0] == 0.1f32
+    assert dst_max[0] == 0.8f32
+
+    // Tile depth bounds on a single tile.
+    let depth: [f32; 4] = [0.25f32, 0.75f32, 0.5f32, 0.125f32]
+    let tile_min: [f32; 1] = [-999.0f32; 1]
+    let tile_max: [f32; 1] = [-888.0f32; 1]
+    assert til_t_zero_alloc_tile_bounds(
+        depth,
+        2u32,
+        2u32,
+        mut tile_min,
+        mut tile_max,
+    ) == 1i32
+    assert tile_min[0] == 0.125f32
+    assert tile_max[0] == 0.75f32
+
+    // Point-light cull: one light inside, one far outside.
+    let tiles: [f32; 6] = [
+        0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32,
+    ]
+    let lights: [f32; 8] = [
+        0.5f32, 0.5f32, 0.5f32, 0.25f32,
+        5.0f32, 5.0f32, 5.0f32, 0.25f32,
+    ]
+    let counts: [u32; 1] = [7u32; 1]
+    let indices: [u16; 2] = [0xFFFFu16; 2]
+    assert til_t_zero_alloc_cull(
+        tiles,
+        1u32,
+        lights,
+        2u32,
+        2u32,
+        mut counts,
+        mut indices,
+    ) == 1i32
+    assert counts[0] == 1u32
+    assert indices[0] == 0u16
+}

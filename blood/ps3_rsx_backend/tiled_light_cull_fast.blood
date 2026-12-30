@@ -1,0 +1,486 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX Hi-Z min/max pyramid, 16x16 tile depth bounds & Forward+
+// tiled point-light culling kernels
+//
+// 100% hardware-agnostic and zero-allocation: only portable
+// `std.simd.f32x4`, `std.f32` and `std.u32` operations are used. No
+// architecture- or vendor-specific intrinsics are referenced, so the same
+// kernels run unchanged on every CPU and GPU backend.
+//
+//   1. Hi-Z min/max pyramid 2x2 downsample with NPOT edge clamping. NaN
+//      samples fail closed to the farthest depth (1.0 for min, 0.0 for max).
+//   2. 16x16 tile depth-bounds extractor (clipped at partial edge tiles),
+//      skipping NaN pixels; an all-NaN tile yields (min = 1.0, max = 0.0).
+//   3. Forward+ tiled point-light culler using an exact sphere-AABB test
+//      (clamped closest point, dist_sq <= radius * radius), with a per-tile
+//      light cap and SIMD across four lights per step.
+//
+// Every kernel validates all dimensions and slice bounds before any output
+// element is written. Invalid calls return -1 and leave outputs untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Small shared helpers.
+// ----------------------------------------------------------------------------
+
+// max(1, d >> 1)
+@inline
+@overflow(wrap)
+priv fn tlcf_half_dim(d: u32) -> u32 {
+    let half = d >> 1u32
+    if half == 0u32 {
+        1u32
+    } else {
+        half
+    }
+}
+
+// NaN-defensive depth sample sanitizers: a missing/invalid min depth becomes
+// the farthest value 1.0, and a missing/invalid max depth becomes 0.0.
+@inline
+@overflow(wrap)
+priv fn tlcf_min_sample(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        1.0f32
+    } else {
+        v
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn tlcf_max_sample(v: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        v
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn tlcf_min2(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn tlcf_max2(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+// Exact scalar sphere-AABB test: clamp the light center to the AABB and
+// compare squared distance against radius^2. Negative/NaN radius never hits;
+// NaN coordinates propagate to NaN dist_sq and therefore fail the comparison.
+@inline
+@overflow(wrap)
+priv fn tlcf_sphere_aabb_hit(
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    radius: f32,
+) -> bool {
+    if !(radius >= 0.0f32) {
+        return false
+    }
+    let cx = if lx < min_x {
+        min_x
+    } else if lx > max_x {
+        max_x
+    } else {
+        lx
+    }
+    let cy = if ly < min_y {
+        min_y
+    } else if ly > max_y {
+        max_y
+    } else {
+        ly
+    }
+    let cz = if lz < min_z {
+        min_z
+    } else if lz > max_z {
+        max_z
+    } else {
+        lz
+    }
+    let dx = lx - cx
+    let dy = ly - cy
+    let dz = lz - cz
+    let dist_sq = dx * dx + dy * dy + dz * dz
+    let radius_sq = radius * radius
+    dist_sq <= radius_sq
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: Hi-Z min/max pyramid 2x2 downsample.
+//
+// Destination dimensions are dst_w = max(1, src_w >> 1), dst_h = max(1,
+// src_h >> 1). For each destination texel (x, y):
+//   x0 = 2*x, x1 = min(2*x + 1, src_w - 1)
+//   y0 = 2*y, y1 = min(2*y + 1, src_h - 1)
+//   dst_min[y*dst_w + x] = min(src_min at the four samples)
+//   dst_max[y*dst_w + x] = max(src_max at the four samples)
+//
+// Odd NPOT dimensions clamp the second column/row to the last valid source
+// index. NaN min samples are treated as 1.0 and NaN max samples as 0.0 so
+// invalid depth never widens the conservative bounds. Two destination texels
+// are processed per f32x4 pair when possible; the remainder is scalar.
+//
+// Returns dst_w * dst_h, or -1 on zero dimensions, short slices or output
+// count overflow (both destinations are untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_hiz_minmax_downsample_2x2(
+    src_min: [f32],
+    src_max: [f32],
+    src_w: u32,
+    src_h: u32,
+    mut dst_min: [f32],
+    mut dst_max: [f32],
+) -> i32 {
+    if src_w == 0u32 || src_h == 0u32 {
+        return -1i32
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dst_w_u32 = tlcf_half_dim(src_w)
+    let dst_h_u32 = tlcf_half_dim(src_h)
+    let dw = dst_w_u32.to_u64()
+    let dh = dst_h_u32.to_u64()
+    let src_texels = sw * sh
+    let dst_texels = dw * dh
+    if dst_texels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if src_min.len() < src_texels || src_max.len() < src_texels ||
+        dst_min.len() < dst_texels || dst_max.len() < dst_texels {
+        return -1i32
+    }
+
+    let one_v = std.simd.f32x4.splat(1.0f32)
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+
+    let y: u64 = 0u64
+    while y < dh {
+        let y0 = y * 2u64
+        let y1_raw = y0 + 1u64
+        let y1 = if y1_raw < sh { y1_raw } else { sh - 1u64 }
+        let row0 = y0 * sw
+        let row1 = y1 * sw
+        let dst_row = y * dw
+        let x: u64 = 0u64
+        while x < dw {
+            let x0 = x * 2u64
+            let dst_off = dst_row + x
+            if x + 2u64 <= dw && x0 + 4u64 <= sw {
+                // Two destination texels: four contiguous samples per row.
+                let r0_min = std.simd.f32x4.load_slice(src_min, row0 + x0)
+                let r1_min = std.simd.f32x4.load_slice(src_min, row1 + x0)
+                let r0m = std.simd.f32x4.select(
+                    r0_min != r0_min,
+                    one_v,
+                    r0_min,
+                )
+                let r1m = std.simd.f32x4.select(
+                    r1_min != r1_min,
+                    one_v,
+                    r1_min,
+                )
+                let vmin = std.simd.f32x4.to_array(
+                    std.simd.f32x4.min(r0m, r1m),
+                )
+                dst_min[dst_off] = tlcf_min2(vmin[0], vmin[1])
+                dst_min[dst_off + 1u64] = tlcf_min2(vmin[2], vmin[3])
+
+                let r0_max = std.simd.f32x4.load_slice(src_max, row0 + x0)
+                let r1_max = std.simd.f32x4.load_slice(src_max, row1 + x0)
+                let r0x = std.simd.f32x4.select(
+                    r0_max != r0_max,
+                    zero_v,
+                    r0_max,
+                )
+                let r1x = std.simd.f32x4.select(
+                    r1_max != r1_max,
+                    zero_v,
+                    r1_max,
+                )
+                let vmax = std.simd.f32x4.to_array(
+                    std.simd.f32x4.max(r0x, r1x),
+                )
+                dst_max[dst_off] = tlcf_max2(vmax[0], vmax[1])
+                dst_max[dst_off + 1u64] = tlcf_max2(vmax[2], vmax[3])
+                x += 2u64
+            } else {
+                let x1_raw = x0 + 1u64
+                let x1 = if x1_raw < sw { x1_raw } else { sw - 1u64 }
+                let a0 = tlcf_min_sample(src_min[row0 + x0])
+                let a1 = tlcf_min_sample(src_min[row0 + x1])
+                let b0 = tlcf_min_sample(src_min[row1 + x0])
+                let b1 = tlcf_min_sample(src_min[row1 + x1])
+                dst_min[dst_off] = tlcf_min2(tlcf_min2(a0, a1), tlcf_min2(b0, b1))
+
+                let c0 = tlcf_max_sample(src_max[row0 + x0])
+                let c1 = tlcf_max_sample(src_max[row0 + x1])
+                let d0 = tlcf_max_sample(src_max[row1 + x0])
+                let d1 = tlcf_max_sample(src_max[row1 + x1])
+                dst_max[dst_off] = tlcf_max2(tlcf_max2(c0, c1), tlcf_max2(d0, d1))
+                x += 1u64
+            }
+        }
+        y += 1u64
+    }
+    dst_texels.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: 16x16 tile depth-bounds extractor.
+//
+// tiles_x = (width + 15) / 16, tiles_y = (height + 15) / 16, total_tiles =
+// tiles_x * tiles_y. For each tile (tx, ty) in row-major order, computes the
+// minimum and maximum depth over the clipped rectangle
+//   x in [16*tx, min(16*tx + 16, width))
+//   y in [16*ty, min(16*ty + 16, height))
+// NaN pixels are skipped. If every pixel in a tile is NaN, the tile outputs
+// (min = 1.0, max = 0.0). Partial edge tiles are clipped exactly to the
+// buffer bounds.
+//
+// Returns total_tiles, or -1 on zero dimensions, short slices or output count
+// overflow (out_tile_min and out_tile_max are untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_tile_depth_bounds_16x16(
+    depth_buf: [f32],
+    width: u32,
+    height: u32,
+    mut out_tile_min: [f32],
+    mut out_tile_max: [f32],
+) -> i32 {
+    if width == 0u32 || height == 0u32 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let tiles_x = (w + 15u64) / 16u64
+    let tiles_y = (h + 15u64) / 16u64
+    let total_tiles = tiles_x * tiles_y
+    if total_tiles > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let texels = w * h
+    if depth_buf.len() < texels ||
+        out_tile_min.len() < total_tiles ||
+        out_tile_max.len() < total_tiles {
+        return -1i32
+    }
+
+    let ty: u64 = 0u64
+    while ty < tiles_y {
+        let y0 = ty * 16u64
+        let y1_raw = y0 + 16u64
+        let y1 = if y1_raw < h { y1_raw } else { h }
+        let tx: u64 = 0u64
+        while tx < tiles_x {
+            let x0 = tx * 16u64
+            let x1_raw = x0 + 16u64
+            let x1 = if x1_raw < w { x1_raw } else { w }
+            let tile_idx = ty * tiles_x + tx
+            let min_z = 1.0f32
+            let max_z = 0.0f32
+            let seen = false
+            let y = y0
+            while y < y1 {
+                let row = y * w
+                let x = x0
+                while x < x1 {
+                    let v = depth_buf[row + x]
+                    if !std.f32.is_nan(v) {
+                        if !seen {
+                            min_z = v
+                            max_z = v
+                            seen = true
+                        } else {
+                            if v < min_z {
+                                min_z = v
+                            }
+                            if v > max_z {
+                                max_z = v
+                            }
+                        }
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            out_tile_min[tile_idx] = min_z
+            out_tile_max[tile_idx] = max_z
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    total_tiles.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: Forward+ tiled point-light culler.
+//
+// `tile_aabbs6` stores 6 floats per tile: [minx, miny, minz, maxx, maxy,
+// maxz] in view space. `lights4` stores 4 floats per point light: [lx, ly,
+// lz, radius] in view space (radius >= 0). A light is assigned to a tile when
+// the exact sphere-AABB test passes:
+//   closest = clamp(light_xyz, tile_min, tile_max)
+//   dist_sq = |light_xyz - closest|^2
+//   hit     = radius >= 0 && dist_sq <= radius * radius
+//
+// Four lights are tested per f32x4 block with a scalar tail. For each tile,
+// matching light indices are appended in ascending light order to
+// out_indices[tile * max_lights_per_tile ..], stopping at
+// max_lights_per_tile, and the written count is stored in out_counts[tile].
+//
+// Returns the total number of tile-light assignments written, or -1 when
+// light_count > 65535, the output index capacity overflows i32, or any slice
+// is too short (out_counts and out_indices are untouched on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_tile_cull_point_lights(
+    tile_aabbs6: [f32],
+    tile_count: u32,
+    lights4: [f32],
+    light_count: u32,
+    max_lights_per_tile: u32,
+    mut out_counts: [u32],
+    mut out_indices: [u16],
+) -> i32 {
+    if light_count > 65535u32 {
+        return -1i32
+    }
+    let tc = tile_count.to_u64()
+    let lc = light_count.to_u64()
+    let cap = max_lights_per_tile.to_u64()
+    let aabb_floats = tc * 6u64
+    let light_floats = lc * 4u64
+    let index_slots = tc * cap
+    if index_slots > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if tile_aabbs6.len() < aabb_floats ||
+        lights4.len() < light_floats ||
+        out_counts.len() < tc ||
+        out_indices.len() < index_slots {
+        return -1i32
+    }
+    if tc == 0u64 {
+        return 0i32
+    }
+
+    let zero_v = std.simd.f32x4.splat(0.0f32)
+    let total: u64 = 0u64
+    let t: u64 = 0u64
+    while t < tc {
+        let abase = t * 6u64
+        let min_x = tile_aabbs6[abase]
+        let min_y = tile_aabbs6[abase + 1u64]
+        let min_z = tile_aabbs6[abase + 2u64]
+        let max_x = tile_aabbs6[abase + 3u64]
+        let max_y = tile_aabbs6[abase + 4u64]
+        let max_z = tile_aabbs6[abase + 5u64]
+        let base_out = t * cap
+        let count: u64 = 0u64
+        let li: u64 = 0u64
+        while li + 4u64 <= lc && count < cap {
+            let lbase = li * 4u64
+            let l0 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase),
+            )
+            let l1 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 4u64),
+            )
+            let l2 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 8u64),
+            )
+            let l3 = std.simd.f32x4.to_array(
+                std.simd.f32x4.load_slice(lights4, lbase + 12u64),
+            )
+            let lx = std.simd.f32x4.from_array([
+                l0[0], l1[0], l2[0], l3[0],
+            ])
+            let ly = std.simd.f32x4.from_array([
+                l0[1], l1[1], l2[1], l3[1],
+            ])
+            let lz = std.simd.f32x4.from_array([
+                l0[2], l1[2], l2[2], l3[2],
+            ])
+            let rad = std.simd.f32x4.from_array([
+                l0[3], l1[3], l2[3], l3[3],
+            ])
+            let cx = std.simd.f32x4.clamp(lx, min_x, max_x)
+            let cy = std.simd.f32x4.clamp(ly, min_y, max_y)
+            let cz = std.simd.f32x4.clamp(lz, min_z, max_z)
+            let dx = std.simd.f32x4.sub(lx, cx)
+            let dy = std.simd.f32x4.sub(ly, cy)
+            let dz = std.simd.f32x4.sub(lz, cz)
+            let dist_sq = std.simd.f32x4.add(
+                std.simd.f32x4.add(
+                    std.simd.f32x4.mul(dx, dx),
+                    std.simd.f32x4.mul(dy, dy),
+                ),
+                std.simd.f32x4.mul(dz, dz),
+            )
+            let rad_sq = std.simd.f32x4.mul(rad, rad)
+            let hit = (dist_sq <= rad_sq) & (rad >= zero_v)
+            let mask = std.simd.boolx4.bitmask(hit)
+            let j: u64 = 0u64
+            while j < 4u64 && count < cap {
+                let bit = 1u32 << j.to_u32()
+                if (mask & bit) != 0u32 {
+                    out_indices[base_out + count] = (li + j).to_u16()
+                    count += 1u64
+                }
+                j += 1u64
+            }
+            li += 4u64
+        }
+        while li < lc && count < cap {
+            let lbase = li * 4u64
+            let lx = lights4[lbase]
+            let ly = lights4[lbase + 1u64]
+            let lz = lights4[lbase + 2u64]
+            let radius = lights4[lbase + 3u64]
+            if tlcf_sphere_aabb_hit(
+                min_x, min_y, min_z,
+                max_x, max_y, max_z,
+                lx, ly, lz, radius,
+            ) {
+                out_indices[base_out + count] = li.to_u16()
+                count += 1u64
+            }
+            li += 1u64
+        }
+        out_counts[t] = count.to_u32()
+        total += count
+        t += 1u64
+    }
+    total.to_i32()
+}

@@ -1,0 +1,514 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Branch, Bounds & Zero-Alloc Tests for ppu_00362680_blood.blood
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn z00362_resolve_vcall(
+    mut vm: [u8],
+    obj_ea: u32,
+    arg0: u32,
+    arg1: u32,
+    args_ea: u32,
+) -> (bool, u32, u32) {
+    native_ppu_00362480_resolve_vcall(mut vm, obj_ea, arg0, arg1, args_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z00362_queue_append(mut vm: [u8], obj_ea: u32) -> (bool, u32, u32) {
+    native_ppu_00362588_queue_append(mut vm, obj_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn z00362_ring_append(
+    mut vm: [u8],
+    obj_ea: u32,
+    arg4: u32,
+    arg5: u32,
+    callback_results: [u32],
+) -> (bool, u32, u32, u32) {
+    native_ppu_00362680_ring_append(mut vm, obj_ea, arg4, arg5, callback_results)
+}
+
+// ----------------------------------------------------------------------------
+// Shared guest-memory test helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn t00362_put32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn t00362_get32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn t00362_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn t00362_put_ring_entry(
+    mut vm: [u8],
+    ea: u32,
+    v0: u32,
+    v4: u32,
+    v8: u32,
+) {
+    t00362_put32(mut vm, ea, v0)
+    t00362_put32(mut vm, ea + 4u32, v4)
+    t00362_put32(mut vm, ea + 8u32, v8)
+}
+
+// ----------------------------------------------------------------------------
+// 1. func_00362480 tests
+// ----------------------------------------------------------------------------
+
+test "ppu_00362480 resolve vcall descriptor and args" {
+    let vm: [u8; 256] = [0u8; 256]
+    t00362_fill(mut vm, 0xA5u8)
+
+    let obj: u32 = 0x20u32
+    let vtable: u32 = 0x40u32
+    let opd: u32 = 0x60u32
+    let args: u32 = 0x80u32
+    t00362_put32(mut vm, obj, vtable)
+    t00362_put32(mut vm, vtable, opd)
+    t00362_put32(mut vm, opd, 0x00362680u32)
+    t00362_put32(mut vm, opd + 4u32, 0x0078BFC0u32)
+
+    let (ok, code, toc) = z00362_resolve_vcall(
+        mut vm, obj, 0x11112222u32, 0x33334444u32, args,
+    )
+    assert ok
+    assert code == 0x00362680u32
+    assert toc == 0x0078BFC0u32
+    assert t00362_get32(vm, args) == 0x11112222u32
+    assert t00362_get32(vm, args + 4u32) == 0x33334444u32
+    // Sentinels around the 8-byte argument block remain untouched.
+    assert vm[args.to_u64() - 1u64] == 0xA5u8
+    assert vm[args.to_u64() + 8u64] == 0xA5u8
+    assert t00362_get32(vm, opd + 8u32) == 0xA5A5A5A5u32
+}
+
+test "ppu_00362480 rejects out-of-bounds pointers without writes" {
+    let vm: [u8; 64] = [0u8; 64]
+    t00362_fill(mut vm, 0x5Au8)
+
+    let obj: u32 = 0x04u32
+    let vtable: u32 = 0x10u32
+    let opd: u32 = 0x20u32
+    let args: u32 = 0x30u32
+    t00362_put32(mut vm, obj, vtable)
+    t00362_put32(mut vm, vtable, opd)
+    t00362_put32(mut vm, opd, 0x12345678u32)
+    t00362_put32(mut vm, opd + 4u32, 0x9ABCDEF0u32)
+
+    // obj header out of bounds.
+    let (ok1, c1, t1) = z00362_resolve_vcall(mut vm, 0x3Eu32, 1u32, 2u32, args)
+    assert !ok1
+    assert c1 == 0u32 && t1 == 0u32
+    assert t00362_get32(vm, args) == 0x5A5A5A5Au32
+
+    // vtable pointer out of bounds.
+    t00362_put32(mut vm, obj, 0x3Eu32)
+    let (ok2, _, _) = z00362_resolve_vcall(mut vm, obj, 1u32, 2u32, args)
+    assert !ok2
+    assert t00362_get32(vm, args) == 0x5A5A5A5Au32
+
+    // OPD descriptor partially out of bounds (needs 8 bytes).
+    t00362_put32(mut vm, obj, vtable)
+    t00362_put32(mut vm, vtable, 0x3Cu32)
+    let (ok3, _, _) = z00362_resolve_vcall(mut vm, obj, 1u32, 2u32, args)
+    assert !ok3
+    assert t00362_get32(vm, args) == 0x5A5A5A5Au32
+
+    // Argument block out of bounds; no partial 4-byte write.
+    t00362_put32(mut vm, vtable, opd)
+    let (ok4, _, _) = z00362_resolve_vcall(mut vm, obj, 1u32, 2u32, 0x3Cu32)
+    assert !ok4
+    assert vm[0x3C] == 0x5Au8
+    assert vm[0x3D] == 0x5Au8
+    assert t00362_get32(vm, args) == 0x5A5A5A5Au32
+}
+
+// ----------------------------------------------------------------------------
+// 2. func_00362588 tests
+// ----------------------------------------------------------------------------
+
+test "ppu_00362588 queue append looks up record value" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    t00362_fill(mut vm, 0x77u8)
+
+    let obj: u32 = 0x100u32
+    let lookup_base: u32 = 0x300u32
+    let queue_base: u32 = 0x500u32
+    t00362_put32(mut vm, obj + 0x0Cu32, lookup_base)
+    t00362_put32(mut vm, obj + 0x10u32, 3u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 2u32)
+    t00362_put32(mut vm, obj + 0x24u32, queue_base)
+    t00362_put32(mut vm, obj + 0x28u32, 1u32)
+
+    // Existing queue entry stays untouched.
+    t00362_put32(mut vm, queue_base, 0xAAAAAAAAu32)
+    t00362_put32(mut vm, queue_base + 4u32, 0xBBBBBBBBu32)
+
+    // Lookup record index 2 (12-byte stride), field +8.
+    let rec2 = lookup_base + 24u32
+    t00362_put32(mut vm, rec2, 0x10u32)
+    t00362_put32(mut vm, rec2 + 4u32, 0x20u32)
+    t00362_put32(mut vm, rec2 + 8u32, 0xDEADBEEFu32)
+
+    let (ok, value, entry_ea) = z00362_queue_append(mut vm, obj)
+    assert ok
+    assert value == 0xDEADBEEFu32
+    assert entry_ea == queue_base + 8u32
+    assert t00362_get32(vm, obj + 0x28u32) == 2u32
+    assert t00362_get32(vm, queue_base) == 0xAAAAAAAAu32
+    assert t00362_get32(vm, queue_base + 4u32) == 0xBBBBBBBBu32
+    assert t00362_get32(vm, entry_ea) == 2u32
+    assert t00362_get32(vm, entry_ea + 4u32) == 0xDEADBEEFu32
+    assert vm[queue_base.to_u64() - 1u64] == 0x77u8
+    assert vm[entry_ea.to_u64() + 8u64] == 0x77u8
+    assert t00362_get32(vm, rec2 + 8u32) == 0xDEADBEEFu32
+}
+
+test "ppu_00362588 queue append zero negative lookup and wrapping entry" {
+    let vm: [u8; 2048] = [0u8; 2048]
+    t00362_fill(mut vm, 0x66u8)
+
+    let obj: u32 = 0x200u32
+    let queue_base: u32 = 0x600u32
+    // Invalid lookup base proves a zero lookup count does not dereference it.
+    t00362_put32(mut vm, obj + 0x0Cu32, 0xFFFFFF00u32)
+    t00362_put32(mut vm, obj + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0x12345678u32)
+    t00362_put32(mut vm, obj + 0x24u32, queue_base)
+    t00362_put32(mut vm, obj + 0x28u32, 0u32)
+
+    let (ok, value, entry_ea) = z00362_queue_append(mut vm, obj)
+    assert ok
+    assert value == 0u32
+    assert entry_ea == queue_base
+    assert t00362_get32(vm, obj + 0x28u32) == 1u32
+    assert t00362_get32(vm, queue_base) == 0x12345678u32
+    assert t00362_get32(vm, queue_base + 4u32) == 0u32
+
+    // Negative signed lookup count skips lookup and appends value 0.
+    t00362_put32(mut vm, obj + 0x10u32, 0xFFFFFFFFu32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0xCAFEBABEu32)
+    let (ok2, value2, entry_ea2) = z00362_queue_append(mut vm, obj)
+    assert ok2
+    assert value2 == 0u32
+    assert entry_ea2 == queue_base + 8u32
+    assert t00362_get32(vm, obj + 0x28u32) == 2u32
+    assert t00362_get32(vm, entry_ea2) == 0xCAFEBABEu32
+    assert t00362_get32(vm, entry_ea2 + 4u32) == 0u32
+
+    // Entry offset uses rlwinm(count, 3, 0, 28) == count << 3 (32-bit wrap).
+    t00362_put32(mut vm, obj + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj + 0x28u32, 0x20000000u32)
+    let (ok3, value3, entry_ea3) = z00362_queue_append(mut vm, obj)
+    assert ok3
+    assert value3 == 0u32
+    assert entry_ea3 == queue_base
+    assert t00362_get32(vm, obj + 0x28u32) == 0x20000001u32
+}
+
+test "ppu_00362588 rejects out-of-bounds ranges safely" {
+    let vm_small: [u8; 0x20] = [0u8; 0x20]
+    let (ok0, _, _) = z00362_queue_append(mut vm_small, 0u32)
+    assert !ok0
+
+    let vm: [u8; 0x200] = [0u8; 0x200]
+    t00362_fill(mut vm, 0x44u8)
+
+    // Object header out of bounds (obj+0x2C > len).
+    let (ok1, _, _) = z00362_queue_append(mut vm, 0x1E0u32)
+    assert !ok1
+
+    let obj: u32 = 0x20u32
+    t00362_put32(mut vm, obj + 0x0Cu32, 0x100u32)
+    t00362_put32(mut vm, obj + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 7u32)
+    t00362_put32(mut vm, obj + 0x24u32, 0x1FCu32) // only 4 bytes left
+    t00362_put32(mut vm, obj + 0x28u32, 0u32)
+    let (ok2, _, _) = z00362_queue_append(mut vm, obj)
+    assert !ok2
+    assert t00362_get32(vm, obj + 0x28u32) == 0u32
+    assert vm[0x1FC] == 0x44u8
+
+    // Positive lookup count with out-of-bounds 12-byte record.
+    t00362_put32(mut vm, obj + 0x0Cu32, 0x1F0u32)
+    t00362_put32(mut vm, obj + 0x10u32, 1u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 1u32)
+    t00362_put32(mut vm, obj + 0x24u32, 0x80u32)
+    t00362_put32(mut vm, obj + 0x28u32, 0u32)
+    let (ok3, _, _) = z00362_queue_append(mut vm, obj)
+    assert !ok3
+    // No count bump or entry write occurred.
+    assert t00362_get32(vm, obj + 0x28u32) == 0u32
+    assert vm[0x80] == 0x44u8
+    assert vm[0x84] == 0x44u8
+}
+
+// ----------------------------------------------------------------------------
+// 3. func_00362680 tests
+// ----------------------------------------------------------------------------
+
+test "ppu_00362680 ring append scans existing entries" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    t00362_fill(mut vm, 0x33u8)
+
+    let obj: u32 = 0x100u32
+    let ring_base: u32 = 0x400u32
+    t00362_put32(mut vm, obj + 0x0Cu32, ring_base)
+    t00362_put32(mut vm, obj + 0x10u32, 3u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj + 0x20u32, 0u32)
+
+    // Entry 0 is too small (end 0x100 < required 0x1050).
+    t00362_put_ring_entry(mut vm, ring_base, 0x1111u32, 0x100u32, 0x50u32)
+    // Entry 1 is large enough (end 0x2000 >= required 0x1020).
+    t00362_put_ring_entry(mut vm, ring_base + 12u32, 0x2222u32, 0x2000u32, 0x20u32)
+    // Entry 2 stays untouched.
+    t00362_put_ring_entry(mut vm, ring_base + 24u32, 0x3333u32, 0x10u32, 0x30u32)
+
+    let empty: [u32; 0] = []
+    let (ok, aligned, required, elem_ea) = z00362_ring_append(
+        mut vm, obj, 0x1000u32, 0x10u32, empty,
+    )
+    assert ok
+    assert aligned == 0x20u32
+    assert required == 0x1020u32
+    assert elem_ea == ring_base + 12u32
+    assert t00362_get32(vm, obj + 0x1Cu32) == 1u32
+    assert t00362_get32(vm, obj + 0x10u32) == 3u32
+    assert t00362_get32(vm, ring_base + 8u32) == 0x50u32
+    assert t00362_get32(vm, ring_base + 12u32 + 8u32) == 0x1020u32
+    assert t00362_get32(vm, ring_base + 24u32 + 8u32) == 0x30u32
+
+    // First entry already large enough: cursor stays put.
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    t00362_put_ring_entry(mut vm, ring_base, 0x4444u32, 0x5000u32, 0x123u32)
+    let (ok2, aligned2, required2, elem_ea2) = z00362_ring_append(
+        mut vm, obj, 0x100u32, 0x100u32, empty,
+    )
+    assert ok2
+    assert aligned2 == 0x200u32
+    assert required2 == 0x300u32
+    assert elem_ea2 == ring_base
+    assert t00362_get32(vm, obj + 0x1Cu32) == 0u32
+    assert t00362_get32(vm, ring_base + 8u32) == 0x300u32
+}
+
+test "ppu_00362680 ring append appends and loops callbacks" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    t00362_fill(mut vm, 0x55u8)
+
+    let obj: u32 = 0x180u32
+    let ring_base: u32 = 0x500u32
+    t00362_put32(mut vm, obj + 0x0Cu32, ring_base)
+    t00362_put32(mut vm, obj + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj + 0x20u32, 0u32)
+
+    // First callback produces an entry whose end is too small; second succeeds.
+    let cb: [u32; 2] = [0x1005u32, 0x200u32]
+    let (ok, aligned, required, elem_ea) = z00362_ring_append(
+        mut vm, obj, 0x1000u32, 0x10u32, cb,
+    )
+    assert ok
+    assert aligned == 0x200u32
+    assert required == 0x1200u32
+    assert elem_ea == ring_base + 12u32
+    assert t00362_get32(vm, obj + 0x10u32) == 2u32
+    assert t00362_get32(vm, obj + 0x1Cu32) == 1u32
+    assert t00362_get32(vm, ring_base) == 0x1005u32
+    assert t00362_get32(vm, ring_base + 4u32) == 0x2005u32
+    assert t00362_get32(vm, ring_base + 8u32) == 0x1005u32
+    assert t00362_get32(vm, ring_base + 12u32) == 0x200u32
+    assert t00362_get32(vm, ring_base + 16u32) == 0x1200u32
+    assert t00362_get32(vm, ring_base + 20u32) == 0x1200u32
+    assert vm[ring_base.to_u64() + 24u64] == 0x55u8
+
+    // arg4 >= limit selects arg4; aligned callback exits immediately.
+    let obj2: u32 = 0x280u32
+    let ring2: u32 = 0x600u32
+    t00362_put32(mut vm, obj2 + 0x0Cu32, ring2)
+    t00362_put32(mut vm, obj2 + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj2 + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj2 + 0x20u32, 0x10u32)
+    let cb1: [u32; 1] = [0x100u32]
+    let (ok2, aligned2, required2, elem_ea2) = z00362_ring_append(
+        mut vm, obj2, 0x1000u32, 0x10u32, cb1,
+    )
+    assert ok2
+    assert aligned2 == 0x100u32
+    assert required2 == 0x1100u32
+    assert elem_ea2 == ring2
+    assert t00362_get32(vm, obj2 + 0x10u32) == 1u32
+    assert t00362_get32(vm, obj2 + 0x1Cu32) == 0u32
+    assert t00362_get32(vm, ring2) == 0x100u32
+    assert t00362_get32(vm, ring2 + 4u32) == 0x1100u32
+    assert t00362_get32(vm, ring2 + 8u32) == 0x1100u32
+
+    // arg4 < limit selects limit; unaligned callback passes via slack.
+    let obj3: u32 = 0x380u32
+    let ring3: u32 = 0x700u32
+    t00362_put32(mut vm, obj3 + 0x0Cu32, ring3)
+    t00362_put32(mut vm, obj3 + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj3 + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj3 + 0x20u32, 0x1020u32)
+    let cb2: [u32; 1] = [0x105u32]
+    let (ok3, aligned3, required3, elem_ea3) = z00362_ring_append(
+        mut vm, obj3, 0x1000u32, 0x10u32, cb2,
+    )
+    assert ok3
+    assert aligned3 == 0x110u32
+    assert required3 == 0x1110u32
+    assert elem_ea3 == ring3
+    assert t00362_get32(vm, ring3) == 0x105u32
+    assert t00362_get32(vm, ring3 + 4u32) == 0x1125u32
+    assert t00362_get32(vm, ring3 + 8u32) == 0x1110u32
+}
+
+test "ppu_00362680 ring append signed count and alignment edges" {
+    let vm: [u8; 4096] = [0u8; 4096]
+    t00362_fill(mut vm, 0x22u8)
+
+    // count = -1 signed, cursor = 0 -> append path; count*12 wraps to -12.
+    let obj: u32 = 0x100u32
+    let ring_base: u32 = 0x40Cu32
+    t00362_put32(mut vm, obj + 0x0Cu32, ring_base)
+    t00362_put32(mut vm, obj + 0x10u32, 0xFFFFFFFFu32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj + 0x20u32, 0u32)
+    let cb: [u32; 1] = [0x20u32]
+    let (ok, aligned, required, elem_ea) = z00362_ring_append(
+        mut vm, obj, 0u32, 1u32, cb,
+    )
+    assert ok
+    assert aligned == 0x20u32
+    assert required == 0x20u32
+    assert elem_ea == 0x400u32
+    assert t00362_get32(vm, obj + 0x10u32) == 0u32
+    assert t00362_get32(vm, 0x400u32) == 0x20u32
+    assert t00362_get32(vm, 0x404u32) == 0x20u32
+    assert t00362_get32(vm, 0x408u32) == 0x20u32
+    assert t00362_get32(vm, obj + 0x1Cu32) == 0u32
+
+    // align = 0 -> aligned 0, required = arg4.
+    let obj2: u32 = 0x180u32
+    let ring2: u32 = 0x500u32
+    t00362_put32(mut vm, obj2 + 0x0Cu32, ring2)
+    t00362_put32(mut vm, obj2 + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj2 + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj2 + 0x20u32, 0u32)
+    let cb0: [u32; 1] = [0x123u32]
+    let (ok2, aligned2, required2, _) = z00362_ring_append(
+        mut vm, obj2, 0x800u32, 0u32, cb0,
+    )
+    assert ok2
+    assert aligned2 == 0u32
+    assert required2 == 0x800u32
+    assert t00362_get32(vm, ring2 + 8u32) == 0x800u32
+
+    // align = 1 -> aligned = callback value, required = arg4 + callback.
+    let obj3: u32 = 0x200u32
+    let ring3: u32 = 0x600u32
+    t00362_put32(mut vm, obj3 + 0x0Cu32, ring3)
+    t00362_put32(mut vm, obj3 + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj3 + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj3 + 0x20u32, 0u32)
+    let cb1: [u32; 1] = [0x77u32]
+    let (ok3, aligned3, required3, _) = z00362_ring_append(
+        mut vm, obj3, 0x900u32, 1u32, cb1,
+    )
+    assert ok3
+    assert aligned3 == 0x77u32
+    assert required3 == 0x977u32
+    assert t00362_get32(vm, ring3 + 4u32) == 0x977u32
+    assert t00362_get32(vm, ring3 + 8u32) == 0x977u32
+}
+
+test "ppu_00362680 rejects out-of-bounds and exhausted callbacks" {
+    let empty: [u32; 0] = []
+    let vm_small: [u8; 0x20] = [0u8; 0x20]
+    let (ok0, _, _, _) = z00362_ring_append(
+        mut vm_small, 0u32, 0u32, 0u32, empty,
+    )
+    assert !ok0
+
+    let vm: [u8; 0x200] = [0u8; 0x200]
+    t00362_fill(mut vm, 0x99u8)
+
+    // Object header out of bounds near the end.
+    let (ok1, _, _, _) = z00362_ring_append(
+        mut vm, 0x1E0u32, 0u32, 0u32, empty,
+    )
+    assert !ok1
+
+    let obj: u32 = 0x20u32
+    // Scan element out of bounds (base + 12 > len).
+    t00362_put32(mut vm, obj + 0x0Cu32, 0x1FCu32)
+    t00362_put32(mut vm, obj + 0x10u32, 1u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj + 0x20u32, 0u32)
+    let (ok2, _, _, _) = z00362_ring_append(
+        mut vm, obj, 0x100u32, 0x10u32, empty,
+    )
+    assert !ok2
+    assert t00362_get32(vm, obj + 0x1Cu32) == 0u32
+    assert vm[0x1FC] == 0x99u8
+
+    // Append element out of bounds.
+    t00362_put32(mut vm, obj + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    let cb: [u32; 1] = [0x100u32]
+    let (ok3, _, _, _) = z00362_ring_append(
+        mut vm, obj, 0x100u32, 0x10u32, cb,
+    )
+    assert !ok3
+    assert t00362_get32(vm, obj + 0x10u32) == 0u32
+    assert vm[0x1FC] == 0x99u8
+
+    // Callback exhausted on a valid in-bounds append.
+    t00362_put32(mut vm, obj + 0x0Cu32, 0x80u32)
+    t00362_put32(mut vm, obj + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    let (ok4, _, _, _) = z00362_ring_append(
+        mut vm, obj, 0x100u32, 0x10u32, empty,
+    )
+    assert !ok4
+    assert t00362_get32(vm, obj + 0x10u32) == 0u32
+    assert vm[0x80] == 0x99u8
+
+    // Callback exhausted on the second append iteration.
+    t00362_put32(mut vm, obj + 0x0Cu32, 0x100u32)
+    t00362_put32(mut vm, obj + 0x10u32, 0u32)
+    t00362_put32(mut vm, obj + 0x1Cu32, 0u32)
+    t00362_put32(mut vm, obj + 0x20u32, 0u32)
+    let cb_one: [u32; 1] = [0x1005u32]
+    let (ok5, _, _, _) = z00362_ring_append(
+        mut vm, obj, 0x1000u32, 0x10u32, cb_one,
+    )
+    assert !ok5
+    assert t00362_get32(vm, obj + 0x10u32) == 1u32
+    assert t00362_get32(vm, obj + 0x1Cu32) == 1u32
+    assert t00362_get32(vm, 0x100u32) == 0x1005u32
+    assert t00362_get32(vm, 0x104u32) == 0x2005u32
+    assert t00362_get32(vm, 0x108u32) == 0x1005u32
+    assert vm[0x10C] == 0x99u8
+}

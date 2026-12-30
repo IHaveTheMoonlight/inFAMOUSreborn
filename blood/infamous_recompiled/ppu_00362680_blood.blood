@@ -1,0 +1,335 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Pure-memory Blood kernels for three PPU task/queue-manager helpers.
+//
+// Source: infamous-recomp/ppu_native_hot.h
+//   - ppu_native_00362480 (lines 8187-8223): virtual-call/OPD resolver
+//   - ppu_native_00362588 (lines 9228-9298): queue append helper
+//   - ppu_native_00362680 (lines 4255-4390): aligned ring-buffer append
+//
+// Every kernel operates directly on a flat guest-memory byte slice (`vm`),
+// reads and writes guest words as big-endian u32 values, uses wrapping 32-bit
+// address/arithmetic semantics, performs zero heap allocations, and validates
+// every guest range before touching it.  CPU stack frame save/restore and the
+// external call targets themselves are deliberately outside these kernels;
+// the pure-memory effects of each helper are reproduced 1:1.
+//
+// Guest layouts (all 32-bit words are big-endian):
+//
+//   00362480 virtual-call target chain:
+//     obj_ea + 0x00 -> vtable_ea
+//     vtable_ea + 0x00 -> opd_ea       (PPC64 function descriptor)
+//     opd_ea + 0x00 -> target code EA
+//     opd_ea + 0x04 -> target TOC EA
+//     args_ea + 0x00 -> arg0          (caller's 2-word stack argument block)
+//     args_ea + 0x04 -> arg1
+//
+//   00362588 task object:
+//     obj + 0x0C : lookup vector header { base_ea, count }  (12-byte records)
+//     obj + 0x1C : record index
+//     obj + 0x24 : queue vector header  { base_ea, count }  (8-byte entries)
+//     lookup record at base_ea + 12*index:
+//       +0 : field 0
+//       +4 : field 1
+//       +8 : field 2 (value appended to the queue)
+//     queue entry at base_ea + 8*count:
+//       +0 : obj+0x1C record index
+//       +4 : looked-up value (or 0 when lookup count <= 0)
+//
+//   00362680 task object:
+//     obj + 0x0C : ring vector header { base_ea, count } (12-byte entries)
+//     obj + 0x10 : ring count
+//     obj + 0x1C : scan cursor
+//     obj + 0x20 : comparison limit used when selecting the new-entry base
+//     ring entry at base_ea + 12*index:
+//       +0 : aligned/returned value (callback result for newly appended entry)
+//       +4 : end value
+//       +8 : size / required-end field
+//
+//   00362588 and 00362680 both call external capacity-growth helpers
+//   (func_004D1B88 / func_004D1D18).  These kernels model the in-place
+//   pure-memory append after storage is available; callers must ensure the
+//   backing vector has room for the append.  00362680 also consumes the
+//   return values of func_003622B8 from `callback_results` in call order.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared big-endian guest-memory helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu00362_load_be32(vm: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(vm, off)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00362_store_be32(mut vm: [u8], off: u64, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, off, value)
+}
+
+// ============================================================================
+// 1. func_00362480 -- virtual-call/OPD resolver
+//
+// Lifted memory flow:
+//   r11 = be32[r5 + 0]        // vtable
+//   st32[r1+0x70] = r3        // stack arg 0
+//   st32[r1+0x74] = r4        // stack arg 1
+//   r9  = be32[r11 + 0]       // OPD descriptor
+//   ctr = be32[r9 + 0]        // code
+//   r2  = be32[r9 + 4]        // TOC
+//
+// Writes the two argument words at `args_ea` and returns (ok, code, toc).
+// On any out-of-bounds pointer, returns (false, 0, 0) without writing.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00362480_resolve_vcall(
+    mut vm: [u8],
+    obj_ea: u32,
+    arg0: u32,
+    arg1: u32,
+    args_ea: u32,
+) -> (bool, u32, u32) {
+    let len = vm.len()
+    let obj_off = obj_ea.to_u64()
+    let args_off = args_ea.to_u64()
+    if obj_off + 4u64 > len || args_off + 8u64 > len {
+        return (false, 0u32, 0u32)
+    }
+
+    let vtable_ea = ppu00362_load_be32(vm, obj_off)
+    let vtable_off = vtable_ea.to_u64()
+    if vtable_off + 4u64 > len {
+        return (false, 0u32, 0u32)
+    }
+
+    let opd_ea = ppu00362_load_be32(vm, vtable_off)
+    let opd_off = opd_ea.to_u64()
+    if opd_off + 8u64 > len {
+        return (false, 0u32, 0u32)
+    }
+
+    let code = ppu00362_load_be32(vm, opd_off)
+    let toc = ppu00362_load_be32(vm, opd_off + 4u64)
+
+    ppu00362_store_be32(mut vm, args_off, arg0)
+    ppu00362_store_be32(mut vm, args_off + 4u64, arg1)
+
+    (true, code, toc)
+}
+
+// ============================================================================
+// 2. func_00362588 -- queue append helper
+//
+// After the global lazy-init/mutex prologue and the external
+// func_004D1B88(vector, count+1) capacity growth, the lifted pure-memory body
+// is:
+//   queue_base  = be32[obj+0x24]
+//   queue_count = be32[obj+0x28]
+//   entry_ea    = queue_base + (queue_count << 3)
+//   st32[obj+0x28] = queue_count + 1
+//   idx = be32[obj+0x1C]
+//   st32[entry_ea+0] = idx
+//   value = 0
+//   if signed(be32[obj+0x10]) > 0:
+//       rec_ea = be32[obj+0x0C] + ((idx << 4) - (idx << 2))
+//       value  = be32[rec_ea + 8]
+//   st32[entry_ea+4] = value
+//   return value
+//
+// Returns (ok, value, entry_ea).  On any out-of-bounds range, returns
+// (false, 0, 0) without modifying `vm`.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00362588_queue_append(
+    mut vm: [u8],
+    obj_ea: u32,
+) -> (bool, u32, u32) {
+    let len = vm.len()
+    let obj_off = obj_ea.to_u64()
+    // Covers lookup header (+0x0C..+0x14), index (+0x1C..+0x20), and queue
+    // header (+0x24..+0x2C).
+    if obj_off + 0x2Cu64 > len {
+        return (false, 0u32, 0u32)
+    }
+
+    let lookup_hdr_off = obj_off + 0x0Cu64
+    let queue_hdr_off = obj_off + 0x24u64
+
+    let queue_base = ppu00362_load_be32(vm, queue_hdr_off)
+    let queue_count = ppu00362_load_be32(vm, queue_hdr_off + 4u64)
+    let entry_ea = queue_base.wrapping_add(queue_count << 3u32)
+    let entry_off = entry_ea.to_u64()
+    if entry_off + 8u64 > len {
+        return (false, 0u32, 0u32)
+    }
+
+    let idx = ppu00362_load_be32(vm, obj_off + 0x1Cu64)
+    let lookup_count = ppu00362_load_be32(vm, lookup_hdr_off + 4u64)
+
+    let value: u32 = 0u32
+    if lookup_count.to_i32() > 0i32 {
+        let lookup_base = ppu00362_load_be32(vm, lookup_hdr_off)
+        let lookup_idx = ppu00362_load_be32(vm, obj_off + 0x1Cu64)
+        let rec_delta = (lookup_idx << 4u32).wrapping_sub(lookup_idx << 2u32)
+        let rec_ea = lookup_base.wrapping_add(rec_delta)
+        let rec_off = rec_ea.to_u64()
+        if rec_off + 12u64 > len {
+            return (false, 0u32, 0u32)
+        }
+        value = ppu00362_load_be32(vm, rec_off + 8u64)
+    }
+
+    ppu00362_store_be32(mut vm, queue_hdr_off + 4u64, queue_count.wrapping_add(1u32))
+    ppu00362_store_be32(mut vm, entry_off, idx)
+    ppu00362_store_be32(mut vm, entry_off + 4u64, value)
+
+    (true, value, entry_ea)
+}
+
+// ============================================================================
+// 3. func_00362680 -- aligned ring-buffer append
+//
+// Lifted pure-memory loop (external func_004D1D18 capacity growth and
+// func_003622B8 callback are modeled as in-place storage + `callback_results`):
+//
+//   cursor = be32[obj+0x1C]
+//   loop:
+//     count = be32[obj+0x10]
+//     if signed(count) > signed(cursor):
+//         elem = be32[obj+0x0C] + 12*cursor
+//         aligned  = (arg5 + be32[elem+8] - 1) & (0 - arg5)
+//         required = arg4 + aligned
+//         if be32[elem+4] >= required:
+//             st32[elem+8] = required
+//             return (aligned, required, elem)
+//         cursor = be32[obj+0x1C] + 1
+//         st32[obj+0x1C] = cursor
+//         continue
+//     limit    = be32[obj+0x20]
+//     base_val = max_u32(arg4, limit)
+//     count    = be32[obj+0x10]
+//     base     = be32[obj+0x0C]
+//     elem     = base + 12*count
+//     st32[obj+0x10] = count + 1
+//     cb       = next callback_results[]
+//     st32[elem+8] = cb
+//     st32[elem+0] = cb
+//     end      = base_val + cb
+//     st32[elem+4] = end
+//     aligned  = (arg5 + cb - 1) & (0 - arg5)
+//     required = arg4 + aligned
+//     if end >= required:
+//         st32[elem+8] = required
+//         return (aligned, required, elem)
+//     cursor = be32[obj+0x1C] + 1
+//     st32[obj+0x1C] = cursor
+//     continue
+//
+// Returns (ok, aligned, required, elem_ea).  On out-of-bounds memory or a
+// missing callback result, returns (false, 0, 0, 0) without committing the
+// failing iteration.
+// ============================================================================
+
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00362680_ring_append(
+    mut vm: [u8],
+    obj_ea: u32,
+    arg4: u32,
+    arg5: u32,
+    callback_results: [u32],
+) -> (bool, u32, u32, u32) {
+    let len = vm.len()
+    let obj_off = obj_ea.to_u64()
+    // Covers ring header (+0x0C..+0x14), count (+0x10), cursor (+0x1C),
+    // limit (+0x20).
+    if obj_off + 0x24u64 > len {
+        return (false, 0u32, 0u32, 0u32)
+    }
+
+    let neg_align = 0u32.wrapping_sub(arg5)
+    let cursor_start = ppu00362_load_be32(vm, obj_off + 0x1Cu64)
+    let cursor = cursor_start
+    let cb_index: u64 = 0u64
+    let cb_count = callback_results.len()
+
+    while true {
+        let count = ppu00362_load_be32(vm, obj_off + 0x10u64)
+        if count.to_i32() > cursor.to_i32() {
+            // Scan the existing ring entry at cursor.
+            let ring_base = ppu00362_load_be32(vm, obj_off + 0x0Cu64)
+            let cursor_delta = (cursor << 4u32).wrapping_sub(cursor << 2u32)
+            let elem_ea = ring_base.wrapping_add(cursor_delta)
+            let elem_off = elem_ea.to_u64()
+            if elem_off + 12u64 > len {
+                return (false, 0u32, 0u32, 0u32)
+            }
+
+            let old_size = ppu00362_load_be32(vm, elem_off + 8u64)
+            let elem_end = ppu00362_load_be32(vm, elem_off + 4u64)
+            let aligned = arg5.wrapping_add(old_size).wrapping_sub(1u32) & neg_align
+            let required = arg4.wrapping_add(aligned)
+            if elem_end >= required {
+                ppu00362_store_be32(mut vm, elem_off + 8u64, required)
+                return (true, aligned, required, elem_ea)
+            }
+
+            // Existing entry is too small: advance the stored cursor.
+            let stored_cursor = ppu00362_load_be32(vm, obj_off + 0x1Cu64)
+            let next_cursor = stored_cursor.wrapping_add(1u32)
+            ppu00362_store_be32(mut vm, obj_off + 0x1Cu64, next_cursor)
+            cursor = next_cursor
+            continue
+        }
+
+        // Append a fresh entry at ring_base + 12*count.
+        let limit = ppu00362_load_be32(vm, obj_off + 0x20u64)
+        let base_val = if arg4 < limit { limit } else { arg4 }
+        let count_now = ppu00362_load_be32(vm, obj_off + 0x10u64)
+        let ring_base = ppu00362_load_be32(vm, obj_off + 0x0Cu64)
+        let new_count = count_now.wrapping_add(1u32)
+        let count_delta = (count_now << 4u32).wrapping_sub(count_now << 2u32)
+        let new_elem_ea = ring_base.wrapping_add(count_delta)
+        let new_elem_off = new_elem_ea.to_u64()
+
+        if new_elem_off + 12u64 > len || cb_index >= cb_count {
+            return (false, 0u32, 0u32, 0u32)
+        }
+
+        let cb_value = callback_results[cb_index]
+        cb_index += 1u64
+
+        ppu00362_store_be32(mut vm, obj_off + 0x10u64, new_count)
+        ppu00362_store_be32(mut vm, new_elem_off + 8u64, cb_value)
+        let stored_size = ppu00362_load_be32(vm, new_elem_off + 8u64)
+        ppu00362_store_be32(mut vm, new_elem_off, cb_value)
+        let elem_end = base_val.wrapping_add(cb_value)
+        ppu00362_store_be32(mut vm, new_elem_off + 4u64, elem_end)
+        let stored_end = ppu00362_load_be32(vm, new_elem_off + 4u64)
+        let aligned = arg5.wrapping_add(stored_size).wrapping_sub(1u32) & neg_align
+        let required = arg4.wrapping_add(aligned)
+
+        if stored_end >= required {
+            ppu00362_store_be32(mut vm, new_elem_off + 8u64, required)
+            return (true, aligned, required, new_elem_ea)
+        }
+
+        // New entry is still too small: advance the stored cursor and loop.
+        let stored_cursor = ppu00362_load_be32(vm, obj_off + 0x1Cu64)
+        let next_cursor = stored_cursor.wrapping_add(1u32)
+        ppu00362_store_be32(mut vm, obj_off + 0x1Cu64, next_cursor)
+        cursor = next_cursor
+    }
+
+    (false, 0u32, 0u32, 0u32)
+}

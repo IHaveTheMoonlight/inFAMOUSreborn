@@ -1,0 +1,480 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable GPU-agnostic
+// RSX DOF, EVSM shadow, SSR, render-target clear/blend, YCbCr CSC and mesh LOD
+// quantization kernels in ps3_rsx_backend.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_rsx_post3_fast_kernel_addr(slot) and call them directly on the hot
+// path.
+//
+// Slot map (blood_rsx_post3_fast_kernel_count() == 16):
+//   0   blood_rsx10_dof_coc_batch_fast                 ps3_rsx_backend.native_rsx_dof_coc_batch
+//   1   blood_rsx10_dof_bokeh_gather_row_fast          ps3_rsx_backend.native_rsx_dof_bokeh_gather_row
+//   2   blood_rsx10_dof_composite_near_far_batch_fast  ps3_rsx_backend.native_rsx_dof_composite_near_far_batch
+//   3   blood_rsx10_evsm_warp_depth_batch_fast         ps3_rsx_backend.native_rsx_evsm_warp_depth_batch
+//   4   blood_rsx10_evsm_blur5_row_f32x4_fast          ps3_rsx_backend.native_rsx_evsm_blur5_row_f32x4
+//   5   blood_rsx10_evsm_chebyshev_batch_fast          ps3_rsx_backend.native_rsx_evsm_chebyshev_batch
+//   6   blood_rsx10_ssr_reflect_dirs_batch_fast        ps3_rsx_backend.native_rsx_ssr_reflect_dirs_batch
+//   7   blood_rsx10_ssr_march_2d_depth_fast            ps3_rsx_backend.native_rsx_ssr_march_2d_depth
+//   8   blood_rsx10_ssr_edge_fade_batch_fast           ps3_rsx_backend.native_rsx_ssr_edge_fade_batch
+//   9   blood_rsx10_clear_rgba8_rect_simd_fast         ps3_rsx_backend.native_rsx_clear_rgba8_rect_simd
+//  10   blood_rsx10_clear_rgba32f_simd_fast            ps3_rsx_backend.native_rsx_clear_rgba32f_simd
+//  11   blood_rsx10_alpha_over_premul_rgba8_fast       ps3_rsx_backend.native_rsx_alpha_over_premul_rgba8
+//  12   blood_rsx10_rgba8_to_ycbcr709_420_fast         ps3_rsx_backend.native_rsx_rgba8_to_ycbcr709_420
+//  13   blood_rsx10_ycbcr709_420_to_rgba8_fast         ps3_rsx_backend.native_rsx_ycbcr709_420_to_rgba8
+//  14   blood_rsx10_quantize_pos_u16_batch_fast        ps3_rsx_backend.native_rsx_quantize_pos_u16_batch
+//  15   blood_rsx10_dequantize_pos_u16_batch_fast      ps3_rsx_backend.native_rsx_dequantize_pos_u16_batch
+// ============================================================================
+
+extern service RsxPost3FastKernels {
+    @c_symbol("blood_rsx10_dof_coc_batch_fast")
+    fn dof_coc_batch_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32, f32, f32) -> i32>
+    @c_symbol("blood_rsx10_dof_bokeh_gather_row_fast")
+    fn dof_bokeh_gather_row_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], u32, u32) -> i32>
+    @c_symbol("blood_rsx10_dof_composite_near_far_batch_fast")
+    fn dof_composite_near_far_batch_fast() -> std.ffi.CFn<fn([f32], [f32], [f32], [f32], mut [f32], u32, f32) -> i32>
+    @c_symbol("blood_rsx10_evsm_warp_depth_batch_fast")
+    fn evsm_warp_depth_batch_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32, f32, f32) -> i32>
+    @c_symbol("blood_rsx10_evsm_blur5_row_f32x4_fast")
+    fn evsm_blur5_row_f32x4_fast() -> std.ffi.CFn<fn([f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_rsx10_evsm_chebyshev_batch_fast")
+    fn evsm_chebyshev_batch_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], u32, f32, f32, f32, f32) -> i32>
+    @c_symbol("blood_rsx10_ssr_reflect_dirs_batch_fast")
+    fn ssr_reflect_dirs_batch_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], u32) -> i32>
+    @c_symbol("blood_rsx10_ssr_march_2d_depth_fast")
+    fn ssr_march_2d_depth_fast() -> std.ffi.CFn<fn([f32], u32, u32, [f32], [f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_rsx10_ssr_edge_fade_batch_fast")
+    fn ssr_edge_fade_batch_fast() -> std.ffi.CFn<fn([f32], [f32], mut [f32], u32, f32) -> i32>
+    @c_symbol("blood_rsx10_clear_rgba8_rect_simd_fast")
+    fn clear_rgba8_rect_simd_fast() -> std.ffi.CFn<fn(mut [u8], u32, u32, u32, u32, u32, u32, u32, u8, u8, u8, u8) -> i32>
+    @c_symbol("blood_rsx10_clear_rgba32f_simd_fast")
+    fn clear_rgba32f_simd_fast() -> std.ffi.CFn<fn(mut [f32], u32, f32, f32, f32, f32) -> i32>
+    @c_symbol("blood_rsx10_alpha_over_premul_rgba8_fast")
+    fn alpha_over_premul_rgba8_fast() -> std.ffi.CFn<fn([u8], mut [u8], u32) -> i32>
+    @c_symbol("blood_rsx10_rgba8_to_ycbcr709_420_fast")
+    fn rgba8_to_ycbcr709_420_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u8], mut [u8], mut [u8]) -> i32>
+    @c_symbol("blood_rsx10_ycbcr709_420_to_rgba8_fast")
+    fn ycbcr709_420_to_rgba8_fast() -> std.ffi.CFn<fn([u8], [u8], [u8], u32, u32, mut [u8]) -> i32>
+    @c_symbol("blood_rsx10_quantize_pos_u16_batch_fast")
+    fn quantize_pos_u16_batch_fast() -> std.ffi.CFn<fn([f32], [f32], mut [u16], u32) -> i32>
+    @c_symbol("blood_rsx10_dequantize_pos_u16_batch_fast")
+    fn dequantize_pos_u16_batch_fast() -> std.ffi.CFn<fn([u16], [f32], mut [f32], u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: DOF / bokeh
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx10_dof_coc_batch_fast", signal_safe: true)
+pub fn rsx10_br_dof_coc_batch(
+    lin_depth: [f32],
+    mut out_coc: [f32],
+    count: u32,
+    focus_dist: f32,
+    focus_range: f32,
+    max_coc_px: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_dof_coc_batch(
+        lin_depth,
+        mut out_coc,
+        count,
+        focus_dist,
+        focus_range,
+        max_coc_px,
+    )
+}
+
+@c_fn("blood_rsx10_dof_bokeh_gather_row_fast", signal_safe: true)
+pub fn rsx10_br_dof_bokeh_gather_row(
+    src_rgba: [f32],
+    coc: [f32],
+    mut dst_rgba: [f32],
+    width: u32,
+    max_radius: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_dof_bokeh_gather_row(
+        src_rgba,
+        coc,
+        mut dst_rgba,
+        width,
+        max_radius,
+    )
+}
+
+@c_fn("blood_rsx10_dof_composite_near_far_batch_fast", signal_safe: true)
+pub fn rsx10_br_dof_composite_near_far_batch(
+    sharp_rgb: [f32],
+    near_rgb: [f32],
+    far_rgb: [f32],
+    coc: [f32],
+    mut out_rgb: [f32],
+    count: u32,
+    max_coc_px: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_dof_composite_near_far_batch(
+        sharp_rgb,
+        near_rgb,
+        far_rgb,
+        coc,
+        mut out_rgb,
+        count,
+        max_coc_px,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: EVSM shadow
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx10_evsm_warp_depth_batch_fast", signal_safe: true)
+pub fn rsx10_br_evsm_warp_depth_batch(
+    depth01: [f32],
+    mut out_evsm4: [f32],
+    count: u32,
+    c_pos: f32,
+    c_neg: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_evsm_warp_depth_batch(
+        depth01,
+        mut out_evsm4,
+        count,
+        c_pos,
+        c_neg,
+    )
+}
+
+@c_fn("blood_rsx10_evsm_blur5_row_f32x4_fast", signal_safe: true)
+pub fn rsx10_br_evsm_blur5_row_f32x4(
+    src_rgba: [f32],
+    mut dst_rgba: [f32],
+    width: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_evsm_blur5_row_f32x4(
+        src_rgba,
+        mut dst_rgba,
+        width,
+    )
+}
+
+@c_fn("blood_rsx10_evsm_chebyshev_batch_fast", signal_safe: true)
+pub fn rsx10_br_evsm_chebyshev_batch(
+    evsm4: [f32],
+    receiver_depth01: [f32],
+    mut out_vis: [f32],
+    count: u32,
+    c_pos: f32,
+    c_neg: f32,
+    min_var: f32,
+    bleed_reduce: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_evsm_chebyshev_batch(
+        evsm4,
+        receiver_depth01,
+        mut out_vis,
+        count,
+        c_pos,
+        c_neg,
+        min_var,
+        bleed_reduce,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: screen-space reflections
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx10_ssr_reflect_dirs_batch_fast", signal_safe: true)
+pub fn rsx10_br_ssr_reflect_dirs_batch(
+    inc_xyz: [f32],
+    norm_xyz: [f32],
+    mut out_refl_xyz: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ssr_reflect_dirs_batch(
+        inc_xyz,
+        norm_xyz,
+        mut out_refl_xyz,
+        count,
+    )
+}
+
+@c_fn("blood_rsx10_ssr_march_2d_depth_fast", signal_safe: true)
+pub fn rsx10_br_ssr_march_2d_depth(
+    depth_buf: [f32],
+    w: u32,
+    h: u32,
+    start_uvz: [f32],
+    end_uvz: [f32],
+    max_steps: u32,
+    thickness: f32,
+    mut out_hit_uvc: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ssr_march_2d_depth(
+        depth_buf,
+        w,
+        h,
+        start_uvz,
+        end_uvz,
+        max_steps,
+        thickness,
+        mut out_hit_uvc,
+    )
+}
+
+@c_fn("blood_rsx10_ssr_edge_fade_batch_fast", signal_safe: true)
+pub fn rsx10_br_ssr_edge_fade_batch(
+    hit_uv: [f32],
+    roughness: [f32],
+    mut out_fade: [f32],
+    count: u32,
+    edge_margin: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ssr_edge_fade_batch(
+        hit_uv,
+        roughness,
+        mut out_fade,
+        count,
+        edge_margin,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: render-target clear / alpha blend
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx10_clear_rgba8_rect_simd_fast", signal_safe: true)
+pub fn rsx10_br_clear_rgba8_rect_simd(
+    mut dst: [u8],
+    surf_w: u32,
+    surf_h: u32,
+    pitch_bytes: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_clear_rgba8_rect_simd(
+        mut dst,
+        surf_w,
+        surf_h,
+        pitch_bytes,
+        rx,
+        ry,
+        rw,
+        rh,
+        r,
+        g,
+        b,
+        a,
+    )
+}
+
+@c_fn("blood_rsx10_clear_rgba32f_simd_fast", signal_safe: true)
+pub fn rsx10_br_clear_rgba32f_simd(
+    mut dst_rgba: [f32],
+    count: u32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_clear_rgba32f_simd(
+        mut dst_rgba,
+        count,
+        r,
+        g,
+        b,
+        a,
+    )
+}
+
+@c_fn("blood_rsx10_alpha_over_premul_rgba8_fast", signal_safe: true)
+pub fn rsx10_br_alpha_over_premul_rgba8(
+    src: [u8],
+    mut dst: [u8],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_alpha_over_premul_rgba8(src, mut dst, count)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: YCbCr BT.709 4:2:0 color-space conversion
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx10_rgba8_to_ycbcr709_420_fast", signal_safe: true)
+pub fn rsx10_br_rgba8_to_ycbcr709_420(
+    src_rgba: [u8],
+    w: u32,
+    h: u32,
+    mut out_y: [u8],
+    mut out_cb: [u8],
+    mut out_cr: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_rgba8_to_ycbcr709_420(
+        src_rgba,
+        w,
+        h,
+        mut out_y,
+        mut out_cb,
+        mut out_cr,
+    )
+}
+
+@c_fn("blood_rsx10_ycbcr709_420_to_rgba8_fast", signal_safe: true)
+pub fn rsx10_br_ycbcr709_420_to_rgba8(
+    y_plane: [u8],
+    cb_plane: [u8],
+    cr_plane: [u8],
+    w: u32,
+    h: u32,
+    mut out_rgba: [u8],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_ycbcr709_420_to_rgba8(
+        y_plane,
+        cb_plane,
+        cr_plane,
+        w,
+        h,
+        mut out_rgba,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: mesh LOD position quantization
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_rsx10_quantize_pos_u16_batch_fast", signal_safe: true)
+pub fn rsx10_br_quantize_pos_u16_batch(
+    pos_xyz: [f32],
+    aabb6: [f32],
+    mut out_q16: [u16],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_quantize_pos_u16_batch(
+        pos_xyz,
+        aabb6,
+        mut out_q16,
+        count,
+    )
+}
+
+@c_fn("blood_rsx10_dequantize_pos_u16_batch_fast", signal_safe: true)
+pub fn rsx10_br_dequantize_pos_u16_batch(
+    q16: [u16],
+    aabb6: [f32],
+    mut out_xyz: [f32],
+    count: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_dequantize_pos_u16_batch(
+        q16,
+        aabb6,
+        mut out_xyz,
+        count,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_rsx_post3_fast_kernel_addr")
+pub fn blood_rsx_post3_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { RsxPost3FastKernels } {
+    match slot {
+        0u32 => RsxPost3FastKernels.dof_coc_batch_fast().raw(),
+        1u32 => RsxPost3FastKernels.dof_bokeh_gather_row_fast().raw(),
+        2u32 => RsxPost3FastKernels.dof_composite_near_far_batch_fast().raw(),
+        3u32 => RsxPost3FastKernels.evsm_warp_depth_batch_fast().raw(),
+        4u32 => RsxPost3FastKernels.evsm_blur5_row_f32x4_fast().raw(),
+        5u32 => RsxPost3FastKernels.evsm_chebyshev_batch_fast().raw(),
+        6u32 => RsxPost3FastKernels.ssr_reflect_dirs_batch_fast().raw(),
+        7u32 => RsxPost3FastKernels.ssr_march_2d_depth_fast().raw(),
+        8u32 => RsxPost3FastKernels.ssr_edge_fade_batch_fast().raw(),
+        9u32 => RsxPost3FastKernels.clear_rgba8_rect_simd_fast().raw(),
+        10u32 => RsxPost3FastKernels.clear_rgba32f_simd_fast().raw(),
+        11u32 => RsxPost3FastKernels.alpha_over_premul_rgba8_fast().raw(),
+        12u32 => RsxPost3FastKernels.rgba8_to_ycbcr709_420_fast().raw(),
+        13u32 => RsxPost3FastKernels.ycbcr709_420_to_rgba8_fast().raw(),
+        14u32 => RsxPost3FastKernels.quantize_pos_u16_batch_fast().raw(),
+        15u32 => RsxPost3FastKernels.dequantize_pos_u16_batch_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_rsx_post3_fast_kernel_count")
+pub fn blood_rsx_post3_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_post3_fast_bridge kernel count and addr table" {
+    assert blood_rsx_post3_fast_kernel_count() == 16u32
+    provide { RsxPost3FastKernels } {
+        let addrs: [u64; 16] = [0u64; 16]
+        let s: u64 = 0u64
+        while s < 16u64 {
+            let a = blood_rsx_post3_fast_kernel_addr(s.to_u32())
+            assert a != 0u64
+            addrs[s] = a
+            s += 1u64
+        }
+        let i: u64 = 0u64
+        while i < 16u64 {
+            let j: u64 = i + 1u64
+            while j < 16u64 {
+                assert addrs[i] != addrs[j]
+                j += 1u64
+            }
+            i += 1u64
+        }
+        assert blood_rsx_post3_fast_kernel_addr(16u32) == 0u64
+        assert blood_rsx_post3_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_post3_fast_bridge smoke dof coc and clear rgba32f" {
+    let lin_depth: [f32; 4] = [1.0f32, 2.0f32, 10.0f32, 0.0f32]
+    let coc: [f32; 4] = [0.0f32; 4]
+    assert rsx10_br_dof_coc_batch(
+        lin_depth,
+        mut coc,
+        4u32,
+        2.0f32,
+        2.0f32,
+        4.0f32,
+    ) == 4i32
+    assert coc[0] == -2.0f32
+    assert coc[1] == 0.0f32
+    assert coc[2] == 4.0f32
+    assert coc[3] == 0.0f32
+
+    let dst: [f32; 8] = [0.0f32; 8]
+    assert rsx10_br_clear_rgba32f_simd(
+        mut dst,
+        2u32,
+        0.25f32,
+        0.5f32,
+        0.75f32,
+        1.0f32,
+    ) == 2i32
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let base = i * 4u64
+        assert dst[base] == 0.25f32
+        assert dst[base + 1u64] == 0.5f32
+        assert dst[base + 2u64] == 0.75f32
+        assert dst[base + 3u64] == 1.0f32
+        i += 1u64
+    }
+}

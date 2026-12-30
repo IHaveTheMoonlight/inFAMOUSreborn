@@ -1,0 +1,540 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, edge-case, bounds and zero-allocation tests for aes128_cbc_fast.blood.
+//
+// Every test name contains "aes128_cbc" so
+//   blood test ps3_hle_net_misc -k aes128_cbc
+// runs the complete suite. Every private helper is prefixed aes_t_ so it
+// cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn aes_t_hex_nibble(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        return c - 48u8
+    }
+    if c >= 65u8 && c <= 70u8 {
+        return c - 55u8
+    }
+    if c >= 97u8 && c <= 102u8 {
+        return c - 87u8
+    }
+    0u8
+}
+
+@overflow(wrap)
+priv fn aes_t_hex_decode(hex: [u8], mut dst: [u8], nbytes: u32) -> i32 {
+    let n = nbytes.to_u64()
+    if hex.len() < n * 2u64 || dst.len() < n {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let hi = aes_t_hex_nibble(hex[i * 2u64])
+        let lo = aes_t_hex_nibble(hex[i * 2u64 + 1u64])
+        dst[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    nbytes.to_i32()
+}
+
+@overflow(wrap)
+priv fn aes_t_bytes_eq(a: [u8], b: [u8], len: u32) -> bool {
+    let n = len.to_u64()
+    if a.len() < n || b.len() < n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn aes_t_all_eq(buf: [u8], value: u8, len: u32) -> bool {
+    let n = len.to_u64()
+    if buf.len() < n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Test-side CBC encrypt built from the public ECB block kernel.
+@overflow(wrap)
+priv fn aes_t_cbc_encrypt(
+    rk44: [u32],
+    iv16: [u8],
+    src: [u8],
+    mut dst: [u8],
+    block_count: u32,
+) -> i32 {
+    let total = block_count.to_u64() * 16u64
+    if rk44.len() < 44u64 || iv16.len() < 16u64 {
+        return -1i32
+    }
+    if total > src.len() || total > dst.len() || total > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+
+    let prev: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        prev[i] = iv16[i]
+        i += 1u64
+    }
+
+    let block: [u8; 16] = [0u8; 16]
+    let enc: [u8; 16] = [0u8; 16]
+    let off: u64 = 0u64
+    let b: u32 = 0u32
+    while b < block_count {
+        let j: u64 = 0u64
+        while j < 16u64 {
+            block[j] = src[off + j] ^ prev[j]
+            j += 1u64
+        }
+        if native_misc_aes128_encrypt_block(rk44, block, mut enc) != 1i32 {
+            return -1i32
+        }
+        j = 0u64
+        while j < 16u64 {
+            dst[off + j] = enc[j]
+            prev[j] = enc[j]
+            j += 1u64
+        }
+        off += 16u64
+        b += 1u32
+    }
+    total.to_i32()
+}
+
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_t_zero_expand(key16: [u8], mut rk44: [u32]) -> i32 {
+    native_misc_aes128_expand_key(key16, mut rk44)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_t_zero_encrypt(rk44: [u32], in16: [u8], mut out16: [u8]) -> i32 {
+    native_misc_aes128_encrypt_block(rk44, in16, mut out16)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_t_zero_decrypt(rk44: [u32], in16: [u8], mut out16: [u8]) -> i32 {
+    native_misc_aes128_decrypt_block(rk44, in16, mut out16)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_t_zero_ctr(
+    rk44: [u32],
+    iv16: [u8],
+    src: [u8],
+    mut dst: [u8],
+    len: u32,
+) -> i32 {
+    native_misc_aes128_ctr_xor(rk44, iv16, src, mut dst, len)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn aes_t_zero_cbc_decrypt(
+    rk44: [u32],
+    iv16: [u8],
+    src: [u8],
+    mut dst: [u8],
+    block_count: u32,
+) -> i32 {
+    native_misc_aes128_cbc_decrypt(rk44, iv16, src, mut dst, block_count)
+}
+
+// ============================================================================
+// 1. FIPS 197 AES-128 key expansion (C.1 round keys)
+// ============================================================================
+
+test "aes128_cbc expand_key matches FIPS 197 C.1 round keys" {
+    let key_hex: [u8] = "000102030405060708090a0b0c0d0e0f"
+    let key: [u8; 16] = [0u8; 16]
+    assert aes_t_hex_decode(key_hex, mut key, 16u32) == 16i32
+
+    let rk: [u32; 44] = [0u32; 44]
+    assert native_misc_aes128_expand_key(key, mut rk) == 1i32
+
+    let want: [u32; 44] = [
+        0x00010203u32, 0x04050607u32, 0x08090a0bu32, 0x0c0d0e0fu32,
+        0xd6aa74fdu32, 0xd2af72fau32, 0xdaa678f1u32, 0xd6ab76feu32,
+        0xb692cf0bu32, 0x643dbdf1u32, 0xbe9bc500u32, 0x6830b3feu32,
+        0xb6ff744eu32, 0xd2c2c9bfu32, 0x6c590cbfu32, 0x0469bf41u32,
+        0x47f7f7bcu32, 0x95353e03u32, 0xf96c32bcu32, 0xfd058dfdu32,
+        0x3caaa3e8u32, 0xa99f9debu32, 0x50f3af57u32, 0xadf622aau32,
+        0x5e390f7du32, 0xf7a69296u32, 0xa7553dc1u32, 0x0aa31f6bu32,
+        0x14f9701au32, 0xe35fe28cu32, 0x440adf4du32, 0x4ea9c026u32,
+        0x47438735u32, 0xa41c65b9u32, 0xe016baf4u32, 0xaebf7ad2u32,
+        0x549932d1u32, 0xf0855768u32, 0x1093ed9cu32, 0xbe2c974eu32,
+        0x13111d7fu32, 0xe3944a17u32, 0xf307a78bu32, 0x4d2b30c5u32,
+    ]
+    let i: u64 = 0u64
+    while i < 44u64 {
+        assert rk[i] == want[i]
+        i += 1u64
+    }
+
+    // Larger destination: only the first 44 words are written.
+    let big: [u32; 48] = [0xDEADBEEFu32; 48]
+    assert native_misc_aes128_expand_key(key, mut big) == 1i32
+    i = 0u64
+    while i < 44u64 {
+        assert big[i] == want[i]
+        i += 1u64
+    }
+    while i < 48u64 {
+        assert big[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 2. FIPS 197 Appendix B & C.1 block encrypt / decrypt vectors
+// ============================================================================
+
+test "aes128_cbc encrypt decrypt FIPS 197 Appendix B and C.1 vectors" {
+    // Appendix B Cipher Example.
+    let key_b_hex: [u8] = "2b7e151628aed2a6abf7158809cf4f3c"
+    let pt_b_hex: [u8] = "3243f6a8885a308d313198a2e0370734"
+    let ct_b_hex: [u8] = "3925841d02dc09fbdc118597196a0b32"
+    let key: [u8; 16] = [0u8; 16]
+    let pt: [u8; 16] = [0u8; 16]
+    let want_ct: [u8; 16] = [0u8; 16]
+    assert aes_t_hex_decode(key_b_hex, mut key, 16u32) == 16i32
+    assert aes_t_hex_decode(pt_b_hex, mut pt, 16u32) == 16i32
+    assert aes_t_hex_decode(ct_b_hex, mut want_ct, 16u32) == 16i32
+
+    let rk: [u32; 44] = [0u32; 44]
+    assert native_misc_aes128_expand_key(key, mut rk) == 1i32
+    let ct: [u8; 16] = [0u8; 16]
+    assert native_misc_aes128_encrypt_block(rk, pt, mut ct) == 1i32
+    assert aes_t_bytes_eq(ct, want_ct, 16u32)
+    let back: [u8; 16] = [0u8; 16]
+    assert native_misc_aes128_decrypt_block(rk, ct, mut back) == 1i32
+    assert aes_t_bytes_eq(back, pt, 16u32)
+
+    // FIPS 197 Appendix C.1 AES-128 example.
+    let key_c_hex: [u8] = "000102030405060708090a0b0c0d0e0f"
+    let pt_c_hex: [u8] = "00112233445566778899aabbccddeeff"
+    let ct_c_hex: [u8] = "69c4e0d86a7b0430d8cdb78070b4c55a"
+    assert aes_t_hex_decode(key_c_hex, mut key, 16u32) == 16i32
+    assert aes_t_hex_decode(pt_c_hex, mut pt, 16u32) == 16i32
+    assert aes_t_hex_decode(ct_c_hex, mut want_ct, 16u32) == 16i32
+
+    assert native_misc_aes128_expand_key(key, mut rk) == 1i32
+    assert native_misc_aes128_encrypt_block(rk, pt, mut ct) == 1i32
+    assert aes_t_bytes_eq(ct, want_ct, 16u32)
+    assert native_misc_aes128_decrypt_block(rk, ct, mut back) == 1i32
+    assert aes_t_bytes_eq(back, pt, 16u32)
+
+    // Larger output buffer: only the first 16 bytes are overwritten.
+    let big_out: [u8; 20] = [0xEEu8; 20]
+    assert native_misc_aes128_encrypt_block(rk, pt, mut big_out) == 1i32
+    assert aes_t_bytes_eq(big_out, want_ct, 16u32)
+    assert big_out[16] == 0xEEu8 && big_out[17] == 0xEEu8
+    assert big_out[18] == 0xEEu8 && big_out[19] == 0xEEu8
+}
+
+// ============================================================================
+// 3. NIST SP 800-38A F.5.1 AES-128-CTR vector and partial-block symmetry
+// ============================================================================
+
+test "aes128_cbc ctr matches NIST SP 800-38A F.5.1 and partial 37-byte symmetry" {
+    let key_hex: [u8] = "2b7e151628aed2a6abf7158809cf4f3c"
+    let iv_hex: [u8] = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+    let pt_hex: [u8] = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    let ct_hex: [u8] = "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee"
+
+    let key: [u8; 16] = [0u8; 16]
+    let iv: [u8; 16] = [0u8; 16]
+    let pt: [u8; 64] = [0u8; 64]
+    let want_ct: [u8; 64] = [0u8; 64]
+    assert aes_t_hex_decode(key_hex, mut key, 16u32) == 16i32
+    assert aes_t_hex_decode(iv_hex, mut iv, 16u32) == 16i32
+    assert aes_t_hex_decode(pt_hex, mut pt, 64u32) == 64i32
+    assert aes_t_hex_decode(ct_hex, mut want_ct, 64u32) == 64i32
+
+    let rk: [u32; 44] = [0u32; 44]
+    assert native_misc_aes128_expand_key(key, mut rk) == 1i32
+
+    // Full four-block F.5.1 CTR vector.
+    let ct: [u8; 64] = [0u8; 64]
+    assert native_misc_aes128_ctr_xor(rk, iv, pt, mut ct, 64u32) == 64i32
+    assert aes_t_bytes_eq(ct, want_ct, 64u32)
+
+    // CTR decryption symmetry with separate buffers.
+    let back: [u8; 64] = [0u8; 64]
+    assert native_misc_aes128_ctr_xor(rk, iv, ct, mut back, 64u32) == 64i32
+    assert aes_t_bytes_eq(back, pt, 64u32)
+
+    // Partial 37-byte request: two full blocks plus 5 keystream bytes.
+    let p37: [u8; 48] = [0xAAu8; 48]
+    let c37: [u8; 48] = [0xEEu8; 48]
+    assert aes_t_hex_decode(pt_hex, mut p37, 37u32) == 37i32
+    assert native_misc_aes128_ctr_xor(rk, iv, p37, mut c37, 37u32) == 37i32
+    assert aes_t_bytes_eq(c37, want_ct, 37u32)
+    assert aes_t_all_eq(c37[37u64..48u64], 0xEEu8, 11u32)
+
+    let pback: [u8; 48] = [0u8; 48]
+    assert native_misc_aes128_ctr_xor(rk, iv, c37, mut pback, 37u32) == 37i32
+    assert aes_t_bytes_eq(pback, p37, 37u32)
+
+    // 128-bit big-endian counter carry across the low 32 bits.
+    let carry_iv_hex: [u8] = "000000000000000000000000fffffffe"
+    let carry_ct_hex: [u8] = "19349c288a689b7097ef8ead5f31d79f9decc4298cdb4779c055b775cfb1eb635759b7d88cf209fea276cf653f4a4341"
+    let carry_iv: [u8; 16] = [0u8; 16]
+    let carry_want: [u8; 48] = [0u8; 48]
+    let carry_pt: [u8; 48] = [0u8; 48]
+    let carry_out: [u8; 48] = [0u8; 48]
+    assert aes_t_hex_decode(carry_iv_hex, mut carry_iv, 16u32) == 16i32
+    assert aes_t_hex_decode(carry_ct_hex, mut carry_want, 48u32) == 48i32
+    assert aes_t_hex_decode(pt_hex, mut carry_pt, 48u32) == 48i32
+    assert native_misc_aes128_ctr_xor(
+        rk,
+        carry_iv,
+        carry_pt,
+        mut carry_out,
+        48u32,
+    ) == 48i32
+    assert aes_t_bytes_eq(carry_out, carry_want, 48u32)
+
+    // Counter wrap from all-ones to all-zeros on the second block.
+    let wrap_iv_hex: [u8] = "ffffffffffffffffffffffffffffffff"
+    let wrap_ct_hex: [u8] = "e13338e36cb71962e00d020b4cedbd86d3dae15b04bb352fa0f59febfcb4da3e67da610697ed5aae4b0fa7a0dd783d29"
+    let wrap_iv: [u8; 16] = [0u8; 16]
+    let wrap_want: [u8; 48] = [0u8; 48]
+    let wrap_out: [u8; 48] = [0u8; 48]
+    assert aes_t_hex_decode(wrap_iv_hex, mut wrap_iv, 16u32) == 16i32
+    assert aes_t_hex_decode(wrap_ct_hex, mut wrap_want, 48u32) == 48i32
+    assert native_misc_aes128_ctr_xor(
+        rk,
+        wrap_iv,
+        carry_pt,
+        mut wrap_out,
+        48u32,
+    ) == 48i32
+    assert aes_t_bytes_eq(wrap_out, wrap_want, 48u32)
+}
+
+// ============================================================================
+// 4. AES-128-CBC multi-block encrypt-then-decrypt and in-place decryption
+// ============================================================================
+
+test "aes128_cbc cbc multi-block round-trip and in-place decryption" {
+    // NIST SP 800-38A F.2.1 AES-128-CBC-AES128 vector.
+    let key_hex: [u8] = "2b7e151628aed2a6abf7158809cf4f3c"
+    let iv_hex: [u8] = "000102030405060708090a0b0c0d0e0f"
+    let pt_hex: [u8] = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    let ct_hex: [u8] = "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7"
+
+    let key: [u8; 16] = [0u8; 16]
+    let iv: [u8; 16] = [0u8; 16]
+    let pt: [u8; 64] = [0u8; 64]
+    let want_ct: [u8; 64] = [0u8; 64]
+    assert aes_t_hex_decode(key_hex, mut key, 16u32) == 16i32
+    assert aes_t_hex_decode(iv_hex, mut iv, 16u32) == 16i32
+    assert aes_t_hex_decode(pt_hex, mut pt, 64u32) == 64i32
+    assert aes_t_hex_decode(ct_hex, mut want_ct, 64u32) == 64i32
+
+    let rk: [u32; 44] = [0u32; 44]
+    assert native_misc_aes128_expand_key(key, mut rk) == 1i32
+
+    // Encrypt four blocks in CBC mode and compare against the NIST vector.
+    let ct: [u8; 64] = [0u8; 64]
+    assert aes_t_cbc_encrypt(rk, iv, pt, mut ct, 4u32) == 64i32
+    assert aes_t_bytes_eq(ct, want_ct, 64u32)
+
+    // Separate-buffer CBC decrypt round-trip.
+    let back: [u8; 64] = [0u8; 64]
+    assert native_misc_aes128_cbc_decrypt(rk, iv, ct, mut back, 4u32) == 64i32
+    assert aes_t_bytes_eq(back, pt, 64u32)
+
+    // In-place CBC decrypt: one buffer holds ciphertext, then is overwritten
+    // block-by-block with plaintext. Blood forbids passing aliasing slices to
+    // the public kernel directly, so drive the shared single-buffer core.
+    let inplace: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        inplace[i] = ct[i]
+        i += 1u64
+    }
+    assert aes_cbc_decrypt_inplace_core(rk, iv, mut inplace, 4u32) == 64i32
+    assert aes_t_bytes_eq(inplace, pt, 64u32)
+
+    // Extra destination capacity: only block_count * 16 bytes are written.
+    let big: [u8; 80] = [0xEEu8; 80]
+    assert native_misc_aes128_cbc_decrypt(rk, iv, ct, mut big, 4u32) == 64i32
+    assert aes_t_bytes_eq(big, pt, 64u32)
+    assert aes_t_all_eq(big[64u64..80u64], 0xEEu8, 16u32)
+}
+
+// ============================================================================
+// 5. OOB rejection without modifying outputs
+// ============================================================================
+
+test "aes128_cbc rejects OOB inputs without modifying outputs" {
+    let key_hex: [u8] = "000102030405060708090a0b0c0d0e0f"
+    let pt_hex: [u8] = "00112233445566778899aabbccddeeff"
+    let key: [u8; 16] = [0u8; 16]
+    let block: [u8; 16] = [0u8; 16]
+    assert aes_t_hex_decode(key_hex, mut key, 16u32) == 16i32
+    assert aes_t_hex_decode(pt_hex, mut block, 16u32) == 16i32
+
+    let rk: [u32; 44] = [0u32; 44]
+    assert native_misc_aes128_expand_key(key, mut rk) == 1i32
+
+    // expand_key: short key and short rk leave rk untouched.
+    let guard_rk: [u32; 44] = [0xDEADBEEFu32; 44]
+    let short_key: [u8; 15] = [0u8; 15]
+    assert native_misc_aes128_expand_key(short_key, mut guard_rk) == -1i32
+    let i: u64 = 0u64
+    while i < 44u64 {
+        assert guard_rk[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    let empty_key: [u8; 0] = []
+    assert native_misc_aes128_expand_key(empty_key, mut guard_rk) == -1i32
+    i = 0u64
+    while i < 44u64 {
+        assert guard_rk[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+    let short_rk: [u32; 43] = [0xDEADBEEFu32; 43]
+    assert native_misc_aes128_expand_key(key, mut short_rk) == -1i32
+    i = 0u64
+    while i < 43u64 {
+        assert short_rk[i] == 0xDEADBEEFu32
+        i += 1u64
+    }
+
+    // encrypt_block: short rk, short input, short output.
+    let guard_out: [u8; 20] = [0xEEu8; 20]
+    assert native_misc_aes128_encrypt_block(short_rk, block, mut guard_out) == -1i32
+    assert aes_t_all_eq(guard_out, 0xEEu8, 20u32)
+    let short_in: [u8; 15] = [0u8; 15]
+    assert native_misc_aes128_encrypt_block(rk, short_in, mut guard_out) == -1i32
+    assert aes_t_all_eq(guard_out, 0xEEu8, 20u32)
+    let empty_in: [u8; 0] = []
+    assert native_misc_aes128_encrypt_block(rk, empty_in, mut guard_out) == -1i32
+    assert aes_t_all_eq(guard_out, 0xEEu8, 20u32)
+    let short_out: [u8; 15] = [0xEEu8; 15]
+    assert native_misc_aes128_encrypt_block(rk, block, mut short_out) == -1i32
+    assert aes_t_all_eq(short_out, 0xEEu8, 15u32)
+
+    // decrypt_block: short rk, short input, short output.
+    assert native_misc_aes128_decrypt_block(short_rk, block, mut guard_out) == -1i32
+    assert aes_t_all_eq(guard_out, 0xEEu8, 20u32)
+    assert native_misc_aes128_decrypt_block(rk, short_in, mut guard_out) == -1i32
+    assert aes_t_all_eq(guard_out, 0xEEu8, 20u32)
+    assert native_misc_aes128_decrypt_block(rk, block, mut short_out) == -1i32
+    assert aes_t_all_eq(short_out, 0xEEu8, 15u32)
+
+    // ctr_xor: short rk, short iv, len past src, len past dst.
+    let iv: [u8; 16] = [0u8; 16]
+    let short_iv: [u8; 15] = [0u8; 15]
+    let src: [u8; 32] = [0x5Au8; 32]
+    let dst: [u8; 32] = [0xEEu8; 32]
+    let small_dst: [u8; 16] = [0xEEu8; 16]
+    let small_src: [u8; 16] = [0x5Au8; 16]
+
+    assert native_misc_aes128_ctr_xor(short_rk, iv, src, mut dst, 32u32) == -1i32
+    assert aes_t_all_eq(dst, 0xEEu8, 32u32)
+    assert native_misc_aes128_ctr_xor(rk, short_iv, src, mut dst, 32u32) == -1i32
+    assert aes_t_all_eq(dst, 0xEEu8, 32u32)
+    assert native_misc_aes128_ctr_xor(rk, iv, small_src, mut dst, 17u32) == -1i32
+    assert aes_t_all_eq(dst, 0xEEu8, 32u32)
+    assert native_misc_aes128_ctr_xor(rk, iv, src, mut small_dst, 17u32) == -1i32
+    assert aes_t_all_eq(small_dst, 0xEEu8, 16u32)
+    assert native_misc_aes128_ctr_xor(rk, iv, small_src, mut dst, 0xFFFFFFFFu32) == -1i32
+    assert aes_t_all_eq(dst, 0xEEu8, 32u32)
+
+    // Zero-length CTR request succeeds without writing output.
+    assert native_misc_aes128_ctr_xor(rk, iv, small_src, mut dst, 0u32) == 0i32
+    assert aes_t_all_eq(dst, 0xEEu8, 32u32)
+
+    // cbc_decrypt: short rk, short iv, short src, short dst.
+    let cbc_dst: [u8; 32] = [0xEEu8; 32]
+    assert native_misc_aes128_cbc_decrypt(short_rk, iv, src, mut cbc_dst, 2u32) == -1i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+    assert native_misc_aes128_cbc_decrypt(rk, short_iv, src, mut cbc_dst, 2u32) == -1i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+    let small_src32: [u8; 31] = [0x5Au8; 31]
+    assert native_misc_aes128_cbc_decrypt(rk, iv, small_src32, mut cbc_dst, 2u32) == -1i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+    let small_dst32: [u8; 31] = [0xEEu8; 31]
+    assert native_misc_aes128_cbc_decrypt(rk, iv, src, mut small_dst32, 2u32) == -1i32
+    assert aes_t_all_eq(small_dst32, 0xEEu8, 31u32)
+    assert native_misc_aes128_cbc_decrypt(rk, iv, src, mut cbc_dst, 3u32) == -1i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+    assert native_misc_aes128_cbc_decrypt(rk, iv, src, mut cbc_dst, 0xFFFFFFFFu32) == -1i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+
+    // Zero-block CBC decrypt still validates rk/iv and writes nothing.
+    assert native_misc_aes128_cbc_decrypt(rk, iv, src, mut cbc_dst, 0u32) == 0i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+    assert native_misc_aes128_cbc_decrypt(short_rk, iv, src, mut cbc_dst, 0u32) == -1i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+    assert native_misc_aes128_cbc_decrypt(rk, short_iv, src, mut cbc_dst, 0u32) == -1i32
+    assert aes_t_all_eq(cbc_dst, 0xEEu8, 32u32)
+}
+
+// ============================================================================
+// 6. Zero heap allocation budget across all five kernels
+// ============================================================================
+
+test "aes128_cbc kernels run under budget max_heap_allocs 0" {
+    let key_hex: [u8] = "000102030405060708090a0b0c0d0e0f"
+    let pt_hex: [u8] = "00112233445566778899aabbccddeeff"
+    let ct_hex: [u8] = "69c4e0d86a7b0430d8cdb78070b4c55a"
+    let key: [u8; 16] = [0u8; 16]
+    let pt: [u8; 16] = [0u8; 16]
+    let want_ct: [u8; 16] = [0u8; 16]
+    assert aes_t_hex_decode(key_hex, mut key, 16u32) == 16i32
+    assert aes_t_hex_decode(pt_hex, mut pt, 16u32) == 16i32
+    assert aes_t_hex_decode(ct_hex, mut want_ct, 16u32) == 16i32
+
+    let rk: [u32; 44] = [0u32; 44]
+    assert aes_t_zero_expand(key, mut rk) == 1i32
+
+    let ct: [u8; 16] = [0u8; 16]
+    assert aes_t_zero_encrypt(rk, pt, mut ct) == 1i32
+    assert aes_t_bytes_eq(ct, want_ct, 16u32)
+
+    let back: [u8; 16] = [0u8; 16]
+    assert aes_t_zero_decrypt(rk, ct, mut back) == 1i32
+    assert aes_t_bytes_eq(back, pt, 16u32)
+
+    // CTR symmetry under the zero-allocation budget, including a partial block.
+    let zero_iv: [u8; 16] = [0u8; 16]
+    let ctr_src: [u8; 37] = [0x5Au8; 37]
+    let ctr_ct: [u8; 37] = [0u8; 37]
+    let ctr_pt: [u8; 37] = [0u8; 37]
+    assert aes_t_zero_ctr(rk, zero_iv, ctr_src, mut ctr_ct, 37u32) == 37i32
+    assert aes_t_zero_ctr(rk, zero_iv, ctr_ct, mut ctr_pt, 37u32) == 37i32
+    assert aes_t_bytes_eq(ctr_pt, ctr_src, 37u32)
+
+    // CBC decrypt with a zero IV over one block equals ECB decrypt of C.1.
+    let cbc_out: [u8; 16] = [0u8; 16]
+    assert aes_t_zero_cbc_decrypt(rk, zero_iv, ct, mut cbc_out, 1u32) == 16i32
+    assert aes_t_bytes_eq(cbc_out, pt, 16u32)
+}

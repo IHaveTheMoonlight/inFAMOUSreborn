@@ -156,7 +156,7 @@ pub fn vp_sca_name(op: u32) -> str {
     }
 }
 
-@inline
+@inline(always)
 pub fn vp_is_flow(sca_op: u32) -> bool {
     sca_op < 32u32 && ((0x61F00u32 >> sca_op) & 1u32) != 0u32
 }
@@ -180,7 +180,7 @@ pub struct VpSrc {
     pub abs: bool = false
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct VpInstr {
     pub slot: u32 = 0u32
     pub d0: u32 = 0u32
@@ -251,24 +251,48 @@ pub struct VpScanMeta {
     pub used_bytes: u32 = 0u32
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn vp_fnv1a_32_feed16(h: u32, b: [u8], at: u64) -> u32 {
-    let acc = h
-    for i in 0u64..16u64 {
-        acc = (acc ^ b[at + i].to_u32()) * FNV1A_32_PRIME
-    }
-    acc
+priv fn vp_fnv1a_32_feed_blk16(h: u32, blk: [u8]) -> u32 {
+    let a = h
+    a = (a ^ blk[0].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[1].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[2].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[3].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[4].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[5].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[6].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[7].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[8].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[9].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[10].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[11].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[12].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[13].to_u32()) * FNV1A_32_PRIME
+    a = (a ^ blk[14].to_u32()) * FNV1A_32_PRIME
+    (a ^ blk[15].to_u32()) * FNV1A_32_PRIME
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn vp_fnv1a_64_feed16(h: u64, b: [u8], at: u64) -> u64 {
-    let acc = h
-    for i in 0u64..16u64 {
-        acc = (acc ^ b[at + i].to_u64()) * FNV1A_64_PRIME
-    }
-    acc
+priv fn vp_fnv1a_64_feed_blk16(h: u64, blk: [u8]) -> u64 {
+    let a = h
+    a = (a ^ blk[0].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[1].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[2].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[3].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[4].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[5].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[6].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[7].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[8].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[9].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[10].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[11].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[12].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[13].to_u64()) * FNV1A_64_PRIME
+    a = (a ^ blk[14].to_u64()) * FNV1A_64_PRIME
+    (a ^ blk[15].to_u64()) * FNV1A_64_PRIME
 }
 
 @inline
@@ -366,10 +390,23 @@ pub fn vp_sca_source_use(op: u32) -> (u32, bool) {
     }
 }
 
+// Packed source-use LUT matching vp_vec_source_use:
+// bits 0..2 = src0/src1/src2 used, bit 3 = unsupported opcode (analysis inexact).
+pub const VP_VEC_USE_LUT: [u8; 32] = [
+    0u8, 1u8, 3u8, 5u8, 7u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 1u8, 1u8, 1u8,
+    3u8, 0u8, 3u8, 3u8, 3u8, 0u8, 1u8, 8u8,
+    8u8, 1u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+]
+// Scalar source-use bit masks matching vp_sca_source_use.
+pub const VP_SCA_USE_OK_MASK: u32 = 0x0001E0FFu32
+pub const VP_SCA_USE_SRC2_MASK: u32 = 0x0001E0FEu32
+
 pub fn vp_program_size_instrs(ucode: [u8]) -> u32 {
+    let len = ucode.len()
     let off: u64 = 0u64
     let count: u32 = 0u32
-    while off + 16u64 <= ucode.len() {
+    while off + 16u64 <= len {
         let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
         count += 1u32
         off += 16u64
@@ -382,12 +419,14 @@ pub fn vp_program_size_instrs(ucode: [u8]) -> u32 {
 
 @overflow(wrap)
 pub fn vp_code_hash(ucode: [u8]) -> u64 {
+    let len = ucode.len()
     let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32) // "VPS1"
     let off: u64 = 0u64
     let count: u32 = 0u32
-    while off + 16u64 <= ucode.len() {
-        h = vp_fnv1a_64_feed16(h, ucode, off)
-        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        h = vp_fnv1a_64_feed_blk16(h, blk)
+        let d3 = std.bytes.load_u32_le(blk, 12u64)
         count += 1u32
         off += 16u64
         if (d3 & 1u32) != 0u32 {
@@ -399,11 +438,13 @@ pub fn vp_code_hash(ucode: [u8]) -> u64 {
 
 @overflow(wrap)
 pub fn vp_code_hash_u32(ucode: [u8]) -> u32 {
+    let len = ucode.len()
     let h: u32 = FNV1A_32_OFFSET
     let off: u64 = 0u64
-    while off + 16u64 <= ucode.len() {
-        h = vp_fnv1a_32_feed16(h, ucode, off)
-        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        h = vp_fnv1a_32_feed_blk16(h, blk)
+        let d3 = std.bytes.load_u32_le(blk, 12u64)
         off += 16u64
         if (d3 & 1u32) != 0u32 {
             break
@@ -425,14 +466,14 @@ pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
     let len = ucode.len()
 
     while off + 16u64 <= len {
-        let d0 = std.bytes.load_u32_le(ucode, off)
-        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
-        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
-        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
-        h = fnv1a_32_feed_u32(h, d0)
-        h = fnv1a_32_feed_u32(h, d1)
-        h = fnv1a_32_feed_u32(h, d2)
-        h = fnv1a_32_feed_u32(h, d3)
+        let blk = ucode[off..off + 16u64]
+        let d01 = std.bytes.load_u64_le(blk, 0u64)
+        let d23 = std.bytes.load_u64_le(blk, 8u64)
+        let d0 = d01.to_u32()
+        let d1 = (d01 >> 32u64).to_u32()
+        let d2 = d23.to_u32()
+        let d3 = (d23 >> 32u64).to_u32()
+        h = vp_fnv1a_32_feed_blk16(h, blk)
 
         let vec_op = (d1 >> 22u32) & 0x1Fu32
         let sca_op = (d1 >> 27u32) & 0x1Fu32
@@ -444,17 +485,20 @@ pub fn vp_scan_meta_fast(ucode: [u8]) -> VpScanMeta {
 
         let use_mask: u32 = 0u32
         if vec_writes && vec_op != VP_VEC_NOP {
-            let (u, ok) = vp_vec_source_use(vec_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let entry = VP_VEC_USE_LUT[vec_op.to_u64()].to_u32()
+            use_mask |= entry & 7u32
+            if (entry & 8u32) != 0u32 { input_exact = false }
             if vec_op != VP_VEC_ARL && vec_result && dst_out != VP_NO_OUT_DST {
                 output_mask |= 1u32 << (dst_out & 15u32)
             }
         }
         if sca_writes && sca_op != VP_SCA_NOP {
-            let (u, ok) = vp_sca_source_use(sca_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let sb = 1u32 << sca_op
+            if (VP_SCA_USE_OK_MASK & sb) == 0u32 {
+                input_exact = false
+            } else if (VP_SCA_USE_SRC2_MASK & sb) != 0u32 {
+                use_mask |= 4u32
+            }
             if !vp_is_flow(sca_op) && !vec_result && dst_out != VP_NO_OUT_DST {
                 output_mask |= 1u32 << (dst_out & 15u32)
             }
@@ -500,39 +544,37 @@ pub fn vp_analyze_inputs(ucode: [u8]) -> Result<VpInputAnalysis, str> {
     let exact = true
     let off: u64 = 0u64
     let count: u32 = 0u32
+    let len = ucode.len()
     let ended = false
-    while off + 16u64 <= ucode.len() {
-        let d0 = std.bytes.load_u32_le(ucode, off)
-        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
-        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
-        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
-        let ins = vp_decode_instr(d0, d1, d2, d3, count, 0u32)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let d1 = std.bytes.load_u32_le(blk, 4u64)
+        let d23 = std.bytes.load_u64_le(blk, 8u64)
+        let d2 = d23.to_u32()
+        let d3 = (d23 >> 32u64).to_u32()
         off += 16u64
         count += 1u32
 
-        let vec_writes = mask_any(ins.vec_mask_x, ins.vec_mask_y, ins.vec_mask_z, ins.vec_mask_w)
-        let sca_writes = mask_any(ins.sca_mask_x, ins.sca_mask_y, ins.sca_mask_z, ins.sca_mask_w)
         let use_mask: u32 = 0u32
-        if vec_writes && ins.vec_op != VP_VEC_NOP {
-            let (u, ok) = vp_vec_source_use(ins.vec_op)
-            use_mask |= u
-            if !ok { exact = false }
+        if (d3 & 0x0001E000u32) != 0u32 {
+            let entry = VP_VEC_USE_LUT[((d1 >> 22u32) & 0x1Fu32).to_u64()].to_u32()
+            use_mask = entry & 7u32
+            if (entry & 8u32) != 0u32 { exact = false }
         }
-        if sca_writes && ins.sca_op != VP_SCA_NOP {
-            let (u, ok) = vp_sca_source_use(ins.sca_op)
-            use_mask |= u
-            if !ok { exact = false }
+        if (d3 & 0x001E0000u32) != 0u32 {
+            let sb = 1u32 << (d1 >> 27u32)
+            if (VP_SCA_USE_OK_MASK & sb) == 0u32 {
+                exact = false
+            } else if (VP_SCA_USE_SRC2_MASK & sb) != 0u32 {
+                use_mask |= 4u32
+            }
         }
-        if (use_mask & 1u32) != 0u32 && ins.src0.reg_type == VP_SRC_INPUT {
-            input_mask |= 1u32 << ins.input_src
+        if (((use_mask & 1u32) != 0u32) && (((d2 >> 23u32) & 3u32) == VP_SRC_INPUT)) ||
+           (((use_mask & 2u32) != 0u32) && (((d2 >> 6u32) & 3u32) == VP_SRC_INPUT)) ||
+           (((use_mask & 4u32) != 0u32) && (((d3 >> 21u32) & 3u32) == VP_SRC_INPUT)) {
+            input_mask |= 1u32 << ((d1 >> 8u32) & 0xFu32)
         }
-        if (use_mask & 2u32) != 0u32 && ins.src1.reg_type == VP_SRC_INPUT {
-            input_mask |= 1u32 << ins.input_src
-        }
-        if (use_mask & 4u32) != 0u32 && ins.src2.reg_type == VP_SRC_INPUT {
-            input_mask |= 1u32 << ins.input_src
-        }
-        if ins.is_end {
+        if (d3 & 1u32) != 0u32 {
             ended = true
             break
         }
@@ -558,18 +600,19 @@ pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str
     let vtex_used_mask: u32 = 0u32
     let off: u64 = 0u64
     let count: u32 = 0u32
+    let len = ucode.len()
     let ended = false
     let h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535056u32)
 
-    while off + 16u64 <= ucode.len() {
-        let d0 = std.bytes.load_u32_le(ucode, off)
-        let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
-        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
-        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
-        h = fnv1a_64_feed_u32(h, d0)
-        h = fnv1a_64_feed_u32(h, d1)
-        h = fnv1a_64_feed_u32(h, d2)
-        h = fnv1a_64_feed_u32(h, d3)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let d01 = std.bytes.load_u64_le(blk, 0u64)
+        let d23 = std.bytes.load_u64_le(blk, 8u64)
+        let d0 = d01.to_u32()
+        let d1 = (d01 >> 32u64).to_u32()
+        let d2 = d23.to_u32()
+        let d3 = (d23 >> 32u64).to_u32()
+        h = vp_fnv1a_64_feed_blk16(h, blk)
         let ins = vp_decode_instr(d0, d1, d2, d3, count, branch_base)
         if ins.is_flow { has_flow = true }
 
@@ -577,17 +620,20 @@ pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str
         let sca_writes = ((d3 >> 17u32) & 0xFu32) != 0u32
         let use_mask: u32 = 0u32
         if vec_writes && ins.vec_op != VP_VEC_NOP {
-            let (u, ok) = vp_vec_source_use(ins.vec_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let entry = VP_VEC_USE_LUT[ins.vec_op.to_u64()].to_u32()
+            use_mask |= entry & 7u32
+            if (entry & 8u32) != 0u32 { input_exact = false }
             if ins.vec_op == VP_VEC_TXL {
                 vtex_used_mask |= 1u32 << ins.tex_unit
             }
         }
         if sca_writes && ins.sca_op != VP_SCA_NOP {
-            let (u, ok) = vp_sca_source_use(ins.sca_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let sb = 1u32 << ins.sca_op
+            if (VP_SCA_USE_OK_MASK & sb) == 0u32 {
+                input_exact = false
+            } else if (VP_SCA_USE_SRC2_MASK & sb) != 0u32 {
+                use_mask |= 4u32
+            }
         }
         if (use_mask & 1u32) != 0u32 {
             if ins.src0.reg_type == VP_SRC_INPUT { input_mask |= 1u32 << ins.input_src }
@@ -611,7 +657,7 @@ pub fn vp_decode_program(ucode: [u8], branch_base: u32) -> Result<VpProgram, str
         instrs.push(ins)
         off += 16u64
         count += 1u32
-        if ins.is_end {
+        if (d3 & 1u32) != 0u32 {
             ended = true
             break
         }

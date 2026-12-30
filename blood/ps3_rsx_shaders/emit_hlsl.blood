@@ -2040,14 +2040,15 @@ priv fn hlsl_vp_emit_slow_into(
 }
 
 @overflow(wrap)
-priv fn raw_vp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> u64 {
+priv fn raw_vp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> (u64, u32) {
     let len = ucode.len()
     let cap = dst.len()
-    if cap < 240u64 { return 0u64 }
+    if cap < 240u64 { return (0u64, 0u32) }
     let max_wp = cap - 240u64
     let max_off = if len < 8192u64 { len } else { 8192u64 }
     let wp = wp_in
     let off: u64 = 0u64
+    let count: u32 = 0u32
     while off + 16u64 <= max_off {
         let d01 = std.bytes.load_u64_le(ucode, off)
         let d23 = std.bytes.load_u64_le(ucode, off + 8u64)
@@ -2057,10 +2058,10 @@ priv fn raw_vp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> u64 {
         let d3 = (d23 >> 32u64).to_u32()
         let sca_op = d1 >> 27u32
         if ((0x61F00u32 >> sca_op) & 1u32) != 0u32 {
-            return 0u64
+            return (0u64, 0u32)
         }
         if (d3 & 0x001E0000u32) != 0u32 && sca_op != 0u32 {
-            return 0u64
+            return (0u64, 0u32)
         }
         let vec_op = (d1 >> 22u32) & 0x1Fu32
         let vm_raw = (d3 >> 13u32) & 0xFu32
@@ -2069,25 +2070,26 @@ priv fn raw_vp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> u64 {
                (d3 & 2u32) != 0u32 ||
                (d0 & 0x20004000u32) == 0x20004000u32 ||
                ((0xBEu32 >> vec_op) & 1u32) == 0u32 {
-                return 0u64
+                return (0u64, 0u32)
             }
             if wp > max_wp {
-                return 0u64
+                return (0u64, 0u32)
             }
             let nw = raw_vp_emit_fast_instr(
                 mut dst[wp..wp + 240u64], d0, d1, d2, d3, vec_op, vm_raw,
             )
             if nw == 0u64 {
-                return 0u64
+                return (0u64, 0u32)
             }
             wp += nw
         }
         off += 16u64
+        count += 1u32
         if (d3 & 1u32) != 0u32 {
-            return wp
+            return (wp, count)
         }
     }
-    0u64
+    (0u64, 0u32)
 }
 
 @overflow(wrap)
@@ -2112,7 +2114,7 @@ priv fn hlsl_vp_emit_raw_noflow_into(
         }
         let dst = out.slice_mut(0u64, cap)
         let _ = std.slice.copy_bytes(mut dst, hdr)
-        let wp = raw_vp_emit_fast_loop(ucode, mut dst, hdr.len())
+        let (wp, _count) = raw_vp_emit_fast_loop(ucode, mut dst, hdr.len())
         if wp != 0u64 {
             if wp + ftr.len() > cap {
                 cap = wp + ftr.len()
@@ -2138,8 +2140,9 @@ priv fn hlsl_vp_prescan_inputs(ucode: [u8]) -> Result<(u32, bool, u32, bool), st
     let len = ucode.len()
     while off + 16u64 <= len {
         let d1 = std.bytes.load_u32_le(ucode, off + 4u64)
-        let d2 = std.bytes.load_u32_le(ucode, off + 8u64)
-        let d3 = std.bytes.load_u32_le(ucode, off + 12u64)
+        let d23 = std.bytes.load_u64_le(ucode, off + 8u64)
+        let d2 = d23.to_u32()
+        let d3 = (d23 >> 32u64).to_u32()
         let vec_op = (d1 >> 22u32) & 0x1Fu32
         let sca_op = (d1 >> 27u32) & 0x1Fu32
         if vp_is_flow(sca_op) { has_flow = true }
@@ -2148,14 +2151,17 @@ priv fn hlsl_vp_prescan_inputs(ucode: [u8]) -> Result<(u32, bool, u32, bool), st
         let sca_writes = ((d3 >> 17u32) & 0xFu32) != 0u32
         let use_mask: u32 = 0u32
         if vec_writes && vec_op != VP_VEC_NOP {
-            let (u, ok) = vp_vec_source_use(vec_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let entry = VP_VEC_USE_LUT[vec_op.to_u64()].to_u32()
+            use_mask |= entry & 7u32
+            if (entry & 8u32) != 0u32 { input_exact = false }
         }
         if sca_writes && sca_op != VP_SCA_NOP {
-            let (u, ok) = vp_sca_source_use(sca_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let sb = 1u32 << sca_op
+            if (VP_SCA_USE_OK_MASK & sb) == 0u32 {
+                input_exact = false
+            } else if (VP_SCA_USE_SRC2_MASK & sb) != 0u32 {
+                use_mask |= 4u32
+            }
         }
         let s0_t = (d2 >> 23u32) & 3u32
         let s1_t = (d2 >> 6u32) & 3u32
@@ -2217,13 +2223,13 @@ pub fn vp_decompile_hlsl_into_slice(
             return .Err(-2i32)
         }
         let _ = std.slice.copy_bytes(mut out, hdr)
-        let wp = raw_vp_emit_fast_loop(ucode, mut out, hdr.len())
+        let (wp, count) = raw_vp_emit_fast_loop(ucode, mut out, hdr.len())
         if wp != 0u64 {
             if wp + ftr.len() > cap {
                 return .Err(-2i32)
             }
             let _ = std.slice.copy_bytes(mut out[wp..cap], ftr)
-            return .Ok((wp + ftr.len(), vp_program_size_instrs(ucode)))
+            return .Ok((wp + ftr.len(), count))
         }
     }
     let tmp_out = std.bytes.Bytes.with_capacity(0u64)
@@ -2499,7 +2505,7 @@ priv fn hlsl_fp_emit_src(
     }
 }
 
-@inline
+@inline(always)
 priv fn hlsl_fp_push_tex_name(mut b: std.bytes.Bytes, tu: u32, tex_cube_mask: u32) {
     if tex_cube_mask != 0u32 {
         b.push_str("rsx_tex")
@@ -3296,7 +3302,10 @@ priv fn raw_fp_src(
 priv fn raw_fp_emit_fast_instr(
     mut tmp: [u8],
     p0: u64,
-    blk: [u8],
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
     op: u32,
     k_slot: u32,
     v_open: simd<u8, 32>,
@@ -3304,22 +3313,18 @@ priv fn raw_fp_emit_fast_instr(
     v_lrp: simd<u8, 32>,
     v_sat: simd<u8, 32>,
 ) -> u64 {
-    let b0 = std.bytes.load_u32_be(blk, 0u64)
-    let w0 = (b0 << 16u32) | (b0 >> 16u32)
     let input_src = (w0 & FP_INPUT_SRC_MASK) >> FP_INPUT_SRC_SHIFT
     let p: u64 = p0
     let arg0_w: u32 = 0u32
     let arg0_abs: bool = false
     if op == 0x1Fu32 {
-        let b3 = std.bytes.load_u32_be(blk, 12u64)
-        arg0_w = (b3 << 16u32) | (b3 >> 16u32)
+        arg0_w = w3
         std.simd.u8x32.store_slice(v_lrp, mut tmp, p0)
         tmp[p0 + 32u64] = '('
         p = p0 + 33u64
     } else {
-        let b1 = std.bytes.load_u32_be(blk, 4u64)
-        arg0_w = (b1 << 16u32) | (b1 >> 16u32)
-        arg0_abs = (arg0_w & FP_SRC0_ABS) != 0u32
+        arg0_w = w1
+        arg0_abs = (w1 & FP_SRC0_ABS) != 0u32
         if op == 0x05u32 || op == 0x06u32 {
             std.simd.u8x32.store_slice(v_dp3, mut tmp, p0)
             p = p0 + 32u64
@@ -3344,8 +3349,6 @@ priv fn raw_fp_emit_fast_instr(
     let op_u = op.to_u64()
     p = raw_fp_src(mut tmp, p, arg0_w, arg0_abs, input_src, k_slot)
     if op != 0x01u32 && op != 0x17u32 {
-        let b2 = std.bytes.load_u32_be(blk, 8u64)
-        let w2 = (b2 << 16u32) | (b2 >> 16u32)
         std.bytes.store_u64_le_slice(mut tmp, p, FP_OP_SEP0_U64[op_u])
         p += FP_OP_SEP0_LEN[op_u]
         p = raw_fp_src(mut tmp, p, w2, (w2 & FP_SRC1_ABS) != 0u32, input_src, k_slot)
@@ -3353,14 +3356,12 @@ priv fn raw_fp_emit_fast_instr(
             let arg2_w: u32 = 0u32
             let arg2_abs: bool = false
             if op == 0x04u32 {
-                let b3 = std.bytes.load_u32_be(blk, 12u64)
-                arg2_w = (b3 << 16u32) | (b3 >> 16u32)
+                arg2_w = w3
                 std.bytes.store_u64_le_slice(mut tmp, p, 0x00000028202B2029u64)
                 p += 5u64
             } else {
-                let b1 = std.bytes.load_u32_be(blk, 4u64)
-                arg2_w = (b1 << 16u32) | (b1 >> 16u32)
-                arg2_abs = (arg2_w & FP_SRC0_ABS) != 0u32
+                arg2_w = w1
+                arg2_abs = (w1 & FP_SRC0_ABS) != 0u32
                 std.bytes.store_u64_le_slice(mut tmp, p, 0x0000000028202C29u64)
                 p += 4u64
             }
@@ -3470,7 +3471,7 @@ priv fn raw_fp_emit_fast_loop(ucode: [u8], mut dst: [u8], wp_in: u64) -> (u64, u
                 wrote_rh |= 1u64 << (dst_idx | ((w0 >> 2u32) & 32u32))
             }
             wp = raw_fp_emit_fast_instr(
-                mut dst, wp, blk, op, k_slot,
+                mut dst, wp, w0, w1, w2, w3, op, k_slot,
                 v_open, v_dp3, v_lrp, v_sat,
             )
         }

@@ -34,7 +34,7 @@ priv const SPV_FMIX_C2: u64 = 0xC4CEB9FE1A85EC53u64
 
 // Feed one 32-bit SPIR-V word into the FNV-1a state as four little-endian
 // bytes (least-significant byte first), matching portable byte-stream FNV-1a.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn spv_hash_word(h: u64, w: u32) -> u64 {
     let h0 = (h ^ (w & 0xFFu32).to_u64()).wrapping_mul(SPV_FNV1A_PRIME)

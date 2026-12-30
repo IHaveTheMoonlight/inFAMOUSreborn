@@ -88,17 +88,20 @@ pub fn native_rsx_vp_scan_used_consts(
 
         let use_mask: u32 = 0u32
         if vec_writes && vec_op != VP_VEC_NOP {
-            let (u, ok) = vp_vec_source_use(vec_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let entry = VP_VEC_USE_LUT[vec_op.to_u64()].to_u32()
+            use_mask |= entry & 7u32
+            if (entry & 8u32) != 0u32 { input_exact = false }
             if vec_op != VP_VEC_ARL && vec_result && dst_out != VP_NO_OUT_DST {
                 output_mask |= 1u32 << (dst_out & 15u32)
             }
         }
         if sca_writes && sca_op != VP_SCA_NOP {
-            let (u, ok) = vp_sca_source_use(sca_op)
-            use_mask |= u
-            if !ok { input_exact = false }
+            let sb = 1u32 << sca_op
+            if (VP_SCA_USE_OK_MASK & sb) == 0u32 {
+                input_exact = false
+            } else if (VP_SCA_USE_SRC2_MASK & sb) != 0u32 {
+                use_mask |= 4u32
+            }
             if !vp_is_flow(sca_op) && !vec_result && dst_out != VP_NO_OUT_DST {
                 output_mask |= 1u32 << (dst_out & 15u32)
             }
@@ -107,33 +110,25 @@ pub fn native_rsx_vp_scan_used_consts(
         let src0_type = (d2 >> 23u32) & 3u32
         let src1_type = (d2 >> 6u32) & 3u32
         let src2_type = (d3 >> 21u32) & 3u32
-        let used_const = false
+        let const_bits: u32 = 0u32
         let mask_word = (const_slot >> 5u32).to_u64()
         let mask_bit = 1u32 << (const_slot & 31u32)
 
         if (use_mask & 1u32) != 0u32 {
             if src0_type == VP_SRC_INPUT { input_mask |= 1u32 << input_src }
-            if src0_type == VP_SRC_CONST {
-                out_mask16[mask_word] = out_mask16[mask_word] | mask_bit
-                used_const = true
-            }
+            if src0_type == VP_SRC_CONST { const_bits |= mask_bit }
         }
         if (use_mask & 2u32) != 0u32 {
             if src1_type == VP_SRC_INPUT { input_mask |= 1u32 << input_src }
-            if src1_type == VP_SRC_CONST {
-                out_mask16[mask_word] = out_mask16[mask_word] | mask_bit
-                used_const = true
-            }
+            if src1_type == VP_SRC_CONST { const_bits |= mask_bit }
         }
         if (use_mask & 4u32) != 0u32 {
             if src2_type == VP_SRC_INPUT { input_mask |= 1u32 << input_src }
-            if src2_type == VP_SRC_CONST {
-                out_mask16[mask_word] = out_mask16[mask_word] | mask_bit
-                used_const = true
-            }
+            if src2_type == VP_SRC_CONST { const_bits |= mask_bit }
         }
-        if used_const && index_const {
-            uses_indexed = 1u32
+        if const_bits != 0u32 {
+            out_mask16[mask_word] = out_mask16[mask_word] | const_bits
+            if index_const { uses_indexed = 1u32 }
         }
         i += 1u32
     }
@@ -196,16 +191,23 @@ pub fn native_rsx_fp_scan_tex_and_consts(
     let off: u64 = 0u64
 
     while off + 16u64 <= limit {
-        let w0 = fp_read_word(fp_be, off)
-        let w1 = fp_read_word(fp_be, off + 4u64)
-        let w2 = fp_read_word(fp_be, off + 8u64)
-        let w3 = fp_read_word(fp_be, off + 12u64)
+        let blk = fp_be[off..off + 16u64]
+        let b1 = blk[1]
+        let b2 = blk[2]
+        let b3 = blk[3]
+        let b4 = blk[4]
+        let b5 = blk[5]
+        let b8 = blk[8]
+        let b9 = blk[9]
+        let b10 = blk[10]
+        let b12 = blk[12]
+        let b13 = blk[13]
         off += 16u64
 
-        let opcode = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT
-        let is_branch = (w2 & FP_BRANCH) != 0u32
+        let opcode = (b2 & 0x3Fu8).to_u32()
+        let is_branch = (b10 & 0x80u8) != 0u8
 
-        if fp_has_const_word(w1, w2, w3) {
+        if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
             if const_count >= FP_MAX_INLINE_CONSTANTS || off + 16u64 > limit {
                 return SHADER_CONST_EVAL_ERR_TRUNC
             }
@@ -217,16 +219,16 @@ pub fn native_rsx_fp_scan_tex_and_consts(
             has_branch = true
         } else {
             if fp_is_tex_op(opcode) {
-                let tex_unit = (w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT
+                let tex_unit = ((b3 >> 1u8) & 0x0Fu8).to_u32()
                 tex_mask |= 1u32 << (tex_unit & 15u32)
             }
             if opcode == FP_OP_KIL {
                 uses_kil = 1u32
             }
 
-            let dst_idx = (w0 & FP_OUT_REG_MASK) >> FP_OUT_REG_SHIFT
-            let dst_half = (w0 & FP_OUT_HALF) != 0u32
-            let out_none = (w0 & FP_OUT_NONE) != 0u32
+            let dst_idx = ((b1 >> 1u8) & 0x3Fu8).to_u32()
+            let dst_half = (b1 & 0x80u8) != 0u8
+            let out_none = (b2 & 0x40u8) != 0u8
             if !out_none &&
                opcode != FP_OP_NOP &&
                opcode != FP_OP_KIL &&
@@ -236,24 +238,14 @@ pub fn native_rsx_fp_scan_tex_and_consts(
                dst_idx == 1u32 {
                 uses_depth = 1u32
             }
-            if ((w1 & FP_REG_TYPE_MASK) == FP_REG_TYPE_TEMP) &&
-               (((w1 & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) == 1u32) &&
-               ((w1 & FP_SRC_HALF) == 0u32) {
-                uses_depth = 1u32
-            }
-            if ((w2 & FP_REG_TYPE_MASK) == FP_REG_TYPE_TEMP) &&
-               (((w2 & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) == 1u32) &&
-               ((w2 & FP_SRC_HALF) == 0u32) {
-                uses_depth = 1u32
-            }
-            if ((w3 & FP_REG_TYPE_MASK) == FP_REG_TYPE_TEMP) &&
-               (((w3 & FP_SRC_REG_MASK) >> FP_SRC_REG_SHIFT) == 1u32) &&
-               ((w3 & FP_SRC_HALF) == 0u32) {
+            if (b5 == 4u8 && (b4 & 1u8) == 0u8) ||
+               (b9 == 4u8 && (b8 & 1u8) == 0u8) ||
+               (b13 == 4u8 && (b12 & 1u8) == 0u8) {
                 uses_depth = 1u32
             }
         }
 
-        if (w0 & FP_END) != 0u32 {
+        if (b1 & 1u8) != 0u8 {
             ended = true
             break
         }

@@ -32,7 +32,7 @@ priv const SHBUF_CHAR_W: u8 = 119u8
 // Map a 2-bit RSX swizzle lane selector to its GLSL/HLSL/WGSL component char:
 //   0 -> 'x', 1 -> 'y', 2 -> 'z', 3 -> 'w'
 // ----------------------------------------------------------------------------
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn shbuf_swizzle_char(selector: u32) -> u8 {
     if selector == 0u32 {

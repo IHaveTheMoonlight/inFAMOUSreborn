@@ -288,7 +288,7 @@ pub fn fp_scale_suffix(res_scale: u32) -> str {
 
 pub const FP_TEX_OP_MASK: u64 = (1u64 << 0x17u64) | (1u64 << 0x18u64) | (1u64 << 0x19u64) | (1u64 << 0x2Fu64) | (1u64 << 0x31u64)
 
-@inline
+@inline(always)
 pub fn fp_is_tex_op(op: u32) -> bool {
     op < 64u32 && ((FP_TEX_OP_MASK >> op.to_u64()) & 1u64) != 0u64
 }
@@ -315,7 +315,7 @@ pub fn fp_write_word(mut b: [u8], at: u64, host_word: u32) {
 }
 
 // Sanitize inline FP constant word: returns (word, was_nonfinite).
-@inline
+@inline(always)
 pub fn fp_sanitize_constant_word(w: u32) -> (u32, bool) {
     let f = std.f32.from_bits(w)
     if f == f && f <= 3.0e38f32 && f >= -3.0e38f32 {
@@ -325,7 +325,7 @@ pub fn fp_sanitize_constant_word(w: u32) -> (u32, bool) {
     }
 }
 
-@inline
+@inline(always)
 pub fn fp_has_const_word(w1: u32, w2: u32, w3: u32) -> bool {
     (w1 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST ||
     (w2 & FP_REG_TYPE_MASK) == FP_REG_TYPE_CONST ||
@@ -375,7 +375,6 @@ pub struct FpSrc {
     pub abs: bool = false
 }
 
-@derive(Copy)
 pub struct FpInstr {
     pub byte_off: u32 = 0u32
     pub next_off: u32 = 0u32
@@ -513,19 +512,21 @@ pub fn fp_instr_cond_swz(ins: FpInstr, lane: u32) -> u32 {
 }
 
 pub fn fp_program_size(ucode: [u8]) -> u32 {
+    let len = ucode.len()
     let off: u64 = 0u64
-    while off + 16u64 <= ucode.len() {
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let b1 = blk[1]
+        let b5 = blk[5]
+        let b9 = blk[9]
+        let b13 = blk[13]
         off += 16u64
-        if fp_has_const_word(w1, w2, w3) {
-            if off + 16u64 <= ucode.len() {
+        if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
+            if off + 16u64 <= len {
                 off += 16u64
             }
         }
-        if (w0 & FP_END) != 0u32 {
+        if (b1 & 1u8) != 0u8 {
             return off.to_u32()
         }
     }
@@ -538,23 +539,30 @@ pub fn fp_texture_mask(ucode: [u8]) -> u32 {
     let off: u64 = 0u64
     let len = ucode.len()
     while off + 16u64 <= len {
-        let lo = std.bytes.load_u64_le(ucode, off)
-        let hi = std.bytes.load_u64_le(ucode, off + 8u64)
-        if (hi & 0x00800000u64) != 0u64 {
+        let blk = ucode[off..off + 16u64]
+        let b1 = blk[1]
+        let b2 = blk[2]
+        let b3 = blk[3]
+        let b5 = blk[5]
+        let b9 = blk[9]
+        let b10 = blk[10]
+        let b13 = blk[13]
+        if (b10 & 0x80u8) != 0u8 {
             return 0xFFFFu32
         }
-        let op = (lo >> 16u64) & 0x3Fu64
-        if ((FP_TEX_OP_MASK >> op) & 1u64) != 0u64 {
-            mask |= 1u32 << ((lo >> 25u64) & 0x0Fu64).to_u32()
+        let op = (b2 & 0x3Fu8).to_u32()
+        if ((FP_TEX_OP_MASK >> op.to_u64()) & 1u64) != 0u64 {
+            let unit = ((b3 >> 1u8) & 0x0Fu8).to_u32()
+            mask |= 1u32 << unit
         }
         off += 16u64
-        if ((lo >> 40u64) & 3u64) == 2u64 || ((hi >> 8u64) & 3u64) == 2u64 || ((hi >> 40u64) & 3u64) == 2u64 {
+        if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
             if off + 16u64 > len {
                 return 0xFFFFu32
             }
             off += 16u64
         }
-        if (lo & 0x0100u64) != 0u64 {
+        if (b1 & 1u8) != 0u8 {
             return mask
         }
     }
@@ -562,26 +570,29 @@ pub fn fp_texture_mask(ucode: [u8]) -> u32 {
 }
 
 pub fn fp_collect_constants(ucode: [u8]) -> Result<FpConstantBlock, str> {
-    let est_consts = ucode.len() / 32u64
+    let len = ucode.len()
+    let est_consts = len / 32u64
     let cap_consts = if est_consts > FP_MAX_INLINE_CONSTANTS.to_u64() { FP_MAX_INLINE_CONSTANTS.to_u64() } else { est_consts }
     let values: Vec<[u32; 4]> = Vec.with_capacity(cap_consts)
     let floats: Vec<Vec4> = Vec.with_capacity(cap_consts)
     let nonfinite_count: u64 = 0u64
     let off: u64 = 0u64
-    while off + 16u64 <= ucode.len() {
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let b1 = blk[1]
+        let b5 = blk[5]
+        let b9 = blk[9]
+        let b13 = blk[13]
         off += 16u64
-        if fp_has_const_word(w1, w2, w3) {
-            if off + 16u64 > ucode.len() || values.len() >= FP_MAX_INLINE_CONSTANTS.to_u64() {
+        if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
+            if off + 16u64 > len || values.len() >= FP_MAX_INLINE_CONSTANTS.to_u64() {
                 return .Err("FP inline constant truncated or exceeded limit")
             }
-            let (c0, nf0) = fp_sanitize_constant_word(fp_read_word(ucode, off))
-            let (c1, nf1) = fp_sanitize_constant_word(fp_read_word(ucode, off + 4u64))
-            let (c2, nf2) = fp_sanitize_constant_word(fp_read_word(ucode, off + 8u64))
-            let (c3, nf3) = fp_sanitize_constant_word(fp_read_word(ucode, off + 12u64))
+            let cblk = ucode[off..off + 16u64]
+            let (c0, nf0) = fp_sanitize_constant_word(fp_read_word(cblk, 0u64))
+            let (c1, nf1) = fp_sanitize_constant_word(fp_read_word(cblk, 4u64))
+            let (c2, nf2) = fp_sanitize_constant_word(fp_read_word(cblk, 8u64))
+            let (c3, nf3) = fp_sanitize_constant_word(fp_read_word(cblk, 12u64))
             if nf0 { nonfinite_count += 1u64 }
             if nf1 { nonfinite_count += 1u64 }
             if nf2 { nonfinite_count += 1u64 }
@@ -595,7 +606,7 @@ pub fn fp_collect_constants(ucode: [u8]) -> Result<FpConstantBlock, str> {
             ))
             off += 16u64
         }
-        if (w0 & FP_END) != 0u32 {
+        if (b1 & 1u8) != 0u8 {
             return .Ok(FpConstantBlock { values, floats, nonfinite_count })
         }
     }
@@ -604,23 +615,27 @@ pub fn fp_collect_constants(ucode: [u8]) -> Result<FpConstantBlock, str> {
 
 // Per-draw constant extractor matching rsx_fp_extract_consts (skips branch words).
 pub fn fp_extract_consts(ucode: [u8]) -> Vec<Vec4> {
-    let est_consts = ucode.len() / 32u64
+    let len = ucode.len()
+    let est_consts = len / 32u64
     let cap_consts = if est_consts > FP_MAX_INLINE_CONSTANTS.to_u64() { FP_MAX_INLINE_CONSTANTS.to_u64() } else { est_consts }
     let out: Vec<Vec4> = Vec.with_capacity(cap_consts)
     let off: u64 = 0u64
-    while off + 16u64 <= ucode.len() {
-        let w0 = fp_read_word(ucode, off)
-        let w1 = fp_read_word(ucode, off + 4u64)
-        let w2 = fp_read_word(ucode, off + 8u64)
-        let w3 = fp_read_word(ucode, off + 12u64)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let b1 = blk[1]
+        let b5 = blk[5]
+        let b9 = blk[9]
+        let b10 = blk[10]
+        let b13 = blk[13]
         off += 16u64
-        let is_branch = (w2 & FP_BRANCH) != 0u32
-        if !is_branch && fp_has_const_word(w1, w2, w3) {
-            if off + 16u64 <= ucode.len() {
-                let (c0, _) = fp_sanitize_constant_word(fp_read_word(ucode, off))
-                let (c1, _) = fp_sanitize_constant_word(fp_read_word(ucode, off + 4u64))
-                let (c2, _) = fp_sanitize_constant_word(fp_read_word(ucode, off + 8u64))
-                let (c3, _) = fp_sanitize_constant_word(fp_read_word(ucode, off + 12u64))
+        let is_branch = (b10 & 0x80u8) != 0u8
+        if !is_branch && ((b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8) {
+            if off + 16u64 <= len {
+                let cblk = ucode[off..off + 16u64]
+                let (c0, _) = fp_sanitize_constant_word(fp_read_word(cblk, 0u64))
+                let (c1, _) = fp_sanitize_constant_word(fp_read_word(cblk, 4u64))
+                let (c2, _) = fp_sanitize_constant_word(fp_read_word(cblk, 8u64))
+                let (c3, _) = fp_sanitize_constant_word(fp_read_word(cblk, 12u64))
                 out.push(Vec4.new(
                     std.f32.from_bits(c0),
                     std.f32.from_bits(c1),
@@ -632,7 +647,7 @@ pub fn fp_extract_consts(ucode: [u8]) -> Vec<Vec4> {
                 out.push(Vec4.zero())
             }
         }
-        if (w0 & FP_END) != 0u32 {
+        if (b1 & 1u8) != 0u8 {
             break
         }
     }
@@ -642,33 +657,35 @@ pub fn fp_extract_consts(ucode: [u8]) -> Vec<Vec4> {
 // Canonical structural hash: hashes instruction bytes only, skipping inline CONST slots.
 @overflow(wrap)
 pub fn fp_structural_hash(ucode: [u8], seed: u64) -> u64 {
+    let len = ucode.len()
     let h = fnv1a_64_feed_u32(seed, 0x31535046u32) // "FPS1"
     let off: u64 = 0u64
     let instr_count: u32 = 0u32
     let const_count: u32 = 0u32
-    while off + 16u64 <= ucode.len() {
-        let be0 = std.bytes.load_u32_be(ucode, off)
-        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
-        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
-        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
-        let w0 = fp_swap_half(be0)
-        let w1 = fp_swap_half(be1)
-        let w2 = fp_swap_half(be2)
-        let w3 = fp_swap_half(be3)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let b1 = blk[1]
+        let b5 = blk[5]
+        let b9 = blk[9]
+        let b13 = blk[13]
+        let be0 = std.bytes.load_u32_be(blk, 0u64)
+        let be1 = std.bytes.load_u32_be(blk, 4u64)
+        let be2 = std.bytes.load_u32_be(blk, 8u64)
+        let be3 = std.bytes.load_u32_be(blk, 12u64)
         h = fnv1a_64_feed_be_u32(h, be0)
         h = fnv1a_64_feed_be_u32(h, be1)
         h = fnv1a_64_feed_be_u32(h, be2)
         h = fnv1a_64_feed_be_u32(h, be3)
         instr_count += 1u32
         off += 16u64
-        if fp_has_const_word(w1, w2, w3) {
-            if off + 16u64 > ucode.len() || const_count >= FP_MAX_INLINE_CONSTANTS {
+        if (b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8 {
+            if off + 16u64 > len || const_count >= FP_MAX_INLINE_CONSTANTS {
                 return 0u64
             }
             const_count += 1u32
             off += 16u64
         }
-        if (w0 & FP_END) != 0u32 {
+        if (b1 & 1u8) != 0u8 {
             h = fnv1a_64_feed_u32(h, instr_count)
             h = fnv1a_64_feed_u32(h, const_count)
             return h
@@ -676,6 +693,8 @@ pub fn fp_structural_hash(ucode: [u8], seed: u64) -> u64 {
     }
     0u64
 }
+
+priv const FP_LIT_OPEN_BYTES: [u8; 7] = [102u8, 108u8, 111u8, 97u8, 116u8, 52u8, 40u8] // "float4("
 
 @overflow(wrap)
 pub fn fp_literal_source_hash(ucode: [u8], seed: u64) -> u64 {
@@ -685,47 +704,51 @@ pub fn fp_literal_source_hash(ucode: [u8], seed: u64) -> u64 {
     }
     let .Ok(consts) = fp_collect_constants(ucode) else { return 0u64 }
     let h = structural
-    let buf = std.bytes.Bytes.with_capacity(64u64)
     for i in 0u64..consts.floats.len() {
         let v = consts.floats[i]
-        buf.clear()
-        buf.push_str("float4(")
-        buf.push_str(fmt_shader_f32(v.x))
-        buf.push_byte(',')
-        buf.push_str(fmt_shader_f32(v.y))
-        buf.push_byte(',')
-        buf.push_str(fmt_shader_f32(v.z))
-        buf.push_byte(',')
-        buf.push_str(fmt_shader_f32(v.w))
-        buf.push_byte(')')
-        h = fnv1a_64_feed(h, buf.view_of())
+        h = fnv1a_64_feed(h, FP_LIT_OPEN_BYTES)
+        let sx: [u8] = fmt_shader_f32(v.x)
+        h = fnv1a_64_feed(h, sx)
+        h = (h ^ 44u64) * FNV1A_64_PRIME
+        let sy: [u8] = fmt_shader_f32(v.y)
+        h = fnv1a_64_feed(h, sy)
+        h = (h ^ 44u64) * FNV1A_64_PRIME
+        let sz: [u8] = fmt_shader_f32(v.z)
+        h = fnv1a_64_feed(h, sz)
+        h = (h ^ 44u64) * FNV1A_64_PRIME
+        let sw: [u8] = fmt_shader_f32(v.w)
+        h = fnv1a_64_feed(h, sw)
+        h = (h ^ 41u64) * FNV1A_64_PRIME
     }
     h
 }
 
 @overflow(wrap)
 pub fn fp_code_hash(ucode: [u8]) -> u32 {
+    let len = ucode.len()
     let h: u32 = FNV1A_32_OFFSET
     let off: u64 = 0u64
-    while off + 16u64 <= ucode.len() {
-        let be0 = std.bytes.load_u32_be(ucode, off)
-        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
-        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
-        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
-        let w0 = fp_swap_half(be0)
-        let w1 = fp_swap_half(be1)
-        let w2 = fp_swap_half(be2)
-        let w3 = fp_swap_half(be3)
+    while off + 16u64 <= len {
+        let blk = ucode[off..off + 16u64]
+        let b1 = blk[1]
+        let b5 = blk[5]
+        let b9 = blk[9]
+        let b10 = blk[10]
+        let b13 = blk[13]
+        let be0 = std.bytes.load_u32_be(blk, 0u64)
+        let be1 = std.bytes.load_u32_be(blk, 4u64)
+        let be2 = std.bytes.load_u32_be(blk, 8u64)
+        let be3 = std.bytes.load_u32_be(blk, 12u64)
         h = fnv1a_32_feed_be_u32(h, be0)
         h = fnv1a_32_feed_be_u32(h, be1)
         h = fnv1a_32_feed_be_u32(h, be2)
         h = fnv1a_32_feed_be_u32(h, be3)
         off += 16u64
-        let is_branch = (w2 & FP_BRANCH) != 0u32
-        if !is_branch && fp_has_const_word(w1, w2, w3) {
+        let is_branch = (b10 & 0x80u8) != 0u8
+        if !is_branch && ((b5 & 3u8) == 2u8 || (b9 & 3u8) == 2u8 || (b13 & 3u8) == 2u8) {
             off += 16u64
         }
-        if (w0 & FP_END) != 0u32 {
+        if (b1 & 1u8) != 0u8 {
             break
         }
     }
@@ -869,17 +892,19 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
     let tex_mask: u32 = 0u32
     let has_branch = false
 
+    let len = ucode.len()
     let off: u64 = 0u64
     let ended = false
     let struct_h = fnv1a_64_feed_u32(FNV1A_64_OFFSET, 0x31535046u32)
     let const_count: u32 = 0u32
 
-    while off + 16u64 <= ucode.len() {
+    while off + 16u64 <= len {
         let byte_off = off.to_u32()
-        let be0 = std.bytes.load_u32_be(ucode, off)
-        let be1 = std.bytes.load_u32_be(ucode, off + 4u64)
-        let be2 = std.bytes.load_u32_be(ucode, off + 8u64)
-        let be3 = std.bytes.load_u32_be(ucode, off + 12u64)
+        let blk = ucode[off..off + 16u64]
+        let be0 = std.bytes.load_u32_be(blk, 0u64)
+        let be1 = std.bytes.load_u32_be(blk, 4u64)
+        let be2 = std.bytes.load_u32_be(blk, 8u64)
+        let be3 = std.bytes.load_u32_be(blk, 12u64)
         let w0 = fp_swap_half(be0)
         let w1 = fp_swap_half(be1)
         let w2 = fp_swap_half(be2)
@@ -907,14 +932,15 @@ pub fn fp_decode_program(ucode: [u8], ctrl: u32) -> Result<FpProgram, str> {
         let const_slot: u32 = 0u32
         let const_val = Vec4.zero()
         if s0.reg_type == FP_REG_TYPE_CONST || s1.reg_type == FP_REG_TYPE_CONST || s2.reg_type == FP_REG_TYPE_CONST {
-            if off + 16u64 <= ucode.len() {
+            if off + 16u64 <= len {
                 if constants.len() >= FP_MAX_INLINE_CONSTANTS.to_u64() {
                     return .Err("FP program exceeds FP_MAX_INLINE_CONSTANTS")
                 }
-                let (c0, nf0) = fp_sanitize_constant_word(fp_read_word(ucode, off))
-                let (c1, nf1) = fp_sanitize_constant_word(fp_read_word(ucode, off + 4u64))
-                let (c2, nf2) = fp_sanitize_constant_word(fp_read_word(ucode, off + 8u64))
-                let (c3, nf3) = fp_sanitize_constant_word(fp_read_word(ucode, off + 12u64))
+                let cblk = ucode[off..off + 16u64]
+                let (c0, nf0) = fp_sanitize_constant_word(fp_read_word(cblk, 0u64))
+                let (c1, nf1) = fp_sanitize_constant_word(fp_read_word(cblk, 4u64))
+                let (c2, nf2) = fp_sanitize_constant_word(fp_read_word(cblk, 8u64))
+                let (c3, nf3) = fp_sanitize_constant_word(fp_read_word(cblk, 12u64))
                 if nf0 { nonfinite_constants += 1u64 }
                 if nf1 { nonfinite_constants += 1u64 }
                 if nf2 { nonfinite_constants += 1u64 }

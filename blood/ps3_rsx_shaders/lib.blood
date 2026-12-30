@@ -260,7 +260,6 @@ pub fn fp_half_to_float(h: u16) -> f32 {
     std.f32.from_bits(bits)
 }
 
-@overflow(wrap)
 pub fn fp_float_to_half(f: f32) -> u16 {
     std.f16.to_bits(std.f32.to_f16(f))
 }
@@ -389,13 +388,13 @@ pub fn fnv1a_32_feed(h: u32, data: [u8]) -> u32 {
 // Shared Shader Source Formatting Utilities
 // ============================================================================
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn swz_byte(idx: u32) -> u8 {
     ((0x777A7978u32 >> ((idx & 3u32) << 3u32)) & 0xFFu32).to_u8()
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn push_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32) {
     let packed = swz_byte(sx).to_u32()
@@ -405,7 +404,7 @@ pub fn push_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32)
     b.push_u32_le(packed)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn push_close_dot_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32, sw: u32) {
     b.push_u16_le(0x2E29u16) // ")."
@@ -416,7 +415,7 @@ pub fn push_close_dot_swz_into(mut b: std.bytes.Bytes, sx: u32, sy: u32, sz: u32
     b.push_u32_le(packed)
 }
 
-@inline
+@inline(always)
 pub fn swz_char(idx: u32) -> str {
     match idx & 3u32 {
         0 => "x",
@@ -442,18 +441,18 @@ pub const VP_MASK_LUT: [str; 16] = [
     "x", "xw", "xz", "xzw", "xy", "xyw", "xyz", "xyzw",
 ]
 
-@inline
+@inline(always)
 pub fn mask_str_from_idx(idx: u32) -> str {
     MASK_LUT[(idx & 0xFu32).to_u64()]
 }
 
-@inline
+@inline(always)
 pub fn vp_mask_str_from_raw(raw: u32) -> str {
     VP_MASK_LUT[(raw & 0xFu32).to_u64()]
 }
 
-@inline
-pub fn mask_str_from_bits(mx: bool, my: bool, mz: bool, mw: bool) -> str {
+@inline(always)
+priv fn mask_str_from_bits(mx: bool, my: bool, mz: bool, mw: bool) -> str {
     let idx = (if mx { 1u64 } else { 0u64 })
             | (if my { 2u64 } else { 0u64 })
             | (if mz { 4u64 } else { 0u64 })
@@ -461,7 +460,8 @@ pub fn mask_str_from_bits(mx: bool, my: bool, mz: bool, mw: bool) -> str {
     MASK_LUT[idx]
 }
 
-pub fn mask_bit(mx: bool, my: bool, mz: bool, mw: bool, lane: u32) -> bool {
+@inline(always)
+priv fn mask_bit(mx: bool, my: bool, mz: bool, mw: bool, lane: u32) -> bool {
     match lane & 3u32 {
         0 => mx,
         1 => my,
@@ -470,7 +470,8 @@ pub fn mask_bit(mx: bool, my: bool, mz: bool, mw: bool, lane: u32) -> bool {
     }
 }
 
-pub fn mask_any(mx: bool, my: bool, mz: bool, mw: bool) -> bool {
+@inline(always)
+priv fn mask_any(mx: bool, my: bool, mz: bool, mw: bool) -> bool {
     mx || my || mz || mw
 }
 
@@ -490,13 +491,13 @@ pub fn fmt_shader_f32(x: f32) -> str {
     let s: str = ""
     std.text.push_f32_shortest(mut s, x)
     let raw: [u8] = s
-    let has_dot_or_exp = false
-    for i in 0u64..raw.len() {
+    let has_dot_or_exp = for i in 0u64..raw.len() {
         let ch = raw[i]
         if ch == '.' || ch == 'e' || ch == 'E' {
-            has_dot_or_exp = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !has_dot_or_exp {
         s.push(".0")
@@ -508,7 +509,7 @@ pub fn fmt_shader_f32_precise(x: f32) -> str {
     fmt_shader_f32(x)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 pub fn push_u32_text(mut b: std.bytes.Bytes, v: u32) {
     if v < 10u32 {
@@ -529,18 +530,22 @@ pub fn push_u32_text(mut b: std.bytes.Bytes, v: u32) {
     }
 }
 
+@inline(always)
 pub fn push_i32_text(mut b: std.bytes.Bytes, v: i32) {
     b.push_i64(v.to_i64())
 }
 
+@inline(always)
 pub fn bytes_to_string(move b: std.bytes.Bytes) -> str {
     std.bytes.Bytes.into_str(move b) ?? ""
 }
 
+@inline(always)
 pub fn make_buf(cap: u64) -> std.bytes.Bytes {
     std.bytes.Bytes.with_capacity(cap)
 }
 
+@inline(always)
 pub fn shader_cmp_op(cond: u32) -> str {
     match cond {
         1 => "<",

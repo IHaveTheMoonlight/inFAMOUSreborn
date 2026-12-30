@@ -1,0 +1,307 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn bridge for the portable 2D shelf atlas
+// packer, 5.1/7.1 surround downmix + cubic resampler, RSX state-diff helpers
+// and biquad/DC-blocker kernels in ps3_rsx_backend, ps3_hle_audio and
+// ps3_rsx_core.
+//
+// C/C++ callers fetch the hidden @c_fn pointers once at init via
+// blood_atlas_aud_fast_kernel_addr(slot) and call them directly on the hot
+// path, bypassing the trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks) that @export entries keep.
+//
+// Slot table (blood_atlas_aud_fast_kernel_count() == 12):
+//   0  blood_ataud_atlas_shelf_init_fast          ps3_rsx_backend.native_rsx_atlas_shelf_init
+//   1  blood_ataud_atlas_shelf_alloc_fast         ps3_rsx_backend.native_rsx_atlas_shelf_alloc
+//   2  blood_ataud_atlas_uv_scale_bias_fast       ps3_rsx_backend.native_rsx_atlas_uv_scale_bias
+//   3  blood_ataud_dirty_rects_union_fast         ps3_rsx_backend.native_rsx_dirty_rects_union
+//   4  blood_ataud_downmix_51_to_stereo_f32_fast  ps3_hle_audio.native_audio_downmix_51_to_stereo_f32
+//   5  blood_ataud_downmix_71_to_stereo_f32_fast  ps3_hle_audio.native_audio_downmix_71_to_stereo_f32
+//   6  blood_ataud_resample_cubic_mono_f32_fast   ps3_hle_audio.native_audio_resample_cubic_mono_f32
+//   7  blood_ataud_meter_peak_rms_clip_fast       ps3_hle_audio.native_audio_meter_peak_rms_clip
+//   8  blood_ataud_compute_viewport_rect_fast     ps3_rsx_core.native_rsx_compute_viewport_rect
+//   9  blood_ataud_surface_bpp_and_pitch_fast     ps3_rsx_core.native_rsx_surface_bpp_and_pitch
+//  10  blood_ataud_biquad_process_mono_fast       ps3_hle_audio.native_audio_biquad_process_mono
+//  11  blood_ataud_dc_block_f32_fast              ps3_hle_audio.native_audio_dc_block_f32
+// ============================================================================
+
+extern service AtlasAudioFastKernels {
+    @c_symbol("blood_ataud_atlas_shelf_init_fast")
+    fn atlas_shelf_init_fast() -> std.ffi.CFn<fn(mut [u32], u32, u32) -> i32>
+    @c_symbol("blood_ataud_atlas_shelf_alloc_fast")
+    fn atlas_shelf_alloc_fast() -> std.ffi.CFn<fn(mut [u32], mut [u32], u32, u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_ataud_atlas_uv_scale_bias_fast")
+    fn atlas_uv_scale_bias_fast() -> std.ffi.CFn<fn(u32, u32, u32, u32, u32, u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_ataud_dirty_rects_union_fast")
+    fn dirty_rects_union_fast() -> std.ffi.CFn<fn([u32], u32, mut [u32]) -> i32>
+    @c_symbol("blood_ataud_downmix_51_to_stereo_f32_fast")
+    fn downmix_51_to_stereo_f32_fast() -> std.ffi.CFn<fn([f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_ataud_downmix_71_to_stereo_f32_fast")
+    fn downmix_71_to_stereo_f32_fast() -> std.ffi.CFn<fn([f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_ataud_resample_cubic_mono_f32_fast")
+    fn resample_cubic_mono_f32_fast() -> std.ffi.CFn<fn([f32], u32, f32, f32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_ataud_meter_peak_rms_clip_fast")
+    fn meter_peak_rms_clip_fast() -> std.ffi.CFn<fn([f32], u32, f32, mut [f32]) -> i32>
+    @c_symbol("blood_ataud_compute_viewport_rect_fast")
+    fn compute_viewport_rect_fast() -> std.ffi.CFn<fn([f32], [f32], u32, u32, mut [f32]) -> i32>
+    @c_symbol("blood_ataud_surface_bpp_and_pitch_fast")
+    fn surface_bpp_and_pitch_fast() -> std.ffi.CFn<fn(u32, u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_ataud_biquad_process_mono_fast")
+    fn biquad_process_mono_fast() -> std.ffi.CFn<fn(mut [f32], u32, [f32], mut [f32]) -> i32>
+    @c_symbol("blood_ataud_dc_block_f32_fast")
+    fn dc_block_f32_fast() -> std.ffi.CFn<fn(mut [f32], u32, mut [f32], f32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_backend: 2D shelf atlas packer, UV emitter & dirty-rect union
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ataud_atlas_shelf_init_fast", signal_safe: true)
+pub fn blood_ataud_atlas_shelf_init_fast(
+    mut meta4: [u32],
+    atlas_w: u32,
+    atlas_h: u32,
+) -> i32 {
+    ps3_rsx_backend.native_rsx_atlas_shelf_init(mut meta4, atlas_w, atlas_h)
+}
+
+@c_fn("blood_ataud_atlas_shelf_alloc_fast", signal_safe: true)
+pub fn blood_ataud_atlas_shelf_alloc_fast(
+    mut meta4: [u32],
+    mut shelves3: [u32],
+    max_shelves: u32,
+    rect_w: u32,
+    rect_h: u32,
+    pad: u32,
+    mut out_xy2: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_atlas_shelf_alloc(
+        mut meta4,
+        mut shelves3,
+        max_shelves,
+        rect_w,
+        rect_h,
+        pad,
+        mut out_xy2,
+    )
+}
+
+@c_fn("blood_ataud_atlas_uv_scale_bias_fast", signal_safe: true)
+pub fn blood_ataud_atlas_uv_scale_bias_fast(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+    half_texel_inset: u32,
+    mut out_uv4: [f32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_atlas_uv_scale_bias(
+        x,
+        y,
+        w,
+        h,
+        atlas_w,
+        atlas_h,
+        half_texel_inset,
+        mut out_uv4,
+    )
+}
+
+@c_fn("blood_ataud_dirty_rects_union_fast", signal_safe: true)
+pub fn blood_ataud_dirty_rects_union_fast(
+    rects4: [u32],
+    count: u32,
+    mut out_bbox4: [u32],
+) -> i32 {
+    ps3_rsx_backend.native_rsx_dirty_rects_union(rects4, count, mut out_bbox4)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_audio: 5.1/7.1 downmix, cubic resampler & peak/RMS/clip meter
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ataud_downmix_51_to_stereo_f32_fast", signal_safe: true)
+pub fn blood_ataud_downmix_51_to_stereo_f32_fast(
+    in_6ch: [f32],
+    frames: u32,
+    lfe_gain: f32,
+    mut out_2ch: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_downmix_51_to_stereo_f32(in_6ch, frames, lfe_gain, mut out_2ch)
+}
+
+@c_fn("blood_ataud_downmix_71_to_stereo_f32_fast", signal_safe: true)
+pub fn blood_ataud_downmix_71_to_stereo_f32_fast(
+    in_8ch: [f32],
+    frames: u32,
+    lfe_gain: f32,
+    mut out_2ch: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_downmix_71_to_stereo_f32(in_8ch, frames, lfe_gain, mut out_2ch)
+}
+
+@c_fn("blood_ataud_resample_cubic_mono_f32_fast", signal_safe: true)
+pub fn blood_ataud_resample_cubic_mono_f32_fast(
+    src: [f32],
+    src_len: u32,
+    start_pos: f32,
+    step_ratio: f32,
+    out_count: u32,
+    mut dst: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_resample_cubic_mono_f32(
+        src,
+        src_len,
+        start_pos,
+        step_ratio,
+        out_count,
+        mut dst,
+    )
+}
+
+@c_fn("blood_ataud_meter_peak_rms_clip_fast", signal_safe: true)
+pub fn blood_ataud_meter_peak_rms_clip_fast(
+    src: [f32],
+    count: u32,
+    clip_thresh: f32,
+    mut out_stats3: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_meter_peak_rms_clip(src, count, clip_thresh, mut out_stats3)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_rsx_core: viewport rect & surface format/pitch classifiers
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ataud_compute_viewport_rect_fast", signal_safe: true)
+pub fn blood_ataud_compute_viewport_rect_fast(
+    scale4: [f32],
+    offset4: [f32],
+    clip_xy: u32,
+    clip_wh: u32,
+    mut out_vp6: [f32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_compute_viewport_rect(
+        scale4,
+        offset4,
+        clip_xy,
+        clip_wh,
+        mut out_vp6,
+    )
+}
+
+@c_fn("blood_ataud_surface_bpp_and_pitch_fast", signal_safe: true)
+pub fn blood_ataud_surface_bpp_and_pitch_fast(
+    color_fmt: u32,
+    width: u32,
+    raw_pitch: u32,
+    mut out_info: [u32],
+) -> i32 {
+    ps3_rsx_core.native_rsx_surface_bpp_and_pitch(
+        color_fmt,
+        width,
+        raw_pitch,
+        mut out_info,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_audio: mono biquad & single-pole DC blocker
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_ataud_biquad_process_mono_fast", signal_safe: true)
+pub fn blood_ataud_biquad_process_mono_fast(
+    mut buf: [f32],
+    count: u32,
+    coeffs5: [f32],
+    mut z_state2: [f32],
+) -> i32 {
+    ps3_hle_audio.native_audio_biquad_process_mono(mut buf, count, coeffs5, mut z_state2)
+}
+
+@c_fn("blood_ataud_dc_block_f32_fast", signal_safe: true)
+pub fn blood_ataud_dc_block_f32_fast(
+    mut buf: [f32],
+    count: u32,
+    mut state2: [f32],
+    r_coeff: f32,
+) -> i32 {
+    ps3_hle_audio.native_audio_dc_block_f32(mut buf, count, mut state2, r_coeff)
+}
+
+@export("blood_atlas_aud_fast_kernel_addr")
+pub fn blood_atlas_aud_fast_kernel_addr(slot: u32) -> u64 needs { AtlasAudioFastKernels } {
+    match slot {
+        0u32 => AtlasAudioFastKernels.atlas_shelf_init_fast().raw(),
+        1u32 => AtlasAudioFastKernels.atlas_shelf_alloc_fast().raw(),
+        2u32 => AtlasAudioFastKernels.atlas_uv_scale_bias_fast().raw(),
+        3u32 => AtlasAudioFastKernels.dirty_rects_union_fast().raw(),
+        4u32 => AtlasAudioFastKernels.downmix_51_to_stereo_f32_fast().raw(),
+        5u32 => AtlasAudioFastKernels.downmix_71_to_stereo_f32_fast().raw(),
+        6u32 => AtlasAudioFastKernels.resample_cubic_mono_f32_fast().raw(),
+        7u32 => AtlasAudioFastKernels.meter_peak_rms_clip_fast().raw(),
+        8u32 => AtlasAudioFastKernels.compute_viewport_rect_fast().raw(),
+        9u32 => AtlasAudioFastKernels.surface_bpp_and_pitch_fast().raw(),
+        10u32 => AtlasAudioFastKernels.biquad_process_mono_fast().raw(),
+        11u32 => AtlasAudioFastKernels.dc_block_f32_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_atlas_aud_fast_kernel_count")
+pub fn blood_atlas_aud_fast_kernel_count() -> u32 {
+    12u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "rsx_atlas_audio_bridge kernel count and addr table" {
+    assert blood_atlas_aud_fast_kernel_count() == 12u32
+    provide { AtlasAudioFastKernels } {
+        for s in 0u32..12u32 {
+            assert blood_atlas_aud_fast_kernel_addr(s) != 0u64
+        }
+        assert blood_atlas_aud_fast_kernel_addr(12u32) == 0u64
+        assert blood_atlas_aud_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "rsx_atlas_audio_bridge smoke atlas shelf and downmix" {
+    let meta: [u32; 4] = [0u32; 4]
+    let shelves: [u32; 12] = [0u32; 12]
+    let out_xy: [u32; 2] = [0xFFFFFFFFu32; 2]
+    assert blood_ataud_atlas_shelf_init_fast(mut meta, 256u32, 256u32) == 1i32
+    assert meta[0] == 256u32
+    assert meta[1] == 256u32
+    assert meta[2] == 0u32
+    assert meta[3] == 0u32
+    assert blood_ataud_atlas_shelf_alloc_fast(
+        mut meta,
+        mut shelves,
+        4u32,
+        64u32,
+        32u32,
+        2u32,
+        mut out_xy,
+    ) == 1i32
+    assert out_xy[0] == 0u32
+    assert out_xy[1] == 0u32
+    assert meta[2] == 1u32
+    assert meta[3] == 34u32
+
+    let in_6ch: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let out_2ch: [f32; 2] = [0.0f32; 2]
+    assert blood_ataud_downmix_51_to_stereo_f32_fast(
+        in_6ch,
+        1u32,
+        0.25f32,
+        mut out_2ch,
+    ) == 1i32
+    assert out_2ch[0] == 1.0f32
+    assert out_2ch[1] == 0.0f32
+}

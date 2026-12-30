@@ -1,0 +1,311 @@
+namespace ps3_vm
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for vm_slab_bitmap_fast
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn vslab_t_bit_is_free(free_bits: [u64], slot: u32) -> bool {
+    let word = (slot >> 6u32).to_u64()
+    let bit = (slot & 63u32).to_u64()
+    ((free_bits[word] >> bit) & 1u64) != 0u64
+}
+
+@inline
+@overflow(wrap)
+priv fn vslab_t_count_free_reference(free_bits: [u64], total_slots: u32) -> i32 {
+    let count: i32 = 0i32
+    let s: u32 = 0u32
+    while s < total_slots {
+        if vslab_t_bit_is_free(free_bits, s) {
+            count += 1i32
+        }
+        s += 1u32
+    }
+    count
+}
+
+@inline
+@overflow(wrap)
+priv fn vslab_t_range_all_free(
+    free_bits: [u64],
+    first: u32,
+    count: u32,
+) -> bool {
+    let s = first
+    let end = first + count
+    while s < end {
+        if !vslab_t_bit_is_free(free_bits, s) {
+            return false
+        }
+        s += 1u32
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 1. Single-slot alloc/free on a non-multiple-of-64 pool
+// ----------------------------------------------------------------------------
+
+test "vm_slab_bitmap alloc all 70 slots ignores trailing bits and reuses freed slot" {
+    // 70 slots -> 2 words.  Word 1 has valid bits 0..5 (slots 64..69); bits
+    // 6..63 are trailing garbage pre-set to 1 and must be ignored.
+    let bm: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    let trailing_before = 0xFFFFFFFFFFFFFFC0u64
+
+    let i: u32 = 0u32
+    while i < 70u32 {
+        let got = native_vm_slab_alloc_slot(mut bm, 70u32)
+        assert got == i.to_i32()
+        assert native_vm_slab_count_free(bm, 70u32) == (70u32 - i - 1u32).to_i32()
+        assert native_vm_slab_count_free(bm, 70u32) == vslab_t_count_free_reference(bm, 70u32)
+        i += 1u32
+    }
+
+    // All 70 slots allocated: word 0 zero, trailing garbage bits untouched.
+    assert bm[0] == 0u64
+    assert bm[1] == trailing_before
+    assert native_vm_slab_count_free(bm, 70u32) == 0i32
+
+    // No free slot remains; trailing bits must not satisfy an allocation.
+    assert native_vm_slab_alloc_slot(mut bm, 70u32) == -2i32
+    assert bm[0] == 0u64
+    assert bm[1] == trailing_before
+
+    // Free a middle slot and re-allocate: exact slot is reused.
+    assert native_vm_slab_free_slot(mut bm, 70u32, 37u32) == 0i32
+    assert vslab_t_bit_is_free(bm, 37u32)
+    assert native_vm_slab_count_free(bm, 70u32) == 1i32
+    assert native_vm_slab_alloc_slot(mut bm, 70u32) == 37i32
+    assert !vslab_t_bit_is_free(bm, 37u32)
+    assert native_vm_slab_count_free(bm, 70u32) == 0i32
+    assert bm[1] == trailing_before
+
+    // Free the last valid slot (69) and slot 0, then re-allocate lowest first.
+    assert native_vm_slab_free_slot(mut bm, 70u32, 69u32) == 0i32
+    assert native_vm_slab_free_slot(mut bm, 70u32, 0u32) == 0i32
+    assert native_vm_slab_count_free(bm, 70u32) == 2i32
+    assert native_vm_slab_alloc_slot(mut bm, 70u32) == 0i32
+    assert native_vm_slab_alloc_slot(mut bm, 70u32) == 69i32
+    assert native_vm_slab_alloc_slot(mut bm, 70u32) == -2i32
+
+    // Double-free is rejected without modifying the bitmap.
+    assert native_vm_slab_free_slot(mut bm, 70u32, 37u32) == 0i32
+    let before0 = bm[0]
+    let before1 = bm[1]
+    assert native_vm_slab_free_slot(mut bm, 70u32, 37u32) == -2i32
+    assert bm[0] == before0
+    assert bm[1] == before1
+    assert native_vm_slab_alloc_slot(mut bm, 70u32) == 37i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. count_free exactness and trailing garbage
+// ----------------------------------------------------------------------------
+
+test "vm_slab_bitmap count_free exact at every step and ignores garbage high bits" {
+    // All 128 slots free plus garbage in trailing word? Use 70-slot pool with
+    // high garbage bits in word 1 set.
+    let bm: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_vm_slab_count_free(bm, 70u32) == 70i32
+    assert native_vm_slab_count_free(bm, 64u32) == 64i32
+    assert native_vm_slab_count_free(bm, 1u32) == 1i32
+    assert native_vm_slab_count_free(bm, 0u32) == 0i32
+
+    // Allocate one by one, checking exact count at every step.
+    let remaining: i32 = 70i32
+    let s: u32 = 0u32
+    while s < 70u32 {
+        assert native_vm_slab_alloc_slot(mut bm, 70u32) == s.to_i32()
+        remaining -= 1i32
+        assert native_vm_slab_count_free(bm, 70u32) == remaining
+        assert native_vm_slab_count_free(bm, 70u32) == vslab_t_count_free_reference(bm, 70u32)
+        s += 1u32
+    }
+    assert native_vm_slab_count_free(bm, 70u32) == 0i32
+    assert native_vm_slab_count_free(bm, 70u32) == vslab_t_count_free_reference(bm, 70u32)
+
+    // Garbage high bits in the last word are never counted.
+    let garbage: [u64; 2] = [0u64, 0xFFFFFFFFFFFFFFC0u64]
+    assert native_vm_slab_count_free(garbage, 70u32) == 0i32
+    assert native_vm_slab_count_free(garbage, 64u32) == 0i32
+    assert native_vm_slab_count_free(garbage, 65u32) == 0i32
+    assert native_vm_slab_count_free(garbage, 66u32) == 0i32
+
+    // Only bits 64..69 are valid; word 0 all zero, word 1 low 6 bits set.
+    let partial: [u64; 2] = [0u64, 0x000000000000003Fu64]
+    assert native_vm_slab_count_free(partial, 70u32) == 6i32
+    assert native_vm_slab_count_free(partial, 67u32) == 3i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Contiguous allocation across 64-bit word boundaries
+// ----------------------------------------------------------------------------
+
+test "vm_slab_bitmap alloc_contiguous across 64-bit word boundary" {
+    // total=128, word 0 slots 0..61 used, slots 62..63 free; word 1 slots
+    // 64..66 free, rest used.  Only run of length 5 is 62..66.
+    let bm: [u64; 2] = [0xC000000000000000u64, 0x0000000000000007u64]
+    assert native_vm_slab_alloc_contiguous(mut bm, 128u32, 5u32) == 62i32
+    assert bm[0] == 0u64
+    assert bm[1] == 0u64
+    assert native_vm_slab_count_free(bm, 128u32) == 0i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 128u32, 1u32) == -2i32
+    assert bm[0] == 0u64 && bm[1] == 0u64
+
+    // Free slots 63..65 across the boundary and allocate a 3-run.
+    assert native_vm_slab_free_slot(mut bm, 128u32, 63u32) == 0i32
+    assert native_vm_slab_free_slot(mut bm, 128u32, 64u32) == 0i32
+    assert native_vm_slab_free_slot(mut bm, 128u32, 65u32) == 0i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 128u32, 3u32) == 63i32
+    assert bm[0] == 0u64
+    assert bm[1] == 0u64
+
+    // Full free 128-slot bitmap: a 70-slot run spans words 0 and 1.
+    let full: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_vm_slab_alloc_contiguous(mut full, 128u32, 70u32) == 0i32
+    assert full[0] == 0u64
+    assert full[1] == 0xFFFFFFFFFFFFFFC0u64
+    assert native_vm_slab_count_free(full, 128u32) == 58i32
+
+    // On a 70-slot pool, trailing garbage bits must not extend a run past 69.
+    let partial: [u64; 2] = [0u64, 0xFFFFFFFFFFFFFFC0u64]
+    assert native_vm_slab_alloc_contiguous(mut partial, 70u32, 1u32) == -2i32
+    assert partial[0] == 0u64
+    assert partial[1] == 0xFFFFFFFFFFFFFFC0u64
+
+    // Low bits 64..69 valid: run of 6 fits exactly.
+    let tail: [u64; 2] = [0u64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_vm_slab_alloc_contiguous(mut tail, 70u32, 6u32) == 64i32
+    assert tail[1] == 0xFFFFFFFFFFFFFFC0u64
+    // Set valid bits free and check garbage bits are preserved after clearing.
+    let tail2: [u64; 2] = [0u64, 0xFFFFFFFFFFFFFFFFu64]
+    assert native_vm_slab_alloc_contiguous(mut tail2, 70u32, 6u32) == 64i32
+    assert tail2[0] == 0u64
+    assert tail2[1] == 0xFFFFFFFFFFFFFFC0u64
+}
+
+test "vm_slab_bitmap alloc_contiguous fragmented pool returns -2 untouched" {
+    // Alternating free/allocated slots: no run longer than 1.
+    let bm: [u64; 2] = [0xAAAAAAAAAAAAAAAAu64, 0xAAAAAAAAAAAAAAAAu64]
+    let w0 = bm[0]
+    let w1 = bm[1]
+    assert native_vm_slab_alloc_contiguous(mut bm, 128u32, 2u32) == -2i32
+    assert bm[0] == w0 && bm[1] == w1
+    assert native_vm_slab_alloc_contiguous(mut bm, 128u32, 5u32) == -2i32
+    assert bm[0] == w0 && bm[1] == w1
+
+    // Runs exist but shorter than requested: free bits 10..11 and 20..22.
+    let frag: [u64; 1] = [0x0000000000000000u64]
+    assert native_vm_slab_free_slot(mut frag, 64u32, 10u32) == 0i32
+    assert native_vm_slab_free_slot(mut frag, 64u32, 11u32) == 0i32
+    assert native_vm_slab_free_slot(mut frag, 64u32, 20u32) == 0i32
+    assert native_vm_slab_free_slot(mut frag, 64u32, 21u32) == 0i32
+    assert native_vm_slab_free_slot(mut frag, 64u32, 22u32) == 0i32
+    let frag_before = frag[0]
+    assert native_vm_slab_alloc_contiguous(mut frag, 64u32, 4u32) == -2i32
+    assert frag[0] == frag_before
+    assert native_vm_slab_alloc_contiguous(mut frag, 64u32, 3u32) == 20i32
+    assert vslab_t_range_all_free(frag, 10u32, 2u32)
+    assert !vslab_t_range_all_free(frag, 20u32, 3u32)
+}
+
+// ----------------------------------------------------------------------------
+// 4. OOB / zero / invalid parameter rejection
+// ----------------------------------------------------------------------------
+
+test "vm_slab_bitmap rejects invalid params and OOB slices without mutation" {
+    let bm: [u64; 1] = [0xFFFFFFFFFFFFFFFFu64]
+    let before = bm[0]
+    let empty: [u64; 0] = []
+
+    // total_slots = 0.
+    assert native_vm_slab_alloc_slot(mut bm, 0u32) == -1i32
+    assert native_vm_slab_free_slot(mut bm, 0u32, 0u32) == -1i32
+    assert native_vm_slab_count_free(bm, 0u32) == 0i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 0u32, 1u32) == -1i32
+    assert bm[0] == before
+
+    // total_slots needs more words than the slice has.
+    assert native_vm_slab_alloc_slot(mut bm, 65u32) == -1i32
+    assert native_vm_slab_free_slot(mut bm, 65u32, 0u32) == -1i32
+    assert native_vm_slab_count_free(bm, 65u32) == -1i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 65u32, 1u32) == -1i32
+    assert native_vm_slab_alloc_slot(mut bm, 0xFFFFFFFFu32) == -1i32
+    assert native_vm_slab_free_slot(mut bm, 0xFFFFFFFFu32, 0u32) == -1i32
+    assert native_vm_slab_count_free(bm, 0xFFFFFFFFu32) == -1i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 0xFFFFFFFFu32, 1u32) == -1i32
+    assert bm[0] == before
+
+    // Empty slices.
+    assert native_vm_slab_alloc_slot(mut empty, 0u32) == -1i32
+    assert native_vm_slab_alloc_slot(mut empty, 1u32) == -1i32
+    assert native_vm_slab_free_slot(mut empty, 0u32, 0u32) == -1i32
+    assert native_vm_slab_free_slot(mut empty, 1u32, 0u32) == -1i32
+    assert native_vm_slab_count_free(empty, 0u32) == 0i32
+    assert native_vm_slab_count_free(empty, 1u32) == -1i32
+    assert native_vm_slab_alloc_contiguous(mut empty, 1u32, 1u32) == -1i32
+
+    // slot >= total_slots.
+    assert native_vm_slab_free_slot(mut bm, 64u32, 64u32) == -1i32
+    assert native_vm_slab_free_slot(mut bm, 64u32, 0xFFFFFFFFu32) == -1i32
+    assert native_vm_slab_free_slot(mut bm, 1u32, 1u32) == -1i32
+    assert bm[0] == before
+
+    // run_len invalid (0 or > total_slots).
+    assert native_vm_slab_alloc_contiguous(mut bm, 64u32, 0u32) == -1i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 64u32, 65u32) == -1i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 64u32, 0xFFFFFFFFu32) == -1i32
+    assert native_vm_slab_alloc_contiguous(mut bm, 1u32, 2u32) == -1i32
+    assert bm[0] == before
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn vslab_t_zero_alloc_alloc(mut free_bits: [u64], total_slots: u32) -> i32 {
+    native_vm_slab_alloc_slot(mut free_bits, total_slots)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vslab_t_zero_alloc_free(
+    mut free_bits: [u64],
+    total_slots: u32,
+    slot: u32,
+) -> i32 {
+    native_vm_slab_free_slot(mut free_bits, total_slots, slot)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vslab_t_zero_alloc_count(free_bits: [u64], total_slots: u32) -> i32 {
+    native_vm_slab_count_free(free_bits, total_slots)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vslab_t_zero_alloc_contiguous(
+    mut free_bits: [u64],
+    total_slots: u32,
+    run_len: u32,
+) -> i32 {
+    native_vm_slab_alloc_contiguous(mut free_bits, total_slots, run_len)
+}
+
+test "vm_slab_bitmap kernels run under @budget(max_heap_allocs: 0)" {
+    let bm: [u64; 2] = [0xFFFFFFFFFFFFFFFFu64, 0xFFFFFFFFFFFFFFFFu64]
+    assert vslab_t_zero_alloc_count(bm, 70u32) == 70i32
+    assert vslab_t_zero_alloc_alloc(mut bm, 70u32) == 0i32
+    assert vslab_t_zero_alloc_alloc(mut bm, 70u32) == 1i32
+    assert vslab_t_zero_alloc_count(bm, 70u32) == 68i32
+    assert vslab_t_zero_alloc_free(mut bm, 70u32, 0u32) == 0i32
+    assert vslab_t_zero_alloc_free(mut bm, 70u32, 0u32) == -2i32
+    assert vslab_t_zero_alloc_alloc(mut bm, 70u32) == 0i32
+    assert vslab_t_zero_alloc_alloc(mut bm, 70u32) == 2i32
+
+    let contig: [u64; 2] = [0xC000000000000000u64, 0x0000000000000007u64]
+    assert vslab_t_zero_alloc_contiguous(mut contig, 128u32, 5u32) == 62i32
+    assert vslab_t_zero_alloc_count(contig, 128u32) == 0i32
+    assert vslab_t_zero_alloc_contiguous(mut contig, 128u32, 1u32) == -2i32
+}

@@ -1,0 +1,229 @@
+namespace ps3_vm
+
+// ============================================================================
+// Portable PS3 virtual-memory slab free/allocated bitmap kernels
+//
+// Bit convention: bit 1 = FREE slot, bit 0 = ALLOCATED slot.  The bitmap is a
+// flat `[u64]` slice; `words = (total_slots + 63) / 64`.  Trailing bits at
+// indexes >= total_slots in the final word are ignored and never modified.
+//
+// Every kernel is 100% hardware-agnostic and portable across all CPUs and
+// operating systems: it operates only on portable flat slices and portable
+// integer primitives, with zero heap allocation and explicit bounds validation
+// before touching memory.
+// ============================================================================
+
+// Build a mask of the lowest `valid_bits` bits (`valid_bits` in 1..=64).
+@inline
+@overflow(wrap)
+priv fn vslab_k_valid_mask(valid_bits: u64) -> u64 {
+    if valid_bits >= 64u64 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << valid_bits) - 1u64
+    }
+}
+
+// Clear `count` contiguous bits starting at `start_bit`.
+@inline
+@overflow(wrap)
+priv fn vslab_k_clear_range(mut free_bits: [u64], start_bit: u64, count: u64) {
+    let end_bit = start_bit + count
+    let first_word = start_bit >> 6u64
+    let last_word = (end_bit - 1u64) >> 6u64
+    let w = first_word
+    while w <= last_word {
+        let word_base = w << 6u64
+        let lo = if start_bit > word_base {
+            start_bit - word_base
+        } else {
+            0u64
+        }
+        let hi = if end_bit < word_base + 64u64 {
+            end_bit - word_base
+        } else {
+            64u64
+        }
+        let lo_mask = if lo == 0u64 {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            0xFFFFFFFFFFFFFFFFu64 << lo
+        }
+        let hi_mask = vslab_k_valid_mask(hi)
+        let mask = lo_mask & hi_mask
+        free_bits[w] = free_bits[w] & (mask ^ 0xFFFFFFFFFFFFFFFFu64)
+        w += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1. Allocate one slot from the free bitmap
+//
+// Scans words in ascending order, masking trailing bits past `total_slots` in
+// the final word.  On the first non-zero masked word, clears its lowest set
+// bit and returns the slot index.  Returns -2 when no slot is free, or -1 on
+// invalid/OOB parameters (with the bitmap untouched).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_slab_alloc_slot(mut free_bits: [u64], total_slots: u32) -> i32 {
+    if total_slots == 0u32 {
+        return -1i32
+    }
+    let total = total_slots.to_u64()
+    let words = (total + 63u64) >> 6u64
+    if free_bits.len() < words {
+        return -1i32
+    }
+    let w: u64 = 0u64
+    while w < words {
+        let word_base = w << 6u64
+        let rem = total - word_base
+        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
+        let mask = vslab_k_valid_mask(valid_bits)
+        let masked = free_bits[w] & mask
+        if masked != 0u64 {
+            let bit = std.u64.trailing_zeros(masked)
+            free_bits[w] = free_bits[w] & ((1u64 << bit) ^ 0xFFFFFFFFFFFFFFFFu64)
+            return (word_base + bit).to_i32()
+        }
+        w += 1u64
+    }
+    -2i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. Free one slot into the bitmap
+//
+// Sets the bit for `slot`.  Returns 0 on success, -2 on a double-free (bit is
+// already set) without modifying the bitmap, or -1 on invalid/OOB parameters.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_slab_free_slot(
+    mut free_bits: [u64],
+    total_slots: u32,
+    slot: u32,
+) -> i32 {
+    if total_slots == 0u32 {
+        return -1i32
+    }
+    let total = total_slots.to_u64()
+    let words = (total + 63u64) >> 6u64
+    if free_bits.len() < words {
+        return -1i32
+    }
+    if slot >= total_slots {
+        return -1i32
+    }
+    let w = slot.to_u64() >> 6u64
+    let b = slot.to_u64() & 63u64
+    let mask = 1u64 << b
+    if (free_bits[w] & mask) != 0u64 {
+        return -2i32
+    }
+    free_bits[w] = free_bits[w] | mask
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. Count free slots in the bitmap
+//
+// Sums popcount over the required words, masking trailing bits past
+// `total_slots` in the final word.  Returns 0 when `total_slots == 0`, or -1
+// when the bitmap is too small.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_slab_count_free(free_bits: [u64], total_slots: u32) -> i32 {
+    let total = total_slots.to_u64()
+    let words = (total + 63u64) >> 6u64
+    if free_bits.len() < words {
+        return -1i32
+    }
+    if total_slots == 0u32 {
+        return 0i32
+    }
+    let free_count: u64 = 0u64
+    let w: u64 = 0u64
+    while w < words {
+        let word_base = w << 6u64
+        let rem = total - word_base
+        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
+        let mask = vslab_k_valid_mask(valid_bits)
+        let masked = free_bits[w] & mask
+        free_count += std.u64.popcount(masked)
+        w += 1u64
+    }
+    free_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// 4. Allocate the lowest contiguous run of free slots
+//
+// Finds the lowest starting slot `s` such that all `run_len` bits in
+// `s..s+run_len` are 1, clears those bits, and returns `s`.  Returns -2 when
+// no run fits (bitmap untouched), or -1 on invalid/OOB parameters.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_vm_slab_alloc_contiguous(
+    mut free_bits: [u64],
+    total_slots: u32,
+    run_len: u32,
+) -> i32 {
+    if total_slots == 0u32 || run_len == 0u32 || run_len > total_slots {
+        return -1i32
+    }
+    let total = total_slots.to_u64()
+    let words = (total + 63u64) >> 6u64
+    if free_bits.len() < words {
+        return -1i32
+    }
+    let req = run_len.to_u64()
+    let run_start: u64 = 0u64
+    let run_len_cur: u64 = 0u64
+    let w: u64 = 0u64
+    while w < words {
+        let word_base = w << 6u64
+        let rem = total - word_base
+        let valid_bits = if rem >= 64u64 { 64u64 } else { rem }
+        let mask = vslab_k_valid_mask(valid_bits)
+        let free = free_bits[w] & mask
+        let pos: u64 = 0u64
+        while pos < valid_bits {
+            let shifted = free >> pos
+            if shifted == 0u64 {
+                run_len_cur = 0u64
+                break
+            }
+            let zeros = std.u64.trailing_zeros(shifted)
+            if zeros > 0u64 {
+                run_len_cur = 0u64
+                pos += zeros
+            }
+            if pos >= valid_bits {
+                break
+            }
+            let ones_shifted = free >> pos
+            let raw_ones = std.u64.trailing_zeros(ones_shifted ^ 0xFFFFFFFFFFFFFFFFu64)
+            let avail = valid_bits - pos
+            let run = if raw_ones > avail { avail } else { raw_ones }
+            if run_len_cur == 0u64 {
+                run_start = word_base + pos
+            }
+            run_len_cur += run
+            if run_len_cur >= req {
+                vslab_k_clear_range(mut free_bits, run_start, req)
+                return run_start.to_i32()
+            }
+            pos += run
+        }
+        w += 1u64
+    }
+    -2i32
+}

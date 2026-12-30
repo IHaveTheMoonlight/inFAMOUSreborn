@@ -175,40 +175,6 @@ void        spu_coh_notify_write(uint32_t addr);
         }                                                                     \
     } while (0)
 
-/* Out-of-line cold coherent-write helpers taking raw value by value so the
- * fast path keeps values in registers and callers' L1i footprint stays compact. */
-static PPU_MEM_NOINLINE void vm_write8_coh_slow_(uint32_t addr, uint8_t raw)
-{
-    spu_lockline_lock();
-    memcpy(vm_ptr8(addr), &raw, 1);
-    spu_coh_notify_write(addr);
-    spu_lockline_unlock();
-}
-
-static PPU_MEM_NOINLINE void vm_write16_coh_slow_(uint32_t addr, uint16_t raw)
-{
-    spu_lockline_lock();
-    memcpy(vm_ptr8(addr), &raw, sizeof(raw));
-    spu_coh_notify_write(addr);
-    spu_lockline_unlock();
-}
-
-static PPU_MEM_NOINLINE void vm_write32_coh_slow_(uint32_t addr, uint32_t raw)
-{
-    spu_lockline_lock();
-    memcpy(vm_ptr8(addr), &raw, sizeof(raw));
-    spu_coh_notify_write(addr);
-    spu_lockline_unlock();
-}
-
-static PPU_MEM_NOINLINE void vm_write64_coh_slow_(uint32_t addr, uint64_t raw)
-{
-    spu_lockline_lock();
-    memcpy(vm_ptr8(addr), &raw, sizeof(raw));
-    spu_coh_notify_write(addr);
-    spu_lockline_unlock();
-}
-
 /* ---------------------------------------------------------------------------
  * Write-watch hook for the INLINE writers.
  *
@@ -235,45 +201,109 @@ void ps3_ww_report_inline(uint32_t addr, uint64_t val, int width);
         }                                                                     \
     } while (0)
 
-static inline void vm_write8(uint32_t addr, uint8_t val)
+/* Cold path of the inline writers: write-watch, SPU lock-line coherence and,
+ * for 32/64-bit stores, the PPU reservation break.  Kept out of line so the
+ * inline fast path is just its gates plus the plain store.  The gates
+ * short-circuit cheap globals first so the cross-TU coherence check is skipped
+ * entirely while a diagnostic watch or reservation mode is active. */
+static PPU_MEM_NOINLINE void vm_write8_slow_(uint32_t addr, uint8_t val)
 {
     PS3_WW_CHECK(addr, val, 1);
-    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr)))
-        vm_write8_coh_slow_(addr, val);
-    else
+    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr))) {
+        spu_lockline_lock();
         *vm_ptr8(addr) = val;
+        spu_coh_notify_write(addr);
+        spu_lockline_unlock();
+    } else {
+        *vm_ptr8(addr) = val;
+    }
+}
+
+static PPU_MEM_NOINLINE void vm_write16_slow_(uint32_t addr, uint16_t val)
+{
+    PS3_WW_CHECK(addr, val, 2);
+    uint16_t raw = ps3_bswap16(val);
+    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr))) {
+        spu_lockline_lock();
+        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
+        spu_coh_notify_write(addr);
+        spu_lockline_unlock();
+    } else {
+        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
+    }
+}
+
+static PPU_MEM_NOINLINE void vm_write32_slow_(uint32_t addr, uint32_t val)
+{
+    PS3_WW_CHECK(addr, val, 4);
+    uint32_t raw = ps3_bswap32(val);
+    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr))) {
+        spu_lockline_lock();
+        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
+        spu_coh_notify_write(addr);
+        spu_lockline_unlock();
+    } else {
+        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0))
+        ppu_resv_break_store(addr);
+}
+
+static PPU_MEM_NOINLINE void vm_write64_slow_(uint32_t addr, uint64_t val)
+{
+    PS3_WW_CHECK(addr, val, 8);
+    uint64_t raw = ps3_bswap64(val);
+    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr))) {
+        spu_lockline_lock();
+        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
+        spu_coh_notify_write(addr);
+        spu_lockline_unlock();
+    } else {
+        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
+    }
+    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0))
+        ppu_resv_break_store(addr);
+}
+
+static inline void vm_write8(uint32_t addr, uint8_t val)
+{
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || spu_coh_is_reserved(addr))) {
+        vm_write8_slow_(addr, val);
+        return;
+    }
+    *vm_ptr8(addr) = val;
 }
 
 static inline void vm_write16(uint32_t addr, uint16_t val)
 {
-    PS3_WW_CHECK(addr, val, 2);
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || spu_coh_is_reserved(addr))) {
+        vm_write16_slow_(addr, val);
+        return;
+    }
     uint16_t raw = ps3_bswap16(val);
-    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr)))
-        vm_write16_coh_slow_(addr, raw);
-    else
-        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
+    memcpy(vm_ptr8(addr), &raw, sizeof(raw));
 }
 
 static inline void vm_write32(uint32_t addr, uint32_t val)
 {
-    PS3_WW_CHECK(addr, val, 4);
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         spu_coh_is_reserved(addr))) {
+        vm_write32_slow_(addr, val);
+        return;
+    }
     uint32_t raw = ps3_bswap32(val);
-    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr)))
-        vm_write32_coh_slow_(addr, raw);
-    else
-        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(addr);
+    memcpy(vm_ptr8(addr), &raw, sizeof(raw));
 }
 
 static inline void vm_write64(uint32_t addr, uint64_t val)
 {
-    PS3_WW_CHECK(addr, val, 8);
+    if (PPU_MEM_UNLIKELY(g_ww_hi != 0u || g_resv_store_active > 0 ||
+                         spu_coh_is_reserved(addr))) {
+        vm_write64_slow_(addr, val);
+        return;
+    }
     uint64_t raw = ps3_bswap64(val);
-    if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(addr)))
-        vm_write64_coh_slow_(addr, raw);
-    else
-        memcpy(vm_ptr8(addr), &raw, sizeof(raw));
-    if (PPU_MEM_UNLIKELY(g_resv_store_active > 0)) ppu_resv_break_store(addr);
+    memcpy(vm_ptr8(addr), &raw, sizeof(raw));
 }
 
 static inline void vm_write_f32(uint32_t addr, float val)
@@ -309,7 +339,7 @@ static inline int vm_block_first_reserved(uint32_t guest_dst, size_t len, uint32
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
     for (uint32_t line = first; ; line += 128u) {
-        if (spu_coh_is_reserved(line)) {
+        if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(line))) {
             if (first_hit) *first_hit = line;
             return 1;
         }
@@ -330,7 +360,7 @@ static inline void vm_block_notify_from(uint32_t first_hit, uint32_t guest_dst, 
     spu_coh_notify_write(first_hit);
     if (first_hit == last) return;
     for (uint32_t line = first_hit + 128u; ; line += 128u) {
-        if (spu_coh_is_reserved(line)) spu_coh_notify_write(line);
+        if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(line))) spu_coh_notify_write(line);
         if (line == last) break;
     }
 }
@@ -340,35 +370,47 @@ static inline void vm_block_notify(uint32_t guest_dst, size_t len)
     uint32_t first = guest_dst & ~127u;
     uint32_t last  = (uint32_t)(guest_dst + (len - 1)) & ~127u;
     for (uint32_t line = first; ; line += 128u) {
-        if (spu_coh_is_reserved(line)) spu_coh_notify_write(line);
+        if (PPU_MEM_UNLIKELY(spu_coh_is_reserved(line))) spu_coh_notify_write(line);
         if (line == last) break;
     }
+}
+
+static PPU_MEM_NOINLINE void vm_memcpy_to_reserved_(uint32_t guest_dst, const void* host_src,
+                                                   size_t len, uint32_t first_hit)
+{
+    spu_lockline_lock();
+    memcpy(vm_ptr8(guest_dst), host_src, len);
+    vm_block_notify_from(first_hit, guest_dst, len);
+    spu_lockline_unlock();
+}
+
+static PPU_MEM_NOINLINE void vm_memset_reserved_(uint32_t guest_dst, int val,
+                                                 size_t len, uint32_t first_hit)
+{
+    spu_lockline_lock();
+    memset(vm_ptr8(guest_dst), val, len);
+    vm_block_notify_from(first_hit, guest_dst, len);
+    spu_lockline_unlock();
 }
 
 static inline void vm_memcpy_to(uint32_t guest_dst, const void* host_src, size_t len)
 {
     uint32_t first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(guest_dst, len, &first_hit))) {
-        spu_lockline_lock();
-        memcpy(vm_ptr8(guest_dst), host_src, len);
-        vm_block_notify_from(first_hit, guest_dst, len);
-        spu_lockline_unlock();
-    } else {
-        memcpy(vm_ptr8(guest_dst), host_src, len);
+        vm_memcpy_to_reserved_(guest_dst, host_src, len, first_hit);
+        return;
     }
+    memcpy(vm_ptr8(guest_dst), host_src, len);
 }
 
 static inline void vm_memset(uint32_t guest_dst, int val, size_t len)
 {
     uint32_t first_hit = 0;
     if (PPU_MEM_UNLIKELY(vm_block_first_reserved(guest_dst, len, &first_hit))) {
-        spu_lockline_lock();
-        memset(vm_ptr8(guest_dst), val, len);
-        vm_block_notify_from(first_hit, guest_dst, len);
-        spu_lockline_unlock();
-    } else {
-        memset(vm_ptr8(guest_dst), val, len);
+        vm_memset_reserved_(guest_dst, val, len, first_hit);
+        return;
     }
+    memset(vm_ptr8(guest_dst), val, len);
 }
 
 /* ---------------------------------------------------------------------------

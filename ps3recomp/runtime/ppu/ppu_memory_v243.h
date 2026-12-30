@@ -60,7 +60,8 @@ typedef struct ppu__v16_tmp { uint64_t lo, hi; } __attribute__((aligned(16))) pp
 #endif
 static inline int ppu__v243a_pick(void) {
     int s = g_v243a_sel;
-    return s == 3 || (s > 0 && (g_ab_phase & 1) == s - 1);
+    if (PPU_V243_LIKELY(s == 3)) return 1;   /* default: lean always, no g_ab_phase load */
+    return s > 0 && (g_ab_phase & 1) == s - 1;
 }
 #define V243A_PICK() ppu__v243a_pick()
 static inline uint8_t ppu__ld8L(uint8_t* b, uint32_t x) { return b[x]; }
@@ -91,7 +92,7 @@ static inline void ppu__st64L(uint8_t* PPU_V243_RESTRICT b, uint32_t x, uint64_t
 }
 /* Copy src into a local only on the cold path so caller's register-cached __m128i _t does not escape into
  * PPU_SLOW_STVX, eliminating the hot-path stack spill + store-to-load forwarding reload. */
-static inline void ppu__stvx16L(uint8_t* b, uint32_t ea, const void* src) {
+static inline void ppu__stvx16L(uint8_t* PPU_V243_RESTRICT b, uint32_t ea, const void* src) {
     uint32_t x = ea & ~0xFu;
     if (PPU_V243_LIKELY(!(g_v243a_stflag[x >> 7] & 3u))) { memcpy(b + x, src, 16); return; }
     ppu__v16_tmp_t tmp;

@@ -1,0 +1,368 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Fast portable RSX BC2/DXT3, BC4/ATI1 & BC5/ATI2 (3Dc normal-map) decoders
+//
+// Hardware-agnostic, zero-allocation implementations using only portable
+// `std.bytes`, `std.f32` and `std.u32` operations. No architecture- or
+// vendor-specific intrinsics are used.
+//
+// Block layouts (little-endian):
+//   BC2/DXT3 (16 bytes): 64-bit explicit 4-bit alpha nibbles
+//                        | c0 u16 | c1 u16 | 16 x 2-bit color indices
+//   BC4/ATI1 (8 bytes):  a0 u8 | a1 u8 | 48-bit 3-bit alpha indices
+//   BC5/ATI2 (16 bytes): 8-byte BC4 X block | 8-byte BC4 Y block
+//
+// Color endpoints are RGB565 expanded to RGB888 by exact bit replication:
+//   R8 = (R5 << 3) | (R5 >> 2)
+//   G8 = (G6 << 2) | (G6 >> 4)
+//   B8 = (B5 << 3) | (B5 >> 2)
+//
+// BC2 explicit alpha nibbles expand as (a4 << 4) | a4, and its color block
+// always uses 4-color interpolation even when c0 <= c1. BC4 supports the
+// 8-level (a0 > a1) and 6-level + {0, 255} (a0 <= a1) alpha modes.
+//
+// BC5 reconstructs tangent-space Z from X/Y:
+//   nx = (x / 255) * 2 - 1
+//   ny = (y / 255) * 2 - 1
+//   nz = sqrt(max(0, 1 - nx*nx - ny*ny))
+//   z8 = clamp(round((nz * 0.5 + 0.5) * 255), 0, 255)
+//
+// All decoders validate every slice bound before writing and return -1 on
+// OOB/invalid input without touching output.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Expand RGB565 to packed 24-bit RGB (R in byte 0, G in byte 1, B in byte 2).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_norm_rgb565_to_rgb(c: u16) -> u32 {
+    let v = c.to_u32()
+    let r5 = (v >> 11u32) & 0x1Fu32
+    let g6 = (v >> 5u32) & 0x3Fu32
+    let b5 = v & 0x1Fu32
+    let r = (r5 << 3u32) | (r5 >> 2u32)
+    let g = (g6 << 2u32) | (g6 >> 4u32)
+    let b = (b5 << 3u32) | (b5 >> 2u32)
+    r | (g << 8u32) | (b << 16u32)
+}
+
+// ----------------------------------------------------------------------------
+// Build the 4-entry color palette used by BC2 and BC3. Always 4-color
+// interpolation regardless of the relative ordering of c0 and c1.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_norm_color_palette_4(c0: u16, c1: u16) -> [u32; 4] {
+    let p0 = bc_norm_rgb565_to_rgb(c0)
+    let p1 = bc_norm_rgb565_to_rgb(c1)
+    let r0 = p0 & 0xFFu32
+    let g0 = (p0 >> 8u32) & 0xFFu32
+    let b0 = (p0 >> 16u32) & 0xFFu32
+    let r1 = p1 & 0xFFu32
+    let g1 = (p1 >> 8u32) & 0xFFu32
+    let b1 = (p1 >> 16u32) & 0xFFu32
+    let p2 = ((2u32 * r0 + r1 + 1u32) / 3u32)
+        | (((2u32 * g0 + g1 + 1u32) / 3u32) << 8u32)
+        | (((2u32 * b0 + b1 + 1u32) / 3u32) << 16u32)
+    let p3 = ((r0 + 2u32 * r1 + 1u32) / 3u32)
+        | (((g0 + 2u32 * g1 + 1u32) / 3u32) << 8u32)
+        | (((b0 + 2u32 * b1 + 1u32) / 3u32) << 16u32)
+    [p0, p1, p2, p3]
+}
+
+// ----------------------------------------------------------------------------
+// Build the 8-entry BC4/BC5 alpha palette (raw 0..255 values).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_norm_alpha_palette(a0: u32, a1: u32) -> [u8; 8] {
+    let pal: [u8; 8] = [0u8; 8]
+    pal[0] = a0.to_u8()
+    pal[1] = a1.to_u8()
+    if a0 > a1 {
+        pal[2] = ((6u32 * a0 + a1) / 7u32).to_u8()
+        pal[3] = ((5u32 * a0 + 2u32 * a1) / 7u32).to_u8()
+        pal[4] = ((4u32 * a0 + 3u32 * a1) / 7u32).to_u8()
+        pal[5] = ((3u32 * a0 + 4u32 * a1) / 7u32).to_u8()
+        pal[6] = ((2u32 * a0 + 5u32 * a1) / 7u32).to_u8()
+        pal[7] = ((a0 + 6u32 * a1) / 7u32).to_u8()
+    } else {
+        pal[2] = ((4u32 * a0 + a1) / 5u32).to_u8()
+        pal[3] = ((3u32 * a0 + 2u32 * a1) / 5u32).to_u8()
+        pal[4] = ((2u32 * a0 + 3u32 * a1) / 5u32).to_u8()
+        pal[5] = ((a0 + 4u32 * a1) / 5u32).to_u8()
+        pal[6] = 0u8
+        pal[7] = 255u8
+    }
+    pal
+}
+
+// ----------------------------------------------------------------------------
+// Core BC4 block decode into 16 contiguous u8 texels. Caller guarantees
+// `block` has 8 readable bytes at `block_off` and `out_r8` has 16 writable
+// bytes at `out_off`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn bc_norm_bc4_block_core(
+    block: [u8],
+    block_off: u64,
+    mut out_r8: [u8],
+    out_off: u64,
+) {
+    let a0 = block[block_off].to_u32()
+    let a1 = block[block_off + 1u64].to_u32()
+    let lo = std.bytes.load_u32_le(block, block_off + 2u64).to_u64()
+    let hi = std.bytes.load_u16_le(block, block_off + 6u64).to_u64()
+    let bits = lo | (hi << 32u64)
+    let pal = bc_norm_alpha_palette(a0, a1)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let idx = (bits >> (i * 3u64)) & 7u64
+        out_r8[out_off + i] = pal[idx]
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Core BC2 block decode into 64 contiguous RGBA8 bytes. Caller guarantees
+// `block` has 16 readable bytes and `out_rgba` has 64 writable bytes.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn bc_norm_bc2_block_core(block: [u8], mut out_rgba: [u8]) {
+    let alpha_bits = std.bytes.load_u64_le(block, 0u64)
+    let c0 = std.bytes.load_u16_le(block, 8u64)
+    let c1 = std.bytes.load_u16_le(block, 10u64)
+    let color_bits = std.bytes.load_u32_le(block, 12u64)
+    let cpal = bc_norm_color_palette_4(c0, c1)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let a4 = ((alpha_bits >> (i * 4u64)) & 0xFu64).to_u32()
+        let a8 = (a4 << 4u32) | a4
+        let ci = ((color_bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+        let px = cpal[ci] | (a8 << 24u32)
+        std.bytes.store_u32_le_slice(mut out_rgba, i * 4u64, px)
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Reconstruct the tangent-space Z byte from decoded BC5 X/Y texels.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_norm_reconstruct_z8(x: u32, y: u32) -> u8 {
+    let nx = (x.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+    let ny = (y.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+    let nz2 = 1.0f32 - nx * nx - ny * ny
+    let nz = std.f32.sqrt(std.f32.max(0.0f32, nz2))
+    let zf = std.f32.clamp(
+        std.f32.round((nz * 0.5f32 + 0.5f32) * 255.0f32),
+        0.0f32,
+        255.0f32,
+    )
+    zf.to_u32().to_u8()
+}
+
+// ----------------------------------------------------------------------------
+// Core BC5 block decode into 64 contiguous RGBA8 bytes. Caller guarantees
+// `block` has 16 readable bytes at `block_off` and `out_rgba` has 64 writable
+// bytes at `out_off`.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn bc_norm_bc5_block_core(
+    block: [u8],
+    block_off: u64,
+    mut out_rgba: [u8],
+    out_off: u64,
+) {
+    let xs: [u8; 16] = [0u8; 16]
+    let ys: [u8; 16] = [0u8; 16]
+    bc_norm_bc4_block_core(block, block_off, mut xs, 0u64)
+    bc_norm_bc4_block_core(block, block_off + 8u64, mut ys, 0u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let x = xs[i].to_u32()
+        let y = ys[i].to_u32()
+        let z8 = bc_norm_reconstruct_z8(x, y)
+        let px = x | (y << 8u32) | (z8.to_u32() << 16u32) | 0xFF000000u32
+        std.bytes.store_u32_le_slice(mut out_rgba, out_off + i * 4u64, px)
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Decode a single BC2/DXT3 16-byte block into 16 RGBA8 pixels.
+//
+// Returns 1 on success, or -1 when `block.len() < 16` or
+// `out_rgba.len() < 64` (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc2_block(block: [u8], mut out_rgba: [u8]) -> i32 {
+    if block.len() < 16u64 || out_rgba.len() < 64u64 {
+        return -1i32
+    }
+    bc_norm_bc2_block_core(block, mut out_rgba)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Decode a single BC4/ATI1 8-byte block into 16 u8 texels.
+//
+// Returns 1 on success, or -1 when `block.len() < 8` or `out_r8.len() < 16`
+// (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc4_block(block: [u8], mut out_r8: [u8]) -> i32 {
+    if block.len() < 8u64 || out_r8.len() < 16u64 {
+        return -1i32
+    }
+    bc_norm_bc4_block_core(block, 0u64, mut out_r8, 0u64)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Decode a single BC5/ATI2 16-byte block into 16 RGBA8 tangent-space normal
+// pixels `(x, y, z8, 255)`.
+//
+// Returns 1 on success, or -1 when `block.len() < 16` or
+// `out_rgba.len() < 64` (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc5_normal_block(block: [u8], mut out_rgba: [u8]) -> i32 {
+    if block.len() < 16u64 || out_rgba.len() < 64u64 {
+        return -1i32
+    }
+    bc_norm_bc5_block_core(block, 0u64, mut out_rgba, 0u64)
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Shared BC5 surface validation for tightly packed source blocks.
+//
+// Returns (blocks_x, blocks_y, dst_pitch), or all zeros when any dimension,
+// pitch, or slice bound is invalid.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn bc_norm_surface_validate(
+    blocks: [u8],
+    width: u32,
+    height: u32,
+    dst_rgba: [u8],
+    dst_pitch: u32,
+) -> (u64, u64, u64) {
+    if width == 0u32 || height == 0u32 {
+        return (0u64, 0u64, 0u64)
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w * h > 0x7FFFFFFFu64 {
+        return (0u64, 0u64, 0u64)
+    }
+    let bw = (w + 3u64) >> 2u64
+    let bh = (h + 3u64) >> 2u64
+    let src_row_bytes = bw * 16u64
+    let dst_row_bytes = w * 4u64
+    let dp = dst_pitch.to_u64()
+    if dp < dst_row_bytes {
+        return (0u64, 0u64, 0u64)
+    }
+    let src_need = bh * src_row_bytes
+    let dst_need = (h - 1u64) * dp + dst_row_bytes
+    if blocks.len() < src_need || dst_rgba.len() < dst_need {
+        return (0u64, 0u64, 0u64)
+    }
+    (bw, bh, dp)
+}
+
+// ----------------------------------------------------------------------------
+// Copy the clipped rows/columns of one decoded 4x4 RGBA8 block into a pitched
+// destination surface.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn bc_norm_blit_clipped(
+    px: [u8],
+    mut dst_rgba: [u8],
+    dst_off: u64,
+    dst_pitch: u64,
+    rows: u32,
+    cols: u32,
+) {
+    let py: u32 = 0u32
+    while py < rows {
+        let srow = py.to_u64() * 16u64
+        let drow = dst_off + py.to_u64() * dst_pitch
+        if cols == 4u32 {
+            let lo = std.bytes.load_u64_le(px, srow)
+            let hi = std.bytes.load_u64_le(px, srow + 8u64)
+            std.bytes.store_u64_le_slice(mut dst_rgba, drow, lo)
+            std.bytes.store_u64_le_slice(mut dst_rgba, drow + 8u64, hi)
+        } else {
+            let x: u32 = 0u32
+            while x < cols {
+                let p = std.bytes.load_u32_le(px, srow + x.to_u64() * 4u64)
+                std.bytes.store_u32_le_slice(mut dst_rgba, drow + x.to_u64() * 4u64, p)
+                x += 1u32
+            }
+        }
+        py += 1u32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Decode a full BC5/ATI2 compressed surface into a pitched RGBA8 normal map.
+//
+// Source blocks are tightly packed: `ceil(width / 4) * 16` bytes per block
+// row. Handles dimensions that are not multiples of 4 by clipping edge blocks.
+// `dst_pitch` is the RGBA8 pixel-row stride in bytes.
+//
+// Returns 1 on success, or -1 on zero dimensions, invalid pitch, slice OOB,
+// or i32 pixel-count overflow (nothing is written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_decode_bc5_surface(
+    blocks: [u8],
+    width: u32,
+    height: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    let (bw, bh, dp) = bc_norm_surface_validate(blocks, width, height, dst_rgba, dst_pitch)
+    if bw == 0u64 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let scratch: [u8; 64] = [0u8; 64]
+    let by: u64 = 0u64
+    while by < bh {
+        let y0 = by << 2u64
+        let rows = if h - y0 < 4u64 { (h - y0).to_u32() } else { 4u32 }
+        let bx: u64 = 0u64
+        while bx < bw {
+            let s_off = (by * bw + bx) * 16u64
+            bc_norm_bc5_block_core(blocks, s_off, mut scratch, 0u64)
+            let x0 = bx << 2u64
+            let cols = if w - x0 < 4u64 { (w - x0).to_u32() } else { 4u32 }
+            let d_off = y0 * dp + x0 * 4u64
+            bc_norm_blit_clipped(scratch, mut dst_rgba, d_off, dp, rows, cols)
+            bx += 1u64
+        }
+        by += 1u64
+    }
+    1i32
+}

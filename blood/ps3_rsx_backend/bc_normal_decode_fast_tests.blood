@@ -1,0 +1,712 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// bc_normal_decode_fast.blood (BC2/DXT3, BC4/ATI1 & BC5/ATI2)
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn bc5_t_put_u16_le(mut buf: [u8], off: u64, v: u16) {
+    let u = v.to_u32()
+    buf[off] = (u & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn bc5_t_put_u32_le(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+@inline
+@overflow(wrap)
+priv fn bc5_t_put_u64_le(mut buf: [u8], off: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        buf[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u32().to_u8()
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bc5_t_make_bc4(
+    mut buf: [u8],
+    off: u64,
+    a0: u8,
+    a1: u8,
+    bits: u64,
+) {
+    buf[off] = a0
+    buf[off + 1u64] = a1
+    let i: u64 = 0u64
+    while i < 6u64 {
+        buf[off + 2u64 + i] = ((bits >> (i * 8u64)) & 0xFFu64).to_u32().to_u8()
+        i += 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bc5_t_make_bc2(
+    mut buf: [u8],
+    off: u64,
+    alpha_bits: u64,
+    c0: u16,
+    c1: u16,
+    color_bits: u32,
+) {
+    bc5_t_put_u64_le(mut buf, off, alpha_bits)
+    bc5_t_put_u16_le(mut buf, off + 8u64, c0)
+    bc5_t_put_u16_le(mut buf, off + 10u64, c1)
+    bc5_t_put_u32_le(mut buf, off + 12u64, color_bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn bc5_t_make_bc5(
+    mut buf: [u8],
+    off: u64,
+    x_a0: u8,
+    x_a1: u8,
+    x_bits: u64,
+    y_a0: u8,
+    y_a1: u8,
+    y_bits: u64,
+) {
+    bc5_t_make_bc4(mut buf, off, x_a0, x_a1, x_bits)
+    bc5_t_make_bc4(mut buf, off + 8u64, y_a0, y_a1, y_bits)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc5_t_rgb565(c: u16) -> u32 {
+    let v = c.to_u32()
+    let r5 = (v >> 11u32) & 0x1Fu32
+    let g6 = (v >> 5u32) & 0x3Fu32
+    let b5 = v & 0x1Fu32
+    let r = (r5 << 3u32) | (r5 >> 2u32)
+    let g = (g6 << 2u32) | (g6 >> 4u32)
+    let b = (b5 << 3u32) | (b5 >> 2u32)
+    r | (g << 8u32) | (b << 16u32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc5_t_ref_color_pal4(c0: u16, c1: u16) -> [u32; 4] {
+    let p0 = bc5_t_rgb565(c0)
+    let p1 = bc5_t_rgb565(c1)
+    let r0 = p0 & 0xFFu32
+    let g0 = (p0 >> 8u32) & 0xFFu32
+    let b0 = (p0 >> 16u32) & 0xFFu32
+    let r1 = p1 & 0xFFu32
+    let g1 = (p1 >> 8u32) & 0xFFu32
+    let b1 = (p1 >> 16u32) & 0xFFu32
+    let p2 = ((2u32 * r0 + r1 + 1u32) / 3u32)
+        | (((2u32 * g0 + g1 + 1u32) / 3u32) << 8u32)
+        | (((2u32 * b0 + b1 + 1u32) / 3u32) << 16u32)
+    let p3 = ((r0 + 2u32 * r1 + 1u32) / 3u32)
+        | (((g0 + 2u32 * g1 + 1u32) / 3u32) << 8u32)
+        | (((b0 + 2u32 * b1 + 1u32) / 3u32) << 16u32)
+    [p0, p1, p2, p3]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bc5_t_ref_alpha_pal(a0: u32, a1: u32) -> [u8; 8] {
+    let pal: [u8; 8] = [0u8; 8]
+    pal[0] = a0.to_u8()
+    pal[1] = a1.to_u8()
+    if a0 > a1 {
+        pal[2] = ((6u32 * a0 + a1) / 7u32).to_u8()
+        pal[3] = ((5u32 * a0 + 2u32 * a1) / 7u32).to_u8()
+        pal[4] = ((4u32 * a0 + 3u32 * a1) / 7u32).to_u8()
+        pal[5] = ((3u32 * a0 + 4u32 * a1) / 7u32).to_u8()
+        pal[6] = ((2u32 * a0 + 5u32 * a1) / 7u32).to_u8()
+        pal[7] = ((a0 + 6u32 * a1) / 7u32).to_u8()
+    } else {
+        pal[2] = ((4u32 * a0 + a1) / 5u32).to_u8()
+        pal[3] = ((3u32 * a0 + 2u32 * a1) / 5u32).to_u8()
+        pal[4] = ((2u32 * a0 + 3u32 * a1) / 5u32).to_u8()
+        pal[5] = ((a0 + 4u32 * a1) / 5u32).to_u8()
+        pal[6] = 0u8
+        pal[7] = 255u8
+    }
+    pal
+}
+
+@overflow(wrap)
+priv fn bc5_t_ref_bc2_block(blk: [u8], off: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let alpha_bits = std.bytes.load_u64_le(blk, off)
+    let c0 = std.bytes.load_u16_le(blk, off + 8u64)
+    let c1 = std.bytes.load_u16_le(blk, off + 10u64)
+    let color_bits = std.bytes.load_u32_le(blk, off + 12u64)
+    let cpal = bc5_t_ref_color_pal4(c0, c1)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let a4 = (alpha_bits >> (i * 4u64)) & 0xFu64
+        let a8 = ((a4 << 4u64) | a4).to_u32()
+        let ci = ((color_bits >> (i.to_u32() * 2u32)) & 3u32).to_u64()
+        let p = cpal[ci] | (a8 << 24u32)
+        let d = i * 4u64
+        out[d] = (p & 0xFFu32).to_u8()
+        out[d + 1u64] = ((p >> 8u32) & 0xFFu32).to_u8()
+        out[d + 2u64] = ((p >> 16u32) & 0xFFu32).to_u8()
+        out[d + 3u64] = ((p >> 24u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bc5_t_ref_bc4_block(blk: [u8], off: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let a0 = blk[off].to_u32()
+    let a1 = blk[off + 1u64].to_u32()
+    let bits = std.bytes.load_u32_le(blk, off + 2u64).to_u64()
+        | (std.bytes.load_u16_le(blk, off + 6u64).to_u64() << 32u64)
+    let pal = bc5_t_ref_alpha_pal(a0, a1)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let idx = (bits >> (i * 3u64)) & 7u64
+        out[i] = pal[idx]
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bc5_t_ref_bc5_block(blk: [u8], off: u64) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    let xs = bc5_t_ref_bc4_block(blk, off)
+    let ys = bc5_t_ref_bc4_block(blk, off + 8u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let x = xs[i].to_u32()
+        let y = ys[i].to_u32()
+        let nx = (x.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+        let ny = (y.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+        let nz = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - nx * nx - ny * ny))
+        let zf = std.f32.clamp(
+            std.f32.round((nz * 0.5f32 + 0.5f32) * 255.0f32),
+            0.0f32,
+            255.0f32,
+        )
+        let z8 = zf.to_u32().to_u8()
+        let p = x | (y << 8u32) | (z8.to_u32() << 16u32) | 0xFF000000u32
+        let d = i * 4u64
+        out[d] = (p & 0xFFu32).to_u8()
+        out[d + 1u64] = ((p >> 8u32) & 0xFFu32).to_u8()
+        out[d + 2u64] = ((p >> 16u32) & 0xFFu32).to_u8()
+        out[d + 3u64] = ((p >> 24u32) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bc5_t_bytes_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, n: u64) -> bool {
+    let i: u64 = 0u64
+    while i < n {
+        if a[a_off + i] != b[b_off + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bc5_t_all_eq(buf: [u8], value: u8) -> bool {
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bc5_t_range_eq(buf: [u8], from: u64, to: u64, value: u8) -> bool {
+    let i = from
+    while i < to {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bc5_t_check_bc5_surface(
+    src: [u8],
+    width: u32,
+    height: u32,
+    dst: [u8],
+    dst_pitch: u32,
+) -> bool {
+    let w = width.to_u64()
+    let bw = (w + 3u64) >> 2u64
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let bx = (x >> 2u32).to_u64()
+            let by = (y >> 2u32).to_u64()
+            let block_off = (by * bw + bx) * 16u64
+            let ref = bc5_t_ref_bc5_block(src, block_off)
+            let px = (x & 3u32).to_u64()
+            let py = (y & 3u32).to_u64()
+            let ref_off = (py * 4u64 + px) * 4u64
+            let dst_off = y.to_u64() * dst_pitch.to_u64() + x.to_u64() * 4u64
+            let c: u64 = 0u64
+            while c < 4u64 {
+                if dst[dst_off + c] != ref[ref_off + c] {
+                    return false
+                }
+                c += 1u64
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc5_t_zero_alloc_bc2_block(block: [u8], mut out_rgba: [u8]) -> i32 {
+    native_rsx_decode_bc2_block(block, mut out_rgba)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc5_t_zero_alloc_bc4_block(block: [u8], mut out_r8: [u8]) -> i32 {
+    native_rsx_decode_bc4_block(block, mut out_r8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc5_t_zero_alloc_bc5_normal_block(block: [u8], mut out_rgba: [u8]) -> i32 {
+    native_rsx_decode_bc5_normal_block(block, mut out_rgba)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bc5_t_zero_alloc_bc5_surface(
+    blocks: [u8],
+    width: u32,
+    height: u32,
+    mut dst_rgba: [u8],
+    dst_pitch: u32,
+) -> i32 {
+    native_rsx_decode_bc5_surface(blocks, width, height, mut dst_rgba, dst_pitch)
+}
+
+// ----------------------------------------------------------------------------
+// BC2 block decode
+// ----------------------------------------------------------------------------
+
+test "bc_normal_decode bc2 explicit alpha nibbles and forced 4-color mode" {
+    // Alpha nibbles 0..15 packed two per byte (pixel 0 in low nibble).
+    let alpha_bits: u64 = 0xFEDCBA9876543210u64
+    let blk: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc2(
+        mut blk,
+        0u64,
+        alpha_bits,
+        0x001Fu16, // blue
+        0xF800u16, // red (c0 <= c1 must still use 4-color mode)
+        0xE4E4E4E4u32,
+    )
+    let out: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc2_block(blk, mut out) == 1i32
+
+    // c0 blue -> (0, 0, 255), c1 red -> (255, 0, 0).
+    // p2 = (2*blue + red + 1) / 3 = (85, 0, 170)
+    // p3 = (blue + 2*red + 1) / 3 = (170, 0, 85)
+    let colors: [u32; 4] = [0x00FF0000u32, 0x000000FFu32, 0x00AA0055u32, 0x005500AAu32]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let a4 = i & 0xFu64
+        let a8 = ((a4 << 4u64) | a4).to_u32()
+        let ci = i & 3u64
+        let expected = colors[ci] | (a8 << 24u32)
+        assert std.bytes.load_u32_le(out, i * 4u64) == expected
+        i += 1u64
+    }
+    // Explicit spot checks: pixel 0 alpha nibble 0 -> 0x00, pixel 2 nibble
+    // 2 -> 0x22, pixel 15 nibble 15 -> 0xFF.
+    assert out[3u64] == 0x00u8
+    assert out[11u64] == 0x22u8
+    assert out[63u64] == 0xFFu8
+    let ref = bc5_t_ref_bc2_block(blk, 0u64)
+    assert bc5_t_bytes_eq(out, 0u64, ref, 0u64, 64u64)
+
+    // Equal color endpoints still use 4-color mode: index 3 is opaque, not
+    // transparent black.
+    let eq: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc2(
+        mut eq,
+        0u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0x07E0u16,
+        0x07E0u16,
+        0xFFFFFFFFu32,
+    )
+    let out_eq: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc2_block(eq, mut out_eq) == 1i32
+    let k: u64 = 0u64
+    while k < 16u64 {
+        assert std.bytes.load_u32_le(out_eq, k * 4u64) == 0xFF00FF00u32
+        k += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// BC4 block decode
+// ----------------------------------------------------------------------------
+
+test "bc_normal_decode bc4 8-level and 6-level interpolation modes" {
+    // Pixel i uses index i & 7, repeated across all 16 texels.
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bits |= (i & 7u64) << (i * 3u64)
+        i += 1u64
+    }
+
+    // 8-level mode: a0=200 > a1=60.
+    let blk8: [u8; 8] = [0u8; 8]
+    bc5_t_make_bc4(mut blk8, 0u64, 200u8, 60u8, bits)
+    let out8: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_decode_bc4_block(blk8, mut out8) == 1i32
+    let pal8: [u8; 8] = [200u8, 60u8, 180u8, 160u8, 140u8, 120u8, 100u8, 80u8]
+    let k: u64 = 0u64
+    while k < 16u64 {
+        assert out8[k] == pal8[k & 7u64]
+        k += 1u64
+    }
+    let ref8 = bc5_t_ref_bc4_block(blk8, 0u64)
+    assert bc5_t_bytes_eq(out8, 0u64, ref8, 0u64, 16u64)
+
+    // 6-level + {0, 255} mode: a0=50 <= a1=200.
+    let blk6: [u8; 8] = [0u8; 8]
+    bc5_t_make_bc4(mut blk6, 0u64, 50u8, 200u8, bits)
+    let out6: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_decode_bc4_block(blk6, mut out6) == 1i32
+    let pal6: [u8; 8] = [50u8, 200u8, 80u8, 110u8, 140u8, 170u8, 0u8, 255u8]
+    let m: u64 = 0u64
+    while m < 16u64 {
+        assert out6[m] == pal6[m & 7u64]
+        m += 1u64
+    }
+    let ref6 = bc5_t_ref_bc4_block(blk6, 0u64)
+    assert bc5_t_bytes_eq(out6, 0u64, ref6, 0u64, 16u64)
+
+    // Equal endpoints take the 6-level branch: indices 2..5 collapse to a0,
+    // index 6 = 0, index 7 = 255.
+    let blk_eq: [u8; 8] = [0u8; 8]
+    bc5_t_make_bc4(mut blk_eq, 0u64, 77u8, 77u8, bits)
+    let out_eq: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_decode_bc4_block(blk_eq, mut out_eq) == 1i32
+    assert out_eq[0u64] == 77u8
+    assert out_eq[1u64] == 77u8
+    assert out_eq[2u64] == 77u8
+    assert out_eq[3u64] == 77u8
+    assert out_eq[4u64] == 77u8
+    assert out_eq[5u64] == 77u8
+    assert out_eq[6u64] == 0u8
+    assert out_eq[7u64] == 255u8
+
+    // Non-exact 8-level divisions truncate: a0=10 > a1=0 yields
+    // 10, 0, 8, 7, 5, 4, 2, 1 for indices 0..7.
+    let blk_trunc: [u8; 8] = [0u8; 8]
+    bc5_t_make_bc4(mut blk_trunc, 0u64, 10u8, 0u8, bits)
+    let out_trunc: [u8; 16] = [0xAAu8; 16]
+    assert native_rsx_decode_bc4_block(blk_trunc, mut out_trunc) == 1i32
+    let trunc: [u8; 8] = [10u8, 0u8, 8u8, 7u8, 5u8, 4u8, 2u8, 1u8]
+    let n: u64 = 0u64
+    while n < 8u64 {
+        assert out_trunc[n] == trunc[n]
+        n += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// BC5 normal block decode
+// ----------------------------------------------------------------------------
+
+test "bc_normal_decode bc5 flat and extreme normal reconstruction" {
+    // Flat normal: X=Y=128 -> nx=ny=1/255 -> nz ~= 1 -> z8=255.
+    let flat: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc5(mut flat, 0u64, 128u8, 128u8, 0u64, 128u8, 128u8, 0u64)
+    let out_flat: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc5_normal_block(flat, mut out_flat) == 1i32
+    let k: u64 = 0u64
+    while k < 16u64 {
+        assert out_flat[k * 4u64] == 128u8
+        assert out_flat[k * 4u64 + 1u64] == 128u8
+        assert out_flat[k * 4u64 + 2u64] == 255u8
+        assert out_flat[k * 4u64 + 3u64] == 255u8
+        assert std.bytes.load_u32_le(out_flat, k * 4u64) == 0xFFFF8080u32
+        k += 1u64
+    }
+
+    // Extreme normal: X=Y=255 -> nx=ny=1 -> max(0, -1) -> nz=0 -> z8=128,
+    // with no NaN produced.
+    let extreme: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc5(mut extreme, 0u64, 255u8, 255u8, 0u64, 255u8, 255u8, 0u64)
+    let out_ext: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc5_normal_block(extreme, mut out_ext) == 1i32
+    let j: u64 = 0u64
+    while j < 16u64 {
+        assert out_ext[j * 4u64] == 255u8
+        assert out_ext[j * 4u64 + 1u64] == 255u8
+        assert out_ext[j * 4u64 + 2u64] == 128u8
+        assert out_ext[j * 4u64 + 3u64] == 255u8
+        assert std.bytes.load_u32_le(out_ext, j * 4u64) == 0xFF80FFFFu32
+        j += 1u64
+    }
+
+    // Mid-range normal: X=Y=64 -> nx=ny=-127/255 -> z8 ~= 218.
+    let mid: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc5(mut mid, 0u64, 64u8, 64u8, 0u64, 64u8, 64u8, 0u64)
+    let out_mid: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc5_normal_block(mid, mut out_mid) == 1i32
+    assert out_mid[0u64] == 64u8
+    assert out_mid[1u64] == 64u8
+    assert out_mid[2u64] == 218u8
+    assert out_mid[3u64] == 255u8
+
+    // Varied BC4 indices cross-checked against the independent reference.
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bits |= (i & 7u64) << (i * 3u64)
+        i += 1u64
+    }
+    let mixed: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc5(mut mixed, 0u64, 200u8, 60u8, bits, 50u8, 200u8, bits)
+    let out_mixed: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc5_normal_block(mixed, mut out_mixed) == 1i32
+    let ref_mixed = bc5_t_ref_bc5_block(mixed, 0u64)
+    assert bc5_t_bytes_eq(out_mixed, 0u64, ref_mixed, 0u64, 64u64)
+}
+
+// ----------------------------------------------------------------------------
+// BC5 surface decode
+// ----------------------------------------------------------------------------
+
+test "bc_normal_decode bc5 surface aligned 4x4 matches block decoder" {
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bits |= (i & 7u64) << (i * 3u64)
+        i += 1u64
+    }
+    let src: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc5(mut src, 0u64, 200u8, 60u8, bits, 50u8, 200u8, bits)
+
+    let dst: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc5_surface(src, 4u32, 4u32, mut dst, 16u32) == 1i32
+    let ref = bc5_t_ref_bc5_block(src, 0u64)
+    assert bc5_t_bytes_eq(dst, 0u64, ref, 0u64, 64u64)
+
+    let out_blk: [u8; 64] = [0xAAu8; 64]
+    assert native_rsx_decode_bc5_normal_block(src, mut out_blk) == 1i32
+    assert bc5_t_bytes_eq(dst, 0u64, out_blk, 0u64, 64u64)
+}
+
+test "bc_normal_decode bc5 surface clips 5x6 npot edges and preserves padding" {
+    // 5x6 => 2x2 blocks, tightly packed: block row stride = 2 * 16 = 32.
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bits |= (i & 7u64) << (i * 3u64)
+        i += 1u64
+    }
+    let src: [u8; 64] = [0xCCu8; 64]
+    // Block (0, 0): varied 8-level X and 6-level Y indices.
+    bc5_t_make_bc5(mut src, 0u64, 200u8, 60u8, bits, 50u8, 200u8, bits)
+    // Block (1, 0): constant X=100, Y=20.
+    bc5_t_make_bc5(mut src, 16u64, 100u8, 100u8, 0u64, 20u8, 20u8, 0u64)
+    // Block (0, 1): constant X=180, Y=220.
+    bc5_t_make_bc5(mut src, 32u64, 180u8, 180u8, 0u64, 220u8, 220u8, 0u64)
+    // Block (1, 1): constant extreme X=255, Y=255.
+    bc5_t_make_bc5(mut src, 48u64, 255u8, 255u8, 0u64, 255u8, 255u8, 0u64)
+
+    // width=5 => 20 bytes/row; dst_pitch=28 => 8 bytes padding per row.
+    let dst: [u8; 176] = [0xA5u8; 176]
+    assert native_rsx_decode_bc5_surface(src, 5u32, 6u32, mut dst, 28u32) == 1i32
+    assert bc5_t_check_bc5_surface(src, 5u32, 6u32, dst, 28u32)
+
+    // Spot checks across the clipped edge blocks.
+    // (0, 0) from block 0 pixel 0: x=200, y=50.
+    assert dst[0u64] == 200u8
+    assert dst[1u64] == 50u8
+    assert dst[3u64] == 255u8
+    // (4, 0) from block 1 pixel (0, 0): x=100, y=20.
+    assert dst[16u64] == 100u8
+    assert dst[17u64] == 20u8
+    assert dst[19u64] == 255u8
+    // (0, 4) from block 2 pixel (0, 0): x=180, y=220.
+    assert dst[112u64] == 180u8
+    assert dst[113u64] == 220u8
+    assert dst[115u64] == 255u8
+    // (4, 5) from block 3: x=255, y=255, z8=128, alpha=255.
+    assert dst[156u64] == 255u8
+    assert dst[157u64] == 255u8
+    assert dst[158u64] == 128u8
+    assert dst[159u64] == 255u8
+
+    // Padding in each of the 6 rows stays untouched.
+    let y: u64 = 0u64
+    while y < 6u64 {
+        assert bc5_t_range_eq(dst, y * 28u64 + 20u64, y * 28u64 + 28u64, 0xA5u8)
+        y += 1u64
+    }
+    // Bytes past the last pixel row (6 * 28 = 168) stay untouched.
+    assert bc5_t_range_eq(dst, 168u64, 176u64, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Bounds and invalid-input rejection
+// ----------------------------------------------------------------------------
+
+test "bc_normal_decode oob rejection leaves outputs untouched" {
+    // BC2 block
+    let blk2: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc2(
+        mut blk2,
+        0u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xF800u16,
+        0x001Fu16,
+        0xE4E4E4E4u32,
+    )
+    let short2: [u8; 15] = [0u8; 15]
+    let out2: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc2_block(short2, mut out2) == -1i32
+    assert bc5_t_all_eq(out2, 0xA5u8)
+    let out2_63: [u8; 63] = [0xA5u8; 63]
+    assert native_rsx_decode_bc2_block(blk2, mut out2_63) == -1i32
+    assert bc5_t_all_eq(out2_63, 0xA5u8)
+
+    // BC4 block
+    let blk4: [u8; 8] = [0u8; 8]
+    bc5_t_make_bc4(mut blk4, 0u64, 200u8, 60u8, 0u64)
+    let short4: [u8; 7] = [0u8; 7]
+    let out4: [u8; 16] = [0xA5u8; 16]
+    assert native_rsx_decode_bc4_block(short4, mut out4) == -1i32
+    assert bc5_t_all_eq(out4, 0xA5u8)
+    let out4_15: [u8; 15] = [0xA5u8; 15]
+    assert native_rsx_decode_bc4_block(blk4, mut out4_15) == -1i32
+    assert bc5_t_all_eq(out4_15, 0xA5u8)
+
+    // BC5 normal block
+    let blk5: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc5(mut blk5, 0u64, 128u8, 128u8, 0u64, 128u8, 128u8, 0u64)
+    let short5: [u8; 15] = [0u8; 15]
+    let out5: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc5_normal_block(short5, mut out5) == -1i32
+    assert bc5_t_all_eq(out5, 0xA5u8)
+    let out5_63: [u8; 63] = [0xA5u8; 63]
+    assert native_rsx_decode_bc5_normal_block(blk5, mut out5_63) == -1i32
+    assert bc5_t_all_eq(out5_63, 0xA5u8)
+
+    // BC5 surface: 5x6 needs 4 blocks = 64 bytes and 160 destination bytes
+    // with dst_pitch = 28.
+    let src: [u8; 64] = [0u8; 64]
+    let dst: [u8; 176] = [0xA5u8; 176]
+    assert native_rsx_decode_bc5_surface(src, 0u32, 6u32, mut dst, 28u32) == -1i32
+    assert bc5_t_all_eq(dst, 0xA5u8)
+    assert native_rsx_decode_bc5_surface(src, 5u32, 0u32, mut dst, 28u32) == -1i32
+    assert bc5_t_all_eq(dst, 0xA5u8)
+    // dst_pitch too small (5 pixels * 4 = 20 bytes per row).
+    assert native_rsx_decode_bc5_surface(src, 5u32, 6u32, mut dst, 19u32) == -1i32
+    assert bc5_t_all_eq(dst, 0xA5u8)
+    // Source slice too short by one byte.
+    let src63: [u8; 63] = [0u8; 63]
+    assert native_rsx_decode_bc5_surface(src63, 5u32, 6u32, mut dst, 28u32) == -1i32
+    assert bc5_t_all_eq(dst, 0xA5u8)
+    // Destination slice too short by one byte.
+    let dst159: [u8; 159] = [0xA5u8; 159]
+    assert native_rsx_decode_bc5_surface(src, 5u32, 6u32, mut dst159, 28u32) == -1i32
+    assert bc5_t_all_eq(dst159, 0xA5u8)
+    // Pixel count overflow beyond i32.
+    let small: [u8; 64] = [0xA5u8; 64]
+    assert native_rsx_decode_bc5_surface(
+        src,
+        65536u32,
+        65536u32,
+        mut small,
+        16u32,
+    ) == -1i32
+    assert bc5_t_all_eq(small, 0xA5u8)
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget verification
+// ----------------------------------------------------------------------------
+
+test "bc_normal_decode kernels run under @budget(max_heap_allocs: 0)" {
+    let bits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        bits |= (i & 7u64) << (i * 3u64)
+        i += 1u64
+    }
+
+    // BC2 block
+    let b2: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc2(
+        mut b2,
+        0u64,
+        0xFFFFFFFFFFFFFFFFu64,
+        0xF800u16,
+        0x001Fu16,
+        0xE4E4E4E4u32,
+    )
+    let out2: [u8; 64] = [0u8; 64]
+    assert bc5_t_zero_alloc_bc2_block(b2, mut out2) == 1i32
+    assert std.bytes.load_u32_le(out2, 0u64) == 0xFF0000FFu32
+
+    // BC4 block
+    let b4: [u8; 8] = [0u8; 8]
+    bc5_t_make_bc4(mut b4, 0u64, 200u8, 60u8, bits)
+    let out4: [u8; 16] = [0u8; 16]
+    assert bc5_t_zero_alloc_bc4_block(b4, mut out4) == 1i32
+    assert out4[0u64] == 200u8
+    assert out4[1u64] == 60u8
+
+    // BC5 normal block
+    let b5: [u8; 16] = [0u8; 16]
+    bc5_t_make_bc5(mut b5, 0u64, 128u8, 128u8, 0u64, 128u8, 128u8, 0u64)
+    let out5: [u8; 64] = [0u8; 64]
+    assert bc5_t_zero_alloc_bc5_normal_block(b5, mut out5) == 1i32
+    assert std.bytes.load_u32_le(out5, 0u64) == 0xFFFF8080u32
+
+    // BC5 surface (5x6 NPOT)
+    let src: [u8; 64] = [0u8; 64]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        bc5_t_make_bc5(mut src, k * 16u64, 128u8, 128u8, 0u64, 128u8, 128u8, 0u64)
+        k += 1u64
+    }
+    let dst: [u8; 176] = [0xA5u8; 176]
+    assert bc5_t_zero_alloc_bc5_surface(src, 5u32, 6u32, mut dst, 28u32) == 1i32
+    let y: u64 = 0u64
+    while y < 6u64 {
+        let x: u64 = 0u64
+        while x < 5u64 {
+            assert std.bytes.load_u32_le(dst, y * 28u64 + x * 4u64) == 0xFFFF8080u32
+            x += 1u64
+        }
+        y += 1u64
+    }
+}

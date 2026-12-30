@@ -87,28 +87,24 @@ static int32_t sx(uint32_t v, int bits) {
 }
 
 static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
-    uint32_t op4 = (insn >> 28) & 0xF,  op7 = (insn >> 25) & 0x7F;
-    uint32_t op8 = (insn >> 24) & 0xFF, op9 = (insn >> 23) & 0x1FF;
-    uint32_t op10 = (insn >> 22) & 0x3FF, op11 = (insn >> 21) & 0x7FF;
     d->rt = insn & 0x7F; d->ra = (insn >> 7) & 0x7F;
     d->rb = (insn >> 14) & 0x7F; d->rc = (insn >> 21) & 0x7F;
     d->u.tgt = 0;
-    int32_t i10 = sx((insn >> 14) & 0x3FF, 10);
-    int32_t i16 = sx((insn >> 7) & 0xFFFF, 16);
-    uint32_t i18 = (insn >> 7) & 0x3FFFF;
     spu_op op;
 
     /* RRR (4) */
-    if ((op = spu_dec_rrr(op4)) != SPU_word) { d->op = (uint8_t)op; return; }
+    if ((op = spu_dec_rrr((insn >> 28) & 0xF)) != SPU_word) { d->op = (uint8_t)op; return; }
     /* RI18 (7) */
-    if ((op = spu_dec_ri18(op7)) != SPU_word) {
+    if ((op = spu_dec_ri18((insn >> 25) & 0x7F)) != SPU_word) {
         d->op = (uint8_t)op;
+        uint32_t i18 = (insn >> 7) & 0x3FFFF;
         d->u.imm = (op == SPU_ila) ? (int32_t)i18 : (int32_t)(i18 & 0xFFFF);
         return;
     }
     /* RI16 (9) — before RI10 (shared top-8-bit opcodes) */
-    if ((op = spu_dec_ri16(op9)) != SPU_word) {
+    if ((op = spu_dec_ri16((insn >> 23) & 0x1FF)) != SPU_word) {
         d->op = (uint8_t)op;
+        int32_t i16 = sx((insn >> 7) & 0xFFFF, 16);
         switch (op) {
         case SPU_lqa: case SPU_stqa: d->u.tgt = ((uint32_t)(i16 & 0xFFFF) << 2) & 0x3FFF0; break;
         case SPU_lqr: case SPU_stqr: d->u.tgt = ((uint32_t)(i16 * 4) + pc) & 0x3FFF0; break;
@@ -121,17 +117,19 @@ static void spu_decode1(uint32_t insn, uint32_t pc, spu_ins* d) {
         return;
     }
     /* channel ops (op11) — before RI10 (wrch/shli op8 clash) */
+    uint32_t op11 = (insn >> 21) & 0x7FF;
     if (op11 == 0x00D) { d->op = (uint8_t)SPU_rdch;   return; }
     if (op11 == 0x10D) { d->op = (uint8_t)SPU_wrch;   return; }
     if (op11 == 0x00F) { d->op = (uint8_t)SPU_rchcnt; return; }
     /* RI10 (8) */
-    if ((op = spu_dec_ri10(op8)) != SPU_word) {
+    if ((op = spu_dec_ri10((insn >> 24) & 0xFF)) != SPU_word) {
         d->op = (uint8_t)op;
+        int32_t i10 = sx((insn >> 14) & 0x3FF, 10);
         d->u.imm = (op == SPU_lqd || op == SPU_stqd) ? (i10 << 4) : i10;
         return;
     }
     /* RI8 (10) float<->int conversions */
-    if ((op = spu_dec_ri8(op10)) != SPU_word) { d->op = (uint8_t)op; d->u.imm = (insn >> 14) & 0xFF; return; }
+    if ((op = spu_dec_ri8((insn >> 22) & 0x3FF)) != SPU_word) { d->op = (uint8_t)op; d->u.imm = (insn >> 14) & 0xFF; return; }
     /* RR (11) */
     if ((op = spu_dec_rr(op11)) != SPU_word) {
         d->op = (uint8_t)op;
@@ -453,8 +451,84 @@ void spu_trace_call(uint32_t from, uint32_t to) {
     s_trace[s_trace_i % SPU_TRACE_N].to   = to;
     s_trace_i++;
 }
+
+/* Diagnostic / trace env switches, resolved once into one bitmask. The slow
+ * loop and the halt/call-trace paths used to re-test a dozen separate env
+ * statics (and getenv for SPU_CALLTRACE) on every step/halt; now one cached
+ * word gates the whole diagnostic block. Parsed values live beside the mask. */
+enum {
+    SPU_TR_TRACE     = 1u << 0,  /* YDKJ_SPU_TRACE            */
+    SPU_TR_STEPCAP   = 1u << 1,  /* SPU_STEPCAP               */
+    SPU_TR_GATE1     = 1u << 2,  /* YDKJ_CRI_GATE1TRACE       */
+    SPU_TR_PCLOG     = 1u << 3,  /* SPU_INTERP_PCLOG          */
+    SPU_TR_REGDUMP   = 1u << 4,  /* SPU_INTERP_REGDUMP_PC     */
+    SPU_TR_JOBAPI    = 1u << 5,  /* WWS_JOBAPI                */
+    SPU_TR_DELTA     = 1u << 6,  /* SPU_INTERP_DELTA          */
+    SPU_TR_CALLTRACE = 1u << 7,  /* SPU_CALLTRACE             */
+    SPU_TR_JOBDUMP   = 1u << 8,  /* WWS_JOBDUMP_SPURS / _WID  */
+    /* Any of these disables the v98f fast loop (slow loop services them). */
+    SPU_TR_DISABLE_FAST = SPU_TR_TRACE | SPU_TR_STEPCAP | SPU_TR_GATE1 |
+                          SPU_TR_PCLOG | SPU_TR_REGDUMP | SPU_TR_JOBAPI |
+                          SPU_TR_DELTA | SPU_TR_CALLTRACE,
+};
+static unsigned s_spu_trace_flags;
+static int      s_spu_trace_inited;
+static int      s_tr_trace_left;      /* YDKJ_SPU_TRACE countdown */
+static uint64_t s_tr_cap;             /* SPU_STEPCAP */
+static int      s_tr_gate1_left;      /* YDKJ_CRI_GATE1TRACE countdown */
+static int      s_tr_gate1_in;
+static FILE*    s_tr_pcl;             /* SPU_INTERP_PCLOG */
+static uint32_t s_tr_rdpc, s_tr_spurs;/* REGDUMP pc / WWS_JOBDUMP_SPURS */
+static int      s_tr_rdn;             /* REGDUMP remaining dumps */
+static int      s_tr_wid = -1;        /* WWS_JOBDUMP_WID */
+static FILE*    s_tr_dt;              /* SPU_INTERP_DELTA */
+static long     s_tr_dt_left;
+static u128     s_tr_dt_before[128];
+static unsigned spu_trace_flags(void) {
+    if (__builtin_expect(!s_spu_trace_inited, 0)) {
+        unsigned f = 0;
+        const char* e;
+        if ((e = (getenv)("YDKJ_SPU_TRACE")) != 0) {
+            f |= SPU_TR_TRACE; s_tr_trace_left = atoi(e);
+        }
+        if ((e = (getenv)("SPU_STEPCAP")) != 0) {
+            f |= SPU_TR_STEPCAP; s_tr_cap = strtoull(e, 0, 0);
+        }
+        if ((e = (getenv)("YDKJ_CRI_GATE1TRACE")) != 0) {
+            f |= SPU_TR_GATE1; s_tr_gate1_left = atoi(e);
+        }
+        if ((e = (getenv)("SPU_INTERP_PCLOG")) != 0) {
+            f |= SPU_TR_PCLOG; s_tr_pcl = fopen(e, "w");
+        }
+        if ((e = (getenv)("SPU_INTERP_REGDUMP_PC")) != 0) {
+            f |= SPU_TR_REGDUMP;
+            char* q; s_tr_rdpc = (uint32_t)strtoul(e, &q, 16);
+            s_tr_rdn = (*q == ':') ? atoi(q + 1) : 2;
+        }
+        if ((e = (getenv)("WWS_JOBDUMP_SPURS")) != 0) {
+            f |= SPU_TR_JOBDUMP; s_tr_spurs = (uint32_t)strtoul(e, 0, 16);
+        }
+        if ((getenv)("WWS_JOBAPI")) f |= SPU_TR_JOBAPI;
+        if ((e = (getenv)("SPU_INTERP_DELTA")) != 0) {
+            f |= SPU_TR_DELTA;
+            char fn[260]; const char* c = strchr(e, ':');
+            size_t n = c ? (size_t)(c - e) : strlen(e);
+            if (n >= sizeof fn) n = sizeof fn - 1;
+            memcpy(fn, e, n); fn[n] = 0;
+            s_tr_dt_left = c ? atol(c + 1) : 200000;
+            s_tr_dt = fopen(fn, "w");
+        }
+        if ((e = (getenv)("WWS_JOBDUMP_WID")) != 0) {
+            f |= SPU_TR_JOBDUMP; s_tr_wid = atoi(e);
+        }
+        if ((getenv)("SPU_CALLTRACE")) f |= SPU_TR_CALLTRACE;
+        s_spu_trace_flags = f;
+        s_spu_trace_inited = 1;
+    }
+    return s_spu_trace_flags;
+}
 void spu_trace_dump(uint32_t at) {
-    if (!getenv("SPU_CALLTRACE")) return;
+    if (!(spu_trace_flags() & SPU_TR_CALLTRACE)) return;
     fprintf(stderr, "[SPU-TRACE] halt at LS 0x%05X; last %d calls (from->to):\n", at, SPU_TRACE_N);
     unsigned n = s_trace_i < SPU_TRACE_N ? s_trace_i : SPU_TRACE_N;
     for (unsigned k = 0; k < n; k++) {
@@ -488,9 +562,7 @@ static int spu_interp_fast_ok(void) {
     if (__builtin_expect(s_fast_ok < 0, 0)) {
         const char* e = getenv("SPU_INTERP_FAST");
         int ok = !(e && *e == '0');
-        static const char* const dbg[] = { "YDKJ_SPU_TRACE", "SPU_STEPCAP", "YDKJ_CRI_GATE1TRACE",
-            "SPU_INTERP_PCLOG", "SPU_INTERP_REGDUMP_PC", "WWS_JOBAPI", "SPU_INTERP_DELTA", "SPU_CALLTRACE" };
-        for (unsigned i = 0; i < sizeof dbg / sizeof dbg[0]; i++) if (getenv(dbg[i])) ok = 0;
+        if (spu_trace_flags() & SPU_TR_DISABLE_FAST) ok = 0;
         fprintf(stderr, "[SPU] v98f fast interpreter loop: %s (SPU_INTERP_FAST=0 off; PS3_AB phase 1 off)\n", ok ? "ON" : "OFF");
         s_fast_ok = ok;
     }
@@ -520,6 +592,7 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
 
 extern uint8_t g_spu_fn_bitmap[0x40000 / 32];   /* spu_channels.c: bit set = some image registered a fn at that LS word */
 extern volatile uint32_t g_spu_fn_reg_gen;       /* spu_channels.c: bumped on every registration (v98f stage 2) */
+extern int g_spu_ls_watch_n;                     /* spu_context.h: -1 until first read, then 0/armed */
 #define SPU_DCF_LIFTED  1u   /* the bitmap bit for this pc was set (or pc >= 256 KB): do the real lookup */
 #define SPU_DCF_A70     2u   /* pc == 0xA70 (taskset syscall HLE check) */
 #define SPU_DCF_PLUG    4u   /* v135: a compiled WWS plugin function starts here (spu_plug_lookup, ABX 0x10) */
@@ -628,6 +701,11 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
     spu_dc_ent* const dc = t_spu_dc;
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(SPU_INTERP_NO_CGOTO)
+    /* The LS diagnostic probes only ever move -1 -> 0/armed (first use), so if
+     * they read zero here they stay zero for this whole run: hoist the check
+     * out of every fast-loop load/store instead of loading two globals each. */
+    const int ls_rd_slow = (g_spu_ls_watch_n | g_spu_ls_probe) != 0;
+    const int ls_wr_slow = ls_rd_slow | ls_wr_probe;
     /* Wave 45A: compact computed-goto threaded dispatch (each hot opcode predicts its
      * own successor in Zen 2's BTB/ITTAGE; cold/rare ops fall through to op_cold). */
 #if defined(__clang__)
@@ -661,16 +739,18 @@ static uint32_t spu_interp_run_until_fast(spu_context* ctx, uint32_t start_lsa, 
         [SPU_fcgt] = &&op_fcgt, [SPU_fceq] = &&op_fceq, [SPU_fcmgt] = &&op_fcmgt, [SPU_fcmeq] = &&op_fcmeq,
         [SPU_cflts] = &&op_cflts, [SPU_cfltu] = &&op_cfltu, [SPU_csflt] = &&op_csflt, [SPU_cuflt] = &&op_cuflt,
         [SPU_nop] = &&op_nop, [SPU_lnop] = &&op_nop, [SPU_hbr] = &&op_nop, [SPU_hbra] = &&op_nop, [SPU_hbrr] = &&op_nop,
+        [SPU_sync] = &&op_nop, [SPU_dsync] = &&op_nop, [SPU_mtspr] = &&op_nop, [SPU_mfspr] = &&op_nop,
+        [SPU_fscrrd] = &&op_nop, [SPU_fscrwr] = &&op_nop,
         [SPU_br] = &&op_br, [SPU_bra] = &&op_br, [SPU_brsl] = &&op_brsl, [SPU_brasl] = &&op_brsl,
         [SPU_brz] = &&op_brz, [SPU_brnz] = &&op_brnz, [SPU_brhz] = &&op_brhz, [SPU_brhnz] = &&op_brhnz,
         [SPU_bi] = &&op_bi, [SPU_bisl] = &&op_bisl, [SPU_biz] = &&op_biz, [SPU_binz] = &&op_binz,
+        [SPU_wrch] = &&op_wrch, [SPU_rdch] = &&op_rdch, [SPU_rchcnt] = &&op_rchcnt,
     };
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #elif defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
-    extern int g_spu_ls_watch_n;
     const spu_dc_ent* ce;
     uint32_t insn;
     uint32_t next;
@@ -710,10 +790,10 @@ op_ila:     next = pc + 4; CG_T = spu_splat_u32((uint32_t)CG_I & 0x3FFFFu); CG_N
 op_iohl:    next = pc + 4; CG_T = spu_ori(CG_T, (int32_t)((uint32_t)CG_I & 0xFFFFu)); CG_NEXT();
 op_fsmbi:   next = pc + 4; CG_T = spu_fsmbi(CG_I); CG_NEXT();
 #if defined(__SSSE3__) || defined(__SSE4_1__) || defined(__AVX__)
-#define CG_LS_RD(addr) ((__builtin_expect((g_spu_ls_watch_n | g_spu_ls_probe) == 0, 1)) \
+#define CG_LS_RD(addr) ((__builtin_expect(!ls_rd_slow, 1)) \
     ? spu_fast_ls_rd(ls, (addr)) : (ctx->pc = pc, spu_ls_read128(ctx, (addr))))
 #define CG_LS_WR(addr, val) do { \
-    if (__builtin_expect((g_spu_ls_watch_n | g_spu_ls_probe | ls_wr_probe) == 0, 1)) \
+    if (__builtin_expect(!ls_wr_slow, 1)) \
         spu_fast_ls_wr(ls, (addr), (val)); \
     else { ctx->pc = pc; spu_ls_write128(ctx, (addr), (val)); } \
 } while (0)
@@ -800,6 +880,29 @@ op_bi:      next = CG_A._u32[0] & 0x3FFFCu; CG_NEXT();
 op_bisl:    next = CG_A._u32[0] & 0x3FFFCu; CG_T = spu_link(pc + 4); CG_NEXT();
 op_biz:     next = (CG_T._u32[0] == 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4); CG_NEXT();
 op_binz:    next = (CG_T._u32[0] != 0u) ? (CG_A._u32[0] & 0x3FFFCu) : (pc + 4); CG_NEXT();
+/* Channel ops keep ctx->pc current across the out-of-line helper (probes/logs
+ * read it) and reproduce the dry-run abort the cold path took. */
+#define CG_DRY_STOP() do { \
+        t_spu_dry_abort = 1; ctx->pc = pc; ctx->stop_code = 0; \
+        ctx->status = SPU_STATUS_STOPPED_BY_HALT; \
+        g_spu_interp_steps = steps; g_spu_interp_last_pc = pc; return 0; \
+    } while (0)
+op_wrch: {
+    next = pc + 4;
+    if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
+    ctx->pc = pc; spu_wrch(ctx, ce->ra, CG_T); ctx->pc = next; CG_NEXT();
+}
+op_rdch: {
+    next = pc + 4;
+    if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
+    ctx->pc = pc; CG_T = spu_rdch(ctx, ce->ra); ctx->pc = next; CG_NEXT();
+}
+op_rchcnt: {
+    next = pc + 4;
+    if (__builtin_expect(t_spu_dry, 0)) CG_DRY_STOP();
+    ctx->pc = pc; CG_T = spu_splat_u32(spu_rchcnt(ctx, ce->ra)); ctx->pc = next; CG_NEXT();
+}
+#undef CG_DRY_STOP
 op_cold: {
     spu_ins d;
     uint32_t _pc = pc;
@@ -935,17 +1038,14 @@ static uint32_t spu_interp_run_until_impl(spu_context* ctx, uint32_t start_lsa, 
     ctx->pc = start_lsa & 0x3FFFC;
     ctx->status = SPU_STATUS_RUNNING;
     uint64_t steps = 0;
+    const unsigned trf = spu_trace_flags();
     /* YDKJ_SPU_TRACE=N: log the last N PCs into a ring buffer and dump them when the
-     * interp halts -- shows the path to a branch-to-0 (the cri task/policy wall). */
-    static int _tr=-1; if(_tr<0){const char*e=getenv("YDKJ_SPU_TRACE");_tr=e?atoi(e):0;}
-    static uint64_t _cap=0; { static int _ci=0; if(!_ci){_ci=1; const char*e=getenv("SPU_STEPCAP"); _cap=e?strtoull(e,0,0):0;} }
-    /* YDKJ_CRI_GATE1TRACE=N: cri decode task busy-spins in the validator func_00026E80
+     * interp halts -- shows the path to a branch-to-0 (the cri task/policy wall).
+     * YDKJ_CRI_GATE1TRACE=N: cri decode task busy-spins in the validator func_00026E80
      * (LS 0x26E80..0x26F14), a straight-line leaf that returns r3 = 0 / 0x8041090F /
      * 0x80410909. Hand-decoding its selb/fsm/gb/ceqh lanes proved unreliable, so log the
      * ACTUAL runtime result + inputs the first N times it returns. Fires on range-exit
      * (pc left the fn), when r3 and the leaf's non-restored intermediates are still live. */
-    static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
-    static int _g1in=0;
     uint32_t ring[64]; int rc=0, rn=0;
     for (;;) {
         /* Match the lifted path: only synthetic HLE tasks may bypass the
@@ -970,83 +1070,76 @@ static uint32_t spu_interp_run_until_impl(spu_context* ctx, uint32_t start_lsa, 
         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
         if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) || spu_lifted_lookup(ctx, ctx->pc))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
         g_spu_interp_last_pc = ctx->pc;
-        /* SPU_INTERP_PCLOG=<file>: every interpreted pc + r3 preferred word
-         * (offline job replay / divergence hunting; never set in normal runs). */
-        { static FILE* s_pcl = (FILE*)1; if (s_pcl == (FILE*)1) { const char* e = getenv("SPU_INTERP_PCLOG"); s_pcl = e ? fopen(e, "w") : 0; }
-          if (s_pcl) fprintf(s_pcl, "%05X r3=%08X r1=%05X\n", ctx->pc & 0x3FFFF, ctx->gpr[3]._u32[0], ctx->gpr[1]._u32[0] & 0x3FFFF); }
-        /* SPU_INTERP_REGDUMP_PC=<hex pc>[:<n>]: dump r0-r127 + LS 0x26000-0x26200 the
-         * first n (default 2) times the interpreter reaches that pc. */
-        { static int s_rdn = -2; static uint32_t s_rdpc = 0;
-          if (s_rdn == -2) { const char* e = getenv("SPU_INTERP_REGDUMP_PC"); s_rdn = 0;
-              if (e) { char* q; s_rdpc = (uint32_t)strtoul(e, &q, 16); s_rdn = (*q == ':') ? atoi(q + 1) : 2; } }
-          static uint32_t s_rdf = 1; if (s_rdf == 1) { const char* e = getenv("WWS_JOBDUMP_SPURS"); s_rdf = e ? (uint32_t)strtoul(e, 0, 16) : 0; }
-          if (s_rdn > 0 && (ctx->pc & 0x3FFFF) == s_rdpc &&
-              (!s_rdf || (((uint32_t)ctx->ls[0x133C] << 24) | ((uint32_t)ctx->ls[0x133D] << 16) |
-                          ((uint32_t)ctx->ls[0x133E] << 8) | ctx->ls[0x133F]) == s_rdf)) { s_rdn--;
-              fprintf(stderr, "[regdump] pc=0x%05X img=%d\n", s_rdpc, ctx->image_id);
-              for (int g = 0; g < 128; g++)
-                  fprintf(stderr, "[regdump]  r%-3d=%08X %08X %08X %08X\n", g, ctx->gpr[g]._u32[0], ctx->gpr[g]._u32[1], ctx->gpr[g]._u32[2], ctx->gpr[g]._u32[3]);
-              for (uint32_t o = 0x26000; o < 0x26200; o += 16)
-                  fprintf(stderr, "[regdump]  LS %05X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n", o,
-                      ctx->ls[o],ctx->ls[o+1],ctx->ls[o+2],ctx->ls[o+3],ctx->ls[o+4],ctx->ls[o+5],ctx->ls[o+6],ctx->ls[o+7],
-                      ctx->ls[o+8],ctx->ls[o+9],ctx->ls[o+10],ctx->ls[o+11],ctx->ls[o+12],ctx->ls[o+13],ctx->ls[o+14],ctx->ls[o+15]);
-              fflush(stderr); } }
-        { static int s_jon = -1; if (s_jon < 0) s_jon = getenv("WWS_JOBAPI") ? 1 : 0;
-          if (s_jon && ctx->policy_mode) { extern void spu_wws_jobapi_trace(spu_context*); spu_wws_jobapi_trace(ctx); } }
-        if (_g1>0) {
-            int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
-            if (inr) { _g1in = 1; }
-            else if (_g1in) {
-                _g1in = 0;
-                #define GLB(o) (((uint32_t)ctx->ls[(o)]<<24)|((uint32_t)ctx->ls[(o)+1]<<16)|((uint32_t)ctx->ls[(o)+2]<<8)|ctx->ls[(o)+3])
-                fprintf(stderr,"[gate1] func_00026E80 ret r3=%08X | LS2FB0=%08X LS2FB4=%08X LS2FB8=%08X | LS1E0=%08X LS1E4=%08X LS1E8=%08X | r1=%05X r29=%08X r32=%08X r16=%08X r22=%08X r8=%08X r6=%08X\n",
-                    ctx->gpr[3]._u32[0], GLB(0x2FB0),GLB(0x2FB4),GLB(0x2FB8), GLB(0x1E0),GLB(0x1E4),GLB(0x1E8),
-                    ctx->gpr[1]._u32[0], ctx->gpr[29]._u32[0], ctx->gpr[32]._u32[0],
-                    ctx->gpr[16]._u32[0], ctx->gpr[22]._u32[0], ctx->gpr[8]._u32[0], ctx->gpr[6]._u32[0]);
-                #undef GLB
-                fflush(stderr); _g1--;
+        steps++;
+        int dt_this = 0; uint32_t dt_pc = 0, dt_w = 0;
+        if (__builtin_expect(trf != 0, 0)) {
+            /* SPU_INTERP_PCLOG=<file>: every interpreted pc + r3 preferred word
+             * (offline job replay / divergence hunting; never set in normal runs). */
+            if (s_tr_pcl)
+                fprintf(s_tr_pcl, "%05X r3=%08X r1=%05X\n", ctx->pc & 0x3FFFF, ctx->gpr[3]._u32[0], ctx->gpr[1]._u32[0] & 0x3FFFF);
+            /* SPU_INTERP_REGDUMP_PC=<hex pc>[:<n>]: dump r0-r127 + LS 0x26000-0x26200 the
+             * first n (default 2) times the interpreter reaches that pc. */
+            if ((trf & SPU_TR_REGDUMP) && s_tr_rdn > 0 && (ctx->pc & 0x3FFFF) == s_tr_rdpc &&
+                (!s_tr_spurs || (((uint32_t)ctx->ls[0x133C] << 24) | ((uint32_t)ctx->ls[0x133D] << 16) |
+                                ((uint32_t)ctx->ls[0x133E] << 8) | ctx->ls[0x133F]) == s_tr_spurs)) { s_tr_rdn--;
+                fprintf(stderr, "[regdump] pc=0x%05X img=%d\n", s_tr_rdpc, ctx->image_id);
+                for (int g = 0; g < 128; g++)
+                    fprintf(stderr, "[regdump]  r%-3d=%08X %08X %08X %08X\n", g, ctx->gpr[g]._u32[0], ctx->gpr[g]._u32[1], ctx->gpr[g]._u32[2], ctx->gpr[g]._u32[3]);
+                for (uint32_t o = 0x26000; o < 0x26200; o += 16)
+                    fprintf(stderr, "[regdump]  LS %05X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n", o,
+                        ctx->ls[o],ctx->ls[o+1],ctx->ls[o+2],ctx->ls[o+3],ctx->ls[o+4],ctx->ls[o+5],ctx->ls[o+6],ctx->ls[o+7],
+                        ctx->ls[o+8],ctx->ls[o+9],ctx->ls[o+10],ctx->ls[o+11],ctx->ls[o+12],ctx->ls[o+13],ctx->ls[o+14],ctx->ls[o+15]);
+                fflush(stderr); }
+            if ((trf & SPU_TR_JOBAPI) && ctx->policy_mode) { extern void spu_wws_jobapi_trace(spu_context*); spu_wws_jobapi_trace(ctx); }
+            if ((trf & SPU_TR_GATE1) && s_tr_gate1_left > 0) {
+                int inr = (ctx->pc >= 0x26E80u && ctx->pc < 0x26F14u);
+                if (inr) { s_tr_gate1_in = 1; }
+                else if (s_tr_gate1_in) {
+                    s_tr_gate1_in = 0;
+                    #define GLB(o) (((uint32_t)ctx->ls[(o)]<<24)|((uint32_t)ctx->ls[(o)+1]<<16)|((uint32_t)ctx->ls[(o)+2]<<8)|ctx->ls[(o)+3])
+                    fprintf(stderr,"[gate1] func_00026E80 ret r3=%08X | LS2FB0=%08X LS2FB4=%08X LS2FB8=%08X | LS1E0=%08X LS1E4=%08X LS1E8=%08X | r1=%05X r29=%08X r32=%08X r16=%08X r22=%08X r8=%08X r6=%08X\n",
+                        ctx->gpr[3]._u32[0], GLB(0x2FB0),GLB(0x2FB4),GLB(0x2FB8), GLB(0x1E0),GLB(0x1E4),GLB(0x1E8),
+                        ctx->gpr[1]._u32[0], ctx->gpr[29]._u32[0], ctx->gpr[32]._u32[0],
+                        ctx->gpr[16]._u32[0], ctx->gpr[22]._u32[0], ctx->gpr[8]._u32[0], ctx->gpr[6]._u32[0]);
+                    #undef GLB
+                    fflush(stderr); s_tr_gate1_left--;
+                }
+            }
+            if (s_tr_trace_left > 0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
+            /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
+             * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
+            if ((trf & SPU_TR_TRACE) && s_tr_trace_left > 0 && s_tr_cap && steps == s_tr_cap) {
+                fprintf(stderr,"[spu-trace] STEPCAP pc=0x%05X after %llu steps; last %d PCs:",
+                        ctx->pc, (unsigned long long)steps, rn);
+                for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
+                fprintf(stderr,"\n");
+                /* dump the LS 0x2700 SpursTasksetContext the poll reads -- compare to the
+                 * working RPCS3 SPU0 dump (RUNNING/READY/ENABLED=0x80000000, SIGNALLED=0). */
+                #define LB(o) (((uint32_t)ctx->ls[(o)]<<24)|((uint32_t)ctx->ls[(o)+1]<<16)|((uint32_t)ctx->ls[(o)+2]<<8)|ctx->ls[(o)+3])
+                fprintf(stderr,"[spu-trace] LS ctx: RUN=%08X READY=%08X PEND=%08X ENA=%08X SIG=%08X WAIT=%08X | 2790=%08X 2794=%08X 27D8=%08X 2FB0=%08X\n",
+                    LB(0x2700),LB(0x2710),LB(0x2720),LB(0x2730),LB(0x2740),LB(0x2750),LB(0x2790),LB(0x2794),LB(0x27D8),LB(0x2FB0));
+                #undef LB
+                fflush(stderr); s_tr_trace_left--; g_spu_interp_steps=steps; return 0x2000u;
+            }
+            /* SPU_INTERP_DELTA=<file>[:<maxlines>]: per-step register delta trace
+             * (pc, insn word, every GPR that changed) for contexts passing the
+             * WWS_JOBDUMP_SPURS filter -- an exact execution trace of one job. */
+            if (trf & SPU_TR_DELTA) {
+                dt_pc = ctx->pc & 0x3FFFF;
+                dt_this = s_tr_dt && s_tr_dt_left > 0 && ctx->policy_mode &&
+                    (s_tr_wid < 0 || (((int)ctx->ls[0x1340] << 8) | ctx->ls[0x1341]) == s_tr_wid) &&
+                    (!s_tr_spurs || (((uint32_t)ctx->ls[0x133C] << 24) | ((uint32_t)ctx->ls[0x133D] << 16) |
+                                ((uint32_t)ctx->ls[0x133E] << 8) | ctx->ls[0x133F]) == s_tr_spurs);
+                if (dt_this) { memcpy(s_tr_dt_before, ctx->gpr, sizeof s_tr_dt_before);
+                    dt_w = ((uint32_t)ctx->ls[dt_pc] << 24) | ((uint32_t)ctx->ls[dt_pc+1] << 16) | ((uint32_t)ctx->ls[dt_pc+2] << 8) | ctx->ls[dt_pc+3]; }
             }
         }
-        if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
-        steps++;
-        /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
-         * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
-        if (_tr>0 && _cap && steps == _cap) {
-            fprintf(stderr,"[spu-trace] STEPCAP pc=0x%05X after %llu steps; last %d PCs:",
-                    ctx->pc, (unsigned long long)steps, rn);
-            for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
-            fprintf(stderr,"\n");
-            /* dump the LS 0x2700 SpursTasksetContext the poll reads -- compare to the
-             * working RPCS3 SPU0 dump (RUNNING/READY/ENABLED=0x80000000, SIGNALLED=0). */
-            #define LB(o) (((uint32_t)ctx->ls[(o)]<<24)|((uint32_t)ctx->ls[(o)+1]<<16)|((uint32_t)ctx->ls[(o)+2]<<8)|ctx->ls[(o)+3])
-            fprintf(stderr,"[spu-trace] LS ctx: RUN=%08X READY=%08X PEND=%08X ENA=%08X SIG=%08X WAIT=%08X | 2790=%08X 2794=%08X 27D8=%08X 2FB0=%08X\n",
-                LB(0x2700),LB(0x2710),LB(0x2720),LB(0x2730),LB(0x2740),LB(0x2750),LB(0x2790),LB(0x2794),LB(0x27D8),LB(0x2FB0));
-            #undef LB
-            fflush(stderr); _tr--; g_spu_interp_steps=steps; return 0x2000u;
-        }
-        /* SPU_INTERP_DELTA=<file>[:<maxlines>]: per-step register delta trace
-         * (pc, insn word, every GPR that changed) for contexts passing the
-         * WWS_JOBDUMP_SPURS filter -- an exact execution trace of one job. */
-        static FILE* s_dt = (FILE*)1; static long s_dt_left = 0; static uint32_t s_dtf = 1;
-        if (s_dt == (FILE*)1) { const char* e = getenv("SPU_INTERP_DELTA"); s_dt = 0;
-            if (e) { char fn[260]; const char* c = strchr(e, ':'); size_t n = c ? (size_t)(c - e) : strlen(e);
-                if (n >= sizeof fn) n = sizeof fn - 1; memcpy(fn, e, n); fn[n] = 0;
-                s_dt_left = c ? atol(c + 1) : 200000; s_dt = fopen(fn, "w"); }
-            const char* f = getenv("WWS_JOBDUMP_SPURS"); s_dtf = f ? (uint32_t)strtoul(f, 0, 16) : 0; }
-        static int s_dtw = -2; if (s_dtw == -2) { const char* e = getenv("WWS_JOBDUMP_WID"); s_dtw = e ? atoi(e) : -1; }
-        int dt_this = s_dt && s_dt_left > 0 && ctx->policy_mode &&
-            (s_dtw < 0 || (((int)ctx->ls[0x1340] << 8) | ctx->ls[0x1341]) == s_dtw) &&
-            (!s_dtf || (((uint32_t)ctx->ls[0x133C] << 24) | ((uint32_t)ctx->ls[0x133D] << 16) |
-                        ((uint32_t)ctx->ls[0x133E] << 8) | ctx->ls[0x133F]) == s_dtf);
-        static u128 s_dt_before[128]; uint32_t dt_pc = ctx->pc & 0x3FFFF, dt_w = 0;
-        if (dt_this) { memcpy(s_dt_before, ctx->gpr, sizeof s_dt_before);
-            dt_w = ((uint32_t)ctx->ls[dt_pc] << 24) | ((uint32_t)ctx->ls[dt_pc+1] << 16) | ((uint32_t)ctx->ls[dt_pc+2] << 8) | ctx->ls[dt_pc+3]; }
         int dt_stop = spu_step(ctx);
-        if (dt_this) { s_dt_left--;
-            fprintf(s_dt, "%05X %08X", dt_pc, dt_w);
-            for (int g = 0; g < 128; g++) if (memcmp(&s_dt_before[g], &ctx->gpr[g], 16))
-                fprintf(s_dt, " r%d=%08X.%08X.%08X.%08X", g, ctx->gpr[g]._u32[0], ctx->gpr[g]._u32[1], ctx->gpr[g]._u32[2], ctx->gpr[g]._u32[3]);
-            fputc('\n', s_dt); if ((s_dt_left & 255) == 0) fflush(s_dt); }
+        if (__builtin_expect(dt_this, 0)) { s_tr_dt_left--;
+            fprintf(s_tr_dt, "%05X %08X", dt_pc, dt_w);
+            for (int g = 0; g < 128; g++) if (memcmp(&s_tr_dt_before[g], &ctx->gpr[g], 16))
+                fprintf(s_tr_dt, " r%d=%08X.%08X.%08X.%08X", g, ctx->gpr[g]._u32[0], ctx->gpr[g]._u32[1], ctx->gpr[g]._u32[2], ctx->gpr[g]._u32[3]);
+            fputc('\n', s_tr_dt); if ((s_tr_dt_left & 255) == 0) fflush(s_tr_dt); }
         if (dt_stop) {
             /* stop 0x110 = SYS_SPU_THREAD_STOP_RECEIVE_EVENT. The worker writes
              * the SPU queue number to its out-mailbox, stops, and lv2 replies
@@ -1068,10 +1161,10 @@ static uint32_t spu_interp_run_until_impl(spu_context* ctx, uint32_t start_lsa, 
                 continue;
             }
             g_spu_interp_steps = steps;
-            if (_tr>0) { fprintf(stderr,"[spu-trace] halt stop=0x%X pc=0x%05X after %llu steps; last %d PCs:",
+            if (s_tr_trace_left > 0) { fprintf(stderr,"[spu-trace] halt stop=0x%X pc=0x%05X after %llu steps; last %d PCs:",
                     ctx->stop_code, ctx->pc, (unsigned long long)steps, rn);
                 for(int k=rn;k>0;k--) fprintf(stderr," %05X", ring[(rc-k)&63]);
-                fprintf(stderr,"\n"); fflush(stderr); _tr--; }
+                fprintf(stderr,"\n"); fflush(stderr); s_tr_trace_left--; }
             return ctx->stop_code; }
     }
 }

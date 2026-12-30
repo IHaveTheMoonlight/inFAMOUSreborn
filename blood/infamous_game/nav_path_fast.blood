@@ -1,0 +1,447 @@
+namespace infamous_game
+
+// ============================================================================
+// Portable Navigation Graph Kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation AI/navigation kernels built only from
+// portable scalar operations and std.f32.sqrt. No architecture-specific or
+// vendor intrinsics are used: the same code runs on every CPU backend Blood
+// targets.
+//
+//   - Binary min-heap priority queue over parallel key/value slices
+//   - CSR-graph A* pathfinder with a Euclidean 3D heuristic
+//   - 3D polyline length for reconstructed navigation paths
+//
+// Every public kernel is @budget(max_heap_allocs: 0) and @overflow(wrap),
+// validates all slice bounds up front, and returns a negative error sentinel
+// on out-of-bounds input (-1i32, or -1.0f32 for the length kernel).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Private heap helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn nav_p_heap_swap(mut keys: [f32], mut vals: [u32], a: u64, b: u64) {
+    if a == b {
+        return
+    }
+    let tk = keys[a]
+    keys[a] = keys[b]
+    keys[b] = tk
+    let tv = vals[a]
+    vals[a] = vals[b]
+    vals[b] = tv
+}
+
+@inline
+@overflow(wrap)
+priv fn nav_p_heap_sift_up(mut keys: [f32], mut vals: [u32], idx: u64) {
+    let cur: u64 = idx
+    while cur > 0u64 {
+        let p = (cur - 1u64) / 2u64
+        if keys[cur] < keys[p] {
+            nav_p_heap_swap(mut keys, mut vals, cur, p)
+            cur = p
+        } else {
+            break
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn nav_p_heap_sift_down(mut keys: [f32], mut vals: [u32], len: u32, idx: u32) {
+    let n = len.to_u64()
+    let cur: u64 = idx.to_u64()
+    while cur < n {
+        let left = cur * 2u64 + 1u64
+        if left >= n {
+            break
+        }
+        let right = left + 1u64
+        let best = if right < n && keys[right] < keys[left] { right } else { left }
+        if keys[best] < keys[cur] {
+            nav_p_heap_swap(mut keys, mut vals, cur, best)
+            cur = best
+        } else {
+            break
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn nav_p_heap_push(
+    mut keys: [f32],
+    mut vals: [u32],
+    len: u32,
+    key: f32,
+    val: u32,
+) -> u32 {
+    let idx = len.to_u64()
+    keys[idx] = key
+    vals[idx] = val
+    nav_p_heap_sift_up(mut keys, mut vals, idx)
+    len + 1u32
+}
+
+@inline
+@overflow(wrap)
+priv fn nav_p_heap_pop(mut keys: [f32], mut vals: [u32], len: u32) -> (f32, u32) {
+    let top_k = keys[0u64]
+    let top_v = vals[0u64]
+    let new_len = len - 1u32
+    if new_len > 0u32 {
+        let last = new_len.to_u64()
+        keys[0u64] = keys[last]
+        vals[0u64] = vals[last]
+        nav_p_heap_sift_down(mut keys, mut vals, new_len, 0u32)
+    }
+    (top_k, top_v)
+}
+
+@inline
+@overflow(wrap)
+priv fn nav_p_heap_find(vals: [u32], len: u32, val: u32) -> u32 {
+    let i: u64 = 0u64
+    let n = len.to_u64()
+    while i < n {
+        if vals[i] == val {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    len
+}
+
+// ----------------------------------------------------------------------------
+// 1. Binary min-heap priority queue
+//
+// keys/vals hold up to cap entries; len_box[0] holds the current entry count.
+// Push returns 1 on success, 0 when the heap is full, -1 on OOB/invalid input.
+// Pop returns 1 with the minimum pair written to out_kv_key/out_kv_val, 0 when
+// empty, -1 on OOB/invalid input. Outputs are left untouched on 0 and -1.
+// Equal keys keep the heap valid without swapping.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_minheap_push(
+    mut keys: [f32],
+    mut vals: [u32],
+    mut len_box: [u32],
+    cap: u32,
+    key: f32,
+    val: u32,
+) -> i32 {
+    if len_box.len() < 1u64 {
+        return -1i32
+    }
+    if cap > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let cap64 = cap.to_u64()
+    if keys.len() < cap64 || vals.len() < cap64 {
+        return -1i32
+    }
+    let n = len_box[0]
+    if n > cap {
+        return -1i32
+    }
+    if n >= cap {
+        return 0i32
+    }
+    let new_len = nav_p_heap_push(mut keys, mut vals, n, key, val)
+    len_box[0] = new_len
+    1i32
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_minheap_pop(
+    mut keys: [f32],
+    mut vals: [u32],
+    mut len_box: [u32],
+    mut out_kv_val: [u32],
+    mut out_kv_key: [f32],
+) -> i32 {
+    if len_box.len() < 1u64 || out_kv_val.len() < 1u64 || out_kv_key.len() < 1u64 {
+        return -1i32
+    }
+    let n = len_box[0]
+    if n == 0u32 {
+        return 0i32
+    }
+    let n64 = n.to_u64()
+    if keys.len() < n64 || vals.len() < n64 {
+        return -1i32
+    }
+    out_kv_key[0] = keys[0u64]
+    out_kv_val[0] = vals[0u64]
+    let new_len = n - 1u32
+    if new_len > 0u32 {
+        let last = new_len.to_u64()
+        keys[0u64] = keys[last]
+        vals[0u64] = vals[last]
+        nav_p_heap_sift_down(mut keys, mut vals, new_len, 0u32)
+    }
+    len_box[0] = new_len
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. CSR-graph A* pathfinder
+//
+// node_pos_xyz stores 3 f32 per node. Adjacency is CSR with node u's edges in
+// [adj_offsets[u], adj_offsets[u + 1]) indexing adj_neighbors/adj_costs.
+//
+// The priority queue uses heap_k/heap_v with one live entry per node
+// (decrease-key by scanning, so capacity node_count is sufficient). The
+// heuristic is the 3D Euclidean distance to the goal. If any edge cost is
+// smaller than the Euclidean distance between its endpoints the heuristic
+// could overestimate, so the search falls back to h = 0 (Dijkstra ordering)
+// and still returns a shortest path. Negative or NaN edge costs are ignored.
+//
+// Returns the number of nodes in the reconstructed [start .. goal] path written
+// to out_path, 0 when goal is unreachable, or -1 on OOB/invalid input or when
+// the path does not fit in max_path.
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn nav_p_heuristic(
+    node_pos_xyz: [f32],
+    node: u32,
+    goal: u32,
+    use_h: bool,
+) -> f32 {
+    if !use_h {
+        return 0.0f32
+    }
+    let a = node.to_u64() * 3u64
+    let b = goal.to_u64() * 3u64
+    let dx = node_pos_xyz[a] - node_pos_xyz[b]
+    let dy = node_pos_xyz[a + 1u64] - node_pos_xyz[b + 1u64]
+    let dz = node_pos_xyz[a + 2u64] - node_pos_xyz[b + 2u64]
+    std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_astar_graph(
+    node_pos_xyz: [f32],
+    adj_offsets: [u32],
+    adj_neighbors: [u32],
+    adj_costs: [f32],
+    node_count: u32,
+    start_node: u32,
+    goal_node: u32,
+    mut g_score: [f32],
+    mut parent: [i32],
+    mut closed: [u8],
+    mut heap_k: [f32],
+    mut heap_v: [u32],
+    mut out_path: [u32],
+    max_path: u32,
+) -> i32 {
+    if node_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let n = node_count.to_u64()
+    if node_pos_xyz.len() < n * 3u64 {
+        return -1i32
+    }
+    if adj_offsets.len() < n + 1u64 {
+        return -1i32
+    }
+    if g_score.len() < n || parent.len() < n || closed.len() < n {
+        return -1i32
+    }
+    if heap_k.len() < n || heap_v.len() < n {
+        return -1i32
+    }
+    if out_path.len() < max_path.to_u64() {
+        return -1i32
+    }
+    if start_node >= node_count || goal_node >= node_count {
+        return -1i32
+    }
+
+    // Validate the CSR table and determine whether the Euclidean heuristic is
+    // admissible for these edge costs.
+    let use_h: bool = true
+    let ci: u64 = 0u64
+    while ci < n {
+        let s = adj_offsets[ci]
+        let e = adj_offsets[ci + 1u64]
+        if e < s {
+            return -1i32
+        }
+        let su = s.to_u64()
+        let eu = e.to_u64()
+        if eu > adj_neighbors.len() || eu > adj_costs.len() {
+            return -1i32
+        }
+        let ubase = ci * 3u64
+        let k = su
+        while k < eu {
+            let nb = adj_neighbors[k]
+            if nb >= node_count {
+                return -1i32
+            }
+            let cost = adj_costs[k]
+            if !(cost >= 0.0f32) {
+                use_h = false
+            } else if use_h {
+                let vbase = nb.to_u64() * 3u64
+                let dx = node_pos_xyz[ubase] - node_pos_xyz[vbase]
+                let dy = node_pos_xyz[ubase + 1u64] - node_pos_xyz[vbase + 1u64]
+                let dz = node_pos_xyz[ubase + 2u64] - node_pos_xyz[vbase + 2u64]
+                if cost * cost < dx * dx + dy * dy + dz * dz {
+                    use_h = false
+                }
+            }
+            k += 1u64
+        }
+        ci += 1u64
+    }
+
+    let inf = std.f32.from_bits(0x7F800000u32)
+    let i: u64 = 0u64
+    while i < n {
+        g_score[i] = inf
+        parent[i] = -1i32
+        closed[i] = 0u8
+        i += 1u64
+    }
+
+    if start_node == goal_node {
+        if max_path == 0u32 {
+            return -1i32
+        }
+        out_path[0u64] = start_node
+        return 1i32
+    }
+
+    let start_u = start_node.to_u64()
+    g_score[start_u] = 0.0f32
+    parent[start_u] = -1i32
+
+    let heap_len: u32 = 0u32
+    let h0 = nav_p_heuristic(node_pos_xyz, start_node, goal_node, use_h)
+    heap_len = nav_p_heap_push(mut heap_k, mut heap_v, heap_len, h0, start_node)
+
+    while heap_len > 0u32 {
+        let (_, cur_node) = nav_p_heap_pop(mut heap_k, mut heap_v, heap_len)
+        heap_len = heap_len - 1u32
+        let cu = cur_node.to_u64()
+        if closed[cu] != 0u8 {
+            continue
+        }
+        closed[cu] = 1u8
+
+        if cur_node == goal_node {
+            let start_i = start_node.to_i32()
+            let count: u32 = 1u32
+            let walk: i32 = goal_node.to_i32()
+            while walk != start_i {
+                if walk < 0i32 || walk >= node_count.to_i32() {
+                    return -1i32
+                }
+                let p = parent[walk.to_u64()]
+                if p < 0i32 {
+                    return 0i32
+                }
+                count = count + 1u32
+                if count > node_count {
+                    return -1i32
+                }
+                walk = p
+            }
+            if count > max_path {
+                return -1i32
+            }
+            let idx: u32 = count
+            let fill: u32 = goal_node
+            while idx > 0u32 {
+                idx = idx - 1u32
+                out_path[idx.to_u64()] = fill
+                if fill != start_node {
+                    let p = parent[fill.to_u64()]
+                    if p < 0i32 {
+                        return -1i32
+                    }
+                    fill = p.to_u32()
+                }
+            }
+            return count.to_i32()
+        }
+
+        let g_cur = g_score[cu]
+        let es = adj_offsets[cu].to_u64()
+        let ee = adj_offsets[cu + 1u64].to_u64()
+        let e = es
+        while e < ee {
+            let nb = adj_neighbors[e]
+            let cost = adj_costs[e]
+            if cost >= 0.0f32 {
+                let nb_u = nb.to_u64()
+                let cand = g_cur + cost
+                if cand < g_score[nb_u] {
+                    g_score[nb_u] = cand
+                    parent[nb_u] = cur_node.to_i32()
+                    closed[nb_u] = 0u8
+                    let h = nav_p_heuristic(node_pos_xyz, nb, goal_node, use_h)
+                    let f = cand + h
+                    let pos = nav_p_heap_find(heap_v, heap_len, nb)
+                    if pos < heap_len {
+                        heap_k[pos.to_u64()] = f
+                        nav_p_heap_sift_up(mut heap_k, mut heap_v, pos.to_u64())
+                    } else {
+                        if heap_len >= node_count {
+                            return -1i32
+                        }
+                        heap_len = nav_p_heap_push(mut heap_k, mut heap_v, heap_len, f, nb)
+                    }
+                }
+            }
+            e += 1u64
+        }
+    }
+
+    0i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. 3D polyline length
+//
+// pts_xyz stores 3 f32 per point. Returns the sum of Euclidean segment lengths
+// between consecutive points (0.0 for fewer than two points), or -1.0f32 when
+// pts_xyz is shorter than count * 3.
+// ----------------------------------------------------------------------------
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_game_polyline_len_3d(pts_xyz: [f32], count: u32) -> f32 {
+    let n = count.to_u64()
+    if pts_xyz.len() < n * 3u64 {
+        return -1.0f32
+    }
+    if count < 2u32 {
+        return 0.0f32
+    }
+    let total: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let a = i * 3u64
+        let b = a + 3u64
+        let dx = pts_xyz[b] - pts_xyz[a]
+        let dy = pts_xyz[b + 1u64] - pts_xyz[a + 1u64]
+        let dz = pts_xyz[b + 2u64] - pts_xyz[a + 2u64]
+        total = total + std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        i += 1u64
+    }
+    total
+}

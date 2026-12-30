@@ -1,0 +1,604 @@
+namespace infamous_game
+
+// ============================================================================
+// Unit, Edge-Case, Bounds & Zero-Alloc Budget Tests for
+// nav_path_fast.blood
+//
+// Every test title contains "nav_path" so
+//   blood test infamous_game -k nav_path
+// runs the complete suite.
+//
+// Every private helper in this file is prefixed with nav_p_t_.
+// ============================================================================
+
+@overflow(wrap)
+priv fn nav_p_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0f32 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget wrappers (budgets stop inlining, so wrap kernels).
+// ----------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nav_p_t_zero_heap_push(
+    mut keys: [f32],
+    mut vals: [u32],
+    mut len_box: [u32],
+    cap: u32,
+    key: f32,
+    val: u32,
+) -> i32 {
+    native_game_minheap_push(mut keys, mut vals, mut len_box, cap, key, val)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nav_p_t_zero_heap_pop(
+    mut keys: [f32],
+    mut vals: [u32],
+    mut len_box: [u32],
+    mut out_kv_val: [u32],
+    mut out_kv_key: [f32],
+) -> i32 {
+    native_game_minheap_pop(mut keys, mut vals, mut len_box, mut out_kv_val, mut out_kv_key)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nav_p_t_zero_astar(
+    node_pos_xyz: [f32],
+    adj_offsets: [u32],
+    adj_neighbors: [u32],
+    adj_costs: [f32],
+    node_count: u32,
+    start_node: u32,
+    goal_node: u32,
+    mut g_score: [f32],
+    mut parent: [i32],
+    mut closed: [u8],
+    mut heap_k: [f32],
+    mut heap_v: [u32],
+    mut out_path: [u32],
+    max_path: u32,
+) -> i32 {
+    native_game_astar_graph(
+        node_pos_xyz,
+        adj_offsets,
+        adj_neighbors,
+        adj_costs,
+        node_count,
+        start_node,
+        goal_node,
+        mut g_score,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        max_path,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn nav_p_t_zero_polyline(pts_xyz: [f32], count: u32) -> f32 {
+    native_game_polyline_len_3d(pts_xyz, count)
+}
+
+// ----------------------------------------------------------------------------
+// 1. Binary min-heap priority queue
+// ----------------------------------------------------------------------------
+
+test "nav_path_fast minheap orders keys and payloads with ties" {
+    let keys: [f32; 8] = [0.0f32; 8]
+    let vals: [u32; 8] = [0u32; 8]
+    let len_box: [u32; 1] = [0u32]
+
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 8u32, 5.0f32, 50u32) == 1i32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 8u32, 1.0f32, 10u32) == 1i32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 8u32, 3.0f32, 30u32) == 1i32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 8u32, 1.0f32, 11u32) == 1i32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 8u32, 8.0f32, 80u32) == 1i32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 8u32, -2.0f32, 5u32) == 1i32
+    assert len_box[0] == 6u32
+
+    let popped_k: [f32; 6] = [0.0f32; 6]
+    let popped_v: [u32; 6] = [0u32; 6]
+    let out_k: [f32; 1] = [0.0f32]
+    let out_v: [u32; 1] = [0u32]
+
+    let count: u32 = 0u32
+    while count < 6u32 {
+        assert native_game_minheap_pop(mut keys, mut vals, mut len_box, mut out_v, mut out_k) == 1i32
+        popped_k[count.to_u64()] = out_k[0]
+        popped_v[count.to_u64()] = out_v[0]
+        count = count + 1u32
+    }
+    assert len_box[0] == 0u32
+
+    assert popped_k[0] == -2.0f32 && popped_v[0] == 5u32
+    assert popped_k[1] == 1.0f32 && popped_k[2] == 1.0f32
+    assert (popped_v[1] == 10u32 && popped_v[2] == 11u32)
+        || (popped_v[1] == 11u32 && popped_v[2] == 10u32)
+    assert popped_k[3] == 3.0f32 && popped_v[3] == 30u32
+    assert popped_k[4] == 5.0f32 && popped_v[4] == 50u32
+    assert popped_k[5] == 8.0f32 && popped_v[5] == 80u32
+
+    // Empty pop returns 0 and leaves outputs untouched.
+    out_k[0] = 77.0f32
+    out_v[0] = 77u32
+    assert native_game_minheap_pop(mut keys, mut vals, mut len_box, mut out_v, mut out_k) == 0i32
+    assert out_k[0] == 77.0f32 && out_v[0] == 77u32
+    assert len_box[0] == 0u32
+}
+
+test "nav_path_fast minheap full empty and OOB safety" {
+    let keys: [f32; 2] = [0.0f32; 2]
+    let vals: [u32; 2] = [0u32; 2]
+    let len_box: [u32; 1] = [0u32]
+
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 2u32, 2.0f32, 20u32) == 1i32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 2u32, 1.0f32, 10u32) == 1i32
+    assert len_box[0] == 2u32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 2u32, 0.0f32, 0u32) == 0i32
+    assert len_box[0] == 2u32
+
+    let zero_box: [u32; 1] = [0u32]
+    let zero_keys: [f32; 0] = []
+    let zero_vals: [u32; 0] = []
+    assert native_game_minheap_push(mut zero_keys, mut zero_vals, mut zero_box, 0u32, 1.0f32, 1u32) == 0i32
+    assert zero_box[0] == 0u32
+
+    let empty_len: [u32; 0] = []
+    assert native_game_minheap_push(mut keys, mut vals, mut empty_len, 2u32, 1.0f32, 1u32) == -1i32
+
+    let short_keys: [f32; 1] = [0.0f32]
+    assert native_game_minheap_push(mut short_keys, mut vals, mut len_box, 2u32, 1.0f32, 1u32) == -1i32
+    let short_vals: [u32; 1] = [0u32]
+    assert native_game_minheap_push(mut keys, mut short_vals, mut len_box, 2u32, 1.0f32, 1u32) == -1i32
+
+    let corrupt_box: [u32; 1] = [3u32]
+    assert native_game_minheap_push(mut keys, mut vals, mut corrupt_box, 2u32, 1.0f32, 1u32) == -1i32
+    assert corrupt_box[0] == 3u32
+    assert native_game_minheap_push(mut keys, mut vals, mut len_box, 0xFFFFFFFFu32, 1.0f32, 1u32) == -1i32
+    assert len_box[0] == 2u32
+
+    let out_k: [f32; 1] = [77.0f32]
+    let out_v: [u32; 1] = [77u32]
+    let empty_k: [f32; 0] = []
+    let empty_v: [u32; 0] = []
+    assert native_game_minheap_pop(mut keys, mut vals, mut len_box, mut empty_v, mut out_k) == -1i32
+    assert native_game_minheap_pop(mut keys, mut vals, mut len_box, mut out_v, mut empty_k) == -1i32
+    assert native_game_minheap_pop(mut keys, mut vals, mut empty_len, mut out_v, mut out_k) == -1i32
+
+    let short_keys1: [f32; 1] = [0.0f32]
+    let short_vals1: [u32; 1] = [0u32]
+    assert native_game_minheap_pop(mut short_keys1, mut vals, mut len_box, mut out_v, mut out_k) == -1i32
+    assert native_game_minheap_pop(mut keys, mut short_vals1, mut len_box, mut out_v, mut out_k) == -1i32
+    assert out_k[0] == 77.0f32 && out_v[0] == 77u32
+    assert len_box[0] == 2u32
+
+    assert native_game_minheap_pop(mut keys, mut vals, mut len_box, mut out_v, mut out_k) == 1i32
+    assert out_k[0] == 1.0f32 && out_v[0] == 10u32
+    assert native_game_minheap_pop(mut keys, mut vals, mut len_box, mut out_v, mut out_k) == 1i32
+    assert out_k[0] == 2.0f32 && out_v[0] == 20u32
+    assert len_box[0] == 0u32
+}
+
+// ----------------------------------------------------------------------------
+// 2. CSR-graph A* pathfinder
+// ----------------------------------------------------------------------------
+
+test "nav_path_fast astar connected graph returns shortest chain" {
+    let pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        3.0f32, 0.0f32, 0.0f32,
+    ]
+    let offsets: [u32; 5] = [0u32, 2u32, 4u32, 6u32, 8u32]
+    let neighbors: [u32; 8] = [1u32, 3u32, 2u32, 0u32, 3u32, 1u32, 0u32, 2u32]
+    let costs: [f32; 8] = [
+        1.0f32, 10.0f32,
+        1.0f32, 1.0f32,
+        1.0f32, 1.0f32,
+        10.0f32, 1.0f32,
+    ]
+    let g: [f32; 4] = [0.0f32; 4]
+    let parent: [i32; 4] = [-1i32; 4]
+    let closed: [u8; 4] = [0u8; 4]
+    let heap_k: [f32; 4] = [0.0f32; 4]
+    let heap_v: [u32; 4] = [0u32; 4]
+    let out_path: [u32; 4] = [0u32; 4]
+
+    let n = native_game_astar_graph(
+        pos,
+        offsets,
+        neighbors,
+        costs,
+        4u32,
+        0u32,
+        3u32,
+        mut g,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        4u32,
+    )
+    assert n == 4i32
+    assert out_path[0] == 0u32 && out_path[1] == 1u32
+    assert out_path[2] == 2u32 && out_path[3] == 3u32
+    assert nav_p_t_approx(g[3], 3.0f32, 1.0e-4f32)
+    assert parent[1] == 0i32 && parent[2] == 1i32 && parent[3] == 2i32
+    assert closed[3] == 1u8
+}
+
+test "nav_path_fast astar weighted graph prefers cheaper multi-hop" {
+    let pos: [f32; 15] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        3.0f32, 0.0f32, 0.0f32,
+        4.0f32, 0.0f32, 0.0f32,
+    ]
+    let offsets: [u32; 6] = [0u32, 2u32, 3u32, 4u32, 5u32, 5u32]
+    let neighbors: [u32; 5] = [4u32, 1u32, 2u32, 3u32, 4u32]
+    let costs: [f32; 5] = [10.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let g: [f32; 5] = [0.0f32; 5]
+    let parent: [i32; 5] = [-1i32; 5]
+    let closed: [u8; 5] = [0u8; 5]
+    let heap_k: [f32; 5] = [0.0f32; 5]
+    let heap_v: [u32; 5] = [0u32; 5]
+    let out_path: [u32; 5] = [0u32; 5]
+
+    let n = native_game_astar_graph(
+        pos,
+        offsets,
+        neighbors,
+        costs,
+        5u32,
+        0u32,
+        4u32,
+        mut g,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        5u32,
+    )
+    assert n == 5i32
+    assert out_path[0] == 0u32 && out_path[1] == 1u32 && out_path[2] == 2u32
+    assert out_path[3] == 3u32 && out_path[4] == 4u32
+    assert nav_p_t_approx(g[4], 4.0f32, 1.0e-4f32)
+}
+
+test "nav_path_fast astar inadmissible heuristic still returns optimum" {
+    let pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        100.0f32, 0.0f32, 0.0f32,
+        50.0f32, 50.0f32, 50.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ]
+    let offsets: [u32; 5] = [0u32, 2u32, 3u32, 3u32, 3u32]
+    let neighbors: [u32; 3] = [3u32, 1u32, 3u32]
+    let costs: [f32; 3] = [10.0f32, 1.0f32, 1.0f32]
+    let g: [f32; 4] = [0.0f32; 4]
+    let parent: [i32; 4] = [-1i32; 4]
+    let closed: [u8; 4] = [0u8; 4]
+    let heap_k: [f32; 4] = [0.0f32; 4]
+    let heap_v: [u32; 4] = [0u32; 4]
+    let out_path: [u32; 4] = [0u32; 4]
+
+    let n = native_game_astar_graph(
+        pos,
+        offsets,
+        neighbors,
+        costs,
+        4u32,
+        0u32,
+        3u32,
+        mut g,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        4u32,
+    )
+    assert n == 3i32
+    assert out_path[0] == 0u32 && out_path[1] == 1u32 && out_path[2] == 3u32
+    assert nav_p_t_approx(g[3], 2.0f32, 1.0e-4f32)
+}
+
+test "nav_path_fast astar disconnected and start equals goal" {
+    let pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        5.0f32, 5.0f32, 5.0f32,
+    ]
+    let offsets: [u32; 4] = [0u32, 1u32, 1u32, 1u32]
+    let neighbors: [u32; 1] = [1u32]
+    let costs: [f32; 1] = [1.0f32]
+    let g: [f32; 3] = [0.0f32; 3]
+    let parent: [i32; 3] = [-1i32; 3]
+    let closed: [u8; 3] = [0u8; 3]
+    let heap_k: [f32; 3] = [0.0f32; 3]
+    let heap_v: [u32; 3] = [0u32; 3]
+    let out_path: [u32; 3] = [99u32; 3]
+
+    assert native_game_astar_graph(
+        pos,
+        offsets,
+        neighbors,
+        costs,
+        3u32,
+        0u32,
+        2u32,
+        mut g,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        3u32,
+    ) == 0i32
+    assert out_path[0] == 99u32
+
+    let same = native_game_astar_graph(
+        pos,
+        offsets,
+        neighbors,
+        costs,
+        3u32,
+        2u32,
+        2u32,
+        mut g,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        3u32,
+    )
+    assert same == 1i32
+    assert out_path[0] == 2u32
+
+    let empty_offsets: [u32; 2] = [0u32, 0u32]
+    let empty_neighbors: [u32; 0] = []
+    let empty_costs: [f32; 0] = []
+    let g1: [f32; 1] = [0.0f32]
+    let parent1: [i32; 1] = [-1i32]
+    let closed1: [u8; 1] = [0u8]
+    let heap_k1: [f32; 1] = [0.0f32]
+    let heap_v1: [u32; 1] = [0u32]
+    let out1: [u32; 1] = [7u32]
+    let pos1: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let one = native_game_astar_graph(
+        pos1,
+        empty_offsets,
+        empty_neighbors,
+        empty_costs,
+        1u32,
+        0u32,
+        0u32,
+        mut g1,
+        mut parent1,
+        mut closed1,
+        mut heap_k1,
+        mut heap_v1,
+        mut out1,
+        1u32,
+    )
+    assert one == 1i32
+    assert out1[0] == 0u32
+}
+
+test "nav_path_fast astar path capacity and OOB safety" {
+    let pos: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+        3.0f32, 0.0f32, 0.0f32,
+    ]
+    let offsets: [u32; 5] = [0u32, 2u32, 4u32, 6u32, 8u32]
+    let neighbors: [u32; 8] = [1u32, 3u32, 2u32, 0u32, 3u32, 1u32, 0u32, 2u32]
+    let costs: [f32; 8] = [
+        1.0f32, 10.0f32,
+        1.0f32, 1.0f32,
+        1.0f32, 1.0f32,
+        10.0f32, 1.0f32,
+    ]
+    let g: [f32; 4] = [0.0f32; 4]
+    let parent: [i32; 4] = [-1i32; 4]
+    let closed: [u8; 4] = [0u8; 4]
+    let heap_k: [f32; 4] = [0.0f32; 4]
+    let heap_v: [u32; 4] = [0u32; 4]
+    let out_path: [u32; 4] = [0u32; 4]
+
+    // Path is 4 nodes but max_path only allows 3.
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 3u32,
+    ) == -1i32
+    // max_path exceeds the output slice.
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 5u32,
+    ) == -1i32
+    // Invalid node ids.
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 4u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 9u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 0xFFFFFFFFu32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+
+    let short_pos: [f32; 11] = [0.0f32; 11]
+    let short_offsets: [u32; 4] = [0u32, 2u32, 4u32, 6u32]
+    let short_neighbors: [u32; 7] = [1u32, 3u32, 2u32, 0u32, 3u32, 1u32, 0u32]
+    let short_costs: [f32; 7] = [1.0f32; 7]
+    let short_g: [f32; 3] = [0.0f32; 3]
+    let short_parent: [i32; 3] = [-1i32; 3]
+    let short_closed: [u8; 3] = [0u8; 3]
+    let short_heap_k: [f32; 3] = [0.0f32; 3]
+    let short_heap_v: [u32; 3] = [0u32; 3]
+    let short_out: [u32; 3] = [0u32; 3]
+
+    assert native_game_astar_graph(
+        short_pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, short_offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, short_neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, short_costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut short_g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut short_parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut short_closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut short_heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut short_heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut short_out, 4u32,
+    ) == -1i32
+
+    // Malformed CSR offsets (decreasing) and out-of-range neighbor.
+    let bad_offsets: [u32; 5] = [0u32, 2u32, 1u32, 6u32, 8u32]
+    let bad_neighbors: [u32; 8] = [4u32, 3u32, 2u32, 0u32, 3u32, 1u32, 0u32, 2u32]
+    assert native_game_astar_graph(
+        pos, bad_offsets, neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+    assert native_game_astar_graph(
+        pos, offsets, bad_neighbors, costs, 4u32, 0u32, 3u32,
+        mut g, mut parent, mut closed, mut heap_k, mut heap_v, mut out_path, 4u32,
+    ) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. 3D polyline length
+// ----------------------------------------------------------------------------
+
+test "nav_path_fast polyline length 3d segments and OOB" {
+    let pts: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        3.0f32, 4.0f32, 0.0f32,
+        3.0f32, 4.0f32, 12.0f32,
+    ]
+    assert nav_p_t_approx(native_game_polyline_len_3d(pts, 3u32), 17.0f32, 1.0e-4f32)
+
+    let diag: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 2.0f32]
+    assert nav_p_t_approx(native_game_polyline_len_3d(diag, 2u32), 3.0f32, 1.0e-4f32)
+
+    let four: [f32; 12] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        1.0f32, 1.0f32, 0.0f32,
+        1.0f32, 1.0f32, 1.0f32,
+    ]
+    assert nav_p_t_approx(native_game_polyline_len_3d(four, 4u32), 3.0f32, 1.0e-4f32)
+
+    let one: [f32; 3] = [5.0f32, 6.0f32, 7.0f32]
+    assert native_game_polyline_len_3d(one, 1u32) == 0.0f32
+    let none: [f32; 0] = []
+    assert native_game_polyline_len_3d(none, 0u32) == 0.0f32
+
+    let repeated: [f32; 6] = [2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32, 2.0f32]
+    assert native_game_polyline_len_3d(repeated, 2u32) == 0.0f32
+
+    let short: [f32; 5] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    assert native_game_polyline_len_3d(short, 2u32) == -1.0f32
+    assert native_game_polyline_len_3d(one, 2u32) == -1.0f32
+    assert native_game_polyline_len_3d(pts, 0xFFFFFFFFu32) == -1.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "nav_path_fast kernels run under @budget(max_heap_allocs: 0)" {
+    let keys: [f32; 2] = [0.0f32; 2]
+    let vals: [u32; 2] = [0u32; 2]
+    let len_box: [u32; 1] = [0u32]
+    assert nav_p_t_zero_heap_push(mut keys, mut vals, mut len_box, 2u32, 2.0f32, 20u32) == 1i32
+    assert nav_p_t_zero_heap_push(mut keys, mut vals, mut len_box, 2u32, 1.0f32, 10u32) == 1i32
+    let out_v: [u32; 1] = [0u32]
+    let out_k: [f32; 1] = [0.0f32]
+    assert nav_p_t_zero_heap_pop(mut keys, mut vals, mut len_box, mut out_v, mut out_k) == 1i32
+    assert out_k[0] == 1.0f32 && out_v[0] == 10u32
+
+    let pos: [f32; 9] = [
+        0.0f32, 0.0f32, 0.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+        2.0f32, 0.0f32, 0.0f32,
+    ]
+    let offsets: [u32; 4] = [0u32, 1u32, 2u32, 2u32]
+    let neighbors: [u32; 2] = [1u32, 2u32]
+    let costs: [f32; 2] = [1.0f32, 1.0f32]
+    let g: [f32; 3] = [0.0f32; 3]
+    let parent: [i32; 3] = [-1i32; 3]
+    let closed: [u8; 3] = [0u8; 3]
+    let heap_k: [f32; 3] = [0.0f32; 3]
+    let heap_v: [u32; 3] = [0u32; 3]
+    let out_path: [u32; 3] = [0u32; 3]
+    let n = nav_p_t_zero_astar(
+        pos,
+        offsets,
+        neighbors,
+        costs,
+        3u32,
+        0u32,
+        2u32,
+        mut g,
+        mut parent,
+        mut closed,
+        mut heap_k,
+        mut heap_v,
+        mut out_path,
+        3u32,
+    )
+    assert n == 3i32
+    assert out_path[0] == 0u32 && out_path[1] == 1u32 && out_path[2] == 2u32
+
+    let pts: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 4.0f32, 3.0f32]
+    assert nav_p_t_approx(nav_p_t_zero_polyline(pts, 2u32), 5.0f32, 1.0e-4f32)
+}

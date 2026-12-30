@@ -1,0 +1,291 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX framebuffer readback, flip & diff kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.simd`, `std.bytes` and `std.u32` operations. No architecture- or vendor-
+// specific intrinsics are used, so the same kernels run on every CPU and drive
+// D3D12, Vulkan, Metal and software backends:
+//   - RGBA8 <-> BGRA8 channel swap (4 pixels per u32x4 vector + scalar tail)
+//   - Y-flip row copy (16-byte u8x16 chunks + scalar tail)
+//   - RGBA8 framebuffer diff bounding-box scan with per-channel tolerance
+//
+// Every kernel validates all pitches and slice bounds before writing; rejected
+// calls return -1 and leave the destination / output buffers untouched.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Absolute difference between two 8-bit channels widened to u32.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn rbd_abs_diff_channel(a: u32, b: u32) -> u32 {
+    if a >= b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+// ----------------------------------------------------------------------------
+// True when any of the four RGBA8 channels in the packed words differs by
+// more than `tolerance`.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn rbd_pixel_differs(a_word: u32, b_word: u32, tolerance: u32) -> bool {
+    if a_word == b_word {
+        return false
+    }
+    rbd_abs_diff_channel(a_word & 0xFFu32, b_word & 0xFFu32) > tolerance ||
+        rbd_abs_diff_channel(
+            (a_word >> 8u32) & 0xFFu32,
+            (b_word >> 8u32) & 0xFFu32,
+        ) > tolerance ||
+        rbd_abs_diff_channel(
+            (a_word >> 16u32) & 0xFFu32,
+            (b_word >> 16u32) & 0xFFu32,
+        ) > tolerance ||
+        rbd_abs_diff_channel(a_word >> 24u32, b_word >> 24u32) > tolerance
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD RGBA8 <-> BGRA8 channel swap.
+//
+// Each little-endian u32 lane holds [R, G, B, A] bytes as 0xAABBGGRR. Swapping
+// the outer bytes yields 0xAARRGGBB, whose little-endian bytes are [B, G, R, A]:
+//   swapped = (p & 0xFF00FF00) | ((p & 0xFF) << 16) | ((p >> 16) & 0xFF)
+// Four pixels are processed per u32x4 vector; the remaining 0..3 pixels use
+// the scalar tail. Each vector is loaded before it is stored, so src and dst
+// may be separate buffers or alias the same in-place buffer.
+//
+// Returns pixel_count, or -1 when either slice is too small or pixel_count
+// exceeds the i32 return range.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_rgba8_swap_rb_simd(
+    src: [u8],
+    mut dst: [u8],
+    pixel_count: u32,
+) -> i32 {
+    if pixel_count > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let count = pixel_count.to_u64()
+    let bytes = count * 4u64
+    if src.len() < bytes || dst.len() < bytes {
+        return -1i32
+    }
+
+    let keep_ag = std.simd.u32x4.splat(0xFF00FF00u32)
+    let low_byte = std.simd.u32x4.splat(0x000000FFu32)
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let off = i * 4u64
+        let p = std.simd.u32x4.load(src, off)
+        let swapped = (p & keep_ag) |
+            ((p & low_byte) << 16u32) |
+            ((p >> 16u32) & low_byte)
+        std.simd.u32x4.store(swapped, mut dst, off)
+        i += 4u64
+    }
+    while i < count {
+        let off = i * 4u64
+        let p = std.bytes.load_u32_le(src, off)
+        let swapped = (p & 0xFF00FF00u32) |
+            ((p & 0xFFu32) << 16u32) |
+            ((p >> 16u32) & 0xFFu32)
+        std.bytes.store_u32_le_slice(mut dst, off, swapped)
+        i += 1u64
+    }
+    pixel_count.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Portable SIMD Y-flip row copy.
+//
+// Copies row `y` of `src` (at `y * src_pitch`) into row `height - 1 - y` of
+// `dst` (at `(height - 1 - y) * dst_pitch`). Each row is copied with 16-byte
+// u8x16 chunks followed by a scalar tail, and pitch padding bytes are never
+// touched.
+//
+// Returns height, or -1 when row_bytes/height are zero, a pitch is smaller
+// than row_bytes, a slice is too short, or height exceeds the i32 range.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_copy_flip_y_rows_simd(
+    src: [u8],
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+    row_bytes: u32,
+    height: u32,
+) -> i32 {
+    if row_bytes == 0u32 || height == 0u32 || height > 0x7FFFFFFFu32 {
+        return -1i32
+    }
+    let rb = row_bytes.to_u64()
+    let sp = src_pitch.to_u64()
+    let dp = dst_pitch.to_u64()
+    if sp < rb || dp < rb {
+        return -1i32
+    }
+    let h = height.to_u64()
+    let src_need = (h - 1u64) * sp + rb
+    let dst_need = (h - 1u64) * dp + rb
+    if src.len() < src_need || dst.len() < dst_need {
+        return -1i32
+    }
+
+    let y: u32 = 0u32
+    while y < height {
+        let srow = y.to_u64() * sp
+        let drow = (height - 1u32 - y).to_u64() * dp
+        let off: u64 = 0u64
+        while off + 16u64 <= rb {
+            let v = std.simd.u8x16.load(src, srow + off)
+            std.simd.u8x16.store(v, mut dst, drow + off)
+            off += 16u64
+        }
+        while off < rb {
+            dst[drow + off] = src[srow + off]
+            off += 1u64
+        }
+        y += 1u32
+    }
+    height.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Portable framebuffer diff bounding-box scan.
+//
+// Compares `width` x `height` RGBA8 pixels of `a` and `b` at row stride
+// `pitch`, ignoring pitch padding. A pixel differs when any of its four
+// channels has |a_c - b_c| > tolerance. Four pixels per row are screened with
+// portable u8x16 max/min absolute differences and a boolx16 bitmask; any
+// matching chunk updates the per-pixel bbox/count, and the remaining 0..3
+// pixels use the scalar tail.
+//
+// When at least one pixel differs, writes [min_x, min_y, max_x + 1, max_y + 1]
+// into out_bbox4[0..4] and returns the differing pixel count. When all pixels
+// are identical within tolerance, writes [0, 0, 0, 0] and returns 0. Invalid
+// arguments / OOB return -1 and leave out_bbox4 untouched.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_find_diff_bbox_rgba8(
+    a: [u8],
+    b: [u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+    tolerance: u8,
+    mut out_bbox4: [u32],
+) -> i32 {
+    if width == 0u32 || height == 0u32 || out_bbox4.len() < 4u64 {
+        return -1i32
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * 4u64
+    let p = pitch.to_u64()
+    if p < row_bytes {
+        return -1i32
+    }
+    let pixels = w * h
+    if pixels > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    let need = (h - 1u64) * p + row_bytes
+    if a.len() < need || b.len() < need {
+        return -1i32
+    }
+
+    let tol = tolerance.to_u32()
+    let tol_vec = std.simd.u8x16.splat(tolerance)
+    let min_x: u32 = width
+    let min_y: u32 = height
+    let max_x: u32 = 0u32
+    let max_y: u32 = 0u32
+    let diff_count: u32 = 0u32
+
+    let y: u32 = 0u32
+    while y < height {
+        let row = y.to_u64() * p
+        let x: u32 = 0u32
+        while x + 4u32 <= width {
+            let off = row + x.to_u64() * 4u64
+            let va = std.simd.u8x16.load(a, off)
+            let vb = std.simd.u8x16.load(b, off)
+            let diff = std.simd.u8x16.wrapping_sub(
+                std.simd.u8x16.max(va, vb),
+                std.simd.u8x16.min(va, vb),
+            )
+            let changed = std.simd.boolx16.bitmask(diff > tol_vec)
+            if changed != 0u32 {
+                let lane_px: u32 = 0u32
+                while lane_px < 4u32 {
+                    if ((changed >> (lane_px * 4u32)) & 0xFu32) != 0u32 {
+                        let px = x + lane_px
+                        diff_count += 1u32
+                        if px < min_x {
+                            min_x = px
+                        }
+                        if px > max_x {
+                            max_x = px
+                        }
+                        if y < min_y {
+                            min_y = y
+                        }
+                        if y > max_y {
+                            max_y = y
+                        }
+                    }
+                    lane_px += 1u32
+                }
+            }
+            x += 4u32
+        }
+        while x < width {
+            let off = row + x.to_u64() * 4u64
+            let aw = std.bytes.load_u32_le(a, off)
+            let bw = std.bytes.load_u32_le(b, off)
+            if rbd_pixel_differs(aw, bw, tol) {
+                diff_count += 1u32
+                if x < min_x {
+                    min_x = x
+                }
+                if x > max_x {
+                    max_x = x
+                }
+                if y < min_y {
+                    min_y = y
+                }
+                if y > max_y {
+                    max_y = y
+                }
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    if diff_count == 0u32 {
+        out_bbox4[0] = 0u32
+        out_bbox4[1] = 0u32
+        out_bbox4[2] = 0u32
+        out_bbox4[3] = 0u32
+        return 0i32
+    }
+    out_bbox4[0] = min_x
+    out_bbox4[1] = min_y
+    out_bbox4[2] = max_x + 1u32
+    out_bbox4[3] = max_y + 1u32
+    diff_count.to_i32()
+}

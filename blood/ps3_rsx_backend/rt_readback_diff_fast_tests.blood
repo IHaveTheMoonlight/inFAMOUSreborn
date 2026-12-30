@@ -1,0 +1,533 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for rt_readback_diff_fast.blood
+// ============================================================================
+
+@overflow(wrap)
+priv fn rbd_t_range_eq(buf: [u8], from: u64, to: u64, value: u8) -> bool {
+    let i = from
+    while i < to {
+        if buf[i] != value {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn rbd_t_bytes_eq(a: [u8], b: [u8], len: u64) -> bool {
+    let i: u64 = 0u64
+    while i < len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn rbd_t_fill_pattern(
+    mut buf: [u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+    salt: u32,
+) {
+    let y: u32 = 0u32
+    while y < height {
+        let row = y.to_u64() * pitch.to_u64()
+        let x: u32 = 0u32
+        while x < width {
+            let off = row + x.to_u64() * 4u64
+            let base = (y * 37u32 + x * 19u32 + salt) & 0x7Fu32
+            buf[off] = base.to_u8()
+            buf[off + 1u64] = (base + 1u32).to_u8()
+            buf[off + 2u64] = (base + 2u32).to_u8()
+            buf[off + 3u64] = 0xFFu8
+            x += 1u32
+        }
+        let pad = row + width.to_u64() * 4u64
+        let pend = row + pitch.to_u64()
+        while pad < pend {
+            buf[pad] = (0xC0u32 + y).to_u8()
+            pad += 1u64
+        }
+        y += 1u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbd_t_zero_alloc_swap(
+    src: [u8],
+    mut dst: [u8],
+    pixel_count: u32,
+) -> i32 {
+    native_rsx_rgba8_swap_rb_simd(src, mut dst, pixel_count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbd_t_zero_alloc_flip(
+    src: [u8],
+    src_pitch: u32,
+    mut dst: [u8],
+    dst_pitch: u32,
+    row_bytes: u32,
+    height: u32,
+) -> i32 {
+    native_rsx_copy_flip_y_rows_simd(
+        src, src_pitch, mut dst, dst_pitch, row_bytes, height,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rbd_t_zero_alloc_bbox(
+    a: [u8],
+    b: [u8],
+    width: u32,
+    height: u32,
+    pitch: u32,
+    tolerance: u8,
+    mut out_bbox4: [u32],
+) -> i32 {
+    native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, tolerance, mut out_bbox4,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: RGBA8 <-> BGRA8 SIMD channel swap
+// ----------------------------------------------------------------------------
+
+test "rt_readback_diff swap rb vectors, scalar tails and double-swap identity" {
+    let counts: [u32; 5] = [0u32, 1u32, 3u32, 4u32, 9u32]
+    let c: u64 = 0u64
+    while c < counts.len() {
+        let count = counts[c]
+        let src: [u8; 40] = [0u8; 40]
+        let dst: [u8; 40] = [0xA5u8; 40]
+        let i: u64 = 0u64
+        while i < 40u64 {
+            src[i] = ((i * 7u64 + 3u64) & 0xFFu64).to_u8()
+            i += 1u64
+        }
+
+        let rc = native_rsx_rgba8_swap_rb_simd(src, mut dst, count)
+        assert rc == count.to_i32()
+
+        let p: u64 = 0u64
+        while p < count.to_u64() {
+            let off = p * 4u64
+            assert dst[off] == src[off + 2u64]
+            assert dst[off + 1u64] == src[off + 1u64]
+            assert dst[off + 2u64] == src[off]
+            assert dst[off + 3u64] == src[off + 3u64]
+            p += 1u64
+        }
+        // Bytes past the requested pixel count must remain untouched.
+        assert rbd_t_range_eq(dst, count.to_u64() * 4u64, 40u64, 0xA5u8)
+        c += 1u64
+    }
+
+    // Double swap across 1, 3, 4 and 9 pixels must restore the original bytes.
+    let swap_counts: [u32; 4] = [1u32, 3u32, 4u32, 9u32]
+    let s: u64 = 0u64
+    while s < swap_counts.len() {
+        let count = swap_counts[s]
+        let src: [u8; 36] = [0u8; 36]
+        let mid: [u8; 36] = [0u8; 36]
+        let back: [u8; 36] = [0u8; 36]
+        let i: u64 = 0u64
+        while i < 36u64 {
+            src[i] = ((i * 13u64 + 9u64) & 0xFFu64).to_u8()
+            i += 1u64
+        }
+        assert native_rsx_rgba8_swap_rb_simd(src, mut mid, count) == count.to_i32()
+        assert native_rsx_rgba8_swap_rb_simd(mid, mut back, count) == count.to_i32()
+        assert rbd_t_bytes_eq(src, back, count.to_u64() * 4u64)
+        s += 1u64
+    }
+}
+
+test "rt_readback_diff swap rb rejects OOB and leaves output untouched" {
+    let src_short: [u8; 3] = [1u8, 2u8, 3u8]
+    let dst: [u8; 4] = [0xA5u8; 4]
+    assert native_rsx_rgba8_swap_rb_simd(src_short, mut dst, 1u32) == -1i32
+    assert rbd_t_range_eq(dst, 0u64, 4u64, 0xA5u8)
+
+    let src: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let dst_short: [u8; 3] = [0x5Au8; 3]
+    assert native_rsx_rgba8_swap_rb_simd(src, mut dst_short, 1u32) == -1i32
+    assert rbd_t_range_eq(dst_short, 0u64, 3u64, 0x5Au8)
+
+    // Pixel count beyond the i32 return range.
+    let dst_guard: [u8; 4] = [0x33u8; 4]
+    assert native_rsx_rgba8_swap_rb_simd(src, mut dst_guard, 0x80000000u32) == -1i32
+    assert rbd_t_range_eq(dst_guard, 0u64, 4u64, 0x33u8)
+
+    // Zero pixels succeeds even with empty slices.
+    let empty_src: [u8; 0] = []
+    let empty_dst: [u8; 0] = []
+    assert native_rsx_rgba8_swap_rb_simd(empty_src, mut empty_dst, 0u32) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: Y-flip row copy
+// ----------------------------------------------------------------------------
+
+test "rt_readback_diff flip y rows across 1, 4 and 7 rows preserves padding" {
+    let heights: [u32; 3] = [1u32, 4u32, 7u32]
+    let row_bytes: u32 = 37u32
+    let src_pitch: u32 = 48u32
+    let dst_pitch: u32 = 64u32
+    let h_idx: u64 = 0u64
+    while h_idx < heights.len() {
+        let height = heights[h_idx]
+        let src: [u8; 400] = [0xEEu8; 400]
+        let dst: [u8; 448] = [0xA5u8; 448]
+
+        let y: u32 = 0u32
+        while y < height {
+            let x: u32 = 0u32
+            while x < row_bytes {
+                let idx = y * src_pitch + x
+                src[idx.to_u64()] = ((y * 29u32 + x * 7u32 + 11u32) & 0xFFu32).to_u8()
+                x += 1u32
+            }
+            y += 1u32
+        }
+
+        let rc = native_rsx_copy_flip_y_rows_simd(
+            src, src_pitch, mut dst, dst_pitch, row_bytes, height,
+        )
+        assert rc == height.to_i32()
+
+        y = 0u32
+        while y < height {
+            let sy = height - 1u32 - y
+            let srow = sy.to_u64() * src_pitch.to_u64()
+            let drow = y.to_u64() * dst_pitch.to_u64()
+            let x: u32 = 0u32
+            while x < row_bytes {
+                assert dst[drow + x.to_u64()] == src[srow + x.to_u64()]
+                x += 1u32
+            }
+            // Padding after row_bytes in every copied row stays untouched.
+            assert rbd_t_range_eq(
+                dst,
+                drow + row_bytes.to_u64(),
+                drow + dst_pitch.to_u64(),
+                0xA5u8,
+            )
+            y += 1u32
+        }
+        let used = (height - 1u32).to_u64() * dst_pitch.to_u64() + row_bytes.to_u64()
+        assert rbd_t_range_eq(dst, used, 448u64, 0xA5u8)
+        h_idx += 1u64
+    }
+}
+
+test "rt_readback_diff flip y rows rejects invalid pitch, bounds and height" {
+    let src: [u8; 64] = [0x11u8; 64]
+    let dst: [u8; 64] = [0x22u8; 64]
+
+    // row_bytes == 0.
+    assert native_rsx_copy_flip_y_rows_simd(
+        src, 16u32, mut dst, 16u32, 0u32, 1u32,
+    ) == -1i32
+    assert rbd_t_range_eq(dst, 0u64, 64u64, 0x22u8)
+
+    // height == 0.
+    assert native_rsx_copy_flip_y_rows_simd(
+        src, 16u32, mut dst, 16u32, 16u32, 0u32,
+    ) == -1i32
+    assert rbd_t_range_eq(dst, 0u64, 64u64, 0x22u8)
+
+    // src_pitch < row_bytes.
+    assert native_rsx_copy_flip_y_rows_simd(
+        src, 15u32, mut dst, 16u32, 16u32, 1u32,
+    ) == -1i32
+    assert rbd_t_range_eq(dst, 0u64, 64u64, 0x22u8)
+
+    // dst_pitch < row_bytes.
+    assert native_rsx_copy_flip_y_rows_simd(
+        src, 16u32, mut dst, 15u32, 16u32, 1u32,
+    ) == -1i32
+    assert rbd_t_range_eq(dst, 0u64, 64u64, 0x22u8)
+
+    // Source slice one byte short: 3 rows x pitch 20 needs 60 bytes.
+    let src_short: [u8; 59] = [0x11u8; 59]
+    let dst_ok: [u8; 60] = [0x22u8; 60]
+    assert native_rsx_copy_flip_y_rows_simd(
+        src_short, 20u32, mut dst_ok, 20u32, 20u32, 3u32,
+    ) == -1i32
+    assert rbd_t_range_eq(dst_ok, 0u64, 60u64, 0x22u8)
+
+    // Destination slice one byte short.
+    let src_ok: [u8; 60] = [0x11u8; 60]
+    let dst_short: [u8; 59] = [0x22u8; 59]
+    assert native_rsx_copy_flip_y_rows_simd(
+        src_ok, 20u32, mut dst_short, 20u32, 20u32, 3u32,
+    ) == -1i32
+    assert rbd_t_range_eq(dst_short, 0u64, 59u64, 0x22u8)
+
+    // Height beyond the i32 return range.
+    assert native_rsx_copy_flip_y_rows_simd(
+        src, 16u32, mut dst, 16u32, 16u32, 0x80000000u32,
+    ) == -1i32
+    assert rbd_t_range_eq(dst, 0u64, 64u64, 0x22u8)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: RGBA8 framebuffer diff bounding box
+// ----------------------------------------------------------------------------
+
+test "rt_readback_diff bbox identical and padding-only differences return zero" {
+    let width: u32 = 5u32
+    let height: u32 = 3u32
+    let pitch: u32 = 32u32
+    let a: [u8; 96] = [0u8; 96]
+    let b: [u8; 96] = [0u8; 96]
+    rbd_t_fill_pattern(mut a, width, height, pitch, 0u32)
+    rbd_t_fill_pattern(mut b, width, height, pitch, 0u32)
+
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 0u8, mut out,
+    ) == 0i32
+    assert out[0] == 0u32 && out[1] == 0u32
+    assert out[2] == 0u32 && out[3] == 0u32
+
+    // Differences confined to pitch padding are ignored.
+    let pad_off = width.to_u64() * 4u64
+    let saved = b[pad_off]
+    b[pad_off] = saved ^ 0xFFu8
+    let out2: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 0u8, mut out2,
+    ) == 0i32
+    assert out2[0] == 0u32 && out2[1] == 0u32
+    assert out2[2] == 0u32 && out2[3] == 0u32
+    b[pad_off] = saved
+}
+
+test "rt_readback_diff bbox single corner pixel and opposite corners" {
+    let width: u32 = 5u32
+    let height: u32 = 3u32
+    let pitch: u32 = 32u32
+    let a: [u8; 96] = [0u8; 96]
+    let b: [u8; 96] = [0u8; 96]
+    rbd_t_fill_pattern(mut a, width, height, pitch, 7u32)
+    rbd_t_fill_pattern(mut b, width, height, pitch, 7u32)
+
+    // Top-left pixel, vector chunk.
+    b[0] = b[0] + 1u8
+    let out: [u32; 4] = [0u32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 0u8, mut out,
+    ) == 1i32
+    assert out[0] == 0u32 && out[1] == 0u32
+    assert out[2] == 1u32 && out[3] == 1u32
+    b[0] = b[0] - 1u8
+
+    // Bottom-right pixel, scalar tail (x = 4).
+    let br = 2u64 * pitch.to_u64() + 4u64 * 4u64
+    b[br + 2u64] = b[br + 2u64] + 1u8
+    let out_br: [u32; 4] = [0u32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 0u8, mut out_br,
+    ) == 1i32
+    assert out_br[0] == 4u32 && out_br[1] == 2u32
+    assert out_br[2] == 5u32 && out_br[3] == 3u32
+    b[br + 2u64] = b[br + 2u64] - 1u8
+
+    // Two opposite corners span the full frame.
+    b[0] = b[0] + 1u8
+    b[br + 3u64] = b[br + 3u64] - 1u8
+    let out2: [u32; 4] = [0u32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 0u8, mut out2,
+    ) == 2i32
+    assert out2[0] == 0u32 && out2[1] == 0u32
+    assert out2[2] == 5u32 && out2[3] == 3u32
+    b[0] = b[0] - 1u8
+    b[br + 3u64] = b[br + 3u64] + 1u8
+
+    // The other diagonal also yields the full-frame bbox.
+    let tr = 4u64 * 4u64
+    let bl = 2u64 * pitch.to_u64()
+    b[tr + 1u64] = b[tr + 1u64] + 1u8
+    b[bl + 1u64] = b[bl + 1u64] - 1u8
+    let out3: [u32; 4] = [0u32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 0u8, mut out3,
+    ) == 2i32
+    assert out3[0] == 0u32 && out3[1] == 0u32
+    assert out3[2] == 5u32 && out3[3] == 3u32
+}
+
+test "rt_readback_diff bbox tolerance filtering and per-channel checks" {
+    let width: u32 = 5u32
+    let height: u32 = 2u32
+    let pitch: u32 = 24u32
+    let a: [u8; 48] = [0x80u8; 48]
+    let b: [u8; 48] = [0x80u8; 48]
+
+    // Pixel (1, 0) is in the u8x16 vector path; pixel (4, 1) is scalar tail.
+    let p1 = 4u64
+    b[p1] = 0x8Au8
+    b[p1 + 1u64] = 0x76u8
+    b[p1 + 2u64] = 0x8Au8
+    b[p1 + 3u64] = 0x76u8
+    let p2 = 24u64 + 4u64 * 4u64
+    b[p2] = 0x76u8
+    b[p2 + 1u64] = 0x8Au8
+    b[p2 + 2u64] = 0x76u8
+    b[p2 + 3u64] = 0x8Au8
+
+    // Every channel difference is exactly the tolerance (10) -> no diff.
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 10u8, mut out,
+    ) == 0i32
+    assert out[0] == 0u32 && out[1] == 0u32
+    assert out[2] == 0u32 && out[3] == 0u32
+
+    // One channel exceeds tolerance in the vector path.
+    b[p1] = 0x8Bu8
+    let out_v: [u32; 4] = [0u32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 10u8, mut out_v,
+    ) == 1i32
+    assert out_v[0] == 1u32 && out_v[1] == 0u32
+    assert out_v[2] == 2u32 && out_v[3] == 1u32
+
+    // Restore vector pixel; exceed tolerance in the scalar tail.
+    b[p1] = 0x8Au8
+    b[p2 + 3u64] = 0x8Bu8
+    let out_t: [u32; 4] = [0u32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 10u8, mut out_t,
+    ) == 1i32
+    assert out_t[0] == 4u32 && out_t[1] == 1u32
+    assert out_t[2] == 5u32 && out_t[3] == 2u32
+
+    // Restore tail pixel; tolerance 0 counts both differing pixels.
+    b[p2 + 3u64] = 0x8Au8
+    let out0: [u32; 4] = [0u32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 0u8, mut out0,
+    ) == 2i32
+    assert out0[0] == 1u32 && out0[1] == 0u32
+    assert out0[2] == 5u32 && out0[3] == 2u32
+
+    // Tolerance 255 accepts every possible 8-bit difference.
+    let out255: [u32; 4] = [0xDEADBEEFu32; 4]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, width, height, pitch, 255u8, mut out255,
+    ) == 0i32
+    assert out255[0] == 0u32 && out255[1] == 0u32
+    assert out255[2] == 0u32 && out255[3] == 0u32
+
+    // Each RGBA channel independently triggers a diff at one pixel.
+    let ch: u64 = 0u64
+    while ch < 4u64 {
+        let ca: [u8; 16] = [0x40u8; 16]
+        let cb: [u8; 16] = [0x40u8; 16]
+        cb[ch] = 0x4Bu8
+        let out_ch: [u32; 4] = [0u32; 4]
+        assert native_rsx_find_diff_bbox_rgba8(
+            ca, cb, 4u32, 1u32, 16u32, 10u8, mut out_ch,
+        ) == 1i32
+        assert out_ch[0] == 0u32 && out_ch[1] == 0u32
+        assert out_ch[2] == 1u32 && out_ch[3] == 1u32
+        ch += 1u64
+    }
+}
+
+test "rt_readback_diff bbox rejects invalid dimensions, pitch, slices and output" {
+    let a: [u8; 16] = [0u8; 16]
+    let b: [u8; 16] = [0u8; 16]
+    let out: [u32; 4] = [0xDEADBEEFu32; 4]
+
+    // width == 0.
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, 0u32, 1u32, 4u32, 0u8, mut out,
+    ) == -1i32
+    assert out[0] == 0xDEADBEEFu32 && out[3] == 0xDEADBEEFu32
+
+    // height == 0.
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, 1u32, 0u32, 4u32, 0u8, mut out,
+    ) == -1i32
+    assert out[0] == 0xDEADBEEFu32 && out[3] == 0xDEADBEEFu32
+
+    // pitch < width * 4 (width 3 needs 12 bytes, pitch is 11).
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, 3u32, 1u32, 11u32, 0u8, mut out,
+    ) == -1i32
+    assert out[0] == 0xDEADBEEFu32 && out[3] == 0xDEADBEEFu32
+
+    // Source slice one byte short: 4x2 at pitch 16 needs 32 bytes.
+    let a_short: [u8; 31] = [0u8; 31]
+    let b_ok: [u8; 32] = [0u8; 32]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a_short, b_ok, 4u32, 2u32, 16u32, 0u8, mut out,
+    ) == -1i32
+    assert out[0] == 0xDEADBEEFu32 && out[3] == 0xDEADBEEFu32
+
+    // Destination comparison slice one byte short.
+    let a_ok: [u8; 32] = [0u8; 32]
+    let b_short: [u8; 31] = [0u8; 31]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a_ok, b_short, 4u32, 2u32, 16u32, 0u8, mut out,
+    ) == -1i32
+    assert out[0] == 0xDEADBEEFu32 && out[3] == 0xDEADBEEFu32
+
+    // Output bbox shorter than four words.
+    let out_short: [u32; 3] = [0xDEADBEEFu32; 3]
+    assert native_rsx_find_diff_bbox_rgba8(
+        a_ok, b_ok, 4u32, 2u32, 16u32, 0u8, mut out_short,
+    ) == -1i32
+    assert out_short[0] == 0xDEADBEEFu32 && out_short[2] == 0xDEADBEEFu32
+
+    // Pixel count beyond the i32 return range.
+    assert native_rsx_find_diff_bbox_rgba8(
+        a, b, 0x3FFFFFFFu32, 2u32, 0xFFFFFFFCu32, 0u8, mut out,
+    ) == -1i32
+    assert out[0] == 0xDEADBEEFu32 && out[3] == 0xDEADBEEFu32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "rt_readback_diff kernels run under @budget(max_heap_allocs: 0)" {
+    // 9-pixel swap (two u32x4 vectors + scalar tail).
+    let swap_src: [u8; 36] = [0x12u8; 36]
+    let swap_dst: [u8; 36] = [0u8; 36]
+    assert rbd_t_zero_alloc_swap(swap_src, mut swap_dst, 9u32) == 9i32
+    assert swap_dst[0] == 0x12u8 && swap_dst[3] == 0x12u8
+
+    // 2-row Y-flip with padded pitches.
+    let flip_src: [u8; 44] = [0x34u8; 44]
+    let flip_dst: [u8; 48] = [0u8; 48]
+    assert rbd_t_zero_alloc_flip(
+        flip_src, 24u32, mut flip_dst, 28u32, 20u32, 2u32,
+    ) == 2i32
+    assert flip_dst[0] == 0x34u8 && flip_dst[47] == 0x34u8
+    assert flip_dst[20] == 0u8 && flip_dst[27] == 0u8
+
+    // Single differing pixel at (3, 0) of a 4x1 frame.
+    let da: [u8; 16] = [0u8; 16]
+    let db: [u8; 16] = [0u8; 16]
+    db[12] = 0xFFu8
+    let bbox: [u32; 4] = [0u32; 4]
+    assert rbd_t_zero_alloc_bbox(
+        da, db, 4u32, 1u32, 16u32, 0u8, mut bbox,
+    ) == 1i32
+    assert bbox[0] == 3u32 && bbox[1] == 0u32
+    assert bbox[2] == 4u32 && bbox[3] == 1u32
+}

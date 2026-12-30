@@ -1,0 +1,316 @@
+namespace ps3_hle_audio
+
+// ============================================================================
+// Portable 3D Binaural ITD/ILD Spatializer, Doppler Pitch Shift,
+// Fractional Circular Delay Reader & Batch Distance Attenuation Kernels
+//
+// 100% hardware-agnostic: uses only scalar `std.f32`/`std.f64` and `std.u32`
+// operations, with no architecture or vendor intrinsics. Every kernel
+// validates slice bounds and parameters before writing, returns -1i32 on
+// invalid or OOB input without modifying outputs, and performs zero heap
+// allocations (`@budget(max_heap_allocs: 0)`, `@overflow(wrap)`).
+// ============================================================================
+
+priv const AUD_HR_I32_MAX: u64 = 2147483647u64
+// Speed of sound in air at ~20 C, used by the Woodworth ITD model.
+priv const AUD_HR_SPEED_OF_SOUND: f64 = 343.0f64
+priv const AUD_HR_TWO_PI: f64 = 6.283185307179586f64
+// Far-ear head-shadow lowpass cutoff ceiling in Hz.
+priv const AUD_HR_FAR_LPF_CUTOFF_HZ: f64 = 2500.0f64
+// Subtle far-ear attenuation applied on top of equal-power ILD panning.
+priv const AUD_HR_SHADOW_STRENGTH: f64 = 0.15f64
+
+// ============================================================================
+// Public Kernels
+// ============================================================================
+
+/// Compute 3D binaural ITD/ILD parameters from a source position relative to
+/// the listener. Listener frame: +X is the right ear, +Y is up, -Z is forward.
+/// Azimuth sine is `sin_az = clamp(rel_x / |rel|, -1, 1)` (0 when |rel| < 1e-6).
+/// Woodworth ITD: `itd_sec = (head_radius_m / 343) * (sin_az + asin(sin_az))`,
+/// `itd_samples = itd_sec * sample_rate`; positive ITD means the right ear
+/// leads, so the left ear is delayed and `right_delay == 0`. Writes
+/// `[left_delay_samples, right_delay_samples, left_gain, right_gain,
+/// far_ear_lpf_alpha]` into `out_params5[0..5]`:
+///   - Equal-power ILD `g_l = sqrt((1 - sin_az) / 2)`, `g_r = sqrt((1 + sin_az) / 2)`
+///     plus a subtle far-ear head-shadow attenuation (`1 - 0.15 * |pan|` on the
+///     far side only), so both gains are equal at center and the near ear is
+///     louder on +X / -X.
+///   - `far_ear_lpf_alpha` is a one-pole lowpass coefficient in (0, 1] for the
+///     far ear using `y[n] = y[n-1] + alpha * (x[n] - y[n-1])`: 1.0 at center
+///     (bypass) and decreasing toward the far side as azimuth grows.
+/// Returns 1 on success, or -1i32 without writing on invalid/OOB input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_calc_3d_itd_ild(
+    rel_x: f32,
+    rel_y: f32,
+    rel_z: f32,
+    sample_rate: f32,
+    head_radius_m: f32,
+    mut out_params5: [f32],
+) -> i32 {
+    if out_params5.len() < 5u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(rel_x) || !std.f32.is_finite(rel_y) ||
+        !std.f32.is_finite(rel_z) || !std.f32.is_finite(sample_rate) ||
+        !std.f32.is_finite(head_radius_m) {
+        return -1i32
+    }
+    if sample_rate <= 0.0f32 || head_radius_m <= 0.0f32 {
+        return -1i32
+    }
+
+    let xd = rel_x.to_f64()
+    let yd = rel_y.to_f64()
+    let zd = rel_z.to_f64()
+    let len_d = std.f64.sqrt(xd * xd + yd * yd + zd * zd)
+    let sin_az = if len_d < 1.0e-6f64 {
+        0.0f64
+    } else {
+        std.f64.clamp(xd / len_d, -1.0f64, 1.0f64)
+    }
+
+    let sr_d = sample_rate.to_f64()
+    let radius_d = head_radius_m.to_f64()
+    let itd_sec = (radius_d / AUD_HR_SPEED_OF_SOUND) *
+        (sin_az + std.f64.asin(sin_az))
+    let itd_samples = (itd_sec * sr_d).to_f32()
+    let left_delay = if itd_samples > 0.0f32 { itd_samples } else { 0.0f32 }
+    let right_delay = if itd_samples < 0.0f32 { 0.0f32 - itd_samples } else { 0.0f32 }
+
+    let eq_left = std.f64.sqrt(0.5f64 * (1.0f64 - sin_az))
+    let eq_right = std.f64.sqrt(0.5f64 * (1.0f64 + sin_az))
+    let left_shadow = 1.0f64 - AUD_HR_SHADOW_STRENGTH * std.f64.max(sin_az, 0.0f64)
+    let right_shadow = 1.0f64 - AUD_HR_SHADOW_STRENGTH * std.f64.max(0.0f64 - sin_az, 0.0f64)
+    let left_gain = (eq_left * left_shadow).to_f32()
+    let right_gain = (eq_right * right_shadow).to_f32()
+
+    let shadow_amount = std.f64.abs(sin_az)
+    let far_cutoff = std.f64.min(AUD_HR_FAR_LPF_CUTOFF_HZ, sr_d * 0.25f64)
+    let alpha_far = 1.0f64 - std.f64.exp(0.0f64 - AUD_HR_TWO_PI * far_cutoff / sr_d)
+    let alpha_mix = 1.0f64 - shadow_amount * (1.0f64 - alpha_far)
+    let far_lpf_alpha = std.f32.clamp(alpha_mix.to_f32(), 0.001f32, 1.0f32)
+
+    out_params5[0u64] = left_delay
+    out_params5[1u64] = right_delay
+    out_params5[2u64] = left_gain
+    out_params5[3u64] = right_gain
+    out_params5[4u64] = far_lpf_alpha
+    1i32
+}
+
+/// Compute a Doppler pitch ratio for a moving source and listener.
+/// `d = normalize(src_pos3 - lst_pos3)`, `v_src = dot(src_vel3, d)` and
+/// `v_lst = dot(lst_vel3, d)` (positive when moving away from the listener).
+/// The ratio is `clamp((c + doppler_factor * v_lst) /
+/// (c + doppler_factor * v_src), 0.25, 4.0)`, where the denominator is clamped
+/// positive (`>= c * 1e-3`). The ratio is 1.0 when the positions coincide or
+/// `doppler_factor == 0.0`. Approaching sources yield ratios > 1.0 and
+/// receding sources yield ratios < 1.0. Writes `out_ratio[0]` and returns 1,
+/// or -1i32 without writing on invalid/OOB input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_doppler_pitch_ratio(
+    src_pos3: [f32],
+    src_vel3: [f32],
+    lst_pos3: [f32],
+    lst_vel3: [f32],
+    speed_of_sound: f32,
+    doppler_factor: f32,
+    mut out_ratio: [f32],
+) -> i32 {
+    if src_pos3.len() < 3u64 || src_vel3.len() < 3u64 ||
+        lst_pos3.len() < 3u64 || lst_vel3.len() < 3u64 ||
+        out_ratio.len() < 1u64 {
+        return -1i32
+    }
+    if !std.f32.is_finite(speed_of_sound) || !std.f32.is_finite(doppler_factor) ||
+        speed_of_sound <= 1.0f32 || doppler_factor < 0.0f32 {
+        return -1i32
+    }
+    let finite_ok = true
+    let k: u64 = 0u64
+    while k < 3u64 {
+        if !std.f32.is_finite(src_pos3[k]) || !std.f32.is_finite(src_vel3[k]) ||
+            !std.f32.is_finite(lst_pos3[k]) || !std.f32.is_finite(lst_vel3[k]) {
+            finite_ok = false
+        }
+        k = k + 1u64
+    }
+    if !finite_ok {
+        return -1i32
+    }
+
+    let px = src_pos3[0u64].to_f64() - lst_pos3[0u64].to_f64()
+    let py = src_pos3[1u64].to_f64() - lst_pos3[1u64].to_f64()
+    let pz = src_pos3[2u64].to_f64() - lst_pos3[2u64].to_f64()
+    let len = std.f64.sqrt(px * px + py * py + pz * pz)
+    let ratio: f64 = if len < 1.0e-6f64 || doppler_factor == 0.0f32 {
+        1.0f64
+    } else {
+        let dx = px / len
+        let dy = py / len
+        let dz = pz / len
+        let v_lst = lst_vel3[0u64].to_f64() * dx +
+            lst_vel3[1u64].to_f64() * dy +
+            lst_vel3[2u64].to_f64() * dz
+        let v_src = src_vel3[0u64].to_f64() * dx +
+            src_vel3[1u64].to_f64() * dy +
+            src_vel3[2u64].to_f64() * dz
+        let c = speed_of_sound.to_f64()
+        let df = doppler_factor.to_f64()
+        let num = c + df * v_lst
+        let raw_den = c + df * v_src
+        let min_den = c * 1.0e-3f64
+        let den = if raw_den > min_den { raw_den } else { min_den }
+        std.f64.clamp(num / den, 0.25f64, 4.0f64)
+    }
+    out_ratio[0u64] = ratio.to_f32()
+    1i32
+}
+
+/// Read `count` linearly interpolated samples from a circular delay line,
+/// starting at fractional position `write_pos - delay_samples` and advancing
+/// +1 sample per output sample with wraparound modulo `ring_len`.
+/// `ring_len` must be >= 4, `write_pos` must be < `ring_len`,
+/// `delay_samples` must be finite with `0 <= delay_samples < ring_len - 1`,
+/// and `out_samples.len()` must be >= `count`. Integer delays read exact ring
+/// samples; fractional delays interpolate between adjacent ring entries across
+/// wraparound. Returns `count as i32` on success, or -1i32 without writing on
+/// invalid/OOB input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_frac_delay_read_batch(
+    ring: [f32],
+    ring_len: u32,
+    write_pos: u32,
+    delay_samples: f32,
+    count: u32,
+    mut out_samples: [f32],
+) -> i32 {
+    let rlen = ring_len.to_u64()
+    let n = count.to_u64()
+    if rlen < 4u64 || n > AUD_HR_I32_MAX {
+        return -1i32
+    }
+    if ring.len() < rlen || out_samples.len() < n {
+        return -1i32
+    }
+    if write_pos.to_u64() >= rlen {
+        return -1i32
+    }
+    if !std.f32.is_finite(delay_samples) || delay_samples < 0.0f32 {
+        return -1i32
+    }
+    let delay_d = delay_samples.to_f64()
+    let max_delay_d = (rlen - 1u64).to_f64()
+    if !(delay_d < max_delay_d) {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let start = write_pos.to_f64() - delay_d
+    let floor_start = std.f64.floor(start)
+    let frac = (start - floor_start).to_f32()
+    let rlen_d = rlen.to_f64()
+    let q = std.f64.floor(floor_start / rlen_d)
+    let wrapped = floor_start - q * rlen_d
+    let base_f = if wrapped < 0.0f64 {
+        wrapped + rlen_d
+    } else if wrapped >= rlen_d {
+        wrapped - rlen_d
+    } else {
+        wrapped
+    }
+    let idx = base_f.to_u32()
+    let base = if idx >= ring_len { 0u32 } else { idx }
+
+    let pos = base
+    let i: u64 = 0u64
+    while i < n {
+        let next = if pos + 1u32 < ring_len { pos + 1u32 } else { 0u32 }
+        let s0 = ring[pos.to_u64()]
+        let s1 = ring[next.to_u64()]
+        out_samples[i] = std.f32.fma(s1 - s0, frac, s0)
+        pos = next
+        i = i + 1u64
+    }
+    count.to_i32()
+}
+
+/// Apply distance attenuation to a batch of source distances.
+/// `mode == 0` (inverse distance clamped):
+///   `ref_dist / (ref_dist + rolloff * (d - ref_dist))`
+/// `mode == 1` (linear clamped):
+///   `clamp(1 - rolloff * (d - ref_dist) / (max_dist - ref_dist), 0, 1)`
+/// `mode == 2` (exponential clamped):
+///   `pow(d / ref_dist, -rolloff)`
+/// Each distance is clamped to `[ref_dist, max_dist]`; NaN maps to `max_dist`.
+/// Requires `ref_dist > 0`, `max_dist > ref_dist`, `rolloff >= 0`, `mode <= 2`,
+/// finite parameters, and slices with at least `count` elements. Writes
+/// `out_gains[0..count]` and returns `count as i32`, or -1i32 without writing
+/// on invalid/OOB input.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_audio_distance_atten_batch(
+    dists: [f32],
+    count: u32,
+    ref_dist: f32,
+    max_dist: f32,
+    rolloff: f32,
+    mode: u32,
+    mut out_gains: [f32],
+) -> i32 {
+    let n = count.to_u64()
+    if n > AUD_HR_I32_MAX {
+        return -1i32
+    }
+    if dists.len() < n || out_gains.len() < n {
+        return -1i32
+    }
+    if !std.f32.is_finite(ref_dist) || !std.f32.is_finite(max_dist) ||
+        !std.f32.is_finite(rolloff) {
+        return -1i32
+    }
+    if ref_dist <= 0.0f32 || max_dist <= ref_dist || rolloff < 0.0f32 || mode > 2u32 {
+        return -1i32
+    }
+    if n == 0u64 {
+        return 0i32
+    }
+
+    let span = max_dist - ref_dist
+    let i: u64 = 0u64
+    while i < n {
+        let raw = dists[i]
+        let d = if std.f32.is_nan(raw) {
+            max_dist
+        } else if raw < ref_dist {
+            ref_dist
+        } else if raw > max_dist {
+            max_dist
+        } else {
+            raw
+        }
+        let g: f32 = if mode == 0u32 {
+            let denom = std.f32.fma(rolloff, d - ref_dist, ref_dist)
+            if denom > 0.0f32 { ref_dist / denom } else { 0.0f32 }
+        } else if mode == 1u32 {
+            let lin = 1.0f32 - rolloff * (d - ref_dist) / span
+            std.f32.clamp(lin, 0.0f32, 1.0f32)
+        } else if rolloff == 0.0f32 {
+            1.0f32
+        } else {
+            let ratio = d / ref_dist
+            let exp = std.f32.pow(ratio, 0.0f32 - rolloff)
+            if std.f32.is_finite(exp) { exp } else { 0.0f32 }
+        }
+        out_gains[i] = g
+        i = i + 1u64
+    }
+    count.to_i32()
+}

@@ -1,0 +1,363 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX VRAM / staging-heap sorted free-list sub-allocator kernels
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// scalar std.u64 / std.u32 operations.  No vendor intrinsics or backend-
+// specific code is used, so the same kernels drive D3D12, Vulkan, Metal and
+// software backends:
+//   - Power-of-two aligned best-fit allocation with prefix/suffix splitting
+//     and overflow-safe offset/end arithmetic.
+//   - Sorted free-list insertion with adjacent left/right/3-way coalescing
+//     and overlap (double-free) rejection.
+//   - Free-list statistics (total free, largest hole, block count, used).
+//
+// Free-list state layout:
+//   offs[0..block_count]  u64  sorted ascending block start offsets
+//   lens[0..block_count]  u64  strictly non-zero block lengths
+//   meta[0]               u32  block_count
+//   meta[1]               u32  max_blocks (table capacity)
+//
+// All slice bounds and argument constraints are validated before any write.
+// Kernels return -1i32 on invalid arguments / OOB and leave caller buffers
+// untouched on error.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared state validation: meta has two words, max_blocks >= 1, block_count
+// within capacity, and offs/lens both cover max_blocks entries.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn vma_cf_valid_state(
+    offs: [u64],
+    lens: [u64],
+    meta: [u32],
+) -> bool {
+    if meta.len() < 2u64 {
+        return false
+    }
+    let max_blocks = meta[1]
+    if max_blocks < 1u32 {
+        return false
+    }
+    let block_count = meta[0]
+    if block_count > max_blocks {
+        return false
+    }
+    let cap = max_blocks.to_u64()
+    if offs.len() < cap || lens.len() < cap {
+        return false
+    }
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Initialize a free-list with a single free block covering [0, total_bytes).
+//
+// Validates max_blocks >= 1, total_bytes >= 1, offs/lens capacity of at least
+// max_blocks entries and meta capacity of at least 2 words.  Writes
+// offs[0] = 0, lens[0] = total_bytes, meta[0] = 1, meta[1] = max_blocks.
+//
+// Returns 1i32 on success, -1i32 on invalid arguments / OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vram_fl_init(
+    mut offs: [u64],
+    mut lens: [u64],
+    mut meta: [u32],
+    max_blocks: u32,
+    total_bytes: u64,
+) -> i32 {
+    if max_blocks < 1u32 || total_bytes < 1u64 {
+        return -1i32
+    }
+    let cap = max_blocks.to_u64()
+    if offs.len() < cap || lens.len() < cap || meta.len() < 2u64 {
+        return -1i32
+    }
+    offs[0] = 0u64
+    lens[0] = total_bytes
+    meta[0] = 1u32
+    meta[1] = max_blocks
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Aligned best-fit allocation.
+//
+// Scans free blocks in ascending offset order and chooses the smallest block
+// (by free length) that can hold an aligned allocation:
+//   aligned_off = ceil(b_off / align) * align
+//   aligned_off + size <= b_off + b_len
+// All arithmetic is checked to be overflow-safe.  A candidate whose split
+// would require both a prefix and a suffix (two resulting free blocks) needs
+// one extra table slot; when the table is full such candidates are skipped in
+// favor of blocks that need no extra slot.
+//
+// On success the free list is updated in place (remove, shrink/advance, or
+// split), out_offset[0] receives the aligned offset and 1i32 is returned.
+// Returns 0i32 when no admissible block fits (OOM / fragmented), and -1i32 on
+// invalid arguments / OOB without touching out_offset.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vram_fl_alloc(
+    mut offs: [u64],
+    mut lens: [u64],
+    mut meta: [u32],
+    size: u64,
+    align: u64,
+    mut out_offset: [u64],
+) -> i32 {
+    if !vma_cf_valid_state(offs, lens, meta) {
+        return -1i32
+    }
+    if size == 0u64 || align == 0u64 || (align & (align - 1u64)) != 0u64 {
+        return -1i32
+    }
+    if out_offset.len() < 1u64 {
+        return -1i32
+    }
+    let block_count = meta[0].to_u64()
+    let max_blocks = meta[1].to_u64()
+    let align_mask = align - 1u64
+    let align_inv = 0u64 - align
+    let best_found = false
+    let best_idx: u64 = 0u64
+    let best_len: u64 = 0u64
+    let best_off: u64 = 0u64
+    let best_end: u64 = 0u64
+    let best_aligned: u64 = 0u64
+    let i: u64 = 0u64
+    while i < block_count {
+        let b_off = offs[i]
+        let b_len = lens[i]
+        if b_len > 0u64 && b_len <= 0xFFFFFFFFFFFFFFFFu64 - b_off {
+            let b_end = b_off + b_len
+            if align_mask <= 0xFFFFFFFFFFFFFFFFu64 - b_off {
+                let aligned = (b_off + align_mask) & align_inv
+                if aligned <= b_end && size <= b_end - aligned {
+                    let prefix_len = aligned - b_off
+                    let suffix_len = b_end - aligned - size
+                    let needs_slot = prefix_len > 0u64 && suffix_len > 0u64
+                    if !needs_slot || block_count < max_blocks {
+                        if !best_found || b_len < best_len {
+                            best_found = true
+                            best_idx = i
+                            best_len = b_len
+                            best_off = b_off
+                            best_end = b_end
+                            best_aligned = aligned
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !best_found {
+        return 0i32
+    }
+    let prefix_len = best_aligned - best_off
+    let suffix_len = best_end - best_aligned - size
+    if prefix_len == 0u64 && suffix_len == 0u64 {
+        // Exact fit: remove the block and shift later entries left.
+        let j = best_idx
+        while j + 1u64 < block_count {
+            offs[j] = offs[j + 1u64]
+            lens[j] = lens[j + 1u64]
+            j += 1u64
+        }
+        meta[0] = (block_count - 1u64).to_u32()
+    } else if suffix_len == 0u64 {
+        // Prefix only: keep the leading remainder in place.
+        lens[best_idx] = prefix_len
+    } else if prefix_len == 0u64 {
+        // Suffix only: advance the block past the allocation.
+        offs[best_idx] = best_aligned + size
+        lens[best_idx] = suffix_len
+    } else {
+        // Prefix + suffix: shift tail right and insert the suffix block.
+        let j = block_count
+        while j > best_idx + 1u64 {
+            offs[j] = offs[j - 1u64]
+            lens[j] = lens[j - 1u64]
+            j -= 1u64
+        }
+        lens[best_idx] = prefix_len
+        offs[best_idx + 1u64] = best_aligned + size
+        lens[best_idx + 1u64] = suffix_len
+        meta[0] = (block_count + 1u64).to_u32()
+    }
+    out_offset[0] = best_aligned
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Free a range with sorted insertion and adjacent coalescing.
+//
+// Validates size >= 1, offset + size without u64 overflow, and valid state.
+// Rejects any overlap with an existing free block with -2i32 before mutating
+// state (this also catches double frees).
+//
+// The range [offset, offset + size) is then merged with an adjacent left
+// neighbor, an adjacent right neighbor, both (3-way merge), or inserted as a
+// standalone block.  A standalone insertion requires a free table slot; if
+// block_count >= max_blocks it returns -3i32 without corrupting state.
+//
+// Returns the new block_count (>= 1) on success, or -1i32 / -2i32 / -3i32 on
+// error.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vram_fl_free(
+    mut offs: [u64],
+    mut lens: [u64],
+    mut meta: [u32],
+    offset: u64,
+    size: u64,
+) -> i32 {
+    if !vma_cf_valid_state(offs, lens, meta) {
+        return -1i32
+    }
+    if size == 0u64 || size > 0xFFFFFFFFFFFFFFFFu64 - offset {
+        return -1i32
+    }
+    let end = offset + size
+    let block_count = meta[0].to_u64()
+    let max_blocks = meta[1].to_u64()
+    // Single pass: reject overlap and locate the insertion index.
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < block_count {
+        let b_off = offs[i]
+        let b_len = lens[i]
+        let b_end = if b_len > 0xFFFFFFFFFFFFFFFFu64 - b_off {
+            0xFFFFFFFFFFFFFFFFu64
+        } else {
+            b_off + b_len
+        }
+        if offset < b_end && b_off < end {
+            return -2i32
+        }
+        if b_off < offset {
+            pos = i + 1u64
+        }
+        i += 1u64
+    }
+    let merge_left = false
+    let merge_right = false
+    if pos > 0u64 {
+        let l_off = offs[pos - 1u64]
+        let l_len = lens[pos - 1u64]
+        if l_off < offset && offset - l_off == l_len {
+            merge_left = true
+        }
+    }
+    if pos < block_count {
+        if offs[pos] == end {
+            merge_right = true
+        }
+    }
+    if merge_left && merge_right {
+        // 3-way merge: left block absorbs the freed range and right block.
+        let l_off = offs[pos - 1u64]
+        let r_off = offs[pos]
+        let r_len = lens[pos]
+        if r_len > 0xFFFFFFFFFFFFFFFFu64 - r_off {
+            return -1i32
+        }
+        let new_len = (r_off + r_len) - l_off
+        lens[pos - 1u64] = new_len
+        let j = pos
+        while j + 1u64 < block_count {
+            offs[j] = offs[j + 1u64]
+            lens[j] = lens[j + 1u64]
+            j += 1u64
+        }
+        let new_count = block_count - 1u64
+        meta[0] = new_count.to_u32()
+        return new_count.to_i32()
+    } else if merge_left {
+        let l_off = offs[pos - 1u64]
+        lens[pos - 1u64] = end - l_off
+        return block_count.to_i32()
+    } else if merge_right {
+        let r_off = offs[pos]
+        let r_len = lens[pos]
+        if r_len > 0xFFFFFFFFFFFFFFFFu64 - r_off {
+            return -1i32
+        }
+        offs[pos] = offset
+        lens[pos] = (r_off + r_len) - offset
+        return block_count.to_i32()
+    } else {
+        if block_count >= max_blocks {
+            return -3i32
+        }
+        let j = block_count
+        while j > pos {
+            offs[j] = offs[j - 1u64]
+            lens[j] = lens[j - 1u64]
+            j -= 1u64
+        }
+        offs[pos] = offset
+        lens[pos] = size
+        let new_count = block_count + 1u64
+        meta[0] = new_count.to_u32()
+        return new_count.to_i32()
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Free-list statistics.
+//
+// Writes into out_stats[0..4]:
+//   out_stats[0] = total_free_bytes
+//   out_stats[1] = largest_free_block
+//   out_stats[2] = block_count
+//   out_stats[3] = total_bytes - total_free_bytes
+//
+// Validates state slices, meta and out_stats.len() >= 4 before writing.
+// Returns 1i32 on success, -1i32 on invalid arguments / OOB.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_vram_fl_stats(
+    offs: [u64],
+    lens: [u64],
+    meta: [u32],
+    total_bytes: u64,
+    mut out_stats: [u64],
+) -> i32 {
+    if !vma_cf_valid_state(offs, lens, meta) {
+        return -1i32
+    }
+    if out_stats.len() < 4u64 {
+        return -1i32
+    }
+    let block_count = meta[0].to_u64()
+    let total_free: u64 = 0u64
+    let largest: u64 = 0u64
+    let i: u64 = 0u64
+    while i < block_count {
+        let l = lens[i]
+        total_free = total_free + l
+        if l > largest {
+            largest = l
+        }
+        i += 1u64
+    }
+    out_stats[0] = total_free
+    out_stats[1] = largest
+    out_stats[2] = block_count
+    out_stats[3] = total_bytes - total_free
+    1i32
+}

@@ -1,0 +1,356 @@
+namespace ps3_blood_bridge
+
+// ============================================================================
+// Zero-firewall signal-safe @c_fn fast entries for the portable SPURS job
+// chain, taskset, LFQueue, event-flag, job-queue, workload scheduler, DAG,
+// barrier and Policy Module kernels in ps3_hle_spurs.
+//
+// @export entries keep a trap-firewall prologue (setjmp/TLS frame + slice
+// overlap checks); C/C++ callers fetch the hidden @c_fn pointers once at init
+// via blood_spurs_fast_kernel_addr(slot) and call them directly on the hot
+// path.
+//
+// Slot map (blood_spurs_fast_kernel_count() == 16):
+//   0  blood_spurs_decode_chain_batch_fast          ps3_hle_spurs.native_spurs_decode_chain_batch
+//   1  blood_spurs_parse_job_header_fast            ps3_hle_spurs.native_spurs_parse_job_header
+//   2  blood_spurs_sum_dma_list_bytes_fast          ps3_hle_spurs.native_spurs_sum_dma_list_bytes
+//   3  blood_spurs_select_highest_prio_workload_fast ps3_hle_spurs.native_spurs_select_highest_prio_workload
+//   4  blood_spurs_taskset_select_ready_fast        ps3_hle_spurs.native_spurs_taskset_select_ready
+//   5  blood_spurs_taskset_signal_batch_fast        ps3_hle_spurs.native_spurs_taskset_signal_batch
+//   6  blood_spurs_lfqueue_step_fast                ps3_hle_spurs.native_spurs_lfqueue_step
+//   7  blood_spurs_eventflag_eval_fast              ps3_hle_spurs.native_spurs_eventflag_eval
+//   8  blood_spurs_jq_push_desc_be_fast             ps3_hle_spurs.native_spurs_jq_push_desc_be
+//   9  blood_spurs_jq_pop_desc_be_fast              ps3_hle_spurs.native_spurs_jq_pop_desc_be
+//  10  blood_spurs_jq_select_priority_fast          ps3_hle_spurs.native_spurs_jq_select_priority
+//  11  blood_spurs_jq_update_tag_counters_fast      ps3_hle_spurs.native_spurs_jq_update_tag_counters
+//  12  blood_spurs_wl_assign_spus_fast              ps3_hle_spurs.native_spurs_wl_assign_spus
+//  13  blood_spurs_dag_complete_job_fast            ps3_hle_spurs.native_spurs_dag_complete_job
+//  14  blood_spurs_barrier_arrive_fast              ps3_hle_spurs.native_spurs_barrier_arrive
+//  15  blood_spurs_pm_select_event_fast             ps3_hle_spurs.native_spurs_pm_select_event
+// ============================================================================
+
+extern service SpursFastKernels {
+    @c_symbol("blood_spurs_decode_chain_batch_fast")
+    fn decode_chain_batch_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u64]) -> i32>
+    @c_symbol("blood_spurs_parse_job_header_fast")
+    fn parse_job_header_fast() -> std.ffi.CFn<fn([u8], u32, mut [u32]) -> i32>
+    @c_symbol("blood_spurs_sum_dma_list_bytes_fast")
+    fn sum_dma_list_bytes_fast() -> std.ffi.CFn<fn([u8], u32, u32, mut [u32]) -> i32>
+    @c_symbol("blood_spurs_select_highest_prio_workload_fast")
+    fn select_highest_prio_workload_fast() -> std.ffi.CFn<fn(u32, [u8], mut [u32]) -> i32>
+    @c_symbol("blood_spurs_taskset_select_ready_fast")
+    fn taskset_select_ready_fast() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, u32) -> i32>
+    @c_symbol("blood_spurs_taskset_signal_batch_fast")
+    fn taskset_signal_batch_fast() -> std.ffi.CFn<fn(mut [u64], u64, u64) -> i32>
+    @c_symbol("blood_spurs_lfqueue_step_fast")
+    fn lfqueue_step_fast() -> std.ffi.CFn<fn(mut [u32], u32, u32) -> i32>
+    @c_symbol("blood_spurs_eventflag_eval_fast")
+    fn eventflag_eval_fast() -> std.ffi.CFn<fn(mut [u16], u16, u32, u32, mut [u16]) -> i32>
+    @c_symbol("blood_spurs_jq_push_desc_be_fast")
+    fn jq_push_desc_be_fast() -> std.ffi.CFn<fn(mut [u8], mut [u32], u32, u64, u32, u32) -> i32>
+    @c_symbol("blood_spurs_jq_pop_desc_be_fast")
+    fn jq_pop_desc_be_fast() -> std.ffi.CFn<fn([u8], mut [u32], u32, mut [u64], mut [u32]) -> i32>
+    @c_symbol("blood_spurs_jq_select_priority_fast")
+    fn jq_select_priority_fast() -> std.ffi.CFn<fn(u32, [u8]) -> i32>
+    @c_symbol("blood_spurs_jq_update_tag_counters_fast")
+    fn jq_update_tag_counters_fast() -> std.ffi.CFn<fn(mut [u32], u32, i32) -> i32>
+    @c_symbol("blood_spurs_wl_assign_spus_fast")
+    fn wl_assign_spus_fast() -> std.ffi.CFn<fn(u32, u32, [u8], [u8], mut [i32]) -> i32>
+    @c_symbol("blood_spurs_dag_complete_job_fast")
+    fn dag_complete_job_fast() -> std.ffi.CFn<fn(u32, u32, [u32], [u32], mut [u16], mut [u32], u32) -> i32>
+    @c_symbol("blood_spurs_barrier_arrive_fast")
+    fn barrier_arrive_fast() -> std.ffi.CFn<fn(mut [u32], u32, u32) -> i32>
+    @c_symbol("blood_spurs_pm_select_event_fast")
+    fn pm_select_event_fast() -> std.ffi.CFn<fn(u32, u32) -> i32>
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_spurs: job-chain decoder and workload selector
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spurs_decode_chain_batch_fast", signal_safe: true)
+pub fn spurs_br_decode_chain_batch(
+    vm: [u8],
+    chain_ea: u32,
+    max_cmds: u32,
+    mut out_ops: [u64],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_decode_chain_batch(vm, chain_ea, max_cmds, mut out_ops)
+}
+
+@c_fn("blood_spurs_parse_job_header_fast", signal_safe: true)
+pub fn spurs_br_parse_job_header(
+    vm: [u8],
+    job_ea: u32,
+    mut out_hdr: [u32],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_parse_job_header(vm, job_ea, mut out_hdr)
+}
+
+@c_fn("blood_spurs_sum_dma_list_bytes_fast", signal_safe: true)
+pub fn spurs_br_sum_dma_list_bytes(
+    vm: [u8],
+    list_ea: u32,
+    list_bytes: u32,
+    mut out_count: [u32],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_sum_dma_list_bytes(vm, list_ea, list_bytes, mut out_count)
+}
+
+@c_fn("blood_spurs_select_highest_prio_workload_fast", signal_safe: true)
+pub fn spurs_br_select_highest_prio_workload(
+    ready_mask: u32,
+    prios_16: [u8],
+    mut out_best: [u32],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_select_highest_prio_workload(ready_mask, prios_16, mut out_best)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_spurs: taskset, LFQueue and event-flag kernels
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spurs_taskset_select_ready_fast", signal_safe: true)
+pub fn spurs_br_taskset_select_ready(
+    ready_lo: u64,
+    ready_hi: u64,
+    waiting_lo: u64,
+    waiting_hi: u64,
+    enabled_lo: u64,
+    enabled_hi: u64,
+    last_task_id: u32,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_taskset_select_ready(
+        ready_lo,
+        ready_hi,
+        waiting_lo,
+        waiting_hi,
+        enabled_lo,
+        enabled_hi,
+        last_task_id,
+    )
+}
+
+@c_fn("blood_spurs_taskset_signal_batch_fast", signal_safe: true)
+pub fn spurs_br_taskset_signal_batch(
+    mut state: [u64],
+    sig_lo: u64,
+    sig_hi: u64,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_taskset_signal_batch(mut state, sig_lo, sig_hi)
+}
+
+@c_fn("blood_spurs_lfqueue_step_fast", signal_safe: true)
+pub fn spurs_br_lfqueue_step(
+    mut meta: [u32],
+    op: u32,
+    max_depth: u32,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_lfqueue_step(mut meta, op, max_depth)
+}
+
+@c_fn("blood_spurs_eventflag_eval_fast", signal_safe: true)
+pub fn spurs_br_eventflag_eval(
+    mut events: [u16],
+    mask: u16,
+    mode: u32,
+    clear_auto: u32,
+    mut out_matched: [u16],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_eventflag_eval(
+        mut events,
+        mask,
+        mode,
+        clear_auto,
+        mut out_matched,
+    )
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_spurs: job-queue descriptor ring, priority and tag counters
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spurs_jq_push_desc_be_fast", signal_safe: true)
+pub fn spurs_br_jq_push_desc_be(
+    mut ring_be: [u8],
+    mut meta: [u32],
+    depth: u32,
+    job_ea: u64,
+    job_size: u32,
+    tag: u32,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_jq_push_desc_be(
+        mut ring_be,
+        mut meta,
+        depth,
+        job_ea,
+        job_size,
+        tag,
+    )
+}
+
+@c_fn("blood_spurs_jq_pop_desc_be_fast", signal_safe: true)
+pub fn spurs_br_jq_pop_desc_be(
+    ring_be: [u8],
+    mut meta: [u32],
+    depth: u32,
+    mut out_ea: [u64],
+    mut out_size_tag: [u32],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_jq_pop_desc_be(
+        ring_be,
+        mut meta,
+        depth,
+        mut out_ea,
+        mut out_size_tag,
+    )
+}
+
+@c_fn("blood_spurs_jq_select_priority_fast", signal_safe: true)
+pub fn spurs_br_jq_select_priority(
+    non_empty_mask: u32,
+    prio_weights: [u8],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_jq_select_priority(non_empty_mask, prio_weights)
+}
+
+@c_fn("blood_spurs_jq_update_tag_counters_fast", signal_safe: true)
+pub fn spurs_br_jq_update_tag_counters(
+    mut tag_counts: [u32],
+    tag: u32,
+    delta: i32,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_jq_update_tag_counters(mut tag_counts, tag, delta)
+}
+
+// ----------------------------------------------------------------------------
+// ps3_hle_spurs: workload scheduler, DAG completion, barrier and PM events
+// ----------------------------------------------------------------------------
+
+@c_fn("blood_spurs_wl_assign_spus_fast", signal_safe: true)
+pub fn spurs_br_wl_assign_spus(
+    num_spus: u32,
+    ready_mask: u32,
+    max_contention: [u8],
+    prio_16x8: [u8],
+    mut out_spu_wl: [i32],
+) -> i32 {
+    ps3_hle_spurs.native_spurs_wl_assign_spus(
+        num_spus,
+        ready_mask,
+        max_contention,
+        prio_16x8,
+        mut out_spu_wl,
+    )
+}
+
+@c_fn("blood_spurs_dag_complete_job_fast", signal_safe: true)
+pub fn spurs_br_dag_complete_job(
+    job_id: u32,
+    num_jobs: u32,
+    edge_offs: [u32],
+    edge_targets: [u32],
+    mut in_degree: [u16],
+    mut out_ready: [u32],
+    max_ready: u32,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_dag_complete_job(
+        job_id,
+        num_jobs,
+        edge_offs,
+        edge_targets,
+        mut in_degree,
+        mut out_ready,
+        max_ready,
+    )
+}
+
+@c_fn("blood_spurs_barrier_arrive_fast", signal_safe: true)
+pub fn spurs_br_barrier_arrive(
+    mut state2: [u32],
+    spu_bit: u32,
+    expected_mask: u32,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_barrier_arrive(mut state2, spu_bit, expected_mask)
+}
+
+@c_fn("blood_spurs_pm_select_event_fast", signal_safe: true)
+pub fn spurs_br_pm_select_event(
+    pending_mask: u32,
+    enabled_mask: u32,
+) -> i32 {
+    ps3_hle_spurs.native_spurs_pm_select_event(pending_mask, enabled_mask)
+}
+
+// ----------------------------------------------------------------------------
+// Raw C function pointer lookup for C/C++ callers (fetch once at init).
+// ----------------------------------------------------------------------------
+
+@export("blood_spurs_fast_kernel_addr")
+pub fn blood_spurs_fast_kernel_addr(
+    slot: u32,
+) -> u64 needs { SpursFastKernels } {
+    match slot {
+        0u32 => SpursFastKernels.decode_chain_batch_fast().raw(),
+        1u32 => SpursFastKernels.parse_job_header_fast().raw(),
+        2u32 => SpursFastKernels.sum_dma_list_bytes_fast().raw(),
+        3u32 => SpursFastKernels.select_highest_prio_workload_fast().raw(),
+        4u32 => SpursFastKernels.taskset_select_ready_fast().raw(),
+        5u32 => SpursFastKernels.taskset_signal_batch_fast().raw(),
+        6u32 => SpursFastKernels.lfqueue_step_fast().raw(),
+        7u32 => SpursFastKernels.eventflag_eval_fast().raw(),
+        8u32 => SpursFastKernels.jq_push_desc_be_fast().raw(),
+        9u32 => SpursFastKernels.jq_pop_desc_be_fast().raw(),
+        10u32 => SpursFastKernels.jq_select_priority_fast().raw(),
+        11u32 => SpursFastKernels.jq_update_tag_counters_fast().raw(),
+        12u32 => SpursFastKernels.wl_assign_spus_fast().raw(),
+        13u32 => SpursFastKernels.dag_complete_job_fast().raw(),
+        14u32 => SpursFastKernels.barrier_arrive_fast().raw(),
+        15u32 => SpursFastKernels.pm_select_event_fast().raw(),
+        _ => 0u64,
+    }
+}
+
+@export("blood_spurs_fast_kernel_count")
+pub fn blood_spurs_fast_kernel_count() -> u32 {
+    16u32
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "spurs_fast_bridge kernel count and addr table" {
+    assert blood_spurs_fast_kernel_count() == 16u32
+    provide { SpursFastKernels } {
+        let addrs: [u64; 16] = [0u64; 16]
+        let s: u32 = 0u32
+        while s < 16u32 {
+            let a = blood_spurs_fast_kernel_addr(s)
+            assert a != 0u64
+            let j: u32 = 0u32
+            while j < s {
+                assert addrs[j.to_u64()] != a
+                j += 1u32
+            }
+            addrs[s.to_u64()] = a
+            s += 1u32
+        }
+        assert blood_spurs_fast_kernel_addr(16u32) == 0u64
+        assert blood_spurs_fast_kernel_addr(999u32) == 0u64
+    }
+}
+
+test "spurs_fast_bridge smoke pm select event and barrier arrive" {
+    assert spurs_br_pm_select_event(0u32, 0xFFFFu32) == -2i32
+    assert spurs_br_pm_select_event(0x18u32, 0xFFu32) == 3i32
+    assert spurs_br_pm_select_event(0x0Fu32, 0x0Au32) == 1i32
+
+    let state: [u32; 2] = [0u32, 0u32]
+    assert spurs_br_barrier_arrive(mut state, 0u32, 0x3u32) == 0i32
+    assert state[0] == 1u32 && state[1] == 0u32
+    assert spurs_br_barrier_arrive(mut state, 1u32, 0x3u32) == 1i32
+    assert state[0] == 0u32 && state[1] == 1u32
+    assert spurs_br_barrier_arrive(mut state, 2u32, 0x3u32) == -1i32
+    assert state[0] == 0u32 && state[1] == 1u32
+}

@@ -1,0 +1,1350 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable native Blood rewrites of two PPU main-thread functions:
+//
+//   * ppu_native_003243F8 -- 3-slot intrusive list drain / indirect-call driver
+//   * ppu_native_00323E40 -- SIMD matrix/transform block + object-chain calls
+//
+// Both kernels operate directly on a flat guest-memory byte slice (`vm`) using
+// portable `std.bytes` big-endian loads/stores, perform zero heap allocations,
+// and return explicit status codes.  External calls are factored out as
+// resumable callback boundaries: a `step` call performs all pure memory and
+// algorithmic work up to the next external call and returns the call's
+// arguments; the caller performs the call and invokes `step` again with the
+// returned state.  This preserves exact ordering of memory reads, writes, and
+// callbacks without depending on any host CPU or guest register file.
+//
+// All guest 32-bit words are big-endian.  Every guest address is formed with
+// 32-bit wrapping arithmetic (matching PPC effective-address arithmetic) and
+// bounds-checked against `vm.len()` before any read or write.
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared guest-memory helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_load_u32_be(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_store_u32_be(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_load_u16_be(vm: [u8], ea: u32) -> u16 {
+    std.bytes.load_u16_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_load_f32_be(vm: [u8], ea: u32) -> f32 {
+    std.f32.from_bits(ppu0032_load_u32_be(vm, ea))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_store_f32_be(mut vm: [u8], ea: u32, value: f32) {
+    ppu0032_store_u32_be(mut vm, ea, std.f32.to_bits(value))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_range_ok(vm: [u8], ea: u32, size: u64) -> bool {
+    ea.to_u64() + size <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_aligned16_ok(vm: [u8], ea: u32) -> bool {
+    let aligned = (ea & 0xFFFFFFF0u32).to_u64()
+    aligned + 16u64 <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_load_vec4_be(vm: [u8], ea: u32) -> simd<f32, 4> {
+    let base = (ea & 0xFFFFFFF0u32).to_u64()
+    let w0 = std.bytes.load_u32_be(vm, base)
+    let w1 = std.bytes.load_u32_be(vm, base + 4u64)
+    let w2 = std.bytes.load_u32_be(vm, base + 8u64)
+    let w3 = std.bytes.load_u32_be(vm, base + 12u64)
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(w0),
+        std.f32.from_bits(w1),
+        std.f32.from_bits(w2),
+        std.f32.from_bits(w3),
+    ])
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu0032_store_vec4_be(mut vm: [u8], ea: u32, value: simd<f32, 4>) {
+    let base = (ea & 0xFFFFFFF0u32).to_u64()
+    let lanes = std.simd.f32x4.to_array(value)
+    std.bytes.store_u32_be_slice(mut vm, base, std.f32.to_bits(lanes[0]))
+    std.bytes.store_u32_be_slice(mut vm, base + 4u64, std.f32.to_bits(lanes[1]))
+    std.bytes.store_u32_be_slice(mut vm, base + 8u64, std.f32.to_bits(lanes[2]))
+    std.bytes.store_u32_be_slice(mut vm, base + 12u64, std.f32.to_bits(lanes[3]))
+}
+
+// ============================================================================
+// 1. func_003243F8 -- 3-slot intrusive list drain / indirect-call driver
+//
+// Guest layout relative to `base_ea` (original r3):
+//   base + 0xBAC0 : current slot index (BE u32; 0, 1, 2 then 3)
+//   base + 0xBAC4 : current element id (BE u32; written from elem+4, then
+//                   0xFFFFFFFF when all three slots finish)
+//   base + 0xBACC + slot * 0x14 : 3 slot descriptors, each:
+//       +0 : entries_ea (BE u32, pointer to an array of entry EAs)
+//       +4 : count      (BE i32, signed; trailing zero entries are trimmed)
+//   entry array at entries_ea : `count` consecutive BE u32 entry EAs
+//   each non-null entry at `entry_ea`:
+//       +0 : object_ea  (BE u32)
+//       +4 : id / index field (BE u32; written on tail-swap removal)
+//   object at object_ea + 8 : vtable_ea (BE u32)
+//   vtable at vtable_ea:
+//       +0 : indirect target address (BE u32)
+//       +4 : indirect target r2/TOC value (BE u32)
+//
+// For each slot with count > 0, entries are drained at index 0,1,...:
+//   * A non-null entry is handed to the indirect callback with its existing
+//     id field copied to base+0xBAC4.
+//   * A null entry first trims trailing zero entries (decrementing and storing
+//     count for each removed zero), then, if count > index, moves the tail
+//     entry into the current slot, writes tail+4 = index, decrements count,
+//     and hands the tail entry to the callback (unless tail itself is zero).
+//   * After each callback the count is reloaded from the slot descriptor.
+//
+// Callback boundaries, in exact original order:
+//   * ELEMENT    : ps3_indirect_call(entry, vtable+0, vtable+4)
+//   * SLOT0      : func_001DF328(arg = [globals - 0x8000])
+//   * SLOT1      : func_00181BD8(arg = [globals - 0x7FFC])
+//   * FINAL_PRE  : func_002BF550(arg = base_ea)
+//   * FINAL_POST : func_0010E5F0(arg = [globals - 0x7FF8])
+// where globals = [toc_ea - 0x7B48] (original r30).
+//
+// The original ABI stack spills (r1 frame saves and r1+0x28 TOC spill) are not
+// algorithmic state and are intentionally omitted; the guest stack scratch is
+// never read by this function's pure-memory logic.
+// ============================================================================
+
+pub const PPU_003243F8_STATE_SLOT_OFFSET: u32 = 0xBAC0u32
+pub const PPU_003243F8_STATE_ID_OFFSET: u32 = 0xBAC4u32
+pub const PPU_003243F8_SLOTS_OFFSET: u32 = 0xBACCu32
+pub const PPU_003243F8_SLOT_STRIDE: u32 = 0x14u32
+pub const PPU_003243F8_SLOT_COUNT: u32 = 3u32
+
+pub const PPU_003243F8_OK: i32 = 0i32
+pub const PPU_003243F8_ERR_BOUNDS: i32 = -1i32
+pub const PPU_003243F8_ERR_STATE: i32 = -2i32
+
+pub const PPU_003243F8_STATUS_DONE: i32 = 0i32
+pub const PPU_003243F8_STATUS_CALLBACK: i32 = 1i32
+
+pub const PPU_003243F8_CB_NONE: u32 = 0u32
+pub const PPU_003243F8_CB_ELEMENT: u32 = 1u32
+pub const PPU_003243F8_CB_SLOT0: u32 = 2u32
+pub const PPU_003243F8_CB_SLOT1: u32 = 3u32
+pub const PPU_003243F8_CB_FINAL_PRE: u32 = 4u32
+pub const PPU_003243F8_CB_FINAL_POST: u32 = 5u32
+
+priv const PPU_003243F8_PHASE_ENTER_SLOT: u32 = 0u32
+priv const PPU_003243F8_PHASE_ELEMENT_LOOP: u32 = 1u32
+priv const PPU_003243F8_PHASE_AFTER_ELEMENT: u32 = 2u32
+priv const PPU_003243F8_PHASE_SLOT_DONE: u32 = 3u32
+priv const PPU_003243F8_PHASE_AFTER_SLOT_CB: u32 = 4u32
+priv const PPU_003243F8_PHASE_AFTER_FINAL_PRE: u32 = 5u32
+priv const PPU_003243F8_PHASE_AFTER_FINAL_POST: u32 = 6u32
+priv const PPU_003243F8_PHASE_DONE: u32 = 7u32
+
+@derive(Copy)
+pub struct Ppu003243f8State {
+    pub base_ea: u32
+    pub globals_ea: u32
+    pub r2_ea: u32
+    pub slot: u32
+    pub index: u32
+    pub phase: u32
+}
+
+@derive(Copy)
+pub struct Ppu003243f8Callback {
+    pub kind: u32
+    pub arg_ea: u32
+    pub entry_ea: u32
+    pub object_ea: u32
+    pub vtable_ea: u32
+    pub target_ea: u32
+    pub target_toc_ea: u32
+    pub r2_ea: u32
+    pub slot: u32
+    pub index: u32
+    pub next_index: u32
+    pub current_id: u32
+}
+
+pub struct Ppu003243f8Step {
+    pub state: Ppu003243f8State
+    pub callback: Ppu003243f8Callback
+    pub status: i32
+}
+
+priv fn Ppu003243f8State.empty() -> Ppu003243f8State {
+    Ppu003243f8State {
+        base_ea: 0u32,
+        globals_ea: 0u32,
+        r2_ea: 0u32,
+        slot: 0u32,
+        index: 0u32,
+        phase: 0u32,
+    }
+}
+
+priv fn Ppu003243f8Callback.none() -> Ppu003243f8Callback {
+    Ppu003243f8Callback {
+        kind: PPU_003243F8_CB_NONE,
+        arg_ea: 0u32,
+        entry_ea: 0u32,
+        object_ea: 0u32,
+        vtable_ea: 0u32,
+        target_ea: 0u32,
+        target_toc_ea: 0u32,
+        r2_ea: 0u32,
+        slot: 0u32,
+        index: 0u32,
+        next_index: 0u32,
+        current_id: 0u32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu003243f8_slot_ea(base_ea: u32, slot: u32) -> u32 {
+    base_ea
+        .wrapping_add(PPU_003243F8_SLOTS_OFFSET)
+        .wrapping_add(slot.wrapping_mul(PPU_003243F8_SLOT_STRIDE))
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu003243f8_emit_step(
+    st: Ppu003243f8State,
+    cb: Ppu003243f8Callback,
+    status: i32,
+) -> Ppu003243f8Step {
+    Ppu003243f8Step { state: st, callback: cb, status: status }
+}
+
+// Initialise a drain: read globals = [toc - 0x7B48] and clear base+0xBAC0.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003243F8_init(
+    mut vm: [u8],
+    base_ea: u32,
+    toc_ea: u32,
+) -> (Ppu003243f8State, i32) {
+    let toc_slot = toc_ea.wrapping_sub(0x7B48u32)
+    if !ppu0032_range_ok(vm, toc_slot, 4u64) {
+        return (Ppu003243f8State.empty(), PPU_003243F8_ERR_BOUNDS)
+    }
+    let slot_state_ea = base_ea.wrapping_add(PPU_003243F8_STATE_SLOT_OFFSET)
+    if !ppu0032_range_ok(vm, slot_state_ea, 4u64) {
+        return (Ppu003243f8State.empty(), PPU_003243F8_ERR_BOUNDS)
+    }
+    let globals_ea = ppu0032_load_u32_be(vm, toc_slot)
+    ppu0032_store_u32_be(mut vm, slot_state_ea, 0u32)
+    let st = Ppu003243f8State {
+        base_ea: base_ea,
+        globals_ea: globals_ea,
+        r2_ea: toc_ea,
+        slot: 0u32,
+        index: 0u32,
+        phase: PPU_003243F8_PHASE_ENTER_SLOT,
+    }
+    (st, PPU_003243F8_OK)
+}
+
+// Run pure memory/list work until the next external callback or completion.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_003243F8_step(
+    mut vm: [u8],
+    state_in: Ppu003243f8State,
+) -> Ppu003243f8Step {
+    let st = state_in
+    let phase = st.phase
+    let slot = st.slot
+    let index = st.index
+    let empty_cb = Ppu003243f8Callback.none()
+
+    loop {
+        if phase == PPU_003243F8_PHASE_DONE {
+            st.phase = PPU_003243F8_PHASE_DONE
+            st.slot = slot
+            st.index = index
+            return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_STATUS_DONE)
+        }
+
+        if phase == PPU_003243F8_PHASE_AFTER_ELEMENT {
+            // Post-indirect-call: r2 is restored to 0x0078BFC0, then the
+            // slot's count is reloaded and compared signed against r29.
+            st.r2_ea = 0x0078BFC0u32
+            let slot_ea = ppu003243f8_slot_ea(st.base_ea, slot)
+            let count_ea = slot_ea.wrapping_add(4u32)
+            if !ppu0032_range_ok(vm, count_ea, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let count_raw = ppu0032_load_u32_be(vm, count_ea)
+            if count_raw.to_i32() > index.to_i32() {
+                phase = PPU_003243F8_PHASE_ELEMENT_LOOP
+            } else {
+                phase = PPU_003243F8_PHASE_SLOT_DONE
+            }
+            continue
+        }
+
+        if phase == PPU_003243F8_PHASE_SLOT_DONE {
+            if slot == 0u32 {
+                let arg_ea_addr = st.globals_ea.wrapping_sub(0x8000u32)
+                if !ppu0032_range_ok(vm, arg_ea_addr, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                let arg_ea = ppu0032_load_u32_be(vm, arg_ea_addr)
+                st.phase = PPU_003243F8_PHASE_AFTER_SLOT_CB
+                st.slot = slot
+                st.index = index
+                let cb = empty_cb
+                cb.kind = PPU_003243F8_CB_SLOT0
+                cb.arg_ea = arg_ea
+                cb.r2_ea = st.r2_ea
+                cb.slot = slot
+                return ppu003243f8_emit_step(st, cb, PPU_003243F8_STATUS_CALLBACK)
+            }
+            if slot == 1u32 {
+                let arg_ea_addr = st.globals_ea.wrapping_sub(0x7FFCu32)
+                if !ppu0032_range_ok(vm, arg_ea_addr, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                let arg_ea = ppu0032_load_u32_be(vm, arg_ea_addr)
+                st.phase = PPU_003243F8_PHASE_AFTER_SLOT_CB
+                st.slot = slot
+                st.index = index
+                let cb = empty_cb
+                cb.kind = PPU_003243F8_CB_SLOT1
+                cb.arg_ea = arg_ea
+                cb.r2_ea = st.r2_ea
+                cb.slot = slot
+                return ppu003243f8_emit_step(st, cb, PPU_003243F8_STATUS_CALLBACK)
+            }
+            if slot == 2u32 {
+                let state_slot_ea = st.base_ea.wrapping_add(PPU_003243F8_STATE_SLOT_OFFSET)
+                let state_id_ea = st.base_ea.wrapping_add(PPU_003243F8_STATE_ID_OFFSET)
+                if !ppu0032_range_ok(vm, state_slot_ea, 4u64)
+                    || !ppu0032_range_ok(vm, state_id_ea, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                slot = 3u32
+                ppu0032_store_u32_be(mut vm, state_slot_ea, slot)
+                ppu0032_store_u32_be(mut vm, state_id_ea, 0xFFFFFFFFu32)
+                st.phase = PPU_003243F8_PHASE_AFTER_FINAL_PRE
+                st.slot = slot
+                st.index = index
+                let cb = empty_cb
+                cb.kind = PPU_003243F8_CB_FINAL_PRE
+                cb.arg_ea = st.base_ea
+                cb.r2_ea = st.r2_ea
+                return ppu003243f8_emit_step(st, cb, PPU_003243F8_STATUS_CALLBACK)
+            }
+            st.phase = phase
+            st.slot = slot
+            st.index = index
+            return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_STATE)
+        }
+
+        if phase == PPU_003243F8_PHASE_AFTER_SLOT_CB {
+            if slot >= 2u32 {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_STATE)
+            }
+            let next_slot = slot.wrapping_add(1u32)
+            let state_slot_ea = st.base_ea.wrapping_add(PPU_003243F8_STATE_SLOT_OFFSET)
+            if !ppu0032_range_ok(vm, state_slot_ea, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            slot = next_slot
+            ppu0032_store_u32_be(mut vm, state_slot_ea, slot)
+            phase = PPU_003243F8_PHASE_ENTER_SLOT
+            continue
+        }
+
+        if phase == PPU_003243F8_PHASE_AFTER_FINAL_PRE {
+            let arg_ea_addr = st.globals_ea.wrapping_sub(0x7FF8u32)
+            if !ppu0032_range_ok(vm, arg_ea_addr, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let arg_ea = ppu0032_load_u32_be(vm, arg_ea_addr)
+            st.phase = PPU_003243F8_PHASE_AFTER_FINAL_POST
+            st.slot = slot
+            st.index = index
+            let cb = empty_cb
+            cb.kind = PPU_003243F8_CB_FINAL_POST
+            cb.arg_ea = arg_ea
+            cb.r2_ea = st.r2_ea
+            return ppu003243f8_emit_step(st, cb, PPU_003243F8_STATUS_CALLBACK)
+        }
+
+        if phase == PPU_003243F8_PHASE_AFTER_FINAL_POST {
+            st.phase = PPU_003243F8_PHASE_DONE
+            st.slot = slot
+            st.index = index
+            return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_STATUS_DONE)
+        }
+
+        if phase == PPU_003243F8_PHASE_ENTER_SLOT {
+            if slot >= PPU_003243F8_SLOT_COUNT {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_STATE)
+            }
+            let slot_ea = ppu003243f8_slot_ea(st.base_ea, slot)
+            if !ppu0032_range_ok(vm, slot_ea, 8u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let count_raw = ppu0032_load_u32_be(vm, slot_ea.wrapping_add(4u32))
+            if count_raw.to_i32() <= 0i32 {
+                phase = PPU_003243F8_PHASE_SLOT_DONE
+                continue
+            }
+            index = 0u32
+            phase = PPU_003243F8_PHASE_ELEMENT_LOOP
+            continue
+        }
+
+        if phase == PPU_003243F8_PHASE_ELEMENT_LOOP {
+            let slot_ea = ppu003243f8_slot_ea(st.base_ea, slot)
+            if !ppu0032_range_ok(vm, slot_ea, 8u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let entries_ea = ppu0032_load_u32_be(vm, slot_ea)
+            let index_x4 = index << 2u32
+            let cur_addr = entries_ea.wrapping_add(index_x4)
+            if !ppu0032_range_ok(vm, cur_addr, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let entry_ea = ppu0032_load_u32_be(vm, cur_addr)
+
+            if entry_ea != 0u32 {
+                // Direct non-null entry: copy its id, dereference the vtable,
+                // and stop at the indirect-call boundary.
+                let entry_id_ea = entry_ea.wrapping_add(4u32)
+                if !ppu0032_range_ok(vm, entry_ea, 4u64)
+                    || !ppu0032_range_ok(vm, entry_id_ea, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                let id_field = ppu0032_load_u32_be(vm, entry_id_ea)
+                let object_ea = ppu0032_load_u32_be(vm, entry_ea)
+                let object_vt_ea = object_ea.wrapping_add(8u32)
+                if !ppu0032_range_ok(vm, object_vt_ea, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                let vtable_ea = ppu0032_load_u32_be(vm, object_vt_ea)
+                let vt_target_ea = vtable_ea
+                let vt_toc_ea = vtable_ea.wrapping_add(4u32)
+                if !ppu0032_range_ok(vm, vt_target_ea, 4u64)
+                    || !ppu0032_range_ok(vm, vt_toc_ea, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                let target_ea = ppu0032_load_u32_be(vm, vt_target_ea)
+                let target_toc_ea = ppu0032_load_u32_be(vm, vt_toc_ea)
+                let state_id_ea = st.base_ea.wrapping_add(PPU_003243F8_STATE_ID_OFFSET)
+                if !ppu0032_range_ok(vm, state_id_ea, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                ppu0032_store_u32_be(mut vm, state_id_ea, id_field)
+                let next_index = index.wrapping_add(1u32)
+                st.phase = PPU_003243F8_PHASE_AFTER_ELEMENT
+                st.slot = slot
+                st.index = next_index
+                st.r2_ea = target_toc_ea
+                let cb = empty_cb
+                cb.kind = PPU_003243F8_CB_ELEMENT
+                cb.arg_ea = entry_ea
+                cb.entry_ea = entry_ea
+                cb.object_ea = object_ea
+                cb.vtable_ea = vtable_ea
+                cb.target_ea = target_ea
+                cb.target_toc_ea = target_toc_ea
+                cb.r2_ea = target_toc_ea
+                cb.slot = slot
+                cb.index = index
+                cb.next_index = next_index
+                cb.current_id = id_field
+                return ppu003243f8_emit_step(st, cb, PPU_003243F8_STATUS_CALLBACK)
+            }
+
+            // Null entry: first trim trailing zero entries from the slot,
+            // storing each decremented count (loc_0032451C / loc_00324500).
+            let count_ea = slot_ea.wrapping_add(4u32)
+            let count_raw = ppu0032_load_u32_be(vm, count_ea)
+            if count_raw != 0u32 {
+                let ctr = count_raw
+                let last_addr = entries_ea
+                    .wrapping_add(count_raw << 2u32)
+                    .wrapping_sub(4u32)
+                if !ppu0032_range_ok(vm, last_addr, 4u64) {
+                    st.phase = phase
+                    st.slot = slot
+                    st.index = index
+                    return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+                }
+                let last = ppu0032_load_u32_be(vm, last_addr)
+                if last == 0u32 {
+                    loop {
+                        let new_count = count_raw.wrapping_sub(1u32)
+                        let new_count_x4 = new_count << 2u32
+                        if !ppu0032_range_ok(vm, count_ea, 4u64) {
+                            st.phase = phase
+                            st.slot = slot
+                            st.index = index
+                            return ppu003243f8_emit_step(
+                                st, empty_cb, PPU_003243F8_ERR_BOUNDS,
+                            )
+                        }
+                        ppu0032_store_u32_be(mut vm, count_ea, new_count)
+                        count_raw = new_count
+                        ctr = ctr.wrapping_sub(1u32)
+                        if ctr == 0u32 { break }
+                        let entries_now = ppu0032_load_u32_be(vm, slot_ea)
+                        last_addr = entries_now
+                            .wrapping_add(new_count_x4)
+                            .wrapping_sub(4u32)
+                        if !ppu0032_range_ok(vm, last_addr, 4u64) {
+                            st.phase = phase
+                            st.slot = slot
+                            st.index = index
+                            return ppu003243f8_emit_step(
+                                st, empty_cb, PPU_003243F8_ERR_BOUNDS,
+                            )
+                        }
+                        last = ppu0032_load_u32_be(vm, last_addr)
+                        if last != 0u32 { break }
+                    }
+                }
+            }
+
+            // Compare signed count > index (loc_00324530).
+            if count_raw.to_i32() <= index.to_i32() {
+                phase = PPU_003243F8_PHASE_SLOT_DONE
+                continue
+            }
+
+            let entries_now = ppu0032_load_u32_be(vm, slot_ea)
+            let tail_addr = entries_now
+                .wrapping_add(count_raw << 2u32)
+                .wrapping_sub(4u32)
+            let cur_now = entries_now.wrapping_add(index_x4)
+            if !ppu0032_range_ok(vm, tail_addr, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let tail_ea = ppu0032_load_u32_be(vm, tail_addr)
+            let tail_id_ea = tail_ea.wrapping_add(4u32)
+            if !ppu0032_range_ok(vm, tail_ea, 4u64)
+                || !ppu0032_range_ok(vm, cur_now, 4u64)
+                || !ppu0032_range_ok(vm, tail_id_ea, 4u64)
+                || !ppu0032_range_ok(vm, count_ea, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            ppu0032_store_u32_be(mut vm, cur_now, tail_ea)
+            ppu0032_store_u32_be(mut vm, tail_id_ea, index)
+            let new_count = ppu0032_load_u32_be(vm, count_ea).wrapping_sub(1u32)
+            ppu0032_store_u32_be(mut vm, count_ea, new_count)
+            if tail_ea == 0u32 {
+                phase = PPU_003243F8_PHASE_SLOT_DONE
+                continue
+            }
+
+            // Tail entry moved into this index: perform the same indirect
+            // call boundary with tail_ea as r3 and its newly written id.
+            let object_ea = ppu0032_load_u32_be(vm, tail_ea)
+            let object_vt_ea = object_ea.wrapping_add(8u32)
+            if !ppu0032_range_ok(vm, object_vt_ea, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let vtable_ea = ppu0032_load_u32_be(vm, object_vt_ea)
+            let vt_target_ea = vtable_ea
+            let vt_toc_ea = vtable_ea.wrapping_add(4u32)
+            if !ppu0032_range_ok(vm, vt_target_ea, 4u64)
+                || !ppu0032_range_ok(vm, vt_toc_ea, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            let target_ea = ppu0032_load_u32_be(vm, vt_target_ea)
+            let target_toc_ea = ppu0032_load_u32_be(vm, vt_toc_ea)
+            let id_field = ppu0032_load_u32_be(vm, tail_id_ea)
+            let state_id_ea = st.base_ea.wrapping_add(PPU_003243F8_STATE_ID_OFFSET)
+            if !ppu0032_range_ok(vm, state_id_ea, 4u64) {
+                st.phase = phase
+                st.slot = slot
+                st.index = index
+                return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_BOUNDS)
+            }
+            ppu0032_store_u32_be(mut vm, state_id_ea, id_field)
+            let next_index = index.wrapping_add(1u32)
+            st.phase = PPU_003243F8_PHASE_AFTER_ELEMENT
+            st.slot = slot
+            st.index = next_index
+            st.r2_ea = target_toc_ea
+            let cb = empty_cb
+            cb.kind = PPU_003243F8_CB_ELEMENT
+            cb.arg_ea = tail_ea
+            cb.entry_ea = tail_ea
+            cb.object_ea = object_ea
+            cb.vtable_ea = vtable_ea
+            cb.target_ea = target_ea
+            cb.target_toc_ea = target_toc_ea
+            cb.r2_ea = target_toc_ea
+            cb.slot = slot
+            cb.index = index
+            cb.next_index = next_index
+            cb.current_id = id_field
+            return ppu003243f8_emit_step(st, cb, PPU_003243F8_STATUS_CALLBACK)
+        }
+
+        // Unknown phase value.
+        st.phase = phase
+        st.slot = slot
+        st.index = index
+        return ppu003243f8_emit_step(st, empty_cb, PPU_003243F8_ERR_STATE)
+    }
+}
+
+// ============================================================================
+// 2. func_00323E40 -- matrix/transform block + object-chain callbacks
+//
+// The pure transform reads:
+//   arg2_ea -> obj_ea = [arg2_ea]
+//   p_ea   = [obj_ea + 0x14]; a_ea = [p_ea + 8]; b_ea = [p_ea + 0xC]
+//   sptr   = [obj_ea + 0x0C]; f12 = f32[sptr+0x28], f13 = f32[sptr+0x2C],
+//                              f0  = f32[sptr+0x30]
+//   globals_ea = [toc_ea - 0x7B4C] (original r30):
+//     g1_ea = [globals_ea - 0x7E64]  (S = f32 at aligned g1)
+//     g2_ea = [globals_ea - 0x7FD4]  (G rows at aligned g2+0x10..0x40)
+//     g3_ea = [globals_ea - 0x7F0C]  (callback arg0 = [g3_ea])
+//   A = 3 rows of 4 guest BE f32 lanes loaded at aligned a_ea+0x00/0x10/0x20
+//   B = 4 rows loaded at aligned b_ea+0x00/0x10/0x20/0x30
+//   G = 4 rows loaded at aligned g2_ea+0x10/0x20/0x30/0x40
+//
+// It writes the three source floats into frame_ea+0x70..0x7F and computes the
+// 4x4 matrix:
+//   M[c] = sum_{r=0..2} A[r][c] * B[r]        (c = 0,1,2)
+//   M[3] = B[3] + sum_{r=0..2} A[r][3] * B[r]
+//   P    = [f12, f13, f0, 0]
+//   C[0..2] = M[0..2] with lane 3 cleared
+//   C[3] = (M[3] + P0*M[0] + P1*M[1] + P2*M[2]) with lane 3 replaced by S
+//   Out[c][j] = sum_{k=0..3} C[c][k] * G[k][j]
+// with strictly unfused f32 multiply/add in the exact lifted instruction
+// order (including the +0.0 additions).  The four output rows are stored at
+// aligned frame_ea+0x80/0x90/0xA0/0xB0.
+//
+// Callback boundaries, in exact original order:
+//   * CB_261360 : func_00261360(self, signext([self+0x330]), arg2)
+//   * CB_261748 : func_00261748(self, signext([self+0x334]), arg2)
+//   * CB_41AF30 : func_0041AF30(transform args + scratch frame)  [only if
+//                 signed [self+0x338] >= 0]
+//   * CB_31BBC8 : func_0031BBC8([ [ [arg2]+4 ] +4 ],
+//                               signext((u16[[[arg2]+8]] & 0x7FF) - 1))
+//                 [only if signed [self+0x33C] >= 0 and first arg != 0]
+//   * CB_41AC80 : func_0041AC80([g3], tag, f2, f2, f4)  [same condition]
+//   * CB_25B9C8 : func_0025B9C8(self, arg2)  [always]
+// where tag = [self+0x33C], f2 = f32[globals-0x7FF8],
+// f4 = f32[globals-0x7FE4].
+//
+// `frame_ea` is the guest r1 frame base after the original prologue
+// (`r1_0 - 0xF0`); ABI register saves at frame+0x00..0x6F and +0xC8..0x100 are
+// omitted because they are not part of the algorithmic memory state.
+// ============================================================================
+
+pub const PPU_00323E40_OK: i32 = 0i32
+pub const PPU_00323E40_ERR_BOUNDS: i32 = -1i32
+pub const PPU_00323E40_ERR_STATE: i32 = -2i32
+
+pub const PPU_00323E40_STATUS_DONE: i32 = 0i32
+pub const PPU_00323E40_STATUS_CALLBACK: i32 = 1i32
+
+pub const PPU_00323E40_CB_NONE: u32 = 0u32
+pub const PPU_00323E40_CB_261360: u32 = 1u32
+pub const PPU_00323E40_CB_261748: u32 = 2u32
+pub const PPU_00323E40_CB_41AF30: u32 = 3u32
+pub const PPU_00323E40_CB_31BBC8: u32 = 4u32
+pub const PPU_00323E40_CB_41AC80: u32 = 5u32
+pub const PPU_00323E40_CB_25B9C8: u32 = 6u32
+
+priv const PPU_00323E40_PHASE_ENTRY: u32 = 0u32
+priv const PPU_00323E40_PHASE_AFTER_261360: u32 = 1u32
+priv const PPU_00323E40_PHASE_AFTER_261748: u32 = 2u32
+priv const PPU_00323E40_PHASE_AFTER_41AF30: u32 = 3u32
+priv const PPU_00323E40_PHASE_TAG_CHECK: u32 = 4u32
+priv const PPU_00323E40_PHASE_AFTER_31BBC8: u32 = 5u32
+priv const PPU_00323E40_PHASE_AFTER_41AC80: u32 = 6u32
+priv const PPU_00323E40_PHASE_AFTER_25B9C8: u32 = 7u32
+priv const PPU_00323E40_PHASE_DONE: u32 = 8u32
+
+pub struct Ppu00323e40TransformResult {
+    pub status: i32
+    pub out0: simd<f32, 4>
+    pub out1: simd<f32, 4>
+    pub out2: simd<f32, 4>
+    pub out3: simd<f32, 4>
+    pub cb_arg0: u32
+    pub cb_arg2: u32
+    pub cb_arg5: u32
+    pub cb_arg7: u32
+    pub f0: f32
+    pub f12: f32
+    pub f13: f32
+}
+
+@derive(Copy)
+pub struct Ppu00323e40State {
+    pub self_ea: u32
+    pub arg2_ea: u32
+    pub frame_ea: u32
+    pub toc_ea: u32
+    pub globals_ea: u32
+    pub flags: u32
+    pub tag: u32
+    pub phase: u32
+}
+
+@derive(Copy)
+pub struct Ppu00323e40Callback {
+    pub kind: u32
+    pub r2_ea: u32
+    pub arg0: u32
+    pub arg1: i32
+    pub arg2: u32
+    pub arg3: u32
+    pub arg4: u32
+    pub arg5: u32
+    pub arg6: u32
+    pub arg7: u32
+    pub f0: f32
+    pub f2: f32
+    pub f3: f32
+    pub f4: f32
+    pub f12: f32
+    pub f13: f32
+}
+
+pub struct Ppu00323e40Step {
+    pub state: Ppu00323e40State
+    pub callback: Ppu00323e40Callback
+    pub status: i32
+}
+
+priv fn Ppu00323e40State.empty() -> Ppu00323e40State {
+    Ppu00323e40State {
+        self_ea: 0u32,
+        arg2_ea: 0u32,
+        frame_ea: 0u32,
+        toc_ea: 0u32,
+        globals_ea: 0u32,
+        flags: 0u32,
+        tag: 0u32,
+        phase: 0u32,
+    }
+}
+
+priv fn Ppu00323e40Callback.none() -> Ppu00323e40Callback {
+    Ppu00323e40Callback {
+        kind: PPU_00323E40_CB_NONE,
+        r2_ea: 0u32,
+        arg0: 0u32,
+        arg1: 0i32,
+        arg2: 0u32,
+        arg3: 0u32,
+        arg4: 0u32,
+        arg5: 0u32,
+        arg6: 0u32,
+        arg7: 0u32,
+        f0: 0.0f32,
+        f2: 0.0f32,
+        f3: 0.0f32,
+        f4: 0.0f32,
+        f12: 0.0f32,
+        f13: 0.0f32,
+    }
+}
+
+priv fn Ppu00323e40TransformResult.bounds_error() -> Ppu00323e40TransformResult {
+    let z = std.simd.f32x4.splat(0.0f32)
+    Ppu00323e40TransformResult {
+        status: PPU_00323E40_ERR_BOUNDS,
+        out0: z,
+        out1: z,
+        out2: z,
+        out3: z,
+        cb_arg0: 0u32,
+        cb_arg2: 0u32,
+        cb_arg5: 0u32,
+        cb_arg7: 0u32,
+        f0: 0.0f32,
+        f12: 0.0f32,
+        f13: 0.0f32,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00323e40_madd(
+    a: simd<f32, 4>,
+    b: simd<f32, 4>,
+    c: simd<f32, 4>,
+) -> simd<f32, 4> {
+    std.simd.f32x4.add(std.simd.f32x4.mul(a, b), c)
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00323e40_clear_lane3(v: simd<f32, 4>) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([a[0], a[1], a[2], std.f32.from_bits(0u32)])
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00323e40_replace_lane3(v: simd<f32, 4>, lane3: f32) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    std.simd.f32x4.from_array([a[0], a[1], a[2], lane3])
+}
+
+@inline
+@overflow(wrap)
+priv fn ppu00323e40_emit_step(
+    st: Ppu00323e40State,
+    cb: Ppu00323e40Callback,
+    status: i32,
+) -> Ppu00323e40Step {
+    Ppu00323e40Step { state: st, callback: cb, status: status }
+}
+
+// Initialise a run: read globals = [toc - 0x7B4C].
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00323E40_init(
+    vm: [u8],
+    self_ea: u32,
+    arg2_ea: u32,
+    frame_ea: u32,
+    toc_ea: u32,
+) -> (Ppu00323e40State, i32) {
+    let toc_slot = toc_ea.wrapping_sub(0x7B4Cu32)
+    if !ppu0032_range_ok(vm, toc_slot, 4u64) {
+        return (Ppu00323e40State.empty(), PPU_00323E40_ERR_BOUNDS)
+    }
+    let globals_ea = ppu0032_load_u32_be(vm, toc_slot)
+    let st = Ppu00323e40State {
+        self_ea: self_ea,
+        arg2_ea: arg2_ea,
+        frame_ea: frame_ea,
+        toc_ea: toc_ea,
+        globals_ea: globals_ea,
+        flags: 0u32,
+        tag: 0u32,
+        phase: PPU_00323E40_PHASE_ENTRY,
+    }
+    (st, PPU_00323E40_OK)
+}
+
+// Pure-memory matrix/transform kernel (func_00323E40 lines 6389-6524).
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00323E40_transform(
+    mut vm: [u8],
+    arg2_ea: u32,
+    globals_ea: u32,
+    frame_ea: u32,
+) -> Ppu00323e40TransformResult {
+    let err = Ppu00323e40TransformResult.bounds_error()
+
+    if !ppu0032_range_ok(vm, arg2_ea, 4u64) { return err }
+    let obj_ea = ppu0032_load_u32_be(vm, arg2_ea)
+    let obj_p_ea = obj_ea.wrapping_add(0x14u32)
+    let obj_sptr_ea = obj_ea.wrapping_add(0x0Cu32)
+    if !ppu0032_range_ok(vm, obj_p_ea, 4u64)
+        || !ppu0032_range_ok(vm, obj_sptr_ea, 4u64) {
+        return err
+    }
+    let p_ea = ppu0032_load_u32_be(vm, obj_p_ea)
+    let sptr_ea = ppu0032_load_u32_be(vm, obj_sptr_ea)
+    let p_a_ea = p_ea.wrapping_add(8u32)
+    let p_b_ea = p_ea.wrapping_add(0x0Cu32)
+    if !ppu0032_range_ok(vm, p_a_ea, 4u64)
+        || !ppu0032_range_ok(vm, p_b_ea, 4u64) {
+        return err
+    }
+    let a_ea = ppu0032_load_u32_be(vm, p_a_ea)
+    let b_ea = ppu0032_load_u32_be(vm, p_b_ea)
+
+    let sptr_f12_ea = sptr_ea.wrapping_add(0x28u32)
+    let sptr_f13_ea = sptr_ea.wrapping_add(0x2Cu32)
+    let sptr_f0_ea = sptr_ea.wrapping_add(0x30u32)
+    if !ppu0032_range_ok(vm, sptr_f12_ea, 4u64)
+        || !ppu0032_range_ok(vm, sptr_f13_ea, 4u64)
+        || !ppu0032_range_ok(vm, sptr_f0_ea, 4u64) {
+        return err
+    }
+
+    let a0_addr = a_ea
+    let a1_addr = a_ea.wrapping_add(0x10u32)
+    let a2_addr = a_ea.wrapping_add(0x20u32)
+    let b0_addr = b_ea
+    let b1_addr = b_ea.wrapping_add(0x10u32)
+    let b2_addr = b_ea.wrapping_add(0x20u32)
+    let b3_addr = b_ea.wrapping_add(0x30u32)
+    if !ppu0032_aligned16_ok(vm, a0_addr)
+        || !ppu0032_aligned16_ok(vm, a1_addr)
+        || !ppu0032_aligned16_ok(vm, a2_addr)
+        || !ppu0032_aligned16_ok(vm, b0_addr)
+        || !ppu0032_aligned16_ok(vm, b1_addr)
+        || !ppu0032_aligned16_ok(vm, b2_addr)
+        || !ppu0032_aligned16_ok(vm, b3_addr) {
+        return err
+    }
+
+    let g1_global = globals_ea.wrapping_sub(0x7E64u32)
+    let g2_global = globals_ea.wrapping_sub(0x7FD4u32)
+    let g3_global = globals_ea.wrapping_sub(0x7F0Cu32)
+    if !ppu0032_range_ok(vm, g1_global, 4u64)
+        || !ppu0032_range_ok(vm, g2_global, 4u64)
+        || !ppu0032_range_ok(vm, g3_global, 4u64) {
+        return err
+    }
+    let g1_ea = ppu0032_load_u32_be(vm, g1_global)
+    let g2_ea = ppu0032_load_u32_be(vm, g2_global)
+    let g3_ea = ppu0032_load_u32_be(vm, g3_global)
+    if !ppu0032_aligned16_ok(vm, g1_ea) {
+        return err
+    }
+    let g_row0_addr = g2_ea.wrapping_add(0x10u32)
+    let g_row1_addr = g2_ea.wrapping_add(0x20u32)
+    let g_row2_addr = g2_ea.wrapping_add(0x30u32)
+    let g_row3_addr = g2_ea.wrapping_add(0x40u32)
+    if !ppu0032_aligned16_ok(vm, g_row0_addr)
+        || !ppu0032_aligned16_ok(vm, g_row1_addr)
+        || !ppu0032_aligned16_ok(vm, g_row2_addr)
+        || !ppu0032_aligned16_ok(vm, g_row3_addr)
+        || !ppu0032_range_ok(vm, g3_ea, 4u64) {
+        return err
+    }
+
+    let frame_f12_ea = frame_ea.wrapping_add(0x70u32)
+    let frame_f13_ea = frame_ea.wrapping_add(0x74u32)
+    let frame_f0_lo_ea = frame_ea.wrapping_add(0x78u32)
+    let frame_f0_hi_ea = frame_ea.wrapping_add(0x7Cu32)
+    let frame_p_vec_ea = frame_ea.wrapping_add(0x70u32)
+    let frame_out0_addr = frame_ea.wrapping_add(0x80u32)
+    let frame_out1_addr = frame_ea.wrapping_add(0x90u32)
+    let frame_out2_addr = frame_ea.wrapping_add(0xA0u32)
+    let frame_out3_addr = frame_ea.wrapping_add(0xB0u32)
+    if !ppu0032_range_ok(vm, frame_f12_ea, 4u64)
+        || !ppu0032_range_ok(vm, frame_f13_ea, 4u64)
+        || !ppu0032_range_ok(vm, frame_f0_lo_ea, 4u64)
+        || !ppu0032_range_ok(vm, frame_f0_hi_ea, 4u64)
+        || !ppu0032_aligned16_ok(vm, frame_p_vec_ea)
+        || !ppu0032_aligned16_ok(vm, frame_out0_addr)
+        || !ppu0032_aligned16_ok(vm, frame_out1_addr)
+        || !ppu0032_aligned16_ok(vm, frame_out2_addr)
+        || !ppu0032_aligned16_ok(vm, frame_out3_addr) {
+        return err
+    }
+
+    // Inputs read before the frame scratch stores.
+    let a0 = ppu0032_load_vec4_be(vm, a0_addr)
+    let a1 = ppu0032_load_vec4_be(vm, a1_addr)
+    let a2 = ppu0032_load_vec4_be(vm, a2_addr)
+    let b0 = ppu0032_load_vec4_be(vm, b0_addr)
+    let b1 = ppu0032_load_vec4_be(vm, b1_addr)
+    let b2 = ppu0032_load_vec4_be(vm, b2_addr)
+    let b3 = ppu0032_load_vec4_be(vm, b3_addr)
+    let f12 = ppu0032_load_f32_be(vm, sptr_f12_ea)
+    let f13 = ppu0032_load_f32_be(vm, sptr_f13_ea)
+    let f0 = ppu0032_load_f32_be(vm, sptr_f0_ea)
+
+    // Store the three source floats into the guest frame scratch, in the
+    // exact lifted store order (+0x70, +0x74, +0x7C, +0x78).
+    ppu0032_store_f32_be(mut vm, frame_f12_ea, f12)
+    ppu0032_store_f32_be(mut vm, frame_f13_ea, f13)
+    ppu0032_store_f32_be(mut vm, frame_f0_hi_ea, f0)
+    ppu0032_store_f32_be(mut vm, frame_f0_lo_ea, f0)
+
+    // P = aligned load of frame+0x70 with lane 3 cleared.
+    let p_vec = ppu0032_load_vec4_be(vm, frame_p_vec_ea)
+    let p_lanes = std.simd.f32x4.to_array(p_vec)
+
+    // S = lane 0 of the aligned 16-byte load at g1 (raw word as f32).
+    let s_word = std.bytes.load_u32_be(vm, (g1_ea & 0xFFFFFFF0u32).to_u64())
+    let s_val = std.f32.from_bits(s_word)
+
+    let g0 = ppu0032_load_vec4_be(vm, g_row0_addr)
+    let g1 = ppu0032_load_vec4_be(vm, g_row1_addr)
+    let g2 = ppu0032_load_vec4_be(vm, g_row2_addr)
+    let g3 = ppu0032_load_vec4_be(vm, g_row3_addr)
+    let cb_arg0 = ppu0032_load_u32_be(vm, g3_ea)
+
+    let aa0 = std.simd.f32x4.to_array(a0)
+    let aa1 = std.simd.f32x4.to_array(a1)
+    let aa2 = std.simd.f32x4.to_array(a2)
+    let z = std.simd.f32x4.splat(0.0f32)
+
+    // M rows 0..2: ((B0*A0[c] + 0) + B1*A1[c]) + B2*A2[c]
+    let m0_t0 = ppu00323e40_madd(b0, std.simd.f32x4.splat(aa0[0]), z)
+    let m0_t1 = ppu00323e40_madd(b1, std.simd.f32x4.splat(aa1[0]), m0_t0)
+    let m0 = ppu00323e40_madd(b2, std.simd.f32x4.splat(aa2[0]), m0_t1)
+    let m1_t0 = ppu00323e40_madd(b0, std.simd.f32x4.splat(aa0[1]), z)
+    let m1_t1 = ppu00323e40_madd(b1, std.simd.f32x4.splat(aa1[1]), m1_t0)
+    let m1 = ppu00323e40_madd(b2, std.simd.f32x4.splat(aa2[1]), m1_t1)
+    let m2_t0 = ppu00323e40_madd(b0, std.simd.f32x4.splat(aa0[2]), z)
+    let m2_t1 = ppu00323e40_madd(b1, std.simd.f32x4.splat(aa1[2]), m2_t0)
+    let m2 = ppu00323e40_madd(b2, std.simd.f32x4.splat(aa2[2]), m2_t1)
+
+    // M row 3: (((B0*A0[3] + 0) + B1*A1[3]) + B2*A2[3]) + B3
+    let m3_t0 = ppu00323e40_madd(b0, std.simd.f32x4.splat(aa0[3]), z)
+    let m3_t1 = ppu00323e40_madd(b1, std.simd.f32x4.splat(aa1[3]), m3_t0)
+    let m3_t2 = ppu00323e40_madd(b2, std.simd.f32x4.splat(aa2[3]), m3_t1)
+    let m3 = std.simd.f32x4.add(m3_t2, b3)
+
+    // Translation combination: ((M0*P0 + 0) + M1*P1) + M2*P2, then add M3.
+    let p_t0 = ppu00323e40_madd(m0, std.simd.f32x4.splat(p_lanes[0]), z)
+    let p_t1 = ppu00323e40_madd(m1, std.simd.f32x4.splat(p_lanes[1]), p_t0)
+    let p_t2 = ppu00323e40_madd(m2, std.simd.f32x4.splat(p_lanes[2]), p_t1)
+    let m3_sum = std.simd.f32x4.add(m3, p_t2)
+    let m3_coeff = ppu00323e40_replace_lane3(m3_sum, s_val)
+
+    let c0 = ppu00323e40_clear_lane3(m0)
+    let c1 = ppu00323e40_clear_lane3(m1)
+    let c2 = ppu00323e40_clear_lane3(m2)
+    let cc0 = std.simd.f32x4.to_array(c0)
+    let cc1 = std.simd.f32x4.to_array(c1)
+    let cc2 = std.simd.f32x4.to_array(c2)
+    let cc3 = std.simd.f32x4.to_array(m3_coeff)
+    // Out row 0 = ((G0*C0[0] + 0) + G1*C0[1]) + G2*C0[2] + G3*C0[3]
+    let out0_t0 = ppu00323e40_madd(g0, std.simd.f32x4.splat(cc0[0]), z)
+    let out0_t1 = ppu00323e40_madd(g1, std.simd.f32x4.splat(cc0[1]), out0_t0)
+    let out0_t2 = ppu00323e40_madd(g2, std.simd.f32x4.splat(cc0[2]), out0_t1)
+    let out0 = ppu00323e40_madd(g3, std.simd.f32x4.splat(cc0[3]), out0_t2)
+
+    // Out row 1
+    let out1_t0 = ppu00323e40_madd(g0, std.simd.f32x4.splat(cc1[0]), z)
+    let out1_t1 = ppu00323e40_madd(g1, std.simd.f32x4.splat(cc1[1]), out1_t0)
+    let out1_t2 = ppu00323e40_madd(g2, std.simd.f32x4.splat(cc1[2]), out1_t1)
+    let out1 = ppu00323e40_madd(g3, std.simd.f32x4.splat(cc1[3]), out1_t2)
+
+    // Out row 2
+    let out2_t0 = ppu00323e40_madd(g0, std.simd.f32x4.splat(cc2[0]), z)
+    let out2_t1 = ppu00323e40_madd(g1, std.simd.f32x4.splat(cc2[1]), out2_t0)
+    let out2_t2 = ppu00323e40_madd(g2, std.simd.f32x4.splat(cc2[2]), out2_t1)
+    let out2 = ppu00323e40_madd(g3, std.simd.f32x4.splat(cc2[3]), out2_t2)
+
+    // Out row 3
+    let out3_t0 = ppu00323e40_madd(g0, std.simd.f32x4.splat(cc3[0]), z)
+    let out3_t1 = ppu00323e40_madd(g1, std.simd.f32x4.splat(cc3[1]), out3_t0)
+    let out3_t2 = ppu00323e40_madd(g2, std.simd.f32x4.splat(cc3[2]), out3_t1)
+    let out3 = ppu00323e40_madd(g3, std.simd.f32x4.splat(cc3[3]), out3_t2)
+
+    ppu0032_store_vec4_be(mut vm, frame_out0_addr, out0)
+    ppu0032_store_vec4_be(mut vm, frame_out1_addr, out1)
+    ppu0032_store_vec4_be(mut vm, frame_out2_addr, out2)
+    ppu0032_store_vec4_be(mut vm, frame_out3_addr, out3)
+
+    Ppu00323e40TransformResult {
+        status: PPU_00323E40_OK,
+        out0: out0,
+        out1: out1,
+        out2: out2,
+        out3: out3,
+        cb_arg0: cb_arg0,
+        cb_arg2: frame_out0_addr & 0xFFFFFFF0u32,
+        cb_arg5: b_ea,
+        cb_arg7: g2_ea,
+        f0: f0,
+        f12: f12,
+        f13: f13,
+    }
+}
+
+// Run pure memory work until the next external callback or completion.
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_00323E40_step(
+    mut vm: [u8],
+    state_in: Ppu00323e40State,
+) -> Ppu00323e40Step {
+    let st = state_in
+    let phase = st.phase
+    let empty_cb = Ppu00323e40Callback.none()
+
+    loop {
+        if phase == PPU_00323E40_PHASE_DONE {
+            st.phase = PPU_00323E40_PHASE_DONE
+            return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_STATUS_DONE)
+        }
+
+        if phase == PPU_00323E40_PHASE_ENTRY {
+            let field_ea = st.self_ea.wrapping_add(0x330u32)
+            if !ppu0032_range_ok(vm, field_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let raw = ppu0032_load_u32_be(vm, field_ea)
+            st.phase = PPU_00323E40_PHASE_AFTER_261360
+            let cb = empty_cb
+            cb.kind = PPU_00323E40_CB_261360
+            cb.r2_ea = st.toc_ea
+            cb.arg0 = st.self_ea
+            cb.arg1 = raw.to_i32()
+            cb.arg2 = st.arg2_ea
+            return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+        }
+
+        if phase == PPU_00323E40_PHASE_AFTER_261360 {
+            let field_ea = st.self_ea.wrapping_add(0x334u32)
+            if !ppu0032_range_ok(vm, field_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let raw = ppu0032_load_u32_be(vm, field_ea)
+            st.phase = PPU_00323E40_PHASE_AFTER_261748
+            let cb = empty_cb
+            cb.kind = PPU_00323E40_CB_261748
+            cb.r2_ea = st.toc_ea
+            cb.arg0 = st.self_ea
+            cb.arg1 = raw.to_i32()
+            cb.arg2 = st.arg2_ea
+            return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+        }
+
+        if phase == PPU_00323E40_PHASE_AFTER_261748 {
+            let field_ea = st.self_ea.wrapping_add(0x338u32)
+            if !ppu0032_range_ok(vm, field_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let flags = ppu0032_load_u32_be(vm, field_ea)
+            st.flags = flags
+            if flags.to_i32() < 0i32 {
+                phase = PPU_00323E40_PHASE_TAG_CHECK
+                continue
+            }
+            let tr = native_ppu_00323E40_transform(
+                mut vm, st.arg2_ea, st.globals_ea, st.frame_ea,
+            )
+            if tr.status != PPU_00323E40_OK {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, tr.status)
+            }
+            st.phase = PPU_00323E40_PHASE_AFTER_41AF30
+            let cb = empty_cb
+            cb.kind = PPU_00323E40_CB_41AF30
+            cb.r2_ea = st.toc_ea
+            cb.arg0 = tr.cb_arg0
+            cb.arg1 = flags.to_i32()
+            cb.arg2 = tr.cb_arg2
+            cb.arg3 = 0x20u32
+            cb.arg4 = 0x10u32
+            cb.arg5 = tr.cb_arg5
+            cb.arg6 = 0x90u32
+            cb.arg7 = tr.cb_arg7
+            cb.f0 = tr.f0
+            cb.f12 = tr.f12
+            cb.f13 = tr.f13
+            return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+        }
+
+        if phase == PPU_00323E40_PHASE_AFTER_41AF30 {
+            phase = PPU_00323E40_PHASE_TAG_CHECK
+            continue
+        }
+
+        if phase == PPU_00323E40_PHASE_TAG_CHECK {
+            let tag_ea = st.self_ea.wrapping_add(0x33Cu32)
+            if !ppu0032_range_ok(vm, tag_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let tag = ppu0032_load_u32_be(vm, tag_ea)
+            st.tag = tag
+            if tag.to_i32() < 0i32 {
+                st.phase = PPU_00323E40_PHASE_AFTER_25B9C8
+                let cb = empty_cb
+                cb.kind = PPU_00323E40_CB_25B9C8
+                cb.r2_ea = st.toc_ea
+                cb.arg0 = st.self_ea
+                cb.arg2 = st.arg2_ea
+                return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+            }
+
+            if !ppu0032_range_ok(vm, st.arg2_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let obj_ea = ppu0032_load_u32_be(vm, st.arg2_ea)
+            let obj_inner_ea = obj_ea.wrapping_add(4u32)
+            if !ppu0032_range_ok(vm, obj_inner_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let inner_ea = ppu0032_load_u32_be(vm, obj_inner_ea)
+            let inner_val_ea = inner_ea.wrapping_add(4u32)
+            if !ppu0032_range_ok(vm, inner_val_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let r3_val = ppu0032_load_u32_be(vm, inner_val_ea)
+            if r3_val == 0u32 {
+                st.phase = PPU_00323E40_PHASE_AFTER_25B9C8
+                let cb = empty_cb
+                cb.kind = PPU_00323E40_CB_25B9C8
+                cb.r2_ea = st.toc_ea
+                cb.arg0 = st.self_ea
+                cb.arg2 = st.arg2_ea
+                return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+            }
+
+            let obj_r9_ea = obj_ea.wrapping_add(8u32)
+            if !ppu0032_range_ok(vm, obj_r9_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let r9_ptr = ppu0032_load_u32_be(vm, obj_r9_ea)
+            if !ppu0032_range_ok(vm, r9_ptr, 2u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let raw16 = ppu0032_load_u16_be(vm, r9_ptr)
+            let masked = (raw16 & 0x07FFu16).to_u32()
+            let r4_raw = masked.wrapping_sub(1u32)
+            st.phase = PPU_00323E40_PHASE_AFTER_31BBC8
+            let cb = empty_cb
+            cb.kind = PPU_00323E40_CB_31BBC8
+            cb.r2_ea = st.toc_ea
+            cb.arg0 = r3_val
+            cb.arg1 = r4_raw.to_i32()
+            return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+        }
+
+        if phase == PPU_00323E40_PHASE_AFTER_31BBC8 {
+            let f2_ea = st.globals_ea.wrapping_sub(0x7FF8u32)
+            let g3_global = st.globals_ea.wrapping_sub(0x7F0Cu32)
+            let f4_ea = st.globals_ea.wrapping_sub(0x7FE4u32)
+            if !ppu0032_range_ok(vm, f2_ea, 4u64)
+                || !ppu0032_range_ok(vm, g3_global, 4u64)
+                || !ppu0032_range_ok(vm, f4_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let f2 = ppu0032_load_f32_be(vm, f2_ea)
+            let g3_ea = ppu0032_load_u32_be(vm, g3_global)
+            let f4 = ppu0032_load_f32_be(vm, f4_ea)
+            if !ppu0032_range_ok(vm, g3_ea, 4u64) {
+                st.phase = phase
+                return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_BOUNDS)
+            }
+            let r3_val = ppu0032_load_u32_be(vm, g3_ea)
+            st.phase = PPU_00323E40_PHASE_AFTER_41AC80
+            let cb = empty_cb
+            cb.kind = PPU_00323E40_CB_41AC80
+            cb.r2_ea = st.toc_ea
+            cb.arg0 = r3_val
+            cb.arg1 = st.tag.to_i32()
+            cb.arg2 = g3_ea
+            cb.f2 = f2
+            cb.f3 = f2
+            cb.f4 = f4
+            return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+        }
+
+        if phase == PPU_00323E40_PHASE_AFTER_41AC80 {
+            st.phase = PPU_00323E40_PHASE_AFTER_25B9C8
+            let cb = empty_cb
+            cb.kind = PPU_00323E40_CB_25B9C8
+            cb.r2_ea = st.toc_ea
+            cb.arg0 = st.self_ea
+            cb.arg2 = st.arg2_ea
+            return ppu00323e40_emit_step(st, cb, PPU_00323E40_STATUS_CALLBACK)
+        }
+
+        if phase == PPU_00323E40_PHASE_AFTER_25B9C8 {
+            st.phase = PPU_00323E40_PHASE_DONE
+            return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_STATUS_DONE)
+        }
+
+        st.phase = phase
+        return ppu00323e40_emit_step(st, empty_cb, PPU_00323E40_ERR_STATE)
+    }
+}

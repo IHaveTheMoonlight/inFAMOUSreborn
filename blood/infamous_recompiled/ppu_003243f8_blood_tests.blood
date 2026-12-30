@@ -1,0 +1,1872 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, Branch, Mutation, OOB-Safety & Zero-Alloc Tests for
+// ppu_003243f8_blood.blood (func_003243F8 and func_00323E40).
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Shared test memory helpers
+// ----------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn p3_put32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p3_get32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn p3_put16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn p3_put_f32(mut vm: [u8], ea: u32, value: f32) {
+    p3_put32(mut vm, ea, std.f32.to_bits(value))
+}
+
+@inline
+@overflow(wrap)
+priv fn p3_get_f32(vm: [u8], ea: u32) -> f32 {
+    std.f32.from_bits(p3_get32(vm, ea))
+}
+
+@inline
+@overflow(wrap)
+priv fn p3_put_f32x4(mut vm: [u8], ea: u32, x: f32, y: f32, z: f32, w: f32) {
+    p3_put_f32(mut vm, ea, x)
+    p3_put_f32(mut vm, ea.wrapping_add(4u32), y)
+    p3_put_f32(mut vm, ea.wrapping_add(8u32), z)
+    p3_put_f32(mut vm, ea.wrapping_add(12u32), w)
+}
+
+// ============================================================================
+// 003243F8 test layout and helpers
+// ============================================================================
+
+priv const P3F8_VM_SIZE: u64 = 0x20000u64
+priv const P3F8_BASE_EA: u32 = 0x2000u32
+priv const P3F8_TOC_EA: u32 = 0x10000u32
+priv const P3F8_GLOBALS_EA: u32 = 0x12000u32
+priv const P3F8_ARG_SLOT0: u32 = 0xAAA00000u32
+priv const P3F8_ARG_SLOT1: u32 = 0xAAA00004u32
+priv const P3F8_ARG_FINAL: u32 = 0xAAA00008u32
+priv const P3F8_ENTRIES0: u32 = 0x4000u32
+priv const P3F8_ENTRIES1: u32 = 0x4100u32
+priv const P3F8_ENTRIES2: u32 = 0x4200u32
+priv const P3F8_ELEM_BASE: u32 = 0x5000u32
+priv const P3F8_OBJ_BASE: u32 = 0x6000u32
+priv const P3F8_VT_BASE: u32 = 0x7000u32
+
+@inline
+@overflow(wrap)
+priv fn p3f8_state_slot_ea(base_ea: u32) -> u32 {
+    base_ea.wrapping_add(PPU_003243F8_STATE_SLOT_OFFSET)
+}
+
+@inline
+@overflow(wrap)
+priv fn p3f8_state_id_ea(base_ea: u32) -> u32 {
+    base_ea.wrapping_add(PPU_003243F8_STATE_ID_OFFSET)
+}
+
+@inline
+@overflow(wrap)
+priv fn p3f8_slot_ea(base_ea: u32, slot: u32) -> u32 {
+    base_ea
+        .wrapping_add(PPU_003243F8_SLOTS_OFFSET)
+        .wrapping_add(slot.wrapping_mul(PPU_003243F8_SLOT_STRIDE))
+}
+
+@inline
+@overflow(wrap)
+priv fn p3f8_elem_ea(index: u32) -> u32 {
+    P3F8_ELEM_BASE.wrapping_add(index.wrapping_mul(0x20u32))
+}
+
+@inline
+@overflow(wrap)
+priv fn p3f8_obj_ea(index: u32) -> u32 {
+    P3F8_OBJ_BASE.wrapping_add(index.wrapping_mul(0x20u32))
+}
+
+@inline
+@overflow(wrap)
+priv fn p3f8_vt_ea(index: u32) -> u32 {
+    P3F8_VT_BASE.wrapping_add(index.wrapping_mul(0x20u32))
+}
+
+@inline
+@overflow(wrap)
+priv fn p3f8_target_ea(index: u32) -> u32 {
+    0x00100000u32.wrapping_add(index.wrapping_mul(0x40u32))
+}
+
+@inline
+@overflow(wrap)
+priv fn p3f8_target_toc_ea(index: u32) -> u32 {
+    0x00200000u32.wrapping_add(index.wrapping_mul(0x40u32))
+}
+
+@overflow(wrap)
+priv fn p3f8_setup_env(mut vm: [u8]) {
+    p3_put32(mut vm, P3F8_TOC_EA.wrapping_sub(0x7B48u32), P3F8_GLOBALS_EA)
+    p3_put32(mut vm, P3F8_GLOBALS_EA.wrapping_sub(0x8000u32), P3F8_ARG_SLOT0)
+    p3_put32(mut vm, P3F8_GLOBALS_EA.wrapping_sub(0x7FFCu32), P3F8_ARG_SLOT1)
+    p3_put32(mut vm, P3F8_GLOBALS_EA.wrapping_sub(0x7FF8u32), P3F8_ARG_FINAL)
+}
+
+@overflow(wrap)
+priv fn p3f8_set_slot(mut vm: [u8], slot: u32, entries_ea: u32, count: i32) {
+    let slot_ea = p3f8_slot_ea(P3F8_BASE_EA, slot)
+    p3_put32(mut vm, slot_ea, entries_ea)
+    p3_put32(mut vm, slot_ea.wrapping_add(4u32), count.to_u32())
+}
+
+@overflow(wrap)
+priv fn p3f8_set_entry(
+    mut vm: [u8],
+    entry_ea: u32,
+    obj_ea: u32,
+    id: u32,
+) {
+    p3_put32(mut vm, entry_ea, obj_ea)
+    p3_put32(mut vm, entry_ea.wrapping_add(4u32), id)
+}
+
+@overflow(wrap)
+priv fn p3f8_set_object(mut vm: [u8], obj_ea: u32, vt_ea: u32) {
+    p3_put32(mut vm, obj_ea.wrapping_add(8u32), vt_ea)
+}
+
+@overflow(wrap)
+priv fn p3f8_set_vtable(mut vm: [u8], vt_ea: u32, target_ea: u32, toc_ea: u32) {
+    p3_put32(mut vm, vt_ea, target_ea)
+    p3_put32(mut vm, vt_ea.wrapping_add(4u32), toc_ea)
+}
+
+@overflow(wrap)
+priv fn p3f8_build_elem(mut vm: [u8], elem_idx: u32, id: u32) {
+    let elem = p3f8_elem_ea(elem_idx)
+    let obj = p3f8_obj_ea(elem_idx)
+    let vt = p3f8_vt_ea(elem_idx)
+    p3f8_set_object(mut vm, obj, vt)
+    p3f8_set_vtable(
+        mut vm,
+        vt,
+        p3f8_target_ea(elem_idx),
+        p3f8_target_toc_ea(elem_idx),
+    )
+    p3f8_set_entry(mut vm, elem, obj, id)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p3f8_drive_collect(
+    mut vm: [u8],
+    base_ea: u32,
+    toc_ea: u32,
+    mut out_kind: [u32],
+    mut out_arg: [u32],
+    mut out_slot: [u32],
+    mut out_index: [u32],
+    mut out_next: [u32],
+    mut out_id: [u32],
+    mut out_target: [u32],
+    mut out_r2: [u32],
+) -> (i32, u32) {
+    let (st0, rc0) = native_ppu_003243F8_init(mut vm, base_ea, toc_ea)
+    if rc0 != PPU_003243F8_OK {
+        return (rc0, 0u32)
+    }
+    let st = st0
+    let count: u32 = 0u32
+    let guard: u32 = 0u32
+    loop {
+        let step = native_ppu_003243F8_step(mut vm, st)
+        if step.status == PPU_003243F8_STATUS_CALLBACK {
+            if count.to_u64() < out_kind.len() {
+                let i = count.to_u64()
+                out_kind[i] = step.callback.kind
+                out_arg[i] = step.callback.arg_ea
+                out_slot[i] = step.callback.slot
+                out_index[i] = step.callback.index
+                out_next[i] = step.callback.next_index
+                out_id[i] = step.callback.current_id
+                out_target[i] = step.callback.target_ea
+                out_r2[i] = step.callback.r2_ea
+            }
+            count = count.wrapping_add(1u32)
+            st = step.state
+            guard = guard.wrapping_add(1u32)
+            if guard > 4096u32 {
+                return (PPU_003243F8_ERR_STATE, count)
+            }
+            continue
+        }
+        return (step.status, count)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p3f8_zero_alloc_drive(mut vm: [u8]) -> (i32, u32) {
+    let kind: [u32; 32] = [0u32; 32]
+    let arg: [u32; 32] = [0u32; 32]
+    let slot: [u32; 32] = [0u32; 32]
+    let index: [u32; 32] = [0u32; 32]
+    let next: [u32; 32] = [0u32; 32]
+    let id: [u32; 32] = [0u32; 32]
+    let target: [u32; 32] = [0u32; 32]
+    let r2: [u32; 32] = [0u32; 32]
+    p3f8_drive_collect(
+        mut vm,
+        P3F8_BASE_EA,
+        P3F8_TOC_EA,
+        mut kind,
+        mut arg,
+        mut slot,
+        mut index,
+        mut next,
+        mut id,
+        mut target,
+        mut r2,
+    )
+}
+
+// ============================================================================
+// 003243F8 tests
+// ============================================================================
+
+test "ppu_003243F8 empty slots emit slot/final callbacks with exact state timing" {
+    let backing = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm)
+    p3f8_set_slot(mut vm, 0u32, P3F8_ENTRIES0, 0i32)
+    p3f8_set_slot(mut vm, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm, 2u32, P3F8_ENTRIES2, 0i32)
+
+    let (st0, rc0) = native_ppu_003243F8_init(mut vm, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc0 == PPU_003243F8_OK
+    assert st0.globals_ea == P3F8_GLOBALS_EA
+    assert st0.r2_ea == P3F8_TOC_EA
+    assert st0.slot == 0u32
+    assert st0.index == 0u32
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 0u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0u32
+
+    // Callback 1: slot 0 callback sees base+0xBAC0 == 0.
+    let step1 = native_ppu_003243F8_step(mut vm, st0)
+    assert step1.status == PPU_003243F8_STATUS_CALLBACK
+    assert step1.callback.kind == PPU_003243F8_CB_SLOT0
+    assert step1.callback.arg_ea == P3F8_ARG_SLOT0
+    assert step1.callback.r2_ea == P3F8_TOC_EA
+    assert step1.callback.slot == 0u32
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 0u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0u32
+
+    // Callback 2: slot 1 callback sees base+0xBAC0 == 1.
+    let step2 = native_ppu_003243F8_step(mut vm, step1.state)
+    assert step2.status == PPU_003243F8_STATUS_CALLBACK
+    assert step2.callback.kind == PPU_003243F8_CB_SLOT1
+    assert step2.callback.arg_ea == P3F8_ARG_SLOT1
+    assert step2.callback.r2_ea == P3F8_TOC_EA
+    assert step2.callback.slot == 1u32
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 1u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0u32
+
+    // Callback 3: final pre callback sees base+0xBAC0 == 3 and id sentinel.
+    let step3 = native_ppu_003243F8_step(mut vm, step2.state)
+    assert step3.status == PPU_003243F8_STATUS_CALLBACK
+    assert step3.callback.kind == PPU_003243F8_CB_FINAL_PRE
+    assert step3.callback.arg_ea == P3F8_BASE_EA
+    assert step3.callback.r2_ea == P3F8_TOC_EA
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 3u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0xFFFFFFFFu32
+
+    // Callback 4: final post callback.
+    let step4 = native_ppu_003243F8_step(mut vm, step3.state)
+    assert step4.status == PPU_003243F8_STATUS_CALLBACK
+    assert step4.callback.kind == PPU_003243F8_CB_FINAL_POST
+    assert step4.callback.arg_ea == P3F8_ARG_FINAL
+    assert step4.callback.r2_ea == P3F8_TOC_EA
+
+    // Completion.
+    let step5 = native_ppu_003243F8_step(mut vm, step4.state)
+    assert step5.status == PPU_003243F8_STATUS_DONE
+    assert step5.callback.kind == PPU_003243F8_CB_NONE
+    assert step5.state.slot == 3u32
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 3u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0xFFFFFFFFu32
+
+    // Negative / zero signed slot counts are skipped without touching arrays.
+    let backing2 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm2 = backing2.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm2)
+    p3f8_set_slot(mut vm2, 0u32, 0x1FFFF0u32, (-1i32))
+    p3f8_set_slot(mut vm2, 1u32, 0x1FFFF0u32, 0i32)
+    p3f8_set_slot(mut vm2, 2u32, 0x1FFFF0u32, 0i32)
+    let kinds: [u32; 8] = [0u32; 8]
+    let args: [u32; 8] = [0u32; 8]
+    let slots: [u32; 8] = [0u32; 8]
+    let indices: [u32; 8] = [0u32; 8]
+    let nexts: [u32; 8] = [0u32; 8]
+    let ids: [u32; 8] = [0u32; 8]
+    let targets: [u32; 8] = [0u32; 8]
+    let r2s: [u32; 8] = [0u32; 8]
+    let (rc, n) = p3f8_drive_collect(
+        mut vm2,
+        P3F8_BASE_EA,
+        P3F8_TOC_EA,
+        mut kinds,
+        mut args,
+        mut slots,
+        mut indices,
+        mut nexts,
+        mut ids,
+        mut targets,
+        mut r2s,
+    )
+    assert rc == PPU_003243F8_STATUS_DONE
+    assert n == 4u32
+    assert kinds[0] == PPU_003243F8_CB_SLOT0
+    assert kinds[1] == PPU_003243F8_CB_SLOT1
+    assert kinds[2] == PPU_003243F8_CB_FINAL_PRE
+    assert kinds[3] == PPU_003243F8_CB_FINAL_POST
+}
+
+test "ppu_003243F8 direct entries invoke indirect callbacks with exact ids/args" {
+    let backing = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm)
+
+    // Slot 0: two non-null entries; slots 1 and 2 empty.
+    p3f8_build_elem(mut vm, 0u32, 0x111u32)
+    p3f8_build_elem(mut vm, 1u32, 0x222u32)
+    p3_put32(mut vm, P3F8_ENTRIES0, p3f8_elem_ea(0u32))
+    p3_put32(mut vm, P3F8_ENTRIES0.wrapping_add(4u32), p3f8_elem_ea(1u32))
+    p3f8_set_slot(mut vm, 0u32, P3F8_ENTRIES0, 2i32)
+    p3f8_set_slot(mut vm, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm, 2u32, P3F8_ENTRIES2, 0i32)
+
+    let kinds: [u32; 16] = [0u32; 16]
+    let args: [u32; 16] = [0u32; 16]
+    let slots: [u32; 16] = [0u32; 16]
+    let indices: [u32; 16] = [0u32; 16]
+    let nexts: [u32; 16] = [0u32; 16]
+    let ids: [u32; 16] = [0u32; 16]
+    let targets: [u32; 16] = [0u32; 16]
+    let r2s: [u32; 16] = [0u32; 16]
+    let (rc, n) = p3f8_drive_collect(
+        mut vm,
+        P3F8_BASE_EA,
+        P3F8_TOC_EA,
+        mut kinds,
+        mut args,
+        mut slots,
+        mut indices,
+        mut nexts,
+        mut ids,
+        mut targets,
+        mut r2s,
+    )
+    assert rc == PPU_003243F8_STATUS_DONE
+    assert n == 6u32
+
+    assert kinds[0] == PPU_003243F8_CB_ELEMENT
+    assert args[0] == p3f8_elem_ea(0u32)
+    assert slots[0] == 0u32
+    assert indices[0] == 0u32
+    assert nexts[0] == 1u32
+    assert ids[0] == 0x111u32
+    assert targets[0] == p3f8_target_ea(0u32)
+    assert r2s[0] == p3f8_target_toc_ea(0u32)
+
+    assert kinds[1] == PPU_003243F8_CB_ELEMENT
+    assert args[1] == p3f8_elem_ea(1u32)
+    assert indices[1] == 1u32
+    assert nexts[1] == 2u32
+    assert ids[1] == 0x222u32
+    assert targets[1] == p3f8_target_ea(1u32)
+    assert r2s[1] == p3f8_target_toc_ea(1u32)
+
+    assert kinds[2] == PPU_003243F8_CB_SLOT0
+    assert args[2] == P3F8_ARG_SLOT0
+    assert r2s[2] == 0x0078BFC0u32
+    assert kinds[3] == PPU_003243F8_CB_SLOT1
+    assert args[3] == P3F8_ARG_SLOT1
+    assert r2s[3] == 0x0078BFC0u32
+    assert kinds[4] == PPU_003243F8_CB_FINAL_PRE
+    assert args[4] == P3F8_BASE_EA
+    assert r2s[4] == 0x0078BFC0u32
+    assert kinds[5] == PPU_003243F8_CB_FINAL_POST
+    assert args[5] == P3F8_ARG_FINAL
+    assert r2s[5] == 0x0078BFC0u32
+
+    // Slot descriptors and entries unchanged; final state fields exact.
+    assert p3_get32(vm, p3f8_slot_ea(P3F8_BASE_EA, 0u32).wrapping_add(4u32)) == 2u32
+    assert p3_get32(vm, P3F8_ENTRIES0) == p3f8_elem_ea(0u32)
+    assert p3_get32(vm, P3F8_ENTRIES0.wrapping_add(4u32)) == p3f8_elem_ea(1u32)
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 3u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0xFFFFFFFFu32
+    assert p3_get32(vm, p3f8_elem_ea(0u32).wrapping_add(4u32)) == 0x111u32
+    assert p3_get32(vm, p3f8_elem_ea(1u32).wrapping_add(4u32)) == 0x222u32
+}
+
+test "ppu_003243F8 trims trailing zeros and swaps nulls with tail entries" {
+    let backing = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm)
+
+    // Slot 0: [e0, 0, e2, 0, 0], count = 5.
+    p3f8_build_elem(mut vm, 0u32, 0x10u32)
+    p3f8_build_elem(mut vm, 2u32, 0x22u32)
+    p3_put32(mut vm, P3F8_ENTRIES0, p3f8_elem_ea(0u32))
+    p3_put32(mut vm, P3F8_ENTRIES0.wrapping_add(4u32), 0u32)
+    p3_put32(mut vm, P3F8_ENTRIES0.wrapping_add(8u32), p3f8_elem_ea(2u32))
+    p3_put32(mut vm, P3F8_ENTRIES0.wrapping_add(12u32), 0u32)
+    p3_put32(mut vm, P3F8_ENTRIES0.wrapping_add(16u32), 0u32)
+    p3f8_set_slot(mut vm, 0u32, P3F8_ENTRIES0, 5i32)
+    p3f8_set_slot(mut vm, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm, 2u32, P3F8_ENTRIES2, 0i32)
+
+    let (st0, rc0) = native_ppu_003243F8_init(mut vm, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc0 == PPU_003243F8_OK
+
+    // First element callback: e0 at index 0.
+    let step1 = native_ppu_003243F8_step(mut vm, st0)
+    assert step1.status == PPU_003243F8_STATUS_CALLBACK
+    assert step1.callback.kind == PPU_003243F8_CB_ELEMENT
+    assert step1.callback.entry_ea == p3f8_elem_ea(0u32)
+    assert step1.callback.index == 0u32
+    assert step1.callback.next_index == 1u32
+    assert step1.callback.current_id == 0x10u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0x10u32
+
+    // Resume: index 1 is null -> trim two trailing zeros, then tail swap e2.
+    let step2 = native_ppu_003243F8_step(mut vm, step1.state)
+    assert step2.status == PPU_003243F8_STATUS_CALLBACK
+    assert step2.callback.kind == PPU_003243F8_CB_ELEMENT
+    assert step2.callback.entry_ea == p3f8_elem_ea(2u32)
+    assert step2.callback.index == 1u32
+    assert step2.callback.next_index == 2u32
+    assert step2.callback.current_id == 1u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 1u32
+    assert p3_get32(vm, p3f8_slot_ea(P3F8_BASE_EA, 0u32).wrapping_add(4u32)) == 2u32
+    assert p3_get32(vm, P3F8_ENTRIES0.wrapping_add(4u32)) == p3f8_elem_ea(2u32)
+    assert p3_get32(vm, p3f8_elem_ea(2u32).wrapping_add(4u32)) == 1u32
+
+    // Resume: count(2) <= index(2) -> slot done -> SLOT0 callback.
+    let step3 = native_ppu_003243F8_step(mut vm, step2.state)
+    assert step3.status == PPU_003243F8_STATUS_CALLBACK
+    assert step3.callback.kind == PPU_003243F8_CB_SLOT0
+    assert step3.callback.arg_ea == P3F8_ARG_SLOT0
+    assert p3_get32(vm, p3f8_slot_ea(P3F8_BASE_EA, 0u32).wrapping_add(4u32)) == 2u32
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 0u32
+
+    // Finish remaining callbacks and done.
+    let step4 = native_ppu_003243F8_step(mut vm, step3.state)
+    assert step4.callback.kind == PPU_003243F8_CB_SLOT1
+    let step5 = native_ppu_003243F8_step(mut vm, step4.state)
+    assert step5.callback.kind == PPU_003243F8_CB_FINAL_PRE
+    let step6 = native_ppu_003243F8_step(mut vm, step5.state)
+    assert step6.callback.kind == PPU_003243F8_CB_FINAL_POST
+    let step7 = native_ppu_003243F8_step(mut vm, step6.state)
+    assert step7.status == PPU_003243F8_STATUS_DONE
+    assert p3_get32(vm, p3f8_state_slot_ea(P3F8_BASE_EA)) == 3u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0xFFFFFFFFu32
+}
+
+test "ppu_003243F8 all-zero slot trims to count zero and null-at-head swaps tail" {
+    // Case A: all-zero entries [0,0,0] -> count becomes 0, no element callbacks.
+    let backing = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm)
+    p3f8_set_slot(mut vm, 0u32, P3F8_ENTRIES0, 3i32)
+    p3f8_set_slot(mut vm, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm, 2u32, P3F8_ENTRIES2, 0i32)
+
+    let (st0, rc0) = native_ppu_003243F8_init(mut vm, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc0 == PPU_003243F8_OK
+    let step1 = native_ppu_003243F8_step(mut vm, st0)
+    assert step1.status == PPU_003243F8_STATUS_CALLBACK
+    assert step1.callback.kind == PPU_003243F8_CB_SLOT0
+    assert p3_get32(vm, p3f8_slot_ea(P3F8_BASE_EA, 0u32).wrapping_add(4u32)) == 0u32
+    assert p3_get32(vm, p3f8_state_id_ea(P3F8_BASE_EA)) == 0u32
+
+    // Case B: null at index 0 swaps tail e2 into index 0, then e1 at index 1.
+    let backing2 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm2 = backing2.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm2)
+    p3f8_build_elem(mut vm2, 1u32, 0x71u32)
+    p3f8_build_elem(mut vm2, 2u32, 0x72u32)
+    p3_put32(mut vm2, P3F8_ENTRIES0, 0u32)
+    p3_put32(mut vm2, P3F8_ENTRIES0.wrapping_add(4u32), p3f8_elem_ea(1u32))
+    p3_put32(mut vm2, P3F8_ENTRIES0.wrapping_add(8u32), p3f8_elem_ea(2u32))
+    p3f8_set_slot(mut vm2, 0u32, P3F8_ENTRIES0, 3i32)
+    p3f8_set_slot(mut vm2, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm2, 2u32, P3F8_ENTRIES2, 0i32)
+
+    let kinds: [u32; 16] = [0u32; 16]
+    let args: [u32; 16] = [0u32; 16]
+    let slots: [u32; 16] = [0u32; 16]
+    let indices: [u32; 16] = [0u32; 16]
+    let nexts: [u32; 16] = [0u32; 16]
+    let ids: [u32; 16] = [0u32; 16]
+    let targets: [u32; 16] = [0u32; 16]
+    let r2s: [u32; 16] = [0u32; 16]
+    let (rc, n) = p3f8_drive_collect(
+        mut vm2,
+        P3F8_BASE_EA,
+        P3F8_TOC_EA,
+        mut kinds,
+        mut args,
+        mut slots,
+        mut indices,
+        mut nexts,
+        mut ids,
+        mut targets,
+        mut r2s,
+    )
+    assert rc == PPU_003243F8_STATUS_DONE
+    assert n == 6u32
+    assert kinds[0] == PPU_003243F8_CB_ELEMENT
+    assert args[0] == p3f8_elem_ea(2u32)
+    assert indices[0] == 0u32
+    assert nexts[0] == 1u32
+    assert ids[0] == 0u32
+    assert kinds[1] == PPU_003243F8_CB_ELEMENT
+    assert args[1] == p3f8_elem_ea(1u32)
+    assert indices[1] == 1u32
+    assert nexts[1] == 2u32
+    assert ids[1] == 0x71u32
+    assert kinds[2] == PPU_003243F8_CB_SLOT0
+    assert p3_get32(vm2, p3f8_slot_ea(P3F8_BASE_EA, 0u32).wrapping_add(4u32)) == 2u32
+    assert p3_get32(vm2, P3F8_ENTRIES0) == p3f8_elem_ea(2u32)
+    assert p3_get32(vm2, P3F8_ENTRIES0.wrapping_add(4u32)) == p3f8_elem_ea(1u32)
+    assert p3_get32(vm2, p3f8_elem_ea(2u32).wrapping_add(4u32)) == 0u32
+}
+
+test "ppu_003243F8 drains all three slots in order and reloads count after callback" {
+    let backing = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm)
+
+    // slot0: 1 entry; slot1: 2 entries; slot2: 1 entry.
+    p3f8_build_elem(mut vm, 0u32, 0x100u32)
+    p3f8_build_elem(mut vm, 1u32, 0x101u32)
+    p3f8_build_elem(mut vm, 2u32, 0x102u32)
+    p3f8_build_elem(mut vm, 3u32, 0x103u32)
+    p3_put32(mut vm, P3F8_ENTRIES0, p3f8_elem_ea(0u32))
+    p3_put32(mut vm, P3F8_ENTRIES1, p3f8_elem_ea(1u32))
+    p3_put32(mut vm, P3F8_ENTRIES1.wrapping_add(4u32), p3f8_elem_ea(2u32))
+    p3_put32(mut vm, P3F8_ENTRIES2, p3f8_elem_ea(3u32))
+    p3f8_set_slot(mut vm, 0u32, P3F8_ENTRIES0, 1i32)
+    p3f8_set_slot(mut vm, 1u32, P3F8_ENTRIES1, 2i32)
+    p3f8_set_slot(mut vm, 2u32, P3F8_ENTRIES2, 1i32)
+
+    let kinds: [u32; 16] = [0u32; 16]
+    let args: [u32; 16] = [0u32; 16]
+    let slots: [u32; 16] = [0u32; 16]
+    let indices: [u32; 16] = [0u32; 16]
+    let nexts: [u32; 16] = [0u32; 16]
+    let ids: [u32; 16] = [0u32; 16]
+    let targets: [u32; 16] = [0u32; 16]
+    let r2s: [u32; 16] = [0u32; 16]
+    let (rc, n) = p3f8_drive_collect(
+        mut vm,
+        P3F8_BASE_EA,
+        P3F8_TOC_EA,
+        mut kinds,
+        mut args,
+        mut slots,
+        mut indices,
+        mut nexts,
+        mut ids,
+        mut targets,
+        mut r2s,
+    )
+    assert rc == PPU_003243F8_STATUS_DONE
+    assert n == 8u32
+    let expected_kinds: [u32; 8] = [
+        PPU_003243F8_CB_ELEMENT,
+        PPU_003243F8_CB_SLOT0,
+        PPU_003243F8_CB_ELEMENT,
+        PPU_003243F8_CB_ELEMENT,
+        PPU_003243F8_CB_SLOT1,
+        PPU_003243F8_CB_ELEMENT,
+        PPU_003243F8_CB_FINAL_PRE,
+        PPU_003243F8_CB_FINAL_POST,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert kinds[i] == expected_kinds[i]
+        i += 1u64
+    }
+    assert args[0] == p3f8_elem_ea(0u32)
+    assert args[2] == p3f8_elem_ea(1u32)
+    assert args[3] == p3f8_elem_ea(2u32)
+    assert args[5] == p3f8_elem_ea(3u32)
+    assert slots[0] == 0u32
+    assert slots[2] == 1u32
+    assert slots[3] == 1u32
+    assert slots[5] == 2u32
+
+    // Callback mutation of count is observed when the element callback resumes.
+    let backing2 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm2 = backing2.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm2)
+    p3f8_build_elem(mut vm2, 0u32, 0x1u32)
+    p3f8_build_elem(mut vm2, 1u32, 0x2u32)
+    p3_put32(mut vm2, P3F8_ENTRIES0, p3f8_elem_ea(0u32))
+    p3_put32(mut vm2, P3F8_ENTRIES0.wrapping_add(4u32), p3f8_elem_ea(1u32))
+    p3f8_set_slot(mut vm2, 0u32, P3F8_ENTRIES0, 2i32)
+    p3f8_set_slot(mut vm2, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm2, 2u32, P3F8_ENTRIES2, 0i32)
+
+    let (st0, rc0) = native_ppu_003243F8_init(mut vm2, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc0 == PPU_003243F8_OK
+    let s1 = native_ppu_003243F8_step(mut vm2, st0)
+    assert s1.callback.kind == PPU_003243F8_CB_ELEMENT
+    assert s1.callback.index == 0u32
+    // Simulate callback lowering the slot count from 2 to 1.
+    p3_put32(
+        mut vm2,
+        p3f8_slot_ea(P3F8_BASE_EA, 0u32).wrapping_add(4u32),
+        1u32,
+    )
+    let s2 = native_ppu_003243F8_step(mut vm2, s1.state)
+    assert s2.callback.kind == PPU_003243F8_CB_SLOT0
+    assert p3_get32(vm2, p3f8_state_slot_ea(P3F8_BASE_EA)) == 0u32
+}
+
+test "ppu_003243F8 bounds checks never trap on invalid pointers" {
+    // 1. Invalid TOC slot at init.
+    let small: [u8; 64] = [0u8; 64]
+    let (st_bad, rc_bad) = native_ppu_003243F8_init(mut small, 0x10u32, 0x100u32)
+    assert rc_bad == PPU_003243F8_ERR_BOUNDS
+    assert st_bad.slot == 0u32
+
+    // 2. Base+0xBAC0 outside vm at init.
+    let backing = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm)
+    let (_, rc_base) = native_ppu_003243F8_init(mut vm, 0x1F000u32, P3F8_TOC_EA)
+    assert rc_base == PPU_003243F8_ERR_BOUNDS
+
+    // 3. Slot header truncated just after base+0xBAC0..0xBAC3.
+    let trunc_len: u64 = 0xDACCu64 // 0x2000 + 0xBACC
+    let backing_t = std.bytes.Bytes.zeroed(trunc_len)
+    let vm_t = backing_t.slice_mut(0u64, trunc_len)
+    p3_put32(mut vm_t, P3F8_TOC_EA.wrapping_sub(0x7B48u32), P3F8_GLOBALS_EA)
+    let (st_t, rc_t) = native_ppu_003243F8_init(mut vm_t, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc_t == PPU_003243F8_OK
+    let step_t = native_ppu_003243F8_step(mut vm_t, st_t)
+    assert step_t.status == PPU_003243F8_ERR_BOUNDS
+
+    // 4. Entries array out of bounds.
+    let backing2 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm2 = backing2.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm2)
+    p3f8_set_slot(mut vm2, 0u32, 0x1FFFEu32, 1i32)
+    p3f8_set_slot(mut vm2, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm2, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st2, rc2) = native_ppu_003243F8_init(mut vm2, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc2 == PPU_003243F8_OK
+    assert native_ppu_003243F8_step(mut vm2, st2).status == PPU_003243F8_ERR_BOUNDS
+
+    // 5. Entry pointer OOB (entry+4 range invalid).
+    let backing3 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm3 = backing3.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm3)
+    p3_put32(mut vm3, P3F8_ENTRIES0, 0x1FFFCu32)
+    p3f8_set_slot(mut vm3, 0u32, P3F8_ENTRIES0, 1i32)
+    p3f8_set_slot(mut vm3, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm3, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st3, rc3) = native_ppu_003243F8_init(mut vm3, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc3 == PPU_003243F8_OK
+    assert native_ppu_003243F8_step(mut vm3, st3).status == PPU_003243F8_ERR_BOUNDS
+
+    // 6. Object+8 OOB.
+    let backing4 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm4 = backing4.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm4)
+    let elem = p3f8_elem_ea(0u32)
+    p3f8_set_entry(mut vm4, elem, 0x1FFF8u32, 1u32)
+    p3_put32(mut vm4, P3F8_ENTRIES0, elem)
+    p3f8_set_slot(mut vm4, 0u32, P3F8_ENTRIES0, 1i32)
+    p3f8_set_slot(mut vm4, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm4, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st4, rc4) = native_ppu_003243F8_init(mut vm4, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc4 == PPU_003243F8_OK
+    assert native_ppu_003243F8_step(mut vm4, st4).status == PPU_003243F8_ERR_BOUNDS
+
+    // 7. Vtable OOB.
+    let backing5 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm5 = backing5.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm5)
+    let obj = p3f8_obj_ea(0u32)
+    p3f8_set_object(mut vm5, obj, 0x1FFFCu32)
+    p3f8_set_entry(mut vm5, elem, obj, 1u32)
+    p3_put32(mut vm5, P3F8_ENTRIES0, elem)
+    p3f8_set_slot(mut vm5, 0u32, P3F8_ENTRIES0, 1i32)
+    p3f8_set_slot(mut vm5, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm5, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st5, rc5) = native_ppu_003243F8_init(mut vm5, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc5 == PPU_003243F8_OK
+    assert native_ppu_003243F8_step(mut vm5, st5).status == PPU_003243F8_ERR_BOUNDS
+
+    // 8. Slot0 callback global arg OOB (globals pointer wraps below zero).
+    let backing6 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm6 = backing6.slice_mut(0u64, P3F8_VM_SIZE)
+    p3_put32(mut vm6, P3F8_TOC_EA.wrapping_sub(0x7B48u32), 0x100u32)
+    p3f8_set_slot(mut vm6, 0u32, P3F8_ENTRIES0, 0i32)
+    p3f8_set_slot(mut vm6, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm6, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st6, rc6) = native_ppu_003243F8_init(mut vm6, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc6 == PPU_003243F8_OK
+    assert native_ppu_003243F8_step(mut vm6, st6).status == PPU_003243F8_ERR_BOUNDS
+
+    // 9. Tail+4 OOB during null swap.
+    let backing7 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm7 = backing7.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm7)
+    p3_put32(mut vm7, P3F8_ENTRIES0, 0u32)
+    p3_put32(mut vm7, P3F8_ENTRIES0.wrapping_add(4u32), 0x1FFFCu32)
+    p3f8_set_slot(mut vm7, 0u32, P3F8_ENTRIES0, 2i32)
+    p3f8_set_slot(mut vm7, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm7, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st7, rc7) = native_ppu_003243F8_init(mut vm7, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc7 == PPU_003243F8_OK
+    assert native_ppu_003243F8_step(mut vm7, st7).status == PPU_003243F8_ERR_BOUNDS
+
+    // 10. Null swap tail+4 OOB: count=2, entry[0]=0, tail=0x1FFFF.
+    let backing8 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm8 = backing8.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm8)
+    p3_put32(mut vm8, P3F8_ENTRIES0, 0u32)
+    p3_put32(mut vm8, P3F8_ENTRIES0.wrapping_add(4u32), 0x1FFFFu32)
+    p3f8_set_slot(mut vm8, 0u32, P3F8_ENTRIES0, 2i32)
+    p3f8_set_slot(mut vm8, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm8, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st8, rc8) = native_ppu_003243F8_init(mut vm8, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc8 == PPU_003243F8_OK
+    assert native_ppu_003243F8_step(mut vm8, st8).status == PPU_003243F8_ERR_BOUNDS
+
+    // 11. Final post callback global arg OOB (slot0/slot1 args valid).
+    let final_len: u64 = 0xC008u64
+    let backing9 = std.bytes.Bytes.zeroed(final_len)
+    let vm9 = backing9.slice_mut(0u64, final_len)
+    let base9: u32 = 0x100u32
+    let globals9: u32 = 0x14000u32
+    let toc9: u32 = 0x10000u32
+    p3_put32(mut vm9, toc9.wrapping_sub(0x7B48u32), globals9)
+    p3_put32(mut vm9, globals9.wrapping_sub(0x8000u32), 0x11110000u32)
+    p3_put32(mut vm9, globals9.wrapping_sub(0x7FFCu32), 0x11110004u32)
+    let s9: u32 = 0u32
+    while s9 < 3u32 {
+        let se = p3f8_slot_ea(base9, s9)
+        p3_put32(mut vm9, se, 0u32)
+        p3_put32(mut vm9, se.wrapping_add(4u32), 0u32)
+        s9 += 1u32
+    }
+    let (st9, rc9) = native_ppu_003243F8_init(mut vm9, base9, toc9)
+    assert rc9 == PPU_003243F8_OK
+    let f9a = native_ppu_003243F8_step(mut vm9, st9)
+    assert f9a.callback.kind == PPU_003243F8_CB_SLOT0
+    assert f9a.callback.arg_ea == 0x11110000u32
+    let f9b = native_ppu_003243F8_step(mut vm9, f9a.state)
+    assert f9b.callback.kind == PPU_003243F8_CB_SLOT1
+    assert f9b.callback.arg_ea == 0x11110004u32
+    let f9c = native_ppu_003243F8_step(mut vm9, f9b.state)
+    assert f9c.callback.kind == PPU_003243F8_CB_FINAL_PRE
+    let f9d = native_ppu_003243F8_step(mut vm9, f9c.state)
+    assert f9d.status == PPU_003243F8_ERR_BOUNDS
+
+    // 12. Invalid phase / slot state returns ERR_STATE without trapping.
+    let backing10 = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm10 = backing10.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm10)
+    p3f8_set_slot(mut vm10, 0u32, P3F8_ENTRIES0, 0i32)
+    p3f8_set_slot(mut vm10, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm10, 2u32, P3F8_ENTRIES2, 0i32)
+    let (st10, rc10) = native_ppu_003243F8_init(mut vm10, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc10 == PPU_003243F8_OK
+    st10.phase = 99u32
+    assert native_ppu_003243F8_step(mut vm10, st10).status
+        == PPU_003243F8_ERR_STATE
+    let (st11, rc11) = native_ppu_003243F8_init(mut vm10, P3F8_BASE_EA, P3F8_TOC_EA)
+    assert rc11 == PPU_003243F8_OK
+    st11.slot = 3u32
+    assert native_ppu_003243F8_step(mut vm10, st11).status
+        == PPU_003243F8_ERR_STATE
+}
+
+test "ppu_003243F8 zero-alloc budget wrapper drains mixed slots" {
+    let backing = std.bytes.Bytes.zeroed(P3F8_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3F8_VM_SIZE)
+    p3f8_setup_env(mut vm)
+    p3f8_build_elem(mut vm, 0u32, 0x55u32)
+    p3f8_build_elem(mut vm, 1u32, 0x66u32)
+    p3_put32(mut vm, P3F8_ENTRIES0, p3f8_elem_ea(0u32))
+    p3_put32(mut vm, P3F8_ENTRIES0.wrapping_add(4u32), p3f8_elem_ea(1u32))
+    p3f8_set_slot(mut vm, 0u32, P3F8_ENTRIES0, 2i32)
+    p3f8_set_slot(mut vm, 1u32, P3F8_ENTRIES1, 0i32)
+    p3f8_set_slot(mut vm, 2u32, P3F8_ENTRIES2, 0i32)
+    let (rc, n) = p3f8_zero_alloc_drive(mut vm)
+    assert rc == PPU_003243F8_STATUS_DONE
+    assert n == 6u32
+}
+
+// ============================================================================
+// 00323E40 test layout and helpers
+// ============================================================================
+
+priv const P3E40_VM_SIZE: u64 = 0x20000u64
+priv const P3E40_SELF_EA: u32 = 0x1000u32
+priv const P3E40_ARG2_EA: u32 = 0x2000u32
+priv const P3E40_OBJ_EA: u32 = 0x2200u32
+priv const P3E40_INNER_EA: u32 = 0x2300u32
+priv const P3E40_R9_EA: u32 = 0x2400u32
+priv const P3E40_SPTR_EA: u32 = 0x2500u32
+priv const P3E40_P_EA: u32 = 0x2600u32
+priv const P3E40_A_EA: u32 = 0x2700u32
+priv const P3E40_B_EA: u32 = 0x2800u32
+priv const P3E40_FRAME_EA: u32 = 0x3000u32
+priv const P3E40_TOC_EA: u32 = 0x10000u32
+priv const P3E40_GLOBALS_EA: u32 = 0x12000u32
+priv const P3E40_G1_EA: u32 = 0x15000u32
+priv const P3E40_G2_EA: u32 = 0x16000u32
+priv const P3E40_G3_EA: u32 = 0x17000u32
+
+@overflow(wrap)
+priv fn p3e40_setup(mut vm: [u8]) {
+    // Argument chain.
+    p3_put32(mut vm, P3E40_ARG2_EA, P3E40_OBJ_EA)
+    p3_put32(mut vm, P3E40_OBJ_EA.wrapping_add(0x04u32), P3E40_INNER_EA)
+    p3_put32(mut vm, P3E40_OBJ_EA.wrapping_add(0x08u32), P3E40_R9_EA)
+    p3_put32(mut vm, P3E40_OBJ_EA.wrapping_add(0x0Cu32), P3E40_SPTR_EA)
+    p3_put32(mut vm, P3E40_OBJ_EA.wrapping_add(0x14u32), P3E40_P_EA)
+    p3_put32(mut vm, P3E40_INNER_EA.wrapping_add(4u32), 0x11112222u32)
+    p3_put16(mut vm, P3E40_R9_EA, 0x0123u16)
+    p3_put32(mut vm, P3E40_P_EA.wrapping_add(8u32), P3E40_A_EA)
+    p3_put32(mut vm, P3E40_P_EA.wrapping_add(0x0Cu32), P3E40_B_EA)
+
+    // TOC/global pointer table.
+    p3_put32(mut vm, P3E40_TOC_EA.wrapping_sub(0x7B4Cu32), P3E40_GLOBALS_EA)
+    p3_put32(mut vm, P3E40_GLOBALS_EA.wrapping_sub(0x7E64u32), P3E40_G1_EA)
+    p3_put32(mut vm, P3E40_GLOBALS_EA.wrapping_sub(0x7FD4u32), P3E40_G2_EA)
+    p3_put32(mut vm, P3E40_GLOBALS_EA.wrapping_sub(0x7F0Cu32), P3E40_G3_EA)
+    p3_put_f32(
+        mut vm,
+        P3E40_GLOBALS_EA.wrapping_sub(0x7FF8u32),
+        3.5f32,
+    )
+    p3_put_f32(
+        mut vm,
+        P3E40_GLOBALS_EA.wrapping_sub(0x7FE4u32),
+        -7.25f32,
+    )
+    p3_put32(mut vm, P3E40_G3_EA, 0x33330000u32)
+
+    // Self fields.
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x330u32), 0xFFFFFFFEu32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x334u32), 0x00000007u32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x338u32), 0u32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+
+    // Source floats and S.
+    p3_put_f32(mut vm, P3E40_SPTR_EA.wrapping_add(0x28u32), 2.0f32)
+    p3_put_f32(mut vm, P3E40_SPTR_EA.wrapping_add(0x2Cu32), 3.0f32)
+    p3_put_f32(mut vm, P3E40_SPTR_EA.wrapping_add(0x30u32), 4.0f32)
+    p3_put_f32(mut vm, P3E40_G1_EA, 5.0f32)
+}
+
+@overflow(wrap)
+priv fn p3e40_set_identity_matrices(mut vm: [u8]) {
+    // A: 3 rows [1,0,0,0], [0,1,0,0], [0,0,1,0].
+    p3_put_f32x4(mut vm, P3E40_A_EA, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_A_EA.wrapping_add(0x10u32), 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_A_EA.wrapping_add(0x20u32), 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    // B and G: 4x4 identity.
+    p3_put_f32x4(mut vm, P3E40_B_EA, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_B_EA.wrapping_add(0x10u32), 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_B_EA.wrapping_add(0x20u32), 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_B_EA.wrapping_add(0x30u32), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x10u32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x20u32), 0.0f32, 1.0f32, 0.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x30u32), 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x40u32), 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+@overflow(wrap)
+priv fn p3e40_put_nonidentity_matrices(mut vm: [u8]) {
+    // A rows with fractional values (row 3 lane values exercise M row 3).
+    p3_put_f32x4(mut vm, P3E40_A_EA, 1.25f32, -0.5f32, 2.5f32, 0.75f32)
+    p3_put_f32x4(mut vm, P3E40_A_EA.wrapping_add(0x10u32), -1.5f32, 0.25f32, 0.5f32, -2.25f32)
+    p3_put_f32x4(mut vm, P3E40_A_EA.wrapping_add(0x20u32), 0.5f32, 3.0f32, -0.125f32, 1.5f32)
+    // B rows.
+    p3_put_f32x4(mut vm, P3E40_B_EA, 0.5f32, 1.25f32, -2.0f32, 4.0f32)
+    p3_put_f32x4(mut vm, P3E40_B_EA.wrapping_add(0x10u32), -0.75f32, 2.0f32, 1.5f32, -0.25f32)
+    p3_put_f32x4(mut vm, P3E40_B_EA.wrapping_add(0x20u32), 3.0f32, -1.0f32, 0.5f32, 1.25f32)
+    p3_put_f32x4(mut vm, P3E40_B_EA.wrapping_add(0x30u32), 0.25f32, 0.5f32, -0.75f32, 2.0f32)
+    // G rows at g2+0x10..0x40.
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x10u32), 1.0f32, 2.0f32, -1.0f32, 0.5f32)
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x20u32), -0.5f32, 0.25f32, 3.0f32, -2.0f32)
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x30u32), 2.5f32, -1.5f32, 0.75f32, 1.25f32)
+    p3_put_f32x4(mut vm, P3E40_G2_EA.wrapping_add(0x40u32), -3.0f32, 1.75f32, 0.5f32, 4.5f32)
+}
+
+@inline
+@overflow(wrap)
+priv fn p3e40_smadd(a: f32, b: f32, c: f32) -> f32 {
+    let p = a * b
+    p + c
+}
+
+@overflow(wrap)
+priv fn p3e40_reference_transform(
+    vm: [u8],
+) -> (simd<f32, 4>, simd<f32, 4>, simd<f32, 4>, simd<f32, 4>) {
+    let obj = p3_get32(vm, P3E40_ARG2_EA)
+    let p_ea = p3_get32(vm, obj.wrapping_add(0x14u32))
+    let sptr = p3_get32(vm, obj.wrapping_add(0x0Cu32))
+    let a_ea = p3_get32(vm, p_ea.wrapping_add(8u32))
+    let b_ea = p3_get32(vm, p_ea.wrapping_add(0x0Cu32))
+    let f12 = p3_get_f32(vm, sptr.wrapping_add(0x28u32))
+    let f13 = p3_get_f32(vm, sptr.wrapping_add(0x2Cu32))
+    let f0 = p3_get_f32(vm, sptr.wrapping_add(0x30u32))
+
+    let a0 = p3e40_get_vec(vm, a_ea)
+    let a1 = p3e40_get_vec(vm, a_ea.wrapping_add(0x10u32))
+    let a2 = p3e40_get_vec(vm, a_ea.wrapping_add(0x20u32))
+    let b0 = p3e40_get_vec(vm, b_ea)
+    let b1 = p3e40_get_vec(vm, b_ea.wrapping_add(0x10u32))
+    let b2 = p3e40_get_vec(vm, b_ea.wrapping_add(0x20u32))
+    let b3 = p3e40_get_vec(vm, b_ea.wrapping_add(0x30u32))
+    let g0 = p3e40_get_vec(vm, P3E40_G2_EA.wrapping_add(0x10u32))
+    let g1 = p3e40_get_vec(vm, P3E40_G2_EA.wrapping_add(0x20u32))
+    let g2 = p3e40_get_vec(vm, P3E40_G2_EA.wrapping_add(0x30u32))
+    let g3 = p3e40_get_vec(vm, P3E40_G2_EA.wrapping_add(0x40u32))
+    let s_val = p3_get_f32(vm, P3E40_G1_EA & 0xFFFFFFF0u32)
+
+    let m0: [f32; 4] = [0.0f32; 4]
+    let m1: [f32; 4] = [0.0f32; 4]
+    let m2: [f32; 4] = [0.0f32; 4]
+    let m3: [f32; 4] = [0.0f32; 4]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let t0 = p3e40_smadd(b0[k], a0[0], 0.0f32)
+        let t1 = p3e40_smadd(b1[k], a1[0], t0)
+        m0[k] = p3e40_smadd(b2[k], a2[0], t1)
+        let u0 = p3e40_smadd(b0[k], a0[1], 0.0f32)
+        let u1 = p3e40_smadd(b1[k], a1[1], u0)
+        m1[k] = p3e40_smadd(b2[k], a2[1], u1)
+        let v0 = p3e40_smadd(b0[k], a0[2], 0.0f32)
+        let v1 = p3e40_smadd(b1[k], a1[2], v0)
+        m2[k] = p3e40_smadd(b2[k], a2[2], v1)
+        let w0 = p3e40_smadd(b0[k], a0[3], 0.0f32)
+        let w1 = p3e40_smadd(b1[k], a1[3], w0)
+        let w2 = p3e40_smadd(b2[k], a2[3], w1)
+        m3[k] = w2 + b3[k]
+        k += 1u64
+    }
+
+    let p0 = f12
+    let p1 = f13
+    let p2 = f0
+    let m3s: [f32; 4] = [0.0f32; 4]
+    k = 0u64
+    while k < 4u64 {
+        let t0 = p3e40_smadd(m0[k], p0, 0.0f32)
+        let t1 = p3e40_smadd(m1[k], p1, t0)
+        let t2 = p3e40_smadd(m2[k], p2, t1)
+        m3s[k] = m3[k] + t2
+        k += 1u64
+    }
+    let c0: [f32; 4] = [m0[0], m0[1], m0[2], 0.0f32]
+    let c1: [f32; 4] = [m1[0], m1[1], m1[2], 0.0f32]
+    let c2: [f32; 4] = [m2[0], m2[1], m2[2], 0.0f32]
+    let c3: [f32; 4] = [m3s[0], m3s[1], m3s[2], s_val]
+
+    let o0: [f32; 4] = [0.0f32; 4]
+    let o1: [f32; 4] = [0.0f32; 4]
+    let o2: [f32; 4] = [0.0f32; 4]
+    let o3: [f32; 4] = [0.0f32; 4]
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let t0 = p3e40_smadd(g0[j], c0[0], 0.0f32)
+        let t1 = p3e40_smadd(g1[j], c0[1], t0)
+        let t2 = p3e40_smadd(g2[j], c0[2], t1)
+        o0[j] = p3e40_smadd(g3[j], c0[3], t2)
+        let u0 = p3e40_smadd(g0[j], c1[0], 0.0f32)
+        let u1 = p3e40_smadd(g1[j], c1[1], u0)
+        let u2 = p3e40_smadd(g2[j], c1[2], u1)
+        o1[j] = p3e40_smadd(g3[j], c1[3], u2)
+        let v0 = p3e40_smadd(g0[j], c2[0], 0.0f32)
+        let v1 = p3e40_smadd(g1[j], c2[1], v0)
+        let v2 = p3e40_smadd(g2[j], c2[2], v1)
+        o2[j] = p3e40_smadd(g3[j], c2[3], v2)
+        let w0 = p3e40_smadd(g0[j], c3[0], 0.0f32)
+        let w1 = p3e40_smadd(g1[j], c3[1], w0)
+        let w2 = p3e40_smadd(g2[j], c3[2], w1)
+        o3[j] = p3e40_smadd(g3[j], c3[3], w2)
+        j += 1u64
+    }
+    (
+        std.simd.f32x4.from_array(o0),
+        std.simd.f32x4.from_array(o1),
+        std.simd.f32x4.from_array(o2),
+        std.simd.f32x4.from_array(o3),
+    )
+}
+
+@inline
+@overflow(wrap)
+priv fn p3e40_get_vec(vm: [u8], ea: u32) -> [f32; 4] {
+    let base = (ea & 0xFFFFFFF0u32).to_u64()
+    [
+        std.f32.from_bits(std.bytes.load_u32_be(vm, base)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, base + 4u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, base + 8u64)),
+        std.f32.from_bits(std.bytes.load_u32_be(vm, base + 12u64)),
+    ]
+}
+
+@overflow(wrap)
+priv fn p3e40_assert_vec_bits(got: simd<f32, 4>, want: simd<f32, 4>) {
+    let ga = std.simd.f32x4.to_array(got)
+    let wa = std.simd.f32x4.to_array(want)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert std.f32.to_bits(ga[i]) == std.f32.to_bits(wa[i])
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn p3e40_assert_mem_vec_bits(vm: [u8], ea: u32, want: simd<f32, 4>) {
+    let got = p3e40_get_vec(vm, ea)
+    let wa = std.simd.f32x4.to_array(want)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        assert std.f32.to_bits(got[i]) == std.f32.to_bits(wa[i])
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p3e40_zero_alloc_transform(mut vm: [u8]) -> Ppu00323e40TransformResult {
+    native_ppu_00323E40_transform(
+        mut vm,
+        P3E40_ARG2_EA,
+        P3E40_GLOBALS_EA,
+        P3E40_FRAME_EA,
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p3e40_zero_alloc_drive(
+    mut vm: [u8],
+    mut out_kind: [u32],
+    mut out_arg0: [u32],
+    mut out_arg1: [i32],
+    mut out_arg2: [u32],
+    mut out_f0: [u32],
+    mut out_f2: [u32],
+    mut out_f4: [u32],
+) -> (i32, u32) {
+    let (st0, rc0) = native_ppu_00323E40_init(
+        vm,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    if rc0 != PPU_00323E40_OK {
+        return (rc0, 0u32)
+    }
+    let st = st0
+    let count: u32 = 0u32
+    let guard: u32 = 0u32
+    loop {
+        let step = native_ppu_00323E40_step(mut vm, st)
+        if step.status == PPU_00323E40_STATUS_CALLBACK {
+            if count.to_u64() < out_kind.len() {
+                let i = count.to_u64()
+                out_kind[i] = step.callback.kind
+                out_arg0[i] = step.callback.arg0
+                out_arg1[i] = step.callback.arg1
+                out_arg2[i] = step.callback.arg2
+                out_f0[i] = std.f32.to_bits(step.callback.f0)
+                out_f2[i] = std.f32.to_bits(step.callback.f2)
+                out_f4[i] = std.f32.to_bits(step.callback.f4)
+            }
+            count = count.wrapping_add(1u32)
+            st = step.state
+            guard = guard.wrapping_add(1u32)
+            if guard > 4096u32 {
+                return (PPU_00323E40_ERR_STATE, count)
+            }
+            continue
+        }
+        return (step.status, count)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn p3e40_zero_alloc_step_only(mut vm: [u8]) -> (i32, u32) {
+    let kind: [u32; 16] = [0u32; 16]
+    let arg0: [u32; 16] = [0u32; 16]
+    let arg1: [i32; 16] = [0i32; 16]
+    let arg2: [u32; 16] = [0u32; 16]
+    let f0: [u32; 16] = [0u32; 16]
+    let f2: [u32; 16] = [0u32; 16]
+    let f4: [u32; 16] = [0u32; 16]
+    p3e40_zero_alloc_drive(
+        mut vm,
+        mut kind,
+        mut arg0,
+        mut arg1,
+        mut arg2,
+        mut f0,
+        mut f2,
+        mut f4,
+    )
+}
+
+// ============================================================================
+// 00323E40 transform tests
+// ============================================================================
+
+test "ppu_00323E40 transform identity matrices produces exact matrix and frame stores" {
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3e40_set_identity_matrices(mut vm)
+
+    let res = p3e40_zero_alloc_transform(mut vm)
+    assert res.status == PPU_00323E40_OK
+    assert res.cb_arg0 == 0x33330000u32
+    assert res.cb_arg2 == P3E40_FRAME_EA.wrapping_add(0x80u32)
+    assert res.cb_arg5 == P3E40_B_EA
+    assert res.cb_arg7 == P3E40_G2_EA
+    assert std.f32.to_bits(res.f12) == std.f32.to_bits(2.0f32)
+    assert std.f32.to_bits(res.f13) == std.f32.to_bits(3.0f32)
+    assert std.f32.to_bits(res.f0) == std.f32.to_bits(4.0f32)
+
+    let one = std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let two = std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    let three = std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    let four = std.simd.f32x4.from_array([2.0f32, 3.0f32, 4.0f32, 5.0f32])
+    p3e40_assert_vec_bits(res.out0, one)
+    p3e40_assert_vec_bits(res.out1, two)
+    p3e40_assert_vec_bits(res.out2, three)
+    p3e40_assert_vec_bits(res.out3, four)
+
+    // Guest frame scratch: [f12,f13,f0,f0] at +0x70 and rows at +0x80..+0xB0.
+    assert std.f32.to_bits(p3_get_f32(vm, P3E40_FRAME_EA.wrapping_add(0x70u32)))
+        == std.f32.to_bits(2.0f32)
+    assert std.f32.to_bits(p3_get_f32(vm, P3E40_FRAME_EA.wrapping_add(0x74u32)))
+        == std.f32.to_bits(3.0f32)
+    assert std.f32.to_bits(p3_get_f32(vm, P3E40_FRAME_EA.wrapping_add(0x78u32)))
+        == std.f32.to_bits(4.0f32)
+    assert std.f32.to_bits(p3_get_f32(vm, P3E40_FRAME_EA.wrapping_add(0x7Cu32)))
+        == std.f32.to_bits(4.0f32)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0x80u32), one)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0x90u32), two)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0xA0u32), three)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0xB0u32), four)
+}
+
+test "ppu_00323E40 transform honors 16-byte alignment masking on unaligned frame" {
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3e40_set_identity_matrices(mut vm)
+    let frame: u32 = 0x3008u32
+    // Pre-fill aligned frame+0x70..0x77 words that the aligned P load sees.
+    p3_put_f32(mut vm, 0x3070u32, 1.0f32)
+    p3_put_f32(mut vm, 0x3074u32, 2.0f32)
+
+    let res = native_ppu_00323E40_transform(
+        mut vm,
+        P3E40_ARG2_EA,
+        P3E40_GLOBALS_EA,
+        frame,
+    )
+    assert res.status == PPU_00323E40_OK
+    // Output callback arg is the 16-byte aligned frame+0x80.
+    assert res.cb_arg2 == 0x3080u32
+    // Exact unaligned source float stores.
+    assert std.f32.to_bits(p3_get_f32(vm, 0x3078u32)) == std.f32.to_bits(2.0f32)
+    assert std.f32.to_bits(p3_get_f32(vm, 0x307Cu32)) == std.f32.to_bits(3.0f32)
+    // P loaded from aligned 0x3070 = [1,2,f12,f13] with lane3 cleared, so
+    // P = [1,2,2,0] and with identity A/B/G the row3 output is [1,2,2,S].
+    let row0 = std.simd.f32x4.from_array([1.0f32, 0.0f32, 0.0f32, 0.0f32])
+    let row1 = std.simd.f32x4.from_array([0.0f32, 1.0f32, 0.0f32, 0.0f32])
+    let row2 = std.simd.f32x4.from_array([0.0f32, 0.0f32, 1.0f32, 0.0f32])
+    let row3 = std.simd.f32x4.from_array([1.0f32, 2.0f32, 2.0f32, 5.0f32])
+    p3e40_assert_vec_bits(res.out0, row0)
+    p3e40_assert_vec_bits(res.out1, row1)
+    p3e40_assert_vec_bits(res.out2, row2)
+    p3e40_assert_vec_bits(res.out3, row3)
+    p3e40_assert_mem_vec_bits(vm, 0x3080u32, row0)
+    p3e40_assert_mem_vec_bits(vm, 0x3090u32, row1)
+    p3e40_assert_mem_vec_bits(vm, 0x30A0u32, row2)
+    p3e40_assert_mem_vec_bits(vm, 0x30B0u32, row3)
+}
+
+test "ppu_00323E40 transform matches bit-exact scalar reference for general matrices" {
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3e40_put_nonidentity_matrices(mut vm)
+    p3_put_f32(mut vm, P3E40_G1_EA, -1.75f32)
+
+    let (r0, r1, r2, r3) = p3e40_reference_transform(vm)
+    let res = p3e40_zero_alloc_transform(mut vm)
+    assert res.status == PPU_00323E40_OK
+    p3e40_assert_vec_bits(res.out0, r0)
+    p3e40_assert_vec_bits(res.out1, r1)
+    p3e40_assert_vec_bits(res.out2, r2)
+    p3e40_assert_vec_bits(res.out3, r3)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0x80u32), r0)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0x90u32), r1)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0xA0u32), r2)
+    p3e40_assert_mem_vec_bits(vm, P3E40_FRAME_EA.wrapping_add(0xB0u32), r3)
+}
+
+test "ppu_00323E40 transform preserves signed-zero add and P lane masking" {
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3e40_set_identity_matrices(mut vm)
+    // Make M0[0] = (-0.0 * 1.0) + 0.0 = +0.0; omitting the +0.0 add would
+    // leave -0.0 and fail the exact bit check below.
+    p3_put_f32(mut vm, P3E40_B_EA, -0.0f32)
+    p3_put_f32(mut vm, P3E40_A_EA, 1.0f32)
+    p3_put_f32(mut vm, P3E40_A_EA.wrapping_add(0x10u32), 0.0f32)
+    p3_put_f32(mut vm, P3E40_A_EA.wrapping_add(0x20u32), 0.0f32)
+    // Set P = [0,0,0,0] to avoid nonzero terms; lane 3 of P must be masked.
+    p3_put_f32(mut vm, P3E40_SPTR_EA.wrapping_add(0x28u32), 0.0f32)
+    p3_put_f32(mut vm, P3E40_SPTR_EA.wrapping_add(0x2Cu32), 0.0f32)
+    p3_put_f32(mut vm, P3E40_SPTR_EA.wrapping_add(0x30u32), 0.0f32)
+    p3_put_f32(mut vm, P3E40_G1_EA, 0.0f32)
+
+    let res = p3e40_zero_alloc_transform(mut vm)
+    assert res.status == PPU_00323E40_OK
+    let o0 = std.simd.f32x4.to_array(res.out0)
+    assert std.f32.to_bits(o0[0]) == 0x00000000u32
+    // lane 3 of P must not leak into the result: it is stored as f0=0 and
+    // masked; out3 lane 3 comes from S (0.0), not from P lane 3.
+    let o3 = std.simd.f32x4.to_array(res.out3)
+    assert std.f32.to_bits(o3[3]) == 0x00000000u32
+}
+
+test "ppu_00323E40 transform bounds checks never trap and do not write on failure" {
+    // arg2 pointer OOB.
+    let small: [u8; 64] = [0u8; 64]
+    let res0 = native_ppu_00323E40_transform(
+        mut small,
+        0x1000u32,
+        P3E40_GLOBALS_EA,
+        P3E40_FRAME_EA,
+    )
+    assert res0.status == PPU_00323E40_ERR_BOUNDS
+
+    // obj+0x14 OOB.
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3_put32(mut vm, P3E40_ARG2_EA, 0x1FFFFu32)
+    let res1 = native_ppu_00323E40_transform(
+        mut vm,
+        P3E40_ARG2_EA,
+        P3E40_GLOBALS_EA,
+        P3E40_FRAME_EA,
+    )
+    assert res1.status == PPU_00323E40_ERR_BOUNDS
+
+    // sptr+0x28 OOB.
+    let backing2 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm2 = backing2.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm2)
+    p3_put32(mut vm2, P3E40_OBJ_EA.wrapping_add(0x0Cu32), 0x1FFE0u32)
+    let res2 = native_ppu_00323E40_transform(
+        mut vm2,
+        P3E40_ARG2_EA,
+        P3E40_GLOBALS_EA,
+        P3E40_FRAME_EA,
+    )
+    assert res2.status == PPU_00323E40_ERR_BOUNDS
+
+    // A matrix aligned load OOB.
+    let backing3 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm3 = backing3.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm3)
+    p3_put32(mut vm3, P3E40_P_EA.wrapping_add(8u32), 0x1FFF8u32)
+    let res3 = native_ppu_00323E40_transform(
+        mut vm3,
+        P3E40_ARG2_EA,
+        P3E40_GLOBALS_EA,
+        P3E40_FRAME_EA,
+    )
+    assert res3.status == PPU_00323E40_ERR_BOUNDS
+
+    // G row load OOB.
+    let backing4 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm4 = backing4.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm4)
+    p3_put32(mut vm4, P3E40_GLOBALS_EA.wrapping_sub(0x7FD4u32), 0x1FFF0u32)
+    let res4 = native_ppu_00323E40_transform(
+        mut vm4,
+        P3E40_ARG2_EA,
+        P3E40_GLOBALS_EA,
+        P3E40_FRAME_EA,
+    )
+    assert res4.status == PPU_00323E40_ERR_BOUNDS
+
+    // Frame output store OOB: frame near end of vm; ensure no writes occur.
+    let backing5 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm5 = backing5.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm5)
+    p3e40_set_identity_matrices(mut vm5)
+    let frame_bad: u32 = 0x1FF80u32 // frame+0x80 = 0x20000 (OOB)
+    let before = p3_get32(vm5, frame_bad.wrapping_add(0x70u32))
+    let res5 = native_ppu_00323E40_transform(
+        mut vm5,
+        P3E40_ARG2_EA,
+        P3E40_GLOBALS_EA,
+        frame_bad,
+    )
+    assert res5.status == PPU_00323E40_ERR_BOUNDS
+    assert p3_get32(vm5, frame_bad.wrapping_add(0x70u32)) == before
+
+    // Globals pointer slot OOB.
+    let res6 = native_ppu_00323E40_transform(
+        mut vm5,
+        P3E40_ARG2_EA,
+        0x100u32,
+        P3E40_FRAME_EA,
+    )
+    assert res6.status == PPU_00323E40_ERR_BOUNDS
+}
+
+// ============================================================================
+// 00323E40 step/callback tests
+// ============================================================================
+
+test "ppu_00323E40 full callback sequence and exact arguments" {
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3e40_set_identity_matrices(mut vm)
+    // flags = 0x7FFFFFFF (non-negative), tag = 0x00000042 (non-negative).
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x338u32), 0x7FFFFFFFu32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0x00000042u32)
+    p3_put16(mut vm, P3E40_R9_EA, 0x8123u16) // & 0x7FF = 0x123
+
+    let (st0, rc0) = native_ppu_00323E40_init(
+        vm,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc0 == PPU_00323E40_OK
+    assert st0.globals_ea == P3E40_GLOBALS_EA
+    assert st0.toc_ea == P3E40_TOC_EA
+
+    // Step 1: func_00261360.
+    let s1 = native_ppu_00323E40_step(mut vm, st0)
+    assert s1.status == PPU_00323E40_STATUS_CALLBACK
+    assert s1.callback.kind == PPU_00323E40_CB_261360
+    assert s1.callback.r2_ea == P3E40_TOC_EA
+    assert s1.callback.arg0 == P3E40_SELF_EA
+    assert s1.callback.arg1 == 0xFFFFFFFEu32.to_i32()
+    assert s1.callback.arg2 == P3E40_ARG2_EA
+
+    // Step 2: func_00261748.
+    let s2 = native_ppu_00323E40_step(mut vm, s1.state)
+    assert s2.status == PPU_00323E40_STATUS_CALLBACK
+    assert s2.callback.kind == PPU_00323E40_CB_261748
+    assert s2.callback.arg0 == P3E40_SELF_EA
+    assert s2.callback.arg1 == 7i32
+    assert s2.callback.arg2 == P3E40_ARG2_EA
+
+    // Step 3: transform runs and frame scratch is written before callback.
+    let s3 = native_ppu_00323E40_step(mut vm, s2.state)
+    assert s3.status == PPU_00323E40_STATUS_CALLBACK
+    assert s3.callback.kind == PPU_00323E40_CB_41AF30
+    assert s3.callback.arg0 == 0x33330000u32
+    assert s3.callback.arg1 == 0x7FFFFFFFu32.to_i32()
+    assert s3.callback.arg2 == P3E40_FRAME_EA.wrapping_add(0x80u32)
+    assert s3.callback.arg3 == 0x20u32
+    assert s3.callback.arg4 == 0x10u32
+    assert s3.callback.arg5 == P3E40_B_EA
+    assert s3.callback.arg6 == 0x90u32
+    assert s3.callback.arg7 == P3E40_G2_EA
+    assert std.f32.to_bits(s3.callback.f0) == std.f32.to_bits(4.0f32)
+    assert std.f32.to_bits(s3.callback.f12) == std.f32.to_bits(2.0f32)
+    assert std.f32.to_bits(s3.callback.f13) == std.f32.to_bits(3.0f32)
+    assert std.f32.to_bits(p3_get_f32(vm, P3E40_FRAME_EA.wrapping_add(0x70u32)))
+        == std.f32.to_bits(2.0f32)
+    let out3 = p3e40_get_vec(vm, P3E40_FRAME_EA.wrapping_add(0xB0u32))
+    assert std.f32.to_bits(out3[0]) == std.f32.to_bits(2.0f32)
+    assert std.f32.to_bits(out3[3]) == std.f32.to_bits(5.0f32)
+
+    // Step 4: func_0031BBC8 with (u16 & 0x7FF) - 1.
+    let s4 = native_ppu_00323E40_step(mut vm, s3.state)
+    assert s4.status == PPU_00323E40_STATUS_CALLBACK
+    assert s4.callback.kind == PPU_00323E40_CB_31BBC8
+    assert s4.callback.arg0 == 0x11112222u32
+    assert s4.callback.arg1 == 0x122i32
+
+    // Step 5: func_0041AC80 with globals f2/f4 and tag.
+    let s5 = native_ppu_00323E40_step(mut vm, s4.state)
+    assert s5.status == PPU_00323E40_STATUS_CALLBACK
+    assert s5.callback.kind == PPU_00323E40_CB_41AC80
+    assert s5.callback.arg0 == 0x33330000u32
+    assert s5.callback.arg1 == 0x42i32
+    assert s5.callback.arg2 == P3E40_G3_EA
+    assert std.f32.to_bits(s5.callback.f2) == std.f32.to_bits(3.5f32)
+    assert std.f32.to_bits(s5.callback.f3) == std.f32.to_bits(3.5f32)
+    assert std.f32.to_bits(s5.callback.f4) == std.f32.to_bits(-7.25f32)
+
+    // Step 6: always-called func_0025B9C8.
+    let s6 = native_ppu_00323E40_step(mut vm, s5.state)
+    assert s6.status == PPU_00323E40_STATUS_CALLBACK
+    assert s6.callback.kind == PPU_00323E40_CB_25B9C8
+    assert s6.callback.arg0 == P3E40_SELF_EA
+    assert s6.callback.arg2 == P3E40_ARG2_EA
+
+    // Done.
+    let s7 = native_ppu_00323E40_step(mut vm, s6.state)
+    assert s7.status == PPU_00323E40_STATUS_DONE
+    assert s7.callback.kind == PPU_00323E40_CB_NONE
+
+    // The budget wrapper reproduces the same 6 callbacks.
+    let kinds2: [u32; 16] = [0u32; 16]
+    let a0: [u32; 16] = [0u32; 16]
+    let a1: [i32; 16] = [0i32; 16]
+    let a2: [u32; 16] = [0u32; 16]
+    let ff0: [u32; 16] = [0u32; 16]
+    let ff2: [u32; 16] = [0u32; 16]
+    let ff4: [u32; 16] = [0u32; 16]
+    let (rc, n) = p3e40_zero_alloc_drive(
+        mut vm,
+        mut kinds2,
+        mut a0,
+        mut a1,
+        mut a2,
+        mut ff0,
+        mut ff2,
+        mut ff4,
+    )
+    assert rc == PPU_00323E40_STATUS_DONE
+    assert n == 6u32
+    assert kinds2[0] == PPU_00323E40_CB_261360
+    assert kinds2[1] == PPU_00323E40_CB_261748
+    assert kinds2[2] == PPU_00323E40_CB_41AF30
+    assert kinds2[3] == PPU_00323E40_CB_31BBC8
+    assert kinds2[4] == PPU_00323E40_CB_41AC80
+    assert kinds2[5] == PPU_00323E40_CB_25B9C8
+    assert a1[0] == 0xFFFFFFFEu32.to_i32()
+    assert a1[3] == 0x122i32
+    assert ff2[4] == std.f32.to_bits(3.5f32)
+    assert ff4[4] == std.f32.to_bits(-7.25f32)
+}
+
+test "ppu_00323E40 branches skip transform and tag callbacks exactly" {
+    // Case A: flags < 0 skips transform + func_0041AF30; tag < 0 skips
+    // func_0031BBC8/func_0041AC80; only 261360, 261748, 25B9C8 remain.
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x338u32), 0x80000001u32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0xFFFFFFFFu32)
+    let kind: [u32; 16] = [0u32; 16]
+    let a0: [u32; 16] = [0u32; 16]
+    let a1: [i32; 16] = [0i32; 16]
+    let a2: [u32; 16] = [0u32; 16]
+    let ff0: [u32; 16] = [0u32; 16]
+    let ff2: [u32; 16] = [0u32; 16]
+    let ff4: [u32; 16] = [0u32; 16]
+    let (rc, n) = p3e40_zero_alloc_drive(
+        mut vm,
+        mut kind,
+        mut a0,
+        mut a1,
+        mut a2,
+        mut ff0,
+        mut ff2,
+        mut ff4,
+    )
+    assert rc == PPU_00323E40_STATUS_DONE
+    assert n == 3u32
+    assert kind[0] == PPU_00323E40_CB_261360
+    assert kind[1] == PPU_00323E40_CB_261748
+    assert kind[2] == PPU_00323E40_CB_25B9C8
+    // Frame scratch untouched by the skipped transform.
+    assert p3_get32(vm, P3E40_FRAME_EA.wrapping_add(0x70u32)) == 0u32
+    assert p3_get32(vm, P3E40_FRAME_EA.wrapping_add(0x80u32)) == 0u32
+
+    // Case B: flags >= 0 runs transform, tag < 0 skips 31BBC8/41AC80.
+    let backing2 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm2 = backing2.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm2)
+    p3e40_set_identity_matrices(mut vm2)
+    p3_put32(mut vm2, P3E40_SELF_EA.wrapping_add(0x338u32), 0u32)
+    p3_put32(mut vm2, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0x80000000u32)
+    let kind2: [u32; 16] = [0u32; 16]
+    let b0: [u32; 16] = [0u32; 16]
+    let b1: [i32; 16] = [0i32; 16]
+    let b2: [u32; 16] = [0u32; 16]
+    let g0: [u32; 16] = [0u32; 16]
+    let g2: [u32; 16] = [0u32; 16]
+    let g4: [u32; 16] = [0u32; 16]
+    let (rc2, n2) = p3e40_zero_alloc_drive(
+        mut vm2,
+        mut kind2,
+        mut b0,
+        mut b1,
+        mut b2,
+        mut g0,
+        mut g2,
+        mut g4,
+    )
+    assert rc2 == PPU_00323E40_STATUS_DONE
+    assert n2 == 4u32
+    assert kind2[0] == PPU_00323E40_CB_261360
+    assert kind2[1] == PPU_00323E40_CB_261748
+    assert kind2[2] == PPU_00323E40_CB_41AF30
+    assert kind2[3] == PPU_00323E40_CB_25B9C8
+    // Transform still wrote frame scratch.
+    assert p3_get32(vm2, P3E40_FRAME_EA.wrapping_add(0x70u32))
+        == std.f32.to_bits(2.0f32)
+
+    // Case C: tag >= 0 but r3val == 0 skips both tag callbacks and does not
+    // read obj+8 (can be invalid).
+    let backing3 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm3 = backing3.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm3)
+    p3_put32(mut vm3, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm3, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm3, P3E40_INNER_EA.wrapping_add(4u32), 0u32)
+    p3_put32(mut vm3, P3E40_OBJ_EA.wrapping_add(8u32), 0x1FFF8u32)
+    let kind3: [u32; 16] = [0u32; 16]
+    let c0: [u32; 16] = [0u32; 16]
+    let c1: [i32; 16] = [0i32; 16]
+    let c2: [u32; 16] = [0u32; 16]
+    let h0: [u32; 16] = [0u32; 16]
+    let h2: [u32; 16] = [0u32; 16]
+    let h4: [u32; 16] = [0u32; 16]
+    let (rc3, n3) = p3e40_zero_alloc_drive(
+        mut vm3,
+        mut kind3,
+        mut c0,
+        mut c1,
+        mut c2,
+        mut h0,
+        mut h2,
+        mut h4,
+    )
+    assert rc3 == PPU_00323E40_STATUS_DONE
+    assert n3 == 3u32
+    assert kind3[2] == PPU_00323E40_CB_25B9C8
+
+    // Case D: transform error propagates out of step.
+    let backing4 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm4 = backing4.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm4)
+    p3_put32(mut vm4, P3E40_SELF_EA.wrapping_add(0x338u32), 0u32)
+    p3_put32(mut vm4, P3E40_ARG2_EA, 0x1FFFFu32)
+    let kind4: [u32; 16] = [0u32; 16]
+    let d0: [u32; 16] = [0u32; 16]
+    let d1: [i32; 16] = [0i32; 16]
+    let d2: [u32; 16] = [0u32; 16]
+    let k0: [u32; 16] = [0u32; 16]
+    let k2: [u32; 16] = [0u32; 16]
+    let k4: [u32; 16] = [0u32; 16]
+    let (rc4, n4) = p3e40_zero_alloc_drive(
+        mut vm4,
+        mut kind4,
+        mut d0,
+        mut d1,
+        mut d2,
+        mut k0,
+        mut k2,
+        mut k4,
+    )
+    assert rc4 == PPU_00323E40_ERR_BOUNDS
+    assert n4 == 2u32
+    assert kind4[0] == PPU_00323E40_CB_261360
+    assert kind4[1] == PPU_00323E40_CB_261748
+}
+
+test "ppu_00323E40 u16 mask and signed field extension edge cases" {
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x330u32), 0x80000001u32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x334u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+
+    // Check 261360/261748 signed args and four u16 mask cases.
+    let u16_cases: [u16; 4] = [0x0000u16, 0x07FFu16, 0xF800u16, 0x8001u16]
+    let expected: [i32; 4] = [-1i32, 0x7FEi32, -1i32, 0i32]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let backing_i = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+        let vmi = backing_i.slice_mut(0u64, P3E40_VM_SIZE)
+        p3e40_setup(mut vmi)
+        p3_put32(mut vmi, P3E40_SELF_EA.wrapping_add(0x330u32), 0x80000001u32)
+        p3_put32(mut vmi, P3E40_SELF_EA.wrapping_add(0x334u32), 0xFFFFFFFFu32)
+        p3_put32(mut vmi, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+        p3_put32(mut vmi, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+        p3_put16(mut vmi, P3E40_R9_EA, u16_cases[ci])
+
+        let (st0, rc0) = native_ppu_00323E40_init(
+            vmi,
+            P3E40_SELF_EA,
+            P3E40_ARG2_EA,
+            P3E40_FRAME_EA,
+            P3E40_TOC_EA,
+        )
+        assert rc0 == PPU_00323E40_OK
+        let s1 = native_ppu_00323E40_step(mut vmi, st0)
+        assert s1.callback.kind == PPU_00323E40_CB_261360
+        assert s1.callback.arg1 == (-2147483647i32)
+        let s2 = native_ppu_00323E40_step(mut vmi, s1.state)
+        assert s2.callback.kind == PPU_00323E40_CB_261748
+        assert s2.callback.arg1 == (-1i32)
+        // flags < 0 -> tag check; tag 0, r3val nonzero -> 31BBC8.
+        let s3 = native_ppu_00323E40_step(mut vmi, s2.state)
+        assert s3.callback.kind == PPU_00323E40_CB_31BBC8
+        assert s3.callback.arg1 == expected[ci]
+        ci += 1u64
+    }
+}
+
+test "ppu_00323E40 bounds checks never trap across all callback stages" {
+    // init invalid TOC.
+    let small: [u8; 64] = [0u8; 64]
+    let (_, rc_toc) = native_ppu_00323E40_init(
+        small, 0x10u32, 0x20u32, 0x30u32, 0x100u32,
+    )
+    assert rc_toc == PPU_00323E40_ERR_BOUNDS
+
+    // self+0x330 OOB.
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    let (st_bad_self, rc_s) = native_ppu_00323E40_init(
+        vm,
+        0x1FFF0u32,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc_s == PPU_00323E40_OK
+    assert native_ppu_00323E40_step(mut vm, st_bad_self).status
+        == PPU_00323E40_ERR_BOUNDS
+
+    // self+0x334 OOB after first callback (self+0x330 valid, +0x334 OOB).
+    let backing2 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm2 = backing2.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm2)
+    let self_334: u32 = 0x1FCCCu32 // +0x330 = 0x1FFFC, +0x334 = 0x20000
+    p3_put32(mut vm2, self_334.wrapping_add(0x330u32), 0x12345678u32)
+    let (st2, rc2) = native_ppu_00323E40_init(
+        vm2,
+        self_334,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc2 == PPU_00323E40_OK
+    let s2a = native_ppu_00323E40_step(mut vm2, st2)
+    assert s2a.status == PPU_00323E40_STATUS_CALLBACK
+    assert s2a.callback.kind == PPU_00323E40_CB_261360
+    let s2b = native_ppu_00323E40_step(mut vm2, s2a.state)
+    assert s2b.status == PPU_00323E40_ERR_BOUNDS
+
+    // self+0x33C OOB after flags<0 skip (self+0x338 valid, +0x33C OOB).
+    let backing3 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm3 = backing3.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm3)
+    let self_33c: u32 = 0x1FCC4u32 // +0x338 = 0x1FFFC, +0x33C = 0x20000
+    p3_put32(mut vm3, self_33c.wrapping_add(0x330u32), 0u32)
+    p3_put32(mut vm3, self_33c.wrapping_add(0x334u32), 0u32)
+    p3_put32(mut vm3, self_33c.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    let (st3, rc3) = native_ppu_00323E40_init(
+        vm3,
+        self_33c,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc3 == PPU_00323E40_OK
+    let s3a = native_ppu_00323E40_step(mut vm3, st3)
+    assert s3a.callback.kind == PPU_00323E40_CB_261360
+    let s3b = native_ppu_00323E40_step(mut vm3, s3a.state)
+    assert s3b.callback.kind == PPU_00323E40_CB_261748
+    let s3c = native_ppu_00323E40_step(mut vm3, s3b.state)
+    assert s3c.status == PPU_00323E40_ERR_BOUNDS
+
+    // arg2 OOB in tag check.
+    let backing4 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm4 = backing4.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm4)
+    p3_put32(mut vm4, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm4, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm4, P3E40_ARG2_EA, 0x1FFFFu32)
+    let (st4, rc4) = native_ppu_00323E40_init(
+        vm4,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc4 == PPU_00323E40_OK
+    let s4a = native_ppu_00323E40_step(mut vm4, st4)
+    let s4b = native_ppu_00323E40_step(mut vm4, s4a.state)
+    let s4c = native_ppu_00323E40_step(mut vm4, s4b.state)
+    assert s4c.status == PPU_00323E40_ERR_BOUNDS
+
+    // obj+4 OOB.
+    let backing5 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm5 = backing5.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm5)
+    p3_put32(mut vm5, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm5, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm5, P3E40_ARG2_EA, 0x1FFFCu32)
+    p3_put32(mut vm5, 0x1FFFCu32, 0x1FFFCu32)
+    let (st5, rc5) = native_ppu_00323E40_init(
+        vm5,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc5 == PPU_00323E40_OK
+    let s5a = native_ppu_00323E40_step(mut vm5, st5)
+    let s5b = native_ppu_00323E40_step(mut vm5, s5a.state)
+    let s5c = native_ppu_00323E40_step(mut vm5, s5b.state)
+    assert s5c.status == PPU_00323E40_ERR_BOUNDS
+
+    // inner+4 OOB.
+    let backing6 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm6 = backing6.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm6)
+    p3_put32(mut vm6, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm6, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm6, P3E40_OBJ_EA.wrapping_add(4u32), 0x1FFFCu32)
+    let (st6, rc6) = native_ppu_00323E40_init(
+        vm6,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc6 == PPU_00323E40_OK
+    let s6a = native_ppu_00323E40_step(mut vm6, st6)
+    let s6b = native_ppu_00323E40_step(mut vm6, s6a.state)
+    let s6c = native_ppu_00323E40_step(mut vm6, s6b.state)
+    assert s6c.status == PPU_00323E40_ERR_BOUNDS
+
+    // obj+8 OOB (r3val nonzero path): obj+4 valid, obj+8 out of bounds.
+    let backing7 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm7 = backing7.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm7)
+    p3_put32(mut vm7, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm7, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm7, P3E40_ARG2_EA, 0x1FFF8u32)
+    p3_put32(mut vm7, 0x1FFF8u32, 0x1FFFCu32)
+    p3_put32(mut vm7, 0x1FFFCu32, P3E40_INNER_EA)
+    let (st7, rc7) = native_ppu_00323E40_init(
+        vm7,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc7 == PPU_00323E40_OK
+    let s7a = native_ppu_00323E40_step(mut vm7, st7)
+    let s7b = native_ppu_00323E40_step(mut vm7, s7a.state)
+    let s7c = native_ppu_00323E40_step(mut vm7, s7b.state)
+    assert s7c.status == PPU_00323E40_ERR_BOUNDS
+
+    // r9 u16 OOB.
+    let backing8 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm8 = backing8.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm8)
+    p3_put32(mut vm8, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm8, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm8, P3E40_OBJ_EA.wrapping_add(8u32), 0x1FFFFu32)
+    let (st8, rc8) = native_ppu_00323E40_init(
+        vm8,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc8 == PPU_00323E40_OK
+    let s8a = native_ppu_00323E40_step(mut vm8, st8)
+    let s8b = native_ppu_00323E40_step(mut vm8, s8a.state)
+    let s8c = native_ppu_00323E40_step(mut vm8, s8b.state)
+    assert s8c.status == PPU_00323E40_ERR_BOUNDS
+
+    // Globals f2 OOB after 31BBC8 callback.
+    let backing9 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm9 = backing9.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm9)
+    p3_put32(mut vm9, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm9, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm9, P3E40_TOC_EA.wrapping_sub(0x7B4Cu32), 0x100u32)
+    let (st9, rc9) = native_ppu_00323E40_init(
+        vm9,
+        P3E40_SELF_EA,
+        P3E40_ARG2_EA,
+        P3E40_FRAME_EA,
+        P3E40_TOC_EA,
+    )
+    assert rc9 == PPU_00323E40_OK
+    let s9a = native_ppu_00323E40_step(mut vm9, st9)
+    let s9b = native_ppu_00323E40_step(mut vm9, s9a.state)
+    let s9c = native_ppu_00323E40_step(mut vm9, s9b.state)
+    assert s9c.callback.kind == PPU_00323E40_CB_31BBC8
+    let s9d = native_ppu_00323E40_step(mut vm9, s9c.state)
+    assert s9d.status == PPU_00323E40_ERR_BOUNDS
+
+    // Budget wrapper on an error path also stays zero-alloc.
+    let backing10 = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm10 = backing10.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm10)
+    p3_put32(mut vm10, P3E40_SELF_EA.wrapping_add(0x338u32), 0xFFFFFFFFu32)
+    p3_put32(mut vm10, P3E40_SELF_EA.wrapping_add(0x33Cu32), 0u32)
+    p3_put32(mut vm10, P3E40_ARG2_EA, 0x1FFFFu32)
+    let (rc10, n10) = p3e40_zero_alloc_step_only(mut vm10)
+    assert rc10 == PPU_00323E40_ERR_BOUNDS
+    assert n10 == 2u32
+}
+
+test "ppu_00323E40 zero-alloc transform and step budget wrappers" {
+    let backing = std.bytes.Bytes.zeroed(P3E40_VM_SIZE)
+    let vm = backing.slice_mut(0u64, P3E40_VM_SIZE)
+    p3e40_setup(mut vm)
+    p3e40_put_nonidentity_matrices(mut vm)
+    let res = p3e40_zero_alloc_transform(mut vm)
+    assert res.status == PPU_00323E40_OK
+    let (rc, n) = p3e40_zero_alloc_step_only(mut vm)
+    assert rc == PPU_00323E40_STATUS_DONE
+    assert n == 6u32
+}

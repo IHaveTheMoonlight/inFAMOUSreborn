@@ -1,0 +1,368 @@
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Unit, edge-case and zero-allocation budget tests for spurs_sync_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn sp_syn_t_pack_queue(pop_flag: u32, next: u32, push_flag: u32, count: u32) -> u64 {
+    let head = ((pop_flag & 0xFFu32) << 24u32) | (next & 0x00FFFFFFu32)
+    let tail = ((push_flag & 0xFFu32) << 24u32) | (count & 0x00FFFFFFu32)
+    (head.to_u64() << 32u64) | tail.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_syn_t_zero_alloc_mutex_try_lock(cur_word: u32, mut out_next: [u32]) -> i32 {
+    native_sync_mutex_try_lock_word(cur_word, mut out_next)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_syn_t_zero_alloc_barrier_step(cur_word: u32, mut out_next: [u32]) -> i32 {
+    native_sync_barrier_step_word(cur_word, mut out_next)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_syn_t_zero_alloc_queue_push(
+    cur_u64: u64,
+    depth: u32,
+    mut out_next: [u64],
+    mut out_slot: [u32],
+) -> i32 {
+    native_sync_queue_push_step(cur_u64, depth, mut out_next, mut out_slot)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_syn_t_zero_alloc_queue_pop(
+    cur_u64: u64,
+    depth: u32,
+    mut out_next: [u64],
+    mut out_slot: [u32],
+) -> i32 {
+    native_sync_queue_pop_step(cur_u64, depth, mut out_next, mut out_slot)
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 1: CellSyncMutex try-lock word transition
+// ----------------------------------------------------------------------------
+
+test "spurs_sync_fast mutex try lock ticket wrap and oob" {
+    let out: [u32; 1] = [0xDEADBEEFu32; 1]
+
+    // Free lock (acq_order 0 == next_order 0) acquires and advances next_order.
+    assert native_sync_mutex_try_lock_word(0u32, mut out) == 1i32
+    assert out[0] == 0x00000001u32
+
+    // Contended: acq_order != next_order; output is left untouched.
+    out[0] = 0xDEADBEEFu32
+    assert native_sync_mutex_try_lock_word(0x00000001u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+
+    // Acquired with non-zero equal tickets.
+    assert native_sync_mutex_try_lock_word(0x00020002u32, mut out) == 1i32
+    assert out[0] == 0x00020003u32
+
+    // 16-bit next_order wrap-around: 0xFFFF -> 0 with acq_order preserved.
+    assert native_sync_mutex_try_lock_word(0xFFFFFFFFu32, mut out) == 1i32
+    assert out[0] == 0xFFFF0000u32
+
+    // After the wrap the lock is held: acq_order FFFF != next_order 0000.
+    out[0] = 0x5A5A5A5Au32
+    assert native_sync_mutex_try_lock_word(0xFFFF0000u32, mut out) == 0i32
+    assert out[0] == 0x5A5A5A5Au32
+
+    // acq_order wrap FFFF -> 0 makes the word free again.
+    assert native_sync_mutex_try_lock_word(0x00000000u32, mut out) == 1i32
+    assert out[0] == 0x00000001u32
+
+    // OOB output slice.
+    let none: [u32; 0] = []
+    assert native_sync_mutex_try_lock_word(0u32, mut none) == -1i32
+    assert native_sync_mutex_try_lock_word(0x00000001u32, mut none) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 2: CellSyncBarrier step word transition
+// ----------------------------------------------------------------------------
+
+test "spurs_sync_fast barrier arrival release wrap and oob" {
+    let out: [u32; 1] = [0xDEADBEEFu32; 1]
+
+    // Zero total is invalid; output is left untouched.
+    assert native_sync_barrier_step_word(0x00000000u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+    assert native_sync_barrier_step_word(0x00050000u32, mut out) == 0i32
+    assert out[0] == 0xDEADBEEFu32
+
+    // total=3: arrive 0 -> 1 -> 2 -> release/reset to count 0.
+    assert native_sync_barrier_step_word(0x00000003u32, mut out) == 1i32
+    assert out[0] == 0x00010003u32
+    assert native_sync_barrier_step_word(0x00010003u32, mut out) == 1i32
+    assert out[0] == 0x00020003u32
+    assert native_sync_barrier_step_word(0x00020003u32, mut out) == 2i32
+    assert out[0] == 0x00000003u32
+
+    // The reset word starts the next phase cleanly.
+    assert native_sync_barrier_step_word(0x00000003u32, mut out) == 1i32
+    assert out[0] == 0x00010003u32
+
+    // total=1 releases on the first arrival.
+    assert native_sync_barrier_step_word(0x00000001u32, mut out) == 2i32
+    assert out[0] == 0x00000001u32
+
+    // Large total: count 0xFFFE reaches 0xFFFF and releases.
+    assert native_sync_barrier_step_word(0xFFFEFFFFu32, mut out) == 2i32
+    assert out[0] == 0x0000FFFFu32
+    assert native_sync_barrier_step_word(0x0000FFFFu32, mut out) == 1i32
+    assert out[0] == 0x0001FFFFu32
+
+    // OOB output slice.
+    let none: [u32; 0] = []
+    assert native_sync_barrier_step_word(0x00000003u32, mut none) == -1i32
+    assert native_sync_barrier_step_word(0x00000000u32, mut none) == -1i32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 3: CellSyncQueue push step transition
+// ----------------------------------------------------------------------------
+
+test "spurs_sync_fast queue push full wrap and oob" {
+    let next: [u64; 1] = [0u64; 1]
+    let slot: [u32; 1] = [0u32; 1]
+
+    // depth=3: push slots 0,1,2 then wrap next back to 0.
+    let cur0: u64 = sp_syn_t_pack_queue(0u32, 0u32, 0u32, 0u32)
+    assert native_sync_queue_push_step(cur0, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 0u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 1u32, 0u32, 1u32)
+
+    let cur1: u64 = next[0]
+    assert native_sync_queue_push_step(cur1, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 1u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 2u32, 0u32, 2u32)
+
+    let cur2: u64 = next[0]
+    assert native_sync_queue_push_step(cur2, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 2u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 0u32, 0u32, 3u32)
+
+    // Full queue returns 0 and leaves both outputs untouched.
+    let full: u64 = next[0]
+    next[0] = 0x1111111111111111u64
+    slot[0] = 0x22222222u32
+    assert native_sync_queue_push_step(full, 3u32, mut next, mut slot) == 0i32
+    assert next[0] == 0x1111111111111111u64
+    assert slot[0] == 0x22222222u32
+
+    // Push from slot 2 wraps to slot 0 on a non-full queue.
+    let wrap_head: u64 = sp_syn_t_pack_queue(0u32, 2u32, 0u32, 0u32)
+    assert native_sync_queue_push_step(wrap_head, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 2u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 0u32, 0u32, 1u32)
+
+    // Max depth boundary: slot 1023 wraps to 0.
+    let max_next: [u64; 1] = [0u64; 1]
+    let max_slot: [u32; 1] = [0u32; 1]
+    let near_max: u64 = sp_syn_t_pack_queue(0u32, 1023u32, 0u32, 0u32)
+    assert native_sync_queue_push_step(near_max, CELL_SYNC_QUEUE_MAX_DEPTH, mut max_next, mut max_slot) == 1i32
+    assert max_slot[0] == 1023u32
+    assert max_next[0] == sp_syn_t_pack_queue(0u32, 0u32, 0u32, 1u32)
+
+    // Invalid depth and malformed headers.
+    let bad_next: [u64; 1] = [0xAAAA0000BBBB1111u64; 1]
+    let bad_slot: [u32; 1] = [0xCCCC2222u32; 1]
+    assert native_sync_queue_push_step(cur0, 0u32, mut bad_next, mut bad_slot) == -1i32
+    assert native_sync_queue_push_step(cur0, CELL_SYNC_QUEUE_MAX_DEPTH + 1u32, mut bad_next, mut bad_slot) == -1i32
+    let bad_index: u64 = sp_syn_t_pack_queue(0u32, 3u32, 0u32, 0u32)
+    assert native_sync_queue_push_step(bad_index, 3u32, mut bad_next, mut bad_slot) == -1i32
+    let bad_count: u64 = sp_syn_t_pack_queue(0u32, 0u32, 0u32, 4u32)
+    assert native_sync_queue_push_step(bad_count, 3u32, mut bad_next, mut bad_slot) == -1i32
+    assert bad_next[0] == 0xAAAA0000BBBB1111u64
+    assert bad_slot[0] == 0xCCCC2222u32
+
+    // OOB output slices.
+    let none64: [u64; 0] = []
+    let none32: [u32; 0] = []
+    let keep_next: [u64; 1] = [0x3333333344444444u64; 1]
+    let keep_slot: [u32; 1] = [0x55555555u32; 1]
+    assert native_sync_queue_push_step(cur0, 3u32, mut none64, mut keep_slot) == -1i32
+    assert native_sync_queue_push_step(cur0, 3u32, mut keep_next, mut none32) == -1i32
+    assert native_sync_queue_push_step(cur0, 3u32, mut none64, mut none32) == -1i32
+    assert keep_next[0] == 0x3333333344444444u64
+    assert keep_slot[0] == 0x55555555u32
+}
+
+// ----------------------------------------------------------------------------
+// Kernel 4: CellSyncQueue pop step transition
+// ----------------------------------------------------------------------------
+
+test "spurs_sync_fast queue pop empty wrap and oob" {
+    let next: [u64; 1] = [0u64; 1]
+    let slot: [u32; 1] = [0u32; 1]
+
+    // Empty queue returns 0 and leaves both outputs untouched.
+    let empty: u64 = 0u64
+    next[0] = 0x123456789ABCDEF0u64
+    slot[0] = 0x0BADF00Du32
+    assert native_sync_queue_pop_step(empty, 3u32, mut next, mut slot) == 0i32
+    assert next[0] == 0x123456789ABCDEF0u64
+    assert slot[0] == 0x0BADF00Du32
+
+    // Full depth=3 queue with next wrapped to 0: pop slots 0,1,2 then empty.
+    let full: u64 = sp_syn_t_pack_queue(0u32, 0u32, 0u32, 3u32)
+    assert native_sync_queue_pop_step(full, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 0u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 0u32, 0u32, 2u32)
+
+    let cur1: u64 = next[0]
+    assert native_sync_queue_pop_step(cur1, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 1u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 0u32, 0u32, 1u32)
+
+    let cur2: u64 = next[0]
+    assert native_sync_queue_pop_step(cur2, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 2u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 0u32, 0u32, 0u32)
+
+    let drained: u64 = next[0]
+    assert native_sync_queue_pop_step(drained, 3u32, mut next, mut slot) == 0i32
+
+    // Interleaved wrap: push 2, pop, push 2, then pop all in FIFO order.
+    let q_next: [u64; 1] = [0u64; 1]
+    let q_slot: [u32; 1] = [0u32; 1]
+    let start: u64 = sp_syn_t_pack_queue(0u32, 0u32, 0u32, 0u32)
+    assert native_sync_queue_push_step(start, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 0u32
+    let c1: u64 = q_next[0]
+    assert native_sync_queue_push_step(c1, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 1u32
+    let c2: u64 = q_next[0]
+    assert native_sync_queue_pop_step(c2, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 0u32
+    assert q_next[0] == sp_syn_t_pack_queue(0u32, 2u32, 0u32, 1u32)
+    let c3: u64 = q_next[0]
+    assert native_sync_queue_push_step(c3, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 2u32
+    let c4: u64 = q_next[0]
+    assert native_sync_queue_push_step(c4, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 0u32
+    assert q_next[0] == sp_syn_t_pack_queue(0u32, 1u32, 0u32, 3u32)
+    let c5: u64 = q_next[0]
+    assert native_sync_queue_pop_step(c5, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 1u32
+    let c6: u64 = q_next[0]
+    assert native_sync_queue_pop_step(c6, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 2u32
+    let c7: u64 = q_next[0]
+    assert native_sync_queue_pop_step(c7, 3u32, mut q_next, mut q_slot) == 1i32
+    assert q_slot[0] == 0u32
+    assert q_next[0] == sp_syn_t_pack_queue(0u32, 1u32, 0u32, 0u32)
+
+    // Pop slot across next wrap: next=1, count=2, depth=3 -> slot 2.
+    let wrap_pop: u64 = sp_syn_t_pack_queue(0u32, 1u32, 0u32, 2u32)
+    assert native_sync_queue_pop_step(wrap_pop, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 2u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 1u32, 0u32, 1u32)
+
+    // Max depth boundary: next=0, count=1024 -> slot 0.
+    let max_next: [u64; 1] = [0u64; 1]
+    let max_slot: [u32; 1] = [0u32; 1]
+    let max_full: u64 = sp_syn_t_pack_queue(0u32, 0u32, 0u32, 1024u32)
+    assert native_sync_queue_pop_step(max_full, CELL_SYNC_QUEUE_MAX_DEPTH, mut max_next, mut max_slot) == 1i32
+    assert max_slot[0] == 0u32
+    assert max_next[0] == sp_syn_t_pack_queue(0u32, 0u32, 0u32, 1023u32)
+
+    // Invalid depth, malformed headers and OOB output slices.
+    let bad_next: [u64; 1] = [0xAAAA0000BBBB1111u64; 1]
+    let bad_slot: [u32; 1] = [0xCCCC2222u32; 1]
+    assert native_sync_queue_pop_step(full, 0u32, mut bad_next, mut bad_slot) == -1i32
+    assert native_sync_queue_pop_step(full, CELL_SYNC_QUEUE_MAX_DEPTH + 1u32, mut bad_next, mut bad_slot) == -1i32
+    let bad_index: u64 = sp_syn_t_pack_queue(0u32, 3u32, 0u32, 1u32)
+    assert native_sync_queue_pop_step(bad_index, 3u32, mut bad_next, mut bad_slot) == -1i32
+    let bad_count: u64 = sp_syn_t_pack_queue(0u32, 0u32, 0u32, 4u32)
+    assert native_sync_queue_pop_step(bad_count, 3u32, mut bad_next, mut bad_slot) == -1i32
+    assert bad_next[0] == 0xAAAA0000BBBB1111u64
+    assert bad_slot[0] == 0xCCCC2222u32
+
+    let none64: [u64; 0] = []
+    let none32: [u32; 0] = []
+    let keep_next: [u64; 1] = [0x3333333344444444u64; 1]
+    let keep_slot: [u32; 1] = [0x55555555u32; 1]
+    assert native_sync_queue_pop_step(full, 3u32, mut none64, mut keep_slot) == -1i32
+    assert native_sync_queue_pop_step(full, 3u32, mut keep_next, mut none32) == -1i32
+    assert native_sync_queue_pop_step(full, 3u32, mut none64, mut none32) == -1i32
+    assert keep_next[0] == 0x3333333344444444u64
+    assert keep_slot[0] == 0x55555555u32
+}
+
+// ----------------------------------------------------------------------------
+// In-progress flag guards shared by push and pop
+// ----------------------------------------------------------------------------
+
+test "spurs_sync_fast queue in-progress flags and busy guards" {
+    let next: [u64; 1] = [0u64; 1]
+    let slot: [u32; 1] = [0u32; 1]
+
+    // Push in progress: push reports full/busy; pop can still claim when
+    // count > _push and preserves the _push flag in the next header.
+    let push_busy: u64 = sp_syn_t_pack_queue(0u32, 2u32, 1u32, 2u32)
+    next[0] = 0x1111111111111111u64
+    slot[0] = 0x22222222u32
+    assert native_sync_queue_push_step(push_busy, 3u32, mut next, mut slot) == 0i32
+    assert next[0] == 0x1111111111111111u64
+    assert slot[0] == 0x22222222u32
+    assert native_sync_queue_pop_step(push_busy, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 0u32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 2u32, 1u32, 1u32)
+    let one_pending: u64 = next[0]
+    assert native_sync_queue_pop_step(one_pending, 3u32, mut next, mut slot) == 0i32
+    assert next[0] == sp_syn_t_pack_queue(0u32, 2u32, 1u32, 1u32)
+
+    // Pop in progress: pop reports empty/busy; push preserves the _pop flag
+    // in the next header when count + _pop < depth.
+    let pop_busy: u64 = sp_syn_t_pack_queue(1u32, 1u32, 0u32, 1u32)
+    assert native_sync_queue_pop_step(pop_busy, 3u32, mut next, mut slot) == 0i32
+    assert native_sync_queue_push_step(pop_busy, 3u32, mut next, mut slot) == 1i32
+    assert slot[0] == 1u32
+    assert next[0] == sp_syn_t_pack_queue(1u32, 2u32, 0u32, 2u32)
+
+    // A pop in progress counts against push capacity (count + _pop >= depth).
+    let pop_nearly_full: u64 = sp_syn_t_pack_queue(1u32, 2u32, 0u32, 2u32)
+    assert native_sync_queue_push_step(pop_nearly_full, 3u32, mut next, mut slot) == 0i32
+    assert next[0] == sp_syn_t_pack_queue(1u32, 2u32, 0u32, 2u32)
+
+    // Both flags set are rejected by both transitions.
+    let both_busy: u64 = sp_syn_t_pack_queue(1u32, 1u32, 1u32, 2u32)
+    assert native_sync_queue_push_step(both_busy, 3u32, mut next, mut slot) == 0i32
+    assert native_sync_queue_pop_step(both_busy, 3u32, mut next, mut slot) == 0i32
+}
+
+// ----------------------------------------------------------------------------
+// Zero heap allocation budget test
+// ----------------------------------------------------------------------------
+
+test "spurs_sync_fast kernels run under budget max_heap_allocs 0" {
+    let out32: [u32; 1] = [0u32; 1]
+
+    // Mutex free word 0 -> ticket 0 acquired.
+    assert sp_syn_t_zero_alloc_mutex_try_lock(0u32, mut out32) == 1i32
+    assert out32[0] == 0x00000001u32
+    assert sp_syn_t_zero_alloc_mutex_try_lock(0x00000001u32, mut out32) == 0i32
+
+    // Barrier total=2: first arrival waits, second releases/resets.
+    assert sp_syn_t_zero_alloc_barrier_step(0x00000002u32, mut out32) == 1i32
+    assert out32[0] == 0x00010002u32
+    assert sp_syn_t_zero_alloc_barrier_step(0x00010002u32, mut out32) == 2i32
+    assert out32[0] == 0x00000002u32
+
+    // Queue push then pop on a depth=4 ring.
+    let out64: [u64; 1] = [0u64; 1]
+    let slot: [u32; 1] = [0u32; 1]
+    assert sp_syn_t_zero_alloc_queue_push(0u64, 4u32, mut out64, mut slot) == 1i32
+    assert slot[0] == 0u32
+    assert out64[0] == sp_syn_t_pack_queue(0u32, 1u32, 0u32, 1u32)
+    let pushed: u64 = out64[0]
+    assert sp_syn_t_zero_alloc_queue_pop(pushed, 4u32, mut out64, mut slot) == 1i32
+    assert slot[0] == 0u32
+    assert out64[0] == sp_syn_t_pack_queue(0u32, 1u32, 0u32, 0u32)
+}

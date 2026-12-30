@@ -1,0 +1,192 @@
+// Kernel: portable zero-allocation PS3 cellSync state-transition kernels.
+// Reference: blood/ps3_hle_spurs/cell_sync.blood (SyncMutex / SyncBarrier /
+//            SyncQueue packed header layouts).
+// Test: blood/ps3_hle_spurs/spurs_sync_fast_tests.blood
+namespace ps3_hle_spurs
+
+// ============================================================================
+// Portable PS3 cellSync lock-free state-transition kernels (Blood 0.0.28)
+//
+// Hardware-agnostic, zero-allocation kernels over plain packed scalar words.
+// No architecture-specific, SIMD or host-endianness assumptions are used.
+//
+// Packed formats (matching the big-endian guest layouts in cell_sync.blood):
+//
+//   CellSyncMutex u32:
+//     bits 31..16  acq_order   (tickets released / served)
+//     bits 15..0   next_order  (next ticket to issue)
+//     Free iff acq_order == next_order.
+//
+//   CellSyncBarrier u32:
+//     bits 31..16  count       (threads arrived in current phase)
+//     bits 15..0   total       (required arrivals, 0 is invalid)
+//
+//   CellSyncQueue u64 (guest +0x00 u32 then +0x04 u32, big-endian):
+//     bits 63..56  _pop flag   (pop in progress, 8 bits)
+//     bits 55..32  next        (slot next push writes, 24 bits)
+//     bits 31..24  _push flag  (push in progress, 8 bits)
+//     bits 23..0   count       (queued elements, 24 bits)
+//
+// Return values:
+//   mutex try-lock :  1 acquired, 0 busy, -1 invalid/OOB
+//   barrier step   :  2 released/reset, 1 waiting, 0 invalid/zero total, -1 OOB
+//   queue push/pop :  1 slot claimed, 0 full/empty, -1 invalid/OOB
+// ============================================================================
+
+priv const SP_SYNC_FAST_LO16_MASK: u32 = 0xFFFFu32
+priv const SP_SYNC_FAST_INDEX_MASK: u32 = 0x00FFFFFFu32
+priv const SP_SYNC_FAST_FLAG_SHIFT: u32 = 24u32
+
+// ----------------------------------------------------------------------------
+// 1. CellSyncMutex try-lock transition
+//
+// A free ticket lock has acq_order == next_order. Acquiring it advances only
+// next_order (wrapping 0xFFFF -> 0); acq_order is advanced by unlock.
+// Returns 1 and writes out_next[0] on success, 0 when contended (out_next
+// untouched), or -1 when out_next has no slot.
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sync_mutex_try_lock_word(cur_word: u32, mut out_next: [u32]) -> i32 {
+    if out_next.len() < 1u64 {
+        return -1i32
+    }
+    let acq_order = (cur_word >> 16u32).to_u16()
+    let next_order = (cur_word & SP_SYNC_FAST_LO16_MASK).to_u16()
+    if acq_order != next_order {
+        return 0i32
+    }
+    let next_ticket = next_order + 1u16
+    out_next[0] = (acq_order.to_u32() << 16u32) | next_ticket.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 2. CellSyncBarrier notify/wait transition
+//
+// Arriving increments count (wrapping u16). When count reaches total the
+// barrier releases: count resets to 0 while total is preserved. Returns:
+//   2  barrier released/reset (out_next[0] = (0 << 16) | total)
+//   1  waiting               (out_next[0] = (count + 1) << 16 | total)
+//   0  invalid zero total    (out_next untouched)
+//  -1  out_next has no slot
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sync_barrier_step_word(cur_word: u32, mut out_next: [u32]) -> i32 {
+    if out_next.len() < 1u64 {
+        return -1i32
+    }
+    let count = (cur_word >> 16u32).to_u16()
+    let total = (cur_word & SP_SYNC_FAST_LO16_MASK).to_u16()
+    if total == 0u16 {
+        return 0i32
+    }
+    let next_count = count + 1u16
+    if next_count >= total {
+        out_next[0] = total.to_u32()
+        return 2i32
+    }
+    out_next[0] = (next_count.to_u32() << 16u32) | total.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 3. CellSyncQueue push transition
+//
+// Claims the slot at `next` when no push is in progress and
+// count + _pop < depth. On success advances next modulo depth and increments
+// count, preserving any concurrent _pop flag and leaving _push clear.
+// Returns 1 with out_slot[0] = claimed slot and out_next[0] = updated header,
+// 0 when the queue is full/busy, or -1 for an invalid depth/header or OOB
+// output slices (outputs are left untouched on 0 and -1).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sync_queue_push_step(
+    cur_u64: u64,
+    depth: u32,
+    mut out_next: [u64],
+    mut out_slot: [u32],
+) -> i32 {
+    if out_next.len() < 1u64 || out_slot.len() < 1u64 {
+        return -1i32
+    }
+    if depth == 0u32 || depth > CELL_SYNC_QUEUE_MAX_DEPTH {
+        return -1i32
+    }
+
+    let head_word = (cur_u64 >> 32u64).to_u32()
+    let tail_word = cur_u64.to_u32()
+    let pop_flag = head_word >> SP_SYNC_FAST_FLAG_SHIFT
+    let next = head_word & SP_SYNC_FAST_INDEX_MASK
+    let push_flag = tail_word >> SP_SYNC_FAST_FLAG_SHIFT
+    let count = tail_word & SP_SYNC_FAST_INDEX_MASK
+
+    if next >= depth || count > depth {
+        return -1i32
+    }
+    if push_flag != 0u32 || count + pop_flag >= depth {
+        return 0i32
+    }
+
+    let slot = next
+    let new_next = if next + 1u32 == depth { 0u32 } else { next + 1u32 }
+    let new_head = (pop_flag << SP_SYNC_FAST_FLAG_SHIFT) | new_next
+    let new_tail = count + 1u32
+    out_next[0] = (new_head.to_u64() << 32u64) | new_tail.to_u64()
+    out_slot[0] = slot
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// 4. CellSyncQueue pop transition
+//
+// Claims the oldest occupied slot when no pop is in progress and
+// count > _push. The oldest slot is (next + depth - count) modulo depth.
+// On success decrements count, preserving any concurrent _push flag and
+// leaving _pop clear. Returns 1 with out_slot[0] = claimed slot and
+// out_next[0] = updated header, 0 when the queue is empty/busy, or -1 for an
+// invalid depth/header or OOB output slices (outputs untouched on 0 and -1).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_sync_queue_pop_step(
+    cur_u64: u64,
+    depth: u32,
+    mut out_next: [u64],
+    mut out_slot: [u32],
+) -> i32 {
+    if out_next.len() < 1u64 || out_slot.len() < 1u64 {
+        return -1i32
+    }
+    if depth == 0u32 || depth > CELL_SYNC_QUEUE_MAX_DEPTH {
+        return -1i32
+    }
+
+    let head_word = (cur_u64 >> 32u64).to_u32()
+    let tail_word = cur_u64.to_u32()
+    let pop_flag = head_word >> SP_SYNC_FAST_FLAG_SHIFT
+    let next = head_word & SP_SYNC_FAST_INDEX_MASK
+    let push_flag = tail_word >> SP_SYNC_FAST_FLAG_SHIFT
+    let count = tail_word & SP_SYNC_FAST_INDEX_MASK
+
+    if next >= depth || count > depth {
+        return -1i32
+    }
+    if pop_flag != 0u32 || count <= push_flag {
+        return 0i32
+    }
+
+    let raw_pos = next + depth - count
+    let slot = if raw_pos >= depth { raw_pos - depth } else { raw_pos }
+    let new_head = next
+    let new_tail = (push_flag << SP_SYNC_FAST_FLAG_SHIFT) | (count - 1u32)
+    out_next[0] = (new_head.to_u64() << 32u64) | new_tail.to_u64()
+    out_slot[0] = slot
+    1i32
+}

@@ -1,0 +1,640 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Unit, round-trip, error-path, bounds and zero-allocation tests for
+// lz4_rle_fast.blood.
+//
+// Every test name contains "lz4_rle" so
+//   blood test ps3_hle_net_misc -k lz4_rle
+// runs the complete suite. Every private helper and constant is prefixed
+// lz4_t_ so it cannot collide with helpers in other files of this namespace.
+// ============================================================================
+
+@overflow(wrap)
+priv fn lz4_t_same(a: [u8], a_len: u32, b: [u8], b_len: u32) -> bool {
+    if a_len != b_len {
+        return false
+    }
+    let n = a_len.to_u64()
+    if n > a.len() || n > b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn lz4_t_fill_ramp(mut buf: [u8], len: u64) {
+    let i: u64 = 0u64
+    while i < len && i < buf.len() {
+        buf[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn lz4_t_fill_random(mut buf: [u8], seed: u64) {
+    let state = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+    let i: u64 = 0u64
+    while i < buf.len() {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        buf[i] = ((state >> 33u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+// Builds >512 bytes of shader-like structured data: a 300-byte incompressible
+// literal prefix, 504 bytes of a repeated shader line (long match with 255
+// match-length continuation bytes), and 200 trailing incompressible bytes.
+@overflow(wrap)
+priv fn lz4_t_fill_shader_like(mut buf: [u8], len: u64) {
+    let line: [u8] = "float4 ps_main(float2 uv) {"
+    let state: u64 = 0x243F6A8885A308D3u64
+    let i: u64 = 0u64
+    while i < 300u64 && i < len {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        buf[i] = ((state >> 40u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    while i < 804u64 && i < len {
+        let k = i - 300u64
+        buf[i] = line[k % line.len()]
+        i += 1u64
+    }
+    while i < len {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        buf[i] = ((state >> 40u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+// Exercises all four public kernels under a strict zero-heap-allocation budget.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn lz4_t_zero_alloc_all(
+    src: [u8],
+    src_len: u32,
+    mut comp: [u8],
+    comp_cap: u32,
+    mut dec: [u8],
+    dec_cap: u32,
+    mut pb_enc: [u8],
+    pb_enc_cap: u32,
+    mut pb_dec: [u8],
+    pb_dec_cap: u32,
+) -> (i32, i32, i32, i32, u32, u32, u32, u32) {
+    let out_c: [u32; 1] = [0u32]
+    let out_d: [u32; 1] = [0u32]
+    let out_e: [u32; 1] = [0u32]
+    let out_f: [u32; 1] = [0u32]
+    let rc = native_misc_lz4_compress_block(src, src_len, mut comp, comp_cap, mut out_c)
+    let rd = native_misc_lz4_decompress_block(comp, out_c[0], mut dec, dec_cap, mut out_d)
+    let re = native_misc_packbits_encode(src, src_len, mut pb_enc, pb_enc_cap, mut out_e)
+    let rf = native_misc_packbits_decode(pb_enc, out_e[0], mut pb_dec, pb_dec_cap, mut out_f)
+    (rc, rd, re, rf, out_c[0], out_d[0], out_e[0], out_f[0])
+}
+
+// ============================================================================
+// 1. LZ4 round-trip: empty and short (< 12 byte) literal-only blocks
+// ============================================================================
+
+test "lz4_rle lz4 compress decompress roundtrip empty and short" {
+    let empty: [u8; 0] = []
+    let comp: [u8; 32] = [0xEEu8; 32]
+    let out_c: [u32; 1] = [0u32]
+    assert native_misc_lz4_compress_block(empty, 0u32, mut comp, 32u32, mut out_c) == 1i32
+    assert out_c[0] == 1u32
+    assert comp[0] == 0u8
+
+    let dec: [u8; 32] = [0xDDu8; 32]
+    let out_d: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(comp, out_c[0], mut dec, 32u32, mut out_d) == 1i32
+    assert out_d[0] == 0u32
+    assert dec[0] == 0xDDu8
+
+    // A zero-length source decodes to an empty block.
+    let out_d2: [u32; 1] = [9u32]
+    assert native_misc_lz4_decompress_block(empty, 0u32, mut dec, 32u32, mut out_d2) == 1i32
+    assert out_d2[0] == 0u32
+
+    // "hello" encodes as literal-only token 0x50 followed by the 5 bytes.
+    let hello: [u8] = "hello"
+    let comp_h: [u8; 32] = [0xEEu8; 32]
+    let out_h: [u32; 1] = [0u32]
+    assert native_misc_lz4_compress_block(hello, 5u32, mut comp_h, 32u32, mut out_h) == 1i32
+    assert out_h[0] == 6u32
+    assert comp_h[0] == 0x50u8
+    assert comp_h[1] == 104u8 && comp_h[2] == 101u8 && comp_h[3] == 108u8
+    assert comp_h[4] == 108u8 && comp_h[5] == 111u8
+    let dec_h: [u8; 32] = [0u8; 32]
+    let out_dh: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(comp_h, out_h[0], mut dec_h, 32u32, mut out_dh) == 1i32
+    assert lz4_t_same(dec_h, out_dh[0], hello, 5u32)
+
+    let lens: [u64; 4] = [1u64, 4u64, 7u64, 11u64]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let n = lens[k]
+        let src: [u8; 11] = [0u8; 11]
+        lz4_t_fill_ramp(mut src, n)
+        let comp_s: [u8; 32] = [0xEEu8; 32]
+        let out_cs: [u32; 1] = [0u32]
+        assert native_misc_lz4_compress_block(src, n.to_u32(), mut comp_s, 32u32, mut out_cs) == 1i32
+        assert out_cs[0] == (n + 1u64).to_u32()
+        let dec_s: [u8; 32] = [0xDDu8; 32]
+        let out_ds: [u32; 1] = [0u32]
+        assert native_misc_lz4_decompress_block(comp_s, out_cs[0], mut dec_s, 32u32, mut out_ds) == 1i32
+        assert out_ds[0] == n.to_u32()
+        assert lz4_t_same(dec_s, out_ds[0], src, n.to_u32())
+        assert dec_s[n] == 0xDDu8
+        k += 1u64
+    }
+}
+
+// ============================================================================
+// 2. LZ4 standard reference vectors and offset == 1 RLE
+// ============================================================================
+
+test "lz4_rle lz4 decodes standard reference vectors" {
+    // liblz4 literal-only "hello".
+    let v_hello: [u8; 6] = [0x50u8, 0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8]
+    let dec: [u8; 32] = [0xDDu8; 32]
+    let out: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(v_hello, 6u32, mut dec, 32u32, mut out) == 1i32
+    assert out[0] == 5u32
+    let hello: [u8] = "hello"
+    assert lz4_t_same(dec, out[0], hello, 5u32)
+    assert dec[5] == 0xDDu8
+
+    // liblz4 20 'A' bytes: literal 'A', offset 1 match of 14, 5 final literals.
+    let v_a: [u8; 10] = [
+        0x1Au8, 0x41u8, 0x01u8, 0x00u8, 0x50u8,
+        0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8,
+    ]
+    let dec_a: [u8; 20] = [0xDDu8; 20]
+    let out_a: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(v_a, 10u32, mut dec_a, 20u32, mut out_a) == 1i32
+    assert out_a[0] == 20u32
+    let i: u64 = 0u64
+    while i < 20u64 {
+        assert dec_a[i] == 65u8
+        i += 1u64
+    }
+
+    // liblz4 20-byte literal extension vector: token F0, ext 5, 20 literals.
+    let v_20: [u8; 22] = [
+        0xF0u8, 0x05u8,
+        0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+        0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+        0x47u8, 0x48u8, 0x49u8, 0x4Au8,
+    ]
+    let expected20: [u8] = "0123456789ABCDEFGHIJ"
+    let dec_20: [u8; 20] = [0xDDu8; 20]
+    let out_20: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(v_20, 22u32, mut dec_20, 20u32, mut out_20) == 1i32
+    assert out_20[0] == 20u32
+    assert lz4_t_same(dec_20, out_20[0], expected20, 20u32)
+}
+
+test "lz4_rle lz4 offset1 RLE and 255 extension bytes" {
+    // 600 identical bytes: literal 'A', offset 1 match of 594 bytes with
+    // 255,255,65 match-length continuation bytes, then 5 final literals.
+    let src: [u8; 600] = [65u8; 600]
+    let comp: [u8; 64] = [0xEEu8; 64]
+    let out_c: [u32; 1] = [0u32]
+    assert native_misc_lz4_compress_block(src, 600u32, mut comp, 64u32, mut out_c) == 1i32
+    assert out_c[0] == 13u32
+    assert comp[0] == 0x1Fu8
+    assert comp[1] == 65u8
+    assert comp[2] == 0x01u8 && comp[3] == 0x00u8
+    assert comp[4] == 255u8 && comp[5] == 255u8 && comp[6] == 65u8
+    assert comp[7] == 0x50u8
+
+    let dec: [u8; 600] = [0xDDu8; 600]
+    let out_d: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(comp, out_c[0], mut dec, 600u32, mut out_d) == 1i32
+    assert out_d[0] == 600u32
+    assert lz4_t_same(dec, out_d[0], src, 600u32)
+
+    // Handcrafted standard block with 255 continuation bytes in both the
+    // literal length (270 literals) and match length (274 bytes at offset 1),
+    // followed by 5 final literal bytes.
+    let stream: [u8; 283] = [0u8; 283]
+    stream[0] = 0xFFu8
+    stream[1] = 255u8
+    stream[2] = 0u8
+    let i: u64 = 0u64
+    while i < 270u64 {
+        stream[3u64 + i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    stream[273] = 0x01u8
+    stream[274] = 0x00u8
+    stream[275] = 255u8
+    stream[276] = 0u8
+    stream[277] = 0x50u8
+    i = 0u64
+    while i < 5u64 {
+        stream[278u64 + i] = 66u8
+        i += 1u64
+    }
+
+    let dec_h: [u8; 549] = [0xDDu8; 549]
+    let out_h: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(stream, 283u32, mut dec_h, 549u32, mut out_h) == 1i32
+    assert out_h[0] == 549u32
+    i = 0u64
+    while i < 270u64 {
+        assert dec_h[i] == ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    let last_lit = ((269u64 * 37u64 + 11u64) & 0xFFu64).to_u8()
+    while i < 544u64 {
+        assert dec_h[i] == last_lit
+        i += 1u64
+    }
+    while i < 549u64 {
+        assert dec_h[i] == 66u8
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 3. LZ4 structured shader-like and incompressible random round-trips
+// ============================================================================
+
+test "lz4_rle lz4 shader-like structured data roundtrip" {
+    let src: [u8; 1004] = [0u8; 1004]
+    lz4_t_fill_shader_like(mut src, 1004u64)
+
+    let comp: [u8; 2048] = [0xEEu8; 2048]
+    let out_c: [u32; 1] = [0u32]
+    assert native_misc_lz4_compress_block(src, 1004u32, mut comp, 2048u32, mut out_c) == 1i32
+    assert out_c[0] > 1u32 && out_c[0] < 900u32
+
+    let dec: [u8; 1004] = [0xDDu8; 1004]
+    let out_d: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(comp, out_c[0], mut dec, 1004u32, mut out_d) == 1i32
+    assert out_d[0] == 1004u32
+    assert lz4_t_same(dec, out_d[0], src, 1004u32)
+}
+
+test "lz4_rle lz4 incompressible random roundtrip" {
+    let src: [u8; 700] = [0u8; 700]
+    lz4_t_fill_random(mut src, 0x123456789ABCDEF0u64)
+
+    let comp: [u8; 1024] = [0xEEu8; 1024]
+    let out_c: [u32; 1] = [0u32]
+    assert native_misc_lz4_compress_block(src, 700u32, mut comp, 1024u32, mut out_c) == 1i32
+    assert out_c[0] < 1024u32
+
+    let dec: [u8; 700] = [0xDDu8; 700]
+    let out_d: [u32; 1] = [0u32]
+    assert native_misc_lz4_decompress_block(comp, out_c[0], mut dec, 700u32, mut out_d) == 1i32
+    assert out_d[0] == 700u32
+    assert lz4_t_same(dec, out_d[0], src, 700u32)
+}
+
+// ============================================================================
+// 4. LZ4 corrupt/truncated streams and output overflow
+// ============================================================================
+
+test "lz4_rle lz4 rejects corrupt offsets truncation and overflow" {
+    let dst: [u8; 64] = [0xEEu8; 64]
+    let out: [u32; 1] = [0u32]
+
+    // offset == 0 and offset > dst_pos are corrupt (-2).
+    let off0: [u8; 4] = [0x10u8, 0x41u8, 0x00u8, 0x00u8]
+    assert native_misc_lz4_decompress_block(off0, 4u32, mut dst, 64u32, mut out) == -2i32
+    let off_big: [u8; 4] = [0x10u8, 0x41u8, 0x02u8, 0x00u8]
+    assert native_misc_lz4_decompress_block(off_big, 4u32, mut dst, 64u32, mut out) == -2i32
+    let off_big2: [u8; 4] = [0x10u8, 0x41u8, 0x00u8, 0x01u8]
+    assert native_misc_lz4_decompress_block(off_big2, 4u32, mut dst, 64u32, mut out) == -2i32
+
+    // Truncated literal length extension.
+    let trunc_lext: [u8; 1] = [0xF0u8]
+    assert native_misc_lz4_decompress_block(trunc_lext, 1u32, mut dst, 64u32, mut out) == -2i32
+    let trunc_lext2: [u8; 2] = [0xF0u8, 0xFFu8]
+    assert native_misc_lz4_decompress_block(trunc_lext2, 2u32, mut dst, 64u32, mut out) == -2i32
+
+    // Truncated literal payload.
+    let trunc_lit: [u8; 4] = [0x50u8, 0x41u8, 0x42u8, 0x43u8]
+    assert native_misc_lz4_decompress_block(trunc_lit, 4u32, mut dst, 64u32, mut out) == -2i32
+    let trunc_lit2: [u8; 17] = [0u8; 17]
+    trunc_lit2[0] = 0xF0u8
+    trunc_lit2[1] = 0x0Fu8
+    assert native_misc_lz4_decompress_block(trunc_lit2, 17u32, mut dst, 64u32, mut out) == -2i32
+
+    // Truncated offset and truncated match length extension.
+    let trunc_off: [u8; 3] = [0x10u8, 0x41u8, 0x01u8]
+    assert native_misc_lz4_decompress_block(trunc_off, 3u32, mut dst, 64u32, mut out) == -2i32
+    let trunc_mext: [u8; 4] = [0x1Fu8, 0x41u8, 0x01u8, 0x00u8]
+    assert native_misc_lz4_decompress_block(trunc_mext, 4u32, mut dst, 64u32, mut out) == -2i32
+    let trunc_mext2: [u8; 5] = [0x1Fu8, 0x41u8, 0x01u8, 0x00u8, 0xFFu8]
+    assert native_misc_lz4_decompress_block(trunc_mext2, 5u32, mut dst, 64u32, mut out) == -2i32
+
+    // Destination overflow on literal copy, match copy and final literals.
+    let hello: [u8; 6] = [0x50u8, 0x68u8, 0x65u8, 0x6Cu8, 0x6Cu8, 0x6Fu8]
+    assert native_misc_lz4_decompress_block(hello, 6u32, mut dst, 4u32, mut out) == -3i32
+    let ref_a: [u8; 10] = [
+        0x1Au8, 0x41u8, 0x01u8, 0x00u8, 0x50u8,
+        0x41u8, 0x41u8, 0x41u8, 0x41u8, 0x41u8,
+    ]
+    assert native_misc_lz4_decompress_block(ref_a, 10u32, mut dst, 19u32, mut out) == -3i32
+    let match_ovf: [u8; 4] = [0x1Au8, 0x41u8, 0x01u8, 0x00u8]
+    assert native_misc_lz4_decompress_block(match_ovf, 4u32, mut dst, 14u32, mut out) == -3i32
+
+    // Compressor destination overflow.
+    let raw20: [u8] = "0123456789ABCDEFGHIJ"
+    let small: [u8; 21] = [0xEEu8; 21]
+    let out_c: [u32; 1] = [0u32]
+    assert native_misc_lz4_compress_block(raw20, 20u32, mut small, 21u32, mut out_c) == -3i32
+    let empty_src: [u8; 0] = []
+    let empty_dst: [u8; 0] = []
+    assert native_misc_lz4_compress_block(raw20, 20u32, mut empty_dst, 0u32, mut out_c) == -3i32
+    assert native_misc_lz4_compress_block(empty_src, 0u32, mut empty_dst, 0u32, mut out_c) == -3i32
+}
+
+// ============================================================================
+// 5. PackBits encode/decode round-trips: runs, literals, mixed and NOP
+// ============================================================================
+
+test "lz4_rle packbits encode decode roundtrip runs literals mixed" {
+    // Runs: 300 'Z' -> repeats of 128, 128 and 44.
+    let run_src: [u8; 300] = [90u8; 300]
+    let enc: [u8; 64] = [0xEEu8; 64]
+    let oe: [u32; 1] = [0u32]
+    assert native_misc_packbits_encode(run_src, 300u32, mut enc, 64u32, mut oe) == 1i32
+    assert oe[0] == 6u32
+    assert enc[0] == 129u8 && enc[1] == 90u8
+    assert enc[2] == 129u8 && enc[3] == 90u8
+    assert enc[4] == 213u8 && enc[5] == 90u8
+    let dec: [u8; 300] = [0xDDu8; 300]
+    let od: [u32; 1] = [0u32]
+    assert native_misc_packbits_decode(enc, oe[0], mut dec, 300u32, mut od) == 1i32
+    assert od[0] == 300u32
+    assert lz4_t_same(dec, od[0], run_src, 300u32)
+
+    // Literals: 200 distinct bytes -> literal packets of 128 and 72 bytes.
+    let lit_src: [u8; 200] = [0u8; 200]
+    lz4_t_fill_ramp(mut lit_src, 200u64)
+    let enc_l: [u8; 256] = [0xEEu8; 256]
+    let oe_l: [u32; 1] = [0u32]
+    assert native_misc_packbits_encode(lit_src, 200u32, mut enc_l, 256u32, mut oe_l) == 1i32
+    assert oe_l[0] == 202u32
+    assert enc_l[0] == 127u8
+    assert enc_l[129] == 71u8
+    let dec_l: [u8; 200] = [0xDDu8; 200]
+    let od_l: [u32; 1] = [0u32]
+    assert native_misc_packbits_decode(enc_l, oe_l[0], mut dec_l, 200u32, mut od_l) == 1i32
+    assert od_l[0] == 200u32
+    assert lz4_t_same(dec_l, od_l[0], lit_src, 200u32)
+
+    // Mixed runs, literal stretches, a 2-byte run and trailing literals.
+    let mix: [u8; 200] = [0u8; 200]
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 10u64 {
+        mix[pos] = 65u8
+        pos += 1u64
+        i += 1u64
+    }
+    mix[pos] = 66u8
+    pos += 1u64
+    mix[pos] = 67u8
+    pos += 1u64
+    mix[pos] = 68u8
+    pos += 1u64
+    i = 0u64
+    while i < 135u64 {
+        mix[pos] = 69u8
+        pos += 1u64
+        i += 1u64
+    }
+    mix[pos] = 70u8
+    pos += 1u64
+    mix[pos] = 71u8
+    pos += 1u64
+    mix[pos] = 72u8
+    pos += 1u64
+    mix[pos] = 73u8
+    pos += 1u64
+    mix[pos] = 74u8
+    pos += 1u64
+    mix[pos] = 75u8
+    pos += 1u64
+    mix[pos] = 75u8
+    pos += 1u64
+    i = 0u64
+    while i < 5u64 {
+        mix[pos] = 76u8
+        pos += 1u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < 40u64 {
+        mix[pos] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        pos += 1u64
+        i += 1u64
+    }
+    assert pos == 200u64
+
+    let enc_m: [u8; 256] = [0xEEu8; 256]
+    let oe_m: [u32; 1] = [0u32]
+    assert native_misc_packbits_encode(mix, 200u32, mut enc_m, 256u32, mut oe_m) == 1i32
+    assert oe_m[0] > 0u32 && oe_m[0] < 200u32
+    let dec_m: [u8; 200] = [0xDDu8; 200]
+    let od_m: [u32; 1] = [0u32]
+    assert native_misc_packbits_decode(enc_m, oe_m[0], mut dec_m, 200u32, mut od_m) == 1i32
+    assert od_m[0] == 200u32
+    assert lz4_t_same(dec_m, od_m[0], mix, 200u32)
+
+    // Empty input encodes and decodes to zero bytes.
+    let empty: [u8; 0] = []
+    let enc_e: [u8; 4] = [0xEEu8; 4]
+    let oe_e: [u32; 1] = [1u32]
+    assert native_misc_packbits_encode(empty, 0u32, mut enc_e, 4u32, mut oe_e) == 1i32
+    assert oe_e[0] == 0u32
+    let dec_e: [u8; 4] = [0xDDu8; 4]
+    let od_e: [u32; 1] = [7u32]
+    assert native_misc_packbits_decode(empty, 0u32, mut dec_e, 0u32, mut od_e) == 1i32
+    assert od_e[0] == 0u32
+}
+
+test "lz4_rle packbits decodes NOP and packet boundaries" {
+    // NOP (128) interleaved with literal and repeat packets.
+    let nop_stream: [u8; 9] = [
+        0x80u8, 0x02u8, 65u8, 66u8, 67u8, 0x80u8, 0xFEu8, 90u8, 0x80u8,
+    ]
+    let dec: [u8; 16] = [0xDDu8; 16]
+    let out: [u32; 1] = [0u32]
+    assert native_misc_packbits_decode(nop_stream, 9u32, mut dec, 16u32, mut out) == 1i32
+    assert out[0] == 6u32
+    let expected: [u8; 6] = [65u8, 66u8, 67u8, 90u8, 90u8, 90u8]
+    assert lz4_t_same(dec, out[0], expected, 6u32)
+    assert dec[6] == 0xDDu8
+
+    // NOP-only stream yields zero bytes.
+    let nops: [u8; 4] = [0x80u8, 0x80u8, 0x80u8, 0x80u8]
+    let out2: [u32; 1] = [5u32]
+    assert native_misc_packbits_decode(nops, 4u32, mut dec, 16u32, mut out2) == 1i32
+    assert out2[0] == 0u32
+
+    // Header 0 -> 1 literal byte.
+    let single: [u8; 2] = [0x00u8, 0x51u8]
+    assert native_misc_packbits_decode(single, 2u32, mut dec, 16u32, mut out) == 1i32
+    assert out[0] == 1u32 && dec[0] == 81u8
+
+    // Header 127 -> 128 literal bytes.
+    let lit128: [u8; 129] = [0u8; 129]
+    lit128[0] = 127u8
+    let i: u64 = 0u64
+    while i < 128u64 {
+        lit128[1u64 + i] = (i + 1u64).to_u8()
+        i += 1u64
+    }
+    let dec128: [u8; 128] = [0xDDu8; 128]
+    let out128: [u32; 1] = [0u32]
+    assert native_misc_packbits_decode(lit128, 129u32, mut dec128, 128u32, mut out128) == 1i32
+    assert out128[0] == 128u32
+    i = 0u64
+    while i < 128u64 {
+        assert dec128[i] == (i + 1u64).to_u8()
+        i += 1u64
+    }
+
+    // Header 255 -> 2 repeats; header 129 -> 128 repeats.
+    let rep2: [u8; 2] = [0xFFu8, 0x58u8]
+    assert native_misc_packbits_decode(rep2, 2u32, mut dec, 16u32, mut out) == 1i32
+    assert out[0] == 2u32 && dec[0] == 88u8 && dec[1] == 88u8
+
+    let rep128: [u8; 2] = [0x81u8, 0x59u8]
+    let decr: [u8; 128] = [0xDDu8; 128]
+    let outr: [u32; 1] = [0u32]
+    assert native_misc_packbits_decode(rep128, 2u32, mut decr, 128u32, mut outr) == 1i32
+    assert outr[0] == 128u32
+    i = 0u64
+    while i < 128u64 {
+        assert decr[i] == 89u8
+        i += 1u64
+    }
+}
+
+// ============================================================================
+// 6. PackBits errors and out-of-bounds slice validation for all kernels
+// ============================================================================
+
+test "lz4_rle packbits rejects truncation overflow and OOB slices" {
+    let dst: [u8; 32] = [0xEEu8; 32]
+    let out: [u32; 1] = [0u32]
+
+    // Truncated literal packet (header 2 needs 3 bytes, only 2 follow).
+    let trunc_lit: [u8; 3] = [0x02u8, 65u8, 66u8]
+    assert native_misc_packbits_decode(trunc_lit, 3u32, mut dst, 32u32, mut out) == -2i32
+    // Literal header 0 with no payload byte.
+    let trunc_one: [u8; 1] = [0x00u8]
+    assert native_misc_packbits_decode(trunc_one, 1u32, mut dst, 32u32, mut out) == -2i32
+    // Repeat header with no data byte.
+    let trunc_rep: [u8; 1] = [0xFFu8]
+    assert native_misc_packbits_decode(trunc_rep, 1u32, mut dst, 32u32, mut out) == -2i32
+
+    // Output overflow on literal and repeat packets.
+    let lit3: [u8; 4] = [0x02u8, 65u8, 66u8, 67u8]
+    assert native_misc_packbits_decode(lit3, 4u32, mut dst, 2u32, mut out) == -3i32
+    let rep3: [u8; 2] = [0xFEu8, 65u8]
+    assert native_misc_packbits_decode(rep3, 2u32, mut dst, 2u32, mut out) == -3i32
+
+    // Encoder overflow on literal packets and on a run packet.
+    let lit_src: [u8; 200] = [0u8; 200]
+    lz4_t_fill_ramp(mut lit_src, 200u64)
+    let enc_small: [u8; 201] = [0xEEu8; 201]
+    let oe: [u32; 1] = [0u32]
+    assert native_misc_packbits_encode(lit_src, 200u32, mut enc_small, 201u32, mut oe) == -3i32
+    let enc_zero: [u8; 0] = []
+    assert native_misc_packbits_encode(lit_src, 200u32, mut enc_zero, 0u32, mut oe) == -3i32
+    let run_src: [u8; 10] = [65u8; 10]
+    let enc_one: [u8; 1] = [0xEEu8; 1]
+    assert native_misc_packbits_encode(run_src, 10u32, mut enc_one, 1u32, mut oe) == -3i32
+
+    // OOB slice lengths and missing output slot for every public kernel.
+    let src: [u8; 4] = [0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let small_dst: [u8; 8] = [0u8; 8]
+    let no_out: [u32; 0] = []
+    assert native_misc_lz4_decompress_block(src, 5u32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_lz4_decompress_block(src, 4u32, mut small_dst, 9u32, mut out) == -1i32
+    assert native_misc_lz4_decompress_block(src, 0xFFFFFFFFu32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_lz4_decompress_block(src, 4u32, mut small_dst, 0xFFFFFFFFu32, mut out) == -1i32
+    assert native_misc_lz4_decompress_block(src, 4u32, mut small_dst, 8u32, mut no_out) == -1i32
+
+    assert native_misc_lz4_compress_block(src, 5u32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_lz4_compress_block(src, 4u32, mut small_dst, 9u32, mut out) == -1i32
+    assert native_misc_lz4_compress_block(src, 0xFFFFFFFFu32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_lz4_compress_block(src, 4u32, mut small_dst, 0xFFFFFFFFu32, mut out) == -1i32
+    assert native_misc_lz4_compress_block(src, 4u32, mut small_dst, 8u32, mut no_out) == -1i32
+
+    assert native_misc_packbits_encode(src, 5u32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_packbits_encode(src, 4u32, mut small_dst, 9u32, mut out) == -1i32
+    assert native_misc_packbits_encode(src, 0xFFFFFFFFu32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_packbits_encode(src, 4u32, mut small_dst, 0xFFFFFFFFu32, mut out) == -1i32
+    assert native_misc_packbits_encode(src, 4u32, mut small_dst, 8u32, mut no_out) == -1i32
+
+    assert native_misc_packbits_decode(src, 5u32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_packbits_decode(src, 4u32, mut small_dst, 9u32, mut out) == -1i32
+    assert native_misc_packbits_decode(src, 0xFFFFFFFFu32, mut small_dst, 8u32, mut out) == -1i32
+    assert native_misc_packbits_decode(src, 4u32, mut small_dst, 0xFFFFFFFFu32, mut out) == -1i32
+    assert native_misc_packbits_decode(src, 4u32, mut small_dst, 8u32, mut no_out) == -1i32
+}
+
+// ============================================================================
+// 7. Zero heap allocation budget across all four public kernels
+// ============================================================================
+
+test "lz4_rle kernels run with zero heap allocations" {
+    let src: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        src[i] = 65u8
+        i += 1u64
+    }
+    while i < 20u64 {
+        src[i] = ((i * 37u64 + 11u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+    while i < 40u64 {
+        src[i] = 66u8
+        i += 1u64
+    }
+    while i < 64u64 {
+        src[i] = ((i * 53u64 + 7u64) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+
+    let comp: [u8; 256] = [0xEEu8; 256]
+    let dec: [u8; 256] = [0xDDu8; 256]
+    let pb_enc: [u8; 256] = [0xCCu8; 256]
+    let pb_dec: [u8; 256] = [0xBBu8; 256]
+    let (rc, rd, re, rf, wc, wd, we, wf) = lz4_t_zero_alloc_all(
+        src,
+        64u32,
+        mut comp,
+        256u32,
+        mut dec,
+        256u32,
+        mut pb_enc,
+        256u32,
+        mut pb_dec,
+        256u32,
+    )
+    assert rc == 1i32 && rd == 1i32 && re == 1i32 && rf == 1i32
+    assert wc > 0u32 && wc < 256u32
+    assert we > 0u32 && we < 256u32
+    assert wd == 64u32 && wf == 64u32
+    assert lz4_t_same(dec, wd, src, 64u32)
+    assert lz4_t_same(pb_dec, wf, src, 64u32)
+}

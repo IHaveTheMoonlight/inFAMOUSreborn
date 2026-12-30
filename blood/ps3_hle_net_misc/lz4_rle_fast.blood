@@ -1,0 +1,450 @@
+namespace ps3_hle_net_misc
+
+// ============================================================================
+// Portable LZ4 block codec and PackBits byte-RLE kernels.
+//
+// 100% hardware-agnostic: pure scalar u8/u16/u32/u64 arithmetic plus
+// std.bytes little-endian loads/stores only, with no x86 / AVX2 / NEON
+// intrinsics. Every public kernel validates all slice bounds upfront, uses
+// only fixed-size stack storage (zero heap allocations:
+// @budget(max_heap_allocs: 0)), and uses wrapping arithmetic
+// (@overflow(wrap)).
+//
+// Error codes:
+//   -1  invalid arguments, out-of-bounds slice lengths or missing out_written
+//   -2  corrupt / truncated compressed input
+//   -3  destination buffer overflow (dst_cap too small)
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Standard LZ4 block decompressor.
+//
+// Decodes a sequence of LZ4 sequences from src[0..src_len] into
+// dst[0..dst_cap]. Each sequence is a token byte (high nibble literal length,
+// low nibble match length - 4), optional 255-continuation length extension
+// bytes, literals, a 16-bit little-endian match offset, optional match-length
+// extension bytes and an overlap-safe match copy. Reaching the end of src
+// right after the literals of a sequence finishes the block cleanly.
+//
+// Returns 1 on success writing the decompressed byte count to
+// out_written[0], -2 on a corrupt offset or truncated/corrupt stream, -3 when
+// dst_cap is too small, or -1 on invalid slice bounds / missing output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_lz4_decompress_block(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    let n = src_len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() || cap > dst.len() {
+        return -1i32
+    }
+
+    let sp: u64 = 0u64
+    let dp: u64 = 0u64
+    while sp < n {
+        let token = src[sp].to_u32()
+        sp += 1u64
+
+        let lit_len = (token >> 4u32).to_u64()
+        if lit_len == 15u64 {
+            let more_lit = true
+            while more_lit {
+                if sp >= n {
+                    return -2i32
+                }
+                let ext_lit = src[sp].to_u64()
+                sp += 1u64
+                lit_len += ext_lit
+                if ext_lit != 255u64 {
+                    more_lit = false
+                }
+            }
+        }
+
+        if lit_len > n - sp {
+            return -2i32
+        }
+        if lit_len > cap - dp {
+            return -3i32
+        }
+        let li: u64 = 0u64
+        while li < lit_len {
+            dst[dp + li] = src[sp + li]
+            li += 1u64
+        }
+        sp += lit_len
+        dp += lit_len
+
+        // End of source right after literals: final sequence of the block.
+        if sp == n {
+            out_written[0] = dp.to_u32()
+            return 1i32
+        }
+        if sp + 2u64 > n {
+            return -2i32
+        }
+        let offset = std.bytes.load_u16_le(src, sp).to_u64()
+        sp += 2u64
+        if offset == 0u64 || offset > dp {
+            return -2i32
+        }
+
+        let match_nibble = token & 15u32
+        let match_len = (match_nibble + 4u32).to_u64()
+        if match_nibble == 15u32 {
+            let more_match = true
+            while more_match {
+                if sp >= n {
+                    return -2i32
+                }
+                let ext_match = src[sp].to_u64()
+                sp += 1u64
+                match_len += ext_match
+                if ext_match != 255u64 {
+                    more_match = false
+                }
+            }
+        }
+        if match_len > cap - dp {
+            return -3i32
+        }
+
+        // Byte-wise forward copy is overlap-safe (offset == 1 repeats a byte).
+        let src_pos = dp - offset
+        let mi: u64 = 0u64
+        while mi < match_len {
+            dst[dp + mi] = dst[src_pos + mi]
+            mi += 1u64
+        }
+        dp += match_len
+    }
+
+    out_written[0] = dp.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Standard LZ4 block compressor.
+//
+// Uses a fixed [u16; 1024] stack hash table (zero heap allocations). Each
+// slot stores the low 16 bits of (position + 1), so 0 marks an empty slot;
+// since LZ4 match distances are capped at 65535, the unique prior position in
+// the distance window is recovered by masking the distance modulo 65536.
+// The 10-bit hash of the 4-byte little-endian sequence is
+// ((v * 2654435761) >> 22) & 1023.
+//
+// Enforces the LZ4 end-of-block rules: the last 5 bytes are always literals
+// and the last match starts at least 12 bytes before the end. Writes the
+// compressed byte count to out_written[0] and returns 1 on success, -3 when
+// dst_cap is too small, or -1 on invalid slice bounds / missing output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_lz4_compress_block(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    let n = src_len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() || cap > dst.len() {
+        return -1i32
+    }
+
+    let table: [u16; 1024] = [0u16; 1024]
+    // Last legal match start is n - 12 (inclusive), so ip < n - 11.
+    let search_limit: u64 = if n >= 12u64 { n - 11u64 } else { 0u64 }
+    // Matches may extend up to n - 5, leaving the last 5 bytes literal.
+    let match_limit: u64 = if n >= 5u64 { n - 5u64 } else { 0u64 }
+
+    let anchor: u64 = 0u64
+    let ip: u64 = 0u64
+    let dp: u64 = 0u64
+
+    while ip < search_limit {
+        let v = std.bytes.load_u32_le(src, ip)
+        let h = ((v * 2654435761u32) >> 22u32) & 1023u32
+        let raw = table[h.to_u64()].to_u64()
+
+        let matched = false
+        let candidate: u64 = 0u64
+        if raw != 0u64 {
+            let dist = (ip - (raw - 1u64)) & 0xFFFFu64
+            if dist != 0u64 && dist <= ip {
+                let cand = ip - dist
+                if std.bytes.load_u32_le(src, cand) == v {
+                    matched = true
+                    candidate = cand
+                }
+            }
+        }
+        table[h.to_u64()] = (ip + 1u64).to_u16()
+
+        if matched {
+            let lit_len = ip - anchor
+            let ml: u64 = 4u64
+            while ip + ml < match_limit && src[candidate + ml] == src[ip + ml] {
+                ml += 1u64
+            }
+            let ml_code = ml - 4u64
+
+            let lit_ext_bytes: u64 = if lit_len >= 15u64 {
+                (lit_len - 15u64) / 255u64 + 1u64
+            } else {
+                0u64
+            }
+            let match_ext_bytes: u64 = if ml_code >= 15u64 {
+                (ml_code - 15u64) / 255u64 + 1u64
+            } else {
+                0u64
+            }
+            let needed = 1u64 + lit_ext_bytes + lit_len + 2u64 + match_ext_bytes
+            if needed > cap - dp {
+                return -3i32
+            }
+
+            let lit_nibble = if lit_len >= 15u64 { 15u32 } else { lit_len.to_u32() }
+            let match_nibble = if ml_code >= 15u64 { 15u32 } else { ml_code.to_u32() }
+            dst[dp] = ((lit_nibble << 4u32) | match_nibble).to_u8()
+            dp += 1u64
+
+            if lit_len >= 15u64 {
+                let lit_rem = lit_len - 15u64
+                while lit_rem >= 255u64 {
+                    dst[dp] = 255u8
+                    dp += 1u64
+                    lit_rem -= 255u64
+                }
+                dst[dp] = lit_rem.to_u8()
+                dp += 1u64
+            }
+
+            let li: u64 = 0u64
+            while li < lit_len {
+                dst[dp + li] = src[anchor + li]
+                li += 1u64
+            }
+            dp += lit_len
+
+            std.bytes.store_u16_le_slice(mut dst, dp, (ip - candidate).to_u16())
+            dp += 2u64
+
+            if ml_code >= 15u64 {
+                let match_rem = ml_code - 15u64
+                while match_rem >= 255u64 {
+                    dst[dp] = 255u8
+                    dp += 1u64
+                    match_rem -= 255u64
+                }
+                dst[dp] = match_rem.to_u8()
+                dp += 1u64
+            }
+
+            ip += ml
+            anchor = ip
+        } else {
+            ip += 1u64
+        }
+    }
+
+    // Final literals sequence (also encodes an empty input as the 0x00 token).
+    let last_lit = n - anchor
+    let last_ext_bytes: u64 = if last_lit >= 15u64 {
+        (last_lit - 15u64) / 255u64 + 1u64
+    } else {
+        0u64
+    }
+    let needed = 1u64 + last_ext_bytes + last_lit
+    if needed > cap - dp {
+        return -3i32
+    }
+
+    let last_nibble = if last_lit >= 15u64 { 15u32 } else { last_lit.to_u32() }
+    dst[dp] = (last_nibble << 4u32).to_u8()
+    dp += 1u64
+    if last_lit >= 15u64 {
+        let last_rem = last_lit - 15u64
+        while last_rem >= 255u64 {
+            dst[dp] = 255u8
+            dp += 1u64
+            last_rem -= 255u64
+        }
+        dst[dp] = last_rem.to_u8()
+        dp += 1u64
+    }
+    let lj: u64 = 0u64
+    while lj < last_lit {
+        dst[dp + lj] = src[anchor + lj]
+        lj += 1u64
+    }
+    dp += last_lit
+
+    out_written[0] = dp.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Standard PackBits byte-RLE encoder.
+//
+// Encodes src[0..src_len] into dst[0..dst_cap]. Runs of 3..=128 identical
+// bytes become a 2-byte repeat packet (header 257 - run_len in 129..=255);
+// other bytes are grouped into literal packets of up to 128 bytes (header
+// count - 1 in 0..=127). Emits no 128 NOP headers. Writes the encoded byte
+// count to out_written[0] and returns 1 on success, -3 when dst_cap is too
+// small, or -1 on invalid slice bounds / missing output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_packbits_encode(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    let n = src_len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() || cap > dst.len() {
+        return -1i32
+    }
+
+    let sp: u64 = 0u64
+    let dp: u64 = 0u64
+    while sp < n {
+        let b = src[sp]
+        let run: u64 = 1u64
+        while run < 128u64 && sp + run < n && src[sp + run] == b {
+            run += 1u64
+        }
+
+        if run >= 3u64 {
+            if cap - dp < 2u64 {
+                return -3i32
+            }
+            dst[dp] = (257u64 - run).to_u8()
+            dst[dp + 1u64] = b
+            dp += 2u64
+            sp += run
+        } else {
+            // Collect up to 128 literal bytes, stopping before a new run of 3.
+            let lit_len: u64 = 0u64
+            let scanning = true
+            while scanning && sp + lit_len < n && lit_len < 128u64 {
+                if lit_len > 0u64 {
+                    let at = sp + lit_len
+                    let c = src[at]
+                    if at + 2u64 < n && src[at + 1u64] == c && src[at + 2u64] == c {
+                        scanning = false
+                    }
+                }
+                if scanning {
+                    lit_len += 1u64
+                }
+            }
+            if cap - dp < 1u64 + lit_len {
+                return -3i32
+            }
+            dst[dp] = (lit_len - 1u64).to_u8()
+            dp += 1u64
+            let li: u64 = 0u64
+            while li < lit_len {
+                dst[dp + li] = src[sp + li]
+                li += 1u64
+            }
+            dp += lit_len
+            sp += lit_len
+        }
+    }
+
+    out_written[0] = dp.to_u32()
+    1i32
+}
+
+// ----------------------------------------------------------------------------
+// Standard PackBits byte-RLE decoder.
+//
+// Header 0..=127 copies the next header + 1 literal bytes; header 129..=255
+// repeats the next byte 257 - header times (2..=128); header 128 is a NOP.
+// Writes the decoded byte count to out_written[0] and returns 1 on success,
+// -2 on truncated input, -3 when dst_cap is too small, or -1 on invalid slice
+// bounds / missing output slot.
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn native_misc_packbits_decode(
+    src: [u8],
+    src_len: u32,
+    mut dst: [u8],
+    dst_cap: u32,
+    mut out_written: [u32],
+) -> i32 {
+    if out_written.len() < 1u64 {
+        return -1i32
+    }
+    let n = src_len.to_u64()
+    let cap = dst_cap.to_u64()
+    if n > src.len() || cap > dst.len() {
+        return -1i32
+    }
+
+    let sp: u64 = 0u64
+    let dp: u64 = 0u64
+    while sp < n {
+        let hdr = src[sp].to_u32()
+        sp += 1u64
+
+        if hdr < 128u32 {
+            let count = hdr.to_u64() + 1u64
+            if n - sp < count {
+                return -2i32
+            }
+            if cap - dp < count {
+                return -3i32
+            }
+            let li: u64 = 0u64
+            while li < count {
+                dst[dp + li] = src[sp + li]
+                li += 1u64
+            }
+            sp += count
+            dp += count
+        } else if hdr > 128u32 {
+            let count = (257u64 - hdr.to_u64())
+            if sp >= n {
+                return -2i32
+            }
+            if cap - dp < count {
+                return -3i32
+            }
+            let b = src[sp]
+            sp += 1u64
+            let ri: u64 = 0u64
+            while ri < count {
+                dst[dp + ri] = b
+                ri += 1u64
+            }
+            dp += count
+        }
+        // hdr == 128 is a NOP packet.
+    }
+
+    out_written[0] = dp.to_u32()
+    1i32
+}

@@ -1,0 +1,480 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Unit, Edge-Case, OOB & Zero-Alloc Budget Tests for gi_probe_oct_fast.blood
+// ============================================================================
+
+@inline
+@overflow(wrap)
+priv fn oct_t_approx(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) <= 1e-5f32
+}
+
+@inline
+@overflow(wrap)
+priv fn oct_t_dot3(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    ax * bx + ay * by + az * bz
+}
+
+@inline
+@overflow(wrap)
+priv fn oct_t_len3(x: f32, y: f32, z: f32) -> f32 {
+    std.f32.sqrt(x * x + y * y + z * z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oct_t_zero_alloc_encode(
+    norm_xyz: [f32],
+    mut out_uv2: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_oct_encode_f32_batch(norm_xyz, mut out_uv2, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oct_t_zero_alloc_decode(
+    uv2: [f32],
+    mut out_norm_xyz: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_oct_decode_f32_batch(uv2, mut out_norm_xyz, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oct_t_zero_alloc_pack(
+    norm_xyz: [f32],
+    mut out_u32: [u32],
+    count: u32,
+) -> i32 {
+    native_rsx_oct_pack_snorm16_batch(norm_xyz, mut out_u32, count)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn oct_t_zero_alloc_unpack(
+    packed_u32: [u32],
+    mut out_norm_xyz: [f32],
+    count: u32,
+) -> i32 {
+    native_rsx_oct_unpack_snorm16_batch(packed_u32, mut out_norm_xyz, count)
+}
+
+// ----------------------------------------------------------------------------
+// Cardinal axes round-trip: f32
+// ----------------------------------------------------------------------------
+
+test "gi_probe_oct f32 cardinal axes round-trip" {
+    let axes: [f32; 18] = [
+        1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+    ]
+    let uv: [f32; 12] = [0.0f32; 12]
+    let out: [f32; 18] = [0.0f32; 18]
+    assert native_rsx_oct_encode_f32_batch(axes, mut uv, 6u32) == 6i32
+    assert native_rsx_oct_decode_f32_batch(uv, mut out, 6u32) == 6i32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b = i * 3u64
+        let d = oct_t_dot3(
+            axes[b], axes[b + 1u64], axes[b + 2u64],
+            out[b], out[b + 1u64], out[b + 2u64],
+        )
+        assert d > 0.99999f32
+        assert oct_t_approx(
+            oct_t_len3(out[b], out[b + 1u64], out[b + 2u64]), 1.0f32,
+        )
+        i += 1u64
+    }
+
+    // +Z encodes to (0, 0) and decodes exactly back to +Z.
+    assert uv[8] == 0.0f32
+    assert uv[9] == 0.0f32
+    assert oct_t_approx(out[12], 0.0f32)
+    assert oct_t_approx(out[13], 0.0f32)
+    assert oct_t_approx(out[14], 1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Cardinal axes round-trip: SNORM16
+// ----------------------------------------------------------------------------
+
+test "gi_probe_oct snorm16 cardinal axes round-trip" {
+    let axes: [f32; 18] = [
+        1.0f32, 0.0f32, 0.0f32,
+        -1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, -1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, -1.0f32,
+    ]
+    let packed: [u32; 6] = [0xDEADBEEFu32; 6]
+    let out: [f32; 18] = [0.0f32; 18]
+    assert native_rsx_oct_pack_snorm16_batch(axes, mut packed, 6u32) == 6i32
+    assert native_rsx_oct_unpack_snorm16_batch(packed, mut out, 6u32) == 6i32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b = i * 3u64
+        let d = oct_t_dot3(
+            axes[b], axes[b + 1u64], axes[b + 2u64],
+            out[b], out[b + 1u64], out[b + 2u64],
+        )
+        assert d > 0.99999f32
+        assert oct_t_approx(
+            oct_t_len3(out[b], out[b + 1u64], out[b + 2u64]), 1.0f32,
+        )
+        i += 1u64
+    }
+
+    // Exact SNORM16 lane values: +X -> 32767, -X -> -32767, +Y -> 0x7FFF0000.
+    assert packed[0] == 0x00007FFFu32
+    assert packed[1] == 0x00008001u32
+    assert packed[2] == 0x7FFF0000u32
+    // +Z and -Z both pack with zero low/high lanes except folded -Z (1, 1).
+    assert packed[4] == 0x00000000u32
+    assert packed[5] == 0x7FFF7FFFu32
+}
+
+// ----------------------------------------------------------------------------
+// Octant diagonals round-trip: f32 and SNORM16
+// ----------------------------------------------------------------------------
+
+test "gi_probe_oct f32 octant diagonals round-trip" {
+    let signs: [f32; 24] = [
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, -1.0f32,
+        1.0f32, -1.0f32, 1.0f32,
+        1.0f32, -1.0f32, -1.0f32,
+        -1.0f32, 1.0f32, 1.0f32,
+        -1.0f32, 1.0f32, -1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, -1.0f32,
+    ]
+    let inv_sqrt3 = 1.0f32 / std.f32.sqrt(3.0f32)
+    let diag: [f32; 24] = [0.0f32; 24]
+    let i: u64 = 0u64
+    while i < 24u64 {
+        diag[i] = signs[i] * inv_sqrt3
+        i += 1u64
+    }
+
+    let uv: [f32; 16] = [0.0f32; 16]
+    let out: [f32; 24] = [0.0f32; 24]
+    assert native_rsx_oct_encode_f32_batch(diag, mut uv, 8u32) == 8i32
+    assert native_rsx_oct_decode_f32_batch(uv, mut out, 8u32) == 8i32
+
+    i = 0u64
+    while i < 8u64 {
+        let b = i * 3u64
+        let d = oct_t_dot3(
+            diag[b], diag[b + 1u64], diag[b + 2u64],
+            out[b], out[b + 1u64], out[b + 2u64],
+        )
+        assert d > 0.9999f32
+        assert oct_t_approx(
+            oct_t_len3(out[b], out[b + 1u64], out[b + 2u64]), 1.0f32,
+        )
+        i += 1u64
+    }
+}
+
+test "gi_probe_oct snorm16 octant diagonals round-trip" {
+    let signs: [f32; 24] = [
+        1.0f32, 1.0f32, 1.0f32,
+        1.0f32, 1.0f32, -1.0f32,
+        1.0f32, -1.0f32, 1.0f32,
+        1.0f32, -1.0f32, -1.0f32,
+        -1.0f32, 1.0f32, 1.0f32,
+        -1.0f32, 1.0f32, -1.0f32,
+        -1.0f32, -1.0f32, 1.0f32,
+        -1.0f32, -1.0f32, -1.0f32,
+    ]
+    let inv_sqrt3 = 1.0f32 / std.f32.sqrt(3.0f32)
+    let diag: [f32; 24] = [0.0f32; 24]
+    let i: u64 = 0u64
+    while i < 24u64 {
+        diag[i] = signs[i] * inv_sqrt3
+        i += 1u64
+    }
+
+    let packed: [u32; 8] = [0xDEADBEEFu32; 8]
+    let out: [f32; 24] = [0.0f32; 24]
+    assert native_rsx_oct_pack_snorm16_batch(diag, mut packed, 8u32) == 8i32
+    assert native_rsx_oct_unpack_snorm16_batch(packed, mut out, 8u32) == 8i32
+
+    i = 0u64
+    while i < 8u64 {
+        let b = i * 3u64
+        let d = oct_t_dot3(
+            diag[b], diag[b + 1u64], diag[b + 2u64],
+            out[b], out[b + 1u64], out[b + 2u64],
+        )
+        assert d > 0.9999f32
+        assert oct_t_approx(
+            oct_t_len3(out[b], out[b + 1u64], out[b + 2u64]), 1.0f32,
+        )
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Zero / NaN / degenerate normal fallback to (0, 0, 1)
+// ----------------------------------------------------------------------------
+
+test "gi_probe_oct zero and NaN normals fall back to +Z" {
+    let src: [f32; 15] = [
+        0.0f32, 0.0f32, 0.0f32,
+        std.f32.NAN, 0.0f32, 0.0f32,
+        0.0f32, std.f32.NAN, 0.0f32,
+        0.0f32, 0.0f32, std.f32.NAN,
+        1.0e-9f32, 0.0f32, 0.0f32,
+    ]
+    let uv: [f32; 10] = [9.0f32; 10]
+    let out: [f32; 15] = [9.0f32; 15]
+    assert native_rsx_oct_encode_f32_batch(src, mut uv, 5u32) == 5i32
+    assert native_rsx_oct_decode_f32_batch(uv, mut out, 5u32) == 5i32
+
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let uo = i * 2u64
+        assert uv[uo] == 0.0f32
+        assert uv[uo + 1u64] == 0.0f32
+        let no = i * 3u64
+        assert out[no] == 0.0f32
+        assert out[no + 1u64] == 0.0f32
+        assert out[no + 2u64] == 1.0f32
+        i += 1u64
+    }
+
+    let packed: [u32; 5] = [0xDEADBEEFu32; 5]
+    let out16: [f32; 15] = [9.0f32; 15]
+    assert native_rsx_oct_pack_snorm16_batch(src, mut packed, 5u32) == 5i32
+    assert native_rsx_oct_unpack_snorm16_batch(packed, mut out16, 5u32) == 5i32
+    i = 0u64
+    while i < 5u64 {
+        assert packed[i] == 0u32
+        let no = i * 3u64
+        assert out16[no] == 0.0f32
+        assert out16[no + 1u64] == 0.0f32
+        assert out16[no + 2u64] == 1.0f32
+        i += 1u64
+    }
+}
+
+test "gi_probe_oct decode NaN input and out-of-range clamping" {
+    // NaN components become (0, 0) -> +Z.
+    let nan_uv: [f32; 2] = [std.f32.NAN, std.f32.NAN]
+    let out: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_oct_decode_f32_batch(nan_uv, mut out, 1u32) == 1i32
+    assert oct_t_approx(out[0], 0.0f32)
+    assert oct_t_approx(out[1], 0.0f32)
+    assert oct_t_approx(out[2], 1.0f32)
+
+    // (2, -2) clamps to (1, -1) -> (0, 0, -1).
+    let clamp_uv: [f32; 2] = [2.0f32, -2.0f32]
+    assert native_rsx_oct_decode_f32_batch(clamp_uv, mut out, 1u32) == 1i32
+    assert oct_t_approx(out[0], 0.0f32)
+    assert oct_t_approx(out[1], 0.0f32)
+    assert oct_t_approx(out[2], -1.0f32)
+
+    // SNORM16 -32768 lanes clamp to -1.0 -> (0, 0, -1).
+    let packed: [u32; 1] = [0x80008000u32]
+    let out16: [f32; 3] = [9.0f32; 3]
+    assert native_rsx_oct_unpack_snorm16_batch(packed, mut out16, 1u32) == 1i32
+    assert oct_t_approx(out16[0], 0.0f32)
+    assert oct_t_approx(out16[1], 0.0f32)
+    assert oct_t_approx(out16[2], -1.0f32)
+}
+
+// ----------------------------------------------------------------------------
+// Bounds rejection (outputs must remain untouched)
+// ----------------------------------------------------------------------------
+
+test "gi_probe_oct encode f32 rejects OOB" {
+    let norm: [f32; 6] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_oct_encode_f32_batch(norm, mut out, 2u32) == 2i32
+    assert out[0] == 1.0f32
+    assert out[1] == 0.0f32
+
+    // Short input (needs 9 floats for count 3, only 6 present).
+    let guard: [f32; 8] = [-7.0f32; 8]
+    assert native_rsx_oct_encode_f32_batch(norm, mut guard, 3u32) == -1i32
+    assert guard[0] == -7.0f32
+    assert guard[7] == -7.0f32
+
+    // Short output (needs 6 floats for count 3, only 4 present).
+    let short_out: [f32; 4] = [-7.0f32; 4]
+    assert native_rsx_oct_encode_f32_batch(
+        norm, mut short_out, 3u32,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[3] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_oct_encode_f32_batch(
+        norm, mut guard, 0x80000000u32,
+    ) == -1i32
+    assert guard[0] == -7.0f32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [f32; 2] = [-7.0f32; 2]
+    assert native_rsx_oct_encode_f32_batch(
+        norm, mut zero_out, 0u32,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+}
+
+test "gi_probe_oct decode f32 rejects OOB" {
+    let uv: [f32; 4] = [
+        1.0f32, 0.0f32,
+        0.0f32, 1.0f32,
+    ]
+    let out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_oct_decode_f32_batch(uv, mut out, 2u32) == 2i32
+    assert out[0] == 1.0f32
+
+    // Short input (needs 6 floats for count 3, only 4 present).
+    let guard: [f32; 9] = [-7.0f32; 9]
+    assert native_rsx_oct_decode_f32_batch(uv, mut guard, 3u32) == -1i32
+    assert guard[0] == -7.0f32
+    assert guard[8] == -7.0f32
+
+    // Short output (needs 9 floats for count 3, only 6 present).
+    let short_out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_oct_decode_f32_batch(
+        uv, mut short_out, 3u32,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[5] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_oct_decode_f32_batch(
+        uv, mut guard, 0x80000000u32,
+    ) == -1i32
+    assert guard[0] == -7.0f32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_oct_decode_f32_batch(
+        uv, mut zero_out, 0u32,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+}
+
+test "gi_probe_oct pack snorm16 rejects OOB" {
+    let norm: [f32; 6] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+    ]
+    let out: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert native_rsx_oct_pack_snorm16_batch(norm, mut out, 2u32) == 2i32
+    assert out[0] == 0x00007FFFu32
+
+    // Short input (needs 9 floats for count 3, only 6 present).
+    let guard: [u32; 3] = [0xDEADBEEFu32; 3]
+    assert native_rsx_oct_pack_snorm16_batch(norm, mut guard, 3u32) == -1i32
+    assert guard[0] == 0xDEADBEEFu32
+    assert guard[2] == 0xDEADBEEFu32
+
+    // Short output (needs 3 words for count 3, only 2 present).
+    let short_out: [u32; 2] = [0xDEADBEEFu32; 2]
+    assert native_rsx_oct_pack_snorm16_batch(
+        norm, mut short_out, 3u32,
+    ) == -1i32
+    assert short_out[0] == 0xDEADBEEFu32
+    assert short_out[1] == 0xDEADBEEFu32
+
+    // count beyond i32 return range.
+    assert native_rsx_oct_pack_snorm16_batch(
+        norm, mut guard, 0x80000000u32,
+    ) == -1i32
+    assert guard[0] == 0xDEADBEEFu32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [u32; 1] = [0xDEADBEEFu32; 1]
+    assert native_rsx_oct_pack_snorm16_batch(
+        norm, mut zero_out, 0u32,
+    ) == 0i32
+    assert zero_out[0] == 0xDEADBEEFu32
+}
+
+test "gi_probe_oct unpack snorm16 rejects OOB" {
+    let packed: [u32; 2] = [0x00007FFFu32, 0x7FFF0000u32]
+    let out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_oct_unpack_snorm16_batch(packed, mut out, 2u32) == 2i32
+    assert out[0] == 1.0f32
+
+    // Short input (needs 3 words for count 3, only 2 present).
+    let guard: [f32; 9] = [-7.0f32; 9]
+    assert native_rsx_oct_unpack_snorm16_batch(
+        packed, mut guard, 3u32,
+    ) == -1i32
+    assert guard[0] == -7.0f32
+    assert guard[8] == -7.0f32
+
+    // Short output (needs 9 floats for count 3, only 6 present).
+    let short_out: [f32; 6] = [-7.0f32; 6]
+    assert native_rsx_oct_unpack_snorm16_batch(
+        packed, mut short_out, 3u32,
+    ) == -1i32
+    assert short_out[0] == -7.0f32
+    assert short_out[5] == -7.0f32
+
+    // count beyond i32 return range.
+    assert native_rsx_oct_unpack_snorm16_batch(
+        packed, mut guard, 0x80000000u32,
+    ) == -1i32
+    assert guard[0] == -7.0f32
+
+    // count == 0 succeeds and writes nothing.
+    let zero_out: [f32; 3] = [-7.0f32; 3]
+    assert native_rsx_oct_unpack_snorm16_batch(
+        packed, mut zero_out, 0u32,
+    ) == 0i32
+    assert zero_out[0] == -7.0f32
+}
+
+// ----------------------------------------------------------------------------
+// Zero-allocation budget checks
+// ----------------------------------------------------------------------------
+
+test "gi_probe_oct kernels run under @budget(max_heap_allocs: 0)" {
+    let norm: [f32; 6] = [
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+    ]
+
+    // Encode -> decode (f32).
+    let uv: [f32; 4] = [0.0f32; 4]
+    assert oct_t_zero_alloc_encode(norm, mut uv, 2u32) == 2i32
+    assert uv[0] == 0.0f32
+    assert uv[1] == 0.0f32
+    assert uv[2] == 1.0f32
+    assert uv[3] == 0.0f32
+
+    let decoded: [f32; 6] = [0.0f32; 6]
+    assert oct_t_zero_alloc_decode(uv, mut decoded, 2u32) == 2i32
+    assert oct_t_approx(decoded[2], 1.0f32)
+    assert oct_t_approx(decoded[3], 1.0f32)
+    assert oct_t_approx(decoded[4], 0.0f32)
+
+    // Pack -> unpack (SNORM16).
+    let packed: [u32; 2] = [0u32; 2]
+    assert oct_t_zero_alloc_pack(norm, mut packed, 2u32) == 2i32
+    assert packed[0] == 0x00000000u32
+    assert packed[1] == 0x00007FFFu32
+
+    let unpacked: [f32; 6] = [0.0f32; 6]
+    assert oct_t_zero_alloc_unpack(packed, mut unpacked, 2u32) == 2i32
+    assert oct_t_approx(unpacked[2], 1.0f32)
+    assert oct_t_approx(unpacked[3], 1.0f32)
+    assert oct_t_approx(unpacked[4], 0.0f32)
+}

@@ -1,0 +1,302 @@
+namespace ps3_rsx_backend
+
+// ============================================================================
+// Portable RSX octahedral normal encoding / decoding (f32 and SNORM16)
+//
+// 100% hardware-agnostic, zero-allocation implementations using only portable
+// `std.f32`, `std.u32` and `std.i32` operations. No architecture- or
+// vendor-specific intrinsics are used, and every public kernel is annotated
+// with `@overflow(wrap)` and `@budget(max_heap_allocs: 0)`.
+//
+//   1. Octahedral encode f32: L1 projection of the normal onto the octahedron,
+//      folding the negative-Z hemisphere. NaN normals and degenerate normals
+//      with |x| + |y| + |z| < 1e-6 encode as (0, 0) (the +Z pole).
+//   2. Octahedral decode f32: inverse fold, clamping inputs to [-1, 1]
+//      (NaN -> 0) and normalizing the result to unit length.
+//   3. SNORM16 pack: octahedral encode, then quantize each component to
+//      signed 16-bit [-32767, 32767] and pack into one u32 word:
+//      `((uy as u16) as u32) << 16 | ((ux as u16) as u32)`.
+//   4. SNORM16 unpack: sign-extend each 16-bit lane, divide by 32767 and
+//      clamp to [-1, 1], then octahedral-decode to a unit normal.
+//
+// All slice bounds are validated before any output is written. Kernels return
+// -1 on invalid arguments / OOB and leave caller buffers untouched on error.
+// ============================================================================
+
+priv const oct_k_EPSILON: f32 = 1e-6f32
+priv const oct_k_SNORM16_MAX: f32 = 32767.0f32
+
+// ----------------------------------------------------------------------------
+// sign_not_zero maps zero to +1 so the octahedron fold stays continuous on
+// the negative hemisphere.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0f32 {
+        1.0f32
+    } else {
+        -1.0f32
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Encode one normal to octahedral (ox, oy) in [-1, 1].
+//
+// NaN components or a degenerate L1 length (< 1e-6) fall back to the +Z pole,
+// which encodes as (0, 0).
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_encode_one(x: f32, y: f32, z: f32) -> (f32, f32) {
+    if std.f32.is_nan(x) || std.f32.is_nan(y) || std.f32.is_nan(z) {
+        return (0.0f32, 0.0f32)
+    }
+    let l1 = std.f32.abs(x) + std.f32.abs(y) + std.f32.abs(z)
+    if l1 < oct_k_EPSILON {
+        return (0.0f32, 0.0f32)
+    }
+    let inv_l1 = 1.0f32 / l1
+    let px = x * inv_l1
+    let py = y * inv_l1
+    let pz = z * inv_l1
+    if pz < 0.0f32 {
+        let ox = (1.0f32 - std.f32.abs(py)) * oct_k_sign_not_zero(px)
+        let oy = (1.0f32 - std.f32.abs(px)) * oct_k_sign_not_zero(py)
+        (ox, oy)
+    } else {
+        (px, py)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Decode octahedral (u, v) in [-1, 1] to a unit normal.
+//
+// NaN components map to 0 and all inputs are clamped to [-1, 1] before the
+// inverse fold and normalization.
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_decode_one(u: f32, v: f32) -> (f32, f32, f32) {
+    let uu: f32 = if std.f32.is_nan(u) {
+        0.0f32
+    } else {
+        std.f32.clamp(u, -1.0f32, 1.0f32)
+    }
+    let vv: f32 = if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        std.f32.clamp(v, -1.0f32, 1.0f32)
+    }
+    let z = 1.0f32 - std.f32.abs(uu) - std.f32.abs(vv)
+    let x: f32 = if z < 0.0f32 {
+        (1.0f32 - std.f32.abs(vv)) * oct_k_sign_not_zero(uu)
+    } else {
+        uu
+    }
+    let y: f32 = if z < 0.0f32 {
+        (1.0f32 - std.f32.abs(uu)) * oct_k_sign_not_zero(vv)
+    } else {
+        vv
+    }
+    let inv_len = 1.0f32 / std.f32.sqrt(x * x + y * y + z * z)
+    (x * inv_len, y * inv_len, z * inv_len)
+}
+
+// ----------------------------------------------------------------------------
+// Quantize a value in [-1, 1] (NaN -> 0) to signed 16-bit [-32767, 32767].
+// ----------------------------------------------------------------------------
+@inline(always)
+@overflow(wrap)
+priv fn oct_k_quantize_snorm16(v: f32) -> i32 {
+    let c: f32 = if std.f32.is_nan(v) {
+        0.0f32
+    } else {
+        std.f32.clamp(v, -1.0f32, 1.0f32)
+    }
+    let q = std.f32.round(c * oct_k_SNORM16_MAX).to_i32()
+    if q < -32767i32 {
+        -32767i32
+    } else if q > 32767i32 {
+        32767i32
+    } else {
+        q
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Batch octahedral encode: xyz normals -> uv pairs (f32).
+//
+// Returns `count as i32` on success, or -1 when `count` exceeds the i32
+// range, `norm_xyz.len() < count * 3`, or `out_uv2.len() < count * 2`
+// (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_oct_encode_f32_batch(
+    norm_xyz: [f32],
+    mut out_uv2: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 3u64 > norm_xyz.len() || n * 2u64 > out_uv2.len() {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let (ox, oy) = oct_k_encode_one(
+            norm_xyz[base],
+            norm_xyz[base + 1u64],
+            norm_xyz[base + 2u64],
+        )
+        let obase = i * 2u64
+        out_uv2[obase] = ox
+        out_uv2[obase + 1u64] = oy
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Batch octahedral decode: uv pairs (f32) -> unit xyz normals.
+//
+// Returns `count as i32` on success, or -1 when `count` exceeds the i32
+// range, `uv2.len() < count * 2`, or `out_norm_xyz.len() < count * 3`
+// (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_oct_decode_f32_batch(
+    uv2: [f32],
+    mut out_norm_xyz: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 2u64 > uv2.len() || n * 3u64 > out_norm_xyz.len() {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let ibase = i * 2u64
+        let (nx, ny, nz) = oct_k_decode_one(uv2[ibase], uv2[ibase + 1u64])
+        let obase = i * 3u64
+        out_norm_xyz[obase] = nx
+        out_norm_xyz[obase + 1u64] = ny
+        out_norm_xyz[obase + 2u64] = nz
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Batch SNORM16 pack: xyz normals -> packed u32 words.
+//
+// Each word stores the octahedral (ox, oy) quantized to signed 16-bit
+// [-32767, 32767] in the low and high 16-bit lanes respectively. NaN or
+// degenerate normals fall back to +Z, packing as 0.
+//
+// Returns `count as i32` on success, or -1 when `count` exceeds the i32
+// range, `norm_xyz.len() < count * 3`, or `out_u32.len() < count`
+// (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_oct_pack_snorm16_batch(
+    norm_xyz: [f32],
+    mut out_u32: [u32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n * 3u64 > norm_xyz.len() || n > out_u32.len() {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let base = i * 3u64
+        let (ox, oy) = oct_k_encode_one(
+            norm_xyz[base],
+            norm_xyz[base + 1u64],
+            norm_xyz[base + 2u64],
+        )
+        let qx = oct_k_quantize_snorm16(ox)
+        let qy = oct_k_quantize_snorm16(oy)
+        let lx = (qx & 0xFFFFi32).to_u32()
+        let ly = (qy & 0xFFFFi32).to_u32()
+        out_u32[i] = lx | (ly << 16u32)
+        i += 1u64
+    }
+    n.to_i32()
+}
+
+// ----------------------------------------------------------------------------
+// Batch SNORM16 unpack: packed u32 words -> unit xyz normals.
+//
+// Low and high 16-bit lanes are sign-extended, divided by 32767 and clamped
+// to [-1, 1], then octahedral-decoded to unit length.
+//
+// Returns `count as i32` on success, or -1 when `count` exceeds the i32
+// range, `packed_u32.len() < count`, or `out_norm_xyz.len() < count * 3`
+// (nothing written on error).
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_rsx_oct_unpack_snorm16_batch(
+    packed_u32: [u32],
+    mut out_norm_xyz: [f32],
+    count: u32,
+) -> i32 {
+    let n = count.to_u64()
+    if n > 0x7FFFFFFFu64 {
+        return -1i32
+    }
+    if n > packed_u32.len() || n * 3u64 > out_norm_xyz.len() {
+        return -1i32
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let word = packed_u32[i]
+        let lo = word & 0xFFFFu32
+        let hi = (word >> 16u32) & 0xFFFFu32
+        let sx: i32 = if lo >= 32768u32 {
+            lo.to_i32() - 65536i32
+        } else {
+            lo.to_i32()
+        }
+        let sy: i32 = if hi >= 32768u32 {
+            hi.to_i32() - 65536i32
+        } else {
+            hi.to_i32()
+        }
+        let u = std.f32.clamp(
+            sx.to_f32() / oct_k_SNORM16_MAX,
+            -1.0f32,
+            1.0f32,
+        )
+        let v = std.f32.clamp(
+            sy.to_f32() / oct_k_SNORM16_MAX,
+            -1.0f32,
+            1.0f32,
+        )
+        let (nx, ny, nz) = oct_k_decode_one(u, v)
+        let obase = i * 3u64
+        out_norm_xyz[obase] = nx
+        out_norm_xyz[obase + 1u64] = ny
+        out_norm_xyz[obase + 2u64] = nz
+        i += 1u64
+    }
+    n.to_i32()
+}

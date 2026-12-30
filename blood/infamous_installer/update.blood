@@ -918,7 +918,53 @@ priv fn should_preserve_user_rel(rel: str) -> bool {
         || top == "infamous (europe) (fr,de,es,it,nl)"
 }
 
-priv fn copy_bundle_tree(src_dir: str, dst_dir: str, rel_prefix: str) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
+/// Removes Windows `.old` rename-aside leftovers from a previous launcher/runtime update.
+pub fn cleanup_old_update_files(root: str) needs { std.sys.Fs, std.sys.Process } {
+    let r = if root.len() > 0u64 { root.clone() } else { "." }
+    let rels: Vec<str> = [
+        "inFamous.exe.old",
+        "SDL3.dll.old",
+        "inFamous Setup.exe.old",
+        "installer/infamous-installer.exe.old",
+        "infamous-recomp/ps3_blood_bridge.dll.old",
+        "infamous-blood.old",
+    ]
+    for i in 0u64..rels.len() {
+        let p = infamous_installer.util.join_slash(r, rels[i])
+        if infamous_installer.util.is_file(p) {
+            infamous_installer.util.remove_file_quiet(p)
+        }
+    }
+    if (try std.sys.Process.self_path()).ok() is .Some(me) {
+        let me_old = "$me.old"
+        if infamous_installer.util.is_file(me_old) {
+            infamous_installer.util.remove_file_quiet(me_old)
+        }
+    }
+}
+
+priv fn is_root_launcher_rel(rel: str) -> bool {
+    let l = infamous_installer.util.lower_ascii(rel)
+    l == "infamous.exe" || l == "infamous"
+}
+
+priv fn replace_binary_safe(src: str, dst: str) needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
+    if infamous_installer.util.is_file(dst) {
+        if ps3_core.is_windows() {
+            let old_dst = "$dst.old"
+            infamous_installer.util.remove_file_quiet(old_dst)
+            let _ = try std.sys.Fs.rename(dst, old_dst)
+        } else {
+            infamous_installer.util.remove_file_quiet(dst)
+        }
+    }
+    let _ = infamous_installer.util.copy_file(src, dst)?
+    if !ps3_core.is_windows() {
+        let _ = infamous_installer.util.capture_cmd("chmod", ["755", dst.clone()], "")
+    }
+}
+
+priv fn copy_bundle_tree(src_dir: str, dst_dir: str, rel_prefix: str, skip_root_launcher: bool) -> u64 needs { std.sys.Fs } fails { infamous_installer.util.InstallError } {
     let entries = std.sys.Fs.list(src_dir) catch {
         e => fail infamous_installer.util.err("listing $src_dir: ${infamous_installer.util.io_err_msg(e)}")
     }
@@ -928,13 +974,14 @@ priv fn copy_bundle_tree(src_dir: str, dst_dir: str, rel_prefix: str) -> u64 nee
         if name == "." || name == ".." { continue }
         let rel = if rel_prefix.len() == 0 { name.clone() } else { "$rel_prefix/$name" }
         if should_preserve_user_rel(rel) { continue }
+        if skip_root_launcher && is_root_launcher_rel(rel) { continue }
         let sp = infamous_installer.util.join_slash(src_dir, name)
         let dp = infamous_installer.util.join_slash(dst_dir, name)
         if infamous_installer.util.is_dir(sp) {
             std.sys.Fs.make_dir_all(dp) catch {
                 e => fail infamous_installer.util.err("creating $dp: ${infamous_installer.util.io_err_msg(e)}")
             }
-            copied += copy_bundle_tree(sp, dp, rel)?
+            copied += copy_bundle_tree(sp, dp, rel, false)?
         } else if infamous_installer.util.is_file(sp) {
             let l = infamous_installer.util.lower_ascii(dp)
             if infamous_installer.util.is_file(dp) {
@@ -955,6 +1002,7 @@ priv fn copy_bundle_tree(src_dir: str, dst_dir: str, rel_prefix: str) -> u64 nee
 
 /// Downloads a portable update bundle (.zip or .tar.gz) from uwucammie.com, verifies SHA-256
 /// if provided, extracts via built-in tar, and safely overlays non-user files into `root`.
+/// Replaces the running launcher binary last and ensures Linux executable bits are set.
 pub fn apply_portable_bundle(root: str, art: VpsArtifact, version: str, commit: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { infamous_installer.util.InstallError } {
     let work = infamous_installer.util.join_slash(root, ".installer/update-bundle")
     infamous_installer.util.remove_tree_quiet(work)
@@ -973,7 +1021,7 @@ pub fn apply_portable_bundle(root: str, art: VpsArtifact, version: str, commit: 
     }
     let tar_prog = if ps3_core.is_windows() { "tar.exe" } else { "tar" }
     let _ = infamous_installer.util.run_cmd(tar_prog, ["-xf", archive.clone(), "-C", extract_dir.clone()], "")?
-    // Handle single top-level directory inside archive (e.g. inFAMOUSreborn-1.2.7-win64/...).
+    // Handle single top-level directory inside archive (e.g. inFAMOUSreborn-1.2.11-win64/...).
     let copy_root = extract_dir.clone()
     let top_entries = std.sys.Fs.list(extract_dir) catch { _ => [] }
     let non_dot: Vec<str> = []
@@ -987,7 +1035,37 @@ pub fn apply_portable_bundle(root: str, art: VpsArtifact, version: str, commit: 
             copy_root = candidate
         }
     }
-    let n = copy_bundle_tree(copy_root, root, "")?
+    // Pass 1: copy all supporting runtime, DLL, bridge, installer, and source files first.
+    let n = copy_bundle_tree(copy_root, root, "", true)?
+    if !ps3_core.is_windows() {
+        let inst_bin = infamous_installer.util.join_slash(root, "installer/infamous-installer")
+        if infamous_installer.util.is_file(inst_bin) {
+            let _ = infamous_installer.util.capture_cmd("chmod", ["755", inst_bin], "")
+        }
+    }
+    // Pass 2: replace the launcher executable last so partial failures never leave a mismatched launcher.
+    let launcher_name = if ps3_core.is_windows() { "inFamous.exe" } else { "inFamous" }
+    let src_launcher = infamous_installer.util.join_slash(copy_root, launcher_name)
+    if infamous_installer.util.is_file(src_launcher) {
+        let dst_launcher = infamous_installer.util.join_slash(root, launcher_name)
+        replace_binary_safe(src_launcher, dst_launcher)?
+        n += 1
+        // If invoked under an alternate launcher binary name (e.g. infamous-blood on Linux), update it too.
+        if (try std.sys.Process.self_path()).ok() is .Some(me) {
+            let me_norm = infamous_installer.util.to_forward_slashes(infamous_installer.util.strip_win_verbatim(me))
+            let dst_norm = infamous_installer.util.to_forward_slashes(infamous_installer.util.strip_win_verbatim(dst_launcher))
+            let me_low = infamous_installer.util.lower_ascii(me_norm)
+            if me_low != infamous_installer.util.lower_ascii(dst_norm)
+                && !me_low.ends_with("infamous-installer")
+                && !me_low.ends_with("infamous-installer.exe")
+                && !me_low.ends_with("infamous-setup.exe")
+                && !me_low.ends_with("infamous setup.exe")
+                && !me_low.ends_with("infamous.setup.exe")
+            {
+                let _ = try replace_binary_safe(src_launcher, me)
+            }
+        }
+    }
     let st = UpdateState.load(root)
     let stamp = if commit.len() > 0 { commit } else { "v$version" }
     save_state(root, stamp, st.files)?

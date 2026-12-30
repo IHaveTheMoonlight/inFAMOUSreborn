@@ -2422,6 +2422,75 @@ priv fn launcher_update_check(mut ui: InfamousUi, self_dir: str, timeout_sec: u6
     }
 }
 
+priv fn sync_custom_launcher_binary(root: str, win: bool) needs { std.sys.Fs, std.sys.Process } {
+    let launcher_name = if win { "inFamous.exe" } else { "inFamous" }
+    let updated = host_path_join(root, launcher_name, win)
+    if !((try std.sys.Fs.exists(updated)).ok() ?? false) {
+        return
+    }
+    if (try std.sys.Process.self_path()).ok() is .Some(me) {
+        let me_norm = infamous_installer.util.to_forward_slashes(infamous_installer.util.strip_win_verbatim(me))
+        let upd_norm = infamous_installer.util.to_forward_slashes(infamous_installer.util.strip_win_verbatim(updated))
+        if infamous_installer.util.lower_ascii(me_norm) != infamous_installer.util.lower_ascii(upd_norm) {
+            if win {
+                let old_me = "$me.old"
+                infamous_installer.util.remove_file_quiet(old_me)
+                let _ = try std.sys.Fs.rename(me, old_me)
+            } else {
+                infamous_installer.util.remove_file_quiet(me)
+            }
+            let _ = try infamous_installer.util.copy_file(updated, me)
+            if !win {
+                let _ = infamous_installer.util.capture_cmd("chmod", ["755", me], "")
+            }
+        }
+    }
+}
+
+priv fn relaunch_updated_launcher(self_dir: str, win: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let root = if self_dir.len() > 0u64 { self_dir.clone() } else { "." }
+    let target = ""
+    if (try std.sys.Process.self_path()).ok() is .Some(me) {
+        if me.len() > 0u64 && ((try std.sys.Fs.exists(me)).ok() ?? false) {
+            target = me
+        }
+    }
+    if target.len() == 0u64 {
+        let fallback = host_path_join(root, if win { "inFamous.exe" } else { "inFamous" }, win)
+        if (try std.sys.Fs.exists(fallback)).ok() ?? false {
+            target = fallback
+        }
+    }
+    if target.len() == 0u64 {
+        return false
+    }
+    if win {
+        let raw = "/c start \"\" \"$target\""
+        let rcmd = std.sys.Command {
+            program: "cmd.exe",
+            args: [],
+            cwd: root,
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 0u64,
+            raw_win_args: .Some(raw),
+        }
+        return (try std.sys.Process.run_status(rcmd)).ok() is .Some(_)
+    }
+    let lcmd = std.sys.Command {
+        program: "sh",
+        args: ["-c", "nohup \"$1\" >/dev/null 2>&1 &", "_", target],
+        cwd: root,
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    (try std.sys.Process.run_status(lcmd)).ok() is .Some(_)
+}
+
 priv fn launcher_update_install(
     ren: u64,
     tex: u64,
@@ -2430,7 +2499,7 @@ priv fn launcher_update_install(
     rows: [LauncherRow],
     assets: InfamousAssets,
     self_dir: str,
-) needs { std.sys.Env, std.sys.Fs, std.sys.Process, Sdl3 } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, Sdl3 } {
     let win = ps3_core.is_windows()
     let root = if self_dir.len() > 0u64 { self_dir.clone() } else { "." }
     let inst_name = if win { "installer/infamous-installer.exe" } else { "installer/infamous-installer" }
@@ -2442,7 +2511,7 @@ priv fn launcher_update_install(
     ui_set_progress(mut ui, "Preparing update v${ui.update_ver}...", "Step 1/3", 0.15f32, false)
     present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
 
-    // Preferred path: delta update via infamous-installer
+    // Preferred path: update launcher + runtime + rebuild via infamous-installer
     if has_inst && has_toml && has_tree {
         ui_set_progress(mut ui, "Downloading & applying v${ui.update_ver}...", "Step 2/3", 0.45f32, false)
         present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
@@ -2473,24 +2542,25 @@ priv fn launcher_update_install(
                     .Unknown => false,
                 }
                 if ok {
-                    ui_set_progress(mut ui, "Update v${ui.update_ver} installed!", "Done", 1.0f32, false)
+                    sync_custom_launcher_binary(root, win)
+                    ui_set_progress(mut ui, "Updated to v${ui.update_ver}! Relaunching...", "Done", 1.0f32, false)
                     present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
                     ui.update_state = 4i32
-                    ui_set_toast(mut ui, "Updated to v${ui.update_ver}! Restart launcher to finish.")
+                    ui_set_toast(mut ui, "Updated to v${ui.update_ver}! Restarting launcher...")
                     ui_clear_progress(mut ui)
-                    return
+                    return true
                 }
             }
             .Err(_) => {}
         }
     }
 
-    // Fallback path: download & SHA-256 verify platform portable bundle
+    // Direct self-update path: download & SHA-256 verify platform portable bundle
     if ui.update_dl_url.len() == 0u64 {
         ui_clear_progress(mut ui)
         ui.update_state = 3i32
         ui_set_toast(mut ui, "No update bundle available for this platform")
-        return
+        return false
     }
     let size_lbl = if ui.update_dl_size > 0u64 {
         infamous_installer.util.human_bytes(ui.update_dl_size)
@@ -2510,10 +2580,12 @@ priv fn launcher_update_install(
     }
     match res {
         .Ok(_) => {
-            ui_set_progress(mut ui, "Installed v${ui.update_ver}!", "Done", 1.0f32, false)
+            ui_set_progress(mut ui, "Installed v${ui.update_ver}! Relaunching...", "Done", 1.0f32, false)
             present_launcher_now(ren, tex, mut fb, mut ui, rows, assets)
             ui.update_state = 4i32
-            ui_set_toast(mut ui, "Installed v${ui.update_ver}! Restart launcher to finish.")
+            ui_set_toast(mut ui, "Installed v${ui.update_ver}! Restarting launcher...")
+            ui_clear_progress(mut ui)
+            return true
         }
         .Err(msg) => {
             ui.update_state = 3i32
@@ -2521,6 +2593,7 @@ priv fn launcher_update_install(
         }
     }
     ui_clear_progress(mut ui)
+    false
 }
 
 priv fn detect_launcher_exe_ok(self_dir: str, win: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -2533,6 +2606,7 @@ priv fn detect_launcher_exe_ok(self_dir: str, win: bool) -> bool needs { std.sys
 pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Sdl3 } {
     let win_os = ps3_core.is_windows()
     let self_dir = launcher_self_dir()
+    infamous_installer.update.cleanup_old_update_files(self_dir)
     let settings_path = resolve_settings_ini_path(self_dir, win_os)
     let (resolved_elf, elf_found) = resolve_launcher_elf(elf_path, self_dir)
     let rows = build_launcher_rows()
@@ -2944,8 +3018,13 @@ pub fn run_launcher(elf_path: str, auto_play_frames: u64) -> LauncherOutcome nee
             ui.focus_stage = false
         } else if act_id == HIT_UPDATE {
             if ui.update_state == 2i32 {
-                launcher_update_install(ren, tex, mut fb, mut ui, rows.view_of(), assets, self_dir)
+                let updated_ok = launcher_update_install(ren, tex, mut fb, mut ui, rows.view_of(), assets, self_dir)
+                if updated_ok && relaunch_updated_launcher(self_dir, win_os) {
+                    Sdl3.destroy_texture(tex)
+                    return .Quit
+                }
             } else if ui.update_state == 4i32 {
+                let _ = relaunch_updated_launcher(self_dir, win_os)
                 Sdl3.destroy_texture(tex)
                 return .Quit
             } else {

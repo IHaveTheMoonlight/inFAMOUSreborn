@@ -1,0 +1,833 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Portable pure-memory Blood kernel for PPU func_001167C8
+//
+// Reference: infamous-recomp/ppu_native_hot.h (ppu_native_001167C8, inFamous
+// BCES00220).  The lifted function is a per-frame RSX/GCM command-ring and
+// fence helper that mixes guest-memory updates with eight external callees and
+// one LV2 wait syscall.
+//
+// This kernel ports every guest-memory read, write, wrapping address/bit
+// computation and branch 1:1 into a small zero-allocation state machine:
+//
+//   let mut st = native_ppu_001167c8_init(base_ea, flag_r4, toc_ea)
+//   let call = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+//   while call.code != PPU_001167C8_DONE && call.code != PPU_001167C8_OOB {
+//       // invoke the external callee / wait syscall named by call.code,
+//       // applying its side effects to vm, then resume with its return value
+//       call = native_ppu_001167c8_step(mut vm, mut st, callee_ret)
+//   }
+//
+// All guest accesses are big-endian and bounds-checked against `vm` before
+// any store in that step.  No hardware-specific layout or host-endian access
+// is assumed.  The ABI stack-frame save and the transient stack scratch used
+// to assemble the four bytes read at global+0x4880 are value-preserving
+// plumbing and are folded into a single big-endian u32 read.
+//
+// Guest layout (all words are big-endian):
+//   base (r3 input) fields:
+//     +0x6C  u32  ping-pong selector, toggled at exit
+//     +0x6D0 u32  current 0x170-byte slot index
+//     +0x70  u32  outstanding/limit counter (reset to 0 on entry paths)
+//     +0x78  u32  written with the cached +0x85C value at exit
+//     +0x7C  u32  fence sequence number (incremented before 00184A80)
+//     +0x850 u32  slot pointer (base+0x6E0 is the uninitialized sentinel)
+//     +0x85C u32  cached value passed as the second command argument
+//     +0x868 u32  counter limit compared against +0x70
+//     slot[idx] = base + 0x3F0 + idx * 0x170
+//       +0x00 / +0x08 / +0x60 fields are read by callers/callees
+//   toc_ea + 0xFFFF81FC -> global pointer r30 (all additions wrap as u32)
+//   global fields:
+//     -0x7FB0 -> ptr -> ptr -> +8  fence timestamp read in the wait loop
+//     -0x7FBC -> arg passed to 00184A80
+//     -0x7FE4 -> ptr -> +0x34 base added to the rotated command offset
+//     -0x7FB4 -> ptr -> +0x10 handle passed to 0025EDF8
+//     -0x7FF8 -> ptr -> bytes at +0x4880..+0x4883 packed into the 00197A18 arg
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// Return status codes
+// ----------------------------------------------------------------------------
+pub const PPU_001167C8_DONE: i32 = 0i32
+pub const PPU_001167C8_OOB: i32 = -1i32
+
+pub const PPU_001167C8_CALL_00196558: i32 = 1i32
+pub const PPU_001167C8_CALL_00184A80: i32 = 2i32
+pub const PPU_001167C8_CALL_003AA840: i32 = 3i32
+pub const PPU_001167C8_CALL_003AA778: i32 = 4i32
+pub const PPU_001167C8_CALL_00116570: i32 = 5i32
+pub const PPU_001167C8_CALL_00197BD0: i32 = 6i32
+pub const PPU_001167C8_CALL_0025EDF8: i32 = 7i32
+pub const PPU_001167C8_CALL_00197A18: i32 = 8i32
+pub const PPU_001167C8_WAIT_SYSCALL: i32 = 9i32
+
+// ----------------------------------------------------------------------------
+// Persistent kernel state (mirrors the lifted callee-saved locals)
+// ----------------------------------------------------------------------------
+@derive(Copy)
+pub struct Ppujob1167c8State {
+    pub base_ea: u32
+    pub flag_r4: u32
+    pub toc_ea: u32
+    pub global_ea: u32
+    pub phase: u32
+    pub r26_val: u32
+    pub r28_ptr: u32
+    pub r29_ptr: u32
+}
+
+// ----------------------------------------------------------------------------
+// External-boundary result.  Fields carry the exact argument values the
+// lifted body places in the callee register slots.  `arg3` is sign-extended
+// where the lifted body sign-extends a 32-bit sequence number.
+// ----------------------------------------------------------------------------
+@derive(Copy)
+pub struct Ppujob1167c8Call {
+    pub code: i32
+    pub arg0: u64
+    pub arg1: u64
+    pub arg2: u64
+    pub arg3: u64
+    pub arg4: u64
+    pub arg5: u64
+    pub syscall_nr: u64
+}
+
+// Internal resume phases (not part of the public boundary API).
+priv const JOB_PHASE_ENTRY: u32 = 0u32
+priv const JOB_PHASE_AFTER_HEAD_CALL: u32 = 1u32
+priv const JOB_PHASE_FAST_START: u32 = 2u32
+priv const JOB_PHASE_WAIT_CHECK: u32 = 3u32
+priv const JOB_PHASE_AFTER_00184A80: u32 = 4u32
+priv const JOB_PHASE_AFTER_003AA840: u32 = 5u32
+priv const JOB_PHASE_AFTER_003AA778: u32 = 6u32
+priv const JOB_PHASE_AFTER_00116570: u32 = 7u32
+priv const JOB_PHASE_AFTER_00197BD0_SLOW: u32 = 8u32
+priv const JOB_PHASE_AFTER_0025EDF8_SLOW: u32 = 9u32
+priv const JOB_PHASE_AFTER_00196558_SLOW_SLOT: u32 = 10u32
+priv const JOB_PHASE_AFTER_00196558_SLOW_HEAD: u32 = 11u32
+priv const JOB_PHASE_AFTER_00197BD0_INIT: u32 = 12u32
+priv const JOB_PHASE_AFTER_0025EDF8_INIT: u32 = 13u32
+priv const JOB_PHASE_AFTER_00197A18_INIT: u32 = 14u32
+priv const JOB_PHASE_AFTER_00196558_INIT_SLOT: u32 = 15u32
+priv const JOB_PHASE_DONE: u32 = 0xFFFFu32
+
+priv const JOB_BASE_6C: u32 = 0x6Cu32
+priv const JOB_BASE_70: u32 = 0x70u32
+priv const JOB_BASE_78: u32 = 0x78u32
+priv const JOB_BASE_7C: u32 = 0x7Cu32
+priv const JOB_BASE_6D0: u32 = 0x6D0u32
+priv const JOB_BASE_6E0: u32 = 0x6E0u32
+priv const JOB_BASE_850: u32 = 0x850u32
+priv const JOB_BASE_85C: u32 = 0x85Cu32
+priv const JOB_BASE_868: u32 = 0x868u32
+priv const JOB_SLOT_STRIDE: u32 = 0x170u32
+priv const JOB_SLOT_BASE: u32 = 0x3F0u32
+priv const JOB_SLOT_CMD_OFF: u32 = 0x3F8u32
+priv const JOB_SLOT_ALT_OFF: u32 = 0x450u32
+
+// ----------------------------------------------------------------------------
+// Guest-memory and PPC bit helpers
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn job_u32_ok(vm: [u8], ea: u32) -> bool {
+    ea.to_u64() + 4u64 <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn job_u16_ok(vm: [u8], ea: u32) -> bool {
+    ea.to_u64() + 2u64 <= vm.len()
+}
+
+@inline
+@overflow(wrap)
+priv fn job_ld32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn job_ld16(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u16_be(vm, ea.to_u64()).to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn job_st32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+// PPC rlwinm r9, r3, 13, 19, 30
+@inline
+@overflow(wrap)
+priv fn job_rlwinm_13_19_30(value: u32) -> u32 {
+    std.u32.rotate_left(value, 13u32) & 0x00001FFEu32
+}
+
+// PPC rlwimi r10, r0, 20, 0, 11
+@inline
+@overflow(wrap)
+priv fn job_rlwimi_20_0_11(ra: u32, rs: u32) -> u32 {
+    let rotated = std.u32.rotate_left(rs, 20u32)
+    let mask = 0xFFF00000u32
+    (rotated & mask) | (ra & (mask ^ 0xFFFFFFFFu32))
+}
+
+@inline
+@overflow(wrap)
+priv fn job_signext32(value: u32) -> u64 {
+    value.to_i32().to_i64().to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn job_indexed_ea(base: u32, idx: u32, off: u32) -> u32 {
+    base
+        .wrapping_add(idx.wrapping_mul(JOB_SLOT_STRIDE))
+        .wrapping_add(off)
+}
+
+// ----------------------------------------------------------------------------
+// Boundary constructors
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn job_call0(code: i32) -> Ppujob1167c8Call {
+    Ppujob1167c8Call {
+        code,
+        arg0: 0u64,
+        arg1: 0u64,
+        arg2: 0u64,
+        arg3: 0u64,
+        arg4: 0u64,
+        arg5: 0u64,
+        syscall_nr: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn job_call1(code: i32, arg0: u64) -> Ppujob1167c8Call {
+    Ppujob1167c8Call {
+        code,
+        arg0,
+        arg1: 0u64,
+        arg2: 0u64,
+        arg3: 0u64,
+        arg4: 0u64,
+        arg5: 0u64,
+        syscall_nr: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn job_call2(code: i32, arg0: u64, arg1: u64) -> Ppujob1167c8Call {
+    Ppujob1167c8Call {
+        code,
+        arg0,
+        arg1,
+        arg2: 0u64,
+        arg3: 0u64,
+        arg4: 0u64,
+        arg5: 0u64,
+        syscall_nr: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn job_call3(
+    code: i32,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+) -> Ppujob1167c8Call {
+    Ppujob1167c8Call {
+        code,
+        arg0,
+        arg1,
+        arg2,
+        arg3: 0u64,
+        arg4: 0u64,
+        arg5: 0u64,
+        syscall_nr: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn job_call5(
+    code: i32,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+) -> Ppujob1167c8Call {
+    Ppujob1167c8Call {
+        code,
+        arg0,
+        arg1,
+        arg2,
+        arg3,
+        arg4,
+        arg5: 0u64,
+        syscall_nr: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn job_call_aux10(
+    code: i32,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    aux10: u64,
+) -> Ppujob1167c8Call {
+    Ppujob1167c8Call {
+        code,
+        arg0,
+        arg1,
+        arg2,
+        arg3: 0u64,
+        arg4: 0u64,
+        arg5: aux10,
+        syscall_nr: 0u64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn job_wait_call() -> Ppujob1167c8Call {
+    Ppujob1167c8Call {
+        code: PPU_001167C8_WAIT_SYSCALL,
+        arg0: 5u64,
+        arg1: 0u64,
+        arg2: 0u64,
+        arg3: 0u64,
+        arg4: 0u64,
+        arg5: 0u64,
+        syscall_nr: 0x8Du64,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn job_oob_call() -> Ppujob1167c8Call {
+    job_call0(PPU_001167C8_OOB)
+}
+
+@inline
+@overflow(wrap)
+priv fn job_done_call() -> Ppujob1167c8Call {
+    job_call0(PPU_001167C8_DONE)
+}
+
+// ----------------------------------------------------------------------------
+// Public state initializer
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_001167c8_init(
+    base_ea: u32,
+    flag_r4: u32,
+    toc_ea: u32,
+) -> Ppujob1167c8State {
+    Ppujob1167c8State {
+        base_ea,
+        flag_r4,
+        toc_ea,
+        global_ea: 0u32,
+        phase: JOB_PHASE_ENTRY,
+        r26_val: 0u32,
+        r28_ptr: 0u32,
+        r29_ptr: 0u32,
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Main state-machine kernel.
+//
+// `callee_ret` is consumed only when resuming from CALL_003AA778 (the lifted
+// body stores that callee's r3 return value at [r29]).  It is ignored in all
+// other phases.
+// ----------------------------------------------------------------------------
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn native_ppu_001167c8_step(
+    mut vm: [u8],
+    mut st: Ppujob1167c8State,
+    callee_ret: u32,
+) -> Ppujob1167c8Call {
+    let base = st.base_ea
+    let sentinel = base.wrapping_add(JOB_BASE_6E0)
+    let global = st.global_ea
+
+    while true {
+        if st.phase == JOB_PHASE_DONE {
+            return job_done_call()
+        }
+
+        // ----------------------------------------------------------------
+        // Entry (lifted 0x001167C8):
+        //   r30 = be32(toc - 0x7E04)
+        //   r3  = be32(base + 0x850)
+        //   if r3 == base + 0x6E0 -> 0x00116A24 else -> 0x00116818
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_ENTRY {
+            let toc_slot = st.toc_ea.wrapping_add(0xFFFF81FCu32)
+            let base_slot = base.wrapping_add(JOB_BASE_850)
+            if !job_u32_ok(vm, toc_slot) || !job_u32_ok(vm, base_slot) {
+                return job_oob_call()
+            }
+            let global_ea = job_ld32(vm, toc_slot)
+            let head_ptr = job_ld32(vm, base_slot)
+
+            if head_ptr == sentinel {
+                let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+                if !job_u32_ok(vm, idx_ea) {
+                    return job_oob_call()
+                }
+                let idx = job_ld32(vm, idx_ea)
+                let slot_ea = job_indexed_ea(base, idx, JOB_SLOT_BASE)
+                st.global_ea = global_ea
+                st.phase = JOB_PHASE_AFTER_00197BD0_INIT
+                return job_call1(PPU_001167C8_CALL_00197BD0, slot_ea.to_u64())
+            }
+
+            st.global_ea = global_ea
+            st.phase = JOB_PHASE_AFTER_HEAD_CALL
+            return job_call1(PPU_001167C8_CALL_00196558, head_ptr.to_u64())
+        }
+
+        // ----------------------------------------------------------------
+        // Initialization path (lifted 0x00116A24 after func_00197BD0):
+        //   r9 = be32(global - 0x7FB4); r3 = be32(r9 + 0x10)
+        //   if r3 != 0 -> 0025EDF8(r3, be32(be32(base+0x850) + 0x60))
+        //   else       -> 00197A18(slot, 0, be32(global2 + 0x4880), byte2)
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_00197BD0_INIT {
+            let handle_slot = global.wrapping_add(0xFFFF804Cu32)
+            if !job_u32_ok(vm, handle_slot) {
+                return job_oob_call()
+            }
+            let handle_ptr = job_ld32(vm, handle_slot)
+            let handle_field = handle_ptr.wrapping_add(0x10u32)
+            if !job_u32_ok(vm, handle_field) {
+                return job_oob_call()
+            }
+            let handle = job_ld32(vm, handle_field)
+
+            if handle != 0u32 {
+                let head_slot = base.wrapping_add(JOB_BASE_850)
+                if !job_u32_ok(vm, head_slot) {
+                    return job_oob_call()
+                }
+                let head_ptr = job_ld32(vm, head_slot)
+                let notify_field = head_ptr.wrapping_add(0x60u32)
+                if !job_u32_ok(vm, notify_field) {
+                    return job_oob_call()
+                }
+                let notify_val = job_ld32(vm, notify_field)
+                st.phase = JOB_PHASE_AFTER_0025EDF8_INIT
+                return job_call2(
+                    PPU_001167C8_CALL_0025EDF8,
+                    handle.to_u64(),
+                    notify_val.to_u64(),
+                )
+            }
+
+            let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+            let global2_slot = global.wrapping_add(0xFFFF8008u32)
+            if !job_u32_ok(vm, idx_ea) || !job_u32_ok(vm, global2_slot) {
+                return job_oob_call()
+            }
+            let idx = job_ld32(vm, idx_ea)
+            let slot_ea = job_indexed_ea(base, idx, JOB_SLOT_BASE)
+            let global2 = job_ld32(vm, global2_slot)
+            let bytes_ea = global2.wrapping_add(0x4880u32)
+            if !job_u32_ok(vm, bytes_ea) {
+                return job_oob_call()
+            }
+            let packed = job_ld32(vm, bytes_ea)
+            let third_byte = vm[bytes_ea.wrapping_add(2u32).to_u64()]
+            st.phase = JOB_PHASE_AFTER_00197A18_INIT
+            return job_call_aux10(
+                PPU_001167C8_CALL_00197A18,
+                slot_ea.to_u64(),
+                0u64,
+                packed.to_u64(),
+                third_byte.to_u64(),
+            )
+        }
+
+        // ----------------------------------------------------------------
+        // Both init sub-paths converge at 0x00116A64:
+        //   slot = base + 0x3F0 + be32(base+0x6D0) * 0x170
+        //   call 00196558(slot)
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_0025EDF8_INIT
+            || st.phase == JOB_PHASE_AFTER_00197A18_INIT {
+            let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+            if !job_u32_ok(vm, idx_ea) {
+                return job_oob_call()
+            }
+            let idx = job_ld32(vm, idx_ea)
+            let slot_ea = job_indexed_ea(base, idx, JOB_SLOT_BASE)
+            st.phase = JOB_PHASE_AFTER_00196558_INIT_SLOT
+            return job_call1(PPU_001167C8_CALL_00196558, slot_ea.to_u64())
+        }
+
+        // After 00196558(slot) in the init path, 0x00116818 loads
+        // be32(base+0x850) and calls 00196558 on it before the head check.
+        if st.phase == JOB_PHASE_AFTER_00196558_INIT_SLOT {
+            let head_slot = base.wrapping_add(JOB_BASE_850)
+            if !job_u32_ok(vm, head_slot) {
+                return job_oob_call()
+            }
+            let head_ptr = job_ld32(vm, head_slot)
+            st.phase = JOB_PHASE_AFTER_HEAD_CALL
+            return job_call1(PPU_001167C8_CALL_00196558, head_ptr.to_u64())
+        }
+
+        // ----------------------------------------------------------------
+        // 0x00116818 head check after 00196558:
+        //   if be32(base+0x70) > be32(base+0x868) -> 0x001169A4 slow path
+        //   else -> 0x00116838 fast path
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_HEAD_CALL {
+            let count_ea = base.wrapping_add(JOB_BASE_70)
+            let limit_ea = base.wrapping_add(JOB_BASE_868)
+            if !job_u32_ok(vm, count_ea) || !job_u32_ok(vm, limit_ea) {
+                return job_oob_call()
+            }
+            let count = job_ld32(vm, count_ea)
+            let limit = job_ld32(vm, limit_ea)
+            if count > limit {
+                job_st32(mut vm, count_ea, 0u32)
+                st.phase = JOB_PHASE_AFTER_00116570
+                return job_call1(PPU_001167C8_CALL_00116570, base.to_u64())
+            }
+            st.phase = JOB_PHASE_FAST_START
+            continue
+        }
+
+        // ----------------------------------------------------------------
+        // Slow path cleanup (lifted 0x001169A4):
+        //   +0x70 = 0
+        //   00116570(base)
+        //   00197BD0(slot)
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_00116570 {
+            let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+            if !job_u32_ok(vm, idx_ea) {
+                return job_oob_call()
+            }
+            let idx = job_ld32(vm, idx_ea)
+            let slot_ea = job_indexed_ea(base, idx, JOB_SLOT_BASE)
+            st.phase = JOB_PHASE_AFTER_00197BD0_SLOW
+            return job_call1(PPU_001167C8_CALL_00197BD0, slot_ea.to_u64())
+        }
+
+        // ----------------------------------------------------------------
+        // After 00197BD0(slot) in the slow path (lifted 0x001169CC):
+        //   r11 = be32(global - 0x7FB4)
+        //   r3  = be32(r11 + 0x10)
+        //   r4  = be32(base + 0x450 + (1 - idx) * 0x170)
+        //   0025EDF8(r3, r4)
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_00197BD0_SLOW {
+            let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+            let handle_slot = global.wrapping_add(0xFFFF804Cu32)
+            if !job_u32_ok(vm, idx_ea) || !job_u32_ok(vm, handle_slot) {
+                return job_oob_call()
+            }
+            let idx = job_ld32(vm, idx_ea)
+            let handle_ptr = job_ld32(vm, handle_slot)
+            let handle_field = handle_ptr.wrapping_add(0x10u32)
+            if !job_u32_ok(vm, handle_field) {
+                return job_oob_call()
+            }
+            let handle = job_ld32(vm, handle_field)
+            let new_idx = 1u32.wrapping_sub(idx)
+            let alt_ea = job_indexed_ea(base, new_idx, JOB_SLOT_ALT_OFF)
+            if !job_u32_ok(vm, alt_ea) {
+                return job_oob_call()
+            }
+            let alt_val = job_ld32(vm, alt_ea)
+            st.phase = JOB_PHASE_AFTER_0025EDF8_SLOW
+            return job_call2(
+                PPU_001167C8_CALL_0025EDF8,
+                handle.to_u64(),
+                alt_val.to_u64(),
+            )
+        }
+
+        // ----------------------------------------------------------------
+        // After 0025EDF8 in the slow path (lifted 0x001169F4):
+        //   00196558(base + 0x3F0 + be32(base+0x6D0) * 0x170)
+        //   00196558(be32(base+0x850))
+        //   then -> 0x00116838 (fast start, no +0x70/+0x868 recheck)
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_0025EDF8_SLOW {
+            let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+            if !job_u32_ok(vm, idx_ea) {
+                return job_oob_call()
+            }
+            let idx = job_ld32(vm, idx_ea)
+            let slot_ea = job_indexed_ea(base, idx, JOB_SLOT_BASE)
+            st.phase = JOB_PHASE_AFTER_00196558_SLOW_SLOT
+            return job_call1(PPU_001167C8_CALL_00196558, slot_ea.to_u64())
+        }
+
+        if st.phase == JOB_PHASE_AFTER_00196558_SLOW_SLOT {
+            let head_slot = base.wrapping_add(JOB_BASE_850)
+            if !job_u32_ok(vm, head_slot) {
+                return job_oob_call()
+            }
+            let head_ptr = job_ld32(vm, head_slot)
+            st.phase = JOB_PHASE_AFTER_00196558_SLOW_HEAD
+            return job_call1(PPU_001167C8_CALL_00196558, head_ptr.to_u64())
+        }
+
+        if st.phase == JOB_PHASE_AFTER_00196558_SLOW_HEAD {
+            st.phase = JOB_PHASE_FAST_START
+            continue
+        }
+
+        // ----------------------------------------------------------------
+        // 0x00116838 fast start:
+        //   r28 = be32(global - 0x7FB0)
+        //   r11 = be32(base + 0x7C)
+        //   base+0x70 = 0
+        //   r26 = be32(base + 0x85C)
+        //   r9  = be32(r28)
+        //   r0  = be32(r9 + 8) - r11  (u32 wrap, signed < 0 waits)
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_FAST_START {
+            let global_slot = global.wrapping_add(0xFFFF8050u32)
+            let seq_ea = base.wrapping_add(JOB_BASE_7C)
+            let count_ea = base.wrapping_add(JOB_BASE_70)
+            let cached_ea = base.wrapping_add(JOB_BASE_85C)
+            if !job_u32_ok(vm, global_slot)
+                || !job_u32_ok(vm, seq_ea)
+                || !job_u32_ok(vm, count_ea)
+                || !job_u32_ok(vm, cached_ea) {
+                return job_oob_call()
+            }
+            let r28 = job_ld32(vm, global_slot)
+            let r11 = job_ld32(vm, seq_ea)
+            if !job_u32_ok(vm, r28) {
+                return job_oob_call()
+            }
+            let r9 = job_ld32(vm, r28)
+            let stamp_ea = r9.wrapping_add(8u32)
+            if !job_u32_ok(vm, stamp_ea) {
+                return job_oob_call()
+            }
+            let stamp = job_ld32(vm, stamp_ea)
+            let r26 = job_ld32(vm, cached_ea)
+
+            let diff = stamp.wrapping_sub(r11)
+            if diff.to_i32() < 0i32 {
+                job_st32(mut vm, count_ea, 0u32)
+                st.r28_ptr = r28
+                st.r26_val = r26
+                st.phase = JOB_PHASE_WAIT_CHECK
+                return job_wait_call()
+            }
+
+            let call_arg_ea = global.wrapping_add(0xFFFF8044u32)
+            if !job_u32_ok(vm, call_arg_ea) {
+                return job_oob_call()
+            }
+            let call_arg = job_ld32(vm, call_arg_ea)
+            job_st32(mut vm, count_ea, 0u32)
+            job_st32(mut vm, seq_ea, r11.wrapping_add(1u32))
+            st.r28_ptr = r28
+            st.r26_val = r26
+            st.phase = JOB_PHASE_AFTER_00184A80
+            return job_call1(PPU_001167C8_CALL_00184A80, call_arg.to_u64())
+        }
+
+        // ----------------------------------------------------------------
+        // Wait loop (lifted 0x00116860):
+        //   lv2_syscall(r3=5, r11=0x8D)
+        //   r29 = be32(r28); r11 = be32(base+0x7C)
+        //   repeat while signed32(be32(r29 + 8) - r11) < 0
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_WAIT_CHECK {
+            let r28 = st.r28_ptr
+            let seq_ea = base.wrapping_add(JOB_BASE_7C)
+            if !job_u32_ok(vm, r28) || !job_u32_ok(vm, seq_ea) {
+                return job_oob_call()
+            }
+            let r29 = job_ld32(vm, r28)
+            let r11 = job_ld32(vm, seq_ea)
+            let stamp_ea = r29.wrapping_add(8u32)
+            if !job_u32_ok(vm, stamp_ea) {
+                return job_oob_call()
+            }
+            let stamp = job_ld32(vm, stamp_ea)
+            let diff = stamp.wrapping_sub(r11)
+            if diff.to_i32() < 0i32 {
+                return job_wait_call()
+            }
+
+            let call_arg_ea = global.wrapping_add(0xFFFF8044u32)
+            if !job_u32_ok(vm, call_arg_ea) {
+                return job_oob_call()
+            }
+            let call_arg = job_ld32(vm, call_arg_ea)
+            job_st32(mut vm, seq_ea, r11.wrapping_add(1u32))
+            st.phase = JOB_PHASE_AFTER_00184A80
+            return job_call1(PPU_001167C8_CALL_00184A80, call_arg.to_u64())
+        }
+
+        // ----------------------------------------------------------------
+        // After 00184A80 (lifted 0x00116894):
+        //   selector = be32(base + 0x6C)
+        //   table    = be32(global - 0x7FE4)
+        //   src_word = be32(base + 0x64 + selector * 4)
+        //   index    = rlwinm(src_word, 13, 19, 30) + be32(table + 0x34)
+        //   v16      = be16(index)
+        //   cmd      = (v16 <= 0xFF) ? rlwimi(src_word, v16, 20, 0, 11)
+        //                            : 0xFFFFFFFF
+        //   then branch on r4 flag (r23) and issue 003AA840 or 003AA778.
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_00184A80 {
+            let selector_ea = base.wrapping_add(JOB_BASE_6C)
+            let table_slot = global.wrapping_add(0xFFFF801Cu32)
+            if !job_u32_ok(vm, selector_ea) || !job_u32_ok(vm, table_slot) {
+                return job_oob_call()
+            }
+            let selector = job_ld32(vm, selector_ea)
+            let table = job_ld32(vm, table_slot)
+            let selector_off = ((selector << 2u32) & 0xFFFFFFFCu32)
+                .wrapping_add(0x60u32)
+            let src_word_ea = base.wrapping_add(selector_off).wrapping_add(4u32)
+            let base_off_ea = table.wrapping_add(0x34u32)
+            if !job_u32_ok(vm, src_word_ea) || !job_u32_ok(vm, base_off_ea) {
+                return job_oob_call()
+            }
+            let src_word = job_ld32(vm, src_word_ea)
+            let table_base = job_ld32(vm, base_off_ea)
+            let index_ea = job_rlwinm_13_19_30(src_word).wrapping_add(table_base)
+            if !job_u16_ok(vm, index_ea) {
+                return job_oob_call()
+            }
+            let v16 = job_ld16(vm, index_ea)
+            let cmd = if v16 > 0xFFu32 {
+                0xFFFFFFFFu32
+            } else {
+                job_rlwimi_20_0_11(src_word, v16)
+            }
+
+            let seq_ea = base.wrapping_add(JOB_BASE_7C)
+            if !job_u32_ok(vm, seq_ea) {
+                return job_oob_call()
+            }
+
+            if st.flag_r4 == 0u32 {
+                let r28 = st.r28_ptr
+                if !job_u32_ok(vm, r28) {
+                    return job_oob_call()
+                }
+                let seq = job_ld32(vm, seq_ea)
+                let r29 = job_ld32(vm, r28)
+                st.r29_ptr = r29
+                st.phase = JOB_PHASE_AFTER_003AA778
+                return job_call3(
+                    PPU_001167C8_CALL_003AA778,
+                    cmd.to_u64(),
+                    st.r26_val.to_u64(),
+                    job_signext32(seq),
+                )
+            }
+
+            let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+            if !job_u32_ok(vm, idx_ea) {
+                return job_oob_call()
+            }
+            let idx = job_ld32(vm, idx_ea)
+            let seq = job_ld32(vm, seq_ea)
+            let slot_cmd_ea = job_indexed_ea(base, idx, JOB_SLOT_CMD_OFF)
+            st.phase = JOB_PHASE_AFTER_003AA840
+            return job_call5(
+                PPU_001167C8_CALL_003AA840,
+                cmd.to_u64(),
+                st.r26_val.to_u64(),
+                slot_cmd_ea.to_u64(),
+                job_signext32(seq),
+                0u64,
+            )
+        }
+
+        // ----------------------------------------------------------------
+        // After 003AA840 (lifted 0x00116910):
+        //   idx = be32(base+0x6D0); new_idx = 1 - idx
+        //   base+0x6D0 = new_idx
+        //   if be32(base+0x850) != base+0x6E0:
+        //       base+0x850 = base + 0x3F0 + new_idx * 0x170
+        //   then exit tail 0x0011693C.
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_003AA840 {
+            let head_slot = base.wrapping_add(JOB_BASE_850)
+            let idx_ea = base.wrapping_add(JOB_BASE_6D0)
+            let selector_ea = base.wrapping_add(JOB_BASE_6C)
+            let out_ea = base.wrapping_add(JOB_BASE_78)
+            if !job_u32_ok(vm, head_slot)
+                || !job_u32_ok(vm, idx_ea)
+                || !job_u32_ok(vm, selector_ea)
+                || !job_u32_ok(vm, out_ea) {
+                return job_oob_call()
+            }
+            let head_ptr = job_ld32(vm, head_slot)
+            let idx = job_ld32(vm, idx_ea)
+            let new_idx = 1u32.wrapping_sub(idx)
+            let new_slot = job_indexed_ea(base, new_idx, JOB_SLOT_BASE)
+
+            job_st32(mut vm, idx_ea, new_idx)
+            if head_ptr != sentinel {
+                job_st32(mut vm, head_slot, new_slot)
+            }
+            let selector = job_ld32(vm, selector_ea)
+            job_st32(mut vm, out_ea, st.r26_val)
+            job_st32(mut vm, selector_ea, selector ^ 1u32)
+            st.phase = JOB_PHASE_DONE
+            return job_done_call()
+        }
+
+        // ----------------------------------------------------------------
+        // After 003AA778 (lifted 0x00116998):
+        //   be32(r29) = callee return value
+        //   then exit tail 0x0011693C.
+        // ----------------------------------------------------------------
+        if st.phase == JOB_PHASE_AFTER_003AA778 {
+            let ret_ea = st.r29_ptr
+            let selector_ea = base.wrapping_add(JOB_BASE_6C)
+            let out_ea = base.wrapping_add(JOB_BASE_78)
+            if !job_u32_ok(vm, ret_ea)
+                || !job_u32_ok(vm, selector_ea)
+                || !job_u32_ok(vm, out_ea) {
+                return job_oob_call()
+            }
+            job_st32(mut vm, ret_ea, callee_ret)
+            let selector = job_ld32(vm, selector_ea)
+            job_st32(mut vm, out_ea, st.r26_val)
+            job_st32(mut vm, selector_ea, selector ^ 1u32)
+            st.phase = JOB_PHASE_DONE
+            return job_done_call()
+        }
+
+        // Unknown/corrupted phase value: report OOB rather than loop forever.
+        return job_oob_call()
+    }
+    job_oob_call()
+}

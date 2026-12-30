@@ -1,0 +1,1152 @@
+namespace infamous_recompiled
+
+// ============================================================================
+// Unit, branch, big-endian, wrapping, OOB and zero-allocation tests for
+// ppu_001167c8_blood.blood (native_ppu_001167c8_init / _step).
+// ============================================================================
+
+priv const JT_VM_SIZE: u64 = 0x12000u64
+priv const JT_BASE: u32 = 0x2000u32
+priv const JT_TOC: u32 = 0x10E04u32
+priv const JT_GLOBAL: u32 = 0x9000u32
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_001167c8_init(
+    base_ea: u32,
+    flag_r4: u32,
+    toc_ea: u32,
+) -> Ppujob1167c8State {
+    native_ppu_001167c8_init(base_ea, flag_r4, toc_ea)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_001167c8_step(
+    mut vm: [u8],
+    mut st: Ppujob1167c8State,
+    callee_ret: u32,
+) -> Ppujob1167c8Call {
+    native_ppu_001167c8_step(mut vm, mut st, callee_ret)
+}
+
+// ----------------------------------------------------------------------------
+// Shared test helpers
+// ----------------------------------------------------------------------------
+@inline
+@overflow(wrap)
+priv fn jt_put_be32(mut vm: [u8], ea: u32, value: u32) {
+    std.bytes.store_u32_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn jt_put_be16(mut vm: [u8], ea: u32, value: u16) {
+    std.bytes.store_u16_be_slice(mut vm, ea.to_u64(), value)
+}
+
+@inline
+@overflow(wrap)
+priv fn jt_put_u8(mut vm: [u8], ea: u32, value: u8) {
+    vm[ea.to_u64()] = value
+}
+
+@inline
+@overflow(wrap)
+priv fn jt_get_be32(vm: [u8], ea: u32) -> u32 {
+    std.bytes.load_u32_be(vm, ea.to_u64())
+}
+
+@inline
+@overflow(wrap)
+priv fn jt_fill(mut vm: [u8], value: u8) {
+    let i: u64 = 0u64
+    while i < vm.len() {
+        vm[i] = value
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn jt_checksum(vm: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let i: u64 = 0u64
+    while i < vm.len() {
+        h = (h ^ vm[i].to_u64()).wrapping_mul(0x100000001B3u64)
+        i += 1u64
+    }
+    h
+}
+
+@inline
+@overflow(wrap)
+priv fn jt_indexed_ea(base: u32, idx: u32, off: u32) -> u32 {
+    base
+        .wrapping_add(idx.wrapping_mul(0x170u32))
+        .wrapping_add(off)
+}
+
+@inline
+@overflow(wrap)
+priv fn jt_index_ea(src_word: u32, table_base: u32) -> u32 {
+    (std.u32.rotate_left(src_word, 13u32) & 0x00001FFEu32)
+        .wrapping_add(table_base)
+}
+
+@inline
+@overflow(wrap)
+priv fn jt_expected_cmd(src_word: u32, v16: u32) -> u32 {
+    if v16 > 0xFFu32 {
+        0xFFFFFFFFu32
+    } else {
+        let mask = 0xFFF00000u32
+        (std.u32.rotate_left(v16, 20u32) & mask)
+            | (src_word & (mask ^ 0xFFFFFFFFu32))
+    }
+}
+
+@overflow(wrap)
+priv fn jt_setup(mut vm: [u8]) {
+    jt_fill(mut vm, 0xA5u8)
+    let base = JT_BASE
+    let global = JT_GLOBAL
+
+    jt_put_be32(mut vm, JT_TOC.wrapping_add(0xFFFF81FCu32), global)
+    jt_put_be32(mut vm, global.wrapping_add(0xFFFF8050u32), 0x4000u32)
+    jt_put_be32(mut vm, global.wrapping_add(0xFFFF8044u32), 0x0000BEEFu32)
+    jt_put_be32(mut vm, global.wrapping_add(0xFFFF801Cu32), 0x6000u32)
+    jt_put_be32(mut vm, global.wrapping_add(0xFFFF804Cu32), 0x7000u32)
+    jt_put_be32(mut vm, global.wrapping_add(0xFFFF8008u32), 0x8000u32)
+
+    jt_put_be32(mut vm, 0x4000u32, 0x5000u32)
+    jt_put_be32(mut vm, 0x5008u32, 0x00000010u32)
+    jt_put_be32(mut vm, 0x6034u32, 0x8000u32)
+    jt_put_be32(mut vm, 0x7010u32, 0x00000000u32)
+    jt_put_be32(mut vm, 0xC880u32, 0x11223344u32)
+
+    jt_put_be32(mut vm, base.wrapping_add(0x6Cu32), 0u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x6D0u32), 0u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x78u32), 0xDEADBEEFu32)
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), base.wrapping_add(0x3F0u32))
+    jt_put_be32(mut vm, base.wrapping_add(0x85Cu32), 0x1234ABCDu32)
+    jt_put_be32(mut vm, base.wrapping_add(0x868u32), 0x100u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x64u32), 0u32)
+    jt_put_be16(mut vm, 0x8000u32, 1u16)
+    jt_put_be32(mut vm, base.wrapping_add(0x5C0u32), 0x55667788u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x450u32), 0x99AABBCCu32)
+    jt_put_be32(mut vm, base.wrapping_add(0x740u32), 0xCAFEBABEu32)
+}
+
+@overflow(wrap)
+priv fn jt_run_to_cmd_call(
+    mut vm: [u8],
+    base: u32,
+    flag: u32,
+) -> Ppujob1167c8Call {
+    let st = native_ppu_001167c8_init(base, flag, JT_TOC)
+    let c0 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00196558
+    let c1 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_CALL_00184A80
+    native_ppu_001167c8_step(mut vm, mut st, 0u32)
+}
+
+// ----------------------------------------------------------------------------
+// Test 1: fast path with r4 nonzero -> 003AA840 and exit updates
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 fast path r4 nonzero matches all big-endian updates" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    jt_setup(mut vm)
+
+    let base = JT_BASE
+    let src_word: u32 = 0x12345678u32
+    let v16: u32 = 0x5Au32
+    jt_put_be32(mut vm, base.wrapping_add(0x64u32), src_word)
+    let index_ea = jt_index_ea(src_word, 0x8000u32)
+    jt_put_be16(mut vm, index_ea, v16.to_u16())
+    // Default 0x8000 slot keeps the old v16=1 to detect a wrong index address.
+    jt_put_be16(mut vm, 0x8000u32, 1u16)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x55u32)
+
+    let st = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+
+    let c0 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00196558
+    assert c0.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0x55u32
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 0u32
+
+    let c1 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_CALL_00184A80
+    assert c1.arg0 == 0x0000BEEFu64
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0u32
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 1u32
+    assert vm[(base.wrapping_add(0x7Cu32)).to_u64()] == 0x00u8
+    assert vm[(base.wrapping_add(0x7Cu32)).to_u64() + 3u64] == 0x01u8
+
+    let c2 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c2.code == PPU_001167C8_CALL_003AA840
+    assert c2.arg0 == jt_expected_cmd(src_word, v16).to_u64()
+    assert c2.arg0 == 0x05A45678u64
+    assert c2.arg1 == 0x1234ABCDu64
+    assert c2.arg2 == base.wrapping_add(0x3F8u32).to_u64()
+    assert c2.arg3 == 1u64
+    assert c2.arg4 == 0u64
+    assert c2.arg5 == 0u64
+    assert c2.syscall_nr == 0u64
+    // Exit fields must still be untouched at the callee boundary.
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 0u32
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0xDEADBEEFu32
+
+    let c3 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c3.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 1u32
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32))
+        == base.wrapping_add(0x170u32).wrapping_add(0x3F0u32)
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0x1234ABCDu32
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 1u32
+    // Big-endian byte checks on the updated words.
+    let out_off = base.wrapping_add(0x78u32).to_u64()
+    assert vm[out_off] == 0x12u8
+    assert vm[out_off + 1u64] == 0x34u8
+    assert vm[out_off + 2u64] == 0xABu8
+    assert vm[out_off + 3u64] == 0xCDu8
+    let idx_off = base.wrapping_add(0x6D0u32).to_u64()
+    assert vm[idx_off] == 0x00u8
+    assert vm[idx_off + 3u64] == 0x01u8
+    let head_off = base.wrapping_add(0x850u32).to_u64()
+    assert vm[head_off] == 0x00u8
+    assert vm[head_off + 2u64] == 0x25u8
+    assert vm[head_off + 3u64] == 0x60u8
+    // Sentinel neighbor bytes untouched.
+    assert vm[(base.wrapping_add(0x74u32)).to_u64()] == 0xA5u8
+
+    // A completed state stays completed and does not mutate vm again.
+    let sum = jt_checksum(vm)
+    let c4 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c4.code == PPU_001167C8_DONE
+    assert jt_checksum(vm) == sum
+}
+
+// ----------------------------------------------------------------------------
+// Test 2: fast path with r4 zero -> 003AA778 return store, including r29 alias
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 fast path r4 zero stores 003AA778 return at r29" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    jt_setup(mut vm)
+
+    let base = JT_BASE
+    let st = native_ppu_001167c8_init(base, 0u32, JT_TOC)
+    let c0 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00196558
+    let c1 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_CALL_00184A80
+    let c2 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c2.code == PPU_001167C8_CALL_003AA778
+    assert c2.arg0 == 0x00100000u64
+    assert c2.arg1 == 0x1234ABCDu64
+    assert c2.arg2 == 1u64
+    // [r29] = be32(r28) must not be written until after the callee returns.
+    assert jt_get_be32(vm, 0x5000u32) == 0xA5A5A5A5u32
+
+    let c3 = native_ppu_001167c8_step(mut vm, mut st, 0x89ABCDEFu32)
+    assert c3.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, 0x5000u32) == 0x89ABCDEFu32
+    let r29_off = 0x5000u64
+    assert vm[r29_off] == 0x89u8
+    assert vm[r29_off + 1u64] == 0xABu8
+    assert vm[r29_off + 2u64] == 0xCDu8
+    assert vm[r29_off + 3u64] == 0xEFu8
+    // The 003AA778 path jumps straight to the exit tail and does not toggle
+    // the slot index or rewrite +0x850.
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 0u32
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32))
+        == base.wrapping_add(0x3F0u32)
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0x1234ABCDu32
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 1u32
+
+    // Alias case: r29 points at base+0x6C, so the return store precedes the
+    // selector read and the final toggle operates on the stored return value.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, 0x4000u32, base.wrapping_add(0x6Cu32))
+    jt_put_be32(mut vm, base.wrapping_add(0x74u32), 0x10u32)
+    let st2 = native_ppu_001167c8_init(base, 0u32, JT_TOC)
+    let a0 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert a0.code == PPU_001167C8_CALL_00196558
+    let a1 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert a1.code == PPU_001167C8_CALL_00184A80
+    let a2 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert a2.code == PPU_001167C8_CALL_003AA778
+    assert a2.arg0 == 0x00100000u64
+    let a3 = native_ppu_001167c8_step(mut vm, mut st2, 0x12345678u32)
+    assert a3.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 0x12345679u32
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0x1234ABCDu32
+}
+
+// ----------------------------------------------------------------------------
+// Test 3: slow path cleanup chain and skipped +0x70/+0x868 recheck
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 slow path runs cleanup chain and skips head recheck" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    jt_setup(mut vm)
+
+    let base = JT_BASE
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x101u32)
+    jt_put_be32(mut vm, 0x7010u32, 0x11112222u32)
+
+    let st = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c0 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00196558
+    assert c0.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+
+    let c1 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_CALL_00116570
+    assert c1.arg0 == base.to_u64()
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0u32
+
+    let c2 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c2.code == PPU_001167C8_CALL_00197BD0
+    assert c2.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+
+    let c3 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c3.code == PPU_001167C8_CALL_0025EDF8
+    assert c3.arg0 == 0x11112222u64
+    assert c3.arg1 == 0x55667788u64
+
+    let c4 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c4.code == PPU_001167C8_CALL_00196558
+    assert c4.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+
+    let c5 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c5.code == PPU_001167C8_CALL_00196558
+    assert c5.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+
+    // After slow cleanup the lifted body goes straight to 0x00116838 and does
+    // not compare +0x70 against +0x868 again.
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x999u32)
+    let c6 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c6.code == PPU_001167C8_CALL_00184A80
+    assert c6.arg0 == 0x0000BEEFu64
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0u32
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 1u32
+
+    let c7 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c7.code == PPU_001167C8_CALL_003AA840
+    assert c7.arg0 == 0x00100000u64
+    assert c7.arg1 == 0x1234ABCDu64
+    assert c7.arg2 == base.wrapping_add(0x3F8u32).to_u64()
+    assert c7.arg3 == 1u64
+
+    let c8 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c8.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 1u32
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32))
+        == base.wrapping_add(0x170u32).wrapping_add(0x3F0u32)
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0x1234ABCDu32
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 1u32
+
+    // idx == 1 selects the other slow-path alt field at base+0x450 and slot 1.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x101u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x6D0u32), 1u32)
+    jt_put_be32(mut vm, 0x7010u32, 0x33334444u32)
+    let st2 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let d0 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert d0.code == PPU_001167C8_CALL_00196558
+    let d1 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert d1.code == PPU_001167C8_CALL_00116570
+    let d2 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert d2.code == PPU_001167C8_CALL_00197BD0
+    assert d2.arg0 == base.wrapping_add(0x170u32).wrapping_add(0x3F0u32).to_u64()
+    let d3 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert d3.code == PPU_001167C8_CALL_0025EDF8
+    assert d3.arg0 == 0x33334444u64
+    assert d3.arg1 == 0x99AABBCCu64
+    let d4 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert d4.code == PPU_001167C8_CALL_00196558
+    assert d4.arg0 == base.wrapping_add(0x170u32).wrapping_add(0x3F0u32).to_u64()
+}
+
+// ----------------------------------------------------------------------------
+// Test 4: wait loop, signed comparison, re-reads and +0x7C wrapping
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 wait loop checks signed timestamp delta and wraps seq" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    jt_setup(mut vm)
+
+    let base = JT_BASE
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0x10u32)
+    jt_put_be32(mut vm, 0x5008u32, 0x0Fu32)
+
+    let st = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c0 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00196558
+    let c1 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_WAIT_SYSCALL
+    assert c1.arg0 == 5u64
+    assert c1.syscall_nr == 0x8Du64
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 0x10u32
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0u32
+
+    // Re-polling without a timestamp update waits again.
+    let c2 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c2.code == PPU_001167C8_WAIT_SYSCALL
+    assert c2.arg0 == 5u64
+    assert c2.syscall_nr == 0x8Du64
+
+    // The wait loop reloads base+0x7C on every poll; a lower seq makes the
+    // signed delta non-negative and advances to 00184A80.
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0x0Fu32)
+    let c3 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c3.code == PPU_001167C8_CALL_00184A80
+    assert c3.arg0 == 0x0000BEEFu64
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 0x10u32
+
+    // 0xFFFFFFFF + 1 wraps to 0 in big-endian memory.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0xFFFFFFFFu32)
+    jt_put_be32(mut vm, 0x5008u32, 0xFFFFFFFFu32)
+    let st2 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let w0 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert w0.code == PPU_001167C8_CALL_00196558
+    let w1 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert w1.code == PPU_001167C8_CALL_00184A80
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 0u32
+    let seq_off = base.wrapping_add(0x7Cu32).to_u64()
+    assert vm[seq_off] == 0u8
+    assert vm[seq_off + 1u64] == 0u8
+    assert vm[seq_off + 2u64] == 0u8
+    assert vm[seq_off + 3u64] == 0u8
+
+    // Signed32(delta) < 0 waits, Signed32(delta) >= 0 proceeds.
+    let seqs: [u32; 5] = [
+        0u32, 0u32, 1u32, 0xFFFFFFFFu32, 0x80000000u32,
+    ]
+    let stamps: [u32; 5] = [
+        0x7FFFFFFFu32, 0x80000000u32, 0u32, 0x7FFFFFFFu32, 0u32,
+    ]
+    let waits: [bool; 5] = [false, true, true, true, true]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        jt_setup(mut vm)
+        jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), seqs[i])
+        jt_put_be32(mut vm, 0x5008u32, stamps[i])
+        let stx = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+        let x0 = native_ppu_001167c8_step(mut vm, mut stx, 0u32)
+        assert x0.code == PPU_001167C8_CALL_00196558
+        let x1 = native_ppu_001167c8_step(mut vm, mut stx, 0u32)
+        if waits[i] {
+            assert x1.code == PPU_001167C8_WAIT_SYSCALL
+        } else {
+            assert x1.code == PPU_001167C8_CALL_00184A80
+        }
+        i += 1u64
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 5: sentinel +0x850 init path with nonzero global handle
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 sentinel init path notifies nonzero handle" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    jt_setup(mut vm)
+
+    let base = JT_BASE
+    let sentinel = base.wrapping_add(0x6E0u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, 0x7010u32, 0x11223344u32)
+    jt_put_be32(mut vm, sentinel.wrapping_add(0x60u32), 0xCAFEBABEu32)
+
+    let st = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c0 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00197BD0
+    assert c0.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+
+    let c1 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_CALL_0025EDF8
+    assert c1.arg0 == 0x11223344u64
+    assert c1.arg1 == 0xCAFEBABEu64
+
+    let c2 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c2.code == PPU_001167C8_CALL_00196558
+    assert c2.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+
+    let c3 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c3.code == PPU_001167C8_CALL_00196558
+    assert c3.arg0 == sentinel.to_u64()
+
+    let c4 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c4.code == PPU_001167C8_CALL_00184A80
+    assert c4.arg0 == 0x0000BEEFu64
+
+    let c5 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c5.code == PPU_001167C8_CALL_003AA840
+    assert c5.arg0 == 0x00100000u64
+    assert c5.arg1 == 0x1234ABCDu64
+    assert c5.arg2 == base.wrapping_add(0x3F8u32).to_u64()
+    assert c5.arg3 == 1u64
+
+    let c6 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c6.code == PPU_001167C8_DONE
+    // Sentinel +0x850 suppresses the post-call slot-pointer rewrite.
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32)) == sentinel
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 1u32
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0x1234ABCDu32
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 1u32
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 6: sentinel init path with zero handle packs 4 global bytes for 00197A18
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 sentinel init zero handle packs big-endian bytes" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    jt_setup(mut vm)
+
+    let base = JT_BASE
+    let sentinel = base.wrapping_add(0x6E0u32)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, base.wrapping_add(0x6D0u32), 1u32)
+    jt_put_be32(mut vm, 0xC880u32, 0xDEADBEEFu32)
+    jt_put_u8(mut vm, 0xC87Fu32, 0x11u8)
+    jt_put_u8(mut vm, 0xC884u32, 0x22u8)
+
+    let st = native_ppu_001167c8_init(base, 0u32, JT_TOC)
+    let c0 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00197BD0
+    assert c0.arg0 == base.wrapping_add(0x170u32).wrapping_add(0x3F0u32).to_u64()
+
+    let c1 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_CALL_00197A18
+    assert c1.arg0 == base.wrapping_add(0x170u32).wrapping_add(0x3F0u32).to_u64()
+    assert c1.arg1 == 0u64
+    assert c1.arg2 == 0xDEADBEEFu64
+    assert c1.arg5 == 0xBEu64
+    assert vm[0xC87Fu64] == 0x11u8
+    assert vm[0xC884u64] == 0x22u8
+    assert jt_get_be32(vm, 0xC880u32) == 0xDEADBEEFu32
+
+    let c2 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c2.code == PPU_001167C8_CALL_00196558
+    assert c2.arg0 == base.wrapping_add(0x170u32).wrapping_add(0x3F0u32).to_u64()
+
+    let c3 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c3.code == PPU_001167C8_CALL_00196558
+    assert c3.arg0 == sentinel.to_u64()
+
+    let c4 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c4.code == PPU_001167C8_CALL_00184A80
+    assert c4.arg0 == 0x0000BEEFu64
+
+    let c5 = native_ppu_001167c8_step(mut vm, mut st, 0u32)
+    assert c5.code == PPU_001167C8_CALL_003AA778
+    assert c5.arg0 == 0x00100000u64
+    assert c5.arg1 == 0x1234ABCDu64
+    assert c5.arg2 == 1u64
+
+    let c6 = native_ppu_001167c8_step(mut vm, mut st, 0x0BADF00Du32)
+    assert c6.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, 0x5000u32) == 0x0BADF00Du32
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32)) == sentinel
+    // 003AA778 skips the index toggle block, so idx stays at its initial 1.
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 1u32
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0x1234ABCDu32
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 1u32
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 7: command-word computation threshold, rlwinm index and selector wrap
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 command word computes threshold, rotation and selector" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    let base = JT_BASE
+
+    let src_words: [u32; 8] = [
+        0x12345678u32,
+        0xFFFFFFFFu32,
+        0xABCDE123u32,
+        0x00000000u32,
+        0x12345678u32,
+        0x00100000u32,
+        0x00000040u32,
+        0xFFF00000u32,
+    ]
+    let v16s: [u32; 8] = [
+        0u32, 0xFFu32, 1u32, 0x100u32, 0xFFFFu32, 7u32, 0x33u32, 4u32,
+    ]
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        jt_setup(mut vm)
+        let src_word = src_words[i]
+        let v16 = v16s[i]
+        jt_put_be32(mut vm, base.wrapping_add(0x64u32), src_word)
+        let index_ea = jt_index_ea(src_word, 0x8000u32)
+        jt_put_be16(mut vm, index_ea, v16.to_u16())
+        let call = jt_run_to_cmd_call(mut vm, base, 1u32)
+        assert call.code == PPU_001167C8_CALL_003AA840
+        assert call.arg0 == jt_expected_cmd(src_word, v16).to_u64()
+        assert call.arg1 == 0x1234ABCDu64
+        assert call.arg2 == base.wrapping_add(0x3F8u32).to_u64()
+        assert call.arg3 == 1u64
+        assert call.arg4 == 0u64
+        i += 1u64
+    }
+
+    // Selector 1 indexes base+0x68; selector 0x40000000 shifts to offset 0
+    // because (selector << 2) is masked/wrapped in 32 bits.
+    jt_setup(mut vm)
+    let sw1: u32 = 0x13579BDFu32
+    jt_put_be32(mut vm, base.wrapping_add(0x68u32), sw1)
+    let idx1 = jt_index_ea(sw1, 0x8000u32)
+    jt_put_be16(mut vm, idx1, 0x5Au16)
+    jt_put_be32(mut vm, base.wrapping_add(0x6Cu32), 1u32)
+    let s1 = jt_run_to_cmd_call(mut vm, base, 1u32)
+    assert s1.code == PPU_001167C8_CALL_003AA840
+    assert s1.arg0 == jt_expected_cmd(sw1, 0x5Au32).to_u64()
+
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x64u32), sw1)
+    let idx0 = jt_index_ea(sw1, 0x8000u32)
+    jt_put_be16(mut vm, idx0, 0x5Au16)
+    jt_put_be32(mut vm, base.wrapping_add(0x6Cu32), 0x40000000u32)
+    let s2 = jt_run_to_cmd_call(mut vm, base, 1u32)
+    assert s2.code == PPU_001167C8_CALL_003AA840
+    assert s2.arg0 == jt_expected_cmd(sw1, 0x5Au32).to_u64()
+
+    // Big-endian table base at global-0x7FE4 -> +0x34.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, 0x6034u32, 0x00008002u32)
+    jt_put_be16(mut vm, 0x8002u32, 0x0007u16)
+    let s3 = jt_run_to_cmd_call(mut vm, base, 1u32)
+    assert s3.code == PPU_001167C8_CALL_003AA840
+    assert s3.arg0 == 0x00700000u64
+}
+
+// ----------------------------------------------------------------------------
+// Test 8: index toggle, wrapping slot arithmetic and sentinel head skip
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 index toggle wraps slot arithmetic and skips sentinel head" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    let base = JT_BASE
+    let sentinel = base.wrapping_add(0x6E0u32)
+
+    // idx == 1 -> new_idx == 0, command field at slot1+8.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x6D0u32), 1u32)
+    let st1 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let a0 = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert a0.code == PPU_001167C8_CALL_00196558
+    let a1 = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert a1.code == PPU_001167C8_CALL_00184A80
+    let a2 = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert a2.code == PPU_001167C8_CALL_003AA840
+    assert a2.arg2 == base.wrapping_add(0x170u32).wrapping_add(0x3F8u32).to_u64()
+    let a3 = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert a3.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 0u32
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32))
+        == base.wrapping_add(0x3F0u32)
+    assert jt_get_be32(vm, base.wrapping_add(0x78u32)) == 0x1234ABCDu32
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 1u32
+
+    // idx == 0xFFFFFFFF -> new_idx == 2; slot multiply/add wraps in u32.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x6D0u32), 0xFFFFFFFFu32)
+    let st2 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let b0 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert b0.code == PPU_001167C8_CALL_00196558
+    assert b0.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+    let b1 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert b1.code == PPU_001167C8_CALL_00184A80
+    let b2 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert b2.code == PPU_001167C8_CALL_003AA840
+    assert b2.arg2 == jt_indexed_ea(base, 0xFFFFFFFFu32, 0x3F8u32).to_u64()
+    let b3 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert b3.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 2u32
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32))
+        == jt_indexed_ea(base, 2u32, 0x3F0u32)
+
+    // If the callee leaves +0x850 == sentinel, the slot rewrite is skipped.
+    jt_setup(mut vm)
+    let st3 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c0 = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00196558
+    let c1 = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c1.code == PPU_001167C8_CALL_00184A80
+    let c2 = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c2.code == PPU_001167C8_CALL_003AA840
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    let c3 = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3.code == PPU_001167C8_DONE
+    assert jt_get_be32(vm, base.wrapping_add(0x850u32)) == sentinel
+    assert jt_get_be32(vm, base.wrapping_add(0x6D0u32)) == 1u32
+    assert jt_get_be32(vm, base.wrapping_add(0x6Cu32)) == 1u32
+}
+
+// ----------------------------------------------------------------------------
+// Test 9a: OOB entry/init accesses are rejected without mutating vm
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 OOB entry and init paths are atomic" {
+    // toc_slot read OOB.
+    let small_backing = std.bytes.Bytes.zeroed(0x40u64)
+    let small = small_backing.slice_mut(0u64, 0x40u64)
+    jt_fill(mut small, 0x5Au8)
+    let ssum = jt_checksum(small)
+    let st_small = native_ppu_001167c8_init(0u32, 1u32, 0u32)
+    let c_small = native_ppu_001167c8_step(mut small, mut st_small, 0u32)
+    assert c_small.code == PPU_001167C8_OOB
+    assert jt_checksum(small) == ssum
+
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    let base = JT_BASE
+    let sentinel = base.wrapping_add(0x6E0u32)
+
+    // base+0x850 read OOB.
+    jt_setup(mut vm)
+    let sum1 = jt_checksum(vm)
+    let st1 = native_ppu_001167c8_init(0x11F00u32, 1u32, JT_TOC)
+    let c1 = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert c1.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum1
+
+    // Sentinel branch idx read OOB via wrapping base+0x6D0.
+    jt_fill(mut vm, 0x5Au8)
+    jt_put_be32(mut vm, 0u32, 0u32)
+    let wrap_base: u32 = 0xFFFFF920u32
+    assert wrap_base.wrapping_add(0x850u32) == 0x170u32
+    assert wrap_base.wrapping_add(0x6E0u32) == 0u32
+    jt_put_be32(mut vm, 0x170u32, 0u32)
+    let sum2 = jt_checksum(vm)
+    let st2 = native_ppu_001167c8_init(wrap_base, 1u32, 0x7E04u32)
+    let c2 = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert c2.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum2
+
+    // Init handle_slot (global-0x7FB4) OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, JT_TOC.wrapping_add(0xFFFF81FCu32), 0x1000u32)
+    let st3 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c3a = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3a.code == PPU_001167C8_CALL_00197BD0
+    let sum3 = jt_checksum(vm)
+    let c3b = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum3
+
+    // Init handle_ptr+0x10 OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, 0x104Cu32, 0x11FF0u32)
+    let st4 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c4a = native_ppu_001167c8_step(mut vm, mut st4, 0u32)
+    assert c4a.code == PPU_001167C8_CALL_00197BD0
+    let sum4 = jt_checksum(vm)
+    let c4b = native_ppu_001167c8_step(mut vm, mut st4, 0u32)
+    assert c4b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum4
+
+    // Init nonzero handle path: head_ptr+0x60 OOB after 00197BD0 mutates it.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, 0x7010u32, 1u32)
+    let st5 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c5a = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5a.code == PPU_001167C8_CALL_00197BD0
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), 0x11FF0u32)
+    let sum5 = jt_checksum(vm)
+    let c5b = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum5
+
+    // Init zero handle path: global-0x7FF8 OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, JT_TOC.wrapping_add(0xFFFF81FCu32), 0x7FF4u32)
+    jt_put_be32(mut vm, 0x40u32, 0x7000u32)
+    jt_put_be32(mut vm, 0x7010u32, 0u32)
+    let st6 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c6a = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6a.code == PPU_001167C8_CALL_00197BD0
+    let sum6 = jt_checksum(vm)
+    let c6b = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum6
+
+    // Init zero handle path: global2+0x4880 4-byte range OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, 0x1008u32, 0xD77Du32)
+    let st7 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c7a = native_ppu_001167c8_step(mut vm, mut st7, 0u32)
+    assert c7a.code == PPU_001167C8_CALL_00197BD0
+    let sum7 = jt_checksum(vm)
+    let c7b = native_ppu_001167c8_step(mut vm, mut st7, 0u32)
+    assert c7b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum7
+
+    // Exact upper boundary global2+0x4880 == vm.len()-4 succeeds.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, 0x1008u32, 0xD77Cu32)
+    jt_put_be32(mut vm, 0x11FFCu32, 0xDEADBEEFu32)
+    let st8 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c8a = native_ppu_001167c8_step(mut vm, mut st8, 0u32)
+    assert c8a.code == PPU_001167C8_CALL_00197BD0
+    let c8b = native_ppu_001167c8_step(mut vm, mut st8, 0u32)
+    assert c8b.code == PPU_001167C8_CALL_00197A18
+    assert c8b.arg0 == base.wrapping_add(0x3F0u32).to_u64()
+    assert c8b.arg1 == 0u64
+    assert c8b.arg2 == 0xDEADBEEFu64
+    assert c8b.arg5 == 0xBEu64
+}
+
+// ----------------------------------------------------------------------------
+// Test 9b: OOB head/fast-start/wait accesses are rejected without mutation
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 OOB head, fast start and wait paths are atomic" {
+    let base = JT_BASE
+
+    // Head check: base+0x868 OOB while base+0x850 is valid.
+    let big_backing = std.bytes.Bytes.zeroed(0x14000u64)
+    let big = big_backing.slice_mut(0u64, 0x14000u64)
+    jt_fill(mut big, 0xA5u8)
+    jt_put_be32(mut big, JT_TOC.wrapping_add(0xFFFF81FCu32), JT_GLOBAL)
+    let high_base: u32 = 0x137A0u32
+    jt_put_be32(mut big, high_base.wrapping_add(0x850u32), high_base.wrapping_add(0x3F0u32))
+    jt_put_be32(mut big, high_base.wrapping_add(0x6D0u32), 0u32)
+    jt_put_be32(mut big, high_base.wrapping_add(0x70u32), 0x55u32)
+    jt_put_be32(mut big, high_base.wrapping_add(0x7Cu32), 0u32)
+    let st_big = native_ppu_001167c8_init(high_base, 1u32, JT_TOC)
+    let c_big0 = native_ppu_001167c8_step(mut big, mut st_big, 0u32)
+    assert c_big0.code == PPU_001167C8_CALL_00196558
+    let sum_big = jt_checksum(big)
+    let c_big1 = native_ppu_001167c8_step(mut big, mut st_big, 0u32)
+    assert c_big1.code == PPU_001167C8_OOB
+    assert jt_checksum(big) == sum_big
+
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+
+    // Fast-start global_slot OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, JT_TOC.wrapping_add(0xFFFF81FCu32), 0x7F00u32)
+    let st1 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c1a = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert c1a.code == PPU_001167C8_CALL_00196558
+    let sum1 = jt_checksum(vm)
+    let c1b = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert c1b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum1
+
+    // Head check limit OOB while count is valid must not reset base+0x70.
+    let mid_backing = std.bytes.Bytes.zeroed(0x13FF4u64)
+    let mid = mid_backing.slice_mut(0u64, 0x13FF4u64)
+    jt_fill(mut mid, 0xA5u8)
+    jt_put_be32(mut mid, JT_TOC.wrapping_add(0xFFFF81FCu32), JT_GLOBAL)
+    let mid_base: u32 = 0x137A0u32
+    jt_put_be32(mut mid, mid_base.wrapping_add(0x850u32), mid_base.wrapping_add(0x3F0u32))
+    jt_put_be32(mut mid, mid_base.wrapping_add(0x6D0u32), 0u32)
+    jt_put_be32(mut mid, mid_base.wrapping_add(0x70u32), 0x55u32)
+    jt_put_be32(mut mid, mid_base.wrapping_add(0x7Cu32), 0u32)
+    jt_put_be32(mut mid, mid_base.wrapping_add(0x6Cu32), 0u32)
+    let st_mid = native_ppu_001167c8_init(mid_base, 1u32, JT_TOC)
+    let c_mid0 = native_ppu_001167c8_step(mut mid, mut st_mid, 0u32)
+    assert c_mid0.code == PPU_001167C8_CALL_00196558
+    let sum_mid = jt_checksum(mid)
+    let c_mid1 = native_ppu_001167c8_step(mut mid, mut st_mid, 0u32)
+    assert c_mid1.code == PPU_001167C8_OOB
+    assert jt_checksum(mid) == sum_mid
+    assert jt_get_be32(mid, mid_base.wrapping_add(0x70u32)) == 0x55u32
+
+    // Fast-start r28 pointer OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x55u32)
+    jt_put_be32(mut vm, 0x1050u32, 0x11FFEu32)
+    let st2 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c2a = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert c2a.code == PPU_001167C8_CALL_00196558
+    let sum2 = jt_checksum(vm)
+    let c2b = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert c2b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum2
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0x55u32
+
+    // Fast-start r9+8 timestamp OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x55u32)
+    jt_put_be32(mut vm, 0x4000u32, 0x11FFCu32)
+    let st3 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c3a = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3a.code == PPU_001167C8_CALL_00196558
+    let sum3 = jt_checksum(vm)
+    let c3b = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum3
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0x55u32
+
+    // Fast-start global-0x7FBC call argument OOB after a non-negative delta.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x55u32)
+    jt_put_be32(mut vm, JT_TOC.wrapping_add(0xFFFF81FCu32), 0x7FB8u32)
+    jt_put_be32(mut vm, 0x8u32, 0x4000u32)
+    jt_put_be32(mut vm, 0x4000u32, 0x5000u32)
+    jt_put_be32(mut vm, 0x5008u32, 0x10u32)
+    let st4 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c4a = native_ppu_001167c8_step(mut vm, mut st4, 0u32)
+    assert c4a.code == PPU_001167C8_CALL_00196558
+    let sum4 = jt_checksum(vm)
+    let c4b = native_ppu_001167c8_step(mut vm, mut st4, 0u32)
+    assert c4b.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum4
+    assert jt_get_be32(vm, base.wrapping_add(0x70u32)) == 0x55u32
+    assert jt_get_be32(vm, base.wrapping_add(0x7Cu32)) == 0u32
+
+    // Wait-check r29+8 timestamp OOB after a wait boundary.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0x10u32)
+    jt_put_be32(mut vm, 0x5008u32, 0x0Fu32)
+    let st5 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c5a = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5a.code == PPU_001167C8_CALL_00196558
+    let c5b = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5b.code == PPU_001167C8_WAIT_SYSCALL
+    jt_put_be32(mut vm, 0x4000u32, 0x11FFCu32)
+    let sum5 = jt_checksum(vm)
+    let c5c = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5c.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum5
+
+    // Wait-check call argument OOB after a wait boundary.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0x10u32)
+    jt_put_be32(mut vm, JT_TOC.wrapping_add(0xFFFF81FCu32), 0x7FB8u32)
+    jt_put_be32(mut vm, 0x8u32, 0x4000u32)
+    jt_put_be32(mut vm, 0x4000u32, 0x5000u32)
+    jt_put_be32(mut vm, 0x5008u32, 0x0Fu32)
+    let st6 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c6a = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6a.code == PPU_001167C8_CALL_00196558
+    let c6b = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6b.code == PPU_001167C8_WAIT_SYSCALL
+    jt_put_be32(mut vm, 0x5008u32, 0x10u32)
+    let sum6 = jt_checksum(vm)
+    let c6c = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6c.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum6
+}
+
+// ----------------------------------------------------------------------------
+// Test 9c: OOB command lookup, slow alt pointer and r29 write are atomic
+// ----------------------------------------------------------------------------
+test "native_ppu_001167c8 OOB command and exit paths are atomic" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    let base = JT_BASE
+
+    // After 00184A80: global-0x7FE4 OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, JT_TOC.wrapping_add(0xFFFF81FCu32), 0x7FE0u32)
+    jt_put_be32(mut vm, 0x30u32, 0x4000u32)
+    jt_put_be32(mut vm, 0x24u32, 0x0000BEEFu32)
+    let st1 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c1a = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert c1a.code == PPU_001167C8_CALL_00196558
+    let c1b = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert c1b.code == PPU_001167C8_CALL_00184A80
+    assert c1b.arg0 == 0x0000BEEFu64
+    let sum1 = jt_checksum(vm)
+    let c1c = native_ppu_001167c8_step(mut vm, mut st1, 0u32)
+    assert c1c.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum1
+
+    // After 00184A80: table_ptr+0x34 OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, 0x101Cu32, 0x11FF0u32)
+    let st2 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c2a = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert c2a.code == PPU_001167C8_CALL_00196558
+    let c2b = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert c2b.code == PPU_001167C8_CALL_00184A80
+    let sum2 = jt_checksum(vm)
+    let c2c = native_ppu_001167c8_step(mut vm, mut st2, 0u32)
+    assert c2c.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum2
+
+    // After 00184A80: selector-derived src_word address OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x6Cu32), 0x4000u32)
+    let st3 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c3a = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3a.code == PPU_001167C8_CALL_00196558
+    let c3b = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3b.code == PPU_001167C8_CALL_00184A80
+    let sum3 = jt_checksum(vm)
+    let c3c = native_ppu_001167c8_step(mut vm, mut st3, 0u32)
+    assert c3c.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum3
+
+    // After 00184A80: u16 lookup at index_ea OOB.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, 0x6034u32, 0x11FFFu32)
+    let st4 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c4a = native_ppu_001167c8_step(mut vm, mut st4, 0u32)
+    assert c4a.code == PPU_001167C8_CALL_00196558
+    let c4b = native_ppu_001167c8_step(mut vm, mut st4, 0u32)
+    assert c4b.code == PPU_001167C8_CALL_00184A80
+    let sum4 = jt_checksum(vm)
+    let c4c = native_ppu_001167c8_step(mut vm, mut st4, 0u32)
+    assert c4c.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum4
+
+    // Exact u16 upper boundary succeeds.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, 0x6034u32, 0x11FFEu32)
+    jt_put_be16(mut vm, 0x11FFEu32, 1u16)
+    let st5 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c5a = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5a.code == PPU_001167C8_CALL_00196558
+    let c5b = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5b.code == PPU_001167C8_CALL_00184A80
+    let c5c = native_ppu_001167c8_step(mut vm, mut st5, 0u32)
+    assert c5c.code == PPU_001167C8_CALL_003AA840
+    assert c5c.arg0 == 0x00100000u64
+
+    // r29 write target OOB after 003AA778 boundary.
+    jt_setup(mut vm)
+    let st6 = native_ppu_001167c8_init(base, 0u32, JT_TOC)
+    let c6a = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6a.code == PPU_001167C8_CALL_00196558
+    let c6b = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6b.code == PPU_001167C8_CALL_00184A80
+    jt_put_be32(mut vm, 0x4000u32, 0x11FFEu32)
+    let c6c = native_ppu_001167c8_step(mut vm, mut st6, 0u32)
+    assert c6c.code == PPU_001167C8_CALL_003AA778
+    let sum6 = jt_checksum(vm)
+    let c6d = native_ppu_001167c8_step(mut vm, mut st6, 0x12345678u32)
+    assert c6d.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum6
+
+    // Slow path: handle pointer+0x10 OOB after 00197BD0 boundary.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x101u32)
+    let st7 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c7a = native_ppu_001167c8_step(mut vm, mut st7, 0u32)
+    assert c7a.code == PPU_001167C8_CALL_00196558
+    let c7b = native_ppu_001167c8_step(mut vm, mut st7, 0u32)
+    assert c7b.code == PPU_001167C8_CALL_00116570
+    let c7c = native_ppu_001167c8_step(mut vm, mut st7, 0u32)
+    assert c7c.code == PPU_001167C8_CALL_00197BD0
+    jt_put_be32(mut vm, 0x104Cu32, 0x11FF0u32)
+    let sum7 = jt_checksum(vm)
+    let c7d = native_ppu_001167c8_step(mut vm, mut st7, 0u32)
+    assert c7d.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum7
+
+    // Slow path: wrapping alt-field address OOB after 00197BD0 boundary.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x70u32), 0x101u32)
+    let st8 = native_ppu_001167c8_init(base, 1u32, JT_TOC)
+    let c8a = native_ppu_001167c8_step(mut vm, mut st8, 0u32)
+    assert c8a.code == PPU_001167C8_CALL_00196558
+    let c8b = native_ppu_001167c8_step(mut vm, mut st8, 0u32)
+    assert c8b.code == PPU_001167C8_CALL_00116570
+    let c8c = native_ppu_001167c8_step(mut vm, mut st8, 0u32)
+    assert c8c.code == PPU_001167C8_CALL_00197BD0
+    jt_put_be32(mut vm, base.wrapping_add(0x6D0u32), 0xFFFFFF01u32)
+    let sum8 = jt_checksum(vm)
+    let c8d = native_ppu_001167c8_step(mut vm, mut st8, 0u32)
+    assert c8d.code == PPU_001167C8_OOB
+    assert jt_checksum(vm) == sum8
+}
+
+// ----------------------------------------------------------------------------
+// Test 10: zero-allocation budget across fast paths and wait/init boundaries
+// ----------------------------------------------------------------------------
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_001167c8_run_fast(
+    mut vm: [u8],
+    base: u32,
+    flag: u32,
+    callee_ret: u32,
+) -> i32 {
+    let st = zero_alloc_001167c8_init(base, flag, JT_TOC)
+    let c0 = zero_alloc_001167c8_step(mut vm, mut st, 0u32)
+    assert c0.code == PPU_001167C8_CALL_00196558
+    let c1 = zero_alloc_001167c8_step(mut vm, mut st, 0u32)
+    assert c1.code == PPU_001167C8_CALL_00184A80
+    let c2 = zero_alloc_001167c8_step(mut vm, mut st, 0u32)
+    if flag == 0u32 {
+        assert c2.code == PPU_001167C8_CALL_003AA778
+    } else {
+        assert c2.code == PPU_001167C8_CALL_003AA840
+    }
+    let c3 = zero_alloc_001167c8_step(mut vm, mut st, callee_ret)
+    assert c3.code == PPU_001167C8_DONE
+    let c4 = zero_alloc_001167c8_step(mut vm, mut st, callee_ret)
+    assert c4.code == PPU_001167C8_DONE
+    c4.code
+}
+
+
+test "native_ppu_001167c8 zero-allocation budget across fast, wait and init paths" {
+    let backing = std.bytes.Bytes.zeroed(JT_VM_SIZE)
+    let vm = backing.slice_mut(0u64, JT_VM_SIZE)
+    let base = JT_BASE
+    let sentinel = base.wrapping_add(0x6E0u32)
+
+    jt_setup(mut vm)
+    assert zero_alloc_001167c8_run_fast(mut vm, base, 1u32, 0u32) == PPU_001167C8_DONE
+
+    jt_setup(mut vm)
+    assert zero_alloc_001167c8_run_fast(mut vm, base, 0u32, 0x12345678u32) == PPU_001167C8_DONE
+
+    // Wait path uses zero-alloc step wrappers; memory is updated between
+    // polls by the test to represent the external syscall.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0x10u32)
+    jt_put_be32(mut vm, 0x5008u32, 0x0Fu32)
+    let stw = zero_alloc_001167c8_init(base, 1u32, JT_TOC)
+    let w0 = zero_alloc_001167c8_step(mut vm, mut stw, 0u32)
+    assert w0.code == PPU_001167C8_CALL_00196558
+    let w1 = zero_alloc_001167c8_step(mut vm, mut stw, 0u32)
+    assert w1.code == PPU_001167C8_WAIT_SYSCALL
+    let w2 = zero_alloc_001167c8_step(mut vm, mut stw, 0u32)
+    assert w2.code == PPU_001167C8_WAIT_SYSCALL
+    jt_put_be32(mut vm, base.wrapping_add(0x7Cu32), 0x0Fu32)
+    let w3 = zero_alloc_001167c8_step(mut vm, mut stw, 0u32)
+    assert w3.code == PPU_001167C8_CALL_00184A80
+
+    // Sentinel init path also stays within the zero-alloc budget.
+    jt_setup(mut vm)
+    jt_put_be32(mut vm, base.wrapping_add(0x850u32), sentinel)
+    jt_put_be32(mut vm, 0x7010u32, 0x11223344u32)
+    let sti = zero_alloc_001167c8_init(base, 1u32, JT_TOC)
+    let i0 = zero_alloc_001167c8_step(mut vm, mut sti, 0u32)
+    assert i0.code == PPU_001167C8_CALL_00197BD0
+    let i1 = zero_alloc_001167c8_step(mut vm, mut sti, 0u32)
+    assert i1.code == PPU_001167C8_CALL_0025EDF8
+    let i2 = zero_alloc_001167c8_step(mut vm, mut sti, 0u32)
+    assert i2.code == PPU_001167C8_CALL_00196558
+    let i3 = zero_alloc_001167c8_step(mut vm, mut sti, 0u32)
+    assert i3.code == PPU_001167C8_CALL_00196558
+    let i4 = zero_alloc_001167c8_step(mut vm, mut sti, 0u32)
+    assert i4.code == PPU_001167C8_CALL_00184A80
+    let i5 = zero_alloc_001167c8_step(mut vm, mut sti, 0u32)
+    assert i5.code == PPU_001167C8_CALL_003AA840
+    let i6 = zero_alloc_001167c8_step(mut vm, mut sti, 0u32)
+    assert i6.code == PPU_001167C8_DONE
+}
